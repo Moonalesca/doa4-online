@@ -4,7 +4,7 @@ sessions, steps them through a scenario file by what each copy reports, ends eve
   py -3 -I tools/rp_pair.py NAME --exe EXE --runs DIR --scenario FILE [--solo] [--rp log|on] [--fix LIST] [--ping MS]
       [--poke-copy 1|2 --poke FRAME] [--stats-copy N=empty] [--userdata DIR] [--userdata-1 DIR] [--userdata-2 DIR]
       [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME] [--cache DIR]
-      [--timeout S] [--take-timeout S] [--quit-grace S]
+      [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S]
 
 Run folders <DIR>/NAME_1 and <DIR>/NAME_2 (only NAME_1 with --solo), each with ud (a copy of the save), out (the session's
 folder, DOA4_NP_DIR), game.log, command.txt, start.txt, pid.txt, stdout.txt; the meeting folder <DIR>/NAME_meet (created
@@ -18,11 +18,13 @@ described in tools/np_scripts/rp/README.txt.
 Process safety: the driver puts itself into a job object of its own with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE before it
 starts anything, so every process it creates is a member of that job from the moment Windows creates it (an interrupt
 between creating a copy and recording its handle cannot leave the copy behind), and a driver that is itself killed takes its
-copies with it. It ends only its own copies (their process trees, taskkill /T /F by the pid of a handle it holds) and the
-members of its own job; never a process by image name. Before every launch it lists running processes (Toolhelp, no helper
-process) and refuses when a dead_or_alive_4.exe it did not start, or one of the user's other games (WATCHED_IMAGES), runs.
-Copies start directly from the exe with an argument list, minimized without activation (np_run.hidden_startupinfo()); the
-helper it starts (taskkill) gets CREATE_NO_WINDOW.
+copies with it. It ends a copy only through the process handle it holds (Popen.kill, TerminateProcess on that handle), and
+every other process only as a member of its own job: each member pid is opened and ended only after IsProcessInJob confirms
+that the opened process belongs to the driver's job. It never ends a process by image name or by parent pid, and starts no
+helper process to end one. Before every launch, and on every poll of the run, it lists running processes (Toolhelp, no
+helper process): before a launch a dead_or_alive_4.exe it did not start, or one of the user's other games (WATCHED_IMAGES),
+refuses the run; during the run one that appears ends the copies at once ("not judged: <image> pid <n> started during the
+run"). Copies start directly from the exe with an argument list, minimized without activation (np_run.hidden_startupinfo()).
 """
 import argparse
 import ctypes
@@ -69,9 +71,15 @@ SOCKET_LINE = "[doa4][RP] socket: copy {n} guest 10.99.0.{n}:1000 host 127.0.0.1
 
 POLL = 0.1
 END_WAIT_S = 15
-CREATE_NO_WINDOW = 0x08000000
 CREATE_SUSPENDED = 0x00000004
 RANKS = ("refused", "not judged", "failed")
+# The caller's variables a copy never gets: the switches of this driver's own runs (DOA4_) and the game's log settings
+# (REX_, SPDLOG_: sdk src/core/logging.cpp reads REX_LOG_LEVEL and SPDLOG_LEVEL, which can hide the info lines the verdict
+# needs, and REX_LOG_CS, REX_LOG_LAZY_OBJECTS, REX_PRESENT_CALL_LOG change what it logs).
+REMOVED_ENV = ("DOA4_", "REX_", "SPDLOG_")
+# The folder that holds this repository's worktree (tools/ is in the worktree): its userdata is the user's save whatever
+# DOA4_ROOT says (R12).
+REPO_PARENT = os.path.dirname(os.path.dirname(HERE))
 
 # Seams for the checks (tests/tools/test_np_tools.py, section rp_pair): how a copy is created and how the driver waits.
 LAUNCH = subprocess.Popen
@@ -84,6 +92,10 @@ class StepFailure(Exception):
 
 class Refusal(Exception):
     """The run is refused (after something was created): the verdict is 'refused: <text>'."""
+
+
+class NotJudged(Exception):
+    """The run cannot be judged (a watched game started during it): the verdict is 'not judged: <text>'."""
 
 
 # --- the scenario -----------------------------------------------------------------------------------------------------
@@ -205,23 +217,44 @@ def _one_link(path):
             return None
         if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT and getattr(st, "st_reparse_tag", 0) in LINK_TAGS:
             target = os.readlink(prefix)
-            if target.startswith(LONG_PREFIX):
-                target = target[len(LONG_PREFIX):]
+            if target.startswith(LONG_PREFIX) and re.match(r"[A-Za-z]:", target[len(LONG_PREFIX):]):
+                target = target[len(LONG_PREFIX):]  # (a link to a UNC or device path keeps its two slashes: refused)
             target = os.path.join(os.path.dirname(prefix), target)
             return os.path.abspath(os.path.join(target, *parts[i + 1:]))
     return None
 
 
-def user_save_problem(path, root):
+def two_slashes(value):
+    """True for a path that starts with two slashes of either kind: a UNC or device spelling (//?/, //./, //host/share/),
+    which the text comparison below cannot tell apart from the user's folder. The driver has no use for one."""
+    return isinstance(value, str) and re.match(r"[\\/]{2}", value) is not None
+
+
+TWO_SLASHES = "starts with two slashes (a UNC or device path such as //?/C:/..., //./C:/... or //localhost/C$/...; refused before anything is touched)"
+
+
+def save_roots():
+    """The folders whose userdata is the user's save (R12): DOA4_ROOT, and the folder that holds this repository's worktree
+    (derived from the driver's own location), whatever DOA4_ROOT says."""
+    return [np_run.DOA4_ROOT, REPO_PARENT]
+
+
+def user_save_problem(path, roots):
     """None if `path` (resolved: made absolute, '..' removed, symbolic links and junctions followed) is not the user's save
-    folder <root>/userdata or inside it, compared case-insensitively; else why (R12). The user's folder is never opened:
-    each candidate is compared by text before any of its components is looked at."""
-    user = _key(os.path.join(root, "userdata"))
+    folder <root>/userdata of any of `roots`, nor inside one, compared case-insensitively; else why (R12). A path with two
+    slashes first (UNC or device) is refused as it is. The user's folder is never opened: each candidate is compared by text
+    before any of its components is looked at."""
+    users = [(_key(os.path.join(r, "userdata")), os.path.join(r, "userdata")) for r in roots]
+    if two_slashes(path):
+        return TWO_SLASHES
     p = os.path.abspath(path)
     for _ in range(40):
+        if two_slashes(p):
+            return "leads through a link to a UNC or device path (refused before anything is touched)"
         k = _key(p)
-        if k == user or k.startswith(user.rstrip(os.sep) + os.sep):
-            return f"the user's save folder {os.path.join(root, 'userdata')} or a folder inside it (refused before anything is copied or listed)"
+        for user, shown in users:
+            if k == user or k.startswith(user.rstrip(os.sep) + os.sep):
+                return f"the user's save folder {shown} or a folder inside it (refused before anything is copied, listed or created)"
         q = _one_link(p)
         if q is None:
             return None
@@ -248,12 +281,17 @@ def option_problems(a, scenario_errors):
             p.append(f"--name-{n} {names[n]!r} is not A-Z, 0-9, 1 to 15 characters")
     if not a.solo and a.name_1 == a.name_2:
         p.append(f"--name-1 and --name-2 are equal names ({a.name_1})")
-    for opt in ("userdata", "userdata_1", "userdata_2"):
+    # R12, I2, M6: the saves, the run folder and the cache, as given (before main made them absolute) and resolved
+    given = getattr(a, "given", {})
+    refused = set()
+    for opt in ("userdata", "userdata_1", "userdata_2", "runs", "cache"):
         value = getattr(a, opt)
-        if value is not None:
-            why = user_save_problem(value, np_run.DOA4_ROOT)
-            if why:
-                p.append(f"--{opt.replace('_', '-')} {value}: {why}")
+        if value is None:
+            continue
+        why = TWO_SLASHES if two_slashes(given.get(opt)) else user_save_problem(value, save_roots())
+        if why:
+            refused.add(opt)
+            p.append(f"--{opt.replace('_', '-')} {given.get(opt) or value}: {why}")
     if not os.path.isfile(a.exe):
         p.append(f"--exe {a.exe} is not a file")
     if a.rp != "on":
@@ -291,9 +329,11 @@ def option_problems(a, scenario_errors):
             p.append(f"--mask-{n} {value!r} is not a CPU mask (e.g. 0x3)")
     for n in copies:
         src = copy_userdata(a, n)
-        if user_save_problem(src, np_run.DOA4_ROOT) is None and not os.path.isdir(src):  # (the user's folder is never looked at)
+        if user_save_problem(src, save_roots()) is None and not os.path.isdir(src):  # (the user's folder is never looked at)
             p.append(f"copy {n}'s save {src} is not a folder")
     p += scenario_errors
+    if "runs" in refused:  # nothing inside a refused --runs is looked at
+        return p
     for n in copies:
         run = os.path.join(a.runs, f"{a.name}_{n}")
         if os.path.exists(run):
@@ -398,19 +438,11 @@ def process_mask(popen):
     return mine.value if ok else None
 
 
-def end_tree(pid):
-    """Ends the process `pid` and its children (taskkill /T /F, no console window). Called only with the pid of a copy whose
-    process handle the driver holds, so the pid cannot have been reused."""
-    subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=CREATE_NO_WINDOW)
-
-
-def terminate_pid(pid):
-    k32 = _k32()
-    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
-    h = k32.OpenProcess(0x0001 | 0x1000, False, pid)  # PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
-    if h:
-        k32.TerminateProcess(h, 1)
-        k32.CloseHandle(h)
+def end_copy(popen):
+    """Ends a copy through the process handle the driver holds (Popen.kill: TerminateProcess on that handle, so the process
+    cannot be another one that reused the pid). The copy's own children are members of the driver's job and are ended as
+    such (OwnJob.end_member); nothing is ended by parent pid."""
+    popen.kill()
 
 
 class BasicLimits(ctypes.Structure):  # JOBOBJECT_BASIC_LIMIT_INFORMATION
@@ -432,9 +464,10 @@ class PidList(ctypes.Structure):  # JOBOBJECT_BASIC_PROCESS_ID_LIST with room fo
 
 class OwnJob:
     """The driver's own job object, KILL_ON_JOB_CLOSE, with the driver in it: every process it creates from then on is a
-    member from its creation (Windows puts a child into its parent's job atomically)."""
+    member from its creation (Windows puts a child into its parent's job atomically). join=False makes the job without
+    putting the calling process into it (the checks use that)."""
 
-    def __init__(self):
+    def __init__(self, join=True):
         k32 = _k32()
         k32.CreateJobObjectW.restype = wintypes.HANDLE
         k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
@@ -443,6 +476,9 @@ class OwnJob:
         k32.GetCurrentProcess.restype = wintypes.HANDLE
         k32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
                                                   ctypes.POINTER(wintypes.DWORD)]
+        k32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
         self.k32 = k32
         self.handle = k32.CreateJobObjectW(None, None)
         if not self.handle:
@@ -451,15 +487,44 @@ class OwnJob:
         info.Basic.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         if not k32.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
             raise ctypes.WinError(ctypes.get_last_error())
-        if not k32.AssignProcessToJobObject(self.handle, k32.GetCurrentProcess()):
+        if join and not k32.AssignProcessToJobObject(self.handle, k32.GetCurrentProcess()):
             raise ctypes.WinError(ctypes.get_last_error())
 
     def members(self):
-        """The pids in the job other than the driver's own."""
+        """The pids in the job other than the driver's own. Raises OSError when the job cannot be queried: a failed query is
+        a problem in the verdict, never "nothing left"."""
+        if not self.handle:
+            raise OSError("the driver's job is closed")
         info = PidList()
         if not self.k32.QueryInformationJobObject(self.handle, 3, ctypes.byref(info), ctypes.sizeof(info), None):
-            return []
+            raise ctypes.WinError(ctypes.get_last_error())
         return [int(info.Pids[i]) for i in range(min(info.Listed, 1024)) if int(info.Pids[i]) != os.getpid()]
+
+    def end_member(self, pid):
+        """Ends the process `pid` only when the process opened by that pid is still running and IsProcessInJob confirms, on
+        that opened handle, that it is a member of this job (so a pid reused by another process meanwhile is never ended).
+        True when it was ended; False when it cannot be opened (gone), has ended, or is not a member."""
+        k32 = self.k32
+        h = k32.OpenProcess(0x0001 | 0x1000, False, pid)  # PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            code = wintypes.DWORD()
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)) or code.value != 259:  # STILL_ACTIVE
+                return False
+            inside = wintypes.BOOL()
+            if not self.handle or not k32.IsProcessInJob(h, self.handle, ctypes.byref(inside)) or not inside.value:
+                return False
+            return bool(k32.TerminateProcess(h, 1))
+        finally:
+            k32.CloseHandle(h)
+
+    def close(self):
+        """Closes the job (KILL_ON_JOB_CLOSE ends what is still in it, so the driver never calls it on the job it joined: the
+        handle closes when the driver exits); members() raises from then on."""
+        if self.handle:
+            self.k32.CloseHandle(self.handle)
+            self.handle = None
 
 
 def install_break_handler():
@@ -511,9 +576,14 @@ def rec_fixes(out_dir):
 
 
 def read_lines(path, pos):
-    """[(end byte, text)] of the whole lines of `path` from byte `pos` (a line still being written is left for later)."""
+    """[(end byte, text)] of the whole lines of `path` from byte `pos` (a line still being written is left for later). A
+    position past the end of the file (the file became shorter: it was rewritten) reads again from byte 0, which a caller
+    sees as a first line that ends at or before `pos`. A watched file must only be appended to (README): a rewrite that is
+    not shorter than the position is not noticed."""
     try:
         with open(path, "rb") as f:
+            if pos > f.seek(0, 2):
+                pos = 0
             f.seek(pos)
             data = f.read()
     except OSError:
@@ -560,6 +630,27 @@ def hand_over(out_dir, name, text, timeout, tick):
         raise StepFailure(f"{name} could not be handed over: {e}")
 
 
+def write_verdict(path, text):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def say(text):
+    """Prints a line of the verdict; a console that is gone loses the line, never the exit code."""
+    try:
+        print(text, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+def ignore_interrupts():
+    """From here on a Ctrl-C, Ctrl-Break or console close does not interrupt the driver (the ending runs whole; a driver
+    that is killed instead takes its copies with it through its job)."""
+    for name in ("SIGINT", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), signal.SIG_IGN)
+
+
 def decide(problems):
     """(verdict line, exit code) from the one list of problems [(kind, text)]: ok only when it is empty; otherwise the first
     problem of the highest rank (refused, then not judged, then failed). Exit 0 for ok, 2 for refused, else 1."""
@@ -592,6 +683,8 @@ class Copy:
         self.mask_seen = None
         self.positions = {}  # wait file -> (byte position, lines before it): where the last successful wait on it left off
         self.np_pos = 0  # out/np_log.txt: how far the request confirmations have read
+        self.launch_before = None  # the driver's job members just before this copy's launch (set when the launch begins)
+        self.unrecorded = []  # job members new since that launch when its handle was never recorded (an interrupted launch)
 
 
 class Run:
@@ -616,10 +709,13 @@ class Run:
         pids = {c.popen.pid for c in self.copies if c.popen is not None}
         return pids | set(self.job.members() if self.job else [])
 
-    # one poll: the overall timeout, copies that ended, the masks read back
+    # one poll: the overall timeout, a watched game that started during the run (M7), copies that ended, the masks read back
     def tick(self):
         if time.monotonic() > self.deadline:
             raise StepFailure(f"overall timeout after {self.a.timeout:g} s")
+        found = foreign_processes(list_processes(), self.owned())
+        if found:
+            raise NotJudged("; ".join(f"{image} pid {pid} started during the run" for pid, image in found))
         for c in self.copies:
             if c.popen is None or c.exit is not None:
                 continue
@@ -647,7 +743,7 @@ class Run:
 
     def env_for(self, c):
         a = self.a
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("DOA4_")}
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(REMOVED_ENV)}
         env.update(DOA4_NP="record", DOA4_NP_DIR=c.out, DOA4_NP_FIX=a.fix or "none", DOA4_NP_SEED=SEED, DOA4_NP_SCRIPT=c.script)
         if a.rp:
             env.update(DOA4_RP=a.rp, DOA4_RP_INDEX=str(c.index), DOA4_RP_NAME=c.name, DOA4_RP_DIR=self.meet)
@@ -674,6 +770,7 @@ class Run:
                 if k.startswith("DOA4_") or k == np_run.SDL_PADS[0]:
                     f.write(f"{k}={env[k]}\n")
         c.stdout = open(os.path.join(c.run, "stdout.txt"), "w")
+        c.launch_before = set(self.job.members()) if self.job is not None else set()
         c.popen = LAUNCH(args, env=env, cwd=os.path.dirname(os.path.abspath(self.a.exe)),
                          creationflags=CREATE_SUSPENDED if c.mask is not None else 0,
                          startupinfo=np_run.hidden_startupinfo(), stdin=subprocess.DEVNULL, stdout=c.stdout,
@@ -768,21 +865,32 @@ class Run:
             self.note(i, step, c, f"np_ctl.on taken; the process ended with exit {c.exit} {time.monotonic() - taken[c.n]:.1f} s later")
 
     def do_frames(self, i, step):
+        """Waits until each copy's shown frame (session_frame) has advanced by step.frames; fails when one has not advanced
+        at all for --stall-timeout seconds (M3: a session that writes no digest rows cannot hold the PC until --timeout)."""
         cs = self.running(step)
         t = time.monotonic()
-        base = {}
+        base, seen = {}, {}
         for c in cs:
             f = session_frame(c.out)
             base[c.n] = -1 if f is None else f
+            seen[c.n] = (base[c.n], t)  # the last frame shown, and when it was first shown
         done = {}
         while len(done) < len(cs):
             for c in cs:
                 if c.n in done:
                     continue
+                now = time.monotonic()
                 f = session_frame(c.out)
                 if f is not None and f >= base[c.n] + step.frames:
                     done[c.n] = f
-                    self.note(i, step, c, f"frame {base[c.n]} -> {f} (digest.d4d) after {time.monotonic() - t:.1f} s")
+                    self.note(i, step, c, f"frame {base[c.n]} -> {f} (digest.d4d) after {now - t:.1f} s")
+                    continue
+                shown = -1 if f is None else f
+                if shown != seen[c.n][0]:
+                    seen[c.n] = (shown, now)
+                elif now - seen[c.n][1] > self.a.stall_timeout:
+                    raise StepFailure(f"copy {c.n}'s shown frame (out/digest.d4d) has not advanced for {self.a.stall_timeout:g} s "
+                                      f"(it shows {shown}; the step waits for {base[c.n] + step.frames})")
             if len(done) < len(cs):
                 self.tick()
 
@@ -795,7 +903,10 @@ class Run:
         while pending:
             for c in list(pending):
                 pos, count = scan[c.n]
-                for nxt, text in read_lines(os.path.join(c.run, *step.file.split("/")), pos):
+                got = read_lines(os.path.join(c.run, *step.file.split("/")), pos)
+                if got and got[0][0] <= pos:
+                    count = 0  # the file became shorter than the position: read_lines starts again from its start (M8)
+                for nxt, text in got:
                     count += 1
                     pos = nxt
                     if step.regex.search(text):
@@ -823,17 +934,28 @@ class Run:
 
     # the end of every run
     def end_all(self):
+        """Ends every copy still running through its held handle, then every other member of the driver's job (a copy's
+        children, a copy whose launch was interrupted before its handle was recorded) through OwnJob.end_member. A job query
+        that fails raises (finish makes it a problem). Every route that reaches here with a copy still running has recorded
+        its own problem already (a step failure, "still running after the last step", a refusal, an interrupt, a driver
+        error), which is why the probe's mutant that drops judge_copy's "ended by the driver" problem survives (M10)."""
+        members = self.job.members() if self.job is not None else []
+        known = {c.popen.pid for c in self.copies if c.popen is not None}
+        for c in self.copies:
+            if c.popen is None and c.launch_before is not None:  # created, but the handle was never recorded (M9)
+                c.unrecorded = sorted(set(members) - c.launch_before - known)
+                c.ended_by_driver = bool(c.unrecorded)
         for c in self.copies:
             if c.popen is not None and c.popen.poll() is None:
                 c.ended_by_driver = True
-                end_tree(c.popen.pid)
+                end_copy(c.popen)
         stop = time.monotonic() + END_WAIT_S
         while self.job is not None and time.monotonic() < stop:
             members = self.job.members()
             if not members:
                 break
             for pid in members:
-                terminate_pid(pid)
+                self.job.end_member(pid)
             time.sleep(0.1)
         for c in self.copies:
             if c.popen is not None:
@@ -850,29 +972,41 @@ class Run:
         """(lines for the verdict file, problems) from a process listing after the end."""
         procs = list_processes()
         names = {pid: image for pid, _, image in procs}
-        ours = set(self.job.members()) if self.job else set()
+        problems = []
+        try:
+            ours = set(self.job.members()) if self.job else set()
+            unknown = None
+        except OSError as e:  # never read as "nothing left"
+            ours, unknown = set(), f"the driver's job could not be queried ({e})"
+            problems.append(("failed", f"{unknown}: what is still running after the end is not known"))
         ours |= {c.popen.pid for c in self.copies if c.popen is not None and c.popen.poll() is None}
         left = [f"pid {pid} {names.get(pid, '(gone)')}" for pid in sorted(ours)]
         games = [(pid, image) for pid, _, image in procs if image.lower() in (i.lower() for i in WATCHED_IMAGES)]
-        problems = []
         if left:
             problems.append(("failed", "still running after the end: " + ", ".join(left)))
         for pid, image in games:
             if pid not in ours and image.lower() == GAME_IMAGE.lower():
                 problems.append(("failed", f"a {image} the driver did not start ran at the end: pid {pid} {process_path(pid)}"))
-        text = ", ".join(left + [f"{image} pid {pid} {process_path(pid)} (not started by this driver)"
-                                 for pid, image in games if pid not in ours])
+        text = ", ".join(left + ([f"members of the driver's job unknown: {unknown}"] if unknown else [])
+                         + [f"{image} pid {pid} {process_path(pid)} (not started by this driver)" for pid, image in games if pid not in ours])
         return [f"processes at the end: {text or 'none'}"], problems
 
     def judge_copy(self, c):
         a = self.a
         lines = [f"copy {c.n}: index {c.index} name {c.name} run {c.run}"]
         if c.popen is None:
-            lines.append(f"copy {c.n} exit: not started")
+            if c.unrecorded:  # M9: created, interrupted before its handle was recorded, ended through the driver's job
+                lines.append(f"copy {c.n} exit: started and ended by the driver (interrupted before its handle was recorded; "
+                             f"new in the driver's job during its launch: {', '.join(f'pid {p}' for p in c.unrecorded)})")
+                self.problem("failed", f"copy {c.n} was ended by the driver")
+            else:
+                lines.append(f"copy {c.n} exit: not started")
             return lines
         lines.append(f"copy {c.n} pid: {c.popen.pid}")
         code = c.exit
         lines.append(f"copy {c.n} exit: {code}" + (" (ended by the driver)" if c.ended_by_driver else ""))
+        # (M10: redundant by design: every route into end_all with a live copy has recorded its own problem already, see
+        # end_all; kept so that the verdict never depends on that holding)
         if c.ended_by_driver:
             self.problem("failed", f"copy {c.n} was ended by the driver")
         elif code != 0:
@@ -911,25 +1045,46 @@ class Run:
                 self.problem("not judged", f"no socket line for copy {c.n}")
         return lines
 
+    def phase_error(self, phase, e):
+        """An error inside one phase of the ending: a problem line, and its traceback in the verdict file (M1)."""
+        self.problem("failed", f"{phase}: driver error: {''.join(traceback.format_exception_only(e)).strip()}")
+        self.error_text = (self.error_text or "") + f"({phase})\n" + traceback.format_exc()
+
     def finish(self):
-        for name in ("SIGINT", "SIGBREAK"):  # the ending is not interrupted again (the job ends the copies if the driver dies)
-            if hasattr(signal, name):
-                signal.signal(getattr(signal, name), signal.SIG_IGN)
-        self.end_all()
-        listing, problems = self.leftovers()
-        self.problems += problems
+        """The end of every run, called first thing in execute's final block after interrupts are ignored there: each phase
+        (ending, listing, judging, writing) turns its own error into a problem line, so NAME_pair.txt is written on every path
+        after a launch; only an error of the writing itself leaves the printed verdict as the record."""
+        try:
+            self.end_all()
+        except (Exception, KeyboardInterrupt) as e:
+            self.phase_error("ending the copies", e)
+        listing = ["processes at the end: not listed (the listing failed; see the problems)"]
+        try:
+            listing, problems = self.leftovers()
+            self.problems += problems
+        except (Exception, KeyboardInterrupt) as e:
+            self.phase_error("listing the processes", e)
         copy_lines = []
         for c in self.copies:
-            copy_lines += self.judge_copy(c)
+            try:
+                copy_lines += self.judge_copy(c)
+            except (Exception, KeyboardInterrupt) as e:
+                copy_lines.append(f"copy {c.n}: not judged (driver error; see the problems)")
+                self.phase_error(f"judging copy {c.n}", e)
         verdict, code = decide(self.problems)
         body = [verdict] + [f"problem: {kind}: {text}" for kind, text in self.problems] + copy_lines + self.step_lines + listing
         if self.error_text:
             body += ["driver error:"] + self.error_text.rstrip().splitlines()
         body.append(f"driver ran {time.monotonic() - self.t0:.1f} s")
-        with open(self.verdict_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(body) + "\n")
-        print(verdict, flush=True)
-        print(f"verdict file {self.verdict_path}", flush=True)
+        try:
+            write_verdict(self.verdict_path, "\n".join(body) + "\n")
+            where = f"verdict file {self.verdict_path}"
+        except (Exception, KeyboardInterrupt) as e:
+            self.phase_error("writing the verdict file", e)
+            verdict, code = decide(self.problems)
+            where = f"verdict file {self.verdict_path} NOT written: {self.problems[-1][1]}"
+        say(verdict)
+        say(where)
         return code
 
     def execute(self):
@@ -947,6 +1102,8 @@ class Run:
             self.play()
         except Refusal as e:
             self.problem("refused", str(e))
+        except NotJudged as e:
+            self.problem("not judged", str(e))
         except StepFailure as e:
             self.problem("failed", f"{self.label}: {e}")
         except KeyboardInterrupt:
@@ -955,6 +1112,7 @@ class Run:
             self.problem("failed", f"{self.label}: driver error: {''.join(traceback.format_exception_only(e)).strip()}")
             self.error_text = traceback.format_exc()
         finally:
+            ignore_interrupts()  # first: a second Ctrl-C cannot cut the ending short (M1)
             code = self.finish()
         return code
 
@@ -985,7 +1143,11 @@ def main(argv=None):
     ap.add_argument("--timeout", type=float, default=1800, help="the whole run's limit in seconds")
     ap.add_argument("--take-timeout", type=float, default=30, help="seconds a copy has to take a request (and to log it)")
     ap.add_argument("--quit-grace", type=float, default=60, help="seconds a copy has to end after it took its quit")
+    ap.add_argument("--stall-timeout", type=float, default=60,
+                    help="seconds a frames step waits while a copy's shown frame does not advance (default 60)")
     a = ap.parse_args(argv)
+    # The paths R12 checks, as the caller gave them (a UNC or device spelling is refused on this text).
+    a.given = {opt: getattr(a, opt) for opt in ("userdata", "userdata_1", "userdata_2", "runs", "cache")}
     # Every path is the caller's: made absolute here, since each copy runs in its exe's folder (R12 resolves its own).
     for opt in ("exe", "runs", "scenario", "cache"):
         setattr(a, opt, os.path.abspath(getattr(a, opt)))

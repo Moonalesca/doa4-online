@@ -17,7 +17,7 @@ Like the real game (a GUI program, no console) it ignores console Ctrl-C / Ctrl-
 own CPU mask at start (fake_game.process_affinity) and reports the mask it ends with.
 
 It reports what it received into <run>/fake_report.txt (the run folder is the parent of DOA4_NP_DIR): its pid and parent
-pid, arguments, cwd, every DOA4_ variable, the SDL controller variable, the STARTUPINFO its creator passed (read from the
+pid, arguments, cwd, every DOA4_, REX_ and SPDLOG_ variable, the SDL controller variable, the STARTUPINFO its creator passed (read from the
 parent cmd.exe, which the tool started: fake_game.startup_info), whether it sits in a visible console, and its CPU mask.
 
 Bad days (comma-separated suffixes of the run folder's name, e.g. FAKE_RP_NO_MUTE=_2 for copy 2 of a pair):
@@ -33,6 +33,7 @@ Bad days (comma-separated suffixes of the run folder's name, e.g. FAKE_RP_NO_MUT
   FAKE_RP_NO_FIXES      the recording's meta text has no fixes= line
   FAKE_RP_CHILD         starts a child process that waits 60 s (its pid goes into fake_report.txt as "child <pid>") and
                         otherwise runs and quits cleanly: a process of the copy's tree that outlives the copy
+  FAKE_RP_STALL         writes no digest row after frame 60 (out/digest.d4d stops advancing) and otherwise runs on
 FAKE_RP_FIXES_TEXT (every copy): the fixes= value the meta text holds instead of DOA4_NP_FIX (the game names its fix set
 itself, det::FixSetName, so the line can differ from the variable).
 Pacing: FAKE_RP_FPS (default 120). FAKE_RP_LIFETIME (default 90 s): an orphan ends itself (exit 9).
@@ -51,6 +52,7 @@ import fake_game  # noqa: E402  (startup_info, process_affinity, console_window)
 
 TITLE_FRAME = 20
 CRASH_FRAME = 30
+STALL_FRAME = 60  # FAKE_RP_STALL: the last frame whose digest row is written
 AFTER_QUIT_S = 0.3
 REGIONS = [("game_obj", 0x8320D110, 0x63B0), ("frame_ctr", 0x831013E4, 4)]
 
@@ -97,7 +99,9 @@ def report():
              f"startup {startup}", f"console-window {fake_game.console_window()}",
              f"affinity {fake_game.process_affinity():#x}",
              f"env SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT={os.environ.get('SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT', '(unset)')}"]
-    lines += [f"env {k}={v}" for k, v in sorted(os.environ.items()) if k.startswith("DOA4_")]
+    # every DOA4_ variable, and the game's own log variables (REX_*, SPDLOG_*: sdk logging.cpp reads REX_LOG_LEVEL and
+    # SPDLOG_LEVEL, which can hide the info lines the verdict needs)
+    lines += [f"env {k}={v}" for k, v in sorted(os.environ.items()) if k.upper().startswith(("DOA4_", "REX_", "SPDLOG_"))]
     if listed("FAKE_RP_CHILD"):
         import subprocess
         child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"], stdin=subprocess.DEVNULL,
@@ -239,7 +243,8 @@ def main():
     while True:
         f = frame
         frame += 1
-        digest.write(struct.pack("<II", f, 0) + struct.pack("<2Q", 1000 + f, 2000 + f))
+        if not (listed("FAKE_RP_STALL") and f > STALL_FRAME):
+            digest.write(struct.pack("<II", f, 0) + struct.pack("<2Q", 1000 + f, 2000 + f))
         rec.write(bytes(52))
         if f % 60 == 0:
             digest.flush()

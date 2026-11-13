@@ -4,21 +4,31 @@ Scenarios for tools/rp_pair.py, the pair driver of the retail DOA ONLINE proof
   py -3 -I tools/rp_pair.py NAME --exe EXE --runs DIR --scenario FILE [--solo] [--rp log|on] [--fix LIST] [--ping MS]
       [--poke-copy 1|2 --poke FRAME] [--stats-copy N=empty] [--userdata DIR] [--userdata-1 DIR] [--userdata-2 DIR]
       [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME] [--cache DIR]
-      [--timeout S] [--take-timeout S] [--quit-grace S]
+      [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S]
 
 Real runs use --exe C:/Users/fsop1/doa4/np_runs/rp/bin/dead_or_alive_4.exe (bin/snapshot.txt names the build).
 Defaults: --userdata <DOA4_ROOT>/np_phase0/ud_pristine, --cache <DOA4_ROOT>/np_runs/rp/cache, --index-1 1, --index-2 2,
---name-1 PLAYER1, --name-2 PLAYER2, --fix none, --timeout 1800, --take-timeout 30, --quit-grace 60.
+--name-1 PLAYER1, --name-2 PLAYER2, --fix none, --timeout 1800, --take-timeout 30, --quit-grace 60, --stall-timeout 60.
+
+Do not run the checks' rp_pair section (tests/tools/test_np_tools.py) while a real rp_pair.py run is going: the checks start
+decoy processes named dead_or_alive_4.exe, deadlock.exe and RocketLeague.exe, which make that run refuse or end as
+"not judged".
 
 What each copy gets
 -------------------
-The caller's environment with every DOA4_ variable removed, then DOA4_NP=record, DOA4_NP_DIR=<run>/out,
-DOA4_NP_FIX=<--fix or none>, DOA4_NP_SEED=7, DOA4_NP_SCRIPT=<run>/start.txt (only "connect 0 1": user 0 plugged in, no
-input), SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT=0x0000/0x0000 (no real controller is opened, whatever the caller set) and,
+The caller's environment with every DOA4_, REX_ and SPDLOG_ variable removed (REX_LOG_LEVEL or SPDLOG_LEVEL would hide the
+game's info lines the verdict reads), then DOA4_NP=record, DOA4_NP_DIR=<run>/out,
+DOA4_NP_FIX=<--fix or none>, DOA4_NP_SEED=7, DOA4_NP_SCRIPT=<run>/start.txt ("connect 0 1", and no input),
+SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT=0x0000/0x0000 (no real controller is opened, whatever the caller set) and,
 with --rp, DOA4_RP, DOA4_RP_INDEX, DOA4_RP_NAME, DOA4_RP_DIR=<DIR>/NAME_meet (both copies), and under --rp on the
 DOA4_RP_PING / DOA4_RP_POKE / DOA4_RP_STATS of the options. Arguments: --game_data_root, --user_data_root=<run>/ud,
 --log_file=<run>/game.log, --audio_mute=true, --cache_path=<--cache>. Started directly from the exe, minimized without
 activation; the run has no session quit frame, so a copy runs until a `quit` step (or the driver) ends it.
+
+User 1's pad (ruling R25): a copy starts with user 0's pad only. The start script's "connect 0 1" line has no effect,
+because a script without frame lines never applies its connect mask (src/net/np_core.cpp:266-274, InputQueue::Append: the
+mask reaches the queue only through queued frames). So a scenario that needs user 1's pad begins its first pad step with
+"connect 0 1;", e.g. "1 pad connect 0 1; 30 -". This is read from the code and has not been run yet.
 
 Scenario files
 --------------
@@ -40,7 +50,9 @@ One step per line; blank lines and lines starting with # are skipped. A step nam
       Read positions (R15): each copy keeps a position per watched file. The first wait on a file reads it from its start;
       every later wait on that file reads only the lines after the line its previous SUCCESSFUL wait matched. So an event
       that repeats can be waited for twice (each wait takes the next occurrence), and a line already passed is not seen
-      again. A wait that times out moves nothing.
+      again. A wait that times out moves nothing. A watched file must only be appended to: if it becomes shorter than the
+      position (rewritten), the next wait reads it again from its start (line numbers too); a rewrite that is not shorter
+      than the position is not noticed, and the first line read can then be a fragment.
       out/live_calls.log folds repeated calls: the first two calls of a run of identical lines are written at once, the
       rest only as a "(repeated: ...)" summary every 600 game frames, when the run ends and at the quit; a wait on a
       repeating call sees its first occurrence at once and a summary only later. Its f= is the game's own frame count,
@@ -58,7 +70,8 @@ One step per line; blank lines and lines starting with # are skipped. A step nam
       poll (0.1 s, about 6 frames). A request written by the next step is read at the session's next request poll (every
       15 frames, np_session.cpp OnFrame). A step after `frames n` therefore lands between about n - 60 and n + 80 frames
       after the session's frame at the start of the `frames` step, never before the frame the file showed plus n. For
-      exact spacing use idle pad lines.
+      exact spacing use idle pad lines. The step fails when a copy's shown frame has not advanced at all for
+      --stall-timeout seconds (default 60; the file shows a new frame about once a second while the session runs).
   1|2|both quit
       Writes out/np_ctl.on with "quit"; the session quits at the frame it reads it ("quit at frame N: quit frame"), and the
       step ends when the copy's process has ended, within --quit-grace seconds of the take (the real game ends about 5 s,
@@ -70,25 +83,48 @@ every request must be taken within --take-timeout. Requests are read only every 
 
 Every step addressed to a copy that has already ended fails; a copy that ends before a quit step reached it fails the run at
 once; a scenario that ends with a copy still running fails the run (the driver ends that copy). Every wait has its own
-timeout, and --timeout bounds the whole run.
+limit: a `wait` its seconds, a request --take-timeout, a `quit` --quit-grace, a `frames` step --stall-timeout (while the
+shown frame does not move); --timeout bounds the whole run.
+
+While the run goes, every poll (0.1 s) lists the running processes: a dead_or_alive_4.exe the driver did not start, or
+deadlock.exe / RocketLeague.exe, that appears ends the copies at once with "verdict not judged: <image> pid <n> started
+during the run" (the user may be playing; the driver never ends that process).
 
 The verdict
 -----------
 <DIR>/NAME_pair.txt starts with the verdict line:
   verdict ok
   verdict refused: <why>        (exit 2)
-  verdict not judged: <why>     (exit 1): mute not shown / switch not applied for copy N / no socket line for copy N
+  verdict not judged: <why>     (exit 1): mute not shown / switch not applied for copy N / no socket line for copy N /
+                                          <image> pid <n> started during the run
   verdict failed: <why>         (exit 1): a step, a judge, an exit code, a copy the driver had to end, a leftover process
 then every problem ("problem: <kind>: <text>"; the verdict is decided from this one list: the first refusal, else the first
 not-judged problem, else the first failure), then per copy: pid, exit code, np_run.judge's result, the fixes= line of
 out/rec.d4r's meta text, the CPU mask read back from the process, the [doa4][RP] audio_mute line, with --rp the switch line
 (the DOA ONLINE block is lifted, or the copy's refusal line), under --rp on the socket line
 "[doa4][RP] socket: copy <index> guest 10.99.0.<index>:1000 host 127.0.0.1:<7300 + index>"; then one line per step and copy
-(what was matched or read, and when), and a process listing after the end. Exit 0 only for ok.
+(what was matched or read, and when), and a process listing after the end. Exit 0 only for ok. The file is written on
+every path after a launch: an error while the copies are ended, listed or judged becomes a "problem: failed: <phase>:
+driver error: ..." line; only an error writing the file itself leaves the printed verdict (and exit 1) as the record.
 
-Refusals before anything (nothing is created or started; the verdict is printed): equal indexes (equal ports), an index
-outside 1-2, an invalid or repeated name, a save at or inside <DOA4_ROOT>/userdata (by path only: that folder is never
-opened), a missing exe or save, a scenario error (with its line number), options that need --rp on, a bad CPU mask, an
-existing run folder or verdict file, a non-empty NAME_meet, and a running dead_or_alive_4.exe this driver did not start or
-deadlock.exe / RocketLeague.exe (named with pid and path). The game processes are listed again before every launch; a
-refusal after copy 1 started ends copy 1 and writes the verdict file.
+Refusals before anything (nothing is created or started): equal indexes (equal ports), an index outside 1-2, an invalid or
+repeated name, a missing exe or save, a scenario error (with its line number), options that need --rp on, a bad CPU mask,
+an existing run folder or verdict file, a non-empty NAME_meet, and a running dead_or_alive_4.exe this driver did not start
+or deadlock.exe / RocketLeague.exe (named with pid and path). Such a refusal prints the verdict line and writes NO
+NAME_pair.txt, so the same command can run again once the cause is gone: then the exit code 2 and the printed
+"verdict refused: ..." line are the verdict. The game processes are listed again before every launch; a refusal after copy
+1 started ends copy 1 and writes the verdict file.
+
+The user's save (R12) is refused the same way, by path only (the folder is never opened, listed or copied): a --userdata,
+--userdata-1, --userdata-2, --runs or --cache value that is, or is inside, userdata under DOA4_ROOT or userdata under the
+folder that holds this repository's worktree (whatever DOA4_ROOT says), compared case-insensitively after resolving '..',
+relative paths, symbolic links and junctions; and any of those values that starts with two slashes of either kind (a UNC
+or device spelling such as //?/C:/..., //./C:/... or //localhost/C$/...: the driver has no use for one). Not detected: a
+drive letter mapped onto the folder (subst, a mapped network drive) or any other alias of it that is neither a link nor a
+UNC or device spelling; the --exe and --scenario paths are not checked.
+
+Process safety: the driver joins a job object of its own (kill on close) before it starts anything, so every process it
+creates is a member from its creation and a driver that is killed takes its copies with it. It ends a copy through the
+process handle it holds, and every other process only as a member of its job (each member pid is opened and IsProcessInJob
+confirms the opened process is in the driver's job before it is ended). A job that cannot be queried is a problem in the
+verdict, never "nothing left". Nothing is ended by image name or by parent pid, and no helper process is started for it.

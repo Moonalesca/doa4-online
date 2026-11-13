@@ -4425,9 +4425,8 @@ def rp_setup(root):
     return droot, ud, os.path.join(root, "cache")
 
 
-def rp_run(root, name, scenario, *args, driver=None, timeout=180, cwd=None, runs=None, **env):
-    """rp_pair.py end to end on the stand-in; (exit code or None, output, runs folder). Later options override the defaults
-    (argparse keeps the last value). cwd: the driver's working folder; runs: the --runs value (default <root>/rruns)."""
+def rp_cmd(root, name, scenario, *args, driver=None, runs=None, **env):
+    """(command, environment, runs folder) of an rp_pair.py run on the stand-in (see rp_run)."""
     droot, ud, cache = rp_setup(root)
     runs = runs or os.path.join(root, "rruns")
     scen = os.path.join(root, f"{name}_scenario.txt")
@@ -4436,12 +4435,40 @@ def rp_run(root, name, scenario, *args, driver=None, timeout=180, cwd=None, runs
     cmd = [sys.executable, "-I", driver or os.path.join(TOOLS, "rp_pair.py"), name, "--exe", RP_FAKE, "--runs", runs,
            "--scenario", scen, "--userdata", ud, "--cache", cache, "--take-timeout", "5", "--quit-grace", "10",
            "--timeout", "60", *args]
+    return cmd, stand_in_env(DOA4_ROOT=droot, RP_SEAM_TOOLS=TOOLS, **env), runs
+
+
+def rp_run(root, name, scenario, *args, driver=None, timeout=180, cwd=None, runs=None, **env):
+    """rp_pair.py end to end on the stand-in; (exit code or None, output, runs folder). Later options override the defaults
+    (argparse keeps the last value). cwd: the driver's working folder; runs: the --runs value (default <root>/rruns)."""
+    cmd, run_env, runs = rp_cmd(root, name, scenario, *args, driver=driver, runs=runs, **env)
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, env=stand_in_env(DOA4_ROOT=droot, RP_SEAM_TOOLS=TOOLS, **env),
-                           timeout=timeout, cwd=cwd)
+        p = subprocess.run(cmd, capture_output=True, text=True, env=run_env, timeout=timeout, cwd=cwd,
+                           creationflags=RP_NO_WINDOW)
         return p.returncode, p.stdout + p.stderr, runs if cwd is None else os.path.join(cwd, runs)
     except subprocess.TimeoutExpired as e:
         return None, f"the driver did not return within {timeout} s: {e}", runs
+
+
+def rp_ns(root, **over):
+    """The options of an in-process rp_pair.Run (main's defaults, every path under the test's temp folder)."""
+    import types
+    ns = dict(name="u", exe=RP_FAKE, runs=os.path.join(root, "uruns"), scenario="", solo=True, rp=None, fix=None, ping=None,
+              poke_copy=None, poke=None, stats_copy=None, userdata=os.path.join(root, "pristine"), userdata_1=None,
+              userdata_2=None, mask_1=None, mask_2=None, index_1="1", index_2="2", name_1="PLAYER1", name_2="PLAYER2",
+              cache=os.path.join(root, "cache"), timeout=30.0, take_timeout=5.0, quit_grace=10.0, stall_timeout=60.0)
+    ns.update(over)
+    return types.SimpleNamespace(**ns)
+
+
+def rp_users_files(root, name):
+    """Every file called `name` under the test's temp folder (a planted file of the user's save must exist only where it was
+    planted: nothing copied it). Links and junctions are not followed (a junction to the planted folder is not a copy)."""
+    found = []
+    for d, dirs, fs in os.walk(root):
+        dirs[:] = [x for x in dirs if not (os.path.islink(os.path.join(d, x)) or os.path.isjunction(os.path.join(d, x)))]
+        found += [os.path.normcase(os.path.join(d, f)) for f in fs if f == name]
+    return sorted(found)
 
 
 def rp_text(path):
@@ -4560,7 +4587,8 @@ def test_rp_pair_env(root):
     code, out, runs = rp_run(root, "env", "both quit\n", "--rp", "on", "--fix", "fixA", "--ping", "40", "--poke-copy", "2",
                              "--poke", "500", "--stats-copy", "1=empty", "--userdata-2", other, "--name-1", "ABCDEFGHIJKLMNO",
                              "--name-2", "ZZ9", DOA4_NP_QUIT="5", DOA4_FOO="bar", DOA4_RP_HASH_SESSION="1", DOA4_NP_FIX="all",
-                             DOA4_NP_SHOTS="3", SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT="0x045e/0x028e")
+                             DOA4_NP_SHOTS="3", SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT="0x045e/0x028e",
+                             REX_LOG_LEVEL="error", REX_PRESENT_CALL_LOG="1", SPDLOG_LEVEL="off", Rex_Mixed_Case="1")
     v = rp_verdict(runs, "env")
     check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair env: the run is ok: exit {code}\n{v}\n{out}")
     meet = os.path.join(runs, "env_meet")
@@ -4574,6 +4602,10 @@ def test_rp_pair_env(root):
         got = {k[4:]: val for k, val in rep.items() if k.startswith("env DOA4_")}
         paths = {k: got.pop(k, None) for k in ("DOA4_NP_DIR", "DOA4_NP_SCRIPT", "DOA4_RP_DIR")}
         check(got == want, f"rp_pair env: copy {n} has exactly its own DOA4_ values (caller's removed): {got}")
+        # M5 (review of Task 3): the caller's REX_ and SPDLOG_ variables (the game's log level, which can hide the info
+        # lines the verdict needs) are removed like DOA4_ ones; the stand-in reports every REX_ and SPDLOG_ variable it got
+        logvars = sorted(k for k in rep if k.upper().startswith(("ENV REX_", "ENV SPDLOG_")))
+        check(rep != {} and logvars == [], f"rp_pair env: copy {n} gets none of the caller's REX_ / SPDLOG_ variables: {logvars}")
         check(rp_same(paths["DOA4_NP_DIR"], os.path.join(run, "out")), f"rp_pair env: copy {n} DOA4_NP_DIR is its out folder: {paths['DOA4_NP_DIR']}")
         check(rp_same(paths["DOA4_RP_DIR"], meet), f"rp_pair env: copy {n} DOA4_RP_DIR is NAME_meet: {paths['DOA4_RP_DIR']}")
         script = paths["DOA4_NP_SCRIPT"] or ""
@@ -4710,10 +4742,89 @@ def test_rp_pair_user_save(root):
     shutil.copytree(ud, near)
     mod = rp_mod()
     usp = getattr(mod, "user_save_problem", None)
-    check(usp is not None and usp(near, droot) is None and usp(user, droot) is not None and usp(os.path.join(link, "sub"), droot) is not None,
-          "rp_pair user_save_problem: userdata_copy is fine, userdata and a junction into it are not")
+
+    def usp_of(path, roots):
+        try:
+            return usp(path, roots) if usp else "missing"
+        except Exception as e:
+            return f"raised {e!r}"
+    check(usp is not None and usp_of(near, [droot]) is None and usp_of(user, [droot]) not in (None, "missing")
+          and usp_of(os.path.join(link, "sub"), [droot]) not in (None, "missing") and usp_of(user, [os.path.join(root, "x"), droot]) is not None,
+          "rp_pair user_save_problem: userdata_copy is fine, userdata and a junction into it are not (under any of the roots)")
     if os.path.exists(link):
         os.rmdir(link)  # the junction only (rmdir never follows it)
+    # I2 and M6 (review of Task 3): a UNC or device spelling of a save, run or cache folder (two slashes of either kind first)
+    # is refused before anything is touched; --runs and --cache at or inside the user's folder are refused like a save; the
+    # user's planted file is never copied anywhere
+    planted = os.path.join(user, "B13EBABEBABEBABE", "users_own.bin")
+    os.makedirs(os.path.dirname(planted))
+    with open(planted, "wb") as f:
+        f.write(b"the user's save")
+    bs = os.sep
+    drive, rest = os.path.splitdrive(user)
+
+    def spell(path, kind):
+        if kind == "long":
+            return bs + bs + "?" + bs + path
+        if kind == "device":
+            return bs + bs + "." + bs + path
+        if kind == "admin":
+            d, r = os.path.splitdrive(path)
+            return bs + bs + "localhost" + bs + d[0] + "$" + r
+        return "//?/" + path.replace(bs, "/")  # forward slashes
+    cases = [("us_long", ("--userdata", spell(user, "long")), ("--userdata", "UNC")),
+             ("us_dev", ("--userdata", spell(user, "device")), ("--userdata", "UNC")),
+             ("us_adm", ("--userdata", spell(user, "admin")), ("--userdata", "UNC")),
+             ("us_l1", ("--userdata-1", spell(os.path.join(user, "sub"), "long")), ("--userdata-1", "UNC")),
+             ("us_f2", ("--userdata-2", spell(user, "fwd")), ("--userdata-2", "UNC")),
+             ("rn_ud", ("--runs", os.path.join(user, "runs")), ("--runs", "user's save")),
+             ("ca_ud", ("--cache", os.path.join(user, "cache")), ("--cache", "user's save")),
+             ("ca_udup", ("--cache", user.upper()), ("--cache", "user's save")),
+             ("rn_unc", ("--runs", spell(os.path.join(root, "runs_unc"), "long")), ("--runs", "UNC")),
+             ("ca_unc", ("--cache", spell(os.path.join(root, "cache_unc"), "admin")), ("--cache", "UNC"))]
+    for name, args, needles in cases:
+        code, out, made = rp_refused(root, name, "both quit\n", *args)
+        check(code == 2 and "verdict refused: " in out and all(n in out for n in needles),
+              f"rp_pair R12 {name}: refused naming {needles}: exit {code}\n{out}")
+        check(rp_nothing_made(made, name), f"rp_pair R12 {name}: nothing created: {made}")
+    check(sorted(os.listdir(user)) == ["B13EBABEBABEBABE", "sub"] and not os.path.exists(os.path.join(root, "runs_unc"))
+          and not os.path.exists(os.path.join(root, "cache_unc")),
+          f"rp_pair R12: no run or cache folder was created in the user's folder or through a UNC spelling: {sorted(os.listdir(user))}")
+    check(rp_users_files(root, "users_own.bin") == [os.path.normcase(planted)],
+          f"rp_pair R12: the user's planted file was never copied: {rp_users_files(root, 'users_own.bin')}")
+    # the second protected folder: userdata beside this repository's worktree, whatever DOA4_ROOT says. A copy of the driver
+    # in <root>/fakedoa4/wtx/tools protects <root>/fakedoa4/userdata while DOA4_ROOT is <root>/doa4root (the real folder
+    # beside the real worktree is never named, so a mutant that drops the check can only copy this planted file)
+    tools_copy = os.path.join(root, "fakedoa4", "wtx", "tools")
+    os.makedirs(tools_copy)
+    for f in ("rp_pair.py", "np_run.py"):
+        shutil.copy(os.path.join(TOOLS, f), tools_copy)
+    user2 = os.path.join(root, "fakedoa4", "userdata")
+    planted2 = os.path.join(user2, "B13EBABEBABEBABE", "users_own2.bin")
+    os.makedirs(os.path.dirname(planted2))
+    with open(planted2, "wb") as f:
+        f.write(b"the user's save, beside the worktree")
+    driver2 = os.path.join(tools_copy, "rp_pair.py")
+    for name, args, needle in (("r2_ud", ("--userdata", user2), "--userdata"),
+                               ("r2_sub", ("--userdata-2", os.path.dirname(planted2)), "--userdata-2"),
+                               ("r2_rn", ("--runs", os.path.join(user2, "runs")), "--runs"),
+                               ("r2_ca", ("--cache", os.path.join(user2, "cache")), "--cache")):
+        code, out, made = rp_refused(root, name, "both quit\n", *args, driver=driver2)
+        check(code == 2 and "verdict refused: " in out and needle in out and "user's save" in out,
+              f"rp_pair R12 second root {name}: refused naming {needle}: exit {code}\n{out}")
+        check(rp_nothing_made(made, name), f"rp_pair R12 second root {name}: nothing created: {made}")
+    check(sorted(os.listdir(user2)) == ["B13EBABEBABEBABE"] and rp_users_files(root, "users_own2.bin") == [os.path.normcase(planted2)],
+          f"rp_pair R12 second root: nothing created in it, its planted file never copied: {sorted(os.listdir(user2))} "
+          f"{rp_users_files(root, 'users_own2.bin')}")
+    # control: the copied driver runs well from a save outside both protected folders
+    code, out, runs = rp_run(root, "r2_ok", "both quit\n", "--solo", driver=driver2)
+    check(code == 0 and rp_first(rp_verdict(runs, "r2_ok")) == "verdict ok", f"rp_pair R12 second root: the copied driver runs (control): exit {code}\n{out}")
+    sr = getattr(mod, "save_roots", None)
+    roots = [os.path.normcase(os.path.abspath(r)) for r in (sr() if sr else [])]
+    droot_mod = getattr(getattr(mod, "np_run", None), "DOA4_ROOT", None)
+    check(droot_mod is not None and os.path.normcase(os.path.dirname(os.path.dirname(TOOLS))) in roots
+          and os.path.normcase(os.path.abspath(droot_mod)) in roots,
+          f"rp_pair save_roots: DOA4_ROOT and the folder holding this worktree: {roots}")
 
 
 def rp_decoy(root, image):
@@ -4723,7 +4834,7 @@ def rp_decoy(root, image):
     exe = os.path.join(folder, image)
     shutil.copy(os.path.join(os.environ.get("SystemRoot", "C:/Windows"), "System32", "PING.EXE"), exe)
     p = subprocess.Popen([exe, "-n", "60", "127.0.0.1"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL)
+                         stderr=subprocess.DEVNULL, creationflags=RP_NO_WINDOW)
     return p, exe
 
 
@@ -4735,7 +4846,7 @@ def test_rp_pair_foreign(root):
         try:
             time.sleep(0.5)
             listed = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {image}", "/FO", "CSV", "/NH"], capture_output=True,
-                                    text=True).stdout
+                                    text=True, creationflags=RP_NO_WINDOW).stdout
             check(p.poll() is None and f'"{p.pid}"' in listed, f"rp_pair foreign {image}: the decoy runs under that image name (fixture precondition)\n{listed}")
             name = f"fg{i}"
             code, out, made = rp_refused(root, name, "both quit\n")
@@ -4758,6 +4869,45 @@ def test_rp_pair_foreign(root):
     lp = getattr(mod, "list_processes", None)
     mine = [p for p in (lp() if lp else []) if p[0] == os.getpid()]
     check(len(mine) == 1 and mine[0][2].lower().endswith(".exe"), f"rp_pair list_processes: this process is listed by image name: {mine}")
+
+
+def test_rp_pair_midrun_game(root):
+    # M7 (review of Task 3): a watched game the driver did not start that appears DURING the run ends the copies at once and
+    # makes the verdict "not judged: <image> pid <n> started during the run"; the driver ends none of the user's processes
+    for i, image in enumerate(("deadlock.exe", "dead_or_alive_4.exe")):
+        name = f"mg{i}"
+        cmd, env, runs = rp_cmd(root, name, "both wait game.log:never there 20\n", "--timeout", "40")
+        drv = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, creationflags=RP_NO_WINDOW)
+        decoy = None
+        try:
+            logs = [os.path.join(runs, f"{name}_{n}", "game.log") for n in (1, 2)]
+            end = time.monotonic() + 20
+            while time.monotonic() < end and not all("audio_mute=true" in rp_text(l) for l in logs) and drv.poll() is None:
+                time.sleep(0.1)
+            check(all("audio_mute=true" in rp_text(l) for l in logs) and drv.poll() is None,
+                  f"rp_pair mid-run {image}: both copies run before the decoy starts (fixture precondition)")
+            decoy, exe = rp_decoy(root, image)
+            t = time.monotonic()
+            try:
+                out, _ = drv.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                out = "(the driver did not return within 60 s)"
+            took = time.monotonic() - t
+            v = rp_verdict(runs, name)
+            want = f"verdict not judged: {image} pid {decoy.pid} started during the run"
+            check(drv.returncode == 1 and rp_first(v) == want, f"rp_pair mid-run {image}: exit 1 and '{want}': exit {drv.returncode}\n{v}\n{out}")
+            check(took < 10, f"rp_pair mid-run {image}: the copies were ended at once, not at the wait's end: {took:.1f} s")
+            pids = rp_pids(runs, name)
+            check(len(pids) == 4 and rp_alive(pids) == [], f"rp_pair mid-run {image}: both copies ended: {pids} alive {rp_alive(pids)}")
+            check(decoy.poll() is None, f"rp_pair mid-run {image}: the decoy still runs (the driver ends only its own)")
+        finally:
+            if decoy is not None:
+                decoy.kill()
+                decoy.wait()
+            if drv.poll() is None:
+                drv.kill()
+                drv.wait()
 
 
 def test_rp_pair_wait_timeout(root):
@@ -4838,6 +4988,34 @@ def test_rp_pair_copy_ends(root):
     v = rp_verdict(runs, "fx")
     check(rp_field(v, 1, "fixes") == "fixes=canonical (out/rec.d4r)", f"rp_pair fixes: copy 1 quotes its own line: {rp_field(v, 1, 'fixes')!r}")
     check(code == 1 and rp_first(v) == "verdict failed: copy 2 has no fixes= line in out/rec.d4r", f"rp_pair fixes: none on copy 2: exit {code}\n{v}\n{out}")
+    # I1: a copy's own child (a member of the driver's job, not a copy) is ended by the driver before the final listing
+    code, out, runs = rp_run(root, "ch", "both quit\n", FAKE_RP_CHILD="_1")
+    v = rp_verdict(runs, "ch")
+    child = rp_report(runs, "ch", 1).get("child", "")
+    check(code == 0 and rp_first(v) == "verdict ok" and child.isdigit() and "processes at the end: none" in v,
+          f"rp_pair: a copy's child is ended through the driver's job before the listing (child {child}): exit {code}\n{v}\n{out}")
+    check(child.isdigit() and rp_alive([int(child)]) == [], f"rp_pair: the copy's child is gone: {child}")
+
+
+def test_rp_pair_stall(root):
+    # M3 (review of Task 3): a `frames` step fails when the copy's shown frame (out/digest.d4d) has not advanced for
+    # --stall-timeout seconds, long before the overall --timeout; a copy whose frames advance is not stopped by it
+    t = time.monotonic()
+    code, out, runs = rp_run(root, "st", "1 frames 100000\n1 quit\n", "--solo", "--stall-timeout", "2", "--timeout", "30",
+                             FAKE_RP_STALL="_1")
+    took = time.monotonic() - t
+    v = rp_verdict(runs, "st")
+    check(code == 1 and rp_first(v).startswith("verdict failed: step 1 (line 1: 1 frames 100000): ") and "has not advanced for 2 s" in rp_first(v),
+          f"rp_pair stall: the frames step fails on the stall limit: exit {code}\n{v}\n{out}")
+    check(took < 20, f"rp_pair stall: the driver returned well before --timeout 30: {took:.1f} s")
+    check(rp_alive(rp_pids(runs, "st", (1,))) == [] and "processes at the end: none" in v, "rp_pair stall: the copy was ended")
+    code, out, runs = rp_run(root, "sa", "1 frames 300\n1 quit\n", "--solo", "--stall-timeout", "2")
+    v = rp_verdict(runs, "sa")
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair stall: a copy whose frames advance passes a 2 s stall limit (control): exit {code}\n{v}\n{out}")
+    help_text = subprocess.run([sys.executable, "-I", os.path.join(TOOLS, "rp_pair.py"), "--help"], capture_output=True, text=True,
+                               creationflags=RP_NO_WINDOW).stdout
+    check("--stall-timeout" in help_text and "default 60" in " ".join(help_text.split()),
+          f"rp_pair stall: --stall-timeout is an option with the default 60 s\n{help_text}")
 
 
 RP_SEAM = """import importlib.util, os, sys
@@ -4871,7 +5049,60 @@ elif seam == "nomask":  # the mask cannot be read back
     mod.process_mask = lambda popen: None
 elif seam == "noterminate":  # ending a job member does nothing (a process the driver cannot end)
     mod.terminate_pid = lambda pid: None
+    if hasattr(mod, "OwnJob"):
+        mod.OwnJob.end_member = lambda self, pid: False
     mod.END_WAIT_S = 2
+elif seam == "endraise":  # ending a copy raises (review of Task 3, M1; end_tree is the name before the fix)
+    def end_raises(*a, **k):
+        raise OSError("seam: the copy could not be ended")
+    for fn in ("end_copy", "end_tree"):
+        setattr(mod, fn, end_raises)
+elif seam == "listraise":  # the listing after the end raises
+    def leftovers_raise(self):
+        raise OSError("seam: the listing failed")
+    mod.Run.leftovers = leftovers_raise
+elif seam == "judgeraise":  # np_run.judge raises
+    def judge_raises(*a, **k):
+        raise ValueError("seam: the judge failed")
+    mod.np_run.judge = judge_raises
+elif seam == "writeraise":  # the verdict file cannot be written
+    def write_raises(path, text):
+        raise OSError("seam: the verdict file cannot be written")
+    mod.write_verdict = write_raises
+elif seam == "sigend":  # a second Ctrl-C (a real SIGINT to the driver) arrives while the copies are being ended
+    import signal
+    for fn in ("end_copy", "end_tree"):
+        real_fn = getattr(mod, fn, None)
+        if real_fn is not None:
+            def interrupted(*a, _real=real_fn, **k):
+                signal.raise_signal(signal.SIGINT)
+                return _real(*a, **k)
+            setattr(mod, fn, interrupted)
+elif seam == "jobfail":  # the driver's job cannot be queried once the run is over
+    failing = [False]
+    real_members = mod.OwnJob.members
+    real_end_all = mod.Run.end_all
+    def members(self):
+        if failing[0]:
+            raise OSError("seam: the job query failed")
+        return real_members(self)
+    def end_all(self):
+        failing[0] = True
+        return real_end_all(self)
+    mod.OwnJob.members = members
+    mod.Run.end_all = end_all
+elif seam == "foreignend":  # a dead_or_alive_4.exe the driver did not start (pid 999999) appears only by the final listing
+    real_list = mod.list_processes
+    real_left = mod.Run.leftovers
+    late = [False]
+    def listing():
+        rows = real_list()
+        return rows + [(999999, 4, "dead_or_alive_4.exe")] if late[0] else rows
+    def leftovers(self):
+        late[0] = True
+        return real_left(self)
+    mod.list_processes = listing
+    mod.Run.leftovers = leftovers
 elif seam.startswith("foreign"):  # from listing N on, a dead_or_alive_4.exe the driver did not start runs (pid 999999)
     real_list = mod.list_processes
     first = int(seam[len("foreign"):])
@@ -4923,6 +5154,11 @@ def test_rp_pair_exits(root):
     every = seam_pids + rp_pids(runs, "sla")
     check(rp_alive(every) == [] and "processes at the end: none" in v,
           f"rp_pair launch then interrupt: the copy the driver never got back was ended before the verdict: {every} alive {rp_alive(every)}\n{v}")
+    # M9 (review of Task 3): the verdict says that copy was started and ended by the driver, not "not started"
+    exit_line = rp_field(v, 1, "exit") or ""
+    check(exit_line.startswith("started and ended by the driver") and str(seam_pids[0] if seam_pids else "none") in exit_line
+          and "copy 1 was ended by the driver" in v,
+          f"rp_pair launch then interrupt: copy 1's exit line says it was started and ended by the driver, naming pid {seam_pids}: {exit_line!r}\n{v}")
     # a game the driver did not start appears after the first listing: refused before copy 1 (listing 2) or before copy 2
     # (listing 3, a refusal after copy 1 started); the verdict names it and copy 1 is ended
     for name, seam_kind in (("sf2", "foreign2"), ("sf3", "foreign3")):
@@ -4935,7 +5171,9 @@ def test_rp_pair_exits(root):
         check(started == ([] if seam_kind == "foreign2" else [1]) and rp_alive(pids) == [],
               f"rp_pair {seam_kind}: copies started {started}, all ended: {pids} alive {rp_alive(pids)}")
     # a game the driver did not start that appears only by the final listing fails an otherwise good run, and is named
-    code, out, runs = rp_run(root, "sf4", "both quit\n", driver=seam, RP_SEAM="foreign4")
+    # (the seam adds it at the final listing itself: since M7 every wait lists the games, so a count of listings no longer
+    # says which one is the last)
+    code, out, runs = rp_run(root, "sf4", "both quit\n", driver=seam, RP_SEAM="foreignend")
     v = rp_verdict(runs, "sf4")
     check(code == 1 and rp_first(v).startswith("verdict failed: a dead_or_alive_4.exe the driver did not start ran at the end: pid 999999")
           and "dead_or_alive_4.exe pid 999999" in (next((l for l in v.splitlines() if l.startswith("processes at the end: ")), "")),
@@ -4954,6 +5192,33 @@ def test_rp_pair_exits(root):
     v = rp_verdict(runs, "snm")
     check(code == 1 and rp_first(v) == "verdict failed: copy 1's CPU mask was never read back" and rp_field(v, 1, "mask") == "not read",
           f"rp_pair: a mask that cannot be read back fails the run: exit {code}\n{v}\n{out}")
+    # M1 (review of Task 3): an error in any phase of the ending (ending the copies, listing, judging, writing) becomes a
+    # problem line; NAME_pair.txt is written on every path after a launch (the writing phase can only print its own error)
+    for name, kind, scenario, needle in (("ser", "endraise", "both wait game.log:audio_mute=true 10\nboth frames 10\n", "seam: the copy could not be ended"),
+                                         ("slr", "listraise", "both quit\n", "seam: the listing failed"),
+                                         ("sjr", "judgeraise", "both quit\n", "seam: the judge failed"),
+                                         ("sjf", "jobfail", "both quit\n", "seam: the job query failed")):
+        code, out, runs = rp_run(root, name, scenario, driver=seam, RP_SEAM=kind)
+        v = rp_verdict(runs, name)
+        problems = [l for l in v.splitlines() if l.startswith("problem: failed: ") and needle in l]
+        check(code == 1 and rp_first(v).startswith("verdict failed: ") and problems != [] and "verdict failed: " in out,
+              f"rp_pair {kind}: exit 1, the verdict file is written and names the error as a problem: exit {code}\n{v}\n{out}")
+        time.sleep(0.5)
+        pids = rp_pids(runs, name)
+        check(len(pids) == 4 and rp_alive(pids) == [], f"rp_pair {kind}: every copy is gone after the driver exits: {pids} alive {rp_alive(pids)}")
+    v = rp_verdict(runs, "sjf")
+    check("processes at the end: none" not in v, f"rp_pair jobfail: a failed job query is never read as 'nothing left'\n{v}")
+    code, out, runs = rp_run(root, "swr", "both quit\n", driver=seam, RP_SEAM="writeraise")
+    check(code == 1 and "verdict failed: " in out and "seam: the verdict file cannot be written" in out
+          and not os.path.exists(os.path.join(runs, "swr_pair.txt")),
+          f"rp_pair writeraise: exit 1, and the printed verdict names the write error: exit {code}\n{out}")
+    # a second Ctrl-C while the copies are ended changes nothing: interrupts are ignored from the top of the final block
+    code, out, runs = rp_run(root, "ssg", "both wait game.log:audio_mute=true 10\nboth frames 10\n", driver=seam, RP_SEAM="sigend")
+    v = rp_verdict(runs, "ssg")
+    check(code == 1 and rp_first(v).startswith("verdict failed: ") and "still running after the last step" in v
+          and "interrupt" not in v.lower(), f"rp_pair sigend: the ending is not interrupted: exit {code}\n{v}\n{out}")
+    pids = rp_pids(runs, "ssg")
+    check(len(pids) == 4 and rp_alive(pids) == [] and "processes at the end: none" in v, f"rp_pair sigend: both copies ended: {pids}")
     # the Ctrl-Break handler turns a console break into the same interrupt
     import signal as sig
     mod = rp_mod()
@@ -4977,13 +5242,17 @@ def test_rp_pair_exits(root):
 
 def test_rp_pair_requests(root):
     # point 3: a request the copy never takes fails the step; the copy's own refusal of pad lines or of a shot fails it
-    for name, scenario, env, needle in (("nt", "1 shot\nboth quit\n", {"FAKE_RP_NEVER_TAKE": "_1"}, "np_shot.on was not taken"),
-                                        ("sf", "1 shot\nboth quit\n", {"FAKE_RP_SHOT_FAIL": "_1"}, "no guest output yet"),
-                                        ("pe", "1 pad bogus\nboth quit\n", {}, "unknown command 'bogus'")):
+    # (each scenario first waits for both mute lines: a step that fails within a fraction of a second could otherwise end
+    # copy 2 before it printed its mute line, and "not judged: mute not shown" would outrank the step failure; the probe of
+    # fix round 1 met that race once)
+    mute = "both wait game.log:audio_mute=true 10\n"
+    for name, scenario, env, needle in (("nt", mute + "1 shot\nboth quit\n", {"FAKE_RP_NEVER_TAKE": "_1"}, "np_shot.on was not taken"),
+                                        ("sf", mute + "1 shot\nboth quit\n", {"FAKE_RP_SHOT_FAIL": "_1"}, "no guest output yet"),
+                                        ("pe", mute + "1 pad bogus\nboth quit\n", {}, "unknown command 'bogus'")):
         code, out, runs = rp_run(root, name, scenario, "--take-timeout", "2", **env)
         v = rp_verdict(runs, name)
-        check(code == 1 and rp_first(v).startswith("verdict failed: step 1 (line 1: 1 ") and needle in rp_first(v),
-              f"rp_pair request {name}: step 1 fails with {needle!r}: exit {code}\n{v}\n{out}")
+        check(code == 1 and rp_first(v).startswith("verdict failed: step 2 (line 2: 1 ") and needle in rp_first(v),
+              f"rp_pair request {name}: step 2 fails with {needle!r}: exit {code}\n{v}\n{out}")
         check(rp_alive(rp_pids(runs, name)) == [], f"rp_pair request {name}: both copies ended")
     mod = rp_mod()
     hand = getattr(mod, "hand_over", None)
@@ -5006,6 +5275,36 @@ def test_rp_pair_requests(root):
         ok = repr(e)
     check(ok is True and rp_text(os.path.join(out_dir, "np_pad.on")) == "60 -\n4 A\n" and sorted(os.listdir(out_dir)) == ["np_pad.on", "np_shot.on"],
           f"rp_pair hand_over: the request is written whole, no temp file left: {ok} {sorted(os.listdir(out_dir))}")
+    # M2 (review of Task 3): the request's own name is created only by the rename of a finished sibling temp file: the file
+    # is never opened under its own name, and at the rename the temp file already holds the whole text and the name is free
+    target = os.path.join(out_dir, "np_ctl.on")
+    opened, renamed = [], []
+    real_rename = os.rename
+
+    def spy_open(path, mode="r", *a, **k):
+        opened.append((os.path.normcase(os.path.abspath(path)), mode))
+        return open(path, mode, *a, **k)
+
+    def spy_rename(src, dst, *a, **k):
+        renamed.append((os.path.normcase(os.path.dirname(os.path.abspath(src))), os.path.normcase(os.path.abspath(dst)),
+                        os.path.exists(dst), rp_text(src)))
+        return real_rename(src, dst, *a, **k)
+    result = None
+    if hand is not None:
+        mod.open = spy_open
+        os.rename = spy_rename
+        try:
+            hand(out_dir, "np_ctl.on", "quit\n", 0.5, lambda: time.sleep(0.05))
+            result = True
+        except Exception as e:
+            result = repr(e)
+        finally:
+            os.rename = real_rename
+            del mod.open
+    on_target = [m for p, m in opened if p == os.path.normcase(target)]
+    check(result is True and on_target == [] and len(opened) >= 1, f"rp_pair hand_over: the request's own name is never opened: {result} {opened}")
+    check(renamed == [(os.path.normcase(out_dir), os.path.normcase(target), False, "quit\n")] and rp_text(target) == "quit\n",
+          f"rp_pair hand_over: one rename of a whole sibling temp file onto a free name: {renamed}")
 
 
 def test_rp_pair_positions(root):
@@ -5040,6 +5339,48 @@ def test_rp_pair_positions(root):
     v = rp_verdict(runs, "pc")
     check(code == 0 and rp_first(v) == "verdict ok" and rp_field(v, 1, "socket") is None,
           f"rp_pair waits on live_calls.log and rp_fight_hash.txt; --rp log needs no socket line: exit {code}\n{v}\n{out}")
+
+
+def test_rp_pair_shorter_file(root):
+    # M8 (review of Task 3): a read position past the end of a file that became shorter (rewritten) reads again from the
+    # file's start, and a wait's line count starts again with it
+    mod = rp_mod()
+    rl = getattr(mod, "read_lines", None)
+    path = os.path.join(root, "w.txt")
+    with open(path, "wb") as f:
+        f.write(b"aaa\nbbb\nccc\n")
+    first = rl(path, 0) if rl else []
+    end = first[-1][0] if first else None
+    with open(path, "wb") as f:
+        f.write(b"x\n")
+    again = rl(path, end) if rl and end is not None else None
+    check(end == 12 and again == [(2, "x")], f"rp_pair read_lines: past the end of a shorter file, from its start: {first} then {again}")
+    with open(path, "ab") as f:
+        f.write(b"y\nzz")
+    check(rl is not None and rl(path, 2) == [(4, "y")], "rp_pair read_lines: an appended file reads on from the position (a partial line waits)")
+    # through a wait: the first wait leaves its position after line 3 of game.log; the log is rewritten with one line; the
+    # next wait finds that line as line 1 (without the reset it would time out)
+    parse = getattr(mod, "parse_scenario", None)
+    run_cls = getattr(mod, "Run", None)
+    got = None
+    if parse is not None and run_cls is not None:
+        steps, errors = parse("1 wait game.log:^ccc$ 2\n1 wait game.log:^x$ 2\n", True)
+        run = run_cls(rp_ns(root), steps)
+        c = run.copies[0]
+        os.makedirs(c.run)
+        with open(os.path.join(c.run, "game.log"), "wb") as f:
+            f.write(b"aaa\nbbb\nccc\n")
+        run.deadline = time.monotonic() + 20
+        try:
+            run.do_wait(1, steps[0])
+            with open(os.path.join(c.run, "game.log"), "wb") as f:
+                f.write(b"x\n")
+            run.do_wait(2, steps[1])
+            got = run.step_lines
+        except Exception as e:
+            got = f"raised {e!r}"
+    check(isinstance(got, list) and len(got) == 2 and "matched game.log line 3 " in got[0] and "matched game.log line 1 " in got[1],
+          f"rp_pair do_wait: after a rewrite the next wait reads the file from its start: {got}")
 
 
 def test_rp_pair_scenario(root):
@@ -5118,7 +5459,9 @@ def test_rp_pair_decide(root):
 
 
 def test_rp_pair_helpers_hidden(root):
-    # point 6: a helper the driver starts to end a process tree opens no console window
+    # point 6 and I1 (review of Task 3): the ending starts no helper process at all (so none can open a window) and walks no
+    # tree by parent pid: a running copy is ended through the process handle the driver holds, every other process only
+    # through the driver's job (end_member). All in this process with stand-ins: no real process is ended here.
     mod = rp_mod()
     calls = []
 
@@ -5133,16 +5476,128 @@ def test_rp_pair_helpers_hidden(root):
         def Popen(self, cmd, **kw):  # noqa: N802
             calls.append((cmd, kw))
             raise OSError("the shim starts nothing")
-    end_tree = getattr(mod, "end_tree", None)
-    if end_tree is not None:
+
+    class Handle:  # a copy's process handle, running until it is killed
+        pid = 4242424
+
+        def __init__(self):
+            self.killed = 0
+            self.code = None
+
+        def poll(self):
+            return self.code
+
+        def kill(self):
+            self.killed += 1
+            self.code = 1
+
+        def wait(self, timeout=None):
+            return self.code
+
+    class Job:  # the driver's job: one member that is not a copy, until end_member ends it
+        def __init__(self):
+            self.left = [5151512]
+            self.ended = []
+
+        def members(self):
+            return list(self.left)
+
+        def end_member(self, pid):
+            self.ended.append(pid)
+            self.left = [p for p in self.left if p != pid]
+            return True
+    result = None
+    run_cls = getattr(mod, "Run", None)
+    if run_cls is not None:
         real = mod.subprocess
+        unsafe = getattr(mod, "terminate_pid", None)
         mod.subprocess = Shim()
+        if unsafe is not None:
+            mod.terminate_pid = lambda pid: calls.append((["terminate_pid", pid], {}))  # (the code before the fix ends by pid)
         try:
-            end_tree(4242424)
+            run = run_cls(rp_ns(root), [])
+            c = run.copies[0]
+            c.popen = Handle()
+            run.job = Job()
+            run.end_all()
+            result = (c.popen.killed, c.ended_by_driver, run.job.ended)
+        except Exception as e:
+            result = f"raised {e!r}"
         finally:
             mod.subprocess = real
-    check(calls and all(kw.get("creationflags", 0) & RP_NO_WINDOW for _, kw in calls) and "taskkill" in calls[0][0][0].lower()
-          and "/T" in calls[0][0], f"rp_pair end_tree: taskkill /T with CREATE_NO_WINDOW: {calls}")
+            if unsafe is not None:
+                mod.terminate_pid = unsafe
+    check(calls == [], f"rp_pair end_all starts no helper process and ends nothing by pid alone: {calls}")
+    check(result == (1, True, [5151512]), f"rp_pair end_all: the copy is ended by its handle (kill once), the other job member "
+          f"through the job: (kills, ended_by_driver, members ended) = {result}")
+    src = rp_text(os.path.join(TOOLS, "rp_pair.py"))
+    check(src != "" and "taskkill" not in src.lower() and mod is not None and not hasattr(mod, "end_tree"),
+          "rp_pair: no taskkill and no tree ending (end_tree) left in the driver")
+
+
+def test_rp_pair_job_members(root):
+    # I1 and M4 (review of Task 3): end_member ends a pid only after IsProcessInJob confirms that the opened process is a member
+    # of the driver's job; a process outside the job is never ended; a pid that is gone is not ended; a job that cannot be
+    # queried raises (a problem in the verdict), never "no members". A job of the test's own, the test process NOT in it.
+    import ctypes
+    mod = rp_mod()
+    own = getattr(mod, "OwnJob", None)
+    ping = os.path.join(os.environ.get("SystemRoot", "C:/Windows"), "System32", "PING.EXE")
+    inside = subprocess.Popen([ping, "-n", "60", "127.0.0.1"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, creationflags=RP_NO_WINDOW)
+    outside = subprocess.Popen([ping, "-n", "60", "127.0.0.1"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, creationflags=RP_NO_WINDOW)
+    job = None
+    try:
+        try:
+            job = own(join=False) if own else None
+        except Exception as e:
+            print("rp_pair OwnJob(join=False):", repr(e))
+        check(job is not None, "rp_pair OwnJob(join=False): a job without the calling process in it")
+
+        def call(fn, *a):  # (every check below is counted whatever the job does: a RED run keeps the count)
+            try:
+                return fn(*a) if job is not None else "no job"
+            except Exception as e:
+                return f"raised {e!r}"
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        assigned = job is not None and k32.AssignProcessToJobObject(job.handle, int(inside._handle))
+        members = call(lambda: job.members())
+        # (the decoy is a console program: the console host Windows starts for it can land in the job too when the assign
+        # wins the race against its start, so the precondition is "inside is a member, outside is not"; the probe met it once)
+        names = {pid: image for pid, _, image in (mod.list_processes() if mod else [])}
+        check(assigned and isinstance(members, list) and inside.pid in members and outside.pid not in members,
+              f"rp_pair OwnJob.members: the assigned process is a member, the other is not (fixture precondition): {assigned} "
+              f"{[(p, names.get(p)) for p in members] if isinstance(members, list) else members}")
+        r_out = call(lambda: job.end_member(outside.pid))
+        time.sleep(0.3)
+        check(r_out is False and outside.poll() is None, f"rp_pair end_member: a process outside the job is not ended: {r_out} {outside.poll()}")
+        r_in = call(lambda: job.end_member(inside.pid))
+        try:
+            inside.wait(5)
+        except subprocess.TimeoutExpired:
+            pass
+        check(r_in is True and inside.poll() is not None, f"rp_pair end_member: the member is ended: {r_in} {inside.poll()}")
+        check(call(lambda: job.end_member(inside.pid)) is False, "rp_pair end_member: a member that is gone is not ended again")
+        call(lambda: job.close())
+        raised = call(lambda: job.members())
+        check(isinstance(raised, str) and raised.startswith(("raised OSError", "raised PermissionError")),
+              f"rp_pair OwnJob.members: a job that cannot be queried raises OSError: {raised!r}")
+        # a query Windows refuses (the handle is a process, not a job) raises too, never "no members"
+        if job is not None:
+            job.handle = int(outside._handle)
+        refused = call(lambda: job.members())
+        if job is not None:
+            job.handle = None  # (never closed through the job: the handle is outside's own)
+        check(isinstance(refused, str) and refused.startswith(("raised OSError", "raised PermissionError")),
+              f"rp_pair OwnJob.members: a query Windows refuses raises OSError: {refused!r}")
+    finally:
+        if job is not None:
+            job.close()
+        for p in (inside, outside):
+            p.kill()
+            p.wait()
 
 
 def main():
