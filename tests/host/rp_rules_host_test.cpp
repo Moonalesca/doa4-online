@@ -249,14 +249,54 @@ int main() {
     on.signin_state = on.xuid = on.name = on.privilege = on.net = on.ui = on.address = on.after = true;
     Members on_xmsg = on;
     on_xmsg.xmsg = true;
+    // round 3: xmsg is set under on when the file gave an xmsg line or the stats read is answered (stats_read not
+    // skipped); with neither (skip stats_read and no xmsg line) it stays empty: the old path
     for (bool x : {false, true}) {
-      CHECK(MembersFor(InstallMode::kOff, false, x) == none);
-      CHECK(MembersFor(InstallMode::kOff, true, x) == none);
-      CHECK(MembersFor(InstallMode::kLog, false, x) == none);
-      CHECK(MembersFor(InstallMode::kLog, true, x) == after_only);
-      CHECK(MembersFor(InstallMode::kOn, false, x) == (x ? on_xmsg : on));
-      CHECK(MembersFor(InstallMode::kOn, true, x) == (x ? on_xmsg : on));
+      for (bool stats : {false, true}) {
+        CHECK(MembersFor(InstallMode::kOff, false, x, stats) == none);
+        CHECK(MembersFor(InstallMode::kOff, true, x, stats) == none);
+        CHECK(MembersFor(InstallMode::kLog, false, x, stats) == none);
+        CHECK(MembersFor(InstallMode::kLog, true, x, stats) == after_only);
+        CHECK(MembersFor(InstallMode::kOn, false, x, stats) == (x || stats ? on_xmsg : on));
+        CHECK(MembersFor(InstallMode::kOn, true, x, stats) == (x || stats ? on_xmsg : on));
+      }
     }
+  }
+  {  // round 3 (review F2): the address hook's answer by route, every route and one outside the three; route values
+     // are the SDK's LiveRoute (0 bind, 1 sendto, 2 recvfrom)
+    CHECK(kRouteBind == 0 && kRouteSendTo == 1 && kRouteRecvFrom == 2);
+    // bind: 127.0.0.1, the game's port 1000 to 7300 + index; port 0 stays 0 (the send path's own bind, review M1)
+    CHECK(AnswerAddress(kRouteBind, {0, 1000}, 1) == (AddressAnswer{AddressKind::kUse, {0x7F000001u, 7301}}));
+    CHECK(AnswerAddress(kRouteBind, {0, 1000}, 2) == (AddressAnswer{AddressKind::kUse, {0x7F000001u, 7302}}));
+    CHECK(AnswerAddress(kRouteBind, {0x0A630002u, 1000}, 2) == (AddressAnswer{AddressKind::kUse, {0x7F000001u, 7302}}));
+    CHECK(AnswerAddress(kRouteBind, {0, 0}, 1) == (AddressAnswer{AddressKind::kUse, {0x7F000001u, 0}}));
+    CHECK(AnswerAddress(kRouteBind, {0xC0A80105u, 5000}, 1) == (AddressAnswer{AddressKind::kUse, {0x7F000001u, 5000}}));
+    // sendto: a mapped destination is used, every other dropped
+    CHECK(AnswerAddress(kRouteSendTo, {0x0A630002u, 1000}, 1) == (AddressAnswer{AddressKind::kUse, {0x7F000001u, 7302}}));
+    CHECK(AnswerAddress(kRouteSendTo, {0x0A630001u, 1000}, 2) == (AddressAnswer{AddressKind::kUse, {0x7F000001u, 7301}}));
+    CHECK(AnswerAddress(kRouteSendTo, {0x0A630002u, 1001}, 1).kind == AddressKind::kDrop);
+    CHECK(AnswerAddress(kRouteSendTo, {0x7F000001u, 7302}, 1).kind == AddressKind::kDrop);
+    CHECK(AnswerAddress(kRouteSendTo, {0xFFFFFFFFu, 1000}, 1).kind == AddressKind::kDrop);
+    // recvfrom: a known sender shown as its guest address, any other as it is
+    CHECK(AnswerAddress(kRouteRecvFrom, {0x7F000001u, 7302}, 1) == (AddressAnswer{AddressKind::kUse, {0x0A630002u, 1000}}));
+    CHECK(AnswerAddress(kRouteRecvFrom, {0x7F000001u, 5000}, 1) == (AddressAnswer{AddressKind::kUse, {0x7F000001u, 5000}}));
+    // a route value outside the three: no answer (the SDK's own path), for every endpoint tried
+    for (int route : {3, -1, 255}) {
+      CHECK(AnswerAddress(route, {0x0A630002u, 1000}, 1) == AddressAnswer{});
+      CHECK(AnswerAddress(route, {0, 1000}, 1).kind == AddressKind::kNoAnswer);
+    }
+    CHECK(AddressAnswer{}.kind == AddressKind::kNoAnswer);
+  }
+  {  // round 3 (review M1): the SDK binds an unbound socket before an answered send, asking the address hook for the
+     // local endpoint with 0.0.0.0:0 (live_endpoint.h)
+    namespace live = rex::kernel::xam::live;
+    CHECK(live::BindBeforeSend(true, false));
+    CHECK(!live::BindBeforeSend(true, true));
+    CHECK(!live::BindBeforeSend(false, false));
+    CHECK(!live::BindBeforeSend(false, true));
+    CHECK(live::kAnyLocal.address == 0u && live::kAnyLocal.port == 0u);
+    const AddressAnswer local = AnswerAddress(kRouteBind, {live::kAnyLocal.address, live::kAnyLocal.port}, 2);
+    CHECK(local == (AddressAnswer{AddressKind::kUse, {0x7F000001u, 0}}));
   }
 
   if (g_failures == 0) {

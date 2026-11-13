@@ -71,6 +71,11 @@ std::string Line(std::string_view line, Answers& a) {
     if (f.size() != 4) return "xmsg takes <app> <message> <result>";
     const auto app = Hex(f[1]), message = Hex(f[2]), result = Hex(f[3]);
     if (!app || !message || !result) return "xmsg numbers are 0x and 1 to 8 hex digits";
+    for (const BuiltIn& b : kBuiltIns) {
+      if ((b.app != 0 || b.message != 0) && b.app == *app && b.message == *message) {
+        return std::string(f[1]) + " " + std::string(f[2]) + " is covered by the built-in answer " + std::string(b.name);
+      }
+    }
     if (!a.xmsg.emplace(std::make_pair(*app, *message), *result).second) return "xmsg key is repeated";
     return {};
   }

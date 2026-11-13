@@ -60,13 +60,13 @@ static bool Refused(std::string_view bytes, int line, std::string_view why) {
 }
 
 int main() {
-  {  // the built-in table: nine names (round 2 added signin_boot and live_connection), unique, each found; only socket
-     // cannot be skipped
+  {  // the built-in table: eleven names (round 2 added signin_boot and live_connection, round 3 stats_read and
+     // stats_rows), unique, each found; only socket cannot be skipped
     std::set<std::string_view> names;
     for (const auto& b : doa4::rp::kBuiltIns) names.insert(b.name);
-    CHECK(names.size() == 9);
+    CHECK(names.size() == 11 && doa4::rp::kBuiltIns.size() == 11);
     for (const char* n : {"signin", "signin_boot", "live_connection", "xuid", "name", "privilege", "xnaddr", "signin_ui",
-                          "socket"}) {
+                          "socket", "stats_read", "stats_rows"}) {
       const auto* b = doa4::rp::FindBuiltIn(n);
       CHECK(b != nullptr && b->name == n);
       CHECK(b != nullptr && b->skippable == (std::string_view(n) != "socket"));
@@ -78,6 +78,27 @@ int main() {
     CHECK(both.problem.empty() && both.Skipped("signin_boot") && both.Skipped("live_connection") &&
           both.Counts() == Counts(3, 0));
     CHECK(doa4::rp::ParseAnswers("skip signin_boot\nskip signin_boot\n").problem.find("repeated") != std::string::npos);
+    // round 3: the stats read's two names, alone and together
+    const doa4::rp::Answers st = doa4::rp::ParseAnswers("skip stats_rows\n");
+    CHECK(st.problem.empty() && st.Skipped("stats_rows") && !st.Skipped("stats_read") && st.Counts() == Counts(1, 0));
+    const doa4::rp::Answers st2 = doa4::rp::ParseAnswers("skip stats_read\nskip stats_rows\n");
+    CHECK(st2.problem.empty() && st2.Skipped("stats_read") && st2.Skipped("stats_rows") && st2.Counts() == Counts(2, 0));
+    // the stats read's key (XGI 0xFB, message 0x000B0021) is covered by stats_read: a result-only line for it is
+    // refused, whether or not stats_read is skipped, however the numbers are spelled
+    const auto* sr = doa4::rp::FindBuiltIn("stats_read");
+    CHECK(sr != nullptr && sr->app == 0xFBu && sr->message == 0x000B0021u);
+    const auto* rows = doa4::rp::FindBuiltIn("stats_rows");
+    CHECK(rows != nullptr && rows->app == 0u && rows->message == 0u);
+    CHECK(Refused("xmsg 0xFB 0xB0021 0x80070057\n", 1, "covered by the built-in answer stats_read"));
+    CHECK(Refused("xmsg 0xfb 0x000b0021 0x0\n", 1, "covered by the built-in answer stats_read"));
+    CHECK(Refused("skip stats_read\nxmsg 0xFB 0xB0021 0x0\n", 2, "covered by the built-in answer stats_read"));
+    CHECK(Accepted("xmsg 0xFC 0xB0021 0x0\nxmsg 0xFB 0xB0022 0x0\nxmsg 0xFB 0xB0020 0x0\n", 0, 3));
+    // an answer that covers no application message (app 0, message 0) does not cover the key (0, 0) (probe r3 055)
+    CHECK(Accepted("xmsg 0x0 0x0 0x0\n", 0, 1));
+    // no other built-in answer covers an application message
+    for (const auto& b : doa4::rp::kBuiltIns) {
+      CHECK((b.app != 0 || b.message != 0) == (b.name == "stats_read"));
+    }
   }
   {  // agreement with the driver's answer_counts: CRLF ends, indented lines, an indented comment, a tab comment, blank
      // lines of spaces and tabs, a last line without an end. answer_counts gives (2, 3) for these exact bytes (checked

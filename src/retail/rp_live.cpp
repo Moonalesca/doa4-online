@@ -7,6 +7,7 @@
 // the memory's lock; nothing here takes them the other way round.
 #include "rp_live.h"
 
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -32,6 +33,7 @@
 #include "../doa4_intro_skip.h"
 #include "rp_answers.h"
 #include "rp_rules.h"
+#include "rp_stats.h"
 
 namespace doa4::rp::live {
 namespace {
@@ -40,9 +42,24 @@ namespace xam = rex::kernel::xam;
 
 constexpr uint32_t kUiWord = 0x830C1CAC;
 constexpr uint32_t kBusyWord = 0x830CA810;
-constexpr uint32_t kScreenNext = 0x830CA80C;  // sub_824A6218 stores the screen id it switches to here (r3+20)
+// sub_824A6218 stores here the word at its r3+20: a pointer to the screen object it switches to (measured values
+// 0x82E751F4 and 0x82E6FB54 are screen-object pointers, not ids)
+constexpr uint32_t kScreenNext = 0x830CA80C;
 constexpr uint32_t kManagerPtr = 0x82E6EC10;
 constexpr uint32_t kErrorAccessDenied = 0x5;
+// The stats reader's state machine (sub_8243FBD0's r30, generated/default/dead_or_alive_4_recomp.11.cpp:56035): its
+// state word at +0, and the eleven "view taken in" words that sub_8243F738 (recomp.11.cpp:55382) checks, in its order,
+// to decide whether another stats read is needed. Round 3 diagnostics.
+constexpr uint32_t kStatsBlock = 0x833FDB40;
+constexpr std::array<uint32_t, 11> kStatsViewFlags = {8, 56, 72, 96, 88, 92, 240, 276, 312, 348, 384};
+
+static_assert(int(xam::LiveRoute::kBind) == kRouteBind && int(xam::LiveRoute::kSendTo) == kRouteSendTo &&
+                  int(xam::LiveRoute::kRecvFrom) == kRouteRecvFrom,
+              "rp_rules.h route values are the SDK's LiveRoute");
+static_assert(int(xam::LiveAddressKind::kNoAnswer) == int(AddressKind::kNoAnswer) &&
+                  int(xam::LiveAddressKind::kUse) == int(AddressKind::kUse) &&
+                  int(xam::LiveAddressKind::kDrop) == int(AddressKind::kDrop),
+              "rp_rules.h answer kinds are the SDK's LiveAddressKind");
 
 // A watched value: logged at its first sample and on every change.
 struct Watch {
@@ -69,6 +86,7 @@ struct State {
   // diagnostics (under mu)
   Watch ui_word{"ui_word"}, busy_word{"busy_word"}, mgr{"mgr"}, mgr16{"mgr+16"}, mgr4380{"mgr+4380"};
   Watch screen_next{"screen_next"};
+  Watch stats_state{"stats_state"}, stats_views{"stats_views"};
   Watch s_ui_word{"69A8.ui_word"}, s_mgr16{"69A8.mgr+16"}, s_obj40{"69A8.r3+40"};
 };
 State& St() {
@@ -151,6 +169,24 @@ std::optional<uint32_t> ManagerWord(uint32_t offset, std::string& why) {
   return v;
 }
 
+// stats_views: bit i is set when the i-th word of kStatsViewFlags (from kStatsBlock) is non-zero, i.e. the game has
+// taken in that view's result. A word that fails the check turns the watch off, as SampleFixed does.
+void SampleViews(Watch& w, std::vector<std::string>& out) {
+  if (w.off) return;
+  uint32_t mask = 0;
+  for (size_t i = 0; i < kStatsViewFlags.size(); ++i) {
+    const std::optional<uint32_t> v = Read32(kStatsBlock + kStatsViewFlags[i]);
+    if (!v) {
+      w.off = true;
+      out.push_back(fmt::format("diag watch {} off: {} is not readable guest memory", w.name,
+                                Hex8(kStatsBlock + kStatsViewFlags[i])));
+      return;
+    }
+    if (*v != 0) mask |= 1u << i;
+  }
+  Sample(w, mask, {}, out);
+}
+
 void Emit(const std::vector<std::string>& lines) {
   for (const std::string& l : lines) rp::LogLine(l);
 }
@@ -227,34 +263,77 @@ std::optional<uint32_t> UiHook(std::string_view name, std::span<const uint32_t>)
   return std::nullopt;
 }
 
-std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t, uint32_t) {
+// XUserReadStats (built-in answers stats_read and stats_rows; rp_stats.h): the request at `buffer` is read through
+// checked reads (its 28 bytes; then, only once CheckRequest has bounded the counts, the ids and the specs), the reply
+// is built by rp_stats and written only when [results_ptr, results_ptr + results_size) is writable guest memory (the
+// sum checked against wrapping by BuildReply). A request that fails a check writes nothing. One line in
+// live_calls.log, the same text for the same request (so a request repeated every frame folds):
+//   stand-in stats_read: <rp_stats Describe> shape=<rows|none> -> 0x<code>[ (<why>)]
+uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
   State& s = St();
+  stats::Request r;
+  std::vector<uint64_t> ids;
+  std::vector<stats::View> views;
+  uint32_t code = stats::kInvalidArg;
+  std::string why;
+  if (!Readable(buffer, stats::kRequestSize)) {
+    why = "request @" + Hex8(buffer) + " not readable";
+  } else {
+    std::array<uint8_t, stats::kRequestSize> raw;
+    std::memcpy(raw.data(), Host(buffer), raw.size());
+    r = stats::DecodeRequest(raw);
+    // logged on to Live: user 0 is answered 2 now (the stand-in's own state; acquire as in SigninState)
+    const bool on_live = SigninAnswer(0, s.order, s.signin_delivered.load(std::memory_order_acquire)).has_value();
+    code = stats::CheckRequest(r, on_live);
+    if (code != stats::kSuccess) {
+      why = fmt::format("check: ids {:#x} @{} specs {:#x} @{}", r.xuids_count, Hex8(r.xuids_ptr), r.specs_count,
+                        Hex8(r.specs_ptr));
+    } else if (!Readable(r.xuids_ptr, r.xuids_count * 8) || !Readable(r.specs_ptr, r.specs_count * stats::kSpecSize)) {
+      code = stats::kInvalidArg;
+      why = "ids or specs not readable";
+    } else {
+      ids = stats::DecodeIds(std::span<const uint8_t>(Host(r.xuids_ptr), r.xuids_count * 8), r.xuids_count);
+      views = stats::DecodeSpecs(std::span<const uint8_t>(Host(r.specs_ptr), r.specs_count * stats::kSpecSize),
+                                 r.specs_count);
+      // The buffer is checked first: a size the guest has not mapped is never allocated here.
+      if (!Mapped(r.results_ptr, r.results_size, rex::memory::PageAccess::kReadWrite)) {
+        code = stats::kInvalidArg;
+        why = "result buffer not writable";
+      } else {
+        const stats::Reply reply = stats::BuildReply(r, ids, views, shape, stats::EmptyRows());
+        code = reply.code;
+        if (code != stats::kSuccess) {
+          why = "the result does not fit";
+        } else {
+          std::memcpy(Host(r.results_ptr), reply.bytes.data(), reply.bytes.size());  // == results_size bytes
+        }
+      }
+    }
+  }
+  rp::LogLine(fmt::format("stand-in stats_read: {} shape={} -> {:#x}{}", stats::Describe(r, ids, views),
+                          shape == stats::Shape::kRowPerId ? "rows" : "none", code,
+                          why.empty() ? "" : " (" + why + ")"));
+  return code;
+}
+
+std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer, uint32_t) {
+  State& s = St();
+  if (app == stats::kApp && message == stats::kMessage) {
+    if (const std::optional<stats::Shape> shape =
+            stats::ShapeFor(s.answers.Skipped("stats_read"), s.answers.Skipped("stats_rows"))) {
+      return StatsRead(buffer, *shape);
+    }
+  }
   if (const auto it = s.answers.xmsg.find({app, message}); it != s.answers.xmsg.end()) return it->second;
   return std::nullopt;
 }
 
-xam::LiveAddress Use(Endpoint e) {
-  return xam::LiveAddress{xam::LiveAddressKind::kUse, xam::LiveEndpoint{e.address, e.port}};
-}
-
-// The socket mapping (built-in answer socket, never skipped): every route gets an answer.
+// The socket mapping (built-in answer socket, never skipped): rp_rules.h AnswerAddress decides; the bind's host port
+// is kept for the socket line (AfterHook).
 xam::LiveAddress AddressHook(xam::LiveRoute route, xam::LiveEndpoint e) {
-  const Endpoint in{e.address, e.port};
-  switch (route) {
-    case xam::LiveRoute::kBind: {
-      const Endpoint out = BindHost(in, St().index);
-      t_bound_port = out.port;
-      return Use(out);
-    }
-    case xam::LiveRoute::kSendTo: {
-      const SendRoute r = RouteSend(in);
-      if (r.drop) return xam::LiveAddress{xam::LiveAddressKind::kDrop, {}};
-      return Use(r.host);
-    }
-    case xam::LiveRoute::kRecvFrom:
-      return Use(ShownSender(in));
-  }
-  return {};
+  const AddressAnswer a = AnswerAddress(int(route), Endpoint{e.address, e.port}, St().index);
+  if (route == xam::LiveRoute::kBind && a.kind == AddressKind::kUse) t_bound_port = a.endpoint.port;
+  return xam::LiveAddress{xam::LiveAddressKind(int(a.kind)), xam::LiveEndpoint{a.endpoint.address, a.endpoint.port}};
 }
 
 std::string AfterHook(std::string_view name, std::span<const uint32_t> args, uint32_t result, uint32_t lr) {
@@ -316,7 +395,7 @@ void Install(const Switch& sw) {
   xam::LiveHooks& h = xam::live_hooks();
   const InstallMode mode =
       sw.mode == Mode::kOn ? InstallMode::kOn : sw.mode == Mode::kLog ? InstallMode::kLog : InstallMode::kOff;
-  const Members m = MembersFor(mode, sw.diag, !sw.answers.xmsg.empty());
+  const Members m = MembersFor(mode, sw.diag, !sw.answers.xmsg.empty(), !sw.answers.Skipped("stats_read"));
   if (sw.diag) {
     g_diag.store(true, std::memory_order_release);
     REXLOG_INFO("[doa4][RP] diagnostics on");
@@ -377,6 +456,8 @@ void OnFrame(uint8_t*) {
       SampleFixed(s.ui_word, kUiWord, out);
       SampleFixed(s.busy_word, kBusyWord, out);
       SampleFixed(s.screen_next, kScreenNext, out);
+      SampleFixed(s.stats_state, kStatsBlock, out);
+      SampleViews(s.stats_views, out);
       SampleFixed(s.mgr, kManagerPtr, out);
       std::string why16, why4380;
       const std::optional<uint32_t> m16 = s.mgr.off ? std::nullopt : ManagerWord(16, why16);
@@ -406,7 +487,9 @@ void Entry(const char* function, uint32_t r3, uint32_t r4, uint32_t lr) { AtEntr
 // ---- Hooks on the game's functions (diagnostics only; without DOA4_RP_DIAG=1 each only calls through) ----
 // Each exists in the generated code as an entry the build can hook (DEFINE_REX_FUNC, listed in PPCFuncMappings):
 // sub_824A69A8 recomp.15.cpp:29462 (reached only through the function table), sub_824A6218 :28383, sub_824A61A8 :28324
-// (both tail-called from sub_824A69A8 and called from elsewhere).
+// (both tail-called from sub_824A69A8 and called from elsewhere); sub_8243F070 recomp.11.cpp:54387 (init.cpp
+// :3001), called from sub_8243FBD0 at recomp.11.cpp:57750 (loc_824407C0: right after the stats results are taken in
+// and sub_8243F738 finds no view left to read) and :57988 (round 3).
 
 REX_HOOK_RAW(sub_824A69A8) {
   if (doa4::rp::live::DiagOn()) doa4::rp::live::ScreenUpdate(ctx.r3.u32, ctx.r4.u32, uint32_t(ctx.lr));
@@ -416,6 +499,11 @@ REX_HOOK_RAW(sub_824A69A8) {
 REX_HOOK_RAW(sub_824A6218) {
   if (doa4::rp::live::DiagOn()) doa4::rp::live::Entry("sub_824A6218", ctx.r3.u32, ctx.r4.u32, uint32_t(ctx.lr));
   __imp__sub_824A6218(ctx, base);
+}
+
+REX_HOOK_RAW(sub_8243F070) {
+  if (doa4::rp::live::DiagOn()) doa4::rp::live::Entry("sub_8243F070", ctx.r3.u32, ctx.r4.u32, uint32_t(ctx.lr));
+  __imp__sub_8243F070(ctx, base);
 }
 
 REX_HOOK_RAW(sub_824A61A8) {

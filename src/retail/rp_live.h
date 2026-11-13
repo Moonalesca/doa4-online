@@ -20,6 +20,12 @@
 //   stand-in XamShowSigninUI: notify 0x<id> 0x<value>[ (+12 frames)]   the sign-in screen's notifications
 //   stand-in live_connection: notify 0x2000001 0x1510f0 (a Live listener exists | +12 frames)
 //                                                                     the Live connection notification (boot / late)
+//   stand-in stats_read: title=0x<8 hex> ids=<n> [<ids>] views=<n> [0x<view>:<columns|->]... size=0x<hex> at=@<8 hex>
+//     shape=<rows|none> -> 0x<code>[ (<why>)]                         XUserReadStats answered (round 3, rp_stats.h);
+//                                                                     the same text for the same request, so it folds
+// The socket export lines gain (SDK, round 3): bind "connreset=off" (or "connreset=failed err=<n>") when the address
+// hook answered it; sendto "bound=127.0.0.1:0 connreset=off" when an answered send went through a socket the game had
+// not bound (the SDK bound it first; review M1).
 //
 // Diagnostics (DOA4_RP_DIAG=1 only; without it none of these reads is made). Details on the call's own line:
 //   XNotifyGetNext returning a notification: "id=0x<id> param=0x<value>" (read from the guest's two out pointers after
@@ -34,13 +40,18 @@
 // Watches sampled at the start of every game frame (the frame hook, before the game's frame function):
 //   ui_word      the word at 0x830C1CAC (the system-UI word the notification handler sub_82445300 stores)
 //   busy_word    the word at 0x830CA810 (the third gate of sub_824A6A00)
-//   screen_next  the word at 0x830CA80C (sub_824A6218 stores there the id, r3+20, of the screen it switches to)
+//   screen_next  the word at 0x830CA80C (sub_824A6218 stores there its r3+20 word: a pointer to the screen object it
+//                switches to; the measured 0x82E751F4 and 0x82E6FB54 are screen-object pointers, not ids)
+//   stats_state  the word at 0x833FDB40, the state of the stats reader sub_8243FBD0 (round 3)
+//   stats_views  a bit mask: bit i set when the i-th "view taken in" word that sub_8243F738 checks is non-zero (the
+//                words at 0x833FDB40 + 8, 56, 72, 96, 88, 92, 240, 276, 312, 348, 384, in that order; round 3)
 //   mgr          the online manager pointer, the word at 0x82E6EC10
 //   mgr+16       the manager's word at +16 (followed only when mgr passes the check)
 //   mgr+4380     the manager's word at +4336+44 (the logged-on user index of the notification-10 loop)
 // Watches sampled where their consumer reads them, at each entry of sub_824A69A8 (the sign-in screen's update):
 //   69A8.ui_word, 69A8.mgr+16, and 69A8.r3+40 (the screen object's byte at +40; its line names the object, r3=@...)
-// Entry lines: sub_824A69A8 (folded like any repeated line), sub_824A6218, sub_824A61A8.
+// Entry lines: sub_824A69A8 (folded like any repeated line), sub_824A6218, sub_824A61A8, and from round 3 sub_8243F070
+// (what the stats reader starts once every view it asked for has been taken in).
 // What a watch cannot see: a value that changes and changes back between two of its samples (a frame apart for the
 // frame watches; one screen update apart for the 69A8 watches); a value written between the sample and its reader.
 // A read checks the page's access and then reads; a page freed by another thread between the two would fault. So a

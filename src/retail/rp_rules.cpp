@@ -56,13 +56,28 @@ std::optional<Notification> LiveConnection::AtSignin() {
   return Notification{kNotifyLiveConnection, kLiveConnectionEstablished};
 }
 
-Members MembersFor(InstallMode mode, bool diag, bool any_xmsg) {
+Members MembersFor(InstallMode mode, bool diag, bool any_xmsg, bool stats_read) {
   Members m;
   if (mode == InstallMode::kLog) m.after = diag;
   if (mode != InstallMode::kOn) return m;
   m.signin_state = m.xuid = m.name = m.privilege = m.net = m.ui = m.address = m.after = true;
-  m.xmsg = any_xmsg;
+  m.xmsg = any_xmsg || stats_read;
   return m;
+}
+
+AddressAnswer AnswerAddress(int route, Endpoint e, int index) {
+  switch (route) {
+    case kRouteBind:
+      return AddressAnswer{AddressKind::kUse, BindHost(e, index)};
+    case kRouteSendTo: {
+      const SendRoute r = RouteSend(e);
+      return r.drop ? AddressAnswer{AddressKind::kDrop, {}} : AddressAnswer{AddressKind::kUse, r.host};
+    }
+    case kRouteRecvFrom:
+      return AddressAnswer{AddressKind::kUse, ShownSender(e)};
+    default:
+      return AddressAnswer{};
+  }
 }
 
 uint64_t Xuid(int index) { return 0x0009000000000000ull + uint64_t(index); }

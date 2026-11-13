@@ -20,6 +20,11 @@
 //              kSigninUiDelay frames later (rp_rules.h)
 //   socket     NetDll_bind, NetDll_sendto, NetDll_recvfrom: the loopback mapping. Cannot be skipped (the "loopback only"
 //              rule, not an experiment).
+//   stats_read XGI 0xFB message 0x000B0021 (XUserReadStats): the request is checked as the reference checks it and, when
+//              accepted, completes with success and a result written into the game's buffer (rp_stats.h). Skipped: the
+//              SDK's own dispatch (success with nothing written; the boot order then crashes after about 1240 frames).
+//   stats_rows with stats_read: each view gets one row per id asked (id, rank 0, rating 0, no values). Skipped: a view
+//              gets no row for an id the rows source has nothing for (with this build's empty source: 0 rows).
 //
 // The file: bytes; lines end at LF (a CR right before the LF is dropped, so a CRLF file reads as an LF one). Each line is
 // read without its outer spaces and tabs. A line that is then empty, or starts with #, is nothing. Every other line is
@@ -32,7 +37,7 @@
 // guest memory and is logged "standin". The whole file is refused (one problem naming the file's line) for a line that
 // does not parse, an unknown or unskippable answer name, an export that consults no such hook, a repeated key (the same
 // skip twice; the same app and message; the same export), a key a built-in answer covers (whether or not it is
-// skipped), or a file that cannot be read.
+// skipped; from round 3 that includes "xmsg 0xFB 0xB0021", covered by stats_read), or a file that cannot be read.
 //
 // The driver (tools/rp_pair.py answer_counts) counts a file's skip and result lines with Python's str.split(); for every
 // file this parser accepts, Counts() equals that count (the host test checks a CRLF file with indented lines and an
@@ -54,9 +59,10 @@ struct BuiltIn {
   bool skippable;
   std::string_view hook;  // "net", "ui" or "" (an SDK member of its own)
   std::array<std::string_view, 3> exports;  // the exports it answers ("" for unused slots)
+  uint32_t app = 0, message = 0;            // the application message it answers (0, 0: none)
 };
 
-inline constexpr std::array<BuiltIn, 9> kBuiltIns = {{
+inline constexpr std::array<BuiltIn, 11> kBuiltIns = {{
     {"signin", true, "", {"XamUserGetSigninState", "", ""}},
     {"signin_boot", true, "", {"XamUserGetSigninState", "", ""}},
     {"live_connection", true, "", {"", "", ""}},
@@ -66,6 +72,8 @@ inline constexpr std::array<BuiltIn, 9> kBuiltIns = {{
     {"xnaddr", true, "net", {"NetDll_XNetGetTitleXnAddr", "", ""}},
     {"signin_ui", true, "ui", {"XamShowSigninUI", "", ""}},
     {"socket", false, "address", {"NetDll_bind", "NetDll_sendto", "NetDll_recvfrom"}},
+    {"stats_read", true, "xmsg", {"", "", ""}, 0xFB, 0x000B0021},
+    {"stats_rows", true, "", {"", "", ""}},
 }};
 
 // The exports that consult the SDK's net hook (sdk-rp: REX_LIVE_EXPORT(..., kNet), REX_LIVE_EXPORT_NET_STUB and

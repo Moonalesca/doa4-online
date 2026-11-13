@@ -104,7 +104,13 @@ nothing; a line whose first word is `skip` (lower case) is a skip line; every ot
 The game's grammar (src/retail/rp_answers.h): lines end at LF, a CR right before it is dropped; outer spaces and tabs are
 dropped; then "skip <name>", "xmsg <app> <message> <result>", "net <export> <result>" or "ui <export> <result>", fields
 separated by spaces and tabs, printable ASCII only, numbers 0x and 1 to 8 hex digits. Built-in answer names: signin,
-signin_boot, live_connection, xuid, name, privilege, xnaddr, signin_ui (skippable) and socket (not). "skip signin" means user
+signin_boot, live_connection, xuid, name, privilege, xnaddr, signin_ui, stats_read, stats_rows (skippable) and socket (not).
+From rp5c, stats_read answers XUserReadStats (XGI 0xFB message 0xB0021) with a written result (src/retail/rp_stats.h), and
+stats_rows gives each view one row per id asked (id, rank 0, rating 0, no values); "skip stats_rows" gives views with no
+rows instead; "skip stats_read" leaves the SDK's own dispatch (success with nothing written), whatever stats_rows says. An
+"xmsg 0xFB 0xB0021 ..." line is now refused (stats_read covers that key, skipped or not). Triage: with "skip stats_read"
+under the boot order the game dies after about 1240 frames by its own read of guest address 4 (rp5b_on, exit 3221225477,
+"AV read fault_addr=0x100000004"): that crash is then expected and is not reported as new. "skip signin" means user
 0 is never answered "signed in to Live" (2); "skip signin_boot" means 2 only from the moment the stand-in has delivered the
 sign-in screen's 0xA/1; "skip signin_boot" together with "skip signin_ui" also means never 2. A result-only "ui" line for
 XamShowMessageBoxUI, XamShowMessageBoxUIEx, XamShowKeyboardUI or XamShowDeviceSelectorUI skips the SDK's whole body for that
@@ -129,14 +135,23 @@ mapping does not know shows "from=<sender>" alone and the game is given that sen
 "stand-in XamShowSigninUI: notify 0x<id> 0x<value>" for each notification it broadcasts (0x9 0x1 at the call, 0xa 0x1 and
 0x9 0x0 twelve frames later, marked "(+12 frames)"), and from rp5b "stand-in live_connection: notify 0x2000001 0x1510f0"
 (once: marked "(a Live listener exists)" in the boot order, "(+12 frames)" between the 0xa and the 0x9 in the late order).
+From rp5c: "stand-in stats_read: title=0x<8 hex> ids=<n> [<16 hex>,...] views=<n> [0x<view>:<column ids|->] ...
+size=0x<hex> at=@<8 hex> shape=<rows|none> -> 0x<code>[ (<why>)]" for each stats read answered (the decoded request; the
+same text for the same request, so a request repeated every frame folds); a bind the mapping answered gains
+"connreset=off" (or "connreset=failed err=<n>"; Windows then no longer fails the next receive with err=10054 after a
+datagram to a loopback port nobody listens on), and an answered sendto through a socket the game never bound gains
+"bound=127.0.0.1:0 connreset=off" (the stand-in binds it to loopback before the OS sees the send; a failure there gives
+"err=<n> -> 0xffffffff" and nothing is sent).
 Under --diag (src/retail/rp_live.h has the full list), each with the log's "<seq> f=<frame> " prefix, through the fold:
   XNotifyGetNext lines that take a notification carry "id=0x<id> param=0x<value>"; XamShow* and XamUserCheckPrivilege
   lines carry "lr=<8 hex>" (the caller's return address);
   diag watch <name> = 0x<v> (first sample) | = 0x<v> (was 0x<old>) | = unreadable (<why>) | off: <address> is not
-  readable guest memory; watches ui_word (0x830C1CAC), busy_word (0x830CA810), screen_next (0x830CA80C, from rp5b),
-  mgr (word at 0x82E6EC10), mgr+16, mgr+4380 at each frame's start, and 69A8.ui_word, 69A8.mgr+16, 69A8.r3+40 (with
-  " r3=@<object>") at each entry of sub_824A69A8;
-  diag enter <sub_824A69A8|sub_824A6218|sub_824A61A8|sub_8299E8B0> r3=@<8 hex> r4=@<8 hex> lr=<8 hex>.
+  readable guest memory; watches ui_word (0x830C1CAC), busy_word (0x830CA810), screen_next (0x830CA80C, from rp5b: a
+  screen-object pointer), stats_state (0x833FDB40, the stats reader's state) and stats_views (bit i: the i-th "view taken
+  in" word sub_8243F738 checks is set), both from rp5c, mgr (word at 0x82E6EC10), mgr+16, mgr+4380 at each frame's start,
+  and 69A8.ui_word, 69A8.mgr+16, 69A8.r3+40 (with " r3=@<object>") at each entry of sub_824A69A8;
+  diag enter <sub_824A69A8|sub_824A6218|sub_824A61A8|sub_8299E8B0|sub_8243F070 (rp5c)> r3=@<8 hex> r4=@<8 hex>
+  lr=<8 hex>.
 A watch sees a value only at its samples: a change and change back between two samples is invisible.
 Triage rule for --diag runs: a diagnostic read checks the page's access and then reads it, so a page another thread frees
 in between can fault. A crash whose faulting address lies inside a diagnostic read is rerun without --diag before it is

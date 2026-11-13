@@ -137,13 +137,29 @@ class LiveConnection {
 // Which members of the SDK's hook table Install sets (rp_live.cpp), besides the log (rp_log.cpp):
 //   kOff: none (Install is not reached). kLog: after, only with diagnostics. kOn: signin_state, xuid, name, privilege,
 //   net, ui, address and after always (each built-in answer checks its own skip inside its hook; the socket mapping
-//   cannot be skipped), xmsg only when the answers file gave an xmsg line.
+//   cannot be skipped), xmsg only when the answers file gave an xmsg line (`any_xmsg`) or the stats read is answered
+//   (`stats_read`: the built-in answer stats_read not skipped), so that "skip stats_read" with no xmsg line leaves the
+//   member empty and the SDK's dispatch exactly as before.
 struct Members {
   bool signin_state = false, xuid = false, name = false, privilege = false, net = false, ui = false, xmsg = false,
        address = false, after = false;
   bool operator==(const Members&) const = default;
 };
 enum class InstallMode { kOff, kLog, kOn };
-Members MembersFor(InstallMode mode, bool diag, bool any_xmsg);
+Members MembersFor(InstallMode mode, bool diag, bool any_xmsg, bool stats_read);
+
+// The address hook's answer by route (round 3, review F2: rp_live.cpp AddressHook is this one call). `route` is the
+// SDK's LiveRoute as an integer (rp_live.cpp checks the correspondence at compile time): kRouteBind, kRouteSendTo,
+// kRouteRecvFrom. bind: kUse with BindHost (every bind to 127.0.0.1; the SDK's own bind of an unbound socket before
+// an answered send asks with 0.0.0.0:0 and gets 127.0.0.1:0, review M1); sendto: kUse with RouteSend's endpoint, or
+// kDrop; recvfrom: kUse with ShownSender; any other route value: kNoAnswer (the SDK's own path).
+inline constexpr int kRouteBind = 0, kRouteSendTo = 1, kRouteRecvFrom = 2;
+enum class AddressKind { kNoAnswer, kUse, kDrop };
+struct AddressAnswer {
+  AddressKind kind = AddressKind::kNoAnswer;
+  Endpoint endpoint;  // kUse only
+  bool operator==(const AddressAnswer&) const = default;
+};
+AddressAnswer AnswerAddress(int route, Endpoint e, int index);
 
 }  // namespace doa4::rp
