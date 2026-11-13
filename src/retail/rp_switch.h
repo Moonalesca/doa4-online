@@ -15,7 +15,11 @@
 // Numbers are canonical decimal: digits only, no leading zero (the single digit 0 where zero is allowed).
 //   DOA4_RP_STATS         keep or empty: `empty` answers every stats read with "no rows" (default keep)
 //   DOA4_RP_HASH_SESSION  unset or 1: Task 8's equality control. Read on its own, whatever DOA4_RP is.
-// INDEX, NAME, DIR, PING, POKE and STATS are read only with `on`; with `log` or unset they are ignored. Any invalid or
+//   DOA4_RP_DIAG          unset or 1: the diagnostics of Task 5 (rp_live.h). Read with `log` and `on`.
+//   DOA4_RP_ANSWERS       a file of answers to skip or add (rp_answers.h), read with `on` only. A file that cannot be read
+//                         or does not parse refuses the switch, the problem naming the file and the line.
+// INDEX, NAME, DIR, PING, POKE, STATS and ANSWERS are read only with `on`, DIAG with `log` or `on`; otherwise they are
+// ignored. Any invalid or
 // missing value gives a refused switch: kOff with every value at its default (except hash_session, which a valid
 // DOA4_RP_HASH_SESSION=1 keeps) and `problem` naming each variable at fault; the game logs one line and runs as the
 // base build.
@@ -24,9 +28,14 @@
 // lines and the Live-call log live in rp_log.cpp.
 //
 // The Live-call log folds repeated calls (rp_fold.h): the first two of a streak are written, later ones are counted and
-// summarised every 600 frames, when the streak ends, and at FlushLog. FlushLog is not shutdown code: a record session
-// calls it where it quits (np_session.cpp Quit). A copy that is killed instead loses at most the last 600 frames' counts
-// of each live streak (the lines written before are on disk: each write is flushed).
+// summarised every 600 frames, when the streak ends, and at FlushLog. FlushLog runs every 600 game frames from the
+// frame hook that runs in every process (OnFrame, np_session.cpp's hook of sub_824F4498), with or without a record
+// session and after a session's quit, and once more where a record session quits (np_session.cpp Quit). A copy that is
+// killed loses at most the last 600 frames' counts of each live streak (the lines written before are on disk: each
+// write is flushed).
+//
+// Diagnostic lines (DOA4_RP_DIAG=1, rp_live.h) go through the same log and the same fold, so they carry the same
+// "<seq> f=<frame> " prefix and are flushed when written.
 #pragma once
 
 #include <cstdint>
@@ -34,6 +43,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+
+#include "rp_answers.h"
 
 namespace doa4::rp {
 
@@ -48,6 +59,9 @@ struct Switch {
   std::optional<uint32_t> poke_frame;    // none: no value
   bool stats_empty = false;
   bool hash_session = false;
+  bool diag = false;                     // DOA4_RP_DIAG=1, with kLog or kOn
+  std::string answers_file;              // DOA4_RP_ANSWERS as given, with kOn; empty: none
+  Answers answers;                       // the file's answers (empty without a file)
   std::string problem;                   // empty when valid
 };
 
@@ -70,5 +84,13 @@ bool Lifted();
 
 // The game build only (rp_log.cpp): writes the fold's pending counts (nothing when the log is not open).
 void FlushLog();
+
+// The game build only (rp_log.cpp): one line of the port's own (a diagnostic) through the log and its fold, written as
+// "<seq> f=<game frame> <text>" (nothing when the log is not open).
+void LogLine(std::string_view text);
+
+// The game build only (rp_log.cpp): the frame hook's step, every game frame in every process (np_session.cpp's hook of
+// sub_824F4498, after the frame count): FlushLog every 600 frames, then the stand-in's frame step (rp_live.h).
+void OnFrame(uint8_t* base);
 
 }  // namespace doa4::rp

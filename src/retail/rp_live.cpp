@@ -1,0 +1,375 @@
+// The retail online proof's stand-in for Xbox Live and its diagnostics (rp_live.h). The game build only.
+//
+// Hooks run on whichever guest thread made the call. One mutex (State::mu) guards the stand-in's shared state; it is
+// never held across a call back into the SDK (BroadcastNotification) or across a log write: lines and notifications
+// are collected under it and sent after it is released.
+#include "rp_live.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <fmt/format.h>
+
+#include <rex/hook.h>
+#include <rex/logging.h>
+#include <rex/memory.h>
+#include <rex/ppc/context.h>
+#include <rex/system/kernel_state.h>
+#include <rex/system/xam/live_hooks.h>
+#include <rex/system/xmemory.h>
+
+#include "generated/default/dead_or_alive_4_init.h"
+
+#include "../doa4_intro_skip.h"
+#include "rp_answers.h"
+#include "rp_rules.h"
+
+namespace doa4::rp::live {
+namespace {
+
+namespace xam = rex::kernel::xam;
+
+constexpr uint32_t kUiWord = 0x830C1CAC;
+constexpr uint32_t kBusyWord = 0x830CA810;
+constexpr uint32_t kManagerPtr = 0x82E6EC10;
+constexpr uint32_t kErrorAccessDenied = 0x5;
+
+// A watched value: logged at its first sample and on every change.
+struct Watch {
+  const char* name;
+  bool off = false;   // a fixed address failed the check (logged once)
+  bool seen = false;  // sampled at least once (value or unreadable)
+  bool readable = false;
+  uint32_t value = 0;
+  uint32_t object = 0;  // 69A8.r3+40 only: the object whose byte was sampled
+};
+
+struct State {
+  std::mutex mu;
+  int index = 0;
+  std::string name;
+  Answers answers;
+  SigninSchedule schedule;
+  // diagnostics (under mu)
+  Watch ui_word{"ui_word"}, busy_word{"busy_word"}, mgr{"mgr"}, mgr16{"mgr+16"}, mgr4380{"mgr+4380"};
+  Watch s_ui_word{"69A8.ui_word"}, s_mgr16{"69A8.mgr+16"}, s_obj40{"69A8.r3+40"};
+};
+State& St() {
+  static State* s = new State;  // never destroyed: a guest thread may call a hook while the process exits
+  return *s;
+}
+
+std::atomic<bool> g_diag{false};
+std::atomic<bool> g_on{false};
+thread_local int t_bound_port = -1;  // the host port this thread's last bind was mapped to (the socket line)
+
+// `size` bytes at `address` are guest memory with at least `access`.
+bool Mapped(uint32_t address, uint32_t size, rex::memory::PageAccess access) {
+  auto* ks = rex::system::kernel_state();
+  rex::memory::Memory* memory = ks ? ks->memory() : nullptr;
+  if (!memory || size == 0 || uint64_t(address) + size - 1 > 0xFFFFFFFFull) return false;
+  rex::memory::BaseHeap* heap = memory->LookupHeap(address);
+  if (!heap || heap != memory->LookupHeap(address + size - 1)) return false;
+  const rex::memory::PageAccess got = heap->QueryRangeAccess(address, address + size - 1);
+  if (access == rex::memory::PageAccess::kReadWrite) return got == rex::memory::PageAccess::kReadWrite;
+  return got != rex::memory::PageAccess::kNoAccess;
+}
+bool Readable(uint32_t address, uint32_t size) { return Mapped(address, size, rex::memory::PageAccess::kReadOnly); }
+
+uint8_t* Host(uint32_t address) {
+  return rex::system::kernel_state()->memory()->TranslateVirtual<uint8_t*>(address);
+}
+std::optional<uint32_t> Read32(uint32_t address) {
+  if (!Readable(address, 4)) return std::nullopt;
+  return rex::memory::load_and_swap<uint32_t>(Host(address));
+}
+std::optional<uint32_t> Read8(uint32_t address) {
+  if (!Readable(address, 1)) return std::nullopt;
+  return uint32_t(*Host(address));
+}
+
+std::string Hex8(uint32_t v) { return fmt::format("{:08X}", v); }
+
+// One sample of `w`: `value` is the sample, or std::nullopt with `why` when it could not be read.
+void Sample(Watch& w, std::optional<uint32_t> value, const std::string& why, std::vector<std::string>& out,
+            const std::string& suffix = {}) {
+  if (w.off) return;
+  if (!value) {
+    if (!w.seen || w.readable) out.push_back(fmt::format("diag watch {} = unreadable ({}){}", w.name, why, suffix));
+    w.seen = true;
+    w.readable = false;
+    return;
+  }
+  if (!w.seen || !w.readable) {
+    out.push_back(fmt::format("diag watch {} = {:#x} (first sample){}", w.name, *value, suffix));
+  } else if (w.value != *value) {
+    out.push_back(fmt::format("diag watch {} = {:#x} (was {:#x}){}", w.name, *value, w.value, suffix));
+  }
+  w.seen = true;
+  w.readable = true;
+  w.value = *value;
+}
+
+// A watch on a fixed address: when the address fails the check the watch logs it once and stops.
+void SampleFixed(Watch& w, uint32_t address, std::vector<std::string>& out) {
+  if (w.off) return;
+  const std::optional<uint32_t> v = Read32(address);
+  if (!v) {
+    w.off = true;
+    out.push_back(fmt::format("diag watch {} off: {} is not readable guest memory", w.name, Hex8(address)));
+    return;
+  }
+  Sample(w, v, {}, out);
+}
+
+// The manager's word at +offset: the pointer at kManagerPtr is checked, then the word it points into.
+std::optional<uint32_t> ManagerWord(uint32_t offset, std::string& why) {
+  const std::optional<uint32_t> mgr = Read32(kManagerPtr);
+  if (!mgr) {
+    why = "manager pointer slot " + Hex8(kManagerPtr) + " not readable";
+    return std::nullopt;
+  }
+  const std::optional<uint32_t> v = *mgr ? Read32(*mgr + offset) : std::nullopt;
+  if (!v) why = "pointer @" + Hex8(*mgr);
+  return v;
+}
+
+void Emit(const std::vector<std::string>& lines) {
+  for (const std::string& l : lines) rp::LogLine(l);
+}
+
+void Broadcast(const std::vector<Notification>& notes, const char* why) {
+  auto* ks = rex::system::kernel_state();
+  for (const Notification& n : notes) {
+    if (ks) ks->BroadcastNotification(n.id, n.value);
+    rp::LogLine(fmt::format("stand-in XamShowSigninUI: notify {:#x} {:#x}{}", n.id, n.value, why));
+  }
+}
+
+// ---- the hooks ----
+
+std::optional<uint32_t> SigninState(uint32_t user) {
+  State& s = St();
+  if (user != 0 || s.answers.Skipped("signin")) return std::nullopt;
+  return 2u;  // signed in to Live
+}
+
+std::optional<uint64_t> XuidHook(uint32_t user) {
+  State& s = St();
+  if (user != 0 || s.answers.Skipped("xuid")) return std::nullopt;
+  return Xuid(s.index);
+}
+
+std::optional<std::string> NameHook(uint32_t user) {
+  State& s = St();
+  if (user != 0 || s.answers.Skipped("name")) return std::nullopt;
+  return s.name;
+}
+
+std::optional<uint32_t> PrivilegeHook(uint32_t user, uint32_t) {
+  State& s = St();
+  // user 0, or 0xFF ("any signed-in user", which the SDK answers like user 0)
+  if ((user != 0 && user != 0xFF) || s.answers.Skipped("privilege")) return std::nullopt;
+  return 1u;  // granted
+}
+
+std::optional<uint32_t> NetHook(std::string_view name, std::span<const uint32_t> args) {
+  State& s = St();
+  if (name == "NetDll_XNetGetTitleXnAddr") {
+    // (caller, XNADDR*) -> status
+    if (s.answers.Skipped("xnaddr") || args.size() < 2) return std::nullopt;
+    if (!Mapped(args[1], 36, rex::memory::PageAccess::kReadWrite)) return std::nullopt;  // the SDK's own path
+    const auto bytes = XnAddrBytes(s.index);
+    std::memcpy(Host(args[1]), bytes.data(), bytes.size());
+    return kXnAddrStatus;
+  }
+  if (const auto it = s.answers.net.find(name); it != s.answers.net.end()) return it->second;
+  return std::nullopt;
+}
+
+std::optional<uint32_t> UiHook(std::string_view name, std::span<const uint32_t>) {
+  State& s = St();
+  if (name == "XamShowSigninUI") {
+    if (s.answers.Skipped("signin_ui")) return std::nullopt;
+    std::vector<Notification> now;
+    bool started;
+    {
+      std::lock_guard<std::mutex> lock(s.mu);
+      started = s.schedule.Start(doa4::intro_skip::Frames(), now);
+    }
+    if (!started) return kErrorAccessDenied;  // a sign-in screen is already up (fork: xam_ui.cc:2226-2228)
+    Broadcast(now, "");
+    return 0u;  // X_ERROR_SUCCESS
+  }
+  if (const auto it = s.answers.ui.find(name); it != s.answers.ui.end()) return it->second;
+  return std::nullopt;
+}
+
+std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t, uint32_t) {
+  State& s = St();
+  if (const auto it = s.answers.xmsg.find({app, message}); it != s.answers.xmsg.end()) return it->second;
+  return std::nullopt;
+}
+
+std::optional<xam::LiveEndpoint> AddressHook(xam::LiveRoute route, xam::LiveEndpoint e) {
+  const Endpoint in{e.address, e.port};
+  std::optional<Endpoint> out;
+  switch (route) {
+    case xam::LiveRoute::kBind:
+      out = BindHost(in, St().index);
+      t_bound_port = out->port;
+      break;
+    case xam::LiveRoute::kSendTo:
+      out = GuestToHost(in);
+      break;
+    case xam::LiveRoute::kRecvFrom:
+      out = HostToGuest(in);
+      break;
+  }
+  if (!out) return std::nullopt;
+  return xam::LiveEndpoint{out->address, out->port};
+}
+
+std::string AfterHook(std::string_view name, std::span<const uint32_t> args, uint32_t result, uint32_t lr) {
+  if (g_on.load(std::memory_order_relaxed) && name == "NetDll_bind") {
+    const int port = t_bound_port;
+    t_bound_port = -1;
+    const int index = St().index;
+    if (result == 0 && port == kHostPortBase + index) {
+      REXLOG_INFO("[doa4][RP] socket: copy {} guest 10.99.0.{}:{} host 127.0.0.1:{}", index, index, kGuestPort, port);
+    }
+  }
+  if (!g_diag.load(std::memory_order_relaxed)) return {};
+  if (name == "XNotifyGetNext") {
+    // (handle, match_id, id_ptr, param_ptr): a notification taken
+    if (result == 0 || args.size() < 4) return {};
+    const std::optional<uint32_t> id = Read32(args[2]);
+    const std::optional<uint32_t> param = args[3] ? Read32(args[3]) : std::nullopt;
+    return fmt::format("id={} param={}", id ? fmt::format("{:#x}", *id) : "?",
+                       param ? fmt::format("{:#x}", *param) : "?");
+  }
+  if (name.starts_with("XamShow") || name == "XamUserCheckPrivilege") return "lr=" + Hex8(lr);
+  return {};
+}
+
+// ---- diagnostics at the game's own functions ----
+
+void AtScreenUpdate(uint32_t r3, uint32_t r4, uint32_t lr) {
+  std::vector<std::string> out;
+  out.push_back(fmt::format("diag enter sub_824A69A8 r3=@{} r4=@{} lr={}", Hex8(r3), Hex8(r4), Hex8(lr)));
+  {
+    State& s = St();
+    std::lock_guard<std::mutex> lock(s.mu);
+    SampleFixed(s.s_ui_word, kUiWord, out);
+    std::string why;
+    const std::optional<uint32_t> m16 = ManagerWord(16, why);
+    Sample(s.s_mgr16, m16, why, out);
+    const std::string object = " r3=@" + Hex8(r3);
+    if (s.s_obj40.seen && s.s_obj40.object != r3) s.s_obj40.seen = false;  // another object: a first sample again
+    s.s_obj40.object = r3;
+    const std::optional<uint32_t> b = Read8(r3 + 40);
+    Sample(s.s_obj40, b, "r3+40 not readable", out, object);
+  }
+  Emit(out);
+}
+
+void AtEntry(const char* function, uint32_t r3, uint32_t r4, uint32_t lr) {
+  rp::LogLine(fmt::format("diag enter {} r3=@{} r4=@{} lr={}", function, Hex8(r3), Hex8(r4), Hex8(lr)));
+}
+
+}  // namespace
+
+void Install(const Switch& sw) {
+  State& s = St();
+  xam::LiveHooks& h = xam::live_hooks();
+  if (sw.diag) {
+    g_diag.store(true, std::memory_order_release);
+    h.after = AfterHook;
+    REXLOG_INFO("[doa4][RP] diagnostics on");
+  }
+  if (sw.mode != Mode::kOn) return;
+  {
+    std::lock_guard<std::mutex> lock(s.mu);
+    s.index = sw.index;
+    s.name = sw.name;
+    s.answers = sw.answers;
+  }
+  g_on.store(true, std::memory_order_release);
+  h.signin_state = SigninState;
+  h.xuid = XuidHook;
+  h.name = NameHook;
+  h.privilege = PrivilegeHook;
+  h.net = NetHook;
+  h.ui = UiHook;
+  if (!sw.answers.xmsg.empty()) h.xmsg = XmsgHook;
+  h.address = AddressHook;
+  h.after = AfterHook;  // the socket line (and the diagnostics' details when g_diag)
+  std::string given;
+  for (const BuiltIn& b : kBuiltIns) {
+    if (sw.answers.Skipped(b.name)) continue;
+    if (!given.empty()) given += ' ';
+    given += b.name;
+  }
+  REXLOG_INFO("[doa4][RP] stand-in: {}", given);
+  if (!sw.answers_file.empty()) {
+    const auto [skip, result] = sw.answers.Counts();
+    REXLOG_INFO("[doa4][RP] answers: {} skip, {} result", skip, result);
+  }
+}
+
+void OnFrame(uint8_t*) {
+  State& s = St();
+  std::vector<Notification> due;
+  std::vector<std::string> out;
+  {
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (g_on.load(std::memory_order_relaxed)) due = s.schedule.Due(doa4::intro_skip::Frames());
+    if (g_diag.load(std::memory_order_relaxed)) {
+      SampleFixed(s.ui_word, kUiWord, out);
+      SampleFixed(s.busy_word, kBusyWord, out);
+      SampleFixed(s.mgr, kManagerPtr, out);
+      std::string why16, why4380;
+      const std::optional<uint32_t> m16 = s.mgr.off ? std::nullopt : ManagerWord(16, why16);
+      const std::optional<uint32_t> m4380 = s.mgr.off ? std::nullopt : ManagerWord(4336 + 44, why4380);
+      if (!s.mgr.off) {
+        Sample(s.mgr16, m16, why16, out);
+        Sample(s.mgr4380, m4380, why4380, out);
+      }
+    }
+  }
+  Emit(out);
+  if (!due.empty()) Broadcast(due, fmt::format(" (+{} frames)", kSigninUiDelay).c_str());
+}
+
+bool DiagOn() { return g_diag.load(std::memory_order_relaxed); }
+void ScreenUpdate(uint32_t r3, uint32_t r4, uint32_t lr) { AtScreenUpdate(r3, r4, lr); }
+void Entry(const char* function, uint32_t r3, uint32_t r4, uint32_t lr) { AtEntry(function, r3, r4, lr); }
+
+}  // namespace doa4::rp::live
+
+// ---- Hooks on the game's functions (diagnostics only; without DOA4_RP_DIAG=1 each only calls through) ----
+// Each exists in the generated code as an entry the build can hook (DEFINE_REX_FUNC, listed in PPCFuncMappings):
+// sub_824A69A8 recomp.15.cpp:29462 (reached only through the function table), sub_824A6218 :28383, sub_824A61A8 :28324
+// (both tail-called from sub_824A69A8 and called from elsewhere).
+
+REX_HOOK_RAW(sub_824A69A8) {
+  if (doa4::rp::live::DiagOn()) doa4::rp::live::ScreenUpdate(ctx.r3.u32, ctx.r4.u32, uint32_t(ctx.lr));
+  __imp__sub_824A69A8(ctx, base);
+}
+
+REX_HOOK_RAW(sub_824A6218) {
+  if (doa4::rp::live::DiagOn()) doa4::rp::live::Entry("sub_824A6218", ctx.r3.u32, ctx.r4.u32, uint32_t(ctx.lr));
+  __imp__sub_824A6218(ctx, base);
+}
+
+REX_HOOK_RAW(sub_824A61A8) {
+  if (doa4::rp::live::DiagOn()) doa4::rp::live::Entry("sub_824A61A8", ctx.r3.u32, ctx.r4.u32, uint32_t(ctx.lr));
+  __imp__sub_824A61A8(ctx, base);
+}

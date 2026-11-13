@@ -72,7 +72,8 @@ static bool Threw(const std::map<std::string, std::string>& env, Switch* out) {
 // A refusal: kOff, a problem naming `variable`, and nothing of the parsed values kept.
 static bool Refused(const Switch& s, const char* variable) {
   return s.mode == Mode::kOff && Names(s, variable) && s.index == 0 && s.name.empty() && s.dir.empty() &&
-         s.ping_ms == 10 && !s.poke_frame.has_value() && !s.stats_empty && !s.hash_session;
+         s.ping_ms == 10 && !s.poke_frame.has_value() && !s.stats_empty && !s.hash_session && !s.diag &&
+         s.answers_file.empty();
 }
 
 int main() {
@@ -244,6 +245,48 @@ int main() {
     CHECK(ro.mode == Mode::kOff && Names(ro, "DOA4_RP_INDEX") && ro.hash_session);
     const Switch ry = Run({{"DOA4_RP", "yes"}, {"DOA4_RP_HASH_SESSION", "1"}});
     CHECK(ry.mode == Mode::kOff && Names(ry, "DOA4_RP=yes") && ry.hash_session);
+  }
+
+  {  // DOA4_RP_DIAG (R32): unset or 1, read with log and on; any other non-empty value refuses the switch
+    const Switch dl = Run({{"DOA4_RP", "log"}, {"DOA4_RP_DIAG", "1"}});
+    CHECK(dl.mode == Mode::kLog && dl.diag && dl.problem.empty());
+    const Switch don = Run(with("DOA4_RP_DIAG", "1"));
+    CHECK(don.mode == Mode::kOn && don.diag && don.problem.empty());
+    CHECK(!Run({{"DOA4_RP", "log"}}).diag);
+    CHECK(!Run(on).diag);
+    CHECK(Refused(Run({{"DOA4_RP", "log"}, {"DOA4_RP_DIAG", "yes"}}), "DOA4_RP_DIAG=yes"));
+    CHECK(Refused(Run(with("DOA4_RP_DIAG", "0")), "DOA4_RP_DIAG=0"));
+    CHECK(Refused(Run(with("DOA4_RP_DIAG", "1 ")), "DOA4_RP_DIAG=1 "));
+    // unset DOA4_RP: not read, so neither a bad value nor 1 does anything
+    const Switch du = Run({{"DOA4_RP_DIAG", "x"}});
+    CHECK(du.mode == Mode::kOff && du.problem.empty() && !du.diag);
+    CHECK(!Run({{"DOA4_RP_DIAG", "1"}}).diag);
+    // a refused switch carries no diag
+    const Switch dr = Run({{"DOA4_RP", "on"}, {"DOA4_RP_DIAG", "1"}});
+    CHECK(dr.mode == Mode::kOff && !dr.diag);
+  }
+  {  // DOA4_RP_ANSWERS (R32): a file, read with on only; unreadable or unparsable refuses the switch naming file and line
+    const std::string good = (root / "answers_good.txt").string();
+    const std::string bad = (root / "answers_bad.txt").string();
+    { std::ofstream(good, std::ios::binary) << "# answers\r\nskip signin\r\n  net NetDll_XNetQosListen 0x0\r\n"; }
+    { std::ofstream(bad, std::ios::binary) << "skip signin\n\nskip nosuch\n"; }
+    const Switch a = Run(with("DOA4_RP_ANSWERS", good));
+    CHECK(a.mode == Mode::kOn && a.problem.empty() && a.answers_file == good);
+    CHECK(a.answers.Skipped("signin") && a.answers.net.count("NetDll_XNetQosListen") == 1);
+    CHECK(a.answers.Counts() == std::make_pair(size_t(1), size_t(1)));
+    CHECK(Run(on).answers_file.empty() && Run(on).answers.Counts() == std::make_pair(size_t(0), size_t(0)));
+    const Switch b = Run(with("DOA4_RP_ANSWERS", bad));
+    CHECK(Refused(b, "DOA4_RP_ANSWERS=") && Names(b, "answers_bad.txt") && Names(b, "line 3"));
+    CHECK(b.answers_file.empty() && b.answers.Counts() == std::make_pair(size_t(0), size_t(0)));
+    const Switch m = Run(with("DOA4_RP_ANSWERS", missing));
+    CHECK(Refused(m, "DOA4_RP_ANSWERS=") && Names(m, "cannot be read"));
+    const Switch d = Run(with("DOA4_RP_ANSWERS", meet));  // a folder is not a file
+    CHECK(Refused(d, "DOA4_RP_ANSWERS=") && Names(d, "cannot be read"));
+    // log: not read, so a bad file is no problem and nothing is taken
+    const Switch l = Run({{"DOA4_RP", "log"}, {"DOA4_RP_ANSWERS", bad}});
+    CHECK(l.mode == Mode::kLog && l.problem.empty() && l.answers_file.empty());
+    fs::remove(good, ec);
+    fs::remove(bad, ec);
   }
 
   fs::remove(file, ec);

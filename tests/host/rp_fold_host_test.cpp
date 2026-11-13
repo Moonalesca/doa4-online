@@ -201,6 +201,21 @@ int main() {
     EXPECT(Feed(g, "Z -> 0x0 sdk", 61), {"f=61 Z -> 0x0 sdk"});
     CHECK(g.Live() == 1);  // only Z
   }
+  {  // N1 (Task 2's deferred item): a Flush summary is the streak's last write for the 600-frame rule. A streak on every
+     // frame 0..700 with a Flush at 300: the next summary is due at 900 (300 + 600), so frames 301..700 write nothing.
+     // A fold that kept counting from the last single (frame 1) would write a summary at 601.
+    Fold f;
+    Lines written;
+    for (uint32_t frame = 0; frame <= 700; ++frame) {
+      for (const std::string& l : Feed(f, "A -> 0x0 sdk", frame)) written.push_back(l);
+      if (frame == 300) {
+        for (const std::string& l : Show(f.Flush(300))) written.push_back(l);
+      }
+    }
+    EXPECT(written, {"f=0 A -> 0x0 sdk", "f=1 A -> 0x0 sdk",
+                     "f=300 A (repeated: 299 more, f=2..300; 301 in all) -> 0x0 sdk"});
+    EXPECT(Show(f.Flush(700)), {"f=700 A (repeated: 400 more, f=301..700; 701 in all) -> 0x0 sdk"});
+  }
 
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

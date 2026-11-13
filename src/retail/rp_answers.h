@@ -1,0 +1,92 @@
+// The retail online proof's answers (Task 5, ruling R32/R34): the stand-in's built-in answers by name, and the answers
+// file (DOA4_RP_ANSWERS) that turns built-in answers off or adds result-only ones. No SDK: the host test
+// (tests/host/rp_answers_host_test.cpp) builds rp_answers.cpp alone; rp_switch.cpp parses the file with it and rp_live.cpp
+// asks it which answers stand.
+//
+// Built-in answers (kBuiltIns, the one table the file's check and the hooks both use):
+//   signin     XamUserGetSigninState: 2 (signed in to Live) for user 0; users 1 to 3 as the SDK answers
+//   xuid       XamUserGetXUID: 0x0009000000000000 + index for user 0
+//   name       XamUserGetName: the switch's name for user 0
+//   privilege  XamUserCheckPrivilege: granted (1) for user 0
+//   xnaddr     NetDll_XNetGetTitleXnAddr: the copy's address 10.99.0.<index> with the online status bits
+//   signin_ui  XamShowSigninUI: notification 9 (system UI) with 1 at the call, 0xA (sign-in changed) with 1 and 9 with 0
+//              kSigninUiDelay frames later (rp_rules.h)
+//   socket     NetDll_bind, NetDll_sendto, NetDll_recvfrom: the loopback mapping. Cannot be skipped (the "loopback only"
+//              rule, not an experiment).
+//
+// The file: bytes; lines end at LF (a CR right before the LF is dropped, so a CRLF file reads as an LF one). Each line is
+// read without its outer spaces and tabs. A line that is then empty, or starts with #, is nothing. Every other line is
+// fields separated by spaces and tabs, in printable ASCII:
+//   skip <answer name>               that built-in answer is not given; the SDK's own behaviour stands for it
+//   xmsg <app> <message> <result>    a result-only answer for an application message (XMsg, apps 0xFB/0xFC)
+//   net <export name> <result>       a result-only answer for an export that consults the SDK's net hook
+//   ui <export name> <result>        a result-only answer for an export that consults the SDK's ui hook
+// Numbers are 0x followed by 1 to 8 hex digits (either case). A result-only answer returns its result, writes nothing to
+// guest memory and is logged "standin". The whole file is refused (one problem naming the file's line) for a line that
+// does not parse, an unknown or unskippable answer name, an export that consults no such hook, a repeated key (the same
+// skip twice; the same app and message; the same export), a key a built-in answer covers (whether or not it is
+// skipped), or a file that cannot be read.
+//
+// The driver (tools/rp_pair.py answer_counts) counts a file's skip and result lines with Python's str.split(); for every
+// file this parser accepts, Counts() equals that count (the host test checks a CRLF file with indented lines and an
+// indented comment against the numbers answer_counts gives for the same bytes).
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <map>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace doa4::rp {
+
+struct BuiltIn {
+  std::string_view name;
+  bool skippable;
+  std::string_view hook;  // "net", "ui" or "" (an SDK member of its own)
+  std::array<std::string_view, 3> exports;  // the exports it answers ("" for unused slots)
+};
+
+inline constexpr std::array<BuiltIn, 7> kBuiltIns = {{
+    {"signin", true, "", {"XamUserGetSigninState", "", ""}},
+    {"xuid", true, "", {"XamUserGetXUID", "", ""}},
+    {"name", true, "", {"XamUserGetName", "", ""}},
+    {"privilege", true, "", {"XamUserCheckPrivilege", "", ""}},
+    {"xnaddr", true, "net", {"NetDll_XNetGetTitleXnAddr", "", ""}},
+    {"signin_ui", true, "ui", {"XamShowSigninUI", "", ""}},
+    {"socket", false, "address", {"NetDll_bind", "NetDll_sendto", "NetDll_recvfrom"}},
+}};
+
+// The exports that consult the SDK's net hook (sdk-rp: REX_LIVE_EXPORT(..., kNet), REX_LIVE_EXPORT_NET_STUB and
+// NetDll_XNetQosLookup) and its ui hook (REX_LIVE_EXPORT(..., kUi)).
+inline constexpr std::array<std::string_view, 17> kNetExports = {
+    "NetDll_XNetStartup",    "NetDll_XNetRandom",     "NetDll_WSAStartup",         "NetDll_WSAGetLastError",
+    "NetDll_XNetGetTitleXnAddr", "NetDll_XNetXnAddrToInAddr", "NetDll_XNetInAddrToXnAddr", "NetDll_XNetQosRelease",
+    "NetDll_XNetQosListen",  "NetDll_XNetQosLookup",  "NetDll_socket",             "NetDll_closesocket",
+    "NetDll_ioctlsocket",    "NetDll_bind",           "NetDll_recvfrom",           "NetDll_sendto",
+    "XNetLogonGetTitleID"};
+inline constexpr std::array<std::string_view, 6> kUiExports = {
+    "XamShowSigninUI",         "XamShowMessageBoxUI",     "XamShowMessageBoxUIEx",
+    "XamShowKeyboardUI",       "XamShowDeviceSelectorUI", "XamShowDirtyDiscErrorUI"};
+
+// The built-in answer `name`, or nullptr.
+const BuiltIn* FindBuiltIn(std::string_view name);
+
+struct Answers {
+  std::set<std::string> skipped;                                 // built-in answer names
+  std::map<std::pair<uint32_t, uint32_t>, uint32_t> xmsg;        // (app, message) -> result
+  std::map<std::string, uint32_t, std::less<>> net;              // export -> result
+  std::map<std::string, uint32_t, std::less<>> ui;               // export -> result
+  std::string problem;  // empty when the file was accepted: "line <n>: <why>"
+
+  bool Skipped(std::string_view name) const { return skipped.count(std::string(name)) != 0; }
+  // (skip lines, result lines), as the game prints them and the driver counts them.
+  std::pair<size_t, size_t> Counts() const { return {skipped.size(), xmsg.size() + net.size() + ui.size()}; }
+};
+
+// The file's bytes as an Answers; a refused file has every map empty and `problem` set.
+Answers ParseAnswers(std::string_view bytes);
+
+}  // namespace doa4::rp

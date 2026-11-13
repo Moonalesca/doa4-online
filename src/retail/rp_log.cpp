@@ -6,12 +6,15 @@
 // <DOA4_NP_DIR>/live_calls.log when DOA4_NP_DIR is set (the path built as np_session.cpp builds its own folder, so both
 // write into the same folder for any name); without it, under `on`, to <DOA4_RP_DIR>/live_calls_<index>.log, and under
 // `log` nowhere. A log that is not opened (no folder, a folder that is not a path, a file that cannot be created) is a
-// refusal: one line, no hook, the block stays. In Task 2 `on` is `log`: the stand-in comes in Task 5.
+// refusal: one line, no hook, the block stays. The mode line is printed only once the log is open (Task 2's N4). With the
+// log open, AtStart hands the switch to the stand-in (rp_live.h Install): the diagnostics under `log` or `on` with
+// DOA4_RP_DIAG=1, the stand-in's answers under `on`.
 //
 // Each line the SDK hands over goes through the repeat fold (rp_fold.h) under the log's lock and is written as
 // "<seq> f=<game frame> <line>". The frame is intro_skip::Frames(), the count of frame-function calls (calls made before
 // the first frame carry f=0), read inside the lock so f= never goes down as seq goes up. FlushLog writes the fold's
-// pending counts; a record session calls it where it quits (np_session.cpp Quit).
+// pending counts; OnFrame calls it every 600 game frames in every process, and a record session where it quits
+// (np_session.cpp Quit).
 #include "rp_switch.h"
 
 #include <atomic>
@@ -31,6 +34,7 @@
 
 #include "../doa4_intro_skip.h"
 #include "rp_fold.h"
+#include "rp_live.h"
 
 namespace doa4::rp {
 namespace {
@@ -90,6 +94,15 @@ void FlushLog() {
   Put(log, log.fold.Flush(doa4::intro_skip::Frames()));
 }
 
+void LogLine(std::string_view text) { WriteLine(text); }
+
+void OnFrame(uint8_t* base) {
+  if (!Lifted()) return;  // no log open: nothing to write, nothing installed
+  const uint32_t frame = doa4::intro_skip::Frames();
+  if (frame != 0 && frame % Fold::kPeriod == 0) FlushLog();  // N3: counts reach the file in every process
+  live::OnFrame(base);
+}
+
 void AtStart() {
   // Every mode, the switch unset included: a run is judged only with audio_mute=true here.
   REXLOG_INFO("[doa4][RP] audio_mute={}", rex::cvar::Query<bool>("audio_mute") ? "true" : "false");
@@ -97,14 +110,6 @@ void AtStart() {
   if (!s.problem.empty()) REXLOG_INFO("[doa4][RP] switch refused: {}; running as the base build", s.problem);
   if (s.hash_session) REXLOG_INFO("[doa4][RP] hash-session control on (DOA4_RP_HASH_SESSION=1)");
   if (s.mode == Mode::kOff) return;
-
-  if (s.mode == Mode::kOn) {
-    REXLOG_INFO("[doa4][RP] DOA4_RP=on: copy {} name {} dir {} ping {} poke {} stats {} (Task 2: as log, no stand-in)",
-                s.index, s.name, Printable(s.dir), s.ping_ms,
-                s.poke_frame ? std::to_string(*s.poke_frame) : std::string("none"), s.stats_empty ? "empty" : "keep");
-  } else {
-    REXLOG_INFO("[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered");
-  }
 
   // No value may end the game here: a value that cannot be turned into a path is a refusal (M1).
   std::filesystem::path path;
@@ -139,7 +144,16 @@ void AtStart() {
     log.file = f;
   }
   rex::kernel::xam::live_hooks().log = WriteLine;
+  // N4: the mode line only once the log is open (a refusal above prints the refusal alone).
+  if (s.mode == Mode::kOn) {
+    REXLOG_INFO("[doa4][RP] DOA4_RP=on: copy {} name {} dir {} ping {} poke {} stats {} answers {}", s.index, s.name,
+                Printable(s.dir), s.ping_ms, s.poke_frame ? std::to_string(*s.poke_frame) : std::string("none"),
+                s.stats_empty ? "empty" : "keep", s.answers_file.empty() ? "none" : Printable(s.answers_file));
+  } else {
+    REXLOG_INFO("[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered");
+  }
   REXLOG_INFO("[doa4][RP] live_calls.log: {}", shown);
+  live::Install(s);  // before guest code: the diagnostics and (with `on`) the stand-in's hooks
   g_lifted.store(true, std::memory_order_release);
   REXLOG_INFO("[doa4][RP] the DOA ONLINE block is lifted");
 }

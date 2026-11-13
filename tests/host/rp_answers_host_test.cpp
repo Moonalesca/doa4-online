@@ -1,0 +1,182 @@
+// Host test for the retail online proof's answers (src/retail/rp_answers.h, rp_answers.cpp): the built-in answers'
+// table and the answers file's grammar (DOA4_RP_ANSWERS, ruling R32). Built and run by run_rp_answers_test.bat. Writes
+// no file.
+//
+// The contract (rp_answers.h):
+// - lines end at LF, a CR right before it is dropped; outer spaces and tabs are dropped; empty and #-lines are nothing;
+// - skip <name> | xmsg <app> <message> <result> | net <export> <result> | ui <export> <result>, numbers 0x + 1..8 hex;
+// - refused (the whole file, naming the line): a line that does not parse, an unknown or unskippable name, an export
+//   that consults no such hook, a repeated key, a key a built-in answer covers;
+// - for every accepted file, Counts() equals what the driver's answer_counts (tools/rp_pair.py) gives for the bytes.
+
+#include "../../src/retail/rp_answers.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+
+static int g_checks = 0;
+static int g_failures = 0;
+#define CHECK(cond)                                               \
+  do {                                                            \
+    ++g_checks;                                                   \
+    if (!(cond)) {                                                \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      std::fflush(stdout);                                        \
+      ++g_failures;                                               \
+    }                                                             \
+  } while (0)
+
+using doa4::rp::Answers;
+using doa4::rp::ParseAnswers;
+using Counts = std::pair<size_t, size_t>;
+
+// A map's value, or kMissing (never a 32-bit result) when the key is absent: a check never throws.
+constexpr uint64_t kMissing = uint64_t(1) << 40;
+template <typename M, typename K>
+static uint64_t Value(const M& map, const K& key) {
+  const auto it = map.find(key);
+  return it == map.end() ? kMissing : uint64_t(it->second);
+}
+
+// Accepted with these counts.
+static bool Accepted(std::string_view bytes, size_t skip, size_t result) {
+  const Answers a = ParseAnswers(bytes);
+  if (!a.problem.empty()) std::printf("  refused: %s\n", a.problem.c_str());
+  return a.problem.empty() && a.Counts() == Counts(skip, result);
+}
+
+// Refused, the problem naming `line` (1-based) and containing `why`; and nothing kept.
+static bool Refused(std::string_view bytes, int line, std::string_view why) {
+  const Answers a = ParseAnswers(bytes);
+  const std::string want = "line " + std::to_string(line) + ": ";
+  const bool ok = a.problem.rfind(want, 0) == 0 && a.problem.find(why) != std::string::npos && a.skipped.empty() &&
+                  a.xmsg.empty() && a.net.empty() && a.ui.empty();
+  if (!ok) std::printf("  problem was: '%s' (want '%s...%s')\n", a.problem.c_str(), want.c_str(), std::string(why).c_str());
+  return ok;
+}
+
+int main() {
+  {  // the built-in table: seven names, unique, each found; only socket cannot be skipped
+    std::set<std::string_view> names;
+    for (const auto& b : doa4::rp::kBuiltIns) names.insert(b.name);
+    CHECK(names.size() == 7);
+    for (const char* n : {"signin", "xuid", "name", "privilege", "xnaddr", "signin_ui", "socket"}) {
+      const auto* b = doa4::rp::FindBuiltIn(n);
+      CHECK(b != nullptr && b->name == n);
+      CHECK(b != nullptr && b->skippable == (std::string_view(n) != "socket"));
+    }
+    CHECK(doa4::rp::FindBuiltIn("Signin") == nullptr);
+    CHECK(doa4::rp::FindBuiltIn("") == nullptr);
+  }
+  {  // agreement with the driver's answer_counts: CRLF ends, indented lines, an indented comment, a tab comment, blank
+     // lines of spaces and tabs, a last line without an end. answer_counts gives (2, 3) for these exact bytes (checked
+     // with tools/rp_pair.py's own function: np_runs/rp/t5/answers_agree.py).
+    const std::string_view file =
+        "# answers for rp5\r\n"
+        "   # an indented comment\r\n"
+        "skip signin\r\n"
+        "\tskip  xuid \r\n"
+        "\r\n"
+        "   \t \r\n"
+        "  xmsg 0xFB 0x58004 0x0\r\n"
+        "net\tNetDll_XNetQosListen\t0x0\r\n"
+        "ui XamShowKeyboardUI 0x4C7   \r\n"
+        "\t# a tab comment";
+    CHECK(file.size() == 183);  // the byte count answers_agree.py printed for its copy of these bytes
+    const Answers a = ParseAnswers(file);
+    CHECK(a.problem.empty());
+    CHECK(a.Counts() == Counts(2, 3));
+    CHECK(a.Skipped("signin") && a.Skipped("xuid") && !a.Skipped("name"));
+    CHECK(a.xmsg.size() == 1 && a.xmsg.count({0xFB, 0x58004}) == 1 && Value(a.xmsg, std::make_pair(0xFBu, 0x58004u)) == 0);
+    CHECK(a.net.size() == 1 && a.net.count("NetDll_XNetQosListen") == 1 && Value(a.net, std::string_view("NetDll_XNetQosListen")) == 0);
+    CHECK(a.ui.size() == 1 && a.ui.count("XamShowKeyboardUI") == 1 && Value(a.ui, std::string_view("XamShowKeyboardUI")) == 0x4C7);
+    // the same file with LF ends reads the same
+    std::string lf;
+    for (char c : file) {
+      if (c != '\r') lf += c;
+    }
+    const Answers b = ParseAnswers(lf);
+    CHECK(b.problem.empty() && b.Counts() == Counts(2, 3) && Value(b.ui, std::string_view("XamShowKeyboardUI")) == 0x4C7);
+  }
+  {  // nothing: an empty file, only comments and blanks; a CR at the very end
+    CHECK(Accepted("", 0, 0));
+    CHECK(Accepted("\n\n# x\n  \t\n", 0, 0));
+    CHECK(Accepted("skip signin\r", 1, 0));
+    CHECK(Accepted("# comment with bytes \x01\xFF and \r inside\nskip name\n", 1, 0));  // a comment is free text
+  }
+  {  // numbers: 0x and 1 to 8 hex digits, either case of digit; the value is hex, not decimal
+    const Answers a = ParseAnswers("xmsg 0xfc 0x10 0xFFFFFFFF\nxmsg 0x1 0x2 0x10\n");
+    CHECK(a.problem.empty() && Value(a.xmsg, std::make_pair(0xFCu, 0x10u)) == 0xFFFFFFFFu && Value(a.xmsg, std::make_pair(0x1u, 0x2u)) == 16);
+    CHECK(Refused("xmsg 0xFB 0x1 0x\n", 1, "hex"));
+    CHECK(Refused("xmsg 0xFB 0x1 0x123456789\n", 1, "hex"));
+    CHECK(Refused("xmsg 0xFB 0x1 12\n", 1, "hex"));
+    CHECK(Refused("xmsg 0xFB 0x1 0X12\n", 1, "hex"));
+    CHECK(Refused("xmsg 0xFB 0x1 0xG\n", 1, "hex"));
+    CHECK(Refused("net NetDll_XNetQosListen -0x1\n", 1, "hex"));
+  }
+  {  // field counts and kinds
+    CHECK(Refused("skip\n", 1, "one answer name"));
+    CHECK(Refused("skip signin xuid\n", 1, "one answer name"));
+    CHECK(Refused("skip signin # why\n", 1, "one answer name"));  // no comment after an entry
+    CHECK(Refused("xmsg 0xFB 0x1\n", 1, "xmsg takes"));
+    CHECK(Refused("xmsg 0xFB 0x1 0x0 0x0\n", 1, "xmsg takes"));  // probe survivor 017: a fifth field
+    CHECK(Refused("net NetDll_XNetQosListen\n", 1, "net takes"));
+    CHECK(Refused("ui XamShowKeyboardUI 0x0 0x1\n", 1, "ui takes"));
+    CHECK(Refused("SKIP signin\n", 1, "unknown entry"));
+    CHECK(Refused("result 0x0\n", 1, "unknown entry"));
+  }
+  {  // names and exports
+    CHECK(Refused("skip nosuch\n", 1, "unknown answer name nosuch"));
+    CHECK(Refused("skip socket\n", 1, "cannot be skipped"));
+    CHECK(Refused("net XamShowKeyboardUI 0x0\n", 1, "does not consult the net hook"));
+    CHECK(Refused("ui NetDll_XNetQosListen 0x0\n", 1, "does not consult the ui hook"));
+    CHECK(Refused("net NetDll_Nothing 0x0\n", 1, "does not consult"));
+    CHECK(Refused("ui XamShowGamerCardUIForXUID 0x0\n", 1, "does not consult the ui hook"));
+    // keys a built-in answer covers, skipped or not
+    CHECK(Refused("net NetDll_XNetGetTitleXnAddr 0x0\n", 1, "built-in answer xnaddr"));
+    CHECK(Refused("skip xnaddr\nnet NetDll_XNetGetTitleXnAddr 0x0\n", 2, "built-in answer xnaddr"));
+    CHECK(Refused("net NetDll_bind 0x0\n", 1, "built-in answer socket"));
+    CHECK(Refused("net NetDll_sendto 0x0\n", 1, "built-in answer socket"));
+    CHECK(Refused("net NetDll_recvfrom 0x0\n", 1, "built-in answer socket"));
+    CHECK(Refused("ui XamShowSigninUI 0x0\n", 1, "built-in answer signin_ui"));
+    // every listed net and ui export that no built-in covers is accepted
+    for (const auto e : doa4::rp::kNetExports) {
+      const bool covered = e == "NetDll_XNetGetTitleXnAddr" || e == "NetDll_bind" || e == "NetDll_sendto" ||
+                           e == "NetDll_recvfrom";
+      const Answers a = ParseAnswers("net " + std::string(e) + " 0x1\n");
+      CHECK(a.problem.empty() != covered);
+    }
+    for (const auto e : doa4::rp::kUiExports) {
+      const Answers a = ParseAnswers("ui " + std::string(e) + " 0x1\n");
+      CHECK(a.problem.empty() != (e == "XamShowSigninUI"));
+    }
+  }
+  {  // repeated keys
+    CHECK(Refused("skip signin\nskip signin\n", 2, "repeated"));
+    CHECK(Refused("xmsg 0xFB 0x1 0x0\nxmsg 0xFB 0x1 0x5\n", 2, "repeated"));
+    CHECK(Accepted("xmsg 0xFB 0x1 0x0\nxmsg 0xFC 0x1 0x0\nxmsg 0xFB 0x2 0x0\n", 0, 3));  // app and message both key
+    CHECK(Refused("net NetDll_socket 0x0\nnet NetDll_socket 0x1\n", 2, "repeated"));
+    CHECK(Refused("ui XamShowKeyboardUI 0x0\nui XamShowKeyboardUI 0x0\n", 2, "repeated"));
+  }
+  {  // bytes: only printable ASCII, spaces and tabs outside comments; line numbers count LF only (a CRLF file's
+     // numbers are an LF file's numbers)
+    CHECK(Refused("skip signin\nskip x\x01y\n", 2, "printable ASCII"));
+    CHECK(Refused(std::string_view("skip si\0gnin\n", 13), 1, "printable ASCII"));
+    CHECK(Refused("skip signin\rskip xuid\n", 1, "printable ASCII"));        // a lone CR is not a line end
+    CHECK(Refused("skip signin\r\r\n", 1, "printable ASCII"));                // one CR is dropped, not two
+    CHECK(Refused("\xEF\xBB\xBFskip signin\n", 1, "printable ASCII"));        // a BOM
+    CHECK(Refused("\vskip signin\n", 1, "printable ASCII"));                  // only spaces and tabs are outer blanks
+    CHECK(Refused("# a\r\n\r\nskip signin\r\nskip nosuch\r\n", 4, "unknown answer name"));
+  }
+
+  if (g_failures == 0) {
+    std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+    return 0;
+  }
+  std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+  return 1;
+}

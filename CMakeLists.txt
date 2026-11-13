@@ -85,6 +85,9 @@ set(DEADORALIVE4_SOURCES
     src/retail/rp_switch.cpp
     src/retail/rp_fold.cpp
     src/retail/rp_log.cpp
+    src/retail/rp_answers.cpp
+    src/retail/rp_rules.cpp
+    src/retail/rp_live.cpp
 )
 
 if(WIN32)

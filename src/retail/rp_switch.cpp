@@ -1,10 +1,12 @@
-// The retail online proof's switch (rp_switch.h). No SDK: the host test builds this file alone.
+// The retail online proof's switch (rp_switch.h). No SDK: the host test builds this file and rp_answers.cpp alone.
 #include "rp_switch.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string_view>
 #include <system_error>
 #include <vector>
@@ -73,6 +75,24 @@ std::string FolderProblem(const std::string& dir) {
   return {};
 }
 
+// The answers file's bytes, or std::nullopt when it cannot be read (not a path, missing, a folder, a read error).
+std::optional<std::string> ReadFile(const std::string& file) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::path path;
+  try {
+    path = fs::path(std::u8string(file.begin(), file.end()));
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
+  if (!fs::is_regular_file(path, ec)) return std::nullopt;
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return std::nullopt;
+  std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  if (in.bad()) return std::nullopt;
+  return bytes;
+}
+
 }  // namespace
 
 std::string Printable(std::string_view value) {
@@ -109,6 +129,15 @@ Switch Parse(const std::function<std::string(const char*)>& env) {
     s.mode = Mode::kOn;
   } else if (!mode.empty()) {
     problems.push_back("DOA4_RP=" + Printable(mode) + " is not log or on");
+  }
+
+  if (s.mode == Mode::kLog || s.mode == Mode::kOn) {
+    const std::string diag = env("DOA4_RP_DIAG");
+    if (diag == "1") {
+      s.diag = true;
+    } else if (!diag.empty()) {
+      problems.push_back("DOA4_RP_DIAG=" + Printable(diag) + " is not 1");
+    }
   }
 
   if (s.mode == Mode::kOn) {
@@ -158,6 +187,18 @@ Switch Parse(const std::function<std::string(const char*)>& env) {
       s.stats_empty = true;
     } else if (!stats.empty() && stats != "keep") {
       problems.push_back("DOA4_RP_STATS=" + Printable(stats) + " is not keep or empty");
+    }
+
+    if (const std::string file = env("DOA4_RP_ANSWERS"); !file.empty()) {
+      const std::string shown = "DOA4_RP_ANSWERS=" + Printable(file);
+      if (const std::optional<std::string> bytes = ReadFile(file); !bytes) {
+        problems.push_back(shown + " cannot be read");
+      } else if (Answers a = ParseAnswers(*bytes); !a.problem.empty()) {
+        problems.push_back(shown + " " + a.problem);
+      } else {
+        s.answers_file = file;
+        s.answers = std::move(a);
+      }
     }
   }
 
