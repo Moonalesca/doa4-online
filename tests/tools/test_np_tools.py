@@ -4392,6 +4392,759 @@ def test_lag_plain(root):
         check("run folder exists" in str(e), f"np_lag launch_plain refuses an existing run folder: {e}")
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# rp_pair: the retail online proof's pair driver tools/rp_pair.py (Task 3), end to end on the stand-in fake_rp_game.py
+# (behind fake_rp_game.cmd) and on its pure parts in this process. Every route to the driver (rp_mod, rp_run) returns a
+# default instead of raising when tools/rp_pair.py is missing, so a RED run keeps every check of this section counted.
+# Every run gets a DOA4_ROOT of its own under the test's temp folder: no default of the driver can reach the real root.
+# ---------------------------------------------------------------------------------------------------------------------
+RP_FAKE = os.path.join(HERE, "fake_rp_game.cmd")
+RP_TITLE = r"\[doa4\]\[UPDATE\] title: PRESS START on screen"
+RP_NO_WINDOW = 0x08000000
+
+
+def rp_mod():
+    """tools/rp_pair.py loaded in this process, or None when it does not exist or cannot be loaded."""
+    if not os.path.exists(os.path.join(TOOLS, "rp_pair.py")):
+        return None
+    try:
+        return load("rp_pair")
+    except Exception as e:  # a load error is reported by the check that needed the module
+        print("rp_pair.py did not load:", e)
+        return None
+
+
+def rp_setup(root):
+    """(DOA4_ROOT of this test, pristine save, shader cache), all under the test's temp folder."""
+    droot = os.path.join(root, "doa4root")
+    os.makedirs(droot, exist_ok=True)
+    ud = os.path.join(root, "pristine")
+    os.makedirs(os.path.join(ud, "B13EBABEBABEBABE"), exist_ok=True)
+    with open(os.path.join(ud, "B13EBABEBABEBABE", "save.bin"), "wb") as f:
+        f.write(b"pristine save")
+    return droot, ud, os.path.join(root, "cache")
+
+
+def rp_run(root, name, scenario, *args, driver=None, timeout=180, cwd=None, runs=None, **env):
+    """rp_pair.py end to end on the stand-in; (exit code or None, output, runs folder). Later options override the defaults
+    (argparse keeps the last value). cwd: the driver's working folder; runs: the --runs value (default <root>/rruns)."""
+    droot, ud, cache = rp_setup(root)
+    runs = runs or os.path.join(root, "rruns")
+    scen = os.path.join(root, f"{name}_scenario.txt")
+    with open(scen, "w", encoding="utf-8") as f:
+        f.write(scenario)
+    cmd = [sys.executable, "-I", driver or os.path.join(TOOLS, "rp_pair.py"), name, "--exe", RP_FAKE, "--runs", runs,
+           "--scenario", scen, "--userdata", ud, "--cache", cache, "--take-timeout", "5", "--quit-grace", "10",
+           "--timeout", "60", *args]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, env=stand_in_env(DOA4_ROOT=droot, RP_SEAM_TOOLS=TOOLS, **env),
+                           timeout=timeout, cwd=cwd)
+        return p.returncode, p.stdout + p.stderr, runs if cwd is None else os.path.join(cwd, runs)
+    except subprocess.TimeoutExpired as e:
+        return None, f"the driver did not return within {timeout} s: {e}", runs
+
+
+def rp_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def rp_verdict(runs, name):
+    return rp_text(os.path.join(runs, f"{name}_pair.txt"))
+
+
+def rp_first(text):
+    return text.splitlines()[0] if text else ""
+
+
+def rp_field(text, copy, key):
+    """The value of the verdict file's line 'copy <copy> <key>: <value>', or None."""
+    prefix = f"copy {copy} {key}: "
+    return next((l[len(prefix):] for l in text.splitlines() if l.startswith(prefix)), None)
+
+
+def rp_report(runs, name, copy):
+    """{key: value} of the stand-in's fake_report.txt ('env' lines as 'env NAME'); {} if it wrote none."""
+    out = {}
+    for line in rp_text(os.path.join(runs, f"{name}_{copy}", "fake_report.txt")).splitlines():
+        key, _, value = line.partition(" ")
+        if key == "env":
+            k, _, v = value.partition("=")
+            out["env " + k] = v
+        else:
+            out[key] = value
+    return out
+
+
+def rp_pids(runs, name, copies=(1, 2)):
+    """Every pid of the run's copies: the process the driver started (pid.txt) and the stand-in behind it (fake_report.txt)."""
+    pids = []
+    for n in copies:
+        text = rp_text(os.path.join(runs, f"{name}_{n}", "pid.txt")).strip()
+        if text.isdigit():
+            pids.append(int(text))
+        rep = rp_report(runs, name, n)
+        if rep.get("pid", "").isdigit():
+            pids.append(int(rep["pid"]))
+    return pids
+
+
+def rp_alive(pids):
+    mod = load("np_pair")
+    return [p for p in pids if mod.pid_alive(p)]
+
+
+def rp_same(a, b):
+    return bool(a) and bool(b) and os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def rp_steps(text):
+    return [l for l in text.splitlines() if l.startswith("step ")]
+
+
+def test_rp_pair_ok(root):
+    # a pair that runs well: title, pad lines, a shot, frames, quit; the verdict file quotes R6's per-copy lines
+    scenario = (f"both wait game.log:{RP_TITLE} 20\n"
+                "1 pad 30 -; 4 A; 10 -\n"
+                "2 pad 12 -\n"
+                "# a comment and a blank line are skipped\n\n"
+                "both shot\n"
+                "both frames 30\n"
+                "both quit\n")
+    code, out, runs = rp_run(root, "ok", scenario, "--rp", "on", "--mask-1", "0x3")
+    v = rp_verdict(runs, "ok")
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair ok: exit 0 and the verdict file starts 'verdict ok': exit {code}\n{v}\n{out}")
+    for n in (1, 2):
+        rep = rp_report(runs, "ok", n)
+        check(rp_field(v, n, "exit") == "0", f"rp_pair ok: copy {n} exit line: {rp_field(v, n, 'exit')!r}")
+        check((rp_field(v, n, "judge") or "").startswith("ok "), f"rp_pair ok: copy {n} judge line: {rp_field(v, n, 'judge')!r}")
+        check((rp_field(v, n, "fixes") or "").startswith("fixes=none"), f"rp_pair ok: copy {n} fixes= line: {rp_field(v, n, 'fixes')!r}")
+        mask = (rp_field(v, n, "mask") or "").split(" ")[0]
+        check(mask != "" and mask == rep.get("affinity"), f"rp_pair ok: copy {n}'s mask is the one the process ended with: "
+              f"verdict {mask!r}, stand-in {rep.get('affinity')!r}")
+        check(rp_field(v, n, "mute") == "[doa4][RP] audio_mute=true", f"rp_pair ok: copy {n} mute line: {rp_field(v, n, 'mute')!r}")
+        check(rp_field(v, n, "switch") == "[doa4][RP] the DOA ONLINE block is lifted", f"rp_pair ok: copy {n} switch line: {rp_field(v, n, 'switch')!r}")
+        check(rp_field(v, n, "socket") == f"[doa4][RP] socket: copy {n} guest 10.99.0.{n}:1000 host 127.0.0.1:{7300 + n}",
+              f"rp_pair ok: copy {n} socket line: {rp_field(v, n, 'socket')!r}")
+        folder = os.path.join(runs, f"ok_{n}")
+        check(all(os.path.exists(os.path.join(folder, p)) for p in (os.path.join("ud", "B13EBABEBABEBABE", "save.bin"), "out", "game.log", "command.txt")),
+              f"rp_pair ok: copy {n} run folder has ud (the save copied), out, game.log, command.txt")
+        out_dir = os.path.join(folder, "out")
+        left = [f for f in os.listdir(out_dir) if f.endswith((".on", ".tmp"))] if os.path.isdir(out_dir) else ["(no out folder)"]
+        check(left == [], f"rp_pair ok: copy {n} has no request or temp file left in out: {left}")
+        shots = os.listdir(os.path.join(out_dir, "shots")) if os.path.isdir(os.path.join(out_dir, "shots")) else []
+        check(len(shots) == 1, f"rp_pair ok: copy {n} saved one shot: {shots}")
+    check((rp_field(v, 1, "mask") or "").startswith("0x3 "), f"rp_pair ok: --mask-1 0x3 limits copy 1: {rp_field(v, 1, 'mask')!r}")
+    check((rp_field(v, 2, "mask") or "").split(" ")[0] not in ("", "0x3"), f"rp_pair ok: copy 2 keeps the whole system: {rp_field(v, 2, 'mask')!r}")
+    np1 = rp_text(os.path.join(runs, "ok_1", "out", "np_log.txt"))
+    np2 = rp_text(os.path.join(runs, "ok_2", "out", "np_log.txt"))
+    check("np_pad.on: 44 frames from frame" in np1 and "np_pad.on: 12 frames from frame" in np2,
+          "rp_pair ok: each copy got its own pad lines (44 and 12 frames)")
+    meet = os.path.join(runs, "ok_meet")
+    check(os.path.isdir(meet), "rp_pair ok: the meeting folder NAME_meet was created")
+    pids = rp_pids(runs, "ok")
+    check(len(pids) == 4 and rp_alive(pids) == [], f"rp_pair ok: the 4 processes of the pair are gone: {pids} alive {rp_alive(pids)}")
+    check("processes at the end: none" in v, f"rp_pair ok: the verdict file says nothing was left running\n{v}")
+
+
+def test_rp_pair_env(root):
+    # point 5: the caller's DOA4_ variables are removed, each copy gets exactly its own set; the controller variable is forced;
+    # the copy is started directly from its exe with the game's arguments; --userdata-2 reaches copy 2 only
+    other = os.path.join(root, "other_ud")
+    os.makedirs(other)
+    with open(os.path.join(other, "other.bin"), "wb") as f:
+        f.write(b"other save")
+    code, out, runs = rp_run(root, "env", "both quit\n", "--rp", "on", "--fix", "fixA", "--ping", "40", "--poke-copy", "2",
+                             "--poke", "500", "--stats-copy", "1=empty", "--userdata-2", other, "--name-1", "ABCDEFGHIJKLMNO",
+                             "--name-2", "ZZ9", DOA4_NP_QUIT="5", DOA4_FOO="bar", DOA4_RP_HASH_SESSION="1", DOA4_NP_FIX="all",
+                             DOA4_NP_SHOTS="3", SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT="0x045e/0x028e")
+    v = rp_verdict(runs, "env")
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair env: the run is ok: exit {code}\n{v}\n{out}")
+    meet = os.path.join(runs, "env_meet")
+    cache = os.path.join(root, "cache")
+    for n, name in ((1, "ABCDEFGHIJKLMNO"), (2, "ZZ9")):
+        rep = rp_report(runs, "env", n)
+        run = os.path.join(runs, f"env_{n}")
+        want = {"DOA4_NP": "record", "DOA4_NP_FIX": "fixA", "DOA4_NP_SEED": "7", "DOA4_RP": "on", "DOA4_RP_INDEX": str(n),
+                "DOA4_RP_NAME": name, "DOA4_RP_PING": "40"}
+        want.update({"DOA4_RP_STATS": "empty"} if n == 1 else {"DOA4_RP_POKE": "500"})
+        got = {k[4:]: val for k, val in rep.items() if k.startswith("env DOA4_")}
+        paths = {k: got.pop(k, None) for k in ("DOA4_NP_DIR", "DOA4_NP_SCRIPT", "DOA4_RP_DIR")}
+        check(got == want, f"rp_pair env: copy {n} has exactly its own DOA4_ values (caller's removed): {got}")
+        check(rp_same(paths["DOA4_NP_DIR"], os.path.join(run, "out")), f"rp_pair env: copy {n} DOA4_NP_DIR is its out folder: {paths['DOA4_NP_DIR']}")
+        check(rp_same(paths["DOA4_RP_DIR"], meet), f"rp_pair env: copy {n} DOA4_RP_DIR is NAME_meet: {paths['DOA4_RP_DIR']}")
+        script = paths["DOA4_NP_SCRIPT"] or ""
+        check(rp_same(os.path.dirname(script), run) and rp_text(script) == "connect 0 1\n",
+              f"rp_pair env: copy {n}'s start script sits in its run folder and holds only 'connect 0 1': {script} {rp_text(script)!r}")
+        check(rep.get("env SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT") == "0x0000/0x0000",
+              f"rp_pair env: copy {n} opens no real controller (the caller's value is overridden): {rep.get('env SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT')}")
+        args = rep.get("args", "").split("|")
+        check("--audio_mute=true" in args, f"rp_pair env: copy {n} is started muted: {args}")
+        arg = {a.split("=", 1)[0]: a.split("=", 1)[1] for a in args if "=" in a}
+        check(rp_same(arg.get("--cache_path"), cache), f"rp_pair env: copy {n} gets --cache_path= the --cache folder: {arg.get('--cache_path')}")
+        check(rp_same(arg.get("--user_data_root"), os.path.join(run, "ud")) and rp_same(arg.get("--log_file"), os.path.join(run, "game.log"))
+              and bool(arg.get("--game_data_root")), f"rp_pair env: copy {n} gets its ud, game.log and the game data: {arg}")
+        check(rp_same(rep.get("cwd"), HERE), f"rp_pair env: copy {n} runs in its exe's folder: {rep.get('cwd')}")
+        check(rep.get("startup", "").startswith("show_window=7 flags=") and int(rep["startup"].split("flags=")[1], 16) & 1,
+              f"rp_pair env: copy {n} is started minimized without activation (np_run.hidden_startupinfo): {rep.get('startup')}")
+        check(rep.get("console-window") in ("none", "hidden"), f"rp_pair env: copy {n} has no visible console: {rep.get('console-window')}")
+        first = rp_text(os.path.join(run, "command.txt")).split("\n")[0].split(" ")[0]
+        check(rp_same(first, RP_FAKE), f"rp_pair env: command.txt starts with the exe itself (no cmd /c start): {first!r}")
+        check(rp_field(v, n, "fixes") == "fixes=fixA (out/rec.d4r)", f"rp_pair env: copy {n} quotes its own fixes= line: {rp_field(v, n, 'fixes')!r}")
+    check(os.path.exists(os.path.join(runs, "env_1", "ud", "B13EBABEBABEBABE", "save.bin"))
+          and not os.path.exists(os.path.join(runs, "env_1", "ud", "other.bin")), "rp_pair env: copy 1 starts from --userdata")
+    check(os.path.exists(os.path.join(runs, "env_2", "ud", "other.bin"))
+          and not os.path.exists(os.path.join(runs, "env_2", "ud", "B13EBABEBABEBABE")), "rp_pair env: copy 2 starts from --userdata-2")
+    # relative paths are the caller's: every path a copy gets is absolute (a copy runs in its exe's folder, not the caller's)
+    work = os.path.join(root, "work")
+    os.makedirs(work)
+    shutil.copytree(os.path.join(root, "pristine"), os.path.join(work, "ud_rel"))
+    code, out, runs = rp_run(root, "rel", "both quit\n", "--userdata", "ud_rel", "--cache", "cache_rel", cwd=work, runs="runs_rel")
+    v = rp_verdict(runs, "rel")
+    rep = rp_report(runs, "rel", 1)
+    arg = {x.split("=", 1)[0]: x.split("=", 1)[1] for x in rep.get("args", "").split("|") if "=" in x}
+    check(code == 0 and rp_first(v) == "verdict ok" and os.path.exists(os.path.join(work, "runs_rel", "rel_1", "game.log")),
+          f"rp_pair relative --runs: the run is ok and its files are under the caller's folder: exit {code}\n{v}\n{out}")
+    check(all(os.path.isabs(x) for x in (arg.get("--log_file", ""), arg.get("--user_data_root", ""), arg.get("--cache_path", ""),
+                                         rep.get("env DOA4_NP_DIR", ""), rep.get("env DOA4_NP_SCRIPT", ""))),
+          f"rp_pair relative --runs: every path the copy got is absolute: {arg} {rep.get('env DOA4_NP_DIR')}")
+    check(not os.path.exists(os.path.join(HERE, "runs_rel")), "rp_pair relative --runs: nothing was written beside the exe")
+
+
+def rp_refused(root, name, scenario, *args, **env):
+    """(exit code, output, the names in the runs folder afterwards) of a run that should be refused before anything."""
+    code, out, runs = rp_run(root, name, scenario, *args, **env)
+    made = sorted(os.listdir(runs)) if os.path.isdir(runs) else []
+    return code, out, made
+
+
+def rp_nothing_made(made, name):
+    return not any(m.startswith(name + "_") for m in made)
+
+
+def test_rp_pair_refusals(root):
+    # point 8, R8, R9, R16 and the options: each refused before any launch, any folder and any copy of a save
+    cases = [
+        ("ix11", "both quit\n", ("--index-1", "1", "--index-2", "1"), ("equal indexes", "equal ports", "127.0.0.1:7301")),
+        ("ix22", "both quit\n", ("--index-1", "2", "--index-2", "2"), ("equal indexes", "equal ports", "127.0.0.1:7302")),
+        ("ix3", "both quit\n", ("--index-2", "3"), ("--index-2", "1 or 2")),
+        ("ix0", "both quit\n", ("--index-1", "0"), ("--index-1", "1 or 2")),
+        ("nmeq", "both quit\n", ("--name-1", "SAME", "--name-2", "SAME"), ("equal names", "SAME")),
+        ("nmlow", "both quit\n", ("--name-1", "lower"), ("--name-1", "lower", "A-Z, 0-9")),
+        ("nmlong", "both quit\n", ("--name-2", "ABCDEFGHIJKLMNOP"), ("--name-2", "ABCDEFGHIJKLMNOP")),
+        ("nmdash", "both quit\n", ("--name-1", "A-B"), ("--name-1", "A-B")),
+        ("nmempty", "both quit\n", ("--name-2", ""), ("--name-2",)),
+        ("verb", "both shot\n1 frames 10\n2 jump\n", (), ("line 3", "jump")),
+        ("solo2", "1 shot\n2 shot\n", ("--solo",), ("line 2", "--solo")),
+        ("noexe", "both quit\n", ("--exe", os.path.join(root, "missing", "dead_or_alive_4.exe")), ("exe",)),
+        ("ping", "both quit\n", ("--ping", "40"), ("--ping", "--rp on")),
+        ("pingon", "both quit\n", ("--rp", "on", "--ping", "1000"), ("--ping", "1 to 999")),
+        ("poke", "both quit\n", ("--rp", "on", "--poke", "50"), ("--poke", "--poke-copy")),
+        ("stats3", "both quit\n", ("--rp", "on", "--stats-copy", "3=empty"), ("--stats-copy",)),
+        ("stsolo", "both quit\n", ("--rp", "on", "--solo", "--stats-copy", "2=empty"), ("--stats-copy", "--solo")),
+        ("mask0", "both quit\n", ("--mask-1", "0"), ("--mask-1",)),
+        ("maskx", "both quit\n", ("--mask-2", "zz"), ("--mask-2",)),
+    ]
+    for name, scenario, args, needles in cases:
+        code, out, made = rp_refused(root, name, scenario, *args)
+        check(code == 2 and "verdict refused: " in out and all(n in out for n in needles),
+              f"rp_pair refusal {name}: exit 2, 'verdict refused:' naming {needles}: exit {code}\n{out}")
+        check(rp_nothing_made(made, name), f"rp_pair refusal {name}: nothing was created (no run folder, no verdict file): {made}")
+    # an existing run folder, an existing verdict file, a non-empty meeting folder: refused, and nothing of them is changed
+    runs = os.path.join(root, "rruns")
+    os.makedirs(os.path.join(runs, "ex_2"))
+    with open(os.path.join(runs, "ex_2", "marker.txt"), "w") as f:
+        f.write("mine")
+    with open(os.path.join(runs, "exv_pair.txt"), "w") as f:
+        f.write("old verdict")
+    os.makedirs(os.path.join(runs, "mt_meet"))
+    with open(os.path.join(runs, "mt_meet", "left.txt"), "w") as f:
+        f.write("left over")
+    for name, needle in (("ex", "ex_2"), ("exv", "exv_pair.txt"), ("mt", "mt_meet")):
+        code, out, made = rp_refused(root, name, "both quit\n")
+        check(code == 2 and "verdict refused: " in out and needle in out, f"rp_pair refusal {name}: exit 2 naming {needle}: exit {code}\n{out}")
+        check(not os.path.exists(os.path.join(runs, f"{name}_1")), f"rp_pair refusal {name}: copy 1's folder was not created: {made}")
+    check(sorted(os.listdir(os.path.join(runs, "ex_2"))) == ["marker.txt"] and rp_text(os.path.join(runs, "exv_pair.txt")) == "old verdict"
+          and sorted(os.listdir(os.path.join(runs, "mt_meet"))) == ["left.txt"], "rp_pair refusals: the existing folders and verdict are untouched")
+    # the names and the index limits at their edges are accepted (R16: 1 to 15 characters, A-Z and 0-9)
+    mod = rp_mod()
+    vn = getattr(mod, "valid_name", None)
+    check(vn is not None and vn("A") and vn("ABCDEFGHIJKLMNO") and vn("Z09") and not vn("ABCDEFGHIJKLMNOP") and not vn("")
+          and not vn("a") and not vn("A B") and not vn("\u00c4"), "rp_pair valid_name: A-Z, 0-9, 1 to 15 characters")
+
+
+def test_rp_pair_user_save(root):
+    # R12: --userdata, --userdata-1 or --userdata-2 at or inside <DOA4_ROOT>/userdata (resolved, any case) is refused before
+    # anything; the folder does not even have to exist, so the check never needs to open it
+    droot, ud, cache = rp_setup(root)
+    user = os.path.join(droot, "userdata")
+    cases = [("us_absent", ("--userdata", user), "--userdata")]
+    for name, args, needle in cases:
+        code, out, made = rp_refused(root, name, "both quit\n", *args)
+        check(code == 2 and "verdict refused: " in out and needle in out and "user" in out,
+              f"rp_pair R12 {name}: refused naming {needle}: exit {code}\n{out}")
+        check(rp_nothing_made(made, name), f"rp_pair R12 {name}: nothing created: {made}")
+    os.makedirs(os.path.join(user, "sub"))
+    link = os.path.join(root, "link_to_user")
+    try:
+        import _winapi
+        _winapi.CreateJunction(user, link)
+    except Exception as e:
+        print("rp_pair R12: no junction:", e)
+    check(os.path.isdir(os.path.join(link, "sub")), "rp_pair R12: the junction to the user folder exists (fixture precondition)")
+    cases = [("us_upper", ("--userdata", user.upper()), "--userdata"),
+             ("us_sub1", ("--userdata-1", os.path.join(user, "sub")), "--userdata-1"),
+             ("us_dots2", ("--userdata-2", os.path.join(user, "sub", "..", "..", "userdata")), "--userdata-2"),
+             ("us_link", ("--userdata", link), "--userdata"),
+             ("us_linksub", ("--userdata-2", os.path.join(link, "sub")), "--userdata-2"),
+             ("us_rel", ("--userdata-1", os.path.relpath(os.path.join(user, "sub"))), "--userdata-1")]
+    for name, args, needle in cases:
+        code, out, made = rp_refused(root, name, "both quit\n", *args)
+        check(code == 2 and "verdict refused: " in out and needle in out, f"rp_pair R12 {name}: refused naming {needle}: exit {code}\n{out}")
+        check(rp_nothing_made(made, name), f"rp_pair R12 {name}: nothing created: {made}")
+    # control: a folder beside it whose name starts the same is not the user's save
+    near = os.path.join(droot, "userdata_copy")
+    shutil.copytree(ud, near)
+    mod = rp_mod()
+    usp = getattr(mod, "user_save_problem", None)
+    check(usp is not None and usp(near, droot) is None and usp(user, droot) is not None and usp(os.path.join(link, "sub"), droot) is not None,
+          "rp_pair user_save_problem: userdata_copy is fine, userdata and a junction into it are not")
+    if os.path.exists(link):
+        os.rmdir(link)  # the junction only (rmdir never follows it)
+
+
+def rp_decoy(root, image):
+    """A process the driver did not start whose image name is `image`: a copy of ping.exe that waits about a minute."""
+    folder = os.path.join(root, "decoy_" + image.split(".")[0])
+    os.makedirs(folder, exist_ok=True)
+    exe = os.path.join(folder, image)
+    shutil.copy(os.path.join(os.environ.get("SystemRoot", "C:/Windows"), "System32", "PING.EXE"), exe)
+    p = subprocess.Popen([exe, "-n", "60", "127.0.0.1"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    return p, exe
+
+
+def test_rp_pair_foreign(root):
+    # point 1 and R14: a dead_or_alive_4.exe the driver did not start, or the user's other games, refuse the run before
+    # anything, naming the image, its pid and its path; the driver ends none of them
+    for i, image in enumerate(("dead_or_alive_4.exe", "deadlock.exe", "RocketLeague.exe")):
+        p, exe = rp_decoy(root, image)
+        try:
+            time.sleep(0.5)
+            listed = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {image}", "/FO", "CSV", "/NH"], capture_output=True,
+                                    text=True).stdout
+            check(p.poll() is None and f'"{p.pid}"' in listed, f"rp_pair foreign {image}: the decoy runs under that image name (fixture precondition)\n{listed}")
+            name = f"fg{i}"
+            code, out, made = rp_refused(root, name, "both quit\n")
+            check(code == 2 and "verdict refused: " in out and image in out and str(p.pid) in out
+                  and os.path.normcase(exe) in os.path.normcase(out),
+                  f"rp_pair foreign {image}: refused naming the image, pid {p.pid} and path: exit {code}\n{out}")
+            check(rp_nothing_made(made, name), f"rp_pair foreign {image}: nothing created: {made}")
+            check(p.poll() is None, f"rp_pair foreign {image}: the decoy is still running (the driver ends only its own)")
+        finally:
+            p.kill()
+            p.wait()
+    mod = rp_mod()
+    images = [i.lower() for i in getattr(mod, "WATCHED_IMAGES", ())]
+    check(images == ["dead_or_alive_4.exe", "deadlock.exe", "rocketleague.exe"], f"rp_pair: the image list is one constant: {images}")
+    fp = getattr(mod, "foreign_processes", None)
+    procs = [(10, 1, "dead_or_alive_4.exe"), (11, 1, "DEAD_OR_ALIVE_4.EXE"), (12, 1, "deadlock.exe"), (13, 1, "python.exe")]
+    check(fp is not None and fp(procs, {10, 11, 12}) == [(12, "deadlock.exe")],
+          f"rp_pair foreign_processes: its own game processes pass, deadlock.exe never does: {fp(procs, {10, 11, 12}) if fp else None}")
+    check(fp is not None and [pid for pid, _ in fp(procs, {10})] == [11, 12], "rp_pair foreign_processes: an unowned game (any case) is foreign")
+    lp = getattr(mod, "list_processes", None)
+    mine = [p for p in (lp() if lp else []) if p[0] == os.getpid()]
+    check(len(mine) == 1 and mine[0][2].lower().endswith(".exe"), f"rp_pair list_processes: this process is listed by image name: {mine}")
+
+
+def test_rp_pair_wait_timeout(root):
+    # point 2 / Review Focus 4: copy 2 never reaches the title; the wait times out, both copies are ended, exit non-zero,
+    # the step is named in NAME_pair.txt
+    code, out, runs = rp_run(root, "wt", f"both wait game.log:{RP_TITLE} 3\nboth quit\n", FAKE_RP_NO_TITLE="_2")
+    v = rp_verdict(runs, "wt")
+    first = rp_first(v)
+    check(code == 1 and first.startswith("verdict failed: step 1 (line 1: both wait") and "copy 2" in first and "timed out" in first,
+          f"rp_pair wait timeout: exit 1, the verdict names step 1, copy 2 and the timeout: exit {code}\n{v}\n{out}")
+    pids = rp_pids(runs, "wt")
+    check(len(pids) == 4 and rp_alive(pids) == [], f"rp_pair wait timeout: both copies were ended: {pids} alive {rp_alive(pids)}")
+    check("processes at the end: none" in v, f"rp_pair wait timeout: nothing left running\n{v}")
+
+
+def test_rp_pair_mute(root):
+    for name, env, copy in (("mu_none", {"FAKE_RP_NO_MUTE": "_2"}, 2), ("mu_false", {"FAKE_RP_MUTE_FALSE": "_1"}, 1)):
+        code, out, runs = rp_run(root, name, "both quit\n", **env)
+        v = rp_verdict(runs, name)
+        check(code == 1 and rp_first(v) == "verdict not judged: mute not shown", f"rp_pair {name}: 'not judged: mute not shown': exit {code}\n{v}\n{out}")
+        mute = rp_field(v, copy, "mute") or ""
+        check(("audio_mute=false" in mute) if copy == 1 else mute.startswith("not shown"), f"rp_pair {name}: copy {copy}'s mute line: {mute!r}")
+        check(rp_field(v, 3 - copy, "mute") == "[doa4][RP] audio_mute=true", f"rp_pair {name}: the other copy is fine: {rp_field(v, 3 - copy, 'mute')!r}")
+
+
+def test_rp_pair_socket(root):
+    code, out, runs = rp_run(root, "so", "both quit\n", "--rp", "on", FAKE_RP_NO_SOCKET="_2")
+    v = rp_verdict(runs, "so")
+    check(code == 1 and rp_first(v) == "verdict not judged: no socket line for copy 2", f"rp_pair socket: copy 2 has none: exit {code}\n{v}\n{out}")
+    # the socket line names the copy's index and port (7300 + index), so swapped indexes swap the lines
+    code, out, runs = rp_run(root, "sw", "both quit\n", "--rp", "on", "--index-1", "2", "--index-2", "1")
+    v = rp_verdict(runs, "sw")
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair socket: swapped indexes run well: exit {code}\n{v}\n{out}")
+    check(rp_field(v, 1, "socket") == "[doa4][RP] socket: copy 2 guest 10.99.0.2:1000 host 127.0.0.1:7302"
+          and rp_field(v, 2, "socket") == "[doa4][RP] socket: copy 1 guest 10.99.0.1:1000 host 127.0.0.1:7301",
+          f"rp_pair socket: copy 1 has index 2 and port 7302: {rp_field(v, 1, 'socket')!r} / {rp_field(v, 2, 'socket')!r}")
+
+
+def test_rp_pair_switch(root):
+    # R24: with --rp log or on, each game.log must say the DOA ONLINE block is lifted; the refusal line is quoted
+    code, out, runs = rp_run(root, "sr", "both quit\n", "--rp", "log", FAKE_RP_REFUSE="_1")
+    v = rp_verdict(runs, "sr")
+    check(code == 1 and rp_first(v) == "verdict not judged: switch not applied for copy 1", f"rp_pair switch refused: exit {code}\n{v}\n{out}")
+    check("[doa4][RP] switch refused: " in (rp_field(v, 1, "switch") or ""), f"rp_pair switch refused: the line is quoted: {rp_field(v, 1, 'switch')!r}")
+    code, out, runs = rp_run(root, "sn", "both quit\n", "--rp", "on", FAKE_RP_NOT_OPENED="_2")
+    v = rp_verdict(runs, "sn")
+    check(code == 1 and rp_first(v) == "verdict not judged: switch not applied for copy 2", f"rp_pair log not opened: exit {code}\n{v}\n{out}")
+    check("[doa4][RP] live_calls.log not opened: " in (rp_field(v, 2, "switch") or ""), f"rp_pair log not opened: quoted: {rp_field(v, 2, 'switch')!r}")
+
+
+def test_rp_pair_copy_ends(root):
+    # a copy that ends early, one that ignores quit, one that exits non-zero, a scenario that never quits: never ok, all ended
+    code, out, runs = rp_run(root, "cr", "both wait game.log:never there 30\n", FAKE_RP_CRASH="_2")
+    v = rp_verdict(runs, "cr")
+    check(code == 1 and rp_first(v).startswith("verdict failed: ") and "copy 2 ended (exit 3)" in v and rp_field(v, 2, "exit") == "3",
+          f"rp_pair crash: copy 2's early end fails the run: exit {code}\n{v}\n{out}")
+    check(rp_alive(rp_pids(runs, "cr")) == [] and len(rp_pids(runs, "cr")) == 4, "rp_pair crash: copy 1 was ended too")
+    code, out, runs = rp_run(root, "iq", "both quit\n", "--quit-grace", "2", FAKE_RP_IGNORE_QUIT="_1")
+    v = rp_verdict(runs, "iq")
+    check(code == 1 and rp_first(v).startswith("verdict failed: step 1 (line 1: both quit)") and "copy 1 did not end" in v,
+          f"rp_pair ignore quit: exit {code}\n{v}\n{out}")
+    check(rp_alive(rp_pids(runs, "iq")) == [] and len(rp_pids(runs, "iq")) == 4, "rp_pair ignore quit: both copies ended")
+    code, out, runs = rp_run(root, "bx", "both quit\n", FAKE_RP_BADEXIT="_2")
+    v = rp_verdict(runs, "bx")
+    check(code == 1 and rp_first(v).startswith("verdict failed: ") and rp_field(v, 2, "exit") == "5" and "copy 2 exit 5" in v,
+          f"rp_pair exit 5 after a good quit: exit {code}\n{v}\n{out}")
+    code, out, runs = rp_run(root, "nq", "both frames 10\n")
+    v = rp_verdict(runs, "nq")
+    check(code == 1 and "still running after the last step" in v, f"rp_pair no quit step: the run fails: exit {code}\n{v}\n{out}")
+    check(rp_alive(rp_pids(runs, "nq")) == [] and len(rp_pids(runs, "nq")) == 4, "rp_pair no quit step: both copies ended")
+    # np_run.judge alone fails a copy that quit and exited 0 but logged a WARN line
+    code, out, runs = rp_run(root, "wn", "both frames 60\nboth quit\n", FAKE_RP_WARN="_1")
+    v = rp_verdict(runs, "wn")
+    check(code == 1 and rp_first(v).startswith("verdict failed: copy 1 judge: WARN keep-alive") and rp_field(v, 1, "exit") == "0"
+          and (rp_field(v, 2, "judge") or "").startswith("ok "), f"rp_pair judge: a WARN line fails copy 1 only: exit {code}\n{v}\n{out}")
+    # R6: the fixes= line is the copy's own (out/rec.d4r), not the option; a recording without one fails the run
+    code, out, runs = rp_run(root, "fx", "both quit\n", FAKE_RP_NO_FIXES="_2", FAKE_RP_FIXES_TEXT="canonical")
+    v = rp_verdict(runs, "fx")
+    check(rp_field(v, 1, "fixes") == "fixes=canonical (out/rec.d4r)", f"rp_pair fixes: copy 1 quotes its own line: {rp_field(v, 1, 'fixes')!r}")
+    check(code == 1 and rp_first(v) == "verdict failed: copy 2 has no fixes= line in out/rec.d4r", f"rp_pair fixes: none on copy 2: exit {code}\n{v}\n{out}")
+
+
+RP_SEAM = """import importlib.util, os, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("rp_pair", os.path.join(os.environ["RP_SEAM_TOOLS"], "rp_pair.py"))
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+seam = os.environ["RP_SEAM"]
+if seam == "launch":  # the process is created, then an interrupt lands before the driver can record it
+    real = mod.LAUNCH
+    def launch(*a, **k):
+        p = real(*a, **k)
+        with open(os.environ["RP_SEAM_PIDS"], "a") as f:
+            f.write(str(p.pid) + chr(10))
+        raise KeyboardInterrupt
+    mod.LAUNCH = launch
+elif seam == "interrupt":  # Ctrl-C in the middle of a wait
+    real_sleep = mod.sleep
+    calls = [0]
+    def sleep(s):
+        calls[0] += 1
+        if calls[0] == 30:
+            raise KeyboardInterrupt
+        real_sleep(s)
+    mod.sleep = sleep
+elif seam == "exception":
+    def boom(*a, **k):
+        raise RuntimeError("seam: the frame source failed")
+    mod.session_frame = boom
+elif seam == "nomask":  # the mask cannot be read back
+    mod.process_mask = lambda popen: None
+elif seam == "noterminate":  # ending a job member does nothing (a process the driver cannot end)
+    mod.terminate_pid = lambda pid: None
+    mod.END_WAIT_S = 2
+elif seam.startswith("foreign"):  # from listing N on, a dead_or_alive_4.exe the driver did not start runs (pid 999999)
+    real_list = mod.list_processes
+    first = int(seam[len("foreign"):])
+    calls = [0]
+    def listing():
+        calls[0] += 1
+        rows = real_list()
+        return rows + [(999999, 4, "dead_or_alive_4.exe")] if calls[0] >= first else rows
+    mod.list_processes = listing
+sys.exit(mod.main(sys.argv[1:]))
+"""
+
+
+def test_rp_pair_exits(root):
+    # point 2: the overall timeout, a refusal after copy 1 started, an exception, Ctrl-C, and (point 1) an interrupt between
+    # creating a copy and recording it: every path ends every copy and the verdict file says what was left running
+    code, out, runs = rp_run(root, "ot", "both wait game.log:never there 60\n", "--timeout", "4")
+    v = rp_verdict(runs, "ot")
+    check(code == 1 and "overall timeout" in rp_first(v), f"rp_pair overall timeout: exit {code}\n{v}\n{out}")
+    check(rp_alive(rp_pids(runs, "ot")) == [] and len(rp_pids(runs, "ot")) == 4 and "processes at the end: none" in v,
+          "rp_pair overall timeout: both copies ended")
+    code, out, runs = rp_run(root, "lr", "both quit\n", "--mask-2", "0x8000000000000000")
+    v = rp_verdict(runs, "lr")
+    check(code == 2 and rp_first(v).startswith("verdict refused: ") and "copy 2" in rp_first(v) and "mask" in rp_first(v),
+          f"rp_pair refusal after copy 1 started (Windows refuses copy 2's mask): exit {code}\n{v}\n{out}")
+    pids = rp_pids(runs, "lr")
+    check(len(pids) >= 2 and rp_alive(pids) == [] and "processes at the end: none" in v, f"rp_pair late refusal: copy 1 (and copy 2) ended: {pids}")
+    seam = os.path.join(root, "seam_driver.py")
+    with open(seam, "w") as f:
+        f.write(RP_SEAM)
+    # (each scenario first waits for the mute line, so the copies have started for certain: a copy ended before it printed
+    # anything would make the verdict 'not judged: mute not shown' instead, and the check would depend on timing)
+    for kind, scenario, needle in (("exception", "both wait game.log:audio_mute=true 10\nboth frames 10\nboth quit\n",
+                                    "verdict failed: step 2 (line 2: both frames 10): driver error: RuntimeError: seam: the frame source failed"),
+                                   ("interrupt", "both wait game.log:audio_mute=true 10\nboth wait game.log:never there 60\n",
+                                    "verdict failed: step 2 (line 2: both wait game.log:never there 60): interrupted")):
+        name = "s" + kind[:3]
+        code, out, runs = rp_run(root, name, scenario, driver=seam, RP_SEAM=kind)
+        v = rp_verdict(runs, name)
+        check(code == 1 and rp_first(v).startswith(needle), f"rp_pair {kind}: exit 1, the verdict says so: exit {code}\n{v}\n{out}")
+        pids = rp_pids(runs, name)
+        check(len(pids) == 4 and rp_alive(pids) == [] and "processes at the end: none" in v, f"rp_pair {kind}: both copies ended: {pids}")
+    pidfile = os.path.join(root, "seam_pids.txt")
+    code, out, runs = rp_run(root, "sla", "both quit\n", driver=seam, RP_SEAM="launch", RP_SEAM_PIDS=pidfile)
+    v = rp_verdict(runs, "sla")
+    seam_pids = [int(x) for x in rp_text(pidfile).split()]
+    check(code == 1 and "interrupted" in rp_first(v) and len(seam_pids) == 1, f"rp_pair launch then interrupt: exit {code}, pids {seam_pids}\n{v}\n{out}")
+    time.sleep(0.5)  # the stand-in behind the .cmd may still be writing its report
+    every = seam_pids + rp_pids(runs, "sla")
+    check(rp_alive(every) == [] and "processes at the end: none" in v,
+          f"rp_pair launch then interrupt: the copy the driver never got back was ended before the verdict: {every} alive {rp_alive(every)}\n{v}")
+    # a game the driver did not start appears after the first listing: refused before copy 1 (listing 2) or before copy 2
+    # (listing 3, a refusal after copy 1 started); the verdict names it and copy 1 is ended
+    for name, seam_kind in (("sf2", "foreign2"), ("sf3", "foreign3")):
+        code, out, runs = rp_run(root, name, "both quit\n", driver=seam, RP_SEAM=seam_kind)
+        v = rp_verdict(runs, name)
+        check(code == 2 and rp_first(v).startswith("verdict refused: dead_or_alive_4.exe pid 999999"),
+              f"rp_pair {seam_kind}: refused naming the game and its pid: exit {code}\n{v}\n{out}")
+        pids = rp_pids(runs, name)
+        started = [n for n in (1, 2) if os.path.exists(os.path.join(runs, f"{name}_{n}", "pid.txt"))]
+        check(started == ([] if seam_kind == "foreign2" else [1]) and rp_alive(pids) == [],
+              f"rp_pair {seam_kind}: copies started {started}, all ended: {pids} alive {rp_alive(pids)}")
+    # a game the driver did not start that appears only by the final listing fails an otherwise good run, and is named
+    code, out, runs = rp_run(root, "sf4", "both quit\n", driver=seam, RP_SEAM="foreign4")
+    v = rp_verdict(runs, "sf4")
+    check(code == 1 and rp_first(v).startswith("verdict failed: a dead_or_alive_4.exe the driver did not start ran at the end: pid 999999")
+          and "dead_or_alive_4.exe pid 999999" in (next((l for l in v.splitlines() if l.startswith("processes at the end: ")), "")),
+          f"rp_pair: a foreign game at the end fails the run and is listed: exit {code}\n{v}\n{out}")
+    # point 2: a process of the run that outlives the ending fails an otherwise good run and is named in the verdict file;
+    # the driver's own job still ends it when the driver exits
+    code, out, runs = rp_run(root, "snt", "both quit\n", driver=seam, RP_SEAM="noterminate", FAKE_RP_CHILD="_1")
+    v = rp_verdict(runs, "snt")
+    child = rp_report(runs, "snt", 1).get("child", "")
+    listing = next((l for l in v.splitlines() if l.startswith("processes at the end: ")), "")
+    check(code == 1 and rp_first(v).startswith("verdict failed: still running after the end: ") and child.isdigit() and f"pid {child} " in listing,
+          f"rp_pair: a leftover process fails the run and is named (child {child}): exit {code}\n{v}\n{out}")
+    time.sleep(0.5)
+    check(child.isdigit() and rp_alive([int(child)]) == [], f"rp_pair: the driver's job ended the leftover when the driver exited: {child}")
+    code, out, runs = rp_run(root, "snm", "both quit\n", driver=seam, RP_SEAM="nomask")
+    v = rp_verdict(runs, "snm")
+    check(code == 1 and rp_first(v) == "verdict failed: copy 1's CPU mask was never read back" and rp_field(v, 1, "mask") == "not read",
+          f"rp_pair: a mask that cannot be read back fails the run: exit {code}\n{v}\n{out}")
+    # the Ctrl-Break handler turns a console break into the same interrupt
+    import signal as sig
+    mod = rp_mod()
+    install = getattr(mod, "install_break_handler", None)
+    if install is not None and hasattr(sig, "SIGBREAK"):
+        old = sig.getsignal(sig.SIGBREAK)
+        try:
+            install()
+            handler = sig.getsignal(sig.SIGBREAK)
+            try:
+                handler(sig.SIGBREAK, None)
+                raised = False
+            except KeyboardInterrupt:
+                raised = True
+            check(raised, "rp_pair install_break_handler: Ctrl-Break raises KeyboardInterrupt")
+        finally:
+            sig.signal(sig.SIGBREAK, old)
+    else:
+        check(False, "rp_pair install_break_handler exists")
+
+
+def test_rp_pair_requests(root):
+    # point 3: a request the copy never takes fails the step; the copy's own refusal of pad lines or of a shot fails it
+    for name, scenario, env, needle in (("nt", "1 shot\nboth quit\n", {"FAKE_RP_NEVER_TAKE": "_1"}, "np_shot.on was not taken"),
+                                        ("sf", "1 shot\nboth quit\n", {"FAKE_RP_SHOT_FAIL": "_1"}, "no guest output yet"),
+                                        ("pe", "1 pad bogus\nboth quit\n", {}, "unknown command 'bogus'")):
+        code, out, runs = rp_run(root, name, scenario, "--take-timeout", "2", **env)
+        v = rp_verdict(runs, name)
+        check(code == 1 and rp_first(v).startswith("verdict failed: step 1 (line 1: 1 ") and needle in rp_first(v),
+              f"rp_pair request {name}: step 1 fails with {needle!r}: exit {code}\n{v}\n{out}")
+        check(rp_alive(rp_pids(runs, name)) == [], f"rp_pair request {name}: both copies ended")
+    mod = rp_mod()
+    hand = getattr(mod, "hand_over", None)
+    out_dir = os.path.join(root, "req")
+    os.makedirs(out_dir)
+    with open(os.path.join(out_dir, "np_shot.on"), "w") as f:
+        f.write("OLD")
+    try:
+        hand(out_dir, "np_shot.on", "shot\n", 0.5, lambda: time.sleep(0.05))
+        refused = None
+    except Exception as e:
+        refused = e
+    check(refused is not None and type(refused).__name__ == "StepFailure" and "not taken" in str(refused),
+          f"rp_pair hand_over: a request the copy has not taken is not replaced: {refused!r}")
+    check(rp_text(os.path.join(out_dir, "np_shot.on")) == "OLD", "rp_pair hand_over: the untaken request keeps its text")
+    try:
+        hand(out_dir, "np_pad.on", "60 -\n4 A\n", 0.5, lambda: time.sleep(0.05))
+        ok = True
+    except Exception as e:
+        ok = repr(e)
+    check(ok is True and rp_text(os.path.join(out_dir, "np_pad.on")) == "60 -\n4 A\n" and sorted(os.listdir(out_dir)) == ["np_pad.on", "np_shot.on"],
+          f"rp_pair hand_over: the request is written whole, no temp file left: {ok} {sorted(os.listdir(out_dir))}")
+
+
+def test_rp_pair_positions(root):
+    # R15 and point 4: the first wait on a file reads it from the start; each later wait reads only after the line its
+    # previous successful wait matched (a repeated line can be waited for twice, a line already passed cannot);
+    # `frames n` counts the copy's own frames (digest.d4d); R9: --solo runs copy 1 only and `both` means copy 1
+    scenario = ("1 frames 90\n"
+                "1 wait game.log:audio_mute=true 5\n"
+                "1 wait game.log:\\[doa4\\]\\[Prof\\] 10\n"
+                "1 wait game.log:\\[doa4\\]\\[Prof\\] 10\n"
+                "both shot\n"
+                "both quit\n")
+    code, out, runs = rp_run(root, "po", scenario, "--solo")
+    v = rp_verdict(runs, "po")
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair positions: exit 0, ok: exit {code}\n{v}\n{out}")
+    steps = rp_steps(v)
+    lines = [int(m.group(1)) for m in (re.search(r"matched game\.log line (\d+)", s) for s in steps) if m]
+    check(len(lines) == 3 and lines[0] < lines[1] < lines[2], f"rp_pair positions: mute, then two different Prof lines: {lines}\n{v}")
+    fr = [re.search(r"frame (-?\d+) -> (\d+) \(digest\.d4d\)", s) for s in steps]
+    fr = [m for m in fr if m]
+    check(len(fr) == 1 and int(fr[0].group(2)) - int(fr[0].group(1)) >= 90, f"rp_pair frames: the frame source advanced by 90 or more: {[m.group(0) for m in fr]}")
+    check(not os.path.exists(os.path.join(runs, "po_2")) and rp_field(v, 2, "exit") is None and rp_field(v, 1, "exit") == "0",
+          "rp_pair --solo: copy 2 never existed, `both` meant copy 1")
+    shots = os.path.join(runs, "po_1", "out", "shots")
+    check(os.path.isdir(shots) and len(os.listdir(shots)) == 1, "rp_pair --solo: `both shot` reached copy 1")
+    code, out, runs = rp_run(root, "pb", f"1 wait game.log:\\[doa4\\]\\[Prof\\] 10\n1 wait game.log:{RP_TITLE} 2\n1 quit\n", "--solo")
+    v = rp_verdict(runs, "pb")
+    check(code == 1 and rp_first(v).startswith("verdict failed: step 2 (line 2: 1 wait") and "timed out" in rp_first(v),
+          f"rp_pair positions: the title line (frame 20) lies before the Prof line (frame 60), so the second wait times out: exit {code}\n{v}")
+    code, out, runs = rp_run(root, "pc", "1 wait out/live_calls.log:NetDll_XNetStartup 5\n1 wait out/rp_fight_hash.txt:^h 1 \\d+ 5\n1 quit\n",
+                             "--solo", "--rp", "log", FAKE_RP_HASH="_1")
+    v = rp_verdict(runs, "pc")
+    check(code == 0 and rp_first(v) == "verdict ok" and rp_field(v, 1, "socket") is None,
+          f"rp_pair waits on live_calls.log and rp_fight_hash.txt; --rp log needs no socket line: exit {code}\n{v}\n{out}")
+
+
+def test_rp_pair_scenario(root):
+    mod = rp_mod()
+    parse = getattr(mod, "parse_scenario", None)
+
+    def run(text, solo=False):
+        if parse is None:
+            return None, ["rp_pair.parse_scenario is missing"]
+        try:
+            return parse(text, solo)
+        except Exception as e:
+            return None, [f"raised {e!r}"]
+    steps, errors = run("1 pad 60 -; 4 A\n\n# a note\n2 wait game.log:a b: c 12\nboth shot\nboth frames 30\n1 quit\n")
+    check(errors == [] and steps is not None and [s.line for s in steps] == [1, 4, 5, 6, 7], f"rp_pair scenario: five steps on their lines: {errors}")
+    if steps and len(steps) == 5:
+        check(steps[0].copies == (1,) and steps[0].verb == "pad" and steps[0].pad_text == "60 -\n4 A\n", f"rp_pair scenario: pad {steps[0].pad_text!r}")
+        check(steps[1].copies == (2,) and steps[1].file == "game.log" and steps[1].regex.pattern == "a b: c" and steps[1].seconds == 12,
+              f"rp_pair scenario: wait file, regex with spaces and a colon, seconds: {steps[1].file} {steps[1].regex.pattern!r} {steps[1].seconds}")
+        check(steps[2].copies == (1, 2) and steps[3].frames == 30 and steps[4].verb == "quit", "rp_pair scenario: both, frames, quit")
+    steps, errors = run("both shot\n", solo=True)
+    check(errors == [] and steps and steps[0].copies == (1,), "rp_pair scenario: under --solo `both` is copy 1")
+    bad = [("1 shot\n1 jump\n", 2, "unknown"), ("3 shot\n", 1, "copy"), ("x shot\n", 1, "copy"), ("shot\n", 1, "copy"),
+           ("1 frames\n", 1, "frames"), ("1 frames 0\n", 1, "frames"), ("1 frames x\n", 1, "frames"),
+           ("1 wait game.log:abc\n", 1, "seconds"), ("1 wait 10\n", 1, "wait"), ("1 wait np_log.txt:abc 10\n", 1, "np_log.txt"),
+           ("1 wait game.log:( 10\n", 1, "regex"), ("1 wait game.log: 10\n", 1, "regex"), ("1 wait game.log:x 0\n", 1, "seconds"),
+           ("1 pad\n", 1, "pad"), ("1 pad ;\n", 1, "pad"), ("1 shot now\n", 1, "shot"), ("1 quit now\n", 1, "quit"), ("1\n", 1, "verb")]
+    for text, line, word in bad:
+        steps, errors = run(text)
+        check(any(e.startswith(f"line {line}: ") for e in errors) and word in " ".join(errors),
+              f"rp_pair scenario: {text.strip()!r} is refused at line {line} naming {word!r}: {errors}")
+    steps, errors = run("1 shot\n2 shot\n", solo=True)
+    check(any(e.startswith("line 2: ") for e in errors), f"rp_pair scenario: a copy 2 step under --solo is refused at its line: {errors}")
+    steps, errors = run("# nothing\n\n")
+    check(errors != [], f"rp_pair scenario: a scenario without a step is refused: {errors}")
+
+
+def test_rp_pair_frame_source(root):
+    # point 4: the copy's frame is the frame number of the last whole row of out/digest.d4d (np_session.cpp WriteRows)
+    mod = rp_mod()
+    sf = getattr(mod, "session_frame", None)
+    out = os.path.join(root, "fs")
+    os.makedirs(out)
+    path = os.path.join(out, "digest.d4d")
+    regions = [("game_obj", 0x8320D110, 0x63B0), ("frame_ctr", 0x831013E4, 4)]
+    head = b"D4NPDIG1" + struct.pack("<II", 1, len(regions)) + b"".join(
+        struct.pack("<II", a, l) + n.encode().ljust(24, bytes(1)) for n, a, l in regions)
+
+    def row(f):
+        return struct.pack("<II", f, 0) + struct.pack("<2Q", f + 1, f + 2)
+
+    def frame_of(data):
+        with open(path, "wb") as f:
+            f.write(data)
+        try:
+            return sf(out) if sf else "missing"
+        except Exception as e:
+            return f"raised {e!r}"
+    check(sf is not None and sf(out) is None, "rp_pair session_frame: no digest yet is None")
+    check(frame_of(head[:20]) is None and frame_of(head) is None, "rp_pair session_frame: a header (or part of one) and no row is None")
+    check(frame_of(head + row(0) + row(1) + row(2) + row(3)[:13]) == 2, "rp_pair session_frame: the last WHOLE row counts")
+    check(frame_of(head + row(500) + row(501)) == 501, "rp_pair session_frame: the row's own frame number, not the row count")
+
+
+def test_rp_pair_decide(root):
+    # point 7: one decision from one list of problems; exit 0 only for ok, 2 for a refusal
+    mod = rp_mod()
+    decide = getattr(mod, "decide", None)
+    check(decide is not None and decide([]) == ("verdict ok", 0), "rp_pair decide: no problem is ok")
+    if decide is None:
+        return
+    for kind, code in (("refused", 2), ("not judged", 1), ("failed", 1)):
+        check(decide([(kind, "x")]) == (f"verdict {kind}: x", code), f"rp_pair decide: one {kind} problem: {decide([(kind, 'x')])}")
+    check(decide([("failed", "a"), ("not judged", "b"), ("not judged", "c")]) == ("verdict not judged: b", 1), "rp_pair decide: not judged before failed, first of its kind")
+    check(decide([("failed", "a"), ("not judged", "b"), ("refused", "r")]) == ("verdict refused: r", 2), "rp_pair decide: refused first")
+
+
+def test_rp_pair_helpers_hidden(root):
+    # point 6: a helper the driver starts to end a process tree opens no console window
+    mod = rp_mod()
+    calls = []
+
+    class Shim:
+        def __getattr__(self, name):
+            return getattr(subprocess, name)
+
+        def run(self, cmd, **kw):
+            calls.append((cmd, kw))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        def Popen(self, cmd, **kw):  # noqa: N802
+            calls.append((cmd, kw))
+            raise OSError("the shim starts nothing")
+    end_tree = getattr(mod, "end_tree", None)
+    if end_tree is not None:
+        real = mod.subprocess
+        mod.subprocess = Shim()
+        try:
+            end_tree(4242424)
+        finally:
+            mod.subprocess = real
+    check(calls and all(kw.get("creationflags", 0) & RP_NO_WINDOW for _, kw in calls) and "taskkill" in calls[0][0][0].lower()
+          and "/T" in calls[0][0], f"rp_pair end_tree: taskkill /T with CREATE_NO_WINDOW: {calls}")
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     only = os.environ.get("NP_TOOLS_ONLY")  # a probe's fast route: run the tests whose name contains this text (the full run is the default)

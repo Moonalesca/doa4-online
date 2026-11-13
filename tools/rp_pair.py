@@ -1,0 +1,1015 @@
+"""The pair driver of the retail DOA ONLINE proof (Task 3): starts one or two copies of the game as scripted record
+sessions, steps them through a scenario file by what each copy reports, ends every copy it started and writes a verdict.
+
+  py -3 -I tools/rp_pair.py NAME --exe EXE --runs DIR --scenario FILE [--solo] [--rp log|on] [--fix LIST] [--ping MS]
+      [--poke-copy 1|2 --poke FRAME] [--stats-copy N=empty] [--userdata DIR] [--userdata-1 DIR] [--userdata-2 DIR]
+      [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME] [--cache DIR]
+      [--timeout S] [--take-timeout S] [--quit-grace S]
+
+Run folders <DIR>/NAME_1 and <DIR>/NAME_2 (only NAME_1 with --solo), each with ud (a copy of the save), out (the session's
+folder, DOA4_NP_DIR), game.log, command.txt, start.txt, pid.txt, stdout.txt; the meeting folder <DIR>/NAME_meet (created
+empty, DOA4_RP_DIR of both copies); the verdict <DIR>/NAME_pair.txt, whose first line is the verdict. Exit 0 only for the
+verdict "ok"; 1 for a run that is not ok ("failed: ..." or "not judged: ..."); 2 for a refusal ("refused: ..."). A refusal
+found before anything is created prints the verdict and writes nothing, so the same command can run once the cause is gone.
+
+The scenario grammar, what a wait reads (R15), the frame source of `frames`, the request hand-over and the verdict file are
+described in tools/np_scripts/rp/README.txt.
+
+Process safety: the driver puts itself into a job object of its own with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE before it
+starts anything, so every process it creates is a member of that job from the moment Windows creates it (an interrupt
+between creating a copy and recording its handle cannot leave the copy behind), and a driver that is itself killed takes its
+copies with it. It ends only its own copies (their process trees, taskkill /T /F by the pid of a handle it holds) and the
+members of its own job; never a process by image name. Before every launch it lists running processes (Toolhelp, no helper
+process) and refuses when a dead_or_alive_4.exe it did not start, or one of the user's other games (WATCHED_IMAGES), runs.
+Copies start directly from the exe with an argument list, minimized without activation (np_run.hidden_startupinfo()); the
+helper it starts (taskkill) gets CREATE_NO_WINDOW.
+"""
+import argparse
+import ctypes
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import time
+import traceback
+from ctypes import wintypes
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)  # py -3 -I does not put the script's folder on the path
+sys.dont_write_bytecode = True  # importing np_run must not leave a __pycache__ in the tools folder
+import np_run  # noqa: E402  (hidden_startupinfo, limit_cpus, judge, DOA4_ROOT, GAME_DIR, SDL_PADS)
+
+# The images the driver looks for before every launch: the game (never one the driver did not start) and the user's other
+# games (never at all: the user may be playing; R14). One constant.
+WATCHED_IMAGES = ("dead_or_alive_4.exe", "deadlock.exe", "RocketLeague.exe")
+GAME_IMAGE = WATCHED_IMAGES[0]
+
+# The request files a record session reads from its out folder every 15 frames and deletes when it takes them
+# (src/net/np_session.cpp PollRequests, Take).
+REQUESTS = {"pad": "np_pad.on", "shot": "np_shot.on", "quit": "np_ctl.on"}
+WAIT_FILES = ("game.log", "out/live_calls.log", "out/rp_fight_hash.txt")
+VERBS = ("pad", "wait", "shot", "frames", "quit")
+START_SCRIPT = "connect 0 1\n"  # the copy's start script: user 0 connected, no input (the scenario's pad lines follow)
+SEED = "7"
+PORT_BASE = 7300  # the host socket of copy index i is 127.0.0.1:(7300 + i) under DOA4_RP=on
+NAME_RE = re.compile(r"[A-Z0-9]{1,15}")
+RUN_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+# What the game prints (src/retail/rp_log.cpp AtStart), from the tag on; the socket line is Task 5's.
+RP_TAG = "[doa4][RP]"
+MUTE_PREFIX = "[doa4][RP] audio_mute="
+MUTE_LINE = "[doa4][RP] audio_mute=true"
+LIFTED_LINE = "[doa4][RP] the DOA ONLINE block is lifted"
+SWITCH_PROBLEMS = ("[doa4][RP] switch refused: ", "[doa4][RP] live_calls.log not opened: ")
+SOCKET_PREFIX = "[doa4][RP] socket: "
+SOCKET_LINE = "[doa4][RP] socket: copy {n} guest 10.99.0.{n}:1000 host 127.0.0.1:{port}"
+
+POLL = 0.1
+END_WAIT_S = 15
+CREATE_NO_WINDOW = 0x08000000
+CREATE_SUSPENDED = 0x00000004
+RANKS = ("refused", "not judged", "failed")
+
+# Seams for the checks (tests/tools/test_np_tools.py, section rp_pair): how a copy is created and how the driver waits.
+LAUNCH = subprocess.Popen
+sleep = time.sleep
+
+
+class StepFailure(Exception):
+    """A step (or the run) cannot go on: the run fails with this text."""
+
+
+class Refusal(Exception):
+    """The run is refused (after something was created): the verdict is 'refused: <text>'."""
+
+
+# --- the scenario -----------------------------------------------------------------------------------------------------
+
+class Step:
+    def __init__(self, line, text, copies, verb):
+        self.line = line
+        self.text = text
+        self.copies = copies
+        self.verb = verb
+        self.pad_text = None
+        self.file = None
+        self.regex = None
+        self.seconds = None
+        self.frames = None
+
+    def label(self, index):
+        return f"step {index} (line {self.line}: {self.text})"
+
+
+def parse_scenario(text, solo):
+    """(steps, errors): one step per line `1|2|both <verb> ...`; blank lines and lines starting with # are skipped. Every
+    error is 'line N: ...'. Under --solo `both` is copy 1 and a step for copy 2 is an error."""
+    steps, errors = [], []
+    for no, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+
+        def bad(why):
+            errors.append(f"line {no}: {why} ({line})")
+        parts = line.split(None, 2)
+        who = parts[0]
+        if who not in ("1", "2", "both"):
+            bad(f"'{who}' is not a copy (1, 2 or both)")
+            continue
+        if len(parts) < 2:
+            bad("no verb (pad, wait, shot, frames or quit)")
+            continue
+        verb, arg = parts[1], (parts[2].strip() if len(parts) > 2 else "")
+        if verb not in VERBS:
+            bad(f"unknown verb '{verb}' (pad, wait, shot, frames or quit)")
+            continue
+        if who == "2" and solo:
+            bad("a step for copy 2 under --solo (only copy 1 runs)")
+            continue
+        copies = (2,) if who == "2" else (1,) if who == "1" or solo else (1, 2)
+        step = Step(no, line, copies, verb)
+        if verb == "pad":
+            lines = [l.strip() for l in arg.split(";") if l.strip()]
+            if not lines:
+                bad("pad needs script lines: pad <line>; <line>...")
+                continue
+            step.pad_text = "\n".join(lines) + "\n"
+        elif verb in ("shot", "quit"):
+            if arg:
+                bad(f"{verb} takes no argument")
+                continue
+        elif verb == "frames":
+            if not re.fullmatch(r"[0-9]+", arg) or int(arg) < 1:
+                bad("frames needs a frame count of 1 or more: frames <n>")
+                continue
+            step.frames = int(arg)
+        else:
+            tokens = arg.rsplit(None, 1)
+            if len(tokens) != 2 or ":" not in tokens[0]:
+                bad("wait needs <file>:<regex> <seconds>")
+                continue
+            body, seconds = tokens
+            name, _, regex = body.partition(":")
+            if name not in WAIT_FILES:
+                bad(f"wait reads {', '.join(WAIT_FILES)}, not '{name}'")
+                continue
+            if not regex:
+                bad("wait has an empty regex")
+                continue
+            try:
+                step.regex = re.compile(regex)
+            except re.error as e:
+                bad(f"wait has a bad regex '{regex}': {e}")
+                continue
+            if not re.fullmatch(r"[0-9]+(\.[0-9]+)?", seconds) or float(seconds) <= 0:
+                bad(f"wait needs seconds above 0 as its last word, not '{seconds}'")
+                continue
+            step.file, step.seconds = name, float(seconds)
+        steps.append(step)
+    if not steps and not errors:
+        errors.append("line 1: the scenario has no step")
+    return steps, errors
+
+
+# --- refusals before anything -----------------------------------------------------------------------------------------
+
+def valid_name(name):
+    """DOA4_RP_NAME's rule (src/retail/rp_switch.cpp ValidName): A-Z, 0-9, 1 to 15 characters."""
+    return isinstance(name, str) and NAME_RE.fullmatch(name) is not None
+
+
+def _key(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+LINK_TAGS = (0xA000000C, 0xA0000003)  # IO_REPARSE_TAG_SYMLINK, IO_REPARSE_TAG_MOUNT_POINT (a junction)
+LONG_PREFIX = "\\\\?\\"
+
+
+def _one_link(path):
+    """`path` with its first ancestor (or itself) that is a symbolic link or junction replaced by the link's target; None if
+    no component is a link. Only the components of `path` are opened (lstat, readlink), never a link's target."""
+    drive, rest = os.path.splitdrive(path)
+    parts = [p for p in re.split(r"[\\/]+", rest) if p]
+    prefix = drive + os.sep
+    for i, part in enumerate(parts):
+        prefix = os.path.join(prefix, part)
+        try:
+            st = os.lstat(prefix)
+        except OSError:
+            return None
+        if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT and getattr(st, "st_reparse_tag", 0) in LINK_TAGS:
+            target = os.readlink(prefix)
+            if target.startswith(LONG_PREFIX):
+                target = target[len(LONG_PREFIX):]
+            target = os.path.join(os.path.dirname(prefix), target)
+            return os.path.abspath(os.path.join(target, *parts[i + 1:]))
+    return None
+
+
+def user_save_problem(path, root):
+    """None if `path` (resolved: made absolute, '..' removed, symbolic links and junctions followed) is not the user's save
+    folder <root>/userdata or inside it, compared case-insensitively; else why (R12). The user's folder is never opened:
+    each candidate is compared by text before any of its components is looked at."""
+    user = _key(os.path.join(root, "userdata"))
+    p = os.path.abspath(path)
+    for _ in range(40):
+        k = _key(p)
+        if k == user or k.startswith(user.rstrip(os.sep) + os.sep):
+            return f"the user's save folder {os.path.join(root, 'userdata')} or a folder inside it (refused before anything is copied or listed)"
+        q = _one_link(p)
+        if q is None:
+            return None
+        p = q
+    return "more than 40 links to follow"
+
+
+def option_problems(a, scenario_errors):
+    """Every reason to refuse the run that needs no process listing; [] when there is none."""
+    p = []
+    copies = (1,) if a.solo else (1, 2)
+    if not RUN_NAME_RE.fullmatch(a.name):
+        p.append(f"NAME {a.name!r} is not a plain name (letters, digits, _ . -)")
+    index = {1: a.index_1, 2: a.index_2}
+    for n in copies:
+        if index[n] not in ("1", "2"):
+            p.append(f"--index-{n} {index[n]!r} is not 1 or 2")
+    if not a.solo and a.index_1 == a.index_2 and a.index_1 in ("1", "2"):
+        p.append(f"--index-1 and --index-2 are both {a.index_1}: equal indexes give equal ports (both copies would bind "
+                 f"127.0.0.1:{PORT_BASE + int(a.index_1)})")
+    names = {1: a.name_1, 2: a.name_2}
+    for n in copies:
+        if not valid_name(names[n]):
+            p.append(f"--name-{n} {names[n]!r} is not A-Z, 0-9, 1 to 15 characters")
+    if not a.solo and a.name_1 == a.name_2:
+        p.append(f"--name-1 and --name-2 are equal names ({a.name_1})")
+    for opt in ("userdata", "userdata_1", "userdata_2"):
+        value = getattr(a, opt)
+        if value is not None:
+            why = user_save_problem(value, np_run.DOA4_ROOT)
+            if why:
+                p.append(f"--{opt.replace('_', '-')} {value}: {why}")
+    if not os.path.isfile(a.exe):
+        p.append(f"--exe {a.exe} is not a file")
+    if a.rp != "on":
+        for opt, value in (("--ping", a.ping), ("--poke", a.poke), ("--poke-copy", a.poke_copy), ("--stats-copy", a.stats_copy)):
+            if value is not None:
+                p.append(f"{opt} works only with --rp on")
+    else:
+        if a.ping is not None and not (re.fullmatch(r"[0-9]{1,3}", a.ping) and 1 <= int(a.ping) <= 999):
+            p.append(f"--ping {a.ping!r} is not 1 to 999")
+        if (a.poke is None) != (a.poke_copy is None):
+            p.append("--poke and --poke-copy go together")
+        elif a.poke is not None:
+            if not re.fullmatch(r"[0-9]+", a.poke):
+                p.append(f"--poke {a.poke!r} is not a frame number")
+            if a.poke_copy not in ("1", "2") or (a.solo and a.poke_copy == "2"):
+                p.append(f"--poke-copy {a.poke_copy!r} is not a copy that runs (1 or 2; 1 with --solo)")
+        if a.stats_copy is not None:
+            m = re.fullmatch(r"([12])=empty", a.stats_copy)
+            if not m:
+                p.append(f"--stats-copy {a.stats_copy!r} is not 1=empty or 2=empty")
+            elif a.solo and m.group(1) == "2":
+                p.append("--stats-copy 2=empty: copy 2 does not run under --solo")
+    for n in (1, 2):
+        value = getattr(a, f"mask_{n}")
+        if value is None:
+            continue
+        if n not in copies:
+            p.append(f"--mask-{n}: copy {n} does not run under --solo")
+            continue
+        try:
+            mask = int(value, 0)
+        except ValueError:
+            mask = 0
+        if not 0 < mask < 1 << 64:
+            p.append(f"--mask-{n} {value!r} is not a CPU mask (e.g. 0x3)")
+    for n in copies:
+        src = copy_userdata(a, n)
+        if user_save_problem(src, np_run.DOA4_ROOT) is None and not os.path.isdir(src):  # (the user's folder is never looked at)
+            p.append(f"copy {n}'s save {src} is not a folder")
+    p += scenario_errors
+    for n in copies:
+        run = os.path.join(a.runs, f"{a.name}_{n}")
+        if os.path.exists(run):
+            p.append(f"the run folder {run} exists")
+    verdict = os.path.join(a.runs, f"{a.name}_pair.txt")
+    if os.path.exists(verdict):
+        p.append(f"the verdict file {verdict} exists")
+    meet = os.path.join(a.runs, f"{a.name}_meet")
+    if os.path.exists(meet) and (not os.path.isdir(meet) or os.listdir(meet)):
+        p.append(f"the meeting folder {meet} is not empty")
+    return p
+
+
+def copy_userdata(a, n):
+    own = getattr(a, f"userdata_{n}")
+    if own is not None:
+        return own
+    return a.userdata if a.userdata is not None else os.path.join(np_run.DOA4_ROOT, "np_phase0", "ud_pristine")
+
+
+# --- processes --------------------------------------------------------------------------------------------------------
+
+def _k32():
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    return k32
+
+
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", wintypes.LONG), ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260)]
+
+
+def list_processes():
+    """[(pid, parent pid, image name)] of every running process (a Toolhelp snapshot: no helper process is started)."""
+    k32 = _k32()
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        raise OSError(f"no process snapshot: {ctypes.get_last_error()}")
+    out = []
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(entry)
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            out.append((entry.th32ProcessID, entry.th32ParentProcessID, entry.szExeFile))
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    return out
+
+
+def process_path(pid):
+    k32 = _k32()
+    k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return "(path not readable)"
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(buf))
+        return buf.value if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)) else "(path not readable)"
+    finally:
+        k32.CloseHandle(h)
+
+
+def foreign_processes(procs, owned):
+    """[(pid, image)] of the processes in `procs` ((pid, parent, image) rows) that refuse a launch: a dead_or_alive_4.exe whose
+    pid is not in `owned`, and any of the user's other games."""
+    out = []
+    for pid, _, image in procs:
+        low = image.lower()
+        if low == GAME_IMAGE.lower():
+            if pid not in owned:
+                out.append((pid, image))
+        elif low in (i.lower() for i in WATCHED_IMAGES):
+            out.append((pid, image))
+    return out
+
+
+def foreign_text(found):
+    return "; ".join(f"{image} pid {pid} {process_path(pid)} runs and was not started by this driver" for pid, image in found)
+
+
+def process_mask(popen):
+    """The CPU mask Windows reports for the live process (read back, not the option), or None."""
+    k32 = _k32()
+    k32.GetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
+    mine, system = ctypes.c_size_t(), ctypes.c_size_t()
+    try:
+        ok = k32.GetProcessAffinityMask(wintypes.HANDLE(int(popen._handle)), ctypes.byref(mine), ctypes.byref(system))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return mine.value if ok else None
+
+
+def end_tree(pid):
+    """Ends the process `pid` and its children (taskkill /T /F, no console window). Called only with the pid of a copy whose
+    process handle the driver holds, so the pid cannot have been reused."""
+    subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=CREATE_NO_WINDOW)
+
+
+def terminate_pid(pid):
+    k32 = _k32()
+    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    h = k32.OpenProcess(0x0001 | 0x1000, False, pid)  # PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
+    if h:
+        k32.TerminateProcess(h, 1)
+        k32.CloseHandle(h)
+
+
+class BasicLimits(ctypes.Structure):  # JOBOBJECT_BASIC_LIMIT_INFORMATION
+    _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD)]
+
+
+class ExtendedLimits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    _fields_ = [("Basic", BasicLimits), ("IoInfo", ctypes.c_uint64 * 6), ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+
+class PidList(ctypes.Structure):  # JOBOBJECT_BASIC_PROCESS_ID_LIST with room for 1024 pids
+    _fields_ = [("Assigned", wintypes.DWORD), ("Listed", wintypes.DWORD), ("Pids", ctypes.c_size_t * 1024)]
+
+
+class OwnJob:
+    """The driver's own job object, KILL_ON_JOB_CLOSE, with the driver in it: every process it creates from then on is a
+    member from its creation (Windows puts a child into its parent's job atomically)."""
+
+    def __init__(self):
+        k32 = _k32()
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                                  ctypes.POINTER(wintypes.DWORD)]
+        self.k32 = k32
+        self.handle = k32.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        info = ExtendedLimits()
+        info.Basic.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not k32.AssignProcessToJobObject(self.handle, k32.GetCurrentProcess()):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def members(self):
+        """The pids in the job other than the driver's own."""
+        info = PidList()
+        if not self.k32.QueryInformationJobObject(self.handle, 3, ctypes.byref(info), ctypes.sizeof(info), None):
+            return []
+        return [int(info.Pids[i]) for i in range(min(info.Listed, 1024)) if int(info.Pids[i]) != os.getpid()]
+
+
+def install_break_handler():
+    """Ctrl-Break (and a console close) raises KeyboardInterrupt like Ctrl-C, so every exit path runs the same ending."""
+    def handler(signum, frame):
+        raise KeyboardInterrupt
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, handler)
+
+
+# --- files the copies write -------------------------------------------------------------------------------------------
+
+def session_frame(out_dir):
+    """The copy's own frame: the frame number in the last whole row of out/digest.d4d, the record session's per-frame
+    digest (src/net/np_session.cpp WriteRows: one row per frame, `u32 frame, u32 0, u64 hash per region`, flushed when
+    frame % 60 == 0; header np_core.cpp EncodeDigestHeader: "D4NPDIG1", u32 1, u32 regions, 32 bytes a region). None until
+    a whole row is on disk. It trails the session by up to 60 frames (the flush)."""
+    path = os.path.join(out_dir, "digest.d4d")
+    try:
+        with open(path, "rb") as f:
+            head = f.read(16)
+            if len(head) < 16 or head[:8] != b"D4NPDIG1":
+                return None
+            regions = struct.unpack_from("<I", head, 12)[0]
+            start, row = 16 + 32 * regions, 8 + 8 * regions
+            size = f.seek(0, 2)
+            rows = (size - start) // row if size >= start else 0
+            if rows <= 0:
+                return None
+            f.seek(start + (rows - 1) * row)
+            data = f.read(4)
+            return struct.unpack("<I", data)[0] if len(data) == 4 else None
+    except OSError:
+        return None
+
+
+def rec_fixes(out_dir):
+    """The fixes= line of the recording's meta text (out/rec.d4r: "D4NPREC1", u32 version, u32 frame bytes, u64 seed, u32
+    flags, u32 meta bytes, the meta; np_session.cpp CurrentMeta builds the text), or None."""
+    try:
+        with open(os.path.join(out_dir, "rec.d4r"), "rb") as f:
+            head = f.read(32)
+            if len(head) < 32 or head[:8] != b"D4NPREC1":
+                return None
+            meta = f.read(struct.unpack_from("<I", head, 28)[0]).decode("utf-8", "replace")
+    except OSError:
+        return None
+    return next((l for l in meta.split("\n") if l.startswith("fixes=")), None)
+
+
+def read_lines(path, pos):
+    """[(end byte, text)] of the whole lines of `path` from byte `pos` (a line still being written is left for later)."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(pos)
+            data = f.read()
+    except OSError:
+        return []
+    out, at = [], 0
+    while True:
+        nl = data.find(b"\n", at)
+        if nl < 0:
+            return out
+        out.append((pos + nl + 1, data[at:nl].decode("utf-8", "replace").rstrip("\r")))
+        at = nl + 1
+
+
+def text_lines(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().splitlines()
+    except OSError:
+        return []
+
+
+def rp_lines(game_lines):
+    """The game.log lines that carry the [doa4][RP] tag, from the tag on."""
+    return [l[l.find(RP_TAG):].strip() for l in game_lines if RP_TAG in l]
+
+
+def hand_over(out_dir, name, text, timeout, tick):
+    """Writes the request `name` into the copy's out folder whole: through the sibling temp name <name>.tmp and a rename,
+    after any earlier request of that name is gone (the copy deletes a request when it takes it). A request the copy has
+    not taken within `timeout` seconds is never replaced: StepFailure. `tick` is called while waiting."""
+    path = os.path.join(out_dir, name)
+    end = time.monotonic() + timeout
+    while os.path.exists(path):
+        if time.monotonic() > end:
+            raise StepFailure(f"the copy has not taken the earlier {name} within {timeout:g} s (not taken; it is not replaced)")
+        tick()
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(text.encode("utf-8"))
+    try:
+        os.rename(tmp, path)  # fails if a request of that name appeared meanwhile: never replaces one
+    except OSError as e:
+        os.remove(tmp)
+        raise StepFailure(f"{name} could not be handed over: {e}")
+
+
+def decide(problems):
+    """(verdict line, exit code) from the one list of problems [(kind, text)]: ok only when it is empty; otherwise the first
+    problem of the highest rank (refused, then not judged, then failed). Exit 0 for ok, 2 for refused, else 1."""
+    if not problems:
+        return "verdict ok", 0
+    kind, text = min(problems, key=lambda p: RANKS.index(p[0]))
+    return f"verdict {kind}: {text}", 2 if kind == "refused" else 1
+
+
+# --- the run ----------------------------------------------------------------------------------------------------------
+
+class Copy:
+    def __init__(self, n, a, runs):
+        self.n = n
+        self.index = int(getattr(a, f"index_{n}"))
+        self.name = getattr(a, f"name_{n}")
+        self.run = os.path.join(runs, f"{a.name}_{n}")
+        self.out = os.path.join(self.run, "out")
+        self.ud = os.path.join(self.run, "ud")
+        self.script = os.path.join(self.run, "start.txt")
+        self.userdata = copy_userdata(a, n)
+        value = getattr(a, f"mask_{n}")
+        self.mask = int(value, 0) if value is not None else None
+        self.popen = None
+        self.stdout = None
+        self.job = None
+        self.exit = None
+        self.quit_handed = False
+        self.ended_by_driver = False
+        self.mask_seen = None
+        self.positions = {}  # wait file -> (byte position, lines before it): where the last successful wait on it left off
+        self.np_pos = 0  # out/np_log.txt: how far the request confirmations have read
+
+
+class Run:
+    def __init__(self, a, steps):
+        self.a = a
+        self.steps = steps
+        self.copies = [Copy(n, a, a.runs) for n in ((1,) if a.solo else (1, 2))]
+        self.meet = os.path.join(a.runs, f"{a.name}_meet")
+        self.verdict_path = os.path.join(a.runs, f"{a.name}_pair.txt")
+        self.problems = []  # (kind, text): the one list the verdict is decided from
+        self.step_lines = []
+        self.error_text = None
+        self.job = None
+        self.deadline = None
+        self.label = "before the first launch"
+        self.t0 = time.monotonic()
+
+    def problem(self, kind, text):
+        self.problems.append((kind, text))
+
+    def owned(self):
+        pids = {c.popen.pid for c in self.copies if c.popen is not None}
+        return pids | set(self.job.members() if self.job else [])
+
+    # one poll: the overall timeout, copies that ended, the masks read back
+    def tick(self):
+        if time.monotonic() > self.deadline:
+            raise StepFailure(f"overall timeout after {self.a.timeout:g} s")
+        for c in self.copies:
+            if c.popen is None or c.exit is not None:
+                continue
+            code = c.popen.poll()
+            if code is None:
+                mask = process_mask(c.popen)
+                if mask:
+                    c.mask_seen = mask
+                continue
+            c.exit = code
+            if not c.quit_handed:
+                raise StepFailure(f"copy {c.n} ended (exit {code}) before a quit step reached it")
+        sleep(POLL)
+
+    def prepare(self):
+        os.makedirs(self.a.runs, exist_ok=True)
+        os.makedirs(self.meet, exist_ok=True)
+        os.makedirs(self.a.cache, exist_ok=True)
+        for c in self.copies:
+            os.makedirs(c.run)
+            shutil.copytree(c.userdata, c.ud)
+            os.makedirs(c.out)
+            with open(c.script, "w", encoding="utf-8", newline="\n") as f:
+                f.write(START_SCRIPT)
+
+    def env_for(self, c):
+        a = self.a
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("DOA4_")}
+        env.update(DOA4_NP="record", DOA4_NP_DIR=c.out, DOA4_NP_FIX=a.fix or "none", DOA4_NP_SEED=SEED, DOA4_NP_SCRIPT=c.script)
+        if a.rp:
+            env.update(DOA4_RP=a.rp, DOA4_RP_INDEX=str(c.index), DOA4_RP_NAME=c.name, DOA4_RP_DIR=self.meet)
+            if a.ping is not None:
+                env["DOA4_RP_PING"] = a.ping
+            if a.poke is not None and a.poke_copy == str(c.n):
+                env["DOA4_RP_POKE"] = a.poke
+            if a.stats_copy == f"{c.n}=empty":
+                env["DOA4_RP_STATS"] = "empty"
+        env[np_run.SDL_PADS[0]] = np_run.SDL_PADS[1]  # no real controller is opened, whatever the caller set
+        return env
+
+    def launch(self, c):
+        self.label = f"the launch of copy {c.n}"
+        found = foreign_processes(list_processes(), self.owned())
+        if found:
+            raise Refusal(foreign_text(found))
+        env = self.env_for(c)
+        args = [self.a.exe, f"--game_data_root={np_run.GAME_DIR}", f"--user_data_root={c.ud}",
+                f"--log_file={os.path.join(c.run, 'game.log')}", "--audio_mute=true", f"--cache_path={self.a.cache}"]
+        with open(os.path.join(c.run, "command.txt"), "w", encoding="utf-8") as f:
+            f.write(" ".join(args) + "\n")
+            for k in sorted(env):
+                if k.startswith("DOA4_") or k == np_run.SDL_PADS[0]:
+                    f.write(f"{k}={env[k]}\n")
+        c.stdout = open(os.path.join(c.run, "stdout.txt"), "w")
+        c.popen = LAUNCH(args, env=env, cwd=os.path.dirname(os.path.abspath(self.a.exe)),
+                         creationflags=CREATE_SUSPENDED if c.mask is not None else 0,
+                         startupinfo=np_run.hidden_startupinfo(), stdin=subprocess.DEVNULL, stdout=c.stdout,
+                         stderr=subprocess.STDOUT)
+        with open(os.path.join(c.run, "pid.txt"), "w") as f:
+            f.write(str(c.popen.pid))
+        if c.mask is not None:
+            try:
+                c.job = np_run.limit_cpus(int(c.popen._handle), c.mask)
+            except OSError as e:
+                raise Refusal(f"copy {c.n}'s CPU mask {c.mask:#x} was refused by Windows ({e}); copy {c.n} was not run")
+            ctypes.windll.ntdll.NtResumeProcess(ctypes.c_void_p(int(c.popen._handle)))
+            with open(os.path.join(c.run, "command.txt"), "a", encoding="utf-8") as f:
+                f.write(f"affinity {c.mask:#x}\n")
+        c.mask_seen = process_mask(c.popen)
+
+    def by_number(self, n):
+        return next(c for c in self.copies if c.n == n)
+
+    def running(self, step):
+        cs = [self.by_number(n) for n in step.copies]
+        for c in cs:
+            if c.exit is not None:
+                raise StepFailure(f"copy {c.n} has ended (exit {c.exit}); the step cannot reach it")
+        return cs
+
+    def note(self, i, step, c, text):
+        self.step_lines.append(f"step {i} line {step.line} copy {c.n}: {text}")
+
+    def wait_taken(self, c, name):
+        path = os.path.join(c.out, name)
+        end = time.monotonic() + self.a.take_timeout
+        while os.path.exists(path):
+            if c.exit is not None:
+                raise StepFailure(f"copy {c.n} ended (exit {c.exit}) before it took {name}")
+            if time.monotonic() > end:
+                raise StepFailure(f"copy {c.n}: {name} was not taken within {self.a.take_timeout:g} s")
+            self.tick()
+
+    def np_line(self, c, prefix):
+        """The next line of out/np_log.txt that starts with `prefix` (lines before it are passed over for good)."""
+        path = os.path.join(c.out, "np_log.txt")
+        end = time.monotonic() + self.a.take_timeout
+        while True:
+            for pos, text in read_lines(path, c.np_pos):
+                c.np_pos = pos
+                if text.startswith(prefix):
+                    return text
+            if c.exit is not None:
+                raise StepFailure(f"copy {c.n} ended (exit {c.exit}) before its out/np_log.txt said '{prefix}...'")
+            if time.monotonic() > end:
+                raise StepFailure(f"copy {c.n}: no '{prefix}...' line in out/np_log.txt within {self.a.take_timeout:g} s")
+            self.tick()
+
+    def do_pad(self, i, step):
+        cs = self.running(step)
+        for c in cs:
+            hand_over(c.out, REQUESTS["pad"], step.pad_text, self.a.take_timeout, self.tick)
+        for c in cs:
+            self.wait_taken(c, REQUESTS["pad"])
+            line = self.np_line(c, "np_pad.on")
+            if not re.fullmatch(r"np_pad\.on: \d+ frames from frame \d+", line):
+                raise StepFailure(f"copy {c.n}'s session refused the pad lines: {line}")
+            self.note(i, step, c, f"np_pad.on taken; {line}")
+
+    def do_shot(self, i, step):
+        cs = self.running(step)
+        for c in cs:
+            hand_over(c.out, REQUESTS["shot"], "shot\n", self.a.take_timeout, self.tick)
+        for c in cs:
+            self.wait_taken(c, REQUESTS["shot"])
+            line = self.np_line(c, "shot ")
+            if not re.fullmatch(r"shot \d+ saved", line):
+                raise StepFailure(f"copy {c.n}: {line}")
+            self.note(i, step, c, f"np_shot.on taken; {line}")
+
+    def do_quit(self, i, step):
+        cs = self.running(step)
+        for c in cs:
+            c.quit_handed = True  # from here on the copy may end at any moment: that is not an early end
+            hand_over(c.out, REQUESTS["quit"], "quit\n", self.a.take_timeout, self.tick)
+        taken = {}
+        for c in cs:
+            self.wait_taken(c, REQUESTS["quit"])
+            taken[c.n] = time.monotonic()
+        for c in cs:
+            end = taken[c.n] + self.a.quit_grace
+            while c.exit is None:
+                if time.monotonic() > end:
+                    raise StepFailure(f"copy {c.n} did not end within {self.a.quit_grace:g} s after it took np_ctl.on")
+                self.tick()
+            self.note(i, step, c, f"np_ctl.on taken; the process ended with exit {c.exit} {time.monotonic() - taken[c.n]:.1f} s later")
+
+    def do_frames(self, i, step):
+        cs = self.running(step)
+        t = time.monotonic()
+        base = {}
+        for c in cs:
+            f = session_frame(c.out)
+            base[c.n] = -1 if f is None else f
+        done = {}
+        while len(done) < len(cs):
+            for c in cs:
+                if c.n in done:
+                    continue
+                f = session_frame(c.out)
+                if f is not None and f >= base[c.n] + step.frames:
+                    done[c.n] = f
+                    self.note(i, step, c, f"frame {base[c.n]} -> {f} (digest.d4d) after {time.monotonic() - t:.1f} s")
+            if len(done) < len(cs):
+                self.tick()
+
+    def do_wait(self, i, step):
+        cs = self.running(step)
+        t = time.monotonic()
+        end = t + step.seconds
+        scan = {c.n: c.positions.get(step.file, (0, 0)) for c in cs}
+        pending = [c for c in cs]
+        while pending:
+            for c in list(pending):
+                pos, count = scan[c.n]
+                for nxt, text in read_lines(os.path.join(c.run, *step.file.split("/")), pos):
+                    count += 1
+                    pos = nxt
+                    if step.regex.search(text):
+                        c.positions[step.file] = (pos, count)
+                        pending.remove(c)
+                        self.note(i, step, c, f"matched {step.file} line {count} after {time.monotonic() - t:.1f} s: {text}")
+                        break
+                scan[c.n] = (pos, count)
+            if not pending:
+                break
+            if time.monotonic() > end:
+                who = " and ".join(f"copy {c.n}" for c in pending)
+                raise StepFailure(f"{who} timed out after {step.seconds:g} s waiting for {step.file}:{step.regex.pattern}")
+            self.tick()
+
+    def play(self):
+        for i, step in enumerate(self.steps, 1):
+            self.label = step.label(i)
+            getattr(self, "do_" + step.verb)(i, step)
+        self.label = "after the last step"
+        for c in self.copies:
+            if c.popen is not None and c.exit is None:
+                self.problem("failed", f"copy {c.n} was still running after the last step (no quit step reached it): "
+                                       "ended by the driver")
+
+    # the end of every run
+    def end_all(self):
+        for c in self.copies:
+            if c.popen is not None and c.popen.poll() is None:
+                c.ended_by_driver = True
+                end_tree(c.popen.pid)
+        stop = time.monotonic() + END_WAIT_S
+        while self.job is not None and time.monotonic() < stop:
+            members = self.job.members()
+            if not members:
+                break
+            for pid in members:
+                terminate_pid(pid)
+            time.sleep(0.1)
+        for c in self.copies:
+            if c.popen is not None:
+                try:
+                    c.popen.wait(timeout=max(0.1, stop - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    pass
+                if c.exit is None:
+                    c.exit = c.popen.poll()
+            if c.stdout is not None:
+                c.stdout.close()
+
+    def leftovers(self):
+        """(lines for the verdict file, problems) from a process listing after the end."""
+        procs = list_processes()
+        names = {pid: image for pid, _, image in procs}
+        ours = set(self.job.members()) if self.job else set()
+        ours |= {c.popen.pid for c in self.copies if c.popen is not None and c.popen.poll() is None}
+        left = [f"pid {pid} {names.get(pid, '(gone)')}" for pid in sorted(ours)]
+        games = [(pid, image) for pid, _, image in procs if image.lower() in (i.lower() for i in WATCHED_IMAGES)]
+        problems = []
+        if left:
+            problems.append(("failed", "still running after the end: " + ", ".join(left)))
+        for pid, image in games:
+            if pid not in ours and image.lower() == GAME_IMAGE.lower():
+                problems.append(("failed", f"a {image} the driver did not start ran at the end: pid {pid} {process_path(pid)}"))
+        text = ", ".join(left + [f"{image} pid {pid} {process_path(pid)} (not started by this driver)"
+                                 for pid, image in games if pid not in ours])
+        return [f"processes at the end: {text or 'none'}"], problems
+
+    def judge_copy(self, c):
+        a = self.a
+        lines = [f"copy {c.n}: index {c.index} name {c.name} run {c.run}"]
+        if c.popen is None:
+            lines.append(f"copy {c.n} exit: not started")
+            return lines
+        lines.append(f"copy {c.n} pid: {c.popen.pid}")
+        code = c.exit
+        lines.append(f"copy {c.n} exit: {code}" + (" (ended by the driver)" if c.ended_by_driver else ""))
+        if c.ended_by_driver:
+            self.problem("failed", f"copy {c.n} was ended by the driver")
+        elif code != 0:
+            self.problem("failed", f"copy {c.n} exit {code}")
+        np_lines = text_lines(os.path.join(c.out, "np_log.txt"))
+        game_lines = text_lines(os.path.join(c.run, "game.log"))
+        status, why = np_run.judge("record", code if code is not None else -1, c.ended_by_driver, np_lines, c.out, game_lines)
+        lines.append(f"copy {c.n} judge: {status} ({why})")
+        if status != "ok":
+            self.problem("failed", f"copy {c.n} judge: {why}")
+        fixes = rec_fixes(c.out)
+        lines.append(f"copy {c.n} fixes: " + (f"{fixes} (out/rec.d4r)" if fixes else "not found (no fixes= line in out/rec.d4r)"))
+        if not fixes:
+            self.problem("failed", f"copy {c.n} has no fixes= line in out/rec.d4r")
+        lines.append(f"copy {c.n} mask: " + (f"{c.mask_seen:#x} (read back from pid {c.popen.pid})" if c.mask_seen else "not read"))
+        if not c.mask_seen:
+            self.problem("failed", f"copy {c.n}'s CPU mask was never read back")
+        rp = rp_lines(game_lines)
+        mutes = [l for l in rp if l.startswith(MUTE_PREFIX)]
+        bad = next((l for l in mutes if l != MUTE_LINE), None)
+        lines.append(f"copy {c.n} mute: " + (bad or (MUTE_LINE if mutes else "not shown (no audio_mute line in game.log)")))
+        if bad or not mutes:
+            self.problem("not judged", "mute not shown")
+        if a.rp:
+            refusal = next((l for l in rp if l.startswith(SWITCH_PROBLEMS)), None)
+            lifted = LIFTED_LINE in rp
+            lines.append(f"copy {c.n} switch: " + (LIFTED_LINE if lifted else refusal or "not shown (no switch line in game.log)"))
+            if not lifted:
+                self.problem("not judged", f"switch not applied for copy {c.n}")
+        if a.rp == "on":
+            want = SOCKET_LINE.format(n=c.index, port=PORT_BASE + c.index)
+            other = next((l for l in rp if l.startswith(SOCKET_PREFIX)), None)
+            lines.append(f"copy {c.n} socket: " + (want if want in rp else f"not shown (wanted '{want}'"
+                                                   + (f", found '{other}')" if other else ")")))
+            if want not in rp:
+                self.problem("not judged", f"no socket line for copy {c.n}")
+        return lines
+
+    def finish(self):
+        for name in ("SIGINT", "SIGBREAK"):  # the ending is not interrupted again (the job ends the copies if the driver dies)
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), signal.SIG_IGN)
+        self.end_all()
+        listing, problems = self.leftovers()
+        self.problems += problems
+        copy_lines = []
+        for c in self.copies:
+            copy_lines += self.judge_copy(c)
+        verdict, code = decide(self.problems)
+        body = [verdict] + [f"problem: {kind}: {text}" for kind, text in self.problems] + copy_lines + self.step_lines + listing
+        if self.error_text:
+            body += ["driver error:"] + self.error_text.rstrip().splitlines()
+        body.append(f"driver ran {time.monotonic() - self.t0:.1f} s")
+        with open(self.verdict_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(body) + "\n")
+        print(verdict, flush=True)
+        print(f"verdict file {self.verdict_path}", flush=True)
+        return code
+
+    def execute(self):
+        self.deadline = time.monotonic() + self.a.timeout
+        try:
+            self.job = OwnJob()
+        except OSError as e:
+            print(f"verdict refused: the driver cannot put itself into a job of its own ({e}); nothing was started", flush=True)
+            return 2
+        try:
+            self.prepare()
+            for c in self.copies:
+                self.launch(c)
+            self.label = "after the launch"
+            self.play()
+        except Refusal as e:
+            self.problem("refused", str(e))
+        except StepFailure as e:
+            self.problem("failed", f"{self.label}: {e}")
+        except KeyboardInterrupt:
+            self.problem("failed", f"{self.label}: interrupted (Ctrl-C)")
+        except Exception as e:  # the copies are ended and the verdict written for every error
+            self.problem("failed", f"{self.label}: driver error: {''.join(traceback.format_exception_only(e)).strip()}")
+            self.error_text = traceback.format_exc()
+        finally:
+            code = self.finish()
+        return code
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="retail DOA ONLINE proof: one or two record sessions stepped by a scenario")
+    ap.add_argument("name")
+    ap.add_argument("--exe", required=True, help="the game's exe (real runs: np_runs/rp/bin/dead_or_alive_4.exe)")
+    ap.add_argument("--runs", required=True, help="the folder for NAME_1, NAME_2, NAME_meet and NAME_pair.txt")
+    ap.add_argument("--scenario", required=True, help="the scenario file (tools/np_scripts/rp/README.txt)")
+    ap.add_argument("--solo", action="store_true", help="only copy 1 runs; `both` means copy 1")
+    ap.add_argument("--rp", choices=["log", "on"], help="DOA4_RP for both copies (unset without it)")
+    ap.add_argument("--fix", help="DOA4_NP_FIX for both copies (default none)")
+    ap.add_argument("--ping", help="DOA4_RP_PING for both copies (1 to 999; --rp on)")
+    ap.add_argument("--poke-copy", help="the copy (1 or 2) that gets DOA4_RP_POKE=--poke (--rp on)")
+    ap.add_argument("--poke", help="the fight frame of DOA4_RP_POKE")
+    ap.add_argument("--stats-copy", help="N=empty: copy N gets DOA4_RP_STATS=empty (--rp on)")
+    ap.add_argument("--userdata", help="the save both copies start from (default <DOA4_ROOT>/np_phase0/ud_pristine)")
+    ap.add_argument("--userdata-1", help="copy 1's own save (overrides --userdata)")
+    ap.add_argument("--userdata-2", help="copy 2's own save (overrides --userdata)")
+    ap.add_argument("--mask-1", help="copy 1's logical CPU mask (a job limit, read back from the process)")
+    ap.add_argument("--mask-2", help="copy 2's logical CPU mask")
+    ap.add_argument("--index-1", default="1", help="copy 1's DOA4_RP_INDEX (1 or 2; host port 7300 + index)")
+    ap.add_argument("--index-2", default="2", help="copy 2's DOA4_RP_INDEX")
+    ap.add_argument("--name-1", default="PLAYER1", help="copy 1's DOA4_RP_NAME (A-Z, 0-9, 1 to 15 characters)")
+    ap.add_argument("--name-2", default="PLAYER2", help="copy 2's DOA4_RP_NAME")
+    ap.add_argument("--cache", default=os.path.join(np_run.DOA4_ROOT, "np_runs", "rp", "cache"), help="the shared shader cache")
+    ap.add_argument("--timeout", type=float, default=1800, help="the whole run's limit in seconds")
+    ap.add_argument("--take-timeout", type=float, default=30, help="seconds a copy has to take a request (and to log it)")
+    ap.add_argument("--quit-grace", type=float, default=60, help="seconds a copy has to end after it took its quit")
+    a = ap.parse_args(argv)
+    # Every path is the caller's: made absolute here, since each copy runs in its exe's folder (R12 resolves its own).
+    for opt in ("exe", "runs", "scenario", "cache"):
+        setattr(a, opt, os.path.abspath(getattr(a, opt)))
+    for opt in ("userdata", "userdata_1", "userdata_2"):
+        if getattr(a, opt) is not None:
+            setattr(a, opt, os.path.abspath(getattr(a, opt)))
+    install_break_handler()
+    try:
+        with open(a.scenario, encoding="utf-8") as f:
+            scenario_text = f.read()
+        steps, errors = parse_scenario(scenario_text, a.solo)
+    except OSError as e:
+        steps, errors = [], [f"the scenario {a.scenario} cannot be read: {e}"]
+    problems = option_problems(a, errors)
+    if not problems:
+        found = foreign_processes(list_processes(), set())
+        if found:
+            problems.append(foreign_text(found))
+    if problems:
+        print("verdict refused: " + "; ".join(problems), flush=True)
+        print("nothing was created or started", flush=True)
+        return 2
+    return Run(a, steps).execute()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

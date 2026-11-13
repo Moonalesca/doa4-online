@@ -1,0 +1,304 @@
+"""A stand-in for dead_or_alive_4.exe in the rp_pair checks (tests/tools/test_np_tools.py, section rp_pair), started behind
+fake_rp_game.cmd as tools/rp_pair.py starts the game.
+
+Contract (one sentence, checked against the real copies' run folders np_runs/rp/t2/fix1/runs/rp2_d (DOA4_RP=log),
+np_runs/rp/t2/runs/rp2_a (unset) and rp2_c (a refused `on`), and against src/net/np_session.cpp and src/retail/rp_log.cpp):
+a record session that runs until it is asked to quit, writes the [doa4][RP] start lines into game.log in the real order and
+shape (audio_mute from its own --audio_mute=true argument; switch refused / DOA4_RP=log / DOA4_RP=on / live_calls.log /
+the DOA ONLINE block is lifted; the socket line of Task 5 under `on`), the dot-product self-test line, the title line
+"[doa4][UPDATE] title: PRESS START on screen at swap N (...)" and a "[doa4][Prof]" line every 60 frames; writes
+out/digest.d4d (the real header and rows, flushed when frame % 60 == 0, np_session.cpp WriteRows), out/rec.d4r (the real
+header with the meta text holding fixes=<DOA4_NP_FIX>), out/np_log.txt and, with log or on, out/live_calls.log; takes
+np_pad.on, np_shot.on and np_ctl.on from its out folder when frame % 15 == 0 (read, then delete: np_session.cpp Take and
+PollRequests), queues pad lines behind each other, saves a shot as out/shots/fNNNNNN.png with "shot N saved", and ends on
+a taken `quit` with "quit at frame N: quit frame" and exit 0 after a short tail (the real copy ends about 5 s later).
+
+Like the real game (a GUI program, no console) it ignores console Ctrl-C / Ctrl-Break. Like the real runtime it widens its
+own CPU mask at start (fake_game.process_affinity) and reports the mask it ends with.
+
+It reports what it received into <run>/fake_report.txt (the run folder is the parent of DOA4_NP_DIR): its pid and parent
+pid, arguments, cwd, every DOA4_ variable, the SDL controller variable, the STARTUPINFO its creator passed (read from the
+parent cmd.exe, which the tool started: fake_game.startup_info), whether it sits in a visible console, and its CPU mask.
+
+Bad days (comma-separated suffixes of the run folder's name, e.g. FAKE_RP_NO_MUTE=_2 for copy 2 of a pair):
+  FAKE_RP_NO_MUTE       no audio_mute line          FAKE_RP_MUTE_FALSE   audio_mute=false whatever the argument says
+  FAKE_RP_NO_SOCKET     no socket line under on     FAKE_RP_NO_TITLE     never reaches the title line
+  FAKE_RP_CRASH         ends at frame 30 with exit 3, no quit line
+  FAKE_RP_IGNORE_QUIT   takes np_ctl.on and runs on  FAKE_RP_NEVER_TAKE   never takes a request file
+  FAKE_RP_BADEXIT       a good quit, then exit 5     FAKE_RP_REFUSE       the switch is refused (one line, base build)
+  FAKE_RP_NOT_OPENED    "live_calls.log not opened: ...; running as the base build"
+  FAKE_RP_SHOT_FAIL     a shot request logs "shot N: no guest output yet" instead of saving
+  FAKE_RP_HASH          writes out/rp_fight_hash.txt lines ("h 1 <frame> ...") every 30 frames
+  FAKE_RP_WARN          logs the determinism layer's WARN line into np_log.txt (np_run.judge fails the run), else clean
+  FAKE_RP_NO_FIXES      the recording's meta text has no fixes= line
+  FAKE_RP_CHILD         starts a child process that waits 60 s (its pid goes into fake_report.txt as "child <pid>") and
+                        otherwise runs and quits cleanly: a process of the copy's tree that outlives the copy
+FAKE_RP_FIXES_TEXT (every copy): the fixes= value the meta text holds instead of DOA4_NP_FIX (the game names its fix set
+itself, det::FixSetName, so the line can differ from the variable).
+Pacing: FAKE_RP_FPS (default 120). FAKE_RP_LIFETIME (default 90 s): an orphan ends itself (exit 9).
+"""
+import datetime
+import os
+import signal
+import struct
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # py -3 -I does not put the script's folder on the path
+sys.dont_write_bytecode = True  # importing fake_game must not leave tests/tools/__pycache__ in the tree
+import fake_game  # noqa: E402  (startup_info, process_affinity, console_window)
+
+TITLE_FRAME = 20
+CRASH_FRAME = 30
+AFTER_QUIT_S = 0.3
+REGIONS = [("game_obj", 0x8320D110, 0x63B0), ("frame_ctr", 0x831013E4, 4)]
+
+
+def arg(prefix):
+    return next((a[len(prefix):] for a in sys.argv[1:] if a.startswith(prefix)), None)
+
+
+OUT = os.environ["DOA4_NP_DIR"]
+RUN = os.path.dirname(os.path.normpath(OUT))
+NAME = os.path.basename(RUN)
+GAME_LOG = arg("--log_file=")
+TID = threading.get_ident() % 100000
+
+
+def listed(var):
+    return any(s and NAME.endswith(s) for s in os.environ.get(var, "").split(","))
+
+
+def glog(text, level="info"):
+    if not GAME_LOG:
+        return
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    with open(GAME_LOG, "a", encoding="utf-8") as f:
+        f.write(f"[{stamp}] [{level}] [core] [t{TID}] {text}\n")
+
+
+class NpLog:
+    def __init__(self, path):
+        self.f = open(path, "w", encoding="utf-8")
+
+    def __call__(self, line):
+        self.f.write(line + "\n")
+        self.f.flush()  # np_session.cpp Log: every line is flushed
+
+
+def report():
+    try:
+        show, flags = fake_game.startup_info(os.getppid())
+        startup = f"show_window={show} flags={flags:#x}"
+    except OSError as e:
+        startup = f"startup unreadable: {e}"
+    lines = [f"pid {os.getpid()}", f"ppid {os.getppid()}", "args " + "|".join(sys.argv[1:]), f"cwd {os.getcwd()}",
+             f"startup {startup}", f"console-window {fake_game.console_window()}",
+             f"affinity {fake_game.process_affinity():#x}",
+             f"env SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT={os.environ.get('SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT', '(unset)')}"]
+    lines += [f"env {k}={v}" for k, v in sorted(os.environ.items()) if k.startswith("DOA4_")]
+    if listed("FAKE_RP_CHILD"):
+        import subprocess
+        child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)
+        lines.append(f"child {child.pid}")
+    with open(os.path.join(RUN, "fake_report.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def valid_name(name):
+    return 1 <= len(name) <= 15 and all(c.isascii() and (c.isupper() or c.isdigit()) for c in name)
+
+
+def switch_lines():
+    """The [doa4][RP] lines of rp_log.cpp AtStart in their order; returns (lines, live_calls file or None)."""
+    lines = []
+    if not listed("FAKE_RP_NO_MUTE"):
+        mute = "--audio_mute=true" in sys.argv[1:] and not listed("FAKE_RP_MUTE_FALSE")
+        lines.append(f"[doa4][RP] audio_mute={'true' if mute else 'false'}")
+    mode = os.environ.get("DOA4_RP", "")
+    problems = []
+    if mode not in ("", "log", "on"):
+        problems.append(f"DOA4_RP={mode} is not log or on")
+    index = os.environ.get("DOA4_RP_INDEX", "")
+    name = os.environ.get("DOA4_RP_NAME", "")
+    folder = os.environ.get("DOA4_RP_DIR", "")
+    if mode == "on":
+        if index not in ("1", "2"):
+            problems.append("DOA4_RP_INDEX is missing (1 or 2)" if not index else f"DOA4_RP_INDEX={index} is not 1 or 2")
+        if not valid_name(name):
+            problems.append("DOA4_RP_NAME is missing (A-Z, 0-9, 1 to 15 characters)" if not name
+                            else f"DOA4_RP_NAME={name} is not A-Z, 0-9, 1 to 15 characters")
+        if not folder:
+            problems.append("DOA4_RP_DIR is missing (a folder)")
+        elif not os.path.isdir(folder):
+            problems.append(f"DOA4_RP_DIR={folder} is not a folder")
+    if mode and listed("FAKE_RP_REFUSE"):
+        problems.append(f"DOA4_RP_DIR={folder} is not writable")
+    if problems:
+        lines.append(f"[doa4][RP] switch refused: {', '.join(problems)}; running as the base build")
+        return lines, None
+    if not mode:
+        return lines, None
+    if mode == "on":
+        lines.append(f"[doa4][RP] DOA4_RP=on: copy {index} name {name} dir {folder} ping {os.environ.get('DOA4_RP_PING') or 10} "
+                     f"poke {os.environ.get('DOA4_RP_POKE') or 'none'} stats {os.environ.get('DOA4_RP_STATS') or 'keep'} "
+                     "(Task 2: as log, no stand-in)")
+    else:
+        lines.append("[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered")
+    path = os.path.join(OUT, "live_calls.log")
+    if listed("FAKE_RP_NOT_OPENED"):
+        lines.append(f"[doa4][RP] live_calls.log not opened: {path}; running as the base build")
+        return lines, None
+    calls = open(path, "w", encoding="utf-8")
+    lines.append(f"[doa4][RP] live_calls.log: {path}")
+    lines.append("[doa4][RP] the DOA ONLINE block is lifted")
+    if mode == "on" and not listed("FAKE_RP_NO_SOCKET"):
+        n = int(index)
+        lines.append(f"[doa4][RP] socket: copy {n} guest 10.99.0.{n}:1000 host 127.0.0.1:{7300 + n}")
+    return lines, calls
+
+
+def take(name):
+    """np_session.cpp Take: the request's text, and the file deleted; None if it is not there."""
+    path = os.path.join(OUT, name)
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        os.remove(path)
+    except OSError:
+        return None
+    return text
+
+
+def pad_frames(text):
+    """The frame count of pad lines (np_core.cpp ParseScript, the parts the checks use), or an error 'line N: ...'."""
+    total = 0
+    for n, line in enumerate(text.splitlines(), 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        w = line.split()
+        head = w[0].upper()
+        if head in ("CONNECT", "SHOT", "QUIT"):
+            continue
+        if head == "RANDOM" and len(w) >= 4 and w[1].isdigit():
+            total += int(w[1])
+            continue
+        if not w[0].isdigit():
+            return f"line {n}: unknown command '{w[0]}'"
+        total += int(w[0])
+    return total
+
+
+def main():
+    for sig in ("SIGINT", "SIGBREAK"):  # the real game is a GUI program: console control events never reach it
+        if hasattr(signal, sig):
+            signal.signal(getattr(signal, sig), signal.SIG_IGN)
+    os.makedirs(OUT, exist_ok=True)
+    report()
+    glog("[doa4][LIFE] dot products: canonical NaN on")
+    rp, calls = switch_lines()
+    for line in rp:
+        glog(line)
+    np_log = NpLog(os.path.join(OUT, "np_log.txt"))
+    script = os.environ.get("DOA4_NP_SCRIPT", "")
+    np_log(f"script {script}: 0 frames")
+    fixes = os.environ.get("FAKE_RP_FIXES_TEXT") or os.environ.get("DOA4_NP_FIX") or "none"
+    meta = ("build=fakefakefakefake\ndata=fake\n" + ("" if listed("FAKE_RP_NO_FIXES") else f"fixes={fixes}\n")
+            + "serial=default\nsweep=4\ntweaks=\n").encode()
+    rec = open(os.path.join(OUT, "rec.d4r"), "wb")
+    rec.write(b"D4NPREC1" + struct.pack("<IIQII", 2, 52, int(os.environ.get("DOA4_NP_SEED") or 1), 0, len(meta)) + meta)
+    rec.flush()
+    np_log(f"record: seed {os.environ.get('DOA4_NP_SEED')}, {len(meta)} bytes of meta")
+    np_log("session on: record, sweep 4 blocks/frame, quit frame none")
+    digest = open(os.path.join(OUT, "digest.d4d"), "wb")
+    digest.write(b"D4NPDIG1" + struct.pack("<II", 1, len(REGIONS)))
+    for rname, addr, length in REGIONS:
+        digest.write(struct.pack("<II", addr, length) + rname.encode().ljust(24, bytes(1)))
+    hashes = open(os.path.join(OUT, "rp_fight_hash.txt"), "w", encoding="utf-8") if listed("FAKE_RP_HASH") else None
+    fps = float(os.environ.get("FAKE_RP_FPS") or 120)
+    lifetime = float(os.environ.get("FAKE_RP_LIFETIME") or 90)
+    t0 = time.time()
+    seq = 0
+    queued_until = 0
+    quit_frame = None
+    shots = []
+    frame = 0
+
+    def call(f, text):
+        nonlocal seq
+        if calls:
+            seq += 1
+            calls.write(f"{seq} f={f} {text}\n")
+            calls.flush()
+
+    while True:
+        f = frame
+        frame += 1
+        digest.write(struct.pack("<II", f, 0) + struct.pack("<2Q", 1000 + f, 2000 + f))
+        rec.write(bytes(52))
+        if f % 60 == 0:
+            digest.flush()
+            rec.flush()
+        if f == 0:
+            call(f, "NetDll_XNetStartup 0x1 @7018FD00 -> 0x0 sdk")
+            call(f, "NetDll_WSAStartup 0x1 0x2 @7018FAF0 -> 0x0 sdk")
+        if f % 30 == 0:
+            call(f, "XamUserGetSigninState 0x0 -> 0x1 sdk")
+            if hashes:
+                hashes.write(f"h 1 {f} {f * 3} 0011223344556677 8899aabbccddeeff\n")
+                hashes.flush()
+        if f % 15 == 0 and not listed("FAKE_RP_NEVER_TAKE"):
+            text = take("np_pad.on")
+            if text is not None:
+                got = pad_frames(text)
+                if isinstance(got, str):
+                    np_log("np_pad.on: " + got)
+                else:
+                    start = max(f, queued_until)
+                    queued_until = start + got
+                    np_log(f"np_pad.on: {got} frames from frame {start}")
+            if take("np_shot.on") is not None:
+                shots.append(f)
+            text = take("np_ctl.on")
+            if text is not None and text.startswith("quit") and not listed("FAKE_RP_IGNORE_QUIT"):
+                quit_frame = f
+        for s in shots:
+            if listed("FAKE_RP_SHOT_FAIL"):
+                np_log(f"shot {s}: no guest output yet")
+            else:
+                os.makedirs(os.path.join(OUT, "shots"), exist_ok=True)
+                with open(os.path.join(OUT, "shots", f"f{s:06d}.png"), "wb") as png:
+                    png.write(b"\x89PNG stand-in")
+                np_log(f"shot {s} saved")
+        shots = []
+        if f == TITLE_FRAME and not listed("FAKE_RP_NO_TITLE"):
+            glog(f"[doa4][INTRO] first title logo draw at swap {f} frame {f + 1} (lr 823BFCF4, main thread 0x6)")
+            glog(f"[doa4][UPDATE] title: PRESS START on screen at swap {f} (last drawn at swap {f})")
+        if f % 60 == 0 and f:
+            glog(f"[doa4][Prof] swaps/s=720 dt_ms=1000 fibers=7 stalled>100ms=0 >500ms=0 worst_age=0ms frame={f}")
+        if listed("FAKE_RP_WARN") and f == CRASH_FRAME:
+            np_log(fake_game.KEEPALIVE_WARN)
+        if listed("FAKE_RP_CRASH") and f == CRASH_FRAME:
+            np_log("stand-in game: crashing")
+            sys.exit(3)
+        if quit_frame is not None and f >= quit_frame:
+            np_log(f"quit at frame {f}: quit frame")
+            np_log("determinism layer off: lockstep audio never held")
+            digest.close()
+            rec.close()
+            glog(f"[doa4][NP] quit at frame {f}: quit frame")
+            time.sleep(AFTER_QUIT_S)  # the real copy calls on for about 5 s (300 frames) before the process ends
+            sys.exit(5 if listed("FAKE_RP_BADEXIT") else 0)
+        if time.time() - t0 > lifetime:
+            np_log("stand-in game: lifetime over")
+            sys.exit(9)
+        time.sleep(max(0.0, t0 + frame / fps - time.time()))
+
+
+if __name__ == "__main__":
+    main()
