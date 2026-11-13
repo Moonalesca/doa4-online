@@ -9,7 +9,8 @@ sessions, steps them through a scenario file by what each copy reports, ends eve
 Run folders <DIR>/NAME_1 and <DIR>/NAME_2 (only NAME_1 with --solo), each with ud (a copy of the save), out (the session's
 folder, DOA4_NP_DIR), game.log, command.txt, start.txt, pid.txt, stdout.txt (and answers.txt with --answers); the meeting
 folder <DIR>/NAME_meet (created
-empty, DOA4_RP_DIR of both copies); the verdict <DIR>/NAME_pair.txt, whose first line is the verdict. Exit 0 only for the
+empty, DOA4_RP_DIR of both copies); the verdict <DIR>/NAME_pair.txt, whose first line is the verdict (written as
+NAME_pair.txt.tmp and renamed when whole; it names the build, snapshot.txt beside the exe, and each copy's mode line). Exit 0 only for the
 verdict "ok"; 1 for a run that is not ok ("failed: ..." or "not judged: ..."); 2 for a refusal ("refused: ..."). A refusal
 found before anything is created prints the verdict and writes nothing, so the same command can run once the cause is gone.
 
@@ -70,6 +71,9 @@ MUTE_PREFIX = "[doa4][RP] audio_mute="
 MUTE_LINE = "[doa4][RP] audio_mute=true"
 LIFTED_LINE = "[doa4][RP] the DOA ONLINE block is lifted"
 SWITCH_PROBLEMS = ("[doa4][RP] switch refused: ", "[doa4][RP] live_calls.log not opened: ")
+# The mode line, printed once live_calls.log is open: "[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered" or
+# "[doa4][RP] DOA4_RP=on: copy <i> name <NAME> dir <dir> ping <ms> poke <frame|none> stats <keep|empty> answers <file|none>".
+MODE_PREFIX = "[doa4][RP] DOA4_RP="
 SOCKET_PREFIX = "[doa4][RP] socket: "
 SOCKET_LINE = "[doa4][RP] socket: copy {n} guest 10.99.0.{n}:1000 host 127.0.0.1:{port}"
 # Task 5's lines for the options of R32: --diag (DOA4_RP_DIAG=1) and --answers (DOA4_RP_ANSWERS=<run>/answers.txt).
@@ -271,13 +275,76 @@ def spelling_problem(value):
 
 def save_roots():
     """The folders whose userdata is the user's save (R12): DOA4_ROOT, and the folder that holds this repository's worktree
-    (derived from the driver's own location), whatever DOA4_ROOT says."""
+    (derived from the driver's own location), whatever DOA4_ROOT says. Both are inputs (the environment; where the driver's
+    file sits): roots_problem checks them before anything resolves or opens one (N)."""
     return [np_run.DOA4_ROOT, REPO_PARENT]
+
+
+def _inside(key, folder):
+    """True when the compared text `key` is the folder `folder` or lies inside it (both from _key)."""
+    return key == folder or key.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+# The key of a refused protected root in path_refusals, and what each root of save_roots() is called in a refusal (N).
+ROOTS = "roots"
+ROOT_LABELS = ("DOA4_ROOT", "the folder that holds the driver's worktree")
+
+
+def roots_problem(roots):
+    """Why the protected roots themselves refuse the run, else None (N of fix round 4). A root is an input like a path
+    option, so before anything resolves or opens a root, each is checked like a path value against every other root's
+    userdata: by text, at every step of its own resolution (made absolute, then symbolic links and junctions followed one at
+    a time, each step's text passing spelling_problem), against every form the other root has shown so far. A root that is
+    another root's userdata, or lies inside it, is refused before any component of it is looked at. A root that contains
+    the other root, or is contained by it outside its userdata, is normal.
+    The order keeps the walk out of a save it does not know yet. The first folder of a save that a walk can reach is always
+    a path component named userdata, so a root whose current form has no such component is followed first; one that has it
+    is followed only once every other root is resolved to its end (then every form of the others is known and was compared
+    with it); two roots that both have such a component cannot be told from a save without opening one: refused."""
+    forms, labels = [], []
+    for i, r in enumerate(roots):
+        p = os.path.abspath(r)
+        if _key(p) not in [_key(f[0]) for f in forms]:
+            forms.append([p])
+            labels.append(ROOT_LABELS[i] if i < len(ROOT_LABELS) else f"protected root {i + 1}")
+    done = [False] * len(forms)
+
+    def named_userdata(p):
+        return "userdata" in [os.path.normcase(part) for part in re.split(r"[\\/]+", p)]
+    for _ in range(41 * len(forms)):
+        for i, mine in enumerate(forms):
+            for step, p in enumerate(mine):
+                shown = f"{labels[i]} {mine[0]}" + (f", which through a link is {p}," if step else "")
+                why = spelling_problem(p)
+                if why:
+                    return f"{shown} {why}"
+                for j, theirs in enumerate(forms):
+                    for q in (theirs if j != i else ()):
+                        user = os.path.join(q, "userdata")
+                        if _inside(_key(p), _key(user)):
+                            return (f"{shown} is the user's save folder {user} of {labels[j]} {theirs[0]}, or a folder inside it "
+                                    "(a protected root is never inside another root's save; refused before any root is resolved "
+                                    "or opened, so nothing in that folder was looked at)")
+        if all(done):
+            return None
+        waiting = [i for i in range(len(forms)) if not done[i]]
+        ready = [i for i in waiting if not named_userdata(forms[i][-1]) or all(done[j] for j in range(len(forms)) if j != i)]
+        if not ready:
+            return (" and ".join(f"{labels[i]} {forms[i][-1]}" for i in waiting) + " each have a folder named userdata on their "
+                    "path: which of them is a save cannot be told without opening one (refused before either is opened)")
+        q = _one_link(forms[ready[0]][-1])
+        if q is None:
+            done[ready[0]] = True
+        else:
+            forms[ready[0]].append(q)
+    return "the protected roots have more than 40 links to follow"
 
 
 def root_forms(roots):
     """Each root in two forms: as spelled (made absolute) and resolved (os.path.realpath: links, junctions and short names
-    followed). Only a root and its ancestors are opened for that, never its userdata."""
+    followed). The roots have passed roots_problem before this is called (path_refusals), so what realpath opens here, a
+    root, its ancestors and the targets of its links, was each compared with the other root's userdata first and is not
+    inside it."""
     out = []
     for r in roots:
         out.append(os.path.abspath(r))
@@ -328,9 +395,16 @@ def path_refusals(a):
     must pass spelling_problem, and the value must not be, or be inside, the user's save (user_save_problem); a save source
     (SOURCE_OPTIONS) must not contain it either (H). The default save source, when a copy that runs uses it, is checked like a
     given one under the key DEFAULT_SOURCE (J). Nothing is read, created or started before this; nothing in the user's folder
-    is opened by it."""
+    is opened by it.
+    Fix round 4: the protected roots are checked first (roots_problem, N): when one is refused the result is {ROOTS: why}
+    alone and nothing else is compared or looked at. A save source must not be, hold, or lie in this run's own folders under
+    --runs (own_run_problem, P). Every path the driver builds itself goes through the options' check under its own key
+    (derived_paths, O), and the caller's variables that the copies get must not name a save (env_problem, key ENV, O)."""
     given = getattr(a, "given", {})
     roots = save_roots()
+    why = roots_problem(roots)
+    if why:  # (N) a refused root: nothing is compared with it, resolved or looked at
+        return {ROOTS: why}
     out = {}
     for opt in PATH_OPTIONS:
         value = getattr(a, opt, None)
@@ -344,6 +418,26 @@ def path_refusals(a):
         why = spelling_problem(src) or user_save_problem(src, roots, source=True)
         if why:
             out[DEFAULT_SOURCE] = why
+    # P: a save source against this run's own --runs (both passed the checks above, so their links may be followed)
+    runs = getattr(a, "runs", None)
+    if runs is not None and "runs" not in out:
+        for opt in SOURCE_OPTIONS + (DEFAULT_SOURCE,):
+            value = src if opt == DEFAULT_SOURCE else getattr(a, opt, None)
+            if value is None or opt in out:
+                continue
+            why = own_run_problem(value, runs, getattr(a, "name", ""))
+            if why:
+                out[opt] = why
+    # O: the paths the driver builds itself, and the caller's variables it hands on
+    for key, opt, what, path in derived_paths(a):
+        if opt in out:  # (built from a refused option: nothing under it is looked at)
+            continue
+        why = spelling_problem(path) or user_save_problem(path, roots)
+        if why:
+            out[key] = f"{what}, {path}: {why}"
+    why = env_problem(os.environ, roots)
+    if why:
+        out[ENV] = why
     return out
 
 
@@ -362,6 +456,95 @@ def default_source(a):
     if all(getattr(a, f"userdata_{n}", None) is not None for n in copies):
         return None
     return os.path.join(np_run.DOA4_ROOT, "np_phase0", "ud_pristine")
+
+
+def resolution_steps(path):
+    """Every form of `path` the guard's walk goes through: made absolute, then each symbolic link or junction followed (at
+    most 40). Only for a path that passed user_save_problem: each of these forms was compared with the saves there before
+    any of its components was looked at."""
+    steps = [os.path.abspath(path)]
+    for _ in range(40):
+        q = _one_link(steps[-1])
+        if q is None:
+            break
+        steps.append(q)
+    return steps
+
+
+# The names this run makes (or refuses to find) under --runs: NAME + each suffix. The first three are folders (P).
+RUN_FOLDERS = ("_1", "_2", "_meet")
+RUN_FILES = ("_pair.txt", "_pair.txt.tmp")
+
+
+def own_run_problem(src, runs, name):
+    """Why the save source `src` cannot be used with this run's --runs folder, else None (P of fix round 4, M-a). By text
+    like H, every step of the source's resolution against every step of --runs': refused when the source is the runs folder
+    or holds it (the copy of the save would be made inside its own source, and never end), and when it is, or lies inside,
+    one of this run's own folders NAME_1, NAME_2 and NAME_meet. A folder elsewhere under --runs (an earlier run's ud) stays
+    a legal source. Both paths passed the save checks before this is called."""
+    run_steps = resolution_steps(runs)
+    names = [name + suffix for suffix in RUN_FOLDERS] if RUN_NAME_RE.fullmatch(name or "") else []
+    for step, p in enumerate(resolution_steps(src)):
+        k = _key(p)
+        it = "it" if step == 0 else f"through a link it is {p}, which"
+        for r in run_steps:
+            if _inside(_key(r), k):
+                return (f"{it} is, or contains, the runs folder {r} (the copy of the save would be made inside its own source; "
+                        "refused before anything is copied, listed or created)")
+            for folder in (os.path.join(r, n) for n in names):
+                if _inside(k, _key(folder)):
+                    return (f"{it} is {folder}, a folder of this run, or lies inside it (a save source is never one of the folders "
+                            "the run itself makes; refused before anything is copied, listed or created)")
+    return None
+
+
+def derived_paths(a):
+    """[(key, the option it is built from or None, what it is, path)]: every path the driver builds itself and then opens,
+    lists, creates or hands to a copy (O of fix round 4, the census of inputs). By text none can be a save or lie in one when
+    the roots and the options passed; each could still lead into one through a link, so path_refusals puts each through the
+    options' check (user_save_problem follows its links one at a time) before anything is looked at:
+      the game data folder <DOA4_ROOT>/xex/DOA4, which every copy gets as --game_data_root;
+      snapshot.txt beside --exe, whose first line is the verdict's build line;
+      this run's NAME_1, NAME_2, NAME_meet, NAME_pair.txt and NAME_pair.txt.tmp under --runs.
+    Everything else the driver touches lies inside a run folder it made itself in this run (os.makedirs fails on one that
+    exists), or is a path option, the default save source or a root, which have their own checks."""
+    out = [("game_data", None, "the game data folder <DOA4_ROOT>/xex/DOA4 (every copy's --game_data_root)", np_run.GAME_DIR)]
+    exe = getattr(a, "exe", None)
+    if exe is not None:
+        out.append(("snapshot", "exe", "snapshot.txt beside --exe (the verdict's build line)", snapshot_path(exe)))
+    runs, name = getattr(a, "runs", None), getattr(a, "name", None)
+    if runs is not None and RUN_NAME_RE.fullmatch(name or ""):
+        for suffix in RUN_FOLDERS + RUN_FILES:
+            out.append((f"runs{suffix}", "runs", f"this run's {name}{suffix} under --runs", os.path.join(runs, name + suffix)))
+    return out
+
+
+ENV = "environment"  # the key of a refused variable of the caller in path_refusals (O)
+
+
+def env_problem(environ, roots):
+    """Why the caller's variables cannot be handed to a copy, else None (O of fix round 4). A copy gets every variable of the
+    caller but the REMOVED_ENV ones (DOA4_, REX_, SPDLOG_; the SDK reads every setting, the path settings such as
+    user_data_root, cache_path and log_file among them, from REX_<NAME>, so none of those arrives), and a program started
+    with them may open what they name (PATH, TEMP, a library's own variables). Each such value is read as text only: split
+    at ';', outer spaces and quotes dropped, a leading \\\\?\\ dropped; a piece that is an absolute path with a drive letter
+    is compared like a path option with both forms of every root's userdata, and refuses the run when it is that folder or
+    lies inside it. Nothing is resolved or opened for this (a relative value, a link and a UNC spelling are not seen)."""
+    users = [(_key(os.path.join(r, "userdata")), os.path.join(r, "userdata")) for r in root_forms(roots)]
+    for name in sorted(environ):
+        if name.upper().startswith(REMOVED_ENV):
+            continue
+        for piece in environ[name].split(os.pathsep):
+            piece = piece.strip().strip('"').strip()
+            if piece.startswith(LONG_PREFIX):
+                piece = piece[len(LONG_PREFIX):]
+            if not re.match(r"[A-Za-z]:[\\/]", piece):
+                continue
+            for user, shown in users:
+                if _inside(_key(piece), user):
+                    return (f"the caller's variable {name} names the user's save folder {shown} or a folder inside it (every "
+                            "variable but the DOA4_, REX_ and SPDLOG_ ones is handed to each copy; unset it for this run)")
+    return None
 
 
 class SourceChanged(Exception):
@@ -492,11 +675,15 @@ def option_problems(a, scenario_errors):
     # R12, rule E: every path option, as given (before main made it absolute) and resolved; a refused path is not looked at
     given = getattr(a, "given", {})
     refused = path_refusals(a)
+    if ROOTS in refused:  # (N) while a protected root is refused, no path is compared with it or looked at
+        return p + [refused[ROOTS]]
     for opt, why in refused.items():
         if opt == DEFAULT_SOURCE:
             p.append(f"the default save source {default_source(a)} (no --userdata given): {why}")
-        else:
+        elif opt in PATH_OPTIONS:
             p.append(f"--{opt.replace('_', '-')} {given.get(opt) or getattr(a, opt)}: {why}")
+        else:  # (O) a path the driver builds itself, or a variable of the caller: the text names it
+            p.append(why)
     if "exe" not in refused and not os.path.isfile(a.exe):
         p.append(f"--exe {a.exe} is not a file")
     if getattr(a, "diag", False) and not a.rp:
@@ -557,15 +744,16 @@ def option_problems(a, scenario_errors):
     p += scenario_errors
     if "runs" in refused:  # nothing inside a refused --runs is looked at
         return p
+    # (O) nor is one of this run's own names under --runs that the guard refused (a link into a save: derived_paths)
     for n in copies:
         run = os.path.join(a.runs, f"{a.name}_{n}")
-        if os.path.exists(run):
+        if f"runs_{n}" not in refused and os.path.exists(run):
             p.append(f"the run folder {run} exists")
     verdict = os.path.join(a.runs, f"{a.name}_pair.txt")
-    if os.path.exists(verdict):
+    if "runs_pair.txt" not in refused and os.path.exists(verdict):
         p.append(f"the verdict file {verdict} exists")
     meet = os.path.join(a.runs, f"{a.name}_meet")
-    if os.path.exists(meet) and (not os.path.isdir(meet) or os.listdir(meet)):
+    if "runs_meet" not in refused and os.path.exists(meet) and (not os.path.isdir(meet) or os.listdir(meet)):
         p.append(f"the meeting folder {meet} is not empty")
     return p
 
@@ -854,8 +1042,32 @@ def hand_over(out_dir, name, text, timeout, tick):
 
 
 def write_verdict(path, text):
-    with open(path, "w", encoding="utf-8") as f:
+    """Writes the verdict file whole or not at all (S of fix round 4): the text goes into the sibling <path>.tmp, which is
+    renamed onto `path` only once it is complete and closed. A driver that is ended in the middle leaves <path>.tmp (cut
+    short, or whole) and no `path`; a <path>.tmp left by an earlier driver is written over."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         f.write(text)
+    os.replace(tmp, path)
+
+
+def snapshot_path(exe):
+    return os.path.join(os.path.dirname(os.path.abspath(exe)), "snapshot.txt")
+
+
+def build_line(exe):
+    """The verdict file's build line (S of fix round 4): 'build: ' and the first line of snapshot.txt beside the exe (real
+    runs: np_runs/rp/bin/snapshot.txt, 'tag rp5b'), at most 200 bytes of it, made printable; 'build: no snapshot.txt' when
+    there is none. Never a failure: a file that cannot be read is said so in the line."""
+    try:
+        with open(snapshot_path(exe), "rb") as f:
+            first = f.read(200).split(b"\n", 1)[0]
+    except FileNotFoundError:
+        return "build: no snapshot.txt"
+    except OSError as e:
+        return f"build: snapshot.txt not read ({e})"
+    text = "".join(ch if ch.isprintable() else "?" for ch in first.decode("utf-8-sig", "replace").rstrip("\r")).strip()
+    return f"build: {text}" if text else "build: snapshot.txt's first line is empty"
 
 
 def say(text):
@@ -1178,30 +1390,45 @@ class Run:
         here with a copy still running has recorded its own problem already (a step failure, "still running after the last
         step", a refusal, an interrupt, a driver error), which is why the probe's mutant that drops judge_copy's "ended by
         the driver" problem survives (M10). Each copy's ending is tried on its own (K): one that raises is a problem line
-        naming the copy, and the ending goes on with the other copy and the job's members."""
+        naming the copy, and the ending goes on with the other copy and the job's members.
+        R (fix round 4): that holds for every step. No exception raised by one step skips another: each copy's poll and
+        kill, the job query, the look for an interrupted launch, each member's ending, the job query after it, each copy's
+        wait, its exit code and the closing of its stdout.txt are each tried on their own, and one that raises (whatever
+        it raises) becomes a problem line "ending the copies: ..."."""
+        def failed(what, e):
+            self.problem("failed", f"ending the copies: {what} ({''.join(traceback.format_exception_only(e)).strip()})")
         for c in self.copies:
-            if c.popen is not None and c.popen.poll() is None:
-                c.ended_by_driver = True
-                try:
+            try:
+                if c.popen is not None and c.popen.poll() is None:
+                    c.ended_by_driver = True
                     end_copy(c.popen)
-                except Exception as e:
-                    self.problem("failed", f"ending the copies: copy {c.n} could not be ended through its handle ({e}); it is "
-                                           "ended as a member of the driver's job, or when the driver exits")
+            except Exception as e:
+                self.problem("failed", f"ending the copies: copy {c.n} could not be ended through its handle ({e}); it is "
+                                       "ended as a member of the driver's job, or when the driver exits")
         try:
             members = self.job.members() if self.job is not None else []
-        except OSError as e:
+        except Exception as e:
             members = None
             self.problem("failed", f"ending the copies: the driver's job could not be queried ({e}); the processes of the "
                                    "copies it holds no handle of end when the driver exits")
-        self.label_unrecorded(members)
+        try:
+            self.label_unrecorded(members)
+        except Exception as e:
+            failed("an interrupted launch could not be looked for", e)
         stop = time.monotonic() + END_WAIT_S
+        refusing = set()  # the members whose ending raised: one problem line each, however often it is tried again
         while self.job is not None and members and time.monotonic() < stop:
             for pid in members:
-                self.job.end_member(pid)
+                try:
+                    self.job.end_member(pid)
+                except Exception as e:
+                    if pid not in refusing:
+                        refusing.add(pid)
+                        failed(f"the job member pid {pid} could not be ended", e)
             time.sleep(0.1)
             try:
                 members = self.job.members()
-            except OSError as e:
+            except Exception as e:
                 self.problem("failed", f"ending the copies: the driver's job could not be queried ({e}) while its members "
                                        "were ended")
                 break
@@ -1211,10 +1438,18 @@ class Run:
                     c.popen.wait(timeout=max(0.1, stop - time.monotonic()))
                 except subprocess.TimeoutExpired:
                     pass
+                except Exception as e:
+                    failed(f"copy {c.n} could not be waited for", e)
                 if c.exit is None:
-                    c.exit = c.popen.poll()
+                    try:
+                        c.exit = c.popen.poll()
+                    except Exception as e:
+                        failed(f"copy {c.n}'s exit code could not be read", e)
             if c.stdout is not None:
-                c.stdout.close()
+                try:
+                    c.stdout.close()
+                except Exception as e:
+                    failed(f"copy {c.n}'s stdout.txt could not be closed", e)
 
     def label_unrecorded(self, members):
         """M9, D: for a copy whose launch began but whose handle was never recorded (an interrupted launch), the driver's own
@@ -1311,6 +1546,14 @@ class Run:
             lines.append(f"copy {c.n} switch: " + (LIFTED_LINE if lifted else refusal or "not shown (no switch line in game.log)"))
             if not lifted:
                 self.problem("not judged", f"switch not applied for copy {c.n}")
+            # (S) the copy's own mode line: there, and of the mode the driver asked for (no line of another mode beside it)
+            modes = [l for l in rp if l.startswith(MODE_PREFIX)]
+            want = f"{MODE_PREFIX}{a.rp}: "
+            other = next((l for l in modes if not l.startswith(want)), None)
+            shown = None if other else next(iter(modes), None)
+            lines.append(f"copy {c.n} mode: " + (shown or f"not shown (wanted '{want}...'" + (f", found '{other}')" if other else ")")))
+            if not shown:
+                self.problem("not judged", f"mode not shown for copy {c.n}")
         if a.rp == "on":
             want = SOCKET_LINE.format(n=c.index, port=PORT_BASE + c.index)
             other = next((l for l in rp if l.startswith(SOCKET_PREFIX)), None)
@@ -1359,8 +1602,13 @@ class Run:
             except (Exception, KeyboardInterrupt) as e:
                 copy_lines.append(f"copy {c.n}: not judged (driver error; see the problems)")
                 self.phase_error(f"judging copy {c.n}", e)
+        try:
+            build = build_line(self.a.exe)
+        except Exception as e:  # (the build line is never a failure: it says what happened)
+            build = f"build: snapshot.txt not read ({''.join(traceback.format_exception_only(e)).strip()})"
         verdict, code = decide(self.problems)
-        body = [verdict] + [f"problem: {kind}: {text}" for kind, text in self.problems] + copy_lines + self.step_lines + listing
+        body = ([verdict] + [f"problem: {kind}: {text}" for kind, text in self.problems] + [build] + copy_lines + self.step_lines
+                + listing)
         if self.error_text:
             body += ["driver error:"] + self.error_text.rstrip().splitlines()
         body.append(f"driver ran {time.monotonic() - self.t0:.1f} s")

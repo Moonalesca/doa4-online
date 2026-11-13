@@ -4953,12 +4953,191 @@ def test_rp_pair_spellings(root):
           f"rp_pair spelling_problem: plain spellings pass {got_good} and every refused class is refused {got_bad}")
 
 
+def rp_junction(target, link):
+    """Makes the junction `link` to the folder `target`; False (and a note) when Windows refuses. A test removes each one it
+    made with os.rmdir on the junction itself, never with a recursive delete of a tree that holds one."""
+    import _winapi
+    try:
+        _winapi.CreateJunction(target, link)
+        return True
+    except Exception as e:
+        print("rp_pair: no junction:", e)
+        return False
+
+
+def rp_drop_junctions(links):
+    for link in links:
+        if os.path.isjunction(link):
+            os.rmdir(link)  # the junction only (rmdir never follows it)
+
+
+def rp_driver_copy(root, *tree):
+    """A copy of the driver (rp_pair.py and np_run.py) in <root>/<tree...>/wtx/tools; returns the copy's rp_pair.py. Its
+    second protected root (the folder that holds "its worktree") is <root>/<tree...>, so <root>/<tree...>/userdata is a save
+    under the test's temp folder that the real driver's location never names."""
+    tools_copy = os.path.join(root, *tree, "wtx", "tools")
+    os.makedirs(tools_copy)
+    for f in ("rp_pair.py", "np_run.py"):
+        shutil.copy(os.path.join(TOOLS, f), tools_copy)
+    return os.path.join(tools_copy, "rp_pair.py")
+
+
+def rp_load_copy(driver, doa4_root):
+    """The copy `driver` of rp_pair.py loaded in this process as a module of its own, with the np_run beside it (not the np_run
+    this process has loaded already) and DOA4_ROOT=`doa4_root` while it loads (np_run reads the variable once); None when it
+    cannot be loaded. `doa4_root` is a folder under the test's temp folder; this process's own DOA4_ROOT, its module table
+    and its import path are put back before the function returns."""
+    saved_np, saved_path, saved_root = sys.modules.pop("np_run", None), list(sys.path), os.environ.get("DOA4_ROOT")
+    os.environ["DOA4_ROOT"] = doa4_root
+    try:
+        spec = importlib.util.spec_from_file_location("rp_pair_copy", driver)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception as e:
+        print("the copy of rp_pair.py did not load:", e)
+        return None
+    finally:
+        sys.modules.pop("np_run", None)
+        if saved_np is not None:
+            sys.modules["np_run"] = saved_np
+        sys.path[:] = saved_path
+        if saved_root is None:
+            os.environ.pop("DOA4_ROOT", None)
+        else:
+            os.environ["DOA4_ROOT"] = saved_root
+
+
+class RpSpy:
+    """The driver's file system calls, recorded (rule E of fix round 2; Q of fix round 4). While a call of the driver runs in
+    this process, its os module and its open() are recorders, Run is replaced so nothing can start, and (roots given) the
+    protected roots are the test's own. Every touched path is resolved AFTER the call (os.path.realpath; for a call that
+    does not follow a link - lstat, readlink, rmdir, ... - only its parent folder is resolved), so a listing through a
+    junction into the save counts as a touch inside the save although its text names another folder, and the lstat of a
+    junction that sits outside the save does not. saves: the test's save folders; spellings: further texts that reach one
+    and that realpath may not resolve (an 8.3 name, a stream name), matched as text."""
+    OS_NAMES = {"lstat", "stat", "listdir", "scandir", "readlink", "makedirs", "mkdir", "rename", "replace", "remove", "rmdir", "access"}
+    PATH_NAMES = {"isfile", "isdir", "exists", "lexists", "realpath", "islink", "isjunction", "getsize", "samefile"}
+    NOFOLLOW = {"lstat", "readlink", "islink", "isjunction", "lexists", "rename", "replace", "remove", "rmdir"}
+
+    def __init__(self, mod, saves, spellings=()):
+        self.mod = mod
+        self.real = [os.path.normcase(os.path.realpath(s)) for s in saves]
+        self.texts = [os.path.normcase(s).replace("/", os.sep) for s in list(saves) + list(spellings) if s]
+        self.touched, self.opened, self.started, self.hits = [], [], [], []
+
+    def in_save(self, path, name="stat"):
+        q = os.path.normcase(str(path)).replace("/", os.sep)
+        for s in self.texts:  # as text: a spelling of the save, then its end, a separator, or what an odd spelling adds (: . space)
+            for mine, save in ((q, s), (q.lstrip("\\/?."), s.lstrip("\\/?."))):
+                if mine.startswith(save) and mine[len(save):len(save) + 1] in ("", os.sep, ":", ".", " "):
+                    return True  # (NOT a sibling whose name only starts the same: userdata2)
+        p = os.path.abspath(str(path))
+        try:
+            real = (os.path.join(os.path.realpath(os.path.dirname(p)), os.path.basename(p)) if name in self.NOFOLLOW
+                    else os.path.realpath(p))
+        except (OSError, ValueError):
+            return False
+        real = os.path.normcase(real)
+        return any(real == s or real.startswith(s + os.sep) for s in self.real)
+
+    def _note(self, name, path, into):
+        into.append(str(path))
+        if self.in_save(path, name):
+            self.hits.append(f"{name} {path}")
+
+    def _recorder(self, real, names):
+        spy = self
+
+        class Recorder:
+            def __getattr__(self, name):
+                attr = getattr(real, name)
+                if name not in names:
+                    return attr
+
+                def wrapped(*a, **k):
+                    try:
+                        return attr(*a, **k)
+                    finally:
+                        spy._note(name, a[0] if a else "", spy.touched)  # after the call: what the path resolves to now
+                return wrapped
+        return Recorder()
+
+    def _open(self, path, *a, **k):
+        try:
+            return open(path, *a, **k)
+        finally:
+            self._note("open", path, self.opened)
+
+    def call(self, fn, roots=None):
+        """fn() with the recorders in place; `roots`: what the driver's save_roots() gives meanwhile (None: its own). Returns
+        fn's result, or 'raised <the exception>' (argparse exits; a mutant may raise anything)."""
+        mod, spy = self.mod, self
+        del self.touched[:], self.opened[:], self.started[:], self.hits[:]
+
+        class NoRun:
+            def __init__(self, a, steps):
+                spy.started.append(a.name)
+
+            def execute(self):
+                return 0
+
+        class NoJob:
+            def __init__(self, *a, **k):
+                raise RuntimeError("the checks start no job")
+        rec = self._recorder(os, self.OS_NAMES)
+        rec.path = self._recorder(os.path, self.PATH_NAMES)
+        new = {"os": rec, "Run": NoRun, "OwnJob": NoJob}
+        if roots is not None:
+            new["save_roots"] = lambda: list(roots)
+        saved = {k: getattr(mod, k, None) for k in new}
+        for k, v in new.items():
+            setattr(mod, k, v)
+        mod.open = self._open
+        try:
+            return fn()
+        except BaseException as e:
+            return f"raised {e!r}"
+        finally:
+            for k, v in saved.items():
+                setattr(mod, k, v)
+            if "open" in vars(mod):
+                del mod.open
+
+    def main(self, root, scen, args, roots=None, userdata=True, default_root=None, game_dir=None, runs=None, exe=None):
+        """(exit code or 'raised ...', output) of the driver's main() for the run `gr` (--solo) under the recorders.
+        default_root / game_dir: np_run.DOA4_ROOT / np_run.GAME_DIR while main runs (the default save source is
+        <DOA4_ROOT>/np_phase0/ud_pristine; GAME_DIR is every copy's --game_data_root, by default a folder that does not exist
+        under the test's folder); runs: the --runs value (default
+        <root>/gruns); userdata=False: no --userdata (the arguments may name one)."""
+        import signal as sig
+        mod = self.mod
+        old_break = sig.getsignal(sig.SIGBREAK) if hasattr(sig, "SIGBREAK") else None
+        old_root, old_game = mod.np_run.DOA4_ROOT, mod.np_run.GAME_DIR
+        if default_root is not None:
+            mod.np_run.DOA4_ROOT = default_root
+        mod.np_run.GAME_DIR = game_dir or os.path.join(root, "nogame", "xex", "DOA4")  # (never the real game data folder)
+        buf = io.StringIO()
+
+        def run_main():
+            with contextlib.redirect_stdout(buf):
+                return mod.main(["gr", "--exe", exe or RP_FAKE, "--runs", runs or os.path.join(root, "gruns"), "--scenario", scen,
+                                 *(("--userdata", os.path.join(root, "pristine")) if userdata else ()),
+                                 "--cache", os.path.join(root, "gcache"), "--solo", *args])
+        try:
+            code = self.call(run_main, roots=roots)
+        finally:
+            mod.np_run.DOA4_ROOT, mod.np_run.GAME_DIR = old_root, old_game
+            if old_break is not None:
+                sig.signal(sig.SIGBREAK, old_break)
+        return code, buf.getvalue()
+
+
 def test_rp_pair_guard_reads(root):
     # E (fix round 2): the guard finds a value in the save without opening, listing or stat-ing anything in it, and the
     # scenario and the answers file are opened only after every path check passed. In this process: main() with the os
-    # module and open() of the driver replaced by recorders, Run replaced so nothing can start, and the protected roots set to
-    # this test's own (the real save is never named).
-    import types
+    # module and open() of the driver replaced by recorders (RpSpy), Run replaced so nothing can start, and the protected
+    # roots set to this test's own (the real save is never named).
     mod = rp_mod()
     droot, user, planted, files, jroot, short, classes = rp_save_fixture(root)
     scen = os.path.join(root, "outside_scen.txt")
@@ -4967,77 +5146,15 @@ def test_rp_pair_guard_reads(root):
     answers = os.path.join(root, "outside_answers.txt")
     with open(answers, "w") as f:
         f.write("result\n")
-    touched, opened, started = [], [], []
-    os_names = {"lstat", "stat", "listdir", "scandir", "readlink", "makedirs", "mkdir", "rename", "replace", "remove", "rmdir", "access"}
-    path_names = {"isfile", "isdir", "exists", "lexists", "realpath", "islink", "isjunction", "getsize", "samefile"}
-
-    class Spy:
-        def __init__(self, real, names):
-            self._real, self._names = real, names
-
-        def __getattr__(self, name):
-            attr = getattr(self._real, name)
-            if name not in self._names:
-                return attr
-
-            def wrapped(*a, **k):
-                touched.append(str(a[0]) if a else "")
-                return attr(*a, **k)
-            return wrapped
-
-    def spy_open(path, *a, **k):
-        opened.append(str(path))
-        return open(path, *a, **k)
-
-    class NoRun:
-        def __init__(self, a, steps):
-            started.append(a.name)
-
-        def execute(self):
-            return 0
-
-    class NoJob:
-        def __init__(self, *a, **k):
-            raise RuntimeError("the checks start no job")
-    spellings = [os.path.normcase(s).replace("/", os.sep) for s in (user, short, os.path.join(jroot, "userdata")) if s]
-
-    def in_save(p):
-        q = os.path.normcase(p).replace("/", os.sep)
-        return any(q.startswith(s) for s in spellings) or q.lstrip("\\/?.").startswith(tuple(s.lstrip("\\/?.") for s in spellings))
-
-    def main_with(args, doa4_root=droot, userdata=True, default_root=None):
-        # default_root: np_run.DOA4_ROOT while main runs (the default save source is <it>/np_phase0/ud_pristine)
-        del touched[:], opened[:], started[:]
-        import signal as sig
-        old_break = sig.getsignal(sig.SIGBREAK) if hasattr(sig, "SIGBREAK") else None
-        saved = {k: getattr(mod, k, None) for k in ("os", "Run", "OwnJob", "save_roots")}
-        old_root = mod.np_run.DOA4_ROOT
-        spy = Spy(os, os_names)
-        spy.path = Spy(os.path, path_names)
-        mod.os, mod.open, mod.Run, mod.OwnJob = spy, spy_open, NoRun, NoJob
-        mod.save_roots = lambda: [doa4_root]
-        if default_root is not None:
-            mod.np_run.DOA4_ROOT = default_root
-        buf = io.StringIO()
-        try:
-            with contextlib.redirect_stdout(buf):
-                code = mod.main(["gr", "--exe", RP_FAKE, "--runs", os.path.join(root, "gruns"), "--scenario", scen,
-                                 *(("--userdata", os.path.join(root, "pristine")) if userdata else ()),
-                                 "--cache", os.path.join(root, "gcache"), "--solo", *args])
-        except BaseException as e:  # (argparse exits; a mutant may raise anything)
-            code = f"raised {e!r}"
-        finally:
-            mod.np_run.DOA4_ROOT = old_root
-            for k, v in saved.items():
-                setattr(mod, k, v)
-            if hasattr(mod, "open"):
-                del mod.open
-            if old_break is not None:
-                sig.signal(sig.SIGBREAK, old_break)
-        return code, buf.getvalue()
     if mod is None:
         check(False, "rp_pair guard reads: the driver loads")
         return
+    spy = RpSpy(mod, [user], [short, os.path.join(jroot, "userdata")])
+    touched, opened, started = spy.touched, spy.opened, spy.started
+
+    def main_with(args, doa4_root=droot, userdata=True, default_root=None):
+        # default_root: np_run.DOA4_ROOT while main runs (the default save source is <it>/np_phase0/ud_pristine)
+        return spy.main(root, scen, args, roots=[doa4_root], userdata=userdata, default_root=default_root)
     # control: every path outside the save, spelled plainly: the scenario and the answers file are opened, the run would
     # start, and the recorder sees the driver's file system calls (a recorder that sees nothing would pass every case below)
     code, out = main_with(["--rp", "on", "--answers", answers])
@@ -5045,11 +5162,24 @@ def test_rp_pair_guard_reads(root):
     check(code == 0 and started == ["gr"] and os.path.normcase(scen) in norm and os.path.normcase(answers) in norm and len(touched) >= 3,
           f"rp_pair guard reads: control: the run starts, the scenario and the answers file are read, calls are recorded: "
           f"{code} {started} {opened} {len(touched)}\n{out}")
+    # Q (fix round 4, M-b): the recorder sees through links. A junction whose own text names no save, into the save: a
+    # listing through it is a touch inside the save (the recorder of fix round 3 matched text and missed it), while the
+    # lstat of the junction itself, which sits outside the save, is not
+    jq = os.path.join(root, "jq")
+    rp_junction(os.path.join(user, "B13EBABEBABEBABE"), jq)
+
+    def through():
+        return sorted(mod.os.listdir(jq)), mod.os.lstat(jq) is not None
+    got = spy.call(through, roots=[droot])
+    check(got == (["users_own.bin"], True) and spy.hits == [f"listdir {jq}"] and len(touched) == 2,
+          f"rp_pair guard reads: the recorder counts a listing through a junction into the save, NOT the lstat of the junction "
+          f"itself: {got} hits {spy.hits} touched {touched}")
+    rp_drop_junctions([jq])
     for cls, needle, spell, doa4_root in classes:
         for opt in ("exe", "scenario", "answers", "userdata", "runs", "cache"):
             target = files.get(opt) or os.path.join(user, "B13EBABEBABEBABE")
             code, out = main_with(["--rp", "on", "--answers", answers, f"--{opt}", spell(target)], doa4_root=doa4_root or droot)
-            inside = [p for p in touched + opened if in_save(p)]
+            inside = list(spy.hits)
             read = [p for p in opened if os.path.normcase(p) in (os.path.normcase(scen), os.path.normcase(answers))]
             check(code == 2 and started == [] and inside == [] and read == [] and f"--{opt} " in out,
                   f"rp_pair guard reads {cls} --{opt}: refused, nothing started, nothing in the save opened, listed or stat-ed, and "
@@ -5072,7 +5202,7 @@ def test_rp_pair_guard_reads(root):
             ("I harmless link", ["--userdata-1", srcs["harmless"]], droot, "reparse point", False, {}),
             ("J default", [], droot, "the default save source", True, {"userdata": False, "default_root": inner})):
         code, out = main_with(["--rp", "on", "--answers", answers, *args], doa4_root=roots_at, **kw)
-        inside = [p for p in touched + opened if in_save(p)]
+        inside = list(spy.hits)
         read = [p for p in opened if os.path.normcase(p) in (os.path.normcase(scen), os.path.normcase(answers))]
         check(code == 2 and started == [] and inside == [] and (read == [] or not path_check) and needle in out,
               f"rp_pair guard reads {cls}: refused naming {needle!r}, nothing started, nothing in the save opened, listed or "
@@ -5080,6 +5210,28 @@ def test_rp_pair_guard_reads(root):
     rp_drop_links(srcs)
     if os.path.exists(jroot):
         os.rmdir(jroot)  # the junction only
+    # Q and N (fix round 4, F1): one case with the driver's REAL save_roots(), two roots. A copy of the driver in
+    # <root>/qdoa4/wtx/tools protects <root>/qdoa4/userdata (its second root, a save under this test's folder); its DOA4_ROOT
+    # lies inside that save while --userdata and --cache are given, so every path option is harmless and only the root
+    # itself can lead into the save. The driver of fix round 3 resolved that root (os.path.realpath) inside the save and
+    # accepted the run.
+    save2 = os.path.join(root, "qdoa4", "userdata")
+    inner2 = os.path.join(save2, "inner")
+    mod2 = rp_load_copy(rp_driver_copy(root, "qdoa4"), inner2)
+    os.makedirs(inner2)
+    if mod2 is None:
+        check(False, "rp_pair guard reads: the copy of the driver loads (two roots)")
+        return
+    spy2 = RpSpy(mod2, [save2])
+    roots2 = [os.path.normcase(os.path.abspath(r)) for r in mod2.save_roots()]
+    code, out = spy2.main(root, scen, ["--rp", "on", "--answers", answers])
+    read = [p for p in spy2.opened if os.path.normcase(p) in (os.path.normcase(scen), os.path.normcase(answers))]
+    check(roots2 == [os.path.normcase(inner2), os.path.normcase(os.path.join(root, "qdoa4"))],
+          f"rp_pair guard reads: the copy's own two roots: DOA4_ROOT inside the second root's save (fixture precondition): {roots2}")
+    check(code == 2 and spy2.started == [] and spy2.hits == [] and read == [] and "DOA4_ROOT" in out and "user's save folder" in out,
+          f"rp_pair guard reads, the real save_roots: a DOA4_ROOT inside the other root's save refuses the run, nothing started, "
+          f"nothing in that save opened, listed, stat-ed or resolved, neither file read: {code} started {spy2.started} inside "
+          f"{spy2.hits[:4]} read {read}\n{out}")
 
 
 def rp_link_sources(root, user):
@@ -5229,7 +5381,7 @@ def test_rp_pair_source_guard(root):
     shutil.copytree(pristine, late)
     link = os.path.join(late, "B13EBABEBABEBABE", "jlate")
     code, out, runs = rp_run(root, "ilate", "both quit\n", "--userdata", late, driver=seam, RP_SEAM="linkafterwalk",
-                             RP_SEAM_LINK=link, RP_SEAM_LINK_TARGET=duser)
+                             RP_SEAM_LINK=link, DOA4_SEAM_LINK_TARGET=duser)
     v = rp_verdict(runs, "ilate")
     check(os.path.isjunction(link), f"rp_pair I: the seam made the late junction (fixture precondition): {link}")
     check(code == 1 and rp_first(v).startswith("verdict failed: before the first launch: driver error: ") and "jlate" in rp_first(v)
@@ -5250,7 +5402,11 @@ def test_rp_pair_source_guard(root):
 def test_rp_pair_default_source(root):
     # J (fix round 3, C3): the default save source <DOA4_ROOT>/np_phase0/ud_pristine (no --userdata) goes through the same
     # checks as a given one. A copy of the driver in <root>/jdoa4/wtx/tools protects <root>/jdoa4/userdata (its second
-    # root); DOA4_ROOT lies inside that save, --cache is given, so only the default source can carry the save's planted file
+    # root); --cache is given, so only the default source can carry the save's planted file.
+    # (Fix round 4: a DOA4_ROOT that itself lies inside that save, this test's first fixture, is refused as a root now (N),
+    # before any source is looked at: test_rp_pair_roots has that case. J's own case is a root OUTSIDE the save whose default
+    # source leads into it: <root>/jd3/np_phase0 is a junction to a folder inside the save, so the roots pass and only the
+    # default source, followed link by link, reaches the planted file.)
     droot, ud, cache = rp_setup(root)
     tools_copy = os.path.join(root, "jdoa4", "wtx", "tools")
     os.makedirs(tools_copy)
@@ -5263,12 +5419,18 @@ def test_rp_pair_default_source(root):
     planted = os.path.join(default, "users_own_j.bin")
     with open(planted, "wb") as f:
         f.write(b"the user's save")
+    jd3 = os.path.join(root, "jd3")
+    os.makedirs(jd3)
+    jlink = os.path.join(jd3, "np_phase0")
+    check(rp_junction(os.path.join(inner, "np_phase0"), jlink) and os.path.exists(os.path.join(jlink, "ud_pristine", "users_own_j.bin")),
+          "rp_pair J: the default source of a root outside the save reaches the save's planted file (fixture precondition)")
     for name, extra in (("jd", ()), ("jds", ("--solo",))):
-        code, out, made = rp_refused(root, name, "both quit\n", *extra, driver=driver, doa4_root=inner, userdata=False)
+        code, out, made = rp_refused(root, name, "both quit\n", *extra, driver=driver, doa4_root=jd3, userdata=False)
         check(code == 2 and "verdict refused: " in out and "the default save source" in out and "user's save folder" in out
               and "nothing was created or started" in out,
               f"rp_pair J {name}: the default source inside the save is refused, naming it: exit {code}\n{out}")
         check(rp_nothing_made(made, name), f"rp_pair J {name}: nothing created: {made}")
+    rp_drop_junctions([jlink])
     check(rp_users_files(root, "users_own_j.bin") == [os.path.normcase(planted)],
           f"rp_pair J: the planted file was never copied: {rp_users_files(root, 'users_own_j.bin')}")
     # controls: a DOA4_ROOT outside the save runs from its default source; a junction inside that default source refuses it (I)
@@ -5374,6 +5536,390 @@ def test_rp_pair_source_copy(root):
         mod.os = real_os
     check(isinstance(why, str) and "more than 2000 entries" in why and 0 < len(calls) <= 2000,
           f"rp_pair source_problem: a 2500-entry source is refused after at most 2000 entries were looked at: {why!r} {len(calls)} stats")
+
+
+def test_rp_pair_roots(root):
+    # N (fix round 4, F1): the roots are inputs too (DOA4_ROOT comes from the environment, the second root from where the
+    # driver's file sits). Before anything resolves or opens a root, each root is checked like a path value against the other
+    # root's userdata: by text, at every step of its own resolution. A root at or inside the other root's userdata refuses
+    # the run (exit 2), nothing opened inside that save and nothing created; a root that contains the other root is normal.
+    # A copy of the driver in <root>/ndoa4/wtx/tools protects <root>/ndoa4/userdata (its second root, with a planted file);
+    # --userdata and --cache are given, so only the root itself can lead into that save.
+    rp_setup(root)
+    driver = rp_driver_copy(root, "ndoa4")
+    r2 = os.path.join(root, "ndoa4")
+    save2 = os.path.join(r2, "userdata")
+    planted = os.path.join(save2, "B13EBABEBABEBABE", "users_own_n.bin")
+    os.makedirs(os.path.dirname(planted))
+    with open(planted, "wb") as f:
+        f.write(b"the user's save")
+    inner = os.path.join(save2, "inner")
+    os.makedirs(inner)
+    jn = os.path.join(root, "jn")  # a junction outside the save whose target is a folder inside it
+    jr2 = os.path.join(root, "jr2")  # a junction to the second root
+    links = [l for t, l in ((inner, jn), (r2, jr2)) if rp_junction(t, l)]
+    rev = os.path.join(root, "nrev")  # the other direction: the driver's own "worktree" inside DOA4_ROOT's userdata
+    driver_rev = rp_driver_copy(root, "nrev", "userdata")
+    try:
+        check(len(links) == 2 and os.path.samefile(jn, inner) and os.path.samefile(jr2, r2),
+              "rp_pair N: the junctions reach the folder inside the save and the second root (fixture precondition)")
+        before = sorted(os.listdir(save2))
+        for name, drv, doa4_root, needles in (
+                ("na", driver, inner, ("DOA4_ROOT", inner)),  # inside, as text
+                ("nb", driver, save2, ("DOA4_ROOT", save2)),  # the save folder itself
+                ("nc", driver, jn, ("DOA4_ROOT", jn, "through a link")),  # inside only once its junction is followed
+                ("nd", driver_rev, rev, ("the folder that holds the driver's worktree",))):  # the second root in the first's
+            code, out, made = rp_refused(root, name, "both quit\n", "--solo", driver=drv, doa4_root=doa4_root)
+            # (the refusal must be the roots' own: with DOA4_ROOT inside the save the game data folder under it is refused
+            # too, rule 5, but only after the root was resolved inside the save)
+            check(code == 2 and "verdict refused: " in out and "user's save folder" in out and all(n in out for n in needles)
+                  and "a protected root is never inside another root's save" in out and "nothing was created or started" in out,
+                  f"rp_pair N {name}: a root at or inside the other root's userdata refuses the run, naming {needles}: exit {code}\n{out}")
+            check(rp_nothing_made(made, name), f"rp_pair N {name}: nothing created: {made}")
+        check(sorted(os.listdir(save2)) == before and rp_users_files(root, "users_own_n.bin") == [os.path.normcase(planted)],
+              f"rp_pair N: nothing was created in the save and its planted file was never copied: {sorted(os.listdir(save2))} "
+              f"{rp_users_files(root, 'users_own_n.bin')}")
+        # controls: a root that CONTAINS the other root, and a root in a sibling folder whose name starts like userdata, run
+        for name, doa4_root in (("ne", root), ("nf", os.path.join(r2, "userdata2", "x"))):
+            code, out, runs = rp_run(root, name, "both quit\n", "--solo", driver=driver, doa4_root=doa4_root)
+            check(code == 0 and rp_first(rp_verdict(runs, name)) == "verdict ok",
+                  f"rp_pair N {name}: DOA4_ROOT {doa4_root} is not refused (control): exit {code}\n{out}")
+        # in this process, under the recorder: what the check looks at. A root refused by its text is refused before ANY file
+        # system call; one refused through a link has touched nothing inside the save (the junction itself sits outside it).
+        mod = rp_mod()
+        rpb = getattr(mod, "roots_problem", None)
+        spy = RpSpy(mod, [save2]) if mod is not None else None
+
+        def rp_of(roots):
+            if rpb is None:
+                return "missing", [], []
+            got = spy.call(lambda: rpb(list(roots)))
+            return got, list(spy.touched), list(spy.hits)
+
+        def refused(got):
+            return isinstance(got, str) and not got.startswith("raised") and "user's save folder" in got
+        for tag, roots in (("inside", [inner, r2]), ("the save itself", [save2, r2]), ("the second root named first", [r2, inner]),
+                           ("upper case", [inner.upper(), r2])):
+            got, touched, hits = rp_of(roots)
+            check(refused(got) and touched == [],
+                  f"rp_pair roots_problem {tag}: refused by text, before any root is resolved or opened (no file system call "
+                  f"at all): {got!r} touched {touched[:4]}")
+        for tag, roots in (("a root through a junction", [jn, r2]), ("the other root through a junction", [inner, jr2]),
+                           ("both through junctions", [jn, jr2])):
+            got, touched, hits = rp_of(roots)
+            check(refused(got) and touched != [] and hits == [],
+                  f"rp_pair roots_problem {tag}: refused at the link step, nothing inside the save looked at: {got!r} inside {hits[:4]}")
+        # a root whose own path has a folder named userdata that is NOT the other root's save: walked once the other root is
+        # resolved to its end, and accepted; two such roots cannot be told from a save without opening one, and are refused
+        unrelated = [os.path.join(root, "nu1", "userdata", "x"), os.path.join(root, "nu2", "userdata", "y")]
+        for path in unrelated:
+            os.makedirs(path)
+        got, touched, hits = rp_of([unrelated[0], r2])
+        check(got is None and touched != [] and hits == [],
+              f"rp_pair roots_problem: a root with a userdata folder on its path that is not the other root's save passes: {got!r} {hits[:4]}")
+        got, touched, hits = rp_of(unrelated)
+        check(isinstance(got, str) and "named userdata" in got and touched == [],
+              f"rp_pair roots_problem: two roots that each have a folder named userdata on their path are refused before either "
+              f"is opened: {got!r} touched {touched[:4]}")
+        wrong = []
+        for tag, roots in (("contains the other root", [root, r2]), ("is contained by it", [os.path.join(r2, "wtx"), r2]),
+                           ("sibling userdata2", [os.path.join(r2, "userdata2", "x"), r2]), ("sibling userd", [os.path.join(r2, "userd"), r2]),
+                           ("the same root twice", [r2, r2]), ("through a harmless junction", [jr2, os.path.join(root, "doa4root")])):
+            got, touched, hits = rp_of(roots)
+            if got is not None or hits != []:
+                wrong.append((tag, got, hits[:2]))
+        check(wrong == [], f"rp_pair roots_problem: roots that are not in each other's userdata pass (a compare without the "
+              f"separator would refuse the siblings): {wrong}")
+        got, touched, hits = rp_of(["//?/" + r2.replace(os.sep, "/"), os.path.join(root, "doa4root")])
+        check(isinstance(got, str) and "two slashes" in got and touched == [],
+              f"rp_pair roots_problem: a root in a spelling the guard cannot compare as text is refused like a path value: {got!r}")
+    finally:
+        rp_drop_junctions(links)
+
+
+def test_rp_pair_derived(root):
+    # O (fix round 4): the census of inputs. Every path the driver builds itself and then opens, lists, creates or hands to
+    # a copy goes through the options' check before anything is looked at: the game data folder <DOA4_ROOT>/xex/DOA4 (every
+    # copy's --game_data_root), this run's NAME_1, NAME_2, NAME_meet, NAME_pair.txt and NAME_pair.txt.tmp under --runs, and
+    # snapshot.txt beside --exe. Each is made a junction into the test's save here (by text none of them is inside it). And
+    # the caller's variables that are handed on to the copies are refused when one names the save as text.
+    mod = rp_mod()
+    droot, user, planted, files, jroot, short, classes = rp_save_fixture(root)
+    rp_drop_junctions([jroot])
+    scen = os.path.join(root, "outside_scen.txt")
+    with open(scen, "w") as f:
+        f.write("1 quit\n")
+    dbin = os.path.join(root, "dbin")
+    os.makedirs(dbin)
+    exe = os.path.join(dbin, "game.cmd")
+    shutil.copy(RP_FAKE, exe)
+    snap = os.path.join(dbin, "snapshot.txt")
+    with open(snap, "w") as f:
+        f.write("tag rpTEST\n")
+    gruns = os.path.join(root, "gruns")
+    os.makedirs(gruns)
+    saved_folder = os.path.join(user, "B13EBABEBABEBABE")
+    empty = os.path.join(user, "emptymeet")  # an empty folder inside the save: as NAME_meet it would be accepted and used
+    os.makedirs(empty)
+    before = sorted(os.listdir(user))
+    if mod is None:
+        check(False, "rp_pair derived paths: the driver loads")
+        return
+    spy = RpSpy(mod, [user])
+    links = []
+
+    def main_with(**kw):
+        return spy.main(root, scen, [], roots=[droot], exe=exe, **kw)
+    try:
+        code, out = main_with()
+        check(code == 0 and spy.started == ["gr"] and spy.hits == [],
+              f"rp_pair derived paths: control: with every built path plain the run starts: {code} {spy.started} {spy.hits[:4]}\n{out}")
+        gd = os.path.join(root, "gd")
+        os.makedirs(gd)
+        links += [l for t, l in ((user, os.path.join(gd, "xex")),) if rp_junction(t, l)]
+        code, out = main_with(game_dir=os.path.join(gd, "xex", "DOA4"))
+        check(len(links) == 1 and code == 2 and spy.started == [] and spy.hits == [] and "game data folder" in out
+              and "user's save folder" in out,
+              f"rp_pair derived paths: a game data folder that leads into the save through a link refuses the run, nothing in the "
+              f"save looked at: {code} started {spy.started} inside {spy.hits[:4]}\n{out}")
+        for suffix, target in (("_1", saved_folder), ("_2", saved_folder), ("_meet", empty), ("_pair.txt", saved_folder),
+                               ("_pair.txt.tmp", saved_folder)):
+            link = os.path.join(gruns, "gr" + suffix)
+            made = rp_junction(target, link)
+            links.append(link)
+            code, out = main_with()
+            check(made and code == 2 and spy.started == [] and spy.hits == [] and f"gr{suffix} under --runs" in out
+                  and "user's save folder" in out,
+                  f"rp_pair derived paths: this run's gr{suffix}, a link into the save, refuses the run before it is looked at "
+                  f"(not opened, listed or stat-ed through the link): {code} started {spy.started} inside {spy.hits[:4]}\n{out}")
+            rp_drop_junctions([link])
+        os.remove(snap)
+        made = rp_junction(saved_folder, snap)
+        links.append(snap)
+        code, out = main_with()
+        check(made and code == 2 and spy.started == [] and spy.hits == [] and "snapshot.txt beside --exe" in out
+              and "user's save folder" in out,
+              f"rp_pair derived paths: a snapshot.txt beside the exe that is a link into the save refuses the run: {code} started "
+              f"{spy.started} inside {spy.hits[:4]}\n{out}")
+        rp_drop_junctions([snap])
+    finally:
+        rp_drop_junctions(links)
+    # the caller's variables: by text only (a value is never resolved or opened)
+    ep = getattr(mod, "env_problem", None)
+
+    def ep_of(env):
+        try:
+            return ep(env, [droot]) if ep else "missing"
+        except Exception as e:
+            return f"raised {e!r}"
+    bs = os.sep
+    bad = [{"TOOL_DIR": os.path.join(user, "x")}, {"TOOL_DIR": user.upper()}, {"TOOL_DIR": user.replace(bs, "/")},
+           {"SOME_PATH": os.pathsep.join(["C:" + bs + "Windows", user, "C:" + bs + "Windows" + bs + "System32"])},
+           {"QUOTED": '"' + os.path.join(user, "y") + '"'}, {"LONG": bs + bs + "?" + bs + user}, {"lower": user}]
+    wrong = [e for e in bad if not (isinstance(ep_of(e), str) and list(e)[0] in ep_of(e) and "user's save folder" in ep_of(e))]
+    check(wrong == [], f"rp_pair env_problem: a variable handed on to the copies that names the save as text refuses the run, "
+          f"naming the variable (one value, upper case, forward slashes, one piece of a list, quoted, the long spelling): {wrong}")
+    good = [{"DOA4_ANY": user}, {"REX_USER_DATA_ROOT": user}, {"spdlog_level": user}, {"TOOL_DIR": droot},
+            {"TOOL_DIR": os.path.join(droot, "userdata2")}, {"TOOL_DIR": os.path.join(droot, "userd")}, {"N": "1"},
+            {"REL": "userdata"}, {"EMPTY": ""}, {}]
+    wrong = [(e, ep_of(e)) for e in good if ep_of(e) is not None]
+    check(wrong == [], f"rp_pair env_problem: a variable the copies never get (DOA4_, REX_, SPDLOG_, any case), the root, a sibling "
+          f"of the save and a value that is no absolute path pass: {wrong}")
+    code, out, made = rp_refused(root, "ev", "both quit\n", "--solo", TOOL_DIR=os.path.join(user, "x"))
+    check(code == 2 and "verdict refused: " in out and "TOOL_DIR" in out and "user's save folder" in out
+          and "nothing was created or started" in out and rp_nothing_made(made, "ev"),
+          f"rp_pair env: a caller's variable that names the save refuses the run before anything, naming it: exit {code} {made}\n{out}")
+    code, out, runs = rp_run(root, "evok", "both quit\n", "--solo", DOA4_TOOL_DIR=os.path.join(user, "x"), REX_USER_DATA_ROOT=user,
+                             REX_CACHE_PATH=os.path.join(user, "cache"), TOOL_DIR=droot)
+    rep = rp_report(runs, "evok", 1)
+    check(code == 0 and rp_first(rp_verdict(runs, "evok")) == "verdict ok" and rep != {}
+          and not any(k.upper().startswith(("ENV DOA4_TOOL", "ENV REX_")) for k in rep),
+          f"rp_pair env: DOA4_ and REX_ variables that name the save are never handed on, so they refuse nothing (the SDK reads "
+          f"every setting, the path ones among them, from REX_<NAME>): exit {code} {sorted(k for k in rep if k.startswith('env '))}\n{out}")
+    check(sorted(os.listdir(user)) == before and rp_users_files(root, "users_own.bin") == [os.path.normcase(planted)],
+          f"rp_pair derived paths: nothing was created in the save and its planted file was never copied: {sorted(os.listdir(user))} "
+          f"{rp_users_files(root, 'users_own.bin')}")
+
+
+def test_rp_pair_own_runs(root):
+    # P (fix round 4, M-a): a save source that is the runs folder or contains it (the copy would be made inside its own
+    # source and never end), or that is at or inside one of this run's own folders NAME_1, NAME_2, NAME_meet, is refused by
+    # text like H, at every step of its resolution and of --runs'. A folder elsewhere under --runs (an earlier run's ud)
+    # stays a legal source. In this process (Run replaced, nothing copied): a guard that let the first kind through would
+    # copy without end.
+    mod = rp_mod()
+    droot, ud, cache = rp_setup(root)
+    scen = os.path.join(root, "outside_scen.txt")
+    with open(scen, "w") as f:
+        f.write("1 quit\n")
+    pz = os.path.join(root, "pz")
+    runs = os.path.join(pz, "gruns")
+    meet = os.path.join(runs, "gr_meet")
+    two = os.path.join(runs, "gr_2", "x")
+    for folder in (meet, two, os.path.join(runs, "gr_10"), os.path.join(pz, "gruns2")):
+        os.makedirs(folder)
+    earlier = os.path.join(runs, "old_1", "ud")
+    shutil.copytree(ud, earlier)
+    jpz, jruns, jmeet = os.path.join(root, "jpz"), os.path.join(root, "jruns"), os.path.join(root, "jmeet")
+    links = [l for t, l in ((pz, jpz), (runs, jruns), (meet, jmeet)) if rp_junction(t, l)]
+    if mod is None:
+        check(False, "rp_pair P: the driver loads")
+        rp_drop_junctions(links)
+        return
+    spy = RpSpy(mod, [os.path.join(droot, "userdata")])
+
+    def main_with(args, runs_value=runs):
+        return spy.main(root, scen, args, roots=[droot], runs=runs_value, userdata=False)
+    try:
+        check(len(links) == 3, f"rp_pair P: the junctions exist (fixture precondition): {links}")
+        for tag, args, runs_value, needles in (
+                ("the runs folder itself", ["--userdata", runs], runs, ("--userdata ", "the runs folder")),
+                ("a folder that holds it", ["--userdata-1", pz], runs, ("--userdata-1 ", "the runs folder")),
+                ("upper case", ["--userdata", runs.upper()], runs, ("--userdata ", "the runs folder")),
+                ("the holder through a junction", ["--userdata", jpz], runs, ("--userdata ", "the runs folder", "through a link")),
+                ("--runs through a junction", ["--userdata", pz], jruns, ("--userdata ", "the runs folder"))):
+            code, out = main_with(args, runs_value)
+            check(code == 2 and spy.started == [] and all(n in out for n in needles) and "nothing was created or started" in out,
+                  f"rp_pair P {tag}: a save source that is, or contains, --runs is refused: {code} started {spy.started}\n{out}")
+        for tag, args, needles in (
+                ("NAME_meet", ["--userdata", meet], ("--userdata ", "gr_meet", "a folder of this run")),
+                ("inside NAME_2", ["--userdata-1", two], ("--userdata-1 ", "gr_2", "a folder of this run")),
+                ("NAME_1", ["--userdata", os.path.join(runs, "gr_1")], ("--userdata ", "gr_1", "a folder of this run")),
+                ("NAME_meet through a junction", ["--userdata", jmeet], ("--userdata ", "gr_meet", "a folder of this run", "through a link"))):
+            code, out = main_with(args)
+            check(code == 2 and spy.started == [] and all(n in out for n in needles),
+                  f"rp_pair P {tag}: a save source at or inside one of this run's own folders is refused: {code} started {spy.started}\n{out}")
+        # controls: an earlier run's ud folder under the same --runs, a sibling of the runs folder, and a folder whose name
+        # only starts like this run's (gr_10 beside gr_1) are legal sources
+        wrong = []
+        for tag, src in (("an earlier run's ud", earlier), ("gruns2", os.path.join(pz, "gruns2")), ("gr_10", os.path.join(runs, "gr_10"))):
+            code, out = main_with(["--userdata", src])
+            if code != 0 or spy.started != ["gr"]:
+                wrong.append((tag, code, out))
+        check(wrong == [], f"rp_pair P: folders that neither hold --runs nor belong to this run are legal sources (control): {wrong}")
+    finally:
+        rp_drop_junctions(links)
+    # end to end: the save an earlier run left under the same --runs is copied by a later run
+    code, out, eruns = rp_run(root, "pe1", "both quit\n", "--solo")
+    src = os.path.join(eruns, "pe1_1", "ud")
+    code2, out2, eruns = rp_run(root, "pe2", "both quit\n", "--solo", "--userdata", src)
+    check(code == 0 and code2 == 0 and rp_first(rp_verdict(eruns, "pe2")) == "verdict ok"
+          and os.path.exists(os.path.join(eruns, "pe2_1", "ud", "B13EBABEBABEBABE", "save.bin")),
+          f"rp_pair P: an earlier run's ud under the same --runs is a legal source and is copied: exit {code} then {code2}\n{out}\n{out2}")
+
+
+RP_CUT_WRITER = """import importlib.util, os, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("rp_pair", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+real_open = open
+class Cut:  # the file the driver writes its verdict into: half of the text reaches the disk, then the process is gone
+    def __init__(self, f):
+        self.f = f
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        self.f.close()
+    def write(self, text):
+        self.f.write(text[:len(text) // 2])
+        self.f.flush()
+        os._exit(7)  # no unwinding, no flush, no close: what Windows leaves of a driver that is ended
+mod.open = lambda path, *a, **k: Cut(real_open(path, *a, **k))
+mod.write_verdict(sys.argv[2], "verdict ok" + chr(10) + ("a line of the verdict file" + chr(10)) * 400)
+"""
+
+
+def test_rp_pair_verdict_file(root):
+    # S (fix round 4): the verdict file is written through a temporary file in the same folder and a rename, so a driver
+    # that is ended in the middle of the write leaves the whole file or none; it names the mode (under --rp, each copy's own
+    # "[doa4][RP] DOA4_RP=<mode>: ..." line, which must be the mode the driver asked for) and the build (the first line of
+    # snapshot.txt beside --exe).
+    mod = rp_mod()
+    wv = getattr(mod, "write_verdict", None)
+    # a driver ended in the middle of the write: a child process that is gone (os._exit, nothing unwound) once half of the
+    # text is on the disk. NOT a cut-short NAME_pair.txt: no NAME_pair.txt at all, and the half is in the temporary file.
+    cut = os.path.join(root, "cut_writer.py")
+    with open(cut, "w") as f:
+        f.write(RP_CUT_WRITER)
+    vdir = os.path.join(root, "vfiles")
+    os.makedirs(vdir)
+    path = os.path.join(vdir, "kill_pair.txt")
+    p = subprocess.run([sys.executable, "-I", cut, os.path.join(TOOLS, "rp_pair.py"), path], capture_output=True, text=True,
+                       timeout=60, creationflags=RP_NO_WINDOW)
+    whole = len("verdict ok\n" + "a line of the verdict file\n" * 400)
+    left = {n: os.path.getsize(os.path.join(vdir, n)) for n in sorted(os.listdir(vdir))}
+    check(p.returncode == 7 and len(left) == 1 and 0 < sum(left.values()) < whole,
+          f"rp_pair verdict file: the writer was ended with half of the text on the disk (fixture precondition): exit "
+          f"{p.returncode} {left} of {whole}\n{p.stdout}{p.stderr}")
+    check(p.returncode == 7 and "kill_pair.txt" not in left,
+          f"rp_pair verdict file: a driver ended in the middle of the write leaves NO NAME_pair.txt, NOT one that stops short: {left}")
+    # the next write over what the ended driver left: the whole text under the final name, and no temporary file
+    text = "verdict ok\ncopy 1: ...\ndriver ran 1.0 s\n"
+    try:
+        result = wv(path, text) if wv else "missing"
+    except Exception as e:
+        result = f"raised {e!r}"
+    check(result is None and rp_text(path) == text and sorted(os.listdir(vdir)) == ["kill_pair.txt"],
+          f"rp_pair verdict file: a later write gives the whole file and leaves no temporary file: {result!r} {sorted(os.listdir(vdir))}")
+    # the mode line: quoted per copy under --rp log and --rp on, absent without --rp
+    log_line = "[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered"
+    code, out, runs = rp_run(root, "ml", "both quit\n", "--rp", "log")
+    v = rp_verdict(runs, "ml")
+    check(code == 0 and rp_first(v) == "verdict ok" and [rp_field(v, n, "mode") for n in (1, 2)] == [log_line, log_line],
+          f"rp_pair mode: under --rp log each copy's mode line is quoted: exit {code}\n{v}\n{out}")
+    check(v.splitlines().count("build: no snapshot.txt") == 1 and code == 0,
+          f"rp_pair build: no snapshot.txt beside the exe is said so in one line and is not a failure: exit {code}\n{v}")
+    code, out, runs = rp_run(root, "mo", "both quit\n", "--rp", "on", "--solo", "--ping", "40")
+    v = rp_verdict(runs, "mo")
+    want = f"[doa4][RP] DOA4_RP=on: copy 1 name PLAYER1 dir {os.path.join(runs, 'mo_meet')} ping 40 poke none stats keep answers none"
+    check(code == 0 and rp_first(v) == "verdict ok" and rp_field(v, 1, "mode") == want,
+          f"rp_pair mode: under --rp on the copy's own line is quoted whole: exit {code} {rp_field(v, 1, 'mode')!r}\nwanted {want!r}\n{out}")
+    for name, rp, env, copy, found in (("mn", "on", {"FAKE_RP_NO_MODE": "_2"}, 2, ""),
+                                       ("mx", "on", {"FAKE_RP_MODE_OTHER": "_1"}, 1, f", found '{log_line}'"),
+                                       ("my", "log", {"FAKE_RP_MODE_OTHER": "_2"}, 2, ", found '[doa4][RP] DOA4_RP=on: ")):
+        code, out, runs = rp_run(root, name, "both quit\n", "--rp", rp, **env)
+        v = rp_verdict(runs, name)
+        check(code == 1 and rp_first(v) == f"verdict not judged: mode not shown for copy {copy}",
+              f"rp_pair mode {name}: a copy with no mode line, or the line of another mode than --rp {rp}, is not judged: exit {code}\n{v}\n{out}")
+        got = rp_field(v, copy, "mode") or ""
+        check(got.startswith(f"not shown (wanted '[doa4][RP] DOA4_RP={rp}: ...'{found}") and (rp_field(v, 3 - copy, "mode") or "").startswith(f"[doa4][RP] DOA4_RP={rp}: "),
+              f"rp_pair mode {name}: copy {copy}'s line says what was wanted and what was found, the other copy's is quoted: "
+              f"{got!r} / {rp_field(v, 3 - copy, 'mode')!r}")
+    # the build line: the first line of snapshot.txt beside the exe (a copy of the stand-in with a snapshot.txt of its own)
+    sbin = os.path.join(root, "sbin")
+    os.makedirs(sbin)
+    for f in ("fake_rp_game.cmd", "fake_rp_game.py", "fake_game.py"):
+        shutil.copy(os.path.join(HERE, f), sbin)
+    with open(os.path.join(sbin, "snapshot.txt"), "wb") as f:
+        f.write(b"tag rpTEST\r\nfrom somewhere\r\nsecond.exe 1 bytes\r\n")
+    code, out, runs = rp_run(root, "bl", "both quit\n", "--solo", "--exe", os.path.join(sbin, "fake_rp_game.cmd"))
+    v = rp_verdict(runs, "bl")
+    check(code == 0 and rp_first(v) == "verdict ok" and [l for l in v.splitlines() if l.startswith("build:")] == ["build: tag rpTEST"]
+          and rp_field(v, 1, "mode") is None,
+          f"rp_pair build: the verdict file has one build line, the first line of snapshot.txt (and without --rp no mode line): "
+          f"exit {code}\n{v}\n{out}")
+    bl = getattr(mod, "build_line", None)
+
+    def bl_of(folder):
+        try:
+            return bl(os.path.join(folder, "game.exe")) if bl else "missing"
+        except Exception as e:
+            return f"raised {e!r}"
+    odd = {}
+    for tag, data in (("bom", b"\xef\xbb\xbftag rpBOM\r\nmore\r\n"), ("empty", b""), ("noend", b"tag rpNOEND"), ("blank", b"\r\ntag later\r\n"),
+                      ("long", b"x" * 500 + b"\n"), ("ctl", b"tag\x07 a\x00b\n")):
+        os.makedirs(os.path.join(root, "snaps", tag))
+        with open(os.path.join(root, "snaps", tag, "snapshot.txt"), "wb") as f:
+            f.write(data)
+        odd[tag] = bl_of(os.path.join(root, "snaps", tag))
+    os.makedirs(os.path.join(root, "snaps", "folder", "snapshot.txt"))
+    odd["folder"] = bl_of(os.path.join(root, "snaps", "folder"))
+    odd["missing"] = bl_of(os.path.join(root, "snaps", "nothing here"))
+    check(odd["bom"] == "build: tag rpBOM" and odd["noend"] == "build: tag rpNOEND" and odd["missing"] == "build: no snapshot.txt"
+          and odd["empty"] == odd["blank"] == "build: snapshot.txt's first line is empty" and odd["long"] == "build: " + "x" * 200
+          and odd["ctl"] == "build: tag? a?b" and odd["folder"].startswith("build: snapshot.txt not read ("),
+          f"rp_pair build_line: one printable line of at most 200 characters whatever the file holds, never an error: {odd}")
 
 
 def rp_decoy(root, image):
@@ -5773,9 +6319,11 @@ elif seam == "countlist":  # every process listing is written down: when, and wh
         return real_list()
     mod.list_processes = listing
 elif seam == "linkafterwalk":  # a junction appears in the save source after the walk passed it, before the copy (I)
+    # (its target, a folder of the test's save, comes in a DOA4_ variable: one the copies never get, so the rule for the
+    # variables handed on to them, fix round 4, has nothing to refuse)
     import _winapi
     def make_link():
-        _winapi.CreateJunction(os.environ["RP_SEAM_LINK_TARGET"], os.environ["RP_SEAM_LINK"])
+        _winapi.CreateJunction(os.environ["DOA4_SEAM_LINK_TARGET"], os.environ["RP_SEAM_LINK"])
     real_walk = getattr(mod, "source_problem", None)
     if real_walk is None:  # (a driver without the walk: the link is there from the start)
         make_link()
@@ -6386,6 +6934,149 @@ def test_rp_pair_end_order(root):
     check(isinstance(labels, tuple) and labels[0] == [] and (labels[1] or "").startswith("unknown (its launch began")
           and "5252525" not in (labels[1] or ""),
           f"rp_pair interrupted launch: a launch whose process is gone by the end reads 'unknown (its launch began...', NOT 'not started': {labels}")
+
+
+def test_rp_pair_end_steps(root):
+    # R (fix round 4, M-c): no exception raised by one step of end_all skips another step. In this process with stand-ins
+    # (no real process is ended here): each case makes ONE step raise an exception that is not an OSError and asks that the
+    # steps after it still ran, that end_all itself raised nothing, and that the failure is a problem line of the ending.
+    # The steps: per copy poll and kill; the job query; the look for an interrupted launch; per member its ending; the job
+    # query again; per copy wait, the exit code and closing stdout.txt.
+    mod = rp_mod()
+    run_cls = getattr(mod, "Run", None)
+
+    class Handle:  # a copy's process handle, running until it is killed; `bad` names the call that raises
+        def __init__(self, pid, bad=None):
+            self.pid, self.bad, self.killed, self.code, self.waited = pid, bad, 0, None, 0
+
+        def poll(self):
+            if self.bad == "poll" or (self.bad == "poll after the kill" and self.killed):
+                raise RuntimeError("stand-in: the handle refused the poll")
+            return self.code
+
+        def kill(self):
+            self.killed += 1
+            self.code = 1
+
+        def wait(self, timeout=None):
+            self.waited += 1
+            if self.bad == "wait":
+                raise RuntimeError("stand-in: the handle refused the wait")
+            return self.code
+
+    class Out:  # a copy's stdout.txt
+        def __init__(self, bad=False):
+            self.bad, self.closed = bad, 0
+
+        def close(self):
+            self.closed += 1
+            if self.bad:
+                raise RuntimeError("stand-in: stdout.txt refused the close")
+
+    class Job:  # the driver's job: its members until end_member ends them; bad_query (True: every query, "again": every
+        # query after the first) and bad_pid name what raises
+        def __init__(self, pids, bad_query=False, bad_pid=None):
+            self.left, self.ended, self.bad_query, self.bad_pid, self.asked = list(pids), [], bad_query, bad_pid, 0
+
+        def members(self):
+            self.asked += 1
+            if self.bad_query is True or (self.bad_query == "again" and self.asked > 1):
+                raise RuntimeError("stand-in: the job query failed")
+            return list(self.left)
+
+        def end_member(self, pid):
+            if pid == self.bad_pid:
+                raise RuntimeError("stand-in: the member refused its ending")
+            self.ended.append(pid)
+            self.left = [p for p in self.left if p != pid]
+            return True
+
+    def ending(bad1=None, out1_bad=False, job=None, pending2=False, bad_listing=False):
+        """end_all on a pair whose copy 1 misbehaves as told: what happened, as a dict (or 'raised ...' for a harness error).
+        pending2: copy 2's launch began and its handle was never recorded (the look for it lists the processes)."""
+        if run_cls is None:
+            return "missing"
+        real_list, real_wait = mod.list_processes, mod.END_WAIT_S
+        try:
+            run = run_cls(rp_ns(root, solo=False), [])
+            c1, c2 = run.copies
+            c1.popen, c1.stdout = Handle(4242424, bad1), Out(out1_bad)
+            if pending2:
+                c2.launch_before = set()
+            else:
+                c2.popen = Handle(4343434)
+            c2.stdout = Out()
+            run.job = job if job is not None else Job([5151512])
+            mod.END_WAIT_S = 0.4
+            if bad_listing:
+                def listing():
+                    raise RuntimeError("stand-in: the listing failed")
+                mod.list_processes = listing
+            try:
+                run.end_all()
+                raised = None
+            except BaseException as e:
+                raised = repr(e)
+            texts = [t for k, t in run.problems]
+            return {"raised": raised, "kills": (c1.popen.killed, c2.popen.killed if c2.popen else None), "ended": run.job.ended,
+                    "closed": (c1.stdout.closed, c2.stdout.closed), "exits": (c1.exit, c2.exit),
+                    "waited": (c1.popen.waited, c2.popen.waited if c2.popen else None), "problems": texts,
+                    "all failed": all(k == "failed" and t.startswith("ending the copies: ") for k, t in run.problems)}
+        except Exception as e:
+            return f"raised {e!r}"
+        finally:
+            mod.list_processes, mod.END_WAIT_S = real_list, real_wait
+
+    def named(got, needle):
+        return [t for t in got["problems"] if needle in t] if isinstance(got, dict) else []
+
+    def ran(got, **want):
+        return isinstance(got, dict) and got["raised"] is None and got["all failed"] and all(got[k] == v for k, v in want.items())
+    # copy 1's poll raises (it cannot even say whether it runs): copy 2 is still killed, the job's member still ended, both
+    # stdout files closed; two problem lines name copy 1 (the poll before the kill, the exit code after the wait)
+    got = ending(bad1="poll")
+    check(ran(got, kills=(0, 1), ended=[5151512], closed=(1, 1), exits=(None, 1))
+          and len(named(got, "copy 1")) == len(named(got, "stand-in: the handle refused the poll")) == len(got["problems"]) == 2,
+          f"rp_pair end_all: a copy whose poll raises does not stop the ending (copy 2 killed, the member ended, both stdout "
+          f"files closed, two problems naming copy 1): {got}")
+    # the job query raises something that is not an OSError: a problem line, both copies killed first, waited for and closed
+    got = ending(job=Job([5151512], bad_query=True))
+    check(ran(got, kills=(1, 1), closed=(1, 1), exits=(1, 1), waited=(1, 1))
+          and len(named(got, "could not be queried")) == len(named(got, "stand-in: the job query failed")) == len(got["problems"]) == 1,
+          f"rp_pair end_all: a job query that raises anything is a problem line, never an exception that cuts the ending short: {got}")
+    # the job query raises only when it is asked again, after the members were ended: a problem line of its own, the member
+    # ended before it stays ended, and the copies are still waited for, read and closed
+    got = ending(job=Job([5151512], bad_query="again"))
+    check(ran(got, kills=(1, 1), ended=[5151512], closed=(1, 1), exits=(1, 1), waited=(1, 1))
+          and len(named(got, "while its members were ended")) == len(named(got, "stand-in: the job query failed")) == len(got["problems"]) == 1,
+          f"rp_pair end_all: a job query that raises anything after the members' ending is a problem line, and the copies are "
+          f"still waited for and closed: {got}")
+    # the look for an interrupted launch raises (the process listing fails with something that is not an OSError): the job's
+    # members are still ended and the stdout files closed
+    got = ending(pending2=True, bad_listing=True)
+    check(ran(got, ended=[5151512], closed=(1, 1), exits=(1, None)) and len(named(got, "stand-in: the listing failed")) == len(got["problems"]) == 1,
+          f"rp_pair end_all: a failed look for an interrupted launch does not stop the members' ending: {got}")
+    # ending one member raises: the next member is still ended, and the failure is ONE problem line naming the pid (the
+    # ending tries that member again until its time is up)
+    got = ending(job=Job([601, 602], bad_pid=601))
+    check(ran(got, kills=(1, 1), ended=[602], closed=(1, 1), exits=(1, 1))
+          and len(named(got, "pid 601")) == len(named(got, "stand-in: the member refused its ending")) == len(got["problems"]) == 1,
+          f"rp_pair end_all: a member whose ending raises does not stop the next member's ending: {got}")
+    # copy 1's wait raises: its exit code is still read, its stdout closed, and copy 2 waited for, read and closed
+    got = ending(bad1="wait")
+    check(ran(got, kills=(1, 1), closed=(1, 1), exits=(1, 1), waited=(1, 1))
+          and len(named(got, "copy 1")) == len(named(got, "stand-in: the handle refused the wait")) == len(got["problems"]) == 1,
+          f"rp_pair end_all: a wait that raises does not skip the copy's exit code, its stdout or the other copy: {got}")
+    # copy 1's exit code cannot be read after the kill: its stdout is still closed, copy 2 waited for, read and closed
+    got = ending(bad1="poll after the kill")
+    check(ran(got, kills=(1, 1), closed=(1, 1), exits=(None, 1), waited=(1, 1))
+          and len(named(got, "copy 1")) == len(named(got, "stand-in: the handle refused the poll")) == len(got["problems"]) == 1,
+          f"rp_pair end_all: an exit code that cannot be read does not skip the copy's stdout or the other copy: {got}")
+    # copy 1's stdout.txt cannot be closed: copy 2 is still waited for, read and closed
+    got = ending(out1_bad=True)
+    check(ran(got, kills=(1, 1), closed=(1, 1), exits=(1, 1), waited=(1, 1))
+          and len(named(got, "copy 1")) == len(named(got, "stand-in: stdout.txt refused the close")) == len(got["problems"]) == 1,
+          f"rp_pair end_all: a stdout.txt that cannot be closed does not skip the other copy: {got}")
 
 
 def test_rp_pair_job_members(root):

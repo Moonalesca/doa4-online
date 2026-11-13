@@ -4,8 +4,9 @@ fake_rp_game.cmd as tools/rp_pair.py starts the game.
 Contract (one sentence, checked against the real copies' run folders np_runs/rp/t2/fix1/runs/rp2_d (DOA4_RP=log),
 np_runs/rp/t2/runs/rp2_a (unset) and rp2_c (a refused `on`), and against src/net/np_session.cpp and src/retail/rp_log.cpp):
 a record session that runs until it is asked to quit, writes the [doa4][RP] start lines into game.log in the real order and
-shape (audio_mute from its own --audio_mute=true argument; switch refused / DOA4_RP=log / DOA4_RP=on / live_calls.log /
-the DOA ONLINE block is lifted; the socket line of Task 5 under `on`), the dot-product self-test line, the title line
+shape (audio_mute from its own --audio_mute=true argument; switch refused, or live_calls.log not opened, or the mode line
+DOA4_RP=log / DOA4_RP=on, printed only once the log is open, as rp_log.cpp AtStart of build rp5b prints it, then
+live_calls.log / the DOA ONLINE block is lifted; the socket line of Task 5 under `on`), the dot-product self-test line, the title line
 "[doa4][UPDATE] title: PRESS START on screen at swap N (...)" and a "[doa4][Prof]" line every 60 frames; writes
 out/digest.d4d (the real header and rows, flushed when frame % 60 == 0, np_session.cpp WriteRows), out/rec.d4r (the real
 header with the meta text holding fixes=<DOA4_NP_FIX>), out/np_log.txt and, with log or on, out/live_calls.log; takes
@@ -37,6 +38,8 @@ Bad days (comma-separated suffixes of the run folder's name, e.g. FAKE_RP_NO_MUT
   FAKE_RP_NO_DIAG       no "[doa4][RP] diagnostics on" line although DOA4_RP_DIAG=1
   FAKE_RP_NO_ANSWERS    no "[doa4][RP] answers: ..." line although DOA4_RP_ANSWERS names a file
   FAKE_RP_ANSWERS_OFF   the answers line counts one result line too many
+  FAKE_RP_NO_MODE       no "[doa4][RP] DOA4_RP=<mode>: ..." line although the log is open
+  FAKE_RP_MODE_OTHER    the mode line of the other mode (the `log` line under on, the `on` line under log)
 Task 5's lines (the build that reads these variables is Task 5's; the grammar is the driver's README): with the switch applied,
 DOA4_RP_DIAG=1 prints "[doa4][RP] diagnostics on", and DOA4_RP_ANSWERS=<file> prints "[doa4][RP] answers: <s> skip, <r>
 result" (a line is read without its outer spaces; blank lines and lines starting with # are nothing, a line whose first
@@ -152,17 +155,21 @@ def switch_lines():
         return lines, None
     if not mode:
         return lines, None
-    if mode == "on":
-        lines.append(f"[doa4][RP] DOA4_RP=on: copy {index} name {name} dir {folder} ping {os.environ.get('DOA4_RP_PING') or 10} "
-                     f"poke {os.environ.get('DOA4_RP_POKE') or 'none'} stats {os.environ.get('DOA4_RP_STATS') or 'keep'} "
-                     "(Task 2: as log, no stand-in)")
-    else:
-        lines.append("[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered")
     path = os.path.join(OUT, "live_calls.log")
     if listed("FAKE_RP_NOT_OPENED"):
         lines.append(f"[doa4][RP] live_calls.log not opened: {path}; running as the base build")
         return lines, None
     calls = open(path, "w", encoding="utf-8")
+    # the mode line, only once the log is open (rp_log.cpp AtStart, N4), in the real shapes (build rp5b: line 62 of
+    # np_runs/rp/t5/runs/rp5_log_1/game.log and of rp5_skipsignin_1/game.log)
+    on_line = (f"[doa4][RP] DOA4_RP=on: copy {index} name {name} dir {folder} ping {os.environ.get('DOA4_RP_PING') or 10} "
+               f"poke {os.environ.get('DOA4_RP_POKE') or 'none'} stats {os.environ.get('DOA4_RP_STATS') or 'keep'} "
+               f"answers {os.environ.get('DOA4_RP_ANSWERS') or 'none'}")
+    log_line = "[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered"
+    if listed("FAKE_RP_MODE_OTHER"):
+        lines.append(log_line if mode == "on" else on_line)
+    elif not listed("FAKE_RP_NO_MODE"):
+        lines.append(on_line if mode == "on" else log_line)
     lines.append(f"[doa4][RP] live_calls.log: {path}")
     lines.append("[doa4][RP] the DOA ONLINE block is lifted")
     if mode == "on" and not listed("FAKE_RP_NO_SOCKET"):
