@@ -6,10 +6,15 @@
 //
 // The mapping (plan Task 5 Step 2): copy k (1 or 2) is 10.99.0.<k>:1000 to the game and 127.0.0.1:(7300 + k) to the
 // host.
-//   GuestToHost: 10.99.0.<k>:1000 for k 1 or 2 -> 127.0.0.1:(7300 + k). Any other address or port: no value (the SDK
-//                sends as the game asked; the socket is bound to 127.0.0.1, so nothing it sends can leave this PC).
-//   HostToGuest: 127.0.0.1:(7300 + k) for k 1 or 2 -> 10.99.0.<k>:1000. Any other sender: no value (the game is shown
-//                the host's own address; only a process on this PC can reach a socket bound to 127.0.0.1).
+//   GuestToHost: 10.99.0.<k>:1000 for k 1 or 2 -> 127.0.0.1:(7300 + k). Any other address or port: no value.
+//   RouteSend:   what the address hook answers for a sendto (ruling R42): GuestToHost's endpoint when it has one, else
+//                "drop". What enforces "nothing leaves this PC" is this rule together with the SDK's sendto under the
+//                hook (sdk-rp xam_net.cpp NetDll_sendto_entry): an answered send is handed to the OS only as
+//                127.0.0.1:(7300 + k) in network byte order (live::ToSockaddr), and a dropped one is never handed to
+//                the OS. Nothing depends on what the sending socket is bound to.
+//   HostToGuest: 127.0.0.1:(7300 + k) for k 1 or 2 -> 10.99.0.<k>:1000. Any other sender: no value.
+//   ShownSender: what the address hook answers for a recvfrom: HostToGuest's endpoint when it has one, else the sender
+//                as the OS reported it (a reply to such a sender is dropped by RouteSend).
 //   BindHost:    every bind becomes 127.0.0.1 (loopback only); the game's port 1000 becomes 7300 + index; any other port
 //                is kept (0 stays "any free port").
 #pragma once
@@ -36,6 +41,14 @@ uint32_t GuestAddress(int index);  // 10.99.0.<index>
 std::optional<Endpoint> GuestToHost(Endpoint guest);
 std::optional<Endpoint> HostToGuest(Endpoint host);
 Endpoint BindHost(Endpoint guest, int index);
+
+struct SendRoute {
+  bool drop = true;  // true: the datagram is not handed to the OS
+  Endpoint host;     // with drop false: where it goes
+  bool operator==(const SendRoute&) const = default;
+};
+SendRoute RouteSend(Endpoint guest);
+Endpoint ShownSender(Endpoint host);
 
 // The copy's Live id: 0x0009000000000000 + index.
 uint64_t Xuid(int index);
@@ -81,5 +94,56 @@ class SigninSchedule {
   bool pending_ = false;
   uint32_t due_ = 0;
 };
+
+// User 0's sign-in state (built-in answers signin, signin_boot, signin_ui; round 2 of Task 5, ruling R41):
+//   kBoot   signin and signin_boot given: user 0 is signed in to Live (2) from the first call.
+//   kLate   signin_boot skipped, signin and signin_ui given: the SDK answers until the stand-in has delivered the 0xA/1
+//           of an answered sign-in screen (`delivered`), 2 from then on.
+//   kNever  signin skipped, or signin_boot and signin_ui both skipped: the SDK answers always.
+// Users 1 to 3 (and any other user index): the SDK answers always.
+enum class SigninOrder { kNever, kBoot, kLate };
+SigninOrder OrderOf(bool skip_signin, bool skip_signin_boot, bool skip_signin_ui);
+// The answer to XamUserGetSigninState(user): 2, or no value (the SDK's own answer).
+std::optional<uint32_t> SigninAnswer(uint32_t user, SigninOrder order, bool delivered);
+
+// The Live connection notification (built-in answer live_connection; fork: src/xenia/kernel/kernel_state.cc:1092-1105,
+// xbox.h:249, xnet.h:49): kXNotificationLiveConnectionChanged (0x02000001) with X_ONLINE_S_LOGON_CONNECTION_ESTABLISHED
+// (0x001510F0), delivered once:
+//   kBoot   at the first frame step at which the game has a listener whose mask has the Live bit (0x2), as the
+//           reference sends it once per start to the first such listener;
+//   kLate   right after the 0xA/1 of the answered sign-in screen (between it and 9/0). The reference sends nothing at a
+//           later sign-in; it broadcasts the same id and value when its Live connection comes up
+//           (fork: src/xenia/kernel/XLiveAPI.cpp:232-256, from SelectNetworkMode :263-299).
+//   kNever  never (or when the answer is skipped).
+inline constexpr uint32_t kNotifyLiveConnection = 0x02000001;
+inline constexpr uint32_t kLiveConnectionEstablished = 0x001510F0;
+inline constexpr uint32_t kNotifyLiveBit = 0x2;  // a listener's mask bit for the Live area (fork: xbox.h kXNotifyLive)
+
+class LiveConnection {
+ public:
+  LiveConnection() = default;
+  LiveConnection(SigninOrder order, bool skipped) : order_(skipped ? SigninOrder::kNever : order) {}
+  // A frame step: the notification when it is due now (kBoot, a Live listener exists, not yet sent).
+  std::optional<Notification> AtFrame(bool live_listener);
+  // The 0xA/1 of the sign-in screen was just delivered: the notification when it is due now (kLate, not yet sent).
+  std::optional<Notification> AtSignin();
+  bool Sent() const { return sent_; }
+
+ private:
+  SigninOrder order_ = SigninOrder::kNever;
+  bool sent_ = false;
+};
+
+// Which members of the SDK's hook table Install sets (rp_live.cpp), besides the log (rp_log.cpp):
+//   kOff: none (Install is not reached). kLog: after, only with diagnostics. kOn: signin_state, xuid, name, privilege,
+//   net, ui, address and after always (each built-in answer checks its own skip inside its hook; the socket mapping
+//   cannot be skipped), xmsg only when the answers file gave an xmsg line.
+struct Members {
+  bool signin_state = false, xuid = false, name = false, privilege = false, net = false, ui = false, xmsg = false,
+       address = false, after = false;
+  bool operator==(const Members&) const = default;
+};
+enum class InstallMode { kOff, kLog, kOn };
+Members MembersFor(InstallMode mode, bool diag, bool any_xmsg);
 
 }  // namespace doa4::rp

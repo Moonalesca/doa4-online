@@ -25,6 +25,46 @@ Endpoint BindHost(Endpoint guest, int index) {
   return Endpoint{kLoopback, guest.port == kGuestPort ? uint16_t(kHostPortBase + index) : guest.port};
 }
 
+SendRoute RouteSend(Endpoint guest) {
+  if (const std::optional<Endpoint> host = GuestToHost(guest)) return SendRoute{false, *host};
+  return SendRoute{};
+}
+
+Endpoint ShownSender(Endpoint host) { return HostToGuest(host).value_or(host); }
+
+SigninOrder OrderOf(bool skip_signin, bool skip_signin_boot, bool skip_signin_ui) {
+  if (skip_signin) return SigninOrder::kNever;
+  if (!skip_signin_boot) return SigninOrder::kBoot;
+  return skip_signin_ui ? SigninOrder::kNever : SigninOrder::kLate;
+}
+
+std::optional<uint32_t> SigninAnswer(uint32_t user, SigninOrder order, bool delivered) {
+  if (user != 0) return std::nullopt;
+  if (order == SigninOrder::kBoot || (order == SigninOrder::kLate && delivered)) return 2u;
+  return std::nullopt;
+}
+
+std::optional<Notification> LiveConnection::AtFrame(bool live_listener) {
+  if (sent_ || order_ != SigninOrder::kBoot || !live_listener) return std::nullopt;
+  sent_ = true;
+  return Notification{kNotifyLiveConnection, kLiveConnectionEstablished};
+}
+
+std::optional<Notification> LiveConnection::AtSignin() {
+  if (sent_ || order_ != SigninOrder::kLate) return std::nullopt;
+  sent_ = true;
+  return Notification{kNotifyLiveConnection, kLiveConnectionEstablished};
+}
+
+Members MembersFor(InstallMode mode, bool diag, bool any_xmsg) {
+  Members m;
+  if (mode == InstallMode::kLog) m.after = diag;
+  if (mode != InstallMode::kOn) return m;
+  m.signin_state = m.xuid = m.name = m.privilege = m.net = m.ui = m.address = m.after = true;
+  m.xmsg = any_xmsg;
+  return m;
+}
+
 uint64_t Xuid(int index) { return 0x0009000000000000ull + uint64_t(index); }
 
 std::array<uint8_t, 36> XnAddrBytes(int index) {

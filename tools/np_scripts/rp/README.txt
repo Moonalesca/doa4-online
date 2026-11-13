@@ -99,31 +99,44 @@ nothing; a line whose first word is `skip` (lower case) is a skip line; every ot
 "[doa4][RP] answers: <s> skip, <r> result" with exactly these two counts.
 The game's grammar (src/retail/rp_answers.h): lines end at LF, a CR right before it is dropped; outer spaces and tabs are
 dropped; then "skip <name>", "xmsg <app> <message> <result>", "net <export> <result>" or "ui <export> <result>", fields
-separated by spaces and tabs, printable ASCII only, numbers 0x and 1 to 8 hex digits. Built-in answer names: signin, xuid,
-name, privilege, xnaddr, signin_ui (skippable) and socket (not). A bad line, an unknown or unskippable name, an export that
+separated by spaces and tabs, printable ASCII only, numbers 0x and 1 to 8 hex digits. Built-in answer names: signin,
+signin_boot, live_connection, xuid, name, privilege, xnaddr, signin_ui (skippable) and socket (not). "skip signin" means user
+0 is never answered "signed in to Live" (2); "skip signin_boot" means 2 only from the moment the stand-in has delivered the
+sign-in screen's 0xA/1; "skip signin_boot" together with "skip signin_ui" also means never 2. A result-only "ui" line for
+XamShowMessageBoxUI, XamShowMessageBoxUIEx, XamShowKeyboardUI or XamShowDeviceSelectorUI skips the SDK's whole body for that
+call, including any completion the game may wait for (an overlapped result, a notification): the game can then wait
+for ever, so use one only where the log shows the game needs nothing but the result. A bad line, an unknown or unskippable name, an export that
 does not consult that hook, a repeated key or a key a built-in answer covers refuses the whole switch, naming the line.
 For every file the game accepts its counts equal the driver's. Keep answers files plain ASCII with LF or CRLF ends.
 
-The game's own lines (Task 5, build rp5a on)
---------------------------------------------
-game.log, under --rp on: "[doa4][RP] stand-in: <built-in answers given>", with --answers "[doa4][RP] answers: <s> skip,
-<r> result", and after the bind of the game's port succeeds "[doa4][RP] socket: copy <n> guest 10.99.0.<n>:1000 host
-127.0.0.1:<7300 + n>"; under --diag "[doa4][RP] diagnostics on". The mode line ("DOA4_RP=log: ..." or "DOA4_RP=on: ...")
-is printed only once live_calls.log is open.
+The game's own lines (Task 5, builds rp5a and later, on)
+--------------------------------------------------------
+game.log, under --rp on: "[doa4][RP] stand-in: <built-in answers given>", "[doa4][RP] sign-in order: <boot|late|never>"
+(from rp5b), with --answers "[doa4][RP] answers: <s> skip, <r> result", and after the bind of the game's port succeeds
+"[doa4][RP] socket: copy <n> guest 10.99.0.<n>:1000 host 127.0.0.1:<7300 + n>"; under --diag "[doa4][RP] diagnostics on".
+The mode line ("DOA4_RP=log: ..." or "DOA4_RP=on: ...") is printed only once live_calls.log is open.
 out/live_calls.log: the fold's pending counts are written every 600 game frames in every copy (not only at a quit).
 Socket calls answered by the mapping end "standin" and carry the other side: bind "addr=0.0.0.0 port=1000 host=127.0.0.1:
-7301", sendto "to=10.99.0.2:1000 host=127.0.0.1:7302", recvfrom "from=127.0.0.1:7302 guest=10.99.0.2:1000". The stand-in's
-own lines: "stand-in XamShowSigninUI: notify 0x<id> 0x<value>" for each notification it broadcasts (0x9 0x1 at the call,
-0xa 0x1 and 0x9 0x0 twelve frames later, marked "(+12 frames)").
+7301", sendto "to=10.99.0.2:1000 host=127.0.0.1:7302", recvfrom "from=127.0.0.1:7302 guest=10.99.0.2:1000". From rp5b a
+sendto to any other destination is not handed to the OS: its line carries the destination the game gave and ends
+"dropped" ("to=10.99.0.3:1000 -> 0x<length> dropped"; the game is told the bytes went). A recvfrom from a sender the
+mapping does not know shows "from=<sender>" alone and the game is given that sender as it is. Under --rp on a recvfrom's
+"from=" port is the sender's real port (rp5a showed it byte-reversed; without --rp on it still is). The stand-in's own lines:
+"stand-in XamShowSigninUI: notify 0x<id> 0x<value>" for each notification it broadcasts (0x9 0x1 at the call, 0xa 0x1 and
+0x9 0x0 twelve frames later, marked "(+12 frames)"), and from rp5b "stand-in live_connection: notify 0x2000001 0x1510f0"
+(once: marked "(a Live listener exists)" in the boot order, "(+12 frames)" between the 0xa and the 0x9 in the late order).
 Under --diag (src/retail/rp_live.h has the full list), each with the log's "<seq> f=<frame> " prefix, through the fold:
   XNotifyGetNext lines that take a notification carry "id=0x<id> param=0x<value>"; XamShow* and XamUserCheckPrivilege
   lines carry "lr=<8 hex>" (the caller's return address);
   diag watch <name> = 0x<v> (first sample) | = 0x<v> (was 0x<old>) | = unreadable (<why>) | off: <address> is not
-  readable guest memory; watches ui_word (0x830C1CAC), busy_word (0x830CA810), mgr (word at 0x82E6EC10), mgr+16,
-  mgr+4380 at each frame's start, and 69A8.ui_word, 69A8.mgr+16, 69A8.r3+40 (with " r3=@<object>") at each entry of
-  sub_824A69A8;
-  diag enter <sub_824A69A8|sub_824A6218|sub_824A61A8> r3=@<8 hex> r4=@<8 hex> lr=<8 hex>.
+  readable guest memory; watches ui_word (0x830C1CAC), busy_word (0x830CA810), screen_next (0x830CA80C, from rp5b),
+  mgr (word at 0x82E6EC10), mgr+16, mgr+4380 at each frame's start, and 69A8.ui_word, 69A8.mgr+16, 69A8.r3+40 (with
+  " r3=@<object>") at each entry of sub_824A69A8;
+  diag enter <sub_824A69A8|sub_824A6218|sub_824A61A8|sub_8299E8B0> r3=@<8 hex> r4=@<8 hex> lr=<8 hex>.
 A watch sees a value only at its samples: a change and change back between two samples is invisible.
+Triage rule for --diag runs: a diagnostic read checks the page's access and then reads it, so a page another thread frees
+in between can fault. A crash whose faulting address lies inside a diagnostic read is rerun without --diag before it is
+reported as the game's.
 
 The verdict
 -----------

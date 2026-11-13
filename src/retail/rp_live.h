@@ -1,16 +1,25 @@
 // The retail online proof's stand-in for Xbox Live (Task 5) and its diagnostics. The game build only (needs the SDK).
 //
-// Install(switch) runs once from AtStart (rp_log.cpp), after live_calls.log is open and before any guest code:
-//   - with DOA4_RP=on it fills the SDK's hook table (rex/system/xam/live_hooks.h) with the built-in answers of
-//     rp_answers.h less the file's skips, plus the file's result-only answers, and prints
-//     "[doa4][RP] stand-in: <names of the built-in answers given>" and, with a file,
-//     "[doa4][RP] answers: <s> skip, <r> result";
-//   - with DOA4_RP_DIAG=1 (under log or on) it sets the SDK's `after` member for the diagnostic details and switches the
-//     watches on, and prints "[doa4][RP] diagnostics on". Under `log` this is the only member it sets besides the log.
+// Install(switch) runs once from AtStart (rp_log.cpp), after live_calls.log is open and before any guest code. Which
+// members of the SDK's hook table (rex/system/xam/live_hooks.h) it sets is rp_rules.h MembersFor:
+//   - with DOA4_RP=on: the built-in answers of rp_answers.h (each hook checks its own skip) plus the file's result-only
+//     answers, and it prints "[doa4][RP] stand-in: <names of the built-in answers given>",
+//     "[doa4][RP] sign-in order: <boot|late|never>" and, with a file, "[doa4][RP] answers: <s> skip, <r> result";
+//   - with DOA4_RP_DIAG=1 (under log or on) it switches the watches and the details on and prints
+//     "[doa4][RP] diagnostics on"; under `log` the `after` member (for the details) is the only member it sets besides
+//     the log.
+// With DOA4_RP unset, AtStart returns before Install and no member is set; what still runs of this file then is the
+// three hooks on the game's functions at the end of rp_live.cpp: each makes one atomic load (the diagnostics flag, off)
+// and calls the game's function with its registers unchanged.
 // After a bind of the game's port succeeds the game log gets
 //   "[doa4][RP] socket: copy <n> guest 10.99.0.<n>:1000 host 127.0.0.1:<7300 + n>" (none when the bind fails).
+// The socket mapping under `on` (rp_rules.h): a sendto is handed to the OS only as 127.0.0.1:(7300 + k) for a guest
+// destination 10.99.0.<k>:1000 with k 1 or 2; every other sendto is dropped (its call line ends "dropped", the game is
+// told the bytes went); recvfrom shows a sender 127.0.0.1:(7300 + k) as 10.99.0.<k>:1000 and any other as it is.
 // Lines the stand-in itself writes into live_calls.log (through the fold, "<seq> f=<frame> " first):
-//   stand-in XamShowSigninUI: notify 0x<id> 0x<value>     a notification it broadcast (the call's frame, then 12 later)
+//   stand-in XamShowSigninUI: notify 0x<id> 0x<value>[ (+12 frames)]   the sign-in screen's notifications
+//   stand-in live_connection: notify 0x2000001 0x1510f0 (a Live listener exists | +12 frames)
+//                                                                     the Live connection notification (boot / late)
 //
 // Diagnostics (DOA4_RP_DIAG=1 only; without it none of these reads is made). Details on the call's own line:
 //   XNotifyGetNext returning a notification: "id=0x<id> param=0x<value>" (read from the guest's two out pointers after
@@ -25,6 +34,7 @@
 // Watches sampled at the start of every game frame (the frame hook, before the game's frame function):
 //   ui_word      the word at 0x830C1CAC (the system-UI word the notification handler sub_82445300 stores)
 //   busy_word    the word at 0x830CA810 (the third gate of sub_824A6A00)
+//   screen_next  the word at 0x830CA80C (sub_824A6218 stores there the id, r3+20, of the screen it switches to)
 //   mgr          the online manager pointer, the word at 0x82E6EC10
 //   mgr+16       the manager's word at +16 (followed only when mgr passes the check)
 //   mgr+4380     the manager's word at +4336+44 (the logged-on user index of the notification-10 loop)
@@ -33,6 +43,8 @@
 // Entry lines: sub_824A69A8 (folded like any repeated line), sub_824A6218, sub_824A61A8.
 // What a watch cannot see: a value that changes and changes back between two of its samples (a frame apart for the
 // frame watches; one screen update apart for the 69A8 watches); a value written between the sample and its reader.
+// A read checks the page's access and then reads; a page freed by another thread between the two would fault. So a
+// crash whose faulting address is inside a diagnostic read is rerun without --diag before it is reported as the game's.
 #pragma once
 
 #include <cstdint>
@@ -45,5 +57,13 @@ void Install(const Switch& s);
 
 // The frame step (rp::OnFrame): delivers the due notifications, samples the frame watches.
 void OnFrame(uint8_t* base);
+
+// rp_gap.cpp: registers the game's function at 0x8299E8B0 (never registered by the recompile) with the dispatcher and
+// prints "[doa4][RP] function 0x8299E8B0 registered: yes|no (...)". Called by Install under DOA4_RP=on only.
+void RegisterGap();
+
+// The diagnostics' switch and an entry line "diag enter <function> r3=@.. r4=@.. lr=.." (rp_live.cpp).
+bool DiagOn();
+void Entry(const char* function, uint32_t r3, uint32_t r4, uint32_t lr);
 
 }  // namespace doa4::rp::live

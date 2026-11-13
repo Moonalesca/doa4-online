@@ -88,6 +88,7 @@ set(DEADORALIVE4_SOURCES
     src/retail/rp_answers.cpp
     src/retail/rp_rules.cpp
     src/retail/rp_live.cpp
+    src/retail/rp_gap.cpp
 )
 
 if(WIN32)

@@ -7,9 +7,21 @@
 // never 0x0200630A); the port 1000 (0x03E8) whose two bytes differ; the delayed pair asked for on the start frame and
 // on every frame up to the due one.
 
+//
+// Round 2 (ruling R42): the send rule (every send that is not 10.99.0.<k>:1000 for a known k is dropped), the sender
+// shown to the game, the SDK's endpoint conversion to and from the OS's sockaddr_in (sdk-rp
+// include/rex/system/xam/live_endpoint.h, checked on the struct's bytes with values that are not their own reverse:
+// 127.0.0.1:7302 is 7F 00 00 01 and 1C 86), the sign-in rule's truth table, the Live connection notification's
+// moments, and which hook members Install sets per mode.
+
 #include "../../src/retail/rp_rules.h"
 
+#include <winsock2.h>
+
+#include <rex/system/xam/live_endpoint.h>
+
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 static int g_checks = 0;
@@ -113,6 +125,138 @@ int main() {
     // a frame skipped (the hook ran late): the pair comes on the first frame at or after the due one
     CHECK(t.Due(41).empty());
     CHECK(t.Due(45).size() == 2);
+  }
+  {  // sends: only 10.99.0.<k>:1000 for k 1 or 2 goes out, as 127.0.0.1:(7300 + k); everything else is dropped
+    CHECK(RouteSend({0x0A630001u, 1000}) == (SendRoute{false, {0x7F000001u, 7301}}));
+    CHECK(RouteSend({0x0A630002u, 1000}) == (SendRoute{false, {0x7F000001u, 7302}}));
+    const Endpoint dropped[] = {
+        {0x0A630002u, 1001},    // another port
+        {0x0A630002u, 0},       // port 0
+        {0x0A630002u, 0xE803},  // 1000 with its bytes swapped
+        {0x0A630003u, 1000},    // k outside the range (3)
+        {0x0A630000u, 1000},    // k 0
+        {0x0A6300FFu, 1000},    // the guest net's broadcast
+        {0xFFFFFFFFu, 1000},    // the broadcast address
+        {0xC0A8003Eu, 1000},    // a real address (192.168.0.62)
+        {0x08080808u, 1000},    // a public address
+        {0x7F000001u, 7302},    // a host-form address
+        {0x7F000001u, 1000},    // loopback with the game's port
+        {0x0200630Au, 1000},    // 10.99.0.2 with its bytes swapped
+        {0x00000000u, 1000},    // 0.0.0.0
+    };
+    int drops = 0;
+    for (const Endpoint& e : dropped) drops += RouteSend(e) == SendRoute{} ? 1 : 0;
+    CHECK(drops == int(sizeof(dropped) / sizeof(dropped[0])));
+    CHECK(SendRoute{}.drop);
+  }
+  {  // the sender the game is shown: a mapped host endpoint as its guest form, any other sender as it is
+    CHECK(ShownSender({0x7F000001u, 7302}) == (Endpoint{0x0A630002u, 1000}));
+    CHECK(ShownSender({0x7F000001u, 7301}) == (Endpoint{0x0A630001u, 1000}));
+    CHECK(ShownSender({0x7F000001u, 50000}) == (Endpoint{0x7F000001u, 50000}));
+    CHECK(ShownSender({0xC0A8003Eu, 1000}) == (Endpoint{0xC0A8003Eu, 1000}));
+    CHECK(ShownSender({0x7F000001u, 0x861C}) == (Endpoint{0x7F000001u, 0x861C}));  // 7302 reversed: not mapped
+  }
+  {  // the SDK's conversion to and from the OS's sockaddr_in, on bytes
+    namespace live = rex::kernel::xam::live;
+    sockaddr_in s;
+    std::memset(&s, 0xAB, sizeof(s));
+    live::ToSockaddr(rex::kernel::xam::LiveEndpoint{0x7F000001u, 7302}, s);
+    const unsigned char addr[4] = {0x7F, 0x00, 0x00, 0x01};
+    const unsigned char port[2] = {0x1C, 0x86};
+    CHECK(std::memcmp(&s.sin_addr, addr, 4) == 0);
+    CHECK(std::memcmp(&s.sin_port, port, 2) == 0);
+    CHECK(s.sin_family == AF_INET);
+    const unsigned char zero[8] = {};
+    CHECK(std::memcmp(s.sin_zero, zero, 8) == 0);
+    // what the OS's own helpers would make of it, read back as host values
+    CHECK(s.sin_addr.S_un.S_un_b.s_b1 == 127 && s.sin_addr.S_un.S_un_b.s_b4 == 1);
+    // a guest address whose four octets all differ, and a port whose bytes differ
+    live::ToSockaddr(rex::kernel::xam::LiveEndpoint{0x0A630002u, 1000}, s);
+    const unsigned char addr2[4] = {0x0A, 0x63, 0x00, 0x02};
+    const unsigned char port2[2] = {0x03, 0xE8};
+    CHECK(std::memcmp(&s.sin_addr, addr2, 4) == 0);
+    CHECK(std::memcmp(&s.sin_port, port2, 2) == 0);
+    // back: the bytes 7F 00 00 01 / 1C 86 read as 127.0.0.1:7302
+    sockaddr_in r;
+    std::memset(&r, 0, sizeof(r));
+    std::memcpy(&r.sin_addr, addr, 4);
+    std::memcpy(&r.sin_port, port, 2);
+    const rex::kernel::xam::LiveEndpoint e = live::FromSockaddr(r);
+    CHECK(e.address == 0x7F000001u && e.port == 7302);
+    // the round trip through the OS form, then the mapping, gives the guest form
+    live::ToSockaddr(rex::kernel::xam::LiveEndpoint{0x7F000001u, 7301}, s);
+    const rex::kernel::xam::LiveEndpoint back = live::FromSockaddr(s);
+    CHECK(ShownSender({back.address, back.port}) == (Endpoint{0x0A630001u, 1000}));
+  }
+  {  // the sign-in rule: every combination of the three skips and "delivered", for user 0 and users 1 to 3
+    CHECK(OrderOf(false, false, false) == SigninOrder::kBoot);
+    CHECK(OrderOf(false, false, true) == SigninOrder::kBoot);
+    CHECK(OrderOf(false, true, false) == SigninOrder::kLate);
+    CHECK(OrderOf(false, true, true) == SigninOrder::kNever);
+    CHECK(OrderOf(true, false, false) == SigninOrder::kNever);
+    CHECK(OrderOf(true, false, true) == SigninOrder::kNever);
+    CHECK(OrderOf(true, true, false) == SigninOrder::kNever);
+    CHECK(OrderOf(true, true, true) == SigninOrder::kNever);
+    // {skip signin, skip signin_boot, skip signin_ui, delivered} -> user 0 gets 2
+    struct Row {
+      bool skip_signin, skip_boot, skip_ui, delivered, two;
+    };
+    const Row rows[] = {
+        {false, false, false, false, true}, {false, false, false, true, true},   // boot order
+        {false, false, true, false, true},  {false, false, true, true, true},    // boot order without the screen
+        {false, true, false, false, false}, {false, true, false, true, true},    // late order: 2 only once delivered
+        {false, true, true, false, false},  {false, true, true, true, false},    // both skipped: never
+        {true, false, false, false, false}, {true, false, false, true, false},   // skip signin: never
+        {true, false, true, false, false},  {true, false, true, true, false},
+        {true, true, false, false, false},  {true, true, false, true, false},
+        {true, true, true, false, false},   {true, true, true, true, false},
+    };
+    int right0 = 0, right_other = 0;
+    for (const Row& r : rows) {
+      const SigninOrder o = OrderOf(r.skip_signin, r.skip_boot, r.skip_ui);
+      const std::optional<uint32_t> a = SigninAnswer(0, o, r.delivered);
+      if (r.two ? (a && *a == 2) : !a) ++right0;
+      for (uint32_t user : {1u, 2u, 3u, 0xFFu}) right_other += SigninAnswer(user, o, r.delivered) ? 0 : 1;
+    }
+    CHECK(right0 == 16);
+    CHECK(right_other == 64);
+  }
+  {  // the Live connection notification: once, at its order's moment only
+    const Notification live{0x02000001u, 0x001510F0u};
+    LiveConnection boot(SigninOrder::kBoot, false);
+    CHECK(!boot.AtSignin());
+    CHECK(!boot.AtFrame(false));
+    CHECK(boot.AtFrame(true) == live);
+    CHECK(boot.Sent());
+    CHECK(!boot.AtFrame(true));
+    CHECK(!boot.AtSignin());
+    LiveConnection late(SigninOrder::kLate, false);
+    CHECK(!late.AtFrame(true));
+    CHECK(late.AtSignin() == live);
+    CHECK(!late.AtSignin());
+    CHECK(!late.AtFrame(true));
+    LiveConnection never(SigninOrder::kNever, false);
+    CHECK(!never.AtFrame(true) && !never.AtSignin());
+    LiveConnection skipped_boot(SigninOrder::kBoot, true), skipped_late(SigninOrder::kLate, true);
+    CHECK(!skipped_boot.AtFrame(true) && !skipped_late.AtSignin() && !skipped_late.AtFrame(true));
+    CHECK(kNotifyLiveBit == 0x2u);
+  }
+  {  // the hook members Install sets, per mode, diagnostics and xmsg lines
+    const Members none{};
+    Members after_only;
+    after_only.after = true;
+    Members on;
+    on.signin_state = on.xuid = on.name = on.privilege = on.net = on.ui = on.address = on.after = true;
+    Members on_xmsg = on;
+    on_xmsg.xmsg = true;
+    for (bool x : {false, true}) {
+      CHECK(MembersFor(InstallMode::kOff, false, x) == none);
+      CHECK(MembersFor(InstallMode::kOff, true, x) == none);
+      CHECK(MembersFor(InstallMode::kLog, false, x) == none);
+      CHECK(MembersFor(InstallMode::kLog, true, x) == after_only);
+      CHECK(MembersFor(InstallMode::kOn, false, x) == (x ? on_xmsg : on));
+      CHECK(MembersFor(InstallMode::kOn, true, x) == (x ? on_xmsg : on));
+    }
   }
 
   if (g_failures == 0) {

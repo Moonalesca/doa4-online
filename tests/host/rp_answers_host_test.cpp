@@ -60,17 +60,24 @@ static bool Refused(std::string_view bytes, int line, std::string_view why) {
 }
 
 int main() {
-  {  // the built-in table: seven names, unique, each found; only socket cannot be skipped
+  {  // the built-in table: nine names (round 2 added signin_boot and live_connection), unique, each found; only socket
+     // cannot be skipped
     std::set<std::string_view> names;
     for (const auto& b : doa4::rp::kBuiltIns) names.insert(b.name);
-    CHECK(names.size() == 7);
-    for (const char* n : {"signin", "xuid", "name", "privilege", "xnaddr", "signin_ui", "socket"}) {
+    CHECK(names.size() == 9);
+    for (const char* n : {"signin", "signin_boot", "live_connection", "xuid", "name", "privilege", "xnaddr", "signin_ui",
+                          "socket"}) {
       const auto* b = doa4::rp::FindBuiltIn(n);
       CHECK(b != nullptr && b->name == n);
       CHECK(b != nullptr && b->skippable == (std::string_view(n) != "socket"));
     }
     CHECK(doa4::rp::FindBuiltIn("Signin") == nullptr);
     CHECK(doa4::rp::FindBuiltIn("") == nullptr);
+    // the two new names are skippable from a file, alone and together, and counted as skips
+    const doa4::rp::Answers both = doa4::rp::ParseAnswers("skip signin_boot\nskip live_connection\nskip signin_ui\n");
+    CHECK(both.problem.empty() && both.Skipped("signin_boot") && both.Skipped("live_connection") &&
+          both.Counts() == Counts(3, 0));
+    CHECK(doa4::rp::ParseAnswers("skip signin_boot\nskip signin_boot\n").problem.find("repeated") != std::string::npos);
   }
   {  // agreement with the driver's answer_counts: CRLF ends, indented lines, an indented comment, a tab comment, blank
      // lines of spaces and tabs, a last line without an end. answer_counts gives (2, 3) for these exact bytes (checked

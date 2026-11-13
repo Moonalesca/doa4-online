@@ -4,7 +4,14 @@
 // asks it which answers stand.
 //
 // Built-in answers (kBuiltIns, the one table the file's check and the hooks both use):
-//   signin     XamUserGetSigninState: 2 (signed in to Live) for user 0; users 1 to 3 as the SDK answers
+//   signin     XamUserGetSigninState: 2 (signed in to Live) for user 0; users 1 to 3 as the SDK answers. Skipped:
+//              never 2 (the SDK answers every call).
+//   signin_boot  with signin: 2 from the first call (a console signed in at boot). Skipped: the SDK answers until the
+//              stand-in has delivered the 0xA/1 of an answered sign-in screen (signin_ui), 2 from then on; skipped
+//              together with signin_ui: never 2. The rule is rp_rules.h SigninAnswer.
+//   live_connection  the Live connection notification 0x02000001 with 0x001510F0 ("connection established"), once:
+//              at the first frame step with a Live listener (boot order) or right after the sign-in screen's 0xA/1
+//              (late order); never when the state is never 2 (rp_rules.h LiveConnection)
 //   xuid       XamUserGetXUID: 0x0009000000000000 + index for user 0
 //   name       XamUserGetName: the switch's name for user 0
 //   privilege  XamUserCheckPrivilege: granted (1) for user 0
@@ -49,8 +56,10 @@ struct BuiltIn {
   std::array<std::string_view, 3> exports;  // the exports it answers ("" for unused slots)
 };
 
-inline constexpr std::array<BuiltIn, 7> kBuiltIns = {{
+inline constexpr std::array<BuiltIn, 9> kBuiltIns = {{
     {"signin", true, "", {"XamUserGetSigninState", "", ""}},
+    {"signin_boot", true, "", {"XamUserGetSigninState", "", ""}},
+    {"live_connection", true, "", {"", "", ""}},
     {"xuid", true, "", {"XamUserGetXUID", "", ""}},
     {"name", true, "", {"XamUserGetName", "", ""}},
     {"privilege", true, "", {"XamUserCheckPrivilege", "", ""}},

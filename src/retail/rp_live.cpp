@@ -1,8 +1,10 @@
 // The retail online proof's stand-in for Xbox Live and its diagnostics (rp_live.h). The game build only.
 //
 // Hooks run on whichever guest thread made the call. One mutex (State::mu) guards the stand-in's shared state; it is
-// never held across a call back into the SDK (BroadcastNotification) or across a log write: lines and notifications
-// are collected under it and sent after it is released.
+// never held across BroadcastNotification or across a log write: lines and notifications are collected under it and
+// sent after it is released. The diagnostics' memory checks (Mapped: Memory::LookupHeap and
+// BaseHeap::QueryRangeAccess, which take the memory's own lock) do run under it, so the lock order is State::mu, then
+// the memory's lock; nothing here takes them the other way round.
 #include "rp_live.h"
 
 #include <atomic>
@@ -38,6 +40,7 @@ namespace xam = rex::kernel::xam;
 
 constexpr uint32_t kUiWord = 0x830C1CAC;
 constexpr uint32_t kBusyWord = 0x830CA810;
+constexpr uint32_t kScreenNext = 0x830CA80C;  // sub_824A6218 stores the screen id it switches to here (r3+20)
 constexpr uint32_t kManagerPtr = 0x82E6EC10;
 constexpr uint32_t kErrorAccessDenied = 0x5;
 
@@ -56,9 +59,16 @@ struct State {
   int index = 0;
   std::string name;
   Answers answers;
+  SigninOrder order = SigninOrder::kNever;  // written once in Install, before guest code
   SigninSchedule schedule;
+  LiveConnection live;
+  // The late order's flag: set by the frame step right before it broadcasts the sign-in screen's 0xA/1 (OnFrame).
+  std::atomic<bool> signin_delivered{false};
+  // A listener with the Live bit in its mask exists (set by AfterHook on XamNotifyCreateListener's success).
+  std::atomic<bool> live_listener{false};
   // diagnostics (under mu)
   Watch ui_word{"ui_word"}, busy_word{"busy_word"}, mgr{"mgr"}, mgr16{"mgr+16"}, mgr4380{"mgr+4380"};
+  Watch screen_next{"screen_next"};
   Watch s_ui_word{"69A8.ui_word"}, s_mgr16{"69A8.mgr+16"}, s_obj40{"69A8.r3+40"};
 };
 State& St() {
@@ -145,11 +155,16 @@ void Emit(const std::vector<std::string>& lines) {
   for (const std::string& l : lines) rp::LogLine(l);
 }
 
-void Broadcast(const std::vector<Notification>& notes, const char* why) {
+// The answer a notification belongs to, for its log line.
+const char* Source(const Notification& n) {
+  return n.id == kNotifyLiveConnection ? "live_connection" : "XamShowSigninUI";
+}
+
+void Broadcast(const std::vector<Notification>& notes, const std::string& why) {
   auto* ks = rex::system::kernel_state();
   for (const Notification& n : notes) {
     if (ks) ks->BroadcastNotification(n.id, n.value);
-    rp::LogLine(fmt::format("stand-in XamShowSigninUI: notify {:#x} {:#x}{}", n.id, n.value, why));
+    rp::LogLine(fmt::format("stand-in {}: notify {:#x} {:#x}{}", Source(n), n.id, n.value, why));
   }
 }
 
@@ -157,8 +172,8 @@ void Broadcast(const std::vector<Notification>& notes, const char* why) {
 
 std::optional<uint32_t> SigninState(uint32_t user) {
   State& s = St();
-  if (user != 0 || s.answers.Skipped("signin")) return std::nullopt;
-  return 2u;  // signed in to Live
+  // acquire: pairs with the frame step's release store, made before the 0xA/1 is queued (OnFrame)
+  return SigninAnswer(user, s.order, s.signin_delivered.load(std::memory_order_acquire));
 }
 
 std::optional<uint64_t> XuidHook(uint32_t user) {
@@ -218,23 +233,28 @@ std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t, uint3
   return std::nullopt;
 }
 
-std::optional<xam::LiveEndpoint> AddressHook(xam::LiveRoute route, xam::LiveEndpoint e) {
+xam::LiveAddress Use(Endpoint e) {
+  return xam::LiveAddress{xam::LiveAddressKind::kUse, xam::LiveEndpoint{e.address, e.port}};
+}
+
+// The socket mapping (built-in answer socket, never skipped): every route gets an answer.
+xam::LiveAddress AddressHook(xam::LiveRoute route, xam::LiveEndpoint e) {
   const Endpoint in{e.address, e.port};
-  std::optional<Endpoint> out;
   switch (route) {
-    case xam::LiveRoute::kBind:
-      out = BindHost(in, St().index);
-      t_bound_port = out->port;
-      break;
-    case xam::LiveRoute::kSendTo:
-      out = GuestToHost(in);
-      break;
+    case xam::LiveRoute::kBind: {
+      const Endpoint out = BindHost(in, St().index);
+      t_bound_port = out.port;
+      return Use(out);
+    }
+    case xam::LiveRoute::kSendTo: {
+      const SendRoute r = RouteSend(in);
+      if (r.drop) return xam::LiveAddress{xam::LiveAddressKind::kDrop, {}};
+      return Use(r.host);
+    }
     case xam::LiveRoute::kRecvFrom:
-      out = HostToGuest(in);
-      break;
+      return Use(ShownSender(in));
   }
-  if (!out) return std::nullopt;
-  return xam::LiveEndpoint{out->address, out->port};
+  return {};
 }
 
 std::string AfterHook(std::string_view name, std::span<const uint32_t> args, uint32_t result, uint32_t lr) {
@@ -245,6 +265,11 @@ std::string AfterHook(std::string_view name, std::span<const uint32_t> args, uin
     if (result == 0 && port == kHostPortBase + index) {
       REXLOG_INFO("[doa4][RP] socket: copy {} guest 10.99.0.{}:{} host 127.0.0.1:{}", index, index, kGuestPort, port);
     }
+  }
+  // (mask, ...) -> a listener handle, 0 on failure: the Live connection notification waits for a Live listener
+  if (g_on.load(std::memory_order_relaxed) && name == "XamNotifyCreateListener" && result != 0 && !args.empty() &&
+      (args[0] & kNotifyLiveBit) != 0) {
+    St().live_listener.store(true, std::memory_order_release);
   }
   if (!g_diag.load(std::memory_order_relaxed)) return {};
   if (name == "XNotifyGetNext") {
@@ -289,28 +314,35 @@ void AtEntry(const char* function, uint32_t r3, uint32_t r4, uint32_t lr) {
 void Install(const Switch& sw) {
   State& s = St();
   xam::LiveHooks& h = xam::live_hooks();
+  const InstallMode mode =
+      sw.mode == Mode::kOn ? InstallMode::kOn : sw.mode == Mode::kLog ? InstallMode::kLog : InstallMode::kOff;
+  const Members m = MembersFor(mode, sw.diag, !sw.answers.xmsg.empty());
   if (sw.diag) {
     g_diag.store(true, std::memory_order_release);
-    h.after = AfterHook;
     REXLOG_INFO("[doa4][RP] diagnostics on");
   }
-  if (sw.mode != Mode::kOn) return;
-  {
+  if (mode == InstallMode::kOn) {
     std::lock_guard<std::mutex> lock(s.mu);
     s.index = sw.index;
     s.name = sw.name;
     s.answers = sw.answers;
+    s.order = OrderOf(sw.answers.Skipped("signin"), sw.answers.Skipped("signin_boot"),
+                      sw.answers.Skipped("signin_ui"));
+    s.live = LiveConnection(s.order, sw.answers.Skipped("live_connection"));
+    g_on.store(true, std::memory_order_release);
   }
-  g_on.store(true, std::memory_order_release);
-  h.signin_state = SigninState;
-  h.xuid = XuidHook;
-  h.name = NameHook;
-  h.privilege = PrivilegeHook;
-  h.net = NetHook;
-  h.ui = UiHook;
-  if (!sw.answers.xmsg.empty()) h.xmsg = XmsgHook;
-  h.address = AddressHook;
-  h.after = AfterHook;  // the socket line (and the diagnostics' details when g_diag)
+  // The members MembersFor names (rp_rules.h), each with its hook.
+  if (m.signin_state) h.signin_state = SigninState;
+  if (m.xuid) h.xuid = XuidHook;
+  if (m.name) h.name = NameHook;
+  if (m.privilege) h.privilege = PrivilegeHook;
+  if (m.net) h.net = NetHook;
+  if (m.ui) h.ui = UiHook;
+  if (m.xmsg) h.xmsg = XmsgHook;
+  if (m.address) h.address = AddressHook;
+  if (m.after) h.after = AfterHook;  // the socket line and the Live listener (on), the diagnostics' details (diag)
+  if (mode != InstallMode::kOn) return;
+  RegisterGap();  // rp_gap.cpp: 0x8299E8B0, under `on` only
   std::string given;
   for (const BuiltIn& b : kBuiltIns) {
     if (sw.answers.Skipped(b.name)) continue;
@@ -318,6 +350,9 @@ void Install(const Switch& sw) {
     given += b.name;
   }
   REXLOG_INFO("[doa4][RP] stand-in: {}", given);
+  REXLOG_INFO("[doa4][RP] sign-in order: {}", s.order == SigninOrder::kBoot   ? "boot"
+                                              : s.order == SigninOrder::kLate ? "late"
+                                                                              : "never");
   if (!sw.answers_file.empty()) {
     const auto [skip, result] = sw.answers.Counts();
     REXLOG_INFO("[doa4][RP] answers: {} skip, {} result", skip, result);
@@ -327,13 +362,21 @@ void Install(const Switch& sw) {
 void OnFrame(uint8_t*) {
   State& s = St();
   std::vector<Notification> due;
+  std::optional<Notification> live_now;
   std::vector<std::string> out;
   {
     std::lock_guard<std::mutex> lock(s.mu);
-    if (g_on.load(std::memory_order_relaxed)) due = s.schedule.Due(doa4::intro_skip::Frames());
+    if (g_on.load(std::memory_order_relaxed)) {
+      due = s.schedule.Due(doa4::intro_skip::Frames());  // {0xA/1, 9/0} or empty
+      if (!due.empty()) {
+        if (const auto n = s.live.AtSignin()) due.insert(due.begin() + 1, *n);  // late order: right after 0xA/1
+      }
+      live_now = s.live.AtFrame(s.live_listener.load(std::memory_order_acquire));  // boot order
+    }
     if (g_diag.load(std::memory_order_relaxed)) {
       SampleFixed(s.ui_word, kUiWord, out);
       SampleFixed(s.busy_word, kBusyWord, out);
+      SampleFixed(s.screen_next, kScreenNext, out);
       SampleFixed(s.mgr, kManagerPtr, out);
       std::string why16, why4380;
       const std::optional<uint32_t> m16 = s.mgr.off ? std::nullopt : ManagerWord(16, why16);
@@ -345,7 +388,13 @@ void OnFrame(uint8_t*) {
     }
   }
   Emit(out);
-  if (!due.empty()) Broadcast(due, fmt::format(" (+{} frames)", kSigninUiDelay).c_str());
+  if (live_now) Broadcast({*live_now}, " (a Live listener exists)");
+  if (!due.empty()) {
+    // Before the 0xA/1 is queued: a state call made after the game takes it sees the flag (the queue's lock orders the
+    // store before the game's dequeue; SigninState loads it with acquire).
+    s.signin_delivered.store(true, std::memory_order_release);
+    Broadcast(due, fmt::format(" (+{} frames)", kSigninUiDelay));
+  }
 }
 
 bool DiagOn() { return g_diag.load(std::memory_order_relaxed); }
