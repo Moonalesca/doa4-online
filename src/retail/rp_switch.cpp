@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <string_view>
 #include <system_error>
@@ -27,9 +28,10 @@ bool AllDigits(std::string_view v) {
   return true;
 }
 
-// Digits only, at most 9 of them (no overflow), as a number.
+// Canonical decimal: digits only, no leading zero (the single digit 0 is zero), at most 9 of them (no overflow).
 std::optional<uint32_t> Number(std::string_view v) {
   if (!AllDigits(v) || v.size() > 9) return std::nullopt;
+  if (v.size() > 1 && v[0] == '0') return std::nullopt;
   uint32_t n = 0;
   for (char c : v) n = n * 10 + uint32_t(c - '0');
   return n;
@@ -49,9 +51,15 @@ bool ValidName(std::string_view v) {
 std::string FolderProblem(const std::string& dir) {
   namespace fs = std::filesystem;
   std::error_code ec;
-  const fs::path path(std::u8string(dir.begin(), dir.end()));  // the value is UTF-8
-  if (!fs::exists(path, ec)) return "DOA4_RP_DIR=" + dir + " does not exist";
-  if (!fs::is_directory(path, ec)) return "DOA4_RP_DIR=" + dir + " is not a folder";
+  const std::string shown = "DOA4_RP_DIR=" + Printable(dir);
+  fs::path path;
+  try {
+    path = fs::path(std::u8string(dir.begin(), dir.end()));  // the value is UTF-8; other bytes throw here
+  } catch (const std::exception&) {
+    return shown + " is not a path";
+  }
+  if (!fs::exists(path, ec)) return shown + " does not exist";
+  if (!fs::is_directory(path, ec)) return shown + " is not a folder";
   const fs::path probe = path / (".rp_write_probe_" + std::to_string(RP_GETPID()));
   FILE* f = nullptr;
 #ifdef _WIN32
@@ -59,13 +67,29 @@ std::string FolderProblem(const std::string& dir) {
 #else
   f = std::fopen(probe.c_str(), "wb");
 #endif
-  if (!f) return "DOA4_RP_DIR=" + dir + " takes no new file";
+  if (!f) return shown + " takes no new file";
   std::fclose(f);
   fs::remove(probe, ec);
   return {};
 }
 
 }  // namespace
+
+std::string Printable(std::string_view value) {
+  static const char kHex[] = "0123456789ABCDEF";
+  std::string out;
+  for (char c : value) {
+    const unsigned char b = static_cast<unsigned char>(c);
+    if (b >= 0x20 && b <= 0x7E) {
+      out += c;
+    } else {
+      out += "\\x";
+      out += kHex[b >> 4];
+      out += kHex[b & 0xF];
+    }
+  }
+  return out;
+}
 
 Switch Parse(const std::function<std::string(const char*)>& env) {
   std::vector<std::string> problems;
@@ -75,7 +99,7 @@ Switch Parse(const std::function<std::string(const char*)>& env) {
   if (hash == "1") {
     s.hash_session = true;
   } else if (!hash.empty()) {
-    problems.push_back("DOA4_RP_HASH_SESSION=" + hash + " is not 1");
+    problems.push_back("DOA4_RP_HASH_SESSION=" + Printable(hash) + " is not 1");
   }
 
   const std::string mode = env("DOA4_RP");
@@ -84,7 +108,7 @@ Switch Parse(const std::function<std::string(const char*)>& env) {
   } else if (mode == "on") {
     s.mode = Mode::kOn;
   } else if (!mode.empty()) {
-    problems.push_back("DOA4_RP=" + mode + " is not log or on");
+    problems.push_back("DOA4_RP=" + Printable(mode) + " is not log or on");
   }
 
   if (s.mode == Mode::kOn) {
@@ -93,7 +117,7 @@ Switch Parse(const std::function<std::string(const char*)>& env) {
       s.index = index[0] - '0';
     } else {
       problems.push_back(index.empty() ? "DOA4_RP_INDEX is missing (1 or 2)"
-                                       : "DOA4_RP_INDEX=" + index + " is not 1 or 2");
+                                       : "DOA4_RP_INDEX=" + Printable(index) + " is not 1 or 2");
     }
 
     const std::string name = env("DOA4_RP_NAME");
@@ -101,7 +125,7 @@ Switch Parse(const std::function<std::string(const char*)>& env) {
       s.name = name;
     } else {
       problems.push_back(name.empty() ? "DOA4_RP_NAME is missing (A-Z, 0-9, 1 to 15 characters)"
-                                      : "DOA4_RP_NAME=" + name + " is not A-Z, 0-9, 1 to 15 characters");
+                                      : "DOA4_RP_NAME=" + Printable(name) + " is not A-Z, 0-9, 1 to 15 characters");
     }
 
     const std::string dir = env("DOA4_RP_DIR");
@@ -118,7 +142,7 @@ Switch Parse(const std::function<std::string(const char*)>& env) {
       if (n && *n >= 1 && *n <= 999) {
         s.ping_ms = int(*n);
       } else {
-        problems.push_back("DOA4_RP_PING=" + ping + " is not 1 to 999");
+        problems.push_back("DOA4_RP_PING=" + Printable(ping) + " is not 1 to 999");
       }
     }
 
@@ -126,14 +150,14 @@ Switch Parse(const std::function<std::string(const char*)>& env) {
       if (const std::optional<uint32_t> n = Number(poke)) {
         s.poke_frame = *n;
       } else {
-        problems.push_back("DOA4_RP_POKE=" + poke + " is not a frame number");
+        problems.push_back("DOA4_RP_POKE=" + Printable(poke) + " is not a frame number");
       }
     }
 
     if (const std::string stats = env("DOA4_RP_STATS"); stats == "empty") {
       s.stats_empty = true;
     } else if (!stats.empty() && stats != "keep") {
-      problems.push_back("DOA4_RP_STATS=" + stats + " is not keep or empty");
+      problems.push_back("DOA4_RP_STATS=" + Printable(stats) + " is not keep or empty");
     }
   }
 

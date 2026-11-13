@@ -15,6 +15,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -54,6 +55,19 @@ static Switch Run(const Env& env) {
 }
 
 static bool Names(const Switch& s, const char* variable) { return s.problem.find(variable) != std::string::npos; }
+
+// Parse, with an exception turned into a FAIL line instead of the end of the run (M1: no environment value may end the
+// game at start). True when Parse threw.
+static bool Threw(const std::map<std::string, std::string>& env, Switch* out) {
+  try {
+    *out = Run(env);
+    return false;
+  } catch (const std::exception& e) {
+    std::printf("  Parse threw: %s\n", e.what());
+    std::fflush(stdout);
+    return true;
+  }
+}
 
 // A refusal: kOff, a problem naming `variable`, and nothing of the parsed values kept.
 static bool Refused(const Switch& s, const char* variable) {
@@ -116,6 +130,7 @@ int main() {
     CHECK(Refused(Run(with("DOA4_RP_NAME", "PLAYER[")), "DOA4_RP_NAME"));  // '[' just above 'Z'
     CHECK(Refused(Run(with("DOA4_RP_NAME", "PLAYER/")), "DOA4_RP_NAME"));  // '/' just below '0'
     CHECK(Refused(Run(with("DOA4_RP_NAME", "PLAYER:")), "DOA4_RP_NAME"));  // ':' just above '9'
+    CHECK(Refused(Run(with("DOA4_RP_NAME", "CAF" + std::string(1, char(0xC9)))), "DOA4_RP_NAME=CAF\\xC9 is not"));
     const Switch fifteen = Run(with("DOA4_RP_NAME", "ABCDEFGHIJKLMNO"));
     CHECK(fifteen.mode == Mode::kOn && fifteen.name == "ABCDEFGHIJKLMNO");
     const Switch one = Run(with("DOA4_RP_NAME", "Z"));
@@ -133,6 +148,20 @@ int main() {
     CHECK(Refused(Run(with("DOA4_RP_DIR", missing)), "DOA4_RP_DIR"));
     CHECK(Refused(Run(with("DOA4_RP_DIR", file)), "DOA4_RP_DIR"));
     CHECK(Refused(Run(without("DOA4_RP_DIR")), "DOA4_RP_DIR"));
+    // a value that cannot be turned into a path (bytes that are not UTF-8) is a refusal, never an exception (M1); the
+    // problem text shows such bytes as \xHH, so the line that prints it is plain ASCII
+    for (const std::string& tail : {std::string(1, char(0xE9)), std::string(1, char(0x80)), std::string(1, char(0xC3))}) {
+      Switch s;
+      const bool threw = Threw(with("DOA4_RP_DIR", meet + "/caf" + tail), &s);
+      CHECK(!threw);
+      CHECK(!threw && Refused(s, "DOA4_RP_DIR") && Names(s, "is not a path"));
+      CHECK(!threw && s.problem.find(tail) == std::string::npos);
+    }
+    {
+      Switch s;
+      const bool threw = Threw(with("DOA4_RP_DIR", meet + "/caf" + std::string(1, char(0xE9))), &s);
+      CHECK(!threw && Names(s, "/caf\\xE9 is not a path"));
+    }
     // the write probe leaves nothing behind
     size_t left = 0;
     for (auto it = fs::directory_iterator(meet, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) ++left;
@@ -148,6 +177,10 @@ int main() {
     CHECK(p1.mode == Mode::kOn && p1.ping_ms == 1);
     const Switch p999 = Run(with("DOA4_RP_PING", "999"));
     CHECK(p999.mode == Mode::kOn && p999.ping_ms == 999);
+    // canonical decimal only (fix round 1, M5): no leading zero, like DOA4_RP_INDEX=01
+    CHECK(Refused(Run(with("DOA4_RP_PING", "010")), "DOA4_RP_PING"));
+    CHECK(Refused(Run(with("DOA4_RP_PING", "000000999")), "DOA4_RP_PING"));
+    CHECK(Refused(Run(with("DOA4_RP_PING", "01")), "DOA4_RP_PING"));
   }
   {  // the poke: a frame number, default none
     const Switch p = Run(with("DOA4_RP_POKE", "600"));
@@ -155,6 +188,14 @@ int main() {
     CHECK(Refused(Run(with("DOA4_RP_POKE", "abc")), "DOA4_RP_POKE"));
     CHECK(Refused(Run(with("DOA4_RP_POKE", "-5")), "DOA4_RP_POKE"));
     CHECK(Refused(Run(with("DOA4_RP_POKE", "12x")), "DOA4_RP_POKE"));
+    // the single digit 0 is frame 0; any other leading zero is refused (M5)
+    const Switch p0 = Run(with("DOA4_RP_POKE", "0"));
+    CHECK(p0.mode == Mode::kOn && p0.poke_frame.has_value() && *p0.poke_frame == 0u);
+    CHECK(Refused(Run(with("DOA4_RP_POKE", "00")), "DOA4_RP_POKE"));
+    CHECK(Refused(Run(with("DOA4_RP_POKE", "0600")), "DOA4_RP_POKE"));
+    const Switch p9 = Run(with("DOA4_RP_POKE", "999999999"));  // nine digits: the largest accepted
+    CHECK(p9.mode == Mode::kOn && p9.poke_frame.has_value() && *p9.poke_frame == 999999999u);
+    CHECK(Refused(Run(with("DOA4_RP_POKE", "1000000000")), "DOA4_RP_POKE"));  // ten digits
   }
   {  // the stats: keep (default) or empty
     const Switch keep = Run(with("DOA4_RP_STATS", "keep"));
@@ -167,6 +208,11 @@ int main() {
   {  // DOA4_RP itself: anything but log and on is refused
     CHECK(Refused(Run({{"DOA4_RP", "yes"}}), "DOA4_RP"));
     CHECK(Refused(Run(with("DOA4_RP", "ON")), "DOA4_RP"));
+    // exact words only (M5): no other case, no surrounding space
+    CHECK(Refused(Run({{"DOA4_RP", "LOG"}}), "DOA4_RP=LOG"));
+    CHECK(Refused(Run({{"DOA4_RP", " log"}}), "DOA4_RP= log"));
+    CHECK(Refused(Run({{"DOA4_RP", "log "}}), "DOA4_RP=log "));
+    CHECK(Refused(Run(with("DOA4_RP", "on ")), "DOA4_RP=on "));
     // `on` without the required values: refused, naming each one missing
     const Switch bare = Run({{"DOA4_RP", "on"}});
     CHECK(Refused(bare, "DOA4_RP_INDEX") && Names(bare, "DOA4_RP_NAME") && Names(bare, "DOA4_RP_DIR"));
