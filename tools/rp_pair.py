@@ -35,6 +35,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -290,12 +291,15 @@ def root_forms(roots):
     return list(dict.fromkeys(out))
 
 
-def user_save_problem(path, roots):
+def user_save_problem(path, roots, source=False):
     """None if `path` is not the user's save folder <root>/userdata of any of `roots`, nor inside one; else why (R12, rule E).
     The text of `path` must first pass spelling_problem. It is then resolved (made absolute, '..' removed, symbolic links and
     junctions followed one at a time, each step's text passing spelling_problem too) and compared case-insensitively against
     every root in both of its forms (root_forms: as spelled and resolved). The user's folder is never opened: each candidate
-    is compared by text before any of its components is looked at."""
+    is compared by text before any of its components is looked at.
+    source=True, for a save source (--userdata, --userdata-1, --userdata-2 or the default; rule H of fix round 3): each step
+    is also refused when either form of either root's userdata lies inside it (the step holds the save: the root, any of its
+    ancestors, the drive root), by the same text comparison, so nothing under the save is opened for this either."""
     users = [(_key(os.path.join(r, "userdata")), os.path.join(r, "userdata")) for r in root_forms(roots)]
     why = spelling_problem(path)
     if why:
@@ -309,6 +313,9 @@ def user_save_problem(path, roots):
         for user, shown in users:
             if k == user or k.startswith(user.rstrip(os.sep) + os.sep):
                 return f"the user's save folder {shown} or a folder inside it (refused before anything is copied, listed or created)"
+            if source and user.startswith(k.rstrip(os.sep) + os.sep):
+                return (f"{'it' if step == 0 else f'through a link it is {p}, which'} contains the user's save folder {shown} (a save "
+                        "source must not hold the save; refused before anything is copied, listed or created)")
         q = _one_link(p)
         if q is None:
             return None
@@ -318,8 +325,10 @@ def user_save_problem(path, roots):
 
 def path_refusals(a):
     """{option: why} for every path option (PATH_OPTIONS) the guard refuses: the value's text as the caller gave it (a.given)
-    must pass spelling_problem, and the value must not be, or be inside, the user's save (user_save_problem). Nothing is
-    read, created or started before this; nothing in the user's folder is opened by it."""
+    must pass spelling_problem, and the value must not be, or be inside, the user's save (user_save_problem); a save source
+    (SOURCE_OPTIONS) must not contain it either (H). The default save source, when a copy that runs uses it, is checked like a
+    given one under the key DEFAULT_SOURCE (J). Nothing is read, created or started before this; nothing in the user's folder
+    is opened by it."""
     given = getattr(a, "given", {})
     roots = save_roots()
     out = {}
@@ -327,10 +336,108 @@ def path_refusals(a):
         value = getattr(a, opt, None)
         if value is None:
             continue
-        why = spelling_problem(given.get(opt, value)) or user_save_problem(value, roots)
+        why = spelling_problem(given.get(opt, value)) or user_save_problem(value, roots, source=opt in SOURCE_OPTIONS)
         if why:
             out[opt] = why
+    src = default_source(a)
+    if src is not None:
+        why = spelling_problem(src) or user_save_problem(src, roots, source=True)
+        if why:
+            out[DEFAULT_SOURCE] = why
     return out
+
+
+# The options that name a save source (the folder a copy's save is copied from), and the key of the default one (H, J).
+SOURCE_OPTIONS = ("userdata", "userdata_1", "userdata_2")
+DEFAULT_SOURCE = "default_source"
+SOURCE_LIMIT = 2000  # the entries (files and folders together) a save source may hold: a game save holds a handful (I)
+
+
+def default_source(a):
+    """<DOA4_ROOT>/np_phase0/ud_pristine when a copy that runs takes its save from it (no --userdata, and that copy has no
+    --userdata-N of its own), else None."""
+    if getattr(a, "userdata", None) is not None:
+        return None
+    copies = (1,) if getattr(a, "solo", False) else (1, 2)
+    if all(getattr(a, f"userdata_{n}", None) is not None for n in copies):
+        return None
+    return os.path.join(np_run.DOA4_ROOT, "np_phase0", "ud_pristine")
+
+
+class SourceChanged(Exception):
+    """The copy of a save source met an entry its walk did not see (a link or a second name put in after the walk, or more
+    entries than the limit): the copy stops there, before any copy of the game is started."""
+
+
+def entry_problem(entry):
+    """(why, is a folder) for one entry (an os.DirEntry) of a save source, no link followed (I); why is None for a plain file
+    or folder. Refused: a reparse point of any kind, by the reparse-point bit of the folder listing's attributes (nothing is
+    opened for those) and then of os.lstat's (a junction is not is_symlink() on Python 3.14 and a mount point is neither, so
+    the bit decides, not is_symlink()); and a file whose os.lstat link count is above 1 (a hard link: its bytes may be a file
+    of the user's save)."""
+    listed = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
+    if listed & FILE_ATTRIBUTE_REPARSE_POINT or entry.is_symlink():
+        return f"holds {entry.path}, a link or other reparse point (a save source holds none; none is followed)", False
+    st = os.lstat(entry.path)
+    if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT or stat.S_ISLNK(st.st_mode):
+        return f"holds {entry.path}, a link or other reparse point (a save source holds none; none is followed)", False
+    folder = stat.S_ISDIR(st.st_mode)
+    if not folder and st.st_nlink > 1:
+        return (f"holds {entry.path}, a file with {st.st_nlink} names (a hard link: its bytes may be a file of another folder, the "
+                "user's save among them)"), False
+    return None, folder
+
+
+def source_problem(src):
+    """Why the save source `src`, a folder that passed every path check, cannot be copied; None when it can (I). It is walked
+    without following any link: refused at the first entry entry_problem refuses, or when it holds more than SOURCE_LIMIT
+    entries (the walk stops at the limit)."""
+    count, folders = 0, [src]
+    while folders:
+        with os.scandir(folders.pop()) as it:
+            for entry in it:
+                count += 1
+                if count > SOURCE_LIMIT:
+                    return (f"holds more than {SOURCE_LIMIT} entries (files and folders; a game save holds a handful, so the "
+                            "option names the wrong folder)")
+                why, folder = entry_problem(entry)
+                if why:
+                    return why
+                if folder:
+                    folders.append(entry.path)
+    return None
+
+
+def copy_source(src, dst):
+    """Copies the save source `src` into the new folder `dst` entry by entry, giving what shutil.copytree gave for a plain
+    tree (each folder made, each file copied by shutil.copy2, each folder's times and attributes copied after its contents),
+    and following no link: each entry passes entry_problem and the entry limit when the copy reaches it, else SourceChanged
+    is raised before it is copied (the walk saw no such entry: it appeared after the walk)."""
+    count, folders, made = 0, [(src, dst)], []
+    while folders:
+        s, d = folders.pop()
+        os.makedirs(d)
+        made.append((s, d))
+        with os.scandir(s) as it:
+            entries = list(it)
+        for entry in entries:
+            count += 1
+            if count > SOURCE_LIMIT:
+                raise SourceChanged(f"the save source {src} holds more than {SOURCE_LIMIT} entries now; the copy stopped")
+            why, folder = entry_problem(entry)
+            if why:
+                raise SourceChanged(f"the save source {src} {why}; it appeared after the walk, and the copy stopped there")
+            target = os.path.join(d, entry.name)
+            if folder:
+                folders.append((entry.path, target))
+            else:
+                shutil.copy2(entry.path, target)
+    for s, d in reversed(made):  # (children before their parents, as copytree's own order leaves them)
+        try:
+            shutil.copystat(s, d)
+        except OSError as e:
+            if getattr(e, "winerror", None) is None:  # (copytree passes over a Windows error copying a folder's times too)
+                raise
 
 
 def answer_counts(data):
@@ -347,6 +454,20 @@ def answer_counts(data):
         else:
             result += 1
     return skip, result
+
+
+def answers_byte_problem(data):
+    """None when an answers file's bytes are plain text (L): tab (9), LF (10), CR (13) directly followed by LF, and 32 to 126
+    only (an empty file is plain text); else 'line N has the byte B (0xHH), ...' for the first other byte (N counts LF bytes
+    from 1). The driver and the game's stand-in split lines differently on any other byte, so the file is refused instead."""
+    line = 1
+    for i, b in enumerate(data):
+        if b == 10:
+            line += 1
+        elif not (b == 9 or 32 <= b <= 126 or (b == 13 and data[i + 1:i + 2] == b"\n")):
+            return (f"line {line} has the byte {b} (0x{b:02X}), which a plain-text answers file does not hold (tab, LF, CR right "
+                    "before LF and the printable ASCII bytes 32 to 126 only)")
+    return None
 
 
 def option_problems(a, scenario_errors):
@@ -372,7 +493,10 @@ def option_problems(a, scenario_errors):
     given = getattr(a, "given", {})
     refused = path_refusals(a)
     for opt, why in refused.items():
-        p.append(f"--{opt.replace('_', '-')} {given.get(opt) or getattr(a, opt)}: {why}")
+        if opt == DEFAULT_SOURCE:
+            p.append(f"the default save source {default_source(a)} (no --userdata given): {why}")
+        else:
+            p.append(f"--{opt.replace('_', '-')} {given.get(opt) or getattr(a, opt)}: {why}")
     if "exe" not in refused and not os.path.isfile(a.exe):
         p.append(f"--exe {a.exe} is not a file")
     if getattr(a, "diag", False) and not a.rp:
@@ -411,13 +535,25 @@ def option_problems(a, scenario_errors):
             mask = 0
         if not 0 < mask < 1 << 64:
             p.append(f"--mask-{n} {value!r} is not a CPU mask (e.g. 0x3)")
+    # each copy's save source, given or default (J): one refused by the path checks is never looked at; one that passed them
+    # must be a folder, and is walked (I) only when every path option passed (nothing is listed before a refusal of rule E)
+    walked = set()
     for n in copies:
         src = copy_userdata(a, n)
-        opt = f"userdata_{n}" if getattr(a, f"userdata_{n}") is not None else "userdata"
+        opt = (f"userdata_{n}" if getattr(a, f"userdata_{n}") is not None else "userdata" if a.userdata is not None
+               else DEFAULT_SOURCE)
         if opt in refused:
             continue
-        if user_save_problem(src, save_roots()) is None and not os.path.isdir(src):  # (the user's folder is never looked at)
+        if not os.path.isdir(src):
             p.append(f"copy {n}'s save {src} is not a folder")
+            continue
+        if refused or _key(src) in walked:
+            continue
+        walked.add(_key(src))
+        why = source_problem(src)
+        if why:
+            label = "the default save source" if opt == DEFAULT_SOURCE else f"--{opt.replace('_', '-')}"
+            p.append(f"{label} {src}: {why}")
     p += scenario_errors
     if "runs" in refused:  # nothing inside a refused --runs is looked at
         return p
@@ -830,7 +966,7 @@ class Run:
         os.makedirs(self.a.cache, exist_ok=True)
         for c in self.copies:
             os.makedirs(c.run)
-            shutil.copytree(c.userdata, c.ud)
+            copy_source(c.userdata, c.ud)  # (I: entry by entry, no link followed; SourceChanged ends the run before a launch)
             os.makedirs(c.out)
             with open(c.script, "w", encoding="utf-8", newline="\n") as f:
                 f.write(START_SCRIPT)
@@ -1041,11 +1177,16 @@ class Run:
         queried"), and the members it could not name end when the driver exits and its job closes. Every route that reaches
         here with a copy still running has recorded its own problem already (a step failure, "still running after the last
         step", a refusal, an interrupt, a driver error), which is why the probe's mutant that drops judge_copy's "ended by
-        the driver" problem survives (M10)."""
+        the driver" problem survives (M10). Each copy's ending is tried on its own (K): one that raises is a problem line
+        naming the copy, and the ending goes on with the other copy and the job's members."""
         for c in self.copies:
             if c.popen is not None and c.popen.poll() is None:
                 c.ended_by_driver = True
-                end_copy(c.popen)
+                try:
+                    end_copy(c.popen)
+                except Exception as e:
+                    self.problem("failed", f"ending the copies: copy {c.n} could not be ended through its handle ({e}); it is "
+                                           "ended as a member of the driver's job, or when the driver exits")
         try:
             members = self.job.members() if self.job is not None else []
         except OSError as e:
@@ -1317,9 +1458,14 @@ def main(argv=None):
             try:
                 with open(a.answers, "rb") as f:
                     a.answers_data = f.read()
-                a.answer_counts = answer_counts(a.answers_data)
             except OSError as e:
                 errors.append(f"--answers {a.answers} cannot be read: {e}")
+            else:
+                why = answers_byte_problem(a.answers_data)
+                if why:
+                    errors.append(f"--answers {a.answers}: {why}")
+                else:
+                    a.answer_counts = answer_counts(a.answers_data)
     problems = option_problems(a, errors)
     if not problems:
         found = foreign_processes(list_processes(), set())

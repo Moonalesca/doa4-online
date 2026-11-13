@@ -146,8 +146,9 @@ on every path after a launch on which the driver itself keeps running: an error 
 judged becomes a "problem: failed: <phase>: ..." line (a job query that fails while the copies are ended is "problem:
 failed: ending the copies: the driver's job could not be queried ..."); only an error writing the file itself leaves the
 printed verdict (and exit 1) as the record. The exception: when the driver itself is ended (its console window closed,
-Task Manager, a caller's timeout that kills it), no file is written and nothing is printed; its job then ends the copies.
-So a missing NAME_pair.txt after a launch is a failed run, never an unknown one.
+Task Manager, a caller's timeout that kills it), the file may or may not be written (a closed console still runs part of
+the ending before Windows ends the driver, so a file can also stop short of its last lines), and nothing may be printed; its
+job then ends the copies. So a missing NAME_pair.txt after a launch is a failed run, never an unknown one.
 
 Refusals before anything (nothing is created or started): equal indexes (equal ports), an index outside 1-2, an invalid or
 repeated name, a missing exe or save, a scenario error (with its line number), options that need --rp on (--ping, --poke,
@@ -174,14 +175,33 @@ are opened only after every check passed. The guard is an allow-list of the one 
      as spelled and as resolved (os.path.realpath, which opens the root and its ancestors, never its userdata). A value is
      refused when either form of it is, or is inside, either form of either root's userdata; each step is compared before
      any of its components is looked at.
-Not detected: a drive letter mapped onto the folder (subst, a mapped network drive); a hard link to a file inside it; a
-userdata folder that is itself a link (its target's spelling is not protected); and a copy of the driver run outside the
-doa4 folder with DOA4_ROOT unset, which protects neither real root (both default to the driver's own location).
+  3. A save source (--userdata, --userdata-1, --userdata-2, and the default <DOA4_ROOT>/np_phase0/ud_pristine when a copy
+     uses it, checked like a given one) is also refused when, at any step of rule 2, either form of either root's userdata
+     lies inside it: the root itself, any folder above it, the drive root (C:/). Compared as text the same way, so nothing
+     under the save is opened for it. (--runs and --cache may hold the save: under --runs the driver adds only NAME_1,
+     NAME_2, NAME_meet and NAME_pair.txt, which can never be userdata, and under --cache nothing; neither is walked.)
+  4. A save source that passed every path check is walked before anything is created, following no link, and refused when
+     an entry is a reparse point of any kind (a symbolic link, a junction, a mount point, ...: decided by the reparse-point
+     bit of the entry's attributes, not by is_symlink()), when a file has more than one name (a hard link, by os.lstat's
+     link count), or when it holds more than 2000 entries (files and folders together; the walk stops there). The copy is
+     the driver's own, entry by entry, following no link and checking each entry again when it reaches it; it gives what
+     shutil.copytree gave for a plain tree (paths, bytes, times, attributes). An entry that fails there (put in after the
+     walk) stops the copy before any copy of the game is started: "verdict failed: before the first launch: driver error:
+     SourceChanged: ...".
+An answers file (--answers) is refused the same way, before anything is created, when it holds any byte other than tab, LF,
+CR right before LF and the printable ASCII bytes 32 to 126 (a byte-order mark, a lone CR, a form feed, DEL, a NUL, any
+non-ASCII byte), naming the line and the byte's value; an empty file is accepted (0 skip, 0 result).
+Not detected: a drive letter mapped onto the folder (subst, a mapped network drive); a hard link given directly as --exe,
+--scenario or --answers (only a save source's files are checked for a second name); a link put into a save source during
+the copy, between an entry's check and its copy; a userdata folder that is itself a link (its target's spelling is not
+protected); and a copy of the driver run outside the doa4 folder with DOA4_ROOT unset, which protects neither real root
+(both default to the driver's own location).
 
 Process safety: the driver joins a job object of its own (kill on close) before it starts anything, so every process it
 creates is a member from its creation and a driver that is killed takes its copies with it. At the end it first ends every
-copy through the process handle it holds, before it asks its job anything; then a copy whose launch was interrupted before
-its handle was recorded, and every other process (a copy's children), only as a member of its job (each member pid is
+copy through the process handle it holds, before it asks its job anything (each copy on its own: one whose ending fails
+is a "problem: failed: ending the copies: copy N ..." line, and the ending goes on); then a copy whose launch was
+interrupted before its handle was recorded, and every other process (a copy's children), only as a member of its job (each member pid is
 opened and IsProcessInJob confirms the opened process is in the driver's job before it is ended). A job that cannot be
 queried is a problem in the verdict, never "nothing left"; what it could not name ends when the driver exits. The verdict
 names an interrupted launch by the driver's own new process in its job (parent: the driver), never by another copy's
