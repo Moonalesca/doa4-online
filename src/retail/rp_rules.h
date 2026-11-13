@@ -137,16 +137,16 @@ class LiveConnection {
 // Which members of the SDK's hook table Install sets (rp_live.cpp), besides the log (rp_log.cpp):
 //   kOff: none (Install is not reached). kLog: after, only with diagnostics. kOn: signin_state, xuid, name, privilege,
 //   net, ui, address and after always (each built-in answer checks its own skip inside its hook; the socket mapping
-//   cannot be skipped), xmsg only when the answers file gave an xmsg line (`any_xmsg`) or the stats read is answered
-//   (`stats_read`: the built-in answer stats_read not skipped), so that "skip stats_read" with no xmsg line leaves the
-//   member empty and the SDK's dispatch exactly as before.
+//   cannot be skipped), xmsg only when the answers file gave an xmsg line (`any_xmsg`) or a built-in answer of an
+//   application message is given (`builtin_xmsg`: stats_read, storage_path or storage_enum not skipped), so that
+//   skipping all three with no xmsg line leaves the member empty and the SDK's dispatch exactly as before.
 struct Members {
   bool signin_state = false, xuid = false, name = false, privilege = false, net = false, ui = false, xmsg = false,
        address = false, after = false;
   bool operator==(const Members&) const = default;
 };
 enum class InstallMode { kOff, kLog, kOn };
-Members MembersFor(InstallMode mode, bool diag, bool any_xmsg, bool stats_read);
+Members MembersFor(InstallMode mode, bool diag, bool any_xmsg, bool builtin_xmsg);
 
 // The address hook's answer by route (round 3, review F2: rp_live.cpp AddressHook is this one call). `route` is the
 // SDK's LiveRoute as an integer (rp_live.cpp checks the correspondence at compile time): kRouteBind, kRouteSendTo,

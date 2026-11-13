@@ -23,6 +23,9 @@
 //   stand-in stats_read: title=0x<8 hex> ids=<n> [<ids>] views=<n> [0x<view>:<columns|->]... size=0x<hex> at=@<8 hex>
 //     shape=<rows|none> -> 0x<code>[ (<why>)]                         XUserReadStats answered (round 3, rp_stats.h);
 //                                                                     the same text for the same request, so it folds
+//   stand-in storage_path: user=0x<n> facility=<n> file=<name> path=<path> length=<n|-> -> 0x<code>[ (<why>)]
+//   stand-in storage_enum: path=<path> start=<n> max=<n> results=0x<size> at=@<8 hex> -> 0x<code>[ (<why>)]
+//                                                                     the title-storage answers (rp5d, rp_storage.h)
 // The socket export lines gain (SDK, round 3): bind "connreset=off" (or "connreset=failed err=<n>") when the address
 // hook answered it; sendto "bound=127.0.0.1:0 connreset=off" when an answered send went through a socket the game had
 // not bound (the SDK bound it first; review M1).

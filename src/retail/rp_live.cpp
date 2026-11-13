@@ -34,6 +34,7 @@
 #include "rp_answers.h"
 #include "rp_rules.h"
 #include "rp_stats.h"
+#include "rp_storage.h"
 
 namespace doa4::rp::live {
 namespace {
@@ -269,8 +270,9 @@ std::optional<uint32_t> UiHook(std::string_view name, std::span<const uint32_t>)
 // sum checked against wrapping by BuildReply). A request that fails a check writes nothing. One line in
 // live_calls.log, the same text for the same request (so a request repeated every frame folds):
 //   stand-in stats_read: <rp_stats Describe> shape=<rows|none> -> 0x<code>[ (<why>)]
+bool OnLive();
+
 uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
-  State& s = St();
   stats::Request r;
   std::vector<uint64_t> ids;
   std::vector<stats::View> views;
@@ -282,9 +284,7 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
     std::array<uint8_t, stats::kRequestSize> raw;
     std::memcpy(raw.data(), Host(buffer), raw.size());
     r = stats::DecodeRequest(raw);
-    // logged on to Live: user 0 is answered 2 now (the stand-in's own state; acquire as in SigninState)
-    const bool on_live = SigninAnswer(0, s.order, s.signin_delivered.load(std::memory_order_acquire)).has_value();
-    code = stats::CheckRequest(r, on_live);
+    code = stats::CheckRequest(r, OnLive());
     if (code != stats::kSuccess) {
       why = fmt::format("check: ids {:#x} @{} specs {:#x} @{}", r.xuids_count, Hex8(r.xuids_ptr), r.specs_count,
                         Hex8(r.specs_ptr));
@@ -316,6 +316,130 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
   return code;
 }
 
+// Logged on to Live as the stand-in answers it: user 0 is answered 2 now (acquire as in SigninState).
+bool OnLive() {
+  State& s = St();
+  return SigninAnswer(0, s.order, s.signin_delivered.load(std::memory_order_acquire)).has_value();
+}
+
+// A UTF-16 big-endian string at `address`, read one checked character at a time up to its 0 or `max` characters; no
+// value when a character is not readable before either.
+std::optional<std::u16string> ReadU16(uint32_t address, size_t max) {
+  std::u16string out;
+  for (size_t i = 0; i < max; ++i) {
+    const uint32_t at = address + uint32_t(2 * i);
+    if (!Readable(at, 2)) return std::nullopt;
+    const uint8_t* p = Host(at);
+    const char16_t c = char16_t((uint16_t(p[0]) << 8) | p[1]);
+    if (c == 0) return out;
+    out += c;
+  }
+  return out;
+}
+
+// XStorageBuildServerPath (built-in answer storage_path; rp_storage.h). The request's 0x28 bytes, the file name and the
+// length are read through checks; the path and the length are written only when both targets are writable guest
+// memory. One line in live_calls.log:
+//   stand-in storage_path: user=0x<n> facility=<n> file=<name> path=<path> length=<n|-> -> 0x<code>[ (<why>)]
+uint32_t StoragePath(uint32_t buffer) {
+  State& s = St();
+  storage::BuildRequest r;
+  std::u16string file;
+  storage::BuildReply reply;
+  std::string why;
+  if (buffer == 0 || !Readable(buffer, storage::kBuildRequestSize)) {
+    why = "request @" + Hex8(buffer) + " not readable";
+  } else {
+    std::array<uint8_t, storage::kBuildRequestSize> raw;
+    std::memcpy(raw.data(), Host(buffer), raw.size());
+    r = storage::DecodeBuild(raw);
+    std::optional<std::u16string> name = std::u16string();
+    if (r.file_name_ptr != 0) name = ReadU16(r.file_name_ptr, storage::kMaxFileName);
+    std::optional<uint32_t> length_in = 0u;
+    if (r.server_path_length_ptr != 0) length_in = Read32(r.server_path_length_ptr);
+    if (!name || !length_in) {
+      why = "file name or length not readable";
+    } else {
+      file = *name;
+      const bool on_live = OnLive();
+      const std::optional<uint64_t> user_xuid =
+          (r.user_index == 0 && on_live) ? std::optional<uint64_t>(Xuid(s.index)) : std::nullopt;
+      auto* ks = rex::system::kernel_state();
+      reply = storage::BuildServerPath(r, on_live, user_xuid, file, *length_in, ks ? ks->title_id() : 0);
+      if (reply.code == storage::kSuccess) {
+        const bool path_ok = reply.path_bytes.empty() ||
+                             Mapped(r.server_path_ptr, uint32_t(reply.path_bytes.size()),
+                                    rex::memory::PageAccess::kReadWrite);
+        const bool length_ok = Mapped(r.server_path_length_ptr, 4, rex::memory::PageAccess::kReadWrite);
+        if (!path_ok || !length_ok) {
+          reply.code = storage::kInvalidArg;
+          why = "path or length not writable";
+        } else {
+          if (!reply.path_bytes.empty()) {
+            std::memcpy(Host(r.server_path_ptr), reply.path_bytes.data(), reply.path_bytes.size());
+          }
+          rex::memory::store_and_swap<uint32_t>(Host(r.server_path_length_ptr), *reply.length);
+        }
+      }
+    }
+  }
+  rp::LogLine(fmt::format("stand-in storage_path: user={:#x} facility={} file={} path={} length={} -> {:#x}{}",
+                          r.user_index, r.facility, storage::Ascii(file), storage::Ascii(reply.path),
+                          reply.length && reply.code == storage::kSuccess ? std::to_string(*reply.length) : "-",
+                          reply.code, why.empty() ? "" : " (" + why + ")"));
+  return reply.code;
+}
+
+// XStorageEnumerate (built-in answer storage_enum; rp_storage.h). The message's first word (the task), the task's 0x4C
+// bytes and its marshalled request (at most kMaxMarshalled bytes) are read through checks; the results are written only
+// when [results_ptr, results_ptr + results_size) is writable guest memory, checked before anything is built. One line:
+//   stand-in storage_enum: path=<path> start=<n> max=<n> results=0x<size> at=@<8 hex> -> 0x<code>[ (<why>)]
+uint32_t StorageEnum(uint32_t buffer) {
+  std::optional<storage::Task> task;
+  std::optional<storage::EnumRequest> req;
+  uint32_t code = storage::kInvalidArg;
+  std::string why;
+  const std::optional<uint32_t> task_ptr = buffer ? Read32(buffer) : std::nullopt;
+  if (!task_ptr) {
+    why = "message @" + Hex8(buffer) + " not readable";
+  } else if (*task_ptr != 0 && !Readable(*task_ptr, storage::kTaskSize)) {
+    why = "task @" + Hex8(*task_ptr) + " not readable";
+  } else {
+    std::vector<uint8_t> marshalled;
+    bool readable = true;
+    if (*task_ptr != 0) {
+      std::array<uint8_t, storage::kTaskSize> raw;
+      std::memcpy(raw.data(), Host(*task_ptr), raw.size());
+      task = storage::DecodeTask(raw);
+      if (task->marshalled_ptr != 0) {
+        if (task->marshalled_size > storage::kMaxMarshalled ||
+            (task->marshalled_size != 0 && !Readable(task->marshalled_ptr, task->marshalled_size))) {
+          readable = false;
+          why = "marshalled request not readable or above the bound";
+        } else if (task->marshalled_size != 0) {
+          marshalled.assign(Host(task->marshalled_ptr), Host(task->marshalled_ptr) + task->marshalled_size);
+        }
+      }
+    }
+    req = storage::DecodeEnum(marshalled);
+    if (readable && task && task->results_ptr != 0 && task->results_size != 0 &&
+        !Mapped(task->results_ptr, task->results_size, rex::memory::PageAccess::kReadWrite)) {
+      readable = false;
+      why = "results not writable";
+    }
+    if (readable) {
+      const storage::EnumReply reply = storage::Enumerate(task, marshalled);
+      code = reply.code;
+      if (code == storage::kSuccess) std::memcpy(Host(task->results_ptr), reply.bytes.data(), reply.bytes.size());
+    }
+  }
+  rp::LogLine(fmt::format("stand-in storage_enum: path={} start={} max={} results={:#x} at=@{} -> {:#x}{}",
+                          req ? storage::Ascii(req->path) : "-", req ? req->starting_index : 0,
+                          req ? req->max_results : 0, task ? task->results_size : 0,
+                          Hex8(task ? task->results_ptr : 0), code, why.empty() ? "" : " (" + why + ")"));
+  return code;
+}
+
 std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer, uint32_t) {
   State& s = St();
   if (app == stats::kApp && message == stats::kMessage) {
@@ -323,6 +447,12 @@ std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer
             stats::ShapeFor(s.answers.Skipped("stats_read"), s.answers.Skipped("stats_rows"))) {
       return StatsRead(buffer, *shape);
     }
+  }
+  if (app == storage::kApp && message == storage::kBuildPath && !s.answers.Skipped("storage_path")) {
+    return StoragePath(buffer);
+  }
+  if (app == storage::kApp && message == storage::kEnumerate && !s.answers.Skipped("storage_enum")) {
+    return StorageEnum(buffer);
   }
   if (const auto it = s.answers.xmsg.find({app, message}); it != s.answers.xmsg.end()) return it->second;
   return std::nullopt;
@@ -395,7 +525,9 @@ void Install(const Switch& sw) {
   xam::LiveHooks& h = xam::live_hooks();
   const InstallMode mode =
       sw.mode == Mode::kOn ? InstallMode::kOn : sw.mode == Mode::kLog ? InstallMode::kLog : InstallMode::kOff;
-  const Members m = MembersFor(mode, sw.diag, !sw.answers.xmsg.empty(), !sw.answers.Skipped("stats_read"));
+  const bool builtin_xmsg = !sw.answers.Skipped("stats_read") || !sw.answers.Skipped("storage_path") ||
+                           !sw.answers.Skipped("storage_enum");
+  const Members m = MembersFor(mode, sw.diag, !sw.answers.xmsg.empty(), builtin_xmsg);
   if (sw.diag) {
     g_diag.store(true, std::memory_order_release);
     REXLOG_INFO("[doa4][RP] diagnostics on");

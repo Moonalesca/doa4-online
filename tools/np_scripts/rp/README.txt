@@ -110,7 +110,11 @@ stats_rows gives each view one row per id asked (id, rank 0, rating 0, no values
 rows instead; "skip stats_read" leaves the SDK's own dispatch (success with nothing written), whatever stats_rows says. An
 "xmsg 0xFB 0xB0021 ..." line is now refused (stats_read covers that key, skipped or not). Triage: with "skip stats_read"
 under the boot order the game dies after about 1240 frames by its own read of guest address 4 (rp5b_on, exit 3221225477,
-"AV read fault_addr=0x100000004"): that crash is then expected and is not reported as new. "skip signin" means user
+"AV read fault_addr=0x100000004"): that crash is then expected and is not reported as new. From rp5d, storage_path
+answers XStorageBuildServerPath (XLiveBase 0xFC message 0x58035) with the server path the reference builds, and
+storage_enum answers XStorageEnumerate (0xFC message 0x5000A) with an empty per-title storage (0 items); both are
+skippable, and "xmsg 0xFC 0x58035 ..." and "xmsg 0xFC 0x5000A ..." lines are then refused (src/retail/rp_storage.h).
+"skip signin" means user
 0 is never answered "signed in to Live" (2); "skip signin_boot" means 2 only from the moment the stand-in has delivered the
 sign-in screen's 0xA/1; "skip signin_boot" together with "skip signin_ui" also means never 2. A result-only "ui" line for
 XamShowMessageBoxUI, XamShowMessageBoxUIEx, XamShowKeyboardUI or XamShowDeviceSelectorUI skips the SDK's whole body for that
@@ -137,7 +141,9 @@ mapping does not know shows "from=<sender>" alone and the game is given that sen
 (once: marked "(a Live listener exists)" in the boot order, "(+12 frames)" between the 0xa and the 0x9 in the late order).
 From rp5c: "stand-in stats_read: title=0x<8 hex> ids=<n> [<16 hex>,...] views=<n> [0x<view>:<column ids|->] ...
 size=0x<hex> at=@<8 hex> shape=<rows|none> -> 0x<code>[ (<why>)]" for each stats read answered (the decoded request; the
-same text for the same request, so a request repeated every frame folds); a bind the mapping answered gains
+same text for the same request, so a request repeated every frame folds); from rp5d "stand-in storage_path: user=0x<n>
+facility=<n> file=<name> path=<path> length=<n|-> -> 0x<code>[ (<why>)]" and "stand-in storage_enum: path=<path>
+start=<n> max=<n> results=0x<size> at=@<8 hex> -> 0x<code>[ (<why>)]"; a bind the mapping answered gains
 "connreset=off" (or "connreset=failed err=<n>"; Windows then no longer fails the next receive with err=10054 after a
 datagram to a loopback port nobody listens on), and an answered sendto through a socket the game never bound gains
 "bound=127.0.0.1:0 connreset=off" (the stand-in binds it to loopback before the OS sees the send; a failure there gives

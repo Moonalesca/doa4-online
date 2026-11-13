@@ -60,13 +60,13 @@ static bool Refused(std::string_view bytes, int line, std::string_view why) {
 }
 
 int main() {
-  {  // the built-in table: eleven names (round 2 added signin_boot and live_connection, round 3 stats_read and
-     // stats_rows), unique, each found; only socket cannot be skipped
+  {  // the built-in table: thirteen names (round 2 added signin_boot and live_connection, round 3 stats_read,
+     // stats_rows, storage_path and storage_enum), unique, each found; only socket cannot be skipped
     std::set<std::string_view> names;
     for (const auto& b : doa4::rp::kBuiltIns) names.insert(b.name);
-    CHECK(names.size() == 11 && doa4::rp::kBuiltIns.size() == 11);
+    CHECK(names.size() == 13 && doa4::rp::kBuiltIns.size() == 13);
     for (const char* n : {"signin", "signin_boot", "live_connection", "xuid", "name", "privilege", "xnaddr", "signin_ui",
-                          "socket", "stats_read", "stats_rows"}) {
+                          "socket", "stats_read", "stats_rows", "storage_path", "storage_enum"}) {
       const auto* b = doa4::rp::FindBuiltIn(n);
       CHECK(b != nullptr && b->name == n);
       CHECK(b != nullptr && b->skippable == (std::string_view(n) != "socket"));
@@ -95,9 +95,18 @@ int main() {
     CHECK(Accepted("xmsg 0xFC 0xB0021 0x0\nxmsg 0xFB 0xB0022 0x0\nxmsg 0xFB 0xB0020 0x0\n", 0, 3));
     // an answer that covers no application message (app 0, message 0) does not cover the key (0, 0) (probe r3 055)
     CHECK(Accepted("xmsg 0x0 0x0 0x0\n", 0, 1));
+    // round 3 (rp5d): the two title-storage answers cover their XLiveBase keys
+    const auto* sp = doa4::rp::FindBuiltIn("storage_path");
+    CHECK(sp != nullptr && sp->app == 0xFCu && sp->message == 0x00058035u && sp->skippable);
+    const auto* se = doa4::rp::FindBuiltIn("storage_enum");
+    CHECK(se != nullptr && se->app == 0xFCu && se->message == 0x0005000Au && se->skippable);
+    CHECK(Refused("xmsg 0xFC 0x58035 0x0\n", 1, "covered by the built-in answer storage_path"));
+    CHECK(Refused("skip storage_enum\nxmsg 0xfc 0x5000a 0x0\n", 2, "covered by the built-in answer storage_enum"));
+    CHECK(Accepted("skip storage_path\nskip storage_enum\nxmsg 0xFC 0x58020 0x0\n", 2, 1));
     // no other built-in answer covers an application message
     for (const auto& b : doa4::rp::kBuiltIns) {
-      CHECK((b.app != 0 || b.message != 0) == (b.name == "stats_read"));
+      CHECK((b.app != 0 || b.message != 0) ==
+            (b.name == "stats_read" || b.name == "storage_path" || b.name == "storage_enum"));
     }
   }
   {  // agreement with the driver's answer_counts: CRLF ends, indented lines, an indented comment, a tab comment, blank

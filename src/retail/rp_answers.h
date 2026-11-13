@@ -25,6 +25,10 @@
 //              SDK's own dispatch (success with nothing written; the boot order then crashes after about 1240 frames).
 //   stats_rows with stats_read: each view gets one row per id asked (id, rank 0, rating 0, no values). Skipped: a view
 //              gets no row for an id the rows source has nothing for (with this build's empty source: 0 rows).
+//   storage_path  XLiveBase 0xFC message 0x00058035 (XStorageBuildServerPath): the server path written as the reference
+//              builds it (rp_storage.h). Skipped: the SDK's own dispatch (unimplemented: 0x80004005).
+//   storage_enum  XLiveBase 0xFC message 0x0005000A (XStorageEnumerate): an empty per-title storage (0 items) written
+//              into the task's results (rp_storage.h). Skipped: the SDK's own dispatch (unimplemented: 0x80004005).
 //
 // The file: bytes; lines end at LF (a CR right before the LF is dropped, so a CRLF file reads as an LF one). Each line is
 // read without its outer spaces and tabs. A line that is then empty, or starts with #, is nothing. Every other line is
@@ -62,7 +66,7 @@ struct BuiltIn {
   uint32_t app = 0, message = 0;            // the application message it answers (0, 0: none)
 };
 
-inline constexpr std::array<BuiltIn, 11> kBuiltIns = {{
+inline constexpr std::array<BuiltIn, 13> kBuiltIns = {{
     {"signin", true, "", {"XamUserGetSigninState", "", ""}},
     {"signin_boot", true, "", {"XamUserGetSigninState", "", ""}},
     {"live_connection", true, "", {"", "", ""}},
@@ -74,6 +78,8 @@ inline constexpr std::array<BuiltIn, 11> kBuiltIns = {{
     {"socket", false, "address", {"NetDll_bind", "NetDll_sendto", "NetDll_recvfrom"}},
     {"stats_read", true, "xmsg", {"", "", ""}, 0xFB, 0x000B0021},
     {"stats_rows", true, "", {"", "", ""}},
+    {"storage_path", true, "xmsg", {"", "", ""}, 0xFC, 0x00058035},
+    {"storage_enum", true, "xmsg", {"", "", ""}, 0xFC, 0x0005000A},
 }};
 
 // The exports that consult the SDK's net hook (sdk-rp: REX_LIVE_EXPORT(..., kNet), REX_LIVE_EXPORT_NET_STUB and

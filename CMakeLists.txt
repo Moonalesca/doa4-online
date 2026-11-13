@@ -88,6 +88,7 @@ set(DEADORALIVE4_SOURCES
     src/retail/rp_answers.cpp
     src/retail/rp_rules.cpp
     src/retail/rp_stats.cpp
+    src/retail/rp_storage.cpp
     src/retail/rp_live.cpp
     src/retail/rp_gap.cpp
 )

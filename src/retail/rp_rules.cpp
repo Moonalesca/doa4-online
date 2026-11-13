@@ -56,12 +56,12 @@ std::optional<Notification> LiveConnection::AtSignin() {
   return Notification{kNotifyLiveConnection, kLiveConnectionEstablished};
 }
 
-Members MembersFor(InstallMode mode, bool diag, bool any_xmsg, bool stats_read) {
+Members MembersFor(InstallMode mode, bool diag, bool any_xmsg, bool builtin_xmsg) {
   Members m;
   if (mode == InstallMode::kLog) m.after = diag;
   if (mode != InstallMode::kOn) return m;
   m.signin_state = m.xuid = m.name = m.privilege = m.net = m.ui = m.address = m.after = true;
-  m.xmsg = any_xmsg || stats_read;
+  m.xmsg = any_xmsg || builtin_xmsg;
   return m;
 }
 
