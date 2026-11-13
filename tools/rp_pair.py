@@ -4,10 +4,11 @@ sessions, steps them through a scenario file by what each copy reports, ends eve
   py -3 -I tools/rp_pair.py NAME --exe EXE --runs DIR --scenario FILE [--solo] [--rp log|on] [--fix LIST] [--ping MS]
       [--poke-copy 1|2 --poke FRAME] [--stats-copy N=empty] [--userdata DIR] [--userdata-1 DIR] [--userdata-2 DIR]
       [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME] [--cache DIR]
-      [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S]
+      [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE]
 
 Run folders <DIR>/NAME_1 and <DIR>/NAME_2 (only NAME_1 with --solo), each with ud (a copy of the save), out (the session's
-folder, DOA4_NP_DIR), game.log, command.txt, start.txt, pid.txt, stdout.txt; the meeting folder <DIR>/NAME_meet (created
+folder, DOA4_NP_DIR), game.log, command.txt, start.txt, pid.txt, stdout.txt (and answers.txt with --answers); the meeting
+folder <DIR>/NAME_meet (created
 empty, DOA4_RP_DIR of both copies); the verdict <DIR>/NAME_pair.txt, whose first line is the verdict. Exit 0 only for the
 verdict "ok"; 1 for a run that is not ok ("failed: ..." or "not judged: ..."); 2 for a refusal ("refused: ..."). A refusal
 found before anything is created prints the verdict and writes nothing, so the same command can run once the cause is gone.
@@ -18,13 +19,15 @@ described in tools/np_scripts/rp/README.txt.
 Process safety: the driver puts itself into a job object of its own with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE before it
 starts anything, so every process it creates is a member of that job from the moment Windows creates it (an interrupt
 between creating a copy and recording its handle cannot leave the copy behind), and a driver that is itself killed takes its
-copies with it. It ends a copy only through the process handle it holds (Popen.kill, TerminateProcess on that handle), and
-every other process only as a member of its own job: each member pid is opened and ended only after IsProcessInJob confirms
-that the opened process belongs to the driver's job. It never ends a process by image name or by parent pid, and starts no
-helper process to end one. Before every launch, and on every poll of the run, it lists running processes (Toolhelp, no
-helper process): before a launch a dead_or_alive_4.exe it did not start, or one of the user's other games (WATCHED_IMAGES),
-refuses the run; during the run one that appears ends the copies at once ("not judged: <image> pid <n> started during the
-run"). Copies start directly from the exe with an argument list, minimized without activation (np_run.hidden_startupinfo()).
+copies with it. It ends a copy through the process handle it holds (Popen.kill, TerminateProcess on that handle) first, before
+it asks its job anything; a copy whose launch was interrupted before its handle was recorded, and every other process (a
+copy's children), it ends only as a member of its own job: each member pid is opened and ended only after IsProcessInJob
+confirms that the opened process belongs to the driver's job. It never ends a process by image name or by parent pid, and
+starts no helper process to end one. Before every launch, and at most once a second during the run (the 0.1 s poll reads
+only files and the copies' handles in between), it lists running processes (Toolhelp, no helper process): before a launch a
+dead_or_alive_4.exe it did not start, or one of the user's other games (WATCHED_IMAGES), refuses the run; during the run one
+that appears ends the copies within about a second ("not judged: <image> pid <n> started during the run"). Copies start
+directly from the exe with an argument list, minimized without activation (np_run.hidden_startupinfo()).
 """
 import argparse
 import ctypes
@@ -68,8 +71,13 @@ LIFTED_LINE = "[doa4][RP] the DOA ONLINE block is lifted"
 SWITCH_PROBLEMS = ("[doa4][RP] switch refused: ", "[doa4][RP] live_calls.log not opened: ")
 SOCKET_PREFIX = "[doa4][RP] socket: "
 SOCKET_LINE = "[doa4][RP] socket: copy {n} guest 10.99.0.{n}:1000 host 127.0.0.1:{port}"
+# Task 5's lines for the options of R32: --diag (DOA4_RP_DIAG=1) and --answers (DOA4_RP_ANSWERS=<run>/answers.txt).
+DIAG_LINE = "[doa4][RP] diagnostics on"
+ANSWERS_PREFIX = "[doa4][RP] answers: "
+ANSWERS_LINE = "[doa4][RP] answers: {skip} skip, {result} result"
 
 POLL = 0.1
+LIST_EVERY = 1.0  # seconds between two process listings during the run (B: a listing costs about 5 ms)
 END_WAIT_S = 15
 CREATE_SUSPENDED = 0x00000004
 RANKS = ("refused", "not judged", "failed")
@@ -231,6 +239,33 @@ def two_slashes(value):
 
 
 TWO_SLASHES = "starts with two slashes (a UNC or device path such as //?/C:/..., //./C:/... or //localhost/C$/...; refused before anything is touched)"
+COLON = ("has a colon after the drive (a stream name such as userdata::$INDEX_ALLOCATION opens the folder itself; refused "
+         "before anything is touched)")
+TILDE = "has a path component with ~ (an 8.3 short name such as DOA4~1 can name any folder; refused before anything is touched)"
+TRAILING = ("has a path component that ends in a dot or a space (Windows drops them: userdata. is userdata; refused before "
+            "anything is touched)")
+# Every option that names a path (R12, rule E of fix round 2): each is checked before anything is read, created or started.
+PATH_OPTIONS = ("exe", "scenario", "answers", "userdata", "userdata_1", "userdata_2", "runs", "cache")
+
+
+def spelling_problem(value):
+    """None when the text of `value` is the one spelling the guard can compare with the protected folders as text; else why
+    (rule E: an allow-list, not a list of known aliases). Refused: two slashes of either kind first; a colon anywhere but as
+    the second character, after a drive letter; a path component that contains ~; a path component that ends in a dot or a
+    space (other than . and .. themselves). Only the text is read."""
+    if not isinstance(value, str):
+        return None
+    if two_slashes(value):
+        return TWO_SLASHES
+    for i, ch in enumerate(value):
+        if ch == ":" and not (i == 1 and value[0].isascii() and value[0].isalpha()):
+            return COLON
+    for part in re.split(r"[\\/]+", value):
+        if "~" in part:
+            return TILDE
+        if part not in (".", "..") and part.endswith((".", " ")):
+            return TRAILING
+    return None
 
 
 def save_roots():
@@ -239,18 +274,37 @@ def save_roots():
     return [np_run.DOA4_ROOT, REPO_PARENT]
 
 
+def root_forms(roots):
+    """Each root in two forms: as spelled (made absolute) and resolved (os.path.realpath: links, junctions and short names
+    followed). Only a root and its ancestors are opened for that, never its userdata."""
+    out = []
+    for r in roots:
+        out.append(os.path.abspath(r))
+        try:
+            real = os.path.realpath(r)
+        except (OSError, ValueError):
+            continue
+        if real.startswith(LONG_PREFIX) and re.match(r"[A-Za-z]:", real[len(LONG_PREFIX):]):
+            real = real[len(LONG_PREFIX):]
+        out.append(real)
+    return list(dict.fromkeys(out))
+
+
 def user_save_problem(path, roots):
-    """None if `path` (resolved: made absolute, '..' removed, symbolic links and junctions followed) is not the user's save
-    folder <root>/userdata of any of `roots`, nor inside one, compared case-insensitively; else why (R12). A path with two
-    slashes first (UNC or device) is refused as it is. The user's folder is never opened: each candidate is compared by text
-    before any of its components is looked at."""
-    users = [(_key(os.path.join(r, "userdata")), os.path.join(r, "userdata")) for r in roots]
-    if two_slashes(path):
-        return TWO_SLASHES
+    """None if `path` is not the user's save folder <root>/userdata of any of `roots`, nor inside one; else why (R12, rule E).
+    The text of `path` must first pass spelling_problem. It is then resolved (made absolute, '..' removed, symbolic links and
+    junctions followed one at a time, each step's text passing spelling_problem too) and compared case-insensitively against
+    every root in both of its forms (root_forms: as spelled and resolved). The user's folder is never opened: each candidate
+    is compared by text before any of its components is looked at."""
+    users = [(_key(os.path.join(r, "userdata")), os.path.join(r, "userdata")) for r in root_forms(roots)]
+    why = spelling_problem(path)
+    if why:
+        return why
     p = os.path.abspath(path)
-    for _ in range(40):
-        if two_slashes(p):
-            return "leads through a link to a UNC or device path (refused before anything is touched)"
+    for step in range(40):
+        why = spelling_problem(p)
+        if why:
+            return f"{'made absolute' if step == 0 else 'through a link'} it is {p}, which {why}"
         k = _key(p)
         for user, shown in users:
             if k == user or k.startswith(user.rstrip(os.sep) + os.sep):
@@ -260,6 +314,39 @@ def user_save_problem(path, roots):
             return None
         p = q
     return "more than 40 links to follow"
+
+
+def path_refusals(a):
+    """{option: why} for every path option (PATH_OPTIONS) the guard refuses: the value's text as the caller gave it (a.given)
+    must pass spelling_problem, and the value must not be, or be inside, the user's save (user_save_problem). Nothing is
+    read, created or started before this; nothing in the user's folder is opened by it."""
+    given = getattr(a, "given", {})
+    roots = save_roots()
+    out = {}
+    for opt in PATH_OPTIONS:
+        value = getattr(a, opt, None)
+        if value is None:
+            continue
+        why = spelling_problem(given.get(opt, value)) or user_save_problem(value, roots)
+        if why:
+            out[opt] = why
+    return out
+
+
+def answer_counts(data):
+    """(skip lines, result lines) of an answers file's bytes, the README's grammar (the driver only counts; the game judges
+    the grammar): a line is read without its outer spaces and tabs; a blank line and a line starting with # are nothing; a
+    line whose first word is skip is a skip line; every other line is a result line."""
+    skip = result = 0
+    for row in data.decode("utf-8", "replace").split("\n"):
+        words = row.split()
+        if not words or words[0].startswith("#"):
+            continue
+        if words[0] == "skip":
+            skip += 1
+        else:
+            result += 1
+    return skip, result
 
 
 def option_problems(a, scenario_errors):
@@ -281,21 +368,18 @@ def option_problems(a, scenario_errors):
             p.append(f"--name-{n} {names[n]!r} is not A-Z, 0-9, 1 to 15 characters")
     if not a.solo and a.name_1 == a.name_2:
         p.append(f"--name-1 and --name-2 are equal names ({a.name_1})")
-    # R12, I2, M6: the saves, the run folder and the cache, as given (before main made them absolute) and resolved
+    # R12, rule E: every path option, as given (before main made it absolute) and resolved; a refused path is not looked at
     given = getattr(a, "given", {})
-    refused = set()
-    for opt in ("userdata", "userdata_1", "userdata_2", "runs", "cache"):
-        value = getattr(a, opt)
-        if value is None:
-            continue
-        why = TWO_SLASHES if two_slashes(given.get(opt)) else user_save_problem(value, save_roots())
-        if why:
-            refused.add(opt)
-            p.append(f"--{opt.replace('_', '-')} {given.get(opt) or value}: {why}")
-    if not os.path.isfile(a.exe):
+    refused = path_refusals(a)
+    for opt, why in refused.items():
+        p.append(f"--{opt.replace('_', '-')} {given.get(opt) or getattr(a, opt)}: {why}")
+    if "exe" not in refused and not os.path.isfile(a.exe):
         p.append(f"--exe {a.exe} is not a file")
+    if getattr(a, "diag", False) and not a.rp:
+        p.append("--diag works only with --rp log or --rp on")
     if a.rp != "on":
-        for opt, value in (("--ping", a.ping), ("--poke", a.poke), ("--poke-copy", a.poke_copy), ("--stats-copy", a.stats_copy)):
+        for opt, value in (("--ping", a.ping), ("--poke", a.poke), ("--poke-copy", a.poke_copy), ("--stats-copy", a.stats_copy),
+                           ("--answers", getattr(a, "answers", None))):
             if value is not None:
                 p.append(f"{opt} works only with --rp on")
     else:
@@ -329,6 +413,9 @@ def option_problems(a, scenario_errors):
             p.append(f"--mask-{n} {value!r} is not a CPU mask (e.g. 0x3)")
     for n in copies:
         src = copy_userdata(a, n)
+        opt = f"userdata_{n}" if getattr(a, f"userdata_{n}") is not None else "userdata"
+        if opt in refused:
+            continue
         if user_save_problem(src, save_roots()) is None and not os.path.isdir(src):  # (the user's folder is never looked at)
             p.append(f"copy {n}'s save {src} is not a folder")
     p += scenario_errors
@@ -671,6 +758,7 @@ class Copy:
         self.out = os.path.join(self.run, "out")
         self.ud = os.path.join(self.run, "ud")
         self.script = os.path.join(self.run, "start.txt")
+        self.answers = os.path.join(self.run, "answers.txt")  # (written only with --answers)
         self.userdata = copy_userdata(a, n)
         value = getattr(a, f"mask_{n}")
         self.mask = int(value, 0) if value is not None else None
@@ -684,7 +772,8 @@ class Copy:
         self.positions = {}  # wait file -> (byte position, lines before it): where the last successful wait on it left off
         self.np_pos = 0  # out/np_log.txt: how far the request confirmations have read
         self.launch_before = None  # the driver's job members just before this copy's launch (set when the launch begins)
-        self.unrecorded = []  # job members new since that launch when its handle was never recorded (an interrupted launch)
+        self.unrecorded = []  # the driver's own children new in its job since that launch, when its handle was never recorded
+        self.unrecorded_unknown = None  # why they could not be found (a failed job query or listing), else None
 
 
 class Run:
@@ -701,6 +790,7 @@ class Run:
         self.deadline = None
         self.label = "before the first launch"
         self.t0 = time.monotonic()
+        self.listed_at = None  # when tick last listed the processes
 
     def problem(self, kind, text):
         self.problems.append((kind, text))
@@ -709,13 +799,17 @@ class Run:
         pids = {c.popen.pid for c in self.copies if c.popen is not None}
         return pids | set(self.job.members() if self.job else [])
 
-    # one poll: the overall timeout, a watched game that started during the run (M7), copies that ended, the masks read back
+    # one poll: the overall timeout, a watched game that started during the run (M7; listed at most once every LIST_EVERY
+    # seconds, B), copies that ended, the masks read back
     def tick(self):
-        if time.monotonic() > self.deadline:
+        now = time.monotonic()
+        if now > self.deadline:
             raise StepFailure(f"overall timeout after {self.a.timeout:g} s")
-        found = foreign_processes(list_processes(), self.owned())
-        if found:
-            raise NotJudged("; ".join(f"{image} pid {pid} started during the run" for pid, image in found))
+        if self.listed_at is None or now - self.listed_at >= LIST_EVERY:
+            self.listed_at = now
+            found = foreign_processes(list_processes(), self.owned())
+            if found:
+                raise NotJudged("; ".join(f"{image} pid {pid} started during the run" for pid, image in found))
         for c in self.copies:
             if c.popen is None or c.exit is not None:
                 continue
@@ -740,6 +834,9 @@ class Run:
             os.makedirs(c.out)
             with open(c.script, "w", encoding="utf-8", newline="\n") as f:
                 f.write(START_SCRIPT)
+            if getattr(self.a, "answers", None) is not None:
+                with open(c.answers, "wb") as f:  # the bytes main read and counted, so the copy gets what was counted
+                    f.write(self.a.answers_data)
 
     def env_for(self, c):
         a = self.a
@@ -753,6 +850,10 @@ class Run:
                 env["DOA4_RP_POKE"] = a.poke
             if a.stats_copy == f"{c.n}=empty":
                 env["DOA4_RP_STATS"] = "empty"
+            if getattr(a, "diag", False):
+                env["DOA4_RP_DIAG"] = "1"
+            if getattr(a, "answers", None) is not None:
+                env["DOA4_RP_ANSWERS"] = c.answers
         env[np_run.SDL_PADS[0]] = np_run.SDL_PADS[1]  # no real controller is opened, whatever the caller set
         return env
 
@@ -934,29 +1035,35 @@ class Run:
 
     # the end of every run
     def end_all(self):
-        """Ends every copy still running through its held handle, then every other member of the driver's job (a copy's
-        children, a copy whose launch was interrupted before its handle was recorded) through OwnJob.end_member. A job query
-        that fails raises (finish makes it a problem). Every route that reaches here with a copy still running has recorded
-        its own problem already (a step failure, "still running after the last step", a refusal, an interrupt, a driver
-        error), which is why the probe's mutant that drops judge_copy's "ended by the driver" problem survives (M10)."""
-        members = self.job.members() if self.job is not None else []
-        known = {c.popen.pid for c in self.copies if c.popen is not None}
-        for c in self.copies:
-            if c.popen is None and c.launch_before is not None:  # created, but the handle was never recorded (M9)
-                c.unrecorded = sorted(set(members) - c.launch_before - known)
-                c.ended_by_driver = bool(c.unrecorded)
+        """Ends every copy still running through its held handle FIRST (A: nothing the job says can stop that), then every
+        other member of the driver's job (a copy's children, a copy whose launch was interrupted before its handle was
+        recorded) through OwnJob.end_member. A job query that fails is a problem line ("the driver's job could not be
+        queried"), and the members it could not name end when the driver exits and its job closes. Every route that reaches
+        here with a copy still running has recorded its own problem already (a step failure, "still running after the last
+        step", a refusal, an interrupt, a driver error), which is why the probe's mutant that drops judge_copy's "ended by
+        the driver" problem survives (M10)."""
         for c in self.copies:
             if c.popen is not None and c.popen.poll() is None:
                 c.ended_by_driver = True
                 end_copy(c.popen)
+        try:
+            members = self.job.members() if self.job is not None else []
+        except OSError as e:
+            members = None
+            self.problem("failed", f"ending the copies: the driver's job could not be queried ({e}); the processes of the "
+                                   "copies it holds no handle of end when the driver exits")
+        self.label_unrecorded(members)
         stop = time.monotonic() + END_WAIT_S
-        while self.job is not None and time.monotonic() < stop:
-            members = self.job.members()
-            if not members:
-                break
+        while self.job is not None and members and time.monotonic() < stop:
             for pid in members:
                 self.job.end_member(pid)
             time.sleep(0.1)
+            try:
+                members = self.job.members()
+            except OSError as e:
+                self.problem("failed", f"ending the copies: the driver's job could not be queried ({e}) while its members "
+                                       "were ended")
+                break
         for c in self.copies:
             if c.popen is not None:
                 try:
@@ -967,6 +1074,29 @@ class Run:
                     c.exit = c.popen.poll()
             if c.stdout is not None:
                 c.stdout.close()
+
+    def label_unrecorded(self, members):
+        """M9, D: for a copy whose launch began but whose handle was never recorded (an interrupted launch), the driver's own
+        children that are new in its job since that launch began: a new member whose parent pid is the driver. A child of
+        another copy that appeared meanwhile is never named; `members` None (a failed query) leaves the copy unknown."""
+        pending = [c for c in self.copies if c.popen is None and c.launch_before is not None]
+        if not pending:
+            return
+        if members is None:
+            for c in pending:
+                c.unrecorded_unknown = "the driver's job could not be queried"
+            return
+        try:
+            parents = {pid: parent for pid, parent, _ in list_processes()}
+        except OSError as e:
+            for c in pending:
+                c.unrecorded_unknown = f"the processes could not be listed ({e})"
+            return
+        known = {c.popen.pid for c in self.copies if c.popen is not None}
+        me = os.getpid()
+        for c in pending:
+            c.unrecorded = sorted(p for p in set(members) - c.launch_before - known if parents.get(p) == me)
+            c.ended_by_driver = bool(c.unrecorded)
 
     def leftovers(self):
         """(lines for the verdict file, problems) from a process listing after the end."""
@@ -997,8 +1127,12 @@ class Run:
         if c.popen is None:
             if c.unrecorded:  # M9: created, interrupted before its handle was recorded, ended through the driver's job
                 lines.append(f"copy {c.n} exit: started and ended by the driver (interrupted before its handle was recorded; "
-                             f"new in the driver's job during its launch: {', '.join(f'pid {p}' for p in c.unrecorded)})")
+                             f"the driver's own new process in its job: {', '.join(f'pid {p}' for p in c.unrecorded)})")
                 self.problem("failed", f"copy {c.n} was ended by the driver")
+            elif c.launch_before is not None:  # D: the launch began, but no process of it was found at the end
+                why = c.unrecorded_unknown or ("no new process of the driver was in its job at the end: it was not created, "
+                                               "or it ended before the ending")
+                lines.append(f"copy {c.n} exit: unknown (its launch began and was interrupted; {why})")
             else:
                 lines.append(f"copy {c.n} exit: not started")
             return lines
@@ -1043,6 +1177,19 @@ class Run:
                                                    + (f", found '{other}')" if other else ")")))
             if want not in rp:
                 self.problem("not judged", f"no socket line for copy {c.n}")
+        if getattr(a, "diag", False):  # R32: --diag
+            shown = DIAG_LINE in rp
+            lines.append(f"copy {c.n} diag: " + (DIAG_LINE if shown else "not shown (no diagnostics line in game.log)"))
+            if not shown:
+                self.problem("not judged", f"diagnostics not shown for copy {c.n}")
+        if getattr(a, "answers", None) is not None:  # R32: --answers, with the driver's own counts
+            skip, result = a.answer_counts
+            want = ANSWERS_LINE.format(skip=skip, result=result)
+            other = next((l for l in rp if l.startswith(ANSWERS_PREFIX)), None)
+            lines.append(f"copy {c.n} answers: " + (want if want in rp else f"not shown (wanted '{want}'"
+                                                    + (f", found '{other}')" if other else ")")))
+            if want not in rp:
+                self.problem("not judged", f"answers not applied for copy {c.n}")
         return lines
 
     def phase_error(self, phase, e):
@@ -1145,22 +1292,34 @@ def main(argv=None):
     ap.add_argument("--quit-grace", type=float, default=60, help="seconds a copy has to end after it took its quit")
     ap.add_argument("--stall-timeout", type=float, default=60,
                     help="seconds a frames step waits while a copy's shown frame does not advance (default 60)")
+    ap.add_argument("--diag", action="store_true",
+                    help="DOA4_RP_DIAG=1 for every copy; each must log '[doa4][RP] diagnostics on' (--rp log or on)")
+    ap.add_argument("--answers", help="a file copied into each run folder as answers.txt, DOA4_RP_ANSWERS=that copy (--rp on)")
     a = ap.parse_args(argv)
-    # The paths R12 checks, as the caller gave them (a UNC or device spelling is refused on this text).
-    a.given = {opt: getattr(a, opt) for opt in ("userdata", "userdata_1", "userdata_2", "runs", "cache")}
+    # Every path option as the caller gave it: rule E reads this text before anything else (spelling_problem).
+    a.given = {opt: getattr(a, opt) for opt in PATH_OPTIONS}
     # Every path is the caller's: made absolute here, since each copy runs in its exe's folder (R12 resolves its own).
-    for opt in ("exe", "runs", "scenario", "cache"):
-        setattr(a, opt, os.path.abspath(getattr(a, opt)))
-    for opt in ("userdata", "userdata_1", "userdata_2"):
+    for opt in PATH_OPTIONS:
         if getattr(a, opt) is not None:
             setattr(a, opt, os.path.abspath(getattr(a, opt)))
     install_break_handler()
-    try:
-        with open(a.scenario, encoding="utf-8") as f:
-            scenario_text = f.read()
-        steps, errors = parse_scenario(scenario_text, a.solo)
-    except OSError as e:
-        steps, errors = [], [f"the scenario {a.scenario} cannot be read: {e}"]
+    # The scenario and the answers file are opened only after every path option passed the guard (rule E).
+    steps, errors = [], []
+    a.answers_data, a.answer_counts = None, None
+    if not path_refusals(a):
+        try:
+            with open(a.scenario, encoding="utf-8") as f:
+                scenario_text = f.read()
+            steps, errors = parse_scenario(scenario_text, a.solo)
+        except OSError as e:
+            errors = [f"the scenario {a.scenario} cannot be read: {e}"]
+        if a.answers is not None:
+            try:
+                with open(a.answers, "rb") as f:
+                    a.answers_data = f.read()
+                a.answer_counts = answer_counts(a.answers_data)
+            except OSError as e:
+                errors.append(f"--answers {a.answers} cannot be read: {e}")
     problems = option_problems(a, errors)
     if not problems:
         found = foreign_processes(list_processes(), set())

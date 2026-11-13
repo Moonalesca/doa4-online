@@ -34,6 +34,13 @@ Bad days (comma-separated suffixes of the run folder's name, e.g. FAKE_RP_NO_MUT
   FAKE_RP_CHILD         starts a child process that waits 60 s (its pid goes into fake_report.txt as "child <pid>") and
                         otherwise runs and quits cleanly: a process of the copy's tree that outlives the copy
   FAKE_RP_STALL         writes no digest row after frame 60 (out/digest.d4d stops advancing) and otherwise runs on
+  FAKE_RP_NO_DIAG       no "[doa4][RP] diagnostics on" line although DOA4_RP_DIAG=1
+  FAKE_RP_NO_ANSWERS    no "[doa4][RP] answers: ..." line although DOA4_RP_ANSWERS names a file
+  FAKE_RP_ANSWERS_OFF   the answers line counts one result line too many
+Task 5's lines (the build that reads these variables is Task 5's; the grammar is the driver's README): with the switch applied,
+DOA4_RP_DIAG=1 prints "[doa4][RP] diagnostics on", and DOA4_RP_ANSWERS=<file> prints "[doa4][RP] answers: <s> skip, <r>
+result" (a line is read without its outer spaces; blank lines and lines starting with # are nothing, a line whose first
+word is skip is a skip line, every other line is a result line; an unreadable file prints "answers: not read: ...").
 FAKE_RP_FIXES_TEXT (every copy): the fixes= value the meta text holds instead of DOA4_NP_FIX (the game names its fix set
 itself, det::FixSetName, so the line can differ from the variable).
 Pacing: FAKE_RP_FPS (default 120). FAKE_RP_LIFETIME (default 90 s): an orphan ends itself (exit 9).
@@ -161,7 +168,33 @@ def switch_lines():
     if mode == "on" and not listed("FAKE_RP_NO_SOCKET"):
         n = int(index)
         lines.append(f"[doa4][RP] socket: copy {n} guest 10.99.0.{n}:1000 host 127.0.0.1:{7300 + n}")
+    if os.environ.get("DOA4_RP_DIAG") == "1" and not listed("FAKE_RP_NO_DIAG"):
+        lines.append("[doa4][RP] diagnostics on")
+    answers = os.environ.get("DOA4_RP_ANSWERS")
+    if answers and not listed("FAKE_RP_NO_ANSWERS"):
+        lines.append(answers_line(answers))
     return lines, calls
+
+
+def answers_line(path):
+    """The game's answers line for the file `path` (the grammar the driver's README gives)."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            rows = f.read().splitlines()
+    except OSError as e:
+        return f"[doa4][RP] answers: not read: {e}"
+    skip = result = 0
+    for row in rows:
+        words = row.split()
+        if not words or words[0].startswith("#"):
+            continue
+        if words[0] == "skip":
+            skip += 1
+        else:
+            result += 1
+    if listed("FAKE_RP_ANSWERS_OFF"):
+        result += 1
+    return f"[doa4][RP] answers: {skip} skip, {result} result"
 
 
 def take(name):
