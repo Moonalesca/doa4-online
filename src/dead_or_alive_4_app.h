@@ -89,6 +89,7 @@
 #include "net/np_session.h"
 #include "net/np_transport.h"
 #include "net/np_upnp.h"
+#include "retail/rp_switch.h"
 
 REXCVAR_DECLARE(bool, log_noisy);
 
@@ -676,6 +677,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     SetUpExtras();  // before any guest code runs: the tweaks patch tables read at boot
     SetUpSnapshotWatcher();  // before the first guest swap, so the swap counts start together
     StartNetplaySession();   // DOA4_NP only: record / replay / hash from the first frame
+    doa4::rp::AtStart();     // the retail online proof's switch (src/retail/rp_switch.h): before the game's XNetStartup
     // Skip the boot intro (doa4_intro_skip.h): the start-up value, before any guest code runs; a later change in the menu applies
     // at the next start. In a session the session's movie gate decides alone.
     const bool skip_intro = rex::cvar::Query<bool>("doa4_skip_intro");

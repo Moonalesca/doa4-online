@@ -53,6 +53,7 @@
 #include "../doa4_tweaks.h"
 #include "../doa4_unlocks.h"
 #include "../doa4_update_notice.h"
+#include "../retail/rp_switch.h"
 #include "np_core.h"
 #include "np_det.h"
 #include "np_det_internal.h"
@@ -1998,6 +1999,8 @@ REX_HOOK_RAW(sub_824F4498) {
 // count, so both players of a session decide alike.
 static void BlockOnlineItem(uint32_t user, uint32_t state, uint8_t* base) {
   if (!state) return;
+  // The retail online proof (src/retail/rp_switch.h): DOA4_RP=log or on lifts the block, so the item can be chosen.
+  if (doa4::rp::Get().mode != doa4::rp::Mode::kOff) return;
   const uint16_t buttons = rex::memory::load_and_swap<uint16_t>(base + state + 4);  // XINPUT_GAMEPAD.wButtons
   const uint32_t frame = doa4::intro_skip::Frames();
   const uint16_t kept = doa4::online_item_block::Get().Filter(buttons, frame);
