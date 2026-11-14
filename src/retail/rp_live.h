@@ -91,9 +91,14 @@ void Install(const Switch& s);
 // The frame step (rp::OnFrame): delivers the due notifications, samples the frame watches.
 void OnFrame(uint8_t* base);
 
-// rp_gap.cpp: registers the game's function at 0x8299E8B0 (never registered by the recompile) with the dispatcher and
-// prints "[doa4][RP] function 0x8299E8B0 registered: yes|no (...)". Called by Install under DOA4_RP=on only.
+// rp_gap.cpp: registers the game's functions the recompile never registered (rp_gap_list.h: the 18 of round 5's census,
+// 0x8299E8B0 among them) with the dispatcher; prints "[doa4][RP] function 0x<addr> registered: yes|no (...)" per member
+// and "[doa4][RP] functions registered: <n> of 18". Called by Install under DOA4_RP=on only.
 void RegisterGap();
+
+// rp_gap.cpp, under --diag: "diag gap entries: sub_<addr>=<n> ..." when the members' entry counts changed since the last
+// such line. Called by rp::FlushLog (every 600 frames and at the session's end).
+void GapCounts();
 
 // The diagnostics' switch and an entry line "diag enter <function> r3=@.. r4=@.. lr=.." (rp_live.cpp).
 bool DiagOn();

@@ -728,7 +728,7 @@ void Install(const Switch& sw) {
     h.xmsg_cancel = CancelHook;
   }
   if (mode != InstallMode::kOn) return;
-  RegisterGap();  // rp_gap.cpp: 0x8299E8B0, under `on` only
+  RegisterGap();  // rp_gap.cpp: the 18 functions of rp_gap_list.h, under `on` only
   std::string given;
   for (const BuiltIn& b : kBuiltIns) {
     if (sw.answers.Skipped(b.name)) continue;

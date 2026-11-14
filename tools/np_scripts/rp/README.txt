@@ -124,6 +124,8 @@ a result-only xmsg line alike): async_later reports the request pending at the c
 later ("skip async_later": completed inside the call, as rp5d did); async_short makes that 2 frames after the call ("skip
 async_short": 30 frames). A request started again on a still-pending overlapped replaces it; a cancel of a pending one
 completes it as cancelled (0x4C7); a ninth pending request is refused with 0x80004005.
+From rp5f (review F1), a file "xmsg" line for an application other than 0xFB and 0xFC is accepted and counted and answers
+nothing, on either route.
 "skip signin" means user
 0 is never answered "signed in to Live" (2); "skip signin_boot" means 2 only from the moment the stand-in has delivered the
 sign-in screen's 0xA/1; "skip signin_boot" together with "skip signin_ui" also means never 2. A result-only "ui" line for
@@ -178,7 +180,11 @@ Under --diag (src/retail/rp_live.h has the full list), each with the log's "<seq
   route to state 7 is open) at each frame's start, and FBD0.thread (with " frame_step=0x<n>") at each entry of
   sub_8243FBD0: the thread running the stats reader beside the thread of the frame step that completes requests;
   diag enter <sub_824A69A8|sub_824A6218|sub_824A61A8|sub_8299E8B0|sub_8243F070 (rp5c)> r3=@<8 hex> r4=@<8 hex>
-  lr=<8 hex>.
+  lr=<8 hex>. From rp5f the registered gap functions (src/retail/rp_gap_list.h, 18 addresses) write the same
+  "diag enter sub_<addr> ..." line for their first 3 entries only, and "diag gap entries: sub_<addr>=<n> ..." (members
+  entered at least once) whenever the counts changed, every 600 frames and when the session ends. game.log under `on`
+  (with or without --diag): "[doa4][RP] function 0x<addr> registered: yes" per address, then
+  "[doa4][RP] functions registered: <n> of 18".
 A watch sees a value only at its samples: a change and change back between two samples is invisible.
 Triage rule for --diag runs: a diagnostic read checks the page's access and then reads it, so a page another thread frees
 in between can fault. A crash whose faulting address lies inside a diagnostic read is rerun without --diag before it is

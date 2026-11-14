@@ -88,10 +88,13 @@ void Refuse(const std::string& why) {
 bool Lifted() { return g_lifted.load(std::memory_order_acquire); }
 
 void FlushLog() {
-  CallLog& log = Calls();
-  std::lock_guard<std::mutex> lock(log.mutex);
-  if (!log.file) return;
-  Put(log, log.fold.Flush(doa4::intro_skip::Frames()));
+  {
+    CallLog& log = Calls();
+    std::lock_guard<std::mutex> lock(log.mutex);
+    if (!log.file) return;
+    Put(log, log.fold.Flush(doa4::intro_skip::Frames()));
+  }
+  live::GapCounts();  // round 5, --diag only: the gap functions' entry counts (rp_gap.cpp), with the log's lock released
 }
 
 void LogLine(std::string_view text) { WriteLine(text); }
