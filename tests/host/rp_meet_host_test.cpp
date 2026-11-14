@@ -14,7 +14,11 @@
 // bad one (a reader that stops at the bad line fails), and a reader held open across a put and released after the
 // second refused rename (a put without a retry fails).
 //
-// The section names (P1 to P15) are the properties of Task 7's brief; a failure prints its section.
+// The section names (P1 to P15) are the properties of Task 7's brief; a failure prints its section. Round 3a adds P16
+// (review I1 and m5: an open refused by an exclusive hold, released after the second refused open, then held for the
+// whole call; permanent errors that must return after one try) and P17 (review I1: the reviewer's meeting, one Store
+// rewriting a session in a loop while a second one searches and reads; misses after the first sighting must be 0), and
+// review m1's bound in P14 (a refused call takes at least the budget and at most twice it).
 
 #include "../../src/retail/rp_meet.h"
 
@@ -31,6 +35,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <share.h>  // _SH_DENYRW (P16: an exclusive hold, MSVC's library)
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -662,6 +668,10 @@ static void P13() {  // a bad put writes nothing
 static void P14() {  // a write that cannot finish
   const fs::path d = Fresh("p14");
   const Record rec = {{"k", "1"}};
+  g_sec = "P14 contract";
+  // round 3a (review m1): the retry rule's numbers are the brief's (about 20 ms in all, about 1 ms apart), pinned here
+  // because the bounds below are written with them
+  CHECK(kRenameBudgetMs == 20 && kRenameSpacingMs == 1 && kRenameTries == 21);
   {  // the store's folder is not there
     g_sec = "P14 missing";
     const fs::path missing = d / "missing";
@@ -721,7 +731,9 @@ static void P14() {  // a write that cannot finish
     std::printf("  P14: held player: %d refused tries in %.1f ms: %s\n", refused, ms, st.reason.c_str());
     CHECK(!st.ok && !st.reason.empty());
     CHECK(refused >= 2 && refused <= kRenameTries);  // tried again, a bounded number of times
-    CHECK(ms < 100.0);
+    // round 3a (review m1): the contract's bound, at least the budget and at most about twice it (a put with no
+    // spacing between its tries ends long before the budget; one with a longer budget ends after twice it)
+    CHECK(ms >= double(kRenameBudgetMs) && ms <= 2.0 * kRenameBudgetMs);
     CHECK(b.GetPlayer(kA) == R({{"v", "old"}}));
     CHECK(s.PutPlayer(kA, {{"v", "new"}}).ok);  // the same put after the reader closed
     CHECK(b.GetPlayer(kA) == R({{"v", "new"}}));
@@ -737,8 +749,12 @@ static void P14() {  // a write that cannot finish
       CHECK(!ps.ok && !ps.reason.empty());
       const Status pq = s.PutQos(S1, Bytes{0x5B});
       CHECK(!pq.ok && !pq.reason.empty());
+      const auto t1 = std::chrono::steady_clock::now();
       const Removed rm = s.RemoveSession(S1);
+      const double rms = MsSince(t1);
+      std::printf("  P14: held removal in %.1f ms: %s\n", rms, rm.reason.c_str());
       CHECK(!rm.ok && !rm.reason.empty());
+      CHECK(rms >= double(kRenameBudgetMs) && rms <= 2.0 * kRenameBudgetMs);  // review m1, the removal's retry
       CHECK(Slurp(sp) == sold);
       CHECK(List(root / "sessions") == Names{"B0000000000000C1.txt"});
     }
@@ -854,6 +870,173 @@ static void P15() {  // one Store, several threads
   CHECK(TmpFiles(d).empty());
 }
 
+// A handle that lets no other open read or write the file (MSVC's share mode _SH_DENYRW): what a reader meets while
+// another copy's rename replaces the file, or while another process holds it exclusively.
+static void HoldExclusive(std::optional<std::ifstream>& hold, const fs::path& p) {
+  hold.reset();
+  hold.emplace(p.c_str(), std::ios::binary, _SH_DENYRW);
+}
+
+static void P16() {  // round 3a (review I1, m5): a refused open is tried again within the budget; permanent errors are not
+  const fs::path d = Fresh("p16");
+  std::error_code ec;
+  Store w(d, false);
+  CHECK(w.PutPlayer(kA, {{"v", "p"}}).ok);
+  CHECK(w.PutSession(S1, {{"v", "s"}}).ok);
+  CHECK(w.PutQos(S1, Bytes{0x7E, 0x00}).ok);
+  CHECK(w.WriteStats(kA, V1, {{"v", "t"}}).ok);
+  const fs::path pp = d / "players" / "00090000000000AB.txt", sp = d / "sessions" / "B0000000000000C1.txt",
+                 vp = d / "stats" / "00090000000000AB" / "FFFE0001.txt";
+  {  // a hold released after the second refused open: every reader gets its record, and a put that reads first goes on
+    g_sec = "P16 open retried";
+    Lines lines;
+    Store r(d, false, lines.sink());
+    std::optional<std::ifstream> hold;
+    int refused = 0;
+    TestHooks h;
+    h.after_failed_open = [&](int n) {
+      ++refused;
+      if (n == 2) hold.reset();
+    };
+    r.SetTestHooks(h);
+    // precondition of each row: the hold is in place and refuses a reader (the test's own open fails)
+    auto held = [&](const fs::path& p) {
+      refused = 0;
+      HoldExclusive(hold, p);
+      return hold->is_open() && Slurp(p) == "<absent>";
+    };
+    CHECK(held(pp));
+    CHECK(r.GetPlayer(kA) == R({{"v", "p"}}));
+    CHECK(refused == 2);
+    CHECK(held(pp));
+    CHECK(IdsOf(r.Players()) == Ids{kA});
+    CHECK(refused == 2);
+    CHECK(held(sp));
+    CHECK(r.GetSession(S1) == R({{"v", "s"}}));
+    CHECK(refused == 2);
+    CHECK(held(sp));
+    CHECK(r.GetQos(S1) == std::optional<Bytes>(Bytes{0x7E, 0x00}));
+    CHECK(refused == 2);
+    CHECK(held(sp));
+    CHECK(IdsOf(r.FindSessions({})) == Ids{S1});
+    CHECK(refused == 2);
+    CHECK(held(vp));
+    CHECK(r.ReadStats(kA, V1) == R({{"v", "t"}}));
+    CHECK(refused == 2);
+    CHECK(held(sp));
+    CHECK(r.PutSession(S1, {{"v", "s2"}}).ok);  // it read the old file to keep its QoS data
+    CHECK(refused == 2);
+    CHECK(w.GetQos(S1) == std::optional<Bytes>(Bytes{0x7E, 0x00}));
+    CHECK(lines.Size() == 0);  // nothing reported unreadable
+    r.SetTestHooks({});
+    hold.reset();
+  }
+  {  // held for the whole call: none after the budget, one sink line per call; a put that must read first fails
+    g_sec = "P16 open held";
+    Lines lines;
+    Store r(d, false, lines.sink());
+    int refused = 0;
+    TestHooks h;
+    h.after_failed_open = [&](int) { ++refused; };
+    r.SetTestHooks(h);
+    std::optional<std::ifstream> hold;
+    HoldExclusive(hold, sp);
+    CHECK(hold->is_open() && Slurp(sp) == "<absent>");
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::optional<Record> got = r.GetSession(S1);
+    const double ms = MsSince(t0);
+    std::printf("  P16: held read: %d refused opens in %.1f ms\n", refused, ms);
+    CHECK(!got);
+    CHECK(refused >= 2 && refused <= kRenameTries);
+    CHECK(ms >= double(kRenameBudgetMs) && ms <= 2.0 * kRenameBudgetMs);
+    CHECK(lines.Size() == 1 && lines.Count("sessions/B0000000000000C1.txt", "cannot be opened") == 1);
+    refused = 0;
+    const Status ps = r.PutSession(S1, {{"v", "x"}});
+    CHECK(!ps.ok && !ps.reason.empty() && refused >= 2);
+    hold.reset();
+    CHECK(w.GetSession(S1) == R({{"v", "s2"}}));
+    r.SetTestHooks({});
+  }
+  {  // permanent errors (review m5): one refused try, returned well inside the budget, no temporary file left
+    g_sec = "P16 permanent";
+    const fs::path root = d / "perm";
+    fs::create_directories(root / "players" / "00090000000000AB.txt", ec);  // a folder in place of the final file
+    fs::create_directories(root / "stats" / "00090000000000AB" / "FFFE0001.txt", ec);  // a folder in place of a view
+    Store s(root, false);
+    int refused = 0;
+    TestHooks h;
+    h.after_failed_rename = [&](int) { ++refused; };
+    s.SetTestHooks(h);
+    auto timed = [&](auto&& call, const char* what) {
+      refused = 0;
+      const auto t0 = std::chrono::steady_clock::now();
+      const Status st = call();
+      const double ms = MsSince(t0);
+      std::printf("  P16: %s: %d refused tries in %.1f ms: %s\n", what, refused, ms, st.reason.c_str());
+      CHECK(!st.ok && !st.reason.empty());
+      CHECK(refused == 1);
+      CHECK(ms < kRenameBudgetMs / 2.0);
+    };
+    timed([&] { return s.PutPlayer(kA, {{"k", "1"}}); }, "a folder in place of the player file");
+    timed([&] { return s.WriteStats(kA, V1, {{"k", "1"}}); }, "a folder in place of the view");
+    h.before_rename = [&](const fs::path& temp, const fs::path&) {
+      std::error_code ec2;
+      fs::remove_all(temp.parent_path(), ec2);  // the folder gone, with the temporary file in it
+    };
+    s.SetTestHooks(h);
+    timed([&] { return s.PutSession(S1, {{"k", "1"}}); }, "the sessions folder removed before the rename");
+    s.SetTestHooks({});
+    CHECK(TmpFiles(root).empty());
+  }
+}
+
+static void P17() {  // round 3a (review I1): one Store rewrites a session in a loop while a second one searches and reads
+  const fs::path d = Fresh("p17");
+  Lines lines;
+  Store w(d, false), r(d, false, lines.sink());
+  constexpr int kTries = 4000;
+  std::atomic<bool> stop{false};
+  std::atomic<int> writes{0}, write_failures{0};
+  CHECK(w.PutSession(S1, {{"i", "0"}}).ok && w.PutQos(S1, Bytes(64, 0)).ok);
+  std::thread writer([&] {
+    for (int i = 1; !stop.load(); ++i) {
+      if (!w.PutSession(S1, {{"i", std::to_string(i)}}).ok) ++write_failures;
+      if (!w.PutQos(S1, Bytes(64, uint8_t(i))).ok) ++write_failures;
+      ++writes;
+    }
+  });
+  int find_miss = 0, get_miss = 0, qos_miss = 0;
+  double longest = 0;
+  const int writes_before = writes.load();
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < kTries; ++i) {
+    auto t = std::chrono::steady_clock::now();
+    if (r.FindSessions({}).size() != 1) ++find_miss;
+    longest = std::max(longest, MsSince(t));
+    t = std::chrono::steady_clock::now();
+    if (!r.GetSession(S1)) ++get_miss;
+    longest = std::max(longest, MsSince(t));
+    t = std::chrono::steady_clock::now();
+    const std::optional<Bytes> q = r.GetQos(S1);
+    if (!q || q->size() != 64) ++qos_miss;
+    longest = std::max(longest, MsSince(t));
+  }
+  const double ms = MsSince(t0);
+  const int writes_during = writes.load() - writes_before;
+  stop = true;
+  writer.join();
+  std::printf("  P17: %d searches in %.0f ms beside %d put pairs: misses find %d get %d qos %d, %zu sink lines, %d put "
+              "failures, longest read %.1f ms\n",
+              kTries, ms, writes_during, find_miss, get_miss, qos_miss, lines.Size(), write_failures.load(), longest);
+  // precondition: the writer rewrote the file all through the reads (the RED run at 79ee88c made 286 pairs in 4000
+  // searches: each rename waits for the reader's handle, so pairs are far fewer than searches)
+  CHECK(writes_during >= 100);
+  CHECK(find_miss == 0);
+  CHECK(get_miss == 0);
+  CHECK(qos_miss == 0);
+  CHECK(write_failures.load() == 0);
+}
+
 static void Run(const char* name, void (*fn)()) {
   g_sec = name;
   try {
@@ -893,6 +1076,8 @@ int main(int argc, char** argv) {
   Run("P13", P13);
   Run("P14", P14);
   Run("P15", P15);
+  Run("P16", P16);
+  Run("P17", P17);
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;

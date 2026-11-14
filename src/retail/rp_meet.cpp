@@ -147,6 +147,42 @@ std::string Serialize(const Record& caller, const Record& own) {
 // Turns any exception into a reason (the store never throws).
 std::string What(const std::exception& e) { return std::string("internal error: ") + e.what(); }
 
+// Round 3a (review m5): whether a refused rename or removal of `target` can pass when tried again. On Windows the codes
+// another handle on the file gives (winerror.h): ERROR_ACCESS_DENIED 5 (a handle without delete sharing, a delete or
+// rename in flight), ERROR_SHARING_VIOLATION 32, ERROR_LOCK_VIOLATION 33; but not when `target` is a folder (a rename
+// over a folder is ERROR_ACCESS_DENIED for good). Every other code returns at once, for example ERROR_FILE_NOT_FOUND 2
+// and ERROR_PATH_NOT_FOUND 3 (the temporary file or its folder gone). Elsewhere: EBUSY and EACCES.
+bool Transient(const std::error_code& ec, const fs::path& target) {
+#ifdef _WIN32
+  if (ec.category() != std::system_category()) return false;
+  if (ec.value() != 5 && ec.value() != 32 && ec.value() != 33) return false;
+#else
+  if (ec != std::errc::device_or_resource_busy && ec != std::errc::permission_denied) return false;
+#endif
+  std::error_code ec2;
+  return !fs::is_directory(target, ec2);
+}
+
+// The store's one retry rule (rp_meet.h): `once` is tried (true: done); after each refused try `hook` is told its
+// 1-based number, and the try is made again only while `again` says the failure can pass, at most kRenameTries tries,
+// about kRenameSpacingMs apart (a yield loop: a sleep on Windows can last a whole 15.6 ms timer tick), never after
+// kRenameBudgetMs from the first, the last at the budget. Returns the number of tries made.
+template <class Once, class Again>
+int Retry(Once&& once, Again&& again, const std::function<void(int)>& hook) {
+  const auto start = std::chrono::steady_clock::now();
+  const auto budget = std::chrono::milliseconds(kRenameBudgetMs);
+  for (int attempt = 1;; ++attempt) {
+    if (once()) return attempt;
+    if (hook) hook(attempt);
+    const auto now = std::chrono::steady_clock::now();
+    if (!again() || attempt >= kRenameTries || now - start >= budget) return attempt;
+    const auto next = std::min(now + std::chrono::milliseconds(kRenameSpacingMs), start + budget);
+    while (std::chrono::steady_clock::now() < next) std::this_thread::yield();
+  }
+}
+
+constexpr size_t kReadChunk = 65536;
+
 }  // namespace
 
 enum class State { kAbsent, kUnreadable, kMalformed, kOk };
@@ -183,8 +219,23 @@ void Store::Report(const std::string& line) {
 Store::Read Store::ReadFile(const fs::path& dir, const std::string& name, Kind kind, const std::string& label) {
   Read r;
   const fs::path p = dir / name;
-  std::ifstream f(p, std::ios::binary);
-  if (!f) {
+  std::ifstream f;
+  // Round 3a (review I1): an open refused while the file is still there as a regular file (another copy's rename
+  // replacing it, another handle holding it) is tried again by the retry rule; a file gone is "no file" at once.
+  // std::ifstream does not give the open's error code, so "can pass" is read from the file's state, not the code.
+  Retry(
+      [&] {
+        f.open(p, std::ios::binary);
+        if (f.is_open()) return true;
+        f.clear();
+        return false;
+      },
+      [&] {
+        std::error_code ec;
+        return fs::is_regular_file(p, ec);
+      },
+      hooks_.after_failed_open);
+  if (!f.is_open()) {
     std::error_code ec;
     if (!fs::exists(p, ec)) return r;  // gone since it was listed (a removal by the other copy): no file
     Report(label + ": cannot be opened");
@@ -192,10 +243,10 @@ Store::Read Store::ReadFile(const fs::path& dir, const std::string& name, Kind k
     return r;
   }
   std::string text;
-  char buf[65536];
+  std::vector<char> buf(kReadChunk);  // round 3a (review m8): on the heap, not on the calling (guest) thread's stack
   while (f) {
-    f.read(buf, sizeof buf);
-    text.append(buf, size_t(f.gcount()));
+    f.read(buf.data(), std::streamsize(buf.size()));
+    text.append(buf.data(), size_t(f.gcount()));
     if (text.size() > kMaxFileBytes) {
       Report(label + ": malformed: larger than 1 MiB");
       r.state = State::kMalformed;
@@ -275,22 +326,15 @@ Status Store::WriteFile(const fs::path& dir, const std::string& name, const std:
   }
   if (hooks_.before_rename) hooks_.before_rename(temp, final_file);
   const auto start = std::chrono::steady_clock::now();
-  const auto budget = std::chrono::milliseconds(kRenameBudgetMs);
   std::error_code rename_ec;
-  int attempt = 0;
-  for (;;) {
-    ++attempt;
-    rename_ec.clear();
-    fs::rename(temp, final_file, rename_ec);
-    if (!rename_ec) return {true, {}};
-    if (hooks_.after_failed_rename) hooks_.after_failed_rename(attempt);
-    const auto now = std::chrono::steady_clock::now();
-    if (attempt >= kRenameTries || now - start >= budget) break;
-    // about kRenameSpacingMs to the next try, never past the budget (a yield loop: a sleep on Windows can last a
-    // whole 15.6 ms timer tick)
-    const auto next = std::min(now + std::chrono::milliseconds(kRenameSpacingMs), start + budget);
-    while (std::chrono::steady_clock::now() < next) std::this_thread::yield();
-  }
+  const int attempt = Retry(
+      [&] {
+        rename_ec.clear();
+        fs::rename(temp, final_file, rename_ec);
+        return !rename_ec;
+      },
+      [&] { return Transient(rename_ec, final_file); }, hooks_.after_failed_rename);
+  if (!rename_ec) return {true, {}};
   const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   std::error_code remove_ec;
   fs::remove(temp, remove_ec);
@@ -436,21 +480,15 @@ Removed Store::RemoveSession(uint64_t id) {
     const Read old = ReadFile(dir, name, Kind::kSession, label);
     const bool existed = old.state == State::kOk && old.own.count("_session") == 1;
     const fs::path p = dir / name;
-    const auto start = std::chrono::steady_clock::now();
-    const auto budget = std::chrono::milliseconds(kRenameBudgetMs);
     std::error_code ec;
-    int attempt = 0;
-    for (;;) {
-      ++attempt;
-      ec.clear();
-      fs::remove(p, ec);
-      if (!ec) return {true, existed, {}};
-      if (hooks_.after_failed_rename) hooks_.after_failed_rename(attempt);
-      const auto now = std::chrono::steady_clock::now();
-      if (attempt >= kRenameTries || now - start >= budget) break;
-      const auto next = std::min(now + std::chrono::milliseconds(kRenameSpacingMs), start + budget);
-      while (std::chrono::steady_clock::now() < next) std::this_thread::yield();
-    }
+    const int attempt = Retry(
+        [&] {
+          ec.clear();
+          fs::remove(p, ec);
+          return !ec;
+        },
+        [&] { return Transient(ec, p); }, hooks_.after_failed_rename);
+    if (!ec) return {true, existed, {}};
     return {false, existed, label + ": cannot remove it after " + std::to_string(attempt) + " tries: " + ec.message()};
   } catch (const std::exception& e) {
     return {false, false, What(e)};

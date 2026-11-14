@@ -25,16 +25,26 @@
 //
 // A write is two steps: the whole new content goes into a temporary file in the final file's folder, named
 //   <final name>.<16 uppercase hex, random per Store>-<decimal count>.tmp   (e.g. 0009000000000001.txt.5A...C3-7.tmp)
-// then that file is renamed over the final name (std::filesystem::rename). A refused rename (on Windows, a reader
-// elsewhere holds the final file open) is tried again: at most kRenameTries tries, about kRenameSpacingMs apart, and
-// none after kRenameBudgetMs from the first; then the put fails with a reason, the temporary file is removed and the
-// old final file is left as it was. RemoveSession's removal is tried again the same way. The store's folder itself is never created: a missing folder, or a file in its
-// place, fails every put. The folders under it (players, sessions, stats/<id>) are created when first written.
+// then that file is renamed over the final name (std::filesystem::rename).
+//
+// THE RETRY RULE (round 3a, reviews I1, m1, m5). A refused rename (on Windows, a reader elsewhere holds the final file
+// open), a refused removal in RemoveSession, and a refused open of a file a reader has seen listed (another copy's
+// rename replacing it, or another handle holding it) are tried again: at most kRenameTries tries, about
+// kRenameSpacingMs apart, none after kRenameBudgetMs from the first, the last at the budget; so a call whose every try
+// is refused takes at least kRenameBudgetMs and returns soon after it. Then a put fails with a reason (the temporary
+// file removed, the old final file left as it was) and a read is "none" with a sink line. Only a failure that can pass
+// is tried again: for a rename or a removal, the Windows codes ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and
+// ERROR_LOCK_VIOLATION when the target is not a folder (rp_meet.cpp Transient); for an open, a file that is still a
+// regular file. Anything else (a folder in place of the file, the temporary file or its folder gone, a file removed
+// since it was listed) returns at once after its one try. The store's folder itself is never created: a missing
+// folder, or a file in its place, fails every put. The folders under it (players, sessions, stats/<id>) are created
+// when first written.
 //
 // THREADS AND BLOCKING. One Store may be called from several threads at once: every method takes the Store's own
-// mutex for its whole call (a read-modify-write such as WriteStats' merge is one step for the threads of this
-// process). EVERY METHOD DOES FILE I/O and may block: a put up to about kRenameBudgetMs (20 ms) on top of its I/O while
-// another process holds the file. It must not be called while the stand-in's own mutex is held (plan, Interfaces:
+// mutex for its whole call, retries included (a read-modify-write such as WriteStats' merge is one step for the
+// threads of this process). EVERY METHOD DOES FILE I/O and may block: each file it opens or replaces up to about
+// kRenameBudgetMs (20 ms) on top of its I/O while another process holds that file (a put that reads first: twice; a
+// listing: once per file it reads). It must not be called while the stand-in's own mutex is held (plan, Interfaces:
 // "never hold it across a blocking call"). The sink and the test hooks are called with the Store's mutex held: they
 // must not call back into the same Store.
 //
@@ -67,7 +77,9 @@ inline constexpr size_t kMaxKeyLength = 32;
 inline constexpr size_t kMaxValueLength = 8192;
 inline constexpr size_t kMaxQosBytes = 4096;
 inline constexpr uint64_t kMaxFileBytes = 1u << 20;  // 1 MiB
-inline constexpr int kRenameTries = 20;
+// The retry rule (round 3a): one more try than the budget has milliseconds, so that the budget, not the count, ends a
+// call whose every try is refused (each wait is at least kRenameSpacingMs): such a call takes at least the budget.
+inline constexpr int kRenameTries = 21;
 inline constexpr int kRenameSpacingMs = 1;
 inline constexpr int kRenameBudgetMs = 20;
 
@@ -95,11 +107,13 @@ struct Entry {
 };
 
 // For the host test only: called inside a put between its two steps, after the temporary file is written and closed
-// and before the first rename (before_rename), and after each refused rename, or refused removal in RemoveSession, with
-// its 1-based number (after_failed_rename). Empty in the game.
+// and before the first rename (before_rename), after each refused rename, or refused removal in RemoveSession, with
+// its 1-based number (after_failed_rename), and after each refused open of a file a reader reads (after_failed_open,
+// round 3a). Empty in the game.
 struct TestHooks {
   std::function<void(const std::filesystem::path& temp, const std::filesystem::path& final_file)> before_rename;
   std::function<void(int attempt)> after_failed_rename;
+  std::function<void(int attempt)> after_failed_open;
 };
 
 class Store {
