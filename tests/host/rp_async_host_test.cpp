@@ -161,6 +161,6 @@ int main() {
     CHECK(CancelledCompletion() == (Completion{0x4C7u, 0x800704C7u, 0}));
     CHECK(kPending == 997u && kRefused == 0x80004005u && kCancelled == 0x4C7u && kCancelledExtended == 0x800704C7u);
   }
-  std::printf("%s: %d checks, %d failures\n", g_failures == 0 ? "PASSED" : "FAILED", g_checks, g_failures);
-  return g_failures == 0 ? 0 : 1;
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
+  return g_failures ? 1 : 0;
 }
