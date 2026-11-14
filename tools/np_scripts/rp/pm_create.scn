@@ -1,0 +1,18 @@
+# pm_create.scn: Task 7 round 2 of the retail DOA ONLINE proof, run 4 rp7_create, 2026-11-14. Pair, --rp on.
+# Derived from pm_host.scn: each copy's path to the A on DOA ONLINE unchanged (START F+1500..1505, LEFT F+1656..1659,
+# shot F+1720, A F+1720..1723). Changed: copy 1 (towards hosting) rests 660 frames on the online menu (shot and A on
+# PLAYER MATCH at F+2384), 360 frames on QUICK MATCH (shot F+2748), RIGHT F+2748..2751, 360 frames on the second
+# item, RIGHT F+3112..3115, 540 frames on CREATE MATCH (shot and A at F+3656), 700 frames on the session's conditions
+# screen (shot and X at F+4360; its legend says "X Create session"), then no input for 2404 frames with shots 104,
+# 304, 604, 1204, 1804 and 2404 frames after that X (F+4464 to F+6764), then B F+6764..6767 with shots F+6868, F+7068,
+# and B F+7068..7071 with shots F+7172, F+7372; no second confirm. Copy 2 (towards searching) rests 800 frames on the
+# online menu (shot and A on PLAYER MATCH at F+2524), 400 frames on QUICK MATCH (shot F+2928), RIGHT F+2928..2931,
+# 500 frames on CUSTOM MATCH (shot and A at F+3432; its help says it searches under conditions), shots 104, 304, 604
+# and 1204 frames after that A (F+3536 to F+4636), then B F+4636..4639 with shots F+4740, F+4940, and B
+# F+4940..4943 with shots F+5044, F+5244. Every press and shot lands at an exact frame counted from the frame F at
+# which each copy's session takes its request (out/np_log.txt "np_pad.on: 7372 frames from frame F", copy 2 5244).
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 660 -; shot; 4 A; 360 -; shot; 4 RIGHT; 360 -; 4 RIGHT; 540 -; shot; 4 A; 700 -; shot; 4 X; 100 -; shot; 200 -; shot; 300 -; shot; 600 -; shot; 600 -; shot; 600 -; shot; 4 B; 100 -; shot; 200 -; shot; 4 B; 100 -; shot; 200 -; shot
+2 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 800 -; shot; 4 A; 400 -; shot; 4 RIGHT; 500 -; shot; 4 A; 100 -; shot; 200 -; shot; 300 -; shot; 600 -; shot; 4 B; 100 -; shot; 200 -; shot; 4 B; 100 -; shot; 200 -; shot
+# The quits only have to come after each copy's last shot (frames is approximate: up to about 80 frames late).
+1 frames 7650
+both quit
