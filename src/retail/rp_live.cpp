@@ -13,6 +13,11 @@
 // KernelState::CompleteOverlappedEx writes the overlapped's result, extended error and length and sets its event (it
 // takes the object table's lock and the event's own; neither is held by the stand-in, and State::mu is not held
 // across it). A cancel (CancelHook) completes a pending request on the cancelling thread, the same way.
+// Round 3a (reviews F2, F3, F4 of round 4): the SDK marks the overlapped pending before it asks LaterHook, so a request
+// is never completed before its pending mark; a taken request stays in the queue as running until the frame step has
+// finished it, and the take, the finish and a cancel each decide and write the overlapped under State::overlapped_mu,
+// so a restart or a cancel from another thread during the completion completes nothing twice; a request shorter than
+// the structure its answer reads is not copied, and the answer refuses it.
 #include "rp_live.h"
 
 #include <array>
@@ -37,6 +42,8 @@
 #include <rex/ppc/context.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xam/live_hooks.h>
+#include <rex/system/xevent.h>
+#include <rex/system/xio.h>
 #include <rex/system/xmemory.h>
 
 #include "generated/default/dead_or_alive_4_init.h"
@@ -111,6 +118,13 @@ struct State {
   async::Queue pending;
   async::Timing timing;
   Watch fbd0_thread{"FBD0.thread"}, route7{"route7"};
+  // Round 3a (review F3): the overlapped lock. Held by LaterHook, Complete and CancelHook around the queue's decision
+  // (taken, finished, cancelled; under mu, which is taken inside it) together with the stand-in's writes to that
+  // overlapped (the pending mark at the take, a completion, a cancel's completion), so that a restart or a cancel from
+  // another thread and the frame step's completion are each one step for the other. Lock order: overlapped_mu, then
+  // mu, then the memory's lock and the kernel's object table and event locks (KernelState::CompleteOverlappedEx,
+  // XEvent::Reset). Only those three hooks take it; none runs guest code while holding it.
+  std::mutex overlapped_mu;
 };
 State& St() {
   static State* s = new State;  // never destroyed: a guest thread may call a hook while the process exits
@@ -311,7 +325,7 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
   std::vector<stats::View> views;
   uint32_t code = stats::kInvalidArg;
   std::string why;
-  if (!Readable(buffer, stats::kRequestSize)) {
+  if (buffer == 0 || !Readable(buffer, stats::kRequestSize)) {  // round 3a: 0 is the deferred route's "no copy" (F4)
     why = "request @" + Hex8(buffer) + " not readable";
   } else {
     std::array<uint8_t, stats::kRequestSize> raw;
@@ -510,11 +524,67 @@ std::string MachineDetail() {
                      hex(storage));
 }
 
-// xmsg_later: XMsgStartIORequest(Ex) with an overlapped. A message the stand-in answers (rp_answers.h AnswersMessage) is
-// taken: its buffer copied (rp_async.h CopySize, checked readable), the request queued; 997 (pending), or X_E_FAIL when
-// the queue is full (the SDK then completes it at once). Any other message: no value, the SDK's own path.
+// Round 3a (review F4, test gap b): the bytes of the request each built-in application message answer reads from its
+// buffer (stats_read the 0x1C request, storage_path the 0x28 request, storage_enum the task pointer, its first word);
+// 0 for a result-only answer of the answers file, which reads nothing. The deferred route copies no shorter request
+// (rp_async.h CopySize), so no answer reads past its copy. The assertions tie XmsgHook's own constants to kBuiltIns'
+// app and message fields, so a drift in either is a compile error.
+constexpr uint32_t RequestBytes(uint32_t app, uint32_t message) {
+  if (app == stats::kApp && message == stats::kMessage) return stats::kRequestSize;
+  if (app == storage::kApp && message == storage::kBuildPath) return storage::kBuildRequestSize;
+  if (app == storage::kApp && message == storage::kEnumerate) return 4;
+  return 0;
+}
+// True when kBuiltIns holds the answer `name` and it answers app:message.
+constexpr bool BuiltInAnswers(std::string_view name, uint32_t app, uint32_t message) {
+  for (const BuiltIn& b : kBuiltIns) {
+    if (b.name == name) return b.app == app && b.message == message;
+  }
+  return false;
+}
+static_assert(BuiltInAnswers("stats_read", stats::kApp, stats::kMessage));
+static_assert(BuiltInAnswers("storage_path", storage::kApp, storage::kBuildPath));
+static_assert(BuiltInAnswers("storage_enum", storage::kApp, storage::kEnumerate));
+static_assert(RequestBytes(0xFB, 0x000B0021) == 0x1C && RequestBytes(0xFC, 0x00058035) == 0x28 &&
+                  RequestBytes(0xFC, 0x0005000A) == 4 && RequestBytes(0xFB, 0x000B0022) == 0,
+              "the request sizes of rp_async.h CopySize's need");
+static_assert([] {
+  int answered = 0;  // every built-in answer of an application message has its request size here
+  for (const BuiltIn& b : kBuiltIns) {
+    if (b.app == 0 && b.message == 0) continue;
+    if (RequestBytes(b.app, b.message) == 0) return false;
+    ++answered;
+  }
+  return answered == 3;
+}());
+
+// Round 3a (review F3): the pending mark the SDK makes before it asks xmsg_later (result 997, the event reset), made
+// again with the request taken under the overlapped lock. A completion of an older request on the same overlapped
+// that landed between the SDK's mark and the take (another thread finishing it) is then overwritten before the start
+// call returns, so the newer request is never seen completed with the older one's result. The SDK set the context
+// (the calling thread) and nothing since writes it.
+void MarkPending(uint32_t overlapped) {
+  auto* ks = rex::system::kernel_state();
+  if (!ks || !Mapped(overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) return;
+  uint8_t* p = Host(overlapped);
+  rex::system::XOverlappedSetResult(p, async::kPending);
+  if (const uint32_t event = rex::system::XOverlappedGetEvent(p)) {
+    if (auto ev = ks->object_table()->LookupObject<rex::system::XEvent>(event)) ev->Reset();
+  }
+}
+
+// xmsg_later: XMsgStartIORequest(Ex) with an overlapped, on the calling guest thread. The SDK has marked the
+// overlapped pending before it asks (round 3a, review F2: sdk-rp xam_msg.cpp), so the frame step can complete the
+// request at any moment after the take. A message the stand-in answers (rp_answers.h AnswersMessage) is taken: its
+// buffer copied (rp_async.h CopySize with the answer's RequestBytes, checked readable), the request queued and the
+// overlapped marked pending again under the overlapped lock; 997 (pending), or X_E_FAIL when the queue is full (the SDK
+// then completes it at once). Any other message: no value, the SDK's own path.
 //   stand-in async refused: <app>:<message> @<overlapped> <n> pending -> 0x80004005
 //   stand-in async: <app>:<message> @<overlapped> started again while pending; the earlier <app>:<message> is dropped
+//   stand-in async: <app>:<message> @<overlapped> started again while its answer runs; the earlier <app>:<message> is
+//     not completed
+//   stand-in async: <app>:<message> @<overlapped> length 0x<n> is shorter than the request (0x<need>): no copy, the
+//     answer refuses it
 std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overlapped, uint32_t buffer,
                                   uint32_t length) {
   State& s = St();
@@ -527,21 +597,30 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
   r.length = length;
   r.call_frame = doa4::intro_skip::Frames();
   r.delay = s.timing.delay;
-  if (const std::optional<uint32_t> n = async::CopySize(buffer, length); n && Readable(buffer, *n)) {
+  const uint32_t need = RequestBytes(app, message);
+  if (const std::optional<uint32_t> n = async::CopySize(buffer, length, need); n && Readable(buffer, *n)) {
     auto* ks = rex::system::kernel_state();
     const uint32_t copy = ks ? ks->memory()->SystemHeapAlloc(*n) : 0;
     if (copy != 0) {
       std::memcpy(Host(copy), Host(buffer), *n);
       r.copy = copy;
     }
+  } else if (buffer != 0 && length != 0 && length < need) {
+    rp::LogLine(fmt::format("stand-in async: {:X}:{:08X} @{} length {:#x} is shorter than the request ({:#x}): no copy, "
+                            "the answer refuses it",
+                            app, message, Hex8(overlapped), length, need));
   }
   std::optional<async::Request> dropped;
   async::Added added;
   size_t size;
   {
-    std::lock_guard<std::mutex> lock(s.mu);
-    added = s.pending.Add(r, &dropped);
-    size = s.pending.Size();
+    std::lock_guard<std::mutex> olock(s.overlapped_mu);
+    {
+      std::lock_guard<std::mutex> lock(s.mu);
+      added = s.pending.Add(r, &dropped);
+      size = s.pending.Size();
+    }
+    if (added != async::Added::kRefused) MarkPending(overlapped);
   }
   if (added == async::Added::kRefused) {
     FreeCopy(r.copy);
@@ -555,47 +634,88 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
                             "dropped",
                             app, message, Hex8(overlapped), dropped->app, dropped->message));
   }
+  if (added == async::Added::kSuperseded) {  // its copy stays with the frame step, which frees it
+    rp::LogLine(fmt::format("stand-in async: {:X}:{:08X} @{} started again while its answer runs; the earlier request "
+                            "is not completed",
+                            app, message, Hex8(overlapped)));
+  }
   return async::kPending;
 }
 
-// One taken request completed: the answer runs on the copy (its checks and writes as on the inline route), then the
-// overlapped is completed with rp_async.h CompletionFor. An overlapped that is no longer writable guest memory is not
-// completed (logged). One line, the same text for the same request and timing (so a repeated request folds):
+// One taken request, on the frame step's thread: the answer runs on the copy with no lock held (its checks and writes
+// as on the inline route); then, under the overlapped lock, the queue says what to do (rp_async.h Finish): complete
+// the overlapped with rp_async.h CompletionFor, complete it as cancelled (a cancel came while the answer ran), or
+// nothing (a newer request on the overlapped took its place). An overlapped that is no longer writable guest memory is
+// not completed (logged). One line, the same text for the same request and timing (so a repeated request folds):
 //   stand-in async done: <app>:<message> @<overlapped> +<frames since the call> frames -> 0x<code>[ (<why>)][ <diag>]
 void Complete(const async::Request& r, uint32_t frame) {
-  const uint32_t code = XmsgHook(r.app, r.message, r.copy, r.length).value_or(async::kRefused);
-  const async::Completion c = async::CompletionFor(code);
+  State& s = St();
+  uint32_t code = XmsgHook(r.app, r.message, r.copy, r.length).value_or(async::kRefused);
   std::string why;
-  auto* ks = rex::system::kernel_state();
-  if (!ks || !Mapped(r.overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) {
-    why = " (overlapped not writable: not completed)";
-  } else {
-    ks->CompleteOverlappedEx(r.overlapped, c.result, c.extended, c.length);
+  {
+    std::lock_guard<std::mutex> olock(s.overlapped_mu);
+    async::Finished finished;
+    {
+      std::lock_guard<std::mutex> lock(s.mu);
+      finished = s.pending.Finish(r);
+    }
+    if (finished == async::Finished::kSuperseded) {
+      why = " (a newer request on the overlapped took its place: not completed)";
+    } else {
+      const async::Completion c =
+          finished == async::Finished::kCancelled ? async::CancelledCompletion() : async::CompletionFor(code);
+      if (finished == async::Finished::kCancelled) {
+        why = fmt::format(" (cancelled while its answer ran: completed as cancelled, the answer gave {:#x})", code);
+        code = c.result;
+      }
+      auto* ks = rex::system::kernel_state();
+      if (!ks || !Mapped(r.overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) {
+        why += " (overlapped not writable: not completed)";
+      } else {
+        ks->CompleteOverlappedEx(r.overlapped, c.result, c.extended, c.length);
+      }
+    }
   }
   FreeCopy(r.copy);
   rp::LogLine(fmt::format("stand-in async done: {:X}:{:08X} @{} +{} frames -> {:#x}{}{}", r.app, r.message,
                           Hex8(r.overlapped), frame - r.call_frame, code, why, MachineDetail()));
 }
 
-// xmsg_cancel: XMsgCancelIORequest. A request pending here is removed and completed now as cancelled (rp_async.h);
-// anything else: false, the SDK's own path.
+// xmsg_cancel: XMsgCancelIORequest, on the cancelling guest thread. A request pending here is removed and completed now
+// as cancelled (rp_async.h); one whose answer is running on the frame step is marked, and the frame step completes it
+// as cancelled (Complete), once; either way true (the export returns 0 at once and waits on nothing: the reference's
+// wait for a running request, kernel_state.cc:1358-1366, is not made). Anything else: false, the SDK's own path.
 //   stand-in async cancelled: <app>:<message> @<overlapped> +<frames> frames -> 0x4c7[ (<why>)]
+//   stand-in async cancelled: @<overlapped> while its answer runs: the frame step completes it as cancelled
 bool CancelHook(uint32_t overlapped) {
   State& s = St();
   std::optional<async::Request> r;
-  {
-    std::lock_guard<std::mutex> lock(s.mu);
-    r = s.pending.Cancel(overlapped);
-  }
-  if (!r) return false;
+  async::Cancelled cancelled;
   const async::Completion c = async::CancelledCompletion();
   std::string why;
-  auto* ks = rex::system::kernel_state();
-  if (!ks || !Mapped(overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) {
-    why = " (overlapped not writable: not completed)";
-  } else {
-    ks->CompleteOverlappedEx(overlapped, c.result, c.extended, c.length);
+  {
+    std::lock_guard<std::mutex> olock(s.overlapped_mu);
+    {
+      std::lock_guard<std::mutex> lock(s.mu);
+      cancelled = s.pending.Cancel(overlapped, &r);
+    }
+    if (cancelled == async::Cancelled::kRemoved && r) {
+      auto* ks = rex::system::kernel_state();
+      if (!ks || !Mapped(overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) {
+        why = " (overlapped not writable: not completed)";
+      } else {
+        ks->CompleteOverlappedEx(overlapped, c.result, c.extended, c.length);
+      }
+    }
   }
+  if (cancelled == async::Cancelled::kNone) return false;
+  if (cancelled == async::Cancelled::kRunning) {
+    rp::LogLine(fmt::format("stand-in async cancelled: @{} while its answer runs: the frame step completes it as "
+                            "cancelled",
+                            Hex8(overlapped)));
+    return true;
+  }
+  if (!r) return true;
   FreeCopy(r->copy);
   rp::LogLine(fmt::format("stand-in async cancelled: {:X}:{:08X} @{} +{} frames -> {:#x}{}", r->app, r->message,
                           Hex8(overlapped), doa4::intro_skip::Frames() - r->call_frame, c.result, why));
@@ -697,7 +817,7 @@ void Install(const Switch& sw) {
   // review m5: the built-in message answers are read from kBuiltIns (rp_answers.h AnyMessageAnswer)
   const async::Timing timing = async::TimingFor(sw.answers.Skipped("async_later"), sw.answers.Skipped("async_short"));
   const Members m =
-      MembersFor(mode, sw.diag, !sw.answers.xmsg.empty(), AnyMessageAnswer(sw.answers), timing.later);
+      MembersFor(mode, sw.diag, sw.answers.xmsg, AnyMessageAnswer(sw.answers), timing.later);
   if (sw.diag) {
     g_diag.store(true, std::memory_order_release);
     REXLOG_INFO("[doa4][RP] diagnostics on");

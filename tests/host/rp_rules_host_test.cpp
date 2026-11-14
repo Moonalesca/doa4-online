@@ -254,19 +254,40 @@ int main() {
     // round 4: later (xmsg_later and xmsg_cancel) only under on, with xmsg set, and with defer (async_later given)
     Members on_later = on_xmsg;
     on_later.later = true;
-    for (bool x : {false, true}) {
+    // round 3a (review M3 of round 5): the file's xmsg lines as Answers::xmsg holds them; only a line of application
+    // 0xFB or 0xFC answers (rp_answers.h AnswersMessage), so only such a line sets xmsg. Each map: whether it answers.
+    const FileXmsg no_lines{};
+    const FileXmsg xgi{{{0xFB, 0x000B0099}, 0}};
+    const FileXmsg xlivebase{{{0xFC, 0x00058020}, 0x80004005}};
+    const FileXmsg other{{{0xFA, 0x0007001B}, 0}};                       // answers nothing on either route
+    const FileXmsg others{{{0xFA, 0x0007001B}, 0}, {{0xFD, 0x1}, 0}, {{0xFE, 0x2}, 0}};
+    // one answering line among others, last and first in the map's order (a rule that reads only the first line or
+    // only the last one fails one of the two)
+    const FileXmsg mixed{{{0xFA, 0x0007001B}, 0}, {{0xFC, 0x00058020}, 0}};
+    const FileXmsg mixed_first{{{0xFB, 0x000B0099}, 0}, {{0xFE, 0x2}, 0}};
+    const std::array<std::pair<const FileXmsg*, bool>, 7> files = {{{&no_lines, false},
+                                                                     {&xgi, true},
+                                                                     {&xlivebase, true},
+                                                                     {&other, false},
+                                                                     {&others, false},
+                                                                     {&mixed, true},
+                                                                     {&mixed_first, true}}};
+    for (const auto& [file, x] : files) {
       for (bool stats : {false, true}) {
         for (bool defer : {false, true}) {
-          CHECK(MembersFor(InstallMode::kOff, false, x, stats, defer) == none);
-          CHECK(MembersFor(InstallMode::kOff, true, x, stats, defer) == none);
-          CHECK(MembersFor(InstallMode::kLog, false, x, stats, defer) == none);
-          CHECK(MembersFor(InstallMode::kLog, true, x, stats, defer) == after_only);
+          CHECK(MembersFor(InstallMode::kOff, false, *file, stats, defer) == none);
+          CHECK(MembersFor(InstallMode::kOff, true, *file, stats, defer) == none);
+          CHECK(MembersFor(InstallMode::kLog, false, *file, stats, defer) == none);
+          CHECK(MembersFor(InstallMode::kLog, true, *file, stats, defer) == after_only);
           const Members want = !(x || stats) ? on : defer ? on_later : on_xmsg;
-          CHECK(MembersFor(InstallMode::kOn, false, x, stats, defer) == want);
-          CHECK(MembersFor(InstallMode::kOn, true, x, stats, defer) == want);
+          CHECK(MembersFor(InstallMode::kOn, false, *file, stats, defer) == want);
+          CHECK(MembersFor(InstallMode::kOn, true, *file, stats, defer) == want);
         }
       }
     }
+    // the review's case by name: a file whose only line is another application's, with every built-in message answer
+    // skipped, leaves xmsg, later and cancel empty (the SDK's dispatch exactly as before)
+    CHECK(MembersFor(InstallMode::kOn, false, other, false, true) == on);
   }
   {  // round 3 (review F2): the address hook's answer by route, every route and one outside the three; route values
      // are the SDK's LiveRoute (0 bind, 1 sendto, 2 recvfrom)

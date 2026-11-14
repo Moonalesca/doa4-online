@@ -18,6 +18,13 @@
 //   - a cancel (XMsgCancelIORequest) of a pending request removes it and completes it now with X_ERROR_CANCELLED and
 //     HRESULT_FROM_WIN32 of it, length 0 (fork: kernel_state.cc:1337-1353, xam_msg.cc:87-105); a cancel of anything
 //     else takes the SDK's own path;
+//   - round 3a (review F3): a request the frame step has taken is running until the frame step finishes it (Finish).
+//     A cancel of a running request marks it, and its finish completes it as cancelled, once (the reference marks a
+//     running request cancelled the same way, kernel_state.cc:1355-1356, but its cancel can also wait for it; this one
+//     does not wait). A second request on the overlapped of a running one supersedes it: the running one is never
+//     completed (the reference compares the request id at completion the same way, kernel_state.cc:1313-1325). Only
+//     the frame step's thread calls TakeDue and Finish, and it finishes every request it took before it takes again;
+//   - round 3a (review F4): a message buffer shorter than the request its answer reads is not copied (CopySize's need);
 //   - more than kMaxPending requests pending: the newest is refused, completed at once with X_E_FAIL (the code the
 //     reference gives a message it cannot serve, fork: src/xenia/kernel/xam/apps/xlivebase_app.cc:363-370), and logged;
 //   - the request's message buffer is copied at the call (at most kMaxCopy bytes), as the reference copies it
@@ -53,9 +60,11 @@ Timing TimingFor(bool skip_later, bool skip_short);
 // True when a request made at `call_frame` with `delay` is due at the frame step of `frame`.
 bool Due(uint32_t call_frame, uint32_t delay, uint32_t frame);
 
-// The bytes of the message buffer copied at the call: `length` when the buffer is non-zero and 1 <= length <=
-// kMaxCopy; otherwise nothing is copied (no value) and the answer is given buffer 0, which its checks refuse.
-std::optional<uint32_t> CopySize(uint32_t buffer, uint32_t length);
+// The bytes of the message buffer copied at the call: `length` when the buffer is non-zero, 1 <= length <= kMaxCopy
+// and (round 3a, review F4) length >= `need`, the bytes of the request the answer reads (0 for an answer that reads
+// none); otherwise nothing is copied (no value) and the answer is given buffer 0, which its checks refuse. So no answer
+// reads past the copy: a length shorter than the answer's request is refused, never padded.
+std::optional<uint32_t> CopySize(uint32_t buffer, uint32_t length, uint32_t need);
 
 struct Request {
   uint32_t overlapped = 0, app = 0, message = 0;
@@ -66,21 +75,47 @@ struct Request {
   bool operator==(const Request&) const = default;
 };
 
-enum class Added { kTaken, kReplaced, kRefused };
+// Round 3a (review F3): a request is pending from Add until the frame step takes it (TakeDue), then running until the
+// frame step calls Finish for it, after its answer has run. At most one request per overlapped is in the queue.
+enum class Added {
+  kTaken,       // added
+  kReplaced,    // a request on the same overlapped was pending: dropped and handed back in `*dropped` (never completed;
+                // its copy is the caller's to free)
+  kSuperseded,  // a request on the same overlapped was running: it stays with the frame step, whose Finish for it then
+                // says kSuperseded (never completed; the frame step frees its copy); `*dropped` is not set
+  kRefused,     // kMaxPending requests were in the queue (pending or running) and none on this overlapped: not added
+};
+enum class Finished {
+  kComplete,    // complete the overlapped with the answer's result
+  kCancelled,   // a cancel came while it ran: complete the overlapped as cancelled
+  kSuperseded,  // a newer request on the overlapped took its place while it ran (or it was finished already):
+                // complete nothing
+};
+enum class Cancelled {
+  kNone,     // nothing on that overlapped: not the queue's
+  kRemoved,  // it was pending: removed and handed back in `*removed`; the caller completes it as cancelled now
+  kRunning,  // it is running: marked, and its Finish says kCancelled (the frame step completes it, once)
+};
 
 class Queue {
  public:
-  // Adds `r`. kReplaced: a request on the same overlapped was pending and is dropped (`*dropped` set to it); kRefused:
-  // kMaxPending were pending and `r` is not added.
+  // Adds `r` (see Added). A request on an overlapped that already has one in the queue is never refused.
   Added Add(const Request& r, std::optional<Request>* dropped);
-  // Removes and returns every request due at `frame`, in the order they were added.
+  // Every pending request due at `frame`, in the order they were added, now running; a running one is not taken again.
   std::vector<Request> TakeDue(uint32_t frame);
-  // Removes and returns the request pending on `overlapped`, if any.
-  std::optional<Request> Cancel(uint32_t overlapped);
-  size_t Size() const { return q_.size(); }
+  // The frame step is done with `r` (taken by TakeDue): what to do with its overlapped. It leaves the queue.
+  Finished Finish(const Request& r);
+  // XMsgCancelIORequest on `overlapped` (see Cancelled).
+  Cancelled Cancel(uint32_t overlapped, std::optional<Request>* removed);
+  size_t Size() const { return q_.size(); }  // pending and running
+  size_t Running() const;
 
  private:
-  std::vector<Request> q_;
+  struct Entry {
+    Request r;
+    bool running = false, cancelled = false;
+  };
+  std::vector<Entry> q_;
 };
 
 // What the overlapped is completed with: result, extended error, length.

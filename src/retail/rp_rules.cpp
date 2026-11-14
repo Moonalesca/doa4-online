@@ -1,6 +1,8 @@
 // The retail online proof's stand-in rules (rp_rules.h). Standard library only: the host test builds this file alone.
 #include "rp_rules.h"
 
+#include "rp_answers.h"  // kFileXmsgAppXgi, kFileXmsgAppXlivebase (constants only: the host test links rp_rules.cpp alone)
+
 namespace doa4::rp {
 
 uint32_t GuestAddress(int index) { return kGuestNet | uint32_t(index & 0xFF); }
@@ -56,11 +58,15 @@ std::optional<Notification> LiveConnection::AtSignin() {
   return Notification{kNotifyLiveConnection, kLiveConnectionEstablished};
 }
 
-Members MembersFor(InstallMode mode, bool diag, bool any_xmsg, bool builtin_xmsg, bool defer) {
+Members MembersFor(InstallMode mode, bool diag, const FileXmsg& file_xmsg, bool builtin_xmsg, bool defer) {
   Members m;
   if (mode == InstallMode::kLog) m.after = diag;
   if (mode != InstallMode::kOn) return m;
   m.signin_state = m.xuid = m.name = m.privilege = m.net = m.ui = m.address = m.after = true;
+  bool any_xmsg = false;  // a file line that answers: application 0xFB or 0xFC (review M3)
+  for (const auto& [key, result] : file_xmsg) {
+    if (key.first == kFileXmsgAppXgi || key.first == kFileXmsgAppXlivebase) any_xmsg = true;
+  }
   m.xmsg = any_xmsg || builtin_xmsg;
   m.later = m.xmsg && defer;
   return m;

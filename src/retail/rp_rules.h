@@ -21,7 +21,9 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace doa4::rp {
@@ -137,10 +139,13 @@ class LiveConnection {
 // Which members of the SDK's hook table Install sets (rp_live.cpp), besides the log (rp_log.cpp):
 //   kOff: none (Install is not reached). kLog: after, only with diagnostics. kOn: signin_state, xuid, name, privilege,
 //   net, ui, address and after always (each built-in answer checks its own skip inside its hook; the socket mapping
-//   cannot be skipped), xmsg only when the answers file gave an xmsg line (`any_xmsg`) or a built-in answer of an
-//   application message is given (`builtin_xmsg`: rp_answers.h AnyMessageAnswer, from round 4 read from kBuiltIns' app
-//   and message fields: stats_read, storage_path or storage_enum not skipped), so that
-//   skipping all three with no xmsg line leaves the member empty and the SDK's dispatch exactly as before.
+//   cannot be skipped), xmsg only when the answers file gave an xmsg line that answers (`file_xmsg`, the file's xmsg
+//   lines as Answers::xmsg holds them; round 3a, review M3 of round 5: only a line of application 0xFB or 0xFC
+//   counts, rp_answers.h kFileXmsgAppXgi and kFileXmsgAppXlivebase, because a line of another application answers
+//   nothing on either route) or a built-in answer of an application message is given (`builtin_xmsg`: rp_answers.h
+//   AnyMessageAnswer, from round 4 read from kBuiltIns' app and message fields: stats_read, storage_path or
+//   storage_enum not skipped), so that skipping all three with no answering xmsg line leaves the member empty and the
+//   SDK's dispatch exactly as before.
 //   Round 4: `later` (the SDK's xmsg_later and xmsg_cancel members together) only with xmsg and `defer` (async_later not
 //   skipped): skipping async_later leaves both empty, so the SDK completes inside the call as build rp5d did.
 struct Members {
@@ -149,7 +154,8 @@ struct Members {
   bool operator==(const Members&) const = default;
 };
 enum class InstallMode { kOff, kLog, kOn };
-Members MembersFor(InstallMode mode, bool diag, bool any_xmsg, bool builtin_xmsg, bool defer);
+using FileXmsg = std::map<std::pair<uint32_t, uint32_t>, uint32_t>;  // (app, message) -> result, as Answers::xmsg
+Members MembersFor(InstallMode mode, bool diag, const FileXmsg& file_xmsg, bool builtin_xmsg, bool defer);
 
 // The address hook's answer by route (round 3, review F2: rp_live.cpp AddressHook is this one call). `route` is the
 // SDK's LiveRoute as an integer (rp_live.cpp checks the correspondence at compile time): kRouteBind, kRouteSendTo,
