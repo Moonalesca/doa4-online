@@ -7451,6 +7451,188 @@ def test_rp_pair_job_members(root):
             p.wait()
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# rp_save: the retail online proof's save reader tools/rp_save.py (Task 6, ruling R72), run as a process on files built in
+# the test's temp folder. rs_run returns a default instead of raising when tools/rp_save.py is missing, so a RED run keeps
+# every check of this section counted. Each check names its line of the Task 6 brief's table (m1 ... g2); i6 is extra.
+# ---------------------------------------------------------------------------------------------------------------------
+RS_TOOL = os.path.join(TOOLS, "rp_save.py")
+RS_MONEY_AT = 0x108E4  # the brief's offset (unlock_findings.md:31, file offset = 0x7968 + P offset); 10000 there in the harness save
+RS_SIZE = 0x108EC  # 67820: the money word and 8 bytes past it
+
+
+def rs_run(*args, cwd=None):
+    """(exit code, stdout, stderr) of `py -3 -I tools/rp_save.py ARGS`; (None, "", why) when the tool is missing or did not end."""
+    if not os.path.isfile(RS_TOOL):
+        return None, "", "tools/rp_save.py is missing"
+    try:
+        p = subprocess.run([sys.executable, "-I", RS_TOOL, *args], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=60, cwd=cwd, creationflags=RP_NO_WINDOW)
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired as e:
+        return None, "", f"did not end within 60 s: {e}"
+
+
+def rs_file(root, name, size, patches=(), base=None):
+    """A file of `size` bytes (zeros, or the bytes of `base`) with each (offset, bytes) of `patches` written over it; its path."""
+    data = bytearray(base if base is not None else bytes(size))
+    assert len(data) == size, (len(data), size)
+    for at, b in patches:
+        data[at:at + len(b)] = b
+    assert len(data) == size, (len(data), size)
+    path = os.path.join(root, name)
+    with open(path, "wb") as f:
+        f.write(bytes(data))
+    return path
+
+
+def rs_done(r, out, what):
+    """The command did its work: exit 0, exactly `out` on stdout, nothing on stderr."""
+    check(r[0] == 0 and r[1] == out and r[2] == "", f"rp_save {what}: wanted exit 0 and stdout {out!r}, got {r!r}")
+
+
+def rs_refused(r, needle, what):
+    """A refusal: exit 2, nothing on stdout, one stderr line that starts `rp_save: ` and names what is wrong (`needle`)."""
+    err = r[2]
+    check(r[0] == 2 and r[1] == "" and err.startswith("rp_save: ") and err.endswith("\n") and err.count("\n") == 1
+          and needle in err, f"rp_save {what}: wanted a refusal naming {needle!r}, got {r!r}")
+
+
+def rs_name_file(root, name, units, size=40, xuid=bytes(8)):
+    """A file with `xuid` at 0 and the UTF-16BE code units `units` from offset 8, zeros elsewhere."""
+    return rs_file(root, name, size, [(0, xuid), (8, b"".join(u.to_bytes(2, "big") for u in units))])
+
+
+def test_rp_save_money(root):
+    # m1: the neighbours of the money word hold other values, so an offset 4 early (0x108E0 -> 286331153) or late
+    # (0x108E8 -> 572662306) and a little-endian read (0x10270000 = 270991360) each print another number than 10000.
+    m1 = rs_file(root, "m1.dat", RS_SIZE, [(0x108E0, b"\x11\x11\x11\x11"), (RS_MONEY_AT, b"\x00\x00\x27\x10"),
+                                          (0x108E8, b"\x22\x22\x22\x22")])
+    rs_done(rs_run("money", m1), "10000\n", "m1: money at 0x108E4, big-endian")
+    # m2: the shortest file money accepts (0x108E8 bytes: a length test off by one towards refusing fails here), and the
+    # top bit set, so a signed read prints -2147483647 instead of 2147483649.
+    m2 = rs_file(root, "m2.dat", 0x108E8, [(RS_MONEY_AT, b"\x80\x00\x00\x01")])
+    rs_done(rs_run("money", m2), "2147483649\n", "m2: unsigned, at the shortest accepted length")
+    # m3: one byte shorter is refused (a length test off by one towards accepting reads 3 bytes).
+    m3 = rs_file(root, "m3.dat", 0x108E7, [(RS_MONEY_AT, b"\x00\x00\x27")])
+    rs_refused(rs_run("money", m3), "needs at least", "m3: a file of 0x108E7 bytes")
+    # m4: a path that does not exist; a folder
+    rs_refused(rs_run("money", os.path.join(root, "nothing.dat")), "does not exist", "m4: a missing file")
+    folder = os.path.join(root, "afolder")
+    os.makedirs(folder)
+    rs_refused(rs_run("money", folder), "is a folder", "m4: a folder")
+
+
+def test_rp_save_id(root):
+    # i1: the shortest file id accepts (40 bytes); the name ends at its first zero unit although units follow it
+    # (a reader that does not stop there prints \u0000ZZ...); a little-endian name prints 倀... for 'P'.
+    i1 = rs_name_file(root, "i1.dat", [ord(c) for c in "PLAYER1"] + [0] + [ord(c) for c in "ZZ"],
+                      xuid=bytes([0x00, 0x09, 0, 0, 0, 0, 0, 0x01]))
+    rs_done(rs_run("id", i1), 'xuid 0009000000000001\nname "PLAYER1"\n', "i1: xuid and a name ended by a zero unit")
+    # i2: 16 units and no zero unit, then 8 non-zero bytes: the bound is 16 (15 drops the P, 17 reads 0x4142 as a unit);
+    # the xuid's hex letters are upper case.
+    i2 = rs_file(root, "i2.dat", 48, [(0, bytes([0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF])),
+                                      (8, "ABCDEFGHIJKLMNOP".encode("utf-16-be")), (40, b"ABCDEFGH")])
+    rs_done(rs_run("id", i2), 'xuid 0123456789ABCDEF\nname "ABCDEFGHIJKLMNOP"\n', "i2: 16 units at most")
+    # i3: a unit above 0x7E and the double quote are escaped as \u and four upper-case hex digits
+    i3 = rs_name_file(root, "i3.dat", [ord("c"), ord("a"), ord("f"), 0x00E9, 0x0022, 0])
+    rs_done(rs_run("id", i3), 'xuid 0000000000000000\nname "caf\\u00E9\\u0022"\n', "i3: escapes")
+    # i4: the name's first unit is zero
+    i4 = rs_name_file(root, "i4.dat", [0, ord("X")])
+    rs_done(rs_run("id", i4), 'xuid 0000000000000000\nname ""\n', "i4: an empty name")
+    # i5: 39 bytes are refused
+    i5 = rs_file(root, "i5.dat", 39, [(8, "AB".encode("utf-16-be"))])
+    rs_refused(rs_run("id", i5), "needs at least", "i5: a file of 39 bytes")
+    # i6 (extra): the printable range's edges, 0x20 and 0x7E printed, 0x1F and 0x7F escaped; the backslash escaped; a
+    # unit above 0xFF keeps four digits.
+    i6 = rs_name_file(root, "i6.dat", [0x20, 0x7E, 0x1F, 0x7F, 0x5C, 0x41, 0xFFFF, 0])
+    rs_done(rs_run("id", i6), 'xuid 0000000000000000\nname " ~\\u001F\\u007F\\u005CA\\uFFFF"\n', "i6: the edges of the escape rule")
+
+
+def rs_base(size=RS_SIZE):
+    """Bytes with no two neighbours equal and no zero runs (a flipped byte always differs)."""
+    return bytes((i * 7 + 3) % 251 for i in range(size))
+
+
+def rs_flip(data, offsets):
+    out = bytearray(data)
+    for o in offsets:
+        out[o] ^= 0xFF
+    return bytes(out)
+
+
+def test_rp_save_diff(root):
+    base = rs_base()
+    old = rs_file(root, "old.dat", RS_SIZE, base=base)
+    # d1: two equal files
+    d1 = rs_file(root, "d1.dat", RS_SIZE, base=base)
+    rs_done(rs_run("diff", old, d1), "equal\n", "d1: equal files")
+    # d2: two separate runs, in ascending order, upper-case hex without padding
+    d2 = rs_file(root, "d2.dat", RS_SIZE, base=rs_flip(base, [0x10, 0x11, 0x12, 0x108E4, 0x108E5, 0x108E6, 0x108E7]))
+    rs_done(rs_run("diff", old, d2), "0x10 3\n0x108E4 4\n", "d2: two runs")
+    # d3: one equal byte between two differing bytes separates two runs
+    d3 = rs_file(root, "d3.dat", RS_SIZE, base=rs_flip(base, [0x20, 0x22]))
+    rs_done(rs_run("diff", old, d3), "0x20 1\n0x22 1\n", "d3: runs not merged across one equal byte")
+    # d4: the first and the last offset (a run still open at the end of the file is printed)
+    d4 = rs_file(root, "d4.dat", RS_SIZE, base=rs_flip(base, [0, RS_SIZE - 1]))
+    rs_done(rs_run("diff", old, d4), "0x0 1\n0x108EB 1\n", "d4: offset 0 and the last offset")
+    # d5: NEW is OLD plus 5 bytes: no run, the size line, and not `equal`
+    d5 = rs_file(root, "d5.dat", RS_SIZE + 5, base=base + b"\x01\x02\x03\x04\x05")
+    rs_done(rs_run("diff", old, d5), "size 67820 67825\n", "d5: lengths differ, bytes equal")
+    # d6: as d5 and two differing bytes
+    d6 = rs_file(root, "d6.dat", RS_SIZE + 5, base=rs_flip(base, [0x30, 0x31]) + b"\x01\x02\x03\x04\x05")
+    rs_done(rs_run("diff", old, d6), "0x30 2\nsize 67820 67825\n", "d6: a run, then the size line")
+    # d7: OLD missing; NEW missing; NEW a folder (extra)
+    missing = os.path.join(root, "nothing.dat")
+    rs_refused(rs_run("diff", missing, d1), "does not exist", "d7: OLD missing")
+    rs_refused(rs_run("diff", old, missing), "does not exist", "d7: NEW missing")
+    folder = os.path.join(root, "afolder")
+    os.makedirs(folder)
+    rs_refused(rs_run("diff", old, folder), "is a folder", "d7: NEW a folder")
+
+
+def test_rp_save_usage(root):
+    # g1: no arguments; an unknown command; a wrong number of files for each command
+    f = rs_file(root, "g1.dat", RS_SIZE, [(RS_MONEY_AT, b"\x00\x00\x27\x10")])
+    rs_refused(rs_run(), "no command", "g1: no arguments")
+    rs_refused(rs_run("price", f), "unknown command", "g1: price FILE")
+    rs_refused(rs_run("money"), "takes", "g1: money with no file")
+    rs_refused(rs_run("diff", f), "takes", "g1: diff with one file")
+    rs_refused(rs_run("money", f, f), "takes", "g1: money with two files")
+    rs_refused(rs_run("id"), "takes", "g1: id with no file")
+
+
+def rs_snapshot(folder):
+    """Every entry under `folder`: relative path, size, modification time and sha256 (files), or 'dir'."""
+    seen = {}
+    for d, dirs, fs in os.walk(folder):
+        for x in dirs:
+            seen[os.path.relpath(os.path.join(d, x), folder)] = "dir"
+        for x in fs:
+            p = os.path.join(d, x)
+            st = os.stat(p)
+            with open(p, "rb") as fh:
+                seen[os.path.relpath(p, folder)] = (st.st_size, st.st_mtime_ns, hashlib.sha256(fh.read()).hexdigest())
+    return seen
+
+
+def test_rp_save_reads_only(root):
+    # g2: one call of each command, run in the inputs' own folder, leaves every input's bytes and times as they were and
+    # the folder with no new entry; the calls did their work (exit 0), so the absence is not that of a tool that never ran.
+    folder = os.path.join(root, "g2")
+    os.makedirs(folder)
+    base = rs_base()
+    old = rs_file(folder, "old.dat", RS_SIZE, [(RS_MONEY_AT, b"\x00\x00\x27\x10")], base=base)
+    with open(old, "rb") as fh:
+        new = rs_file(folder, "new.dat", RS_SIZE, base=rs_flip(fh.read(), [0x40]))
+    before = rs_snapshot(folder)
+    rs = [rs_run("money", old, cwd=folder), rs_run("id", old, cwd=folder), rs_run("diff", old, new, cwd=folder)]
+    after = rs_snapshot(folder)
+    check([r[0] for r in rs] == [0, 0, 0] and rs[0][1] == "10000\n" and rs[2][1] == "0x40 1\n" and len(before) == 2
+          and after == before, f"rp_save g2: the inputs and their folder are unchanged after money, id and diff: {rs!r} "
+          f"{before!r} {after!r}")
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     only = os.environ.get("NP_TOOLS_ONLY")  # a probe's fast route: run the tests whose name contains this text (the full run is the default)
