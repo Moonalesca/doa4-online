@@ -108,7 +108,7 @@ The game's grammar (src/retail/rp_answers.h): lines end at LF, a CR right before
 dropped; then "skip <name>", "xmsg <app> <message> <result>", "net <export> <result>" or "ui <export> <result>", fields
 separated by spaces and tabs, printable ASCII only, numbers 0x and 1 to 8 hex digits. Built-in answer names: signin,
 signin_boot, live_connection, xuid, name, privilege, xnaddr, signin_ui, stats_read, stats_rows, storage_path, storage_enum,
-async_later, async_short (skippable) and socket (not).
+async_later, async_short, session_context, session_property, session_create, session_search (skippable) and socket (not).
 From rp5c, stats_read answers XUserReadStats (XGI 0xFB message 0xB0021) with a written result (src/retail/rp_stats.h), and
 stats_rows gives each view one row per id asked (id, rank 0, rating 0, no values); "skip stats_rows" gives views with no
 rows instead; "skip stats_read" leaves the SDK's own dispatch (success with nothing written), whatever stats_rows says. An
@@ -126,6 +126,15 @@ async_short": 30 frames). A request started again on a still-pending overlapped 
 completes it as cancelled (0x4C7); a ninth pending request is refused with 0x80004005.
 From rp5f (review F1), a file "xmsg" line for an application other than 0xFB and 0xFC is accepted and counted and answers
 nothing, on either route.
+From rp7a (Task 7 round 3b, src/retail/rp_session.h; the meeting store src/retail/rp_meet.h is opened on DOA4_RP_DIR
+under --rp on only), four more skippable names, each covering its XGI 0xFB key ("xmsg 0xFB 0xB0006 / 0xB0007 / 0xB0010 /
+0xB0016 ..." lines are then refused): session_context (XUserSetContext, 0xB0006) and session_property (XUserSetProperty,
+0xB0007) remember the last value of each id for the session record and answer success, as the SDK does; session_create
+(XSessionCreate, 0xB0010) writes, for a create with the host bit, the nonce and the session info (id 0x80 followed by 56
+random bits, the copy's own address record, the key 00..0F) and puts the session into the store as sessions/<id>.txt, and
+for a create without it (a joiner's) answers success with nothing written or put; session_search (XSessionSearch,
+0xB0016) writes the store's sessions, but the copy's own, as the results in the game's buffer. "skip <name>" leaves
+that message to the SDK (success, nothing written or remembered). The local join (0xB0012) is not answered.
 "skip signin" means user
 0 is never answered "signed in to Live" (2); "skip signin_boot" means 2 only from the moment the stand-in has delivered the
 sign-in screen's 0xA/1; "skip signin_boot" together with "skip signin_ui" also means never 2. A result-only "ui" line for
@@ -168,6 +177,16 @@ reader's state, the manager's word and the storage step's word at that moment). 
 0x4c7", "stand-in async refused: ... <n> pending -> 0x80004005" and "stand-in async: ... started again while pending; the
 earlier <app>:<message> is dropped". game.log: "[doa4][RP] async: answered requests completed <n> frames after the call"
 or "... completed inside the call" (skip async_later).
+From rp7a: "stand-in session_context: user=0x<n> id=0x<id> value=0x<v> -> 0x0", "stand-in session_property: user=0x<n>
+id=0x<id> size=<n> value=<hex|-> -> 0x0" (a value not kept says why), "stand-in session_create: flags=0x<f> public=<n>
+private=<n> user=0x<n> host id=<16 hex> nonce=<16 hex> copy=<k> contexts=<n> properties=<n> put=<ok|failed: <reason>
+(tried again later)> -> 0x0" (or "... join: nothing written, nothing put -> 0x0"; the game's answer never depends on the
+put), "stand-in session_create: put again id=<16 hex> try <n> -> <written|failed: <reason>>" for a failed put tried
+again by the frame step (the first step after it, then every 30 frames, until written), "stand-in session_search: results=<n> [<ids>] found=<n>
+own=<n> unreadable=<n> over=<n> no_room=<n> max=<n> size=0x<size> at=@<8 hex> -> 0x<code>", and "stand-in meet: <line>"
+for a store file found malformed or unreadable; game.log "[doa4][RP] meet: store opened on DOA4_RP_DIR". Under --diag,
+once per run: "diag thread frame_step on 0x<n>", "diag thread FB:000B0010 started on 0x<n> frame_step=0x<m>" (and
+FB:000B0016), "diag thread session_create answered on 0x<n> frame_step=0x<m>" (and session_search).
 Under --diag (src/retail/rp_live.h has the full list), each with the log's "<seq> f=<frame> " prefix, through the fold:
   XNotifyGetNext lines that take a notification carry "id=0x<id> param=0x<value>"; XamShow* and XamUserCheckPrivilege
   lines carry "lr=<8 hex>" (the caller's return address);

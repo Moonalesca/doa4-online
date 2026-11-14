@@ -26,6 +26,22 @@
 //   stand-in storage_path: user=0x<n> facility=<n> file=<name> path=<path> length=<n|-> -> 0x<code>[ (<why>)]
 //   stand-in storage_enum: path=<path> start=<n> max=<n> results=0x<size> at=@<8 hex> -> 0x<code>[ (<why>)]
 //                                                                     the title-storage answers (rp5d, rp_storage.h)
+//   stand-in session_context: user=0x<n> id=0x<id> value=0x<v>[ (not kept: <why>)] -> 0x<code>[ (<why>)]
+//   stand-in session_property: user=0x<n> id=0x<id> size=<n> value=<hex|->[ (not kept: <why>)] -> 0x<code>[ (<why>)]
+//   stand-in session_create: flags=0x<f> public=<n> private=<n> user=0x<n> host id=<16 hex> nonce=<16 hex> copy=<k>
+//     contexts=<n> properties=<n> put=<ok|failed: <reason> (tried again later)> -> 0x<code>
+//                                                                     (a create with the host bit; the answer never
+//                                                                     depends on the put, ruling R94)
+//   stand-in session_create: put again id=<16 hex> try <n> -> <written|failed: <reason>>
+//                                                                     R94: a failed put, again at a later frame step
+//                                                                     (the first step after it, then every 30 frames)
+//   stand-in session_create: flags=0x<f> public=<n> private=<n> user=0x<n> join: nothing written, nothing put -> 0x0
+//   stand-in session_search: results=<n> [<ids>] found=<n> own=<n> unreadable=<n>[ (<id>: <why>)] over=<n>
+//     no_room=<n> max=<n> size=0x<size> at=@<8 hex> -> 0x<code>[ (<why>)]
+//   stand-in meet: <line>                                             the meeting store's sink (a file it found
+//                                                                     malformed or could not open; rp_meet.h)
+//                                                                     Task 7 round 3b (rp_session.h); the game log gets
+//                                                                     "[doa4][RP] meet: store opened on DOA4_RP_DIR"
 //   stand-in async done: <app>:<message> @<overlapped> +<n> frames -> 0x<code>[ (<why>)][ stats_state=0x<v>
 //     mgr+16=0x<v> storage=0x<v>]                                     round 4 (rp_async.h): an answered asynchronous
 //                                                                     message completed by the frame step <n> frames
@@ -54,6 +70,12 @@
 //   diag watch <name> = unreadable (<why>)            a pointer the watch follows fails the check (logged on change)
 //   diag watch <name> off: <address> is not readable guest memory   a fixed address failed the check; the watch stops
 //   diag enter <function> r3=@<8 hex> r4=@<8 hex> lr=<8 hex>        an entry of a hooked game function
+//   diag thread frame_step on 0x<n>                                  Task 7 round 3b, once per run: the frame step's
+//                                                                    thread
+//   diag thread FB:000B0010 started on 0x<n> frame_step=0x<m>       once per run: the thread that started the first
+//   diag thread FB:000B0016 started on 0x<n> frame_step=0x<m>       deferred create / search (LaterHook)
+//   diag thread session_create answered on 0x<n> frame_step=0x<m>  once per run: the thread the answer ran on (the
+//   diag thread session_search answered on 0x<n> frame_step=0x<m>  frame step when deferred; the caller when inline)
 // Watches sampled at the start of every game frame (the frame hook, before the game's frame function):
 //   ui_word      the word at 0x830C1CAC (the system-UI word the notification handler sub_82445300 stores)
 //   busy_word    the word at 0x830CA810 (the third gate of sub_824A6A00)

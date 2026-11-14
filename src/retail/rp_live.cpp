@@ -22,11 +22,14 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <span>
 #include <sstream>
 #include <string>
@@ -51,7 +54,9 @@
 #include "../doa4_intro_skip.h"
 #include "rp_answers.h"
 #include "rp_async.h"
+#include "rp_meet.h"
 #include "rp_rules.h"
+#include "rp_session.h"
 #include "rp_stats.h"
 #include "rp_storage.h"
 
@@ -125,6 +130,22 @@ struct State {
   // mu, then the memory's lock and the kernel's object table and event locks (KernelState::CompleteOverlappedEx,
   // XEvent::Reset). Only those three hooks take it; none runs guest code while holding it.
   std::mutex overlapped_mu;
+  // Task 7 round 3b. The meeting store (rp_meet.h): one per process, opened by Install under `on` only, before guest
+  // code, on the switch's DOA4_RP_DIR; never destroyed, never replaced, so it is read without a lock. Its methods block
+  // on file I/O under the store's own mutex (round 3a: about 20 ms per file another process holds, a put that reads
+  // first up to about 42 ms), so it is called only with neither mu nor overlapped_mu held (ledger ruling R92): from the
+  // frame step's completion of a deferred request (Complete) or from a synchronous call's hook. Its sink writes a
+  // line to live_calls.log and never calls back into it.
+  meet::Store* store = nullptr;
+  // Ledger ruling R94: the hosted session's put, tried again by the frame step after a failure (rp_session.h Putter;
+  // its put function calls store->PutSession). Made by Install under `on` with the store; never destroyed.
+  session::Putter* putter = nullptr;
+  // The contexts and properties this copy last set (session_context, session_property; under mu), copied out under
+  // mu for a hosted create's record.
+  session::Settings settings;
+  // The id of the session this copy last hosted (session_create; under mu): the seam for round 3b's second half (the
+  // QoS answers, which read and write that session's QoS data in the store).
+  std::optional<uint64_t> hosted;
 };
 State& St() {
   static State* s = new State;  // never destroyed: a guest thread may call a hook while the process exits
@@ -135,6 +156,10 @@ std::atomic<bool> g_diag{false};
 std::atomic<bool> g_on{false};
 thread_local int t_bound_port = -1;  // the host port this thread's last bind was mapped to (the socket line)
 std::atomic<uint32_t> g_frame_thread{0};  // diagnostics: the frame step's thread number (OnFrame)
+// Task 7 round 3b, diagnostics (ruling R66's trigger, R88 (1)): each thread line once per run.
+std::atomic<bool> g_frame_thread_logged{false};
+std::atomic<bool> g_create_started{false}, g_search_started{false};
+std::atomic<bool> g_create_answered{false}, g_search_answered{false};
 
 // This thread's number as the C++ runtime prints it (the OS thread id on Windows); diagnostics only.
 uint32_t ThreadNumber() {
@@ -289,6 +314,10 @@ std::optional<uint32_t> NetHook(std::string_view name, std::span<const uint32_t>
     std::memcpy(Host(args[1]), bytes.data(), bytes.size());
     return kXnAddrStatus;
   }
+  // SEAM for round 3b's second half (parts C and D, not built here): the by-reading answers of NetDll_XNetQosListen
+  // (PutQos into St().store for the id the game passes; St().hosted is the id this copy hosts), NetDll_XNetQosLookup
+  // (GetQos from St().store for each id asked) and NetDll_XNetXnAddrToInAddr go here, each with its own skip name. This
+  // hook is a synchronous call's hook: it may call the store with neither State::mu nor State::overlapped_mu held (R92).
   if (const auto it = s.answers.net.find(name); it != s.answers.net.end()) return it->second;
   return std::nullopt;
 }
@@ -487,8 +516,229 @@ uint32_t StorageEnum(uint32_t buffer) {
   return code;
 }
 
+// ---- Task 7 round 3b: the session answers (rp_session.h) ----
+
+// Diagnostics: "diag thread <what> <verb> on 0x<this thread> frame_step=0x<the frame step's thread>", once per run per
+// flag (ruling R66's trigger: an answered request started off the frame-step thread would show a number other than
+// frame_step on its "started" line).
+void ThreadLine(std::atomic<bool>& once, std::string_view what, std::string_view verb) {
+  if (!g_diag.load(std::memory_order_relaxed) || once.exchange(true)) return;
+  rp::LogLine(fmt::format("diag thread {} {} on {:#x} frame_step={:#x}", what, verb, ThreadNumber(),
+                          g_frame_thread.load(std::memory_order_relaxed)));
+}
+
+// A 64-bit random value (the reference draws ids and nonces from std::random_device, fork: src/xenia/kernel/xnet.h
+// :1681-1686, xsession.cc:181-183); a random_device that throws falls back to a generator seeded from the clock.
+uint64_t Random64() {
+  try {
+    std::random_device rd;
+    return uint64_t(rd()) << 32 ^ uint64_t(rd());
+  } catch (...) {
+    static std::atomic<uint64_t> n{0};
+    std::mt19937_64 g(uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) ^ n.fetch_add(1));
+    return g();
+  }
+}
+
+// The user this copy has signed in (user 0, Xuid(index)): a request for another user is not remembered.
+bool OwnUser(uint32_t user_index, uint64_t xuid) {
+  return xuid != 0 ? xuid == Xuid(St().index) : user_index == 0;
+}
+
+// XUserSetContext (built-in answer session_context). The request's 0x18 bytes are read through a check; the value is
+// remembered (under State::mu) for the session record and the answer is X_E_SUCCESS, the SDK's own result
+// (sdk-rp xgi_app.cpp:38-50). One line, the same text for the same request (it folds):
+//   stand-in session_context: user=0x<n> id=0x<id> value=0x<v>[ (not kept: <why>)] -> 0x<code>[ (<why>)]
+uint32_t SessionContext(uint32_t buffer) {
+  State& s = St();
+  session::ContextRequest r;
+  uint32_t code = session::kInvalidArg;
+  std::string why, kept;
+  if (buffer == 0 || !Readable(buffer, session::kContextRequestSize)) {
+    why = "request @" + Hex8(buffer) + " not readable";
+  } else {
+    r = session::DecodeContext(std::span<const uint8_t, session::kContextRequestSize>(Host(buffer),
+                                                                                    session::kContextRequestSize));
+    if (OwnUser(r.user_index, r.xuid)) {
+      std::lock_guard<std::mutex> lock(s.mu);
+      s.settings.contexts[r.id] = r.value;
+    } else {
+      kept = " (not kept: another user)";
+    }
+    code = session::kSuccess;
+  }
+  rp::LogLine(fmt::format("stand-in session_context: user={:#x} id={:#x} value={:#x}{} -> {:#x}{}", r.user_index, r.id,
+                          r.value, kept, code, why.empty() ? "" : " (" + why + ")"));
+  return code;
+}
+
+// XUserSetProperty (built-in answer session_property). The request's 0x20 bytes and then the value's 4 or 8 bytes
+// (rp_session.h ValueSize) are read through checks; the value is remembered as for a context. A property whose value
+// is not kept (a binary or wide-string type, unreadable bytes, another user) is still answered X_E_SUCCESS. One line:
+//   stand-in session_property: user=0x<n> id=0x<id> size=<n> value=<hex|-> [(not kept: <why>) ]-> 0x<code>[ (<why>)]
+uint32_t SessionProperty(uint32_t buffer) {
+  State& s = St();
+  session::PropertyRequest r;
+  uint32_t code = session::kInvalidArg;
+  std::string why, value = "-", kept;
+  if (buffer == 0 || !Readable(buffer, session::kPropertyRequestSize)) {
+    why = "request @" + Hex8(buffer) + " not readable";
+  } else {
+    r = session::DecodeProperty(std::span<const uint8_t, session::kPropertyRequestSize>(Host(buffer),
+                                                                                      session::kPropertyRequestSize));
+    const std::optional<uint32_t> n = session::ValueSize(r.id, r.size);
+    if (!n) {
+      kept = " (not kept: a binary or wide-string type)";
+    } else if (r.data_ptr == 0 || !Readable(r.data_ptr, *n)) {
+      kept = " (not kept: value @" + Hex8(r.data_ptr) + " not readable)";
+    } else if (!OwnUser(r.user_index, r.xuid)) {
+      kept = " (not kept: another user)";
+    } else {
+      std::vector<uint8_t> bytes(Host(r.data_ptr), Host(r.data_ptr) + *n);
+      value.clear();
+      for (uint8_t b : bytes) value += fmt::format("{:02X}", b);
+      std::lock_guard<std::mutex> lock(s.mu);
+      s.settings.properties[r.id] = std::move(bytes);
+    }
+    code = session::kSuccess;
+  }
+  rp::LogLine(fmt::format("stand-in session_property: user={:#x} id={:#x} size={} value={}{} -> {:#x}{}", r.user_index,
+                          r.id, r.size, value, kept, code, why.empty() ? "" : " (" + why + ")"));
+  return code;
+}
+
+// XSessionCreate (built-in answer session_create). The request's 0x1C bytes are read through a check. With the host
+// bit (rp_session.h Hosts): the 8-byte nonce and the 60-byte session info are written only when both targets are
+// writable guest memory (else X_E_INVALIDARG, nothing written), and the session is put into the store (I2: only the
+// hosting copy writes sessions/<id>.txt) through the Putter: the answer never depends on the put (ruling R94; the
+// reference too ignores its server's answer, fork: src/xenia/kernel/xsession.cc:222-223), and a failed put is put again
+// by a later frame step (OnFrame). Without the host bit: X_E_SUCCESS,
+// nothing written, nothing put (the game copied the result's info in itself, reading B6). The store is called with no
+// stand-in lock held (R92). One line:
+//   stand-in session_create: flags=0x<f> public=<n> private=<n> user=0x<n> host id=<16 hex> nonce=<16 hex> copy=<k>
+//     contexts=<n> properties=<n> put=<ok|failed: <reason>> -> 0x<code>
+//   stand-in session_create: flags=0x<f> public=<n> private=<n> user=0x<n> join: nothing written, nothing put -> 0x0
+//   stand-in session_create: flags=.. public=.. private=.. user=.. -> 0x80070057 (<why>)
+uint32_t SessionCreate(uint32_t buffer) {
+  State& s = St();
+  ThreadLine(g_create_answered, "session_create", "answered");
+  session::CreateRequest c;
+  uint32_t code = session::kInvalidArg;
+  std::string why, detail;
+  try {
+    if (buffer == 0 || !Readable(buffer, session::kCreateRequestSize)) {
+      why = "request @" + Hex8(buffer) + " not readable";
+    } else {
+      c = session::DecodeCreate(std::span<const uint8_t, session::kCreateRequestSize>(Host(buffer),
+                                                                                    session::kCreateRequestSize));
+      if (!session::Hosts(c.flags)) {
+        code = session::kSuccess;
+        detail = " join: nothing written, nothing put";
+      } else if (!Mapped(c.info_ptr, session::kInfoSize, rex::memory::PageAccess::kReadWrite) ||
+                 !Mapped(c.nonce_ptr, 8, rex::memory::PageAccess::kReadWrite)) {
+        why = "info @" + Hex8(c.info_ptr) + " or nonce @" + Hex8(c.nonce_ptr) + " not writable";
+      } else {
+        session::Settings settings;
+        {
+          std::lock_guard<std::mutex> lock(s.mu);
+          settings = s.settings;
+        }
+        // R94: the answer (code, nonce, info) never depends on the put; a failed put waits in the Putter and the
+        // frame step puts it again (OnFrame)
+        const session::HostCreateAnswer a =
+            session::AnswerHostCreate(s.index, c, Random64(), Random64(), settings, *s.putter);
+        std::memcpy(Host(c.nonce_ptr), a.nonce_bytes.data(), a.nonce_bytes.size());
+        std::memcpy(Host(c.info_ptr), a.info.data(), a.info.size());
+        {
+          std::lock_guard<std::mutex> lock(s.mu);
+          s.hosted = a.id;
+        }
+        code = a.code;
+        detail = fmt::format(" host id={} nonce={} copy={} contexts={} properties={} put={}", session::IdText(a.id),
+                             session::IdText(a.nonce), s.index, settings.contexts.size(), settings.properties.size(),
+                             a.put.ok ? std::string("ok") : "failed: " + a.put.reason + " (tried again later)");
+      }
+    }
+  } catch (...) {  // an allocation failure never leaves through the hook (R52 m2)
+    code = session::kFail;
+    why = "internal error";
+  }
+  rp::LogLine(fmt::format("stand-in session_create: flags={:#x} public={} private={} user={:#x}{} -> {:#x}{}", c.flags,
+                          c.public_slots, c.private_slots, c.user_index, detail, code,
+                          why.empty() ? "" : " (" + why + ")"));
+  return code;
+}
+
+// XSessionSearch (built-in answer session_search). The request's 0x20 bytes are read through a check; the game's
+// whole result buffer [results_ptr, results_ptr + results_size) must be writable guest memory before the store is
+// read. The store's sessions (FindSessions with no filter: the game filters itself) are read back (rp_session.h
+// FromRecord; an unreadable record is left out and named), the reply is built as the result only (BuildSearch: not the
+// copy's own session, at most the count asked, only what fits), then the game's whole buffer is zeroed in place and the
+// reply copied to its start (R52 m1, m2). An empty store is 0 results ("No games found" in the game; it searches again
+// when the player does): the search does not expect a record, so it does not wait for one. One line, the same text
+// for the same request and store (it folds):
+//   stand-in session_search: results=<n> [<ids>] found=<n> own=<n> unreadable=<n>[ (<id>: <why>)] over=<n> no_room=<n>
+//     max=<n> size=0x<size> at=@<8 hex> -> 0x<code>[ (<why>)]
+uint32_t SessionSearch(uint32_t buffer) {
+  State& s = St();
+  ThreadLine(g_search_answered, "session_search", "answered");
+  session::SearchRequest r;
+  session::SearchReply reply;
+  uint32_t code = session::kInvalidArg;
+  size_t found = 0, unreadable = 0;
+  std::string why, first_unreadable, ids;
+  try {
+    if (buffer == 0 || !Readable(buffer, session::kSearchRequestSize)) {
+      why = "request @" + Hex8(buffer) + " not readable";
+    } else {
+      r = session::DecodeSearch(std::span<const uint8_t, session::kSearchRequestSize>(Host(buffer),
+                                                                                    session::kSearchRequestSize));
+      if (r.results_ptr == 0 || r.results_size < session::kHeaderSize ||
+          !Mapped(r.results_ptr, r.results_size, rex::memory::PageAccess::kReadWrite)) {
+        why = "result buffer not writable";
+      } else {
+        const std::vector<meet::Entry> entries = s.store ? s.store->FindSessions({}) : std::vector<meet::Entry>{};
+        found = entries.size();
+        std::vector<session::Session> sessions;
+        for (const meet::Entry& e : entries) {
+          std::string w;
+          if (std::optional<session::Session> one = session::FromRecord(e.id, e.record, w)) {
+            sessions.push_back(std::move(*one));
+          } else {
+            if (unreadable++ == 0) first_unreadable = " (" + session::IdText(e.id) + ": " + w + ")";
+          }
+        }
+        reply = session::BuildSearch(r, sessions, s.index);
+        code = reply.code;
+        if (code == session::kSuccess) {
+          std::memset(Host(r.results_ptr), 0, r.results_size);
+          std::memcpy(Host(r.results_ptr), reply.bytes.data(), reply.bytes.size());  // <= results_size bytes
+        } else {
+          why = "refused by the reply's checks";
+        }
+        for (uint64_t id : reply.ids) ids += (ids.empty() ? "" : ",") + session::IdText(id);
+      }
+    }
+  } catch (...) {  // an allocation failure never leaves through the hook (R52 m2); nothing was written to the game
+    code = session::kFail;
+    why = "internal error";
+  }
+  rp::LogLine(fmt::format("stand-in session_search: results={} [{}] found={} own={} unreadable={}{} over={} no_room={} "
+                          "max={} size={:#x} at=@{} -> {:#x}{}",
+                          reply.ids.size(), ids, found, reply.own, unreadable, first_unreadable, reply.over_count,
+                          reply.no_room, r.num_results, r.results_size, Hex8(r.results_ptr), code,
+                          why.empty() ? "" : " (" + why + ")"));
+  return code;
+}
+
 std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer, uint32_t) {
   State& s = St();
+  if (app == session::kApp) {  // Task 7 round 3b
+    if (message == session::kSetContext && !s.answers.Skipped("session_context")) return SessionContext(buffer);
+    if (message == session::kSetProperty && !s.answers.Skipped("session_property")) return SessionProperty(buffer);
+    if (message == session::kCreate && !s.answers.Skipped("session_create")) return SessionCreate(buffer);
+    if (message == session::kSearch && !s.answers.Skipped("session_search")) return SessionSearch(buffer);
+  }
   if (app == stats::kApp && message == stats::kMessage) {
     if (const std::optional<stats::Shape> shape =
             stats::ShapeFor(s.answers.Skipped("stats_read"), s.answers.Skipped("stats_rows"))) {
@@ -533,6 +783,11 @@ constexpr uint32_t RequestBytes(uint32_t app, uint32_t message) {
   if (app == stats::kApp && message == stats::kMessage) return stats::kRequestSize;
   if (app == storage::kApp && message == storage::kBuildPath) return storage::kBuildRequestSize;
   if (app == storage::kApp && message == storage::kEnumerate) return 4;
+  // Task 7 round 3b (round 3a's F4: every newly answered message adds its request size)
+  if (app == session::kApp && message == session::kSetContext) return session::kContextRequestSize;
+  if (app == session::kApp && message == session::kSetProperty) return session::kPropertyRequestSize;
+  if (app == session::kApp && message == session::kCreate) return session::kCreateRequestSize;
+  if (app == session::kApp && message == session::kSearch) return session::kSearchRequestSize;
   return 0;
 }
 // True when kBuiltIns holds the answer `name` and it answers app:message.
@@ -545,9 +800,18 @@ constexpr bool BuiltInAnswers(std::string_view name, uint32_t app, uint32_t mess
 static_assert(BuiltInAnswers("stats_read", stats::kApp, stats::kMessage));
 static_assert(BuiltInAnswers("storage_path", storage::kApp, storage::kBuildPath));
 static_assert(BuiltInAnswers("storage_enum", storage::kApp, storage::kEnumerate));
+static_assert(BuiltInAnswers("session_context", session::kApp, session::kSetContext));
+static_assert(BuiltInAnswers("session_property", session::kApp, session::kSetProperty));
+static_assert(BuiltInAnswers("session_create", session::kApp, session::kCreate));
+static_assert(BuiltInAnswers("session_search", session::kApp, session::kSearch));
 static_assert(RequestBytes(0xFB, 0x000B0021) == 0x1C && RequestBytes(0xFC, 0x00058035) == 0x28 &&
-                  RequestBytes(0xFC, 0x0005000A) == 4 && RequestBytes(0xFB, 0x000B0022) == 0,
-              "the request sizes of rp_async.h CopySize's need");
+                  RequestBytes(0xFC, 0x0005000A) == 4 && RequestBytes(0xFB, 0x000B0022) == 0 &&
+                  RequestBytes(0xFB, 0x000B0006) == 0x18 && RequestBytes(0xFB, 0x000B0007) == 0x20 &&
+                  RequestBytes(0xFB, 0x000B0010) == 0x1C && RequestBytes(0xFB, 0x000B0016) == 0x20 &&
+                  RequestBytes(0xFB, 0x000B0012) == 0,
+              "the request sizes of rp_async.h CopySize's need (XGI structures: fork src/xenia/kernel/xam/apps/"
+              "xgi_app.cc:69-85, src/xenia/kernel/xnet.h:1492-1503 and :1580-1589)");
+static_assert(session::kSearchRequestSize <= async::kMaxCopy && session::kCreateRequestSize <= async::kMaxCopy);
 static_assert([] {
   int answered = 0;  // every built-in answer of an application message has its request size here
   for (const BuiltIn& b : kBuiltIns) {
@@ -555,7 +819,7 @@ static_assert([] {
     if (RequestBytes(b.app, b.message) == 0) return false;
     ++answered;
   }
-  return answered == 3;
+  return answered == 7;
 }());
 
 // Round 3a (review F3): the pending mark the SDK makes before it asks xmsg_later (result 997, the event reset), made
@@ -589,6 +853,9 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
                                   uint32_t length) {
   State& s = St();
   if (!AnswersMessage(s.answers, app, message)) return std::nullopt;
+  // Task 7 round 3b (R88 (1)): the thread that starts each newly answered asynchronous message, once per run (--diag)
+  if (app == session::kApp && message == session::kCreate) ThreadLine(g_create_started, "FB:000B0010", "started");
+  if (app == session::kApp && message == session::kSearch) ThreadLine(g_search_started, "FB:000B0016", "started");
   async::Request r;
   r.overlapped = overlapped;
   r.app = app;
@@ -831,6 +1098,19 @@ void Install(const Switch& sw) {
                       sw.answers.Skipped("signin_ui"));
     s.live = LiveConnection(s.order, sw.answers.Skipped("live_connection"));
     s.timing = timing;
+    // Task 7 round 3b: the one meeting store of this process, on DOA4_RP_DIR (rp_switch.cpp checked that it is an
+    // existing folder this process can write in; the same UTF-8 conversion). Under `on` only: never under unset or
+    // `log`. The constructor does no file I/O.
+    try {
+      s.store = new meet::Store(std::filesystem::path(std::u8string(sw.dir.begin(), sw.dir.end())), sw.stats_empty,
+                                [](std::string_view line) { rp::LogLine("stand-in meet: " + std::string(line)); });
+    } catch (...) {
+      s.store = nullptr;  // every store answer then logs "no store"
+    }
+    s.putter = new session::Putter([](uint64_t id, const meet::Record& record) {
+      meet::Store* store = St().store;
+      return store ? store->PutSession(id, record) : meet::Status{false, "no store"};
+    });
     g_on.store(true, std::memory_order_release);
   }
   // The members MembersFor names (rp_rules.h), each with its hook.
@@ -856,6 +1136,7 @@ void Install(const Switch& sw) {
     given += b.name;
   }
   REXLOG_INFO("[doa4][RP] stand-in: {}", given);
+  REXLOG_INFO("[doa4][RP] meet: {}", s.store ? "store opened on DOA4_RP_DIR" : "no store (it could not be opened)");
   REXLOG_INFO("[doa4][RP] sign-in order: {}", s.order == SigninOrder::kBoot   ? "boot"
                                               : s.order == SigninOrder::kLate ? "late"
                                                                               : "never");
@@ -877,7 +1158,13 @@ void OnFrame(uint8_t*) {
   std::vector<std::string> out;
   std::vector<async::Request> complete;
   const uint32_t frame = doa4::intro_skip::Frames();
-  if (g_diag.load(std::memory_order_relaxed)) g_frame_thread.store(ThreadNumber(), std::memory_order_relaxed);
+  if (g_diag.load(std::memory_order_relaxed)) {
+    g_frame_thread.store(ThreadNumber(), std::memory_order_relaxed);
+    // Task 7 round 3b: the frame step's thread, once per run, to compare with the "diag thread" lines' numbers
+    if (!g_frame_thread_logged.exchange(true)) {
+      rp::LogLine(fmt::format("diag thread frame_step on {:#x}", ThreadNumber()));
+    }
+  }
   {
     std::lock_guard<std::mutex> lock(s.mu);
     if (g_on.load(std::memory_order_relaxed)) complete = s.pending.TakeDue(frame);  // round 4: empty unless taken
@@ -908,6 +1195,16 @@ void OnFrame(uint8_t*) {
     }
   }
   Emit(out);
+  // Ledger ruling R94: a hosted session's put that failed is put again here, at a later frame step than its first try
+  // (before this step's completions, so a put that fails inside one of them is tried at the next step), with no lock of
+  // the stand-in held. One line per try:
+  //   stand-in session_create: put again id=<16 hex> try <n> -> <written|failed: <reason>>
+  if (g_on.load(std::memory_order_relaxed) && s.putter) {
+    if (const std::optional<session::Putter::Attempt> a = s.putter->Step(frame)) {
+      rp::LogLine(fmt::format("stand-in session_create: put again id={} try {} -> {}", session::IdText(a->id),
+                              a->tries, a->status.ok ? std::string("written") : "failed: " + a->status.reason));
+    }
+  }
   // Round 4: the requests due now, completed on this thread (the main thread, before the game's frame function), with
   // State::mu released.
   for (const async::Request& r : complete) Complete(r, frame);

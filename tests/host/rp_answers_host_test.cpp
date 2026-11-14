@@ -60,15 +60,17 @@ static bool Refused(std::string_view bytes, int line, std::string_view why) {
 }
 
 int main() {
-  {  // the built-in table: fifteen names (round 2 added signin_boot and live_connection, round 3 stats_read,
-     // stats_rows, storage_path and storage_enum, round 4 async_later and async_short), unique, each found; only socket
+  {  // the built-in table: nineteen names (round 2 added signin_boot and live_connection, round 3 stats_read,
+     // stats_rows, storage_path and storage_enum, round 4 async_later and async_short, Task 7 round 3b
+     // session_context, session_property, session_create and session_search), unique, each found; only socket
      // cannot be skipped
     std::set<std::string_view> names;
     for (const auto& b : doa4::rp::kBuiltIns) names.insert(b.name);
-    CHECK(names.size() == 15 && doa4::rp::kBuiltIns.size() == 15);
+    CHECK(names.size() == 19 && doa4::rp::kBuiltIns.size() == 19);
     for (const char* n : {"signin", "signin_boot", "live_connection", "xuid", "name", "privilege", "xnaddr", "signin_ui",
                           "socket", "stats_read", "stats_rows", "storage_path", "storage_enum", "async_later",
-                          "async_short"}) {
+                          "async_short", "session_context", "session_property", "session_create",
+                          "session_search"}) {
       const auto* b = doa4::rp::FindBuiltIn(n);
       CHECK(b != nullptr && b->name == n);
       CHECK(b != nullptr && b->skippable == (std::string_view(n) != "socket"));
@@ -105,10 +107,30 @@ int main() {
     CHECK(Refused("xmsg 0xFC 0x58035 0x0\n", 1, "covered by the built-in answer storage_path"));
     CHECK(Refused("skip storage_enum\nxmsg 0xfc 0x5000a 0x0\n", 2, "covered by the built-in answer storage_enum"));
     CHECK(Accepted("skip storage_path\nskip storage_enum\nxmsg 0xFC 0x58020 0x0\n", 2, 1));
+    // Task 7 round 3b: the four session answers cover their XGI keys (fork: src/xenia/kernel/xam/apps/xgi_app.cc
+    // :286 0x000B0006, :337 0x000B0007, :411 0x000B0010, :155 0x000B0016)
+    const struct {
+      const char* name;
+      uint32_t message;
+      const char* line;
+    } sessions[] = {{"session_context", 0x000B0006u, "xmsg 0xFB 0xB0006 0x0\n"},
+                    {"session_property", 0x000B0007u, "xmsg 0xfb 0x000b0007 0x0\n"},
+                    {"session_create", 0x000B0010u, "xmsg 0xFB 0xB0010 0x80004005\n"},
+                    {"session_search", 0x000B0016u, "xmsg 0xFB 0xB0016 0x0\n"}};
+    for (const auto& s : sessions) {
+      const auto* b = doa4::rp::FindBuiltIn(s.name);
+      CHECK(b != nullptr && b->app == 0xFBu && b->message == s.message && b->skippable && b->hook == "xmsg");
+      CHECK(Refused(s.line, 1, std::string("covered by the built-in answer ") + s.name));
+      CHECK(Refused(std::string("skip ") + s.name + "\n" + s.line, 2, std::string("covered by the built-in answer ") + s.name));
+    }
+    // the local join (0x000B0012) is not answered: a result-only line for it is taken
+    CHECK(Accepted("xmsg 0xFB 0xB0012 0x0\n", 0, 1));
     // no other built-in answer covers an application message
     for (const auto& b : doa4::rp::kBuiltIns) {
       CHECK((b.app != 0 || b.message != 0) ==
-            (b.name == "stats_read" || b.name == "storage_path" || b.name == "storage_enum"));
+            (b.name == "stats_read" || b.name == "storage_path" || b.name == "storage_enum" ||
+             b.name == "session_context" || b.name == "session_property" || b.name == "session_create" ||
+             b.name == "session_search"));
     }
     // round 4: the two timing names, alone and together, counted as skips; they cover no export and no message
     const doa4::rp::Answers t = doa4::rp::ParseAnswers("skip async_short\n");
@@ -137,14 +159,30 @@ int main() {
     const Answers s2 = ParseAnswers("skip storage_enum\n");
     CHECK(AnyMessageAnswer(s2) && AnswersMessage(s2, 0xFB, 0x000B0021) && !AnswersMessage(s2, 0xFC, 0x0005000A) &&
           AnswersMessage(s2, 0xFC, 0x00058035));
-    // all three skipped: none given; a skip of a name with no message (stats_rows, async_later) changes nothing
-    const Answers s3 = ParseAnswers("skip stats_read\nskip storage_path\nskip storage_enum\n");
-    CHECK(!AnyMessageAnswer(s3) && !AnswersMessage(s3, 0xFB, 0x000B0021) && !AnswersMessage(s3, 0xFC, 0x00058035));
+    // Task 7 round 3b: the four session messages are answered by default, each goes alone with its skip
+    CHECK(AnswersMessage(none, 0xFB, 0x000B0006) && AnswersMessage(none, 0xFB, 0x000B0007) &&
+          AnswersMessage(none, 0xFB, 0x000B0010) && AnswersMessage(none, 0xFB, 0x000B0016));
+    CHECK(!AnswersMessage(none, 0xFB, 0x000B0012) && !AnswersMessage(none, 0xFC, 0x000B0010));
+    const Answers sc = ParseAnswers("skip session_create\n");
+    CHECK(!AnswersMessage(sc, 0xFB, 0x000B0010) && AnswersMessage(sc, 0xFB, 0x000B0016) &&
+          AnswersMessage(sc, 0xFB, 0x000B0006));
+    const Answers ss = ParseAnswers("skip session_search\n");
+    CHECK(!AnswersMessage(ss, 0xFB, 0x000B0016) && AnswersMessage(ss, 0xFB, 0x000B0010));
+    // the three of round 3 skipped: the session answers still make AnyMessageAnswer true
+    const Answers s3old = ParseAnswers("skip stats_read\nskip storage_path\nskip storage_enum\n");
+    CHECK(AnyMessageAnswer(s3old) && !AnswersMessage(s3old, 0xFB, 0x000B0021));
+    // all seven skipped: none given; a skip of a name with no message (stats_rows, async_later) changes nothing
+    constexpr std::string_view kAllSeven =
+        "skip stats_read\nskip storage_path\nskip storage_enum\nskip session_context\nskip session_property\n"
+        "skip session_create\nskip session_search\n";
+    const Answers s3 = ParseAnswers(kAllSeven);
+    CHECK(s3.problem.empty() && !AnyMessageAnswer(s3) && !AnswersMessage(s3, 0xFB, 0x000B0021) &&
+          !AnswersMessage(s3, 0xFC, 0x00058035) && !AnswersMessage(s3, 0xFB, 0x000B0016));
     const Answers s4 = ParseAnswers("skip stats_rows\nskip async_later\nskip signin\n");
     CHECK(AnyMessageAnswer(s4) && AnswersMessage(s4, 0xFB, 0x000B0021));
     // a result-only xmsg line answers its key (and only it), also when every built-in message answer is skipped;
     // AnyMessageAnswer speaks of the built-in answers only
-    const Answers f = ParseAnswers("skip stats_read\nskip storage_path\nskip storage_enum\nxmsg 0xFC 0x58020 0x0\n");
+    const Answers f = ParseAnswers(std::string(kAllSeven) + "xmsg 0xFC 0x58020 0x0\n");
     CHECK(f.problem.empty() && !AnyMessageAnswer(f) && AnswersMessage(f, 0xFC, 0x00058020) &&
           !AnswersMessage(f, 0xFC, 0x00058021) && !AnswersMessage(f, 0xFB, 0x00058020));
     // round 5 (review F1 of round 4): a file line answers only on the applications whose inline route consults the

@@ -34,6 +34,18 @@
 //              (rp_async.h). Skipped: completed inside the call, as build rp5d did.
 //   async_short  (round 4) with async_later: the completion comes kShortDelay (2) frames after the call. Skipped:
 //              kLongDelay (30) frames.
+//   Task 7 round 3b (rp_session.h; the store rp_meet.h, opened on DOA4_RP_DIR under `on` only):
+//   session_context  XGI 0xFB message 0x000B0006 (XUserSetContext): the context's last value is remembered for the
+//              session record, and the answer is success (0, the SDK's own result). Skipped: the SDK's dispatch, nothing
+//              remembered.
+//   session_property  XGI 0xFB message 0x000B0007 (XUserSetProperty): the same for a property (its 4 or 8 value bytes;
+//              a binary or wide-string property is not kept).
+//   session_create  XGI 0xFB message 0x000B0010 (XSessionCreate): with the host bit, the nonce and the session info (an
+//              id by the reference's online rule, the copy's own address record, the key 00..0F) written to the game and
+//              the session put into the store; without it, success and nothing written or put. Skipped: the SDK's
+//              dispatch (success, nothing written: the session's id stays 0).
+//   session_search  XGI 0xFB message 0x000B0016 (XSessionSearch): the store's sessions but the copy's own as results in
+//              the game's buffer. Skipped: the SDK's dispatch (success, nothing written: 0 results).
 //
 // The file: bytes; lines end at LF (a CR right before the LF is dropped, so a CRLF file reads as an LF one). Each line is
 // read without its outer spaces and tabs. A line that is then empty, or starts with #, is nothing. Every other line is
@@ -71,7 +83,7 @@ struct BuiltIn {
   uint32_t app = 0, message = 0;            // the application message it answers (0, 0: none)
 };
 
-inline constexpr std::array<BuiltIn, 15> kBuiltIns = {{
+inline constexpr std::array<BuiltIn, 19> kBuiltIns = {{
     {"signin", true, "", {"XamUserGetSigninState", "", ""}},
     {"signin_boot", true, "", {"XamUserGetSigninState", "", ""}},
     {"live_connection", true, "", {"", "", ""}},
@@ -87,6 +99,10 @@ inline constexpr std::array<BuiltIn, 15> kBuiltIns = {{
     {"storage_enum", true, "xmsg", {"", "", ""}, 0xFC, 0x0005000A},
     {"async_later", true, "", {"", "", ""}},
     {"async_short", true, "", {"", "", ""}},
+    {"session_context", true, "xmsg", {"", "", ""}, 0xFB, 0x000B0006},
+    {"session_property", true, "xmsg", {"", "", ""}, 0xFB, 0x000B0007},
+    {"session_create", true, "xmsg", {"", "", ""}, 0xFB, 0x000B0010},
+    {"session_search", true, "xmsg", {"", "", ""}, 0xFB, 0x000B0016},
 }};
 
 // The exports that consult the SDK's net hook (sdk-rp: REX_LIVE_EXPORT(..., kNet), REX_LIVE_EXPORT_NET_STUB and
