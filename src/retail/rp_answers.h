@@ -122,7 +122,11 @@ Answers ParseAnswers(std::string_view bytes);
 // Round 4 (review m5 of 729fd2b): the application messages the stand-in answers, read from kBuiltIns' app and message
 // fields, never from a second list. AnyMessageAnswer: a built-in answer of an application message is given (one with an
 // app or message field, not skipped). AnswersMessage(app, message): that message is answered, by a built-in answer not
-// skipped or by a result-only xmsg line of the file.
+// skipped or by a result-only xmsg line of the file. Round 5 (review F1): a file line answers only for the applications
+// whose inline route consults the xmsg hook, kFileXmsgAppXgi and kFileXmsgAppXlivebase; another application's line is
+// taken and counted by the parser and answers nothing on either route.
+inline constexpr uint32_t kFileXmsgAppXgi = 0xFB;
+inline constexpr uint32_t kFileXmsgAppXlivebase = 0xFC;
 bool AnyMessageAnswer(const Answers& a);
 bool AnswersMessage(const Answers& a, uint32_t app, uint32_t message);
 

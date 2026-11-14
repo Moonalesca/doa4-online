@@ -147,6 +147,17 @@ int main() {
     const Answers f = ParseAnswers("skip stats_read\nskip storage_path\nskip storage_enum\nxmsg 0xFC 0x58020 0x0\n");
     CHECK(f.problem.empty() && !AnyMessageAnswer(f) && AnswersMessage(f, 0xFC, 0x00058020) &&
           !AnswersMessage(f, 0xFC, 0x00058021) && !AnswersMessage(f, 0xFB, 0x00058020));
+    // round 5 (review F1 of round 4): a file line answers only on the applications whose inline route consults the
+    // xmsg hook (0xFB, xgi_app.cpp; 0xFC, xlivebase_app.cpp), so the deferred route answers no key the inline route
+    // would leave to the SDK. The line is still taken (and counted); for another application it answers nothing.
+    const Answers g = ParseAnswers("xmsg 0xFA 0x7001B 0x0\nxmsg 0x0 0x0 0x0\nxmsg 0xFD 0x1 0x0\nxmsg 0xFE 0x2 0x0\n"
+                                   "xmsg 0xFB 0xB0022 0x0\nxmsg 0xFC 0x58020 0x0\nxmsg 0x1FB 0xB0023 0x0\n");
+    CHECK(g.problem.empty() && g.xmsg.size() == 7u);
+    CHECK(!AnswersMessage(g, 0xFA, 0x0007001B));
+    CHECK(!AnswersMessage(g, 0, 0));
+    CHECK(!AnswersMessage(g, 0xFD, 0x1) && !AnswersMessage(g, 0xFE, 0x2));
+    CHECK(!AnswersMessage(g, 0x1FB, 0x000B0023));  // the low byte alone does not make it 0xFB
+    CHECK(AnswersMessage(g, 0xFB, 0x000B0022) && AnswersMessage(g, 0xFC, 0x00058020));
     // a refused file (every map empty, nothing skipped) answers as the built-in table does
     const Answers bad = ParseAnswers("skip nothing_here\n");
     CHECK(!bad.problem.empty() && AnyMessageAnswer(bad) && AnswersMessage(bad, 0xFB, 0x000B0021));

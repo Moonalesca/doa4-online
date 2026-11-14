@@ -117,6 +117,10 @@ bool AnswersMessage(const Answers& a, uint32_t app, uint32_t message) {
   for (const BuiltIn& b : kBuiltIns) {
     if ((b.app != 0 || b.message != 0) && b.app == app && b.message == message && !a.Skipped(b.name)) return true;
   }
+  // Round 5 (review F1 of round 4): a file line answers only on the applications whose inline route consults the xmsg
+  // hook (0xFB in xgi_app.cpp, 0xFC in xlivebase_app.cpp), so the deferred route never answers a key the inline route
+  // leaves to the SDK. A line for another application is still taken and counted, and answers nothing.
+  if (app != kFileXmsgAppXgi && app != kFileXmsgAppXlivebase) return false;
   return a.xmsg.count({app, message}) != 0;
 }
 
