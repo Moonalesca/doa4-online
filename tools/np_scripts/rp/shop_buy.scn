@@ -1,0 +1,16 @@
+# shop_buy.scn: Task 6 of the retail DOA ONLINE proof, run 4 (Zack's Shop: take the Lobby the introduction gives a new
+# customer, leave the shop), 2026-11-14. Solo, --rp on. Derived from shop_intro.scn (its path into the shop and its first
+# three B presses unchanged: START F+1500..1505, LEFT F+1656..1659, shot F+1720, A F+1720..1723, shot F+2124, RIGHT
+# F+2124..2127, shot F+2228, A F+2228..2231, shots F+2332 and F+2532, B F+2532, F+2682, F+2832 with shots at and 104
+# frames after each). Changed, from what its run (rp6_intro) showed (after the third B the box reads "we will provide you
+# with one Lobby of your choice, free of charge." over the Lobby list Halloween, Under the Sea, Fancy Palace, Candyland
+# (and more below), each priced "?????", "A Next"; five more B presses changed nothing): after the third B, five presses
+# of A, each preceded by at least 600 frames without input and a shot on the frame it is pressed (so whichever of them
+# takes the Lobby has rested 600 frames on it with a shot at the end), each followed by shots 100 and 610 frames later
+# (A at F+3446, 4060, 4674, 5288, 5902); then shots, B F+6516, shots, B F+6930, shots (to leave the shop for the
+# online menu). Every press and shot lands at an exact frame counted from the frame F at which the session takes the
+# request (out/np_log.txt "np_pad.on: 7344 frames from frame F").
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 400 -; shot; 4 RIGHT; 100 -; shot; 4 A; 100 -; shot; 200 -; shot; 4 B; 100 -; shot; 46 -; shot; 4 B; 100 -; shot; 46 -; shot; 4 B; 100 -; shot; 510 -; shot; 4 A; 100 -; shot; 510 -; shot; 4 A; 100 -; shot; 510 -; shot; 4 A; 100 -; shot; 510 -; shot; 4 A; 100 -; shot; 510 -; shot; 4 A; 100 -; shot; 510 -; shot; 4 B; 100 -; shot; 310 -; shot; 4 B; 100 -; shot; 310 -; shot
+# The quit only has to come after the last shot (frames is approximate: up to about 80 frames late).
+1 frames 7500
+1 quit
