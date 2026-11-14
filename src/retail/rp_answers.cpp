@@ -106,6 +106,20 @@ const BuiltIn* FindBuiltIn(std::string_view name) {
   return nullptr;
 }
 
+bool AnyMessageAnswer(const Answers& a) {
+  for (const BuiltIn& b : kBuiltIns) {
+    if ((b.app != 0 || b.message != 0) && !a.Skipped(b.name)) return true;
+  }
+  return false;
+}
+
+bool AnswersMessage(const Answers& a, uint32_t app, uint32_t message) {
+  for (const BuiltIn& b : kBuiltIns) {
+    if ((b.app != 0 || b.message != 0) && b.app == app && b.message == message && !a.Skipped(b.name)) return true;
+  }
+  return a.xmsg.count({app, message}) != 0;
+}
+
 Answers ParseAnswers(std::string_view bytes) {
   Answers a;
   size_t number = 0;

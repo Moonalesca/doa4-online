@@ -130,6 +130,10 @@ int main() {
     info.info_size = 4;
     CHECK(BuildServerPath(info, true, me, name, 0x200, kTitle).code == kInvalidArg);
     CHECK(BuildServerPath(Build(0, kPerTitle), true, me, u"", 0x200, kTitle).code == kInvalidArg);
+    {  // round 4 (review m2 of 729fd2b): the per-user-title facility refuses an empty name too, writing nothing
+      const BuildReply e = BuildServerPath(Build(0, kPerUserTitle), true, me, u"", 0x200, kTitle);
+      CHECK(e.code == kInvalidArg && e.path_bytes.empty() && !e.length && e.path.empty());
+    }
     CHECK(kInvalidFacility == 0x8015C009u && kInvalidPath == 0x8015C008u && kNotLoggedOn == 0x80151802u);
   }
   {  // UTF-16 big-endian reading: up to the first 0, at most max characters

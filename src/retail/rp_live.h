@@ -26,6 +26,20 @@
 //   stand-in storage_path: user=0x<n> facility=<n> file=<name> path=<path> length=<n|-> -> 0x<code>[ (<why>)]
 //   stand-in storage_enum: path=<path> start=<n> max=<n> results=0x<size> at=@<8 hex> -> 0x<code>[ (<why>)]
 //                                                                     the title-storage answers (rp5d, rp_storage.h)
+//   stand-in async done: <app>:<message> @<overlapped> +<n> frames -> 0x<code>[ (<why>)][ stats_state=0x<v>
+//     mgr+16=0x<v> storage=0x<v>]                                     round 4 (rp_async.h): an answered asynchronous
+//                                                                     message completed by the frame step <n> frames
+//                                                                     after its call (the answer's own line, e.g.
+//                                                                     stand-in stats_read, comes right before it);
+//                                                                     the three words with DOA4_RP_DIAG=1 only, "?"
+//                                                                     for one that fails the check
+//   stand-in async cancelled: <app>:<message> @<overlapped> +<n> frames -> 0x4c7[ (<why>)]
+//   stand-in async refused: <app>:<message> @<overlapped> <n> pending -> 0x80004005
+//   stand-in async: <app>:<message> @<overlapped> started again while pending; the earlier <app>:<message> is dropped
+// At the call of such a message the SDK writes "<app>:<message> @<buffer> 0x<length> -> 0x3e5 standin" (pending) and the
+// XMsgStartIORequest(Ex) line ends "-> 0x3e5 standin". The game log gets once at start
+//   "[doa4][RP] async: answered requests completed <n> frames after the call" (async_later given) or
+//   "[doa4][RP] async: answered requests completed inside the call" (skipped).
 // The socket export lines gain (SDK, round 3): bind "connreset=off" (or "connreset=failed err=<n>") when the address
 // hook answered it; sendto "bound=127.0.0.1:0 connreset=off" when an answered send went through a socket the game had
 // not bound (the SDK bound it first; review M1).
@@ -51,6 +65,11 @@
 //   mgr          the online manager pointer, the word at 0x82E6EC10
 //   mgr+16       the manager's word at +16 (followed only when mgr passes the check)
 //   mgr+4380     the manager's word at +4336+44 (the logged-on user index of the notification-10 loop)
+//   route7       round 4: loc_8244099C's second route to state 7 as bits (1 mgr+16 is 10, 2 the flush flag at
+//                0x833FDB40 + 3948 non-zero, 4 mgr+100 non-zero, 8 mgr+92 zero; 0xf: the route is open)
+// Watch sampled at each entry of sub_8243FBD0 (the stats reader, round 4):
+//   FBD0.thread  the number of the thread running it, with " frame_step=0x<n>": the frame step's thread (the thread that
+//                completes the requests answered later); equal numbers show the completion cannot land inside its call
 // Watches sampled where their consumer reads them, at each entry of sub_824A69A8 (the sign-in screen's update):
 //   69A8.ui_word, 69A8.mgr+16, and 69A8.r3+40 (the screen object's byte at +40; its line names the object, r3=@...)
 // Entry lines: sub_824A69A8 (folded like any repeated line), sub_824A6218, sub_824A61A8, and from round 3 sub_8243F070

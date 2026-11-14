@@ -107,7 +107,8 @@ nothing; a line whose first word is `skip` (lower case) is a skip line; every ot
 The game's grammar (src/retail/rp_answers.h): lines end at LF, a CR right before it is dropped; outer spaces and tabs are
 dropped; then "skip <name>", "xmsg <app> <message> <result>", "net <export> <result>" or "ui <export> <result>", fields
 separated by spaces and tabs, printable ASCII only, numbers 0x and 1 to 8 hex digits. Built-in answer names: signin,
-signin_boot, live_connection, xuid, name, privilege, xnaddr, signin_ui, stats_read, stats_rows (skippable) and socket (not).
+signin_boot, live_connection, xuid, name, privilege, xnaddr, signin_ui, stats_read, stats_rows, storage_path, storage_enum,
+async_later, async_short (skippable) and socket (not).
 From rp5c, stats_read answers XUserReadStats (XGI 0xFB message 0xB0021) with a written result (src/retail/rp_stats.h), and
 stats_rows gives each view one row per id asked (id, rank 0, rating 0, no values); "skip stats_rows" gives views with no
 rows instead; "skip stats_read" leaves the SDK's own dispatch (success with nothing written), whatever stats_rows says. An
@@ -117,6 +118,12 @@ under the boot order the game dies after about 1240 frames by its own read of gu
 answers XStorageBuildServerPath (XLiveBase 0xFC message 0x58035) with the server path the reference builds, and
 storage_enum answers XStorageEnumerate (0xFC message 0x5000A) with an empty per-title storage (0 items); both are
 skippable, and "xmsg 0xFC 0x58035 ..." and "xmsg 0xFC 0x5000A ..." lines are then refused (src/retail/rp_storage.h).
+From rp5e (src/retail/rp_async.h), two more skippable names set the timing of every answered message the game starts
+asynchronously (XMsgStartIORequest or XMsgStartIORequestEx with an overlapped: the stats read, the storage enumeration and
+a result-only xmsg line alike): async_later reports the request pending at the call and completes it from the frame step
+later ("skip async_later": completed inside the call, as rp5d did); async_short makes that 2 frames after the call ("skip
+async_short": 30 frames). A request started again on a still-pending overlapped replaces it; a cancel of a pending one
+completes it as cancelled (0x4C7); a ninth pending request is refused with 0x80004005.
 "skip signin" means user
 0 is never answered "signed in to Live" (2); "skip signin_boot" means 2 only from the moment the stand-in has delivered the
 sign-in screen's 0xA/1; "skip signin_boot" together with "skip signin_ui" also means never 2. A result-only "ui" line for
@@ -151,6 +158,14 @@ start=<n> max=<n> results=0x<size> at=@<8 hex> -> 0x<code>[ (<why>)]"; a bind th
 datagram to a loopback port nobody listens on), and an answered sendto through a socket the game never bound gains
 "bound=127.0.0.1:0 connreset=off" (the stand-in binds it to loopback before the OS sees the send; a failure there gives
 "err=<n> -> 0xffffffff" and nothing is sent).
+From rp5e, an answered asynchronous message shows both moments: at the call "<app>:<message> @<buffer> 0x<length> -> 0x3e5
+standin" and the XMsgStartIORequest line "-> 0x3e5 standin" (pending); at the completion, from the frame step, the answer's
+own line (stand-in stats_read or storage_enum, unchanged) and then "stand-in async done: <app>:<message> @<overlapped>
++<n> frames -> 0x<code>[ (<why>)]" (under --diag with " stats_state=0x<v> mgr+16=0x<v> storage=0x<v>", the stats
+reader's state, the manager's word and the storage step's word at that moment). Also "stand-in async cancelled: ... ->
+0x4c7", "stand-in async refused: ... <n> pending -> 0x80004005" and "stand-in async: ... started again while pending; the
+earlier <app>:<message> is dropped". game.log: "[doa4][RP] async: answered requests completed <n> frames after the call"
+or "... completed inside the call" (skip async_later).
 Under --diag (src/retail/rp_live.h has the full list), each with the log's "<seq> f=<frame> " prefix, through the fold:
   XNotifyGetNext lines that take a notification carry "id=0x<id> param=0x<value>"; XamShow* and XamUserCheckPrivilege
   lines carry "lr=<8 hex>" (the caller's return address);
@@ -158,7 +173,10 @@ Under --diag (src/retail/rp_live.h has the full list), each with the log's "<seq
   readable guest memory; watches ui_word (0x830C1CAC), busy_word (0x830CA810), screen_next (0x830CA80C, from rp5b: a
   screen-object pointer), stats_state (0x833FDB40, the stats reader's state) and stats_views (bit i: the i-th "view taken
   in" word sub_8243F738 checks is set), both from rp5c, mgr (word at 0x82E6EC10), mgr+16, mgr+4380 at each frame's start,
-  and 69A8.ui_word, 69A8.mgr+16, 69A8.r3+40 (with " r3=@<object>") at each entry of sub_824A69A8;
+  and 69A8.ui_word, 69A8.mgr+16, 69A8.r3+40 (with " r3=@<object>") at each entry of sub_824A69A8; from rp5e route7
+  (bits: 1 mgr+16 is 10, 2 the flush flag at 0x833FDB40+3948 set, 4 mgr+100 non-zero, 8 mgr+92 zero; 0xf = the second
+  route to state 7 is open) at each frame's start, and FBD0.thread (with " frame_step=0x<n>") at each entry of
+  sub_8243FBD0: the thread running the stats reader beside the thread of the frame step that completes requests;
   diag enter <sub_824A69A8|sub_824A6218|sub_824A61A8|sub_8299E8B0|sub_8243F070 (rp5c)> r3=@<8 hex> r4=@<8 hex>
   lr=<8 hex>.
 A watch sees a value only at its samples: a change and change back between two samples is invisible.

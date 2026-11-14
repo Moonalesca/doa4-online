@@ -5,17 +5,28 @@
 // sent after it is released. The diagnostics' memory checks (Mapped: Memory::LookupHeap and
 // BaseHeap::QueryRangeAccess, which take the memory's own lock) do run under it, so the lock order is State::mu, then
 // the memory's lock; nothing here takes them the other way round.
+//
+// Round 4 (rp_async.h): an answered asynchronous message is taken at the call (LaterHook, on the calling guest thread:
+// the message buffer copied into the system heap, the request queued under State::mu) and completed by the frame step
+// (OnFrame, the main thread, before the game's frame function): the queue is read under State::mu, then, with the
+// mutex released, the answer runs (XmsgHook on the copy: the checked reads and writes of rounds 3 and 4) and
+// KernelState::CompleteOverlappedEx writes the overlapped's result, extended error and length and sets its event (it
+// takes the object table's lock and the event's own; neither is held by the stand-in, and State::mu is not held
+// across it). A cancel (CancelHook) completes a pending request on the cancelling thread, the same way.
 #include "rp_live.h"
 
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <fmt/format.h>
@@ -32,6 +43,7 @@
 
 #include "../doa4_intro_skip.h"
 #include "rp_answers.h"
+#include "rp_async.h"
 #include "rp_rules.h"
 #include "rp_stats.h"
 #include "rp_storage.h"
@@ -53,6 +65,12 @@ constexpr uint32_t kErrorAccessDenied = 0x5;
 // to decide whether another stats read is needed. Round 3 diagnostics.
 constexpr uint32_t kStatsBlock = 0x833FDB40;
 constexpr std::array<uint32_t, 11> kStatsViewFlags = {8, 56, 72, 96, 88, 92, 240, 276, 312, 348, 384};
+// Round 4 diagnostics. The storage step's object: the pointer at kStatsBlock + 1860 (sub_8243F070's r3), whose word at +0
+// sub_8243F588 polls (recomp.11.cpp:58133-58140 reads it for 7). The flush flag kStatsBlock + 3948 and the manager's
+// words +100 and +92: loc_8244099C's second route to state 7 (recomp.11.cpp:57998-58034, ruling R54 d).
+constexpr uint32_t kStorageObjSlot = kStatsBlock + 1860;
+constexpr uint32_t kFlushFlag = kStatsBlock + 3948;
+constexpr uint32_t kOverlappedSize = 0x1C;  // XAM_OVERLAPPED
 
 static_assert(int(xam::LiveRoute::kBind) == kRouteBind && int(xam::LiveRoute::kSendTo) == kRouteSendTo &&
                   int(xam::LiveRoute::kRecvFrom) == kRouteRecvFrom,
@@ -89,6 +107,10 @@ struct State {
   Watch screen_next{"screen_next"};
   Watch stats_state{"stats_state"}, stats_views{"stats_views"};
   Watch s_ui_word{"69A8.ui_word"}, s_mgr16{"69A8.mgr+16"}, s_obj40{"69A8.r3+40"};
+  // round 4: the requests answered later (under mu), their timing (written once in Install), two watches
+  async::Queue pending;
+  async::Timing timing;
+  Watch fbd0_thread{"FBD0.thread"}, route7{"route7"};
 };
 State& St() {
   static State* s = new State;  // never destroyed: a guest thread may call a hook while the process exits
@@ -98,6 +120,17 @@ State& St() {
 std::atomic<bool> g_diag{false};
 std::atomic<bool> g_on{false};
 thread_local int t_bound_port = -1;  // the host port this thread's last bind was mapped to (the socket line)
+std::atomic<uint32_t> g_frame_thread{0};  // diagnostics: the frame step's thread number (OnFrame)
+
+// This thread's number as the C++ runtime prints it (the OS thread id on Windows); diagnostics only.
+uint32_t ThreadNumber() {
+  thread_local const uint32_t n = [] {
+    std::ostringstream text;
+    text << std::this_thread::get_id();
+    return uint32_t(std::strtoul(text.str().c_str(), nullptr, 10));
+  }();
+  return n;
+}
 
 // `size` bytes at `address` are guest memory with at least `access`.
 bool Mapped(uint32_t address, uint32_t size, rex::memory::PageAccess access) {
@@ -458,6 +491,117 @@ std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer
   return std::nullopt;
 }
 
+// ---- round 4: answered asynchronous messages completed later (rp_async.h) ----
+
+void FreeCopy(uint32_t copy) {
+  auto* ks = rex::system::kernel_state();
+  if (copy != 0 && ks) ks->memory()->SystemHeapFree(copy);
+}
+
+// Diagnostics: the state the stats reader's machine is in, for a completion line: " stats_state=.. mgr+16=..
+// storage=.." ("?" for a word that fails the check). Built only under DOA4_RP_DIAG=1.
+std::string MachineDetail() {
+  if (!g_diag.load(std::memory_order_relaxed)) return {};
+  auto hex = [](std::optional<uint32_t> v) { return v ? fmt::format("{:#x}", *v) : std::string("?"); };
+  std::string why;
+  const std::optional<uint32_t> obj = Read32(kStorageObjSlot);
+  const std::optional<uint32_t> storage = obj && *obj ? Read32(*obj) : std::nullopt;
+  return fmt::format(" stats_state={} mgr+16={} storage={}", hex(Read32(kStatsBlock)), hex(ManagerWord(16, why)),
+                     hex(storage));
+}
+
+// xmsg_later: XMsgStartIORequest(Ex) with an overlapped. A message the stand-in answers (rp_answers.h AnswersMessage) is
+// taken: its buffer copied (rp_async.h CopySize, checked readable), the request queued; 997 (pending), or X_E_FAIL when
+// the queue is full (the SDK then completes it at once). Any other message: no value, the SDK's own path.
+//   stand-in async refused: <app>:<message> @<overlapped> <n> pending -> 0x80004005
+//   stand-in async: <app>:<message> @<overlapped> started again while pending; the earlier <app>:<message> is dropped
+std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overlapped, uint32_t buffer,
+                                  uint32_t length) {
+  State& s = St();
+  if (!AnswersMessage(s.answers, app, message)) return std::nullopt;
+  async::Request r;
+  r.overlapped = overlapped;
+  r.app = app;
+  r.message = message;
+  r.buffer = buffer;
+  r.length = length;
+  r.call_frame = doa4::intro_skip::Frames();
+  r.delay = s.timing.delay;
+  if (const std::optional<uint32_t> n = async::CopySize(buffer, length); n && Readable(buffer, *n)) {
+    auto* ks = rex::system::kernel_state();
+    const uint32_t copy = ks ? ks->memory()->SystemHeapAlloc(*n) : 0;
+    if (copy != 0) {
+      std::memcpy(Host(copy), Host(buffer), *n);
+      r.copy = copy;
+    }
+  }
+  std::optional<async::Request> dropped;
+  async::Added added;
+  size_t size;
+  {
+    std::lock_guard<std::mutex> lock(s.mu);
+    added = s.pending.Add(r, &dropped);
+    size = s.pending.Size();
+  }
+  if (added == async::Added::kRefused) {
+    FreeCopy(r.copy);
+    rp::LogLine(fmt::format("stand-in async refused: {:X}:{:08X} @{} {} pending -> {:#x}", app, message,
+                            Hex8(overlapped), size, async::kRefused));
+    return async::kRefused;
+  }
+  if (added == async::Added::kReplaced && dropped) {
+    FreeCopy(dropped->copy);
+    rp::LogLine(fmt::format("stand-in async: {:X}:{:08X} @{} started again while pending; the earlier {:X}:{:08X} is "
+                            "dropped",
+                            app, message, Hex8(overlapped), dropped->app, dropped->message));
+  }
+  return async::kPending;
+}
+
+// One taken request completed: the answer runs on the copy (its checks and writes as on the inline route), then the
+// overlapped is completed with rp_async.h CompletionFor. An overlapped that is no longer writable guest memory is not
+// completed (logged). One line, the same text for the same request and timing (so a repeated request folds):
+//   stand-in async done: <app>:<message> @<overlapped> +<frames since the call> frames -> 0x<code>[ (<why>)][ <diag>]
+void Complete(const async::Request& r, uint32_t frame) {
+  const uint32_t code = XmsgHook(r.app, r.message, r.copy, r.length).value_or(async::kRefused);
+  const async::Completion c = async::CompletionFor(code);
+  std::string why;
+  auto* ks = rex::system::kernel_state();
+  if (!ks || !Mapped(r.overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) {
+    why = " (overlapped not writable: not completed)";
+  } else {
+    ks->CompleteOverlappedEx(r.overlapped, c.result, c.extended, c.length);
+  }
+  FreeCopy(r.copy);
+  rp::LogLine(fmt::format("stand-in async done: {:X}:{:08X} @{} +{} frames -> {:#x}{}{}", r.app, r.message,
+                          Hex8(r.overlapped), frame - r.call_frame, code, why, MachineDetail()));
+}
+
+// xmsg_cancel: XMsgCancelIORequest. A request pending here is removed and completed now as cancelled (rp_async.h);
+// anything else: false, the SDK's own path.
+//   stand-in async cancelled: <app>:<message> @<overlapped> +<frames> frames -> 0x4c7[ (<why>)]
+bool CancelHook(uint32_t overlapped) {
+  State& s = St();
+  std::optional<async::Request> r;
+  {
+    std::lock_guard<std::mutex> lock(s.mu);
+    r = s.pending.Cancel(overlapped);
+  }
+  if (!r) return false;
+  const async::Completion c = async::CancelledCompletion();
+  std::string why;
+  auto* ks = rex::system::kernel_state();
+  if (!ks || !Mapped(overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) {
+    why = " (overlapped not writable: not completed)";
+  } else {
+    ks->CompleteOverlappedEx(overlapped, c.result, c.extended, c.length);
+  }
+  FreeCopy(r->copy);
+  rp::LogLine(fmt::format("stand-in async cancelled: {:X}:{:08X} @{} +{} frames -> {:#x}{}", r->app, r->message,
+                          Hex8(overlapped), doa4::intro_skip::Frames() - r->call_frame, c.result, why));
+  return true;
+}
+
 // The socket mapping (built-in answer socket, never skipped): rp_rules.h AnswerAddress decides; the bind's host port
 // is kept for the socket line (AfterHook).
 xam::LiveAddress AddressHook(xam::LiveRoute route, xam::LiveEndpoint e) {
@@ -518,6 +662,31 @@ void AtEntry(const char* function, uint32_t r3, uint32_t r4, uint32_t lr) {
   rp::LogLine(fmt::format("diag enter {} r3=@{} r4=@{} lr={}", function, Hex8(r3), Hex8(r4), Hex8(lr)));
 }
 
+// Round 4 (ruling R54 b): the thread that runs the stats reader sub_8243FBD0, sampled at each of its entries, beside the
+// frame step's thread (OnFrame): "diag watch FBD0.thread = 0x<n> (first sample) frame_step=0x<m>", again on a change.
+void AtStatsMachine() {
+  std::vector<std::string> out;
+  {
+    State& s = St();
+    std::lock_guard<std::mutex> lock(s.mu);
+    Sample(s.fbd0_thread, ThreadNumber(), {}, out,
+           fmt::format(" frame_step={:#x}", g_frame_thread.load(std::memory_order_relaxed)));
+  }
+  Emit(out);
+}
+
+// Round 4 (ruling R54 d): loc_8244099C's second route to state 7 as four bits: 1 mgr+16 is 10, 2 the flush flag at
+// kStatsBlock + 3948 is non-zero, 4 the manager's word +100 is non-zero, 8 its word +92 is 0. 0xF: the route is open.
+std::optional<uint32_t> Route7(std::string& why) {
+  const std::optional<uint32_t> m16 = ManagerWord(16, why), m100 = ManagerWord(100, why), m92 = ManagerWord(92, why);
+  const std::optional<uint32_t> flag = Read32(kFlushFlag);
+  if (!m16 || !m100 || !m92 || !flag) {
+    if (why.empty()) why = "flush flag " + Hex8(kFlushFlag) + " not readable";
+    return std::nullopt;
+  }
+  return uint32_t(*m16 == 10) | uint32_t(*flag != 0) << 1 | uint32_t(*m100 != 0) << 2 | uint32_t(*m92 == 0) << 3;
+}
+
 }  // namespace
 
 void Install(const Switch& sw) {
@@ -525,9 +694,10 @@ void Install(const Switch& sw) {
   xam::LiveHooks& h = xam::live_hooks();
   const InstallMode mode =
       sw.mode == Mode::kOn ? InstallMode::kOn : sw.mode == Mode::kLog ? InstallMode::kLog : InstallMode::kOff;
-  const bool builtin_xmsg = !sw.answers.Skipped("stats_read") || !sw.answers.Skipped("storage_path") ||
-                           !sw.answers.Skipped("storage_enum");
-  const Members m = MembersFor(mode, sw.diag, !sw.answers.xmsg.empty(), builtin_xmsg);
+  // review m5: the built-in message answers are read from kBuiltIns (rp_answers.h AnyMessageAnswer)
+  const async::Timing timing = async::TimingFor(sw.answers.Skipped("async_later"), sw.answers.Skipped("async_short"));
+  const Members m =
+      MembersFor(mode, sw.diag, !sw.answers.xmsg.empty(), AnyMessageAnswer(sw.answers), timing.later);
   if (sw.diag) {
     g_diag.store(true, std::memory_order_release);
     REXLOG_INFO("[doa4][RP] diagnostics on");
@@ -540,6 +710,7 @@ void Install(const Switch& sw) {
     s.order = OrderOf(sw.answers.Skipped("signin"), sw.answers.Skipped("signin_boot"),
                       sw.answers.Skipped("signin_ui"));
     s.live = LiveConnection(s.order, sw.answers.Skipped("live_connection"));
+    s.timing = timing;
     g_on.store(true, std::memory_order_release);
   }
   // The members MembersFor names (rp_rules.h), each with its hook.
@@ -552,6 +723,10 @@ void Install(const Switch& sw) {
   if (m.xmsg) h.xmsg = XmsgHook;
   if (m.address) h.address = AddressHook;
   if (m.after) h.after = AfterHook;  // the socket line and the Live listener (on), the diagnostics' details (diag)
+  if (m.later) {  // round 4: answered asynchronous messages completed by the frame step (rp_async.h)
+    h.xmsg_later = LaterHook;
+    h.xmsg_cancel = CancelHook;
+  }
   if (mode != InstallMode::kOn) return;
   RegisterGap();  // rp_gap.cpp: 0x8299E8B0, under `on` only
   std::string given;
@@ -568,6 +743,11 @@ void Install(const Switch& sw) {
     const auto [skip, result] = sw.answers.Counts();
     REXLOG_INFO("[doa4][RP] answers: {} skip, {} result", skip, result);
   }
+  if (m.later) {
+    REXLOG_INFO("[doa4][RP] async: answered requests completed {} frames after the call", timing.delay);
+  } else {
+    REXLOG_INFO("[doa4][RP] async: answered requests completed inside the call");
+  }
 }
 
 void OnFrame(uint8_t*) {
@@ -575,8 +755,12 @@ void OnFrame(uint8_t*) {
   std::vector<Notification> due;
   std::optional<Notification> live_now;
   std::vector<std::string> out;
+  std::vector<async::Request> complete;
+  const uint32_t frame = doa4::intro_skip::Frames();
+  if (g_diag.load(std::memory_order_relaxed)) g_frame_thread.store(ThreadNumber(), std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> lock(s.mu);
+    if (g_on.load(std::memory_order_relaxed)) complete = s.pending.TakeDue(frame);  // round 4: empty unless taken
     if (g_on.load(std::memory_order_relaxed)) {
       due = s.schedule.Due(doa4::intro_skip::Frames());  // {0xA/1, 9/0} or empty
       if (!due.empty()) {
@@ -597,10 +781,16 @@ void OnFrame(uint8_t*) {
       if (!s.mgr.off) {
         Sample(s.mgr16, m16, why16, out);
         Sample(s.mgr4380, m4380, why4380, out);
+        std::string why7;
+        const std::optional<uint32_t> r7 = Route7(why7);
+        Sample(s.route7, r7, why7, out);
       }
     }
   }
   Emit(out);
+  // Round 4: the requests due now, completed on this thread (the main thread, before the game's frame function), with
+  // State::mu released.
+  for (const async::Request& r : complete) Complete(r, frame);
   if (live_now) Broadcast({*live_now}, " (a Live listener exists)");
   if (!due.empty()) {
     // Before the 0xA/1 is queued: a state call made after the game takes it sees the flag (the queue's lock orders the
@@ -613,6 +803,7 @@ void OnFrame(uint8_t*) {
 bool DiagOn() { return g_diag.load(std::memory_order_relaxed); }
 void ScreenUpdate(uint32_t r3, uint32_t r4, uint32_t lr) { AtScreenUpdate(r3, r4, lr); }
 void Entry(const char* function, uint32_t r3, uint32_t r4, uint32_t lr) { AtEntry(function, r3, r4, lr); }
+void StatsMachine() { AtStatsMachine(); }
 
 }  // namespace doa4::rp::live
 
@@ -636,6 +827,13 @@ REX_HOOK_RAW(sub_824A6218) {
 REX_HOOK_RAW(sub_8243F070) {
   if (doa4::rp::live::DiagOn()) doa4::rp::live::Entry("sub_8243F070", ctx.r3.u32, ctx.r4.u32, uint32_t(ctx.lr));
   __imp__sub_8243F070(ctx, base);
+}
+
+// Round 4: sub_8243FBD0, the stats reader's state machine (recomp.11.cpp:56035, init.cpp mapping), called once a frame
+// from sub_82449EA8 (recomp.12.cpp:4405): the thread it runs on (watch FBD0.thread).
+REX_HOOK_RAW(sub_8243FBD0) {
+  if (doa4::rp::live::DiagOn()) doa4::rp::live::StatsMachine();
+  __imp__sub_8243FBD0(ctx, base);
 }
 
 REX_HOOK_RAW(sub_824A61A8) {

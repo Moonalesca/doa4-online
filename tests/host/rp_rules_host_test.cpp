@@ -251,14 +251,20 @@ int main() {
     on_xmsg.xmsg = true;
     // round 3: xmsg is set under on when the file gave an xmsg line or the stats read is answered (stats_read not
     // skipped); with neither (skip stats_read and no xmsg line) it stays empty: the old path
+    // round 4: later (xmsg_later and xmsg_cancel) only under on, with xmsg set, and with defer (async_later given)
+    Members on_later = on_xmsg;
+    on_later.later = true;
     for (bool x : {false, true}) {
       for (bool stats : {false, true}) {
-        CHECK(MembersFor(InstallMode::kOff, false, x, stats) == none);
-        CHECK(MembersFor(InstallMode::kOff, true, x, stats) == none);
-        CHECK(MembersFor(InstallMode::kLog, false, x, stats) == none);
-        CHECK(MembersFor(InstallMode::kLog, true, x, stats) == after_only);
-        CHECK(MembersFor(InstallMode::kOn, false, x, stats) == (x || stats ? on_xmsg : on));
-        CHECK(MembersFor(InstallMode::kOn, true, x, stats) == (x || stats ? on_xmsg : on));
+        for (bool defer : {false, true}) {
+          CHECK(MembersFor(InstallMode::kOff, false, x, stats, defer) == none);
+          CHECK(MembersFor(InstallMode::kOff, true, x, stats, defer) == none);
+          CHECK(MembersFor(InstallMode::kLog, false, x, stats, defer) == none);
+          CHECK(MembersFor(InstallMode::kLog, true, x, stats, defer) == after_only);
+          const Members want = !(x || stats) ? on : defer ? on_later : on_xmsg;
+          CHECK(MembersFor(InstallMode::kOn, false, x, stats, defer) == want);
+          CHECK(MembersFor(InstallMode::kOn, true, x, stats, defer) == want);
+        }
       }
     }
   }

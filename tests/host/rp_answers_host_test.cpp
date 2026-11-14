@@ -60,13 +60,15 @@ static bool Refused(std::string_view bytes, int line, std::string_view why) {
 }
 
 int main() {
-  {  // the built-in table: thirteen names (round 2 added signin_boot and live_connection, round 3 stats_read,
-     // stats_rows, storage_path and storage_enum), unique, each found; only socket cannot be skipped
+  {  // the built-in table: fifteen names (round 2 added signin_boot and live_connection, round 3 stats_read,
+     // stats_rows, storage_path and storage_enum, round 4 async_later and async_short), unique, each found; only socket
+     // cannot be skipped
     std::set<std::string_view> names;
     for (const auto& b : doa4::rp::kBuiltIns) names.insert(b.name);
-    CHECK(names.size() == 13 && doa4::rp::kBuiltIns.size() == 13);
+    CHECK(names.size() == 15 && doa4::rp::kBuiltIns.size() == 15);
     for (const char* n : {"signin", "signin_boot", "live_connection", "xuid", "name", "privilege", "xnaddr", "signin_ui",
-                          "socket", "stats_read", "stats_rows", "storage_path", "storage_enum"}) {
+                          "socket", "stats_read", "stats_rows", "storage_path", "storage_enum", "async_later",
+                          "async_short"}) {
       const auto* b = doa4::rp::FindBuiltIn(n);
       CHECK(b != nullptr && b->name == n);
       CHECK(b != nullptr && b->skippable == (std::string_view(n) != "socket"));
@@ -108,6 +110,46 @@ int main() {
       CHECK((b.app != 0 || b.message != 0) ==
             (b.name == "stats_read" || b.name == "storage_path" || b.name == "storage_enum"));
     }
+    // round 4: the two timing names, alone and together, counted as skips; they cover no export and no message
+    const doa4::rp::Answers t = doa4::rp::ParseAnswers("skip async_short\n");
+    CHECK(t.problem.empty() && t.Skipped("async_short") && !t.Skipped("async_later") && t.Counts() == Counts(1, 0));
+    const doa4::rp::Answers t2 = doa4::rp::ParseAnswers("skip async_later\nskip async_short\n");
+    CHECK(t2.problem.empty() && t2.Skipped("async_later") && t2.Skipped("async_short") && t2.Counts() == Counts(2, 0));
+    for (const char* n : {"async_later", "async_short"}) {
+      const auto* b = doa4::rp::FindBuiltIn(n);
+      CHECK(b != nullptr && b->hook.empty() && b->exports[0].empty() && b->app == 0u && b->message == 0u);
+    }
+  }
+  {  // round 4 (review m5): the answered messages come from the table's app and message fields
+    using doa4::rp::AnswersMessage;
+    using doa4::rp::AnyMessageAnswer;
+    const Answers none = ParseAnswers("");
+    CHECK(AnyMessageAnswer(none));
+    CHECK(AnswersMessage(none, 0xFB, 0x000B0021) && AnswersMessage(none, 0xFC, 0x00058035) &&
+          AnswersMessage(none, 0xFC, 0x0005000A));
+    CHECK(!AnswersMessage(none, 0xFC, 0x00058020) && !AnswersMessage(none, 0xFB, 0x000B0022) &&
+          !AnswersMessage(none, 0xFC, 0x000B0021) && !AnswersMessage(none, 0xFB, 0x0005000A));
+    // an answer of no message (app 0, message 0) answers no key (0, 0)
+    CHECK(!AnswersMessage(none, 0, 0));
+    // each message answer skipped alone: that key only goes, the others stay, and some answer is still given
+    const Answers s1 = ParseAnswers("skip stats_read\n");
+    CHECK(AnyMessageAnswer(s1) && !AnswersMessage(s1, 0xFB, 0x000B0021) && AnswersMessage(s1, 0xFC, 0x0005000A));
+    const Answers s2 = ParseAnswers("skip storage_enum\n");
+    CHECK(AnyMessageAnswer(s2) && AnswersMessage(s2, 0xFB, 0x000B0021) && !AnswersMessage(s2, 0xFC, 0x0005000A) &&
+          AnswersMessage(s2, 0xFC, 0x00058035));
+    // all three skipped: none given; a skip of a name with no message (stats_rows, async_later) changes nothing
+    const Answers s3 = ParseAnswers("skip stats_read\nskip storage_path\nskip storage_enum\n");
+    CHECK(!AnyMessageAnswer(s3) && !AnswersMessage(s3, 0xFB, 0x000B0021) && !AnswersMessage(s3, 0xFC, 0x00058035));
+    const Answers s4 = ParseAnswers("skip stats_rows\nskip async_later\nskip signin\n");
+    CHECK(AnyMessageAnswer(s4) && AnswersMessage(s4, 0xFB, 0x000B0021));
+    // a result-only xmsg line answers its key (and only it), also when every built-in message answer is skipped;
+    // AnyMessageAnswer speaks of the built-in answers only
+    const Answers f = ParseAnswers("skip stats_read\nskip storage_path\nskip storage_enum\nxmsg 0xFC 0x58020 0x0\n");
+    CHECK(f.problem.empty() && !AnyMessageAnswer(f) && AnswersMessage(f, 0xFC, 0x00058020) &&
+          !AnswersMessage(f, 0xFC, 0x00058021) && !AnswersMessage(f, 0xFB, 0x00058020));
+    // a refused file (every map empty, nothing skipped) answers as the built-in table does
+    const Answers bad = ParseAnswers("skip nothing_here\n");
+    CHECK(!bad.problem.empty() && AnyMessageAnswer(bad) && AnswersMessage(bad, 0xFB, 0x000B0021));
   }
   {  // agreement with the driver's answer_counts: CRLF ends, indented lines, an indented comment, a tab comment, blank
      // lines of spaces and tabs, a last line without an end. answer_counts gives (2, 3) for these exact bytes (checked

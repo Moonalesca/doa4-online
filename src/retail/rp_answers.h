@@ -29,6 +29,11 @@
 //              builds it (rp_storage.h). Skipped: the SDK's own dispatch (unimplemented: 0x80004005).
 //   storage_enum  XLiveBase 0xFC message 0x0005000A (XStorageEnumerate): an empty per-title storage (0 items) written
 //              into the task's results (rp_storage.h). Skipped: the SDK's own dispatch (unimplemented: 0x80004005).
+//   async_later  (round 4) every application message the stand-in answers that the game starts asynchronously
+//              (XMsgStartIORequest(Ex) with an overlapped) is reported pending and completed by the frame step later
+//              (rp_async.h). Skipped: completed inside the call, as build rp5d did.
+//   async_short  (round 4) with async_later: the completion comes kShortDelay (2) frames after the call. Skipped:
+//              kLongDelay (30) frames.
 //
 // The file: bytes; lines end at LF (a CR right before the LF is dropped, so a CRLF file reads as an LF one). Each line is
 // read without its outer spaces and tabs. A line that is then empty, or starts with #, is nothing. Every other line is
@@ -66,7 +71,7 @@ struct BuiltIn {
   uint32_t app = 0, message = 0;            // the application message it answers (0, 0: none)
 };
 
-inline constexpr std::array<BuiltIn, 13> kBuiltIns = {{
+inline constexpr std::array<BuiltIn, 15> kBuiltIns = {{
     {"signin", true, "", {"XamUserGetSigninState", "", ""}},
     {"signin_boot", true, "", {"XamUserGetSigninState", "", ""}},
     {"live_connection", true, "", {"", "", ""}},
@@ -80,6 +85,8 @@ inline constexpr std::array<BuiltIn, 13> kBuiltIns = {{
     {"stats_rows", true, "", {"", "", ""}},
     {"storage_path", true, "xmsg", {"", "", ""}, 0xFC, 0x00058035},
     {"storage_enum", true, "xmsg", {"", "", ""}, 0xFC, 0x0005000A},
+    {"async_later", true, "", {"", "", ""}},
+    {"async_short", true, "", {"", "", ""}},
 }};
 
 // The exports that consult the SDK's net hook (sdk-rp: REX_LIVE_EXPORT(..., kNet), REX_LIVE_EXPORT_NET_STUB and
@@ -111,5 +118,12 @@ struct Answers {
 
 // The file's bytes as an Answers; a refused file has every map empty and `problem` set.
 Answers ParseAnswers(std::string_view bytes);
+
+// Round 4 (review m5 of 729fd2b): the application messages the stand-in answers, read from kBuiltIns' app and message
+// fields, never from a second list. AnyMessageAnswer: a built-in answer of an application message is given (one with an
+// app or message field, not skipped). AnswersMessage(app, message): that message is answered, by a built-in answer not
+// skipped or by a result-only xmsg line of the file.
+bool AnyMessageAnswer(const Answers& a);
+bool AnswersMessage(const Answers& a, uint32_t app, uint32_t message);
 
 }  // namespace doa4::rp
