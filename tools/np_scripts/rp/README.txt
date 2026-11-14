@@ -17,8 +17,11 @@ decoy processes named dead_or_alive_4.exe, deadlock.exe and RocketLeague.exe, wh
 What each copy gets
 -------------------
 The caller's environment with every DOA4_, REX_ and SPDLOG_ variable removed (REX_LOG_LEVEL or SPDLOG_LEVEL would hide the
-game's info lines the verdict reads; and the SDK reads every setting from a variable REX_<NAME>, the path settings
-user_data_root, cache_path and log_file among them, so none of the caller's can redirect a copy), then DOA4_NP=record,
+game's info lines the verdict reads; and a variable REX_<NAME> is how the SDK takes a setting from the environment, the
+path settings user_data_root, cache_path and log_file among them, so no variable of the caller's can redirect a copy.
+Variables are not the SDK's only source of settings: the game also reads the file dead_or_alive_4.toml in the exe's folder
+when there is one, after its path roots are fixed, so that file cannot move them; np_runs/rp/bin holds none. See "Not
+detected" below), then DOA4_NP=record,
 DOA4_NP_DIR=<run>/out,
 DOA4_NP_FIX=<--fix or none>, DOA4_NP_SEED=7, DOA4_NP_SCRIPT=<run>/start.txt ("connect 0 1", and no input),
 SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT=0x0000/0x0000 (no real controller is opened, whatever the caller set) and,
@@ -174,7 +177,9 @@ The verdict
   verdict failed: <why>         (exit 1): a step, a judge, an exit code, a copy the driver had to end, a leftover process
 then every problem ("problem: <kind>: <text>"; the verdict is decided from this one list: the first refusal, else the first
 not-judged problem, else the first failure), then the build line ("build: " and the first line of snapshot.txt in the
-folder of --exe, for real runs "build: tag rp5b"; "build: no snapshot.txt" when there is none, which is not a failure),
+folder of --exe, for real runs "build: tag rp5b"; "build: no snapshot.txt" when there is none, which is not a failure;
+"build: not read (linked)" when snapshot.txt has a second name (a hard link) or is a reparse point of any kind: the
+driver decides that from os.lstat alone and never opens such a file, whose bytes may be another file's),
 then per copy: pid, exit code, np_run.judge's result, the fixes= line of
 out/rec.d4r's meta text, the CPU mask read back from the process, the [doa4][RP] audio_mute line, with --rp the switch line
 (the DOA ONLINE block is lifted, or the copy's refusal line) and the mode line ("copy N mode: " and the game's own line,
@@ -195,16 +200,33 @@ ended (its console window closed, Task Manager, a caller's timeout that kills it
 closed console still runs part of the ending before Windows ends the driver), and nothing may be printed; a NAME_pair.txt
 that is there is whole, and a NAME_pair.txt.tmp left behind is a verdict that was being written when the driver was ended
 (it may stop short; it is not the verdict). Its job then ends the copies. So a missing NAME_pair.txt after a launch is a
-failed run, never an unknown one.
+failed run, never an unknown one. A NAME_pair.txt.tmp that is there refuses the next run of that NAME before anything is
+created or started (see below), so a run never happens and then fails to write its verdict over one.
 
-Refusals before anything (nothing is created or started): equal indexes (equal ports), an index outside 1-2, an invalid or
+Refusals before anything (nothing is created or started): a NAME that is not a plain name, equal indexes (equal ports), an
+index outside 1-2, an invalid or
 repeated name, a missing exe or save, a scenario error (with its line number), options that need --rp on (--ping, --poke,
 --poke-copy, --stats-copy, --answers) or --rp (--diag), an answers file that cannot be read, a bad CPU mask,
-an existing run folder or verdict file, a non-empty NAME_meet, and a running dead_or_alive_4.exe this driver did not start
+an existing run folder or verdict file, an existing NAME_pair.txt.tmp (a file, a folder, a link, read-only or not), a
+non-empty NAME_meet, and a running dead_or_alive_4.exe this driver did not start
 or deadlock.exe / RocketLeague.exe (named with pid and path). Such a refusal prints the verdict line and writes NO
 NAME_pair.txt, so the same command can run again once the cause is gone: then the exit code 2 and the printed
 "verdict refused: ..." line are the verdict. The game processes are listed again before every launch; a refusal after copy
 1 started ends copy 1 and writes the verdict file.
+
+Refuse first, look later: these refusals come in three stages, and a stage that refuses ends the run (exit 2) before the
+next one begins, so a refusal names the problems of one stage only.
+  1. The text of the options, with no file system call of any kind: NAME, the copies' indexes and names, the options
+     that need --rp or --rp on and their values, the CPU masks, and rule 1 below on every path option (as given and made
+     absolute). NAME is a plain name: letters, digits, _ . and -, the first a letter or a digit. It has no separator, no
+     colon and no space, so NAME_1, NAME_2, NAME_meet, NAME_pair.txt and NAME_pair.txt.tmp are names directly under
+     --runs; no path is built from a NAME that fails this.
+  2. The guard of the user's save (below): the roots, every path option, every path the driver builds itself, the
+     caller's variables. The only file system calls it makes are lstat, readlink and realpath, each on a path whose text
+     it has compared with the saves first.
+  3. What the disk shows through the options, each path of it having passed 1 and 2: the scenario and the answers file
+     are read, the exe must be a file and each save source a folder (walked, rule 4), and the run's own names under
+     --runs must be free. Then the running processes are listed.
 
 The user's save (R12, rule E) is refused the same way. The property: no path the driver is given may name the user's save
 folder or anything inside it, under any spelling, and the driver finds that out without opening, listing or stat-ing
@@ -252,9 +274,12 @@ The guard is an allow-list of the one spelling it can compare as text:
   5. Every path the driver builds itself and then opens, lists, creates or hands to a copy goes through rules 1 and 2 like
      a path option, before it is looked at: the game data folder <DOA4_ROOT>/xex/DOA4 (--game_data_root), snapshot.txt
      beside --exe, and this run's NAME_1, NAME_2, NAME_meet, NAME_pair.txt and NAME_pair.txt.tmp under --runs. By text
-     none can be in a save once the roots and the options passed; one that leads into a save through a link (a NAME_meet
-     left as a junction, say) refuses the run without being opened, listed or stat-ed through the link. Everything else
-     the driver touches lies in a run folder it made itself in this run.
+     none can be in a save once the roots, the options and NAME have passed their own rules. NAME's rule is part of that:
+     a NAME with a path in it (an absolute path, which drops --runs from the join; one with .., a slash or a drive letter)
+     would name paths outside --runs, so such a NAME is refused in stage 1, before any path is built from it and before
+     anything is looked at, and nothing is built from an option the guard has refused either. A path that leads into a
+     save through a link (a NAME_meet left as a junction, say) refuses the run without being opened, listed or stat-ed
+     through the link. Everything else the driver touches lies in a run folder it made itself in this run.
   6. The caller's variables that the copies get (all but DOA4_, REX_ and SPDLOG_ ones) are read as text: a value, or a
      piece of a ;-separated list, that is an absolute path with a drive letter (outer quotes and a leading \\?\ dropped)
      and is, or lies inside, either form of either root's userdata refuses the run, naming the variable. Nothing is
@@ -268,10 +293,17 @@ the copy, between an entry's check and its copy; a userdata folder that is itsel
 protected); a copy of the driver run outside the doa4 folder with DOA4_ROOT unset, which protects neither real root
 (both default to the driver's own location); a caller's variable that reaches the save through a link, a relative value or
 a UNC spelling (rule 6 compares text only); a link put in place of one of the driver's own paths after its check (rule 5)
-and before its use; and a snapshot.txt that is a second name (a hard link) of another file. Where the driver is started
+and before its use; and a snapshot.txt given a second name, or replaced by a link, between the driver's lstat of it and
+its open (one that is linked when it is looked at is not opened: "build: not read (linked)"). Where the driver is started
 from is the caller's choice: a driver whose worktree folder (two levels above its own file) is, or lies inside,
 DOA4_ROOT's userdata is refused by the roots' check, but Python has read the driver's file by then, and a driver file put
 anywhere else inside a save is not noticed.
+Two things read files before, or apart from, every check of the driver's:
+  - The py launcher and the interpreter read their own settings (py.ini, in %LOCALAPPDATA% for one, and the PY_PYTHON*
+    variables) and the driver's own file before any check runs. -I keeps the PYTHON* variables and the user's site
+    folder out of the interpreter; it does not reach the launcher.
+  - The game reads <exe folder>/dead_or_alive_4.toml when that file exists (none does in np_runs/rp/bin). The driver
+    neither looks for it nor checks it; the game applies it after its path roots are fixed, so it cannot move them.
 
 Process safety: the driver joins a job object of its own (kill on close) before it starts anything, so every process it
 creates is a member from its creation and a driver that is killed takes its copies with it. At the end it first ends every

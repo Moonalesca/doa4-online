@@ -13,6 +13,10 @@ empty, DOA4_RP_DIR of both copies); the verdict <DIR>/NAME_pair.txt, whose first
 NAME_pair.txt.tmp and renamed when whole; it names the build, snapshot.txt beside the exe, and each copy's mode line). Exit 0 only for the
 verdict "ok"; 1 for a run that is not ok ("failed: ..." or "not judged: ..."); 2 for a refusal ("refused: ..."). A refusal
 found before anything is created prints the verdict and writes nothing, so the same command can run once the cause is gone.
+Such refusals come in three stages, each ending the run before the next (refuse first, look later): the text of the options
+(NAME is a plain name: letters, digits, _ . -; no file system call is made); then the guard of the user's save; only then
+what the disk shows through the options (the scenario, the exe, the save sources, an existing NAME_1, NAME_2, NAME_pair.txt
+or NAME_pair.txt.tmp, a NAME_meet that is not empty).
 
 The scenario grammar, what a wait reads (R15), the frame source of `frames`, the request hand-over and the verdict file are
 described in tools/np_scripts/rp/README.txt.
@@ -399,7 +403,11 @@ def path_refusals(a):
     Fix round 4: the protected roots are checked first (roots_problem, N): when one is refused the result is {ROOTS: why}
     alone and nothing else is compared or looked at. A save source must not be, hold, or lie in this run's own folders under
     --runs (own_run_problem, P). Every path the driver builds itself goes through the options' check under its own key
-    (derived_paths, O), and the caller's variables that the copies get must not name a save (env_problem, key ENV, O)."""
+    (derived_paths, O), and the caller's variables that the copies get must not name a save (env_problem, key ENV, O).
+    Fix round 5 (T): this is stage 2 of the refusals. main calls it only after every text rule passed (text_problems), and
+    ends the run when it returns anything, before a check that looks at the disk runs; nothing is built from an option it
+    has refused, nor from a NAME that failed its rule (run_name raises). Its own file system calls are os.lstat and
+    os.readlink (_one_link) and os.path.realpath (root_forms), each on a path whose text was compared first."""
     given = getattr(a, "given", {})
     roots = save_roots()
     why = roots_problem(roots)
@@ -425,13 +433,12 @@ def path_refusals(a):
             value = src if opt == DEFAULT_SOURCE else getattr(a, opt, None)
             if value is None or opt in out:
                 continue
-            why = own_run_problem(value, runs, getattr(a, "name", ""))
+            why = own_run_problem(value, runs, getattr(a, "name", None))
             if why:
                 out[opt] = why
-    # O: the paths the driver builds itself, and the caller's variables it hands on
-    for key, opt, what, path in derived_paths(a):
-        if opt in out:  # (built from a refused option: nothing under it is looked at)
-            continue
+    # O: the paths the driver builds itself (none from an option refused above: derived_paths), and the caller's variables
+    # it hands on
+    for key, _, what, path in derived_paths(a, out):
         why = spelling_problem(path) or user_save_problem(path, roots)
         if why:
             out[key] = f"{what}, {path}: {why}"
@@ -476,14 +483,33 @@ RUN_FOLDERS = ("_1", "_2", "_meet")
 RUN_FILES = ("_pair.txt", "_pair.txt.tmp")
 
 
+def run_name(name, suffix):
+    """NAME + suffix, one of the names this run makes under --runs: the one place the run's NAME becomes part of a path (T
+    of fix round 5). No path is built from a value that failed its own rule: a NAME that is not a plain name (RUN_NAME_RE;
+    one with a separator would leave --runs, an absolute one would drop --runs from the join, and no later check would know
+    the path) is a ValueError here, whoever asks, and so is a suffix that is not one of the run's own. main refuses such a
+    NAME before anything is built or looked at (text_problems); this is the second line behind that, not the refusal."""
+    if not (isinstance(name, str) and RUN_NAME_RE.fullmatch(name)):
+        raise ValueError(f"NAME {name!r} is not a plain name: no path is built from it")
+    if suffix not in RUN_FOLDERS + RUN_FILES:
+        raise ValueError(f"{suffix!r} is not a suffix of this run's own names: no path is built from it (NAME {name!r})")
+    return name + suffix
+
+
+def run_path(runs, name, suffix):
+    """<runs>/<NAME><suffix> (run_name: ValueError for a NAME that failed its rule)."""
+    return os.path.join(runs, run_name(name, suffix))
+
+
 def own_run_problem(src, runs, name):
     """Why the save source `src` cannot be used with this run's --runs folder, else None (P of fix round 4, M-a). By text
     like H, every step of the source's resolution against every step of --runs': refused when the source is the runs folder
     or holds it (the copy of the save would be made inside its own source, and never end), and when it is, or lies inside,
     one of this run's own folders NAME_1, NAME_2 and NAME_meet. A folder elsewhere under --runs (an earlier run's ud) stays
-    a legal source. Both paths passed the save checks before this is called."""
+    a legal source. Both paths passed the save checks before this is called, and NAME its own rule (run_name: a NAME that
+    failed it is a ValueError before anything is looked at, never a check left out)."""
+    names = [run_name(name, suffix) for suffix in RUN_FOLDERS]
     run_steps = resolution_steps(runs)
-    names = [name + suffix for suffix in RUN_FOLDERS] if RUN_NAME_RE.fullmatch(name or "") else []
     for step, p in enumerate(resolution_steps(src)):
         k = _key(p)
         it = "it" if step == 0 else f"through a link it is {p}, which"
@@ -498,24 +524,28 @@ def own_run_problem(src, runs, name):
     return None
 
 
-def derived_paths(a):
+def derived_paths(a, refused=()):
     """[(key, the option it is built from or None, what it is, path)]: every path the driver builds itself and then opens,
     lists, creates or hands to a copy (O of fix round 4, the census of inputs). By text none can be a save or lie in one when
-    the roots and the options passed; each could still lead into one through a link, so path_refusals puts each through the
-    options' check (user_save_problem follows its links one at a time) before anything is looked at:
+    the roots, the options and NAME passed their own rules; each could still lead into one through a link, so path_refusals
+    puts each through the options' check (user_save_problem follows its links one at a time) before anything is looked at:
       the game data folder <DOA4_ROOT>/xex/DOA4, which every copy gets as --game_data_root;
       snapshot.txt beside --exe, whose first line is the verdict's build line;
       this run's NAME_1, NAME_2, NAME_meet, NAME_pair.txt and NAME_pair.txt.tmp under --runs.
     Everything else the driver touches lies inside a run folder it made itself in this run (os.makedirs fails on one that
-    exists), or is a path option, the default save source or a root, which have their own checks."""
+    exists), or is a path option, the default save source or a root, which have their own checks.
+    T (fix round 5): no path is built from a value that failed its own rule. `refused`: the options the guard has refused
+    so far; nothing is built from one of them. And the run's names are built by run_path only: a NAME that failed its rule
+    is a ValueError here. (The driver of fix round 4 left such a NAME's paths out of this list, so they were never refused,
+    and the checks at the end looked at them all the same.)"""
     out = [("game_data", None, "the game data folder <DOA4_ROOT>/xex/DOA4 (every copy's --game_data_root)", np_run.GAME_DIR)]
     exe = getattr(a, "exe", None)
-    if exe is not None:
+    if exe is not None and "exe" not in refused:
         out.append(("snapshot", "exe", "snapshot.txt beside --exe (the verdict's build line)", snapshot_path(exe)))
     runs, name = getattr(a, "runs", None), getattr(a, "name", None)
-    if runs is not None and RUN_NAME_RE.fullmatch(name or ""):
+    if runs is not None and "runs" not in refused:
         for suffix in RUN_FOLDERS + RUN_FILES:
-            out.append((f"runs{suffix}", "runs", f"this run's {name}{suffix} under --runs", os.path.join(runs, name + suffix)))
+            out.append((f"runs{suffix}", "runs", f"this run's {run_name(name, suffix)} under --runs", run_path(runs, name, suffix)))
     return out
 
 
@@ -653,11 +683,28 @@ def answers_byte_problem(data):
     return None
 
 
-def option_problems(a, scenario_errors):
-    """Every reason to refuse the run that needs no process listing; [] when there is none."""
+# --- the refusals before anything is created or started, in three stages (T of fix round 5: refuse first, look later) ---
+# main runs them in this order, and a stage that refuses ends the run (exit 2) before the next one begins:
+#   1. text_problems: every rule that reads nothing but the text of an option's value. No file system call is made.
+#   2. guard_problems: the guard (path_refusals) on the roots, every path option, every path the driver builds itself and
+#      the caller's variables. Its only file system calls are lstat, readlink and realpath, each on a path whose text it
+#      has compared with the saves first.
+#   3. read_inputs and disk_problems: only now is anything asked of the disk through an option (the scenario and the
+#      answers file read, the exe, the save sources, this run's names under --runs), every path of it having passed 1 and 2.
+# So no path is built from a value that failed its own rule, and no call that opens, stats or lists is made on a path the
+# guard has not passed.
+
+def text_problems(a):
+    """Stage 1: every reason to refuse the run that is in the text of the options alone; [] when there is none. Reads
+    a.given (every path option as the caller gave it) and the other options; makes no file system call, and builds nothing
+    from a value but the absolute form of a path option whose given text passed rule 1 (os.path.abspath: the working folder
+    joined on and '..' removed, as text).
+    The rules: NAME is a plain name (RUN_NAME_RE: every name the run makes under --runs is built from it, run_name); the
+    copies' indexes and names; rule 1 of the guard (spelling_problem) on every path option, as given and made absolute; the
+    options that need --rp or --rp on, and their values; the CPU masks."""
     p = []
     copies = (1,) if a.solo else (1, 2)
-    if not RUN_NAME_RE.fullmatch(a.name):
+    if not (isinstance(a.name, str) and RUN_NAME_RE.fullmatch(a.name)):
         p.append(f"NAME {a.name!r} is not a plain name (letters, digits, _ . -)")
     index = {1: a.index_1, 2: a.index_2}
     for n in copies:
@@ -672,20 +719,21 @@ def option_problems(a, scenario_errors):
             p.append(f"--name-{n} {names[n]!r} is not A-Z, 0-9, 1 to 15 characters")
     if not a.solo and a.name_1 == a.name_2:
         p.append(f"--name-1 and --name-2 are equal names ({a.name_1})")
-    # R12, rule E: every path option, as given (before main made it absolute) and resolved; a refused path is not looked at
+    # R12, rule E: rule 1 on every path option, as the caller gave it and made absolute (text only; the guard reads the
+    # same text again before it resolves anything: path_refusals, user_save_problem)
     given = getattr(a, "given", {})
-    refused = path_refusals(a)
-    if ROOTS in refused:  # (N) while a protected root is refused, no path is compared with it or looked at
-        return p + [refused[ROOTS]]
-    for opt, why in refused.items():
-        if opt == DEFAULT_SOURCE:
-            p.append(f"the default save source {default_source(a)} (no --userdata given): {why}")
-        elif opt in PATH_OPTIONS:
-            p.append(f"--{opt.replace('_', '-')} {given.get(opt) or getattr(a, opt)}: {why}")
-        else:  # (O) a path the driver builds itself, or a variable of the caller: the text names it
-            p.append(why)
-    if "exe" not in refused and not os.path.isfile(a.exe):
-        p.append(f"--exe {a.exe} is not a file")
+    for opt in PATH_OPTIONS:
+        value = given.get(opt, getattr(a, opt, None))
+        if not isinstance(value, str):
+            continue
+        why = spelling_problem(value)
+        if not why:
+            made = os.path.abspath(value)
+            why = spelling_problem(made)
+            if why:
+                why = f"made absolute it is {made}, which {why}"
+        if why:
+            p.append(f"--{opt.replace('_', '-')} {value}: {why}")
     if getattr(a, "diag", False) and not a.rp:
         p.append("--diag works only with --rp log or --rp on")
     if a.rp != "on":
@@ -722,19 +770,71 @@ def option_problems(a, scenario_errors):
             mask = 0
         if not 0 < mask < 1 << 64:
             p.append(f"--mask-{n} {value!r} is not a CPU mask (e.g. 0x3)")
-    # each copy's save source, given or default (J): one refused by the path checks is never looked at; one that passed them
-    # must be a folder, and is walked (I) only when every path option passed (nothing is listed before a refusal of rule E)
+    return p
+
+
+def guard_problems(a):
+    """Stage 2: the guard's refusals (path_refusals) as the lines of a refusal; [] when the roots, every path option, every
+    path the driver builds itself and the caller's variables passed. For options that passed text_problems, every path made
+    absolute. A refused root is the one line (N: nothing is compared with it or looked at)."""
+    given = getattr(a, "given", {})
+    p = []
+    for key, why in path_refusals(a).items():
+        if key == DEFAULT_SOURCE:
+            p.append(f"the default save source {default_source(a)} (no --userdata given): {why}")
+        elif key in PATH_OPTIONS:
+            p.append(f"--{key.replace('_', '-')} {given.get(key) or getattr(a, key)}: {why}")
+        else:  # a root (N), a path the driver builds itself or a variable of the caller (O): the text names it
+            p.append(why)
+    return p
+
+
+def read_inputs(a):
+    """(steps, errors) of the scenario file, and the answers file's bytes and counts into a.answers_data and
+    a.answer_counts. Part of stage 3: both files are opened only here, after every text rule and the guard passed (rule E)."""
+    steps, errors = [], []
+    try:
+        with open(a.scenario, encoding="utf-8") as f:
+            scenario_text = f.read()
+        steps, errors = parse_scenario(scenario_text, a.solo)
+    except OSError as e:
+        errors = [f"the scenario {a.scenario} cannot be read: {e}"]
+    if a.answers is not None:
+        try:
+            with open(a.answers, "rb") as f:
+                a.answers_data = f.read()
+        except OSError as e:
+            errors.append(f"--answers {a.answers} cannot be read: {e}")
+        else:
+            why = answers_byte_problem(a.answers_data)
+            if why:
+                errors.append(f"--answers {a.answers}: {why}")
+            else:
+                a.answer_counts = answer_counts(a.answers_data)
+    return steps, errors
+
+
+def disk_problems(a, scenario_errors):
+    """Stage 3: every reason to refuse the run that is found by looking at the disk (and `scenario_errors`, read_inputs');
+    [] when there is none. Called only when text_problems and guard_problems both returned nothing, so every path asked
+    about here has passed its text rule and the guard: the exe, each copy's save source (given or default, J; it must be a
+    folder, and is walked, I), and this run's own names under --runs (built by run_path, which builds none from a NAME that
+    failed its rule): a run folder or a verdict file that exists, a NAME_pair.txt.tmp that exists (U of fix round 5: the
+    verdict is written through that name, so a file, a folder or a link left there would let the run happen and then fail
+    to write its verdict; os.path.lexists, so a link whose target is gone counts), a meeting folder that is not empty."""
+    p = []
+    copies = (1,) if a.solo else (1, 2)
+    if not os.path.isfile(a.exe):
+        p.append(f"--exe {a.exe} is not a file")
     walked = set()
     for n in copies:
         src = copy_userdata(a, n)
         opt = (f"userdata_{n}" if getattr(a, f"userdata_{n}") is not None else "userdata" if a.userdata is not None
                else DEFAULT_SOURCE)
-        if opt in refused:
-            continue
         if not os.path.isdir(src):
             p.append(f"copy {n}'s save {src} is not a folder")
             continue
-        if refused or _key(src) in walked:
+        if _key(src) in walked:
             continue
         walked.add(_key(src))
         why = source_problem(src)
@@ -742,18 +842,19 @@ def option_problems(a, scenario_errors):
             label = "the default save source" if opt == DEFAULT_SOURCE else f"--{opt.replace('_', '-')}"
             p.append(f"{label} {src}: {why}")
     p += scenario_errors
-    if "runs" in refused:  # nothing inside a refused --runs is looked at
-        return p
-    # (O) nor is one of this run's own names under --runs that the guard refused (a link into a save: derived_paths)
     for n in copies:
-        run = os.path.join(a.runs, f"{a.name}_{n}")
-        if f"runs_{n}" not in refused and os.path.exists(run):
+        run = run_path(a.runs, a.name, f"_{n}")
+        if os.path.exists(run):
             p.append(f"the run folder {run} exists")
-    verdict = os.path.join(a.runs, f"{a.name}_pair.txt")
-    if "runs_pair.txt" not in refused and os.path.exists(verdict):
+    verdict = run_path(a.runs, a.name, "_pair.txt")
+    if os.path.exists(verdict):
         p.append(f"the verdict file {verdict} exists")
-    meet = os.path.join(a.runs, f"{a.name}_meet")
-    if "runs_meet" not in refused and os.path.exists(meet) and (not os.path.isdir(meet) or os.listdir(meet)):
+    tmp = run_path(a.runs, a.name, "_pair.txt.tmp")
+    if os.path.lexists(tmp):
+        p.append(f"the verdict file's temporary name {tmp} exists (the verdict is written through it; one left by a driver "
+                 "that was ended is not a verdict)")
+    meet = run_path(a.runs, a.name, "_meet")
+    if os.path.exists(meet) and (not os.path.isdir(meet) or os.listdir(meet)):
         p.append(f"the meeting folder {meet} is not empty")
     return p
 
@@ -1044,7 +1145,9 @@ def hand_over(out_dir, name, text, timeout, tick):
 def write_verdict(path, text):
     """Writes the verdict file whole or not at all (S of fix round 4): the text goes into the sibling <path>.tmp, which is
     renamed onto `path` only once it is complete and closed. A driver that is ended in the middle leaves <path>.tmp (cut
-    short, or whole) and no `path`; a <path>.tmp left by an earlier driver is written over."""
+    short, or whole) and no `path`. A <path>.tmp that is there before a run refuses that run before launch (U of fix
+    round 5, disk_problems), so this never meets one in a run of the driver; called on its own it writes over a plain file
+    of that name."""
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(text)
@@ -1058,9 +1161,17 @@ def snapshot_path(exe):
 def build_line(exe):
     """The verdict file's build line (S of fix round 4): 'build: ' and the first line of snapshot.txt beside the exe (real
     runs: np_runs/rp/bin/snapshot.txt, 'tag rp5b'), at most 200 bytes of it, made printable; 'build: no snapshot.txt' when
-    there is none. Never a failure: a file that cannot be read is said so in the line."""
+    there is none. Never a failure: a file that cannot be read is said so in the line.
+    V (fix round 5): the file is an input, so what it is decides before it is opened, from os.lstat alone (no link is
+    followed, nothing is read): a file with more than one name (a hard link: its bytes may be any file's, one of the
+    user's save among them) or a reparse point of any kind (a symbolic link, a junction, a mount point, ...) gives
+    'build: not read (linked)' and is never opened."""
+    path = snapshot_path(exe)
     try:
-        with open(snapshot_path(exe), "rb") as f:
+        st = os.lstat(path)
+        if st.st_nlink > 1 or getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT or stat.S_ISLNK(st.st_mode):
+            return "build: not read (linked)"
+        with open(path, "rb") as f:
             first = f.read(200).split(b"\n", 1)[0]
     except FileNotFoundError:
         return "build: no snapshot.txt"
@@ -1102,7 +1213,7 @@ class Copy:
         self.n = n
         self.index = int(getattr(a, f"index_{n}"))
         self.name = getattr(a, f"name_{n}")
-        self.run = os.path.join(runs, f"{a.name}_{n}")
+        self.run = run_path(runs, a.name, f"_{n}")
         self.out = os.path.join(self.run, "out")
         self.ud = os.path.join(self.run, "ud")
         self.script = os.path.join(self.run, "start.txt")
@@ -1129,8 +1240,8 @@ class Run:
         self.a = a
         self.steps = steps
         self.copies = [Copy(n, a, a.runs) for n in ((1,) if a.solo else (1, 2))]
-        self.meet = os.path.join(a.runs, f"{a.name}_meet")
-        self.verdict_path = os.path.join(a.runs, f"{a.name}_pair.txt")
+        self.meet = run_path(a.runs, a.name, "_meet")
+        self.verdict_path = run_path(a.runs, a.name, "_pair.txt")
         self.problems = []  # (kind, text): the one list the verdict is decided from
         self.step_lines = []
         self.error_text = None
@@ -1653,6 +1764,13 @@ class Run:
         return code
 
 
+def refuse(problems):
+    """Prints the verdict of a refusal found before anything was created or started; returns the exit code 2."""
+    print("verdict refused: " + "; ".join(problems), flush=True)
+    print("nothing was created or started", flush=True)
+    return 2
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="retail DOA ONLINE proof: one or two record sessions stepped by a scenario")
     ap.add_argument("name")
@@ -1687,42 +1805,33 @@ def main(argv=None):
     a = ap.parse_args(argv)
     # Every path option as the caller gave it: rule E reads this text before anything else (spelling_problem).
     a.given = {opt: getattr(a, opt) for opt in PATH_OPTIONS}
-    # Every path is the caller's: made absolute here, since each copy runs in its exe's folder (R12 resolves its own).
+    a.answers_data, a.answer_counts = None, None
+    install_break_handler()
+    # T (fix round 5): refuse first, look later. Three stages (see text_problems); one that refuses ends the run here,
+    # before the next begins.
+    # 1. The text rules, on every option. Nothing has been built from a value yet, and nothing is looked at.
+    problems = text_problems(a)
+    if problems:
+        return refuse(problems)
+    # Every path is the caller's: made absolute here (as text), since each copy runs in its exe's folder (R12 resolves its
+    # own).
     for opt in PATH_OPTIONS:
         if getattr(a, opt) is not None:
             setattr(a, opt, os.path.abspath(getattr(a, opt)))
-    install_break_handler()
-    # The scenario and the answers file are opened only after every path option passed the guard (rule E).
-    steps, errors = [], []
-    a.answers_data, a.answer_counts = None, None
-    if not path_refusals(a):
-        try:
-            with open(a.scenario, encoding="utf-8") as f:
-                scenario_text = f.read()
-            steps, errors = parse_scenario(scenario_text, a.solo)
-        except OSError as e:
-            errors = [f"the scenario {a.scenario} cannot be read: {e}"]
-        if a.answers is not None:
-            try:
-                with open(a.answers, "rb") as f:
-                    a.answers_data = f.read()
-            except OSError as e:
-                errors.append(f"--answers {a.answers} cannot be read: {e}")
-            else:
-                why = answers_byte_problem(a.answers_data)
-                if why:
-                    errors.append(f"--answers {a.answers}: {why}")
-                else:
-                    a.answer_counts = answer_counts(a.answers_data)
-    problems = option_problems(a, errors)
+    # 2. The guard: the roots, every path option, every path the driver builds itself, the caller's variables.
+    problems = guard_problems(a)
+    if problems:
+        return refuse(problems)
+    # 3. Only now is the disk asked anything through an option: the scenario and the answers file are opened, the exe, the
+    # save sources and this run's names under --runs are looked at; then the running processes are listed.
+    steps, errors = read_inputs(a)
+    problems = disk_problems(a, errors)
     if not problems:
         found = foreign_processes(list_processes(), set())
         if found:
             problems.append(foreign_text(found))
     if problems:
-        print("verdict refused: " + "; ".join(problems), flush=True)
-        print("nothing was created or started", flush=True)
-        return 2
+        return refuse(problems)
     return Run(a, steps).execute()
 
 

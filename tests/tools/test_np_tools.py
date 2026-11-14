@@ -5025,6 +5025,7 @@ class RpSpy:
         self.real = [os.path.normcase(os.path.realpath(s)) for s in saves]
         self.texts = [os.path.normcase(s).replace("/", os.sep) for s in list(saves) + list(spellings) if s]
         self.touched, self.opened, self.started, self.hits = [], [], [], []
+        self.calls = []  # (the call's name, its path) of every recorded call, open() among them, in order (fix round 5)
 
     def in_save(self, path, name="stat"):
         q = os.path.normcase(str(path)).replace("/", os.sep)
@@ -5043,6 +5044,7 @@ class RpSpy:
 
     def _note(self, name, path, into):
         into.append(str(path))
+        self.calls.append((name, str(path)))
         if self.in_save(path, name):
             self.hits.append(f"{name} {path}")
 
@@ -5073,7 +5075,7 @@ class RpSpy:
         """fn() with the recorders in place; `roots`: what the driver's save_roots() gives meanwhile (None: its own). Returns
         fn's result, or 'raised <the exception>' (argparse exits; a mutant may raise anything)."""
         mod, spy = self.mod, self
-        del self.touched[:], self.opened[:], self.started[:], self.hits[:]
+        del self.touched[:], self.opened[:], self.started[:], self.hits[:], self.calls[:]
 
         class NoRun:
             def __init__(self, a, steps):
@@ -5104,8 +5106,9 @@ class RpSpy:
             if "open" in vars(mod):
                 del mod.open
 
-    def main(self, root, scen, args, roots=None, userdata=True, default_root=None, game_dir=None, runs=None, exe=None):
-        """(exit code or 'raised ...', output) of the driver's main() for the run `gr` (--solo) under the recorders.
+    def main(self, root, scen, args, roots=None, userdata=True, default_root=None, game_dir=None, runs=None, exe=None, name="gr"):
+        """(exit code or 'raised ...', output) of the driver's main() for the run `gr` (--solo; `name`: another NAME, given
+        to the driver as it is) under the recorders.
         default_root / game_dir: np_run.DOA4_ROOT / np_run.GAME_DIR while main runs (the default save source is
         <DOA4_ROOT>/np_phase0/ud_pristine; GAME_DIR is every copy's --game_data_root, by default a folder that does not exist
         under the test's folder); runs: the --runs value (default
@@ -5121,7 +5124,7 @@ class RpSpy:
 
         def run_main():
             with contextlib.redirect_stdout(buf):
-                return mod.main(["gr", "--exe", exe or RP_FAKE, "--runs", runs or os.path.join(root, "gruns"), "--scenario", scen,
+                return mod.main([name, "--exe", exe or RP_FAKE, "--runs", runs or os.path.join(root, "gruns"), "--scenario", scen,
                                  *(("--userdata", os.path.join(root, "pristine")) if userdata else ()),
                                  "--cache", os.path.join(root, "gcache"), "--solo", *args])
         try:
@@ -5920,6 +5923,310 @@ def test_rp_pair_verdict_file(root):
           and odd["empty"] == odd["blank"] == "build: snapshot.txt's first line is empty" and odd["long"] == "build: " + "x" * 200
           and odd["ctl"] == "build: tag? a?b" and odd["folder"].startswith("build: snapshot.txt not read ("),
           f"rp_pair build_line: one printable line of at most 200 characters whatever the file holds, never an error: {odd}")
+
+
+def rp_tree(top):
+    """Every file and folder under `top` as sorted relative paths (a link is named, never entered); [] if there is none."""
+    out = []
+    for d, dirs, fs in os.walk(top):
+        out += [os.path.relpath(os.path.join(d, x), top) for x in dirs + fs]
+        dirs[:] = [x for x in dirs if not (os.path.islink(os.path.join(d, x)) or os.path.isjunction(os.path.join(d, x)))]
+    return sorted(out)
+
+
+def rp_named(root, name, *args, runs=None):
+    """rp_pair.py end to end on the stand-in (--solo) with the run's NAME handed to the driver as it is: (exit code or None,
+    output, runs folder). rp_run names its scenario file after NAME; here that file has a name of its own, so NAME may be any
+    text (a path, an empty string)."""
+    cmd, env, runs = rp_cmd(root, "named", "both quit\n", "--solo", *args, runs=runs)
+    cmd[cmd.index("named")] = name
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=180, creationflags=RP_NO_WINDOW)
+        return p.returncode, p.stdout + p.stderr, runs
+    except subprocess.TimeoutExpired as e:
+        return None, f"the driver did not return within 180 s: {e}", runs
+
+
+def test_rp_pair_refuse_first(root):
+    # T (fix round 5; C1 of the review of fix round 4): refuse first, look later. A value that fails its own text rule ends
+    # the run (exit 2) before the driver makes ANY file system call: no path is built from it, and nothing is opened,
+    # stat-ed or listed on the way out, whichever input it is. The driver of fix round 4 refused a NAME with a path in it and
+    # then still asked the disk about <runs>/NAME_1, NAME_pair.txt and NAME_meet (an absolute NAME drops --runs from the
+    # join, one with .. climbs out of it), and its refusal said whether a folder in the save was empty. Here: the NAMEs of
+    # that class, in this process under the recorder (RpSpy) and end to end, on a save and a runs folder under this test's
+    # folder that hold what such a look would find; then other inputs with a text rule, and the step after it: a run the
+    # guard refuses ends before the checks that look at the disk (the scenario, the exe, the save source, the run's names).
+    mod = rp_mod()
+    droot, user, planted, files, jroot, short, classes = rp_save_fixture(root)
+    rp_drop_junctions([jroot])
+    scen = os.path.join(root, "outside_scen.txt")
+    with open(scen, "w") as f:
+        f.write("1 quit\n")
+    answers = os.path.join(root, "outside_answers.txt")
+    with open(answers, "w") as f:
+        f.write("result\n")
+    runs = os.path.join(root, "truns")
+    # what a look through each refused NAME would find, and say ("... exists", "... is not empty"): in the save a_1,
+    # a_pair.txt and a non-empty a_meet; under --runs a non-empty NAME_meet for each NAME that stays there
+    found = [os.path.join(user, "a_meet"), os.path.join(runs, "sub", "x_meet"), os.path.join(runs, "x_meet"),
+             os.path.join(runs, "_meet"), os.path.join(runs, "x _meet")]
+    for folder in found + [os.path.join(user, "a_1")]:
+        os.makedirs(folder)
+    for path in [os.path.join(folder, "left.txt") for folder in found] + [os.path.join(user, "a_pair.txt")]:
+        with open(path, "w") as f:
+            f.write("left over")
+    names = [("an absolute path into the save", os.path.join(user, "a")),
+             ("a path that reaches the save with ..", os.path.join("..", os.path.basename(droot), "userdata", "a")),
+             ("a forward slash, staying under --runs", "sub/x"),
+             ("a backslash, staying under --runs", "sub" + os.sep + "x"),
+             ("a drive-relative name", "C:x"),
+             ("an empty name", ""),
+             ("a name ending in a space", "x ")]
+    check(not os.path.exists(jroot) and all(os.listdir(os.path.join(runs, bad + "_meet")) == ["left.txt"] for _, bad in names[:4])
+          and os.path.samefile(os.path.join(runs, names[1][1] + "_meet"), os.path.join(user, "a_meet")) and "~" in short,
+          f"rp_pair T: every refused NAME leads to a folder that is there and not empty, two of them in the save (fixture "
+          f"precondition: a driver that looked would find and say it): {short!r}")
+    before = (rp_tree(user), rp_tree(runs))
+    if mod is None:
+        check(False, "rp_pair T: the driver loads")
+        return
+    spy = RpSpy(mod, [user], [short])
+    suffixes = ("_1", "_2", "_meet", "_pair.txt", "_pair.txt.tmp")
+
+    def built(text):  # the recorded calls on a path built from NAME: its text in the path, or its last part before a suffix
+        ends = {re.split(r"[\\/:]", text)[-1].lower() + s for s in suffixes}
+        return [f"{n} {p}" for n, p in spy.calls if (text and text.lower() in p.lower()) or os.path.basename(p).lower() in ends]
+
+    def run_main(args, name="gr"):
+        return spy.main(root, scen, args, roots=[droot], runs=runs, name=name)
+    # controls: a plain NAME runs, and the recorder sees the calls on the paths built from it (zero below means something);
+    # a NAME ending in a dot is a plain name by the rule (every path built from it ends in a suffix, so none ends in a dot)
+    code, out = run_main([])
+    check(code == 0 and spy.started == ["gr"] and built("gr") != [] and spy.hits == []
+          and os.path.normcase(scen) in [os.path.normcase(p) for n, p in spy.calls if n == "open"],
+          f"rp_pair T: control: a plain NAME runs, and its own paths and the scenario are seen by the recorder: {code} "
+          f"{spy.started} {built('gr')[:3]} {len(spy.calls)} calls\n{out}")
+    code, out = run_main([], name="x.")
+    check(code == 0 and spy.started == ["x."] and built("x.") != [],
+          f"rp_pair T: control: a NAME ending in a dot is a plain name and runs: {code} {spy.started}\n{out}")
+    for tag, bad in names:
+        code, out = run_main([], name=bad)
+        mine, inside, every = built(bad), list(spy.hits), list(spy.calls)
+        check(code == 2 and f"NAME {bad!r} is not a plain name" in out and spy.started == [] and mine == [] and inside == [],
+              f"rp_pair T NAME, {tag}: refused (exit 2) naming NAME, nothing started, NO call on a path built from that NAME and "
+              f"none inside the save: {code} started {spy.started} built {mine[:4]} inside {inside[:4]}\n{out}")
+        check(code == 2 and every == [] and "is not empty" not in out and " exists" not in out
+              and "nothing was created or started" in out,
+              f"rp_pair T NAME, {tag}: refused before the first file system call of any kind, and the refusal says nothing "
+              f"of what a folder holds: {code} calls {every[:6]}\n{out}")
+    for tag, bad in names:
+        code, out, _ = rp_named(root, bad, runs=runs)
+        now = (rp_tree(user), rp_tree(runs))
+        check(code == 2 and "verdict refused: " in out and f"NAME {bad!r} is not a plain name" in out
+              and "nothing was created or started" in out and "is not empty" not in out and " exists" not in out and now == before,
+              f"rp_pair T NAME end to end, {tag}: exit 2 naming NAME, nothing said of what the paths hold, nothing created or "
+              f"changed in the save or under --runs: exit {code}\n{out}")
+    # the same shape for other inputs with a text rule: a path option in a spelling rule 1 refuses (each reaches the save's
+    # planted exe, scenario or runs folder, and has checks that look at the disk later: is the exe a file, the scenario
+    # read, the run's names under --runs), an option that names no path, an option that needs another, and several at once
+    spell = {cls: fn for cls, _, fn, _ in classes}
+    dot_exe = spell["dot"](files["exe"])
+    others = [("--exe through a component ending in a dot", "gr", ["--exe", dot_exe], ("--exe ", "ends in a dot or a space"), dot_exe),
+              ("--runs through the save's 8.3 name", "gr", ["--runs", spell["tilde"](os.path.join(user, "runs"))], ("--runs ", "~"),
+               spell["tilde"](os.path.join(user, "runs"))),
+              ("--scenario as a stream of the save", "gr", ["--scenario", spell["stream"](files["scenario"])], ("--scenario ", "colon"),
+               spell["stream"](files["scenario"])),
+              ("--index-1 3", "gr", ["--index-1", "3"], ("--index-1", "1 or 2"), None),
+              ("--answers without --rp on", "gr", ["--answers", answers], ("--answers", "--rp on"), None),
+              ("a NAME, an index and --exe at once", names[0][1], ["--index-1", "3", "--exe", dot_exe],
+               ("is not a plain name", "--index-1", "--exe ", "ends in a dot or a space"), dot_exe)]
+    for tag, name, args, needles, value in others:
+        code, out = run_main(args, name=name)
+        mine = [f"{n} {p}" for n, p in spy.calls if value and value.lower() in p.lower()]
+        check(code == 2 and all(n in out for n in needles) and spy.started == [] and mine == [] and spy.hits == []
+              and spy.calls == [] and "bogusplanted" not in out and "nothing was created or started" in out,
+              f"rp_pair T, {tag}: refused (exit 2) naming {needles}, nothing started, no call on a path with the value's text, "
+              f"none inside the save, and none of any kind before the refusal: {code} started {spy.started} own {mine[:3]} "
+              f"inside {spy.hits[:3]} calls {spy.calls[:6]}\n{out}")
+    # rule 1 reads a path option as given AND made absolute: a relative --scenario given from a working folder whose own
+    # spelling rule 1 refuses (the folder's 8.3 name) is refused by its text too, before any call
+    work = os.path.join(root, "relative_work_folder")
+    os.makedirs(work)
+    work_short = rp_short(work) or work
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(work_short)
+        here = os.getcwd()
+        code, out = run_main(["--scenario", "rel_scen.txt"])
+        every = list(spy.calls)
+    finally:
+        os.chdir(old_cwd)
+    check("~" in os.path.basename(here) and code == 2 and "--scenario rel_scen.txt: made absolute it is " in out and "~" in out
+          and spy.started == [] and every == [],
+          f"rp_pair T, a relative --scenario from a working folder spelled with ~: refused (exit 2) by the text of its "
+          f"absolute form, before any file system call: cwd {here!r} {code} calls {every[:6]}\n{out}")
+    # the next step: a run the guard refuses (a path that is in the save by text; a path of the run's own that leads into it
+    # through a link) ends there. The only calls made are the guard's own, on paths it compared first (lstat, readlink,
+    # realpath): the scenario is not opened, and nothing is asked of the exe, the save source or the run's names.
+    guard_calls = {"lstat", "readlink", "realpath"}
+    link = os.path.join(runs, "gr_1")
+    try:
+        # (and no path is built from an option the guard refused: a refused --exe has no "snapshot.txt beside --exe" line of
+        # its own, a refused --runs no "... under --runs" line)
+        for tag, linked, args, needles, absent in (
+                ("--cache inside the save", False, ["--cache", os.path.join(user, "cache")], ("--cache ", "user's save"), "(none)"),
+                ("--exe inside the save", False, ["--exe", files["exe"]], ("--exe ", "user's save"), "snapshot.txt beside --exe"),
+                ("--runs inside the save", False, ["--runs", os.path.join(user, "runs")], ("--runs ", "user's save"), "under --runs"),
+                ("this run's gr_1, a link into the save", True, [], ("gr_1 under --runs", "user's save"), "(none)")):
+            made = rp_junction(os.path.join(user, "B13EBABEBABEBABE"), link) if linked else True
+            code, out = run_main(args)
+            kinds = sorted({n for n, _ in spy.calls})
+            check(made and code == 2 and all(n in out for n in needles) and absent not in out and spy.started == [] and spy.hits == []
+                  and spy.calls != [] and set(kinds) <= guard_calls and "nothing was created or started" in out,
+                  f"rp_pair T, {tag}: refused by the guard (exit 2) naming {needles} (and NOT {absent!r}), and the run ends "
+                  f"there: only the guard's own calls were made, NOT open, isfile, isdir, exists, listdir or scandir: {code} "
+                  f"started {spy.started} kinds {kinds} inside {spy.hits[:3]}\n{out}")
+    finally:
+        rp_drop_junctions([link])
+    # the second line: the one place a path is built from NAME (run_path) builds none from a NAME that failed its rule,
+    # whoever asks, nor with a suffix that is not one of the run's own; and the check of a save source against this run's
+    # folders, asked directly with such a NAME, builds none either
+    rpath = getattr(mod, "run_path", None)
+
+    def path_of(*a):
+        return spy.call(lambda: rpath(*a)) if rpath else "missing"
+
+    def is_refusal(got):
+        return isinstance(got, str) and got.startswith("raised ValueError") and "NAME" in got
+    more = ["..", ".", "-x", "_x", ".x", "x y", "x" + chr(10), "x" + chr(233), "a" + os.sep, None]
+    wrong, looked = [], []
+    for bad in [b for _, b in names] + more:
+        got = path_of(runs, bad, "_1")
+        looked += spy.calls
+        if not is_refusal(got):
+            wrong.append((bad, got))
+    check(rpath is not None and wrong == [] and looked == [],
+          f"rp_pair run_path: no path is built from a NAME that failed its rule (ValueError naming NAME, nothing looked at): {wrong}")
+    good = [(name, suffix) for name in ("gr", "x.", "9", "A_b-c.d") for suffix in suffixes]
+    wrong = [(n, s, path_of(runs, n, s)) for n, s in good if path_of(runs, n, s) != os.path.join(runs, n + s)]
+    odd = [s for s in ("", "_3", "_meet" + os.sep + "x", ".txt") if not str(path_of(runs, "gr", s)).startswith("raised ValueError")]
+    check(rpath is not None and wrong == [] and odd == [],
+          f"rp_pair run_path: a plain NAME gives <runs>/NAME<suffix> for the run's five suffixes (control), and no other "
+          f"suffix builds a path: {wrong} {odd}")
+    orp = getattr(mod, "own_run_problem", None)
+    got = spy.call(lambda: orp(os.path.join(root, "pristine"), runs, names[0][1]), roots=[droot]) if orp else "missing"
+    check(is_refusal(got) and built(names[0][1]) == [] and spy.hits == [],
+          f"rp_pair own_run_problem: asked directly with a NAME that failed its rule it builds no folder name from it "
+          f"(ValueError, NOT a silent pass): {got!r} built {built(names[0][1])[:3]}")
+    dp = getattr(mod, "derived_paths", None)
+    got = spy.call(lambda: dp(rp_ns(root, name=names[0][1], runs=runs, scenario=scen))) if dp else "missing"
+    check(is_refusal(got) and spy.calls == [],
+          f"rp_pair derived_paths: asked directly with a NAME that failed its rule it builds no path from it (ValueError, NOT "
+          f"a list that leaves the run's names out, which is how the driver of fix round 4 came to look at them unchecked): "
+          f"{got!r} calls {spy.calls[:3]}")
+    check((rp_tree(user), rp_tree(runs)) == before and rp_users_files(root, "users_own.bin") == [os.path.normcase(planted)],
+          f"rp_pair T: nothing was created or changed in the save or under --runs, and the planted file was never copied: "
+          f"{[x for x in rp_tree(runs) if x not in before[1]]} {rp_users_files(root, 'users_own.bin')}")
+    # control, end to end: a plain NAME (one ending in a dot) runs, in folders named after it
+    code, out, eruns = rp_run(root, "x.", "both quit\n", "--solo", runs=runs)
+    check(code == 0 and rp_first(rp_verdict(eruns, "x.")) == "verdict ok" and os.path.isdir(os.path.join(eruns, "x._1", "ud"))
+          and os.path.isdir(os.path.join(eruns, "x._meet")),
+          f"rp_pair T: control: a plain NAME runs end to end (x.: the folders x._1 and x._meet): exit {code}\n{out}")
+
+
+def test_rp_pair_verdict_tmp(root):
+    # U (fix round 5; M3 of the review of fix round 4): the verdict is written as NAME_pair.txt.tmp and renamed, so a
+    # NAME_pair.txt.tmp that is already there (a file, a folder, a read-only file, a link whose target is gone) is refused
+    # before launch like an existing verdict file. The driver of fix round 4 ran the copies first and then wrote over a
+    # plain file, or could not write its verdict at all (a folder, a read-only file): a run that happened with no verdict.
+    import stat as stat_mod
+    rp_setup(root)
+    runs = os.path.join(root, "rruns")
+    os.makedirs(runs)
+    gone = os.path.join(root, "gone_target")
+    os.makedirs(gone)
+    tmps = {n: os.path.join(runs, f"{n}_pair.txt.tmp") for n in ("tf", "td", "tr", "tj")}
+    with open(tmps["tf"], "w") as f:
+        f.write("left by an earlier driver")
+    os.makedirs(tmps["td"])
+    with open(tmps["tr"], "w") as f:
+        f.write("read only")
+    os.chmod(tmps["tr"], stat_mod.S_IREAD)
+    made = rp_junction(gone, tmps["tj"])
+    os.rmdir(gone)
+    try:
+        check(made and os.path.lexists(tmps["tj"]) and not os.path.exists(tmps["tj"]) and not os.access(tmps["tr"], os.W_OK),
+              "rp_pair U: a junction whose target is gone is there (lexists) and does not 'exist', and the read-only file "
+              "cannot be written (fixture precondition)")
+        before = rp_tree(runs)
+        for name, what in (("tf", "a file"), ("td", "a folder"), ("tr", "a read-only file"), ("tj", "a link whose target is gone")):
+            code, out, _ = rp_refused(root, name, "both quit\n", "--solo")
+            check(code == 2 and "verdict refused: " in out and f"{name}_pair.txt.tmp" in out and "nothing was created or started" in out
+                  and rp_tree(runs) == before and rp_text(tmps["tf"]) == "left by an earlier driver" and rp_text(tmps["tr"]) == "read only",
+                  f"rp_pair U {name}: a NAME_pair.txt.tmp that is there ({what}) refuses the run before launch, naming it; no "
+                  f"copy ran, nothing was created and what was there is unchanged: exit {code} "
+                  f"{[x for x in rp_tree(runs) if x not in before]}\n{out}")
+    finally:
+        rp_drop_junctions([tmps["tj"]])
+        os.chmod(tmps["tr"], stat_mod.S_IREAD | stat_mod.S_IWRITE)  # (so the test's folder can be removed)
+    # control: with no NAME_pair.txt.tmp the run happens, writes its verdict and leaves no temporary file
+    code, out, runs = rp_run(root, "tc", "both quit\n", "--solo")
+    check(code == 0 and rp_first(rp_verdict(runs, "tc")) == "verdict ok" and not os.path.lexists(os.path.join(runs, "tc_pair.txt.tmp")),
+          f"rp_pair U: control: without a temporary file in the way the run is ok and leaves none: exit {code}\n{out}")
+
+
+def test_rp_pair_build_linked(root):
+    # V (fix round 5): the verdict's build line is the first line of snapshot.txt beside --exe, and that file is an input.
+    # build_line decides from os.lstat alone: a file with more than one name (a hard link: its bytes may be any file's, a
+    # file of the user's save among them) or a reparse point of any kind gives "build: not read (linked)" and is NEVER
+    # opened. The review of fix round 4 made the driver print a line of another file through a hard link.
+    mod = rp_mod()
+    rp_setup(root)
+    save = os.path.join(root, "doa4root", "userdata")
+    secret = os.path.join(save, "B13EBABEBABEBABE", "users_own_v.bin")
+    os.makedirs(os.path.dirname(secret))
+    with open(secret, "wb") as f:
+        f.write(b"SAVEBYTES of the user\nsecond line\n")
+    hard, junc, plain = (os.path.join(root, d) for d in ("hbin", "jbin", "pbin"))
+    for folder in (hard, junc, plain, os.path.join(root, "harmless_v")):
+        os.makedirs(folder)
+    os.link(secret, os.path.join(hard, "snapshot.txt"))  # a second name of the save's file, outside the save
+    made = rp_junction(os.path.join(root, "harmless_v"), os.path.join(junc, "snapshot.txt"))
+    with open(os.path.join(plain, "snapshot.txt"), "wb") as f:
+        f.write(b"tag rpPLAIN\nsecond line\n")
+    bl = getattr(mod, "build_line", None)
+    try:
+        check(made and os.lstat(os.path.join(hard, "snapshot.txt")).st_nlink == 2 and os.lstat(os.path.join(plain, "snapshot.txt")).st_nlink == 1
+              and os.path.isjunction(os.path.join(junc, "snapshot.txt")),
+              "rp_pair V: os.lstat reports the hard link's two names and the plain file's one, and the junction is one "
+              "(fixture precondition)")
+        if mod is None or bl is None:
+            check(False, "rp_pair V: the driver loads and has build_line")
+            return
+        spy = RpSpy(mod, [save])
+        got = {}
+        for tag, folder in (("hard", hard), ("junction", junc), ("plain", plain)):
+            got[tag] = (spy.call(lambda: bl(os.path.join(folder, "game.exe"))), [n for n, _ in spy.calls], list(spy.opened))
+        check(got["hard"][0] == "build: not read (linked)" and got["hard"][2] == [] and "open" not in got["hard"][1],
+              f"rp_pair V: a snapshot.txt with a second name gives 'build: not read (linked)' and is NOT opened (no line of "
+              f"the other file is read): {got['hard']}")
+        check(got["junction"][0] == "build: not read (linked)" and got["junction"][2] == [],
+              f"rp_pair V: a snapshot.txt that is a reparse point gives 'build: not read (linked)' and is not opened: {got['junction']}")
+        check(got["plain"][0] == "build: tag rpPLAIN"
+              and [os.path.normcase(p) for p in got["plain"][2]] == [os.path.normcase(os.path.join(plain, "snapshot.txt"))],
+              f"rp_pair V: control: a plain snapshot.txt (one name, no reparse point) is opened and its first line quoted: "
+              f"{got['plain']}")
+        # end to end: the stand-in beside a snapshot.txt that is a second name of the save's file
+        for f in ("fake_rp_game.cmd", "fake_rp_game.py", "fake_game.py"):
+            shutil.copy(os.path.join(HERE, f), hard)
+        code, out, runs = rp_run(root, "bh", "both quit\n", "--solo", "--exe", os.path.join(hard, "fake_rp_game.cmd"))
+        v = rp_verdict(runs, "bh")
+        check(code == 0 and rp_first(v) == "verdict ok" and [l for l in v.splitlines() if l.startswith("build:")] == ["build: not read (linked)"]
+              and "SAVEBYTES" not in v + out,
+              f"rp_pair V end to end: the run is ok, its one build line is 'build: not read (linked)' and no byte of the "
+              f"other file is in the verdict: exit {code}\n{v}\n{out}")
+    finally:
+        rp_drop_junctions([os.path.join(junc, "snapshot.txt")])
 
 
 def rp_decoy(root, image):
