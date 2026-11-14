@@ -1,0 +1,11 @@
+# stay_online.scn: Task 5 of the retail DOA ONLINE proof, Step 4 evidence (stay on the first online menu), 2026-11-14.
+# Solo, --rp on. Derived from enter_online_on.scn: its path to the A on DOA ONLINE unchanged (START F+1500..1505,
+# LEFT F+1656..1659, shot F+1720, A F+1720..1723). Changed: after A, shots every 300 frames from F+1824 to F+3624
+# (in rp5f_on the menu was entered at about F+1796, so the last of them is 1800+ frames on the menu), then B
+# F+3624..3627 (the shot at F+3624 is of the screen B is pressed on) and shots 100 and 300 frames after it (F+3728,
+# F+3928), to see where B takes the game. Every press and shot lands at an exact frame counted from the frame F at
+# which the session takes the request (out/np_log.txt "np_pad.on: 3928 frames from frame F").
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 100 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 4 B; 100 -; shot; 200 -; shot
+# The quit only has to come after the last shot (frames is approximate: up to about 80 frames late).
+1 frames 4100
+1 quit
