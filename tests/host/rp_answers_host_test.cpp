@@ -62,15 +62,15 @@ static bool Refused(std::string_view bytes, int line, std::string_view why) {
 int main() {
   {  // the built-in table: nineteen names (round 2 added signin_boot and live_connection, round 3 stats_read,
      // stats_rows, storage_path and storage_enum, round 4 async_later and async_short, Task 7 round 3b
-     // session_context, session_property, session_create and session_search), unique, each found; only socket
-     // cannot be skipped
+     // session_context, session_property, session_create and session_search, its second half qos_listen, qos_lookup
+     // and xnaddr_inaddr: twenty-two), unique, each found; only socket cannot be skipped
     std::set<std::string_view> names;
     for (const auto& b : doa4::rp::kBuiltIns) names.insert(b.name);
-    CHECK(names.size() == 19 && doa4::rp::kBuiltIns.size() == 19);
+    CHECK(names.size() == 22 && doa4::rp::kBuiltIns.size() == 22);
     for (const char* n : {"signin", "signin_boot", "live_connection", "xuid", "name", "privilege", "xnaddr", "signin_ui",
                           "socket", "stats_read", "stats_rows", "storage_path", "storage_enum", "async_later",
                           "async_short", "session_context", "session_property", "session_create",
-                          "session_search"}) {
+                          "session_search", "qos_listen", "qos_lookup", "xnaddr_inaddr"}) {
       const auto* b = doa4::rp::FindBuiltIn(n);
       CHECK(b != nullptr && b->name == n);
       CHECK(b != nullptr && b->skippable == (std::string_view(n) != "socket"));
@@ -211,16 +211,18 @@ int main() {
         "\r\n"
         "   \t \r\n"
         "  xmsg 0xFB 0x58004 0x0\r\n"
-        "net\tNetDll_XNetQosListen\t0x0\r\n"
+        "net\tNetDll_XNetQosRelease\t0x0\r\n"
         "ui XamShowKeyboardUI 0x4C7   \r\n"
         "\t# a tab comment";
-    CHECK(file.size() == 183);  // the byte count answers_agree.py printed for its copy of these bytes
+    // the byte count the agreement script printed for its copy of these bytes (np_runs/rp/t7/r3b2/answers_agree_r3b2.py,
+    // Task 7 round 3b: NetDll_XNetQosListen, now covered by qos_listen, became NetDll_XNetQosRelease, one byte longer)
+    CHECK(file.size() == 184);
     const Answers a = ParseAnswers(file);
     CHECK(a.problem.empty());
     CHECK(a.Counts() == Counts(2, 3));
     CHECK(a.Skipped("signin") && a.Skipped("xuid") && !a.Skipped("name"));
     CHECK(a.xmsg.size() == 1 && a.xmsg.count({0xFB, 0x58004}) == 1 && Value(a.xmsg, std::make_pair(0xFBu, 0x58004u)) == 0);
-    CHECK(a.net.size() == 1 && a.net.count("NetDll_XNetQosListen") == 1 && Value(a.net, std::string_view("NetDll_XNetQosListen")) == 0);
+    CHECK(a.net.size() == 1 && a.net.count("NetDll_XNetQosRelease") == 1 && Value(a.net, std::string_view("NetDll_XNetQosRelease")) == 0);
     CHECK(a.ui.size() == 1 && a.ui.count("XamShowKeyboardUI") == 1 && Value(a.ui, std::string_view("XamShowKeyboardUI")) == 0x4C7);
     // the same file with LF ends reads the same
     std::string lf;
@@ -244,7 +246,8 @@ int main() {
     CHECK(Refused("xmsg 0xFB 0x1 12\n", 1, "hex"));
     CHECK(Refused("xmsg 0xFB 0x1 0X12\n", 1, "hex"));
     CHECK(Refused("xmsg 0xFB 0x1 0xG\n", 1, "hex"));
-    CHECK(Refused("net NetDll_XNetQosListen -0x1\n", 1, "hex"));
+    // (round 3b: an export no built-in covers, so the number's check is the one that refuses it)
+    CHECK(Refused("net NetDll_XNetQosRelease -0x1\n", 1, "hex"));
   }
   {  // field counts and kinds
     CHECK(Refused("skip\n", 1, "one answer name"));
@@ -271,10 +274,27 @@ int main() {
     CHECK(Refused("net NetDll_sendto 0x0\n", 1, "built-in answer socket"));
     CHECK(Refused("net NetDll_recvfrom 0x0\n", 1, "built-in answer socket"));
     CHECK(Refused("ui XamShowSigninUI 0x0\n", 1, "built-in answer signin_ui"));
+    // Task 7 round 3b, second half: the three net answers by reading cover their exports, skipped or not
+    CHECK(Refused("net NetDll_XNetQosListen 0x0\n", 1, "built-in answer qos_listen"));
+    CHECK(Refused("skip qos_listen\nnet NetDll_XNetQosListen 0x0\n", 2, "built-in answer qos_listen"));
+    CHECK(Refused("net NetDll_XNetQosLookup 0x0\n", 1, "built-in answer qos_lookup"));
+    CHECK(Refused("net NetDll_XNetXnAddrToInAddr 0x0\n", 1, "built-in answer xnaddr_inaddr"));
+    CHECK(Accepted("net NetDll_XNetInAddrToXnAddr 0x0\nnet NetDll_XNetQosRelease 0x0\n", 0, 2));  // not answered
+    for (const char* n : {"qos_listen", "qos_lookup", "xnaddr_inaddr"}) {
+      const auto* b = doa4::rp::FindBuiltIn(n);
+      CHECK(b != nullptr && b->hook == "net" && b->app == 0u && b->message == 0u && b->skippable);
+      const Answers a = ParseAnswers("skip " + std::string(n) + "\n");
+      CHECK(a.problem.empty() && a.Skipped(n) && a.Counts() == Counts(1, 0));
+    }
+    // the three skipped together (round 3c's first pair run): accepted, and no message answer changes
+    const Answers three = ParseAnswers("skip qos_listen\nskip qos_lookup\nskip xnaddr_inaddr\n");
+    CHECK(three.problem.empty() && three.Counts() == Counts(3, 0) && AnyMessageAnswer(three) &&
+          AnswersMessage(three, 0xFB, 0x000B0016));
     // every listed net and ui export that no built-in covers is accepted
     for (const auto e : doa4::rp::kNetExports) {
       const bool covered = e == "NetDll_XNetGetTitleXnAddr" || e == "NetDll_bind" || e == "NetDll_sendto" ||
-                           e == "NetDll_recvfrom";
+                           e == "NetDll_recvfrom" || e == "NetDll_XNetQosListen" || e == "NetDll_XNetQosLookup" ||
+                           e == "NetDll_XNetXnAddrToInAddr";
       const Answers a = ParseAnswers("net " + std::string(e) + " 0x1\n");
       CHECK(a.problem.empty() != covered);
     }

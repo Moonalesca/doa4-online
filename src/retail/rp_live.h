@@ -52,6 +52,18 @@
 //   stand-in async cancelled: <app>:<message> @<overlapped> +<n> frames -> 0x4c7[ (<why>)]
 //   stand-in async refused: <app>:<message> @<overlapped> <n> pending -> 0x80004005
 //   stand-in async: <app>:<message> @<overlapped> started again while pending; the earlier <app>:<message> is dropped
+//   stand-in async: <app>:<message> @<overlapped> (not answered) started while <app>:<message> was pending; the earlier
+//     is dropped                                                      round 3b (review M-b): a declined start supersedes
+//   stand-in async: <app>:<message> @<overlapped> (not answered) started while an answer runs; the earlier request is
+//     not completed
+//   stand-in async cancelled: @<overlapped> while its answer runs: the frame step completes it as cancelled; the SDK's
+//     cancel waits for that completion                               round 3b (review M-a)
+// Task 7 round 3b, second half (rp_net.h; by reading, not yet asked in any run):
+//   stand-in qos_listen: flags=0x<f> (<names>) id=<16 hex|?> size=<n> bits=<n> -> 0x0 (<what was kept>)
+//   stand-in qos_listen: put again id=<16 hex> try <n> -> <written|failed: <reason>>
+//   stand-in qos_lookup: consoles=<n> ids=[..] data=[<n|none>,..] probes=<n> ping=<ms> event=<none|set|not found>
+//     block=@<8 hex> size=0x<n> -> 0x0                                 (or "-> not answered (<why>)", "-> 0x<code> (<why>)")
+//   stand-in xnaddr_inaddr: xnaddr=copy <k> -> in_addr 10.99.0.<k> -> 0x0   (or "xnaddr=@<8 hex> -> not answered (<why>)")
 // At the call of such a message the SDK writes "<app>:<message> @<buffer> 0x<length> -> 0x3e5 standin" (pending) and the
 // XMsgStartIORequest(Ex) line ends "-> 0x3e5 standin". The game log gets once at start
 //   "[doa4][RP] async: answered requests completed <n> frames after the call" (async_later given) or
@@ -76,6 +88,10 @@
 //   diag thread FB:000B0016 started on 0x<n> frame_step=0x<m>       deferred create / search (LaterHook)
 //   diag thread session_create answered on 0x<n> frame_step=0x<m>  once per run: the thread the answer ran on (the
 //   diag thread session_search answered on 0x<n> frame_step=0x<m>  frame step when deferred; the caller when inline)
+//   diag room count=<n> [<i>: name=<text> id=<16 hex>; ...]         round 3b part D: the room's member table at
+//   diag room end count=<n> [...]                                     0x833F81D0 (rp_net.h), when its text changes and
+//   diag room off: 833F9A90 is not readable guest memory              when mgr+16 leaves 10; a count above 16 reads
+//                                                                     "count=<n> (above 16: not walked)"
 // Watches sampled at the start of every game frame (the frame hook, before the game's frame function):
 //   ui_word      the word at 0x830C1CAC (the system-UI word the notification handler sub_82445300 stores)
 //   busy_word    the word at 0x830CA810 (the third gate of sub_824A6A00)

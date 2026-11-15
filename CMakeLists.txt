@@ -92,6 +92,7 @@ set(DEADORALIVE4_SOURCES
     src/retail/rp_async.cpp
     src/retail/rp_meet.cpp
     src/retail/rp_session.cpp
+    src/retail/rp_net.cpp
     src/retail/rp_live.cpp
     src/retail/rp_gap.cpp
 )

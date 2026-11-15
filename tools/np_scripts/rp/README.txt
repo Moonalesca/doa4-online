@@ -108,7 +108,8 @@ The game's grammar (src/retail/rp_answers.h): lines end at LF, a CR right before
 dropped; then "skip <name>", "xmsg <app> <message> <result>", "net <export> <result>" or "ui <export> <result>", fields
 separated by spaces and tabs, printable ASCII only, numbers 0x and 1 to 8 hex digits. Built-in answer names: signin,
 signin_boot, live_connection, xuid, name, privilege, xnaddr, signin_ui, stats_read, stats_rows, storage_path, storage_enum,
-async_later, async_short, session_context, session_property, session_create, session_search (skippable) and socket (not).
+async_later, async_short, session_context, session_property, session_create, session_search, qos_listen, qos_lookup,
+xnaddr_inaddr (skippable) and socket (not).
 From rp5c, stats_read answers XUserReadStats (XGI 0xFB message 0xB0021) with a written result (src/retail/rp_stats.h), and
 stats_rows gives each view one row per id asked (id, rank 0, rating 0, no values); "skip stats_rows" gives views with no
 rows instead; "skip stats_read" leaves the SDK's own dispatch (success with nothing written), whatever stats_rows says. An
@@ -135,6 +136,14 @@ random bits, the copy's own address record, the key 00..0F) and puts the session
 for a create without it (a joiner's) answers success with nothing written or put; session_search (XSessionSearch,
 0xB0016) writes the store's sessions, but the copy's own, as the results in the game's buffer. "skip <name>" leaves
 that message to the SDK (success, nothing written or remembered). The local join (0xB0012) is not answered.
+Also from rp7a (round 3b's second half, src/retail/rp_net.h; by reading, not yet asked in any run), three skippable names
+for net exports ("net" lines for their exports are then refused): qos_listen (NetDll_XNetQosListen: with the SET_DATA
+flag, the data is put into the store as the QoS data of the session the copy hosts; result 0), qos_lookup
+(NetDll_XNetQosLookup: an XNQOS block from the SDK's system heap, every console complete with nothing pending, both rtt
+values DOA4_RP_PING, the store's QoS data for each session id) and xnaddr_inaddr (NetDll_XNetXnAddrToInAddr: the
+10.99.0.<k> of a copy's address record). "skip <name>" leaves the export to the SDK (listen: failure; lookup: a stub
+that writes nothing; XnAddrToInAddr: 1, nothing written). With DOA4_RP_DIAG=1, live_calls.log also gets "diag room ..."
+lines: the room's member table (count, each member's name and id) when it changes and at the session's end.
 "skip signin" means user
 0 is never answered "signed in to Live" (2); "skip signin_boot" means 2 only from the moment the stand-in has delivered the
 sign-in screen's 0xA/1; "skip signin_boot" together with "skip signin_ui" also means never 2. A result-only "ui" line for

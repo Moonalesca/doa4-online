@@ -97,10 +97,31 @@ enum class Cancelled {
   kRunning,  // it is running: marked, and its Finish says kCancelled (the frame step completes it, once)
 };
 
+// Task 7 round 3b (review M-b of round 3a, ledger ruling R94): a message the stand-in does not answer, started on an
+// overlapped that still has an answered request in the queue, supersedes that request as an answered start does (the
+// SDK then completes the overlapped with the newer message's result at once; the older answer must never write it
+// again; the reference supersedes any request on the overlapped, fork: src/xenia/kernel/kernel_state.cc:1262-1267).
+enum class Superseded {
+  kNone,     // nothing on that overlapped
+  kDropped,  // it was pending: removed and handed back in `*dropped` (never completed; its copy is the caller's to free)
+  kRunning,  // it was running: removed, so its Finish says kSuperseded (never completed; the frame step frees its copy)
+};
+
+// Task 7 round 3b (review M-a of round 3a, R94): whether the stand-in's cancel hook settles a cancel itself (true: the
+// export returns at once) or hands it to the SDK's own cancel (false), which, when the game asks to wait and the
+// overlapped has an event, waits on that event; the SDK's path completes nothing (sdk-rp xam_msg.cpp,
+// XMsgCancelIORequest_entry). kNone: false (not the queue's). kRemoved: true (completed as cancelled by the hook, before
+// it returns). kRunning: false, so a cancel that asks to wait returns only once the frame step's completion has written
+// the overlapped and set its event (it completes the request as cancelled, Finish's kCancelled); true only on the
+// thread that completes it (`on_completing_thread`), which would otherwise wait on itself.
+bool CancelSettledHere(Cancelled c, bool on_completing_thread);
+
 class Queue {
  public:
   // Adds `r` (see Added). A request on an overlapped that already has one in the queue is never refused.
   Added Add(const Request& r, std::optional<Request>* dropped);
+  // A start on `overlapped` that the stand-in does not take (see Superseded).
+  Superseded Supersede(uint32_t overlapped, std::optional<Request>* dropped);
   // Every pending request due at `frame`, in the order they were added, now running; a running one is not taken again.
   std::vector<Request> TakeDue(uint32_t frame);
   // The frame step is done with `r` (taken by TakeDue): what to do with its overlapped. It leaves the queue.

@@ -55,6 +55,7 @@
 #include "rp_answers.h"
 #include "rp_async.h"
 #include "rp_meet.h"
+#include "rp_net.h"
 #include "rp_rules.h"
 #include "rp_session.h"
 #include "rp_stats.h"
@@ -146,6 +147,15 @@ struct State {
   // The id of the session this copy last hosted (session_create; under mu): the seam for round 3b's second half (the
   // QoS answers, which read and write that session's QoS data in the store).
   std::optional<uint64_t> hosted;
+  // Task 7 round 3b, second half (rp_net.h). The QoS data's put, tried again by the frame step after a failure (R94; a
+  // second Putter, its put function store->PutQos of the record's bytes). Made by Install under `on`; never destroyed.
+  session::Putter* qos_putter = nullptr;
+  uint32_t ping = 10;  // DOA4_RP_PING, the qos_lookup's rtt values (written once in Install)
+  // Part D (diagnostics, under mu): the member table's last text, the table switched off after its count's address
+  // failed the check, and whether the last sample of mgr+16 was 10 (in a room; its change away is the session's end).
+  std::string room_text;
+  bool room_off = false;
+  bool in_room = false;
 };
 State& St() {
   static State* s = new State;  // never destroyed: a guest thread may call a hook while the process exits
@@ -155,6 +165,11 @@ State& St() {
 std::atomic<bool> g_diag{false};
 std::atomic<bool> g_on{false};
 thread_local int t_bound_port = -1;  // the host port this thread's last bind was mapped to (the socket line)
+// Task 7 round 3b (review M-a): true on the frame step's thread while it completes the requests it took (OnFrame). A
+// request is running only then, and that thread runs no guest code meanwhile (the answers and CompleteOverlappedEx run
+// none: a completion routine is queued as an APC, sdk-rp kernel_state.cpp:1000-1007), so a cancel never comes from it
+// while it holds a running request; CancelHook still settles such a cancel itself rather than let it wait on itself.
+thread_local bool t_completing = false;
 std::atomic<uint32_t> g_frame_thread{0};  // diagnostics: the frame step's thread number (OnFrame)
 // Task 7 round 3b, diagnostics (ruling R66's trigger, R88 (1)): each thread line once per run.
 std::atomic<bool> g_frame_thread_logged{false};
@@ -304,6 +319,155 @@ std::optional<uint32_t> PrivilegeHook(uint32_t user, uint32_t) {
   return 1u;  // granted
 }
 
+// ---- Task 7 round 3b, second half, part C: three answers by reading (rp_net.h), not yet asked in any run ----
+// Each is a synchronous call's hook (the net hook, on the calling guest thread: by reading, the frame step's), so it may
+// call the store with neither State::mu nor State::overlapped_mu held (R92); none holds a stand-in lock across the store.
+
+std::string IdOrUnknown(const std::optional<uint64_t>& id) { return id ? session::IdText(*id) : std::string("?"); }
+
+// XNetQosListen (built-in answer qos_listen). (caller, XNKID* id, data, size, bits per second, flags) -> 0, always, as
+// the reference (fork: src/xenia/kernel/xam/xam_net.cc:1157-1215). The id's 8 bytes are read through a check. With
+// SET_DATA, data, at most meet::kMaxQosBytes bytes, and the id of the session this copy hosts (St().hosted; I2: a
+// joiner's listen on the host's id keeps nothing), the data's bytes (read through a check) are put into the store as
+// that session's QoS data through the QoS Putter: the answer never depends on the put, and a failed put is put again
+// by a later frame step (R94). Every other case keeps nothing (rp_net.h says what each flag does). One line:
+//   stand-in qos_listen: flags=0x<f> (<names>) id=<16 hex|?> size=<n> bits=<n> -> 0x0 (<put: ok | put: failed:
+//     <reason> (tried again later) | nothing to keep | not kept: <why>>)
+uint32_t QosListen(std::span<const uint32_t> args) {
+  State& s = St();
+  const uint32_t id_ptr = args[1], data = args[2], size = args[3], bits = args[4], flags = args[5];
+  std::optional<uint64_t> id;
+  if (id_ptr != 0 && Readable(id_ptr, 8)) id = rex::memory::load_and_swap<uint64_t>(Host(id_ptr));
+  std::optional<uint64_t> hosted;
+  {
+    std::lock_guard<std::mutex> lock(s.mu);
+    hosted = s.hosted;
+  }
+  const net::ListenAction action = net::ListenDecision(flags, data, size, id, hosted);
+  std::string what(net::ActionText(action));
+  if (action == net::ListenAction::kPut) {
+    if (!Readable(data, size)) {
+      what = "not kept: data @" + Hex8(data) + " not readable";
+    } else {
+      try {
+        const std::vector<uint8_t> bytes(Host(data), Host(data) + size);
+        const meet::Status put =
+            s.qos_putter ? s.qos_putter->Put(*id, net::QosRecord(bytes)) : meet::Status{false, "no store"};
+        what = put.ok ? std::string("put: ok") : "put: failed: " + put.reason + " (tried again later)";
+      } catch (...) {  // an allocation failure never leaves through the hook (R52 m2)
+        what = "not kept: internal error";
+      }
+    }
+  } else if (action != net::ListenAction::kNothing) {
+    what = "not kept: " + what;
+  }
+  rp::LogLine(fmt::format("stand-in qos_listen: flags={:#x} ({}) id={} size={} bits={} -> 0x0 ({})", flags,
+                          net::ListenFlags(flags), IdOrUnknown(id), size, bits, what));
+  return 0;
+}
+
+// XNetQosLookup (built-in answer qos_lookup). The 13 arguments as the SDK's export reads them. The XNQOS block (rp_net.h
+// BuildQos: every console complete, nothing pending, both rtt values DOA4_RP_PING, each with the store's QoS data for
+// its session id when there is any) is taken from the SDK's system heap (Memory::SystemHeapAlloc, which zeroes it: the
+// heap LaterHook takes its copies from), because the game hands it to the SDK's XNetQosRelease, which frees it with
+// SystemHeapFree (sdk-rp xam_net.cpp:552-558); its address is written to *ppxnqos, and an event given is set, as the
+// reference sets it (xam_net.cc:1363-1366). The session ids are read through checks (an id that cannot be read gets no
+// data). Not answered (the SDK's stub, r3 untouched): a gateway count other than 0 (the game asks none, reading B3), more
+// than kMaxLookup consoles. A *ppxnqos that is not writable: X_WSAEACCES (the reference's answer to none,
+// xam_net.cc:1226-1228). A store read that misses for a moment gives that console no data (no second try: the game
+// reads the block when the call returns). One line:
+//   stand-in qos_lookup: consoles=<n> ids=[<16 hex|?>,..] data=[<n|none>,..] probes=<n> ping=<ms> event=<none|set|
+//     not found> block=@<8 hex> size=0x<n> -> 0x0
+//   stand-in qos_lookup: consoles=<n> gateways=<n> -> not answered (<why>)
+//   stand-in qos_lookup: consoles=<n> ... -> 0x<code> (<why>)
+std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
+  State& s = St();
+  const std::optional<net::LookupRequest> r = net::DecodeLookup(args);
+  if (!r) return std::nullopt;
+  if (r->gateways != 0 || r->consoles > net::kMaxLookup) {
+    rp::LogLine(fmt::format("stand-in qos_lookup: consoles={} gateways={} -> not answered ({})", r->consoles,
+                            r->gateways, r->gateways != 0 ? "gateways asked" : "more than 64 consoles"));
+    return std::nullopt;
+  }
+  if (r->out == 0 || !Mapped(r->out, 4, rex::memory::PageAccess::kReadWrite)) {
+    rp::LogLine(fmt::format("stand-in qos_lookup: consoles={} out=@{} -> {:#x} (no place for the block)", r->consoles,
+                            Hex8(r->out), net::kWsaEaccess));
+    return net::kWsaEaccess;
+  }
+  try {
+    std::vector<std::optional<std::vector<uint8_t>>> data(r->consoles);
+    std::string ids, sizes;
+    const bool array_ok = r->consoles == 0 || (r->ids != 0 && Readable(r->ids, 4 * r->consoles));
+    for (uint32_t i = 0; i < r->consoles; ++i) {
+      std::optional<uint64_t> id;
+      if (array_ok) {
+        const uint32_t p = rex::memory::load_and_swap<uint32_t>(Host(r->ids + 4 * i));
+        if (p != 0 && Readable(p, 8)) id = rex::memory::load_and_swap<uint64_t>(Host(p));
+      }
+      if (id && s.store) data[i] = s.store->GetQos(*id);
+      ids += (i ? "," : "") + IdOrUnknown(id);
+      sizes += (i ? "," : "") + (data[i] ? std::to_string(data[i]->size()) : std::string("none"));
+    }
+    const uint32_t size = net::QosBlockSize(data);
+    auto* ks = rex::system::kernel_state();
+    const uint32_t block = ks ? ks->memory()->SystemHeapAlloc(size) : 0;
+    if (block == 0) {
+      rp::LogLine(fmt::format("stand-in qos_lookup: consoles={} ids=[{}] size={:#x} -> {:#x} (no system heap block)",
+                              r->consoles, ids, size, session::kFail));
+      return session::kFail;
+    }
+    const std::vector<uint8_t> bytes = net::BuildQos(block, r->probes, s.ping, data);
+    std::memcpy(Host(block), bytes.data(), bytes.size());  // == size bytes
+    rex::memory::store_and_swap<uint32_t>(Host(r->out), block);
+    std::string event = "none";
+    if (r->event != 0) {
+      auto ev = ks->object_table()->LookupObject<rex::system::XEvent>(r->event);
+      event = ev ? "set" : "not found";
+      if (ev) ev->Set(0, false);
+    }
+    rp::LogLine(fmt::format("stand-in qos_lookup: consoles={} ids=[{}] data=[{}] probes={} ping={} event={} block=@{} "
+                            "size={:#x} -> 0x0",
+                            r->consoles, ids, sizes, r->probes, s.ping, event, Hex8(block), size));
+    return 0u;
+  } catch (...) {  // an allocation failure never leaves through the hook (R52 m2)
+    rp::LogLine(fmt::format("stand-in qos_lookup: consoles={} -> {:#x} (internal error)", r->consoles, session::kFail));
+    return session::kFail;
+  }
+}
+
+// XNetXnAddrToInAddr (built-in answer xnaddr_inaddr). (caller, XNADDR*, XNKID*, in_addr*): for an XNADDR (36 bytes,
+// read through a check) that is exactly copy 1's or copy 2's address record (rp_rules.h XnAddrBytes), its ina is
+// written to the in_addr (checked writable) and the answer is 0 (fork: xam_net.cc:767-793 gives ina or inaOnline;
+// both are 10.99.0.<k> here). Anything else is not answered (the SDK's 1, nothing written). One line:
+//   stand-in xnaddr_inaddr: xnaddr=copy <k> -> in_addr 10.99.0.<k> -> 0x0
+//   stand-in xnaddr_inaddr: xnaddr=@<8 hex> -> not answered (<why>)
+std::optional<uint32_t> XnAddrToInAddr(std::span<const uint32_t> args) {
+  if (args.size() < 4) return std::nullopt;
+  const uint32_t xn = args[1], out = args[3];
+  std::string why;
+  std::array<uint8_t, 36> a{};
+  std::optional<std::array<uint8_t, 4>> in;
+  if (xn == 0 || !Readable(xn, 36)) {
+    why = "XNADDR not readable";
+  } else {
+    std::memcpy(a.data(), Host(xn), a.size());
+    in = net::InAddrFor(a);
+    if (!in) {
+      why = "not a copy's address record";
+    } else if (out == 0 || !Mapped(out, 4, rex::memory::PageAccess::kReadWrite)) {
+      why = "in_addr @" + Hex8(out) + " not writable";
+    }
+  }
+  if (!why.empty()) {
+    rp::LogLine(fmt::format("stand-in xnaddr_inaddr: xnaddr=@{} -> not answered ({})", Hex8(xn), why));
+    return std::nullopt;
+  }
+  std::memcpy(Host(out), in->data(), in->size());
+  rp::LogLine(fmt::format("stand-in xnaddr_inaddr: xnaddr=copy {} -> in_addr {}.{}.{}.{} -> 0x0", net::CopyOf(a),
+                          (*in)[0], (*in)[1], (*in)[2], (*in)[3]));
+  return 0u;
+}
+
 std::optional<uint32_t> NetHook(std::string_view name, std::span<const uint32_t> args) {
   State& s = St();
   if (name == "NetDll_XNetGetTitleXnAddr") {
@@ -314,10 +478,11 @@ std::optional<uint32_t> NetHook(std::string_view name, std::span<const uint32_t>
     std::memcpy(Host(args[1]), bytes.data(), bytes.size());
     return kXnAddrStatus;
   }
-  // SEAM for round 3b's second half (parts C and D, not built here): the by-reading answers of NetDll_XNetQosListen
-  // (PutQos into St().store for the id the game passes; St().hosted is the id this copy hosts), NetDll_XNetQosLookup
-  // (GetQos from St().store for each id asked) and NetDll_XNetXnAddrToInAddr go here, each with its own skip name. This
-  // hook is a synchronous call's hook: it may call the store with neither State::mu nor State::overlapped_mu held (R92).
+  // Task 7 round 3b, second half: the three answers by reading, each skippable on its own (a skipped or declined one
+  // takes the SDK's path). This hook may call the store with neither State::mu nor State::overlapped_mu held (R92).
+  if (name == "NetDll_XNetQosListen" && !s.answers.Skipped("qos_listen") && args.size() >= 6) return QosListen(args);
+  if (name == "NetDll_XNetQosLookup" && !s.answers.Skipped("qos_lookup")) return QosLookup(args);
+  if (name == "NetDll_XNetXnAddrToInAddr" && !s.answers.Skipped("xnaddr_inaddr")) return XnAddrToInAddr(args);
   if (const auto it = s.answers.net.find(name); it != s.answers.net.end()) return it->second;
   return std::nullopt;
 }
@@ -852,7 +1017,30 @@ void MarkPending(uint32_t overlapped) {
 std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overlapped, uint32_t buffer,
                                   uint32_t length) {
   State& s = St();
-  if (!AnswersMessage(s.answers, app, message)) return std::nullopt;
+  if (!AnswersMessage(s.answers, app, message)) {
+    // Task 7 round 3b (review M-b of round 3a, R94): a start the stand-in does not take supersedes an answered request
+    // still held for the overlapped, decided under the overlapped lock as on the answered branch (Add): a pending one is
+    // dropped and its copy freed once, a running one finishes without writing (Finish: kSuperseded; the frame step frees
+    // its copy). The SDK then dispatches the message and completes the overlapped itself.
+    std::optional<async::Request> dropped;
+    async::Superseded superseded;
+    {
+      std::lock_guard<std::mutex> olock(s.overlapped_mu);
+      std::lock_guard<std::mutex> lock(s.mu);
+      superseded = s.pending.Supersede(overlapped, &dropped);
+    }
+    if (superseded == async::Superseded::kDropped && dropped) {
+      FreeCopy(dropped->copy);
+      rp::LogLine(fmt::format("stand-in async: {:X}:{:08X} @{} (not answered) started while {:X}:{:08X} was pending; "
+                              "the earlier is dropped",
+                              app, message, Hex8(overlapped), dropped->app, dropped->message));
+    } else if (superseded == async::Superseded::kRunning) {
+      rp::LogLine(fmt::format("stand-in async: {:X}:{:08X} @{} (not answered) started while an answer runs; the earlier "
+                              "request is not completed",
+                              app, message, Hex8(overlapped)));
+    }
+    return std::nullopt;
+  }
   // Task 7 round 3b (R88 (1)): the thread that starts each newly answered asynchronous message, once per run (--diag)
   if (app == session::kApp && message == session::kCreate) ThreadLine(g_create_started, "FB:000B0010", "started");
   if (app == session::kApp && message == session::kSearch) ThreadLine(g_search_started, "FB:000B0016", "started");
@@ -949,9 +1137,10 @@ void Complete(const async::Request& r, uint32_t frame) {
 }
 
 // xmsg_cancel: XMsgCancelIORequest, on the cancelling guest thread. A request pending here is removed and completed now
-// as cancelled (rp_async.h); one whose answer is running on the frame step is marked, and the frame step completes it
-// as cancelled (Complete), once; either way true (the export returns 0 at once and waits on nothing: the reference's
-// wait for a running request, kernel_state.cc:1358-1366, is not made). Anything else: false, the SDK's own path.
+// as cancelled (rp_async.h), and the answer is true (the export returns 0 at once). One whose answer is running on the
+// frame step is marked, and the frame step completes it as cancelled (Complete), once; then (round 3b, review M-a) the
+// answer is false, so the SDK's own cancel waits for that completion when the game asks to wait, as the reference waits
+// for a running request (kernel_state.cc:1358-1366). Anything else: false, the SDK's own path.
 //   stand-in async cancelled: <app>:<message> @<overlapped> +<frames> frames -> 0x4c7[ (<why>)]
 //   stand-in async cancelled: @<overlapped> while its answer runs: the frame step completes it as cancelled
 bool CancelHook(uint32_t overlapped) {
@@ -977,10 +1166,18 @@ bool CancelHook(uint32_t overlapped) {
   }
   if (cancelled == async::Cancelled::kNone) return false;
   if (cancelled == async::Cancelled::kRunning) {
+    // Task 7 round 3b (review M-a of round 3a, R94): every cancel the game makes asks to wait. A running request is
+    // handed to the SDK's own cancel (rp_async.h CancelSettledHere: false), which, with wait set and an event in the
+    // overlapped, waits on that event (sdk-rp xam_msg.cpp XMsgCancelIORequest_entry; it completes nothing itself), so
+    // the game goes on only after the frame step's completion has written the overlapped (as cancelled) and set its
+    // event. No lock of the stand-in is held while it waits: both were released above.
+    const bool here = async::CancelSettledHere(cancelled, t_completing);
     rp::LogLine(fmt::format("stand-in async cancelled: @{} while its answer runs: the frame step completes it as "
-                            "cancelled",
-                            Hex8(overlapped)));
-    return true;
+                            "cancelled{}",
+                            Hex8(overlapped),
+                            here ? " (cancelled on the completing thread: not waited for)"
+                                 : "; the SDK's cancel waits for that completion"));
+    return here;
   }
   if (!r) return true;
   FreeCopy(r->copy);
@@ -1074,6 +1271,44 @@ std::optional<uint32_t> Route7(std::string& why) {
   return uint32_t(*m16 == 10) | uint32_t(*flag != 0) << 1 | uint32_t(*m100 != 0) << 2 | uint32_t(*m92 == 0) << 3;
 }
 
+// Task 7 round 3b, part D (R88 (6), R32; DOA4_RP_DIAG=1 only, under State::mu, from the frame step): the room's member
+// table (rp_net.h). Every address is checked before it is read: the count's word, then per entry below it its 16-byte
+// name and its 8-byte id; a count above 16 is logged and not walked. A line whenever the table's text changes (its count,
+// or a name or id below it: the joiner's name can land a frame after the count), and one at the session's end (mgr+16
+// leaving 10, "in a room", reading's state word):
+//   diag room count=<n> [<i>: name=<text> id=<16 hex>; ...]
+//   diag room end count=<n> [...]
+//   diag room off: 833F9A90 is not readable guest memory   (once; the table is then not read again)
+void SampleRoom(State& s, std::optional<uint32_t> mgr16, std::vector<std::string>& out) {
+  if (s.room_off) return;
+  const std::optional<uint32_t> count = Read32(net::kMemberCountAt);
+  if (!count) {
+    s.room_off = true;
+    out.push_back(fmt::format("diag room off: {} is not readable guest memory", Hex8(net::kMemberCountAt)));
+    return;
+  }
+  std::vector<net::Member> members;
+  if (*count <= net::kMaxMembers) {
+    for (uint32_t i = 0; i < *count; ++i) {
+      const uint32_t entry = net::kMemberTable + net::kMemberStride * i;
+      net::Member m;
+      if (Readable(entry, net::kNameBytes)) {
+        std::array<uint8_t, net::kNameBytes> name;
+        std::memcpy(name.data(), Host(entry), name.size());
+        m.name = name;
+      }
+      if (Readable(entry + net::kIdAt, 8)) m.id = rex::memory::load_and_swap<uint64_t>(Host(entry + net::kIdAt));
+      members.push_back(m);
+    }
+  }
+  const std::string text = net::RoomText(*count, members);
+  if (text != s.room_text) out.push_back("diag room " + text);
+  s.room_text = text;
+  const bool in_room = mgr16 && *mgr16 == 10;
+  if (s.in_room && !in_room) out.push_back("diag room end " + text);
+  s.in_room = in_room;
+}
+
 }  // namespace
 
 void Install(const Switch& sw) {
@@ -1111,6 +1346,14 @@ void Install(const Switch& sw) {
       meet::Store* store = St().store;
       return store ? store->PutSession(id, record) : meet::Status{false, "no store"};
     });
+    // Round 3b, second half: the QoS data's put (R94), its record rp_net.h QosRecord
+    s.qos_putter = new session::Putter([](uint64_t id, const meet::Record& record) {
+      meet::Store* store = St().store;
+      const std::optional<std::vector<uint8_t>> bytes = net::QosFromRecord(record);
+      if (!bytes) return meet::Status{false, "not a QoS record"};
+      return store ? store->PutQos(id, *bytes) : meet::Status{false, "no store"};
+    });
+    s.ping = uint32_t(sw.ping_ms);
     g_on.store(true, std::memory_order_release);
   }
   // The members MembersFor names (rp_rules.h), each with its hook.
@@ -1192,6 +1435,7 @@ void OnFrame(uint8_t*) {
         const std::optional<uint32_t> r7 = Route7(why7);
         Sample(s.route7, r7, why7, out);
       }
+      SampleRoom(s, m16, out);  // Task 7 round 3b, part D
     }
   }
   Emit(out);
@@ -1205,9 +1449,19 @@ void OnFrame(uint8_t*) {
                               a->tries, a->status.ok ? std::string("written") : "failed: " + a->status.reason));
     }
   }
+  // Task 7 round 3b, second half (R94): the QoS data's put that failed, put again the same way. One line per try:
+  //   stand-in qos_listen: put again id=<16 hex> try <n> -> <written|failed: <reason>>
+  if (g_on.load(std::memory_order_relaxed) && s.qos_putter) {
+    if (const std::optional<session::Putter::Attempt> a = s.qos_putter->Step(frame)) {
+      rp::LogLine(fmt::format("stand-in qos_listen: put again id={} try {} -> {}", session::IdText(a->id), a->tries,
+                              a->status.ok ? std::string("written") : "failed: " + a->status.reason));
+    }
+  }
   // Round 4: the requests due now, completed on this thread (the main thread, before the game's frame function), with
-  // State::mu released.
+  // State::mu released. Round 3b (review M-a): t_completing marks this thread as the completing one meanwhile.
+  t_completing = true;
   for (const async::Request& r : complete) Complete(r, frame);
+  t_completing = false;
   if (live_now) Broadcast({*live_now}, " (a Live listener exists)");
   if (!due.empty()) {
     // Before the 0xA/1 is queued: a state call made after the game takes it sees the flag (the queue's lock orders the

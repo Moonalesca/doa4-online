@@ -268,11 +268,12 @@ int main() {
   {  // DOA4_RP_ANSWERS (R32): a file, read with on only; unreadable or unparsable refuses the switch naming file and line
     const std::string good = (root / "answers_good.txt").string();
     const std::string bad = (root / "answers_bad.txt").string();
-    { std::ofstream(good, std::ios::binary) << "# answers\r\nskip signin\r\n  net NetDll_XNetQosListen 0x0\r\n"; }
+    // Task 7 round 3b: NetDll_XNetQosRelease in place of NetDll_XNetQosListen, which the built-in qos_listen now covers
+    { std::ofstream(good, std::ios::binary) << "# answers\r\nskip signin\r\n  net NetDll_XNetQosRelease 0x0\r\n"; }
     { std::ofstream(bad, std::ios::binary) << "skip signin\n\nskip nosuch\n"; }
     const Switch a = Run(with("DOA4_RP_ANSWERS", good));
     CHECK(a.mode == Mode::kOn && a.problem.empty() && a.answers_file == good);
-    CHECK(a.answers.Skipped("signin") && a.answers.net.count("NetDll_XNetQosListen") == 1);
+    CHECK(a.answers.Skipped("signin") && a.answers.net.count("NetDll_XNetQosRelease") == 1);
     CHECK(a.answers.Counts() == std::make_pair(size_t(1), size_t(1)));
     CHECK(Run(on).answers_file.empty() && Run(on).answers.Counts() == std::make_pair(size_t(0), size_t(0)));
     const Switch b = Run(with("DOA4_RP_ANSWERS", bad));

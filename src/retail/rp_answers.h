@@ -46,6 +46,15 @@
 //              dispatch (success, nothing written: the session's id stays 0).
 //   session_search  XGI 0xFB message 0x000B0016 (XSessionSearch): the store's sessions but the copy's own as results in
 //              the game's buffer. Skipped: the SDK's dispatch (success, nothing written: 0 results).
+//   Task 7 round 3b, second half (rp_net.h; by reading, not yet asked in any run):
+//   qos_listen NetDll_XNetQosListen: the QoS data (flag SET_DATA) put into the store for the session this copy hosts
+//              (PutQos; a failed put is put again by a later frame step), result 0. Skipped: the SDK's
+//              X_ERROR_FUNCTION_FAILED.
+//   qos_lookup NetDll_XNetQosLookup: an XNQOS block from the SDK's system heap, every console complete with nothing
+//              pending, both rtt values DOA4_RP_PING, each with the store's QoS data for its session id. Skipped: the
+//              SDK's stub (r3 untouched, nothing written).
+//   xnaddr_inaddr  NetDll_XNetXnAddrToInAddr: the in_addr of an XNADDR that is a copy's address record (rp_rules.h),
+//              result 0. Skipped: the SDK's 1, nothing written.
 //
 // The file: bytes; lines end at LF (a CR right before the LF is dropped, so a CRLF file reads as an LF one). Each line is
 // read without its outer spaces and tabs. A line that is then empty, or starts with #, is nothing. Every other line is
@@ -83,7 +92,7 @@ struct BuiltIn {
   uint32_t app = 0, message = 0;            // the application message it answers (0, 0: none)
 };
 
-inline constexpr std::array<BuiltIn, 19> kBuiltIns = {{
+inline constexpr std::array<BuiltIn, 22> kBuiltIns = {{
     {"signin", true, "", {"XamUserGetSigninState", "", ""}},
     {"signin_boot", true, "", {"XamUserGetSigninState", "", ""}},
     {"live_connection", true, "", {"", "", ""}},
@@ -103,6 +112,9 @@ inline constexpr std::array<BuiltIn, 19> kBuiltIns = {{
     {"session_property", true, "xmsg", {"", "", ""}, 0xFB, 0x000B0007},
     {"session_create", true, "xmsg", {"", "", ""}, 0xFB, 0x000B0010},
     {"session_search", true, "xmsg", {"", "", ""}, 0xFB, 0x000B0016},
+    {"qos_listen", true, "net", {"NetDll_XNetQosListen", "", ""}},
+    {"qos_lookup", true, "net", {"NetDll_XNetQosLookup", "", ""}},
+    {"xnaddr_inaddr", true, "net", {"NetDll_XNetXnAddrToInAddr", "", ""}},
 }};
 
 // The exports that consult the SDK's net hook (sdk-rp: REX_LIVE_EXPORT(..., kNet), REX_LIVE_EXPORT_NET_STUB and

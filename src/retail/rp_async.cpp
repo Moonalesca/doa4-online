@@ -34,6 +34,21 @@ Added Queue::Add(const Request& r, std::optional<Request>* dropped) {
   return Added::kTaken;
 }
 
+Superseded Queue::Supersede(uint32_t overlapped, std::optional<Request>* dropped) {
+  const auto it = std::find_if(q_.begin(), q_.end(), [&](const Entry& p) { return p.r.overlapped == overlapped; });
+  if (it == q_.end()) return Superseded::kNone;
+  const bool running = it->running;
+  if (!running && dropped) *dropped = it->r;
+  q_.erase(it);  // a running one is then not found by its Finish: kSuperseded
+  return running ? Superseded::kRunning : Superseded::kDropped;
+}
+
+bool CancelSettledHere(Cancelled c, bool on_completing_thread) {
+  if (c == Cancelled::kRemoved) return true;
+  if (c == Cancelled::kRunning) return on_completing_thread;
+  return false;
+}
+
 std::vector<Request> Queue::TakeDue(uint32_t frame) {
   std::vector<Request> due;
   for (Entry& e : q_) {

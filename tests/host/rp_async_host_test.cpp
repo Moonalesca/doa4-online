@@ -250,6 +250,65 @@ int main() {
     CHECK(q.Size() == 7);
     CHECK(q.Add(Req(0x2000, 3, 2), nullptr) == Added::kTaken);  // room again
   }
+  {  // Task 7 round 3b (review M-b): a declined start on an overlapped supersedes a pending answered request: dropped,
+     // handed back once, never taken or completed afterwards; other overlappeds are untouched
+    Queue q;
+    const Request a = Req(0x82E6DB20, 10, 2, 0x000B0016), other = Req(0x401DAE84, 10, 2);
+    CHECK(q.Add(a, nullptr) == Added::kTaken && q.Add(other, nullptr) == Added::kTaken);
+    std::optional<Request> got;
+    CHECK(q.Supersede(0x82E6DB20, &got) == Superseded::kDropped);
+    CHECK(got.has_value() && *got == a);
+    CHECK(q.Size() == 1);
+    std::optional<Request> again;
+    CHECK(q.Supersede(0x82E6DB20, &again) == Superseded::kNone && !again.has_value());  // dropped once only
+    const std::vector<Request> d = q.TakeDue(12);
+    CHECK(d.size() == 1 && d[0] == other);  // the dropped one is never taken
+    CHECK(q.Cancel(0x82E6DB20, nullptr) == Cancelled::kNone);
+    CHECK(q.Supersede(0x12345678, nullptr) == Superseded::kNone);  // nothing there
+  }
+  {  // M-b: a declined start on the overlapped of a running answered request: it finishes without writing (Finish says
+     // kSuperseded), a cancel of the overlapped is then not the queue's, and the bound counts it no more
+    Queue q;
+    const Request a = Req(0x82E6DB20, 10, 2, 0x000B0010);
+    CHECK(q.Add(a, nullptr) == Added::kTaken);
+    const std::vector<Request> d = q.TakeDue(12);
+    CHECK(d.size() == 1 && q.Running() == 1);
+    std::optional<Request> got;
+    CHECK(q.Supersede(0x82E6DB20, &got) == Superseded::kRunning);
+    CHECK(!got.has_value());  // its copy stays with the frame step
+    CHECK(q.Size() == 0 && q.Running() == 0);
+    CHECK(q.Cancel(0x82E6DB20, nullptr) == Cancelled::kNone);
+    CHECK(d.size() == 1 && q.Finish(d[0]) == Finished::kSuperseded);
+    // a newer answered start after the declined one is a request of its own: taken, completed
+    const Request b = Req(0x82E6DB20, 13, 2, 0x000B0016);
+    CHECK(q.Add(b, nullptr) == Added::kTaken);
+    const std::vector<Request> d2 = q.TakeDue(15);
+    CHECK(d2.size() == 1 && d2[0] == b && q.Finish(b) == Finished::kComplete);
+  }
+  {  // M-b: a running request cancelled, then superseded by a declined start: completed by nobody (the SDK's own
+     // completion of the newer message stands)
+    Queue q;
+    const Request a = Req(0x82E6DB20, 10, 2);
+    CHECK(q.Add(a, nullptr) == Added::kTaken && q.TakeDue(12).size() == 1);
+    CHECK(q.Cancel(0x82E6DB20, nullptr) == Cancelled::kRunning);
+    CHECK(q.Supersede(0x82E6DB20, nullptr) == Superseded::kRunning);
+    CHECK(q.Finish(a) == Finished::kSuperseded);
+  }
+  {  // review M-a: who settles a cancel. Running: the SDK's own cancel (it waits on the event the frame step's completion
+     // sets), except on the completing thread itself; pending: the hook; nothing: the SDK
+    CHECK(!CancelSettledHere(Cancelled::kRunning, false));
+    CHECK(CancelSettledHere(Cancelled::kRunning, true));
+    CHECK(CancelSettledHere(Cancelled::kRemoved, false) && CancelSettledHere(Cancelled::kRemoved, true));
+    CHECK(!CancelSettledHere(Cancelled::kNone, false) && !CancelSettledHere(Cancelled::kNone, true));
+    // the running request handed to the SDK is still marked: its finish completes it as cancelled, once
+    Queue q;
+    const Request a = Req(0x82E6DB20, 10, 2);
+    CHECK(q.Add(a, nullptr) == Added::kTaken && q.TakeDue(12).size() == 1);
+    CHECK(q.Cancel(0x82E6DB20, nullptr) == Cancelled::kRunning);
+    CHECK(q.Cancel(0x82E6DB20, nullptr) == Cancelled::kRunning);  // a second cancel while it runs: still running
+    CHECK(q.Finish(a) == Finished::kCancelled);
+    CHECK(q.Finish(a) == Finished::kSuperseded && q.Size() == 0);
+  }
   {  // what the overlapped is completed with
     CHECK(CompletionFor(0) == (Completion{0, 0, 0}));
     CHECK(CompletionFor(0x80070057u) == (Completion{0x80070057u, 0x80070057u, 0xFFFFFFFFu}));
