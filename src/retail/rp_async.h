@@ -72,7 +72,21 @@ struct Request {
   uint32_t copy = 0;    // the guest address of the copy (0: none)
   uint32_t length = 0;
   uint32_t call_frame = 0, delay = 0;
+  uint32_t retries = 0;  // round 3b (m4): times its answer asked again (Retry)
   bool operator==(const Request&) const = default;
+};
+
+// Task 7 round 3b (review m4 of the first half, ledger ruling R96; R84's caller rule): an answer whose store read met a
+// miss (a file another process held past the store's budget) asks again at a later frame step before it tells the game
+// "not found": the frame step puts the running request back as pending, due kRetryDelay frame later, at most
+// kMaxRetries times (then the answer is given with what was read).
+inline constexpr uint32_t kMaxRetries = 3;
+inline constexpr uint32_t kRetryDelay = 1;
+enum class Retried {
+  kRequeued,    // pending again (its retries one more, its call frame the frame given, its delay kRetryDelay); the
+                // copy stays with it
+  kCancelled,   // a cancel came while it ran: removed; complete the overlapped as cancelled
+  kSuperseded,  // a newer request on the overlapped took its place (or a declined start): complete nothing
 };
 
 // Round 3a (review F3): a request is pending from Add until the frame step takes it (TakeDue), then running until the
@@ -126,6 +140,8 @@ class Queue {
   std::vector<Request> TakeDue(uint32_t frame);
   // The frame step is done with `r` (taken by TakeDue): what to do with its overlapped. It leaves the queue.
   Finished Finish(const Request& r);
+  // In place of Finish, for a running `r` whose answer asks again at `frame` (see Retried).
+  Retried Retry(const Request& r, uint32_t frame);
   // XMsgCancelIORequest on `overlapped` (see Cancelled).
   Cancelled Cancel(uint32_t overlapped, std::optional<Request>* removed);
   size_t Size() const { return q_.size(); }  // pending and running

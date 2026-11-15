@@ -20,6 +20,7 @@
 #include "../../src/retail/rp_session.h"
 
 #include <cstdio>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -138,6 +139,46 @@ int main() {
     const auto a = p.Step(101);
     CHECK(a.has_value() && a->status.ok && a->tries == 2 && a->id == 0x8000000000000042ull);
     CHECK(calls == 2 && written == d && written_id == 0x8000000000000042ull && !p.Waiting());
+  }
+  {  // review m6 of the first half (R96): the QoS put never drops a session record still waiting to be written. A Putter
+     // holds one record (a newer Put drops a waiting one), so rp_live.cpp keeps the QoS data in a Putter of its own
+     // (State::qos_putter) beside the session's (State::putter). Both over one fake store: the session put fails once,
+     // the QoS put lands meanwhile, and the session's next step still writes the session record.
+    struct File {
+      std::optional<doa4::rp::meet::Record> session;
+      std::optional<Bytes> qos;
+    };
+    std::map<uint64_t, File> files;
+    int session_calls = 0;
+    auto session_put = [&](uint64_t id, const doa4::rp::meet::Record& rec) {
+      if (++session_calls == 1) return doa4::rp::meet::Status{false, "held"};
+      files[id].session = rec;
+      return doa4::rp::meet::Status{true, {}};
+    };
+    auto qos_put = [&](uint64_t id, const doa4::rp::meet::Record& rec) {
+      const std::optional<Bytes> b = QosFromRecord(rec);
+      if (!b) return doa4::rp::meet::Status{false, "not a QoS record"};
+      files[id].qos = *b;
+      return doa4::rp::meet::Status{true, {}};
+    };
+    const uint64_t id = 0x80ABCDEF01234567ull;
+    const doa4::rp::meet::Record session_record = {{"host", "1"}, {"public", "16"}};
+    const Bytes qos = {0x41, 0x4C, 0x50, 0x48, 0x41, 0x31};
+    doa4::rp::session::Putter sessions(session_put), qos_data(qos_put);
+    CHECK(!sessions.Put(id, session_record).ok && sessions.Waiting());
+    CHECK(qos_data.Put(id, QosRecord(qos)).ok && !qos_data.Waiting());
+    CHECK(sessions.Waiting());  // the QoS put left the session record waiting
+    const auto a = sessions.Step(7);
+    CHECK(a.has_value() && a->status.ok && !sessions.Waiting());
+    CHECK(files.count(id) == 1 && files[id].session == session_record && files[id].qos == qos);
+    // the hazard the two Putters avoid: one Putter given both, the QoS put drops the waiting session record
+    session_calls = 0;
+    files.clear();
+    doa4::rp::session::Putter one([&](uint64_t i, const doa4::rp::meet::Record& rec) {
+      return rec.count("qos") ? qos_put(i, rec) : session_put(i, rec);
+    });
+    CHECK(!one.Put(id, session_record).ok && one.Put(id, QosRecord(qos)).ok && !one.Waiting());
+    CHECK(!one.Step(8).has_value() && !files[id].session.has_value());
   }
   {  // the lookup's 13 arguments
     std::vector<uint32_t> args = {1, 2, 0x100, 0x200, 0x300, 0, 0x400, 0x500, 8, 9, 0xA, 0xB, 0xC};

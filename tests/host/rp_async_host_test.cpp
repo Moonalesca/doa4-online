@@ -309,6 +309,40 @@ int main() {
     CHECK(q.Finish(a) == Finished::kCancelled);
     CHECK(q.Finish(a) == Finished::kSuperseded && q.Size() == 0);
   }
+  {  // review m4 (R96): a running request whose answer asks again is pending again, due kRetryDelay frame later, with
+     // one more retry; not due at the frame it was put back; the retried request is the one taken next
+    Queue q;
+    const Request a = Req(0x82E6DB20, 10, 2, 0x000B0016);
+    CHECK(q.Add(a, nullptr) == Added::kTaken);
+    const std::vector<Request> d = q.TakeDue(12);
+    CHECK(d.size() == 1 && q.Retry(a, 12) == Retried::kRequeued);
+    CHECK(q.Size() == 1 && q.Running() == 0);
+    CHECK(q.TakeDue(12).empty());  // not at the same frame step
+    const std::vector<Request> d2 = q.TakeDue(13);
+    CHECK(d2.size() == 1 && d2[0].retries == 1 && d2[0].call_frame == 12 && d2[0].delay == kRetryDelay &&
+          d2[0].copy == a.copy && d2[0].overlapped == a.overlapped);
+    CHECK(d2.size() == 1 && q.Retry(d2[0], 13) == Retried::kRequeued);
+    const std::vector<Request> d3 = q.TakeDue(14);
+    CHECK(d3.size() == 1 && d3[0].retries == 2 && q.Finish(d3[0]) == Finished::kComplete && q.Size() == 0);
+    CHECK(q.Finish(a) == Finished::kSuperseded);  // the original form is no longer in the queue
+    CHECK(kMaxRetries == 3 && kRetryDelay == 1);
+  }
+  {  // m4: a retry asked while a cancel came: cancelled (removed); after a newer start or a declined start: superseded
+    Queue q;
+    const Request a = Req(0x82E6DB20, 10, 2, 0x000B0016);
+    CHECK(q.Add(a, nullptr) == Added::kTaken && q.TakeDue(12).size() == 1);
+    CHECK(q.Cancel(0x82E6DB20, nullptr) == Cancelled::kRunning);
+    CHECK(q.Retry(a, 12) == Retried::kCancelled && q.Size() == 0);
+    Queue q2;
+    CHECK(q2.Add(a, nullptr) == Added::kTaken && q2.TakeDue(12).size() == 1);
+    const Request b = Req(0x82E6DB20, 12, 2, 0x000B0010);
+    CHECK(q2.Add(b, nullptr) == Added::kSuperseded);
+    CHECK(q2.Retry(a, 12) == Retried::kSuperseded && q2.Size() == 1);  // b stays, pending
+    Queue q3;
+    CHECK(q3.Add(a, nullptr) == Added::kTaken && q3.TakeDue(12).size() == 1);
+    CHECK(q3.Supersede(0x82E6DB20, nullptr) == Superseded::kRunning);
+    CHECK(q3.Retry(a, 12) == Retried::kSuperseded && q3.Size() == 0);
+  }
   {  // what the overlapped is completed with
     CHECK(CompletionFor(0) == (Completion{0, 0, 0}));
     CHECK(CompletionFor(0x80070057u) == (Completion{0x80070057u, 0x80070057u, 0xFFFFFFFFu}));

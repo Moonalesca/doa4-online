@@ -170,6 +170,12 @@ thread_local int t_bound_port = -1;  // the host port this thread's last bind wa
 // none: a completion routine is queued as an APC, sdk-rp kernel_state.cpp:1000-1007), so a cancel never comes from it
 // while it holds a running request; CancelHook still settles such a cancel itself rather than let it wait on itself.
 thread_local bool t_completing = false;
+// Task 7 round 3b (review m4 of the first half, R96; R84's caller rule): the store's sink lines on this thread (each a
+// file read that missed: held past the store's budget, or malformed), and the search's ask-again state, set by Complete
+// for a deferred request (rp_async.h Retry): may it ask again, which try this is, and did it ask.
+thread_local uint32_t t_meet_misses = 0;
+thread_local bool t_may_retry = false, t_retry = false;
+thread_local uint32_t t_retries = 0;
 std::atomic<uint32_t> g_frame_thread{0};  // diagnostics: the frame step's thread number (OnFrame)
 // Task 7 round 3b, diagnostics (ruling R66's trigger, R88 (1)): each thread line once per run.
 std::atomic<bool> g_frame_thread_logged{false};
@@ -851,6 +857,7 @@ uint32_t SessionSearch(uint32_t buffer) {
   session::SearchReply reply;
   uint32_t code = session::kInvalidArg;
   size_t found = 0, unreadable = 0;
+  uint32_t missed = 0;  // review m4: the store's sink lines during the listing
   std::string why, first_unreadable, ids;
   try {
     if (buffer == 0 || !Readable(buffer, session::kSearchRequestSize)) {
@@ -862,7 +869,18 @@ uint32_t SessionSearch(uint32_t buffer) {
           !Mapped(r.results_ptr, r.results_size, rex::memory::PageAccess::kReadWrite)) {
         why = "result buffer not writable";
       } else {
+        const uint32_t misses_before = t_meet_misses;
         const std::vector<meet::Entry> entries = s.store ? s.store->FindSessions({}) : std::vector<meet::Entry>{};
+        missed = t_meet_misses - misses_before;
+        if (missed != 0 && t_may_retry) {
+          // review m4 (R96): a file the listing could not read; ask again at a later frame step (rp_async.h Retry, at
+          // most kMaxRetries times) before answering with what was read. Nothing is written to the game now.
+          t_retry = true;
+          rp::LogLine(fmt::format("stand-in session_search: the store's read missed {} file(s): asked again at a later "
+                                  "frame (try {} of {})",
+                                  missed, t_retries + 1, async::kMaxRetries));
+          return session::kSuccess;
+        }
         found = entries.size();
         std::vector<session::Session> sessions;
         for (const meet::Entry& e : entries) {
@@ -889,9 +907,10 @@ uint32_t SessionSearch(uint32_t buffer) {
     why = "internal error";
   }
   rp::LogLine(fmt::format("stand-in session_search: results={} [{}] found={} own={} unreadable={}{} over={} no_room={} "
-                          "max={} size={:#x} at=@{} -> {:#x}{}",
+                          "max={} size={:#x} at=@{}{} -> {:#x}{}",
                           reply.ids.size(), ids, found, reply.own, unreadable, first_unreadable, reply.over_count,
-                          reply.no_room, r.num_results, r.results_size, Hex8(r.results_ptr), code,
+                          reply.no_room, r.num_results, r.results_size, Hex8(r.results_ptr),
+                          missed || t_retries ? fmt::format(" missed={} tries={}", missed, t_retries + 1) : "", code,
                           why.empty() ? "" : " (" + why + ")"));
   return code;
 }
@@ -1105,8 +1124,47 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
 //   stand-in async done: <app>:<message> @<overlapped> +<frames since the call> frames -> 0x<code>[ (<why>)][ <diag>]
 void Complete(const async::Request& r, uint32_t frame) {
   State& s = St();
+  // Review m4 (R96): the search may ask again (rp_async.h Retry) while its retries are below kMaxRetries
+  t_may_retry = r.app == session::kApp && r.message == session::kSearch && r.retries < async::kMaxRetries;
+  t_retries = r.retries;
+  t_retry = false;
   uint32_t code = XmsgHook(r.app, r.message, r.copy, r.length).value_or(async::kRefused);
+  const bool again = t_retry;
+  t_may_retry = t_retry = false;
+  t_retries = 0;
   std::string why;
+  if (again) {
+    // in place of Finish: pending again (its copy kept), or, if a cancel or a newer start came while it ran, as Finish
+    //   stand-in async again: <app>:<message> @<overlapped> +<n> frames: asked again in 1 frame (retry <k> of 3)
+    async::Retried retried;
+    {
+      std::lock_guard<std::mutex> olock(s.overlapped_mu);
+      {
+        std::lock_guard<std::mutex> lock(s.mu);
+        retried = s.pending.Retry(r, frame);
+      }
+      if (retried == async::Retried::kCancelled) {
+        const async::Completion c = async::CancelledCompletion();
+        auto* ks = rex::system::kernel_state();
+        if (ks && Mapped(r.overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) {
+          ks->CompleteOverlappedEx(r.overlapped, c.result, c.extended, c.length);
+        }
+      }
+    }
+    if (retried == async::Retried::kRequeued) {
+      rp::LogLine(fmt::format("stand-in async again: {:X}:{:08X} @{} +{} frames: asked again in {} frame (retry {} of {})",
+                              r.app, r.message, Hex8(r.overlapped), frame - r.call_frame, async::kRetryDelay,
+                              r.retries + 1, async::kMaxRetries));
+      return;
+    }
+    FreeCopy(r.copy);
+    rp::LogLine(fmt::format("stand-in async done: {:X}:{:08X} @{} +{} frames -> {}", r.app, r.message, Hex8(r.overlapped),
+                            frame - r.call_frame,
+                            retried == async::Retried::kCancelled
+                                ? fmt::format("{:#x} (cancelled while its answer ran)", async::kCancelled)
+                                : std::string("none (a newer request on the overlapped took its place: not completed)")));
+    return;
+  }
   {
     std::lock_guard<std::mutex> olock(s.overlapped_mu);
     async::Finished finished;
@@ -1338,7 +1396,10 @@ void Install(const Switch& sw) {
     // `log`. The constructor does no file I/O.
     try {
       s.store = new meet::Store(std::filesystem::path(std::u8string(sw.dir.begin(), sw.dir.end())), sw.stats_empty,
-                                [](std::string_view line) { rp::LogLine("stand-in meet: " + std::string(line)); });
+                                [](std::string_view line) {
+                                  ++t_meet_misses;  // called on the calling thread (rp_meet.h), for the search's m4
+                                  rp::LogLine("stand-in meet: " + std::string(line));
+                                });
     } catch (...) {
       s.store = nullptr;  // every store answer then logs "no store"
     }

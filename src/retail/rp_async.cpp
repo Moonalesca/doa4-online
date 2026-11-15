@@ -69,6 +69,21 @@ Finished Queue::Finish(const Request& r) {
   return cancelled ? Finished::kCancelled : Finished::kComplete;
 }
 
+Retried Queue::Retry(const Request& r, uint32_t frame) {
+  // as Finish finds it: the running entry equal to r is r itself; anything else there superseded it
+  const auto it = std::find_if(q_.begin(), q_.end(), [&](const Entry& p) { return p.running && p.r == r; });
+  if (it == q_.end()) return Retried::kSuperseded;
+  if (it->cancelled) {
+    q_.erase(it);
+    return Retried::kCancelled;
+  }
+  it->r.retries += 1;
+  it->r.call_frame = frame;
+  it->r.delay = kRetryDelay;
+  it->running = false;
+  return Retried::kRequeued;
+}
+
 Cancelled Queue::Cancel(uint32_t overlapped, std::optional<Request>* removed) {
   const auto it = std::find_if(q_.begin(), q_.end(), [&](const Entry& p) { return p.r.overlapped == overlapped; });
   if (it == q_.end()) return Cancelled::kNone;
