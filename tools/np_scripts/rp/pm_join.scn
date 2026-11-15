@@ -1,0 +1,25 @@
+# pm_join.scn: Task 7 round 3c of the retail DOA ONLINE proof, rung 5 rp7a_join (R100), 2026-11-14.
+# Pair, --rp on --diag, no answers file. Copy 1 hosts, copy 2 searches with QUICK MATCH while copy 1's session exists,
+# presses A (Join) once on the QUICK MATCH result page, and then both copies rest with no input (two copies in one room
+# expected: the plan's 30 seconds and more).
+# Copy 1 derived from pm_create.scn (through pm_lookup_join.scn): its path to the A on DOA ONLINE kept (START
+# F+1500..1505, LEFT F+1656..1659, shot F+1720, A F+1720..1723) and its path to the X "Create session" kept in order (A
+# on PLAYER MATCH, RIGHT, RIGHT, A on CREATE MATCH, X on the conditions screen). Changed against pm_lookup_join.scn: it
+# rests 680 frames on the online menu (A on PLAYER MATCH F+2404), 360 on QUICK MATCH (RIGHT F+2768), 340 on the second
+# item (RIGHT F+3112), 460 on CREATE MATCH (shot and A at F+3576), shot 100 after it (F+3680), 480 on the conditions
+# screen (shot and X at F+4160), then no input to the end of the run (no B), shots 100 frames after that X (F+4264) and
+# then at F+5723, F+6523 and F+7443, which are copy 2's three rest shots in copy 1's count (copy 2's F has been 15
+# against copy 1's 0 in every pair run so far): about 120, 920 and 1840 frames after copy 2's A on Join.
+# Copy 2 derived from pm_host.scn (through pm_lookup_join.scn): its path to the A on DOA ONLINE kept (as copy 1's), its
+# path to the A on QUICK MATCH kept in order (A on PLAYER MATCH, A on QUICK MATCH) and pm_lookup_join.scn's one A
+# (Join) on the result page kept. Changed against pm_lookup_join.scn: it rests 1560 frames on the online menu (A on
+# PLAYER MATCH F+3284) and 1992 on QUICK MATCH (shot and A at F+5280), so that this A lands about 1135 frames after
+# copy 1's X; then 300 frames on the result page with shots 100 and 300 after that A (F+5384, F+5584), then one A
+# (Join) F+5584..5587, then no input to the end of the run (no B), with shots 120, 920 and 1840 frames after the A on
+# Join (F+5708, F+6508, F+7428). Every press and shot lands at an exact frame counted from the frame F at which each
+# copy's session takes its request (out/np_log.txt "np_pad.on: 7443 frames from frame F", copy 2 7428).
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 680 -; 4 A; 360 -; 4 RIGHT; 340 -; 4 RIGHT; 460 -; shot; 4 A; 100 -; shot; 480 -; shot; 4 X; 100 -; shot; 1459 -; shot; 800 -; shot; 920 -; shot
+2 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 1560 -; 4 A; 1992 -; shot; 4 A; 100 -; shot; 200 -; shot; 4 A; 120 -; shot; 800 -; shot; 920 -; shot
+# The quits only have to come after each copy's last shot (frames is approximate: up to about 80 frames late).
+1 frames 7560
+both quit
