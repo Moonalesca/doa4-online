@@ -95,6 +95,7 @@ set(DEADORALIVE4_SOURCES
     src/retail/rp_net.cpp
     src/retail/rp_live.cpp
     src/retail/rp_gap.cpp
+    src/retail/rp_hash.cpp
 )
 
 if(WIN32)

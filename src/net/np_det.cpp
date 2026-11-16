@@ -79,6 +79,7 @@
 
 #include "generated/default/dead_or_alive_4_init.h"
 
+#include "../retail/rp_hash.h"
 #include "np_core.h"
 #include "np_det_internal.h"
 #include "np_session.h"
@@ -337,6 +338,10 @@ using namespace doa4::np::det;
 
 // sub_82334C60(state r3, seed r4): seeds one Mersenne Twister.
 REX_HOOK_RAW(sub_82334C60) {
+  // The retail proof's fight hash (rp_hash.h), first, whether or not the seed fix is on: it hashes before the original
+  // function runs and logs the game's own seed. Unarmed (every mode but DOA4_RP=on without DOA4_RP_HASH_SESSION) or any
+  // return address but the fight scene's: one comparison and out.
+  doa4::rp::hash::OnReseed(ctx.r3.u32, ctx.r4.u32, uint32_t(ctx.lr), base);
   if (doa4::np::Active() && On(kSeed)) {
     const uint32_t state = ctx.r3.u32;
     const uint32_t old_seed = ctx.r4.u32;

@@ -53,6 +53,7 @@
 #include "../doa4_tweaks.h"
 #include "../doa4_unlocks.h"
 #include "../doa4_update_notice.h"
+#include "../retail/rp_hash.h"
 #include "../retail/rp_switch.h"
 #include "np_core.h"
 #include "np_det.h"
@@ -1168,6 +1169,9 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
   // (1) the state entering f, and its checksum
   const double h0 = Now(s);
   HashRows(s, base, f);
+  // The retail proof's equality control (rp_hash.h, DOA4_RP_HASH_SESSION=1 only): the state entering f, the point whose
+  // digest and sweep rows both peers fold into the checksum they compare (so equal on both in a session that agrees).
+  doa4::rp::hash::OnSessionFrame(f, base);
   if (base[kFightState] == kFightRound) s.gate_open_frames.fetch_add(1);
   const uint32_t checksum = exec::FoldChecksum(int32_t(f), s.digest_row, s.sweep_row);
   const double h1 = Now(s);
@@ -1387,6 +1391,7 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
   // 1. Hash the state entering frame f.
   const double h0 = Now(s);
   HashRows(s, base, f);
+  doa4::rp::hash::OnSessionFrame(f, base);  // the retail proof's equality control (rp_hash.h), as in OnFrameOnline
   WriteRows(s, f);
   const double h1 = Now(s);
   bool dump = false;

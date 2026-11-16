@@ -34,6 +34,7 @@
 
 #include "../doa4_intro_skip.h"
 #include "rp_fold.h"
+#include "rp_hash.h"
 #include "rp_live.h"
 
 namespace doa4::rp {
@@ -100,6 +101,9 @@ void FlushLog() {
 void LogLine(std::string_view text) { WriteLine(text); }
 
 void OnFrame(uint8_t* base) {
+  // The fight hash's end step (rp_hash.h), before the log's gate: the equality control runs without DOA4_RP. Without a
+  // writer (both switches unset) it returns at once and reads nothing.
+  hash::OnFrame(base);
   if (!Lifted()) return;  // no log open: nothing to write, nothing installed
   const uint32_t frame = doa4::intro_skip::Frames();
   if (frame != 0 && frame % Fold::kPeriod == 0) FlushLog();  // N3: counts reach the file in every process
@@ -112,6 +116,9 @@ void AtStart() {
   const Switch& s = Get();
   if (!s.problem.empty()) REXLOG_INFO("[doa4][RP] switch refused: {}; running as the base build", s.problem);
   if (s.hash_session) REXLOG_INFO("[doa4][RP] hash-session control on (DOA4_RP_HASH_SESSION=1)");
+  // The fight hash (rp_hash.h): a writer only with DOA4_RP=on or DOA4_RP_HASH_SESSION=1; its file goes beside
+  // live_calls.log (DOA4_NP_DIR) and is created at its first line.
+  hash::Start(s, EnvValue("DOA4_NP_DIR"), [](std::string_view text) { REXLOG_INFO("{}", text); });
   if (s.mode == Mode::kOff) return;
 
   // No value may end the game here: a value that cannot be turned into a path is a refusal (M1).
