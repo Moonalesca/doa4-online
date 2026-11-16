@@ -90,7 +90,9 @@ void FlushLog();
 void LogLine(std::string_view text);
 
 // The game build only (rp_log.cpp): the frame hook's step, every game frame in every process (np_session.cpp's hook of
-// sub_824F4498, after the frame count): FlushLog every 600 frames, then the stand-in's frame step (rp_live.h).
+// sub_824F4498, after the frame count): first the fight hash's end step (rp_hash.h: end and match-end lines), which runs
+// without DOA4_RP too (the equality control, DOA4_RP_HASH_SESSION=1) and does nothing without a writer; then, only once
+// live_calls.log is open, FlushLog every 600 frames and the stand-in's frame step (rp_live.h).
 void OnFrame(uint8_t* base);
 
 }  // namespace doa4::rp

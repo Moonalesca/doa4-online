@@ -154,6 +154,8 @@ std::string Tok(const std::string& line, size_t i) {
   const Lines t = Tokens(line);
   return i < t.size() ? t[i] : std::string();
 }
+extern std::filesystem::path g_tmp;  // the run's own folder (main)
+std::string ReadAll(const std::filesystem::path& p);
 // The lines of `kind` ("h", "end", ...) in order.
 Lines Kind(const FakeSink& s, const std::string& kind) {
   Lines out;
@@ -285,9 +287,12 @@ void TestKeys() {
   m.U16(kS1 + 0x22, 0x5555);
   m.U16(kS1 + 0x24, 291);
   m.U16(kS1 + 0x26, 0x4444);
-  m.U16(0x830ACE22, 0x1111);
-  m.U16(0x830ACE24, 2700);
-  m.U16(0x830ACE26, 0x2222);
+  // the round timer: lis r10,-31989 (0x830B0000) and lhz r11,-12252(r10) at recomp.8.cpp:56824-56826, so 0x830AD024
+  // (np_runs/rp/t8/build/addr_sum.py); its neighbours hold other values
+  m.U16(0x830AD022, 0x1111);
+  m.U16(0x830AD024, 2700);
+  m.U16(0x830AD026, 0x2222);
+  m.U16(0x830ACE24, 0x3333);  // the address the first build brief gave: a writer reading it says 13107
   m.U8(0x830ACF85, 3);
   w.OnFrame(m);
   // the match end: won bytes at +3 with distinct neighbours, rounds to win 2 between 7 and 9, frames = netmatch +64
@@ -303,7 +308,7 @@ void TestKeys() {
     CHECK_EQ_STR(s.file[1], first);
     CHECK_EQ_STR(s.file[2], second);
     CHECK_EQ_STR(s.file[3], "end 1 1 winner=1 life=500,291 timer=2700 rounds=3\n");
-    CHECK_EQ_STR(s.file[4], "match-end 1 winner=0 frames=340 won=2,1 towin=2 cand=4\n");
+    CHECK_EQ_STR(s.file[4], "match-end 1 winner=0 frames=340 won=2,1 towin=2 cand=4 dropped=0\n");
   }
   // rule 10: the delay, once, on the match's first h line (the word at netmatch +14612, between 4 and 8)
   CHECK(s.logs.size() == 1 && s.logs[0] == "[doa4][RP] delay 6");
@@ -612,6 +617,57 @@ void TestNotAscending() {
                          "[doa4][RP] hash: match 1 frame 19 not after frame 20: not written"}));
   for (int i = 0; i < 30; ++i) Frame(w, m, 5);
   CHECK(s.logs.size() == 1 + 20);  // at most 20 such lines
+  // F2: the match-end line counts every dropped re-seed, past the twentieth log line: 2 + 30
+  EndMatch(w, m);
+  Lines me = Kind(s, "match-end");
+  CHECK(me.size() == 1 && Tok(me[0], 7) == "dropped=32" && Tokens(me[0]).size() == 8);
+  // the count restarts after the line: one repeat in match 2 gives 1, NOT 33
+  m.U32(kNm, 1);
+  Frame(w, m, 10);
+  Frame(w, m, 10);
+  EndMatch(w, m);
+  me = Kind(s, "match-end");
+  CHECK(me.size() == 2 && Tok(me[1], 7) == "dropped=1");
+}
+
+// ---- F3: an end line needs an h line since the last end OR match-end (the results frames are hashed) ----
+void TestEndAfterMatchEnd() {
+  FakeMemory m;
+  SetFight(m, 10);
+  FakeSink s;
+  h::Writer w(Retail(), &s);
+  Frame(w, m, 10);
+  EndRound(w, m);    // the match's last end line
+  Frame(w, m, 11);   // further h lines after it (the results frames)
+  Frame(w, m, 12);
+  EndMatch(w, m);    // then the match-end line
+  m.U8(0x830ACF85, 2);
+  w.OnFrame(m);
+  m.U8(0x830ACF85, 3);
+  w.OnFrame(m);      // a 2-to-3 with no new h line: no end line (a writer that keeps the count across the match-end
+                     // writes "end 2 1" here)
+  CHECK(Kind(s, "end").size() == 1 && Kind(s, "match-end").size() == 1 && Kind(s, "h").size() == 3);
+}
+
+// ---- F4: a file already present where the sink opens is replaced, not appended to ----
+void TestFileReplaced() {
+  const std::filesystem::path np = g_tmp / "f4_out";
+  std::filesystem::create_directories(np);
+  {
+    std::ofstream old(np / "rp_fight_hash.txt", std::ios::binary);
+    old << "regions side0 side1 gen\nh 7 70 0 0 0 0\nold tail\n";
+  }
+  FakeMemory m;
+  SetFight(m, 10);
+  {
+    h::FileSink sink(np.string(), [](std::string_view) {});
+    h::Writer w(Retail(), &sink);
+    Frame(w, m, 10);
+  }
+  const std::string text = ReadAll(np / "rp_fight_hash.txt");
+  size_t regions = 0;
+  for (size_t p = text.find("regions "); p != std::string::npos; p = text.find("regions ", p + 1)) ++regions;
+  CHECK(regions == 1 && text.rfind("regions side0 side1 gen\nh 1 10 ", 0) == 0 && text.find("old tail") == std::string::npos);
 }
 
 // ---- part B's gate: with both switches unset nothing is made, armed or read ----
@@ -658,7 +714,8 @@ void TestGate() {
   h::OnSessionFrame(5, nullptr);
   CHECK(logs.empty() && std::filesystem::is_empty(np));
   h::StopForTest();
-  // DOA4_RP=on with the equality control: OnReseed is not armed (null base again)
+  // DOA4_RP_HASH_SESSION=1 alone (DOA4_RP unset): a writer exists but OnReseed is not armed, so the fight site's call
+  // reads nothing (null base again) and creates no file
   h::Start(Parsed({{"DOA4_RP_HASH_SESSION", "1"}}), np, [&logs](std::string_view t) { logs.emplace_back(t); });
   h::OnReseed(kGen, 1, kFight, nullptr);
   CHECK(logs.empty() && std::filesystem::is_empty(np));
@@ -761,7 +818,7 @@ void ScriptedRun(const std::filesystem::path& np, std::optional<uint32_t> poke) 
       if (f == 20 && match == 0) EndRound(w, m);
     }
     m.U8(0x830ACFB9, uint8_t(match));
-    m.U16(0x830ACE24, uint16_t(1000 + match));
+    m.U16(0x830AD024, uint16_t(1000 + match));
     EndRound(w, m);
     EndMatch(w, m);
   }
@@ -819,6 +876,8 @@ int main(int argc, char** argv) {
   TestTransitions();
   TestSession();
   TestNotAscending();
+  TestEndAfterMatchEnd();
+  TestFileReplaced();
   TestGate();
   TestGameSide();
   TestRoundTrip(argc > 1 ? argv[1] : nullptr);

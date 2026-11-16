@@ -5,7 +5,8 @@
 //   h <match> <frame> <total> <side0> <side1> <gen> nm0=<n> g1=<0|1> g2=<8 hex> [mode=<n> seed=<8 hex> | mode=<n> src=session]
 //   raw <match> <frame> <240 hex of side0> <240 hex of side1>          (DOA4_RP_DIAG=1 only, after each h line)
 //   end <match> <round> winner=<n> life=<a>,<b> timer=<n> rounds=<n>
-//   match-end <match> winner=<0|1|2> frames=<n> won=<a>,<b> towin=<n> cand=<n>
+//   match-end <match> winner=<0|1|2> frames=<n> won=<a>,<b> towin=<n> cand=<n> dropped=<n>
+// (dropped: re-seeds not written by the ascending guard since the last match-end line or the file's start)
 // and the game's log gets `[doa4][RP] delay <n>` (a retail match's first h line), the poke's three lines and, at most once,
 // `[doa4][RP] rp_fight_hash.txt not opened: <why>`, and at most 20 times `[doa4][RP] hash: match <m> frame <f> not after
 // frame <l>: not written`.
@@ -61,7 +62,8 @@ inline constexpr uint32_t kFightStateByte = 0x830ACF85;  // u8: 2 a round being 
 inline constexpr uint32_t kRoundWinnerByte = 0x830ACFB9;  // u8: 0, 1, 2 for a draw (sub_823E3460)
 inline constexpr uint32_t kRoundCountByte = 0x830ACFBA;   // u8
 inline constexpr uint32_t kMatchWinnerCandidate = 0x830ACF84 + 52;  // u8, a candidate only (R113)
-inline constexpr uint32_t kRoundTimer = 0x830ACE24;  // u16: the round's frame counter
+// u16: the round's frame counter (lis r10,-31989; lhz r11,-12252(r10), recomp.8.cpp:56824-56826: 0x830B0000 - 0x2FDC)
+inline constexpr uint32_t kRoundTimer = 0x830AD024;
 inline constexpr uint32_t kRoundsToWin = 0x82FCC8E3;  // u8
 inline constexpr uint32_t kLifeOffset = 0x24;         // u16 in a side record
 inline constexpr uint32_t kWonOffset = 3;             // u8 in a side record
@@ -132,6 +134,7 @@ class Writer {
   bool poked_ = false;
   bool report_next_ = false;     // the next h line logs what the poked word reads
   int not_after_logged_ = 0;
+  uint64_t dropped_ = 0;         // re-seeds not written since the last match-end line or the file's start
 };
 
 // The bytes a region hashes into: XXH3_64bits, the hash np_session.cpp HashRows uses for its digest regions.

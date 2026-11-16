@@ -82,6 +82,7 @@ void Writer::Put(const std::string& line) { sink_->FileLine(line); }
 
 bool Writer::WriteH(uint32_t frame, const Regions& r, const std::string& keys, std::vector<std::string>* logs) {
   if (h_in_match_ > 0 && frame <= last_frame_) {  // the format: (match, frame) strictly ascending within a file
+    ++dropped_;  // every one, past the log's limit too: the match-end line's dropped= key
     if (not_after_logged_ < kNotAfterLogLimit) {
       ++not_after_logged_;
       logs->push_back("[doa4][RP] hash: match " + Dec(match_) + " frame " + Dec(frame) + " not after frame " +
@@ -205,7 +206,8 @@ void Writer::OnFrame(Memory& memory) {
         const int winner = (w0 && !w1) ? 0 : (w1 && !w0) ? 1 : 2;
         Put("match-end " + Dec(match_) + " winner=" + Dec(winner) + " frames=" + Dec(U32(memory, kNetmatchFrame)) +
             " won=" + Dec(won0) + "," + Dec(won1) + " towin=" + Dec(towin) + " cand=" +
-            Dec(U8(memory, kMatchWinnerCandidate)) + "\n");
+            Dec(U8(memory, kMatchWinnerCandidate)) + " dropped=" + Dec(dropped_) + "\n");
+        dropped_ = 0;
         if (match_ == 1 && config_.poke_frame && !poked_) {
           logs.push_back("[doa4][RP] poke: frame " + Dec(*config_.poke_frame) + " was not hashed");
         }
