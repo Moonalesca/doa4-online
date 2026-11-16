@@ -218,6 +218,45 @@ Triage rule for --diag runs: a diagnostic read checks the page's access and then
 in between can fault. A crash whose faulting address lies inside a diagnostic read is rerun without --diag before it is
 reported as the game's.
 
+The fight hash (from rp8a, src/retail/rp_hash.h; compared by tools/rp_compare.py)
+--------------------------------------------------------------------------------
+out/rp_fight_hash.txt (<DOA4_NP_DIR>/rp_fight_hash.txt), under --rp on, or in the equality control below, created at its
+first line, never before; ASCII, LF ends, each line flushed when written. Hex is lowercase.
+  regions side0 side1 gen                                        the first line, once
+  h <match> <frame> <total> <side0> <side1> <gen> nm0=<n> g1=<0|1> g2=<8 hex>
+                                                                 one per hashed fight frame; a match's first h line also
+                                                                 has mode=<n> seed=<8 hex> (src=session in the control)
+  raw <match> <frame> <240 hex: side0's bytes> <240 hex: side1's bytes>   under --diag only, after each h line
+  end <match> <round> winner=<n> life=<a>,<b> timer=<n> rounds=<n>
+  match-end <match> winner=<0|1|2> frames=<n> won=<a>,<b> towin=<n> cand=<n>
+Regions, each hashed on its own (XXH3_64bits of the plain bytes, 16 hex digits): side0 = 0x78 bytes at 0x83033B40, side1
+= 0x78 bytes at 0x83033BDC, gen = the gameplay generator's 2504 bytes at 0x833F7600; <total> is the same hash over the
+three hashes as 8 big-endian bytes each, in that order. An h line is written where the fight scene re-seeds the generator
+(the hook of sub_82334C60 at return address 0x82403F4C, before the original function; the game does this from netmatch
+frame 10 on, on frames that advance), <frame> = netmatch +64 (netmatch = 0x830C1CB0). Keys: nm0 = netmatch +0, g1 = bit 0
+of the word at 0x830C1B70, g2 = the word at 0x831A5F9C, mode = the byte at 0x83035CC0, seed = the seed the game passes
+(r4). A frame not after the match's last hashed frame is not written (see the log line below).
+end: on the first frame hook that sees the fight state byte 0x830ACF85 at 3 after 2, and only if an h line was written
+since the last end or match-end line; <round> counts the match's end lines from 1; winner = byte 0x830ACFB9, life = the
+u16 at each record's +0x24, timer = u16 0x830ACE24, rounds = byte 0x830ACFBA.
+match-end: on the first frame hook that sees netmatch +0 at 0 after non-zero, and only if an h line was written since the
+last match-end line (the select screens run the netmatch too); then <match> goes up by one. winner = 0 when side0 alone has
+the rounds to win, 1 when side1 alone has them, 2 otherwise; frames = netmatch +64; won = each record's byte at +3; towin =
+byte 0x82FCC8E3; cand = byte 0x830ACFB8 (a candidate for the game's own winner byte, not compared).
+The equality control, DOA4_RP_HASH_SESSION=1 (whatever DOA4_RP is; rp_pair.py removes every DOA4_ variable of its caller,
+so this is a run of our own netplay, tools/np_pair.py with --env-host and --env-joiner DOA4_RP_HASH_SESSION=1): h lines
+come from our own session's frame hook instead,
+right after its own digest row (the state entering session frame f), once per session frame while the fight state byte is
+2, with <frame> = the session frame; the re-seed hook writes none and nothing is poked; end and match-end as above.
+game.log lines of the fight hash:
+  "[doa4][RP] delay <n>"                                         a retail match's first h line: netmatch +14612
+  "[doa4][RP] poke: match 1 frame <f> side0 life <old> -> <new>" --poke F: on match 1's h line with frame F, after its
+                                                                 hashes, bit 0 of side0's life (u16 at 0x83033B64) flipped
+  "[doa4][RP] poke: next hashed frame <f2> reads <value>"        the next h line: what that life word holds there
+  "[doa4][RP] poke: frame <f> was not hashed"                    at match 1's match-end line, when no h line had frame F
+  "[doa4][RP] rp_fight_hash.txt not opened: <why>"               once, when the file cannot be created; no lines follow
+  "[doa4][RP] hash: match <m> frame <f> not after frame <l>: not written"   at most 20 times
+
 The verdict
 -----------
 <DIR>/NAME_pair.txt starts with the verdict line:
