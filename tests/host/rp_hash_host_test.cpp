@@ -1,0 +1,833 @@
+// Host test for the retail proof's fight hash (src/retail/rp_hash.h, rp_hash.cpp). Built and run by run_rp_hash_test.bat,
+// which passes the path of tools/rp_compare.py as the first argument (the round trip through the real reader).
+//
+// The rules (task-8-build-brief.md part A, rules 1 to 10; the file's shape: rp-fight-hash-format.md section 1):
+//  1 the file is created at its first line, `regions side0 side1 gen` first, LF only, each line whole in one write;
+//  2 three regions hashed on their own (XXH3_64bits of the plain bytes, 16 lowercase hex), <total> over the three hashes
+//    as 8 big-endian bytes each;
+//  3 an h line from OnReseed only for generator 0x833F7600 and return address 0x82403F4C with the retail switch on and
+//    the equality control off, hashed before the original function; keys nm0, g1, g2, and on a match's first h line
+//    mode and seed;
+//  4 the match number goes up when a match-end line is written; 5 end lines (fight state 3 after 2, only if an h line
+//    since the last end or match-end); 6 match-end lines (netmatch +0 at 0 after non-zero, only if an h line since the
+//    last match-end); 7 raw lines under diag only; 8 the equality control; 9 the poke; 10 the delay line.
+// Each check's comment names the likeliest wrong implementation it excludes.
+
+#include "../../src/retail/rp_hash.h"
+
+#define XXH_INLINE_ALL
+#include <xxhash.h>
+
+#include <windows.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <process.h>
+
+static int g_checks = 0;
+static int g_failures = 0;
+#define CHECK(cond)                                               \
+  do {                                                            \
+    ++g_checks;                                                   \
+    if (!(cond)) {                                                \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      std::fflush(stdout);                                        \
+      ++g_failures;                                               \
+    }                                                             \
+  } while (0)
+#define CHECK_EQ_STR(a, b)                                                                                     \
+  do {                                                                                                         \
+    ++g_checks;                                                                                                \
+    const std::string a_ = (a), b_ = (b);                                                                      \
+    if (a_ != b_) {                                                                                            \
+      std::printf("FAIL %s:%d: %s == %s\n  got  [%s]\n  want [%s]\n", __FILE__, __LINE__, #a, #b, a_.c_str(), \
+                  b_.c_str());                                                                                 \
+      std::fflush(stdout);                                                                                     \
+      ++g_failures;                                                                                            \
+    }                                                                                                          \
+  } while (0)
+
+namespace h = doa4::rp::hash;
+using doa4::rp::Switch;
+using Lines = std::vector<std::string>;
+
+// Literals from the generated code, never from the constants under test (recomp lines in the report).
+constexpr uint32_t kGen = 0x833F7600;        // recomp.9.cpp:66436 (lis r10,-31937; addi r3,r10,30208)
+constexpr uint32_t kFight = 0x82403F4C;      // recomp.9.cpp:66444 (ctx.lr = 0x82403F4C)
+constexpr uint32_t kSetup = 0x82521608;      // task-8-read-a.md table: match setup
+constexpr uint32_t kStartup = 0x82A38764;    // task-8-read-a.md table: start-up
+constexpr uint32_t kOtherLr = 0x82A18350;    // a seeding of another generator (0x8321B198)
+constexpr uint32_t kS0 = 0x83033B40, kS1 = 0x83033BDC, kNm = 0x830C1CB0;
+
+struct FakeMemory final : h::Memory {
+  std::unordered_map<uint32_t, uint8_t> bytes;
+  int reads = 0;
+  int writes = 0;
+  std::vector<std::pair<uint32_t, std::vector<uint8_t>>> written;
+  uint8_t Get(uint32_t a) const {
+    auto it = bytes.find(a);
+    return it == bytes.end() ? 0 : it->second;
+  }
+  void Read(uint32_t address, uint8_t* out, uint32_t length) override {
+    ++reads;
+    for (uint32_t i = 0; i < length; ++i) out[i] = Get(address + i);
+  }
+  void Write(uint32_t address, const uint8_t* in, uint32_t length) override {
+    ++writes;
+    written.push_back({address, std::vector<uint8_t>(in, in + length)});
+    for (uint32_t i = 0; i < length; ++i) bytes[address + i] = in[i];
+  }
+  void U8(uint32_t a, uint8_t v) { bytes[a] = v; }
+  void U16(uint32_t a, uint16_t v) { bytes[a] = uint8_t(v >> 8), bytes[a + 1] = uint8_t(v); }
+  void U32(uint32_t a, uint32_t v) {
+    for (int i = 0; i < 4; ++i) bytes[a + i] = uint8_t(v >> (24 - 8 * i));
+  }
+  void Fill(uint32_t a, uint32_t n, uint32_t salt) {
+    for (uint32_t i = 0; i < n; ++i) bytes[a + i] = uint8_t((i * 131u + salt * 29u + (i >> 3) + salt * i) & 0xFF);
+  }
+  std::vector<uint8_t> Range(uint32_t a, uint32_t n) const {
+    std::vector<uint8_t> v(n);
+    for (uint32_t i = 0; i < n; ++i) v[i] = Get(a + i);
+    return v;
+  }
+};
+
+struct FakeSink final : h::Sink {
+  Lines file;  // each FileLine call as given (with its LF)
+  Lines logs;
+  void FileLine(std::string_view line) override { file.emplace_back(line); }
+  void GameLog(std::string_view text) override { logs.emplace_back(text); }
+};
+
+std::string Hex16(uint64_t v) {
+  char b[17];
+  std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(v));
+  return b;
+}
+std::string HashOf(const std::vector<uint8_t>& v) { return Hex16(XXH3_64bits(v.data(), v.size())); }
+std::string HexOf(const std::vector<uint8_t>& v) {
+  std::string s;
+  char b[3];
+  for (uint8_t x : v) std::snprintf(b, sizeof b, "%02x", x), s += b;
+  return s;
+}
+// The test's own <total>: XXH3 over the three hashes as 8 big-endian bytes each.
+std::string TotalOf(const std::vector<uint8_t>& s0, const std::vector<uint8_t>& s1, const std::vector<uint8_t>& g) {
+  uint8_t buf[24];
+  const uint64_t hs[3] = {XXH3_64bits(s0.data(), s0.size()), XXH3_64bits(s1.data(), s1.size()),
+                          XXH3_64bits(g.data(), g.size())};
+  for (int k = 0; k < 3; ++k)
+    for (int i = 0; i < 8; ++i) buf[k * 8 + i] = uint8_t(hs[k] >> (56 - 8 * i));
+  return Hex16(XXH3_64bits(buf, 24));
+}
+// The h line the test expects for the memory as it is now (no keys).
+std::string HHead(const FakeMemory& m, uint32_t match, uint32_t frame) {
+  const auto s0 = m.Range(kS0, 0x78), s1 = m.Range(kS1, 0x78), g = m.Range(kGen, 2504);
+  return "h " + std::to_string(match) + " " + std::to_string(frame) + " " + TotalOf(s0, s1, g) + " " + HashOf(s0) + " " +
+         HashOf(s1) + " " + HashOf(g);
+}
+Lines Tokens(std::string line) {
+  if (!line.empty() && line.back() == '\n') line.pop_back();
+  Lines t;
+  size_t p = 0;
+  while (true) {
+    size_t q = line.find(' ', p);
+    t.push_back(line.substr(p, q - p));
+    if (q == std::string::npos) break;
+    p = q + 1;
+  }
+  return t;
+}
+// Token i of a line, or "" when it has fewer (no check may raise: T1.7).
+std::string Tok(const std::string& line, size_t i) {
+  const Lines t = Tokens(line);
+  return i < t.size() ? t[i] : std::string();
+}
+// The lines of `kind` ("h", "end", ...) in order.
+Lines Kind(const FakeSink& s, const std::string& kind) {
+  Lines out;
+  for (const std::string& l : s.file)
+    if (l.rfind(kind + " ", 0) == 0) out.push_back(l);
+  return out;
+}
+
+// A fight in progress: three regions with distinct bytes, netmatch running at `frame`, state 2.
+void SetFight(FakeMemory& m, uint32_t frame) {
+  m.Fill(kS0, 0x78, 1);
+  m.Fill(kS1, 0x78, 2);
+  m.Fill(kGen, 2504, 3);
+  m.U16(kS0 + 0x24, 501);
+  m.U16(kS1 + 0x24, 291);
+  m.U32(kNm, 1);
+  m.U32(kNm + 64, frame);
+  m.U32(kNm + 14612, 6);
+  m.U32(0x830C1B70, 0);
+  m.U32(0x831A5F9C, 0);
+  m.U8(0x83035CC0, 7);
+  m.U8(0x830ACF85, 2);
+}
+// One frame of a retail match: the frame hook's step, then the fight scene's re-seed at `frame`.
+void Frame(h::Writer& w, FakeMemory& m, uint32_t frame, uint32_t seed = 0x0BADF00D) {
+  w.OnFrame(m);
+  m.U32(kNm + 64, frame);
+  w.OnReseed(kGen, seed, kFight, m);
+}
+void EndRound(h::Writer& w, FakeMemory& m) {
+  m.U8(0x830ACF85, 3);
+  w.OnFrame(m);
+  m.U8(0x830ACF85, 1);
+  w.OnFrame(m);
+  m.U8(0x830ACF85, 2);
+}
+void EndMatch(h::Writer& w, FakeMemory& m) {
+  m.U32(kNm, 0);
+  w.OnFrame(m);
+}
+h::Config Retail() {
+  h::Config c;
+  c.retail = true;
+  return c;
+}
+
+// ---- rule 3: the three keys of OnReseed ----
+void TestSites() {
+  struct Call {
+    uint32_t state, lr;
+  };
+  // Each of these must write nothing and read nothing: a check of the generator alone (the setup and start-up sites seed
+  // it too), of the return address alone (other generators from that site cannot occur, but a wrong generator must
+  // still be refused), or a neighbouring return address (the bl itself, 0x82403F48).
+  const Call none[] = {{kGen, kSetup}, {kGen, kStartup}, {0x8321B198, kFight}, {0x83420020, kFight},
+                       {kGen, kOtherLr}, {kGen, 0x82403F48}, {kGen, 0x82403F50}};
+  for (const Call& c : none) {
+    FakeMemory m;
+    SetFight(m, 20);
+    FakeSink s;
+    h::Writer w(Retail(), &s);
+    w.OnReseed(c.state, 1, c.lr, m);
+    CHECK(s.file.empty() && s.logs.empty() && m.reads == 0);
+  }
+  FakeMemory m;
+  SetFight(m, 20);
+  FakeSink s;
+  h::Writer w(Retail(), &s);
+  w.OnReseed(kGen, 1, kFight, m);
+  CHECK(s.file.size() == 2 && s.file[0] == "regions side0 side1 gen\n" && s.file[1].rfind("h 1 20 ", 0) == 0);
+  // the retail switch off: nothing (a writer that ignored config.retail would write)
+  FakeSink s2;
+  h::Writer off(h::Config{}, &s2);
+  off.OnReseed(kGen, 1, kFight, m);
+  CHECK(s2.file.empty() && !off.Enabled());
+}
+
+// ---- rule 3: hashed before the original function ----
+void TestHashBefore() {
+  FakeMemory m;
+  SetFight(m, 10);
+  FakeSink s;
+  h::Writer w(Retail(), &s);
+  const auto before = m.Range(kGen, 2504);
+  w.OnReseed(kGen, 5, kFight, m);
+  m.Fill(kGen, 2504, 4);  // what the original function does to the generator after the hook
+  const auto after = m.Range(kGen, 2504);
+  CHECK(HashOf(before) != HashOf(after));  // fixture precondition
+  w.OnFrame(m);           // the next frame hook: a writer that hashes late would see `after`
+  const Lines hl = Kind(s, "h");
+  CHECK(hl.size() == 1 && Tokens(hl[0]).size() >= 7 && Tok(hl[0], 6) == HashOf(before));
+}
+
+// ---- rules 2, 3, 5, 6, 10: every key against bytes the test sets ----
+void TestKeys() {
+  FakeMemory m;
+  SetFight(m, 333);
+  m.U32(kNm, 3);
+  m.U32(kNm + 4, 8);           // a neighbour of nm0
+  m.U32(kNm + 60, 999);        // neighbours of the frame
+  m.U32(kNm + 68, 777);
+  m.U32(0x830C1B70, 0x01000000);  // bit 0 of the BYTE at 0x830C1B70 set, bit 0 of the WORD clear: g1=0
+  m.U32(0x831A5F98, 0x11111111);
+  m.U32(0x831A5F9C, 0x1234ABCD);
+  m.U32(0x831A5FA0, 0x22222222);
+  m.U8(0x83035CBF, 5);
+  m.U8(0x83035CC1, 9);
+  m.U32(kNm + 14608, 4);
+  m.U32(kNm + 14616, 8);
+  FakeSink s;
+  h::Writer w(Retail(), &s);
+  // fixture: the two sides hash differently (a swapped side turns the line checks below red)
+  CHECK(HashOf(m.Range(kS0, 0x78)) != HashOf(m.Range(kS1, 0x78)));
+  w.OnFrame(m);
+  w.OnReseed(kGen, 0x0BADF00D, kFight, m);
+  const std::string first = HHead(m, 1, 333) + " nm0=3 g1=0 g2=1234abcd mode=7 seed=0badf00d\n";
+  m.U32(kNm + 64, 334);
+  m.U32(0x830C1B70, 0x00000001);  // the word's bit 0: g1=1
+  w.OnFrame(m);
+  w.OnReseed(kGen, 0x0BADF00D, kFight, m);
+  const std::string second = HHead(m, 1, 334) + " nm0=3 g1=1 g2=1234abcd\n";
+  // the round end: winner 1 between the candidate (+52 = 4) and the round count (+54 = 3); lives as big-endian u16
+  m.U8(0x830ACFB8, 4);
+  m.U8(0x830ACFB9, 1);
+  m.U8(0x830ACFBA, 3);
+  m.U16(kS0 + 0x22, 0x7777);
+  m.U16(kS0 + 0x24, 500);
+  m.U16(kS0 + 0x26, 0x6666);
+  m.U16(kS1 + 0x22, 0x5555);
+  m.U16(kS1 + 0x24, 291);
+  m.U16(kS1 + 0x26, 0x4444);
+  m.U16(0x830ACE22, 0x1111);
+  m.U16(0x830ACE24, 2700);
+  m.U16(0x830ACE26, 0x2222);
+  m.U8(0x830ACF85, 3);
+  w.OnFrame(m);
+  // the match end: won bytes at +3 with distinct neighbours, rounds to win 2 between 7 and 9, frames = netmatch +64
+  m.U8(kS0 + 2, 0x55), m.U8(kS0 + 3, 2), m.U8(kS0 + 4, 0x66);
+  m.U8(kS1 + 2, 0x44), m.U8(kS1 + 3, 1), m.U8(kS1 + 4, 0x33);
+  m.U8(0x82FCC8E2, 7), m.U8(0x82FCC8E3, 2), m.U8(0x82FCC8E4, 9);
+  m.U32(kNm + 64, 340);
+  m.U32(kNm, 0);
+  w.OnFrame(m);
+  CHECK(s.file.size() == 5);
+  if (s.file.size() == 5) {
+    CHECK_EQ_STR(s.file[0], "regions side0 side1 gen\n");
+    CHECK_EQ_STR(s.file[1], first);
+    CHECK_EQ_STR(s.file[2], second);
+    CHECK_EQ_STR(s.file[3], "end 1 1 winner=1 life=500,291 timer=2700 rounds=3\n");
+    CHECK_EQ_STR(s.file[4], "match-end 1 winner=0 frames=340 won=2,1 towin=2 cand=4\n");
+  }
+  // rule 10: the delay, once, on the match's first h line (the word at netmatch +14612, between 4 and 8)
+  CHECK(s.logs.size() == 1 && s.logs[0] == "[doa4][RP] delay 6");
+}
+
+// ---- rule 2: <total>, and the hash function pinned ----
+void TestTotal() {
+  // XXH3_64bits of no bytes, seed 0 (xxHash's own sanity value): the function is XXH3, not XXH64 or a seeded XXH3
+  CHECK(h::RegionHash(nullptr, 0) == 0x2D06800538D394C2ull);
+  const uint8_t abc[3] = {'a', 'b', 'c'};
+  CHECK(h::RegionHash(abc, 3) == XXH3_64bits(abc, 3));
+  const uint64_t hs[3] = {0x0102030405060708ull, 0x1112131415161718ull, 0x2122232425262728ull};
+  uint8_t be[24];
+  for (int k = 0; k < 3; ++k)
+    for (int i = 0; i < 8; ++i) be[k * 8 + i] = uint8_t(hs[k] >> (56 - 8 * i));
+  uint8_t le[24];
+  std::memcpy(le, hs, 24);
+  CHECK(XXH3_64bits(be, 24) != XXH3_64bits(le, 24));  // fixture: the byte order matters
+  CHECK(h::TotalHash(hs) == XXH3_64bits(be, 24));      // NOT the little-endian bytes, NOT another order
+  const uint64_t swapped[3] = {hs[1], hs[0], hs[2]};
+  CHECK(h::TotalHash(swapped) != h::TotalHash(hs));
+  // and on a written line (HHead computes it the test's own way)
+  FakeMemory m;
+  SetFight(m, 12);
+  FakeSink s;
+  h::Writer w(Retail(), &s);
+  w.OnReseed(kGen, 1, kFight, m);
+  CHECK(s.file.size() == 2 && s.file[1].rfind(HHead(m, 1, 12) + " ", 0) == 0);
+}
+
+// ---- rules 1, 5, 6: no file from end or match-end conditions alone ----
+void TestNoFileWithoutH() {
+  for (int mode = 0; mode < 2; ++mode) {
+    FakeMemory m;
+    SetFight(m, 50);
+    FakeSink s;
+    h::Config c;
+    (mode ? c.session : c.retail) = true;
+    h::Writer w(c, &s);
+    w.OnFrame(m);  // sees state 2, netmatch +0 at 1
+    m.U8(0x830ACF85, 3);
+    w.OnFrame(m);  // 3 after 2: no h line, no end line
+    m.U32(kNm, 0);
+    w.OnFrame(m);  // 0 after non-zero: no h line, no match-end line
+    CHECK(s.file.empty() && s.logs.empty());
+  }
+}
+
+// ---- rules 4, 6: the select screens' 0-after-non-zero with no h line ----
+void TestSelectCycle() {
+  FakeMemory m;
+  SetFight(m, 10);
+  FakeSink s;
+  h::Writer w(Retail(), &s);
+  Frame(w, m, 10);
+  Frame(w, m, 11);
+  EndRound(w, m);
+  EndMatch(w, m);
+  // the select screens: the netmatch runs (+0 non-zero) and stops again; a round state may pass 2 -> 3 too
+  m.U32(kNm, 3);
+  w.OnFrame(m);
+  m.U8(0x830ACF85, 2);
+  w.OnFrame(m);
+  m.U8(0x830ACF85, 3);
+  w.OnFrame(m);
+  m.U32(kNm, 0);
+  w.OnFrame(m);
+  CHECK(Kind(s, "match-end").size() == 1 && Kind(s, "end").size() == 1);
+  // the next match: number 2, not 3 (a writer counting every 0-after-non-zero says 3)
+  m.U32(kNm, 1);
+  m.U8(0x830ACF85, 2);
+  Frame(w, m, 10);
+  const Lines hl = Kind(s, "h");
+  CHECK(hl.size() == 3 && hl[2].rfind("h 2 10 ", 0) == 0);
+}
+
+// ---- rules 4, 5, 6: two matches in one file ----
+void TestTwoMatches() {
+  FakeMemory m;
+  SetFight(m, 10);
+  FakeSink s;
+  h::Writer w(Retail(), &s);
+  for (uint32_t f = 10; f <= 14; ++f) Frame(w, m, f, 0x100 + f);
+  EndRound(w, m);
+  for (uint32_t f = 15; f <= 17; ++f) Frame(w, m, f);
+  EndRound(w, m);
+  EndMatch(w, m);
+  m.U32(kNm, 3);
+  for (uint32_t f = 10; f <= 12; ++f) Frame(w, m, f, 0x200 + f);
+  EndRound(w, m);
+  EndMatch(w, m);
+  Lines heads;
+  for (const std::string& l : s.file) {
+    const Lines t = Tokens(l);
+    heads.push_back(t[0] + (t.size() > 1 ? " " + t[1] : "") + (t[0] == "end" && t.size() > 2 ? " " + t[2] : "") +
+                    (t[0] == "h" && t.size() > 2 ? " " + t[2] : ""));
+  }
+  const Lines want = {"regions side0", "h 1 10", "h 1 11", "h 1 12", "h 1 13", "h 1 14", "end 1 1", "h 1 15", "h 1 16",
+                      "h 1 17",        "end 1 2", "match-end 1", "h 2 10", "h 2 11", "h 2 12", "end 2 1", "match-end 2"};
+  CHECK(heads == want);  // NOT "end 2 3" (rounds not restarted), NOT "h 1 10" twice (match not counted)
+  // each match's first h line carries mode and seed, the others do not; the delay is logged once per match
+  const Lines hl = Kind(s, "h");
+  CHECK(hl.size() == 11);
+  if (hl.size() == 11) {
+    CHECK(Tokens(hl[0]).size() == 12 && Tok(hl[0], 11) == "seed=0000010a");
+    CHECK(Tokens(hl[1]).size() == 10 && Tokens(hl[7]).size() == 10 && Tokens(hl[9]).size() == 10);
+    CHECK(Tokens(hl[8]).size() == 12 && Tok(hl[8], 11) == "seed=0000020a");
+  }
+  CHECK(s.logs == Lines({"[doa4][RP] delay 6", "[doa4][RP] delay 6"}));
+}
+
+// ---- rule 6: the winner of a match ----
+void TestWinner() {
+  struct Row {
+    uint8_t a, b, towin;
+    int want;
+  };
+  // >= the rounds to win, alone; NOT a comparison of the two counts (2:2 and 1:1), NOT '>' (2:1 with two to win)
+  const Row rows[] = {{2, 1, 2, 0}, {1, 2, 2, 1}, {2, 2, 2, 2}, {1, 1, 2, 2}, {3, 2, 3, 0}, {2, 3, 3, 1}, {2, 1, 3, 2},
+                      {0, 0, 2, 2}};
+  for (const Row& r : rows) {
+    FakeMemory m;
+    SetFight(m, 10);
+    FakeSink s;
+    h::Writer w(Retail(), &s);
+    Frame(w, m, 10);
+    m.U8(kS0 + 3, r.a);
+    m.U8(kS1 + 3, r.b);
+    m.U8(0x82FCC8E3, r.towin);
+    EndMatch(w, m);
+    const Lines me = Kind(s, "match-end");
+    CHECK(me.size() == 1 && Tokens(me[0]).size() > 2 && Tok(me[0], 2) == "winner=" + std::to_string(r.want));
+  }
+}
+
+// ---- rule 7: raw lines under diag only ----
+void TestRaw() {
+  for (int diag = 0; diag < 2; ++diag) {
+    FakeMemory m;
+    SetFight(m, 10);
+    FakeSink s;
+    h::Config c = Retail();
+    c.diag = diag != 0;
+    h::Writer w(c, &s);
+    Frame(w, m, 10);
+    Frame(w, m, 11);
+    const Lines raw = Kind(s, "raw");
+    if (!diag) {
+      CHECK(raw.empty() && s.file.size() == 3);
+    } else {
+      const std::string want = "raw 1 11 " + HexOf(m.Range(kS0, 0x78)) + " " + HexOf(m.Range(kS1, 0x78)) + "\n";
+      CHECK(s.file.size() == 5 && s.file[3].rfind("h 1 11 ", 0) == 0 && s.file[4] == want);
+      CHECK(raw.size() == 2 && Tokens(raw[0]).size() == 5 && Tok(raw[0], 3).size() == 240);
+    }
+  }
+}
+
+// ---- rule 9: the poke ----
+void TestPoke() {
+  FakeMemory m;
+  SetFight(m, 10);  // side0 life 501 (odd: XOR gives 500, an add gives 502)
+  FakeSink s;
+  h::Config c = Retail();
+  c.poke_frame = 12;
+  h::Writer w(c, &s);
+  const auto unpoked = m.Range(kS0, 0x78);
+  for (uint32_t f = 10; f <= 14; ++f) Frame(w, m, f);
+  const Lines hl = Kind(s, "h");
+  CHECK(hl.size() == 5);
+  if (hl.size() == 5) {
+    CHECK(Tok(hl[1], 4) == HashOf(unpoked) && Tok(hl[2], 4) == HashOf(unpoked));  // frame 12: the unpoked bytes
+    CHECK(Tok(hl[3], 4) != HashOf(unpoked));                                         // frame 13 differs
+    CHECK(Tok(hl[3], 4) == HashOf(m.Range(kS0, 0x78)));
+    CHECK(Tok(hl[3], 5) == Tok(hl[2], 5));  // side1 untouched
+  }
+  CHECK(m.writes == 1 && m.written.size() == 1 && m.written[0].first == kS0 + 0x24 &&
+        m.written[0].second == std::vector<uint8_t>({0x01, 0xF4}));
+  CHECK(s.logs == Lines({"[doa4][RP] delay 6", "[doa4][RP] poke: match 1 frame 12 side0 life 501 -> 500",
+                         "[doa4][RP] poke: next hashed frame 13 reads 500"}));
+  // once: frame 12 of match 2 is not poked, and a hashed poke frame logs no "was not hashed"
+  EndMatch(w, m);
+  m.U32(kNm, 1);
+  for (uint32_t f = 10; f <= 13; ++f) Frame(w, m, f);
+  EndMatch(w, m);
+  CHECK(m.writes == 1 && s.logs.size() == 4 && s.logs[3] == "[doa4][RP] delay 6");
+}
+
+void TestPokeNotHashed() {
+  FakeMemory m;
+  SetFight(m, 10);
+  FakeSink s;
+  h::Config c = Retail();
+  c.poke_frame = 7;  // frames 0 to 9 are never hashed
+  h::Writer w(c, &s);
+  Frame(w, m, 10);
+  Frame(w, m, 11);
+  EndMatch(w, m);
+  m.U32(kNm, 1);
+  Frame(w, m, 10);
+  EndMatch(w, m);  // match 2's end: no second line
+  CHECK(m.writes == 0);
+  CHECK(s.logs == Lines({"[doa4][RP] delay 6", "[doa4][RP] poke: frame 7 was not hashed", "[doa4][RP] delay 6"}));
+  // match 1 ends before the poke frame and match 2 reaches it: still nothing poked (match 1 only)
+  FakeMemory m2;
+  SetFight(m2, 10);
+  FakeSink s2;
+  c.poke_frame = 11;
+  h::Writer w2(c, &s2);
+  Frame(w2, m2, 10);
+  EndMatch(w2, m2);
+  m2.U32(kNm, 1);
+  for (uint32_t f = 10; f <= 12; ++f) Frame(w2, m2, f);
+  CHECK(m2.writes == 0 && Kind(s2, "h").size() == 4);
+  CHECK(s2.logs == Lines({"[doa4][RP] delay 6", "[doa4][RP] poke: frame 11 was not hashed", "[doa4][RP] delay 6"}));
+}
+
+// ---- rule 5: the end needs the state seen at 2 first; rule 6: the match-end needs netmatch +0 seen non-zero ----
+void TestTransitions() {
+  // h lines written while the frame hook sees state 1, then 3 with no 2 between: no end line
+  FakeMemory m;
+  SetFight(m, 10);
+  m.U8(0x830ACF85, 1);
+  FakeSink s;
+  h::Writer w(Retail(), &s);
+  Frame(w, m, 10);
+  Frame(w, m, 11);
+  m.U8(0x830ACF85, 3);
+  w.OnFrame(m);
+  CHECK(Kind(s, "h").size() == 2 && Kind(s, "end").empty());
+  // and the state staying at 3 for several frames after a 2 gives one end line, not one per frame
+  m.U8(0x830ACF85, 2);
+  Frame(w, m, 12);
+  m.U8(0x830ACF85, 3);
+  w.OnFrame(m);
+  Frame(w, m, 13);
+  w.OnFrame(m);
+  CHECK(Kind(s, "end").size() == 1);
+  // the equality control with netmatch +0 at 0 throughout (our own session runs no netmatch): no match-end line
+  FakeMemory q;
+  SetFight(q, 10);
+  q.U32(kNm, 0);
+  FakeSink t;
+  h::Config c;
+  c.session = true;
+  h::Writer v(c, &t);
+  for (uint32_t f = 1; f <= 5; ++f) {
+    v.OnFrame(q);
+    v.OnSessionFrame(f, q);
+  }
+  v.OnFrame(q);
+  CHECK(Kind(t, "h").size() == 5 && Kind(t, "match-end").empty());
+}
+
+// ---- rule 8: the equality control ----
+void TestSession() {
+  for (int with_retail = 0; with_retail < 2; ++with_retail) {
+    FakeMemory m;
+    SetFight(m, 10);
+    m.U8(0x830ACF85, 1);
+    FakeSink s;
+    h::Config c;
+    c.session = true;
+    c.retail = with_retail != 0;  // DOA4_RP=on as well: OnReseed still writes nothing
+    c.poke_frame = 101;           // ignored in this mode
+    h::Writer w(c, &s);
+    w.OnReseed(kGen, 1, kFight, m);
+    CHECK(s.file.empty() && m.reads == 0);
+    w.OnFrame(m);
+    w.OnSessionFrame(100, m);  // state 1: nothing
+    CHECK(s.file.empty());
+    m.U8(0x830ACF85, 2);
+    w.OnFrame(m);
+    w.OnSessionFrame(101, m);
+    m.U32(kNm + 64, 55);  // the netmatch frame is not the session frame
+    w.OnFrame(m);
+    w.OnSessionFrame(102, m);
+    w.OnReseed(kGen, 1, kFight, m);
+    m.U8(0x830ACF85, 3);
+    w.OnFrame(m);
+    w.OnSessionFrame(103, m);  // state 3: no h line
+    CHECK(s.file.size() == 4);
+    if (s.file.size() == 4) {
+      CHECK(s.file[1].rfind("h 1 101 ", 0) == 0 && s.file[2].rfind(HHead(m, 1, 102) + " ", 0) == 0);
+      const Lines t = Tokens(s.file[1]);
+      CHECK(t.size() == 12 && t[10] == "mode=7" && t[11] == "src=session");  // NOT seed=
+      CHECK(Tokens(s.file[2]).size() == 10);
+      CHECK(s.file[3].rfind("end 1 1 winner=", 0) == 0);
+    }
+    CHECK(s.logs.empty() && m.writes == 0);  // no delay line, no poke
+  }
+}
+
+// ---- the format's ascending rule: a frame not after the last is not written, and logged ----
+void TestNotAscending() {
+  FakeMemory m;
+  SetFight(m, 20);
+  FakeSink s;
+  h::Writer w(Retail(), &s);
+  Frame(w, m, 20);
+  Frame(w, m, 20);
+  Frame(w, m, 19);
+  Frame(w, m, 21);
+  const Lines hl = Kind(s, "h");
+  CHECK(hl.size() == 2 && hl[0].rfind("h 1 20 ", 0) == 0 && hl[1].rfind("h 1 21 ", 0) == 0);
+  CHECK(s.logs == Lines({"[doa4][RP] delay 6", "[doa4][RP] hash: match 1 frame 20 not after frame 20: not written",
+                         "[doa4][RP] hash: match 1 frame 19 not after frame 20: not written"}));
+  for (int i = 0; i < 30; ++i) Frame(w, m, 5);
+  CHECK(s.logs.size() == 1 + 20);  // at most 20 such lines
+}
+
+// ---- part B's gate: with both switches unset nothing is made, armed or read ----
+Switch Parsed(std::map<std::string, std::string> env) {
+  return doa4::rp::Parse([&env](const char* name) -> std::string {
+    auto it = env.find(name);
+    return it == env.end() ? std::string() : it->second;
+  });
+}
+
+std::filesystem::path g_tmp;
+
+void TestGate() {
+  using Env = std::map<std::string, std::string>;
+  const std::string dir = (g_tmp / "rpdir").string();
+  std::filesystem::create_directories(dir);
+  const Env on = {{"DOA4_RP", "on"}, {"DOA4_RP_INDEX", "1"}, {"DOA4_RP_NAME", "A"}, {"DOA4_RP_DIR", dir}};
+  h::Config c = h::ConfigFrom(Parsed({}));
+  CHECK(!c.retail && !c.session && !c.diag && !c.poke_frame && !h::Writer(c, nullptr).Enabled());
+  c = h::ConfigFrom(Parsed({{"DOA4_RP", "log"}, {"DOA4_RP_DIAG", "1"}}));
+  CHECK(!c.retail && !c.session && !h::Writer(c, nullptr).Enabled());  // `log` is not `on`
+  Env refused = on;
+  refused.erase("DOA4_RP_INDEX");
+  c = h::ConfigFrom(Parsed(refused));
+  CHECK(!c.retail && !c.session);
+  Env poke = on;
+  poke["DOA4_RP_POKE"] = "600";
+  poke["DOA4_RP_DIAG"] = "1";
+  c = h::ConfigFrom(Parsed(poke));
+  CHECK(c.retail && !c.session && c.diag && c.poke_frame && *c.poke_frame == 600);
+  poke["DOA4_RP_HASH_SESSION"] = "1";
+  c = h::ConfigFrom(Parsed(poke));
+  CHECK(c.retail && c.session && !c.poke_frame);
+  c = h::ConfigFrom(Parsed({{"DOA4_RP_HASH_SESSION", "1"}}));
+  CHECK(!c.retail && c.session);
+
+  // The game's side with both unset: base = null, so any read of guest memory would crash this test.
+  const std::string np = (g_tmp / "gate_out").string();
+  std::filesystem::create_directories(np);
+  Lines logs;
+  h::Start(Parsed({}), np, [&logs](std::string_view t) { logs.emplace_back(t); });
+  h::OnReseed(kGen, 1, kFight, nullptr);
+  h::OnFrame(nullptr);
+  h::OnSessionFrame(5, nullptr);
+  CHECK(logs.empty() && std::filesystem::is_empty(np));
+  h::StopForTest();
+  // DOA4_RP=on with the equality control: OnReseed is not armed (null base again)
+  h::Start(Parsed({{"DOA4_RP_HASH_SESSION", "1"}}), np, [&logs](std::string_view t) { logs.emplace_back(t); });
+  h::OnReseed(kGen, 1, kFight, nullptr);
+  CHECK(logs.empty() && std::filesystem::is_empty(np));
+  h::StopForTest();
+}
+
+// ---- the game's side on a real guest address space: BaseMemory, FileSink, Start, the arming ----
+uint8_t* GuestSpace() {
+  static uint8_t* base = nullptr;
+  if (base) return base;
+  base = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x100000000ull, MEM_RESERVE, PAGE_NOACCESS));
+  if (!base) return nullptr;
+  const uint32_t pages[] = {0x82FCC000, 0x83033000, 0x83035000, 0x830AC000, 0x830C1000, 0x830C5000, 0x831A5000,
+                            0x833F7000};
+  for (uint32_t p : pages)
+    if (!VirtualAlloc(base + p, 0x1000, MEM_COMMIT, PAGE_READWRITE)) return base = nullptr;
+  return base;
+}
+void PutBe32(uint8_t* base, uint32_t a, uint32_t v) {
+  for (int i = 0; i < 4; ++i) base[a + i] = uint8_t(v >> (24 - 8 * i));
+}
+std::string ReadAll(const std::filesystem::path& p) {
+  std::ifstream in(p, std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+void TestGameSide() {
+  uint8_t* base = GuestSpace();
+  CHECK(base != nullptr);
+  if (!base) return;
+  for (uint32_t i = 0; i < 2504; ++i) base[kGen + i] = uint8_t(i * 7);
+  for (uint32_t i = 0; i < 0x78; ++i) base[kS0 + i] = uint8_t(i), base[kS1 + i] = uint8_t(255 - i);
+  PutBe32(base, kNm, 1);
+  PutBe32(base, kNm + 64, 42);
+  PutBe32(base, kNm + 14612, 10);
+  base[0x830ACF85] = 2;
+  const std::string dir = (g_tmp / "rpdir").string();
+  const std::filesystem::path np = g_tmp / "game_out";
+  std::filesystem::create_directories(np);
+  const std::filesystem::path file = np / "rp_fight_hash.txt";
+  Lines logs;
+  auto log = [&logs](std::string_view t) { logs.emplace_back(t); };
+  // the hashed bytes, taken before the hook runs (the poke below changes side0 after the hash)
+  FakeMemory copy;
+  for (uint32_t i = 0; i < 0x78; ++i) copy.U8(kS0 + i, base[kS0 + i]), copy.U8(kS1 + i, base[kS1 + i]);
+  for (uint32_t i = 0; i < 2504; ++i) copy.U8(kGen + i, base[kGen + i]);
+  CHECK(base[kS0 + 0x24] == 0x24 && base[kS0 + 0x25] == 0x25);  // fixture: side0 life 0x2425 = 9253
+  h::Start(Parsed({{"DOA4_RP", "on"}, {"DOA4_RP_INDEX", "2"}, {"DOA4_RP_NAME", "B"}, {"DOA4_RP_DIR", dir},
+                   {"DOA4_RP_POKE", "42"}}),
+           np.string(), log);
+  h::OnFrame(base);
+  h::OnReseed(kGen, 3, kSetup, base);
+  h::OnSessionFrame(7, base);  // not the session mode
+  CHECK(!std::filesystem::exists(file));  // created at the first line, never before
+  h::OnReseed(kGen, 3, kFight, base);
+  const std::string text = ReadAll(file);
+  CHECK_EQ_STR(text, "regions side0 side1 gen\n" + HHead(copy, 1, 42) + " nm0=1 g1=0 g2=00000000 mode=0 seed=00000003\n");
+  // the poke reached guest memory through BaseMemory (bit 0 of the big-endian word only)
+  CHECK(base[kS0 + 0x24] == 0x24 && base[kS0 + 0x25] == 0x24 && base[kS0 + 0x23] == 0x23 && base[kS0 + 0x26] == 0x26);
+  CHECK(logs == Lines({"[doa4][RP] delay 10", "[doa4][RP] poke: match 1 frame 42 side0 life 9253 -> 9252"}));
+  h::StopForTest();
+  // the equality control on the game's side: the session path writes, OnReseed does not
+  std::filesystem::remove(file);
+  logs.clear();
+  h::Start(Parsed({{"DOA4_RP_HASH_SESSION", "1"}}), np.string(), log);
+  h::OnReseed(kGen, 3, kFight, base);
+  CHECK(!std::filesystem::exists(file));
+  h::OnSessionFrame(9, base);
+  CHECK(ReadAll(file).find("\nh 1 9 ") != std::string::npos);
+  h::StopForTest();
+  // no DOA4_NP_DIR: one line in the game's log, then nothing
+  logs.clear();
+  h::Start(Parsed({{"DOA4_RP_HASH_SESSION", "1"}}), "", log);
+  h::OnSessionFrame(10, base);
+  h::OnSessionFrame(11, base);
+  CHECK(logs == Lines({"[doa4][RP] rp_fight_hash.txt not opened: DOA4_NP_DIR not set"}));
+  h::StopForTest();
+}
+
+// ---- the round trip through the real reader (tools/rp_compare.py) ----
+// A scripted run of two matches through Writer and FileSink (the game's file writer), diag on: match 1 frames 10 to 39
+// with round ends after 20 and 39, match 2 frames 10 to 29 with one round end; a match-end after each. side1 and the
+// generator change every frame, side0 keeps its bytes (so a poke stays).
+void ScriptedRun(const std::filesystem::path& np, std::optional<uint32_t> poke) {
+  FakeMemory m;
+  SetFight(m, 10);
+  h::Config c = Retail();
+  c.diag = true;
+  c.poke_frame = poke;
+  h::FileSink sink(np.string(), [](std::string_view) {});
+  h::Writer w(c, &sink);
+  const uint32_t last[2] = {39, 29};
+  for (int match = 0; match < 2; ++match) {
+    m.U32(kNm, match ? 3 : 1);
+    m.U8(0x830ACF85, 2);
+    for (uint32_t f = 10; f <= last[match]; ++f) {
+      m.Fill(kGen, 2504, f + 100 * match);
+      m.U8(kS1 + 0x10, uint8_t(f));
+      Frame(w, m, f);
+      if (f == 20 && match == 0) EndRound(w, m);
+    }
+    m.U8(0x830ACFB9, uint8_t(match));
+    m.U16(0x830ACE24, uint16_t(1000 + match));
+    EndRound(w, m);
+    EndMatch(w, m);
+  }
+}
+
+std::pair<int, std::string> Compare(const std::string& tool, const std::filesystem::path& a,
+                                    const std::filesystem::path& b) {
+  const std::string cmd = "py -3 -I \"" + tool + "\" \"" + a.string() + "\" \"" + b.string() + "\" 2>&1";
+  FILE* p = _popen(cmd.c_str(), "rb");
+  if (!p) return {-1, "popen failed"};
+  std::string out;
+  char buf[4096];
+  size_t n;
+  while ((n = std::fread(buf, 1, sizeof buf, p)) > 0) out.append(buf, n);
+  return {_pclose(p), out};
+}
+
+void TestRoundTrip(const char* tool) {
+  CHECK(tool != nullptr && std::filesystem::is_regular_file(tool));
+  if (!tool || !std::filesystem::is_regular_file(tool)) return;
+  const std::filesystem::path a = g_tmp / "rt_a", b = g_tmp / "rt_b";
+  std::filesystem::create_directories(a);
+  std::filesystem::create_directories(b);
+  ScriptedRun(a, std::nullopt);
+  ScriptedRun(b, 15u);
+  const std::string text = ReadAll(a / "rp_fight_hash.txt");
+  CHECK(text.find('\r') == std::string::npos && !text.empty() && text.back() == '\n');
+  CHECK(text.find("\nraw 1 10 ") != std::string::npos && text.find("\nmatch-end 2 ") != std::string::npos);
+  auto r = Compare(tool, a / "rp_fight_hash.txt", a / "rp_fight_hash.txt");
+  CHECK(r.first == 0 && r.second.rfind("in sync: 50 frames in 2 matches, end checks 5 of 5 equal\n", 0) == 0);
+  if (r.first != 0) std::printf("rp_compare A A: exit %d\n%s\n", r.first, r.second.c_str());
+  // the poke at match 1 frame 15: the reader names side0 at frame 16, the next hashed frame
+  r = Compare(tool, a / "rp_fight_hash.txt", b / "rp_fight_hash.txt");
+  CHECK(r.first == 1 && r.second.rfind("first difference: match 1 frame 16 region side0\n", 0) == 0);
+  if (r.first != 1) std::printf("rp_compare A B: exit %d\n%s\n", r.first, r.second.c_str());
+  CHECK(r.second.find("region side0 differs on 24 of the 24 common frames of match 1 from frame 16 on") !=
+        std::string::npos);
+}
+
+int main(int argc, char** argv) {
+  g_tmp = std::filesystem::temp_directory_path() / ("doa4_rp_hash_test_" + std::to_string(_getpid()));
+  std::filesystem::remove_all(g_tmp);
+  std::filesystem::create_directories(g_tmp);
+  TestSites();
+  TestHashBefore();
+  TestKeys();
+  TestTotal();
+  TestNoFileWithoutH();
+  TestSelectCycle();
+  TestTwoMatches();
+  TestWinner();
+  TestRaw();
+  TestPoke();
+  TestPokeNotHashed();
+  TestTransitions();
+  TestSession();
+  TestNotAscending();
+  TestGate();
+  TestGameSide();
+  TestRoundTrip(argc > 1 ? argv[1] : nullptr);
+  std::error_code ec;
+  std::filesystem::remove_all(g_tmp, ec);
+  if (g_failures == 0) {
+    std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+    return 0;
+  }
+  std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+  return 1;
+}
