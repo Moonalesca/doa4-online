@@ -7633,6 +7633,406 @@ def test_rp_save_reads_only(root):
           f"{before!r} {after!r}")
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# rp_compare: the retail online proof's fight-hash comparer tools/rp_compare.py (Task 8, ruling R116; the requirement is
+# notes/plans/2026-11-12-doa4-retail-online-proof/rp-fight-hash-format.md), run as a process on files built in the test's
+# temp folder. rc_run returns a default instead of raising when tools/rp_compare.py is missing, so a RED run keeps every
+# check of this section counted. Each check names its row of the Task 8 round 3 brief's table (s1 ... g); a row marked
+# "extra" is this section's own (a choice the format leaves, or a fixture on which a likely wrong reading differs).
+# Stdout is compared as bytes, LF line ends (the tool writes LF on every platform).
+# ---------------------------------------------------------------------------------------------------------------------
+RC_TOOL = os.path.join(TOOLS, "rp_compare.py")
+RC_REGIONS = ("side0", "side1", "gen")
+RC_MATCHES = ((1, 10, 409), (2, 10, 209))  # (match, first frame, last frame): 400 + 200 hashed frames
+RC_ENDS = (((1, 200), "end 1 1 winner=0 life=120,0 timer=1500"),
+           ((1, 409), "end 1 2 winner=0 life=80,0 timer=2400"),
+           ((1, 409), "match-end 1 winner=0 frames=420"),
+           ((2, 100), "end 2 1 winner=1 life=0,95 timer=900"),
+           ((2, 209), "end 2 2 winner=1 life=0,60 timer=1300"),
+           ((2, 209), "match-end 2 winner=1 frames=220"))  # each written after the h line of its (match, frame)
+RC_SYNC = "in sync: 600 frames in 2 matches, end checks 6 of 6 equal"
+
+
+def rc_run(*args, cwd=None):
+    """(exit code, stdout bytes, stderr text) of `py -3 -I tools/rp_compare.py ARGS`; (None, b"", why) when the tool is
+    missing or did not end."""
+    if not os.path.isfile(RC_TOOL):
+        return None, b"", "tools/rp_compare.py is missing"
+    try:
+        p = subprocess.run([sys.executable, "-I", RC_TOOL, *args], capture_output=True, timeout=60, cwd=cwd,
+                           creationflags=RP_NO_WINDOW)
+        return p.returncode, p.stdout, p.stderr.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired as e:
+        return None, b"", f"did not end within 60 s: {e}"
+
+
+def rc_hash(match, frame, col, salt=0):
+    """16 lowercase hex digits, a fixed function of (match, frame, column); salt 1 is the "differs" token."""
+    h = hashlib.sha256(f"rc {match} {frame} {col} {salt}".encode("ascii")).hexdigest()[:16]
+    if salt:
+        assert h != rc_hash(match, frame, col), (match, frame, col)
+    return h
+
+
+def rc_lines(diff=None, keys="", drop=(), ends=RC_ENDS, regions=RC_REGIONS, matches=RC_MATCHES, raw_after=0):
+    """The lines (no LF) of a file built from the base pair B: `diff` maps (match, frame) to the columns ("total" or a
+    region name) whose token differs; `keys` is appended to every h line; frames in `drop` have no h line (the end lines
+    anchored there are still written); `raw_after` puts a raw line after each of the first that many h lines."""
+    diff = diff or {}
+    drop = set(drop)
+    lines = ["regions " + " ".join(regions)]
+    written = 0
+    for m, lo, hi in matches:
+        for f in range(lo, hi + 1):
+            if (m, f) not in drop:
+                toks = [rc_hash(m, f, c, 1 if c in diff.get((m, f), ()) else 0) for c in ("total",) + tuple(regions)]
+                lines.append(f"h {m} {f} " + " ".join(toks) + keys)
+                written += 1
+                if written <= raw_after:
+                    lines.append("raw 1 10 00ff 00ff")
+            lines.extend(text for anchor, text in ends if anchor == (m, f))
+    return lines
+
+
+def rc_ends(*changes, ends=RC_ENDS):
+    """RC_ENDS with each (old text, new text) applied; new text None deletes the line. Each old text occurs once."""
+    out = list(ends)
+    for old, new in changes:
+        at = [i for i, (_, t) in enumerate(out) if t == old]
+        assert len(at) == 1, (old, at)
+        if new is None:
+            del out[at[0]]
+        else:
+            out[at[0]] = (out[at[0]][0], new)
+    return tuple(out)
+
+
+def rc_frames(match, lo, hi):
+    return {(match, f) for f in range(lo, hi + 1)}
+
+
+def rc_write(folder, name, lines, last_lf=True, tail=b"", eol="\n"):
+    """Write `lines` in binary mode, each ended by `eol`; without the final one when `last_lf` is False; then `tail`."""
+    data = "".join(line + eol for line in lines).encode("ascii")
+    if not last_lf:
+        assert data.endswith(eol.encode("ascii"))
+        data = data[:-len(eol)]
+    path = os.path.join(folder, name)
+    with open(path, "wb") as f:
+        f.write(data + tail)
+    return path
+
+
+def rc_pair(root, row, lines1, lines2, kw1=None, kw2=None, cwd=None):
+    """Write the two files of a row (names from the row id) and run the tool on them."""
+    f1 = rc_write(root, f"{row}_1.txt", lines1, **(kw1 or {}))
+    f2 = rc_write(root, f"{row}_2.txt", lines2, **(kw2 or {}))
+    return rc_run(f1, f2, cwd=cwd)
+
+
+def rc_f(i, a, x, e):
+    return f"file {i}: {a} hashed frames in {x} matches, {e} end lines"
+
+
+RC_F1 = rc_f(1, 600, 2, 6)
+RC_F2 = rc_f(2, 600, 2, 6)
+
+
+def rc_expect(r, lines, code, what):
+    """The whole of stdout is `lines` (LF ends), the exit code is `code`, stderr is empty."""
+    want = "".join(line + "\n" for line in lines).encode("ascii")
+    check(r[0] == code and r[1] == want and r[2] == "",
+          f"rp_compare {what}: wanted exit {code} and stdout {want!r}, got {r[0]!r} {r[1][:600]!r} {r[2][:300]!r}")
+
+
+def test_rp_compare_sync(root):
+    # Fixture preconditions of B: neighbouring frames and the four columns all carry different tokens.
+    b = rc_lines()
+    assert len(b) == 1 + 600 + 6 and b[0] == "regions side0 side1 gen", len(b)
+    toks = [line.split(" ")[3:] for line in b if line.startswith("h ")]
+    assert all(len(set(t)) == 4 for t in toks) and all(toks[i][c] != toks[i + 1][c] for i in range(599) for c in range(4))
+    # s1: B on both sides
+    rc_expect(rc_pair(root, "s1", b, b), [RC_SYNC, RC_F1, RC_F2], 0, "s1: B on both sides")
+    # s2: key tokens on h lines differ, raw lines on one side only, a match-end's frames and an extra end key differ:
+    # none of them is compared (a reader comparing every key, or counting raw lines, says otherwise).
+    one = rc_lines(keys=" nm0=1 g=0", raw_after=5, ends=rc_ends(("end 1 1 winner=0 life=120,0 timer=1500",
+                                                                  "end 1 1 winner=0 life=120,0 timer=1500 rounds=1")))
+    two = rc_lines(keys=" nm0=2", ends=rc_ends(("match-end 1 winner=0 frames=420", "match-end 1 winner=0 frames=421")))
+    assert sum(line.startswith("raw ") for line in one) == 5
+    rc_expect(rc_pair(root, "s2", one, two), [RC_SYNC, RC_F1, RC_F2], 0, "s2: keys, raw lines and extra end keys not compared")
+    # extra: a raw line is skipped whatever follows its word (nothing that would pass any other line's checks)
+    junk = b[:3] + ["raw zz ZZ = =x  ~", "raw"] + b[3:]
+    rc_expect(rc_pair(root, "s3", junk, b), [RC_SYNC, RC_F1, RC_F2], 0, "s3 (extra): raw lines skipped without a check")
+
+
+RC_LIFE79 = ("end 1 2 winner=0 life=80,0 timer=2400", "end 1 2 winner=0 life=79,0 timer=2400")
+
+
+def test_rp_compare_differ(root):
+    b = rc_lines()
+    # d1: side1 and gen differ on match 1 frames 400 to 409; an end check differs
+    d1 = {k: {"side1", "gen"} for k in rc_frames(1, 400, 409)}
+    rc_expect(rc_pair(root, "d1", b, rc_lines(diff=d1, ends=rc_ends(RC_LIFE79))),
+              ["first difference: match 1 frame 400 region side1",
+               "region side1 differs on 10 of the 10 common frames of match 1 from frame 400 on", RC_F1, RC_F2], 1,
+              "d1: two regions differ at the end of match 1, an end check differs")
+    # d2: on the first differing frame only gen differs; side0 differs later (frame 405) and comes first in the list,
+    # so a reader naming the first region that differs anywhere prints side0.
+    d2 = {k: {"gen"} for k in rc_frames(1, 400, 409)}
+    for k in rc_frames(1, 401, 409):
+        d2[k].add("side1")
+    d2[(1, 405)].add("side0")
+    rc_expect(rc_pair(root, "d2", b, rc_lines(diff=d2, ends=rc_ends(RC_LIFE79))),
+              ["first difference: match 1 frame 400 region gen",
+               "region gen differs on 10 of the 10 common frames of match 1 from frame 400 on", RC_F1, RC_F2], 1,
+              "d2: the region named is the first differing one on the first differing frame")
+    # d3: one poked frame in each match: d counts match 1 only (2 when counted over every match), c is 300..409
+    rc_expect(rc_pair(root, "d3", b, rc_lines(diff={(1, 300): {"side0"}, (2, 20): {"side0"}}, ends=rc_ends(RC_LIFE79))),
+              ["first difference: match 1 frame 300 region side0",
+               "region side0 differs on 1 of the 110 common frames of match 1 from frame 300 on", RC_F1, RC_F2], 1,
+              "d3: d and c over the first difference's match only")
+    # d4: only <total> differs
+    rc_expect(rc_pair(root, "d4", b, rc_lines(diff={k: {"total"} for k in rc_frames(2, 50, 59)},
+                                              ends=rc_ends(("end 2 1 winner=1 life=0,95 timer=900",
+                                                            "end 2 1 winner=1 life=0,95 timer=901")))),
+              ["first difference: match 2 frame 50 region total",
+               "region total differs on 10 of the 160 common frames of match 2 from frame 50 on", RC_F1, RC_F2], 1,
+              "d4: total alone differs")
+    # d5: no end line in either file (K = 0): row 9, not row 8
+    rc_expect(rc_pair(root, "d5", rc_lines(ends=()), rc_lines(ends=(), diff={k: {"side0"} for k in rc_frames(2, 10, 209)})),
+              ["first difference: match 2 frame 10 region side0",
+               "region side0 differs on 200 of the 200 common frames of match 2 from frame 10 on",
+               rc_f(1, 600, 2, 0), rc_f(2, 600, 2, 0)], 1, "d5: K = 0 gives row 9")
+    # r1: as d1 with every end line equal: row 8
+    rc_expect(rc_pair(root, "r1", b, rc_lines(diff=d1)),
+              ["state differs without changing the result: first difference: match 1 frame 400 region side1; "
+               "end checks 6 of 6 equal",
+               "region side1 differs on 10 of the 10 common frames of match 1 from frame 400 on", RC_F1, RC_F2], 1,
+              "r1: hashes differ, every end check equal")
+
+
+def test_rp_compare_broken(root):
+    b = rc_lines()
+
+    def broken(row, changes, at, ends=RC_ENDS):
+        rc_expect(rc_pair(root, row, rc_lines(ends=ends), rc_lines(ends=rc_ends(*changes, ends=ends))),
+                  [f"instrument broken: hashes equal, end check differs at {at}", RC_F1, RC_F2], 1,
+                  f"{row}: an end check differs at {at}")
+
+    broken("b1", [("end 1 2 winner=0 life=80,0 timer=2400", "end 1 2 winner=1 life=80,0 timer=2400")], "match 1 round 2")
+    broken("b2", [("end 2 1 winner=1 life=0,95 timer=900", "end 2 1 winner=1 life=0,94 timer=900")], "match 2 round 1")
+    broken("b3", [("end 1 1 winner=0 life=120,0 timer=1500", "end 1 1 winner=0 life=120,0 timer=1501")], "match 1 round 1")
+    broken("b4", [("match-end 2 winner=1 frames=220", "match-end 2 winner=0 frames=220")], "match 2 match-end")
+    broken("b5", [("match-end 1 winner=0 frames=420", "match-end 1 winner=1 frames=420"),
+                  ("end 2 1 winner=1 life=0,95 timer=900", "end 2 1 winner=0 life=0,95 timer=900")], "match 1 match-end")
+    broken("b6", [("end 1 2 winner=0 life=80,0 timer=2400", "end 1 2 winner=1 life=80,0 timer=2400"),
+                  ("match-end 1 winner=0 frames=420", "match-end 1 winner=1 frames=420")], "match 1 round 2")
+    # extra (b7): in B the file order of the end lines equals the check order, so these move lines in both files (the
+    # format puts no order on end lines) and make two checks differ: the first by match, then round, then match-end wins,
+    # not the first in the file.
+    moved = tuple(((1, 50), t) if t.startswith("end 2 1 ") else (a, t) for a, t in RC_ENDS)
+    broken("b7a", [("end 2 1 winner=1 life=0,95 timer=900", "end 2 1 winner=0 life=0,95 timer=900"),
+                   ("end 1 1 winner=0 life=120,0 timer=1500", "end 1 1 winner=1 life=120,0 timer=1500")],
+           "match 1 round 1", ends=moved)
+    moved = tuple(((1, 100), t) if t.startswith("end 1 2 ") else (a, t) for a, t in RC_ENDS)
+    broken("b7b", [("end 1 2 winner=0 life=80,0 timer=2400", "end 1 2 winner=1 life=80,0 timer=2400"),
+                   ("end 1 1 winner=0 life=120,0 timer=1500", "end 1 1 winner=1 life=120,0 timer=1500")],
+           "match 1 round 1", ends=moved)
+    moved = tuple(((1, 150), t) if t.startswith("match-end 1 ") else (a, t) for a, t in RC_ENDS)
+    broken("b7c", [("match-end 1 winner=0 frames=420", "match-end 1 winner=1 frames=420"),
+                   ("end 1 2 winner=0 life=80,0 timer=2400", "end 1 2 winner=1 life=80,0 timer=2400")],
+           "match 1 round 2", ends=moved)
+    assert b == rc_lines()
+
+
+RC_C1_ENDS = rc_ends(("end 2 2 winner=1 life=0,60 timer=1300", None), ("match-end 2 winner=1 frames=220", None))
+
+
+def test_rp_compare_common(root):
+    b = rc_lines()
+    # c1: file 2 stops at match 2 frame 149, without match 2's last end lines
+    c1 = rc_lines(drop=rc_frames(2, 150, 209), ends=RC_C1_ENDS)
+    rc_expect(rc_pair(root, "c1", b, c1),
+              ["in sync: 540 frames in 2 matches, end checks 4 of 4 equal (common frames only: file 1 has 600, file 2 has 540)",
+               RC_F1, rc_f(2, 540, 2, 4)], 0, "c1: file 2 shorter")
+    # c2: file 1 lacks match 1's first ten frames, file 2 lacks match 2 (positional pairing differs on every frame)
+    rc_expect(rc_pair(root, "c2", rc_lines(drop=rc_frames(1, 10, 19)), rc_lines(matches=RC_MATCHES[:1], ends=RC_ENDS[:3])),
+              ["in sync: 390 frames in 1 matches, end checks 3 of 3 equal (common frames only: file 1 has 590, file 2 has 400)",
+               rc_f(1, 590, 2, 6), rc_f(2, 400, 1, 3)], 0, "c2: each file lacks frames the other has")
+    # c3: c1's file 2 with a poke on its last frame and an end check differing: c counts only frames file 2 has
+    c3 = rc_lines(drop=rc_frames(2, 150, 209), diff={(2, 149): {"side0"}},
+                  ends=rc_ends(("end 2 1 winner=1 life=0,95 timer=900", "end 2 1 winner=0 life=0,95 timer=900"), ends=RC_C1_ENDS))
+    rc_expect(rc_pair(root, "c3", b, c3),
+              ["first difference: match 2 frame 149 region side0",
+               "region side0 differs on 1 of the 1 common frames of match 2 from frame 149 on", RC_F1, rc_f(2, 540, 2, 4)], 1,
+              "c3: a difference on the last common frame")
+    # c4: one frame missing in the middle (positional pairing differs from frame 300 on)
+    rc_expect(rc_pair(root, "c4", b, rc_lines(drop={(1, 300)})),
+              ["in sync: 599 frames in 2 matches, end checks 6 of 6 equal (common frames only: file 1 has 600, file 2 has 599)",
+               RC_F1, rc_f(2, 599, 2, 6)], 0, "c4: one frame missing in the middle")
+
+
+def test_rp_compare_incomplete(root):
+    b = rc_lines()
+    i1 = rc_lines(drop={(2, 209)}, ends=RC_C1_ENDS)
+    want = ["in sync: 599 frames in 2 matches, end checks 4 of 4 equal (common frames only: file 1 has 600, file 2 has 599)",
+            RC_F1, rc_f(2, 599, 2, 4), "file 2: incomplete last line dropped"]
+    # i1: a cut-off h line at the end of file 2; i2: two bytes that are no line kind at all
+    rc_expect(rc_pair(root, "i1", b, i1, kw2={"tail": b"h 2 209 0123"}), want, 0, "i1: a cut-off h line dropped")
+    rc_expect(rc_pair(root, "i2", b, i1, kw2={"tail": b"zz"}), want, 0, "i2: a cut-off junk line dropped")
+    # i3: a complete-looking match-end line without its LF is dropped in both files
+    rc_expect(rc_pair(root, "i3", b, b, kw1={"last_lf": False}, kw2={"last_lf": False}),
+              ["in sync: 600 frames in 2 matches, end checks 5 of 5 equal", rc_f(1, 600, 2, 5), rc_f(2, 600, 2, 5),
+               "file 1: incomplete last line dropped", "file 2: incomplete last line dropped"], 0,
+              "i3: complete-looking last lines without LF dropped")
+
+
+def test_rp_compare_not_judged(root):
+    b = rc_lines()
+    no_h = ["regions side0 side1 gen"] + [t for _, t in RC_ENDS]
+    for row, one, two in [("n1a", b, no_h), ("n1b", no_h, b), ("n1c", b, ["regions side0 side1 gen"])]:
+        rc_expect(rc_pair(root, row, one, two), ["not judged: no hashed frames"], 2, f"{row}: a file without h lines")
+    rc_expect(rc_pair(root, "n2a", b, rc_lines(regions=("side0", "gen", "side1"))), ["not judged: region lists differ"], 2,
+              "n2a: the same names in another order")
+    rc_expect(rc_pair(root, "n2b", b, rc_lines(regions=("side0", "side1"))), ["not judged: region lists differ"], 2,
+              "n2b: one name fewer")
+    m1 = rc_lines(matches=RC_MATCHES[:1], ends=RC_ENDS[:3])
+    m2 = rc_lines(matches=RC_MATCHES[1:], ends=RC_ENDS[3:])
+    rc_expect(rc_pair(root, "n3", m1, m2), ["not judged: no common hashed frames"], 2, "n3: no common frame")
+    # extra: the order of rows 3, 4 and 5 where two of their conditions hold at once
+    rc_expect(rc_pair(root, "n4", b, ["regions side0 gen side1"] + [t for _, t in RC_ENDS]), ["not judged: no hashed frames"], 2,
+              "n4 (extra): no h lines and other regions: row 3 first")
+    rc_expect(rc_pair(root, "n5", m1, rc_lines(matches=RC_MATCHES[1:], ends=RC_ENDS[3:], regions=("side0", "gen", "side1"))),
+              ["not judged: region lists differ"], 2, "n5 (extra): other regions and no common frame: row 4 first")
+    # extra: an empty file (a copy that never wrote) has no hashed frames; it is not a malformed file
+    rc_expect(rc_pair(root, "n6", b, []), ["not judged: no hashed frames"], 2, "n6 (extra): an empty file 2")
+
+
+def rc_find(lines, prefix):
+    at = [i for i, line in enumerate(lines) if line.startswith(prefix)]
+    assert len(at) == 1, (prefix, at)
+    return at[0]
+
+
+def rc_bad(root, row, which, lines, n, what, kw=None):
+    """File `which` is `lines`, the other file is B: one stdout line `not judged: file <which> line <n>: <text>`, exit 2."""
+    b = rc_lines()
+    pair = (lines, b) if which == 1 else (b, lines)
+    r = rc_pair(root, row, *pair, kw1=kw if which == 1 else None, kw2=kw if which == 2 else None)
+    prefix = f"not judged: file {which} line {n}: ".encode("ascii")
+    out = r[1]
+    check(r[0] == 2 and out.startswith(prefix) and out.endswith(b"\n") and out.count(b"\n") == 1
+          and len(out) > len(prefix) + 1 and r[2] == "",
+          f"rp_compare {row}: {what}: wanted exit 2 and one line starting {prefix!r}, got {r[0]!r} {out[:300]!r} {r[2][:300]!r}")
+
+
+def rc_with(lines, at, text, insert=False):
+    """A copy of `lines` with line index `at` replaced by `text`, or `text` inserted before it."""
+    out = list(lines)
+    if insert:
+        out.insert(at, text)
+    else:
+        out[at] = text
+    return out
+
+
+def rc_tok(line, i, tok):
+    """`line` with its token i replaced by `tok` (or `tok` appended when i is None)."""
+    toks = line.split(" ")
+    if i is None:
+        toks.append(tok)
+    else:
+        toks[i] = tok
+    return " ".join(toks)
+
+
+def test_rp_compare_malformed(root):
+    b = rc_lines()
+    h10 = rc_find(b, "h 1 10 ")  # index 1, line 2
+    h19 = rc_find(b, "h 1 19 ")
+    h50 = rc_find(b, "h 1 50 ")
+    h100 = rc_find(b, "h 1 100 ")
+    h2_10 = rc_find(b, "h 2 10 ")
+    e11 = rc_find(b, "end 1 1 ")
+    e12 = rc_find(b, "end 1 2 ")
+    me1 = rc_find(b, "match-end 1 ")
+    me2 = rc_find(b, "match-end 2 ")
+    shapes = [
+        ("m01", 1, b[1:], 1, "no regions line (the file starts with an h line)"),
+        ("m02", 2, rc_with(b, 5, "regions side0 side1 gen", insert=True), 6, "a second regions line"),
+        ("m03", 1, rc_with(b, 0, "regions side0 total gen"), 1, "a region named total"),
+        ("m04", 2, rc_with(b, h19, " ".join(b[h19].split(" ")[:-1])), h19 + 1, "an h line with two hashes"),
+        ("m05", 1, rc_with(b, h50, rc_tok(b[h50], None, "0123456789abcdef")), h50 + 1, "an h line with four hashes"),
+        ("m06", 2, rc_with(b, h100, rc_tok(b[h100], 3, "xyz")), h100 + 1, "a total xyz"),
+        ("m07", 1, rc_with(b, h19, rc_tok(b[h19], 4, "0123456789ABCDEF")), h19 + 1, "a hash with upper-case digits"),
+        ("m08", 2, rc_with(b, h50, rc_tok(b[h50], 6, "0123456789abcdef0")), h50 + 1, "a hash of 17 digits"),
+        ("m09", 1, rc_with(b, h100 + 1, b[h100], insert=True), h100 + 2, "an h line repeating the frame before it"),
+        ("m10", 2, rc_with(b, h100 + 1, "h 1 50 " + " ".join(rc_hash(1, 50, c) for c in ("total",) + RC_REGIONS), insert=True),
+         h100 + 2, "an h line with a lower frame"),
+        ("m11", 1, rc_with(b, h2_10 + 1, "h 1 500 " + " ".join(rc_hash(1, 500, c) for c in ("total",) + RC_REGIONS),
+                           insert=True), h2_10 + 2, "an h line with a lower match (and a higher frame)"),
+        ("m12", 2, rc_with(b, h10, rc_tok(b[h10], 1, "0")), h10 + 1, "match 0"),
+        ("m13", 1, rc_with(b, h10, rc_tok(b[h10], 2, "-1")), h10 + 1, "frame -1"),
+        ("m14", 2, rc_with(b, h19, rc_tok(b[h19], 2, "1x")), h19 + 1, "frame 1x"),
+        ("m15", 1, rc_with(b, e12 + 1, b[e11], insert=True), e12 + 2, "a second end 1 1"),
+        ("m16", 2, rc_with(b, me1 + 1, b[me1], insert=True), me1 + 2, "a second match-end 1"),
+        ("m17", 1, rc_with(b, e11, "end 1 1 winner=0 life=120,0"), e11 + 1, "an end without timer"),
+        ("m18", 2, rc_with(b, me2, "match-end 2 frames=220"), me2 + 1, "a match-end without winner"),
+        ("m19", 1, rc_with(b, e12, "end 1 2 winner=0 life=80,0 timer=2400 winner=0"), e12 + 1, "winner=0 twice on an end line"),
+        ("m20", 2, rc_with(b, 3, "hh 1 10 0 0 0 0", insert=True), 4, "a line hh"),
+        ("m21", 1, rc_with(b, 300, "", insert=True), 301, "an empty line in the middle"),
+        # extra shapes
+        ("m22", 2, rc_with(b, h50, b[h50] + " nm0=1 abc"), h50 + 1, "(extra) a token after a key that is not key=value"),
+        ("m23", 1, rc_with(b, e11, "end 1 1  winner=0 life=120,0 timer=1500"), e11 + 1, "(extra) two spaces between tokens"),
+        ("m24", 2, rc_with(b, 7, "raw 1 10 00\rff", insert=True), 8, "(extra) a CR inside a raw line"),
+        ("m25", 1, rc_with(b, e11, "end 1 0 winner=0 life=120,0 timer=1500"), e11 + 1, "(extra) round 0"),
+        ("m26", 2, rc_with(b, h50, b[h50] + " Nm0=1"), h50 + 1, "(extra) an upper-case key"),
+        ("m27", 1, rc_with(b, h50, b[h50] + " "), h50 + 1, "(extra) a trailing space"),
+    ]
+    for row, which, lines, n, what in shapes:
+        rc_bad(root, row, which, lines, n, what)
+    # a file with CRLF line ends: line 1 already carries a CR
+    rc_bad(root, "m28", 2, b, 1, "a file with CRLF line ends", kw={"eol": "\r\n"})
+    # m2: both files malformed, file 1 at line 9 and file 2 at line 3: file 1 is reported
+    r = rc_pair(root, "m2", rc_with(b, 8, "hh 1 17 0 0 0 0"), rc_with(b, 2, "hh 1 11 0 0 0 0"))
+    check(r[0] == 2 and r[1].startswith(b"not judged: file 1 line 9: ") and r[1].count(b"\n") == 1,
+          f"rp_compare m2: file 1's malformed line first: got {r[0]!r} {r[1][:300]!r} {r[2][:300]!r}")
+
+
+def test_rp_compare_usage(root):
+    b = rc_lines()
+    f = rc_write(root, "u.txt", b)
+    folder = os.path.join(root, "afolder")
+    os.makedirs(folder)
+    missing = os.path.join(root, "nothing.txt")
+    for row, args in [("u1 no argument", ()), ("u2 one", (f,)), ("u3 three", (f, f, f)), ("u4 file 1 missing", (missing, f)),
+                      ("u5 file 2 missing", (f, missing)), ("u6 file 2 a folder", (f, folder))]:
+        r = rc_run(*args)
+        err = r[2]
+        check(r[0] == 2 and r[1] == b"" and err.startswith("rp_compare: ") and err.endswith("\n") and err.count("\n") == 1,
+              f"rp_compare {row}: wanted exit 2, empty stdout and one stderr line starting 'rp_compare: ', got {r!r}")
+
+
+def test_rp_compare_reads_only(root):
+    # g: s1, d1 and n1 run in the inputs' own folder leave every input's bytes and times as they were and the folder with
+    # no new entry; the runs gave their verdicts (exits 0, 1, 2), so the absence is not that of a tool that never ran.
+    folder = os.path.join(root, "g")
+    os.makedirs(folder)
+    b = rc_lines()
+    d1 = rc_lines(diff={k: {"side1", "gen"} for k in rc_frames(1, 400, 409)}, ends=rc_ends(RC_LIFE79))
+    no_h = ["regions side0 side1 gen"] + [t for _, t in RC_ENDS]
+    names = []
+    for row, two in [("s1", b), ("d1", d1), ("n1", no_h)]:
+        names.append((rc_write(folder, f"{row}_1.txt", b), rc_write(folder, f"{row}_2.txt", two)))
+    before = rs_snapshot(folder)
+    rs = [rc_run(one, two, cwd=folder) for one, two in names]
+    after = rs_snapshot(folder)
+    check([r[0] for r in rs] == [0, 1, 2] and rs[0][1].startswith(b"in sync: ") and rs[1][1].startswith(b"first difference: ")
+          and rs[2][1] == b"not judged: no hashed frames\n" and len(before) == 6 and after == before,
+          f"rp_compare g: the inputs and their folder are unchanged after s1, d1 and n1: {[r[:2] for r in rs]!r} "
+          f"{sorted(before)!r} {sorted(after)!r}")
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     only = os.environ.get("NP_TOOLS_ONLY")  # a probe's fast route: run the tests whose name contains this text (the full run is the default)
