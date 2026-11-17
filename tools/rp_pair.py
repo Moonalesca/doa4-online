@@ -4,7 +4,7 @@ sessions, steps them through a scenario file by what each copy reports, ends eve
   py -3 -I tools/rp_pair.py NAME --exe EXE --runs DIR --scenario FILE [--solo] [--rp log|on] [--fix LIST] [--ping MS]
       [--poke-copy 1|2 --poke FRAME] [--stats-copy N=empty] [--userdata DIR] [--userdata-1 DIR] [--userdata-2 DIR]
       [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME] [--cache DIR]
-      [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE]
+      [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE] [--quiet-pc]
 
 Run folders <DIR>/NAME_1 and <DIR>/NAME_2 (only NAME_1 with --solo), each with ud (a copy of the save), out (the session's
 folder, DOA4_NP_DIR), game.log, command.txt, start.txt, pid.txt, stdout.txt (and answers.txt with --answers); the meeting
@@ -30,9 +30,12 @@ copy's children), it ends only as a member of its own job: each member pid is op
 confirms that the opened process belongs to the driver's job. It never ends a process by image name or by parent pid, and
 starts no helper process to end one. Before every launch, and at most once a second during the run (the 0.1 s poll reads
 only files and the copies' handles in between), it lists running processes (Toolhelp, no helper process): before a launch a
-dead_or_alive_4.exe it did not start, or one of the user's other games (WATCHED_IMAGES), refuses the run; during the run one
-that appears ends the copies within about a second ("not judged: <image> pid <n> started during the run"). Copies start
-directly from the exe with an argument list, minimized without activation (np_run.hidden_startupinfo()).
+dead_or_alive_4.exe it did not start (GAME_IMAGE) refuses the run; during the run one that appears ends the copies within
+about a second ("not judged: <image> pid <n> started during the run"). The user's other programs (OTHER_IMAGES: deadlock.exe,
+RocketLeague.exe, chrome.exe) do the same only to a run given --quiet-pc (one that needs a quiet PC); any other run goes on
+beside them and is judged as if they were absent (the user's rule of 2026-11-16, Task 8). Every verdict file says which kind
+of run it was and which of them any listing of the run saw ("quiet pc: ...", "made beside: ..."). Copies start directly from
+the exe with an argument list, minimized without activation (np_run.hidden_startupinfo()).
 """
 import argparse
 import ctypes
@@ -53,10 +56,15 @@ sys.path.insert(0, HERE)  # py -3 -I does not put the script's folder on the pat
 sys.dont_write_bytecode = True  # importing np_run must not leave a __pycache__ in the tools folder
 import np_run  # noqa: E402  (hidden_startupinfo, limit_cpus, judge, DOA4_ROOT, GAME_DIR, SDL_PADS)
 
-# The images the driver looks for before every launch: the game (never one the driver did not start) and the user's other
-# games (never at all: the user may be playing; R14). One constant.
-WATCHED_IMAGES = ("dead_or_alive_4.exe", "deadlock.exe", "RocketLeague.exe")
-GAME_IMAGE = WATCHED_IMAGES[0]
+# The images the driver looks for in every process listing. The game: one the driver did not start refuses every run before a
+# launch and ends it during the run (the user's own game or another session's test game; R14). The user's other programs
+# (the user's rule of 2026-11-16, Task 8): they refuse or end only a run given --quiet-pc; every verdict file names the ones
+# seen ("made beside:"). Compared without regard to case.
+GAME_IMAGE = "dead_or_alive_4.exe"
+OTHER_IMAGES = ("deadlock.exe", "RocketLeague.exe", "chrome.exe")
+# X1 (review of fix round 5): the variables gettext reads to find argparse's message catalogue; main takes them out of the
+# environment while it builds and runs its parser, so no value of theirs can steer a file system call before stage 1.
+LOCALE_VARS = ("LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG")
 
 # The request files a record session reads from its out folder every 15 frames and deletes when it takes them
 # (src/net/np_session.cpp PollRequests, Take).
@@ -920,18 +928,41 @@ def process_path(pid):
         k32.CloseHandle(h)
 
 
-def foreign_processes(procs, owned):
-    """[(pid, image)] of the processes in `procs` ((pid, parent, image) rows) that refuse a launch: a dead_or_alive_4.exe whose
-    pid is not in `owned`, and any of the user's other games."""
+def foreign_processes(procs, owned, quiet):
+    """[(pid, image)] of the processes in `procs` ((pid, parent, image) rows) that refuse a launch or end the run: a
+    dead_or_alive_4.exe whose pid is not in `owned`, in every run; with `quiet` (--quiet-pc) also any of the user's other
+    programs (OTHER_IMAGES), owned or not (the driver never starts one)."""
+    others = {i.lower() for i in OTHER_IMAGES}
     out = []
     for pid, _, image in procs:
         low = image.lower()
         if low == GAME_IMAGE.lower():
             if pid not in owned:
                 out.append((pid, image))
-        elif low in (i.lower() for i in WATCHED_IMAGES):
+        elif quiet and low in others:
             out.append((pid, image))
     return out
+
+
+def noted(seen, procs):
+    """`procs` unchanged, after the image names of the user's other programs among its rows are added to the set `seen` (the
+    run's record: every listing of the driver, from main's to the one after the end, goes through here)."""
+    others = {i.lower() for i in OTHER_IMAGES}
+    seen.update(image for _, _, image in procs if image.lower() in others)
+    return procs
+
+
+def beside_line(images):
+    """The verdict file's line 'made beside: <images>': each of the user's other programs among `images` (any case, any order,
+    repeats) once, in OTHER_IMAGES' spelling and order, joined by ', '; 'made beside: none' when there is none. The game is
+    never named, and no pid (Chrome alone runs dozens)."""
+    seen = {i.lower() for i in images}
+    named = [i for i in OTHER_IMAGES if i.lower() in seen]
+    return "made beside: " + (", ".join(named) if named else "none")
+
+
+def quiet_line(quiet):
+    return "quiet pc: required" if quiet else "quiet pc: not required"
 
 
 def foreign_text(found):
@@ -1250,6 +1281,10 @@ class Run:
         self.label = "before the first launch"
         self.t0 = time.monotonic()
         self.listed_at = None  # when tick last listed the processes
+        self.quiet = bool(getattr(a, "quiet_pc", False))  # --quiet-pc: the user's other programs refuse and end this run
+        if getattr(a, "beside", None) is None:  # (main's listing has filled it already; a Run made without main starts empty)
+            a.beside = set()
+        self.beside = a.beside  # the user's other programs seen in any listing of this run (noted)
 
     def problem(self, kind, text):
         self.problems.append((kind, text))
@@ -1258,15 +1293,15 @@ class Run:
         pids = {c.popen.pid for c in self.copies if c.popen is not None}
         return pids | set(self.job.members() if self.job else [])
 
-    # one poll: the overall timeout, a watched game that started during the run (M7; listed at most once every LIST_EVERY
-    # seconds, B), copies that ended, the masks read back
+    # one poll: the overall timeout, a foreign game (or under --quiet-pc one of the user's other programs) that started during
+    # the run (M7; listed at most once every LIST_EVERY seconds, B), copies that ended, the masks read back
     def tick(self):
         now = time.monotonic()
         if now > self.deadline:
             raise StepFailure(f"overall timeout after {self.a.timeout:g} s")
         if self.listed_at is None or now - self.listed_at >= LIST_EVERY:
             self.listed_at = now
-            found = foreign_processes(list_processes(), self.owned())
+            found = foreign_processes(noted(self.beside, list_processes()), self.owned(), self.quiet)
             if found:
                 raise NotJudged("; ".join(f"{image} pid {pid} started during the run" for pid, image in found))
         for c in self.copies:
@@ -1318,7 +1353,7 @@ class Run:
 
     def launch(self, c):
         self.label = f"the launch of copy {c.n}"
-        found = foreign_processes(list_processes(), self.owned())
+        found = foreign_processes(noted(self.beside, list_processes()), self.owned(), self.quiet)
         if found:
             raise Refusal(foreign_text(found))
         env = self.env_for(c)
@@ -1574,7 +1609,7 @@ class Run:
                 c.unrecorded_unknown = "the driver's job could not be queried"
             return
         try:
-            parents = {pid: parent for pid, parent, _ in list_processes()}
+            parents = {pid: parent for pid, parent, _ in noted(self.beside, list_processes())}
         except OSError as e:
             for c in pending:
                 c.unrecorded_unknown = f"the processes could not be listed ({e})"
@@ -1586,8 +1621,10 @@ class Run:
             c.ended_by_driver = bool(c.unrecorded)
 
     def leftovers(self):
-        """(lines for the verdict file, problems) from a process listing after the end."""
-        procs = list_processes()
+        """(lines for the verdict file, problems) from a process listing after the end. The line names what is still running
+        of the driver's own and a dead_or_alive_4.exe it did not start; the user's other programs are recorded by noted (the
+        'made beside:' line), not named here."""
+        procs = noted(self.beside, list_processes())
         names = {pid: image for pid, _, image in procs}
         problems = []
         try:
@@ -1598,11 +1635,11 @@ class Run:
             problems.append(("failed", f"{unknown}: what is still running after the end is not known"))
         ours |= {c.popen.pid for c in self.copies if c.popen is not None and c.popen.poll() is None}
         left = [f"pid {pid} {names.get(pid, '(gone)')}" for pid in sorted(ours)]
-        games = [(pid, image) for pid, _, image in procs if image.lower() in (i.lower() for i in WATCHED_IMAGES)]
+        games = [(pid, image) for pid, _, image in procs if image.lower() == GAME_IMAGE.lower()]
         if left:
             problems.append(("failed", "still running after the end: " + ", ".join(left)))
         for pid, image in games:
-            if pid not in ours and image.lower() == GAME_IMAGE.lower():
+            if pid not in ours:
                 problems.append(("failed", f"a {image} the driver did not start ran at the end: pid {pid} {process_path(pid)}"))
         text = ", ".join(left + ([f"members of the driver's job unknown: {unknown}"] if unknown else [])
                          + [f"{image} pid {pid} {process_path(pid)} (not started by this driver)" for pid, image in games if pid not in ours])
@@ -1718,8 +1755,8 @@ class Run:
         except Exception as e:  # (the build line is never a failure: it says what happened)
             build = f"build: snapshot.txt not read ({''.join(traceback.format_exception_only(e)).strip()})"
         verdict, code = decide(self.problems)
-        body = ([verdict] + [f"problem: {kind}: {text}" for kind, text in self.problems] + [build] + copy_lines + self.step_lines
-                + listing)
+        body = ([verdict] + [f"problem: {kind}: {text}" for kind, text in self.problems]
+                + [build, quiet_line(self.quiet), beside_line(self.beside)] + copy_lines + self.step_lines + listing)
         if self.error_text:
             body += ["driver error:"] + self.error_text.rstrip().splitlines()
         body.append(f"driver ran {time.monotonic() - self.t0:.1f} s")
@@ -1771,7 +1808,7 @@ def refuse(problems):
     return 2
 
 
-def main(argv=None):
+def build_parser():
     ap = argparse.ArgumentParser(description="retail DOA ONLINE proof: one or two record sessions stepped by a scenario")
     ap.add_argument("name")
     ap.add_argument("--exe", required=True, help="the game's exe (real runs: np_runs/rp/bin/dead_or_alive_4.exe)")
@@ -1802,7 +1839,22 @@ def main(argv=None):
     ap.add_argument("--diag", action="store_true",
                     help="DOA4_RP_DIAG=1 for every copy; each must log '[doa4][RP] diagnostics on' (--rp log or on)")
     ap.add_argument("--answers", help="a file copied into each run folder as answers.txt, DOA4_RP_ANSWERS=that copy (--rp on)")
-    a = ap.parse_args(argv)
+    ap.add_argument("--quiet-pc", action="store_true",
+                    help="the run needs a quiet PC: deadlock.exe, RocketLeague.exe or chrome.exe refuses it before a launch and "
+                         "ends it during the run (without it they are only named in the verdict file)")
+    return ap
+
+
+def main(argv=None):
+    # X1: argparse finds its messages through gettext, which asks the disk for <locale dir>/<one of LOCALE_VARS>/LC_MESSAGES/
+    # messages.mo (and opens it). The four variables are out of the environment while the parser is built and run, and back
+    # once parse_args has returned or raised (SystemExit included), before anything else; the copies get them as before.
+    saved = {k: os.environ.pop(k) for k in LOCALE_VARS if k in os.environ}
+    try:
+        a = build_parser().parse_args(argv)
+    finally:
+        os.environ.update(saved)
+    a.beside = set()  # the user's other programs seen by any listing of this run, main's first (noted; "made beside:")
     # Every path option as the caller gave it: rule E reads this text before anything else (spelling_problem).
     a.given = {opt: getattr(a, opt) for opt in PATH_OPTIONS}
     a.answers_data, a.answer_counts = None, None
@@ -1827,7 +1879,7 @@ def main(argv=None):
     steps, errors = read_inputs(a)
     problems = disk_problems(a, errors)
     if not problems:
-        found = foreign_processes(list_processes(), set())
+        found = foreign_processes(noted(a.beside, list_processes()), set(), a.quiet_pc)
         if found:
             problems.append(foreign_text(found))
     if problems:

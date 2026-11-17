@@ -4460,7 +4460,7 @@ def rp_ns(root, **over):
               poke_copy=None, poke=None, stats_copy=None, userdata=os.path.join(root, "pristine"), userdata_1=None,
               userdata_2=None, mask_1=None, mask_2=None, index_1="1", index_2="2", name_1="PLAYER1", name_2="PLAYER2",
               cache=os.path.join(root, "cache"), timeout=30.0, take_timeout=5.0, quit_grace=10.0, stall_timeout=60.0,
-              diag=False, answers=None)
+              diag=False, answers=None, quiet_pc=False)
     ns.update(over)
     return types.SimpleNamespace(**ns)
 
@@ -4536,6 +4536,36 @@ def rp_steps(text):
     return [l for l in text.splitlines() if l.startswith("step ")]
 
 
+# The user's other programs, in this spelling and order (Task 8, ruling R123: the user's rule of 2026-11-16): they refuse a
+# run, or end it, only under --quiet-pc; every verdict file names the ones the driver's listings saw.
+RP_OTHER = ("deadlock.exe", "RocketLeague.exe", "chrome.exe")
+RP_GAME = "dead_or_alive_4.exe"
+
+
+def rp_record(text):
+    """(quiet line, made beside line) when the verdict file carries the two record lines directly after its one build line,
+    in that order and each once; None otherwise."""
+    lines = text.splitlines()
+    builds = [i for i, l in enumerate(lines) if l.startswith("build:")]
+    if len(builds) != 1 or len(lines) < builds[0] + 3:
+        return None
+    quiet, beside = lines[builds[0] + 1], lines[builds[0] + 2]
+    if quiet not in ("quiet pc: required", "quiet pc: not required") or not beside.startswith("made beside: "):
+        return None
+    if sum(l.startswith("quiet pc:") for l in lines) != 1 or sum(l.startswith("made beside:") for l in lines) != 1:
+        return None
+    return quiet, beside
+
+
+def rp_beside(text):
+    """The images the verdict file's made beside: line names ([] for none), or None when the record is not in place."""
+    rec = rp_record(text)
+    if rec is None:
+        return None
+    rest = rec[1][len("made beside: "):]
+    return [] if rest == "none" else rest.split(", ")
+
+
 def test_rp_pair_ok(root):
     # a pair that runs well: title, pad lines, a shot, frames, quit; the verdict file quotes R6's per-copy lines
     scenario = (f"both wait game.log:{RP_TITLE} 20\n"
@@ -4579,6 +4609,10 @@ def test_rp_pair_ok(root):
     pids = rp_pids(runs, "ok")
     check(len(pids) == 4 and rp_alive(pids) == [], f"rp_pair ok: the 4 processes of the pair are gone: {pids} alive {rp_alive(pids)}")
     check("processes at the end: none" in v, f"rp_pair ok: the verdict file says nothing was left running\n{v}")
+    # Task 8: an ok verdict file carries the two record lines after its build line (the made beside: line's content comes
+    # from this PC's real listing, so only its place is checked here)
+    check((rp_record(v) or ("",))[0] == "quiet pc: not required",
+          f"rp_pair ok: 'quiet pc: not required' and a 'made beside:' line directly after the build line, once each: {rp_record(v)}\n{v}")
 
 
 def test_rp_pair_env(root):
@@ -6240,45 +6274,127 @@ def rp_decoy(root, image):
     return p, exe
 
 
+def test_rp_pair_quiet_rules(root):
+    # Task 8 (R123, the user's rule of 2026-11-16), the pure functions on rows this check writes (no process listing): which
+    # processes refuse or end a run, and the text of the verdict file's two record lines. The game is foreign in every run
+    # unless the driver started it; the user's other programs (deadlock.exe, RocketLeague.exe, chrome.exe, any case) only
+    # under --quiet-pc; a process of another name never.
+    mod = rp_mod()
+    check(getattr(mod, "GAME_IMAGE", None) == RP_GAME and getattr(mod, "OTHER_IMAGES", None) == RP_OTHER,
+          f"rp_pair: the game and the user's other programs are two constants, in this spelling and order: "
+          f"{getattr(mod, 'GAME_IMAGE', None)!r} {getattr(mod, 'OTHER_IMAGES', None)!r}")
+    fp = getattr(mod, "foreign_processes", None)
+
+    def fpq(rows, owned, quiet):
+        try:
+            return fp(rows, owned, quiet) if fp else "missing"
+        except Exception as e:
+            return f"raised {e!r}"
+    rows = [(10, 1, "dead_or_alive_4.exe"), (11, 1, "DEAD_OR_ALIVE_4.EXE"), (12, 1, "deadlock.exe"), (13, 1, "ROCKETLEAGUE.EXE"),
+            (14, 1, "Chrome.exe"), (15, 1, "python.exe"), (16, 1, "chrome.exe.old"), (17, 1, "notchrome.exe")]
+    others = [(12, "deadlock.exe"), (13, "ROCKETLEAGUE.EXE"), (14, "Chrome.exe")]
+    for owned, quiet, want in (({10}, False, [(11, "DEAD_OR_ALIVE_4.EXE")]),
+                               ({10}, True, [(11, "DEAD_OR_ALIVE_4.EXE")] + others),
+                               ({10, 11}, False, []),
+                               ({10, 11}, True, others),
+                               (set(range(10, 18)), True, others),
+                               (set(), False, [(10, "dead_or_alive_4.exe"), (11, "DEAD_OR_ALIVE_4.EXE")])):
+        got = fpq(rows, owned, quiet)
+        check(got == want, f"rp_pair foreign_processes(owned {sorted(owned)}, quiet {quiet}): an unowned game (any case) is "
+              f"foreign in both kinds of run, an owned game never, the other programs only with quiet, python.exe and the "
+              f"near names never: {got} (wanted {want})")
+    for image in RP_OTHER:
+        for spelled in (image, image.upper()):
+            got = (fpq([(20, 1, spelled)], set(), True), fpq([(20, 1, spelled)], set(), False))
+            check(got == ([(20, spelled)], []), f"rp_pair foreign_processes: {spelled} is foreign with quiet and NOT without: {got}")
+    bl = getattr(mod, "beside_line", None)
+    for images, want in (([], "made beside: none"),
+                         (["deadlock.exe"], "made beside: deadlock.exe"),
+                         (["CHROME.EXE", "rocketleague.exe", "DeadLock.exe"], "made beside: deadlock.exe, RocketLeague.exe, chrome.exe"),
+                         (["chrome.exe", "Chrome.exe", "chrome.exe"], "made beside: chrome.exe"),
+                         (["dead_or_alive_4.exe", "python.exe", "chrome.exe.old"], "made beside: none"),
+                         (["DEAD_OR_ALIVE_4.EXE", "rocketleague.exe"], "made beside: RocketLeague.exe")):
+        try:
+            got = bl(images) if bl else "missing"
+        except Exception as e:
+            got = f"raised {e!r}"
+        check(got == want, f"rp_pair beside_line({images}): each of the other programs once, in the constant's spelling and "
+              f"order, never the game: {got!r} (wanted {want!r})")
+    ql = getattr(mod, "quiet_line", None)
+    try:
+        got = (ql(True), ql(False)) if ql else "missing"
+    except Exception as e:
+        got = f"raised {e!r}"
+    check(got == ("quiet pc: required", "quiet pc: not required"), f"rp_pair quiet_line: {got}")
+    # noted(): what every listing of the driver goes through on its way to the record; it hands the rows on unchanged
+    nt = getattr(mod, "noted", None)
+    seen = set()
+    try:
+        back = nt(seen, list(rows)) if nt else "missing"
+        got = (back == rows, bl(seen) if bl else "missing")
+    except Exception as e:
+        got = f"raised {e!r}"
+    check(got == (True, "made beside: deadlock.exe, RocketLeague.exe, chrome.exe"),
+          f"rp_pair noted: the rows are handed on, the other programs among them are recorded and the game is not: {got}")
+
+
 def test_rp_pair_foreign(root):
-    # point 1 and R14: a dead_or_alive_4.exe the driver did not start, or the user's other games, refuse the run before
-    # anything, naming the image, its pid and its path; the driver ends none of them
-    for i, image in enumerate(("dead_or_alive_4.exe", "deadlock.exe", "RocketLeague.exe")):
+    # point 1, R14 and R123: before any launch a dead_or_alive_4.exe the driver did not start refuses the run, with and without
+    # --quiet-pc; RocketLeague.exe and chrome.exe refuse only a --quiet-pc run (named with image, pid and path; nothing
+    # created); without --quiet-pc the run goes as it would without them and its verdict file says it was made beside them.
+    # The driver ends none of them. (Checks look for their own decoy's image or pid only: this PC runs Chrome.)
+    cases = [(RP_GAME, False), (RP_GAME, True), ("RocketLeague.exe", False), ("RocketLeague.exe", True), ("chrome.exe", False),
+             ("chrome.exe", True)]
+    for i, (image, quiet) in enumerate(cases):
         p, exe = rp_decoy(root, image)
+        tag = f"{image}{' --quiet-pc' if quiet else ''}"
         try:
             time.sleep(0.5)
             listed = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {image}", "/FO", "CSV", "/NH"], capture_output=True,
                                     text=True, creationflags=RP_NO_WINDOW).stdout
-            check(p.poll() is None and f'"{p.pid}"' in listed, f"rp_pair foreign {image}: the decoy runs under that image name (fixture precondition)\n{listed}")
+            check(p.poll() is None and f'"{p.pid}"' in listed, f"rp_pair foreign {tag}: the decoy runs under that image name (fixture precondition)\n{listed}")
             name = f"fg{i}"
-            code, out, made = rp_refused(root, name, "both quit\n")
-            check(code == 2 and "verdict refused: " in out and image in out and str(p.pid) in out
-                  and os.path.normcase(exe) in os.path.normcase(out),
-                  f"rp_pair foreign {image}: refused naming the image, pid {p.pid} and path: exit {code}\n{out}")
-            check(rp_nothing_made(made, name), f"rp_pair foreign {image}: nothing created: {made}")
-            check(p.poll() is None, f"rp_pair foreign {image}: the decoy is still running (the driver ends only its own)")
+            if quiet or image == RP_GAME:
+                code, out, made = rp_refused(root, name, "both quit\n", *(("--quiet-pc",) if quiet else ()))
+                check(code == 2 and "verdict refused: " in out and image in out and str(p.pid) in out
+                      and os.path.normcase(exe) in os.path.normcase(out),
+                      f"rp_pair foreign {tag}: refused naming the image, pid {p.pid} and path: exit {code}\n{out}")
+                check(rp_nothing_made(made, name), f"rp_pair foreign {tag}: nothing created (no verdict file): {made}")
+            else:
+                code, out, runs = rp_run(root, name, "both quit\n", "--solo")
+                v = rp_verdict(runs, name)
+                check(code == 0 and rp_first(v) == "verdict ok" and image in (rp_beside(v) or []),
+                      f"rp_pair foreign {tag}: the run starts and is ok, and its 'made beside:' line names {image}: exit "
+                      f"{code} {rp_record(v)}\n{v}\n{out}")
+            check(p.poll() is None, f"rp_pair foreign {tag}: the decoy is still running (the driver ends only its own)")
         finally:
             p.kill()
             p.wait()
     mod = rp_mod()
-    images = [i.lower() for i in getattr(mod, "WATCHED_IMAGES", ())]
-    check(images == ["dead_or_alive_4.exe", "deadlock.exe", "rocketleague.exe"], f"rp_pair: the image list is one constant: {images}")
-    fp = getattr(mod, "foreign_processes", None)
-    procs = [(10, 1, "dead_or_alive_4.exe"), (11, 1, "DEAD_OR_ALIVE_4.EXE"), (12, 1, "deadlock.exe"), (13, 1, "python.exe")]
-    check(fp is not None and fp(procs, {10, 11, 12}) == [(12, "deadlock.exe")],
-          f"rp_pair foreign_processes: its own game processes pass, deadlock.exe never does: {fp(procs, {10, 11, 12}) if fp else None}")
-    check(fp is not None and [pid for pid, _ in fp(procs, {10})] == [11, 12], "rp_pair foreign_processes: an unowned game (any case) is foreign")
     lp = getattr(mod, "list_processes", None)
     mine = [p for p in (lp() if lp else []) if p[0] == os.getpid()]
     check(len(mine) == 1 and mine[0][2].lower().endswith(".exe"), f"rp_pair list_processes: this process is listed by image name: {mine}")
 
 
 def test_rp_pair_midrun_game(root):
-    # M7 (review of Task 3): a watched game the driver did not start that appears DURING the run ends the copies at once and
-    # makes the verdict "not judged: <image> pid <n> started during the run"; the driver ends none of the user's processes
-    for i, image in enumerate(("deadlock.exe", "dead_or_alive_4.exe")):
+    # M7 (review of Task 3) and R123 (Task 8): a dead_or_alive_4.exe the driver did not start that appears DURING the run ends
+    # the copies at once and makes the verdict "not judged: <image> pid <n> started during the run", with and without
+    # --quiet-pc; deadlock.exe does that only to a --quiet-pc run: without it the run goes on and is judged as if it were
+    # absent, and its verdict file says it was made beside it. The driver ends none of the user's processes.
+    # A --quiet-pc run cannot start beside this PC's real Chrome, so those two rows run the seam driver "quiet", which hides
+    # the other programs from every listing unless their exe lies under this check's folder (the decoys).
+    seam = os.path.join(root, "seam_driver.py")
+    with open(seam, "w") as f:
+        f.write(RP_SEAM)
+    stop = "both wait game.log:never there 20\n"
+    goes_on = "both wait game.log:audio_mute=true 10\nboth frames 1200\nboth quit\n"  # about 10 s of frames at 120 fps
+    for i, (image, quiet, scenario, hold) in enumerate(((RP_GAME, False, stop, None), (RP_GAME, True, stop, None),
+                                                        ("deadlock.exe", True, stop, None), ("deadlock.exe", False, goes_on, 2.5))):
         name = f"mg{i}"
-        cmd, env, runs = rp_cmd(root, name, "both wait game.log:never there 20\n", "--timeout", "40")
+        tag = f"{image}{' --quiet-pc' if quiet else ''}"
+        args = ("--timeout", "40") + (("--quiet-pc",) if quiet else ())
+        extra = dict(driver=seam, RP_SEAM="quiet", RP_SEAM_ROOT=root) if quiet else {}
+        cmd, env, runs = rp_cmd(root, name, scenario, *args, **extra)
         drv = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                text=True, creationflags=RP_NO_WINDOW)
         decoy = None
@@ -6288,28 +6404,188 @@ def test_rp_pair_midrun_game(root):
             while time.monotonic() < end and not all("audio_mute=true" in rp_text(l) for l in logs) and drv.poll() is None:
                 time.sleep(0.1)
             check(all("audio_mute=true" in rp_text(l) for l in logs) and drv.poll() is None,
-                  f"rp_pair mid-run {image}: both copies run before the decoy starts (fixture precondition)")
+                  f"rp_pair mid-run {tag}: both copies run before the decoy starts (fixture precondition)")
             decoy, exe = rp_decoy(root, image)
             t = time.monotonic()
+            if hold is not None:  # the decoy is there for a while in the middle of the run and gone before its end
+                time.sleep(hold)
+                check(drv.poll() is None, f"rp_pair mid-run {tag}: the run still goes when the decoy is ended after {hold} s "
+                      f"(fixture precondition: only the listings during the run can have seen it)")
+                decoy.kill()
+                decoy.wait()
             try:
                 out, _ = drv.communicate(timeout=60)
             except subprocess.TimeoutExpired:
                 out = "(the driver did not return within 60 s)"
             took = time.monotonic() - t
             v = rp_verdict(runs, name)
-            want = f"verdict not judged: {image} pid {decoy.pid} started during the run"
-            check(drv.returncode == 1 and rp_first(v) == want, f"rp_pair mid-run {image}: exit 1 and '{want}': exit {drv.returncode}\n{v}\n{out}")
-            check(took < 10, f"rp_pair mid-run {image}: the copies were ended at once, not at the wait's end: {took:.1f} s")
+            if hold is None:
+                want = f"verdict not judged: {image} pid {decoy.pid} started during the run"
+                check(drv.returncode == 1 and rp_first(v) == want, f"rp_pair mid-run {tag}: exit 1 and '{want}': exit {drv.returncode}\n{v}\n{out}")
+                check(took < 10, f"rp_pair mid-run {tag}: the copies were ended at once, not at the wait's end: {took:.1f} s")
+                check(decoy.poll() is None, f"rp_pair mid-run {tag}: the decoy still runs (the driver ends only its own)")
+            else:
+                check(drv.returncode == 0 and rp_first(v) == "verdict ok" and f"pid {decoy.pid}" not in v,
+                      f"rp_pair mid-run {tag}: the run goes on and is ok, as without the decoy, which it does not name: exit "
+                      f"{drv.returncode}\n{v}\n{out}")
             pids = rp_pids(runs, name)
-            check(len(pids) == 4 and rp_alive(pids) == [], f"rp_pair mid-run {image}: both copies ended: {pids} alive {rp_alive(pids)}")
-            check(decoy.poll() is None, f"rp_pair mid-run {image}: the decoy still runs (the driver ends only its own)")
+            check(len(pids) == 4 and rp_alive(pids) == [], f"rp_pair mid-run {tag}: both copies ended: {pids} alive {rp_alive(pids)}")
+            rec, beside = rp_record(v), rp_beside(v) or []
+            check(rec is not None and rec[0] == f"quiet pc: {'required' if quiet else 'not required'}" and RP_GAME not in beside
+                  and (image in beside or image == RP_GAME),
+                  f"rp_pair mid-run {tag}: the verdict file's record lines are in place, 'made beside:' never names the game "
+                  f"and names {image} when it is one of the other programs: {rec}\n{v}")
         finally:
-            if decoy is not None:
+            if decoy is not None and decoy.poll() is None:
                 decoy.kill()
                 decoy.wait()
             if drv.poll() is None:
                 drv.kill()
                 drv.wait()
+
+
+def test_rp_pair_quiet_record(root):
+    # Task 8 (R123): the record. Every verdict file carries "quiet pc: required" or "quiet pc: not required" and "made beside:
+    # <images>" directly after its build line: the other programs seen in ANY of the driver's listings, from main's to the
+    # one after the end, in the constant's spelling and order. Through the seam driver "quiet" (the real other programs are
+    # hidden, so these lines can be asserted whole), with rows the seam adds to chosen listings (solo: listing 1 is main's,
+    # 2 copy 1's launch, 3 the first during the run; a pair's 3 is copy 2's launch; "end" is the listing after the end).
+    seam = os.path.join(root, "seam_driver.py")
+    with open(seam, "w") as f:
+        f.write(RP_SEAM)
+
+    def run(name, scenario, *args, rows=""):
+        return rp_run(root, name, scenario, *args, driver=seam, RP_SEAM="quiet", RP_SEAM_ROOT=root, RP_SEAM_ROWS=rows)
+    code, out, runs = run("qok", "both quit\n", "--solo", "--quiet-pc")
+    v = rp_verdict(runs, "qok")
+    check(code == 0 and rp_first(v) == "verdict ok" and rp_record(v) == ("quiet pc: required", "made beside: none"),
+          f"rp_pair quiet record: a --quiet-pc run on a quiet PC starts, is ok and says 'quiet pc: required', 'made beside: "
+          f"none': exit {code} {rp_record(v)}\n{v}\n{out}")
+    code, out, runs = run("qany", "1 wait game.log:audio_mute=true 10\n1 frames 240\n1 quit\n", "--solo",
+                          rows="1:777771:ROCKETLEAGUE.EXE;3:777772:Chrome.exe;end:777773:DEADLOCK.EXE")
+    v = rp_verdict(runs, "qany")
+    check(code == 0 and rp_first(v) == "verdict ok"
+          and rp_record(v) == ("quiet pc: not required", "made beside: deadlock.exe, RocketLeague.exe, chrome.exe")
+          and not any(p in v for p in ("777771", "777772", "777773")),
+          f"rp_pair quiet record: without --quiet-pc a program seen only in main's listing, one seen only during the run and one "
+          f"seen only after the end are all named, once, in the constant's spelling and order, and none is a problem: exit "
+          f"{code} {rp_record(v)}\n{v}\n{out}")
+    code, out, runs = run("qmid", "1 wait game.log:never there 20\n", "--solo", "--quiet-pc", "--timeout", "40",
+                          rows="3+:777774:deadlock.exe")
+    v = rp_verdict(runs, "qmid")
+    check(code == 1 and rp_first(v) == "verdict not judged: deadlock.exe pid 777774 started during the run"
+          and rp_record(v) == ("quiet pc: required", "made beside: deadlock.exe"),
+          f"rp_pair quiet record: under --quiet-pc a program that appears during the run makes it not judged and is named in "
+          f"the record: exit {code} {rp_record(v)}\n{v}\n{out}")
+    code, out, runs = run("qfail", "1 wait game.log:never there 2\n", "--solo", "--quiet-pc")
+    v = rp_verdict(runs, "qfail")
+    check(code == 1 and rp_first(v).startswith("verdict failed: step 1") and rp_record(v) == ("quiet pc: required", "made beside: none"),
+          f"rp_pair quiet record: a failed --quiet-pc run's verdict file carries the record: exit {code} {rp_record(v)}\n{v}\n{out}")
+    code, out, runs = run("qlate", "both quit\n", "--quiet-pc", rows="3:777775:chrome.exe")
+    v = rp_verdict(runs, "qlate")
+    started = [n for n in (1, 2) if os.path.exists(os.path.join(runs, f"qlate_{n}", "pid.txt"))]
+    check(code == 2 and rp_first(v).startswith("verdict refused: chrome.exe pid 777775 ") and started == [1]
+          and rp_record(v) == ("quiet pc: required", "made beside: chrome.exe") and rp_alive(rp_pids(runs, "qlate")) == [],
+          f"rp_pair quiet record: chrome.exe before copy 2's launch refuses a --quiet-pc pair after copy 1 started; copy 1 is "
+          f"ended and the verdict file carries the record: exit {code} started {started} {rp_record(v)}\n{v}\n{out}")
+    code, out, made = rp_refused(root, "qmain", "both quit\n", "--solo", "--quiet-pc", driver=seam, RP_SEAM="quiet",
+                                 RP_SEAM_ROOT=root, RP_SEAM_ROWS="1:777776:RocketLeague.exe")
+    check(code == 2 and "verdict refused: RocketLeague.exe pid 777776 " in out and "nothing was created or started" in out
+          and rp_nothing_made(made, "qmain"),
+          f"rp_pair quiet record: refused in main's listing: no verdict file, nothing created: exit {code} {made}\n{out}")
+
+
+def rp_fs_calls(fn):
+    """fn() with ntpath.exists (os.path.exists) and builtins.open recorded process-wide, not the driver module's names: (fn's
+    result or 'raised <the exception>', [(call, path)] in order)."""
+    import builtins
+    import ntpath
+    seen = []
+    real_exists, real_open = ntpath.exists, builtins.open
+
+    def exists(path, *a, **k):
+        seen.append(("exists", str(path)))
+        return real_exists(path, *a, **k)
+
+    def opener(path, *a, **k):
+        seen.append(("open", str(path)))
+        return real_open(path, *a, **k)
+    ntpath.exists, builtins.open = exists, opener
+    try:
+        result = fn()
+    except BaseException as e:
+        result = f"raised {e!r}"
+    finally:
+        ntpath.exists, builtins.open = real_exists, real_open
+    return result, seen
+
+
+def test_rp_pair_locale_vars(root):
+    # X1 (review of fix round 5; Task 8): argparse looks its messages up through gettext.find, which builds
+    # <locale dir>/<LANGUAGE|LC_ALL|LC_MESSAGES|LANG>/LC_MESSAGES/messages.mo, asks exists() and opens the file when it is
+    # there. main takes the four variables out of os.environ before its parser is built and puts them back once parse_args
+    # has returned or raised, so with any of them set to a folder no file system call of the process touches that folder
+    # before stage 1 has run. A folder under this check's own temp folder holds LC_MESSAGES/messages.mo (an empty catalogue
+    # gettext reads without error); the variable names it without a drive letter (gettext splits a value at ':').
+    import struct as struct_mod
+    import signal as sig
+    mod = rp_mod()
+    lang = os.path.join(root, "langdir")
+    os.makedirs(os.path.join(lang, "LC_MESSAGES"))
+    with open(os.path.join(lang, "LC_MESSAGES", "messages.mo"), "wb") as f:
+        f.write(struct_mod.pack("<7I", 0x950412DE, 0, 0, 28, 28, 0, 0))
+    value = os.path.splitdrive(lang)[1]
+    names = ("LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG")
+    saved = {k: os.environ.get(k) for k in names}
+
+    def there(calls):
+        return [c for c in calls if os.path.normcase(lang) in os.path.normcase(c[1])]
+
+    def set_only(var):
+        for k in names:
+            os.environ.pop(k, None)
+        if var:
+            os.environ[var] = value
+    old_break = sig.getsignal(sig.SIGBREAK) if hasattr(sig, "SIGBREAK") else None
+    try:
+        # control: the fixture reaches gettext, and the recorder sees it (zero below means something)
+        import gettext
+        set_only("LANGUAGE")
+        found, calls = rp_fs_calls(lambda: gettext.find("messages"))
+        check(found is not None and there(calls) != [] and os.path.samefile(found, os.path.join(lang, "LC_MESSAGES", "messages.mo")),
+              f"rp_pair X1: control: with LANGUAGE set to the folder gettext finds its messages.mo, and the recorder sees the "
+              f"calls there: {found!r} {there(calls)[:3]}")
+        if mod is None:
+            check(False, "rp_pair X1: the driver loads")
+            return
+        scen = os.path.join(root, "x1_scen.txt")
+        cases = [(var, ["sub/x", "--exe", RP_FAKE, "--runs", os.path.join(root, "x1runs"), "--scenario", scen], "NAME 'sub/x' is not a plain name")
+                 for var in names]
+        cases.append(("LANGUAGE", [], "raised SystemExit"))  # parse_args raises (no NAME, no --exe): the variable comes back too
+        for var, args, needle in cases:
+            set_only(var)
+            buf, err = io.StringIO(), io.StringIO()
+
+            def call():
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+                    return mod.main(args)
+            code, calls = rp_fs_calls(call)
+            out = buf.getvalue() + err.getvalue() + str(code)
+            check(needle in out and there(calls) == [] and os.environ.get(var) == value,
+                  f"rp_pair X1 {var} {'(parse error)' if not args else ''}: main ends as before ({needle!r}), no call names the "
+                  f"folder of {var} and {var} has its old value afterwards: {code!r} calls there {there(calls)[:3]} {var}="
+                  f"{os.environ.get(var)!r}\n{out}")
+            if args:
+                check(calls == [], f"rp_pair X1 {var}: a refusal in stage 1 comes before any exists() or open() of the process "
+                      f"(the README's 'no file system call of any kind'): {calls[:6]}")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        if old_break is not None:
+            sig.signal(sig.SIGBREAK, old_break)
 
 
 def test_rp_pair_wait_timeout(root):
@@ -6323,6 +6599,8 @@ def test_rp_pair_wait_timeout(root):
     pids = rp_pids(runs, "wt")
     check(len(pids) == 4 and rp_alive(pids) == [], f"rp_pair wait timeout: both copies were ended: {pids} alive {rp_alive(pids)}")
     check("processes at the end: none" in v, f"rp_pair wait timeout: nothing left running\n{v}")
+    check((rp_record(v) or ("",))[0] == "quiet pc: not required",
+          f"rp_pair wait timeout: a failed verdict file carries the two record lines after its build line: {rp_record(v)}\n{v}")
 
 
 def test_rp_pair_mute(root):
@@ -6641,6 +6919,34 @@ elif seam == "linkafterwalk":  # a junction appears in the save source after the
                 make_link()
             return why
         mod.source_problem = walk
+elif seam == "quiet":  # Task 8: a quiet PC. Every listing drops the rows of the user's other programs (named here, not taken
+    # from the driver) unless their exe lies under RP_SEAM_ROOT (the checks' own decoys), and adds the rows of RP_SEAM_ROWS:
+    # "<when>:<pid>:<image>" separated by ";", when = N (listing N only, not the one after the end), N+ (listing N and every
+    # later one) or end (the listing after the end only)
+    real_list = mod.list_processes
+    real_left = mod.Run.leftovers
+    top = os.path.normcase(os.path.abspath(os.environ["RP_SEAM_ROOT"])) + os.sep
+    others = ("deadlock.exe", "rocketleague.exe", "chrome.exe")
+    adds = [r.split(":") for r in os.environ.get("RP_SEAM_ROWS", "").split(";") if r]
+    calls = [0]
+    late = [False]
+    def keep(row):
+        return row[2].lower() not in others or os.path.normcase(mod.process_path(row[0])).startswith(top)
+    def due(when, n):
+        if when == "end":
+            return late[0]
+        if when.endswith("+"):
+            return n >= int(when[:-1])
+        return n == int(when) and not late[0]
+    def listing():
+        calls[0] += 1
+        rows = [r for r in real_list() if keep(r)]
+        return rows + [(int(pid), 4, image) for when, pid, image in adds if due(when, calls[0])]
+    def leftovers(self):
+        late[0] = True
+        return real_left(self)
+    mod.list_processes = listing
+    mod.Run.leftovers = leftovers
 elif seam.startswith("foreign"):  # from listing N on, a dead_or_alive_4.exe the driver did not start runs (pid 999999)
     real_list = mod.list_processes
     first = int(seam[len("foreign"):])
@@ -6668,6 +6974,8 @@ def test_rp_pair_exits(root):
           f"rp_pair refusal after copy 1 started (Windows refuses copy 2's mask): exit {code}\n{v}\n{out}")
     pids = rp_pids(runs, "lr")
     check(len(pids) >= 2 and rp_alive(pids) == [] and "processes at the end: none" in v, f"rp_pair late refusal: copy 1 (and copy 2) ended: {pids}")
+    check((rp_record(v) or ("",))[0] == "quiet pc: not required",
+          f"rp_pair late refusal: the verdict file of a refusal after copy 1 started carries the two record lines: {rp_record(v)}\n{v}")
     seam = os.path.join(root, "seam_driver.py")
     with open(seam, "w") as f:
         f.write(RP_SEAM)

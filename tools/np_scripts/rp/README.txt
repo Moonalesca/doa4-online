@@ -4,15 +4,22 @@ Scenarios for tools/rp_pair.py, the pair driver of the retail DOA ONLINE proof
   py -3 -I tools/rp_pair.py NAME --exe EXE --runs DIR --scenario FILE [--solo] [--rp log|on] [--fix LIST] [--ping MS]
       [--poke-copy 1|2 --poke FRAME] [--stats-copy N=empty] [--userdata DIR] [--userdata-1 DIR] [--userdata-2 DIR]
       [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME] [--cache DIR]
-      [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE]
+      [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE] [--quiet-pc]
 
 Real runs use --exe C:/Users/fsop1/doa4/np_runs/rp/bin/dead_or_alive_4.exe (bin/snapshot.txt names the build).
 Defaults: --userdata <DOA4_ROOT>/np_phase0/ud_pristine, --cache <DOA4_ROOT>/np_runs/rp/cache, --index-1 1, --index-2 2,
 --name-1 PLAYER1, --name-2 PLAYER2, --fix none, --timeout 1800, --take-timeout 30, --quit-grace 60, --stall-timeout 60.
 
+Other programs (the user's rule of 2026-11-16: "letting me play the games when possible"): a dead_or_alive_4.exe the driver
+did not start (the user's own game, another session's test game) refuses or ends every run. The user's other programs,
+deadlock.exe, RocketLeague.exe and chrome.exe, refuse or end only a run given --quiet-pc, the mark of a run that needs a
+quiet PC (one that measures timing); every other run starts and goes on beside them and is judged as if they were absent.
+Every verdict file says which kind of run it was ("quiet pc: required" or "quiet pc: not required") and which of the three
+any process listing of the run saw ("made beside: ..."; see "The verdict file" below).
+
 Do not run the checks' rp_pair section (tests/tools/test_np_tools.py) while a real rp_pair.py run is going: the checks start
-decoy processes named dead_or_alive_4.exe, deadlock.exe and RocketLeague.exe, which make that run refuse or end as
-"not judged".
+decoy processes named dead_or_alive_4.exe, deadlock.exe, RocketLeague.exe and chrome.exe; the first makes that run refuse
+or end as "not judged", the others do so to a --quiet-pc run and are named in any run's "made beside:" line.
 
 What each copy gets
 -------------------
@@ -97,8 +104,10 @@ shown frame does not move); --timeout bounds the whole run.
 
 While the run goes, the running processes are listed at most once a second (a listing costs about 5 ms; the 0.1 s poll
 reads only the files, the requests and the copies' handles in between): a dead_or_alive_4.exe the driver did not start, or
-deadlock.exe / RocketLeague.exe, that appears is seen within about a second and ends the copies with "verdict not judged:
-<image> pid <n> started during the run" (the user may be playing; the driver never ends that process).
+under --quiet-pc deadlock.exe / RocketLeague.exe / chrome.exe, that appears is seen within about a second and ends the
+copies with "verdict not judged: <image> pid <n> started during the run" (the user may be playing; the driver never ends that
+process). Without --quiet-pc those three change nothing during the run; each listing that sees one adds it to the run's
+"made beside:" line.
 
 Answers files (--answers): the driver does not judge the grammar (the game does; a refused switch gives "switch not
 applied"), it only counts. A line is read without its outer spaces and tabs; a blank line and a line starting with # are
@@ -274,7 +283,11 @@ not-judged problem, else the first failure), then the build line ("build: " and 
 folder of --exe, for real runs "build: tag rp5b"; "build: no snapshot.txt" when there is none, which is not a failure;
 "build: not read (linked)" when snapshot.txt has a second name (a hard link) or is a reparse point of any kind: the
 driver decides that from os.lstat alone and never opens such a file, whose bytes may be another file's),
-then per copy: pid, exit code, np_run.judge's result, the fixes= line of
+then "quiet pc: required" (the run was given --quiet-pc) or "quiet pc: not required", then "made beside: <images>": the
+user's other programs that any of the driver's process listings of this run saw, from the first one (before anything is
+created) to the one after the end, each once, in the order and spelling deadlock.exe, RocketLeague.exe, chrome.exe, joined
+by ", ", or "made beside: none" (no pid, and never dead_or_alive_4.exe; a run made beside one of them is labelled so by
+this line), then per copy: pid, exit code, np_run.judge's result, the fixes= line of
 out/rec.d4r's meta text, the CPU mask read back from the process, the [doa4][RP] audio_mute line, with --rp the switch line
 (the DOA ONLINE block is lifted, or the copy's refusal line) and the mode line ("copy N mode: " and the game's own line,
 "[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered" or "[doa4][RP] DOA4_RP=on: copy <i> name <NAME> dir <dir>
@@ -284,7 +297,9 @@ the socket line
 "[doa4][RP] socket: copy <index> guest 10.99.0.<index>:1000 host 127.0.0.1:<7300 + index>", with --diag the line
 "[doa4][RP] diagnostics on", with --answers the line "[doa4][RP] answers: <s> skip, <r> result" (or "not shown (wanted
 '<the expected line>'...)" quoting what the driver counted and any answers line the copy did log); then one line per step
-and copy (what was matched or read, and when), and a process listing after the end. Exit 0 only for ok. The file is written
+and copy (what was matched or read, and when), and a process listing after the end ("processes at the end: ...": what is
+still running of the driver's own and any dead_or_alive_4.exe it did not start; the user's other programs are not named
+there, the "made beside:" line is their record). Exit 0 only for ok. The file is written
 on every path after a launch on which the driver itself keeps running: an error while the copies are ended, listed or
 judged becomes a "problem: failed: <phase>: ..." line (a job query that fails while the copies are ended is "problem:
 failed: ending the copies: the driver's job could not be queried ..."); only an error writing the file itself leaves the
@@ -303,14 +318,17 @@ repeated name, a missing exe or save, a scenario error (with its line number), o
 --poke-copy, --stats-copy, --answers) or --rp (--diag), an answers file that cannot be read, a bad CPU mask,
 an existing run folder or verdict file, an existing NAME_pair.txt.tmp (a file, a folder, a link, read-only or not), a
 non-empty NAME_meet, and a running dead_or_alive_4.exe this driver did not start
-or deadlock.exe / RocketLeague.exe (named with pid and path). Such a refusal prints the verdict line and writes NO
-NAME_pair.txt, so the same command can run again once the cause is gone: then the exit code 2 and the printed
-"verdict refused: ..." line are the verdict. The game processes are listed again before every launch; a refusal after copy
-1 started ends copy 1 and writes the verdict file.
+or, under --quiet-pc only, a running deadlock.exe / RocketLeague.exe / chrome.exe (named with pid and path). Such a refusal
+prints the verdict line and writes NO NAME_pair.txt, so the same command can run again once the cause is gone: then the exit
+code 2 and the printed "verdict refused: ..." line are the verdict. The processes are listed again before every launch, by
+the same rule; a refusal after copy 1 started ends copy 1 and writes the verdict file (with its "quiet pc:" and "made
+beside:" lines).
 
 Refuse first, look later: these refusals come in three stages, and a stage that refuses ends the run (exit 2) before the
 next one begins, so a refusal names the problems of one stage only.
-  1. The text of the options, with no file system call of any kind: NAME, the copies' indexes and names, the options
+  1. The text of the options, with no file system call of any kind (of the driver, and of the process: the option parser
+     runs with LANGUAGE, LC_ALL, LC_MESSAGES and LANG taken out of the environment and put back afterwards, so argparse's
+     message catalogue lookup, gettext, asks the disk nothing whatever they hold): NAME, the copies' indexes and names, the options
      that need --rp or --rp on and their values, the CPU masks, and rule 1 below on every path option (as given and made
      absolute). NAME is a plain name: letters, digits, _ . and -, the first a letter or a digit. It has no separator, no
      colon and no space, so NAME_1, NAME_2, NAME_meet, NAME_pair.txt and NAME_pair.txt.tmp are names directly under
