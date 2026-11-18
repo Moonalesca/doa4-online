@@ -1,6 +1,7 @@
 // Host test for the retail online proof's stats read answer (src/retail/rp_stats.h, rp_stats.cpp): the request's
-// decoding, the reference's checks in their order, and the reply's bytes in both row shapes. Built and run by
-// run_rp_stats_test.bat. Writes no file.
+// decoding, the reference's checks in their order, and the reply's bytes in both row shapes; from Task 11 the stats
+// write's and flush's decoding, the store record of a view, the read's rows from the store (H1's table and the hand
+// keys) and the log lines' text. Built and run by run_rp_stats_test.bat. Writes no file.
 //
 // Every expected reply is a byte string written out here from the offsets in the reference's structures (fork:
 // src/xenia/kernel/xnet.h:665-712): the results header at 0 (num_views, views_ptr), the views at 8 (view_id,
@@ -16,8 +17,11 @@
 
 #include "../../src/retail/rp_stats.h"
 
+#include <array>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -34,6 +38,7 @@ static int g_failures = 0;
   } while (0)
 
 using namespace doa4::rp::stats;
+namespace meet = doa4::rp::meet;
 using Bytes = std::vector<uint8_t>;
 
 static void Put32(Bytes& b, size_t at, uint32_t v) {
@@ -333,6 +338,275 @@ int main() {
     CHECK(d == "title=0x4D53080F ids=2 [0009000000000002,0009000000000001] views=3 [0x0000000E:2,3,4] "
                "[0x0000000B:-] [0xFFFF0000:61,62,63,64] size=0x200 at=@40001010");
     std::printf("%s\n", d.c_str());
+  }
+
+  // ---- Task 11: the stats write and flush (XGI_STATS_WRITE, fork: src/xenia/kernel/xnet.h:1591-1597: obj_ptr +0,
+  // xuid +8, num_views +16, views_ptr +20; XSESSION_VIEW_PROPERTIES xnet.h:591-596, 0xC; XUSER_PROPERTY
+  // xam/user_property.h:30-39, 0x18, the value union at +16 because X_USER_DATA is alignas(8), user_data.h:67) ----
+  // 10100 = 0x2774; -10100 as 8 bytes = 0xFFFFFFFFFFFFD88C; -100 as 4 bytes = 0xFFFFFF9C (computed with Python).
+  {  // the request: every field differs, and the four bytes at +4 (padding) are A5 so an xuid read at +4 shows
+    Bytes raw(0x18, 0);
+    Put32(raw, 0, 0x401DAA70);
+    Put32(raw, 4, 0xA5A5A5A5);
+    Put64(raw, 8, 0x0009000000000001ull);
+    Put32(raw, 16, 2);
+    Put32(raw, 20, 0x7018F5C0);
+    const WriteRequest r = DecodeWriteRequest(std::span<const uint8_t, 0x18>(raw.data(), 0x18));
+    CHECK(r.obj == 0x401DAA70u);
+    CHECK(r.xuid == 0x0009000000000001ull);  // NOT 0xA5A5A5A500090000 (xuid at +4)
+    CHECK(r.num_views == 2u);                 // NOT 1 (the count at +12, the xuid's low word)
+    CHECK(r.views_ptr == 0x7018F5C0u);        // NOT 2 (the pointer at +16)
+    CHECK(kWriteRequestSize == 0x18u && kWriteViewSize == 0xCu && kPropertySize == 0x18u && kMaxWriteViews == 64u &&
+          kMaxViewProperties == 64u && kWriteMessage == 0x000B0025u && kFlushMessage == 0x000B0026u);
+  }
+  {  // the views: stride 0xC, two of different counts and pointers; 65 asked gives 64 taken
+    Bytes raw(0x18, 0);
+    Put32(raw, 0x00, 0x0000000E);
+    Put32(raw, 0x04, 3);
+    Put32(raw, 0x08, 0x7018F600);
+    Put32(raw, 0x0C, 0x0000000F);
+    Put32(raw, 0x10, 1);
+    Put32(raw, 0x14, 0x7018F700);
+    const std::vector<WriteView> v = DecodeWriteViews(raw, 2);
+    CHECK(v.size() == 2 && v[0] == (WriteView{0x0E, 3, 0x7018F600}) && v[1] == (WriteView{0x0F, 1, 0x7018F700}));
+    CHECK(DecodeWriteViews(std::span<const uint8_t>(raw.data(), 0x0C), 2).size() == 1);  // only whole entries
+    CHECK(DecodeWriteViews(std::span<const uint8_t>(raw.data(), 0x17), 2).size() == 1);
+    Bytes many(65 * 0xC, 0);
+    for (uint32_t i = 0; i < 65; ++i) Put32(many, 0xC * i, 0x100 + i);
+    const std::vector<WriteView> capped = DecodeWriteViews(many, 65);
+    CHECK(capped.size() == 64 && capped.back().id == 0x13Fu);
+    CHECK(TakenViews(65) == 64u && TakenViews(64) == 64u && TakenViews(63) == 63u && TakenViews(0) == 0u &&
+          TakenViews(0xFFFFFFFFu) == 64u);
+    CHECK(DecodeWriteViews(many, 0).empty());
+  }
+  // The properties of the fixture, stride 0x18, the value at +16; every type byte at +8 disagrees with the id's type,
+  // and every byte of the slot the value does not use holds a filler, so a wrong offset or size shows.
+  Bytes props(9 * 0x18, 0xBB);
+  {
+    const uint32_t ids[9] = {0x20000018, 0x10000001, 0x40000002, 0x60000003, 0x5000000A,
+                             0x1000ABCD, 0x3000000B, 0x7000000C, 0x8000000D};
+    const uint8_t type_bytes[9] = {0x01, 0x02, 0x01, 0x02, 0x02, 0x02, 0x01, 0x01, 0x01};
+    for (size_t i = 0; i < 9; ++i) {
+      Put32(props, 0x18 * i, ids[i]);
+      props[0x18 * i + 8] = type_bytes[i];
+    }
+    Put64(props, 0x00 + 16, 0x0000000000002774ull);                   // 10100
+    Put32(props, 0x18 + 16, 0xFFFFFF9Cu);                             // -100, then EE EE EE EE
+    Put32(props, 0x18 + 20, 0xEEEEEEEEu);
+    Put32(props, 0x30 + 16, 0x00000010u);                             // a wide string's size and pointer
+    Put32(props, 0x30 + 20, 0x7018F900u);
+    Put32(props, 0x48 + 16, 0x00000004u);                             // a binary's size and pointer
+    Put32(props, 0x48 + 20, 0x7018FA00u);
+    Put32(props, 0x60 + 16, 0x3F800000u);                             // float 1.0, then 11 11 11 11
+    Put32(props, 0x60 + 20, 0x11111111u);
+    Put32(props, 0x78 + 16, 0x0012AB00u);                             // first byte 0, letters, then 22 22 22 22
+    Put32(props, 0x78 + 20, 0x22222222u);
+    Put64(props, 0x90 + 16, 0x400921FB54442D18ull);                   // a double (pi)
+    Put64(props, 0xA8 + 16, 0x01D9000000000001ull);                   // a datetime
+    Put64(props, 0xC0 + 16, 0x0102030405060708ull);                   // an undefined type (8): 8 bytes
+  }
+  {  // the properties decoded
+    const std::vector<Property> p = DecodeProperties(props, 9);
+    CHECK(p.size() == 9);
+    if (p.size() == 9) {
+      CHECK(p[0].id == 0x20000018u && p[0].value == (Bytes{0, 0, 0, 0, 0, 0, 0x27, 0x74}));  // NOT from +8 or +12
+      CHECK(p[1].id == 0x10000001u && p[1].value == (Bytes{0xFF, 0xFF, 0xFF, 0x9C}));  // 4 bytes, NOT the type byte's 8
+      CHECK(p[2].id == 0x40000002u && p[2].value.empty());
+      CHECK(p[3].id == 0x60000003u && p[3].value.empty());
+      CHECK(p[4].id == 0x5000000Au && p[4].value == (Bytes{0x3F, 0x80, 0x00, 0x00}));
+      CHECK(p[5].id == 0x1000ABCDu && p[5].value == (Bytes{0x00, 0x12, 0xAB, 0x00}));
+      CHECK(p[6].value == (Bytes{0x40, 0x09, 0x21, 0xFB, 0x54, 0x44, 0x2D, 0x18}));
+      CHECK(p[7].value == (Bytes{0x01, 0xD9, 0, 0, 0, 0, 0, 0x01}));
+      CHECK(p[8].value == (Bytes{1, 2, 3, 4, 5, 6, 7, 8}));
+      CHECK(p[0].type_byte == 0x01 && p[1].type_byte == 0x02);
+    }
+    // a type byte that agrees gives the same values (the size comes from the id)
+    Bytes agree = props;
+    agree[0x00 + 8] = 0x02;
+    agree[0x18 + 8] = 0x01;
+    const std::vector<Property> q = DecodeProperties(agree, 2);
+    CHECK(q.size() == 2 && p.size() == 9 && q[0].value == p[0].value && q[1].value == p[1].value);
+    // the size by the id's top four bits, types 0 to 15 (fork: src/xenia/kernel/xam/user_data.h:171-191)
+    const uint32_t want_size[16] = {4, 4, 8, 8, 0, 4, 0, 8, 8, 8, 8, 8, 8, 8, 8, 8};
+    for (uint32_t t = 0; t < 16; ++t) CHECK(ValueSize((t << 28) | 0x0ABCDEFu) == want_size[t]);
+    // 65 asked gives 64 taken; only whole entries
+    Bytes many(65 * 0x18, 0);
+    for (uint32_t i = 0; i < 65; ++i) Put32(many, 0x18 * i, 0x10000000u + i);
+    const std::vector<Property> capped = DecodeProperties(many, 65);
+    CHECK(capped.size() == 64 && capped.back().id == 0x1000003Fu);
+    CHECK(TakenProperties(65) == 64u && TakenProperties(64) == 64u && TakenProperties(1) == 1u &&
+          TakenProperties(0) == 0u);
+    CHECK(DecodeProperties(std::span<const uint8_t>(props.data(), 0x2F), 3).size() == 1);
+  }
+  {  // the record: p and 8 lowercase hex digits, the value as lowercase hex in guest order; strings and binaries left out
+    CHECK(PropertyKey(0x1000ABCD) == "p1000abcd");
+    CHECK(PropertyKey(0x00000007) == "p00000007");  // leading zeros kept
+    CHECK(PropertyKey(0x20000018) == "p20000018");
+    const meet::Record rec = ViewRecord(DecodeProperties(props, 9));
+    const meet::Record want = {{"p20000018", "0000000000002774"}, {"p10000001", "ffffff9c"},
+                               {"p5000000a", "3f800000"},          {"p1000abcd", "0012ab00"},
+                               {"p3000000b", "400921fb54442d18"},  {"p7000000c", "01d9000000000001"},
+                               {"p8000000d", "0102030405060708"}};
+    CHECK(rec == want);
+    CHECK(rec.count("p40000002") == 0 && rec.count("p60000003") == 0);
+    CHECK(NotStoredWhy(0x0009000000000001ull, want).empty());
+    CHECK(NotStoredWhy(0, want).find("xuid 0") != std::string::npos);
+    CHECK(NotStoredWhy(0x0009000000000001ull, {}).find("no stored property") != std::string::npos);
+  }
+  {  // the row of a view's record (H1: views 0x0E and 0x0F rate by property 0x20000018)
+    using R = std::optional<StoredRow>;
+    auto same = [](R a, uint32_t rank, int64_t rating) { return a && a->rank == rank && a->rating == rating; };
+    CHECK(kRatingProperty.size() == 2 && kRatingProperty[0].view == 0x0Eu && kRatingProperty[0].property == 0x20000018u &&
+          kRatingProperty[1].view == 0x0Fu && kRatingProperty[1].property == 0x20000018u);
+    const meet::Record gp = {{"p20000018", "0000000000002774"}};
+    CHECK(same(RowFromRecord(0x0E, gp), 1, 10100));
+    CHECK(same(RowFromRecord(0x0F, gp), 1, 10100));
+    CHECK(same(RowFromRecord(0x0E, {{"p20000018", "ffffffffffffd88c"}}), 1, -10100));
+    CHECK(same(RowFromRecord(0x0E, {{"p20000018", "ffffff9c"}}), 1, -100));  // NOT 4294967196: sign-extended
+    CHECK(same(RowFromRecord(0x0E, {{"p20000018", "FFFFFF9C"}}), 1, -100));  // either case of digit
+    CHECK(!RowFromRecord(0x0B, gp));                    // a view not in the table
+    CHECK(!RowFromRecord(0x10, gp) && !RowFromRecord(0x0D, gp));
+    CHECK(!RowFromRecord(0x0E, {}));                    // a record without the key
+    CHECK(!RowFromRecord(0x0E, {{"p20000019", "0000000000002774"}, {"p10000018", "00002774"}}));  // other properties only
+    CHECK(!RowFromRecord(0x0E, {{"p20000018", "2774"}}));                 // neither 8 nor 16 digits
+    CHECK(!RowFromRecord(0x0E, {{"p20000018", "000000000000277g"}}));     // not hex
+    CHECK(!RowFromRecord(0x0E, {{"p20000018", "00000000000027740"}}));    // 17 digits
+    // the hand keys alone (a view not in the table), each alone, and both with the property present: they win
+    CHECK(same(RowFromRecord(0x0B, {{"rating", "500"}}), 1, 500));
+    CHECK(same(RowFromRecord(0x0B, {{"rank", "7"}}), 7, 0));
+    CHECK(same(RowFromRecord(0x0B, {{"rank", "7"}, {"rating", "-500"}}), 7, -500));
+    CHECK(same(RowFromRecord(0x0E, {{"p20000018", "0000000000002774"}, {"rating", "77"}}), 1, 77));
+    CHECK(same(RowFromRecord(0x0E, {{"p20000018", "0000000000002774"}, {"rank", "9"}}), 9, 10100));
+    CHECK(same(RowFromRecord(0x0E, {{"p20000018", "0000000000002774"}, {"rank", "3"}, {"rating", "-42"}}), 3, -42));
+    // the hand keys at their ranges' edges
+    CHECK(same(RowFromRecord(0x0B, {{"rating", "-9223372036854775808"}}), 1, INT64_MIN));
+    CHECK(same(RowFromRecord(0x0B, {{"rating", "9223372036854775807"}}), 1, INT64_MAX));
+    CHECK(same(RowFromRecord(0x0B, {{"rank", "4294967295"}}), 4294967295u, 0));
+    CHECK(same(RowFromRecord(0x0B, {{"rank", "0"}}), 0, 0));
+    CHECK(same(RowFromRecord(0x0B, {{"rating", "0"}}), 1, 0));
+    // malformed: absent (alone: no row; with the property: the derivation's field)
+    for (const char* bad : {"12a", "+5", "", "007", "-0", "-", " 5", "9223372036854775808", "-9223372036854775809",
+                            "0x10", "1.0"}) {
+      CHECK(!RowFromRecord(0x0B, {{"rating", bad}}));
+      CHECK(same(RowFromRecord(0x0E, {{"p20000018", "0000000000002774"}, {"rating", bad}}), 1, 10100));
+    }
+    for (const char* bad : {"-1", "4294967296", "01", "", "x", "1 "}) {
+      CHECK(!RowFromRecord(0x0B, {{"rank", bad}}));
+      CHECK(same(RowFromRecord(0x0E, {{"p20000018", "0000000000002774"}, {"rank", bad}}), 1, 10100));
+    }
+  }
+  {  // the reply with rows from the store: one record (id1, view 0x0E) in a read of three views and two ids
+    std::vector<StoredHit> hits;
+    const ReadRecord read = [&](uint64_t id, uint32_t view) -> std::optional<meet::Record> {
+      if (id == id1 && view == 0x0E) return meet::Record{{"p20000018", "0000000000002774"}, {"wins", "3"}};
+      if (id == id2 && view == 0x0B) return meet::Record{{"p20000018", "0000000000002774"}};  // not a rated view
+      return std::nullopt;
+    };
+    const Reply got = BuildReply(big, two, three, Shape::kRowPerId, StoreRows(read, &hits));
+    Bytes want(0x200, 0);
+    Put32(want, 0, 3);
+    Put32(want, 4, 0x40001018);
+    const uint32_t ids_of_view[3] = {0x0E, 0x0B, 0xFFFF0000};
+    for (size_t v = 0; v < 3; ++v) {
+      const size_t at = 8 + 0x10 * v;
+      const uint32_t rows_at = uint32_t(0x38 + 0x60 * v);
+      Put32(want, at, ids_of_view[v]);
+      Put32(want, at + 8, 2);
+      Put32(want, at + 12, 0x40001010 + rows_at);
+      Put64(want, rows_at, id2);
+      Put64(want, rows_at + 0x30, id1);
+    }
+    Put32(want, 0x68 + 8, 1);       // view 0x0E's second row (id1): rank 1
+    Put64(want, 0x68 + 16, 10100);  // rating 10100
+    CHECK(got.code == kSuccess);
+    CHECK_BYTES(got.bytes, want);
+    CHECK(hits.size() == 1 && hits[0].view == 0x0Eu && hits[0].id == id1 && hits[0].row.rank == 1 &&
+          hits[0].row.rating == 10100);
+    // the no-rows shape: view 0x0E gets one row (id1) at 0x38, the others none
+    hits.clear();
+    const Reply none = BuildReply(big, two, three, Shape::kNoRows, StoreRows(read, &hits));
+    Bytes want2(0x200, 0);
+    Put32(want2, 0, 3);
+    Put32(want2, 4, 0x40001018);
+    Put32(want2, 8, 0x0E);
+    Put32(want2, 8 + 8, 1);
+    Put32(want2, 8 + 12, 0x40001010 + 0x38);
+    Put32(want2, 0x18, 0x0B);
+    Put32(want2, 0x28, 0xFFFF0000);
+    Put64(want2, 0x38, id1);
+    Put32(want2, 0x38 + 8, 1);
+    Put64(want2, 0x38 + 16, 10100);
+    CHECK(none.code == kSuccess);
+    CHECK_BYTES(none.bytes, want2);
+    CHECK(hits.size() == 1);
+    // a store with nothing, and no store at all: the reply is EmptyRows' byte for byte, and no hit
+    hits.clear();
+    const ReadRecord nothing = [](uint64_t, uint32_t) -> std::optional<meet::Record> { return std::nullopt; };
+    for (const Shape shape : {Shape::kRowPerId, Shape::kNoRows}) {
+      const Reply e = BuildReply(big, two, three, shape, EmptyRows());
+      const Reply n = BuildReply(big, two, three, shape, StoreRows(nothing, &hits));
+      const Reply z = BuildReply(big, two, three, shape, StoreRows(ReadRecord{}, &hits));
+      CHECK(e.code == kSuccess && n.code == kSuccess && z.code == kSuccess);
+      CHECK_BYTES(n.bytes, e.bytes);
+      CHECK_BYTES(z.bytes, e.bytes);
+    }
+    CHECK(hits.empty());
+    CHECK(!StoreRows(read, nullptr)(0x0B, id1) && StoreRows(read, nullptr)(0x0E, id1).has_value());
+    // the read line's field
+    CHECK(DescribeStored({}, "") == " from_store=none");
+    CHECK(DescribeStored({}, "no store") == " from_store=none (no store)");
+    CHECK(DescribeStored({StoredHit{0x0E, id1, {1, 10100}}, StoredHit{0x0F, id2, {3, -42}}}, "ignored") ==
+          " from_store=[0x0000000E:0009000000000001 rank=1 rating=10100, 0x0000000F:0009000000000002 rank=3 "
+          "rating=-42]");
+  }
+  {  // the log lines (rp_live.h has their shapes)
+    std::array<uint8_t, 0x18> raw{};
+    Bytes b(0x18, 0);
+    Put32(b, 0, 0x401DAA70);
+    Put32(b, 4, 0xA5A5A5A5);
+    Put64(b, 8, 0x0009000000000001ull);
+    Put32(b, 16, 2);
+    Put32(b, 20, 0x7018F5C0);
+    std::memcpy(raw.data(), b.data(), 0x18);
+    CHECK(WriteLine(raw, 2, 19940, 0, "") ==
+          "stand-in stats_write: raw=401daa70a5a5a5a50009000000000001000000027018f5c0 obj=@401DAA70 "
+          "xuid=0009000000000001 views=2 taken=2 at=@7018F5C0 started=19940 -> 0x0");
+    CHECK(WriteLine(raw, 2, 19940, 0, "views @7018F5C0 not readable") ==
+          "stand-in stats_write: raw=401daa70a5a5a5a50009000000000001000000027018f5c0 obj=@401DAA70 "
+          "xuid=0009000000000001 views=2 taken=2 at=@7018F5C0 started=19940 -> 0x0 (views @7018F5C0 not readable)");
+    std::array<uint8_t, 0x18> raw65 = raw;
+    raw65[19] = 0x41;  // num_views 65
+    CHECK(WriteLine(raw65, 64, 7, 0, "") ==
+          "stand-in stats_write: raw=401daa70a5a5a5a50009000000000001000000417018f5c0 obj=@401DAA70 "
+          "xuid=0009000000000001 views=65 taken=64 at=@7018F5C0 started=7 -> 0x0");
+    CHECK(WriteLine(std::nullopt, 0, 19940, 0x80070057, "request @00000000 not readable") ==
+          "stand-in stats_write: raw=- started=19940 -> 0x80070057 (request @00000000 not readable)");
+    const std::vector<Property> p = DecodeProperties(props, 9);
+    CHECK(p.size() == 9);
+    if (p.size() == 9) {
+      CHECK(WriteViewLine(0x0009000000000001ull, WriteView{0x0E, 65, 0x7018F600}, {p[0]},
+                          StoreResult{StoreResult::Kind::kStored, ""}) ==
+            "stand-in stats_write view: xuid=0009000000000001 view=0x0000000E properties=65 taken=64 at=@7018F600 "
+            "[p20000018:2=0000000000002774 (10100)] store=stored");
+      CHECK(WriteViewLine(0x0009000000000002ull, WriteView{0x0F, 3, 0x7018F700}, {p[1], p[2], p[4]},
+                          StoreResult{StoreResult::Kind::kRefused, "stats/0009000000000002/0000000F.txt: full"}) ==
+            "stand-in stats_write view: xuid=0009000000000002 view=0x0000000F properties=3 taken=3 at=@7018F700 "
+            "[p10000001:1=ffffff9c (-100), p40000002:4=not-stored, p5000000a:5=3f800000] "
+            "store=refused (stats/0009000000000002/0000000F.txt: full)");
+      CHECK(WriteViewLine(0x0009000000000001ull, WriteView{0x0F, 2, 0x7018F700}, {p[3], p[8]},
+                          StoreResult{StoreResult::Kind::kOff, ""}) ==
+            "stand-in stats_write view: xuid=0009000000000001 view=0x0000000F properties=2 taken=2 at=@7018F700 "
+            "[p60000003:6=not-stored, p8000000d:8=0102030405060708] store=off (no store)");
+      CHECK(WriteViewLine(0, WriteView{0x0E, 1, 0x7018F600}, {},
+                          StoreResult{StoreResult::Kind::kNotAttempted, "properties @7018F600 not readable"}) ==
+            "stand-in stats_write view: xuid=0000000000000000 view=0x0000000E properties=1 taken=1 at=@7018F600 [] "
+            "store=not attempted (properties @7018F600 not readable)");
+    }
+    CHECK(FlushLine(raw, 19941, 0, "") ==
+          "stand-in stats_flush: raw=401daa70a5a5a5a50009000000000001000000027018f5c0 obj=@401DAA70 "
+          "xuid=0009000000000001 views=2 at=@7018F5C0 started=19941 -> 0x0");
+    CHECK(FlushLine(std::nullopt, 3, 0x80070057, "request @7018F690 not readable") ==
+          "stand-in stats_flush: raw=- started=3 -> 0x80070057 (request @7018F690 not readable)");
   }
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);

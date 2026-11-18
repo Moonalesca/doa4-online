@@ -379,6 +379,18 @@ static void P9() {  // stats_empty
   CHECK(empty.GetPlayer(kA) == R({{"n", "1"}}));
 }
 
+static void P18() {  // Task 11: two writers of one view in turn (two Stores, as two copies of the game over one folder)
+  const fs::path d = Fresh("p18");
+  Store first(d, false), second(d, false), third(d, false);
+  CHECK(first.WriteStats(kA, 0x0000000E, {{"p00000001", "00000001"}, {"p00000002", "00000002"}}).ok);
+  CHECK(second.WriteStats(kA, 0x0000000E, {{"p00000002", "000000aa"}, {"p00000003", "00000003"}}).ok);
+  // the first's 1 kept, the second's 2 (NOT the first's), and 3
+  CHECK(third.ReadStats(kA, 0x0000000E) ==
+        R({{"p00000001", "00000001"}, {"p00000002", "000000aa"}, {"p00000003", "00000003"}}));
+  CHECK(Slurp(d / "stats" / "00090000000000AB" / "0000000E.txt") ==
+        "p00000001=00000001\np00000002=000000aa\np00000003=00000003\n");
+}
+
 static void P10() {  // between the two steps of a write, every reader still sees the old record (or none)
   const fs::path d = Fresh("p10");
   Store a(d, false), b(d, false);
@@ -1078,6 +1090,7 @@ int main(int argc, char** argv) {
   Run("P15", P15);
   Run("P16", P16);
   Run("P17", P17);
+  Run("P18", P18);
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
