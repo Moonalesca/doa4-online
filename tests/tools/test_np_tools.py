@@ -6690,7 +6690,7 @@ def test_rp_pair_diag_answers(root):
     # a copy that does not show the lines: not judged, naming the copy; the verdict quotes the expected answers line
     for name, env, args, first, copy, field, needle in (
             ("dg2", {"FAKE_RP_NO_DIAG": "_2"}, ("--diag",), "verdict not judged: diagnostics not shown for copy 2", 2, "diag",
-             "not shown (no diagnostics line in game.log)"),
+             "not shown (no diagnostics line in the game log)"),
             ("an1", {"FAKE_RP_NO_ANSWERS": "_1"}, ("--answers", answers), "verdict not judged: answers not applied for copy 1", 1,
              "answers", f"not shown (wanted '{RP_ANSWERS_LINE}')"),
             ("an2", {"FAKE_RP_ANSWERS_OFF": "_2"}, ("--answers", answers), "verdict not judged: answers not applied for copy 2", 2,
@@ -7261,6 +7261,110 @@ def test_rp_pair_shorter_file(root):
             got = f"raised {e!r}"
     check(isinstance(got, list) and len(got) == 2 and "matched game.log line 3 " in got[0] and "matched game.log line 1 " in got[1],
           f"rp_pair do_wait: after a rewrite the next wait reads the file from its start: {got}")
+
+
+def rp_log_folder(root, name, files):
+    """A folder under the test's temp folder holding `files` ({name: text}; a value None makes a folder of that name)."""
+    folder = os.path.join(root, name)
+    os.makedirs(folder)
+    for n, text in files.items():
+        if text is None:
+            os.makedirs(os.path.join(folder, n))
+        else:
+            with open(os.path.join(folder, n), "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+    return folder
+
+
+def test_rp_pair_game_logs(root):
+    # Task 11 round 2 (R142 (5)): the game's log rolls over at its size limit (the SDK's rotating sink, spdlog
+    # rotating_file_sink: game.log becomes game.1.log and each game.<N>.log becomes game.<N+1>.log, so the HIGHEST number is
+    # the oldest); the driver reads all of a copy's log files, oldest first, as one list of lines
+    mod = rp_mod()
+    files = getattr(mod, "game_log_files", None)
+    lines = getattr(mod, "game_log_lines", None)
+    check(files is not None and lines is not None, "rp_pair: game_log_files and game_log_lines exist")
+    if files is None or lines is None:
+        return
+
+    def both(folder):
+        try:
+            return files(folder), lines(folder)
+        except Exception as e:  # reported by the check that reads the result
+            return f"raised {e!r}", None
+    one = rp_log_folder(root, "one", {"game.log": "a\nb\n"})
+    check(both(one) == (["game.log"], (["game.log"], ["a", "b"])), f"rp_pair game logs: one file: {both(one)}")
+    two = rp_log_folder(root, "two", {"game.log": "c\n", "game.1.log": "a\nb\n"})
+    check(both(two) == (["game.1.log", "game.log"], (["game.1.log", "game.log"], ["a", "b", "c"])),
+          f"rp_pair game logs: game.1.log is older than game.log: {both(two)}")
+    # 2 and 10 sort wrongly as text (game.1, game.10, game.2); the contents read a b c d e only in the right order
+    many = rp_log_folder(root, "many", {"game.log": "e\n", "game.1.log": "d\n", "game.2.log": "c\n", "game.10.log": "a\nb\n"})
+    want = ["game.10.log", "game.2.log", "game.1.log", "game.log"]
+    check(both(many) == (want, (want, ["a", "b", "c", "d", "e"])), f"rp_pair game logs: by number, highest first: {both(many)}")
+    # names of a similar shape that the rotating sink never writes, and a folder with a rolled log's name: not read
+    similar = rp_log_folder(root, "similar", {"game.log": "z\n", "game.1.log": "y\n", "game.log.bak": "x\n", "game.01.log": "x\n",
+                                               "game.0.log": "x\n", "game.x.log": "x\n", "game.1.txt": "x\n", "game1.log": "x\n",
+                                               "Xgame.2.log": "x\n", "game.2.log.tmp": "x\n", "game.3.log": None})
+    check(both(similar) == (["game.1.log", "game.log"], (["game.1.log", "game.log"], ["y", "z"])),
+          f"rp_pair game logs: only game.log and game.<N>.log files (N from 1, no leading zero): {both(similar)}")
+    # a rolled file with no game.log beside it (the copy wrote no line after the roll) is still read
+    only_rolled = rp_log_folder(root, "only_rolled", {"game.1.log": "a\n"})
+    check(both(only_rolled) == (["game.1.log"], (["game.1.log"], ["a"])), f"rp_pair game logs: a rolled file alone: {both(only_rolled)}")
+    none = rp_log_folder(root, "none", {"stdout.txt": "x\n"})
+    check(both(none) == ([], ([], [])), f"rp_pair game logs: none at all: {both(none)}")
+    check(both(os.path.join(root, "missing")) == ([], ([], [])), f"rp_pair game logs: a folder that is not there: {both(os.path.join(root, 'missing'))}")
+
+
+def test_rp_pair_rolled_log(root):
+    # Task 11 round 2: a copy whose log rolled over during the run (its start-up lines only in game.1.log) is judged from all
+    # its files (before the repair: "not judged: mute not shown"); the verdict file names the files read, in order. The
+    # test rolls each copy's log as the SDK's sink does (a rename; the stand-in opens the log for each line, so its next
+    # line starts a new game.log), once the copy's title line is there and while the scenario's frames run.
+    cmd, env, runs = rp_cmd(root, "roll", "both frames 600\nboth quit\n", "--rp", "on", "--diag")
+    p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, creationflags=RP_NO_WINDOW)
+    rolled, end = set(), time.monotonic() + 60
+    while len(rolled) < 2 and time.monotonic() < end and p.poll() is None:
+        for n in (1, 2):
+            log = os.path.join(runs, f"roll_{n}", "game.log")
+            if n not in rolled and "PRESS START on screen" in rp_text(log):
+                try:
+                    os.rename(log, os.path.join(runs, f"roll_{n}", "game.1.log"))
+                    rolled.add(n)
+                except OSError:  # the stand-in has the file open for a line: the next pass
+                    pass
+        time.sleep(0.01)
+    try:
+        out, _ = p.communicate(timeout=180)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out = "the driver did not return within 180 s"
+    v = rp_verdict(runs, "roll")
+    for n in (1, 2):
+        old = rp_text(os.path.join(runs, f"roll_{n}", "game.1.log"))
+        new = rp_text(os.path.join(runs, f"roll_{n}", "game.log"))
+        # fixture: the start-up lines (mute, switch, mode, socket, diagnostics, the self-test) are in the rolled file only,
+        # and the copy wrote on into a new game.log
+        check(n in rolled and "audio_mute=true" in old and "dot products: canonical NaN on" in old and "diagnostics on" in old
+              and "audio_mute" not in new and "dot products" not in new and "quit at frame" in new,
+              f"rp_pair rolled log: copy {n}'s start-up lines are only in game.1.log (fixture): rolled {sorted(rolled)}, "
+              f"game.log starts {new[:200]!r}")
+        check(rp_field(v, n, "game log") == "2 files, oldest first: game.1.log, game.log",
+              f"rp_pair rolled log: copy {n}'s verdict line names both files in order: {rp_field(v, n, 'game log')!r}")
+        check(rp_field(v, n, "mute") == "[doa4][RP] audio_mute=true" and (rp_field(v, n, "judge") or "").startswith("ok "),
+              f"rp_pair rolled log: copy {n}'s mute line and np_run's judge (the self-test line) come from game.1.log: "
+              f"{rp_field(v, n, 'mute')!r} {rp_field(v, n, 'judge')!r}")
+    check(p.returncode == 0 and rp_first(v) == "verdict ok", f"rp_pair rolled log: the run is judged ok: exit {p.returncode}\n{v}\n{out}")
+    # one file: the run ends as before, and its verdict file has the line too; each copy is started with the log limit
+    code, out, runs = rp_run(root, "unrolled", "both quit\n", "--rp", "on")
+    v = rp_verdict(runs, "unrolled")
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair one log file: ok as before: exit {code}\n{v}\n{out}")
+    for n in (1, 2):
+        check(rp_field(v, n, "game log") == "1 file, oldest first: game.log",
+              f"rp_pair one log file: copy {n}'s verdict line: {rp_field(v, n, 'game log')!r}")
+        args = rp_report(runs, "unrolled", n).get("args", "").split("|")
+        check("--log_max_file_size_mb=64" in args, f"rp_pair log limit: copy {n} received --log_max_file_size_mb=64: {args}")
+        first = rp_text(os.path.join(runs, f"unrolled_{n}", "command.txt")).split("\n")[0].split(" ")
+        check("--log_max_file_size_mb=64" in first, f"rp_pair log limit: copy {n}'s command.txt names it: {first}")
 
 
 def test_rp_pair_scenario(root):

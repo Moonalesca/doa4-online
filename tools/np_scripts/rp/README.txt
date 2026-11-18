@@ -38,8 +38,18 @@ DOA4_RP_PING / DOA4_RP_POKE / DOA4_RP_STATS of the options; with --diag (needs -
 DOA4_RP_ANSWERS=<run>/answers.txt (each copy its own). Every other variable of the caller is handed on as it is (PATH,
 TEMP, a library's own variables: a program may open what they name), which is why one that names the user's save refuses
 the run (see "The user's save" below). Arguments: --game_data_root=<DOA4_ROOT>/xex/DOA4, --user_data_root=<run>/ud,
---log_file=<run>/game.log, --audio_mute=true, --cache_path=<--cache>. Started directly from the exe, minimized without
-activation; the run has no session quit frame, so a copy runs until a `quit` step (or the driver) ends it.
+--log_file=<run>/game.log, --audio_mute=true, --log_max_file_size_mb=64, --cache_path=<--cache>. Started directly from the
+exe, minimized without activation; the run has no session quit frame, so a copy runs until a `quit` step (or the driver)
+ends it.
+The game's log and its roll-over (Task 11 round 2): the SDK's log rolls at its size limit (the setting
+log_max_file_size_mb, default 5 MB, read once at start; sdk src/core/logging.cpp, spdlog's rotating file sink): game.log
+is renamed game.1.log, an older game.<N>.log becomes game.<N+1>.log, and a new game.log is started. Under --diag a
+two-match run reached about 5 MB, so each copy gets --log_max_file_size_mb=64 (also written to command.txt), under which
+such a run does not roll. A run that rolls anyway is still judged: everything the driver reads from a copy's game log at
+the end (its own mute, switch, mode, socket, diagnostics and answers lines, and the lines it hands to np_run.judge: the
+self-test line, the lazy-pool and loader WARN lines) is read from ALL of the log's files, oldest first (game.<N>.log from
+the highest N down, then game.log), as one list of lines; the verdict file names them per copy ("copy N game log: ...").
+A wait step is different: `wait game.log:...` reads the live file only, see "Read positions" below.
 
 User 1's pad (ruling R25): a copy starts with user 0's pad only. The start script's "connect 0 1" line has no effect,
 because a script without frame lines never applies its connect mask (src/net/np_core.cpp:266-274, InputQueue::Append: the
@@ -69,6 +79,14 @@ One step per line; blank lines and lines starting with # are skipped. A step nam
       again. A wait that times out moves nothing. A watched file must only be appended to: if it becomes shorter than the
       position (rewritten), the next wait reads it again from its start (line numbers too); a rewrite that is not shorter
       than the position is not noticed, and the first line read can then be a fragment.
+      game.log across a roll-over: a wait reads the live game.log only. When the log rolls (see the arguments above), the
+      new game.log is shorter than the wait's position, so the next read starts at its line 1 (and the "matched game.log
+      line N" count with it); the lines the copy wrote into the old file after the wait's last read (up to 0.1 s of
+      lines, or every line since the previous successful wait on game.log when no wait was running) are in game.1.log,
+      which no wait reads: a wait for one of them misses it and times out. And when no wait reads game.log until the new
+      file has grown past the old position, the next wait starts inside the new file (the shorter-file rule cannot see
+      it) and skips its first lines. No scenario in tools/np_scripts/rp waits on game.log; with the 64 MB limit a run
+      rolls only past that size.
       out/live_calls.log folds repeated calls: the first two calls of a run of identical lines are written at once, the
       rest only as a "(repeated: ...)" summary every 600 game frames, when the run ends and at the quit; a wait on a
       repeating call sees its first occurrence at once and a summary only later. Its f= is the game's own frame count,
@@ -349,7 +367,9 @@ then "quiet pc: required" (the run was given --quiet-pc) or "quiet pc: not requi
 user's other programs that any of the driver's process listings of this run saw, from the first one (before anything is
 created) to the one after the end, each once, in the order and spelling deadlock.exe, RocketLeague.exe, chrome.exe, joined
 by ", ", or "made beside: none" (no pid, and never dead_or_alive_4.exe; a run made beside one of them is labelled so by
-this line), then per copy: pid, exit code, np_run.judge's result, the fixes= line of
+this line), then per copy: pid, exit code, the game log's files read ("copy N game log: <k> file(s), oldest first:
+<names joined by ', '>", e.g. "copy 1 game log: 2 files, oldest first: game.1.log, game.log"; "copy N game log: 0 files"
+when there is none), np_run.judge's result, the fixes= line of
 out/rec.d4r's meta text, the CPU mask read back from the process, the [doa4][RP] audio_mute line, with --rp the switch line
 (the DOA ONLINE block is lifted, or the copy's refusal line) and the mode line ("copy N mode: " and the game's own line,
 "[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered" or "[doa4][RP] DOA4_RP=on: copy <i> name <NAME> dir <dir>

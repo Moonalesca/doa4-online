@@ -7,7 +7,8 @@ sessions, steps them through a scenario file by what each copy reports, ends eve
       [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE] [--quiet-pc]
 
 Run folders <DIR>/NAME_1 and <DIR>/NAME_2 (only NAME_1 with --solo), each with ud (a copy of the save), out (the session's
-folder, DOA4_NP_DIR), game.log, command.txt, start.txt, pid.txt, stdout.txt (and answers.txt with --answers); the meeting
+folder, DOA4_NP_DIR), game.log (and game.<N>.log if the game's log rolled over at its size limit; the verdict reads them all,
+oldest first), command.txt, start.txt, pid.txt, stdout.txt (and answers.txt with --answers); the meeting
 folder <DIR>/NAME_meet (created
 empty, DOA4_RP_DIR of both copies); the verdict <DIR>/NAME_pair.txt, whose first line is the verdict (written as
 NAME_pair.txt.tmp and renamed when whole; it names the build, snapshot.txt beside the exe, and each copy's mode line). Exit 0 only for the
@@ -70,6 +71,12 @@ LOCALE_VARS = ("LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG")
 # (src/net/np_session.cpp PollRequests, Take).
 REQUESTS = {"pad": "np_pad.on", "shot": "np_shot.on", "quit": "np_ctl.on"}
 WAIT_FILES = ("game.log", "out/live_calls.log", "out/rp_fight_hash.txt")
+# The game's log (--log_file) and its rolled files (game_log_files). A copy is started with the log's size limit raised
+# (sdk src/core/logging.cpp: the cvar log_max_file_size_mb, default 5, range 1 to 100, read once at start) so that a
+# two-match run under --diag does not roll; the verdict reads every file anyway, so a run that rolls is still judged.
+GAME_LOG = "game.log"
+ROLLED_LOG_RE = re.compile(r"game\.([1-9][0-9]*)\.log")
+LOG_LIMIT_ARG = "--log_max_file_size_mb=64"
 VERBS = ("pad", "wait", "shot", "frames", "quit")
 START_SCRIPT = "connect 0 1\n"  # the copy's start script: user 0 connected, no input (the scenario's pad lines follow)
 SEED = "7"
@@ -1148,6 +1155,34 @@ def text_lines(path):
         return []
 
 
+def game_log_files(run):
+    """The names of the game log's files in the copy's run folder `run`, oldest first: the rolled files game.<N>.log by N
+    from the highest down, then game.log. The SDK's log (sdk src/core/logging.cpp, spdlog's rotating_file_sink) rolls at
+    its size limit by renaming game.log to game.1.log after each game.<N>.log is renamed to game.<N+1>.log, so the highest
+    number is the oldest. Only regular files named game.log or game.<N>.log (N a decimal number from 1, no leading zero,
+    as the sink writes it) are taken; [] when there is none or the folder cannot be listed."""
+    try:
+        names = os.listdir(run)
+    except OSError:
+        return []
+    rolled = sorted(((int(m.group(1)), n) for n in names for m in [ROLLED_LOG_RE.fullmatch(n)]
+                     if m and os.path.isfile(os.path.join(run, n))), reverse=True)
+    out = [n for _, n in rolled]
+    if GAME_LOG in names and os.path.isfile(os.path.join(run, GAME_LOG)):
+        out.append(GAME_LOG)
+    return out
+
+
+def game_log_lines(run):
+    """(names, lines): every line of the copy's game log, from all its files in the order they were written (oldest first,
+    game_log_files), as one list."""
+    names = game_log_files(run)
+    lines = []
+    for n in names:
+        lines += text_lines(os.path.join(run, n))
+    return names, lines
+
+
 def rp_lines(game_lines):
     """The game.log lines that carry the [doa4][RP] tag, from the tag on."""
     return [l[l.find(RP_TAG):].strip() for l in game_lines if RP_TAG in l]
@@ -1358,7 +1393,8 @@ class Run:
             raise Refusal(foreign_text(found))
         env = self.env_for(c)
         args = [self.a.exe, f"--game_data_root={np_run.GAME_DIR}", f"--user_data_root={c.ud}",
-                f"--log_file={os.path.join(c.run, 'game.log')}", "--audio_mute=true", f"--cache_path={self.a.cache}"]
+                f"--log_file={os.path.join(c.run, GAME_LOG)}", "--audio_mute=true", LOG_LIMIT_ARG,
+                f"--cache_path={self.a.cache}"]
         with open(os.path.join(c.run, "command.txt"), "w", encoding="utf-8") as f:
             f.write(" ".join(args) + "\n")
             for k in sorted(env):
@@ -1670,7 +1706,10 @@ class Run:
         elif code != 0:
             self.problem("failed", f"copy {c.n} exit {code}")
         np_lines = text_lines(os.path.join(c.out, "np_log.txt"))
-        game_lines = text_lines(os.path.join(c.run, "game.log"))
+        # Task 11 round 2: the game log from all its files (it rolls at its size limit), oldest first, as one list of lines
+        logs, game_lines = game_log_lines(c.run)
+        lines.append(f"copy {c.n} game log: {len(logs)} file{'' if len(logs) == 1 else 's'}"
+                     + (f", oldest first: {', '.join(logs)}" if logs else ""))
         status, why = np_run.judge("record", code if code is not None else -1, c.ended_by_driver, np_lines, c.out, game_lines)
         lines.append(f"copy {c.n} judge: {status} ({why})")
         if status != "ok":
@@ -1685,13 +1724,13 @@ class Run:
         rp = rp_lines(game_lines)
         mutes = [l for l in rp if l.startswith(MUTE_PREFIX)]
         bad = next((l for l in mutes if l != MUTE_LINE), None)
-        lines.append(f"copy {c.n} mute: " + (bad or (MUTE_LINE if mutes else "not shown (no audio_mute line in game.log)")))
+        lines.append(f"copy {c.n} mute: " + (bad or (MUTE_LINE if mutes else "not shown (no audio_mute line in the game log)")))
         if bad or not mutes:
             self.problem("not judged", "mute not shown")
         if a.rp:
             refusal = next((l for l in rp if l.startswith(SWITCH_PROBLEMS)), None)
             lifted = LIFTED_LINE in rp
-            lines.append(f"copy {c.n} switch: " + (LIFTED_LINE if lifted else refusal or "not shown (no switch line in game.log)"))
+            lines.append(f"copy {c.n} switch: " + (LIFTED_LINE if lifted else refusal or "not shown (no switch line in the game log)"))
             if not lifted:
                 self.problem("not judged", f"switch not applied for copy {c.n}")
             # (S) the copy's own mode line: there, and of the mode the driver asked for (no line of another mode beside it)
@@ -1711,7 +1750,7 @@ class Run:
                 self.problem("not judged", f"no socket line for copy {c.n}")
         if getattr(a, "diag", False):  # R32: --diag
             shown = DIAG_LINE in rp
-            lines.append(f"copy {c.n} diag: " + (DIAG_LINE if shown else "not shown (no diagnostics line in game.log)"))
+            lines.append(f"copy {c.n} diag: " + (DIAG_LINE if shown else "not shown (no diagnostics line in the game log)"))
             if not shown:
                 self.problem("not judged", f"diagnostics not shown for copy {c.n}")
         if getattr(a, "answers", None) is not None:  # R32: --answers, with the driver's own counts
