@@ -369,7 +369,8 @@ created) to the one after the end, each once, in the order and spelling deadlock
 by ", ", or "made beside: none" (no pid, and never dead_or_alive_4.exe; a run made beside one of them is labelled so by
 this line), then per copy: pid, exit code, the game log's files read ("copy N game log: <k> file(s), oldest first:
 <names joined by ', '>", e.g. "copy 1 game log: 2 files, oldest first: game.1.log, game.log"; "copy N game log: 0 files"
-when there is none), np_run.judge's result, the fixes= line of
+when there is none; a copy that was not started, or whose launch was interrupted before its handle was recorded, has
+only its exit line and this game-log line, its log's lines not judged), np_run.judge's result, the fixes= line of
 out/rec.d4r's meta text, the CPU mask read back from the process, the [doa4][RP] audio_mute line, with --rp the switch line
 (the DOA ONLINE block is lifted, or the copy's refusal line) and the mode line ("copy N mode: " and the game's own line,
 "[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered" or "[doa4][RP] DOA4_RP=on: copy <i> name <NAME> dir <dir>

@@ -5427,6 +5427,12 @@ def test_rp_pair_source_guard(root):
     check(rp_field(v, 1, "exit") == "not started" and rp_field(v, 2, "exit") == "not started"
           and not any(os.path.exists(os.path.join(runs, f"ilate_{n}", f)) for n in (1, 2) for f in ("pid.txt", "fake_report.txt")),
           f"rp_pair I: no copy of the game was started: {rp_field(v, 1, 'exit')!r} {rp_field(v, 2, 'exit')!r}\n{v}")
+    # Task 11 fix round, B1 (R147 (2), R149 (1)): a copy that was not started still has its game-log line, and a run
+    # folder with no game log gives the "0 files" form as the whole line, nothing after it
+    no_logs = not any(os.path.exists(os.path.join(runs, f"ilate_{n}", f)) for n in (1, 2) for f in ("game.log", "game.1.log"))
+    check(no_logs and rp_field(v, 1, "game log") == "0 files" and rp_field(v, 2, "game log") == "0 files",
+          f"rp_pair I: each not-started copy's verdict has the line 'copy N game log: 0 files' (no game log in its folder: "
+          f"{no_logs}): {rp_field(v, 1, 'game log')!r} {rp_field(v, 2, 'game log')!r}\n{v}")
     if os.path.isjunction(link):
         os.rmdir(link)  # the junction only
     rp_drop_links(srcs)
@@ -7005,6 +7011,11 @@ def test_rp_pair_exits(root):
     check(exit_line.startswith("started and ended by the driver") and str(seam_pids[0] if seam_pids else "none") in exit_line
           and "copy 1 was ended by the driver" in v,
           f"rp_pair launch then interrupt: copy 1's exit line says it was started and ended by the driver, naming pid {seam_pids}: {exit_line!r}\n{v}")
+    # Task 11 fix round, B1: that copy's verdict also names its game log's files (the stand-in may or may not have
+    # written game.log before it was ended, so either whole form; the line itself must be there)
+    check(rp_field(v, 1, "game log") in ("0 files", "1 file, oldest first: game.log"),
+          f"rp_pair launch then interrupt: copy 1 (started and ended by the driver) has its game-log line: "
+          f"{rp_field(v, 1, 'game log')!r}\n{v}")
     # a game the driver did not start appears after the first listing: refused before copy 1 (listing 2) or before copy 2
     # (listing 3, a refusal after copy 1 started); the verdict names it and copy 1 is ended
     for name, seam_kind in (("sf2", "foreign2"), ("sf3", "foreign3")):
@@ -7618,6 +7629,9 @@ def test_rp_pair_end_order(root):
     # D: two copies; copy 1 (pid 4242424) runs; its child 5252525 appeared during copy 2's launch; copy 2's own process 6262626
     # (parent: the driver) was created but its handle never recorded
     real_list = getattr(mod, "list_processes", None)
+    empty_run = rp_log_folder(root, "eo_run_empty", {})
+    rolled_run = rp_log_folder(root, "eo_run_rolled", {"game.log": "b\n", "game.1.log": "a\n"})
+    log_lines = {}
     rows = [(4242424, me, "fake_rp_game.cmd"), (5252525, 4242424, "python.exe"), (6262626, me, "fake_rp_game.cmd"), (me, 1, "python.exe")]
     labels = None
     if run_cls is not None and real_list is not None:
@@ -7628,7 +7642,10 @@ def test_rp_pair_end_order(root):
             c2.launch_before = {4242424}
             run.job = Job([4242424, 5252525, 6262626])
             run.end_all()
-            labels = (c2.unrecorded, rp_field("\n".join(run.judge_copy(c2)), 2, "exit"))
+            c2.run = empty_run  # Task 11 fix round, B1: a run folder with no game log
+            judged = "\n".join(run.judge_copy(c2))
+            labels = (c2.unrecorded, rp_field(judged, 2, "exit"))
+            log_lines["ended"] = rp_field(judged, 2, "game log")
         except Exception as e:
             labels = f"raised {e!r}"
         finally:
@@ -7645,7 +7662,10 @@ def test_rp_pair_end_order(root):
             c2.launch_before = {4242424}
             run.job = Job([4242424, 5252525])
             run.end_all()
-            labels = (c2.unrecorded, rp_field("\n".join(run.judge_copy(c2)), 2, "exit"))
+            c2.run = rolled_run  # Task 11 fix round, B1: a run folder whose game log rolled once
+            judged = "\n".join(run.judge_copy(c2))
+            labels = (c2.unrecorded, rp_field(judged, 2, "exit"))
+            log_lines["unknown"] = rp_field(judged, 2, "game log")
         except Exception as e:
             labels = f"raised {e!r}"
         finally:
@@ -7653,6 +7673,10 @@ def test_rp_pair_end_order(root):
     check(isinstance(labels, tuple) and labels[0] == [] and (labels[1] or "").startswith("unknown (its launch began")
           and "5252525" not in (labels[1] or ""),
           f"rp_pair interrupted launch: a launch whose process is gone by the end reads 'unknown (its launch began...', NOT 'not started': {labels}")
+    # Task 11 fix round, B1 (R147 (2), R149 (1)): both early paths of judge_copy carry the copy's game-log line, the same
+    # line as a judged copy's: the whole "0 files" form for a folder with none, and the files oldest first otherwise
+    check(log_lines == {"ended": "0 files", "unknown": "2 files, oldest first: game.1.log, game.log"},
+          f"rp_pair interrupted launch: the started-and-ended and the unknown copy each have their game-log line: {log_lines}")
 
 
 def test_rp_pair_end_steps(root):

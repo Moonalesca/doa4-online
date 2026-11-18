@@ -1183,6 +1183,14 @@ def game_log_lines(run):
     return names, lines
 
 
+def game_log_line(n, names):
+    """The verdict file's line for copy `n` naming its game log's files `names` (game_log_files, oldest first), the one
+    place it is made: 'copy <n> game log: <count> file[s][, oldest first: <names>]' ('copy 1 game log: 0 files' when
+    there is none)."""
+    return (f"copy {n} game log: {len(names)} file{'' if len(names) == 1 else 's'}"
+            + (f", oldest first: {', '.join(names)}" if names else ""))
+
+
 def rp_lines(game_lines):
     """The game.log lines that carry the [doa4][RP] tag, from the tag on."""
     return [l[l.find(RP_TAG):].strip() for l in game_lines if RP_TAG in l]
@@ -1695,6 +1703,9 @@ class Run:
                 lines.append(f"copy {c.n} exit: unknown (its launch began and was interrupted; {why})")
             else:
                 lines.append(f"copy {c.n} exit: not started")
+            # Task 11 fix round (B1, R147 (2), R149 (1)): every verdict names each copy's game-log files, also on these
+            # three paths (an interrupted launch may have written a log); the lines are not judged here
+            lines.append(game_log_line(c.n, game_log_files(c.run)))
             return lines
         lines.append(f"copy {c.n} pid: {c.popen.pid}")
         code = c.exit
@@ -1708,8 +1719,7 @@ class Run:
         np_lines = text_lines(os.path.join(c.out, "np_log.txt"))
         # Task 11 round 2: the game log from all its files (it rolls at its size limit), oldest first, as one list of lines
         logs, game_lines = game_log_lines(c.run)
-        lines.append(f"copy {c.n} game log: {len(logs)} file{'' if len(logs) == 1 else 's'}"
-                     + (f", oldest first: {', '.join(logs)}" if logs else ""))
+        lines.append(game_log_line(c.n, logs))
         status, why = np_run.judge("record", code if code is not None else -1, c.ended_by_driver, np_lines, c.out, game_lines)
         lines.append(f"copy {c.n} judge: {status} ({why})")
         if status != "ok":
