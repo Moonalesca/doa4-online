@@ -21,6 +21,22 @@
 //   nothing then, and nothing is poked.
 // The end step (end and match-end lines) runs from rp::OnFrame, the frame hook's step, in both cases.
 //
+// The between record (rp11a; rulings R138 (3), R142 (4), R143): with the retail mode (DOA4_RP=on, no
+// DOA4_RP_HASH_SESSION) AND DOA4_RP_DIAG=1, the same Writer, under the same mutex, writes <DOA4_NP_DIR>/rp_between.txt,
+// the frames the hash does not cover. Created at its first line; whole lines held and written in one write at least every
+// kBetweenFlushLines lines, after every seed line and after every last=1 line, and at the sink's end:
+//   rp_between version=1 regions=side0,side1 side0=83033b40 side1=83033bdc bytes=120      the first line, once
+//   seed <match> f=<session frame> ra=<8 hex> nm0=<n> nmf=<n> seed=<8 hex> tid=0x<hex>
+//       every seeding of kGenerator whose return address is not kFightSite, in the hook, before the original function
+//   fr <match> f=<session frame> nm0=<n> nmf=<n> fs=<n> steps=<n> h=<n|-> last=<0|1> side0=<240 hex> side1=<240 hex>
+//       from the frame step (before the game's frame function): every frame with the netmatch word non-zero, except the
+//       frames of a round being fought (fight state byte 2 and this match already has an h line), and last=1 on the first
+//       frame that sees the netmatch word at 0 after non-zero (the frame the match-end line is decided on)
+// f = intro_skip::Frames() (live_calls.log's f=), nm0/nmf = netmatch +0/+64, fs = the fight state byte, steps = fight-site
+// seedings since the previous frame step (written as an h line or not), h = the netmatch frame of this match's last h line,
+// tid = the calling thread's number as rp_live.cpp's "diag thread" lines print it. With DOA4_RP_DIAG unset: no file, no
+// line, no extra read of guest memory; rp_fight_hash.txt is unchanged in every mode.
+//
 // Writer decides everything that is written, from bytes a Memory hands it, into a Sink: the host test
 // (tests/host/rp_hash_host_test.cpp) drives it with fakes. The game-facing functions at the end of this file hand it guest
 // memory, the file and the game's log. Nothing here needs the SDK.
@@ -84,6 +100,10 @@ class Sink {
   virtual ~Sink() = default;
   virtual void FileLine(std::string_view line) = 0;
   virtual void GameLog(std::string_view text) = 0;  // one line of the game's log, "[doa4][RP] ..."
+  // The between record (rp_between.txt, diagnostics only): one whole line ending in LF, held until BetweenFlush; the
+  // first call creates the file. BetweenFlush writes every held line in one write.
+  virtual void BetweenLine(std::string_view line) = 0;
+  virtual void BetweenFlush() = 0;
 };
 
 struct Config {
@@ -102,10 +122,13 @@ class Writer {
   Writer(Config config, Sink* sink);
   // True when anything can be written (retail or session); the game makes no Writer otherwise.
   bool Enabled() const { return config_.retail || config_.session; }
-  // The hook of sub_82334C60, before the original function. Reads nothing unless the three keys match.
-  void OnReseed(uint32_t state, uint32_t seed, uint32_t return_address, Memory& memory);
-  // The frame hook's step: the end and match-end lines.
-  void OnFrame(Memory& memory);
+  // The hook of sub_82334C60, before the original function. Reads nothing unless the three keys match, or, for the
+  // between record, the generator and the retail mode match with diagnostics on. `session_frame` (the count
+  // live_calls.log prints as f=) and `thread` (the calling thread's number) are printed on seed lines only.
+  void OnReseed(uint32_t state, uint32_t seed, uint32_t return_address, Memory& memory, uint32_t session_frame = 0,
+                uint32_t thread = 0);
+  // The frame hook's step: the end and match-end lines, and with diagnostics the between record's fr line.
+  void OnFrame(Memory& memory, uint32_t session_frame = 0);
   // Our session's frame hook, at the session's own digest point: the equality control's h line.
   void OnSessionFrame(uint32_t session_frame, Memory& memory);
 
@@ -119,6 +142,10 @@ class Writer {
   // Under the lock: writes an h line (and its raw line) for (match_, frame); false if it was not written.
   bool WriteH(uint32_t frame, const Regions& r, const std::string& keys, std::vector<std::string>* logs);
   void Put(const std::string& line);
+  // The between record: written only when the hash file's retail condition holds and diagnostics are on.
+  bool Between() const { return config_.retail && !config_.session && config_.diag; }
+  // Under the lock: one between line (the header first, once); flushed when `flush_now` or kBetweenFlushLines are held.
+  void PutBetween(const std::string& line, bool flush_now);
 
   const Config config_;
   Sink* const sink_;
@@ -135,7 +162,12 @@ class Writer {
   bool report_next_ = false;     // the next h line logs what the poked word reads
   int not_after_logged_ = 0;
   uint64_t dropped_ = 0;         // re-seeds not written since the last match-end line or the file's start
+  uint32_t fight_steps_ = 0;     // fight-site seedings of kGenerator since the last frame step (retail mode)
+  bool between_started_ = false;    // the between record's header is written
+  uint32_t between_unflushed_ = 0;  // between lines since the last BetweenFlush
 };
+
+inline constexpr uint32_t kBetweenFlushLines = 60;
 
 // The bytes a region hashes into: XXH3_64bits, the hash np_session.cpp HashRows uses for its digest regions.
 uint64_t RegionHash(const uint8_t* bytes, size_t length);
@@ -162,20 +194,27 @@ class FileSink final : public Sink {
   ~FileSink() override;
   void FileLine(std::string_view line) override;
   void GameLog(std::string_view text) override;
+  void BetweenLine(std::string_view line) override;
+  void BetweenFlush() override;
 
  private:
   std::string np_dir_;
   std::function<void(std::string_view)> log_;
   std::FILE* file_ = nullptr;
   bool tried_ = false;
+  std::FILE* between_ = nullptr;  // rp_between.txt, unbuffered: BetweenFlush's one fwrite is one write
+  bool between_tried_ = false;
+  std::string between_held_;      // whole lines since the last BetweenFlush
 };
 
 // ---- The game's side (np_det.cpp, np_session.cpp, rp_log.cpp) ----
 // Start: once, from rp::AtStart, before guest code, in every mode. Makes the process's Writer only when ConfigFrom(s) is
 // enabled; arms OnReseed only for the retail mode. `np_dir` is DOA4_NP_DIR as given; `log` writes one game-log line.
-void Start(const Switch& s, std::string np_dir, std::function<void(std::string_view)> log);
+void Start(const Switch& s, std::string np_dir, std::function<void(std::string_view)> log,
+           std::function<uint32_t()> frames = {});
 // The hook of sub_82334C60 calls this first. Unarmed (every mode but the retail one) or any other return address: one
-// comparison and out, no read.
+// comparison and out, no read; with the between record on (retail and DOA4_RP_DIAG=1) every return address reaches the
+// Writer, and a site other than the fight's also reads the session frame and the calling thread's number.
 void OnReseed(uint32_t state, uint32_t seed, uint32_t return_address, uint8_t* base);
 // rp::OnFrame calls this every frame hook; no Writer: out at once, no read.
 void OnFrame(uint8_t* base);

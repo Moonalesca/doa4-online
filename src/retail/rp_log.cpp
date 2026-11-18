@@ -118,7 +118,8 @@ void AtStart() {
   if (s.hash_session) REXLOG_INFO("[doa4][RP] hash-session control on (DOA4_RP_HASH_SESSION=1)");
   // The fight hash (rp_hash.h): a writer only with DOA4_RP=on or DOA4_RP_HASH_SESSION=1; its file goes beside
   // live_calls.log (DOA4_NP_DIR) and is created at its first line.
-  hash::Start(s, EnvValue("DOA4_NP_DIR"), [](std::string_view text) { REXLOG_INFO("{}", text); });
+  hash::Start(s, EnvValue("DOA4_NP_DIR"), [](std::string_view text) { REXLOG_INFO("{}", text); },
+              [] { return doa4::intro_skip::Frames(); });  // the between record's f=, the count live_calls.log prints
   if (s.mode == Mode::kOff) return;
 
   // No value may end the game here: a value that cannot be turned into a path is a refusal (M1).

@@ -106,8 +106,12 @@ struct FakeMemory final : h::Memory {
 struct FakeSink final : h::Sink {
   Lines file;  // each FileLine call as given (with its LF)
   Lines logs;
+  Lines between;               // each BetweenLine call as given (with its LF)
+  std::vector<size_t> flushes;  // between.size() at each BetweenFlush call
   void FileLine(std::string_view line) override { file.emplace_back(line); }
   void GameLog(std::string_view text) override { logs.emplace_back(text); }
+  void BetweenLine(std::string_view line) override { between.emplace_back(line); }
+  void BetweenFlush() override { flushes.push_back(between.size()); }
 };
 
 std::string Hex16(uint64_t v) {
@@ -858,6 +862,404 @@ void TestRoundTrip(const char* tool) {
         std::string::npos);
 }
 
+// ---- the between record must not change the hash file: a reference room taken from the code before rp11a ----
+// A room of two matches through every path the between record adds: seedings of the gameplay generator from the setup,
+// start-up and an unknown site, a seeding of another generator from the setup site, select passes (netmatch +0 non-zero
+// then 0 with no h line, a 2 -> 3 among them), the fight's frames 0 to 9 (state 0, then 2, no h line), two fight-site
+// seedings in one frame step, rounds, results frames at state 3 and the last frames. The poke at match 1 frame 14.
+struct RefOut {
+  Lines file, logs, between;
+  std::vector<size_t> flushes;
+  int reads = 0;
+};
+constexpr uint32_t kFs = 0x830ACF85;  // the fight state byte (u8), from the format file and rp_hash.h's read
+RefOut RefScript(bool diag) {
+  FakeMemory m;
+  SetFight(m, 0);
+  m.U32(kNm, 0);
+  m.U8(kFs, 1);
+  FakeSink s;
+  h::Config c = Retail();
+  c.diag = diag;
+  c.poke_frame = 14;
+  h::Writer w(c, &s);
+  w.OnFrame(m);
+  w.OnReseed(kGen, 0x11111111, kStartup, m);
+  m.U32(kNm, 5);  // a select pass: no h line
+  w.OnFrame(m);
+  w.OnReseed(kGen, 0x22222222, kSetup, m);
+  m.U8(kFs, 2);
+  w.OnFrame(m);
+  m.U8(kFs, 3);
+  w.OnFrame(m);
+  m.U32(kNm, 0);
+  w.OnFrame(m);
+  for (uint32_t match = 0; match < 2; ++match) {
+    m.U32(kNm, 1 + match);
+    m.U8(kFs, 0);
+    w.OnReseed(kGen, 0x33330000 + match, kSetup, m);
+    for (uint32_t f = 0; f < 10; ++f) {
+      m.U32(kNm + 64, f);
+      m.U8(kFs, f < 5 ? 0 : 2);
+      w.OnFrame(m);
+    }
+    w.OnReseed(kGen, 0x44440000, kOtherLr, m);
+    w.OnReseed(0x8321B198, 0x55550000, kSetup, m);
+    for (uint32_t f = 10; f <= 25; ++f) {
+      m.Fill(kGen, 2504, f + 50 * match);
+      m.U8(kS1 + 0x10, uint8_t(f));
+      Frame(w, m, f, 0x100 + f);
+      if (f == 17) EndRound(w, m);
+    }
+    m.U32(kNm + 64, 26);
+    w.OnReseed(kGen, 0x126, kFight, m);  // a second fight-site seeding in the same frame step
+    m.U16(0x830AD024, uint16_t(900 + match));
+    EndRound(w, m);
+    m.U8(kFs, 3);
+    for (int k = 0; k < 3; ++k) w.OnFrame(m);
+    m.U8(kS0 + 3, 2);
+    m.U8(0x82FCC8E3, 2);
+    EndMatch(w, m);
+    w.OnFrame(m);
+  }
+  RefOut out;
+  out.file = s.file;
+  out.logs = s.logs;
+  out.between = s.between;
+  out.flushes = s.flushes;
+  out.reads = m.reads;
+  return out;
+}
+std::string Joined(const Lines& v) {
+  std::string t;
+  for (const std::string& l : v) t += l + "\x1f";
+  return t;
+}
+std::string Digest(const Lines& v) {
+  const std::string t = Joined(v);
+  return Hex16(XXH3_64bits(t.data(), t.size()));
+}
+void TestReference() {
+  // Taken from the unchanged code (port 0349c55, hash_2.log in np_runs/rp/t11/diag): line count, XXH3 of the file's lines
+  // and of the log lines as given (each followed by 0x1f), and the reads with diag off.
+  struct Want {
+    size_t lines;
+    const char* file;
+    const char* logs;
+    int reads;
+  };
+  const Want want[2] = {{41, "71fc08075dc546e4", "ea10ccd384a71611", 423}, {75, "445a0d02bd833967", "ea10ccd384a71611", 0}};
+  for (int diag = 0; diag < 2; ++diag) {
+    const RefOut r = RefScript(diag != 0);
+    CHECK(r.file.size() == want[diag].lines && Digest(r.file) == want[diag].file && Digest(r.logs) == want[diag].logs);
+    if (!diag) {
+      // diag off: no extra read of guest memory, no between line and no flush on any path (seed, frame step)
+      CHECK(r.reads == want[diag].reads);
+      CHECK(r.between.empty() && r.flushes.empty());
+    } else {
+      // positive control: the same script reaches both between paths with diag on (6 seed lines: start-up, the select
+      // pass's setup, each match's setup and the unknown site twice; none for the fight site or the other generator)
+      size_t seeds = 0, frs = 0;
+      for (const std::string& l : r.between) seeds += l.rfind("seed ", 0) == 0, frs += l.rfind("fr ", 0) == 0;
+      CHECK(seeds == 6 && frs > 20);
+    }
+  }
+}
+
+// ---- the between record (rp11a, R138 (3), R142 (4)): rp_between.txt ----
+const std::string kBetweenHeader = "rp_between version=1 regions=side0,side1 side0=83033b40 side1=83033bdc bytes=120\n";
+h::Config Between() {
+  h::Config c = Retail();
+  c.diag = true;
+  return c;
+}
+std::string Ds(uint64_t v) { return std::to_string(v); }
+
+// seed lines: every seeding of the gameplay generator from a site that is not the fight's, taken at the call
+void TestBetweenSeed() {
+  FakeMemory m;
+  SetFight(m, 0);
+  m.U32(kNm, 0x203);  // nm0 515, neighbours with other values
+  m.U32(kNm - 4, 0x99);
+  m.U32(kNm + 4, 0x98);
+  m.U32(kNm + 60, 66);
+  m.U32(kNm + 64, 77);
+  m.U32(kNm + 68, 88);
+  FakeSink s;
+  h::Writer w(Between(), &s);
+  w.OnReseed(kGen, 0xA1B2C3D4, kSetup, m, 1001, 0x1F2E);
+  // the line is there when the call returns (before the original function changes anything), the header first
+  CHECK(s.between.size() == 2);
+  if (s.between.size() == 2) {
+    CHECK_EQ_STR(s.between[0], kBetweenHeader);
+    CHECK_EQ_STR(s.between[1], "seed 1 f=1001 ra=82521608 nm0=515 nmf=77 seed=a1b2c3d4 tid=0x1f2e\n");
+  }
+  m.Fill(kGen, 2504, 9);  // what the original function does after the hook
+  m.U32(kNm + 64, 78);
+  CHECK(s.between.size() == 2 && s.between.back().find(" nmf=77 ") != std::string::npos);
+  // the start-up site and an unknown site each write one line; the fight site and another generator write none
+  m.U32(kNm, 0);
+  m.U32(kNm + 64, 0);
+  w.OnReseed(kGen, 0x00C0FFEE, kStartup, m, 1002, 0x2F);
+  w.OnReseed(kGen, 0x12345678, kFight, m, 1003, 0x3F);
+  w.OnReseed(0x8321B198, 0x0F0F0F0F, kSetup, m, 1004, 0x4F);
+  w.OnReseed(kGen, 0xDEADBEEF, 0x82403F48, m, 1005, 0x5F);  // the bl itself: not the fight site, an unknown one
+  w.OnReseed(kGen, 0x13579BDF, kOtherLr, m, 1006, 0x6F);
+  const Lines want = {kBetweenHeader, "seed 1 f=1001 ra=82521608 nm0=515 nmf=77 seed=a1b2c3d4 tid=0x1f2e\n",
+                      "seed 1 f=1002 ra=82a38764 nm0=0 nmf=0 seed=00c0ffee tid=0x2f\n",
+                      "seed 1 f=1005 ra=82403f48 nm0=0 nmf=0 seed=deadbeef tid=0x5f\n",
+                      "seed 1 f=1006 ra=82a18350 nm0=0 nmf=0 seed=13579bdf tid=0x6f\n"};
+  CHECK(s.between == want);
+  if (s.between != want)
+    for (const std::string& l : s.between) std::printf("  got %s", l.c_str());
+  // the fight site's h line (and its raw line, diag) is still written, and only it in the hash file
+  CHECK(Kind(s, "h").size() == 1 && Kind(s, "raw").size() == 1 && s.file.size() == 3);
+  if (s.file.size() != 3)
+    for (const std::string& l : s.file) std::printf("  file %.60s\n", l.c_str());
+  // a seeding after a match-end carries the next match's number; tid 0 prints as 0x0 (as the diag thread lines' {:#x})
+  m.U32(kNm, 1);
+  w.OnFrame(m, 1007);
+  m.U32(kNm, 0);
+  w.OnFrame(m, 1008);
+  w.OnReseed(kGen, 1, kSetup, m, 1009, 0);
+  CHECK(!s.between.empty() && s.between.back() == "seed 2 f=1009 ra=82521608 nm0=0 nmf=0 seed=00000001 tid=0x0\n");
+}
+
+// fr lines over a scripted room of two matches whose memory changes frame by frame
+void TestBetweenFrames() {
+  FakeMemory m;
+  SetFight(m, 0);
+  FakeSink s;
+  h::Writer w(Between(), &s);
+  size_t seen = 0;  // between lines checked so far
+  uint32_t sf = 100;
+  // One frame step at session frame sf; `want` is the fr line expected (built from memory as it is), or empty for none.
+  auto step = [&](const char* what, bool line, uint32_t match, uint32_t steps, const std::string& hfr, bool last) {
+    m.U8(kS0 + 5, uint8_t(sf));        // side0 changes every frame (a writer that reads it once, or late, differs)
+    m.U8(kS1 + 9, uint8_t(sf * 3));
+    std::string want;
+    if (line) {
+      uint8_t st = m.Get(kFs);
+      uint32_t nm0 = (uint32_t(m.Get(kNm)) << 24) | (uint32_t(m.Get(kNm + 1)) << 16) | (uint32_t(m.Get(kNm + 2)) << 8) |
+                     m.Get(kNm + 3);
+      uint32_t nmf = (uint32_t(m.Get(kNm + 64)) << 24) | (uint32_t(m.Get(kNm + 65)) << 16) |
+                     (uint32_t(m.Get(kNm + 66)) << 8) | m.Get(kNm + 67);
+      want = "fr " + Ds(match) + " f=" + Ds(sf) + " nm0=" + Ds(nm0) + " nmf=" + Ds(nmf) + " fs=" + Ds(st) +
+             " steps=" + Ds(steps) + " h=" + hfr + " last=" + (last ? "1" : "0") + " side0=" + HexOf(m.Range(kS0, 0x78)) +
+             " side1=" + HexOf(m.Range(kS1, 0x78)) + "\n";
+    }
+    w.OnFrame(m, sf);
+    const size_t header = seen == 0 && line ? 1 : 0;
+    const size_t now = s.between.size();
+    if (line) {
+      const bool ok = now == seen + 1 + header && s.between.back() == want;
+      if (!ok) std::printf("FAIL frame %s (sf %u): got %zu lines, last [%s]\n  want [%s]\n", what, sf, now - seen,
+                           now ? s.between.back().c_str() : "", want.c_str());
+      CHECK(ok);
+    } else {
+      if (now != seen) std::printf("FAIL frame %s (sf %u): a line where none is due: [%s]\n", what, sf,
+                                   s.between.back().c_str());
+      CHECK(now == seen);
+    }
+    seen = s.between.size();
+    ++sf;
+  };
+  auto seedf = [&](uint32_t frame) {  // a fight-site seeding at netmatch frame `frame`
+    m.U32(kNm + 64, frame);
+    w.OnReseed(kGen, 0x700 + frame, kFight, m, sf, 0x77);
+  };
+  // the netmatch word at 0: nothing
+  m.U32(kNm, 0);
+  m.U8(kFs, 1);
+  step("nm 0", false, 1, 0, "-", false);
+  // a select pass: netmatch non-zero, a frame at state 2 with no h line, then 0 again with no h line
+  m.U32(kNm, 0x45);
+  m.U32(kNm + 64, 7);
+  step("select", true, 1, 0, "-", false);
+  m.U8(kFs, 2);
+  step("select at 2", true, 1, 0, "-", false);
+  m.U32(kNm, 0);
+  step("select ends", true, 1, 0, "-", true);  // the last line, although no match-end line comes
+  step("after the select", false, 1, 0, "-", false);
+  CHECK(s.file.empty());  // no match-end line (no h line), and the match number stays 1 (the lines above)
+  // match 1: frames 0 to 9 of the fight are never hashed
+  m.U32(kNm, 0x41);
+  m.U8(kFs, 0);
+  m.U32(kNm + 64, 0);
+  step("m1 frame 0", true, 1, 0, "-", false);
+  m.U8(kFs, 2);
+  m.U32(kNm + 64, 5);
+  step("m1 frame 5 at state 2, no h line", true, 1, 0, "-", false);
+  m.U32(kNm + 64, 9);
+  step("m1 frame 9", true, 1, 0, "-", false);
+  seedf(10);  // the first h line
+  CHECK(Kind(s, "h").size() == 1);
+  step("m1 fought frame after the first h line", false, 1, 1, "10", false);
+  seedf(11);
+  w.OnReseed(kGen, 0x99, kSetup, m, sf, 0x78);  // another site's seeding: a seed line, not a fight step
+  CHECK(s.between.size() == seen + 1 && s.between.back().rfind("seed 1 ", 0) == 0);
+  seen = s.between.size();
+  m.U8(kFs, 3);
+  step("m1 state 3, one seeding", true, 1, 1, "11", false);
+  seedf(12);
+  seedf(12);  // not after the last frame: no h line, still a fight step (steps counts it, h stays 12)
+  CHECK(Kind(s, "h").size() == 3);
+  step("m1 state 3, two seedings, one not written", true, 1, 2, "12", false);
+  step("m1 state 3, none", true, 1, 0, "12", false);
+  m.U8(kFs, 2);
+  step("m1 round 2 fought", false, 1, 0, "12", false);
+  seedf(14);
+  m.U8(kFs, 3);
+  m.U32(kNm, 0);
+  const size_t ends = Kind(s, "match-end").size();
+  step("m1 last", true, 1, 1, "14", true);
+  CHECK(ends == 0 && Kind(s, "match-end").size() == 1);  // on the frame the match-end line appears
+  step("m1 after the last", false, 2, 0, "-", false);
+  // match 2
+  m.U32(kNm, 0x43);
+  m.U8(kFs, 1);
+  m.U32(kNm + 64, 3);
+  step("m2 select", true, 2, 0, "-", false);
+  m.U8(kFs, 2);
+  m.U32(kNm + 64, 9);
+  step("m2 frame 9", true, 2, 0, "-", false);
+  seedf(10);
+  step("m2 fought", false, 2, 1, "10", false);
+  m.U32(kNm, 0);
+  step("m2 last", true, 2, 0, "10", true);
+  CHECK(Kind(s, "match-end").size() == 2 && Kind(s, "h").size() == 5);
+  // exactly one header, first
+  size_t headers = 0;
+  for (const std::string& l : s.between) headers += l.rfind("rp_between ", 0) == 0;
+  CHECK(headers == 1 && !s.between.empty() && s.between[0] == kBetweenHeader);
+  // fixture: the two sides' bytes differ (a swapped side turns the line checks red)
+  CHECK(HexOf(m.Range(kS0, 0x78)) != HexOf(m.Range(kS1, 0x78)));
+}
+
+// the flush rule: every 60 lines (the header counts), after every last line and after every seed line; header once
+void TestBetweenFlush() {
+  FakeMemory m;
+  SetFight(m, 0);
+  m.U8(kFs, 1);
+  m.U32(kNm, 0x45);
+  FakeSink s;
+  h::Writer w(Between(), &s);
+  for (uint32_t f = 0; f < 125; ++f) w.OnFrame(m, f);  // header + 125 fr lines
+  CHECK(s.between.size() == 126);
+  CHECK(s.flushes == std::vector<size_t>({60, 120}));
+  m.U32(kNm, 0);
+  w.OnFrame(m, 125);  // the last line: flushed at once
+  w.OnReseed(kGen, 5, kSetup, m, 126, 1);  // a seed line: flushed at once
+  CHECK(s.between.size() == 128 && s.flushes == std::vector<size_t>({60, 120, 127, 128}));
+  m.U32(kNm, 0x45);
+  for (uint32_t f = 0; f < 60; ++f) w.OnFrame(m, 200 + f);  // the count restarts after a flush: 60 more lines
+  CHECK(s.flushes.size() == 5 && s.flushes.back() == 188);
+  size_t headers = 0;
+  for (const std::string& l : s.between) headers += l.rfind("rp_between ", 0) == 0;
+  CHECK(headers == 1 && s.between[0] == kBetweenHeader);
+}
+
+// the equality control's mode with diagnostics on: nothing in the second file
+void TestBetweenSession() {
+  for (int with_retail = 0; with_retail < 2; ++with_retail) {
+    FakeMemory m;
+    SetFight(m, 0);
+    m.U32(kNm, 0x45);
+    FakeSink s;
+    h::Config c;
+    c.session = true;
+    c.retail = with_retail != 0;
+    c.diag = true;
+    h::Writer w(c, &s);
+    w.OnReseed(kGen, 1, kSetup, m, 5, 1);
+    w.OnReseed(kGen, 1, kFight, m, 5, 1);
+    w.OnFrame(m, 6);
+    w.OnSessionFrame(6, m);
+    m.U32(kNm, 0);
+    w.OnFrame(m, 7);
+    CHECK(s.between.empty() && s.flushes.empty() && Kind(s, "h").size() == 1);
+  }
+  // DOA4_RP=log (retail off) with diag: nothing either
+  FakeMemory m;
+  SetFight(m, 0);
+  FakeSink s;
+  h::Config c;
+  c.diag = true;
+  h::Writer w(c, &s);
+  w.OnReseed(kGen, 1, kSetup, m, 5, 1);
+  CHECK(m.reads == 0);
+  w.OnFrame(m, 6);
+  CHECK(s.between.empty() && s.file.empty());
+}
+
+// the game's side: the file beside the hash file, the session frame from Start's clock, the calling thread's id
+void TestBetweenGameSide() {
+  uint8_t* base = GuestSpace();
+  CHECK(base != nullptr);
+  if (!base) return;
+  for (uint32_t i = 0; i < 0x78; ++i) base[kS0 + i] = uint8_t(i + 1), base[kS1 + i] = uint8_t(200 - i);
+  PutBe32(base, kNm, 0);
+  PutBe32(base, kNm + 64, 0);
+  base[kFs] = 1;
+  const std::string dir = (g_tmp / "rpdir").string();
+  const std::filesystem::path np = g_tmp / "between_out";
+  std::filesystem::create_directories(np);
+  const std::filesystem::path file = np / "rp_between.txt";
+  {
+    std::ofstream old(file, std::ios::binary);
+    old << "stale\n";
+  }
+  Lines logs;
+  auto log = [&logs](std::string_view t) { logs.emplace_back(t); };
+  uint32_t clock = 4242;
+  int clock_reads = 0;
+  // retail without diag: an unknown or setup site reads nothing (null base) and does not even ask for the session frame
+  // (the wrapper's one comparison: a wrapper that hands every site to the Writer asks), the stale file is left alone
+  h::Start(Parsed({{"DOA4_RP", "on"}, {"DOA4_RP_INDEX", "1"}, {"DOA4_RP_NAME", "A"}, {"DOA4_RP_DIR", dir}}), np.string(),
+           log, [&clock, &clock_reads] { return ++clock_reads, clock; });
+  h::OnReseed(kGen, 3, kSetup, nullptr);
+  h::OnReseed(kGen, 3, kOtherLr, nullptr);
+  CHECK(clock_reads == 0);
+  h::OnFrame(base);
+  CHECK(ReadAll(file) == "stale\n" && logs.empty());
+  h::StopForTest();
+  // with diag: the setup site's line at once, with the clock's frame and this thread's id
+  h::Start(Parsed({{"DOA4_RP", "on"}, {"DOA4_RP_INDEX", "1"}, {"DOA4_RP_NAME", "A"}, {"DOA4_RP_DIR", dir},
+                   {"DOA4_RP_DIAG", "1"}}),
+           np.string(), log, [&clock] { return clock; });
+  PutBe32(base, kNm, 6);
+  PutBe32(base, kNm + 64, 9);
+  h::OnReseed(kGen, 0xABCD, kSetup, base);
+  char tid[16];
+  std::snprintf(tid, sizeof tid, "0x%lx", GetCurrentThreadId());
+  const std::string seed = "seed 1 f=4242 ra=82521608 nm0=6 nmf=9 seed=0000abcd tid=" + std::string(tid) + "\n";
+  CHECK_EQ_STR(ReadAll(file), kBetweenHeader + seed);
+  // a frame step: its fr line waits for the next flush (60 lines, a last line, a seed line or the sink's end)
+  clock = 4243;
+  h::OnFrame(base);
+  std::string fr = "fr 1 f=4243 nm0=6 nmf=9 fs=1 steps=0 h=- last=0 side0=" + HexOf([&] {
+    std::vector<uint8_t> v(base + kS0, base + kS0 + 0x78);
+    return v;
+  }()) + " side1=" + HexOf([&] {
+    std::vector<uint8_t> v(base + kS1, base + kS1 + 0x78);
+    return v;
+  }()) + "\n";
+  CHECK_EQ_STR(ReadAll(file), kBetweenHeader + seed);
+  h::StopForTest();  // the sink's end writes what is pending
+  CHECK_EQ_STR(ReadAll(file), kBetweenHeader + seed + fr);
+  CHECK(logs.empty());
+  CHECK(!std::filesystem::exists(np / "rp_fight_hash.txt"));  // no h line: no hash file
+  // no DOA4_NP_DIR: one line in the game's log, then nothing
+  logs.clear();
+  h::Start(Parsed({{"DOA4_RP", "on"}, {"DOA4_RP_INDEX", "1"}, {"DOA4_RP_NAME", "A"}, {"DOA4_RP_DIR", dir},
+                   {"DOA4_RP_DIAG", "1"}}),
+           "", log, [&clock] { return clock; });
+  h::OnReseed(kGen, 1, kSetup, base);
+  h::OnReseed(kGen, 2, kSetup, base);
+  CHECK(logs == Lines({"[doa4][RP] rp_between.txt not opened: DOA4_NP_DIR not set"}));
+  h::StopForTest();
+}
+
 int main(int argc, char** argv) {
   g_tmp = std::filesystem::temp_directory_path() / ("doa4_rp_hash_test_" + std::to_string(_getpid()));
   std::filesystem::remove_all(g_tmp);
@@ -881,6 +1283,12 @@ int main(int argc, char** argv) {
   TestGate();
   TestGameSide();
   TestRoundTrip(argc > 1 ? argv[1] : nullptr);
+  TestReference();
+  TestBetweenSeed();
+  TestBetweenFrames();
+  TestBetweenFlush();
+  TestBetweenSession();
+  TestBetweenGameSide();
   std::error_code ec;
   std::filesystem::remove_all(g_tmp, ec);
   if (g_failures == 0) {

@@ -5,8 +5,11 @@
 #include <atomic>
 #include <cstring>
 #include <exception>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <sstream>
+#include <thread>
 
 #ifdef _WIN32
 #include <share.h>
@@ -80,6 +83,20 @@ Writer::Writer(Config config, Sink* sink) : config_(config), sink_(sink) {}
 
 void Writer::Put(const std::string& line) { sink_->FileLine(line); }
 
+void Writer::PutBetween(const std::string& line, bool flush_now) {
+  if (!between_started_) {
+    between_started_ = true;
+    sink_->BetweenLine("rp_between version=1 regions=side0,side1 side0=" + Hex8(kSide0) + " side1=" + Hex8(kSide1) +
+                       " bytes=" + Dec(kSideLength) + "\n");
+    ++between_unflushed_;
+  }
+  sink_->BetweenLine(line);
+  if (flush_now || ++between_unflushed_ >= kBetweenFlushLines) {
+    sink_->BetweenFlush();
+    between_unflushed_ = 0;
+  }
+}
+
 bool Writer::WriteH(uint32_t frame, const Regions& r, const std::string& keys, std::vector<std::string>* logs) {
   if (h_in_match_ > 0 && frame <= last_frame_) {  // the format: (match, frame) strictly ascending within a file
     ++dropped_;  // every one, past the log's limit too: the match-end line's dropped= key
@@ -125,11 +142,26 @@ std::string GateKeys(Memory& m) {
 }
 }  // namespace
 
-void Writer::OnReseed(uint32_t state, uint32_t seed, uint32_t return_address, Memory& memory) {
-  if (return_address != kFightSite || state != kGenerator || !config_.retail || config_.session) return;
+void Writer::OnReseed(uint32_t state, uint32_t seed, uint32_t return_address, Memory& memory, uint32_t session_frame,
+                      uint32_t thread) {
+  if (state != kGenerator || !config_.retail || config_.session) return;
+  if (return_address != kFightSite) {
+    // The between record's seed line: every other site's seeding of the gameplay generator, at the call (before the
+    // original function), whatever the site (an unknown third one included).
+    if (!config_.diag) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    char tid[16];
+    std::snprintf(tid, sizeof tid, "0x%x", thread);  // as the diag thread lines' {:#x} (0 prints 0x0)
+    PutBetween("seed " + Dec(match_) + " f=" + Dec(session_frame) + " ra=" + Hex8(return_address) +
+                   " nm0=" + Dec(U32(memory, kNetmatch)) + " nmf=" + Dec(U32(memory, kNetmatchFrame)) +
+                   " seed=" + Hex8(seed) + " tid=" + tid + "\n",
+               true);
+    return;
+  }
   std::vector<std::string> logs;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    ++fight_steps_;  // the between record's steps= (every fight-site seeding, written or not)
     // Before the original function: the generator as frame N-1's draws left it (R110 (2)).
     Regions r;
     ReadRegions(memory, &r);
@@ -175,12 +207,31 @@ void Writer::OnSessionFrame(uint32_t session_frame, Memory& memory) {
   for (const std::string& l : logs) sink_->GameLog(l);
 }
 
-void Writer::OnFrame(Memory& memory) {
+void Writer::OnFrame(Memory& memory, uint32_t session_frame) {
   std::vector<std::string> logs;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    // Rule 5: the round's end, the first frame that sees the fight state at 3 after 2.
     const uint8_t state = U8(memory, kFightStateByte);
+    if (Between()) {
+      // The between record's fr line, before this step changes the match's counts: every frame with the netmatch word
+      // non-zero except a round being fought (state 2 and this match has an h line), and once more, marked last=1, on the
+      // first frame that sees the word at 0 after non-zero (the frame rule 6 decides the match-end line on).
+      const uint32_t netmatch = U32(memory, kNetmatch);
+      const bool last = netmatch == 0 && seen_netmatch_;
+      const bool fought = state == 2 && h_in_match_ > 0;
+      if (last || (netmatch != 0 && !fought)) {
+        uint8_t side0[kSideLength], side1[kSideLength];
+        memory.Read(kSide0, side0, kSideLength);
+        memory.Read(kSide1, side1, kSideLength);
+        PutBetween("fr " + Dec(match_) + " f=" + Dec(session_frame) + " nm0=" + Dec(netmatch) +
+                       " nmf=" + Dec(U32(memory, kNetmatchFrame)) + " fs=" + Dec(state) + " steps=" + Dec(fight_steps_) +
+                       " h=" + (h_in_match_ > 0 ? Dec(last_frame_) : std::string("-")) + " last=" + (last ? "1" : "0") +
+                       " side0=" + HexBytes(side0, kSideLength) + " side1=" + HexBytes(side1, kSideLength) + "\n",
+                   last);
+      }
+    }
+    fight_steps_ = 0;
+    // Rule 5: the round's end, the first frame that sees the fight state at 3 after 2.
     if (state == 2) {
       seen_round_ = true;
     } else if (state == 3 && seen_round_) {
@@ -234,6 +285,8 @@ FileSink::FileSink(std::string np_dir, std::function<void(std::string_view)> log
 
 FileSink::~FileSink() {
   if (file_) std::fclose(file_);
+  BetweenFlush();  // the held between lines (fewer than 60, none of them a last line)
+  if (between_) std::fclose(between_);
 }
 
 void FileSink::FileLine(std::string_view line) {
@@ -273,34 +326,94 @@ void FileSink::GameLog(std::string_view text) {
   if (log_) log_(text);
 }
 
+void FileSink::BetweenLine(std::string_view line) {
+  if (!between_) {
+    if (between_tried_) return;
+    between_tried_ = true;
+    std::string why;
+    if (np_dir_.empty()) {
+      why = "DOA4_NP_DIR not set";
+    } else {
+      try {
+        const std::filesystem::path path = std::filesystem::path(np_dir_) / "rp_between.txt";
+#ifdef _WIN32
+        between_ = _wfsopen(path.c_str(), L"wb", _SH_DENYWR);
+#else
+        between_ = std::fopen(path.c_str(), "wb");
+#endif
+        if (!between_) why = "DOA4_NP_DIR=" + Printable(np_dir_) + ": the file cannot be created";
+      } catch (const std::exception&) {
+        between_ = nullptr;
+        why = "DOA4_NP_DIR=" + Printable(np_dir_) + " is not a path";
+      }
+    }
+    if (!between_) {
+      GameLog("[doa4][RP] rp_between.txt not opened: " + why);
+      return;
+    }
+    // No stdio buffer: BetweenFlush hands the held whole lines to one fwrite, which is then one write of the file.
+    std::setvbuf(between_, nullptr, _IONBF, 0);
+  }
+  between_held_.append(line.data(), line.size());
+}
+
+void FileSink::BetweenFlush() {
+  if (!between_ || between_held_.empty()) return;
+  std::fwrite(between_held_.data(), 1, between_held_.size(), between_);
+  std::fflush(between_);
+  between_held_.clear();
+}
+
 // ---- The game's side ----
 namespace {
 std::atomic<uint32_t> g_reseed_site{0};  // kFightSite when OnReseed is armed, else 0 (no return address is 0)
 std::atomic<Writer*> g_writer{nullptr};
+std::atomic<bool> g_reseed_any{false};  // the between record: every return address reaches the Writer
+std::function<uint32_t()> g_frames;     // the session frame (live_calls.log's f=), set by Start before guest code
 std::unique_ptr<FileSink> g_sink;
 std::unique_ptr<Writer> g_owned;
+
+uint32_t SessionFrame() { return g_frames ? g_frames() : 0; }
+
+// This thread's number as the C++ runtime prints it (the OS thread id on Windows), as rp_live.cpp's diag thread lines.
+uint32_t ThreadNumber() {
+  thread_local const uint32_t n = [] {
+    std::ostringstream text;
+    text << std::this_thread::get_id();
+    return uint32_t(std::strtoul(text.str().c_str(), nullptr, 10));
+  }();
+  return n;
+}
 }  // namespace
 
-void Start(const Switch& s, std::string np_dir, std::function<void(std::string_view)> log) {
+void Start(const Switch& s, std::string np_dir, std::function<void(std::string_view)> log,
+           std::function<uint32_t()> frames) {
   const Config c = ConfigFrom(s);
   if (!c.retail && !c.session) return;  // both switches unset: nothing is made, nothing is armed
+  g_frames = std::move(frames);
   g_sink = std::make_unique<FileSink>(std::move(np_dir), std::move(log));
   g_owned = std::make_unique<Writer>(c, g_sink.get());
   g_writer.store(g_owned.get(), std::memory_order_release);
   if (c.retail && !c.session) g_reseed_site.store(kFightSite, std::memory_order_release);
+  if (c.retail && !c.session && c.diag) g_reseed_any.store(true, std::memory_order_release);
 }
 
 void OnReseed(uint32_t state, uint32_t seed, uint32_t return_address, uint8_t* base) {
-  if (return_address != g_reseed_site.load(std::memory_order_relaxed)) return;  // one comparison
+  // One comparison and out for any other return address, unless the between record is on (diagnostics only).
+  if (return_address != g_reseed_site.load(std::memory_order_relaxed) &&
+      !g_reseed_any.load(std::memory_order_relaxed))
+    return;
   BaseMemory memory(base);
-  g_writer.load(std::memory_order_acquire)->OnReseed(state, seed, return_address, memory);
+  const bool fight = return_address == kFightSite;
+  g_writer.load(std::memory_order_acquire)
+      ->OnReseed(state, seed, return_address, memory, fight ? 0 : SessionFrame(), fight ? 0 : ThreadNumber());
 }
 
 void OnFrame(uint8_t* base) {
   Writer* w = g_writer.load(std::memory_order_acquire);
   if (!w) return;
   BaseMemory memory(base);
-  w->OnFrame(memory);
+  w->OnFrame(memory, SessionFrame());
 }
 
 void OnSessionFrame(uint32_t session_frame, uint8_t* base) {
@@ -312,6 +425,8 @@ void OnSessionFrame(uint32_t session_frame, uint8_t* base) {
 
 void StopForTest() {
   g_reseed_site.store(0);
+  g_reseed_any.store(false);
+  g_frames = nullptr;
   g_writer.store(nullptr);
   g_owned.reset();
   g_sink.reset();

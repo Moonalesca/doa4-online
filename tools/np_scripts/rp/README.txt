@@ -293,6 +293,43 @@ game.log lines of the fight hash:
   "[doa4][RP] poke: frame <f> was not hashed"                    at match 1's match-end line, when no h line had frame F
   "[doa4][RP] rp_fight_hash.txt not opened: <why>"               once, when the file cannot be created; no lines follow
   "[doa4][RP] hash: match <m> frame <f> not after frame <l>: not written"   at most 20 times
+  "[doa4][RP] rp_between.txt not opened: <why>"                  once, under --diag, when the file below cannot be created
+
+The between record (from rp11a; rulings R138 (3), R142 (4), R143): out/rp_between.txt (<DOA4_NP_DIR>/rp_between.txt),
+beside the hash file, written only when BOTH hold: the hash file's retail condition (--rp on, DOA4_RP_HASH_SESSION unset)
+and --diag (DOA4_RP_DIAG=1). Without --diag there is no such file, no such line and no extra read of guest memory, and
+rp_fight_hash.txt is the same in every mode with or without it. Created at its first line (a file already there is
+replaced); ASCII, LF ends, hex lowercase; whole lines are held and written in one write of the file: at least every 60
+lines, at once after every seed line and every last=1 line, and when the game ends its writer. Three kinds of line:
+  rp_between version=1 regions=side0,side1 side0=83033b40 side1=83033bdc bytes=120
+                                                                 the first line, once: the format's version and the two
+                                                                 regions (address and length) the fr lines print
+  seed <match> f=<n> ra=<8 hex> nm0=<n> nmf=<n> seed=<8 hex> tid=0x<hex>
+                                                                 every call of the seed function sub_82334C60 on the gameplay
+                                                                 generator 0x833F7600 whose return address is NOT the fight's
+                                                                 site 0x82403F4C (known: the setup site 0x82521608, the
+                                                                 start-up site 0x82A38764; any other site gets a line too),
+                                                                 written in the hook before the original function runs
+  fr <match> f=<n> nm0=<n> nmf=<n> fs=<n> steps=<n> h=<n|-> last=<0|1> side0=<240 hex> side1=<240 hex>
+                                                                 from the frame step (rp::OnFrame, which runs before the
+                                                                 game's frame function, so a line shows what the frame before
+                                                                 it left)
+Keys: <match> = the match number as the hash file counts it (it goes up when a match-end line is written); f = the session
+frame, the count live_calls.log prints as f=; ra = the return address; nm0 = the netmatch word (0x830C1CB0 +0); nmf = the
+netmatch frame (+64); seed = the seed the game passes (r4); tid = the calling thread's number, printed as the "diag thread"
+lines print theirs; fs = the fight state byte 0x830ACF85; steps = the number of fight-site seedings (return address
+0x82403F4C, whether or not they wrote an h line) since the previous frame step; h = the netmatch frame of this match's last
+h line, or - when this match has none; last = 1 on the line described in (c) below, else 0; side0 / side1 = the 0x78 bytes
+of each side record (0x83033B40, 0x83033BDC), as the raw lines print them.
+Which frames get an fr line: one line on every frame on which the netmatch word is non-zero, except the frames of a round
+being fought, which are the frames where the fight state byte (0x830ACF85) is 2 and this match already has an h line. That
+gives: (a) every frame from the netmatch word going non-zero (the select screens run on the same exchange) to the match's
+first h line, including the fight's frames 0 to 9, which are never hashed; (b) every frame between rounds and after the
+last round (the fight state byte not 2); (c) one last line, last=1, on the first frame that sees the netmatch word at 0
+after non-zero (the frame the hash file's match-end line is decided on); it comes also after a select pass that wrote no h
+line (no match-end line then, and the match number does not change).
+Size: about 560 bytes an fr line; a room's second match sits about 3,000 to 4,000 frames in (a) and (b), about 2 MB a
+match and copy.
 
 The verdict
 -----------
