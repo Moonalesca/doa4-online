@@ -138,6 +138,9 @@ struct State {
   // frame step's completion of a deferred request (Complete) or from a synchronous call's hook. Its sink writes a
   // line to live_calls.log and never calls back into it.
   meet::Store* store = nullptr;
+  // Task 11: DOA4_RP_STATS=empty (written once in Install, before guest code), for the stats read's line only: the
+  // store itself reads every view as none then (rp_meet.h), and writes still go to it.
+  bool stats_empty = false;
   // Ledger ruling R94: the hosted session's put, tried again by the frame step after a failure (rp_session.h Putter;
   // its put function calls store->PutSession). Made by Install under `on` with the store; never destroyed.
   session::Putter* putter = nullptr;
@@ -176,6 +179,9 @@ thread_local bool t_completing = false;
 thread_local uint32_t t_meet_misses = 0;
 thread_local bool t_may_retry = false, t_retry = false;
 thread_local uint32_t t_retries = 0;
+// Task 11: the frame of the call of a deferred request whose answer runs on this thread (set by Complete around the
+// answer); no value on the inline route, where the call's frame is the current one (StartedFrame).
+thread_local std::optional<uint32_t> t_call_frame;
 std::atomic<uint32_t> g_frame_thread{0};  // diagnostics: the frame step's thread number (OnFrame)
 // Task 7 round 3b, diagnostics (ruling R66's trigger, R88 (1)): each thread line once per run.
 std::atomic<bool> g_frame_thread_logged{false};
@@ -514,17 +520,23 @@ std::optional<uint32_t> UiHook(std::string_view name, std::span<const uint32_t>)
 // XUserReadStats (built-in answers stats_read and stats_rows; rp_stats.h): the request at `buffer` is read through
 // checked reads (its 28 bytes; then, only once CheckRequest has bounded the counts, the ids and the specs), the reply
 // is built by rp_stats and written only when [results_ptr, results_ptr + results_size) is writable guest memory (the
-// sum checked against wrapping by BuildReply). A request that fails a check writes nothing. One line in
-// live_calls.log, the same text for the same request (so a request repeated every frame folds):
-//   stand-in stats_read: <rp_stats Describe> shape=<rows|none> -> 0x<code>[ (<why>)]
+// sum checked against wrapping by BuildReply). A request that fails a check writes nothing. Task 11: the rows come
+// from the store (rp_stats.h StoreRows over Store::ReadStats; none with no store, or with DOA4_RP_STATS=empty, when the
+// store reads every view as none: the reply is then byte for byte the reply with EmptyRows). One line in
+// live_calls.log, the same text for the same request and the same store (so a request repeated every frame folds):
+//   stand-in stats_read: <rp_stats Describe> shape=<rows|none> -> 0x<code>[ (<why>)] from_store=<[rows]|none[ (<why>)]>
 bool OnLive();
 
 uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
+  State& s = St();
   stats::Request r;
   std::vector<uint64_t> ids;
   std::vector<stats::View> views;
   uint32_t code = stats::kInvalidArg;
   std::string why;
+  std::vector<stats::StoredHit> hits;
+  meet::Store* store = s.store;
+  const std::string none_why = !store ? "no store" : s.stats_empty ? "DOA4_RP_STATS=empty" : "";
   if (buffer == 0 || !Readable(buffer, stats::kRequestSize)) {  // round 3a: 0 is the deferred route's "no copy" (F4)
     why = "request @" + Hex8(buffer) + " not readable";
   } else {
@@ -547,20 +559,112 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
         code = stats::kInvalidArg;
         why = "result buffer not writable";
       } else {
-        const stats::Reply reply = stats::BuildReply(r, ids, views, shape, stats::EmptyRows());
+        // Task 11: the store's rows (it is called here with neither State lock held, R92)
+        stats::ReadRecord read;
+        if (store) read = [store](uint64_t id, uint32_t view) { return store->ReadStats(id, view); };
+        const stats::Reply reply = stats::BuildReply(r, ids, views, shape, stats::StoreRows(read, &hits));
         code = reply.code;
         if (code != stats::kSuccess) {
           why = "the result does not fit";
+          hits.clear();  // nothing was written: no row was given
         } else {
           std::memcpy(Host(r.results_ptr), reply.bytes.data(), reply.bytes.size());  // == results_size bytes
         }
       }
     }
   }
-  rp::LogLine(fmt::format("stand-in stats_read: {} shape={} -> {:#x}{}", stats::Describe(r, ids, views),
+  rp::LogLine(fmt::format("stand-in stats_read: {} shape={} -> {:#x}{}{}", stats::Describe(r, ids, views),
                           shape == stats::Shape::kRowPerId ? "rows" : "none", code,
-                          why.empty() ? "" : " (" + why + ")"));
+                          why.empty() ? "" : " (" + why + ")", stats::DescribeStored(hits, none_why)));
   return code;
+}
+
+// Task 11: the frame of the call being answered: the deferred request's call frame (Complete), or now (inline).
+uint32_t StartedFrame() { return t_call_frame ? *t_call_frame : doa4::intro_skip::Frames(); }
+
+// XSessionWriteStats (built-in answer stats_write; rp_stats.h, Task 11). The request's 24 bytes (the deferred route's
+// copy, or the game's buffer inline) are read through a check and decoded (XGI_STATS_WRITE); the views array at
+// views_ptr (TakenViews entries) and each view's properties (TakenProperties entries) are read from guest memory only
+// when the whole array passes the check, as StatsRead reads its arrays. Each view's record (rp_stats.h ViewRecord) is
+// merged into the store's stats/<xuid>/<view>.txt (Store::WriteStats, with neither State lock held, R92), whatever
+// DOA4_RP_STATS says (that switch empties the reads only). THE ANSWER DOES NOT DEPEND ON THE DECODE OR ON THE STORE: a
+// request whose 24 bytes can be read is answered success (0); what could not be read or stored is in the log lines. A
+// request that cannot be read is X_E_INVALIDARG with nothing read. Lines in live_calls.log, the request's first:
+//   stand-in stats_write: raw=<48 hex> obj=@<8 hex> xuid=<16 hex> views=<asked> taken=<n> at=@<8 hex>
+//     started=<frame> -> 0x0[ (<why>)]
+//   stand-in stats_write view: xuid=<16 hex> view=0x<8 hex> properties=<asked> taken=<n> at=@<8 hex>
+//     [p<id 8 hex>:<type>=<value hex>[ (<decimal>)]|not-stored, ...] store=<stored|refused (<reason>)|off (no store)|
+//     not attempted (<why>)>
+//   stand-in stats_write: raw=- started=<frame> -> 0x80070057 (request @<8 hex> not readable)
+uint32_t StatsWrite(uint32_t buffer) {
+  meet::Store* store = St().store;
+  const uint32_t started = StartedFrame();
+  if (buffer == 0 || !Readable(buffer, stats::kWriteRequestSize)) {  // 0 is the deferred route's "no copy" (F4)
+    rp::LogLine(stats::WriteLine(std::nullopt, 0, started, stats::kInvalidArg,
+                                 "request @" + Hex8(buffer) + " not readable"));
+    return stats::kInvalidArg;
+  }
+  std::array<uint8_t, stats::kWriteRequestSize> raw;
+  std::memcpy(raw.data(), Host(buffer), raw.size());
+  const stats::WriteRequest r = stats::DecodeWriteRequest(raw);
+  const uint32_t taken = stats::TakenViews(r.num_views);
+  std::vector<std::string> lines;
+  std::string why;
+  try {
+    if (taken != 0 && (r.views_ptr == 0 || !Readable(r.views_ptr, taken * stats::kWriteViewSize))) {
+      why = "views @" + Hex8(r.views_ptr) + " not readable";
+    } else if (taken != 0) {
+      const std::vector<stats::WriteView> views = stats::DecodeWriteViews(
+          std::span<const uint8_t>(Host(r.views_ptr), taken * stats::kWriteViewSize), r.num_views);
+      for (const stats::WriteView& v : views) {
+        const uint32_t n = stats::TakenProperties(v.properties_count);
+        std::vector<stats::Property> properties;
+        stats::StoreResult result;
+        if (n != 0 && (v.properties_ptr == 0 || !Readable(v.properties_ptr, n * stats::kPropertySize))) {
+          result = {stats::StoreResult::Kind::kNotAttempted, "properties @" + Hex8(v.properties_ptr) + " not readable"};
+        } else {
+          if (n != 0) {
+            properties = stats::DecodeProperties(
+                std::span<const uint8_t>(Host(v.properties_ptr), n * stats::kPropertySize), v.properties_count);
+          }
+          const meet::Record record = stats::ViewRecord(properties);
+          if (std::string not_stored = stats::NotStoredWhy(r.xuid, record); !not_stored.empty()) {
+            result = {stats::StoreResult::Kind::kNotAttempted, std::move(not_stored)};
+          } else if (!store) {
+            result = {stats::StoreResult::Kind::kOff, {}};
+          } else {
+            const meet::Status put = store->WriteStats(r.xuid, v.id, record);
+            result = put.ok ? stats::StoreResult{stats::StoreResult::Kind::kStored, {}}
+                            : stats::StoreResult{stats::StoreResult::Kind::kRefused, put.reason};
+          }
+        }
+        lines.push_back(stats::WriteViewLine(r.xuid, v, properties, result));
+      }
+    }
+  } catch (...) {  // an allocation failure never leaves through the hook; the answer stays success
+    why = "internal error";
+  }
+  rp::LogLine(stats::WriteLine(raw, taken, started, stats::kSuccess, why));
+  for (const std::string& line : lines) rp::LogLine(line);
+  return stats::kSuccess;
+}
+
+// XSessionFlushStats (built-in answer stats_flush; Task 11): one line and success. Nothing is read beyond the request
+// and nothing changes in the store (this stand-in stores at the write). A request that cannot be read is
+// X_E_INVALIDARG.
+//   stand-in stats_flush: raw=<48 hex> obj=@<8 hex> xuid=<16 hex> views=<n> at=@<8 hex> started=<frame> -> 0x0
+//   stand-in stats_flush: raw=- started=<frame> -> 0x80070057 (request @<8 hex> not readable)
+uint32_t StatsFlush(uint32_t buffer) {
+  const uint32_t started = StartedFrame();
+  if (buffer == 0 || !Readable(buffer, stats::kWriteRequestSize)) {
+    rp::LogLine(stats::FlushLine(std::nullopt, started, stats::kInvalidArg,
+                                 "request @" + Hex8(buffer) + " not readable"));
+    return stats::kInvalidArg;
+  }
+  std::array<uint8_t, stats::kWriteRequestSize> raw;
+  std::memcpy(raw.data(), Host(buffer), raw.size());
+  rp::LogLine(stats::FlushLine(raw, started, stats::kSuccess, {}));
+  return stats::kSuccess;
 }
 
 // Logged on to Live as the stand-in answers it: user 0 is answered 2 now (acquire as in SigninState).
@@ -929,6 +1033,13 @@ std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer
       return StatsRead(buffer, *shape);
     }
   }
+  // Task 11: the stats write and flush (rp_stats.h), each with its own skip
+  if (app == stats::kApp && message == stats::kWriteMessage && !s.answers.Skipped("stats_write")) {
+    return StatsWrite(buffer);
+  }
+  if (app == stats::kApp && message == stats::kFlushMessage && !s.answers.Skipped("stats_flush")) {
+    return StatsFlush(buffer);
+  }
   if (app == storage::kApp && message == storage::kBuildPath && !s.answers.Skipped("storage_path")) {
     return StoragePath(buffer);
   }
@@ -972,6 +1083,9 @@ constexpr uint32_t RequestBytes(uint32_t app, uint32_t message) {
   if (app == session::kApp && message == session::kSetProperty) return session::kPropertyRequestSize;
   if (app == session::kApp && message == session::kCreate) return session::kCreateRequestSize;
   if (app == session::kApp && message == session::kSearch) return session::kSearchRequestSize;
+  // Task 11: XGI_STATS_WRITE for both (the arrays it points to are read from guest memory by the answer)
+  if (app == stats::kApp && message == stats::kWriteMessage) return stats::kWriteRequestSize;
+  if (app == stats::kApp && message == stats::kFlushMessage) return stats::kWriteRequestSize;
   return 0;
 }
 // True when kBuiltIns holds the answer `name` and it answers app:message.
@@ -988,13 +1102,16 @@ static_assert(BuiltInAnswers("session_context", session::kApp, session::kSetCont
 static_assert(BuiltInAnswers("session_property", session::kApp, session::kSetProperty));
 static_assert(BuiltInAnswers("session_create", session::kApp, session::kCreate));
 static_assert(BuiltInAnswers("session_search", session::kApp, session::kSearch));
+static_assert(BuiltInAnswers("stats_write", stats::kApp, stats::kWriteMessage));
+static_assert(BuiltInAnswers("stats_flush", stats::kApp, stats::kFlushMessage));
 static_assert(RequestBytes(0xFB, 0x000B0021) == 0x1C && RequestBytes(0xFC, 0x00058035) == 0x28 &&
                   RequestBytes(0xFC, 0x0005000A) == 4 && RequestBytes(0xFB, 0x000B0022) == 0 &&
                   RequestBytes(0xFB, 0x000B0006) == 0x18 && RequestBytes(0xFB, 0x000B0007) == 0x20 &&
                   RequestBytes(0xFB, 0x000B0010) == 0x1C && RequestBytes(0xFB, 0x000B0016) == 0x20 &&
-                  RequestBytes(0xFB, 0x000B0012) == 0,
+                  RequestBytes(0xFB, 0x000B0012) == 0 && RequestBytes(0xFB, 0x000B0025) == 0x18 &&
+                  RequestBytes(0xFB, 0x000B0026) == 0x18 && RequestBytes(0xFB, 0x000B0024) == 0,
               "the request sizes of rp_async.h CopySize's need (XGI structures: fork src/xenia/kernel/xam/apps/"
-              "xgi_app.cc:69-85, src/xenia/kernel/xnet.h:1492-1503 and :1580-1589)");
+              "xgi_app.cc:69-85, src/xenia/kernel/xnet.h:1492-1503, :1580-1589 and :1591-1597)");
 static_assert(session::kSearchRequestSize <= async::kMaxCopy && session::kCreateRequestSize <= async::kMaxCopy);
 static_assert([] {
   int answered = 0;  // every built-in answer of an application message has its request size here
@@ -1003,7 +1120,7 @@ static_assert([] {
     if (RequestBytes(b.app, b.message) == 0) return false;
     ++answered;
   }
-  return answered == 7;
+  return answered == 9;  // Task 11: stats_write and stats_flush
 }());
 
 // Round 3a (review F3): the pending mark the SDK makes before it asks xmsg_later (result 997, the event reset), made
@@ -1128,7 +1245,9 @@ void Complete(const async::Request& r, uint32_t frame) {
   t_may_retry = r.app == session::kApp && r.message == session::kSearch && r.retries < async::kMaxRetries;
   t_retries = r.retries;
   t_retry = false;
+  t_call_frame = r.call_frame;  // Task 11: the stats write's and flush's "started=" (StartedFrame)
   uint32_t code = XmsgHook(r.app, r.message, r.copy, r.length).value_or(async::kRefused);
+  t_call_frame.reset();
   const bool again = t_retry;
   t_may_retry = t_retry = false;
   t_retries = 0;
@@ -1403,6 +1522,7 @@ void Install(const Switch& sw) {
     } catch (...) {
       s.store = nullptr;  // every store answer then logs "no store"
     }
+    s.stats_empty = sw.stats_empty;
     s.putter = new session::Putter([](uint64_t id, const meet::Record& record) {
       meet::Store* store = St().store;
       return store ? store->PutSession(id, record) : meet::Status{false, "no store"};

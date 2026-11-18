@@ -13,7 +13,9 @@
 //   DOA4_RP_PING          1 to 999: the ping in ms the game is told (default 10)
 //   DOA4_RP_POKE          a fight frame number: Task 8's difference control (default none: no value)
 // Numbers are canonical decimal: digits only, no leading zero (the single digit 0 where zero is allowed).
-//   DOA4_RP_STATS         keep or empty: `empty` answers every stats read with "no rows" (default keep)
+//   DOA4_RP_STATS         keep or empty: `empty` answers every stats read with "no rows" (default keep): the store
+//                         reads every stats view as none, so the read's reply is as with no store (Task 11). The
+//                         switch empties the READS only: the stats write (stats_write) still merges into the store.
 //   DOA4_RP_HASH_SESSION  unset or 1: Task 8's equality control. Read on its own, whatever DOA4_RP is.
 //   DOA4_RP_DIAG          unset or 1: the diagnostics of Task 5 (rp_live.h). Read with `log` and `on`.
 //   DOA4_RP_ANSWERS       a file of answers to skip or add (rp_answers.h), read with `on` only. A file that cannot be read

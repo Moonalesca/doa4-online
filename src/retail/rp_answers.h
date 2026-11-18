@@ -55,6 +55,13 @@
 //              SDK's stub (r3 untouched, nothing written).
 //   xnaddr_inaddr  NetDll_XNetXnAddrToInAddr: the in_addr of an XNADDR that is a copy's address record (rp_rules.h),
 //              result 0. Skipped: the SDK's 1, nothing written.
+//   Task 11 (rp_stats.h; the store rp_meet.h):
+//   stats_write  XGI 0xFB message 0x000B0025 (XSessionWriteStats): the views and properties are read and each view's
+//              record merged into the store's stats/<xuid>/<view>.txt; the answer is success (0) for every request that
+//              can be read, whatever the arrays or the store did (both are in the log line). Skipped: the SDK's
+//              dispatch (success, nothing read or kept), the route of every match before build rp11a.
+//   stats_flush  XGI 0xFB message 0x000B0026 (XSessionFlushStats): a log line and success; nothing changes in the
+//              store (this stand-in stores at the write). Skipped: the SDK's dispatch (success).
 //
 // The file: bytes; lines end at LF (a CR right before the LF is dropped, so a CRLF file reads as an LF one). Each line is
 // read without its outer spaces and tabs. A line that is then empty, or starts with #, is nothing. Every other line is
@@ -92,7 +99,7 @@ struct BuiltIn {
   uint32_t app = 0, message = 0;            // the application message it answers (0, 0: none)
 };
 
-inline constexpr std::array<BuiltIn, 22> kBuiltIns = {{
+inline constexpr std::array<BuiltIn, 24> kBuiltIns = {{
     {"signin", true, "", {"XamUserGetSigninState", "", ""}},
     {"signin_boot", true, "", {"XamUserGetSigninState", "", ""}},
     {"live_connection", true, "", {"", "", ""}},
@@ -115,6 +122,8 @@ inline constexpr std::array<BuiltIn, 22> kBuiltIns = {{
     {"qos_listen", true, "net", {"NetDll_XNetQosListen", "", ""}},
     {"qos_lookup", true, "net", {"NetDll_XNetQosLookup", "", ""}},
     {"xnaddr_inaddr", true, "net", {"NetDll_XNetXnAddrToInAddr", "", ""}},
+    {"stats_write", true, "xmsg", {"", "", ""}, 0xFB, 0x000B0025},
+    {"stats_flush", true, "xmsg", {"", "", ""}, 0xFB, 0x000B0026},
 }};
 
 // The exports that consult the SDK's net hook (sdk-rp: REX_LIVE_EXPORT(..., kNet), REX_LIVE_EXPORT_NET_STUB and

@@ -118,7 +118,7 @@ dropped; then "skip <name>", "xmsg <app> <message> <result>", "net <export> <res
 separated by spaces and tabs, printable ASCII only, numbers 0x and 1 to 8 hex digits. Built-in answer names: signin,
 signin_boot, live_connection, xuid, name, privilege, xnaddr, signin_ui, stats_read, stats_rows, storage_path, storage_enum,
 async_later, async_short, session_context, session_property, session_create, session_search, qos_listen, qos_lookup,
-xnaddr_inaddr (skippable) and socket (not).
+xnaddr_inaddr, stats_write, stats_flush (skippable) and socket (not).
 From rp5c, stats_read answers XUserReadStats (XGI 0xFB message 0xB0021) with a written result (src/retail/rp_stats.h), and
 stats_rows gives each view one row per id asked (id, rank 0, rating 0, no values); "skip stats_rows" gives views with no
 rows instead; "skip stats_read" leaves the SDK's own dispatch (success with nothing written), whatever stats_rows says. An
@@ -153,6 +153,22 @@ values DOA4_RP_PING, the store's QoS data for each session id) and xnaddr_inaddr
 10.99.0.<k> of a copy's address record). "skip <name>" leaves the export to the SDK (listen: failure; lookup: a stub
 that writes nothing; XnAddrToInAddr: 1, nothing written). With DOA4_RP_DIAG=1, live_calls.log also gets "diag room ..."
 lines: the room's member table (count, each member's name and id) when it changes and at the session's end.
+From rp11a (Task 11, src/retail/rp_stats.h), two more skippable names, each covering its XGI 0xFB key ("xmsg 0xFB
+0xB0025 / 0xB0026 ..." lines are then refused): stats_write (XSessionWriteStats, 0xB0025) reads the write's views and
+properties and merges each view into the store, and stats_flush (XSessionFlushStats, 0xB0026) only logs; both answer
+success (0) for every request that can be read, whatever was read or stored. "skip stats_write" and "skip stats_flush"
+together give the route of every match before rp11a (the SDK's dispatch: success, nothing read or kept). The stats read
+(stats_read) then takes its rows from the store. The store's stats files, in the copy's DOA4_RP_DIR (the run's
+NAME_meet folder): stats/<xuid, 16 uppercase hex>/<view, 8 uppercase hex>.txt, "key=value" lines ended by LF, sorted by
+key, written as a temporary file and a rename. The write writes one key per stored property: "p" and the property id as
+8 lowercase hex digits, the value's bytes as lowercase hex in guest order (8 digits for types 0, 1 and 5, 16 for the
+others; strings and binaries are not stored), e.g. "p20000018=0000000000002774" (10100). A later write of the same
+property replaces its value; properties a write does not name keep theirs. A read of views 0x0E and 0x0F gets a row
+(rank 1, rating the signed value of p20000018) when the file holds that key. Two hand keys, written by no code, may be
+added to any view's file between two runs to test a guess without a build: "rank=<decimal>" and "rating=<decimal, may
+be negative>"; each well-formed one replaces that field of the row (a file with only hand keys still gives a row: rank
+1 and rating 0 for the field it lacks), a malformed one is ignored. DOA4_RP_STATS=empty (--stats-copy N=empty) makes
+every read find nothing (the reply as before rp11a); writes still go to the store.
 "skip signin" means user
 0 is never answered "signed in to Live" (2); "skip signin_boot" means 2 only from the moment the stand-in has delivered the
 sign-in screen's 0xA/1; "skip signin_boot" together with "skip signin_ui" also means never 2. A result-only "ui" line for
@@ -187,9 +203,18 @@ start=<n> max=<n> results=0x<size> at=@<8 hex> -> 0x<code>[ (<why>)]"; a bind th
 datagram to a loopback port nobody listens on), and an answered sendto through a socket the game never bound gains
 "bound=127.0.0.1:0 connreset=off" (the stand-in binds it to loopback before the OS sees the send; a failure there gives
 "err=<n> -> 0xffffffff" and nothing is sent).
+From rp11a the stats_read line ends " from_store=[0x<view 8 hex>:<id 16 hex> rank=<n> rating=<n>, ...]" (every row the
+store gave) or " from_store=none" (with " (no store)" or " (DOA4_RP_STATS=empty)" when that is why); and "stand-in
+stats_write: raw=<the request's 24 bytes, 48 hex> obj=@<8 hex> xuid=<16 hex> views=<asked> taken=<n> at=@<8 hex>
+started=<frame of the call> -> 0x0[ (<why>)]", then per view "stand-in stats_write view: xuid=<16 hex> view=0x<8 hex>
+properties=<asked> taken=<n> at=@<8 hex> [p<id 8 hex>:<type>=<value hex>[ (<decimal>)]|not-stored, ...]
+store=<stored|refused (<reason>)|off (no store)|not attempted (<why>)>", and "stand-in stats_flush: raw=<48 hex>
+obj=@<8 hex> xuid=<16 hex> views=<n> at=@<8 hex> started=<frame> -> 0x0". A request that cannot be read gives "raw=-
+started=<frame> -> 0x80070057 (request @<8 hex> not readable)". The line's own f= is the frame the answer ran in, so
+started= and f= show how long the arrays had to stay in place.
 From rp5e, an answered asynchronous message shows both moments: at the call "<app>:<message> @<buffer> 0x<length> -> 0x3e5
 standin" and the XMsgStartIORequest line "-> 0x3e5 standin" (pending); at the completion, from the frame step, the answer's
-own line (stand-in stats_read or storage_enum, unchanged) and then "stand-in async done: <app>:<message> @<overlapped>
+own line (stand-in stats_read, stats_write, stats_flush or storage_enum) and then "stand-in async done: <app>:<message> @<overlapped>
 +<n> frames -> 0x<code>[ (<why>)]" (under --diag with " stats_state=0x<v> mgr+16=0x<v> storage=0x<v>", the stats
 reader's state, the manager's word and the storage step's word at that moment). Also "stand-in async cancelled: ... ->
 0x4c7", "stand-in async refused: ... <n> pending -> 0x80004005" and "stand-in async: ... started again while pending; the
