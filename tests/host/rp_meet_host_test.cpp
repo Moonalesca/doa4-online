@@ -889,6 +889,59 @@ static void HoldExclusive(std::optional<std::ifstream>& hold, const fs::path& p)
   hold.emplace(p.c_str(), std::ios::binary, _SH_DENYRW);
 }
 
+// Task 11 fix round, S2 (R148 (1), review-stats M4): what the store tells its caller about a stats view file that does
+// not parse, through the real Store on files the test writes
+static void P19() {
+  const fs::path d = Fresh("p19");
+  Store s(d, false), empty(d, true);
+  const fs::path vp = d / "stats" / "00090000000000AB" / "0000000E.txt";
+  // the write: a malformed file (one bad line voids it, the hand key with it) is replaced whole and reported so
+  CHECK(s.WriteStats(kA, 0x0E, {{"rating", "5"}}).ok);
+  Spit(vp, "rating=5\nBad=1\n");
+  bool replaced = false;
+  CHECK(s.WriteStats(kA, 0x0E, {{"p20000018", "00000064"}}, &replaced).ok);
+  CHECK(replaced);
+  CHECK(Slurp(vp) == "p20000018=00000064\n");
+  // a well-formed one is merged and not reported; a view with no file is not reported either
+  replaced = true;
+  CHECK(s.WriteStats(kA, 0x0E, {{"wins", "1"}}, &replaced).ok);
+  CHECK(!replaced);
+  CHECK(Slurp(vp) == "p20000018=00000064\nwins=1\n");
+  replaced = true;
+  CHECK(s.WriteStats(kA, 0x0F, {{"wins", "1"}}, &replaced).ok);
+  CHECK(!replaced);
+  // the read: a record, a malformed file, no file, DOA4_RP_STATS=empty and an unreadable file are five results
+  StatsMiss m = StatsMiss::kMalformed;
+  CHECK(s.ReadStats(kA, 0x0E, &m) == R({{"p20000018", "00000064"}, {"wins", "1"}}));
+  CHECK(m == StatsMiss::kNone);
+  Spit(vp, "p20000018=00000064\nwins=1");  // no final LF
+  m = StatsMiss::kNone;
+  CHECK(!s.ReadStats(kA, 0x0E, &m));
+  CHECK(m == StatsMiss::kMalformed);
+  m = StatsMiss::kNone;
+  CHECK(!s.ReadStats(kA, 0x0D, &m));
+  CHECK(m == StatsMiss::kNoFile);
+  m = StatsMiss::kNone;
+  CHECK(!s.ReadStats(0x0009000000000077ull, 0x0E, &m));  // no id folder
+  CHECK(m == StatsMiss::kNoFile);
+  m = StatsMiss::kNone;
+  CHECK(!empty.ReadStats(kA, 0x0F, &m));  // a well-formed file there, but the switch empties every read
+  CHECK(m == StatsMiss::kEmpty);
+  CHECK(!s.ReadStats(kA, 0x0E));  // the parameter may be left out
+  Spit(vp, "wins=1\n");
+  Lines lines;
+  Store r(d, false, lines.sink());
+  std::optional<std::ifstream> hold;
+  hold.emplace(vp.c_str(), std::ios::binary, _SH_DENYRW);
+  CHECK(hold->is_open() && Slurp(vp) == "<absent>");  // precondition: the hold refuses a reader
+  m = StatsMiss::kNone;
+  CHECK(!r.ReadStats(kA, 0x0E, &m));
+  CHECK(m == StatsMiss::kUnreadable);
+  hold.reset();
+  m = StatsMiss::kMalformed;
+  CHECK(r.ReadStats(kA, 0x0E, &m) == R({{"wins", "1"}}) && m == StatsMiss::kNone);  // released: read again
+}
+
 static void P16() {  // round 3a (review I1, m5): a refused open is tried again within the budget; permanent errors are not
   const fs::path d = Fresh("p16");
   std::error_code ec;
@@ -1091,6 +1144,7 @@ int main(int argc, char** argv) {
   Run("P16", P16);
   Run("P17", P17);
   Run("P18", P18);
+  Run("P19", P19);
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;

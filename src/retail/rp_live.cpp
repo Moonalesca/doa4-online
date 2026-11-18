@@ -525,6 +525,9 @@ std::optional<uint32_t> UiHook(std::string_view name, std::span<const uint32_t>)
 // store reads every view as none: the reply is then byte for byte the reply with EmptyRows). One line in
 // live_calls.log, the same text for the same request and the same store (so a request repeated every frame folds):
 //   stand-in stats_read: <rp_stats Describe> shape=<rows|none> -> 0x<code>[ (<why>)] from_store=<[rows]|none[ (<why>)]>
+//     [ bad_files=[0x<view 8 hex>:<id 16 hex> <malformed|unreadable>, ...]]
+// (bad_files, Task 11 fix round: every asked view whose file exists and gave no record because it does not parse or
+// cannot be read, whether or not other views gave rows; kept when the result does not fit, since it describes the store)
 bool OnLive();
 
 uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
@@ -535,6 +538,7 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
   uint32_t code = stats::kInvalidArg;
   std::string why;
   std::vector<stats::StoredHit> hits;
+  std::vector<stats::StoredMiss> misses;  // Task 11 fix round: asked views whose file is malformed or unreadable
   meet::Store* store = s.store;
   const std::string none_why = !store ? "no store" : s.stats_empty ? "DOA4_RP_STATS=empty" : "";
   if (buffer == 0 || !Readable(buffer, stats::kRequestSize)) {  // round 3a: 0 is the deferred route's "no copy" (F4)
@@ -561,8 +565,10 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
       } else {
         // Task 11: the store's rows (it is called here with neither State lock held, R92)
         stats::ReadRecord read;
-        if (store) read = [store](uint64_t id, uint32_t view) { return store->ReadStats(id, view); };
-        const stats::Reply reply = stats::BuildReply(r, ids, views, shape, stats::StoreRows(read, &hits));
+        if (store) {
+          read = [store](uint64_t id, uint32_t view, meet::StatsMiss* miss) { return store->ReadStats(id, view, miss); };
+        }
+        const stats::Reply reply = stats::BuildReply(r, ids, views, shape, stats::StoreRows(read, &hits, &misses));
         code = reply.code;
         if (code != stats::kSuccess) {
           why = "the result does not fit";
@@ -575,7 +581,7 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
   }
   rp::LogLine(fmt::format("stand-in stats_read: {} shape={} -> {:#x}{}{}", stats::Describe(r, ids, views),
                           shape == stats::Shape::kRowPerId ? "rows" : "none", code,
-                          why.empty() ? "" : " (" + why + ")", stats::DescribeStored(hits, none_why)));
+                          why.empty() ? "" : " (" + why + ")", stats::DescribeStored(hits, none_why, misses)));
   return code;
 }
 
@@ -593,8 +599,9 @@ uint32_t StartedFrame() { return t_call_frame ? *t_call_frame : doa4::intro_skip
 //   stand-in stats_write: raw=<48 hex> obj=@<8 hex> xuid=<16 hex> views=<asked> taken=<n> at=@<8 hex>
 //     started=<frame> -> 0x0[ (<why>)]
 //   stand-in stats_write view: xuid=<16 hex> view=0x<8 hex> properties=<asked> taken=<n> at=@<8 hex>
-//     [p<id 8 hex>:<type>=<value hex>[ (<decimal>)]|not-stored, ...] store=<stored|refused (<reason>)|off (no store)|
-//     not attempted (<why>)>
+//     [p<id 8 hex>:<type>=<value hex>[ (<decimal>)]|not-stored, ...] store=<stored|stored (replaced a malformed file)|
+//     refused (<reason>)|off (no store)|not attempted (<why>)>
+//   (taken= is 0 when the views could not be read)
 //   stand-in stats_write: raw=- started=<frame> -> 0x80070057 (request @<8 hex> not readable)
 uint32_t StatsWrite(uint32_t buffer) {
   meet::Store* store = St().store;
@@ -608,11 +615,13 @@ uint32_t StatsWrite(uint32_t buffer) {
   std::memcpy(raw.data(), Host(buffer), raw.size());
   const stats::WriteRequest r = stats::DecodeWriteRequest(raw);
   const uint32_t taken = stats::TakenViews(r.num_views);
+  uint32_t taken_shown = taken;  // the line's taken=: 0 when the views could not be read (Task 11 fix round, S3)
   std::vector<std::string> lines;
   std::string why;
   try {
     if (taken != 0 && (r.views_ptr == 0 || !Readable(r.views_ptr, taken * stats::kWriteViewSize))) {
       why = "views @" + Hex8(r.views_ptr) + " not readable";
+      taken_shown = 0;
     } else if (taken != 0) {
       const std::vector<stats::WriteView> views = stats::DecodeWriteViews(
           std::span<const uint8_t>(Host(r.views_ptr), taken * stats::kWriteViewSize), r.num_views);
@@ -633,18 +642,22 @@ uint32_t StatsWrite(uint32_t buffer) {
           } else if (!store) {
             result = {stats::StoreResult::Kind::kOff, {}};
           } else {
-            const meet::Status put = store->WriteStats(r.xuid, v.id, record);
-            result = put.ok ? stats::StoreResult{stats::StoreResult::Kind::kStored, {}}
+            bool replaced = false;  // the view's file did not parse and was replaced whole (Task 11 fix round, S2)
+            const meet::Status put = store->WriteStats(r.xuid, v.id, record, &replaced);
+            result = put.ok ? stats::StoreResult{stats::StoreResult::Kind::kStored, {}, replaced}
                             : stats::StoreResult{stats::StoreResult::Kind::kRefused, put.reason};
           }
         }
         lines.push_back(stats::WriteViewLine(r.xuid, v, properties, result));
       }
     }
-  } catch (...) {  // an allocation failure never leaves through the hook; the answer stays success
+  } catch (...) {
+    // An exception in the decode or the store's merge above (an allocation failure) is caught here and the answer
+    // stays success; the log lines below, and StatsFlush, are not guarded (rp::LogLine's own allocations). On this path
+    // taken= still prints the bounded count, which may be more views than were handled before the exception.
     why = "internal error";
   }
-  rp::LogLine(stats::WriteLine(raw, taken, started, stats::kSuccess, why));
+  rp::LogLine(stats::WriteLine(raw, taken_shown, started, stats::kSuccess, why));
   for (const std::string& line : lines) rp::LogLine(line);
   return stats::kSuccess;
 }
@@ -652,8 +665,10 @@ uint32_t StatsWrite(uint32_t buffer) {
 // XSessionFlushStats (built-in answer stats_flush; Task 11): one line and success. Nothing is read beyond the request
 // and nothing changes in the store (this stand-in stores at the write). A request that cannot be read is
 // X_E_INVALIDARG.
-//   stand-in stats_flush: raw=<48 hex> obj=@<8 hex> xuid=<16 hex> views=<n> at=@<8 hex> started=<frame> -> 0x0
+//   stand-in stats_flush: raw=<48 hex> obj=@<8 hex> started=<frame> -> 0x0
 //   stand-in stats_flush: raw=- started=<frame> -> 0x80070057 (request @<8 hex> not readable)
+// (the raw bytes and the object only: the game writes only the object into its 24-byte flush request, the rest is stack
+// left-overs; Task 11 fix round, S1)
 uint32_t StatsFlush(uint32_t buffer) {
   const uint32_t started = StartedFrame();
   if (buffer == 0 || !Readable(buffer, stats::kWriteRequestSize)) {

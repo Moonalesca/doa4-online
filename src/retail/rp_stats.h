@@ -165,14 +165,24 @@ struct StoredHit {
   uint64_t id = 0;
   StoredRow row;
 };
-// The store's record of (id, view), or no value (rp_meet.h Store::ReadStats).
-using ReadRecord = std::function<std::optional<meet::Record>(uint64_t id, uint32_t view)>;
+// A view the store could not give a record for because its file is malformed or cannot be read (Task 11 fix round).
+struct StoredMiss {
+  uint32_t view = 0;
+  uint64_t id = 0;
+  meet::StatsMiss why = meet::StatsMiss::kMalformed;  // kMalformed or kUnreadable
+  bool operator==(const StoredMiss&) const = default;
+};
+// The store's record of (id, view), or no value, and why there is none (rp_meet.h Store::ReadStats and its `miss`).
+using ReadRecord = std::function<std::optional<meet::Record>(uint64_t id, uint32_t view, meet::StatsMiss* miss)>;
 // The rows source over `read`: RowFromRecord of the record it gives; each row given is appended to `hits` when it is
-// not null. An empty `read` gives no row.
-RowsSource StoreRows(ReadRecord read, std::vector<StoredHit>* hits);
-// The read line's last field: " from_store=[0x<view 8 hex>:<id 16 hex> rank=<n> rating=<n>,...]" for the rows the
-// store gave, or " from_store=none" with " (<why>)" when `none_why` is not empty.
-std::string DescribeStored(const std::vector<StoredHit>& hits, std::string_view none_why);
+// not null, and each asked view whose file is malformed or unreadable to `misses` when it is not null. An empty `read`
+// gives no row.
+RowsSource StoreRows(ReadRecord read, std::vector<StoredHit>* hits, std::vector<StoredMiss>* misses = nullptr);
+// The read line's last fields: " from_store=[0x<view 8 hex>:<id 16 hex> rank=<n> rating=<n>,...]" for the rows the
+// store gave, or " from_store=none" with " (<why>)" when `none_why` is not empty; then, only when `misses` is not
+// empty, " bad_files=[0x<view 8 hex>:<id 16 hex> <malformed|unreadable>, ...]" in the order the views were asked.
+std::string DescribeStored(const std::vector<StoredHit>& hits, std::string_view none_why,
+                           const std::vector<StoredMiss>& misses = {});
 
 // ---- Task 11: the stats write and flush ----
 
@@ -225,6 +235,7 @@ struct StoreResult {
   enum class Kind { kStored, kRefused, kOff, kNotAttempted };
   Kind kind = Kind::kNotAttempted;
   std::string reason;  // kRefused: the store's reason; kNotAttempted: why
+  bool replaced_malformed = false;  // kStored: the view's file did not parse and was replaced whole (Task 11 fix round)
 };
 
 // The log lines' text, whole from "stand-in " (rp_live.h has the shapes). `raw` is the request's 24 bytes, none when

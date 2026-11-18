@@ -542,7 +542,8 @@ std::optional<std::vector<uint8_t>> Store::GetQos(uint64_t id) {
   }
 }
 
-Status Store::WriteStats(uint64_t id, uint32_t view, const Record& record) {
+Status Store::WriteStats(uint64_t id, uint32_t view, const Record& record, bool* replaced_malformed) {
+  if (replaced_malformed) *replaced_malformed = false;
   try {
     if (std::string why = CheckRecord(record); !why.empty()) return {false, why};
     std::lock_guard<std::mutex> g(mu_);
@@ -550,16 +551,20 @@ Status Store::WriteStats(uint64_t id, uint32_t view, const Record& record) {
     const fs::path dir = root_ / "stats" / folder;
     const std::string label = "stats/" + folder + "/" + name;
     Record merged;
+    bool malformed = false;
     if (ListsExactly(root_ / "stats", folder, true) && ListsExactly(dir, name, false)) {
       Read old = ReadFile(dir, name, Kind::kStats, label);
       if (old.state == State::kUnreadable) return {false, label + ": cannot read it to merge into it"};
-      if (old.state == State::kOk) merged = std::move(old.caller);  // malformed: replaced whole
+      if (old.state == State::kOk) merged = std::move(old.caller);
+      malformed = old.state == State::kMalformed;  // replaced whole by the record (Task 11 fix round: said so)
     }
     for (const auto& [k, v] : record) merged[k] = v;
     if (merged.size() > kMaxKeys) {
       return {false, label + ": the merged view would hold more than 64 keys (" + std::to_string(merged.size()) + ")"};
     }
-    return WriteFile(dir, name, Serialize(merged, {}), label);
+    Status put = WriteFile(dir, name, Serialize(merged, {}), label);
+    if (put.ok && malformed && replaced_malformed) *replaced_malformed = true;
+    return put;
   } catch (const std::exception& e) {
     return {false, What(e)};
   } catch (...) {
@@ -567,16 +572,38 @@ Status Store::WriteStats(uint64_t id, uint32_t view, const Record& record) {
   }
 }
 
-std::optional<Record> Store::ReadStats(uint64_t id, uint32_t view) {
+std::optional<Record> Store::ReadStats(uint64_t id, uint32_t view, StatsMiss* miss) {
+  StatsMiss local = StatsMiss::kUnreadable;
+  StatsMiss& why = miss ? *miss : local;
+  why = StatsMiss::kUnreadable;  // what an exception below leaves
   try {
-    if (stats_empty_) return std::nullopt;
+    if (stats_empty_) {
+      why = StatsMiss::kEmpty;
+      return std::nullopt;
+    }
     std::lock_guard<std::mutex> g(mu_);
     const std::string folder = IdText(id), name = ViewText(view) + ".txt";
     const fs::path dir = root_ / "stats" / folder;
-    if (!ListsExactly(root_ / "stats", folder, true) || !ListsExactly(dir, name, false)) return std::nullopt;
+    if (!ListsExactly(root_ / "stats", folder, true) || !ListsExactly(dir, name, false)) {
+      why = StatsMiss::kNoFile;
+      return std::nullopt;
+    }
     Read r = ReadFile(dir, name, Kind::kStats, "stats/" + folder + "/" + name);
-    if (r.state != State::kOk) return std::nullopt;
-    return std::move(r.caller);
+    switch (r.state) {
+      case State::kOk:
+        why = StatsMiss::kNone;
+        return std::move(r.caller);
+      case State::kAbsent:  // gone since it was listed
+        why = StatsMiss::kNoFile;
+        return std::nullopt;
+      case State::kMalformed:
+        why = StatsMiss::kMalformed;
+        return std::nullopt;
+      case State::kUnreadable:
+        break;
+    }
+    why = StatsMiss::kUnreadable;
+    return std::nullopt;
   } catch (const std::exception& e) {
     Report(What(e));
     return std::nullopt;

@@ -99,6 +99,11 @@ struct Removed {
   bool existed = false;
   std::string reason;
 };
+// Why Store::ReadStats gave no record (Task 11 fix round, R148 (1)): kNone it gave one; kEmpty DOA4_RP_STATS=empty (no
+// file is read); kNoFile the view has no file; kMalformed its file does not parse; kUnreadable its file could not be
+// read (or the read failed with an exception; the store's sink has the line).
+enum class StatsMiss { kNone, kEmpty, kNoFile, kMalformed, kUnreadable };
+
 // One record of a listing.
 struct Entry {
   uint64_t id = 0;
@@ -142,9 +147,12 @@ class Store {
   std::optional<std::vector<uint8_t>> GetQos(uint64_t id);
 
   // stats/<id>/<view>.txt. WriteStats merges into the view: the record's keys take its values, a key the record does
-  // not carry keeps its value (R80); a merge that would hold more than kMaxKeys keys fails.
-  Status WriteStats(uint64_t id, uint32_t view, const Record& record);
-  std::optional<Record> ReadStats(uint64_t id, uint32_t view);  // none: stats_empty, no view, malformed
+  // not carry keeps its value (R80); a merge that would hold more than kMaxKeys keys fails. A view file that does not
+  // parse (one malformed line voids it, rp_meet.cpp ReadFile) is replaced whole by the record: then, when
+  // `replaced_malformed` is not null, it is set true (false on every other path), so the write's log line can say so.
+  Status WriteStats(uint64_t id, uint32_t view, const Record& record, bool* replaced_malformed = nullptr);
+  // none: stats_empty, no view, malformed, unreadable; when `miss` is not null it is set to which (kNone with a record).
+  std::optional<Record> ReadStats(uint64_t id, uint32_t view, StatsMiss* miss = nullptr);
 
   void SetTestHooks(TestHooks hooks);
 

@@ -176,7 +176,9 @@ From rp11a (Task 11, src/retail/rp_stats.h), two more skippable names, each cove
 properties and merges each view into the store, and stats_flush (XSessionFlushStats, 0xB0026) only logs; both answer
 success (0) for every request that can be read, whatever was read or stored. "skip stats_write" and "skip stats_flush"
 together give the route of every match before rp11a (the SDK's dispatch: success, nothing read or kept). The stats read
-(stats_read) then takes its rows from the store. The store's stats files, in the copy's DOA4_RP_DIR (the run's
+(stats_read) then still takes its rows from the store: with both names skipped, a store that holds stats files (one
+kept from an earlier run) still gives rows, so the control that reproduces the build before rp11a needs a fresh store
+or DOA4_RP_STATS=empty. The store's stats files, in the copy's DOA4_RP_DIR (the run's
 NAME_meet folder): stats/<xuid, 16 uppercase hex>/<view, 8 uppercase hex>.txt, "key=value" lines ended by LF, sorted by
 key, written as a temporary file and a rename. The write writes one key per stored property: "p" and the property id as
 8 lowercase hex digits, the value's bytes as lowercase hex in guest order (8 digits for types 0, 1 and 5, 16 for the
@@ -185,7 +187,10 @@ property replaces its value; properties a write does not name keep theirs. A rea
 (rank 1, rating the signed value of p20000018) when the file holds that key. Two hand keys, written by no code, may be
 added to any view's file between two runs to test a guess without a build: "rank=<decimal>" and "rating=<decimal, may
 be negative>"; each well-formed one replaces that field of the row (a file with only hand keys still gives a row: rank
-1 and rating 0 for the field it lacks), a malformed one is ignored. DOA4_RP_STATS=empty (--stats-copy N=empty) makes
+1 and rating 0 for the field it lacks); a hand key whose VALUE is malformed is ignored. One malformed LINE (a bad key
+such as "Rating=" or "rating =", a line without "=", a CR before the LF, no final LF) voids the whole file for reads,
+the hand keys and p20000018 included (the read names it under bad_files, below), and the next write replaces the file
+whole (its view line says "store=stored (replaced a malformed file)"). DOA4_RP_STATS=empty (--stats-copy N=empty) makes
 every read find nothing (the reply as before rp11a); writes still go to the store.
 "skip signin" means user
 0 is never answered "signed in to Live" (2); "skip signin_boot" means 2 only from the moment the stand-in has delivered the
@@ -222,12 +227,16 @@ datagram to a loopback port nobody listens on), and an answered sendto through a
 "bound=127.0.0.1:0 connreset=off" (the stand-in binds it to loopback before the OS sees the send; a failure there gives
 "err=<n> -> 0xffffffff" and nothing is sent).
 From rp11a the stats_read line ends " from_store=[0x<view 8 hex>:<id 16 hex> rank=<n> rating=<n>, ...]" (every row the
-store gave) or " from_store=none" (with " (no store)" or " (DOA4_RP_STATS=empty)" when that is why); and "stand-in
-stats_write: raw=<the request's 24 bytes, 48 hex> obj=@<8 hex> xuid=<16 hex> views=<asked> taken=<n> at=@<8 hex>
-started=<frame of the call> -> 0x0[ (<why>)]", then per view "stand-in stats_write view: xuid=<16 hex> view=0x<8 hex>
-properties=<asked> taken=<n> at=@<8 hex> [p<id 8 hex>:<type>=<value hex>[ (<decimal>)]|not-stored, ...]
-store=<stored|refused (<reason>)|off (no store)|not attempted (<why>)>", and "stand-in stats_flush: raw=<48 hex>
-obj=@<8 hex> xuid=<16 hex> views=<n> at=@<8 hex> started=<frame> -> 0x0". A request that cannot be read gives "raw=-
+store gave) or " from_store=none" (with " (no store)" or " (DOA4_RP_STATS=empty)" when that is why), followed, only
+when there is one, by " bad_files=[0x<view 8 hex>:<id 16 hex> <malformed|unreadable>, ...]": every asked view whose
+file exists and gave no record because it does not parse or cannot be read, whether or not other views gave rows; and
+"stand-in stats_write: raw=<the request's 24 bytes, 48 hex> obj=@<8 hex> xuid=<16 hex> views=<asked> taken=<n>
+at=@<8 hex> started=<frame of the call> -> 0x0[ (<why>)]" (taken=0 when the views could not be read), then per view
+"stand-in stats_write view: xuid=<16 hex> view=0x<8 hex> properties=<asked> taken=<n> at=@<8 hex> [p<id 8 hex>:<type>=
+<value hex>[ (<decimal>)]|not-stored, ...] store=<stored|stored (replaced a malformed file)|refused (<reason>)|off (no
+store)|not attempted (<why>)>", and "stand-in stats_flush: raw=<48 hex> obj=@<8 hex> started=<frame> -> 0x0": the
+flush's raw bytes and its object only (the game writes only the object, at +0, into its 24-byte flush request; the other
+bytes are stack left-overs, so no xuid, view count or address is decoded from them). A request that cannot be read gives "raw=-
 started=<frame> -> 0x80070057 (request @<8 hex> not readable)". The line's own f= is the frame the answer ran in, so
 started= and f= show how long the arrays had to stay in place.
 From rp5e, an answered asynchronous message shows both moments: at the call "<app>:<message> @<buffer> 0x<length> -> 0x3e5

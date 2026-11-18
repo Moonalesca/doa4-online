@@ -22,26 +22,32 @@
 //                                                                     the Live connection notification (boot / late)
 //   stand-in stats_read: title=0x<8 hex> ids=<n> [<ids>] views=<n> [0x<view>:<columns|->]... size=0x<hex> at=@<8 hex>
 //     shape=<rows|none> -> 0x<code>[ (<why>)] from_store=<[0x<view 8 hex>:<id 16 hex> rank=<n> rating=<n>, ...]|none[
-//     (no store|DOA4_RP_STATS=empty)]>                                XUserReadStats answered (round 3, rp_stats.h);
+//     (no store|DOA4_RP_STATS=empty)]>[ bad_files=[0x<view 8 hex>:<id 16 hex> <malformed|unreadable>, ...]]
+//                                                                     XUserReadStats answered (round 3, rp_stats.h);
 //                                                                     the same text for the same request and store, so
 //                                                                     it folds; from_store (Task 11) lists every row
-//                                                                     the store gave (view, id, rank, rating)
+//                                                                     the store gave (view, id, rank, rating);
+//                                                                     bad_files (fix round) every asked view whose
+//                                                                     file does not parse or cannot be read
 //   stand-in stats_write: raw=<48 hex> obj=@<8 hex> xuid=<16 hex> views=<asked> taken=<n> at=@<8 hex>
 //     started=<frame> -> 0x0[ (<why>)]                                Task 11: XSessionWriteStats answered (rp_stats.h
 //                                                                     WriteLine): the request's 24 raw bytes, decoded;
 //                                                                     started= the frame of the call (the line's own
 //                                                                     f= is the frame the answer ran in); always 0x0
-//                                                                     for a request that can be read
+//                                                                     for a request that can be read; taken=0 when
+//                                                                     the views could not be read
 //   stand-in stats_write view: xuid=<16 hex> view=0x<8 hex> properties=<asked> taken=<n> at=@<8 hex>
-//     [p<id 8 hex>:<type 0-15>=<value hex>[ (<decimal>)]|not-stored, ...] store=<stored|refused (<reason>)|
-//     off (no store)|not attempted (<why>)>                           one per view taken, right after the request's
+//     [p<id 8 hex>:<type 0-15>=<value hex>[ (<decimal>)]|not-stored, ...] store=<stored|stored (replaced a malformed
+//     file)|refused (<reason>)|off (no store)|not attempted (<why>)>  one per view taken, right after the request's
 //                                                                     line: every property as its store key, type
 //                                                                     digit and value as stored (types 1 and 2 also in
 //                                                                     decimal); strings and binaries "not-stored"
 //   stand-in stats_write: raw=- started=<frame> -> 0x80070057 (request @<8 hex> not readable)
-//   stand-in stats_flush: raw=<48 hex> obj=@<8 hex> xuid=<16 hex> views=<n> at=@<8 hex> started=<frame> -> 0x0
+//   stand-in stats_flush: raw=<48 hex> obj=@<8 hex> started=<frame> -> 0x0
 //                                                                     Task 11: XSessionFlushStats answered; the store
-//                                                                     is not touched (or "raw=- ... -> 0x80070057
+//                                                                     is not touched; only the object is decoded (the
+//                                                                     game writes nothing else into the request; the
+//                                                                     rest is stack left-overs) (or "raw=- ... -> 0x80070057
 //                                                                     (request @<8 hex> not readable)")
 //   stand-in storage_path: user=0x<n> facility=<n> file=<name> path=<path> length=<n|-> -> 0x<code>[ (<why>)]
 //   stand-in storage_enum: path=<path> start=<n> max=<n> results=0x<size> at=@<8 hex> -> 0x<code>[ (<why>)]

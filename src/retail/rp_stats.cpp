@@ -246,25 +246,45 @@ std::optional<StoredRow> RowFromRecord(uint32_t view, const meet::Record& record
   return row;
 }
 
-RowsSource StoreRows(ReadRecord read, std::vector<StoredHit>* hits) {
-  return [read = std::move(read), hits](uint32_t view, uint64_t id) -> std::optional<StoredRow> {
+RowsSource StoreRows(ReadRecord read, std::vector<StoredHit>* hits, std::vector<StoredMiss>* misses) {
+  return [read = std::move(read), hits, misses](uint32_t view, uint64_t id) -> std::optional<StoredRow> {
     if (!read) return std::nullopt;
-    const std::optional<meet::Record> record = read(id, view);
-    if (!record) return std::nullopt;
+    meet::StatsMiss miss = meet::StatsMiss::kNone;
+    const std::optional<meet::Record> record = read(id, view, &miss);
+    if (!record) {
+      if (misses && (miss == meet::StatsMiss::kMalformed || miss == meet::StatsMiss::kUnreadable)) {
+        misses->push_back({view, id, miss});
+      }
+      return std::nullopt;
+    }
     const std::optional<StoredRow> row = RowFromRecord(view, *record);
     if (row && hits) hits->push_back({view, id, *row});
     return row;
   };
 }
 
-std::string DescribeStored(const std::vector<StoredHit>& hits, std::string_view none_why) {
-  if (hits.empty()) return none_why.empty() ? " from_store=none" : " from_store=none (" + std::string(none_why) + ")";
-  std::string s = " from_store=[";
+std::string DescribeStored(const std::vector<StoredHit>& hits, std::string_view none_why,
+                           const std::vector<StoredMiss>& misses) {
+  std::string s;
   char t[96];
-  for (size_t i = 0; i < hits.size(); ++i) {
-    std::snprintf(t, sizeof t, "%s0x%08X:%016llX rank=%u rating=%lld", i ? ", " : "", hits[i].view,
-                  static_cast<unsigned long long>(hits[i].id), unsigned(hits[i].row.rank),
-                  static_cast<long long>(hits[i].row.rating));
+  if (hits.empty()) {
+    s = none_why.empty() ? " from_store=none" : " from_store=none (" + std::string(none_why) + ")";
+  } else {
+    s = " from_store=[";
+    for (size_t i = 0; i < hits.size(); ++i) {
+      std::snprintf(t, sizeof t, "%s0x%08X:%016llX rank=%u rating=%lld", i ? ", " : "", hits[i].view,
+                    static_cast<unsigned long long>(hits[i].id), unsigned(hits[i].row.rank),
+                    static_cast<long long>(hits[i].row.rating));
+      s += t;
+    }
+    s += "]";
+  }
+  if (misses.empty()) return s;
+  s += " bad_files=[";
+  for (size_t i = 0; i < misses.size(); ++i) {
+    std::snprintf(t, sizeof t, "%s0x%08X:%016llX %s", i ? ", " : "", misses[i].view,
+                  static_cast<unsigned long long>(misses[i].id),
+                  misses[i].why == meet::StatsMiss::kMalformed ? "malformed" : "unreadable");
     s += t;
   }
   return s + "]";
@@ -415,7 +435,7 @@ std::string WriteViewLine(uint64_t xuid, const WriteView& view, const std::vecto
   s += "] store=";
   switch (store.kind) {
     case StoreResult::Kind::kStored:
-      return s + "stored";
+      return s + (store.replaced_malformed ? "stored (replaced a malformed file)" : "stored");
     case StoreResult::Kind::kRefused:
       return s + "refused (" + store.reason + ")";
     case StoreResult::Kind::kOff:
@@ -426,14 +446,17 @@ std::string WriteViewLine(uint64_t xuid, const WriteView& view, const std::vecto
   return s + "not attempted (" + store.reason + ")";
 }
 
+// Task 11 fix round (S1, R148 (1)): the raw bytes and the object only. The game writes only the object (+0) into its
+// 24-byte flush request; the other bytes are stack left-overs, so no xuid, view count or address is decoded from them.
 std::string FlushLine(const std::optional<std::array<uint8_t, kWriteRequestSize>>& raw, uint32_t started,
                       uint32_t code, std::string_view why) {
-  WriteRequest r;
-  std::string s = "stand-in stats_flush: " + RequestText(raw, &r);
+  std::string s = "stand-in stats_flush: ";
   char t[64];
   if (raw) {
-    std::snprintf(t, sizeof t, " at=@%08X", r.views_ptr);
-    s += t;
+    std::snprintf(t, sizeof t, " obj=@%08X", DecodeWriteRequest(*raw).obj);
+    s += "raw=" + LowerHex(*raw) + t;
+  } else {
+    s += "raw=-";
   }
   std::snprintf(t, sizeof t, " started=%u", started);
   return s + t + Code(code, why);

@@ -497,7 +497,7 @@ int main() {
   }
   {  // the reply with rows from the store: one record (id1, view 0x0E) in a read of three views and two ids
     std::vector<StoredHit> hits;
-    const ReadRecord read = [&](uint64_t id, uint32_t view) -> std::optional<meet::Record> {
+    const ReadRecord read = [&](uint64_t id, uint32_t view, meet::StatsMiss*) -> std::optional<meet::Record> {
       if (id == id1 && view == 0x0E) return meet::Record{{"p20000018", "0000000000002774"}, {"wins", "3"}};
       if (id == id2 && view == 0x0B) return meet::Record{{"p20000018", "0000000000002774"}};  // not a rated view
       return std::nullopt;
@@ -541,7 +541,9 @@ int main() {
     CHECK(hits.size() == 1);
     // a store with nothing, and no store at all: the reply is EmptyRows' byte for byte, and no hit
     hits.clear();
-    const ReadRecord nothing = [](uint64_t, uint32_t) -> std::optional<meet::Record> { return std::nullopt; };
+    const ReadRecord nothing = [](uint64_t, uint32_t, meet::StatsMiss*) -> std::optional<meet::Record> {
+      return std::nullopt;
+    };
     for (const Shape shape : {Shape::kRowPerId, Shape::kNoRows}) {
       const Reply e = BuildReply(big, two, three, shape, EmptyRows());
       const Reply n = BuildReply(big, two, three, shape, StoreRows(nothing, &hits));
@@ -559,6 +561,45 @@ int main() {
           " from_store=[0x0000000E:0009000000000001 rank=1 rating=10100, 0x0000000F:0009000000000002 rank=3 "
           "rating=-42]");
   }
+  {  // Task 11 fix round, S2 (R148 (1), review-stats M4): every asked view whose file is malformed or unreadable is
+     // named in the read's line, whether or not other views gave rows; a view with no file, or under
+     // DOA4_RP_STATS=empty, is not named (the reader's StatsMiss as the store reports it)
+    using meet::StatsMiss;
+    const ReadRecord read = [&](uint64_t id, uint32_t view, StatsMiss* miss) -> std::optional<meet::Record> {
+      StatsMiss m = StatsMiss::kNoFile;
+      std::optional<meet::Record> r;
+      if (id == id1 && view == 0x0E) m = StatsMiss::kNone, r = meet::Record{{"p20000018", "0000000000002774"}};
+      if (id == id1 && view == 0x0B) m = StatsMiss::kMalformed;
+      if (id == id2 && view == 0x0E) m = StatsMiss::kUnreadable;
+      if (id == id2 && view == 0x0F) m = StatsMiss::kEmpty;
+      if (miss) *miss = m;
+      return r;
+    };
+    std::vector<StoredHit> hits;
+    std::vector<StoredMiss> misses;
+    const RowsSource src = StoreRows(read, &hits, &misses);
+    const bool rows[5] = {src(0x0E, id1).has_value(), src(0x0B, id1).has_value(), src(0x0E, id2).has_value(),
+                          src(0x0B, id2).has_value(), src(0x0F, id2).has_value()};
+    CHECK(rows[0] && !rows[1] && !rows[2] && !rows[3] && !rows[4] && hits.size() == 1);
+    const std::vector<StoredMiss> want = {{0x0B, id1, StatsMiss::kMalformed}, {0x0E, id2, StatsMiss::kUnreadable}};
+    CHECK(misses == want);
+    if (misses != want) std::printf("  misses: %zu\n", misses.size());
+    CHECK(DescribeStored(hits, "", misses) ==
+          " from_store=[0x0000000E:0009000000000001 rank=1 rating=10100] bad_files=[0x0000000B:0009000000000001 "
+          "malformed, 0x0000000E:0009000000000002 unreadable]");
+    CHECK(DescribeStored({}, "", {{0x0E, id1, StatsMiss::kMalformed}}) ==
+          " from_store=none bad_files=[0x0000000E:0009000000000001 malformed]");
+    CHECK(DescribeStored({}, "", {}) == " from_store=none");
+    // the same request over the same store gives the same text (the fold): a second pass, a second line
+    std::vector<StoredHit> hits2;
+    std::vector<StoredMiss> misses2;
+    const RowsSource src2 = StoreRows(read, &hits2, &misses2);
+    const std::pair<uint32_t, uint64_t> asks[] = {{0x0E, id1}, {0x0B, id1}, {0x0E, id2}, {0x0B, id2}, {0x0F, id2}};
+    for (const auto& [v, id] : asks) src2(v, id);
+    CHECK(DescribeStored(hits2, "", misses2) == DescribeStored(hits, "", misses));
+    // no misses list: rows as before
+    CHECK(StoreRows(read, nullptr)(0x0E, id1).has_value());
+  }
   {  // the log lines (rp_live.h has their shapes)
     std::array<uint8_t, 0x18> raw{};
     Bytes b(0x18, 0);
@@ -571,9 +612,10 @@ int main() {
     CHECK(WriteLine(raw, 2, 19940, 0, "") ==
           "stand-in stats_write: raw=401daa70a5a5a5a50009000000000001000000027018f5c0 obj=@401DAA70 "
           "xuid=0009000000000001 views=2 taken=2 at=@7018F5C0 started=19940 -> 0x0");
-    CHECK(WriteLine(raw, 2, 19940, 0, "views @7018F5C0 not readable") ==
+    // (the fix round, S3: StatsWrite hands 0 as the taken count when the views cannot be read; this pins the line maker)
+    CHECK(WriteLine(raw, 0, 19940, 0, "views @7018F5C0 not readable") ==
           "stand-in stats_write: raw=401daa70a5a5a5a50009000000000001000000027018f5c0 obj=@401DAA70 "
-          "xuid=0009000000000001 views=2 taken=2 at=@7018F5C0 started=19940 -> 0x0 (views @7018F5C0 not readable)");
+          "xuid=0009000000000001 views=2 taken=0 at=@7018F5C0 started=19940 -> 0x0 (views @7018F5C0 not readable)");
     std::array<uint8_t, 0x18> raw65 = raw;
     raw65[19] = 0x41;  // num_views 65
     CHECK(WriteLine(raw65, 64, 7, 0, "") ==
@@ -601,10 +643,18 @@ int main() {
                           StoreResult{StoreResult::Kind::kNotAttempted, "properties @7018F600 not readable"}) ==
             "stand-in stats_write view: xuid=0000000000000000 view=0x0000000E properties=1 taken=1 at=@7018F600 [] "
             "store=not attempted (properties @7018F600 not readable)");
+      // Task 11 fix round, S2: a stored view whose old file did not parse says it replaced it ("stored" stays the
+      // first word)
+      CHECK(WriteViewLine(0x0009000000000001ull, WriteView{0x0E, 1, 0x7018F600}, {p[0]},
+                          StoreResult{StoreResult::Kind::kStored, "", true}) ==
+            "stand-in stats_write view: xuid=0009000000000001 view=0x0000000E properties=1 taken=1 at=@7018F600 "
+            "[p20000018:2=0000000000002774 (10100)] store=stored (replaced a malformed file)");
     }
+    // Task 11 fix round, S1 (R148 (1), review-stats M1): the flush prints the raw bytes and the object only (the game
+    // writes only the object into its 24-byte flush request; the other bytes are stack left-overs)
     CHECK(FlushLine(raw, 19941, 0, "") ==
-          "stand-in stats_flush: raw=401daa70a5a5a5a50009000000000001000000027018f5c0 obj=@401DAA70 "
-          "xuid=0009000000000001 views=2 at=@7018F5C0 started=19941 -> 0x0");
+          "stand-in stats_flush: raw=401daa70a5a5a5a50009000000000001000000027018f5c0 obj=@401DAA70 started=19941 -> "
+          "0x0");
     CHECK(FlushLine(std::nullopt, 3, 0x80070057, "request @7018F690 not readable") ==
           "stand-in stats_flush: raw=- started=3 -> 0x80070057 (request @7018F690 not readable)");
   }
