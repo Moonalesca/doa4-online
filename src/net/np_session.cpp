@@ -609,6 +609,7 @@ void Quit(State& s, const std::string& why, bool ask_host = true) {
   det::Stop();
   g_active.store(false, std::memory_order_release);  // the hooks pass through from here on
   doa4::rp::FlushLog();  // the retail online proof's Live-call log: its pending repeat counts (rp_switch.h)
+  doa4::rp::hash::FlushBetween();  // the retail proof's between record (rp_between.txt, --diag): its held lines
   if (ask_host && s.host.quit) s.host.quit();
 }
 

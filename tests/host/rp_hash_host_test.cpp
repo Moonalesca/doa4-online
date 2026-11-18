@@ -20,6 +20,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -79,8 +80,19 @@ struct FakeMemory final : h::Memory {
     auto it = bytes.find(a);
     return it == bytes.end() ? 0 : it->second;
   }
+  // Task 11 fix round, A2: the netmatch word (u32 at kNm) as successive reads of it see it; while the script is not
+  // empty each read of that word takes the next value (stored, so later reads keep it). nm_reads counts those reads.
+  std::vector<uint32_t> nm_script;
+  int nm_reads = 0;
   void Read(uint32_t address, uint8_t* out, uint32_t length) override {
     ++reads;
+    if (address == kNm && length == 4) {
+      ++nm_reads;
+      if (!nm_script.empty()) {
+        U32(kNm, nm_script.front());
+        nm_script.erase(nm_script.begin());
+      }
+    }
     for (uint32_t i = 0; i < length; ++i) out[i] = Get(address + i);
   }
   void Write(uint32_t address, const uint8_t* in, uint32_t length) override {
@@ -1107,7 +1119,14 @@ void TestBetweenFrames() {
   step("m1 state 3, two seedings, one not written", true, 1, 2, "12", false);
   step("m1 state 3, none", true, 1, 0, "12", false);
   m.U8(kFs, 2);
-  step("m1 round 2 fought", false, 1, 0, "12", false);
+  // Task 11 fix round, A1 (R147 (1)): the only frame left out is a frame of a round being fought that the hash covers:
+  // fight state byte 2, this match already has an h line, and the fight was stepped exactly once since the previous frame
+  // step (steps=1); stepped 0 times (here) or twice (next) it has its line
+  step("m1 round 2 fought", true, 1, 0, "12", false);
+  seedf(13);
+  seedf(13);  // the second step in one frame: not after frame 13, so no h line (dropped=), but a second fight step
+  CHECK(Kind(s, "h").size() == 4);
+  step("m1 round 2, two fight steps in one frame", true, 1, 2, "13", false);
   seedf(14);
   m.U8(kFs, 3);
   m.U32(kNm, 0);
@@ -1127,7 +1146,7 @@ void TestBetweenFrames() {
   step("m2 fought", false, 2, 1, "10", false);
   m.U32(kNm, 0);
   step("m2 last", true, 2, 0, "10", true);
-  CHECK(Kind(s, "match-end").size() == 2 && Kind(s, "h").size() == 5);
+  CHECK(Kind(s, "match-end").size() == 2 && Kind(s, "h").size() == 6);  // 6: the fix round's h line at frame 13
   // exactly one header, first
   size_t headers = 0;
   for (const std::string& l : s.between) headers += l.rfind("rp_between ", 0) == 0;
@@ -1260,6 +1279,162 @@ void TestBetweenGameSide() {
   h::StopForTest();
 }
 
+// Task 11 fix round, A2 (R147 (2), review-diag M1): the netmatch word is read once per frame step, and that one value
+// serves the fr line's nm0= and last= and rule 6 (the match-end line). The fake's word changes between a first and a
+// second read in one step, both ways: a last=1 line comes with the match-end line on the same step, never one alone.
+void TestBetweenNetmatchOnce() {
+  for (int dir = 0; dir < 2; ++dir) {
+    FakeMemory m;
+    SetFight(m, 10);
+    FakeSink s;
+    h::Writer w(Between(), &s);
+    w.OnFrame(m, 1);                        // netmatch non-zero: seen
+    w.OnReseed(kGen, 1, kFight, m, 0, 0);  // match 1's h line, so a match-end line is due when the word reads 0
+    m.U8(kFs, 3);
+    w.OnFrame(m, 2);
+    const size_t lines0 = s.between.size(), ends0 = Kind(s, "match-end").size();
+    m.nm_script = dir == 0 ? std::vector<uint32_t>{0x41, 0} : std::vector<uint32_t>{0, 0x41};
+    m.nm_reads = 0;
+    w.OnFrame(m, 3);
+    const int reads = m.nm_reads;
+    m.nm_script.clear();
+    const bool last_line = s.between.size() == lines0 + 1 && s.between.back().find(" last=1 ") != std::string::npos;
+    const bool match_end = Kind(s, "match-end").size() == ends0 + 1;
+    if (last_line != match_end || reads != 1)
+      std::printf("FAIL netmatch once (%s): last=1 line %d, match-end line %d, reads of the word %d\n",
+                  dir == 0 ? "non-zero then 0" : "0 then non-zero", last_line, match_end, reads);
+    CHECK(last_line == match_end);
+    CHECK(dir == 0 ? (!last_line && !match_end) : (last_line && match_end));  // the one read sees the first value
+    CHECK(reads == 1);
+  }
+  // the record off: still exactly one read of the word per frame step (as before the fix round)
+  FakeMemory m;
+  SetFight(m, 10);
+  FakeSink s;
+  h::Writer w(Retail(), &s);
+  w.OnFrame(m);
+  w.OnFrame(m);
+  CHECK(m.nm_reads == 2);
+}
+
+// Task 11 fix round, A3 (R147 (2), review-diag M2): the session's quit writes the between record's held lines
+// (hash::FlushBetween, called beside rp::FlushLog in np_session.cpp's Quit; that call itself no host runner compiles)
+void TestBetweenQuit() {
+  {
+    FakeMemory m;
+    SetFight(m, 0);
+    m.U8(kFs, 1);
+    m.U32(kNm, 0x45);
+    FakeSink s;
+    h::Writer w(Between(), &s);
+    w.FlushBetween();  // nothing held: no flush
+    CHECK(s.between.empty() && s.flushes.empty());
+    w.OnFrame(m, 1);
+    w.OnFrame(m, 2);  // the header and two fr lines, held
+    CHECK(s.between.size() == 3 && s.flushes.empty());
+    w.FlushBetween();
+    CHECK(s.flushes == std::vector<size_t>({3}));
+    w.FlushBetween();  // a second call writes nothing
+    CHECK(s.flushes == std::vector<size_t>({3}));
+    for (uint32_t f = 0; f < 59; ++f) w.OnFrame(m, 10 + f);  // the 60-line count restarts at the quit's flush
+    CHECK(s.flushes == std::vector<size_t>({3}));
+    w.OnFrame(m, 69);
+    CHECK(s.flushes == std::vector<size_t>({3, 63}));
+  }
+  {
+    FakeMemory m;  // the record off: nothing
+    SetFight(m, 0);
+    m.U32(kNm, 0x45);
+    FakeSink s;
+    h::Writer w(Retail(), &s);
+    w.OnFrame(m, 1);
+    w.FlushBetween();
+    CHECK(s.between.empty() && s.flushes.empty());
+  }
+  h::FlushBetween();  // no Writer: nothing (and no crash)
+  uint8_t* base = GuestSpace();
+  CHECK(base != nullptr);
+  if (!base) return;
+  PutBe32(base, kNm, 6);
+  PutBe32(base, kNm + 64, 9);
+  base[kFs] = 1;
+  const std::string dir = (g_tmp / "rpdir").string();
+  Lines logs;
+  auto log = [&logs](std::string_view t) { logs.emplace_back(t); };
+  const Switch diag = Parsed({{"DOA4_RP", "on"}, {"DOA4_RP_INDEX", "1"}, {"DOA4_RP_NAME", "A"}, {"DOA4_RP_DIR", dir},
+                              {"DOA4_RP_DIAG", "1"}});
+  // the record on, nothing written yet: no file
+  const std::filesystem::path none = g_tmp / "quit_none";
+  std::filesystem::create_directories(none);
+  h::Start(diag, none.string(), log, [] { return 76u; });
+  h::FlushBetween();
+  CHECK(std::filesystem::is_empty(none));
+  h::StopForTest();
+  // the record on: a frame step's line is held until the quit's flush, which writes it; a second call adds nothing
+  const std::filesystem::path np = g_tmp / "quit_out";
+  std::filesystem::create_directories(np);
+  const std::filesystem::path file = np / "rp_between.txt";
+  h::Start(diag, np.string(), log, [] { return 77u; });
+  h::OnFrame(base);
+  CHECK(ReadAll(file).empty());  // held (the precondition of the next check)
+  h::FlushBetween();
+  const std::string after = ReadAll(file);
+  CHECK(after.rfind(kBetweenHeader + "fr 1 f=77 nm0=6 nmf=9 fs=1 steps=0 h=- last=0 side0=", 0) == 0 &&
+        std::count(after.begin(), after.end(), '\n') == 2);
+  h::FlushBetween();
+  CHECK(ReadAll(file) == after);
+  h::StopForTest();
+  CHECK(ReadAll(file) == after && logs.empty());
+  // the record off (retail, no diag): no file
+  const std::filesystem::path off = g_tmp / "quit_off";
+  std::filesystem::create_directories(off);
+  h::Start(Parsed({{"DOA4_RP", "on"}, {"DOA4_RP_INDEX", "1"}, {"DOA4_RP_NAME", "A"}, {"DOA4_RP_DIR", dir}}), off.string(),
+           log, [] { return 78u; });
+  h::OnFrame(base);
+  h::FlushBetween();
+  CHECK(std::filesystem::is_empty(off));
+  h::StopForTest();
+}
+
+// Task 11 fix round, A4 (R147 (2), review-diag M3): with the record off the frame step makes no call of the frames
+// callback (nor does a fight-site seeding); with it on, one call per frame step
+void TestBetweenClock() {
+  uint8_t* base = GuestSpace();
+  CHECK(base != nullptr);
+  if (!base) return;
+  PutBe32(base, kNm, 6);
+  PutBe32(base, kNm + 64, 9);
+  base[kFs] = 2;
+  const std::string dir = (g_tmp / "rpdir").string();
+  Lines logs;
+  auto log = [&logs](std::string_view t) { logs.emplace_back(t); };
+  int calls = 0;
+  const std::filesystem::path off = g_tmp / "clock_off";
+  std::filesystem::create_directories(off);
+  h::Start(Parsed({{"DOA4_RP", "on"}, {"DOA4_RP_INDEX", "1"}, {"DOA4_RP_NAME", "A"}, {"DOA4_RP_DIR", dir}}), off.string(),
+           log, [&calls] { return ++calls, 5u; });
+  h::OnFrame(base);
+  h::OnFrame(base);
+  h::OnReseed(kGen, 1, kFight, base);  // armed: an h line in the hash file
+  h::OnFrame(base);
+  const bool hashed = std::filesystem::exists(off / "rp_fight_hash.txt");
+  if (calls != 0) std::printf("FAIL clock: the record off, the frames callback was called %d times\n", calls);
+  CHECK(calls == 0 && hashed);
+  h::StopForTest();
+  calls = 0;
+  const std::filesystem::path on = g_tmp / "clock_on";
+  std::filesystem::create_directories(on);
+  h::Start(Parsed({{"DOA4_RP", "on"}, {"DOA4_RP_INDEX", "1"}, {"DOA4_RP_NAME", "A"}, {"DOA4_RP_DIR", dir},
+                   {"DOA4_RP_DIAG", "1"}}),
+           on.string(), log, [&calls] { return ++calls, 5u; });
+  h::OnFrame(base);
+  h::OnFrame(base);
+  h::OnReseed(kGen, 1, kFight, base);  // the fight site prints no session frame: no call
+  if (calls != 2) std::printf("FAIL clock: the record on, %d calls over two frame steps and a fight seeding\n", calls);
+  CHECK(calls == 2);
+  h::StopForTest();
+}
+
 int main(int argc, char** argv) {
   g_tmp = std::filesystem::temp_directory_path() / ("doa4_rp_hash_test_" + std::to_string(_getpid()));
   std::filesystem::remove_all(g_tmp);
@@ -1289,6 +1464,9 @@ int main(int argc, char** argv) {
   TestBetweenFlush();
   TestBetweenSession();
   TestBetweenGameSide();
+  TestBetweenNetmatchOnce();
+  TestBetweenQuit();
+  TestBetweenClock();
   std::error_code ec;
   std::filesystem::remove_all(g_tmp, ec);
   if (g_failures == 0) {

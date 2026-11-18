@@ -207,18 +207,28 @@ void Writer::OnSessionFrame(uint32_t session_frame, Memory& memory) {
   for (const std::string& l : logs) sink_->GameLog(l);
 }
 
+void Writer::FlushBetween() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!Between() || between_unflushed_ == 0) return;  // the record off, or nothing held since the last flush
+  sink_->BetweenFlush();
+  between_unflushed_ = 0;
+}
+
 void Writer::OnFrame(Memory& memory, uint32_t session_frame) {
   std::vector<std::string> logs;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const uint8_t state = U8(memory, kFightStateByte);
+    // The netmatch word, read once: this one value serves the fr line's nm0= and last= and rule 6 below (a second read
+    // could see another value and give a last=1 line without the match-end line, or the reverse).
+    const uint32_t netmatch = U32(memory, kNetmatch);
     if (Between()) {
       // The between record's fr line, before this step changes the match's counts: every frame with the netmatch word
-      // non-zero except a round being fought (state 2 and this match has an h line), and once more, marked last=1, on the
-      // first frame that sees the word at 0 after non-zero (the frame rule 6 decides the match-end line on).
-      const uint32_t netmatch = U32(memory, kNetmatch);
+      // non-zero, except a frame of a round being fought that the hash covers: fight state byte 2, this match already has
+      // an h line, and the fight was stepped exactly once since the previous frame step (steps=1); and once more, marked
+      // last=1, on the first frame that sees the word at 0 after non-zero (the frame rule 6 decides the match-end line on).
       const bool last = netmatch == 0 && seen_netmatch_;
-      const bool fought = state == 2 && h_in_match_ > 0;
+      const bool fought = state == 2 && h_in_match_ > 0 && fight_steps_ == 1;
       if (last || (netmatch != 0 && !fought)) {
         uint8_t side0[kSideLength], side1[kSideLength];
         memory.Read(kSide0, side0, kSideLength);
@@ -244,8 +254,7 @@ void Writer::OnFrame(Memory& memory, uint32_t session_frame) {
             " timer=" + Dec(U16(memory, kRoundTimer)) + " rounds=" + Dec(U8(memory, kRoundCountByte)) + "\n");
       }
     }
-    // Rule 6: the match's end, the first frame that sees netmatch +0 at 0 after non-zero.
-    const uint32_t netmatch = U32(memory, kNetmatch);
+    // Rule 6: the match's end, the first frame that sees netmatch +0 at 0 after non-zero (the word as read above).
     if (netmatch != 0) {
       seen_netmatch_ = true;
     } else if (seen_netmatch_) {
@@ -413,7 +422,13 @@ void OnFrame(uint8_t* base) {
   Writer* w = g_writer.load(std::memory_order_acquire);
   if (!w) return;
   BaseMemory memory(base);
-  w->OnFrame(memory, SessionFrame());
+  w->OnFrame(memory, w->Between() ? SessionFrame() : 0);  // the session frame is printed on fr lines only
+}
+
+void FlushBetween() {
+  Writer* w = g_writer.load(std::memory_order_acquire);
+  if (!w) return;
+  w->FlushBetween();
 }
 
 void OnSessionFrame(uint32_t session_frame, uint8_t* base) {

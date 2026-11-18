@@ -317,8 +317,10 @@ The between record (from rp11a; rulings R138 (3), R142 (4), R143): out/rp_betwee
 beside the hash file, written only when BOTH hold: the hash file's retail condition (--rp on, DOA4_RP_HASH_SESSION unset)
 and --diag (DOA4_RP_DIAG=1). Without --diag there is no such file, no such line and no extra read of guest memory, and
 rp_fight_hash.txt is the same in every mode with or without it. Created at its first line (a file already there is
-replaced); ASCII, LF ends, hex lowercase; whole lines are held and written in one write of the file: at least every 60
-lines, at once after every seed line and every last=1 line, and when the game ends its writer. Three kinds of line:
+replaced); ASCII, LF ends, hex lowercase; whole lines are held and written in one write of the file: every 60 lines, at
+once after every seed line and every last=1 line, at the session's quit (np_session.cpp's Quit, beside live_calls.log's
+flush) and at the writer's end. A copy that is killed (the driver's ending, the shutdown watchdog's TerminateProcess,
+doa4_app_hooks.cpp) or that crashes loses the lines held since the last of these: at most 59, the newest. Three kinds of line:
   rp_between version=1 regions=side0,side1 side0=83033b40 side1=83033bdc bytes=120
                                                                  the first line, once: the format's version and the two
                                                                  regions (address and length) the fr lines print
@@ -332,6 +334,9 @@ lines, at once after every seed line and every last=1 line, and when the game en
                                                                  from the frame step (rp::OnFrame, which runs before the
                                                                  game's frame function, so a line shows what the frame before
                                                                  it left)
+An fr line at f=N is written before frame N's game function, so its steps= and its side records show what frame N-1 did
+and left; a seed line at f=N happened during frame N (a seeding counted in steps= of the line at f=N would itself carry
+f=N-1).
 Keys: <match> = the match number as the hash file counts it (it goes up when a match-end line is written); f = the session
 frame, the count live_calls.log prints as f=; ra = the return address; nm0 = the netmatch word (0x830C1CB0 +0); nmf = the
 netmatch frame (+64); seed = the seed the game passes (r4); tid = the calling thread's number, printed as the "diag thread"
@@ -339,11 +344,13 @@ lines print theirs; fs = the fight state byte 0x830ACF85; steps = the number of 
 0x82403F4C, whether or not they wrote an h line) since the previous frame step; h = the netmatch frame of this match's last
 h line, or - when this match has none; last = 1 on the line described in (c) below, else 0; side0 / side1 = the 0x78 bytes
 of each side record (0x83033B40, 0x83033BDC), as the raw lines print them.
-Which frames get an fr line: one line on every frame on which the netmatch word is non-zero, except the frames of a round
-being fought, which are the frames where the fight state byte (0x830ACF85) is 2 and this match already has an h line. That
-gives: (a) every frame from the netmatch word going non-zero (the select screens run on the same exchange) to the match's
-first h line, including the fight's frames 0 to 9, which are never hashed; (b) every frame between rounds and after the
-last round (the fight state byte not 2); (c) one last line, last=1, on the first frame that sees the netmatch word at 0
+Which frames get an fr line: one line on every frame on which the netmatch word is non-zero, except a frame of a round
+being fought that the hash covers: fight state byte 2, this match already has an h line, and the fight was stepped
+exactly once since the previous frame step (steps=1). That gives: (a) every frame from the netmatch word going non-zero
+(the select screens run on the same exchange) to the match's first h line, including the fight's frames 0 to 9, which are
+never hashed; (b) every frame between rounds and after the last round (the fight state byte not 2); (b2) every frame at
+fight state 2 on which the fight was stepped 0 times or more than once (one not stepped has no h line; one stepped twice
+shows its second step only as dropped=); (c) one last line, last=1, on the first frame that sees the netmatch word at 0
 after non-zero (the frame the hash file's match-end line is decided on); it comes also after a select pass that wrote no h
 line (no match-end line then, and the match number does not change).
 Size: about 560 bytes an fr line; a room's second match sits about 3,000 to 4,000 frames in (a) and (b), about 2 MB a
