@@ -542,23 +542,41 @@ std::optional<std::vector<uint8_t>> Store::GetQos(uint64_t id) {
   }
 }
 
-Status Store::WriteStats(uint64_t id, uint32_t view, const Record& record, bool* replaced_malformed) {
+Status Store::WriteStats(uint64_t id, uint32_t view, const Record& record, bool* replaced_malformed,
+                         const Combine& combine) {
   if (replaced_malformed) *replaced_malformed = false;
   try {
     if (std::string why = CheckRecord(record); !why.empty()) return {false, why};
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<std::mutex> g(mu_);  // held from the read of the old file to the rename: one step (rp_meet.h)
     const std::string folder = IdText(id), name = ViewText(view) + ".txt";
     const fs::path dir = root_ / "stats" / folder;
     const std::string label = "stats/" + folder + "/" + name;
     Record merged;
-    bool malformed = false;
+    bool malformed = false, had_file = false;
     if (ListsExactly(root_ / "stats", folder, true) && ListsExactly(dir, name, false)) {
       Read old = ReadFile(dir, name, Kind::kStats, label);
       if (old.state == State::kUnreadable) return {false, label + ": cannot read it to merge into it"};
-      if (old.state == State::kOk) merged = std::move(old.caller);
+      if (old.state == State::kOk) merged = std::move(old.caller), had_file = true;
       malformed = old.state == State::kMalformed;  // replaced whole by the record (Task 11 fix round: said so)
     }
-    for (const auto& [k, v] : record) merged[k] = v;
+    // Task 11 cols round: the values to write, each through the combine when there is one (under the lock)
+    Record values;
+    for (const auto& [k, v] : record) {
+      if (!combine) {
+        values[k] = v;
+        continue;
+      }
+      const auto it = merged.find(k);
+      const OldValue why = malformed   ? OldValue::kMalformedFile
+                           : !had_file ? OldValue::kNoFile
+                           : it == merged.end() ? OldValue::kNoKey
+                                                : OldValue::kHeld;
+      values[k] = combine(k, v, why, why == OldValue::kHeld ? it->second : std::string());
+    }
+    if (combine) {
+      if (std::string why = CheckRecord(values); !why.empty()) return {false, label + ": combined: " + why};
+    }
+    for (const auto& [k, v] : values) merged[k] = v;
     if (merged.size() > kMaxKeys) {
       return {false, label + ": the merged view would hold more than 64 keys (" + std::to_string(merged.size()) + ")"};
     }

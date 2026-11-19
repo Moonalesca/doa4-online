@@ -49,7 +49,8 @@
 // must not call back into the same Store.
 //
 // NOT PROMISED: two processes writing the same final file at the same moment. The later rename wins whole; a merge into
-// a stats view, and PutSession/PutQos keeping the other's part of a session file, can lose the other writer's update.
+// a stats view (and a combined write's sum, Task 11 cols round), and PutSession/PutQos keeping the other's part of a
+// session file, can overwrite the other writer's update.
 // Each copy writes its own player record and its own sessions. A temporary file left by a process that died between
 // the two steps stays in the folder (readers never take it).
 //
@@ -104,6 +105,16 @@ struct Removed {
 // read (or the read failed with an exception; the store's sink has the line).
 enum class StatsMiss { kNone, kEmpty, kNoFile, kMalformed, kUnreadable };
 
+// Store::WriteStats' combine (Task 11 cols round): what a written value becomes, given the value the view's file holds
+// for its key. `why` says whether there is an old value (kHeld, then `old` is it) or why not (kNoFile: the view has no
+// file; kNoKey: the file does not hold the key; kMalformedFile: the file does not parse and is replaced whole; `old` is
+// then empty). It is called with the Store's mutex held, once per key of the record, in key order, after the old file
+// is read and before the new one is written: the read, the combine and the write are one step for the threads of this
+// process. It must not call back into the same Store.
+enum class OldValue { kHeld, kNoFile, kNoKey, kMalformedFile };
+using Combine =
+    std::function<std::string(const std::string& key, const std::string& written, OldValue why, const std::string& old)>;
+
 // One record of a listing.
 struct Entry {
   uint64_t id = 0;
@@ -150,7 +161,10 @@ class Store {
   // not carry keeps its value (R80); a merge that would hold more than kMaxKeys keys fails. A view file that does not
   // parse (one malformed line voids it, rp_meet.cpp ReadFile) is replaced whole by the record: then, when
   // `replaced_malformed` is not null, it is set true (false on every other path), so the write's log line can say so.
-  Status WriteStats(uint64_t id, uint32_t view, const Record& record, bool* replaced_malformed = nullptr);
+  // With `combine` (Task 11 cols round) each key takes combine(key, value, ...) in place of the record's value; a
+  // combined record that breaks the record rules fails with nothing written.
+  Status WriteStats(uint64_t id, uint32_t view, const Record& record, bool* replaced_malformed = nullptr,
+                    const Combine& combine = {});
   // none: stats_empty, no view, malformed, unreadable; when `miss` is not null it is set to which (kNone with a record).
   std::optional<Record> ReadStats(uint64_t id, uint32_t view, StatsMiss* miss = nullptr);
 

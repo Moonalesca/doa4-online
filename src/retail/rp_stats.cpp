@@ -96,7 +96,7 @@ std::optional<Shape> ShapeFor(bool skip_stats_read, bool skip_stats_rows) {
 }
 
 RowsSource EmptyRows() {
-  return [](uint32_t, uint64_t) -> std::optional<StoredRow> { return std::nullopt; };
+  return [](uint32_t, uint64_t, const std::vector<uint16_t>&) -> std::optional<StoredRow> { return std::nullopt; };
 }
 
 Reply BuildReply(const Request& r, const std::vector<uint64_t>& ids, const std::vector<View>& views, Shape shape,
@@ -112,6 +112,7 @@ Reply BuildReply(const Request& r, const std::vector<uint64_t>& ids, const std::
   if (!view_at) return fail;  // the views do not fit
   Put32(b, header, uint32_t(views.size()));
   Put32(b, header + 4, r.results_ptr + uint32_t(*view_at));
+  uint32_t rows_cut = 0, columns_cut = 0;
   for (size_t v = 0; v < views.size(); ++v) {
     struct Row {
       uint64_t id;
@@ -119,7 +120,7 @@ Reply BuildReply(const Request& r, const std::vector<uint64_t>& ids, const std::
     };
     std::vector<Row> list;
     for (const uint64_t id : ids) {
-      if (const std::optional<StoredRow> s = rows ? rows(views[v].id, id) : std::nullopt) {
+      if (const std::optional<StoredRow> s = rows ? rows(views[v].id, id, views[v].columns) : std::nullopt) {
         list.push_back({id, *s});
       } else if (shape == Shape::kRowPerId) {
         list.push_back({id, StoredRow{}});
@@ -129,19 +130,39 @@ Reply BuildReply(const Request& r, const std::vector<uint64_t>& ids, const std::
     Put32(b, at, views[v].id);
     Put32(b, at + 4, 0);  // total_view_rows: an empty leaderboard
     const size_t count = std::min(list.size(), a.Available(kRowSize));  // the reference truncates rows
+    rows_cut += uint32_t(list.size() - count);
     Put32(b, at + 8, uint32_t(count));
     if (count == 0) continue;
     const size_t rows_at = *a.Allocate(kRowSize * count);  // fits: count <= Available
     Put32(b, at + 12, r.results_ptr + uint32_t(rows_at));
+    // Task 11 cols round: one column array per row that has columns, after all of the view's rows, in row order; a
+    // row whose array does not fit keeps none, and the allocator does not move (fork: leaderboard_object_json.cc:398-411)
+    std::vector<std::optional<size_t>> columns_at(count);
+    for (size_t i = 0; i < count; ++i) {
+      if (list[i].values.columns.empty()) continue;
+      columns_at[i] = a.Allocate(kColumnSize * list[i].values.columns.size());
+      if (!columns_at[i]) ++columns_cut;
+    }
     for (size_t i = 0; i < count; ++i) {
       const size_t row = rows_at + kRowSize * i;
       Put64(b, row, list[i].id);
       Put32(b, row + 8, list[i].values.rank);
       Put64(b, row + 16, uint64_t(list[i].values.rating));
-      // gamertag (+24), num_columns (+40) and columns_ptr (+44) stay 0
+      // the gamertag (+24) stays 0; num_columns (+40) and columns_ptr (+44) stay 0 for a row without columns (:439-441)
+      if (!columns_at[i]) continue;
+      const std::vector<Column>& cols = list[i].values.columns;
+      Put32(b, row + 40, uint32_t(cols.size()));
+      Put32(b, row + 44, r.results_ptr + uint32_t(*columns_at[i]));
+      for (size_t c = 0; c < cols.size(); ++c) {
+        const size_t col = *columns_at[i] + kColumnSize * c;
+        b[col] = uint8_t(cols[c].id >> 8);  // column_id, 16-bit (+0)
+        b[col + 1] = uint8_t(cols[c].id);
+        b[col + 8] = cols[c].type;          // X_USER_DATA's type (+8)
+        Put64(b, col + 16, cols[c].value);  // and its value union (+16)
+      }
     }
   }
-  return Reply{kSuccess, std::move(b)};
+  return Reply{kSuccess, std::move(b), rows_cut, columns_cut};
 }
 
 std::string Describe(const Request& r, const std::vector<uint64_t>& ids, const std::vector<View>& views) {
@@ -226,14 +247,42 @@ const std::string* Find(const meet::Record& record, const std::string& key) {
 
 }  // namespace
 
-std::optional<StoredRow> RowFromRecord(uint32_t view, const meet::Record& record) {
+bool InTitleTable(uint32_t view) {
+  return std::any_of(kTitleColumns.begin(), kTitleColumns.end(), [&](const TitleColumn& c) { return c.view == view; });
+}
+
+const TitleColumn* FindTitleColumn(uint32_t view, uint16_t column) {
+  for (const TitleColumn& c : kTitleColumns) {
+    if (c.view == view && c.column == column) return &c;
+  }
+  return nullptr;
+}
+
+const TitleColumn* FindTitleProperty(uint32_t view, uint32_t property) {
+  for (const TitleColumn& c : kTitleColumns) {
+    if (c.view == view && c.property == property) return &c;
+  }
+  return nullptr;
+}
+
+namespace {
+// The record's value of a property as a signed integer (StoredValue), or no value when it does not hold it as 8 or 16
+// hex digits.
+std::optional<int64_t> HeldValue(const meet::Record& record, uint32_t property) {
+  const std::string* text = Find(record, PropertyKey(property));
+  return text ? StoredValue(*text) : std::nullopt;
+}
+}  // namespace
+
+std::optional<StoredRow> RowFromRecord(uint32_t view, const meet::Record& record,
+                                       const std::vector<uint16_t>& columns) {
   std::optional<StoredRow> row;
-  for (const RatingProperty& r : kRatingProperty) {
-    if (r.view != view) continue;
-    if (const std::string* text = Find(record, PropertyKey(r.property))) {
-      if (const std::optional<int64_t> v = StoredValue(*text)) row = StoredRow{1, *v};
-    }
-    break;
+  if (std::any_of(kTitleColumns.begin(), kTitleColumns.end(), [&](const TitleColumn& c) {
+        return c.view == view && HeldValue(record, c.property).has_value();
+      })) {
+    const TitleColumn* rating = FindTitleColumn(view, kRatingColumn);
+    const std::optional<int64_t> v = rating ? HeldValue(record, rating->property) : std::nullopt;
+    row = StoredRow{1, v.value_or(0)};
   }
   const std::string* rank_text = Find(record, "rank");
   const std::string* rating_text = Find(record, "rating");
@@ -243,11 +292,30 @@ std::optional<StoredRow> RowFromRecord(uint32_t view, const meet::Record& record
   if (!row) row = StoredRow{1, 0};
   if (rank) row->rank = uint32_t(*rank);
   if (rating) row->rating = *rating;
+  // Task 11 cols round: the asked columns, in the order asked
+  for (const uint16_t id : columns) {
+    const bool system = id == kRankColumn || id == kRatingColumn || id == kGamertagColumn;
+    const TitleColumn* c = system ? nullptr : FindTitleColumn(view, id);
+    const uint32_t type = c ? c->property >> 28 : 0;
+    if (!c || type == 4 || type == 6) {  // not the view's, a system id, or a string or binary (never a column)
+      row->left_out.push_back(id);
+      continue;
+    }
+    const std::optional<int64_t> v = HeldValue(record, c->property);
+    if (!v) {  // absent, or present with a value that is not 8 or 16 hex digits (marked for the log)
+      row->columns.push_back(Column{id, kTypeUnset, 0, Find(record, PropertyKey(c->property)) != nullptr});
+    } else if (ValueSize(c->property) == 4) {
+      row->columns.push_back(Column{id, uint8_t(type), uint64_t(uint32_t(*v)) << 32});
+    } else {
+      row->columns.push_back(Column{id, uint8_t(type), uint64_t(*v)});
+    }
+  }
   return row;
 }
 
 RowsSource StoreRows(ReadRecord read, std::vector<StoredHit>* hits, std::vector<StoredMiss>* misses) {
-  return [read = std::move(read), hits, misses](uint32_t view, uint64_t id) -> std::optional<StoredRow> {
+  return [read = std::move(read), hits, misses](uint32_t view, uint64_t id,
+                                                const std::vector<uint16_t>& columns) -> std::optional<StoredRow> {
     if (!read) return std::nullopt;
     meet::StatsMiss miss = meet::StatsMiss::kNone;
     const std::optional<meet::Record> record = read(id, view, &miss);
@@ -257,11 +325,38 @@ RowsSource StoreRows(ReadRecord read, std::vector<StoredHit>* hits, std::vector<
       }
       return std::nullopt;
     }
-    const std::optional<StoredRow> row = RowFromRecord(view, *record);
+    const std::optional<StoredRow> row = RowFromRecord(view, *record, columns);
     if (row && hits) hits->push_back({view, id, *row});
     return row;
   };
 }
+
+namespace {
+// One column for the read line: "<id>:<type>=<value>" or "<id>:unset".
+std::string ColumnText(const Column& c) {
+  char t[64];
+  const uint32_t high = uint32_t(c.value >> 32);
+  switch (c.type) {
+    case kTypeUnset:
+      std::snprintf(t, sizeof t, c.bad ? "%u:bad" : "%u:unset", unsigned(c.id));
+      break;
+    case 0:
+      std::snprintf(t, sizeof t, "%u:0=%u", unsigned(c.id), high);
+      break;
+    case 1:
+      std::snprintf(t, sizeof t, "%u:1=%d", unsigned(c.id), int(int32_t(high)));
+      break;
+    case 2:
+      std::snprintf(t, sizeof t, "%u:2=%lld", unsigned(c.id), static_cast<long long>(int64_t(c.value)));
+      break;
+    default:
+      std::snprintf(t, sizeof t, "%u:%u=0x%016llx", unsigned(c.id), unsigned(c.type),
+                    static_cast<unsigned long long>(c.value));
+      break;
+  }
+  return t;
+}
+}  // namespace
 
 std::string DescribeStored(const std::vector<StoredHit>& hits, std::string_view none_why,
                            const std::vector<StoredMiss>& misses) {
@@ -272,10 +367,18 @@ std::string DescribeStored(const std::vector<StoredHit>& hits, std::string_view 
   } else {
     s = " from_store=[";
     for (size_t i = 0; i < hits.size(); ++i) {
-      std::snprintf(t, sizeof t, "%s0x%08X:%016llX rank=%u rating=%lld", i ? ", " : "", hits[i].view,
+      std::snprintf(t, sizeof t, "%s0x%08X:%016llX rank=%u rating=%lld columns=[", i ? ", " : "", hits[i].view,
                     static_cast<unsigned long long>(hits[i].id), unsigned(hits[i].row.rank),
                     static_cast<long long>(hits[i].row.rating));
       s += t;
+      const StoredRow& row = hits[i].row;
+      for (size_t c = 0; c < row.columns.size(); ++c) s += (c ? ", " : "") + ColumnText(row.columns[c]);
+      s += "]";
+      if (!row.left_out.empty()) {
+        s += " left_out=[";
+        for (size_t c = 0; c < row.left_out.size(); ++c) s += (c ? ", " : "") + std::to_string(row.left_out[c]);
+        s += "]";
+      }
     }
     s += "]";
   }
@@ -288,6 +391,11 @@ std::string DescribeStored(const std::vector<StoredHit>& hits, std::string_view 
     s += t;
   }
   return s + "]";
+}
+
+std::string DescribeCut(const Reply& reply) {
+  if (reply.rows_cut == 0 && reply.columns_cut == 0) return {};
+  return " cut=[rows " + std::to_string(reply.rows_cut) + ", column arrays " + std::to_string(reply.columns_cut) + "]";
 }
 
 // ---- Task 11: the stats write and flush ----
@@ -376,6 +484,85 @@ std::string NotStoredWhy(uint64_t xuid, const meet::Record& record) {
 }
 
 namespace {
+// Exactly `digits` hex digits (either case) as an unsigned value, or no value.
+std::optional<uint64_t> HexDigits(std::string_view text, size_t digits) {
+  if (text.size() != digits) return std::nullopt;
+  uint64_t v = 0;
+  for (const char c : text) {
+    uint64_t d;
+    if (c >= '0' && c <= '9') {
+      d = uint64_t(c - '0');
+    } else if (c >= 'a' && c <= 'f') {
+      d = uint64_t(c - 'a' + 10);
+    } else if (c >= 'A' && c <= 'F') {
+      d = uint64_t(c - 'A' + 10);
+    } else {
+      return std::nullopt;
+    }
+    v = (v << 4) | d;
+  }
+  return v;
+}
+
+// " (<signed decimal>)" for a type 1 property's value of 8 hex digits or a type 2 property's of 16, else "".
+std::string TypedDecimal(uint32_t id, const std::string& hex) {
+  const uint32_t type = id >> 28;
+  if (type == 1) {
+    if (const std::optional<uint64_t> v = HexDigits(hex, 8)) return " (" + std::to_string(int32_t(uint32_t(*v))) + ")";
+  } else if (type == 2) {
+    if (const std::optional<uint64_t> v = HexDigits(hex, 16)) return " (" + std::to_string(int64_t(*v)) + ")";
+  }
+  return {};
+}
+}  // namespace
+
+std::optional<std::string> AddHex(std::string_view old, std::string_view written) {
+  if (written.size() != 8 && written.size() != 16) return std::nullopt;
+  const std::optional<uint64_t> a = HexDigits(old, written.size());
+  const std::optional<uint64_t> b = HexDigits(written, written.size());
+  if (!a || !b) return std::nullopt;
+  char t[24];
+  if (written.size() == 8) {
+    std::snprintf(t, sizeof t, "%08x", unsigned(uint32_t(uint32_t(*a) + uint32_t(*b))));  // wraps at 32 bits
+  } else {
+    std::snprintf(t, sizeof t, "%016llx", static_cast<unsigned long long>(*a + *b));  // wraps at 64 bits
+  }
+  return std::string(t);
+}
+
+meet::Combine SumCombine(uint32_t view, std::vector<SumNote>* notes) {
+  return [view, notes](const std::string& key, const std::string& written, meet::OldValue why,
+                       const std::string& old) -> std::string {
+    if (key.size() != 9 || key[0] != 'p') return written;
+    const std::optional<uint64_t> property = HexDigits(std::string_view(key).substr(1), 8);
+    if (!property) return written;
+    const TitleColumn* c = FindTitleProperty(view, uint32_t(*property));
+    if (!c || !c->sum) return written;
+    SumNote note{uint32_t(*property), written, written, SumCase::kAdded};
+    switch (why) {
+      case meet::OldValue::kNoFile:
+        note.why = SumCase::kNoFile;
+        break;
+      case meet::OldValue::kNoKey:
+        note.why = SumCase::kNoKey;
+        break;
+      case meet::OldValue::kMalformedFile:
+        note.why = SumCase::kReplacedMalformed;
+        break;
+      case meet::OldValue::kHeld:
+        if (const std::optional<std::string> total = AddHex(old, written)) {
+          note.stored = *total;
+        } else {
+          note.why = SumCase::kBadOld;
+        }
+        break;
+    }
+    if (notes) notes->push_back(note);
+    return note.stored;
+  };
+}
+
+namespace {
 
 std::string Code(uint32_t code, std::string_view why) {
   char t[32];
@@ -410,7 +597,7 @@ std::string WriteLine(const std::optional<std::array<uint8_t, kWriteRequestSize>
 }
 
 std::string WriteViewLine(uint64_t xuid, const WriteView& view, const std::vector<Property>& properties,
-                          const StoreResult& store) {
+                          const StoreResult& store, const std::vector<SumNote>& sums) {
   char t[160];
   std::snprintf(t, sizeof t, "stand-in stats_write view: xuid=%016llX view=0x%08X properties=%u taken=%u at=@%08X [",
                 static_cast<unsigned long long>(xuid), view.id, view.properties_count,
@@ -424,12 +611,32 @@ std::string WriteViewLine(uint64_t xuid, const WriteView& view, const std::vecto
       s += "not-stored";
       continue;
     }
-    s += LowerHex(p.value);
-    const uint32_t type = p.id >> 28;
-    if (type == 1 && p.value.size() == 4) {
-      s += " (" + std::to_string(int32_t(Get32(p.value, 0))) + ")";
-    } else if (type == 2 && p.value.size() == 8) {
-      s += " (" + std::to_string(int64_t((uint64_t(Get32(p.value, 0)) << 32) | Get32(p.value, 4))) + ")";
+    s += LowerHex(p.value) + TypedDecimal(p.id, LowerHex(p.value));
+    // Task 11 cols round: a summed property's stored total, only when the store stored the record
+    if (store.kind != StoreResult::Kind::kStored) continue;
+    // a property id written twice in one view: the store keeps (and sums) only the last copy, so only it shows a total
+    if (std::any_of(properties.begin() + ptrdiff_t(i) + 1, properties.end(),
+                    [&](const Property& later) { return later.id == p.id; })) {
+      continue;
+    }
+    const auto note = std::find_if(sums.begin(), sums.end(), [&](const SumNote& n) { return n.property == p.id; });
+    if (note == sums.end()) continue;
+    s += " total=" + note->stored + TypedDecimal(p.id, note->stored);
+    switch (note->why) {
+      case SumCase::kAdded:
+        break;
+      case SumCase::kNoFile:
+        s += " restarted (no file)";
+        break;
+      case SumCase::kNoKey:
+        s += " restarted (no key)";
+        break;
+      case SumCase::kReplacedMalformed:
+        s += " restarted (replaced a malformed file)";
+        break;
+      case SumCase::kBadOld:
+        s += " restarted (old value not " + std::to_string(note->written.size()) + " hex digits)";
+        break;
     }
   }
   s += "] store=";

@@ -18,7 +18,9 @@
 // (review I1 and m5: an open refused by an exclusive hold, released after the second refused open, then held for the
 // whole call; permanent errors that must return after one try) and P17 (review I1: the reviewer's meeting, one Store
 // rewriting a session in a loop while a second one searches and reads; misses after the first sighting must be 0), and
-// review m1's bound in P14 (a refused call takes at least the budget and at most twice it).
+// review m1's bound in P14 (a refused call takes at least the budget and at most twice it). Task 11 cols round adds P20:
+// WriteStats with a combine (two Stores adding in turn, the old value and its case handed to the combine, the hand keys
+// kept, a combined value that breaks the rules refused, and the read-combine-write as one step under the lock).
 
 #include "../../src/retail/rp_meet.h"
 
@@ -389,6 +391,105 @@ static void P18() {  // Task 11: two writers of one view in turn (two Stores, as
         R({{"p00000001", "00000001"}, {"p00000002", "000000aa"}, {"p00000003", "00000003"}}));
   CHECK(Slurp(d / "stats" / "00090000000000AB" / "0000000E.txt") ==
         "p00000001=00000001\np00000002=000000aa\np00000003=00000003\n");
+}
+
+// Task 11 cols round: WriteStats with a combine. The test's own combine adds decimal values (the store knows nothing
+// of hex or of which keys are summed; rp_stats SumCombine is the game's combine and has its own host test) and records
+// every call, so the old value and its case as the store hands them over are checked here.
+struct Call {
+  std::string key, written, old;
+  OldValue why;
+  bool operator==(const Call&) const = default;
+};
+static Combine AddDecimal(std::vector<Call>* calls) {
+  return [calls](const std::string& key, const std::string& written, OldValue why, const std::string& old) {
+    if (calls) calls->push_back({key, written, old, why});
+    if (key == "last") return written;  // a key this combine does not sum
+    return why == OldValue::kHeld ? std::to_string(std::stoll(old) + std::stoll(written)) : written;
+  };
+}
+
+static void P20() {
+  const fs::path d = Fresh("p20");
+  const fs::path vp = d / "stats" / "00090000000000AB" / "0000000C.txt";
+  {  // two Stores over one folder (two copies of the game) each add 1 to the same key in turn; a third reads 2
+    Store first(d, false), second(d, false), third(d, false);
+    std::vector<Call> calls;
+    CHECK(first.WriteStats(kA, 0x0C, {{"sum", "1"}}, nullptr, AddDecimal(&calls)).ok);
+    CHECK(Slurp(vp) == "sum=1\n");
+    CHECK(second.WriteStats(kA, 0x0C, {{"sum", "1"}}, nullptr, AddDecimal(&calls)).ok);
+    CHECK(third.ReadStats(kA, 0x0C) == R({{"sum", "2"}}));  // NOT 1 (the last write)
+    // the store handed the combine: no file at the first write, the first's value at the second
+    const std::vector<Call> want = {{"sum", "1", "", OldValue::kNoFile}, {"sum", "1", "1", OldValue::kHeld}};
+    CHECK(calls == want);
+  }
+  {  // a key the file does not hold; a key the combine does not sum; the hand keys and other keys kept
+    Store s(d, false);
+    Spit(vp, "rank=5\nrating=-7\nsum=2\n");
+    std::vector<Call> calls;
+    CHECK(s.WriteStats(kA, 0x0C, {{"last", "4"}, {"mid", "3"}, {"sum", "10"}}, nullptr, AddDecimal(&calls)).ok);
+    const std::vector<Call> want = {{"last", "4", "", OldValue::kNoKey},
+                                    {"mid", "3", "", OldValue::kNoKey},
+                                    {"sum", "10", "2", OldValue::kHeld}};
+    CHECK(calls == want);  // in key order, once per key of the record
+    CHECK(Slurp(vp) == "last=4\nmid=3\nrank=5\nrating=-7\nsum=12\n");
+    calls.clear();
+    CHECK(s.WriteStats(kA, 0x0C, {{"last", "1"}}, nullptr, AddDecimal(&calls)).ok);
+    CHECK(calls.size() == 1 && calls[0].why == OldValue::kHeld && calls[0].old == "4");
+    CHECK(Slurp(vp) == "last=1\nmid=3\nrank=5\nrating=-7\nsum=12\n");  // the combine's own choice: kept as written
+  }
+  {  // a malformed file: the combine is told so, and the file is replaced whole as before
+    Store s(d, false);
+    Spit(vp, "sum=2\nBad=1\n");
+    std::vector<Call> calls;
+    bool replaced = false;
+    CHECK(s.WriteStats(kA, 0x0C, {{"sum", "1"}}, &replaced, AddDecimal(&calls)).ok);
+    CHECK(replaced);
+    CHECK(calls.size() == 1 && calls[0].why == OldValue::kMalformedFile && calls[0].old.empty());
+    CHECK(Slurp(vp) == "sum=1\n");
+  }
+  {  // a combined value that breaks the record rules: refused, nothing written
+    Store s(d, false);
+    const std::string before = Slurp(vp);
+    const Combine bad = [](const std::string&, const std::string&, OldValue, const std::string&) {
+      return std::string("a\nb");
+    };
+    const Status st = s.WriteStats(kA, 0x0C, {{"sum", "1"}}, nullptr, bad);
+    CHECK(!st.ok && !st.reason.empty());
+    CHECK(Slurp(vp) == before);
+    // no combine: the record's values are stored as written (the rp11a merge)
+    CHECK(s.WriteStats(kA, 0x0C, {{"sum", "9"}}, nullptr, {}).ok);
+    CHECK(Slurp(vp) == "sum=9\n");
+  }
+  {  // the read, the combine and the write are ONE step: a second writer started from inside the first's combine (on
+     // another thread, same Store) cannot finish before the first has written. If the read and the write were two steps
+     // (the lock let go around the combine), the second would read 9, write 10 and finish inside the wait; the first
+     // would then write its stale 9 + 1 = 10 over it: `second_done_inside` true and the file 10, not 11.
+    Store s(d, false);
+    std::atomic<bool> second_done{false};
+    bool second_done_inside = true;
+    std::thread second;
+    bool started = false;
+    const Combine first = [&](const std::string& key, const std::string& written, OldValue why,
+                              const std::string& old) {
+      if (!started) {
+        started = true;
+        second = std::thread([&] {
+          s.WriteStats(kA, 0x0C, {{"sum", "1"}}, nullptr, AddDecimal(nullptr));
+          second_done = true;
+        });
+        const auto t0 = std::chrono::steady_clock::now();
+        while (!second_done && MsSince(t0) < 300) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        second_done_inside = second_done.load();
+      }
+      return AddDecimal(nullptr)(key, written, why, old);
+    };
+    CHECK(s.WriteStats(kA, 0x0C, {{"sum", "1"}}, nullptr, first).ok);
+    if (second.joinable()) second.join();
+    CHECK(started && second_done);
+    CHECK(!second_done_inside);
+    CHECK(s.ReadStats(kA, 0x0C) == R({{"sum", "11"}}));  // 9 + 1 + 1, NOT 10
+  }
 }
 
 static void P10() {  // between the two steps of a write, every reader still sees the old record (or none)
@@ -1145,6 +1246,7 @@ int main(int argc, char** argv) {
   Run("P17", P17);
   Run("P18", P18);
   Run("P19", P19);
+  Run("P20", P20);
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;

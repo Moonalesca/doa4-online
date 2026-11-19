@@ -27,13 +27,20 @@
 // Every byte of [results_ptr, results_ptr + results_size) is written: the result, then zeros (WriteResults first
 // clears the whole buffer, :322-323). Views are written for exactly the specs the game asked for, in its order, by
 // their ids (the reference writes the views its backend returns). total_view_rows is 0 (an empty leaderboard). Rows
-// carry no columns (num_columns 0, columns_ptr 0) and an empty gamertag ("Rows without stats have no columns", :437).
+// carry an empty gamertag. A row without columns has num_columns 0 and columns_ptr 0 ("Rows without stats have no
+// columns", :438-441). THE COLUMNS (Task 11 cols round): after all of a view's rows, for each of its rows in row order
+// that has columns, one array of X_USER_STATS_COLUMN (0x18 each, xnet.h:684-688: column_id 16-bit at +0, then
+// X_USER_DATA, alignas 8 (user_data.h:67-86): its type byte at +8 and its 8-byte value union at +16, a 4-byte value in
+// the union's first 4 bytes) at the next multiple of 8 (:398-411); the row's num_columns at +40 and columns_ptr at +44
+// point at it (:445-446). The next view's rows come after the last of these arrays.
 // When the views do not fit the request is X_E_INVALIDARG and nothing is written (the reference clears the buffer
-// first and then fails, :334-338); when rows do not fit, a view keeps the rows that fit and the request succeeds, as
-// the reference truncates (:367-374, :460-463).
+// first and then fails, :334-340); when rows do not fit, a view keeps the rows that fit and the request succeeds, as
+// the reference truncates (:361-372, :462-465); when a row's column array does not fit, that row keeps no column
+// (num_columns 0, columns_ptr 0) and the next row's smaller array may still fit, and the request succeeds (:405-410,
+// :439-441). Reply::rows_cut and Reply::columns_cut count what was left out.
 //
-// Rows: for each view asked and each id asked, in that order, the rows source's row for (view, id) when it has one
-// (a row with that id, rank and rating); otherwise, by the shape:
+// Rows: for each view asked and each id asked, in that order, the rows source's row for (view, id, the view's asked
+// column ids) when it has one (a row with that id, rank, rating and columns); otherwise, by the shape:
 //   kRowPerId  a row with that id, rank 0 and rating 0 ("not in the leaderboard", :418) and no values (built-in answer
 //              stats_rows, the default);
 //   kNoRows    no row (answer stats_rows skipped): a view the source has nothing for has num_rows 0 and rows_ptr 0.
@@ -55,13 +62,30 @@
 // and the undefined 8 to 15) all 8 bytes (user_data.h:184-190).
 // A decoded view becomes a record of the meeting store (rp_meet.h Record): one key per stored property, `p` and the id
 // as 8 lowercase hex digits, its value the value's bytes as lowercase hex in guest order (8 or 16 digits). The store's
-// merge (Store::WriteStats) then keeps the last write of each property and the values of properties a write does not
-// name, which is the reference's rule (xsession.cc:1026-1028: "Only the last write to a property is kept").
+// merge (Store::WriteStats) keeps the values of properties a write does not name. THE SUM (Task 11 cols round): a
+// written property whose (view, property) the title table (kTitleColumns, below) marks "sum" is stored as the old
+// stored value plus the written value (AddHex: 8 digits add as 32-bit, 16 as 64-bit, two's complement, wrapping); every
+// other property (a "last" one, one the view's table does not hold, any property of a view not in the table) is stored
+// as written. With no old value (no file, no such key, a malformed file replaced whole) or an old value that is not hex
+// of the written value's length, the written value is stored and the write's view line says which case it was. The
+// read of the old value, the sum and the write are one step under the store's lock (SumCombine is the Store's combine,
+// rp_meet.h Store::WriteStats). Stand-in: the reference's session keeps the last write of each property and the backend
+// aggregates at the flush (xsession.cc:1026-1028, "Only the last write to a property is kept"); the two agree while
+// every write is flushed before the same property is written again, as the game does (rp11a's run of two fights).
 //
-// The read's rows from the store (RowFromRecord): kRatingProperty maps a view to the property that is its rating. H1 of
-// the Task 11 brief, from the game's title data: views 0x0E and 0x0F rate by property 0x20000018 (a 64-bit integer). For
-// a view in the table whose record holds that property's key with 8 or 16 hex digits, the row's rating is the value as
-// a signed integer (8 bytes as they are, 4 bytes sign-extended) and its rank is 1. THE HAND KEYS: a record's own keys
+// The read's rows from the store (RowFromRecord), by the title table: a view's record gives a row when the view is in
+// the table and the record holds, with 8 or 16 hex digits, at least one property of that view's table; the row's rank is
+// 1 and its rating the value of the view's rating property (its column 65534) as a signed integer (8 bytes as they are,
+// 4 bytes sign-extended), 0 when the record does not hold it. The row carries one column per column id the read asked
+// for that the view's table holds, in the order asked: the id, the type byte of the property id's top four bits (the
+// reference's X_USER_DATA_TYPE numbers, fork: src/xenia/kernel/xam/user_data.h:35-45, the type taken from the id as
+// UserData::get_type does, :24-31 and :152-154) and the stored value (a 4-byte type's value in the first 4 bytes of the
+// 8, the rest zero). A property the record does not hold is given as type UNSET (0xFF) with a zero value: the
+// reference's backend returns UNSET for a requested column without stats (fork:
+// src/xenia/kernel/json/leaderboard_object_json.cc:191-195), and WriteResults copies the column as it comes (:456-457).
+// An asked id the view's table does not hold, the system ids 65533, 65534 and 65535 (gamertag, rating, rank; the
+// reference never gives them as columns, :68-80, :385-387) and a string or binary property (:389-392) are left out of
+// the row and named in the read's log line (StoredRow::left_out). THE HAND KEYS: a record's own keys
 // `rating` (decimal, may be negative) and `rank` (decimal), when well formed (canonical decimal: digits, no leading zero
 // but the single 0, `rating` with an optional leading - before a non-zero number, each within its field's range), are
 // used in place of that field for any view, in the table or not; a malformed one counts as absent. No code writes them:
@@ -121,13 +145,29 @@ struct View {
 std::vector<uint64_t> DecodeIds(std::span<const uint8_t> bytes, uint32_t count);
 std::vector<View> DecodeSpecs(std::span<const uint8_t> bytes, uint32_t count);
 
-// A row the rows source holds for (view, id).
+// One column of a row (X_USER_STATS_COLUMN, xnet.h:684-688): the column id, the X_USER_DATA type byte and the value
+// union's 8 bytes as one big-endian number (a 4-byte value in the high half: the union's first 4 bytes).
+inline constexpr uint32_t kColumnSize = 0x18;
+inline constexpr uint8_t kTypeUnset = 0xFF;  // X_USER_DATA_TYPE::UNSET (fork: src/xenia/kernel/xam/user_data.h:44)
+struct Column {
+  uint16_t id = 0;
+  uint8_t type = 0;
+  uint64_t value = 0;
+  bool bad = false;  // UNSET because the record holds the key with a value that is not 8 or 16 hex digits (log only)
+  bool operator==(const Column&) const = default;
+};
+// A row the rows source holds for (view, id): rank, rating, the columns given in the order asked, and the asked column
+// ids left out (for the read's log line only).
 struct StoredRow {
   uint32_t rank = 0;
   int64_t rating = 0;
+  std::vector<Column> columns;
+  std::vector<uint16_t> left_out;
 };
-using RowsSource = std::function<std::optional<StoredRow>(uint32_t view, uint64_t id)>;
-RowsSource EmptyRows();  // has no row for anything (this build)
+// (view id, id, the column ids the read asked for that view, in its order)
+using RowsSource =
+    std::function<std::optional<StoredRow>(uint32_t view, uint64_t id, const std::vector<uint16_t>& columns)>;
+RowsSource EmptyRows();  // has no row for anything
 
 enum class Shape { kRowPerId, kNoRows };
 // The built-in answers (rp_answers.h): stats_read skipped gives no value (the SDK's own dispatch); otherwise
@@ -137,6 +177,8 @@ std::optional<Shape> ShapeFor(bool skip_stats_read, bool skip_stats_rows);
 struct Reply {
   uint32_t code = kInvalidArg;
   std::vector<uint8_t> bytes;  // with kSuccess: exactly results_size bytes for [results_ptr, +results_size); else empty
+  uint32_t rows_cut = 0;     // rows the source or the shape gave that did not fit (Task 11 cols round)
+  uint32_t columns_cut = 0;  // rows written whose column array did not fit (they carry no column)
 };
 // The reply to a request that passed CheckRequest, with its ids and specs read.
 Reply BuildReply(const Request& r, const std::vector<uint64_t>& ids, const std::vector<View>& views, Shape shape,
@@ -147,17 +189,106 @@ Reply BuildReply(const Request& r, const std::vector<uint64_t>& ids, const std::
 //   at=@<8 hex>
 std::string Describe(const Request& r, const std::vector<uint64_t>& ids, const std::vector<View>& views);
 
-// ---- Task 11: the read's rows from the store ----
+// " cut=[rows <n>, column arrays <m>]" when the reply left out a row or a row's columns for want of room, else "".
+std::string DescribeCut(const Reply& reply);
 
-struct RatingProperty {
+// ---- Task 11 cols round: the title table ----
+
+// One column of a stats view as the game's title data defines it: the view, the column id a read asks for (65534 is
+// the view's rating), the property the game writes for it, and whether the backend sums the written values (title
+// aggregation 0x8003; otherwise 0x8001, the last written value; fork: src/xenia/kernel/xam/xdbf/spa_info.h:68-70).
+struct TitleColumn {
   uint32_t view;
+  uint16_t column;
   uint32_t property;
+  bool sum;
 };
-// H1 (the Task 11 brief): the views whose rating is the last written value of a property.
-inline constexpr std::array<RatingProperty, 2> kRatingProperty = {{{0x0000000E, 0x20000018}, {0x0000000F, 0x20000018}}};
+inline constexpr uint16_t kRatingColumn = 0xFFFE;    // RatingAttributeId (fork: xam/xdbf/spa_info.h:82)
+inline constexpr uint16_t kRankColumn = 0xFFFF;      // RankAttributeId (:81)
+inline constexpr uint16_t kGamertagColumn = 0xFFFD;  // GamertagAttributeId (:83)
+// The views the game reads or writes in the proof (0x0B to 0x11, 0x18, 0x19, 0x1A, 0x1E, 0x1F), in the title data's
+// order: numbers only (ruling R154). Generated from the title data by a script kept outside the repository (the Task 11
+// cols round's work folder); not edited by hand.
+// BEGIN GENERATED TITLE TABLE
+inline constexpr std::array<TitleColumn, 201> kTitleColumns = {{
+    {0x0000000B, 1, 0x00000005, false}, {0x0000000B, 2, 0x20000009, true}, {0x0000000B, 3, 0x2000000A, true},
+    {0x0000000B, 4, 0x2000000B, true}, {0x0000000B, 65534, 0x2000000C, false}, {0x0000000C, 1, 0x00000005, false},
+    {0x0000000C, 2, 0x20000009, true}, {0x0000000C, 3, 0x2000000A, true}, {0x0000000C, 4, 0x2000000B, true},
+    {0x0000000C, 65534, 0x2000000C, false}, {0x0000000D, 1, 0x2000000D, true}, {0x0000000D, 2, 0x2000000E, true},
+    {0x0000000D, 3, 0x2000000F, true}, {0x0000000D, 4, 0x20000011, true}, {0x0000000D, 5, 0x20000010, true},
+    {0x0000000D, 6, 0x20000012, true}, {0x0000000D, 7, 0x10000013, true}, {0x0000000D, 8, 0x10000014, true},
+    {0x0000000D, 65534, 0x20000015, true}, {0x0000000D, 9, 0x00000005, false}, {0x0000000E, 1, 0x00000005, false},
+    {0x0000000E, 65534, 0x20000018, false}, {0x0000000E, 2, 0x20000015, false}, {0x0000000F, 1, 0x00000005, false},
+    {0x0000000F, 65534, 0x20000018, false}, {0x0000000F, 2, 0x20000015, false}, {0x00000010, 1, 0x00000005, false},
+    {0x00000010, 2, 0x20000009, true}, {0x00000010, 3, 0x2000000A, true}, {0x00000010, 4, 0x2000000B, true},
+    {0x00000010, 65534, 0x2000000C, false}, {0x00000011, 1, 0x00000005, false}, {0x00000011, 2, 0x20000009, true},
+    {0x00000011, 3, 0x2000000A, true}, {0x00000011, 4, 0x2000000B, true}, {0x00000011, 65534, 0x2000000C, false},
+    {0x00000018, 1, 0x2000001A, true}, {0x00000018, 2, 0x20000019, true}, {0x00000018, 3, 0x2000001B, true},
+    {0x00000018, 4, 0x2000001C, true}, {0x00000018, 5, 0x2000001D, true}, {0x00000018, 6, 0x2000001E, true},
+    {0x00000018, 7, 0x2000001F, true}, {0x00000018, 8, 0x20000020, true}, {0x00000018, 9, 0x20000021, true},
+    {0x00000018, 10, 0x20000022, true}, {0x00000018, 11, 0x20000023, true}, {0x00000018, 12, 0x20000024, true},
+    {0x00000018, 13, 0x20000025, true}, {0x00000018, 14, 0x20000026, true}, {0x00000018, 15, 0x20000027, true},
+    {0x00000018, 16, 0x20000028, true}, {0x00000018, 17, 0x20000029, true}, {0x00000018, 18, 0x2000002A, true},
+    {0x00000018, 19, 0x2000002B, true}, {0x00000018, 20, 0x2000002C, true}, {0x00000018, 21, 0x2000002D, true},
+    {0x00000018, 22, 0x2000002E, true}, {0x00000018, 23, 0x2000002F, true}, {0x00000018, 24, 0x20000030, true},
+    {0x00000018, 25, 0x20000031, true}, {0x00000018, 26, 0x20000032, true}, {0x00000018, 27, 0x20000033, true},
+    {0x00000018, 28, 0x20000034, true}, {0x00000018, 29, 0x20000035, true}, {0x00000018, 30, 0x20000036, true},
+    {0x00000018, 31, 0x20000037, true}, {0x00000018, 32, 0x20000038, true}, {0x00000018, 33, 0x20000039, true},
+    {0x00000018, 34, 0x2000003A, true}, {0x00000018, 35, 0x2000003B, true}, {0x00000018, 36, 0x2000003C, true},
+    {0x00000018, 37, 0x2000003D, true}, {0x00000018, 38, 0x2000003E, true}, {0x00000018, 39, 0x2000003F, true},
+    {0x00000018, 40, 0x20000040, true}, {0x00000018, 41, 0x20000041, true}, {0x00000018, 42, 0x20000042, true},
+    {0x00000018, 43, 0x20000043, true}, {0x00000018, 44, 0x20000044, true}, {0x00000018, 45, 0x20000045, true},
+    {0x00000018, 46, 0x20000046, true}, {0x00000018, 65534, 0x20000047, false}, {0x00000019, 1, 0x2000001A, true},
+    {0x00000019, 2, 0x20000019, true}, {0x00000019, 3, 0x2000001B, true}, {0x00000019, 4, 0x2000001C, true},
+    {0x00000019, 5, 0x2000001D, true}, {0x00000019, 6, 0x2000001E, true}, {0x00000019, 7, 0x2000001F, true},
+    {0x00000019, 8, 0x20000020, true}, {0x00000019, 9, 0x20000021, true}, {0x00000019, 10, 0x20000022, true},
+    {0x00000019, 11, 0x20000023, true}, {0x00000019, 12, 0x20000024, true}, {0x00000019, 13, 0x20000025, true},
+    {0x00000019, 14, 0x20000026, true}, {0x00000019, 15, 0x20000027, true}, {0x00000019, 16, 0x20000028, true},
+    {0x00000019, 17, 0x20000029, true}, {0x00000019, 18, 0x2000002A, true}, {0x00000019, 19, 0x2000002B, true},
+    {0x00000019, 20, 0x2000002C, true}, {0x00000019, 21, 0x2000002D, true}, {0x00000019, 22, 0x2000002E, true},
+    {0x00000019, 23, 0x2000002F, true}, {0x00000019, 24, 0x20000030, true}, {0x00000019, 25, 0x20000031, true},
+    {0x00000019, 26, 0x20000032, true}, {0x00000019, 27, 0x20000033, true}, {0x00000019, 28, 0x20000034, true},
+    {0x00000019, 29, 0x20000035, true}, {0x00000019, 30, 0x20000036, true}, {0x00000019, 31, 0x20000037, true},
+    {0x00000019, 32, 0x20000038, true}, {0x00000019, 33, 0x20000039, true}, {0x00000019, 34, 0x2000003A, true},
+    {0x00000019, 35, 0x2000003B, true}, {0x00000019, 36, 0x2000003C, true}, {0x00000019, 37, 0x2000003D, true},
+    {0x00000019, 38, 0x2000003E, true}, {0x00000019, 39, 0x2000003F, true}, {0x00000019, 40, 0x20000040, true},
+    {0x00000019, 41, 0x20000041, true}, {0x00000019, 42, 0x20000042, true}, {0x00000019, 43, 0x20000043, true},
+    {0x00000019, 44, 0x20000044, true}, {0x00000019, 45, 0x20000045, true}, {0x00000019, 46, 0x20000046, true},
+    {0x00000019, 65534, 0x20000047, false}, {0x0000001A, 65534, 0x20000015, false}, {0x0000001A, 1, 0x20000048, false},
+    {0x0000001A, 2, 0x20000049, false}, {0x0000001A, 3, 0x2000004A, false}, {0x0000001A, 4, 0x2000004B, false},
+    {0x0000001A, 5, 0x2000004C, false}, {0x0000001A, 6, 0x2000004D, false}, {0x0000001A, 7, 0x2000004E, false},
+    {0x0000001A, 8, 0x2000004F, false}, {0x0000001A, 9, 0x20000050, false}, {0x0000001A, 10, 0x20000051, false},
+    {0x0000001A, 11, 0x20000052, false}, {0x0000001A, 12, 0x20000053, false}, {0x0000001A, 13, 0x20000054, false},
+    {0x0000001A, 14, 0x20000055, false}, {0x0000001A, 15, 0x20000056, false}, {0x0000001A, 16, 0x20000057, false},
+    {0x0000001A, 17, 0x20000058, false}, {0x0000001A, 18, 0x20000059, false}, {0x0000001A, 19, 0x2000005A, false},
+    {0x0000001A, 20, 0x2000005B, false}, {0x0000001A, 21, 0x2000005C, false}, {0x0000001A, 22, 0x2000005D, false},
+    {0x0000001A, 23, 0x2000005E, false}, {0x0000001A, 24, 0x2000005F, false}, {0x0000001A, 25, 0x20000060, false},
+    {0x0000001A, 26, 0x20000061, false}, {0x0000001A, 27, 0x20000062, false}, {0x0000001A, 28, 0x20000063, false},
+    {0x0000001A, 29, 0x20000064, false}, {0x0000001A, 30, 0x20000065, false}, {0x0000001A, 31, 0x20000066, false},
+    {0x0000001A, 32, 0x20000067, false}, {0x0000001A, 33, 0x20000068, false}, {0x0000001A, 34, 0x20000069, false},
+    {0x0000001A, 35, 0x2000006A, false}, {0x0000001A, 36, 0x2000006B, false}, {0x0000001A, 37, 0x2000006C, false},
+    {0x0000001A, 38, 0x2000006D, false}, {0x0000001A, 39, 0x2000006E, false}, {0x0000001A, 40, 0x2000006F, false},
+    {0x0000001A, 41, 0x20000070, false}, {0x0000001A, 42, 0x20000071, false}, {0x0000001A, 43, 0x20000072, false},
+    {0x0000001A, 44, 0x20000073, false}, {0x0000001A, 45, 0x20000074, false}, {0x0000001A, 46, 0x20000075, false},
+    {0x0000001A, 47, 0x20000076, false}, {0x0000001A, 48, 0x20000077, false}, {0x0000001A, 49, 0x20000078, false},
+    {0x0000001A, 50, 0x20000079, false}, {0x0000001A, 51, 0x2000007A, false}, {0x0000001A, 52, 0x2000007B, false},
+    {0x0000001A, 53, 0x2000007C, false}, {0x0000001A, 54, 0x2000007D, false}, {0x0000001A, 55, 0x2000007E, false},
+    {0x0000001A, 56, 0x2000007F, false}, {0x0000001A, 57, 0x20000080, false}, {0x0000001A, 58, 0x20000081, false},
+    {0x0000001A, 59, 0x20000082, false}, {0x0000001A, 60, 0x20000083, false}, {0x0000001E, 1, 0x00000005, false},
+    {0x0000001E, 2, 0x20000009, true}, {0x0000001E, 3, 0x2000000A, true}, {0x0000001E, 4, 0x2000000B, true},
+    {0x0000001E, 65534, 0x2000000C, false}, {0x0000001F, 1, 0x00000005, false}, {0x0000001F, 2, 0x20000009, true},
+    {0x0000001F, 3, 0x2000000A, true}, {0x0000001F, 4, 0x2000000B, true}, {0x0000001F, 65534, 0x2000000C, false},
+}};
+// END GENERATED TITLE TABLE
 
-// The row a view's record gives (the header's rule), or no value.
-std::optional<StoredRow> RowFromRecord(uint32_t view, const meet::Record& record);
+bool InTitleTable(uint32_t view);
+// The view's entry for a column id, or for a property, or null.
+const TitleColumn* FindTitleColumn(uint32_t view, uint16_t column);
+const TitleColumn* FindTitleProperty(uint32_t view, uint32_t property);
+
+// The row a view's record gives (the header's rule), or no value; `columns` the column ids asked for the view.
+std::optional<StoredRow> RowFromRecord(uint32_t view, const meet::Record& record,
+                                       const std::vector<uint16_t>& columns = {});
 
 // A row the store gave to a read, for the read's log line.
 struct StoredHit {
@@ -174,13 +305,18 @@ struct StoredMiss {
 };
 // The store's record of (id, view), or no value, and why there is none (rp_meet.h Store::ReadStats and its `miss`).
 using ReadRecord = std::function<std::optional<meet::Record>(uint64_t id, uint32_t view, meet::StatsMiss* miss)>;
-// The rows source over `read`: RowFromRecord of the record it gives; each row given is appended to `hits` when it is
-// not null, and each asked view whose file is malformed or unreadable to `misses` when it is not null. An empty `read`
-// gives no row.
+// The rows source over `read`: RowFromRecord of the record it gives, with the asked columns; each row given is appended
+// to `hits` when it is not null, and each asked view whose file is malformed or unreadable to `misses` when it is not
+// null. An empty `read` gives no row.
 RowsSource StoreRows(ReadRecord read, std::vector<StoredHit>* hits, std::vector<StoredMiss>* misses = nullptr);
-// The read line's last fields: " from_store=[0x<view 8 hex>:<id 16 hex> rank=<n> rating=<n>,...]" for the rows the
-// store gave, or " from_store=none" with " (<why>)" when `none_why` is not empty; then, only when `misses` is not
-// empty, " bad_files=[0x<view 8 hex>:<id 16 hex> <malformed|unreadable>, ...]" in the order the views were asked.
+// The read line's last fields: " from_store=[<row>, ...]" for the rows the store gave, each
+//   0x<view 8 hex>:<id 16 hex> rank=<n> rating=<n> columns=[<column>, ...][ left_out=[<id>, ...]]
+// a column "<id>:<type>=<value>" (type the X_USER_DATA type number; value decimal for types 0 (unsigned), 1 and 2
+// (signed), else 0x and the union's 16 hex digits), "<id>:unset" (a property the record does not hold) or "<id>:bad"
+// (a property whose key the record holds with a value that is not 8 or 16 hex digits; UNSET in the reply), left_out
+// (only when not empty) the asked ids not given, in the order asked; or " from_store=none" with " (<why>)" when
+// `none_why` is not empty; then, only when `misses` is not empty, " bad_files=[0x<view 8 hex>:<id 16 hex>
+// <malformed|unreadable>, ...]" in the order the views were asked.
 std::string DescribeStored(const std::vector<StoredHit>& hits, std::string_view none_why,
                            const std::vector<StoredMiss>& misses = {});
 
@@ -230,6 +366,26 @@ meet::Record ViewRecord(const std::vector<Property>& properties);
 // xsession.cc:922-932), or a record with no key.
 std::string NotStoredWhy(uint64_t xuid, const meet::Record& record);
 
+// The sum (Task 11 cols round). `old` plus `written`, both hex of one width (8 digits add as 32-bit, 16 as 64-bit, two's
+// complement, wrapping; either case of digit), as lowercase hex of that width; no value when `written` is not 8 or 16
+// hex digits or `old` is not hex of `written`'s length.
+std::optional<std::string> AddHex(std::string_view old, std::string_view written);
+// What happened to one summed property of a write: added to the old value, or stored as written because there was no
+// old value (no file, no such key, a malformed file replaced whole) or the old value was not hex of the written length.
+enum class SumCase { kAdded, kNoFile, kNoKey, kReplacedMalformed, kBadOld };
+struct SumNote {
+  uint32_t property = 0;
+  std::string written;  // the written value's hex
+  std::string stored;   // the value stored: the total, or the written value
+  SumCase why = SumCase::kAdded;
+  bool operator==(const SumNote&) const = default;
+};
+// The store's combine for a write to `view` (rp_meet.h Store::WriteStats; called under the Store's lock): for a key
+// "p<8 hex>" whose (view, property) the title table marks sum, AddHex(old, written) when there is an old value it can
+// add to, else the written value, with one note appended to `notes` (when not null) in the order the store calls it
+// (key order); every other key: the written value, no note.
+meet::Combine SumCombine(uint32_t view, std::vector<SumNote>* notes);
+
 // What the store did with a view's record, for its log line.
 struct StoreResult {
   enum class Kind { kStored, kRefused, kOff, kNotAttempted };
@@ -241,12 +397,15 @@ struct StoreResult {
 // The log lines' text, whole from "stand-in " (rp_live.h has the shapes). `raw` is the request's 24 bytes, none when
 // they could not be read (then only `started`, the code and `why` are printed); `started` is the frame of the call
 // (the line's own "f=" prefix is the frame the answer ran in). A property is printed as its store key, its type
-// digit and its value hex as stored, a type 1 or 2 value also as a signed decimal in parentheses; a string or binary
-// as "not-stored".
+// digit and its value hex as written, a type 1 or 2 value also as a signed decimal in parentheses; a string or binary
+// as "not-stored". In the view line, when the store stored the record, a summed property (one with a note in `sums`)
+// is followed by " total=<hex as stored>[ (<decimal>)]", and, when the written value was stored because there was
+// nothing to add it to, " restarted (<no file|no key|replaced a malformed file|old value not <8|16> hex digits>)".
+// A property id the write carries twice is stored (and summed) from its last copy only: only that copy shows total=.
 std::string WriteLine(const std::optional<std::array<uint8_t, kWriteRequestSize>>& raw, uint32_t views_taken,
                       uint32_t started, uint32_t code, std::string_view why);
 std::string WriteViewLine(uint64_t xuid, const WriteView& view, const std::vector<Property>& properties,
-                          const StoreResult& store);
+                          const StoreResult& store, const std::vector<SumNote>& sums = {});
 std::string FlushLine(const std::optional<std::array<uint8_t, kWriteRequestSize>>& raw, uint32_t started,
                       uint32_t code, std::string_view why);
 
