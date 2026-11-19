@@ -182,14 +182,25 @@ or DOA4_RP_STATS=empty. The store's stats files, in the copy's DOA4_RP_DIR (the 
 NAME_meet folder): stats/<xuid, 16 uppercase hex>/<view, 8 uppercase hex>.txt, "key=value" lines ended by LF, sorted by
 key, written as a temporary file and a rename. The write writes one key per stored property: "p" and the property id as
 8 lowercase hex digits, the value's bytes as lowercase hex in guest order (8 digits for types 0, 1 and 5, 16 for the
-others; strings and binaries are not stored), e.g. "p20000018=0000000000002774" (10100). A later write of the same
-property replaces its value; properties a write does not name keep theirs. A read of views 0x0E and 0x0F gets a row
-(rank 1, rating the signed value of p20000018) when the file holds that key. Two hand keys, written by no code, may be
+others; strings and binaries are not stored), e.g. "p20000018=0000000000002774" (10100). From rp11b (Task 11 cols
+round) the game's title table (src/retail/rp_stats.h kTitleColumns: views 0x0B to 0x11, 0x18, 0x19, 0x1A, 0x1E, 0x1F)
+decides per (view, property): a property the table marks "sum" for the view (e.g. view 0x0C's p20000009, p2000000a,
+p2000000b, its columns 2, 3, 4) is stored as the stored value plus the written one (8 digits add as 32-bit, 16 as
+64-bit, wrapping); any other property replaces its value. With nothing to add to (no file, no such key, a malformed
+file, an old value of another width) the written value is stored and the view line says "restarted (<why>)". The
+real Live layer keeps the last write of each property in the session and the backend sums at the flush; the two agree
+while every write is flushed before the same property is written again, as the game does. A store written by rp11a
+holds the last written deltas (e.g. p2000000b=ffffffffffffffff); nothing converts it: start rp11b runs from a fresh
+store. Properties a write does not name keep theirs. A read gets a row for a view of the table when the file holds at
+least one of that view's properties (rank 1, rating the signed value of the view's rating property, its column 65534,
+0 without it), with one column per column id the read asked for that the view holds, in the order asked: the stored
+value, or type UNSET (0xFF) with value 0 when the file lacks it; asked ids the view does not hold, and 65533 to 65535,
+are left out. Two hand keys, written by no code, may be
 added to any view's file between two runs to test a guess without a build: "rank=<decimal>" and "rating=<decimal, may
 be negative>"; each well-formed one replaces that field of the row (a file with only hand keys still gives a row: rank
 1 and rating 0 for the field it lacks); a hand key whose VALUE is malformed is ignored. One malformed LINE (a bad key
 such as "Rating=" or "rating =", a line without "=", a CR before the LF, no final LF) voids the whole file for reads,
-the hand keys and p20000018 included (the read names it under bad_files, below), and the next write replaces the file
+the hand keys and every p key included (the read names it under bad_files, below), and the next write replaces the file
 whole (its view line says "store=stored (replaced a malformed file)"). DOA4_RP_STATS=empty (--stats-copy N=empty) makes
 every read find nothing (the reply as before rp11a); writes still go to the store.
 "skip signin" means user
@@ -229,12 +240,21 @@ datagram to a loopback port nobody listens on), and an answered sendto through a
 From rp11a the stats_read line ends " from_store=[0x<view 8 hex>:<id 16 hex> rank=<n> rating=<n>, ...]" (every row the
 store gave) or " from_store=none" (with " (no store)" or " (DOA4_RP_STATS=empty)" when that is why), followed, only
 when there is one, by " bad_files=[0x<view 8 hex>:<id 16 hex> <malformed|unreadable>, ...]": every asked view whose
-file exists and gave no record because it does not parse or cannot be read, whether or not other views gave rows; and
+file exists and gave no record because it does not parse or cannot be read, whether or not other views gave rows. From
+rp11b each row reads "0x<view>:<id> rank=<n> rating=<n> columns=[<id>:<type>=<value>, ...][ left_out=[<id>, ...]]"
+(a column's type is the X_USER_DATA type number, its value in decimal for types 0 to 2; "<id>:unset" for one the file
+lacks, "<id>:bad" for one whose key the file holds with a value that is not 8 or 16 hex digits, both UNSET in the
+reply; left_out, only when not empty, the asked ids not given), e.g. "0x0000000C:0009000000000001 rank=1 rating=0
+columns=[2:2=1, 3:2=1, 4:2=0]", and the line ends " cut=[rows <n>, column arrays <m>]" only when the result had no room
+for some rows or some rows' columns. Then
 "stand-in stats_write: raw=<the request's 24 bytes, 48 hex> obj=@<8 hex> xuid=<16 hex> views=<asked> taken=<n>
 at=@<8 hex> started=<frame of the call> -> 0x0[ (<why>)]" (taken=0 when the views could not be read), then per view
 "stand-in stats_write view: xuid=<16 hex> view=0x<8 hex> properties=<asked> taken=<n> at=@<8 hex> [p<id 8 hex>:<type>=
-<value hex>[ (<decimal>)]|not-stored, ...] store=<stored|stored (replaced a malformed file)|refused (<reason>)|off (no
-store)|not attempted (<why>)>", and "stand-in stats_flush: raw=<48 hex> obj=@<8 hex> started=<frame> -> 0x0": the
+<value hex>[ (<decimal>)][ total=<hex>[ (<decimal>)][ restarted (<why>)]]|not-stored, ...] store=<stored|stored
+(replaced a malformed file)|refused (<reason>)|off (no store)|not attempted (<why>)>" (from rp11b, total= follows a
+summed property when the store stored the view: the value it now holds, e.g. "p2000000a:2=0000000000000001 (1)
+total=0000000000000002 (2)"; a property id written twice in one view is stored from its last copy, which alone shows
+total=), and "stand-in stats_flush: raw=<48 hex> obj=@<8 hex> started=<frame> -> 0x0": the
 flush's raw bytes and its object only (the game writes only the object, at +0, into its 24-byte flush request; the other
 bytes are stack left-overs, so no xuid, view count or address is decoded from them). A request that cannot be read gives "raw=-
 started=<frame> -> 0x80070057 (request @<8 hex> not readable)". The line's own f= is the frame the answer ran in, so

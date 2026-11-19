@@ -21,14 +21,20 @@
 //   stand-in live_connection: notify 0x2000001 0x1510f0 (a Live listener exists | +12 frames)
 //                                                                     the Live connection notification (boot / late)
 //   stand-in stats_read: title=0x<8 hex> ids=<n> [<ids>] views=<n> [0x<view>:<columns|->]... size=0x<hex> at=@<8 hex>
-//     shape=<rows|none> -> 0x<code>[ (<why>)] from_store=<[0x<view 8 hex>:<id 16 hex> rank=<n> rating=<n>, ...]|none[
-//     (no store|DOA4_RP_STATS=empty)]>[ bad_files=[0x<view 8 hex>:<id 16 hex> <malformed|unreadable>, ...]]
+//     shape=<rows|none> -> 0x<code>[ (<why>)] from_store=<[0x<view 8 hex>:<id 16 hex> rank=<n> rating=<n>
+//     columns=[<id>:<type>=<value>|<id>:unset|<id>:bad, ...][ left_out=[<id>, ...]], ...]|none[ (no store|
+//     DOA4_RP_STATS=empty)]>
+//     [ bad_files=[0x<view 8 hex>:<id 16 hex> <malformed|unreadable>, ...]][ cut=[rows <n>, column arrays <m>]]
 //                                                                     XUserReadStats answered (round 3, rp_stats.h);
 //                                                                     the same text for the same request and store, so
 //                                                                     it folds; from_store (Task 11) lists every row
-//                                                                     the store gave (view, id, rank, rating);
-//                                                                     bad_files (fix round) every asked view whose
-//                                                                     file does not parse or cannot be read
+//                                                                     the store gave (view, id, rank, rating; cols
+//                                                                     round: the columns given, type number and value
+//                                                                     (decimal for types 0-2), unset (no key) or bad
+//                                                                     (a key whose value is not 8 or 16 hex), the asked
+//                                                                     ids left out); bad_files (fix round) every asked
+//                                                                     view whose file does not parse or cannot be read;
+//                                                                     cut (cols round) what the result had no room for
 //   stand-in stats_write: raw=<48 hex> obj=@<8 hex> xuid=<16 hex> views=<asked> taken=<n> at=@<8 hex>
 //     started=<frame> -> 0x0[ (<why>)]                                Task 11: XSessionWriteStats answered (rp_stats.h
 //                                                                     WriteLine): the request's 24 raw bytes, decoded;
@@ -37,11 +43,17 @@
 //                                                                     for a request that can be read; taken=0 when
 //                                                                     the views could not be read
 //   stand-in stats_write view: xuid=<16 hex> view=0x<8 hex> properties=<asked> taken=<n> at=@<8 hex>
-//     [p<id 8 hex>:<type 0-15>=<value hex>[ (<decimal>)]|not-stored, ...] store=<stored|stored (replaced a malformed
-//     file)|refused (<reason>)|off (no store)|not attempted (<why>)>  one per view taken, right after the request's
+//     [p<id 8 hex>:<type 0-15>=<value hex>[ (<decimal>)][ total=<hex>[ (<decimal>)][ restarted (<no file|no key|
+//     replaced a malformed file|old value not <8|16> hex digits>)]]|not-stored, ...] store=<stored|stored (replaced a
+//     malformed file)|refused (<reason>)|off (no store)|not attempted (<why>)>
+//                                                                     one per view taken, right after the request's
 //                                                                     line: every property as its store key, type
-//                                                                     digit and value as stored (types 1 and 2 also in
-//                                                                     decimal); strings and binaries "not-stored"
+//                                                                     digit and value as written (types 1 and 2 also in
+//                                                                     decimal); strings and binaries "not-stored"; cols
+//                                                                     round: a property the title table sums for the
+//                                                                     view, when stored, also its stored total, and
+//                                                                     "restarted (...)" when there was nothing to add to
+//                                                                     (only on the last copy of an id written twice)
 //   stand-in stats_write: raw=- started=<frame> -> 0x80070057 (request @<8 hex> not readable)
 //   stand-in stats_flush: raw=<48 hex> obj=@<8 hex> started=<frame> -> 0x0
 //                                                                     Task 11: XSessionFlushStats answered; the store

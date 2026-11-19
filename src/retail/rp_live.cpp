@@ -525,9 +525,14 @@ std::optional<uint32_t> UiHook(std::string_view name, std::span<const uint32_t>)
 // store reads every view as none: the reply is then byte for byte the reply with EmptyRows). One line in
 // live_calls.log, the same text for the same request and the same store (so a request repeated every frame folds):
 //   stand-in stats_read: <rp_stats Describe> shape=<rows|none> -> 0x<code>[ (<why>)] from_store=<[rows]|none[ (<why>)]>
-//     [ bad_files=[0x<view 8 hex>:<id 16 hex> <malformed|unreadable>, ...]]
+//     [ bad_files=[0x<view 8 hex>:<id 16 hex> <malformed|unreadable>, ...]][ cut=[rows <n>, column arrays <m>]]
 // (bad_files, Task 11 fix round: every asked view whose file exists and gave no record because it does not parse or
-// cannot be read, whether or not other views gave rows; kept when the result does not fit, since it describes the store)
+// cannot be read, whether or not other views gave rows; kept when the result does not fit, since it describes the store.
+// Task 11 cols round: each row from the store is "0x<view>:<id> rank=<n> rating=<n> columns=[<id>:<type>=<value>|
+// <id>:unset|<id>:bad, ...][ left_out=[<id>, ...]]", the columns the read asked for that the view's title table holds
+// (bad: the key is there with a value that is not 8 or 16 hex digits; unset: no key; both UNSET in the reply; rp_stats.h
+// DescribeStored); cut, only when not zero, counts the rows and the rows' column arrays the result had no room for, so
+// a row listed in from_store may then be missing from the reply or carry no column)
 bool OnLive();
 
 uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
@@ -539,6 +544,7 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
   std::string why;
   std::vector<stats::StoredHit> hits;
   std::vector<stats::StoredMiss> misses;  // Task 11 fix round: asked views whose file is malformed or unreadable
+  std::string cut;                        // Task 11 cols round: stats::DescribeCut of the reply written
   meet::Store* store = s.store;
   const std::string none_why = !store ? "no store" : s.stats_empty ? "DOA4_RP_STATS=empty" : "";
   if (buffer == 0 || !Readable(buffer, stats::kRequestSize)) {  // round 3a: 0 is the deferred route's "no copy" (F4)
@@ -575,13 +581,14 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
           hits.clear();  // nothing was written: no row was given
         } else {
           std::memcpy(Host(r.results_ptr), reply.bytes.data(), reply.bytes.size());  // == results_size bytes
+          cut = stats::DescribeCut(reply);  // Task 11 cols round: rows or column arrays left out for want of room
         }
       }
     }
   }
-  rp::LogLine(fmt::format("stand-in stats_read: {} shape={} -> {:#x}{}{}", stats::Describe(r, ids, views),
+  rp::LogLine(fmt::format("stand-in stats_read: {} shape={} -> {:#x}{}{}{}", stats::Describe(r, ids, views),
                           shape == stats::Shape::kRowPerId ? "rows" : "none", code,
-                          why.empty() ? "" : " (" + why + ")", stats::DescribeStored(hits, none_why, misses)));
+                          why.empty() ? "" : " (" + why + ")", stats::DescribeStored(hits, none_why, misses), cut));
   return code;
 }
 
@@ -595,12 +602,17 @@ uint32_t StartedFrame() { return t_call_frame ? *t_call_frame : doa4::intro_skip
 // merged into the store's stats/<xuid>/<view>.txt (Store::WriteStats, with neither State lock held, R92), whatever
 // DOA4_RP_STATS says (that switch empties the reads only). THE ANSWER DOES NOT DEPEND ON THE DECODE OR ON THE STORE: a
 // request whose 24 bytes can be read is answered success (0); what could not be read or stored is in the log lines. A
-// request that cannot be read is X_E_INVALIDARG with nothing read. Lines in live_calls.log, the request's first:
+// request that cannot be read is X_E_INVALIDARG with nothing read. Task 11 cols round: a property the title table marks
+// "sum" for the view is stored as the stored value plus the written one (stats::SumCombine, one step under the store's
+// lock). Lines in live_calls.log, the request's first:
 //   stand-in stats_write: raw=<48 hex> obj=@<8 hex> xuid=<16 hex> views=<asked> taken=<n> at=@<8 hex>
 //     started=<frame> -> 0x0[ (<why>)]
 //   stand-in stats_write view: xuid=<16 hex> view=0x<8 hex> properties=<asked> taken=<n> at=@<8 hex>
-//     [p<id 8 hex>:<type>=<value hex>[ (<decimal>)]|not-stored, ...] store=<stored|stored (replaced a malformed file)|
-//     refused (<reason>)|off (no store)|not attempted (<why>)>
+//     [p<id 8 hex>:<type>=<value hex>[ (<decimal>)][ total=<hex>[ (<decimal>)][ restarted (<case>)]]|not-stored, ...]
+//     store=<stored|stored (replaced a malformed file)|refused (<reason>)|off (no store)|not attempted (<why>)>
+//   (total= only for a summed property and only with store=stored: the value the store now holds, on the last copy of
+//   a property id written twice; restarted when there was nothing to add to: no file, no key, replaced a malformed
+//   file, old value not <8|16> hex digits)
 //   (taken= is 0 when the views could not be read)
 //   stand-in stats_write: raw=- started=<frame> -> 0x80070057 (request @<8 hex> not readable)
 uint32_t StatsWrite(uint32_t buffer) {
@@ -629,6 +641,7 @@ uint32_t StatsWrite(uint32_t buffer) {
         const uint32_t n = stats::TakenProperties(v.properties_count);
         std::vector<stats::Property> properties;
         stats::StoreResult result;
+        std::vector<stats::SumNote> sums;  // the summed properties' totals, for the view line (Task 11 cols round)
         if (n != 0 && (v.properties_ptr == 0 || !Readable(v.properties_ptr, n * stats::kPropertySize))) {
           result = {stats::StoreResult::Kind::kNotAttempted, "properties @" + Hex8(v.properties_ptr) + " not readable"};
         } else {
@@ -643,12 +656,13 @@ uint32_t StatsWrite(uint32_t buffer) {
             result = {stats::StoreResult::Kind::kOff, {}};
           } else {
             bool replaced = false;  // the view's file did not parse and was replaced whole (Task 11 fix round, S2)
-            const meet::Status put = store->WriteStats(r.xuid, v.id, record, &replaced);
+            // Task 11 cols round: the title table's sum, read-add-write as one step under the store's lock
+            const meet::Status put = store->WriteStats(r.xuid, v.id, record, &replaced, stats::SumCombine(v.id, &sums));
             result = put.ok ? stats::StoreResult{stats::StoreResult::Kind::kStored, {}, replaced}
                             : stats::StoreResult{stats::StoreResult::Kind::kRefused, put.reason};
           }
         }
-        lines.push_back(stats::WriteViewLine(r.xuid, v, properties, result));
+        lines.push_back(stats::WriteViewLine(r.xuid, v, properties, result, sums));
       }
     }
   } catch (...) {
