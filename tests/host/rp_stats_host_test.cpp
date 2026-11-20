@@ -1116,7 +1116,9 @@ int main() {
     CHECK(r && r->rank == 1 && r->rating == 2 && r->left_out.empty());
     CHECK(r && r->columns == with_first(answered));  // NOT {1, 0xFF, 0} (today's 1:unset)
     // the property stored as 0, as 5 and malformed: answered and marked each time; a malformed one NOT marked bad
-    for (const char* held : {"0000000000000000", "0000000000000005", "zz", "00000000000000010", "ffffffffffffffff"}) {
+    // "000000000000000g": the right length and not hex, the one value that reaches the parse test of the held check
+    for (const char* held : {"0000000000000000", "0000000000000005", "zz", "00000000000000010", "ffffffffffffffff",
+                             "000000000000000g"}) {
       meet::Record rec = two_rec;
       rec["p2000000d"] = held;
       r = RowFromRecord(0x0D, rec, all8);

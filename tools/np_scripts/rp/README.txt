@@ -246,10 +246,11 @@ rp11b each row reads "0x<view>:<id> rank=<n> rating=<n> columns=[<id>:<type>=<va
 lacks, "<id>:bad" for one whose key the file holds with a value that is not 8 or 16 hex digits, both UNSET in the
 reply; left_out, only when not empty, the asked ids not given), e.g. "0x0000000C:0009000000000001 rank=1 rating=0
 columns=[2:2=1, 3:2=1, 4:2=0]", and the line ends " cut=[rows <n>, column arrays <m>]" only when the result had no room
-for some rows or some rows' columns. From rp11c the stand-in answers view 0x0D's column 1 as type 2, value 1 on every
-row the store gives for 0x0D, whatever the file holds (ruling R159: no player meets the game's offer to reset its stats;
-nothing is written, a file without a 0x0D row still gives none); the column reads "1:2=1(stand-in)" when that value
-replaced what the file holds, plain "1:2=1" when the file already holds 1. Then
+for some rows or some rows' columns. From rp11c the stand-in answers view 0x0D's column 1, when the read asks for it,
+as type 2, value 1 on every row the store gives for 0x0D, whatever the file holds (ruling R159: no player meets the
+game's offer to reset its stats; nothing is written, a file without a 0x0D row still gives none); the column reads
+"1:2=1(stand-in)" when that value replaced what the file holds, plain "1:2=1" when the file already holds 1 as 16 hex
+digits. Then
 "stand-in stats_write: raw=<the request's 24 bytes, 48 hex> obj=@<8 hex> xuid=<16 hex> views=<asked> taken=<n>
 at=@<8 hex> started=<frame of the call> -> 0x0[ (<why>)]" (taken=0 when the views could not be read), then per view
 "stand-in stats_write view: xuid=<16 hex> view=0x<8 hex> properties=<asked> taken=<n> at=@<8 hex> [p<id 8 hex>:<type>=

@@ -97,7 +97,8 @@
 // table's property for it, whatever the record holds: the property absent, 0, any other value or malformed. Today one:
 // view 0x0D column 1 (property 0x2000000D, type 2) = 1. Every other column, the row's rank and rating, every other view
 // and a read that did not ask for that column are as above; a record that gives no row gives none (no row is made up,
-// R159 (3)). Nothing is written to the store: the game's own later write of the property is stored as any other. The
+// R159 (3)). Nothing is written to the store: the game's own later write of the property is stored as any other
+// (summed, THE SUM). The
 // read's log line marks the column "(stand-in)" when its value replaced what the record holds, not when the record
 // already holds the value with the property's own length (16 hex digits for type 2). Why: with column 1 unset or 0 the
 // game offers to reset the player's battle stats on entering DOA ONLINE (rp11b, ledger R157 (3)); after the game's own
@@ -342,11 +343,10 @@ RowsSource StoreRows(ReadRecord read, std::vector<StoredHit>* hits, std::vector<
 // a column "<id>:<type>=<value>" (type the X_USER_DATA type number; value decimal for types 0 (unsigned), 1 and 2
 // (signed), else 0x and the union's 16 hex digits), "<id>:unset" (a property the record does not hold) or "<id>:bad"
 // (a property whose key the record holds with a value that is not 8 or 16 hex digits; UNSET in the reply), left_out
-// (only when not empty) the asked ids not given, in the order asked; a column the stand-in answered in place of what the
-// record holds (Column::answered) is followed by "(stand-in)", e.g. "1:2=1(stand-in)"; or " from_store=none" with
-// " (<why>)" when
+// (only when not empty) the asked ids not given, in the order asked; or " from_store=none" with " (<why>)" when
 // `none_why` is not empty; then, only when `misses` is not empty, " bad_files=[0x<view 8 hex>:<id 16 hex>
-// <malformed|unreadable>, ...]" in the order the views were asked.
+// <malformed|unreadable>, ...]" in the order the views were asked. A column the stand-in answered in place of what the
+// record holds (Column::answered) is followed by "(stand-in)", e.g. "1:2=1(stand-in)".
 std::string DescribeStored(const std::vector<StoredHit>& hits, std::string_view none_why,
                            const std::vector<StoredMiss>& misses = {});
 

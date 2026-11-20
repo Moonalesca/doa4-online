@@ -22,7 +22,7 @@
 //                                                                     the Live connection notification (boot / late)
 //   stand-in stats_read: title=0x<8 hex> ids=<n> [<ids>] views=<n> [0x<view>:<columns|->]... size=0x<hex> at=@<8 hex>
 //     shape=<rows|none> -> 0x<code>[ (<why>)] from_store=<[0x<view 8 hex>:<id 16 hex> rank=<n> rating=<n>
-//     columns=[<id>:<type>=<value>|<id>:unset|<id>:bad, ...][ left_out=[<id>, ...]], ...]|none[ (no store|
+//     columns=[<id>:<type>=<value>[(stand-in)]|<id>:unset|<id>:bad, ...][ left_out=[<id>, ...]], ...]|none[ (no store|
 //     DOA4_RP_STATS=empty)]>
 //     [ bad_files=[0x<view 8 hex>:<id 16 hex> <malformed|unreadable>, ...]][ cut=[rows <n>, column arrays <m>]]
 //                                                                     XUserReadStats answered (round 3, rp_stats.h);

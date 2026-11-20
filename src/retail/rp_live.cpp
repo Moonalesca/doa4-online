@@ -530,8 +530,8 @@ std::optional<uint32_t> UiHook(std::string_view name, std::span<const uint32_t>)
 // cannot be read, whether or not other views gave rows; kept when the result does not fit, since it describes the store.
 // Task 11 cols round: each row from the store is "0x<view>:<id> rank=<n> rating=<n> columns=[<id>:<type>=<value>|
 // <id>:unset|<id>:bad, ...][ left_out=[<id>, ...]]", the columns the read asked for that the view's title table holds
-// (bad: the key is there with a value that is not 8 or 16 hex digits; unset: no key; both UNSET in the reply; rp_stats.h
-// DescribeStored); cut, only when not zero, counts the rows and the rows' column arrays the result had no room for, so
+// (bad: the key is there with a value that is not 8 or 16 hex digits; unset: no key; both UNSET in the reply; a column
+// followed by "(stand-in)" was answered in place of what the record holds, rp11c; rp_stats.h DescribeStored); cut, only when not zero, counts the rows and the rows' column arrays the result had no room for, so
 // a row listed in from_store may then be missing from the reply or carry no column)
 bool OnLive();
 
