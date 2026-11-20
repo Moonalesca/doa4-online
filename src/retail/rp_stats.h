@@ -92,6 +92,19 @@
 // they exist so that a guess about what the game wants back can be tested between two solo runs by editing one text
 // file of the store (stats/<id>/<view>.txt, a line rank=<n> or rating=<n>), without a build. A row comes from the hand
 // keys alone when the derivation gives none: then the field a hand key does not give is rank 1 or rating 0.
+// THE ANSWERED COLUMNS (Task 11 mark round, ruling R159): on a row the store gives (by the rule above, hand keys
+// included), an asked column listed in kAnsweredColumns is given the listed value, with the type and size of the title
+// table's property for it, whatever the record holds: the property absent, 0, any other value or malformed. Today one:
+// view 0x0D column 1 (property 0x2000000D, type 2) = 1. Every other column, the row's rank and rating, every other view
+// and a read that did not ask for that column are as above; a record that gives no row gives none (no row is made up,
+// R159 (3)). Nothing is written to the store: the game's own later write of the property is stored as any other. The
+// read's log line marks the column "(stand-in)" when its value replaced what the record holds, not when the record
+// already holds the value with the property's own length (16 hex digits for type 2). Why: with column 1 unset or 0 the
+// game offers to reset the player's battle stats on entering DOA ONLINE (rp11b, ledger R157 (3)); after the game's own
+// write of 1 (Don't Reset, then Yes) it did not (R158 (2)); the user's word (R159): the stand-in answers that mark for
+// everyone. Stand-in: decided by the user, not taken from the reference, whose backend gives what is stored. Not known:
+// what a real board held for a player here, what the game's Reset choice writes, and whether the game reads the column
+// anywhere but that offer.
 #pragma once
 
 #include <array>
@@ -154,6 +167,7 @@ struct Column {
   uint8_t type = 0;
   uint64_t value = 0;
   bool bad = false;  // UNSET because the record holds the key with a value that is not 8 or 16 hex digits (log only)
+  bool answered = false;  // the stand-in's answer (kAnsweredColumns) in place of what the record holds (log only)
   bool operator==(const Column&) const = default;
 };
 // A row the rows source holds for (view, id): rank, rating, the columns given in the order asked, and the asked column
@@ -286,6 +300,20 @@ bool InTitleTable(uint32_t view);
 const TitleColumn* FindTitleColumn(uint32_t view, uint16_t column);
 const TitleColumn* FindTitleProperty(uint32_t view, uint32_t property);
 
+// ---- Task 11 mark round: the columns the stand-in answers (ruling R159; the header's THE ANSWERED COLUMNS) ----
+
+// A column whose value a read is given whatever the store holds: the view, the column id, and the value as a signed
+// integer (given with the type and size of the title table's property for that column, never a second literal).
+struct AnsweredColumn {
+  uint32_t view;
+  uint16_t column;
+  int64_t value;
+};
+// View 0x0D column 1 (property 0x2000000D, type 2): 1, the value the game's own write leaves (rp11b, R158 (2)).
+inline constexpr std::array<AnsweredColumn, 1> kAnsweredColumns = {{{0x0000000D, 1, 1}}};
+// The entry for (view, column id), or null.
+const AnsweredColumn* FindAnsweredColumn(uint32_t view, uint16_t column);
+
 // The row a view's record gives (the header's rule), or no value; `columns` the column ids asked for the view.
 std::optional<StoredRow> RowFromRecord(uint32_t view, const meet::Record& record,
                                        const std::vector<uint16_t>& columns = {});
@@ -314,7 +342,9 @@ RowsSource StoreRows(ReadRecord read, std::vector<StoredHit>* hits, std::vector<
 // a column "<id>:<type>=<value>" (type the X_USER_DATA type number; value decimal for types 0 (unsigned), 1 and 2
 // (signed), else 0x and the union's 16 hex digits), "<id>:unset" (a property the record does not hold) or "<id>:bad"
 // (a property whose key the record holds with a value that is not 8 or 16 hex digits; UNSET in the reply), left_out
-// (only when not empty) the asked ids not given, in the order asked; or " from_store=none" with " (<why>)" when
+// (only when not empty) the asked ids not given, in the order asked; a column the stand-in answered in place of what the
+// record holds (Column::answered) is followed by "(stand-in)", e.g. "1:2=1(stand-in)"; or " from_store=none" with
+// " (<why>)" when
 // `none_why` is not empty; then, only when `misses` is not empty, " bad_files=[0x<view 8 hex>:<id 16 hex>
 // <malformed|unreadable>, ...]" in the order the views were asked.
 std::string DescribeStored(const std::vector<StoredHit>& hits, std::string_view none_why,

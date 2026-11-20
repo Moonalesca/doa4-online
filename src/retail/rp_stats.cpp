@@ -258,6 +258,13 @@ const TitleColumn* FindTitleColumn(uint32_t view, uint16_t column) {
   return nullptr;
 }
 
+const AnsweredColumn* FindAnsweredColumn(uint32_t view, uint16_t column) {
+  for (const AnsweredColumn& a : kAnsweredColumns) {
+    if (a.view == view && a.column == column) return &a;
+  }
+  return nullptr;
+}
+
 const TitleColumn* FindTitleProperty(uint32_t view, uint32_t property) {
   for (const TitleColumn& c : kTitleColumns) {
     if (c.view == view && c.property == property) return &c;
@@ -302,6 +309,17 @@ std::optional<StoredRow> RowFromRecord(uint32_t view, const meet::Record& record
       continue;
     }
     const std::optional<int64_t> v = HeldValue(record, c->property);
+    const auto encoded = [&](int64_t x) {  // a 4-byte type's value in the first 4 bytes of the 8, the rest zero
+      return ValueSize(c->property) == 4 ? uint64_t(uint32_t(x)) << 32 : uint64_t(x);
+    };
+    // Task 11 mark round (R159): a column the stand-in answers, whatever the record holds; marked for the log unless
+    // the record already holds that value with the property's own length (nothing replaced)
+    if (const AnsweredColumn* a = FindAnsweredColumn(view, id)) {
+      const std::string* text = Find(record, PropertyKey(c->property));
+      const bool held = text && text->size() == size_t(ValueSize(c->property)) * 2 && v && *v == a->value;
+      row->columns.push_back(Column{id, uint8_t(type), encoded(a->value), false, !held});
+      continue;
+    }
     if (!v) {  // absent, or present with a value that is not 8 or 16 hex digits (marked for the log)
       row->columns.push_back(Column{id, kTypeUnset, 0, Find(record, PropertyKey(c->property)) != nullptr});
     } else if (ValueSize(c->property) == 4) {
@@ -332,7 +350,8 @@ RowsSource StoreRows(ReadRecord read, std::vector<StoredHit>* hits, std::vector<
 }
 
 namespace {
-// One column for the read line: "<id>:<type>=<value>" or "<id>:unset".
+// One column for the read line: "<id>:<type>=<value>", "<id>:unset" or "<id>:bad"; "(stand-in)" appended to a column
+// the stand-in answered in place of what the record held (Column::answered).
 std::string ColumnText(const Column& c) {
   char t[64];
   const uint32_t high = uint32_t(c.value >> 32);
@@ -354,7 +373,7 @@ std::string ColumnText(const Column& c) {
                     static_cast<unsigned long long>(c.value));
       break;
   }
-  return t;
+  return c.answered ? std::string(t) + "(stand-in)" : std::string(t);
 }
 }  // namespace
 

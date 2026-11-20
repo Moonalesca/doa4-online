@@ -890,7 +890,9 @@ int main() {
     CHECK(r && r->columns == (Cols{{2, 2, 1}}) && r->left_out == (Ids16{9, 65535, 65534, 65533}));
     // a 4-byte property (0x0D column 8, p10000014, type 1) with a negative value: the first 4 bytes, the rest zero
     r = RowFromRecord(0x0D, {{"p10000014", "ffffff9c"}, {"p20000015", "0000000000000003"}}, {8, 1});
-    CHECK(r && r->rating == 3 && r->columns == (Cols{{8, 1, 0xFFFFFF9C00000000ull}, {1, 0xFF, 0}}));  // NOT ..FFFF9C
+    // (mark round, R159: 0x0D's column 1 is the stand-in's answer, type 2 value 1, no longer UNSET)
+    CHECK(r && r->rating == 3 &&
+          r->columns == (Cols{{8, 1, 0xFFFFFF9C00000000ull}, {1, 2, 1, false, true}}));  // NOT ..FFFF9C
     // a context property (type 0, 4 bytes): 0x0C column 1, p00000005
     r = RowFromRecord(0x0C, {{"p00000005", "00000007"}}, {1});
     CHECK(r && r->columns == (Cols{{1, 0, 0x0000000700000000ull}}) && r->rating == 0);
@@ -1084,6 +1086,172 @@ int main() {
     const StoredHit h5{0x0C, id1, StoredRow{1, 0, {{2, 2, 1}, {3, 0xFF, 0, true}, {4, 0xFF, 0}}, {}}};
     CHECK(DescribeStored({h5}, "") ==
           " from_store=[0x0000000C:0009000000000001 rank=1 rating=0 columns=[2:2=1, 3:bad, 4:unset]]");
+  }
+
+  // ---- Task 11 mark round (R159): the stand-in answers view 0x0D's column 1 (property 0x2000000D) as type 2, value 1
+  // on every row the store gives for 0x0D, whatever the record holds; the log marks the column when it replaced the
+  // stored value. Expected values are literals: rp11b_two's row read (ledger R157 (3)) "1:unset, 2:2=1, 3:unset,
+  // 4:unset, 5:2=1, 6:2=2, 7:unset, 8:1=1" with rating 2, and the game's own write p2000000d:2=0000000000000001
+  // (R158 (2)).
+  {  // F. the rule in RowFromRecord
+    // the title table's entry the rule takes its property and type from (the brief: stop if it is not 0x2000000D)
+    const TitleColumn* d1 = FindTitleColumn(0x0D, 1);
+    CHECK(d1 && d1->property == 0x2000000Du);
+    // rp11b_two's 0x0D record: columns 2 (p2000000e), 5 (p20000010), 6 (p20000012), 8 (p10000014) and the rating
+    // (p20000015); nothing for column 1
+    const meet::Record two_rec = {{"p2000000e", "0000000000000001"}, {"p20000010", "0000000000000001"},
+                                  {"p20000012", "0000000000000002"}, {"p10000014", "00000001"},
+                                  {"p20000015", "0000000000000002"}};
+    const Ids16 all8 = {1, 2, 3, 4, 5, 6, 7, 8};
+    // the seven other columns as today (literal), column 1 answered: type 2, value 1, marked
+    const Cols seven = {{2, 2, 1}, {3, 0xFF, 0}, {4, 0xFF, 0}, {5, 2, 1}, {6, 2, 2}, {7, 0xFF, 0},
+                        {8, 1, 0x0000000100000000ull}};
+    auto with_first = [&](const Column& first) {
+      Cols c = {first};
+      c.insert(c.end(), seven.begin(), seven.end());
+      return c;
+    };
+    const Column answered{1, 2, 1, false, true};
+    std::optional<StoredRow> r = RowFromRecord(0x0D, two_rec, all8);
+    CHECK(r && r->rank == 1 && r->rating == 2 && r->left_out.empty());
+    CHECK(r && r->columns == with_first(answered));  // NOT {1, 0xFF, 0} (today's 1:unset)
+    // the property stored as 0, as 5 and malformed: answered and marked each time; a malformed one NOT marked bad
+    for (const char* held : {"0000000000000000", "0000000000000005", "zz", "00000000000000010", "ffffffffffffffff"}) {
+      meet::Record rec = two_rec;
+      rec["p2000000d"] = held;
+      r = RowFromRecord(0x0D, rec, all8);
+      CHECK(r && r->rank == 1 && r->rating == 2 && r->columns == with_first(answered));
+    }
+    // 8 hex digits holding 1: the value reads 1 but not with the length of a type 2 property: answered and marked
+    {
+      meet::Record rec = two_rec;
+      rec["p2000000d"] = "00000001";
+      r = RowFromRecord(0x0D, rec, all8);
+      CHECK(r && r->columns == with_first(answered));
+    }
+    // stored as 1 with 16 digits (the game's own write): the same column, NOT marked (nothing replaced); a control,
+    // today's code gives it too
+    meet::Record one_rec = two_rec;
+    one_rec["p2000000d"] = "0000000000000001";
+    r = RowFromRecord(0x0D, one_rec, all8);
+    CHECK(r && r->columns == with_first(Column{1, 2, 1, false, false}));
+    // column 1 not asked: two columns as today, no column 1 added (a control)
+    r = RowFromRecord(0x0D, two_rec, {2, 5});
+    CHECK(r && r->columns == (Cols{{2, 2, 1}, {5, 2, 1}}) && r->left_out.empty());
+    // column 1 asked first, last, in the middle: the order asked is the order given
+    r = RowFromRecord(0x0D, two_rec, {1, 2, 5});
+    CHECK(r && r->columns == (Cols{answered, {2, 2, 1}, {5, 2, 1}}));
+    r = RowFromRecord(0x0D, two_rec, {2, 5, 1});
+    CHECK(r && r->columns == (Cols{{2, 2, 1}, {5, 2, 1}, answered}));
+    r = RowFromRecord(0x0D, two_rec, {6, 1, 2});
+    CHECK(r && r->columns == (Cols{{6, 2, 2}, answered, {2, 2, 1}}));
+    // asked twice: answered both times (one answer per asked id, as every other column)
+    r = RowFromRecord(0x0D, two_rec, {1, 1});
+    CHECK(r && r->columns == (Cols{answered, answered}));
+    // a row from the hand keys alone is a row the store gives: column 1 answered there too
+    r = RowFromRecord(0x0D, {{"rank", "4"}}, {1, 2});
+    CHECK(r && r->rank == 4 && r->columns == (Cols{answered, {2, 0xFF, 0}}));
+    // views 0x0C (column 1 is p00000005, type 0) and 0x1A (column 1 is p20000048, type 2 like 0x0D's): as today
+    // (controls: they go red only under a rule applied to other views)
+    r = RowFromRecord(0x0C, {{"p20000009", "0000000000000001"}}, {1, 2});
+    CHECK(r && r->columns == (Cols{{1, 0xFF, 0}, {2, 2, 1}}));
+    r = RowFromRecord(0x0C, {{"p00000005", "00000000"}, {"p20000009", "0000000000000001"}}, {1});
+    CHECK(r && r->columns == (Cols{{1, 0, 0}}));
+    r = RowFromRecord(0x1A, {{"p20000049", "0000000000000003"}}, {1, 2});
+    CHECK(r && r->columns == (Cols{{1, 0xFF, 0}, {2, 2, 3}}));
+    r = RowFromRecord(0x1A, {{"p20000048", "0000000000000000"}}, {1});
+    CHECK(r && r->columns == (Cols{{1, 2, 0}}));
+    // a 0x0D record that gives no row today gives none: only a property outside 0x0D's table; an empty record
+    // (controls: R159 (3), no row is made up)
+    CHECK(!RowFromRecord(0x0D, {{"p20000018", "0000000000002774"}}, all8));
+    CHECK(!RowFromRecord(0x0D, {}, all8));
+    CHECK(!RowFromRecord(0x0D, {{"p2000000d", "zz"}}, all8));  // only a malformed column 1: not held, no row
+    // through the rows source: the hit the log line reads carries the answered column
+    const ReadRecord read = [&](uint64_t, uint32_t view, meet::StatsMiss*) -> std::optional<meet::Record> {
+      if (view == 0x0D) return two_rec;
+      return std::nullopt;
+    };
+    std::vector<StoredHit> hits;
+    const std::optional<StoredRow> row = StoreRows(read, &hits)(0x0D, id1, all8);
+    CHECK(row && row->columns == with_first(answered));
+    CHECK(hits.size() == 1 && hits[0].row.columns == with_first(answered));
+  }
+  {  // F. the reply's bytes for rp11b_two's record: one view 0x0D, one id, columns 1 to 8 asked. Header at 0, the view
+     // at 8, the row at 0x18 (to 0x48), its column array at 0x48 (8 columns of 0x18, to 0x108)
+    const meet::Record two_rec = {{"p2000000e", "0000000000000001"}, {"p20000010", "0000000000000001"},
+                                  {"p20000012", "0000000000000002"}, {"p10000014", "00000001"},
+                                  {"p20000015", "0000000000000002"}};
+    const ReadRecord read = [&](uint64_t, uint32_t view, meet::StatsMiss*) -> std::optional<meet::Record> {
+      if (view == 0x0D) return two_rec;
+      return std::nullopt;
+    };
+    Request t = Valid();
+    t.results_ptr = 0x40001010;
+    t.results_size = 0x108;
+    const Reply got =
+        BuildReply(t, {id1}, {View{0x0D, {1, 2, 3, 4, 5, 6, 7, 8}}}, Shape::kRowPerId, StoreRows(read, nullptr));
+    Bytes w(0x108, 0);
+    Put32(w, 0, 1);
+    Put32(w, 4, 0x40001018);
+    Put32(w, 8, 0x0D);
+    Put32(w, 8 + 8, 1);
+    Put32(w, 8 + 12, 0x40001010 + 0x18);
+    Put64(w, 0x18, id1);
+    Put32(w, 0x18 + 8, 1);   // rank
+    Put64(w, 0x18 + 16, 2);  // rating
+    Put32(w, 0x18 + 40, 8);
+    Put32(w, 0x18 + 44, 0x40001010 + 0x48);
+    Put16(w, 0x48, 1);  // column 1: type 2 at +8, value 1 at +16 (NOT type 0xFF, value 0)
+    w[0x48 + 8] = 2;
+    Put64(w, 0x48 + 16, 1);
+    Put16(w, 0x60, 2);
+    w[0x60 + 8] = 2;
+    Put64(w, 0x60 + 16, 1);
+    Put16(w, 0x78, 3);
+    w[0x78 + 8] = 0xFF;
+    Put16(w, 0x90, 4);
+    w[0x90 + 8] = 0xFF;
+    Put16(w, 0xA8, 5);
+    w[0xA8 + 8] = 2;
+    Put64(w, 0xA8 + 16, 1);
+    Put16(w, 0xC0, 6);
+    w[0xC0 + 8] = 2;
+    Put64(w, 0xC0 + 16, 2);
+    Put16(w, 0xD8, 7);
+    w[0xD8 + 8] = 0xFF;
+    Put16(w, 0xF0, 8);
+    w[0xF0 + 8] = 1;
+    Put32(w, 0xF0 + 16, 1);  // a 4-byte value in the union's first 4 bytes
+    CHECK(got.code == kSuccess && got.rows_cut == 0 && got.columns_cut == 0);
+    CHECK_BYTES(got.bytes, w);
+    CHECK(got.bytes.size() == 0x108 && got.bytes[0x48 + 8] == 2 && got.bytes[0x48 + 23] == 1);
+  }
+  {  // F. the read line: the answered column marked "(stand-in)"; no mark when the store held 1; other views unchanged
+    const meet::Record two_rec = {{"p2000000e", "0000000000000001"}, {"p20000010", "0000000000000001"},
+                                  {"p20000012", "0000000000000002"}, {"p10000014", "00000001"},
+                                  {"p20000015", "0000000000000002"}};
+    meet::Record one_rec = two_rec;
+    one_rec["p2000000d"] = "0000000000000001";
+    const meet::Record c_rec = {{"p20000009", "0000000000000001"}, {"p2000000a", "0000000000000001"}};
+    const auto row = [](uint32_t view, const meet::Record& rec, const Ids16& cols) {
+      return RowFromRecord(view, rec, cols).value_or(StoredRow{});
+    };
+    const Ids16 all8 = {1, 2, 3, 4, 5, 6, 7, 8};
+    CHECK(DescribeStored({StoredHit{0x0D, id1, row(0x0D, two_rec, all8)}}, "") ==
+          " from_store=[0x0000000D:0009000000000001 rank=1 rating=2 columns=[1:2=1(stand-in), 2:2=1, 3:unset, "
+          "4:unset, 5:2=1, 6:2=2, 7:unset, 8:1=1]]");
+    CHECK(DescribeStored({StoredHit{0x0D, id1, row(0x0D, one_rec, all8)}}, "") ==
+          " from_store=[0x0000000D:0009000000000001 rank=1 rating=2 columns=[1:2=1, 2:2=1, 3:unset, 4:unset, "
+          "5:2=1, 6:2=2, 7:unset, 8:1=1]]");
+    // a row of another view beside it: printed exactly as today (its column 1 unset, no mark)
+    CHECK(DescribeStored({StoredHit{0x0C, id2, row(0x0C, c_rec, {1, 2, 3})},
+                          StoredHit{0x0D, id1, row(0x0D, two_rec, {2, 1})}},
+                         "") ==
+          " from_store=[0x0000000C:0009000000000002 rank=1 rating=0 columns=[1:unset, 2:2=1, 3:2=1], "
+          "0x0000000D:0009000000000001 rank=1 rating=2 columns=[2:2=1, 1:2=1(stand-in)]]");
+    // the mark is the flag's alone: a hand-made column with the flag set prints it, the same without does not
+    CHECK(DescribeStored({StoredHit{0x0D, id1, StoredRow{1, 0, {{1, 2, 1, false, true}, {1, 2, 1}}, {}}}}, "") ==
+          " from_store=[0x0000000D:0009000000000001 rank=1 rating=0 columns=[1:2=1(stand-in), 1:2=1]]");
   }
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
