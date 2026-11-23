@@ -144,7 +144,7 @@ dropped; then "skip <name>", "xmsg <app> <message> <result>", "net <export> <res
 separated by spaces and tabs, printable ASCII only, numbers 0x and 1 to 8 hex digits. Built-in answer names: signin,
 signin_boot, live_connection, xuid, name, privilege, xnaddr, signin_ui, stats_read, stats_rows, storage_path, storage_enum,
 async_later, async_short, session_context, session_property, session_create, session_search, qos_listen, qos_lookup,
-xnaddr_inaddr, stats_write, stats_flush, stats_enum (skippable) and socket (not).
+xnaddr_inaddr, stats_write, stats_flush, stats_enum, string_verify (skippable) and socket (not).
 From rp5c, stats_read answers XUserReadStats (XGI 0xFB message 0xB0021) with a written result (src/retail/rp_stats.h), and
 stats_rows gives each view one row per id asked (id, rank 0, rating 0, no values); "skip stats_rows" gives views with no
 rows instead; "skip stats_read" leaves the SDK's own dispatch (success with nothing written), whatever stats_rows says. An
@@ -223,6 +223,17 @@ one id, the pivot for type 0 (by id), the copy's own id for the other types, eac
 rows. The game's XamEnumerate of the handle, its overlapped and its NtClose are the SDK's own (their lines end "sdk").
 "skip stats_enum" leaves the SDK's stub (r3 untouched, nothing written: Survival crashes again). The game reads view 0's
 first row with no count check, so "skip stats_rows" makes Survival crash under --rp on too (at 0x824BBFD4).
+From the look-around fix round (src/retail/rp_enum.h): for a by-rank create (type 1 or 2) each row's rank is the store
+row's rank when it is above 0, else 1 (U7: the WORLD RANKING boards ask for the top page again until row 0's rank is 1);
+type 0 (by id) and type 3 (by rating) keep the stats read's rank. The results block of a create is kept per handle
+pointer and freed at the next create on the same handle pointer, never at the handle's NtClose (the game reads the rows
+after it; R168).
+From the look-around fix round (U1/U5, src/retail/rp_verify.h; rulings LR1, LR2), one more skippable name: string_verify
+answers XStringVerify (XLiveBase 0xFC message 0x0005000D: DOA4's schema index 0x0D = ordinal 0x0801), the check the game
+makes of every comment, lobby message and session name: every string the request names is accepted (an HRESULT 0
+each), the reply written into the task's results as the reference writes it, result 0. "skip string_verify" leaves the
+SDK's own dispatch (unimplemented: 0x80004005), and the game refuses every text it checks; an "xmsg 0xFC 0x5000D ..."
+line is refused (string_verify covers that key).
 "skip signin" means user
 0 is never answered "signed in to Live" (2); "skip signin_boot" means 2 only from the moment the stand-in has delivered the
 sign-in screen's 0xA/1; "skip signin_boot" together with "skip signin_ui" also means never 2. A result-only "ui" line for
@@ -238,7 +249,13 @@ game.log, under --rp on: "[doa4][RP] stand-in: <built-in answers given>", "[doa4
 (from rp5b), with --answers "[doa4][RP] answers: <s> skip, <r> result", and after the bind of the game's port succeeds
 "[doa4][RP] socket: copy <n> guest 10.99.0.<n>:1000 host 127.0.0.1:<7300 + n>"; under --diag "[doa4][RP] diagnostics on".
 The mode line ("DOA4_RP=log: ..." or "DOA4_RP=on: ...") is printed only once live_calls.log is open.
-out/live_calls.log: the fold's pending counts are written every 600 game frames in every copy (not only at a quit).
+out/live_calls.log: the fold's pending counts are written every 600 game frames in every copy (not only at a quit), and
+from the look-around fix round (LR8) also at the game's shutdown. Under the driver (DOA4_NP_DIR set) the file is
+out/live_calls.log, made new each run, as before; a copy started without the driver under DOA4_RP=on (a play folder:
+DOA4_RP_DIR and no DOA4_NP_DIR) writes <DOA4_RP_DIR>/live_calls_<index>.log instead, opened for append, each start's
+first line "stand-in log: start at <local time>, pid <pid>, appended" (LR8). Such a copy shows no Discord status, as no
+copy of the driver does (DOA4_RP set, like DOA4_NP; game.log "[doa4][DISCORD] a test run (DOA4_NP / DOA4_NP_TEST_DIR /
+DOA4_RP set): status off").
 Socket calls answered by the mapping end "standin" and carry the other side: bind "addr=0.0.0.0 port=1000 host=127.0.0.1:
 7301", sendto "to=10.99.0.2:1000 host=127.0.0.1:7302", recvfrom "from=127.0.0.1:7302 guest=10.99.0.2:1000". From rp5b a
 sendto to any other destination is not handed to the OS: its line carries the destination the game gave and ends
@@ -252,7 +269,10 @@ From rp5c: "stand-in stats_read: title=0x<8 hex> ids=<n> [<16 hex>,...] views=<n
 size=0x<hex> at=@<8 hex> shape=<rows|none> -> 0x<code>[ (<why>)]" for each stats read answered (the decoded request; the
 same text for the same request, so a request repeated every frame folds); from rp5d "stand-in storage_path: user=0x<n>
 facility=<n> file=<name> path=<path> length=<n|-> -> 0x<code>[ (<why>)]" and "stand-in storage_enum: path=<path>
-start=<n> max=<n> results=0x<size> at=@<8 hex> -> 0x<code>[ (<why>)]"; a bind the mapping answered gains
+start=<n> max=<n> results=0x<size> at=@<8 hex> -> 0x<code>[ (<why>)]"; from the look-around fix round "stand-in
+string_verify: strings=<n|-> results=@<8 hex> size=<n> -> 0x<code>[ (<why>)]" (0x0 written; 0x80070057 for an unmapped
+task, request or results range, 0x8007007a for a request shorter than its header or results too small for the reply,
+0x80004005 (internal error); nothing written for any of these); a bind the mapping answered gains
 "connreset=off" (or "connreset=failed err=<n>"; Windows then no longer fails the next receive with err=10054 after a
 datagram to a loopback port nobody listens on), and an answered sendto through a socket the game never bound gains
 "bound=127.0.0.1:0 connreset=off" (the stand-in binds it to loopback before the OS sees the send; a failure there gives
@@ -263,11 +283,17 @@ From Task 13: "stand-in stats_enum: title=0x<8 hex> type=<n> pivot=<16 hex> rows
 title=0x00000000 type=0 pivot=0009000000000001 rows=10 specs=1 @82C4E1E8 views=[0x00000003:1,2,3] size=0x540
 results=@40001000 row=0009000000000001 shape=rows handle=0xF8000048 -> 0x0 from_store=none" (views when the specs
 were read, size when it was computed); the SDK's own line for the call carries nine values (r3 to r10, then the pivot's
-high half) and ends "standin".
+high half) and ends "standin". From the look-around fix round (R168), a create that frees the previous create's block on
+the same handle pointer follows its line with "stand-in stats_enum: freed @<8 hex> of handle @<8 hex>".
 From rp11a the stats_read line ends " from_store=[0x<view 8 hex>:<id 16 hex> rank=<n> rating=<n>, ...]" (every row the
 store gave) or " from_store=none" (with " (no store)" or " (DOA4_RP_STATS=empty)" when that is why), followed, only
 when there is one, by " bad_files=[0x<view 8 hex>:<id 16 hex> <malformed|unreadable>, ...]": every asked view whose
 file exists and gave no record because it does not parse or cannot be read, whether or not other views gave rows. From
+the look-around fix round (B4), a read on the frame step (async_later) whose store read missed a file it could not read
+is asked again at a later frame, up to 3 times, with one line in place of the stats_read line: "stand-in stats_read:
+the store's read missed <n> unreadable file(s): asked again at a later frame (try <k> of 3)"; after the last try (and
+on the inline route) the answer is given as before (that view "no row", named in bad_files), and the stats_read line
+then ends " tries=<n>" when it came after tries. From
 rp11b each row reads "0x<view>:<id> rank=<n> rating=<n> columns=[<id>:<type>=<value>, ...][ left_out=[<id>, ...]]"
 (a column's type is the X_USER_DATA type number, its value in decimal for types 0 to 2; "<id>:unset" for one the file
 lacks, "<id>:bad" for one whose key the file holds with a value that is not 8 or 16 hex digits, both UNSET in the
@@ -295,17 +321,27 @@ standin" and the XMsgStartIORequest line "-> 0x3e5 standin" (pending); at the co
 own line (stand-in stats_read, stats_write, stats_flush or storage_enum) and then "stand-in async done: <app>:<message> @<overlapped>
 +<n> frames -> 0x<code>[ (<why>)]" (under --diag with " stats_state=0x<v> mgr+16=0x<v> storage=0x<v>", the stats
 reader's state, the manager's word and the storage step's word at that moment). Also "stand-in async cancelled: ... ->
-0x4c7", "stand-in async refused: ... <n> pending -> 0x80004005" and "stand-in async: ... started again while pending; the
+0x4c7", for a cancel of a request whose answer is running on the frame step "stand-in async cancelled: @<overlapped>
+while its answer runs: the frame step completes it as cancelled" followed by what the SDK's cancel does next (the
+look-around fix round, B3: read from the overlapped's event; the stand-in is not told whether the game asked to wait):
+" (cancelled on the completing thread: not waited for)", "; the SDK's cancel waits on its event 0x<h> for that
+completion when the game asked to wait", "; no event: the SDK's cancel returns at once" (or "; no event (0x<h> not
+found): the SDK's cancel returns at once") or "; its event not read (overlapped not readable)",
+"stand-in async refused: ... <n> pending -> 0x80004005" and "stand-in async: ... started again while pending; the
 earlier <app>:<message> is dropped". game.log: "[doa4][RP] async: answered requests completed <n> frames after the call"
 or "... completed inside the call" (skip async_later).
 From rp7a: "stand-in session_context: user=0x<n> id=0x<id> value=0x<v> -> 0x0", "stand-in session_property: user=0x<n>
 id=0x<id> size=<n> value=<hex|-> -> 0x0" (a value not kept says why), "stand-in session_create: flags=0x<f> public=<n>
 private=<n> user=0x<n> host id=<16 hex> nonce=<16 hex> copy=<k> contexts=<n> properties=<n> put=<ok|failed: <reason>
-(tried again later)> -> 0x0" (or "... join: nothing written, nothing put -> 0x0"; the game's answer never depends on the
-put), "stand-in session_create: put again id=<16 hex> try <n> -> <written|failed: <reason>>" for a failed put tried
+(tried again later)> removed=<n> previous=<none|<16 hex> (removed|not there|not removed: <reason>)> -> 0x0" (or "...
+join: nothing written, nothing put -> 0x0"; the game's answer never depends on the put; from the look-around fix round,
+B1: before the put every session of this copy in the store is removed, removed= their count, and after it the session
+this copy hosted before is removed by its id, previous=), "stand-in session_create: put again id=<16 hex> try <n> -> <written|failed: <reason>>" for a failed put tried
 again by the frame step (the first step after it, then every 30 frames, until written), "stand-in session_search: results=<n> [<ids>] found=<n>
 own=<n> unreadable=<n> over=<n> no_room=<n> max=<n> size=0x<size> at=@<8 hex> -> 0x<code>", and "stand-in meet: <line>"
-for a store file found malformed or unreadable; game.log "[doa4][RP] meet: store opened on DOA4_RP_DIR". Under --diag,
+for a store file found malformed or unreadable; game.log "[doa4][RP] meet: store opened on DOA4_RP_DIR". From the
+look-around fix round (B1), at start, before guest code, once per copy with a store: "stand-in meet: removed <n>
+session(s) of copy <k> at start" (the sessions an earlier start of this copy put into the same DOA4_RP_DIR). Under --diag,
 once per run: "diag thread frame_step on 0x<n>", "diag thread FB:000B0010 started on 0x<n> frame_step=0x<m>" (and
 FB:000B0016), "diag thread session_create answered on 0x<n> frame_step=0x<m>" (and session_search).
 Under --diag (src/retail/rp_live.h has the full list), each with the log's "<seq> f=<frame> " prefix, through the fold:
@@ -332,7 +368,8 @@ reported as the game's.
 
 The fight hash (from rp8a, src/retail/rp_hash.h; compared by tools/rp_compare.py)
 --------------------------------------------------------------------------------
-out/rp_fight_hash.txt (<DOA4_NP_DIR>/rp_fight_hash.txt), under --rp on, or in the equality control below, created at its
+out/rp_fight_hash.txt (<DOA4_NP_DIR>/rp_fight_hash.txt), under --rp on (from the look-around fix round, A1: only when
+live_calls.log was opened; a copy whose call log was refused runs as the base build), or in the equality control below, created at its
 first line, never before (a file already there is replaced); ASCII, LF ends, each line flushed when written. Hex is
 lowercase.
   regions side0 side1 gen                                        the first line, once
@@ -365,6 +402,9 @@ come from our own session's frame hook instead,
 right after its own digest row (the state entering session frame f), once per session frame while the fight state byte is
 2, with <frame> = the session frame; the re-seed hook writes none and nothing is poked; end and match-end as above.
 game.log lines of the fight hash:
+  "[doa4][RP] fight hash: retail <on|off> session <on|off>"      once at start, in every mode (the look-around fix round,
+                                                                 A1): retail on = the hash of a retail run (--rp on, the
+                                                                 call log opened), session on = DOA4_RP_HASH_SESSION=1
   "[doa4][RP] delay <n>"                                         a retail match's first h line: netmatch +14612
   "[doa4][RP] poke: match 1 frame <f> side0 life <old> -> <new>" --poke F: on match 1's h line with frame F, after its
                                                                  hashes, bit 0 of side0's life (u16 at 0x83033B64) flipped
@@ -379,9 +419,10 @@ beside the hash file, written only when BOTH hold: the hash file's retail condit
 and --diag (DOA4_RP_DIAG=1). Without --diag there is no such file, no such line and no extra read of guest memory, and
 rp_fight_hash.txt is the same in every mode with or without it. Created at its first line (a file already there is
 replaced); ASCII, LF ends, hex lowercase; whole lines are held and written in one write of the file: every 60 lines, at
-once after every seed line and every last=1 line, at the session's quit (np_session.cpp's Quit, beside live_calls.log's
-flush) and at the writer's end. A copy that is killed (the driver's ending, the shutdown watchdog's TerminateProcess,
-doa4_app_hooks.cpp) or that crashes loses the lines held since the last of these: at most 59, the newest. Three kinds of line:
+once after every seed line and every last=1 line, and at the session's quit (np_session.cpp's Quit, beside
+live_calls.log's flush); from the look-around fix round (B6) the writer is never destroyed in the game, so nothing is
+written at exit. A copy that exits, is killed (the driver's ending, the shutdown watchdog's TerminateProcess,
+doa4_app_hooks.cpp) or crashes loses the lines held since the last of these: at most 59, the newest. Three kinds of line:
   rp_between version=1 regions=side0,side1 side0=83033b40 side1=83033bdc bytes=120
                                                                  the first line, once: the format's version and the two
                                                                  regions (address and length) the fr lines print
