@@ -409,6 +409,16 @@ int main() {
     CHECK((se::Writes(bad, se::CheckRequest(bad, true, true), made, 0x540) ==
            std::vector<se::Write>{{0x8341F3C0, 0}, {0x7001FF50, 0}}));
   }
+  {  // the look-around fix round (R168): the block keeper returns the block kept for that handle pointer before (the
+     // one to free), and keeps the new one; another handle pointer has its own
+    se::BlockKeeper keeper;
+    CHECK(!keeper.Replace(0x4053F4C0, 0x3016B000).has_value());                                     // first: nothing
+    CHECK(keeper.Replace(0x4053F4C0, 0x3016F000) == std::optional<uint32_t>(0x3016B000u));          // second: block 1
+    CHECK(keeper.Replace(0x4053F4C0, 0x30173000) == std::optional<uint32_t>(0x3016F000u));          // third: block 2
+    CHECK(!keeper.Replace(0x8341F3C0, 0x30177000).has_value());                                     // another handle
+    CHECK(keeper.Replace(0x4053F4C0, 0x3017B000) == std::optional<uint32_t>(0x30173000u));          // the first's own
+    CHECK(keeper.Replace(0x8341F3C0, 0x3017F000) == std::optional<uint32_t>(0x30177000u));
+  }
   {  // the log line
     se::Report ok;
     ok.request = Logged();

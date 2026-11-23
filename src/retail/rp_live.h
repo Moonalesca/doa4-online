@@ -69,6 +69,11 @@
 //                                                                     0x0005000D (DOA4's schema index 0x0D = ordinal
 //                                                                     0x0801; see LR1), rp_verify.h; two per comment
 //                                                                     check (locales en-us and jp-JP)
+//   stand-in stats_enum: freed @<8 hex> of handle @<8 hex>
+//                                                                     the look-around fix round (R168): the results
+//                                                                     block kept for that handle pointer's previous
+//                                                                     create, freed at its next create (rp_enum.h
+//                                                                     BlockKeeper)
 //   stand-in session_context: user=0x<n> id=0x<id> value=0x<v>[ (not kept: <why>)] -> 0x<code>[ (<why>)]
 //   stand-in session_property: user=0x<n> id=0x<id> size=<n> value=<hex|->[ (not kept: <why>)] -> 0x<code>[ (<why>)]
 //   stand-in session_create: flags=0x<f> public=<n> private=<n> user=0x<n> host id=<16 hex> nonce=<16 hex> copy=<k>

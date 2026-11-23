@@ -163,6 +163,9 @@ struct State {
   std::string room_text;
   bool room_off = false;
   bool in_room = false;
+  // The look-around fix round (R168, rp_enum.h BlockKeeper; under mu): the stats enumerator's results block kept per
+  // handle pointer, freed by StatsEnum at that handle pointer's next create.
+  stats_enum::BlockKeeper enum_blocks;
 };
 State& St() {
   static State* s = new State;  // never destroyed: a guest thread may call a hook while the process exits
@@ -494,11 +497,15 @@ std::optional<uint32_t> XnAddrToInAddr(std::span<const uint32_t> args) {
 // size made with the same bytes as its item (fork: XStaticUntypedEnumerator, xam_user.cc:1715-1768). Every guest write
 // is made last, exactly those of rp_enum Writes: the zeros the reference writes before a later check, then, for a made
 // enumerator, the size and the handle (the game waits in this synchronous call, so it never sees the writes' moment
-// differ from the reference's). The block is never freed (the item's pointers point into it after the SDK's XamEnumerate copies
-// the item into the game's buffer; the reference never frees its block either). The game's XamEnumerate, its overlapped
+// differ from the reference's). The block is not freed at the handle's close (the item's pointers point into it after the SDK's XamEnumerate copies
+// the item into the game's buffer, which the game reads after its NtClose; the reference never frees its block). The
+// look-around fix round (R168): it is kept per handle pointer (State::enum_blocks, rp_enum.h BlockKeeper) and freed at
+// the next create made on the same handle pointer. The game's XamEnumerate, its overlapped
 // and its NtClose of the handle are the SDK's own. One line, the same text for the same request and store:
 //   <rp_enum Line>[<rp_stats DescribeStored> (when the results were made)][<rp_stats DescribeCut>]
 //   stand-in stats_enum: values=<n> -> not answered (not 9 values)
+// then, when a block was freed:
+//   stand-in stats_enum: freed @<8 hex> of handle @<8 hex>
 std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
   State& s = St();
   const std::optional<stats_enum::Request> decoded = stats_enum::DecodeArgs(args);
@@ -519,6 +526,7 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
   const stats_enum::Check check = stats_enum::CheckRequest(r, writable(r.handle_ptr), writable(r.size_ptr));
   rep.code = check.code;
   rep.why = check.why;
+  std::optional<uint32_t> freed;  // R168: the block this create's handle pointer kept before
   if (check.code == stats_enum::kSuccess) {
     auto* ks = rex::system::kernel_state();
     uint32_t block = 0;
@@ -563,6 +571,11 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
               std::memcpy(Host(block), reply.bytes.data(), reply.bytes.size());  // == size bytes
               std::memcpy(e->AppendItem(), reply.bytes.data(), reply.bytes.size());
               const uint32_t results = block;
+              {  // R168: kept for this handle pointer; the one kept for it before is freed below (an allocation that
+                 // throws here keeps nothing: the catch frees this block, and nothing is freed)
+                std::lock_guard<std::mutex> lock(s.mu);
+                freed = s.enum_blocks.Replace(r.handle_ptr, results);
+              }
               block = 0;  // kept: the item's pointers point into it
               rep.made = stats_enum::Made{results, row, shape, e->handle()};
               stored.swap(stored_text);
@@ -577,6 +590,9 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
       rep.made.reset();
     }
     if (block != 0) ks->memory()->SystemHeapFree(block);  // not kept: nothing points into it
+    // R168: the previous create's block on this handle pointer (the game has closed that enumerator and, by
+    // sub_8243EDA8's order, frees its copy of the rows after this create; inferred, rp_enum.h)
+    if (freed) ks->memory()->SystemHeapFree(*freed);
   }
   // every guest write of the call, from rp_enum Writes (the check's zeros; for a made enumerator the size and the
   // handle); each pointer was checked writable by CheckRequest's inputs, and nothing has unmapped it since (same thread)
@@ -584,6 +600,9 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
     rex::memory::store_and_swap<uint32_t>(Host(w.at), w.value);
   }
   rp::LogLine(stats_enum::Line(rep) + stored + cut);
+  if (freed) {
+    rp::LogLine(fmt::format("stand-in stats_enum: freed @{} of handle @{}", Hex8(*freed), Hex8(r.handle_ptr)));
+  }
   return rep.code;
 }
 
