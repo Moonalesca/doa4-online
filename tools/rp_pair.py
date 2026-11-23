@@ -67,6 +67,9 @@ OTHER_IMAGES = ("deadlock.exe", "RocketLeague.exe", "chrome.exe")
 # X1 (review of fix round 5): the variables gettext reads to find argparse's message catalogue; main takes them out of the
 # environment while it builds and runs its parser, so no value of theirs can steer a file system call before stage 1.
 LOCALE_VARS = ("LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG")
+# R174: a number as the game's Number() takes DOA4_RP_PING and DOA4_RP_POKE (src/retail/rp_switch.cpp:34-40): ASCII digits
+# only, no leading zero (the single digit 0 is zero), at most 9 digits.
+GAME_NUMBER = r"0|[1-9][0-9]{0,8}"
 
 # The request files a record session reads from its out folder every 15 frames and deletes when it takes them
 # (src/net/np_session.cpp PollRequests, Take).
@@ -617,7 +620,7 @@ def env_problem(environ, roots):
     at ';', outer spaces and quotes dropped, a leading \\\\?\\ dropped; a piece that is an absolute path with a drive letter
     is compared like a path option with both forms of every root's userdata, and refuses the run when it is that folder or
     lies inside it, and likewise when it is or lies inside a root's play folder (play_folder, F1). Nothing is resolved or
-    opened for this (a relative value, a link and a UNC spelling are not seen)."""
+    opened for this (a relative value, a link, a UNC spelling and an 8.3 short name such as DOA4~1 are not seen; R174)."""
     forms = root_forms(roots)
     users = [(_key(os.path.join(r, "userdata")), os.path.join(r, "userdata")) for r in forms]
     for name in sorted(environ):
@@ -815,12 +818,14 @@ def text_problems(a):
             if value is not None:
                 p.append(f"{opt} works only with --rp on")
     else:
-        if a.ping is not None and not (re.fullmatch(r"[0-9]{1,3}", a.ping) and 1 <= int(a.ping) <= 999):
+        # R174: the game's own accept set, so no value passes here that the copy refuses (src/retail/rp_switch.cpp Number():
+        # digits only, no leading zero, at most 9 digits; Parse: the ping then 1 to 999)
+        if a.ping is not None and not (re.fullmatch(GAME_NUMBER, a.ping) and 1 <= int(a.ping) <= 999):
             p.append(f"--ping {a.ping!r} is not 1 to 999")
         if (a.poke is None) != (a.poke_copy is None):
             p.append("--poke and --poke-copy go together")
         elif a.poke is not None:
-            if not re.fullmatch(r"[0-9]+", a.poke):
+            if not re.fullmatch(GAME_NUMBER, a.poke):
                 p.append(f"--poke {a.poke!r} is not a frame number")
             if a.poke_copy not in ("1", "2") or (a.solo and a.poke_copy == "2"):
                 p.append(f"--poke-copy {a.poke_copy!r} is not a copy that runs (1 or 2; 1 with --solo)")
@@ -1946,9 +1951,9 @@ def build_parser():
     ap.add_argument("--solo", action="store_true", help="only copy 1 runs; `both` means copy 1")
     ap.add_argument("--rp", choices=["log", "on"], help="DOA4_RP for both copies (unset without it)")
     ap.add_argument("--fix", help="DOA4_NP_FIX for both copies (default none)")
-    ap.add_argument("--ping", help="DOA4_RP_PING for both copies (1 to 999; --rp on)")
+    ap.add_argument("--ping", help="DOA4_RP_PING for both copies (1 to 999, no leading zero; --rp on)")
     ap.add_argument("--poke-copy", help="the copy (1 or 2) that gets DOA4_RP_POKE=--poke (--rp on)")
-    ap.add_argument("--poke", help="the fight frame of DOA4_RP_POKE")
+    ap.add_argument("--poke", help="the fight frame of DOA4_RP_POKE (0 to 999999999, no leading zero)")
     ap.add_argument("--stats-copy", help="N=empty: copy N gets DOA4_RP_STATS=empty (--rp on)")
     ap.add_argument("--userdata", help="the save both copies start from (default <DOA4_ROOT>/np_phase0/ud_pristine)")
     ap.add_argument("--userdata-1", help="copy 1's own save (overrides --userdata)")

@@ -36,7 +36,9 @@ DOA4_NP_DIR=<run>/out,
 DOA4_NP_FIX=<--fix or none>, DOA4_NP_SEED=7, DOA4_NP_SCRIPT=<run>/start.txt ("connect 0 1", and no input),
 SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT=0x0000/0x0000 (no real controller is opened, whatever the caller set) and,
 with --rp, DOA4_RP, DOA4_RP_INDEX, DOA4_RP_NAME, DOA4_RP_DIR=<DIR>/NAME_meet (both copies), and under --rp on the
-DOA4_RP_PING / DOA4_RP_POKE / DOA4_RP_STATS of the options; with --diag (needs --rp log or on) DOA4_RP_DIAG=1; with
+DOA4_RP_PING / DOA4_RP_POKE / DOA4_RP_STATS of the options (--ping 1 to 999 and --poke 0 to 999999999, each as the
+game's own Number() takes it, src/retail/rp_switch.cpp: digits only, no leading zero, at most 9 digits; any other text,
+040 or 007 among them, is refused before anything, R174); with --diag (needs --rp log or on) DOA4_RP_DIAG=1; with
 --answers FILE (needs --rp on) the file copied byte for byte into the copy's run folder as answers.txt and
 DOA4_RP_ANSWERS=<run>/answers.txt (each copy its own). Every other variable of the caller is handed on as it is (PATH,
 TEMP, a library's own variables: a program may open what they name), which is why one that names the user's save refuses
@@ -464,7 +466,8 @@ created or started (see below), so a run never happens and then fails to write i
 Refusals before anything (nothing is created or started): a NAME that is not a plain name, equal indexes (equal ports), an
 index outside 1-2, an invalid or
 repeated name, a missing exe or save, a scenario error (with its line number), options that need --rp on (--ping, --poke,
---poke-copy, --stats-copy, --answers) or --rp (--diag), an answers file that cannot be read, a bad CPU mask,
+--poke-copy, --stats-copy, --answers) or --rp (--diag), a --ping or --poke the game would refuse (R174), an
+answers file that cannot be read, a bad CPU mask,
 an existing run folder or verdict file, an existing NAME_pair.txt.tmp (a file, a folder, a link, read-only or not), a
 non-empty NAME_meet, and a running dead_or_alive_4.exe this driver did not start
 or, under --quiet-pc only, a running deadlock.exe / RocketLeague.exe / chrome.exe (named with pid and path). Such a refusal
@@ -559,7 +562,8 @@ Not detected: a drive letter mapped onto the folder (subst, a mapped network dri
 the copy, between an entry's check and its copy; a userdata folder that is itself a link (its target's spelling is not
 protected); a copy of the driver run outside the doa4 folder with DOA4_ROOT unset, which protects neither real root
 (both default to the driver's own location); a caller's variable that reaches the save through a link, a relative value or
-a UNC spelling (rule 6 compares text only); a link put in place of one of the driver's own paths after its check (rule 5)
+a UNC spelling, or a piece of a variable spelled with an 8.3 short name (a component with ~, such as
+C:/Users/<you>/DOA4~1/userdata: rule 1's ~ refusal reads the path options only, and rule 6 compares text only; R174); a link put in place of one of the driver's own paths after its check (rule 5)
 and before its use; and a snapshot.txt given a second name, or replaced by a link, between the driver's lstat of it and
 its open (one that is linked when it is looked at is not opened: "build: not read (linked)"). Where the driver is started
 from is the caller's choice: a driver whose worktree folder (two levels above its own file) is, or lies inside,

@@ -5927,12 +5927,13 @@ def test_rp_pair_mode_whole(root):
     # final review C3 (F3): under --rp on the copy's mode line is compared whole with the line built from what the driver set
     # for that copy (rp_log.cpp AtStart's format: ping and poke as numbers, stats empty or keep, dir and answers printable).
     # Excluded wrong version: the prefix compare (the stats-keep row reads ok under it).
-    code, out, runs = rp_run(root, "mwok", "1 quit\n", "--solo", "--rp", "on", "--stats-copy", "1=empty", "--ping", "040")
+    # (R174: the row gave --ping 040, a value the game's Number() refuses; the driver refuses it now, so the row gives 40)
+    code, out, runs = rp_run(root, "mwok", "1 quit\n", "--solo", "--rp", "on", "--stats-copy", "1=empty", "--ping", "40")
     v = rp_verdict(runs, "mwok")
     want = (f"[doa4][RP] DOA4_RP=on: copy 1 name PLAYER1 dir {os.path.join(runs, 'mwok_meet')} ping 40 poke none stats empty "
             "answers none")
     check(code == 0 and rp_first(v) == "verdict ok" and rp_field(v, 1, "mode") == want,
-          f"rp_pair mode whole: the matching line (ping given as 040, written 40; stats empty) is ok: exit {code} "
+          f"rp_pair mode whole: the matching line (ping 40; stats empty) is ok: exit {code} "
           f"{rp_field(v, 1, 'mode')!r}\nwanted {want!r}\n{out}")
     code, out, runs = rp_run(root, "mwkeep", "1 quit\n", "--solo", "--rp", "on", "--stats-copy", "1=empty",
                              FAKE_RP_STATS_KEEP="_1")
@@ -6755,6 +6756,35 @@ def test_rp_pair_locale_vars(root):
                 os.environ[k] = v
         if old_break is not None:
             sig.signal(sig.SIGBREAK, old_break)
+
+
+def test_rp_pair_lr2c_ping_poke(root):
+    # R174 (look-around Task 2c): --ping and --poke are accepted exactly as the game's Number() takes DOA4_RP_PING and
+    # DOA4_RP_POKE (src/retail/rp_switch.cpp:34-40: digits only, no leading zero (the single digit 0 is zero), at most 9
+    # digits; :171: the ping then 1 to 999). A refused value is a text problem of stage 1: exit 2, the verdict line names that
+    # one problem, nothing is created. An accepted edge reaches the copy's variables and its mode line (verdict ok).
+    # Excluded wrong versions: the base's [0-9]{1,3} and [0-9]+ (040, 007 and 1234567890 pass), a leading zero allowed, a
+    # 10-digit limit, a ping range that loses an edge (0 or 1000 accepted, 1 or 999 refused).
+    for name, args, want in (("pp040", ("--ping", "040"), "--ping '040' is not 1 to 999"),
+                             ("pp0", ("--ping", "0"), "--ping '0' is not 1 to 999"),
+                             ("pp1000", ("--ping", "1000"), "--ping '1000' is not 1 to 999"),
+                             ("pk007", ("--poke-copy", "1", "--poke", "007"), "--poke '007' is not a frame number"),
+                             ("pk10d", ("--poke-copy", "1", "--poke", "1234567890"), "--poke '1234567890' is not a frame number")):
+        code, out, made = rp_refused(root, name, "1 quit\n", "--solo", "--rp", "on", *args)
+        lines = out.splitlines()
+        check(code == 2 and f"verdict refused: {want}" in lines and "nothing was created or started" in lines
+              and rp_nothing_made(made, name),
+              f"rp_pair R174 {' '.join(args)}: refused as the one text problem {want!r}, nothing created: exit {code} {made}\n{out}")
+    for name, ping, poke in (("pa999", "999", "0"), ("pa1", "1", "999999999")):
+        code, out, runs = rp_run(root, name, "1 quit\n", "--solo", "--rp", "on", "--ping", ping, "--poke-copy", "1", "--poke", poke)
+        v = rp_verdict(runs, name)
+        rep = rp_report(runs, name, 1)
+        want = (f"[doa4][RP] DOA4_RP=on: copy 1 name PLAYER1 dir {os.path.join(runs, name + '_meet')} ping {ping} poke {poke} "
+                "stats keep answers none")
+        check(code == 0 and rp_first(v) == "verdict ok" and rp_field(v, 1, "mode") == want
+              and rep.get("env DOA4_RP_PING") == ping and rep.get("env DOA4_RP_POKE") == poke,
+              f"rp_pair R174 --ping {ping} --poke {poke}: accepted, the copy gets both as given and its mode line is ok: exit {code} "
+              f"{rp_field(v, 1, 'mode')!r} {rep.get('env DOA4_RP_PING')!r} {rep.get('env DOA4_RP_POKE')!r}\nwanted {want!r}\n{out}")
 
 
 def test_rp_pair_wait_timeout(root):
