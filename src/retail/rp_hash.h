@@ -25,9 +25,11 @@
 // The between record (rp11a; rulings R138 (3), R142 (4), R143): with the retail mode (DOA4_RP=on, no
 // DOA4_RP_HASH_SESSION) AND DOA4_RP_DIAG=1, the same Writer, under the same mutex, writes <DOA4_NP_DIR>/rp_between.txt,
 // the frames the hash does not cover. Created at its first line; whole lines held and written in one write every
-// kBetweenFlushLines lines, after every seed line, after every last=1 line, at the session's quit (FlushBetween, from
-// np_session.cpp's Quit) and at the writer's end (the sink's destructor). A copy that is killed (the driver's ending, the
-// shutdown watchdog's TerminateProcess) or crashes loses the lines held since the last flush: at most 59, the newest.
+// kBetweenFlushLines lines, after every seed line, after every last=1 line and at the session's quit (FlushBetween, from
+// np_session.cpp's Quit). The look-around fix round (B6): the writer and its sink are never destroyed in the game (a
+// guest thread may reach them while the process exits), so nothing is written at exit; a copy that exits, is killed
+// (the driver's ending, the shutdown watchdog's TerminateProcess) or crashes loses the lines held since the last flush:
+// at most 59, the newest.
 //   rp_between version=1 regions=side0,side1 side0=83033b40 side1=83033bdc bytes=120      the first line, once
 //   seed <match> f=<session frame> ra=<8 hex> nm0=<n> nmf=<n> seed=<8 hex> tid=0x<hex>
 //       every seeding of kGenerator whose return address is not kFightSite, in the hook, before the original function
@@ -237,7 +239,8 @@ void OnFrame(uint8_t* base);
 void FlushBetween();
 // The session's frame hook calls this; no Writer, or not the session mode: out at once, no read.
 void OnSessionFrame(uint32_t session_frame, uint8_t* base);
-// Host tests only: undoes Start (no Writer, OnReseed unarmed).
+// Host tests only: undoes Start (no Writer, OnReseed unarmed) and deletes what Start made (the only place it is deleted;
+// the sink's destructor writes the held between lines). No other thread may be in the hash's functions then.
 void StopForTest();
 
 }  // namespace doa4::rp::hash

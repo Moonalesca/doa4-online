@@ -379,11 +379,16 @@ namespace {
 std::atomic<uint32_t> g_reseed_site{0};  // kFightSite when OnReseed is armed, else 0 (no return address is 0)
 std::atomic<Writer*> g_writer{nullptr};
 std::atomic<bool> g_reseed_any{false};  // the between record: every return address reaches the Writer
-std::function<uint32_t()> g_frames;     // the session frame (live_calls.log's f=), set by Start before guest code
-std::unique_ptr<FileSink> g_sink;
-std::unique_ptr<Writer> g_owned;
+// The look-around fix round (B6): the Writer, its sink and the frames callback are made by `new` in Start and never
+// deleted in the game: a guest thread (OnReseed) or the frame step may still reach them through g_writer while the
+// process exits, after static destruction has begun (rp_live.cpp St() leaks its State for the same reason, R121 M5).
+// Only StopForTest deletes them (host tests, no other thread running). So the sink's destructor never runs in the game:
+// the between record's held lines are written at the session's quit (FlushBetween), not at exit.
+std::function<uint32_t()>* g_frames = nullptr;  // the session frame (live_calls.log's f=), set by Start before guest code
+FileSink* g_sink = nullptr;
+Writer* g_owned = nullptr;
 
-uint32_t SessionFrame() { return g_frames ? g_frames() : 0; }
+uint32_t SessionFrame() { return g_frames && *g_frames ? (*g_frames)() : 0; }
 
 // This thread's number as the C++ runtime prints it (the OS thread id on Windows), as rp_live.cpp's diag thread lines.
 uint32_t ThreadNumber() {
@@ -405,10 +410,11 @@ void Start(const Switch& s, std::string np_dir, std::function<void(std::string_v
         (c.session ? "on" : "off"));
   }
   if (!c.retail && !c.session) return;  // both off: nothing is made, nothing is armed
-  g_frames = std::move(frames);
-  g_sink = std::make_unique<FileSink>(std::move(np_dir), std::move(log));
-  g_owned = std::make_unique<Writer>(c, g_sink.get());
-  g_writer.store(g_owned.get(), std::memory_order_release);
+  // B6: never deleted in the game (see g_owned)
+  g_frames = new std::function<uint32_t()>(std::move(frames));
+  g_sink = new FileSink(std::move(np_dir), std::move(log));
+  g_owned = new Writer(c, g_sink);
+  g_writer.store(g_owned, std::memory_order_release);
   if (c.retail && !c.session) g_reseed_site.store(kFightSite, std::memory_order_release);
   if (c.retail && !c.session && c.diag) g_reseed_any.store(true, std::memory_order_release);
 }
@@ -447,10 +453,15 @@ void OnSessionFrame(uint32_t session_frame, uint8_t* base) {
 void StopForTest() {
   g_reseed_site.store(0);
   g_reseed_any.store(false);
-  g_frames = nullptr;
   g_writer.store(nullptr);
-  g_owned.reset();
-  g_sink.reset();
+  // host tests only (no other thread running): the one place they are deleted; the sink's destructor writes the held
+  // between lines and closes the files
+  delete g_owned;
+  g_owned = nullptr;
+  delete g_sink;
+  g_sink = nullptr;
+  delete g_frames;
+  g_frames = nullptr;
 }
 
 }  // namespace doa4::rp::hash
