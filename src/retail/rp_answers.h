@@ -68,6 +68,11 @@
 //              rows for the pivot id, or the copy's own id for a type other than 0; stats_rows skipped gives none) and
 //              its size and handle written, result 0; XamEnumerate and NtClose of the handle are the SDK's own. Skipped:
 //              the SDK's stub (r3 untouched, nothing written; Survival then crashes under `on`, run rp13_sv1_1).
+//   The look-around fix round (rp_verify.h; rulings LR1, LR2):
+//   string_verify  XLiveBase 0xFC message 0x0005000D (XStringVerify: DOA4's schema index 0x0D = ordinal 0x0801; see
+//              LR1): every string the request names is accepted (an HRESULT 0 each), the reply written into the task's
+//              results as the reference writes it, result 0. Skipped: the SDK's own dispatch (unimplemented:
+//              0x80004005), and the game refuses every comment, message and session name it checks.
 //
 // The file: bytes; lines end at LF (a CR right before the LF is dropped, so a CRLF file reads as an LF one). Each line is
 // read without its outer spaces and tabs. A line that is then empty, or starts with #, is nothing. Every other line is
@@ -105,7 +110,7 @@ struct BuiltIn {
   uint32_t app = 0, message = 0;            // the application message it answers (0, 0: none)
 };
 
-inline constexpr std::array<BuiltIn, 25> kBuiltIns = {{
+inline constexpr std::array<BuiltIn, 26> kBuiltIns = {{
     {"signin", true, "", {"XamUserGetSigninState", "", ""}},
     {"signin_boot", true, "", {"XamUserGetSigninState", "", ""}},
     {"live_connection", true, "", {"", "", ""}},
@@ -131,6 +136,8 @@ inline constexpr std::array<BuiltIn, 25> kBuiltIns = {{
     {"stats_write", true, "xmsg", {"", "", ""}, 0xFB, 0x000B0025},
     {"stats_flush", true, "xmsg", {"", "", ""}, 0xFB, 0x000B0026},
     {"stats_enum", true, "net", {"XamUserCreateStatsEnumerator", "", ""}},
+    // DOA4's schema index 0x0D = ordinal 0x0801 (XStringVerify); see LR1
+    {"string_verify", true, "xmsg", {"", "", ""}, 0xFC, 0x0005000D},
 }};
 
 // The exports that consult the SDK's net hook (sdk-rp: REX_LIVE_EXPORT(..., kNet), REX_LIVE_EXPORT_NET_STUB,

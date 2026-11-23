@@ -144,7 +144,8 @@ class LiveConnection {
 //   counts, rp_answers.h kFileXmsgAppXgi and kFileXmsgAppXlivebase, because a line of another application answers
 //   nothing on either route) or a built-in answer of an application message is given (`builtin_xmsg`: rp_answers.h
 //   AnyMessageAnswer, from round 4 read from kBuiltIns' app and message fields: stats_read, storage_path,
-//   storage_enum, the four session answers or, from Task 11, stats_write or stats_flush not skipped), so that skipping
+//   storage_enum, the four session answers, from Task 11 stats_write or stats_flush, or, from the look-around fix
+//   round, string_verify not skipped), so that skipping
 //   all of them with no answering xmsg line leaves the member empty and the SDK's dispatch exactly as before.
 //   Round 4: `later` (the SDK's xmsg_later and xmsg_cancel members together) only with xmsg and `defer` (async_later not
 //   skipped): skipping async_later leaves both empty, so the SDK completes inside the call as build rp5d did.

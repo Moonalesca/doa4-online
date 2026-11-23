@@ -62,6 +62,7 @@
 #include "rp_session.h"
 #include "rp_stats.h"
 #include "rp_storage.h"
+#include "rp_verify.h"
 
 namespace doa4::rp::live {
 namespace {
@@ -928,6 +929,54 @@ uint32_t StorageEnum(uint32_t buffer) {
   return code;
 }
 
+// XStringVerify (built-in answer string_verify; rp_verify.h; the look-around fix round, U1/U5, LR2). DOA4's schema index
+// 0x0D = ordinal 0x0801 (XStringVerify); see LR1. The message's first word (the task, as storage_enum reads it), the
+// task's 0x4C bytes (rp_storage.h DecodeTask), its marshalled request and its results are each checked as guest memory
+// (Mapped) before anything is read or written; the reply (verify::BuildReply: every string accepted) is written over the
+// whole results buffer. Refusals, as stats_read's: an unmapped task, request or results range is X_E_INVALIDARG
+// (0x80070057), a request shorter than its header or results too small for the reply 0x8007007A; nothing is written
+// then. One line:
+//   stand-in string_verify: strings=<n|-> results=@<8 hex> size=<n> -> 0x<code>[ (<why>)]
+uint32_t StringVerify(uint32_t buffer) {
+  uint32_t code = verify::kInvalidArg;
+  std::string why;
+  std::optional<uint16_t> strings;
+  storage::Task task;
+  const std::optional<uint32_t> task_ptr = buffer ? Read32(buffer) : std::nullopt;
+  if (!task_ptr) {
+    why = "message @" + Hex8(buffer) + " not readable";
+  } else if (*task_ptr == 0 || !Readable(*task_ptr, storage::kTaskSize)) {
+    why = "task @" + Hex8(*task_ptr) + " not readable";
+  } else {
+    std::array<uint8_t, storage::kTaskSize> raw;
+    std::memcpy(raw.data(), Host(*task_ptr), raw.size());
+    task = storage::DecodeTask(raw);
+    if (task.marshalled_ptr == 0 || (task.marshalled_size != 0 && !Readable(task.marshalled_ptr, task.marshalled_size))) {
+      why = "request @" + Hex8(task.marshalled_ptr) + " not readable";
+    } else if (!Mapped(task.results_ptr, task.results_size, rex::memory::PageAccess::kReadWrite)) {
+      why = "results not writable";  // also a null pointer or a size of 0 (Mapped refuses both)
+    } else {
+      // only the request's header is read (NumStrings reads its first 12 bytes)
+      strings = verify::NumStrings(std::span<const uint8_t>(Host(task.marshalled_ptr), task.marshalled_size));
+      if (!strings) {
+        code = verify::kInsufficientBuffer;
+        why = "request shorter than its header";
+      } else if (const std::optional<std::vector<uint8_t>> reply =
+                     verify::BuildReply(*strings, task.results_ptr, task.results_size)) {
+        std::memcpy(Host(task.results_ptr), reply->data(), reply->size());  // == results_size bytes
+        code = verify::kSuccess;
+      } else {
+        code = verify::kInsufficientBuffer;
+        why = "results smaller than the reply";
+      }
+    }
+  }
+  rp::LogLine(fmt::format("stand-in string_verify: strings={} results=@{} size={} -> {:#x}{}",
+                          strings ? std::to_string(*strings) : std::string("-"), Hex8(task.results_ptr),
+                          task.results_size, code, why.empty() ? "" : " (" + why + ")"));
+  return code;
+}
+
 // ---- Task 7 round 3b: the session answers (rp_session.h) ----
 
 // Diagnostics: "diag thread <what> <verb> on 0x<this thread> frame_step=0x<the frame step's thread>", once per run per
@@ -1183,6 +1232,10 @@ std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer
   if (app == storage::kApp && message == storage::kEnumerate && !s.answers.Skipped("storage_enum")) {
     return StorageEnum(buffer);
   }
+  // the look-around fix round: XStringVerify (DOA4's schema index 0x0D = ordinal 0x0801; see LR1)
+  if (app == verify::kApp && message == verify::kMessage && !s.answers.Skipped("string_verify")) {
+    return StringVerify(buffer);
+  }
   if (const auto it = s.answers.xmsg.find({app, message}); it != s.answers.xmsg.end()) return it->second;
   return std::nullopt;
 }
@@ -1207,7 +1260,8 @@ std::string MachineDetail() {
 }
 
 // Round 3a (review F4, test gap b): the bytes of the request each built-in application message answer reads from its
-// buffer (stats_read the 0x1C request, storage_path the 0x28 request, storage_enum the task pointer, its first word);
+// buffer (stats_read the 0x1C request, storage_path the 0x28 request, storage_enum and string_verify the task pointer,
+// its first word);
 // 0 for a result-only answer of the answers file, which reads nothing. The deferred route copies no shorter request
 // (rp_async.h CopySize), so no answer reads past its copy. The assertions tie XmsgHook's own constants to kBuiltIns'
 // app and message fields, so a drift in either is a compile error.
@@ -1223,6 +1277,8 @@ constexpr uint32_t RequestBytes(uint32_t app, uint32_t message) {
   // Task 11: XGI_STATS_WRITE for both (the arrays it points to are read from guest memory by the answer)
   if (app == stats::kApp && message == stats::kWriteMessage) return stats::kWriteRequestSize;
   if (app == stats::kApp && message == stats::kFlushMessage) return stats::kWriteRequestSize;
+  // the look-around fix round: XStringVerify reads the task pointer, its first word, as storage_enum does
+  if (app == verify::kApp && message == verify::kMessage) return 4;
   return 0;
 }
 // True when kBuiltIns holds the answer `name` and it answers app:message.
@@ -1241,6 +1297,10 @@ static_assert(BuiltInAnswers("session_create", session::kApp, session::kCreate))
 static_assert(BuiltInAnswers("session_search", session::kApp, session::kSearch));
 static_assert(BuiltInAnswers("stats_write", stats::kApp, stats::kWriteMessage));
 static_assert(BuiltInAnswers("stats_flush", stats::kApp, stats::kFlushMessage));
+static_assert(BuiltInAnswers("string_verify", 0xFC, 0x0005000D) &&
+              BuiltInAnswers("string_verify", verify::kApp, verify::kMessage));
+static_assert(RequestBytes(0xFC, 0x0005000D) == 4 && RequestBytes(0xFC, 0x0005000C) == 0 &&
+              RequestBytes(0xFC, 0x0005000E) == 0);
 static_assert(RequestBytes(0xFB, 0x000B0021) == 0x1C && RequestBytes(0xFC, 0x00058035) == 0x28 &&
                   RequestBytes(0xFC, 0x0005000A) == 4 && RequestBytes(0xFB, 0x000B0022) == 0 &&
                   RequestBytes(0xFB, 0x000B0006) == 0x18 && RequestBytes(0xFB, 0x000B0007) == 0x20 &&
@@ -1257,7 +1317,7 @@ static_assert([] {
     if (RequestBytes(b.app, b.message) == 0) return false;
     ++answered;
   }
-  return answered == 9;  // Task 11: stats_write and stats_flush
+  return answered == 10;  // Task 11: stats_write and stats_flush; the look-around fix round: string_verify
 }());
 
 // Round 3a (review F3): the pending mark the SDK makes before it asks xmsg_later (result 997, the event reset), made

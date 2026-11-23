@@ -64,15 +64,16 @@ int main() {
      // stats_rows, storage_path and storage_enum, round 4 async_later and async_short, Task 7 round 3b
      // session_context, session_property, session_create and session_search, its second half qos_listen, qos_lookup
      // and xnaddr_inaddr: twenty-two; Task 11 stats_write and stats_flush: twenty-four; Task 13 stats_enum:
-     // twenty-five), unique, each found; only socket cannot be skipped
+     // twenty-five; the look-around fix round string_verify: twenty-six), unique, each found; only socket cannot be
+     // skipped
     std::set<std::string_view> names;
     for (const auto& b : doa4::rp::kBuiltIns) names.insert(b.name);
-    CHECK(names.size() == 25 && doa4::rp::kBuiltIns.size() == 25);
+    CHECK(names.size() == 26 && doa4::rp::kBuiltIns.size() == 26);
     for (const char* n : {"signin", "signin_boot", "live_connection", "xuid", "name", "privilege", "xnaddr", "signin_ui",
                           "socket", "stats_read", "stats_rows", "storage_path", "storage_enum", "async_later",
                           "async_short", "session_context", "session_property", "session_create",
                           "session_search", "qos_listen", "qos_lookup", "xnaddr_inaddr", "stats_write",
-                          "stats_flush", "stats_enum"}) {
+                          "stats_flush", "stats_enum", "string_verify"}) {
       const auto* b = doa4::rp::FindBuiltIn(n);
       CHECK(b != nullptr && b->name == n);
       CHECK(b != nullptr && b->skippable == (std::string_view(n) != "socket"));
@@ -109,6 +110,15 @@ int main() {
     CHECK(Refused("xmsg 0xFC 0x58035 0x0\n", 1, "covered by the built-in answer storage_path"));
     CHECK(Refused("skip storage_enum\nxmsg 0xfc 0x5000a 0x0\n", 2, "covered by the built-in answer storage_enum"));
     CHECK(Accepted("skip storage_path\nskip storage_enum\nxmsg 0xFC 0x58020 0x0\n", 2, 1));
+    // the look-around fix round (U1/U5, LR1, LR2): string_verify covers XLiveBase 0xFC message 0x0005000D (DOA4's
+    // schema index 0x0D = ordinal 0x0801, XStringVerify), skipped or not: Task 1's control line is refused from now on
+    const auto* sv = doa4::rp::FindBuiltIn("string_verify");
+    CHECK(sv != nullptr && sv->app == 0xFCu && sv->message == 0x0005000Du && sv->skippable && sv->hook == "xmsg");
+    CHECK(Refused("xmsg 0xFC 0x5000D 0x0\n", 1, "covered by the built-in answer string_verify"));
+    CHECK(Refused("skip string_verify\nxmsg 0xfc 0x0005000d 0x80004005\n", 2,
+                  "covered by the built-in answer string_verify"));
+    // its neighbours are not covered (0x5000C, 0x5000E; the same message of application 0xFB)
+    CHECK(Accepted("xmsg 0xFC 0x5000C 0x0\nxmsg 0xFC 0x5000E 0x0\nxmsg 0xFB 0x5000D 0x0\n", 0, 3));
     // Task 7 round 3b: the four session answers cover their XGI keys (fork: src/xenia/kernel/xam/apps/xgi_app.cc
     // :286 0x000B0006, :337 0x000B0007, :411 0x000B0010, :155 0x000B0016)
     const struct {
@@ -148,7 +158,8 @@ int main() {
       CHECK((b.app != 0 || b.message != 0) ==
             (b.name == "stats_read" || b.name == "storage_path" || b.name == "storage_enum" ||
              b.name == "session_context" || b.name == "session_property" || b.name == "session_create" ||
-             b.name == "session_search" || b.name == "stats_write" || b.name == "stats_flush"));
+             b.name == "session_search" || b.name == "stats_write" || b.name == "stats_flush" ||
+             b.name == "string_verify"));
     }
     // round 4: the two timing names, alone and together, counted as skips; they cover no export and no message
     const doa4::rp::Answers t = doa4::rp::ParseAnswers("skip async_short\n");
@@ -209,17 +220,32 @@ int main() {
     const Answers s7 = ParseAnswers(kAllSeven);
     CHECK(s7.problem.empty() && AnyMessageAnswer(s7) && AnswersMessage(s7, 0xFB, 0x000B0025) &&
           AnswersMessage(s7, 0xFB, 0x000B0026) && !AnswersMessage(s7, 0xFB, 0x000B0021));
-    // all nine skipped: none given; a skip of a name with no message (stats_rows, async_later) changes nothing
+    // the nine of before the look-around fix round skipped: string_verify still makes AnyMessageAnswer true
     const std::string kAllNine = std::string(kAllSeven) + "skip stats_write\nskip stats_flush\n";
-    const Answers s3 = ParseAnswers(kAllNine);
+    const Answers s9 = ParseAnswers(kAllNine);
+    CHECK(s9.problem.empty() && AnyMessageAnswer(s9) && AnswersMessage(s9, 0xFC, 0x0005000D) &&
+          !AnswersMessage(s9, 0xFB, 0x000B0021) && !AnswersMessage(s9, 0xFB, 0x000B0026));
+    // the look-around fix round: string_verify is answered by default (XLiveBase 0xFC 0x0005000D); its skip takes that
+    // key only, and no neighbour is answered
+    CHECK(AnswersMessage(none, 0xFC, 0x0005000D));
+    CHECK(!AnswersMessage(none, 0xFC, 0x0005000C) && !AnswersMessage(none, 0xFC, 0x0005000E) &&
+          !AnswersMessage(none, 0xFB, 0x0005000D));
+    const Answers sv = ParseAnswers("skip string_verify\n");
+    CHECK(sv.problem.empty() && sv.Counts() == Counts(1, 0) && AnyMessageAnswer(sv) &&
+          !AnswersMessage(sv, 0xFC, 0x0005000D) && AnswersMessage(sv, 0xFC, 0x0005000A) &&
+          AnswersMessage(sv, 0xFB, 0x000B0021));
+    // all ten skipped: none given; a skip of a name with no message (stats_rows, async_later) changes nothing
+    const std::string kAllTen = kAllNine + "skip string_verify\n";
+    const Answers s3 = ParseAnswers(kAllTen);
     CHECK(s3.problem.empty() && !AnyMessageAnswer(s3) && !AnswersMessage(s3, 0xFB, 0x000B0021) &&
           !AnswersMessage(s3, 0xFC, 0x00058035) && !AnswersMessage(s3, 0xFB, 0x000B0016) &&
-          !AnswersMessage(s3, 0xFB, 0x000B0025) && !AnswersMessage(s3, 0xFB, 0x000B0026));
+          !AnswersMessage(s3, 0xFB, 0x000B0025) && !AnswersMessage(s3, 0xFB, 0x000B0026) &&
+          !AnswersMessage(s3, 0xFC, 0x0005000D));
     const Answers s4 = ParseAnswers("skip stats_rows\nskip async_later\nskip signin\n");
     CHECK(AnyMessageAnswer(s4) && AnswersMessage(s4, 0xFB, 0x000B0021));
     // a result-only xmsg line answers its key (and only it), also when every built-in message answer is skipped;
     // AnyMessageAnswer speaks of the built-in answers only
-    const Answers f = ParseAnswers(kAllNine + "xmsg 0xFC 0x58020 0x0\n");
+    const Answers f = ParseAnswers(kAllTen + "xmsg 0xFC 0x58020 0x0\n");
     CHECK(f.problem.empty() && !AnyMessageAnswer(f) && AnswersMessage(f, 0xFC, 0x00058020) &&
           !AnswersMessage(f, 0xFC, 0x00058021) && !AnswersMessage(f, 0xFB, 0x00058020));
     // round 5 (review F1 of round 4): a file line answers only on the applications whose inline route consults the
