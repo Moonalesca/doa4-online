@@ -242,6 +242,19 @@ Store::Read Store::ReadFile(const fs::path& dir, const std::string& name, Kind k
     r.state = State::kUnreadable;
     return r;
   }
+  // Task 2b fix round 1 (I1, ruling R-h): the size of the opened file, taken from the opened stream (its own handle:
+  // the very file whose bytes are read next, with no second lookup of the path). A read that then gets a different
+  // number of bytes failed after the open (MSVC's istream::read reports a failed read as a short one, eof and fail, not
+  // bad: a byte-range lock held by another handle gives 0 bytes, or the lines before the locked range); it is
+  // unreadable, never parsed.
+  f.seekg(0, std::ios::end);
+  const std::streamoff size = f.tellg();
+  f.seekg(0, std::ios::beg);
+  if (!f || size < 0) {
+    Report(label + ": cannot be read (its size cannot be taken)");
+    r.state = State::kUnreadable;
+    return r;
+  }
   std::string text;
   std::vector<char> buf(kReadChunk);  // round 3a (review m8): on the heap, not on the calling (guest) thread's stack
   while (f) {
@@ -253,8 +266,10 @@ Store::Read Store::ReadFile(const fs::path& dir, const std::string& name, Kind k
       return r;
     }
   }
-  if (f.bad()) {
-    Report(label + ": cannot be read");
+  if (f.bad() || text.size() != uint64_t(size)) {
+    Report(label + ": cannot be read" +
+           (f.bad() ? std::string()
+                    : " (read " + std::to_string(text.size()) + " of " + std::to_string(size) + " bytes)"));
     r.state = State::kUnreadable;
     return r;
   }

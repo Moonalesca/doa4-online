@@ -21,7 +21,8 @@
 // review m1's bound in P14 (a refused call takes at least the budget and at most twice it). Task 11 cols round adds P20:
 // WriteStats with a combine (two Stores adding in turn, the old value and its case handed to the combine, the hand keys
 // kept, a combined value that breaks the rules refused, and the read-combine-write as one step under the lock). The
-// look-around fix round adds P21 (B1: RemoveSessionsOfHost).
+// look-around fix round adds P21 (B1: RemoveSessionsOfHost) and P22 (Task 2b fix round 1: a read that fails after a
+// good open, made by a byte-range lock from a second handle, is unreadable, whole or cut at a line end).
 
 #include "../../src/retail/rp_meet.h"
 
@@ -40,6 +41,10 @@
 #include <vector>
 
 #include <share.h>  // _SH_DENYRW (P16: an exclusive hold, MSVC's library)
+// P22: a byte-range lock from a second handle (LockFileEx), the read failure that comes after a good open
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -1252,6 +1257,100 @@ static void P21() {
   CHECK(IdsOf(b.FindSessions({})) == (Ids{X, Y}));
 }
 
+// A second handle that lets readers open the file (read and write sharing, no delete sharing) and holds an exclusive
+// byte-range lock on [from, from + length): a read that overlaps it fails after a good open (ERROR_LOCK_VIOLATION).
+struct RangeLock {
+  HANDLE h = INVALID_HANDLE_VALUE;
+  OVERLAPPED o{};
+  uint64_t length = 0;
+  bool locked = false;
+  RangeLock(const fs::path& p, uint64_t from, uint64_t len) : length(len) {
+    h = CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    o.Offset = DWORD(from);
+    o.OffsetHigh = DWORD(from >> 32);
+    locked = LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, DWORD(len), DWORD(len >> 32), &o) != 0;
+  }
+  ~RangeLock() {
+    if (locked) UnlockFileEx(h, 0, DWORD(length), DWORD(length >> 32), &o);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+  }
+};
+
+// The look-around fix round, Task 2b fix round 1 (I1, ruling R-h): a read that fails after a good open is unreadable,
+// never parsed. Before the fix the reader handed the parser what it had read: nothing (an empty record, kOk), or the
+// lines before the failure (a partial record, kOk). Fixtures: the whole file locked from a second handle after the open
+// (the read gets 0 bytes), and a file whose first 65536 bytes (the reader's first chunk) end at a line end with the
+// rest locked (the read gets those lines, then fails). The refusals assert their own reason (a write would fail at the
+// rename anyway under this hold: the holder gives no delete sharing).
+static void P22() {
+  const fs::path d = Fresh("p22");
+  Lines lines;
+  Store s(d, false, lines.sink());
+  const fs::path vp = d / "stats" / "00090000000000AB" / "0000000E.txt";
+  const std::string view_bytes = "rating=5\nwins=1\n";
+  CHECK(s.WriteStats(kA, 0x0E, {{"wins", "1"}, {"rating", "5"}}).ok);
+  CHECK(Slurp(vp) == view_bytes);
+  StatsMiss m = StatsMiss::kUnreadable;
+  CHECK(s.ReadStats(kA, 0x0E, &m) == R({{"rating", "5"}, {"wins", "1"}}) && m == StatsMiss::kNone);  // control
+  {
+    RangeLock lock(vp, 0, 1u << 20);
+    CHECK(lock.locked);  // precondition: the lock is held
+    const size_t before = lines.Size();
+    m = StatsMiss::kNone;
+    const std::optional<Record> got = s.ReadStats(kA, 0x0E, &m);
+    CHECK(!got);  // NOT an empty record
+    CHECK(m == StatsMiss::kUnreadable);
+    if (got) std::printf("  P22: whole lock read %zu keys\n", got->size());
+    CHECK(lines.Size() == before + 1 && lines.Count("stats/00090000000000AB/0000000E.txt", "cannot be read") == 1);
+    // the merge refuses to write over a file it could not read, by that reason
+    const Status w = s.WriteStats(kA, 0x0E, {{"wins", "2"}});
+    CHECK(!w.ok && w.reason.find("cannot read it to merge into it") != std::string::npos);
+    if (!w.ok) std::printf("  P22: write under the lock: %s\n", w.reason.c_str());
+  }
+  CHECK(Slurp(vp) == view_bytes);  // unchanged
+  m = StatsMiss::kUnreadable;
+  CHECK(s.ReadStats(kA, 0x0E, &m) == R({{"rating", "5"}, {"wins", "1"}}) && m == StatsMiss::kNone);  // released
+  // a player's and a session's file, locked whole: none, and a put that must keep the session's QoS data refuses
+  CHECK(s.PutPlayer(kB, {{"name", "B"}}).ok);
+  CHECK(s.PutSession(S1, {{"host", "1"}}).ok);
+  CHECK(s.PutQos(S1, Bytes{0x07}).ok);
+  {
+    RangeLock lp(d / "players" / "00090000000000CD.txt", 0, 1u << 20), ls(d / "sessions" / "B0000000000000C1.txt", 0, 1u << 20);
+    CHECK(lp.locked && ls.locked);
+    CHECK(!s.GetPlayer(kB));  // NOT an empty record
+    CHECK(IdsOf(s.Players()).empty());  // NOT {kB} with an empty record
+    CHECK(!s.GetQos(S1));
+    const Status p = s.PutSession(S1, {{"host", "1"}, {"n", "2"}});
+    CHECK(!p.ok && p.reason.find("cannot read it to keep its QoS data") != std::string::npos);
+    const Status q = s.PutQos(S1, Bytes{0x08});
+    CHECK(!q.ok && q.reason.find("cannot read it to keep its record") != std::string::npos);
+  }
+  CHECK(s.GetPlayer(kB) == R({{"name", "B"}}));
+  CHECK(s.GetSession(S1) == R({{"host", "1"}}) && s.GetQos(S1) == std::optional<Bytes>(Bytes{0x07}));
+  // a partial read cut at a line end: 8 lines of 8192 bytes fill the reader's first 65536-byte chunk exactly; 2 more
+  // lines follow, locked, so the second chunk's read fails
+  const uint64_t kC = 0x00090000000000EFull;
+  const fs::path cp = d / "stats" / "00090000000000EF" / "0000000E.txt";
+  std::string big;
+  for (int i = 0; i < 10; ++i) big += "k" + std::to_string(i) + "=" + std::string(8188, char('a' + i)) + "\n";
+  Spit(cp, big);
+  CHECK(big.size() == 10 * 8192u && big[65535] == '\n');  // precondition: the chunk ends at a line end
+  m = StatsMiss::kUnreadable;
+  const std::optional<Record> whole = s.ReadStats(kC, 0x0E, &m);
+  CHECK(whole && whole->size() == 10 && m == StatsMiss::kNone);  // control: all 10 keys without the lock
+  {
+    RangeLock lock(cp, 65536, 1u << 20);
+    CHECK(lock.locked);
+    m = StatsMiss::kNone;
+    const std::optional<Record> got = s.ReadStats(kC, 0x0E, &m);
+    CHECK(!got);  // NOT the first 8 keys
+    CHECK(m == StatsMiss::kUnreadable);
+    if (got) std::printf("  P22: partial lock read %zu keys\n", got->size());
+  }
+}
+
 static void Run(const char* name, void (*fn)()) {
   g_sec = name;
   try {
@@ -1297,6 +1396,7 @@ int main(int argc, char** argv) {
   Run("P19", P19);
   Run("P20", P20);
   Run("P21", P21);
+  Run("P22", P22);
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;

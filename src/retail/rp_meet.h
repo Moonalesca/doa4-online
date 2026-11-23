@@ -22,6 +22,11 @@
 // A file that breaks any of these rules (a line without `=`, a key outside the rule, a key twice, a byte outside the
 // rule, no final LF, more than 64 keys of the caller's, any other _ key, a bad _session or _qos value, more than 1 MiB)
 // is "none" for every reader, whole, never in part; the store says why through the sink, one line per file read.
+// A file whose read fails after it was opened (Task 2b fix round 1: the bytes read differ from the size the opened
+// stream gives, e.g. a byte-range lock held by another handle) is unreadable, never parsed in part: none for a reader
+// (StatsMiss::kUnreadable for ReadStats), and a put that reads first (PutSession, PutQos, WriteStats) fails without
+// writing, as for an open that is refused. The read itself is not tried again (only a refused open is, by the rule
+// below).
 //
 // A write is two steps: the whole new content goes into a temporary file in the final file's folder, named
 //   <final name>.<16 uppercase hex, random per Store>-<decimal count>.tmp   (e.g. 0009000000000001.txt.5A...C3-7.tmp)
