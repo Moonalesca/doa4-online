@@ -32,9 +32,9 @@
 // The Live-call log folds repeated calls (rp_fold.h): the first two of a streak are written, later ones are counted and
 // summarised every 600 frames, when the streak ends, and at FlushLog. FlushLog runs every 600 game frames from the
 // frame hook that runs in every process (OnFrame, np_session.cpp's hook of sub_824F4498), with or without a record
-// session and after a session's quit, and once more where a record session quits (np_session.cpp Quit). A copy that is
-// killed loses at most the last 600 frames' counts of each live streak (the lines written before are on disk: each
-// write is flushed).
+// session and after a session's quit, and once more where a record session quits (np_session.cpp Quit) and, from the
+// look-around fix round (LR8), at the app's OnShutdown after doa4::np::Shutdown. A copy that is killed loses at most the
+// last 600 frames' counts of each live streak (the lines written before are on disk: each write is flushed).
 //
 // Diagnostic lines (DOA4_RP_DIAG=1, rp_live.h) go through the same log and the same fold, so they carry the same
 // "<seq> f=<frame> " prefix and are flushed when written.
@@ -84,7 +84,8 @@ void AtStart();
 // The game build only (rp_log.cpp): true once AtStart has opened live_calls.log, which lifts the DOA ONLINE block.
 bool Lifted();
 
-// The game build only (rp_log.cpp): writes the fold's pending counts (nothing when the log is not open).
+// The game build only (rp_log.cpp): writes the fold's pending counts (nothing when the log is not open; a second call
+// with nothing reported since writes nothing).
 void FlushLog();
 
 // The game build only (rp_log.cpp): one line of the port's own (a diagnostic) through the log and its fold, written as

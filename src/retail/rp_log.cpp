@@ -4,8 +4,9 @@
 // boot. With DOA4_RP=log or on it opens live_calls.log and only then fills the SDK's hook table
 // (rex/system/xam/live_hooks.h) with `log` and lifts the DOA ONLINE block (Lifted()). The file goes to
 // <DOA4_NP_DIR>/live_calls.log when DOA4_NP_DIR is set (the path built as np_session.cpp builds its own folder, so both
-// write into the same folder for any name); without it, under `on`, to <DOA4_RP_DIR>/live_calls_<index>.log, and under
-// `log` nowhere. A log that is not opened (no folder, a folder that is not a path, a file that cannot be created) is a
+// write into the same folder for any name; opened "wb"); without it, under `on`, to <DOA4_RP_DIR>/live_calls_<index>.log
+// opened for append, each start's first line "stand-in log: start at <local time>, pid <pid>, appended" (the look-around
+// fix round, LR8: a play folder keeps every start), and under `log` nowhere. A log that is not opened (no folder, a folder that is not a path, a file that cannot be created) is a
 // refusal: one line, no hook, the block stays. The mode line is printed only once the log is open (Task 2's N4). With the
 // log open, AtStart hands the switch to the stand-in (rp_live.h Install): the diagnostics under `log` or `on` with
 // DOA4_RP_DIAG=1, the stand-in's answers under `on`.
@@ -14,19 +15,24 @@
 // "<seq> f=<game frame> <line>". The frame is intro_skip::Frames(), the count of frame-function calls (calls made before
 // the first frame carry f=0), read inside the lock so f= never goes down as seq goes up. FlushLog writes the fold's
 // pending counts; OnFrame calls it every 600 game frames in every process, and a record session where it quits
-// (np_session.cpp Quit).
+// (np_session.cpp Quit); from the look-around fix round (LR8) also the app's OnShutdown, after doa4::np::Shutdown (so a
+// session's own flush runs first). A second flush writes nothing new: Fold::Flush writes only pending counts above
+// zero and zeroes them (rp_fold.h rule 5c), and live::GapCounts writes only when a count changed.
 #include "rp_switch.h"
 
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <exception>
 #include <filesystem>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <process.h>  // _getpid (LR8's start line)
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -86,8 +92,11 @@ void Refuse(const std::string& why) {
 
 // The call log's open for `log` and `on` (AtStart): the file, or nullptr after its one refusal line. `shown` gets the
 // path as the mode line prints it. No value may end the game here: a value that cannot be turned into a path is a
-// refusal (M1).
-FILE* OpenCallLog(const Switch& s, const std::string& np_dir, std::string& shown) {
+// refusal (M1). The look-around fix round (LR8): under DOA4_NP_DIR (every harness run, one fresh folder per run) the
+// file is live_calls.log opened "wb" as before; with only DOA4_RP_DIR (`on`, a hand-started copy) live_calls_<i>.log is
+// opened for append ("ab") and `appended` is set, so every start of a play folder's copy keeps the starts before it.
+FILE* OpenCallLog(const Switch& s, const std::string& np_dir, std::string& shown, bool& appended) {
+  appended = false;
   std::filesystem::path path;
   try {
     if (!np_dir.empty()) {
@@ -96,6 +105,7 @@ FILE* OpenCallLog(const Switch& s, const std::string& np_dir, std::string& shown
     } else if (s.mode == Mode::kOn) {
       path = std::filesystem::path(std::u8string(s.dir.begin(), s.dir.end())) /
              ("live_calls_" + std::to_string(s.index) + ".log");
+      appended = true;  // DOA4_RP_DIR set (`on` requires it, rp_switch.cpp) and DOA4_NP_DIR not
     } else {
       Refuse("DOA4_NP_DIR not set");
       return nullptr;
@@ -108,11 +118,23 @@ FILE* OpenCallLog(const Switch& s, const std::string& np_dir, std::string& shown
     return nullptr;
   }
   FILE* f = nullptr;
-  if (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f) {
+  if (_wfopen_s(&f, path.c_str(), appended ? L"ab" : L"wb") != 0 || !f) {
     Refuse(shown);
     return nullptr;
   }
   return f;
+}
+
+// LR8's first line of an appended start: "stand-in log: start at <local time, ISO 8601 to the second>, pid <pid>,
+// appended" (the local time of the computer the copy runs on; "?" when the clock cannot be read).
+std::string StartLine() {
+  char when[32] = "?";
+  const std::time_t now = std::time(nullptr);
+  std::tm local{};
+  if (now != std::time_t(-1) && localtime_s(&local, &now) == 0) {
+    if (std::strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%S", &local) == 0) std::snprintf(when, sizeof when, "?");
+  }
+  return std::string("stand-in log: start at ") + when + ", pid " + std::to_string(_getpid()) + ", appended";
 }
 
 }  // namespace
@@ -163,7 +185,8 @@ void AtStart() {
   }
 
   std::string shown;
-  FILE* f = OpenCallLog(s, np_dir, shown);
+  bool appended = false;
+  FILE* f = OpenCallLog(s, np_dir, shown, appended);
   start_hash(f != nullptr);
   if (!f) return;
   {
@@ -171,6 +194,9 @@ void AtStart() {
     std::lock_guard<std::mutex> lock(log.mutex);
     log.file = f;
   }
+  // LR8: an appended start's first line, through the fold like every line; this process's line counter starts at 0, so
+  // this line is its start's 1 and the numbers restart at every start in the file
+  if (appended) LogLine(StartLine());
   rex::kernel::xam::live_hooks().log = WriteLine;
   // N4: the mode line only once the log is open (a refusal above prints the refusal alone).
   if (s.mode == Mode::kOn) {

@@ -1450,6 +1450,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     // first: the session's writer captures frames through the presenter; np::Shutdown stops the session's transport
     // before anything else (Stop is bounded by 200 ms, Task 7)
     doa4::np::Shutdown();
+    // the retail proof's Live-call log (look-around fix round, LR8): its pending repeat counts reach the file at exit
+    // outside a session too (a session's own Quit flushed it inside np::Shutdown above; this second flush then writes
+    // nothing new). No log open (DOA4_RP unset or refused): returns at once.
+    doa4::rp::FlushLog();
     // np::Shutdown returns at once without a session (a lobby process): the lobby is stopped here, whenever one exists.
     // Budget under the 5 s watchdog (#0321): shot drain (1.9 s for 36 shots) + transport 200 ms + lobby 200 ms + UPnP 2 s.
     lobby_watch_stop_.store(true, std::memory_order_release);
