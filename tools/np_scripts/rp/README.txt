@@ -5,6 +5,7 @@ Scenarios for tools/rp_pair.py, the pair driver of the retail DOA ONLINE proof
       [--poke-copy 1|2 --poke FRAME] [--stats-copy N=empty] [--userdata DIR] [--userdata-1 DIR] [--userdata-2 DIR]
       [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME] [--cache DIR]
       [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE] [--quiet-pc]
+      [--xma-trace]
 
 Real runs use --exe C:/Users/fsop1/doa4/np_runs/rp/bin/dead_or_alive_4.exe (bin/snapshot.txt names the build).
 Defaults: --userdata <DOA4_ROOT>/np_phase0/ud_pristine, --cache <DOA4_ROOT>/np_runs/rp/cache, --index-1 1, --index-2 2,
@@ -43,7 +44,9 @@ game's own Number() takes it, src/retail/rp_switch.cpp: digits only, no leading 
 DOA4_RP_ANSWERS=<run>/answers.txt (each copy its own). Every other variable of the caller is handed on as it is (PATH,
 TEMP, a library's own variables: a program may open what they name), which is why one that names the user's save refuses
 the run (see "The user's save" below). Arguments: --game_data_root=<DOA4_ROOT>/xex/DOA4, --user_data_root=<run>/ud,
---log_file=<run>/game.log, --audio_mute=true, --log_max_file_size_mb=64, --cache_path=<--cache>. Started directly from the
+--log_file=<run>/game.log, --audio_mute=true, --log_max_file_size_mb=64, --cache_path=<--cache>, and last, with
+--xma-trace only, --xma_trace=true (the SDK's XMA trace switch, off by default: "[xma_trace] ..." lines in game.log; the
+look-around's U4; command.txt shows it; nothing else sets it, np_runs/rp/bin's toml never). Started directly from the
 exe, minimized without activation; the run has no session quit frame, so a copy runs until a `quit` step (or the driver)
 ends it.
 The game's log and its roll-over (Task 11 round 2): the SDK's log rolls at its size limit (the setting

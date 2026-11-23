@@ -4460,7 +4460,7 @@ def rp_ns(root, **over):
               poke_copy=None, poke=None, stats_copy=None, userdata=os.path.join(root, "pristine"), userdata_1=None,
               userdata_2=None, mask_1=None, mask_2=None, index_1="1", index_2="2", name_1="PLAYER1", name_2="PLAYER2",
               cache=os.path.join(root, "cache"), timeout=30.0, take_timeout=5.0, quit_grace=10.0, stall_timeout=60.0,
-              diag=False, answers=None, quiet_pc=False)
+              diag=False, answers=None, quiet_pc=False, xma_trace=False)
     ns.update(over)
     return types.SimpleNamespace(**ns)
 
@@ -6811,6 +6811,22 @@ def test_rp_pair_lr2c_ping_poke(root):
               and rep.get("env DOA4_RP_PING") == ping and rep.get("env DOA4_RP_POKE") == poke,
               f"rp_pair R174 --ping {ping} --poke {poke}: accepted, the copy gets both as given and its mode line is ok: exit {code} "
               f"{rp_field(v, 1, 'mode')!r} {rep.get('env DOA4_RP_PING')!r} {rep.get('env DOA4_RP_POKE')!r}\nwanted {want!r}\n{out}")
+
+
+def test_rp_pair_lr2c_xma_trace(root):
+    # U4 driver (look-around Task 2c): --xma-trace (no value) appends --xma_trace=true to every copy's game arguments, and
+    # command.txt shows it; without the option neither the arguments nor command.txt carry it (nothing else sets the cvar).
+    for name, extra, on in (("xmon", ("--xma-trace",), True), ("xmoff", (), False)):
+        code, out, runs = rp_run(root, name, "both quit\n", *extra)
+        v = rp_verdict(runs, name)
+        for copy in (1, 2):
+            first = (rp_text(os.path.join(runs, f"{name}_{copy}", "command.txt")).splitlines() or [""])[0]
+            args = rp_report(runs, name, copy).get("args", "").split("|")
+            got = (first.split(" ").count("--xma_trace=true"), args.count("--xma_trace=true"),
+                   args[-1] == "--xma_trace=true", "--audio_mute=true" in args)
+            check(code == 0 and rp_first(v) == "verdict ok" and got == ((1, 1, True, True) if on else (0, 0, False, True)),
+                  f"rp_pair --xma-trace {'given' if on else 'not given'}: copy {copy}'s command.txt and game arguments carry "
+                  f"--xma_trace=true {'once, last' if on else 'not at all'}: exit {code} {got}\n{first}\n{args}\n{out}")
 
 
 def test_rp_pair_lr2c_help_images(root):

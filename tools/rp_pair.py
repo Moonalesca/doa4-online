@@ -5,6 +5,7 @@ sessions, steps them through a scenario file by what each copy reports, ends eve
       [--poke-copy 1|2 --poke FRAME] [--stats-copy N=empty] [--userdata DIR] [--userdata-1 DIR] [--userdata-2 DIR]
       [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME] [--cache DIR]
       [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE] [--quiet-pc]
+      [--xma-trace]
 
 Run folders <DIR>/NAME_1 and <DIR>/NAME_2 (only NAME_1 with --solo), each with ud (a copy of the save), out (the session's
 folder, DOA4_NP_DIR), game.log (and game.<N>.log if the game's log rolled over at its size limit; the verdict reads them all,
@@ -81,6 +82,9 @@ WAIT_FILES = ("game.log", "out/live_calls.log", "out/rp_fight_hash.txt")
 GAME_LOG = "game.log"
 ROLLED_LOG_RE = re.compile(r"game\.([1-9][0-9]*)\.log")
 LOG_LIMIT_ARG = "--log_max_file_size_mb=64"
+# U4 (look-around): the SDK's XMA trace switch (cvar xma_trace, off by default; "[xma_trace] ..." lines in game.log), set
+# for every copy by --xma-trace and by nothing else (never in the shared np_runs/rp/bin toml).
+XMA_TRACE_ARG = "--xma_trace=true"
 VERBS = ("pad", "wait", "shot", "frames", "quit")
 START_SCRIPT = "connect 0 1\n"  # the copy's start script: user 0 connected, no input (the scenario's pad lines follow)
 SEED = "7"
@@ -1485,6 +1489,8 @@ class Run:
         args = [self.a.exe, f"--game_data_root={np_run.GAME_DIR}", f"--user_data_root={c.ud}",
                 f"--log_file={os.path.join(c.run, GAME_LOG)}", "--audio_mute=true", LOG_LIMIT_ARG,
                 f"--cache_path={self.a.cache}"]
+        if getattr(self.a, "xma_trace", False):
+            args.append(XMA_TRACE_ARG)
         with open(os.path.join(c.run, "command.txt"), "w", encoding="utf-8") as f:
             f.write(" ".join(args) + "\n")
             for k in sorted(env):
@@ -1976,6 +1982,8 @@ def build_parser():
     ap.add_argument("--quiet-pc", action="store_true",
                     help=f"the run needs a quiet PC: {', '.join(OTHER_IMAGES[:-1])} or {OTHER_IMAGES[-1]} refuses it before a "
                          "launch and ends it during the run (without it they are only named in the verdict file)")
+    ap.add_argument("--xma-trace", action="store_true",
+                    help=f"{XMA_TRACE_ARG} for every copy: the SDK's XMA trace lines ([xma_trace] ...) in game.log")
     return ap
 
 
