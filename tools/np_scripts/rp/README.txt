@@ -270,7 +270,9 @@ size=0x<hex> at=@<8 hex> shape=<rows|none> -> 0x<code>[ (<why>)]" for each stats
 same text for the same request, so a request repeated every frame folds); from rp5d "stand-in storage_path: user=0x<n>
 facility=<n> file=<name> path=<path> length=<n|-> -> 0x<code>[ (<why>)]" and "stand-in storage_enum: path=<path>
 start=<n> max=<n> results=0x<size> at=@<8 hex> -> 0x<code>[ (<why>)]"; from the look-around fix round "stand-in
-string_verify: strings=<n|-> results=@<8 hex> size=<n> -> 0x<code>[ (<why>)]" (0x0 written; 0x80070057 for an unmapped
+string_verify: strings=<n|-> req=<size>:<hex|-> results=@<8 hex> size=<n> -> 0x<code>[ (<why>)]" (req= from fix round 1:
+the marshalled request's size and its first 16 bytes in hex, "-" when the request could not be read; the game marshals
+it little-endian, so one string shows as bytes 10-11 "0100"; 0x0 written; 0x80070057 for an unmapped
 task, request or results range, 0x8007007a for a request shorter than its header or results too small for the reply,
 0x80004005 (internal error); nothing written for any of these); a bind the mapping answered gains
 "connreset=off" (or "connreset=failed err=<n>"; Windows then no longer fails the next receive with err=10054 after a

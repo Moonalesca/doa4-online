@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <optional>
+#include <string>
 #include <vector>
 
 static int g_checks = 0;
@@ -47,18 +48,36 @@ static bool Same(const std::optional<std::vector<uint8_t>>& got, const std::vect
 }
 
 int main() {
-  {  // the marshalled request: title id u32, flags u32, locale size u16, string count u16, all big-endian
+  {  // the marshalled request as DOA4's own XLive marshaller writes it (fix round 1, LR34; rp_verify.h): title id u32,
+     // flags u32, locale size u16, string count u16, every field LITTLE-endian (the marshaller's output stream swaps,
+     // generated/default/dead_or_alive_4_recomp.60.cpp sub_82965598 :28717-28724 with sub_82964600's r6 = 0)
     // the 12 header bytes with every field distinct: title 0x4D53080F, flags 0x00000001, locale size 0x0006, count
-    // 0x0102 (a little-endian read gives 0x0201; a read of the locale size at +8 gives 6)
-    const std::vector<uint8_t> head = {0x4D, 0x53, 0x08, 0x0F, 0x00, 0x00, 0x00, 0x01, 0x00, 0x06, 0x01, 0x02};
+    // 0x0102 (a big-endian read gives 0x0201; a read of the locale size at +8 gives 6)
+    const std::vector<uint8_t> head = {0x0F, 0x08, 0x53, 0x4D, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x02, 0x01};
     CHECK(v::NumStrings(head) == std::optional<uint16_t>(0x0102));
     // 11 bytes (one short of the count's second byte): no value
     CHECK(!v::NumStrings(std::span<const uint8_t>(head.data(), 11)).has_value());
     CHECK(!v::NumStrings(std::span<const uint8_t>()).has_value());
-    // a whole request as DOA4 sends it (recon-R1 Q1: flags 0, locale "en-us" with its 0, one string): the count is 1
-    const std::vector<uint8_t> whole = {0x4D, 0x53, 0x08, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x01,
-                                        'e',  'n',  '-',  'u',  's',  0x00, 0x00, 0x04, 'a',  'b',  'c',  0x00};
+    // a whole request as the game's marshaller writes it for one comment check (sub_8244A720 -> sub_82964600(0, "en-us",
+    // 1, {3, L"abc"}, 14, ...); the request program of schema index 0x0D, 82 04 / 82 00 / 91 05 / 91 06 / a0 01 / a4 ..
+    // 03: title (any value here), flags 0, locale size 5 (strlen, no 0), count 1, the locale's 5 bytes, then per string
+    // a u16 size and its UTF-8 bytes): the count is 1 (a big-endian read gives 256, the lr5_u1 run's "strings=256")
+    const std::vector<uint8_t> whole = {0x0F, 0x08, 0x53, 0x4D, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01, 0x00,
+                                        'e',  'n',  '-',  'u',  's',  0x03, 0x00, 'a',  'b',  'c'};
     CHECK(v::NumStrings(whole) == std::optional<uint16_t>(1));
+  }
+  {  // fix round 1 (LR34): the log's request text, "<size>:<hex of at most the first 16 bytes>", lower case
+    CHECK(v::RequestText({}) == "0:");
+    const std::vector<uint8_t> five = {0x01, 0x02, 0x0A, 0xB0, 0xFF};
+    CHECK(v::RequestText(five) == "5:01020ab0ff");
+    std::vector<uint8_t> sixteen(16);
+    for (size_t i = 0; i < sixteen.size(); ++i) sixteen[i] = uint8_t(i);
+    CHECK(v::RequestText(sixteen) == "16:000102030405060708090a0b0c0d0e0f");
+    std::vector<uint8_t> seventeen = sixteen;
+    seventeen.push_back(0xEE);
+    CHECK(v::RequestText(seventeen) == "17:000102030405060708090a0b0c0d0e0f");  // the size whole, the bytes cut at 16
+    CHECK(v::RequestText(std::vector<uint8_t>(0x2834, 0x11)) ==
+          "10292:11111111111111111111111111111111");  // the schema's request bound for index 0x0D
   }
   const uint32_t kAt = 0x70997640;  // a results pointer of the kind the game passes (its stack, recon-R1)
   {  // the reply: {u16 num_strings, u32 results_ptr + 6}, then num_strings zero HRESULTs, then zeros to results_size

@@ -987,12 +987,14 @@ uint32_t StorageEnum(uint32_t buffer) {
 // whole results buffer. Refusals, as stats_read's: an unmapped task, request or results range is X_E_INVALIDARG
 // (0x80070057), a request shorter than its header or results too small for the reply 0x8007007A, an exception (an
 // allocation failure: the look-around fix round, M6) X_E_FAIL with the reason "internal error"; nothing is written then.
-// One line:
-//   stand-in string_verify: strings=<n|-> results=@<8 hex> size=<n> -> 0x<code>[ (<why>)]
+// One line (fix round 1, LR34: req= is the marshalled request's size and its first 16 bytes in hex, "-" before the
+// request range has passed its check; DOA4 marshals it little-endian, rp_verify.h):
+//   stand-in string_verify: strings=<n|-> req=<size>:<hex|-> results=@<8 hex> size=<n> -> 0x<code>[ (<why>)]
 uint32_t StringVerify(uint32_t buffer) {
   uint32_t code = verify::kInvalidArg;
   std::string why;
   std::optional<uint16_t> strings;
+  std::string req = "-";  // fix round 1 (LR34): verify::RequestText once the request range is readable
   storage::Task task;
   // The look-around fix round (M6 of 2a's review, R-g): verify::BuildReply allocates results_size host bytes, a size the
   // guest sets, so the whole answer runs under a catch, as StatsEnum's (an allocation failure never leaves through the
@@ -1011,21 +1013,26 @@ uint32_t StringVerify(uint32_t buffer) {
       if (task.marshalled_ptr == 0 ||
           (task.marshalled_size != 0 && !Readable(task.marshalled_ptr, task.marshalled_size))) {
         why = "request @" + Hex8(task.marshalled_ptr) + " not readable";
-      } else if (!Mapped(task.results_ptr, task.results_size, rex::memory::PageAccess::kReadWrite)) {
-        why = "results not writable";  // also a null pointer or a size of 0 (Mapped refuses both)
       } else {
-        // only the request's header is read (NumStrings reads its first 12 bytes)
-        strings = verify::NumStrings(std::span<const uint8_t>(Host(task.marshalled_ptr), task.marshalled_size));
-        if (!strings) {
-          code = verify::kInsufficientBuffer;
-          why = "request shorter than its header";
-        } else if (const std::optional<std::vector<uint8_t>> reply =
-                       verify::BuildReply(*strings, task.results_ptr, task.results_size)) {
-          std::memcpy(Host(task.results_ptr), reply->data(), reply->size());  // == results_size bytes
-          code = verify::kSuccess;
+        const std::span<const uint8_t> request(Host(task.marshalled_ptr), task.marshalled_size);
+        // fix round 1 (LR34): the request's size and first bytes on every line from here on, whatever the decode says
+        req = verify::RequestText(request);
+        if (!Mapped(task.results_ptr, task.results_size, rex::memory::PageAccess::kReadWrite)) {
+          why = "results not writable";  // also a null pointer or a size of 0 (Mapped refuses both)
         } else {
-          code = verify::kInsufficientBuffer;
-          why = "results smaller than the reply";
+          // only the request's header is read (NumStrings reads its first 12 bytes, little-endian, rp_verify.h)
+          strings = verify::NumStrings(request);
+          if (!strings) {
+            code = verify::kInsufficientBuffer;
+            why = "request shorter than its header";
+          } else if (const std::optional<std::vector<uint8_t>> reply =
+                         verify::BuildReply(*strings, task.results_ptr, task.results_size)) {
+            std::memcpy(Host(task.results_ptr), reply->data(), reply->size());  // == results_size bytes
+            code = verify::kSuccess;
+          } else {
+            code = verify::kInsufficientBuffer;
+            why = "results smaller than the reply";
+          }
         }
       }
     }
@@ -1033,8 +1040,8 @@ uint32_t StringVerify(uint32_t buffer) {
     code = session::kFail;
     why = "internal error";
   }
-  rp::LogLine(fmt::format("stand-in string_verify: strings={} results=@{} size={} -> {:#x}{}",
-                          strings ? std::to_string(*strings) : std::string("-"), Hex8(task.results_ptr),
+  rp::LogLine(fmt::format("stand-in string_verify: strings={} req={} results=@{} size={} -> {:#x}{}",
+                          strings ? std::to_string(*strings) : std::string("-"), req, Hex8(task.results_ptr),
                           task.results_size, code, why.empty() ? "" : " (" + why + ")"));
   return code;
 }

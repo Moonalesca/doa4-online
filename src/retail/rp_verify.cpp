@@ -6,7 +6,7 @@ namespace doa4::rp::verify {
 
 std::optional<uint16_t> NumStrings(std::span<const uint8_t> request) {
   if (request.size() < kHeaderSize) return std::nullopt;
-  return uint16_t(uint16_t(request[10]) << 8 | request[11]);
+  return uint16_t(uint16_t(request[11]) << 8 | request[10]);  // little-endian (fix round 1, rp_verify.h)
 }
 
 std::optional<std::vector<uint8_t>> BuildReply(uint16_t num_strings, uint32_t results_ptr, uint32_t results_size) {
@@ -21,6 +21,17 @@ std::optional<std::vector<uint8_t>> BuildReply(uint16_t num_strings, uint32_t re
   bytes[4] = uint8_t(first >> 8);
   bytes[5] = uint8_t(first);
   return bytes;
+}
+
+std::string RequestText(std::span<const uint8_t> request) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string text = std::to_string(request.size()) + ":";
+  const size_t shown = request.size() < kRequestTextBytes ? request.size() : kRequestTextBytes;
+  for (size_t i = 0; i < shown; ++i) {
+    text += kHex[request[i] >> 4];
+    text += kHex[request[i] & 0xF];
+  }
+  return text;
 }
 
 }  // namespace doa4::rp::verify
