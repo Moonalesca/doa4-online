@@ -331,13 +331,17 @@ std::optional<StoredRow> RowFromRecord(uint32_t view, const meet::Record& record
   return row;
 }
 
-RowsSource StoreRows(ReadRecord read, std::vector<StoredHit>* hits, std::vector<StoredMiss>* misses) {
-  return [read = std::move(read), hits, misses](uint32_t view, uint64_t id,
-                                                const std::vector<uint16_t>& columns) -> std::optional<StoredRow> {
+RowsSource StoreRows(ReadRecord read, std::vector<StoredHit>* hits, std::vector<StoredMiss>* misses,
+                     StoreOutcome* outcome) {
+  if (outcome) *outcome = StoreOutcome::kAnswer;
+  return [read = std::move(read), hits, misses, outcome](uint32_t view, uint64_t id,
+                                                         const std::vector<uint16_t>& columns) -> std::optional<StoredRow> {
     if (!read) return std::nullopt;
     meet::StatsMiss miss = meet::StatsMiss::kNone;
     const std::optional<meet::Record> record = read(id, view, &miss);
     if (!record) {
+      // B4: only a file that could not be read may read differently at a later frame
+      if (outcome && miss == meet::StatsMiss::kUnreadable) *outcome = StoreOutcome::kUnreadableRetry;
       if (misses && (miss == meet::StatsMiss::kMalformed || miss == meet::StatsMiss::kUnreadable)) {
         misses->push_back({view, id, miss});
       }

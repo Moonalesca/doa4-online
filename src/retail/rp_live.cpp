@@ -182,8 +182,9 @@ thread_local int t_bound_port = -1;  // the host port this thread's last bind wa
 // while it holds a running request; CancelHook still settles such a cancel itself rather than let it wait on itself.
 thread_local bool t_completing = false;
 // Task 7 round 3b (review m4 of the first half, R96; R84's caller rule): the store's sink lines on this thread (each a
-// file read that missed: held past the store's budget, or malformed), and the search's ask-again state, set by Complete
-// for a deferred request (rp_async.h Retry): may it ask again, which try this is, and did it ask.
+// file read that missed: held past the store's budget, or malformed), and the search's (and, from the look-around fix
+// round's B4, the stats read's) ask-again state, set by Complete for a deferred request (rp_async.h Retry): may it ask
+// again, which try this is, and did it ask.
 thread_local uint32_t t_meet_misses = 0;
 thread_local bool t_may_retry = false, t_retry = false;
 thread_local uint32_t t_retries = 0;
@@ -662,6 +663,13 @@ std::optional<uint32_t> UiHook(std::string_view name, std::span<const uint32_t>)
 // (bad: the key is there with a value that is not 8 or 16 hex digits; unset: no key; both UNSET in the reply; a column
 // followed by "(stand-in)" was answered in place of what the record holds, rp11c; rp_stats.h DescribeStored); cut, only when not zero, counts the rows and the rows' column arrays the result had no room for, so
 // a row listed in from_store may then be missing from the reply or carry no column)
+// The look-around fix round (B4): on the deferred route, when the store reports "unreadable: retry" (rp_stats.h
+// StoreOutcome: an asked view's file is there but could not be read), nothing is written and the read is asked again
+// at a later frame step (Complete's gate t_may_retry: at most async::kMaxRetries times, async::kRetryDelay frames apart)
+// with one line in place of the line above:
+//   stand-in stats_read: the store's read missed <n> unreadable file(s): asked again at a later frame (try <k> of 3)
+// After the last retry, and on the inline route, the answer is given as before ("no row" for that view, named in
+// bad_files), and the line above ends with " tries=<n>" when the answer came after retries.
 bool OnLive();
 
 uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
@@ -703,8 +711,23 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
         if (store) {
           read = [store](uint64_t id, uint32_t view, meet::StatsMiss* miss) { return store->ReadStats(id, view, miss); };
         }
-        const stats::Reply reply = stats::BuildReply(r, ids, views, shape, stats::StoreRows(read, &hits, &misses));
+        stats::StoreOutcome outcome = stats::StoreOutcome::kAnswer;
+        const stats::Reply reply =
+            stats::BuildReply(r, ids, views, shape, stats::StoreRows(read, &hits, &misses, &outcome));
         code = reply.code;
+        if (outcome == stats::StoreOutcome::kUnreadableRetry && t_may_retry) {
+          // The look-around fix round (B4): a view's file could not be read (held by another copy past the store's
+          // budget); ask again at a later frame step (rp_async.h Retry: kMaxRetries times, kRetryDelay frames apart)
+          // before answering with what was read. Nothing is written to the game now. After the last retry, and on the
+          // inline route (t_may_retry false), the answer below is given: "no row" for that view.
+          t_retry = true;
+          size_t unreadable = 0;
+          for (const stats::StoredMiss& m : misses) unreadable += m.why == meet::StatsMiss::kUnreadable ? 1 : 0;
+          rp::LogLine(fmt::format("stand-in stats_read: the store's read missed {} unreadable file(s): asked again at "
+                                  "a later frame (try {} of {})",
+                                  unreadable, t_retries + 1, async::kMaxRetries));
+          return stats::kSuccess;
+        }
         if (code != stats::kSuccess) {
           why = "the result does not fit";
           hits.clear();  // nothing was written: no row was given
@@ -715,9 +738,10 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
       }
     }
   }
-  rp::LogLine(fmt::format("stand-in stats_read: {} shape={} -> {:#x}{}{}{}", stats::Describe(r, ids, views),
+  rp::LogLine(fmt::format("stand-in stats_read: {} shape={} -> {:#x}{}{}{}{}", stats::Describe(r, ids, views),
                           shape == stats::Shape::kRowPerId ? "rows" : "none", code,
-                          why.empty() ? "" : " (" + why + ")", stats::DescribeStored(hits, none_why, misses), cut));
+                          why.empty() ? "" : " (" + why + ")", stats::DescribeStored(hits, none_why, misses), cut,
+                          t_retries != 0 ? fmt::format(" tries={}", t_retries + 1) : std::string()));
   return code;
 }
 
@@ -1480,8 +1504,11 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
 //   stand-in async done: <app>:<message> @<overlapped> +<frames since the call> frames -> 0x<code>[ (<why>)][ <diag>]
 void Complete(const async::Request& r, uint32_t frame) {
   State& s = St();
-  // Review m4 (R96): the search may ask again (rp_async.h Retry) while its retries are below kMaxRetries
-  t_may_retry = r.app == session::kApp && r.message == session::kSearch && r.retries < async::kMaxRetries;
+  // Review m4 (R96): the search may ask again (rp_async.h Retry) while its retries are below kMaxRetries; the
+  // look-around fix round (B4): so may the stats read (StatsRead asks only when the store reported "unreadable: retry")
+  t_may_retry = ((r.app == session::kApp && r.message == session::kSearch) ||
+                 (r.app == stats::kApp && r.message == stats::kMessage)) &&
+                r.retries < async::kMaxRetries;
   t_retries = r.retries;
   t_retry = false;
   t_call_frame = r.call_frame;  // Task 11: the stats write's and flush's "started=" (StartedFrame)

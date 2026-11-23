@@ -337,7 +337,15 @@ using ReadRecord = std::function<std::optional<meet::Record>(uint64_t id, uint32
 // The rows source over `read`: RowFromRecord of the record it gives, with the asked columns; each row given is appended
 // to `hits` when it is not null, and each asked view whose file is malformed or unreadable to `misses` when it is not
 // null. An empty `read` gives no row.
-RowsSource StoreRows(ReadRecord read, std::vector<StoredHit>* hits, std::vector<StoredMiss>* misses = nullptr);
+// The look-around fix round (B4): when `outcome` is not null, StoreRows sets it to kAnswer at its start and to
+// kUnreadableRetry once any read it makes misses with meet::StatsMiss::kUnreadable (the view's file is there but could
+// not be opened or read: another copy held it past the store's budget, or the read failed); it stays so. A malformed
+// file, no file, DOA4_RP_STATS=empty, a record and an empty `read` leave kAnswer: asking again would give the same.
+// The caller may then ask again at a later frame (rp_live.cpp StatsRead, on the deferred route only) before it answers
+// with what was read ("no row" for that view).
+enum class StoreOutcome { kAnswer, kUnreadableRetry };
+RowsSource StoreRows(ReadRecord read, std::vector<StoredHit>* hits, std::vector<StoredMiss>* misses = nullptr,
+                     StoreOutcome* outcome = nullptr);
 // The read line's last fields: " from_store=[<row>, ...]" for the rows the store gave, each
 //   0x<view 8 hex>:<id 16 hex> rank=<n> rating=<n> columns=[<column>, ...][ left_out=[<id>, ...]]
 // a column "<id>:<type>=<value>" (type the X_USER_DATA type number; value decimal for types 0 (unsigned), 1 and 2

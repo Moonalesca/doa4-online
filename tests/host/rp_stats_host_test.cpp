@@ -634,6 +634,62 @@ int main() {
     // no misses list: rows as before
     CHECK(StoreRows(read, nullptr)(0x0E, id1, {}).has_value());
   }
+  {  // The look-around fix round, B4: StoreRows reports "unreadable: retry" (StoreOutcome::kUnreadableRetry) when any
+     // read it made missed with kUnreadable, and kAnswer otherwise (a malformed file, no file, DOA4_RP_STATS=empty, a
+     // record, no read at all). Fixtures against the likeliest wrong versions: any miss in misses counted (kMalformed
+     // must not retry), the last read deciding (an unreadable read followed by a good one and by a malformed one must
+     // still retry), and an outcome the caller left set from before (StoreRows sets it at its start).
+    using meet::StatsMiss;
+    auto one = [](StatsMiss m) {
+      return ReadRecord([m](uint64_t, uint32_t, StatsMiss* miss) -> std::optional<meet::Record> {
+        if (miss) *miss = m;
+        if (m == StatsMiss::kNone) return meet::Record{{"p20000018", "0000000000002774"}};
+        return std::nullopt;
+      });
+    };
+    auto outcome_of = [](const ReadRecord& read, int asks, StoreOutcome start) {
+      StoreOutcome o = start;
+      std::vector<StoredMiss> misses;
+      const RowsSource src = StoreRows(read, nullptr, &misses, &o);
+      for (int i = 0; i < asks; ++i) src(0x0E, 0x0009000000000001ull + uint64_t(i), {});
+      return o;
+    };
+    const StoreOutcome kA = StoreOutcome::kAnswer, kR = StoreOutcome::kUnreadableRetry;
+    CHECK(outcome_of(one(StatsMiss::kUnreadable), 1, kA) == kR);
+    CHECK(outcome_of(one(StatsMiss::kMalformed), 1, kA) == kA);  // NOT kR: a malformed file stays malformed
+    CHECK(outcome_of(one(StatsMiss::kNoFile), 1, kA) == kA);
+    CHECK(outcome_of(one(StatsMiss::kEmpty), 1, kA) == kA);
+    CHECK(outcome_of(one(StatsMiss::kNone), 1, kA) == kA);
+    CHECK(outcome_of(one(StatsMiss::kNone), 1, kR) == kA);    // set by StoreRows, NOT left from before
+    CHECK(outcome_of(one(StatsMiss::kNone), 0, kR) == kA);    // no read made
+    CHECK(outcome_of(ReadRecord{}, 1, kR) == kA);              // no store: no row, nothing to ask again
+    // several reads: the first unreadable, then a record, then a malformed file: still retry (NOT the last read's)
+    const ReadRecord mixed = [](uint64_t id, uint32_t, StatsMiss* miss) -> std::optional<meet::Record> {
+      const uint64_t k = id - 0x0009000000000001ull;
+      const StatsMiss m = k == 0 ? StatsMiss::kUnreadable : k == 1 ? StatsMiss::kNone : StatsMiss::kMalformed;
+      if (miss) *miss = m;
+      if (m == StatsMiss::kNone) return meet::Record{{"p20000018", "0000000000002774"}};
+      return std::nullopt;
+    };
+    CHECK(outcome_of(mixed, 3, kA) == kR);
+    CHECK(outcome_of(mixed, 1, kA) == kR);
+    // the unreadable one last, after a malformed one: retry
+    const ReadRecord late = [](uint64_t id, uint32_t, StatsMiss* miss) -> std::optional<meet::Record> {
+      if (miss) *miss = id == 0x0009000000000001ull ? StatsMiss::kMalformed : StatsMiss::kUnreadable;
+      return std::nullopt;
+    };
+    CHECK(outcome_of(late, 1, kA) == kA);
+    CHECK(outcome_of(late, 2, kA) == kR);
+    // the rows and misses are as without the outcome
+    std::vector<StoredMiss> m1, m2;
+    StoreOutcome o = kA;
+    const RowsSource with = StoreRows(mixed, nullptr, &m1, &o), without = StoreRows(mixed, nullptr, &m2);
+    for (int i = 0; i < 3; ++i) {
+      CHECK(with(0x0E, 0x0009000000000001ull + uint64_t(i), {}).has_value() ==
+            without(0x0E, 0x0009000000000001ull + uint64_t(i), {}).has_value());
+    }
+    CHECK(m1 == m2 && m1.size() == 2 && o == kR);
+  }
   {  // the log lines (rp_live.h has their shapes)
     std::array<uint8_t, 0x18> raw{};
     Bytes b(0x18, 0);
