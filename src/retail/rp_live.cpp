@@ -45,6 +45,7 @@
 #include <rex/ppc/context.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xam/live_hooks.h>
+#include <rex/system/xenumerator.h>
 #include <rex/system/xevent.h>
 #include <rex/system/xio.h>
 #include <rex/system/xmemory.h>
@@ -54,6 +55,7 @@
 #include "../doa4_intro_skip.h"
 #include "rp_answers.h"
 #include "rp_async.h"
+#include "rp_enum.h"
 #include "rp_meet.h"
 #include "rp_net.h"
 #include "rp_rules.h"
@@ -84,6 +86,7 @@ constexpr std::array<uint32_t, 11> kStatsViewFlags = {8, 56, 72, 96, 88, 92, 240
 constexpr uint32_t kStorageObjSlot = kStatsBlock + 1860;
 constexpr uint32_t kFlushFlag = kStatsBlock + 3948;
 constexpr uint32_t kOverlappedSize = 0x1C;  // XAM_OVERLAPPED
+constexpr uint32_t kNotEnoughMemory = 0x8;  // X_ERROR_NOT_ENOUGH_MEMORY (Task 13: no system heap block)
 
 static_assert(int(xam::LiveRoute::kBind) == kRouteBind && int(xam::LiveRoute::kSendTo) == kRouteSendTo &&
                   int(xam::LiveRoute::kRecvFrom) == kRouteRecvFrom,
@@ -480,6 +483,109 @@ std::optional<uint32_t> XnAddrToInAddr(std::span<const uint32_t> args) {
   return 0u;
 }
 
+// XamUserCreateStatsEnumerator (built-in answer stats_enum; rp_enum.h, Task 13, R166). The net hook's nine values
+// (sdk-rp live_hooks.h REX_LIVE_EXPORT_NET_STUB_ARGS, wide 0x4: r3 to r10, then r5's high half) are decoded; the
+// reference's checks run with each of the two pointers checked writable (4 bytes). Then the specs are read through a
+// check (refused, 0x57, when they cannot be read),
+// the size computed, a block of that size taken from the SDK's system heap, the results built for it (rp_enum
+// BuildResults: the rows the store gives as the stats read takes them, called with neither State lock held, R92; the id
+// rp_enum RowId of the pivot and the copy's own id Xuid(index)), the block filled, an SDK enumerator of one item of that
+// size made with the same bytes as its item (fork: XStaticUntypedEnumerator, xam_user.cc:1715-1768). Every guest write
+// is made last, exactly those of rp_enum Writes: the zeros the reference writes before a later check, then, for a made
+// enumerator, the size and the handle (the game waits in this synchronous call, so it never sees the writes' moment
+// differ from the reference's). The block is never freed (the item's pointers point into it after the SDK's XamEnumerate copies
+// the item into the game's buffer; the reference never frees its block either). The game's XamEnumerate, its overlapped
+// and its NtClose of the handle are the SDK's own. One line, the same text for the same request and store:
+//   <rp_enum Line>[<rp_stats DescribeStored> (when the results were made)][<rp_stats DescribeCut>]
+//   stand-in stats_enum: values=<n> -> not answered (not 9 values)
+std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
+  State& s = St();
+  const std::optional<stats_enum::Request> decoded = stats_enum::DecodeArgs(args);
+  if (!decoded) {
+    rp::LogLine(fmt::format("stand-in stats_enum: values={} -> not answered (not {} values)", args.size(),
+                            stats_enum::kArgs));
+    return std::nullopt;
+  }
+  stats_enum::Report rep;
+  rep.request = *decoded;
+  const stats_enum::Request& r = rep.request;
+  std::vector<stats::StoredHit> hits;
+  std::vector<stats::StoredMiss> misses;
+  std::string stored, cut;
+  meet::Store* store = s.store;
+  const std::string none_why = !store ? "no store" : s.stats_empty ? "DOA4_RP_STATS=empty" : "";
+  const auto writable = [](uint32_t p) { return p != 0 && Mapped(p, 4, rex::memory::PageAccess::kReadWrite); };
+  const stats_enum::Check check = stats_enum::CheckRequest(r, writable(r.handle_ptr), writable(r.size_ptr));
+  rep.code = check.code;
+  rep.why = check.why;
+  if (check.code == stats_enum::kSuccess) {
+    auto* ks = rex::system::kernel_state();
+    uint32_t block = 0;
+    try {
+      if (!Readable(r.specs_ptr, r.specs_count * stats::kSpecSize)) {  // specs_count <= 64: no overflow
+        rep.code = stats_enum::kInvalidParameter;
+        rep.why = "specs not readable";
+      } else {
+        rep.views = stats::DecodeSpecs(
+            std::span<const uint8_t>(Host(r.specs_ptr), r.specs_count * stats::kSpecSize), r.specs_count);
+        const uint32_t size = stats_enum::BufferSize(r.rows, *rep.views);
+        rep.size = size;
+        block = ks ? ks->memory()->SystemHeapAlloc(size) : 0;
+        if (block == 0) {
+          rep.code = kNotEnoughMemory;
+          rep.why = "no system heap block";
+        } else {
+          stats::ReadRecord read;
+          if (store) {
+            read = [store](uint64_t id, uint32_t view, meet::StatsMiss* miss) {
+              return store->ReadStats(id, view, miss);
+            };
+          }
+          const uint64_t row = stats_enum::RowId(r, Xuid(s.index));
+          const stats::Shape shape = stats_enum::ShapeFor(s.answers);
+          const stats::Reply reply = stats_enum::BuildResults(r, row, *rep.views, block, size, shape,
+                                                              stats::StoreRows(read, &hits, &misses));
+          if (reply.code != stats_enum::kSuccess) {
+            rep.code = reply.code;
+            rep.why = "the results do not fit";
+          } else {
+            // the line's texts first: nothing that can throw runs once the block is kept
+            std::string stored_text = stats::DescribeStored(hits, none_why, misses);
+            std::string cut_text = stats::DescribeCut(reply);
+            auto e = rex::system::make_object<rex::system::XStaticUntypedEnumerator>(ks, 1, size);
+            const rex::X_STATUS init = e->Initialize(stats_enum::kUserNone, stats_enum::kApp,
+                                                     stats_enum::kOpenMessage, stats_enum::kCloseMessage, 0);
+            if (XFAILED(init)) {
+              rep.code = uint32_t(init);
+              rep.why = "the enumerator was not made";
+            } else {
+              std::memcpy(Host(block), reply.bytes.data(), reply.bytes.size());  // == size bytes
+              std::memcpy(e->AppendItem(), reply.bytes.data(), reply.bytes.size());
+              const uint32_t results = block;
+              block = 0;  // kept: the item's pointers point into it
+              rep.made = stats_enum::Made{results, row, shape, e->handle()};
+              stored.swap(stored_text);
+              cut.swap(cut_text);
+            }
+          }
+        }
+      }
+    } catch (...) {  // an allocation failure never leaves through the hook (R52 m2)
+      rep.code = session::kFail;
+      rep.why = "internal error";
+      rep.made.reset();
+    }
+    if (block != 0) ks->memory()->SystemHeapFree(block);  // not kept: nothing points into it
+  }
+  // every guest write of the call, from rp_enum Writes (the check's zeros; for a made enumerator the size and the
+  // handle); each pointer was checked writable by CheckRequest's inputs, and nothing has unmapped it since (same thread)
+  for (const stats_enum::Write& w : stats_enum::Writes(r, check, rep.made, rep.size.value_or(0))) {
+    rex::memory::store_and_swap<uint32_t>(Host(w.at), w.value);
+  }
+  rp::LogLine(stats_enum::Line(rep) + stored + cut);
+  return rep.code;
+}
+
 std::optional<uint32_t> NetHook(std::string_view name, std::span<const uint32_t> args) {
   State& s = St();
   if (name == "NetDll_XNetGetTitleXnAddr") {
@@ -495,6 +601,8 @@ std::optional<uint32_t> NetHook(std::string_view name, std::span<const uint32_t>
   if (name == "NetDll_XNetQosListen" && !s.answers.Skipped("qos_listen") && args.size() >= 6) return QosListen(args);
   if (name == "NetDll_XNetQosLookup" && !s.answers.Skipped("qos_lookup")) return QosLookup(args);
   if (name == "NetDll_XNetXnAddrToInAddr" && !s.answers.Skipped("xnaddr_inaddr")) return XnAddrToInAddr(args);
+  // Task 13: the stats enumerator (a synchronous call's hook: the store may be called here, R92)
+  if (stats_enum::Takes(name, s.answers)) return StatsEnum(args);
   if (const auto it = s.answers.net.find(name); it != s.answers.net.end()) return it->second;
   return std::nullopt;
 }

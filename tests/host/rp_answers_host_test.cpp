@@ -63,16 +63,16 @@ int main() {
   {  // the built-in table: nineteen names (round 2 added signin_boot and live_connection, round 3 stats_read,
      // stats_rows, storage_path and storage_enum, round 4 async_later and async_short, Task 7 round 3b
      // session_context, session_property, session_create and session_search, its second half qos_listen, qos_lookup
-     // and xnaddr_inaddr: twenty-two; Task 11 stats_write and stats_flush: twenty-four), unique, each found; only
-     // socket cannot be skipped
+     // and xnaddr_inaddr: twenty-two; Task 11 stats_write and stats_flush: twenty-four; Task 13 stats_enum:
+     // twenty-five), unique, each found; only socket cannot be skipped
     std::set<std::string_view> names;
     for (const auto& b : doa4::rp::kBuiltIns) names.insert(b.name);
-    CHECK(names.size() == 24 && doa4::rp::kBuiltIns.size() == 24);
+    CHECK(names.size() == 25 && doa4::rp::kBuiltIns.size() == 25);
     for (const char* n : {"signin", "signin_boot", "live_connection", "xuid", "name", "privilege", "xnaddr", "signin_ui",
                           "socket", "stats_read", "stats_rows", "storage_path", "storage_enum", "async_later",
                           "async_short", "session_context", "session_property", "session_create",
                           "session_search", "qos_listen", "qos_lookup", "xnaddr_inaddr", "stats_write",
-                          "stats_flush"}) {
+                          "stats_flush", "stats_enum"}) {
       const auto* b = doa4::rp::FindBuiltIn(n);
       CHECK(b != nullptr && b->name == n);
       CHECK(b != nullptr && b->skippable == (std::string_view(n) != "socket"));
@@ -323,6 +323,23 @@ int main() {
       const Answers a = ParseAnswers("skip " + std::string(n) + "\n");
       CHECK(a.problem.empty() && a.Skipped(n) && a.Counts() == Counts(1, 0));
     }
+    // Task 13: stats_enum answers XamUserCreateStatsEnumerator through the net hook; it covers that export (skipped or
+    // not), not XamEnumerate (which consults no hook); skip stats_enum is taken, a misspelt name is refused
+    const auto* en = doa4::rp::FindBuiltIn("stats_enum");
+    CHECK(en != nullptr && en->hook == "net" && en->exports[0] == "XamUserCreateStatsEnumerator" &&
+          en->exports[1].empty() && en->exports[2].empty() && en->app == 0u && en->message == 0u && en->skippable);
+    const Answers ens = ParseAnswers("skip stats_enum\n");
+    CHECK(ens.problem.empty() && ens.Skipped("stats_enum") && !ens.Skipped("stats_rows") && ens.Counts() == Counts(1, 0));
+    CHECK(Accepted("skip stats_enum\nskip stats_rows\nskip stats_read\n", 3, 0));
+    CHECK(Refused("skip stats_enums\n", 1, "unknown answer name stats_enums"));
+    CHECK(Refused("skip stat_enum\n", 1, "unknown answer name stat_enum"));
+    CHECK(Refused("skip Stats_enum\n", 1, "unknown answer name Stats_enum"));
+    CHECK(Refused("net XamUserCreateStatsEnumerator 0x0\n", 1, "built-in answer stats_enum"));
+    CHECK(Refused("skip stats_enum\nnet XamUserCreateStatsEnumerator 0x57\n", 2, "built-in answer stats_enum"));
+    CHECK(Refused("net XamEnumerate 0x0\n", 1, "does not consult the net hook"));
+    size_t listed = 0;  // the export is listed once among the net hook's (sdk-rp REX_LIVE_EXPORT_NET_STUB_ARGS)
+    for (const auto e : doa4::rp::kNetExports) listed += e == "XamUserCreateStatsEnumerator" ? 1 : 0;
+    CHECK(listed == 1 && doa4::rp::kNetExports.size() == 18);
     // the three skipped together (round 3c's first pair run): accepted, and no message answer changes
     const Answers three = ParseAnswers("skip qos_listen\nskip qos_lookup\nskip xnaddr_inaddr\n");
     CHECK(three.problem.empty() && three.Counts() == Counts(3, 0) && AnyMessageAnswer(three) &&
@@ -331,7 +348,7 @@ int main() {
     for (const auto e : doa4::rp::kNetExports) {
       const bool covered = e == "NetDll_XNetGetTitleXnAddr" || e == "NetDll_bind" || e == "NetDll_sendto" ||
                            e == "NetDll_recvfrom" || e == "NetDll_XNetQosListen" || e == "NetDll_XNetQosLookup" ||
-                           e == "NetDll_XNetXnAddrToInAddr";
+                           e == "NetDll_XNetXnAddrToInAddr" || e == "XamUserCreateStatsEnumerator";  // Task 13
       const Answers a = ParseAnswers("net " + std::string(e) + " 0x1\n");
       CHECK(a.problem.empty() != covered);
     }

@@ -62,6 +62,12 @@
 //              dispatch (success, nothing read or kept), the route of every match before build rp11a.
 //   stats_flush  XGI 0xFB message 0x000B0026 (XSessionFlushStats): a log line and success; nothing changes in the
 //              store (this stand-in stores at the write). Skipped: the SDK's dispatch (success).
+//   Task 13 (rp_enum.h):
+//   stats_enum XamUserCreateStatsEnumerator (through the net hook): the arguments checked as the reference checks them;
+//              when accepted, an SDK enumerator of one item (the results block: each asked view with the stats read's
+//              rows for the pivot id, or the copy's own id for a type other than 0; stats_rows skipped gives none) and
+//              its size and handle written, result 0; XamEnumerate and NtClose of the handle are the SDK's own. Skipped:
+//              the SDK's stub (r3 untouched, nothing written; Survival then crashes under `on`, run rp13_sv1_1).
 //
 // The file: bytes; lines end at LF (a CR right before the LF is dropped, so a CRLF file reads as an LF one). Each line is
 // read without its outer spaces and tabs. A line that is then empty, or starts with #, is nothing. Every other line is
@@ -99,7 +105,7 @@ struct BuiltIn {
   uint32_t app = 0, message = 0;            // the application message it answers (0, 0: none)
 };
 
-inline constexpr std::array<BuiltIn, 24> kBuiltIns = {{
+inline constexpr std::array<BuiltIn, 25> kBuiltIns = {{
     {"signin", true, "", {"XamUserGetSigninState", "", ""}},
     {"signin_boot", true, "", {"XamUserGetSigninState", "", ""}},
     {"live_connection", true, "", {"", "", ""}},
@@ -124,16 +130,17 @@ inline constexpr std::array<BuiltIn, 24> kBuiltIns = {{
     {"xnaddr_inaddr", true, "net", {"NetDll_XNetXnAddrToInAddr", "", ""}},
     {"stats_write", true, "xmsg", {"", "", ""}, 0xFB, 0x000B0025},
     {"stats_flush", true, "xmsg", {"", "", ""}, 0xFB, 0x000B0026},
+    {"stats_enum", true, "net", {"XamUserCreateStatsEnumerator", "", ""}},
 }};
 
-// The exports that consult the SDK's net hook (sdk-rp: REX_LIVE_EXPORT(..., kNet), REX_LIVE_EXPORT_NET_STUB and
-// NetDll_XNetQosLookup) and its ui hook (REX_LIVE_EXPORT(..., kUi)).
-inline constexpr std::array<std::string_view, 17> kNetExports = {
+// The exports that consult the SDK's net hook (sdk-rp: REX_LIVE_EXPORT(..., kNet), REX_LIVE_EXPORT_NET_STUB,
+// NetDll_XNetQosLookup and, from Task 13, REX_LIVE_EXPORT_NET_STUB_ARGS) and its ui hook (REX_LIVE_EXPORT(..., kUi)).
+inline constexpr std::array<std::string_view, 18> kNetExports = {
     "NetDll_XNetStartup",    "NetDll_XNetRandom",     "NetDll_WSAStartup",         "NetDll_WSAGetLastError",
     "NetDll_XNetGetTitleXnAddr", "NetDll_XNetXnAddrToInAddr", "NetDll_XNetInAddrToXnAddr", "NetDll_XNetQosRelease",
     "NetDll_XNetQosListen",  "NetDll_XNetQosLookup",  "NetDll_socket",             "NetDll_closesocket",
     "NetDll_ioctlsocket",    "NetDll_bind",           "NetDll_recvfrom",           "NetDll_sendto",
-    "XNetLogonGetTitleID"};
+    "XNetLogonGetTitleID",   "XamUserCreateStatsEnumerator"};
 inline constexpr std::array<std::string_view, 6> kUiExports = {
     "XamShowSigninUI",         "XamShowMessageBoxUI",     "XamShowMessageBoxUIEx",
     "XamShowKeyboardUI",       "XamShowDeviceSelectorUI", "XamShowDirtyDiscErrorUI"};

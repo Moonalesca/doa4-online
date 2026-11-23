@@ -136,7 +136,7 @@ dropped; then "skip <name>", "xmsg <app> <message> <result>", "net <export> <res
 separated by spaces and tabs, printable ASCII only, numbers 0x and 1 to 8 hex digits. Built-in answer names: signin,
 signin_boot, live_connection, xuid, name, privilege, xnaddr, signin_ui, stats_read, stats_rows, storage_path, storage_enum,
 async_later, async_short, session_context, session_property, session_create, session_search, qos_listen, qos_lookup,
-xnaddr_inaddr, stats_write, stats_flush (skippable) and socket (not).
+xnaddr_inaddr, stats_write, stats_flush, stats_enum (skippable) and socket (not).
 From rp5c, stats_read answers XUserReadStats (XGI 0xFB message 0xB0021) with a written result (src/retail/rp_stats.h), and
 stats_rows gives each view one row per id asked (id, rank 0, rating 0, no values); "skip stats_rows" gives views with no
 rows instead; "skip stats_read" leaves the SDK's own dispatch (success with nothing written), whatever stats_rows says. An
@@ -203,6 +203,18 @@ such as "Rating=" or "rating =", a line without "=", a CR before the LF, no fina
 the hand keys and every p key included (the read names it under bad_files, below), and the next write replaces the file
 whole (its view line says "store=stored (replaced a malformed file)"). DOA4_RP_STATS=empty (--stats-copy N=empty) makes
 every read find nothing (the reply as before rp11a); writes still go to the store.
+From Task 13 (src/retail/rp_enum.h; ruling R166), one more skippable name for a net export ("net
+XamUserCreateStatsEnumerator ..." lines are then refused): stats_enum answers XamUserCreateStatsEnumerator, the Live
+leaderboard Survival asks for under --rp on (rp13_sv1_1 crashed on the SDK's stub). The arguments are checked as the
+reference checks them (handle pointer, size pointer, pivot 0 for a type other than rank, specs pointer, rows 0 or above
+100, specs count 0, type above 3; then the added specs count above 64), each failure 0x57; when they pass, the size is
+the reference's (specs * (0x30 * rows + 0x10) + 8 + 0x1C * rows * columns, per spec), an SDK enumerator of one item of
+that size is made and its size and handle are written, result 0. The item is the stats read's results layout: each asked
+view with the stats read's rows (the store's row, else one row with rank 0 and no column; "skip stats_rows": no row) for
+one id, the pivot for type 0 (by id), the copy's own id for the other types, each view's total_view_rows its number of
+rows. The game's XamEnumerate of the handle, its overlapped and its NtClose are the SDK's own (their lines end "sdk").
+"skip stats_enum" leaves the SDK's stub (r3 untouched, nothing written: Survival crashes again). The game reads view 0's
+first row with no count check, so "skip stats_rows" makes Survival crash under --rp on too (at 0x824BBFD4).
 "skip signin" means user
 0 is never answered "signed in to Live" (2); "skip signin_boot" means 2 only from the moment the stand-in has delivered the
 sign-in screen's 0xA/1; "skip signin_boot" together with "skip signin_ui" also means never 2. A result-only "ui" line for
@@ -237,6 +249,13 @@ start=<n> max=<n> results=0x<size> at=@<8 hex> -> 0x<code>[ (<why>)]"; a bind th
 datagram to a loopback port nobody listens on), and an answered sendto through a socket the game never bound gains
 "bound=127.0.0.1:0 connreset=off" (the stand-in binds it to loopback before the OS sees the send; a failure there gives
 "err=<n> -> 0xffffffff" and nothing is sent).
+From Task 13: "stand-in stats_enum: title=0x<8 hex> type=<n> pivot=<16 hex> rows=<n> specs=<n> @<8 hex>[ views=[0x<view>:
+<column ids|->, ...]][ size=0x<hex>][ results=@<8 hex> row=<16 hex> shape=<rows|none> handle=0x<8 hex>] -> 0x<code>[
+(<why>)]" then, for a success, the stats read's from_store=, bad_files= and cut= fields, e.g. "stand-in stats_enum:
+title=0x00000000 type=0 pivot=0009000000000001 rows=10 specs=1 @82C4E1E8 views=[0x00000003:1,2,3] size=0x540
+results=@40001000 row=0009000000000001 shape=rows handle=0xF8000048 -> 0x0 from_store=none" (views when the specs
+were read, size when it was computed); the SDK's own line for the call carries nine values (r3 to r10, then the pivot's
+high half) and ends "standin".
 From rp11a the stats_read line ends " from_store=[0x<view 8 hex>:<id 16 hex> rank=<n> rating=<n>, ...]" (every row the
 store gave) or " from_store=none" (with " (no store)" or " (DOA4_RP_STATS=empty)" when that is why), followed, only
 when there is one, by " bad_files=[0x<view 8 hex>:<id 16 hex> <malformed|unreadable>, ...]": every asked view whose
