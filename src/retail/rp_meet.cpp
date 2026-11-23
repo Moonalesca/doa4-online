@@ -497,6 +497,25 @@ Removed Store::RemoveSession(uint64_t id) {
   }
 }
 
+// The look-around fix round (B1): FindSessions and RemoveSession each take the Store's mutex for their own call (the
+// mutex is not recursive), so this method holds none itself between them. A session another copy puts between the
+// listing and the removals is not removed (NOT PROMISED above covers two processes on one file).
+int Store::RemoveSessionsOfHost(uint32_t index) {
+  int removed = 0;
+  try {
+    for (const Entry& e : FindSessions({{"host", std::to_string(index)}})) {
+      const Removed r = RemoveSession(e.id);
+      if (r.ok && r.existed) {
+        ++removed;  // (ok and not existed: gone since the listing, removed by someone else)
+      } else if (!r.ok) {
+        Report(r.reason);
+      }
+    }
+  } catch (...) {  // an allocation of the filter or the listing: nothing more is removed
+  }
+  return removed;
+}
+
 Status Store::PutQos(uint64_t id, std::span<const uint8_t> data) {
   try {
     if (data.size() > kMaxQosBytes) {

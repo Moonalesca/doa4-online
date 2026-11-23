@@ -20,7 +20,8 @@
 // rewriting a session in a loop while a second one searches and reads; misses after the first sighting must be 0), and
 // review m1's bound in P14 (a refused call takes at least the budget and at most twice it). Task 11 cols round adds P20:
 // WriteStats with a combine (two Stores adding in turn, the old value and its case handed to the combine, the hand keys
-// kept, a combined value that breaks the rules refused, and the read-combine-write as one step under the lock).
+// kept, a combined value that breaks the rules refused, and the read-combine-write as one step under the lock). The
+// look-around fix round adds P21 (B1: RemoveSessionsOfHost).
 
 #include "../../src/retail/rp_meet.h"
 
@@ -1203,6 +1204,54 @@ static void P17() {  // round 3a (review I1): one Store rewrites a session in a 
   CHECK(write_failures.load() == 0);
 }
 
+// The look-around fix round, B1: RemoveSessionsOfHost removes the sessions whose record's "host" is the copy's index
+// (the key rp_session.cpp SessionRecord writes, std::to_string of the index) and returns how many it removed.
+// Fixtures against the likeliest wrong versions: a remover that ignores the filter (host 2's session must stay), one
+// that matches by prefix ("host=11" must stay), one that matches a missing key, one that counts what it found rather
+// than what it removed (a held file it cannot remove is not counted), and one that leaves the QoS data behind.
+static void P21() {
+  const fs::path d = Fresh("p21");
+  Lines lines;
+  Store s(d, false, lines.sink()), b(d, false);
+  // the brief's row: two sessions of host 1 and one of host 2; remove host 1 gives 2 and leaves one
+  CHECK(s.PutSession(S1, {{"host", "1"}, {"n", "a"}}).ok);
+  CHECK(s.PutSession(S2, {{"host", "1"}, {"n", "b"}}).ok);
+  CHECK(s.PutSession(S3, {{"host", "2"}, {"n", "c"}}).ok);
+  CHECK(s.PutQos(S1, Bytes{0x01}).ok);  // a hosted session's QoS data goes with it
+  CHECK(IdsOf(b.FindSessions({})) == (Ids{S2, S3, S1}));  // precondition: three sessions
+  CHECK(s.RemoveSessionsOfHost(1) == 2);  // NOT 0 (no removal), NOT 3 (filter ignored)
+  CHECK(IdsOf(b.FindSessions({})) == Ids{S3});
+  CHECK(List(d / "sessions") == Names{"5E00000000000003.txt"});  // the QoS data of S1 is gone with its record
+  CHECK(s.RemoveSessionsOfHost(1) == 0);  // nothing left of host 1
+  // a prefix, a missing key and another host stay; QoS data only (no record) is not a session of anyone
+  const uint64_t X = 0x00000000000000E1ull, Y = 0x00000000000000E2ull, Q = 0x00000000000000E3ull;
+  CHECK(s.PutSession(X, {{"host", "11"}}).ok);
+  CHECK(s.PutSession(Y, {{"n", "1"}}).ok);
+  CHECK(s.PutQos(Q, Bytes{0x02}).ok);
+  CHECK(s.RemoveSessionsOfHost(1) == 0);
+  CHECK(IdsOf(b.FindSessions({})) == (Ids{X, Y, S3}));
+  CHECK(b.GetQos(Q) == std::optional<Bytes>(Bytes{0x02}));
+  // a session of host 2 removed through a second Store
+  CHECK(b.RemoveSessionsOfHost(2) == 1);
+  CHECK(IdsOf(b.FindSessions({})) == (Ids{X, Y}));
+  // a session the store cannot remove (a handle without delete sharing: readable, not removable) is not counted, and
+  // its reason goes to the sink
+  CHECK(s.PutSession(S1, {{"host", "1"}}).ok);
+  CHECK(s.PutSession(S2, {{"host", "1"}}).ok);
+  const size_t before = lines.Size();
+  {
+    std::optional<std::ifstream> hold;
+    const fs::path held = d / "sessions" / "B0000000000000C1.txt";
+    hold.emplace(held.c_str(), std::ios::binary, _SH_DENYNO);
+    CHECK(hold->is_open() && Slurp(held) == "_session=1\nhost=1\n");  // precondition: held, and still readable
+    CHECK(s.RemoveSessionsOfHost(1) == 1);  // S2 only; NOT 2
+    CHECK(IdsOf(b.FindSessions({})) == (Ids{X, Y, S1}));
+    CHECK(lines.Size() == before + 1 && lines.Count("sessions/B0000000000000C1.txt", "cannot remove it") == 1);
+  }
+  CHECK(s.RemoveSessionsOfHost(1) == 1);  // released: removed now
+  CHECK(IdsOf(b.FindSessions({})) == (Ids{X, Y}));
+}
+
 static void Run(const char* name, void (*fn)()) {
   g_sec = name;
   try {
@@ -1247,6 +1296,7 @@ int main(int argc, char** argv) {
   Run("P18", P18);
   Run("P19", P19);
   Run("P20", P20);
+  Run("P21", P21);
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;

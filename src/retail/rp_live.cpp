@@ -152,7 +152,8 @@ struct State {
   // mu for a hosted create's record.
   session::Settings settings;
   // The id of the session this copy last hosted (session_create; under mu): the seam for round 3b's second half (the
-  // QoS answers, which read and write that session's QoS data in the store).
+  // QoS answers, which read and write that session's QoS data in the store). The look-around fix round (B1): the next
+  // hosted create removes this session from the store (SessionCreate).
   std::optional<uint64_t> hosted;
   // Task 7 round 3b, second half (rp_net.h). The QoS data's put, tried again by the frame step after a failure (R94; a
   // second Putter, its put function store->PutQos of the record's bytes). Made by Install under `on`; never destroyed.
@@ -1094,9 +1095,12 @@ uint32_t SessionProperty(uint32_t buffer) {
 // reference too ignores its server's answer, fork: src/xenia/kernel/xsession.cc:222-223), and a failed put is put again
 // by a later frame step (OnFrame). Without the host bit: X_E_SUCCESS,
 // nothing written, nothing put (the game copied the result's info in itself, reading B6). The store is called with no
-// stand-in lock held (R92). One line:
+// stand-in lock held (R92). The look-around fix round (B1): before the put, every session of this copy the store lists
+// (its record's host = the copy's index) is removed (Store::RemoveSessionsOfHost: removed=<n>), and after it the
+// session this copy hosted before (State::hosted) is removed by its id (previous=). One line:
 //   stand-in session_create: flags=0x<f> public=<n> private=<n> user=0x<n> host id=<16 hex> nonce=<16 hex> copy=<k>
-//     contexts=<n> properties=<n> put=<ok|failed: <reason>> -> 0x<code>
+//     contexts=<n> properties=<n> put=<ok|failed: <reason>> removed=<n> previous=<none|<16 hex> (removed|not there|
+//     not removed: <reason>)> -> 0x<code>
 //   stand-in session_create: flags=0x<f> public=<n> private=<n> user=0x<n> join: nothing written, nothing put -> 0x0
 //   stand-in session_create: flags=.. public=.. private=.. user=.. -> 0x80070057 (<why>)
 uint32_t SessionCreate(uint32_t buffer) {
@@ -1119,14 +1123,31 @@ uint32_t SessionCreate(uint32_t buffer) {
         why = "info @" + Hex8(c.info_ptr) + " or nonce @" + Hex8(c.nonce_ptr) + " not writable";
       } else {
         session::Settings settings;
+        std::optional<uint64_t> previous;  // B1: the session this copy hosted before this create
         {
           std::lock_guard<std::mutex> lock(s.mu);
           settings = s.settings;
+          previous = s.hosted;
         }
+        // The look-around fix round (B1): this copy's earlier hosted sessions are removed before the new one is put
+        // (the store with neither State lock held, R92: both were released above and are not taken again until the
+        // put is done); the answer never depends on the removals (neither store call throws, and their results only
+        // reach the line)
+        const int removed = s.store ? s.store->RemoveSessionsOfHost(uint32_t(s.index)) : 0;
         // R94: the answer (code, nonce, info) never depends on the put; a failed put waits in the Putter and the
         // frame step puts it again (OnFrame)
         const session::HostCreateAnswer a =
             session::AnswerHostCreate(s.index, c, Random64(), Random64(), settings, *s.putter);
+        // B1: the previous hosted id by its id, after the put (the Putter's waiting record, if any, is now the new
+        // one, so a later frame step cannot write the previous record again; a file the listing above could not read
+        // is removed too)
+        std::string previous_text = "none";
+        if (previous && *previous != a.id) {
+          const meet::Removed r = s.store ? s.store->RemoveSession(*previous) : meet::Removed{false, false, "no store"};
+          previous_text = session::IdText(*previous) + (!r.ok      ? " (not removed: " + r.reason + ")"
+                                                        : r.existed ? std::string(" (removed)")
+                                                                    : std::string(" (not there)"));
+        }
         std::memcpy(Host(c.nonce_ptr), a.nonce_bytes.data(), a.nonce_bytes.size());
         std::memcpy(Host(c.info_ptr), a.info.data(), a.info.size());
         {
@@ -1134,9 +1155,11 @@ uint32_t SessionCreate(uint32_t buffer) {
           s.hosted = a.id;
         }
         code = a.code;
-        detail = fmt::format(" host id={} nonce={} copy={} contexts={} properties={} put={}", session::IdText(a.id),
-                             session::IdText(a.nonce), s.index, settings.contexts.size(), settings.properties.size(),
-                             a.put.ok ? std::string("ok") : "failed: " + a.put.reason + " (tried again later)");
+        detail = fmt::format(" host id={} nonce={} copy={} contexts={} properties={} put={} removed={} previous={}",
+                             session::IdText(a.id), session::IdText(a.nonce), s.index, settings.contexts.size(),
+                             settings.properties.size(),
+                             a.put.ok ? std::string("ok") : "failed: " + a.put.reason + " (tried again later)", removed,
+                             previous_text);
       }
     }
   } catch (...) {  // an allocation failure never leaves through the hook (R52 m2)
@@ -1768,6 +1791,14 @@ void Install(const Switch& sw) {
     h.xmsg_cancel = CancelHook;
   }
   if (mode != InstallMode::kOn) return;
+  // The look-around fix round (B1): the sessions this copy hosted at an earlier start over the same DOA4_RP_DIR (the
+  // play folder reuses its meeting folder) are removed, so another copy's search does not list them as rooms. Here,
+  // before guest code, with State::mu released above and State::overlapped_mu never taken by Install (R92). One line:
+  //   stand-in meet: removed <n> session(s) of copy <k> at start
+  if (s.store) {
+    const int removed = s.store->RemoveSessionsOfHost(uint32_t(s.index));
+    rp::LogLine(fmt::format("stand-in meet: removed {} session(s) of copy {} at start", removed, s.index));
+  }
   RegisterGap();  // rp_gap.cpp: the 18 functions of rp_gap_list.h, under `on` only
   std::string given;
   for (const BuiltIn& b : kBuiltIns) {

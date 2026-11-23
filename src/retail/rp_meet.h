@@ -152,6 +152,12 @@ class Store {
   // empty filter matches all), ascending by session id. Sessions with QoS data only are never returned.
   std::vector<Entry> FindSessions(const Filter& filter);
   Removed RemoveSession(uint64_t id);  // removes the record and the QoS data with it
+  // The look-around fix round (B1): removes, by RemoveSession, every session FindSessions lists whose record holds
+  // "host" equal to `index` in decimal (the key rp_session.cpp SessionRecord writes), and returns how many it removed.
+  // A session it cannot remove is not counted, and RemoveSession's reason goes to the sink, one line per session; nor
+  // is one whose file is gone between the listing and its removal (another copy removed it). It holds no lock between
+  // the listing and the removals (each takes the Store's mutex for its own call).
+  int RemoveSessionsOfHost(uint32_t index);
   // QoS data of at most kMaxQosBytes bytes, kept in the session's file (before or after PutSession, either order).
   Status PutQos(uint64_t id, std::span<const uint8_t> data);
   // none: no QoS data for this id (not the same as 0 bytes), or the file is malformed.
