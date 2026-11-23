@@ -1555,10 +1555,16 @@ void Complete(const async::Request& r, uint32_t frame) {
 // xmsg_cancel: XMsgCancelIORequest, on the cancelling guest thread. A request pending here is removed and completed now
 // as cancelled (rp_async.h), and the answer is true (the export returns 0 at once). One whose answer is running on the
 // frame step is marked, and the frame step completes it as cancelled (Complete), once; then (round 3b, review M-a) the
-// answer is false, so the SDK's own cancel waits for that completion when the game asks to wait, as the reference waits
-// for a running request (kernel_state.cc:1358-1366). Anything else: false, the SDK's own path.
+// answer is false, so the SDK's own cancel waits for that completion when the overlapped has an event and the game asks
+// to wait, as the reference waits for a running request (kernel_state.cc:1358-1366); with no event it returns at once
+// (the look-around fix round, B3: the line says which). Anything else: false, the SDK's own path.
 //   stand-in async cancelled: <app>:<message> @<overlapped> +<frames> frames -> 0x4c7[ (<why>)]
-//   stand-in async cancelled: @<overlapped> while its answer runs: the frame step completes it as cancelled
+//   stand-in async cancelled: @<overlapped> while its answer runs: the frame step completes it as cancelled<next>
+// where <next> is one of
+//   " (cancelled on the completing thread: not waited for)"
+//   "; the SDK's cancel waits on its event 0x<h> for that completion when the game asked to wait"
+//   "; no event: the SDK's cancel returns at once"   (or "; no event (0x<h> not found): ..." for a handle not found)
+//   "; its event not read (overlapped not readable)"
 bool CancelHook(uint32_t overlapped) {
   State& s = St();
   std::optional<async::Request> r;
@@ -1586,13 +1592,31 @@ bool CancelHook(uint32_t overlapped) {
     // handed to the SDK's own cancel (rp_async.h CancelSettledHere: false), which, with wait set and an event in the
     // overlapped, waits on that event (sdk-rp xam_msg.cpp XMsgCancelIORequest_entry; it completes nothing itself), so
     // the game goes on only after the frame step's completion has written the overlapped (as cancelled) and set its
-    // event. No lock of the stand-in is held while it waits: both were released above.
+    // event; with no event (or one not found) it returns at once, before that completion (B3). No lock of the stand-in
+    // is held while it waits: both were released above.
     const bool here = async::CancelSettledHere(cancelled, t_completing);
+    // The look-around fix round (B3): the line says only what the SDK's cancel does next, read from the overlapped's
+    // event as the SDK reads it (sdk-rp xam_msg.cpp:121-126: it waits only when the event is not 0, the event is found
+    // and the game asked to wait; the hook is not told whether it asked, so the line does not claim a wait).
+    std::string next;
+    if (here) {
+      next = " (cancelled on the completing thread: not waited for)";
+    } else if (!Readable(overlapped, kOverlappedSize)) {
+      next = "; its event not read (overlapped not readable)";
+    } else {
+      auto* ks = rex::system::kernel_state();
+      const uint32_t event = rex::system::XOverlappedGetEvent(Host(overlapped));
+      if (event != 0 && ks && ks->object_table()->LookupObject<rex::system::XEvent>(event)) {
+        next = fmt::format("; the SDK's cancel waits on its event {:#x} for that completion when the game asked to wait",
+                           event);
+      } else {
+        next = event != 0 ? fmt::format("; no event ({:#x} not found): the SDK's cancel returns at once", event)
+                          : std::string("; no event: the SDK's cancel returns at once");
+      }
+    }
     rp::LogLine(fmt::format("stand-in async cancelled: @{} while its answer runs: the frame step completes it as "
                             "cancelled{}",
-                            Hex8(overlapped),
-                            here ? " (cancelled on the completing thread: not waited for)"
-                                 : "; the SDK's cancel waits for that completion"));
+                            Hex8(overlapped), next));
     return here;
   }
   if (!r) return true;
