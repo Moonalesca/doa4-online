@@ -198,6 +198,23 @@ int main() {
     CHECK(!HasEvent("{\"cmd\":\"DISPATCH\",\"evt\":null,\"data\":{\"x\":\"READY\"}}", "READY"));
     CHECK(HasEvent("{\"evt\":\"ERROR\",\"data\":{\"code\":4000}}", "ERROR") && !HasEvent("{\"evt\":\"ERROR\"}", "READY"));
   }
+  {  // a harness run (Start leaves the status off): any of DOA4_NP, DOA4_NP_TEST_DIR, DOA4_RP non-empty; an unset name gives null
+    using Vars = std::vector<std::pair<std::string, std::string>>;
+    const auto run = [](const Vars& vars) {
+      return HarnessRun([&vars](const char* name) -> const char* {
+        for (const auto& [k, v] : vars)
+          if (k == name) return v.c_str();
+        return nullptr;
+      });
+    };
+    CHECK(run({{"DOA4_RP", "on"}}));                                       // a copy started by hand with the proof's switch
+    CHECK(!run({{"DOA4_RP", ""}}));                                        // set but empty, the other two unset
+    CHECK(!run({}));                                                       // a player's own start
+    CHECK(run({{"DOA4_NP", "record"}}));                                   // np_run.py
+    CHECK(run({{"DOA4_NP_TEST_DIR", "C:/x"}}));                            // np_pair.py
+    CHECK(!run({{"DOA4_NP", ""}, {"DOA4_NP_TEST_DIR", ""}, {"DOA4_RP", ""}}));  // all three empty
+    CHECK(!run({{"DOA4_NP_HANDOFF", "1"}, {"DOA4_NP_AFTER_SESSION", "1"}, {"DOA4_RP_INDEX", "1"}}));  // a relaunch's names
+  }
   RunLinkTests();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

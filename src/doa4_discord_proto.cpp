@@ -90,4 +90,12 @@ bool HasEvent(std::string_view payload, std::string_view evt) {
   return false;
 }
 
+bool HarnessRun(const std::function<const char*(const char*)>& env) {
+  for (const char* name : {"DOA4_NP", "DOA4_NP_TEST_DIR", "DOA4_RP"}) {
+    const char* v = env(name);
+    if (v && *v) return true;
+  }
+  return false;
+}
+
 }  // namespace doa4::discord
