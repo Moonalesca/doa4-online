@@ -696,46 +696,87 @@ Switch Parsed(std::map<std::string, std::string> env) {
 
 std::filesystem::path g_tmp;
 
+uint8_t* GuestSpace();  // below: the game's side on a real guest address space
+
 void TestGate() {
   using Env = std::map<std::string, std::string>;
   const std::string dir = (g_tmp / "rpdir").string();
   std::filesystem::create_directories(dir);
   const Env on = {{"DOA4_RP", "on"}, {"DOA4_RP_INDEX", "1"}, {"DOA4_RP_NAME", "A"}, {"DOA4_RP_DIR", dir}};
-  h::Config c = h::ConfigFrom(Parsed({}));
+  // retail_allowed true (rp_log.cpp AtStart: the call log opened) in the rows of before the look-around fix round
+  h::Config c = h::ConfigFrom(Parsed({}), true);
   CHECK(!c.retail && !c.session && !c.diag && !c.poke_frame && !h::Writer(c, nullptr).Enabled());
-  c = h::ConfigFrom(Parsed({{"DOA4_RP", "log"}, {"DOA4_RP_DIAG", "1"}}));
+  c = h::ConfigFrom(Parsed({{"DOA4_RP", "log"}, {"DOA4_RP_DIAG", "1"}}), true);
   CHECK(!c.retail && !c.session && !h::Writer(c, nullptr).Enabled());  // `log` is not `on`
   Env refused = on;
   refused.erase("DOA4_RP_INDEX");
-  c = h::ConfigFrom(Parsed(refused));
+  c = h::ConfigFrom(Parsed(refused), true);
   CHECK(!c.retail && !c.session);
   Env poke = on;
   poke["DOA4_RP_POKE"] = "600";
   poke["DOA4_RP_DIAG"] = "1";
-  c = h::ConfigFrom(Parsed(poke));
+  c = h::ConfigFrom(Parsed(poke), true);
   CHECK(c.retail && !c.session && c.diag && c.poke_frame && *c.poke_frame == 600);
   poke["DOA4_RP_HASH_SESSION"] = "1";
-  c = h::ConfigFrom(Parsed(poke));
+  c = h::ConfigFrom(Parsed(poke), true);
   CHECK(c.retail && c.session && !c.poke_frame);
-  c = h::ConfigFrom(Parsed({{"DOA4_RP_HASH_SESSION", "1"}}));
+  c = h::ConfigFrom(Parsed({{"DOA4_RP_HASH_SESSION", "1"}}), true);
+  CHECK(!c.retail && c.session);
+  // The look-around fix round (A1): retail only with the call log opened. `on` with retail_allowed false: not retail
+  // (the copy runs as the base build); true: retail. The session control does not depend on it.
+  c = h::ConfigFrom(Parsed(on), false);
+  CHECK(!c.retail && !c.session && !h::Writer(c, nullptr).Enabled());
+  c = h::ConfigFrom(Parsed(on), true);
+  CHECK(c.retail && !c.session && h::Writer(c, nullptr).Enabled());
+  c = h::ConfigFrom(Parsed({{"DOA4_RP_HASH_SESSION", "1"}}), false);
+  CHECK(!c.retail && c.session);
+  Env on_session = on;
+  on_session["DOA4_RP_HASH_SESSION"] = "1";
+  c = h::ConfigFrom(Parsed(on_session), false);
   CHECK(!c.retail && c.session);
 
   // The game's side with both unset: base = null, so any read of guest memory would crash this test.
   const std::string np = (g_tmp / "gate_out").string();
   std::filesystem::create_directories(np);
   Lines logs;
-  h::Start(Parsed({}), np, [&logs](std::string_view t) { logs.emplace_back(t); });
+  h::Start(Parsed({}), np, [&logs](std::string_view t) { logs.emplace_back(t); }, {}, false);
   h::OnReseed(kGen, 1, kFight, nullptr);
   h::OnFrame(nullptr);
   h::OnSessionFrame(5, nullptr);
-  CHECK(logs.empty() && std::filesystem::is_empty(np));
+  // the look-around fix round (A1): Start's one game-log line, in every mode
+  CHECK(logs == Lines({"[doa4][RP] fight hash: retail off session off"}) && std::filesystem::is_empty(np));
   h::StopForTest();
   // DOA4_RP_HASH_SESSION=1 alone (DOA4_RP unset): a writer exists but OnReseed is not armed, so the fight site's call
   // reads nothing (null base again) and creates no file
-  h::Start(Parsed({{"DOA4_RP_HASH_SESSION", "1"}}), np, [&logs](std::string_view t) { logs.emplace_back(t); });
+  logs.clear();
+  h::Start(Parsed({{"DOA4_RP_HASH_SESSION", "1"}}), np, [&logs](std::string_view t) { logs.emplace_back(t); }, {}, false);
   h::OnReseed(kGen, 1, kFight, nullptr);
-  CHECK(logs.empty() && std::filesystem::is_empty(np));
+  CHECK(logs == Lines({"[doa4][RP] fight hash: retail off session on"}) && std::filesystem::is_empty(np));
   h::StopForTest();
+  // The look-around fix round (A1, recon-R5 row 1): `on` with a poke frame, but the call log was not opened
+  // (retail_allowed false): Start's line says retail off; nothing is armed, so the fight site on a real guest space
+  // writes no hash file (an armed one would write its first h line there) and no game-log line (no "not opened")
+  logs.clear();
+  Env on_poke = on;
+  on_poke["DOA4_RP_POKE"] = "42";
+  h::Start(Parsed(on_poke), np, [&logs](std::string_view t) { logs.emplace_back(t); }, {}, false);
+  CHECK(logs == Lines({"[doa4][RP] fight hash: retail off session off"}));
+  if (uint8_t* base = GuestSpace()) {
+    h::OnReseed(kGen, 1, kFight, base);
+    h::OnFrame(base);
+    h::FlushBetween();
+  }
+  CHECK(logs == Lines({"[doa4][RP] fight hash: retail off session off"}) && std::filesystem::is_empty(np));
+  h::StopForTest();
+  // the same with the call log opened (retail_allowed true): armed, the fight site writes the hash file
+  logs.clear();
+  Env on_plain = on;
+  h::Start(Parsed(on_plain), np, [&logs](std::string_view t) { logs.emplace_back(t); }, {}, true);
+  CHECK(logs == Lines({"[doa4][RP] fight hash: retail on session off"}));
+  if (uint8_t* base = GuestSpace()) h::OnReseed(kGen, 1, kFight, base);
+  CHECK(std::filesystem::exists(std::filesystem::path(np) / "rp_fight_hash.txt"));
+  h::StopForTest();
+  std::filesystem::remove(std::filesystem::path(np) / "rp_fight_hash.txt");
 }
 
 // ---- the game's side on a real guest address space: BaseMemory, FileSink, Start, the arming ----
@@ -781,7 +822,7 @@ void TestGameSide() {
   CHECK(base[kS0 + 0x24] == 0x24 && base[kS0 + 0x25] == 0x25);  // fixture: side0 life 0x2425 = 9253
   h::Start(Parsed({{"DOA4_RP", "on"}, {"DOA4_RP_INDEX", "2"}, {"DOA4_RP_NAME", "B"}, {"DOA4_RP_DIR", dir},
                    {"DOA4_RP_POKE", "42"}}),
-           np.string(), log);
+           np.string(), log, {}, true);
   h::OnFrame(base);
   h::OnReseed(kGen, 3, kSetup, base);
   h::OnSessionFrame(7, base);  // not the session mode
@@ -791,12 +832,13 @@ void TestGameSide() {
   CHECK_EQ_STR(text, "regions side0 side1 gen\n" + HHead(copy, 1, 42) + " nm0=1 g1=0 g2=00000000 mode=0 seed=00000003\n");
   // the poke reached guest memory through BaseMemory (bit 0 of the big-endian word only)
   CHECK(base[kS0 + 0x24] == 0x24 && base[kS0 + 0x25] == 0x24 && base[kS0 + 0x23] == 0x23 && base[kS0 + 0x26] == 0x26);
-  CHECK(logs == Lines({"[doa4][RP] delay 10", "[doa4][RP] poke: match 1 frame 42 side0 life 9253 -> 9252"}));
+  CHECK(logs == Lines({"[doa4][RP] fight hash: retail on session off", "[doa4][RP] delay 10",
+                       "[doa4][RP] poke: match 1 frame 42 side0 life 9253 -> 9252"}));
   h::StopForTest();
   // the equality control on the game's side: the session path writes, OnReseed does not
   std::filesystem::remove(file);
   logs.clear();
-  h::Start(Parsed({{"DOA4_RP_HASH_SESSION", "1"}}), np.string(), log);
+  h::Start(Parsed({{"DOA4_RP_HASH_SESSION", "1"}}), np.string(), log, {}, true);
   h::OnReseed(kGen, 3, kFight, base);
   CHECK(!std::filesystem::exists(file));
   h::OnSessionFrame(9, base);
@@ -804,10 +846,11 @@ void TestGameSide() {
   h::StopForTest();
   // no DOA4_NP_DIR: one line in the game's log, then nothing
   logs.clear();
-  h::Start(Parsed({{"DOA4_RP_HASH_SESSION", "1"}}), "", log);
+  h::Start(Parsed({{"DOA4_RP_HASH_SESSION", "1"}}), "", log, {}, true);
   h::OnSessionFrame(10, base);
   h::OnSessionFrame(11, base);
-  CHECK(logs == Lines({"[doa4][RP] rp_fight_hash.txt not opened: DOA4_NP_DIR not set"}));
+  CHECK(logs == Lines({"[doa4][RP] fight hash: retail off session on",
+                       "[doa4][RP] rp_fight_hash.txt not opened: DOA4_NP_DIR not set"}));
   h::StopForTest();
 }
 
@@ -1235,17 +1278,19 @@ void TestBetweenGameSide() {
   // retail without diag: an unknown or setup site reads nothing (null base) and does not even ask for the session frame
   // (the wrapper's one comparison: a wrapper that hands every site to the Writer asks), the stale file is left alone
   h::Start(Parsed({{"DOA4_RP", "on"}, {"DOA4_RP_INDEX", "1"}, {"DOA4_RP_NAME", "A"}, {"DOA4_RP_DIR", dir}}), np.string(),
-           log, [&clock, &clock_reads] { return ++clock_reads, clock; });
+           log, [&clock, &clock_reads] { return ++clock_reads, clock; }, true);
   h::OnReseed(kGen, 3, kSetup, nullptr);
   h::OnReseed(kGen, 3, kOtherLr, nullptr);
   CHECK(clock_reads == 0);
   h::OnFrame(base);
-  CHECK(ReadAll(file) == "stale\n" && logs.empty());
+  // the look-around fix round (A1): Start's own line is the only one
+  CHECK(ReadAll(file) == "stale\n" && logs == Lines({"[doa4][RP] fight hash: retail on session off"}));
   h::StopForTest();
+  logs.clear();
   // with diag: the setup site's line at once, with the clock's frame and this thread's id
   h::Start(Parsed({{"DOA4_RP", "on"}, {"DOA4_RP_INDEX", "1"}, {"DOA4_RP_NAME", "A"}, {"DOA4_RP_DIR", dir},
                    {"DOA4_RP_DIAG", "1"}}),
-           np.string(), log, [&clock] { return clock; });
+           np.string(), log, [&clock] { return clock; }, true);
   PutBe32(base, kNm, 6);
   PutBe32(base, kNm + 64, 9);
   h::OnReseed(kGen, 0xABCD, kSetup, base);
@@ -1266,16 +1311,17 @@ void TestBetweenGameSide() {
   CHECK_EQ_STR(ReadAll(file), kBetweenHeader + seed);
   h::StopForTest();  // the sink's end writes what is pending
   CHECK_EQ_STR(ReadAll(file), kBetweenHeader + seed + fr);
-  CHECK(logs.empty());
+  CHECK(logs == Lines({"[doa4][RP] fight hash: retail on session off"}));
   CHECK(!std::filesystem::exists(np / "rp_fight_hash.txt"));  // no h line: no hash file
-  // no DOA4_NP_DIR: one line in the game's log, then nothing
+  // no DOA4_NP_DIR: one line in the game's log (after Start's own), then nothing
   logs.clear();
   h::Start(Parsed({{"DOA4_RP", "on"}, {"DOA4_RP_INDEX", "1"}, {"DOA4_RP_NAME", "A"}, {"DOA4_RP_DIR", dir},
                    {"DOA4_RP_DIAG", "1"}}),
-           "", log, [&clock] { return clock; });
+           "", log, [&clock] { return clock; }, true);
   h::OnReseed(kGen, 1, kSetup, base);
   h::OnReseed(kGen, 2, kSetup, base);
-  CHECK(logs == Lines({"[doa4][RP] rp_between.txt not opened: DOA4_NP_DIR not set"}));
+  CHECK(logs == Lines({"[doa4][RP] fight hash: retail on session off",
+                       "[doa4][RP] rp_between.txt not opened: DOA4_NP_DIR not set"}));
   h::StopForTest();
 }
 
@@ -1366,15 +1412,16 @@ void TestBetweenQuit() {
   // the record on, nothing written yet: no file
   const std::filesystem::path none = g_tmp / "quit_none";
   std::filesystem::create_directories(none);
-  h::Start(diag, none.string(), log, [] { return 76u; });
+  h::Start(diag, none.string(), log, [] { return 76u; }, true);
   h::FlushBetween();
   CHECK(std::filesystem::is_empty(none));
   h::StopForTest();
+  logs.clear();  // Start's own line (the look-around fix round, A1)
   // the record on: a frame step's line is held until the quit's flush, which writes it; a second call adds nothing
   const std::filesystem::path np = g_tmp / "quit_out";
   std::filesystem::create_directories(np);
   const std::filesystem::path file = np / "rp_between.txt";
-  h::Start(diag, np.string(), log, [] { return 77u; });
+  h::Start(diag, np.string(), log, [] { return 77u; }, true);
   h::OnFrame(base);
   CHECK(ReadAll(file).empty());  // held (the precondition of the next check)
   h::FlushBetween();
@@ -1384,12 +1431,12 @@ void TestBetweenQuit() {
   h::FlushBetween();
   CHECK(ReadAll(file) == after);
   h::StopForTest();
-  CHECK(ReadAll(file) == after && logs.empty());
+  CHECK(ReadAll(file) == after && logs == Lines({"[doa4][RP] fight hash: retail on session off"}));
   // the record off (retail, no diag): no file
   const std::filesystem::path off = g_tmp / "quit_off";
   std::filesystem::create_directories(off);
   h::Start(Parsed({{"DOA4_RP", "on"}, {"DOA4_RP_INDEX", "1"}, {"DOA4_RP_NAME", "A"}, {"DOA4_RP_DIR", dir}}), off.string(),
-           log, [] { return 78u; });
+           log, [] { return 78u; }, true);
   h::OnFrame(base);
   h::FlushBetween();
   CHECK(std::filesystem::is_empty(off));
@@ -1412,7 +1459,7 @@ void TestBetweenClock() {
   const std::filesystem::path off = g_tmp / "clock_off";
   std::filesystem::create_directories(off);
   h::Start(Parsed({{"DOA4_RP", "on"}, {"DOA4_RP_INDEX", "1"}, {"DOA4_RP_NAME", "A"}, {"DOA4_RP_DIR", dir}}), off.string(),
-           log, [&calls] { return ++calls, 5u; });
+           log, [&calls] { return ++calls, 5u; }, true);
   h::OnFrame(base);
   h::OnFrame(base);
   h::OnReseed(kGen, 1, kFight, base);  // armed: an h line in the hash file
@@ -1426,7 +1473,7 @@ void TestBetweenClock() {
   std::filesystem::create_directories(on);
   h::Start(Parsed({{"DOA4_RP", "on"}, {"DOA4_RP_INDEX", "1"}, {"DOA4_RP_NAME", "A"}, {"DOA4_RP_DIR", dir},
                    {"DOA4_RP_DIAG", "1"}}),
-           on.string(), log, [&calls] { return ++calls, 5u; });
+           on.string(), log, [&calls] { return ++calls, 5u; }, true);
   h::OnFrame(base);
   h::OnFrame(base);
   h::OnReseed(kGen, 1, kFight, base);  // the fight site prints no session frame: no call

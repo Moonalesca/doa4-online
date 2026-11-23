@@ -70,9 +70,10 @@ uint64_t TotalHash(const uint64_t hashes[3]) {
   return RegionHash(be, sizeof be);
 }
 
-Config ConfigFrom(const Switch& s) {
+Config ConfigFrom(const Switch& s, bool retail_allowed) {
   Config c;
-  c.retail = s.mode == Mode::kOn;  // a refused switch is kOff
+  // a refused switch is kOff; the look-around fix round (A1): and only with the call log opened (rp_log.cpp AtStart)
+  c.retail = s.mode == Mode::kOn && retail_allowed;
   c.session = s.hash_session;
   c.diag = s.diag;
   if (!c.session) c.poke_frame = s.poke_frame;  // the equality control never pokes
@@ -396,9 +397,14 @@ uint32_t ThreadNumber() {
 }  // namespace
 
 void Start(const Switch& s, std::string np_dir, std::function<void(std::string_view)> log,
-           std::function<uint32_t()> frames) {
-  const Config c = ConfigFrom(s);
-  if (!c.retail && !c.session) return;  // both switches unset: nothing is made, nothing is armed
+           std::function<uint32_t()> frames, bool retail_allowed) {
+  const Config c = ConfigFrom(s, retail_allowed);
+  // the look-around fix round (A1): one game-log line in every mode, so a copy whose call log was refused says so
+  if (log) {
+    log(std::string("[doa4][RP] fight hash: retail ") + (c.retail ? "on" : "off") + " session " +
+        (c.session ? "on" : "off"));
+  }
+  if (!c.retail && !c.session) return;  // both off: nothing is made, nothing is armed
   g_frames = std::move(frames);
   g_sink = std::make_unique<FileSink>(std::move(np_dir), std::move(log));
   g_owned = std::make_unique<Writer>(c, g_sink.get());

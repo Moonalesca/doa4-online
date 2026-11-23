@@ -84,6 +84,37 @@ void Refuse(const std::string& why) {
   REXLOG_INFO("[doa4][RP] live_calls.log not opened: {}; running as the base build", why);
 }
 
+// The call log's open for `log` and `on` (AtStart): the file, or nullptr after its one refusal line. `shown` gets the
+// path as the mode line prints it. No value may end the game here: a value that cannot be turned into a path is a
+// refusal (M1).
+FILE* OpenCallLog(const Switch& s, const std::string& np_dir, std::string& shown) {
+  std::filesystem::path path;
+  try {
+    if (!np_dir.empty()) {
+      // As np_session.cpp Start builds s.dir: the variable's bytes in the process code page.
+      path = std::filesystem::path(np_dir) / "live_calls.log";
+    } else if (s.mode == Mode::kOn) {
+      path = std::filesystem::path(std::u8string(s.dir.begin(), s.dir.end())) /
+             ("live_calls_" + std::to_string(s.index) + ".log");
+    } else {
+      Refuse("DOA4_NP_DIR not set");
+      return nullptr;
+    }
+    const std::u8string u8 = path.u8string();
+    shown = Printable(std::string(u8.begin(), u8.end()));
+  } catch (const std::exception&) {
+    Refuse((np_dir.empty() ? "DOA4_RP_DIR=" + Printable(s.dir) : "DOA4_NP_DIR=" + Printable(np_dir)) +
+           " is not a path");
+    return nullptr;
+  }
+  FILE* f = nullptr;
+  if (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f) {
+    Refuse(shown);
+    return nullptr;
+  }
+  return f;
+}
+
 }  // namespace
 
 bool Lifted() { return g_lifted.load(std::memory_order_acquire); }
@@ -117,38 +148,24 @@ void AtStart() {
   if (!s.problem.empty()) REXLOG_INFO("[doa4][RP] switch refused: {}; running as the base build", s.problem);
   if (s.hash_session) REXLOG_INFO("[doa4][RP] hash-session control on (DOA4_RP_HASH_SESSION=1)");
   // The fight hash (rp_hash.h): a writer only with DOA4_RP=on or DOA4_RP_HASH_SESSION=1; its file goes beside
-  // live_calls.log (DOA4_NP_DIR) and is created at its first line.
-  hash::Start(s, EnvValue("DOA4_NP_DIR"), [](std::string_view text) { REXLOG_INFO("{}", text); },
-              [] { return doa4::intro_skip::Frames(); });  // the between record's f=, the count live_calls.log prints
-  if (s.mode == Mode::kOff) return;
-
-  // No value may end the game here: a value that cannot be turned into a path is a refusal (M1).
-  std::filesystem::path path;
-  std::string shown;
+  // live_calls.log (DOA4_NP_DIR) and is created at its first line. The look-around fix round (A1): under `log` and `on`
+  // it starts after the call log's open attempt (still before guest code), and the retail mode is armed only when the
+  // log opened, so a refused copy runs as the base build (no reseed site, no poke); DOA4_RP_HASH_SESSION is unchanged.
   const std::string np_dir = EnvValue("DOA4_NP_DIR");
-  try {
-    if (!np_dir.empty()) {
-      // As np_session.cpp Start builds s.dir: the variable's bytes in the process code page.
-      path = std::filesystem::path(np_dir) / "live_calls.log";
-    } else if (s.mode == Mode::kOn) {
-      path = std::filesystem::path(std::u8string(s.dir.begin(), s.dir.end())) /
-             ("live_calls_" + std::to_string(s.index) + ".log");
-    } else {
-      Refuse("DOA4_NP_DIR not set");
-      return;
-    }
-    const std::u8string u8 = path.u8string();
-    shown = Printable(std::string(u8.begin(), u8.end()));
-  } catch (const std::exception&) {
-    Refuse((np_dir.empty() ? "DOA4_RP_DIR=" + Printable(s.dir) : "DOA4_NP_DIR=" + Printable(np_dir)) +
-           " is not a path");
+  const auto start_hash = [&s, &np_dir](bool retail_allowed) {
+    hash::Start(s, np_dir, [](std::string_view text) { REXLOG_INFO("{}", text); },
+                [] { return doa4::intro_skip::Frames(); },  // the between record's f=, the count live_calls.log prints
+                retail_allowed);
+  };
+  if (s.mode == Mode::kOff) {
+    start_hash(false);  // where it always was (no retail mode without `on`)
     return;
   }
-  FILE* f = nullptr;
-  if (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f) {
-    Refuse(shown);
-    return;
-  }
+
+  std::string shown;
+  FILE* f = OpenCallLog(s, np_dir, shown);
+  start_hash(f != nullptr);
+  if (!f) return;
   {
     CallLog& log = Calls();
     std::lock_guard<std::mutex> lock(log.mutex);

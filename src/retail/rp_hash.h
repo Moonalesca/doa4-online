@@ -7,7 +7,8 @@
 //   end <match> <round> winner=<n> life=<a>,<b> timer=<n> rounds=<n>
 //   match-end <match> winner=<0|1|2> frames=<n> won=<a>,<b> towin=<n> cand=<n> dropped=<n>
 // (dropped: re-seeds not written by the ascending guard since the last match-end line or the file's start)
-// and the game's log gets `[doa4][RP] delay <n>` (a retail match's first h line), the poke's three lines and, at most once,
+// and the game's log gets `[doa4][RP] fight hash: retail on|off session on|off` (Start, once; the look-around fix round,
+// A1), `[doa4][RP] delay <n>` (a retail match's first h line), the poke's three lines and, at most once,
 // `[doa4][RP] rp_fight_hash.txt not opened: <why>`, and at most 20 times `[doa4][RP] hash: match <m> frame <f> not after
 // frame <l>: not written`.
 //
@@ -118,9 +119,11 @@ struct Config {
   std::optional<uint32_t> poke_frame;  // retail only
 };
 
-// From the process's switch: retail = DOA4_RP=on (a refused switch is off), session = DOA4_RP_HASH_SESSION=1. The poke is
+// From the process's switch: retail = DOA4_RP=on (a refused switch is off) and, from the look-around fix round (A1),
+// `retail_allowed` (rp_log.cpp AtStart: the call log opened; a copy whose log is refused runs as the base build, so it
+// arms nothing and pokes nothing), session = DOA4_RP_HASH_SESSION=1 (not changed by retail_allowed). The poke is
 // dropped in the session mode (the equality control never pokes).
-Config ConfigFrom(const Switch& s);
+Config ConfigFrom(const Switch& s, bool retail_allowed);
 
 class Writer {
  public:
@@ -216,10 +219,12 @@ class FileSink final : public Sink {
 };
 
 // ---- The game's side (np_det.cpp, np_session.cpp, rp_log.cpp) ----
-// Start: once, from rp::AtStart, before guest code, in every mode. Makes the process's Writer only when ConfigFrom(s) is
+// Start: once, from rp::AtStart, before guest code, in every mode (for `log` and `on` after the call log's open attempt,
+// with `retail_allowed` = the log opened). Writes one game-log line `[doa4][RP] fight hash: retail on|off session
+// on|off` (ConfigFrom(s, retail_allowed)'s two fields), then makes the process's Writer only when that config is
 // enabled; arms OnReseed only for the retail mode. `np_dir` is DOA4_NP_DIR as given; `log` writes one game-log line.
 void Start(const Switch& s, std::string np_dir, std::function<void(std::string_view)> log,
-           std::function<uint32_t()> frames = {});
+           std::function<uint32_t()> frames, bool retail_allowed);
 // The hook of sub_82334C60 calls this first. Unarmed (every mode but the retail one) or any other return address: one
 // comparison and out, no read; with the between record on (retail and DOA4_RP_DIAG=1) every return address reaches the
 // Writer, and a site other than the fight's also reads the session frame and the calling thread's number.
