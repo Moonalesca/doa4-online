@@ -415,6 +415,11 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
                             Hex8(r->out), net::kWsaEaccess));
     return net::kWsaEaccess;
   }
+  // The look-around fix round (B5): the system heap block not yet handed to the game is freed when anything throws (as
+  // StatsEnum frees a block it did not keep). Once its address is written to *ppxnqos it is the game's (XNetQosRelease
+  // frees it): a throw after that (the event or the line) does not free it, so *ppxnqos never points at a freed block.
+  auto* ks = rex::system::kernel_state();
+  uint32_t block = 0;
   try {
     std::vector<std::optional<std::vector<uint8_t>>> data(r->consoles);
     std::string ids, sizes;
@@ -430,8 +435,7 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
       sizes += (i ? "," : "") + (data[i] ? std::to_string(data[i]->size()) : std::string("none"));
     }
     const uint32_t size = net::QosBlockSize(data);
-    auto* ks = rex::system::kernel_state();
-    const uint32_t block = ks ? ks->memory()->SystemHeapAlloc(size) : 0;
+    block = ks ? ks->memory()->SystemHeapAlloc(size) : 0;
     if (block == 0) {
       rp::LogLine(fmt::format("stand-in qos_lookup: consoles={} ids=[{}] size={:#x} -> {:#x} (no system heap block)",
                               r->consoles, ids, size, session::kFail));
@@ -440,6 +444,8 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
     const std::vector<uint8_t> bytes = net::BuildQos(block, r->probes, s.ping, data);
     std::memcpy(Host(block), bytes.data(), bytes.size());  // == size bytes
     rex::memory::store_and_swap<uint32_t>(Host(r->out), block);
+    const uint32_t handed = block;
+    block = 0;  // B5: the game's from here (XNetQosRelease)
     std::string event = "none";
     if (r->event != 0) {
       auto ev = ks->object_table()->LookupObject<rex::system::XEvent>(r->event);
@@ -448,9 +454,10 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
     }
     rp::LogLine(fmt::format("stand-in qos_lookup: consoles={} ids=[{}] data=[{}] probes={} ping={} event={} block=@{} "
                             "size={:#x} -> 0x0",
-                            r->consoles, ids, sizes, r->probes, s.ping, event, Hex8(block), size));
+                            r->consoles, ids, sizes, r->probes, s.ping, event, Hex8(handed), size));
     return 0u;
   } catch (...) {  // an allocation failure never leaves through the hook (R52 m2)
+    if (block != 0) ks->memory()->SystemHeapFree(block);  // B5: not handed to the game: nothing points into it
     rp::LogLine(fmt::format("stand-in qos_lookup: consoles={} -> {:#x} (internal error)", r->consoles, session::kFail));
     return session::kFail;
   }
