@@ -432,7 +432,11 @@ then "quiet pc: required" (the run was given --quiet-pc) or "quiet pc: not requi
 user's other programs that any of the driver's process listings of this run saw, from the first one (before anything is
 created) to the one after the end, each once, in the order and spelling deadlock.exe, RocketLeague.exe, chrome.exe, joined
 by ", ", or "made beside: none" (no pid, and never dead_or_alive_4.exe; a run made beside one of them is labelled so by
-this line), then per copy: pid, exit code, the game log's files read ("copy N game log: <k> file(s), oldest first:
+this line in a verdict that is ok: a listing that failed adds nothing to the line, and a verdict with a failed listing is
+never ok and names it). What the two lines do not mean (R126): "quiet pc: required" with "made beside: none" is not
+evidence of a quiet PC. --quiet-pc is a refusal on four names, no more: another session's build or suite, a program
+outside the list and anything that starts after the last listing go unseen, so a run that measures timing carries its
+own evidence of the PC's load (the other sessions paused, a process and CPU sample in its folder). Then per copy: pid, exit code, the game log's files read ("copy N game log: <k> file(s), oldest first:
 <names joined by ', '>", e.g. "copy 1 game log: 2 files, oldest first: game.1.log, game.log"; "copy N game log: 0 files"
 when there is none; a copy that was not started, or whose launch was interrupted before its handle was recorded, has
 only its exit line and this game-log line, its log's lines not judged), np_run.judge's result, the fixes= line of
@@ -474,7 +478,10 @@ or, under --quiet-pc only, a running deadlock.exe / RocketLeague.exe / chrome.ex
 prints the verdict line and writes NO NAME_pair.txt, so the same command can run again once the cause is gone: then the exit
 code 2 and the printed "verdict refused: ..." line are the verdict. The processes are listed again before every launch, by
 the same rule; a refusal after copy 1 started ends copy 1 and writes the verdict file (with its "quiet pc:" and "made
-beside:" lines).
+beside:" lines). One refusal leaves files although nothing was started (R126): the listing right before copy 1's own
+launch comes after NAME_1 (NAME_2) and NAME_meet were made, so a refusal there writes the verdict file too and leaves
+those folders. A "verdict refused: ..." WITH a NAME_pair.txt and run folders is that case: run again under a new NAME
+(the old one is refused while its folders are there).
 
 Refuse first, look later: these refusals come in three stages, and a stage that refuses ends the run (exit 2) before the
 next one begins, so a refusal names the problems of one stage only.

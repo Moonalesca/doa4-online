@@ -6745,9 +6745,35 @@ def test_rp_pair_locale_vars(root):
                   f"rp_pair X1 {var} {'(parse error)' if not args else ''}: main ends as before ({needle!r}), no call names the "
                   f"folder of {var} and {var} has its old value afterwards: {code!r} calls there {there(calls)[:3]} {var}="
                   f"{os.environ.get(var)!r}\n{out}")
+            # R126 M1 (a): the restore gives back only what was set: the other three are still absent (a restore that
+            # creates them as empty strings would hand empty locale variables to the copies)
+            made = {k: os.environ[k] for k in names if k != var and k in os.environ}
+            check(made == {}, f"rp_pair X1 {var} {'(parse error)' if not args else ''}: the other three variables are still "
+                  f"absent after main: {made!r}")
             if args:
                 check(calls == [], f"rp_pair X1 {var}: a refusal in stage 1 comes before any exists() or open() of the process "
                       f"(the README's 'no file system call of any kind'): {calls[:6]}")
+        # R126 M1 (b): the real entry, main() with no argument (the command line from sys.argv, as `py rp_pair.py ...` runs
+        # it), is protected too, under the recorder; a guard that protects only a list argument leaves it open
+        set_only("LANGUAGE")
+        old_argv = sys.argv
+        sys.argv = [os.path.join(TOOLS, "rp_pair.py"), "sub/x", "--exe", RP_FAKE, "--runs", os.path.join(root, "x1runs"),
+                    "--scenario", scen]
+        buf, err = io.StringIO(), io.StringIO()
+
+        def call_entry():
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+                return mod.main()
+        try:
+            code, calls = rp_fs_calls(call_entry)
+        finally:
+            sys.argv = old_argv
+        out = buf.getvalue() + err.getvalue() + str(code)
+        made = {k: os.environ[k] for k in names if k != "LANGUAGE" and k in os.environ}
+        check("NAME 'sub/x' is not a plain name" in out and calls == [] and os.environ.get("LANGUAGE") == value and made == {},
+              f"rp_pair X1 main() from sys.argv: the stage 1 refusal, no exists() or open() of the process (none in the folder "
+              f"of LANGUAGE), LANGUAGE back and the other three absent: {code!r} calls {calls[:6]} LANGUAGE="
+              f"{os.environ.get('LANGUAGE')!r} {made!r}\n{out}")
     finally:
         for k, v in saved.items():
             if v is None:
@@ -6785,6 +6811,29 @@ def test_rp_pair_lr2c_ping_poke(root):
               and rep.get("env DOA4_RP_PING") == ping and rep.get("env DOA4_RP_POKE") == poke,
               f"rp_pair R174 --ping {ping} --poke {poke}: accepted, the copy gets both as given and its mode line is ok: exit {code} "
               f"{rp_field(v, 1, 'mode')!r} {rep.get('env DOA4_RP_PING')!r} {rep.get('env DOA4_RP_POKE')!r}\nwanted {want!r}\n{out}")
+
+
+def test_rp_pair_lr2c_help_images(root):
+    # R126 M4: the --quiet-pc help names the user's other programs from the constant OTHER_IMAGES, so the two cannot differ
+    mod = rp_mod()
+    if mod is None:
+        check(False, "rp_pair help: the driver loads")
+        return
+
+    def quiet_help():
+        text = " ".join(mod.build_parser().format_help().split())
+        at = text.find("--quiet-pc ")
+        return text[at:] if at >= 0 else ""
+    real = quiet_help()
+    old = mod.OTHER_IMAGES
+    try:
+        mod.OTHER_IMAGES = ("one.exe", "two.exe", "three.exe")
+        swapped = quiet_help()
+    finally:
+        mod.OTHER_IMAGES = old
+    check("deadlock.exe, RocketLeague.exe or chrome.exe refuses it" in real
+          and "one.exe, two.exe or three.exe refuses it" in swapped and "chrome.exe" not in swapped,
+          f"rp_pair help: --quiet-pc names OTHER_IMAGES: {real!r} / with the constant swapped: {swapped!r}")
 
 
 def test_rp_pair_wait_timeout(root):

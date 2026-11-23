@@ -1974,8 +1974,8 @@ def build_parser():
                     help="DOA4_RP_DIAG=1 for every copy; each must log '[doa4][RP] diagnostics on' (--rp log or on)")
     ap.add_argument("--answers", help="a file copied into each run folder as answers.txt, DOA4_RP_ANSWERS=that copy (--rp on)")
     ap.add_argument("--quiet-pc", action="store_true",
-                    help="the run needs a quiet PC: deadlock.exe, RocketLeague.exe or chrome.exe refuses it before a launch and "
-                         "ends it during the run (without it they are only named in the verdict file)")
+                    help=f"the run needs a quiet PC: {', '.join(OTHER_IMAGES[:-1])} or {OTHER_IMAGES[-1]} refuses it before a "
+                         "launch and ends it during the run (without it they are only named in the verdict file)")
     return ap
 
 
