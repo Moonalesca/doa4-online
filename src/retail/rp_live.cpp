@@ -985,42 +985,53 @@ uint32_t StorageEnum(uint32_t buffer) {
 // task's 0x4C bytes (rp_storage.h DecodeTask), its marshalled request and its results are each checked as guest memory
 // (Mapped) before anything is read or written; the reply (verify::BuildReply: every string accepted) is written over the
 // whole results buffer. Refusals, as stats_read's: an unmapped task, request or results range is X_E_INVALIDARG
-// (0x80070057), a request shorter than its header or results too small for the reply 0x8007007A; nothing is written
-// then. One line:
+// (0x80070057), a request shorter than its header or results too small for the reply 0x8007007A, an exception (an
+// allocation failure: the look-around fix round, M6) X_E_FAIL with the reason "internal error"; nothing is written then.
+// One line:
 //   stand-in string_verify: strings=<n|-> results=@<8 hex> size=<n> -> 0x<code>[ (<why>)]
 uint32_t StringVerify(uint32_t buffer) {
   uint32_t code = verify::kInvalidArg;
   std::string why;
   std::optional<uint16_t> strings;
   storage::Task task;
-  const std::optional<uint32_t> task_ptr = buffer ? Read32(buffer) : std::nullopt;
-  if (!task_ptr) {
-    why = "message @" + Hex8(buffer) + " not readable";
-  } else if (*task_ptr == 0 || !Readable(*task_ptr, storage::kTaskSize)) {
-    why = "task @" + Hex8(*task_ptr) + " not readable";
-  } else {
-    std::array<uint8_t, storage::kTaskSize> raw;
-    std::memcpy(raw.data(), Host(*task_ptr), raw.size());
-    task = storage::DecodeTask(raw);
-    if (task.marshalled_ptr == 0 || (task.marshalled_size != 0 && !Readable(task.marshalled_ptr, task.marshalled_size))) {
-      why = "request @" + Hex8(task.marshalled_ptr) + " not readable";
-    } else if (!Mapped(task.results_ptr, task.results_size, rex::memory::PageAccess::kReadWrite)) {
-      why = "results not writable";  // also a null pointer or a size of 0 (Mapped refuses both)
+  // The look-around fix round (M6 of 2a's review, R-g): verify::BuildReply allocates results_size host bytes, a size the
+  // guest sets, so the whole answer runs under a catch, as StatsEnum's (an allocation failure never leaves through the
+  // hook, R52 m2): X_E_FAIL (session::kFail), the reason "internal error", nothing written (the only guest write is the
+  // last statement of the success branch, after which nothing throws).
+  try {
+    const std::optional<uint32_t> task_ptr = buffer ? Read32(buffer) : std::nullopt;
+    if (!task_ptr) {
+      why = "message @" + Hex8(buffer) + " not readable";
+    } else if (*task_ptr == 0 || !Readable(*task_ptr, storage::kTaskSize)) {
+      why = "task @" + Hex8(*task_ptr) + " not readable";
     } else {
-      // only the request's header is read (NumStrings reads its first 12 bytes)
-      strings = verify::NumStrings(std::span<const uint8_t>(Host(task.marshalled_ptr), task.marshalled_size));
-      if (!strings) {
-        code = verify::kInsufficientBuffer;
-        why = "request shorter than its header";
-      } else if (const std::optional<std::vector<uint8_t>> reply =
-                     verify::BuildReply(*strings, task.results_ptr, task.results_size)) {
-        std::memcpy(Host(task.results_ptr), reply->data(), reply->size());  // == results_size bytes
-        code = verify::kSuccess;
+      std::array<uint8_t, storage::kTaskSize> raw;
+      std::memcpy(raw.data(), Host(*task_ptr), raw.size());
+      task = storage::DecodeTask(raw);
+      if (task.marshalled_ptr == 0 ||
+          (task.marshalled_size != 0 && !Readable(task.marshalled_ptr, task.marshalled_size))) {
+        why = "request @" + Hex8(task.marshalled_ptr) + " not readable";
+      } else if (!Mapped(task.results_ptr, task.results_size, rex::memory::PageAccess::kReadWrite)) {
+        why = "results not writable";  // also a null pointer or a size of 0 (Mapped refuses both)
       } else {
-        code = verify::kInsufficientBuffer;
-        why = "results smaller than the reply";
+        // only the request's header is read (NumStrings reads its first 12 bytes)
+        strings = verify::NumStrings(std::span<const uint8_t>(Host(task.marshalled_ptr), task.marshalled_size));
+        if (!strings) {
+          code = verify::kInsufficientBuffer;
+          why = "request shorter than its header";
+        } else if (const std::optional<std::vector<uint8_t>> reply =
+                       verify::BuildReply(*strings, task.results_ptr, task.results_size)) {
+          std::memcpy(Host(task.results_ptr), reply->data(), reply->size());  // == results_size bytes
+          code = verify::kSuccess;
+        } else {
+          code = verify::kInsufficientBuffer;
+          why = "results smaller than the reply";
+        }
       }
     }
+  } catch (...) {  // an allocation failure never leaves through the hook (R52 m2); nothing was written to the game
+    code = session::kFail;
+    why = "internal error";
   }
   rp::LogLine(fmt::format("stand-in string_verify: strings={} results=@{} size={} -> {:#x}{}",
                           strings ? std::to_string(*strings) : std::string("-"), Hex8(task.results_ptr),
