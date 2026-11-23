@@ -5784,6 +5784,166 @@ def test_rp_pair_derived(root):
           f"{rp_users_files(root, 'users_own.bin')}")
 
 
+def test_rp_pair_play_folders(root):
+    # final review C1 (F1): the user's play folders, every folder directly under a protected root whose name starts with
+    # "DOA4 " (a space after it) in any letter case, are protected like the root's userdata: a save source, --runs,
+    # --cache, --exe and an environment piece that is or lies inside one refuse the run (exit 2, naming the input and the
+    # folder), and so does a save source that contains one; nothing inside such a folder is looked at, nothing is created.
+    # Excluded wrong versions: the userdata-only set (every refusal row runs), a name compared in one letter case (the
+    # lower-case and upper-spelled rows run), a prefix without its space or anywhere in the name (the DOA4x and xDOA4 a
+    # controls are refused), only the spelled form of a root (the junction root row runs), no link step (the jplay row
+    # runs), a refusal that does not name the play folder (every row asserts its text).
+    mod = rp_mod()
+    if mod is None:
+        check(False, "rp_pair play folders: the driver loads")
+        return
+    droot, ud, _ = rp_setup(root)
+    play = os.path.join(droot, "DOA4 retail online proof")
+    lower = os.path.join(droot, "doa4 lower copy")
+    for folder in (play, lower):
+        os.makedirs(os.path.join(folder, "ud", "x"))
+        with open(os.path.join(folder, "ud", "x", "save.bin"), "wb") as f:
+            f.write(b"the user's play save")
+    planted = [os.path.normcase(os.path.join(f, "ud", "x", "save.bin")) for f in (play, lower)]
+    controls = [os.path.join(droot, n) for n in ("DOA4x", "xDOA4 a")]
+    for c in controls:
+        shutil.copytree(ud, os.path.join(c, "ud"))
+    exe_in = os.path.join(play, "bin", "game.cmd")
+    os.makedirs(os.path.dirname(exe_in))
+    shutil.copy(RP_FAKE, exe_in)
+    scen = os.path.join(root, "play_scen.txt")
+    with open(scen, "w") as f:
+        f.write("1 quit\n")
+    gruns = os.path.join(root, "gruns")
+    before_files = rp_users_files(root, "save.bin")
+    before_play = sorted(os.listdir(play))
+    check(all(p in before_files for p in planted), f"rp_pair play folders: the planted saves exist: {before_files}")
+    jplay, jroot = os.path.join(root, "jplay"), os.path.join(root, "jroot")
+    links = [l for t, l in ((play, jplay), (droot, jroot)) if rp_junction(t, l)]
+    spy = RpSpy(mod, [play, lower])
+    shown = "DOA4 retail online proof"
+    rows = [
+        ("--userdata", ["--userdata", os.path.join(play, "ud")], dict(userdata=False), ("--userdata", shown)),
+        ("--runs", [], dict(runs=os.path.join(play, "runs")), ("--runs", shown)),
+        ("--cache", ["--cache", os.path.join(play, "cache")], {}, ("--cache", shown)),
+        ("--exe", [], dict(exe=exe_in), ("--exe", shown)),
+        ("lower case", ["--userdata", os.path.join(lower, "ud")], dict(userdata=False), ("--userdata", "doa4 lower copy")),
+        ("upper spelling", ["--userdata", os.path.join(droot, "DOA4 RETAIL ONLINE PROOF", "ud")], dict(userdata=False),
+         ("--userdata", "DOA4 RETAIL ONLINE PROOF")),
+        ("a link step", ["--userdata", os.path.join(jplay, "ud")], dict(userdata=False), ("--userdata", "through a link", shown)),
+        ("the root's resolved form", ["--userdata", os.path.join(play, "ud")], dict(userdata=False, roots=[jroot]),
+         ("--userdata", shown)),
+        ("a source that contains one", ["--userdata", droot], dict(userdata=False), ("--userdata", "play folders")),
+    ]
+    try:
+        check(len(links) == 2, f"rp_pair play folders: the two junctions were made: {links}")
+        for label, args, kw, needles in rows:
+            kw.setdefault("roots", [droot])
+            code, out = spy.main(root, scen, args, **kw)
+            made = sorted(os.listdir(gruns)) if os.path.isdir(gruns) else []
+            check(code == 2 and spy.started == [] and spy.hits == [] and "verdict refused: " in out and "play folder" in out
+                  and all(n in out for n in needles) and "nothing was created or started" in out and made == []
+                  and sorted(os.listdir(play)) == before_play,
+                  f"rp_pair play folders, {label}: refused (exit 2) naming the input and the play folder, nothing inside it "
+                  f"looked at, nothing created: {code} started {spy.started} inside {spy.hits[:4]} made {made} "
+                  f"play {sorted(os.listdir(play))}\n{out}")
+        # one environment piece (a variable handed on to the copies), end to end through main
+        os.environ["RP_PLAY_PIECE"] = os.pathsep.join(["C:" + os.sep + "Windows", os.path.join(play, "tools")])
+        try:
+            code, out = spy.main(root, scen, [], roots=[droot])
+        finally:
+            del os.environ["RP_PLAY_PIECE"]
+        check(code == 2 and spy.started == [] and spy.hits == [] and "RP_PLAY_PIECE" in out and "play folder" in out
+              and shown in out and "nothing was created or started" in out,
+              f"rp_pair play folders, an environment piece: refused naming the variable and the folder: {code} {spy.started}\n{out}")
+        ep = getattr(mod, "env_problem", None)
+
+        def ep_of(env):
+            try:
+                return ep(env, [droot]) if ep else "missing"
+            except Exception as e:
+                return f"raised {e!r}"
+        bad = [{"P": os.path.join(lower, "x")}, {"P": play.upper()}, {"P": play.replace(os.sep, "/")}, {"P": play}]
+        wrong = [(e, ep_of(e)) for e in bad if not (isinstance(ep_of(e), str) and "play folder" in ep_of(e))]
+        check(wrong == [], f"rp_pair play folders: env_problem refuses a piece in a play folder (lower case, upper case, "
+              f"forward slashes, the folder itself): {wrong}")
+        good = [{"P": c} for c in controls] + [{"P": os.path.join(droot, "DOA4")}, {"P": os.path.join(droot, "np", "DOA4 x")}]
+        wrong = [(e, ep_of(e)) for e in good if ep_of(e) is not None]
+        check(wrong == [], f"rp_pair play folders: env_problem passes DOA4x, xDOA4 a, DOA4 and a DOA4 folder deeper down: {wrong}")
+        # a protected root inside another root's play folder is refused like one inside its userdata (roots_problem, N)
+        rp_of = getattr(mod, "roots_problem", None)
+        got = [rp_of(r) if rp_of else "missing" for r in ([droot, os.path.join(play, "inner")], [droot, controls[0]])]
+        check(isinstance(got[0], str) and "play folder" in got[0] and shown in got[0] and got[1] is None,
+              f"rp_pair play folders: a root inside another root's play folder is refused, one inside DOA4x is not: {got}")
+        # the controls: no space after DOA4, or DOA4 not at the start, or a DOA4 folder below the root's own level: they run
+        deep = os.path.join(droot, "np", "DOA4 deep")
+        shutil.copytree(ud, os.path.join(deep, "ud"))
+        for c in controls + [deep]:
+            code, out = spy.main(root, scen, ["--userdata", os.path.join(c, "ud")], roots=[droot], userdata=False)
+            check(code == 0 and spy.started == ["gr"] and spy.hits == [],
+                  f"rp_pair play folders, control {os.path.basename(c)}: the run starts: {code} {spy.started}\n{out}")
+    finally:
+        rp_drop_junctions(links)
+    # end to end in a process of its own: exit 2, nothing made
+    code, out, made = rp_refused(root, "plr", "both quit\n", "--solo", "--userdata", os.path.join(play, "ud"))
+    check(code == 2 and "play folder" in out and shown in out and "nothing was created or started" in out
+          and rp_nothing_made(made, "plr"),
+          f"rp_pair play folders: the driver's own process refuses --userdata in a play folder: exit {code} {made}\n{out}")
+    after_files = [f for f in rp_users_files(root, "save.bin") if "deep" not in f]
+    check(after_files == before_files and sorted(os.listdir(play)) == before_play,
+          f"rp_pair play folders: save.bin only where it was planted, the play folder unchanged: {after_files} {sorted(os.listdir(play))}")
+
+
+def test_rp_pair_timeouts(root):
+    # final review C2 (F2): --timeout, --take-timeout, --quit-grace and --stall-timeout are refused in the text stage unless
+    # finite and above 0 (nan never ends a wait: now > nan is never true). Excluded wrong versions: no check (every row
+    # starts the run), "v > 0" alone (inf passes it: the inf rows), a finiteness test alone (the 0 and -5 rows), one option
+    # left out (each option has its rows).
+    mod = rp_mod()
+    if mod is None:
+        check(False, "rp_pair timeouts: the driver loads")
+        return
+    droot, _, _ = rp_setup(root)
+    scen = os.path.join(root, "to_scen.txt")
+    with open(scen, "w") as f:
+        f.write("1 quit\n")
+    gruns = os.path.join(root, "gruns")
+    spy = RpSpy(mod, [os.path.join(droot, "userdata")])
+    for opt in ("--timeout", "--take-timeout", "--quit-grace", "--stall-timeout"):
+        for v in ("nan", "inf", "0", "-5"):
+            code, out = spy.main(root, scen, [opt, v], roots=[droot])
+            made = sorted(os.listdir(gruns)) if os.path.isdir(gruns) else []
+            check(code == 2 and spy.started == [] and f"{opt} {v}" in out and "verdict refused: " in out
+                  and "nothing was created or started" in out and made == [],
+                  f"rp_pair timeouts: {opt} {v} is refused naming the option, nothing created: {code} {spy.started} {made}\n{out}")
+        code, out = spy.main(root, scen, [opt, "30"], roots=[droot])
+        check(code == 0 and spy.started == ["gr"], f"rp_pair timeouts: {opt} 30 runs: {code} {spy.started}\n{out}")
+    code, out, made = rp_refused(root, "tonan", "both quit\n", "--solo", "--timeout", "nan")
+    check(code == 2 and "--timeout nan" in out and "nothing was created or started" in out and rp_nothing_made(made, "tonan"),
+          f"rp_pair timeouts: the driver's own process refuses --timeout nan: exit {code} {made}\n{out}")
+
+
+def test_rp_pair_mode_whole(root):
+    # final review C3 (F3): under --rp on the copy's mode line is compared whole with the line built from what the driver set
+    # for that copy (rp_log.cpp AtStart's format: ping and poke as numbers, stats empty or keep, dir and answers printable).
+    # Excluded wrong version: the prefix compare (the stats-keep row reads ok under it).
+    code, out, runs = rp_run(root, "mwok", "1 quit\n", "--solo", "--rp", "on", "--stats-copy", "1=empty", "--ping", "040")
+    v = rp_verdict(runs, "mwok")
+    want = (f"[doa4][RP] DOA4_RP=on: copy 1 name PLAYER1 dir {os.path.join(runs, 'mwok_meet')} ping 40 poke none stats empty "
+            "answers none")
+    check(code == 0 and rp_first(v) == "verdict ok" and rp_field(v, 1, "mode") == want,
+          f"rp_pair mode whole: the matching line (ping given as 040, written 40; stats empty) is ok: exit {code} "
+          f"{rp_field(v, 1, 'mode')!r}\nwanted {want!r}\n{out}")
+    code, out, runs = rp_run(root, "mwkeep", "1 quit\n", "--solo", "--rp", "on", "--stats-copy", "1=empty",
+                             FAKE_RP_STATS_KEEP="_1")
+    v = rp_verdict(runs, "mwkeep")
+    got = rp_field(v, 1, "mode") or ""
+    check(code == 1 and rp_first(v) == "verdict not judged: mode not shown for copy 1" and "stats empty" in got
+          and "found '[doa4][RP] DOA4_RP=on: " in got and "stats keep answers none')" in got,
+          f"rp_pair mode whole: a copy whose line says stats keep where the driver set empty is not judged, naming both lines: "
+          f"exit {code} {got!r}\n{v}\n{out}")
+
+
 def test_rp_pair_own_runs(root):
     # P (fix round 4, M-a): a save source that is the runs folder or contains it (the copy would be made inside its own
     # source and never end), or that is at or inside one of this run's own folders NAME_1, NAME_2, NAME_meet, is refused by
@@ -5926,7 +6086,10 @@ def test_rp_pair_verdict_file(root):
         check(code == 1 and rp_first(v) == f"verdict not judged: mode not shown for copy {copy}",
               f"rp_pair mode {name}: a copy with no mode line, or the line of another mode than --rp {rp}, is not judged: exit {code}\n{v}\n{out}")
         got = rp_field(v, copy, "mode") or ""
-        check(got.startswith(f"not shown (wanted '[doa4][RP] DOA4_RP={rp}: ...'{found}") and (rp_field(v, 3 - copy, "mode") or "").startswith(f"[doa4][RP] DOA4_RP={rp}: "),
+        # (final review C3: under on the wanted text is the copy's whole line, built from what the driver set for it)
+        wanted = (f"[doa4][RP] DOA4_RP=on: copy {copy} name PLAYER{copy} dir {os.path.join(runs, name + '_meet')} ping 10 poke none "
+                  "stats keep answers none'" if rp == "on" else f"[doa4][RP] DOA4_RP={rp}: ...'")
+        check(got.startswith(f"not shown (wanted '{wanted}{found}") and (rp_field(v, 3 - copy, "mode") or "").startswith(f"[doa4][RP] DOA4_RP={rp}: "),
               f"rp_pair mode {name}: copy {copy}'s line says what was wanted and what was found, the other copy's is quoted: "
               f"{got!r} / {rp_field(v, 3 - copy, 'mode')!r}")
     # the build line: the first line of snapshot.txt beside the exe (a copy of the stand-in with a snapshot.txt of its own)

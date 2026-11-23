@@ -80,7 +80,7 @@ inline constexpr uint32_t kGate1Word = 0x830C1B70;  // u32; the fight handler te
 inline constexpr uint32_t kGate2Word = 0x831A5F9C;  // u32 (sub_823E8378)
 inline constexpr uint32_t kModeByte = 0x83035CC0;   // u8
 inline constexpr uint32_t kFightStateByte = 0x830ACF85;  // u8: 2 a round being fought, 3 the round is over
-inline constexpr uint32_t kRoundWinnerByte = 0x830ACFB9;  // u8: 0, 1, 2 for a draw (sub_823E3460)
+inline constexpr uint32_t kRoundWinnerByte = 0x830ACFB9;  // u8: the round's winning side; stays 0 on a drawn round (R128 (3)), so read the rounds from the marks (sub_823E3460)
 inline constexpr uint32_t kRoundCountByte = 0x830ACFBA;   // u8
 inline constexpr uint32_t kMatchWinnerCandidate = 0x830ACF84 + 52;  // u8, a candidate only (R113)
 // u16: the round's frame counter (lis r10,-31989; lhz r11,-12252(r10), recomp.8.cpp:56824-56826: 0x830B0000 - 0x2FDC)

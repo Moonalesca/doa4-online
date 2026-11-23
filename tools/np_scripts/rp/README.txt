@@ -8,7 +8,8 @@ Scenarios for tools/rp_pair.py, the pair driver of the retail DOA ONLINE proof
 
 Real runs use --exe C:/Users/fsop1/doa4/np_runs/rp/bin/dead_or_alive_4.exe (bin/snapshot.txt names the build).
 Defaults: --userdata <DOA4_ROOT>/np_phase0/ud_pristine, --cache <DOA4_ROOT>/np_runs/rp/cache, --index-1 1, --index-2 2,
---name-1 PLAYER1, --name-2 PLAYER2, --fix none, --timeout 1800, --take-timeout 30, --quit-grace 60, --stall-timeout 60.
+--name-1 PLAYER1, --name-2 PLAYER2, --fix none, --timeout 1800, --take-timeout 30, --quit-grace 60, --stall-timeout 60
+(each of the four a finite number of seconds above 0, else the run is refused before anything: final review C2).
 
 Other programs (the user's rule of 2026-11-16: "letting me play the games when possible"): a dead_or_alive_4.exe the driver
 did not start (the user's own game, another session's test game) refuses or ends every run. The user's other programs,
@@ -27,8 +28,10 @@ The caller's environment with every DOA4_, REX_ and SPDLOG_ variable removed (RE
 game's info lines the verdict reads; and a variable REX_<NAME> is how the SDK takes a setting from the environment, the
 path settings user_data_root, cache_path and log_file among them, so no variable of the caller's can redirect a copy.
 Variables are not the SDK's only source of settings: the game also reads the file dead_or_alive_4.toml in the exe's folder
-when there is one, after its path roots are fixed, so that file cannot move them; np_runs/rp/bin holds none. See "Not
-detected" below), then DOA4_NP=record,
+when there is one, after its path roots are fixed (so that file cannot move those) but before it reads log_file,
+audio_mute and log_max_file_size_mb (sdk-rp src/ui/rex_app.cpp:121-128), so a value there can move game.log or change those
+two settings, and the verdict then reads not judged; np_runs/rp/bin holds none. See "Not detected" below), then
+DOA4_NP=record,
 DOA4_NP_DIR=<run>/out,
 DOA4_NP_FIX=<--fix or none>, DOA4_NP_SEED=7, DOA4_NP_SCRIPT=<run>/start.txt ("connect 0 1", and no input),
 SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT=0x0000/0x0000 (no real controller is opened, whatever the caller set) and,
@@ -342,7 +345,8 @@ frame 10 on, on frames that advance), <frame> = netmatch +64 (netmatch = 0x830C1
 of the word at 0x830C1B70, g2 = the word at 0x831A5F9C, mode = the byte at 0x83035CC0, seed = the seed the game passes
 (r4). A frame not after the match's last hashed frame is not written (see the log line below).
 end: on the first frame hook that sees the fight state byte 0x830ACF85 at 3 after 2, and only if an h line was written
-since the last end or match-end line; <round> counts the match's end lines from 1; winner = byte 0x830ACFB9, life = the
+since the last end or match-end line; <round> counts the match's end lines from 1; winner = byte 0x830ACFB9 (it stays 0 on
+a drawn round, R128 (3): read the rounds from the marks, not from this byte), life = the
 u16 at each record's +0x24, timer = u16 0x830AD024 (the round's frame counter), rounds = byte 0x830ACFBA.
 match-end: on the first frame hook that sees netmatch +0 at 0 after non-zero, and only if an h line was written since the
 last match-end line (the select screens run the netmatch too); then <match> goes up by one. winner = 0 when side0 alone has
@@ -434,7 +438,10 @@ out/rec.d4r's meta text, the CPU mask read back from the process, the [doa4][RP]
 (the DOA ONLINE block is lifted, or the copy's refusal line) and the mode line ("copy N mode: " and the game's own line,
 "[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered" or "[doa4][RP] DOA4_RP=on: copy <i> name <NAME> dir <dir>
 ping <ms> poke <frame|none> stats <keep|empty> answers <file|none>"; a copy whose game.log has no such line, or the line
-of another mode than --rp asked for, reads "not shown (wanted '...', found '...')" and the run is not judged), under --rp on
+of another mode than --rp asked for, or under --rp on a line that differs anywhere from the whole line built from what the
+driver set for that copy (its index and name, NAME_meet, --ping or 10, --poke or none, stats empty under --stats-copy for
+that copy else keep, its answers.txt or none; dir and answers as the game prints them, a byte outside 32-126 as \xHH),
+reads "not shown (wanted '...', found '...')" and the run is not judged), under --rp on
 the socket line
 "[doa4][RP] socket: copy <index> guest 10.99.0.<index>:1000 host 127.0.0.1:<7300 + index>", with --diag the line
 "[doa4][RP] diagnostics on", with --answers the line "[doa4][RP] answers: <s> skip, <r> result" (or "not shown (wanted
@@ -485,7 +492,13 @@ next one begins, so a refusal names the problems of one stage only.
 The user's save (R12, rule E) is refused the same way. The property: no path the driver is given may name the user's save
 folder or anything inside it, under any spelling, and the driver finds that out without opening, listing or stat-ing
 anything in that folder. The save folder is userdata under DOA4_ROOT and userdata under the folder that holds this
-repository's worktree (whatever DOA4_ROOT says). Every path option is checked (--exe, --scenario, --answers, --userdata,
+repository's worktree (whatever DOA4_ROOT says). The user's play folders are protected the same way (final review C1):
+every folder directly under either root whose name starts with "DOA4 " (a space after it) in any letter case, such as
+<DOA4_ROOT>/DOA4 retail online proof. Wherever the rules below compare a path with a root's userdata, by text, in both forms
+of the root and at every link step, they also compare it with these folders (no folder is listed to find them: the rule is
+on the name), so a save source, --runs, --cache, --exe, an environment piece or a root that is or lies inside one refuses
+the run naming the input and the folder, and a save source that holds one (it then holds the root and its userdata) is
+refused naming both. Every path option is checked (--exe, --scenario, --answers, --userdata,
 --userdata-1, --userdata-2, --runs, --cache) before anything is read, created or started: the scenario and the answers file
 are opened only after every check passed.
 The two roots are inputs too (DOA4_ROOT comes from the environment, the other from where the driver's file sits), so they
@@ -557,7 +570,9 @@ Two things read files before, or apart from, every check of the driver's:
     variables) and the driver's own file before any check runs. -I keeps the PYTHON* variables and the user's site
     folder out of the interpreter; it does not reach the launcher.
   - The game reads <exe folder>/dead_or_alive_4.toml when that file exists (none does in np_runs/rp/bin). The driver
-    neither looks for it nor checks it; the game applies it after its path roots are fixed, so it cannot move them.
+    neither looks for it nor checks it; the game applies it after its path roots are fixed, so it cannot move those, but
+    before it reads log_file, audio_mute and log_max_file_size_mb (sdk-rp src/ui/rex_app.cpp:121-128), so it can move
+    game.log or change the other two (the verdict then reads not judged: no game log, or no audio_mute=true line).
 
 Process safety: the driver joins a job object of its own (kill on close) before it starts anything, so every process it
 creates is a member from its creation and a driver that is killed takes its copies with it. At the end it first ends every

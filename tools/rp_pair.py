@@ -40,6 +40,7 @@ the exe with an argument list, minimized without activation (np_run.hidden_start
 """
 import argparse
 import ctypes
+import math
 import os
 import re
 import shutil
@@ -304,6 +305,28 @@ def _inside(key, folder):
     return key == folder or key.startswith(folder.rstrip(os.sep) + os.sep)
 
 
+# Final review C1 (F1): the user's play folders. Every folder directly under a protected root whose name starts with "DOA4 "
+# (a space after it), in any letter case, is one of the user's play copies of the game with their own save in it (such as
+# <DOA4_ROOT>/DOA4 retail online proof). It is protected like the root's userdata: by text, in both forms of the root and at
+# every link step, wherever userdata is compared. No folder is listed to find one: the rule is on the name alone.
+PLAY_PREFIX = "doa4 "
+
+
+def play_folder(path, root):
+    """The play folder <root>/<name> that `path` is or lies inside, else None (F1). Text only: both made absolute and compared
+    case-insensitively (_key); <name> is the first component of `path` below `root`, a play folder when it starts with
+    PLAY_PREFIX in any letter case. The folder is returned as `path` spells it."""
+    k, r = _key(path), _key(root)
+    if k == r or not _inside(k, r):
+        return None
+    depth = len([x for x in re.split(r"[\\/]+", r) if x])
+    keyed = [x for x in re.split(r"[\\/]+", k) if x]
+    if not keyed[depth].lower().startswith(PLAY_PREFIX):
+        return None
+    spelled = [x for x in re.split(r"[\\/]+", os.path.abspath(path)) if x]
+    return os.path.join(root, spelled[depth] if len(spelled) == len(keyed) else keyed[depth])
+
+
 # The key of a refused protected root in path_refusals, and what each root of save_roots() is called in a refusal (N).
 ROOTS = "roots"
 ROOT_LABELS = ("DOA4_ROOT", "the folder that holds the driver's worktree")
@@ -328,8 +351,9 @@ def roots_problem(roots):
             labels.append(ROOT_LABELS[i] if i < len(ROOT_LABELS) else f"protected root {i + 1}")
     done = [False] * len(forms)
 
-    def named_userdata(p):
-        return "userdata" in [os.path.normcase(part) for part in re.split(r"[\\/]+", p)]
+    def named_userdata(p):  # (F1: a play folder's name is such a component too)
+        parts = [os.path.normcase(part) for part in re.split(r"[\\/]+", p)]
+        return "userdata" in parts or any(part.lower().startswith(PLAY_PREFIX) for part in parts)
     for _ in range(41 * len(forms)):
         for i, mine in enumerate(forms):
             for step, p in enumerate(mine):
@@ -344,6 +368,11 @@ def roots_problem(roots):
                             return (f"{shown} is the user's save folder {user} of {labels[j]} {theirs[0]}, or a folder inside it "
                                     "(a protected root is never inside another root's save; refused before any root is resolved "
                                     "or opened, so nothing in that folder was looked at)")
+                        play = play_folder(p, q)
+                        if play:  # (F1)
+                            return (f"{shown} is the user's play folder {play} of {labels[j]} {theirs[0]}, or a folder inside "
+                                    "it (a protected root is never inside another root's play folder; refused before any root "
+                                    "is resolved or opened, so nothing in that folder was looked at)")
         if all(done):
             return None
         waiting = [i for i in range(len(forms)) if not done[i]]
@@ -385,8 +414,12 @@ def user_save_problem(path, roots, source=False):
     is compared by text before any of its components is looked at.
     source=True, for a save source (--userdata, --userdata-1, --userdata-2 or the default; rule H of fix round 3): each step
     is also refused when either form of either root's userdata lies inside it (the step holds the save: the root, any of its
-    ancestors, the drive root), by the same text comparison, so nothing under the save is opened for this either."""
-    users = [(_key(os.path.join(r, "userdata")), os.path.join(r, "userdata")) for r in root_forms(roots)]
+    ancestors, the drive root), by the same text comparison, so nothing under the save is opened for this either.
+    F1 (final review C1): each step is also refused when it is, or lies inside, a play folder of a root (play_folder: a
+    folder directly under either form of a root whose name starts with 'DOA4 ' in any case), by text at the same step; a
+    source that holds one holds the root and its userdata, and that refusal names both."""
+    forms = root_forms(roots)
+    users = [(_key(os.path.join(r, "userdata")), os.path.join(r, "userdata"), r) for r in forms]
     why = spelling_problem(path)
     if why:
         return why
@@ -396,12 +429,21 @@ def user_save_problem(path, roots, source=False):
         if why:
             return f"{'made absolute' if step == 0 else 'through a link'} it is {p}, which {why}"
         k = _key(p)
-        for user, shown in users:
+        for user, shown, r in users:
             if k == user or k.startswith(user.rstrip(os.sep) + os.sep):
                 return f"the user's save folder {shown} or a folder inside it (refused before anything is copied, listed or created)"
+            # (F1: a folder that holds the root's userdata holds the root, so every play folder beside it too; this one
+            # comparison refuses both, and names both)
             if source and user.startswith(k.rstrip(os.sep) + os.sep):
-                return (f"{'it' if step == 0 else f'through a link it is {p}, which'} contains the user's save folder {shown} (a save "
-                        "source must not hold the save; refused before anything is copied, listed or created)")
+                return (f"{'it' if step == 0 else f'through a link it is {p}, which'} contains the user's save folder {shown} and "
+                        f"the user's play folders {os.path.join(r, 'DOA4 *')} (a save source must not hold the save; refused "
+                        "before anything is copied, listed or created)")
+        for r in forms:  # (F1) the play folders, by text like userdata above
+            play = play_folder(p, r)
+            if play:
+                return (f"{'' if step == 0 else f'through a link it is {p}, which is '}the user's play folder {play} or a folder "
+                        f"inside it (a folder directly under {r} whose name starts with 'DOA4 '; refused before anything is "
+                        "copied, listed or created)")
         q = _one_link(p)
         if q is None:
             return None
@@ -574,8 +616,10 @@ def env_problem(environ, roots):
     with them may open what they name (PATH, TEMP, a library's own variables). Each such value is read as text only: split
     at ';', outer spaces and quotes dropped, a leading \\\\?\\ dropped; a piece that is an absolute path with a drive letter
     is compared like a path option with both forms of every root's userdata, and refuses the run when it is that folder or
-    lies inside it. Nothing is resolved or opened for this (a relative value, a link and a UNC spelling are not seen)."""
-    users = [(_key(os.path.join(r, "userdata")), os.path.join(r, "userdata")) for r in root_forms(roots)]
+    lies inside it, and likewise when it is or lies inside a root's play folder (play_folder, F1). Nothing is resolved or
+    opened for this (a relative value, a link and a UNC spelling are not seen)."""
+    forms = root_forms(roots)
+    users = [(_key(os.path.join(r, "userdata")), os.path.join(r, "userdata")) for r in forms]
     for name in sorted(environ):
         if name.upper().startswith(REMOVED_ENV):
             continue
@@ -588,6 +632,11 @@ def env_problem(environ, roots):
             for user, shown in users:
                 if _inside(_key(piece), user):
                     return (f"the caller's variable {name} names the user's save folder {shown} or a folder inside it (every "
+                            "variable but the DOA4_, REX_ and SPDLOG_ ones is handed to each copy; unset it for this run)")
+            for r in forms:  # (F1) the play folders, by text like userdata above
+                play = play_folder(piece, r)
+                if play:
+                    return (f"the caller's variable {name} names the user's play folder {play} or a folder inside it (every "
                             "variable but the DOA4_, REX_ and SPDLOG_ ones is handed to each copy; unset it for this run)")
     return None
 
@@ -709,6 +758,9 @@ def answers_byte_problem(data):
 # So no path is built from a value that failed its own rule, and no call that opens, stats or lists is made on a path the
 # guard has not passed.
 
+TIMEOUT_OPTIONS = ("timeout", "take_timeout", "quit_grace", "stall_timeout")  # the four wait limits, in seconds (F2)
+
+
 def text_problems(a):
     """Stage 1: every reason to refuse the run that is in the text of the options alone; [] when there is none. Reads
     a.given (every path option as the caller gave it) and the other options; makes no file system call, and builds nothing
@@ -749,6 +801,12 @@ def text_problems(a):
                 why = f"made absolute it is {made}, which {why}"
         if why:
             p.append(f"--{opt.replace('_', '-')} {value}: {why}")
+    # final review C2 (F2): a wait's limit that is not a finite number above 0 never ends the wait (nan: now > nan is never
+    # true; inf) or ends it at once
+    for opt in TIMEOUT_OPTIONS:
+        value = getattr(a, opt, None)
+        if value is not None and not (math.isfinite(value) and value > 0):
+            p.append(f"--{opt.replace('_', '-')} {value:g} is not a finite number of seconds above 0")
     if getattr(a, "diag", False) and not a.rp:
         p.append("--diag works only with --rp log or --rp on")
     if a.rp != "on":
@@ -1189,6 +1247,25 @@ def game_log_line(n, names):
     there is none)."""
     return (f"copy {n} game log: {len(names)} file{'' if len(names) == 1 else 's'}"
             + (f", oldest first: {', '.join(names)}" if names else ""))
+
+
+def printable(value):
+    """src/retail/rp_switch.cpp Printable: the value's bytes as the game's getenv gives them (the process code page) with each
+    byte outside 0x20-0x7E written as a backslash, x and two upper-case hex digits."""
+    data = value.encode("mbcs" if os.name == "nt" else "utf-8", "replace")
+    return "".join(chr(b) if 0x20 <= b <= 0x7E else "\\x%02X" % b for b in data)
+
+
+def on_mode_line(env):
+    """The whole mode line a copy started with the variables `env` (env_for) writes under DOA4_RP=on: the format of
+    src/retail/rp_log.cpp AtStart ("[doa4][RP] DOA4_RP=on: copy {} name {} dir {} ping {} poke {} stats {} answers {}"),
+    each value as src/retail/rp_switch.cpp Parse keeps it: the index and name as set; dir and answers through Printable
+    (answers none when unset); ping and poke as numbers (ping 10 when unset, poke none when unset); stats empty when
+    DOA4_RP_STATS=empty, else keep (F3)."""
+    ping, poke, answers = env.get("DOA4_RP_PING"), env.get("DOA4_RP_POKE"), env.get("DOA4_RP_ANSWERS")
+    return (f"{MODE_PREFIX}on: copy {env.get('DOA4_RP_INDEX')} name {env.get('DOA4_RP_NAME')} "
+            f"dir {printable(env.get('DOA4_RP_DIR', ''))} ping {int(ping) if ping else 10} poke {int(poke) if poke else 'none'} "
+            f"stats {'empty' if env.get('DOA4_RP_STATS') == 'empty' else 'keep'} answers {printable(answers) if answers else 'none'}")
 
 
 def rp_lines(game_lines):
@@ -1743,12 +1820,15 @@ class Run:
             lines.append(f"copy {c.n} switch: " + (LIFTED_LINE if lifted else refusal or "not shown (no switch line in the game log)"))
             if not lifted:
                 self.problem("not judged", f"switch not applied for copy {c.n}")
-            # (S) the copy's own mode line: there, and of the mode the driver asked for (no line of another mode beside it)
+            # (S) the copy's own mode line: there, and of the mode the driver asked for (no line of another mode beside it);
+            # under on the whole line, built from what the driver set for this copy (final review C3, F3: on_mode_line)
             modes = [l for l in rp if l.startswith(MODE_PREFIX)]
             want = f"{MODE_PREFIX}{a.rp}: "
-            other = next((l for l in modes if not l.startswith(want)), None)
+            whole = on_mode_line(self.env_for(c)) if a.rp == "on" else None
+            other = next((l for l in modes if not l.startswith(want) or (whole is not None and l != whole)), None)
             shown = None if other else next(iter(modes), None)
-            lines.append(f"copy {c.n} mode: " + (shown or f"not shown (wanted '{want}...'" + (f", found '{other}')" if other else ")")))
+            wanted = whole if whole is not None else want + "..."
+            lines.append(f"copy {c.n} mode: " + (shown or f"not shown (wanted '{wanted}'" + (f", found '{other}')" if other else ")")))
             if not shown:
                 self.problem("not judged", f"mode not shown for copy {c.n}")
         if a.rp == "on":

@@ -13,7 +13,10 @@
 // an overlapped at +4, 997 expected; when the overlapped completes with 0 the handle is closed (sub_82308F18, NtClose)
 // and sub_824BBF60 reads view 0 of the results: its total_view_rows, num_rows and the rank of row 0, at 0x824BBFD4,
 // with no check of num_views or num_rows. A result whose first view has no row (rows_ptr 0) therefore crashes the
-// game, so the answer gives a row (below). A failed create (any result but 0) puts the object in its error state 6.
+// game, so the answer gives a row (below). A failed create (any result but 0) does NOT leave the object in an error
+// state the game honours (ledger line 753): the poll (sub_8243EFE8) ignores the state and, when the overlapped at +4 is
+// not pending, reads its extended error (overlapped +0x18); so any nonzero first-create result would crash Survival as
+// the stub did.
 //
 // The reference (fork: src/xenia/kernel/xam/xam_user.cc:1633-1775, XamUserCreateStatsEnumerator_entry). Its arguments
 // (8): title id, type, the 64-bit pivot, rows, specs count, specs pointer, size pointer, handle pointer. The SDK's export

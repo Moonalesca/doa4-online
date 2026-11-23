@@ -40,6 +40,7 @@ Bad days (comma-separated suffixes of the run folder's name, e.g. FAKE_RP_NO_MUT
   FAKE_RP_ANSWERS_OFF   the answers line counts one result line too many
   FAKE_RP_NO_MODE       no "[doa4][RP] DOA4_RP=<mode>: ..." line although the log is open
   FAKE_RP_MODE_OTHER    the mode line of the other mode (the `log` line under on, the `on` line under log)
+  FAKE_RP_STATS_KEEP    the `on` mode line says "stats keep" although DOA4_RP_STATS=empty (a build that misread it)
 Task 5's lines (the build that reads these variables is Task 5's; the grammar is the driver's README): with the switch applied,
 DOA4_RP_DIAG=1 prints "[doa4][RP] diagnostics on", and DOA4_RP_ANSWERS=<file> prints "[doa4][RP] answers: <s> skip, <r>
 result" (a line is read without its outer spaces; blank lines and lines starting with # are nothing, a line whose first
@@ -80,6 +81,13 @@ TID = threading.get_ident() % 100000
 
 def listed(var):
     return any(s and NAME.endswith(s) for s in os.environ.get(var, "").split(","))
+
+
+def printable(value):
+    """rp_switch.cpp Printable: the value's bytes (the process code page, as the game's getenv gives them) with each byte
+    outside 0x20-0x7E written as \\xHH."""
+    data = value.encode("mbcs" if os.name == "nt" else "utf-8", "replace")
+    return "".join(chr(b) if 0x20 <= b <= 0x7E else "\\x%02X" % b for b in data)
 
 
 def glog(text, level="info"):
@@ -162,9 +170,12 @@ def switch_lines():
     calls = open(path, "w", encoding="utf-8")
     # the mode line, only once the log is open (rp_log.cpp AtStart, N4), in the real shapes (build rp5b: line 62 of
     # np_runs/rp/t5/runs/rp5_log_1/game.log and of rp5_skipsignin_1/game.log)
-    on_line = (f"[doa4][RP] DOA4_RP=on: copy {index} name {name} dir {folder} ping {os.environ.get('DOA4_RP_PING') or 10} "
-               f"poke {os.environ.get('DOA4_RP_POKE') or 'none'} stats {os.environ.get('DOA4_RP_STATS') or 'keep'} "
-               f"answers {os.environ.get('DOA4_RP_ANSWERS') or 'none'}")
+    # (final review C3: the values as rp_switch.cpp Parse keeps them and rp_log.cpp prints them: ping and poke as numbers,
+    # stats empty or keep, dir and answers through Printable; checked against np_runs/rp/t11/runs/rp13b_sv1_1/game.log line 63)
+    ping, poke, answers = (os.environ.get(k) for k in ("DOA4_RP_PING", "DOA4_RP_POKE", "DOA4_RP_ANSWERS"))
+    stats = "empty" if os.environ.get("DOA4_RP_STATS") == "empty" and not listed("FAKE_RP_STATS_KEEP") else "keep"
+    on_line = (f"[doa4][RP] DOA4_RP=on: copy {index} name {name} dir {printable(folder)} ping {int(ping) if ping else 10} "
+               f"poke {int(poke) if poke else 'none'} stats {stats} answers {printable(answers) if answers else 'none'}")
     log_line = "[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered"
     if listed("FAKE_RP_MODE_OTHER"):
         lines.append(log_line if mode == "on" else on_line)
