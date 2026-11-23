@@ -48,6 +48,12 @@
 // when it has one (StoreRows), else, with stats_rows given (the default), a row with that id, rank 0, rating 0 and no
 // column; with stats_rows skipped, no row (a view with num_rows 0, rows_ptr 0: the game crashes on it, see above). A
 // view's total_view_rows is its num_rows (the stats read writes 0): the board holds the rows given.
+// The look-around fix round (U7, recon-R3 Q2): for a by-rank create (type 1, RANK, or 2, RANK_PER_SPEC) each row's rank
+// is the store row's rank when it is above 0, else 1: the WORLD RANKING boards (kinds 7 and 8, the results handler
+// sub_824A8978) ask for the top page again (type 1, pivot 1) until rows[0].rank is 1, so a rank-0 row made the game ask
+// every 32 frames for ever. Type 0 (by id; Survival's board, view 0x04, works with rank 0) and type 3 (by rating) keep
+// the stats read's rank. total_view_rows stays num_rows (with one player the board's clamp, sub_824BC1C8, keeps every
+// page at pivot 1).
 #pragma once
 
 #include <cstddef>
@@ -69,6 +75,7 @@ inline constexpr size_t kArgs = 9;  // r3..r10 (low halves), then r5's high half
 inline constexpr uint32_t kSuccess = 0x0;            // X_ERROR_SUCCESS
 inline constexpr uint32_t kInvalidParameter = 0x57;  // X_ERROR_INVALID_PARAMETER
 inline constexpr uint32_t kTypeRank = 1;             // X_STATS_ENUMERATOR_TYPE::RANK (xnet.h:365)
+inline constexpr uint32_t kTypeRankPerSpec = 2;      // RANK_PER_SPEC (xnet.h:366)
 inline constexpr uint32_t kMaxType = 3;              // BY_RATING (xnet.h:367)
 inline constexpr uint32_t kMaxRows = 100;            // X_STATS_MAX_ROW_COUNT (xnet.h:153)
 inline constexpr uint32_t kMaxSpecs = 64;            // added (rp_stats.h kMaxSpecs)
@@ -110,7 +117,7 @@ inline bool Takes(std::string_view export_name, const Answers& answers);
 inline stats::Shape ShapeFor(const Answers& answers);
 
 // The results block: `size` bytes for [at, at + size), the stats read's layout for the request's views with the one id
-// `row`, every view's total_view_rows its num_rows. code kSuccess, or kInvalidParameter with no bytes when the views do
+// `row`, every view's total_view_rows its num_rows, and for a by-rank type (1, 2) every row's rank 0 made 1. code kSuccess, or kInvalidParameter with no bytes when the views do
 // not fit or the range wraps (rp_stats BuildReply's refusals).
 inline stats::Reply BuildResults(const Request& r, uint64_t row, const std::vector<stats::View>& views, uint32_t at,
                                  uint32_t size, stats::Shape shape, const stats::RowsSource& rows);
@@ -247,9 +254,19 @@ inline stats::Reply BuildResults(const Request& r, uint64_t row, const std::vect
   if (reply.code != stats::kSuccess) return stats::Reply{kInvalidParameter, {}, 0, 0};
   reply.code = kSuccess;
   // every view's total_view_rows (+4) is its num_rows (+8); the views start at offset 8 when there are any
+  const bool by_rank = r.type == kTypeRank || r.type == kTypeRankPerSpec;
   for (size_t v = 0; v < views.size(); ++v) {
     const size_t view = detail::kResultsSize + detail::kViewSize * v;
-    detail::Put32(reply.bytes, view + 4, detail::Be32(reply.bytes, view + 8));
+    const uint32_t num_rows = detail::Be32(reply.bytes, view + 8);
+    detail::Put32(reply.bytes, view + 4, num_rows);
+    // The look-around fix round (U7): a by-rank row's rank (+8) is the store row's when above 0, else 1. rows_ptr (+12)
+    // is a guest address inside [at, at + size) whenever num_rows is not 0 (BuildReply's layout).
+    if (!by_rank || num_rows == 0) continue;
+    const size_t rows = size_t(detail::Be32(reply.bytes, view + 12) - at);
+    for (uint32_t i = 0; i < num_rows; ++i) {
+      const size_t rank = rows + detail::kRowSize * i + 8;
+      if (detail::Be32(reply.bytes, rank) == 0) detail::Put32(reply.bytes, rank, 1);
+    }
   }
   return reply;
 }

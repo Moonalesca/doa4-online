@@ -307,6 +307,74 @@ int main() {
                                       {0x28, {0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01}},
                                       {0x30, {0x00, 0x00, 0x00, 0x03}}})));
   }
+  {  // the look-around fix round (U7, recon-R3 Q2): a by-rank create (type 1, 2) gives each row the store row's rank
+     // when it is above 0, else 1 (the WORLD RANKING boards ask for the top page again until rows[0].rank is 1,
+     // sub_824A8978); total_view_rows stays num_rows; type 0 (by id; Survival's board) and type 3 (by rating) keep rank 0
+    const auto with_rank = [](uint32_t rank) {
+      return st::RowsSource([rank](uint32_t, uint64_t, const std::vector<uint16_t>&) -> std::optional<st::StoredRow> {
+        st::StoredRow row;
+        row.rank = rank;
+        return row;
+      });
+    };
+    const auto rank_at = [](const st::Reply& b, size_t at) {
+      return b.bytes.size() >= at + 4 ? uint32_t(b.bytes[at]) << 24 | uint32_t(b.bytes[at + 1]) << 16 |
+                                            uint32_t(b.bytes[at + 2]) << 8 | uint32_t(b.bytes[at + 3])
+                                      : 0xFFFFFFFFu;
+    };
+    se::Request by_rank = Logged();
+    by_rank.type = 1;
+    by_rank.pivot = 1;  // the board's top page (sub_824BC228)
+    // type 1, nothing stored (the built-in row, rank 0): rank 1, total 1; every other byte as the type-0 reply's
+    const st::Reply t1 = se::BuildResults(by_rank, kP, {st::View{0x03, {1, 2, 3}}}, 0x40001000, 0x540,
+                                          st::Shape::kRowPerId, st::EmptyRows());
+    CHECK(t1.code == se::kSuccess);
+    CHECK(Same(t1.bytes, Expect(0x540, {{0x00, {0x00, 0x00, 0x00, 0x01}},
+                                        {0x04, {0x40, 0x00, 0x10, 0x08}},
+                                        {0x08, {0x00, 0x00, 0x00, 0x03}},
+                                        {0x0C, {0x00, 0x00, 0x00, 0x01}},     // total_view_rows 1
+                                        {0x10, {0x00, 0x00, 0x00, 0x01}},     // num_rows 1
+                                        {0x14, {0x40, 0x00, 0x10, 0x18}},
+                                        {0x18, {0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01}},
+                                        {0x20, {0x00, 0x00, 0x00, 0x01}}})));  // rank 1 (NOT 0)
+    // type 1, a stored row of rank 0: rank 1; of rank 5: rank 5 (NOT 1)
+    CHECK(rank_at(se::BuildResults(by_rank, kP, {st::View{0x03, {1}}}, 0x40001000, 0x2000, st::Shape::kRowPerId,
+                                   with_rank(0)),
+                  0x20) == 1u);
+    const st::Reply five = se::BuildResults(by_rank, kP, {st::View{0x03, {1}}}, 0x40001000, 0x2000,
+                                            st::Shape::kRowPerId, with_rank(5));
+    CHECK(five.code == se::kSuccess && rank_at(five, 0x20) == 5u && rank_at(five, 0x0C) == 1u);
+    // type 2 (rank per spec), a stored row of rank 0: rank 1
+    se::Request per_spec = by_rank;
+    per_spec.type = 2;
+    CHECK(rank_at(se::BuildResults(per_spec, kP, {st::View{0x03, {1}}}, 0x40001000, 0x2000, st::Shape::kRowPerId,
+                                   with_rank(0)),
+                  0x20) == 1u);
+    // type 0 (by id) and type 3 (by rating): rank unchanged (0), with the built-in row and with a stored rank 0
+    se::Request by_rating = Logged();
+    by_rating.type = 3;
+    for (const se::Request& r : {Logged(), by_rating}) {
+      const st::Reply b = se::BuildResults(r, kP, {st::View{0x03, {1}}}, 0x40001000, 0x2000, st::Shape::kRowPerId,
+                                           st::EmptyRows());
+      CHECK(b.code == se::kSuccess && rank_at(b, 0x10) == 1u && rank_at(b, 0x20) == 0u);
+      CHECK(rank_at(se::BuildResults(r, kP, {st::View{0x03, {1}}}, 0x40001000, 0x2000, st::Shape::kRowPerId,
+                                     with_rank(0)),
+                    0x20) == 0u);
+    }
+    // type 1, no row (stats_rows skipped, nothing stored): nothing is ranked, the bytes are the zero-row reply's
+    CHECK(Same(se::BuildResults(by_rank, kP, {st::View{0x03, {1, 2, 3}}}, 0x40001000, 0x540, st::Shape::kNoRows,
+                                st::EmptyRows())
+                   .bytes,
+               Expect(0x540, {{0x00, {0x00, 0x00, 0x00, 0x01}},
+                              {0x04, {0x40, 0x00, 0x10, 0x08}},
+                              {0x08, {0x00, 0x00, 0x00, 0x03}}})));
+    // type 1, two views (each its built-in row): both rows ranked 1, the second view's included
+    // 2 * (48 + 16) + 8 + 28 * 1 * 1 + 28 * 1 * 1 = 192; view 2's row at 0x58 (after view 1's row at 0x28)
+    const st::Reply two = se::BuildResults(by_rank, kP, {st::View{0x03, {1}}, st::View{0x12, {1}}}, 0x40004000, 0xC0,
+                                           st::Shape::kRowPerId, st::EmptyRows());
+    CHECK(two.code == se::kSuccess && rank_at(two, 0x14) == 0x40004028u && rank_at(two, 0x24) == 0x40004058u);
+    CHECK(rank_at(two, 0x28 + 8) == 1u && rank_at(two, 0x58 + 8) == 1u);
+  }
   {  // refusals of the block: the range wraps, the views do not fit; the code is 0x57, NOT the read's 0x80070057
     const st::Reply wrap = se::BuildResults(Logged(), kP, {st::View{0x03, {1, 2, 3}}}, 0xFFFFFF00, 0x540,
                                             st::Shape::kRowPerId, st::EmptyRows());
