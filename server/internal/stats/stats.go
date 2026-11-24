@@ -24,6 +24,10 @@ const (
 	StatusDone    uint8 = 0
 	StatusAlready uint8 = 1 // a repeated write_id: success for the sender
 	StatusRefused uint8 = 2
+	// StatusNone goes with every non-nil error: not a WIRE.md status, so a
+	// caller that reads the status before the error cannot ACK it (ledger R30;
+	// 2 would make the game drop the write for good).
+	StatusNone uint8 = 255
 )
 
 // PROP op and type values (WIRE.md W1 PROP).
@@ -46,8 +50,11 @@ const (
 // a WELCOME carrying all of them, and a STATS answering any 255 distinct view
 // ids, always fit one frame (wire.MaxFrameBody): a VIEW takes 5 bytes and a
 // PROP 12, and up to 255 views each take their 5. Without it a player could
-// store stats that make every later sign-in fail. It is 5350.
-var MaxPlayerProps = (wire.MaxFrameBody - len(wire.Welcome{}.Marshal()) - 5*MaxViews) / 12
+// store stats that make every later sign-in fail. 5350 = (65514 - 33 -
+// 5*255) / 12, with 65514 the largest frame body and 33 a WELCOME without
+// views; the worst WELCOME is then 65508 bytes and the worst STATS 65480
+// (TestPlayerPropLimitKeepsRepliesInOneFrame derives both from the wire).
+const MaxPlayerProps = 5350
 
 // ErrRefused is the cause of every refused write; the error text says which rule.
 var ErrRefused = errors.New("stats: write refused")
@@ -184,6 +191,10 @@ func sum(cur, add Prop) (Prop, error) {
 // value; a sum on a missing property stores the added value; a sum on type 1
 // or 2 refuses wrap-around; a sum on type 3 adds as a double; a sum whose type
 // differs from the stored one is refused. A view with 0 props changes nothing.
+// A prop named more than once in one VIEW counts once: only its last copy is
+// applied, with that copy's op (ledger R32, as the proof's store and
+// xsession do); every copy must still be valid. Two VIEWs of one view id in
+// one write apply in turn.
 func Apply(cur Views, in []wire.View) (Views, error) {
 	out := Views{}
 	for id, props := range cur {
@@ -194,13 +205,20 @@ func Apply(cur Views, in []wire.View) (Views, error) {
 		if len(v.Props) > MaxProps {
 			return nil, fmt.Errorf("%w: view %d carries %d props", ErrRefused, v.ViewId, len(v.Props))
 		}
-		for _, wp := range v.Props {
+		last := make(map[uint16]int, len(v.Props))
+		for i, wp := range v.Props {
+			last[wp.PropId] = i
+		}
+		for i, wp := range v.Props {
 			p := Prop{Type: wp.Type, Raw: wp.Raw}
 			if wp.Op != OpSet && wp.Op != OpSum {
 				return nil, fmt.Errorf("%w: view %d prop %d: op %d", ErrRefused, v.ViewId, wp.PropId, wp.Op)
 			}
 			if err := CheckProp(p); err != nil {
 				return nil, fmt.Errorf("%w: view %d prop %d: %v", ErrRefused, v.ViewId, wp.PropId, err)
+			}
+			if last[wp.PropId] != i {
+				continue // a later copy in this VIEW replaces this one
 			}
 			if !copied[v.ViewId] {
 				m := make(map[uint16]Prop, len(out[v.ViewId])+len(v.Props))

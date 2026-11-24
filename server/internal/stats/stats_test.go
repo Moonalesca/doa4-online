@@ -97,6 +97,35 @@ func write(s *store.Store, writer uint32, wid int, views ...wire.View) uint8 {
 	return apply(s, writer, wire.StatsWrite{WriteId: id(wid), Xuid: xuidOf(writer), Views: views})
 }
 
+// all, readViews and board call the store's reads on an open store; any
+// error fails the test.
+func all(t *testing.T, s *store.Store, xuid uint64) []wire.View {
+	t.Helper()
+	vs, err := s.AllViews(xuid)
+	if err != nil {
+		t.Fatalf("AllViews: %v", err)
+	}
+	return vs
+}
+
+func readViews(t *testing.T, s *store.Store, xuid uint64, ids []uint32) []wire.View {
+	t.Helper()
+	vs, err := s.ReadViews(xuid, ids)
+	if err != nil {
+		t.Fatalf("ReadViews: %v", err)
+	}
+	return vs
+}
+
+func board(t *testing.T, s *store.Store, view uint32, rating uint16, mode uint8, start uint32, xuid uint64, rows int) wire.BoardPage {
+	t.Helper()
+	p, err := s.Board(view, rating, mode, start, xuid, rows)
+	if err != nil {
+		t.Fatalf("Board: %v", err)
+	}
+	return p
+}
+
 func wantStatus(t *testing.T, what string, got, want uint8) {
 	t.Helper()
 	if got != want {
@@ -107,7 +136,7 @@ func wantStatus(t *testing.T, what string, got, want uint8) {
 // get returns one stored prop as STATS_READ shows it.
 func get(t *testing.T, s *store.Store, xuid uint64, vid uint32, pid uint16) (wire.Prop, bool) {
 	t.Helper()
-	vs := s.ReadViews(xuid, []uint32{vid})
+	vs := readViews(t, s, xuid, []uint32{vid})
 	if len(vs) != 1 || vs[0].ViewId != vid {
 		t.Fatalf("ReadViews(%d) = %+v, want one view %d", vid, vs, vid)
 	}
@@ -216,14 +245,14 @@ func TestOverflowRefusesTheWholeWrite(t *testing.T) {
 				view(vA, pI64(1, 0, 100), pI64(2, 0, math.MaxInt64), pI64(4, 0, math.MinInt64),
 					pI32(5, 0, math.MaxInt32), pI32(6, 0, math.MinInt32)),
 				view(vB, pI64(2, 0, math.MaxInt64))), 0)
-			before := s.AllViews(xuidOf(1))
+			before := all(t, s, xuidOf(1))
 			wantStatus(t, "overflowing write", write(s, 1, 2, c.views...), 2)
-			if after := s.AllViews(xuidOf(1)); !reflect.DeepEqual(before, after) {
+			if after := all(t, s, xuidOf(1)); !reflect.DeepEqual(before, after) {
 				t.Errorf("a refused write changed the stats:\nbefore %+v\nafter  %+v", before, after)
 			}
 			s.Close()
 			s = open(t, dir)
-			if after := s.AllViews(xuidOf(1)); !reflect.DeepEqual(before, after) {
+			if after := all(t, s, xuidOf(1)); !reflect.DeepEqual(before, after) {
 				t.Errorf("after reopen the stats differ:\nbefore %+v\nafter  %+v", before, after)
 			}
 			// The refused id was not remembered: a good write with it applies.
@@ -242,7 +271,7 @@ func TestSumUpToTheLimitIsAccepted(t *testing.T) {
 		pI32(3, 0, math.MaxInt32-1), pI32(4, 0, math.MinInt32+1))), 0)
 	wantStatus(t, "to the limits", write(s, 1, 2, view(vA, pI64(1, 1, 1), pI64(2, 1, -1), pI32(3, 1, 1), pI32(4, 1, -1))), 0)
 	want := []wire.View{view(vA, pI64(1, 0, math.MaxInt64), pI64(2, 0, math.MinInt64), pI32(3, 0, math.MaxInt32), pI32(4, 0, math.MinInt32))}
-	if got := s.AllViews(xuidOf(1)); !reflect.DeepEqual(got, want) {
+	if got := all(t, s, xuidOf(1)); !reflect.DeepEqual(got, want) {
 		t.Errorf("AllViews = %+v, want %+v", got, want)
 	}
 }
@@ -257,23 +286,35 @@ func TestSetReplacesAndDoubleSums(t *testing.T) {
 	wantStatus(t, "sum", write(s, 1, 2, view(vA, pI64(3, 1, 5))), 0)
 	wantStatus(t, "set", write(s, 1, 3, view(vA, pF64(3, 0, 2.5))), 0)
 	want := []wire.View{view(vA, pF64(3, 0, 2.5))}
-	if got := s.AllViews(xuidOf(1)); !reflect.DeepEqual(got, want) {
+	if got := all(t, s, xuidOf(1)); !reflect.DeepEqual(got, want) {
 		t.Errorf("after the set: %+v, want %+v (type 3, 2.5)", got, want)
 	}
 	wantStatus(t, "double sum", write(s, 1, 4, view(vA, pF64(3, 1, 1.25))), 0)
 	want = []wire.View{view(vA, pF64(3, 0, 3.75))}
-	if got := s.AllViews(xuidOf(1)); !reflect.DeepEqual(got, want) {
+	if got := all(t, s, xuidOf(1)); !reflect.DeepEqual(got, want) {
 		t.Errorf("after the double sum: %+v, want %+v (3.75)", got, want)
 	}
 	wantStatus(t, "int sum onto a double", write(s, 1, 5, view(vA, pI64(3, 1, 1))), 2)
-	if got := s.AllViews(xuidOf(1)); !reflect.DeepEqual(got, want) {
+	if got := all(t, s, xuidOf(1)); !reflect.DeepEqual(got, want) {
 		t.Errorf("after the refused sum: %+v, want %+v", got, want)
 	}
-	// Two sums of one prop inside one write both count; a set then a sum too.
-	wantStatus(t, "two sums in one write", write(s, 1, 6, view(vB, pI32(1, 1, 2), pI32(1, 1, 3), pI32(2, 0, 7), pI32(2, 1, 1))), 0)
-	want = []wire.View{view(vA, pF64(3, 0, 3.75)), view(vB, pI32(1, 0, 5), pI32(2, 0, 8))}
-	if got := s.AllViews(xuidOf(1)); !reflect.DeepEqual(got, want) {
-		t.Errorf("after one write's two sums: %+v, want %+v", got, want)
+	// R32: a prop named twice in one VIEW counts once, by its last copy and
+	// that copy's op (the proof's store and xsession). Stored first: 1=10,
+	// 2=20, 3=30. Then sum 2, sum 3 (last copy: 13; both copies would give 15);
+	// set 7, sum 1 (21; in turn 8); sum 5, set 4 (4).
+	wantStatus(t, "store 10, 20, 30", write(s, 1, 6, view(vB, pI32(1, 0, 10), pI32(2, 0, 20), pI32(3, 0, 30))), 0)
+	wantStatus(t, "copies in one view", write(s, 1, 7, view(vB, pI32(1, 1, 2), pI32(1, 1, 3), pI32(2, 0, 7), pI32(2, 1, 1), pI32(3, 1, 5), pI32(3, 0, 4))), 0)
+	want = []wire.View{view(vA, pF64(3, 0, 3.75)), view(vB, pI32(1, 0, 13), pI32(2, 0, 21), pI32(3, 0, 4))}
+	if got := all(t, s, xuidOf(1)); !reflect.DeepEqual(got, want) {
+		t.Errorf("after one view's copies: %+v, want %+v (the last copy of each)", got, want)
+	}
+	// An earlier copy is still checked: a bad one refuses the whole write.
+	wantStatus(t, "a bad earlier copy", write(s, 1, 8, view(vB, wire.Prop{PropId: 1, Op: 2, Type: 1}, pI32(1, 1, 1))), 2)
+	// Two VIEWs of one view id in one write apply in turn.
+	wantStatus(t, "two VIEWs of one id", write(s, 1, 9, view(vB, pI32(1, 1, 1)), view(vB, pI32(1, 1, 1))), 0)
+	want = []wire.View{view(vA, pF64(3, 0, 3.75)), view(vB, pI32(1, 0, 15), pI32(2, 0, 21), pI32(3, 0, 4))}
+	if got := all(t, s, xuidOf(1)); !reflect.DeepEqual(got, want) {
+		t.Errorf("after two VIEWs of one id: %+v, want %+v (prop 1 + 2)", got, want)
 	}
 }
 
@@ -286,7 +327,7 @@ func TestWriteForAnotherPlayerRefused(t *testing.T) {
 	w := wire.StatsWrite{WriteId: id(9), Xuid: xuidOf(2), Views: []wire.View{view(vA, pI64(3, 1, 5))}}
 	wantStatus(t, "1 writes 2's xuid", apply(s, 1, w), 2)
 	for _, n := range []uint32{1, 2} {
-		if vs := s.AllViews(xuidOf(n)); len(vs) != 0 {
+		if vs := all(t, s, xuidOf(n)); len(vs) != 0 {
 			t.Errorf("player %d holds %+v after a refused write", n, vs)
 		}
 	}
@@ -297,7 +338,7 @@ func TestWriteForAnotherPlayerRefused(t *testing.T) {
 	w.Xuid = xuidOf(1)
 	wantStatus(t, "the same id, own xuid", apply(s, 1, w), 0)
 	wantI64(t, s, xuidOf(1), vA, 3, 5)
-	if vs := s.AllViews(xuidOf(2)); len(vs) != 0 {
+	if vs := all(t, s, xuidOf(2)); len(vs) != 0 {
 		t.Errorf("player 2 holds %+v", vs)
 	}
 	// Ids are per player: 2 may use id 9 too.
@@ -326,7 +367,7 @@ func TestBadPropRefused(t *testing.T) {
 			defer s.Close()
 			players(t, s, "KASUMI")
 			wantStatus(t, c.name, write(s, 1, 1, view(vA, pI64(1, 1, 4), c.p)), 2)
-			if vs := s.AllViews(xuidOf(1)); len(vs) != 0 {
+			if vs := all(t, s, xuidOf(1)); len(vs) != 0 {
 				t.Errorf("stats after a refused write: %+v", vs)
 			}
 			// The rule that refused it is the one named.
@@ -351,7 +392,7 @@ func TestViewAndPropLimits(t *testing.T) {
 	wantStatus(t, "63 props", write(s, 1, 1, view(vA, ps...)), 0)
 	wantStatus(t, "the 64th prop", write(s, 1, 2, view(vA, pI32(64, 0, 64))), 0)
 	wantStatus(t, "a 65th prop", write(s, 1, 3, view(vA, pI32(65, 0, 65), pI32(1, 0, -1))), 2)
-	got := s.AllViews(xuidOf(1))
+	got := all(t, s, xuidOf(1))
 	if len(got) != 1 || len(got[0].Props) != 64 {
 		t.Fatalf("after the refused 65th: %d views", len(got))
 	}
@@ -367,7 +408,7 @@ func TestViewAndPropLimits(t *testing.T) {
 	wantStatus(t, "253 more views (254)", write(s, 1, 5, vs...), 0)
 	wantStatus(t, "the 255th view", write(s, 1, 6, view(5000, pI32(1, 0, 1))), 0)
 	wantStatus(t, "a 256th view", write(s, 1, 7, view(5001, pI32(1, 0, 1)), view(vA, pI32(1, 0, -1))), 2)
-	if n := len(s.AllViews(xuidOf(1))); n != 255 {
+	if n := len(all(t, s, xuidOf(1))); n != 255 {
 		t.Errorf("AllViews holds %d views, want 255", n)
 	}
 	if p, _ := get(t, s, xuidOf(1), vA, 1); binary.LittleEndian.Uint32(p.Raw[:4]) != 1 {
@@ -375,11 +416,11 @@ func TestViewAndPropLimits(t *testing.T) {
 	}
 	// A view with 0 props is "no row": it changes nothing and adds no view.
 	wantStatus(t, "an empty view", write(s, 1, 8, view(5002)), 0)
-	if n := len(s.AllViews(xuidOf(1))); n != 255 {
+	if n := len(all(t, s, xuidOf(1))); n != 255 {
 		t.Errorf("an empty view added a view: %d", n)
 	}
 	// Every reply built from these stats marshals (no bound passed).
-	_ = wire.Stats{Req: 1, Views: s.AllViews(xuidOf(1))}.Marshal()
+	_ = wire.Stats{Req: 1, Views: all(t, s, xuidOf(1))}.Marshal()
 }
 
 // A player holds at most 5350 props in all, so WELCOME (all views) and STATS
@@ -390,6 +431,10 @@ func TestViewAndPropLimits(t *testing.T) {
 func TestPlayerPropLimitKeepsRepliesInOneFrame(t *testing.T) {
 	if stats.MaxPlayerProps != 5350 {
 		t.Errorf("MaxPlayerProps = %d, want 5350", stats.MaxPlayerProps)
+	}
+	// The constant still matches the wire: 65514 body, 33-byte empty WELCOME.
+	if wire.MaxFrameBody != 65514 || len(wire.Welcome{}.Marshal()) != 33 {
+		t.Errorf("frame body %d, empty WELCOME %d bytes: MaxPlayerProps must be re-derived", wire.MaxFrameBody, len(wire.Welcome{}.Marshal()))
 	}
 	s := open(t, t.TempDir())
 	defer s.Close()
@@ -417,14 +462,25 @@ func TestPlayerPropLimitKeepsRepliesInOneFrame(t *testing.T) {
 		t.Fatalf("fixture: %d views %d props, want 255 and 5350", len(vs), total)
 	}
 	wantStatus(t, "255 views, 5350 props", write(s, 1, 1, vs...), 0)
-	all := s.AllViews(xuidOf(1))
-	welcome := wire.Welcome{Number: 1, Xuid: xuidOf(1), Views: all}.Marshal()
-	if len(all) != 255 || len(welcome) != 65508 || len(welcome) > wire.MaxFrameBody {
-		t.Errorf("WELCOME: %d views, %d bytes, want 255 and 65508 (at most %d)", len(all), len(welcome), wire.MaxFrameBody)
+	stored := all(t, s, xuidOf(1))
+	// The worst WELCOME (255 views, 5350 props) fits the frame body.
+	welcome := wire.Welcome{Number: 1, Xuid: xuidOf(1), Views: stored}.Marshal()
+	if len(stored) != 255 || len(welcome) != 65508 || len(welcome) > wire.MaxFrameBody {
+		t.Errorf("WELCOME: %d views, %d bytes, want 255 and 65508 (at most %d)", len(stored), len(welcome), wire.MaxFrameBody)
+	}
+	// The worst STATS (255 distinct stored ids, 5350 props) fits too.
+	every := make([]uint32, 255)
+	for i := range every {
+		every[i] = uint32(100 + i)
+	}
+	worst := readViews(t, s, xuidOf(1), every)
+	statsBody := wire.Stats{Req: 1, Views: worst}.Marshal()
+	if len(worst) != 255 || len(statsBody) != 65480 || len(statsBody) > wire.MaxFrameBody {
+		t.Errorf("STATS: %d views, %d bytes, want 255 and 65480 (at most %d)", len(worst), len(statsBody), wire.MaxFrameBody)
 	}
 	wantStatus(t, "a 5351st prop", write(s, 1, 2, view(100+80, pI32(21, 0, 1))), 2)
 	wantStatus(t, "a set of an existing prop at the limit", write(s, 1, 3, view(100+80, pI32(20, 0, -20))), 0)
-	if n := len(s.AllViews(xuidOf(1))); n != 255 {
+	if n := len(all(t, s, xuidOf(1))); n != 255 {
 		t.Errorf("views after the refused 5351st prop: %d", n)
 	}
 	// The same view asked 255 times is cut where STATS stops fitting: a
@@ -433,7 +489,7 @@ func TestPlayerPropLimitKeepsRepliesInOneFrame(t *testing.T) {
 	for i := range ids {
 		ids[i] = 100
 	}
-	got := s.ReadViews(xuidOf(1), ids)
+	got := readViews(t, s, xuidOf(1), ids)
 	if len(got) != 84 {
 		t.Errorf("ReadViews of one 64-prop view 255 times: %d views, want 84", len(got))
 	}
@@ -445,7 +501,7 @@ func TestPlayerPropLimitKeepsRepliesInOneFrame(t *testing.T) {
 		ids[i] = uint32(100 + i)
 	}
 	ids[0], ids[1] = 9000, 9001
-	if got := s.ReadViews(xuidOf(1), ids); len(got) != 255 {
+	if got := readViews(t, s, xuidOf(1), ids); len(got) != 255 {
 		t.Errorf("ReadViews of 255 distinct ids: %d views", len(got))
 	}
 }
@@ -457,23 +513,23 @@ func TestReadViews(t *testing.T) {
 	defer s.Close()
 	players(t, s, "KASUMI", "HAYATE")
 	wantStatus(t, "write", write(s, 1, 1, view(9, pI32(7, 1, 70), pI32(2, 0, 20)), view(4, pI64(1, 0, 1))), 0)
-	got := s.ReadViews(xuidOf(1), []uint32{9, 5, 4})
+	got := readViews(t, s, xuidOf(1), []uint32{9, 5, 4})
 	want := []wire.View{view(9, pI32(2, 0, 20), pI32(7, 0, 70)), {ViewId: 5}, view(4, pI64(1, 0, 1))}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("ReadViews = %+v, want %+v", got, want)
 	}
-	got = s.ReadViews(xuidOf(2), []uint32{9})
+	got = readViews(t, s, xuidOf(2), []uint32{9})
 	if want := []wire.View{{ViewId: 9}}; !reflect.DeepEqual(got, want) {
 		t.Errorf("another player's read = %+v, want %+v", got, want)
 	}
-	got = s.ReadViews(xuidOf(77), []uint32{9, 4})
+	got = readViews(t, s, xuidOf(77), []uint32{9, 4})
 	if want := []wire.View{{ViewId: 9}, {ViewId: 4}}; !reflect.DeepEqual(got, want) {
 		t.Errorf("an unknown xuid = %+v, want %+v", got, want)
 	}
-	if got := s.AllViews(xuidOf(1)); !reflect.DeepEqual(got, []wire.View{view(4, pI64(1, 0, 1)), view(9, pI32(2, 0, 20), pI32(7, 0, 70))}) {
+	if got := all(t, s, xuidOf(1)); !reflect.DeepEqual(got, []wire.View{view(4, pI64(1, 0, 1)), view(9, pI32(2, 0, 20), pI32(7, 0, 70))}) {
 		t.Errorf("AllViews = %+v, want views 4 then 9", got)
 	}
-	if got := s.AllViews(xuidOf(2)); len(got) != 0 {
+	if got := all(t, s, xuidOf(2)); len(got) != 0 {
 		t.Errorf("AllViews of a player with no stats = %+v", got)
 	}
 }
@@ -504,7 +560,7 @@ func boardStore(t *testing.T) *store.Store {
 func TestBoardOrderAndPages(t *testing.T) {
 	s := boardStore(t)
 	defer s.Close()
-	page := s.Board(vA, rating, 0, 1, 0, 10)
+	page := board(t, s, vA, rating, 0, 1, 0, 10)
 	if got, want := rowsOf(page), "1:1:P1 2:3:P3 3:4:P4 4:2:P2"; got != want {
 		t.Errorf("top page = %q, want %q (rating down, ties by lower number; 5 and 6 absent)", got, want)
 	}
@@ -540,14 +596,14 @@ func TestBoardOrderAndPages(t *testing.T) {
 		{"rows 11", 0, 1, 0, 11, ""},
 	}
 	for _, c := range cases {
-		p := s.Board(vA, rating, c.mode, c.start, c.xuid, c.rows)
+		p := board(t, s, vA, rating, c.mode, c.start, c.xuid, c.rows)
 		if got := rowsOf(p); got != c.want || p.Total != 4 {
 			t.Errorf("%s: rows %q total %d, want %q total 4", c.name, got, p.Total, c.want)
 		}
 		_ = wire.Board{Req: 1, Page: p}.Marshal() // never past a wire bound
 	}
 	// A view nobody has: an empty board.
-	if p := s.Board(0x99, rating, 0, 1, 0, 10); p.Total != 0 || len(p.Rows) != 0 {
+	if p := board(t, s, 0x99, rating, 0, 1, 0, 10); p.Total != 0 || len(p.Rows) != 0 {
 		t.Errorf("empty view: total %d rows %d", p.Total, len(p.Rows))
 	}
 }
@@ -574,14 +630,14 @@ func TestBoardSignedAndDoubleOrder(t *testing.T) {
 	for n, p := range ints {
 		wantStatus(t, "int", write(s, n, 1, view(vA, p)), 0)
 	}
-	if got, want := rowsOf(s.Board(vA, rating, 0, 1, 0, 10)), "1:2:P2 2:4:P4 3:1:P1 4:3:P3"; got != want {
+	if got, want := rowsOf(board(t, s, vA, rating, 0, 1, 0, 10)), "1:2:P2 2:4:P4 3:1:P1 4:3:P3"; got != want {
 		t.Errorf("signed order = %q, want %q", got, want)
 	}
 	dbl := map[uint32]float64{1: -1.0, 2: -2.0, 3: 2.25, 4: 2.5, 5: math.NaN(), 6: 0.5, 7: 2.5}
 	for n, v := range dbl {
 		wantStatus(t, "double", write(s, n, 2, view(vB, pF64(rating, 0, v))), 0)
 	}
-	if got, want := rowsOf(s.Board(vB, rating, 0, 1, 0, 10)), "1:4:P4 2:7:P7 3:3:P3 4:6:P6 5:1:P1 6:2:P2 7:5:P5"; got != want {
+	if got, want := rowsOf(board(t, s, vB, rating, 0, 1, 0, 10)), "1:4:P4 2:7:P7 3:3:P3 4:6:P6 5:1:P1 6:2:P2 7:5:P5"; got != want {
 		t.Errorf("double order = %q, want %q (NaN last)", got, want)
 	}
 }
@@ -619,10 +675,11 @@ func TestFailedSaveLeavesNothing(t *testing.T) {
 	// Ruling R27: a save failure is an error, never a status (a status 2
 	// would make the game drop a write the disk lost).
 	w := wire.StatsWrite{WriteId: id(2), Xuid: xuidOf(1), Views: []wire.View{view(vA, pI64(3, 1, 5)), view(vB, pI64(1, 0, 1))}}
-	if _, err := s.ApplyWrite(1, w); err == nil {
-		t.Errorf("a write whose save failed returned a nil error")
+	// R30: the status beside the error is 255, not a WIRE.md status.
+	if st, err := s.ApplyWrite(1, w); err == nil || st != 255 {
+		t.Errorf("a write whose save failed: (%d, %v), want (255, an error)", st, err)
 	}
-	if got, want := s.AllViews(xuidOf(1)), []wire.View{view(vA, pI64(3, 0, 5))}; !reflect.DeepEqual(got, want) {
+	if got, want := all(t, s, xuidOf(1)), []wire.View{view(vA, pI64(3, 0, 5))}; !reflect.DeepEqual(got, want) {
 		t.Errorf("memory after a failed save = %+v, want %+v", got, want)
 	}
 	if err := os.Remove(tmp); err != nil {
@@ -637,7 +694,7 @@ func TestFailedSaveLeavesNothing(t *testing.T) {
 	s = open(t, dir)
 	defer s.Close()
 	want := []wire.View{view(vA, pI64(3, 0, 10)), view(vB, pI64(1, 0, 1))}
-	if got := s.AllViews(xuidOf(1)); !reflect.DeepEqual(got, want) {
+	if got := all(t, s, xuidOf(1)); !reflect.DeepEqual(got, want) {
 		t.Errorf("after reopen = %+v, want %+v", got, want)
 	}
 	wantStatus(t, "the resend after reopen", apply(s, 1, w), 1)
@@ -665,19 +722,27 @@ func TestConcurrentSumsLoseNothing(t *testing.T) {
 	wantI64(t, s, xuidOf(1), vA, 3, workers*each)
 }
 
-// After Close every call answers without touching anything.
+// After Close every call answers ErrClosed and no data: a write gets status
+// 255 (R30), and reads give no views or page a game could cache as real
+// (R31), although the player holds stats and is on a board.
 func TestClosedStore(t *testing.T) {
 	s := open(t, t.TempDir())
 	players(t, s, "KASUMI")
+	wantStatus(t, "before close", write(s, 1, 1, view(vA, pI64(rating, 0, 30))), 0)
+	if p := board(t, s, vA, rating, 0, 1, 0, 10); p.Total != 1 {
+		t.Fatalf("precondition: the board before close has total %d, want 1", p.Total)
+	}
 	s.Close()
-	// Closed is not a decision either: an error, so no ACK is sent.
-	if _, err := s.ApplyWrite(1, wire.StatsWrite{WriteId: id(1), Xuid: xuidOf(1)}); !errors.Is(err, store.ErrClosed) {
-		t.Errorf("write after close: error %v, want ErrClosed", err)
+	if st, err := s.ApplyWrite(1, wire.StatsWrite{WriteId: id(2), Xuid: xuidOf(1)}); !errors.Is(err, store.ErrClosed) || st != 255 {
+		t.Errorf("write after close: (%d, %v), want (255, ErrClosed)", st, err)
 	}
-	if vs := s.ReadViews(xuidOf(1), []uint32{vA}); len(vs) != 1 || len(vs[0].Props) != 0 {
-		t.Errorf("ReadViews after close = %+v", vs)
+	if vs, err := s.ReadViews(xuidOf(1), []uint32{vA}); !errors.Is(err, store.ErrClosed) || vs != nil {
+		t.Errorf("ReadViews after close = (%+v, %v), want (nil, ErrClosed)", vs, err)
 	}
-	if p := s.Board(vA, rating, 0, 1, 0, 10); len(p.Rows) != 0 {
-		t.Errorf("Board after close = %+v", p)
+	if vs, err := s.AllViews(xuidOf(1)); !errors.Is(err, store.ErrClosed) || vs != nil {
+		t.Errorf("AllViews after close = (%+v, %v), want (nil, ErrClosed)", vs, err)
+	}
+	if p, err := s.Board(vA, rating, 0, 1, 0, 10); !errors.Is(err, store.ErrClosed) || !reflect.DeepEqual(p, wire.BoardPage{}) {
+		t.Errorf("Board after close = (%+v, %v), want (zero page, ErrClosed)", p, err)
 	}
 }

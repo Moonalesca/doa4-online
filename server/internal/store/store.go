@@ -348,15 +348,16 @@ func (s *Store) recordOf(xuid uint64) *record {
 // wrap-around, a sum of another type, more than 64 props in a view, 255 views
 // or MaxPlayerProps). The values and the write_id are saved in one file write.
 //
-// A non-nil error means nothing was decided and the status is meaningless
-// (ledger R27): the save failed before the rename, or the store is closed
-// (ErrClosed). Memory and file are as they were and the write_id is not
-// remembered, so the caller sends no ACK and the game's resend applies it.
+// A non-nil error means nothing was decided (ledger R27): the save failed
+// before the rename, or the store is closed (ErrClosed). The status is then
+// stats.StatusNone (255), never a WIRE.md status (R30). Memory and file are as
+// they were and the write_id is not remembered, so the caller sends no ACK and
+// the game's resend applies it.
 func (s *Store) ApplyWrite(writer uint32, w wire.StatsWrite) (uint8, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return stats.StatusRefused, ErrClosed
+		return stats.StatusNone, ErrClosed
 	}
 	r := s.data.Players[strconv.FormatUint(uint64(writer), 10)]
 	if r == nil || w.Xuid != r.Xuid {
@@ -381,7 +382,7 @@ func (s *Store) ApplyWrite(writer uint32, w wire.StatsWrite) (uint8, error) {
 	r.Stats, r.Applied = ns, na
 	if err := s.save(); err != nil {
 		r.Stats, r.Applied = oldStats, oldApplied
-		return stats.StatusRefused, err
+		return stats.StatusNone, err
 	}
 	return stats.StatusDone, nil
 }
@@ -394,15 +395,19 @@ var statsReplyFixed = len(wire.Stats{}.Marshal())
 // xuid gets every view empty. Reads are not limited to the reader's own
 // player. A list that names the same view so often that the STATS reply would
 // not fit one frame is cut at the last view that fits (255 distinct ids always
-// fit: stats.MaxPlayerProps).
-func (s *Store) ReadViews(xuid uint64, views []uint32) []wire.View {
+// fit: stats.MaxPlayerProps). A closed store answers ErrClosed, never empty
+// views a game would take for real data (ledger R31).
+func (s *Store) ReadViews(xuid uint64, views []uint32) ([]wire.View, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
 	if len(views) > stats.MaxViews {
 		views = views[:stats.MaxViews]
 	}
 	var st stats.Views
-	if r := s.recordOf(xuid); r != nil && !s.closed {
+	if r := s.recordOf(xuid); r != nil {
 		st = r.Stats
 	}
 	out := make([]wire.View, 0, len(views))
@@ -414,17 +419,21 @@ func (s *Store) ReadViews(xuid uint64, views []uint32) []wire.View {
 		}
 		out = append(out, stats.WireView(v, st[v]))
 	}
-	return out
+	return out, nil
 }
 
 // AllViews returns every stored view of a player, sorted by view id (at most
-// 255): the views WELCOME carries (plan D11, ledger R23).
-func (s *Store) AllViews(xuid uint64) []wire.View {
+// 255): the views WELCOME carries (plan D11, ledger R23). A closed store
+// answers ErrClosed (ledger R31).
+func (s *Store) AllViews(xuid uint64) ([]wire.View, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
 	r := s.recordOf(xuid)
-	if r == nil || s.closed || len(r.Stats) == 0 {
-		return nil
+	if r == nil || len(r.Stats) == 0 {
+		return nil, nil
 	}
 	ids := make([]uint32, 0, len(r.Stats))
 	for v := range r.Stats {
@@ -438,7 +447,7 @@ func (s *Store) AllViews(xuid uint64) []wire.View {
 	for i, v := range ids {
 		out[i] = stats.WireView(v, r.Stats[v])
 	}
-	return out
+	return out, nil
 }
 
 // Board answers a BOARD_READ. The board of (view, rating) holds every player
@@ -447,14 +456,15 @@ func (s *Store) AllViews(xuid uint64) []wire.View {
 // the whole board. Mode 0 gives rows from startRank, mode 1 the page of rows
 // rows holding xuid's rank (stats.PageStart); each row carries the player's
 // whole view. rows outside 1 to 10, another mode, a start past the end or a
-// player not on the board give a page with no rows.
-func (s *Store) Board(view uint32, rating uint16, mode uint8, startRank uint32, xuid uint64, rows int) wire.BoardPage {
+// player not on the board give a page with no rows. A closed store answers
+// ErrClosed, never a page a game would cache (ledger R31).
+func (s *Store) Board(view uint32, rating uint16, mode uint8, startRank uint32, xuid uint64, rows int) (wire.BoardPage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	page := wire.BoardPage{ViewId: view, RatingProp: rating}
 	if s.closed {
-		return page
+		return wire.BoardPage{}, ErrClosed
 	}
+	page := wire.BoardPage{ViewId: view, RatingProp: rating}
 	var es []stats.Entry
 	for _, r := range s.data.Players {
 		if p, ok := r.Stats[view][rating]; ok {
@@ -471,14 +481,14 @@ func (s *Store) Board(view uint32, rating uint16, mode uint8, startRank uint32, 
 	}
 	start := stats.PageStart(mode, startRank, own, rows, page.Total)
 	if start == 0 {
-		return page
+		return page, nil
 	}
 	for rank := start; rank <= page.Total && len(page.Rows) < rows; rank++ {
 		r := s.data.Players[strconv.FormatUint(uint64(es[rank-1].Number), 10)]
 		v := stats.WireView(view, r.Stats[view])
 		page.Rows = append(page.Rows, wire.BoardRow{Rank: rank, Xuid: r.Xuid, Name: r.Name, Props: v.Props})
 	}
-	return page
+	return page, nil
 }
 
 // syncDir makes the rename durable where the system allows it (a directory

@@ -400,8 +400,8 @@ func TestTask3FileLoads(t *testing.T) {
 	s := mustOpen(t, dir)
 	wantPlayer(t, signIn(t, s, kA, "KASUMI"), 1, "KASUMI")
 	wantPlayer(t, signIn(t, s, kB, "HAYATE"), 2, "HAYATE")
-	if vs := s.AllViews(XuidBase + 1); len(vs) != 0 {
-		t.Errorf("a Task 3 record has views %+v", vs)
+	if vs, err := s.AllViews(XuidBase + 1); len(vs) != 0 || err != nil {
+		t.Errorf("a Task 3 record has views (%+v, %v)", vs, err)
 	}
 	w := wire.StatsWrite{WriteId: [16]byte{1}, Xuid: XuidBase + 2, Views: []wire.View{{ViewId: 16, Props: []wire.Prop{i64Prop(3, 1, 10)}}}}
 	if st, err := s.ApplyWrite(2, w); st != 0 || err != nil {
@@ -412,8 +412,8 @@ func TestTask3FileLoads(t *testing.T) {
 	s = mustOpen(t, dir)
 	defer s.Close()
 	want := []wire.View{{ViewId: 16, Props: []wire.Prop{i64Prop(3, 0, 10)}}}
-	if got := s.AllViews(XuidBase + 2); !reflect.DeepEqual(got, want) {
-		t.Errorf("after reopen AllViews(2) = %+v, want %+v", got, want)
+	if got, err := s.AllViews(XuidBase + 2); !reflect.DeepEqual(got, want) || err != nil {
+		t.Errorf("after reopen AllViews(2) = (%+v, %v), want %+v", got, err, want)
 	}
 	if st, err := s.ApplyWrite(2, w); st != 1 || err != nil {
 		t.Errorf("the id after reopen: (%d, %v), want 1", st, err)

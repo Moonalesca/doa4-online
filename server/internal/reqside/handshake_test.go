@@ -731,6 +731,34 @@ func TestRefuseFull(t *testing.T) {
 	wantFailed(t, res)
 }
 
+// A closed store fails the sign-in (ledger R31): no WELCOME (which would
+// carry no views for a player who has some), the connection closes, and
+// Handshake returns ErrClosed. The store is closed before the sign-in, so this
+// reaches SignIn's ErrClosed; the AllViews error check after SignIn covers a
+// store closed between the two calls, which no test can time.
+func TestClosedStoreFailsSignIn(t *testing.T) {
+	e := newEnv(t)
+	conn, _, res := e.start()
+	c := newClient(t, conn, 0x30)
+	p, err := e.st.SignIn(c.pub(), "KASUMI")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err := e.st.ApplyWrite(p.Number, wire.StatsWrite{WriteId: [16]byte{1}, Xuid: p.Xuid,
+		Views: []wire.View{{ViewId: 3, Props: []wire.Prop{{PropId: 1, Type: 2, Raw: [8]byte{9}}}}}}); st != 0 || err != nil {
+		t.Fatalf("ApplyWrite: (%d, %v)", st, err)
+	}
+	e.st.Close()
+	c.sendHello(1, buildServed)
+	c.readChallenge(e.srvPub)
+	c.sendSignin(signinOpt{name: "KASUMI"})
+	c.wantClosed()
+	r := <-res
+	if r.s != nil || !errors.Is(r.err, store.ErrClosed) {
+		t.Errorf("Handshake = (%v, %v), want (nil, ErrClosed)", r.s, r.err)
+	}
+}
+
 // has_fp is judged by the handshake (ledger R6): above 1, or 0 with a non-zero
 // fingerprint, is a malformed SIGNIN: the connection closes with no reply.
 func TestMalformedFingerprintCloses(t *testing.T) {

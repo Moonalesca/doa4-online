@@ -366,8 +366,9 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 	if err := names.Check(si.Name); err != nil {
 		return nil, refuse(conn, 2, RefuseName, textName)
 	}
-	// The ticket is drawn before the store is written, so the WELCOME write
-	// is the only step after SignIn that can fail.
+	// The ticket is drawn before the store is written, so after SignIn only
+	// the views read (a store closed meanwhile: ErrClosed, ledger R31) and the
+	// WELCOME write can fail.
 	var ticket [16]byte
 	if _, err := io.ReadFull(rnd, ticket[:]); err != nil {
 		return nil, err
@@ -382,6 +383,10 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 
 	// WELCOME (server seq 2) carries the player's own stored views (plan D11,
 	// ledger R23; at most 255, sorted by view id); n_boards is 0 in M1 (D19).
+	views, err := st.AllViews(p.Xuid)
+	if err != nil {
+		return nil, err
+	}
 	s := &Session{
 		Player:     p,
 		Pubkey:     si.Pubkey,
@@ -396,7 +401,7 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 		sendSeq:    2,
 	}
 	w := wire.Welcome{Number: p.Number, Xuid: p.Xuid, UdpTicket: s.UdpTicket, UdpPort: cfg.UdpPort, HeartbeatS: cfg.HeartbeatS,
-		Views: st.AllViews(p.Xuid)}
+		Views: views}
 	if err := wire.WriteFrame(conn, key[:], wire.DirServer, wire.Frame{Type: wire.TypeWelcome, Seq: 2, Body: w.Marshal()}); err != nil {
 		return nil, err
 	}
