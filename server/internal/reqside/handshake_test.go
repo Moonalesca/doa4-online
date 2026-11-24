@@ -1,0 +1,832 @@
+package reqside
+
+import (
+	"bytes"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"d4ro/internal/store"
+	"d4ro/internal/wire"
+)
+
+// ---- a clock the test drives ----------------------------------------------------
+
+type fakeTimer struct {
+	at      time.Time
+	f       func()
+	stopped bool
+	fired   bool
+}
+
+type fakeClock struct {
+	mu         sync.Mutex
+	now        time.Time
+	timers     []*fakeTimer
+	registered chan struct{}
+}
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{now: time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC), registered: make(chan struct{}, 16)}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) AfterFunc(d time.Duration, f func()) func() bool {
+	c.mu.Lock()
+	ft := &fakeTimer{at: c.now.Add(d), f: f}
+	c.timers = append(c.timers, ft)
+	c.mu.Unlock()
+	select {
+	case c.registered <- struct{}{}:
+	default:
+	}
+	return func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		was := !ft.stopped && !ft.fired
+		ft.stopped = true
+		return was
+	}
+}
+
+// Advance moves the clock and runs, in this goroutine, every timer now due.
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	var due []*fakeTimer
+	for _, ft := range c.timers {
+		if !ft.stopped && !ft.fired && !ft.at.After(c.now) {
+			ft.fired = true
+			due = append(due, ft)
+		}
+	}
+	c.mu.Unlock()
+	for _, ft := range due {
+		ft.f()
+	}
+}
+
+// ---- a server end that records Close ----------------------------------------
+
+type watchConn struct {
+	net.Conn
+	closes atomic.Int32
+}
+
+func (w *watchConn) Close() error {
+	w.closes.Add(1)
+	return w.Conn.Close()
+}
+
+// ---- the test server ----------------------------------------------------------
+
+type result struct {
+	s   *Session
+	err error
+}
+
+type env struct {
+	t      *testing.T
+	clk    *fakeClock
+	st     *store.Store
+	cfg    Config
+	srvPub ed25519.PublicKey
+}
+
+const (
+	buildServed  = "m1-test"
+	buildOld     = "m1-old"
+	buildOldText = "Update DOA4 Online to 0.3.9 to play here."
+)
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	clk := newFakeClock()
+	st, err := store.Open(t.TempDir(), clk.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	priv := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x5A}, 32))
+	return &env{
+		t:   t,
+		clk: clk,
+		st:  st,
+		cfg: Config{
+			ServerKey:  priv,
+			Builds:     []Build{{Id: buildServed}, {Id: buildOld, RefuseText: buildOldText}},
+			UdpPort:    7400,
+			HeartbeatS: 5,
+			Sessions:   NewSessions(),
+			Now:        clk.Now,
+			AfterFunc:  clk.AfterFunc,
+		},
+		srvPub: priv.Public().(ed25519.PublicKey),
+	}
+}
+
+// start runs Handshake on one end of a pipe and returns the client end.
+func (e *env) start() (net.Conn, *watchConn, chan result) {
+	cEnd, sEnd := net.Pipe()
+	wc := &watchConn{Conn: sEnd}
+	res := make(chan result, 1)
+	go func() {
+		s, err := Handshake(wc, e.cfg, e.st)
+		res <- result{s, err}
+	}()
+	e.t.Cleanup(func() { cEnd.Close(); wc.Close() })
+	return cEnd, wc, res
+}
+
+// ---- the test client (written against WIRE.md through the wire package) ----
+
+type client struct {
+	t       *testing.T
+	conn    net.Conn
+	eph     *ecdh.PrivateKey
+	player  ed25519.PrivateKey
+	hello   []byte
+	chal    []byte
+	ch      wire.Challenge
+	key     [32]byte
+	tr      [64]byte
+	recvSeq uint32
+	sendSeq uint32
+}
+
+func newClient(t *testing.T, conn net.Conn, seed byte) *client {
+	eph, err := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{seed}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &client{t: t, conn: conn, eph: eph, player: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed + 1}, 32))}
+}
+
+func (c *client) pub() (k [32]byte) {
+	copy(k[:], c.player.Public().(ed25519.PublicKey))
+	return
+}
+
+func (c *client) sendHello(proto uint16, build string) {
+	c.t.Helper()
+	h := wire.Hello{Proto: proto, BuildId: build}
+	copy(h.ClientEph[:], c.eph.PublicKey().Bytes())
+	copy(h.ClientNonce[:], bytes.Repeat([]byte{0x77}, 16))
+	c.hello = h.Marshal()
+	c.sendSeq = 1
+	if err := wire.WriteFrame(c.conn, nil, wire.DirClient, wire.Frame{Type: wire.TypeHello, Seq: 1, Body: c.hello}); err != nil {
+		c.t.Fatalf("write HELLO: %v", err)
+	}
+}
+
+// readChallenge reads CHALLENGE, checks its signature with the test server's
+// public key and derives the session key as the game will.
+func (c *client) readChallenge(srvPub ed25519.PublicKey) {
+	c.t.Helper()
+	f, err := wire.ReadFrame(c.conn, nil, wire.DirServer, 1)
+	if err != nil {
+		c.t.Fatalf("read CHALLENGE: %v", err)
+	}
+	if f.Type != wire.TypeChallenge {
+		c.t.Fatalf("first server frame type %d, want CHALLENGE (2)", f.Type)
+	}
+	c.recvSeq = 1
+	c.chal = f.Body
+	c.ch, err = wire.UnmarshalChallenge(f.Body)
+	if err != nil {
+		c.t.Fatalf("CHALLENGE body: %v", err)
+	}
+	msg := wire.ChallengeSignMsg(c.hello, c.ch.ServerEph, c.ch.ServerNonce)
+	if !ed25519.Verify(srvPub, msg, c.ch.Sig[:]) {
+		c.t.Fatalf("CHALLENGE signature does not verify with the server key")
+	}
+	c.key, c.tr, err = wire.SessionKey(c.eph.Bytes(), c.ch.ServerEph[:], c.hello, c.chal)
+	if err != nil {
+		c.t.Fatalf("SessionKey: %v", err)
+	}
+}
+
+type signinOpt struct {
+	name    string
+	badSig  bool
+	hasFp   uint8
+	fp      [32]byte
+	signKey ed25519.PrivateKey // nil = the client's own key
+}
+
+func (c *client) sendSignin(o signinOpt) {
+	c.t.Helper()
+	s := wire.Signin{Pubkey: c.pub(), Name: o.name, HasFp: o.hasFp, Fp: o.fp}
+	k := c.player
+	if o.signKey != nil {
+		k = o.signKey
+	}
+	copy(s.Sig[:], ed25519.Sign(k, wire.SigninSignMsg(c.tr)))
+	if o.badSig {
+		s.Sig[10] ^= 0x01
+	}
+	c.sendSeq = 2
+	if err := wire.WriteFrame(c.conn, c.key[:], wire.DirClient, wire.Frame{Type: wire.TypeSignin, Seq: 2, Body: s.Marshal()}); err != nil {
+		c.t.Fatalf("write SIGNIN: %v", err)
+	}
+}
+
+func (c *client) readWelcome() wire.Welcome {
+	c.t.Helper()
+	f, err := wire.ReadFrame(c.conn, c.key[:], wire.DirServer, 2)
+	if err != nil {
+		c.t.Fatalf("read WELCOME: %v", err)
+	}
+	if f.Type != wire.TypeWelcome {
+		c.t.Fatalf("server frame type %d, want WELCOME (5)", f.Type)
+	}
+	c.recvSeq = 2
+	w, err := wire.UnmarshalWelcome(f.Body)
+	if err != nil {
+		c.t.Fatalf("WELCOME body: %v", err)
+	}
+	return w
+}
+
+// readRefuse reads a REFUSE frame (zero mac: WIRE.md W1 lists type 3 among the
+// frames sent before the session key) with the given seq, then the close.
+func (c *client) readRefuse(seq uint32) wire.Refuse {
+	c.t.Helper()
+	f, err := wire.ReadFrame(c.conn, nil, wire.DirServer, seq)
+	if err != nil {
+		c.t.Fatalf("read REFUSE: %v", err)
+	}
+	if f.Type != wire.TypeRefuse {
+		c.t.Fatalf("server frame type %d, want REFUSE (3)", f.Type)
+	}
+	r, err := wire.UnmarshalRefuse(f.Body)
+	if err != nil {
+		c.t.Fatalf("REFUSE body: %v", err)
+	}
+	c.wantClosed()
+	return r
+}
+
+// wantClosed asserts the server closed the connection with nothing more sent.
+func (c *client) wantClosed() {
+	c.t.Helper()
+	var b [1]byte
+	n, err := c.conn.Read(b[:])
+	if n != 0 || err != io.EOF {
+		c.t.Fatalf("after the end: read %d bytes, err %v; want 0 and EOF (closed, nothing more)", n, err)
+	}
+}
+
+func (c *client) signInFully(e *env, name string) wire.Welcome {
+	c.t.Helper()
+	c.sendHello(1, buildServed)
+	c.readChallenge(e.srvPub)
+	c.sendSignin(signinOpt{name: name})
+	return c.readWelcome()
+}
+
+func wantFailed(t *testing.T, res chan result) {
+	t.Helper()
+	r := <-res
+	if r.err == nil || r.s != nil {
+		t.Fatalf("Handshake = (%v, %v), want (nil, error)", r.s, r.err)
+	}
+}
+
+func wantNoPlayer(t *testing.T, e *env) {
+	t.Helper()
+	// The refused attempts used no number: the next new key gets 1.
+	p, err := e.st.SignIn([32]byte{0xEE}, "PROBE")
+	if err != nil || p.Number != 1 {
+		t.Errorf("next new key got (%+v, %v), want number 1 (nothing stored by the refusal)", p, err)
+	}
+}
+
+// ---- the tests ------------------------------------------------------------------
+
+func TestHandshakeGoodClient(t *testing.T) {
+	e := newEnv(t)
+	conn, _, res := e.start()
+	c := newClient(t, conn, 0x30)
+	w := c.signInFully(e, "KASUMI")
+
+	if w.Number != 1 || w.Xuid != 0x0009000000000001 {
+		t.Errorf("WELCOME number %d xuid %#x, want 1 and 0x0009000000000001", w.Number, w.Xuid)
+	}
+	if w.UdpPort != 7400 || w.HeartbeatS != 5 || len(w.Views) != 0 || len(w.Boards) != 0 {
+		t.Errorf("WELCOME udp_port %d heartbeat_s %d views %d boards %d, want 7400 5 0 0", w.UdpPort, w.HeartbeatS, len(w.Views), len(w.Boards))
+	}
+	if w.UdpTicket == ([16]byte{}) {
+		t.Errorf("WELCOME udp_ticket is all zero")
+	}
+	r := <-res
+	if r.err != nil {
+		t.Fatalf("Handshake: %v", r.err)
+	}
+	s := r.s
+	if s.Player != (store.Player{Number: 1, Xuid: 0x0009000000000001, Name: "KASUMI"}) {
+		t.Errorf("Session.Player = %+v", s.Player)
+	}
+	if s.Pubkey != c.pub() || s.BuildId != buildServed || s.UdpTicket != w.UdpTicket || s.HasFp {
+		t.Errorf("Session pubkey/build/ticket/has_fp wrong: %+v", s)
+	}
+	if !s.SignedInAt.Equal(e.clk.Now()) {
+		t.Errorf("SignedInAt = %v, want the injected clock's %v", s.SignedInAt, e.clk.Now())
+	}
+
+	// The session carries on: client PING seq 3, server PONG seq 3.
+	go func() {
+		wire.WriteFrame(conn, c.key[:], wire.DirClient, wire.Frame{Type: wire.TypePing, Seq: 3})
+	}()
+	f, err := s.Read()
+	if err != nil || f.Type != wire.TypePing || f.Seq != 3 {
+		t.Fatalf("Session.Read = (%+v, %v), want PING seq 3", f, err)
+	}
+	go s.Send(wire.TypePong, wire.Pong{Req: 3}.Marshal())
+	f, err = wire.ReadFrame(conn, c.key[:], wire.DirServer, 3)
+	if err != nil || f.Type != wire.TypePong {
+		t.Fatalf("client read = (%+v, %v), want PONG seq 3", f, err)
+	}
+}
+
+// The CHALLENGE signature covers the HELLO body and the server's values, and
+// only the server key verifies it.
+func TestChallengeSignature(t *testing.T) {
+	e := newEnv(t)
+	conn, _, _ := e.start()
+	c := newClient(t, conn, 0x30)
+	c.sendHello(1, buildServed)
+	c.readChallenge(e.srvPub) // verifies with the test server key (fatal otherwise)
+
+	other := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x11}, 32)).Public().(ed25519.PublicKey)
+	msg := wire.ChallengeSignMsg(c.hello, c.ch.ServerEph, c.ch.ServerNonce)
+	if ed25519.Verify(other, msg, c.ch.Sig[:]) {
+		t.Errorf("signature verifies with another key")
+	}
+	h2 := append([]byte(nil), c.hello...)
+	h2[len(h2)-1] ^= 1
+	if ed25519.Verify(e.srvPub, wire.ChallengeSignMsg(h2, c.ch.ServerEph, c.ch.ServerNonce), c.ch.Sig[:]) {
+		t.Errorf("signature verifies over another HELLO body")
+	}
+	if c.ch.ServerNonce == ([16]byte{}) {
+		t.Errorf("server nonce is all zero")
+	}
+}
+
+func TestRefuseBuild(t *testing.T) {
+	for _, tc := range []struct {
+		build, text string
+	}{
+		{buildOld, buildOldText},                // configured with a text: refused with it
+		{"m1-unknown", DefaultUnknownBuildText}, // not configured at all
+	} {
+		t.Run(tc.build, func(t *testing.T) {
+			e := newEnv(t)
+			conn, _, res := e.start()
+			c := newClient(t, conn, 0x30)
+			c.sendHello(1, tc.build)
+			r := c.readRefuse(1)
+			if r.Code != 1 || r.Text != tc.text {
+				t.Errorf("REFUSE = %d %q, want 1 %q", r.Code, r.Text, tc.text)
+			}
+			wantFailed(t, res)
+			wantNoPlayer(t, e)
+		})
+	}
+}
+
+func TestRefuseProto(t *testing.T) {
+	e := newEnv(t)
+	conn, _, res := e.start()
+	c := newClient(t, conn, 0x30)
+	c.sendHello(2, buildServed) // a served build, so only proto can refuse it
+	r := c.readRefuse(1)
+	if r.Code != 5 {
+		t.Errorf("REFUSE code %d, want 5 (proto)", r.Code)
+	}
+	wantFailed(t, res)
+}
+
+func TestRefuseBadProof(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		o    signinOpt
+	}{
+		{"flipped bit", signinOpt{name: "KASUMI", badSig: true}},
+		{"signed by another key", signinOpt{name: "KASUMI", signKey: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x99}, 32))}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			conn, _, res := e.start()
+			c := newClient(t, conn, 0x30)
+			c.sendHello(1, buildServed)
+			c.readChallenge(e.srvPub)
+			c.sendSignin(tc.o)
+			r := c.readRefuse(2)
+			if r.Code != 4 {
+				t.Errorf("REFUSE code %d, want 4 (bad proof)", r.Code)
+			}
+			wantFailed(t, res)
+			wantNoPlayer(t, e)
+		})
+	}
+}
+
+func TestRefuseName(t *testing.T) {
+	for _, name := range []string{"kasumi", "AB C", ""} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			conn, _, res := e.start()
+			c := newClient(t, conn, 0x30)
+			c.sendHello(1, buildServed)
+			c.readChallenge(e.srvPub)
+			c.sendSignin(signinOpt{name: name})
+			r := c.readRefuse(2)
+			if r.Code != 2 {
+				t.Errorf("REFUSE code %d, want 2 (name)", r.Code)
+			}
+			wantFailed(t, res)
+			wantNoPlayer(t, e)
+		})
+	}
+}
+
+func TestRefuseFull(t *testing.T) {
+	e := newEnv(t)
+	e.st.SetMaxPlayers(1)
+	if _, err := e.st.SignIn([32]byte{0xEE}, "FIRST"); err != nil {
+		t.Fatal(err)
+	}
+	conn, _, res := e.start()
+	c := newClient(t, conn, 0x30)
+	c.sendHello(1, buildServed)
+	c.readChallenge(e.srvPub)
+	c.sendSignin(signinOpt{name: "KASUMI"})
+	r := c.readRefuse(2)
+	if r.Code != 3 {
+		t.Errorf("REFUSE code %d, want 3 (server full)", r.Code)
+	}
+	wantFailed(t, res)
+}
+
+// has_fp is judged by the handshake (ledger R6): above 1, or 0 with a non-zero
+// fingerprint, is a malformed SIGNIN: the connection closes with no reply.
+func TestMalformedFingerprintCloses(t *testing.T) {
+	var fp [32]byte
+	fp[3] = 1
+	for _, tc := range []struct {
+		name string
+		o    signinOpt
+	}{
+		{"has_fp 2", signinOpt{name: "KASUMI", hasFp: 2, fp: fp}},
+		{"has_fp 0 with bytes", signinOpt{name: "KASUMI", hasFp: 0, fp: fp}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			conn, _, res := e.start()
+			c := newClient(t, conn, 0x30)
+			c.sendHello(1, buildServed)
+			c.readChallenge(e.srvPub)
+			c.sendSignin(tc.o)
+			c.wantClosed()
+			wantFailed(t, res)
+			wantNoPlayer(t, e)
+		})
+	}
+	// has_fp 1 with a fingerprint is accepted and kept on the session.
+	e := newEnv(t)
+	conn, _, res := e.start()
+	c := newClient(t, conn, 0x30)
+	c.sendHello(1, buildServed)
+	c.readChallenge(e.srvPub)
+	c.sendSignin(signinOpt{name: "KASUMI", hasFp: 1, fp: fp})
+	c.readWelcome()
+	r := <-res
+	if r.err != nil || !r.s.HasFp || r.s.Fp != fp {
+		t.Errorf("has_fp 1: session (%+v, %v), want HasFp and the fingerprint", r.s, r.err)
+	}
+}
+
+// A first frame that is not a HELLO, or a HELLO with another magic, closes the
+// connection with no reply.
+func TestMalformedHelloCloses(t *testing.T) {
+	t.Run("not a hello", func(t *testing.T) {
+		e := newEnv(t)
+		conn, _, res := e.start()
+		// A good HELLO body under another type: only the type check refuses it.
+		c := newClient(t, conn, 0x30)
+		h := wire.Hello{Proto: 1, BuildId: buildServed}
+		copy(h.ClientEph[:], c.eph.PublicKey().Bytes())
+		go wire.WriteFrame(conn, nil, wire.DirClient, wire.Frame{Type: wire.TypePing, Seq: 1, Body: h.Marshal()})
+		c.wantClosed()
+		wantFailed(t, res)
+	})
+	// A client ephemeral key of all zeros gives an all-zero X25519 result:
+	// refused (WIRE.md W1) with no CHALLENGE.
+	t.Run("zero client eph", func(t *testing.T) {
+		e := newEnv(t)
+		conn, _, res := e.start()
+		h := wire.Hello{Proto: 1, BuildId: buildServed}
+		if err := wire.WriteFrame(conn, nil, wire.DirClient, wire.Frame{Type: wire.TypeHello, Seq: 1, Body: h.Marshal()}); err != nil {
+			t.Fatal(err)
+		}
+		(&client{t: t, conn: conn}).wantClosed()
+		wantFailed(t, res)
+	})
+	t.Run("second frame not a signin", func(t *testing.T) {
+		e := newEnv(t)
+		conn, _, res := e.start()
+		c := newClient(t, conn, 0x30)
+		c.sendHello(1, buildServed)
+		c.readChallenge(e.srvPub)
+		// A good SIGNIN body under another type: only the type check refuses it.
+		s := wire.Signin{Pubkey: c.pub(), Name: "KASUMI"}
+		copy(s.Sig[:], ed25519.Sign(c.player, wire.SigninSignMsg(c.tr)))
+		if err := wire.WriteFrame(conn, c.key[:], wire.DirClient, wire.Frame{Type: wire.TypePing, Seq: 2, Body: s.Marshal()}); err != nil {
+			t.Fatal(err)
+		}
+		c.wantClosed()
+		wantFailed(t, res)
+		wantNoPlayer(t, e)
+	})
+	t.Run("signin with a trailing byte", func(t *testing.T) {
+		e := newEnv(t)
+		conn, _, res := e.start()
+		c := newClient(t, conn, 0x30)
+		c.sendHello(1, buildServed)
+		c.readChallenge(e.srvPub)
+		s := wire.Signin{Pubkey: c.pub(), Name: "KASUMI"}
+		copy(s.Sig[:], ed25519.Sign(c.player, wire.SigninSignMsg(c.tr)))
+		body := append(s.Marshal(), 0)
+		if err := wire.WriteFrame(conn, c.key[:], wire.DirClient, wire.Frame{Type: wire.TypeSignin, Seq: 2, Body: body}); err != nil {
+			t.Fatal(err)
+		}
+		c.wantClosed()
+		wantFailed(t, res)
+		wantNoPlayer(t, e)
+	})
+	t.Run("bad magic", func(t *testing.T) {
+		e := newEnv(t)
+		conn, _, res := e.start()
+		c := newClient(t, conn, 0x30)
+		h := wire.Hello{Proto: 1, BuildId: buildServed}
+		b := h.Marshal()
+		b[0] ^= 0xFF
+		go wire.WriteFrame(conn, nil, wire.DirClient, wire.Frame{Type: wire.TypeHello, Seq: 1, Body: b})
+		c.wantClosed()
+		wantFailed(t, res)
+	})
+}
+
+// The handshake must finish within 5 s of its start, counted on the injected
+// clock; the timer closes the connection.
+func TestHandshakeTimeout(t *testing.T) {
+	t.Run("hello then nothing", func(t *testing.T) {
+		e := newEnv(t)
+		conn, wc, res := e.start()
+		<-e.clk.registered
+		c := newClient(t, conn, 0x30)
+		c.sendHello(1, buildServed)
+		c.readChallenge(e.srvPub)
+		e.clk.Advance(4999 * time.Millisecond)
+		if n := wc.closes.Load(); n != 0 {
+			t.Fatalf("closed at 4.999 s (%d closes)", n)
+		}
+		select {
+		case r := <-res:
+			t.Fatalf("Handshake returned at 4.999 s: %v", r.err)
+		default:
+		}
+		e.clk.Advance(1 * time.Millisecond)
+		if n := wc.closes.Load(); n == 0 {
+			t.Fatalf("not closed at 5.000 s")
+		}
+		wantFailed(t, res)
+		c.wantClosed()
+	})
+	// The 5 s run from the start, not from the last frame: a HELLO sent at
+	// 3 s does not give the client another 5 s.
+	t.Run("counted from the start", func(t *testing.T) {
+		e := newEnv(t)
+		conn, wc, res := e.start()
+		<-e.clk.registered
+		e.clk.Advance(3 * time.Second)
+		c := newClient(t, conn, 0x30)
+		c.sendHello(1, buildServed)
+		c.readChallenge(e.srvPub)
+		e.clk.Advance(1999 * time.Millisecond)
+		if n := wc.closes.Load(); n != 0 {
+			t.Fatalf("closed at 4.999 s")
+		}
+		e.clk.Advance(1 * time.Millisecond)
+		if n := wc.closes.Load(); n == 0 {
+			t.Fatalf("not closed at 5.000 s after a HELLO at 3 s")
+		}
+		wantFailed(t, res)
+	})
+	// A finished handshake stops its timer: 5 s later the session is open.
+	t.Run("stopped on success", func(t *testing.T) {
+		e := newEnv(t)
+		conn, wc, res := e.start()
+		<-e.clk.registered
+		c := newClient(t, conn, 0x30)
+		c.signInFully(e, "KASUMI")
+		r := <-res
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		e.clk.Advance(10 * time.Second)
+		if n := wc.closes.Load(); n != 0 {
+			t.Fatalf("a signed-in session was closed by the handshake timer")
+		}
+	})
+}
+
+// A second sign-in with the same key: the older session receives one REPLACED
+// frame (type 52, empty body, a valid mac, the next seq) and is then closed;
+// the newer one works (Review Focus 2).
+func TestReplaced(t *testing.T) {
+	e := newEnv(t)
+	conn1, wc1, res1 := e.start()
+	c1 := newClient(t, conn1, 0x30)
+	c1.signInFully(e, "KASUMI")
+	r1 := <-res1
+	if r1.err != nil {
+		t.Fatal(r1.err)
+	}
+	old := r1.s
+
+	// Another key does not replace anyone.
+	connB, _, resB := e.start()
+	cB := newClient(t, connB, 0x50)
+	if w := cB.signInFully(e, "HAYATE"); w.Number != 2 {
+		t.Fatalf("B got number %d, want 2", w.Number)
+	}
+	if r := <-resB; r.err != nil {
+		t.Fatal(r.err)
+	}
+	if n := wc1.closes.Load(); n != 0 {
+		t.Fatalf("another key's sign-in closed A's session")
+	}
+	// Nothing at all is sent to A (a REPLACED write waits on the pipe until
+	// A reads, so closes alone cannot show it). The deadline is real time,
+	// but only the wrong code can be caught by it: the right code sends
+	// nothing, so the read always times out.
+	conn1.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	var one [1]byte
+	if n, err := conn1.Read(one[:]); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("A received bytes after B's sign-in: n %d err %v", n, err)
+	}
+	conn1.SetReadDeadline(time.Time{})
+	// A's session still works both ways.
+	go wire.WriteFrame(conn1, c1.key[:], wire.DirClient, wire.Frame{Type: wire.TypePing, Seq: 3})
+	if f, err := old.Read(); err != nil || f.Type != wire.TypePing {
+		t.Fatalf("A's session Read after B's sign-in = (%+v, %v)", f, err)
+	}
+	go old.Send(wire.TypePong, wire.Pong{Req: 3}.Marshal())
+	if f, err := wire.ReadFrame(conn1, c1.key[:], wire.DirServer, 3); err != nil || f.Type != wire.TypePong {
+		t.Fatalf("A's client read after B's sign-in = (%+v, %v), want PONG seq 3", f, err)
+	}
+
+	// The same key again, from another connection (its own ephemeral key).
+	conn2, _, res2 := e.start()
+	c2 := newClient(t, conn2, 0x31)
+	c2.player = c1.player
+	w2 := c2.signInFully(e, "KASUMI")
+	if w2.Number != 1 {
+		t.Fatalf("second sign-in got number %d, want 1", w2.Number)
+	}
+
+	// The older client's next bytes are exactly one REPLACED frame, built here
+	// by hand from WIRE.md W1: len 21, type 52, seq 4 (CHALLENGE 1, WELCOME 2,
+	// PONG 3), no body, mac16(K_old, 'S' | seq | type).
+	want := []byte{21, 0, 0, 0, 52, 4, 0, 0, 0}
+	mac := wire.Mac16(c1.key[:], []byte{0x53, 4, 0, 0, 0, 52})
+	want = append(want, mac[:]...)
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(conn1, got); err != nil {
+		t.Fatalf("old client read: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("old client got % x\nwant           % x", got, want)
+	}
+	c1.wantClosed()
+	if err := old.Send(wire.TypePing, nil); err == nil {
+		t.Errorf("the replaced session still sends")
+	}
+
+	r2 := <-res2
+	if r2.err != nil {
+		t.Fatal(r2.err)
+	}
+	// The newer session works both ways.
+	go wire.WriteFrame(conn2, c2.key[:], wire.DirClient, wire.Frame{Type: wire.TypePing, Seq: 3})
+	if f, err := r2.s.Read(); err != nil || f.Type != wire.TypePing {
+		t.Fatalf("new session Read = (%+v, %v)", f, err)
+	}
+	go r2.s.Send(wire.TypePong, wire.Pong{Req: 3}.Marshal())
+	f, err := wire.ReadFrame(conn2, c2.key[:], wire.DirServer, 3)
+	if err != nil || f.Type != wire.TypePong {
+		t.Fatalf("new client read = (%+v, %v), want PONG seq 3", f, err)
+	}
+	if e.cfg.Sessions.Get(c1.pub()) != r2.s {
+		t.Errorf("the registry does not hold the newer session")
+	}
+	// Dropping the replaced session leaves the newer one registered.
+	e.cfg.Sessions.Drop(old)
+	if e.cfg.Sessions.Get(c1.pub()) != r2.s {
+		t.Errorf("Drop of the old session removed the newer one")
+	}
+	e.cfg.Sessions.Drop(r2.s)
+	if e.cfg.Sessions.Get(c1.pub()) != nil {
+		t.Errorf("Drop of the current session left it registered")
+	}
+}
+
+// A REPLACED frame follows whatever the old session sent before it: its seq is
+// the next one, not a fixed 3.
+func TestReplacedSeqFollowsTraffic(t *testing.T) {
+	e := newEnv(t)
+	conn1, _, res1 := e.start()
+	c1 := newClient(t, conn1, 0x30)
+	c1.signInFully(e, "KASUMI")
+	old := (<-res1).s
+	for i := 0; i < 2; i++ { // seq 3 and 4
+		go old.Send(wire.TypePong, wire.Pong{Req: 9}.Marshal())
+		if _, err := wire.ReadFrame(conn1, c1.key[:], wire.DirServer, uint32(3+i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conn2, _, _ := e.start()
+	c2 := newClient(t, conn2, 0x31)
+	c2.player = c1.player
+	c2.signInFully(e, "KASUMI")
+	f, err := wire.ReadFrame(conn1, c1.key[:], wire.DirServer, 5)
+	if err != nil || f.Type != wire.TypeReplaced || len(f.Body) != 0 {
+		t.Fatalf("old client read = (%+v, %v), want REPLACED seq 5", f, err)
+	}
+	c1.wantClosed()
+}
+
+func TestConfigCheck(t *testing.T) {
+	e := newEnv(t)
+	if err := e.cfg.Check(); err != nil {
+		t.Fatalf("good config: %v", err)
+	}
+	bad := e.cfg
+	bad.Builds = []Build{{Id: "m1-x", RefuseText: "bell\x07"}}
+	if err := bad.Check(); err == nil || !strings.Contains(err.Error(), "m1-x") {
+		t.Errorf("a refuse text with 0x07: %v, want an error naming the build", err)
+	}
+	bad = e.cfg
+	bad.Builds = []Build{{Id: strings.Repeat("b", 33)}}
+	if err := bad.Check(); err == nil {
+		t.Errorf("a 33-byte build id passed")
+	}
+	bad = e.cfg
+	bad.Sessions = nil
+	if err := bad.Check(); err == nil {
+		t.Errorf("a nil Sessions passed")
+	}
+	bad = e.cfg
+	bad.ServerKey = nil
+	if err := bad.Check(); err == nil {
+		t.Errorf("a missing server key passed")
+	}
+	bad = e.cfg
+	bad.Now = nil
+	if err := bad.Check(); err == nil {
+		t.Errorf("a missing clock passed")
+	}
+	bad = e.cfg
+	bad.UnknownBuildText = strings.Repeat("x", 121)
+	if err := bad.Check(); err == nil || !strings.Contains(err.Error(), "unknown-build") {
+		t.Errorf("a 121-byte unknown-build text: %v, want an error naming it", err)
+	}
+	bad.UnknownBuildText = strings.Repeat("x", 120)
+	if err := bad.Check(); err != nil {
+		t.Errorf("a 120-byte unknown-build text: %v, want nil", err)
+	}
+	// Handshake refuses to run on a bad config and closes the connection.
+	cEnd, sEnd := net.Pipe()
+	defer cEnd.Close()
+	bad = e.cfg
+	bad.Sessions = nil
+	if s, err := Handshake(sEnd, bad, e.st); err == nil || s != nil {
+		t.Errorf("Handshake with a bad config = (%v, %v)", s, err)
+	}
+	(&client{t: t, conn: cEnd}).wantClosed()
+}
