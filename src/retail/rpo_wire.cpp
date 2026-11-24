@@ -1,0 +1,867 @@
+// Real online, milestone 1: the game's wire codec (rpo_wire.h; WIRE.md; the Go server's server/internal/wire).
+#include "rpo_wire.h"
+
+#include <algorithm>
+#include <utility>
+
+#include "rpo_crypto.h"
+
+namespace doa4::rpo::wire {
+namespace {
+
+// Builds a message. A value past a bound clears `ok`; the public Encode then returns an empty vector.
+struct Writer {
+  Bytes b;
+  bool ok = true;
+
+  void u8(uint8_t v) { b.push_back(v); }
+  void u16(uint16_t v) {
+    for (int i = 0; i < 2; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i)));
+  }
+  void u32(uint32_t v) {
+    for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i)));
+  }
+  void u64(uint64_t v) {
+    for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i)));
+  }
+  void raw(std::span<const uint8_t> p) { b.insert(b.end(), p.begin(), p.end()); }
+  // strN: one length byte then the bytes.
+  void str(const std::string& s, size_t max) {
+    if (s.size() > max) {
+      ok = false;
+      return;
+    }
+    u8(static_cast<uint8_t>(s.size()));
+    b.insert(b.end(), s.begin(), s.end());
+  }
+  // blob16(N): u16 length then the bytes.
+  void blob16(const Bytes& p, size_t max) {
+    if (p.size() > max) {
+      ok = false;
+      return;
+    }
+    u16(static_cast<uint16_t>(p.size()));
+    raw(p);
+  }
+  // A u8 count that must lie in [min, max].
+  void count(size_t n, size_t min, size_t max) {
+    if (n < min || n > max) {
+      ok = false;
+      return;
+    }
+    u8(static_cast<uint8_t>(n));
+  }
+  Bytes done() { return ok ? std::move(b) : Bytes{}; }
+};
+
+// Reads a message; the first failure sticks and every later read gives zero.
+struct Reader {
+  std::span<const uint8_t> b;
+  size_t off = 0;
+  bool ok = true;
+
+  explicit Reader(std::span<const uint8_t> bytes) : b(bytes) {}
+
+  const uint8_t* take(size_t n) {
+    if (!ok) return nullptr;
+    if (n > b.size() - off) {
+      ok = false;
+      return nullptr;
+    }
+    const uint8_t* p = b.data() + off;
+    off += n;
+    return p;
+  }
+  uint64_t le(size_t n) {
+    const uint8_t* p = take(n);
+    if (!p) return 0;
+    uint64_t v = 0;
+    for (size_t i = 0; i < n; ++i) v |= static_cast<uint64_t>(p[i]) << (8 * i);
+    return v;
+  }
+  uint8_t u8() { return static_cast<uint8_t>(le(1)); }
+  uint16_t u16() { return static_cast<uint16_t>(le(2)); }
+  uint32_t u32() { return static_cast<uint32_t>(le(4)); }
+  uint64_t u64() { return le(8); }
+  template <size_t N>
+  void fixed(std::array<uint8_t, N>* out) {
+    const uint8_t* p = take(N);
+    if (p) std::copy(p, p + N, out->begin());
+  }
+  void fail() { ok = false; }
+  std::string str(size_t max) {
+    size_t n = u8();
+    if (!ok) return {};
+    if (n > max) {
+      fail();
+      return {};
+    }
+    const uint8_t* p = take(n);
+    return p ? std::string(reinterpret_cast<const char*>(p), n) : std::string();
+  }
+  Bytes blob16(size_t max) {
+    size_t n = u16();
+    if (!ok) return {};
+    if (n > max) {
+      fail();
+      return {};
+    }
+    const uint8_t* p = take(n);
+    return p ? Bytes(p, p + n) : Bytes();
+  }
+  size_t count(size_t min, size_t max) {
+    size_t n = u8();
+    if (!ok) return 0;
+    if (n < min || n > max) {
+      fail();
+      return 0;
+    }
+    return n;
+  }
+  Bytes rest() {
+    const size_t n = b.size() - off;
+    const uint8_t* p = take(n);
+    return p ? Bytes(p, p + n) : Bytes();
+  }
+  // True when every read succeeded and no byte is left.
+  bool done() const { return ok && off == b.size(); }
+};
+
+template <class T, class F>
+std::optional<T> DecodeWith(std::span<const uint8_t> bytes, F f) {
+  Reader r(bytes);
+  T m{};
+  f(r, m);
+  if (!r.done()) return std::nullopt;
+  return m;
+}
+
+template <size_t N>
+bool AllZero(const std::array<uint8_t, N>& a) {
+  uint8_t acc = 0;
+  for (uint8_t c : a) acc |= c;
+  return acc == 0;
+}
+
+// ---- shared pieces ----
+void WriteProps(Writer& w, const std::vector<Prop>& ps) {
+  w.count(ps.size(), 0, kMaxProps);
+  for (const Prop& p : ps) {
+    w.u16(p.prop_id);
+    w.u8(p.op);
+    w.u8(p.type);
+    w.raw(p.raw);
+  }
+}
+std::vector<Prop> ReadProps(Reader& r) {
+  size_t n = r.count(0, kMaxProps);
+  std::vector<Prop> ps(n);
+  for (Prop& p : ps) {
+    p.prop_id = r.u16();
+    p.op = r.u8();
+    p.type = r.u8();
+    r.fixed(&p.raw);
+  }
+  return ps;
+}
+void WriteViews(Writer& w, const std::vector<View>& vs) {
+  w.count(vs.size(), 0, kMaxU8Count);
+  for (const View& v : vs) {
+    w.u32(v.view_id);
+    WriteProps(w, v.props);
+  }
+}
+std::vector<View> ReadViews(Reader& r) {
+  size_t n = r.count(0, kMaxU8Count);
+  std::vector<View> vs;
+  for (size_t i = 0; i < n && r.ok; ++i) {
+    View v;
+    v.view_id = r.u32();
+    v.props = ReadProps(r);
+    vs.push_back(std::move(v));
+  }
+  return vs;
+}
+void WriteBoardPage(Writer& w, const BoardPage& p) {
+  w.u32(p.view_id);
+  w.u16(p.rating_prop);
+  w.u32(p.total);
+  w.count(p.rows.size(), 0, kMaxBoardRows);
+  for (const BoardRow& row : p.rows) {
+    w.u32(row.rank);
+    w.u64(row.xuid);
+    w.str(row.name, kMaxName);
+    WriteProps(w, row.props);
+  }
+}
+BoardPage ReadBoardPage(Reader& r) {
+  BoardPage p;
+  p.view_id = r.u32();
+  p.rating_prop = r.u16();
+  p.total = r.u32();
+  size_t n = r.count(0, kMaxBoardRows);
+  for (size_t i = 0; i < n && r.ok; ++i) {
+    BoardRow row;
+    row.rank = r.u32();
+    row.xuid = r.u64();
+    row.name = r.str(kMaxName);
+    row.props = ReadProps(r);
+    p.rows.push_back(std::move(row));
+  }
+  return p;
+}
+
+// ---- W2 header, padding, relay body ----
+void WriteUdpHeader(Writer& w, uint8_t kind) {
+  w.u32(kMagicUdp);
+  w.u8(kUdpVersion);
+  w.u8(kind);
+}
+void ReadUdpHeader(Reader& r, uint8_t kind) {
+  uint32_t magic = r.u32();
+  uint8_t ver = r.u8();
+  uint8_t k = r.u8();
+  if (r.ok && (magic != kMagicUdp || ver != kUdpVersion || k != kind)) r.fail();
+}
+void Pad(Writer& w) {
+  while (w.b.size() < kHelloSize) w.b.push_back(0);
+}
+void ReadPad(Reader& r, size_t n) {
+  const uint8_t* p = r.take(n);
+  if (!p) return;
+  for (size_t i = 0; i < n; ++i)
+    if (p[i] != 0) {
+      r.fail();
+      return;
+    }
+}
+template <class R>
+Bytes EncodeRelayLike(const R& m, uint8_t kind) {
+  Writer w;
+  WriteUdpHeader(w, kind);
+  w.raw(m.token);
+  w.u32(m.from);
+  w.u32(m.to);
+  w.u8(m.chan);
+  if (m.payload.size() > kMaxGamePayload) return {};
+  w.raw(m.payload);
+  return w.done();
+}
+template <class R>
+std::optional<R> DecodeRelayLike(std::span<const uint8_t> b, uint8_t kind) {
+  return DecodeWith<R>(b, [kind](Reader& r, R& m) {
+    ReadUdpHeader(r, kind);
+    r.fixed(&m.token);
+    m.from = r.u32();
+    m.to = r.u32();
+    m.chan = r.u8();
+    if (r.ok && r.b.size() - r.off > kMaxGamePayload) r.fail();
+    m.payload = r.rest();
+  });
+}
+bool PayloadFitsChan(uint8_t chan, size_t n) {
+  switch (chan) {
+    case 0:
+      return n >= 1 && n <= kMaxGamePayload;
+    case 1:
+    case 2:
+      return n == kProbePayload;
+    default:
+      return false;
+  }
+}
+
+std::array<uint8_t, 16> FrameMac(std::span<const uint8_t> key, uint8_t dir, uint8_t type, uint32_t seq,
+                                 std::span<const uint8_t> body) {
+  std::array<uint8_t, 16> mac{};
+  if (key.empty()) return mac;  // the handshake's zero mac
+  Bytes msg;
+  msg.reserve(6 + body.size());
+  msg.push_back(dir);
+  for (int i = 0; i < 4; ++i) msg.push_back(static_cast<uint8_t>(seq >> (8 * i)));
+  msg.push_back(type);
+  msg.insert(msg.end(), body.begin(), body.end());
+  return crypto::Mac16(key, msg);
+}
+
+}  // namespace
+
+bool Relay::PayloadFits() const { return PayloadFitsChan(chan, payload.size()); }
+bool Direct::PayloadFits() const { return PayloadFitsChan(chan, payload.size()); }
+
+// ---- W1 handshake ----
+Bytes Encode(const Hello& m) {
+  Writer w;
+  w.u32(kMagicTcp);
+  w.u16(m.proto);
+  w.str(m.build_id, kMaxBuildId);
+  w.raw(m.client_eph);
+  w.raw(m.client_nonce);
+  return w.done();
+}
+std::optional<Hello> DecodeHello(std::span<const uint8_t> b) {
+  return DecodeWith<Hello>(b, [](Reader& r, Hello& m) {
+    uint32_t magic = r.u32();
+    if (r.ok && magic != kMagicTcp) r.fail();
+    m.proto = r.u16();
+    m.build_id = r.str(kMaxBuildId);
+    r.fixed(&m.client_eph);
+    r.fixed(&m.client_nonce);
+  });
+}
+
+Bytes Encode(const Challenge& m) {
+  Writer w;
+  w.raw(m.server_eph);
+  w.raw(m.server_nonce);
+  w.raw(m.sig);
+  return w.done();
+}
+std::optional<Challenge> DecodeChallenge(std::span<const uint8_t> b) {
+  return DecodeWith<Challenge>(b, [](Reader& r, Challenge& m) {
+    r.fixed(&m.server_eph);
+    r.fixed(&m.server_nonce);
+    r.fixed(&m.sig);
+  });
+}
+
+Bytes Encode(const Refuse& m) {
+  Writer w;
+  w.u8(m.code);
+  w.str(m.text, kMaxRefuseText);
+  return w.done();
+}
+std::optional<Refuse> DecodeRefuse(std::span<const uint8_t> b) {
+  return DecodeWith<Refuse>(b, [](Reader& r, Refuse& m) {
+    m.code = r.u8();
+    m.text = r.str(kMaxRefuseText);
+  });
+}
+
+Bytes Encode(const Signin& m) {
+  Writer w;
+  w.raw(m.pubkey);
+  w.str(m.name, kMaxName);
+  w.u8(m.has_fp);
+  w.raw(m.fp);
+  w.raw(m.sig);
+  return w.done();
+}
+std::optional<Signin> DecodeSignin(std::span<const uint8_t> b) {
+  return DecodeWith<Signin>(b, [](Reader& r, Signin& m) {
+    r.fixed(&m.pubkey);
+    m.name = r.str(kMaxName);
+    m.has_fp = r.u8();
+    r.fixed(&m.fp);
+    r.fixed(&m.sig);
+  });
+}
+
+Bytes Encode(const Welcome& m) {
+  Writer w;
+  w.u32(m.number);
+  w.u64(m.xuid);
+  w.raw(m.udp_ticket);
+  w.u16(m.udp_port);
+  w.u8(m.heartbeat_s);
+  WriteViews(w, m.views);
+  w.count(m.boards.size(), 0, kMaxU8Count);
+  for (const BoardPage& p : m.boards) WriteBoardPage(w, p);
+  return w.done();
+}
+std::optional<Welcome> DecodeWelcome(std::span<const uint8_t> b) {
+  return DecodeWith<Welcome>(b, [](Reader& r, Welcome& m) {
+    m.number = r.u32();
+    m.xuid = r.u64();
+    r.fixed(&m.udp_ticket);
+    m.udp_port = r.u16();
+    m.heartbeat_s = r.u8();
+    m.views = ReadViews(r);
+    size_t n = r.count(0, kMaxU8Count);
+    for (size_t i = 0; i < n && r.ok; ++i) m.boards.push_back(ReadBoardPage(r));
+  });
+}
+
+// ---- W1 requests and replies ----
+Bytes Encode(const Ack& m) {
+  Writer w;
+  w.u32(m.req);
+  w.u8(m.status);
+  return w.done();
+}
+std::optional<Ack> DecodeAck(std::span<const uint8_t> b) {
+  return DecodeWith<Ack>(b, [](Reader& r, Ack& m) {
+    m.req = r.u32();
+    m.status = r.u8();
+  });
+}
+
+Bytes Encode(const RoomCreate& m) {
+  if (m.has_token > 1 || (m.has_token == 0 && !AllZero(m.token))) return {};
+  Writer w;
+  w.raw(m.sid);
+  w.u8(m.public_slots);
+  w.u8(m.private_slots);
+  w.u8(m.has_token);
+  w.raw(m.token);
+  w.blob16(m.record, kMaxRecord);
+  w.blob16(m.qos, kMaxQos);
+  return w.done();
+}
+std::optional<RoomCreate> DecodeRoomCreate(std::span<const uint8_t> b) {
+  return DecodeWith<RoomCreate>(b, [](Reader& r, RoomCreate& m) {
+    r.fixed(&m.sid);
+    m.public_slots = r.u8();
+    m.private_slots = r.u8();
+    m.has_token = r.u8();
+    r.fixed(&m.token);
+    if (r.ok && (m.has_token > 1 || (m.has_token == 0 && !AllZero(m.token)))) r.fail();
+    m.record = r.blob16(kMaxRecord);
+    m.qos = r.blob16(kMaxQos);
+  });
+}
+
+Bytes Encode(const RoomCreated& m) {
+  Writer w;
+  w.u32(m.req);
+  w.u8(m.status);
+  w.raw(m.token);
+  return w.done();
+}
+std::optional<RoomCreated> DecodeRoomCreated(std::span<const uint8_t> b) {
+  return DecodeWith<RoomCreated>(b, [](Reader& r, RoomCreated& m) {
+    m.req = r.u32();
+    m.status = r.u8();
+    r.fixed(&m.token);
+  });
+}
+
+Bytes Encode(const RoomSearch& m) {
+  Writer w;
+  w.count(m.max, 1, kMaxSearchRooms);
+  return w.done();
+}
+std::optional<RoomSearch> DecodeRoomSearch(std::span<const uint8_t> b) {
+  return DecodeWith<RoomSearch>(
+      b, [](Reader& r, RoomSearch& m) { m.max = static_cast<uint8_t>(r.count(1, kMaxSearchRooms)); });
+}
+
+Bytes Encode(const RoomList& m) {
+  Writer w;
+  w.u32(m.req);
+  w.count(m.rooms.size(), 0, kMaxU8Count);
+  for (const RoomEntry& e : m.rooms) {
+    w.raw(e.sid);
+    w.u32(e.host_number);
+    w.u8(e.filled);
+    w.u8(e.total);
+    w.u16(e.host_rtt_ms);
+    w.u8(e.verdict);
+    w.blob16(e.record, kMaxRecord);
+    w.blob16(e.qos, kMaxQos);
+  }
+  return w.done();
+}
+std::optional<RoomList> DecodeRoomList(std::span<const uint8_t> b) {
+  return DecodeWith<RoomList>(b, [](Reader& r, RoomList& m) {
+    m.req = r.u32();
+    size_t n = r.count(0, kMaxU8Count);
+    for (size_t i = 0; i < n && r.ok; ++i) {
+      RoomEntry e;
+      r.fixed(&e.sid);
+      e.host_number = r.u32();
+      e.filled = r.u8();
+      e.total = r.u8();
+      e.host_rtt_ms = r.u16();
+      e.verdict = r.u8();
+      e.record = r.blob16(kMaxRecord);
+      e.qos = r.blob16(kMaxQos);
+      m.rooms.push_back(std::move(e));
+    }
+  });
+}
+
+#define RPO_SID_ONLY(T)                                                                          \
+  Bytes Encode(const T& m) {                                                                     \
+    Writer w;                                                                                    \
+    w.raw(m.sid);                                                                                \
+    return w.done();                                                                             \
+  }                                                                                              \
+  std::optional<T> Decode##T(std::span<const uint8_t> b) {                                       \
+    return DecodeWith<T>(b, [](Reader& r, T& m) { r.fixed(&m.sid); });                           \
+  }
+RPO_SID_ONLY(RoomJoin)
+RPO_SID_ONLY(RoomLeave)
+RPO_SID_ONLY(RoomDelete)
+RPO_SID_ONLY(RoomStart)
+RPO_SID_ONLY(RoomEnd)
+#undef RPO_SID_ONLY
+
+Bytes Encode(const RoomJoined& m) {
+  Writer w;
+  w.u32(m.req);
+  w.u8(m.status);
+  w.raw(m.token);
+  return w.done();
+}
+std::optional<RoomJoined> DecodeRoomJoined(std::span<const uint8_t> b) {
+  return DecodeWith<RoomJoined>(b, [](Reader& r, RoomJoined& m) {
+    m.req = r.u32();
+    m.status = r.u8();
+    r.fixed(&m.token);
+  });
+}
+
+Bytes Encode(const RoomHeartbeat& m) {
+  Writer w;
+  w.raw(m.sid);
+  w.u8(m.filled);
+  w.blob16(m.qos, kMaxQos);
+  return w.done();
+}
+std::optional<RoomHeartbeat> DecodeRoomHeartbeat(std::span<const uint8_t> b) {
+  return DecodeWith<RoomHeartbeat>(b, [](Reader& r, RoomHeartbeat& m) {
+    r.fixed(&m.sid);
+    m.filled = r.u8();
+    m.qos = r.blob16(kMaxQos);
+  });
+}
+
+Bytes Encode(const StatsWrite& m) {
+  Writer w;
+  w.raw(m.write_id);
+  w.u64(m.xuid);
+  WriteViews(w, m.views);
+  return w.done();
+}
+std::optional<StatsWrite> DecodeStatsWrite(std::span<const uint8_t> b) {
+  return DecodeWith<StatsWrite>(b, [](Reader& r, StatsWrite& m) {
+    r.fixed(&m.write_id);
+    m.xuid = r.u64();
+    m.views = ReadViews(r);
+  });
+}
+
+Bytes Encode(const StatsRead& m) {
+  Writer w;
+  w.u64(m.xuid);
+  w.count(m.view_ids.size(), 0, kMaxU8Count);
+  for (uint32_t v : m.view_ids) w.u32(v);
+  return w.done();
+}
+std::optional<StatsRead> DecodeStatsRead(std::span<const uint8_t> b) {
+  return DecodeWith<StatsRead>(b, [](Reader& r, StatsRead& m) {
+    m.xuid = r.u64();
+    size_t n = r.count(0, kMaxU8Count);
+    for (size_t i = 0; i < n && r.ok; ++i) m.view_ids.push_back(r.u32());
+  });
+}
+
+Bytes Encode(const Stats& m) {
+  Writer w;
+  w.u32(m.req);
+  WriteViews(w, m.views);
+  return w.done();
+}
+std::optional<Stats> DecodeStats(std::span<const uint8_t> b) {
+  return DecodeWith<Stats>(b, [](Reader& r, Stats& m) {
+    m.req = r.u32();
+    m.views = ReadViews(r);
+  });
+}
+
+Bytes Encode(const BoardRead& m) {
+  Writer w;
+  w.u32(m.view_id);
+  w.u16(m.rating_prop);
+  w.u8(m.mode);
+  w.u32(m.start_rank);
+  w.u64(m.xuid);
+  w.count(m.rows, 1, kMaxBoardRows);
+  return w.done();
+}
+std::optional<BoardRead> DecodeBoardRead(std::span<const uint8_t> b) {
+  return DecodeWith<BoardRead>(b, [](Reader& r, BoardRead& m) {
+    m.view_id = r.u32();
+    m.rating_prop = r.u16();
+    m.mode = r.u8();
+    m.start_rank = r.u32();
+    m.xuid = r.u64();
+    m.rows = static_cast<uint8_t>(r.count(1, kMaxBoardRows));
+  });
+}
+
+Bytes Encode(const Board& m) {
+  Writer w;
+  w.u32(m.req);
+  WriteBoardPage(w, m.page);
+  return w.done();
+}
+std::optional<Board> DecodeBoard(std::span<const uint8_t> b) {
+  return DecodeWith<Board>(b, [](Reader& r, Board& m) {
+    m.req = r.u32();
+    m.page = ReadBoardPage(r);
+  });
+}
+
+Bytes Encode(const RttReport& m) {
+  Writer w;
+  w.u16(m.server_rtt_ms);
+  return w.done();
+}
+std::optional<RttReport> DecodeRttReport(std::span<const uint8_t> b) {
+  return DecodeWith<RttReport>(b, [](Reader& r, RttReport& m) { m.server_rtt_ms = r.u16(); });
+}
+
+Bytes Encode(const Ping&) { return {}; }
+std::optional<Ping> DecodePing(std::span<const uint8_t> b) {
+  return DecodeWith<Ping>(b, [](Reader&, Ping&) {});
+}
+
+Bytes Encode(const Pong& m) {
+  Writer w;
+  w.u32(m.req);
+  return w.done();
+}
+std::optional<Pong> DecodePong(std::span<const uint8_t> b) {
+  return DecodeWith<Pong>(b, [](Reader& r, Pong& m) { m.req = r.u32(); });
+}
+
+Bytes Encode(const Members& m) {
+  Writer w;
+  w.raw(m.sid);
+  w.raw(m.token);
+  w.u8(m.verdict);
+  w.count(m.members.size(), 1, kMaxMembers);
+  for (const Member& e : m.members) {
+    w.u32(e.number);
+    w.u64(e.xuid);
+    w.str(e.name, kMaxName);
+    w.u8(e.flags);
+    w.raw(e.ip);
+    w.u16(e.port);
+  }
+  return w.done();
+}
+std::optional<Members> DecodeMembers(std::span<const uint8_t> b) {
+  return DecodeWith<Members>(b, [](Reader& r, Members& m) {
+    r.fixed(&m.sid);
+    r.fixed(&m.token);
+    m.verdict = r.u8();
+    size_t n = r.count(1, kMaxMembers);
+    for (size_t i = 0; i < n && r.ok; ++i) {
+      Member e;
+      e.number = r.u32();
+      e.xuid = r.u64();
+      e.name = r.str(kMaxName);
+      e.flags = r.u8();
+      r.fixed(&e.ip);
+      e.port = r.u16();
+      m.members.push_back(std::move(e));
+    }
+  });
+}
+
+Bytes Encode(const RoomGone& m) {
+  Writer w;
+  w.raw(m.sid);
+  w.u8(m.reason);
+  return w.done();
+}
+std::optional<RoomGone> DecodeRoomGone(std::span<const uint8_t> b) {
+  return DecodeWith<RoomGone>(b, [](Reader& r, RoomGone& m) {
+    r.fixed(&m.sid);
+    m.reason = r.u8();
+  });
+}
+
+Bytes Encode(const Replaced&) { return {}; }
+std::optional<Replaced> DecodeReplaced(std::span<const uint8_t> b) {
+  return DecodeWith<Replaced>(b, [](Reader&, Replaced&) {});
+}
+
+// ---- W2 ----
+Bytes Encode(const Hello0& m) {
+  Writer w;
+  WriteUdpHeader(w, kKindHello0);
+  w.u32(m.number);
+  Pad(w);
+  return w.done();
+}
+std::optional<Hello0> DecodeHello0(std::span<const uint8_t> b) {
+  return DecodeWith<Hello0>(b, [](Reader& r, Hello0& m) {
+    ReadUdpHeader(r, kKindHello0);
+    m.number = r.u32();
+    ReadPad(r, kHelloSize - kUdpHeader - 4);
+  });
+}
+
+Bytes Encode(const Cookie& m) {
+  Writer w;
+  WriteUdpHeader(w, kKindCookie);
+  w.raw(m.cookie);
+  return w.done();
+}
+std::optional<Cookie> DecodeCookie(std::span<const uint8_t> b) {
+  return DecodeWith<Cookie>(b, [](Reader& r, Cookie& m) {
+    ReadUdpHeader(r, kKindCookie);
+    r.fixed(&m.cookie);
+  });
+}
+
+Bytes Encode(const Hello1& m) {
+  Writer w;
+  WriteUdpHeader(w, kKindHello1);
+  w.u32(m.number);
+  w.raw(m.cookie);
+  w.u32(m.counter);
+  w.raw(m.mac);
+  Pad(w);
+  return w.done();
+}
+std::optional<Hello1> DecodeHello1(std::span<const uint8_t> b) {
+  return DecodeWith<Hello1>(b, [](Reader& r, Hello1& m) {
+    ReadUdpHeader(r, kKindHello1);
+    m.number = r.u32();
+    r.fixed(&m.cookie);
+    m.counter = r.u32();
+    r.fixed(&m.mac);
+    ReadPad(r, kHelloSize - kUdpHeader - 4 - 16 - 4 - 16);
+  });
+}
+
+Bytes Encode(const HelloOk& m) {
+  Writer w;
+  WriteUdpHeader(w, kKindHelloOk);
+  w.u32(m.counter);
+  w.raw(m.ip);
+  w.u16(m.port);
+  return w.done();
+}
+std::optional<HelloOk> DecodeHelloOk(std::span<const uint8_t> b) {
+  return DecodeWith<HelloOk>(b, [](Reader& r, HelloOk& m) {
+    ReadUdpHeader(r, kKindHelloOk);
+    m.counter = r.u32();
+    r.fixed(&m.ip);
+    m.port = r.u16();
+  });
+}
+
+Bytes Encode(const UdpPing& m) {
+  Writer w;
+  WriteUdpHeader(w, kKindPing);
+  w.u32(m.number);
+  w.u32(m.t_ms);
+  w.raw(m.mac);
+  return w.done();
+}
+std::optional<UdpPing> DecodeUdpPing(std::span<const uint8_t> b) {
+  return DecodeWith<UdpPing>(b, [](Reader& r, UdpPing& m) {
+    ReadUdpHeader(r, kKindPing);
+    m.number = r.u32();
+    m.t_ms = r.u32();
+    r.fixed(&m.mac);
+  });
+}
+
+Bytes Encode(const UdpPong& m) {
+  Writer w;
+  WriteUdpHeader(w, kKindPong);
+  w.u32(m.t_ms);
+  return w.done();
+}
+std::optional<UdpPong> DecodeUdpPong(std::span<const uint8_t> b) {
+  return DecodeWith<UdpPong>(b, [](Reader& r, UdpPong& m) {
+    ReadUdpHeader(r, kKindPong);
+    m.t_ms = r.u32();
+  });
+}
+
+Bytes Encode(const Relay& m) { return EncodeRelayLike(m, kKindRelay); }
+Bytes Encode(const Direct& m) { return EncodeRelayLike(m, kKindDirect); }
+std::optional<Relay> DecodeRelay(std::span<const uint8_t> b) { return DecodeRelayLike<Relay>(b, kKindRelay); }
+std::optional<Direct> DecodeDirect(std::span<const uint8_t> b) { return DecodeRelayLike<Direct>(b, kKindDirect); }
+
+// ---- W1 frames ----
+Bytes Frame(std::span<const uint8_t> key, uint8_t dir, uint8_t type, uint32_t seq, std::span<const uint8_t> body) {
+  if (body.size() > kMaxFrameBody) return {};
+  Writer w;
+  w.u32(static_cast<uint32_t>(kFrameOverhead + body.size()));
+  w.u8(type);
+  w.u32(seq);
+  w.raw(body);
+  w.raw(FrameMac(key, dir, type, seq, body));
+  return w.done();
+}
+
+std::optional<FrameView> Unframe(std::span<const uint8_t> key, uint8_t dir, uint32_t want_seq,
+                                 std::span<const uint8_t> bytes, FrameError* error) {
+  FrameError dummy;
+  FrameError& err = error ? *error : dummy;
+  if (bytes.size() < 4) {
+    err = FrameError::kShort;
+    return std::nullopt;
+  }
+  const uint32_t len = static_cast<uint32_t>(bytes[0]) | static_cast<uint32_t>(bytes[1]) << 8 |
+                       static_cast<uint32_t>(bytes[2]) << 16 | static_cast<uint32_t>(bytes[3]) << 24;
+  if (len < kFrameOverhead || len > kMaxFrame || bytes.size() - 4 != len) {
+    err = FrameError::kLen;
+    return std::nullopt;
+  }
+  FrameView v;
+  v.type = bytes[4];
+  v.seq = static_cast<uint32_t>(bytes[5]) | static_cast<uint32_t>(bytes[6]) << 8 |
+          static_cast<uint32_t>(bytes[7]) << 16 | static_cast<uint32_t>(bytes[8]) << 24;
+  v.body = bytes.subspan(9, len - kFrameOverhead);
+  const std::array<uint8_t, 16> want = FrameMac(key, dir, v.type, v.seq, v.body);
+  uint8_t diff = 0;
+  for (size_t i = 0; i < 16; ++i) diff |= static_cast<uint8_t>(want[i] ^ bytes[bytes.size() - 16 + i]);
+  if (diff != 0) {
+    err = FrameError::kMac;
+    return std::nullopt;
+  }
+  if (v.seq != want_seq) {
+    err = FrameError::kSeq;
+    return std::nullopt;
+  }
+  err = FrameError::kNone;
+  return v;
+}
+
+// ---- rp::meet::Record as a blob ----
+Bytes EncodeRecord(const rp::meet::Record& record) {
+  if (record.size() > kMaxRecordPairs) return {};
+  Writer w;
+  w.u16(static_cast<uint16_t>(record.size()));
+  for (const auto& [key, value] : record) {
+    if (key.size() > 255 || value.size() > kMaxRecord) return {};
+    w.u8(static_cast<uint8_t>(key.size()));
+    w.b.insert(w.b.end(), key.begin(), key.end());
+    w.u16(static_cast<uint16_t>(value.size()));
+    w.b.insert(w.b.end(), value.begin(), value.end());
+    if (w.b.size() > kMaxRecord) return {};
+  }
+  return w.done();
+}
+
+std::optional<rp::meet::Record> DecodeRecord(std::span<const uint8_t> bytes) {
+  if (bytes.size() > kMaxRecord) return std::nullopt;
+  Reader r(bytes);
+  rp::meet::Record out;
+  const size_t n = r.u16();
+  if (!r.ok || n > kMaxRecordPairs) return std::nullopt;
+  for (size_t i = 0; i < n; ++i) {
+    const size_t klen = r.u8();
+    const uint8_t* k = r.take(klen);
+    const size_t vlen = r.u16();
+    const uint8_t* v = r.take(vlen);
+    if (!r.ok) return std::nullopt;
+    std::string key(reinterpret_cast<const char*>(k), klen);
+    if (out.count(key) != 0) return std::nullopt;  // a repeated key
+    out.emplace(std::move(key), std::string(reinterpret_cast<const char*>(v), vlen));
+  }
+  if (!r.done()) return std::nullopt;
+  return out;
+}
+
+}  // namespace doa4::rpo::wire

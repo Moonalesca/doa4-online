@@ -98,6 +98,7 @@ set(DEADORALIVE4_SOURCES
     src/retail/rp_gap.cpp
     src/retail/rp_hash.cpp
     src/retail/rpo_crypto.cpp
+    src/retail/rpo_wire.cpp
 )
 
 if(WIN32)

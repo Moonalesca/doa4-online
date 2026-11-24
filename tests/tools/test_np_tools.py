@@ -8727,6 +8727,59 @@ def test_rp_compare_reads_only(root):
           f"{sorted(before)!r} {sorted(after)!r}")
 
 
+# The real-online wire codec's vector table (Task 8): tests/host/rpo_wire_vectors.inc is generated from the Go side's
+# server/testdata/wire_vectors.json by tools/rpo_vectors_to_inc.py. Module-level paths, so a single-check driver can
+# point the check at an altered copy (its positive control).
+RPO_VECTORS_JSON = os.path.normpath(os.path.join(HERE, "..", "..", "server", "testdata", "wire_vectors.json"))
+RPO_WIRE_INC = os.path.normpath(os.path.join(HERE, "..", "host", "rpo_wire_vectors.inc"))
+
+
+def test_rpo_wire_vectors_inc(root):
+    # The .inc in the tree equals a fresh generation from the vector file (the C++ codec's table and the Go side's
+    # vectors cannot drift); a CRLF and an LF copy of the vector file give the same bytes (a Windows checkout may turn
+    # LF into CRLF, ledger R8); the command line writes exactly the file it is given; a vector file without its
+    # handshake entry is refused and writes nothing.
+    gen = load("rpo_vectors_to_inc")
+    with open(RPO_VECTORS_JSON, "rb") as f:
+        raw = f.read()
+    with open(RPO_WIRE_INC, "rb") as f:
+        tree = f.read().replace(b"\r\n", b"\n")  # a checkout with core.autocrlf writes the .inc with CRLF
+    fresh = gen.generate(raw).encode("ascii")
+    check(tree == fresh, f"rpo_wire_vectors.inc: {RPO_WIRE_INC} differs from a fresh generation from {RPO_VECTORS_JSON} "
+          f"({len(tree)} and {len(fresh)} bytes); regenerate with tools/rpo_vectors_to_inc.py")
+    lf = raw.replace(b"\r\n", b"\n")
+    crlf = lf.replace(b"\n", b"\r\n")
+    check(b"\r" not in lf and crlf.count(b"\r\n") == lf.count(b"\n") > 100,
+          "rpo_wire_vectors.inc: the LF and CRLF copies of the vector file are what they claim to be")
+    check(gen.generate(crlf).encode("ascii") == gen.generate(lf).encode("ascii") == fresh,
+          "rpo_wire_vectors.inc: the CRLF and the LF vector file give the same .inc")
+    check(b'\n    {"handshake.ping_frame", 0x43, 1, 41,\n' in fresh and b'{"handshake", ' not in fresh
+          and fresh.count(b"\n    {\"") == 38 + 2,
+          "rpo_wire_vectors.inc: the handshake entry is the two frame rows, not a message row (38 message rows)")
+    folder = os.path.join(root, "gen")
+    os.makedirs(folder)
+    src = os.path.join(folder, "v.json")
+    with open(src, "wb") as f:
+        f.write(crlf)
+    out = os.path.join(folder, "out.inc")
+    tool = os.path.join(TOOLS, "rpo_vectors_to_inc.py")
+    r = subprocess.run([sys.executable, "-I", "-B", tool, src, out], capture_output=True)
+    with open(out, "rb") as f:
+        written = f.read()
+    check(r.returncode == 0 and written == fresh and sorted(os.listdir(folder)) == ["out.inc", "v.json"],
+          f"rpo_vectors_to_inc.py: exit 0 and the .inc written, nothing else in the folder: {r.returncode} {r.stderr!r} "
+          f"{sorted(os.listdir(folder))!r}")
+    bad = os.path.join(folder, "bad.json")
+    entries = [e for e in gen.json.loads(raw) if e["name"] != "handshake"]
+    with open(bad, "wb") as f:
+        f.write(gen.json.dumps(entries).encode("ascii"))
+    out2 = os.path.join(folder, "out2.inc")
+    r2 = subprocess.run([sys.executable, "-I", "-B", tool, bad, out2], capture_output=True)
+    check(r2.returncode == 1 and b"no handshake entry" in r2.stderr and not os.path.exists(out2),
+          f"rpo_vectors_to_inc.py: a vector file without the handshake entry is refused, nothing written: "
+          f"{r2.returncode} {r2.stderr!r}")
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     only = os.environ.get("NP_TOOLS_ONLY")  # a probe's fast route: run the tests whose name contains this text (the full run is the default)
