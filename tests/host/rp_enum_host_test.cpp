@@ -409,15 +409,19 @@ int main() {
     CHECK((se::Writes(bad, se::CheckRequest(bad, true, true), made, 0x540) ==
            std::vector<se::Write>{{0x8341F3C0, 0}, {0x7001FF50, 0}}));
   }
-  {  // the look-around fix round (R168): the block keeper returns the block kept for that handle pointer before (the
-     // one to free), and keeps the new one; another handle pointer has its own
+  {  // the look-around fix round (R168) and the final review's m4: the block keeper keeps the TWO most recent blocks
+     // per handle pointer and returns the block of the create before last (the one to free), so the block the game may
+     // still read after this create (the previous create's) stays allocated; another handle pointer has its own.
+     // Re-pinned (m4): the old rows expected block 1 at the 2nd Replace and block 2 at the 3rd.
     se::BlockKeeper keeper;
-    CHECK(!keeper.Replace(0x4053F4C0, 0x3016B000).has_value());                                     // first: nothing
-    CHECK(keeper.Replace(0x4053F4C0, 0x3016F000) == std::optional<uint32_t>(0x3016B000u));          // second: block 1
-    CHECK(keeper.Replace(0x4053F4C0, 0x30173000) == std::optional<uint32_t>(0x3016F000u));          // third: block 2
-    CHECK(!keeper.Replace(0x8341F3C0, 0x30177000).has_value());                                     // another handle
-    CHECK(keeper.Replace(0x4053F4C0, 0x3017B000) == std::optional<uint32_t>(0x30173000u));          // the first's own
-    CHECK(keeper.Replace(0x8341F3C0, 0x3017F000) == std::optional<uint32_t>(0x30177000u));
+    CHECK(!keeper.Replace(0x4053F4C0, 0x3016B000).has_value());                                     // 1st: nothing
+    CHECK(!keeper.Replace(0x4053F4C0, 0x3016F000).has_value());                                     // 2nd: nothing
+    CHECK(!keeper.Replace(0x8341F3C0, 0x30177000).has_value());                                     // another: 1st
+    CHECK(keeper.Replace(0x4053F4C0, 0x30173000) == std::optional<uint32_t>(0x3016B000u));          // 3rd: block 1
+    CHECK(!keeper.Replace(0x8341F3C0, 0x3017F000).has_value());                                     // another: 2nd
+    CHECK(keeper.Replace(0x4053F4C0, 0x3017B000) == std::optional<uint32_t>(0x3016F000u));          // 4th: block 2
+    CHECK(keeper.Replace(0x8341F3C0, 0x30183000) == std::optional<uint32_t>(0x30177000u));          // another: 3rd
+    CHECK(keeper.Replace(0x4053F4C0, 0x30187000) == std::optional<uint32_t>(0x30173000u));          // 5th: block 3
   }
   {  // the log line
     se::Report ok;

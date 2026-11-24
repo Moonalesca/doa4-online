@@ -55,12 +55,15 @@
 // the stats read's rank. total_view_rows stays num_rows (with one player the board's clamp, sub_824BC1C8, keeps every
 // page at pivot 1).
 //
-// The look-around fix round (R168, recon-R3 Q3): BlockKeeper keeps, per handle pointer, the block of the last create
-// made on it; rp_live.cpp frees the one kept before at the NEXT create on the same handle pointer, never at the
-// handle's close, because the game reads the rows after its NtClose (sub_824BBF60 and sub_824A8978 run after
-// sub_8243EFE8 has closed the handle). The next create is safe by sub_8243EDA8's order (create, then free its copy at
-// obj+48, then allocate a new one): inferred from that order, not traced in a run. So at most one block per handle
-// pointer stays allocated (the header's "never freed" above holds until that pointer's next create).
+// The look-around fix round (R168, recon-R3 Q3): BlockKeeper keeps, per handle pointer, the blocks of the last TWO
+// creates made on it (final review m4); rp_live.cpp frees the block of the create before last at a create on the same
+// handle pointer, never at the handle's close, because the game reads the rows after its NtClose (sub_824BBF60 and
+// sub_824A8978 run after sub_8243EFE8 has closed the handle). Freeing only the create-before-last's block does not rest
+// on sub_8243EDA8's order (create, then free its copy at obj+48, then allocate a new one; inferred, not traced in a
+// run): the previous create's block, which the game's copy may still point into until that free, stays allocated, so no
+// allocation between our free and the game's (a deferred message's copy) can reuse a block the board reads. So at most
+// two blocks per handle pointer stay allocated (the header's "never freed" above holds until that pointer's create
+// after next).
 #pragma once
 
 #include <cstddef>
@@ -161,22 +164,28 @@ struct Write {
 // order, xam_user.cc:1770-1772).
 inline std::vector<Write> Writes(const Request& r, const Check& c, const std::optional<Made>& made, uint32_t size);
 
-// The look-around fix round (R168): the results block kept per handle pointer (the game's enumerator object's +0, e.g.
-// 0x4053F4C0), so that a create frees the block of the previous create on the same handle pointer (see the header).
+// The look-around fix round (R168; final review m4): the results blocks kept per handle pointer (the game's enumerator
+// object's +0, e.g. 0x4053F4C0), the last two creates', so that a create frees the block of the create before last on
+// the same handle pointer (see the header).
 // Not thread-safe: rp_live.cpp keeps one in its State under State::mu.
 class BlockKeeper {
  public:
-  // Keeps `block` for `handle_ptr`; returns the block kept for it before (to free), or no value.
+  // Keeps `block` for `handle_ptr` beside the block of its previous create; returns the block of the create before
+  // last (to free), or no value (the 1st and 2nd creates on a handle pointer).
   std::optional<uint32_t> Replace(uint32_t handle_ptr, uint32_t block) {
-    const auto [it, inserted] = kept_.try_emplace(handle_ptr, block);
-    if (inserted) return std::nullopt;
-    const uint32_t before = it->second;
-    it->second = block;
-    return before;
+    Kept& k = kept_[handle_ptr];
+    const std::optional<uint32_t> before_last = k.older;
+    k.older = k.newer;
+    k.newer = block;
+    return before_last;
   }
 
  private:
-  std::map<uint32_t, uint32_t> kept_;
+  struct Kept {
+    std::optional<uint32_t> newer;  // the last create's block
+    std::optional<uint32_t> older;  // the create before it
+  };
+  std::map<uint32_t, Kept> kept_;
 };
 
 // ---- the definitions (header-only: the game's CMakeLists.txt lists each retail source, and this round adds none) ----

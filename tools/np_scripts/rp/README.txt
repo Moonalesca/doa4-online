@@ -226,8 +226,8 @@ first row with no count check, so "skip stats_rows" makes Survival crash under -
 From the look-around fix round (src/retail/rp_enum.h): for a by-rank create (type 1 or 2) each row's rank is the store
 row's rank when it is above 0, else 1 (U7: the WORLD RANKING boards ask for the top page again until row 0's rank is 1);
 type 0 (by id) and type 3 (by rating) keep the stats read's rank. The results block of a create is kept per handle
-pointer and freed at the next create on the same handle pointer, never at the handle's NtClose (the game reads the rows
-after it; R168).
+pointer and freed at the create after next on the same handle pointer, never at the handle's NtClose (the game reads the
+rows after it; R168; final review m4: the last two creates' blocks stay kept).
 From the look-around fix round (U1/U5, src/retail/rp_verify.h; rulings LR1, LR2), one more skippable name: string_verify
 answers XStringVerify (XLiveBase 0xFC message 0x0005000D: DOA4's schema index 0x0D = ordinal 0x0801), the check the game
 makes of every comment, lobby message and session name: every string the request names is accepted (an HRESULT 0
@@ -285,8 +285,9 @@ From Task 13: "stand-in stats_enum: title=0x<8 hex> type=<n> pivot=<16 hex> rows
 title=0x00000000 type=0 pivot=0009000000000001 rows=10 specs=1 @82C4E1E8 views=[0x00000003:1,2,3] size=0x540
 results=@40001000 row=0009000000000001 shape=rows handle=0xF8000048 -> 0x0 from_store=none" (views when the specs
 were read, size when it was computed); the SDK's own line for the call carries nine values (r3 to r10, then the pivot's
-high half) and ends "standin". From the look-around fix round (R168), a create that frees the previous create's block on
-the same handle pointer follows its line with "stand-in stats_enum: freed @<8 hex> of handle @<8 hex>".
+high half) and ends "standin". From the look-around fix round (R168), a create that frees the block of the create
+before last (final review m4) on the same handle pointer follows its line with "stand-in stats_enum: freed @<8 hex> of
+handle @<8 hex>".
 From rp11a the stats_read line ends " from_store=[0x<view 8 hex>:<id 16 hex> rank=<n> rating=<n>, ...]" (every row the
 store gave) or " from_store=none" (with " (no store)" or " (DOA4_RP_STATS=empty)" when that is why), followed, only
 when there is one, by " bad_files=[0x<view 8 hex>:<id 16 hex> <malformed|unreadable>, ...]": every asked view whose
