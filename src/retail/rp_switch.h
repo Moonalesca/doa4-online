@@ -21,7 +21,24 @@
 //   DOA4_RP_ANSWERS       a file of answers to skip or add (rp_answers.h), read with `on` only. A file that cannot be read
 //                         or does not parse refuses the switch, the problem naming the file and the line.
 // INDEX, NAME, DIR, PING, POKE, STATS and ANSWERS are read only with `on`, DIAG with `log` or `on`; otherwise they are
-// ignored. Any invalid or
+// ignored.
+//
+// Real online, milestone 1 (plan Task 12, rulings R76-R77): `DOA4_RP=online` is the DOA ONLINE mode on the real server
+// (rpo_live.h). It needs neither DOA4_RP_INDEX nor DOA4_RP_DIR: the proof's own variables (INDEX, NAME, DIR, PING,
+// POKE, STATS, ANSWERS, DIAG) are ignored under it (Switch::ignored names each that was set; AtStart logs one line
+// each), DOA4_RP_HASH_SESSION keeps its meaning, and these are read under `online` only:
+//   DOA4_RPO_SERVER       host:port. host: an IPv4 address (four decimal numbers 0 to 255, no leading zero; a value of
+//                         digits and dots only is read as one) or a name (letters, digits, '-' and '.', labels of 1 to
+//                         63, no label starting or ending with '-', at most 253 bytes); port 1 to 65535. Unset: the
+//                         built-in rpo_config.h kServerHost / kServerPort (an empty built-in host: no server, the start
+//                         is offline with no connection attempt).
+//   DOA4_RPO_KEY          64 hex digits (either case): the server's Ed25519 public key. Unset: kServerKey.
+//   DOA4_RPO_UDP_PORT     1024 to 65535 (default 7240): the carrier's UDP port (Task 13 on).
+//   DOA4_RPO_ALLOW_PRIVATE, DOA4_RPO_BLOCK_DIRECT   unset or 1 (Tasks 13 on).
+// `off` is kOff in every build. In a build with the DOA4_RPO_TEST_BUILD define an unset DOA4_RP is `online` (plan
+// D22); without it an unset DOA4_RP is kOff.
+//
+// Any invalid or
 // missing value gives a refused switch: kOff with every value at its default (except hash_session, which a valid
 // DOA4_RP_HASH_SESSION=1 keeps) and `problem` naming each variable at fault; the game logs one line and runs as the
 // base build.
@@ -40,17 +57,20 @@
 // "<seq> f=<frame> " prefix and are flushed when written.
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "rp_answers.h"
 
 namespace doa4::rp {
 
-enum class Mode { kOff, kLog, kOn };
+enum class Mode { kOff, kLog, kOn, kOnline };
 
 struct Switch {
   Mode mode = Mode::kOff;
@@ -64,6 +84,16 @@ struct Switch {
   bool diag = false;                     // DOA4_RP_DIAG=1, with kLog or kOn
   std::string answers_file;              // DOA4_RP_ANSWERS as given, with kOn; empty: none
   Answers answers;                       // the file's answers (empty without a file)
+  // kOnline only (else at these defaults, never read from the environment):
+  std::string rpo_host;                  // DOA4_RPO_SERVER's host, else rpo_config.h kServerHost
+  uint16_t rpo_port = 0;                 // DOA4_RPO_SERVER's port, else kServerPort
+  bool rpo_server_given = false;         // DOA4_RPO_SERVER was set
+  std::array<uint8_t, 32> rpo_key{};     // DOA4_RPO_KEY, else kServerKey
+  bool rpo_key_given = false;            // DOA4_RPO_KEY was set
+  uint16_t rpo_udp_port = 7240;          // DOA4_RPO_UDP_PORT
+  bool rpo_allow_private = false;        // DOA4_RPO_ALLOW_PRIVATE=1
+  bool rpo_block_direct = false;         // DOA4_RPO_BLOCK_DIRECT=1
+  std::vector<std::string> ignored;      // the proof's variables set beside `online` (not read), in a fixed order
   std::string problem;                   // empty when valid
 };
 
@@ -79,9 +109,21 @@ const Switch& Get();
 
 // The game build only (rp_log.cpp): prints the start-up lines (the audio_mute value, a refusal, the mode) and, with
 // kLog or kOn, opens live_calls.log and installs the SDK's Live-call log hook. Called once, before any guest code runs.
-void AtStart();
+// kOnline (Task 12): in a session process (`session_process`, a hand-off was read) one refusal line and the base build;
+// else <user_data>/online/rpo.log (cut to its last 1 MB, rpo_live.h CutLog) in place of live_calls.log, opened for
+// append, then the hooks as under kOn (rp_live.h Install); a log that cannot be opened: one line, the base build.
+// `user_data` is the app's UserData() (the player's root, also in a session process).
+void AtStart(const std::filesystem::path& user_data, bool session_process);
+
+// The game build only (rp_log.cpp), kOnline: called once from the app's OnPostSetup right after SetUpSuits(): when
+// rpo_live.h RunsAtPostSetup says so (kOnline, not a session process, rpo.log open), rpo::live::AtPostSetup (the
+// identity, the bounded sign-in) with the start's lines into the game log and rpo.log, then the lifted line when the
+// block is lifted. Before any guest code runs.
+void OnlineStart(const std::filesystem::path& user_data, bool session_process);
 
 // The game build only (rp_log.cpp): true once AtStart has opened live_calls.log, which lifts the DOA ONLINE block.
+// kOnline: true once rpo.log is open AND the start answers (rpo_live.h LiftedFor: an online or offline start; never in
+// a start that refused, in a session process, or before OnlineStart).
 bool Lifted();
 
 // The game build only (rp_log.cpp): writes the fold's pending counts (nothing when the log is not open; a second call

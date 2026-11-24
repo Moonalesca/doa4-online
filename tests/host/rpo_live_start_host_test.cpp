@@ -1,0 +1,490 @@
+// Host test for the DOA ONLINE mode's start (src/retail/rpo_live.h, rpo_live.cpp; plan Task 12, rulings R75-R78,
+// PR-12a..i), against the Task 10 fake server (rpo_fake_server.h, 127.0.0.1:0 only). Built and run by
+// run_rpo_live_start_test.bat.
+//
+// Part 1, the process's values BEFORE any start or reset (the production initialisers, #0850).
+// Part 2, the pure decisions: paths, ReportFor, IdentityRefusal, ConfigFor, RunsAtPostSetup, Answers, LiftedFor,
+// BlocksLobby, the hook answers, TabLineFor, TimedText, CutLog.
+// Part 3, AtPostSetup in one temp user folder, in sequence: an online start (the fake's number lands in the identity
+// file), then a silent fake (kOffline with the no-answer text within 4.2 s, Xuid() the cached number's), a REFUSE code 2,
+// a CHALLENGE signed by another key, the empty built-in host (no connection); a new folder that never signed in; the
+// three identity errors (kRefusedToStart with the exact texts, the bytes unchanged, no connection); the notice.
+// Temp folders live under %TEMP%\doa4_rpo_live_start_test_<pid>\ and are removed at the end (only what this test made).
+
+#include "rpo_fake_server.h"
+
+#include "../../src/retail/rpo_addr.h"
+#include "../../src/retail/rpo_config.h"
+#include "../../src/retail/rpo_live.h"
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <mutex>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#include <process.h>
+
+static int g_checks = 0;
+static int g_failures = 0;
+#define CHECK(cond)                                               \
+  do {                                                            \
+    ++g_checks;                                                   \
+    if (!(cond)) {                                                \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      std::fflush(stdout);                                        \
+      ++g_failures;                                               \
+    }                                                             \
+  } while (0)
+
+namespace fs = std::filesystem;
+namespace live = doa4::rpo::live;
+using doa4::rp::Mode;
+using doa4::rp::Switch;
+using doa4::rpo::Client;
+using doa4::rpo::IdentityError;
+using doa4::rpo::SignIn;
+using live::Start;
+using live::StartReport;
+using Env = std::map<std::string, std::string>;
+using Clock = std::chrono::steady_clock;
+
+static Switch Parsed(const Env& env) {
+  return doa4::rp::Parse([&env](const char* name) -> std::string {
+    const auto it = env.find(name);
+    return it == env.end() ? std::string() : it->second;
+  });
+}
+
+static std::string Hex(const doa4::rpo::crypto::Key32& k) {
+  static const char kHex[] = "0123456789abcdef";
+  std::string s;
+  for (uint8_t b : k) {
+    s += kHex[b >> 4];
+    s += kHex[b & 15];
+  }
+  return s;
+}
+
+static std::string ReadAll(const fs::path& p) {
+  std::ifstream in(p, std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+static void WriteAll(const fs::path& p, const std::string& bytes) {
+  std::ofstream out(p, std::ios::binary | std::ios::trunc);
+  out << bytes;
+}
+
+// The fixtures' paths and folders, derived here and never through the code under test (a stub's empty path must not
+// throw out of the run, T1.7): <ud>/online/identity is the identity file's place (rpo_live.h IdentityFile).
+static fs::path Idf(const fs::path& ud) { return ud / "online" / "identity"; }
+static void Mkdirs(const fs::path& p) {
+  std::error_code ec;
+  fs::create_directories(p, ec);
+}
+static bool IsEmptyDir(const fs::path& p) {
+  std::error_code ec;
+  return fs::is_directory(p, ec) && fs::is_empty(p, ec) && !ec;
+}
+
+static std::string Utf8(const fs::path& p) {
+  const std::u8string u = p.u8string();
+  return std::string(u.begin(), u.end());
+}
+
+struct Lines {
+  std::mutex mu;
+  std::vector<std::string> lines;
+  doa4::rpo::Log Sink() {
+    return [this](const std::string& l) {
+      std::lock_guard<std::mutex> lock(mu);
+      lines.push_back(l);
+    };
+  }
+  std::vector<std::string> Take() {
+    std::lock_guard<std::mutex> lock(mu);
+    std::vector<std::string> out;
+    out.swap(lines);
+    return out;
+  }
+};
+
+static bool Has(const std::vector<std::string>& lines, const std::string& line) {
+  for (const auto& l : lines) {
+    if (l == line) return true;
+  }
+  return false;
+}
+
+static bool AnyHolds(const std::vector<std::string>& lines, const std::string& part) {
+  for (const auto& l : lines) {
+    if (l.find(part) != std::string::npos) return true;
+  }
+  return false;
+}
+
+static long long Ms(Clock::time_point a, Clock::time_point b) {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+}
+
+// ---- part 1: before any start or reset ----
+static void InitialValues() {
+  CHECK(!live::Started().has_value());
+  CHECK(!live::Online());
+  CHECK(live::Number() == 0);
+  CHECK(live::Xuid() == live::kNeverSignedInXuid);
+  CHECK(live::Name().empty());
+  CHECK(live::ProcessClient() == nullptr);
+  CHECK(live::TabLine().empty());
+  std::string text = "unchanged";
+  live::NoteSigninUi();  // no start: nothing is asked for
+  CHECK(!live::TakeNotice(&text) && text == "unchanged");
+}
+
+// ---- part 2: the pure decisions ----
+static void Pure(const fs::path& root) {
+  // the paths (the caller's folder, then online/)
+  const fs::path u = root / "pure_ud";
+  CHECK(live::IdentityFile(u) == u / "online" / "identity");
+  CHECK(live::LogFile(u) == u / "online" / "rpo.log");
+  CHECK(std::string(live::kNoAnswerText) ==
+        "DOA ONLINE is offline: the server did not answer. Restart the game to try again.");
+
+  {  // ReportFor: the start follows SignIn::Result, never the code (R75, brief "client facts")
+    SignIn s;
+    s.result = SignIn::Result::kOk;
+    s.refuse_text = "ignored";
+    CHECK(live::ReportFor(s) == (StartReport{Start::kOnline, ""}));
+    s.result = SignIn::Result::kNoAnswer;
+    CHECK(live::ReportFor(s) == (StartReport{Start::kOffline, live::kNoAnswerText}));
+    s.result = SignIn::Result::kBadServer;
+    CHECK(live::ReportFor(s) == (StartReport{Start::kOffline, live::kNoAnswerText}));
+    s.result = SignIn::Result::kRefused;
+    s.refuse_code = 2;
+    s.refuse_text = "NAME TAKEN";
+    CHECK(live::ReportFor(s) == (StartReport{Start::kOffline, "DOA ONLINE is offline: NAME TAKEN"}));
+    s.refuse_code = 0;  // a REFUSE with code 0 keeps its text
+    s.refuse_text = "maintenance";
+    CHECK(live::ReportFor(s) == (StartReport{Start::kOffline, "DOA ONLINE is offline: maintenance"}));
+  }
+  {  // IdentityRefusal (R75): the full path, read text for kUnreadable and kMalformed, create text for kCannotCreate
+    const fs::path f = root / "x" / "online" / "identity";
+    const std::string read = "DOA ONLINE cannot start: the identity file " + Utf8(f) + " cannot be read. It was not changed.";
+    const std::string made = "DOA ONLINE cannot start: the identity file " + Utf8(f) + " cannot be created.";
+    CHECK(!live::IdentityRefusal(IdentityError::kNone, f).has_value());
+    CHECK(live::IdentityRefusal(IdentityError::kUnreadable, f) == (StartReport{Start::kRefusedToStart, read}));
+    CHECK(live::IdentityRefusal(IdentityError::kMalformed, f) == (StartReport{Start::kRefusedToStart, read}));
+    CHECK(live::IdentityRefusal(IdentityError::kCannotCreate, f) == (StartReport{Start::kRefusedToStart, made}));
+  }
+  {  // ConfigFor: the switch's server, the built-in build id, the plan's wait
+    Switch sw;
+    sw.mode = Mode::kOnline;
+    sw.rpo_host = "10.1.2.3";
+    sw.rpo_port = 7411;
+    sw.rpo_key[0] = 0x5A;
+    sw.rpo_key[31] = 0xA5;
+    const doa4::rpo::ClientConfig c = live::ConfigFor(sw);
+    CHECK(c.host == "10.1.2.3" && c.port == 7411 && c.server_key == sw.rpo_key);
+    CHECK(c.build_id == std::string(doa4::rpo::kBuildId) && c.signin_wait_ms == 4000);
+  }
+  {  // RunsAtPostSetup: kOnline, not a session process, rpo.log open - each one alone is not enough
+    CHECK(live::RunsAtPostSetup(Mode::kOnline, false, true));
+    CHECK(!live::RunsAtPostSetup(Mode::kOnline, true, true));
+    CHECK(!live::RunsAtPostSetup(Mode::kOnline, false, false));
+    for (Mode m : {Mode::kOff, Mode::kLog, Mode::kOn}) CHECK(!live::RunsAtPostSetup(m, false, true));
+  }
+  {  // Answers, LiftedFor, BlocksLobby
+    const std::optional<Start> none, on = Start::kOnline, off = Start::kOffline, refused = Start::kRefusedToStart;
+    CHECK(live::Answers(on) && live::Answers(off) && !live::Answers(refused) && !live::Answers(none));
+    CHECK(live::LiftedFor(Mode::kOnline, true, on) && live::LiftedFor(Mode::kOnline, true, off));
+    CHECK(!live::LiftedFor(Mode::kOnline, true, refused) && !live::LiftedFor(Mode::kOnline, true, none));
+    CHECK(!live::LiftedFor(Mode::kOnline, false, on));
+    CHECK(live::LiftedFor(Mode::kLog, true, none) && live::LiftedFor(Mode::kOn, true, none));  // as before Task 12
+    CHECK(live::LiftedFor(Mode::kOn, true, refused));  // the online start never touches the proof's modes
+    CHECK(!live::LiftedFor(Mode::kLog, false, none) && !live::LiftedFor(Mode::kOn, false, on));
+    CHECK(!live::LiftedFor(Mode::kOff, false, none));
+    CHECK(live::BlocksLobby(on) && live::BlocksLobby(off) && live::BlocksLobby(refused) && !live::BlocksLobby(none));
+  }
+  {  // the hooks: user 0 only; 2 online, 1 offline; nothing from a start that does not answer
+    const std::optional<Start> none, on = Start::kOnline, off = Start::kOffline, refused = Start::kRefusedToStart;
+    CHECK(live::SigninStateFor(0, on) == std::optional<uint32_t>(2u));
+    CHECK(live::SigninStateFor(0, off) == std::optional<uint32_t>(1u));
+    CHECK(!live::SigninStateFor(0, refused) && !live::SigninStateFor(0, none));
+    CHECK(!live::SigninStateFor(1, on) && !live::SigninStateFor(3, off) && !live::SigninStateFor(0xFF, on));
+    CHECK(live::XuidFor(0, off, 0x0009000000000042ull) == std::optional<uint64_t>(0x0009000000000042ull));
+    CHECK(!live::XuidFor(1, on, 5) && !live::XuidFor(0, refused, 5) && !live::XuidFor(0, none, 5));
+    CHECK(live::NameFor(0, on, "KASUMI") == std::optional<std::string>("KASUMI"));
+    CHECK(!live::NameFor(2, on, "KASUMI") && !live::NameFor(0, refused, "KASUMI"));
+  }
+  {  // TabLineFor (rule 6)
+    live::TabIn in;
+    CHECK(live::TabLineFor(in).empty());  // no start: the tab as before
+    in.start = Start::kRefusedToStart;
+    in.report_text = "DOA ONLINE cannot start: x";
+    CHECK(live::TabLineFor(in) == "DOA ONLINE cannot start: x");
+    in.start = Start::kOffline;
+    in.report_text = "DOA ONLINE is offline: maintenance";
+    in.last_refuse = {0, "maintenance"};  // an offline start keeps its report text whatever the client holds
+    CHECK(live::TabLineFor(in) == "DOA ONLINE is offline: maintenance");
+    in.start = Start::kOnline;
+    in.report_text.clear();
+    in.name = "KASUMI";
+    in.number = 66051;
+    in.last_refuse = {};
+    in.link = Client::Link::kUp;
+    CHECK(live::TabLineFor(in) == "DOA ONLINE test: signed in as KASUMI (player 66051)");
+    in.last_refuse = {2, "NAME TAKEN"};  // up wins over a refusal text the client still holds
+    CHECK(live::TabLineFor(in) == "DOA ONLINE test: signed in as KASUMI (player 66051)");
+    in.link = Client::Link::kDown;
+    CHECK(live::TabLineFor(in) == "DOA ONLINE is offline: NAME TAKEN");
+    in.last_refuse = {0, "kept text"};  // code 0: no refusal
+    CHECK(live::TabLineFor(in) == live::kNoAnswerText);
+    in.last_refuse = {};
+    CHECK(live::TabLineFor(in) == live::kNoAnswerText);
+    in.link = Client::Link::kReplaced;
+    in.last_refuse = {2, "NAME TAKEN"};
+    CHECK(live::TabLineFor(in) == live::kNoAnswerText);  // only kDown shows the refusal
+  }
+  {  // TimedText: shown from Show's time for for_ms, the last millisecond included, the next one not
+    live::TimedText t;
+    CHECK(t.Text(0).empty() && !t.Up(0));
+    t.Show("hello", 1000, 8000);
+    CHECK(t.Text(1000) == "hello" && t.Text(8999) == "hello" && t.Up(8999));
+    CHECK(t.Text(9000).empty() && !t.Up(9000));
+    t.Show("again", 20000, live::kNoticeMs);
+    CHECK(t.Text(27999) == "again" && t.Text(28000).empty());
+    CHECK(live::kNoticeMs == 8000);
+  }
+  {  // CutLog
+    const fs::path dir = root / "cut";
+    Mkdirs(dir);
+    std::string why;
+    CHECK(live::CutLog(dir / "missing.log", 100, &why) && !fs::exists(dir / "missing.log"));
+    // a file of exactly `keep` bytes is left as it is; one byte more is cut at a line start
+    const std::string exact(99, 'a');
+    WriteAll(dir / "exact.log", exact + "\n");
+    CHECK(live::CutLog(dir / "exact.log", 100, &why) && ReadAll(dir / "exact.log") == exact + "\n");
+    // lines of 10 bytes ("line NNNN" + LF; line k starts at byte 10(k-1)); 30 lines = 300 bytes, keep 95: the last 95
+    // bytes start at byte 205, inside line 21 (200-209), so the first whole line inside them is line 22 at byte 210:
+    // lines 22 to 30 (90 bytes) remain. A cut that keeps the raw last 95 bytes would start "0021\n"; one that keeps
+    // from the line holding byte 205 would start at byte 200 (100 bytes > keep)
+    std::string body;
+    for (int i = 1; i <= 30; ++i) {
+      char l[16];
+      std::snprintf(l, sizeof l, "line %04d\n", i);
+      body += l;
+    }
+    CHECK(body.size() == 300);
+    WriteAll(dir / "a.log", body);
+    CHECK(live::CutLog(dir / "a.log", 95, &why));
+    const std::string cut = ReadAll(dir / "a.log");
+    CHECK(cut == body.substr(210) && cut.rfind("line 0022\n", 0) == 0 && cut.size() == 90);
+    // keep 1 MB as the game does: 1.5 MB of lines becomes at most 1 MB, whole lines, ending with the old tail
+    std::string big;
+    for (int i = 0; big.size() < 1536 * 1024; ++i) big += "rpo line " + std::to_string(i) + " xxxxxxxxxxxxxxxxxxxxxxxxxxxx\n";
+    WriteAll(dir / "big.log", big);
+    CHECK(live::CutLog(dir / "big.log", live::kLogKeepBytes, &why));
+    const std::string kept = ReadAll(dir / "big.log");
+    CHECK(kept.size() <= live::kLogKeepBytes && kept.size() > live::kLogKeepBytes - 64);
+    CHECK(big.size() >= kept.size() && big.compare(big.size() - kept.size(), kept.size(), kept) == 0);
+    CHECK(kept.size() < big.size() && big[big.size() - kept.size() - 1] == '\n' && kept.rfind("rpo line ", 0) == 0);
+    // a log with no line break inside the kept bytes: nothing of it is a whole line, so nothing is kept
+    WriteAll(dir / "one.log", std::string(300, 'z'));
+    CHECK(live::CutLog(dir / "one.log", 100, &why) && ReadAll(dir / "one.log").empty());
+    // a folder in the file's place: false with a reason, the folder untouched
+    Mkdirs(dir / "folder.log");
+    why.clear();
+    CHECK(!live::CutLog(dir / "folder.log", 100, &why) && !why.empty() && fs::is_directory(dir / "folder.log"));
+    // no temp file is left behind
+    size_t n = 0;
+    for (const auto& e : fs::directory_iterator(dir)) n += e.path().filename().string().find(".tmp") != std::string::npos;
+    CHECK(n == 0);
+  }
+}
+
+// ---- part 3: AtPostSetup ----
+static Env OnlineEnv(uint16_t port, const doa4::rpo::crypto::Key32& key) {
+  return {{"DOA4_RP", "online"},
+          {"DOA4_RPO_SERVER", "127.0.0.1:" + std::to_string(port)},
+          {"DOA4_RPO_KEY", Hex(key)}};
+}
+
+static void Starts(const fs::path& root) {
+  using doa4::rpo::fake::FakeServer;
+  const fs::path ud = root / "ud1";
+  const fs::path idf = Idf(ud);
+  Lines log;
+  std::string notice;
+
+  {  // an online start: the fake's number, written into the identity file
+    FakeServer::Options o;
+    o.number = 0x010203;
+    FakeServer fake(o);
+    CHECK(fake.Start());
+    const Switch sw = Parsed(OnlineEnv(fake.port(), fake.server_public()));
+    CHECK(sw.mode == Mode::kOnline && sw.problem.empty());
+    const StartReport r = live::AtPostSetup(sw, ud, log.Sink());
+    const std::vector<std::string> lines = log.Take();
+    CHECK(r == (StartReport{Start::kOnline, ""}));
+    CHECK(live::Started() == std::optional<Start>(Start::kOnline) && live::Report() == r);
+    CHECK(live::Online() && live::Number() == 0x010203u && live::Xuid() == 0x0009000000010203ull);
+    doa4::rpo::IdentityError e = IdentityError::kUnreadable;
+    const doa4::rpo::Identity id = doa4::rpo::LoadOrCreateIdentity(idf, &e);
+    CHECK(e == IdentityError::kNone && id.number == 0x010203u && !id.name.empty() && live::Name() == id.name);
+    CHECK(ReadAll(idf).find("number=66051\n") != std::string::npos);
+    CHECK(Has(lines, "start: online as " + id.name + " (player 66051)"));
+    CHECK(!AnyHolds(lines, "127.0.0.1") && !AnyHolds(lines, std::to_string(fake.port())));  // no address in a line
+    CHECK(live::ProcessClient() && live::ProcessClient()->link() == Client::Link::kUp);
+    CHECK(live::TabLine() == "DOA ONLINE test: signed in as " + id.name + " (player 66051)");
+    CHECK(fake.welcomes() == 1);
+    live::NoteSigninUi();  // an online start asks for no notice
+    CHECK(!live::TakeNotice(&notice));
+    live::ResetForTest();
+    CHECK(!live::Started() && !live::Online() && live::ProcessClient() == nullptr);
+  }
+  const std::string id_bytes = ReadAll(idf);
+  {  // a silent fake: offline with the no-answer text within 4.2 s; Xuid() is the cached number's; the file unchanged
+    FakeServer::Options o;
+    o.silent_after_hello = true;
+    FakeServer fake(o);
+    CHECK(fake.Start());
+    const Switch sw = Parsed(OnlineEnv(fake.port(), fake.server_public()));
+    const Clock::time_point t0 = Clock::now();
+    const StartReport r = live::AtPostSetup(sw, ud, log.Sink());
+    const long long took = Ms(t0, Clock::now());
+    const std::vector<std::string> lines = log.Take();
+    std::printf("  silent fake: the start took %lld ms\n", took);
+    CHECK(r == (StartReport{Start::kOffline, live::kNoAnswerText}));
+    CHECK(took <= 4200 && took >= 3500);  // the bounded wait, and it was the wait that ended it
+    CHECK(fake.connections() == 1 && fake.count_type(doa4::rpo::wire::kTypeHello) == 1);
+    CHECK(!live::Online() && live::Number() == 0x010203u && live::Xuid() == 0x0009000000010203ull);
+    CHECK(ReadAll(idf) == id_bytes);
+    CHECK(Has(lines, std::string("start: offline: ") + live::kNoAnswerText));
+    CHECK(live::TabLine() == live::kNoAnswerText);
+    CHECK(live::SigninStateFor(0, live::Started()) == std::optional<uint32_t>(1u));
+    // the notice: once per sign-in UI call of an offline start
+    CHECK(!live::TakeNotice(&notice));
+    live::NoteSigninUi();
+    CHECK(live::TakeNotice(&notice) && notice == live::kNoAnswerText);
+    CHECK(!live::TakeNotice(&notice));
+    live::NoteSigninUi();
+    live::NoteSigninUi();
+    CHECK(live::TakeNotice(&notice) && !live::TakeNotice(&notice));  // two calls before a tick: one notice
+    live::ResetForTest();
+  }
+  {  // REFUSE code 2 at the first sign-in: offline with the refused text
+    FakeServer::Options o;
+    o.refuse_signin_code = 2;
+    o.refuse_text = "NAME TAKEN";
+    FakeServer fake(o);
+    CHECK(fake.Start());
+    const StartReport r = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink());
+    const std::vector<std::string> lines = log.Take();
+    CHECK(r == (StartReport{Start::kOffline, "DOA ONLINE is offline: NAME TAKEN"}));
+    CHECK(!live::Online() && live::Number() == 0x010203u && ReadAll(idf) == id_bytes);
+    CHECK(Has(lines, "start: offline: DOA ONLINE is offline: NAME TAKEN"));
+    CHECK(live::TabLine() == "DOA ONLINE is offline: NAME TAKEN");
+    live::ResetForTest();
+  }
+  {  // a CHALLENGE signed by another key (kBadServer): the no-answer text
+    FakeServer::Options o;
+    o.challenge_other_key = true;
+    FakeServer fake(o);
+    CHECK(fake.Start());
+    const StartReport r = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink());
+    log.Take();
+    CHECK(r == (StartReport{Start::kOffline, live::kNoAnswerText}) && fake.welcomes() == 0);
+    live::ResetForTest();
+  }
+  {  // the built-in host (empty in this milestone): offline at once, no connection, no client thread
+    const Clock::time_point t0 = Clock::now();
+    const StartReport r = live::AtPostSetup(Parsed({{"DOA4_RP", "online"}}), ud, log.Sink());
+    const long long took = Ms(t0, Clock::now());
+    log.Take();
+    CHECK(r == (StartReport{Start::kOffline, live::kNoAnswerText}) && took < 1000);
+    CHECK(live::ProcessClient() && !live::ProcessClient()->ThreadRunning());
+    CHECK(live::Xuid() == 0x0009000000010203ull);
+    live::ResetForTest();
+  }
+  {  // a folder whose identity never signed in: Number() 0, Xuid() the proof's copy-1 value; the file is created
+    const fs::path ud2 = root / "ud2";
+    const StartReport r = live::AtPostSetup(Parsed({{"DOA4_RP", "online"}}), ud2, log.Sink());
+    log.Take();
+    CHECK(r.start == Start::kOffline && live::Number() == 0 && live::Xuid() == live::kNeverSignedInXuid);
+    CHECK(live::Xuid() == 0x0009000000000001ull);
+    CHECK(fs::is_regular_file(Idf(ud2)) && live::Name().rfind("PLAYER", 0) == 0);
+    live::ResetForTest();
+  }
+  // the identity errors: kRefusedToStart, the exact text with the full path, nothing changed, no connection
+  FakeServer::Options o;
+  FakeServer fake(o);
+  CHECK(fake.Start());
+  const Switch sw = Parsed(OnlineEnv(fake.port(), fake.server_public()));
+  const auto refused = [&](const fs::path& ud_x, const std::string& text) {
+    const StartReport r = live::AtPostSetup(sw, ud_x, log.Sink());
+    const std::vector<std::string> lines = log.Take();
+    bool ok = r == (StartReport{Start::kRefusedToStart, text});
+    ok = ok && live::Started() == std::optional<Start>(Start::kRefusedToStart) && !live::Online();
+    ok = ok && live::Name().empty() && live::TabLine() == text && Has(lines, "start: refused: " + text);
+    ok = ok && !live::Answers(live::Started()) && !live::LiftedFor(Mode::kOnline, true, live::Started());
+    ok = ok && live::BlocksLobby(live::Started()) && !live::SigninStateFor(0, live::Started());
+    std::string n;
+    live::NoteSigninUi();
+    ok = ok && !live::TakeNotice(&n);
+    live::ResetForTest();
+    return ok;
+  };
+  {  // kUnreadable: a FOLDER named identity (PR-9c)
+    const fs::path ud3 = root / "ud3";
+    Mkdirs(Idf(ud3));
+    const std::string text =
+        "DOA ONLINE cannot start: the identity file " + Utf8(Idf(ud3)) + " cannot be read. It was not changed.";
+    CHECK(refused(ud3, text));
+    CHECK(IsEmptyDir(Idf(ud3)));
+  }
+  {  // kMalformed: bytes the writer never produces (#0817), left byte for byte
+    const fs::path ud4 = root / "ud4";
+    Mkdirs(ud4 / "online");
+    const std::string junk = "v=1\r\nseed=zz\r\n# not an identity\r\n";
+    WriteAll(Idf(ud4), junk);
+    const std::string text =
+        "DOA ONLINE cannot start: the identity file " + Utf8(Idf(ud4)) + " cannot be read. It was not changed.";
+    CHECK(refused(ud4, text));
+    CHECK(ReadAll(Idf(ud4)) == junk);
+  }
+  {  // kCannotCreate: a FILE named online where the folder must go
+    const fs::path ud5 = root / "ud5";
+    Mkdirs(ud5);
+    WriteAll(ud5 / "online", "a file");
+    const std::string text = "DOA ONLINE cannot start: the identity file " + Utf8(Idf(ud5)) + " cannot be created.";
+    CHECK(refused(ud5, text));
+    CHECK(fs::is_regular_file(ud5 / "online") && ReadAll(ud5 / "online") == "a file");
+  }
+  CHECK(fake.connections() == 0);  // no identity: no sign-in
+  fake.Stop();
+}
+
+int main() {
+  InitialValues();  // first, before any reset (#0850)
+  std::error_code ec;
+  const fs::path root = fs::temp_directory_path(ec) / ("doa4_rpo_live_start_test_" + std::to_string(_getpid()));
+  fs::remove_all(root, ec);
+  fs::create_directories(root, ec);
+  Pure(root);
+  Starts(root);
+  live::ResetForTest();
+  fs::remove_all(root, ec);
+  if (g_failures == 0) {
+    std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+    return 0;
+  }
+  std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+  return 1;
+}

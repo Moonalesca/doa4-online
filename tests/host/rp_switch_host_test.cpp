@@ -13,9 +13,14 @@
 
 #include "../../src/retail/rp_switch.h"
 
+#include <algorithm>
+#include <array>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <initializer_list>
+#include <vector>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -69,11 +74,210 @@ static bool Threw(const std::map<std::string, std::string>& env, Switch* out) {
   }
 }
 
+using Key = std::array<uint8_t, 32>;
+
+// Task 12: the real-online settings at their defaults (nothing of a refused or another mode's value kept).
+static bool RpoDefaults(const Switch& s) {
+  return s.rpo_host.empty() && s.rpo_port == 0 && !s.rpo_server_given && s.rpo_key == Key{} &&
+         !s.rpo_key_given && s.rpo_udp_port == 7240 && !s.rpo_allow_private && !s.rpo_block_direct &&
+         s.ignored.empty();
+}
+
 // A refusal: kOff, a problem naming `variable`, and nothing of the parsed values kept.
 static bool Refused(const Switch& s, const char* variable) {
   return s.mode == Mode::kOff && Names(s, variable) && s.index == 0 && s.name.empty() && s.dir.empty() &&
          s.ping_ms == 10 && !s.poke_frame.has_value() && !s.stats_empty && !s.hash_session && !s.diag &&
-         s.answers_file.empty();
+         s.answers_file.empty() && RpoDefaults(s);
+}
+
+// What an unset DOA4_RP gives: `online` in a build with DOA4_RPO_TEST_BUILD (plan D22), else kOff. The runner compiles
+// this file and rp_switch.cpp both ways (run_rp_switch_test.bat).
+#ifdef DOA4_RPO_TEST_BUILD
+constexpr Mode kUnset = Mode::kOnline;
+constexpr const char* kVariant = "test build (DOA4_RPO_TEST_BUILD)";
+#else
+constexpr Mode kUnset = Mode::kOff;
+constexpr const char* kVariant = "default build";
+#endif
+
+// Parse with a record of every variable name it asked for.
+static Switch RunAsked(const Env& env, std::vector<std::string>* asked) {
+  return Parse([&env, asked](const char* name) -> std::string {
+    asked->push_back(name);
+    const auto it = env.find(name);
+    return it == env.end() ? std::string() : it->second;
+  });
+}
+
+static bool AskedAnyRpo(const std::vector<std::string>& asked) {
+  return std::any_of(asked.begin(), asked.end(), [](const std::string& n) { return n.rfind("DOA4_RPO_", 0) == 0; });
+}
+
+static bool Asked(const std::vector<std::string>& asked, const char* name) {
+  return std::find(asked.begin(), asked.end(), name) != asked.end();
+}
+
+static Env Online(std::initializer_list<std::pair<const std::string, std::string>> more = {}) {
+  Env e = {{"DOA4_RP", "online"}};
+  for (const auto& kv : more) e[kv.first] = kv.second;
+  return e;
+}
+
+// Task 12 (plan Step 1, rulings R77 and PR-12i): DOA4_RP=online and its settings.
+static void OnlineChecks(const std::string& missing) {
+  std::printf("variant: %s\n", kVariant);
+  std::fflush(stdout);  // a crash below still shows which exe ran
+  {  // online with nothing else: the built-ins of rpo_config.h (kServerHost "" at rpo_config.h:20, kServerPort 7400
+     // at :21, kServerKey all zero at :22: the key pin cannot tell "applied" from "left at the default" until Task 22
+     // fills it), DOA4_RPO_UDP_PORT's default 7240; needs neither DOA4_RP_INDEX nor DOA4_RP_DIR
+    const Switch o = Run(Online());
+    CHECK(o.mode == Mode::kOnline && o.problem.empty());
+    CHECK(o.rpo_host.empty() && o.rpo_port == 7400 && !o.rpo_server_given);
+    CHECK(o.rpo_key == Key{} && !o.rpo_key_given);
+    CHECK(o.rpo_udp_port == 7240 && !o.rpo_allow_private && !o.rpo_block_direct && o.ignored.empty());
+    CHECK(o.index == 0 && o.name.empty() && o.dir.empty() && o.ping_ms == 10 && !o.diag && o.answers_file.empty());
+  }
+  {  // the proof's variables are ignored under online, bad values included, each named once in a fixed order
+    const Env proof = Online({{"DOA4_RP_INDEX", "7"},   {"DOA4_RP_NAME", "bad name"}, {"DOA4_RP_DIR", missing},
+                              {"DOA4_RP_PING", "0"},    {"DOA4_RP_POKE", "abc"},      {"DOA4_RP_STATS", "none"},
+                              {"DOA4_RP_ANSWERS", missing}, {"DOA4_RP_DIAG", "yes"}});
+    const Switch s = Run(proof);
+    CHECK(s.mode == Mode::kOnline && s.problem.empty());
+    CHECK(s.ignored == std::vector<std::string>({"DOA4_RP_INDEX", "DOA4_RP_NAME", "DOA4_RP_DIR", "DOA4_RP_PING",
+                                                 "DOA4_RP_POKE", "DOA4_RP_STATS", "DOA4_RP_ANSWERS", "DOA4_RP_DIAG"}));
+    CHECK(s.index == 0 && s.name.empty() && s.dir.empty() && s.ping_ms == 10 && !s.poke_frame && !s.stats_empty &&
+          !s.diag && s.answers_file.empty());
+    // good values change nothing either: DIAG=1 does not turn diagnostics on, PING=150 is not taken
+    const Switch g = Run(Online({{"DOA4_RP_DIAG", "1"}, {"DOA4_RP_PING", "150"}}));
+    CHECK(g.mode == Mode::kOnline && g.problem.empty() && !g.diag && g.ping_ms == 10);
+    CHECK(g.ignored == std::vector<std::string>({"DOA4_RP_PING", "DOA4_RP_DIAG"}));
+    // set but empty counts as unset (Parse's rule for every variable)
+    CHECK(Run(Online({{"DOA4_RP_INDEX", ""}})).ignored.empty());
+  }
+  {  // DOA4_RP_HASH_SESSION keeps its meaning under online
+    const Switch h = Run(Online({{"DOA4_RP_HASH_SESSION", "1"}}));
+    CHECK(h.mode == Mode::kOnline && h.hash_session && h.problem.empty());
+    CHECK(Refused(Run(Online({{"DOA4_RP_HASH_SESSION", "2"}})), "DOA4_RP_HASH_SESSION=2"));
+  }
+  {  // DOA4_RP=off: kOff in every build; exact words only
+    const Switch off = Run({{"DOA4_RP", "off"}});
+    CHECK(off.mode == Mode::kOff && off.problem.empty());
+    CHECK(Refused(Run({{"DOA4_RP", "OFF"}}), "DOA4_RP=OFF"));
+    CHECK(Refused(Run({{"DOA4_RP", "Online"}}), "DOA4_RP=Online"));
+    CHECK(Refused(Run({{"DOA4_RP", "online "}}), "DOA4_RP=online "));
+    CHECK(Refused(Run({{"DOA4_RP", "onl"}}), "DOA4_RP=onl"));
+    // an unset DOA4_RP: this build's choice (D22)
+    const Switch u = Run({});
+    CHECK(u.mode == kUnset && u.problem.empty());
+  }
+  {  // the DOA4_RPO_* variables are read under online only (off, log, on: not asked, so a bad value is no problem)
+    const Env bad = {{"DOA4_RPO_SERVER", "no port"}, {"DOA4_RPO_KEY", "x"}, {"DOA4_RPO_UDP_PORT", "1"},
+                     {"DOA4_RPO_ALLOW_PRIVATE", "yes"}, {"DOA4_RPO_BLOCK_DIRECT", "yes"}};
+    for (const char* mode : {"off", "log"}) {
+      Env e = bad;
+      e["DOA4_RP"] = mode;
+      std::vector<std::string> asked;
+      const Switch s = RunAsked(e, &asked);
+      CHECK(s.problem.empty() && !AskedAnyRpo(asked) && RpoDefaults(s));
+    }
+    {
+      Env e = bad;
+      e["DOA4_RP"] = "on";
+      std::vector<std::string> asked;
+      const Switch s = RunAsked(e, &asked);  // `on` without its values: refused, but for its own variables only
+      CHECK(!AskedAnyRpo(asked) && !Names(s, "DOA4_RPO_"));
+    }
+    {  // unset DOA4_RP: asked only in the test build, where it is online (and then the bad values refuse it)
+      std::vector<std::string> asked;
+      const Switch s = RunAsked(bad, &asked);
+      CHECK(AskedAnyRpo(asked) == (kUnset == Mode::kOnline));
+      CHECK(kUnset == Mode::kOnline ? Refused(s, "DOA4_RPO_SERVER=no port") : (s.mode == Mode::kOff && s.problem.empty()));
+    }
+    std::vector<std::string> asked;
+    RunAsked(Online(), &asked);
+    CHECK(Asked(asked, "DOA4_RPO_SERVER") && Asked(asked, "DOA4_RPO_KEY") && Asked(asked, "DOA4_RPO_UDP_PORT") &&
+          Asked(asked, "DOA4_RPO_ALLOW_PRIVATE") && Asked(asked, "DOA4_RPO_BLOCK_DIRECT"));
+  }
+  {  // DOA4_RPO_SERVER: host:port; an IPv4 address or a name; port 1 to 65535
+    const auto server = [](const std::string& v) { return Run(Online({{"DOA4_RPO_SERVER", v}})); };
+    const auto good = [&server](const std::string& v, const char* host, uint16_t port) {
+      const Switch s = server(v);
+      return s.mode == Mode::kOnline && s.problem.empty() && s.rpo_server_given && s.rpo_host == host &&
+             s.rpo_port == port;
+    };
+    CHECK(good("127.0.0.1:7400", "127.0.0.1", 7400));
+    CHECK(good("0.0.0.0:1", "0.0.0.0", 1));                          // port 1: the lowest accepted
+    CHECK(good("255.255.255.255:65535", "255.255.255.255", 65535));  // 255 and 65535: the highest accepted
+    CHECK(good("10.0.0.20:8000", "10.0.0.20", 8000));
+    CHECK(good("localhost:7400", "localhost", 7400));
+    CHECK(good("rpo.example.com:7400", "rpo.example.com", 7400));
+    CHECK(good("my-server.EXAMPLE1:80", "my-server.EXAMPLE1", 80));
+    CHECK(good("a:2", "a", 2));
+    CHECK(good("1a.2.3.4:5", "1a.2.3.4", 5));  // not digits and dots only: a name
+    const std::string label63(63, 'a');
+    CHECK(good(label63 + ":9", label63.c_str(), 9));
+    // 253 bytes: 3 labels of 63 + 1 of 61, joined by 3 dots
+    const std::string name253 = label63 + "." + label63 + "." + label63 + "." + std::string(61, 'b');
+    CHECK(name253.size() == 253 && good(name253 + ":9", name253.c_str(), 9));
+    for (const std::string& v : {std::string("127.0.0.1"), std::string(":7400"), std::string("127.0.0.1:"),
+                                 std::string("127.0.0.1:0"), std::string("127.0.0.1:65536"), std::string("127.0.0.1:07400"),
+                                 std::string("127.0.0.1:74a0"), std::string("127.0.0.1:-1"), std::string("256.0.0.1:7400"),
+                                 std::string("1.2.3:7400"), std::string("1.2.3.4.5:7400"), std::string("01.2.3.4:7400"),
+                                 std::string("1..2.3:7400"), std::string("1.2.3.:7400"), std::string("-bad.example:7400"),
+                                 std::string("bad-.example:7400"), std::string("a..b:7400"), std::string(".a:7400"),
+                                 std::string("a.:7400"), std::string("a_b:7400"), std::string("a b:7400"),
+                                 std::string("[::1]:7400"), std::string("1.2.3.4:7400:1"), std::string("http://x:7400"),
+                                 std::string(64, 'a') + ":9", name253 + "c:9", std::string("caf") + char(0xE9) + ":9"}) {
+      const Switch s = server(v);
+      CHECK(Refused(s, ("DOA4_RPO_SERVER=" + doa4::rp::Printable(v) + " is not").c_str()));
+    }
+  }
+  {  // DOA4_RPO_KEY: 64 hex digits, either case
+    std::string lower;
+    for (int i = 0; i < 32; ++i) {
+      char b[3];
+      std::snprintf(b, sizeof b, "%02x", (i * 37 + 5) & 0xFF);  // every byte differs from its neighbours
+      lower += b;
+    }
+    const Switch k = Run(Online({{"DOA4_RPO_KEY", lower}}));
+    bool bytes_ok = k.mode == Mode::kOnline && k.rpo_key_given && k.problem.empty();
+    for (int i = 0; i < 32; ++i) bytes_ok = bytes_ok && k.rpo_key[i] == uint8_t((i * 37 + 5) & 0xFF);
+    CHECK(bytes_ok);
+    std::string upper = lower;
+    for (char& c : upper) c = char(std::toupper(static_cast<unsigned char>(c)));
+    const Switch ku = Run(Online({{"DOA4_RPO_KEY", upper}}));
+    CHECK(ku.mode == Mode::kOnline && ku.rpo_key == k.rpo_key);
+    for (const std::string& v : {lower.substr(1), lower + "0", lower.substr(0, 63) + "g", lower.substr(0, 63) + " ",
+                                 "0x" + lower.substr(2), std::string()}) {
+      if (v.empty()) continue;  // empty counts as unset
+      CHECK(Refused(Run(Online({{"DOA4_RPO_KEY", v}})), "DOA4_RPO_KEY="));
+    }
+  }
+  {  // DOA4_RPO_UDP_PORT: 1024 to 65535, default 7240
+    const auto udp = [](const char* v) { return Run(Online({{"DOA4_RPO_UDP_PORT", v}})); };
+    CHECK(udp("1024").mode == Mode::kOnline && udp("1024").rpo_udp_port == 1024);
+    CHECK(udp("65535").rpo_udp_port == 65535 && udp("65535").problem.empty());
+    CHECK(udp("7300").rpo_udp_port == 7300);
+    for (const char* v : {"1023", "65536", "07240", "0", "72x0", "-1", "100000"}) {
+      CHECK(Refused(udp(v), (std::string("DOA4_RPO_UDP_PORT=") + v + " is not 1024 to 65535").c_str()));
+    }
+  }
+  {  // DOA4_RPO_ALLOW_PRIVATE, DOA4_RPO_BLOCK_DIRECT: unset or 1
+    const Switch a = Run(Online({{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+    CHECK(a.mode == Mode::kOnline && a.rpo_allow_private && !a.rpo_block_direct);
+    const Switch b = Run(Online({{"DOA4_RPO_BLOCK_DIRECT", "1"}}));
+    CHECK(b.mode == Mode::kOnline && b.rpo_block_direct && !b.rpo_allow_private);
+    for (const char* v : {"0", "yes", "1 ", "true"}) {
+      CHECK(Refused(Run(Online({{"DOA4_RPO_ALLOW_PRIVATE", v}})), (std::string("DOA4_RPO_ALLOW_PRIVATE=") + v + " is not 1").c_str()));
+      CHECK(Refused(Run(Online({{"DOA4_RPO_BLOCK_DIRECT", v}})), (std::string("DOA4_RPO_BLOCK_DIRECT=") + v + " is not 1").c_str()));
+    }
+  }
+  {  // a refused online is the base build: kOff, every problem named, only a valid hash-session control kept
+    const Switch r = Run(Online({{"DOA4_RPO_SERVER", "x"}, {"DOA4_RPO_UDP_PORT", "1"}, {"DOA4_RP_HASH_SESSION", "1"},
+                                 {"DOA4_RP_INDEX", "1"}}));
+    CHECK(r.mode == Mode::kOff && Names(r, "DOA4_RPO_SERVER=x") && Names(r, "DOA4_RPO_UDP_PORT=1") && r.hash_session);
+    CHECK(RpoDefaults(r));
+  }
 }
 
 int main() {
@@ -102,7 +306,7 @@ int main() {
 
   {  // unset: the base build; log: the log only
     const Switch off = Run({});
-    CHECK(off.mode == Mode::kOff && off.problem.empty() && !off.hash_session);
+    CHECK(off.mode == kUnset && off.problem.empty() && !off.hash_session);  // Task 12: kOff, or online in the test build
     const Switch log = Run({{"DOA4_RP", "log"}});
     CHECK(log.mode == Mode::kLog && log.problem.empty());
   }
@@ -226,17 +430,17 @@ int main() {
     const Switch l = Run(log);
     CHECK(l.mode == Mode::kLog && l.problem.empty() && l.index == 0 && l.name.empty() && l.dir.empty());
     const Switch u = Run(bad);
-    CHECK(u.mode == Mode::kOff && u.problem.empty());
+    CHECK(u.mode == kUnset && u.problem.empty());
   }
   {  // the hash-session control: read whatever DOA4_RP is
     const Switch h = Run({{"DOA4_RP_HASH_SESSION", "1"}});
-    CHECK(h.mode == Mode::kOff && h.hash_session && h.problem.empty());
+    CHECK(h.mode == kUnset && h.hash_session && h.problem.empty());
     const Switch hl = Run({{"DOA4_RP", "log"}, {"DOA4_RP_HASH_SESSION", "1"}});
     CHECK(hl.mode == Mode::kLog && hl.hash_session && hl.problem.empty());
     const Switch ho = Run(with("DOA4_RP_HASH_SESSION", "1"));
     CHECK(ho.mode == Mode::kOn && ho.hash_session && ho.problem.empty());
     const Switch he = Run({{"DOA4_RP_HASH_SESSION", ""}});
-    CHECK(he.mode == Mode::kOff && !he.hash_session && he.problem.empty());
+    CHECK(he.mode == kUnset && !he.hash_session && he.problem.empty());
     CHECK(Refused(Run({{"DOA4_RP_HASH_SESSION", "2"}}), "DOA4_RP_HASH_SESSION"));
     CHECK(Refused(Run({{"DOA4_RP", "log"}, {"DOA4_RP_HASH_SESSION", "yes"}}), "DOA4_RP_HASH_SESSION"));
     CHECK(Refused(Run(with("DOA4_RP_HASH_SESSION", "true")), "DOA4_RP_HASH_SESSION"));
@@ -259,7 +463,7 @@ int main() {
     CHECK(Refused(Run(with("DOA4_RP_DIAG", "1 ")), "DOA4_RP_DIAG=1 "));
     // unset DOA4_RP: not read, so neither a bad value nor 1 does anything
     const Switch du = Run({{"DOA4_RP_DIAG", "x"}});
-    CHECK(du.mode == Mode::kOff && du.problem.empty() && !du.diag);
+    CHECK(du.mode == kUnset && du.problem.empty() && !du.diag);
     CHECK(!Run({{"DOA4_RP_DIAG", "1"}}).diag);
     // a refused switch carries no diag
     const Switch dr = Run({{"DOA4_RP", "on"}, {"DOA4_RP_DIAG", "1"}});
@@ -289,6 +493,8 @@ int main() {
     fs::remove(good, ec);
     fs::remove(bad, ec);
   }
+
+  OnlineChecks(missing);
 
   fs::remove(file, ec);
   fs::remove(root / "meet", ec);

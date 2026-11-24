@@ -18,6 +18,12 @@
 // (np_session.cpp Quit); from the look-around fix round (LR8) also the app's OnShutdown, after doa4::np::Shutdown (so a
 // session's own flush runs first). A second flush writes nothing new: Fold::Flush writes only pending counts above
 // zero and zeroes them (rp_fold.h rule 5c), and live::GapCounts writes only when a count changed.
+//
+// Real online Task 12, DOA4_RP=online: AtStart opens <UserData()>/online/rpo.log (cut to its last 1 MB, appended) in
+// place of live_calls.log, through the same fold and hook, and installs the stand-in as under `on` (rp_live.h); the
+// block is lifted only by OnlineStart, once the start answers (rpo_live.h). In a session process: one refusal line and
+// the base build. "[doa4][RP] ..." lines as for the other modes; the start's own lines are "[doa4][RPO] ..." (and
+// "rpo ..." in rpo.log).
 #include "rp_switch.h"
 
 #include <atomic>
@@ -42,6 +48,7 @@
 #include "rp_fold.h"
 #include "rp_hash.h"
 #include "rp_live.h"
+#include "rpo_live.h"
 
 namespace doa4::rp {
 namespace {
@@ -67,6 +74,8 @@ CallLog& Calls() {
   return *log;
 }
 
+// The call log is open and the stand-in installed (every mode that opens one). Under kLog and kOn this alone lifts the
+// DOA ONLINE block; under kOnline the start must answer too (Lifted, rpo_live.h LiftedFor).
 std::atomic<bool> g_lifted{false};
 
 // Under the lock.
@@ -137,9 +146,55 @@ std::string StartLine() {
   return std::string("stand-in log: start at ") + when + ", pid " + std::to_string(_getpid()) + ", appended";
 }
 
+// Task 12: rpo.log's first line of a start (the file is appended to across starts, cut to its last 1 MB).
+std::string OnlineStartLine() {
+  std::string line = StartLine();
+  const std::string from = "stand-in log: ";
+  return "rpo.log: " + line.substr(from.size());
+}
+
 }  // namespace
 
-bool Lifted() { return g_lifted.load(std::memory_order_acquire); }
+// Task 12 (PR-12e): under kOnline the block is lifted only for an online or offline start (never a refused start, a
+// session process, or before OnlineStart). Under kLog and kOn as before: the log is open.
+bool Lifted() {
+  return rpo::live::LiftedFor(Get().mode, g_lifted.load(std::memory_order_acquire), rpo::live::Started());
+}
+
+// Task 12: rpo.log for kOnline (rp_switch.h AtStart): <user_data>/online/rpo.log, cut to its last 1 MB, opened for
+// append. nullptr after its one refusal line (the process then runs as the base build).
+static FILE* OpenRpoLog(const std::filesystem::path& user_data, std::string& shown) {
+  if (user_data.empty()) {
+    REXLOG_INFO("[doa4][RP] rpo.log not opened: no user data folder; running as the base build");
+    return nullptr;
+  }
+  const std::filesystem::path path = rpo::live::LogFile(user_data);
+  const std::u8string u8 = path.u8string();
+  shown = Printable(std::string(u8.begin(), u8.end()));
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  std::string why;
+  if (!rpo::live::CutLog(path, rpo::live::kLogKeepBytes, &why)) {
+    REXLOG_INFO("[doa4][RP] rpo.log not cut ({}): appended as it is", why);
+  }
+  FILE* f = nullptr;
+  if (_wfopen_s(&f, path.c_str(), L"ab") != 0 || !f) {
+    REXLOG_INFO("[doa4][RP] rpo.log not opened: {}; running as the base build", shown);
+    return nullptr;
+  }
+  return f;
+}
+
+void OnlineStart(const std::filesystem::path& user_data, bool session_process) {
+  const Switch& s = Get();
+  if (!rpo::live::RunsAtPostSetup(s.mode, session_process, g_lifted.load(std::memory_order_acquire))) return;
+  const rpo::Log log = [](const std::string& line) {
+    REXLOG_INFO("[doa4][RPO] {}", line);
+    LogLine("rpo " + line);
+  };
+  rpo::live::AtPostSetup(s, user_data, log);
+  if (Lifted()) REXLOG_INFO("[doa4][RP] the DOA ONLINE block is lifted");
+}
 
 void FlushLog() {
   {
@@ -163,7 +218,7 @@ void OnFrame(uint8_t* base) {
   live::OnFrame(base);
 }
 
-void AtStart() {
+void AtStart(const std::filesystem::path& user_data, bool session_process) {
   // Every mode, the switch unset included: a run is judged only with audio_mute=true here.
   REXLOG_INFO("[doa4][RP] audio_mute={}", rex::cvar::Query<bool>("audio_mute") ? "true" : "false");
   const Switch& s = Get();
@@ -173,14 +228,45 @@ void AtStart() {
   // live_calls.log (DOA4_NP_DIR) and is created at its first line. The look-around fix round (A1): under `log` and `on`
   // it starts after the call log's open attempt (still before guest code), and the retail mode is armed only when the
   // log opened, so a refused copy runs as the base build (no reseed site, no poke); DOA4_RP_HASH_SESSION is unchanged.
+  // Task 12: under `online` as under `on`, with rpo.log for the call log and, without DOA4_NP_DIR, the hash file under
+  // <user_data>/online (rp_hash.h FileFor).
   const std::string np_dir = EnvValue("DOA4_NP_DIR");
-  const auto start_hash = [&s, &np_dir](bool retail_allowed) {
+  const auto start_hash = [&s, &np_dir, &user_data](bool retail_allowed) {
     hash::Start(s, np_dir, [](std::string_view text) { REXLOG_INFO("{}", text); },
                 [] { return doa4::intro_skip::Frames(); },  // the between record's f=, the count live_calls.log prints
-                retail_allowed);
+                retail_allowed, user_data);
   };
   if (s.mode == Mode::kOff) {
     start_hash(false);  // where it always was (no retail mode without `on`)
+    return;
+  }
+  if (s.mode == Mode::kOnline) {
+    // Task 12 (PR-12h): a session process never runs the mode (StartOnlineSession makes a lobby Transport of its own):
+    // one line, the base build (no log, no hook)
+    if (session_process) {
+      REXLOG_INFO("[doa4][RP] DOA4_RP=online refused in a session process; running as the base build");
+      start_hash(false);
+      return;
+    }
+    for (const std::string& name : s.ignored) {  // R77: the proof's variables are not read under online
+      REXLOG_INFO("[doa4][RP] online ignores {}", name);
+    }
+    std::string shown;
+    FILE* f = OpenRpoLog(user_data, shown);
+    start_hash(f != nullptr);
+    if (!f) return;
+    {
+      CallLog& log = Calls();
+      std::lock_guard<std::mutex> lock(log.mutex);
+      log.file = f;
+    }
+    LogLine(OnlineStartLine());
+    rex::kernel::xam::live_hooks().log = WriteLine;
+    REXLOG_INFO("[doa4][RP] DOA4_RP=online: rpo.log {}, server {}, key {}, udp port {}", shown,
+                s.rpo_server_given ? "DOA4_RPO_SERVER" : s.rpo_host.empty() ? "none (built-in empty)" : "built-in",
+                s.rpo_key_given ? "DOA4_RPO_KEY" : "built-in", s.rpo_udp_port);
+    live::Install(s);  // before guest code: the hooks as under `on` (rp_live.h), gated by the start (rpo_live.h)
+    g_lifted.store(true, std::memory_order_release);  // the log is open; Lifted waits for the start (OnlineStart)
     return;
   }
 

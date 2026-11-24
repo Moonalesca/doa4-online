@@ -18,6 +18,7 @@
 #include <rex/ui/imgui_drawer.h>
 
 #include "doa4_overlay_paint.h"
+#include "retail/rpo_live.h"  // TimedText (Task 12)
 
 namespace doa4 {
 
@@ -31,6 +32,12 @@ class NetOverlay : public rex::ui::ImGuiDialog {
   // Whether `now` (the content the poll returns now) still needs a paint to be shown (UI thread).
   bool NeedsPaint(const Content& now) const { return gate_.NeedsPaint(now); }
 
+  // A text shown for a given time (real online Task 12: the DOA ONLINE start text for 8 s; Task 17 reuses it), at the
+  // top centre under the banner's place, from now for `for_ms`; a second call replaces the first. UI thread. The timing
+  // is rpo_live.h TimedText (host-tested); the app keeps the overlay while TimedUp().
+  void ShowFor(std::string text, uint32_t for_ms);
+  bool TimedUp() const;
+
  protected:
   void OnDraw(ImGuiIO& io) override;
 
@@ -38,6 +45,7 @@ class NetOverlay : public rex::ui::ImGuiDialog {
   std::function<Content()> poll_;
   overlay_paint::Gate gate_;
   std::string drawn_banner_;  // the banner of the last draw, for the "drew banner" line
+  rpo::live::TimedText timed_;  // Task 12
 };
 
 }  // namespace doa4

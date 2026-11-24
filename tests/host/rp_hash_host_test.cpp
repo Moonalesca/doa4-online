@@ -1482,6 +1482,88 @@ void TestBetweenClock() {
   h::StopForTest();
 }
 
+// ---- Task 12: DOA4_RP=online (rp_hash.h FileFor, ConfigFrom, Start's truncation at program start) ----
+void TestOnline() {
+  namespace fs = std::filesystem;
+  using Env = std::map<std::string, std::string>;
+  const std::string dir = (g_tmp / "rpdir").string();
+  fs::create_directories(dir);
+  const Switch s_on = Parsed({{"DOA4_RP", "on"}, {"DOA4_RP_INDEX", "1"}, {"DOA4_RP_NAME", "A"}, {"DOA4_RP_DIR", dir}});
+  const Switch s_online = Parsed({{"DOA4_RP", "online"}});
+  const Switch s_log = Parsed({{"DOA4_RP", "log"}});
+  const Switch s_off = Parsed(Env{});
+  CHECK(s_on.mode == doa4::rp::Mode::kOn && s_online.mode == doa4::rp::Mode::kOnline &&
+        s_log.mode == doa4::rp::Mode::kLog && s_off.mode == doa4::rp::Mode::kOff);  // the fixture itself
+  const fs::path ud = g_tmp / "online_ud";
+  const fs::path np = g_tmp / "online_np";
+  // FileFor: <np_dir>/rp_fight_hash.txt whenever np_dir is set (as today); else, under kOnline only,
+  // <user_data>/online/rp_fight_hash.txt; else no file
+  CHECK(h::FileFor(s_on, np.string(), ud) == np / "rp_fight_hash.txt");
+  CHECK(h::FileFor(s_online, np.string(), ud) == np / "rp_fight_hash.txt");
+  CHECK(h::FileFor(s_log, np.string(), ud) == np / "rp_fight_hash.txt");
+  CHECK(h::FileFor(s_online, "", ud) == ud / "online" / "rp_fight_hash.txt");
+  CHECK(h::FileFor(s_on, "", ud).empty());
+  CHECK(h::FileFor(s_log, "", ud).empty());
+  CHECK(h::FileFor(s_off, "", ud).empty());
+  CHECK(h::FileFor(s_online, "", fs::path()).empty());  // no user folder known: no file
+  // ConfigFrom: kOnline as kOn (h lines on), only with the log opened (rp_log.cpp AtStart: rpo.log)
+  h::Config c = h::ConfigFrom(s_online, true);
+  CHECK(c.retail && !c.session && !c.diag && !c.poke_frame && h::Writer(c, nullptr).Enabled());
+  c = h::ConfigFrom(s_online, false);
+  CHECK(!c.retail && !c.session && !h::Writer(c, nullptr).Enabled());
+  c = h::ConfigFrom(Parsed({{"DOA4_RP", "online"}, {"DOA4_RP_HASH_SESSION", "1"}}), true);
+  CHECK(c.retail && c.session);
+
+  Lines logs;
+  auto log = [&logs](std::string_view t) { logs.emplace_back(t); };
+  const fs::path file = ud / "online" / "rp_fight_hash.txt";
+  fs::create_directories(ud / "online");
+  // kOnline without DOA4_NP_DIR: the file under <user_data>/online, truncated at Start (one start, one file) before
+  // any line, then written by the armed fight site
+  {
+    std::ofstream(file, std::ios::binary) << "stale\nh 1 1 0 0 0 0\n";
+  }
+  h::Start(s_online, "", log, {}, true, ud);
+  CHECK(logs == Lines({"[doa4][RP] fight hash: retail on session off"}));
+  CHECK(fs::exists(file) && ReadAll(file).empty());
+  if (uint8_t* base = GuestSpace()) h::OnReseed(kGen, 1, kFight, base);
+  const std::string written = ReadAll(file);
+  CHECK(written.rfind("regions ", 0) == 0 && written.find("\nh 1 ") != std::string::npos);
+  CHECK(written.find("stale") == std::string::npos);
+  h::StopForTest();
+  // kOnline with DOA4_NP_DIR (a harness run): the np_dir file, truncated at Start too
+  fs::create_directories(np);
+  {
+    std::ofstream(np / "rp_fight_hash.txt", std::ios::binary) << "stale\n";
+  }
+  logs.clear();
+  h::Start(s_online, np.string(), log, {}, true, ud);
+  CHECK(fs::exists(np / "rp_fight_hash.txt") && ReadAll(np / "rp_fight_hash.txt").empty());
+  h::StopForTest();
+  // kOnline whose rpo.log was not opened (retail_allowed false): no writer, nothing truncated
+  {
+    std::ofstream(file, std::ios::binary) << "stale\n";
+  }
+  logs.clear();
+  h::Start(s_online, "", log, {}, false, ud);
+  CHECK(logs == Lines({"[doa4][RP] fight hash: retail off session off"}) && ReadAll(file) == "stale\n");
+  h::StopForTest();
+  // kOn without DOA4_NP_DIR: as before (the file is not made under the user folder)
+  logs.clear();
+  fs::remove(file);
+  h::Start(s_on, "", log, {}, true, ud);
+  if (uint8_t* base = GuestSpace()) h::OnReseed(kGen, 1, kFight, base);
+  CHECK(!fs::exists(file));
+  // (the writer also logs the guest's own lines, e.g. "[doa4][RP] delay 10", so the row looks for its line)
+  const bool not_opened =
+      std::find(logs.begin(), logs.end(), "[doa4][RP] rp_fight_hash.txt not opened: DOA4_NP_DIR not set") != logs.end();
+  if (!not_opened) {
+    for (const std::string& l : logs) std::printf("  kOn without DOA4_NP_DIR, log: %s\n", l.c_str());
+  }
+  CHECK(not_opened);
+  h::StopForTest();
+}
+
 int main(int argc, char** argv) {
   g_tmp = std::filesystem::temp_directory_path() / ("doa4_rp_hash_test_" + std::to_string(_getpid()));
   std::filesystem::remove_all(g_tmp);
@@ -1514,6 +1596,7 @@ int main(int argc, char** argv) {
   TestBetweenNetmatchOnce();
   TestBetweenQuit();
   TestBetweenClock();
+  TestOnline();
   std::error_code ec;
   std::filesystem::remove_all(g_tmp, ec);
   if (g_failures == 0) {

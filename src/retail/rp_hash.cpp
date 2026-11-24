@@ -73,7 +73,8 @@ uint64_t TotalHash(const uint64_t hashes[3]) {
 Config ConfigFrom(const Switch& s, bool retail_allowed) {
   Config c;
   // a refused switch is kOff; the look-around fix round (A1): and only with the call log opened (rp_log.cpp AtStart)
-  c.retail = s.mode == Mode::kOn && retail_allowed;
+  // Task 12: kOnline as kOn (h lines on; retail_allowed is then rpo.log opened)
+  c.retail = (s.mode == Mode::kOn || s.mode == Mode::kOnline) && retail_allowed;
   c.session = s.hash_session;
   c.diag = s.diag;
   if (!c.session) c.poke_frame = s.poke_frame;  // the equality control never pokes
@@ -290,8 +291,26 @@ void BaseMemory::Write(uint32_t address, const uint8_t* bytes, uint32_t length) 
   std::memcpy(base_ + address, bytes, length);
 }
 
-FileSink::FileSink(std::string np_dir, std::function<void(std::string_view)> log)
-    : np_dir_(std::move(np_dir)), log_(std::move(log)) {}
+FileSink::FileSink(std::string np_dir, std::function<void(std::string_view)> log, std::filesystem::path file)
+    : np_dir_(std::move(np_dir)), log_(std::move(log)), online_file_(std::move(file)) {}
+
+void FileSink::OpenNow() {
+  if (!file_ && !tried_) FileLine({});  // the open of the first line, with nothing written
+}
+
+std::filesystem::path FileFor(const Switch& s, const std::string& np_dir, const std::filesystem::path& user_data) {
+  // As FileLine builds it from np_dir: the variable's bytes in the process code page (a value that is not a path
+  // gives an empty result here; FileLine then names it)
+  if (!np_dir.empty()) {
+    try {
+      return std::filesystem::path(np_dir) / "rp_fight_hash.txt";
+    } catch (const std::exception&) {
+      return {};
+    }
+  }
+  if (s.mode == Mode::kOnline && !user_data.empty()) return user_data / "online" / "rp_fight_hash.txt";
+  return {};
+}
 
 FileSink::~FileSink() {
   if (file_) std::fclose(file_);
@@ -304,7 +323,18 @@ void FileSink::FileLine(std::string_view line) {
     if (tried_) return;
     tried_ = true;
     std::string why;
-    if (np_dir_.empty()) {
+    if (np_dir_.empty() && !online_file_.empty()) {
+      // Task 12 (kOnline without DOA4_NP_DIR): <user data>/online/rp_fight_hash.txt, shared for reading as below
+#ifdef _WIN32
+      file_ = _wfsopen(online_file_.c_str(), L"wb", _SH_DENYWR);
+#else
+      file_ = std::fopen(online_file_.c_str(), "wb");
+#endif
+      if (!file_) {
+        const std::u8string u8 = online_file_.u8string();
+        why = Printable(std::string(u8.begin(), u8.end())) + ": the file cannot be created";
+      }
+    } else if (np_dir_.empty()) {
       why = "DOA4_NP_DIR not set";
     } else {
       try {
@@ -402,7 +432,7 @@ uint32_t ThreadNumber() {
 }  // namespace
 
 void Start(const Switch& s, std::string np_dir, std::function<void(std::string_view)> log,
-           std::function<uint32_t()> frames, bool retail_allowed) {
+           std::function<uint32_t()> frames, bool retail_allowed, const std::filesystem::path& user_data) {
   const Config c = ConfigFrom(s, retail_allowed);
   // the look-around fix round (A1): one game-log line in every mode, so a copy whose call log was refused says so
   if (log) {
@@ -412,7 +442,10 @@ void Start(const Switch& s, std::string np_dir, std::function<void(std::string_v
   if (!c.retail && !c.session) return;  // both off: nothing is made, nothing is armed
   // B6: never deleted in the game (see g_owned)
   g_frames = new std::function<uint32_t()>(std::move(frames));
-  g_sink = new FileSink(std::move(np_dir), std::move(log));
+  // Task 12: under kOnline without DOA4_NP_DIR the file is FileFor's <user data>/online/rp_fight_hash.txt
+  const std::filesystem::path online_file = np_dir.empty() ? FileFor(s, np_dir, user_data) : std::filesystem::path();
+  g_sink = new FileSink(std::move(np_dir), std::move(log), online_file);
+  if (s.mode == Mode::kOnline) g_sink->OpenNow();  // one start, one file: truncated now, not at the first line
   g_owned = new Writer(c, g_sink);
   g_writer.store(g_owned, std::memory_order_release);
   if (c.retail && !c.session) g_reseed_site.store(kFightSite, std::memory_order_release);

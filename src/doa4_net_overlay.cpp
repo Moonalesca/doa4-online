@@ -5,6 +5,8 @@
 #include <imgui.h>
 #include <rex/logging.h>
 
+#include <chrono>
+#include <cstdint>
 #include <utility>
 
 #include "doa4_display.h"
@@ -16,6 +18,16 @@ NetOverlay::NetOverlay(rex::ui::ImGuiDrawer* drawer, std::function<Content()> po
 
 // "A touch larger" than the F9 lines (user request): the FPS count alone, not the whole box.
 static constexpr float kFpsFontScale = 1.35f;
+
+static uint64_t NowMs() {
+  return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count());
+}
+
+void NetOverlay::ShowFor(std::string text, uint32_t for_ms) { timed_.Show(std::move(text), NowMs(), for_ms); }
+
+bool NetOverlay::TimedUp() const { return timed_.Up(NowMs()); }
 
 void NetOverlay::OnDraw(ImGuiIO& io) {
   const Content content = poll_ ? poll_() : Content{};
@@ -40,6 +52,16 @@ void NetOverlay::OnDraw(ImGuiIO& io) {
     ImGui::SetNextWindowBgAlpha(0.85f);
     if (ImGui::Begin("##doa4_net_banner", nullptr, flags)) {
       ImGui::TextUnformatted(content.banner.c_str());
+    }
+    ImGui::End();
+  }
+  // Task 12: the timed text (ShowFor), under the banner's place, the error colour of the Online tab
+  if (const std::string& timed = timed_.Text(NowMs()); !timed.empty()) {
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, content.banner.empty() ? 24.0f : 72.0f), ImGuiCond_Always,
+                            ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowBgAlpha(0.85f);
+    if (ImGui::Begin("##doa4_timed_text", nullptr, flags)) {
+      ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.4f, 1.0f), "%s", timed.c_str());
     }
     ImGui::End();
   }

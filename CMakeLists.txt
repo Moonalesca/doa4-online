@@ -102,6 +102,7 @@ set(DEADORALIVE4_SOURCES
     src/retail/rpo_addr.cpp
     src/retail/rpo_identity.cpp
     src/retail/rpo_client.cpp
+    src/retail/rpo_live.cpp
 )
 
 if(WIN32)

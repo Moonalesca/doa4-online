@@ -92,6 +92,7 @@
 #include "net/np_upnp.h"
 #include "retail/rp_hash.h"
 #include "retail/rp_switch.h"
+#include "retail/rpo_live.h"
 
 REXCVAR_DECLARE(bool, log_noisy);
 
@@ -639,6 +640,9 @@ class DeadOrAlive4App : public rex::ReXApp {
     MountCacheDevice();
     SetUpTitleWord();  // after the mounts, before any guest code runs: the game reads spr.afs and sheet 3's sprite records
     SetUpSuits();      // after the mounts and SetUpExtras (OnPostLoadXexImage), before any guest code runs
+    // Real online Task 12 (DOA4_RP=online only; rp_switch.h OnlineStart): the identity and the bounded sign-in, after
+    // the last install of a start (SetUpSuits) and before any guest code; never in a session process
+    doa4::rp::OnlineStart(UserData(), session_.has_value());
     StartThreadSnapshotter();
     StartTestLobbyWatch();  // netplay: DOA4_NP_TEST_DIR only (np_ctl.on creates the lobby)
     {
@@ -679,7 +683,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     SetUpExtras();  // before any guest code runs: the tweaks patch tables read at boot
     SetUpSnapshotWatcher();  // before the first guest swap, so the swap counts start together
     StartNetplaySession();   // DOA4_NP only: record / replay / hash from the first frame
-    doa4::rp::AtStart();     // the retail online proof's switch (src/retail/rp_switch.h): before the game's XNetStartup
+    // the retail online proof's switch (src/retail/rp_switch.h): before the game's XNetStartup. DOA4_RP=online (Task 12):
+    // rpo.log under UserData()/online, or the base build in a session process (session_ is final here: the hand-off
+    // was read in NetplayAtStart and a failed redirect cleared it in OnFinalizePaths)
+    doa4::rp::AtStart(UserData(), session_.has_value());
     // Skip the boot intro (doa4_intro_skip.h): the start-up value, before any guest code runs; a later change in the menu applies
     // at the next start. In a session the session's movie gate decides alone.
     const bool skip_intro = rex::cvar::Query<bool>("doa4_skip_intro");
@@ -1150,6 +1157,12 @@ class DeadOrAlive4App : public rex::ReXApp {
   // The Online tab (Task 14) or the first np_ctl.on: the lobby, created once.
   void EnsureLobby() {
     if (lobby_ || session_) return;
+    // Real online Task 12 (DOA4_RP=online): the mode started here owns the process's network; no released-netplay
+    // lobby (and no UDP 7200-7215). The Online tab shows the mode's line instead of Host and Join (OnlineViewIn).
+    if (doa4::rpo::live::BlocksLobby(doa4::rpo::live::Started())) {
+      REXLOG_INFO("[doa4][NET] the lobby is not started: DOA4_RP=online");
+      return;
+    }
     lobby_ = std::make_unique<doa4::np::online::Lobby>();
     lobby_live_.store(lobby_.get(), std::memory_order_release);  // the updater's may_swap question reads it
     std::string error;
@@ -1198,6 +1211,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     in.restart_pending = doa4::updater::RestartPending();
     in.suits_import_busy = menu_suits_flow_ && menu_suits_flow_->busy();  // the Esc import runs (UI thread)
     in.suits_restart_pending = suits_restart_pending_;                    // the latch, not restart_needed()
+    in.rpo_line = doa4::rpo::live::TabLine();  // Task 12: DOA4_RP=online's line in place of Host and Join, or ""
     return in;
   }
 
@@ -1234,7 +1248,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     if (net_closing_.load(std::memory_order_acquire) || !drawer_) return;
     const doa4::online_view::In in = OnlineViewIn(false);
     bool want = (in.show_stats && (in.in_session || in.lobby_open)) || rex::cvar::Query<bool>("doa4_show_fps") ||
-                update_notice_shown_;  // Task 15: the start-up update notice on the title
+                update_notice_shown_ ||  // Task 15: the start-up update notice on the title
+                (net_overlay_ && net_overlay_->TimedUp());  // real online Task 12: a timed text is up
     if (!want && in.in_session) {
       want = !NetOverlayContent().banner.empty();
     }
@@ -1296,6 +1311,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     PollExtrasRequest();
     SaveLanguageChoice();
     PollUpdateNotice();  // Task 15: arrived answers, the title watch (a timer: a minimized window never paints)
+    PollOnlineNotice();  // real online Task 12: an offline start's text after the game's sign-in screen
     if (rex::cvar::Query<bool>("doa4_show_fps")) {
       const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
       fps_meter_.Sample(GpuSwaps(), now);
@@ -1307,6 +1323,27 @@ class DeadOrAlive4App : public rex::ReXApp {
       fps_meter_ = {};  // on again later: a new window, not an average over the time it was off
     }
     PaintOverlayDuringHold();
+  }
+
+  // Real online Task 12 (UI thread, every UI tick): each sign-in screen of an offline DOA4_RP=online start (rpo_live.h
+  // NoteSigninUi; the game goes back to MODE SELECT) shows the start's text for kNoticeMs in the overlay; the overlay
+  // goes when the text has ended and nothing else wants it. The text is logged when shown (a minimized window never
+  // paints: the harness's evidence).
+  void PollOnlineNotice() {
+    if (!drawer_) return;
+    std::string text;
+    if (doa4::rpo::live::TakeNotice(&text) && !text.empty()) {
+      if (!net_overlay_) {
+        net_overlay_ = std::make_unique<doa4::NetOverlay>(drawer_, [this] { return NetOverlayContent(); });
+        REXLOG_INFO("[doa4][NET] overlay: shown");
+      }
+      net_overlay_->ShowFor(text, doa4::rpo::live::kNoticeMs);
+      online_notice_up_ = true;
+      REXLOG_INFO("[doa4][RPO] notice shown for {} ms: {}", doa4::rpo::live::kNoticeMs, text);
+    } else if (online_notice_up_ && !(net_overlay_ && net_overlay_->TimedUp())) {
+      online_notice_up_ = false;
+      UpdateNetOverlay();  // the text has ended: the overlay stays only if something else wants it
+    }
   }
 
   // Issue #4: the overlay is display-only (doa4_net_overlay.h), so the guest output's frames repaint it. During a hold
@@ -1460,7 +1497,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     doa4::np::Shutdown();
     // the retail proof's Live-call log (look-around fix round, LR8): its pending repeat counts reach the file at exit
     // outside a session too (a session's own Quit flushed it inside np::Shutdown above; this second flush then writes
-    // nothing new). No log open (DOA4_RP unset or refused): returns at once. The between record (rp_between.txt, --diag)
+    // nothing new; under DOA4_RP=online the log is rpo.log). No log open (DOA4_RP unset or refused): returns at once. The
+    // between record (rp_between.txt, --diag)
     // beside it, in np_session.cpp Quit's order (final review m1): since B6 this is its only exit route outside a session.
     doa4::rp::FlushLog();
     doa4::rp::hash::FlushBetween();
@@ -1960,6 +1998,7 @@ class DeadOrAlive4App : public rex::ReXApp {
   bool update_title_pending_ = false;   // a press on the title was pending at the last tick (for its log lines)
   int update_title_lines_ = 0;          // how many of those lines were logged (capped at 32)
   bool update_notice_shown_ = false;    // the overlay shows the notice now
+  bool online_notice_up_ = false;       // real online Task 12: the overlay shows an offline start's text (UI thread)
 
   // First-run setup (doa4_setup_dialog.h): the screen while it is open, and
   // the folder the game started from.

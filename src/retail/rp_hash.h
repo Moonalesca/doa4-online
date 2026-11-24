@@ -13,7 +13,8 @@
 // frame <l>: not written`.
 //
 // Where the h line is taken:
-// - a retail match (DOA4_RP=on, DOA4_RP_HASH_SESSION unset): in the hook of sub_82334C60, BEFORE the original function,
+// - a retail match (DOA4_RP=on or, from real online Task 12, DOA4_RP=online; DOA4_RP_HASH_SESSION unset): in the hook
+//   of sub_82334C60, BEFORE the original function,
 //   when the generator is kGenerator and the return address is kFightSite (recomp.9.cpp:66444-66446; the other two
 //   seedings of the same generator, kSetupSite and kStartSite, write nothing). <frame> is the netmatch frame.
 // - the equality control (DOA4_RP_HASH_SESSION=1, whatever DOA4_RP is): from our own session's frame hook, right after the
@@ -52,6 +53,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -115,7 +117,7 @@ class Sink {
 };
 
 struct Config {
-  bool retail = false;    // DOA4_RP=on: h lines from OnReseed
+  bool retail = false;    // DOA4_RP=on (or online, Task 12): h lines from OnReseed
   bool session = false;   // DOA4_RP_HASH_SESSION=1: h lines from OnSessionFrame instead, none from OnReseed
   bool diag = false;      // DOA4_RP_DIAG=1: a raw line after each h line
   std::optional<uint32_t> poke_frame;  // retail only
@@ -124,8 +126,13 @@ struct Config {
 // From the process's switch: retail = DOA4_RP=on (a refused switch is off) and, from the look-around fix round (A1),
 // `retail_allowed` (rp_log.cpp AtStart: the call log opened; a copy whose log is refused runs as the base build, so it
 // arms nothing and pokes nothing), session = DOA4_RP_HASH_SESSION=1 (not changed by retail_allowed). The poke is
-// dropped in the session mode (the equality control never pokes).
+// dropped in the session mode (the equality control never pokes). Real online Task 12: DOA4_RP=online counts as `on`
+// here (h lines on; `retail_allowed` is then rpo.log opened); its switch carries no poke and no diag.
 Config ConfigFrom(const Switch& s, bool retail_allowed);
+
+// Real online Task 12: the hash file. Pure. <np_dir>/rp_fight_hash.txt when np_dir is set (as before, every mode);
+// else, under kOnline only, <user_data>/online/rp_fight_hash.txt (empty when user_data is); else empty (no file).
+std::filesystem::path FileFor(const Switch& s, const std::string& np_dir, const std::filesystem::path& user_data);
 
 class Writer {
  public:
@@ -200,11 +207,13 @@ class BaseMemory final : public Memory {
 
 // The file <np_dir>/rp_fight_hash.txt, created at the first line (never before) and flushed after every line, so each
 // line reaches the file whole in one write; the game's log through `log`. A file that cannot be created logs one line
-// `[doa4][RP] rp_fight_hash.txt not opened: <why>` and drops every line.
+// `[doa4][RP] rp_fight_hash.txt not opened: <why>` and drops every line. Real online Task 12: a non-empty `file` (the
+// online file of FileFor, np_dir empty) is the hash file instead; OpenNow creates (truncates) it at once.
 class FileSink final : public Sink {
  public:
-  FileSink(std::string np_dir, std::function<void(std::string_view)> log);
+  FileSink(std::string np_dir, std::function<void(std::string_view)> log, std::filesystem::path file = {});
   ~FileSink() override;
+  void OpenNow();  // Task 12: the file's open, made now instead of at the first line (kOnline: one start, one file)
   void FileLine(std::string_view line) override;
   void GameLog(std::string_view text) override;
   void BetweenLine(std::string_view line) override;
@@ -213,6 +222,7 @@ class FileSink final : public Sink {
  private:
   std::string np_dir_;
   std::function<void(std::string_view)> log_;
+  std::filesystem::path online_file_;  // Task 12: the hash file when np_dir is empty (kOnline), else empty
   std::FILE* file_ = nullptr;
   bool tried_ = false;
   std::FILE* between_ = nullptr;  // rp_between.txt, unbuffered: BetweenFlush's one fwrite is one write
@@ -225,8 +235,11 @@ class FileSink final : public Sink {
 // with `retail_allowed` = the log opened). Writes one game-log line `[doa4][RP] fight hash: retail on|off session
 // on|off` (ConfigFrom(s, retail_allowed)'s two fields), then makes the process's Writer only when that config is
 // enabled; arms OnReseed only for the retail mode. `np_dir` is DOA4_NP_DIR as given; `log` writes one game-log line.
+// Real online Task 12: `user_data` (the app's UserData(); rp::AtStart passes it) gives the file FileFor names; under
+// kOnline the file is truncated here, at program start, when a Writer is made (one start, one file), instead of at its
+// first line.
 void Start(const Switch& s, std::string np_dir, std::function<void(std::string_view)> log,
-           std::function<uint32_t()> frames, bool retail_allowed);
+           std::function<uint32_t()> frames, bool retail_allowed, const std::filesystem::path& user_data = {});
 // The hook of sub_82334C60 calls this first. Unarmed (every mode but the retail one) or any other return address: one
 // comparison and out, no read; with the between record on (retail and DOA4_RP_DIAG=1) every return address reaches the
 // Writer, and a site other than the fight's also reads the session frame and the calling thread's number.

@@ -1,6 +1,8 @@
 // The retail online proof's switch (rp_switch.h). No SDK: the host test builds this file and rp_answers.cpp alone.
 #include "rp_switch.h"
 
+#include "rpo_config.h"  // Task 12: the built-in server (header only: no rpo_*.cpp is needed to link this file)
+
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -75,6 +77,124 @@ std::string FolderProblem(const std::string& dir) {
   return {};
 }
 
+// ---- Task 12: DOA4_RP=online's settings (rp_switch.h) ----
+
+// An IPv4 address as text: four canonical decimal numbers 0 to 255 joined by three dots.
+bool Ipv4Text(std::string_view v) {
+  int parts = 0;
+  size_t start = 0;
+  while (true) {
+    const size_t dot = v.find('.', start);
+    const std::string_view part = v.substr(start, dot == std::string_view::npos ? std::string_view::npos : dot - start);
+    const std::optional<uint32_t> n = Number(part);
+    if (!n || *n > 255) return false;
+    ++parts;
+    if (dot == std::string_view::npos) break;
+    start = dot + 1;
+  }
+  return parts == 4;
+}
+
+// A host name: letters, digits, '-' and '.', labels of 1 to 63 bytes, none starting or ending with '-', at most 253.
+bool NameText(std::string_view v) {
+  if (v.empty() || v.size() > 253) return false;
+  size_t start = 0;
+  while (true) {
+    const size_t dot = v.find('.', start);
+    const std::string_view label = v.substr(start, dot == std::string_view::npos ? std::string_view::npos : dot - start);
+    if (label.empty() || label.size() > 63 || label.front() == '-' || label.back() == '-') return false;
+    for (char c : label) {
+      const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-';
+      if (!ok) return false;
+    }
+    if (dot == std::string_view::npos) return true;
+    start = dot + 1;
+  }
+}
+
+// host:port as DOA4_RPO_SERVER takes it. A host of digits and dots only is read as an IPv4 address.
+bool ServerText(std::string_view v, std::string* host, uint16_t* port) {
+  const size_t colon = v.find(':');
+  if (colon == std::string_view::npos || v.find(':', colon + 1) != std::string_view::npos) return false;
+  const std::string_view h = v.substr(0, colon);
+  const std::optional<uint32_t> p = Number(v.substr(colon + 1));
+  if (!p || *p < 1 || *p > 65535) return false;
+  const bool digits_and_dots = !h.empty() && h.find_first_not_of("0123456789.") == std::string_view::npos;
+  if (digits_and_dots ? !Ipv4Text(h) : !NameText(h)) return false;
+  *host = std::string(h);
+  *port = uint16_t(*p);
+  return true;
+}
+
+int HexDigit(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+bool KeyText(std::string_view v, std::array<uint8_t, 32>* key) {
+  if (v.size() != 64) return false;
+  std::array<uint8_t, 32> k{};
+  for (size_t i = 0; i < 32; ++i) {
+    const int hi = HexDigit(v[2 * i]);
+    const int lo = HexDigit(v[2 * i + 1]);
+    if (hi < 0 || lo < 0) return false;
+    k[i] = uint8_t(hi * 16 + lo);
+  }
+  *key = k;
+  return true;
+}
+
+// The proof's own variables, which `online` ignores (rp_switch.h), in the order Switch::ignored lists them.
+constexpr const char* kProofVariables[] = {"DOA4_RP_INDEX", "DOA4_RP_NAME",  "DOA4_RP_DIR",     "DOA4_RP_PING",
+                                           "DOA4_RP_POKE",  "DOA4_RP_STATS", "DOA4_RP_ANSWERS", "DOA4_RP_DIAG"};
+
+void ParseOnline(const std::function<std::string(const char*)>& env, Switch& s, std::vector<std::string>& problems) {
+  for (const char* name : kProofVariables) {
+    if (!env(name).empty()) s.ignored.push_back(name);
+  }
+  s.rpo_host = std::string(rpo::kServerHost);
+  s.rpo_port = rpo::kServerPort;
+  s.rpo_key = rpo::kServerKey;
+  if (const std::string v = env("DOA4_RPO_SERVER"); !v.empty()) {
+    std::string host;
+    uint16_t port = 0;
+    if (ServerText(v, &host, &port)) {
+      s.rpo_host = std::move(host);
+      s.rpo_port = port;
+      s.rpo_server_given = true;
+    } else {
+      problems.push_back("DOA4_RPO_SERVER=" + Printable(v) +
+                         " is not host:port (an IPv4 address or a name, port 1 to 65535)");
+    }
+  }
+  if (const std::string v = env("DOA4_RPO_KEY"); !v.empty()) {
+    if (KeyText(v, &s.rpo_key)) {
+      s.rpo_key_given = true;
+    } else {
+      problems.push_back("DOA4_RPO_KEY=" + Printable(v) + " is not 64 hex digits");
+    }
+  }
+  if (const std::string v = env("DOA4_RPO_UDP_PORT"); !v.empty()) {
+    const std::optional<uint32_t> n = Number(v);
+    if (n && *n >= 1024 && *n <= 65535) {
+      s.rpo_udp_port = uint16_t(*n);
+    } else {
+      problems.push_back("DOA4_RPO_UDP_PORT=" + Printable(v) + " is not 1024 to 65535");
+    }
+  }
+  for (const auto& [name, flag] : {std::pair<const char*, bool*>{"DOA4_RPO_ALLOW_PRIVATE", &s.rpo_allow_private},
+                                   std::pair<const char*, bool*>{"DOA4_RPO_BLOCK_DIRECT", &s.rpo_block_direct}}) {
+    const std::string v = env(name);
+    if (v == "1") {
+      *flag = true;
+    } else if (!v.empty()) {
+      problems.push_back(std::string(name) + "=" + Printable(v) + " is not 1");
+    }
+  }
+}
+
 // The answers file's bytes, or std::nullopt when it cannot be read (not a path, missing, a folder, a read error).
 std::optional<std::string> ReadFile(const std::string& file) {
   namespace fs = std::filesystem;
@@ -127,9 +247,19 @@ Switch Parse(const std::function<std::string(const char*)>& env) {
     s.mode = Mode::kLog;
   } else if (mode == "on") {
     s.mode = Mode::kOn;
+  } else if (mode == "online") {
+    s.mode = Mode::kOnline;
+  } else if (mode == "off") {
+    s.mode = Mode::kOff;  // Task 12: kOff in every build (the test build's unset is `online`)
   } else if (!mode.empty()) {
-    problems.push_back("DOA4_RP=" + Printable(mode) + " is not log or on");
+    problems.push_back("DOA4_RP=" + Printable(mode) + " is not off, log, on or online");
+  } else {
+#ifdef DOA4_RPO_TEST_BUILD
+    s.mode = Mode::kOnline;  // plan D22: a test build starts online unless DOA4_RP says otherwise
+#endif
   }
+
+  if (s.mode == Mode::kOnline) ParseOnline(env, s, problems);  // the proof's variables below are not read
 
   if (s.mode == Mode::kLog || s.mode == Mode::kOn) {
     const std::string diag = env("DOA4_RP_DIAG");

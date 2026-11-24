@@ -6902,6 +6902,52 @@ def test_rp_pair_switch(root):
     check("[doa4][RP] live_calls.log not opened: " in (rp_field(v, 2, "switch") or ""), f"rp_pair log not opened: quoted: {rp_field(v, 2, 'switch')!r}")
 
 
+def test_rp_pair_online(root):
+    # Real online Task 12 (PR-12f): --rp online gives each copy DOA4_RP=online and no DOA4_RP_INDEX, _NAME or _DIR; the
+    # caller's DOA4_RPO_* settings (removed with every other DOA4_ variable otherwise) reach the copy; the copy's mode line
+    # is the online one and the lifted line is wanted as for log and on. A caller's DOA4_RP_INDEX is still removed.
+    code, out, runs = rp_run(root, "ol", "both quit\n", "--solo", "--rp", "online", DOA4_RPO_SERVER="127.0.0.1:7400",
+                             DOA4_RPO_UDP_PORT="7241", DOA4_RP_INDEX="2", DOA4_RPO_OTHER="x")
+    v = rp_verdict(runs, "ol")
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair online: the run is ok: exit {code}\n{v}\n{out}")
+    rep = rp_report(runs, "ol", 1)
+    got = {k[4:]: val for k, val in rep.items() if k.startswith("env DOA4_RP")}
+    check(got == {"DOA4_RP": "online", "DOA4_RPO_SERVER": "127.0.0.1:7400", "DOA4_RPO_UDP_PORT": "7241"},
+          f"rp_pair online: the copy's DOA4_RP* values are DOA4_RP=online and the passed settings only: {got}")
+    mode = rp_field(v, 1, "mode") or ""
+    check(mode.startswith("[doa4][RP] DOA4_RP=online: rpo.log ") and "server DOA4_RPO_SERVER" in mode and mode.endswith("udp port 7241"),
+          f"rp_pair online: the copy's mode line is the online one: {mode!r}")
+    check(rp_field(v, 1, "switch") == "[doa4][RP] the DOA ONLINE block is lifted", f"rp_pair online: lifted: {rp_field(v, 1, 'switch')!r}")
+    cmdtxt = rp_text(os.path.join(runs, "ol_1", "command.txt"))
+    check("DOA4_RPO_SERVER=127.0.0.1:7400\n" in cmdtxt and "DOA4_RP_INDEX" not in cmdtxt,
+          f"rp_pair online: command.txt records what the copy got: {cmdtxt!r}")
+    # without the settings set: none is passed (the built-in server)
+    code, out, runs = rp_run(root, "ob", "both quit\n", "--solo", "--rp", "online")
+    v = rp_verdict(runs, "ob")
+    rep = rp_report(runs, "ob", 1)
+    got = {k[4:]: val for k, val in rep.items() if k.startswith("env DOA4_RP")}
+    check(code == 0 and rp_first(v) == "verdict ok" and got == {"DOA4_RP": "online"},
+          f"rp_pair online, built-in server: ok with DOA4_RP=online alone: exit {code} {got}\n{v}\n{out}")
+    # under --rp on the DOA4_RPO_* settings are not passed
+    code, out, runs = rp_run(root, "oo", "both quit\n", "--solo", "--rp", "on", DOA4_RPO_SERVER="127.0.0.1:7400")
+    rep = rp_report(runs, "oo", 1)
+    check(code == 0 and not any(k.startswith("env DOA4_RPO_") for k in rep), f"rp_pair on: no DOA4_RPO_ value: {sorted(rep)}")
+    # rpo.log not opened: the switch is not applied (the refusal quoted), as for live_calls.log
+    code, out, runs = rp_run(root, "on2", "both quit\n", "--solo", "--rp", "online", FAKE_RP_NOT_OPENED="_1")
+    v = rp_verdict(runs, "on2")
+    check(code == 1 and rp_first(v) == "verdict not judged: switch not applied for copy 1"
+          and "[doa4][RP] rpo.log not opened: " in (rp_field(v, 1, "switch") or ""),
+          f"rp_pair online, rpo.log not opened: not judged, quoted: exit {code}\n{v}\n{out}")
+    # the other mode's line under online: not judged (the mode line is checked as for log and on)
+    code, out, runs = rp_run(root, "om", "both quit\n", "--solo", "--rp", "online", FAKE_RP_MODE_OTHER="_1")
+    v = rp_verdict(runs, "om")
+    check(code == 1 and rp_first(v) == "verdict not judged: mode not shown for copy 1", f"rp_pair online, other mode line: exit {code}\n{v}\n{out}")
+    # --diag is refused with online (the copy ignores DOA4_RP_DIAG)
+    code, out, made = rp_refused(root, "od", "both quit\n", "--solo", "--rp", "online", "--diag")
+    check(code == 2 and "--diag works only with --rp log or --rp on" in out and rp_nothing_made(made, "od"),
+          f"rp_pair online --diag: refused before anything: exit {code}\n{out}")
+
+
 # An answers file with every line class of the README's grammar (fix round 2, F): 3 skip lines, 4 result lines, derived by
 # hand line by line: "# answers" nothing / "skip 1 2" skip / "" nothing / "result 3" result / "  skip" skip (outer spaces) /
 # "   " nothing / "  # indented note" nothing / "skipper 4" result (first word is not skip) / "SKIP 5" result (skip is

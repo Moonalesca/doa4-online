@@ -27,6 +27,10 @@ struct In {
   bool restart_pending = false;  // updater::RestartPending(): this process swapped a release in
   bool suits_import_busy = false;       // the Esc menu's swimsuit import runs
   bool suits_restart_pending = false;   // an Esc import changed the swimsuit folder: latched until the next start
+  // Real online Task 12: DOA4_RP=online's one line (rpo_live.h TabLine), or "" (the tab as before). Non-empty: the tab's
+  // status line is this line and Host, Join, the code, Reach out, Start and Disconnect are not shown (no lobby exists
+  // under the mode: EnsureLobby returns at once).
+  std::string rpo_line;
 };
 
 struct View {

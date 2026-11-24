@@ -141,8 +141,8 @@ def switch_lines():
         lines.append(f"[doa4][RP] audio_mute={'true' if mute else 'false'}")
     mode = os.environ.get("DOA4_RP", "")
     problems = []
-    if mode not in ("", "log", "on"):
-        problems.append(f"DOA4_RP={mode} is not log or on")
+    if mode not in ("", "off", "log", "on", "online"):
+        problems.append(f"DOA4_RP={mode} is not off, log, on or online")
     index = os.environ.get("DOA4_RP_INDEX", "")
     name = os.environ.get("DOA4_RP_NAME", "")
     folder = os.environ.get("DOA4_RP_DIR", "")
@@ -161,8 +161,10 @@ def switch_lines():
     if problems:
         lines.append(f"[doa4][RP] switch refused: {', '.join(problems)}; running as the base build")
         return lines, None
-    if not mode:
+    if not mode or mode == "off":
         return lines, None
+    if mode == "online":
+        return online_lines(lines), None
     path = os.path.join(OUT, "live_calls.log")
     if listed("FAKE_RP_NOT_OPENED"):
         lines.append(f"[doa4][RP] live_calls.log not opened: {path}; running as the base build")
@@ -192,6 +194,32 @@ def switch_lines():
     if answers and not listed("FAKE_RP_NO_ANSWERS"):
         lines.append(answers_line(answers))
     return lines, calls
+
+
+def online_lines(lines):
+    """Real online Task 12: the lines of DOA4_RP=online with no server answering (src/retail/rp_log.cpp AtStart and
+    OnlineStart, src/retail/rpo_live.cpp AtPostSetup): the mode line once rpo.log (<user data>/online/rpo.log, the
+    --user_data_root argument) is open, the offline start's line, then the lifted line. rpo.log itself is not written
+    (the driver never reads it). Bad days: FAKE_RP_NOT_OPENED (rpo.log not opened: the base build), FAKE_RP_NO_MODE,
+    FAKE_RP_MODE_OTHER (the `log` mode line instead)."""
+    ud = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--user_data_root=")), "")
+    path = os.path.join(ud, "online", "rpo.log")
+    if listed("FAKE_RP_NOT_OPENED"):
+        lines.append(f"[doa4][RP] rpo.log not opened: {printable(path)}; running as the base build")
+        return lines
+    server = os.environ.get("DOA4_RPO_SERVER")
+    udp = os.environ.get("DOA4_RPO_UDP_PORT") or "7240"
+    mode_line = (f"[doa4][RP] DOA4_RP=online: rpo.log {printable(path)}, server "
+                 f"{'DOA4_RPO_SERVER' if server else 'none (built-in empty)'}, key "
+                 f"{'DOA4_RPO_KEY' if os.environ.get('DOA4_RPO_KEY') else 'built-in'}, udp port {udp}")
+    if listed("FAKE_RP_MODE_OTHER"):
+        lines.append("[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered")
+    elif not listed("FAKE_RP_NO_MODE"):
+        lines.append(mode_line)
+    lines.append("[doa4][RPO] start: offline: DOA ONLINE is offline: the server did not answer. Restart the game to try "
+                 "again.")
+    lines.append("[doa4][RP] the DOA ONLINE block is lifted")
+    return lines
 
 
 def answers_line(path):

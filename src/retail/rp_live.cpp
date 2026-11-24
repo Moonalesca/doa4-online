@@ -63,6 +63,7 @@
 #include "rp_stats.h"
 #include "rp_storage.h"
 #include "rp_verify.h"
+#include "rpo_live.h"
 
 namespace doa4::rp::live {
 namespace {
@@ -175,6 +176,15 @@ State& St() {
 
 std::atomic<bool> g_diag{false};
 std::atomic<bool> g_on{false};
+// Real online Task 12: DOA4_RP=online (set by Install, before guest code, with g_on). The stand-in then runs as under
+// `on` with these differences: the sign-in state, xuid and name come from the start (rpo_live.h), no meeting store is
+// made (every store call site answers as with no store: a refusal or no row, PR-12c), the copy index is 1 (the proof's
+// copy-1 identity for the answers Task 14 replaces), the Live connection order is chosen at the first frame step from
+// the start (online: as `on`'s boot order; offline: never, as run rp5_skipsignin), and every hook answers as the base
+// build unless the start answers (rpo_live.h Answers, PR-12e).
+std::atomic<bool> g_online{false};
+// The Live connection's order is still to be set from the start (g_online; the frame step, under State::mu).
+bool g_online_order_pending = false;
 thread_local int t_bound_port = -1;  // the host port this thread's last bind was mapped to (the socket line)
 // Task 7 round 3b (review M-a): true on the frame step's thread while it completes the requests it took (OnFrame). A
 // request is running only then, and that thread runs no guest code meanwhile (the answers and CompleteOverlappedEx run
@@ -317,18 +327,24 @@ void Broadcast(const std::vector<Notification>& notes, const std::string& why) {
 
 std::optional<uint32_t> SigninState(uint32_t user) {
   State& s = St();
+  // Task 12: under `online`, user 0 is 2 in an online start and 1 in an offline one (rpo_live.h SigninStateFor)
+  if (g_online.load(std::memory_order_relaxed)) return rpo::live::SigninStateFor(user, rpo::live::Started());
   // acquire: pairs with the frame step's release store, made before the 0xA/1 is queued (OnFrame)
   return SigninAnswer(user, s.order, s.signin_delivered.load(std::memory_order_acquire));
 }
 
 std::optional<uint64_t> XuidHook(uint32_t user) {
   State& s = St();
+  // Task 12: under `online`, the start's xuid (rpo_live.h Xuid: the cached number's in an offline start)
+  if (g_online.load(std::memory_order_relaxed)) return rpo::live::XuidFor(user, rpo::live::Started(), rpo::live::Xuid());
   if (user != 0 || s.answers.Skipped("xuid")) return std::nullopt;
   return Xuid(s.index);
 }
 
 std::optional<std::string> NameHook(uint32_t user) {
   State& s = St();
+  // Task 12: under `online`, the identity's name
+  if (g_online.load(std::memory_order_relaxed)) return rpo::live::NameFor(user, rpo::live::Started(), rpo::live::Name());
   if (user != 0 || s.answers.Skipped("name")) return std::nullopt;
   return s.name;
 }
@@ -650,6 +666,9 @@ std::optional<uint32_t> UiHook(std::string_view name, std::span<const uint32_t>)
     }
     if (!started) return kErrorAccessDenied;  // a sign-in screen is already up (fork: xam_ui.cc:2226-2228)
     Broadcast(now, "");
+    // Task 12: an offline start's sign-in screen (the game then returns to MODE SELECT, run rp5_skipsignin): the app
+    // shows the start text for rpo_live.h kNoticeMs (NoteSigninUi does nothing for any other start)
+    if (g_online.load(std::memory_order_relaxed)) rpo::live::NoteSigninUi();
     return 0u;  // X_ERROR_SUCCESS
   }
   if (const auto it = s.answers.ui.find(name); it != s.answers.ui.end()) return it->second;
@@ -861,6 +880,7 @@ uint32_t StatsFlush(uint32_t buffer) {
 // Logged on to Live as the stand-in answers it: user 0 is answered 2 now (acquire as in SigninState).
 bool OnLive() {
   State& s = St();
+  if (g_online.load(std::memory_order_relaxed)) return rpo::live::Online();  // Task 12: an online start
   return SigninAnswer(0, s.order, s.signin_delivered.load(std::memory_order_acquire)).has_value();
 }
 
@@ -1812,11 +1832,24 @@ void SampleRoom(State& s, std::optional<uint32_t> mgr16, std::vector<std::string
 
 }  // namespace
 
+// Task 12 (PR-12e): a hook installed under `online` answers as the base build (`none`, the SDK's own) unless the start
+// answers (rpo_live.h Answers: an online or offline start; not before the start, not after a refused one).
+template <class R, class... A>
+void GateOnline(std::function<R(A...)>& hook, R none) {
+  if (!hook) return;
+  hook = [inner = std::move(hook), none](A... args) -> R {
+    if (!rpo::live::Answers(rpo::live::Started())) return none;
+    return inner(args...);
+  };
+}
+
 void Install(const Switch& sw) {
   State& s = St();
   xam::LiveHooks& h = xam::live_hooks();
-  const InstallMode mode =
-      sw.mode == Mode::kOn ? InstallMode::kOn : sw.mode == Mode::kLog ? InstallMode::kLog : InstallMode::kOff;
+  const bool online = sw.mode == Mode::kOnline;  // Task 12: installed as `on`, with the differences of g_online
+  const InstallMode mode = (sw.mode == Mode::kOn || online) ? InstallMode::kOn
+                           : sw.mode == Mode::kLog          ? InstallMode::kLog
+                                                            : InstallMode::kOff;
   // review m5: the built-in message answers are read from kBuiltIns (rp_answers.h AnyMessageAnswer)
   const async::Timing timing = async::TimingFor(sw.answers.Skipped("async_later"), sw.answers.Skipped("async_short"));
   const Members m =
@@ -1827,22 +1860,30 @@ void Install(const Switch& sw) {
   }
   if (mode == InstallMode::kOn) {
     std::lock_guard<std::mutex> lock(s.mu);
-    s.index = sw.index;
+    // Task 12: under `online` the switch carries no copy index, name, answers file or folder (rp_switch.h): the
+    // proof's copy 1 for the answers that still read the index (Task 14 replaces them), no store
+    s.index = online ? 1 : sw.index;
     s.name = sw.name;
     s.answers = sw.answers;
     s.order = OrderOf(sw.answers.Skipped("signin"), sw.answers.Skipped("signin_boot"),
                       sw.answers.Skipped("signin_ui"));
+    if (online) {
+      s.order = SigninOrder::kNever;  // unused under `online` (SigninState and OnLive read the start); the log line
+      g_online_order_pending = true;  // the Live connection's order: at the first frame step, from the start
+    }
     s.live = LiveConnection(s.order, sw.answers.Skipped("live_connection"));
     s.timing = timing;
     // Task 7 round 3b: the one meeting store of this process, on DOA4_RP_DIR (rp_switch.cpp checked that it is an
     // existing folder this process can write in; the same UTF-8 conversion). Under `on` only: never under unset or
-    // `log`. The constructor does no file I/O.
+    // `log`, nor (Task 12, PR-12c) under `online`. The constructor does no file I/O.
     try {
-      s.store = new meet::Store(std::filesystem::path(std::u8string(sw.dir.begin(), sw.dir.end())), sw.stats_empty,
-                                [](std::string_view line) {
-                                  ++t_meet_misses;  // called on the calling thread (rp_meet.h), for the search's m4
-                                  rp::LogLine("stand-in meet: " + std::string(line));
-                                });
+      if (!online) {
+        s.store = new meet::Store(std::filesystem::path(std::u8string(sw.dir.begin(), sw.dir.end())), sw.stats_empty,
+                                  [](std::string_view line) {
+                                    ++t_meet_misses;  // called on the calling thread (rp_meet.h), for the search's m4
+                                    rp::LogLine("stand-in meet: " + std::string(line));
+                                  });
+      }
     } catch (...) {
       s.store = nullptr;  // every store answer then logs "no store"
     }
@@ -1859,6 +1900,7 @@ void Install(const Switch& sw) {
       return store ? store->PutQos(id, *bytes) : meet::Status{false, "no store"};
     });
     s.ping = uint32_t(sw.ping_ms);
+    if (online) g_online.store(true, std::memory_order_release);  // before g_on: no hook runs yet (before guest code)
     g_on.store(true, std::memory_order_release);
   }
   // The members MembersFor names (rp_rules.h), each with its hook.
@@ -1874,6 +1916,19 @@ void Install(const Switch& sw) {
   if (m.later) {  // round 4: answered asynchronous messages completed by the frame step (rp_async.h)
     h.xmsg_later = LaterHook;
     h.xmsg_cancel = CancelHook;
+  }
+  if (online) {  // Task 12 (PR-12e): each hook answers as the base build until the start answers (the log is not gated)
+    GateOnline(h.signin_state, std::optional<uint32_t>());
+    GateOnline(h.xuid, std::optional<uint64_t>());
+    GateOnline(h.name, std::optional<std::string>());
+    GateOnline(h.privilege, std::optional<uint32_t>());
+    GateOnline(h.xmsg, std::optional<uint32_t>());
+    GateOnline(h.net, std::optional<uint32_t>());
+    GateOnline(h.ui, std::optional<uint32_t>());
+    GateOnline(h.address, xam::LiveAddress{});
+    GateOnline(h.after, std::string());
+    GateOnline(h.xmsg_later, std::optional<uint32_t>());
+    GateOnline(h.xmsg_cancel, false);
   }
   if (mode != InstallMode::kOn) return;
   // The look-around fix round (B1): the sessions this copy hosted at an earlier start over the same DOA4_RP_DIR (the
@@ -1892,10 +1947,17 @@ void Install(const Switch& sw) {
     given += b.name;
   }
   REXLOG_INFO("[doa4][RP] stand-in: {}", given);
-  REXLOG_INFO("[doa4][RP] meet: {}", s.store ? "store opened on DOA4_RP_DIR" : "no store (it could not be opened)");
-  REXLOG_INFO("[doa4][RP] sign-in order: {}", s.order == SigninOrder::kBoot   ? "boot"
-                                              : s.order == SigninOrder::kLate ? "late"
-                                                                              : "never");
+  REXLOG_INFO("[doa4][RP] meet: {}", s.store  ? "store opened on DOA4_RP_DIR"
+                                     : online ? "no store (DOA4_RP=online: every store answer is a refusal or no row)"
+                                              : "no store (it could not be opened)");
+  if (online) {
+    REXLOG_INFO("[doa4][RP] sign-in order: by the start (online: state 2, Live connection at the first listener; "
+                "offline: state 1, no Live connection)");
+  } else {
+    REXLOG_INFO("[doa4][RP] sign-in order: {}", s.order == SigninOrder::kBoot   ? "boot"
+                                                : s.order == SigninOrder::kLate ? "late"
+                                                                                : "never");
+  }
   if (!sw.answers_file.empty()) {
     const auto [skip, result] = sw.answers.Counts();
     REXLOG_INFO("[doa4][RP] answers: {} skip, {} result", skip, result);
@@ -1923,6 +1985,12 @@ void OnFrame(uint8_t*) {
   }
   {
     std::lock_guard<std::mutex> lock(s.mu);
+    if (g_online_order_pending) {
+      // Task 12: the first frame step runs after the start (rp::OnFrame steps only once Lifted, which waits for it):
+      // an online start's Live connection as `on`'s boot order, an offline start's never (as run rp5_skipsignin)
+      g_online_order_pending = false;
+      s.live = LiveConnection(rpo::live::Online() ? SigninOrder::kBoot : SigninOrder::kNever, false);
+    }
     // round 4: empty unless taken; Task 11: the clock for held requests (none exists under kOn, so kOn is unchanged)
     if (g_on.load(std::memory_order_relaxed)) complete = s.pending.TakeDue(frame, async::NowMs());
     if (g_on.load(std::memory_order_relaxed)) {

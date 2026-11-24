@@ -1,7 +1,7 @@
 """The pair driver of the retail DOA ONLINE proof (Task 3): starts one or two copies of the game as scripted record
 sessions, steps them through a scenario file by what each copy reports, ends every copy it started and writes a verdict.
 
-  py -3 -I tools/rp_pair.py NAME --exe EXE --runs DIR --scenario FILE [--solo] [--rp log|on] [--fix LIST] [--ping MS]
+  py -3 -I tools/rp_pair.py NAME --exe EXE --runs DIR --scenario FILE [--solo] [--rp log|on|online] [--fix LIST] [--ping MS]
       [--poke-copy 1|2 --poke FRAME] [--stats-copy N=empty] [--userdata DIR] [--userdata-1 DIR] [--userdata-2 DIR]
       [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME] [--cache DIR]
       [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE] [--quiet-pc]
@@ -97,7 +97,12 @@ RP_TAG = "[doa4][RP]"
 MUTE_PREFIX = "[doa4][RP] audio_mute="
 MUTE_LINE = "[doa4][RP] audio_mute=true"
 LIFTED_LINE = "[doa4][RP] the DOA ONLINE block is lifted"
-SWITCH_PROBLEMS = ("[doa4][RP] switch refused: ", "[doa4][RP] live_calls.log not opened: ")
+SWITCH_PROBLEMS = ("[doa4][RP] switch refused: ", "[doa4][RP] live_calls.log not opened: ",
+                   # real online Task 12 (DOA4_RP=online, src/retail/rp_log.cpp AtStart)
+                   "[doa4][RP] rpo.log not opened: ", "[doa4][RP] DOA4_RP=online refused in a session process")
+# Real online Task 12: under --rp online a copy gets DOA4_RP=online and, from the caller's environment (which REMOVED_ENV
+# otherwise keeps from the copies), these settings when set (src/retail/rp_switch.h); no DOA4_RP_INDEX, _NAME or _DIR.
+RPO_PASS = ("DOA4_RPO_SERVER", "DOA4_RPO_KEY", "DOA4_RPO_UDP_PORT", "DOA4_RPO_ALLOW_PRIVATE", "DOA4_RPO_BLOCK_DIRECT")
 # The mode line, printed once live_calls.log is open: "[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered" or
 # "[doa4][RP] DOA4_RP=on: copy <i> name <NAME> dir <dir> ping <ms> poke <frame|none> stats <keep|empty> answers <file|none>".
 MODE_PREFIX = "[doa4][RP] DOA4_RP="
@@ -814,7 +819,7 @@ def text_problems(a):
         value = getattr(a, opt, None)
         if value is not None and not (math.isfinite(value) and value > 0):
             p.append(f"--{opt.replace('_', '-')} {value:g} is not a finite number of seconds above 0")
-    if getattr(a, "diag", False) and not a.rp:
+    if getattr(a, "diag", False) and a.rp not in ("log", "on"):  # (Task 12: online ignores DOA4_RP_DIAG)
         p.append("--diag works only with --rp log or --rp on")
     if a.rp != "on":
         for opt, value in (("--ping", a.ping), ("--poke", a.poke), ("--poke-copy", a.poke_copy), ("--stats-copy", a.stats_copy),
@@ -1465,7 +1470,12 @@ class Run:
         a = self.a
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith(REMOVED_ENV)}
         env.update(DOA4_NP="record", DOA4_NP_DIR=c.out, DOA4_NP_FIX=a.fix or "none", DOA4_NP_SEED=SEED, DOA4_NP_SCRIPT=c.script)
-        if a.rp:
+        if a.rp == "online":
+            env["DOA4_RP"] = "online"
+            for k in RPO_PASS:
+                if os.environ.get(k):
+                    env[k] = os.environ[k]
+        elif a.rp:
             env.update(DOA4_RP=a.rp, DOA4_RP_INDEX=str(c.index), DOA4_RP_NAME=c.name, DOA4_RP_DIR=self.meet)
             if a.ping is not None:
                 env["DOA4_RP_PING"] = a.ping
@@ -1955,7 +1965,9 @@ def build_parser():
     ap.add_argument("--runs", required=True, help="the folder for NAME_1, NAME_2, NAME_meet and NAME_pair.txt")
     ap.add_argument("--scenario", required=True, help="the scenario file (tools/np_scripts/rp/README.txt)")
     ap.add_argument("--solo", action="store_true", help="only copy 1 runs; `both` means copy 1")
-    ap.add_argument("--rp", choices=["log", "on"], help="DOA4_RP for both copies (unset without it)")
+    ap.add_argument("--rp", choices=["log", "on", "online"],
+                    help="DOA4_RP for both copies (unset without it); online (real online Task 12) passes the caller's "
+                         f"{', '.join(RPO_PASS)} through and sets no DOA4_RP_INDEX, _NAME or _DIR")
     ap.add_argument("--fix", help="DOA4_NP_FIX for both copies (default none)")
     ap.add_argument("--ping", help="DOA4_RP_PING for both copies (1 to 999, no leading zero; --rp on)")
     ap.add_argument("--poke-copy", help="the copy (1 or 2) that gets DOA4_RP_POKE=--poke (--rp on)")
