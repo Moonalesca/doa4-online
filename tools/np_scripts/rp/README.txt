@@ -31,7 +31,8 @@ path settings user_data_root, cache_path and log_file among them, so no variable
 Variables are not the SDK's only source of settings: the game also reads the file dead_or_alive_4.toml in the exe's folder
 when there is one, after its path roots are fixed (so that file cannot move those) but before it reads log_file,
 audio_mute and log_max_file_size_mb (sdk-rp src/ui/rex_app.cpp:121-128), so a value there can move game.log or change those
-two settings, and the verdict then reads not judged; np_runs/rp/bin holds none. See "Not detected" below), then
+two settings, and the verdict then reads not judged; np_runs/rp/bin holds one, which sets audio_mute = true (the value
+the command line passes too) and none of log_file, log_max_file_size_mb or xma_trace. See "Not detected" below), then
 DOA4_NP=record,
 DOA4_NP_DIR=<run>/out,
 DOA4_NP_FIX=<--fix or none>, DOA4_NP_SEED=7, DOA4_NP_SCRIPT=<run>/start.txt ("connect 0 1", and no input),
@@ -627,7 +628,8 @@ Two things read files before, or apart from, every check of the driver's:
   - The py launcher and the interpreter read their own settings (py.ini, in %LOCALAPPDATA% for one, and the PY_PYTHON*
     variables) and the driver's own file before any check runs. -I keeps the PYTHON* variables and the user's site
     folder out of the interpreter; it does not reach the launcher.
-  - The game reads <exe folder>/dead_or_alive_4.toml when that file exists (none does in np_runs/rp/bin). The driver
+  - The game reads <exe folder>/dead_or_alive_4.toml when that file exists (np_runs/rp/bin holds one, with
+    audio_mute = true and no log_file or log_max_file_size_mb). The driver
     neither looks for it nor checks it; the game applies it after its path roots are fixed, so it cannot move those, but
     before it reads log_file, audio_mute and log_max_file_size_mb (sdk-rp src/ui/rex_app.cpp:121-128), so it can move
     game.log or change the other two (the verdict then reads not judged: no game log, or no audio_mute=true line).
