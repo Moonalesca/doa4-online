@@ -1,0 +1,813 @@
+// Host test for the real-online server client (src/retail/rpo_client.h, rpo_client.cpp; plan Task 10) against the
+// fake server of tests/host/rpo_fake_server.h on 127.0.0.1 port 0. Built and run by run_rpo_client_test.bat (links
+// rpo_wire, rpo_crypto over Monocypher, ws2_32, bcrypt). Writes no file.
+//
+// Oracle: the plan's Task 10 block, WIRE.md W1/W4 and the controller's rulings in the task brief (items 1-14).
+// Timing: every wait is a WaitFor(condition, bound) that returns as soon as the condition holds; the ONE wall-clock
+// bound on the code's own time is the 4000 ms no-answer test, with the default signin_wait_ms (not before 3900, at
+// most 100 ms late). Every other timed rule runs with shortened ClientConfig seams (ruling PR-G5); the defaults are
+// pinned by literal in DefaultsAreThePlans. "No new connection within 10 s" is "within 3x the shortened reconnect
+// delay" (ruling PR-G5).
+//
+// Wrong implementations each group excludes are named at the group.
+
+#include "rpo_fake_server.h"
+
+#include "../../src/retail/rpo_client.h"
+#include "../../src/retail/rpo_config.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+static int g_checks = 0;
+static int g_failures = 0;
+#define CHECK(cond)                                               \
+  do {                                                            \
+    ++g_checks;                                                   \
+    if (!(cond)) {                                                \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      std::fflush(stdout);                                        \
+      ++g_failures;                                               \
+    }                                                             \
+  } while (0)
+
+using namespace doa4::rpo;
+using doa4::rpo::fake::FakeServer;
+using doa4::rpo::fake::Received;
+using doa4::rpo::fake::Reply;
+using Clock = std::chrono::steady_clock;
+
+namespace {
+
+long long MsSince(Clock::time_point t0) {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+}
+
+bool WaitFor(const std::function<bool()>& cond, int bound_ms) {
+  auto end = Clock::now() + std::chrono::milliseconds(bound_ms);
+  while (Clock::now() < end) {
+    if (cond()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return cond();
+}
+
+void Sleep(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+struct Lines {
+  std::mutex mu;
+  std::vector<std::string> v;
+  Log sink() {
+    return [this](const std::string& s) {
+      std::lock_guard<std::mutex> l(mu);
+      v.push_back(s);
+    };
+  }
+  bool Has(const std::string& needle) {
+    std::lock_guard<std::mutex> l(mu);
+    for (const auto& s : v)
+      if (s.find(needle) != std::string::npos) return true;
+    return false;
+  }
+};
+
+Identity TestId() {
+  Identity id;
+  for (int i = 0; i < 32; ++i) id.seed[i] = uint8_t(i + 1);
+  id.name = "KASUMI";
+  id.number = 5;  // a cached number unlike the fake's: the FIRST sign-in adopts the server's
+  return id;
+}
+
+FakeServer::Options FakeOpts() {
+  FakeServer::Options o;
+  for (int i = 0; i < 32; ++i) o.server_seed[i] = uint8_t(0xA0 + i);
+  for (int i = 0; i < 16; ++i) o.udp_ticket[i] = uint8_t(0x30 + i);
+  wire::View v;
+  v.view_id = 7;
+  wire::Prop p;
+  p.prop_id = 0x11;
+  p.type = 1;
+  p.raw[0] = 42;
+  v.props.push_back(p);
+  o.views.push_back(v);
+  return o;
+}
+
+ClientConfig Cfg(const FakeServer& f) {
+  ClientConfig c;
+  c.host = "127.0.0.1";
+  c.port = f.port();
+  c.server_key = f.server_public();
+  c.build_id = "m1-test";
+  c.reconnect_ms = {150, 150, 150, 150};  // shortened (PR-G5)
+  return c;
+}
+
+std::vector<uint8_t> SearchBody() { return wire::Encode(wire::RoomSearch{5}); }
+
+wire::Sid SidOf(uint8_t b) {
+  wire::Sid s{};
+  s[0] = b;
+  return s;
+}
+
+// The last frame of `type` the fake received, or an empty Received.
+Received LastOf(const FakeServer& f, uint8_t type) {
+  Received out;
+  for (const auto& r : f.received())
+    if (r.type == type) out = r;
+  return out;
+}
+
+std::vector<Reply> Never(const Received&) { return {}; }
+
+// A started fake and a client signed in to it (checks the sign-in as a precondition).
+struct Pair {  // members in this order: the client (and its thread) ends before the log it writes to and the fake
+  FakeServer fake;
+  Lines log;
+  Client client;
+  ClientConfig cfg;
+  SignIn first;
+  explicit Pair(FakeServer::Options o = FakeOpts()) : fake(std::move(o)) {}
+  bool Up(std::function<void(ClientConfig*)> tweak = nullptr) {
+    if (!fake.Start()) return false;
+    cfg = Cfg(fake);
+    if (tweak) tweak(&cfg);
+    first = client.Start(cfg, TestId(), log.sink());
+    return first.result == SignIn::Result::kOk;
+  }
+};
+
+// ---- defaults and constants ----
+// Wrong versions: a seam whose default is not the plan's value (a test that always sets it would not see it).
+void DefaultsAreThePlans() {
+  ClientConfig d;
+  CHECK(d.signin_wait_ms == 4000);
+  CHECK(d.request_limit_ms == 8000);
+  CHECK(d.keepalive_ms == 20000);
+  CHECK(d.reconnect_ms[0] == 1000 && d.reconnect_ms[1] == 2000 && d.reconnect_ms[2] == 4000 &&
+        d.reconnect_ms[3] == 8000);
+  CHECK(kBuildId == "m1-dev");
+  CHECK(kBuildId.size() <= 32);  // WIRE.md W1: str32
+  CHECK(kServerHost.empty());
+  CHECK(kServerKey == crypto::Key32{});
+  CHECK(kServerPort == 7400);
+  CHECK(wire::kProto == 1);  // WIRE.md W1 HELLO: proto = 1
+  CHECK(Client::kMaxTickets == 64);
+  CHECK(Client::kMaxPushes == 16);
+}
+
+// Wrong versions: no cut, a cut at 119/121, a range check that drops 0x20 or 0x7E, or keeps 0x7F / high bytes.
+void RefuseTextSanitised() {
+  CHECK(SanitiseRefuseText(std::string("ab\x07" "c")) == "ab?c");
+  CHECK(SanitiseRefuseText(std::string("\x1f\x20\x7e\x7f\x80\xff", 6)) == "? ~???");
+  std::string t121(121, 'A');
+  t121[119] = 'B';
+  t121[120] = 'C';
+  std::string out = SanitiseRefuseText(t121);
+  CHECK(out.size() == 120);
+  CHECK(out.size() == 120 && out[119] == 'B');
+  CHECK(SanitiseRefuseText(std::string(120, 'x')).size() == 120);
+  CHECK(SanitiseRefuseText("").empty());
+}
+
+// ---- sign-in ----
+// R60: an empty host is "no built-in server". Wrong versions: a connection attempt anyway, a thread left running,
+// a wait of signin_wait_ms.
+void EmptyHostNoConnection() {
+  FakeServer fake(FakeOpts());
+  CHECK(fake.Start());
+  ClientConfig cfg = Cfg(fake);
+  cfg.host = "";
+  Lines log;
+  Client c;
+  auto t0 = Clock::now();
+  SignIn r = c.Start(cfg, TestId(), log.sink());
+  long long ms = MsSince(t0);
+  CHECK(r.result == SignIn::Result::kNoAnswer);
+  CHECK(ms < 200);
+  CHECK(log.Has("no built-in server"));
+  CHECK(!c.ThreadRunning());
+  CHECK(c.link() == Client::Link::kDown);
+  Sleep(300);
+  CHECK(fake.connections() == 0);
+  uint8_t ty = 0;
+  std::vector<uint8_t> body;
+  uint32_t t = c.Submit(wire::kTypeRoomSearch, SearchBody());
+  CHECK(c.Take(t, &ty, &body) == Client::Poll::kFailed);
+}
+
+// Wrong versions: has_fp 1 or a non-zero fp (D24), proto left at the struct's 0 (the server answers REFUSE 5),
+// the identity's cached number kept instead of the server's, another name or key sent.
+void GoodSignIn() {
+  Pair p;
+  auto t0 = Clock::now();
+  CHECK(p.Up());
+  CHECK(MsSince(t0) < 2000);
+  CHECK(p.first.number == 0x010203u);
+  CHECK(p.first.xuid == 0x0009000000010203ull);
+  CHECK(p.first.udp_port == 7400);
+  CHECK(p.first.udp_ticket[0] == 0x30 && p.first.udp_ticket[15] == 1);
+  CHECK(p.first.views.size() == 1 && p.first.views[0].view_id == 7 && p.first.views[0].props.size() == 1 &&
+        p.first.views[0].props[0].prop_id == 0x11 && p.first.views[0].props[0].raw[0] == 42);
+  CHECK(p.client.signins() == 1);
+  CHECK(p.client.link() == Client::Link::kUp);
+  CHECK(p.client.udp_ticket() == p.first.udp_ticket);
+  CHECK(p.client.ThreadRunning());
+  auto got = p.fake.received();
+  CHECK(got.size() == 2);
+  if (got.size() >= 2) {
+    CHECK(got[0].type == wire::kTypeHello && got[0].seq == 1);
+    auto h = wire::DecodeHello(got[0].body);
+    CHECK(h.has_value() && h->proto == 1 && h->build_id == "m1-test");
+    CHECK(got[1].type == wire::kTypeSignin && got[1].seq == 2);
+    auto s = wire::DecodeSignin(got[1].body);
+    CHECK(s.has_value() && s->has_fp == 0);
+    CHECK((s.has_value() && s->fp == std::array<uint8_t, 32>{}));
+    CHECK(s.has_value() && s->name == "KASUMI");
+    CHECK(s.has_value() && s->pubkey == crypto::Ed25519Public(TestId().seed));
+  }
+  p.client.Stop();
+}
+
+// R54e: a name is resolved to IPv4 (the fake listens on 127.0.0.1 only).
+void NameResolvesToIpv4() {
+  Pair p;
+  CHECK(p.Up([](ClientConfig* c) { c->host = "localhost"; }));
+  CHECK(p.first.number == 0x010203u);
+}
+
+// Wrong versions: the signature not checked, or the client goes on to SIGNIN / retries after a bad CHALLENGE.
+void BadChallengeKey() {
+  FakeServer::Options o = FakeOpts();
+  o.challenge_other_key = true;
+  Pair p(o);
+  CHECK(!p.Up());
+  CHECK(p.first.result == SignIn::Result::kBadServer);
+  Sleep(3 * 150 + 100);
+  auto got = p.fake.received();
+  CHECK(got.size() == 1 && got[0].type == wire::kTypeHello);  // nothing after HELLO
+  CHECK(p.fake.connections() == 1);
+  CHECK(!p.client.ThreadRunning());
+  CHECK(p.client.link() == Client::Link::kDown);
+}
+
+// The one wall-clock test: kNoAnswer at the default 4000 ms, not before 3900, at most 100 ms late.
+void SilentServerNoAnswer() {
+  FakeServer::Options o = FakeOpts();
+  o.silent_after_hello = true;
+  FakeServer fake(o);
+  CHECK(fake.Start());
+  ClientConfig cfg = Cfg(fake);
+  cfg.signin_wait_ms = ClientConfig{}.signin_wait_ms;
+  CHECK(cfg.signin_wait_ms == 4000);
+  Client c;
+  auto t0 = Clock::now();
+  SignIn r = c.Start(cfg, TestId(), nullptr);
+  long long ms = MsSince(t0);
+  std::printf("note: silent server: Start returned after %lld ms\n", ms);
+  CHECK(r.result == SignIn::Result::kNoAnswer);
+  CHECK(ms >= 3900);
+  CHECK(ms <= 4100);
+  CHECK(fake.count_type(wire::kTypeHello) == 1);
+  auto t1 = Clock::now();
+  c.Stop();
+  CHECK(MsSince(t1) < 1000);
+  CHECK(!c.ThreadRunning());
+  Sleep(300);
+  CHECK(fake.connections() == 1);  // the start is offline: no retry
+}
+
+// R11/R12: REFUSE carries the zero mac and the next seq of its direction. Wrong versions: REFUSE unframed with the
+// session key (kBadServer), the text shown unsanitised, the code lost.
+void RefusedSignIn() {
+  {
+    FakeServer::Options o = FakeOpts();
+    o.refuse_signin_code = 2;
+    o.refuse_text = std::string("Pick another\x07name\x7f");
+    Pair p(o);
+    CHECK(!p.Up());
+    CHECK(p.first.result == SignIn::Result::kRefused);
+    CHECK(p.first.refuse_code == 2);
+    CHECK(p.first.refuse_text == "Pick another?name?");
+    CHECK(p.first.number == 0);
+    Sleep(3 * 150 + 100);
+    CHECK(p.fake.connections() == 1);
+    CHECK(!p.client.ThreadRunning());
+  }
+  {
+    FakeServer::Options o = FakeOpts();
+    o.refuse_hello_code = 1;
+    o.refuse_text = "This version is not served here.";
+    Pair p(o);
+    CHECK(!p.Up());
+    CHECK(p.first.result == SignIn::Result::kRefused);
+    CHECK(p.first.refuse_code == 1);
+    CHECK(p.first.refuse_text == "This version is not served here.");
+    CHECK(p.fake.count_type(wire::kTypeSignin) == 0);
+  }
+}
+
+// ---- requests ----
+// Wrong versions: a reply handed twice, matched to another ticket, or the PONG/req mix-up.
+void SubmitAndTake() {
+  Pair p;
+  CHECK(p.Up());
+  uint32_t t = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+  CHECK(t != 0);
+  CHECK(WaitFor([&] { return p.client.Ready(t); }, 1500));
+  uint8_t ty = 0;
+  std::vector<uint8_t> body;
+  CHECK(p.client.Take(t, &ty, &body) == Client::Poll::kReply);
+  CHECK(ty == wire::kTypeRoomList);
+  Received req = LastOf(p.fake, wire::kTypeRoomSearch);
+  auto list = wire::DecodeRoomList(body);
+  CHECK(list.has_value() && req.seq == 3 && list->req == req.seq);
+  CHECK(p.client.Take(t, &ty, &body) == Client::Poll::kFailed);
+  CHECK(p.client.Ready(t));  // a taken ticket is unknown: Take would give kFailed
+  CHECK(p.client.Take(987654u, &ty, &body) == Client::Poll::kFailed);
+  CHECK(p.client.Ready(987654u));
+  // two requests in flight, replies in reverse order: each lands on its own ticket
+  p.fake.set_handler([](const Received& r) {
+    auto v = FakeServer::DefaultReply(r);
+    for (auto& x : v) x.delay_ms = r.type == wire::kTypeRoomJoin ? 300 : 0;
+    return v;
+  });
+  uint32_t tj = p.client.Submit(wire::kTypeRoomJoin, wire::Encode(wire::RoomJoin{SidOf(9)}));
+  uint32_t ts = p.client.Submit(wire::kTypeStatsRead, wire::Encode(wire::StatsRead{0x0009000000010203ull, {7}}));
+  CHECK(tj != 0 && ts != 0 && tj != ts);
+  CHECK(WaitFor([&] { return p.client.Ready(ts); }, 1500));
+  CHECK(!p.client.Ready(tj));
+  CHECK(p.client.Take(ts, &ty, &body) == Client::Poll::kReply && ty == wire::kTypeStats);
+  CHECK(WaitFor([&] { return p.client.Ready(tj); }, 1500));
+  CHECK(p.client.Take(tj, &ty, &body) == Client::Poll::kReply && ty == wire::kTypeRoomJoined);
+}
+
+// request_limit_ms (8000 by default; here 600). Wrong versions: never failing, failing early, a reply after the
+// limit handed over.
+void RequestLimit() {
+  Pair p;
+  CHECK(p.Up([](ClientConfig* c) { c->request_limit_ms = 600; }));
+  p.fake.set_handler(Never);
+  auto t0 = Clock::now();
+  uint32_t t = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+  CHECK(t != 0);
+  Sleep(300);
+  uint8_t ty = 0;
+  std::vector<uint8_t> body;
+  CHECK(!p.client.Ready(t));
+  CHECK(p.client.Take(t, &ty, &body) == Client::Poll::kWaiting);
+  CHECK(WaitFor([&] { return p.client.Ready(t); }, 1500));
+  long long ms = MsSince(t0);
+  CHECK(ms >= 590 && ms <= 900);
+  CHECK(p.client.Take(t, &ty, &body) == Client::Poll::kFailed);
+  // a reply after the limit is dropped and counted; the link stays up
+  p.fake.set_handler([](const Received& r) {
+    auto v = FakeServer::DefaultReply(r);
+    for (auto& x : v) x.delay_ms = 900;
+    return v;
+  });
+  // the reply arrives at 900 ms, after the 600 ms limit but BEFORE the game takes the ticket: still kFailed
+  uint32_t t2 = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+  CHECK(WaitFor([&] { return p.client.counters().late_replies == 1; }, 2000));
+  CHECK(p.client.Ready(t2));
+  CHECK(p.client.Take(t2, &ty, &body) == Client::Poll::kFailed);
+  CHECK(p.client.link() == Client::Link::kUp);
+}
+
+// A reply at 6000 of 8000 ms (here 600 of 800): handed over. Ready never consumes.
+void LateReplyInTime() {
+  Pair p;
+  CHECK(p.Up([](ClientConfig* c) { c->request_limit_ms = 800; }));
+  p.fake.set_handler([](const Received& r) {
+    auto v = FakeServer::DefaultReply(r);
+    for (auto& x : v) x.delay_ms = 600;
+    return v;
+  });
+  auto t0 = Clock::now();
+  uint32_t t = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+  Sleep(400);
+  CHECK(!p.client.Ready(t));
+  CHECK(WaitFor([&] { return p.client.Ready(t); }, 1500));
+  CHECK(MsSince(t0) < 800);
+  CHECK(p.client.Ready(t));
+  CHECK(p.client.Ready(t));
+  Sleep(300);  // past the limit: a reply already in is still handed over
+  uint8_t ty = 0;
+  std::vector<uint8_t> body;
+  CHECK(p.client.Take(t, &ty, &body) == Client::Poll::kReply);
+  CHECK(ty == wire::kTypeRoomList);
+}
+
+// Review Focus 1. Wrong versions: a waiting ticket left waiting at the loss (fails only at the limit), no
+// reconnect, a reconnect that does not sign in, signins() not rising.
+void CloseMidRequest() {
+  Pair p;
+  CHECK(p.Up([](ClientConfig* c) { c->request_limit_ms = 5000; }));
+  p.fake.set_handler(Never);
+  uint32_t t = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeRoomSearch) == 1; }, 1500));
+  CHECK(p.client.signins() == 1);
+  auto t0 = Clock::now();
+  p.fake.CloseConn();
+  CHECK(WaitFor([&] { return p.client.Ready(t); }, 1500));
+  CHECK(MsSince(t0) < 1000);  // the loss failed it, not the 5000 ms limit
+  uint8_t ty = 0;
+  std::vector<uint8_t> body;
+  CHECK(p.client.Take(t, &ty, &body) == Client::Poll::kFailed);
+  CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));
+  CHECK(p.fake.connections() == 2);
+  CHECK(p.fake.welcomes() == 2);
+  CHECK(p.client.link() == Client::Link::kUp);
+  CHECK(p.client.counters().losses == 1);
+  CHECK(p.client.udp_ticket()[15] == 2);  // the latest WELCOME's
+  // the re-sign-in is a full HELLO/SIGNIN on the new connection, has_fp 0 again
+  int hellos = 0, signins_c2 = 0;
+  for (const auto& r : p.fake.received()) {
+    if (r.conn == 2 && r.type == wire::kTypeHello) ++hellos;
+    if (r.conn == 2 && r.type == wire::kTypeSignin) {
+      ++signins_c2;
+      auto s = wire::DecodeSignin(r.body);
+      CHECK(s.has_value() && s->has_fp == 0 && s->pubkey == crypto::Ed25519Public(TestId().seed));
+    }
+  }
+  CHECK(hellos == 1 && signins_c2 == 1);
+  p.fake.set_handler(nullptr);
+  uint32_t t2 = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+  CHECK(WaitFor([&] { return p.client.Ready(t2); }, 1500));
+  CHECK(p.client.Take(t2, &ty, &body) == Client::Poll::kReply);
+}
+
+// Review Focus 2. Wrong version: REPLACED handled as a plain loss (a reconnect follows).
+void ReplacedStops() {
+  Pair p;
+  CHECK(p.Up());
+  p.fake.set_handler(Never);
+  uint32_t t = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeRoomSearch) == 1; }, 1500));
+  p.fake.Replace();
+  CHECK(WaitFor([&] { return p.client.link() == Client::Link::kReplaced; }, 1500));
+  uint8_t ty = 0;
+  std::vector<uint8_t> body;
+  CHECK(WaitFor([&] { return p.client.Ready(t); }, 1000));
+  CHECK(p.client.Take(t, &ty, &body) == Client::Poll::kFailed);
+  Sleep(3 * 150 + 100);
+  CHECK(p.fake.connections() == 1);
+  CHECK(p.client.link() == Client::Link::kReplaced);
+  CHECK(WaitFor([&] { return !p.client.ThreadRunning(); }, 1000));
+  p.client.Stop();
+  CHECK(p.client.link() == Client::Link::kReplaced);
+}
+
+void CloseWithoutReplacedReconnects() {
+  Pair p;
+  CHECK(p.Up());
+  p.fake.CloseConn();
+  CHECK(WaitFor([&] { return p.fake.connections() == 2 && p.client.signins() == 2; }, 2000));
+  CHECK(p.client.link() == Client::Link::kUp);
+  CHECK(p.client.counters().losses == 1);
+}
+
+// Design section 8. Wrong version: the new number adopted (signins 2, link up), or retried again.
+void NumberChangeRefused() {
+  Pair p;
+  CHECK(p.Up());
+  auto ticket1 = p.client.udp_ticket();
+  p.fake.set_number_later(0x010204);
+  p.fake.CloseConn();
+  CHECK(WaitFor([&] { return p.fake.welcomes() == 2; }, 2000));
+  CHECK(WaitFor([&] { return p.client.counters().errors == 1; }, 1000));
+  CHECK(p.client.link() == Client::Link::kDown);
+  CHECK(p.client.signins() == 1);
+  CHECK(p.client.udp_ticket() == ticket1);
+  CHECK(p.log.Has("number"));
+  Sleep(3 * 150 + 100);
+  CHECK(p.fake.connections() == 2);
+  CHECK(p.client.counters().errors == 1);
+  CHECK(WaitFor([&] { return !p.client.ThreadRunning(); }, 1000));
+  uint8_t ty = 0;
+  std::vector<uint8_t> body;
+  uint32_t t = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+  CHECK(p.client.Take(t, &ty, &body) == Client::Poll::kFailed);
+}
+
+// W4 keep-alive (20 s by default; here 400 ms). Wrong versions: no PING, a PING before the limit, a PING per loop
+// pass, the PONG handed to the game as a reply.
+void KeepAlivePing() {
+  Pair p;
+  CHECK(p.Up([](ClientConfig* c) { c->keepalive_ms = 400; }));
+  auto t0 = Clock::now();
+  Sleep(250);
+  CHECK(p.fake.count_type(wire::kTypePing) == 0);
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypePing) >= 1; }, 1500));
+  long long ms = MsSince(t0);
+  CHECK(ms >= 300 && ms <= 650);
+  Sleep(150);
+  CHECK(p.fake.count_type(wire::kTypePing) == 1);
+  Received ping = LastOf(p.fake, wire::kTypePing);
+  CHECK(ping.seq == 3 && ping.body.empty());
+  CHECK(WaitFor([&] { return p.client.counters().pongs_received == 1; }, 1000));
+  CHECK(p.client.counters().pings_sent >= 1);
+  CHECK(p.client.counters().late_replies == 0);
+  CHECK(p.client.link() == Client::Link::kUp);
+}
+
+// PR-10b. Wrong versions: no answer, an answer with another req.
+void ServerPingAnswered() {
+  Pair p;
+  CHECK(p.Up());
+  p.fake.SendFrame(wire::kTypePing, {});
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypePong) == 1; }, 1500));
+  Received pong = LastOf(p.fake, wire::kTypePong);
+  auto d = wire::DecodePong(pong.body);
+  CHECK(d.has_value() && d->req == 3);  // the server's PING was its frame 3 (WELCOME was 2)
+  CHECK(p.client.counters().pongs_sent == 1);
+  CHECK(p.client.link() == Client::Link::kUp);
+}
+
+// Pushes: oldest first, at most 16 kept. Wrong versions: the newest dropped, no bound, a 17-slot bound.
+void PushesKeptAndBounded() {
+  Pair p;
+  CHECK(p.Up());
+  wire::Members m;
+  m.sid = SidOf(1);
+  m.verdict = 2;
+  wire::Member a;
+  a.number = 0x010203;
+  a.name = "KASUMI";
+  m.members.push_back(a);
+  p.fake.SendFrame(wire::kTypeMembers, wire::Encode(m));
+  wire::Members got;
+  CHECK(WaitFor([&] { return p.client.TakeMembers(&got); }, 1500));
+  CHECK(got.sid == SidOf(1) && got.members.size() == 1 && got.members[0].number == 0x010203u);
+  CHECK(!p.client.TakeMembers(&got));
+  const int kPushes = 17;
+  CHECK(kPushes > int(Client::kMaxPushes));
+  for (int i = 1; i <= kPushes; ++i) {
+    m.sid = SidOf(uint8_t(i + 1));
+    p.fake.SendFrame(wire::kTypeMembers, wire::Encode(m));
+  }
+  CHECK(WaitFor([&] { return p.client.counters().push_drops == 1; }, 1500));
+  int n = 0;
+  uint8_t first = 0, last = 0;
+  while (p.client.TakeMembers(&got)) {
+    if (n == 0) first = got.sid[0];
+    last = got.sid[0];
+    ++n;
+  }
+  CHECK(n == 16);
+  CHECK(first == 3);   // the first of the 17 (sid 2) was dropped
+  CHECK(last == 18);
+  p.fake.SendFrame(wire::kTypeRoomGone, wire::Encode(wire::RoomGone{SidOf(4), 2}));
+  wire::RoomGone g;
+  CHECK(WaitFor([&] { return p.client.TakeRoomGone(&g); }, 1500));
+  CHECK(g.sid == SidOf(4) && g.reason == 2);
+  CHECK(!p.client.TakeRoomGone(&g));
+  for (int i = 1; i <= kPushes; ++i) p.fake.SendFrame(wire::kTypeRoomGone, wire::Encode(wire::RoomGone{SidOf(uint8_t(i)), 1}));
+  CHECK(WaitFor([&] { return p.client.counters().push_drops == 2; }, 1500));
+  n = 0;
+  while (p.client.TakeRoomGone(&g)) {
+    if (n == 0) first = g.sid[0];
+    last = g.sid[0];
+    ++n;
+  }
+  CHECK(n == 16 && first == 2 && last == 17);
+}
+
+// Item 13 / T2.3: both edges of the frame len bound. The largest frame (len 65535: a 65514-byte ROOM_LIST body) is
+// taken whole; 65536 and 20 close the connection (BadLenIsALoss); the smallest (21, an empty body) is
+// ServerPingAnswered's PING.
+void LargestFrameAccepted() {
+  Pair p;
+  CHECK(p.Up());
+  p.fake.set_handler([](const Received& r) -> std::vector<Reply> {
+    wire::RoomList l;
+    l.req = r.seq;
+    for (int i = 0; i < 5; ++i) {
+      wire::RoomEntry e;
+      e.sid = SidOf(uint8_t(i + 1));
+      e.record.assign(wire::kMaxRecord, uint8_t(i));
+      e.qos.assign(wire::kMaxQos, 0x51);
+      l.rooms.push_back(e);
+    }
+    wire::RoomEntry e;
+    e.sid = SidOf(6);
+    e.record.assign(3943, 0x61);  // 5 + 5 x (21 + 8192 + 4096) + (21 + 3943) = 65514
+    l.rooms.push_back(e);
+    return {{wire::kTypeRoomList, wire::Encode(l)}};
+  });
+  uint32_t t = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+  CHECK(WaitFor([&] { return p.client.Ready(t); }, 2000));
+  uint8_t ty = 0;
+  std::vector<uint8_t> body;
+  CHECK(p.client.Take(t, &ty, &body) == Client::Poll::kReply);
+  CHECK(body.size() == wire::kMaxFrameBody && body.size() == 65514);
+  auto l = wire::DecodeRoomList(body);
+  CHECK(l.has_value() && l->rooms.size() == 6);
+  CHECK(p.client.counters().losses == 0);
+}
+
+// The reconnect schedule (1, 2, 4, then every 8 s; here 100, 200, 400, 800): every re-sign-in is refused, so each
+// attempt waits the next delay. Wrong versions: always the first or the last delay, the index one ahead, no repeat.
+void ReconnectSchedule() {
+  FakeServer::Options o = FakeOpts();
+  o.refuse_later_code = 3;
+  Pair p(o);
+  CHECK(p.Up([](ClientConfig* c) { c->reconnect_ms = {100, 200, 400, 800}; }));
+  p.fake.CloseConn();
+  CHECK(WaitFor([&] { return p.fake.connections() >= 6; }, 4000));
+  // gap i = from the fake's close of connection i (the loss, then each REFUSE) to the next accept: the delay waited,
+  // without the handshake's own time (the client closes on the REFUSE within one 10 ms slice)
+  auto at = p.fake.accept_times();
+  auto end = p.fake.end_times();
+  CHECK(at.size() >= 6 && end.size() >= 5);
+  if (at.size() >= 6 && end.size() >= 5) {
+    auto gap = [&](size_t i) { return std::chrono::duration_cast<std::chrono::milliseconds>(at[i + 1] - end[i]).count(); };
+    std::printf("note: reconnect gaps %lld %lld %lld %lld %lld ms\n", gap(0), gap(1), gap(2), gap(3), gap(4));
+    CHECK(gap(0) >= 90 && gap(0) <= 190);    // after the loss: 100
+    CHECK(gap(1) >= 190 && gap(1) <= 290);   // 200
+    CHECK(gap(2) >= 390 && gap(2) <= 490);   // 400
+    CHECK(gap(3) >= 790 && gap(3) <= 890);   // 800
+    CHECK(gap(4) >= 790 && gap(4) <= 890);   // 800 again
+  }
+  CHECK(p.client.signins() == 1);
+  CHECK(p.client.link() == Client::Link::kDown);
+  CHECK(p.client.counters().signin_attempts >= 5);
+  CHECK(p.client.ThreadRunning());  // a refused re-sign-in is a failed attempt: the schedule goes on
+}
+
+// Wrong version: a bad mac ignored (the frame skipped or acted on) instead of closing.
+void BadMacIsALoss() {
+  Pair p;
+  CHECK(p.Up());
+  p.fake.SendBadMac(wire::kTypePing, {});
+  CHECK(WaitFor([&] { return p.client.counters().losses == 1; }, 1500));
+  CHECK(WaitFor([&] { return p.fake.peer_closes() >= 1 || p.fake.connections() >= 2; }, 1500));
+  CHECK(p.client.counters().pongs_sent == 0);
+  CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));
+}
+
+// Item 13: len bounded before the rest is read (as Go's ReadFrame: 21..65535).
+void BadLenIsALoss() {
+  Pair p;
+  CHECK(p.Up());
+  std::vector<uint8_t> raw;
+  FakeServer::PutLe32(&raw, 65536);
+  raw.resize(raw.size() + 64, 0);
+  p.fake.SendRaw(raw);
+  CHECK(WaitFor([&] { return p.client.counters().losses == 1; }, 1500));
+  CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));
+  raw.clear();
+  FakeServer::PutLe32(&raw, 20);
+  raw.resize(raw.size() + 20, 0);
+  p.fake.SendRaw(raw);
+  CHECK(WaitFor([&] { return p.client.counters().losses == 2; }, 1500));
+  CHECK(WaitFor([&] { return p.client.signins() == 3; }, 2000));
+}
+
+// PR-10a. Wrong versions: Post replies occupying ticket slots or reaching Take; a status 0 counted.
+void PostsNeverReachTake() {
+  Pair p;
+  CHECK(p.Up());
+  p.fake.set_handler([](const Received& r) -> std::vector<Reply> {
+    if (r.type != wire::kTypeRoomLeave) return {};
+    return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, uint8_t(r.seq % 2 ? 3 : 0)})}};
+  });
+  for (int i = 0; i < 100; ++i) p.client.Post(wire::kTypeRoomLeave, wire::Encode(wire::RoomLeave{SidOf(1)}));
+  CHECK(WaitFor([&] { return p.client.counters().post_replies == 100; }, 3000));
+  CHECK(p.fake.count_type(wire::kTypeRoomLeave) == 100);
+  CHECK(p.client.counters().post_nonzero == 50);  // seqs 3..102: the 50 odd ones got status 3
+  std::vector<uint32_t> ts;
+  for (int i = 0; i < 64; ++i) ts.push_back(p.client.Submit(wire::kTypeRoomSearch, SearchBody()));
+  CHECK(std::count(ts.begin(), ts.end(), 0u) == 0);
+  CHECK(p.client.Submit(wire::kTypeRoomSearch, SearchBody()) == 0u);  // 64 held
+  Sleep(200);
+  int ready = 0;
+  for (uint32_t t : ts) ready += p.client.Ready(t) ? 1 : 0;
+  CHECK(ready == 0);
+  CHECK(p.client.counters().late_replies == 0);
+  uint8_t ty = 0;
+  std::vector<uint8_t> body;
+  CHECK(p.client.Take(ts[0], &ty, &body) == Client::Poll::kWaiting);
+  // RTT_REPORT (no reply) as a Post
+  p.client.Post(wire::kTypeRttReport, wire::Encode(wire::RttReport{33}));
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeRttReport) == 1; }, 1500));
+}
+
+// Item 13. Wrong versions: an empty or undecodable body framed and sent (the server closes: a loss).
+void BadBodiesNeverSent() {
+  Pair p;
+  CHECK(p.Up());
+  uint8_t ty = 0;
+  std::vector<uint8_t> body;
+  CHECK(wire::Encode(wire::RoomSearch{0}).empty());  // max 0 is past ROOM_SEARCH's bound
+  uint32_t a = p.client.Submit(wire::kTypeStatsWrite, {});
+  uint32_t b = p.client.Submit(wire::kTypeRoomSearch, wire::Encode(wire::RoomSearch{0}));
+  uint32_t c = p.client.Submit(wire::kTypeRoomSearch, {0});      // decodes to nothing (max 0)
+  uint32_t d = p.client.Submit(wire::kTypePing, {});              // not a request with a reply
+  CHECK(a != 0 && b != 0 && c != 0 && d != 0);
+  CHECK(p.client.Ready(a) && p.client.Ready(b) && p.client.Ready(c) && p.client.Ready(d));
+  CHECK(p.client.Take(a, &ty, &body) == Client::Poll::kFailed);
+  CHECK(p.client.Take(b, &ty, &body) == Client::Poll::kFailed);
+  CHECK(p.client.Take(c, &ty, &body) == Client::Poll::kFailed);
+  CHECK(p.client.Take(d, &ty, &body) == Client::Poll::kFailed);
+  p.client.Post(wire::kTypeRoomLeave, {});
+  CHECK(p.client.counters().encode_failures == 5);
+  uint32_t e = p.client.Submit(wire::kTypeRttReport, wire::Encode(wire::RttReport{20}));  // no reply: a Post only
+  CHECK(e != 0 && p.client.Ready(e) && p.client.Take(e, &ty, &body) == Client::Poll::kFailed);
+  CHECK(p.client.counters().encode_failures == 6);
+  Sleep(200);
+  CHECK(p.fake.received().size() == 2);  // HELLO and SIGNIN only
+  CHECK(p.client.link() == Client::Link::kUp);
+  CHECK(p.client.counters().losses == 0);
+  uint32_t ok = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+  CHECK(WaitFor([&] { return p.client.Ready(ok); }, 1500));
+  CHECK(p.client.Take(ok, &ty, &body) == Client::Poll::kReply);
+}
+
+// Wrong version: a Submit while the link is down left waiting (it would only fail at the limit).
+void SubmitWhileDownFails() {
+  Pair p;
+  CHECK(p.Up([](ClientConfig* c) { c->reconnect_ms = {3000, 3000, 3000, 3000}; }));
+  p.fake.CloseConn();
+  CHECK(WaitFor([&] { return p.client.link() == Client::Link::kDown; }, 1500));
+  uint32_t t = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+  CHECK(t != 0);
+  CHECK(p.client.Ready(t));
+  uint8_t ty = 0;
+  std::vector<uint8_t> body;
+  CHECK(p.client.Take(t, &ty, &body) == Client::Poll::kFailed);
+  // R16/item 8: Stop during the reconnect wait returns within 1000 ms
+  auto t0 = Clock::now();
+  p.client.Stop();
+  CHECK(MsSince(t0) < 1000);
+  CHECK(!p.client.ThreadRunning());
+  Client never;
+  uint32_t t2 = never.Submit(wire::kTypeRoomSearch, SearchBody());
+  CHECK(never.Take(t2, &ty, &body) == Client::Poll::kFailed);
+}
+
+// Item 8: Stop during a blocked read (signed in, nothing to do) returns within 1000 ms.
+void StopWhileIdle() {
+  Pair p;
+  CHECK(p.Up());
+  p.fake.set_handler(Never);
+  uint32_t t = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeRoomSearch) == 1; }, 1500));
+  auto t0 = Clock::now();
+  p.client.Stop();
+  CHECK(MsSince(t0) < 1000);
+  CHECK(!p.client.ThreadRunning());
+  CHECK(p.client.link() == Client::Link::kDown);
+  uint8_t ty = 0;
+  std::vector<uint8_t> body;
+  CHECK(p.client.Take(t, &ty, &body) == Client::Poll::kFailed);
+  CHECK(WaitFor([&] { return p.fake.peer_closes() == 1; }, 1500));
+}
+
+}  // namespace
+
+int main() {
+  auto t0 = Clock::now();
+  DefaultsAreThePlans();
+  RefuseTextSanitised();
+  EmptyHostNoConnection();
+  GoodSignIn();
+  NameResolvesToIpv4();
+  BadChallengeKey();
+  SilentServerNoAnswer();
+  RefusedSignIn();
+  SubmitAndTake();
+  RequestLimit();
+  LateReplyInTime();
+  CloseMidRequest();
+  ReplacedStops();
+  CloseWithoutReplacedReconnects();
+  NumberChangeRefused();
+  KeepAlivePing();
+  ServerPingAnswered();
+  PushesKeptAndBounded();
+  LargestFrameAccepted();
+  ReconnectSchedule();
+  BadMacIsALoss();
+  BadLenIsALoss();
+  PostsNeverReachTake();
+  BadBodiesNeverSent();
+  SubmitWhileDownFails();
+  StopWhileIdle();
+  std::printf("note: run took %lld ms\n", MsSince(t0));
+  if (g_failures == 0) {
+    std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+    return 0;
+  }
+  std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+  return 1;
+}

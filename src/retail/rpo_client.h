@@ -1,0 +1,184 @@
+// Real online, milestone 1: the game's client of the server's request side (WIRE.md W1, TCP; plan Task 10).
+//
+// One Client per process. Start() runs the sign-in (HELLO, CHALLENGE checked against the built-in server key,
+// SIGNIN with has_fp 0 (plan D24), WELCOME or REFUSE) on the client's own thread and blocks the caller for at most
+// ClientConfig::signin_wait_ms. After a good sign-in the thread keeps the connection: it sends the game's requests,
+// matches replies to tickets by `req` (= the request frame's seq), keeps pushes (MEMBERS, ROOM_GONE), answers the
+// server's PING with PONG, sends its own PING after keepalive_ms with no frame sent (WIRE.md W4), and on a lost
+// connection signs in again after reconnect_ms[0], [1], [2], then every reconnect_ms[3].
+//
+// Rules (plan Task 10, controller rulings in the task brief):
+// - A failed FIRST sign-in (kNoAnswer, kRefused, kBadServer) ends the thread: this start is offline (design 7.4,
+//   "going online needs a restart"). An empty ClientConfig::host means "no built-in server": kNoAnswer at once, no
+//   connection attempt, no thread.
+// - link() is kReplaced exactly when a REPLACED frame (52) arrived; the thread then stops. A close without it is a
+//   loss (kDown, then the reconnect schedule).
+// - A re-sign-in whose WELCOME carries another number than the first sign-in's is refused: the connection is
+//   closed, link() stays kDown, the number is not adopted, counters().errors rises and is logged, and the thread
+//   stops retrying.
+// - A REFUSE or bad CHALLENGE on a RE-sign-in is a failed attempt: the schedule goes on.
+// - Tickets: Submit returns a ticket (0 when 64 tickets are held and not yet taken). A ticket fails (Take gives
+//   kFailed) after request_limit_ms from its Submit, at a lost connection (queued or sent), when it was submitted
+//   while the link was not up, when its body is refused before sending (an empty body for a type whose WIRE.md body
+//   is not empty, a body the codec does not decode, a type that is not a request with a reply: counted in
+//   encode_failures), and for an unknown or already taken ticket. A reply after the ticket failed is dropped.
+// - Post sends a request without a ticket; its reply (if any) is dropped on arrival, a non-zero ACK status counted.
+// - PING and PONG never reach the game.
+// - REFUSE text: cut to 120 bytes, every byte outside 0x20-0x7E replaced by '?' (SanitiseRefuseText).
+// - IPv4 only: host is an IPv4 literal or a name resolved to AF_INET.
+// - Every socket call has a time limit; the socket is non-blocking and driven by select/poll on the client's
+//   thread, which keeps reading while it has bytes to send (ruling R16). Stop() ends the thread within 1 s.
+// - Locks: one mutex guards every member the game thread reads; Submit, Post, Take, Ready, TakeMembers,
+//   TakeRoomGone and the getters hold it only to move data. The thread never holds it across a socket call.
+// - The client never writes the identity file and never logs an address.
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include "rpo_crypto.h"
+#include "rpo_identity.h"
+#include "rpo_wire.h"
+
+namespace doa4::rpo {
+
+using Log = std::function<void(const std::string&)>;
+
+struct ClientConfig {
+  std::string host;  // IPv4 literal or a name resolved to IPv4; empty = no built-in server
+  uint16_t port = 0;
+  crypto::Key32 server_key{};  // the server's Ed25519 public key (verifies CHALLENGE)
+  std::string build_id;
+  uint32_t signin_wait_ms = 4000;
+  uint32_t request_limit_ms = 8000;
+  // Timing seams (ruling PR-G5); the defaults are the plan's values.
+  uint32_t keepalive_ms = 20000;                                // WIRE.md W4: PING after this long with no frame sent
+  std::array<uint32_t, 4> reconnect_ms = {1000, 2000, 4000, 8000};  // the last one repeats
+};
+
+struct SignIn {
+  enum class Result { kOk, kNoAnswer, kRefused, kBadServer } result = Result::kNoAnswer;
+  uint8_t refuse_code = 0;
+  std::string refuse_text;  // sanitised
+  uint32_t number = 0;
+  uint64_t xuid = 0;
+  std::array<uint8_t, 16> udp_ticket{};
+  uint16_t udp_port = 0;
+  std::vector<wire::View> views;
+};
+
+struct ClientCounters {
+  uint32_t losses = 0;           // signed-in connections lost (closed, bad frame, bad mac/seq/len, malformed body)
+  uint32_t errors = 0;           // counted errors (a re-sign-in WELCOME with another number)
+  uint32_t encode_failures = 0;  // requests refused before sending (see the header comment)
+  uint32_t post_replies = 0;     // replies to Posts (dropped)
+  uint32_t post_nonzero = 0;     // of those, an ACK whose status is not 0
+  uint32_t pings_sent = 0;       // keep-alive PINGs
+  uint32_t pongs_received = 0;   // PONGs (never handed to the game)
+  uint32_t pongs_sent = 0;       // answers to the server's PING
+  uint32_t late_replies = 0;     // replies whose ticket had failed or is unknown (dropped)
+  uint32_t push_drops = 0;       // pushes dropped because 16 were unread
+  uint32_t signin_attempts = 0;  // re-sign-in attempts after a loss
+};
+
+// WIRE.md W1 REFUSE text as shown: at most 120 bytes, bytes outside 0x20-0x7E become '?'.
+std::string SanitiseRefuseText(std::string_view text);
+
+class Client {
+ public:
+  enum class Poll { kWaiting, kReply, kFailed };
+  enum class Link { kUp, kDown, kReplaced };
+
+  static constexpr size_t kMaxTickets = 64;
+  static constexpr size_t kMaxPushes = 16;
+
+  Client() = default;
+  ~Client();
+  Client(const Client&) = delete;
+  Client& operator=(const Client&) = delete;
+
+  SignIn Start(const ClientConfig& config, const Identity& identity, Log log);
+  void Stop();
+
+  uint32_t Submit(uint8_t type, std::vector<uint8_t> body);
+  void Post(uint8_t type, std::vector<uint8_t> body);
+  Poll Take(uint32_t ticket, uint8_t* type, std::vector<uint8_t>* body);
+  bool Ready(uint32_t ticket) const;
+  bool TakeMembers(wire::Members* out);
+  bool TakeRoomGone(wire::RoomGone* out);
+
+  Link link() const;
+  uint32_t signins() const;
+  std::array<uint8_t, 16> udp_ticket() const;
+  ClientCounters counters() const;
+  bool ThreadRunning() const;  // for tests: the client thread has started and not yet ended
+
+ private:
+  using Clock = std::chrono::steady_clock;
+  struct Conn;
+  enum class End { kStop, kLost, kReplaced };
+  enum class TState { kQueued, kSent, kReply, kFailed };
+  struct Ticket {
+    TState state = TState::kQueued;
+    Clock::time_point deadline{};
+    uint32_t seq = 0;  // the request frame's seq once sent
+    uint8_t type = 0;  // request type, then reply type
+    std::vector<uint8_t> body;
+  };
+  struct Out {
+    uint32_t ticket = 0;  // 0 = a Post
+    uint8_t type = 0;
+    std::vector<uint8_t> body;
+  };
+
+  void Run();
+  SignIn Handshake(Conn* c, Clock::time_point deadline);
+  End Serve(Conn* c);
+  bool HandleFrame(Conn* c, std::span<const uint8_t> frame, End* end);
+  bool QueueFrame(Conn* c, uint8_t type, std::span<const uint8_t> body);
+  void FailWaitingLocked();
+  void Say(const std::string& line) const;
+  uint32_t Enqueue(uint8_t type, std::vector<uint8_t> body, bool post);
+
+  ClientConfig cfg_;
+  Identity id_;
+  Log log_;
+  Clock::time_point start_deadline_{};
+  bool net_ = false;
+  std::thread thread_;
+  std::atomic<bool> stop_{false};
+
+  mutable std::mutex mu_;  // guards everything below
+  std::condition_variable cv_;
+  bool started_ = false;
+  bool gave_up_ = false;  // Start returned kNoAnswer at its deadline
+  bool thread_running_ = false;
+  std::optional<SignIn> first_;
+  Link link_ = Link::kDown;
+  uint32_t signins_ = 0;
+  uint32_t first_number_ = 0;
+  std::array<uint8_t, 16> udp_ticket_{};
+  ClientCounters counters_;
+  uint32_t next_ticket_ = 1;
+  std::map<uint32_t, Ticket> tickets_;
+  std::map<uint32_t, uint32_t> seq_to_ticket_;
+  std::deque<uint32_t> post_seqs_;  // seqs of Posts that get a reply (at most kMaxPostSeqs kept)
+  std::deque<Out> out_;
+  std::deque<wire::Members> members_;
+  std::deque<wire::RoomGone> gone_;
+};
+
+}  // namespace doa4::rpo

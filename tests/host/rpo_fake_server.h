@@ -1,0 +1,469 @@
+// A fake of the real-online server's request side (WIRE.md W1) for host tests: a loopback TCP listener on
+// 127.0.0.1:0 that speaks WIRE.md through rpo::wire and rpo::crypto, with one switch per fault, recording every
+// frame it received. Plan Task 10 (ruling PR-G3); Tasks 12, 14 and 16 include it and extend it ADDITIVELY (add
+// switches and helpers; keep every member other tests read).
+//
+// Contract (a hypothesis about server/internal/reqside/handshake.go and serve.go; differences are named):
+// - Handshake as handshake.go: HELLO (zero mac, client seq 1) -> CHALLENGE (zero mac, server seq 1, signed with
+//   the server seed over "D4RO-srv-v1" + HELLO body + eph + nonce) -> SIGNIN (key K, client seq 2) -> WELCOME (K,
+//   server seq 2). A HELLO whose proto is not 1 gets REFUSE 5 (as Go). A bad SIGNIN signature gets REFUSE 4 (as Go).
+//   REFUSE always carries the zero mac and the next seq of its direction (ledger R11).
+//   DIFFERENT from Go: any build id is served (Go: REFUSE 1 for one not in its settings); the name is not checked
+//   (Go: REFUSE 2 for a refused name) unless refuse_signin_code is set; no 5 s handshake limit; one connection at a
+//   time (accepted in order; Go serves many and REPLACEs an older session of the same key).
+// - Requests: by default each request type gets the reply type WIRE.md's table names (ACK status 0 for 16-20 and
+//   30, an empty ROOM_LIST, ROOM_CREATED/ROOM_JOINED status 0 with a fixed token, an empty STATS, a BOARD for the
+//   asked view), PING gets PONG, PONG and RTT_REPORT get nothing (as serve.go's dispatch). A test can replace the
+//   handler. DIFFERENT from Go: no rate limit, no idle close, no server PING of its own unless SendFrame is called,
+//   a request body is not decoded (Go closes the connection on a malformed body).
+// - Fault helpers (any thread): SendFrame (next server seq, key K), SendBadMac, SendRaw, CloseConn (a close without
+//   REPLACED), Replace (REPLACED then close, as Session.Replace).
+// Windows only (Winsock), like every host runner (.bat).
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../../src/retail/rpo_crypto.h"
+#include "../../src/retail/rpo_wire.h"
+
+namespace doa4::rpo::fake {
+
+struct Received {
+  int conn = 0;  // 1 = the first accepted connection
+  uint8_t type = 0;
+  uint32_t seq = 0;
+  std::vector<uint8_t> body;
+};
+
+struct Reply {
+  uint8_t type = 0;
+  std::vector<uint8_t> body;
+  uint32_t delay_ms = 0;  // sent this long after the request arrived
+};
+
+class FakeServer {
+ public:
+  // ---- switches (set before Start, or any time through the setters below) ----
+  struct Options {
+    crypto::Key32 server_seed{};          // signs CHALLENGE (its public key is server_public())
+    bool challenge_other_key = false;     // sign CHALLENGE with another seed
+    bool silent_after_hello = false;      // read HELLO, answer nothing
+    uint8_t refuse_hello_code = 0;        // non-zero: REFUSE this code (seq 1) instead of CHALLENGE
+    uint8_t refuse_signin_code = 0;       // non-zero: REFUSE this code (seq 2) instead of WELCOME
+    uint8_t refuse_later_code = 0;        // non-zero: the same, on every connection after the first
+    std::string refuse_text = "refused";  // the REFUSE text (any byte; rpo::wire's Encode keeps it)
+    uint32_t number = 0x010203;           // WELCOME number on the first connection
+    uint32_t number_later = 0;            // non-zero: WELCOME number on every later connection
+    std::array<uint8_t, 16> udp_ticket{};
+    uint16_t udp_port = 7400;
+    uint8_t heartbeat_s = 5;
+    std::vector<wire::View> views;
+  };
+  using Handler = std::function<std::vector<Reply>(const Received&)>;
+
+  explicit FakeServer(Options o) : o_(std::move(o)) {}
+  ~FakeServer() { Stop(); }
+
+  crypto::Key32 server_public() const { return crypto::Ed25519Public(o_.server_seed); }
+
+  bool Start() {
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+    wsa_ = true;
+    ls_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (ls_ == INVALID_SOCKET) return false;
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);  // 127.0.0.1 only, never all interfaces
+    a.sin_port = 0;
+    if (bind(ls_, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || listen(ls_, 8) != 0) return false;
+    int len = sizeof a;
+    if (getsockname(ls_, reinterpret_cast<sockaddr*>(&a), &len) != 0) return false;
+    port_ = ntohs(a.sin_port);
+    thread_ = std::thread([this] { Loop(); });
+    return true;
+  }
+
+  void Stop() {
+    stop_ = true;
+    if (thread_.joinable()) thread_.join();
+    if (ls_ != INVALID_SOCKET) closesocket(ls_), ls_ = INVALID_SOCKET;
+    if (wsa_) WSACleanup(), wsa_ = false;
+  }
+
+  uint16_t port() const { return port_; }
+
+  // ---- what the fake saw ----
+  std::vector<Received> received() const {
+    std::lock_guard<std::mutex> l(mu_);
+    return got_;
+  }
+  size_t count_type(uint8_t type) const {
+    std::lock_guard<std::mutex> l(mu_);
+    size_t n = 0;
+    for (const auto& r : got_) n += r.type == type;
+    return n;
+  }
+  int connections() const { return conns_.load(); }     // connections accepted
+  std::vector<std::chrono::steady_clock::time_point> accept_times() const {  // one per accepted connection
+    std::lock_guard<std::mutex> l(mu_);
+    return accepted_at_;
+  }
+  std::vector<std::chrono::steady_clock::time_point> end_times() const {  // one per ended connection (fake closed)
+    std::lock_guard<std::mutex> l(mu_);
+    return ended_at_;
+  }
+  int welcomes() const { return welcomes_.load(); }     // WELCOMEs sent
+  int peer_closes() const { return peer_closes_.load(); }  // connections the client closed (EOF or error read)
+  bool connected() const { return live_.load(); }       // a connection is being served
+  uint32_t last_seq_sent() const { return send_seq_.load(); }
+
+  // ---- switches and the request handler, any time ----
+  void set_handler(Handler h) {
+    std::lock_guard<std::mutex> l(mu_);
+    handler_ = std::move(h);
+  }
+  void set_number_later(uint32_t n) {
+    std::lock_guard<std::mutex> l(mu_);
+    o_.number_later = n;
+  }
+
+  // ---- faults, any thread; they act on the connection being served (after its WELCOME) ----
+  void SendFrame(uint8_t type, std::vector<uint8_t> body) { Push({Cmd::kFrame, type, std::move(body)}); }
+  void SendBadMac(uint8_t type, std::vector<uint8_t> body) { Push({Cmd::kBadMac, type, std::move(body)}); }
+  void SendRaw(std::vector<uint8_t> bytes) { Push({Cmd::kRaw, 0, std::move(bytes)}); }
+  void CloseConn() { Push({Cmd::kClose, 0, {}}); }
+  void Replace() { Push({Cmd::kReplace, 0, {}}); }
+
+  // The default answer to one request (WIRE.md W1's reply column; serve.go's dispatch for PING/PONG/RTT_REPORT).
+  static std::vector<Reply> DefaultReply(const Received& r) {
+    wire::Token tok{};
+    tok[0] = 0x77;
+    switch (r.type) {
+      case wire::kTypeRoomCreate: return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 0, tok})}};
+      case wire::kTypeRoomSearch: return {{wire::kTypeRoomList, wire::Encode(wire::RoomList{r.seq, {}})}};
+      case wire::kTypeRoomJoin: return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, 0, tok})}};
+      case wire::kTypeRoomLeave:
+      case wire::kTypeRoomDelete:
+      case wire::kTypeRoomStart:
+      case wire::kTypeRoomEnd:
+      case wire::kTypeRoomHeartbeat:
+      case wire::kTypeStatsWrite: return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0})}};
+      case wire::kTypeStatsRead: return {{wire::kTypeStats, wire::Encode(wire::Stats{r.seq, {}})}};
+      case wire::kTypeBoardRead: {
+        wire::Board b;
+        b.req = r.seq;
+        if (auto q = wire::DecodeBoardRead(r.body)) b.page.view_id = q->view_id, b.page.rating_prop = q->rating_prop;
+        return {{wire::kTypeBoard, wire::Encode(b)}};
+      }
+      case wire::kTypePing: return {{wire::kTypePong, wire::Encode(wire::Pong{r.seq})}};
+      default: return {};  // PONG, RTT_REPORT: no reply
+    }
+  }
+
+  static void PutLe32(std::vector<uint8_t>* b, uint32_t v) {
+    for (int i = 0; i < 4; ++i) b->push_back(uint8_t(v >> (8 * i)));
+  }
+
+ private:
+  enum class Cmd { kFrame, kBadMac, kRaw, kClose, kReplace };
+  struct Command {
+    Cmd cmd;
+    uint8_t type;
+    std::vector<uint8_t> body;
+  };
+  struct Pending {
+    std::chrono::steady_clock::time_point due;
+    uint8_t type;
+    std::vector<uint8_t> body;
+  };
+
+  void Push(Command c) {
+    std::lock_guard<std::mutex> l(mu_);
+    cmds_.push_back(std::move(c));
+  }
+
+  static void SetNonBlocking(SOCKET s) {
+    u_long on = 1;
+    ioctlsocket(s, FIONBIO, &on);
+  }
+
+  // Sends every byte (the fake's frames are small; loopback buffers take them).
+  static bool SendAll(SOCKET s, std::span<const uint8_t> b) {
+    size_t off = 0;
+    auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (off < b.size()) {
+      int n = send(s, reinterpret_cast<const char*>(b.data() + off), int(b.size() - off), 0);
+      if (n > 0) {
+        off += size_t(n);
+        continue;
+      }
+      if (n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK && std::chrono::steady_clock::now() < give_up) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        continue;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  // One whole frame from the connection into *frame; false on close, error, stop or a len out of 21..65535.
+  bool ReadFrame(SOCKET s, std::vector<uint8_t>* frame, bool* closed_by_peer) {
+    *closed_by_peer = false;
+    frame->clear();
+    size_t need = 4;
+    while (!stop_) {
+      if (frame->size() == 4 && need == 4) {
+        uint32_t len = uint32_t((*frame)[0]) | uint32_t((*frame)[1]) << 8 | uint32_t((*frame)[2]) << 16 |
+                       uint32_t((*frame)[3]) << 24;
+        if (len < wire::kFrameOverhead || len > wire::kMaxFrame) return false;
+        need = 4 + len;
+      }
+      if (frame->size() == need && need > 4) return true;
+      if (!RunCommands(s)) return false;  // faults may act while the fake waits for a frame
+      SendDue(s);
+      uint8_t buf[4096];
+      size_t want = std::min(sizeof buf, need - frame->size());
+      int n = recv(s, reinterpret_cast<char*>(buf), int(want), 0);
+      if (n > 0) {
+        frame->insert(frame->end(), buf, buf + n);
+        continue;
+      }
+      if (n == 0 || WSAGetLastError() != WSAEWOULDBLOCK) {
+        *closed_by_peer = true;
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return false;
+  }
+
+  bool Out(SOCKET s, uint8_t type, std::span<const uint8_t> body, bool zero_mac = false, bool bad_mac = false) {
+    uint32_t seq = send_seq_.load() + 1;
+    std::span<const uint8_t> key = zero_mac ? std::span<const uint8_t>() : std::span<const uint8_t>(key_);
+    std::vector<uint8_t> f = wire::Frame(key, wire::kDirServer, type, seq, body);
+    if (f.empty()) return false;
+    if (bad_mac) f.back() ^= 0x01;
+    send_seq_ = seq;
+    return SendAll(s, f);
+  }
+
+  // Runs the queued fault commands; false when the connection is to end.
+  bool RunCommands(SOCKET s) {
+    if (!signed_in_) return true;
+    std::deque<Command> cmds;
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      cmds.swap(cmds_);
+    }
+    for (auto& c : cmds) {
+      switch (c.cmd) {
+        case Cmd::kFrame: Out(s, c.type, c.body); break;
+        case Cmd::kBadMac: Out(s, c.type, c.body, false, true); break;
+        case Cmd::kRaw: SendAll(s, c.body); break;
+        case Cmd::kClose: return false;
+        case Cmd::kReplace: Out(s, wire::kTypeReplaced, {}); return false;
+      }
+    }
+    return true;
+  }
+
+  void SendDue(SOCKET s) {
+    // every reply that is due, in queue order (a short delay never waits behind a longer one)
+    auto now = std::chrono::steady_clock::now();
+    for (auto it = pending_.begin(); it != pending_.end();) {
+      if (it->due <= now) {
+        Out(s, it->type, it->body);
+        it = pending_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  void Record(int conn, uint8_t type, uint32_t seq, std::span<const uint8_t> body) {
+    std::lock_guard<std::mutex> l(mu_);
+    got_.push_back({conn, type, seq, std::vector<uint8_t>(body.begin(), body.end())});
+  }
+
+  void Loop() {
+    SetNonBlocking(ls_);
+    while (!stop_) {
+      SOCKET s = accept(ls_, nullptr, nullptr);
+      if (s == INVALID_SOCKET) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        continue;
+      }
+      SetNonBlocking(s);
+      {
+        std::lock_guard<std::mutex> l(mu_);
+        accepted_at_.push_back(std::chrono::steady_clock::now());
+      }
+      int conn = ++conns_;
+      live_ = true;
+      Serve(s, conn);
+      closesocket(s);
+      live_ = false;
+      signed_in_ = false;
+      pending_.clear();
+      std::lock_guard<std::mutex> l(mu_);
+      ended_at_.push_back(std::chrono::steady_clock::now());
+      cmds_.clear();
+    }
+  }
+
+  void Serve(SOCKET s, int conn) {
+    send_seq_ = 0;
+    key_.fill(0);
+    bool peer = false;
+    std::vector<uint8_t> f;
+    // HELLO
+    if (!ReadFrame(s, &f, &peer)) return Ended(peer);
+    wire::FrameError fe;
+    auto hv = wire::Unframe({}, wire::kDirClient, 1, f, &fe);
+    if (!hv) return;
+    Record(conn, hv->type, hv->seq, hv->body);
+    std::vector<uint8_t> hello_body(hv->body.begin(), hv->body.end());
+    auto hello = wire::DecodeHello(hello_body);
+    if (hv->type != wire::kTypeHello || !hello) return;
+    Options o;
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      o = o_;
+    }
+    if (o.silent_after_hello) {
+      while (ReadFrame(s, &f, &peer)) Record(conn, f.size() > 4 ? f[4] : 0, 0, {});
+      return Ended(peer);
+    }
+    if (hello->proto != wire::kProto || o.refuse_hello_code != 0) {
+      uint8_t code = hello->proto != wire::kProto ? 5 : o.refuse_hello_code;
+      Out(s, wire::kTypeRefuse, wire::Encode(wire::Refuse{code, o.refuse_text}), true);
+      return;
+    }
+    // CHALLENGE
+    crypto::Key32 eph{};
+    wire::Challenge ch;
+    crypto::OsRandom(eph);
+    crypto::OsRandom(ch.server_nonce);
+    ch.server_eph = crypto::X25519Public(eph);
+    std::vector<uint8_t> msg{'D', '4', 'R', 'O', '-', 's', 'r', 'v', '-', 'v', '1'};
+    msg.insert(msg.end(), hello_body.begin(), hello_body.end());
+    msg.insert(msg.end(), ch.server_eph.begin(), ch.server_eph.end());
+    msg.insert(msg.end(), ch.server_nonce.begin(), ch.server_nonce.end());
+    crypto::Key32 signer = o.server_seed;
+    if (o.challenge_other_key) signer[0] ^= 0x5A;
+    ch.sig = crypto::Ed25519Sign(signer, msg);
+    std::vector<uint8_t> ch_body = wire::Encode(ch);
+    crypto::Key32 shared{};
+    if (!crypto::X25519Shared(eph, hello->client_eph, &shared)) return;
+    std::vector<uint8_t> t_in = hello_body;
+    t_in.insert(t_in.end(), ch_body.begin(), ch_body.end());
+    crypto::Hash64 t = crypto::Sha512(t_in);
+    std::vector<uint8_t> k_in(shared.begin(), shared.end());
+    k_in.insert(k_in.end(), t.begin(), t.end());
+    crypto::Hash64 kh = crypto::Sha512(k_in);
+    if (!Out(s, wire::kTypeChallenge, ch_body, true)) return;
+    std::copy(kh.begin(), kh.begin() + 32, key_.begin());
+    // SIGNIN
+    if (!ReadFrame(s, &f, &peer)) return Ended(peer);
+    auto sv = wire::Unframe(key_, wire::kDirClient, 2, f, &fe);
+    if (!sv) {
+      Record(conn, f.size() > 4 ? f[4] : 0, 0, {});  // recorded as seen, though refused
+      return;
+    }
+    Record(conn, sv->type, sv->seq, sv->body);
+    auto si = wire::DecodeSignin(sv->body);
+    if (sv->type != wire::kTypeSignin || !si) return;
+    std::vector<uint8_t> smsg{'D', '4', 'R', 'O', '-', 'c', 'l', 'i', '-', 'v', '1'};
+    smsg.insert(smsg.end(), t.begin(), t.end());
+    if (!crypto::Ed25519Verify(si->pubkey, smsg, si->sig)) {
+      Out(s, wire::kTypeRefuse, wire::Encode(wire::Refuse{4, "The sign-in proof did not check out."}), true);
+      return;
+    }
+    uint8_t refuse = o.refuse_signin_code != 0 ? o.refuse_signin_code : (conn > 1 ? o.refuse_later_code : 0);
+    if (refuse != 0) {
+      Out(s, wire::kTypeRefuse, wire::Encode(wire::Refuse{refuse, o.refuse_text}), true);
+      return;
+    }
+    wire::Welcome w;
+    w.number = (conn > 1 && o.number_later != 0) ? o.number_later : o.number;
+    w.xuid = 0x0009000000000000ull + w.number;
+    w.udp_ticket = o.udp_ticket;
+    w.udp_ticket[15] = uint8_t(conn);  // each sign-in's ticket differs
+    w.udp_port = o.udp_port;
+    w.heartbeat_s = o.heartbeat_s;
+    w.views = o.views;
+    if (!Out(s, wire::kTypeWelcome, wire::Encode(w))) return;
+    ++welcomes_;
+    signed_in_ = true;
+    // requests
+    uint32_t want = 3;
+    while (!stop_) {
+      if (!ReadFrame(s, &f, &peer)) return Ended(peer);
+      auto rv = wire::Unframe(key_, wire::kDirClient, want, f, &fe);
+      if (!rv) return;  // as Go: a wrong mac, seq or len closes with no reply
+      ++want;
+      Received r{conn, rv->type, rv->seq, std::vector<uint8_t>(rv->body.begin(), rv->body.end())};
+      {
+        std::lock_guard<std::mutex> l(mu_);
+        got_.push_back(r);
+      }
+      Handler h;
+      {
+        std::lock_guard<std::mutex> l(mu_);
+        h = handler_;
+      }
+      std::vector<Reply> replies = h ? h(r) : DefaultReply(r);
+      auto now = std::chrono::steady_clock::now();
+      for (auto& rep : replies) {
+        if (rep.type == 0) return;  // a handler's "close the connection now"
+        pending_.push_back({now + std::chrono::milliseconds(rep.delay_ms), rep.type, std::move(rep.body)});
+      }
+      SendDue(s);
+    }
+  }
+
+  void Ended(bool by_peer) {
+    if (by_peer) ++peer_closes_;
+  }
+
+  Options o_;
+  SOCKET ls_ = INVALID_SOCKET;
+  bool wsa_ = false;
+  uint16_t port_ = 0;
+  std::thread thread_;
+  std::atomic<bool> stop_{false};
+  std::atomic<int> conns_{0}, welcomes_{0}, peer_closes_{0};
+  std::atomic<bool> live_{false}, signed_in_{false};
+  std::atomic<uint32_t> send_seq_{0};
+  crypto::Key32 key_{};  // the fake thread's own
+  std::deque<Pending> pending_;  // the fake thread's own
+  mutable std::mutex mu_;
+  std::vector<Received> got_;
+  std::vector<std::chrono::steady_clock::time_point> accepted_at_;
+  std::vector<std::chrono::steady_clock::time_point> ended_at_;
+  std::deque<Command> cmds_;
+  Handler handler_;
+};
+
+}  // namespace doa4::rpo::fake

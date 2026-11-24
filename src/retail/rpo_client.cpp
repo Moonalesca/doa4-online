@@ -1,0 +1,924 @@
+// Real online, milestone 1: the game's client of the server's request side. See rpo_client.h for the rules.
+//
+// Sockets live in this file only (plan Task 10): the Winsock branch under _WIN32 and a POSIX branch, behind the small
+// set of functions in the anonymous namespace below (no socket type outside them). The socket is non-blocking and
+// every wait is a select/poll slice of at most kSliceMs, so every socket call has a time limit and the thread sees
+// Stop() within one slice.
+#include "rpo_client.h"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0  // where it does not exist, SO_NOSIGPIPE is set on the socket instead
+#endif
+#endif
+
+#include <algorithm>
+#include <cstring>
+
+namespace doa4::rpo {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+constexpr int kSliceMs = 10;
+constexpr size_t kMaxPostSeqs = 256;
+
+// ---- sockets (the only platform code) ----
+using Handle = uintptr_t;
+#ifdef _WIN32
+const Handle kBad = Handle(INVALID_SOCKET);
+#else
+const Handle kBad = ~Handle(0);
+#endif
+
+bool NetInit() {
+#ifdef _WIN32
+  WSADATA wsa;
+  return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+#else
+  return true;
+#endif
+}
+
+void NetDone() {
+#ifdef _WIN32
+  WSACleanup();
+#endif
+}
+
+void CloseSock(Handle h) {
+  if (h == kBad) return;
+#ifdef _WIN32
+  closesocket(SOCKET(h));
+#else
+  close(int(h));
+#endif
+}
+
+// IPv4 only (ruling R54e): a literal, else a name resolved to AF_INET. *addr in network order.
+bool ResolveV4(const std::string& host, uint32_t* addr) {
+  in_addr a{};
+  if (inet_pton(AF_INET, host.c_str(), &a) == 1) {
+    std::memcpy(addr, &a, 4);
+    return true;
+  }
+  addrinfo hints{};
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  addrinfo* res = nullptr;
+  if (getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 || res == nullptr) return false;
+  bool ok = false;
+  for (addrinfo* p = res; p != nullptr; p = p->ai_next) {
+    if (p->ai_family == AF_INET && p->ai_addrlen >= sizeof(sockaddr_in)) {
+      std::memcpy(addr, &reinterpret_cast<const sockaddr_in*>(p->ai_addr)->sin_addr, 4);
+      ok = true;
+      break;
+    }
+  }
+  freeaddrinfo(res);
+  return ok;
+}
+
+// Waits at most timeout_ms for the socket. Bit 1 readable, bit 2 writable, bit 4 error; 0 = nothing yet.
+int WaitIo(Handle h, bool want_write, int timeout_ms) {
+#ifdef _WIN32
+  fd_set r, w, e;
+  FD_ZERO(&r);
+  FD_ZERO(&w);
+  FD_ZERO(&e);
+  FD_SET(SOCKET(h), &r);
+  FD_SET(SOCKET(h), &e);
+  if (want_write) FD_SET(SOCKET(h), &w);
+  timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+  int n = select(0, &r, want_write ? &w : nullptr, &e, &tv);
+  if (n == SOCKET_ERROR) return 4;
+  if (n == 0) return 0;
+  return (FD_ISSET(SOCKET(h), &r) ? 1 : 0) | (want_write && FD_ISSET(SOCKET(h), &w) ? 2 : 0) |
+         (FD_ISSET(SOCKET(h), &e) ? 4 : 0);
+#else
+  pollfd p{int(h), short(POLLIN | (want_write ? POLLOUT : 0)), 0};
+  int n = poll(&p, 1, timeout_ms);
+  if (n < 0) return errno == EINTR ? 0 : 4;
+  if (n == 0) return 0;
+  return ((p.revents & (POLLIN | POLLHUP)) ? 1 : 0) | ((p.revents & POLLOUT) ? 2 : 0) |
+         ((p.revents & (POLLERR | POLLNVAL)) ? 4 : 0);
+#endif
+}
+
+bool WouldBlock() {
+#ifdef _WIN32
+  int e = WSAGetLastError();
+  return e == WSAEWOULDBLOCK || e == WSAEINTR;
+#else
+  return errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR;
+#endif
+}
+
+enum class Io { kOk, kWouldBlock, kClosed };
+
+Io RecvSome(Handle h, uint8_t* buf, size_t cap, size_t* got) {
+  *got = 0;
+#ifdef _WIN32
+  int n = recv(SOCKET(h), reinterpret_cast<char*>(buf), int(cap), 0);
+#else
+  ssize_t n = recv(int(h), buf, cap, 0);
+#endif
+  if (n > 0) {
+    *got = size_t(n);
+    return Io::kOk;
+  }
+  if (n == 0) return Io::kClosed;
+  return WouldBlock() ? Io::kWouldBlock : Io::kClosed;
+}
+
+Io SendSome(Handle h, const uint8_t* buf, size_t n, size_t* sent) {
+  *sent = 0;
+#ifdef _WIN32
+  int k = send(SOCKET(h), reinterpret_cast<const char*>(buf), int(n), 0);
+#else
+  ssize_t k = send(int(h), buf, n, MSG_NOSIGNAL);
+#endif
+  if (k > 0) {
+    *sent = size_t(k);
+    return Io::kOk;
+  }
+  if (k == 0) return Io::kWouldBlock;
+  return WouldBlock() ? Io::kWouldBlock : Io::kClosed;
+}
+
+// A non-blocking TCP connection to addr:port, given up at the deadline or on stop. kBad on failure.
+Handle ConnectV4(uint32_t addr, uint16_t port, Clock::time_point deadline, const std::atomic<bool>& stop) {
+#ifdef _WIN32
+  SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (s == INVALID_SOCKET) return kBad;
+  u_long on = 1;
+  ioctlsocket(s, FIONBIO, &on);
+  BOOL nd = TRUE;
+  setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nd), sizeof nd);
+  Handle h = Handle(s);
+#else
+  int s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (s < 0) return kBad;
+  fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
+  int nd = 1;
+  setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof nd);
+#ifdef SO_NOSIGPIPE
+  int one = 1;
+  setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+  Handle h = Handle(s);
+#endif
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  std::memcpy(&a.sin_addr, &addr, 4);
+  a.sin_port = htons(port);
+#ifdef _WIN32
+  int r = connect(s, reinterpret_cast<const sockaddr*>(&a), sizeof a);
+  bool pending = r != 0 && WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+  int r = connect(s, reinterpret_cast<const sockaddr*>(&a), sizeof a);
+  bool pending = r != 0 && errno == EINPROGRESS;
+#endif
+  if (r == 0) return h;
+  if (!pending) {
+    CloseSock(h);
+    return kBad;
+  }
+  while (!stop.load() && Clock::now() < deadline) {
+    int ev = WaitIo(h, true, kSliceMs);
+    if (ev == 0) continue;
+    int err = 0;
+#ifdef _WIN32
+    int len = sizeof err;
+    getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len);
+#else
+    socklen_t len = sizeof err;
+    getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &len);
+#endif
+    if ((ev & 4) || err != 0) break;
+    if (ev & 2) return h;
+  }
+  CloseSock(h);
+  return kBad;
+}
+
+// ---- little helpers ----
+uint32_t Le32(const uint8_t* p) {
+  return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
+}
+
+bool IsReplyType(uint8_t t) {
+  return t == wire::kTypeAck || t == wire::kTypeRoomCreated || t == wire::kTypeRoomList ||
+         t == wire::kTypeRoomJoined || t == wire::kTypeStats || t == wire::kTypeBoard;
+}
+
+// A server reply's body decodes as its type says (WIRE.md: a malformed message closes the connection).
+bool ReplyDecodes(uint8_t t, std::span<const uint8_t> b) {
+  switch (t) {
+    case wire::kTypeAck: return wire::DecodeAck(b).has_value();
+    case wire::kTypeRoomCreated: return wire::DecodeRoomCreated(b).has_value();
+    case wire::kTypeRoomList: return wire::DecodeRoomList(b).has_value();
+    case wire::kTypeRoomJoined: return wire::DecodeRoomJoined(b).has_value();
+    case wire::kTypeStats: return wire::DecodeStats(b).has_value();
+    case wire::kTypeBoard: return wire::DecodeBoard(b).has_value();
+    default: return false;
+  }
+}
+
+// A request body the game hands over decodes as its type says (item 13: an empty body for a type whose WIRE.md
+// body is not empty is refused here too; no request type a game sends has an empty body). `post` allows
+// RTT_REPORT, which has no reply.
+bool RequestDecodes(uint8_t t, std::span<const uint8_t> b, bool post) {
+  switch (t) {
+    case wire::kTypeRoomCreate: return wire::DecodeRoomCreate(b).has_value();
+    case wire::kTypeRoomSearch: return wire::DecodeRoomSearch(b).has_value();
+    case wire::kTypeRoomJoin: return wire::DecodeRoomJoin(b).has_value();
+    case wire::kTypeRoomLeave: return wire::DecodeRoomLeave(b).has_value();
+    case wire::kTypeRoomDelete: return wire::DecodeRoomDelete(b).has_value();
+    case wire::kTypeRoomStart: return wire::DecodeRoomStart(b).has_value();
+    case wire::kTypeRoomEnd: return wire::DecodeRoomEnd(b).has_value();
+    case wire::kTypeRoomHeartbeat: return wire::DecodeRoomHeartbeat(b).has_value();
+    case wire::kTypeStatsWrite: return wire::DecodeStatsWrite(b).has_value();
+    case wire::kTypeStatsRead: return wire::DecodeStatsRead(b).has_value();
+    case wire::kTypeBoardRead: return wire::DecodeBoardRead(b).has_value();
+    case wire::kTypeRttReport: return post && wire::DecodeRttReport(b).has_value();
+    default: return false;
+  }
+}
+
+// WIRE.md W1: the types whose body is empty (PING, REPLACED). An empty Encode result is framed only for these.
+bool EmptyBodyType(uint8_t t) { return t == wire::kTypePing || t == wire::kTypeReplaced; }
+
+const char* ResultName(SignIn::Result r) {
+  switch (r) {
+    case SignIn::Result::kOk: return "ok";
+    case SignIn::Result::kNoAnswer: return "no answer";
+    case SignIn::Result::kRefused: return "refused";
+    case SignIn::Result::kBadServer: return "bad server";
+  }
+  return "?";
+}
+
+}  // namespace
+
+std::string SanitiseRefuseText(std::string_view text) {
+  std::string out(text.substr(0, std::min(text.size(), wire::kMaxRefuseText)));
+  for (char& c : out) {
+    unsigned char u = static_cast<unsigned char>(c);
+    if (u < 0x20 || u > 0x7E) c = '?';
+  }
+  return out;
+}
+
+// One connection: the socket, the session key and both seqs, the bytes read but not yet used, the bytes to send.
+struct Client::Conn {
+  Handle sock = kBad;
+  std::array<uint8_t, 32> key{};
+  bool keyed = false;
+  uint32_t send_seq = 0;  // last client seq framed
+  uint32_t recv_seq = 0;  // last server seq accepted
+  std::vector<uint8_t> in = std::vector<uint8_t>(4 + wire::kMaxFrame);
+  size_t have = 0;
+  std::vector<uint8_t> out;  // framed, not yet sent
+  Clock::time_point last_queued{};
+  uint32_t ping_seq = 0;  // seq of our latest keep-alive PING
+  void Close() {
+    CloseSock(sock);
+    sock = kBad;
+  }
+};
+
+namespace {
+
+enum class Rf { kOk, kTimeout, kClosed, kBadLen, kStopped };
+
+// Moves bytes from the socket into c->in until one whole frame is there or the deadline passes. The frame's len is
+// bounded (21..65535, as Go's ReadFrame) before any more of it is read. On kOk *n is the frame's size (len + 4).
+template <typename ConnT>
+Rf ReadFrameInto(ConnT* c, Clock::time_point deadline, const std::atomic<bool>& stop, size_t* n) {
+  while (true) {
+    if (c->have >= 4) {
+      uint32_t len = Le32(c->in.data());
+      if (len < wire::kFrameOverhead || len > wire::kMaxFrame) return Rf::kBadLen;
+      if (c->have >= 4 + size_t(len)) {
+        *n = 4 + size_t(len);
+        return Rf::kOk;
+      }
+    }
+    if (stop.load()) return Rf::kStopped;
+    auto now = Clock::now();
+    if (now >= deadline) return Rf::kTimeout;
+    int left = int(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+    int ev = WaitIo(c->sock, false, std::clamp(left, 1, kSliceMs));
+    if (ev == 0) continue;
+    size_t got = 0;
+    Io io = RecvSome(c->sock, c->in.data() + c->have, c->in.size() - c->have, &got);
+    if (io == Io::kClosed) return Rf::kClosed;
+    c->have += got;
+  }
+}
+
+template <typename ConnT>
+void Consume(ConnT* c, size_t n) {
+  std::memmove(c->in.data(), c->in.data() + n, c->have - n);
+  c->have -= n;
+}
+
+// Sends every byte before the deadline (handshake frames only: the server reads nothing else from us meanwhile).
+template <typename ConnT>
+bool SendAll(ConnT* c, std::span<const uint8_t> b, Clock::time_point deadline, const std::atomic<bool>& stop) {
+  size_t off = 0;
+  while (off < b.size()) {
+    if (stop.load() || Clock::now() >= deadline) return false;
+    size_t sent = 0;
+    Io io = SendSome(c->sock, b.data() + off, b.size() - off, &sent);
+    if (io == Io::kClosed) return false;
+    off += sent;
+    if (io == Io::kWouldBlock) WaitIo(c->sock, true, kSliceMs);
+  }
+  return true;
+}
+
+}  // namespace
+
+// ---- the game's side ----
+
+Client::~Client() { Stop(); }
+
+void Client::Say(const std::string& line) const {
+  if (log_) log_("rpo client: " + line);
+}
+
+SignIn Client::Start(const ClientConfig& config, const Identity& identity, Log log) {
+  auto t0 = Clock::now();
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    if (started_) return SignIn{};
+    started_ = true;
+  }
+  cfg_ = config;
+  id_ = identity;
+  log_ = std::move(log);
+  if (cfg_.host.empty()) {
+    Say("no built-in server: this start is offline");
+    return SignIn{};
+  }
+  if (!NetInit()) {
+    Say("sockets could not start: this start is offline");
+    return SignIn{};
+  }
+  net_ = true;
+  start_deadline_ = t0 + std::chrono::milliseconds(cfg_.signin_wait_ms);
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    thread_running_ = true;
+  }
+  thread_ = std::thread([this] { Run(); });
+  std::unique_lock<std::mutex> l(mu_);
+  cv_.wait_until(l, start_deadline_, [&] { return first_.has_value(); });
+  if (!first_.has_value()) {
+    gave_up_ = true;
+    stop_ = true;
+    l.unlock();
+    cv_.notify_all();
+    Say("sign-in: no answer in time: this start is offline");
+    return SignIn{};
+  }
+  SignIn r = *first_;
+  l.unlock();
+  if (r.result != SignIn::Result::kOk && thread_.joinable()) thread_.join();  // the thread ends after a failed first
+  return r;
+}
+
+void Client::Stop() {
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    stop_ = true;
+  }
+  cv_.notify_all();
+  if (thread_.joinable()) thread_.join();
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    FailWaitingLocked();
+    out_.clear();
+    if (link_ == Link::kUp) link_ = Link::kDown;
+  }
+  if (net_) {  // after the join: no socket left; outside the lock
+    NetDone();
+    net_ = false;
+  }
+}
+
+uint32_t Client::Enqueue(uint8_t type, std::vector<uint8_t> body, bool post) {
+  bool valid = RequestDecodes(type, body, post);
+  std::lock_guard<std::mutex> l(mu_);
+  if (!valid) ++counters_.encode_failures;
+  if (post) {
+    if (valid && link_ == Link::kUp && !stop_) out_.push_back({0, type, std::move(body)});
+    return 0;
+  }
+  if (tickets_.size() >= kMaxTickets) return 0;
+  uint32_t t = next_ticket_++;
+  if (next_ticket_ == 0) next_ticket_ = 1;
+  Ticket& k = tickets_[t];
+  k.deadline = Clock::now() + std::chrono::milliseconds(cfg_.request_limit_ms);
+  k.type = type;
+  if (!valid || link_ != Link::kUp || stop_) {
+    k.state = TState::kFailed;
+    return t;
+  }
+  out_.push_back({t, type, std::move(body)});
+  return t;
+}
+
+uint32_t Client::Submit(uint8_t type, std::vector<uint8_t> body) {
+  // A request with a reply: RTT_REPORT has none, so it is a Post only.
+  if (type == wire::kTypeRttReport) {
+    std::lock_guard<std::mutex> l(mu_);
+    ++counters_.encode_failures;
+    if (tickets_.size() >= kMaxTickets) return 0;
+    uint32_t t = next_ticket_++;
+    if (next_ticket_ == 0) next_ticket_ = 1;
+    tickets_[t].state = TState::kFailed;
+    return t;
+  }
+  return Enqueue(type, std::move(body), false);
+}
+
+void Client::Post(uint8_t type, std::vector<uint8_t> body) { Enqueue(type, std::move(body), true); }
+
+Client::Poll Client::Take(uint32_t ticket, uint8_t* type, std::vector<uint8_t>* body) {
+  std::lock_guard<std::mutex> l(mu_);
+  auto it = tickets_.find(ticket);
+  if (it == tickets_.end()) return Poll::kFailed;
+  Ticket& k = it->second;
+  if ((k.state == TState::kQueued || k.state == TState::kSent) && Clock::now() < k.deadline) return Poll::kWaiting;
+  Poll p = Poll::kFailed;
+  if (k.state == TState::kReply) {
+    if (type) *type = k.type;
+    if (body) *body = std::move(k.body);
+    p = Poll::kReply;
+  }
+  if (k.seq != 0) seq_to_ticket_.erase(k.seq);
+  tickets_.erase(it);
+  return p;
+}
+
+bool Client::Ready(uint32_t ticket) const {
+  std::lock_guard<std::mutex> l(mu_);
+  auto it = tickets_.find(ticket);
+  if (it == tickets_.end()) return true;
+  const Ticket& k = it->second;
+  return k.state == TState::kReply || k.state == TState::kFailed || Clock::now() >= k.deadline;
+}
+
+bool Client::TakeMembers(wire::Members* out) {
+  std::lock_guard<std::mutex> l(mu_);
+  if (members_.empty()) return false;
+  *out = std::move(members_.front());
+  members_.pop_front();
+  return true;
+}
+
+bool Client::TakeRoomGone(wire::RoomGone* out) {
+  std::lock_guard<std::mutex> l(mu_);
+  if (gone_.empty()) return false;
+  *out = gone_.front();
+  gone_.pop_front();
+  return true;
+}
+
+Client::Link Client::link() const {
+  std::lock_guard<std::mutex> l(mu_);
+  return link_;
+}
+
+uint32_t Client::signins() const {
+  std::lock_guard<std::mutex> l(mu_);
+  return signins_;
+}
+
+std::array<uint8_t, 16> Client::udp_ticket() const {
+  std::lock_guard<std::mutex> l(mu_);
+  return udp_ticket_;
+}
+
+ClientCounters Client::counters() const {
+  std::lock_guard<std::mutex> l(mu_);
+  return counters_;
+}
+
+bool Client::ThreadRunning() const {
+  std::lock_guard<std::mutex> l(mu_);
+  return thread_running_;
+}
+
+// Every ticket not yet answered fails (a loss, Stop); queued requests are dropped with them. Under mu_.
+void Client::FailWaitingLocked() {
+  for (auto& [t, k] : tickets_) {
+    if (k.state == TState::kQueued || k.state == TState::kSent) k.state = TState::kFailed;
+  }
+  seq_to_ticket_.clear();
+  post_seqs_.clear();
+  out_.clear();
+}
+
+// ---- the client thread ----
+
+SignIn Client::Handshake(Conn* c, Clock::time_point deadline) {
+  SignIn r;  // kNoAnswer
+  uint32_t addr = 0;
+  if (!ResolveV4(cfg_.host, &addr)) return r;
+  c->sock = ConnectV4(addr, cfg_.port, deadline, stop_);
+  if (c->sock == kBad) return r;
+  c->have = 0;
+  c->out.clear();
+  c->keyed = false;
+
+  // HELLO (client seq 1, zero mac)
+  crypto::Key32 eph{};
+  wire::Hello hello;
+  hello.proto = wire::kProto;
+  hello.build_id = cfg_.build_id;
+  if (!crypto::OsRandom(eph) || !crypto::OsRandom(hello.client_nonce)) return r;
+  hello.client_eph = crypto::X25519Public(eph);
+  std::vector<uint8_t> hello_body = wire::Encode(hello);
+  if (hello_body.empty()) {
+    std::lock_guard<std::mutex> l(mu_);
+    ++counters_.encode_failures;
+    return r;
+  }
+  std::vector<uint8_t> f = wire::Frame({}, wire::kDirClient, wire::kTypeHello, 1, hello_body);
+  if (f.empty() || !SendAll(c, f, deadline, stop_)) return r;
+  c->send_seq = 1;
+
+  // CHALLENGE or REFUSE (server seq 1, zero mac)
+  size_t n = 0;
+  Rf rf = ReadFrameInto(c, deadline, stop_, &n);
+  if (rf == Rf::kBadLen) return SignIn{SignIn::Result::kBadServer};
+  if (rf != Rf::kOk) return r;
+  wire::FrameError fe = wire::FrameError::kNone;
+  std::vector<uint8_t> frame(c->in.begin(), c->in.begin() + n);
+  Consume(c, n);
+  auto fv = wire::Unframe({}, wire::kDirServer, 1, frame, &fe);
+  if (!fv) return SignIn{SignIn::Result::kBadServer};
+  if (fv->type == wire::kTypeRefuse) {
+    auto rv = wire::DecodeRefuse(fv->body);
+    if (!rv) return SignIn{SignIn::Result::kBadServer};
+    SignIn x{SignIn::Result::kRefused};
+    x.refuse_code = rv->code;
+    x.refuse_text = SanitiseRefuseText(rv->text);
+    return x;
+  }
+  if (fv->type != wire::kTypeChallenge) return SignIn{SignIn::Result::kBadServer};
+  std::vector<uint8_t> ch_body(fv->body.begin(), fv->body.end());
+  auto ch = wire::DecodeChallenge(ch_body);
+  if (!ch) return SignIn{SignIn::Result::kBadServer};
+  static constexpr char kSrv[] = "D4RO-srv-v1";
+  std::vector<uint8_t> msg(kSrv, kSrv + sizeof kSrv - 1);
+  msg.insert(msg.end(), hello_body.begin(), hello_body.end());
+  msg.insert(msg.end(), ch->server_eph.begin(), ch->server_eph.end());
+  msg.insert(msg.end(), ch->server_nonce.begin(), ch->server_nonce.end());
+  if (!crypto::Ed25519Verify(cfg_.server_key, msg, ch->sig)) return SignIn{SignIn::Result::kBadServer};
+  crypto::Key32 shared{};
+  if (!crypto::X25519Shared(eph, ch->server_eph, &shared)) return SignIn{SignIn::Result::kBadServer};
+  std::vector<uint8_t> t_in = hello_body;
+  t_in.insert(t_in.end(), ch_body.begin(), ch_body.end());
+  crypto::Hash64 t = crypto::Sha512(t_in);
+  std::vector<uint8_t> k_in(shared.begin(), shared.end());
+  k_in.insert(k_in.end(), t.begin(), t.end());
+  crypto::Hash64 kh = crypto::Sha512(k_in);
+  std::copy(kh.begin(), kh.begin() + 32, c->key.begin());
+  c->keyed = true;
+
+  // SIGNIN (client seq 2, key K): has_fp 0 and a zero fp (plan D24)
+  wire::Signin si;
+  si.pubkey = crypto::Ed25519Public(id_.seed);
+  si.name = id_.name;
+  si.has_fp = 0;
+  static constexpr char kCli[] = "D4RO-cli-v1";
+  std::vector<uint8_t> smsg(kCli, kCli + sizeof kCli - 1);
+  smsg.insert(smsg.end(), t.begin(), t.end());
+  si.sig = crypto::Ed25519Sign(id_.seed, smsg);
+  std::vector<uint8_t> si_body = wire::Encode(si);
+  if (si_body.empty()) {
+    std::lock_guard<std::mutex> l(mu_);
+    ++counters_.encode_failures;
+    return r;
+  }
+  f = wire::Frame(c->key, wire::kDirClient, wire::kTypeSignin, 2, si_body);
+  if (f.empty() || !SendAll(c, f, deadline, stop_)) return r;
+  c->send_seq = 2;
+
+  // WELCOME (server seq 2, key K) or REFUSE (server seq 2, zero mac: ledger R11)
+  rf = ReadFrameInto(c, deadline, stop_, &n);
+  if (rf == Rf::kBadLen) return SignIn{SignIn::Result::kBadServer};
+  if (rf != Rf::kOk) return r;
+  frame.assign(c->in.begin(), c->in.begin() + n);
+  Consume(c, n);
+  if (frame[4] == wire::kTypeRefuse) {
+    fv = wire::Unframe({}, wire::kDirServer, 2, frame, &fe);
+    auto rv = fv ? wire::DecodeRefuse(fv->body) : std::nullopt;
+    if (!rv) return SignIn{SignIn::Result::kBadServer};
+    SignIn x{SignIn::Result::kRefused};
+    x.refuse_code = rv->code;
+    x.refuse_text = SanitiseRefuseText(rv->text);
+    return x;
+  }
+  fv = wire::Unframe(c->key, wire::kDirServer, 2, frame, &fe);
+  if (!fv || fv->type != wire::kTypeWelcome) return SignIn{SignIn::Result::kBadServer};
+  auto w = wire::DecodeWelcome(fv->body);
+  if (!w) return SignIn{SignIn::Result::kBadServer};
+  c->recv_seq = 2;
+  c->last_queued = Clock::now();
+  SignIn ok{SignIn::Result::kOk};
+  ok.number = w->number;
+  ok.xuid = w->xuid;
+  ok.udp_ticket = w->udp_ticket;
+  ok.udp_port = w->udp_port;
+  ok.views = std::move(w->views);
+  return ok;
+}
+
+bool Client::QueueFrame(Conn* c, uint8_t type, std::span<const uint8_t> body) {
+  if (body.empty() && !EmptyBodyType(type)) return false;  // item 13: never frame an encode failure
+  std::vector<uint8_t> f = wire::Frame(c->key, wire::kDirClient, type, c->send_seq + 1, body);
+  if (f.empty()) return false;
+  ++c->send_seq;
+  c->out.insert(c->out.end(), f.begin(), f.end());
+  c->last_queued = Clock::now();
+  return true;
+}
+
+// One whole frame from the server after the sign-in. False: the connection is to be closed (*end says why).
+bool Client::HandleFrame(Conn* c, std::span<const uint8_t> bytes, End* end) {
+  *end = End::kLost;
+  wire::FrameError fe = wire::FrameError::kNone;
+  auto fv = wire::Unframe(c->key, wire::kDirServer, c->recv_seq + 1, bytes, &fe);
+  if (!fv) {
+    Say(fe == wire::FrameError::kMac ? "bad frame from the server (mac): connection closed"
+                                     : "bad frame from the server (seq or len): connection closed");
+    return false;
+  }
+  ++c->recv_seq;
+  const uint8_t type = fv->type;
+  std::span<const uint8_t> body = fv->body;
+  if (IsReplyType(type)) {
+    if (!ReplyDecodes(type, body)) {
+      Say("malformed reply from the server: connection closed");
+      return false;
+    }
+    uint32_t req = Le32(body.data());
+    std::lock_guard<std::mutex> l(mu_);
+    auto st = seq_to_ticket_.find(req);
+    if (st != seq_to_ticket_.end()) {
+      auto it = tickets_.find(st->second);
+      seq_to_ticket_.erase(st);
+      if (it != tickets_.end() && it->second.state == TState::kSent && Clock::now() < it->second.deadline) {
+        it->second.state = TState::kReply;
+        it->second.type = type;
+        it->second.body.assign(body.begin(), body.end());
+        return true;
+      }
+      ++counters_.late_replies;
+      return true;
+    }
+    auto ps = std::find(post_seqs_.begin(), post_seqs_.end(), req);
+    if (ps != post_seqs_.end()) {
+      post_seqs_.erase(ps);
+      ++counters_.post_replies;
+      if (type == wire::kTypeAck && body[4] != 0) ++counters_.post_nonzero;
+      return true;
+    }
+    ++counters_.late_replies;
+    return true;
+  }
+  switch (type) {
+    case wire::kTypePong: {
+      auto p = wire::DecodePong(body);
+      if (!p) return false;
+      std::lock_guard<std::mutex> l(mu_);
+      ++counters_.pongs_received;  // never handed to the game
+      return true;
+    }
+    case wire::kTypePing: {
+      if (!wire::DecodePing(body)) return false;
+      std::vector<uint8_t> pong = wire::Encode(wire::Pong{fv->seq});
+      if (!QueueFrame(c, wire::kTypePong, pong)) return false;
+      std::lock_guard<std::mutex> l(mu_);
+      ++counters_.pongs_sent;
+      return true;
+    }
+    case wire::kTypeMembers: {
+      auto m = wire::DecodeMembers(body);
+      if (!m) return false;
+      std::lock_guard<std::mutex> l(mu_);
+      members_.push_back(std::move(*m));
+      if (members_.size() > kMaxPushes) members_.pop_front(), ++counters_.push_drops;
+      return true;
+    }
+    case wire::kTypeRoomGone: {
+      auto g = wire::DecodeRoomGone(body);
+      if (!g) return false;
+      std::lock_guard<std::mutex> l(mu_);
+      gone_.push_back(*g);
+      if (gone_.size() > kMaxPushes) gone_.pop_front(), ++counters_.push_drops;
+      return true;
+    }
+    case wire::kTypeReplaced:
+      if (!wire::DecodeReplaced(body)) return false;
+      *end = End::kReplaced;
+      return false;
+    default:
+      Say("unexpected frame type from the server: connection closed");
+      return false;
+  }
+}
+
+Client::End Client::Serve(Conn* c) {
+  std::vector<uint8_t> frame;
+  while (true) {
+    if (stop_.load()) return End::kStop;
+    // requests: moved out under the lock, framed outside it, their seqs recorded under it again
+    std::deque<Out> batch;
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      batch.swap(out_);
+    }
+    for (auto& o : batch) {
+      bool alive = true;
+      if (o.ticket != 0) {
+        std::lock_guard<std::mutex> l(mu_);
+        auto it = tickets_.find(o.ticket);
+        alive = it != tickets_.end() && it->second.state == TState::kQueued && Clock::now() < it->second.deadline;
+      }
+      if (!alive) continue;  // taken, failed or past its limit: never sent late
+      uint32_t seq = c->send_seq + 1;
+      bool framed = QueueFrame(c, o.type, o.body);
+      std::lock_guard<std::mutex> l(mu_);
+      auto it = o.ticket != 0 ? tickets_.find(o.ticket) : tickets_.end();  // never recreated if taken meanwhile
+      if (!framed) {
+        ++counters_.encode_failures;
+        if (it != tickets_.end()) it->second.state = TState::kFailed;
+        continue;
+      }
+      if (o.ticket != 0) {
+        if (it == tickets_.end()) continue;
+        it->second.state = TState::kSent;
+        it->second.seq = seq;
+        seq_to_ticket_[seq] = o.ticket;
+      } else if (o.type != wire::kTypeRttReport) {
+        post_seqs_.push_back(seq);
+        if (post_seqs_.size() > kMaxPostSeqs) post_seqs_.pop_front();
+      }
+    }
+    // keep-alive (WIRE.md W4): PING after keepalive_ms with no frame sent
+    auto now = Clock::now();
+    if (c->out.empty() && now - c->last_queued >= std::chrono::milliseconds(cfg_.keepalive_ms)) {
+      if (!QueueFrame(c, wire::kTypePing, wire::Encode(wire::Ping{}))) return End::kLost;
+      c->ping_seq = c->send_seq;
+      std::lock_guard<std::mutex> l(mu_);
+      ++counters_.pings_sent;
+    }
+    // one slice: read whatever came, send what can go (reading never waits on a send: ruling R16)
+    int ev = WaitIo(c->sock, !c->out.empty(), kSliceMs);
+    if (ev & 4) return End::kLost;
+    if (ev & 2) {
+      size_t sent = 0;
+      if (SendSome(c->sock, c->out.data(), c->out.size(), &sent) == Io::kClosed) return End::kLost;
+      c->out.erase(c->out.begin(), c->out.begin() + sent);
+    }
+    if (ev & 1) {
+      size_t got = 0;
+      Io io = RecvSome(c->sock, c->in.data() + c->have, c->in.size() - c->have, &got);
+      if (io == Io::kClosed) {
+        Say("the server closed the connection");
+        return End::kLost;
+      }
+      c->have += got;
+    }
+    // every whole frame buffered (also bytes that came in behind WELCOME); len bounded before the rest is awaited
+    while (c->have >= 4) {
+      uint32_t len = Le32(c->in.data());
+      if (len < wire::kFrameOverhead || len > wire::kMaxFrame) {
+        Say("bad frame from the server (len): connection closed");
+        return End::kLost;
+      }
+      size_t need = 4 + size_t(len);
+      if (c->have < need) break;
+      frame.assign(c->in.begin(), c->in.begin() + need);
+      Consume(c, need);
+      End end = End::kLost;
+      if (!HandleFrame(c, frame, &end)) return end;
+    }
+  }
+}
+
+void Client::Run() {
+  Conn c;
+  SignIn r = Handshake(&c, start_deadline_);
+  bool keep = false;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    if (!gave_up_ && !stop_) {
+      first_ = r;
+      if (r.result == SignIn::Result::kOk) {
+        keep = true;
+        link_ = Link::kUp;
+        signins_ = 1;
+        first_number_ = r.number;
+        udp_ticket_ = r.udp_ticket;
+      }
+    }
+  }
+  cv_.notify_all();
+  if (!keep) {
+    c.Close();
+    Say(std::string("sign-in: ") + ResultName(r.result) + ": this start is offline");
+    std::lock_guard<std::mutex> l(mu_);
+    thread_running_ = false;
+    return;
+  }
+  Say("signed in");
+  while (true) {
+    End end = Serve(&c);
+    c.Close();
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      FailWaitingLocked();
+      if (end == End::kReplaced) {
+        link_ = Link::kReplaced;
+      } else {
+        link_ = Link::kDown;
+        if (end == End::kLost) ++counters_.losses;
+      }
+    }
+    if (end == End::kReplaced) Say("signed in elsewhere (REPLACED): the client stops");
+    if (end != End::kLost) break;
+    // reconnect: 1 s, 2 s, 4 s, then every 8 s (the seams' values), signing in again with the same identity
+    bool back = false;
+    bool refused_number = false;
+    for (size_t attempt = 0; !stop_.load(); ++attempt) {
+      uint32_t wait_ms = cfg_.reconnect_ms[std::min(attempt, cfg_.reconnect_ms.size() - 1)];
+      {
+        std::unique_lock<std::mutex> l(mu_);
+        cv_.wait_for(l, std::chrono::milliseconds(wait_ms), [&] { return stop_.load(); });
+        if (stop_.load()) break;
+        ++counters_.signin_attempts;
+      }
+      Conn n;
+      SignIn s = Handshake(&n, Clock::now() + std::chrono::milliseconds(cfg_.signin_wait_ms));
+      if (s.result != SignIn::Result::kOk) {
+        n.Close();
+        Say(std::string("re-sign-in: ") + ResultName(s.result));
+        continue;
+      }
+      bool same;
+      {
+        std::lock_guard<std::mutex> l(mu_);
+        same = s.number == first_number_;
+        if (same) {
+          link_ = Link::kUp;
+          ++signins_;
+          udp_ticket_ = s.udp_ticket;
+        } else {
+          ++counters_.errors;
+        }
+      }
+      if (!same) {
+        n.Close();
+        Say("error: the server gave another player number on a re-sign-in; refused, the client stops");
+        refused_number = true;
+        break;
+      }
+      Say("signed in again");
+      c = std::move(n);
+      back = true;
+      break;
+    }
+    if (!back || refused_number) break;
+  }
+  c.Close();
+  std::lock_guard<std::mutex> l(mu_);
+  thread_running_ = false;
+}
+
+}  // namespace doa4::rpo
