@@ -88,7 +88,7 @@ func (f *fixture) create(host Member, sid [8]byte, pub, priv uint8) [16]byte {
 
 func (f *fixture) join(m Member, sid [8]byte, want uint8) [16]byte {
 	f.t.Helper()
-	tok, st := f.tab.Join(m, sid)
+	tok, st, _ := f.tab.Join(m, sid)
 	if st != want {
 		f.t.Fatalf("Join by %d: status %d, want %d", m.Number, st, want)
 	}
@@ -266,7 +266,7 @@ func TestDeleteByTheHostRemovesTheRoom(t *testing.T) {
 	if st != 0 {
 		t.Fatalf("Delete by the host: status %d, want 0", st)
 	}
-	if len(gone) != 1 || gone[0] != (Gone{Number: 2, Sid: s, Reason: 2}) {
+	if len(gone) != 1 || noVer(gone[0]) != (Gone{Number: 2, Sid: s, Reason: 2}) {
 		t.Fatalf("gone = %+v, want exactly {2 %x 2}", gone, s)
 	}
 	if f.rec.count() != before {
@@ -301,7 +301,7 @@ func TestExpiryWithoutHeartbeatAtExactly15s(t *testing.T) {
 	f.clk.advance(ms(1)) // now - last == 15.0 s
 	gone := f.tab.Expire()
 	want := []Gone{{Number: 1, Sid: s, Reason: 1}, {Number: 2, Sid: s, Reason: 1}}
-	if len(gone) != 2 || gone[0] != want[0] || gone[1] != want[1] {
+	if len(gone) != 2 || noVer(gone[0]) != want[0] || noVer(gone[1]) != want[1] {
 		t.Fatalf("Expire at 15.0 s: %+v, want %+v", gone, want)
 	}
 	if n := len(f.listed(3, "b")); n != 0 {
@@ -332,7 +332,7 @@ func TestHeartbeatAt14_9sKeepsTheRoom(t *testing.T) {
 		t.Fatalf("Expire 14.9 s after the heartbeat: %+v", gone)
 	}
 	f.clk.advance(ms(100)) // 15.0 s after the heartbeat
-	if gone := f.tab.Expire(); len(gone) != 1 || gone[0] != (Gone{Number: 1, Sid: s, Reason: 1}) {
+	if gone := f.tab.Expire(); len(gone) != 1 || noVer(gone[0]) != (Gone{Number: 1, Sid: s, Reason: 1}) {
 		t.Fatalf("Expire 15.0 s after the heartbeat: %+v, want the host with reason 1", gone)
 	}
 }
@@ -478,7 +478,7 @@ func TestDropPlayer(t *testing.T) {
 		t.Fatalf("after dropping the host Search = %+v, want the room still listed", got)
 	}
 	f.clk.advance(ms(15000))
-	if gone := f.tab.Expire(); len(gone) != 1 || gone[0] != (Gone{Number: 1, Sid: s, Reason: 1}) {
+	if gone := f.tab.Expire(); len(gone) != 1 || noVer(gone[0]) != (Gone{Number: 1, Sid: s, Reason: 1}) {
 		t.Fatalf("Expire after the host dropped: %+v", gone)
 	}
 	f.tab.DropPlayer(42) // nobody: no panic, nothing changes
@@ -664,5 +664,224 @@ func TestDefaults(t *testing.T) {
 	}
 	if c := New(Config{Cap: 40}, newClock().now).Settings(); c.Cap != 16 {
 		t.Fatalf("Cap 40 became %d, want 16 (the wire carries 16 members)", c.Cap)
+	}
+}
+
+// noVer drops Gone.Version, for checks of the other fields.
+func noVer(g Gone) Gone { g.Version = 0; return g }
+
+// heldJoin starts a Join of player 2 into sidOf(1) whose Notify is held inside
+// the callback (after the table's unlock, as a request side writing MEMBERS
+// would be), and returns the held snapshot, a release, and the Join's result.
+type joinResult struct {
+	tok [16]byte
+	st  uint8
+	ver uint64
+}
+
+func heldJoin(t *testing.T, clk *clock) (*Table, Snapshot, func(), <-chan joinResult) {
+	t.Helper()
+	entered := make(chan Snapshot, 1)
+	release := make(chan struct{})
+	cb := func(s Snapshot) {
+		if len(s.Members) == 2 {
+			entered <- s
+			<-release
+		}
+	}
+	tab := New(Config{Notify: cb}, clk.now)
+	if _, st := tab.Create(mem(1, "b"), "a1", sidOf(1), 1, 1, nil, nil, nil); st != 0 {
+		t.Fatalf("Create: %d", st)
+	}
+	res := make(chan joinResult, 1)
+	go func() {
+		tok, st, v := tab.Join(mem(2, "b"), sidOf(1))
+		res <- joinResult{tok, st, v}
+	}()
+	var held Snapshot
+	select {
+	case held = <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the join's Notify never ran")
+	}
+	return tab, held, func() { close(release) }, res
+}
+
+func waitJoin(t *testing.T, res <-chan joinResult) joinResult {
+	t.Helper()
+	select {
+	case r := <-res:
+		return r
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Join never returned")
+	}
+	return joinResult{}
+}
+
+// I1: a host Delete that overtakes a Join's MEMBERS still in flight carries a
+// Version above that MEMBERS' snapshot, and Join reports the snapshot's Version.
+func TestRemovalByDeleteIsNewerThanAHeldJoin(t *testing.T) {
+	tab, held, release, res := heldJoin(t, newClock())
+	st, gone := tab.Delete(1, sidOf(1))
+	if st != 0 || len(gone) != 1 || gone[0].Number != 2 || gone[0].Reason != 2 {
+		t.Fatalf("Delete during the held join: %d %+v", st, gone)
+	}
+	if gone[0].Version <= held.Version {
+		t.Fatalf("Gone version %d not above the held MEMBERS version %d", gone[0].Version, held.Version)
+	}
+	release()
+	j := waitJoin(t, res)
+	if j.st != 0 || j.ver != held.Version || j.tok != held.Token {
+		t.Fatalf("Join = %+v, want status 0, version %d, the snapshot's token", j, held.Version)
+	}
+	if j.ver >= gone[0].Version {
+		t.Fatalf("Join version %d not below the removal's %d", j.ver, gone[0].Version)
+	}
+}
+
+// I1 for Expire: the same order with the room removed by expiry.
+func TestRemovalByExpireIsNewerThanAHeldJoin(t *testing.T) {
+	clk := newClock()
+	tab, held, release, res := heldJoin(t, clk)
+	clk.advance(15 * time.Second)
+	gone := tab.Expire()
+	if len(gone) != 2 {
+		t.Fatalf("Expire during the held join: %+v, want host and joiner", gone)
+	}
+	for _, g := range gone {
+		if g.Version <= held.Version || g.Reason != 1 {
+			t.Fatalf("Gone %+v: version not above the held MEMBERS version %d, or reason not 1", g, held.Version)
+		}
+	}
+	release()
+	if j := waitJoin(t, res); j.st != 0 || j.ver != held.Version {
+		t.Fatalf("Join = %+v, want status 0 and version %d", j, held.Version)
+	}
+}
+
+// M2: the counter is table-wide: a re-created sid's snapshots rise above the
+// old room's removal; every Gone of one removal shares its Version.
+func TestVersionAcrossARecreatedSid(t *testing.T) {
+	f := newFixture(t, Config{Cap: 3})
+	s := sidOf(1)
+	f.create(mem(1, "b"), s, 1, 1)
+	f.join(mem(2, "b"), s, 0)
+	f.join(mem(3, "b"), s, 0)
+	old := f.rec.last(t).Version
+	_, gone := f.tab.Delete(1, s)
+	if len(gone) != 2 || gone[0].Version != gone[1].Version || gone[0].Version <= old {
+		t.Fatalf("gone %+v: want two entries sharing one version above %d", gone, old)
+	}
+	f.create(mem(1, "b"), s, 1, 1)
+	if v := f.rec.last(t).Version; v <= gone[0].Version {
+		t.Fatalf("re-created sid's snapshot version %d not above the removal's %d", v, gone[0].Version)
+	}
+}
+
+// M2: Expire removes only the rooms past the expiry.
+func TestExpireTakesOnlyTheOldRoom(t *testing.T) {
+	f := newFixture(t, Config{})
+	f.create(mem(1, "b"), sidOf(1), 1, 1)
+	f.clk.advance(10 * time.Second)
+	f.create(mem(2, "b"), sidOf(2), 1, 1)
+	f.clk.advance(5 * time.Second) // room 1 at 15 s, room 2 at 5 s
+	gone := f.tab.Expire()
+	if len(gone) != 1 || noVer(gone[0]) != (Gone{Number: 1, Sid: sidOf(1), Reason: 1}) {
+		t.Fatalf("Expire: %+v, want only room 1's host", gone)
+	}
+	if got := f.listed(9, "b"); len(got) != 1 || got[0].Sid != sidOf(2) {
+		t.Fatalf("after Expire Search = %+v, want room 2 only", got)
+	}
+}
+
+// M2: the heartbeat's filled does not move Listing.Filled off the server's count.
+func TestHeartbeatFilledDoesNotSetListingFilled(t *testing.T) {
+	f := newFixture(t, Config{Cap: 3})
+	s := sidOf(1)
+	f.create(mem(1, "b"), s, 1, 1)
+	f.join(mem(2, "b"), s, 0)
+	if st := f.tab.Heartbeat(1, s, 7, nil); st != 0 {
+		t.Fatalf("heartbeat: %d", st)
+	}
+	if got := f.listed(9, "b"); len(got) != 1 || got[0].Filled != 2 {
+		t.Fatalf("Search after a heartbeat with filled 7: %+v, want Filled 2", got)
+	}
+	f.tab.Heartbeat(1, s, 0, nil)
+	if got := f.listed(9, "b"); len(got) != 1 || got[0].Filled != 2 {
+		t.Fatalf("Search after a heartbeat with filled 0: %+v, want Filled 2", got)
+	}
+}
+
+// m2: Search's verdict is computed, not a constant.
+func TestSearchVerdictSame(t *testing.T) {
+	fp := [32]byte{9, 8, 7}
+	f := newFixture(t, Config{Cap: 3})
+	h, j := mem(1, "b"), mem(2, "b")
+	h.HasFp, h.Fp, j.HasFp, j.Fp = true, fp, true, fp
+	f.create(h, sidOf(1), 1, 1)
+	if got := f.listed(9, "b"); len(got) != 1 || got[0].Verdict != 1 {
+		t.Fatalf("host alone with a fingerprint: %+v, want verdict 1", got)
+	}
+	f.join(j, sidOf(1), 0)
+	if got := f.listed(9, "b"); len(got) != 1 || got[0].Verdict != 1 {
+		t.Fatalf("two equal fingerprints: %+v, want verdict 1", got)
+	}
+}
+
+// m3: the own-room filter covers every member, not only the host.
+func TestSearchSkipsTheJoinersOwnRoom(t *testing.T) {
+	f := newFixture(t, Config{Cap: 3})
+	s := sidOf(1)
+	f.create(mem(1, "b"), s, 1, 1)
+	f.join(mem(2, "b"), s, 0)
+	if n := len(f.listed(3, "b")); n != 1 {
+		t.Fatalf("control: a non-member sees %d rooms, want 1", n)
+	}
+	if n := len(f.listed(2, "b")); n != 0 {
+		t.Fatalf("the joiner sees %d rooms, want 0 (its own)", n)
+	}
+}
+
+// m5: the token source is drawn at most 4 times: 4 repeats of a live token are
+// refused, 3 repeats then a free token give the free one.
+func TestTokenDrawBound(t *testing.T) {
+	U, V := tokOf(0x10), tokOf(0x20)
+	newWith := func(blocks ...[16]byte) *fixture {
+		r := &seqReader{}
+		for _, b := range blocks {
+			b := b
+			r.blocks = append(r.blocks, b[:])
+		}
+		f := newFixture(t, Config{Rand: r})
+		if _, st := f.tab.Create(mem(1, "b"), "a1", sidOf(1), 1, 1, &U, nil, nil); st != 0 {
+			t.Fatalf("Create with given U: %d", st)
+		}
+		return f
+	}
+	f := newWith(U, U, U, U, V)
+	if _, st := f.tab.Create(mem(2, "b"), "a2", sidOf(2), 1, 1, nil, nil, nil); st != 2 {
+		t.Fatalf("U x4 then V: status %d, want 2", st)
+	}
+	g := newWith(U, U, U, V)
+	if tok, st := g.tab.Create(mem(2, "b"), "a2", sidOf(2), 1, 1, nil, nil, nil); st != 0 || tok != V {
+		t.Fatalf("U x3 then V: %x status %d, want %x 0", tok, st, V)
+	}
+}
+
+// m1: Search returns rooms in creation order, whatever the sid bytes.
+func TestSearchOrderOfManyRooms(t *testing.T) {
+	f := newFixture(t, Config{})
+	order := []byte{7, 3, 11, 1, 9, 12, 2, 5, 10, 4, 8, 6}
+	for i, b := range order {
+		f.create(mem(uint32(i+1), "b"), sidOf(b), 1, 1)
+	}
+	got := f.listed(99, "b")
+	if len(got) != len(order) {
+		t.Fatalf("%d rooms listed, want %d", len(got), len(order))
+	}
+	for i, b := range order {
+		if got[i].Sid != sidOf(b) {
+			t.Fatalf("position %d: sid %x, want %x (creation order)", i, got[i].Sid, sidOf(b))
+		}
 	}
 }

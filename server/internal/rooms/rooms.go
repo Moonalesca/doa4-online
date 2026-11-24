@@ -12,9 +12,14 @@
 // Snapshot carries Version, from one table-wide counter that rises at every
 // member-list change (so it also rises for a sid across a re-created room);
 // a receiver drops a snapshot whose Version is not above the last it sent for
-// that Sid. The Notify of a change is always delivered before the method that
-// made the change returns (so a request handler that sends a reply after Join
-// returns has already sent MEMBERS: WIRE.md's join order).
+// that Sid. A room's removal (host Delete, Expire) advances the same counter and
+// stamps it on every Gone it returns, so a MEMBERS still in flight when the room
+// goes is older than its ROOM_GONE; Join returns its snapshot's Version, so the
+// caller can see that a removal overtook the join (last seen for the sid above
+// it: the join is answered as status 3, not "joined"). The Notify of a change is
+// always delivered before the method that made the change returns (so a request
+// handler that sends a reply after Join returns has already sent MEMBERS:
+// WIRE.md's join order).
 //
 // Nothing here logs; a player is never named by address or name.
 package rooms
@@ -112,11 +117,13 @@ type Listing struct {
 	Qos        []byte
 }
 
-// Gone names one player whose room was removed, for a ROOM_GONE.
+// Gone names one player whose room was removed, for a ROOM_GONE. Version is the
+// removal's place on the table-wide counter Snapshot.Version uses.
 type Gone struct {
-	Number uint32
-	Sid    [8]byte
-	Reason uint8
+	Number  uint32
+	Sid     [8]byte
+	Reason  uint8
+	Version uint64
 }
 
 type room struct {
@@ -278,32 +285,33 @@ func (t *Table) Search(asker uint32, build string, max int) []Listing {
 }
 
 // Join adds m to the room sid. Statuses: 0, 2 (another build), 3, 4, 5.
-// On success Notify has run before Join returns.
-func (t *Table) Join(m Member, sid [8]byte) (token [16]byte, status uint8) {
+// On success Notify has run before Join returns, and version is the Version of
+// the snapshot it delivered (0 on a refusal).
+func (t *Table) Join(m Member, sid [8]byte) (token [16]byte, status uint8, version uint64) {
 	t.mu.Lock()
 	if t.byPlayer[m.Number] != nil {
 		t.mu.Unlock()
-		return token, StatusInRoom
+		return token, StatusInRoom, 0
 	}
 	r := t.bySid[sid]
 	if r == nil {
 		t.mu.Unlock()
-		return token, StatusNoRoom
+		return token, StatusNoRoom, 0
 	}
 	if m.Build != r.build {
 		t.mu.Unlock()
-		return token, StatusRefused
+		return token, StatusRefused, 0
 	}
 	if len(r.members) >= t.cfg.Cap {
 		t.mu.Unlock()
-		return token, StatusFull
+		return token, StatusFull, 0
 	}
 	r.members = append(r.members, m)
 	t.byPlayer[m.Number] = r
 	snap := t.changed(r)
 	t.mu.Unlock()
 	t.notify(snap)
-	return r.token, StatusDone
+	return snap.Token, StatusDone, snap.Version
 }
 
 // Leave: a joiner leaves the room (0). The host's ROOM_LEAVE changes nothing and
@@ -344,11 +352,12 @@ func (t *Table) Delete(number uint32, sid [8]byte) (uint8, []Gone) {
 		t.notify(snap)
 		return StatusDone, nil
 	}
+	others := r.members[1:]
+	v := t.removeRoom(r)
 	var gone []Gone
-	for _, m := range r.members[1:] {
-		gone = append(gone, Gone{Number: m.Number, Sid: r.sid, Reason: ReasonDeleted})
+	for _, m := range others {
+		gone = append(gone, Gone{Number: m.Number, Sid: r.sid, Reason: ReasonDeleted, Version: v})
 	}
-	t.removeRoom(r)
 	t.mu.Unlock()
 	return StatusDone, gone
 }
@@ -409,10 +418,10 @@ func (t *Table) Expire() []Gone {
 	sort.Slice(old, func(i, j int) bool { return old[i].seq < old[j].seq })
 	var gone []Gone
 	for _, r := range old {
+		v := t.removeRoom(r)
 		for _, m := range r.members {
-			gone = append(gone, Gone{Number: m.Number, Sid: r.sid, Reason: ReasonExpired})
+			gone = append(gone, Gone{Number: m.Number, Sid: r.sid, Reason: ReasonExpired, Version: v})
 		}
-		t.removeRoom(r)
 	}
 	return gone
 }
@@ -464,7 +473,10 @@ func (t *Table) removeMember(r *room, number uint32) Snapshot {
 	return t.changed(r)
 }
 
-func (t *Table) removeRoom(r *room) {
+// removeRoom takes the room out of every index and returns the Version of the
+// removal (the table-wide counter, advanced). r.members is left as it was.
+func (t *Table) removeRoom(r *room) uint64 {
+	t.version++
 	for _, m := range r.members {
 		delete(t.byPlayer, m.Number)
 	}
@@ -473,6 +485,7 @@ func (t *Table) removeRoom(r *room) {
 	if t.perAddr[r.addrKey]--; t.perAddr[r.addrKey] <= 0 {
 		delete(t.perAddr, r.addrKey)
 	}
+	return t.version
 }
 
 // changed records a member-list change and copies the snapshot to deliver.
