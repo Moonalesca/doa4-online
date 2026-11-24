@@ -90,6 +90,7 @@
 #include "net/np_session.h"
 #include "net/np_transport.h"
 #include "net/np_upnp.h"
+#include "retail/rp_hash.h"
 #include "retail/rp_switch.h"
 
 REXCVAR_DECLARE(bool, log_noisy);
@@ -1435,6 +1436,13 @@ class DeadOrAlive4App : public rex::ReXApp {
   }
   void OnShutdown() override {
     doa4_arm_shutdown_watchdog();
+    // the retail proof's logs, flushed first (final review m2, LR36): the window-close path can end in the pre-existing
+    // shutdown crash before the flushes after np::Shutdown below are reached, so the Live-call log's pending repeat counts
+    // and the between record's held lines are written here too. The later pair then writes nothing new (the fold's rule
+    // 5c: a flushed count is zero and a count of zero writes nothing; FlushBetween returns with nothing held). No log
+    // open, no Writer: both return at once.
+    doa4::rp::FlushLog();
+    doa4::rp::hash::FlushBetween();
     doa4::lagtrace::Stop();  // the latency trace's last rows (<= 50 ms; nothing without DOA4_LAG_TRACE)
     // the very first step (plan 1b Task 4, fix round M-1): no further download or swap; a swap in progress (milliseconds
     // of renames) gets at most 1 s to finish, so the process never ends between two of its renames by our own exit; the
@@ -1452,8 +1460,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     doa4::np::Shutdown();
     // the retail proof's Live-call log (look-around fix round, LR8): its pending repeat counts reach the file at exit
     // outside a session too (a session's own Quit flushed it inside np::Shutdown above; this second flush then writes
-    // nothing new). No log open (DOA4_RP unset or refused): returns at once.
+    // nothing new). No log open (DOA4_RP unset or refused): returns at once. The between record (rp_between.txt, --diag)
+    // beside it, in np_session.cpp Quit's order (final review m1): since B6 this is its only exit route outside a session.
     doa4::rp::FlushLog();
+    doa4::rp::hash::FlushBetween();
     // np::Shutdown returns at once without a session (a lobby process): the lobby is stopped here, whenever one exists.
     // Budget under the 5 s watchdog (#0321): shot drain (1.9 s for 36 shots) + transport 200 ms + lobby 200 ms + UPnP 2 s.
     lobby_watch_stop_.store(true, std::memory_order_release);
