@@ -91,11 +91,14 @@ bool HasEvent(std::string_view payload, std::string_view evt) {
 }
 
 bool HarnessRun(const std::function<const char*(const char*)>& env) {
-  for (const char* name : {"DOA4_NP", "DOA4_NP_TEST_DIR", "DOA4_RP"}) {
+  for (const char* name : {"DOA4_NP", "DOA4_NP_TEST_DIR"}) {
     const char* v = env(name);
     if (v && *v) return true;
   }
-  return false;
+  // final review m8: DOA4_RP only as the switch accepts it (src/retail/rp_switch.cpp Parse: exactly "log" or "on",
+  // compared case-sensitively); a refused value runs the copy as the base build, which keeps its Discord status
+  const char* rp = env("DOA4_RP");
+  return rp && (std::string_view(rp) == "log" || std::string_view(rp) == "on");
 }
 
 }  // namespace doa4::discord

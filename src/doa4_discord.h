@@ -103,10 +103,12 @@ void Tick(Pipe& pipe, LinkState& st, bool want, int64_t now_ms, std::string_view
   }
 }
 
-// A harness run, which never shows the user as playing (review2 I2): any of DOA4_NP (np_run.py), DOA4_NP_TEST_DIR
-// (np_pair.py; np_lag.py runs through the two) or DOA4_RP (the retail DOA ONLINE proof's switch: tools/rp_pair.py, or a copy
-// started by hand with it) is non-empty. `env` answers a variable's value, null when it is unset (Start passes getenv). A
-// player's own session relaunch sets none of them (np_restart.cpp: DOA4_NP_HANDOFF, DOA4_NP_AFTER_SESSION).
+// A harness run, which never shows the user as playing (review2 I2): DOA4_NP (np_run.py) or DOA4_NP_TEST_DIR
+// (np_pair.py; np_lag.py runs through the two) is non-empty, or DOA4_RP (the retail DOA ONLINE proof's switch:
+// tools/rp_pair.py, or a copy started by hand with it) is exactly "log" or "on", the values the switch accepts (final
+// review m8: a refused value runs the copy as the base build, rp_switch.cpp, so it keeps its status). `env` answers a
+// variable's value, null when it is unset (Start passes getenv). A player's own session relaunch sets none of them
+// (np_restart.cpp: DOA4_NP_HANDOFF, DOA4_NP_AFTER_SESSION).
 bool HarnessRun(const std::function<const char*(const char*)>& env);
 
 // The app: Start once after the cvars are loaded (reads doa4_discord_status; does nothing without an application id or in
