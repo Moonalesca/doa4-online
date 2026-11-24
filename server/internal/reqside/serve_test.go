@@ -874,6 +874,12 @@ func TestVersionRulesAndEndpointResend(t *testing.T) {
 		}
 		return s
 	}
+	// A real room under that sid (table Versions 1 and 2), so EndpointChanged,
+	// which asks the table for the number's room, finds it; the snapshots
+	// below are fed with Versions above the table's.
+	a.create(sid)
+	b.join(sid)
+	members(t, a.next())
 	se.srv.onSnapshot(mk(10, 2))
 	members(t, a.next())
 	members(t, b.next())
@@ -907,11 +913,20 @@ func TestVersionRulesAndEndpointResend(t *testing.T) {
 	b.expect(wire.TypeRoomGone)
 	se.srv.onSnapshot(mk(11, 2))
 	a.sentinel("snapshot older than the removal")
-	se.srv.EndpointChanged(a.w.Number) // the room is gone: nothing to re-send
+	se.srv.EndpointChanged(a.w.Number) // the room's removal was sent: nothing to re-send
 	a.sentinel("EndpointChanged after the removal")
+	b.sentinel("EndpointChanged after the removal")
 
-	// R26 through a real join: A's room is at Version 1 in the table; a removal
-	// at Version 100 already sent for that sid makes B's Join (Version 2) a 3.
+	// The host deletes the table's room: its removal (table Version 3) is older
+	// than the 12 already sent, so B is not told again.
+	seq := a.send(wire.TypeRoomDelete, wire.RoomDelete{Sid: sid}.Marshal())
+	if st := ack(t, a.next(), seq); st != 0 {
+		t.Fatalf("delete: status %d", st)
+	}
+	b.sentinel("a removal older than the one sent")
+
+	// R26 through a real join: A's new room is at table Version 4; a removal at
+	// Version 100 already sent for that sid makes B's Join (Version 5) a 3.
 	tok := a.create(sidA)
 	se.srv.onGone([]rooms.Gone{{Number: 0, Sid: sidA, Reason: 1, Version: 100}})
 	rj := b.join(sidA)
@@ -1021,5 +1036,145 @@ func TestRoomListCutToOneFrame(t *testing.T) {
 	}
 	if rl := se.srv.roomList(1, small); len(rl.Rooms) != 25 {
 		t.Fatalf("small rooms: %d kept, want all 25", len(rl.Rooms))
+	}
+}
+
+// R25 with both orders forced (R56 M2): a REPLACED joiner leaves its room
+// exactly once, whether the older session's end is handled before the newer
+// session's register (ended drops it) or after (register drops it).
+func TestReplacedJoinerDroppedOnceInBothOrders(t *testing.T) {
+	se := newServeEnv(t, nil)
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	a.create(sidA)
+	b.join(sidA)
+	members(t, a.next())
+	bn := b.w.Number
+
+	var endedFirst, registerFirst atomic.Bool
+	oldEnded := make(chan struct{})
+	registered := make(chan struct{})
+	var onceEnded sync.Once
+	se.srv.hookEnded = func(n uint32) {
+		se.ended <- n
+		if n == bn && endedFirst.Load() {
+			onceEnded.Do(func() { close(oldEnded) })
+		}
+	}
+	se.srv.hookBeforeRegister = func(n uint32) {
+		if n == bn && endedFirst.Load() {
+			<-oldEnded // the older session's end is handled first
+		}
+	}
+	se.srv.hookBeforeEnded = func(n uint32) {
+		if n == bn && registerFirst.Load() {
+			<-registered // the newer session registers first
+		}
+	}
+	wantOneDrop := func(order string, want int) {
+		t.Helper()
+		if m := members(t, a.next()); len(m.Members) != 1 {
+			t.Fatalf("%s: host MEMBERS holds %d, want 1", order, len(m.Members))
+		}
+		a.sentinel(order + ": no second MEMBERS")
+		if n := se.log.get("player_drops"); n != want {
+			t.Fatalf("%s: player_drops = %d, want %d", order, n, want)
+		}
+	}
+
+	// Order 1: ended before register.
+	endedFirst.Store(true)
+	b2 := se.signIn("HAYATE", 0x21, signOpt{player: b.player})
+	endedFirst.Store(false)
+	for n := <-se.ended; n != bn; n = <-se.ended { // the older session's end (already handled)
+	}
+	if f := b.next(); f.Type != wire.TypeReplaced {
+		t.Fatalf("older session got type %d, want REPLACED", f.Type)
+	}
+	wantOneDrop("ended first", 1)
+	if rj := b2.join(sidA); rj.Status != 0 {
+		t.Fatalf("re-join after order 1: status %d", rj.Status)
+	}
+	members(t, a.next())
+
+	// Order 2: register before ended.
+	registerFirst.Store(true)
+	b3 := se.signIn("HAYATE", 0x22, signOpt{player: b.player})
+	close(registered)
+	if f := b2.next(); f.Type != wire.TypeReplaced {
+		t.Fatalf("older session got type %d, want REPLACED", f.Type)
+	}
+	for n := <-se.ended; n != bn; n = <-se.ended {
+	}
+	registerFirst.Store(false)
+	wantOneDrop("register first", 2)
+	if rj := b3.join(sidA); rj.Status != 0 {
+		t.Fatalf("re-join after order 2: status %d", rj.Status)
+	}
+}
+
+// R56 M3: frames are parsed before the rate check: over the rate, a malformed
+// request or a type a client never sends closes the connection with nothing
+// sent, while a well-formed one gets ACK 7.
+func TestOverRateMalformedCloses(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) { c.Tcp.ReqRate = 1; c.Tcp.ReqBurst = 1 })
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	c := se.signIn("HITOMI", 0x30, signOpt{})
+	for _, x := range []*sclient{a, b, c} {
+		x.sentinel("takes the only token")
+	}
+	seq := c.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sidA}.Marshal())
+	if st := ack(t, c.next(), seq); st != StatusRate {
+		t.Fatalf("well-formed request over the rate: status %d, want 7", st)
+	}
+	a.send(wire.TypeRoomJoin, []byte{1, 2, 3})
+	a.wantClosedNoFrame("malformed ROOM_JOIN over the rate")
+	b.send(wire.TypeMembers, nil)
+	b.wantClosedNoFrame("client-sent MEMBERS over the rate")
+	if n := se.log.get("tcp_bad_frames"); n != 2 {
+		t.Errorf("tcp_bad_frames = %d, want 2", n)
+	}
+}
+
+// R56 M4: a panic in a timer callback is counted and closes what that callback
+// owns (the idle timer: its connection; the expiry tick: nothing, the next tick
+// is armed); the process and the other connections go on.
+func TestTimerPanicIsContained(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) {
+		c.Tcp.Idle, c.Tcp.PingAfter = 60*time.Second, 20*time.Second
+		c.Rooms.Expiry = 15 * time.Second
+	})
+	var idlePanic, expiryPanic atomic.Bool
+	se.srv.hookTimer = func(where string) {
+		if where == "idle" && idlePanic.Load() {
+			panic("injected idle bug")
+		}
+		if where == "expiry" && expiryPanic.CompareAndSwap(true, false) {
+			panic("injected expiry bug")
+		}
+	}
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	idlePanic.Store(true)
+	se.advance(20 * time.Second)
+	a.wantClosedNoFrame("A after its idle timer panicked")
+	b.wantClosedNoFrame("B after its idle timer panicked")
+	idlePanic.Store(false)
+	if n := se.log.get("panics"); n != 2 {
+		t.Fatalf("panics = %d, want 2", n)
+	}
+
+	c := se.signIn("HITOMI", 0x30, signOpt{})
+	c.create(sidA)
+	expiryPanic.Store(true)
+	se.advance(time.Second)
+	if n := se.log.get("panics"); n != 3 {
+		t.Fatalf("panics after the expiry tick = %d, want 3", n)
+	}
+	c.sentinel("C after the expiry tick panicked")
+	se.advance(14 * time.Second) // the room is 15 s without a heartbeat
+	if g, err := wire.UnmarshalRoomGone(c.expect(wire.TypeRoomGone).Body); err != nil || g.Sid != sidA {
+		t.Fatalf("expiry after the panicked tick: %+v %v", g, err)
 	}
 }

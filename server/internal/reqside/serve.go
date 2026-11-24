@@ -186,8 +186,11 @@ type Server struct {
 	writing    atomic.Int64 // frame writes in progress (tests settle on it before moving the clock)
 
 	// Test hooks (nil in production).
-	hookDispatch func(typ uint8)       // called before each request is dispatched
-	hookEnded    func(number uint32)   // called when a signed-in session's end is handled
+	hookDispatch       func(typ uint8)      // called before each request is dispatched
+	hookEnded          func(number uint32)  // called when a signed-in session's end is handled
+	hookBeforeRegister func(number uint32)  // called before a new session's register
+	hookBeforeEnded    func(number uint32)  // called before a session's end is handled
+	hookTimer          func(where string)   // called at the start of each timer callback
 }
 
 // player is a number's current connection; gen rises at every sign-in and
@@ -247,13 +250,50 @@ func NewServer(cfg ServeConfig) (*Server, error) {
 	if s.log == nil {
 		s.log = nopLog{}
 	}
+	// The sign-in's timers (and the write stall watch) also run guarded.
+	s.cfg.Handshake.AfterFunc = func(d time.Duration, f func()) func() bool { return s.afterSafe(d, "timer", f, nil) }
 	rc := cfg.Rooms
 	rc.Notify = s.onSnapshot
 	s.rooms = rooms.New(rc, s.now)
-	s.mu.Lock()
-	s.stopExpire = s.after(lim.ExpireEvery, s.expireTick)
-	s.mu.Unlock()
+	s.rearmExpire()
 	return s, nil
+}
+
+// afterSafe runs f after d on the server's clock under a panic guard (ledger
+// R7, R56): a panic is counted and logged, then cleanup (closing what the
+// callback owns; nil for none) runs. It never reaches the process.
+func (s *Server) afterSafe(d time.Duration, where string, f func(), cleanup func()) func() bool {
+	return s.after(d, func() {
+		defer func() {
+			if r := recover(); r != nil {
+				s.log.Count("panics", 1)
+				s.log.Error(where, fmt.Errorf("panic: %v", r))
+				if cleanup != nil {
+					cleanup()
+				}
+			}
+		}()
+		if s.hookTimer != nil {
+			s.hookTimer(where)
+		}
+		f()
+	})
+}
+
+// rearmExpire schedules the next expiry tick unless the server is closed.
+func (s *Server) rearmExpire() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
+		s.stopExpire = s.afterSafe(s.lim.ExpireEvery, "expiry", s.expireTick, s.rearmExpire)
+	}
+}
+
+// dropPlayer takes a joiner out of its room for good (R25); counted, so a
+// test can pin that it happens once per ended session.
+func (s *Server) dropPlayer(n uint32) {
+	s.log.Count("player_drops", 1)
+	s.rooms.DropPlayer(n)
 }
 
 // Rooms returns the room table (the UDP side's SameRoom).
@@ -306,8 +346,13 @@ func (s *Server) Serve(ln net.Listener) error {
 	}
 }
 
-// Close closes every connection and stops the timers; it returns once every
-// connection's goroutines have ended. The listener is the caller's to close.
+// Close closes every connection and stops the expiry timer; it returns once
+// every connection's reader and writer goroutines have ended (both are in
+// s.wg). Not waited for: the REPLACED goroutine Handshake starts for an older
+// session (it ends as soon as its write fails on the closed connection; the
+// write is under the stall watch) and timer callbacks already running (each
+// checks s.closed or a dead connection and returns). The listener is the
+// caller's to close.
 func (s *Server) Close() {
 	s.mu.Lock()
 	if s.closed {
@@ -348,7 +393,7 @@ func (s *Server) accept(raw net.Conn) {
 		return
 	}
 	c := &conn{srv: s, addr: key, out: make(chan outItem, outQueue), dead: make(chan struct{})}
-	c.nc = &guardConn{Conn: raw, after: s.after, limit: s.lim.WriteStall, active: &s.writing,
+	c.nc = &guardConn{Conn: raw, after: s.cfg.Handshake.AfterFunc, limit: s.lim.WriteStall, active: &s.writing,
 		onStall: func() { s.log.Count("tcp_write_stalls", 1) }}
 	s.nConns++
 	s.perAddr[key]++
@@ -395,6 +440,9 @@ func (s *Server) run(c *conn) {
 	c.sess = sess
 	c.bucket = limits.NewBucket(s.lim.ReqRate, s.lim.ReqBurst, s.now)
 	c.lastRecv.Store(s.now().UnixNano())
+	if s.hookBeforeRegister != nil {
+		s.hookBeforeRegister(sess.Player.Number)
+	}
 	if !s.register(c) { // the server is closing
 		s.cfg.Handshake.Sessions.Drop(sess)
 		c.kill()
@@ -402,7 +450,11 @@ func (s *Server) run(c *conn) {
 	}
 	defer s.ended(c)
 	s.log.Count("signins", 1)
-	go c.writer()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		c.writer()
+	}()
 	s.armIdle(c, s.lim.PingAfter)
 	s.readLoop(c)
 }
@@ -451,7 +503,7 @@ func (s *Server) register(c *conn) bool {
 	s.tickets[n] = c.sess.UdpTicket
 	s.tmu.Unlock()
 	if replaced {
-		s.rooms.DropPlayer(n)
+		s.dropPlayer(n)
 	}
 	return true
 }
@@ -465,6 +517,9 @@ func (s *Server) register(c *conn) bool {
 // it was no longer current, the newer session's register has handled it.
 func (s *Server) ended(c *conn) {
 	n := c.sess.Player.Number
+	if s.hookBeforeEnded != nil {
+		s.hookBeforeEnded(n)
+	}
 	reg := s.cfg.Handshake.Sessions.Get(c.sess.Pubkey)
 	replaced := reg != nil && reg != c.sess
 	s.cfg.Handshake.Sessions.Drop(c.sess)
@@ -485,16 +540,16 @@ func (s *Server) ended(c *conn) {
 	closed := s.closed
 	s.mu.Unlock()
 	if cur && replaced {
-		s.rooms.DropPlayer(n)
+		s.dropPlayer(n)
 	} else if cur && !closed {
-		s.after(s.lim.JoinerGrace, func() {
+		s.afterSafe(s.lim.JoinerGrace, "grace", func() {
 			s.mu.Lock()
 			gone := p.cur == nil && p.gen == gen && !s.closed
 			s.mu.Unlock()
 			if gone {
-				s.rooms.DropPlayer(n)
+				s.dropPlayer(n)
 			}
-		})
+		}, nil)
 	}
 	if s.hookEnded != nil {
 		s.hookEnded(n)
@@ -611,7 +666,7 @@ func (s *Server) armIdle(c *conn, d time.Duration) {
 		return
 	default:
 	}
-	c.idleStop = s.after(d, func() { s.idleCheck(c) })
+	c.idleStop = s.afterSafe(d, "idle", func() { s.idleCheck(c) }, c.kill)
 }
 
 // idleCheck closes a connection silent for Idle and sends one PING per silence
@@ -675,12 +730,52 @@ func (s *Server) replyHeld(c *conn, typ uint8, m marshaler) bool {
 		s.log.Error("reply", err)
 		return false
 	}
-	s.after(s.cfg.DebugDelay, func() { c.enqueue(outItem{typ: typ, body: b}) })
+	s.afterSafe(s.cfg.DebugDelay, "held reply", func() { c.enqueue(outItem{typ: typ, body: b}) }, c.kill)
 	return true
 }
 
 func (s *Server) ack(c *conn, req uint32, status uint8) bool {
 	return s.reply(c, wire.TypeAck, wire.Ack{Req: req, Status: status})
+}
+
+var errNotRequest = errors.New("reqside: a frame type a client never sends")
+
+// parseRequest decodes a client frame's body by its type; any other type is an error.
+func parseRequest(f wire.Frame) error {
+	var err error
+	switch f.Type {
+	case wire.TypeRoomCreate:
+		_, err = wire.UnmarshalRoomCreate(f.Body)
+	case wire.TypeRoomSearch:
+		_, err = wire.UnmarshalRoomSearch(f.Body)
+	case wire.TypeRoomJoin:
+		_, err = wire.UnmarshalRoomJoin(f.Body)
+	case wire.TypeRoomLeave:
+		_, err = wire.UnmarshalRoomLeave(f.Body)
+	case wire.TypeRoomDelete:
+		_, err = wire.UnmarshalRoomDelete(f.Body)
+	case wire.TypeRoomStart:
+		_, err = wire.UnmarshalRoomStart(f.Body)
+	case wire.TypeRoomEnd:
+		_, err = wire.UnmarshalRoomEnd(f.Body)
+	case wire.TypeRoomHeartbeat:
+		_, err = wire.UnmarshalRoomHeartbeat(f.Body)
+	case wire.TypeStatsWrite:
+		_, err = wire.UnmarshalStatsWrite(f.Body)
+	case wire.TypeStatsRead:
+		_, err = wire.UnmarshalStatsRead(f.Body)
+	case wire.TypeBoardRead:
+		_, err = wire.UnmarshalBoardRead(f.Body)
+	case wire.TypeRttReport:
+		_, err = wire.UnmarshalRttReport(f.Body)
+	case wire.TypePing:
+		_, err = wire.UnmarshalPing(f.Body)
+	case wire.TypePong:
+		_, err = wire.UnmarshalPong(f.Body)
+	default:
+		err = errNotRequest
+	}
+	return err
 }
 
 // dispatch handles one request; false closes the connection (a malformed or
@@ -689,9 +784,13 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 	if s.hookDispatch != nil {
 		s.hookDispatch(f.Type)
 	}
+	// Parsed before the rate check (R56): a malformed frame, or a type a client
+	// never sends, closes the connection whether or not it is over the rate.
+	if !s.okBody(parseRequest(f)) {
+		return false
+	}
 	if f.Type == wire.TypePong { // the answer to the server's PING
-		_, err := wire.UnmarshalPong(f.Body)
-		return s.okBody(err)
+		return true
 	}
 	if !c.bucket.Take() {
 		s.log.Count("tcp_rate_limited", 1)
@@ -757,7 +856,10 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if !s.okBody(err) {
 			return false
 		}
-		st, gone := s.rooms.Delete(n, m.Sid)
+		st, gone, removed := s.rooms.Delete(n, m.Sid)
+		if removed != 0 { // recorded even when nobody else is told (a solo room; R55)
+			s.onRemoved(m.Sid, removed)
+		}
 		s.onGone(gone)
 		return s.ack(c, f.Seq, st)
 
@@ -878,21 +980,7 @@ type waiter struct{ done, dead chan struct{} }
 // under s.mu, then waited for (written, or their connection gone) with no
 // lock held, so the change's caller (a ROOM_JOIN) answers after them.
 func (s *Server) onSnapshot(snap rooms.Snapshot) {
-	s.mu.Lock()
-	ss := s.sent[snap.Sid]
-	if ss != nil && snap.Version <= ss.ver {
-		s.mu.Unlock()
-		s.log.Count("members_stale_dropped", 1)
-		return
-	}
-	if ss == nil {
-		ss = &sidState{}
-		s.sent[snap.Sid] = ss
-	}
-	ss.ver, ss.removed, ss.snap = snap.Version, false, &snap
-	ws := s.queueMembersLocked(&snap)
-	s.mu.Unlock()
-	for _, w := range ws {
+	for _, w := range s.acceptSnapshot(snap) {
 		select {
 		case <-w.done:
 		case <-w.dead:
@@ -900,25 +988,48 @@ func (s *Server) onSnapshot(snap rooms.Snapshot) {
 	}
 }
 
-// EndpointChanged is udpside's Deps.EndpointChanged: MEMBERS is sent again to
-// every member of the number's room, with the endpoints read now. It re-sends
-// the last snapshot sent for that sid at its own Version (the one cause that
-// may repeat a Version: the member list is the same, only an endpoint moved);
-// it neither moves the sid's last Version nor waits for the writes (it runs on
-// the UDP side's goroutine). Being queued under s.mu, it cannot overtake a
-// newer snapshot's MEMBERS on any member's queue.
-func (s *Server) EndpointChanged(number uint32) {
+// acceptSnapshot records snap and queues its MEMBERS under s.mu (released by
+// defer, so a panic below never leaves it held).
+func (s *Server) acceptSnapshot(snap rooms.Snapshot) []waiter {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, ss := range s.sent {
-		if ss.snap == nil {
-			continue
-		}
-		for _, m := range ss.snap.Members {
-			if m.Number == number {
-				s.queueMembersLocked(ss.snap)
-				return
-			}
+	ss := s.sent[snap.Sid]
+	if ss != nil && snap.Version <= ss.ver {
+		s.log.Count("members_stale_dropped", 1)
+		return nil
+	}
+	if ss == nil {
+		ss = &sidState{}
+		s.sent[snap.Sid] = ss
+	}
+	ss.ver, ss.removed, ss.snap = snap.Version, false, &snap
+	return s.queueMembersLocked(&snap)
+}
+
+// EndpointChanged is udpside's Deps.EndpointChanged: MEMBERS is sent again to
+// every member of the room the number is in NOW (the table's RoomOf, asked
+// with no lock of ours held), with the endpoints read now. It re-sends the
+// last snapshot sent for that sid at its own Version (the one cause that may
+// repeat a Version: the member list is the same, only an endpoint moved), and
+// only when that snapshot holds the number (a join whose MEMBERS is still on
+// its way reads the endpoint itself). It neither moves the sid's last Version
+// nor waits for the writes (it runs on the UDP side's goroutine). Being queued
+// under s.mu, it cannot overtake a newer snapshot's MEMBERS on any member's queue.
+func (s *Server) EndpointChanged(number uint32) {
+	sid, ok := s.rooms.RoomOf(number)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ss := s.sent[sid]
+	if ss == nil || ss.snap == nil {
+		return
+	}
+	for _, m := range ss.snap.Members {
+		if m.Number == number {
+			s.queueMembersLocked(ss.snap)
+			return
 		}
 	}
 }
@@ -968,6 +1079,33 @@ func (s *Server) queueMembersLocked(snap *rooms.Snapshot) []waiter {
 	return ws
 }
 
+// removedLocked records the removal of sid at Version v (the table's own
+// counter, so a snapshot of the old room still in flight is older and is
+// dropped, and a Join it overtook answers 3: R26). It returns false when
+// something newer was already sent for the sid. Members of one removal share
+// its Version, so the same Version is accepted again after a removal.
+func (s *Server) removedLocked(sid [8]byte, v uint64, now time.Time) bool {
+	ss := s.sent[sid]
+	if ss != nil && (v < ss.ver || (v == ss.ver && !ss.removed)) {
+		return false
+	}
+	if ss == nil {
+		ss = &sidState{}
+		s.sent[sid] = ss
+	}
+	ss.ver, ss.removed, ss.snap, ss.at = v, true, nil, now
+	return true
+}
+
+// onRemoved records a room's removal that told nobody (a host's delete of a
+// room nobody else is in; ledger R55), so its snapshot is never re-sent and
+// its entry is pruned like any removal.
+func (s *Server) onRemoved(sid [8]byte, v uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.removedLocked(sid, v, s.now())
+}
+
 // onGone sends ROOM_GONE for each removal not older than the last thing sent
 // for its sid; the removal's Version becomes the sid's last (R26).
 func (s *Server) onGone(gs []rooms.Gone) {
@@ -978,16 +1116,10 @@ func (s *Server) onGone(gs []rooms.Gone) {
 	defer s.mu.Unlock()
 	now := s.now()
 	for _, g := range gs {
-		ss := s.sent[g.Sid]
-		if ss != nil && (g.Version < ss.ver || (g.Version == ss.ver && !ss.removed)) {
+		if !s.removedLocked(g.Sid, g.Version, now) {
 			s.log.Count("gone_stale_dropped", 1)
 			continue
 		}
-		if ss == nil {
-			ss = &sidState{}
-			s.sent[g.Sid] = ss
-		}
-		ss.ver, ss.removed, ss.snap, ss.at = g.Version, true, nil, now
 		p := s.players[g.Number]
 		if p == nil || p.cur == nil {
 			continue
@@ -1003,18 +1135,21 @@ func (s *Server) onGone(gs []rooms.Gone) {
 
 // expireTick removes rooms without a heartbeat, sends their ROOM_GONE, forgets
 // removals older than gonePrune, and re-arms.
+// A solo room's expiry returns its host as a Gone, so it is recorded too. A
+// panic in a tick is the guard's: its cleanup arms the next tick instead.
 func (s *Server) expireTick() {
 	s.onGone(s.rooms.Expire())
+	s.prune()
+	s.rearmExpire()
+}
+
+func (s *Server) prune() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
-		return
-	}
 	now := s.now()
 	for sid, ss := range s.sent {
 		if ss.removed && now.Sub(ss.at) >= gonePrune {
 			delete(s.sent, sid)
 		}
 	}
-	s.stopExpire = s.after(s.lim.ExpireEvery, s.expireTick)
 }

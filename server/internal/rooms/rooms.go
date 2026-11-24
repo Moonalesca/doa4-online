@@ -339,27 +339,39 @@ func (t *Table) Leave(number uint32, sid [8]byte) uint8 {
 // Delete: by the host the room is removed and every other member is returned
 // with reason 2 (no Notify: ROOM_GONE is the message); by a joiner it is a
 // leave and the room stays (rule R103). A non-member or an unknown sid: 3.
-func (t *Table) Delete(number uint32, sid [8]byte) (uint8, []Gone) {
+// removed is the removal's Version when the room was removed (also when no
+// other member is returned: a solo room), else 0, so the caller can record
+// the sid's removal even with nobody to tell (ledger R55).
+func (t *Table) Delete(number uint32, sid [8]byte) (status uint8, gone []Gone, removed uint64) {
 	t.mu.Lock()
 	r := t.bySid[sid]
 	if r == nil || !r.has(number) {
 		t.mu.Unlock()
-		return StatusNoRoom, nil
+		return StatusNoRoom, nil, 0
 	}
 	if r.members[0].Number != number {
 		snap := t.removeMember(r, number)
 		t.mu.Unlock()
 		t.notify(snap)
-		return StatusDone, nil
+		return StatusDone, nil, 0
 	}
 	others := r.members[1:]
 	v := t.removeRoom(r)
-	var gone []Gone
 	for _, m := range others {
 		gone = append(gone, Gone{Number: m.Number, Sid: r.sid, Reason: ReasonDeleted, Version: v})
 	}
 	t.mu.Unlock()
-	return StatusDone, gone
+	return StatusDone, gone, v
+}
+
+// RoomOf returns the sid of the live room number is a member of.
+func (t *Table) RoomOf(number uint32) ([8]byte, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if r := t.byPlayer[number]; r != nil {
+		return r.sid, true
+	}
+	return [8]byte{}, false
 }
 
 // Start marks the room's match as started. Statuses: 0 (host), 6 (a joiner), 3.

@@ -238,7 +238,7 @@ func TestDeleteByTheJoinerOnlyTakesTheJoinerOut(t *testing.T) {
 	s := sidOf(1)
 	f.create(mem(1, "b"), s, 1, 1)
 	f.join(mem(2, "b"), s, 0)
-	st, gone := f.tab.Delete(2, s)
+	st, gone, _ := f.tab.Delete(2, s)
 	if st != 0 || len(gone) != 0 {
 		t.Fatalf("Delete by the joiner: status %d gone %+v, want 0 and none", st, gone)
 	}
@@ -262,7 +262,7 @@ func TestDeleteByTheHostRemovesTheRoom(t *testing.T) {
 	f.create(mem(1, "b"), s, 1, 1)
 	f.join(mem(2, "b"), s, 0)
 	before := f.rec.count()
-	st, gone := f.tab.Delete(1, s)
+	st, gone, _ := f.tab.Delete(1, s)
 	if st != 0 {
 		t.Fatalf("Delete by the host: status %d, want 0", st)
 	}
@@ -281,11 +281,45 @@ func TestDeleteByTheHostRemovesTheRoom(t *testing.T) {
 	}
 	f.create(mem(1, "b"), sidOf(2), 1, 1) // both are free again
 	f.create(mem(2, "b"), sidOf(3), 1, 1)
-	if st, _ := f.tab.Delete(1, sidOf(9)); st != 3 {
+	if st, _, _ := f.tab.Delete(1, sidOf(9)); st != 3 {
 		t.Fatalf("Delete of an unknown sid: %d, want 3", st)
 	}
-	if st, _ := f.tab.Delete(4, sidOf(2)); st != 3 {
+	if st, _, _ := f.tab.Delete(4, sidOf(2)); st != 3 {
 		t.Fatalf("Delete by a non-member: %d, want 3", st)
+	}
+}
+
+// Delete's third result (ledger R55): a host's delete of a solo room returns no
+// Gone but the removal's Version, above the room's last snapshot; a joiner's
+// delete (a leave) and a refusal return 0. RoomOf names the live room only.
+func TestDeleteReturnsTheRemovalVersion(t *testing.T) {
+	f := newFixture(t, Config{})
+	s := sidOf(1)
+	f.create(mem(1, "b"), s, 1, 1)
+	if sid, ok := f.tab.RoomOf(1); !ok || sid != s {
+		t.Fatalf("RoomOf(host) = %x %v", sid, ok)
+	}
+	created := f.rec.last(t).Version
+	st, gone, v := f.tab.Delete(1, s)
+	if st != 0 || len(gone) != 0 || v <= created {
+		t.Fatalf("solo delete: status %d gone %+v removed %d, want 0, none, above %d", st, gone, v, created)
+	}
+	if _, ok := f.tab.RoomOf(1); ok {
+		t.Fatalf("RoomOf answers after the room was removed")
+	}
+	f.create(mem(1, "b"), sidOf(2), 1, 1)
+	f.join(mem(2, "b"), sidOf(2), 0)
+	if sid, ok := f.tab.RoomOf(2); !ok || sid != sidOf(2) {
+		t.Fatalf("RoomOf(joiner) = %x %v", sid, ok)
+	}
+	if st, _, v := f.tab.Delete(2, sidOf(2)); st != 0 || v != 0 {
+		t.Fatalf("joiner's delete: status %d removed %d, want 0 and 0", st, v)
+	}
+	if st, _, v := f.tab.Delete(1, sidOf(9)); st != 3 || v != 0 {
+		t.Fatalf("unknown sid: status %d removed %d, want 3 and 0", st, v)
+	}
+	if _, _, v := f.tab.Delete(1, sidOf(2)); v <= created {
+		t.Fatalf("host delete of the second room: removed %d", v)
 	}
 }
 
@@ -414,7 +448,7 @@ func TestLimitPerAddress(t *testing.T) {
 	if _, st := f.tab.Create(mem(3, "b"), "other", sidOf(3), 1, 1, nil, nil, nil); st != 0 {
 		t.Fatalf("Create from another address: status %d, want 0", st)
 	}
-	if st, _ := f.tab.Delete(1, sidOf(1)); st != 0 {
+	if st, _, _ := f.tab.Delete(1, sidOf(1)); st != 0 {
 		t.Fatalf("Delete: %d", st)
 	}
 	if _, st := f.tab.Create(mem(4, "b"), "same", sidOf(4), 1, 1, nil, nil, nil); st != 0 {
@@ -722,7 +756,7 @@ func waitJoin(t *testing.T, res <-chan joinResult) joinResult {
 // Version above that MEMBERS' snapshot, and Join reports the snapshot's Version.
 func TestRemovalByDeleteIsNewerThanAHeldJoin(t *testing.T) {
 	tab, held, release, res := heldJoin(t, newClock())
-	st, gone := tab.Delete(1, sidOf(1))
+	st, gone, _ := tab.Delete(1, sidOf(1))
 	if st != 0 || len(gone) != 1 || gone[0].Number != 2 || gone[0].Reason != 2 {
 		t.Fatalf("Delete during the held join: %d %+v", st, gone)
 	}
@@ -768,7 +802,7 @@ func TestVersionAcrossARecreatedSid(t *testing.T) {
 	f.join(mem(2, "b"), s, 0)
 	f.join(mem(3, "b"), s, 0)
 	old := f.rec.last(t).Version
-	_, gone := f.tab.Delete(1, s)
+	_, gone, _ := f.tab.Delete(1, s)
 	if len(gone) != 2 || gone[0].Version != gone[1].Version || gone[0].Version <= old {
 		t.Fatalf("gone %+v: want two entries sharing one version above %d", gone, old)
 	}
