@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"d4ro/internal/app"
+	"d4ro/internal/wire"
 )
 
 func startServer(t *testing.T, build, refuseText string) (host, port, pubHex string) {
@@ -100,6 +101,49 @@ func TestProbeFailures(t *testing.T) {
 	}
 	if dotted.MatchString(out) {
 		t.Errorf("a reason names an address: %q", out)
+	}
+}
+
+// F4: a REFUSE carries the zero mac, so any peer can forge one; its text is
+// shown sanitised. A one-shot listener answers HELLO with a REFUSE whose text
+// holds 0x07, 0x1B, 0x7F and 0x80 (bytes the real server's Marshal refuses).
+func TestProbeRefuseTextSanitised(t *testing.T) {
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	text := []byte{'a', 0x07, 'b', 0x1B, 'c', 0x7F, 0x80, ' ', '~'}
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		if _, err := wire.ReadFrame(c, nil, wire.DirClient, 1); err != nil {
+			return
+		}
+		body := append([]byte{2, byte(len(text))}, text...) // u8 code, str120 text, built by hand
+		wire.WriteFrame(c, nil, wire.DirServer, wire.Frame{Type: wire.TypeRefuse, Seq: 1, Body: body})
+	}()
+	host, port, _ := net.SplitHostPort(l.Addr().String())
+	out, code := probe("-host", host, "-port", port, "-key", strings.Repeat("ab", 32))
+	if code != 1 || out != "probe failed: refused code 2: a?b?c?? ~\n" {
+		t.Fatalf("got %q exit %d", out, code)
+	}
+}
+
+func TestSanitise(t *testing.T) {
+	edges := string([]byte{0x1F, 0x20, 0x7E, 0x7F, 0xFF})
+	if got := sanitise(edges); got != "? ~??" {
+		t.Errorf("edges: got %q", got)
+	}
+	long := strings.Repeat("x", 119) + "YZ"
+	if got := sanitise(long); len(got) != 120 || got[119] != 'Y' {
+		t.Errorf("121 bytes: got %d bytes ending %q", len(got), got[len(got)-1:])
+	}
+	if got := sanitise(""); got != "" {
+		t.Errorf("empty: got %q", got)
 	}
 }
 

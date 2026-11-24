@@ -16,12 +16,22 @@
 // - A re-sign-in whose WELCOME carries another number than the first sign-in's is refused: the connection is
 //   closed, link() stays kDown, the number is not adopted, counters().errors rises and is logged, and the thread
 //   stops retrying.
-// - A REFUSE or bad CHALLENGE on a RE-sign-in is a failed attempt: the schedule goes on.
+// - A REFUSE on a RE-sign-in with a permanent code (1 build not served, 2 name refused, 4 bad proof, 5 proto) stops
+//   the retrying (ruling R71): link() stays kDown, last_refuse() holds the code and the sanitised text,
+//   counters().errors rises and is logged with the code. REFUSE 3 (server full) and a bad CHALLENGE on a re-sign-in
+//   are failed attempts: the schedule goes on.
+// - No frame from the server for recv_idle_ms (60 s, WIRE.md W4's idle limit; a live server PINGs after 20 s of
+//   silence) is a loss: tickets fail and the reconnect schedule starts.
 // - Tickets: Submit returns a ticket (0 when 64 tickets are held and not yet taken). A ticket fails (Take gives
 //   kFailed) after request_limit_ms from its Submit, at a lost connection (queued or sent), when it was submitted
 //   while the link was not up, when its body is refused before sending (an empty body for a type whose WIRE.md body
 //   is not empty, a body the codec does not decode, a type that is not a request with a reply: counted in
 //   encode_failures), and for an unknown or already taken ticket. A reply after the ticket failed is dropped.
+//   A reply's type is the one WIRE.md's reply column names, or ACK for ANY request: the server answers a request
+//   over its rate with ACK status 7 (reqside/serve.go dispatch).
+// - A ticket replied or failed and not taken within 2 x request_limit_ms after it became so is dropped (ruling R70,
+//   counters().tickets_expired; Take then gives kFailed), so a consumer that drops tickets cannot hold the 64 slots
+//   for good. Expired tickets are dropped at the next Submit or Post.
 // - Post sends a request without a ticket; its reply (if any) is dropped on arrival, a non-zero ACK status counted.
 // - PING and PONG never reach the game.
 // - REFUSE text: cut to 120 bytes, every byte outside 0x20-0x7E replaced by '?' (SanitiseRefuseText).
@@ -67,6 +77,12 @@ struct ClientConfig {
   // Timing seams (ruling PR-G5); the defaults are the plan's values.
   uint32_t keepalive_ms = 20000;                                // WIRE.md W4: PING after this long with no frame sent
   std::array<uint32_t, 4> reconnect_ms = {1000, 2000, 4000, 8000};  // the last one repeats
+  uint32_t recv_idle_ms = 60000;  // WIRE.md W4: no frame from the server this long = a loss
+};
+
+struct Refusal {  // the latest REFUSE (code 0 = none)
+  uint8_t code = 0;
+  std::string text;  // sanitised
 };
 
 struct SignIn {
@@ -92,6 +108,8 @@ struct ClientCounters {
   uint32_t late_replies = 0;     // replies whose ticket had failed or is unknown (dropped)
   uint32_t push_drops = 0;       // pushes dropped because 16 were unread
   uint32_t signin_attempts = 0;  // re-sign-in attempts after a loss
+  uint32_t tickets_expired = 0;  // tickets replied or failed and not taken in time (R70)
+  uint32_t idle_losses = 0;      // of the losses, those from recv_idle_ms with no frame
 };
 
 // WIRE.md W1 REFUSE text as shown: at most 120 bytes, bytes outside 0x20-0x7E become '?'.
@@ -124,6 +142,7 @@ class Client {
   uint32_t signins() const;
   std::array<uint8_t, 16> udp_ticket() const;
   ClientCounters counters() const;
+  Refusal last_refuse() const;  // the latest REFUSE, first sign-in or re-sign-in (code 0 = none)
   bool ThreadRunning() const;  // for tests: the client thread has started and not yet ended
 
  private:
@@ -134,6 +153,7 @@ class Client {
   struct Ticket {
     TState state = TState::kQueued;
     Clock::time_point deadline{};
+    Clock::time_point ready_at{};  // when it became kReply or kFailed (R70 expiry)
     uint32_t seq = 0;  // the request frame's seq once sent
     uint8_t type = 0;  // request type, then reply type
     std::vector<uint8_t> body;
@@ -150,6 +170,7 @@ class Client {
   bool HandleFrame(Conn* c, std::span<const uint8_t> frame, End* end);
   bool QueueFrame(Conn* c, uint8_t type, std::span<const uint8_t> body);
   void FailWaitingLocked();
+  void ExpireLocked(Clock::time_point now);
   void Say(const std::string& line) const;
   uint32_t Enqueue(uint8_t type, std::vector<uint8_t> body, bool post);
 
@@ -171,6 +192,7 @@ class Client {
   uint32_t signins_ = 0;
   uint32_t first_number_ = 0;
   std::array<uint8_t, 16> udp_ticket_{};
+  Refusal last_refuse_;
   ClientCounters counters_;
   uint32_t next_ticket_ = 1;
   std::map<uint32_t, Ticket> tickets_;

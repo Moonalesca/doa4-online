@@ -300,6 +300,7 @@ struct Client::Conn {
   std::vector<uint8_t> out;  // framed, not yet sent
   Clock::time_point last_queued{};
   uint32_t ping_seq = 0;  // seq of our latest keep-alive PING
+  Clock::time_point last_recv{};  // the last whole frame from the server (recv_idle_ms)
   void Close() {
     CloseSock(sock);
     sock = kBad;
@@ -429,7 +430,9 @@ void Client::Stop() {
 
 uint32_t Client::Enqueue(uint8_t type, std::vector<uint8_t> body, bool post) {
   bool valid = RequestDecodes(type, body, post);
+  auto now = Clock::now();
   std::lock_guard<std::mutex> l(mu_);
+  ExpireLocked(now);
   if (!valid) ++counters_.encode_failures;
   if (post) {
     if (valid && link_ == Link::kUp && !stop_) out_.push_back({0, type, std::move(body)});
@@ -439,10 +442,11 @@ uint32_t Client::Enqueue(uint8_t type, std::vector<uint8_t> body, bool post) {
   uint32_t t = next_ticket_++;
   if (next_ticket_ == 0) next_ticket_ = 1;
   Ticket& k = tickets_[t];
-  k.deadline = Clock::now() + std::chrono::milliseconds(cfg_.request_limit_ms);
+  k.deadline = now + std::chrono::milliseconds(cfg_.request_limit_ms);
   k.type = type;
   if (!valid || link_ != Link::kUp || stop_) {
     k.state = TState::kFailed;
+    k.ready_at = now;
     return t;
   }
   out_.push_back({t, type, std::move(body)});
@@ -452,12 +456,17 @@ uint32_t Client::Enqueue(uint8_t type, std::vector<uint8_t> body, bool post) {
 uint32_t Client::Submit(uint8_t type, std::vector<uint8_t> body) {
   // A request with a reply: RTT_REPORT has none, so it is a Post only.
   if (type == wire::kTypeRttReport) {
+    auto now = Clock::now();
     std::lock_guard<std::mutex> l(mu_);
+    ExpireLocked(now);
     ++counters_.encode_failures;
     if (tickets_.size() >= kMaxTickets) return 0;
     uint32_t t = next_ticket_++;
     if (next_ticket_ == 0) next_ticket_ = 1;
-    tickets_[t].state = TState::kFailed;
+    Ticket& k = tickets_[t];
+    k.state = TState::kFailed;
+    k.deadline = now + std::chrono::milliseconds(cfg_.request_limit_ms);
+    k.ready_at = now;
     return t;
   }
   return Enqueue(type, std::move(body), false);
@@ -526,6 +535,29 @@ ClientCounters Client::counters() const {
   return counters_;
 }
 
+Refusal Client::last_refuse() const {
+  std::lock_guard<std::mutex> l(mu_);
+  return last_refuse_;
+}
+
+// R70: a ticket replied or failed (or past its limit, which is when it failed) and not taken within
+// 2 x request_limit_ms after that is dropped and counted, so its slot frees. Under mu_.
+void Client::ExpireLocked(Clock::time_point now) {
+  const auto keep = 2 * std::chrono::milliseconds(cfg_.request_limit_ms);
+  for (auto it = tickets_.begin(); it != tickets_.end();) {
+    const Ticket& k = it->second;
+    bool ready = k.state == TState::kReply || k.state == TState::kFailed;
+    Clock::time_point since = ready ? k.ready_at : k.deadline;
+    if ((ready || now >= k.deadline) && now - since >= keep) {
+      if (k.seq != 0) seq_to_ticket_.erase(k.seq);
+      ++counters_.tickets_expired;
+      it = tickets_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
 bool Client::ThreadRunning() const {
   std::lock_guard<std::mutex> l(mu_);
   return thread_running_;
@@ -533,8 +565,13 @@ bool Client::ThreadRunning() const {
 
 // Every ticket not yet answered fails (a loss, Stop); queued requests are dropped with them. Under mu_.
 void Client::FailWaitingLocked() {
+  auto now = Clock::now();
   for (auto& [t, k] : tickets_) {
-    if (k.state == TState::kQueued || k.state == TState::kSent) k.state = TState::kFailed;
+    if (k.state == TState::kQueued || k.state == TState::kSent) {
+      // a ticket already past its limit failed then, not now (R70 expiry counts from then)
+      k.ready_at = now < k.deadline ? now : k.deadline;
+      k.state = TState::kFailed;
+    }
   }
   seq_to_ticket_.clear();
   post_seqs_.clear();
@@ -649,6 +686,7 @@ SignIn Client::Handshake(Conn* c, Clock::time_point deadline) {
   if (!w) return SignIn{SignIn::Result::kBadServer};
   c->recv_seq = 2;
   c->last_queued = Clock::now();
+  c->last_recv = c->last_queued;
   SignIn ok{SignIn::Result::kOk};
   ok.number = w->number;
   ok.xuid = w->xuid;
@@ -694,6 +732,7 @@ bool Client::HandleFrame(Conn* c, std::span<const uint8_t> bytes, End* end) {
       seq_to_ticket_.erase(st);
       if (it != tickets_.end() && it->second.state == TState::kSent && Clock::now() < it->second.deadline) {
         it->second.state = TState::kReply;
+        it->second.ready_at = Clock::now();
         it->second.type = type;
         it->second.body.assign(body.begin(), body.end());
         return true;
@@ -777,7 +816,7 @@ Client::End Client::Serve(Conn* c) {
       auto it = o.ticket != 0 ? tickets_.find(o.ticket) : tickets_.end();  // never recreated if taken meanwhile
       if (!framed) {
         ++counters_.encode_failures;
-        if (it != tickets_.end()) it->second.state = TState::kFailed;
+        if (it != tickets_.end()) it->second.state = TState::kFailed, it->second.ready_at = Clock::now();
         continue;
       }
       if (o.ticket != 0) {
@@ -797,6 +836,13 @@ Client::End Client::Serve(Conn* c) {
       c->ping_seq = c->send_seq;
       std::lock_guard<std::mutex> l(mu_);
       ++counters_.pings_sent;
+    }
+    // receive-idle bound (WIRE.md W4): a live server sends something (at least its PING or our PONG) well inside it
+    if (now - c->last_recv >= std::chrono::milliseconds(cfg_.recv_idle_ms)) {
+      Say("no frame from the server within the idle limit: connection closed");
+      std::lock_guard<std::mutex> l(mu_);
+      ++counters_.idle_losses;
+      return End::kLost;
     }
     // one slice: read whatever came, send what can go (reading never waits on a send: ruling R16)
     int ev = WaitIo(c->sock, !c->out.empty(), kSliceMs);
@@ -827,6 +873,7 @@ Client::End Client::Serve(Conn* c) {
       frame.assign(c->in.begin(), c->in.begin() + need);
       Consume(c, need);
       End end = End::kLost;
+      c->last_recv = Clock::now();
       if (!HandleFrame(c, frame, &end)) return end;
     }
   }
@@ -840,6 +887,7 @@ void Client::Run() {
     std::lock_guard<std::mutex> l(mu_);
     if (!gave_up_ && !stop_) {
       first_ = r;
+      if (r.result == SignIn::Result::kRefused) last_refuse_ = {r.refuse_code, r.refuse_text};
       if (r.result == SignIn::Result::kOk) {
         keep = true;
         link_ = Link::kUp;
@@ -875,7 +923,7 @@ void Client::Run() {
     if (end != End::kLost) break;
     // reconnect: 1 s, 2 s, 4 s, then every 8 s (the seams' values), signing in again with the same identity
     bool back = false;
-    bool refused_number = false;
+    bool give_up = false;
     for (size_t attempt = 0; !stop_.load(); ++attempt) {
       uint32_t wait_ms = cfg_.reconnect_ms[std::min(attempt, cfg_.reconnect_ms.size() - 1)];
       {
@@ -888,6 +936,18 @@ void Client::Run() {
       SignIn s = Handshake(&n, Clock::now() + std::chrono::milliseconds(cfg_.signin_wait_ms));
       if (s.result != SignIn::Result::kOk) {
         n.Close();
+        // R71: a permanent REFUSE (1 build, 2 name, 4 proof, 5 proto) stops the retrying; 3 (full) is retried
+        bool permanent = s.result == SignIn::Result::kRefused && s.refuse_code != 3;
+        if (s.result == SignIn::Result::kRefused) {
+          std::lock_guard<std::mutex> l(mu_);
+          last_refuse_ = {s.refuse_code, s.refuse_text};
+          if (permanent) ++counters_.errors;
+        }
+        if (permanent) {
+          Say("error: re-sign-in refused with code " + std::to_string(s.refuse_code) + ": the client stops");
+          give_up = true;  // stop retrying; link stays kDown
+          break;
+        }
         Say(std::string("re-sign-in: ") + ResultName(s.result));
         continue;
       }
@@ -906,7 +966,7 @@ void Client::Run() {
       if (!same) {
         n.Close();
         Say("error: the server gave another player number on a re-sign-in; refused, the client stops");
-        refused_number = true;
+        give_up = true;
         break;
       }
       Say("signed in again");
@@ -914,7 +974,7 @@ void Client::Run() {
       back = true;
       break;
     }
-    if (!back || refused_number) break;
+    if (!back || give_up) break;
   }
   c.Close();
   std::lock_guard<std::mutex> l(mu_);

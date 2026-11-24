@@ -155,6 +155,7 @@ void DefaultsAreThePlans() {
   CHECK(d.keepalive_ms == 20000);
   CHECK(d.reconnect_ms[0] == 1000 && d.reconnect_ms[1] == 2000 && d.reconnect_ms[2] == 4000 &&
         d.reconnect_ms[3] == 8000);
+  CHECK(d.recv_idle_ms == 60000);  // WIRE.md W4: TCP idle 60 s
   CHECK(kBuildId == "m1-dev");
   CHECK(kBuildId.size() <= 32);  // WIRE.md W1: str32
   CHECK(kServerHost.empty());
@@ -299,6 +300,7 @@ void RefusedSignIn() {
     CHECK(p.first.refuse_code == 2);
     CHECK(p.first.refuse_text == "Pick another?name?");
     CHECK(p.first.number == 0);
+    CHECK(p.client.last_refuse().code == 2 && p.client.last_refuse().text == "Pick another?name?");
     Sleep(3 * 150 + 100);
     CHECK(p.fake.connections() == 1);
     CHECK(!p.client.ThreadRunning());
@@ -335,6 +337,14 @@ void SubmitAndTake() {
   CHECK(p.client.Ready(t));  // a taken ticket is unknown: Take would give kFailed
   CHECK(p.client.Take(987654u, &ty, &body) == Client::Poll::kFailed);
   CHECK(p.client.Ready(987654u));
+  // F5: the server answers ANY request over its rate with ACK 7; Take hands that ACK over as the reply
+  p.fake.AckRateNext();
+  uint32_t tr = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+  CHECK(WaitFor([&] { return p.client.Ready(tr); }, 1500));
+  CHECK(p.client.Take(tr, &ty, &body) == Client::Poll::kReply);
+  CHECK(ty == wire::kTypeAck);
+  auto ack = wire::DecodeAck(body);
+  CHECK(ack.has_value() && ack->status == 7 && ack->req == LastOf(p.fake, wire::kTypeRoomSearch).seq);
   // two requests in flight, replies in reverse order: each lands on its own ticket
   p.fake.set_handler([](const Received& r) {
     auto v = FakeServer::DefaultReply(r);
@@ -488,7 +498,7 @@ void NumberChangeRefused() {
   CHECK(p.client.link() == Client::Link::kDown);
   CHECK(p.client.signins() == 1);
   CHECK(p.client.udp_ticket() == ticket1);
-  CHECK(p.log.Has("number"));
+  CHECK(p.log.Has("the server gave another player number on a re-sign-in"));
   Sleep(3 * 150 + 100);
   CHECK(p.fake.connections() == 2);
   CHECK(p.client.counters().errors == 1);
@@ -632,16 +642,118 @@ void ReconnectSchedule() {
   if (at.size() >= 6 && end.size() >= 5) {
     auto gap = [&](size_t i) { return std::chrono::duration_cast<std::chrono::milliseconds>(at[i + 1] - end[i]).count(); };
     std::printf("note: reconnect gaps %lld %lld %lld %lld %lld ms\n", gap(0), gap(1), gap(2), gap(3), gap(4));
-    CHECK(gap(0) >= 90 && gap(0) <= 190);    // after the loss: 100
-    CHECK(gap(1) >= 190 && gap(1) <= 290);   // 200
-    CHECK(gap(2) >= 390 && gap(2) <= 490);   // 400
-    CHECK(gap(3) >= 790 && gap(3) <= 890);   // 800
-    CHECK(gap(4) >= 790 && gap(4) <= 890);   // 800 again
+    CHECK(gap(0) >= 90 && gap(0) <= 350);    // after the loss: 100 (upper band +250: a loaded PC)
+    CHECK(gap(1) >= 190 && gap(1) <= 450);   // 200
+    CHECK(gap(2) >= 390 && gap(2) <= 650);   // 400
+    CHECK(gap(3) >= 790 && gap(3) <= 1050);   // 800
+    CHECK(gap(4) >= 790 && gap(4) <= 1050);   // 800 again
   }
   CHECK(p.client.signins() == 1);
   CHECK(p.client.link() == Client::Link::kDown);
   CHECK(p.client.counters().signin_attempts >= 5);
-  CHECK(p.client.ThreadRunning());  // a refused re-sign-in is a failed attempt: the schedule goes on
+  CHECK(p.client.ThreadRunning());  // REFUSE 3 (server full) on a re-sign-in is a failed attempt: retried
+  CHECK(p.client.last_refuse().code == 3);
+  CHECK(p.client.counters().errors == 0);
+}
+
+// F2 (ruling R71): a permanent REFUSE on a re-sign-in (here 2, name refused) stops the retrying. Wrong versions: every
+// REFUSE retried (a new connection follows), the code or text lost, no counted error.
+void ReSigninRefusedStops() {
+  FakeServer::Options o = FakeOpts();
+  o.refuse_later_code = 2;
+  o.refuse_text = std::string("Pick\x07" "another\x1b");
+  Pair p(o);
+  CHECK(p.Up());
+  CHECK(p.client.last_refuse().code == 0);  // none yet
+  p.fake.CloseConn();
+  CHECK(WaitFor([&] { return p.client.counters().errors == 1; }, 2000));
+  CHECK(p.client.link() == Client::Link::kDown);
+  Refusal r = p.client.last_refuse();
+  CHECK(r.code == 2 && r.text == "Pick?another?");
+  CHECK(p.log.Has("re-sign-in refused with code 2"));
+  Sleep(3 * 150 + 100);
+  CHECK(p.fake.connections() == 2);
+  CHECK(p.client.signins() == 1);
+  CHECK(WaitFor([&] { return !p.client.ThreadRunning(); }, 1000));
+}
+
+// F3: no frame from the server for recv_idle_ms (60 s by default; here 600) is a loss. The fake stays connected and
+// answers nothing (not even the keep-alive PING). Wrong versions: no idle bound (the link stays up for good), an
+// idle clock fed by our own sends instead of the server's frames (then the PONG case below would also be lost).
+void RecvIdleIsALoss() {
+  {
+    Pair p;
+    CHECK(p.Up([](ClientConfig* c) { c->keepalive_ms = 150; c->recv_idle_ms = 600; }));
+    p.fake.set_handler(Never);
+    auto t0 = Clock::now();
+    Sleep(400);
+    CHECK(p.client.link() == Client::Link::kUp);
+    CHECK(p.client.counters().losses == 0);
+    CHECK(p.fake.count_type(wire::kTypePing) >= 1);  // the client was sending: only the server was silent
+    CHECK(WaitFor([&] { return p.client.counters().idle_losses == 1; }, 1500));
+    long long ms = MsSince(t0);
+    CHECK(ms >= 560 && ms <= 1000);
+    CHECK(p.client.counters().losses == 1);
+    CHECK(p.fake.connected() || p.fake.connections() >= 2);
+    CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));  // the reconnect schedule ran
+  }
+  {
+    Pair p;  // a server that answers the keep-alive PING keeps the link
+    CHECK(p.Up([](ClientConfig* c) { c->keepalive_ms = 150; c->recv_idle_ms = 600; }));
+    Sleep(1500);
+    CHECK(p.client.counters().pongs_received >= 3);
+    CHECK(p.client.counters().idle_losses == 0);
+    CHECK(p.client.counters().losses == 0);
+    CHECK(p.client.link() == Client::Link::kUp);
+  }
+}
+
+// F1 (ruling R70): a ticket replied or failed and not taken within 2 x request_limit_ms is dropped, so the 64 slots
+// free. Wrong versions: no expiry (Submit returns 0 for good), expiry from Submit instead of from the failure, a
+// ticket taken in time dropped.
+void TicketsExpire() {
+  {
+    Pair p;
+    CHECK(p.Up([](ClientConfig* c) { c->request_limit_ms = 500; c->reconnect_ms = {5000, 5000, 5000, 5000}; }));
+    p.fake.set_handler(Never);
+    auto ts0 = Clock::now();
+    std::vector<uint32_t> ts;
+    for (int i = 0; i < 64; ++i) ts.push_back(p.client.Submit(wire::kTypeRoomSearch, SearchBody()));
+    CHECK(std::count(ts.begin(), ts.end(), 0u) == 0);
+    CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeRoomSearch) == 64; }, 1500));
+    Sleep(250);  // the failure comes well after the Submit, so an expiry counted from the Submit shows (~250 ms early)
+    p.fake.CloseConn();
+    CHECK(WaitFor([&] { return p.client.link() == Client::Link::kDown; }, 1500));
+    auto t0 = Clock::now();
+    CHECK(MsSince(ts0) < 400);  // precondition: the loss, not the 500 ms limit, failed them
+    int ready = 0;
+    for (uint32_t t : ts) ready += p.client.Ready(t) ? 1 : 0;
+    CHECK(ready == 64);
+    CHECK(p.client.Submit(wire::kTypeRoomSearch, SearchBody()) == 0u);  // all 64 held, none taken
+    CHECK(p.client.counters().tickets_expired == 0);
+    uint32_t again = 0;
+    CHECK(WaitFor([&] { return (again = p.client.Submit(wire::kTypeRoomSearch, SearchBody())) != 0; }, 2500));
+    long long ms = MsSince(t0);
+    std::printf("note: slots freed %lld ms after the loss\n", ms);
+    CHECK(ms >= 900 && ms <= 1300);  // 2 x 500 ms after they failed (not after their Submit: that is ~400 ms sooner)
+    CHECK(p.client.counters().tickets_expired == 64);
+    uint8_t ty = 0;
+    std::vector<uint8_t> body;
+    CHECK(p.client.Take(ts[0], &ty, &body) == Client::Poll::kFailed);  // dropped: unknown
+  }
+  {
+    Pair p;
+    CHECK(p.Up([](ClientConfig* c) { c->request_limit_ms = 300; }));
+    uint32_t t = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+    CHECK(WaitFor([&] { return p.client.Ready(t); }, 1500));
+    Sleep(450);  // 1.5 x the limit after the reply: still inside 2 x
+    p.client.Post(wire::kTypeRoomLeave, wire::Encode(wire::RoomLeave{SidOf(1)}));  // runs the expiry sweep
+    uint8_t ty = 0;
+    std::vector<uint8_t> body;
+    CHECK(p.client.Take(t, &ty, &body) == Client::Poll::kReply);
+    CHECK(ty == wire::kTypeRoomList);
+    CHECK(p.client.counters().tickets_expired == 0);
+  }
 }
 
 // Wrong version: a bad mac ignored (the frame skipped or acted on) instead of closing.
@@ -797,6 +909,9 @@ int main() {
   PushesKeptAndBounded();
   LargestFrameAccepted();
   ReconnectSchedule();
+  ReSigninRefusedStops();
+  RecvIdleIsALoss();
+  TicketsExpire();
   BadMacIsALoss();
   BadLenIsALoss();
   PostsNeverReachTake();

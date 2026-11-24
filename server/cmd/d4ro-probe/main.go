@@ -95,13 +95,30 @@ func readFrame(conn net.Conn, key []byte, seq uint32) (wire.Frame, error) {
 	return f, errors.New("the connection failed")
 }
 
-// refused turns a REFUSE frame (zero mac, ledger R11) into its reason.
+// refused turns a REFUSE frame (zero mac, ledger R11) into its reason. The text
+// is shown sanitised: a REFUSE carries no mac, so any peer at the address can
+// forge one (Task 10 fix round, F4).
 func refused(f wire.Frame) error {
 	r, err := wire.UnmarshalRefuse(f.Body)
 	if err != nil {
 		return errBadFrame
 	}
-	return fmt.Errorf("refused code %d: %s", r.Code, r.Text)
+	return fmt.Errorf("refused code %d: %s", r.Code, sanitise(r.Text))
+}
+
+// sanitise is the game client's rule for REFUSE text (rpo::SanitiseRefuseText):
+// at most 120 bytes, every byte outside 0x20-0x7E replaced by '?'.
+func sanitise(s string) string {
+	b := []byte(s)
+	if len(b) > wire.MaxRefuseText {
+		b = b[:wire.MaxRefuseText]
+	}
+	for i, c := range b {
+		if c < 0x20 || c > 0x7E {
+			b[i] = '?'
+		}
+	}
+	return string(b)
 }
 
 // signIn runs HELLO to WELCOME (WIRE.md W1) and returns the WELCOME's number.

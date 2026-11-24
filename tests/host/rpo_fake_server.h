@@ -14,8 +14,10 @@
 // - Requests: by default each request type gets the reply type WIRE.md's table names (ACK status 0 for 16-20 and
 //   30, an empty ROOM_LIST, ROOM_CREATED/ROOM_JOINED status 0 with a fixed token, an empty STATS, a BOARD for the
 //   asked view), PING gets PONG, PONG and RTT_REPORT get nothing (as serve.go's dispatch). A test can replace the
-//   handler. DIFFERENT from Go: no rate limit, no idle close, no server PING of its own unless SendFrame is called,
-//   a request body is not decoded (Go closes the connection on a malformed body).
+//   handler. DIFFERENT from Go: no rate limit (Go answers ANY request over its rate with ACK status 7, whatever the
+//   request's own reply type; AckRateNext() makes the fake answer the next request that way), no idle close, no
+//   server PING of its own unless SendFrame is called, a request body is not decoded (Go closes the connection on a
+//   malformed body).
 // - Fault helpers (any thread): SendFrame (next server seq, key K), SendBadMac, SendRaw, CloseConn (a close without
 //   REPLACED), Replace (REPLACED then close, as Session.Replace).
 // Windows only (Winsock), like every host runner (.bat).
@@ -143,6 +145,8 @@ class FakeServer {
     std::lock_guard<std::mutex> l(mu_);
     handler_ = std::move(h);
   }
+  // The next request (not PING, PONG or RTT_REPORT: Go's dispatch handles those before the rate) gets ACK status 7.
+  void AckRateNext() { ack_rate_next_ = true; }
   void set_number_later(uint32_t n) {
     std::lock_guard<std::mutex> l(mu_);
     o_.number_later = n;
@@ -433,7 +437,13 @@ class FakeServer {
         std::lock_guard<std::mutex> l(mu_);
         h = handler_;
       }
-      std::vector<Reply> replies = h ? h(r) : DefaultReply(r);
+      std::vector<Reply> replies;
+      if (r.type != wire::kTypePing && r.type != wire::kTypePong && r.type != wire::kTypeRttReport &&
+          ack_rate_next_.exchange(false)) {
+        replies = {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 7})}};
+      } else {
+        replies = h ? h(r) : DefaultReply(r);
+      }
       auto now = std::chrono::steady_clock::now();
       for (auto& rep : replies) {
         if (rep.type == 0) return;  // a handler's "close the connection now"
@@ -454,7 +464,7 @@ class FakeServer {
   std::thread thread_;
   std::atomic<bool> stop_{false};
   std::atomic<int> conns_{0}, welcomes_{0}, peer_closes_{0};
-  std::atomic<bool> live_{false}, signed_in_{false};
+  std::atomic<bool> live_{false}, signed_in_{false}, ack_rate_next_{false};
   std::atomic<uint32_t> send_seq_{0};
   crypto::Key32 key_{};  // the fake thread's own
   std::deque<Pending> pending_;  // the fake thread's own
