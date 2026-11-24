@@ -2,6 +2,7 @@
 #include "rpo_identity.h"
 
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <fstream>
 #include <optional>
@@ -21,8 +22,6 @@
 #else
 #include <fcntl.h>
 #include <unistd.h>
-
-#include <cerrno>
 #endif
 
 namespace doa4::rpo {
@@ -96,32 +95,84 @@ bool WriteTemp(const fs::path& tmp, const fs::path& file, const std::string& tex
 
 enum class Commit { kDone, kExists, kFailed };
 
-// Moves `tmp` to `file`. replace: over an existing file. Not replace: only when `file` does not exist (kExists
-// otherwise), so a file another process made after our check is never replaced (F2).
-Commit CommitTemp(const fs::path& tmp, const fs::path& file, bool replace) {
-#ifdef _WIN32
-  const DWORD flags = MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
-  if (MoveFileExW(tmp.c_str(), file.c_str(), flags) != 0) return Commit::kDone;
-  const DWORD e = GetLastError();
-  if (!replace && (e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS)) return Commit::kExists;
-  return Commit::kFailed;
-#else
-  if (replace) {
-    if (std::rename(tmp.c_str(), file.c_str()) != 0) return Commit::kFailed;
-  } else {
-    if (::link(tmp.c_str(), file.c_str()) != 0) return errno == EEXIST ? Commit::kExists : Commit::kFailed;
-    ::unlink(tmp.c_str());
+detail::LinkHook& LinkHookRef() {
+  static detail::LinkHook hook;
+  return hook;
+}
+
+// The no-replace commit's first step: a hard link then unlink of the temp (POSIX), a move without replacing
+// (Windows). 0 when `file` now holds the temp's bytes, else an errno value (EEXIST: `file` exists). The test seam may
+// stand in for it (detail::SetLinkHookForTest).
+int LinkStep(const fs::path& tmp, const fs::path& file) {
+  if (const detail::LinkHook& hook = LinkHookRef(); hook) {
+    if (const std::optional<int> forced = hook(tmp, file)) return *forced;
   }
+#ifdef _WIN32
+  if (MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_WRITE_THROUGH) != 0) return 0;
+  const DWORD e = GetLastError();
+  return (e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS) ? EEXIST : EIO;
+#else
+  if (::link(tmp.c_str(), file.c_str()) != 0) return errno;
+  ::unlink(tmp.c_str());
+  return 0;
+#endif
+}
+
+// link() failed because this folder has no hard links (FAT, exFAT, some FUSE or SMB mounts), not because of the file.
+bool NoHardLinks(int e) { return e == EPERM || e == ENOTSUP || e == EOPNOTSUPP || e == ENOSYS || e == EXDEV; }
+
+// Moves `tmp` to `file` only when `file` does not exist, without a hard link (N1). First renameat2(RENAME_NOREPLACE)
+// where the system has it (atomic); where it is missing or the filesystem refuses it, a rename checked first by
+// symlink_status (lstat). A NARROW WINDOW REMAINS in that last step: a file another process creates between the check
+// and the rename is replaced. It is reached only on a folder with neither hard links nor RENAME_NOREPLACE.
+Commit RenameNoReplace(const fs::path& tmp, const fs::path& file) {
+#if !defined(_WIN32) && defined(RENAME_NOREPLACE)
+  if (::renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, file.c_str(), RENAME_NOREPLACE) == 0) return Commit::kDone;
+  if (errno == EEXIST) return Commit::kExists;
+  if (errno != EINVAL && errno != ENOSYS && errno != ENOTSUP && errno != EOPNOTSUPP) return Commit::kFailed;
+#endif
+  std::error_code ec;
+  const fs::file_status st = fs::symlink_status(file, ec);
+  if (st.type() != fs::file_type::not_found) return fs::exists(st) ? Commit::kExists : Commit::kFailed;
+  fs::rename(tmp, file, ec);
+  return ec ? Commit::kFailed : Commit::kDone;
+}
+
+// Moves `tmp` to `file`. replace: over an existing file. Not replace: only when `file` does not exist (kExists
+// otherwise), so a file another process made after our check is never replaced (F2), with the fallback above where
+// the folder has no hard links (N1).
+Commit CommitTemp(const fs::path& tmp, const fs::path& file, bool replace) {
+  Commit c = Commit::kFailed;
+  if (replace) {
+#ifdef _WIN32
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING;
+    c = MoveFileExW(tmp.c_str(), file.c_str(), flags) != 0 ? Commit::kDone : Commit::kFailed;
+#else
+    c = std::rename(tmp.c_str(), file.c_str()) == 0 ? Commit::kDone : Commit::kFailed;
+#endif
+  } else {
+    const int e = LinkStep(tmp, file);
+    if (e == 0) {
+      c = Commit::kDone;
+    } else if (e == EEXIST) {
+      c = Commit::kExists;
+    } else if (NoHardLinks(e)) {
+      c = RenameNoReplace(tmp, file);
+    }
+  }
+#ifndef _WIN32
   // The rename or link is durable once the folder is flushed. A failure here leaves the new file in place, so the
   // save still counts as done.
-  const fs::path dir = file.parent_path().empty() ? fs::path(".") : file.parent_path();
-  const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (dfd >= 0) {
-    (void)::fsync(dfd);
-    ::close(dfd);
+  if (c == Commit::kDone) {
+    const fs::path dir = file.parent_path().empty() ? fs::path(".") : file.parent_path();
+    const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+      (void)::fsync(dfd);
+      ::close(dfd);
+    }
   }
-  return Commit::kDone;
 #endif
+  return c;
 }
 
 int HexDigit(char c) {
@@ -282,6 +333,7 @@ Identity ReadExisting(const fs::path& file, IdentityError& err) {
 
 namespace detail {
 void SetSaveHookForTest(SaveHook hook) { Hook() = std::move(hook); }
+void SetLinkHookForTest(LinkHook hook) { LinkHookRef() = std::move(hook); }
 }  // namespace detail
 
 bool ValidName(std::string_view name) {

@@ -23,6 +23,7 @@
 
 #include "../../src/retail/rpo_identity.h"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -278,6 +279,99 @@ int main() {
     CHECK(got.seed == SeedA() && got.name == "OTHER" && got.number == 66051u);
     CHECK(Get(file) == std::optional<std::string>(other));
     CHECK(Temps(file).empty());
+  }
+
+  std::printf("group: creation where the folder has no hard links (N1, seam: the link step's errno)\n");
+  {
+    struct LinkScope {
+      explicit LinkScope(detail::LinkHook h) { detail::SetLinkHookForTest(std::move(h)); }
+      ~LinkScope() { detail::SetLinkHookForTest(nullptr); }
+    };
+    const std::string other = std::string("v=1\nseed=") + kSeedAHex + "\nname=OTHER\nnumber=66051\n";
+    // Each "no hard links" errno: the link step does not run, the fallback creates the file; no temp is left.
+    const int no_links[] = {EPERM, ENOTSUP, EOPNOTSUPP, ENOSYS, EXDEV};
+    for (int code : no_links) {
+      const fs::path file = fresh();
+      int calls = 0;
+      IdentityError e = IdentityError::kMalformed;
+      Identity made;
+      {
+        LinkScope scope([&](const fs::path&, const fs::path&) -> std::optional<int> {
+          ++calls;
+          return code;
+        });
+        made = LoadOrCreateIdentity(file, &e);
+      }
+      const bool created = calls == 1 && e == IdentityError::kNone && fs::is_regular_file(file) &&
+                           IsPlayerDigits(made.name) && !AllZero(made.seed);
+      IdentityError e2 = IdentityError::kMalformed;
+      const bool same = LoadOrCreateIdentity(file, &e2) == made && e2 == IdentityError::kNone;
+      const bool no_tmp = Temps(file).empty();
+      CHECK(created);
+      CHECK(same);
+      CHECK(no_tmp);
+      if (!created || !same || !no_tmp) std::printf("  errno: %d\n", code);
+    }
+    {  // at the seam point another process has made the file, and links are not supported: never replaced
+      const fs::path file = fresh();
+      IdentityError e = IdentityError::kMalformed;
+      Identity got;
+      {
+        LinkScope scope([&](const fs::path&, const fs::path& f) -> std::optional<int> {
+          Put(f, other);
+          return ENOTSUP;
+        });
+        got = LoadOrCreateIdentity(file, &e);
+      }
+      CHECK(e == IdentityError::kNone);
+      CHECK(got.name == "OTHER" && got.seed == SeedA() && got.number == 66051u);
+      CHECK(Get(file) == std::optional<std::string>(other));
+      CHECK(Temps(file).empty());
+    }
+    {  // the link step reports EEXIST (another process won): that file is loaded, ours dropped
+      const fs::path file = fresh();
+      IdentityError e = IdentityError::kMalformed;
+      Identity got;
+      {
+        LinkScope scope([&](const fs::path&, const fs::path& f) -> std::optional<int> {
+          Put(f, other);
+          return EEXIST;
+        });
+        got = LoadOrCreateIdentity(file, &e);
+      }
+      CHECK(e == IdentityError::kNone);
+      CHECK(got.name == "OTHER");
+      CHECK(Get(file) == std::optional<std::string>(other));
+      CHECK(Temps(file).empty());
+    }
+    {  // any other error (EIO) is a failure: no fallback, no file, no temp
+      const fs::path file = fresh();
+      IdentityError e = IdentityError::kNone;
+      Identity got;
+      {
+        LinkScope scope([](const fs::path&, const fs::path&) -> std::optional<int> { return EIO; });
+        got = LoadOrCreateIdentity(file, &e);
+      }
+      CHECK(e == IdentityError::kCannotCreate);
+      CHECK(got == Identity{});
+      CHECK(!fs::exists(file));
+      CHECK(Temps(file).empty());
+    }
+    {  // nullopt runs the real step (the control: the seam itself changes nothing)
+      const fs::path file = fresh();
+      int calls = 0;
+      IdentityError e = IdentityError::kMalformed;
+      {
+        LinkScope scope([&](const fs::path&, const fs::path&) -> std::optional<int> {
+          ++calls;
+          return std::nullopt;
+        });
+        (void)LoadOrCreateIdentity(file, &e);
+      }
+      CHECK(calls == 1);
+      CHECK(e == IdentityError::kNone && fs::is_regular_file(file));
+      CHECK(Temps(file).empty());
+    }
   }
 
   std::printf("group: every save flushes to the disk before it commits, through a temp of its own (F2, F3)\n");

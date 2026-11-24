@@ -11,7 +11,11 @@
 // - a missing file (fs::symlink_status not_found: a link, even a dangling one, counts as existing) is created (its
 //   folder too): seed from crypto::OsRandom, name "PLAYER" plus 4 digits from OsRandom, number 0; *error = kNone. If
 //   the folder, the randomness or the write fails: kCannotCreate. The new file is committed WITHOUT replacing: if
-//   another process created the file after the check, ours is dropped and the file that now exists is loaded.
+//   another process created the file after the check, ours is dropped and the file that now exists is loaded. The
+//   commit is a hard link on POSIX (a no-replace move on Windows). Where the folder has no hard links (link() fails
+//   with EPERM, ENOTSUP, EOPNOTSUPP, ENOSYS or EXDEV: FAT, exFAT, some FUSE or SMB mounts) it falls back to
+//   renameat2(RENAME_NOREPLACE) where the system has it, else to a rename checked by symlink_status first (a narrow
+//   window remains there: a file created between the check and the rename is replaced).
 // - a file that exists but cannot be read (a link whose target is missing or not a regular file, not a regular file,
 //   cannot be opened or read): kUnreadable. The file is read and closed before it is parsed.
 // - a file that does not parse: kMalformed. The reader accepts LF and CR LF line ends and skips empty lines. Malformed:
@@ -42,6 +46,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -74,6 +79,12 @@ namespace detail {
 enum class SaveStage { kSynced, kBeforeCommit };
 using SaveHook = std::function<bool(SaveStage stage, const std::filesystem::path& tmp, const std::filesystem::path& file)>;
 void SetSaveHookForTest(SaveHook hook);
+// The creation's no-replace commit (see LoadOrCreateIdentity): the hook runs in place of its first step (POSIX: link();
+// Windows: the no-replace move). nullopt: the real step runs. A value: the step does NOT run and reports that errno
+// value: EEXIST = the file exists; EPERM, ENOTSUP, EOPNOTSUPP, ENOSYS, EXDEV = no hard links here, so the fallback
+// runs; any other = failure. Set it only while no save runs.
+using LinkHook = std::function<std::optional<int>(const std::filesystem::path& tmp, const std::filesystem::path& file)>;
+void SetLinkHookForTest(LinkHook hook);
 }  // namespace detail
 
 }  // namespace doa4::rpo
