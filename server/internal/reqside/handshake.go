@@ -67,12 +67,18 @@ type Config struct {
 	Sessions         *Sessions
 
 	// Now is the clock. AfterFunc runs f once d has passed on the same clock
-	// and returns a stop function; nil means time.AfterFunc. The handshake's
-	// 5 s limit is an AfterFunc timer that closes the connection.
+	// and returns a stop function (false: f already started, or stopped
+	// before). The two are set together or both left nil; nil means the
+	// real clock (time.Now and time.AfterFunc). The handshake's limit is an
+	// AfterFunc timer that closes the connection.
 	Now       func() time.Time
 	AfterFunc func(d time.Duration, f func()) (stop func() bool)
-	Rand      io.Reader // nil = crypto/rand
+	Limit     time.Duration // the handshake's limit; 0 = HandshakeLimit (WIRE.md W4)
+	Rand      io.Reader     // nil = crypto/rand
 }
+
+// realAfterFunc is the AfterFunc of the real clock.
+func realAfterFunc(d time.Duration, f func()) func() bool { return time.AfterFunc(d, f).Stop }
 
 func checkText(s string) error {
 	if len(s) > wire.MaxRefuseText {
@@ -94,8 +100,11 @@ func (c Config) Check() error {
 	if c.Sessions == nil {
 		return fmt.Errorf("%w: no session registry", ErrConfig)
 	}
-	if c.Now == nil {
-		return fmt.Errorf("%w: no clock", ErrConfig)
+	if (c.Now == nil) != (c.AfterFunc == nil) {
+		return fmt.Errorf("%w: Now and AfterFunc must be set together (one clock) or both left nil", ErrConfig)
+	}
+	if c.Limit < 0 {
+		return fmt.Errorf("%w: negative handshake limit", ErrConfig)
 	}
 	for _, b := range c.Builds {
 		if len(b.Id) > wire.MaxBuildId {
@@ -218,29 +227,37 @@ func (r *Sessions) Drop(s *Session) {
 // finish within HandshakeLimit of its start on cfg's clock; past that the
 // connection is closed. On success the session is registered in cfg.Sessions
 // and an older session of the same key is sent REPLACED and closed. On any
-// failure the connection is closed (after a REFUSE where WIRE.md gives one)
-// and nothing is stored.
+// failure the connection is closed (after a REFUSE where WIRE.md gives one),
+// no session is registered and no older session is touched. A refused or
+// malformed sign-in stores nothing; a failure after the store accepted the
+// sign-in (the WELCOME write, or the limit passing after it) leaves the
+// player's record saved, which is the record the key's next sign-in returns.
 func Handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 	if err := cfg.Check(); err != nil {
 		conn.Close()
 		return nil, err
 	}
-	afterFunc := cfg.AfterFunc
-	if afterFunc == nil {
-		afterFunc = func(d time.Duration, f func()) func() bool { return time.AfterFunc(d, f).Stop }
+	if cfg.Now == nil { // Check holds Now and AfterFunc together
+		cfg.Now, cfg.AfterFunc = time.Now, realAfterFunc
+	}
+	limit := cfg.Limit
+	if limit == 0 {
+		limit = HandshakeLimit
 	}
 	var timedOut atomic.Bool
-	stop := afterFunc(HandshakeLimit, func() {
+	stop := cfg.AfterFunc(limit, func() {
 		timedOut.Store(true)
 		conn.Close()
 	})
 	s, err := handshake(conn, cfg, st)
-	stop()
-	if err == nil && timedOut.Load() {
+	// stop false: the timer has fired, though its f may not have run yet;
+	// the connection is about to be closed, so this is a timeout.
+	fired := !stop()
+	if err == nil && (fired || timedOut.Load()) {
 		err = ErrTimeout
 	}
 	if err != nil {
-		if timedOut.Load() && !errors.Is(err, ErrTimeout) {
+		if (fired || timedOut.Load()) && !errors.Is(err, ErrTimeout) {
 			err = fmt.Errorf("%w: %v", ErrTimeout, err)
 		}
 		conn.Close()
@@ -349,6 +366,12 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 	if err := names.Check(si.Name); err != nil {
 		return nil, refuse(conn, 2, RefuseName, textName)
 	}
+	// The ticket is drawn before the store is written, so the WELCOME write
+	// is the only step after SignIn that can fail.
+	var ticket [16]byte
+	if _, err := io.ReadFull(rnd, ticket[:]); err != nil {
+		return nil, err
+	}
 	p, err := st.SignIn(si.Pubkey, si.Name)
 	if errors.Is(err, store.ErrFull) {
 		return nil, refuse(conn, 2, RefuseFull, textFull)
@@ -365,14 +388,12 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 		BuildId:    hello.BuildId,
 		HasFp:      si.HasFp == 1,
 		Fp:         si.Fp,
+		UdpTicket:  ticket,
 		SignedInAt: cfg.Now(),
 		conn:       conn,
 		key:        key,
 		recvSeq:    2,
 		sendSeq:    2,
-	}
-	if _, err := io.ReadFull(rnd, s.UdpTicket[:]); err != nil {
-		return nil, err
 	}
 	w := wire.Welcome{Number: p.Number, Xuid: p.Xuid, UdpTicket: s.UdpTicket, UdpPort: cfg.UdpPort, HeartbeatS: cfg.HeartbeatS}
 	if err := wire.WriteFrame(conn, key[:], wire.DirServer, wire.Frame{Type: wire.TypeWelcome, Seq: 2, Body: w.Marshal()}); err != nil {

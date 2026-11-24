@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -340,6 +341,93 @@ func TestFailedSaveRollsBack(t *testing.T) {
 	m := readFile(t, dir)
 	if got := m["players"].(map[string]any)["1"].(map[string]any)["name"]; got != "KASUMI" {
 		t.Errorf("record 1 name = %v, want KASUMI (the failed rename rolled back)", got)
+	}
+}
+
+// A failure after the rename (the directory sync) is committed: memory keeps
+// the change the file already holds, the call succeeds, the error is counted.
+func TestSyncFailureAfterRenameIsCommitted(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	signIn(t, s, kA, "KASUMI")
+	calls := 0
+	s.syncDir = func(string) error { calls++; return errors.New("injected sync failure") }
+
+	wantPlayer(t, signIn(t, s, kB, "HAYATE"), 2, "HAYATE") // new key
+	wantPlayer(t, signIn(t, s, kA, "AYANE"), 1, "AYANE")   // name change
+	if n, err := s.SyncErrors(); n != 2 || calls != 2 || err == nil || !strings.Contains(err.Error(), "injected") {
+		t.Errorf("SyncErrors = (%d, %v) after %d calls, want 2 and the injected error", n, err, calls)
+	}
+	// Memory agrees with the file: B is known (2, not a new 3), C gets 3.
+	s.syncDir = func(string) error { return nil }
+	wantPlayer(t, signIn(t, s, kB, "HAYATE"), 2, "HAYATE")
+	wantPlayer(t, signIn(t, s, kC, "HITOMI"), 3, "HITOMI")
+	s.Close()
+	s = mustOpen(t, dir)
+	defer s.Close()
+	wantPlayer(t, signIn(t, s, kA, "AYANE"), 1, "AYANE")
+	wantPlayer(t, signIn(t, s, kB, "HAYATE"), 2, "HAYATE")
+	wantPlayer(t, signIn(t, s, kD, "LEI"), 4, "LEI")
+	if rec := readFile(t, dir)["players"].(map[string]any)["1"].(map[string]any); rec["name"] != "AYANE" {
+		t.Errorf("record 1 name = %v, want AYANE", rec["name"])
+	}
+}
+
+// Several goroutines signing in distinct keys get distinct numbers 1..N, and
+// the file holds all of them.
+func TestConcurrentSignIn(t *testing.T) {
+	const workers, each = 8, 12
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	type got struct {
+		k   [32]byte
+		p   Player
+		err error
+	}
+	out := make(chan got, workers*each)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < each; i++ {
+				var k [32]byte
+				k[0], k[1], k[2] = 0x5C, byte(w), byte(i)
+				p, err := s.SignIn(k, "P")
+				out <- got{k, p, err}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(out)
+	seen := map[uint32][32]byte{}
+	byKey := map[[32]byte]uint32{}
+	for g := range out {
+		if g.err != nil {
+			t.Fatalf("SignIn: %v", g.err)
+		}
+		if other, dup := seen[g.p.Number]; dup {
+			t.Fatalf("number %d issued to two keys (%x.., %x..)", g.p.Number, other[:3], g.k[:3])
+		}
+		seen[g.p.Number] = g.k
+		byKey[g.k] = g.p.Number
+	}
+	for n := uint32(1); n <= workers*each; n++ {
+		if _, ok := seen[n]; !ok {
+			t.Errorf("number %d not issued (want exactly 1..%d)", n, workers*each)
+		}
+	}
+	s.Close()
+	s = mustOpen(t, dir)
+	defer s.Close()
+	for k, n := range byKey {
+		if p := signIn(t, s, k, "P"); p.Number != n {
+			t.Fatalf("after reopen key %x.. is %d, want %d", k[:3], p.Number, n)
+		}
+	}
+	keys := readFile(t, dir)["keys"].(map[string]any)
+	if len(keys) != workers*each {
+		t.Errorf("file holds %d keys, want %d", len(keys), workers*each)
 	}
 }
 

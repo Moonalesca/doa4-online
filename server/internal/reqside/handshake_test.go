@@ -409,15 +409,208 @@ func TestRefuseBuild(t *testing.T) {
 }
 
 func TestRefuseProto(t *testing.T) {
+	for _, proto := range []uint16{0, 2} { // both sides of the one served value
+		e := newEnv(t)
+		conn, _, res := e.start()
+		c := newClient(t, conn, 0x30)
+		c.sendHello(proto, buildServed) // a served build, so only proto can refuse it
+		r := c.readRefuse(1)
+		if r.Code != 5 {
+			t.Errorf("proto %d: REFUSE code %d, want 5 (proto)", proto, r.Code)
+		}
+		wantFailed(t, res)
+	}
+}
+
+// A build id of exactly 32 bytes (WIRE.md str32) is served when configured.
+func TestBuildIdOf32Bytes(t *testing.T) {
 	e := newEnv(t)
+	id := strings.Repeat("b", 32)
+	e.cfg.Builds = append(e.cfg.Builds, Build{Id: id})
 	conn, _, res := e.start()
 	c := newClient(t, conn, 0x30)
-	c.sendHello(2, buildServed) // a served build, so only proto can refuse it
-	r := c.readRefuse(1)
-	if r.Code != 5 {
-		t.Errorf("REFUSE code %d, want 5 (proto)", r.Code)
+	c.sendHello(1, id)
+	c.readChallenge(e.srvPub)
+	c.sendSignin(signinOpt{name: "KASUMI"})
+	if w := c.readWelcome(); w.Number != 1 {
+		t.Errorf("WELCOME number %d, want 1", w.Number)
 	}
-	wantFailed(t, res)
+	if r := <-res; r.err != nil || r.s.BuildId != id {
+		t.Errorf("Handshake = (%+v, %v), want build %q", r.s, r.err, id)
+	}
+}
+
+// Every handshake draws its own server ephemeral key and nonce.
+func TestServerEphFreshPerHandshake(t *testing.T) {
+	e := newEnv(t)
+	var chs [2]wire.Challenge
+	for i := range chs {
+		conn, _, _ := e.start()
+		c := newClient(t, conn, 0x30) // the same client values both times
+		c.sendHello(1, buildServed)
+		c.readChallenge(e.srvPub)
+		chs[i] = c.ch
+	}
+	if chs[0].ServerEph == chs[1].ServerEph {
+		t.Errorf("two handshakes sent the same server_eph %x", chs[0].ServerEph)
+	}
+	if chs[0].ServerNonce == chs[1].ServerNonce {
+		t.Errorf("two handshakes sent the same server_nonce %x", chs[0].ServerNonce)
+	}
+}
+
+// ---- the limit passing at the end of the handshake ----------------------------
+
+// hookConn runs onWelcome after a WELCOME frame (type 5) was written whole.
+type hookConn struct {
+	net.Conn
+	onWelcome func()
+}
+
+func (h *hookConn) Write(b []byte) (int, error) {
+	n, err := h.Conn.Write(b)
+	if err == nil && len(b) > 4 && b[4] == wire.TypeWelcome && h.onWelcome != nil {
+		h.onWelcome()
+	}
+	return n, err
+}
+
+// startHook is start with the server end wrapped in a hookConn.
+func (e *env) startHook(onWelcome func()) (net.Conn, chan result) {
+	cEnd, sEnd := net.Pipe()
+	hc := &hookConn{Conn: sEnd, onWelcome: onWelcome}
+	res := make(chan result, 1)
+	go func() {
+		s, err := Handshake(hc, e.cfg, e.st)
+		res <- result{s, err}
+	}()
+	e.t.Cleanup(func() { cEnd.Close(); sEnd.Close() })
+	return cEnd, res
+}
+
+// fireNoRun moves the clock and marks every due timer fired without running
+// its f yet (the window between time.AfterFunc firing and f starting); it
+// returns the fs for the caller to run later.
+func (c *fakeClock) fireNoRun(d time.Duration) []func() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+	var fs []func()
+	for _, ft := range c.timers {
+		if !ft.stopped && !ft.fired && !ft.at.After(c.now) {
+			ft.fired = true
+			fs = append(fs, ft.f)
+		}
+	}
+	return fs
+}
+
+// signInOld signs the key of seed in on a normal connection and returns the
+// client and its server session.
+func (e *env) signInOld(seed byte) (*client, *Session) {
+	conn, _, res := e.start()
+	c := newClient(e.t, conn, seed)
+	c.signInFully(e, "KASUMI")
+	r := <-res
+	if r.err != nil {
+		e.t.Fatal(r.err)
+	}
+	return c, r.s
+}
+
+// wantUntouched asserts the older session got no frame and still works.
+func wantUntouched(t *testing.T, e *env, c *client, s *Session) {
+	t.Helper()
+	if e.cfg.Sessions.Get(c.pub()) != s {
+		t.Errorf("the registry no longer holds the older session")
+	}
+	c.conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	var one [1]byte
+	if n, err := c.conn.Read(one[:]); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("the older session received bytes: n %d err %v", n, err)
+	}
+	c.conn.SetReadDeadline(time.Time{})
+	go s.Send(wire.TypePong, wire.Pong{Req: 1}.Marshal())
+	if f, err := wire.ReadFrame(c.conn, c.key[:], wire.DirServer, 3); err != nil || f.Type != wire.TypePong {
+		t.Fatalf("the older session's next frame = (%+v, %v), want PONG seq 3", f, err)
+	}
+}
+
+// The limit passes after WELCOME was written and the timer's f has run (it
+// closed the connection): a timeout; no session registered, the older
+// session of the key untouched.
+func TestTimeoutAfterWelcomeWritten(t *testing.T) {
+	e := newEnv(t)
+	oldC, oldS := e.signInOld(0x30)
+	conn, res := e.startHook(func() { e.clk.Advance(5 * time.Second) })
+	c := newClient(t, conn, 0x31)
+	c.player = oldC.player
+	c.signInFully(e, "KASUMI") // WELCOME arrives, then the limit passes
+	r := <-res
+	if !errors.Is(r.err, ErrTimeout) || r.s != nil {
+		t.Fatalf("Handshake = (%v, %v), want (nil, ErrTimeout)", r.s, r.err)
+	}
+	c.wantClosed()
+	wantUntouched(t, e, oldC, oldS)
+}
+
+// The timer has fired but its f has not run yet when the handshake ends:
+// stop() returns false, and that alone makes it a timeout.
+func TestTimeoutFiredBeforeStop(t *testing.T) {
+	e := newEnv(t)
+	oldC, oldS := e.signInOld(0x30)
+	var pending []func()
+	conn, res := e.startHook(func() { pending = e.clk.fireNoRun(5 * time.Second) })
+	c := newClient(t, conn, 0x31)
+	c.player = oldC.player
+	c.signInFully(e, "KASUMI")
+	r := <-res
+	if !errors.Is(r.err, ErrTimeout) || r.s != nil {
+		t.Fatalf("Handshake = (%v, %v), want (nil, ErrTimeout)", r.s, r.err)
+	}
+	if len(pending) != 1 {
+		t.Fatalf("%d timers fired, want the handshake's 1", len(pending))
+	}
+	c.wantClosed() // Handshake closed it itself, before f ran
+	for _, f := range pending {
+		f()
+	}
+	wantUntouched(t, e, oldC, oldS)
+}
+
+// The real clock: a Config with neither Now nor AfterFunc arms a real timer.
+// The limit is shortened to 20 ms; the 5 s bound only fails a timer that
+// never fires.
+func TestRealClockTimer(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Now, e.cfg.AfterFunc, e.cfg.Limit = nil, nil, 20*time.Millisecond
+	conn, wc, res := e.start()
+	start := time.Now()
+	select {
+	case r := <-res:
+		if !errors.Is(r.err, ErrTimeout) {
+			t.Errorf("Handshake = %v, want ErrTimeout", r.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("a silent client was not closed by the real timer within 5 s")
+	}
+	if el := time.Since(start); el < 20*time.Millisecond {
+		t.Errorf("closed after %v, before the 20 ms limit", el)
+	}
+	if wc.closes.Load() == 0 {
+		t.Errorf("the connection was not closed")
+	}
+	(&client{t: t, conn: conn}).wantClosed()
+
+	// The same config signs a client in, with SignedInAt from the real clock.
+	e.cfg.Limit = 5 * time.Second
+	conn, _, res = e.start()
+	c := newClient(t, conn, 0x30)
+	c.signInFully(e, "KASUMI")
+	r := <-res
+	if r.err != nil || time.Since(r.s.SignedInAt) > time.Minute || r.s.SignedInAt.IsZero() {
+		t.Errorf("real-clock sign-in = (%+v, %v)", r.s, r.err)
+	}
 }
 
 func TestRefuseBadProof(t *testing.T) {
@@ -806,10 +999,26 @@ func TestConfigCheck(t *testing.T) {
 	if err := bad.Check(); err == nil {
 		t.Errorf("a missing server key passed")
 	}
+	// One clock: Now and AfterFunc are set together or both left nil.
 	bad = e.cfg
 	bad.Now = nil
 	if err := bad.Check(); err == nil {
-		t.Errorf("a missing clock passed")
+		t.Errorf("AfterFunc without Now passed")
+	}
+	bad = e.cfg
+	bad.AfterFunc = nil
+	if err := bad.Check(); err == nil {
+		t.Errorf("Now without AfterFunc passed (two clocks)")
+	}
+	bad = e.cfg
+	bad.Now, bad.AfterFunc = nil, nil
+	if err := bad.Check(); err != nil {
+		t.Errorf("both nil (the real clock): %v, want nil", err)
+	}
+	bad = e.cfg
+	bad.Limit = -time.Second
+	if err := bad.Check(); err == nil {
+		t.Errorf("a negative limit passed")
 	}
 	bad = e.cfg
 	bad.UnknownBuildText = strings.Repeat("x", 121)

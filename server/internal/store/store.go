@@ -73,6 +73,10 @@ type Store struct {
 	data       fileData
 	maxPlayers int
 	closed     bool
+
+	syncDir     func(dir string) error // the step after the rename (tests replace it)
+	syncErrs    int
+	lastSyncErr error
 }
 
 // Open reads <dir>/players.json (creating dir when missing). A missing file is
@@ -86,6 +90,7 @@ func Open(dir string, now func() time.Time) (*Store, error) {
 		dir:        dir,
 		now:        now,
 		maxPlayers: DefaultMaxPlayers,
+		syncDir:    syncDir,
 		data:       fileData{Keys: map[string]uint32{}, Players: map[string]*record{}},
 	}
 	b, err := os.ReadFile(filepath.Join(dir, fileName))
@@ -237,7 +242,9 @@ func (s *Store) SignIn(pub [32]byte, name string) (Player, error) {
 
 // save writes the whole file to players.json.tmp, fsyncs it and renames it
 // over players.json (os.Rename replaces an existing file on Windows too).
-// The caller holds mu.
+// It returns an error only when players.json was not changed, so a caller
+// that rolls back on an error never disagrees with the file. The caller
+// holds mu.
 func (s *Store) save() error {
 	b, err := json.MarshalIndent(&s.data, "", " ")
 	if err != nil {
@@ -263,7 +270,22 @@ func (s *Store) save() error {
 	if err := os.Rename(tmp, filepath.Join(s.dir, fileName)); err != nil {
 		return err
 	}
-	return syncDir(s.dir)
+	// The rename is the commit: players.json now holds the change, so a
+	// failure after it is not rolled back. It is counted for the server's
+	// log (SyncErrors) instead of failing the call.
+	if err := s.syncDir(s.dir); err != nil {
+		s.syncErrs++
+		s.lastSyncErr = err
+	}
+	return nil
+}
+
+// SyncErrors returns how many saves were committed (renamed) but could not
+// be made durable afterwards, and the last such error.
+func (s *Store) SyncErrors() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.syncErrs, s.lastSyncErr
 }
 
 // syncDir makes the rename durable where the system allows it (a directory
