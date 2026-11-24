@@ -4,6 +4,8 @@
 
 #include <cstdio>
 
+#include "doa4_file_rows.h"
+
 namespace doa4::costumes {
 
 namespace {
@@ -58,8 +60,12 @@ GuardState ReadGuardState(const GuestBytes& g) {
 }
 
 std::optional<FileLoc> FileLocation(const GuestBytes& g, uint32_t file) {
-  if (file >= kFileCount) return std::nullopt;
-  const uint32_t at = kFileTable + 4 * file;
+  // A number from our own code: no 16-bit mask (that is the game's readers', in RowAddress), so a wider one is no file.
+  if (file > 0xFFFFu) return std::nullopt;
+  const file_rows::Second second = file_rows::Installed();
+  // Past the retail table, only the second table's rows are this file's own; RowAddress would give kSafeFile's row.
+  if (file >= file_rows::kRetailCount && file - file_rows::kRetailCount >= second.count) return std::nullopt;
+  const uint32_t at = file_rows::RowAddress(second, file);
   const uint32_t entry = Be16(g, at + 2);
   switch (g.Read(at)) {
     case 3:

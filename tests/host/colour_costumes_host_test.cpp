@@ -44,7 +44,9 @@
 
 #include "../../src/doa4_costume_lists.h"
 #include "../../src/doa4_costumes.h"
+#include "../../src/doa4_file_rows.h"
 #include "../../src/doa4_gamefiles.h"
+#include "../../src/doa4_suits_picks.h"
 #include "../../src/doa4_tweaks.h"
 #include "../../src/doa4_utf8.h"
 #include "doa4_test_image.h"
@@ -601,6 +603,32 @@ static void TestAlphaRows() {
   }
 }
 
+// kSafeFile (file_rows, ruling C13) is the row every guest reader gets for a file number with no row: no costume may name it,
+// or a missing row would load that costume's file. No pick body or part number (doa4_suits_picks.h) and no colour-slot file
+// number (tpr, cat, stand-in) equals it. Each list is shown non-empty, so an empty loop cannot pass.
+static void TestNoCostumeNamesSafeFile() {
+  std::printf("-- TestNoCostumeNamesSafeFile\n");
+  namespace picks = doa4::suits::picks;
+  size_t pick_numbers = 0, slot_numbers = 0;
+  std::vector<uint32_t> clashes;
+  for (const picks::Row& r : picks::kRows) {
+    for (const uint32_t f : {uint32_t(r.body_tpr), uint32_t(r.body_cat), uint32_t(r.part_tpr), uint32_t(r.part_cat)}) {
+      ++pick_numbers;
+      if (f == doa4::file_rows::kSafeFile) clashes.push_back(f);
+    }
+  }
+  for (const SlotDef& d : Slots()) {
+    for (const uint32_t f : {uint32_t(d.tpr_file), uint32_t(d.cat_file), uint32_t(d.stand_in_file)}) {
+      ++slot_numbers;
+      if (f == doa4::file_rows::kSafeFile) clashes.push_back(f);
+    }
+  }
+  CHECK(pick_numbers == 4 * std::size(picks::kRows) && pick_numbers > 0);
+  CHECK(slot_numbers == 3 * kSlotCount && slot_numbers > 0);
+  for (const uint32_t f : clashes) std::printf("  a costume names kSafeFile %u\n", f);
+  CHECK(clashes.empty());
+}
+
 static void TestSlotTableValues() {
   const SlotTable& t = Slots();
   std::set<std::string> names;
@@ -883,7 +911,10 @@ static void TestTprWithoutPlace() {
   World w;
   FakeGuest g = PlantedGuest();
   SlotTable t = TestSlots();
-  t[3].tpr_file = 1700;  // past the file table (kFileCount 1640): FileLocation gives nothing
+  // Past the retail file table (1640 rows) with no second table installed (file_rows::Installed() is Second{}): no row, so
+  // FileLocation gives nothing. The meaning holds from before the second table (Task 2).
+  t[3].tpr_file = 1700;
+  CHECK(doa4::file_rows::Installed().count == 0);              // precondition
   CHECK(!costumes::FileLocation(g.guest, 1700).has_value());  // precondition
   const Status s = Load(t, w.colours, w.game, g.guest);
   PrintNotes("TestTprWithoutPlace", s);
@@ -2807,6 +2838,7 @@ int main() {
   const std::optional<doa4_test::CostumeImage> image = doa4_test::LoadCostumeImage(&why);
 
   TestSlotTableValues();
+  TestNoCostumeNamesSafeFile();
   TestAlphaRows();
   TestSummaryOff();
   TestLoadAllGood();

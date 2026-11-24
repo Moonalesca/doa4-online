@@ -4,6 +4,7 @@
 // failing a pin, they FAIL. Built and run by run_costumes_test.bat.
 
 #include "../../src/doa4_costumes.h"
+#include "../../src/doa4_file_rows.h"
 #include "../../src/doa4_suits_picks.h"
 #include "../../src/doa4_tweaks.h"
 
@@ -140,7 +141,67 @@ static void TestFileLocation() {
   loc = FileLocation(g.guest, 481);
   CHECK(loc && std::string(loc->archive) == "chrthree.afs" && loc->entry == 76);
   CHECK(!FileLocation(g.guest, 23));    // mot.afs (archive 7)
-  CHECK(!FileLocation(g.guest, 1640));  // past the table
+  // Past the retail table with no second table installed (file_rows::Installed() is Second{} here): no row, so no place.
+  // The meaning holds from before the second table (Task 2): FileLocation must not report kSafeFile's place (avt.afs 38,
+  // the row RowAddress reads for 1640) as file 1640's own.
+  CHECK(doa4::file_rows::Installed().count == 0);  // precondition
+  CHECK(!FileLocation(g.guest, 1640));
+  // kSafeFile (ruling C13, census Q6) on the image: avt.afs entry 38, retail row 0x82C3C1C8, the row RowAddress gives for a
+  // file number past both tables.
+  loc = FileLocation(g.guest, doa4::file_rows::kSafeFile);
+  CHECK(loc && std::string(loc->archive) == "avt.afs" && loc->entry == 38);
+  CHECK(doa4::file_rows::kSafeFile == 952);
+  CHECK(doa4::file_rows::RowAddress({}, 1640) == 0x82C3C1C8u);
+  CHECK(g.Get(0x82C3C1C8u) == 0 && g.Get(0x82C3C1C9u) == 0 && g.Be16(0x82C3C1CAu) == 38);  // the image's row bytes
+}
+
+// FileLocation with a second file table installed (Task 2), on a map guest: no image needed. Every test that installs a
+// table puts back Second{} before it returns (ruling C21).
+static void TestFileLocationSecondTable() {
+  namespace fr = doa4::file_rows;
+  std::map<uint32_t, uint8_t> mem;
+  const doa4::GuestBytes g{[&mem](uint32_t a) {
+                             const auto it = mem.find(a);
+                             return it == mem.end() ? uint8_t(0) : it->second;
+                           },
+                           [&mem](uint32_t a, uint8_t v) { mem[a] = v; }};
+  const auto put = [&mem](uint32_t at, uint8_t archive, uint16_t entry) {
+    const std::vector<uint8_t> row = fr::RowBytes(archive, entry);
+    for (size_t i = 0; i < row.size(); ++i) mem[at + uint32_t(i)] = row[i];
+  };
+  const auto is = [](const std::optional<FileLoc>& l, const char* archive, uint32_t entry) {
+    return l && std::string(l->archive) == archive && l->entry == entry;
+  };
+  constexpr uint32_t kT = 0x40002000;
+  // kSafeFile's retail row holds its real place, so a FileLocation that read RowAddress's answer past the tables would
+  // report avt.afs 38: every "no place" below excludes that.
+  put(fr::kRetailTable + 4 * fr::kSafeFile, 0, 38);
+  put(fr::kRetailTable + 4 * 269, 3, 65);
+  CHECK(fr::Installed().count == 0);                                    // precondition: none installed
+  CHECK(is(FileLocation(g, fr::kSafeFile), "avt.afs", 38));            // precondition: the safe row reads as a place
+  // None installed: 1640 and up have no row (the pins in TestFileLocation and TestFileEdges keep their meaning).
+  CHECK(!FileLocation(g, 1640));
+  CHECK(!FileLocation(g, fr::kNoFile));
+  // A table of two rows: file 1640 = row 0 (archive 3 entry 80), 1641 = row 1.
+  put(kT, 3, 80);
+  put(kT + 4, 4, 81);
+  fr::Install(fr::Second{kT, 2});
+  CHECK(is(FileLocation(g, 1640), "chrone.afs", 80));
+  CHECK(is(FileLocation(g, 1641), "chrtwo.afs", 81));  // excludes reading row 0 for every file
+  CHECK(!FileLocation(g, 1642));                        // past its rows: no place, not the safe row's avt.afs 38
+  CHECK(!FileLocation(g, fr::kNoFile));
+  // A number from our own code is not masked (ruling C21): 65536 + 1641 is no file, though row 1 is set.
+  CHECK(!FileLocation(g, 65536 + 1641));
+  CHECK(!FileLocation(g, 65536 + 269));
+  // Retail rows still read retail with a table installed.
+  CHECK(is(FileLocation(g, 269), "chrone.afs", 65));
+  CHECK(is(FileLocation(g, fr::kSafeFile), "avt.afs", 38));
+  // A second-table row in an archive FileLocation does not name: no place, as for a retail row.
+  put(kT + 4, 7, 81);
+  CHECK(!FileLocation(g, 1641));
+  // Back to none: 1640 has no place again, though row 0 is still in memory.
+  fr::Install(fr::Second{});
+  CHECK(!FileLocation(g, 1640));
 }
 
 static void ExpectCheck(const Suit& s, const std::string& want) {
@@ -741,7 +802,9 @@ static void TestFileEdges() {
   ExpectNoFile(g, 6);     // archive 6
   ExpectNoFile(g, 1614);  // archive 2 (next to 3)
   ExpectNoFile(g, 1639);  // the last file
-  // The table ends at 1640, even when the bytes after it look like an entry of archive 3.
+  // The table ends at 1640, even when the bytes after it look like an entry of archive 3. With no second table installed
+  // (Second{}) this keeps its meaning from before Task 2: file 1640 has no row of its own.
+  CHECK(doa4::file_rows::Installed().count == 0);  // precondition
   g.bytes[kFileTable + 4 * 1640] = 3;
   g.bytes[kFileTable + 4 * 1640 + 3] = 5;
   ExpectNoFile(g, 1640);
@@ -774,6 +837,7 @@ static void TestCheckSuitEdges() {
   // Each of the two body files must be a character archive file.
   ExpectCheck(MakeSuit(0, -1, 211, 23, kNoPart, kNoPart, "bcat"), "not character archive files");
   ExpectCheck(MakeSuit(0, -1, 23, 212, kNoPart, kNoPart, "btpr"), "not character archive files");
+  // 1640 with no second table installed: no row, so not a character archive file (meaning kept from before Task 2).
   ExpectCheck(MakeSuit(0, -1, 211, 1640, kNoPart, kNoPart, "bend"), "not character archive files");
   // Budgets, Kasumi (0xA00000 / 0x200000): the exact budget fits, one byte more does not.
   ExpectCheck(WithSizes(MakeSuit(5, 7, 269, 270, 509, 510, "kt0"), 0xA00000, 0x200000), "");
@@ -1840,6 +1904,7 @@ int main() {
   TestModelSet();
   TestGuardEmptySlot();
   TestVisibleCount();
+  TestFileLocationSecondTable();
   if (image && max_costumes) {
     g_image = &*image;
     g_max_costumes = *max_costumes;

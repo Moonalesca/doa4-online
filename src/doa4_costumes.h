@@ -12,7 +12,8 @@
 //   split    {be32 tpr, be32 cat} 0x82C5E800 + 8c: the body's share of the per-player 20 MiB /
 //            4 MiB; 0/0 = the whole budget (no head part)
 //   files    {u8 archive, u8 0, be16 entry} 0x82C3B2E8 + 4 * file (1640 files);
-//            archive 3 = chrone.afs, 4 = chrtwo.afs, 5 = chrthree.afs
+//            archive 3 = chrone.afs, 4 = chrtwo.afs, 5 = chrthree.afs; files 1640 and up: the second table,
+//            doa4_file_rows.h
 // The lookup sub_82526B78(c, costume, variant) = list[c][sum(var[c][0..costume)) + variant].
 
 #pragma once
@@ -95,7 +96,8 @@ struct FileLoc {
 };
 // Where a global file number lives, for the three character archives and avt.afs (archive 0: files 914-1613 are its entries
 // 0-699, file = 914 + entry; the colour costumes' files live there); nullopt for every other archive. CheckSuit still takes
-// only the character archives for a suit's files.
+// only the character archives for a suit's files. The row is file_rows::RowAddress's for the installed second table: files
+// 1640 and up have a place only when that table has their row (never kSafeFile's), and a number above 0xFFFF has none.
 std::optional<FileLoc> FileLocation(const GuestBytes& guest, uint32_t file);
 
 // Whether a suit fits this game's tables as they stand: after the Extras boxes, before Apply (a box has already moved her list
