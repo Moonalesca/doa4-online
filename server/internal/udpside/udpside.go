@@ -13,6 +13,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"math"
 	"net"
 	"net/netip"
 	"sync"
@@ -29,6 +30,10 @@ type Limits struct {
 	RelayRate   float64       // RELAY per source endpoint a second (240)
 	RelayBurst  float64       // (480)
 	ForgetAfter time.Duration // endpoint forgotten without a HELLO1 (45 s)
+	// MaxHelloSources caps the hello buckets (one per source address); when
+	// the map is full a datagram from a new address is dropped and counted
+	// under Rate (65536).
+	MaxHelloSources int
 }
 
 func (l Limits) withDefaults() Limits {
@@ -47,7 +52,17 @@ func (l Limits) withDefaults() Limits {
 	if l.ForgetAfter == 0 {
 		l.ForgetAfter = 45 * time.Second
 	}
+	if l.MaxHelloSources == 0 {
+		l.MaxHelloSources = 65536
+	}
 	return l
+}
+
+// refillTime is how long an unused bucket takes to be full again from empty
+// (burst/rate, rounded up to the nanosecond); a bucket idle that long is
+// indistinguishable from a new one, so the sweep may remove it.
+func refillTime(rate, burst float64) time.Duration {
+	return time.Duration(math.Ceil(burst / rate * float64(time.Second)))
 }
 
 // Deps are the server's other parts, bound by the caller (Task 7).
@@ -66,7 +81,7 @@ type Deps struct {
 // Counts are drop counters by reason, plus relayed datagrams.
 type Counts struct {
 	Malformed   uint64 // undecodable, a kind the server does not take, a channel misfit, a non-IPv4 source
-	Rate        uint64 // over a hello or relay bucket
+	Rate        uint64 // over a hello or relay bucket, or a new address while the hello buckets are at MaxHelloSources
 	Auth        uint64 // HELLO1/PING mac wrong, HELLO1 counter not newer, number without a ticket
 	NotMember   uint64 // RELAY: SameRoom false
 	NoEndpoint  uint64 // RELAY: to has no live endpoint
@@ -78,7 +93,6 @@ type Counts struct {
 
 const (
 	cookieSlot    = 30 * time.Second
-	bucketIdle    = 60 * time.Second // bucket entries unused this long are swept
 	counterIdle   = 90 * time.Second // counter entries unused this long are swept
 	sweepInterval = time.Second
 )
@@ -107,6 +121,8 @@ type Side struct {
 	lim    Limits
 	now    func() time.Time
 	secret [32]byte
+	// Buckets unused this long are full again and are swept.
+	helloIdle, relayIdle time.Duration
 
 	mu        sync.Mutex
 	regs      map[uint32]reg
@@ -130,6 +146,8 @@ func New(conn net.PacketConn, deps Deps, now func() time.Time) *Side {
 		helloB:   map[netip.Addr]*bucket{},
 		relayB:   map[netip.AddrPort]*bucket{},
 	}
+	s.helloIdle = refillTime(s.lim.HelloRate, s.lim.HelloBurst)
+	s.relayIdle = refillTime(s.lim.RelayRate, s.lim.RelayBurst)
 	if _, err := rand.Read(s.secret[:]); err != nil {
 		panic("udpside: no random secret: " + err.Error())
 	}
@@ -159,7 +177,9 @@ func (s *Side) Serve() error {
 }
 
 // Endpoint returns the number's live endpoint: registered less than
-// ForgetAfter ago, under the ticket Deps.Ticket returns now.
+// ForgetAfter ago, under the ticket Deps.Ticket returns now. It calls
+// Deps.Ticket on the caller's goroutine (not Serve's), so it must not be called
+// while holding any lock that Deps.Ticket takes.
 func (s *Side) Endpoint(number uint32) (netip.AddrPort, bool) {
 	return s.live(number)
 }
@@ -197,13 +217,16 @@ func (s *Side) handle(b []byte, src netip.AddrPort) {
 	now := s.now()
 	s.sweep(now)
 	src = netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
-	if !src.Addr().Is4() || len(b) < wire.UdpHeader {
+	// The header is checked before any bucket is taken, so a datagram that is
+	// not a client's request costs no memory.
+	if !src.Addr().Is4() || len(b) < wire.UdpHeader ||
+		binary.LittleEndian.Uint32(b) != wire.MagicUDP || b[4] != wire.UdpVersion {
 		s.count(func(c *Counts) { c.Malformed++ })
 		return
 	}
 	switch kind := b[5]; kind {
 	case wire.KindHello0, wire.KindHello1, wire.KindPing:
-		if !s.take(now, src, false) {
+		if !s.takeHello(now, src.Addr()) {
 			return
 		}
 		switch kind {
@@ -215,33 +238,45 @@ func (s *Side) handle(b []byte, src netip.AddrPort) {
 			s.ping(b, src)
 		}
 	case wire.KindRelay:
-		if !s.take(now, src, true) {
-			return
-		}
-		s.relay(b, src)
+		s.relay(b, src, now)
 	default: // DIRECT, every server-to-client kind, unknown kinds
 		s.count(func(c *Counts) { c.Malformed++ })
 	}
 }
 
-// take spends a token from src's hello bucket (by address) or relay bucket (by endpoint).
-func (s *Side) take(now time.Time, src netip.AddrPort, relay bool) bool {
+// takeHello spends a token from the source address's hello bucket. While the
+// map holds MaxHelloSources buckets, a new address is refused (counted Rate).
+func (s *Side) takeHello(now time.Time, a netip.Addr) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var e *bucket
-	if relay {
-		e = s.relayB[src]
-		if e == nil {
-			e = &bucket{b: limits.NewBucket(s.lim.RelayRate, s.lim.RelayBurst, s.now)}
-			s.relayB[src] = e
+	e := s.helloB[a]
+	if e == nil {
+		if len(s.helloB) >= s.lim.MaxHelloSources {
+			s.counts.Rate++
+			return false
 		}
-	} else {
-		e = s.helloB[src.Addr()]
-		if e == nil {
-			e = &bucket{b: limits.NewBucket(s.lim.HelloRate, s.lim.HelloBurst, s.now)}
-			s.helloB[src.Addr()] = e
-		}
+		e = &bucket{b: limits.NewBucket(s.lim.HelloRate, s.lim.HelloBurst, s.now)}
+		s.helloB[a] = e
 	}
+	return s.spend(now, e)
+}
+
+// takeRelay spends a token from the source endpoint's relay bucket; it is
+// called only for the live registered endpoint of the RELAY's from, so the
+// relay buckets are bounded by the live registrations.
+func (s *Side) takeRelay(now time.Time, src netip.AddrPort) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.relayB[src]
+	if e == nil {
+		e = &bucket{b: limits.NewBucket(s.lim.RelayRate, s.lim.RelayBurst, s.now)}
+		s.relayB[src] = e
+	}
+	return s.spend(now, e)
+}
+
+// spend is under s.mu.
+func (s *Side) spend(now time.Time, e *bucket) bool {
 	e.used = now
 	if !e.b.Take() {
 		s.counts.Rate++
@@ -250,7 +285,9 @@ func (s *Side) take(now time.Time, src netip.AddrPort, relay bool) bool {
 	return true
 }
 
-// sweep removes idle buckets, counters and registrations, at most once a second.
+// sweep removes, at most once a second: hello and relay buckets idle long
+// enough to be full again (burst/rate: 1 s and 2 s at the W4 defaults),
+// counters unused for 90 s, and registrations older than ForgetAfter.
 func (s *Side) sweep(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -259,12 +296,12 @@ func (s *Side) sweep(now time.Time) {
 	}
 	s.swept, s.lastSweep = true, now
 	for k, e := range s.helloB {
-		if now.Sub(e.used) >= bucketIdle {
+		if now.Sub(e.used) >= s.helloIdle {
 			delete(s.helloB, k)
 		}
 	}
 	for k, e := range s.relayB {
-		if now.Sub(e.used) >= bucketIdle {
+		if now.Sub(e.used) >= s.relayIdle {
 			delete(s.relayB, k)
 		}
 	}
@@ -373,7 +410,7 @@ func (s *Side) ping(b []byte, src netip.AddrPort) {
 	s.send(wire.UdpPong{TMs: m.TMs}.Marshal(), src)
 }
 
-func (s *Side) relay(b []byte, src netip.AddrPort) {
+func (s *Side) relay(b []byte, src netip.AddrPort, now time.Time) {
 	m, err := wire.UnmarshalRelay(b)
 	if err != nil || !m.PayloadFits() {
 		s.count(func(c *Counts) { c.Malformed++ })
@@ -381,6 +418,9 @@ func (s *Side) relay(b []byte, src netip.AddrPort) {
 	}
 	if ep, ok := s.live(m.From); !ok || ep != src {
 		s.count(func(c *Counts) { c.WrongSource++ })
+		return
+	}
+	if !s.takeRelay(now, src) {
 		return
 	}
 	if !s.deps.SameRoom(m.Token, m.From, m.To) {

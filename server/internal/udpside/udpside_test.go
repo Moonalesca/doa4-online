@@ -208,6 +208,22 @@ func (e *env) check(step string) {
 	}
 }
 
+// settle waits (polling, bounded at 2 s of wall clock) until Serve's counts
+// equal e.want. It is used before the injected clock moves while a datagram
+// that must be dropped may still be unread: read after the clock moved, it
+// would meet a refilled bucket. It waits for a positive event; it is never
+// the evidence that something did not arrive.
+func (e *env) settle(step string) {
+	e.t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for e.side.Counts() != e.want {
+		if time.Now().After(deadline) {
+			e.t.Fatalf("%s: counts %+v, want %+v within 2 s", step, e.side.Counts(), e.want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 type client struct {
 	e *env
 	c *net.UDPConn
@@ -367,18 +383,41 @@ func TestHello0(t *testing.T) {
 	e := newEnv(t, open)
 	a := e.client()
 	a.cookie(n1) // 22-byte COOKIE, no longer than the 64-byte HELLO0
+	a.register(n1, 1)
 
+	// The sentinels are PINGs: had a bad HELLO0 been answered, its COOKIE
+	// would be the next datagram instead of the PONG.
 	full := wire.Hello0{Number: n1}.Marshal()
 	a.send(full[:63])
 	e.want.Malformed++
-	a.cookie(n1) // the next datagram is the sentinel's COOKIE: the 63-byte one got nothing
+	a.ping(n1, 1)
 	e.check("63-byte HELLO0")
 
 	a.send(append(append([]byte(nil), full...), 0))
 	e.want.Malformed++
-	a.cookie(n1)
+	a.ping(n1, 2)
 	e.check("65-byte HELLO0")
-	e.wantChanges()
+}
+
+// R51: a HELLO1 that does not decode gets nothing (no fresh COOKIE).
+func TestHello1Malformed(t *testing.T) {
+	e := newEnv(t, open)
+	a := e.client()
+	a.register(n1, 1)
+	ck := a.cookie(n1)
+	full := hello1(n1, a.ticket(n1), ck, 2)
+
+	a.send(full[:63])
+	e.want.Malformed++
+	a.ping(n1, 1)
+	e.check("63-byte HELLO1")
+
+	a.send(full[:6]) // header only, kind 3
+	e.want.Malformed++
+	a.ping(n1, 2)
+	e.check("6-byte HELLO1")
+
+	a.wantOk(a.exchange(full), 2) // the counter was not spent
 }
 
 func TestHello1Registers(t *testing.T) {
@@ -681,9 +720,11 @@ func TestRelay(t *testing.T) {
 func TestHelloBucketShared(t *testing.T) {
 	e := newEnv(t, Limits{})
 	a, b := e.client(), e.client()
-	a.register(n1, 1)      // 2 tokens
-	b.register(n2, 1)      // 2 tokens
-	e.clk.add(time.Second) // full again: 10
+	a.register(n1, 1) // 2 tokens
+	b.register(n2, 1) // 2 tokens
+	// Full again (6 + 9.99, capped at 10). Under 1 s, so the sweep keeps the
+	// bucket and the cap, not a new bucket, is what limits it to 10.
+	e.clk.add(999 * time.Millisecond)
 
 	for i := 0; i < 4; i++ {
 		a.send(wire.Hello0{Number: n1}.Marshal())
@@ -704,6 +745,7 @@ func TestHelloBucketShared(t *testing.T) {
 		b.wantPong(b.recv(), i)
 	}
 	e.want.Rate++
+	e.settle("11 hellos")             // the 11th is read before the clock moves
 	e.clk.add(100 * time.Millisecond) // one token
 	b.ping(n2, 99)                    // the next datagram at b is this PONG, not t_ms 14
 	e.check("11 hellos in one instant")
@@ -736,6 +778,7 @@ func TestRelayBucket(t *testing.T) {
 	}
 	e.want.Relayed += n - 1
 	e.want.Rate++
+	e.settle("481 relays") // the 481st is read before the clock moves
 
 	// Same instant, b's own endpoint has its own bucket.
 	e.relayed(b, a, relay(roomR, n2, n1, 0, []byte("b's bucket is full")))
@@ -845,53 +888,183 @@ func (s *Side) hasRelay(ap string) bool {
 	return ok
 }
 
-// R44: bucket entries unused for 60 s, counter entries unused for 90 s and
-// registrations older than ForgetAfter are swept from the read path.
+func (e *env) lens(step string, regs, counters, helloB, relayB int) {
+	e.t.Helper()
+	if a, b, c, d := e.side.lens(); a != regs || b != counters || c != helloB || d != relayB {
+		e.t.Fatalf("%s: regs %d counters %d hello buckets %d relay buckets %d; want %d %d %d %d",
+			step, a, b, c, d, regs, counters, helloB, relayB)
+	}
+}
+
+// R44/R50: hello buckets idle burst/rate (1 s here), relay buckets idle
+// burst/rate (2 s at the default relay limits), counters unused for 90 s and
+// registrations older than ForgetAfter are swept, at most once a second.
 func TestSweep(t *testing.T) {
 	e := newSide(t, open)
 	r := e.client()
 	h0 := wire.Hello0{Number: n1}.Marshal()
-	junkRelay := relay(roomR, n1, n2, 0, []byte("x"))[:10] // kind 7, too short: malformed
-	lens := func(step string, regs, counters, helloB, relayB int) {
-		t.Helper()
-		if a, b, c, d := e.side.lens(); a != regs || b != counters || c != helloB || d != relayB {
-			t.Fatalf("%s: regs %d counters %d hello buckets %d relay buckets %d; want %d %d %d %d",
-				step, a, b, c, d, regs, counters, helloB, relayB)
-		}
+	// quiet runs the sweep at t0+d with a malformed HELLO0 from 127.0.0.9,
+	// which takes only that address's hello bucket.
+	quiet := func(d time.Duration) {
+		e.clk.set(t0.Add(d))
+		e.side.handle(h0[:63], netip.MustParseAddrPort("127.0.0.9:1000"))
 	}
 
-	e.side.handle(h0[:63], netip.MustParseAddrPort("127.0.0.2:1000"))
-	e.side.handle(junkRelay, netip.MustParseAddrPort("127.0.0.1:2000"))
-	e.side.handle(junkRelay, netip.MustParseAddrPort("127.0.0.1:2001"))
 	e.side.handle(h0, r.addr())
 	ck := asCookie(t, r.recv())
 	first := hello1(n1, r.ticket(n1), ck, 1)
 	e.side.handle(first, r.addr())
 	r.wantOk(r.recv(), 1)
-	lens("t0", 1, 1, 2, 2)
+	e.side.handle(relay(roomR, n1, n2, 0, []byte("x")), r.addr()) // r's relay bucket; n2 has no endpoint
+	e.lens("t0", 1, 1, 1, 1)
 
-	e.clk.set(t0.Add(60*time.Second - time.Millisecond))
-	e.side.handle(h0[:63], netip.MustParseAddrPort("127.0.0.4:1000"))
-	lens("59.999 s", 0, 1, 3, 2) // the registration (45 s) is gone, the buckets are not
-
-	e.clk.set(t0.Add(61 * time.Second))
-	e.side.handle(junkRelay, netip.MustParseAddrPort("127.0.0.1:3000"))
-	lens("61 s", 0, 1, 1, 1)
-	if !e.side.hasRelay("127.0.0.1:3000") || !e.side.hasHello("127.0.0.4") {
-		t.Fatalf("61 s: the kept buckets are not the newest sources")
+	quiet(time.Second)
+	e.lens("1 s", 1, 1, 1, 1)
+	if e.side.hasHello("127.0.0.1") || !e.side.hasHello("127.0.0.9") || !e.side.hasRelay(r.addr().String()) {
+		t.Fatalf("1 s: want 127.0.0.1's hello bucket gone, 127.0.0.9's and r's relay bucket kept")
 	}
+	quiet(2 * time.Second)
+	e.lens("2 s", 1, 1, 1, 0)
+
+	quiet(44 * time.Second)
+	e.lens("44 s", 1, 1, 1, 0)
+	quiet(45 * time.Second)
+	e.lens("45 s", 0, 1, 1, 0)
 
 	// The sweep runs at most once a second, so the counter's edges are 89 s and 90 s.
-	e.clk.set(t0.Add(89 * time.Second))
-	e.side.handle(junkRelay, netip.MustParseAddrPort("127.0.0.1:3000"))
-	lens("89 s", 0, 1, 1, 1)
+	quiet(89 * time.Second)
+	e.lens("89 s", 0, 1, 1, 0)
+	quiet(90 * time.Second)
+	e.lens("90 s", 0, 0, 1, 0)
 
-	e.clk.set(t0.Add(90 * time.Second))
-	e.side.handle(junkRelay, netip.MustParseAddrPort("127.0.0.1:3000"))
-	lens("90 s", 0, 0, 1, 1)
-
-	// The counter is gone, and the replayed HELLO1 meets its stale cookie: a fresh COOKIE, no registration.
+	// The counter is gone (90 s), and the replayed HELLO1 meets its stale
+	// cookie (good for at most 60 s): a fresh COOKIE, no registration.
 	e.side.handle(first, r.addr())
 	asCookie(t, r.recv())
+	e.wantNoEndpoint(n1)
+}
+
+// R50 (a), (b): a datagram that is not a client's request, and a RELAY that
+// is not from its from's live endpoint, take no bucket.
+func TestNoBucketBeforeChecks(t *testing.T) {
+	e := newSide(t, open)
+	src := netip.MustParseAddrPort("127.0.0.2:1000")
+	h0 := wire.Hello0{Number: n1}.Marshal()
+	for i, mut := range []func(b []byte) []byte{
+		func(b []byte) []byte { b[0] ^= 1; return b },
+		func(b []byte) []byte { b[3] ^= 0x80; return b },
+		func(b []byte) []byte { b[4] = 2; return b },
+		func(b []byte) []byte { b[5] = wire.KindCookie; return b },
+		func(b []byte) []byte { b[5] = wire.KindHelloOk; return b },
+		func(b []byte) []byte { b[5] = wire.KindPong; return b },
+		func(b []byte) []byte { b[5] = wire.KindDirect; return b },
+		func(b []byte) []byte { b[5] = 0; return b },
+		func(b []byte) []byte { b[5] = 9; return b },
+		func(b []byte) []byte { return b[:5] },
+	} {
+		e.side.handle(mut(append([]byte(nil), h0...)), src)
+		e.want.Malformed++
+		e.check("bad header " + string(rune('0'+i)))
+	}
+	e.lens("after bad headers", 0, 0, 0, 0)
+
+	good := relay(roomR, n1, n2, 0, []byte("x"))
+	bad := append([]byte(nil), good...)
+	bad[0] ^= 1
+	e.side.handle(bad, netip.MustParseAddrPort("127.0.0.1:2000"))
+	e.want.Malformed++
+	e.side.handle(good[:10], netip.MustParseAddrPort("127.0.0.1:2000"))
+	e.want.Malformed++
+	e.side.handle(good, netip.MustParseAddrPort("127.0.0.1:2001")) // n1 is not registered
+	e.want.WrongSource++
+	e.check("relays")
+	e.lens("after relays", 0, 0, 0, 0)
+}
+
+// R50 (c): at the W4 defaults (10 a second, burst 10) a hello bucket is swept once it has been idle 1 s.
+func TestHelloBucketIdle(t *testing.T) {
+	e := newSide(t, Limits{})
+	bad := wire.Hello0{Number: n1}.Marshal()[:63]
+	at := func(d time.Duration, ip string) {
+		e.clk.set(t0.Add(d))
+		e.side.handle(bad, netip.MustParseAddrPort(ip+":1000"))
+	}
+	at(0, "127.0.0.9") // sweeps at t0
+	at(time.Millisecond, "127.0.0.2")
+	at(time.Second, "127.0.0.3") // sweeps: .9 idle 1 s goes, .2 idle 0.999 s stays
+	if e.side.hasHello("127.0.0.9") || !e.side.hasHello("127.0.0.2") || !e.side.hasHello("127.0.0.3") {
+		t.Fatalf("1 s: want .9 gone, .2 and .3 kept")
+	}
+	e.lens("1 s", 0, 0, 2, 0)
+	at(2*time.Second, "127.0.0.4")
+	e.lens("2 s", 0, 0, 1, 0)
+	if !e.side.hasHello("127.0.0.4") {
+		t.Fatalf("2 s: the kept bucket is not .4's")
+	}
+}
+
+// R50 (d): with MaxHelloSources 2 a third address is dropped (Rate) until the first two have gone idle.
+func TestHelloSourcesCap(t *testing.T) {
+	e := newSide(t, Limits{MaxHelloSources: 2})
+	r := e.client()
+	h0 := wire.Hello0{Number: n1}.Marshal()
+	e.side.handle(h0, r.addr())
+	ck := asCookie(t, r.recv())
+
+	e.clk.set(t0.Add(time.Second)) // 127.0.0.1's bucket goes in this sweep
+	e.side.handle(h0[:63], netip.MustParseAddrPort("127.0.0.2:1000"))
+	e.side.handle(h0[:63], netip.MustParseAddrPort("127.0.0.3:1000"))
+	e.want.Malformed += 2
+	e.side.handle(hello1(n1, r.ticket(n1), ck, 1), r.addr()) // a good HELLO1 from a third address
+	e.want.Rate++
+	e.check("third address")
+	e.lens("third address", 0, 0, 2, 0)
+
+	e.clk.set(t0.Add(2 * time.Second)) // .2 and .3 idle 1 s: swept
+	e.side.handle(h0, r.addr())
+	// The next datagram at r is this COOKIE; had the HELLO1 been answered, a HELLO_OK would come first.
+	asCookie(t, r.recv())
+	e.wantNoEndpoint(n1)
+	e.lens("new address", 0, 0, 1, 0)
+}
+
+// R52 M2: configured RelayBurst, RelayRate and ForgetAfter are used, not the defaults.
+func TestConfiguredLimits(t *testing.T) {
+	e := newEnv(t, Limits{HelloRate: 1e6, HelloBurst: 1e6, RelayRate: 4, RelayBurst: 3, ForgetAfter: 10 * time.Second})
+	a, b := e.client(), e.client()
+	a.register(n1, 1)
+	b.register(n2, 1)
+
+	rel := func(i byte) []byte { return relay(roomR, n1, n2, 0, []byte{i}) }
+	wantAtB := func(i byte) {
+		t.Helper()
+		if got := b.recv(); !bytes.Equal(got, rel(i)) {
+			t.Fatalf("at b: %x, want relay %d", got, i)
+		}
+		e.want.Relayed++
+	}
+	for i := byte(0); i < 4; i++ {
+		a.send(rel(i))
+	}
+	for i := byte(0); i < 3; i++ { // burst 3: relay 3 is dropped
+		wantAtB(i)
+	}
+	e.want.Rate++
+	e.settle("relay 3") // read before the clock moves
+
+	e.clk.add(250 * time.Millisecond) // one token at rate 4 (60 at the default 240)
+	a.send(rel(10))
+	a.send(rel(11))
+	wantAtB(10)
+	e.want.Rate++
+	e.settle("relay 11")
+	e.clk.add(250 * time.Millisecond)
+	a.send(rel(12))
+	wantAtB(12) // not 3 and not 11
+	e.check("relay burst 3, rate 4")
+
+	e.clk.set(t0.Add(10*time.Second - 100*time.Millisecond))
+	e.wantEndpoint(n1, a)
+	e.clk.set(t0.Add(10 * time.Second))
 	e.wantNoEndpoint(n1)
 }
