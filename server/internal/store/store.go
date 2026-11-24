@@ -3,6 +3,9 @@
 // a public key as 64 lower-case hex characters to a player number, and
 // "players", a number (decimal string) to the player's record. A record holds
 // no key, so a later password account can add a second way to the same number.
+// A record also holds the player's stats ("stats": view id to prop id to
+// value) and the last 512 applied STATS_WRITE ids ("applied"), both saved in
+// the same file write (Task 5; the rules are in package stats).
 //
 // Every save writes the whole file to players.json.tmp, fsyncs it and renames
 // it over players.json; a leftover players.json.tmp is never read.
@@ -17,9 +20,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"sync"
 	"time"
+
+	"d4ro/internal/stats"
+	"d4ro/internal/wire"
 )
 
 const (
@@ -50,12 +57,35 @@ type Player struct {
 	Name   string
 }
 
-// record is one entry of the "players" table. It never holds a key.
+// MaxApplied is how many applied write_ids a player's record remembers
+// (WIRE.md W4: the last 512).
+const MaxApplied = 512
+
+// WriteId is a STATS_WRITE write_id. In players.json it is 32 lower-case hex
+// characters.
+type WriteId [16]byte
+
+func (w WriteId) MarshalText() ([]byte, error) { return []byte(hex.EncodeToString(w[:])), nil }
+
+func (w *WriteId) UnmarshalText(b []byte) error {
+	r, err := hex.DecodeString(string(b))
+	if err != nil || len(r) != 16 || hex.EncodeToString(r) != string(b) {
+		return fmt.Errorf("applied: %q is not 32 lower-case hex characters", b)
+	}
+	copy(w[:], r)
+	return nil
+}
+
+// record is one entry of the "players" table. It never holds a key. Stats
+// and Applied (Task 5) are left out of the file while empty, so a record
+// written by Task 3's code and one without stats look the same.
 type record struct {
-	Number  uint32 `json:"number"`
-	Xuid    uint64 `json:"xuid"`
-	Name    string `json:"name"`
-	Created string `json:"created,omitempty"`
+	Number  uint32      `json:"number"`
+	Xuid    uint64      `json:"xuid"`
+	Name    string      `json:"name"`
+	Created string      `json:"created,omitempty"`
+	Stats   stats.Views `json:"stats,omitempty"`   // view id -> prop id -> value
+	Applied []WriteId   `json:"applied,omitempty"` // the last 512 applied write_ids, oldest first
 }
 
 // fileData is players.json.
@@ -144,6 +174,19 @@ func validate(d *fileData) error {
 		}
 		if r.Number > d.LastNumber {
 			return fmt.Errorf("%w: last_number %d is below players[%s]", ErrCorrupt, d.LastNumber, k)
+		}
+		if err := stats.Check(r.Stats); err != nil {
+			return fmt.Errorf("%w: players[%s]: stats: %v", ErrCorrupt, k, err)
+		}
+		if len(r.Applied) > MaxApplied {
+			return fmt.Errorf("%w: players[%s]: applied holds %d ids, at most %d", ErrCorrupt, k, len(r.Applied), MaxApplied)
+		}
+		seen := make(map[WriteId]bool, len(r.Applied))
+		for _, a := range r.Applied {
+			if seen[a] {
+				return fmt.Errorf("%w: players[%s]: applied holds %x twice", ErrCorrupt, k, a[:])
+			}
+			seen[a] = true
 		}
 	}
 	if d.LastNumber > MaxNumber {
@@ -286,6 +329,151 @@ func (s *Store) SyncErrors() (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.syncErrs, s.lastSyncErr
+}
+
+// recordOf returns the record of a xuid, or nil. The caller holds mu.
+func (s *Store) recordOf(xuid uint64) *record {
+	if xuid <= XuidBase || xuid-XuidBase > uint64(MaxNumber) {
+		return nil
+	}
+	return s.data.Players[strconv.FormatUint(xuid-XuidBase, 10)]
+}
+
+// ApplyWrite applies a STATS_WRITE from the signed-in player numbered writer
+// and returns its ACK status (WIRE.md W1): 0 applied and saved; 1 the
+// write_id is one of the writer's last 512 (nothing changes); 2 refused, with
+// nothing changed and the write_id not remembered: the xuid is not the
+// writer's own (plan D8), the writer has no record, a PROP breaks a rule of
+// stats.Apply (bad op or type, wrap-around, a sum of another type, more than
+// 64 props in a view or 255 views), the store is closed, or the save failed
+// before the rename. The values and the write_id are saved in one file write.
+func (s *Store) ApplyWrite(writer uint32, w wire.StatsWrite) uint8 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return stats.StatusRefused
+	}
+	r := s.data.Players[strconv.FormatUint(uint64(writer), 10)]
+	if r == nil || w.Xuid != r.Xuid {
+		return stats.StatusRefused
+	}
+	for _, a := range r.Applied {
+		if a == WriteId(w.WriteId) {
+			return stats.StatusAlready
+		}
+	}
+	ns, err := stats.Apply(r.Stats, w.Views)
+	if err != nil {
+		return stats.StatusRefused
+	}
+	keep := r.Applied
+	if len(keep) >= MaxApplied {
+		keep = keep[len(keep)-(MaxApplied-1):]
+	}
+	na := make([]WriteId, 0, len(keep)+1)
+	na = append(append(na, keep...), WriteId(w.WriteId))
+	oldStats, oldApplied := r.Stats, r.Applied
+	r.Stats, r.Applied = ns, na
+	if err := s.save(); err != nil {
+		r.Stats, r.Applied = oldStats, oldApplied
+		return stats.StatusRefused
+	}
+	return stats.StatusDone
+}
+
+// statsReplyFixed is the size of a STATS body without its views.
+var statsReplyFixed = len(wire.Stats{}.Marshal())
+
+// ReadViews answers a STATS_READ: one VIEW per asked view id, in the asked
+// order (at most 255), with 0 props where the player has no row; an unknown
+// xuid gets every view empty. Reads are not limited to the reader's own
+// player. A list that names the same view so often that the STATS reply would
+// not fit one frame is cut at the last view that fits (255 distinct ids always
+// fit: stats.MaxPlayerProps).
+func (s *Store) ReadViews(xuid uint64, views []uint32) []wire.View {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(views) > stats.MaxViews {
+		views = views[:stats.MaxViews]
+	}
+	var st stats.Views
+	if r := s.recordOf(xuid); r != nil && !s.closed {
+		st = r.Stats
+	}
+	out := make([]wire.View, 0, len(views))
+	size := statsReplyFixed
+	for _, v := range views {
+		size += 5 + 12*len(st[v])
+		if size > wire.MaxFrameBody {
+			break
+		}
+		out = append(out, stats.WireView(v, st[v]))
+	}
+	return out
+}
+
+// AllViews returns every stored view of a player, sorted by view id (at most
+// 255): the views WELCOME carries (plan D11, ledger R23).
+func (s *Store) AllViews(xuid uint64) []wire.View {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.recordOf(xuid)
+	if r == nil || s.closed || len(r.Stats) == 0 {
+		return nil
+	}
+	ids := make([]uint32, 0, len(r.Stats))
+	for v := range r.Stats {
+		ids = append(ids, v)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	if len(ids) > stats.MaxViews {
+		ids = ids[:stats.MaxViews]
+	}
+	out := make([]wire.View, len(ids))
+	for i, v := range ids {
+		out[i] = stats.WireView(v, r.Stats[v])
+	}
+	return out
+}
+
+// Board answers a BOARD_READ. The board of (view, rating) holds every player
+// whose view holds the rating prop, ordered by stats.SortBoard (rating
+// descending, ties by the lower number); rank starts at 1 and total counts
+// the whole board. Mode 0 gives rows from startRank, mode 1 the page of rows
+// rows holding xuid's rank (stats.PageStart); each row carries the player's
+// whole view. rows outside 1 to 10, another mode, a start past the end or a
+// player not on the board give a page with no rows.
+func (s *Store) Board(view uint32, rating uint16, mode uint8, startRank uint32, xuid uint64, rows int) wire.BoardPage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	page := wire.BoardPage{ViewId: view, RatingProp: rating}
+	if s.closed {
+		return page
+	}
+	var es []stats.Entry
+	for _, r := range s.data.Players {
+		if p, ok := r.Stats[view][rating]; ok {
+			es = append(es, stats.Entry{Number: r.Number, Rating: p})
+		}
+	}
+	stats.SortBoard(es)
+	page.Total = uint32(len(es))
+	var own uint32
+	for i, e := range es {
+		if XuidBase+uint64(e.Number) == xuid {
+			own = uint32(i + 1)
+		}
+	}
+	start := stats.PageStart(mode, startRank, own, rows, page.Total)
+	if start == 0 {
+		return page
+	}
+	for rank := start; rank <= page.Total && len(page.Rows) < rows; rank++ {
+		r := s.data.Players[strconv.FormatUint(uint64(es[rank-1].Number), 10)]
+		v := stats.WireView(view, r.Stats[view])
+		page.Rows = append(page.Rows, wire.BoardRow{Rank: rank, Xuid: r.Xuid, Name: r.Name, Props: v.Props})
+	}
+	return page
 }
 
 // syncDir makes the rename durable where the system allows it (a directory

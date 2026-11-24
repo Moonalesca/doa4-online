@@ -380,8 +380,8 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 		return nil, err
 	}
 
-	// WELCOME (server seq 2). n_views and n_boards are 0 here (Task 5 adds
-	// the player's views; n_boards is 0 in M1: plan D11, D19).
+	// WELCOME (server seq 2) carries the player's own stored views (plan D11,
+	// ledger R23; at most 255, sorted by view id); n_boards is 0 in M1 (D19).
 	s := &Session{
 		Player:     p,
 		Pubkey:     si.Pubkey,
@@ -395,7 +395,8 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 		recvSeq:    2,
 		sendSeq:    2,
 	}
-	w := wire.Welcome{Number: p.Number, Xuid: p.Xuid, UdpTicket: s.UdpTicket, UdpPort: cfg.UdpPort, HeartbeatS: cfg.HeartbeatS}
+	w := wire.Welcome{Number: p.Number, Xuid: p.Xuid, UdpTicket: s.UdpTicket, UdpPort: cfg.UdpPort, HeartbeatS: cfg.HeartbeatS,
+		Views: st.AllViews(p.Xuid)}
 	if err := wire.WriteFrame(conn, key[:], wire.DirServer, wire.Frame{Type: wire.TypeWelcome, Seq: 2, Body: w.Marshal()}); err != nil {
 		return nil, err
 	}

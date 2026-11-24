@@ -2,15 +2,20 @@ package store
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"d4ro/internal/wire"
 )
 
 func fixedNow() time.Time { return time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC) }
@@ -245,6 +250,24 @@ func TestOpenRefusesABrokenFileAndLeavesIt(t *testing.T) {
 		{"two JSON values", `{"last_number":0,"keys":{},"players":{}}{}`, "more than one"},
 		{"null record", `{"last_number":1,"keys":{},"players":{"1":null}}`, "null"},
 		{"last above the limit", `{"last_number":16777215,"keys":{},"players":{}}`, "last_number"},
+		// Task 5's fields: stats and applied write ids.
+		{"stats view with no props", rec1(`"stats":{"16":{}}`), "no props"},
+		{"stats view null", rec1(`"stats":{"16":null}`), "no props"},
+		{"stats prop type 4", rec1(`"stats":{"16":{"3":{"type":4,"raw":"0500000000000000"}}}`), "type 4"},
+		{"stats prop type 0", rec1(`"stats":{"16":{"3":{"type":0,"raw":"0500000000000000"}}}`), "type 0"},
+		{"stats int32 high bytes", rec1(`"stats":{"16":{"3":{"type":1,"raw":"0500000001000000"}}}`), "high bytes"},
+		{"stats raw upper-case", rec1(`"stats":{"16":{"3":{"type":2,"raw":"0A00000000000000"}}}`), "raw"},
+		{"stats raw short", rec1(`"stats":{"16":{"3":{"type":2,"raw":"0a000000000000"}}}`), "raw"},
+		{"stats view id not a number", rec1(`"stats":{"x":{"3":{"type":2,"raw":"0a00000000000000"}}}`), "players.json"},
+		{"stats prop id above u16", rec1(`"stats":{"16":{"65536":{"type":2,"raw":"0a00000000000000"}}}`), "players.json"},
+		{"stats view of 65 props", rec1(`"stats":{"16":` + propsJSON(65) + `}`), "65 props"},
+		{"stats of 256 views", rec1(`"stats":` + viewsJSON(256)), "256 views"},
+		{"stats of 5351 props", rec1(`"stats":` + manyPropsJSON(5351)), "5351 props"},
+		{"applied id not hex", rec1(`"applied":["zz` + strings.Repeat("0", 30) + `"]`), "applied"},
+		{"applied id upper-case", rec1(`"applied":["AA` + strings.Repeat("0", 30) + `"]`), "applied"},
+		{"applied id of 15 bytes", rec1(`"applied":["` + strings.Repeat("0", 30) + `"]`), "applied"},
+		{"applied ids repeated", rec1(`"applied":["` + appliedHex(1) + `","` + appliedHex(1) + `"]`), "applied"},
+		{"applied 513 ids", rec1(`"applied":` + appliedJSON(513)), "applied"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -269,6 +292,164 @@ func TestOpenRefusesABrokenFileAndLeavesIt(t *testing.T) {
 				t.Errorf("Open wrote players.json.tmp: %v", err)
 			}
 		})
+	}
+}
+
+// rec1 is a valid file of one player whose record also holds extra.
+func rec1(extra string) string {
+	return `{"last_number":1,"keys":{},"players":{"1":{"number":1,"xuid":2533274790395905,"name":"A",` + extra + `}}}`
+}
+
+func propsJSON(n int) string {
+	var b strings.Builder
+	b.WriteString("{")
+	for i := 1; i <= n; i++ {
+		if i > 1 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `"%d":{"type":2,"raw":"0100000000000000"}`, i)
+	}
+	return b.String() + "}"
+}
+
+func viewsJSON(n int) string {
+	var b strings.Builder
+	b.WriteString("{")
+	for i := 1; i <= n; i++ {
+		if i > 1 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `"%d":{"1":{"type":2,"raw":"0100000000000000"}}`, i)
+	}
+	return b.String() + "}"
+}
+
+// manyPropsJSON is views of 64 props (the last one fewer) holding total props.
+func manyPropsJSON(total int) string {
+	var b strings.Builder
+	b.WriteString("{")
+	for v := 1; total > 0; v++ {
+		n := min(total, 64)
+		total -= n
+		if v > 1 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `"%d":%s`, v, propsJSON(n))
+	}
+	return b.String() + "}"
+}
+
+func appliedHex(i int) string { return fmt.Sprintf("%032x", i) }
+
+func appliedJSON(n int) string {
+	var b strings.Builder
+	b.WriteString("[")
+	for i := 1; i <= n; i++ {
+		if i > 1 {
+			b.WriteString(",")
+		}
+		b.WriteString(`"` + appliedHex(i) + `"`)
+	}
+	return b.String() + "]"
+}
+
+// The accept edges of the new rules: 64 props, 255 views, 512 ids, and a file
+// holding all of them opens.
+func TestOpenAcceptsStatsAtTheirLimits(t *testing.T) {
+	for _, c := range []string{
+		rec1(`"stats":{"16":` + propsJSON(64) + `}`),
+		rec1(`"stats":` + viewsJSON(255)),
+		rec1(`"applied":` + appliedJSON(512)),
+		rec1(`"stats":` + manyPropsJSON(5350)),
+		rec1(`"stats":{"16":{"3":{"type":1,"raw":"fbffffff00000000"},"4":{"type":3,"raw":"000000000000f8ff"}}},"applied":[]`),
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "players.json"), []byte(c), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s, err := Open(dir, fixedNow)
+		if err != nil {
+			t.Errorf("Open refused a file at the limits: %v\n%.200s", err, c)
+			continue
+		}
+		s.Close()
+	}
+}
+
+func i64Prop(pid uint16, op uint8, v int64) wire.Prop {
+	p := wire.Prop{PropId: pid, Op: op, Type: 2}
+	binary.LittleEndian.PutUint64(p.Raw[:], uint64(v))
+	return p
+}
+
+// A file written by Task 3's code (testdata/task3_players.json, made by
+// signing in kA then kB with the code at 993af1c) loads, takes stats, and
+// reopens with them.
+func TestTask3FileLoads(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("testdata", "task3_players.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(src, []byte("stats")) || bytes.Contains(src, []byte("applied")) {
+		t.Fatalf("the fixture already holds the new fields: it is not Task 3's format")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "players.json"), src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := mustOpen(t, dir)
+	wantPlayer(t, signIn(t, s, kA, "KASUMI"), 1, "KASUMI")
+	wantPlayer(t, signIn(t, s, kB, "HAYATE"), 2, "HAYATE")
+	if vs := s.AllViews(XuidBase + 1); len(vs) != 0 {
+		t.Errorf("a Task 3 record has views %+v", vs)
+	}
+	w := wire.StatsWrite{WriteId: [16]byte{1}, Xuid: XuidBase + 2, Views: []wire.View{{ViewId: 16, Props: []wire.Prop{i64Prop(3, 1, 10)}}}}
+	if st := s.ApplyWrite(2, w); st != 0 {
+		t.Fatalf("ApplyWrite on a Task 3 record: status %d", st)
+	}
+	s.Close()
+
+	s = mustOpen(t, dir)
+	defer s.Close()
+	want := []wire.View{{ViewId: 16, Props: []wire.Prop{i64Prop(3, 0, 10)}}}
+	if got := s.AllViews(XuidBase + 2); !reflect.DeepEqual(got, want) {
+		t.Errorf("after reopen AllViews(2) = %+v, want %+v", got, want)
+	}
+	if st := s.ApplyWrite(2, w); st != 1 {
+		t.Errorf("the id after reopen: status %d, want 1", st)
+	}
+	wantPlayer(t, signIn(t, s, kC, "HITOMI"), 3, "HITOMI") // last_number kept
+	// The record of player 1 (no stats) keeps Task 3's fields only.
+	rec := readFile(t, dir)["players"].(map[string]any)["1"].(map[string]any)
+	if _, has := rec["stats"]; has {
+		t.Errorf("a record without stats writes \"stats\": %v", rec)
+	}
+	if _, has := rec["applied"]; has {
+		t.Errorf("a record without writes writes \"applied\": %v", rec)
+	}
+}
+
+// The file form of the new fields: stats as view -> prop -> {type, raw hex},
+// applied as lower-case hex ids, oldest first.
+func TestStatsFileForm(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	signIn(t, s, kA, "KASUMI")
+	for i, v := range []int64{-2, 12} {
+		w := wire.StatsWrite{WriteId: [16]byte{0xAB, byte(i)}, Xuid: XuidBase + 1, Views: []wire.View{{ViewId: 16, Props: []wire.Prop{i64Prop(3, 1, v)}}}}
+		if st := s.ApplyWrite(1, w); st != 0 {
+			t.Fatalf("write %d: status %d", i, st)
+		}
+	}
+	s.Close()
+	rec := readFile(t, dir)["players"].(map[string]any)["1"].(map[string]any)
+	b, _ := json.Marshal(rec["stats"])
+	if got, want := string(b), `{"16":{"3":{"raw":"0a00000000000000","type":2}}}`; got != want {
+		t.Errorf("stats = %s, want %s", got, want)
+	}
+	b, _ = json.Marshal(rec["applied"])
+	if got, want := string(b), `["ab000000000000000000000000000000","ab010000000000000000000000000000"]`; got != want {
+		t.Errorf("applied = %s, want %s", got, want)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -359,6 +360,61 @@ func TestHandshakeGoodClient(t *testing.T) {
 	f, err = wire.ReadFrame(conn, c.key[:], wire.DirServer, 3)
 	if err != nil || f.Type != wire.TypePong {
 		t.Fatalf("client read = (%+v, %v), want PONG seq 3", f, err)
+	}
+}
+
+// WELCOME carries the player's own stored views, sorted by view id (plan D11,
+// ledger R23); a new player gets 0 views while other players hold stats.
+func TestWelcomeCarriesOwnViews(t *testing.T) {
+	e := newEnv(t)
+	conn, _, res := e.start()
+	c := newClient(t, conn, 0x30)
+
+	// c's key is known with stats before it signs in; player 2 holds stats too.
+	p, err := e.st.SignIn(c.pub(), "KASUMI")
+	if err != nil || p.Number != 1 {
+		t.Fatalf("SignIn = (%+v, %v)", p, err)
+	}
+	q, err := e.st.SignIn([32]byte{0xEE}, "OTHER")
+	if err != nil || q.Number != 2 {
+		t.Fatalf("SignIn = (%+v, %v)", q, err)
+	}
+	prop := func(id uint16, op uint8, v byte) wire.Prop {
+		return wire.Prop{PropId: id, Op: op, Type: 2, Raw: [8]byte{v}}
+	}
+	w1 := wire.StatsWrite{WriteId: [16]byte{1}, Xuid: p.Xuid, Views: []wire.View{
+		{ViewId: 7, Props: []wire.Prop{prop(9, 0, 42)}},
+		{ViewId: 3, Props: []wire.Prop{prop(5, 1, 6), prop(1, 0, 4)}},
+	}}
+	if st := e.st.ApplyWrite(1, w1); st != 0 {
+		t.Fatalf("ApplyWrite 1: status %d", st)
+	}
+	w2 := wire.StatsWrite{WriteId: [16]byte{1}, Xuid: q.Xuid, Views: []wire.View{{ViewId: 5, Props: []wire.Prop{prop(1, 0, 77)}}}}
+	if st := e.st.ApplyWrite(2, w2); st != 0 {
+		t.Fatalf("ApplyWrite 2: status %d", st)
+	}
+
+	w := c.signInFully(e, "KASUMI")
+	if r := <-res; r.err != nil {
+		t.Fatalf("Handshake: %v", r.err)
+	}
+	want := []wire.View{
+		{ViewId: 3, Props: []wire.Prop{prop(1, 0, 4), prop(5, 0, 6)}},
+		{ViewId: 7, Props: []wire.Prop{prop(9, 0, 42)}},
+	}
+	if w.Number != 1 || !reflect.DeepEqual(w.Views, want) || len(w.Boards) != 0 {
+		t.Errorf("WELCOME number %d views %+v boards %d, want 1, %+v, 0", w.Number, w.Views, len(w.Boards), want)
+	}
+
+	// A new key: number 3, no views.
+	conn3, _, res3 := e.start()
+	c3 := newClient(t, conn3, 0x50)
+	w = c3.signInFully(e, "HITOMI")
+	if r := <-res3; r.err != nil {
+		t.Fatalf("Handshake: %v", r.err)
+	}
+	if w.Number != 3 || len(w.Views) != 0 {
+		t.Errorf("new player's WELCOME number %d views %+v, want 3 and none", w.Number, w.Views)
 	}
 }
 
