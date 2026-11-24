@@ -1,6 +1,7 @@
 @echo off
 rem Builds and runs the colour generator host test (the Alpha-152 recolour, doa4_colourgen_alpha.cpp; the Spartan-458
-rem repaint, doa4_colourgen_spartan.cpp; DXT1 and tiling, doa4_colourgen_dxt.cpp) with clang-cl (no CMake), under the
+rem repaint, doa4_colourgen_spartan.cpp; DXT1 and tiling, doa4_colourgen_dxt.cpp; the teleport light recolour,
+rem doa4_colourgen_light.cpp) with clang-cl (no CMake), under the
 rem converter's floating-point flags for every translation unit (x86-64-v2 with FMA switched off, no contraction, no
 rem fast-math, no errno). The generator objects and the converter objects they link (num, tpr) go to
 rem %TEMP%\doa4_colourgen_test\obj\, where suitconv_fp_scan.py scans them before the test runs: the scan's folder search
@@ -31,7 +32,7 @@ if exist "%OUT%\obj\doa4_colourgen_*.obj" del /q "%OUT%\obj\doa4_colourgen_*.obj
 for %%f in (doa4_gamefiles doa4_xdvdfs doa4_colour_costumes doa4_colour_make doa4_suits_manifest doa4_tweaks doa4_afs_overlay doa4_costumes colourgen_host_test) do if exist "%OUT%\testobj\%%f.obj" del /q "%OUT%\testobj\%%f.obj"
 if exist "%OUT%\colourgen_host_test.exe" del /q "%OUT%\colourgen_host_test.exe"
 type nul > "%LOG%"
-for %%f in (doa4_suitconv_num doa4_suitconv_tpr doa4_colourgen_alpha doa4_colourgen_spartan doa4_colourgen_dxt) do (
+for %%f in (doa4_suitconv_num doa4_suitconv_tpr doa4_colourgen_alpha doa4_colourgen_spartan doa4_colourgen_dxt doa4_colourgen_light) do (
   clang-cl %CXXFLAGS% /c "%SRC%\%%f.cpp" /Fo"%OUT%\obj\%%f.obj" >> "%LOG%" 2>&1 || goto failed
 )
 clang-cl %CXXFLAGS% /c "%SRC%\doa4_gamefiles.cpp" /Fo"%OUT%\testobj\doa4_gamefiles.obj" >> "%LOG%" 2>&1

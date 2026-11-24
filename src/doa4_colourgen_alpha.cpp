@@ -37,12 +37,6 @@ int RoundHalfEven(double x) {
   return t;
 }
 
-bool InDomain(const AlphaRecipe& r) {
-  // written so that NaN fails every test
-  return r.hue >= 0.0 && r.hue <= 360.0 && r.spread >= -1.0 && r.spread <= 1.0 && r.sat >= 0.0 &&
-         r.sat < std::numeric_limits<double>::infinity();
-}
-
 class Refusal : public std::runtime_error {
  public:
   using std::runtime_error::runtime_error;
@@ -113,6 +107,19 @@ void RunJob(void* ctx) {
 }
 
 }  // namespace
+
+bool AlphaRecipeInDomain(const AlphaRecipe& r) {
+  // written so that NaN fails every test
+  return r.hue >= 0.0 && r.hue <= 360.0 && r.spread >= -1.0 && r.spread <= 1.0 && r.sat >= 0.0 &&
+         r.sat < std::numeric_limits<double>::infinity();
+}
+
+std::optional<AlphaRecipe> AlphaRecipeFor(std::string_view slot) {
+  if (slot == "alpha_red") return kAlphaRed;
+  if (slot == "alpha_blue") return kAlphaBlue;
+  if (slot == "alpha_lilac") return kAlphaLilac;
+  return std::nullopt;
+}
 
 uint16_t AlphaRecolour565(uint16_t c, const AlphaRecipe& rc) {
   const int r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
@@ -200,7 +207,7 @@ uint16_t AlphaRecolour565(uint16_t c, const AlphaRecipe& rc) {
 
 std::optional<Bytes> MakeAlpha(std::span<const uint8_t> source, const AlphaRecipe& r, std::string* why) {
   try {
-    if (!InDomain(r)) Refuse("recipe outside 0 <= hue <= 360, -1 <= spread <= 1, 0 <= sat < inf");
+    if (!AlphaRecipeInDomain(r)) Refuse("recipe outside 0 <= hue <= 360, -1 <= spread <= 1, 0 <= sat < inf");
     Job job{source, &r, {}};
     suitconv::num::RunUnderConvertEnv(&RunJob, &job);
     return std::move(job.out);

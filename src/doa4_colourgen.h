@@ -5,6 +5,7 @@
 //
 // Alpha-152 effect recolour: the two RGB565 colour endpoints of every DXT5 block of textures 0..120 of the effect
 // texture file get a new hue; alpha blocks, index bits and everything else in the file keep their bytes.
+// Alpha-152 teleport light (doa4_colourgen_light.cpp): the same recolour on the DXT1 light textures of efc0.tpr.
 // Spartan-458 armour repaint (doa4_colourgen_spartan.cpp, with the DXT1 codec and tiling of doa4_colourgen_dxt.cpp):
 // see the second half of this header.
 
@@ -40,6 +41,25 @@ uint16_t AlphaRecolour565(uint16_t c, const AlphaRecipe& r);
 // why may be null. Nothing is thrown: a malformed file, an exception of the reader or a recipe outside the domain
 // above gives nullopt and the reason.
 std::optional<Bytes> MakeAlpha(std::span<const uint8_t> source, const AlphaRecipe& r, std::string* why);
+
+// The domain above: 0 <= hue <= 360, -1 <= spread <= 1, 0 <= sat < infinity (NaN fails). MakeAlpha and
+// RecolourLightDxt1 refuse a recipe outside it.
+bool AlphaRecipeInDomain(const AlphaRecipe& r);
+
+// The Alpha recipe of a slot name: "alpha_red" -> kAlphaRed, "alpha_blue" -> kAlphaBlue, "alpha_lilac" -> kAlphaLilac;
+// any other name (matched exactly) -> nullopt.
+std::optional<AlphaRecipe> AlphaRecipeFor(std::string_view slot);
+
+// Alpha-152's teleport light (doa4_colourgen_light.cpp): the two DXT1 textures of the shared effect file efc0.tpr
+// recoloured with an Alpha recipe. `blocks` holds 8-byte DXT1 blocks in the file's byte order: the endpoint words c0
+// and c1 big-endian at +0 and +2, the index bytes at +4..+7. Per block: n0, n1 = AlphaRecolour565 of c0, c1; the block
+// is four-colour when c0 > c1. A four-colour block whose n0 == n1 gets n0 += 1 when n0's blue field is below 31, then
+// n1 -= 1 if the two are still equal. When (n0 > n1) differs from the block's mode the two are swapped and every 2-bit
+// index remapped (four-colour: p ^ 1; three-colour: p ^ 1 for p < 2, 2 and 3 kept). False, and nothing written, when
+// the size is not a multiple of 8 or the recipe is outside AlphaRecipeInDomain. Works in place under the converter's
+// floating-point control word (num::RunUnderConvertEnv), so any thread may call it; callers pass a copy of the game's
+// bytes, never the source.
+bool RecolourLightDxt1(std::span<uint8_t> blocks, const AlphaRecipe& r);
 
 // ---------------------------------------------------------------- Spartan-458 armour repaint
 // Twelve paint textures of a Spartan costume file (DXT1, tiled, 16-bit swapped) are decoded, every texel repainted
