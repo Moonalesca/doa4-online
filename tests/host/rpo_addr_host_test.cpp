@@ -6,7 +6,8 @@
 // b[9] = port & 0xFF, so 1000 is 03 E8).
 //
 // Wrong versions these fixtures exclude: a little-endian address or port (n = 0x010203 has three different bytes;
-// the port literal is 03 E8); the platform byte rp::XnAddrBytes writes at 32 (W3: zero); the proof's 0xCC abEnet; an
+// the port literal is 03 E8); a platform byte at 32 left 0 (W3 after ledger R67: 1, as rp::XnAddrBytes writes it at
+// rp_rules.cpp:108; a record with 0 there is refused); the proof's 0xCC abEnet; an
 // inverse that reads only the low 32 bits of a xuid (base + 0x100000001 would give 1) or only the low 24 bits of an
 // address (11.1.2.3); a ValidNumber that checks only the low byte (0x01000001), only the range (0x0102FF), or the bound
 // one off at either edge (0xFFFFFE accepted, 0xFFFFFF refused); an XNADDR inverse that checks only ina (each other
@@ -53,7 +54,9 @@ int main() {
                           0x03, 0xE8,                                 // 8-9 wPortOnline 1000, rp::XnAddrBytes order
                           0x02, 0x44, 0x34, 0x01, 0x02, 0x03,         // 10-15 abEnet
                           0x00, 0x01, 0x02, 0x03,                     // 16-19 abOnline: n big-endian
-                          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};  // 20-35 zero
+                          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,         // 20-31 zero
+                          0x01,                                       // 32 platform type: 1 (R67, rp_rules.cpp:108)
+                          0, 0, 0};                                   // 33-35 zero
     CHECK(XnAddrOf(n) == want);
     CHECK(NumberOfXuid(0x0009000000010203ull) == std::optional<uint32_t>(n));
     CHECK(NumberOfGameAddress(0x0A010203u) == std::optional<uint32_t>(n));
@@ -68,7 +71,7 @@ int main() {
     CHECK(GameAddressOf(n) == 0x0AABCDEFu);
     const Bytes36 want = {0x0A, 0xAB, 0xCD, 0xEF, 0x0A, 0xAB, 0xCD, 0xEF, 0x03, 0xE8, 0x02, 0x44,
                           0x34, 0xAB, 0xCD, 0xEF, 0x00, 0xAB, 0xCD, 0xEF, 0,    0,    0,    0,
-                          0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0};
+                          0,    0,    0,    0,    0,    0,    0,    0,    1,    0,    0,    0};  // 32 = 1
     CHECK(XnAddrOf(n) == want);
     CHECK(Inv(want) == std::optional<uint32_t>(n));
     CHECK(NumberOfXuid(0x0009000000ABCDEFull) == std::optional<uint32_t>(n));
@@ -181,8 +184,9 @@ int main() {
       CHECK(!Inv(b).has_value());
     }
     {
-      Bytes36 b = good;  // the platform byte rp::XnAddrBytes writes at 32
-      b[32] = 1;
+      Bytes36 b = good;  // the platform byte left at 0 (W3 after R67: 1, as rp::XnAddrBytes)
+      CHECK(good[32] == 1);
+      b[32] = 0;
       CHECK(!Inv(b).has_value());
     }
     {

@@ -47,7 +47,8 @@ std::array<uint8_t, 36> XnAddrOf(uint32_t n) {
   b[13] = uint8_t(n >> 16);
   b[14] = uint8_t(n >> 8);
   b[15] = uint8_t(n);
-  put32(16, n);  // abOnline: n big-endian, then 16 zero bytes (20-35)
+  put32(16, n);  // abOnline: n big-endian; 20-31 stay 0
+  b[32] = 1;     // platform type Xbox 360, as rp::XnAddrBytes (rp_rules.cpp:108; ledger R67); 33-35 stay 0
   return b;
 }
 

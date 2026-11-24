@@ -6,7 +6,8 @@
 // - game address = 10.b2.b1.b0 (b2 = bits 16-23 of n, b0 = bits 0-7), held in host order as 0x0A000000 | n; port 1000;
 // - XNADDR (36 bytes): ina and inaOnline = the game address (big-endian, as rp::XnAddrBytes writes its addresses),
 //   wPortOnline = 1000 (big-endian, rp::XnAddrBytes's port order: 03 E8), abEnet = 02 44 34 b2 b1 b0, abOnline = n as 4
-//   big-endian bytes then 16 zero bytes.
+//   big-endian bytes, then 12 zero bytes, then byte 32 (platform type) = 1 as rp::XnAddrBytes writes it (ledger R67),
+//   then 3 zero bytes.
 //
 // The forward functions are formulas, meaningful for a ValidNumber only. Every inverse gives nullopt unless its input
 // is exactly the value the forward function gives for a ValidNumber: NumberOfXuid and NumberOfGameAddress check the
