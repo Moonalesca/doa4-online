@@ -97,6 +97,7 @@ set(DEADORALIVE4_SOURCES
     src/retail/rp_live.cpp
     src/retail/rp_gap.cpp
     src/retail/rp_hash.cpp
+    src/retail/rpo_crypto.cpp
 )
 
 if(WIN32)
@@ -140,7 +141,13 @@ add_library(miniupnpc STATIC
 target_include_directories(miniupnpc PUBLIC ${DOA4_UPNP}/include PRIVATE ${DOA4_UPNP} ${DOA4_UPNP}/src)
 target_compile_definitions(miniupnpc PUBLIC MINIUPNP_STATICLIB PRIVATE _WIN32_WINNT=0x0601 _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(miniupnpc PUBLIC ws2_32 iphlpapi)
-target_link_libraries(dead_or_alive_4 PRIVATE gekkonet miniupnpc ws2_32 iphlpapi winhttp bcrypt)
+# Real online: Monocypher 4.0.2 (CC0 or BSD-2, from monocypher.org; third_party/monocypher/VERSION.txt) for the request
+# side's handshake and frame macs (src/retail/rpo_crypto.cpp): RFC 8032 Ed25519 and HMAC-SHA-512 from its optional
+# monocypher-ed25519.c, X25519 from monocypher.c.
+set(DOA4_MONO ${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher)
+add_library(monocypher STATIC ${DOA4_MONO}/monocypher.c ${DOA4_MONO}/monocypher-ed25519.c)
+target_include_directories(monocypher PUBLIC ${DOA4_MONO})
+target_link_libraries(dead_or_alive_4 PRIVATE gekkonet miniupnpc monocypher ws2_32 iphlpapi winhttp bcrypt)
 
 # Local build fix: the ReXGlue SDK at v0.8.0 does not pass ImGui's headers on to the
 # game target (src/doa4_diag_overlay.cpp includes <imgui.h>); ImGui itself is
