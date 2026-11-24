@@ -1349,6 +1349,31 @@ static void P22() {
     CHECK(m == StatsMiss::kUnreadable);
     if (got) std::printf("  P22: partial lock read %zu keys\n", got->size());
   }
+  // final review m7 (#0867): the third outcome of I1, a partial read cut in the MIDDLE of a line: 10 lines of 8000
+  // bytes, so the reader's first 65536-byte chunk ends inside line 9; the rest locked, so the second chunk's read
+  // fails. Unreadable (retried), as a short read, never kMalformed ("no final LF" is what a parse of the 65536 bytes
+  // would say): a reader that parses before its size check fails here only.
+  const uint64_t kD = 0x00090000000000F1ull;
+  const fs::path mp = d / "stats" / "00090000000000F1" / "0000000E.txt";
+  std::string cut;
+  for (int i = 0; i < 10; ++i) cut += "k" + std::to_string(i) + "=" + std::string(7996, char('a' + i)) + "\n";
+  Spit(mp, cut);
+  CHECK(cut.size() == 10 * 8000u && cut[65535] != '\n' && cut.rfind('\n', 65535) == 63999u);  // precondition: mid-line
+  m = StatsMiss::kUnreadable;
+  const std::optional<Record> all = s.ReadStats(kD, 0x0E, &m);
+  CHECK(all && all->size() == 10 && m == StatsMiss::kNone);  // control: all 10 keys without the lock
+  {
+    RangeLock lock(mp, 65536, 1u << 20);
+    CHECK(lock.locked);
+    const size_t before = lines.Size();
+    m = StatsMiss::kNone;
+    const std::optional<Record> got = s.ReadStats(kD, 0x0E, &m);
+    CHECK(!got);  // NOT a record
+    CHECK(m == StatsMiss::kUnreadable);  // NOT kMalformed
+    if (got || m != StatsMiss::kUnreadable) std::printf("  P22: mid-line lock read miss %d\n", int(m));
+    CHECK(lines.Size() == before + 1 && lines.Count("stats/00090000000000F1/0000000E.txt", "cannot be read") == 1 &&
+          lines.Count("stats/00090000000000F1/0000000E.txt", "malformed") == 0);
+  }
 }
 
 static void Run(const char* name, void (*fn)()) {
