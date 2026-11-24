@@ -724,3 +724,93 @@ func TestSignedMessages(t *testing.T) {
 		t.Errorf("signin signed message %x", got)
 	}
 }
+
+// ---- ruling R6: counts bounded only by their u8 width ------------------------
+
+func roomsN(n int) []RoomEntry {
+	r := make([]RoomEntry, n)
+	for i := range r {
+		r[i] = RoomEntry{Sid: a8(byte(i)), HostNumber: uint32(i + 1)}
+	}
+	return r
+}
+
+func viewsN(n int) []View {
+	v := make([]View, n)
+	for i := range v {
+		v[i] = View{ViewId: uint32(i + 1)}
+	}
+	return v
+}
+
+func pagesN(n int) []BoardPage {
+	p := make([]BoardPage, n)
+	for i := range p {
+		p[i] = BoardPage{ViewId: uint32(i + 1)}
+	}
+	return p
+}
+
+func TestU8CountsAtTheirWidth(t *testing.T) {
+	// ROOM_LIST count is not capped at ROOM_SEARCH's 25: 26 and 255 decode.
+	for _, n := range []int{26, 255} {
+		m := RoomList{Req: 7, Rooms: roomsN(n)}
+		got, err := UnmarshalRoomList(m.Marshal())
+		if err != nil || len(got.Rooms) != n || !reflect.DeepEqual(got, m) {
+			t.Errorf("ROOM_LIST count %d: %d rooms, %v", n, len(got.Rooms), err)
+		}
+	}
+	// The other u8-width counts at 255 decode too.
+	if got, err := UnmarshalStats(Stats{Req: 1, Views: viewsN(255)}.Marshal()); err != nil || len(got.Views) != 255 {
+		t.Errorf("STATS n_views 255: %v", err)
+	}
+	if got, err := UnmarshalStatsRead(StatsRead{Xuid: 1, ViewIds: make([]uint32, 255)}.Marshal()); err != nil || len(got.ViewIds) != 255 {
+		t.Errorf("STATS_READ n 255: %v", err)
+	}
+	if got, err := UnmarshalWelcome(Welcome{Number: 1, Boards: pagesN(255)}.Marshal()); err != nil || len(got.Boards) != 255 {
+		t.Errorf("WELCOME n_boards 255: %v", err)
+	}
+	// 256 entries cannot be written: Marshal panics naming the field (a bare
+	// uint8(len) would wrap the count to 0 and send a malformed message).
+	cases := []struct {
+		name, field string
+		m           encoder
+	}{
+		{"ROOM_LIST count", "count", RoomList{Req: 1, Rooms: roomsN(256)}},
+		{"WELCOME n_views", "n_views", Welcome{Number: 1, Views: viewsN(256)}},
+		{"STATS_WRITE n_views", "n_views", StatsWrite{Xuid: 1, Views: viewsN(256)}},
+		{"STATS n_views", "n_views", Stats{Req: 1, Views: viewsN(256)}},
+		{"STATS_READ n", "n", StatsRead{Xuid: 1, ViewIds: make([]uint32, 256)}},
+		{"WELCOME n_boards", "n_boards", Welcome{Number: 1, Boards: pagesN(256)}},
+	}
+	for _, c := range cases {
+		if p := marshalPanics(c.m); !strings.Contains(p, "Marshal: "+c.field+":") {
+			t.Errorf("%s with 256 entries: panic %q, want one naming %q", c.name, p, c.field)
+		}
+	}
+}
+
+// ---- ruling R6: enum fields decode at any value -------------------------------
+
+func TestEnumFieldsDecodeAnyValue(t *testing.T) {
+	signin := Signin{Pubkey: a32(1), Name: "p", HasFp: 200, Fp: a32(2), Sig: a64(3)}
+	if got, err := UnmarshalSignin(signin.Marshal()); err != nil || got.HasFp != 200 || !reflect.DeepEqual(got, signin) {
+		t.Errorf("SIGNIN has_fp 200: %#v %v", got, err)
+	}
+	br := BoardRead{ViewId: 1, RatingProp: 2, Mode: 200, StartRank: 3, Xuid: 4, Rows: 5}
+	if got, err := UnmarshalBoardRead(br.Marshal()); err != nil || got.Mode != 200 || !reflect.DeepEqual(got, br) {
+		t.Errorf("BOARD_READ mode 200: %#v %v", got, err)
+	}
+	gone := RoomGone{Sid: a8(1), Reason: 200}
+	if got, err := UnmarshalRoomGone(gone.Marshal()); err != nil || got.Reason != 200 || !reflect.DeepEqual(got, gone) {
+		t.Errorf("ROOM_GONE reason 200: %#v %v", got, err)
+	}
+	st := Stats{Req: 1, Views: []View{{ViewId: 2, Props: []Prop{{PropId: 3, Op: 200, Type: 201, Raw: a8(4)}}}}}
+	got, err := UnmarshalStats(st.Marshal())
+	if err != nil || !reflect.DeepEqual(got, st) {
+		t.Fatalf("PROP op 200 type 201: %#v %v", got, err)
+	}
+	if p := got.Views[0].Props[0]; p.Op != 200 || p.Type != 201 {
+		t.Errorf("PROP op %d type %d, want 200 and 201", p.Op, p.Type)
+	}
+}
