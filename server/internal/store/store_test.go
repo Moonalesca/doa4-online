@@ -404,8 +404,8 @@ func TestTask3FileLoads(t *testing.T) {
 		t.Errorf("a Task 3 record has views %+v", vs)
 	}
 	w := wire.StatsWrite{WriteId: [16]byte{1}, Xuid: XuidBase + 2, Views: []wire.View{{ViewId: 16, Props: []wire.Prop{i64Prop(3, 1, 10)}}}}
-	if st := s.ApplyWrite(2, w); st != 0 {
-		t.Fatalf("ApplyWrite on a Task 3 record: status %d", st)
+	if st, err := s.ApplyWrite(2, w); st != 0 || err != nil {
+		t.Fatalf("ApplyWrite on a Task 3 record: (%d, %v)", st, err)
 	}
 	s.Close()
 
@@ -415,8 +415,8 @@ func TestTask3FileLoads(t *testing.T) {
 	if got := s.AllViews(XuidBase + 2); !reflect.DeepEqual(got, want) {
 		t.Errorf("after reopen AllViews(2) = %+v, want %+v", got, want)
 	}
-	if st := s.ApplyWrite(2, w); st != 1 {
-		t.Errorf("the id after reopen: status %d, want 1", st)
+	if st, err := s.ApplyWrite(2, w); st != 1 || err != nil {
+		t.Errorf("the id after reopen: (%d, %v), want 1", st, err)
 	}
 	wantPlayer(t, signIn(t, s, kC, "HITOMI"), 3, "HITOMI") // last_number kept
 	// The record of player 1 (no stats) keeps Task 3's fields only.
@@ -437,8 +437,8 @@ func TestStatsFileForm(t *testing.T) {
 	signIn(t, s, kA, "KASUMI")
 	for i, v := range []int64{-2, 12} {
 		w := wire.StatsWrite{WriteId: [16]byte{0xAB, byte(i)}, Xuid: XuidBase + 1, Views: []wire.View{{ViewId: 16, Props: []wire.Prop{i64Prop(3, 1, v)}}}}
-		if st := s.ApplyWrite(1, w); st != 0 {
-			t.Fatalf("write %d: status %d", i, st)
+		if st, err := s.ApplyWrite(1, w); st != 0 || err != nil {
+			t.Fatalf("write %d: (%d, %v)", i, st, err)
 		}
 	}
 	s.Close()

@@ -80,8 +80,21 @@ func pF64(pid uint16, op uint8, v float64) wire.Prop {
 
 func view(vid uint32, ps ...wire.Prop) wire.View { return wire.View{ViewId: vid, Props: ps} }
 
+// statusError is what apply reports for a call that returned an error: not a
+// WIRE.md status, so every wantStatus of a decided outcome fails on it.
+const statusError = 255
+
+// apply calls ApplyWrite and folds a non-nil error into statusError.
+func apply(s *store.Store, writer uint32, w wire.StatsWrite) uint8 {
+	st, err := s.ApplyWrite(writer, w)
+	if err != nil {
+		return statusError
+	}
+	return st
+}
+
 func write(s *store.Store, writer uint32, wid int, views ...wire.View) uint8 {
-	return s.ApplyWrite(writer, wire.StatsWrite{WriteId: id(wid), Xuid: xuidOf(writer), Views: views})
+	return apply(s, writer, wire.StatsWrite{WriteId: id(wid), Xuid: xuidOf(writer), Views: views})
 }
 
 func wantStatus(t *testing.T, what string, got, want uint8) {
@@ -271,7 +284,7 @@ func TestWriteForAnotherPlayerRefused(t *testing.T) {
 	defer s.Close()
 	players(t, s, "KASUMI", "HAYATE")
 	w := wire.StatsWrite{WriteId: id(9), Xuid: xuidOf(2), Views: []wire.View{view(vA, pI64(3, 1, 5))}}
-	wantStatus(t, "1 writes 2's xuid", s.ApplyWrite(1, w), 2)
+	wantStatus(t, "1 writes 2's xuid", apply(s, 1, w), 2)
 	for _, n := range []uint32{1, 2} {
 		if vs := s.AllViews(xuidOf(n)); len(vs) != 0 {
 			t.Errorf("player %d holds %+v after a refused write", n, vs)
@@ -279,17 +292,17 @@ func TestWriteForAnotherPlayerRefused(t *testing.T) {
 	}
 	// A number with no record cannot write either, even its own xuid.
 	w3 := wire.StatsWrite{WriteId: id(9), Xuid: xuidOf(3), Views: w.Views}
-	wantStatus(t, "3 (no record) writes its own xuid", s.ApplyWrite(3, w3), 2)
+	wantStatus(t, "3 (no record) writes its own xuid", apply(s, 3, w3), 2)
 	// The id was not remembered: the same id for 1's own xuid applies.
 	w.Xuid = xuidOf(1)
-	wantStatus(t, "the same id, own xuid", s.ApplyWrite(1, w), 0)
+	wantStatus(t, "the same id, own xuid", apply(s, 1, w), 0)
 	wantI64(t, s, xuidOf(1), vA, 3, 5)
 	if vs := s.AllViews(xuidOf(2)); len(vs) != 0 {
 		t.Errorf("player 2 holds %+v", vs)
 	}
 	// Ids are per player: 2 may use id 9 too.
 	w2 := wire.StatsWrite{WriteId: id(9), Xuid: xuidOf(2), Views: w.Views}
-	wantStatus(t, "2 with the same id", s.ApplyWrite(2, w2), 0)
+	wantStatus(t, "2 with the same id", apply(s, 2, w2), 0)
 	wantI64(t, s, xuidOf(2), vA, 3, 5)
 }
 
@@ -603,16 +616,31 @@ func TestFailedSaveLeavesNothing(t *testing.T) {
 	if err := os.Mkdir(tmp, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	wantStatus(t, "write during a failing save", write(s, 1, 2, view(vA, pI64(3, 1, 5)), view(vB, pI64(1, 0, 1))), 2)
+	// Ruling R27: a save failure is an error, never a status (a status 2
+	// would make the game drop a write the disk lost).
+	w := wire.StatsWrite{WriteId: id(2), Xuid: xuidOf(1), Views: []wire.View{view(vA, pI64(3, 1, 5)), view(vB, pI64(1, 0, 1))}}
+	if _, err := s.ApplyWrite(1, w); err == nil {
+		t.Errorf("a write whose save failed returned a nil error")
+	}
 	if got, want := s.AllViews(xuidOf(1)), []wire.View{view(vA, pI64(3, 0, 5))}; !reflect.DeepEqual(got, want) {
 		t.Errorf("memory after a failed save = %+v, want %+v", got, want)
 	}
 	if err := os.Remove(tmp); err != nil {
 		t.Fatal(err)
 	}
-	wantStatus(t, "the same id once the save works", write(s, 1, 2, view(vA, pI64(3, 1, 5))), 0)
+	// The game resends the same write once the disk recovers: it applies once.
+	wantStatus(t, "the resend once the save works", apply(s, 1, w), 0)
 	wantI64(t, s, xuidOf(1), vA, 3, 10)
-	wantStatus(t, "that id again", write(s, 1, 2, view(vA, pI64(3, 1, 5))), 1)
+	wantStatus(t, "the resend again", apply(s, 1, w), 1)
+	wantI64(t, s, xuidOf(1), vA, 3, 10)
+	s.Close()
+	s = open(t, dir)
+	defer s.Close()
+	want := []wire.View{view(vA, pI64(3, 0, 10)), view(vB, pI64(1, 0, 1))}
+	if got := s.AllViews(xuidOf(1)); !reflect.DeepEqual(got, want) {
+		t.Errorf("after reopen = %+v, want %+v", got, want)
+	}
+	wantStatus(t, "the resend after reopen", apply(s, 1, w), 1)
 }
 
 // Two writers summing one player's prop at once lose no update.
@@ -642,7 +670,10 @@ func TestClosedStore(t *testing.T) {
 	s := open(t, t.TempDir())
 	players(t, s, "KASUMI")
 	s.Close()
-	wantStatus(t, "write after close", write(s, 1, 1, view(vA, pI64(3, 1, 5))), 2)
+	// Closed is not a decision either: an error, so no ACK is sent.
+	if _, err := s.ApplyWrite(1, wire.StatsWrite{WriteId: id(1), Xuid: xuidOf(1)}); !errors.Is(err, store.ErrClosed) {
+		t.Errorf("write after close: error %v, want ErrClosed", err)
+	}
 	if vs := s.ReadViews(xuidOf(1), []uint32{vA}); len(vs) != 1 || len(vs[0].Props) != 0 {
 		t.Errorf("ReadViews after close = %+v", vs)
 	}

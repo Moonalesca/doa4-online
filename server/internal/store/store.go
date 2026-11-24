@@ -339,32 +339,37 @@ func (s *Store) recordOf(xuid uint64) *record {
 	return s.data.Players[strconv.FormatUint(xuid-XuidBase, 10)]
 }
 
-// ApplyWrite applies a STATS_WRITE from the signed-in player numbered writer
-// and returns its ACK status (WIRE.md W1): 0 applied and saved; 1 the
-// write_id is one of the writer's last 512 (nothing changes); 2 refused, with
-// nothing changed and the write_id not remembered: the xuid is not the
-// writer's own (plan D8), the writer has no record, a PROP breaks a rule of
-// stats.Apply (bad op or type, wrap-around, a sum of another type, more than
-// 64 props in a view or 255 views), the store is closed, or the save failed
-// before the rename. The values and the write_id are saved in one file write.
-func (s *Store) ApplyWrite(writer uint32, w wire.StatsWrite) uint8 {
+// ApplyWrite applies a STATS_WRITE from the signed-in player numbered writer.
+// A decided outcome returns its ACK status (WIRE.md W1) and a nil error:
+// 0 applied and saved; 1 the write_id is one of the writer's last 512
+// (nothing changes); 2 refused, with nothing changed and the write_id not
+// remembered: the xuid is not the writer's own (plan D8), the writer has no
+// record, or a PROP breaks a rule of stats.Apply (bad op or type,
+// wrap-around, a sum of another type, more than 64 props in a view, 255 views
+// or MaxPlayerProps). The values and the write_id are saved in one file write.
+//
+// A non-nil error means nothing was decided and the status is meaningless
+// (ledger R27): the save failed before the rename, or the store is closed
+// (ErrClosed). Memory and file are as they were and the write_id is not
+// remembered, so the caller sends no ACK and the game's resend applies it.
+func (s *Store) ApplyWrite(writer uint32, w wire.StatsWrite) (uint8, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return stats.StatusRefused
+		return stats.StatusRefused, ErrClosed
 	}
 	r := s.data.Players[strconv.FormatUint(uint64(writer), 10)]
 	if r == nil || w.Xuid != r.Xuid {
-		return stats.StatusRefused
+		return stats.StatusRefused, nil
 	}
 	for _, a := range r.Applied {
 		if a == WriteId(w.WriteId) {
-			return stats.StatusAlready
+			return stats.StatusAlready, nil
 		}
 	}
 	ns, err := stats.Apply(r.Stats, w.Views)
 	if err != nil {
-		return stats.StatusRefused
+		return stats.StatusRefused, nil
 	}
 	keep := r.Applied
 	if len(keep) >= MaxApplied {
@@ -376,9 +381,9 @@ func (s *Store) ApplyWrite(writer uint32, w wire.StatsWrite) uint8 {
 	r.Stats, r.Applied = ns, na
 	if err := s.save(); err != nil {
 		r.Stats, r.Applied = oldStats, oldApplied
-		return stats.StatusRefused
+		return stats.StatusRefused, err
 	}
-	return stats.StatusDone
+	return stats.StatusDone, nil
 }
 
 // statsReplyFixed is the size of a STATS body without its views.

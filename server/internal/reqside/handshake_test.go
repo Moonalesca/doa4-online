@@ -386,12 +386,12 @@ func TestWelcomeCarriesOwnViews(t *testing.T) {
 		{ViewId: 7, Props: []wire.Prop{prop(9, 0, 42)}},
 		{ViewId: 3, Props: []wire.Prop{prop(5, 1, 6), prop(1, 0, 4)}},
 	}}
-	if st := e.st.ApplyWrite(1, w1); st != 0 {
-		t.Fatalf("ApplyWrite 1: status %d", st)
+	if st, err := e.st.ApplyWrite(1, w1); st != 0 || err != nil {
+		t.Fatalf("ApplyWrite 1: (%d, %v)", st, err)
 	}
 	w2 := wire.StatsWrite{WriteId: [16]byte{1}, Xuid: q.Xuid, Views: []wire.View{{ViewId: 5, Props: []wire.Prop{prop(1, 0, 77)}}}}
-	if st := e.st.ApplyWrite(2, w2); st != 0 {
-		t.Fatalf("ApplyWrite 2: status %d", st)
+	if st, err := e.st.ApplyWrite(2, w2); st != 0 || err != nil {
+		t.Fatalf("ApplyWrite 2: (%d, %v)", st, err)
 	}
 
 	w := c.signInFully(e, "KASUMI")
