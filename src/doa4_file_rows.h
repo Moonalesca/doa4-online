@@ -3,7 +3,8 @@
 // The game names every file by a global number and reads its 4-byte row {u8 archive, u8 0, be16 entry} from the retail
 // table at 0x82C3B2E8 + 4 * file (1640 rows). Costume files get numbers from 1640 on; their rows live in a second table
 // (row i = file 1640 + i) that the app puts in guest memory and installs here before guest code runs. RowAddress is the
-// one rule every reader uses (the game's four table readers, patched to call it, and costumes::FileLocation): a number
+// one rule every reader uses (copies of the game's four table readers, doa4_file_readers.cpp, read every row at the address
+// it returns; and costumes::FileLocation): a number
 // with no row gets kSafeFile's row, a file that is never loaded by any costume, so a stray number loads a harmless file
 // instead of reading past a table.
 //

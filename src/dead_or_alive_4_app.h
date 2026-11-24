@@ -115,6 +115,7 @@ REXCVAR_DECLARE(bool, log_noisy);
 extern "C" void doa4_arm_shutdown_watchdog();       // doa4_app_hooks.cpp
 extern "C" void doa4_wait_for_previous_instance();  // doa4_app_hooks.cpp
 extern "C" void doa4_idle_waits_attach(rex::graphics::CommandProcessor* cp);  // doa4_idle_waits.cpp
+extern "C" void doa4_file_readers_log(const char* when);  // doa4_file_readers.cpp: the file-table readers' counts
 
 class DeadOrAlive4App : public rex::ReXApp {
  public:
@@ -695,6 +696,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     MountCacheDevice();
     SetUpTitleWord();  // after the mounts, before any guest code runs: the game reads spr.afs and sheet 3's sprite records
     SetUpSuits();      // after the mounts and SetUpExtras (OnPostLoadXexImage), before any guest code runs
+    doa4_file_readers_log("start-up");  // the readers' counts (0 before guest code) and the installed second table
     StartThreadSnapshotter();
     StartTestLobbyWatch();  // netplay: DOA4_NP_TEST_DIR only (np_ctl.on creates the lobby)
     {
@@ -1576,6 +1578,7 @@ class DeadOrAlive4App : public rex::ReXApp {
   void OnShutdown() override {
     doa4_arm_shutdown_watchdog();
     doa4::lagtrace::Stop();  // the latency trace's last rows (<= 50 ms; nothing without DOA4_LAG_TRACE)
+    doa4_file_readers_log("exit");  // one line: the file-table readers' counts
     // the very first step (plan 1b Task 4, fix round M-1): no further download or swap; a swap in progress (milliseconds
     // of renames) gets at most 1 s to finish, so the process never ends between two of its renames by our own exit; the
     // updater's may_swap question reads the lobby, which is stopped below
