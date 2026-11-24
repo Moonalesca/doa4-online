@@ -99,6 +99,8 @@ set(DEADORALIVE4_SOURCES
     src/retail/rp_hash.cpp
     src/retail/rpo_crypto.cpp
     src/retail/rpo_wire.cpp
+    src/retail/rpo_addr.cpp
+    src/retail/rpo_identity.cpp
 )
 
 if(WIN32)
