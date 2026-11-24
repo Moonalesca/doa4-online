@@ -66,6 +66,58 @@ int main() {
                                         'e',  'n',  '-',  'u',  's',  0x03, 0x00, 'a',  'b',  'c'};
     CHECK(v::NumStrings(whole) == std::optional<uint16_t>(1));
   }
+  {  // final review m3: the declared string count checked against the request's bytes (RecordsError: "" when 12 +
+     // locale size + the sum over the declared strings of (2 + size) is at most the request's length, else the reason;
+     // the wiring then answers 0x8007007A with that reason). Every row names the reason it expects (#0810), so a row
+     // refused by another guard does not pass.
+    // (a) the records fit exactly: header, locale "en-us" (5), 2 strings: {3, "abc"} and {0, ""}: 12 + 5 + 5 + 2 = 24
+    const std::vector<uint8_t> exact = {0x0F, 0x08, 0x53, 0x4D, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x02, 0x00,
+                                        'e',  'n',  '-',  'u',  's',  0x03, 0x00, 'a',  'b',  'c',  0x00, 0x00};
+    CHECK(v::NumStrings(exact) == std::optional<uint16_t>(2));
+    CHECK(v::RecordsError(exact) == "");
+    // a byte more than the records need (the bound is "exceeds", not "differs"): accepted
+    std::vector<uint8_t> longer = exact;
+    longer.push_back(0xEE);
+    CHECK(v::RecordsError(longer) == "");
+    // the exact request one byte short (the empty second string's size field cut in half): refused
+    CHECK(v::RecordsError(std::span<const uint8_t>(exact.data(), exact.size() - 1)) ==
+          "string 2 of 2: its size field runs past the request's end");
+    // (b) declared 2, one record present (the request ends after string 1): refused
+    std::vector<uint8_t> one_of_two(exact.begin(), exact.begin() + 22);
+    CHECK(v::NumStrings(one_of_two) == std::optional<uint16_t>(2));
+    CHECK(v::RecordsError(one_of_two) == "string 2 of 2: its size field runs past the request's end");
+    // (c) declared 1, its size 4 where 3 bytes follow (one byte past the end): refused
+    const std::vector<uint8_t> past_one = {0x0F, 0x08, 0x53, 0x4D, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01, 0x00,
+                                           'e',  'n',  '-',  'u',  's',  0x04, 0x00, 'a',  'b',  'c'};
+    CHECK(v::RecordsError(past_one) == "string 1 of 1: its 4 bytes run past the request's end");
+    // the same request with size 3: fits exactly (the row above differs from a fit by that one byte only)
+    std::vector<uint8_t> fit_one = past_one;
+    fit_one[17] = 0x03;
+    CHECK(v::RecordsError(fit_one) == "");
+    // a size of 0x0103 (its high byte read as the low one would give 3 and fit): refused
+    std::vector<uint8_t> high_size = fit_one;
+    high_size[18] = 0x01;
+    CHECK(v::RecordsError(high_size) == "string 1 of 1: its 259 bytes run past the request's end");
+    // (d) a locale length past the end: locale size 6 where 5 bytes follow the header, no strings: refused
+    const std::vector<uint8_t> locale_past = {0x0F, 0x08, 0x53, 0x4D, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
+                                              'e',  'n',  '-',  'u',  's'};
+    CHECK(v::RecordsError(locale_past) == "the locale's 6 bytes run past the request's end");
+    // its size 5: fits exactly with no strings
+    std::vector<uint8_t> locale_fit = locale_past;
+    locale_fit[8] = 0x05;
+    CHECK(v::RecordsError(locale_fit) == "");
+    // a request shorter than its header: refused with the header's reason
+    CHECK(v::RecordsError(std::span<const uint8_t>(exact.data(), 11)) == "request shorter than its header");
+    // (e) the real request of run lr6_u1b (np_runs/rp/lr/runs/lr6_u1b_1/out/live_calls.log:271, "req=20:02000000000000
+    // 0005000100656e2d75"): the log holds its first 16 bytes only; bytes 16-19 are built from the layout: the locale's
+    // last byte 's' (locale size 5, "en-us"), then the one string's size 1 (u16 LE) and its one byte, whose value the
+    // log does not show ('x' here; any value gives the same count)
+    const std::vector<uint8_t> real = {0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00,
+                                       0x01, 0x00, 0x65, 0x6e, 0x2d, 0x75, 's',  0x01, 0x00, 'x'};
+    CHECK(real.size() == 20u && v::RequestText(real) == "20:020000000000000005000100656e2d75");
+    CHECK(v::NumStrings(real) == std::optional<uint16_t>(1));
+    CHECK(v::RecordsError(real) == "");
+  }
   {  // fix round 1 (LR34): the log's request text, "<size>:<hex of at most the first 16 bytes>", lower case
     CHECK(v::RequestText({}) == "0:");
     const std::vector<uint8_t> five = {0x01, 0x02, 0x0A, 0xB0, 0xFF};

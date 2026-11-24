@@ -985,7 +985,8 @@ uint32_t StorageEnum(uint32_t buffer) {
 // task's 0x4C bytes (rp_storage.h DecodeTask), its marshalled request and its results are each checked as guest memory
 // (Mapped) before anything is read or written; the reply (verify::BuildReply: every string accepted) is written over the
 // whole results buffer. Refusals, as stats_read's: an unmapped task, request or results range is X_E_INVALIDARG
-// (0x80070057), a request shorter than its header or results too small for the reply 0x8007007A, an exception (an
+// (0x80070057), a request shorter than its header, a request whose records do not hold its declared strings (final
+// review m3, verify::RecordsError's reason) or results too small for the reply 0x8007007A, an exception (an
 // allocation failure: the look-around fix round, M6) X_E_FAIL with the reason "internal error"; nothing is written then.
 // One line (fix round 1, LR34: req= is the marshalled request's size and its first 16 bytes in hex, "-" before the
 // request range has passed its check; DOA4 marshals it little-endian, rp_verify.h):
@@ -1020,11 +1021,17 @@ uint32_t StringVerify(uint32_t buffer) {
         if (!Mapped(task.results_ptr, task.results_size, rex::memory::PageAccess::kReadWrite)) {
           why = "results not writable";  // also a null pointer or a size of 0 (Mapped refuses both)
         } else {
-          // only the request's header is read (NumStrings reads its first 12 bytes, little-endian, rp_verify.h)
+          // the request's header (NumStrings reads its first 12 bytes, little-endian, rp_verify.h), then its records
+          // against the declared count (final review m3: RecordsError, the reason or empty; strings= keeps the count
+          // the request declares)
           strings = verify::NumStrings(request);
+          std::string records;
           if (!strings) {
             code = verify::kInsufficientBuffer;
             why = "request shorter than its header";
+          } else if (!(records = verify::RecordsError(request)).empty()) {
+            code = verify::kInsufficientBuffer;
+            why = records;
           } else if (const std::optional<std::vector<uint8_t>> reply =
                          verify::BuildReply(*strings, task.results_ptr, task.results_size)) {
             std::memcpy(Host(task.results_ptr), reply->data(), reply->size());  // == results_size bytes

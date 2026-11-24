@@ -53,6 +53,15 @@ inline constexpr uint32_t kResultSize = 4;    // one HRESULT
 // bytes.
 std::optional<uint16_t> NumStrings(std::span<const uint8_t> request);
 
+// Final review m3: the declared string count checked against the request's bytes. Empty when the request holds its
+// header, the locale's bytes and every declared string's record (u16 size, little-endian, then its bytes): 12 + locale
+// size + the sum over the strings of (2 + size) is at most the request's length (bytes past the records are allowed).
+// Otherwise the reason, for the wiring's log line (it then answers 0x8007007A and writes nothing):
+//   "request shorter than its header", "the locale's <n> bytes run past the request's end",
+//   "string <k> of <n>: its size field runs past the request's end", "string <k> of <n>: its <size> bytes run past the
+//   request's end" (k counts from 1). Reads nothing past the request's end.
+std::string RecordsError(std::span<const uint8_t> request);
+
 // Exactly `results_size` bytes for [results_ptr, results_ptr + results_size): big-endian {u16 num_strings, u32
 // results_ptr + 6}, then `num_strings` zero u32 results, then zeros to results_size. No value when
 // 6 + 4 * num_strings > results_size.
