@@ -1,11 +1,29 @@
 // Real online, milestone 1: the identity file and the name rules. See rpo_identity.h.
 #include "rpo_identity.h"
 
+#include <array>
+#include <cstdio>
 #include <fstream>
 #include <optional>
 #include <system_error>
+#include <utility>
 
 #include "rpo_addr.h"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cerrno>
+#endif
 
 namespace doa4::rpo {
 
@@ -15,10 +33,95 @@ namespace fs = std::filesystem;
 
 constexpr size_t kMaxName = 15;
 
-fs::path TempOf(const fs::path& file) {
+detail::SaveHook& Hook() {
+  static detail::SaveHook hook;
+  return hook;
+}
+
+bool HookOk(detail::SaveStage stage, const fs::path& tmp, const fs::path& file) {
+  const detail::SaveHook& hook = Hook();
+  return !hook || hook(stage, tmp, file);
+}
+
+// <file>.<16 hex from OsRandom>.tmp: a temp name of this save's own (F2); nullopt when OsRandom fails.
+std::optional<fs::path> NewTempOf(const fs::path& file) {
+  static const char kHex[] = "0123456789abcdef";
+  std::array<uint8_t, 8> r{};
+  if (!crypto::OsRandom(r)) return std::nullopt;
+  std::string tail = ".";
+  for (uint8_t b : r) {
+    tail += kHex[b >> 4];
+    tail += kHex[b & 15];
+  }
+  tail += ".tmp";
   fs::path t = file;
-  t += ".tmp";
+  t += tail;
   return t;
+}
+
+// Creates `tmp` exclusively, writes `text`, flushes it to the disk (F3), closes it. On any failure it removes `tmp`
+// (when it made it) and returns false.
+bool WriteTemp(const fs::path& tmp, const fs::path& file, const std::string& text) {
+  bool ok = true;
+#ifdef _WIN32
+  HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  DWORD done = 0;
+  ok = WriteFile(h, text.data(), DWORD(text.size()), &done, nullptr) != 0 && done == DWORD(text.size());
+  ok = ok && FlushFileBuffers(h) != 0;  // to the disk, not only to the OS
+  ok = ok && HookOk(detail::SaveStage::kSynced, tmp, file);
+  if (CloseHandle(h) == 0) ok = false;
+#else
+  const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (fd < 0) return false;
+  size_t off = 0;
+  while (ok && off < text.size()) {
+    const ssize_t n = ::write(fd, text.data() + off, text.size() - off);
+    if (n < 0) {
+      if (errno != EINTR) ok = false;
+      continue;
+    }
+    off += size_t(n);
+  }
+  ok = ok && ::fsync(fd) == 0;  // to the disk, not only to the OS
+  ok = ok && HookOk(detail::SaveStage::kSynced, tmp, file);
+  if (::close(fd) != 0) ok = false;
+#endif
+  if (!ok) {
+    std::error_code ec;
+    fs::remove(tmp, ec);
+  }
+  return ok;
+}
+
+enum class Commit { kDone, kExists, kFailed };
+
+// Moves `tmp` to `file`. replace: over an existing file. Not replace: only when `file` does not exist (kExists
+// otherwise), so a file another process made after our check is never replaced (F2).
+Commit CommitTemp(const fs::path& tmp, const fs::path& file, bool replace) {
+#ifdef _WIN32
+  const DWORD flags = MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
+  if (MoveFileExW(tmp.c_str(), file.c_str(), flags) != 0) return Commit::kDone;
+  const DWORD e = GetLastError();
+  if (!replace && (e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS)) return Commit::kExists;
+  return Commit::kFailed;
+#else
+  if (replace) {
+    if (std::rename(tmp.c_str(), file.c_str()) != 0) return Commit::kFailed;
+  } else {
+    if (::link(tmp.c_str(), file.c_str()) != 0) return errno == EEXIST ? Commit::kExists : Commit::kFailed;
+    ::unlink(tmp.c_str());
+  }
+  // The rename or link is durable once the folder is flushed. A failure here leaves the new file in place, so the
+  // save still counts as done.
+  const fs::path dir = file.parent_path().empty() ? fs::path(".") : file.parent_path();
+  const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd >= 0) {
+    (void)::fsync(dfd);
+    ::close(dfd);
+  }
+  return Commit::kDone;
+#endif
 }
 
 int HexDigit(char c) {
@@ -120,7 +223,66 @@ std::optional<std::string> NewName() {
   return name;
 }
 
+// Writes `id` to a temp file of its own, flushed, then commits it (see CommitTemp). The temp file never outlives a
+// failed or refused commit.
+Commit Store(const fs::path& file, const Identity& id, bool replace) {
+  const std::optional<fs::path> tmp = NewTempOf(file);
+  if (!tmp) return Commit::kFailed;
+  if (!WriteTemp(*tmp, file, Format(id))) return Commit::kFailed;
+  Commit c = Commit::kFailed;
+  if (HookOk(detail::SaveStage::kBeforeCommit, *tmp, file)) c = CommitTemp(*tmp, file, replace);
+  if (c != Commit::kDone) {
+    std::error_code ec;
+    fs::remove(*tmp, ec);
+  }
+  return c;
+}
+
+enum class ReadResult { kOk, kUnreadable, kTooBig };
+
+// Reads at most kIdentityMaxBytes + 1 bytes. The stream is closed when this returns, before anything is parsed (F1).
+ReadResult ReadText(const fs::path& file, std::string* text) {
+  std::ifstream in(file, std::ios::binary);
+  if (!in.is_open()) return ReadResult::kUnreadable;
+  text->assign(kIdentityMaxBytes + 1, '\0');
+  in.read(text->data(), std::streamsize(text->size()));
+  if (in.bad()) return ReadResult::kUnreadable;
+  text->resize(size_t(in.gcount()));
+  return text->size() > kIdentityMaxBytes ? ReadResult::kTooBig : ReadResult::kOk;
+}
+
+// The file exists (or its state cannot be told): it is read, never written.
+Identity ReadExisting(const fs::path& file, IdentityError& err) {
+  std::error_code ec;
+  const fs::file_status st = fs::status(file, ec);  // follows a link: a dangling one is not_found here
+  if (ec || st.type() != fs::file_type::regular) {
+    err = IdentityError::kUnreadable;
+    return {};
+  }
+  std::string text;
+  const ReadResult r = ReadText(file, &text);
+  if (r == ReadResult::kUnreadable) {
+    err = IdentityError::kUnreadable;
+    return {};
+  }
+  if (r == ReadResult::kTooBig) {
+    err = IdentityError::kMalformed;
+    return {};
+  }
+  const std::optional<Identity> id = Parse(text);
+  if (!id) {
+    err = IdentityError::kMalformed;
+    return {};
+  }
+  err = IdentityError::kNone;
+  return *id;
+}
+
 }  // namespace
+
+namespace detail {
+void SetSaveHookForTest(SaveHook hook) { Hook() = std::move(hook); }
+}  // namespace detail
 
 bool ValidName(std::string_view name) {
   if (name.empty() || name.size() > kMaxName) return false;
@@ -148,35 +310,16 @@ std::string SanitiseName(std::string_view name) {
 bool SaveIdentity(const fs::path& file, const Identity& identity) {
   if (!ValidName(identity.name)) return false;
   if (identity.number != 0 && !ValidNumber(identity.number)) return false;
-  const std::string text = Format(identity);
-  const fs::path tmp = TempOf(file);
-  std::error_code ec;
-  {
-    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) return false;
-    out.write(text.data(), std::streamsize(text.size()));
-    out.flush();
-    if (!out.good()) {
-      out.close();
-      fs::remove(tmp, ec);
-      return false;
-    }
-  }
-  fs::rename(tmp, file, ec);
-  if (ec) {
-    std::error_code ignored;
-    fs::remove(tmp, ignored);
-    return false;
-  }
-  return true;
+  return Store(file, identity, /*replace=*/true) == Commit::kDone;
 }
 
 Identity LoadOrCreateIdentity(const fs::path& file, IdentityError* error) {
   IdentityError local = IdentityError::kNone;
   IdentityError& err = error ? *error : local;
   std::error_code ec;
-  const fs::file_status st = fs::status(file, ec);
-  if (st.type() == fs::file_type::not_found) {
+  // symlink_status does not follow a link: a link, dangling or not, exists and is never replaced (F4).
+  const fs::file_status lst = fs::symlink_status(file, ec);
+  if (lst.type() == fs::file_type::not_found) {
     Identity id;
     const fs::path dir = file.parent_path();
     if (!dir.empty()) {
@@ -192,41 +335,19 @@ Identity LoadOrCreateIdentity(const fs::path& file, IdentityError* error) {
       return {};
     }
     id.name = *name;
-    if (!SaveIdentity(file, id)) {
-      err = IdentityError::kCannotCreate;
-      return {};
+    switch (Store(file, id, /*replace=*/false)) {
+      case Commit::kDone:
+        err = IdentityError::kNone;
+        return id;
+      case Commit::kExists:
+        break;  // another process created the file after our check: load that one, ours is dropped (F2)
+      case Commit::kFailed:
+        err = IdentityError::kCannotCreate;
+        return {};
     }
-    err = IdentityError::kNone;
-    return id;
   }
   // From here on the file exists (or its state cannot be told): it is never written.
-  if (ec || st.type() != fs::file_type::regular) {
-    err = IdentityError::kUnreadable;
-    return {};
-  }
-  std::ifstream in(file, std::ios::binary);
-  if (!in.is_open()) {
-    err = IdentityError::kUnreadable;
-    return {};
-  }
-  std::string text(kIdentityMaxBytes + 1, '\0');
-  in.read(text.data(), std::streamsize(text.size()));
-  if (in.bad()) {
-    err = IdentityError::kUnreadable;
-    return {};
-  }
-  text.resize(size_t(in.gcount()));
-  if (text.size() > kIdentityMaxBytes) {
-    err = IdentityError::kMalformed;
-    return {};
-  }
-  const std::optional<Identity> id = Parse(text);
-  if (!id) {
-    err = IdentityError::kMalformed;
-    return {};
-  }
-  err = IdentityError::kNone;
-  return *id;
+  return ReadExisting(file, err);
 }
 
 }  // namespace doa4::rpo

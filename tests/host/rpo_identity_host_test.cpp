@@ -14,6 +14,12 @@
 // upper-casing ("kasumi!" -> "PLAYER"), cutting before dropping ("-ABCDEFGHIJKLMNOP" keeps 15, not 14), upper-casing
 // high bytes; a duplicated key read as "last wins" (both name lines are valid names); a number cut to 32 bits
 // (4294967297 would read as 1); a temp file recovered when the file is missing; a load that rewrites the file.
+//
+// Fix round 1 (ledger R68): the "not rewritten" start files are not in the writer's form (F1); creation never replaces
+// a file that appeared after the check, and every save has a temp of its own (F2; driven through the test seam
+// detail::SetSaveHookForTest, which pauses a save at kSynced / kBeforeCommit); a save flushes before it commits, and a
+// failed flush (seam kSynced -> false) fails the save and keeps the old file (F3: the real FlushFileBuffers / fsync
+// call itself is checked by reading only); a link named identity, dangling, is kUnreadable and never replaced (F4).
 
 #include "../../src/retail/rpo_identity.h"
 
@@ -54,11 +60,39 @@ std::optional<std::string> Get(const fs::path& p) {
   return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
-fs::path Tmp(const fs::path& file) {
-  fs::path t = file;
-  t += ".tmp";
-  return t;
+// Every temp file beside `file`: <name>.<anything>.tmp, which covers the save's own <name>.<16 hex>.tmp and the older
+// <name>.tmp. An empty list for a missing folder.
+std::vector<fs::path> Temps(const fs::path& file) {
+  std::vector<fs::path> out;
+  std::error_code e;
+  const std::string stem = file.filename().string() + ".";
+  for (fs::directory_iterator it(file.parent_path(), e), end; !e && it != end; it.increment(e)) {
+    const std::string n = it->path().filename().string();
+    if (n.size() >= stem.size() + 3 && n.compare(0, stem.size(), stem) == 0 && n.compare(n.size() - 4, 4, ".tmp") == 0)
+      out.push_back(it->path());
+  }
+  return out;
 }
+
+// The save's own temp name: <name>.<16 lower-case hex>.tmp.
+bool IsOwnTempName(const fs::path& tmp, const fs::path& file) {
+  const std::string n = tmp.filename().string();
+  const std::string stem = file.filename().string() + ".";
+  if (tmp.parent_path() != file.parent_path()) return false;
+  if (n.size() != stem.size() + 16 + 4 || n.compare(0, stem.size(), stem) != 0) return false;
+  if (n.compare(n.size() - 4, 4, ".tmp") != 0) return false;
+  for (size_t i = stem.size(); i < stem.size() + 16; ++i) {
+    const char c = n[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+  }
+  return true;
+}
+
+// Installs a save hook for one scope and always removes it (a failed check never leaves it set).
+struct HookScope {
+  explicit HookScope(detail::SaveHook h) { detail::SetSaveHookForTest(std::move(h)); }
+  ~HookScope() { detail::SetSaveHookForTest(nullptr); }
+};
 
 bool AllZero(const crypto::Key32& k) {
   for (uint8_t b : k)
@@ -168,7 +202,7 @@ int main() {
     const Identity a = LoadOrCreateIdentity(file, &e);
     CHECK(e == IdentityError::kNone);
     CHECK(fs::is_regular_file(file));
-    CHECK(!fs::exists(Tmp(file)));
+    CHECK(Temps(file).empty());
     CHECK(!AllZero(a.seed));
     CHECK(IsPlayerDigits(a.name));
     CHECK(ValidName(a.name));
@@ -205,19 +239,155 @@ int main() {
     CHECK(id == Identity{});
     CHECK(Get(blocker) == std::optional<std::string>("x"));
 
-    const fs::path file = fresh();  // the folder exists, but <file>.tmp is a directory: the write fails
-    fs::create_directory(Tmp(file));
-    e = IdentityError::kNone;
-    const Identity id2 = LoadOrCreateIdentity(file, &e);
-    CHECK(e == IdentityError::kCannotCreate);
-    CHECK(id2 == Identity{});
+    const fs::path file = fresh();  // the folder exists, but the flush to the disk fails (seam: kSynced -> false)
+    {
+      HookScope scope([](detail::SaveStage s, const fs::path&, const fs::path&) {
+        return s != detail::SaveStage::kSynced;
+      });
+      e = IdentityError::kNone;
+      const Identity id2 = LoadOrCreateIdentity(file, &e);
+      CHECK(e == IdentityError::kCannotCreate);
+      CHECK(id2 == Identity{});
+    }
     CHECK(!fs::exists(file));
+    CHECK(Temps(file).empty());
+  }
+
+  std::printf("group: creation never replaces a file that appeared after the check (F2)\n");
+  {
+    // Between our check and our commit another process creates the file (the seam writes it at kBeforeCommit). Ours
+    // must be dropped: the file keeps the other bytes, the load returns the other identity, no temp is left.
+    const fs::path file = fresh();
+    const std::string other = std::string("v=1\nseed=") + kSeedAHex + "\nname=OTHER\nnumber=66051\n";
+    int calls = 0;
+    IdentityError e = IdentityError::kMalformed;
+    Identity got;
+    {
+      HookScope scope([&](detail::SaveStage s, const fs::path& tmp, const fs::path& f) {
+        if (s == detail::SaveStage::kBeforeCommit) {
+          ++calls;
+          CHECK(IsOwnTempName(tmp, f));
+          Put(f, other);
+        }
+        return true;
+      });
+      got = LoadOrCreateIdentity(file, &e);
+    }
+    CHECK(calls == 1);
+    CHECK(e == IdentityError::kNone);
+    CHECK(got.seed == SeedA() && got.name == "OTHER" && got.number == 66051u);
+    CHECK(Get(file) == std::optional<std::string>(other));
+    CHECK(Temps(file).empty());
+  }
+
+  std::printf("group: every save flushes to the disk before it commits, through a temp of its own (F2, F3)\n");
+  {
+    const fs::path file = fresh();
+    const std::string old_text = std::string("v=1\nseed=") + kSeedAHex + "\nname=OLD\nnumber=0\n";
+    Put(file, old_text);
+    crypto::Key32 seed2{};
+    seed2.fill(0x5A);
+    const Identity next{seed2, "NEW", 0x630001u};
+    std::vector<detail::SaveStage> stages;
+    bool old_kept_at_commit = false, temp_full_at_commit = false, own_name = false;
+    {
+      HookScope scope([&](detail::SaveStage s, const fs::path& tmp, const fs::path& f) {
+        stages.push_back(s);
+        if (s == detail::SaveStage::kBeforeCommit) {  // the file still holds the old bytes; the temp the whole new one
+          old_kept_at_commit = Get(f) == std::optional<std::string>(old_text);
+          const std::optional<std::string> t = Get(tmp);
+          temp_full_at_commit = t.has_value() && t->size() > 80 && t->find("name=NEW\nnumber=6488065\n") != std::string::npos;
+          own_name = IsOwnTempName(tmp, f);
+        }
+        return true;
+      });
+      CHECK(SaveIdentity(file, next));
+    }
+    CHECK(stages.size() == 2 && stages[0] == detail::SaveStage::kSynced && stages[1] == detail::SaveStage::kBeforeCommit);
+    CHECK(old_kept_at_commit);
+    CHECK(temp_full_at_commit);
+    CHECK(own_name);
+    IdentityError e = IdentityError::kMalformed;
+    CHECK(LoadOrCreateIdentity(file, &e) == next && e == IdentityError::kNone);
+    CHECK(Temps(file).empty());
+
+    // The flush to the disk fails (seam kSynced -> false): the save fails, the old file is untouched, no temp left.
+    const std::string before = Get(file).value_or("");
+    {
+      HookScope scope([](detail::SaveStage s, const fs::path&, const fs::path&) {
+        return s != detail::SaveStage::kSynced;
+      });
+      CHECK(!SaveIdentity(file, Identity{SeedA(), "LOST", 0u}));
+    }
+    CHECK(!before.empty() && Get(file) == std::optional<std::string>(before));
+    CHECK(Temps(file).empty());
+
+    // The commit step fails (seam kBeforeCommit -> false): the same.
+    {
+      HookScope scope([](detail::SaveStage s, const fs::path&, const fs::path&) {
+        return s != detail::SaveStage::kBeforeCommit;
+      });
+      CHECK(!SaveIdentity(file, Identity{SeedA(), "LOST", 0u}));
+    }
+    CHECK(Get(file) == std::optional<std::string>(before));
+    CHECK(Temps(file).empty());
+
+    // A creation goes the same way: flushed, then committed.
+    stages.clear();
+    {
+      HookScope scope([&](detail::SaveStage s, const fs::path&, const fs::path&) {
+        stages.push_back(s);
+        return true;
+      });
+      e = IdentityError::kMalformed;
+      (void)LoadOrCreateIdentity(fresh(), &e);
+    }
+    CHECK(e == IdentityError::kNone);
+    CHECK(stages.size() == 2 && stages[0] == detail::SaveStage::kSynced && stages[1] == detail::SaveStage::kBeforeCommit);
+  }
+
+  std::printf("group: two saves in flight on one file never share a temp (F2)\n");
+  {
+    // Save A pauses before its commit; save B runs whole inside that pause (another process). A's temp must still
+    // hold A's complete bytes after B, both saves succeed, the file ends whole (the last commit, A's), no temp left.
+    const fs::path file = fresh();
+    crypto::Key32 sa{}, sb{};
+    sa.fill(0x11);
+    sb.fill(0x22);
+    const Identity a{sa, "SAVEA", 0x101u};
+    const Identity b{sb, "SAVEB", 0x102u};
+    bool nested = false, b_ok = false, a_temp_intact = false, distinct = false;
+    fs::path a_tmp;
+    {
+      HookScope scope([&](detail::SaveStage s, const fs::path& tmp, const fs::path& f) {
+        if (s != detail::SaveStage::kBeforeCommit) return true;
+        if (nested) {  // B's pause point: A's temp is still there, and B's is another file
+          distinct = tmp != a_tmp && fs::exists(a_tmp);
+          return true;
+        }
+        nested = true;
+        a_tmp = tmp;
+        b_ok = SaveIdentity(f, b);
+        const std::optional<std::string> t = Get(a_tmp);
+        a_temp_intact = t.has_value() && t->find("name=SAVEA\nnumber=257\n") != std::string::npos;
+        return true;
+      });
+      CHECK(SaveIdentity(file, a));
+    }
+    CHECK(b_ok);
+    CHECK(distinct);
+    CHECK(a_temp_intact);
+    IdentityError e = IdentityError::kMalformed;
+    CHECK(LoadOrCreateIdentity(file, &e) == a && e == IdentityError::kNone);
+    CHECK(Temps(file).empty());
   }
 
   std::printf("group: a good file loads exactly; its bytes are not rewritten\n");
   {
+    // The start bytes are NOT the writer's form (keys in another order, a blank line at the end), so a load that
+    // rewrote the file would change them (#0817; review finding F1).
     const fs::path file = fresh();
-    const std::string text = Join(GoodLines(), "\n");
+    const std::string text = std::string("seed=") + kSeedAHex + "\nv=1\nname=KASUMI\nnumber=66051\n\n";
     Put(file, text);
     IdentityError e = IdentityError::kMalformed;
     const Identity id = LoadOrCreateIdentity(file, &e);
@@ -317,7 +487,7 @@ int main() {
       const Identity id = LoadOrCreateIdentity(file, &e);
       const bool refused = e == IdentityError::kMalformed;
       const bool same = Get(file) == std::optional<std::string>(r.text);
-      const bool no_tmp = !fs::exists(Tmp(file));
+      const bool no_tmp = Temps(file).empty();
       const bool empty = id == Identity{};
       CHECK(refused);
       CHECK(same);
@@ -356,7 +526,7 @@ int main() {
     CHECK(id == Identity{});
     CHECK(fs::is_directory(file));
     CHECK(fs::is_empty(file, ec) && !ec);
-    CHECK(!fs::exists(Tmp(file)));
+    CHECK(Temps(file).empty());
   }
 
   std::printf("group: SaveIdentity then load\n");
@@ -365,7 +535,7 @@ int main() {
     const Identity want{SeedA(), "RYU", 0x630001u};
     CHECK(SaveIdentity(file, want));
     CHECK(Get(file) == std::optional<std::string>(std::string("v=1\nseed=") + kSeedAHex + "\nname=RYU\nnumber=6488065\n"));
-    CHECK(!fs::exists(Tmp(file)));
+    CHECK(Temps(file).empty());
     IdentityError e = IdentityError::kMalformed;
     CHECK(LoadOrCreateIdentity(file, &e) == want);
     CHECK(e == IdentityError::kNone);
@@ -377,7 +547,7 @@ int main() {
     e = IdentityError::kMalformed;
     CHECK(LoadOrCreateIdentity(file, &e) == next);
     CHECK(e == IdentityError::kNone);
-    CHECK(!fs::exists(Tmp(file)));
+    CHECK(Temps(file).empty());
 
     const std::string before = Get(file).value_or("");  // refused identities write nothing
     CHECK(!before.empty());
@@ -387,41 +557,51 @@ int main() {
     CHECK(!SaveIdentity(file, Identity{SeedA(), "RYU", 256u}));
     CHECK(!SaveIdentity(file, Identity{SeedA(), "RYU", 16777215u}));
     CHECK(Get(file) == std::optional<std::string>(before));
-    CHECK(!fs::exists(Tmp(file)));
+    CHECK(Temps(file).empty());
     CHECK(SaveIdentity(file, Identity{SeedA(), "RYU", 0u}));  // number 0 is allowed
-
-    // The write goes through <file>.tmp: with that path taken by a directory the save fails and the file is unchanged
-    // (a save that wrote the file in place would succeed here).
-    fs::create_directory(Tmp(file));
-    const std::string kept = Get(file).value_or("");
-    CHECK(!SaveIdentity(file, want));
-    CHECK(Get(file) == std::optional<std::string>(kept));
-    CHECK(fs::is_directory(Tmp(file)) && fs::is_empty(Tmp(file), ec));
-    fs::remove(Tmp(file), ec);
+    CHECK(Temps(file).empty());
 
     const fs::path dirfile = fresh();  // the target is a directory: refused, no temp left
     fs::create_directory(dirfile);
     CHECK(!SaveIdentity(dirfile, want));
     CHECK(fs::is_directory(dirfile));
-    CHECK(!fs::exists(Tmp(dirfile)));
+    CHECK(Temps(dirfile).empty());
   }
 
-  std::printf("group: a leftover temp file is ignored\n");
+  std::printf("group: leftover temp files are ignored and left alone\n");
   {
+    // Both temp shapes: the save's own <file>.<16 hex>.tmp and the older <file>.tmp. The good file is NOT in the
+    // writer's form (CR LF), so a load that rewrote it would show.
     const fs::path file = fresh();
-    const std::string text = Join(GoodLines(), "\n");
+    const std::string text = Join(GoodLines(), "\r\n");
     Put(file, text);
+    fs::path t_new = file;
+    t_new += ".0123456789abcdef.tmp";
+    fs::path t_old = file;
+    t_old += ".tmp";
     const std::string junk = "v=1\nseed=zz\n";
-    Put(Tmp(file), junk);
+    Put(t_new, junk);
+    Put(t_old, junk);
     IdentityError e = IdentityError::kMalformed;
     const Identity id = LoadOrCreateIdentity(file, &e);
     CHECK(e == IdentityError::kNone);
     CHECK(id.seed == SeedA() && id.name == "KASUMI" && id.number == 66051u);
     CHECK(Get(file) == std::optional<std::string>(text));
+    CHECK(Get(t_new) == std::optional<std::string>(junk) && Get(t_old) == std::optional<std::string>(junk));
+    CHECK(Temps(file).size() == 2u);
+    CHECK(SaveIdentity(file, id));  // a save beside them leaves them too, and adds none
+    CHECK(Get(t_new) == std::optional<std::string>(junk) && Get(t_old) == std::optional<std::string>(junk));
+    CHECK(Temps(file).size() == 2u);
 
-    const fs::path lone = fresh();  // only a (good-looking) temp file: not recovered, a new identity is made
+    // Only a (good-looking) temp file of each shape: not recovered, a new identity is made; the temps stay.
+    const fs::path lone = fresh();
     const std::string tmp_text = std::string("v=1\nseed=") + kSeedAHex + "\nname=KASUMI\nnumber=66051\n";
-    Put(Tmp(lone), tmp_text);
+    fs::path l_new = lone;
+    l_new += ".fedcba9876543210.tmp";
+    fs::path l_old = lone;
+    l_old += ".tmp";
+    Put(l_new, tmp_text);
+    Put(l_old, tmp_text);
     e = IdentityError::kMalformed;
     const Identity made = LoadOrCreateIdentity(lone, &e);
     CHECK(e == IdentityError::kNone);
@@ -429,6 +609,44 @@ int main() {
     CHECK(made.number == 0u);
     CHECK(IsPlayerDigits(made.name));
     CHECK(fs::is_regular_file(lone));
+    CHECK(Get(l_new) == std::optional<std::string>(tmp_text) && Get(l_old) == std::optional<std::string>(tmp_text));
+    CHECK(Temps(lone).size() == 2u);
+  }
+
+  std::printf("group: a link named identity (F4)\n");
+  {
+    // A dangling link (its target on an unplugged drive) exists: kUnreadable, and the link is never replaced. A link
+    // to a good file loads it. Runs only where this account can make a link; the summary line says so either way.
+    const fs::path file = fresh();
+    const fs::path target = root / "nowhere" / "identity";  // the folder "nowhere" does not exist
+    std::error_code le;
+    fs::create_symlink(target, file, le);
+    if (le) {
+      std::printf("links: NOT TESTED (cannot create a link here: %s)\n", le.message().c_str());
+    } else {
+      std::printf("links: tested\n");
+      IdentityError e = IdentityError::kNone;
+      const Identity id = LoadOrCreateIdentity(file, &e);
+      CHECK(e == IdentityError::kUnreadable);
+      CHECK(id == Identity{});
+      CHECK(fs::is_symlink(fs::symlink_status(file, ec)));
+      CHECK(fs::read_symlink(file, ec) == target);
+      CHECK(!fs::exists(target.parent_path()));
+      CHECK(Temps(file).empty());
+
+      const fs::path good = fresh();
+      const std::string text = Join(GoodLines(), "\r\n");
+      Put(good, text);
+      const fs::path link = good.parent_path() / "link";
+      fs::create_symlink(good, link, le);
+      CHECK(!le);
+      e = IdentityError::kMalformed;
+      const Identity via = LoadOrCreateIdentity(link, &e);
+      CHECK(e == IdentityError::kNone);
+      CHECK(via.seed == SeedA() && via.name == "KASUMI");
+      CHECK(fs::is_symlink(fs::symlink_status(link, ec)));
+      CHECK(Get(good) == std::optional<std::string>(text));
+    }
   }
 
   fs::remove_all(root, ec);  // only this run's folder
