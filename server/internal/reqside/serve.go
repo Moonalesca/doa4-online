@@ -1,0 +1,1020 @@
+package reqside
+
+// The serve loop: accepts TCP connections, runs the sign-in, then dispatches
+// WIRE.md W1's requests (types 10 to 41) onto the room table (package rooms)
+// and the player store (package store, stats rules), and sends MEMBERS,
+// ROOM_GONE and the server's own PING. It also binds the UDP side's Deps
+// (package udpside; ledger R49).
+//
+// Concurrency. Each connection has one reader goroutine (the sign-in, then the
+// requests in order) and one writer goroutine that writes the frames queued for
+// it (replies, MEMBERS, ROOM_GONE, PING) in queue order. Frames are queued with
+// no write in progress under any lock, so a client that stops reading never
+// holds up anyone else; every write on the connection, the sign-in's and
+// REPLACED's included, is watched by a stall timer on the server's clock that
+// closes the connection when one write takes longer than TcpLimits.WriteStall
+// (ledger R16). MEMBERS for one sid are queued under s.mu after the Version
+// check (ledger R21, R26), so each member's queue holds them in Version order.
+//
+// Locks: s.mu (players, versions, RTT, connection counts) is never held while
+// waiting for a write. s.tmu guards only the number -> udp_ticket map that the
+// UDP side reads for every datagram (Ticket; ledger R49), and is never held
+// while another lock is taken. The UDP side's Endpoint (which calls Ticket on
+// its caller's goroutine) is called with s.mu held, never with s.tmu held.
+//
+// Logging: counters and errors only (Logger); a player is never named, and no
+// address is passed to the log.
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"d4ro/internal/limits"
+	"d4ro/internal/rooms"
+	"d4ro/internal/store"
+	"d4ro/internal/udpside"
+	"d4ro/internal/wire"
+)
+
+// StatusRate is the ACK status of a request over the connection's rate (WIRE.md W1, W4).
+const StatusRate uint8 = 7
+
+// Defaults: WIRE.md W4, and the rulings named.
+const (
+	DefaultConnsPerAddr = 4
+	DefaultConns        = 256
+	DefaultReqRate      = 50.0
+	DefaultReqBurst     = 100.0
+	DefaultIdle         = 60 * time.Second
+	DefaultPingAfter    = 20 * time.Second
+	DefaultWriteStall   = 10 * time.Second // ledger R16: one frame write may take this long
+	DefaultJoinerGrace  = 30 * time.Second // ledger R25
+	DefaultExpireEvery  = time.Second      // how often the room table's Expire runs
+
+	// outQueue bounds the frames waiting for one connection's writer; a
+	// connection whose queue is full is not reading and is closed.
+	outQueue = 256
+	// gonePrune is how long the Version of a removed room is kept (ledger R26:
+	// a Join that a removal overtook must still see it).
+	gonePrune = time.Minute
+)
+
+// Logger is the log the request side writes to (package logx).
+type Logger interface {
+	Count(name string, n int)
+	Error(where string, err error)
+}
+
+type nopLog struct{}
+
+func (nopLog) Count(string, int)    {}
+func (nopLog) Error(string, error) {}
+
+// TcpLimits are the request side's limits; a zero field takes its default.
+type TcpLimits struct {
+	ConnsPerAddr int           // TCP connections per source address (4)
+	Conns        int           // TCP connections in total (256)
+	ReqRate      float64       // requests per connection a second (50)
+	ReqBurst     float64       // (100); over it: ACK status 7
+	Idle         time.Duration // no frame from the client this long: closed (60 s)
+	PingAfter    time.Duration // no frame from the client this long: the server sends PING (20 s)
+	WriteStall   time.Duration // one frame write longer than this: closed (10 s)
+	JoinerGrace  time.Duration // a lost joiner leaves its room after this without a re-sign-in (30 s)
+	ExpireEvery  time.Duration // room expiry check interval (1 s)
+}
+
+func (l TcpLimits) withDefaults() (TcpLimits, error) {
+	if l.ConnsPerAddr < 0 || l.Conns < 0 || l.ReqRate < 0 || l.ReqBurst < 0 || l.Idle < 0 || l.PingAfter < 0 ||
+		l.WriteStall < 0 || l.JoinerGrace < 0 || l.ExpireEvery < 0 {
+		return l, fmt.Errorf("%w: a negative TCP limit", ErrConfig)
+	}
+	def := func(v *time.Duration, d time.Duration) {
+		if *v == 0 {
+			*v = d
+		}
+	}
+	if l.ConnsPerAddr == 0 {
+		l.ConnsPerAddr = DefaultConnsPerAddr
+	}
+	if l.Conns == 0 {
+		l.Conns = DefaultConns
+	}
+	if l.ReqRate == 0 {
+		l.ReqRate = DefaultReqRate
+	}
+	if l.ReqBurst == 0 {
+		l.ReqBurst = DefaultReqBurst
+	}
+	def(&l.Idle, DefaultIdle)
+	def(&l.PingAfter, DefaultPingAfter)
+	def(&l.WriteStall, DefaultWriteStall)
+	def(&l.JoinerGrace, DefaultJoinerGrace)
+	def(&l.ExpireEvery, DefaultExpireEvery)
+	return l, nil
+}
+
+// ServeConfig is what the serve loop needs.
+type ServeConfig struct {
+	// Handshake is the sign-in's config. Now and AfterFunc must both be set
+	// (production passes time.Now and a time.AfterFunc wrapper; ledger R16).
+	// A nil Sessions gets a new registry.
+	Handshake Config
+	Store     *store.Store
+	Rooms     rooms.Config // Notify must be nil: the server sets it
+	Tcp       TcpLimits
+	// DebugDelay holds every ROOM_LIST and ROOM_CREATED reply this long
+	// (setting debug_delay_ms; plan Task 18). Above 0 it needs a DataDir with
+	// a path element named np_runs (CheckDebugDelay).
+	DebugDelay time.Duration
+	DataDir    string
+	Log        Logger // nil = nothing logged
+}
+
+// CheckDebugDelay refuses a debug delay above 0 unless dataDir, made
+// absolute, has a path element named exactly np_runs (a test run's folder).
+func CheckDebugDelay(delay time.Duration, dataDir string) error {
+	if delay < 0 {
+		return fmt.Errorf("%w: debug_delay_ms is negative", ErrConfig)
+	}
+	if delay == 0 {
+		return nil
+	}
+	abs, err := filepath.Abs(dataDir)
+	if err != nil {
+		return fmt.Errorf("%w: debug_delay_ms: data_dir: %v", ErrConfig, err)
+	}
+	for _, e := range strings.FieldsFunc(abs, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if e == "np_runs" {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: debug_delay_ms is %d but data_dir %q has no path element named np_runs (the delay is for test runs only)",
+		ErrConfig, delay.Milliseconds(), abs)
+}
+
+// Server is the request side.
+type Server struct {
+	cfg   ServeConfig
+	lim   TcpLimits
+	now   func() time.Time
+	after func(d time.Duration, f func()) (stop func() bool)
+	log   Logger
+	st    *store.Store
+	rooms *rooms.Table
+	ep    atomic.Pointer[func(uint32) (netip.AddrPort, bool)]
+
+	tmu     sync.RWMutex
+	tickets map[uint32][16]byte // number -> the current session's udp_ticket
+
+	mu         sync.Mutex
+	closed     bool
+	nConns     int
+	perAddr    map[string]int
+	conns      map[*conn]struct{}
+	players    map[uint32]*player
+	rtt        map[uint32]uint16 // number -> its latest RTT_REPORT
+	sent       map[[8]byte]*sidState
+	stopExpire func() bool
+	wg         sync.WaitGroup
+	writing    atomic.Int64 // frame writes in progress (tests settle on it before moving the clock)
+
+	// Test hooks (nil in production).
+	hookDispatch func(typ uint8)       // called before each request is dispatched
+	hookEnded    func(number uint32)   // called when a signed-in session's end is handled
+}
+
+// player is a number's current connection; gen rises at every sign-in and
+// loss, so a grace timer sees whether the player came back.
+type player struct {
+	cur *conn
+	gen uint64
+}
+
+// sidState is what was last sent for a sid: its Version (removals included),
+// whether that was a removal, and the snapshot (nil after a removal).
+type sidState struct {
+	ver     uint64
+	removed bool
+	snap    *rooms.Snapshot
+	at      time.Time // when the removal was sent (pruning)
+}
+
+// NewServer checks cfg and makes the server and its room table. Serve runs it.
+func NewServer(cfg ServeConfig) (*Server, error) {
+	if cfg.Handshake.Now == nil || cfg.Handshake.AfterFunc == nil {
+		return nil, fmt.Errorf("%w: the serve loop needs both Now and AfterFunc set", ErrConfig)
+	}
+	if cfg.Handshake.Sessions == nil {
+		cfg.Handshake.Sessions = NewSessions()
+	}
+	if err := cfg.Handshake.Check(); err != nil {
+		return nil, err
+	}
+	if cfg.Store == nil {
+		return nil, fmt.Errorf("%w: no store", ErrConfig)
+	}
+	if cfg.Rooms.Notify != nil {
+		return nil, fmt.Errorf("%w: Rooms.Notify is the server's", ErrConfig)
+	}
+	if err := CheckDebugDelay(cfg.DebugDelay, cfg.DataDir); err != nil {
+		return nil, err
+	}
+	lim, err := cfg.Tcp.withDefaults()
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{
+		cfg:     cfg,
+		lim:     lim,
+		now:     cfg.Handshake.Now,
+		after:   cfg.Handshake.AfterFunc,
+		log:     cfg.Log,
+		st:      cfg.Store,
+		tickets: map[uint32][16]byte{},
+		perAddr: map[string]int{},
+		conns:   map[*conn]struct{}{},
+		players: map[uint32]*player{},
+		rtt:     map[uint32]uint16{},
+		sent:    map[[8]byte]*sidState{},
+	}
+	if s.log == nil {
+		s.log = nopLog{}
+	}
+	rc := cfg.Rooms
+	rc.Notify = s.onSnapshot
+	s.rooms = rooms.New(rc, s.now)
+	s.mu.Lock()
+	s.stopExpire = s.after(lim.ExpireEvery, s.expireTick)
+	s.mu.Unlock()
+	return s, nil
+}
+
+// Rooms returns the room table (the UDP side's SameRoom).
+func (s *Server) Rooms() *rooms.Table { return s.rooms }
+
+// Limits returns the TCP limits in use, defaults applied.
+func (s *Server) Limits() TcpLimits { return s.lim }
+
+// SignInConfig returns the sign-in's config in use.
+func (s *Server) SignInConfig() Config { return s.cfg.Handshake }
+
+// SetEndpoint sets the lookup MEMBERS takes endpoints from (udpside's
+// Side.Endpoint). Until it is set, every member is sent with ip 0.0.0.0 port 0.
+func (s *Server) SetEndpoint(f func(number uint32) (netip.AddrPort, bool)) { s.ep.Store(&f) }
+
+// Ticket is udpside's Deps.Ticket: the current signed-in session's udp_ticket.
+// It takes only s.tmu (read), so it is cheap and never waits on request work.
+func (s *Server) Ticket(number uint32) ([16]byte, bool) {
+	s.tmu.RLock()
+	t, ok := s.tickets[number]
+	s.tmu.RUnlock()
+	return t, ok
+}
+
+// UdpDeps binds udpside's Deps to this server (ledger R49).
+func (s *Server) UdpDeps(lim udpside.Limits) udpside.Deps {
+	return udpside.Deps{
+		Ticket:          s.Ticket,
+		SameRoom:        s.rooms.SameRoom,
+		EndpointChanged: s.EndpointChanged,
+		Limits:          lim,
+	}
+}
+
+// Serve accepts connections until ln is closed (then it returns nil).
+func (s *Server) Serve(ln net.Listener) error {
+	for {
+		nc, err := ln.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			s.log.Count("tcp_accept_errors", 1)
+			// Not the server's clock: only a pause so a failing accept (no
+			// file handles left) does not spin.
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		s.accept(nc)
+	}
+}
+
+// Close closes every connection and stops the timers; it returns once every
+// connection's goroutines have ended. The listener is the caller's to close.
+func (s *Server) Close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	cs := make([]*conn, 0, len(s.conns))
+	for c := range s.conns {
+		cs = append(cs, c)
+	}
+	stop := s.stopExpire
+	s.mu.Unlock()
+	stop()
+	for _, c := range cs {
+		c.kill()
+	}
+	s.wg.Wait()
+}
+
+func addrKey(a net.Addr) string {
+	if t, ok := a.(*net.TCPAddr); ok {
+		return t.IP.String()
+	}
+	if a == nil {
+		return ""
+	}
+	return a.String()
+}
+
+func (s *Server) accept(raw net.Conn) {
+	key := addrKey(raw.RemoteAddr())
+	s.mu.Lock()
+	if s.closed || s.nConns >= s.lim.Conns || s.perAddr[key] >= s.lim.ConnsPerAddr {
+		s.mu.Unlock()
+		raw.Close()
+		s.log.Count("tcp_refused", 1)
+		return
+	}
+	c := &conn{srv: s, addr: key, out: make(chan outItem, outQueue), dead: make(chan struct{})}
+	c.nc = &guardConn{Conn: raw, after: s.after, limit: s.lim.WriteStall, active: &s.writing,
+		onStall: func() { s.log.Count("tcp_write_stalls", 1) }}
+	s.nConns++
+	s.perAddr[key]++
+	s.conns[c] = struct{}{}
+	s.wg.Add(1)
+	s.mu.Unlock()
+	go s.run(c)
+}
+
+func (s *Server) release(c *conn) {
+	s.mu.Lock()
+	s.nConns--
+	if s.perAddr[c.addr]--; s.perAddr[c.addr] <= 0 {
+		delete(s.perAddr, c.addr)
+	}
+	delete(s.conns, c)
+	s.mu.Unlock()
+}
+
+// run is a connection's reader goroutine.
+func (s *Server) run(c *conn) {
+	defer s.wg.Done()
+	defer s.release(c)
+	defer func() {
+		if r := recover(); r != nil { // ledger R7: a bug ends this connection, never the process
+			c.kill()
+			s.log.Count("panics", 1)
+			s.log.Error("connection", fmt.Errorf("panic: %v", r))
+		}
+	}()
+	sess, err := Handshake(c.nc, s.cfg.Handshake, s.st)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrRefused):
+			s.log.Count("signin_refused", 1)
+		case errors.Is(err, ErrTimeout):
+			s.log.Count("signin_timeouts", 1)
+		default:
+			s.log.Count("signin_failed", 1)
+		}
+		c.kill()
+		return
+	}
+	c.sess = sess
+	c.bucket = limits.NewBucket(s.lim.ReqRate, s.lim.ReqBurst, s.now)
+	c.lastRecv.Store(s.now().UnixNano())
+	if !s.register(c) { // the server is closing
+		s.cfg.Handshake.Sessions.Drop(sess)
+		c.kill()
+		return
+	}
+	defer s.ended(c)
+	s.log.Count("signins", 1)
+	go c.writer()
+	s.armIdle(c, s.lim.PingAfter)
+	s.readLoop(c)
+}
+
+func (s *Server) readLoop(c *conn) {
+	defer func() {
+		if r := recover(); r != nil { // ledger R7
+			s.log.Count("panics", 1)
+			s.log.Error("request", fmt.Errorf("panic: %v", r))
+		}
+		c.kill()
+	}()
+	for {
+		f, err := c.sess.Read()
+		if err != nil {
+			return
+		}
+		c.lastRecv.Store(s.now().UnixNano())
+		if !s.dispatch(c, f) {
+			return
+		}
+	}
+}
+
+// register makes c its number's current connection and the holder of the UDP
+// ticket. A current connection that is still open was REPLACED by this sign-in
+// (Handshake has sent it REPLACED): its session ended for good, so a joiner
+// leaves its room now (ledger R25), before this session's first request.
+func (s *Server) register(c *conn) bool {
+	n := c.sess.Player.Number
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return false
+	}
+	p := s.players[n]
+	if p == nil {
+		p = &player{}
+		s.players[n] = p
+	}
+	replaced := p.cur != nil
+	p.cur = c
+	p.gen++
+	s.mu.Unlock()
+	s.tmu.Lock()
+	s.tickets[n] = c.sess.UdpTicket
+	s.tmu.Unlock()
+	if replaced {
+		s.rooms.DropPlayer(n)
+	}
+	return true
+}
+
+// ended handles a signed-in session's end. When it was still its number's
+// current connection, either a newer session of its key is registered (it was
+// REPLACED and its close got here before the newer session's register): a
+// joiner leaves its room now (R25); or it was lost: a grace timer drops a
+// joiner from its room unless the player signs in again within JoinerGrace. A
+// host is never dropped (DropPlayer leaves hosts alone; the room expires). When
+// it was no longer current, the newer session's register has handled it.
+func (s *Server) ended(c *conn) {
+	n := c.sess.Player.Number
+	reg := s.cfg.Handshake.Sessions.Get(c.sess.Pubkey)
+	replaced := reg != nil && reg != c.sess
+	s.cfg.Handshake.Sessions.Drop(c.sess)
+	s.tmu.Lock()
+	if t, ok := s.tickets[n]; ok && t == c.sess.UdpTicket {
+		delete(s.tickets, n)
+	}
+	s.tmu.Unlock()
+	s.mu.Lock()
+	p := s.players[n]
+	cur := p != nil && p.cur == c
+	var gen uint64
+	if cur {
+		p.cur = nil
+		p.gen++
+		gen = p.gen
+	}
+	closed := s.closed
+	s.mu.Unlock()
+	if cur && replaced {
+		s.rooms.DropPlayer(n)
+	} else if cur && !closed {
+		s.after(s.lim.JoinerGrace, func() {
+			s.mu.Lock()
+			gone := p.cur == nil && p.gen == gen && !s.closed
+			s.mu.Unlock()
+			if gone {
+				s.rooms.DropPlayer(n)
+			}
+		})
+	}
+	if s.hookEnded != nil {
+		s.hookEnded(n)
+	}
+}
+
+// ---- the connection ----------------------------------------------------------------
+
+type outItem struct {
+	typ  uint8
+	body []byte
+	done chan struct{} // closed once the write returned (nil: nobody waits)
+}
+
+type conn struct {
+	srv      *Server
+	nc       net.Conn // the guarded connection
+	addr     string   // source address key (connection and room limits; never logged)
+	sess     *Session // set by the reader before the writer starts
+	bucket   *limits.Bucket
+	out      chan outItem
+	dead     chan struct{}
+	once     sync.Once
+	lastRecv atomic.Int64 // UnixNano on the server's clock of the last client frame
+	pingFor  atomic.Int64 // the lastRecv the server's PING was sent for
+
+	idleMu   sync.Mutex
+	idleStop func() bool
+}
+
+// kill closes the connection once; the reader and writer end on it.
+func (c *conn) kill() {
+	c.once.Do(func() {
+		close(c.dead)
+		c.nc.Close()
+		c.idleMu.Lock()
+		if c.idleStop != nil {
+			c.idleStop()
+		}
+		c.idleMu.Unlock()
+	})
+}
+
+func (c *conn) writer() {
+	for {
+		select {
+		case <-c.dead:
+			return
+		case it := <-c.out:
+			err := c.sess.Send(it.typ, it.body)
+			if it.done != nil {
+				close(it.done)
+			}
+			if err != nil {
+				c.kill()
+				return
+			}
+		}
+	}
+}
+
+// enqueue queues a frame for the writer; a full queue closes the connection.
+func (c *conn) enqueue(it outItem) bool {
+	select {
+	case <-c.dead:
+		return false
+	default:
+	}
+	select {
+	case c.out <- it:
+		return true
+	default:
+		c.srv.log.Count("tcp_backlog_closed", 1)
+		c.kill()
+		return false
+	}
+}
+
+func (c *conn) member() rooms.Member {
+	return rooms.Member{Number: c.sess.Player.Number, Xuid: c.sess.Player.Xuid, Name: c.sess.Player.Name,
+		Build: c.sess.BuildId, Fp: c.sess.Fp, HasFp: c.sess.HasFp}
+}
+
+// guardConn closes the connection when one Write takes longer than limit on
+// the server's clock (ledger R16): a client that stops reading cannot hold a
+// writer, the sign-in, or an older session's REPLACED write.
+type guardConn struct {
+	net.Conn
+	after   func(d time.Duration, f func()) (stop func() bool)
+	limit   time.Duration
+	active  *atomic.Int64
+	onStall func()
+}
+
+func (g *guardConn) Write(b []byte) (int, error) {
+	g.active.Add(1)
+	defer g.active.Add(-1)
+	stop := g.after(g.limit, func() {
+		g.onStall()
+		g.Conn.Close()
+	})
+	n, err := g.Conn.Write(b)
+	stop()
+	return n, err
+}
+
+// ---- idle and the server's PING --------------------------------------------------
+
+func (s *Server) armIdle(c *conn, d time.Duration) {
+	c.idleMu.Lock()
+	defer c.idleMu.Unlock()
+	select {
+	case <-c.dead:
+		return
+	default:
+	}
+	c.idleStop = s.after(d, func() { s.idleCheck(c) })
+}
+
+// idleCheck closes a connection silent for Idle and sends one PING per silence
+// once it is silent for PingAfter (WIRE.md W4), then re-arms for the next.
+func (s *Server) idleCheck(c *conn) {
+	last := c.lastRecv.Load()
+	silent := s.now().Sub(time.Unix(0, last))
+	if silent >= s.lim.Idle {
+		s.log.Count("tcp_idle_closed", 1)
+		c.kill()
+		return
+	}
+	next := s.lim.PingAfter - silent
+	if silent >= s.lim.PingAfter {
+		if c.pingFor.Swap(last) != last {
+			c.enqueue(outItem{typ: wire.TypePing})
+		}
+		next = s.lim.Idle - silent
+	}
+	s.armIdle(c, next)
+}
+
+// ---- requests ------------------------------------------------------------------
+
+type marshaler interface{ Marshal() []byte }
+
+// marshal returns m's bytes, or an error for a value Marshal would panic on or
+// a body over one frame (ledger R7: checked before any write).
+func marshal(m marshaler) (b []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			b, err = nil, fmt.Errorf("marshal: %v", r)
+		}
+	}()
+	b = m.Marshal()
+	if len(b) > wire.MaxFrameBody {
+		return nil, fmt.Errorf("marshal: body of %d bytes", len(b))
+	}
+	return b, nil
+}
+
+// reply queues a reply; false (close the connection) when it cannot be built.
+func (s *Server) reply(c *conn, typ uint8, m marshaler) bool {
+	b, err := marshal(m)
+	if err != nil {
+		s.log.Error("reply", err)
+		return false
+	}
+	c.enqueue(outItem{typ: typ, body: b})
+	return true
+}
+
+// replyHeld is reply, held for DebugDelay when it is set (ROOM_LIST and
+// ROOM_CREATED only). The connection goes on reading meanwhile.
+func (s *Server) replyHeld(c *conn, typ uint8, m marshaler) bool {
+	if s.cfg.DebugDelay <= 0 {
+		return s.reply(c, typ, m)
+	}
+	b, err := marshal(m)
+	if err != nil {
+		s.log.Error("reply", err)
+		return false
+	}
+	s.after(s.cfg.DebugDelay, func() { c.enqueue(outItem{typ: typ, body: b}) })
+	return true
+}
+
+func (s *Server) ack(c *conn, req uint32, status uint8) bool {
+	return s.reply(c, wire.TypeAck, wire.Ack{Req: req, Status: status})
+}
+
+// dispatch handles one request; false closes the connection (a malformed or
+// unknown frame, or a store that could not decide: ledger R27, R30, R31).
+func (s *Server) dispatch(c *conn, f wire.Frame) bool {
+	if s.hookDispatch != nil {
+		s.hookDispatch(f.Type)
+	}
+	if f.Type == wire.TypePong { // the answer to the server's PING
+		_, err := wire.UnmarshalPong(f.Body)
+		return s.okBody(err)
+	}
+	if !c.bucket.Take() {
+		s.log.Count("tcp_rate_limited", 1)
+		if f.Type == wire.TypeRttReport { // no reply to give
+			return true
+		}
+		return s.ack(c, f.Seq, StatusRate)
+	}
+	n := c.sess.Player.Number
+	switch f.Type {
+	case wire.TypeRoomCreate:
+		m, err := wire.UnmarshalRoomCreate(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		var given *[16]byte
+		if m.HasToken == 1 {
+			t := m.Token
+			given = &t
+		}
+		tok, st := s.rooms.Create(c.member(), c.addr, m.Sid, m.PublicSlots, m.PrivateSlots, given, m.Record, m.Qos)
+		if st != rooms.StatusDone {
+			tok = [16]byte{}
+		}
+		return s.replyHeld(c, wire.TypeRoomCreated, wire.RoomCreated{Req: f.Seq, Status: st, Token: tok})
+
+	case wire.TypeRoomSearch:
+		m, err := wire.UnmarshalRoomSearch(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		return s.replyHeld(c, wire.TypeRoomList, s.roomList(f.Seq, s.rooms.Search(n, c.sess.BuildId, int(m.Max))))
+
+	case wire.TypeRoomJoin:
+		m, err := wire.UnmarshalRoomJoin(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		// Join's Notify has queued MEMBERS for every member and waited for
+		// their writes before Join returns (onSnapshot), so ROOM_JOINED,
+		// queued after it, follows them (WIRE.md W1).
+		tok, st, v := s.rooms.Join(c.member(), m.Sid)
+		if st == rooms.StatusDone {
+			s.mu.Lock()
+			if ss := s.sent[m.Sid]; ss != nil && ss.removed && ss.ver > v { // ledger R26
+				st, tok = rooms.StatusNoRoom, [16]byte{}
+			}
+			s.mu.Unlock()
+		} else {
+			tok = [16]byte{}
+		}
+		return s.reply(c, wire.TypeRoomJoined, wire.RoomJoined{Req: f.Seq, Status: st, Token: tok})
+
+	case wire.TypeRoomLeave:
+		m, err := wire.UnmarshalRoomLeave(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		return s.ack(c, f.Seq, s.rooms.Leave(n, m.Sid))
+
+	case wire.TypeRoomDelete:
+		m, err := wire.UnmarshalRoomDelete(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		st, gone := s.rooms.Delete(n, m.Sid)
+		s.onGone(gone)
+		return s.ack(c, f.Seq, st)
+
+	case wire.TypeRoomStart:
+		m, err := wire.UnmarshalRoomStart(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		return s.ack(c, f.Seq, s.rooms.Start(n, m.Sid))
+
+	case wire.TypeRoomEnd:
+		m, err := wire.UnmarshalRoomEnd(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		return s.ack(c, f.Seq, s.rooms.End(n, m.Sid))
+
+	case wire.TypeRoomHeartbeat:
+		m, err := wire.UnmarshalRoomHeartbeat(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		return s.ack(c, f.Seq, s.rooms.Heartbeat(n, m.Sid, m.Filled, m.Qos))
+
+	case wire.TypeStatsWrite:
+		m, err := wire.UnmarshalStatsWrite(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		st, err := s.st.ApplyWrite(n, m)
+		if err != nil { // nothing decided (R27, R30): no ACK; the game resends after its re-sign-in
+			s.log.Count("stats_write_errors", 1)
+			s.log.Error("stats write", err)
+			return false
+		}
+		return s.ack(c, f.Seq, st)
+
+	case wire.TypeStatsRead:
+		m, err := wire.UnmarshalStatsRead(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		views, err := s.st.ReadViews(m.Xuid, m.ViewIds)
+		if err != nil { // R31: never an empty answer the game would take for data
+			s.log.Count("stats_read_errors", 1)
+			return false
+		}
+		return s.reply(c, wire.TypeStats, wire.Stats{Req: f.Seq, Views: views})
+
+	case wire.TypeBoardRead:
+		m, err := wire.UnmarshalBoardRead(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		page, err := s.st.Board(m.ViewId, m.RatingProp, m.Mode, m.StartRank, m.Xuid, int(m.Rows))
+		if err != nil {
+			s.log.Count("stats_read_errors", 1)
+			return false
+		}
+		return s.reply(c, wire.TypeBoard, wire.Board{Req: f.Seq, Page: page})
+
+	case wire.TypeRttReport:
+		m, err := wire.UnmarshalRttReport(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		s.mu.Lock()
+		s.rtt[n] = m.ServerRttMs
+		s.mu.Unlock()
+		return true
+
+	case wire.TypePing:
+		_, err := wire.UnmarshalPing(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		return s.reply(c, wire.TypePong, wire.Pong{Req: f.Seq})
+	}
+	s.log.Count("tcp_bad_frames", 1) // a type a client never sends
+	return false
+}
+
+func (s *Server) okBody(err error) bool {
+	if err != nil {
+		s.log.Count("tcp_bad_frames", 1)
+		return false
+	}
+	return true
+}
+
+// roomEntrySize is a ROOM_LIST entry's size on the wire.
+func roomEntrySize(l rooms.Listing) int { return 8 + 4 + 1 + 1 + 2 + 1 + 2 + len(l.Record) + 2 + len(l.Qos) }
+
+// roomList builds ROOM_LIST: host_rtt_ms is the host's latest RTT_REPORT (0
+// when none; ledger R21), and the list is cut at the last room that fits one
+// frame (25 rooms with the largest record and qos would not).
+func (s *Server) roomList(req uint32, ls []rooms.Listing) wire.RoomList {
+	out := wire.RoomList{Req: req}
+	size := 4 + 1
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, l := range ls {
+		if size += roomEntrySize(l); size > wire.MaxFrameBody {
+			break
+		}
+		out.Rooms = append(out.Rooms, wire.RoomEntry{Sid: l.Sid, HostNumber: l.HostNumber, Filled: l.Filled, Total: l.Total,
+			HostRttMs: s.rtt[l.HostNumber], Verdict: l.Verdict, Record: l.Record, Qos: l.Qos})
+	}
+	return out
+}
+
+// ---- MEMBERS and ROOM_GONE ---------------------------------------------------------
+
+type waiter struct{ done, dead chan struct{} }
+
+// onSnapshot is the room table's Notify. A snapshot not newer than the last
+// thing sent for its sid is dropped (R21, R26). The MEMBERS frames are queued
+// under s.mu, then waited for (written, or their connection gone) with no
+// lock held, so the change's caller (a ROOM_JOIN) answers after them.
+func (s *Server) onSnapshot(snap rooms.Snapshot) {
+	s.mu.Lock()
+	ss := s.sent[snap.Sid]
+	if ss != nil && snap.Version <= ss.ver {
+		s.mu.Unlock()
+		s.log.Count("members_stale_dropped", 1)
+		return
+	}
+	if ss == nil {
+		ss = &sidState{}
+		s.sent[snap.Sid] = ss
+	}
+	ss.ver, ss.removed, ss.snap = snap.Version, false, &snap
+	ws := s.queueMembersLocked(&snap)
+	s.mu.Unlock()
+	for _, w := range ws {
+		select {
+		case <-w.done:
+		case <-w.dead:
+		}
+	}
+}
+
+// EndpointChanged is udpside's Deps.EndpointChanged: MEMBERS is sent again to
+// every member of the number's room, with the endpoints read now. It re-sends
+// the last snapshot sent for that sid at its own Version (the one cause that
+// may repeat a Version: the member list is the same, only an endpoint moved);
+// it neither moves the sid's last Version nor waits for the writes (it runs on
+// the UDP side's goroutine). Being queued under s.mu, it cannot overtake a
+// newer snapshot's MEMBERS on any member's queue.
+func (s *Server) EndpointChanged(number uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ss := range s.sent {
+		if ss.snap == nil {
+			continue
+		}
+		for _, m := range ss.snap.Members {
+			if m.Number == number {
+				s.queueMembersLocked(ss.snap)
+				return
+			}
+		}
+	}
+}
+
+// queueMembersLocked builds MEMBERS from snap and queues it for every member
+// with a connection. s.mu is held; the endpoint lookup takes the UDP side's
+// lock and s.tmu (Ticket), never s.mu.
+func (s *Server) queueMembersLocked(snap *rooms.Snapshot) []waiter {
+	if len(snap.Members) < 1 || len(snap.Members) > wire.MaxMembers {
+		s.log.Count("members_bad_count", 1)
+		return nil
+	}
+	m := wire.Members{Sid: snap.Sid, Token: snap.Token, Verdict: snap.Verdict}
+	var ep func(uint32) (netip.AddrPort, bool)
+	if p := s.ep.Load(); p != nil {
+		ep = *p
+	}
+	for _, rm := range snap.Members {
+		var flags uint8
+		if rm.Host {
+			flags = 1
+		}
+		e := wire.Member{Number: rm.Number, Xuid: rm.Xuid, Name: rm.Name, Flags: flags}
+		if ep != nil {
+			if ap, ok := ep(rm.Number); ok && ap.Addr().Unmap().Is4() {
+				e.Ip, e.Port = ap.Addr().Unmap().As4(), ap.Port()
+			}
+		}
+		m.Members = append(m.Members, e)
+	}
+	b, err := marshal(m)
+	if err != nil {
+		s.log.Error("members", err)
+		return nil
+	}
+	var ws []waiter
+	for _, rm := range snap.Members {
+		p := s.players[rm.Number]
+		if p == nil || p.cur == nil {
+			continue
+		}
+		done := make(chan struct{})
+		if p.cur.enqueue(outItem{typ: wire.TypeMembers, body: b, done: done}) {
+			ws = append(ws, waiter{done, p.cur.dead})
+		}
+	}
+	return ws
+}
+
+// onGone sends ROOM_GONE for each removal not older than the last thing sent
+// for its sid; the removal's Version becomes the sid's last (R26).
+func (s *Server) onGone(gs []rooms.Gone) {
+	if len(gs) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	for _, g := range gs {
+		ss := s.sent[g.Sid]
+		if ss != nil && (g.Version < ss.ver || (g.Version == ss.ver && !ss.removed)) {
+			s.log.Count("gone_stale_dropped", 1)
+			continue
+		}
+		if ss == nil {
+			ss = &sidState{}
+			s.sent[g.Sid] = ss
+		}
+		ss.ver, ss.removed, ss.snap, ss.at = g.Version, true, nil, now
+		p := s.players[g.Number]
+		if p == nil || p.cur == nil {
+			continue
+		}
+		b, err := marshal(wire.RoomGone{Sid: g.Sid, Reason: g.Reason})
+		if err != nil {
+			s.log.Error("room gone", err)
+			continue
+		}
+		p.cur.enqueue(outItem{typ: wire.TypeRoomGone, body: b})
+	}
+}
+
+// expireTick removes rooms without a heartbeat, sends their ROOM_GONE, forgets
+// removals older than gonePrune, and re-arms.
+func (s *Server) expireTick() {
+	s.onGone(s.rooms.Expire())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	now := s.now()
+	for sid, ss := range s.sent {
+		if ss.removed && now.Sub(ss.at) >= gonePrune {
+			delete(s.sent, sid)
+		}
+	}
+	s.stopExpire = s.after(s.lim.ExpireEvery, s.expireTick)
+}
