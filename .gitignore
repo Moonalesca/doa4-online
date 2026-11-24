@@ -18,3 +18,8 @@ logs/
 # OS
 Thumbs.db
 .DS_Store
+
+# Real online server: secrets, built binaries, bundles (never committed)
+server/secrets/
+server/bin/
+*.tar.gz
