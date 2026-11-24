@@ -693,8 +693,12 @@ void RecvIdleIsALoss() {
     CHECK(WaitFor([&] { return p.client.counters().idle_losses == 1; }, 1500));
     long long ms = MsSince(t0);
     CHECK(ms >= 560 && ms <= 1000);
-    CHECK(p.client.counters().losses == 1);
-    CHECK(p.fake.connected() || p.fake.connections() >= 2);
+    // Serve counts idle_losses before Run, after closing the socket, counts the loss: wait for it (round 2 RED run
+    // saw losses == 0 here once)
+    CHECK(WaitFor([&] { return p.client.counters().losses == 1; }, 500));
+    // the client, not the fake, ended the connection (was "fake connected or reconnected", true only when read in the
+    // instant after idle_losses rose)
+    CHECK(WaitFor([&] { return p.fake.peer_closes() == 1; }, 500));
     CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));  // the reconnect schedule ran
   }
   {
@@ -885,6 +889,188 @@ void StopWhileIdle() {
   CHECK(WaitFor([&] { return p.fake.peer_closes() == 1; }, 1500));
 }
 
+// ---- fix round 2 (ruling R74) ----
+ClientConfig* Quick(ClientConfig* c) {  // keepalive 150, idle 600, no reconnect inside the test's window
+  c->keepalive_ms = 150;
+  c->recv_idle_ms = 600;
+  c->reconnect_ms = {5000, 5000, 5000, 5000};
+  return c;
+}
+
+int CountOn(const FakeServer& f, int conn, uint8_t type) {
+  int n = 0;
+  for (const auto& r : f.received()) n += r.conn == conn && r.type == type;
+  return n;
+}
+
+// G1: the game Posts RTT_REPORT (no reply) more often than keepalive_ms, so the send-silence PING never fires, and Go
+// PINGs only after 20 s with nothing RECEIVED (serve.go idleCheck), so it never PINGs either. The client also PINGs
+// after keepalive_ms with nothing received, once per silence, so a live server's PONG keeps recv_idle_ms from firing.
+// Wrong versions: the send-silence PING only (the idle bound fires in a quiet lobby), a PING every pass once the
+// receive side is quiet (more than one per silence).
+void RttOnlyLobbyKeepsLink() {
+  {
+    Pair p;  // the fake answers PING with PONG and never PINGs on its own
+    CHECK(p.Up([](ClientConfig* c) { Quick(c); }));
+    auto t0 = Clock::now();
+    while (MsSince(t0) < 3000) {  // 5 x the idle bound
+      p.client.Post(wire::kTypeRttReport, wire::Encode(wire::RttReport{40}));
+      Sleep(100);
+    }
+    auto c = p.client.counters();
+    std::printf("note: rtt-only lobby: pings %u pongs %u idle_losses %u\n", c.pings_sent, c.pongs_received,
+                c.idle_losses);
+    CHECK(CountOn(p.fake, 1, wire::kTypeRttReport) >= 3);  // precondition: the send side was never quiet
+    CHECK(c.idle_losses == 0);
+    CHECK(c.losses == 0);
+    CHECK(c.pings_sent > 0);
+    CHECK(c.pongs_received > 0);
+    CHECK(p.client.link() == Client::Link::kUp);
+    CHECK(p.fake.connections() == 1);
+  }
+  {
+    Pair p;  // a fake that answers nothing: one receive-silence PING, then the idle bound still fires
+    CHECK(p.Up([](ClientConfig* c) { Quick(c); }));
+    p.fake.set_handler(Never);
+    auto t0 = Clock::now();
+    while (p.client.counters().idle_losses == 0 && MsSince(t0) < 1500) {
+      p.client.Post(wire::kTypeRttReport, wire::Encode(wire::RttReport{40}));
+      Sleep(50);
+    }
+    long long ms = MsSince(t0);
+    CHECK(p.client.counters().idle_losses == 1);
+    CHECK(ms >= 560 && ms <= 1000);
+    CHECK(CountOn(p.fake, 1, wire::kTypeRttReport) >= 3);  // precondition: the send side was never quiet
+    CHECK(CountOn(p.fake, 1, wire::kTypePing) == 1);
+  }
+}
+
+// G5: Go takes a rate token for PING and answers a PING over the rate with ACK 7 (serve.go dispatch). The client counts
+// that ACK as a late reply (no ticket has its seq) and keeps the link. Wrong versions: the ACK closing the connection
+// or reaching a ticket.
+void PingOverRateIsLate() {
+  Pair p;
+  CHECK(p.Up([](ClientConfig* c) { c->keepalive_ms = 150; }));
+  p.fake.AckRateNext();
+  CHECK(WaitFor([&] { return p.client.counters().late_replies == 1; }, 1500));
+  CHECK(p.fake.count_type(wire::kTypePing) >= 1);
+  CHECK(WaitFor([&] { return p.client.counters().pongs_received >= 1; }, 1500));  // the next PING is answered
+  CHECK(p.client.counters().late_replies == 1);
+  CHECK(p.client.counters().losses == 0);
+  CHECK(p.client.link() == Client::Link::kUp);
+}
+
+// G2: seqs restart per connection. A ticket from an earlier connection (replied, never taken) must not take a live
+// ticket's seq mapping on the new connection with it, when the R70 sweep drops it or when it is taken. Wrong version:
+// seq_to_ticket_ erased by seq alone (the live ticket's reply is counted late and the ticket fails).
+void OldTicketKeepsNewSeq() {
+  for (int via_take = 0; via_take < 2; ++via_take) {
+    Pair p;
+    CHECK(p.Up([](ClientConfig* c) { c->request_limit_ms = 1000; c->reconnect_ms = {100, 100, 100, 100}; }));
+    uint32_t t1 = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+    CHECK(WaitFor([&] { return p.client.Ready(t1); }, 1500));  // replied, not taken
+    auto tr = Clock::now();
+    CHECK(LastOf(p.fake, wire::kTypeRoomSearch).seq == 3);
+    p.fake.set_handler(Never);
+    p.fake.CloseConn();
+    CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));
+    if (!via_take)
+      while (MsSince(tr) < 1500) Sleep(2);  // t1 is dropped 2 x 1000 ms after its reply
+    uint32_t t2 = p.client.Submit(wire::kTypeRoomSearch, SearchBody());  // the new connection's first request
+    CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeRoomSearch) == 2; }, 1000));
+    Received q = LastOf(p.fake, wire::kTypeRoomSearch);
+    CHECK(q.conn == 2 && q.seq == 3);  // precondition: the same seq as t1's
+    uint8_t ty = 0;
+    std::vector<uint8_t> body;
+    if (via_take) {
+      CHECK(p.client.Take(t1, &ty, &body) == Client::Poll::kReply);  // an old reply in hand is still handed over
+    } else {
+      while (MsSince(tr) < 2100) Sleep(2);
+      p.client.Post(wire::kTypeRttReport, wire::Encode(wire::RttReport{40}));  // the sweep: t1 is dropped now
+      CHECK(p.client.counters().tickets_expired == 1);
+    }
+    p.fake.SendFrame(wire::kTypeRoomList, wire::Encode(wire::RoomList{3, {}}));
+    CHECK(WaitFor([&] { return p.client.Ready(t2); }, 1500));
+    CHECK(p.client.Take(t2, &ty, &body) == Client::Poll::kReply);
+    CHECK(p.client.counters().late_replies == 0);
+  }
+}
+
+// G3 (ruling R74): only REFUSE codes 1, 2, 4, 5 stop the client; any other code (0, 3, 6-255) on a re-sign-in is a
+// failed attempt and the schedule goes on. Wrong version: every code but 3 permanent (a forged zero-mac REFUSE with an
+// unknown code would stop the client).
+void UnknownRefuseCodesRetried() {
+  for (int code : {0, 9}) {
+    FakeServer::Options o = FakeOpts();
+    o.refuse_later_exact = code;
+    Pair p(o);
+    CHECK(p.Up([](ClientConfig* c) { c->reconnect_ms = {100, 100, 100, 100}; }));
+    p.fake.CloseConn();
+    CHECK(WaitFor([&] { return p.fake.connections() >= 4; }, 2000));
+    CHECK(p.client.last_refuse().text == "refused");  // precondition: the REFUSE was received
+    CHECK(p.client.last_refuse().code == code);
+    CHECK(p.client.ThreadRunning());
+    CHECK(p.client.counters().errors == 0);
+    CHECK(!p.log.Has("the client stops"));
+    CHECK(p.client.signins() == 1);
+    CHECK(p.client.link() == Client::Link::kDown);
+  }
+}
+
+// G4 (ruling R74): last_refuse() is cleared at each accepted WELCOME, so a refusal shows only while it is current.
+// Wrong version: a REFUSE 3 kept after the client signed in again.
+void RefusalClearedAtWelcome() {
+  FakeServer::Options o = FakeOpts();
+  o.refuse_later_code = 3;
+  Pair p(o);
+  CHECK(p.Up());
+  p.fake.CloseConn();
+  CHECK(WaitFor([&] { return p.client.last_refuse().code == 3; }, 2000));
+  p.fake.set_refuse_later_code(0);
+  CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));
+  Refusal r = p.client.last_refuse();
+  CHECK(r.code == 0);
+  CHECK(r.text.empty());
+  CHECK(p.client.link() == Client::Link::kUp);
+}
+
+// R70's other arms: a ticket sent and past its limit with the link up (never replied) is dropped 2 x the limit after
+// its DEADLINE; a ticket already past its limit at a loss counts from its deadline, not from the loss. Wrong versions:
+// counted from the Submit (dropped 300 ms early), the past-deadline arm missing (never dropped), the loss's time used.
+void ExpiryArms() {
+  {
+    Pair p;
+    CHECK(p.Up([](ClientConfig* c) { c->request_limit_ms = 300; }));
+    p.fake.set_handler(Never);
+    auto t0 = Clock::now();
+    p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+    CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeRoomSearch) == 1; }, 1000));
+    while (MsSince(t0) < 750) Sleep(2);
+    p.client.Post(wire::kTypeRttReport, wire::Encode(wire::RttReport{40}));  // runs the sweep
+    CHECK(p.client.counters().tickets_expired == 0);  // 750 < 300 + 2 x 300
+    while (MsSince(t0) < 1000) Sleep(2);
+    p.client.Post(wire::kTypeRttReport, wire::Encode(wire::RttReport{40}));
+    CHECK(p.client.counters().tickets_expired == 1);
+    CHECK(p.client.link() == Client::Link::kUp);
+  }
+  {
+    Pair p;
+    CHECK(p.Up([](ClientConfig* c) { c->request_limit_ms = 300; c->reconnect_ms = {5000, 5000, 5000, 5000}; }));
+    p.fake.set_handler(Never);
+    auto t0 = Clock::now();
+    p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+    CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeRoomSearch) == 1; }, 1000));
+    while (MsSince(t0) < 600) Sleep(2);  // past its limit, still held by the client
+    p.fake.CloseConn();
+    CHECK(WaitFor([&] { return p.client.link() == Client::Link::kDown; }, 1000));
+    long long lost = MsSince(t0);
+    CHECK(lost >= 590 && lost <= 850);  // precondition: the loss came after the deadline
+    while (MsSince(t0) < 1000) Sleep(2);
+    p.client.Post(wire::kTypeRttReport, wire::Encode(wire::RttReport{40}));  // dropped (link down); the sweep runs
+    CHECK(p.client.counters().tickets_expired == 1);  // from the deadline (900), not from the loss (>= 1190)
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -918,6 +1104,12 @@ int main() {
   BadBodiesNeverSent();
   SubmitWhileDownFails();
   StopWhileIdle();
+  RttOnlyLobbyKeepsLink();
+  PingOverRateIsLate();
+  OldTicketKeepsNewSeq();
+  UnknownRefuseCodesRetried();
+  RefusalClearedAtWelcome();
+  ExpiryArms();
   std::printf("note: run took %lld ms\n", MsSince(t0));
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

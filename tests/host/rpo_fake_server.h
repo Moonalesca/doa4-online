@@ -15,7 +15,8 @@
 //   30, an empty ROOM_LIST, ROOM_CREATED/ROOM_JOINED status 0 with a fixed token, an empty STATS, a BOARD for the
 //   asked view), PING gets PONG, PONG and RTT_REPORT get nothing (as serve.go's dispatch). A test can replace the
 //   handler. DIFFERENT from Go: no rate limit (Go answers ANY request over its rate with ACK status 7, whatever the
-//   request's own reply type; AckRateNext() makes the fake answer the next request that way), no idle close, no
+//   request's own reply type, PING included; RTT_REPORT over the rate gets no reply; only PONG is handled before the
+//   rate: serve.go dispatch. AckRateNext() makes the fake treat the next frame that way), no idle close, no
 //   server PING of its own unless SendFrame is called, a request body is not decoded (Go closes the connection on a
 //   malformed body).
 // - Fault helpers (any thread): SendFrame (next server seq, key K), SendBadMac, SendRaw, CloseConn (a close without
@@ -73,6 +74,7 @@ class FakeServer {
     uint8_t refuse_hello_code = 0;        // non-zero: REFUSE this code (seq 1) instead of CHALLENGE
     uint8_t refuse_signin_code = 0;       // non-zero: REFUSE this code (seq 2) instead of WELCOME
     uint8_t refuse_later_code = 0;        // non-zero: the same, on every connection after the first
+    int refuse_later_exact = -1;          // 0..255: REFUSE exactly this code (0 included) after the first connection
     std::string refuse_text = "refused";  // the REFUSE text (any byte; rpo::wire's Encode keeps it)
     uint32_t number = 0x010203;           // WELCOME number on the first connection
     uint32_t number_later = 0;            // non-zero: WELCOME number on every later connection
@@ -145,11 +147,16 @@ class FakeServer {
     std::lock_guard<std::mutex> l(mu_);
     handler_ = std::move(h);
   }
-  // The next request (not PING, PONG or RTT_REPORT: Go's dispatch handles those before the rate) gets ACK status 7.
+  // The next frame from the client is over the rate, as Go's dispatch (serve.go): only PONG is handled before the
+  // rate; any request, PING included, gets ACK status 7 (req = its seq); an RTT_REPORT over the rate gets no reply.
   void AckRateNext() { ack_rate_next_ = true; }
   void set_number_later(uint32_t n) {
     std::lock_guard<std::mutex> l(mu_);
     o_.number_later = n;
+  }
+  void set_refuse_later_code(uint8_t code) {  // read at each new connection's sign-in
+    std::lock_guard<std::mutex> l(mu_);
+    o_.refuse_later_code = code;
   }
 
   // ---- faults, any thread; they act on the connection being served (after its WELCOME) ----
@@ -405,7 +412,9 @@ class FakeServer {
       return;
     }
     uint8_t refuse = o.refuse_signin_code != 0 ? o.refuse_signin_code : (conn > 1 ? o.refuse_later_code : 0);
-    if (refuse != 0) {
+    bool refuse_exact = refuse == 0 && conn > 1 && o.refuse_later_exact >= 0 && o.refuse_later_exact <= 255;
+    if (refuse_exact) refuse = uint8_t(o.refuse_later_exact);
+    if (refuse != 0 || refuse_exact) {
       Out(s, wire::kTypeRefuse, wire::Encode(wire::Refuse{refuse, o.refuse_text}), true);
       return;
     }
@@ -438,9 +447,8 @@ class FakeServer {
         h = handler_;
       }
       std::vector<Reply> replies;
-      if (r.type != wire::kTypePing && r.type != wire::kTypePong && r.type != wire::kTypeRttReport &&
-          ack_rate_next_.exchange(false)) {
-        replies = {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 7})}};
+      if (r.type != wire::kTypePong && ack_rate_next_.exchange(false)) {  // over the rate (serve.go dispatch)
+        if (r.type != wire::kTypeRttReport) replies = {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 7})}};
       } else {
         replies = h ? h(r) : DefaultReply(r);
       }

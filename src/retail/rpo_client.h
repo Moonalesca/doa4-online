@@ -4,7 +4,9 @@
 // SIGNIN with has_fp 0 (plan D24), WELCOME or REFUSE) on the client's own thread and blocks the caller for at most
 // ClientConfig::signin_wait_ms. After a good sign-in the thread keeps the connection: it sends the game's requests,
 // matches replies to tickets by `req` (= the request frame's seq), keeps pushes (MEMBERS, ROOM_GONE), answers the
-// server's PING with PONG, sends its own PING after keepalive_ms with no frame sent (WIRE.md W4), and on a lost
+// server's PING with PONG, sends its own PING after keepalive_ms with no frame sent (WIRE.md W4) and, once per
+// silence, after keepalive_ms with no frame received (ruling R74: reply-less Posts such as RTT_REPORT keep the send
+// side busy while the server, which PINGs only when it has received nothing, stays quiet), and on a lost
 // connection signs in again after reconnect_ms[0], [1], [2], then every reconnect_ms[3].
 //
 // Rules (plan Task 10, controller rulings in the task brief):
@@ -17,11 +19,13 @@
 //   closed, link() stays kDown, the number is not adopted, counters().errors rises and is logged, and the thread
 //   stops retrying.
 // - A REFUSE on a RE-sign-in with a permanent code (1 build not served, 2 name refused, 4 bad proof, 5 proto) stops
-//   the retrying (ruling R71): link() stays kDown, last_refuse() holds the code and the sanitised text,
-//   counters().errors rises and is logged with the code. REFUSE 3 (server full) and a bad CHALLENGE on a re-sign-in
-//   are failed attempts: the schedule goes on.
-// - No frame from the server for recv_idle_ms (60 s, WIRE.md W4's idle limit; a live server PINGs after 20 s of
-//   silence) is a loss: tickets fail and the reconnect schedule starts.
+//   the retrying (rulings R71, R74): link() stays kDown, last_refuse() holds the code and the sanitised text,
+//   counters().errors rises and is logged with the code. A REFUSE with any other code (3 server full, and 0 or 6-255,
+//   which are not known to be permanent) and a bad CHALLENGE on a re-sign-in are failed attempts: the schedule goes
+//   on. last_refuse() is the latest REFUSE since the latest accepted WELCOME: each accepted WELCOME clears it.
+// - No frame from the server for recv_idle_ms (60 s, WIRE.md W4's idle limit; a live server answers our PING and
+//   PINGs itself after 20 s with nothing received) is a loss: tickets fail and the reconnect schedule starts.
+// - Seqs restart on each connection: a ticket from an earlier connection never removes a live ticket's seq mapping.
 // - Tickets: Submit returns a ticket (0 when 64 tickets are held and not yet taken). A ticket fails (Take gives
 //   kFailed) after request_limit_ms from its Submit, at a lost connection (queued or sent), when it was submitted
 //   while the link was not up, when its body is refused before sending (an empty body for a type whose WIRE.md body
@@ -75,7 +79,7 @@ struct ClientConfig {
   uint32_t signin_wait_ms = 4000;
   uint32_t request_limit_ms = 8000;
   // Timing seams (ruling PR-G5); the defaults are the plan's values.
-  uint32_t keepalive_ms = 20000;                                // WIRE.md W4: PING after this long with no frame sent
+  uint32_t keepalive_ms = 20000;  // WIRE.md W4: PING after this long with no frame sent, or none received (R74)
   std::array<uint32_t, 4> reconnect_ms = {1000, 2000, 4000, 8000};  // the last one repeats
   uint32_t recv_idle_ms = 60000;  // WIRE.md W4: no frame from the server this long = a loss
 };
@@ -98,7 +102,8 @@ struct SignIn {
 
 struct ClientCounters {
   uint32_t losses = 0;           // signed-in connections lost (closed, bad frame, bad mac/seq/len, malformed body)
-  uint32_t errors = 0;           // counted errors (a re-sign-in WELCOME with another number)
+  uint32_t errors = 0;           // counted errors (a re-sign-in WELCOME with another number; a permanent REFUSE
+                                 // code 1, 2, 4 or 5 on a re-sign-in)
   uint32_t encode_failures = 0;  // requests refused before sending (see the header comment)
   uint32_t post_replies = 0;     // replies to Posts (dropped)
   uint32_t post_nonzero = 0;     // of those, an ACK whose status is not 0
@@ -142,7 +147,9 @@ class Client {
   uint32_t signins() const;
   std::array<uint8_t, 16> udp_ticket() const;
   ClientCounters counters() const;
-  Refusal last_refuse() const;  // the latest REFUSE, first sign-in or re-sign-in (code 0 = none)
+  // The latest REFUSE (first sign-in or re-sign-in) since the latest accepted WELCOME, which clears it (code 0 and an
+  // empty text = none; a REFUSE carrying code 0 keeps its text).
+  Refusal last_refuse() const;
   bool ThreadRunning() const;  // for tests: the client thread has started and not yet ended
 
  private:
@@ -171,6 +178,7 @@ class Client {
   bool QueueFrame(Conn* c, uint8_t type, std::span<const uint8_t> body);
   void FailWaitingLocked();
   void ExpireLocked(Clock::time_point now);
+  void EraseSeqLocked(uint32_t ticket, uint32_t seq);
   void Say(const std::string& line) const;
   uint32_t Enqueue(uint8_t type, std::vector<uint8_t> body, bool post);
 

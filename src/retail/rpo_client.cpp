@@ -301,6 +301,7 @@ struct Client::Conn {
   Clock::time_point last_queued{};
   uint32_t ping_seq = 0;  // seq of our latest keep-alive PING
   Clock::time_point last_recv{};  // the last whole frame from the server (recv_idle_ms)
+  Clock::time_point pinged_for{};  // last_recv as it was at our latest PING (one receive-silence PING per silence)
   void Close() {
     CloseSock(sock);
     sock = kBad;
@@ -486,9 +487,17 @@ Client::Poll Client::Take(uint32_t ticket, uint8_t* type, std::vector<uint8_t>* 
     if (body) *body = std::move(k.body);
     p = Poll::kReply;
   }
-  if (k.seq != 0) seq_to_ticket_.erase(k.seq);
+  EraseSeqLocked(ticket, k.seq);
   tickets_.erase(it);
   return p;
+}
+
+// Seqs restart on each connection: a ticket from an earlier one may share its seq with a live ticket on this one, so
+// the mapping is erased only while it still points to this ticket. Under mu_.
+void Client::EraseSeqLocked(uint32_t ticket, uint32_t seq) {
+  if (seq == 0) return;
+  auto st = seq_to_ticket_.find(seq);
+  if (st != seq_to_ticket_.end() && st->second == ticket) seq_to_ticket_.erase(st);
 }
 
 bool Client::Ready(uint32_t ticket) const {
@@ -549,7 +558,7 @@ void Client::ExpireLocked(Clock::time_point now) {
     bool ready = k.state == TState::kReply || k.state == TState::kFailed;
     Clock::time_point since = ready ? k.ready_at : k.deadline;
     if ((ready || now >= k.deadline) && now - since >= keep) {
-      if (k.seq != 0) seq_to_ticket_.erase(k.seq);
+      EraseSeqLocked(it->first, k.seq);
       ++counters_.tickets_expired;
       it = tickets_.erase(it);
     } else {
@@ -829,11 +838,18 @@ Client::End Client::Serve(Conn* c) {
         if (post_seqs_.size() > kMaxPostSeqs) post_seqs_.pop_front();
       }
     }
-    // keep-alive (WIRE.md W4): PING after keepalive_ms with no frame sent
+    // keep-alive (WIRE.md W4): PING after keepalive_ms with no frame sent, and (ruling R74) once per receive-silence
+    // after keepalive_ms with no frame received: Go PINGs only when IT has received nothing, and a client that keeps
+    // Posting reply-less RTT_REPORTs is never send-silent, so without this nothing would come back and the idle bound
+    // below would drop a live connection. Any reply to our PING (PONG, or ACK 7 over the rate) refreshes last_recv.
     auto now = Clock::now();
-    if (c->out.empty() && now - c->last_queued >= std::chrono::milliseconds(cfg_.keepalive_ms)) {
+    const auto keepalive = std::chrono::milliseconds(cfg_.keepalive_ms);
+    bool send_quiet = c->out.empty() && now - c->last_queued >= keepalive;
+    bool recv_quiet = now - c->last_recv >= keepalive && c->pinged_for != c->last_recv;
+    if (send_quiet || recv_quiet) {
       if (!QueueFrame(c, wire::kTypePing, wire::Encode(wire::Ping{}))) return End::kLost;
       c->ping_seq = c->send_seq;
+      c->pinged_for = c->last_recv;
       std::lock_guard<std::mutex> l(mu_);
       ++counters_.pings_sent;
     }
@@ -894,6 +910,7 @@ void Client::Run() {
         signins_ = 1;
         first_number_ = r.number;
         udp_ticket_ = r.udp_ticket;
+        last_refuse_ = {};  // R74: cleared at each accepted WELCOME
       }
     }
   }
@@ -936,8 +953,10 @@ void Client::Run() {
       SignIn s = Handshake(&n, Clock::now() + std::chrono::milliseconds(cfg_.signin_wait_ms));
       if (s.result != SignIn::Result::kOk) {
         n.Close();
-        // R71: a permanent REFUSE (1 build, 2 name, 4 proof, 5 proto) stops the retrying; 3 (full) is retried
-        bool permanent = s.result == SignIn::Result::kRefused && s.refuse_code != 3;
+        // R71/R74: a permanent REFUSE (1 build, 2 name, 4 proof, 5 proto) stops the retrying; any other code (3
+        // full, 0, 6-255: not known to be permanent) is a failed attempt and the schedule goes on
+        const uint8_t rc = s.refuse_code;
+        bool permanent = s.result == SignIn::Result::kRefused && (rc == 1 || rc == 2 || rc == 4 || rc == 5);
         if (s.result == SignIn::Result::kRefused) {
           std::lock_guard<std::mutex> l(mu_);
           last_refuse_ = {s.refuse_code, s.refuse_text};
@@ -959,6 +978,7 @@ void Client::Run() {
           link_ = Link::kUp;
           ++signins_;
           udp_ticket_ = s.udp_ticket;
+          last_refuse_ = {};  // R74: a refusal shows only while it is current
         } else {
           ++counters_.errors;
         }
