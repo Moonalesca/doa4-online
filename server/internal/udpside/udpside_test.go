@@ -1,0 +1,897 @@
+package udpside
+
+// Tests over real loopback UDP sockets (127.0.0.1, port 0). A "nothing
+// arrives" check is never a sleep: after each dropped datagram the test sends
+// one that IS answered (or relayed) on the same path and asserts that the next
+// datagram received is that one, and it compares the whole Counts struct, so
+// each drop shows WHICH rule dropped it. Read deadlines (2 s of wall clock)
+// only bound a test that would otherwise hang.
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"net"
+	"net/netip"
+	"sync"
+	"testing"
+	"time"
+
+	"d4ro/internal/wire"
+)
+
+// t0 is the start of a 30 s cookie slot (1_800_000_000 / 30 = 60_000_000).
+var t0 = time.Unix(1_800_000_000, 0)
+
+const (
+	n1 uint32 = 0x000101
+	n2 uint32 = 0x000102
+	n3 uint32 = 0x000103
+	n4 uint32 = 0x000104
+	n5 uint32 = 0x000105
+	n9 uint32 = 0x000109 // never has a ticket
+)
+
+var (
+	roomR  = [16]byte{'R', 'o', 'o', 'm', 'R'}      // n1, n2, n5
+	roomR2 = [16]byte{'R', 'o', 'o', 'm', 'R', '2'} // n3, n4
+	roomR3 = [16]byte{'R', 'o', 'o', 'm', 'R', '3'} // n1, n3
+)
+
+// open lifts the hello bucket out of the way for tests that are not about it
+// (every test socket is 127.0.0.1, so all share one hello bucket); the relay
+// limits and ForgetAfter stay zero, which means the W4 defaults.
+var open = Limits{HelloRate: 1e6, HelloBurst: 1e6}
+
+func ticketOf(n uint32, gen byte) [16]byte {
+	var t [16]byte
+	binary.LittleEndian.PutUint32(t[:], n)
+	t[4] = gen
+	t[15] = 0xA5
+	return t
+}
+
+// ---- fakes ----------------------------------------------------------------------
+
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *fakeClock) now() time.Time      { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
+func (c *fakeClock) set(t time.Time)     { c.mu.Lock(); c.t = t; c.mu.Unlock() }
+func (c *fakeClock) add(d time.Duration) { c.mu.Lock(); c.t = c.t.Add(d); c.mu.Unlock() }
+
+// fakeDeps stands in for reqside's tickets and rooms.(*Table).SameRoom (same
+// rule: the token's room holds both numbers and from != to). Every call checks
+// that the Side's lock is free (R39): TryLock fails while Serve holds it.
+type fakeDeps struct {
+	mu        sync.Mutex
+	side      *Side
+	tickets   map[uint32][16]byte
+	rooms     map[[16]byte][]uint32
+	changed   []uint32
+	lockedDep int
+}
+
+func newFakeDeps() *fakeDeps {
+	f := &fakeDeps{tickets: map[uint32][16]byte{}, rooms: map[[16]byte][]uint32{}}
+	for _, n := range []uint32{n1, n2, n3, n4, n5} {
+		f.tickets[n] = ticketOf(n, 1)
+	}
+	f.rooms[roomR] = []uint32{n1, n2, n5}
+	f.rooms[roomR2] = []uint32{n3, n4}
+	f.rooms[roomR3] = []uint32{n1, n3}
+	return f
+}
+
+func (f *fakeDeps) checkLock() {
+	if f.side != nil {
+		if f.side.mu.TryLock() {
+			f.side.mu.Unlock()
+		} else {
+			f.lockedDep++
+		}
+	}
+}
+
+func (f *fakeDeps) ticket(n uint32) [16]byte { f.mu.Lock(); defer f.mu.Unlock(); return f.tickets[n] }
+func (f *fakeDeps) setTicket(n uint32, t [16]byte) {
+	f.mu.Lock()
+	f.tickets[n] = t
+	f.mu.Unlock()
+}
+func (f *fakeDeps) changes() []uint32 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]uint32(nil), f.changed...)
+}
+func (f *fakeDeps) locked() int { f.mu.Lock(); defer f.mu.Unlock(); return f.lockedDep }
+
+func has(ms []uint32, n uint32) bool {
+	for _, m := range ms {
+		if m == n {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *fakeDeps) deps(lim Limits) Deps {
+	return Deps{
+		Ticket: func(n uint32) ([16]byte, bool) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.checkLock()
+			t, ok := f.tickets[n]
+			return t, ok
+		},
+		SameRoom: func(tok [16]byte, from, to uint32) bool {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.checkLock()
+			ms := f.rooms[tok]
+			return from != to && has(ms, from) && has(ms, to)
+		},
+		EndpointChanged: func(n uint32) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.checkLock()
+			f.changed = append(f.changed, n)
+		},
+		Limits: lim,
+	}
+}
+
+// ---- environment ----------------------------------------------------------------
+
+type env struct {
+	t    *testing.T
+	clk  *fakeClock
+	fd   *fakeDeps
+	srv  *net.UDPConn
+	side *Side
+	want Counts
+}
+
+func listen(t *testing.T) *net.UDPConn {
+	t.Helper()
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	if err := c.SetReadBuffer(4 << 20); err != nil {
+		t.Fatalf("SetReadBuffer: %v", err)
+	}
+	return c
+}
+
+// newSide builds a Side over a real socket without starting Serve.
+func newSide(t *testing.T, lim Limits) *env {
+	t.Helper()
+	e := &env{t: t, clk: &fakeClock{t: t0}, fd: newFakeDeps(), srv: listen(t)}
+	e.side = New(e.srv, e.fd.deps(lim), e.clk.now)
+	e.fd.side = e.side
+	t.Cleanup(func() {
+		e.srv.Close()
+		if n := e.fd.locked(); n != 0 {
+			t.Errorf("%d Deps calls were made with the Side's lock held", n)
+		}
+	})
+	return e
+}
+
+// newEnv also runs Serve; cleanup closes the socket and requires Serve to return nil (R45).
+func newEnv(t *testing.T, lim Limits) *env {
+	t.Helper()
+	e := newSide(t, lim)
+	done := make(chan error, 1)
+	go func() { done <- e.side.Serve() }()
+	t.Cleanup(func() {
+		e.srv.Close()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("Serve returned %v after Close, want nil", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Errorf("Serve did not return within 2 s of Close")
+		}
+	})
+	return e
+}
+
+func (e *env) check(step string) {
+	e.t.Helper()
+	if got := e.side.Counts(); got != e.want {
+		e.t.Fatalf("%s: counts %+v, want %+v", step, got, e.want)
+	}
+}
+
+type client struct {
+	e *env
+	c *net.UDPConn
+}
+
+func (e *env) client() *client {
+	c := listen(e.t)
+	e.t.Cleanup(func() { c.Close() })
+	return &client{e: e, c: c}
+}
+
+func (c *client) port() uint16 { return uint16(c.c.LocalAddr().(*net.UDPAddr).Port) }
+func (c *client) addr() netip.AddrPort {
+	ap := c.c.LocalAddr().(*net.UDPAddr).AddrPort()
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+}
+func (c *client) srvAddr() *net.UDPAddr    { return c.e.srv.LocalAddr().(*net.UDPAddr) }
+func (c *client) ticket(n uint32) [16]byte { return c.e.fd.ticket(n) }
+
+func (c *client) send(b []byte) {
+	c.e.t.Helper()
+	if _, err := c.c.WriteToUDP(b, c.srvAddr()); err != nil {
+		c.e.t.Fatalf("send: %v", err)
+	}
+}
+
+func (c *client) recv() []byte {
+	c.e.t.Helper()
+	c.c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 4096)
+	n, from, err := c.c.ReadFromUDP(buf)
+	if err != nil {
+		c.e.t.Fatalf("no datagram within 2 s: %v", err)
+	}
+	if from.Port != c.srvAddr().Port {
+		c.e.t.Fatalf("datagram from %v, want the server", from)
+	}
+	return append([]byte(nil), buf[:n]...)
+}
+
+// exchange sends a request and returns the next datagram, which must be no longer than the request.
+func (c *client) exchange(req []byte) []byte {
+	c.e.t.Helper()
+	c.send(req)
+	rep := c.recv()
+	if len(rep) > len(req) {
+		c.e.t.Fatalf("reply %d bytes to a %d-byte request (kind %d)", len(rep), len(req), req[5])
+	}
+	return rep
+}
+
+func asCookie(t *testing.T, rep []byte) [16]byte {
+	t.Helper()
+	if len(rep) != 22 {
+		t.Fatalf("reply %d bytes, want a 22-byte COOKIE", len(rep))
+	}
+	ck, err := wire.UnmarshalCookie(rep)
+	if err != nil {
+		t.Fatalf("reply is not a COOKIE: %v", err)
+	}
+	return ck.Cookie
+}
+
+func (c *client) cookie(n uint32) [16]byte {
+	c.e.t.Helper()
+	return asCookie(c.e.t, c.exchange(wire.Hello0{Number: n}.Marshal()))
+}
+
+func hello1(n uint32, tk, ck [16]byte, ctr uint32) []byte {
+	return wire.Hello1{Number: n, Cookie: ck, Counter: ctr, Mac: wire.Hello1Mac(tk, n, ck, ctr)}.Marshal()
+}
+
+func (c *client) wantOk(rep []byte, ctr uint32) {
+	c.e.t.Helper()
+	if len(rep) != 16 {
+		c.e.t.Fatalf("reply %d bytes, want a 16-byte HELLO_OK", len(rep))
+	}
+	ok, err := wire.UnmarshalHelloOk(rep)
+	if err != nil {
+		c.e.t.Fatalf("reply is not a HELLO_OK: %v", err)
+	}
+	if ok.Counter != ctr || ok.Ip != [4]byte{127, 0, 0, 1} || ok.Port != c.port() {
+		c.e.t.Fatalf("HELLO_OK %+v, want counter %d, 127.0.0.1:%d", ok, ctr, c.port())
+	}
+}
+
+// register takes a cookie and sends HELLO1 with the number's current ticket.
+func (c *client) register(n, ctr uint32) {
+	c.e.t.Helper()
+	ck := c.cookie(n)
+	c.wantOk(c.exchange(hello1(n, c.ticket(n), ck, ctr)), ctr)
+}
+
+func ping(n, tms uint32, tk [16]byte) []byte {
+	return wire.UdpPing{Number: n, TMs: tms, Mac: wire.UdpPingMac(tk, n, tms)}.Marshal()
+}
+
+func (c *client) wantPong(rep []byte, tms uint32) {
+	c.e.t.Helper()
+	p, err := wire.UnmarshalUdpPong(rep)
+	if err != nil || len(rep) != 10 || p.TMs != tms {
+		c.e.t.Fatalf("reply %x, want a 10-byte PONG t_ms %d (err %v)", rep, tms, err)
+	}
+}
+
+func (c *client) ping(n, tms uint32) {
+	c.e.t.Helper()
+	c.wantPong(c.exchange(ping(n, tms, c.ticket(n))), tms)
+}
+
+func relay(tok [16]byte, from, to uint32, ch uint8, payload []byte) []byte {
+	return wire.Relay{Token: tok, From: from, To: to, Chan: ch, Payload: payload}.Marshal()
+}
+
+// relayed sends b from one client and requires the next datagram at the other to be b, byte for byte.
+func (e *env) relayed(from, to *client, b []byte) {
+	e.t.Helper()
+	from.send(b)
+	got := to.recv()
+	if !bytes.Equal(got, b) {
+		e.t.Fatalf("relayed datagram %x, want %x", got, b)
+	}
+	e.want.Relayed++
+}
+
+func (e *env) wantEndpoint(n uint32, c *client) {
+	e.t.Helper()
+	ep, ok := e.side.Endpoint(n)
+	if !ok || ep != c.addr() {
+		e.t.Fatalf("Endpoint(%#x) = %v, %v; want %v, true", n, ep, ok, c.addr())
+	}
+}
+
+func (e *env) wantNoEndpoint(n uint32) {
+	e.t.Helper()
+	if ep, ok := e.side.Endpoint(n); ok {
+		e.t.Fatalf("Endpoint(%#x) = %v, true; want false", n, ep)
+	}
+}
+
+func (e *env) wantChanges(want ...uint32) {
+	e.t.Helper()
+	got := e.fd.changes()
+	if len(got) != len(want) {
+		e.t.Fatalf("EndpointChanged calls %v, want %v", got, want)
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			e.t.Fatalf("EndpointChanged calls %v, want %v", got, want)
+		}
+	}
+}
+
+// ---- HELLO0 / HELLO1 --------------------------------------------------------------
+
+func TestHello0(t *testing.T) {
+	e := newEnv(t, open)
+	a := e.client()
+	a.cookie(n1) // 22-byte COOKIE, no longer than the 64-byte HELLO0
+
+	full := wire.Hello0{Number: n1}.Marshal()
+	a.send(full[:63])
+	e.want.Malformed++
+	a.cookie(n1) // the next datagram is the sentinel's COOKIE: the 63-byte one got nothing
+	e.check("63-byte HELLO0")
+
+	a.send(append(append([]byte(nil), full...), 0))
+	e.want.Malformed++
+	a.cookie(n1)
+	e.check("65-byte HELLO0")
+	e.wantChanges()
+}
+
+func TestHello1Registers(t *testing.T) {
+	e := newEnv(t, open)
+	a := e.client()
+	e.wantNoEndpoint(n1)
+	ck := a.cookie(n1)
+	a.wantOk(a.exchange(hello1(n1, a.ticket(n1), ck, 1)), 1)
+	e.wantEndpoint(n1, a)
+	e.wantChanges(n1)
+
+	// Counter 1 again: nothing. The sentinel is a PING: had the replay been
+	// answered, its HELLO_OK would be the next datagram instead of the PONG.
+	a.send(hello1(n1, a.ticket(n1), ck, 1))
+	e.want.Auth++
+	a.ping(n1, 7001)
+	e.check("counter 1 again")
+
+	// A wrong mac (another number's ticket): nothing.
+	a.send(hello1(n1, ticketOf(n2, 1), ck, 2))
+	e.want.Auth++
+	a.ping(n1, 7002)
+	e.check("wrong mac")
+
+	// A number with no ticket: nothing.
+	a.send(hello1(n9, ticketOf(n9, 1), ck, 1))
+	e.want.Auth++
+	a.ping(n1, 7003)
+	e.check("no ticket")
+	// ... and with the mac of the all-zero ticket a "no ticket" lookup returns beside false.
+	a.send(hello1(n9, [16]byte{}, ck, 1))
+	e.want.Auth++
+	a.ping(n1, 7004)
+	e.check("no ticket, zero-ticket mac")
+
+	// The refusals left the counter at 1: counter 2 is accepted (a keep-alive, no EndpointChanged).
+	a.wantOk(a.exchange(hello1(n1, a.ticket(n1), ck, 2)), 2)
+	e.wantChanges(n1)
+	e.check("counter 2")
+}
+
+func TestHello1CookieFromAnotherPort(t *testing.T) {
+	e := newEnv(t, open)
+	a, c := e.client(), e.client()
+	ckA := a.cookie(n1)
+
+	rep := c.exchange(hello1(n1, c.ticket(n1), ckA, 1))
+	fresh := asCookie(t, rep) // a fresh COOKIE, no registration
+	if fresh == ckA {
+		t.Fatalf("fresh cookie for another port equals the first port's cookie")
+	}
+	e.wantNoEndpoint(n1)
+	e.wantChanges()
+	e.check("cookie of another port")
+
+	// The fresh cookie is c's own: it registers.
+	c.wantOk(c.exchange(hello1(n1, c.ticket(n1), fresh, 1)), 1)
+	e.wantEndpoint(n1, c)
+	e.wantChanges(n1)
+}
+
+// The current and the previous 30 s slot are accepted: a cookie taken at the
+// start of a slot is good 59 s later and stale at 60 s.
+func TestCookieLife(t *testing.T) {
+	e := newEnv(t, open)
+	a := e.client()
+	ck := a.cookie(n1)
+	e.clk.add(59 * time.Second)
+	a.wantOk(a.exchange(hello1(n1, a.ticket(n1), ck, 1)), 1)
+
+	e.clk.add(time.Second)
+	rep := a.exchange(hello1(n1, a.ticket(n1), ck, 2))
+	fresh := asCookie(t, rep)
+	if fresh == ck {
+		t.Fatalf("stale cookie answered with the same cookie")
+	}
+	a.wantOk(a.exchange(hello1(n1, a.ticket(n1), fresh, 2)), 2)
+	e.check("cookie life")
+}
+
+// After 45 s of the injected clock without a HELLO1 the endpoint is forgotten.
+func TestEndpointForgotten(t *testing.T) {
+	e := newEnv(t, open)
+	a, b := e.client(), e.client()
+	a.register(n1, 1)
+	e.clk.add(5 * time.Second)
+	b.register(n2, 1)
+	e.clk.add(40*time.Second - time.Millisecond) // a: 45 s - 1 ms
+	e.wantEndpoint(n1, a)
+	e.clk.add(time.Millisecond) // a: 45 s
+	e.wantNoEndpoint(n1)
+	e.wantEndpoint(n2, b)
+
+	// A RELAY to the forgotten number: dropped, no endpoint.
+	b.send(relay(roomR, n2, n1, 0, []byte("lost")))
+	e.want.NoEndpoint++
+	b.ping(n2, 1)
+	e.check("relay to forgotten")
+
+	// A PING from the forgotten endpoint: dropped, the source is no longer registered.
+	a.send(ping(n1, 2, a.ticket(n1)))
+	e.want.WrongSource++
+	a.cookie(n1)
+	e.check("ping from forgotten")
+
+	// Forgetting called nothing; registering again is a first registration.
+	e.wantChanges(n1, n2)
+	a.register(n1, 2)
+	e.wantChanges(n1, n2, n1)
+}
+
+// Review Focus 3 and R39: a keep-alive from the same endpoint calls nothing, a move calls EndpointChanged.
+func TestEndpointMoves(t *testing.T) {
+	e := newEnv(t, open)
+	a, d, b := e.client(), e.client(), e.client()
+	a.register(n1, 1)
+	e.wantChanges(n1)
+	a.register(n1, 2)
+	e.wantChanges(n1)
+	e.wantEndpoint(n1, a)
+
+	d.register(n1, 3)
+	e.wantEndpoint(n1, d)
+	e.wantChanges(n1, n1)
+
+	// The old endpoint no longer speaks for n1.
+	b.register(n2, 1)
+	e.wantChanges(n1, n1, n2)
+	a.send(relay(roomR, n1, n2, 0, []byte("old")))
+	e.want.WrongSource++
+	e.relayed(d, b, relay(roomR, n1, n2, 0, []byte("new")))
+	e.check("relay from the old endpoint")
+
+	a.send(ping(n1, 5, a.ticket(n1)))
+	e.want.WrongSource++
+	a.cookie(n1)
+	e.check("ping from the old endpoint")
+	d.ping(n1, 6)
+}
+
+// R37/R38: the counter and the registration live under their ticket.
+func TestTicketChange(t *testing.T) {
+	e := newEnv(t, open)
+	a, b := e.client(), e.client()
+	a.register(n1, 5)
+	b.register(n2, 1)
+	e.wantChanges(n1, n2)
+
+	e.fd.setTicket(n1, ticketOf(n1, 2)) // a new sign-in
+	e.wantNoEndpoint(n1)
+	b.send(relay(roomR, n2, n1, 0, []byte("to old")))
+	e.want.NoEndpoint++
+	b.ping(n2, 1)
+	e.check("relay to a number whose ticket changed")
+
+	// A PING with the new ticket's mac from the old registration: not live, dropped.
+	a.send(ping(n1, 2, a.ticket(n1)))
+	e.want.WrongSource++
+	a.cookie(n1)
+	e.check("ping after the ticket changed")
+
+	// Counter 1 under the new ticket is accepted although 5 was accepted under the old one.
+	a.register(n1, 1)
+	e.wantEndpoint(n1, a)
+	e.wantChanges(n1, n2, n1)
+
+	// The old ticket's mac no longer works.
+	a.send(ping(n1, 3, ticketOf(n1, 1)))
+	e.want.Auth++
+	a.ping(n1, 4)
+	e.check("ping with the old ticket")
+	e.relayed(b, a, relay(roomR, n2, n1, 0, []byte("to new")))
+}
+
+// ---- PING ----------------------------------------------------------------------------
+
+func TestPing(t *testing.T) {
+	e := newEnv(t, open)
+	a, c := e.client(), e.client()
+	a.register(n1, 1)
+	a.ping(n1, 0xDEADBEEF) // PONG with the same t_ms, 10 <= 30 bytes
+
+	a.send(ping(n1, 11, ticketOf(n2, 1)))
+	e.want.Auth++
+	a.ping(n1, 12)
+	e.check("wrong mac")
+
+	// The right mac from a socket that is not n1's registered endpoint: nothing.
+	c.send(ping(n1, 13, c.ticket(n1)))
+	e.want.WrongSource++
+	c.cookie(n1)
+	e.check("right mac, unregistered socket")
+
+	// A number nobody registered.
+	a.send(ping(n2, 14, a.ticket(n2)))
+	e.want.WrongSource++
+	a.ping(n1, 15)
+	e.check("unregistered number")
+
+	// A 29-byte PING.
+	a.send(ping(n1, 16, a.ticket(n1))[:29])
+	e.want.Malformed++
+	a.ping(n1, 17)
+	e.check("short ping")
+}
+
+// ---- RELAY ----------------------------------------------------------------------------
+
+func TestRelay(t *testing.T) {
+	e := newEnv(t, open)
+	a, b, c, x := e.client(), e.client(), e.client(), e.client()
+	a.register(n1, 1)
+	b.register(n2, 1)
+	x.register(n3, 1)
+
+	e.relayed(a, b, relay(roomR, n1, n2, 0, []byte("hello b")))
+	e.relayed(b, a, relay(roomR, n2, n1, 0, []byte("hello a")))
+	sentinel := func(step string, p string) {
+		t.Helper()
+		e.relayed(a, b, relay(roomR, n1, n2, 0, []byte(p)))
+		e.check(step)
+	}
+
+	// From a third socket with A's number.
+	c.send(relay(roomR, n1, n2, 0, []byte("spoof")))
+	e.want.WrongSource++
+	sentinel("third socket", "s1")
+
+	// With a token of another room.
+	a.send(relay(roomR2, n1, n2, 0, []byte("other room")))
+	e.want.NotMember++
+	sentinel("other room's token", "s2")
+
+	// To a registered non-member (n3 is not in R); x must receive nothing.
+	a.send(relay(roomR, n1, n3, 0, []byte("non-member")))
+	e.want.NotMember++
+	e.relayed(a, x, relay(roomR3, n1, n3, 0, []byte("s3 for x")))
+	e.check("non-member")
+
+	// To a member with no endpoint (n5 is in R, never registered).
+	a.send(relay(roomR, n1, n5, 0, []byte("nobody")))
+	e.want.NoEndpoint++
+	sentinel("no endpoint", "s4")
+
+	// Sizes: the largest datagram (1241 bytes) passes; 1242 bytes is dropped.
+	big := relay(roomR, n1, n2, 0, bytes.Repeat([]byte{0x5A}, wire.MaxGamePayload))
+	if len(big) != 1241 {
+		t.Fatalf("largest RELAY is %d bytes, want 1241", len(big))
+	}
+	e.relayed(a, b, big)
+	a.send(append(append([]byte(nil), big...), 0x5A))
+	e.want.Malformed++
+	sentinel("1242-byte relay", "s5")
+
+	// Channels: chan 0 empty, chan 1 with 7 bytes and chan 3: dropped; chan 1 and 2 with 8 bytes pass.
+	a.send(relay(roomR, n1, n2, 0, nil))
+	e.want.Malformed++
+	sentinel("chan 0 empty", "s6")
+	e.relayed(a, b, relay(roomR, n1, n2, 1, []byte("12345678")))
+	e.relayed(b, a, relay(roomR, n2, n1, 2, []byte("12345678")))
+	a.send(relay(roomR, n1, n2, 1, []byte("1234567")))
+	e.want.Malformed++
+	sentinel("chan 1, 7 bytes", "s7")
+	a.send(relay(roomR, n1, n2, 3, []byte("12345678")))
+	e.want.Malformed++
+	sentinel("chan 3", "s8")
+
+	// DIRECT and every server-to-client kind arriving at the server: dropped.
+	direct := wire.Direct{Token: roomR, From: n1, To: n2, Chan: 0, Payload: []byte("direct")}.Marshal()
+	for i, d := range [][]byte{
+		direct,
+		wire.Cookie{}.Marshal(),
+		wire.HelloOk{Counter: 1, Ip: [4]byte{127, 0, 0, 1}, Port: b.port()}.Marshal(),
+		wire.UdpPong{TMs: 1}.Marshal(),
+	} {
+		a.send(d)
+		e.want.Malformed++
+		sentinel("server-side kind "+string(rune('0'+i)), "k"+string(rune('0'+i)))
+	}
+
+	// A wrong magic, a wrong version, an unknown kind, and a 5-byte datagram.
+	good := relay(roomR, n1, n2, 0, []byte("x"))
+	for i, mut := range []func(b []byte) []byte{
+		func(b []byte) []byte { b[0] ^= 1; return b },
+		func(b []byte) []byte { b[4] = 2; return b },
+		func(b []byte) []byte { b[5] = 9; return b },
+		func(b []byte) []byte { return b[:5] },
+	} {
+		a.send(mut(append([]byte(nil), good...)))
+		e.want.Malformed++
+		sentinel("bad header "+string(rune('0'+i)), "h"+string(rune('0'+i)))
+	}
+}
+
+// ---- limits -----------------------------------------------------------------------------
+
+// R36: HELLO0, HELLO1 and PING share one bucket per source ADDRESS (10 a
+// second, burst 10 by default): 11 requests from 127.0.0.1 in one instant, on
+// two ports and of two kinds, get 10 answers.
+func TestHelloBucketShared(t *testing.T) {
+	e := newEnv(t, Limits{})
+	a, b := e.client(), e.client()
+	a.register(n1, 1)      // 2 tokens
+	b.register(n2, 1)      // 2 tokens
+	e.clk.add(time.Second) // full again: 10
+
+	for i := 0; i < 4; i++ {
+		a.send(wire.Hello0{Number: n1}.Marshal())
+	}
+	for i := uint32(1); i <= 3; i++ {
+		a.send(ping(n1, i, a.ticket(n1)))
+	}
+	for i := uint32(11); i <= 14; i++ {
+		b.send(ping(n2, i, b.ticket(n2)))
+	}
+	for i := 0; i < 4; i++ {
+		asCookie(t, a.recv())
+	}
+	for i := uint32(1); i <= 3; i++ {
+		a.wantPong(a.recv(), i)
+	}
+	for i := uint32(11); i <= 13; i++ {
+		b.wantPong(b.recv(), i)
+	}
+	e.want.Rate++
+	e.clk.add(100 * time.Millisecond) // one token
+	b.ping(n2, 99)                    // the next datagram at b is this PONG, not t_ms 14
+	e.check("11 hellos in one instant")
+}
+
+// RELAY has one bucket per source ENDPOINT (240 a second, burst 480 by
+// default): 481 RELAYs in one instant, 480 arrive; another port on the same
+// address still relays in that instant.
+func TestRelayBucket(t *testing.T) {
+	e := newEnv(t, Limits{})
+	a, b := e.client(), e.client()
+	a.register(n1, 1)
+	b.register(n2, 1)
+
+	const n = 481
+	for i := 0; i < n; i++ {
+		a.send(relay(roomR, n1, n2, 0, []byte{byte(i), byte(i >> 8)}))
+	}
+	seen := map[int]bool{}
+	for i := 0; i < n-1; i++ {
+		got := b.recv()
+		r, err := wire.UnmarshalRelay(got)
+		if err != nil {
+			t.Fatalf("datagram %d at b: %v", i, err)
+		}
+		seen[int(r.Payload[0])|int(r.Payload[1])<<8] = true
+	}
+	if len(seen) != n-1 || seen[n-1] {
+		t.Fatalf("b got %d distinct relays (last one in: %v), want indices 0-479", len(seen), seen[n-1])
+	}
+	e.want.Relayed += n - 1
+	e.want.Rate++
+
+	// Same instant, b's own endpoint has its own bucket.
+	e.relayed(b, a, relay(roomR, n2, n1, 0, []byte("b's bucket is full")))
+	// a's bucket refills: 5 ms later (1.2 tokens) one more passes, and it is the next datagram at b.
+	e.clk.add(5 * time.Millisecond)
+	e.relayed(a, b, relay(roomR, n1, n2, 0, []byte("refilled")))
+	e.check("481 relays")
+}
+
+// ---- Serve, sources, memory bound ---------------------------------------------------
+
+func TestServeReturnsNilOnClose(t *testing.T) {
+	e := newSide(t, open)
+	done := make(chan error, 1)
+	go func() { done <- e.side.Serve() }()
+	e.srv.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve returned %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Serve did not return within 2 s of Close")
+	}
+}
+
+// flakyConn fails its first read with an error that is not net.ErrClosed.
+type flakyConn struct {
+	net.PacketConn
+	mu     sync.Mutex
+	failed bool
+}
+
+func (f *flakyConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	f.mu.Lock()
+	first := !f.failed
+	f.failed = true
+	f.mu.Unlock()
+	if first {
+		return 0, nil, errors.New("synthetic read error")
+	}
+	return f.PacketConn.ReadFrom(b)
+}
+
+func TestServeCountsReadErrors(t *testing.T) {
+	e := &env{t: t, clk: &fakeClock{t: t0}, fd: newFakeDeps(), srv: listen(t)}
+	e.side = New(&flakyConn{PacketConn: e.srv}, e.fd.deps(open), e.clk.now)
+	done := make(chan error, 1)
+	go func() { done <- e.side.Serve() }()
+	t.Cleanup(func() {
+		e.srv.Close()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("Serve returned %v, want nil", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Errorf("Serve did not return within 2 s of Close")
+		}
+	})
+	a := e.client()
+	a.cookie(n1) // the loop went on after the error
+	e.want.ReadErrors++
+	e.check("read error")
+}
+
+// R41: an IPv4-mapped source is unmapped; any other IPv6 source is dropped.
+func TestSourceUnmapped(t *testing.T) {
+	e := newSide(t, open)
+	a := e.client()
+	mapped := netip.AddrPortFrom(netip.AddrFrom16(a.addr().Addr().As16()), a.port())
+	if mapped.Addr().Is4() {
+		t.Fatalf("fixture: %v should be an IPv4-mapped IPv6 address", mapped)
+	}
+	e.side.handle(wire.Hello0{Number: n1}.Marshal(), mapped)
+	ck := asCookie(t, a.recv())
+	e.side.handle(hello1(n1, a.ticket(n1), ck, 1), mapped)
+	a.wantOk(a.recv(), 1)
+	e.wantEndpoint(n1, a)
+
+	e.side.handle(wire.Hello0{Number: n1}.Marshal(), netip.MustParseAddrPort("[::1]:5000"))
+	e.want.Malformed++
+	e.check("IPv6 source")
+	if _, _, hb, _ := e.side.lens(); hb != 1 {
+		t.Fatalf("IPv6 source took a hello bucket: %d buckets, want 1", hb)
+	}
+}
+
+// lens reads the sizes of the Side's maps (test-only accessor).
+func (s *Side) lens() (regs, counters, helloB, relayB int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.regs), len(s.counters), len(s.helloB), len(s.relayB)
+}
+
+func (s *Side) hasHello(a string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.helloB[netip.MustParseAddr(a)]
+	return ok
+}
+
+func (s *Side) hasRelay(ap string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.relayB[netip.MustParseAddrPort(ap)]
+	return ok
+}
+
+// R44: bucket entries unused for 60 s, counter entries unused for 90 s and
+// registrations older than ForgetAfter are swept from the read path.
+func TestSweep(t *testing.T) {
+	e := newSide(t, open)
+	r := e.client()
+	h0 := wire.Hello0{Number: n1}.Marshal()
+	junkRelay := relay(roomR, n1, n2, 0, []byte("x"))[:10] // kind 7, too short: malformed
+	lens := func(step string, regs, counters, helloB, relayB int) {
+		t.Helper()
+		if a, b, c, d := e.side.lens(); a != regs || b != counters || c != helloB || d != relayB {
+			t.Fatalf("%s: regs %d counters %d hello buckets %d relay buckets %d; want %d %d %d %d",
+				step, a, b, c, d, regs, counters, helloB, relayB)
+		}
+	}
+
+	e.side.handle(h0[:63], netip.MustParseAddrPort("127.0.0.2:1000"))
+	e.side.handle(junkRelay, netip.MustParseAddrPort("127.0.0.1:2000"))
+	e.side.handle(junkRelay, netip.MustParseAddrPort("127.0.0.1:2001"))
+	e.side.handle(h0, r.addr())
+	ck := asCookie(t, r.recv())
+	first := hello1(n1, r.ticket(n1), ck, 1)
+	e.side.handle(first, r.addr())
+	r.wantOk(r.recv(), 1)
+	lens("t0", 1, 1, 2, 2)
+
+	e.clk.set(t0.Add(60*time.Second - time.Millisecond))
+	e.side.handle(h0[:63], netip.MustParseAddrPort("127.0.0.4:1000"))
+	lens("59.999 s", 0, 1, 3, 2) // the registration (45 s) is gone, the buckets are not
+
+	e.clk.set(t0.Add(61 * time.Second))
+	e.side.handle(junkRelay, netip.MustParseAddrPort("127.0.0.1:3000"))
+	lens("61 s", 0, 1, 1, 1)
+	if !e.side.hasRelay("127.0.0.1:3000") || !e.side.hasHello("127.0.0.4") {
+		t.Fatalf("61 s: the kept buckets are not the newest sources")
+	}
+
+	// The sweep runs at most once a second, so the counter's edges are 89 s and 90 s.
+	e.clk.set(t0.Add(89 * time.Second))
+	e.side.handle(junkRelay, netip.MustParseAddrPort("127.0.0.1:3000"))
+	lens("89 s", 0, 1, 1, 1)
+
+	e.clk.set(t0.Add(90 * time.Second))
+	e.side.handle(junkRelay, netip.MustParseAddrPort("127.0.0.1:3000"))
+	lens("90 s", 0, 0, 1, 1)
+
+	// The counter is gone, and the replayed HELLO1 meets its stale cookie: a fresh COOKIE, no registration.
+	e.side.handle(first, r.addr())
+	asCookie(t, r.recv())
+	e.wantNoEndpoint(n1)
+}
