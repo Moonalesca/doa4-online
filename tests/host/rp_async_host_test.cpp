@@ -9,12 +9,18 @@
 // and the running state of review F3: a take that drops the request at once (a restart or a cancel during its answer
 // would then complete twice), a running request taken again, a restart that completes the running one, a cancel of a
 // running one that completes it at once or never, a finish that completes twice.
+// Task 11 (held requests): a held request taken by its frame (each held check runs at frame 1, where its frame says not
+// due, and frame 100000, where it says due), a limit compared with > for >= or without the unsigned difference (a limit
+// just past the clock's wrap), readiness asked with another value than the request's ticket, an unheld request taken by
+// the clock or the ticket, held requests left out of the bound, and a held request requeued by Retry.
 
 #include "../../src/retail/rp_async.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <optional>
+#include <thread>
 #include <vector>
 
 static int g_checks = 0;
@@ -44,9 +50,19 @@ static Request Req(uint32_t overlapped, uint32_t call_frame, uint32_t delay, uin
   return r;
 }
 
+// Task 11: a held request (ticket `ticket`, due at `until` on the millisecond clock or once its ticket is ready). Its
+// call frame and delay make it due BY THE FRAME at frame 100000 and not at frame 1, so a held request taken by its frame
+// (or kept back by it) shows at one of the two frames every held check runs at.
+static Request Held(uint32_t overlapped, uint32_t ticket, uint32_t until) {
+  Request r = Req(overlapped, 1, 2, 0x000B0016);
+  r.held = ticket;
+  r.held_until_ms = until;
+  return r;
+}
+
 // Round 3a: the frame step's whole turn, take then finish each taken request (each must finish kComplete).
 static std::vector<Request> TakeAll(Queue& q, uint32_t frame) {
-  std::vector<Request> d = q.TakeDue(frame);
+  std::vector<Request> d = q.TakeDue(frame, 0);
   for (const Request& r : d) CHECK(q.Finish(r) == Finished::kComplete);
   return d;
 }
@@ -186,10 +202,10 @@ int main() {
     Queue q;
     const Request a = Req(0x401DAA74, 6, 2), b = Req(0x401DAE84, 6, 30);
     CHECK(q.Add(a, nullptr) == Added::kTaken && q.Add(b, nullptr) == Added::kTaken);
-    const std::vector<Request> d = q.TakeDue(8);
+    const std::vector<Request> d = q.TakeDue(8, 0);
     CHECK(d.size() == 1 && d[0] == a);
     CHECK(q.Size() == 2 && q.Running() == 1);  // still the queue's while its answer runs
-    CHECK(q.TakeDue(9).empty());               // a running request is not taken again
+    CHECK(q.TakeDue(9, 0).empty());               // a running request is not taken again
     CHECK(q.Finish(a) == Finished::kComplete);
     CHECK(q.Size() == 1 && q.Running() == 0);
     CHECK(q.Finish(a) == Finished::kSuperseded);  // a second finish completes nothing
@@ -201,14 +217,14 @@ int main() {
     Queue q;
     const Request a = Req(0x401DAA74, 6, 2), again = Req(0x401DAA74, 8, 2, 0x0005000A);
     CHECK(q.Add(a, nullptr) == Added::kTaken);
-    CHECK(q.TakeDue(8).size() == 1);
+    CHECK(q.TakeDue(8, 0).size() == 1);
     std::optional<Request> dropped;
     CHECK(q.Add(again, &dropped) == Added::kSuperseded);
     CHECK(!dropped);  // the running request's copy stays with the frame step
     CHECK(q.Size() == 1 && q.Running() == 0);
     CHECK(q.Finish(a) == Finished::kSuperseded);
     CHECK(q.Size() == 1);  // the newer one is untouched by the older one's finish
-    CHECK(q.TakeDue(9).empty());
+    CHECK(q.TakeDue(9, 0).empty());
     const std::vector<Request> d = TakeAll(q, 10);
     CHECK(d.size() == 1 && d[0] == again && q.Size() == 0);
   }
@@ -216,7 +232,7 @@ int main() {
     Queue q;
     const Request a = Req(0x401DAA74, 6, 2);
     CHECK(q.Add(a, nullptr) == Added::kTaken);
-    CHECK(q.TakeDue(8).size() == 1);
+    CHECK(q.TakeDue(8, 0).size() == 1);
     std::optional<Request> removed;
     CHECK(q.Cancel(0x401DAA74, &removed) == Cancelled::kRunning);
     CHECK(!removed);  // not handed back: the canceller completes nothing
@@ -229,7 +245,7 @@ int main() {
     Queue q;
     const Request a = Req(0x401DAA74, 6, 2), again = Req(0x401DAA74, 8, 2, 0x0005000A);
     CHECK(q.Add(a, nullptr) == Added::kTaken);
-    CHECK(q.TakeDue(8).size() == 1);
+    CHECK(q.TakeDue(8, 0).size() == 1);
     std::optional<Request> removed;
     CHECK(q.Cancel(0x401DAA74, &removed) == Cancelled::kRunning);
     CHECK(q.Add(again, nullptr) == Added::kSuperseded);
@@ -240,7 +256,7 @@ int main() {
   {  // running requests count toward the bound; a request on an overlapped already in the queue is never refused
     Queue q;
     for (uint32_t i = 0; i < 8; ++i) CHECK(q.Add(Req(0x1000 + 0x20 * i, 1, 2), nullptr) == Added::kTaken);
-    const std::vector<Request> d = q.TakeDue(3);
+    const std::vector<Request> d = q.TakeDue(3, 0);
     CHECK(d.size() == 8 && q.Running() == 8);
     CHECK(q.Add(Req(0x2000, 3, 2), nullptr) == Added::kRefused);
     CHECK(q.Add(Req(0x1000, 3, 2, 0x5000A), nullptr) == Added::kSuperseded);  // at the bound
@@ -261,7 +277,7 @@ int main() {
     CHECK(q.Size() == 1);
     std::optional<Request> again;
     CHECK(q.Supersede(0x82E6DB20, &again) == Superseded::kNone && !again.has_value());  // dropped once only
-    const std::vector<Request> d = q.TakeDue(12);
+    const std::vector<Request> d = q.TakeDue(12, 0);
     CHECK(d.size() == 1 && d[0] == other);  // the dropped one is never taken
     CHECK(q.Cancel(0x82E6DB20, nullptr) == Cancelled::kNone);
     CHECK(q.Supersede(0x12345678, nullptr) == Superseded::kNone);  // nothing there
@@ -271,7 +287,7 @@ int main() {
     Queue q;
     const Request a = Req(0x82E6DB20, 10, 2, 0x000B0010);
     CHECK(q.Add(a, nullptr) == Added::kTaken);
-    const std::vector<Request> d = q.TakeDue(12);
+    const std::vector<Request> d = q.TakeDue(12, 0);
     CHECK(d.size() == 1 && q.Running() == 1);
     std::optional<Request> got;
     CHECK(q.Supersede(0x82E6DB20, &got) == Superseded::kRunning);
@@ -282,14 +298,14 @@ int main() {
     // a newer answered start after the declined one is a request of its own: taken, completed
     const Request b = Req(0x82E6DB20, 13, 2, 0x000B0016);
     CHECK(q.Add(b, nullptr) == Added::kTaken);
-    const std::vector<Request> d2 = q.TakeDue(15);
+    const std::vector<Request> d2 = q.TakeDue(15, 0);
     CHECK(d2.size() == 1 && d2[0] == b && q.Finish(b) == Finished::kComplete);
   }
   {  // M-b: a running request cancelled, then superseded by a declined start: completed by nobody (the SDK's own
      // completion of the newer message stands)
     Queue q;
     const Request a = Req(0x82E6DB20, 10, 2);
-    CHECK(q.Add(a, nullptr) == Added::kTaken && q.TakeDue(12).size() == 1);
+    CHECK(q.Add(a, nullptr) == Added::kTaken && q.TakeDue(12, 0).size() == 1);
     CHECK(q.Cancel(0x82E6DB20, nullptr) == Cancelled::kRunning);
     CHECK(q.Supersede(0x82E6DB20, nullptr) == Superseded::kRunning);
     CHECK(q.Finish(a) == Finished::kSuperseded);
@@ -303,7 +319,7 @@ int main() {
     // the running request handed to the SDK is still marked: its finish completes it as cancelled, once
     Queue q;
     const Request a = Req(0x82E6DB20, 10, 2);
-    CHECK(q.Add(a, nullptr) == Added::kTaken && q.TakeDue(12).size() == 1);
+    CHECK(q.Add(a, nullptr) == Added::kTaken && q.TakeDue(12, 0).size() == 1);
     CHECK(q.Cancel(0x82E6DB20, nullptr) == Cancelled::kRunning);
     CHECK(q.Cancel(0x82E6DB20, nullptr) == Cancelled::kRunning);  // a second cancel while it runs: still running
     CHECK(q.Finish(a) == Finished::kCancelled);
@@ -314,15 +330,15 @@ int main() {
     Queue q;
     const Request a = Req(0x82E6DB20, 10, 2, 0x000B0016);
     CHECK(q.Add(a, nullptr) == Added::kTaken);
-    const std::vector<Request> d = q.TakeDue(12);
+    const std::vector<Request> d = q.TakeDue(12, 0);
     CHECK(d.size() == 1 && q.Retry(a, 12) == Retried::kRequeued);
     CHECK(q.Size() == 1 && q.Running() == 0);
-    CHECK(q.TakeDue(12).empty());  // not at the same frame step
-    const std::vector<Request> d2 = q.TakeDue(13);
+    CHECK(q.TakeDue(12, 0).empty());  // not at the same frame step
+    const std::vector<Request> d2 = q.TakeDue(13, 0);
     CHECK(d2.size() == 1 && d2[0].retries == 1 && d2[0].call_frame == 12 && d2[0].delay == kRetryDelay &&
-          d2[0].copy == a.copy && d2[0].overlapped == a.overlapped);
+          d2[0].copy == a.copy && d2[0].overlapped == a.overlapped && d2[0].held == 0 && d2[0].held_until_ms == 0);
     CHECK(d2.size() == 1 && q.Retry(d2[0], 13) == Retried::kRequeued);
-    const std::vector<Request> d3 = q.TakeDue(14);
+    const std::vector<Request> d3 = q.TakeDue(14, 0);
     CHECK(d3.size() == 1 && d3[0].retries == 2 && q.Finish(d3[0]) == Finished::kComplete && q.Size() == 0);
     CHECK(q.Finish(a) == Finished::kSuperseded);  // the original form is no longer in the queue
     CHECK(kMaxRetries == 3 && kRetryDelay == 1);
@@ -330,18 +346,147 @@ int main() {
   {  // m4: a retry asked while a cancel came: cancelled (removed); after a newer start or a declined start: superseded
     Queue q;
     const Request a = Req(0x82E6DB20, 10, 2, 0x000B0016);
-    CHECK(q.Add(a, nullptr) == Added::kTaken && q.TakeDue(12).size() == 1);
+    CHECK(q.Add(a, nullptr) == Added::kTaken && q.TakeDue(12, 0).size() == 1);
     CHECK(q.Cancel(0x82E6DB20, nullptr) == Cancelled::kRunning);
     CHECK(q.Retry(a, 12) == Retried::kCancelled && q.Size() == 0);
     Queue q2;
-    CHECK(q2.Add(a, nullptr) == Added::kTaken && q2.TakeDue(12).size() == 1);
+    CHECK(q2.Add(a, nullptr) == Added::kTaken && q2.TakeDue(12, 0).size() == 1);
     const Request b = Req(0x82E6DB20, 12, 2, 0x000B0010);
     CHECK(q2.Add(b, nullptr) == Added::kSuperseded);
     CHECK(q2.Retry(a, 12) == Retried::kSuperseded && q2.Size() == 1);  // b stays, pending
     Queue q3;
-    CHECK(q3.Add(a, nullptr) == Added::kTaken && q3.TakeDue(12).size() == 1);
+    CHECK(q3.Add(a, nullptr) == Added::kTaken && q3.TakeDue(12, 0).size() == 1);
     CHECK(q3.Supersede(0x82E6DB20, nullptr) == Superseded::kRunning);
     CHECK(q3.Retry(a, 12) == Retried::kSuperseded && q3.Size() == 0);
+  }
+  // ---- Task 11: held requests (a ticket; due when ready(ticket) or at held_until_ms on the millisecond clock, never by
+  // the frame; every check passes now_ms itself, none reads NowMs except the one clock check at the end) ----
+  const auto never = [](uint32_t) { return false; };
+  const auto always = [](uint32_t) { return true; };
+  {  // a new Request is not held; its operator== sees both new fields (a comparator that skipped them would let a held
+     // request pass for an unheld one in every check below)
+    const Request plain = Req(0x401DAA74, 6, 2);
+    CHECK(plain.held == 0 && plain.held_until_ms == 0);
+    Request other = plain;
+    other.held = 7;
+    CHECK(!(other == plain));
+    other = plain;
+    other.held_until_ms = 5000;
+    CHECK(!(other == plain));
+    CHECK(Due(1, 2, 100000) && !Due(1, 2, 1));  // the premise of Held: due by its frame at 100000, not at 1
+  }
+  for (const uint32_t frame : {1u, 100000u}) {  // due by the ticket or the clock, whatever the frame number
+    Queue q;
+    const Request h = Held(0x401DAA74, 7, 5000);
+    CHECK(q.Add(h, nullptr) == Added::kTaken);
+    CHECK(q.TakeDue(frame, 4999, never).empty());  // one millisecond short, its ticket not ready
+    CHECK(q.TakeDue(frame, 4999).empty());         // no ready given: the clock alone
+    CHECK(q.Running() == 0);
+    const std::vector<Request> d = q.TakeDue(frame, 10, [](uint32_t t) { return t == 7; });  // ready long before
+    CHECK(d.size() == 1 && d[0] == h && q.Running() == 1);
+    CHECK(q.Finish(h) == Finished::kComplete && q.Size() == 0);
+    Queue q2;
+    CHECK(q2.Add(h, nullptr) == Added::kTaken);
+    const std::vector<Request> d2 = q2.TakeDue(frame, 5000, never);  // its limit reached, its ticket still not ready
+    CHECK(d2.size() == 1 && d2[0] == h);
+    Queue q3;
+    CHECK(q3.Add(h, nullptr) == Added::kTaken);
+    const std::vector<Request> d3 = q3.TakeDue(frame, 5000);  // no ready given: due at its limit
+    CHECK(d3.size() == 1 && d3[0] == h);
+    if (g_failures) std::printf("  (held due checks at frame %u)\n", frame);
+  }
+  {  // ready is asked with each request's own ticket: of two held requests only the ready one is taken; the other waits
+     // for its own limit
+    Queue q;
+    const Request a = Held(0x401DAA74, 7, 5000), b = Held(0x401DAE84, 9, 6000);
+    CHECK(q.Add(a, nullptr) == Added::kTaken && q.Add(b, nullptr) == Added::kTaken);
+    const auto nine = [](uint32_t t) { return t == 9; };
+    const std::vector<Request> d = q.TakeDue(100000, 10, nine);
+    CHECK(d.size() == 1 && d[0] == b);
+    CHECK(d.size() == 1 && q.Finish(d[0]) == Finished::kComplete);
+    CHECK(q.TakeDue(100000, 4999, nine).empty());
+    const std::vector<Request> d2 = q.TakeDue(100000, 5000, nine);
+    CHECK(d2.size() == 1 && d2[0] == a);
+  }
+  {  // an unheld request is due by its frame as before, whatever the clock and the ready function say
+    Queue q;
+    const Request u = Req(0x1000, 6, 2);
+    CHECK(q.Add(u, nullptr) == Added::kTaken);
+    CHECK(q.TakeDue(7, 0x7FFFFFFFu, always).empty());  // a clock and a ticket that would take a held request
+    CHECK(q.TakeDue(7, 5000).empty());
+    const std::vector<Request> d = q.TakeDue(8, 0, never);
+    CHECK(d.size() == 1 && d[0] == u);
+  }
+  {  // the clock wraps after 49 days: a limit just past the wrap is compared by unsigned difference
+    Queue q;
+    const Request h = Held(0x401DAA74, 3, 10);
+    CHECK(q.Add(h, nullptr) == Added::kTaken);
+    CHECK(q.TakeDue(1, 0xFFFFFFF0u).empty());  // 26 ms before its limit, before the wrap
+    CHECK(q.TakeDue(1, 9).empty());            // one short, after the wrap
+    const std::vector<Request> d = q.TakeDue(1, 10);
+    CHECK(d.size() == 1 && d[0] == h);
+  }
+  {  // held requests count toward kMaxPending: eight held make the ninth Add fail as today, held or not
+    Queue q;
+    for (uint32_t i = 0; i < 8; ++i) CHECK(q.Add(Held(0x1000 + 0x20 * i, i + 1, 5000), nullptr) == Added::kTaken);
+    CHECK(q.Size() == 8);
+    std::optional<Request> dropped;
+    CHECK(q.Add(Req(0x2000, 1, 2), &dropped) == Added::kRefused && !dropped);
+    CHECK(q.Add(Held(0x2020, 9, 5000), &dropped) == Added::kRefused && !dropped);
+    CHECK(q.Size() == 8);
+  }
+  {  // a cancel finds a pending held request as an unheld one: the same value (removed, handed back, settled by the
+     // hook at once), and it is never taken afterwards, whatever the clock or its ticket
+    Queue q;
+    const Request h = Held(0x401DAA74, 7, 5000), u = Req(0x401DAE84, 1, 2);
+    CHECK(q.Add(h, nullptr) == Added::kTaken && q.Add(u, nullptr) == Added::kTaken);
+    std::optional<Request> got;
+    const Cancelled ch = q.Cancel(0x401DAA74, &got);
+    CHECK(ch == Cancelled::kRemoved && got && *got == h && q.Size() == 1);
+    CHECK(CancelSettledHere(ch, false));
+    const std::vector<Request> d = q.TakeDue(100000, 5000, always);
+    CHECK(d.size() == 1 && d[0] == u);
+    Queue q2;
+    std::optional<Request> got_u;
+    CHECK(q2.Add(u, nullptr) == Added::kTaken && q2.Cancel(0x401DAE84, &got_u) == ch && got_u && *got_u == u);
+  }
+  {  // a declined start, or a newer answered start, on the overlapped finds a held request like any other
+    Queue q;
+    const Request h = Held(0x401DAA74, 7, 5000);
+    CHECK(q.Add(h, nullptr) == Added::kTaken);
+    std::optional<Request> got;
+    CHECK(q.Supersede(0x401DAA74, &got) == Superseded::kDropped && got && *got == h && q.Size() == 0);
+    CHECK(q.Add(h, nullptr) == Added::kTaken);
+    got.reset();
+    CHECK(q.Add(Req(0x401DAA74, 2, 2), &got) == Added::kReplaced && got && *got == h && q.Size() == 1);
+  }
+  {  // Retry refuses a held request: not requeued (it says kSuperseded and leaves the queue as it was), not taken again;
+     // its Finish completes it, once
+    Queue q;
+    const Request h = Held(0x82E6DB20, 5, 5000);
+    CHECK(q.Add(h, nullptr) == Added::kTaken);
+    const std::vector<Request> d = q.TakeDue(100000, 10, [](uint32_t t) { return t == 5; });
+    CHECK(d.size() == 1 && d[0] == h);
+    const Retried rt = q.Retry(h, 100000);
+    CHECK(rt != Retried::kRequeued);
+    CHECK(rt == Retried::kSuperseded);
+    CHECK(q.Size() == 1 && q.Running() == 1);
+    CHECK(q.TakeDue(100001, 5000, always).empty());
+    CHECK(q.Finish(h) == Finished::kComplete && q.Size() == 0);
+    CHECK(q.Finish(h) == Finished::kSuperseded);
+    // cancelled while its answer ran: Retry still refuses; its Finish completes it as cancelled, once
+    Queue q2;
+    CHECK(q2.Add(h, nullptr) == Added::kTaken && q2.TakeDue(1, 5000).size() == 1);
+    CHECK(q2.Cancel(0x82E6DB20, nullptr) == Cancelled::kRunning);
+    CHECK(q2.Retry(h, 1) == Retried::kSuperseded && q2.Size() == 1);
+    CHECK(q2.Finish(h) == Finished::kCancelled && q2.Finish(h) == Finished::kSuperseded && q2.Size() == 0);
+  }
+  {  // the game thread's clock counts milliseconds: two reads 20 ms apart by a sleep differ by 15 to 200
+    const uint32_t t0 = NowMs();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const uint32_t gap = NowMs() - t0;
+    CHECK(gap >= 15 && gap <= 200);
+    if (!(gap >= 15 && gap <= 200)) std::printf("  NowMs gap %u ms\n", gap);
   }
   {  // what the overlapped is completed with
     CHECK(CompletionFor(0) == (Completion{0, 0, 0}));

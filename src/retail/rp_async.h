@@ -35,6 +35,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -73,8 +74,19 @@ struct Request {
   uint32_t length = 0;
   uint32_t call_frame = 0, delay = 0;
   uint32_t retries = 0;  // round 3b (m4): times its answer asked again (Retry)
+  // Real-online M1 Task 11 (appended last, so every existing initialiser keeps its meaning): a held request waits for
+  // the server's reply under the client ticket `held` (0: not held) and is due once that ticket is ready or the clock
+  // (NowMs) reaches `held_until_ms`, never by its call frame and delay (see TakeDue).
+  uint32_t held = 0;
+  uint32_t held_until_ms = 0;
   bool operator==(const Request&) const = default;
 };
+
+// Real-online M1 Task 11: the game thread's monotonic clock, std::chrono::steady_clock milliseconds since process start
+// (an anchor taken at static initialisation), as uint32_t. It wraps after about 49 days, so every comparison on it is by
+// unsigned difference: a limit `until` is reached when int32_t(now_ms - until) >= 0. No limit in the M1 plan counts
+// frames.
+uint32_t NowMs();
 
 // Task 7 round 3b (review m4 of the first half, ledger ruling R96; R84's caller rule): an answer whose store read met a
 // miss (a file another process held past the store's budget) asks again at a later frame step before it tells the game
@@ -137,10 +149,16 @@ class Queue {
   // A start on `overlapped` that the stand-in does not take (see Superseded).
   Superseded Supersede(uint32_t overlapped, std::optional<Request>* dropped);
   // Every pending request due at `frame`, in the order they were added, now running; a running one is not taken again.
-  std::vector<Request> TakeDue(uint32_t frame);
+  // An unheld request (held 0) is due by its call frame and delay (Due) and ignores `now_ms` and `ready`. Task 11: a
+  // held request is due when `ready(held)` is true or `now_ms` has reached its held_until_ms (by unsigned difference,
+  // see NowMs), never by its frame; with no `ready` given, only at held_until_ms. The frame step passes NowMs(); there is
+  // no form without the clock (ruling R65).
+  std::vector<Request> TakeDue(uint32_t frame, uint32_t now_ms, const std::function<bool(uint32_t ticket)>& ready = {});
   // The frame step is done with `r` (taken by TakeDue): what to do with its overlapped. It leaves the queue.
   Finished Finish(const Request& r);
-  // In place of Finish, for a running `r` whose answer asks again at `frame` (see Retried).
+  // In place of Finish, for a running `r` whose answer asks again at `frame` (see Retried). Task 11: a held request is
+  // refused: Retry says kSuperseded and leaves the queue as it was (still running, any cancel mark kept), so it is
+  // never requeued and its Finish completes it, once.
   Retried Retry(const Request& r, uint32_t frame);
   // XMsgCancelIORequest on `overlapped` (see Cancelled).
   Cancelled Cancel(uint32_t overlapped, std::optional<Request>* removed);

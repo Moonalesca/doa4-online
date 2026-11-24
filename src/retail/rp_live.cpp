@@ -1923,7 +1923,8 @@ void OnFrame(uint8_t*) {
   }
   {
     std::lock_guard<std::mutex> lock(s.mu);
-    if (g_on.load(std::memory_order_relaxed)) complete = s.pending.TakeDue(frame);  // round 4: empty unless taken
+    // round 4: empty unless taken; Task 11: the clock for held requests (none exists under kOn, so kOn is unchanged)
+    if (g_on.load(std::memory_order_relaxed)) complete = s.pending.TakeDue(frame, async::NowMs());
     if (g_on.load(std::memory_order_relaxed)) {
       due = s.schedule.Due(doa4::intro_skip::Frames());  // {0xA/1, 9/0} or empty
       if (!due.empty()) {
