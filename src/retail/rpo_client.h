@@ -146,6 +146,9 @@ class Client {
   Link link() const;
   uint32_t signins() const;
   std::array<uint8_t, 16> udp_ticket() const;
+  // The IPv4 address (a.b.c.d, network order) and port of the latest successful TCP connect, set at each one; false
+  // before any. The room carrier sends to the same address and port (WIRE.md W2; ruling R89): no second lookup.
+  bool server_address(std::array<uint8_t, 4>* ip, uint16_t* port) const;
   ClientCounters counters() const;
   // The latest REFUSE (first sign-in or re-sign-in) since the latest accepted WELCOME, which clears it (code 0 and an
   // empty text = none; a REFUSE carrying code 0 keeps its text).
@@ -200,6 +203,9 @@ class Client {
   uint32_t signins_ = 0;
   uint32_t first_number_ = 0;
   std::array<uint8_t, 16> udp_ticket_{};
+  bool has_server_address_ = false;
+  std::array<uint8_t, 4> server_ip_{};
+  uint16_t server_port_ = 0;
   Refusal last_refuse_;
   ClientCounters counters_;
   uint32_t next_ticket_ = 1;

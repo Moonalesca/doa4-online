@@ -239,6 +239,26 @@ void GoodSignIn() {
   p.client.Stop();
 }
 
+// Task 13 (R89): the server's address of the connection, for the room carrier. Wrong versions: true before any
+// connect; the address in host order; another port than the connection's; set by a start that never connected.
+void ServerAddress() {
+  std::array<uint8_t, 4> ip{9, 9, 9, 9};
+  uint16_t port = 9;
+  {
+    Client c;
+    CHECK(!c.server_address(&ip, &port));
+    ClientConfig cfg;  // empty host: no connection attempt
+    cfg.build_id = "m1-test";
+    c.Start(cfg, TestId(), nullptr);
+    CHECK(!c.server_address(&ip, &port));
+  }
+  Pair p;
+  CHECK(p.Up());
+  CHECK(p.client.server_address(&ip, &port));
+  CHECK((ip == std::array<uint8_t, 4>{127, 0, 0, 1}) && port == p.fake.port() && port != 0);
+  p.client.Stop();
+}
+
 // R54e: a name is resolved to IPv4 (the fake listens on 127.0.0.1 only).
 void NameResolvesToIpv4() {
   Pair p;
@@ -1079,6 +1099,7 @@ int main() {
   RefuseTextSanitised();
   EmptyHostNoConnection();
   GoodSignIn();
+  ServerAddress();
   NameResolvesToIpv4();
   BadChallengeKey();
   SilentServerNoAnswer();

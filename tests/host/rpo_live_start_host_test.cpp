@@ -22,7 +22,9 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
+#include <thread>
 #include <map>
 #include <mutex>
 #include <string>
@@ -132,6 +134,15 @@ static bool AnyHolds(const std::vector<std::string>& lines, const std::string& p
 
 static long long Ms(Clock::time_point a, Clock::time_point b) {
   return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+}
+
+static bool WaitUntil(const std::function<bool()>& cond, int bound_ms) {
+  const Clock::time_point end = Clock::now() + std::chrono::milliseconds(bound_ms);
+  while (Clock::now() < end) {
+    if (cond()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return cond();
 }
 
 // ---- part 1: before any start or reset ----
@@ -341,6 +352,17 @@ static void Starts(const fs::path& root) {
     CHECK(ReadAll(idf).find("number=66051\n") != std::string::npos);
     CHECK(Has(lines, "start: online as " + id.name + " (player 66051)"));
     CHECK(!AnyHolds(lines, "127.0.0.1") && !AnyHolds(lines, std::to_string(fake.port())));  // no address in a line
+    // Task 13 (R91): the online start started the carrier: HELLO0 with the WELCOME's number reaches the fake's UDP side
+    // (the TCP connection's address and port, R89), and the hello completes under the WELCOME's ticket (the fake checks
+    // the HELLO1 mac and answers PING only after its HELLO_OK)
+    CHECK(Has(lines, "carrier: started (player 66051)"));
+    CHECK(WaitUntil([&] { return fake.udp_count(doa4::rpo::wire::kKindHello0) >= 1; }, 500));
+    {
+      const auto got = fake.udp_received();
+      const auto h0 = got.empty() ? std::nullopt : doa4::rpo::wire::DecodeHello0(got.front());
+      CHECK(h0 && h0->number == 0x010203u);
+    }
+    CHECK(WaitUntil([&] { return fake.udp_count(doa4::rpo::wire::kKindPing) >= 1; }, 500));
     CHECK(live::ProcessClient() && live::ProcessClient()->link() == Client::Link::kUp);
     CHECK(live::TabLine() == "DOA ONLINE test: signed in as " + id.name + " (player 66051)");
     CHECK(fake.welcomes() == 1);
@@ -364,6 +386,8 @@ static void Starts(const fs::path& root) {
     CHECK(r == (StartReport{Start::kOffline, live::kNoAnswerText}));
     CHECK(took <= 4200 && took >= 3500);  // the bounded wait, and it was the wait that ended it
     CHECK(fake.connections() == 1 && fake.count_type(doa4::rpo::wire::kTypeHello) == 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(fake.udp_received().empty());  // Task 13: an offline start starts no carrier, sends no HELLO
     CHECK(!live::Online() && live::Number() == 0x010203u && live::Xuid() == 0x0009000000010203ull);
     CHECK(ReadAll(idf) == id_bytes);
     CHECK(Has(lines, std::string("start: offline: ") + live::kNoAnswerText));
@@ -389,6 +413,8 @@ static void Starts(const fs::path& root) {
     const std::vector<std::string> lines = log.Take();
     CHECK(r == (StartReport{Start::kOffline, "DOA ONLINE is offline: NAME TAKEN"}));
     CHECK(!live::Online() && live::Number() == 0x010203u && ReadAll(idf) == id_bytes);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(fake.udp_received().empty());  // Task 13: a refused sign-in starts no carrier
     CHECK(Has(lines, "start: offline: DOA ONLINE is offline: NAME TAKEN"));
     CHECK(live::TabLine() == "DOA ONLINE is offline: NAME TAKEN");
     live::ResetForTest();
@@ -473,6 +499,7 @@ static void Starts(const fs::path& root) {
 
 int main() {
   InitialValues();  // first, before any reset (#0850)
+  live::SetCarrierPortForTest(0);  // Task 13: online starts' carriers take any free port, never 7240
   std::error_code ec;
   const fs::path root = fs::temp_directory_path(ec) / ("doa4_rpo_live_start_test_" + std::to_string(_getpid()));
   fs::remove_all(root, ec);

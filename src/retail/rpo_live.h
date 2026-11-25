@@ -18,8 +18,10 @@
 //   (the built-in kServerHost of this milestone) is kNoAnswer with no connection attempt (rpo_client.h).
 // - logs one line through `log`: "start: online as <name> (player <number>)", "start: offline: <text>" or
 //   "start: refused: <text>".
-// Task 13 adds the carrier's start here, for an online start only (an offline start starts no carrier, sends no
-// HELLO of the carrier).
+// - an online start only (Task 13, R91): starts the process's one room carrier (rpo_carrier.h) to the server's room
+//   side at the TCP connection's address and port (Client::server_address, R89), from DOA4_RPO_UDP_PORT (default 7240),
+//   with the sign-in's number and Client::udp_ticket(). A carrier that does not start logs its one line; the start
+//   stays kOnline. An offline or refused start makes no carrier and sends no HELLO of the carrier.
 //
 // The answers for the hooks (rp_live.cpp, under kOnline only), fixed for the process once AtPostSetup returns:
 //   Online()  the start was kOnline ("going online needs a restart": a later loss does not change it).
@@ -137,8 +139,11 @@ std::string TabLine();  // TabLineFor over the process's state
 void NoteSigninUi();
 bool TakeNotice(std::string* text);
 
-// TEST SEAM (tests/host/rpo_live_start_host_test.cpp only): stops the client and returns every process value to its
-// initial state. No other thread may use this file then.
+// TEST SEAM (tests/host/rpo_live_start_host_test.cpp only): stops the carrier and the client and returns every process
+// value to its initial state (the carrier port of SetCarrierPortForTest stays). No other thread may use this file then.
 void ResetForTest();
+// TEST SEAM (Task 13): the first UDP port the carrier of later online starts tries, in place of DOA4_RPO_UDP_PORT (whose
+// switch accepts only 1024-65535): host tests pass 0 (any free port) so they never bind 7240. Never called in the game.
+void SetCarrierPortForTest(uint16_t first_port);
 
 }  // namespace doa4::rpo::live

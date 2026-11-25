@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "rpo_addr.h"
+#include "rpo_carrier.h"
 #include "rpo_config.h"
 
 namespace doa4::rpo::live {
@@ -31,6 +32,10 @@ struct Process {
   uint64_t xuid = kNeverSignedInXuid;
   std::string name;
   Client* client = nullptr;  // made by AtPostSetup; never destroyed in the game (a guest thread may read it at exit)
+  // Task 13: the room carrier, made by an ONLINE start only (an offline or refused start makes none); never destroyed
+  // in the game, like `client`. Task 14 drives it from OnFrame (SetTicket, SetRoom, ClearRoom, SendFromGame...).
+  Carrier* carrier = nullptr;
+  std::optional<uint16_t> carrier_port_for_test;  // SetCarrierPortForTest; never set in the game
   std::atomic<uint32_t> notices_asked{0};
   std::atomic<uint32_t> notices_taken{0};
 };
@@ -224,6 +229,23 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
       if (!SaveIdentity(file, saved)) say("identity: the number " + std::to_string(s.number) + " was not saved");
     }
     say("start: online as " + p.name + " (player " + std::to_string(p.number) + ")");
+    // Task 13 (R91), the kOnline branch only: the room carrier, to the server's room side at the address and port of
+    // the TCP connection (R89). A carrier that does not start is its own one log line and the start stays kOnline (the
+    // sign-in still serves stats and boards; Task 14 refuses room create/join without a running carrier).
+    std::array<uint8_t, 4> ip{};
+    uint16_t port = 0;
+    if (!p.client->server_address(&ip, &port)) {
+      say("carrier: not started: no server address");
+    } else {
+      CarrierConfig c;
+      c.first_port = p.carrier_port_for_test ? *p.carrier_port_for_test : sw.rpo_udp_port;
+      c.server = np::rules::Endpoint{ip, port};
+      c.number = s.number;
+      c.udp_ticket = p.client->udp_ticket();
+      c.allow_private = sw.rpo_allow_private;
+      if (!p.carrier) p.carrier = new Carrier;
+      p.carrier->Start(c, log);
+    }
   } else {
     p.online = false;
     p.number = id.number;
@@ -284,8 +306,15 @@ bool TakeNotice(std::string* text) {
   return true;
 }
 
+void SetCarrierPortForTest(uint16_t first_port) { P().carrier_port_for_test = first_port; }
+
 void ResetForTest() {
   Process& p = P();
+  if (p.carrier) {  // before the client: the carrier's log may share the test's sink
+    p.carrier->Stop();
+    delete p.carrier;
+    p.carrier = nullptr;
+  }
   if (p.client) {
     p.client->Stop();
     delete p.client;

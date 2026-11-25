@@ -539,6 +539,14 @@ std::array<uint8_t, 16> Client::udp_ticket() const {
   return udp_ticket_;
 }
 
+bool Client::server_address(std::array<uint8_t, 4>* ip, uint16_t* port) const {
+  std::lock_guard<std::mutex> l(mu_);
+  if (!has_server_address_) return false;
+  if (ip) *ip = server_ip_;
+  if (port) *port = server_port_;
+  return true;
+}
+
 ClientCounters Client::counters() const {
   std::lock_guard<std::mutex> l(mu_);
   return counters_;
@@ -595,6 +603,12 @@ SignIn Client::Handshake(Conn* c, Clock::time_point deadline) {
   if (!ResolveV4(cfg_.host, &addr)) return r;
   c->sock = ConnectV4(addr, cfg_.port, deadline, stop_);
   if (c->sock == kBad) return r;
+  {  // R89: the room carrier's server address is this connection's
+    std::lock_guard<std::mutex> l(mu_);
+    std::memcpy(server_ip_.data(), &addr, 4);
+    server_port_ = cfg_.port;
+    has_server_address_ = true;
+  }
   c->have = 0;
   c->out.clear();
   c->keyed = false;

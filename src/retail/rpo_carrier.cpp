@@ -1,0 +1,529 @@
+// Real online, milestone 1: the room carrier (rpo_carrier.h).
+#include "rpo_carrier.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <deque>
+#include <mutex>
+#include <set>
+#include <utility>
+
+#include "../net/np_transport.h"
+#include "rpo_crypto.h"
+#include "rpo_ping.h"
+
+namespace doa4::rpo {
+namespace {
+
+using Endpoint = np::rules::Endpoint;
+using Bytes = std::vector<uint8_t>;
+
+void PutLe32(Bytes* b, uint32_t v) {
+  for (int i = 0; i < 4; ++i) b->push_back(uint8_t(v >> (8 * i)));
+}
+
+uint32_t GetLe32(std::span<const uint8_t> b, size_t at) {
+  return uint32_t(b[at]) | uint32_t(b[at + 1]) << 8 | uint32_t(b[at + 2]) << 16 | uint32_t(b[at + 3]) << 24;
+}
+
+uint32_t SteadyMs() {
+  return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count());
+}
+
+constexpr uint32_t kMaxRttMs = 60000;  // an answer older than this (or "from the future") is not a round trip
+
+}  // namespace
+
+std::array<uint8_t, 16> Hello1Mac(const std::array<uint8_t, 16>& udp_ticket, uint32_t number,
+                                  const std::array<uint8_t, 16>& cookie, uint32_t counter) {
+  Bytes m{'u', 'd', 'p', '-', 'h', 'e', 'l', 'l', 'o'};
+  PutLe32(&m, number);
+  m.insert(m.end(), cookie.begin(), cookie.end());
+  PutLe32(&m, counter);
+  return crypto::Mac16(udp_ticket, m);
+}
+
+std::array<uint8_t, 16> UdpPingMac(const std::array<uint8_t, 16>& udp_ticket, uint32_t number, uint32_t t_ms) {
+  Bytes m{'u', 'd', 'p', '-', 'p', 'i', 'n', 'g'};
+  PutLe32(&m, number);
+  PutLe32(&m, t_ms);
+  return crypto::Mac16(udp_ticket, m);
+}
+
+struct Carrier::Impl {
+  // ---- set by Start, then read-only ----
+  CarrierConfig cfg;
+  Log log;
+  np::net::Transport transport;
+  bool started = false;
+  std::atomic<bool> running{false};
+
+  uint32_t Now() const { return cfg.now_ms ? cfg.now_ms() : SteadyMs(); }
+
+  // ---- the carrier mutex ----
+  mutable std::mutex mu;
+  std::array<uint8_t, 16> ticket{};
+  enum class Hello { kHello0Due, kWaitCookie, kWaitOk, kOk } hello = Hello::kHello0Due;
+  std::array<uint8_t, 16> cookie{};
+  uint32_t counter = 0;      // the last HELLO1's counter under this ticket (0: none yet)
+  uint32_t hello_at = 0;     // when the last HELLO0 / HELLO1 left
+  uint32_t ping_at = 0;      // when the last PING left
+  bool ping_ever = false;
+  RttWindow server_rtt;
+  bool room = false;
+  wire::Token token{};
+  std::set<uint32_t> members;  // without our own number
+  PingTable pings;
+  uint32_t probe_at = 0;
+  bool probe_ever = false;
+  uint32_t probe_id = 0;
+  struct HeldRelay {
+    uint32_t at;
+    wire::Relay relay;
+  };
+  std::deque<HeldRelay> held;
+  CarrierCounters c;
+  std::vector<std::string> pending_lines;  // lines from game-thread calls, logged by the next tick
+  uint32_t full_logged_at = 0;
+  bool full_ever_logged = false;
+  uint32_t in_full_logged = 0, out_full_logged = 0;
+
+  // ---- the rings ----
+  std::mutex in_mu;
+  std::deque<std::pair<uint32_t, Bytes>> in;  // (from, payload)
+  std::mutex out_mu;
+  std::deque<Bytes> out;  // whole RELAY datagrams
+
+  void Say(const std::string& line) const {
+    if (log) log("carrier: " + line);
+  }
+
+  // Under mu: datagrams to send once mu is released (I/O thread: SendTo; game thread: PushCarrier).
+  using Sends = std::vector<Bytes>;
+
+  Bytes RelayBytes(uint32_t to, uint8_t chan, Bytes payload) const {  // under mu
+    wire::Relay r;
+    r.token = token;
+    r.from = cfg.number;
+    r.to = to;
+    r.chan = chan;
+    r.payload = std::move(payload);
+    return wire::Encode(r);
+  }
+
+  void SendHello0Locked(uint32_t now, Sends* s) {
+    s->push_back(wire::Encode(wire::Hello0{cfg.number}));
+    ++c.hello0_sent;
+    hello = Hello::kWaitCookie;
+    hello_at = now;
+  }
+
+  void SendHello1Locked(uint32_t now, Sends* s) {
+    wire::Hello1 h;
+    h.number = cfg.number;
+    h.cookie = cookie;
+    h.counter = ++counter;
+    h.mac = Hello1Mac(ticket, cfg.number, cookie, h.counter);
+    s->push_back(wire::Encode(h));
+    ++c.hello1_sent;
+    if (hello != Hello::kOk) hello = Hello::kWaitOk;
+    hello_at = now;
+  }
+
+  // Held datagrams older than kHoldMs are dropped. Under mu.
+  void ExpireLocked(uint32_t now) {
+    while (!held.empty() && uint32_t(now - held.front().at) >= kHoldMs) {
+      held.pop_front();
+      ++c.held_expired;
+    }
+    c.held = uint32_t(held.size());
+  }
+
+  // A RELAY from a member, to us, with the room's token and a fitting payload. Under mu.
+  void AcceptLocked(const wire::Relay& r, uint32_t now, Sends* s) {
+    switch (r.chan) {
+      case kChanGame: {
+        std::lock_guard<std::mutex> l(in_mu);
+        if (in.size() >= kRing) {
+          ++c.in_full;
+          return;
+        }
+        in.emplace_back(r.from, r.payload);
+        ++c.delivered;
+        return;
+      }
+      case kChanProbe:
+        s->push_back(RelayBytes(r.from, kChanAnswer, r.payload));
+        ++c.probe_answers_sent;
+        return;
+      case kChanAnswer: {
+        const uint32_t rtt = now - GetLe32(r.payload, 4);
+        if (rtt > kMaxRttMs) return;
+        pings.Add(r.from, rtt);
+        ++c.probe_answers;
+        return;
+      }
+      default:
+        return;  // PayloadFits refused every other channel before this
+    }
+  }
+
+  void OnDatagram(const Endpoint& from, std::span<const uint8_t> d);
+  void OnTick();
+  void Flush(const Sends& s) {  // I/O thread, mu released
+    for (const Bytes& b : s)
+      if (!b.empty()) transport.SendTo(cfg.server, b);
+  }
+  void Push(const Sends& s) {  // any thread, mu released
+    for (const Bytes& b : s)
+      if (!b.empty()) transport.PushCarrier(cfg.server, b);
+  }
+  void DrainOut() {  // any thread: the outbound ring into the transport's queue, in order, until it refuses
+    std::lock_guard<std::mutex> l(out_mu);
+    while (!out.empty()) {
+      if (!transport.PushCarrier(cfg.server, out.front())) break;
+      out.pop_front();
+    }
+  }
+};
+
+// ---- the I/O thread ----
+
+void Carrier::Impl::OnDatagram(const Endpoint& from, std::span<const uint8_t> d) {
+  const uint32_t now = Now();
+  Sends s;
+  std::vector<std::string> lines;
+  {
+    std::lock_guard<std::mutex> l(mu);
+    if (!(from == cfg.server)) {
+      ++c.drop_source;
+      return;
+    }
+    if (d[4] != wire::kUdpVersion) {
+      ++c.drop_malformed;
+      return;
+    }
+    switch (d[5]) {
+      case wire::kKindCookie: {
+        const auto m = wire::DecodeCookie(d);
+        if (!m) {
+          ++c.drop_malformed;
+          return;
+        }
+        ++c.cookies;
+        cookie = m->cookie;
+        hello = Hello::kWaitOk;  // PING waits for the HELLO_OK of this cookie (R92(a))
+        SendHello1Locked(now, &s);
+        break;
+      }
+      case wire::kKindHelloOk: {
+        const auto m = wire::DecodeHelloOk(d);  // ip/port: this player as the server sees it; never logged
+        if (!m) {
+          ++c.drop_malformed;
+          return;
+        }
+        if (counter == 0 || m->counter != counter || hello == Hello::kHello0Due || hello == Hello::kWaitCookie) {
+          ++c.drop_kind;  // an answer to an older HELLO1 (or none): not ours to act on
+          return;
+        }
+        ++c.hello_oks;
+        if (hello != Hello::kOk) lines.push_back("registered with the server (hello " + std::to_string(counter) + ")");
+        hello = Hello::kOk;
+        break;
+      }
+      case wire::kKindPong: {
+        const auto m = wire::DecodeUdpPong(d);
+        if (!m) {
+          ++c.drop_malformed;
+          return;
+        }
+        const uint32_t rtt = now - m->t_ms;
+        if (!ping_ever || rtt > kMaxRttMs) {
+          ++c.drop_kind;
+          return;
+        }
+        ++c.pongs;
+        server_rtt.Add(rtt);
+        break;
+      }
+      case wire::kKindRelay: {
+        if (d.size() > wire::kRelayHeader + wire::kMaxGamePayload) {
+          ++c.drop_payload;
+          return;
+        }
+        const auto r = wire::DecodeRelay(d);
+        if (!r) {
+          ++c.drop_malformed;
+          return;
+        }
+        if (!r->PayloadFits()) {
+          ++c.drop_payload;
+          return;
+        }
+        if (!room) {
+          ++c.drop_no_room;
+          return;
+        }
+        if (r->token != token) {
+          ++c.drop_token;
+          return;
+        }
+        if (r->to != cfg.number) {
+          ++c.drop_to;
+          return;
+        }
+        if (r->from == cfg.number) {
+          ++c.drop_from;
+          return;
+        }
+        if (members.count(r->from) == 0) {  // D21: not yet a member; held for a MEMBERS that names it
+          ExpireLocked(now);
+          if (held.size() >= kMaxHeld) {
+            ++c.held_overflow;
+            return;
+          }
+          held.push_back({now, *r});
+          c.held = uint32_t(held.size());
+          return;
+        }
+        AcceptLocked(*r, now, &s);
+        break;
+      }
+      default:
+        ++c.drop_kind;  // HELLO0, HELLO1, PING (client kinds), DIRECT (Task 24), unknown kinds
+        return;
+    }
+  }
+  for (const auto& line : lines) Say(line);
+  Flush(s);
+}
+
+void Carrier::Impl::OnTick() {
+  const uint32_t now = Now();
+  Sends s;
+  std::vector<std::string> lines;
+  {
+    std::lock_guard<std::mutex> l(mu);
+    lines.swap(pending_lines);
+    switch (hello) {
+      case Hello::kHello0Due:
+        SendHello0Locked(now, &s);
+        break;
+      case Hello::kWaitCookie:
+        if (uint32_t(now - hello_at) >= kRetryMs) SendHello0Locked(now, &s);
+        break;
+      case Hello::kWaitOk:
+        if (uint32_t(now - hello_at) >= kRetryMs) SendHello1Locked(now, &s);
+        break;
+      case Hello::kOk:
+        if (uint32_t(now - hello_at) >= kHelloEveryMs) SendHello1Locked(now, &s);
+        break;
+    }
+    if (hello == Hello::kOk && (!ping_ever || uint32_t(now - ping_at) >= kPingEveryMs)) {
+      wire::UdpPing p;
+      p.number = cfg.number;
+      p.t_ms = now;
+      p.mac = UdpPingMac(ticket, cfg.number, now);
+      s.push_back(wire::Encode(p));
+      ++c.pings_sent;
+      ping_at = now;
+      ping_ever = true;
+    }
+    if (room && !members.empty() && (!probe_ever || uint32_t(now - probe_at) >= kProbeEveryMs)) {
+      for (uint32_t m : members) {
+        Bytes payload;
+        PutLe32(&payload, ++probe_id);
+        PutLe32(&payload, now);
+        s.push_back(RelayBytes(m, kChanProbe, std::move(payload)));
+        ++c.probes_sent;
+      }
+      probe_at = now;
+      probe_ever = true;
+    }
+    ExpireLocked(now);
+    const uint32_t in_full_now = c.in_full, out_full_now = c.out_full;
+    if ((in_full_now != in_full_logged || out_full_now != out_full_logged) &&
+        (!full_ever_logged || uint32_t(now - full_logged_at) >= 1000)) {
+      lines.push_back("queue full: " + std::to_string(in_full_now) + " incoming and " + std::to_string(out_full_now) +
+                      " outgoing game datagrams dropped so far");
+      in_full_logged = in_full_now;
+      out_full_logged = out_full_now;
+      full_logged_at = now;
+      full_ever_logged = true;
+    }
+  }
+  for (const auto& line : lines) Say(line);
+  Flush(s);
+  DrainOut();  // what the transport's queue refused earlier
+}
+
+// ---- Carrier ----
+
+Carrier::Carrier() : impl_(std::make_unique<Impl>()) {}
+
+Carrier::~Carrier() { Stop(); }
+
+bool Carrier::Start(const CarrierConfig& config, Log log) {
+  Impl& m = *impl_;
+  if (m.started) return false;
+  m.started = true;
+  m.cfg = config;
+  m.log = std::move(log);
+  if (config.server.port == 0 || config.number == 0) {
+    m.Say("not started: no server address or no player number");
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> l(m.mu);
+    m.ticket = config.udp_ticket;
+  }
+  np::net::Config tc;
+  tc.port = config.first_port;
+  tc.exact_port = false;  // R88: the walk is the transport's own (from 7240: 7240, then any free port)
+  tc.loopback = config.server.ip[0] == 127;
+  tc.stun = !tc.loopback;
+  tc.lan_broadcast = false;
+  tc.upnp = false;
+  m.transport.on_carrier = [&m](const Endpoint& from, std::span<const uint8_t> d) { m.OnDatagram(from, d); };
+  m.transport.on_tick = [&m](uint32_t) { m.OnTick(); };
+  std::string error;
+  Impl* self = &m;
+  if (!m.transport.Start(tc, [self](const std::string& line) { self->Say(line); }, &error)) {
+    m.Say("not started: the UDP socket could not be opened");  // the transport's error names ports: not logged
+    return false;
+  }
+  m.running = true;
+  m.Say("started (player " + std::to_string(config.number) + ")");
+  return true;
+}
+
+void Carrier::Stop() {
+  Impl& m = *impl_;
+  if (!m.running.exchange(false)) return;
+  m.transport.Stop();
+}
+
+bool Carrier::Running() const { return impl_->running.load(); }
+
+uint16_t Carrier::port() const { return impl_->transport.port(); }
+
+void Carrier::SetTicket(const std::array<uint8_t, 16>& ticket) {
+  Impl& m = *impl_;
+  std::lock_guard<std::mutex> l(m.mu);
+  m.ticket = ticket;
+  m.counter = 0;
+  m.cookie = {};
+  m.hello = Impl::Hello::kHello0Due;  // the next tick sends HELLO0; PING stops until the next HELLO_OK
+  m.pending_lines.push_back("new ticket: hello again");
+}
+
+void Carrier::SetRoom(const wire::Members& members) {
+  Impl& m = *impl_;
+  const uint32_t now = m.Now();
+  Impl::Sends s;
+  {
+    std::lock_guard<std::mutex> l(m.mu);
+    m.ExpireLocked(now);
+    const bool same = m.room && m.token == members.token;
+    std::set<uint32_t> next;
+    for (const auto& mb : members.members)
+      if (mb.number != m.cfg.number) next.insert(mb.number);
+    if (!same) {
+      m.c.held_cleared += uint32_t(m.held.size());
+      m.held.clear();
+      m.pings.Clear();
+    } else {
+      for (uint32_t n : m.members)
+        if (next.count(n) == 0) m.pings.Forget(n);
+    }
+    m.room = true;
+    m.token = members.token;
+    m.members = std::move(next);
+    // D21: held datagrams whose `from` is now a member, in arrival order
+    std::deque<Impl::HeldRelay> keep;
+    for (auto& h : m.held) {
+      if (m.members.count(h.relay.from) != 0) {
+        m.AcceptLocked(h.relay, now, &s);
+      } else {
+        keep.push_back(std::move(h));
+      }
+    }
+    m.held.swap(keep);
+    m.c.held = uint32_t(m.held.size());
+    std::string names;
+    for (uint32_t n : m.members) names += (names.empty() ? "" : ", ") + std::to_string(n);
+    m.pending_lines.push_back(std::string(same ? "room members again: " : "room set: ") +
+                              (names.empty() ? "nobody else" : "players " + names));
+  }
+  m.Push(s);
+}
+
+void Carrier::ClearRoom() {
+  Impl& m = *impl_;
+  std::lock_guard<std::mutex> l(m.mu);
+  if (!m.room) return;
+  m.room = false;
+  m.token = {};
+  m.members.clear();
+  m.pings.Clear();
+  m.c.held_cleared += uint32_t(m.held.size());
+  m.held.clear();
+  m.c.held = 0;
+  m.pending_lines.push_back("room left");
+}
+
+bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram) {
+  Impl& m = *impl_;
+  Bytes relay;
+  {
+    std::lock_guard<std::mutex> l(m.mu);
+    if (!m.room || m.members.count(to_number) == 0) return false;
+    relay = m.RelayBytes(to_number, kChanGame, Bytes(datagram.begin(), datagram.end()));
+    if (relay.empty()) return true;  // 0 or over 1210 bytes: not a game datagram of WIRE.md W2; nothing sent
+  }
+  {
+    std::lock_guard<std::mutex> l(m.out_mu);
+    if (m.out.size() >= kRing) {
+      std::lock_guard<std::mutex> l2(m.mu);
+      ++m.c.out_full;
+      return true;
+    }
+    m.out.push_back(std::move(relay));
+  }
+  {
+    std::lock_guard<std::mutex> l(m.mu);
+    ++m.c.relays_queued;
+  }
+  m.DrainOut();
+  return true;
+}
+
+bool Carrier::RecvForGame(std::vector<uint8_t>* datagram, uint32_t* from_number) {
+  Impl& m = *impl_;
+  std::lock_guard<std::mutex> l(m.in_mu);
+  if (m.in.empty()) return false;
+  if (from_number) *from_number = m.in.front().first;
+  if (datagram) *datagram = std::move(m.in.front().second);
+  m.in.pop_front();
+  return true;
+}
+
+std::optional<uint32_t> Carrier::PingMs(uint32_t number) const {
+  std::lock_guard<std::mutex> l(impl_->mu);
+  return impl_->pings.Median(number);
+}
+
+std::optional<uint32_t> Carrier::ServerRttMs() const {
+  std::lock_guard<std::mutex> l(impl_->mu);
+  return impl_->server_rtt.Median(1);
+}
+
+CarrierCounters Carrier::counters() const {
+  std::lock_guard<std::mutex> l(impl_->mu);
+  return impl_->c;
+}
+
+}  // namespace doa4::rpo

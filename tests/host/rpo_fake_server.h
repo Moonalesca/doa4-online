@@ -94,28 +94,57 @@ class FakeServer {
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
     wsa_ = true;
-    ls_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (ls_ == INVALID_SOCKET) return false;
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);  // 127.0.0.1 only, never all interfaces
-    a.sin_port = 0;
-    if (bind(ls_, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || listen(ls_, 8) != 0) return false;
-    int len = sizeof a;
-    if (getsockname(ls_, reinterpret_cast<sockaddr*>(&a), &len) != 0) return false;
-    port_ = ntohs(a.sin_port);
+    // Task 13 (additive): a UDP socket on the SAME port as the TCP listener (WIRE.md W2: the room side shares the
+    // request side's port), both on 127.0.0.1; on a clash of the UDP bind the pair is tried again on a new port.
+    for (int attempt = 0; attempt < 20; ++attempt) {
+      ls_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      if (ls_ == INVALID_SOCKET) return false;
+      sockaddr_in a{};
+      a.sin_family = AF_INET;
+      a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);  // 127.0.0.1 only, never all interfaces
+      a.sin_port = 0;
+      if (bind(ls_, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || listen(ls_, 8) != 0) return false;
+      int len = sizeof a;
+      if (getsockname(ls_, reinterpret_cast<sockaddr*>(&a), &len) != 0) return false;
+      port_ = ntohs(a.sin_port);
+      us_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+      if (us_ == INVALID_SOCKET) return false;
+      if (bind(us_, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0) break;
+      closesocket(us_), us_ = INVALID_SOCKET;
+      closesocket(ls_), ls_ = INVALID_SOCKET;
+    }
+    if (us_ == INVALID_SOCKET) return false;
     thread_ = std::thread([this] { Loop(); });
+    udp_thread_ = std::thread([this] { UdpLoop(); });
     return true;
   }
 
   void Stop() {
     stop_ = true;
     if (thread_.joinable()) thread_.join();
+    if (udp_thread_.joinable()) udp_thread_.join();
     if (ls_ != INVALID_SOCKET) closesocket(ls_), ls_ = INVALID_SOCKET;
+    if (us_ != INVALID_SOCKET) closesocket(us_), us_ = INVALID_SOCKET;
     if (wsa_) WSACleanup(), wsa_ = false;
   }
 
   uint16_t port() const { return port_; }
+
+  // ---- the UDP side (Task 13, additive; WIRE.md W2 through rpo::wire) ----
+  // A hypothesis about server/internal/udpside: HELLO0 -> COOKIE (a fixed cookie; Go: mac16 of the address and a 30 s
+  // slot); HELLO1 -> HELLO_OK when its mac checks under the latest WELCOME's ticket and its counter rose (Go also checks
+  // the cookie); PING -> PONG after a HELLO_OK (Go: only from the registered endpoint, with a good mac); RELAY and the
+  // rest are only recorded (Go forwards RELAY between members). No rate limit, no 45 s forgetting.
+  std::vector<std::vector<uint8_t>> udp_received() const {
+    std::lock_guard<std::mutex> l(mu_);
+    return udp_got_;
+  }
+  size_t udp_count(uint8_t kind) const {
+    std::lock_guard<std::mutex> l(mu_);
+    size_t n = 0;
+    for (const auto& d : udp_got_) n += d.size() >= 6 && d[5] == kind;
+    return n;
+  }
 
   // ---- what the fake saw ----
   std::vector<Received> received() const {
@@ -427,6 +456,11 @@ class FakeServer {
     w.heartbeat_s = o.heartbeat_s;
     w.views = o.views;
     if (!Out(s, wire::kTypeWelcome, wire::Encode(w))) return;
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      udp_ticket_ = w.udp_ticket;  // the UDP side checks HELLO1 macs under the latest WELCOME's ticket
+      udp_number_ = w.number;
+    }
     ++welcomes_;
     signed_in_ = true;
     // requests
@@ -465,6 +499,59 @@ class FakeServer {
     if (by_peer) ++peer_closes_;
   }
 
+  static void PutLe32To(std::vector<uint8_t>* b, uint32_t v) { PutLe32(b, v); }
+
+  void UdpLoop() {
+    uint32_t last_counter = 0;
+    bool ok = false;
+    std::array<uint8_t, 16> cookie{};
+    cookie.fill(0x6B);
+    while (!stop_) {
+      fd_set r;
+      FD_ZERO(&r);
+      FD_SET(us_, &r);
+      timeval tv{0, 20000};
+      if (select(0, &r, nullptr, nullptr, &tv) != 1) continue;
+      char buf[2048];
+      sockaddr_in from{};
+      int fl = sizeof from;
+      int n = recvfrom(us_, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &fl);
+      if (n <= 0) continue;
+      std::vector<uint8_t> d(buf, buf + n);
+      std::array<uint8_t, 16> ticket;
+      uint32_t number;
+      {
+        std::lock_guard<std::mutex> l(mu_);
+        udp_got_.push_back(d);
+        ticket = udp_ticket_;
+        number = udp_number_;
+      }
+      std::vector<uint8_t> reply;
+      if (auto h0 = wire::DecodeHello0(d)) {
+        reply = wire::Encode(wire::Cookie{cookie});
+      } else if (auto h1 = wire::DecodeHello1(d)) {
+        std::vector<uint8_t> m{'u', 'd', 'p', '-', 'h', 'e', 'l', 'l', 'o'};
+        PutLe32To(&m, h1->number);
+        m.insert(m.end(), h1->cookie.begin(), h1->cookie.end());
+        PutLe32To(&m, h1->counter);
+        if (h1->number == number && h1->counter > last_counter && crypto::Mac16(ticket, m) == h1->mac) {
+          last_counter = h1->counter;
+          ok = true;
+          wire::HelloOk o;
+          o.counter = h1->counter;
+          std::memcpy(o.ip.data(), &from.sin_addr, 4);
+          o.port = ntohs(from.sin_port);
+          reply = wire::Encode(o);
+        }
+      } else if (auto pg = wire::DecodeUdpPing(d)) {
+        if (ok) reply = wire::Encode(wire::UdpPong{pg->t_ms});
+      }
+      if (!reply.empty())
+        sendto(us_, reinterpret_cast<const char*>(reply.data()), int(reply.size()), 0,
+               reinterpret_cast<const sockaddr*>(&from), sizeof from);
+    }
+  }
+
   Options o_;
   SOCKET ls_ = INVALID_SOCKET;
   bool wsa_ = false;
@@ -482,6 +569,12 @@ class FakeServer {
   std::vector<std::chrono::steady_clock::time_point> ended_at_;
   std::deque<Command> cmds_;
   Handler handler_;
+  // Task 13: the UDP side
+  SOCKET us_ = INVALID_SOCKET;
+  std::thread udp_thread_;
+  std::vector<std::vector<uint8_t>> udp_got_;  // under mu_
+  std::array<uint8_t, 16> udp_ticket_{};       // under mu_
+  uint32_t udp_number_ = 0;                    // under mu_
 };
 
 }  // namespace doa4::rpo::fake
