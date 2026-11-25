@@ -387,16 +387,23 @@ std::string IdOrUnknown(const std::optional<uint64_t>& id) { return id ? session
 // SET_DATA, data, at most meet::kMaxQosBytes bytes, and the id of the session this copy hosts (St().hosted; I2: a
 // joiner's listen on the host's id keeps nothing), the data's bytes (read through a check) are put into the store as
 // that session's QoS data through the QoS Putter: the answer never depends on the put, and a failed put is put again
-// by a later frame step (R94). Every other case keeps nothing (rp_net.h says what each flag does). One line:
+// by a later frame step (R94). Every other case keeps nothing (rp_net.h says what each flag does). Under DOA4_RP=online
+// (real online Task 15, R111) the hosted id is rpo::live::HostedSid() and the data goes to rpo::live::KeepHostedQos (the
+// next heartbeat carries it to the server); no store, no Putter. One line:
 //   stand-in qos_listen: flags=0x<f> (<names>) id=<16 hex|?> size=<n> bits=<n> -> 0x0 (<put: ok | put: failed:
-//     <reason> (tried again later) | nothing to keep | not kept: <why>>)
+//     <reason> (tried again later) | kept for the server | nothing to keep | not kept: <why>>)
 uint32_t QosListen(std::span<const uint32_t> args) {
   State& s = St();
   const uint32_t id_ptr = args[1], data = args[2], size = args[3], bits = args[4], flags = args[5];
   std::optional<uint64_t> id;
   if (id_ptr != 0 && Readable(id_ptr, 8)) id = rex::memory::load_and_swap<uint64_t>(Host(id_ptr));
+  // Task 15, the kOnline branch (wiring, compiled by t15a, run first by Task 18): the hosted sid is rpo::live's (R111),
+  // and the data is kept there for the server (the next heartbeat), never put into a store
+  const bool online = g_online.load(std::memory_order_relaxed);
   std::optional<uint64_t> hosted;
-  {
+  if (online) {
+    hosted = rpo::live::HostedSid();
+  } else {
     std::lock_guard<std::mutex> lock(s.mu);
     hosted = s.hosted;
   }
@@ -408,9 +415,13 @@ uint32_t QosListen(std::span<const uint32_t> args) {
     } else {
       try {
         const std::vector<uint8_t> bytes(Host(data), Host(data) + size);
-        const meet::Status put =
-            s.qos_putter ? s.qos_putter->Put(*id, net::QosRecord(bytes)) : meet::Status{false, "no store"};
-        what = put.ok ? std::string("put: ok") : "put: failed: " + put.reason + " (tried again later)";
+        if (online) {  // wiring (Task 15)
+          what = rpo::live::KeepHostedQos(*id, bytes) ? "kept for the server" : "not kept: not hosted now";
+        } else {
+          const meet::Status put =
+              s.qos_putter ? s.qos_putter->Put(*id, net::QosRecord(bytes)) : meet::Status{false, "no store"};
+          what = put.ok ? std::string("put: ok") : "put: failed: " + put.reason + " (tried again later)";
+        }
       } catch (...) {  // an allocation failure never leaves through the hook (R52 m2)
         what = "not kept: internal error";
       }
@@ -432,9 +443,14 @@ uint32_t QosListen(std::span<const uint32_t> args) {
 // data). Not answered (the SDK's stub, r3 untouched): a gateway count other than 0 (the game asks none, reading B3), more
 // than kMaxLookup consoles. A *ppxnqos that is not writable: X_WSAEACCES (the reference's answer to none,
 // xam_net.cc:1226-1228). A store read that misses for a moment gives that console no data (no second try: the game
-// reads the block when the call returns). One line:
+// reads the block when the call returns). Under DOA4_RP=online (real online Task 15, R110-R113; wiring, compiled by
+// t15a, run first by Task 18) each console's XNADDR (36 bytes through the pointer array apxna, args[2], read as the ids
+// are; an unreadable one is 36 zero bytes, which no player's is) gives its ping (rpo::live::PingFor: measured, the
+// server sum or the fixed 150, each logged in rpo.log), its session id its data (rpo::live::QosDataFor, never the
+// store), and the block is the per-entry BuildQos; a refused block (empty, R113) is the internal-error answer. One line:
 //   stand-in qos_lookup: consoles=<n> ids=[<16 hex|?>,..] data=[<n|none>,..] probes=<n> ping=<ms> event=<none|set|
 //     not found> block=@<8 hex> size=0x<n> -> 0x0
+//   (online: ping=[<ms> <measured|sum|fixed>,..])
 //   stand-in qos_lookup: consoles=<n> gateways=<n> -> not answered (<why>)
 //   stand-in qos_lookup: consoles=<n> ... -> 0x<code> (<why>)
 std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
@@ -460,13 +476,30 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
     std::vector<std::optional<std::vector<uint8_t>>> data(r->consoles);
     std::string ids, sizes;
     const bool array_ok = r->consoles == 0 || (r->ids != 0 && Readable(r->ids, 4 * r->consoles));
+    // Task 15, the kOnline branch (wiring, compiled by t15a, run first by Task 18): one ping per console from its XNADDR
+    const bool online = g_online.load(std::memory_order_relaxed);
+    const bool xn_ok = r->consoles == 0 || (r->xnaddrs != 0 && Readable(r->xnaddrs, 4 * r->consoles));
+    std::vector<uint32_t> pings;
+    std::string pinged;
     for (uint32_t i = 0; i < r->consoles; ++i) {
       std::optional<uint64_t> id;
       if (array_ok) {
         const uint32_t p = rex::memory::load_and_swap<uint32_t>(Host(r->ids + 4 * i));
         if (p != 0 && Readable(p, 8)) id = rex::memory::load_and_swap<uint64_t>(Host(p));
       }
-      if (id && s.store) data[i] = (AssertNotOnline(), s.store->GetQos(*id));
+      if (online) {  // wiring (Task 15)
+        std::array<uint8_t, 36> xn{};  // unreadable: 36 zero bytes, no player's: (150, fixed)
+        if (xn_ok) {
+          const uint32_t p = rex::memory::load_and_swap<uint32_t>(Host(r->xnaddrs + 4 * i));
+          if (p != 0 && Readable(p, 36)) std::memcpy(xn.data(), Host(p), xn.size());
+        }
+        const rpo::live::PingAnswer a = rpo::live::PingFor(xn);
+        pings.push_back(a.ms);
+        pinged += (i ? "," : "") + std::to_string(a.ms) + " " + rpo::live::SourceText(a.source);
+        if (id) data[i] = rpo::live::QosDataFor(*id);
+      } else if (id && s.store) {
+        data[i] = (AssertNotOnline(), s.store->GetQos(*id));
+      }
       ids += (i ? "," : "") + IdOrUnknown(id);
       sizes += (i ? "," : "") + (data[i] ? std::to_string(data[i]->size()) : std::string("none"));
     }
@@ -477,7 +510,14 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
                               r->consoles, ids, size, session::kFail));
       return session::kFail;
     }
-    const std::vector<uint8_t> bytes = net::BuildQos(block, r->probes, s.ping, data);
+    const std::vector<uint8_t> bytes = online ? net::BuildQos(block, r->probes, std::span<const uint32_t>(pings), data)
+                                              : net::BuildQos(block, r->probes, s.ping, data);
+    if (bytes.size() != size) {  // R113 (wiring, Task 15): a refused block is the internal-error answer
+      ks->memory()->SystemHeapFree(block);  // B5: not handed to the game
+      block = 0;
+      rp::LogLine(fmt::format("stand-in qos_lookup: consoles={} -> {:#x} (internal error)", r->consoles, session::kFail));
+      return session::kFail;
+    }
     std::memcpy(Host(block), bytes.data(), bytes.size());  // == size bytes
     rex::memory::store_and_swap<uint32_t>(Host(r->out), block);
     const uint32_t handed = block;
@@ -490,7 +530,9 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
     }
     rp::LogLine(fmt::format("stand-in qos_lookup: consoles={} ids=[{}] data=[{}] probes={} ping={} event={} block=@{} "
                             "size={:#x} -> 0x0",
-                            r->consoles, ids, sizes, r->probes, s.ping, event, Hex8(handed), size));
+                            r->consoles, ids, sizes, r->probes,
+                            online ? "[" + pinged + "]" : std::to_string(s.ping),  // wiring (Task 15)
+                            event, Hex8(handed), size));
     return 0u;
   } catch (...) {  // an allocation failure never leaves through the hook (R52 m2)
     if (block != 0) ks->memory()->SystemHeapFree(block);  // B5: not handed to the game: nothing points into it

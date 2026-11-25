@@ -128,6 +128,13 @@ uint32_t QosBlockSize(const std::vector<std::optional<std::vector<uint8_t>>>& da
 
 std::vector<uint8_t> BuildQos(uint32_t at, uint32_t probes, uint32_t ping,
                               const std::vector<std::optional<std::vector<uint8_t>>>& data) {
+  const std::vector<uint32_t> pings(data.size(), ping);
+  return BuildQos(at, probes, std::span<const uint32_t>(pings), data);
+}
+
+std::vector<uint8_t> BuildQos(uint32_t at, uint32_t probes, std::span<const uint32_t> pings,
+                              const std::vector<std::optional<std::vector<uint8_t>>>& data) {
+  if (pings.size() != data.size()) return {};  // R113: a refusal, never a guess
   std::vector<uint8_t> b(QosBlockSize(data), 0);
   Put32(b, 0, uint32_t(data.size()));
   Put32(b, 4, 0);  // nothing pending
@@ -145,8 +152,8 @@ std::vector<uint8_t> BuildQos(uint32_t at, uint32_t probes, uint32_t ping,
     b[info] = flags;
     Put16(b, info + 2, probes & 0xFFFF);
     Put16(b, info + 4, probes & 0xFFFF);
-    Put16(b, info + 12, ping & 0xFFFF);
-    Put16(b, info + 14, ping & 0xFFFF);
+    Put16(b, info + 12, pings[i] & 0xFFFF);
+    Put16(b, info + 14, pings[i] & 0xFFFF);
     Put32(b, info + 16, kBitsPerSec);
     Put32(b, info + 20, kBitsPerSec);
   }

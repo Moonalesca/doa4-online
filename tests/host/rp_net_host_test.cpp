@@ -229,6 +229,37 @@ int main() {
     CHECK(BuildQos(at, 0x12345, 999, data) == want);
     CHECK(BuildQos(at, 8, 37, {}) == (Bytes{0, 0, 0, 0, 0, 0, 0, 0}));  // no console: count 0, nothing pending
   }
+  {  // real online Task 15: one ping per entry. Entry 0 gets 10 and entry 1 gets 150, each at both rtt fields (+12 min,
+     // +14 median, big-endian u16); the data placed as the one-ping block's
+    const uint32_t at = 0x4A001234;
+    const Data data = {Bytes{0x01, 0x02}, std::nullopt};
+    Bytes want(8 + 48 + 2, 0);
+    Put32(want, 0, 2);
+    Info(want, 8, 0x0B, 8, 2, at + 56, 10);
+    Info(want, 32, 0x03, 8, 0, 0, 150);
+    want[56] = 0x01;
+    want[57] = 0x02;
+    const Bytes got = BuildQos(at, 8, std::vector<uint32_t>{10, 150}, data);
+    CHECK(got == want);
+    CHECK(got.size() == 58 && got[8 + 12] == 0 && got[8 + 13] == 10 && got[8 + 14] == 0 && got[8 + 15] == 10 &&
+          got[32 + 12] == 0 && got[32 + 13] == 150 && got[32 + 14] == 0 && got[32 + 15] == 150);
+    // the pings swapped: each entry's own
+    const Bytes swapped = BuildQos(at, 8, std::vector<uint32_t>{150, 10}, data);
+    CHECK(swapped.size() == 58 && swapped[8 + 13] == 150 && swapped[8 + 15] == 150 && swapped[32 + 13] == 10 &&
+          swapped[32 + 15] == 10);
+    // a ping above 16 bits: its low 16 bits, as the one-ping block's (the caller caps first)
+    const Bytes wide = BuildQos(at, 8, std::vector<uint32_t>{0x10005, 0xFFFF}, data);
+    CHECK(wide.size() == 58 && wide[8 + 12] == 0 && wide[8 + 13] == 5 && wide[32 + 12] == 0xFF && wide[32 + 13] == 0xFF);
+    // the one-ping overload is this one with its ping repeated (the first fixture above, whose bytes are written out)
+    const Data three = {Bytes{0x01, 0x02, 0x03}, std::nullopt, Bytes{}};
+    CHECK(BuildQos(at, 8, 37, three) == BuildQos(at, 8, std::vector<uint32_t>{37, 37, 37}, three));
+    CHECK(BuildQos(at, 8, std::vector<uint32_t>{37, 37, 37}, three).size() == 83);
+    // R113: a ping count other than the entry count is refused with an EMPTY block
+    CHECK(BuildQos(at, 8, std::vector<uint32_t>{10}, data).empty());
+    CHECK(BuildQos(at, 8, std::vector<uint32_t>{10, 150, 7}, data).empty());
+    CHECK(BuildQos(at, 8, std::vector<uint32_t>{}, data).empty());
+    CHECK(BuildQos(at, 8, std::vector<uint32_t>{}, Data{}) == (Bytes{0, 0, 0, 0, 0, 0, 0, 0}));  // no console: count 0
+  }
   {  // XNADDR to in_addr: either copy's exact record; anything else none
     CHECK(InAddrFor(XnAddr(1)) == (std::array<uint8_t, 4>{10, 99, 0, 1}));
     CHECK(InAddrFor(XnAddr(2)) == (std::array<uint8_t, 4>{10, 99, 0, 2}));

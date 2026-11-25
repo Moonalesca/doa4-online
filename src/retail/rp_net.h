@@ -24,7 +24,8 @@
 // The stand-in's block: count n, 0 pending (the game waits, with no timeout, while it is not 0: reading B3); each info
 // COMPLETE | TARGET_CONTACTED (0x01 | 0x02), and DATA_RECEIVED (0x08) with the data when the store holds a non-empty QoS
 // data for that id (xam_net.cc:1330-1344, 1355-1356); probes sent and received = the probes asked (:1349-1350); both
-// rtt values the copy's ping (DOA4_RP_PING; the reference gives 10, :1351-1352); up and down 5 MiB (:1353-1354). The
+// rtt values the copy's ping (DOA4_RP_PING; the reference gives 10, :1351-1352; under DOA4_RP=online one measured ping
+// per console, real online Task 15); up and down 5 MiB (:1353-1354). The
 // data blocks follow the infos in the same block, one after the other, in the order of the infos (the reference makes a
 // second system-heap block per data, :1333, which XNetQosRelease never frees; one block is freed whole by the SDK's
 // XNetQosRelease, sdk-rp xam_net.cpp:552-558).
@@ -93,6 +94,12 @@ std::optional<LookupRequest> DecodeLookup(std::span<const uint32_t> args);
 uint32_t QosBlockSize(const std::vector<std::optional<std::vector<uint8_t>>>& data);
 // The block's bytes (QosBlockSize of them) for a block at guest address `at` (see the top of this file).
 std::vector<uint8_t> BuildQos(uint32_t at, uint32_t probes, uint32_t ping,
+                              const std::vector<std::optional<std::vector<uint8_t>>>& data);
+// Real online Task 15: one ping per entry (pings[i] in entry i's rtt min and median fields, each & 0xFFFF as above; the
+// caller caps it, rpo_live.h PingFor); every other byte as the one-ping block's. The one-ping overload above is this one
+// with `ping` repeated. Ruling R113: pings.size() != data.size() gives an EMPTY vector (a refusal, never a guess; the
+// lookup hook's internal-error path).
+std::vector<uint8_t> BuildQos(uint32_t at, uint32_t probes, std::span<const uint32_t> pings,
                               const std::vector<std::optional<std::vector<uint8_t>>>& data);
 
 // ---- XNetXnAddrToInAddr ----

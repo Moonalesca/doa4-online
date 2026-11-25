@@ -492,6 +492,12 @@ struct Rooms {
     uint64_t sid = 0;
   };
   std::optional<Success> last_success;
+  // Task 15: the QoS data the last heartbeat (or the create) carried; OnFrame step 5 sends a heartbeat at once when the
+  // hosted room's kept data (room.qos) differs from it
+  std::vector<uint8_t> qos_sent;
+  // Task 15 (R110 (b)): the joined sid's entry of the latest ROOM_LIST, copied at FinishJoin's success; cleared when that
+  // room ends (EndRoomLocked), so a later search does not drop it
+  std::optional<std::pair<uint64_t, ListedRoom>> joined;
 };
 
 Rooms& RM() {
@@ -538,6 +544,7 @@ void EndRoomLocked(Rooms& r, uint64_t sid) {
   r.hosting = r.member = false;
   r.rejoin = r.rejoin_now = false;
   r.members.reset();
+  r.joined.reset();  // Task 15
 }
 
 // The pushes (OnFrame steps 3 and 4, and FinishJoin, PR-14b). Under mu.
@@ -601,6 +608,8 @@ void ResetRoomsForTest() {
   r.counters = {};
   r.last_end.reset();
   r.last_success.reset();
+  r.qos_sent.clear();
+  r.joined.reset();
 }
 
 void SetClockForTest(std::function<uint32_t()> now_ms) {
@@ -723,6 +732,8 @@ uint32_t FinishCreate(uint32_t ticket) {
         r.last_heartbeat = now;
         r.last_success = Rooms::Success{ticket, wire::kTypeRoomCreate, h.sid};  // R107: the latest success
         r.room = std::move(h);
+        r.qos_sent = r.room.qos;  // Task 15: what the create carried
+        r.joined.reset();
         result = 0;
       } else {
         // a room made for a sid the game has since left (a delete reported while it was held): deleted again
@@ -820,6 +831,12 @@ uint32_t FinishJoin(uint32_t ticket) {
         r.hosting = false;
         r.token = m->token;
         r.last_success = Rooms::Success{ticket, wire::kTypeRoomJoin, h.sid};  // R107: the latest success
+        // Task 15 (R110 (b)): the joined sid's listing as the latest ROOM_LIST had it, kept until the room ends
+        if (const auto it = r.listed.find(h.sid); it != r.listed.end()) {
+          r.joined = std::make_pair(h.sid, it->second);
+        } else {
+          r.joined.reset();
+        }
         result = 0;
       } else {
         // joined a room the game has since left (a leave or delete reported while it was held): left again
@@ -989,14 +1006,16 @@ void OnFrame(uint32_t now) {
     }
     // 3, 4. the pushes
     DrainPushesLocked(r, *c, lines);
-    // 5. the heartbeat
-    if (r.hosting && r.sid != 0 && Reached(now, r.last_heartbeat + kHeartbeatMs)) {
+    // 5. the heartbeat, with the hosted room's QoS data (Task 15: at once when the kept data changed since the last sent)
+    if (r.hosting && r.sid != 0 && (Reached(now, r.last_heartbeat + kHeartbeatMs) || r.room.qos != r.qos_sent)) {
       wire::RoomHeartbeat hb;
       hb.sid = SidBytes(r.sid);
       hb.filled = r.members && !r.members->members.empty() ? uint8_t(r.members->members.size()) : uint8_t(1);
+      hb.qos = r.room.qos;
       const uint32_t t = c->Submit(wire::kTypeRoomHeartbeat, wire::Encode(hb));
       if (t != 0) r.background[t] = Background{wire::kTypeRoomHeartbeat, r.sid};
       r.last_heartbeat = now;
+      r.qos_sent = r.room.qos;  // a failed Submit is retried by the next cadence heartbeat, which carries it again
       ++r.counters.heartbeats;
     }
     // 6. the re-join
@@ -1122,6 +1141,117 @@ std::map<uint64_t, ListedRoom> LastRoomList() {
   Rooms& r = RM();
   std::lock_guard<std::mutex> l(r.mu);
   return r.listed;
+}
+
+// ---- QoS under online (Task 15; rpo_live.h) ----
+
+namespace {
+// R115: PingFor's two carrier values in a test (both empty: the process carrier). Copied out under its own mutex, called
+// with no lock held.
+struct PingSeam {
+  std::function<std::optional<uint32_t>(uint32_t)> member_ping;
+  std::function<std::optional<uint32_t>()> server_rtt;
+};
+std::mutex& PingSeamMu() {
+  static std::mutex* m = new std::mutex;
+  return *m;
+}
+PingSeam& ThePingSeam() {
+  static PingSeam* s = new PingSeam;
+  return *s;
+}
+}  // namespace
+
+void SetPingsForTest(std::function<std::optional<uint32_t>(uint32_t)> member_ping,
+                     std::function<std::optional<uint32_t>()> server_rtt) {
+  std::lock_guard<std::mutex> l(PingSeamMu());
+  ThePingSeam() = PingSeam{std::move(member_ping), std::move(server_rtt)};
+}
+
+const char* SourceText(PingAnswer::Source source) {
+  switch (source) {
+    case PingAnswer::Source::kMeasured: return "measured";
+    case PingAnswer::Source::kServerSum: return "sum";
+    default: return "fixed";
+  }
+}
+
+PingAnswer PingFor(std::span<const uint8_t, 36> xnaddr) {
+  const std::optional<uint32_t> number = NumberOfXnAddr(xnaddr);
+  PingAnswer a{kFixedPingMs, PingAnswer::Source::kFixed};
+  if (number && *number != Number()) {
+    // the first listing naming the number: the joined room's copy, then the latest ROOM_LIST (rooms mutex: a copy only)
+    std::optional<uint16_t> host_rtt;
+    {
+      Rooms& r = RM();
+      std::lock_guard<std::mutex> l(r.mu);
+      if (r.member && r.joined && r.joined->first == r.sid && r.joined->second.host_number == *number) {
+        host_rtt = r.joined->second.host_rtt_ms;
+      } else {
+        for (const auto& [sid, room] : r.listed) {
+          if (room.host_number == *number) {
+            host_rtt = room.host_rtt_ms;
+            break;
+          }
+        }
+      }
+    }
+    PingSeam seam;
+    {
+      std::lock_guard<std::mutex> l(PingSeamMu());
+      seam = ThePingSeam();
+    }
+    std::optional<uint32_t> measured, own;
+    if (seam.member_ping || seam.server_rtt) {
+      if (seam.member_ping) measured = seam.member_ping(*number);
+      if (seam.server_rtt) own = seam.server_rtt();
+    } else if (Carrier* k = TheCarrier()) {  // the carrier's own short-locked getters, no lock of ours held
+      measured = k->PingMs(*number);
+      own = k->ServerRttMs();
+    }
+    if (measured) {
+      a = PingAnswer{std::min(*measured, kMaxPingMs), PingAnswer::Source::kMeasured};
+    } else if (own && host_rtt && *host_rtt != 0) {  // R21: host_rtt_ms 0 = the host never reported: none
+      a = PingAnswer{uint32_t(std::min<uint64_t>(uint64_t(*own) + *host_rtt, kMaxPingMs)),
+                     PingAnswer::Source::kServerSum};
+    }
+  }
+  Say({"qos: ping " + (number ? std::to_string(*number) : std::string("?")) + " " + std::to_string(a.ms) + " " +
+       SourceText(a.source)});
+  return a;
+}
+
+std::optional<std::vector<uint8_t>> QosDataFor(uint64_t sid) {
+  std::vector<uint8_t> d;
+  {
+    Rooms& r = RM();
+    std::lock_guard<std::mutex> l(r.mu);
+    if (sid == r.sid && r.hosting) {
+      d = r.room.qos;  // (a) our own listen's data (none while none was kept)
+    } else if (sid == r.sid && r.member && r.joined && r.joined->first == sid) {
+      d = r.joined->second.qos;  // (b) the copy made at the join
+    } else if (const auto it = r.listed.find(sid); it != r.listed.end()) {
+      d = it->second.qos;  // (c) the latest ROOM_LIST
+    }
+  }
+  if (d.empty()) return std::nullopt;  // (d), and an empty data at any step
+  return d;
+}
+
+std::optional<uint64_t> HostedSid() {
+  Rooms& r = RM();
+  std::lock_guard<std::mutex> l(r.mu);
+  if (!r.hosting) return std::nullopt;
+  return r.sid;
+}
+
+bool KeepHostedQos(uint64_t sid, std::span<const uint8_t> data) {
+  if (data.empty() || data.size() > wire::kMaxQos) return false;
+  Rooms& r = RM();
+  std::lock_guard<std::mutex> l(r.mu);
+  if (!r.hosting || r.sid != sid) return false;
+  r.room.qos.assign(data.begin(), data.end());  // OnFrame step 5 sends it (at once when it differs from qos_sent)
+  return true;
 }
 
 RoomCounters Counters() {

@@ -221,8 +221,10 @@ void SetCarrierPortForTest(uint16_t first_port);
 //     takes the room's token and goes to Carrier::SetRoom; any other is dropped and counted (members_dropped);
 //  4. every ROOM_GONE push: one log line "rooms: room gone <low 4 bytes of the sid, hex> reason <n>" and a counter; NO
 //     state changes (D20: the carrier keeps its room; a host learns of expiry from its heartbeat's ACK 3);
-//  5. while HOSTING: ROOM_HEARTBEAT {sid, filled = the entries of the cached MEMBERS (1 with none, PR-14c), qos empty}
-//     through Submit whenever kHeartbeatMs have passed since the last (or since FinishCreate); its reply, Taken at later
+//  5. while HOSTING: ROOM_HEARTBEAT {sid, filled = the entries of the cached MEMBERS (1 with none, PR-14c), qos = the
+//     hosted room's QoS data (Task 15: KeepHostedQos below; empty only while none was kept)} through Submit whenever
+//     kHeartbeatMs have passed since the last (or since FinishCreate), and at once when the kept data differs from the
+//     data the last heartbeat (or the create) carried (the kHeartbeatMs then count from it); its reply, Taken at later
 //     OnFrames: ACK status 3 = the room is gone: ROOM_CREATE again through Post with the same sid, slots, record and QoS
 //     data, has_token 1 and the room's current token (Review Focus 4); ACK 7 and every other answer: nothing (the next
 //     heartbeat is the retry);
@@ -239,7 +241,8 @@ void SetCarrierPortForTest(uint16_t first_port);
 // rp::session::FromRecord(kPlayer), and its `host` key must be the entry's host_number; a record failing any of these is
 // dropped whole and counted (rooms_dropped). WIRE.md's ROOM_LIST carries no name field and the proof's session record
 // holds none, so no ROOM_LIST name reaches the game or a log. The kept entries' host_number, host_rtt_ms and QoS data
-// are kept by sid until the next search (LastRoomList, for Task 15).
+// are kept by sid until the next search (LastRoomList); FinishJoin's success copies the joined sid's entry, kept until
+// that room ends (Task 15's QosDataFor and PingFor, below).
 //
 // What one hostile frame can hold here (#0884): a ROOM_LIST allocates at most one frame (65535 bytes) of entries, cut to
 // 25, kept until the next search; a MEMBERS at most 16 members (the codec's bound), one cached per sid; a ROOM_GONE one
@@ -271,7 +274,8 @@ void OnFrame(uint32_t now_ms);
 
 // The game's XSessionCreate under kOnline (rp_live.cpp: Begin at the call, Finish on the frame step). With the host bit:
 // BeginCreate(SessionId(random_id), SessionRecord(Number(), create, nonce, settings) (the host a player number), no QoS
-// data yet (Task 15), the create's slot counts each capped at 255); without it (a joiner's create): BeginJoin(the sid
+// data (the game's listen in the create's completion gives it, Task 15: KeepHostedQos and the next heartbeat), the
+// create's slot counts each capped at 255); without it (a joiner's create): BeginJoin(the sid
 // of the info the game filled in, `joined`; 0 when it could not be read). FinishGameCreate finishes either.
 struct CreateCall {
   uint32_t ticket = 0;
@@ -310,6 +314,60 @@ struct ListedRoom {
   std::vector<uint8_t> qos;
 };
 std::map<uint64_t, ListedRoom> LastRoomList();  // the kept entries of the latest ROOM_LIST, by sid
+
+// ======== QoS under online (plan Task 15; design G6, 7.3, 7.5; rulings R110-R117) ========
+//
+// rp_live.cpp calls these under kOnline only, from the QoS listen and lookup hooks (synchronous, on the calling guest
+// thread). None blocks: each takes the rooms mutex only to copy or set state; PingFor then calls the carrier's
+// short-locked getters (Carrier::PingMs, ServerRttMs: the carrier's mutex only) with no lock of this file held, and
+// writes its log line after that. None takes State::mu, the request queue's lock or the client's mutex.
+//
+// The listen (design 7.3 "stores the host's data locally and queues it for the server; answers 0"): HostedSid() is the
+// current sid while this copy HOSTS it (after FinishCreate's success; no value while the create is held, for a member,
+// and with no room): the `hosted` of rp::net::ListenDecision, so a joiner's listen on the host's sid keeps nothing (I2).
+// KeepHostedQos(sid, data) replaces the hosted room's QoS data when `sid` is still the hosted sid and the data holds 1
+// to wire::kMaxQos (4096) bytes; false otherwise, nothing changed. That data rides every ROOM_HEARTBEAT and the ACK 3
+// re-create (OnFrame step 5), and a kept datum that differs from the last one sent makes the next OnFrame send the
+// heartbeat at once.
+//
+// The lookup's data (R110): QosDataFor(sid), in order: (a) sid is the current sid and this copy HOSTS it: the kept data
+// (none while none was kept); (b) sid is the current sid, this copy is a MEMBER, and FinishJoin's success copied the
+// sid's entry of the then latest ROOM_LIST (the MEMBERS-time cache: host_number, host_rtt_ms, QoS data; kept until the
+// room ends, so a later search does not drop it): that copy's data; (c) LastRoomList()'s entry for the sid; (d) none.
+// An empty data is none at every step. Never pending.
+//
+// The ping (design 7.5, R112): PingFor(xnaddr), number = rpo_addr.h NumberOfXnAddr(xnaddr), in order: (a) kMeasured:
+// the carrier's median round trip to that member (PingMs; M1 is relay only, the path in use); (b) kServerSum: own
+// ServerRttMs() plus the host_rtt_ms of the first listing whose host_number is the number (the joined copy, then
+// LastRoomList() in sid order), only when own RTT has a value and that host_rtt_ms is not 0 (0 = the host never
+// reported, R21); (c) kFixed: kFixedPingMs. An XNADDR that is no player's, our own number, or a member with neither:
+// (kFixedPingMs, kFixed). Every ms is capped at 65535 (the XNQOSINFO's u16 rtt fields). Each call writes ONE rpo.log line
+// (R116), outside every lock:
+//   qos: ping <number in decimal|?> <ms> <measured|sum|fixed>
+//
+// What one hostile frame can make the game see (#0884): a ROOM_LIST entry's host_rtt_ms (u16) makes a searcher's ping
+// for that host up to 65535 ms (the sum saturates), kept until the next search, or until that room ends when it was
+// copied at a join; its qos (at most 4096 bytes per entry by the codec, 25 entries kept) reaches the game in the
+// lookup's system-heap block (rp_net.h QosBlockSize: at most 64 consoles x (24 + 4096) bytes + 8), which the game frees
+// with XNetQosRelease.
+inline constexpr uint32_t kFixedPingMs = 150;
+inline constexpr uint32_t kMaxPingMs = 65535;
+struct PingAnswer {
+  uint32_t ms = kFixedPingMs;
+  enum class Source { kMeasured, kServerSum, kFixed } source = Source::kFixed;
+  bool operator==(const PingAnswer&) const = default;
+};
+const char* SourceText(PingAnswer::Source source);  // "measured", "sum", "fixed"
+PingAnswer PingFor(std::span<const uint8_t, 36> xnaddr);
+std::optional<std::vector<uint8_t>> QosDataFor(uint64_t sid);
+std::optional<uint64_t> HostedSid();
+bool KeepHostedQos(uint64_t sid, std::span<const uint8_t> data);
+
+// TEST SEAM (R115; never called in the game): PingFor's two carrier values from these functions in place of the process
+// carrier's PingMs(number) and ServerRttMs(); an empty pair restores the process carrier. ResetForTest leaves it as it
+// is (as SetClockForTest's clock).
+void SetPingsForTest(std::function<std::optional<uint32_t>(uint32_t)> member_ping,
+                     std::function<std::optional<uint32_t>()> server_rtt);
 
 struct RoomCounters {
   uint32_t late_deleted = 0, late_left = 0, late_dropped = 0, expired = 0;
