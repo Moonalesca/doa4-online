@@ -585,14 +585,16 @@ void HelloAndPing() {
   });
   auto c2m = c2 ? wire::DecodeHello1(*c2) : std::nullopt;
   CHECK(c2m && c2m->counter == 4 && c2m->mac == Hello1Mac(r.ticket, kMe, fresh, 4));
-  r.Set(116000);
-  CHECK(r.fake.Drain(wire::kKindPing) >= 1);  // F10(b): the COOKIE did not stop PING
-  // F3: a HELLO_OK of the epoch before the COOKIE (counter 3) does not count; this epoch's (4) does
+  // F3: a HELLO_OK of the epoch before the COOKIE (counter 3) does not count; this epoch's (4) does (answered before
+  // the G1 1 s resend, so the counters below stay as they were; CookieResend covers the unanswered case)
   r.To(wire::Encode(wire::HelloOk{3, {198, 51, 100, 7}, 54321}));
   Quiet();
   CHECK(r.car.counters().hello_oks == 2);
   if (c2m) r.To(wire::Encode(wire::HelloOk{c2m->counter, {198, 51, 100, 7}, 54321}));
   CHECK(W([&] { return r.car.counters().hello_oks == 3; }));
+  r.Set(116000);
+  CHECK(r.fake.Drain(wire::kKindPing) >= 1);  // F10(b): PING goes on after the COOKIE
+  CHECK(r.fake.Drain(wire::kKindHello1) == 0);  // G1: this epoch's HELLO_OK came: no 1 s resend
   {  // F10(a): 20 COOKIEs within 100 ms: one HELLO1 at the first; the window holds the rest; at its end one HELLO1
      // carrying the LAST cookie
     r.Set(117000);
@@ -653,6 +655,70 @@ void HelloAndPing() {
   auto pm3 = pg3 ? wire::DecodeUdpPing(*pg3) : std::nullopt;
   CHECK(pm3 && pm3->mac == UdpPingMac(t2, kMe, pm3->t_ms));
   r.car.Stop();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// G1 (R96(a)): in kOk a COOKIE whose HELLO_OK never comes: the HELLO1 is resent every 1 s (not at 999 ms) with the new
+// cookie and a rising counter, PING goes on throughout; after this epoch's HELLO_OK, nothing until the 10 s keep-alive.
+// G2 (R96(b)): a COOKIE 200 ms after an ordinary 1 s resend gets its HELLO1 at once (the window counts from the last
+// COOKIE-triggered HELLO1 only). Wrong versions: the resend only at the keep-alive; the resend at 999 ms; a COOKIE
+// that does not reopen the resend; the window counted from any HELLO1.
+void CookieResend() {
+  {
+    Rig r;
+    CHECK(r.Up() && r.Hello());  // kOk; its COOKIE-triggered HELLO1 at 100000
+    r.Set(103000);
+    r.fake.Drain(wire::kKindPing);
+    r.fake.Drain(wire::kKindHello1);
+    std::array<uint8_t, 16> nc{};
+    nc.fill(0x3C);
+    r.To(wire::Encode(wire::Cookie{nc}));
+    auto a = r.fake.Take(wire::kKindHello1);
+    auto am = a ? wire::DecodeHello1(*a) : std::nullopt;
+    CHECK(am && am->cookie == nc && am->counter == 2);
+    r.Set(103999);
+    CHECK(r.fake.Drain(wire::kKindHello1) == 0);
+    r.Set(104000);
+    auto b = r.fake.Take(wire::kKindHello1);
+    auto bm = b ? wire::DecodeHello1(*b) : std::nullopt;
+    CHECK(bm && bm->cookie == nc && bm->counter == 3 && bm->mac == Hello1Mac(r.ticket, kMe, nc, 3));
+    CHECK(r.fake.Drain(wire::kKindPing) >= 1);  // PING throughout (F10(b))
+    r.Set(105000);
+    auto c = r.fake.Take(wire::kKindHello1);  // still unanswered: again 1 s later
+    auto cm = c ? wire::DecodeHello1(*c) : std::nullopt;
+    CHECK(cm && cm->counter == 4 && cm->cookie == nc);
+    CHECK(r.fake.Drain(wire::kKindPing) >= 1);
+    const uint32_t oks = r.car.counters().hello_oks;
+    r.To(wire::Encode(wire::HelloOk{3, {198, 51, 100, 7}, 54321}));  // an answer of this epoch
+    CHECK(W([&] { return r.car.counters().hello_oks == oks + 1; }));
+    r.Set(114999);
+    CHECK(r.fake.Drain(wire::kKindHello1) == 0);  // no 1 s resend after it, no keep-alive before 10 s
+    r.Set(115000);
+    auto k = r.fake.Take(wire::kKindHello1);
+    auto km = k ? wire::DecodeHello1(*k) : std::nullopt;
+    CHECK(km && km->counter == 5);
+    r.car.Stop();
+  }
+  {
+    Rig r;
+    CHECK(r.Up());
+    CHECK(r.fake.Take(wire::kKindHello0).has_value());
+    std::array<uint8_t, 16> c1{}, c2{};
+    c1.fill(0x11);
+    c2.fill(0x22);
+    r.To(wire::Encode(wire::Cookie{c1}));  // COOKIE-triggered HELLO1 1 at 100000
+    CHECK(r.fake.Take(wire::kKindHello1).has_value());
+    r.Set(101000);  // unanswered: the ordinary resend, HELLO1 2
+    auto rs = r.fake.Take(wire::kKindHello1);
+    auto rsm = rs ? wire::DecodeHello1(*rs) : std::nullopt;
+    CHECK(rsm && rsm->counter == 2);
+    r.Set(101200);
+    r.To(wire::Encode(wire::Cookie{c2}));  // 200 ms after the resend, 1200 ms after the last COOKIE-triggered HELLO1
+    auto now = r.fake.Take(wire::kKindHello1, {}, 200);
+    auto nm = now ? wire::DecodeHello1(*now) : std::nullopt;
+    CHECK(nm && nm->cookie == c2 && nm->counter == 3);
+    r.car.Stop();
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -994,11 +1060,10 @@ void RoomKept() {
   r.car.SetRoom(Room(t1, {kMe, 2}));
   r.car.SetTicket(Ticket(0x70));
   r.ticket = Ticket(0x70);
-  r.Set(r.clock.load() + 1000);  // past the 1 s COOKIE window of the first hello's HELLO1 (F10)
-  CHECK(r.Hello(0xA0));  // the re-hello under the new ticket
+  CHECK(r.Hello(0xA0));  // the re-hello under the new ticket (G2: SetTicket cleared the COOKIE window; no clock advance)
   std::array<uint8_t, 16> restart{};
   restart.fill(0xEE);
-  r.Set(r.clock.load() + 1000);  // past the 1 s COOKIE window of the re-hello's HELLO1 (F10)
+  r.Set(r.clock.load() + 1000);  // past the 1 s COOKIE window of the re-hello's COOKIE-triggered HELLO1 (F10; G2 keeps it)
   r.To(wire::Encode(wire::Cookie{restart}));  // the server restarted: a new COOKIE
   CHECK(r.fake.Take(wire::kKindHello1, [&](const Bytes& b) {
     auto m = wire::DecodeHello1(b);
@@ -1183,6 +1248,7 @@ int main() {
   TransportGroup();
   MacVectors();
   HelloAndPing();
+  CookieResend();
   SendAndReceiveRule();
   InboundRing();
   Probes();

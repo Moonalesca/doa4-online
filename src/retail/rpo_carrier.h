@@ -20,13 +20,15 @@
 // mutexes; the outbound ring's is held across PushCarrier (no socket call; it keeps the order of the game's datagrams).
 //
 // Hello (WIRE.md W2, ruling R92(a)). At Start: HELLO0. A COOKIE from the server at any time: HELLO1 with that cookie
-// and the next counter, at once, but at most one such HELLO1 per 1 s of the carrier's clock: a COOKIE inside that
-// window replaces the stored cookie and its HELLO1 leaves when the window ends (F10, R95(b): a COOKIE flood cannot
-// exhaust the server's hello bucket). The counter starts at 1 for a ticket and rises by 1 with every HELLO1. An
-// epoch begins at each SetTicket and each COOKIE; a HELLO_OK counts when its counter is any HELLO1 counter sent in the
-// current epoch (F3: an answer slower than the 1 s resend still counts). After HELLO_OK: HELLO1 every 10 s
-// (keep-alive; the server forgets an endpoint after 45 s). While unanswered (no COOKIE after a HELLO0, no HELLO_OK
-// after a HELLO1) the same step is repeated every 1 s. SetTicket with a new ticket restarts at HELLO0 with the counter
+// and the next counter, at once, but at most one such COOKIE-triggered HELLO1 per 1 s of the carrier's clock (counted
+// from the last COOKIE-triggered HELLO1 only; SetTicket clears it, G2): a COOKIE inside that window replaces the
+// stored cookie and its HELLO1 leaves when the window ends (F10, R95(b): a COOKIE flood cannot exhaust the server's
+// hello bucket). The counter starts at 1 for a ticket and rises by 1 with every HELLO1. An epoch begins at each
+// SetTicket and each COOKIE; a HELLO_OK counts when its counter is any HELLO1 counter sent in the current epoch (F3: an
+// answer slower than the 1 s resend still counts). Once the current epoch's HELLO_OK arrived: HELLO1 every 10 s
+// (keep-alive; the server forgets an endpoint after 45 s). While unanswered (no COOKIE after a HELLO0, no HELLO_OK of
+// the current epoch after a HELLO1, also after a COOKIE in kOk: G1) the same step is repeated every 1 s. SetTicket
+// with a new ticket restarts at HELLO0 with the counter
 // at 1 and stops PING until the next HELLO_OK; SetTicket with the ticket in use changes nothing (F4); a COOKIE does not
 // stop PING. PING once a second after HELLO_OK (t_ms = the
 // carrier's clock); ServerRttMs is the median of the last 9 PONG round trips, none before the first PONG. RTT_REPORT is

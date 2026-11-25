@@ -76,9 +76,14 @@ struct Carrier::Impl {
   // when its counter lies in [epoch_first, counter]
   uint32_t epoch_first = 1;
   uint32_t hello_at = 0;     // when the last HELLO0 / HELLO1 left
-  uint32_t hello1_at = 0;    // F10: when the last HELLO1 left (a COOKIE-triggered HELLO1 waits 1 s after it)
-  bool hello1_ever = false;
+  // F10 / G2: when the last COOKIE-triggered HELLO1 left (resends and keep-alives do not move it; SetTicket clears it):
+  // the next COOKIE-triggered HELLO1 waits until kRetryMs after it
+  uint32_t cookie_hello1_at = 0;
+  bool cookie_hello1_ever = false;
   bool cookie_hello_due = false;  // F10: a COOKIE arrived inside the window: its HELLO1 leaves when the window ends
+  // G1: a HELLO_OK of the current epoch arrived (cleared by each COOKIE and SetTicket). While it has not, the HELLO1 is
+  // resent every kRetryMs, also in kOk (PING runs on); after it, the 10 s keep-alive
+  bool epoch_ok = false;
   uint32_t ping_at = 0;      // when the last PING left
   bool ping_ever = false;
   RttWindow server_rtt;
@@ -146,8 +151,6 @@ struct Carrier::Impl {
     ++c.hello1_sent;
     if (hello != Hello::kOk) hello = Hello::kWaitOk;
     hello_at = now;
-    hello1_at = now;
-    hello1_ever = true;
     cookie_hello_due = false;  // this HELLO1 carries the latest cookie
   }
 
@@ -234,11 +237,14 @@ void Carrier::Impl::OnDatagram(const Endpoint& from, std::span<const uint8_t> d)
         ++c.cookies;
         cookie = m->cookie;
         epoch_first = counter + 1;  // F3: a new epoch; the next HELLO1 is its first
+        epoch_ok = false;           // G1: its HELLO1 is resent every kRetryMs until its HELLO_OK
         // the first cookie of a ticket moves the hello on; a later one (kOk) leaves PING running (F10(b), R95(b))
         if (hello == Hello::kHello0Due || hello == Hello::kWaitCookie) hello = Hello::kWaitOk;
-        // F10(a): at most one HELLO1 per kRetryMs for COOKIEs; inside the window the HELLO1 waits for its end
-        if (!hello1_ever || uint32_t(now - hello1_at) >= kRetryMs) {
+        // F10(a): at most one COOKIE-triggered HELLO1 per kRetryMs; inside the window the HELLO1 waits for its end
+        if (!cookie_hello1_ever || uint32_t(now - cookie_hello1_at) >= kRetryMs) {
           SendHello1Locked(now, &s);
+          cookie_hello1_at = now;
+          cookie_hello1_ever = true;
         } else {
           cookie_hello_due = true;
         }
@@ -260,6 +266,7 @@ void Carrier::Impl::OnDatagram(const Endpoint& from, std::span<const uint8_t> d)
         ++c.hello_oks;
         if (hello != Hello::kOk) lines.push_back("registered with the server (hello " + std::to_string(counter) + ")");
         hello = Hello::kOk;
+        epoch_ok = true;  // G1: the 10 s keep-alive from here
         break;
       }
       case wire::kKindPong: {
@@ -337,7 +344,10 @@ void Carrier::Impl::OnTick() {
     std::lock_guard<std::mutex> l(mu);
     lines.swap(pending_lines);
     // F10(a): the HELLO1 of a COOKIE that came inside the window, once the window ended (it carries the latest cookie)
-    if (cookie_hello_due && uint32_t(now - hello1_at) >= kRetryMs) SendHello1Locked(now, &s);
+    if (cookie_hello_due && uint32_t(now - cookie_hello1_at) >= kRetryMs) {
+      SendHello1Locked(now, &s);
+      cookie_hello1_at = now;
+    }
     switch (hello) {
       case Hello::kHello0Due:
         SendHello0Locked(now, &s);
@@ -349,7 +359,9 @@ void Carrier::Impl::OnTick() {
         if (uint32_t(now - hello_at) >= kRetryMs) SendHello1Locked(now, &s);
         break;
       case Hello::kOk:
-        if (uint32_t(now - hello_at) >= kHelloEveryMs) SendHello1Locked(now, &s);
+        // G1: until this epoch's HELLO_OK the HELLO1 is resent every kRetryMs (the server refreshes a registration only
+        // on an accepted HELLO1, never on PING); then the 10 s keep-alive
+        if (uint32_t(now - hello_at) >= (epoch_ok ? kHelloEveryMs : kRetryMs)) SendHello1Locked(now, &s);
         break;
     }
     if (hello == Hello::kOk && (!ping_ever || uint32_t(now - ping_at) >= kPingEveryMs)) {
@@ -452,6 +464,8 @@ void Carrier::SetTicket(const std::array<uint8_t, 16>& ticket) {
   m.epoch_first = 1;
   m.cookie = {};
   m.cookie_hello_due = false;
+  m.cookie_hello1_ever = false;  // G2: the first COOKIE of the new ticket gets its HELLO1 at once
+  m.epoch_ok = false;
   m.hello = Impl::Hello::kHello0Due;  // the next tick sends HELLO0; PING stops until the next HELLO_OK
   m.pending_lines.push_back("new ticket: hello again");
 }
