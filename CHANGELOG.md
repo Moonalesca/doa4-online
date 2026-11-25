@@ -5,8 +5,8 @@
 ### New
 - **F8 saves a frame-by-frame trace.** In an online session, F8 marks a glitch, and about 2 seconds later the last 12
   seconds (each frame's timings, the network wait, the sound output and the pads) are saved as `trace_f<frame>.csv`
-  in the session's folder; every session end saves `trace_end_f<frame>.csv` too. The trace is only written to your
-  own disk: nothing is sent to the other player and nothing in the match changes.
+  in the session's folder; a session that ends in the game (not after a crash) also saves `trace_end_f<frame>.csv`.
+  The trace is only written to your own disk: nothing is sent to the other player and nothing in the match changes.
 
 ## 0.3.8 (2026-11-24)
 

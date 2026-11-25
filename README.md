@@ -314,7 +314,7 @@ restored when it ends.
 | **F7** | Shows the frames per second |
 | **F9** | Shows the online ping and input delay |
 | **F6** | Shows the diagnostics overlay |
-| **F8** | Online: marks a glitch (sound, picture or timing). About 2 seconds later the last 12 seconds are saved frame by frame as `trace_f<frame>.csv` in the session's folder; every session end saves `trace_end_f<frame>.csv` too. Send the session's folder with your report |
+| **F8** | Online: marks a glitch (sound, picture or timing). About 2 seconds later the last 12 seconds are saved frame by frame as `trace_f<frame>.csv` in the session's folder; when the session ends in the game (not after a crash), `trace_end_f<frame>.csv` is saved too. Send the session's folder with your report |
 
 ## Saves, settings, photos and logs
 

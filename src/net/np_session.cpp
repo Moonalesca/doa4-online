@@ -1577,7 +1577,7 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
         if (step.write) rows = s.trace_ring->Oldest();
       }
     }
-    if (step.limit_line) Log("trace limit reached: 20 files in this session; F8 marks still go into np_log and the end file");
+    if (step.limit_line) Log("trace limit reached: 20 files in this session; F8 marks still go into np_log, and into the end file when within its last 12 s");
     if (step.write) {
       const std::string name = trace::FileName(step.file_frame, false);
       if (!Enqueue(Job{Job::kTrace, step.file_frame, {}, {}, std::move(rows), name}))
