@@ -12,6 +12,7 @@
 // line is "interop PASSED" (exit 0) or
 // "interop FAILED: <step>" (exit 1). No address is printed.
 
+#include "../../src/retail/rp_enum.h"  // fix round 1 (R3): BuildPageResults (header-only)
 #include "../../src/retail/rpo_carrier.h"
 #include "../../src/retail/rpo_client.h"
 #include "../../src/retail/rpo_config.h"
@@ -233,15 +234,25 @@ int main(int argc, char** argv) {
   {
     namespace rs = doa4::rpo::stats;
     using Record = doa4::rp::meet::Record;
-    const auto write = [&](Player& p, const char* hex) {
+    // fix round 1 (R3): with the rating, view 0x0F's two columns from kTitleColumns (rp_stats.h: column 1 = p00000005,
+    // a context, 4 bytes; column 2 = p20000015, int64): A 3 and 11, B 4 and 22
+    namespace ps = doa4::rp::stats;
+    const ps::TitleColumn* col1 = ps::FindTitleColumn(0x0F, 1);
+    const ps::TitleColumn* col2 = ps::FindTitleColumn(0x0F, 2);
+    if (!col1 || !col2 || col1->property != 0x00000005u || col2->property != 0x20000015u)
+      return Fail("boards: view 0x0F's columns are not the table's");
+    const auto write = [&](Player& p, const char* hex, const char* c1, const char* c2) {
       rs::Views mine;
-      const std::vector<uint8_t> w = wire::Encode(mine.Apply(p.signin.xuid, {{0x0F, Record{{"p20000018", hex}}}}));
+      const Record rec{{"p20000018", hex}, {ps::PropertyKey(col1->property), c1}, {ps::PropertyKey(col2->property), c2}};
+      const std::vector<uint8_t> w = wire::Encode(mine.Apply(p.signin.xuid, {{0x0F, rec}}));
       std::vector<uint8_t> reply;
       if (!Ask(p.client, wire::kTypeStatsWrite, w, &type, &reply)) return false;
       const auto k = wire::DecodeAck(reply);
       return type == wire::kTypeAck && k && k->status == 0;
     };
-    if (!write(a, "0000000000002328") || !write(b, "0000000000001b58")) return Fail("boards: the 0x0F writes");
+    if (!write(a, "0000000000002328", "00000003", "000000000000000b") ||
+        !write(b, "0000000000001b58", "00000004", "0000000000000016"))
+      return Fail("boards: the 0x0F writes");
     const auto read = [&](const rs::BoardAsk& ask, wire::BoardPage* out) {
       if (!ask.key) return false;
       wire::BoardRead q;
@@ -277,6 +288,43 @@ int main(int argc, char** argv) {
         rating_of(top.rows[1]) != "0000000000001b58")
       return Fail("boards: mode 0 row 2 is not B's");
     std::printf("boards: mode 0 gives A then B, total 2, their names\n");
+    // fix round 1 (R3): the real server's page (each row the player's whole view) through GuestRows and
+    // BuildPageResults, as rp_live.cpp builds a by-rank create's results; each row's two columns read back from the
+    // guest bytes by following the block's own pointers (rp_stats.h layout)
+    {
+      namespace se = doa4::rp::stats_enum;
+      se::Request req;
+      req.type = 1;
+      req.pivot = 1;
+      req.rows = 10;
+      req.specs_count = 1;
+      const std::vector<ps::View> asked = {ps::View{0x0F, {1, 2}}};
+      const uint32_t at = 0x40005000, size = se::BufferSize(10, asked);
+      uint32_t skipped = 0;
+      const rs::GuestPage g = rs::GuestRows(top, &skipped);
+      const ps::Reply res = se::BuildPageResults(req, asked, at, size, g.ids, top.total, g.rows);
+      if (res.code != se::kSuccess || res.bytes.size() != size || skipped != 0)
+        return Fail("boards: the guest block was not built (skipped " + std::to_string(skipped) + ")");
+      const auto be32 = [&](size_t o) { return o + 4 <= res.bytes.size() ? se::detail::Be32(res.bytes, o) : 0u; };
+      const auto be64 = [&](size_t o) { return (uint64_t(be32(o)) << 32) | be32(o + 4); };
+      if (be32(8) != 0x0F || be32(12) != 2 || be32(16) != 2) return Fail("boards: the guest view (total, rows)");
+      const size_t rows = be32(20) - at;
+      const struct {
+        uint64_t xuid;
+        uint64_t c1, c2;
+      } want[2] = {{a.signin.xuid, 3ull << 32, 11}, {b.signin.xuid, 4ull << 32, 22}};
+      for (size_t i = 0; i < 2; ++i) {
+        const size_t row = rows + 0x30 * i;
+        if (be64(row) != want[i].xuid || be32(row + 8) != i + 1 || be32(row + 40) != 2)
+          return Fail("boards: guest row " + std::to_string(i + 1));
+        const size_t cols = be32(row + 44) - at;
+        // column 1: id 1, type 0 (context), the 4-byte value in the union's first 4 bytes; column 2: id 2, type 2
+        if ((be32(cols) >> 16) != 1 || res.bytes[cols + 8] != 0 || be64(cols + 16) != want[i].c1 ||
+            (be32(cols + 0x18) >> 16) != 2 || res.bytes[cols + 0x18 + 8] != 2 || be64(cols + 0x18 + 16) != want[i].c2)
+          return Fail("boards: guest row " + std::to_string(i + 1) + "'s columns");
+      }
+      std::printf("boards: the page's rows reach the guest block with their columns\n");
+    }
     wire::BoardPage around;
     if (!read(rs::AskFor(0, b.signin.xuid, 10, spec), &around)) return Fail("boards: BOARD_READ mode 1");
     if (around.total != 2 || around.rows.empty() || around.rows[0].rank != 1 || around.rows.size() != 2 ||

@@ -286,7 +286,7 @@ std::optional<int64_t> HeldValue(const meet::Record& record, uint32_t property) 
 }  // namespace
 
 std::optional<StoredRow> RowFromRecord(uint32_t view, const meet::Record& record,
-                                       const std::vector<uint16_t>& columns) {
+                                       const std::vector<uint16_t>& columns, bool answered) {
   std::optional<StoredRow> row;
   if (std::any_of(kTitleColumns.begin(), kTitleColumns.end(), [&](const TitleColumn& c) {
         return c.view == view && HeldValue(record, c.property).has_value();
@@ -318,7 +318,7 @@ std::optional<StoredRow> RowFromRecord(uint32_t view, const meet::Record& record
     };
     // Task 11 mark round (R159): a column the stand-in answers, whatever the record holds; marked for the log unless
     // the record already holds that value with the property's own length (nothing replaced)
-    if (const AnsweredColumn* a = FindAnsweredColumn(view, id)) {
+    if (const AnsweredColumn* a = answered ? FindAnsweredColumn(view, id) : nullptr) {
       const std::string* text = Find(record, PropertyKey(c->property));
       const bool held = text && text->size() == size_t(ValueSize(c->property)) * 2 && v && *v == a->value;
       row->columns.push_back(Column{id, uint8_t(type), encoded(a->value), false, !held});

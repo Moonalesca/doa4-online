@@ -440,8 +440,10 @@ inline constexpr std::array<AnsweredColumn, 1> kAnsweredColumns = {{{0x0000000D,
 const AnsweredColumn* FindAnsweredColumn(uint32_t view, uint16_t column);
 
 // The row a view's record gives (the header's rule), or no value; `columns` the column ids asked for the view.
+// `answered` false (real online Task 16b fix round 1, R159: a board page's row, another player's server data): no
+// kAnsweredColumns substitution, every column as the record holds it.
 std::optional<StoredRow> RowFromRecord(uint32_t view, const meet::Record& record,
-                                       const std::vector<uint16_t>& columns = {});
+                                       const std::vector<uint16_t>& columns = {}, bool answered = true);
 
 // A row the store gave to a read, for the read's log line.
 struct StoredHit {

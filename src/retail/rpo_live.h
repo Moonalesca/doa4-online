@@ -445,7 +445,7 @@ StatsCounters StatsCount();
 //
 // BoardFor(type, pivot, rows, views): rp_live.cpp's stats enumerator create, under kOnline only, on the calling guest
 // thread inside the game's synchronous call (design 7.3 :214-215: no network, no disk): it calls only the process's
-// rpo_stats.h Boards (Get, Stale, Want; a leaf mutex) and the log sink. The answer: the fresh page to build the results
+// rpo_stats.h Boards (Get, Held, Want; a leaf mutex) and the log sink. The answer: the fresh page to build the results
 // from (rp_enum.h BuildPageResults over rpo_stats.h GuestRows), or no value = the proof's own-row page, today's answer
 // (design section 9). In order: not Online() "offline"; no client "no client"; rpo_stats.h AskFor's reasons; no fresh
 // page: Want(key) and "missing" (none held) or "stale" (held but stale); a fresh page with no row "missing" (never
@@ -460,7 +460,8 @@ StatsCounters StatsCount();
 // must not hold that lock across the client's calls more than the rooms need): (a) Take on EVERY live board ticket
 // (CARRY: any reply may be ACK 7): a BOARD (type 34) that decodes is Put under its ticket's key and the key is Done; an
 // ACK of any status, kFailed, another type, a BOARD that does not decode or a Put that drops the page drops that want
-// (Done, counted, one line "boards: fetch of view 0x<8 hex> dropped (<ack <n>|failed|type <n>|malformed|mismatch>)");
+// (Done, counted, one line "boards: fetch of view 0x<8 hex> dropped (<ack <n>|failed|type <n>|malformed|mismatch|
+// rank 0>)", the last two Put's own reasons, fix round 1);
 // nothing is resent by itself (the game's next create of the key wants it again); (b) a rise of Client::signins() over
 // the last value this step saw (the first OnFrame after an online start sees the start's sign-in; then every
 // re-sign-in): Want the player's own mode-1 pages, rows 10, of views 0x04 and 0x0F (kPrefetchViews; D11); (c) while
@@ -469,7 +470,13 @@ StatsCounters StatsCount();
 // prefetch before the sends lets the first frame after a sign-in send at once. The fetch's own mutex is held across
 // these steps; it calls the client (short-locked) and Boards (a leaf), and neither calls back.
 // StatsWrite (above): an own write (any fate but kOtherXuid) marks the pages of each view it names stale
-// (Boards::MarkStale; R149).
+// (Boards::MarkStale; R149). Fix round 1 (R158, F1; rpo_stats.h "OWN WRITES AND THE SERVER'S ORDER"): a write handed to
+// the client is first Boards::WriteQueued for each VIEW of the wire write (a refused hand-over: WriteAcked at once);
+// the client's outbox is the unsent file wrapped by this file (AtPostSetup), whose Acked(write_id), called by the
+// client thread for ACK 0, 1 or 2, calls WriteAcked for each view of the record with that write_id before passing the
+// call on; the records an earlier run left in the file are WriteQueued at the start. BoardsPendingWrites(view) reads
+// the count.
+uint32_t BoardsPendingWrites(uint32_t view);
 inline constexpr size_t kMaxBoardFetches = 2;
 inline constexpr std::array<uint32_t, 2> kPrefetchViews = {0x04, 0x0F};
 std::optional<wire::BoardPage> BoardFor(uint32_t type, uint64_t pivot, uint32_t rows,

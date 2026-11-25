@@ -567,10 +567,125 @@ void GuestRowsOfPage() {
   CHECK(h.rows && !h.rows(0x0E, 0x0009000000000009ull, {1, 2}));
 }
 
+// Fix round 1, F1 (R158): an own write's stale mark is never undone by a page the server may have answered before it
+// applied the write. Wrong versions: Put clears the mark for any page (the 04df364 code), no generation compare (a
+// fetch sent before the ACK and Put after it served fresh), no ACK bump, no pending check (a page Put while the write
+// waits for its ACK served fresh), pending going below 0.
+void BoardsOwnWrites() {
+  const rs::BoardKey k = Key(0x0F, 1, 0, 7, 10);
+  const rs::BoardKey k2 = Key(0x0F, 0, 1, 0, 10);
+  const rs::BoardKey k4 = Key(0x04, 1, 0, 7, 10);
+  const wire::BoardPage p0F = PageOf(0x0F, 0x2018, 1, {Row(1, 7, "A")});
+  const wire::BoardPage p04 = PageOf(0x04, 0x2007, 1, {Row(1, 7, "A")});
+  // (1) Want, NextWant, MarkStale, Put -> nothing served (the fetch was sent before the mark: an older generation)
+  rs::Boards a;
+  CHECK(a.Want(k) && SameKey(a.NextWant(), k));
+  a.MarkStale(0x0F);
+  CHECK(a.Put(k, p0F, 100));
+  a.Done(k);
+  CHECK(!a.Get(k, 100) && a.Stale(k, 100) && a.Held(k) && a.counters().stale_puts == 1);
+  // the control: a fetch sent after the mark (no write pending: MarkStale alone, e.g. an offline start) is fresh
+  CHECK(a.Want(k) && SameKey(a.NextWant(), k));
+  CHECK(a.Put(k, p0F, 200));
+  a.Done(k);
+  CHECK(a.Get(k, 200).has_value() && a.counters().stale_puts == 1);
+  // (2) hand-over (WriteQueued), a page sent and answered before the write's ACK -> nothing; a page sent before the
+  // ACK and Put after it -> nothing; a fetch sent after the ACK -> fresh; another view unaffected
+  rs::Boards b;
+  CHECK(b.Put(k, p0F, 100) && b.Get(k, 100).has_value());
+  b.WriteQueued(0x0F);
+  CHECK(b.PendingWrites(0x0F) == 1 && !b.Get(k, 100));  // marked at the hand-over
+  CHECK(b.Want(k) && SameKey(b.NextWant(), k));
+  CHECK(b.Put(k, p0F, 150));  // sent after the hand-over, answered before the ACK
+  b.Done(k);
+  CHECK(!b.Get(k, 150));
+  CHECK(b.Want(k2) && SameKey(b.NextWant(), k2));  // sent before the ACK
+  CHECK(b.Want(k4) && SameKey(b.NextWant(), k4));  // view 0x04: no write of its own
+  b.WriteAcked(0x0F);
+  CHECK(b.PendingWrites(0x0F) == 0);
+  CHECK(b.Put(k2, p0F, 160));  // Put after the ACK, sent before it: an older generation
+  b.Done(k2);
+  CHECK(!b.Get(k2, 160));
+  CHECK(b.Put(k4, p04, 160) && b.Get(k4, 160).has_value());
+  b.Done(k4);
+  CHECK(b.Want(k) && SameKey(b.NextWant(), k));  // sent after the ACK
+  CHECK(b.Put(k, p0F, 170));
+  b.Done(k);
+  CHECK(b.Get(k, 170).has_value());
+  CHECK(b.counters().stale_puts == 2 && b.counters().writes_queued == 1 && b.counters().writes_acked == 1);
+  // two writes pending: the first ACK leaves one pending, so a fetch sent between the two ACKs is still not fresh
+  b.WriteQueued(0x0F);
+  b.WriteQueued(0x0F);
+  b.WriteAcked(0x0F);
+  CHECK(b.PendingWrites(0x0F) == 1);
+  CHECK(b.Want(k) && SameKey(b.NextWant(), k));
+  CHECK(b.Put(k, p0F, 180));
+  b.Done(k);
+  CHECK(!b.Get(k, 180));
+  b.WriteAcked(0x0F);
+  b.WriteAcked(0x0F);  // one more than queued: never below 0
+  CHECK(b.PendingWrites(0x0F) == 0);
+  b.WriteQueued(0x0F);
+  CHECK(b.PendingWrites(0x0F) == 1);  // NOT 0 (a count that went to -1 would read 0 here)
+  // (3) a refused hand-over (WriteQueued then WriteAcked at once) and a write never sent (MarkStale): a fetch sent after
+  // is fresh, as before the fix
+  rs::Boards c;
+  c.WriteQueued(0x0F);
+  c.WriteAcked(0x0F);
+  CHECK(c.Want(k) && SameKey(c.NextWant(), k));
+  CHECK(c.Put(k, p0F, 10));
+  c.Done(k);
+  CHECK(c.Get(k, 10).has_value());
+  // a direct Put (no flight) counts as sent at the current generation: fresh with nothing pending
+  rs::Boards d;
+  d.MarkStale(0x0F);
+  CHECK(d.Put(k, p0F, 10) && d.Get(k, 10).has_value());
+}
+
+// Fix round 1, R2 (R159): a page with a row of rank 0 is dropped (named "rank 0"), counted, not held; rank 1 is kept.
+void BoardsRankZero() {
+  rs::Boards b;
+  const rs::BoardKey k = Key(0x0F, 1, 0, 7, 10);
+  std::string why;
+  CHECK(!b.Put(k, PageOf(0x0F, 0x2018, 2, {Row(1, 7, "A"), Row(0, 8, "B")}), 10, &why));
+  CHECK(why == "rank 0" && b.counters().dropped == 1 && !b.Held(k));
+  why.clear();
+  CHECK(!b.Put(k, PageOf(0x0E, 0x2018, 1, {Row(1, 7, "A")}), 10, &why) && why == "mismatch");
+  CHECK(b.Put(k, PageOf(0x0F, 0x2018, 2, {Row(1, 7, "A"), Row(2, 8, "B")}), 10) && b.Held(k));
+  // fix round 1 (R4): Put's no-rating arm. A key whose view has no rating (0x23, not in the table) is dropped whatever
+  // the page's rating prop, 0 included (no 04df364 test reached this arm)
+  const rs::BoardKey none = Key(0x23, 1, 0, 7, 10);
+  why.clear();
+  CHECK(!b.Put(none, PageOf(0x23, 0, 1, {Row(1, 7, "A")}), 10, &why) && why == "mismatch" && !b.Held(none));
+  CHECK(!b.Put(none, PageOf(0x23, 0x2018, 1, {Row(1, 7, "A")}), 10));
+}
+
+// Fix round 1, R1 (R159): a page row keeps the server's value of the stand-in's answered column (view 0x0D column 1,
+// p2000000D, rp_stats.h kAnsweredColumns = 1): 5 stays 5, an absent one stays UNSET. The own-row path still answers 1.
+void GuestRowsKeepServerValues() {
+  const wire::Prop c1 = P(0x200D, 2, {5, 0, 0, 0, 0, 0, 0, 0});    // p2000000D = 5
+  const wire::Prop rating = P(0x2015, 2, {9, 0, 0, 0, 0, 0, 0, 0});  // 0x0D's rating p20000015 = 9
+  const wire::BoardPage page = PageOf(0x0D, 0x2015, 2, {Row(1, 0x0009000000000005ull, "A", {c1, rating}),
+                                                        Row(2, 0x0009000000000006ull, "B", {rating})});
+  const rs::GuestPage g = rs::GuestRows(page, nullptr);
+  CHECK(static_cast<bool>(g.rows));
+  if (!g.rows) return;
+  std::optional<ps16::StoredRow> r = g.rows(0x0D, 0x0009000000000005ull, {1});
+  CHECK(r && r->columns.size() == 1 && r->columns[0].type == 2 && r->columns[0].value == 5 && !r->columns[0].answered);
+  r = g.rows(0x0D, 0x0009000000000006ull, {1});
+  CHECK(r && r->columns.size() == 1 && r->columns[0].type == ps16::kTypeUnset);
+  // the own-row path (the default) keeps R159's substitution: 1, marked
+  const std::optional<ps16::StoredRow> own = ps16::RowFromRecord(0x0D, {{"p2000000d", "0000000000000005"}}, {1});
+  CHECK(own && own->columns.size() == 1 && own->columns[0].value == 1 && own->columns[0].answered);
+}
+
 }  // namespace
 
 int main() {
   DefaultStops();
+  BoardsOwnWrites();
+  BoardsRankZero();
+  GuestRowsKeepServerValues();
   AskMap();
   BoardsFresh();
   BoardsBounds();

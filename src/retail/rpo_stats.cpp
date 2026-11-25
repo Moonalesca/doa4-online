@@ -308,21 +308,33 @@ bool Boards::Held(const BoardKey& key) const {
   return std::any_of(pages_.begin(), pages_.end(), [&](const Page& p) { return p.key == key; });
 }
 
-bool Boards::Put(const BoardKey& key, wire::BoardPage page, uint32_t now_ms) {
+bool Boards::Put(const BoardKey& key, wire::BoardPage page, uint32_t now_ms, std::string* why) {
   // before the lock: pure functions of the key and the page (no call out under the mutex)
   const std::optional<uint16_t> rating = RatingPropOf(key.view);
   for (wire::BoardRow& r : page.rows) r.name = SanitiseName(r.name);
   std::lock_guard<std::mutex> l(mu_);
   if (page.view_id != key.view || !rating || page.rating_prop != *rating) {
     ++counters_.dropped;
+    if (why) *why = "mismatch";
+    return false;
+  }
+  // fix round 1 (R2): the server ranks from 1
+  if (std::any_of(page.rows.begin(), page.rows.end(), [](const wire::BoardRow& r) { return r.rank == 0; })) {
+    ++counters_.dropped;
+    if (why) *why = "rank 0";
     return false;
   }
   ++counters_.puts;
+  // fix round 1 (F1): a write of the view pending, or a fetch sent at an older generation: stored stale
+  const auto flight = std::find_if(flying_.begin(), flying_.end(), [&](const Flight& f) { return f.key == key; });
+  const uint32_t gen = gen_[key.view];
+  const bool stale = pending_[key.view] != 0 || (flight != flying_.end() && flight->gen != gen);
+  if (stale) ++counters_.stale_puts;
   for (Page& p : pages_) {
     if (p.key == key) {
       p.page = std::move(page);
       p.stamp = now_ms;
-      p.stale = false;
+      p.stale = stale;
       return true;
     }
   }
@@ -333,14 +345,14 @@ bool Boards::Put(const BoardKey& key, wire::BoardPage page, uint32_t now_ms) {
     pages_.erase(oldest);
     ++counters_.evicted;
   }
-  pages_.push_back(Page{key, std::move(page), now_ms, false});
+  pages_.push_back(Page{key, std::move(page), now_ms, stale});
   return true;
 }
 
 bool Boards::Want(const BoardKey& key) {
   std::lock_guard<std::mutex> l(mu_);
   const bool known = std::find(wants_.begin(), wants_.end(), key) != wants_.end() ||
-                     std::find(flying_.begin(), flying_.end(), key) != flying_.end();
+                     std::any_of(flying_.begin(), flying_.end(), [&](const Flight& f) { return f.key == key; });
   if (known || wants_.size() >= kMaxBoardWants) {
     ++counters_.wants_refused;
     return false;
@@ -354,13 +366,14 @@ std::optional<BoardKey> Boards::NextWant() {
   if (wants_.empty()) return std::nullopt;
   const BoardKey k = wants_.front();
   wants_.erase(wants_.begin());
-  flying_.push_back(k);
+  flying_.push_back(Flight{k, gen_[k.view]});  // F1: the view's generation at send
   return k;
 }
 
 void Boards::Done(const BoardKey& key) {
   std::lock_guard<std::mutex> l(mu_);
-  flying_.erase(std::remove(flying_.begin(), flying_.end(), key), flying_.end());
+  flying_.erase(std::remove_if(flying_.begin(), flying_.end(), [&](const Flight& f) { return f.key == key; }),
+                flying_.end());
 }
 
 void Boards::MarkStale(uint32_t view) {
@@ -368,6 +381,31 @@ void Boards::MarkStale(uint32_t view) {
   for (Page& p : pages_) {
     if (p.key.view == view) p.stale = true;
   }
+  ++gen_[view];  // F1: a fetch in flight now was sent before the mark
+}
+
+void Boards::WriteQueued(uint32_t view) {
+  std::lock_guard<std::mutex> l(mu_);
+  for (Page& p : pages_) {
+    if (p.key.view == view) p.stale = true;
+  }
+  ++gen_[view];
+  ++pending_[view];
+  ++counters_.writes_queued;
+}
+
+void Boards::WriteAcked(uint32_t view) {
+  std::lock_guard<std::mutex> l(mu_);
+  uint32_t& n = pending_[view];
+  if (n != 0) --n;
+  ++gen_[view];  // F1: a fetch sent before this ACK may have been answered before the server applied the write
+  ++counters_.writes_acked;
+}
+
+uint32_t Boards::PendingWrites(uint32_t view) const {
+  std::lock_guard<std::mutex> l(mu_);
+  const auto it = pending_.find(view);
+  return it == pending_.end() ? 0 : it->second;
 }
 
 size_t Boards::InFlight() const {
@@ -390,6 +428,8 @@ void Boards::Clear() {
   pages_.clear();
   wants_.clear();
   flying_.clear();
+  gen_.clear();
+  pending_.clear();
   counters_ = {};
 }
 
@@ -423,7 +463,8 @@ GuestPage GuestRows(const wire::BoardPage& page, uint32_t* skipped) {
       const Kept& k = (*kept)[i];
       if (k.xuid != id || (*used)[i]) continue;
       (*used)[i] = true;
-      std::optional<pstats::StoredRow> row = pstats::RowFromRecord(view, k.record, columns);
+      // fix round 1 (R1): another player's server data: no stand-in answered column
+      std::optional<pstats::StoredRow> row = pstats::RowFromRecord(view, k.record, columns, false);
       if (!row) row = pstats::StoredRow{};
       row->rank = k.rank;
       row->name = k.name;

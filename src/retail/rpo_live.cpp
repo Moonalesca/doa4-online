@@ -63,6 +63,33 @@ struct Process {
   // Task 16b: the ranking boards' pages and wants (rpo_stats.h Boards, its own leaf mutex): read and wanted by BoardFor
   // (a guest thread), filled by OnFrame step 9 (the frame step)
   stats::Boards boards;
+  // Task 16b fix round 1 (F1): the client's outbox, `unsent` wrapped so that each ACK ends its write's pending views
+  StatsOutbox* watched = nullptr;
+};
+
+// Fix round 1 (R158, F1): the unsent file as the client's outbox, seeing each write's ACK. Acked(write_id) is called by
+// the client thread for ACK 0, 1 or 2 (rpo_client.h) and for a front record that does not decode (nothing to end
+// then): the views of the record with that write_id each get Boards::WriteAcked, then the call goes on to the file.
+// Boards' leaf mutex only; never the client's (the client calls the outbox with its mutex free).
+class WatchedOutbox : public StatsOutbox {
+ public:
+  WatchedOutbox(StatsOutbox* inner, stats::Boards* boards) : inner_(inner), boards_(boards) {}
+  bool Append(std::span<const uint8_t> body) override { return inner_->Append(body); }
+  void Acked(std::span<const uint8_t, 16> write_id) override {
+    for (const std::vector<uint8_t>& rec : inner_->All()) {
+      if (rec.size() < 16 || !std::equal(write_id.begin(), write_id.end(), rec.begin())) continue;
+      if (const std::optional<wire::StatsWrite> w = wire::DecodeStatsWrite(rec)) {
+        for (const wire::View& v : w->views) boards_->WriteAcked(v.view_id);
+      }
+      break;  // the oldest record with that write_id: the one the file removes
+    }
+    inner_->Acked(write_id);
+  }
+  std::vector<std::vector<uint8_t>> All() const override { return inner_->All(); }
+
+ private:
+  StatsOutbox* inner_;
+  stats::Boards* boards_;
 };
 
 Process& P() {
@@ -248,7 +275,14 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
   if (!p.unsent) p.unsent = new Unsent(UnsentFile(user_data), log);
   const size_t kept = p.unsent->Load();
   say("stats: " + std::to_string(kept) + " unsent write(s) from an earlier run");
-  config.outbox = p.unsent;
+  // fix round 1 (F1): an earlier run's records are pending writes of their views until their ACKs
+  for (const std::vector<uint8_t>& rec : p.unsent->All()) {
+    if (const std::optional<wire::StatsWrite> w = wire::DecodeStatsWrite(rec)) {
+      for (const wire::View& v : w->views) p.boards.WriteQueued(v.view_id);
+    }
+  }
+  if (!p.watched) p.watched = new WatchedOutbox(p.unsent, &p.boards);
+  config.outbox = p.watched;
   const SignIn s = p.client->Start(config, id, log);
   p.report = ReportFor(s);
   p.name = id.name;
@@ -363,6 +397,8 @@ void ResetForTest() {
     delete p.client;
     p.client = nullptr;
   }
+  delete p.watched;  // fix round 1 (F1): the wrapper of `unsent`, after the client's thread ended
+  p.watched = nullptr;
   delete p.unsent;  // Task 16a: after the client's thread ended (it is the file's only user)
   p.unsent = nullptr;
   p.views.Clear();
@@ -1374,7 +1410,10 @@ WriteOutcome StatsWrite(uint64_t xuid, const std::vector<std::pair<uint32_t, rp:
     StatsSay("stats: write not sent (offline start)");
     return {WriteFate::kOfflineStart, "offline start"};
   }
+  // fix round 1 (F1): pending BEFORE the hand-over (its ACK may reach the outbox before QueueStatsWrite returns)
+  for (const wire::View& v : w.views) p.boards.WriteQueued(v.view_id);
   if (!p.client || !p.client->QueueStatsWrite(wire::Encode(w))) {
+    for (const wire::View& v : w.views) p.boards.WriteAcked(v.view_id);  // refused: never sent, never acked
     CountStats(&StatsCounters::client_ended);
     StatsSay("stats: write not kept (client ended)");
     return {WriteFate::kClientEnded, "client ended"};
@@ -1492,8 +1531,8 @@ void BoardsFrame(Client& c, uint32_t now) {
         drop(key, "type " + std::to_string(type));
       } else if (const std::optional<wire::Board> b = wire::DecodeBoard(body); !b) {
         drop(key, "malformed");
-      } else if (!p.boards.Put(key, b->page, now)) {
-        drop(key, "mismatch");
+      } else if (std::string why; !p.boards.Put(key, b->page, now, &why)) {
+        drop(key, why);  // "mismatch" or "rank 0" (fix round 1)
       } else {
         p.boards.Done(key);
         ++f.counters.pages;
@@ -1540,5 +1579,7 @@ BoardCounters BoardCount() {
 }
 
 stats::BoardsCounters BoardsCacheCount() { return P().boards.counters(); }
+
+uint32_t BoardsPendingWrites(uint32_t view) { return P().boards.PendingWrites(view); }
 
 }  // namespace doa4::rpo::live

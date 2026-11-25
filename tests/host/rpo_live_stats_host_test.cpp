@@ -457,6 +457,9 @@ void PreviousRunFirst(const fs::path& root) {
   }
   CHECK(WaitUntil([&] { return SizeOf(live::UnsentFile(ud)) == 0; }, 3000));
   CHECK(log.Holds("stats: 1 unsent write(s) from an earlier run"));
+  // fix round 1 (F1): the earlier run's record counts as a pending write of 0x0D from the start, and both ACKs end theirs
+  CHECK(WaitUntil([] { return live::BoardsCacheCount().writes_acked == 2; }, 3000));
+  CHECK(live::BoardsCacheCount().writes_queued == 2 && live::BoardsPendingWrites(0x0D) == 0);
   live::ResetForTest();
 }
 
@@ -515,6 +518,9 @@ void ClientEnded(const fs::path& root) {
   CHECK(live::StatsCount().client_ended == 1);
   CHECK(log.Holds("stats: write not kept (client ended)"));
   CHECK(fake.count_type(wire::kTypeStatsWrite) == 0);
+  // fix round 1 (F1, test 3): the refused hand-over leaves no write pending (queued, then ended at once)
+  CHECK(live::BoardsPendingWrites(0x0D) == 0);
+  CHECK(live::BoardsCacheCount().writes_queued == 1 && live::BoardsCacheCount().writes_acked == 1);
   live::ResetForTest();
 }
 
@@ -593,6 +599,9 @@ void BoardsOnline(const fs::path& root) {
   CHECK(!live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
   CHECK(log.Count(head0F + "own row (stale)") == 2);
   CHECK(live::BoardFor(1, 1, 10, spec04).has_value());
+  // fix round 1 (F1): the refetch counts only once the write's ACK is in (no frame runs until then, so the want goes
+  // out after it); a page fetched before the ACK would be stored stale (BoardsOwnWriteOrder)
+  CHECK(WaitUntil([] { return live::BoardsPendingWrites(0x0F) == 0; }, 3000));
   CHECK(Frames([&] { return live::BoardCount().pages == 5; }, 3000));
   CHECK(live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
 
@@ -688,6 +697,47 @@ void BoardsOnline(const fs::path& root) {
   CHECK(live::BoardCount().pages == 0 && live::BoardsCacheCount().puts == 0);  // the reset clears the boards
 }
 
+// Fix round 1, F1 (R158): the Survival end's order. An own write of view 0x0F, then the board create; the fake answers
+// the board read at once and the STATS_WRITE's ACK only 700 ms later (Go applies the write when it ACKs it; the read
+// can overtake it on the wire). The page answered before the ACK is never served; after the ACK, a fetch sent then is.
+// Wrong versions: Put clears the write's mark (the 04df364 code: the pre-write page served fresh for 60 s), the
+// outbox's ACK not seen (pages of 0x0F never fresh again).
+void BoardsOwnWriteOrder(const fs::path& root) {
+  const fs::path ud = root / "boards_order";
+  FakeServer fake(Opts());
+  GoLikeBoards go;
+  const FakeServer::Handler boards = go.Handler();
+  fake.set_handler([&boards](const Received& r) -> std::vector<Reply> {
+    if (r.type == wire::kTypeStatsWrite) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0}), 700}};
+    return boards(r);
+  });
+  CHECK(fake.Start());
+  Lines log;
+  g_now = 5000;
+  live::SetClockForTest([] { return g_now; });
+  CHECK(live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink()).start ==
+        live::Start::kOnline);
+  CHECK(Frames([&] { return live::BoardCount().pages == 2; }, 3000));  // the prefetch
+  CHECK(live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
+  // the write, then the create at once: the own row (stale), one pending write
+  CHECK(live::StatsWrite(kOwn, {{0x0F, {{"p20000018", "00000000000026ac"}}}}).fate == live::WriteFate::kQueued);
+  CHECK(live::BoardsPendingWrites(0x0F) == 1);
+  CHECK(!live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
+  // the read is answered before the ACK (700 ms): Put, but stored stale
+  CHECK(Frames([&] { return live::BoardCount().pages == 3; }, 3000));
+  CHECK(live::BoardsPendingWrites(0x0F) == 1);  // the precondition: the page arrived before the ACK
+  CHECK(live::BoardsCacheCount().stale_puts >= 1);
+  CHECK(!live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
+  CHECK(log.Count("boards: create view 0x0000000F type 0 rows 10 -> own row (stale)") == 2);
+  // the ACK reaches the outbox: nothing pending; a create then wants it again, and the fetch sent now is fresh
+  CHECK(WaitUntil([] { return live::BoardsPendingWrites(0x0F) == 0; }, 3000));
+  CHECK(live::BoardsCacheCount().writes_acked == 1);
+  // each frame a create (the game asking again): it wants the page while stale; a fetch sent after the ACK is fresh
+  CHECK(Frames([&] { return live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value(); }, 3000));
+  live::ResetForTest();
+  live::SetClockForTest({});
+}
+
 // Task 16b: an offline start: the own row (offline), nothing wanted.
 void BoardsOffline(const fs::path& root) {
   Lines log;
@@ -716,6 +766,7 @@ int main() {
   OfflineStart(root);
   ClientEnded(root);
   BoardsOnline(root);
+  BoardsOwnWriteOrder(root);
   BoardsOffline(root);
   live::ResetForTest();
   CHECK(g_unexpected_stops == 0);

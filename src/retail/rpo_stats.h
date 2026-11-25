@@ -102,12 +102,28 @@ class Views {
 // kMaxBoardWants keys wait to be sent (keys in flight are not counted there: OnFrame keeps at most two). NextWant() moves
 // the oldest wanted key to in flight; Done(key) ends its flight (after its Put or its drop). One leaf mutex, held for each
 // whole call, never across a call out.
+// Fix round 1 (R158, F1): OWN WRITES AND THE SERVER'S ORDER. A board read leaves on a ticket from OnFrame, an own stats
+// write from the client thread's one-at-a-time outbox: nothing orders them on the wire, so a page may be answered
+// before the server applied a write the player already made. Each view has a generation and a count of own writes
+// pending. MarkStale(view) marks the view's pages stale and bumps its generation (a write that was never sent: the
+// pages refetched after it are fresh, as before). WriteQueued(view) is MarkStale plus one pending write, called BEFORE
+// the write is handed to the client; WriteAcked(view) ends one pending write (never below 0) and bumps the generation
+// again, called when that write's ACK (0, 1 or 2) reaches the outbox (rpo_live's watched outbox), or when the hand-over
+// was refused. NextWant records the view's generation at send. A Put while any write of the view is pending, or of a
+// fetch sent at an older generation than the view's now, stores the page STALE (counted stale_puts): it is held (Held)
+// but never served (Get none, Stale true), so the game's next create answers the own row and wants it again; a fetch
+// sent after the last pending write's ACK is answered after the server applied it, and is stored fresh. A Put of a key
+// not in flight (a direct call) counts as sent at the current generation.
+// Fix round 1 (R159, R2): a page holding a row of rank 0 is dropped, counted (the server ranks from 1: stats.go
+// PageStart; R168's rank rule covers by-rank creates only). Put's `why` (when given) names a drop: "mismatch" or
+// "rank 0".
 //
 // THE GUEST ROWS (R150). GuestRows(page) gives the ids (the page's xuids in page order) and a rows source for rp_enum.h
 // BuildPageResults: for each id, the next unused page row of that xuid (so a page naming one xuid twice gives each row
 // once): its props mapped back by FromWireProp (a prop it refuses is skipped and counted in *skipped) into a record, the
-// row from rp_stats.h RowFromRecord(view, record, asked columns) (rank 1, rating 0, no column when the record gives no
-// row), then rank = the page row's rank and name = its name.
+// row from rp_stats.h RowFromRecord(view, record, asked columns, answered = false: fix round 1, R159 R1, a page row is
+// another player's server data, so the stand-in's answered column, kAnsweredColumns, never replaces it) (rank 1, rating
+// 0, no column when the record gives no row), then rank = the page row's rank and name = its name.
 //
 // What one hostile BOARD can make the game keep (R153, #0884): a page is at most 10 rows (the codec) of a 15-byte name
 // and 64 props of 12 bytes each, so about 8 KB; the cache keeps at most 32 pages (about 250 KB) until they are evicted or
@@ -142,6 +158,8 @@ BoardAsk AskFor(uint32_t type, uint64_t pivot, uint32_t rows, const std::vector<
 
 struct BoardsCounters {
   uint32_t puts = 0, dropped = 0, evicted = 0, wants_refused = 0;
+  uint32_t stale_puts = 0;  // fix round 1 (F1): pages stored stale (a write of the view pending, or an older generation)
+  uint32_t writes_queued = 0, writes_acked = 0;  // fix round 1 (F1): WriteQueued and WriteAcked calls
 };
 
 class Boards {
@@ -149,11 +167,15 @@ class Boards {
   std::optional<wire::BoardPage> Get(const BoardKey& key, uint32_t now_ms) const;
   bool Stale(const BoardKey& key, uint32_t now_ms) const;
   bool Held(const BoardKey& key) const;  // a page is held for the key, fresh or stale
-  bool Put(const BoardKey& key, wire::BoardPage page, uint32_t now_ms);  // false: dropped
+  // false: dropped ("mismatch" or "rank 0" in *why when given)
+  bool Put(const BoardKey& key, wire::BoardPage page, uint32_t now_ms, std::string* why = nullptr);
   bool Want(const BoardKey& key);
   std::optional<BoardKey> NextWant();
   void Done(const BoardKey& key);
   void MarkStale(uint32_t view);
+  void WriteQueued(uint32_t view);   // fix round 1 (F1): MarkStale + one pending own write
+  void WriteAcked(uint32_t view);    // fix round 1 (F1): one pending write ends; the generation bumps
+  uint32_t PendingWrites(uint32_t view) const;
   size_t InFlight() const;
   size_t Pages() const;
   BoardsCounters counters() const;
@@ -168,7 +190,13 @@ class Boards {
   };
   mutable std::mutex mu_;  // a leaf: held for each whole call, never across a call out
   std::vector<Page> pages_;
-  std::vector<BoardKey> wants_, flying_;
+  struct Flight {
+    BoardKey key;
+    uint32_t gen = 0;  // the view's generation when the fetch was sent (F1)
+  };
+  std::vector<BoardKey> wants_;
+  std::vector<Flight> flying_;
+  std::map<uint32_t, uint32_t> gen_, pending_;  // per view (F1)
   BoardsCounters counters_;
 };
 
