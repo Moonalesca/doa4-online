@@ -56,6 +56,7 @@ np_rules | tests/host/np_rules_host_test.cpp src/net/np_rules.cpp src/net/np_wir
 np_stage_wait | tests/host/np_stage_wait_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 np_start_rules | tests/host/np_start_rules_host_test.cpp src/net/np_start_rules.cpp | -D_GLIBCXX_ASSERTIONS
 np_title_mask | tests/host/np_title_mask_host_test.cpp | -D_GLIBCXX_ASSERTIONS
+np_trace | tests/host/np_trace_host_test.cpp src/net/np_trace.cpp | -D_GLIBCXX_ASSERTIONS
 np_transport | tests/host/np_transport_host_test.cpp src/net/np_transport.cpp src/net/np_wire.cpp src/net/np_rules.cpp | -D_GLIBCXX_ASSERTIONS
 np_vsm | tests/host/np_vsm_host_test.cpp src/net/np_vsm_pure.cpp | -D_GLIBCXX_ASSERTIONS
 np_wire | tests/host/np_wire_host_test.cpp src/net/np_wire.cpp | -D_GLIBCXX_ASSERTIONS
