@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.9 (not released yet)
+
+### Fixed
+- **Crash message when you close the game window (issue #22).** Since 0.3.4, closing the window often ended with
+  "closed with code -1073741819 (access violation)". The game shuts its threads down when you close it, and some of
+  them were napping while they waited for the graphics side; the next wake-up touched a thread that was already gone.
+  The game now stops those wake-ups before it shuts the threads down, also in online matches, recordings and replays.
+  Saves and settings were never affected. In tests, closes crashed 5 of 6 times before and 0 of 25 after (menus,
+  offline and recording).
+
 ## 0.3.8 (2026-11-24)
 
 ### New
