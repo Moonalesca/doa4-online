@@ -4460,7 +4460,8 @@ def rp_ns(root, **over):
               poke_copy=None, poke=None, stats_copy=None, userdata=os.path.join(root, "pristine"), userdata_1=None,
               userdata_2=None, mask_1=None, mask_2=None, index_1="1", index_2="2", name_1="PLAYER1", name_2="PLAYER2",
               cache=os.path.join(root, "cache"), timeout=30.0, take_timeout=5.0, quit_grace=10.0, stall_timeout=60.0,
-              diag=False, answers=None, quiet_pc=False, xma_trace=False)
+              diag=False, answers=None, quiet_pc=False, xma_trace=False, server_run_dir=None, server_delay_ms=None,
+              server_counts_wait=None)
     ns.update(over)
     return types.SimpleNamespace(**ns)
 
@@ -6946,6 +6947,338 @@ def test_rp_pair_online(root):
     code, out, made = rp_refused(root, "od", "both quit\n", "--solo", "--rp", "online", "--diag")
     check(code == 2 and "--diag works only with --rp log or --rp on" in out and rp_nothing_made(made, "od"),
           f"rp_pair online --diag: refused before anything: exit {code}\n{out}")
+
+
+# Real online Task 18 (R177-R192): the local server mode. The driver runs its SERVER_TOOL (tools/rpo_server.py) as
+# `<python> -I SERVER_TOOL start|stop --run-dir D ...`; these checks replace it with the stand-in fake_rpo_server.py
+# (which binds no port and starts no server) through RP_SERVER_SEAM, the way RP_SEAM replaces the driver's attributes.
+# D always lies under <test temp>/np_runs (the driver refuses a D without an np_runs path element).
+RP_SERVER_FAKE = os.path.join(HERE, "fake_rpo_server.py")
+RP_SERVER_SEAM = """import importlib.util, os, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("rp_pair", os.path.join(os.environ["RP_SEAM_TOOLS"], "rp_pair.py"))
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod.SERVER_TOOL = os.environ["RP_SEAM_SERVER_TOOL"]
+sys.exit(mod.main(sys.argv[1:]))
+"""
+RP_SERVER_PART = ", server DOA4_RPO_SERVER, key DOA4_RPO_KEY, "  # R190: what a copy that took both variables prints
+
+
+def rp_srv_run(root, name, scenario, *args, server_dir=None, **env):
+    """((exit, output, runs), D): rp_run through RP_SERVER_SEAM with --server-run-dir D (default <root>/np_runs/srv;
+    server_dir=False: no --server-run-dir). The fake server's bad days come in **env (FAKE_RPO_*)."""
+    wrapper = os.path.join(root, "rp_server_seam.py")
+    if not os.path.exists(wrapper):
+        with open(wrapper, "w", encoding="utf-8") as f:
+            f.write(RP_SERVER_SEAM)
+    d = os.path.join(root, "np_runs", "srv") if server_dir is None else server_dir
+    extra = ("--server-run-dir", d) if d else ()
+    return rp_run(root, name, scenario, *extra, *args, driver=wrapper, RP_SEAM_SERVER_TOOL=RP_SERVER_FAKE, **env), d
+
+
+def rp_srv_calls(d):
+    """The fake server's calls in D/fake_calls.txt: [(verb, [args])], 'child' lines left out; and the child pids."""
+    calls, children = [], []
+    for line in rp_text(os.path.join(d, "fake_calls.txt")).splitlines():
+        verb, _, rest = line.partition(" ")
+        if verb == "child":
+            children.append(int(rest))
+        else:
+            calls.append((verb, rest.split("|") if rest else []))
+    return calls, children
+
+
+def rp_srv_line(text, key):
+    """The value of the verdict file's line '<key>: <value>' (server, server counts, server log), or None."""
+    prefix = key + ": "
+    return next((l[len(prefix):] for l in text.splitlines() if l.startswith(prefix)), None)
+
+
+def rp_srv_gone(pids, wait=5.0):
+    """The pids of `pids` still alive after up to `wait` seconds (a job closing ends its members a moment later)."""
+    end = time.monotonic() + wait
+    while rp_alive(pids) and time.monotonic() < end:
+        time.sleep(0.1)
+    return rp_alive(pids)
+
+
+def test_rp_pair_server_env(root):
+    # R177, R185 (item 2): --rp online with D: each copy gets DOA4_RP=online, DOA4_RPO_SERVER=127.0.0.1:7400, DOA4_RPO_KEY =
+    # D/server.pub's text after the start, DOA4_RPO_ALLOW_PRIVATE=1, and none of the caller's five DOA4_RPO_* values; the
+    # server is started once (--build m1-dev, no delay) and stopped once, its output in NAME_server.txt, its log copied
+    caller_key = "ab" * 32
+    (code, out, runs), d = rp_srv_run(root, "se", "both quit\n", "--rp", "online", "--server-counts-wait", "10",
+                                      DOA4_RPO_SERVER="10.1.2.3:9", DOA4_RPO_KEY=caller_key, DOA4_RPO_UDP_PORT="7241",
+                                      DOA4_RPO_ALLOW_PRIVATE="0", DOA4_RPO_BLOCK_DIRECT="1")
+    v = rp_verdict(runs, "se")
+    pub = rp_text(os.path.join(d, "server.pub")).strip()
+    check(re.fullmatch(r"[0-9a-f]{64}", pub) is not None and pub != caller_key,
+          f"rp_pair server env: precondition: the fake wrote a 64-hex key unlike the caller's: {pub!r}")
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair server env: the run is ok: exit {code}\n{v}\n{out}")
+    for n in (1, 2):
+        rep = rp_report(runs, "se", n)
+        got = {k[4:]: val for k, val in rep.items() if k.startswith("env DOA4_RP")}
+        check(got == {"DOA4_RP": "online", "DOA4_RPO_SERVER": "127.0.0.1:7400", "DOA4_RPO_KEY": pub, "DOA4_RPO_ALLOW_PRIVATE": "1"},
+              f"rp_pair server env: copy {n}'s DOA4_RP* values are the driver's four, none of the caller's: {got}")
+        cmdtxt = rp_text(os.path.join(runs, f"se_{n}", "command.txt"))
+        check(f"DOA4_RPO_KEY={pub}\n" in cmdtxt and "DOA4_RPO_SERVER=127.0.0.1:7400\n" in cmdtxt
+              and "DOA4_RPO_ALLOW_PRIVATE=1\n" in cmdtxt and "DOA4_RPO_UDP_PORT" not in cmdtxt,
+              f"rp_pair server env: copy {n}'s command.txt records the values: {cmdtxt!r}")
+        check(RP_SERVER_PART in (rp_field(v, n, "mode") or ""), f"rp_pair server env: copy {n}'s mode line: {rp_field(v, n, 'mode')!r}")
+    calls, children = rp_srv_calls(d)
+    check([c[0] for c in calls] == ["start", "stop"] and len(children) == 1,
+          f"rp_pair server env: one start, then one stop, one server child: {calls} {children}")
+    if calls:
+        a = calls[0][1]
+        check(len(a) == 4 and a[0] == "--run-dir" and rp_same(a[1], d) and a[2:] == ["--build", "m1-dev"],
+              f"rp_pair server env: start --run-dir D --build m1-dev, no delay: {a}")
+    if len(calls) == 2:
+        check(calls[1][1][:1] == ["--run-dir"] and rp_same(calls[1][1][1], d) and len(calls[1][1]) == 2,
+              f"rp_pair server env: stop --run-dir D: {calls[1][1]}")
+    srv = rp_srv_line(v, "server") or ""
+    check(srv.startswith("rpo_server: pid ") and srv.endswith(f"server public key {pub}"),
+          f"rp_pair server env: the verdict's server line is the start's rpo_server line: {srv!r}")
+    counts = rp_srv_line(v, "server counts") or ""
+    log = rp_text(os.path.join(d, "server.log"))
+    check(counts.startswith("counts fake_t=") and any(l.endswith(counts) for l in log.splitlines()),
+          f"rp_pair server env: the counts line is one of the server log's counts lines, from 'counts' on: {counts!r}")
+    txt = rp_text(os.path.join(runs, "se_server.txt"))
+    check(srv in txt and "rpo_server: pid " in txt and " ended" in txt,
+          f"rp_pair server env: NAME_server.txt holds the start's and the stop's output: {txt!r}")
+    copied = rp_text(os.path.join(runs, "se_server.log"))
+    check(copied != "" and copied == log and "listening tcp 127.0.0.1:7400" in copied,
+          f"rp_pair server env: D/server.log is copied to NAME_server.log after the stop: {len(copied)} vs {len(log)} chars")
+    pids = rp_pids(runs, "se") + children
+    check(len(pids) == 5 and rp_srv_gone(pids) == [] and "processes at the end: none" in v,
+          f"rp_pair server env: the copies and the server child are gone: {pids} alive {rp_alive(pids)}\n{v}")
+
+
+def test_rp_pair_server_norp(root):
+    # R185 (item 2): D without --rp: the copies get no DOA4_RP* at all (as a plain run), the server is still started (with
+    # --server-delay-ms passed on as --debug-delay-ms) and stopped
+    (code, out, runs), d = rp_srv_run(root, "sn", "both quit\n", "--server-delay-ms", "3000", "--server-counts-wait", "10",
+                                      DOA4_RPO_SERVER="127.0.0.1:7400", DOA4_RP="online")
+    v = rp_verdict(runs, "sn")
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair server, no --rp: the run is ok: exit {code}\n{v}\n{out}")
+    for n in (1, 2):
+        rep = rp_report(runs, "sn", n)
+        got = sorted(k for k in rep if k.startswith("env DOA4_RP"))
+        check(rep != {} and got == [], f"rp_pair server, no --rp: copy {n} gets no DOA4_RP* value: {got}")
+    calls, children = rp_srv_calls(d)
+    check([c[0] for c in calls] == ["start", "stop"] and calls[0][1][2:] == ["--build", "m1-dev", "--debug-delay-ms", "3000"],
+          f"rp_pair server, no --rp: start with --debug-delay-ms 3000, then stop: {calls}")
+    check(rp_srv_gone(rp_pids(runs, "sn") + children) == [], "rp_pair server, no --rp: every process is gone")
+
+
+def test_rp_pair_server_refusals(root):
+    # R177, R180 (items 1 and 6): refused before anything is made or started, the server tool never called
+    d = os.path.join(root, "np_runs", "srv")
+    cases = [
+        ("son", "both quit\n", ("--server-run-dir", d, "--rp", "on"), "--server-run-dir works only with --rp online or without --rp (not --rp on)"),
+        ("slog", "both quit\n", ("--server-run-dir", d, "--rp", "log"), "--server-run-dir works only with --rp online or without --rp (not --rp log)"),
+        ("sdl", "both quit\n", ("--server-delay-ms", "100"), "--server-delay-ms works only with --server-run-dir"),
+        ("scw", "both quit\n", ("--server-counts-wait", "5"), "--server-counts-wait works only with --server-run-dir"),
+        ("sdn", "both quit\n", ("--server-run-dir", d, "--server-delay-ms", "-1"), "--server-delay-ms '-1' is not a whole number of 0 or more"),
+        ("sdx", "both quit\n", ("--server-run-dir", d, "--server-delay-ms", "1.5"), "--server-delay-ms '1.5' is not a whole number of 0 or more"),
+        ("scz", "both quit\n", ("--server-run-dir", d, "--server-counts-wait", "0"), "--server-counts-wait 0 is not a finite number of seconds above 0"),
+        ("sstep", "1 quit\nserver stop\n", ("--solo",), "line 2: a server stop step needs --server-run-dir"),
+        ("spar", "server start\n1 quit\n", ("--solo", "--server-run-dir", d), "line 1: a server step is 'server stop' and nothing else"),
+    ]
+    for name, scen, args, needle in cases:
+        (code, out, runs), _ = rp_srv_run(root, name, scen, *args, server_dir=False)
+        made = sorted(os.listdir(runs)) if os.path.isdir(runs) else []
+        check(code == 2 and "verdict refused: " in out and needle in out and "nothing was created or started" in out
+              and rp_nothing_made(made, name) and not os.path.exists(d),
+              f"rp_pair server refusal {name}: refused naming {needle!r}, nothing made, the server tool not called: exit {code} "
+              f"{made}\n{out}")
+    # R192: a NAME_server.txt or NAME_server.log already under --runs refuses the run (like NAME_pair.txt)
+    for suffix in ("_server.txt", "_server.log"):
+        runs = os.path.join(root, "rruns")
+        os.makedirs(runs, exist_ok=True)
+        left = os.path.join(runs, "sx" + suffix)
+        with open(left, "w") as f:
+            f.write("an earlier run's\n")
+        (code, out, runs), _ = rp_srv_run(root, "sx", "1 quit\n", "--solo", "--rp", "online")
+        check(code == 2 and f"the server file {left} exists" in out and not os.path.exists(d)
+              and not os.path.exists(os.path.join(runs, "sx_1")),
+              f"rp_pair server refusal: an existing NAME{suffix} refuses the run before anything: exit {code}\n{out}")
+        os.remove(left)
+
+
+def test_rp_pair_server_parse(root):
+    # R180, R177 (in process, no disk): the `server stop` step and the np_runs rule of --server-run-dir
+    mod = rp_mod()
+    parse = getattr(mod, "parse_scenario", None)
+    if parse is None:
+        check(False, "rp_pair server parse: parse_scenario exists")
+        return
+    steps, errors = parse("1 frames 30\nserver stop\n1 quit\n", True)
+    check(errors == [] and len(steps) == 3 and steps[1].verb == "server_stop" and steps[1].copies == () and steps[1].line == 2,
+          f"rp_pair server parse: 'server stop' is a step of its own: {errors} {[(s.verb, s.copies) for s in steps]}")
+    for text in ("server start\n", "server stop now\n", "server\n", "server STOP\n", "server wait game.log:x 5\n"):
+        steps, errors = parse(text, False)
+        check(any(e.startswith("line 1: a server step is 'server stop' and nothing else") for e in errors),
+              f"rp_pair server parse: {text.strip()!r} is refused at line 1: {errors}")
+    tp = getattr(mod, "text_problems", None)
+    rows = [("C:/x/np_runs/srv", "online", 0), ("C:\\x\\np_runs", "online", 0), ("C:/x/np_runs/srv", None, 0),
+            ("C:/x/np_runs_old/srv", "online", 1), ("C:/x/NP_RUNS/srv", "online", 1), ("C:/x/my_np_runs/srv", "online", 1),
+            ("C:/x/srv", "online", 1)]
+    for value, rp, want in rows:
+        got = tp(rp_ns(root, rp=rp, server_run_dir=value)) if tp else ["missing"]
+        hits = [p for p in got if "has no path element named np_runs" in p]
+        check(len(hits) == want and len(got) == want, f"rp_pair server parse: --server-run-dir {value} gives {want} np_runs refusal: {got}")
+
+
+def test_rp_pair_server_start_fail(root):
+    # R178 (item 3): a failed start is a refusal naming the cause and the tool's last line; no copy starts; the stop runs
+    # when D/server.pid exists (the real tool leaves a server running when its ready line is late), and only then
+    (code, out, runs), d = rp_srv_run(root, "sfl", "1 quit\n", "--solo", "--rp", "online", FAKE_RPO_START_FAIL="late")
+    v = rp_verdict(runs, "sfl")
+    calls, children = rp_srv_calls(d)
+    check(code == 2 and rp_first(v).startswith("verdict refused: the local server did not start (rpo_server.py start exit 1): "
+                                               "rpo_server: no 'listening' line from pid "),
+          f"rp_pair server start late: refused naming the cause and the last line: exit {code}\n{v}\n{out}")
+    check(not os.path.exists(os.path.join(runs, "sfl_1", "pid.txt")) and rp_report(runs, "sfl", 1) == {},
+          "rp_pair server start late: no copy was launched")
+    check([c[0] for c in calls] == ["start", "stop"] and len(children) == 1 and rp_srv_gone(children) == [],
+          f"rp_pair server start late: the stop ran (server.pid existed) and the child is gone: {calls} {children}")
+    check(" ended" in rp_text(os.path.join(runs, "sfl_server.txt")), "rp_pair server start late: the stop's output is recorded")
+    (code, out, runs), d = rp_srv_run(root, "sfb", "1 quit\n", "--solo", "--rp", "online", server_dir=os.path.join(root, "np_runs", "srvb"),
+                                      FAKE_RPO_START_FAIL="bound")
+    v = rp_verdict(runs, "sfb")
+    calls, children = rp_srv_calls(d)
+    check(code == 2 and rp_first(v) == "verdict refused: the local server did not start (rpo_server.py start exit 1): "
+          "rpo_server: refused: TCP and UDP 7400 is bound on this PC (another server or game run?)",
+          f"rp_pair server start bound: refused: exit {code}\n{v}\n{out}")
+    check([c[0] for c in calls] == ["start"] and children == [], f"rp_pair server start bound: no server.pid, so no stop: {calls}")
+    (code, out, runs), d = rp_srv_run(root, "sfp", "1 quit\n", "--solo", "--rp", "online", server_dir=os.path.join(root, "np_runs", "srvp"),
+                                      FAKE_RPO_BAD_PUB="1")
+    v = rp_verdict(runs, "sfp")
+    calls, children = rp_srv_calls(d)
+    check(code == 2 and rp_first(v).startswith("verdict refused: the local server's key ") and "is not 64 hex digits" in rp_first(v)
+          and "rpo_server: pid " in rp_first(v),
+          f"rp_pair server bad key: refused naming the key and the start's last line: exit {code}\n{v}\n{out}")
+    check([c[0] for c in calls] == ["start", "stop"] and rp_srv_gone(children) == [] and rp_report(runs, "sfp", 1) == {},
+          f"rp_pair server bad key: stopped, no copy launched: {calls} {children}")
+
+
+def test_rp_pair_server_counts(root):
+    # R179 (item 5) and A1 (R191): the counts line written after the copies ended is read (end_all leaves the server
+    # alone); none within the wait is not judged; an old counts line that does not grow is not taken
+    (code, out, runs), d = rp_srv_run(root, "ca", "1 quit\n", "--solo", "--rp", "online", "--server-counts-wait", "15",
+                                      server_dir=os.path.join(root, "np_runs", "srva"), FAKE_RPO_COUNTS_EVERY="6")
+    v = rp_verdict(runs, "ca")
+    counts = rp_srv_line(v, "server counts") or ""
+    m = re.match(r"counts fake_t=([0-9.]+) ", counts)
+    ended = os.path.getmtime(os.path.join(runs, "ca_1", "game.log")) if os.path.exists(os.path.join(runs, "ca_1", "game.log")) else None
+    check(code == 0 and rp_first(v) == "verdict ok" and m is not None and ended is not None and float(m.group(1)) > ended,
+          f"rp_pair server counts after the copies: a counts line written after the copy's last log line is read: {counts!r} "
+          f"copy ended {ended}\n{v}\n{out}")
+    (code, out, runs), d = rp_srv_run(root, "cn", "1 quit\n", "--solo", "--rp", "online", "--server-counts-wait", "2",
+                                      server_dir=os.path.join(root, "np_runs", "srvn"), FAKE_RPO_NO_COUNTS="1")
+    v = rp_verdict(runs, "cn")
+    check(code == 1 and rp_first(v) == "verdict not judged: no server counts line within 2 s"
+          and rp_srv_line(v, "server counts") == "none within 2 s",
+          f"rp_pair server no counts: not judged: exit {code}\n{v}\n{out}")
+    (code, out, runs), d = rp_srv_run(root, "cg", "1 frames 360\n1 quit\n", "--solo", "--rp", "online", "--server-counts-wait", "2",
+                                      server_dir=os.path.join(root, "np_runs", "srvg"), FAKE_RPO_COUNTS_MAX="1")
+    v = rp_verdict(runs, "cg")
+    old = [l for l in rp_text(os.path.join(d, "server.log")).splitlines() if "counts " in l]
+    check(len(old) == 1, f"rp_pair server counts growth: precondition: the log holds exactly one old counts line: {old}")
+    check(code == 1 and rp_first(v) == "verdict not judged: no server counts line within 2 s",
+          f"rp_pair server counts growth: a counts line from before the copies ended is not taken: exit {code}\n{v}\n{out}")
+
+
+def test_rp_pair_server_step(root):
+    # R180 (item 6): a `server stop` step stops the server at that point, once (no stop at the end), and the counts are
+    # not read; the step line is in the step-line form
+    (code, out, runs), d = rp_srv_run(root, "ss", "1 frames 30\nserver stop\n1 frames 30\n1 quit\n", "--solo", "--rp", "online",
+                                      "--server-counts-wait", "5")
+    v = rp_verdict(runs, "ss")
+    calls, children = rp_srv_calls(d)
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair server step: the run is ok: exit {code}\n{v}\n{out}")
+    check([c[0] for c in calls] == ["start", "stop"], f"rp_pair server step: stopped exactly once: {calls}")
+    check(rp_srv_line(v, "server counts") == "not read (stopped by step 2)", f"rp_pair server step: counts not read: {rp_srv_line(v, 'server counts')!r}")
+    steps = rp_steps(v)
+    check(any(re.fullmatch(r"step 2 line 2 server: stop: rpo_server: pid \d+ ended", s) for s in steps),
+          f"rp_pair server step: the step line: {steps}")
+    check(rp_text(os.path.join(runs, "ss_server.log")) == rp_text(os.path.join(d, "server.log")) != "",
+          "rp_pair server step: the server log is copied")
+    check(rp_srv_gone(rp_pids(runs, "ss", (1,)) + children) == [], "rp_pair server step: every process is gone")
+
+
+def test_rp_pair_server_ends(root):
+    # R178 (item 4): a copy crash still stops the server exactly once; a stop that fails is a failure and its server
+    # child shows in the listing of what was left running (and ends with the driver's job)
+    (code, out, runs), d = rp_srv_run(root, "sc", "1 frames 600\n1 quit\n", "--solo", "--rp", "online", "--server-counts-wait", "5",
+                                      FAKE_RP_CRASH="_1")
+    v = rp_verdict(runs, "sc")
+    calls, children = rp_srv_calls(d)
+    check(code == 1 and rp_first(v).startswith("verdict failed: ") and "copy 1 ended (exit 3)" in rp_first(v),
+          f"rp_pair server crash: the run failed on the crash: exit {code}\n{v}\n{out}")
+    check([c[0] for c in calls] == ["start", "stop"] and rp_srv_gone(children) == [] and "processes at the end: none" in v,
+          f"rp_pair server crash: stopped exactly once, nothing left: {calls}\n{v}")
+    (code, out, runs), d = rp_srv_run(root, "sf", "1 quit\n", "--solo", "--rp", "online", "--server-counts-wait", "5",
+                                      server_dir=os.path.join(root, "np_runs", "srvf"), FAKE_RPO_STOP_FAIL="1")
+    v = rp_verdict(runs, "sf")
+    calls, children = rp_srv_calls(d)
+    listing = next((l for l in v.splitlines() if l.startswith("processes at the end: ")), "")
+    check(code == 1 and re.fullmatch(r"verdict failed: server stop failed: rpo_server: pid \d+ still runs 10 s after taskkill", rp_first(v)) is not None,
+          f"rp_pair server stop fails: failed naming the stop's last line: exit {code}\n{v}\n{out}")
+    check(len(children) == 1 and f"pid {children[0]} " in listing, f"rp_pair server stop fails: the child is named as left running: {listing!r}")
+    check(rp_srv_gone(children) == [], f"rp_pair server stop fails: the child ended with the driver's job: {children}")
+
+
+def test_rp_pair_server_mode(root):
+    # R190 (item 8): with D the online mode line must show that the copy took both variables; without D the prefix rule
+    # is unchanged (the same built-in line passes)
+    (code, out, runs), d = rp_srv_run(root, "sm", "1 quit\n", "--solo", "--rp", "online", "--server-counts-wait", "5",
+                                      FAKE_RP_RPO_BUILTIN="_1")
+    v = rp_verdict(runs, "sm")
+    check(code == 1 and rp_first(v) == "verdict not judged: mode line shows a built-in server or key for copy 1"
+          and "server built-in, key built-in" in (rp_field(v, 1, "mode") or ""),
+          f"rp_pair server mode line: a built-in server or key is not judged: exit {code}\n{v}\n{out}")
+    code, out, runs = rp_run(root, "smc", "1 quit\n", "--solo", "--rp", "online", DOA4_RPO_SERVER="127.0.0.1:7400",
+                             FAKE_RP_RPO_BUILTIN="_1")
+    v = rp_verdict(runs, "smc")
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair server mode line: control without D: ok: exit {code}\n{v}\n{out}")
+
+
+def test_rp_pair_rpo_log_wait(root):
+    # R181 (item 7): ud/online/rpo.log is a wait file (the copy's user-data root), read with the per-copy positions
+    code, out, runs = rp_run(root, "rw", "1 wait ud/online/rpo.log:rpo\\.log: start at 10\n"
+                             "1 wait ud/online/rpo.log:^2 f=0 rpo start: offline: 10\n1 quit\n", "--solo", "--rp", "online")
+    v = rp_verdict(runs, "rw")
+    steps = rp_steps(v)
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair rpo.log wait: ok: exit {code}\n{v}\n{out}")
+    check(any(s.startswith("step 1 line 1 copy 1: matched ud/online/rpo.log line 1 after ") for s in steps)
+          and any(s.startswith("step 2 line 2 copy 1: matched ud/online/rpo.log line 2 after ") for s in steps),
+          f"rp_pair rpo.log wait: lines 1 and 2 matched in order: {steps}")
+    code, out, runs = rp_run(root, "rt", "1 wait ud/online/rpo.log:rpo start: online as 2\n1 quit\n", "--solo", "--rp", "online")
+    v = rp_verdict(runs, "rt")
+    check(code == 1 and rp_first(v) == "verdict failed: step 1 (line 1: 1 wait ud/online/rpo.log:rpo start: online as 2): "
+          "copy 1 timed out after 2 s waiting for ud/online/rpo.log:rpo start: online as",
+          f"rp_pair rpo.log wait: a line that never comes times out: exit {code}\n{v}\n{out}")
+
+
+def test_rp_pair_online_two_leave(root):
+    # R183 (item 9): the new scenario parses: 13 steps in this order
+    mod = rp_mod()
+    path = os.path.join(TOOLS, "np_scripts", "rp", "online_two_leave.scn")
+    text = rp_text(path)
+    parse = getattr(mod, "parse_scenario", None)
+    steps, errors = parse(text, False) if parse and text else ([], ["missing"])
+    got = [(s.verb, s.copies) for s in steps]
+    want = [("pad", (1,)), ("pad", (2,)), ("wait", (2,)), ("pad", (2,)), ("pad", (1,)), ("wait", (1, 2)), ("shot", (1, 2)),
+            ("pad", (1, 2)), ("pad", (2,)), ("frames", (2,)), ("pad", (1,)), ("frames", (1,)), ("quit", (1, 2))]
+    check(errors == [] and got == want, f"rp_pair online_two_leave.scn: 13 steps in order: {errors} {got}")
+    check("UNRUN" in text and "run with: --rp online --server-run-dir <D> --mask-1 0x0005 --mask-2 0xffff" in text,
+          "rp_pair online_two_leave.scn: the header says UNRUN and how to run it")
+    if len(steps) == 13:
+        check(steps[5].file == "out/rp_fight_hash.txt" and steps[5].regex.pattern == "^match-end 2 winner="
+              and steps[8].pad_text.count("DOWN") == 29 and steps[8].pad_text == steps[10].pad_text,
+              "rp_pair online_two_leave.scn: both wait for match-end 2; both leave with the 29-DOWN Quit Session lines")
 
 
 # An answers file with every line class of the README's grammar (fix round 2, F): 3 skip lines, 4 result lines, derived by

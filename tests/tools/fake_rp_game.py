@@ -41,6 +41,10 @@ Bad days (comma-separated suffixes of the run folder's name, e.g. FAKE_RP_NO_MUT
   FAKE_RP_NO_MODE       no "[doa4][RP] DOA4_RP=<mode>: ..." line although the log is open
   FAKE_RP_MODE_OTHER    the mode line of the other mode (the `log` line under on, the `on` line under log)
   FAKE_RP_STATS_KEEP    the `on` mode line says "stats keep" although DOA4_RP_STATS=empty (a build that misread it)
+  FAKE_RP_RPO_BUILTIN   the `online` mode line says "server built-in, key built-in" although DOA4_RPO_SERVER and
+                        DOA4_RPO_KEY are set (Task 18)
+Under DOA4_RP=online (Task 18, R181) it also writes <--user_data_root>/online/rpo.log (appended): this start's line
+"1 f=0 rpo.log: start at <iso>, pid <pid>, appended" and "2 f=0 rpo start: offline: <the offline text>" (online_lines).
 Task 5's lines (the build that reads these variables is Task 5's; the grammar is the driver's README): with the switch applied,
 DOA4_RP_DIAG=1 prints "[doa4][RP] diagnostics on", and DOA4_RP_ANSWERS=<file> prints "[doa4][RP] answers: <s> skip, <r>
 result" (a line is read without its outer spaces; blank lines and lines starting with # are nothing, a line whose first
@@ -199,25 +203,37 @@ def switch_lines():
 def online_lines(lines):
     """Real online Task 12: the lines of DOA4_RP=online with no server answering (src/retail/rp_log.cpp AtStart and
     OnlineStart, src/retail/rpo_live.cpp AtPostSetup): the mode line once rpo.log (<user data>/online/rpo.log, the
-    --user_data_root argument) is open, the offline start's line, then the lifted line. rpo.log itself is not written
-    (the driver never reads it). Bad days: FAKE_RP_NOT_OPENED (rpo.log not opened: the base build), FAKE_RP_NO_MODE,
-    FAKE_RP_MODE_OTHER (the `log` mode line instead)."""
+    --user_data_root argument) is open, the offline start's line, then the lifted line. The mode line names the variables,
+    never their values (rp_log.cpp:265-267: "server DOA4_RPO_SERVER" when it was given, "key DOA4_RPO_KEY" likewise).
+    Task 18 (R181): rpo.log itself is written too, opened for append as rpo_live.cpp:159 / rp_log.cpp do, with this
+    start's two first lines ("<seq> f=<frame> <text>", rp_log.cpp:85): "1 f=0 rpo.log: start at <ISO local>, pid <pid>,
+    appended" (OnlineStartLine) and "2 f=0 rpo start: offline: <the offline text>" (the start's own line), so a wait on
+    ud/online/rpo.log can be tested; nothing else is written into it. Bad days: FAKE_RP_NOT_OPENED (rpo.log not opened:
+    the base build, no rpo.log), FAKE_RP_NO_MODE, FAKE_RP_MODE_OTHER (the `log` mode line instead), FAKE_RP_RPO_BUILTIN
+    (Task 18: the mode line says "server built-in, key built-in" although DOA4_RPO_SERVER and DOA4_RPO_KEY are set, as a
+    build that ignored them would)."""
     ud = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--user_data_root=")), "")
     path = os.path.join(ud, "online", "rpo.log")
     if listed("FAKE_RP_NOT_OPENED"):
         lines.append(f"[doa4][RP] rpo.log not opened: {printable(path)}; running as the base build")
         return lines
+    offline = "DOA ONLINE is offline: the server did not answer. Restart the game to try again."
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8", newline="\n") as f:
+        f.write(f"1 f=0 rpo.log: start at {datetime.datetime.now().isoformat(timespec='seconds')}, pid {os.getpid()}, "
+                "appended\n")
+        f.write(f"2 f=0 rpo start: offline: {offline}\n")
     server = os.environ.get("DOA4_RPO_SERVER")
     udp = os.environ.get("DOA4_RPO_UDP_PORT") or "7240"
+    builtin = listed("FAKE_RP_RPO_BUILTIN")
     mode_line = (f"[doa4][RP] DOA4_RP=online: rpo.log {printable(path)}, server "
-                 f"{'DOA4_RPO_SERVER' if server else 'none (built-in empty)'}, key "
-                 f"{'DOA4_RPO_KEY' if os.environ.get('DOA4_RPO_KEY') else 'built-in'}, udp port {udp}")
+                 f"{'built-in' if builtin else 'DOA4_RPO_SERVER' if server else 'none (built-in empty)'}, key "
+                 f"{'DOA4_RPO_KEY' if os.environ.get('DOA4_RPO_KEY') and not builtin else 'built-in'}, udp port {udp}")
     if listed("FAKE_RP_MODE_OTHER"):
         lines.append("[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered")
     elif not listed("FAKE_RP_NO_MODE"):
         lines.append(mode_line)
-    lines.append("[doa4][RPO] start: offline: DOA ONLINE is offline: the server did not answer. Restart the game to try "
-                 "again.")
+    lines.append(f"[doa4][RPO] start: offline: {offline}")
     lines.append("[doa4][RP] the DOA ONLINE block is lifted")
     return lines
 

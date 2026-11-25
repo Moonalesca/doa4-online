@@ -5,7 +5,7 @@ sessions, steps them through a scenario file by what each copy reports, ends eve
       [--poke-copy 1|2 --poke FRAME] [--stats-copy N=empty] [--userdata DIR] [--userdata-1 DIR] [--userdata-2 DIR]
       [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME] [--cache DIR]
       [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE] [--quiet-pc]
-      [--xma-trace]
+      [--xma-trace] [--server-run-dir D [--server-delay-ms N] [--server-counts-wait S]]
 
 Run folders <DIR>/NAME_1 and <DIR>/NAME_2 (only NAME_1 with --solo), each with ud (a copy of the save), out (the session's
 folder, DOA4_NP_DIR), game.log (and game.<N>.log if the game's log rolled over at its size limit; the verdict reads them all,
@@ -38,6 +38,17 @@ RocketLeague.exe, chrome.exe) do the same only to a run given --quiet-pc (one th
 beside them and is judged as if they were absent (the user's rule of 2026-11-16, Task 8). Every verdict file says which kind
 of run it was and which of them any listing of the run saw ("quiet pc: ...", "made beside: ..."). Copies start directly from
 the exe with an argument list, minimized without activation (np_run.hidden_startupinfo()).
+
+The local server (real online Task 18, rulings R177-R192): with --server-run-dir D (a folder with a path element named
+np_runs; with --rp online or without --rp) the driver runs `<python> -I SERVER_TOOL start --run-dir D --build m1-dev
+[--debug-delay-ms N]` (tools/rpo_server.py, hidden, waited for, its output in NAME_server.txt) after every refusal and
+before the first launch; a start that fails, or after which D/server.pub is not 64 hex digits, refuses the run (and runs
+`stop` when D/server.pid exists). Under --rp online each copy then gets DOA4_RPO_SERVER=127.0.0.1:7400, DOA4_RPO_KEY=<the
+key in D/server.pub> and DOA4_RPO_ALLOW_PRIVATE=1 instead of the caller's DOA4_RPO_* values. The server it starts is a
+member of the driver's job: the ending (end_all) leaves exactly the pid in D/server.pid alone, then the driver waits up to
+--server-counts-wait seconds for a new `counts` line in D/server.log, then runs `SERVER_TOOL stop --run-dir D` (the one
+helper process the driver starts to end a process: by the pid the tool recorded, never by image name; once, unless a
+`server stop` step ran it) and copies D/server.log to NAME_server.log, and only then lists what is left running.
 """
 import argparse
 import ctypes
@@ -75,7 +86,9 @@ GAME_NUMBER = r"0|[1-9][0-9]{0,8}"
 # The request files a record session reads from its out folder every 15 frames and deletes when it takes them
 # (src/net/np_session.cpp PollRequests, Take).
 REQUESTS = {"pad": "np_pad.on", "shot": "np_shot.on", "quit": "np_ctl.on"}
-WAIT_FILES = ("game.log", "out/live_calls.log", "out/rp_fight_hash.txt")
+# (Task 18, R181: ud/online/rpo.log is the copy's rpo.log under DOA4_RP=online, <user data root>/online/rpo.log,
+# src/retail/rpo_live.cpp:159; the copy's user data root is <run>/ud)
+WAIT_FILES = ("game.log", "out/live_calls.log", "out/rp_fight_hash.txt", "ud/online/rpo.log")
 # The game's log (--log_file) and its rolled files (game_log_files). A copy is started with the log's size limit raised
 # (sdk src/core/logging.cpp: the cvar log_max_file_size_mb, default 5, range 1 to 100, read once at start) so that a
 # two-match run under --diag does not roll; the verdict reads every file anyway, so a run that rolls is still judged.
@@ -129,6 +142,20 @@ REPO_PARENT = os.path.dirname(os.path.dirname(HERE))
 # Seams for the checks (tests/tools/test_np_tools.py, section rp_pair): how a copy is created and how the driver waits.
 LAUNCH = subprocess.Popen
 sleep = time.sleep
+# Real online Task 18 (R178): the tool that starts and stops the local server, run as `<python> -I SERVER_TOOL start|stop
+# --run-dir D ...`. A seam for the checks (they put tests/tools/fake_rpo_server.py here); no option or variable sets it.
+SERVER_TOOL = os.path.join(HERE, "rpo_server.py")
+# The build id the local server serves: the game's kBuildId (src/retail/rpo_config.h:19, ledger R60).
+SERVER_BUILD = "m1-dev"
+SERVER_ADDR = "127.0.0.1:7400"  # where rpo_server.py's server listens (rpo_server.py HOST, PORT)
+SERVER_COUNTS_WAIT = 75.0  # --server-counts-wait's default, seconds (the server writes a counts line once a minute)
+SERVER_STOP_TIMEOUT = 120.0  # seconds the stop tool may take (rpo_server.py stop waits up to 10 s for the pid to end)
+SERVER_KEY_RE = re.compile(r"[0-9A-Fa-f]{64}")  # D/server.pub's text after strip (rp_switch.cpp KeyText: 64 hex digits)
+SERVER_COUNTS = "counts "  # a server.log counts line holds this (server/internal/logx/logx.go Tick: "<date> <time> counts a=1 ...")
+# R190: what the online mode line holds when the copy took both variables (src/retail/rp_log.cpp:265-267 prints the
+# variables' names, never their values)
+SERVER_MODE_PART = ", server DOA4_RPO_SERVER, key DOA4_RPO_KEY, "
+CREATE_NO_WINDOW = 0x08000000
 
 
 class StepFailure(Exception):
@@ -163,7 +190,10 @@ class Step:
 
 def parse_scenario(text, solo):
     """(steps, errors): one step per line `1|2|both <verb> ...`; blank lines and lines starting with # are skipped. Every
-    error is 'line N: ...'. Under --solo `both` is copy 1 and a step for copy 2 is an error."""
+    error is 'line N: ...'. Under --solo `both` is copy 1 and a step for copy 2 is an error.
+    Task 18 (R180): the line `server stop` (the who-word server, the one verb stop, nothing after it) is a step of its own
+    (verb server_stop, no copy); any other line starting with the word server is an error. Whether the run has a server
+    (--server-run-dir) is read_inputs' rule."""
     steps, errors = [], []
     for no, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
@@ -174,6 +204,12 @@ def parse_scenario(text, solo):
             errors.append(f"line {no}: {why} ({line})")
         parts = line.split(None, 2)
         who = parts[0]
+        if who == "server":
+            if parts[1:] != ["stop"]:
+                bad("a server step is 'server stop' and nothing else")
+                continue
+            steps.append(Step(no, line, (), "server_stop"))
+            continue
         if who not in ("1", "2", "both"):
             bad(f"'{who}' is not a copy (1, 2 or both)")
             continue
@@ -282,7 +318,7 @@ TILDE = "has a path component with ~ (an 8.3 short name such as DOA4~1 can name 
 TRAILING = ("has a path component that ends in a dot or a space (Windows drops them: userdata. is userdata; refused before "
             "anything is touched)")
 # Every option that names a path (R12, rule E of fix round 2): each is checked before anything is read, created or started.
-PATH_OPTIONS = ("exe", "scenario", "answers", "userdata", "userdata_1", "userdata_2", "runs", "cache")
+PATH_OPTIONS = ("exe", "scenario", "answers", "userdata", "userdata_1", "userdata_2", "runs", "cache", "server_run_dir")
 
 
 def spelling_problem(value):
@@ -549,7 +585,8 @@ def resolution_steps(path):
 
 # The names this run makes (or refuses to find) under --runs: NAME + each suffix. The first three are folders (P).
 RUN_FOLDERS = ("_1", "_2", "_meet")
-RUN_FILES = ("_pair.txt", "_pair.txt.tmp")
+RUN_FILES = ("_pair.txt", "_pair.txt.tmp", "_server.txt", "_server.log")  # (the last two: Task 18, R192; with D only)
+SERVER_FILES = ("server.pub", "server.pid", "server.log")  # what the driver reads in D (Task 18, R192: derived paths)
 
 
 def run_name(name, suffix):
@@ -600,7 +637,9 @@ def derived_paths(a, refused=()):
     puts each through the options' check (user_save_problem follows its links one at a time) before anything is looked at:
       the game data folder <DOA4_ROOT>/xex/DOA4, which every copy gets as --game_data_root;
       snapshot.txt beside --exe, whose first line is the verdict's build line;
-      this run's NAME_1, NAME_2, NAME_meet, NAME_pair.txt and NAME_pair.txt.tmp under --runs.
+      this run's NAME_1, NAME_2, NAME_meet, NAME_pair.txt and NAME_pair.txt.tmp under --runs;
+      with --server-run-dir D (Task 18): NAME_server.txt and NAME_server.log under --runs, and server.pub, server.pid and
+      server.log in D.
     Everything else the driver touches lies inside a run folder it made itself in this run (os.makedirs fails on one that
     exists), or is a path option, the default save source or a root, which have their own checks.
     T (fix round 5): no path is built from a value that failed its own rule. `refused`: the options the guard has refused
@@ -612,9 +651,16 @@ def derived_paths(a, refused=()):
     if exe is not None and "exe" not in refused:
         out.append(("snapshot", "exe", "snapshot.txt beside --exe (the verdict's build line)", snapshot_path(exe)))
     runs, name = getattr(a, "runs", None), getattr(a, "name", None)
+    server = getattr(a, "server_run_dir", None)
     if runs is not None and "runs" not in refused:
         for suffix in RUN_FOLDERS + RUN_FILES:
+            if suffix.startswith("_server") and server is None:
+                continue  # (Task 18: NAME_server.txt and NAME_server.log exist only in a run with --server-run-dir)
             out.append((f"runs{suffix}", "runs", f"this run's {run_name(name, suffix)} under --runs", run_path(runs, name, suffix)))
+    # Task 18 (R192): the files the driver reads in --server-run-dir D (the server tool writes them)
+    if server is not None and "server_run_dir" not in refused:
+        for f in SERVER_FILES:
+            out.append((f"server_{f}", "server_run_dir", f"{f} in --server-run-dir", os.path.join(server, f)))
     return out
 
 
@@ -819,6 +865,30 @@ def text_problems(a):
         value = getattr(a, opt, None)
         if value is not None and not (math.isfinite(value) and value > 0):
             p.append(f"--{opt.replace('_', '-')} {value:g} is not a finite number of seconds above 0")
+    # Task 18 (R177): the local server's options
+    server = getattr(a, "server_run_dir", None)
+    delay, counts_wait = getattr(a, "server_delay_ms", None), getattr(a, "server_counts_wait", None)
+    if server is None:
+        if delay is not None:
+            p.append("--server-delay-ms works only with --server-run-dir")
+        if counts_wait is not None:
+            p.append("--server-counts-wait works only with --server-run-dir")
+    else:
+        if a.rp in ("log", "on"):
+            p.append(f"--server-run-dir works only with --rp online or without --rp (not --rp {a.rp})")
+        # the server's own test for a test run's folder (server/internal/reqside/serve.go:142 CheckDebugDelay: made
+        # absolute, split at / and \, an element named exactly np_runs); text only, no link followed (R192)
+        value = given.get("server_run_dir", server)
+        if isinstance(value, str) and not spelling_problem(value):
+            made = os.path.abspath(value)
+            if "np_runs" not in re.split(r"[\\/]+", made):
+                p.append(f"--server-run-dir {value}: made absolute it is {made}, which has no path element named np_runs (the "
+                         "local server is for test runs only; its debug delay needs one: server/internal/reqside/serve.go "
+                         "CheckDebugDelay)")
+        if delay is not None and not re.fullmatch(r"[0-9]+", delay):
+            p.append(f"--server-delay-ms {delay!r} is not a whole number of 0 or more (milliseconds)")
+        if counts_wait is not None and not (math.isfinite(counts_wait) and counts_wait > 0):
+            p.append(f"--server-counts-wait {counts_wait:g} is not a finite number of seconds above 0")
     if getattr(a, "diag", False) and a.rp not in ("log", "on"):  # (Task 12: online ignores DOA4_RP_DIAG)
         p.append("--diag works only with --rp log or --rp on")
     if a.rp != "on":
@@ -886,6 +956,8 @@ def read_inputs(a):
         steps, errors = parse_scenario(scenario_text, a.solo)
     except OSError as e:
         errors = [f"the scenario {a.scenario} cannot be read: {e}"]
+    if getattr(a, "server_run_dir", None) is None:  # Task 18 (R180): a server stop step needs a server
+        errors += [f"line {s.line}: a server stop step needs --server-run-dir ({s.text})" for s in steps if s.verb == "server_stop"]
     if a.answers is not None:
         try:
             with open(a.answers, "rb") as f:
@@ -943,6 +1015,11 @@ def disk_problems(a, scenario_errors):
     meet = run_path(a.runs, a.name, "_meet")
     if os.path.exists(meet) and (not os.path.isdir(meet) or os.listdir(meet)):
         p.append(f"the meeting folder {meet} is not empty")
+    if getattr(a, "server_run_dir", None) is not None:  # Task 18 (R192): the server's record of this run
+        for suffix in ("_server.txt", "_server.log"):
+            path = run_path(a.runs, a.name, suffix)
+            if os.path.lexists(path):
+                p.append(f"the server file {path} exists")
     return p
 
 
@@ -1419,6 +1496,18 @@ class Run:
         if getattr(a, "beside", None) is None:  # (main's listing has filled it already; a Run made without main starts empty)
             a.beside = set()
         self.beside = a.beside  # the user's other programs seen in any listing of this run (noted)
+        # Task 18: the local server (--server-run-dir D)
+        self.server_dir = getattr(a, "server_run_dir", None)
+        self.server_txt = run_path(a.runs, a.name, "_server.txt") if self.server_dir is not None else None
+        self.server_tried = False  # the start tool was run (or was being run)
+        self.server_started = False  # it succeeded: the copies may use the server
+        self.server_stopped = False  # the stop tool ran (once only)
+        self.server_step = None  # the step that ran it, else None
+        self.server_pid = None  # the pid in D/server.pid after a good start: end_all leaves it alone (A1, R191)
+        self.server_pub = None  # D/server.pub's text after a good start (DOA4_RPO_KEY)
+        self.server_line = None  # the verdict file's lines "server: ...", "server counts: ...", "server log: ..."
+        self.server_counts_line = None
+        self.server_log_line = None
 
     def problem(self, kind, text):
         self.problems.append((kind, text))
@@ -1472,9 +1561,12 @@ class Run:
         env.update(DOA4_NP="record", DOA4_NP_DIR=c.out, DOA4_NP_FIX=a.fix or "none", DOA4_NP_SEED=SEED, DOA4_NP_SCRIPT=c.script)
         if a.rp == "online":
             env["DOA4_RP"] = "online"
-            for k in RPO_PASS:
-                if os.environ.get(k):
-                    env[k] = os.environ[k]
+            if self.server_dir is not None:  # Task 18 (R185): the local server's settings; none of the caller's RPO_PASS
+                env.update(DOA4_RPO_SERVER=SERVER_ADDR, DOA4_RPO_KEY=self.server_pub, DOA4_RPO_ALLOW_PRIVATE="1")
+            else:
+                for k in RPO_PASS:
+                    if os.environ.get(k):
+                        env[k] = os.environ[k]
         elif a.rp:
             env.update(DOA4_RP=a.rp, DOA4_RP_INDEX=str(c.index), DOA4_RP_NAME=c.name, DOA4_RP_DIR=self.meet)
             if a.ping is not None:
@@ -1523,6 +1615,120 @@ class Run:
             with open(os.path.join(c.run, "command.txt"), "a", encoding="utf-8") as f:
                 f.write(f"affinity {c.mask:#x}\n")
         c.mask_seen = process_mask(c.popen)
+
+    # --- the local server (Task 18, R177-R192) ---
+    def server_file(self, name):
+        return os.path.join(self.server_dir, name)
+
+    def server_call(self, args, timeout):
+        """Runs `<python> -I SERVER_TOOL <args>` hidden (python is a console program: CREATE_NO_WINDOW), waits for it to
+        end (a tool still running after `timeout` seconds is ended: exit None), and appends the command, its output and its
+        exit to NAME_server.txt. (exit code or None, output lines)."""
+        cmd = [sys.executable, "-I", SERVER_TOOL, *args]
+        try:
+            p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               creationflags=CREATE_NO_WINDOW, timeout=timeout)
+            code, data = p.returncode, p.stdout or b""
+        except subprocess.TimeoutExpired as e:
+            code, data = None, (e.output or b"") + f"\n(the tool had not ended after {timeout:g} s: ended)\n".encode()
+        lines = data.decode("utf-8", "replace").replace("\r\n", "\n").split("\n")
+        lines = [l for l in lines if l.strip()]
+        with open(self.server_txt, "a", encoding="utf-8", newline="\n") as f:
+            f.write("$ " + " ".join(cmd) + "\n" + "".join(l + "\n" for l in lines) + f"exit {code}\n")
+        return code, lines
+
+    def start_server(self):
+        """R178: `start --run-dir D --build m1-dev [--debug-delay-ms N]`, after every refusal and before the first launch. A
+        start that exits non-zero, or after which D/server.pub is not 64 hex digits or D/server.pid holds no pid, refuses the
+        run (Refusal: no copy starts) naming the cause and the tool's last line, after running the stop when D/server.pid
+        exists (rpo_server.py leaves a server running when its ready line is late)."""
+        a = self.a
+        self.label = "the start of the local server"
+        args = ["start", "--run-dir", self.server_dir, "--build", SERVER_BUILD]
+        if getattr(a, "server_delay_ms", None) is not None:
+            args += ["--debug-delay-ms", str(int(a.server_delay_ms))]
+        self.server_tried = True
+        code, lines = self.server_call(args, max(1.0, self.deadline - time.monotonic()))
+        last = lines[-1].strip() if lines else "(no output)"
+        why = None
+        if code != 0:
+            why = f"the local server did not start (rpo_server.py start exit {code}): {last}"
+        else:
+            pub_path = self.server_file("server.pub")
+            try:
+                with open(pub_path, encoding="ascii", errors="replace") as f:
+                    pub = f.read().strip()
+            except OSError as e:
+                pub = f"not readable: {e}"
+            pid_text = "".join(text_lines(self.server_file("server.pid"))).strip()
+            if not SERVER_KEY_RE.fullmatch(pub):
+                why = f"the local server's key {pub_path} is not 64 hex digits after the start (rpo_server.py start: {last})"
+            elif not re.fullmatch(r"[0-9]{1,10}", pid_text):
+                why = f"the local server's {self.server_file('server.pid')} holds no pid after the start (rpo_server.py start: {last})"
+            else:
+                self.server_pub, self.server_pid = pub, int(pid_text)
+        if why:
+            self.server_line = f"server: not started: {why}"
+            if os.path.exists(self.server_file("server.pid")):
+                self.stop_server()
+            raise Refusal(why)
+        self.server_line = "server: " + next((l.strip() for l in reversed(lines) if l.startswith("rpo_server: pid ")), last)
+        self.server_started = True
+
+    def stop_server(self, step=None):
+        """R178: `stop --run-dir D`, once (a `server stop` step, `step`, or the end); a stop that exits non-zero is the
+        problem 'server stop failed: <last line>'. Then D/server.log is copied to NAME_server.log (D is shared by several
+        runs, and the next start moves the log aside). (exit code, last line)."""
+        self.server_stopped = True
+        self.server_step = step
+        code, lines = self.server_call(["stop", "--run-dir", self.server_dir], SERVER_STOP_TIMEOUT)
+        last = lines[-1].strip() if lines else "(no output)"
+        if code != 0:
+            self.problem("failed", f"server stop failed: {last}")
+        dst = run_path(self.a.runs, self.a.name, "_server.log")
+        try:
+            shutil.copyfile(self.server_file("server.log"), dst)
+            self.server_log_line = f"server log: copied to {dst}"
+        except OSError as e:
+            self.server_log_line = f"server log: not copied ({e})"
+        return code, last
+
+    def do_server_stop(self, i, step):
+        code, last = self.stop_server(step=i)
+        self.step_lines.append(f"step {i} line {step.line} server: stop: {last}" + ("" if code == 0 else f" (exit {code})"))
+
+    def read_counts(self):
+        """R179: after the copies ended and before the stop: waits up to --server-counts-wait seconds (polling once a
+        second) until D/server.log holds one more line with 'counts ' than it did when the wait began, and quotes the newest
+        from the word counts on; none in time is 'not judged'. After a `server stop` step nothing is read."""
+        if self.server_step is not None:
+            self.server_counts_line = f"server counts: not read (stopped by step {self.server_step})"
+            return
+        wait = getattr(self.a, "server_counts_wait", None)
+        wait = SERVER_COUNTS_WAIT if wait is None else wait
+        path = self.server_file("server.log")
+
+        def counts():
+            return [l for l in text_lines(path) if SERVER_COUNTS in l]
+        base = len(counts())
+        end = time.monotonic() + wait
+        while True:
+            now = counts()
+            if len(now) > base:
+                self.server_counts_line = "server counts: " + now[-1][now[-1].find(SERVER_COUNTS):]
+                return
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            sleep(min(1.0, left))
+        self.server_counts_line = f"server counts: none within {wait:g} s"
+        self.problem("not judged", f"no server counts line within {wait:g} s")
+
+    def ending_members(self):
+        """The driver's job members end_all ends: every one but the local server's pid while it has not been stopped (A1,
+        R191): the counts wait and the stop come after the copies' end, and a server the stop could not end is still a
+        member that the listing after the end names."""
+        return [p for p in self.job.members() if self.server_stopped or p != self.server_pid]
 
     def by_number(self, n):
         return next(c for c in self.copies if c.n == n)
@@ -1694,7 +1900,7 @@ class Run:
                 self.problem("failed", f"ending the copies: copy {c.n} could not be ended through its handle ({e}); it is "
                                        "ended as a member of the driver's job, or when the driver exits")
         try:
-            members = self.job.members() if self.job is not None else []
+            members = self.ending_members() if self.job is not None else []  # (A1: the local server is left alone)
         except Exception as e:
             members = None
             self.problem("failed", f"ending the copies: the driver's job could not be queried ({e}); the processes of the "
@@ -1715,7 +1921,7 @@ class Run:
                         failed(f"the job member pid {pid} could not be ended", e)
             time.sleep(0.1)
             try:
-                members = self.job.members()
+                members = self.ending_members()
             except Exception as e:
                 self.problem("failed", f"ending the copies: the driver's job could not be queried ({e}) while its members "
                                        "were ended")
@@ -1852,6 +2058,9 @@ class Run:
             lines.append(f"copy {c.n} mode: " + (shown or f"not shown (wanted '{wanted}'" + (f", found '{other}')" if other else ")")))
             if not shown:
                 self.problem("not judged", f"mode not shown for copy {c.n}")
+            elif a.rp == "online" and self.server_dir is not None and SERVER_MODE_PART not in shown:
+                # Task 18 (R190): with the local server the copy must have taken both variables, not the built-ins
+                self.problem("not judged", f"mode line shows a built-in server or key for copy {c.n}")
         if a.rp == "on":
             want = SOCKET_LINE.format(n=c.index, port=PORT_BASE + c.index)
             other = next((l for l in rp if l.startswith(SOCKET_PREFIX)), None)
@@ -1887,6 +2096,19 @@ class Run:
             self.end_all()
         except (Exception, KeyboardInterrupt) as e:
             self.phase_error("ending the copies", e)
+        # Task 18 (A1, R191): the local server outlived end_all; its counts, then its stop (on every path after a start,
+        # once), both before the listing, so a server the stop could not end is named there as left running
+        if self.server_started:
+            try:
+                self.read_counts()
+            except (Exception, KeyboardInterrupt) as e:
+                self.phase_error("reading the server's counts", e)
+        if self.server_tried and not self.server_stopped and (self.server_started
+                                                              or os.path.exists(self.server_file("server.pid"))):
+            try:
+                self.stop_server()
+            except (Exception, KeyboardInterrupt) as e:
+                self.phase_error("stopping the local server", e)
         listing = ["processes at the end: not listed (the listing failed; see the problems)"]
         try:
             listing, problems = self.leftovers()
@@ -1906,7 +2128,9 @@ class Run:
             build = f"build: snapshot.txt not read ({''.join(traceback.format_exception_only(e)).strip()})"
         verdict, code = decide(self.problems)
         body = ([verdict] + [f"problem: {kind}: {text}" for kind, text in self.problems]
-                + [build, quiet_line(self.quiet), beside_line(self.beside)] + copy_lines + self.step_lines + listing)
+                + [build, quiet_line(self.quiet), beside_line(self.beside)]
+                + [l for l in (self.server_line, self.server_counts_line, self.server_log_line) if l]
+                + copy_lines + self.step_lines + listing)
         if self.error_text:
             body += ["driver error:"] + self.error_text.rstrip().splitlines()
         body.append(f"driver ran {time.monotonic() - self.t0:.1f} s")
@@ -1930,6 +2154,8 @@ class Run:
             return 2
         try:
             self.prepare()
+            if self.server_dir is not None:  # Task 18 (R178, R192): after every refusal and prepare, before any launch
+                self.start_server()
             for c in self.copies:
                 self.launch(c)
             self.label = "after the launch"
@@ -1967,7 +2193,8 @@ def build_parser():
     ap.add_argument("--solo", action="store_true", help="only copy 1 runs; `both` means copy 1")
     ap.add_argument("--rp", choices=["log", "on", "online"],
                     help="DOA4_RP for both copies (unset without it); online (real online Task 12) passes the caller's "
-                         f"{', '.join(RPO_PASS)} through and sets no DOA4_RP_INDEX, _NAME or _DIR")
+                         f"{', '.join(RPO_PASS)} through (none of them with --server-run-dir) and sets no DOA4_RP_INDEX, "
+                         "_NAME or _DIR")
     ap.add_argument("--fix", help="DOA4_NP_FIX for both copies (default none)")
     ap.add_argument("--ping", help="DOA4_RP_PING for both copies (1 to 999, no leading zero; --rp on)")
     ap.add_argument("--poke-copy", help="the copy (1 or 2) that gets DOA4_RP_POKE=--poke (--rp on)")
@@ -1996,6 +2223,16 @@ def build_parser():
                          "launch and ends it during the run (without it they are only named in the verdict file)")
     ap.add_argument("--xma-trace", action="store_true",
                     help=f"{XMA_TRACE_ARG} for every copy: the SDK's XMA trace lines ([xma_trace] ...) in game.log")
+    ap.add_argument("--server-run-dir",
+                    help="real online Task 18: start the local server from this folder (it needs a path element named "
+                         "np_runs) through tools/rpo_server.py before the copies and stop it after them; with --rp online "
+                         f"each copy gets DOA4_RPO_SERVER={SERVER_ADDR}, DOA4_RPO_KEY=<its server.pub> and "
+                         "DOA4_RPO_ALLOW_PRIVATE=1 (with --rp online or no --rp)")
+    ap.add_argument("--server-delay-ms",
+                    help="the server's --debug-delay-ms (a whole number of 0 or more; needs --server-run-dir)")
+    ap.add_argument("--server-counts-wait", type=float,
+                    help=f"seconds to wait after the copies for a new counts line in the server's log (default "
+                         f"{SERVER_COUNTS_WAIT:g}; needs --server-run-dir)")
     return ap
 
 

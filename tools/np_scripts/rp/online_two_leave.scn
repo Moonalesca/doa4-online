@@ -1,0 +1,47 @@
+# online_two_leave.scn: real online M1 Task 18 (ruling R183): create, search, join, two whole matches, then both copies
+# leave the room through the lobby menu's "Quit Session", then both quit. UNRUN under --rp online: written from the files
+# below, never played against a server; Task 18 Step 2's first gate run repairs it (every frame and wait below that is
+# not a copied pad line is a prediction).
+# run with: --rp online --server-run-dir <D> --mask-1 0x0005 --mask-2 0xffff
+#   (the masks are the ones rp11b_two.scn's wrapper gave, its header: "The wrapper gives the masks 0x0005 and 0xffff";
+#   that run was --rp on; --diag is refused under online and is not used; that the default --timeout 1800 suffices is
+#   a prediction: at least about 35900 frames of queued input (28300 in each copied pad line, 902 for the second
+#   match's random input, 600 rest, 3042 for each leave, played one copy after the other), some 10 minutes at 60
+#   frames a second, plus the waits for the second match's end)
+# Parts and where each comes from:
+# - The two first pad lines (copy 1 creates the match, copy 2 searches QUICK MATCH and joins, the first match, the
+#   selects of the second) are np_runs/rp/t11/scn/rp11b_two.scn's, unchanged (its header: "rp10_y5.scn ... made by
+#   np_runs/rp/t10/gen_scn.py from room_match_end.scn"; the proof's two-match pair that ran in sync, --rp on). Under
+#   online the menus behind DOA ONLINE are the server's answers, not the proof's stand-ins: that these presses land
+#   on the same items at the same frames is a prediction (a held create or search, --server-delay-ms, moves them).
+# - The second match (copy 2 waits for its hash file's "h 2 600", then both get random 900 frames) is rp11b_two.scn's,
+#   unchanged.
+# - Added, the leave tail: both copies wait for their own hash file's "match-end 2" line (the line form is in README.txt,
+#   "The fight hash"; 600 s, rp11b_two.scn's wait), then a shot, then 600 idle frames for the results screens (a
+#   prediction: rp11b_two.scn rested 900 frames after the same line and its comment says the results and WINNER STAYS
+#   pass on their timers; that the room's lobby, where START opens the lobby menu, is on screen 600 frames after
+#   match-end 2 and that no third match's selects have started is the prediction Step 2 checks first).
+# - Copy 2 leaves with tools/np_scripts/rp/room_leave.scn's copy 2 lobby-menu lines, unchanged from "4 START" on: START,
+#   29 DOWN presses 30 frames apart to "Quit Session", A, the question, A (Yes), shots, 3042 frames in all. In
+#   room_leave.scn those lines ran in the room before any fight; that the menu holds the same items after two matches
+#   is a prediction. "2 frames 3700" waits for the 600 idle frames and the 3042 frames of these lines (pad lines queue
+#   behind each other, README.txt "pad"; frames is approximate, up to about 80 late).
+# - Then copy 1 leaves with the same lines ("1 frames 3100" waits for them). Copy 1 is the host: that its lobby menu has
+#   "Quit Session" at the same place (29 DOWN) is a prediction from the joiner's menu only; what a host's leave does on
+#   the server is R105 (a host's Report(leave) posts ROOM_LEAVE, a delete ends the room).
+# - both quit.
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 710 -; 4 A; 345 -; 4 RIGHT; 350 -; 4 RIGHT; 460 -; shot; 4 A; 100 -; shot; 465 -; shot; 4 X; 100 -; shot; 1512 -; shot; 434 -; shot; 264 -; shot; 104 -; shot; 390 -; shot; 4 START; 100 -; shot; 4 A; 100 -; shot; 160 -; shot; 4 A; 100 -; shot; 218 -; shot; 64 -; shot; 104 -; shot; 200 -; shot; 60 -; shot; 100 -; shot; 200 -; shot; 120 -; shot; 100 -; shot; 24 -; 4 DOWN; 122 -; shot; 4 A; 96 -; shot; 200 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 4 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 40 -; shot; 362 -; shot; 166 -; shot; 300 -; shot; 34 -; shot; 300 -; shot; random 1200 55 0; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot
+2 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 1595 -; 4 A; 2025 -; shot; 4 A; 100 -; shot; 205 -; shot; 4 A; 125 -; shot; 335 -; shot; 4 START; 100 -; shot; 4 A; 100 -; shot; 160 -; shot; 4 A; 100 -; shot; 200 -; shot; 550 -; shot; 310 -; shot; 4 DOWN; 60 -; shot; 4 A; 100 -; shot; 200 -; shot; 60 -; shot; 4 A; 96 -; shot; 200 -; shot; 20 -; 4 DOWN; 96 -; shot; 4 A; 96 -; shot; 200 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 299 -; shot; random 1200 56 0; shot; 1 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot
+# The second match, as rp11b_two.scn: nothing is pressed between the matches; the waits read each copy's own hash file.
+2 wait out/rp_fight_hash.txt:^h 2 600 [0-9a-f] 1100
+2 pad 2 -; random 900 58 0
+1 pad 2 -; random 900 57 0
+# The leave tail (added; UNRUN, every timing a prediction, see the header).
+both wait out/rp_fight_hash.txt:^match-end 2 winner= 600
+both shot
+both pad 600 -; shot
+2 pad 4 START; 100 -; shot; 200 -; 4 DOWN; 26 -; shot; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; shot; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 60 -; shot; 4 A; 100 -; shot; 200 -; shot; 4 A; 100 -; shot; 350 -; shot; 450 -; shot; 600 -; shot
+2 frames 3700
+1 pad 4 START; 100 -; shot; 200 -; 4 DOWN; 26 -; shot; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; shot; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 60 -; shot; 4 A; 100 -; shot; 200 -; shot; 4 A; 100 -; shot; 350 -; shot; 450 -; shot; 600 -; shot
+1 frames 3100
+both quit

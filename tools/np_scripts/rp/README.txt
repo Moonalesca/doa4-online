@@ -1,11 +1,11 @@
 Scenarios for tools/rp_pair.py, the pair driver of the retail DOA ONLINE proof
 ================================================================================
 
-  py -3 -I tools/rp_pair.py NAME --exe EXE --runs DIR --scenario FILE [--solo] [--rp log|on] [--fix LIST] [--ping MS]
-      [--poke-copy 1|2 --poke FRAME] [--stats-copy N=empty] [--userdata DIR] [--userdata-1 DIR] [--userdata-2 DIR]
-      [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME] [--cache DIR]
-      [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE] [--quiet-pc]
-      [--xma-trace]
+  py -3 -I tools/rp_pair.py NAME --exe EXE --runs DIR --scenario FILE [--solo] [--rp log|on|online] [--fix LIST]
+      [--ping MS] [--poke-copy 1|2 --poke FRAME] [--stats-copy N=empty] [--userdata DIR] [--userdata-1 DIR]
+      [--userdata-2 DIR] [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME]
+      [--cache DIR] [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE]
+      [--quiet-pc] [--xma-trace] [--server-run-dir D [--server-delay-ms N] [--server-counts-wait S]]
 
 Real runs use --exe C:/Users/fsop1/doa4/np_runs/rp/bin/dead_or_alive_4.exe (bin/snapshot.txt names the build).
 Defaults: --userdata <DOA4_ROOT>/np_phase0/ud_pristine, --cache <DOA4_ROOT>/np_runs/rp/cache, --index-1 1, --index-2 2,
@@ -50,6 +50,50 @@ the run (see "The user's save" below). Arguments: --game_data_root=<DOA4_ROOT>/x
 look-around's U4; command.txt shows it; nothing else sets it, np_runs/rp/bin's toml never). Started directly from the
 exe, minimized without activation; the run has no session quit frame, so a copy runs until a `quit` step (or the driver)
 ends it.
+Under --rp online (real online Task 12) a copy gets DOA4_RP=online and no DOA4_RP_INDEX, _NAME or _DIR (the game ignores
+them under online); without --server-run-dir the caller's DOA4_RPO_SERVER, DOA4_RPO_KEY, DOA4_RPO_UDP_PORT,
+DOA4_RPO_ALLOW_PRIVATE and DOA4_RPO_BLOCK_DIRECT are handed on when set (they are DOA4_ variables, removed otherwise).
+Its rpo.log is <run>/ud/online/rpo.log (its own user data root: each copy makes its own identity).
+
+The local server (real online Task 18, rulings R177-R192)
+--------------------------------------------------------
+--server-run-dir D (a path option like the others, checked by the same rules; made absolute it must have a path element
+named exactly np_runs, as the server's own debug-delay check wants, server/internal/reqside/serve.go CheckDebugDelay; with
+--rp online or without --rp, refused with --rp log or on) makes the driver start a local server for the run and stop it
+after the copies:
+  - after every refusal and after the run folders are made, before the first launch:
+    "<python> -I tools/rpo_server.py start --run-dir D --build m1-dev" (m1-dev is the game's build id, kBuildId in
+    src/retail/rpo_config.h), with "--debug-delay-ms N" when --server-delay-ms N (a whole number of 0 or more) is given;
+    hidden, waited for, its output in <DIR>/NAME_server.txt. A start that exits non-zero, or after which D/server.pub is not
+    64 hex digits (or D/server.pid holds no pid), refuses the run ("verdict refused: the local server did not start
+    (rpo_server.py start exit N): <its last line>" or "... the local server's key D/server.pub is not 64 hex digits ...");
+    no copy starts, and "stop" runs when D/server.pid exists (rpo_server.py leaves a server running when its ready line
+    is late). rpo_server.py itself refuses when TCP or UDP 7400 is bound.
+  - under --rp online each copy then gets DOA4_RPO_SERVER=127.0.0.1:7400, DOA4_RPO_KEY=<D/server.pub's text> and
+    DOA4_RPO_ALLOW_PRIVATE=1, and none of the caller's five DOA4_RPO_* values (command.txt records what it got); without
+    --rp the copies get no DOA4_RP* value at all (a plain run beside a running server).
+  - the server is a member of the driver's job (a driver that is killed takes it with it). At the end the copies are
+    ended first, leaving the server alone; then the driver waits up to --server-counts-wait seconds (default 75; the
+    server writes a "counts ..." line to D/server.log once a minute) for one more line holding "counts " than D/server.log
+    had when the copies had ended, and quotes the newest; then "<python> -I tools/rpo_server.py stop --run-dir D" runs,
+    once (output appended to NAME_server.txt; a non-zero exit is "failed: server stop failed: <its last line>"), and
+    D/server.log is copied to <DIR>/NAME_server.log (D is shared by several runs, and the next start moves the log
+    aside); only then are the processes left running listed, so a server the stop could not end is named there and fails
+    the run.
+  - a `server stop` step (see Scenario files) runs that stop at its place in the scenario instead (once: nothing is
+    stopped at the end), and the counts are then not read.
+  - the verdict file has the lines "server: <the rpo_server line the start printed>" (or "server: not started: <why>"),
+    "server counts: <the newest counts line from the word counts on>" ("server counts: none within <S> s" and "not judged:
+    no server counts line within <S> s"; "server counts: not read (stopped by step <i>)" after a server stop step) and
+    "server log: copied to <DIR>/NAME_server.log", after the "made beside:" line. Under --rp online the copy's mode line
+    must also hold ", server DOA4_RPO_SERVER, key DOA4_RPO_KEY, " (the game prints the variables' names, never their
+    values, src/retail/rp_log.cpp AtStart): else "not judged: mode line shows a built-in server or key for copy N".
+  - NAME_server.txt and NAME_server.log that exist refuse the run before anything, like NAME_pair.txt.
+The driver does not read the copies' rpo.log, the fight hash files or the counts' values: those are the caller's.
+online_two_leave.scn (Task 18, UNRUN under online: Step 2's first run repairs it) is the gate's pair: copy 1 creates,
+copy 2 searches and joins, two whole matches (rp11b_two.scn's pad lines, unchanged), both wait for their hash file's
+"match-end 2" line, rest 600 frames, then copy 2 and then copy 1 leave through the lobby menu's "Quit Session"
+(room_leave.scn's lines), then both quit; its header says how to run it and which timings are predictions.
 The game's log and its roll-over (Task 11 round 2): the SDK's log rolls at its size limit (the setting
 log_max_file_size_mb, default 5 MB, read once at start; sdk src/core/logging.cpp, spdlog's rotating file sink): game.log
 is renamed game.1.log, an older game.<N>.log becomes game.<N+1>.log, and a new game.log is started. Under --diag a
@@ -79,7 +123,9 @@ One step per line; blank lines and lines starting with # are skipped. A step nam
       pad lines ("60 -") are exact by construction. Use them when frames must be counted exactly.
   1|2|both wait <file>:<regex> <seconds>
       Waits until a whole line of <file> matches the regex (Python re.search on the line, without its line end).
-      <file> is game.log, out/live_calls.log or out/rp_fight_hash.txt. The regex is everything between the first ':' and
+      <file> is game.log, out/live_calls.log, out/rp_fight_hash.txt or ud/online/rpo.log (the copy's rpo.log under --rp
+      online, in its user data root; from Task 18; the game opens it for append and keeps its last 1 MB, so a start
+      after an earlier one in the same ud adds to it). The regex is everything between the first ':' and
       the last word, spaces included. game.log lines carry a prefix ("[2026-11-13 02:14:41.279] [info] [core] [t59196] "),
       so match the part from the tag on, e.g. "\[doa4\]\[UPDATE\] title: PRESS START on screen".
       Read positions (R15): each copy keeps a position per watched file. The first wait on a file reads it from its start;
@@ -119,6 +165,11 @@ One step per line; blank lines and lines starting with # are skipped. A step nam
       Writes out/np_ctl.on with "quit"; the session quits at the frame it reads it ("quit at frame N: quit frame"), and the
       step ends when the copy's process has ended, within --quit-grace seconds of the take (the real game ends about 5 s,
       some 300 game frames, after its session logged the quit). A copy that does not end in time fails the step.
+  server stop
+      (Task 18) The who-word server with the one verb stop and nothing after it (any other line starting with server is
+      refused with its line number; a scenario with this line and no --server-run-dir is refused before anything). Runs
+      the local server's stop (see "The local server") at this point, once; the step line is
+      "step <i> line <N> server: stop: <the stop's last line>". The copies run on.
 
 Requests are handed over whole: the driver writes <name>.tmp beside the request and renames it; it never replaces a
 request the copy has not taken yet (it waits for the file to go, up to --take-timeout seconds, then fails the step), and
@@ -469,7 +520,9 @@ The verdict
   verdict refused: <why>        (exit 2)
   verdict not judged: <why>     (exit 1): mute not shown / switch not applied for copy N / mode not shown for copy N /
                                           no socket line for copy N / diagnostics not shown for copy N /
-                                          answers not applied for copy N / <image> pid <n> started during the run
+                                          answers not applied for copy N / <image> pid <n> started during the run /
+                                          mode line shows a built-in server or key for copy N / no server counts line
+                                          within <S> s (the last two: --server-run-dir, "The local server")
   verdict failed: <why>         (exit 1): a step, a judge, an exit code, a copy the driver had to end, a leftover process
 then every problem ("problem: <kind>: <text>"; the verdict is decided from this one list: the first refusal, else the first
 not-judged problem, else the first failure), then the build line ("build: " and the first line of snapshot.txt in the
@@ -644,4 +697,6 @@ interrupted before its handle was recorded, and every other process (a copy's ch
 opened and IsProcessInJob confirms the opened process is in the driver's job before it is ended). A job that cannot be
 queried is a problem in the verdict, never "nothing left"; what it could not name ends when the driver exits. The verdict
 names an interrupted launch by the driver's own new process in its job (parent: the driver), never by another copy's
-child. Nothing is ended by image name or by parent pid, and no helper process is started for it.
+child. Nothing is ended by image name or by parent pid, and no helper process is started for it, with one exception from
+Task 18: the local server of --server-run-dir, which the ending leaves alone (its pid, read from D/server.pid after the
+start) and which tools/rpo_server.py's stop ends by that pid (see "The local server").
