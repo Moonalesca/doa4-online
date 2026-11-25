@@ -2262,6 +2262,8 @@ class DeadOrAlive4App : public rex::ReXApp {
   // their seven entries are always overlaid (a slot's own file, or a stand-in of the same size) and their rows come from
   // compiled-in numbers, so both PCs of a match build equal tables whatever files each holds. A match process that
   // cannot install the entries would build other tables: it is refused, on the one exit of SetUpSuits.
+  // A LOBBY process does not overlay them: it lists the slots as built-in entries of the costume library
+  // (InstallLobbyCostumes, costume limit plan Task 11), and is never refused.
   struct ColourSetup {
     doa4::colour_costumes::InstallOutcome outcome = doa4::colour_costumes::InstallOutcome::kNotUsable;
     bool usable = false;                  // Load's Status::usable: the colour entries could go into the build
@@ -2677,23 +2679,25 @@ class DeadOrAlive4App : public rex::ReXApp {
   // InstallSuitsAndColours, ruling C1). Called by InstallSuitsAndColours once LoadImport has run: its status gives the
   // swimsuit checksum and the Extras tab's text only (no overlay is built from it, no dummy pair is replaced). In order,
   // all before any guest code runs (OnPostSetup):
-  //  1. library::Load (the legacy folder doax2_suits and the sub-folders of costumes/), library::Order. The colour slots
-  //     keep today's path until Task 11 (ruling C73): Order's builtin is empty, and Apply below takes the colour rows
-  //     first and the library rows after them, per character (D1). Vanilla mode: no library at all (no rows, the
-  //     archive is not grown).
-  //  2. chrone.afs with the layout's appended entries (afs::Overlay::Build), the second table's rows
-  //     (Layout::SecondTable; empty = the archive cannot be grown), file 952 as served is an empty slot (ruling C13), the
-  //     second table's guest block, then archive_grow::Grow. Grow runs before the overlays go in: the order of every
-  //     grown run of the Task 5 probe (ruling C72), and a larger zeroed ptinfo block is harmless to a retail archive.
-  //  3. the overlays, joined: the colour entries (avt.afs), the extras copies (chrtwo.afs) and the grown chrone.afs, with
-  //     today's retry rule: the copies drop out first; then the colour entries drop out and the library with them (a
-  //     lobby process has no swimsuit overlay, so nothing is left to retry).
+  //  1. library::Load (the legacy folder doax2_suits and the sub-folders of costumes/), library::Order with the seven
+  //     colour slots as `builtin` (Task 11, design 5.2: colour_costumes::LibraryEntries; listed exactly when the slots
+  //     are usable, vanilla is off and DOA4_COLOURS_TEST_UNEQUAL is not set, ruling C91), so per character her slots come
+  //     first and her library costumes after them (D1). Vanilla mode: no library at all (no rows, the archive is not
+  //     grown, no colour slot).
+  //  2. chrone.afs with the layout's appended entries (afs::Overlay::Build; a slot's body tpr is its file or its
+  //     stand-in, colour_costumes::Held), the second table's rows (Layout::SecondTable; empty = the archive cannot be
+  //     grown), file 952 as served is an empty slot (ruling C13), the second table's guest block, then
+  //     archive_grow::Grow. Grow runs before the overlays go in: the order of every grown run of the Task 5 probe (ruling
+  //     C72), and a larger zeroed ptinfo block is harmless to a retail archive.
+  //  3. the overlays, joined: the extras copies (chrtwo.afs) and the grown chrone.afs; the copies drop out first, then
+  //     nothing is left to retry. avt.afs is not replaced (design 5.4: its entries 373-379 are no longer the slots').
   //  4. file_rows::Install, last among the library steps (every step that can fail ran before it); then Apply (the
   //     bounded record count, ruling C64), the counts, CarrySuits, SetSuitCostumes, MarkEmptySlots (through the installed
   //     overlays and the second table: an unheld or placeholder appended entry marks its model) and the guards.
-  // A failure in 1-3 leaves the game as with no library: retail tables for the library's numbers, the extras copies and
-  // the colour slots as today; one log line names the step, and the Extras tab's swimsuit status says so. Grown ptinfo
-  // blocks left behind by a failure after Grow stay allocated and unused (accepted, ruling C72).
+  // A failure in 1-3 leaves the game as with no library: retail tables, the extras copies as today, and no colour slot
+  // either (design 8, "the archive cannot be grown": plays retail; ruling C92); one log line names the step, and the
+  // Extras tab's swimsuit status says so. Grown ptinfo blocks left behind by a failure after Grow stay allocated and
+  // unused (accepted, ruling C72).
   void InstallLobbyCostumes(ColourSetup* colour, const doa4::colour_costumes::Status& colours,
                             const std::filesystem::path& game_root, doa4::costumes::GuardState guard) {
     namespace lib = doa4::library;
@@ -2748,23 +2752,37 @@ class DeadOrAlive4App : public rex::ReXApp {
         fail_why = why;
       }
     };
+    // A list entry is a colour slot exactly when its source is empty (a library costume always names its source): every
+    // per-entry decision below keys on this, never on a row index or a label (ruling C93).
+    const auto is_slot = [](const lib::Costume& c) { return c.source.empty(); };
+    const auto name_of = [](const lib::Costume& c) { return c.source.empty() ? c.label : c.source + "/" + c.label; };
     lib::Loaded loaded;
     lib::Layout layout;
+    std::vector<lib::Entry> builtin;  // the colour slots given to Order (ruling C91)
+    std::vector<lib::Checked> held;   // the sources AppendedEntries pairs by identity: the slots', then the library's
     if (vanilla) {
-      REXLOG_INFO("[doa4][VANILLA] costume library: off (no rows, chrone.afs is not grown)");
+      REXLOG_INFO("[doa4][VANILLA] costume library: off (no rows, chrone.afs is not grown, no colour slot)");
     } else {
       loaded = lib::Load(UserData(), heads);
       for (const std::string& s : loaded.skipped) REXLOG_WARN("[doa4][LIBRARY] skipped {}", s);
-      layout = lib::Order({}, loaded.costumes);
+      if (colours.usable && !colour->test_unequal) {
+        builtin = cc::LibraryEntries(colours);
+        held = cc::Held(colours);
+      }
+      held.insert(held.end(), loaded.costumes.begin(), loaded.costumes.end());
+      layout = lib::Order(builtin, loaded.costumes);
       for (const std::string& s : layout.refused) REXLOG_WARN("[doa4][LIBRARY] refused {}", s);
     }
     const size_t listed = layout.list.size();
-    REXLOG_INFO("[doa4][LIBRARY] {} library costumes listed ({} loaded, {} skipped, {} refused){}", listed,
-                loaded.costumes.size(), loaded.skipped.size(), layout.refused.size(),
-                listed ? "" : "; tables and archives as retail");
+    size_t slots_listed = 0;
+    for (const lib::Entry& e : layout.list) slots_listed += is_slot(e.costume) ? 1 : 0;
+    const size_t library_listed_total = listed - slots_listed;
+    REXLOG_INFO("[doa4][LIBRARY] {} costumes listed ({} colour slots, {} library; {} loaded, {} skipped, {} refused){}",
+                listed, slots_listed, library_listed_total, loaded.costumes.size(), loaded.skipped.size(),
+                layout.refused.size(), listed ? "" : "; tables and archives as retail");
     for (size_t k = 0; k < listed; ++k) {
       const lib::Costume& c = layout.list[k].costume;
-      REXLOG_INFO("[doa4][LIBRARY] k {}: {}/{} charId {:#x} head {} files {}-{}", k, c.source, c.label, c.character,
+      REXLOG_INFO("[doa4][LIBRARY] k {}: {} charId {:#x} head {} files {}-{}", k, name_of(c), c.character,
                   c.head == lib::kOwnHead ? std::string("own") : std::to_string(c.head), layout.FileNumber(k, 0),
                   layout.FileNumber(k, 3));
     }
@@ -2779,8 +2797,6 @@ class DeadOrAlive4App : public rex::ReXApp {
     std::map<uint32_t, std::string> appended_labels;
     doa4::archive_grow::Grown moved;
     bool grew = false;
-    const std::map<std::string, std::vector<doa4::afs::Replacement>> colour_entries =
-        cc::Replacements(colours, guest_);  // empty unless colours.usable
     if (listed) {
       std::string why;
       const std::shared_ptr<doa4::afs::FileSource> chrone = doa4::afs::FileSource::Open(game_root / "chrone.afs");
@@ -2797,12 +2813,11 @@ class DeadOrAlive4App : public rex::ReXApp {
         }
       }
       if (fail_step.empty()) {
-        std::vector<doa4::afs::Appended> appended = layout.AppendedEntries(loaded.costumes);
+        std::vector<doa4::afs::Appended> appended = layout.AppendedEntries(held);
         static constexpr const char* kParts[4] = {"body tpr", "body cat", "part tpr", "part cat"};
         for (size_t i = 0; i < appended.size(); ++i) {
           if (appended[i].data) ++holding;
-          const lib::Costume& c = layout.list[i / 4].costume;
-          appended_labels[chrone_count + uint32_t(i)] = c.source + "/" + c.label + " " + kParts[i % 4];
+          appended_labels[chrone_count + uint32_t(i)] = name_of(layout.list[i / 4].costume) + " " + kParts[i % 4];
         }
         grown = doa4::afs::Overlay::Build(chrone, chrone_replaced, std::move(appended), &why);
         if (!grown) fail("the archive cannot be grown", "chrone.afs: " + why);
@@ -2810,6 +2825,8 @@ class DeadOrAlive4App : public rex::ReXApp {
       if (fail_step.empty()) {
         // Ruling C13: a stray file number loads file 952 (file_rows::kSafeFile); it must be an empty slot as served,
         // through every replacement this process would install (a replacement of its entry, else the retail archive).
+        // A lobby's only start-up replacements are the extras copies' chrtwo.afs entries (ruling C94: the colour slots
+        // are appended chrone.afs entries now, never a replacement).
         std::string safe_why;
         bool safe = false;
         const std::optional<doa4::costumes::FileLoc> loc = doa4::costumes::FileLocation(guest_, doa4::file_rows::kSafeFile);
@@ -2824,7 +2841,6 @@ class DeadOrAlive4App : public rex::ReXApp {
               if (r.entry == loc->entry) is_replaced = true, replaced = r.data;
             }
           };
-          for (const auto& [archive, list] : colour_entries) check(archive, list);
           check("chrtwo.afs", extras_built_.chrtwo);
           if (is_replaced) {
             uint8_t b[16] = {};
@@ -2867,15 +2883,12 @@ class DeadOrAlive4App : public rex::ReXApp {
     // InstallOverlays checks every target before it replaces any, so a failed attempt left nothing behind.
     const doa4::suits::ImportStatus no_suits;
     std::map<std::string, std::shared_ptr<const doa4::afs::Overlay>> installed;
-    const auto attempt = [&](bool with_colours, bool with_copies, bool with_library, std::string* error) {
+    size_t avt_replaced = 0;  // avt.afs entries the installed attempt replaced (design 5.4: none)
+    const auto attempt = [&](bool with_copies, bool with_library, std::string* error) {
       std::map<std::string, std::vector<doa4::afs::Replacement>> entries;
       std::map<std::string, std::map<uint32_t, std::string>> labels;
-      if (with_colours) {
-        entries = colour_entries;
-        for (const auto& [archive, list] : cc::EntryLabels(colours, guest_)) labels[archive].insert(list.begin(), list.end());
-      }
       if (with_copies) {
-        entries["chrtwo.afs"] = extras_built_.chrtwo;  // the colours' key is avt.afs only (doa4_colour_costumes.h)
+        entries["chrtwo.afs"] = extras_built_.chrtwo;  // a lobby's only start-up replacements (ruling C94)
         for (const doa4::extras_copies::Costume& c : doa4::extras_copies::Costumes()) {
           for (const doa4::afs::Replacement& r : extras_built_.chrtwo) {
             if (r.entry == c.tpr_entry || r.entry == c.cat_entry) labels["chrtwo.afs"][r.entry] = c.label;
@@ -2898,17 +2911,18 @@ class DeadOrAlive4App : public rex::ReXApp {
       *error = doa4::afs::InstallOverlays(*rt->file_system(), overlays, labels);
       if (!error->empty()) return false;
       installed = std::move(overlays);
+      const auto avt = entries.find("avt.afs");
+      avt_replaced = avt == entries.end() ? 0 : avt->second.size();
       return true;
     };
     bool library_installed = false;
     bool extras_installed = false;
     if (!extras_built_.chrtwo.empty()) {
-      // Attempt X: the extras copies, the colour entries when usable, and the library.
+      // Attempt X: the extras copies and the library (its colour slots in it).
       std::string x_error;
-      if (attempt(colours.usable, true, library_ready, &x_error)) {
+      if (attempt(true, library_ready, &x_error)) {
         extras_installed = true;
         colour->extras_installed = true;
-        colour->outcome = cc::Decide(colours.usable, true, true, false);
         library_installed = library_ready;
         REXLOG_INFO("[doa4][EXTRAS] installed: {} copies ({} chrtwo.afs entries overlaid)", extras_built_.chrtwo.size() / 2,
                     extras_built_.chrtwo.size());
@@ -2917,29 +2931,36 @@ class DeadOrAlive4App : public rex::ReXApp {
         REXLOG_WARN("[doa4][EXTRAS] the attempt with the extras copies failed: {}; installing without them", x_error);
       }
     }
-    if (!extras_installed && (colours.usable || library_ready)) {
+    if (!extras_installed && library_ready) {
       std::string error;
-      const bool first_ok = attempt(colours.usable, false, library_ready, &error);
-      library_installed = first_ok && library_ready;
-      // The retry without the colour entries (and without the library, ruling C72) has nothing left to install.
-      colour->outcome = colours.usable ? cc::Decide(true, first_ok, first_ok, true) : cc::InstallOutcome::kNotUsable;
+      const bool first_ok = attempt(false, true, &error);
+      library_installed = first_ok;
       colour->error = error;
       if (!first_ok) {
-        REXLOG_WARN("[doa4][COLOURS] the overlays failed ({}); the colour entries{} left out", error,
-                    library_ready ? " and the costume library are" : " are");
-        // Ruling C84: the joined install with the library failed, as 0.3.8's lobby overlay failure (kFailed, then
-        // ImportStatus::Fail): the lobby then told the other player no swimsuits. A library-only step failing (C13, an
-        // empty SecondTable, the second table's block, Grow) keeps the checksum: the match path does not read the library.
-        if (library_ready) suits_checksum_.clear();
+        // The retry without the library (ruling C72) has nothing left to install: its colour slots go with it (C92).
+        REXLOG_WARN("[doa4][LIBRARY] the overlays failed ({}); the costume library{} left out", error,
+                    slots_listed ? " and its colour slots are" : " is");
+        // Ruling C84 / C92: the joined install with at least one LIBRARY costume failed, as 0.3.8's lobby overlay failure
+        // (kFailed, then ImportStatus::Fail): the lobby then told the other player no swimsuits. A failure with only colour
+        // slots listed keeps it (0.3.8 kept its suits when only the colours dropped), and so does a library-only step
+        // failing (C13, an empty SecondTable, the second table's block, Grow): the match path does not read the library.
+        if (library_listed_total > 0) suits_checksum_.clear();
       }
     }
-    size_t colour_entry_count = 0;
-    for (const auto& [archive, list] : colour_entries) colour_entry_count += list.size();
+    // The colour outcome (ruling C92): installed with the library, dropped with it, or not given to it.
+    colour->outcome = cc::LobbyOutcome(builtin.size(), slots_listed, library_installed);
     if (colour->outcome == cc::InstallOutcome::kInstalled) {
-      REXLOG_INFO("[doa4][COLOURS] installed: {} colour entries overlaid", colour_entry_count);
-    } else if (colour->outcome == cc::InstallOutcome::kNotUsable) {
-      REXLOG_INFO("[doa4][COLOURS] none installed (not usable)");
+      REXLOG_INFO("[doa4][COLOURS] installed: {} colour slots in the costume library", slots_listed);
+    } else if (colour->outcome == cc::InstallOutcome::kDropped) {
+      REXLOG_WARN("[doa4][COLOURS] none installed: the costume library is not in place, and the {} colour slots were in it",
+                  builtin.size());
+    } else {
+      REXLOG_INFO("[doa4][COLOURS] none installed ({})", vanilla                ? "vanilla mode"
+                                                          : colour->test_unequal ? "the test switch DOA4_COLOURS_TEST_UNEQUAL"
+                                                                                 : "not usable");
     }
+    // Design 5.4: nothing replaces avt.afs entries in a lobby (the observable of ruling C94's census).
+    REXLOG_INFO("[doa4][LIBRARY] avt.afs: {} entries replaced", avt_replaced);
     if (library_ready && !library_installed) fail("the overlays", colour->error.empty() ? colour->extras_error : colour->error);
     // Step 4: the second table, last; from here nothing fails for the library as a whole.
     if (library_installed) {
@@ -2957,20 +2978,16 @@ class DeadOrAlive4App : public rex::ReXApp {
                   fail_why, grew ? " (the moved ptinfo blocks stay, unused)" : "");
       suits_status_.Fail("the costume library is not installed this start (" + fail_step + ": " + fail_why + ")");
     }
-    // The rows: per character her colour rows, then her library rows (D1), only where this process has them on.
+    // The rows: one per list entry (Layout::TableRows: per character her colour slots, then her library costumes, D1),
+    // only where this process has them on. cc::TableExtras is a match process's (ruling C93).
     const cc::TableRowsChoice rows = cc::ChooseTableRows(kind_, vanilla, colour->outcome, colour->test_unequal);
     if (vanilla) REXLOG_INFO("[doa4][VANILLA] tables: no suit rows, no colour rows (the overlays are installed as without it)");
     std::vector<doa4::costumes::Extra> extras;
-    if (rows.colour_rows) extras = cc::TableExtras(colours);
-    std::set<std::string> colour_labels;
-    for (const doa4::costumes::Extra& e : extras) colour_labels.insert(e.label);
-    const size_t colour_rows = extras.size();
-    if (library_installed && rows.offline_suit_rows) {
-      for (doa4::costumes::Extra& e : layout.TableRows(heads)) extras.push_back(std::move(e));
-    }
-    std::array<uint32_t, kCharCount> max_before{}, library_listed{}, library_in{};
+    if (library_installed && rows.offline_suit_rows) extras = layout.TableRows(heads);  // row k is list entry k
+    const auto slot_row = [&](size_t k) { return k < layout.list.size() && is_slot(layout.list[k].costume); };
+    std::array<uint32_t, kCharCount> max_before{}, slots_per{}, library_listed{}, slots_in{}, library_in{};
     for (uint32_t c = 0; c < kCharCount; ++c) max_before[c] = guest_.Read(doa4::costumes::kMaxTable + c);
-    for (size_t i = colour_rows; i < extras.size(); ++i) ++library_listed[extras[i].character];
+    for (size_t k = 0; k < extras.size(); ++k) ++(slot_row(k) ? slots_per : library_listed)[extras[k].character];
     bool any_applied = false;
     std::array<uint8_t, kCharCount> force_models;
     force_models.fill(255);
@@ -2978,25 +2995,28 @@ class DeadOrAlive4App : public rex::ReXApp {
       const doa4::costumes::ApplyResult applied =
           doa4::costumes::Apply(guest_, alloc, extras, {}, doa4::costumes::kMaxCostumesLimit, /*bounded_records=*/true);
       for (const std::string& e : applied.errors) REXLOG_ERROR("[doa4][LIBRARY] {}", e);
-      // Every refused row by name: a colour row with 0.3.8's own line, a library row with its source and label (TableRows
-      // gives one row per list entry, in list order, so row colour_rows + k is list entry k).
-      for (size_t i = 0; i < extras.size(); ++i) {
-        const auto refused = applied.refused.find(extras[i].label);
+      // Every refused row by name: a colour slot with 0.3.8's own line, a library costume with its source and label.
+      for (size_t k = 0; k < extras.size(); ++k) {
+        const auto refused = applied.refused.find(extras[k].label);
         if (refused == applied.refused.end()) continue;
-        if (i < colour_rows) {
-          REXLOG_ERROR("[doa4][COLOURS] {} refused: {}", extras[i].label, refused->second);
+        if (slot_row(k)) {
+          REXLOG_ERROR("[doa4][COLOURS] {} refused: {}", extras[k].label, refused->second);
         } else {
-          const lib::Costume& c = layout.list[i - colour_rows].costume;
+          const lib::Costume& c = layout.list[k].costume;
           REXLOG_ERROR("[doa4][LIBRARY] {}/{} refused: {}", c.source, c.label, refused->second);
         }
       }
-      for (const auto& a : applied.applied) {
-        if (colour_labels.count(a.label)) {
+      // Each Applied back to its row (cc::AppliedRows), so its line and counts follow its list entry.
+      const std::vector<size_t> applied_rows = cc::AppliedRows(extras, applied.applied);
+      for (size_t j = 0; j < applied.applied.size(); ++j) {
+        const doa4::costumes::Applied& a = applied.applied[j];
+        if (slot_row(applied_rows[j])) {
+          if (!a.replaced) ++slots_in[a.character];
           REXLOG_INFO("[doa4][COLOURS] {}: charId {:#x} costume #{} = model {}{}", a.label, a.character, a.costume, a.model,
                       a.replaced ? " (takes over that costume's list entry)" : "");
         } else {
           ++library_in[a.character];
-          if (force_models[a.character] == 255) force_models[a.character] = uint8_t(a.model);  // her first, in D1 order
+          if (force_models[a.character] == 255) force_models[a.character] = uint8_t(a.model);  // her first library one (D8)
           REXLOG_INFO("[doa4][LIBRARY] {}: charId {:#x} costume #{} = model {}", a.label, a.character, a.costume, a.model);
         }
       }
@@ -3034,22 +3054,22 @@ class DeadOrAlive4App : public rex::ReXApp {
       guard = applied.guard;
       any_applied = !applied.applied.empty();
       // Ruling C15: every library costume in the tables is counted in the suit counts (g_suit_costumes gets the same
-      // array), read back from the installed counts. Ruling C77: per character the retail maximum, the library costumes
-      // listed and the new maximum (the select screen's count line may never fire in an attract run).
+      // array), read back from the installed counts. Ruling C77: per character the retail maximum, the colour slots and
+      // library costumes listed, each one's count in the tables (a slot taking over a list entry adds none) and the new
+      // maximum (the select screen's count line may never fire in an attract run).
       const doa4::costumes::SuitCounts counted = doa4::suits::InstalledSuitCounts();
       size_t library_total = 0;
       std::string short_of;
       for (uint32_t c = 0; c < kCharCount; ++c) {
         library_total += library_in[c];
-        uint32_t colour_appended = 0;
-        for (const auto& a : applied.applied) colour_appended += colour_labels.count(a.label) && !a.replaced && a.character == c;
-        if (counted[c] != colour_appended + library_in[c]) {
-          short_of += fmt::format(" charId {:#x} counts {} for {} colour + {} library", c, counted[c], colour_appended, library_in[c]);
+        if (counted[c] != slots_in[c] + library_in[c]) {
+          short_of += fmt::format(" charId {:#x} counts {} for {} colour + {} library", c, counted[c], slots_in[c], library_in[c]);
         }
-        if (library_listed[c]) {
-          REXLOG_INFO("[doa4][LIBRARY] charId {:#x}: max before {} (retail, with the Extras boxes), library costumes listed {}, "
-                      "in the tables {}, new max {}", c,
-                      max_before[c], library_listed[c], library_in[c], guest_.Read(doa4::costumes::kMaxTable + c));
+        if (slots_per[c] || library_listed[c]) {
+          REXLOG_INFO("[doa4][LIBRARY] charId {:#x}: max before {} (retail, with the Extras boxes), colour slots listed {}, "
+                      "library costumes listed {}, in the tables {} colour + {} library, new max {}", c,
+                      max_before[c], slots_per[c], library_listed[c], slots_in[c], library_in[c],
+                      guest_.Read(doa4::costumes::kMaxTable + c));
         }
       }
       if (short_of.empty()) {

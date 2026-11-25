@@ -555,6 +555,31 @@ static void TestRowsByModel() {
   CHECK(m.names[12].empty() && m.names[kVanilla].empty());
 }
 
+// Costume limit plan Task 11: in a lobby the slots reach Apply as library entries (colour_costumes::LibraryEntries ->
+// Order -> TableRows); RowsByModel keeps reading their labels ("colour <name>"). The Applied rows as Apply gives them on
+// the image (cl_base_a's game.log: Alpha #1-#3 = models 2-4, red takes over; Spartan #7-#10 = models 8-11).
+static void TestRowsFromLibraryEntries() {
+  cc::Status s;
+  s.usable = true;
+  for (const cc::SlotDef& d : cc::Slots()) s.slots.push_back({&d, nullptr, false});
+  const std::vector<doa4::library::Entry> entries = cc::LibraryEntries(s);
+  CHECK(entries.size() == 7);
+  static const uint32_t kModel[7] = {2, 3, 4, 8, 9, 10, 11}, kCostume[7] = {1, 2, 3, 7, 8, 9, 10};
+  std::vector<costumes::Applied> applied;
+  for (size_t i = 0; i < entries.size() && i < 7; ++i) {
+    applied.push_back({entries[i].costume.character, kModel[i], kCostume[i], entries[i].costume.label, i == 0});
+  }
+  const ac::RowMap m = ac::RowsByModel(applied);
+  int rows = 0;
+  for (const auto& r : m.by_model) rows += r.has_value() ? 1 : 0;
+  CHECK(rows == 3);
+  CHECK(m.by_model[2].has_value() && m.by_model[2]->refract[0] == 1.4f);
+  CHECK(m.by_model[3].has_value() && m.by_model[3]->refract[2] == 2.55f);
+  CHECK(m.by_model[4].has_value() && m.by_model[4]->refract[1] == 0.6f);
+  CHECK(m.names[2] == "alpha_red" && m.names[3] == "alpha_blue" && m.names[4] == "alpha_lilac");
+  CHECK(!m.by_model[8].has_value() && !m.by_model[11].has_value());
+}
+
 // ---- the process-wide state (the hooks' entry points) -------------------------------------------------------------------
 
 static void TestGlobalNotInstalled() {  // runs first: nothing installed yet in this process
@@ -711,6 +736,7 @@ int main() {
   TestTrailPlayerPast3();
   TestTrailNotInstalled();
   TestRowsByModel();
+  TestRowsFromLibraryEntries();
   TestGlobalInstalled();
   TestHookThread();
   TestThreadNumber();

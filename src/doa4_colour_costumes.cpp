@@ -321,6 +321,66 @@ std::map<std::string, std::map<uint32_t, std::string>> EntryLabels(const Status&
   return out;
 }
 
+namespace {
+
+// A slot as a library costume (ruling C90): the form Task 6 pinned for a colour slot (character, head 0, the body tpr's
+// compiled-in name, size and SHA-1, no other file), so its identity is the approved file's whatever bytes serve it.
+library::Costume SlotCostume(const SlotDef& d) {
+  library::Costume c;
+  c.character = d.character;
+  c.head = 0;
+  c.label = std::string("colour ") + d.name;
+  c.body_tpr = library::File{std::string(d.name) + ".tpr", d.size, d.sha1};
+  c.identity = library::Identity(c);
+  return c;
+}
+
+}  // namespace
+
+std::vector<library::Entry> LibraryEntries(const Status& s) {
+  std::vector<library::Entry> out;
+  if (!s.usable) return out;
+  for (const LoadedSlot& l : s.slots) {
+    library::Entry e;
+    e.costume = SlotCostume(*l.def);
+    e.held = true;  // its file or its stand-in serves it (C90)
+    e.replaces = l.def->replaces;
+    e.retail_cat = l.def->cat_file;
+    out.push_back(std::move(e));
+  }
+  return out;
+}
+
+std::vector<library::Checked> Held(const Status& s) {
+  std::vector<library::Checked> out;
+  if (!s.usable) return out;
+  for (const LoadedSlot& l : s.slots) {
+    library::Checked c;
+    c.costume = SlotCostume(*l.def);
+    c.body_tpr = l.tpr;
+    out.push_back(std::move(c));
+  }
+  return out;
+}
+
+InstallOutcome LobbyOutcome(size_t slots_given, size_t slots_listed, bool library_installed) {
+  if (slots_given == 0) return InstallOutcome::kNotUsable;
+  return library_installed && slots_listed > 0 ? InstallOutcome::kInstalled : InstallOutcome::kDropped;
+}
+
+std::vector<size_t> AppliedRows(const std::vector<costumes::Extra>& rows, const std::vector<costumes::Applied>& applied) {
+  std::vector<size_t> out;
+  out.reserve(applied.size());
+  std::map<uint8_t, size_t> next;  // per character: the first row after her last match
+  for (const costumes::Applied& a : applied) {
+    size_t i = next[a.character];
+    while (i < rows.size() && !(rows[i].character == a.character && rows[i].label == a.label)) ++i;
+    if (i < rows.size()) next[a.character] = i + 1;
+    out.push_back(i);
+  }
+  return out;
+}
+
 AlphaRow AlphaVanilla() { return {{0.9f, 1.0f, 1.0f, 0.4f}, {0.1f, 0.4f, 0.3f, 10.0f}}; }
 
 std::optional<AlphaRow> AlphaRowFor(Slot slot) {

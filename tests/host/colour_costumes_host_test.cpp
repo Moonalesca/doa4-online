@@ -1068,6 +1068,240 @@ static void TestAppendedModelsOnImage() {
   CHECK(costumes::AppendedModels(r.applied) == want);
 }
 
+// ---- the slots as costume library entries (costume limit plan Task 11, design 5.2, rulings C90-C93) --------------------
+
+namespace library = doa4::library;
+
+static std::string HexOf(const std::array<uint8_t, 20>& id) {
+  static const char kHex[] = "0123456789abcdef";
+  std::string out;
+  for (uint8_t b : id) {
+    out += kHex[b >> 4];
+    out += kHex[b & 15];
+  }
+  return out;
+}
+// D5 (src/doa4_library.h:4-8) written out here on its own, for a colour slot (ruling C90): "doa4-costume 1", LF, the
+// character, head 0, the 20 raw bytes of the slot's compiled-in SHA-1; no other file.
+static std::string SlotIdentityHex(const SlotDef& d) {
+  std::vector<uint8_t> bytes;
+  for (const char c : std::string("doa4-costume 1\n")) bytes.push_back(uint8_t(c));
+  bytes.push_back(d.character);
+  bytes.push_back(0);
+  const std::string sha = d.sha1;
+  for (size_t i = 0; i + 1 < sha.size(); i += 2) bytes.push_back(uint8_t(std::stoul(sha.substr(i, 2), nullptr, 16)));
+  return Sha(bytes);
+}
+
+// Ruling C90: every slot is listed and held when the Status is usable, its own file or its stand-in alike; Held serves the
+// bytes LoadedSlot::tpr holds (a slot with a wrong file: its stand-in), paired with its Entry by identity.
+static void TestLibraryEntries() {
+  World w;
+  std::vector<uint8_t> wrong = ColourBytes(2);  // alpha_lilac: the right size, other bytes (only the SHA-1 can tell)
+  wrong[wrong.size() / 2] ^= 0x5A;
+  Write(w.File(2), wrong);
+  FakeGuest g = PlantedGuest();
+  const Status s = Load(TestSlots(), w.colours, w.game, g.guest);
+  // Preconditions: usable, slot 2 served by its stand-in, the others by their files, and the stand-in's bytes differ from
+  // both the wrong file's and the approved file's.
+  CHECK(s.usable && s.slots.size() == kSlotCount);
+  CHECK(s.slots.size() == kSlotCount && s.slots[2].stand_in && !s.slots[0].stand_in && !s.slots[3].stand_in);
+  CHECK(StandInFor(2) != wrong && StandInFor(2) != ColourBytes(2));
+  const std::vector<library::Entry> entries = LibraryEntries(s);
+  CHECK(entries.size() == kSlotCount);
+  std::set<std::array<uint8_t, 20>> identities;
+  for (size_t i = 0; i < kSlotCount && i < entries.size(); ++i) {
+    const SlotDef& d = TestSlots()[i];
+    const library::Entry& e = entries[i];
+    CHECK(e.held);  // slot 2 too: its stand-in serves it (C90)
+    CHECK(e.replaces == d.replaces);
+    CHECK(e.retail_cat == d.cat_file);
+    CHECK(e.costume.character == d.character);
+    CHECK(e.costume.head == 0);
+    CHECK(e.costume.label == std::string("colour ") + d.name);
+    CHECK(e.costume.source.empty());
+    CHECK(e.costume.body_tpr.name == std::string(d.name) + ".tpr");
+    CHECK(e.costume.body_tpr.size == d.size && e.costume.body_tpr.sha1 == d.sha1);
+    CHECK(!e.costume.body_cat && !e.costume.part_tpr && !e.costume.part_cat);
+    CHECK(HexOf(e.costume.identity) == SlotIdentityHex(d));  // the compiled-in SHA-1, also for slot 2
+    identities.insert(e.costume.identity);
+  }
+  CHECK(identities.size() == kSlotCount);
+  // The ledger's values (kLedger above): Alpha red takes over costume 1, the others append; Alpha's records keep her retail
+  // cat 428, each Spartan slot its built-on slot's cat (440, 446, 438, 448), never its own tpr file number.
+  if (entries.size() == kSlotCount) {
+    CHECK(entries[0].replaces == 1 && entries[1].replaces == -1 && entries[2].replaces == -1);
+    CHECK(entries[0].retail_cat == 428 && entries[1].retail_cat == 428 && entries[2].retail_cat == 428);
+    CHECK(entries[3].retail_cat == 440 && entries[4].retail_cat == 446 && entries[5].retail_cat == 438 &&
+          entries[6].retail_cat == 448);
+    for (size_t i = 3; i < kSlotCount; ++i) CHECK(entries[i].replaces == -1 && entries[i].retail_cat != TestSlots()[i].tpr_file);
+  }
+  // Held: one source per slot, the same costume as its Entry; slot 2's reads its stand-in's bytes, not the wrong file's.
+  const std::vector<library::Checked> held = Held(s);
+  CHECK(held.size() == kSlotCount);
+  for (size_t i = 0; i < kSlotCount && i < held.size() && i < entries.size(); ++i) {
+    const library::Checked& h = held[i];
+    CHECK(h.costume.identity == entries[i].costume.identity);
+    CHECK(h.costume.label == entries[i].costume.label && h.costume.source.empty());
+    CHECK(!h.body_cat && !h.part_tpr && !h.part_cat);
+    CHECK(Holds(h.body_tpr, i == 2 ? StandInFor(2) : ColourBytes(i)));
+  }
+  if (held.size() == kSlotCount) CHECK(!Holds(held[2].body_tpr, wrong) && !Holds(held[2].body_tpr, ColourBytes(2)));
+  // Through Order and AppendedEntries (the lobby's step 2): each slot's body tpr at 4k carries those bytes, nothing else.
+  const library::Layout layout = library::Order(entries, {});
+  CHECK(layout.list.size() == kSlotCount && layout.refused.empty());
+  const std::vector<afs::Appended> appended = layout.AppendedEntries(held);
+  CHECK(appended.size() == 4 * kSlotCount);
+  for (size_t k = 0; k < kSlotCount && 4 * k + 3 < appended.size(); ++k) {
+    CHECK(Holds(appended[4 * k].data, k == 2 ? StandInFor(2) : ColourBytes(k)));
+    CHECK(!appended[4 * k + 1].data && !appended[4 * k + 2].data && !appended[4 * k + 3].data);
+  }
+  // No folder at all: every slot served by its stand-in, all seven listed and held.
+  World none;
+  const Status all_stand_in = Load(TestSlots(), none.root / "no_such_folder", none.game, g.guest);
+  CHECK(all_stand_in.usable);
+  const std::vector<library::Entry> e2 = LibraryEntries(all_stand_in);
+  const std::vector<library::Checked> h2 = Held(all_stand_in);
+  CHECK(e2.size() == kSlotCount && h2.size() == kSlotCount);
+  for (size_t i = 0; i < kSlotCount && i < e2.size() && i < h2.size(); ++i) {
+    CHECK(e2[i].held && Holds(h2[i].body_tpr, StandInFor(i)));
+  }
+}
+
+// Design 8: "A needed stand-in cannot be read | No colour slots installed": usable false lists nothing, although the
+// Status still names every slot.
+static void TestLibraryEntriesNotUsable() {
+  World nochr(48, false);
+  FakeGuest g = PlantedGuest();
+  const Status u = Load(TestSlots(), nochr.root / "none", nochr.game, g.guest);
+  CHECK(!u.usable && u.slots.size() == kSlotCount);  // precondition: only `usable` says no
+  CHECK(LibraryEntries(u).empty());
+  CHECK(Held(u).empty());
+  CHECK(LibraryEntries(Status{}).empty() && Held(Status{}).empty());
+}
+
+// Ruling C92: the colour outcome of a lobby process.
+static void TestLobbyOutcome() {
+  using O = InstallOutcome;
+  CHECK(LobbyOutcome(0, 0, false) == O::kNotUsable);
+  CHECK(LobbyOutcome(0, 0, true) == O::kNotUsable);  // a library with no slots given: the slots were not usable
+  CHECK(LobbyOutcome(7, 7, true) == O::kInstalled);
+  CHECK(LobbyOutcome(7, 3, true) == O::kInstalled);
+  CHECK(LobbyOutcome(7, 7, false) == O::kDropped);  // the library failed: the slots went with it
+  CHECK(LobbyOutcome(7, 0, true) == O::kDropped);   // installed, but Order listed none of them
+  CHECK(LobbyOutcome(7, 0, false) == O::kDropped);
+  // MustRefuse never refuses a lobby, whatever the outcome (unchanged).
+  for (const O o : {O::kInstalled, O::kDropped, O::kNotUsable, O::kFailed}) CHECK(!MustRefuse(ProcessKind::kLobby, o));
+}
+
+// Ruling C93's routing: each Applied row back to the row it came from (Apply: characters ascending, her rows in order,
+// refused ones left out). Labels repeat inside a character and across characters.
+static void TestAppliedRows() {
+  const auto row = [](uint8_t c, const char* label) {
+    costumes::Extra x;
+    x.character = c;
+    x.label = label;
+    return x;
+  };
+  const auto app = [](uint8_t c, const char* label) {
+    costumes::Applied a;
+    a.character = c;
+    a.label = label;
+    return a;
+  };
+  // Rows: c5 "dup", c5 "dup", c7 "dup", c7 "b".
+  const std::vector<costumes::Extra> rows = {row(5, "dup"), row(5, "dup"), row(7, "dup"), row(7, "b")};
+  CHECK((AppliedRows(rows, {app(5, "dup"), app(5, "dup"), app(7, "dup"), app(7, "b")}) == std::vector<size_t>{0, 1, 2, 3}));
+  // Character 5's rows refused (none applied): c7's "dup" is row 2, never row 0.
+  CHECK((AppliedRows(rows, {app(7, "dup"), app(7, "b")}) == std::vector<size_t>{2, 3}));
+  // c7's "dup" refused: "b" is row 3.
+  CHECK((AppliedRows(rows, {app(5, "dup"), app(7, "b")}) == std::vector<size_t>{0, 3}));
+  // An Applied with no row: rows.size().
+  CHECK((AppliedRows(rows, {app(9, "dup")}) == std::vector<size_t>{4}));
+  CHECK(AppliedRows(rows, {}).empty());
+}
+
+// On the image, the lobby's rows (Order + TableRows) through Apply as the lobby calls it (bounded records, ruling C64):
+// Alpha red takes over COS. 2's list entry (model 2) and her maximum grows by blue and lilac only; Spartan has four more;
+// a character with colour slots and a library costume lists the slots first.
+static void TestLibraryRowsOnImage() {
+  World w;
+  FakeGuest planted = PlantedGuest();
+  const Status colours = Load(TestSlots(), w.colours, w.game, planted.guest);
+  CHECK(colours.usable);
+  const FakeGuest image = ImageGuest();
+  const doa4::costume_lists::Tables alpha_was = doa4::costume_lists::Read(image.guest, 16);
+  const doa4::costume_lists::Tables spartan_was = doa4::costume_lists::Read(image.guest, 18);
+  CHECK(image.guest.Read(alpha_was.variants) == 1);  // precondition: her COS. 1 has one variant, so COS. 2 is list index 1
+  const uint32_t red_index = image.guest.Read(alpha_was.variants);
+  {
+    const library::Layout layout = library::Order(LibraryEntries(colours), {});
+    const std::vector<costumes::Extra> rows = layout.TableRows({});
+    CHECK(rows.size() == kSlotCount);
+    FakeGuest g = ImageGuest();
+    const costumes::ApplyResult r =
+        costumes::Apply(g.guest, g.alloc, rows, {}, costumes::kMaxCostumesLimit, /*bounded_records=*/true);
+    CHECK(r.applied.size() == kSlotCount && r.refused.empty() && r.errors.empty());
+    // As cl_base_a's game.log: Alpha #1-#3 = models 2-4 (red takes over), Spartan #7-#10 = models 8-11.
+    static const uint32_t kModel[kSlotCount] = {2, 3, 4, 8, 9, 10, 11};
+    static const uint32_t kCostume[kSlotCount] = {1, 2, 3, 7, 8, 9, 10};
+    for (size_t i = 0; i < kSlotCount && i < r.applied.size(); ++i) {
+      const costumes::Applied& a = r.applied[i];
+      CHECK(a.label == std::string("colour ") + Slots()[i].name);
+      CHECK(a.character == Slots()[i].character && a.model == kModel[i] && a.costume == kCostume[i]);
+      CHECK(a.replaced == (i == 0));
+    }
+    const doa4::costume_lists::Tables alpha = doa4::costume_lists::Read(g.guest, 16);
+    const doa4::costume_lists::Tables spartan = doa4::costume_lists::Read(g.guest, 18);
+    CHECK(g.guest.Read(alpha.list + red_index) == 2);       // COS. 2's list entry is the red model
+    CHECK(alpha.maximum == alpha_was.maximum + 2);          // blue and lilac; red adds no costume
+    CHECK(spartan.maximum == spartan_was.maximum + 4);
+    // Red's record: the library's file number for k 0 (D2), Alpha's retail cat, no part.
+    const uint32_t block = g.guest.ReadBe32(costumes::kModelTable + 8 * 16 + 4);
+    const auto be16 = [&](uint32_t at) { return uint32_t(g.guest.Read(at)) << 8 | g.guest.Read(at + 1); };
+    CHECK(be16(block + 8 * 2) == 1640 && be16(block + 8 * 2 + 2) == 428);
+    CHECK(be16(block + 8 * 2 + 4) == 0xFFFF && be16(block + 8 * 2 + 6) == 0xFFFF);
+    // Every Applied maps back to its row (the routing the lobby keys its lines on), each a builtin entry.
+    const std::vector<size_t> at = AppliedRows(rows, r.applied);
+    CHECK((at == std::vector<size_t>{0, 1, 2, 3, 4, 5, 6}));
+    for (const size_t k : at) CHECK(k < layout.list.size() && layout.list[k].costume.source.empty());
+  }
+  {
+    // One library costume of Alpha's (her own head, so no head list is read): it follows her three slots (D1).
+    library::Checked mine;
+    mine.costume.character = 16;
+    mine.costume.head = library::kOwnHead;
+    mine.costume.label = "lib_alpha";
+    mine.costume.source = "src";
+    mine.costume.body_tpr = {"b.tpr", 100, std::string(40, '1')};
+    mine.costume.body_cat = library::File{"b.cat", 100, std::string(40, '2')};
+    mine.costume.part_tpr = library::File{"p.tpr", 100, std::string(40, '3')};
+    mine.costume.part_cat = library::File{"p.cat", 100, std::string(40, '4')};
+    mine.costume.identity = library::Identity(mine.costume);
+    const library::Layout layout = library::Order(LibraryEntries(colours), {mine});
+    CHECK(layout.list.size() == kSlotCount + 1 && layout.refused.empty());
+    static const char* kOrder[kSlotCount + 1] = {"colour alpha_red", "colour alpha_blue", "colour alpha_lilac", "lib_alpha",
+                                                 "colour spartan_h3_pink", "colour spartan_h3_orchid",
+                                                 "colour spartan_h2_orange", "colour spartan_h2_cyan"};
+    for (size_t k = 0; k < layout.list.size() && k < kSlotCount + 1; ++k) CHECK(layout.list[k].costume.label == kOrder[k]);
+    const std::vector<costumes::Extra> rows = layout.TableRows({});
+    FakeGuest g = ImageGuest();
+    const costumes::ApplyResult r =
+        costumes::Apply(g.guest, g.alloc, rows, {}, costumes::kMaxCostumesLimit, /*bounded_records=*/true);
+    CHECK(r.applied.size() == kSlotCount + 1 && r.refused.empty());
+    if (r.applied.size() == kSlotCount + 1) {
+      CHECK(r.applied[3].label == "lib_alpha" && r.applied[3].costume == 4 && r.applied[3].model == 5);
+      CHECK(r.applied[0].replaced && r.applied[0].model == 2);
+    }
+    CHECK(doa4::costume_lists::Read(g.guest, 16).maximum == alpha_was.maximum + 3);
+    const std::vector<size_t> at = AppliedRows(rows, r.applied);
+    CHECK((at == std::vector<size_t>{0, 1, 2, 3, 4, 5, 6, 7}));
+    size_t builtin = 0;
+    for (const size_t k : at) builtin += k < layout.list.size() && layout.list[k].costume.source.empty() ? 1 : 0;
+    CHECK(builtin == kSlotCount);
+  }
+}
+
 static bool PrintableAscii(const std::string& s) {
   return std::all_of(s.begin(), s.end(), [](char c) { return uint8_t(c) >= 0x20 && uint8_t(c) < 0x7F; });
 }
@@ -2895,6 +3129,10 @@ int main() {
   TestThreadsSameResult();
   TestManifestKeepsGoodNames();
   TestMakeTempTag();
+  TestLibraryEntries();
+  TestLibraryEntriesNotUsable();
+  TestLobbyOutcome();
+  TestAppliedRows();
 
   if (image) {
     g_image = &*image;
@@ -2902,6 +3140,7 @@ int main() {
     TestSourcesOnImage();
     TestNotInstalledNoRecords();
     TestAppendedModelsOnImage();
+    TestLibraryRowsOnImage();
   } else if (doa4_test::ReportNoImage("slot table on the image", why)) {
     ++g_checks;
     ++g_failures;
