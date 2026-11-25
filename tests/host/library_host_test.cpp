@@ -964,6 +964,48 @@ static void TestLoadLegacy() {
   CHECK(l4.costumes.empty() && l4.skipped.empty());
 }
 
+// Fix round 1: a folder name that cannot be converted to UTF-8 (Windows: an unpaired surrogate) or holds a control byte
+// (POSIX: a newline) is skipped as "unsafe folder name", echoed with '?' for each such unit, and Load does not throw.
+static void TestLoadNames() {
+  const fs::path user = g_root / "names";
+  const fs::path costumes = user / "costumes";
+  const fs::path ok = costumes / "ok";
+  WriteText(ok / "manifest.txt", kHeader + GoodLine(ok, 3, "0", "g"));
+#if defined(_WIN32)
+  const fs::path odd = costumes / (std::wstring(1, wchar_t(0xD800)) + L"x");  // an unpaired high surrogate
+  const std::string want = "?x: unsafe folder name";
+  // Names that do convert, built at run time: U+3042 (three UTF-8 bytes) and U+1F600 (a surrogate pair, four bytes).
+  // Both are unsafe names, echoed as their UTF-8 bytes; they sort after "ok" by those bytes.
+  const std::wstring kana(1, wchar_t(0x3042));
+  const std::wstring smile = std::wstring(1, wchar_t(0xD83D)) + wchar_t(0xDE00);
+  for (const std::wstring& name : {kana, smile}) {
+    fs::create_directories(costumes / name);
+    WriteText(costumes / name / "manifest.txt", kHeader);
+  }
+  const std::string kana8{char(0xE3), char(0x81), char(0x82)};
+  const std::string smile8{char(0xF0), char(0x9F), char(0x98), char(0x80)};
+  const std::vector<std::string> want_all = {want, kana8 + ": unsafe folder name", smile8 + ": unsafe folder name"};
+#else
+  const fs::path odd = costumes / (std::string("a") + char(10) + "b");  // a newline in the name
+  const std::string want = "a?b: unsafe folder name";
+  const std::vector<std::string> want_all = {want};
+#endif
+  std::error_code ec;
+  fs::create_directories(odd, ec);
+  CHECK(!ec && fs::is_directory(odd, ec));  // fixture precondition: the folder exists
+  WriteText(odd / "manifest.txt", kHeader + GoodLine(odd, 3, "0", "g"));
+  std::printf("library load names: calling Load\n");
+  std::fflush(stdout);
+  const Loaded l = Load(user, TestHeads);
+  CheckLines("load names: skipped", l.skipped, want_all);
+  CheckLines("load names: costumes", Names(l), {"ok/g"});
+  bool clean = true;
+  for (const std::string& line : l.skipped) {
+    for (char ch : line) clean = clean && uint8_t(ch) >= 0x20 && uint8_t(ch) != 0x7F;
+  }
+  CHECK(clean);
+}
+
 // While the Loaded lives, its files cannot be opened for writing (Windows: FileSource shares for reading only).
 static void TestLoadHolds() {
 #if defined(_WIN32)  // the share mode is Windows': POSIX has no mandatory open lock
@@ -1010,6 +1052,7 @@ static void TestLoad() {
   TestLoadSources();
   TestLoadCostumes();
   TestLoadLegacy();
+  TestLoadNames();
   TestLoadHolds();
   fs::remove_all(g_root, ec);
   CHECK(!ec);  // every Loaded is gone, so nothing is held

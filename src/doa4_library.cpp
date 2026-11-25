@@ -10,7 +10,6 @@
 #include "doa4_costumes.h"
 #include "doa4_gamefiles.h"
 #include "doa4_suits.h"
-#include "doa4_utf8.h"
 
 namespace doa4::library {
 
@@ -230,6 +229,49 @@ std::string CheckCharacter(uint32_t character) {
   return {};
 }
 
+// A source folder's name as UTF-8 text, by a conversion that cannot fail or throw (path::u8string can throw on Windows
+// for a name holding an unpaired UTF-16 surrogate, which NTFS allows). Windows: the UTF-16 name converted here, each
+// unpaired surrogate becoming '?'. Elsewhere: the name's bytes as they are. Then each byte below 0x20 and 0x7F becomes
+// '?', so a skip line carries no control byte. '?' is not a suits::SafeFileName character, so a name that needed any
+// replacement is never a safe one.
+std::string SourceName(const std::filesystem::path& name) {
+  std::string out;
+#if defined(_WIN32)
+  const std::wstring& w = name.native();
+  for (size_t i = 0; i < w.size(); ++i) {
+    uint32_t c = uint16_t(w[i]);
+    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < w.size() && uint16_t(w[i + 1]) >= 0xDC00 && uint16_t(w[i + 1]) <= 0xDFFF) {
+      c = 0x10000 + ((c - 0xD800) << 10) + (uint16_t(w[i + 1]) - 0xDC00);
+      ++i;
+    } else if (c >= 0xD800 && c <= 0xDFFF) {
+      out += '?';
+      continue;
+    }
+    if (c < 0x80) {
+      out += char(c);
+    } else if (c < 0x800) {
+      out += char(0xC0 | c >> 6);
+      out += char(0x80 | (c & 0x3F));
+    } else if (c < 0x10000) {
+      out += char(0xE0 | c >> 12);
+      out += char(0x80 | (c >> 6 & 0x3F));
+      out += char(0x80 | (c & 0x3F));
+    } else {
+      out += char(0xF0 | c >> 18);
+      out += char(0x80 | (c >> 12 & 0x3F));
+      out += char(0x80 | (c >> 6 & 0x3F));
+      out += char(0x80 | (c & 0x3F));
+    }
+  }
+#else
+  out = name.native();
+#endif
+  for (char& ch : out) {
+    if (uint8_t(ch) < 0x20 || uint8_t(ch) == 0x7F) ch = '?';
+  }
+  return out;
+}
+
 // A source folder's manifest.txt as text; false with *why set when there is none or it cannot be read.
 bool ReadManifest(const std::filesystem::path& folder, std::string* text, std::string* why) {
   const std::filesystem::path path = folder / "manifest.txt";
@@ -338,7 +380,7 @@ Loaded Load(const std::filesystem::path& user_data, const std::function<std::vec
   if (!std::filesystem::is_directory(root, ec)) return loaded;
   std::vector<std::pair<std::string, std::filesystem::path>> sources;
   for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-    sources.emplace_back(Utf8(it->path().filename()), it->path());
+    sources.emplace_back(SourceName(it->path().filename()), it->path());
   }
   std::sort(sources.begin(), sources.end());
   for (const auto& [name, folder] : sources) {
