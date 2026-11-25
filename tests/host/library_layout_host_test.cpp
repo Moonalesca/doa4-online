@@ -295,6 +295,21 @@ static void TestTwoPcs() {
   CHECK(r_every == want_rows);
   if (r_every != want_rows) PrintList("rows", r_every);
   CHECK(r_every == r_none);
+  // No heads function bound: counted as an empty head list for every character, so a retail-head costume names no part
+  // (C52's "any other index"); own-head and colour rows do not ask for heads and stay as they are. Never throws.
+  const std::vector<std::string> want_unbound = {
+      "3 1640 1641 1642 1643 -1 own3",           "3 1644 1645 65535 65535 -1 hd3",
+      "5 1648 1649 65535 65535 -1 bad5",         "7 1652 1653 65535 65535 -1 tina7",
+      "16 1656 902 65535 65535 1 colour alpha red", "16 1660 904 65535 65535 -1 colour alpha blue",
+      "16 1664 1665 1666 1667 -1 own16"};
+  std::vector<std::string> r_unbound;
+  try {
+    r_unbound = Rows(every.TableRows({}));
+  } catch (...) {
+    r_unbound = {"threw"};
+  }
+  CHECK(r_unbound == want_unbound);
+  if (r_unbound != want_unbound) PrintList("rows, no heads function", r_unbound);
 
   // Appended entries: same size; null everywhere on the PC that holds nothing, data exactly where the held side has files.
   std::vector<Checked> held = t.loaded;
@@ -453,11 +468,19 @@ static void TestRefusals() {
     d.costume.label = "d";
     loaded.insert(loaded.begin() + 1, d);
     loaded.insert(loaded.begin(), z);
+    // Two more PAST the limit: C53's reason order (zero identity, then repeat, then no number) names them by their identity
+    // reason, never "no file number left".
+    Checked z2 = z, d2 = d;
+    z2.costume.label = "z2";
+    d2.costume.label = "d2";
+    loaded.push_back(z2);
+    loaded.push_back(d2);
     const Layout l = lib::Order({}, loaded);
     CHECK(l.list.size() == 15973);
     CHECK(l.refused == (std::vector<std::string>{"z: its identity could not be computed", "d: the same costume as n0",
-                                                 "n15973: no file number left", "n15974: no file number left"}));
-    if (l.refused.size() != 4) PrintList("refused", l.refused);
+                                                 "n15973: no file number left", "n15974: no file number left",
+                                                 "z2: its identity could not be computed", "d2: the same costume as n0"}));
+    if (l.refused.size() != 6) PrintList("refused", l.refused);
     const std::vector<Extra> rows = l.TableRows(TestHeads);
     CHECK(rows.size() == 15973 && RowText(rows.back()) == "0 65528 65529 65530 65531 -1 n15972");
     CHECK(rows.size() == 15973 && RowText(rows[15971]) == "0 65524 65525 65526 65527 -1 n15971");

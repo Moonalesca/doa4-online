@@ -35,7 +35,7 @@ struct Entry {                       // one costume of the list a process runs w
 
 struct Layout {
   std::vector<Entry> list;                        // D1's order
-  std::vector<std::string> refused;               // "<label>: <why>" (a repeated identity, a limit)
+  std::vector<std::string> refused;               // Order's refusals, in D1 order (the lines and reasons: see Order)
   uint32_t FileNumber(size_t k, uint32_t j) const { return 1640 + 4 * uint32_t(k) + j; }   // D2
 
   // 4 * list.size() rows of file_rows::RowBytes(archive, first_entry + i), for every entry held or not. Empty when the list

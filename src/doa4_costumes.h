@@ -117,7 +117,8 @@ struct Applied {
   std::string label;
   bool replaced = false;  // an Extra that took the list entry of costume `costume` (no costume was added)
 };
-// A colour costume put in by Apply before the suits (doa4_colour_costumes): its record is {body_tpr, body_cat, 0xFFFF, 0xFFFF}.
+// A costume put in by Apply before the suits: a colour costume (doa4_colour_costumes) or a library costume's row
+// (doa4_library_layout.h TableRows). Its record is {body_tpr, body_cat, 0xFFFF, 0xFFFF} until Task 9 writes part_tpr, part_cat.
 struct Extra {
   uint8_t character = 0;
   uint16_t body_tpr = 0, body_cat = 0;  // the record is {body_tpr, body_cat, part_tpr, part_cat} once Task 9 writes the part
