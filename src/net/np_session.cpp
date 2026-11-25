@@ -68,6 +68,7 @@
 #include "np_gekko.h"
 #include "np_rules.h"
 #include "np_selftest.h"
+#include "np_trace.h"
 #include "np_transport.h"
 
 #if defined(_WIN32)
@@ -119,10 +120,12 @@ constexpr uint32_t kMtState = 0x833F7600;  // DOA4_NP_FORCE_DESYNC flips a byte 
 enum class Mode { kOff, kRecord, kReplay, kOnline };
 
 struct Job {
-  enum Kind { kShot, kDump, kHeap } kind;
+  enum Kind { kShot, kDump, kHeap, kTrace } kind;
   uint32_t frame;
   std::vector<uint8_t> bytes;  // kDump, kHeap
   std::string index;           // kHeap: one line per region in bytes, "base size allocation_base allocation_size"
+  std::vector<trace::Row> rows;  // kTrace: the ring's rows, oldest first
+  std::string name;              // kTrace: the file name (trace::FileName)
 };
 
 // One packet of the game thread's GekkoNet traffic (carry 2f): the ring is dumped on every reported hold and every
@@ -262,6 +265,18 @@ struct State {
   std::condition_variable watch_cv;
   bool watch_stop = false;
 
+  // The session trace (F8 mark + session trace, np_trace.h): only the trace files read it; nothing in it is sent, hashed
+  // or read back by the game. trace_ring is set once in StartOnline before `running`, and is null in every other mode:
+  // the guard of every trace path. trace_mu guards the ring, the marks and trace_ended, and nothing else is done while
+  // it is held (no Log, no Enqueue).
+  std::unique_ptr<trace::Ring> trace_ring;
+  std::timed_mutex trace_mu;
+  trace::Marks trace_marks;                  // under trace_mu
+  bool trace_ended = false;                  // under trace_mu: the end file was taken; no row is pushed after it
+  std::atomic<uint32_t> trace_requests{0};   // F8 presses and the test switch (any thread adds, the game thread takes)
+  uint32_t trace_prev_holds = 0;             // game thread: r.holds at the last row
+  std::vector<uint32_t> test_mark_frames;    // DOA4_NP_TEST_MARK=f,f,... (online, test dir only; game thread)
+
   // A game-requested exit() (HalReturnToFirmware, "return to the dashboard": sdk xboxkrnl_hal.cpp:34)
   // runs the static destructors without OnShutdown, so the writer may still be joinable here, and a
   // joinable std::thread's destructor calls std::terminate. Detach it: the process is going away.
@@ -274,6 +289,7 @@ struct State {
     (void)live.release();
     (void)gk.release();
     (void)ex.release();
+    (void)trace_ring.release();  // the game thread may still be pushing into it
   }
 };
 
@@ -469,13 +485,41 @@ int64_t UnixMs() {
       .count();
 }
 
-void Enqueue(Job job) {
+// False (nothing queued) once Shutdown has stopped the writer; the trace paths log it, the other callers queue before then.
+bool Enqueue(Job job) {
   State& s = S();
   {
     std::lock_guard lk(s.job_mu);
+    if (s.stop) return false;
     s.jobs.push_back(std::move(job));
   }
   s.job_cv.notify_one();
+  return true;
+}
+
+// The session end's trace file (trace_end_f<F>.csv): the ring as it stands, a mark still waiting for its own file
+// included (Marks::TakePendingForEnd). Called once per online session by EndOnline (game thread, at a hook or from
+// Abort) or by Shutdown (UI thread), before Shutdown stops the writer; the first call wins (trace_ended). The lock wait
+// is bounded: a ring held for 100 ms is skipped with a line, so a game thread stopped inside Push never holds up the exit.
+void EndTrace(State& s) {
+  if (!s.trace_ring) return;
+  std::vector<trace::Row> rows;
+  {
+    std::unique_lock lk(s.trace_mu, std::defer_lock);
+    if (!lk.try_lock_for(std::chrono::milliseconds(100))) {  // not owned: Log takes only log_mu
+      Log("trace at the session end skipped: the ring was busy");
+      return;
+    }
+    if (s.trace_ended) return;
+    s.trace_ended = true;
+    (void)s.trace_marks.TakePendingForEnd();
+    rows = s.trace_ring->Oldest();
+  }
+  if (rows.empty()) return;
+  const uint32_t frame = rows.back().frame;
+  const std::string name = trace::FileName(frame, true);
+  if (!Enqueue(Job{Job::kTrace, frame, {}, {}, std::move(rows), name}))
+    Log("trace " + name + " not written: the session writer had stopped");
 }
 
 // DOA4_NP_TEST_MIXED_OFF=sync,slot (test dir only): a mixed session without the generator's resync, or without the load slots' fix (doa4_costumes.h),
@@ -622,6 +666,9 @@ void WriterLoop() {
       idx << job.index;
       Log("heap dump " + std::to_string(job.frame) + " (" + std::to_string(job.bytes.size()) + " bytes)" +
           (out && idx ? " saved" : " FAILED"));
+    } else if (job.kind == Job::kTrace) {
+      const std::string err = trace::WriteFile(s.dir / job.name, trace::Csv(job.rows));
+      Log(err.empty() ? trace::SavedLine(job.name, job.rows) : "trace FAILED: " + job.name + ": " + err);
     } else {
       char name[40];
       std::snprintf(name, sizeof(name), "data_%06u.bin", job.frame);
@@ -985,6 +1032,7 @@ void EndOnline(State& s, const live::FrameResult& r, bool at_hook, bool by_abort
   LogGeneratorSync(s);
   Log("fight gate open on " + std::to_string(s.gate_open_frames.load()) + " frames");
   LogDraws();  // the session's end
+  EndTrace(s);  // the end's trace file, while the writer runs
   Event(s, UnixMs(), "session ended at frame " + std::to_string(f) + ": " + reason);
   if (r.end == live::End::kDesync) Log("desync: " + r.why + " (a dump of .data was queued)");
   // the Leave to the peer (lobby channel, sent 3 times by the lobby); on a desync too (carry 2i: a lossy link can drop
@@ -1351,6 +1399,14 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
     if (s.heap_dump) EnqueueHeapDump(f);
   }
   if ((f % 15) == 0) PollRequests(s, f);
+  // DOA4_NP_TEST_MARK (test dir only): an F8 press at each listed frame, through the same request as the key
+  while (!s.test_mark_frames.empty() && s.test_mark_frames.front() <= f) {
+    if (s.test_mark_frames.front() == f) {
+      Log("adiag: MARK - test switch DOA4_NP_TEST_MARK at frame " + std::to_string(f));
+      RequestTraceMark();
+    }
+    s.test_mark_frames.erase(s.test_mark_frames.begin());
+  }
   static const std::string force = TestDirEnv("DOA4_NP_FORCE_DESYNC");
   if (!force.empty() && std::strtoul(force.c_str(), nullptr, 10) == f) {
     base[kMtState + 100] ^= 0x01;
@@ -1452,15 +1508,16 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
     s.max_period_us = std::max(s.max_period_us, period);
   }
   // Audio diagnostics: a line for every frame slower than 30 ms or with an output dropout since the last hook.
+  uint64_t new_fills = 0;  // outside the block: the trace row below reads both
+  uint32_t depth = 0;
   {
     uint64_t fills = 0;
-    uint32_t depth = 0;
     rex_audio_out_stats(&fills, &depth);
     if (!s.adiag_init) {
       s.adiag_init = true;
       s.adiag_fills = fills;
     }
-    const uint64_t new_fills = fills - s.adiag_fills;
+    new_fills = fills - s.adiag_fills;
     s.adiag_fills = fills;
     s.adiag_window_fills += new_fills;
     s.adiag_window_min_depth = std::min(s.adiag_window_min_depth, depth);
@@ -1480,6 +1537,52 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
       Log(line);
     }
     s.adiag_prev_hook_us = t1 - t0;
+  }
+  // The trace row (np_trace.h): this frame's times and pads into the ring, an F8 request taken, and a file queued when
+  // one is due. Guest memory is read only at base[kFightState]; nothing here is sent, hashed or written back.
+  if (s.trace_ring) {
+    trace::Row row;
+    row.frame = f;
+    row.period_us = s.last_frame_qpc ? trace::ClampUs(t0 - double(s.last_frame_qpc)) : 0;
+    row.det_us = trace::ClampUs(det_us);
+    row.wait_us = trace::ClampUs(wait);
+    row.net_us = trace::ClampUs(net);
+    row.pacer_us = trace::ClampUs(pacer);
+    row.hook_us = trace::ClampUs(hook);
+    row.hash_us = trace::ClampUs(hash);
+    row.ahead_centi = trace::Centi(ahead);
+    row.ping_us = trace::ClampUs(double(s.live->ping_ms()) * 1000);
+    row.delay = s.ho.delay;
+    row.holds = r.holds - s.trace_prev_holds;
+    s.trace_prev_holds = r.holds;
+    row.out_silence = uint32_t(std::min<uint64_t>(new_fills, UINT32_MAX));
+    row.out_depth = depth;
+    row.fight_state = base[kFightState];
+    row.pad_buttons = local.buttons;  // as sent (after TitleMaskLocalPad)
+    row.pad_lt = local.lt;
+    row.pad_rt = local.rt;
+    row.pad_lx = local.lx;
+    row.pad_ly = local.ly;
+    row.p0_buttons = r.input.pad[0].buttons;
+    row.p1_buttons = r.input.pad[1].buttons;
+    const bool requested = s.trace_requests.exchange(0) > 0;
+    trace::Step step;
+    std::vector<trace::Row> rows;  // allocated only when a file is due
+    {
+      std::lock_guard lk(s.trace_mu);
+      if (!s.trace_ended) {
+        step = s.trace_marks.Next(f, requested);
+        row.mark = step.mark_row ? 1 : 0;
+        s.trace_ring->Push(row);
+        if (step.write) rows = s.trace_ring->Oldest();
+      }
+    }
+    if (step.limit_line) Log("trace limit reached: 20 files in this session; F8 marks still go into np_log and the end file");
+    if (step.write) {
+      const std::string name = trace::FileName(step.file_frame, false);
+      if (!Enqueue(Job{Job::kTrace, step.file_frame, {}, {}, std::move(rows), name}))
+        Log("trace " + name + " not written: the session writer had stopped");
+    }
   }
   s.last_frame_qpc = int64_t(t0);
   {
@@ -1800,6 +1903,8 @@ void StartOnline(Host host) {
   OpenHashFiles(s);
   OpenFieldLog(s, TestDirEnv("DOA4_NP_TEST_FIELDS"));
   det::Start(s.seed, s.dir);
+  s.test_mark_frames = FrameList(TestDirEnv("DOA4_NP_TEST_MARK"));
+  s.trace_ring = std::make_unique<trace::Ring>(trace::kRows);  // before `running`: F8 requests count from then on
   s.running.store(true);
   s.watch = std::thread(WatchLoop);
   g_active.store(true, std::memory_order_release);
@@ -1972,6 +2077,11 @@ std::optional<doa4::suits::bust::AgeSetting> SessionBust() {
 bool BannerWaiting() { return S().banner_shown.load(); }
 
 int32_t SessionFrame() { return S().session_frame.load(); }
+
+void RequestTraceMark() {
+  State& s = S();
+  if (s.running.load() && !s.ended.load()) s.trace_requests.fetch_add(1);
+}
 
 bool SessionRefused() { return S().refused.load(); }
 
@@ -2228,6 +2338,7 @@ void Shutdown() {
       Log("fight gate open on " + std::to_string(s.gate_open_frames.load()) + " frames");
       LogGeneratorSync(s);
       Event(s, UnixMs(), "session ended at frame " + std::to_string(f) + ": left");
+      EndTrace(s);  // the end's trace file, before the writer stops below
       if (s.live) s.live->Close();
       CloseFiles(s);
       det::Stop();

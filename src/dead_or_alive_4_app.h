@@ -1652,10 +1652,12 @@ class DeadOrAlive4App : public rex::ReXApp {
     rex::ui::RegisterBind("bind_doa4_fps", "F7", "Show frames per second", [this] { ToggleFps(); });
     // Audio diagnostics: the player presses F8 when they hear the glitch; the line carries the session frame,
     // so it lines up with the 'adiag:' lines in np_log.txt.
-    rex::ui::RegisterBind("bind_doa4_audiomark", "F8", "Mark an audio glitch in the netplay log", [] {
+    // In an online session it also asks for the trace file (np_trace.h): the last 12 s, frame by frame.
+    rex::ui::RegisterBind("bind_doa4_audiomark", "F8", "Mark a glitch in the online session log", [] {
       const int32_t f = doa4::np::SessionFrame();
       if (f >= 0) {
         doa4::np::LogLine("adiag: MARK - the player pressed F8 at frame " + std::to_string(f));
+        doa4::np::RequestTraceMark();
       } else {
         REXLOG_INFO("[doa4][NP] adiag: MARK - F8 pressed outside an online session");
       }

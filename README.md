@@ -118,7 +118,8 @@ until the router restarts or you remove it in the router's own settings.
 
 **Session logs:** **Open session logs** in the Online tab opens `<saves folder>\netplay\sessions`
 (the saves folder is the one the Game tab shows, [Saves, settings, photos and logs](#saves-settings-photos-and-logs)). After a
-desync, send the newest session's folder.
+desync, send the newest session's folder. If you pressed F8 during the session, send that session's folder too: it
+holds the trace files.
 
 ## DOAX2 swimsuits
 
@@ -313,7 +314,7 @@ restored when it ends.
 | **F7** | Shows the frames per second |
 | **F9** | Shows the online ping and input delay |
 | **F6** | Shows the diagnostics overlay |
-| **F8** | Online: marks the moment of a sound or timing glitch in the session log (send the log with your report) |
+| **F8** | Online: marks a glitch (sound, picture or timing). About 2 seconds later the last 12 seconds are saved frame by frame as `trace_f<frame>.csv` in the session's folder; every session end saves `trace_end_f<frame>.csv` too. Send the session's folder with your report |
 
 ## Saves, settings, photos and logs
 

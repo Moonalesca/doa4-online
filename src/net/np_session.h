@@ -25,6 +25,7 @@
 //   DOA4_NP_DUMP=f,f,...    full .data dumps at frames (dumps/data_<frame>.bin)
 //   DOA4_NP_HEAPDUMP=1      each dump also copies the committed pages of the guest heaps 00000000 and
 //                           40000000 (dumps/heap_<frame>.bin, region index heap_<frame>.txt; debug)
+//   DOA4_NP_TEST_MARK=f,f,...  online, test dir only: an F8 trace mark at each frame (as if F8 were pressed)
 // Request files in DOA4_NP_DIR, taken (deleted) when read, polled every 15 frames:
 //   np_pad.on   a pad script appended to the input queue (record only)
 //   np_shot.on  a screenshot now
@@ -151,6 +152,9 @@ bool SessionSuitsMixed();
 std::optional<uint8_t> SessionMixedSuitHolders();
 bool BannerWaiting();                 // a hold has lasted >= 1 s and is still on (any thread; the overlay's banner)
 int32_t SessionFrame();               // the last frame hook's frame (-1 before the first)
+// F8 (any thread): counts a trace mark request while an online session runs (np_trace.h); the next frame hook takes it.
+// Nothing otherwise (offline, record, replay, after the session's end).
+void RequestTraceMark();
 live::FrameResult LastResult();
 // The reason of an end np::Abort made on this PC (the session was ended here, with a reason written to be shown: this
 // PC cannot build the costume tables, its port did not open); "" for every other end, an internal one included, and
