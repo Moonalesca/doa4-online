@@ -101,15 +101,18 @@ using AllocFn = std::function<uint32_t(uint32_t size)>;
 struct Extended {
   uint32_t original = 0;  // what the pointer word held
   uint32_t table = 0;     // the extended table, now named by the pointer word; 0 when none was made
+  uint32_t records = 0;   // records in that table (kExtendedRecords + the `more` records); 0 when none was made
   std::string note;       // why none was made; empty when it was
 };
 // Reads the pointer word at kSheetPointer; copies the table it names (kRecords records) into one block
-// of kExtendedBytes from `alloc`; writes `extra` as records 197..203; then stores the block's address
-// into the pointer word (the one write outside the block). The original table is not written.
+// of (kExtendedRecords + more.size()) records from `alloc`; writes `extra` as records 197..203 and `more`
+// as records 204..; then stores the block's address into the pointer word (the one write outside the
+// block). The original table is not written. With no `more` (a match process) the block is kExtendedBytes.
 // Refused (table 0, a note, nothing allocated, nothing written) when the table does not lie inside
 // the image with all its records, or when records 123..132 are not kOldLabelRecords; table 0 and a
 // note (nothing written) when the allocation fails. Call before any guest code runs.
-Extended ExtendTable(const GuestBytes& guest, const AllocFn& alloc, const std::array<Record, kNewLabels>& extra);
+Extended ExtendTable(const GuestBytes& guest, const AllocFn& alloc, const std::array<Record, kNewLabels>& extra,
+                     const std::vector<Record>& more = {});
 
 // What the installed table shows, read from guest memory (the pointer word and the table it names),
 // for the start-up log:
@@ -117,7 +120,10 @@ Extended ExtendTable(const GuestBytes& guest, const AllocFn& alloc, const std::a
 //  "the sheet-6 sprite table pointer names 0x...: records 0-196 equal the original" (or "N of records
 //  0-196 differ from the original"), then "; records 197-203 show the COS. 11-17 cells", "... show
 //  the blank cell (212,174)" or "... hold something else".
-std::string DescribeInstalled(const GuestBytes& guest, uint32_t original);
+// With `lobby` (the 215-record table of a lobby process): "names 0x... (215 records): ..." and, after the
+// records 197-203 part, "; records 204-214 show the digit cells", "... show the blank cell (212,174)" or
+// "... hold something else". Without it the text is the match process's, unchanged.
+std::string DescribeInstalled(const GuestBytes& guest, uint32_t original, bool lobby = false);
 
 // ---- Drawing the costume list.
 
@@ -200,5 +206,104 @@ inline constexpr uint32_t kSprChrW = 9;                // spChrW.xpr
 // the VFS holds one entry per archive, so what is installed last must carry the rest.
 std::shared_ptr<const afs::Overlay> BuildLabelOverlay(const std::filesystem::path& game_root, std::string* error,
                                                       std::shared_ptr<const afs::Overlay> over = nullptr);
+
+// ---- The digit cells (costume limit plan Task 12; a LOBBY process only, ruling C100).
+//
+// A row of the costume list past COS. 10 is to be the blank "COS." button with up to three digit sprites over
+// it (drawn by Task 13). The eleven cells are composed at start-up from the player's own spChrN.xpr /
+// spChrW.xpr into empty texels of image 0, by the method that made COS. 11-17 (palette indices copied, no
+// requantisation):
+//  - the blank button: COS. 10's 106x32 grid cell with its number area (columns kNumberX.., which hold "10")
+//    replaced, row by row, by the same cell's column kBackgroundX. On the game's art (Task 12 census) columns
+//    82-90 equal column 85 at every row in all ten labels, and COS. 10's columns 62-81 differ from it only at
+//    the ink of "10" (rows 7-18), so the copy gives the button's own background;
+//  - digit d = 1..9: the digit block of COS. d (kDigitFromX.., kDigitY.., kDigitWidth x kDigitHeight);
+//    digit 0: COS. 10's block over its "0" (kDigitToX..), the block ComposeLabels overwrites. On the game's
+//    art the blocks of 1-9 hold no texel of the "COS." text (it ends at column 59); the "0" block's first two
+//    columns hold three anti-alias texels that lie between the "1" and the "0" of "10" (rows 8 and 17).
+// The lobby's extended table has kLobbyRecords records: 204 the blank button, 205..214 the digits 0..9.
+// Without the digit art each of them shows the transparent blank cell (kBlankX, kBlankY) at its own size.
+inline constexpr uint32_t kButtonRecord = 204;
+inline constexpr uint32_t kFirstDigitRecord = 205;
+inline constexpr uint32_t kDigits = 10;
+inline constexpr uint32_t kDigitRecords = 1 + kDigits;
+inline constexpr uint32_t kLobbyRecords = kExtendedRecords + kDigitRecords;  // 215
+
+// Where the cells go. Found by the Task 12 census on the game's files (a scratch tool outside this
+// repository): texels that are palette index 0 in image 0 of both spChrN.xpr and spChrW.xpr, that none of
+// sheet 6's 197 records draws from, outside kNewCells and the blank cell, with a ring of one such texel
+// around each cell (the free strip below row 206 holds them all). ComposeDigits refuses unless every
+// texel of these cells is 0.
+inline constexpr std::array<int16_t, 2> kButtonCell = {1, 208};
+inline constexpr std::array<std::array<int16_t, 2>, kDigits> kDigitCells = {{{109, 208},
+                                                                            {124, 208},
+                                                                            {139, 208},
+                                                                            {154, 208},
+                                                                            {169, 208},
+                                                                            {184, 208},
+                                                                            {199, 208},
+                                                                            {214, 208},
+                                                                            {229, 208},
+                                                                            {244, 208}}};
+inline constexpr int kNumberX = 62;      // COS. 10's number area: columns 62..81 of its cell, all 32 rows
+inline constexpr int kNumberWidth = 20;
+inline constexpr int kBackgroundX = 85;  // the column of COS. 10's cell that stands for the button background
+
+// The digits a row shows for `number`: {hundreds, tens, units}, -1 for a leading place not shown
+// (7 -> {-1,-1,7}, 10 -> {-1,1,0}, 100 -> {1,0,0}, 0 -> {-1,-1,0}); above 999 none ({-1,-1,-1}: the row
+// shows the bare button).
+std::array<int, 3> DigitsOf(uint32_t number);
+
+// A digit's ink inside its 13-wide block: the first and last column holding a texel that differs from the
+// button background (COS. 10's column kBackgroundX) at the same row. For Task 13's spacing.
+struct InkExtent {
+  int first = -1, last = -1;
+  bool operator==(const InkExtent&) const = default;
+};
+using DigitInk = std::array<InkExtent, kDigits>;  // digits 0..9
+
+// Composes the blank button and the ten digit cells into image 0 of `xpr` (spChrN.xpr or spChrW.xpr bytes):
+// only the texels of those eleven cells are rewritten. On success returns "" and, when `ink` is given,
+// stores each digit's ink extent there. Otherwise returns why, and `xpr` and `ink` are unchanged:
+//  - the reasons of ComposeLabels for the file and image 0;
+//  - "the button cell (1,208) is not empty" / "digit cell d (x,y) is not empty": a texel that is not 0;
+//  - "the COS. 10 label is empty", "the digit of COS. k is empty" (k = 1..9), "the 0 of COS. 10 is empty";
+//  - "digit d shows no ink against the button background".
+// Independent of ComposeLabels: the cells do not overlap kNewCells and the sources are COS. 1..10.
+std::string ComposeDigits(std::vector<uint8_t>* xpr, DigitInk* ink = nullptr);
+
+// Records 204..214: the blank button (COS. 10's record size at kButtonCell) and the digits 0..9 (13x15 at
+// kDigitCells) when the digit art was composed (`art`); else the blank cell (kBlankX, kBlankY) at each one's size.
+std::array<Record, kDigitRecords> DigitRecords(bool art);
+
+// "0:0-11 1:3-9 ...": each digit's ink extent, for the start-up log.
+std::string DescribeInk(const DigitInk& ink);
+
+// spr.afs with what a process gets composed into entries 8 and 9. A match process (`lobby` false): COS. 11-17
+// only, exactly as BuildLabelOverlay (the same bytes, the same reasons); the digit cells are not composed
+// (digits_error = kNotInMatch). A lobby: COS. 11-17 and the digit cells, each part independently: a part
+// counts as composed only when it composed into both entries, and a part refused in either entry is in
+// neither (the other part stays). The overlay is null when no part composed.
+inline constexpr const char* kNotInMatch = "not composed in a match process";
+struct LabelArt {
+  std::shared_ptr<const afs::Overlay> overlay;
+  std::string labels_error;     // "" = COS. 11-17 composed; else why ("spr.afs entry 9 (spChrW.xpr): ...")
+  std::string digits_error;     // "" = the digit cells composed; else why
+  std::optional<DigitInk> ink;  // the digits' ink extents (from entry 8) when the digit cells composed
+};
+LabelArt BuildLabelArt(const std::filesystem::path& game_root, bool lobby,
+                       std::shared_ptr<const afs::Overlay> over = nullptr);
+
+// The parts an overlay carries, for InstallOverlays' entry names: "(COS. 11-17)", "(COS. 11-17, digit
+// cells)" or "(digit cells)" ("" when none).
+std::string OverlayParts(const LabelArt& art);
+
+// The overlay was not installed (`why`): every part that had composed is now refused with `why`, and the ink
+// is dropped. A part already refused keeps its reason.
+void NotInstalled(LabelArt* art, const std::string& why);
+
+// ExtendTable for a process: records 197-203 from whether COS. 11-17 composed, and in a lobby records
+// 204-214 from whether the digit cells composed. A match process gets no records past 203 (ruling C1).
+Extended ExtendTableFor(const GuestBytes& guest, const AllocFn& alloc, bool lobby, const LabelArt& art);
 
 }  // namespace doa4::labels

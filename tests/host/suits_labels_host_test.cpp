@@ -1,6 +1,7 @@
 // Host test for src/doa4_suits_labels.cpp: the extended sheet-6 sprite table (records 197-203 for the
 // costume-select labels past COS. 10), the id rewrite while the costume list is drawn, and the labels
-// COS. 11-17 composed into image 0 of spChrN.xpr / spChrW.xpr. Built and run by run_suits_labels_test.bat. The texture
+// COS. 11-17 composed into image 0 of spChrN.xpr / spChrW.xpr, and (a lobby, Task 12) the blank "COS." button and
+// the digit cells 0-9 in records 204-214. Built and run by run_suits_labels_test.bat. The texture
 // fixtures are synthetic (no game art). Optional real-data check: DOA4_SUITS_GAME_DIR=<the DOA4
 // folder holding spr.afs> (read-only); DOA4_SUITS_LABEL_DUMP=<a folder outside the repo> also writes
 // the composed image 0 there (row-major palette indices) for a preview. Prints
@@ -891,6 +892,525 @@ static void TestBuildLabelOverlay() {
   CHECK(!fs::exists(folder));  // the folder went (nothing held the archive open)
 }
 
+// ======================================================================== Task 12: the digit cells (a lobby)
+
+// The cells and their records, written here on their own (the Task 12 census: free texels of image 0
+// below row 206, a ring of free texels around each): the blank button at (1,208), digit d at
+// (109 + 15d, 208).
+static constexpr int kBtnX = 1, kBtnY = 208;
+static constexpr std::array<int, 10> kDigX = {109, 124, 139, 154, 169, 184, 199, 214, 229, 244};
+static constexpr int kDigY = 208;
+
+static Rec R(int x0, int y0, int x1, int y1) { return {int16_t(x0), int16_t(y0), int16_t(x1), int16_t(y1), 6, 0}; }
+
+static void TestDigitsOf() {
+  using A = std::array<int, 3>;
+  CHECK((lb::DigitsOf(7) == A{-1, -1, 7}));
+  CHECK((lb::DigitsOf(10) == A{-1, 1, 0}));
+  CHECK((lb::DigitsOf(255) == A{2, 5, 5}));
+  CHECK((lb::DigitsOf(100) == A{1, 0, 0}));  // inner zeros are shown
+  CHECK((lb::DigitsOf(0) == A{-1, -1, 0}));
+  CHECK((lb::DigitsOf(9) == A{-1, -1, 9}));  // the last single digit, then the first two
+  CHECK((lb::DigitsOf(99) == A{-1, 9, 9}));  // the last two digits, then the first three
+  CHECK((lb::DigitsOf(101) == A{1, 0, 1}));
+  CHECK((lb::DigitsOf(999) == A{9, 9, 9}));      // the last number a row shows
+  CHECK((lb::DigitsOf(1000) == A{-1, -1, -1}));  // the first it does not: the bare button
+  CHECK((lb::DigitsOf(0xFFFFFFFFu) == A{-1, -1, -1}));
+}
+
+// The digit fixture's colours (all distinct, none 0): the button background B everywhere in COS. 1..10's
+// grid cells; each cell's "COS." text (columns 10..55, rows 7..17) its own colour 0x50 + k, so the rest of
+// the button is not uniform; COS. d's digit block (columns 62..74, rows 5..19) solid G(d); COS. 10's "1"
+// (columns 62..68) G10 and its "0" block (columns 69..81) G0; COS. 10's grid-cell columns 103..105 the
+// shadow marker.
+static constexpr uint8_t kB = 0x30, kG10 = 0xA0, kG0 = 0x90, kShadow = 0xF0;
+static uint8_t G(int d) { return d == 0 ? kG0 : uint8_t(0x80 + d); }
+
+static std::vector<uint8_t> DigitAtlas() {
+  std::vector<uint8_t> a(512 * 256, 0);
+  for (int k = 0; k < 10; ++k) {
+    for (int y = 0; y < 32; ++y) {
+      for (int x = 0; x < 106; ++x) {
+        uint8_t v = kB;
+        if (y >= 7 && y <= 17 && x >= 10 && x <= 55) v = uint8_t(0x50 + k);
+        if (y >= 5 && y <= 19) {
+          if (k < 9 && x >= 62 && x <= 74) v = G(k + 1);
+          if (k == 9 && x >= 62 && x <= 68) v = kG10;
+          if (k == 9 && x >= 69 && x <= 81) v = kG0;
+        }
+        if (k == 9 && x >= 103) v = kShadow;
+        a[(kCos[k].y0 + y) * 512 + kCos[k].x0 + x] = v;
+      }
+    }
+  }
+  return a;
+}
+
+// The atlas with the digit cells composed, by the rule as the brief states it (ruling C102), written here
+// from that rule: the button = COS. 10's 106x32 cell with columns 62..81 taken from its column 85 at the
+// same row; digit d = 1..9 = COS. d's columns 62..74, rows 5..19; digit 0 = COS. 10's columns 69..81.
+static std::vector<uint8_t> ExpectedDigits(const std::vector<uint8_t>& a) {
+  std::vector<uint8_t> e = a;
+  const Rec& ten = kCos[9];
+  for (int y = 0; y < 32; ++y) {
+    for (int x = 0; x < 106; ++x) {
+      e[(kBtnY + y) * 512 + kBtnX + x] = (x >= 62 && x <= 81) ? a[(ten.y0 + y) * 512 + ten.x0 + 85]
+                                                                : a[(ten.y0 + y) * 512 + ten.x0 + x];
+    }
+  }
+  for (int d = 0; d < 10; ++d) {
+    const Rec& from = d == 0 ? ten : kCos[d - 1];
+    const int sx = from.x0 + (d == 0 ? 69 : 62), sy = from.y0 + 5;
+    for (int y = 0; y < 15; ++y) {
+      for (int x = 0; x < 13; ++x) e[(kDigY + y) * 512 + kDigX[d] + x] = a[(sy + y) * 512 + sx + x];
+    }
+  }
+  return e;
+}
+
+// Every texel of the eleven cells, for "only these changed" and "this colour is nowhere".
+static bool InDigitCells(int x, int y) {
+  if (x >= kBtnX && x < kBtnX + 106 && y >= kBtnY && y < kBtnY + 32) return true;
+  for (int d = 0; d < 10; ++d) {
+    if (x >= kDigX[d] && x < kDigX[d] + 13 && y >= kDigY && y < kDigY + 15) return true;
+  }
+  return false;
+}
+
+static void TestComposeDigitsSynthetic() {
+  const std::vector<uint8_t> atlas = DigitAtlas();
+  const std::vector<uint8_t> in = MakeXpr(atlas);
+  std::vector<uint8_t> out = in;
+  lb::DigitInk ink{};
+  CHECK(lb::ComposeDigits(&out, &ink) == "");
+  const std::vector<uint8_t> got = OwnUntile(out, kData);
+  // Each digit cell is its glyph's colour throughout.
+  int digits = 0;
+  for (int d = 0; d < 10; ++d) {
+    bool all = true;
+    for (int y = 0; y < 15; ++y) {
+      for (int x = 0; x < 13; ++x) all = all && got[(kDigY + y) * 512 + kDigX[d] + x] == G(d);
+    }
+    digits += all;
+  }
+  CHECK(digits == 10);
+  // The blank button: its number area all B, the rest COS. 10's cell (its "COS." text and shadow columns too).
+  const Rec& ten = kCos[9];
+  int area_b = 0, rest = 0, rest_same = 0;
+  for (int y = 0; y < 32; ++y) {
+    for (int x = 0; x < 106; ++x) {
+      const uint8_t v = got[(kBtnY + y) * 512 + kBtnX + x];
+      if (x >= 62 && x <= 81) {
+        area_b += v == kB;
+      } else {
+        ++rest;
+        rest_same += v == atlas[(ten.y0 + y) * 512 + ten.x0 + x];
+      }
+    }
+  }
+  CHECK(area_b == 20 * 32);
+  CHECK(rest == 86 * 32 && rest_same == rest);
+  CHECK(got[(kBtnY + 10) * 512 + kBtnX + 20] == 0x59 && got[(kBtnY + 31) * 512 + kBtnX + 105] == kShadow);
+  // COS. 10's "1" is in no composed cell (not the digit 0, not the button).
+  int g10 = 0, cells = 0;
+  for (int y = 0; y < 256; ++y) {
+    for (int x = 0; x < 512; ++x) {
+      if (!InDigitCells(x, y)) continue;
+      ++cells;
+      g10 += got[y * 512 + x] == kG10;
+    }
+  }
+  CHECK(cells == 106 * 32 + 10 * 13 * 15 && g10 == 0);
+  CHECK(got == ExpectedDigits(atlas));
+  // Only the eleven cells' texel bytes changed: the header, the palette and the rest are as they were.
+  CHECK(std::equal(in.begin(), in.begin() + kData, out.begin()));
+  CHECK(std::equal(in.begin() + kData + 0x20000, in.end(), out.begin() + kData + 0x20000));
+  size_t changed = 0;
+  for (size_t i = 0; i < in.size(); ++i) changed += in[i] != out[i];
+  CHECK(changed == 106 * 32 + 10 * 13 * 15);
+  // Solid glyph blocks: each digit's ink is its whole block.
+  int whole = 0;
+  for (int d = 0; d < 10; ++d) whole += ink[d] == lb::InkExtent{0, 12};
+  CHECK(whole == 10);
+  // Composing again is refused (the cells are not empty now) and changes nothing.
+  std::vector<uint8_t> again = out;
+  CHECK(lb::ComposeDigits(&again) == "the button cell (1,208) is not empty");
+  CHECK(again == out);
+  // Independent of COS. 11-17: either order composes both, to the same bytes.
+  std::vector<uint8_t> ld = in, dl = in;
+  CHECK(lb::ComposeLabels(&ld) == "" && lb::ComposeDigits(&ld) == "");
+  CHECK(lb::ComposeDigits(&dl) == "" && lb::ComposeLabels(&dl) == "");
+  CHECK(ld == dl && OwnUntile(ld, kData) == ExpectedDigits(Expected(atlas)));
+}
+
+// Ink extents: the button background changes from row to row (as the game's does) and each digit's glyph
+// has its own width, so a constant width, a background read from another row, or a block's edge columns
+// all give other numbers. Digit d's glyph fills block columns kInkFirst[d]..kInkLast[d], block rows 3..10.
+static constexpr uint8_t kInk = 0xC0;
+static uint8_t InkB(int y) { return uint8_t(0x20 + y); }
+static constexpr std::array<int, 10> kInkFirst = {2, 3, 1, 2, 0, 1, 4, 1, 5, 5};
+static constexpr std::array<int, 10> kInkLast = {11, 9, 11, 10, 12, 8, 8, 12, 10, 7};
+
+static std::vector<uint8_t> InkAtlas() {
+  std::vector<uint8_t> a(512 * 256, 0);
+  for (int k = 0; k < 10; ++k) {
+    for (int y = 0; y < 32; ++y) {
+      for (int x = 0; x < 106; ++x) a[(kCos[k].y0 + y) * 512 + kCos[k].x0 + x] = InkB(y);
+    }
+  }
+  const auto glyph = [&](const Rec& cell, int block_x, int d) {
+    for (int y = 5 + 3; y <= 5 + 10; ++y) {
+      for (int c = kInkFirst[d]; c <= kInkLast[d]; ++c) a[(cell.y0 + y) * 512 + cell.x0 + block_x + c] = kInk;
+    }
+  };
+  for (int d = 1; d <= 9; ++d) glyph(kCos[d - 1], 62, d);
+  glyph(kCos[9], 69, 0);
+  for (int y = 8; y <= 15; ++y) {
+    for (int x = 63; x <= 67; ++x) a[(kCos[9].y0 + y) * 512 + kCos[9].x0 + x] = kInk;  // COS. 10's "1"
+  }
+  return a;
+}
+
+static void TestDigitInk() {
+  std::set<int> widths;
+  for (int d = 0; d < 10; ++d) widths.insert(kInkLast[d] - kInkFirst[d]);
+  CHECK(widths.size() == 10);  // the fixture's precondition: no two glyphs share a width
+  std::vector<uint8_t> out = MakeXpr(InkAtlas());
+  lb::DigitInk ink{};
+  CHECK(lb::ComposeDigits(&out, &ink) == "");
+  int right = 0;
+  for (int d = 0; d < 10; ++d) right += ink[d] == lb::InkExtent{kInkFirst[d], kInkLast[d]};
+  CHECK(right == 10);
+  CHECK(lb::DescribeInk(ink) == "0:2-11 1:3-9 2:1-11 3:2-10 4:0-12 5:1-8 6:4-8 7:1-12 8:5-10 9:5-7");
+  // The button's number area takes the background of its own row.
+  const std::vector<uint8_t> got = OwnUntile(out, kData);
+  int rows = 0;
+  for (int y = 0; y < 32; ++y) {
+    bool row = true;
+    for (int x = 62; x <= 81; ++x) row = row && got[(kBtnY + y) * 512 + kBtnX + x] == InkB(y);
+    rows += row;
+  }
+  CHECK(rows == 32);
+  CHECK(got == ExpectedDigits(InkAtlas()));
+}
+
+// Every refusal names its reason and leaves the file and the ink as they were; the texels just outside the
+// cells do not count.
+static void TestComposeDigitsRefusals() {
+  struct Poke {
+    int x, y;
+    std::string reason;  // "" = composes
+  };
+  const Poke pokes[] = {
+      {1, 208, "the button cell (1,208) is not empty"},    // its first texel
+      {106, 239, "the button cell (1,208) is not empty"},  // its last texel
+      {109, 208, "digit cell 0 (109,208) is not empty"},   // the first texel of the first digit cell
+      {136, 222, "digit cell 1 (124,208) is not empty"},   // the last texel of the second
+      {256, 222, "digit cell 9 (244,208) is not empty"},   // the last texel of the last
+      {0, 208, ""},                                        // just left of the button
+      {107, 208, ""},                                      // just right of it
+      {1, 240, ""},                                        // just below it
+      {122, 210, ""},                                      // between digit cells 0 and 1
+      {257, 222, ""},                                      // just right of the last digit cell
+      {244, 223, ""},                                      // just below it
+  };
+  const lb::DigitInk sentinel = [] {
+    lb::DigitInk s;
+    for (lb::InkExtent& e : s) e = {7, 7};
+    return s;
+  }();
+  for (const Poke& p : pokes) {
+    std::vector<uint8_t> atlas = DigitAtlas();
+    atlas[p.y * 512 + p.x] = 7;
+    const std::vector<uint8_t> in = MakeXpr(atlas);
+    std::vector<uint8_t> out = in;
+    lb::DigitInk ink = sentinel;
+    const std::string why = lb::ComposeDigits(&out, &ink);
+    if (why != p.reason) std::printf("  got \"%s\", expected \"%s\"\n", why.c_str(), p.reason.c_str());
+    CHECK(why == p.reason);
+    if (p.reason.empty()) {
+      CHECK(OwnUntile(out, kData) == ExpectedDigits(atlas));  // the poked texel is still there
+    } else {
+      CHECK(out == in && ink == sentinel);
+    }
+  }
+  struct Source {
+    void (*edit)(std::vector<uint8_t>&);
+    std::string reason;
+  };
+  const Source sources[] = {
+      {[](std::vector<uint8_t>& a) {  // COS. 10's record (103 x 32) all 0
+         for (int y = 103; y < 135; ++y) std::fill(a.begin() + y * 512 + 106, a.begin() + y * 512 + 209, uint8_t(0));
+       },
+       "the COS. 10 label is empty"},
+      {[](std::vector<uint8_t>& a) {  // COS. 4's digit block all 0
+         for (int y = 37 + 5; y <= 37 + 19; ++y) std::fill(a.begin() + y * 512 + 318 + 62, a.begin() + y * 512 + 318 + 75, uint8_t(0));
+       },
+       "the digit of COS. 4 is empty"},
+      {[](std::vector<uint8_t>& a) {  // COS. 9's (the last source of 1..9)
+         for (int y = 103 + 5; y <= 103 + 19; ++y) std::fill(a.begin() + y * 512 + 62, a.begin() + y * 512 + 75, uint8_t(0));
+       },
+       "the digit of COS. 9 is empty"},
+      {[](std::vector<uint8_t>& a) {  // COS. 10's "0" block all 0
+         for (int y = 103 + 5; y <= 103 + 19; ++y) std::fill(a.begin() + y * 512 + 106 + 69, a.begin() + y * 512 + 106 + 82, uint8_t(0));
+       },
+       "the 0 of COS. 10 is empty"},
+      {[](std::vector<uint8_t>& a) {  // COS. 6's digit block is plain button
+         for (int y = 70 + 5; y <= 70 + 19; ++y) std::fill(a.begin() + y * 512 + 106 + 62, a.begin() + y * 512 + 106 + 75, kB);
+       },
+       "digit 6 shows no ink against the button background"},
+      {[](std::vector<uint8_t>& a) {  // the "0" block is plain button
+         for (int y = 103 + 5; y <= 103 + 19; ++y) std::fill(a.begin() + y * 512 + 106 + 69, a.begin() + y * 512 + 106 + 82, kB);
+       },
+       "digit 0 shows no ink against the button background"},
+  };
+  for (const Source& s : sources) {
+    std::vector<uint8_t> atlas = DigitAtlas();
+    s.edit(atlas);
+    const std::vector<uint8_t> in = MakeXpr(atlas);
+    std::vector<uint8_t> out = in;
+    lb::DigitInk ink = sentinel;
+    const std::string why = lb::ComposeDigits(&out, &ink);
+    if (why != s.reason) std::printf("  got \"%s\", expected \"%s\"\n", why.c_str(), s.reason.c_str());
+    CHECK(why == s.reason);
+    CHECK(out == in && ink == sentinel);
+  }
+  XprSpec bad;
+  bad.magic = "XPR1";
+  const std::vector<uint8_t> in = MakeXpr(DigitAtlas(), bad);
+  std::vector<uint8_t> out = in;
+  CHECK(lb::ComposeDigits(&out) == "not an XPR2 file" && out == in);
+  XprSpec tall;
+  tall.height = 512;
+  const std::vector<uint8_t> in2 = MakeXpr(DigitAtlas(), tall);
+  out = in2;
+  CHECK(lb::ComposeDigits(&out) == "image 0 is 512x512, not 512x256" && out == in2);
+}
+
+static void TestDigitRecords() {
+  const std::array<lb::Record, 11> art = lb::DigitRecords(true), none = lb::DigitRecords(false);
+  CHECK(Same(art[0], R(1, 208, 104, 240)));  // the button: COS. 10's 103 x 32 at its cell
+  int digits = 0, blanks = 0;
+  for (int d = 0; d < 10; ++d) {
+    digits += Same(art[1 + d], R(kDigX[d], 208, kDigX[d] + 13, 223));
+    blanks += Same(none[1 + d], R(212, 174, 225, 189));  // the blank cell at a digit's size
+  }
+  CHECK(digits == 10);
+  CHECK(Same(none[0], kBlank) && blanks == 10);
+  CHECK(lb::kButtonRecord == 204 && lb::kFirstDigitRecord == 205 && lb::kLobbyRecords == 215);
+}
+
+static lb::LabelArt ArtWith(bool labels, bool digits) {
+  lb::LabelArt a;
+  a.labels_error = labels ? "" : "labels refused";
+  a.digits_error = digits ? "" : "digits refused";
+  return a;
+}
+
+// The table a process installs. A match process: the BASE form (204 records, the same bytes, the same
+// description), whatever the digit part says. A lobby: 215 records, 204-214 the digit cells or the blank.
+static void TestTableFor() {
+  for (const bool labels : {true, false}) {
+    for (const bool digits : {true, false}) {
+      FakeGuest g;
+      Table(g, kTable);
+      std::vector<uint8_t> want = g.Range(kTable, kCount * 12);
+      for (const Rec& r : kLabels) {
+        const std::vector<uint8_t> b = RecBytes(labels ? r : kBlank);
+        want.insert(want.end(), b.begin(), b.end());
+      }
+      ExactAlloc alloc;
+      const lb::Extended e = lb::ExtendTableFor(g.guest, alloc.Fn(), false, ArtWith(labels, digits));
+      CHECK(alloc.blocks.size() == 1 && alloc.blocks[0].second == 204 * 12);
+      CHECK(e.table != 0 && e.records == 204 && g.Get32(kWord) == e.table);
+      CHECK(g.Range(e.table, 204 * 12) == want);
+      size_t outside = 0;
+      for (uint32_t a : g.writes) outside += (a < e.table || a >= e.table + 204 * 12) && (a < kWord || a >= kWord + 4);
+      CHECK(outside == 0);
+      CHECK(lb::DescribeInstalled(g.guest, kTable) ==
+            std::string("the sheet-6 sprite table pointer names 0x40001000: records 0-196 equal the original; ") +
+                (labels ? "records 197-203 show the COS. 11-17 cells" : "records 197-203 show the blank cell (212,174)"));
+    }
+  }
+  struct Case {
+    bool labels, digits;
+    std::string text;
+  };
+  const std::string head = "the sheet-6 sprite table pointer names 0x40001000 (215 records): records 0-196 equal the original; ";
+  const Case cases[] = {
+      {true, true, head + "records 197-203 show the COS. 11-17 cells; records 204-214 show the digit cells"},
+      {true, false, head + "records 197-203 show the COS. 11-17 cells; records 204-214 show the blank cell (212,174)"},
+      {false, true, head + "records 197-203 show the blank cell (212,174); records 204-214 show the digit cells"},
+      {false, false,
+       head + "records 197-203 show the blank cell (212,174); records 204-214 show the blank cell (212,174)"},
+  };
+  for (const Case& c : cases) {
+    FakeGuest g;
+    Table(g, kTable);
+    CHECK(lb::DescribeInstalled(g.guest, kTable, true) ==
+          "the sheet-6 sprite table pointer still names the original table (0x82c706b8)");
+    std::vector<uint8_t> want = g.Range(kTable, kCount * 12);
+    const auto add = [&](const Rec& r) {
+      const std::vector<uint8_t> b = RecBytes(r);
+      want.insert(want.end(), b.begin(), b.end());
+    };
+    for (const Rec& r : kLabels) add(c.labels ? r : kBlank);
+    add(c.digits ? R(1, 208, 104, 240) : kBlank);
+    for (int d = 0; d < 10; ++d) add(c.digits ? R(kDigX[d], 208, kDigX[d] + 13, 223) : R(212, 174, 225, 189));
+    ExactAlloc alloc;
+    const lb::Extended e = lb::ExtendTableFor(g.guest, alloc.Fn(), true, ArtWith(c.labels, c.digits));
+    CHECK(alloc.blocks.size() == 1 && alloc.blocks[0].second == 215 * 12);
+    CHECK(e.table != 0 && e.records == 215 && g.Get32(kWord) == e.table);
+    CHECK(g.Range(e.table, 215 * 12) == want);
+    std::set<uint32_t> in_block;
+    size_t outside = 0;
+    for (uint32_t a : g.writes) {
+      if (a >= e.table && a < e.table + 215 * 12) {
+        in_block.insert(a);
+      } else {
+        outside += a < kWord || a >= kWord + 4;
+      }
+    }
+    CHECK(in_block.size() == 215 * 12 && outside == 0);
+    CHECK(lb::DescribeInstalled(g.guest, kTable, true) == c.text);
+    if (c.digits) {
+      PutRec(g, e.table, 214, kCos[0]);  // the last digit record changed
+      CHECK(lb::DescribeInstalled(g.guest, kTable, true) ==
+            head + (c.labels ? "records 197-203 show the COS. 11-17 cells" : "records 197-203 show the blank cell (212,174)") +
+                "; records 204-214 hold something else");
+    }
+  }
+}
+
+static void TestOverlayParts() {
+  CHECK(lb::OverlayParts(ArtWith(true, true)) == "(COS. 11-17, digit cells)");
+  CHECK(lb::OverlayParts(ArtWith(true, false)) == "(COS. 11-17)");
+  CHECK(lb::OverlayParts(ArtWith(false, true)) == "(digit cells)");
+  CHECK(lb::OverlayParts(ArtWith(false, false)) == "");
+  lb::LabelArt a = ArtWith(true, true);
+  a.ink = lb::DigitInk{};
+  lb::NotInstalled(&a, "no file system");
+  CHECK(a.labels_error == "no file system" && a.digits_error == "no file system" && !a.ink);
+  lb::LabelArt b = ArtWith(true, false);
+  lb::NotInstalled(&b, "no file system");
+  CHECK(b.labels_error == "no file system" && b.digits_error == "digits refused");
+  lb::LabelArt c = ArtWith(false, true);
+  c.ink = lb::DigitInk{};
+  lb::NotInstalled(&c, "no file system");
+  CHECK(c.labels_error == "labels refused" && c.digits_error == "no file system" && !c.ink);
+}
+
+// spr.afs entries for the digit tests: SprEntries' layout with DigitAtlas-style atlases in entries 8 and 9,
+// as given or as the test's own models compose them (Expected for COS. 11-17, ExpectedDigits for the cells).
+static std::vector<std::vector<uint8_t>> DigitSpr(const std::vector<uint8_t>& a8, const std::vector<uint8_t>& a9,
+                                                  bool labels = false, bool digits = false) {
+  const auto compose = [&](std::vector<uint8_t> a) {
+    if (labels) a = Expected(a);
+    if (digits) a = ExpectedDigits(a);
+    return a;
+  };
+  std::vector<std::vector<uint8_t>> e = SprEntries();
+  e[8] = MakeXpr(compose(a8));
+  e[9] = MakeXpr(compose(a9));
+  for (size_t i = 0; i < 0x400; ++i) e[9][kData + 0x20000 + i] ^= 0x5A;
+  return e;
+}
+
+static void TestBuildLabelArt() {
+  fs::path folder;
+  {
+    TempDir game;
+    folder = game.path;
+    const std::vector<uint8_t> clean = DigitAtlas();
+    std::vector<uint8_t> label_busy = clean, digit_busy = clean, button_busy = clean;
+    label_busy[103 * 512 + 212] = 9;  // the first texel of COS. 11's cell
+    digit_busy[222 * 512 + 256] = 9;  // the last texel of digit cell 9
+    button_busy[208 * 512 + 1] = 9;   // the first texel of the button cell
+    const auto build = [&](const std::vector<uint8_t>& a8, const std::vector<uint8_t>& a9, bool lobby) {
+      WriteFile(game.path / "spr.afs", Afs(DigitSpr(a8, a9)));
+      return lb::BuildLabelArt(game.path, lobby);
+    };
+    const auto bytes = [](const lb::LabelArt& a) { return a.overlay ? ReadOverlay(*a.overlay) : std::vector<uint8_t>(); };
+    const auto whole = [] {
+      lb::DigitInk s;
+      for (lb::InkExtent& e : s) e = {0, 12};
+      return s;
+    }();
+    {
+      // A match process: COS. 11-17 only, the bytes BuildLabelOverlay serves, no digit part.
+      const lb::LabelArt m = build(clean, clean, false);
+      CHECK(m.overlay && m.labels_error.empty() && m.digits_error == "not composed in a match process" && !m.ink);
+      CHECK(bytes(m) == Afs(DigitSpr(clean, clean, true, false)));
+      std::string error;
+      const std::shared_ptr<const doa4::afs::Overlay> o = lb::BuildLabelOverlay(game.path, &error);
+      CHECK(o && error.empty() && ReadOverlay(*o) == bytes(m));
+    }
+    {
+      // A match process with a busy digit cell: nothing about the digits is looked at.
+      const lb::LabelArt m = build(button_busy, clean, false);
+      CHECK(m.overlay && m.labels_error.empty() && m.digits_error == "not composed in a match process");
+      CHECK(bytes(m) == Afs(DigitSpr(button_busy, clean, true, false)));
+    }
+    {
+      // A lobby: both parts in both entries.
+      const lb::LabelArt l = build(clean, clean, true);
+      CHECK(l.overlay && l.labels_error.empty() && l.digits_error.empty() && l.ink && *l.ink == whole);
+      CHECK(bytes(l) == Afs(DigitSpr(clean, clean, true, true)));
+    }
+    {
+      // COS. 11-17 refused in entry 9: in neither entry; the digit cells in both.
+      const lb::LabelArt l = build(clean, label_busy, true);
+      CHECK(l.labels_error == "spr.afs entry 9 (spChrW.xpr): cell 1 (212,103) is not empty");
+      CHECK(l.overlay && l.digits_error.empty() && l.ink);
+      CHECK(bytes(l) == Afs(DigitSpr(clean, label_busy, false, true)));
+    }
+    {
+      // The digit cells refused in entry 9: in neither entry; COS. 11-17 in both.
+      const lb::LabelArt l = build(clean, digit_busy, true);
+      CHECK(l.digits_error == "spr.afs entry 9 (spChrW.xpr): digit cell 9 (244,208) is not empty");
+      CHECK(l.overlay && l.labels_error.empty() && !l.ink);
+      CHECK(bytes(l) == Afs(DigitSpr(clean, digit_busy, true, false)));
+    }
+    {
+      // Refused in entry 8: the reason names entry 8.
+      const lb::LabelArt l = build(button_busy, clean, true);
+      CHECK(l.digits_error == "spr.afs entry 8 (spChrN.xpr): the button cell (1,208) is not empty");
+      CHECK(l.overlay && l.labels_error.empty() && !l.ink);
+      CHECK(bytes(l) == Afs(DigitSpr(button_busy, clean, true, false)));
+    }
+    {
+      // Both refused: no overlay, both reasons.
+      const lb::LabelArt l = build(label_busy, button_busy, true);
+      CHECK(!l.overlay && !l.ink);
+      CHECK(l.labels_error == "spr.afs entry 8 (spChrN.xpr): cell 1 (212,103) is not empty");
+      CHECK(l.digits_error == "spr.afs entry 9 (spChrW.xpr): the button cell (1,208) is not empty");
+    }
+    {
+      // On top of another overlay of spr.afs (the title word's): that one's entry stays.
+      WriteFile(game.path / "spr.afs", Afs(DigitSpr(clean, clean)));
+      const std::vector<std::vector<uint8_t>> entries = DigitSpr(clean, clean);
+      std::vector<uint8_t> word(entries[10].size(), 0xEE);
+      std::string why;
+      const std::shared_ptr<const doa4::afs::Overlay> title = doa4::afs::Overlay::Build(
+          doa4::afs::FileSource::Open(game.path / "spr.afs"), {{10, std::make_shared<doa4::afs::MemorySource>(word)}}, &why);
+      CHECK(title != nullptr);
+      std::vector<std::vector<uint8_t>> want = DigitSpr(clean, clean, true, true);
+      want[10] = word;
+      const lb::LabelArt l = lb::BuildLabelArt(game.path, true, title);
+      CHECK(l.overlay && l.labels_error.empty() && l.digits_error.empty() && bytes(l) == Afs(want));
+    }
+    std::error_code ec;
+    fs::remove(game.path / "spr.afs", ec);
+    const lb::LabelArt none = lb::BuildLabelArt(game.path, true);
+    CHECK(!none.overlay && none.labels_error == "cannot open spr.afs in the game folder" &&
+          none.digits_error == "cannot open spr.afs in the game folder");
+    const lb::LabelArt none_m = lb::BuildLabelArt(game.path, false);
+    CHECK(!none_m.overlay && none_m.labels_error == "cannot open spr.afs in the game folder" &&
+          none_m.digits_error == "not composed in a match process");
+  }
+  CHECK(!fs::exists(folder));
+}
+
 static uint64_t Fnv(const std::vector<uint8_t>& v) {
   uint64_t h = 0xcbf29ce484222325ull;
   for (uint8_t b : v) {
@@ -904,6 +1424,11 @@ static uint32_t Be32At(const std::vector<uint8_t>& b, size_t at) {
   return at + 4 <= b.size() ? uint32_t(b[at]) << 24 | uint32_t(b[at + 1]) << 16 | uint32_t(b[at + 2]) << 8 | b[at + 3]
                             : 0;
 }
+
+// The ink extents model.py measures on the game's art (digits 0..9). Digit 0's first two columns hold three
+// anti-alias texels that lie between the "1" and the "0" of COS. 10's "10" (rows 8 and 17).
+static constexpr std::array<lb::InkExtent, 10> kRealInk = {
+    {{0, 11}, {3, 9}, {1, 11}, {2, 10}, {2, 11}, {1, 10}, {1, 11}, {1, 10}, {2, 10}, {1, 11}}};
 
 // Optional: the game's own spr.afs (DOA4_SUITS_GAME_DIR, read-only). The values pinned here come
 // from an independent Python model run over the same file (tex_png.py's tiled_offset and the rule
@@ -924,7 +1449,8 @@ static void TestRealSprAfs() {
   CHECK(toc && toc->count == 53);
   if (!toc || toc->count < 10) return;
   const uint64_t fnv_files[2] = {0xcdfc4d1e3e3b3ca5ull, 0x7fe6f325751c71a5ull};
-  std::vector<uint8_t> composed[2], before_image;
+  const uint64_t fnv_both[2] = {0xa231da840d93aef5ull, 0xaed57c9abae70b95ull};  // + the digit cells (model.py)
+  std::vector<uint8_t> composed[2], both_files[2], before_image;
   size_t at_image = 0;
   for (int j = 0; j < 2; ++j) {
     const uint32_t e = 8 + j;
@@ -989,6 +1515,46 @@ static void TestRealSprAfs() {
     }
     CHECK(out.size() == f.size() && changed == 22533 && outside == 0);
     composed[j] = out;
+    // Task 12: the eleven digit cells hold palette index 0 throughout before; composed after COS. 11-17 they
+    // give what an independent Python model gives over the same file (np_runs/cl/t12/model.py, written from the
+    // brief's rules: FNV-1a 64 of the composed image and file, the changed count, the ink extents), and
+    // nothing outside the 7 + 11 cells changed.
+    int digit_busy = 0;
+    for (int y = 0; y < 256; ++y) {
+      for (int x = 0; x < 512; ++x) digit_busy += InDigitCells(x, y) && before[y * 512 + x] != 0;
+    }
+    CHECK(digit_busy == 0);
+    std::vector<uint8_t> both = out;
+    lb::DigitInk ink{};
+    CHECK(lb::ComposeDigits(&both, &ink) == "");
+    const std::vector<uint8_t> both_image = OwnUntile(both, at);
+    CHECK(both_image == ExpectedDigits(after));
+    CHECK(Fnv(both_image) == 0xabd00b0f1a5d40dcull);
+    CHECK(Fnv(both) == fnv_both[j]);
+    size_t moved = 0, outside_cells = 0;
+    for (int y = 0; y < 256; ++y) {
+      for (int x = 0; x < 512; ++x) {
+        if (both_image[y * 512 + x] == before[y * 512 + x]) continue;
+        ++moved;
+        bool in_label = false;
+        for (const Rec& t : kLabels) in_label = in_label || (x >= t.x0 && x < t.x0 + 106 && y >= t.y0 && y < t.y0 + 32);
+        outside_cells += !in_label && !InDigitCells(x, y);
+      }
+    }
+    size_t file_changed = 0, file_outside = 0;
+    for (size_t i = 0; i < f.size() && i < both.size(); ++i) {
+      if (f[i] == both[i]) continue;
+      ++file_changed;
+      file_outside += i < at || i >= at + 512 * 256;
+    }
+    CHECK(moved == 27702 && outside_cells == 0);
+    CHECK(both.size() == f.size() && file_changed == 27702 && file_outside == 0);
+    int ink_ok = 0;
+    for (int d = 0; d < 10; ++d) ink_ok += ink[d] == kRealInk[d];
+    CHECK(ink_ok == 10);
+    std::printf("real spr.afs: entry %u: COS. 11-17 and the digit cells composed (27702 texels); ink %s\n", e,
+                lb::DescribeInk(ink).c_str());
+    both_files[j] = both;
     if (j == 0) {
       before_image = before;
       at_image = at;
@@ -1027,6 +1593,39 @@ static void TestRealSprAfs() {
       CHECK(o->Read(toc->offsets[9], e9.data(), e9.size()) && e9 == composed[1]);
     }
   }
+  // A lobby's archive: the original byte for byte apart from the COS. 11-17 and digit-cell texels of entries 8
+  // and 9; a match process's: exactly what BuildLabelOverlay serves.
+  {
+    const lb::LabelArt lobby = lb::BuildLabelArt(game, true);
+    CHECK(lobby.overlay && lobby.labels_error.empty() && lobby.digits_error.empty() && lobby.ink);
+    const lb::LabelArt match = lb::BuildLabelArt(game, false);
+    CHECK(match.overlay && match.labels_error.empty() && match.digits_error == "not composed in a match process");
+    if (lobby.overlay && match.overlay) {
+      CHECK(lobby.overlay->size() == src->size() && match.overlay->size() == src->size());
+      std::vector<uint8_t> a(1 << 20), b(1 << 20), c(1 << 20);
+      uint64_t differ = 0, outside = 0, match_differ = 0;
+      bool read = true;
+      for (uint64_t pos = 0; pos < src->size() && read; pos += a.size()) {
+        const size_t n = size_t(std::min<uint64_t>(a.size(), src->size() - pos));
+        read = src->Read(pos, a.data(), n) && lobby.overlay->Read(pos, b.data(), n) && match.overlay->Read(pos, c.data(), n);
+        for (size_t i = 0; i < n && read; ++i) {
+          match_differ += a[i] != c[i];
+          if (a[i] == b[i]) continue;
+          ++differ;
+          const uint64_t p = pos + i;
+          const bool in8 = p >= toc->offsets[8] && p < toc->offsets[8] + toc->sizes[8];
+          const bool in9 = p >= toc->offsets[9] && p < toc->offsets[9] + toc->sizes[9];
+          outside += !in8 && !in9;
+        }
+      }
+      CHECK(read);
+      CHECK(differ == 2 * 27702 && outside == 0 && match_differ == 2 * 22533);
+      std::vector<uint8_t> e8(toc->sizes[8]), e9(toc->sizes[9]), m8(toc->sizes[8]);
+      CHECK(lobby.overlay->Read(toc->offsets[8], e8.data(), e8.size()) && e8 == both_files[0]);
+      CHECK(lobby.overlay->Read(toc->offsets[9], e9.data(), e9.size()) && e9 == both_files[1]);
+      CHECK(match.overlay->Read(toc->offsets[8], m8.data(), m8.size()) && m8 == composed[0]);
+    }
+  }
   wchar_t dump[1024];
   const DWORD dump_len = GetEnvironmentVariableW(L"DOA4_SUITS_LABEL_DUMP", dump, DWORD(std::size(dump)));
   if (dump_len > 0 && dump_len < std::size(dump)) {
@@ -1055,6 +1654,14 @@ int main() {
   TestComposeRefusals();
   TestComposeEdges();
   TestBuildLabelOverlay();
+  TestDigitsOf();
+  TestComposeDigitsSynthetic();
+  TestDigitInk();
+  TestComposeDigitsRefusals();
+  TestDigitRecords();
+  TestTableFor();
+  TestOverlayParts();
+  TestBuildLabelArt();
   TestRealSprAfs();
   std::printf("suits_labels: %d checks run\n", g_checks);
   if (g_failures) {

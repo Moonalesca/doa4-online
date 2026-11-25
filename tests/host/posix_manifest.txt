@@ -114,7 +114,7 @@ vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 !suitconv_sort | other: multi-step build (3 compile lines)
 !suitconv_tpr | other: multi-step build (9 compile lines)
 !suits | windows header: tests/host/suits_host_test.cpp:33 windows.h
-!suits_labels | windows header: tests/host/suits_labels_host_test.cpp:29 windows.h
+!suits_labels | windows header: tests/host/suits_labels_host_test.cpp:30 windows.h
 !toml_upsert | needs the SDK: ../rexglue-sdk/thirdparty/tomlplusplus/include
 !updater | windows header: tests/host/updater_host_test.cpp:13 windows.h
 !xdvdfs | windows header: tests/host/xdvdfs_host_test.cpp:7 windows.h

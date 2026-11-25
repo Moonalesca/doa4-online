@@ -2668,7 +2668,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     // Read back from the installed state (not from the local), so a state that was never installed shows.
     REXLOG_INFO("[doa4][SUITS] load-request guard: {} costume records point at empty slots",
                 doa4::suits::InstalledEmptySlots());
-    if (any_applied) SetUpLabels(memory, game_root);
+    if (any_applied) SetUpLabels(memory, game_root, false);  // the match path: COS. 11-17 only (ruling C1)
     REXLOG_INFO("[doa4][SUITS] {}{}", suits_status_.Summary(),
                 suits_status_.fingerprint.empty() ? std::string()
                                                   : " (manifest " + suits_status_.fingerprint + ")");
@@ -3095,7 +3095,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     doa4::suits::InstallGuards(guard);
     REXLOG_INFO("[doa4][SUITS] load-request guard: {} costume records point at empty slots",
                 doa4::suits::InstalledEmptySlots());
-    if (any_applied) SetUpLabels(memory, game_root);
+    if (any_applied) SetUpLabels(memory, game_root, true);  // a lobby: + the digit cells (ruling C100)
     LogSafeFileAsServed();  // after the last overlay install of a lobby start (SetUpLabels' spr.afs)
     REXLOG_INFO("[doa4][SUITS] {}{}", suits_status_.Summary(),
                 suits_status_.fingerprint.empty() ? std::string() : " (manifest " + suits_status_.fingerprint + ")");
@@ -3145,28 +3145,41 @@ class DeadOrAlive4App : public rex::ReXApp {
   // 197-203 the labels, or a blank cell if the art failed), and the costume list's ids 133-139 are
   // steered to 197-203 by the hooks. Without the extended table nothing is steered and the game draws
   // what it always did.
-  void SetUpLabels(rex::memory::Memory* memory, const std::filesystem::path& game_root) {
-    std::string art_error;
-    const std::shared_ptr<const doa4::afs::Overlay> spr =
-        doa4::labels::BuildLabelOverlay(game_root, &art_error, title_spr_);
-    if (spr) {
-      art_error = doa4::afs::InstallOverlays(
-          *runtime()->file_system(), {{doa4::labels::kSprArchive, spr}},
+  // `lobby` (costume limit plan Task 12, ruling C100): a lobby process also gets the blank "COS." button and
+  // the digit cells 0-9 composed into the same two files (each part independently) and records 204-214 in
+  // a 215-record table. A match process (`lobby` false) composes, installs and logs exactly what it did
+  // before (ruling C1: BuildLabelArt / ExtendTableFor / DescribeInstalled give the BASE bytes and text there).
+  void SetUpLabels(rex::memory::Memory* memory, const std::filesystem::path& game_root, bool lobby) {
+    doa4::labels::LabelArt art = doa4::labels::BuildLabelArt(game_root, lobby, title_spr_);
+    if (art.overlay) {
+      const std::string parts = doa4::labels::OverlayParts(art);
+      const std::string installed = doa4::afs::InstallOverlays(
+          *runtime()->file_system(), {{doa4::labels::kSprArchive, art.overlay}},
           {{doa4::labels::kSprArchive,
-            {{doa4::labels::kSprChrN, "spChrN.xpr (COS. 11-17)"}, {doa4::labels::kSprChrW, "spChrW.xpr (COS. 11-17)"}}}});
+            {{doa4::labels::kSprChrN, "spChrN.xpr " + parts}, {doa4::labels::kSprChrW, "spChrW.xpr " + parts}}}});
+      if (!installed.empty()) doa4::labels::NotInstalled(&art, installed);
     }
-    const bool art = art_error.empty();
-    if (art) {
+    if (art.labels_error.empty()) {
       REXLOG_INFO("[doa4][SUITS] costume labels: COS. 11-17 composed into spr.afs entries 8 (spChrN.xpr) and 9 "
                   "(spChrW.xpr){}",
                   title_spr_ ? ", over the title word's spr.afs" : "");
     } else {
       REXLOG_WARN("[doa4][SUITS] costume labels: COS. 11-17 not composed ({}); costumes past COS. 10 show a "
                   "blank label",
-                  art_error);
+                  art.labels_error);
     }
-    const doa4::labels::Extended extended = doa4::labels::ExtendTable(
-        guest_, [memory](uint32_t size) { return memory->SystemHeapAlloc(size); }, doa4::labels::NewRecords(art));
+    if (lobby) {
+      if (art.digits_error.empty() && art.ink) {
+        REXLOG_INFO("[doa4][SUITS] costume labels: digit cells composed into spr.afs entries 8 (spChrN.xpr) and 9 "
+                    "(spChrW.xpr): the blank COS. button and the digits 0-9 (ink columns {})",
+                    doa4::labels::DescribeInk(*art.ink));
+      } else {
+        REXLOG_WARN("[doa4][SUITS] costume labels: digit cells not composed ({}); records 204-214 show the blank cell",
+                    art.digits_error);
+      }
+    }
+    const doa4::labels::Extended extended = doa4::labels::ExtendTableFor(
+        guest_, [memory](uint32_t size) { return memory->SystemHeapAlloc(size); }, lobby, art);
     if (extended.table == 0) {
       REXLOG_WARN("[doa4][SUITS] costume labels: {}; costumes past COS. 10 keep the game's own sprites",
                   extended.note);
@@ -3174,15 +3187,15 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
     doa4::suits::InstallLabelTable(extended.table);
     if (doa4::np::Online()) {  // the block is on the heap, where the sweep does not look: the two peers' logs can be compared (np_pair)
-      std::vector<uint8_t> records(doa4::labels::kExtendedBytes);
-      for (uint32_t i = 0; i < doa4::labels::kExtendedBytes; ++i) records[i] = guest_.read(extended.table + i);
+      std::vector<uint8_t> records(size_t(extended.records) * doa4::labels::kRecordSize);
+      for (uint32_t i = 0; i < records.size(); ++i) records[i] = guest_.read(extended.table + i);
       REXLOG_INFO("[doa4][SUITS] session: label table digest {} ({} bytes)", doa4::gamefiles::Sha1Hex(records.data(), records.size()),
                   records.size());
     }
     // Read back from guest memory and the installed hook state (not from the locals), so a table or
     // a hook that was never installed shows.
     REXLOG_INFO("[doa4][SUITS] costume labels: {}; ids 133-139 of the costume list {}",
-                doa4::labels::DescribeInstalled(guest_, extended.original),
+                doa4::labels::DescribeInstalled(guest_, extended.original, lobby),
                 doa4::suits::InstalledLabelTable() == guest_.ReadBe32(doa4::labels::kSheetPointer)
                     ? "are steered to 197-203"
                     : "are NOT steered (the hooks have no table)");
