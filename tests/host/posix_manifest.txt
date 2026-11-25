@@ -89,6 +89,7 @@ vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 !extras_copies | windows header: tests/host/extras_copies_host_test.cpp:58 windows.h
 !gamefiles | windows header: tests/host/gamefiles_host_test.cpp:7 windows.h
 !language | needs the SDK: ../rexglue-sdk/thirdparty/tomlplusplus/include
+!library | other: an include that is in no repo folder (src/doa4_gamefiles.cpp:9 crypto/TinySHA1.hpp)
 !np_exec | windows header: tests/host/np_exec_host_test.cpp:22 windows.h
 !np_files | windows header: tests/host/np_files_host_test.cpp:21 windows.h
 !np_gekko | other: an include that is in no repo folder (third_party/GekkoNet/thirdparty/zpp/zpp_bits.h:32 zpp_throwing.h)
