@@ -423,27 +423,29 @@ static void TestEdges() {
     }
   }
 
-  // Entry size limit (Task 4, design C5: ptinfo mode 0 refuses an entry of 128 MiB or more). Before
-  // Task 4 this block pinned a 4 GiB limit per source and per archive; the per-entry limit is now
-  // kEntryLimit (a 4 GiB source is refused by it) and the served archive may pass 4 GiB
-  // (TestAppendOver4GiB). Two replacements of kEntryLimit - 1 are served:
-  // e0 0x800/0x7FFFFFF, e1 0x8000800, e2 0x10000800, names 0x10001000, end 0x10001800
-  // (np_runs/cl/t4/layout_numbers.txt).
+  // Entry size limit (Task 4; fix round 1, ruling C30). ptinfo mode 0 counts an entry in 2048-byte
+  // sectors rounded up and refuses a count above 16 bits (E2122501, generated .63.cpp:23458-23490, 23515-23518):
+  // the last size it takes is 65535 * 2048 = 134,215,680 bytes. Before Task 4 this block pinned a
+  // 4 GiB limit per source and per archive; a 4 GiB source is now refused by the entry limit and the
+  // served archive may pass 4 GiB (TestAppendOver4GiB). The edges are literals from the game's code,
+  // not from kEntryLimit. Two replacements of 134,215,680 bytes are served:
+  // e0 0x800/0x7FFF800, e1 0x8000000, e2 0xFFFF800, names 0x10000000, end 0x10000800
+  // (np_runs/cl/t4/layout_numbers.txt, "I1: two replaced").
   {
     ExpectBuildError(base, {{1, std::make_shared<ZeroSource>(0x100000000ull)}},
-                     "replacement for entry 1 is 128 MiB or more");
-    ExpectBuildError(base, {{1, std::make_shared<ZeroSource>(kEntryLimit)}},
-                     "replacement for entry 1 is 128 MiB or more");
-    const auto z = [&] { return std::make_shared<ZeroSource>(kEntryLimit - 1); };
+                     "replacement for entry 1 is over 134215680 bytes");
+    ExpectBuildError(base, {{1, std::make_shared<ZeroSource>(134215681ull)}},
+                     "replacement for entry 1 is over 134215680 bytes");
+    const auto z = [&] { return std::make_shared<ZeroSource>(134215680ull); };
     const auto o = Overlay::Build(Mem(base), {{0, z()}, {1, z()}}, &error);
     CHECK(o != nullptr);
     if (o) {
-      CHECK(o->entry_offset(1) == 0x8000800 && o->entry_offset(2) == 0x10000800);
-      CHECK(o->entry_size(0) == 0x7FFFFFF && o->entry_size(1) == 0x7FFFFFF);
-      CHECK(o->size() == 0x10001800ull);
+      CHECK(o->entry_offset(1) == 0x8000000 && o->entry_offset(2) == 0xFFFF800);
+      CHECK(o->entry_size(0) == 0x7FFF800 && o->entry_size(1) == 0x7FFF800);
+      CHECK(o->size() == 0x10000800ull);
       uint8_t e2[10], name[6];
-      CHECK(o->Read(0x10000800, e2, 10) && std::memcmp(e2, Bytes(2, 10).data(), 10) == 0);
-      CHECK(o->Read(0x10001000, name, 6) && std::memcmp(name, "e0.bin", 6) == 0);
+      CHECK(o->Read(0xFFFF800, e2, 10) && std::memcmp(e2, Bytes(2, 10).data(), 10) == 0);
+      CHECK(o->Read(0x10000000, name, 6) && std::memcmp(name, "e0.bin", 6) == 0);
     }
   }
 
@@ -489,10 +491,10 @@ static bool AllEqual(const uint8_t* p, size_t n, uint8_t v) {
   return true;
 }
 
-// The limits, as literals from their definition (design C5: 16-bit sector counts of 2048 bytes; ReadToc's 1-65536),
-// not from the constants under test.
+// The limits, as literals from their definition (ptinfo mode 0: a sector count of at most 65535, so the first refused
+// size is 65535 * 2048 + 1, ruling C30; ReadToc's 1-65536), not from the constants under test.
 static void TestAppendConstants() {
-  CHECK(kEntryLimit == 134217728ull);
+  CHECK(kEntryLimit == 134215681ull);
   CHECK(kCountLimit == 65536u);
 }
 
@@ -661,26 +663,29 @@ static void TestAppendMovesEntry0() {
   }
 }
 
-// The entry limit on both sides (an appended entry of exactly kEntryLimit refused, naming archive entry 3 and
-// "128 MiB"; kEntryLimit - 1 built) and the count limit on both sides (3 + 65533 = 65536 built, 3 + 65534 refused by
-// count, naming the entry). Each refusal is checked by its own text, so a removed guard that lets another refusal
-// fire still goes red.
+// The entry limit on both sides, as literals from the game's code (ruling C30: ptinfo mode 0 takes at most 65535
+// sectors): an appended entry of 134,215,681 bytes refused, naming archive entry 3 and the byte limit; 134,215,680
+// built. 128 MiB itself (the old constant) is refused too. The count limit on both sides (3 + 65533 = 65536 built,
+// 3 + 65534 refused by count, naming the entry). Each refusal is checked by its own text, so a removed guard that lets
+// another refusal fire still goes red.
 static void TestAppendLimits() {
-  ExpectAppendError({}, {{std::make_shared<ZeroSource>(kEntryLimit)}},
-                    {"appended entry 0 (archive entry 3)", "128 MiB or more"});
-  ExpectAppendError({}, {{Mem(Bytes(1, 10))}, {std::make_shared<ZeroSource>(kEntryLimit)}},
-                    {"appended entry 1 (archive entry 4)", "128 MiB or more"});
+  ExpectAppendError({}, {{std::make_shared<ZeroSource>(134215681ull)}},
+                    {"appended entry 0 (archive entry 3)", "is over 134215680 bytes"});
+  ExpectAppendError({}, {{Mem(Bytes(1, 10))}, {std::make_shared<ZeroSource>(134215681ull)}},
+                    {"appended entry 1 (archive entry 4)", "is over 134215680 bytes"});
+  ExpectAppendError({}, {{std::make_shared<ZeroSource>(134217728ull)}},
+                    {"appended entry 0 (archive entry 3)", "is over 134215680 bytes"});
   ExpectAppendError({}, {{Mem({})}}, {"appended entry 0 (archive entry 3)", "is empty"});
   std::string error;
   {
     const auto o = Overlay::Build(Mem(ThreeEntryArchive()), {},
-                                  {{std::make_shared<ZeroSource>(kEntryLimit - 1)}, {Mem(Bytes(5, 7))}}, &error);
+                                  {{std::make_shared<ZeroSource>(134215680ull)}, {Mem(Bytes(5, 7))}}, &error);
     CHECK(o != nullptr);
     if (o) {
-      // e3 0x2800/0x7FFFFFF, e4 align(0x2800 + 0x7FFFFFF) = 0x8002800.
-      CHECK(o->entry_size(3) == kEntryLimit - 1 && o->entry_offset(4) == 0x8002800);
+      // e3 0x2800/0x7FFF800, e4 align(0x2800 + 0x7FFF800) = 0x8002000 (layout_numbers.txt, "I1: append").
+      CHECK(o->entry_size(3) == 134215680ull && o->entry_offset(4) == 0x8002000);
       uint8_t e4[7];
-      CHECK(o->Read(0x8002800, e4, 7) && std::memcmp(e4, Bytes(5, 7).data(), 7) == 0);
+      CHECK(o->Read(0x8002000, e4, 7) && std::memcmp(e4, Bytes(5, 7).data(), 7) == 0);
     }
   }
   {
@@ -699,12 +704,13 @@ static void TestAppendLimits() {
                     {"appended entry 65533 (archive entry 65536)", "65536-entry limit"});
 }
 
-// A served size above 4 GiB: 40 synthetic appends of kEntryLimit - 2048 (no memory), then one real entry of 3000 bytes.
+// A served size above 4 GiB: 40 synthetic appends of 65535 * 2048 = 134,215,680 bytes (the largest entry, no memory),
+// then one real entry of 3000 bytes.
 // e3 0x2800, e4 0x8002000, ... e42 0x137FEF000, e43 0x13FFEE800, names 0x13FFEF800/2112, end 0x13FFF0800. The TOC holds
 // the low 32 bits of offsets past 4 GiB (e43: 0x3FFEE800); the game reads only entry 0's offset.
 static void TestAppendOver4GiB() {
   std::vector<Appended> app;
-  for (int i = 0; i < 40; ++i) app.push_back({std::make_shared<ZeroSource>(kEntryLimit - 2048)});
+  for (int i = 0; i < 40; ++i) app.push_back({std::make_shared<ZeroSource>(134215680ull)});
   const std::vector<uint8_t> real = Bytes(30, 3000);
   app.push_back({Mem(real)});
   std::string error;

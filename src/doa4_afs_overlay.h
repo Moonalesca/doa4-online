@@ -35,9 +35,13 @@
 namespace doa4::afs {
 
 inline constexpr uint64_t kSector = 2048;
-// The game's ptinfo mode 0 (16-bit sector counts) refuses an entry this large (design C5): a replaced
-// or appended entry must be smaller.
-inline constexpr uint64_t kEntryLimit = 128ull << 20;
+// The game's ptinfo mode 0 refuses an entry this large (design C5, ruling C30): it counts an entry in
+// 2048-byte sectors rounded up (srawi r8,r11,11 / addze, +1 on a remainder) and refuses a count with
+// any of its high 16 bits set (rlwinm. r11,r8,0,0,15 / bne -> 0x820477E8, "E2122501:AFS file has
+// 128MB or more of inside file.(adxf_GetPtStat)"), generated/default/dead_or_alive_4_recomp.63.cpp
+// :23458-23490 and :23515-23518. So the largest entry it takes is 65535 * 2048 = 134,215,680 bytes: a
+// replaced or appended entry must be smaller than kEntryLimit.
+inline constexpr uint64_t kEntryLimit = 65535ull * 2048 + 1;
 // The most entries an archive may hold, original and appended together (ptinfo and ReadToc).
 inline constexpr uint32_t kCountLimit = 65536;
 
@@ -117,8 +121,8 @@ struct FirstRead {
 class Overlay {
  public:
   // The combined archive, or null with *error (error may be null). Entry original_count + i is
-  // appended[i]. Refused, naming the entry: a replaced or appended entry of kEntryLimit bytes or
-  // more, and more than kCountLimit entries in all.
+  // appended[i]. Refused, naming the entry: a replaced or appended entry over kEntryLimit - 1
+  // (134,215,680) bytes, and more than kCountLimit entries in all.
   static std::shared_ptr<const Overlay> Build(std::shared_ptr<const Source> original,
                                               std::vector<Replacement> replacements,
                                               std::vector<Appended> appended, std::string* error);

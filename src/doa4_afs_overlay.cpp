@@ -153,7 +153,7 @@ std::shared_ptr<const Overlay> Overlay::Build(std::shared_ptr<const Source> orig
     return fail("the name table is not 48 bytes per entry");
   }
   const auto too_big = [](uint64_t size) {
-    return " is 128 MiB or more (" + std::to_string(size) + " bytes)";
+    return " is over " + std::to_string(kEntryLimit - 1) + " bytes (" + std::to_string(size) + " bytes)";
   };
   std::vector<const Source*> by_entry(n, nullptr);
   for (const Replacement& r : replacements) {
