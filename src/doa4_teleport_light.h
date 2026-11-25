@@ -437,7 +437,7 @@ inline std::optional<Swap> Replacement(
   if (g.ReadBe32(list) != efc.tex[k].desc) return std::nullopt;
   const std::optional<uint32_t> recipe = RecipeIndexFor(g, uint32_t(fighter), rows);
   if (!recipe) return std::nullopt;
-  uint32_t index = 0;
+  uint32_t index = kMaxLightSets;  // no place has it: a Get that returns a set without its index cannot pass as place 0
   const std::optional<LightSet> set =
       store.Get(SetKey{*recipe, efc.tex[0].desc, efc.tex[1].desc},
                 [&](uint32_t i, LightSet* out) { return build(efc, *recipe, i, out); }, &index);

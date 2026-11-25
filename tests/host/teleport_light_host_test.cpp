@@ -942,6 +942,8 @@ static void TestSwapCarriesStoreSet() {
   SetList(w.f, kDescB);
   const std::optional<tl::Swap> b = w.SwapFull(kCallB, 1);  // the second key: place 1
   const std::optional<tl::Swap> again = w.SwapFull(kCallB, 0);  // the first key again, from the store
+  // the second key again: the found path at place 1, so a found path that reports no index cannot read as right (TC42)
+  const std::optional<tl::Swap> second_again = w.SwapFull(kCallB, 1);
   CKF(w.wrote.size() == 2, "%zu builds", w.wrote.size());
   if (w.wrote.size() != 2) return;
   CKF(a && a->set_index == 0 && a->desc == SetDesc(0, 0) && SameSet(a->set, w.wrote[0]), "first: index %u",
@@ -950,6 +952,9 @@ static void TestSwapCarriesStoreSet() {
       b ? b->set_index : 99u);
   CKF(again && again->set_index == 0 && again->desc == SetDesc(0, 1) && SameSet(again->set, w.wrote[0]),
       "first again: index %u", again ? again->set_index : 99u);
+  CKF(second_again && second_again->set_index == 1 && second_again->desc == SetDesc(1, 1) &&
+          SameSet(second_again->set, w.wrote[1]),
+      "second again: index %u", second_again ? second_again->set_index : 99u);
   CK(!SameSet(w.wrote[0], w.wrote[1]));  // fixture: the two builds wrote different sets
 }
 
