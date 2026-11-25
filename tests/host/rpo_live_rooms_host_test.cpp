@@ -564,6 +564,77 @@ static void Repost() {
   live::ResetForTest();
 }
 
+// ---- fix round 2 ----
+
+// R109 (G1): a report stamped 1 ms AFTER the rise's `now` (Report read the clock later than OnFrame's caller) is still
+// re-posted: its age is 0, not a wrapped 4.29e9.
+static void RepostFutureStamp() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  At(1000);
+  const uint32_t t = live::BeginJoin(kRoomSid);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0);
+  Frame(1001);
+  At(5001);
+  live::Report(wire::kTypeRoomDelete, kRoomSid);  // stamped 5001, link up: the fake gets it once
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 1; }, 500));
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 2; }, 500));
+  Frame(5000);  // the rise's now is 1 ms BEFORE the stamp
+  CHECK(live::Counters().reposts == 1);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 2; }, 500));
+  live::ResetForTest();
+}
+
+// R106 (G2): a joiner that deleted S while the link was down and has entered S again before the rise: nothing is
+// re-posted for S (the game is in that room now).
+static void RepostGuard() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  At(1000);
+  uint32_t t = live::BeginJoin(kRoomSid);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0);
+  Frame(1001);
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->link() != doa4::rpo::Client::Link::kUp; }, 500));
+  At(1500);
+  live::Report(wire::kTypeRoomDelete, kRoomSid);  // dropped by the client: the link is down
+  CHECK(live::CurrentSid() == 0);
+  t = live::BeginJoin(kRoomSid);  // the game enters S again (held; its ticket fails while the link is down)
+  CHECK(t != 0 && live::CurrentSid() == kRoomSid);
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 2; }, 500));
+  Frame(1600);
+  CHECK(live::Counters().reposts == 0);
+  QuietMs(100);
+  CHECK(fake.received_of(wire::kTypeRoomDelete).empty());
+  live::ResetForTest();
+}
+
+// R105/R106 (G3): a host's leave never becomes the re-posted report. The room is then ended by a path that sets no
+// report itself (UndeliveredCreate), so the "not in that room now" guard cannot hide a wrongly kept leave.
+static void HostLeaveNoRepost() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  uint32_t ticket = 0;
+  HostWithJoiner(fake, 1000, &ticket);
+  live::Report(*live::ReportTypeFor(0x000B0013), live::CurrentSid());
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomLeave).size() == 1; }, 500));
+  live::UndeliveredCreate(ticket);  // ends the room (ROOM_DELETE), sets no end-of-room report
+  CHECK(live::CurrentSid() == 0 && !live::Hosting());
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 2; }, 500));
+  Frame(1100);
+  CHECK(live::Counters().reposts == 0);
+  QuietMs(100);
+  CHECK(fake.received_of(wire::kTypeRoomLeave).size() == 1);
+  live::ResetForTest();
+}
+
 // R107: a held create or join whose success was not delivered to the game leaves its room.
 static void Undelivered() {
   FakeServer fake({});
@@ -1088,6 +1159,9 @@ int main() {
   HostLeave();
   NonHostLeave();
   Repost();
+  RepostFutureStamp();
+  RepostGuard();
+  HostLeaveNoRepost();
   Undelivered();
   TicketRiseBeforeFirstFrame();
   RttReport();

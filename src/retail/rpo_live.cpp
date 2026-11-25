@@ -483,7 +483,9 @@ struct Rooms {
     uint32_t at = 0;
   };
   std::optional<EndReport> last_end;
-  // R107: the latest held create or join that finished with success, until the frame step says it was delivered
+  // R107: the latest held create or join that finished with success; nothing clears it on delivery (only
+  // UndeliveredCreate for its ticket, and a newer success replaces it). Client tickets are unique per process, so a
+  // stale entry never matches a later ticket
   struct Success {
     uint32_t ticket = 0;
     uint8_t type = 0;
@@ -719,7 +721,7 @@ uint32_t FinishCreate(uint32_t ticket) {
         r.member = false;
         r.token = m->token;
         r.last_heartbeat = now;
-        r.last_success = Rooms::Success{ticket, wire::kTypeRoomCreate, h.sid};  // R107: until delivered
+        r.last_success = Rooms::Success{ticket, wire::kTypeRoomCreate, h.sid};  // R107: the latest success
         r.room = std::move(h);
         result = 0;
       } else {
@@ -817,7 +819,7 @@ uint32_t FinishJoin(uint32_t ticket) {
         r.member = true;
         r.hosting = false;
         r.token = m->token;
-        r.last_success = Rooms::Success{ticket, wire::kTypeRoomJoin, h.sid};  // R107: until delivered
+        r.last_success = Rooms::Success{ticket, wire::kTypeRoomJoin, h.sid};  // R107: the latest success
         result = 0;
       } else {
         // joined a room the game has since left (a leave or delete reported while it was held): left again
@@ -973,7 +975,9 @@ void OnFrame(uint32_t now) {
       if (r.last_end) {
         const Rooms::EndReport e = *r.last_end;
         r.last_end.reset();
-        if (int32_t(now - e.at) >= 0 && now - e.at < kRepostMs && r.sid != e.sid) {
+        // R109 (#0909): the age through Since(), so a stamp newer than `now` (Report and OnFrame read the clock before
+        // the lock) is age 0 and still re-posted
+        if (Since(now, e.at) < kRepostMs && r.sid != e.sid) {
           const wire::Sid b = SidBytes(e.sid);
           c->Post(e.type, e.type == wire::kTypeRoomDelete ? wire::Encode(wire::RoomDelete{b})
                                                           : wire::Encode(wire::RoomLeave{b}));
