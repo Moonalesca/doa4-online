@@ -10,6 +10,8 @@
   seconds (each frame's timings, the network wait, the sound output and the pads) are saved as `trace_f<frame>.csv`
   in the session's folder; a session that ends in the game (not after a crash) also saves `trace_end_f<frame>.csv`.
   The trace is only written to your own disk: nothing is sent to the other player and nothing in the match changes.
+- Online: when a match runs below full speed, the sound now slows with it instead of crackling (Esc menu > Game >
+  Slow the sound with the game).
 
 ### Fixed
 - **Crash message when you close the game window (issue #22).** Since 0.3.4, closing the window often ended with

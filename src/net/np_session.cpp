@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +33,7 @@
 
 #include <xmmintrin.h>
 
+#include <rex/audio/output_speed.h>
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
@@ -106,6 +108,9 @@ REX_EXTERN(__imp__sub_82792040);
 REX_EXTERN(__imp__sub_82792038);
 // SDK netplay diagnostics export (sdk-np1 src/audio/sdl/sdl_audio_driver.cpp)
 REX_DLL_IMPORT void rex_audio_out_stats(uint64_t* silence_fills, uint32_t* queue_depth);
+// SDK output speed follower diagnostics (sdk src/audio/sdl/sdl_audio_driver.cpp, src/audio/audio_system.cpp)
+REX_DLL_IMPORT void rex_audio_speed_stats(rex::audio::AudioSpeedStats* out);
+REX_DLL_IMPORT float rex_audio_production_rate();
 }
 
 namespace doa4::np {
@@ -200,6 +205,11 @@ struct State {
   uint32_t adiag_window_min_depth = UINT32_MAX;
   double adiag_prev_hook_us = 0;     // the previous frame hook's own duration (t1 - t0)
   uint32_t adiag_lines = 0;
+  // output speed diagnostics (read-only telemetry, rex_audio_speed_stats): the 600-frame window's "aspeed:" line and
+  // the session's "aspeed total:" line at Quit, from deltas of the SDK's cumulative counters
+  bool aspeed_init = false;
+  rex::audio::AudioSpeedStats aspeed_base{};  // at the session's first frame hook
+  rex::audio::AudioSpeedStats aspeed_prev{};  // at the last window line
 
   // writer thread
   std::thread writer;
@@ -681,6 +691,95 @@ void WriterLoop() {
   }
 }
 
+// Output speed diagnostics (rex_audio_speed_stats; read-only: nothing sent, hashed or written to guest memory). The
+// baseline is taken at the session's first frame hook, like adiag_init.
+void AspeedInit(State& s) {
+  if (s.aspeed_init) return;
+  s.aspeed_init = true;
+  rex_audio_speed_stats(&s.aspeed_base);
+  s.aspeed_prev = s.aspeed_base;
+}
+
+// The text after "aspeed: frames A-B: " / "aspeed total: ", from the counters' change between `prev` and `now`:
+//   pops N silence S follow F, depth p5 X p50 Y min Z (of Q), ratio min R avg V below-1 K, rate avg P now P2,
+//   fades out O in I
+// depth p5 / p50: the smallest depth whose cumulative count reaches 5 % / 50 % of the pops (64 = 64 or more); min: the
+// lowest depth with a count; Q: the queue size. ratio min: the lowest ratio bin with a count, as 0.xx (1.00 = bin 51);
+// avg: the pops' mean ratio from the bins (a bin below 1 counts as its middle, 0.xx5); below-1: pops in bins 0-50.
+// rate avg: the production rate's mean over the follow pops ("-" without one); now: rex_audio_production_rate() read
+// here, so the rate shows with the switch off too. "-" for a value with no pops.
+std::string AspeedText(const rex::audio::AudioSpeedStats& now, const rex::audio::AudioSpeedStats& prev) {
+  const uint64_t pops = now.pops - prev.pops;
+  const uint64_t follow = now.follow_pops - prev.follow_pops;
+  uint64_t depth[65], ratio[52];
+  for (int i = 0; i < 65; ++i) depth[i] = now.depth_hist[i] - prev.depth_hist[i];
+  for (int i = 0; i < 52; ++i) ratio[i] = now.ratio_hist[i] - prev.ratio_hist[i];
+  const auto percentile = [&](double q) -> std::string {
+    uint64_t total = 0;
+    for (uint64_t c : depth) total += c;
+    if (!total) return "-";
+    const uint64_t need = std::max<uint64_t>(1, uint64_t(std::ceil(double(total) * q)));
+    uint64_t cum = 0;
+    for (int i = 0; i < 65; ++i) {
+      cum += depth[i];
+      if (cum >= need) return std::to_string(i);
+    }
+    return "64";
+  };
+  std::string depth_min = "-";
+  for (int i = 0; i < 65; ++i) {
+    if (depth[i]) {
+      depth_min = std::to_string(i);
+      break;
+    }
+  }
+  std::string ratio_min = "-";
+  uint64_t below = 0, counted = 0;
+  double ratio_sum = 0;
+  char buf[32];
+  for (int b = 0; b < 52; ++b) {
+    if (!ratio[b]) continue;
+    const double lo = b >= 51 ? 1.0 : 0.5 + b / 100.0;
+    if (ratio_min == "-") {
+      std::snprintf(buf, sizeof buf, "%.2f", lo);
+      ratio_min = buf;
+    }
+    if (b < 51) below += ratio[b];
+    counted += ratio[b];
+    ratio_sum += double(ratio[b]) * (b >= 51 ? 1.0 : lo + 0.005);
+  }
+  std::string ratio_avg = "-";
+  if (counted) {
+    std::snprintf(buf, sizeof buf, "%.3f", ratio_sum / double(counted));
+    ratio_avg = buf;
+  }
+  std::string rate_avg = "-";
+  if (follow) {
+    std::snprintf(buf, sizeof buf, "%.3f", (now.rate_sum - prev.rate_sum) / double(follow));
+    rate_avg = buf;
+  }
+  char line[400];
+  std::snprintf(line, sizeof line,
+                "pops %llu silence %llu follow %llu, depth p5 %s p50 %s min %s (of %u), ratio min %s avg %s below-1 %llu, "
+                "rate avg %s now %.3f, fades out %llu in %llu",
+                static_cast<unsigned long long>(pops), static_cast<unsigned long long>(now.silence - prev.silence),
+                static_cast<unsigned long long>(follow), percentile(0.05).c_str(), percentile(0.50).c_str(),
+                depth_min.c_str(), now.queue_frames, ratio_min.c_str(), ratio_avg.c_str(),
+                static_cast<unsigned long long>(below), rate_avg.c_str(), double(rex_audio_production_rate()),
+                static_cast<unsigned long long>(now.fades_out - prev.fades_out),
+                static_cast<unsigned long long>(now.fades_in - prev.fades_in));
+  return line;
+}
+
+// The 600-frame window's line (frames f - 599 to f), beside the window's timing line; then the window moves on.
+void AspeedWindowLine(State& s, uint32_t f) {
+  if (!s.aspeed_init) return;
+  rex::audio::AudioSpeedStats now{};
+  rex_audio_speed_stats(&now);
+  Log("aspeed: frames " + std::to_string(f - 599) + "-" + std::to_string(f) + ": " + AspeedText(now, s.aspeed_prev));
+  s.aspeed_prev = now;
+}
+
 void CloseFiles(State& s) {
   if (s.rec) std::fclose(s.rec), s.rec = nullptr;
   if (s.digest) std::fclose(s.digest), s.digest = nullptr;
@@ -697,6 +796,11 @@ void Quit(State& s, const std::string& why, bool ask_host = true) {
   s.quitting = true;
   Log(std::string("quit at frame ") + std::to_string(s.frame ? s.frame - 1 : 0) + ": " + why);
   LogDraws();  // the session's end (a record or replay run)
+  if (s.aspeed_init) {  // the output speed follower over the whole session (read-only telemetry)
+    rex::audio::AudioSpeedStats now{};
+    rex_audio_speed_stats(&now);
+    Log("aspeed total: " + AspeedText(now, s.aspeed_base));
+  }
   CloseFiles(s);
   det::Stop();
   g_active.store(false, std::memory_order_release);  // the hooks pass through from here on
@@ -1517,6 +1621,7 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
       s.adiag_init = true;
       s.adiag_fills = fills;
     }
+    AspeedInit(s);
     new_fills = fills - s.adiag_fills;
     s.adiag_fills = fills;
     s.adiag_window_fills += new_fills;
@@ -1621,6 +1726,7 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
       s.adiag_window_fills = 0;
       s.adiag_window_min_depth = UINT32_MAX;
     }
+    AspeedWindowLine(s, f);
     LogNetStats(s, "at frame " + std::to_string(f));
     // R10: the MXCSR control bits against the value at the session's start, logged once per change
     const uint32_t now_csr = _mm_getcsr() & 0xFFC0;
@@ -1746,6 +1852,7 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
   // the determinism layer (audio wait), frame period; 600-frame averages.
   const double t1 = Now(s);
   const double hook = t1 - t0 - det_us, hash = h1 - h0;
+  AspeedInit(s);  // the output speed diagnostics' baseline at the session's first frame hook
   s.sum_det_us += det_us;
   s.max_det_us = std::max(s.max_det_us, det_us);
   s.sum_hook_us += hook;
@@ -1767,6 +1874,7 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
                   s.sum_det_us / 600, s.max_det_us, s.sum_period_us / 600 / 1000,
                   600e6 / std::max(1.0, s.sum_period_us), s.max_period_us / 1000);
     Log(line);
+    AspeedWindowLine(s, f);
     s.window = 0;
     s.sum_hook_us = s.max_hook_us = s.sum_hash_us = s.max_hash_us = 0;
     s.sum_det_us = s.max_det_us = 0;
