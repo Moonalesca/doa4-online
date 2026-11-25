@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### New
+- Alpha-152's teleport light takes her colour costume's colour
+
 ## 0.3.8 (2026-11-24)
 
 ### New
