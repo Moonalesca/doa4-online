@@ -22,6 +22,8 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -277,9 +279,12 @@ inline bool SetIntact(const GuestBytes& g, const LightSet& s, uint32_t set_va) {
 // count bits as they are now and +4 are never written (a device stage slot may still hold the descriptor). Only bytes
 // that differ are written; never a source byte. False (+ *why) and nothing written when BuildLightSet would refuse, and
 // when the copies made now do not hash to s.data_hash ("source changed": efc0's data is no longer what the set was built
-// from, and rewriting it would put bytes in the set that were never built; plan D9's invariant, ruling TC40).
+// from, and rewriting it would put bytes in the set that were never built; plan D9's invariant, ruling TC40); then
+// *source_changed (when given) is true, and false after every other outcome. A descriptor's +0 is read once and, when
+// g.write_be32 is set, written with one 32-bit store (only when it differs; ruling TC45), else byte by byte.
 inline bool RewriteLightSet(const GuestBytes& g, const EfcLight& efc, const colourgen::AlphaRecipe& r, uint32_t set_va,
-                            const LightSet& s, std::string* why) {
+                            const LightSet& s, std::string* why, bool* source_changed = nullptr) {
+  if (source_changed) *source_changed = false;
   if ((set_va & 0xFFFu) != 0) {
     detail::SetWhy(why, "light set: the set address " + detail::Hex(set_va) + " is not 4 KiB aligned");
     return false;
@@ -291,6 +296,7 @@ inline bool RewriteLightSet(const GuestBytes& g, const EfcLight& efc, const colo
     for (uint8_t v : c.data[slot]) h = detail::Fnv1a64Step(h, v);
   if (h != s.data_hash) {
     detail::SetWhy(why, "light set: source changed since the build (the data no longer hashes to the built set's)");
+    if (source_changed) *source_changed = true;
     return false;
   }
   for (int slot = 0; slot < 2; ++slot)
@@ -300,7 +306,11 @@ inline bool RewriteLightSet(const GuestBytes& g, const EfcLight& efc, const colo
     const uint32_t at = set_va + kDescPage + kDescStride * uint32_t(k);
     const uint32_t now = g.ReadBe32(at);
     const uint32_t want = (now & kGameWrittenMask0) | (detail::Be(s.built_desc[k], 0) & ~kGameWrittenMask0);
-    for (uint32_t i = 0; i < 4; ++i) detail::WriteIfDiffers(g, at + i, uint8_t(want >> (24 - 8 * i)));
+    if (g.write_be32) {  // ruling TC45: one 32-bit store, so the game's bind count update never meets a half-written word
+      if (want != now) g.write_be32(at, want);
+    } else {
+      for (uint32_t i = 0; i < 4; ++i) detail::WriteIfDiffers(g, at + i, uint8_t(want >> (24 - 8 * i)));
+    }
     for (uint32_t i = 8; i < kDescCopyBytes; ++i) detail::WriteIfDiffers(g, at + i, s.built_desc[k][i]);
   }
   return true;
@@ -443,6 +453,109 @@ inline std::optional<Swap> Replacement(
                 [&](uint32_t i, LightSet* out) { return build(efc, *recipe, i, out); }, &index);
   if (!set) return std::nullopt;
   return Swap{set->desc[k], index, *set};
+}
+
+// The block (plan D2, ruling TC19): reserved once at start-up before any guest code (dead_or_alive_4_app.h, beside the
+// move guard's block), in every process; kMaxLightSets * kSetStride bytes. Until InstallBlock runs (or when the
+// reservation failed: "Part C off") BlockInstalled() is false and the swap hook passes every call through.
+inline constexpr uint32_t kBlockBytes = kMaxLightSets * kSetStride;
+namespace detail {
+inline std::atomic<uint32_t> g_block_va{0}, g_block_phys{0};
+}  // namespace detail
+inline void InstallBlock(uint32_t va, uint32_t phys) {
+  detail::g_block_phys.store(phys, std::memory_order_relaxed);
+  detail::g_block_va.store(va, std::memory_order_release);
+}
+inline bool BlockInstalled() { return detail::g_block_va.load(std::memory_order_acquire) != 0; }
+inline uint32_t BlockVa() { return detail::g_block_va.load(std::memory_order_acquire); }
+inline uint32_t BlockPhys() { return detail::g_block_phys.load(std::memory_order_relaxed); }
+
+// The keys whose rewrite RewriteLightSet refused as "source changed" (ruling TC44): DecideSwap makes no rewrite attempt
+// and writes no new log line for a latched key. One mutex; Add is true only for the call that latched the key.
+class RefusalLatch {
+ public:
+  bool Has(const SetKey& key) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const SetKey& k : keys_)
+      if (k == key) return true;
+    return false;
+  }
+  bool Add(const SetKey& key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const SetKey& k : keys_)
+      if (k == key) return false;
+    keys_.push_back(key);
+    return true;
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::vector<SetKey> keys_;
+};
+
+// What the swap hook does at one call of sub_82737418 (DecideSwap).
+struct SwapDecision {
+  std::optional<Swap> swap;    // set: the word *(*(r5 + kListPtr)) becomes swap->desc for the call, and is put back after
+  bool rewrote = false;        // the set was not intact and RewriteLightSet put it back (the hook logs it)
+  std::string why;             // a degrade at this call, for one log line; empty when there is nothing to say
+  uint32_t intact_checks = 0;  // SetIntact calls made at this call (0, 1 or 2)
+  uint64_t intact_ns = 0;      // their time, for the hook's timing line (ruling TC46)
+};
+using SetBuilder = std::function<bool(const EfcLight&, uint32_t recipe, uint32_t set_index, LightSet*)>;
+
+// The swap sequence at one call of sub_82737418 (rulings TC40, TC44): Replacement (nothing at all when it gives none);
+// the set's address = block_va + set_index * kSetStride; SetIntact(set) true: swap. False: the recipe for the rewrite
+// is RecipeIndexFor(fighter) -> RecipeForIndex, never the set's place (places are given out in order of first need, so a
+// place's index is not a recipe index); a key latched by an earlier "source changed" refusal stops here (no rewrite
+// attempt, no line); else RewriteLightSet, and on true SetIntact again: swap only when it now holds. Every other outcome
+// is no swap (the stack word is left alone) and one reason in `why`; a "source changed" refusal latches the key. The
+// SetIntact calls are timed (steady clock) for the hook's timing line. Writes only through RewriteLightSet.
+inline SwapDecision DecideSwap(const GuestBytes& g, uint32_t lr, uint32_t r5, int fighter, const EfcLight& efc,
+                               const alpha_colours::Rows& rows, SetStore& store, const SetBuilder& build,
+                               uint32_t block_va, RefusalLatch& latch) {
+  SwapDecision d;
+  const std::optional<Swap> r = Replacement(g, lr, r5, fighter, efc, rows, store, build);
+  if (!r) return d;
+  const uint32_t set_va = block_va + r->set_index * kSetStride;
+  const auto intact = [&] {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = SetIntact(g, r->set, set_va);
+    d.intact_ns += uint64_t(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    ++d.intact_checks;
+    return ok;
+  };
+  if (intact()) {
+    d.swap = r;
+    return d;
+  }
+  const std::string place = "set " + std::to_string(r->set_index) + " (" + detail::Hex(set_va) + ")";
+  const std::optional<uint32_t> recipe = RecipeIndexFor(g, uint32_t(fighter), rows);
+  if (!recipe) {
+    d.why = place + " not intact, and no recipe for the rewrite";
+    return d;
+  }
+  const SetKey key{*recipe, efc.tex[0].desc, efc.tex[1].desc};
+  if (latch.Has(key)) return d;
+  const std::optional<colourgen::AlphaRecipe> recipe_values = RecipeForIndex(*recipe);
+  if (!recipe_values) {
+    d.why = place + " not intact, and recipe index " + std::to_string(*recipe) + " has no recipe";
+    return d;
+  }
+  std::string why;
+  bool source_changed = false;
+  if (!RewriteLightSet(g, efc, *recipe_values, set_va, r->set, &why, &source_changed)) {
+    if (source_changed && !latch.Add(key)) return d;  // another thread latched it first: its line says it
+    d.why = place + " not intact; the rewrite refused: " + why + (source_changed ? " (no rewrite from now on)" : "");
+    return d;
+  }
+  if (!intact()) {
+    d.why = place + " still not intact after the rewrite";
+    return d;
+  }
+  d.rewrote = true;
+  d.swap = r;
+  return d;
 }
 
 }  // namespace doa4::teleport_light

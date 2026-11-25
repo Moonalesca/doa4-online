@@ -2,7 +2,8 @@
 // The pure logic the two hooks call: finding efc0's two light textures (FindEfcLight, DecodeDescriptor), building and
 // checking a light set in a guest block (BuildLightSet, SetIntact, RewriteLightSet), the set store (SetStore), the
 // fighter scope (FighterScope), the recipe for a fighter (RecipeIndexFor, RecipeForIndex) and the swap decision
-// (Replacement: the descriptor, the store's place and set); plus
+// (Replacement: the descriptor, the store's place and set), the swap sequence the hook runs (DecideSwap, rulings TC44,
+// TC45: SetIntact, the rewrite with the fighter's recipe, the "source changed" latch, +0 as one 32-bit store); plus
 // alpha_colours::RowName(const Rows&, model). All on synthetic guest bytes (a map; unset bytes read 0): no byte of any
 // game file is in this file. Built and run by run_teleport_light_test.bat. Each test prints "-- <name>" when it starts;
 // the last lines are GREEN-SITES and RED-SITES (check lines that ran without and with a failure: the mutation probe
@@ -91,9 +92,16 @@ struct Fake {
   size_t writes = 0;
   std::vector<std::pair<uint32_t, uint32_t>> guarded;  // [lo, hi): the code under test must write nothing there
   size_t guarded_writes = 0;
+  // Task 5 (additive: empty in every older test): reads counted in [lo, hi) (a rewrite attempt reads efc0's data), and
+  // bytes whose writes are counted but dropped (memory that does not keep what the code writes).
+  std::vector<std::pair<uint32_t, uint32_t>> read_watch;
+  size_t watched_reads = 0;
+  std::vector<std::pair<uint32_t, uint32_t>> stuck;
   doa4::GuestBytes g;
   Fake()
       : g{[this](uint32_t a) {
+            for (const auto& r : read_watch)
+              if (a >= r.first && a < r.second) ++watched_reads;
             const auto it = mem.find(a);
             return it == mem.end() ? uint8_t(0) : it->second;
           },
@@ -101,6 +109,8 @@ struct Fake {
             ++writes;
             for (const auto& r : guarded)
               if (a >= r.first && a < r.second) ++guarded_writes;
+            for (const auto& r : stuck)
+              if (a >= r.first && a < r.second) return;
             mem[a] = v;
           }} {}
   Fake(const Fake&) = delete;
@@ -990,6 +1000,215 @@ static void TestRowNameRows() {
   CK(ac::RowName(r, kRed).empty());
 }
 
+// ---- the swap sequence (ruling TC44: DecideSwap) and the +0 store of the rewrite (ruling TC45) ----
+
+static constexpr uint32_t kBlockPhys = kBlockVa - 0xE0000000 + 0x1000;  // as GetPhysicalAddress gives it (recon Q7)
+static constexpr uint32_t kStride = 0x7000;                             // plan D3
+static_assert(kBlockPhys == 0x01000000, "block physical address");
+
+// A live store: sets built by the real BuildLightSet into the fake's block (place i at kBlockVa + 0x7000 * i) from the
+// synthetic efc0, with the recipe RecipeForIndex gives the build's recipe index (as the hook's build does). Fighter 0
+// is red (load slot 0, model 7: recipe 0), fighter 1 lilac (slot 1, model 9: recipe 2); the stack word is efc0's A.
+struct Live {
+  Fake f;
+  ac::Rows rows = FullRows();
+  tl::SetStore store;
+  tl::RefusalLatch latch;
+  tl::EfcLight efc{};
+  bool found = false;
+  std::vector<std::pair<uint32_t, uint32_t>> builds;  // (recipe, place) per build call
+  tl::SetBuilder build = [this](const tl::EfcLight& e, uint32_t recipe, uint32_t index, tl::LightSet* out) {
+    builds.push_back({recipe, index});
+    const std::optional<cg::AlphaRecipe> r = tl::RecipeForIndex(recipe);
+    std::string why;
+    return r.has_value() &&
+           tl::BuildLightSet(f.g, e, *r, kBlockVa + kStride * index, kBlockPhys + kStride * index, out, &why);
+  };
+  Live() {
+    Lay(f, Layout());
+    const std::optional<tl::EfcLight> e = tl::FindEfcLight(f.g, nullptr);
+    found = e.has_value();
+    if (e) efc = *e;
+    SetPlayerSlot(f, 0, 0);
+    SetPlayerSlot(f, 1, 1);
+    SetLoadRow(f, 0, 16, kRed);
+    SetLoadRow(f, 1, 16, kLilac);
+    SetList(f, kDescA);
+    f.read_watch = {{kDataA, kDataA + 8192}, {kDataB, kDataB + 16384}};  // efc0's data: read only by a build or rewrite
+  }
+  Live(const Live&) = delete;
+  Live& operator=(const Live&) = delete;
+  tl::SwapDecision Decide(uint32_t lr, int fighter) {
+    return tl::DecideSwap(f.g, lr, kR5, fighter, efc, rows, store, build, kBlockVa, latch);
+  }
+  void Zero() {
+    f.writes = 0;
+    f.watched_reads = 0;
+    f.guarded_writes = 0;
+  }
+};
+static uint32_t Desc0(const tl::SwapDecision& d) { return d.swap ? d.swap->desc : 0; }
+
+static void TestDecideIntact() {
+  Group("DecideSwapIntactSwaps");
+  Live L;
+  CKF(L.found, "fixture: efc0 found");
+  const tl::SwapDecision first = L.Decide(kCallA, 0);  // builds red's set in place 0, then checks it
+  CKF(first.swap.has_value() && Desc0(first) == SetDesc(0, 0) && L.builds.size() == 1 && L.f.watched_reads > 0,
+      "first call: swap %08x, %zu builds, %zu source reads", Desc0(first), L.builds.size(), L.f.watched_reads);
+  L.Zero();
+  const tl::SwapDecision d = L.Decide(kCallA, 0);  // the set is intact: swap, nothing written, no rewrite attempt
+  CKF(d.swap.has_value() && Desc0(d) == kBlockVa + 0x6000 && d.swap->set_index == 0, "intact: swap %08x", Desc0(d));
+  CKF(!d.rewrote && d.why.empty() && d.intact_checks == 1, "intact: rewrote %d, why '%s', %u checks", int(d.rewrote),
+      d.why.c_str(), d.intact_checks);
+  CKF(L.f.writes == 0 && L.f.watched_reads == 0, "intact: %zu writes, %zu reads of efc0's data", L.f.writes,
+      L.f.watched_reads);
+  SetList(L.f, kDescB);
+  const tl::SwapDecision b = L.Decide(kCallB, 0);
+  CKF(Desc0(b) == kBlockVa + 0x6040 && L.builds.size() == 1, "call B: swap %08x", Desc0(b));
+}
+
+static void TestDecideRewrites() {
+  Group("DecideSwapRewritesDamaged");
+  Live L;
+  const tl::SwapDecision first = L.Decide(kCallA, 0);
+  CKF(first.swap.has_value(), "fixture: the set built");
+  if (!first.swap) return;
+  const Bytes built = L.f.GetBytes(kBlockVa, 0x6000);
+  L.f.Put8(kBlockVa + 0x2000 + 99, uint8_t(L.f.Get8(kBlockVa + 0x2000 + 99) ^ 0x3C));  // one data byte damaged
+  CKF(!tl::SetIntact(L.f.g, first.swap->set, kBlockVa), "fixture: the damage is seen");
+  L.Zero();
+  const tl::SwapDecision d = L.Decide(kCallA, 0);
+  CKF(d.swap.has_value() && Desc0(d) == SetDesc(0, 0) && d.rewrote && d.why.empty() && d.intact_checks == 2,
+      "damaged: swap %08x, rewrote %d, why '%s', %u checks", Desc0(d), int(d.rewrote), d.why.c_str(), d.intact_checks);
+  CKF(L.f.GetBytes(kBlockVa, 0x6000) == built && L.f.watched_reads > 0 && L.f.writes == 1,
+      "the data put back by one write: %zu writes, %zu source reads", L.f.writes, L.f.watched_reads);
+}
+
+static void TestDecideLatch() {
+  Group("DecideSwapSourceChangedLatched");
+  Live L;
+  CK(L.Decide(kCallA, 0).swap.has_value());  // red's set, place 0
+  L.f.Put8(kBlockVa + 0x10, uint8_t(L.f.Get8(kBlockVa + 0x10) ^ 0x01));  // the set damaged
+  const uint8_t src = L.f.Get8(kDataB + 8 * 10 + 5);
+  L.f.Put8(kDataB + 8 * 10 + 5, uint8_t(src ^ 0x0F));  // efc0's data changed since the build (an index byte)
+  L.Zero();
+  const tl::SwapDecision d1 = L.Decide(kCallA, 0);
+  CKF(!d1.swap && Has(d1.why, "source changed") && L.f.writes == 0, "first: swap %08x, why '%s', %zu writes", Desc0(d1),
+      d1.why.c_str(), L.f.writes);
+  CKF(L.f.watched_reads > 0, "first: a rewrite attempt reads efc0's data (%zu reads)", L.f.watched_reads);
+  L.Zero();
+  const tl::SwapDecision d2 = L.Decide(kCallA, 0);  // the key is latched: no rewrite attempt, no new line
+  CKF(!d2.swap && d2.why.empty() && L.f.watched_reads == 0 && L.f.writes == 0,
+      "second: swap %08x, why '%s', %zu source reads, %zu writes", Desc0(d2), d2.why.c_str(), L.f.watched_reads,
+      L.f.writes);
+  L.f.Put8(kDataB + 8 * 10 + 5, src);  // the source as built again: the key stays latched (deliberate: no attempt)
+  L.Zero();
+  const tl::SwapDecision d3 = L.Decide(kCallA, 0);
+  CKF(!d3.swap && d3.why.empty() && L.f.watched_reads == 0, "third: swap %08x, why '%s', %zu source reads", Desc0(d3),
+      d3.why.c_str(), L.f.watched_reads);
+  // per key: lilac's set (another key, place 1) damaged gets its own rewrite
+  CK(L.Decide(kCallA, 1).swap.has_value());
+  L.f.Put8(kBlockVa + kStride + 0x10, uint8_t(L.f.Get8(kBlockVa + kStride + 0x10) ^ 0x01));
+  L.Zero();
+  const tl::SwapDecision d4 = L.Decide(kCallA, 1);
+  CKF(Desc0(d4) == SetDesc(1, 0) && d4.rewrote && L.f.watched_reads > 0, "lilac: swap %08x, rewrote %d", Desc0(d4),
+      int(d4.rewrote));
+}
+
+static void TestDecideStillDamaged() {
+  Group("DecideSwapStillNotIntact");
+  Live L;
+  CK(L.Decide(kCallA, 0).swap.has_value());
+  const uint32_t at = kBlockVa + 0x1000 + 7;
+  L.f.Put8(at, uint8_t(L.f.Get8(at) ^ 0x81));
+  L.f.stuck = {{at, at + 1}};  // the rewrite's write to this byte does not hold
+  L.Zero();
+  const tl::SwapDecision d = L.Decide(kCallA, 0);
+  CKF(!d.swap && Has(d.why, "still not intact") && !d.rewrote && d.intact_checks == 2,
+      "swap %08x, why '%s', rewrote %d, %u checks", Desc0(d), d.why.c_str(), int(d.rewrote), d.intact_checks);
+  CKF(L.f.watched_reads > 0 && L.f.writes == 1, "the rewrite ran: %zu source reads, %zu writes", L.f.watched_reads,
+      L.f.writes);
+}
+
+static void TestDecideRecipeNotPlace() {
+  Group("DecideSwapRewriteRecipeNotPlace");
+  Live L;
+  const tl::SwapDecision lilac = L.Decide(kCallA, 1);  // the first key: lilac (recipe 2) in place 0
+  const tl::SwapDecision red = L.Decide(kCallA, 0);    // the second: red (recipe 0) in place 1
+  CKF(lilac.swap && lilac.swap->set_index == 0 && red.swap && red.swap->set_index == 1 && L.builds.size() == 2 &&
+          L.builds[1].first == 0 && L.builds[1].second == 1,
+      "fixture: lilac at place 0, red at place 1 (%zu builds)", L.builds.size());
+  const Layout lay;
+  const Bytes red_small = Recoloured(DataOf(lay, 0), cg::kAlphaRed), red_tall = Recoloured(DataOf(lay, 1), cg::kAlphaRed);
+  const Bytes blue_small = Recoloured(DataOf(lay, 0), cg::kAlphaBlue);  // RecipeForIndex(1): place 1's index as a recipe
+  const uint32_t set1 = kBlockVa + kStride;
+  CKF(red_small.size() == 8192 && red_small != blue_small && L.f.GetBytes(set1, 8192) == red_small,
+      "fixture: place 1 holds red, which differs from blue");
+  const Bytes lilac_set = L.f.GetBytes(kBlockVa, 0x7000);
+  L.f.Put8(set1 + 0x2000 + 5, uint8_t(L.f.Get8(set1 + 0x2000 + 5) ^ 0x44));
+  L.Zero();
+  const tl::SwapDecision d = L.Decide(kCallA, 0);
+  CKF(Desc0(d) == SetDesc(1, 0) && d.rewrote && d.why.empty(), "red rewritten: swap %08x, rewrote %d, why '%s'", Desc0(d),
+      int(d.rewrote), d.why.c_str());
+  CKF(L.f.GetBytes(set1, 8192) == red_small && L.f.GetBytes(set1 + 0x2000, 16384) == red_tall,
+      "place 1 is not red's data after the rewrite");
+  CKF(L.f.GetBytes(kBlockVa, 0x7000) == lilac_set, "place 0 (lilac) was written");
+}
+
+static void TestDecideNoReplacement() {
+  Group("DecideSwapNoReplacementNothing");
+  Live L;
+  CK(L.Decide(kCallA, 0).swap.has_value());  // a built set exists, damaged below: a skipped gate would rewrite it
+  L.f.Put8(kBlockVa + 0x20, uint8_t(L.f.Get8(kBlockVa + 0x20) ^ 0x01));
+  L.Zero();
+  struct Call {
+    uint32_t lr;
+    int fighter;
+    uint32_t word;
+  };
+  const Call calls[] = {{kOther[0], 0, kDescA}, {kOther[13], 0, kDescB}, {kCallA, -1, kDescA},
+                        {kCallA, 4, kDescA},    {kCallA, 0, kDescB},     {kCallB, 0, kDescA}};
+  for (const Call& c : calls) {
+    SetList(L.f, c.word);
+    const tl::SwapDecision d = L.Decide(c.lr, c.fighter);
+    CKF(!d.swap && d.why.empty() && !d.rewrote && d.intact_checks == 0,
+        "lr %08x fighter %d word %08x: swap %08x, why '%s', %u checks", c.lr, c.fighter, c.word, Desc0(d), d.why.c_str(),
+        d.intact_checks);
+  }
+  CKF(L.f.writes == 0 && L.f.watched_reads == 0 && L.builds.size() == 1, "%zu writes, %zu source reads, %zu builds",
+      L.f.writes, L.f.watched_reads, L.builds.size());
+}
+
+static void TestRewriteBe32() {
+  Group("RewriteStoresWordZeroOnce");
+  Fake f;
+  Lay(f, Layout());
+  std::string why;
+  const std::optional<tl::EfcLight> e = tl::FindEfcLight(f.g, &why);
+  CKF(e.has_value(), "fixture: %s", why.c_str());
+  if (!e) return;
+  tl::LightSet s{};
+  const bool built = tl::BuildLightSet(f.g, *e, cg::kAlphaRed, kSetVa, kSetPhys, &s, &why);
+  CKF(built, "build: %s", why.c_str());
+  const uint32_t d0 = kSetVa + 0x6000, d1 = kSetVa + 0x6040;
+  const uint32_t built0 = f.Get32(d0), built1 = f.Get32(d1);
+  f.Put32(d0, (built0 ^ 0x00040000u) | 0x00280000u);  // type bit 18 flipped (ours), bind count 0b00101 (the game's)
+  std::vector<std::pair<uint32_t, uint32_t>> stores;
+  f.g.write_be32 = [&f, &stores](uint32_t a, uint32_t v) {
+    stores.push_back({a, v});
+    f.Put32(a, v);
+  };
+  f.guarded = {{d0, d0 + 4}, {d1, d1 + 4}};  // byte writes to either +0
+  CK(!tl::SetIntact(f.g, s, kSetVa));
+  const bool ok = tl::RewriteLightSet(f.g, *e, cg::kAlphaRed, kSetVa, s, &why);
+  CKF(ok && stores.size() == 1 && stores[0].first == d0 && stores[0].second == (built0 | 0x00280000u),
+      "rewrite %d: %zu 32-bit stores (first at %08x value %08x; want one at %08x value %08x)", int(ok), stores.size(),
+      stores.empty() ? 0u : stores[0].first, stores.empty() ? 0u : stores[0].second, d0, built0 | 0x00280000u);
+  CKF(f.guarded_writes == 0, "%zu byte writes to a descriptor's +0..+3", f.guarded_writes);
+  CK(tl::SetIntact(f.g, s, kSetVa) && f.Get32(d1) == built1);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 
 // A group that throws loses its remaining checks, never the other groups'.
@@ -1042,6 +1261,13 @@ int main() {
   RunGroup(TestRewriteRefusals, "RewriteRefusals");
   RunGroup(TestSwapCarriesStoreSet, "SwapCarriesStoreSet");
   RunGroup(TestRecipeForIndex, "RecipeForIndexFromSlots");
+  RunGroup(TestDecideIntact, "DecideSwapIntactSwaps");
+  RunGroup(TestDecideRewrites, "DecideSwapRewritesDamaged");
+  RunGroup(TestDecideLatch, "DecideSwapSourceChangedLatched");
+  RunGroup(TestDecideStillDamaged, "DecideSwapStillNotIntact");
+  RunGroup(TestDecideRecipeNotPlace, "DecideSwapRewriteRecipeNotPlace");
+  RunGroup(TestDecideNoReplacement, "DecideSwapNoReplacementNothing");
+  RunGroup(TestRewriteBe32, "RewriteStoresWordZeroOnce");
   PrintSites();
   std::printf("teleport_light: %d checks run\n", g_checks);
   if (g_failures) {
