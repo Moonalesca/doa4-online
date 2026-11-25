@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "doa4_costume_lists.h"
+#include "doa4_file_rows.h"
 #include "doa4_guest.h"
 #include "doa4_suits_manifest.h"
 
@@ -47,12 +48,13 @@ inline constexpr uint64_t kWholeCat = 0x400000;
 // list pointer is a table when inside them, or outside the XEX heap (a box's or Apply's block): IsCostumeTable.
 inline constexpr uint32_t kImageStart = 0x82000000;
 inline constexpr uint32_t kImageEnd = 0x83000000;
-// Found by reading the game's table readers: sub_8249A710 indexes a 15-entry
-// threshold table by the unlock count, so a character keeps at most 17 costumes; a costume
-// number at or above max makes the lookup read variant bytes past the array, so the list and
+// At most 255 costumes per character (doa4_costume_lists.h; 17 up to 0.3.8, the threshold readers' table, now clamped by
+// their hooks). A costume number at or above max makes the lookup read variant bytes past the array, so the list and
 // variant copies are 256 bytes with zeros after the data (a u8 costume number cannot reach past).
 inline constexpr uint32_t kMaxCostumesLimit = costume_lists::kCostumeLimit;
 inline constexpr uint32_t kTableBlock = costume_lists::kFullBlock;
+// The file table these comments name is the retail one file_rows reads (ruling C25).
+static_assert(kFileTable == file_rows::kRetailTable && kFileCount == file_rows::kRetailCount);
 
 // A set of model indexes 0..255 (a model index is one byte). Words of 4 bytes, so GuardState has
 // no tail padding: the host test's "one past her last record" read still lands on the neighbour
@@ -88,6 +90,10 @@ struct GuardState {
 // Records in character c's block: the distance to the next character's block (pointers inside
 // the image only); 0 for the last block and for c >= 25.
 uint32_t RecordCount(const GuestBytes& guest, uint32_t character);
+// The same, with the last block (Bayman's, charId 24: 3 records end at the model table, census C16) ended at the model
+// table's start kModelTable when no other block lies above it. For the library path only (Task 10); the match path, the
+// guard and Apply keep RecordCount (ruling C1).
+uint32_t RecordCountBounded(const GuestBytes& guest, uint32_t character);
 GuardState ReadGuardState(const GuestBytes& guest);
 
 struct FileLoc {
@@ -118,11 +124,10 @@ struct Applied {
   bool replaced = false;  // an Extra that took the list entry of costume `costume` (no costume was added)
 };
 // A costume put in by Apply before the suits: a colour costume (doa4_colour_costumes) or a library costume's row
-// (doa4_library_layout.h TableRows). Its record is {body_tpr, body_cat, 0xFFFF, 0xFFFF} until Task 9 writes part_tpr, part_cat.
+// (doa4_library_layout.h TableRows). Its record is {body_tpr, body_cat, part_tpr, part_cat}.
 struct Extra {
   uint8_t character = 0;
-  uint16_t body_tpr = 0, body_cat = 0;  // the record is {body_tpr, body_cat, part_tpr, part_cat} once Task 9 writes the part
-                                        // words from the two fields below; until then Apply writes {.., 0xFFFF, 0xFFFF}
+  uint16_t body_tpr = 0, body_cat = 0;  // the record's body pair; its part pair is the two fields below
   int replaces = -1;                    // costume number whose list entry becomes the new model, or -1 to append
   std::string label;
   // A library costume's head part (doa4_library_layout.h TableRows); 0xFFFF, 0xFFFF = no part (a colour slot's record).
@@ -152,14 +157,17 @@ using AllocFn = std::function<uint32_t(uint32_t size)>;
 //
 // With `extras` (the colour costumes): per character her extras go first, in input order, then her suits, in ONE record-block
 // copy and one list copy (after a block moved, RecordCount gives 0, so a second Apply cannot append to her: everything for
-// her goes in this one call). Every extra appends a record {body_tpr, body_cat, 0xFFFF, 0xFFFF}. An appending extra
+// her goes in this one call). Every extra appends a record {body_tpr, body_cat, part_tpr, part_cat}. An appending extra
 // (replaces -1) adds a costume like a suit. A replacing extra writes its model into her list at index sum(var[0..replaces)),
 // with max and len unchanged (it adds no costume); it needs 0 <= replaces < max as her tables stand before this call,
 // var[replaces] == 1, that index inside her list, and no earlier extra replacing the same costume; else it is refused by name
-// (`refused[label]`, adding no record) and the others go in. The 17-costume and 255-record limits count extras and suits
-// together: one past a limit is refused by name and the ones before it stay. `Applied::replaced` marks a replacing extra.
+// (`refused[label]`, adding no record) and the others go in. The three limits (list length 255, costumes kMaxCostumesLimit,
+// 255 records) count extras and suits together: one past a limit is refused by name ("too many costumes (at most N)" for all
+// three) and the ones before it stay. `Applied::replaced` marks a replacing extra.
+// `costume_limit` is the costume maximum's limit; every product call leaves it at kMaxCostumesLimit (host tests pass 17 to
+// show the raise changes nothing for a match process's input, ruling C60).
 ApplyResult Apply(const GuestBytes& guest, const AllocFn& alloc, const std::vector<Extra>& extras,
-                  const std::vector<suits::Suit>& suits);
+                  const std::vector<suits::Suit>& suits, uint32_t costume_limit = kMaxCostumesLimit);
 // The same with no extras (every caller before the colour costumes).
 ApplyResult Apply(const GuestBytes& guest, const AllocFn& alloc, const std::vector<suits::Suit>& suits);
 

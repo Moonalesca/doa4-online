@@ -833,6 +833,66 @@ static void TestCostumeBlockFailure() {
   }
 }
 
+// Review Focus 4 (costume library Task 9): "An Extras box switched in the menu while its character holds more than 32 list
+// entries: the boxes' own blocks are 32 bytes. Every costume stays listed after the switch." Kokoro (charId 10, 7 costumes,
+// her box adds 2) with 40 costumes carried (CarrySuits after costumes::Apply), the box switched off and on twice from each
+// start state: each time her list is her own 7, the box's 2 when on, then the 40 in order; the block under her list and
+// variants is a 256-byte block (CostumeGuest's exact-size blocks count any write past it) with zeros from her last entry
+// to its end. The 40 sit on her own models 1..19 (no record appended), so Apply needs no record block here.
+static void TestBoxSwitchKeepsManyCarried() {
+  namespace co = doa4::costumes;
+  const auto any = [](uint32_t, uint32_t, bool) { return true; };
+  const CostumeTables& t = g_tables[0x0A];
+  CHECK(t.length == 7 && t.maximum == 7);  // precondition: one list entry per costume, so 7 + 2 + 40 = 49 > 32
+  std::vector<doa4::suits::Suit> suits;
+  std::vector<uint8_t> models;
+  for (int j = 0; j < 40; ++j) {
+    doa4::suits::Suit s;
+    s.character = 0x0A;
+    s.own_model = 1 + j % 19;
+    s.design = "carried" + std::to_string(j);
+    suits.push_back(s);
+    models.push_back(uint8_t(1 + j % 19));
+  }
+  for (const bool start_on : {true, false}) {
+    CostumeGuest g;
+    TweakPatcher patcher;
+    patcher.CaptureOriginals(g.guest, g.alloc);
+    if (start_on) CHECK(patcher.Apply(g.guest, kKokoroKimonos, true, any).empty());
+    const co::ApplyResult r = co::Apply(g.guest, g.alloc, suits);
+    CHECK(r.applied.size() == 40 && r.errors.empty());
+    CHECK(patcher.CarrySuits(g.guest, g.alloc, 0x0A, models).empty());
+    const auto expect = [&](bool on) {
+      std::vector<uint8_t> want(t.list.begin(), t.list.end());
+      if (on) want.insert(want.end(), {0x08, 0x03});
+      want.insert(want.end(), models.begin(), models.end());
+      const uint32_t list = g.Be32(kCostumeList + 4 * 0x0A), variants = g.Be32(kCostumeVariants + 4 * 0x0A);
+      const uint32_t n = uint32_t(want.size());
+      CHECK(g.guest.Read(kCostumeLength + 0x0A) == n && g.guest.Read(kCostumeMax + 0x0A) == n);
+      CHECK(g.blocks.count(list) == 1 && g.blocks[list] == 256 && g.blocks.count(variants) == 1 && g.blocks[variants] == 256);
+      bool listed = true, ones = true, zeros = true;
+      for (uint32_t i = 0; i < n; ++i) {
+        listed = listed && g.guest.Read(list + i) == want[i];
+        ones = ones && g.guest.Read(variants + i) == 1;
+      }
+      for (uint32_t i = n; i < 256; ++i) zeros = zeros && g.guest.Read(list + i) == 0 && g.guest.Read(variants + i) == 0;
+      CHECK(listed);  // every one of the 40 still in her list, after her own and the box's
+      CHECK(ones);
+      CHECK(zeros);   // to the block's end
+      for (uint32_t j = 0; j < 40; ++j) CHECK(LookUp(g, 0x0A, n - 40 + j) == int(models[j]));
+      CHECK(patcher.IsOn(g.guest, kKokoroKimonos) == on);
+      CHECK(g.stray_writes == 0);
+    };
+    expect(start_on);
+    for (int round = 0; round < 2; ++round) {
+      CHECK(patcher.Apply(g.guest, kKokoroKimonos, !start_on, any).empty());
+      expect(!start_on);
+      CHECK(patcher.Apply(g.guest, kKokoroKimonos, start_on, any).empty());
+      expect(start_on);
+    }
+  }
+}
+
 // The tests that use the patch sites' originals.
 // A general rule (first written for the vanilla box's Task 7, whose load skipped the tweaks; vanilla mode no longer does):
 // Apply(i, false) on a live tweak that was never applied, after EndLoad (the wipe turning off a box whose apply at load
@@ -955,6 +1015,7 @@ int main() {
     TestCostumeBlocksAreAllocatedOnceUpFront();
     TestCostumeBlockFailure();
     TestNeverAppliedCostumeOffWritesNothing();
+    TestBoxSwitchKeepsManyCarried();
   } else if (doa4_test::ReportNoImage("tweaks: the costume tweaks on the image's costume tables", why)) {
     ++g_checks;
     ++g_failures;

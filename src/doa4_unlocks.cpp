@@ -122,6 +122,17 @@ std::optional<uint32_t> FindLoadedRecord(const GuestBytes& guest) {
 
 void SetSuitCostumes(const std::array<uint8_t, kCharIdCount>& by_char) { g_suit_costumes = by_char; }
 
+uint32_t ThresholdIndex(uint32_t count, uint32_t bias) {
+  const int64_t index = int64_t(count) - int64_t(bias);
+  const int64_t last = int64_t(kThresholdWords) - 1;
+  return uint32_t(index < 0 ? 0 : index > last ? last : index);
+}
+
+int32_t ThresholdRead(uint32_t count, uint32_t bias) {
+  const int64_t index = int64_t(count) - int64_t(bias);
+  return index <= int64_t(kThresholdWords) - 1 ? int32_t(index) : int32_t(ThresholdIndex(count, bias));
+}
+
 bool CostumesComplete(const GuestBytes& guest, uint32_t profile, uint8_t char_id, bool offline) {
   if (char_id >= kCharIdCount) return true;  // no maximum: the game's li 0
   const uint8_t count = guest.Read(profile + kCostumeCount + guest.Read(kCharToProfileIndex + char_id));

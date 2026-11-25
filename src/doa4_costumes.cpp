@@ -53,6 +53,18 @@ uint32_t RecordCount(const GuestBytes& g, uint32_t c) {
   return next == 0xFFFFFFFFu ? 0 : (next - start) / 8;
 }
 
+uint32_t RecordCountBounded(const GuestBytes& g, uint32_t c) {
+  if (c >= kCharCount) return 0;
+  const uint32_t start = g.ReadBe32(kModelTable + 8 * c + 4);
+  if (!InImage(start)) return 0;
+  uint32_t next = start < kModelTable ? kModelTable : 0xFFFFFFFFu;  // the table of block pointers ends the blocks below it
+  for (uint32_t k = 0; k < kCharCount; ++k) {
+    const uint32_t p = g.ReadBe32(kModelTable + 8 * k + 4);
+    if (InImage(p) && p > start && p < next) next = p;
+  }
+  return next == 0xFFFFFFFFu ? 0 : (next - start) / 8;
+}
+
 GuardState ReadGuardState(const GuestBytes& g) {
   GuardState s;
   for (uint32_t c = 0; c < kCharCount; ++c) s.records[c] = RecordCount(g, c);
@@ -166,7 +178,7 @@ ApplyResult Apply(const GuestBytes& g, const AllocFn& alloc, const std::vector<s
 }
 
 ApplyResult Apply(const GuestBytes& g, const AllocFn& alloc, const std::vector<Extra>& extras,
-                  const std::vector<suits::Suit>& suits) {
+                  const std::vector<suits::Suit>& suits, uint32_t costume_limit) {
   ApplyResult result;
   result.guard = ReadGuardState(g);
   // One accepted costume of hers: an extra or a suit, in the order they go in (her extras, then her suits).
@@ -195,13 +207,13 @@ ApplyResult Apply(const GuestBytes& g, const AllocFn& alloc, const std::vector<E
       result.errors.push_back(who + ": " + label + ": " + why);
       result.refused[label] = why;
     };
-    const std::string too_many = "too many costumes (at most " + std::to_string(kMaxCostumesLimit) + "); not added";
+    const std::string too_many = "too many costumes (at most " + std::to_string(costume_limit) + "); not added";
     for (const Extra& e : extras) {
       if (e.character != c) continue;
       any = true;
       if (e.replaces == -1) {
         const uint32_t taken = added + 1;
-        if (len + taken > kTableBlock - 1 || max + taken > kMaxCostumesLimit || count + appends + 1 > 255) {
+        if (len + taken > kTableBlock - 1 || max + taken > costume_limit || count + appends + 1 > 255) {
           refuse(e.label, too_many);
           continue;
         }
@@ -248,7 +260,7 @@ ApplyResult Apply(const GuestBytes& g, const AllocFn& alloc, const std::vector<E
       any = true;
       const uint32_t taken = added + 1;
       const uint32_t would_append = appends + (s.own_model < 0 ? 1u : 0u);
-      if (len + taken > kTableBlock - 1 || max + taken > kMaxCostumesLimit || count + would_append > 255) {
+      if (len + taken > kTableBlock - 1 || max + taken > costume_limit || count + would_append > 255) {
         refuse(s.Label(), too_many);
         continue;
       }
@@ -284,8 +296,8 @@ ApplyResult Apply(const GuestBytes& g, const AllocFn& alloc, const std::vector<E
         const uint32_t r = current + 8 * m;
         PutBe16(g, r, item.extra->body_tpr);
         PutBe16(g, r + 2, item.extra->body_cat);
-        PutBe16(g, r + 4, 0xFFFF);
-        PutBe16(g, r + 6, 0xFFFF);
+        PutBe16(g, r + 4, item.extra->part_tpr);  // 0xFFFF, 0xFFFF for a colour slot (no part)
+        PutBe16(g, r + 6, item.extra->part_cat);
         const bool replacing = item.extra->replaces != -1;
         if (replacing) replacements.push_back({item.list_index, m});
         if (!replacing) appended.push_back(uint8_t(m));

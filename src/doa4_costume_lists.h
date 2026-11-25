@@ -25,11 +25,15 @@ inline constexpr uint32_t kLength = 0x82C348A4;    // u8[25]
 inline constexpr uint32_t kList = 0x82C348C0;      // be32[25]
 inline constexpr uint32_t kVariants = 0x82C34928;  // be32[25]
 
-// sub_8249A710 indexes a 15-entry threshold table by the unlock count, so a character keeps at most 17 costumes.
-inline constexpr uint32_t kCostumeLimit = 17;
+// At most 255 costumes per character (a costume count is a u8). Up to 0.3.8 it was 17: sub_8249A710 and sub_824C5BD0 index
+// a 15-word threshold table by the unlock count; their hooks clamp that index now (doa4_threshold_readers.cpp,
+// unlocks::ThresholdRead). Raising it changes nothing for a match process: its largest input keeps every maximum at 13
+// (costumes_host_test.cpp TestMatchInputSameAt17And255, ruling C60).
+inline constexpr uint32_t kCostumeLimit = 255;
 // A costume number at or above max makes the lookup read variant bytes past the array, and a costume number is a u8: a
 // block this size with zeros after the data cannot be read past. The boxes' own blocks stay at their v1.0.9 size (32
-// bytes, doa4_tweaks.cpp), so a session with no suits has v1.0.9's heap.
+// bytes, doa4_tweaks.cpp) while their girl has no carried costumes, so a session with no suits has v1.0.9's heap; with
+// carried costumes both of the box's states are blocks of this size (TweakPatcher::CarrySuits).
 inline constexpr uint32_t kFullBlock = 256;
 
 struct Tables {
