@@ -2277,8 +2277,8 @@ class DeadOrAlive4App : public rex::ReXApp {
   void SetUpSuits() {
     // The costume library's test switch acts in a lobby process only (InstallLobbyCostumes, ruling C76): a match process
     // says once that it ignores it, and nothing else reads it there.
-    if (const char* force = std::getenv("DOA4_LIBRARY_TEST_FORCE");
-        force && force[0] && kind_ == doa4::colour_costumes::ProcessKind::kMatch) {
+    if (const char* force = std::getenv("DOA4_LIBRARY_TEST_FORCE");  // "1", the value a lobby acts on
+        force && force[0] == '1' && kind_ == doa4::colour_costumes::ProcessKind::kMatch) {
       REXLOG_WARN("[doa4][LIBRARY] test switch DOA4_LIBRARY_TEST_FORCE ignored: a match process has no costume library");
     }
     ColourSetup colour;  // kNotUsable until InstallSuitsAndColours installs: also on its early return
@@ -2771,6 +2771,9 @@ class DeadOrAlive4App : public rex::ReXApp {
     // Step 2.
     constexpr uint8_t kChroneArchive = 3;  // the file table's archive byte for chrone.afs (costumes::FileLocation)
     std::shared_ptr<const doa4::afs::Overlay> grown;
+    // The retail chrone.afs entries Build is given to replace: none, the library only appends (the "in place" line
+    // counts this list).
+    const std::vector<doa4::afs::Replacement> chrone_replaced;
     uint32_t chrone_count = 0, second_table = 0, second_rows = 0;
     size_t holding = 0;  // appended entries that hold bytes
     std::map<uint32_t, std::string> appended_labels;
@@ -2801,7 +2804,7 @@ class DeadOrAlive4App : public rex::ReXApp {
           const lib::Costume& c = layout.list[i / 4].costume;
           appended_labels[chrone_count + uint32_t(i)] = c.source + "/" + c.label + " " + kParts[i % 4];
         }
-        grown = doa4::afs::Overlay::Build(chrone, {}, std::move(appended), &why);
+        grown = doa4::afs::Overlay::Build(chrone, chrone_replaced, std::move(appended), &why);
         if (!grown) fail("the archive cannot be grown", "chrone.afs: " + why);
       }
       if (fail_step.empty()) {
@@ -2944,10 +2947,10 @@ class DeadOrAlive4App : public rex::ReXApp {
       const doa4::file_rows::Second second = doa4::file_rows::Installed();
       REXLOG_INFO("[doa4][LIBRARY] in place: chrone.afs entries {} -> {} ({} appended, {} hold bytes); second table {} rows "
                   "at {:#010x} (files 1640-{}); ptinfo moved: table A row {} {:#010x} -> {:#010x}, table B row {} {:#010x} "
-                  "-> {:#010x} ({} bytes each); 0 retail entries replaced by the library",
+                  "-> {:#010x} ({} bytes each); {} retail entries replaced by the library",
                   chrone_count, grown->entry_count(), grown->entry_count() - chrone_count, holding, second.count,
                   second.table, 1640 + second.count - 1, moved.row_a, moved.old_a, moved.new_a, moved.row_b, moved.old_b,
-                  moved.new_b, moved.bytes);
+                  moved.new_b, moved.bytes, chrone_replaced.size());
     }
     if (!fail_step.empty()) {
       REXLOG_WARN("[doa4][LIBRARY] not installed: {}: {}; this start runs without the costume library{}", fail_step,
@@ -2975,6 +2978,18 @@ class DeadOrAlive4App : public rex::ReXApp {
       const doa4::costumes::ApplyResult applied =
           doa4::costumes::Apply(guest_, alloc, extras, {}, doa4::costumes::kMaxCostumesLimit, /*bounded_records=*/true);
       for (const std::string& e : applied.errors) REXLOG_ERROR("[doa4][LIBRARY] {}", e);
+      // Every refused row by name: a colour row with 0.3.8's own line, a library row with its source and label (TableRows
+      // gives one row per list entry, in list order, so row colour_rows + k is list entry k).
+      for (size_t i = 0; i < extras.size(); ++i) {
+        const auto refused = applied.refused.find(extras[i].label);
+        if (refused == applied.refused.end()) continue;
+        if (i < colour_rows) {
+          REXLOG_ERROR("[doa4][COLOURS] {} refused: {}", extras[i].label, refused->second);
+        } else {
+          const lib::Costume& c = layout.list[i - colour_rows].costume;
+          REXLOG_ERROR("[doa4][LIBRARY] {}/{} refused: {}", c.source, c.label, refused->second);
+        }
+      }
       for (const auto& a : applied.applied) {
         if (colour_labels.count(a.label)) {
           REXLOG_INFO("[doa4][COLOURS] {}: charId {:#x} costume #{} = model {}{}", a.label, a.character, a.costume, a.model,

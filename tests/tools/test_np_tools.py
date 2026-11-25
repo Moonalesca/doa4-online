@@ -801,10 +801,12 @@ def test_np_offline_check_library_options(root):
     # the game (other DOA4_ variables still do not), and the game always starts muted (--audio_mute=true).
     mod = load("np_offline_check")
     env = mod.child_env({"DOA4_LIBRARY_TEST_FORCE": "1", "DOA4_SUITS_PHOTOS": "200:40:30", "DOA4_NP": "record",
-                         "DOA4_PROBE_FULL": "first"})
+                         "DOA4_PROBE_FULL": "first", "DOA4_SUITS_SCENE": "0=5:#1"})
     check(env.get("DOA4_LIBRARY_TEST_FORCE") == "1", f"child_env passes DOA4_LIBRARY_TEST_FORCE: {env!r}")
     check(env.get("DOA4_SUITS_PHOTOS") == "200:40:30", f"child_env passes DOA4_SUITS_PHOTOS: {env!r}")
     check("DOA4_NP" not in env and "DOA4_PROBE_FULL" not in env, f"child_env: other DOA4_ variables stay out: {env!r}")
+    # By name, not by prefix: a DOA4_SUITS_ switch other than DOA4_SUITS_PHOTOS stays out too.
+    check("DOA4_SUITS_SCENE" not in env, f"child_env: DOA4_SUITS_SCENE stays out: {env!r}")
 
     def parsed(*args):
         try:
@@ -816,6 +818,8 @@ def test_np_offline_check_library_options(root):
     check(got == ("game.exe", "run1", mod.PRISTINE, 95), f"np_offline_check: defaults (pristine save, 95 s): {got!r}")
     got = parsed("--userdata", "D:/ud_lib", "--seconds", "140", "game.exe", "run2")
     check(got == ("game.exe", "run2", "D:/ud_lib", 140), f"np_offline_check: --userdata and --seconds 140: {got!r}")
+    got = parsed("--seconds", "1", "game.exe", "run4")
+    check(got == ("game.exe", "run4", mod.PRISTINE, 1), f"np_offline_check: --seconds 1 (the lower edge) is taken: {got!r}")
     for bad in ("141", "0", "-5", "ten"):
         got = parsed("--seconds", bad, "game.exe", "run3")
         check(got[0] == "refused", f"np_offline_check: --seconds {bad} is refused: {got!r}")
