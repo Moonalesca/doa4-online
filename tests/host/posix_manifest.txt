@@ -68,6 +68,7 @@ pause_reset | tests/host/pause_reset_host_test.cpp |
 photo | tests/host/photo_host_test.cpp src/doa4_photo.cpp |
 photo_watch | tests/host/photo_watch_host_test.cpp src/doa4_photo_watch.cpp src/doa4_photo.cpp |
 random_costume | tests/host/random_costume_host_test.cpp |
+select_window | tests/host/select_window_host_test.cpp src/doa4_select_window.cpp src/doa4_suits_labels.cpp src/doa4_afs_overlay.cpp | -D_GLIBCXX_ASSERTIONS
 suits_bust | tests/host/suits_bust_test.cpp | -I src
 suits_import_flow | tests/host/suits_import_flow_host_test.cpp src/doa4_suits_import_flow.cpp |
 suits_manifest | tests/host/suits_manifest_host_test.cpp src/doa4_suits_manifest.cpp |

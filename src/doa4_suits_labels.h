@@ -122,8 +122,11 @@ Extended ExtendTable(const GuestBytes& guest, const AllocFn& alloc, const std::a
 //  the blank cell (212,174)" or "... hold something else".
 // With `lobby` (the 215-record table of a lobby process): "names 0x... (215 records): ..." and, after the
 // records 197-203 part, "; records 204-214 show the digit cells", "... show the blank cell (212,174)" or
-// "... hold something else". Without it the text is the match process's, unchanged.
-std::string DescribeInstalled(const GuestBytes& guest, uint32_t original, bool lobby = false);
+// "... hold something else". Without it the text is the match process's, unchanged. Records 204-214 are the digit cells
+// when they equal DigitRecords(ink) (Task 13: narrowed to the glyphs of that ink); without `ink` they never are.
+struct InkExtent;
+std::string DescribeInstalled(const GuestBytes& guest, uint32_t original, bool lobby = false,
+                              const std::array<InkExtent, 10>* ink = nullptr);
 
 // ---- Drawing the costume list.
 
@@ -272,9 +275,20 @@ using DigitInk = std::array<InkExtent, kDigits>;  // digits 0..9
 // Independent of ComposeLabels: the cells do not overlap kNewCells and the sources are COS. 1..10.
 std::string ComposeDigits(std::vector<uint8_t>* xpr, DigitInk* ink = nullptr);
 
-// Records 204..214: the blank button (COS. 10's record size at kButtonCell) and the digits 0..9 (13x15 at
-// kDigitCells) when the digit art was composed (`art`); else the blank cell (kBlankX, kBlankY) at each one's size.
-std::array<Record, kDigitRecords> DigitRecords(bool art);
+// A digit's glyph: the block columns its record shows (Task 13, ruling C113). Its ink, except that digit 0's starts at
+// column kZeroGlyphFirst at the earliest: its block's first two columns hold anti-alias texels of the "1" of COS. 10,
+// not of the "0" (ruling C108). Narrowed this way, digits placed side by side never cover each other's ink.
+struct Glyph {
+  int first = 0, last = 0;
+  bool operator==(const Glyph&) const = default;
+};
+inline constexpr int kZeroGlyphFirst = 2;
+Glyph GlyphOf(const DigitInk& ink, uint32_t digit);
+
+// Records 204..214: the blank button (COS. 10's record size at kButtonCell) and the digits 0..9 when the digit art was
+// composed (`ink`, its measured extents): digit d is the 15-row strip of its 13x15 cell at kDigitCells[d] that holds
+// its glyph (GlyphOf). Without `ink` the blank cell (kBlankX, kBlankY) at each one's size (13x15 for a digit).
+std::array<Record, kDigitRecords> DigitRecords(const DigitInk* ink);
 
 // "0:0-11 1:3-9 ...": each digit's ink extent, for the start-up log.
 std::string DescribeInk(const DigitInk& ink);

@@ -318,5 +318,106 @@ class PinnedLines(unittest.TestCase):
         self.assertTrue(problems[0].startswith("poll hook:"), problems)
 
 
+# ---- The fifth copy (costume limit plan Task 13): the costume list drawer sub_82528190 in src/doa4_select_drawer.cpp.
+# A different rule from the readers': every line of the copy that differs from the generated body (changed or added)
+# ends with the marker `// window`; every other line equals the generated line it stands for; no generated line is
+# dropped without a marked line in its place. The lines aligned by difflib (no junk heuristic), the marker count and
+# the generated lines the marked ones replace are pinned.
+WINDOW_GENERATED = os.path.join(ROOT, "generated", "default", "dead_or_alive_4_recomp.19.cpp")
+WINDOW_COPY = os.path.join(ROOT, "src", "doa4_select_drawer.cpp")
+WINDOW_NAME = "sub_82528190"
+WINDOW_HEADER = "static void CopyOf_sub_82528190(PPCContext& __restrict ctx, uint8_t* base, Window& window) {"
+WINDOW_MARKER = "  // window"
+WINDOW_MARKERS = 3
+# The generated lines the copy changes: the loop's start (i = 0), its draw call, its end test.
+WINDOW_REPLACED = [
+    "\tctx.r31.u64 = ctx.r10.u64;",
+    "\tsub_823BB470(ctx, base);",
+    "\tctx.cr6.compare<int32_t>(ctx.r31.s32, ctx.r25.s32, ctx.xer);",
+]
+
+
+def window_problems(gen, ours):
+    """Every difference between the drawer copy and the generated body that the window rule does not allow."""
+    import difflib
+
+    problems = []
+    replaced = []
+    matcher = difflib.SequenceMatcher(None, gen, ours, autojunk=False)
+    for tag, g0, g1, o0, o1 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        unmarked = [line for line in ours[o0:o1] if not line.endswith(WINDOW_MARKER)]
+        if unmarked:
+            problems.append(f"{WINDOW_NAME}: changed or added lines without the marker: {unmarked!r}")
+        if tag in ("replace", "delete"):
+            replaced.extend(gen[g0:g1])
+        if tag == "delete":
+            problems.append(f"{WINDOW_NAME}: generated lines dropped with nothing marked in their place: {gen[g0:g1]!r}")
+    if replaced != WINDOW_REPLACED:
+        problems.append(f"{WINDOW_NAME}: the generated lines changed are {replaced!r}, expected {WINDOW_REPLACED!r}")
+    markers = sum(1 for line in ours if line.endswith(WINDOW_MARKER))
+    if markers != WINDOW_MARKERS:
+        problems.append(f"{WINDOW_NAME}: {markers} marker lines, expected {WINDOW_MARKERS}")
+    return problems
+
+
+class WindowCopyMatchesGenerated(unittest.TestCase):
+    def setUp(self):
+        self.assertTrue(os.path.isfile(WINDOW_COPY), f"missing {WINDOW_COPY}")
+        self.gen = generated_body(read_lines(WINDOW_GENERATED), WINDOW_NAME)
+        self.our_lines = read_lines(WINDOW_COPY)
+        self.ours = body(self.our_lines, WINDOW_HEADER)
+
+    def test_copy_differs_only_by_marked_lines(self):
+        problems = window_problems(self.gen, self.ours)
+        self.assertEqual(problems, [], "\n".join(problems))
+        print(f"{WINDOW_NAME}: {len(self.ours)} lines, generated {len(self.gen)}, "
+              f"{sum(1 for l in self.ours if l.endswith(WINDOW_MARKER))} marker lines, the rest equal")
+
+    def test_marker_lines_in_the_file(self):
+        lines = [line for line in self.our_lines if "// window" in line]
+        self.assertEqual(len(lines), WINDOW_MARKERS, "\n".join(lines))
+
+    def test_each_replaced_line_is_in_the_generated_body_once(self):
+        for line in WINDOW_REPLACED:
+            self.assertEqual(self.gen.count(line), 1, line)
+
+    # Controls on the real bodies: the rule is shown to fail on each kind of drift.
+    def mutated(self, edit):
+        ours = list(self.ours)
+        edit(ours)
+        self.assertNotEqual(ours, self.ours)
+        return window_problems(self.gen, ours)
+
+    def test_control_clean_copy_passes(self):
+        self.assertEqual(window_problems(self.gen, list(self.ours)), [])
+
+    def test_control_one_extra_changed_line_fails(self):
+        def edit(ours):
+            i = next(i for i, line in enumerate(ours) if line == "\tctx.r26.s64 = 131;")
+            ours[i] = "\tctx.r26.s64 = 156;"
+        problems = self.mutated(edit)
+        self.assertNotEqual(problems, [])
+        self.assertTrue(any("without the marker" in p for p in problems), problems)
+
+    def test_control_marker_line_removed_fails(self):
+        def edit(ours):
+            del ours[next(i for i, line in enumerate(ours) if line.endswith(WINDOW_MARKER))]
+        problems = self.mutated(edit)
+        self.assertNotEqual(problems, [])
+        self.assertTrue(any("dropped" in p for p in problems), problems)
+
+    def test_control_extra_marked_line_fails(self):
+        def edit(ours):
+            ours.insert(1, "\tBegin(ctx, base, window);" + WINDOW_MARKER)
+        self.assertNotEqual(self.mutated(edit), [])
+
+    def test_control_generated_line_dropped_fails(self):
+        def edit(ours):
+            del ours[next(i for i, line in enumerate(ours) if line == "\tctx.r26.s64 = ctx.r26.s64 + 25;")]
+        self.assertNotEqual(self.mutated(edit), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

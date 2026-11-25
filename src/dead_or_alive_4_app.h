@@ -3178,14 +3178,26 @@ class DeadOrAlive4App : public rex::ReXApp {
                     art.digits_error);
       }
     }
+    // Task 13 (ruling C112): a lobby draws the costume list as a 15-row window from here on, whatever happens to the
+    // table below; the digit ink only when the digit cells composed and were installed (NotInstalled drops it).
+    const doa4::labels::DigitInk* ink = lobby && art.digits_error.empty() && art.ink ? &*art.ink : nullptr;
+    if (lobby) doa4::suits::InstallSelectWindow(ink);
     const doa4::labels::Extended extended = doa4::labels::ExtendTableFor(
         guest_, [memory](uint32_t size) { return memory->SystemHeapAlloc(size); }, lobby, art);
     if (extended.table == 0) {
       REXLOG_WARN("[doa4][SUITS] costume labels: {}; costumes past COS. 10 keep the game's own sprites",
                   extended.note);
+      if (lobby) {
+        REXLOG_INFO("[doa4][SUITS] costume list: {}",
+                    doa4::select_window::ModeText(doa4::suits::WindowMode(guest_.ReadBe32(doa4::labels::kSheetPointer))));
+      }
       return;
     }
-    doa4::suits::InstallLabelTable(extended.table);
+    doa4::suits::InstallLabelTable(extended.table, extended.records);
+    if (lobby) {  // read back from the installed state and the pointer word, as the drawer reads them
+      REXLOG_INFO("[doa4][SUITS] costume list: {}",
+                  doa4::select_window::ModeText(doa4::suits::WindowMode(guest_.ReadBe32(doa4::labels::kSheetPointer))));
+    }
     if (doa4::np::Online()) {  // the block is on the heap, where the sweep does not look: the two peers' logs can be compared (np_pair)
       std::vector<uint8_t> records(size_t(extended.records) * doa4::labels::kRecordSize);
       for (uint32_t i = 0; i < records.size(); ++i) records[i] = guest_.read(extended.table + i);
@@ -3195,7 +3207,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     // Read back from guest memory and the installed hook state (not from the locals), so a table or
     // a hook that was never installed shows.
     REXLOG_INFO("[doa4][SUITS] costume labels: {}; ids 133-139 of the costume list {}",
-                doa4::labels::DescribeInstalled(guest_, extended.original, lobby),
+                doa4::labels::DescribeInstalled(guest_, extended.original, lobby, ink),
                 doa4::suits::InstalledLabelTable() == guest_.ReadBe32(doa4::labels::kSheetPointer)
                     ? "are steered to 197-203"
                     : "are NOT steered (the hooks have no table)");

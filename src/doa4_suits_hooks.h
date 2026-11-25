@@ -6,6 +6,8 @@
 #include <cstdint>
 
 #include "doa4_costumes.h"
+#include "doa4_select_window.h"
+#include "doa4_suits_labels.h"
 
 namespace doa4::suits {
 
@@ -27,10 +29,20 @@ uint64_t FurPassesSkipped();
 // sheet-6 sprite table that labels::ExtendTable installed (records 197..203 = COS. 11..17). Non-zero,
 // the costume list drawer sub_82528190 runs inside a labels::ListingScope and the resolver hook
 // rewrites ids 133..139 to 197..203; 0, the default, leaves both untouched. Called from OnPostSetup
-// before any guest code runs.
-void InstallLabelTable(uint32_t table);
+// before any guest code runs. `records`: how many records the table has (204 in a match process, 215 in a lobby).
+void InstallLabelTable(uint32_t table, uint32_t records);
 // The installed table (0 = none), read back for the start-up log.
 uint32_t InstalledLabelTable();
+
+// The costume list as a 15-row window (costume limit plan Task 13, ruling C112; doa4_select_window.h): from this call
+// on, the hook on sub_82528190 draws every list with our copy of the drawer (doa4_select_drawer.cpp) instead of the
+// original. A LOBBY process only, called from SetUpLabels before any guest code runs; never called (a match process),
+// the hook runs the 0.3.8 path. `ink`: the digit cells' ink extents when they were composed and installed, else null.
+void InstallSelectWindow(const labels::DigitInk* ink);
+// What a row of the window is made of, from the installed state and the sheet-6 pointer word `pointer_word` (as the
+// drawer reads it): the button + digits with the lobby table still named by the word and the digit ink, the blank cell
+// with that table but no ink, the game's own label ids otherwise.
+select_window::Mode WindowMode(uint32_t pointer_word);
 
 // Which girls have suits in the tables (costumes::CountSuits of Apply's result), for the select screen's count copy.
 // Called from OnPostSetup before any guest code runs; all zero, the default, leaves the copy as the game fills it.

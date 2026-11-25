@@ -903,6 +903,13 @@ static constexpr int kDigY = 208;
 
 static Rec R(int x0, int y0, int x1, int y1) { return {int16_t(x0), int16_t(y0), int16_t(x1), int16_t(y1), 6, 0}; }
 
+// Task 13 (ruling C113): the ink extents ComposeDigits measures on the game's art (its start-up line "0:0-11 1:3-9 ...",
+// Task 12's run b3_a), and the glyph columns each digit record shows: the ink, digit 0's from column 2 (ruling C108).
+static const lb::DigitInk kArtInk = {{{0, 11}, {3, 9}, {1, 11}, {2, 10}, {2, 11}, {1, 10}, {1, 11}, {1, 10}, {2, 10}, {1, 11}}};
+static constexpr std::array<int, 10> kGlyphFirst = {2, 3, 1, 2, 2, 1, 1, 1, 2, 1};
+static constexpr std::array<int, 10> kGlyphLast = {11, 9, 11, 10, 11, 10, 11, 10, 10, 11};
+static Rec DigitRec(int d) { return R(kDigX[d] + kGlyphFirst[d], 208, kDigX[d] + kGlyphLast[d] + 1, 223); }
+
 static void TestDigitsOf() {
   using A = std::array<int, 3>;
   CHECK((lb::DigitsOf(7) == A{-1, -1, 7}));
@@ -1188,22 +1195,46 @@ static void TestComposeDigitsRefusals() {
 }
 
 static void TestDigitRecords() {
-  const std::array<lb::Record, 11> art = lb::DigitRecords(true), none = lb::DigitRecords(false);
+  const std::array<lb::Record, 11> art = lb::DigitRecords(&kArtInk), none = lb::DigitRecords(nullptr);
   CHECK(Same(art[0], R(1, 208, 104, 240)));  // the button: COS. 10's 103 x 32 at its cell
   int digits = 0, blanks = 0;
   for (int d = 0; d < 10; ++d) {
-    digits += Same(art[1 + d], R(kDigX[d], 208, kDigX[d] + 13, 223));
+    digits += Same(art[1 + d], DigitRec(d));  // each digit narrowed to its glyph columns (Task 13)
     blanks += Same(none[1 + d], R(212, 174, 225, 189));  // the blank cell at a digit's size
   }
   CHECK(digits == 10);
+  CHECK(Same(art[1], R(111, 208, 121, 223)));  // digit 0: columns 2-11 of its cell (not its ink's 0-11)
+  CHECK(Same(art[2], R(127, 208, 134, 223)));  // digit 1: columns 3-9
+  lb::DigitInk wide = kArtInk;
+  wide[5] = {0, 12};  // a glyph that fills its block gives the whole 13-wide cell
+  CHECK(Same(lb::DigitRecords(&wide)[6], R(184, 208, 197, 223)));
   CHECK(Same(none[0], kBlank) && blanks == 10);
   CHECK(lb::kButtonRecord == 204 && lb::kFirstDigitRecord == 205 && lb::kLobbyRecords == 215);
+}
+
+// Task 13: the glyph columns a digit record shows.
+static void TestGlyphOf() {
+  int same = 0;
+  for (uint32_t d = 1; d < 10; ++d) same += lb::GlyphOf(kArtInk, d) == lb::Glyph{kArtInk[d].first, kArtInk[d].last};
+  CHECK(same == 9);                                       // 1-9: their ink
+  CHECK((lb::GlyphOf(kArtInk, 0) == lb::Glyph{2, 11}));      // 0: from column 2, past the 1's anti-alias texels
+  lb::DigitInk ink = kArtInk;
+  ink[0] = {1, 11};
+  CHECK((lb::GlyphOf(ink, 0) == lb::Glyph{2, 11}));       // the last column moved in
+  ink[0] = {2, 11};
+  CHECK((lb::GlyphOf(ink, 0) == lb::Glyph{2, 11}));       // ink already from column 2
+  ink[0] = {3, 10};
+  CHECK((lb::GlyphOf(ink, 0) == lb::Glyph{3, 10}));       // a 0 whose ink starts later keeps it
+  ink[7] = {0, 9};
+  CHECK((lb::GlyphOf(ink, 7) == lb::Glyph{0, 9}));        // the column-2 rule is digit 0's alone
+  CHECK((lb::GlyphOf(kArtInk, 10) == lb::Glyph{0, 0}));      // no digit 10
 }
 
 static lb::LabelArt ArtWith(bool labels, bool digits) {
   lb::LabelArt a;
   a.labels_error = labels ? "" : "labels refused";
   a.digits_error = digits ? "" : "digits refused";
+  if (digits) a.ink = kArtInk;  // composed digit cells come with their ink (BuildLabelArt)
   return a;
 }
 
@@ -1256,7 +1287,7 @@ static void TestTableFor() {
     };
     for (const Rec& r : kLabels) add(c.labels ? r : kBlank);
     add(c.digits ? R(1, 208, 104, 240) : kBlank);
-    for (int d = 0; d < 10; ++d) add(c.digits ? R(kDigX[d], 208, kDigX[d] + 13, 223) : R(212, 174, 225, 189));
+    for (int d = 0; d < 10; ++d) add(c.digits ? DigitRec(d) : R(212, 174, 225, 189));
     ExactAlloc alloc;
     const lb::Extended e = lb::ExtendTableFor(g.guest, alloc.Fn(), true, ArtWith(c.labels, c.digits));
     CHECK(alloc.blocks.size() == 1 && alloc.blocks[0].second == 215 * 12);
@@ -1272,10 +1303,18 @@ static void TestTableFor() {
       }
     }
     CHECK(in_block.size() == 215 * 12 && outside == 0);
-    CHECK(lb::DescribeInstalled(g.guest, kTable, true) == c.text);
+    CHECK(lb::DescribeInstalled(g.guest, kTable, true, c.digits ? &kArtInk : nullptr) == c.text);
     if (c.digits) {
+      // Task 13: the digit records are judged against the glyphs of the ink they were made from.
+      lb::DigitInk other = kArtInk;
+      other[9].last = 10;
+      const std::string something_else =
+          head + (c.labels ? "records 197-203 show the COS. 11-17 cells" : "records 197-203 show the blank cell (212,174)") +
+          "; records 204-214 hold something else";
+      CHECK(lb::DescribeInstalled(g.guest, kTable, true, &other) == something_else);
+      CHECK(lb::DescribeInstalled(g.guest, kTable, true) == something_else);  // no ink: not the digit cells
       PutRec(g, e.table, 214, kCos[0]);  // the last digit record changed
-      CHECK(lb::DescribeInstalled(g.guest, kTable, true) ==
+      CHECK(lb::DescribeInstalled(g.guest, kTable, true, &kArtInk) ==
             head + (c.labels ? "records 197-203 show the COS. 11-17 cells" : "records 197-203 show the blank cell (212,174)") +
                 "; records 204-214 hold something else");
     }
@@ -1658,6 +1697,7 @@ int main() {
   TestComposeDigitsSynthetic();
   TestDigitInk();
   TestComposeDigitsRefusals();
+  TestGlyphOf();
   TestDigitRecords();
   TestTableFor();
   TestOverlayParts();

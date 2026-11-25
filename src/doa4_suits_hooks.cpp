@@ -62,6 +62,10 @@
 //   index past the original table). Everything the drawer reaches (16 functions down to
 //   sub_823BF210 and sub_823B9C28) has no indirect call, no import and no wait, so the flag cannot
 //   leak onto other work on this thread.
+//   In a LOBBY process (InstallSelectWindow, costume limit plan Task 13) the hook never runs the original: our copy
+//   (doa4_select_drawer.cpp) draws a 15-row window of the list, each row the "COS." button and its digits (records
+//   204-214) or, without the lobby table, the game's own label ids up to COS. 74; the same pointer check, WARN and
+//   ListingScope apply. A match process keeps the path above unchanged.
 // - sub_823BF210(r3, draw struct r4, r5): the sprite resolver. It reads the id at r4 + 4 at entry
 //   (.7.cpp:52498/52508) and stores that same word into the queued 2D command (:52940/52942). While
 //   the flag is set, ids 133..139 of sheet 6 are rewritten to 197..203 in the draw struct (a copy on
@@ -117,6 +121,11 @@ REX_EXTERN(__imp__sub_823C1280);
 REX_EXTERN(__imp__sub_823C15E8);
 REX_EXTERN(__imp__sub_825211D0);
 }
+
+namespace doa4::select_drawer {
+// doa4_select_drawer.cpp: our copy of sub_82528190, drawing the costume list as a 15-row window (Task 13).
+void Draw(PPCContext& ctx, uint8_t* base, select_window::Mode mode, const labels::DigitInk* ink);
+}  // namespace doa4::select_drawer
 
 namespace {
 
@@ -260,6 +269,11 @@ void CheckRowsAtDrawer(uint8_t* base) {
 
 std::atomic<uint32_t> g_label_table{0};
 std::atomic<bool> g_label_table_lost{false};  // the pointer word stopped naming the table (WARN once)
+std::atomic<uint32_t> g_label_records{0};      // records in the installed table (Task 13: 215 in a lobby)
+// The windowed list (Task 13): switched on once in a lobby before guest code runs; the ink copied before the switch.
+std::atomic<bool> g_select_window{false};
+doa4::labels::DigitInk g_window_ink_storage{};
+std::atomic<const doa4::labels::DigitInk*> g_window_ink{nullptr};
 
 // DOA4_SUITS_LABEL_TRACE=1. Read during static initialisation, before any guest code; the trace
 // hooks only branch on it.
@@ -343,12 +357,30 @@ uint32_t doa4::suits::InstalledEmptySlots() {
 
 uint64_t doa4::suits::FurPassesSkipped() { return g_fur_skips.load(std::memory_order_relaxed); }
 
-void doa4::suits::InstallLabelTable(uint32_t table) {
+void doa4::suits::InstallLabelTable(uint32_t table, uint32_t records) {
+  g_label_records.store(records, std::memory_order_release);
   g_label_table.store(table, std::memory_order_release);
   if (table && g_label_trace) REXLOG_WARN("[doa4][SUITS] test: label trace ON (DOA4_SUITS_LABEL_TRACE=1)");
 }
 
 uint32_t doa4::suits::InstalledLabelTable() { return g_label_table.load(std::memory_order_acquire); }
+
+void doa4::suits::InstallSelectWindow(const doa4::labels::DigitInk* ink) {
+  if (ink) {
+    g_window_ink_storage = *ink;
+    g_window_ink.store(&g_window_ink_storage, std::memory_order_release);
+  }
+  g_select_window.store(true, std::memory_order_release);
+}
+
+doa4::select_window::Mode doa4::suits::WindowMode(uint32_t pointer_word) {
+  const uint32_t table = g_label_table.load(std::memory_order_acquire);
+  if (table == 0 || pointer_word != table || g_label_records.load(std::memory_order_acquire) < doa4::labels::kLobbyRecords) {
+    return doa4::select_window::Mode::kGameIds;
+  }
+  return g_window_ink.load(std::memory_order_acquire) ? doa4::select_window::Mode::kButtonDigits
+                                                      : doa4::select_window::Mode::kBlankCell;
+}
 
 REX_HOOK_RAW(sub_82525E80) {
   const uint32_t row = ctx.r6.u32;  // the original uses r6 as a scratch, so read it first
@@ -457,8 +489,36 @@ REX_HOOK_RAW(sub_825211D0) {
                 holders ? std::to_string(*holders) : std::string("-"), suits_off ? ", mixed session: no swimsuits" : "");
 }
 
+// A lobby's costume list (Task 13, ruling C112): our copy of the drawer draws a 15-row window, every frame, whatever the
+// table's state; the mode only picks what a row is made of. With the lobby table still named by the pointer word the copy
+// runs inside a ListingScope, as the original does below (no id of the window is one the resolver rewrites; the scope
+// keeps the steering of ids 133-139 exactly as it is for the original). The pointer check and its WARN are the original
+// branch's.
+static void DrawWindow(PPCContext& ctx, uint8_t* base) {
+  const uint32_t table = g_label_table.load(std::memory_order_acquire);
+  const uint32_t word = Be32(base, doa4::labels::kSheetPointer);
+  if (table != 0 && word != table && !g_label_table_lost.exchange(true)) {
+    REXLOG_WARN("[doa4][SUITS] costume labels: the sheet-6 sprite table pointer is {:#x}, no longer the extended "
+                "table {:#x}; labels past COS. 10 are left to the game",
+                word, table);
+  }
+  const doa4::select_window::Mode mode = doa4::suits::WindowMode(word);
+  const doa4::labels::DigitInk* ink = g_window_ink.load(std::memory_order_acquire);
+  if (table != 0 && word == table) {
+    const doa4::labels::ListingScope listing;
+    doa4::select_drawer::Draw(ctx, base, mode, ink);
+    if (g_label_trace) TraceListEnd();
+  } else {
+    doa4::select_drawer::Draw(ctx, base, mode, ink);
+  }
+}
+
 REX_HOOK_RAW(sub_82528190) {
   if (g_count_trace && g_suit_counts_on.load(std::memory_order_acquire) && CountCopyOffline()) CheckRowsAtDrawer(base);
+  if (g_select_window.load(std::memory_order_acquire)) {  // a lobby (Task 13); a match process never sets it
+    DrawWindow(ctx, base);
+    return;
+  }
   const uint32_t table = g_label_table.load(std::memory_order_acquire);
   if (table == 0) {
     __imp__sub_82528190(ctx, base);

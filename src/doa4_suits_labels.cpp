@@ -2,6 +2,7 @@
 
 #include "doa4_suits_labels.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -90,7 +91,7 @@ Extended ExtendTable(const GuestBytes& guest, const AllocFn& alloc, const std::a
   return out;
 }
 
-std::string DescribeInstalled(const GuestBytes& guest, uint32_t original, bool lobby) {
+std::string DescribeInstalled(const GuestBytes& guest, uint32_t original, bool lobby, const DigitInk* ink) {
   const uint32_t table = guest.ReadBe32(kSheetPointer);
   if (table == original) {
     return "the sheet-6 sprite table pointer still names the original table (" + Hex(original) + ")";
@@ -116,8 +117,8 @@ std::string DescribeInstalled(const GuestBytes& guest, uint32_t original, bool l
           : are_blank ? "; records 197-203 " + blank_cell
                       : std::string("; records 197-203 hold something else");
   if (lobby) {
-    const std::array<Record, kDigitRecords> digits = DigitRecords(true), digit_blanks = DigitRecords(false);
-    bool are_digits = true, are_digit_blank = true;
+    const std::array<Record, kDigitRecords> digits = DigitRecords(ink), digit_blanks = DigitRecords(nullptr);
+    bool are_digits = ink != nullptr, are_digit_blank = true;
     for (uint32_t k = 0; k < kDigitRecords; ++k) {
       const std::optional<Record> r = ReadRecord(guest, table, count, kButtonRecord + k);
       are_digits = are_digits && r == digits[k];
@@ -486,16 +487,26 @@ std::string ComposeDigits(std::vector<uint8_t>* xpr, DigitInk* ink) {
   return {};
 }
 
-std::array<Record, kDigitRecords> DigitRecords(bool art) {
+Glyph GlyphOf(const DigitInk& ink, uint32_t digit) {
+  if (digit >= kDigits) return {};
+  const InkExtent& e = ink[digit];
+  return {digit == 0 ? std::max(e.first, kZeroGlyphFirst) : e.first, e.last};
+}
+
+std::array<Record, kDigitRecords> DigitRecords(const DigitInk* ink) {
   const Record& ten = kOldLabelRecords[kOldLabels - 1];
   const auto cell = [&](int x, int y, int width, int height) {
     return Record{int16_t(x), int16_t(y), int16_t(x + width), int16_t(y + height), ten.sheet, ten.image};
   };
   std::array<Record, kDigitRecords> out;
-  out[0] = art ? cell(kButtonCell[0], kButtonCell[1], ten.x1 - ten.x0, ten.y1 - ten.y0) : BlankRecord();
+  out[0] = ink ? cell(kButtonCell[0], kButtonCell[1], ten.x1 - ten.x0, ten.y1 - ten.y0) : BlankRecord();
   for (uint32_t d = 0; d < kDigits; ++d) {
-    out[1 + d] = art ? cell(kDigitCells[d][0], kDigitCells[d][1], kDigitWidth, kDigitHeight)
-                     : cell(kBlankX, kBlankY, kDigitWidth, kDigitHeight);
+    if (ink) {
+      const Glyph g = GlyphOf(*ink, d);
+      out[1 + d] = cell(kDigitCells[d][0] + g.first, kDigitCells[d][1], g.last - g.first + 1, kDigitHeight);
+    } else {
+      out[1 + d] = cell(kBlankX, kBlankY, kDigitWidth, kDigitHeight);
+    }
   }
   return out;
 }
@@ -523,7 +534,8 @@ void NotInstalled(LabelArt* art, const std::string& why) {
 Extended ExtendTableFor(const GuestBytes& guest, const AllocFn& alloc, bool lobby, const LabelArt& art) {
   std::vector<Record> more;
   if (lobby) {
-    const std::array<Record, kDigitRecords> digits = DigitRecords(art.digits_error.empty());
+    const std::array<Record, kDigitRecords> digits =
+        DigitRecords(art.digits_error.empty() && art.ink ? &*art.ink : nullptr);
     more.assign(digits.begin(), digits.end());
   }
   return ExtendTable(guest, alloc, NewRecords(art.labels_error.empty()), more);

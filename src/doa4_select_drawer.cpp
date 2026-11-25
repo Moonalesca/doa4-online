@@ -1,0 +1,476 @@
+// The costume list drawer sub_82528190, copied so that a lobby draws the list as a 15-row window (costume limit plan
+// Task 13; the window rule and the row layout: doa4_select_window.h).
+//
+// CopyOf_sub_82528190 below is the generated body (generated/default/dead_or_alive_4_recomp.19.cpp, DEFINE_REX_FUNC of
+// the same name) copied verbatim, tabs and PowerPC comments included, with three lines changed, each ending with the
+// marker comment window:
+//  - the loop's start (`mr r31,r10`, i = 0) becomes the window's first costume (Begin: select_window::First of the
+//    cursor at the select struct's +44, the count in r25 and the first drawn last frame for this player);
+//  - the loop's end (`cmpw cr6,r31,r25`) compares with the window's end (select_window::End) instead of the count;
+//  - the draw (`bl 0x823bb470`) becomes DrawRow, which draws the row's sprites through sub_823BB470, so through the app
+//    hook on it, as the generated body does.
+// Everything else runs as the game wrote it: the count from the count copy, the x per layout, y = 131 + 25 per drawn
+// row (r26 starts at 131 for the first drawn row), the highlight (alpha 255 and scale 1.0 when the costume is the
+// cursor's, struct +44, else 127 and 0.8), the stores into the draw struct and the position block. tests/tools/
+// test_code_copies.py compares the copy with the generated body; after a regeneration that changes the body, copy it
+// again and re-apply the three lines.
+//
+// DrawRow, per drawn row (ruling C112): with the lobby table (kButtonDigits, kBlankCell) it draws the button record 204
+// and, with the digit art, the digits of costume + 1 (select_window::PlaceRow) at the row's anchor and scale, one call
+// each, writing the position block's x and y and the draw struct's id before each and putting x, y and the id back
+// after; the scale and alpha the copy stored stay. Without it (kGameIds) it draws the id the copy stored (0x6007B +
+// costume) while that record is inside sheet 6's own table (select_window::GameId), else nothing for that row.
+//
+// previous_first is kept per player in g_previous[player byte] (the select struct's +8, the count copy's row); a byte
+// outside 0..kCountCopyPlayers-1 uses 0 and stores nothing. The drawer runs as a draw callback of the game's frame (one
+// call per player per frame, the four players one after another); each element is one relaxed atomic, read once and
+// written once per call: a stale value can only give another valid window (First pulls any previous_first back inside
+// the count), so no lock and no ordering are needed (task report, C115).
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+
+#include <rex/hook.h>
+#include <rex/memory.h>
+#include <rex/ppc/context.h>
+
+#include "doa4_costumes.h"
+#include "doa4_select_window.h"
+#include "doa4_suits_labels.h"
+#include "generated/default/dead_or_alive_4_init.h"
+
+namespace {
+namespace sw = doa4::select_window;
+
+constexpr uint32_t kPosition = 0x8309A2A8;  // the position block: +0 x, +4 y, +24 / +28 its scale (r30 of the body)
+
+std::array<std::atomic<uint32_t>, doa4::costumes::kCountCopyPlayers> g_previous{};
+
+struct Window {
+  sw::Mode mode = sw::Mode::kGameIds;
+  const doa4::labels::DigitInk* ink = nullptr;
+  uint32_t first = 0, end = 0;
+};
+
+float LoadFloat(uint8_t* base, uint32_t address) {
+  const uint32_t bits = rex::memory::load_and_swap<uint32_t>(base + address);
+  float value;
+  std::memcpy(&value, &bits, sizeof value);
+  return value;
+}
+
+void StoreFloat(uint8_t* base, uint32_t address, float value) {
+  uint32_t bits;
+  std::memcpy(&bits, &value, sizeof bits);
+  rex::memory::store_and_swap<uint32_t>(base + address, bits);
+}
+
+// The window's first costume, at the loop's start: the select struct is r24, the count r25 (both set by then).
+uint32_t Begin(PPCContext& __restrict ctx, uint8_t* base, Window& window) {
+  const uint32_t select = ctx.r24.u32;
+  const uint32_t player = rex::memory::load<uint8_t>(base + select + 8);
+  const uint32_t cursor = rex::memory::load_and_swap<uint32_t>(base + select + 44);
+  const uint32_t count = ctx.r25.u32;
+  const bool known = player < g_previous.size();
+  const uint32_t previous = known ? g_previous[player].load(std::memory_order_relaxed) : 0;
+  window.first = sw::First(cursor, count, previous);
+  window.end = sw::End(window.first, count);
+  if (known) g_previous[player].store(window.first, std::memory_order_relaxed);
+  return window.first;
+}
+
+// One drawn row, in place of the body's `bl 0x823bb470`: r31 is the costume, r3 the draw struct (r1 + 96), and the
+// body has stored the row's x / y, the id 0x6007B + costume, the scale and the alpha.
+void DrawRow(PPCContext& __restrict ctx, uint8_t* base, const Window& window) {
+  const uint32_t costume = ctx.r31.u32;
+  const uint32_t draw = ctx.r3.u32;
+  if (window.mode == sw::Mode::kGameIds) {
+    if (sw::GameId(costume)) sub_823BB470(ctx, base);
+    return;
+  }
+  const float x = LoadFloat(base, kPosition + 0), y = LoadFloat(base, kPosition + 4);
+  const float sx = LoadFloat(base, draw + 24) * LoadFloat(base, kPosition + 24);
+  const float sy = LoadFloat(base, draw + 28) * LoadFloat(base, kPosition + 28);
+  const uint32_t id = rex::memory::load_and_swap<uint32_t>(base + draw + 4);
+  const sw::Row row = sw::PlaceRow(costume, x, y, sx, sy, window.mode == sw::Mode::kButtonDigits ? window.ink : nullptr);
+  const uint64_t lr = ctx.lr;
+  for (uint32_t k = 0; k < row.count; ++k) {
+    StoreFloat(base, kPosition + 0, row.sprites[k].x);
+    StoreFloat(base, kPosition + 4, row.sprites[k].y);
+    rex::memory::store_and_swap<uint32_t>(base + draw + 4, row.sprites[k].id);
+    ctx.r3.u64 = draw;
+    ctx.lr = lr;
+    sub_823BB470(ctx, base);
+  }
+  StoreFloat(base, kPosition + 0, x);
+  StoreFloat(base, kPosition + 4, y);
+  rex::memory::store_and_swap<uint32_t>(base + draw + 4, id);
+}
+
+static void CopyOf_sub_82528190(PPCContext& __restrict ctx, uint8_t* base, Window& window) {
+	REX_FUNC_PROLOGUE();
+	PPCRegister temp{};
+	uint32_t ea{};
+	// mflr r12
+	ctx.r12.u64 = ctx.lr;
+	// bl 0x82a02de0
+	ctx.lr = 0x82528198;
+	__savegprlr_22(ctx, base);
+	// stfd f30,-104(r1)
+	ctx.fpscr.disableFlushMode();
+	REX_STORE_U64(ctx.r1.u32 + -104, ctx.f30.u64);
+	// stfd f31,-96(r1)
+	REX_STORE_U64(ctx.r1.u32 + -96, ctx.f31.u64);
+	// stwu r1,-240(r1)
+	ea = -240 + ctx.r1.u32;
+	REX_STORE_U32(ea, ctx.r1.u32);
+	ctx.r1.u32 = ea;
+	// mr r31,r3
+	ctx.r31.u64 = ctx.r3.u64;
+	// mr r24,r4
+	ctx.r24.u64 = ctx.r4.u64;
+	// li r4,720
+	ctx.r4.s64 = 720;
+	// li r3,1280
+	ctx.r3.s64 = 1280;
+	// bl 0x823bf868
+	ctx.lr = 0x825281B8;
+	sub_823BF868(ctx, base);
+	// lbz r11,29(r24)
+	ctx.r11.u64 = REX_LOAD_U8(ctx.r24.u32 + 29);
+	// lwz r28,40(r24)
+	ctx.r28.u64 = REX_LOAD_U32(ctx.r24.u32 + 40);
+	// cmplwi cr6,r11,24
+	ctx.cr6.compare<uint32_t>(ctx.r11.u32, 24, ctx.xer);
+	// bgt cr6,0x825281e4
+	if (ctx.cr6.gt) goto loc_825281E4;
+	// lbz r9,8(r24)
+	ctx.r9.u64 = REX_LOAD_U8(ctx.r24.u32 + 8);
+	// lis r10,-31984
+	ctx.r10.s64 = -2096103424;
+	// mulli r9,r9,25
+	ctx.r9.s64 = static_cast<int64_t>(ctx.r9.u64 * static_cast<uint64_t>(25));
+	// addi r10,r10,12288
+	ctx.r10.s64 = ctx.r10.s64 + 12288;
+	// add r8,r9,r11
+	ctx.r8.u64 = ctx.r9.u64 + ctx.r11.u64;
+	// lbzx r25,r8,r10
+	ctx.r25.u64 = REX_LOAD_U8(ctx.r8.u32 + ctx.r10.u32);
+	// b 0x825281e8
+	goto loc_825281E8;
+loc_825281E4:
+	// li r25,1
+	ctx.r25.s64 = 1;
+loc_825281E8:
+	// bl 0x82388268
+	ctx.lr = 0x825281EC;
+	sub_82388268(ctx, base);
+	// li r10,0
+	ctx.r10.s64 = 0;
+	// lis r11,-31990
+	ctx.r11.s64 = -2096496640;
+	// lfs f0,16(r31)
+	ctx.fpscr.disableFlushMode();
+	temp.u32 = REX_LOAD_U32(ctx.r31.u32 + 16);
+	ctx.f0.f64 = double(temp.f32);
+	// lis r8,6
+	ctx.r8.s64 = 393216;
+	// addi r30,r11,-23896
+	ctx.r30.s64 = ctx.r11.s64 + -23896;
+	// lis r11,-32232
+	ctx.r11.s64 = -2112356352;
+	// stw r10,116(r1)
+	REX_STORE_U32(ctx.r1.u32 + 116, ctx.r10.u32);
+	// li r3,36
+	ctx.r3.s64 = 36;
+	// lbz r5,117(r1)
+	ctx.r5.u64 = REX_LOAD_U8(ctx.r1.u32 + 117);
+	// li r9,257
+	ctx.r9.s64 = 257;
+	// lbz r6,119(r1)
+	ctx.r6.u64 = REX_LOAD_U8(ctx.r1.u32 + 119);
+	// ori r27,r8,123
+	ctx.r27.u64 = ctx.r8.u64 | 123;
+	// stfs f0,20(r30)
+	temp.f32 = float(ctx.f0.f64);
+	REX_STORE_U32(ctx.r30.u32 + 20, temp.u32);
+	// stb r10,116(r1)
+	REX_STORE_U8(ctx.r1.u32 + 116, ctx.r10.u8);
+	// lfs f0,-11580(r11)
+	temp.u32 = REX_LOAD_U32(ctx.r11.u32 + -11580);
+	ctx.f0.f64 = double(temp.f32);
+	// li r11,2
+	ctx.r11.s64 = 2;
+	// ori r7,r6,12
+	ctx.r7.u64 = ctx.r6.u64 | 12;
+	// stfs f0,108(r1)
+	temp.f32 = float(ctx.f0.f64);
+	REX_STORE_U32(ctx.r1.u32 + 108, temp.u32);
+	// li r6,-1
+	ctx.r6.s64 = -1;
+	// stfs f0,112(r1)
+	temp.f32 = float(ctx.f0.f64);
+	REX_STORE_U32(ctx.r1.u32 + 112, temp.u32);
+	// sth r3,96(r1)
+	REX_STORE_U16(ctx.r1.u32 + 96, ctx.r3.u16);
+	// mr r31,r10
+	ctx.r31.u64 = Begin(ctx, base, window);  // window
+	// sth r9,98(r1)
+	REX_STORE_U16(ctx.r1.u32 + 98, ctx.r9.u16);
+	// cmpwi cr6,r25,0
+	ctx.cr6.compare<int32_t>(ctx.r25.s32, 0, ctx.xer);
+	// stb r11,33(r30)
+	REX_STORE_U8(ctx.r30.u32 + 33, ctx.r11.u8);
+	// lis r11,-32251
+	ctx.r11.s64 = -2113601536;
+	// stw r27,100(r1)
+	REX_STORE_U32(ctx.r1.u32 + 100, ctx.r27.u32);
+	// addi r11,r11,-400
+	ctx.r11.s64 = ctx.r11.s64 + -400;
+	// stb r7,119(r1)
+	REX_STORE_U8(ctx.r1.u32 + 119, ctx.r7.u8);
+	// stw r6,128(r1)
+	REX_STORE_U32(ctx.r1.u32 + 128, ctx.r6.u32);
+	// lfs f31,0(r11)
+	temp.u32 = REX_LOAD_U32(ctx.r11.u32 + 0);
+	ctx.f31.f64 = double(temp.f32);
+	// stfs f31,120(r1)
+	temp.f32 = float(ctx.f31.f64);
+	REX_STORE_U32(ctx.r1.u32 + 120, temp.u32);
+	// andi. r4,r5,207
+	ctx.r4.u64 = ctx.r5.u64 & 207;
+	ctx.cr0.compare<int32_t>(ctx.r4.s32, 0, ctx.xer);
+	// stfs f31,124(r1)
+	temp.f32 = float(ctx.f31.f64);
+	REX_STORE_U32(ctx.r1.u32 + 124, temp.u32);
+	// ori r5,r4,16
+	ctx.r5.u64 = ctx.r4.u64 | 16;
+	// stb r5,117(r1)
+	REX_STORE_U8(ctx.r1.u32 + 117, ctx.r5.u8);
+	// ble cr6,0x825283b8
+	if (!ctx.cr6.gt) goto loc_825283B8;
+	// lis r10,-32229
+	ctx.r10.s64 = -2112159744;
+	// lfs f30,1460(r11)
+	temp.u32 = REX_LOAD_U32(ctx.r11.u32 + 1460);
+	ctx.f30.f64 = double(temp.f32);
+	// li r26,131
+	ctx.r26.s64 = 131;
+	// addi r29,r10,21020
+	ctx.r29.s64 = ctx.r10.s64 + 21020;
+	// li r22,255
+	ctx.r22.s64 = 255;
+	// li r23,127
+	ctx.r23.s64 = 127;
+loc_82528298:
+	// bl 0x82521328
+	ctx.lr = 0x8252829C;
+	sub_82521328(ctx, base);
+	// cmpwi cr6,r3,1
+	ctx.cr6.compare<int32_t>(ctx.r3.s32, 1, ctx.xer);
+	// beq cr6,0x825282f4
+	if (ctx.cr6.eq) goto loc_825282F4;
+	// cmpwi cr6,r3,2
+	ctx.cr6.compare<int32_t>(ctx.r3.s32, 2, ctx.xer);
+	// beq cr6,0x825282d0
+	if (ctx.cr6.eq) goto loc_825282D0;
+	// srawi r3,r28,1
+	ctx.xer.ca = (ctx.r28.s32 < 0) & ((ctx.r28.u32 & 0x1) != 0);
+	ctx.r3.s64 = ctx.r28.s32 >> 1;
+	// addi r4,r29,-8
+	ctx.r4.s64 = ctx.r29.s64 + -8;
+	// addze r11,r3
+	temp.s64 = ctx.r3.s64 + ctx.xer.ca;
+	ctx.xer.ca = temp.u32 < ctx.r3.u32;
+	ctx.r11.s64 = temp.s64;
+	// rlwinm r10,r11,1,0,30
+	ctx.r10.u64 = __builtin_rotateleft64(ctx.r11.u32 | (ctx.r11.u64 << 32), 1) & 0xFFFFFFFE;
+	// subf r9,r10,r28
+	ctx.r9.u64 = ctx.r28.u64 - ctx.r10.u64;
+	// rlwinm r8,r9,1,0,30
+	ctx.r8.u64 = __builtin_rotateleft64(ctx.r9.u32 | (ctx.r9.u64 << 32), 1) & 0xFFFFFFFE;
+	// lhzx r7,r8,r4
+	ctx.r7.u64 = REX_LOAD_U16(ctx.r8.u32 + ctx.r4.u32);
+	// extsh r11,r7
+	ctx.r11.s64 = ctx.r7.s16;
+	// b 0x82528340
+	goto loc_82528340;
+loc_825282D0:
+	// srawi r5,r28,2
+	ctx.xer.ca = (ctx.r28.s32 < 0) & ((ctx.r28.u32 & 0x3) != 0);
+	ctx.r5.s64 = ctx.r28.s32 >> 2;
+	// addi r6,r29,-8
+	ctx.r6.s64 = ctx.r29.s64 + -8;
+	// addze r4,r5
+	temp.s64 = ctx.r5.s64 + ctx.xer.ca;
+	ctx.xer.ca = temp.u32 < ctx.r5.u32;
+	ctx.r4.s64 = temp.s64;
+	// rlwinm r3,r4,2,0,29
+	ctx.r3.u64 = __builtin_rotateleft64(ctx.r4.u32 | (ctx.r4.u64 << 32), 2) & 0xFFFFFFFC;
+	// subf r11,r3,r28
+	ctx.r11.u64 = ctx.r28.u64 - ctx.r3.u64;
+	// rlwinm r10,r11,1,0,30
+	ctx.r10.u64 = __builtin_rotateleft64(ctx.r11.u32 | (ctx.r11.u64 << 32), 1) & 0xFFFFFFFE;
+	// lhzx r9,r10,r6
+	ctx.r9.u64 = REX_LOAD_U16(ctx.r10.u32 + ctx.r6.u32);
+	// extsh r11,r9
+	ctx.r11.s64 = ctx.r9.s16;
+	// b 0x82528340
+	goto loc_82528340;
+loc_825282F4:
+	// bl 0x8253ed18
+	ctx.lr = 0x825282F8;
+	sub_8253ED18(ctx, base);
+	// cmpwi cr6,r3,0
+	ctx.cr6.compare<int32_t>(ctx.r3.s32, 0, ctx.xer);
+	// beq cr6,0x82528324
+	if (ctx.cr6.eq) goto loc_82528324;
+	// srawi r7,r28,1
+	ctx.xer.ca = (ctx.r28.s32 < 0) & ((ctx.r28.u32 & 0x1) != 0);
+	ctx.r7.s64 = ctx.r28.s32 >> 1;
+	// addi r8,r29,4
+	ctx.r8.s64 = ctx.r29.s64 + 4;
+	// addze r6,r7
+	temp.s64 = ctx.r7.s64 + ctx.xer.ca;
+	ctx.xer.ca = temp.u32 < ctx.r7.u32;
+	ctx.r6.s64 = temp.s64;
+	// rlwinm r5,r6,1,0,30
+	ctx.r5.u64 = __builtin_rotateleft64(ctx.r6.u32 | (ctx.r6.u64 << 32), 1) & 0xFFFFFFFE;
+	// subf r4,r5,r28
+	ctx.r4.u64 = ctx.r28.u64 - ctx.r5.u64;
+	// rlwinm r3,r4,1,0,30
+	ctx.r3.u64 = __builtin_rotateleft64(ctx.r4.u32 | (ctx.r4.u64 << 32), 1) & 0xFFFFFFFE;
+	// lhzx r11,r3,r8
+	ctx.r11.u64 = REX_LOAD_U16(ctx.r3.u32 + ctx.r8.u32);
+	// extsh r11,r11
+	ctx.r11.s64 = ctx.r11.s16;
+	// b 0x82528340
+	goto loc_82528340;
+loc_82528324:
+	// srawi r10,r28,1
+	ctx.xer.ca = (ctx.r28.s32 < 0) & ((ctx.r28.u32 & 0x1) != 0);
+	ctx.r10.s64 = ctx.r28.s32 >> 1;
+	// addze r9,r10
+	temp.s64 = ctx.r10.s64 + ctx.xer.ca;
+	ctx.xer.ca = temp.u32 < ctx.r10.u32;
+	ctx.r9.s64 = temp.s64;
+	// rlwinm r8,r9,1,0,30
+	ctx.r8.u64 = __builtin_rotateleft64(ctx.r9.u32 | (ctx.r9.u64 << 32), 1) & 0xFFFFFFFE;
+	// subf r7,r8,r28
+	ctx.r7.u64 = ctx.r28.u64 - ctx.r8.u64;
+	// rlwinm r6,r7,1,0,30
+	ctx.r6.u64 = __builtin_rotateleft64(ctx.r7.u32 | (ctx.r7.u64 << 32), 1) & 0xFFFFFFFE;
+	// lhzx r5,r6,r29
+	ctx.r5.u64 = REX_LOAD_U16(ctx.r6.u32 + ctx.r29.u32);
+	// extsh r11,r5
+	ctx.r11.s64 = ctx.r5.s16;
+loc_82528340:
+	// extsw r4,r11
+	ctx.r4.s64 = ctx.r11.s32;
+	// extsw r3,r26
+	ctx.r3.s64 = ctx.r26.s32;
+	// add r11,r31,r27
+	ctx.r11.u64 = ctx.r31.u64 + ctx.r27.u64;
+	// std r4,80(r1)
+	REX_STORE_U64(ctx.r1.u32 + 80, ctx.r4.u64);
+	// std r3,88(r1)
+	REX_STORE_U64(ctx.r1.u32 + 88, ctx.r3.u64);
+	// stw r11,100(r1)
+	REX_STORE_U32(ctx.r1.u32 + 100, ctx.r11.u32);
+	// lfd f0,80(r1)
+	ctx.fpscr.disableFlushMode();
+	ctx.f0.u64 = REX_LOAD_U64(ctx.r1.u32 + 80);
+	// lfd f13,88(r1)
+	ctx.f13.u64 = REX_LOAD_U64(ctx.r1.u32 + 88);
+	// fcfid f12,f0
+	ctx.f12.f64 = double(ctx.f0.s64);
+	// fcfid f11,f13
+	ctx.f11.f64 = double(ctx.f13.s64);
+	// frsp f0,f12
+	ctx.f0.f64 = double(float(ctx.f12.f64));
+	// stfs f0,0(r30)
+	temp.f32 = float(ctx.f0.f64);
+	REX_STORE_U32(ctx.r30.u32 + 0, temp.u32);
+	// frsp f0,f11
+	ctx.f0.f64 = double(float(ctx.f11.f64));
+	// stfs f0,4(r30)
+	temp.f32 = float(ctx.f0.f64);
+	REX_STORE_U32(ctx.r30.u32 + 4, temp.u32);
+	// lwz r10,44(r24)
+	ctx.r10.u64 = REX_LOAD_U32(ctx.r24.u32 + 44);
+	// cmpw cr6,r31,r10
+	ctx.cr6.compare<int32_t>(ctx.r31.s32, ctx.r10.s32, ctx.xer);
+	// bne cr6,0x82528390
+	if (!ctx.cr6.eq) goto loc_82528390;
+	// fmr f0,f31
+	ctx.f0.f64 = ctx.f31.f64;
+	// stb r22,128(r1)
+	REX_STORE_U8(ctx.r1.u32 + 128, ctx.r22.u8);
+	// b 0x82528398
+	goto loc_82528398;
+loc_82528390:
+	// fmr f0,f30
+	ctx.fpscr.disableFlushMode();
+	ctx.f0.f64 = ctx.f30.f64;
+	// stb r23,128(r1)
+	REX_STORE_U8(ctx.r1.u32 + 128, ctx.r23.u8);
+loc_82528398:
+	// addi r3,r1,96
+	ctx.r3.s64 = ctx.r1.s64 + 96;
+	// stfs f0,120(r1)
+	ctx.fpscr.disableFlushMode();
+	temp.f32 = float(ctx.f0.f64);
+	REX_STORE_U32(ctx.r1.u32 + 120, temp.u32);
+	// stfs f0,124(r1)
+	temp.f32 = float(ctx.f0.f64);
+	REX_STORE_U32(ctx.r1.u32 + 124, temp.u32);
+	// bl 0x823bb470
+	ctx.lr = 0x825283A8;
+	DrawRow(ctx, base, window);  // window
+	// addi r31,r31,1
+	ctx.r31.s64 = ctx.r31.s64 + 1;
+	// addi r26,r26,25
+	ctx.r26.s64 = ctx.r26.s64 + 25;
+	// cmpw cr6,r31,r25
+	ctx.cr6.compare<int32_t>(ctx.r31.s32, int32_t(window.end), ctx.xer);  // window
+	// blt cr6,0x82528298
+	if (ctx.cr6.lt) goto loc_82528298;
+loc_825283B8:
+	// lis r11,-31912
+	ctx.r11.s64 = -2091384832;
+	// addi r11,r11,-12080
+	ctx.r11.s64 = ctx.r11.s64 + -12080;
+	// lwz r4,4(r11)
+	ctx.r4.u64 = REX_LOAD_U32(ctx.r11.u32 + 4);
+	// lwz r3,0(r11)
+	ctx.r3.u64 = REX_LOAD_U32(ctx.r11.u32 + 0);
+	// bl 0x823bf868
+	ctx.lr = 0x825283CC;
+	sub_823BF868(ctx, base);
+	// li r3,1
+	ctx.r3.s64 = 1;
+	// addi r1,r1,240
+	ctx.r1.s64 = ctx.r1.s64 + 240;
+	// lfd f30,-104(r1)
+	ctx.fpscr.disableFlushMode();
+	ctx.f30.u64 = REX_LOAD_U64(ctx.r1.u32 + -104);
+	// lfd f31,-96(r1)
+	ctx.f31.u64 = REX_LOAD_U64(ctx.r1.u32 + -96);
+	// b 0x82a02e30
+	__restgprlr_22(ctx, base);
+	return;
+}
+}  // namespace
+
+namespace doa4::select_drawer {
+
+void Draw(PPCContext& ctx, uint8_t* base, select_window::Mode mode, const labels::DigitInk* ink) {
+  Window window;
+  window.mode = mode;
+  window.ink = ink;
+  CopyOf_sub_82528190(ctx, base, window);
+}
+
+}  // namespace doa4::select_drawer
