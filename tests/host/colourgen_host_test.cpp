@@ -34,8 +34,9 @@
 //                           eight blocks again in one call
 //   light_refusals          size 7, size 9, a recipe with hue 361: false and the buffer unchanged, beside the accepted
 //                           control (size 8, kAlphaRed) that changes the same bytes
-//   light_recipe_names      AlphaRecipeFor: the three Alpha names give their recipes and Make's file; other names
-//                           (a trailing space, a Spartan name, a prefix, an embedded NUL) give nullopt
+//   light_recipe_names      AlphaRecipeFor: the three Alpha names give their recipes and Make's file; every Slots() row of
+//                           character 16 has a recipe; other names (a trailing space, a Spartan name, a prefix, an
+//                           embedded NUL) give nullopt
 //   real_files             gated on DOA4_SUITS_GAME_DIR (the game folder holding chrthree.afs, read only): each
 //                           slot's retail source entry has kSources' size and SHA-1, and Make of it has Slots()' size
 //                           and SHA-1; then the seven again on four threads, byte-equal. Unset: SKIPPED (one skipped
@@ -1667,6 +1668,11 @@ static void TestLightRecipeNames() {
     const std::optional<Bytes> by_name = cg::Make(kNames[i], Sp(src), nullptr);
     CKF(direct.has_value() && by_name.has_value() && *direct == *by_name, "%s: MakeAlpha(src, *AlphaRecipeFor) %s Make",
         kNames[i], direct ? "differs from" : "missing beside");
+  }
+  // one name-to-recipe table (ruling TC30): every Alpha slot of the real slot table has a recipe
+  for (const doa4::colour_costumes::SlotDef& d : doa4::colour_costumes::Slots()) {
+    if (d.character != 16) continue;
+    CKF(cg::AlphaRecipeFor(d.name).has_value(), "Slots() row %s has no Alpha recipe", d.name);
   }
   for (const std::string_view bad : {std::string_view("alpha_red "), std::string_view("spartan_h3_pink"),
                                      std::string_view(" alpha_red"), std::string_view("Alpha_Red"),

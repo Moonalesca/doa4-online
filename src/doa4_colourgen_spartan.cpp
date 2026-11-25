@@ -286,9 +286,7 @@ std::optional<Bytes> MakeSpartan(std::span<const uint8_t> source, const SpartanR
 }
 
 std::optional<Bytes> Make(std::string_view slot, std::span<const uint8_t> source, std::string* why) {
-  if (slot == "alpha_red") return MakeAlpha(source, kAlphaRed, why);
-  if (slot == "alpha_blue") return MakeAlpha(source, kAlphaBlue, why);
-  if (slot == "alpha_lilac") return MakeAlpha(source, kAlphaLilac, why);
+  if (const std::optional<AlphaRecipe> alpha = AlphaRecipeFor(slot)) return MakeAlpha(source, *alpha, why);
   if (slot == "spartan_h3_pink") return MakeSpartan(source, kH3Pink, why);
   if (slot == "spartan_h3_orchid") return MakeSpartan(source, kH3Orchid, why);
   if (slot == "spartan_h2_orange") return MakeSpartan(source, kH2Orange, why);
