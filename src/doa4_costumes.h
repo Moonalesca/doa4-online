@@ -120,9 +120,12 @@ struct Applied {
 // A colour costume put in by Apply before the suits (doa4_colour_costumes): its record is {body_tpr, body_cat, 0xFFFF, 0xFFFF}.
 struct Extra {
   uint8_t character = 0;
-  uint16_t body_tpr = 0, body_cat = 0;  // the record is {body_tpr, body_cat, 0xFFFF, 0xFFFF}
+  uint16_t body_tpr = 0, body_cat = 0;  // the record is {body_tpr, body_cat, part_tpr, part_cat} once Task 9 writes the part
+                                        // words from the two fields below; until then Apply writes {.., 0xFFFF, 0xFFFF}
   int replaces = -1;                    // costume number whose list entry becomes the new model, or -1 to append
   std::string label;
+  // A library costume's head part (doa4_library_layout.h TableRows); 0xFFFF, 0xFFFF = no part (a colour slot's record).
+  uint16_t part_tpr = 0xFFFF, part_cat = 0xFFFF;
 };
 struct ApplyResult {
   std::vector<Applied> applied;
