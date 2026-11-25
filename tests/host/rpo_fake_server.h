@@ -184,6 +184,10 @@ class FakeServer {
     std::lock_guard<std::mutex> l(mu_);
     o_.number_later = n;
   }
+  void set_silent_after_hello(bool silent) {  // Task 16a fix 1 (additive): read at each new connection's HELLO
+    std::lock_guard<std::mutex> l(mu_);
+    o_.silent_after_hello = silent;
+  }
   void set_refuse_later_code(uint8_t code) {  // read at each new connection's sign-in
     std::lock_guard<std::mutex> l(mu_);
     o_.refuse_later_code = code;

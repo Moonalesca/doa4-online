@@ -52,7 +52,9 @@
 // ended (after REPLACED, a permanent REFUSE, a re-sign-in with another number, a failed first sign-in, Stop) or before
 // it started, or for a body that does not decode (counted in encode_failures). The thread files every handed-over body
 // (outbox->Append, outside mu_) at its next wake whatever the link state: a hand-over wakes the reconnect wait (the
-// wait still lasts its full time), and the thread files what is left when it ends. While the link is up it sends the
+// wait still lasts its full time), every 10 ms wait slice of a sign-in handshake files them (fix round 1, F2; the one
+// exception is the resolve of a host NAME, a single blocking OS call), and the thread files what is left when it ends.
+// An Append the outbox refuses (full) is counted in stats_full and logged (fix round 1, G2). While the link is up it sends the
 // outbox's writes ONE AT A TIME, oldest first (All().front()), as its own frames (no ticket: kMaxTickets and Take are
 // untouched), the next only after the previous got its ACK:
 //   ACK 0 or 1        -> outbox->Acked(write_id), counted stats_acked;
@@ -155,6 +157,7 @@ struct ClientCounters {
   uint32_t stats_refused = 0;  // ACK 2 (or a status WIRE.md does not give a STATS_WRITE): dropped for good
   uint32_t stats_rate = 0;     // ACK 7
   uint32_t stats_resent = 0;   // of the sent, writes this client had sent before
+  uint32_t stats_full = 0;     // fix round 1 (G2): hand-overs the outbox refused (Append false: full)
 };
 
 // WIRE.md W1 REFUSE text as shown: at most 120 bytes, bytes outside 0x20-0x7E become '?'.

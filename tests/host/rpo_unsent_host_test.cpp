@@ -27,7 +27,16 @@
 #include <system_error>
 #include <vector>
 
+#include <algorithm>
+
 #include <process.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -127,6 +136,7 @@ void AppendThreeReload() {
     Unsent u(f);
     CHECK(u.Load() == 0);
     CHECK(!Exists(f));  // a Load of a missing file makes none
+    CHECK(u.counters().unreadable == 0);  // fix round 1 (F1): "missing" is not "could not read"
     CHECK(u.Append(a));
     CHECK(ReadAll(f) == ExpectFile({a}));  // the first append makes the file: one whole record
     CHECK(u.Append(b));
@@ -198,11 +208,10 @@ void FlipSecond() {
 void LengthBounds() {
   const Bytes a = Body(31);
   {
+    // fix round 1 (G3): the too-long record carries its CORRECT check, so only the length bound can refuse it
     const fs::path f = Dir("len_big") / "unsent_stats.bin";
     Bytes file = ExpectFile({a});
-    Bytes big(4 + doa4::rpo::wire::kMaxFrameBody + 1 + 4, 0x41);
-    const uint32_t len = uint32_t(doa4::rpo::wire::kMaxFrameBody + 1);
-    for (int k = 0; k < 4; ++k) big[size_t(k)] = uint8_t(len >> (8 * k));
+    const Bytes big = ExpectRecord(Bytes(doa4::rpo::wire::kMaxFrameBody + 1, 0x41));
     file.insert(file.end(), big.begin(), big.end());
     WriteAll(f, file);
     CHECK(Loaded(f).size() == 1);
@@ -395,6 +404,100 @@ void ReadOnlyTarget() {
   CHECK((Loaded(f) == std::vector<Bytes>{a, b}));  // the next run would resend a (the server answers 1)
 }
 
+// A handle on `f` with no sharing, as another process (a scanner, a sync client, a second copy) would hold it.
+HANDLE Hold(const fs::path& f) {
+  return CreateFileW(f.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
+size_t CountOf(const std::vector<Bytes>& v, const Bytes& b) { return size_t(std::count(v.begin(), v.end(), b)); }
+
+// Fix round 1, F1 (R134): a run that could not READ an existing unsent file never destroys its records. Driven with a
+// real held handle (the reviewer's probe, review1/probe_unread.log): released before the first write, and still held at
+// the first write; and a record this run also holds is kept once. Wrong versions: the unread file taken as empty (an
+// Append in place behind unread records, an Acked or a stale-file rewrite from memory drops them), the file written while
+// it still cannot be read, the earlier run's records adopted twice.
+void UnreadableKept() {
+  const Bytes a = Body(81), b = Body(82), c = Body(83), e = Body(84);
+  const auto previous = [&](const fs::path& f) {
+    Unsent u(f);
+    u.Load();
+    u.Append(a);
+    u.Append(b);
+  };
+  {  // released before the first write
+    const fs::path f = Dir("unread_released") / "unsent_stats.bin";
+    previous(f);
+    HANDLE h = Hold(f);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    Unsent u(f);
+    CHECK(u.Load() == 0);
+    CHECK(u.counters().unreadable == 1);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    CHECK(u.Append(c));
+    CHECK((u.All() == std::vector<Bytes>{a, b, c}));  // the earlier run's records first, then this run's
+    CHECK(ReadAll(f) == ExpectFile({a, b, c}));
+    u.Acked(IdOf(c));
+    CHECK((u.All() == std::vector<Bytes>{a, b}));
+    CHECK(ReadAll(f) == ExpectFile({a, b}));
+    CHECK(u.Append(e));
+    const std::vector<Bytes> all = u.All();
+    CHECK(CountOf(all, a) == 1 && CountOf(all, b) == 1);  // adopted once
+    CHECK(ReadAll(f) == ExpectFile({a, b, e}));
+  }
+  {  // still held at the first write: nothing is written to the file until it can be read
+    const fs::path f = Dir("unread_held") / "unsent_stats.bin";
+    previous(f);
+    const Bytes before = ReadAll(f);
+    HANDLE h = Hold(f);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    Unsent u(f);
+    CHECK(u.Load() == 0);
+    CHECK(u.Append(c));
+    CHECK((u.All() == std::vector<Bytes>{c}));
+    u.Acked(IdOf(c));  // acked while the file is still held
+    CHECK(u.All().empty());
+    CHECK(u.Append(e));
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    CHECK(ReadAll(f) == before);  // untouched while it could not be read
+    const Bytes x = Body(85);
+    CHECK(u.Append(x));
+    CHECK((u.All() == std::vector<Bytes>{a, b, e, x}));
+    CHECK(ReadAll(f) == ExpectFile({a, b, e, x}));
+  }
+  {  // a record both the file and this run hold is kept once
+    const fs::path f = Dir("unread_twice") / "unsent_stats.bin";
+    previous(f);
+    HANDLE h = Hold(f);
+    Unsent u(f);
+    u.Load();
+    CHECK(u.Append(b));  // the same bytes as the file's b
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    CHECK(u.Append(c));
+    CHECK((u.All() == std::vector<Bytes>{a, b, c}));
+    CHECK(ReadAll(f) == ExpectFile({a, b, c}));
+  }
+}
+
+// Fix round 1, G1: the in-place append fails (the file held by another handle after a good Load): the record is kept
+// in memory and counted, and the next change rewrites the whole file. Wrong versions: Append false, the record lost,
+// the next record appended behind a file that lacks the failed one.
+void AppendInPlaceFails() {
+  const fs::path f = Dir("append_fails") / "unsent_stats.bin";
+  const Bytes a = Body(91), b = Body(92), c = Body(93);
+  Unsent u(f);
+  u.Load();
+  CHECK(u.Append(a));
+  HANDLE h = Hold(f);
+  CHECK(h != INVALID_HANDLE_VALUE);
+  CHECK(u.Append(b));
+  CHECK(u.counters().write_failures == 1);
+  CHECK((u.All() == std::vector<Bytes>{a, b}));
+  if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+  CHECK(ReadAll(f) == ExpectFile({a}));
+  CHECK(u.Append(c));
+  CHECK(ReadAll(f) == ExpectFile({a, b, c}));
+}
+
 }  // namespace
 
 int main() {
@@ -412,6 +515,8 @@ int main() {
   LeftoverTemp();
   FailedRewrite();
   ReadOnlyTarget();
+  UnreadableKept();
+  AppendInPlaceFails();
   fs::remove_all(g_root, ec);
   if (ec) {
     std::printf("FAIL cleanup: %s\n", ec.message().c_str());

@@ -129,42 +129,84 @@ size_t Unsent::Load() {
     std::error_code rm;
     fs::remove(p, rm);
   }
-  const fs::file_status st = fs::symlink_status(file_, ec);
-  if (st.type() == fs::file_type::not_found) return 0;
-  std::string bytes;
-  const uintmax_t size = fs::file_size(file_, ec);
-  {
-    std::ifstream in(file_, std::ios::binary);
-    if (ec || !in.is_open()) {
-      ++counters_.unreadable;
-      Say("the file cannot be read: no unsent write is kept from it");
+  unread_ = false;
+  uintmax_t trailing = 0;
+  switch (ReadRecords(&records_, &trailing)) {
+    case Read::kMissing:
       return 0;
-    }
-    bytes.assign(size_t(std::min(size, kMaxFileBytes)), '\0');  // what fits kMaxRecords records at most
-    in.read(bytes.data(), std::streamsize(bytes.size()));
-    if (in.bad() || size_t(in.gcount()) != bytes.size()) {
+    case Read::kUnreadable:
+      // fix round 1 (F1, R134): "could not tell" is not "missing": the file is never written while it cannot be read
+      unread_ = true;
       ++counters_.unreadable;
-      Say("the file cannot be read: no unsent write is kept from it");
+      Say("the file cannot be read now: its records stay on disk and are taken in at the first write that can read it");
       return 0;
-    }
+    case Read::kRead:
+      break;
   }
-  const auto* b = reinterpret_cast<const uint8_t*>(bytes.data());
-  size_t at = 0;
-  while (records_.size() < kMaxRecords && bytes.size() - at >= 4) {
-    const uint32_t len = Le32(b + at);
-    if (!GoodLength(len) || bytes.size() - at - 4 < size_t(len) + 4) break;
-    const std::span<const uint8_t> body(b + at + 4, len);
-    if (Le32(b + at + 4 + len) != Check(body)) break;
-    records_.emplace_back(body.begin(), body.end());
-    at += 4 + size_t(len) + 4;
-  }
-  if (uintmax_t(at) != size) {
+  if (trailing != 0) {
     ++counters_.cut;
-    Say("the file held " + std::to_string(size - at) + " byte(s) after its last whole record: cut to " +
+    Say("the file held " + std::to_string(trailing) + " byte(s) after its last whole record: cut to " +
         std::to_string(records_.size()) + " record(s)");
     Rewrite();
   }
   return records_.size();
+}
+
+// The file's whole records, oldest first, at most kMaxRecords; *trailing = the bytes after the last whole record.
+Unsent::Read Unsent::ReadRecords(std::vector<std::vector<uint8_t>>* out, uintmax_t* trailing) const {
+  out->clear();
+  *trailing = 0;
+  std::error_code ec;
+  const fs::file_status st = fs::symlink_status(file_, ec);
+  // not_found (MSVC also sets ec then); a failed status call gives file_type::none, which falls through to "unreadable"
+  if (st.type() == fs::file_type::not_found) return Read::kMissing;
+  const uintmax_t size = fs::file_size(file_, ec);
+  std::string bytes;
+  {
+    std::ifstream in(file_, std::ios::binary);
+    if (ec || !in.is_open()) return Read::kUnreadable;
+    bytes.assign(size_t(std::min(size, kMaxFileBytes)), '\0');  // what fits kMaxRecords records at most
+    in.read(bytes.data(), std::streamsize(bytes.size()));
+    if (in.bad() || size_t(in.gcount()) != bytes.size()) return Read::kUnreadable;
+  }
+  const auto* b = reinterpret_cast<const uint8_t*>(bytes.data());
+  size_t at = 0;
+  while (out->size() < kMaxRecords && bytes.size() - at >= 4) {
+    const uint32_t len = Le32(b + at);
+    if (!GoodLength(len) || bytes.size() - at - 4 < size_t(len) + 4) break;
+    const std::span<const uint8_t> body(b + at + 4, len);
+    if (Le32(b + at + 4 + len) != Check(body)) break;
+    out->emplace_back(body.begin(), body.end());
+    at += 4 + size_t(len) + 4;
+  }
+  *trailing = size - uintmax_t(at);
+  return Read::kRead;
+}
+
+// F1 (R134): while Load could not read the file, every write first tries to read it again. False: it still cannot be
+// read, and nothing may be written to it. When it can, its records are taken in ONCE, before this run's (a record
+// both hold is kept once; at most kMaxRecords, the newest of this run's dropped and counted full), and the next write
+// rewrites the whole file.
+bool Unsent::Adopt() {
+  if (!unread_) return true;
+  std::vector<std::vector<uint8_t>> file;
+  uintmax_t trailing = 0;
+  const Read r = ReadRecords(&file, &trailing);
+  if (r == Read::kUnreadable) return false;
+  unread_ = false;
+  file_matches_ = false;  // this run's records are not on disk yet
+  for (std::vector<uint8_t>& mine : records_) {
+    if (std::find(file.begin(), file.end(), mine) != file.end()) continue;
+    if (file.size() >= kMaxRecords) {
+      ++counters_.full;
+      continue;
+    }
+    file.push_back(std::move(mine));
+  }
+  records_ = std::move(file);
+  Say(r == Read::kMissing ? std::string("the file that could not be read is gone: this run's writes are kept")
+                          : "the file can be read again: " + std::to_string(records_.size()) + " record(s) kept");
+  return true;
 }
 
 bool Unsent::Rewrite() {
@@ -186,12 +228,17 @@ bool Unsent::Append(std::span<const uint8_t> body) {
     Say("a write of " + std::to_string(body.size()) + " bytes is not a stats write body: not kept");
     return false;
   }
+  const bool can_write = Adopt();
   if (records_.size() >= kMaxRecords) {
     ++counters_.full;
     Say("full (" + std::to_string(kMaxRecords) + " unsent writes): this write is not kept and never sent");
     return false;
   }
   records_.emplace_back(body.begin(), body.end());
+  if (!can_write) {
+    Say("the file still cannot be read: this write is kept in memory only");
+    return true;
+  }
   if (!file_matches_) {
     Rewrite();
     return true;
@@ -207,6 +254,7 @@ bool Unsent::Append(std::span<const uint8_t> body) {
 }
 
 void Unsent::Acked(std::span<const uint8_t, 16> write_id) {
+  const bool can_write = Adopt();  // F1: before the erase, so a record the file also holds is not taken in again
   const auto it = std::find_if(records_.begin(), records_.end(), [&](const std::vector<uint8_t>& r) {
     return r.size() >= 16 && std::memcmp(r.data(), write_id.data(), 16) == 0;
   });
@@ -215,7 +263,7 @@ void Unsent::Acked(std::span<const uint8_t, 16> write_id) {
     return;
   }
   records_.erase(it);
-  Rewrite();
+  if (can_write) Rewrite();
 }
 
 std::vector<std::vector<uint8_t>> Unsent::All() const { return records_; }

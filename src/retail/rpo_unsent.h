@@ -9,8 +9,12 @@
 // check, and at kMaxRecords whole records; when it stopped before the end of the file, the file is rewritten to hold only
 // the whole records before that point. A missing file is 0 records (nothing is made). Load first removes the leftover temp
 // files of the file's own rewrites (<file name>.<16 lowercase hex>.tmp in the same folder; no other name), then reads the
-// file itself: an interrupted rewrite leaves the old file whole. A file that exists but cannot be read is 0 records,
-// logged and counted.
+// file itself: an interrupted rewrite leaves the old file whole. A file that exists but cannot be read (held by another
+// program, a sync client, a second copy) is "could not tell", never "empty" (fix round 1, F1, ruling R134): Load gives 0
+// records (logged, counted unreadable) and from then on every Append and Acked first tries to read the file again; while
+// it still cannot be read NOTHING is written to it (the list lives in memory and is still sent); the first time it can,
+// its records are taken in once, before this run's (a record both hold kept once; at most kMaxRecords), and the whole file
+// is rewritten. A write_id the server already applied answers 1 when sent again: a record kept twice stays harmless.
 // Append adds a record at the end of the list and of the file (one record appended in place and flushed to the disk; a
 // torn append is Load's cut case); it refuses (false, counted) a body outside kMinBody .. kMaxFrameBody and the 257th
 // record (the list holds at most kMaxRecords; counted "full", logged; that write is never sent, D18).
@@ -59,6 +63,9 @@ class Unsent : public StatsOutbox {
   Counters counters() const { return counters_; }
 
  private:
+  enum class Read { kMissing, kRead, kUnreadable };
+  Read ReadRecords(std::vector<std::vector<uint8_t>>* out, uintmax_t* trailing) const;
+  bool Adopt();    // F1: false while the file that Load could not read still cannot be read
   bool Rewrite();  // the whole list through ReplaceFileBytes; false (logged, counted) on failure
   void Say(const std::string& line) const;
 
@@ -66,6 +73,7 @@ class Unsent : public StatsOutbox {
   Log log_;
   std::vector<std::vector<uint8_t>> records_;
   bool file_matches_ = true;  // the file holds exactly records_ (false after a failed write)
+  bool unread_ = false;       // F1: the file exists and Load could not read it; never written while so
   Counters counters_;
 };
 

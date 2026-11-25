@@ -1399,6 +1399,47 @@ void StatsBadFront() {
   CHECK(p.log.Has("not a stats write"));
 }
 
+// Fix round 1, F2 (R135): a hand-over made while the thread is inside a re-sign-in handshake (the fake read HELLO and
+// stays silent) is filed within about 100 ms, not at the handshake's end (signin_wait_ms, 3000 here). Wrong version:
+// the hand-over waits for the handshake (a process exit then loses it).
+void StatsHandOverDuringSignin() {
+  MemOutbox box;
+  Pair p;
+  CHECK(p.Up([&](ClientConfig* cfg) {
+    cfg->outbox = &box;
+    cfg->reconnect_ms = {100, 100, 100, 100};
+    cfg->signin_wait_ms = 3000;
+  }));
+  p.fake.set_silent_after_hello(true);
+  p.fake.CloseConn();
+  // precondition: the second connection's HELLO arrived, so the client is inside that handshake's wait
+  CHECK(WaitFor([&] { return p.fake.connections() == 2 && p.fake.count_type(wire::kTypeHello) == 2; }, 2000));
+  CHECK(p.client.link() == Client::Link::kDown);
+  const auto t0 = Clock::now();
+  CHECK(p.client.QueueStatsWrite(StatsBody(0xA7)));
+  CHECK(WaitFor([&] { return box.Size() == 1; }, 150));
+  const long long ms = MsSince(t0);
+  std::printf("note: hand-over during a re-sign-in filed after %lld ms\n", ms);
+  CHECK(p.fake.connections() == 2);  // still the same handshake (no new attempt in between)
+  p.fake.set_silent_after_hello(false);
+}
+
+// Fix round 1, G2: an Append the outbox refuses (full) is counted by the client. Wrong version: dropped silently.
+void StatsFullCounted() {
+  MemOutbox box;
+  for (int i = 0; i < 256; ++i) {
+    Bytes b = StatsBody(uint8_t(i));
+    b[1] = 0xEE;  // distinct from the write below
+    box.Put(b);
+  }
+  Pair p;
+  p.fake.HoldReplies(wire::kTypeAck);  // nothing is acked: the list stays full
+  CHECK(p.Up([&](ClientConfig* cfg) { cfg->outbox = &box; }));
+  CHECK(p.client.QueueStatsWrite(StatsBody(0xF1)));
+  CHECK(WaitFor([&] { return p.client.counters().stats_full == 1; }, 1000));
+  CHECK(box.Size() == 256);
+}
+
 }  // namespace
 
 int main() {
@@ -1450,6 +1491,8 @@ int main() {
   StatsHandOverWhileDown();
   StatsAfterEnd();
   StatsBadFront();
+  StatsHandOverDuringSignin();
+  StatsFullCounted();
   std::printf("note: run took %lld ms\n", MsSince(t0));
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

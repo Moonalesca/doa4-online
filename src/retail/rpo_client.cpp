@@ -165,7 +165,9 @@ Io SendSome(Handle h, const uint8_t* buf, size_t n, size_t* sent) {
 }
 
 // A non-blocking TCP connection to addr:port, given up at the deadline or on stop. kBad on failure.
-Handle ConnectV4(uint32_t addr, uint16_t port, Clock::time_point deadline, const std::atomic<bool>& stop) {
+// `slice` (Task 16a fix round 1) runs once per wait slice (the stats hand-overs).
+Handle ConnectV4(uint32_t addr, uint16_t port, Clock::time_point deadline, const std::atomic<bool>& stop,
+                 const std::function<void()>& slice) {
 #ifdef _WIN32
   SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (s == INVALID_SOCKET) return kBad;
@@ -203,6 +205,7 @@ Handle ConnectV4(uint32_t addr, uint16_t port, Clock::time_point deadline, const
     return kBad;
   }
   while (!stop.load() && Clock::now() < deadline) {
+    if (slice) slice();
     int ev = WaitIo(h, true, kSliceMs);
     if (ev == 0) continue;
     int err = 0;
@@ -315,8 +318,10 @@ enum class Rf { kOk, kTimeout, kClosed, kBadLen, kStopped };
 // Moves bytes from the socket into c->in until one whole frame is there or the deadline passes. The frame's len is
 // bounded (21..65535, as Go's ReadFrame) before any more of it is read. On kOk *n is the frame's size (len + 4).
 template <typename ConnT>
-Rf ReadFrameInto(ConnT* c, Clock::time_point deadline, const std::atomic<bool>& stop, size_t* n) {
+Rf ReadFrameInto(ConnT* c, Clock::time_point deadline, const std::atomic<bool>& stop, size_t* n,
+                 const std::function<void()>& slice) {
   while (true) {
+    if (slice) slice();  // Task 16a fix round 1: once per wait slice
     if (c->have >= 4) {
       uint32_t len = Le32(c->in.data());
       if (len < wire::kFrameOverhead || len > wire::kMaxFrame) return Rf::kBadLen;
@@ -346,9 +351,11 @@ void Consume(ConnT* c, size_t n) {
 
 // Sends every byte before the deadline (handshake frames only: the server reads nothing else from us meanwhile).
 template <typename ConnT>
-bool SendAll(ConnT* c, std::span<const uint8_t> b, Clock::time_point deadline, const std::atomic<bool>& stop) {
+bool SendAll(ConnT* c, std::span<const uint8_t> b, Clock::time_point deadline, const std::atomic<bool>& stop,
+             const std::function<void()>& slice) {
   size_t off = 0;
   while (off < b.size()) {
+    if (slice) slice();  // Task 16a fix round 1: once per wait slice
     if (stop.load() || Clock::now() >= deadline) return false;
     size_t sent = 0;
     Io io = SendSome(c->sock, b.data() + off, b.size() - off, &sent);
@@ -500,7 +507,14 @@ void Client::FileHandOvers() {
     in.swap(stats_in_);
   }
   if (!cfg_.outbox) return;
-  for (const auto& b : in) cfg_.outbox->Append(b);
+  uint32_t refused = 0;
+  for (const auto& b : in) refused += cfg_.outbox->Append(b) ? 0 : 1;
+  if (refused == 0) return;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    counters_.stats_full += refused;  // fix round 1 (G2)
+  }
+  Say("error: " + std::to_string(refused) + " stats write(s) not kept: the unsent list is full");
 }
 
 // Sends the oldest write when none is in flight and it is due (after an ACK 7: stats_due_). A front record that does
@@ -713,8 +727,12 @@ void Client::FailWaitingLocked() {
 SignIn Client::Handshake(Conn* c, Clock::time_point deadline) {
   SignIn r;  // kNoAnswer
   uint32_t addr = 0;
+  // Fix round 1 (F2, R135): every wait slice of the handshake files the game's stats hand-overs (the protocol and its
+  // deadlines are unchanged). The resolve of a host NAME is one blocking OS call and cannot be sliced.
+  const std::function<void()> slice = [this] { FileHandOvers(); };
+  slice();
   if (!ResolveV4(cfg_.host, &addr)) return r;
-  c->sock = ConnectV4(addr, cfg_.port, deadline, stop_);
+  c->sock = ConnectV4(addr, cfg_.port, deadline, stop_, slice);
   if (c->sock == kBad) return r;
   {  // R89: the room carrier's server address is this connection's
     std::lock_guard<std::mutex> l(mu_);
@@ -740,12 +758,12 @@ SignIn Client::Handshake(Conn* c, Clock::time_point deadline) {
     return r;
   }
   std::vector<uint8_t> f = wire::Frame({}, wire::kDirClient, wire::kTypeHello, 1, hello_body);
-  if (f.empty() || !SendAll(c, f, deadline, stop_)) return r;
+  if (f.empty() || !SendAll(c, f, deadline, stop_, slice)) return r;
   c->send_seq = 1;
 
   // CHALLENGE or REFUSE (server seq 1, zero mac)
   size_t n = 0;
-  Rf rf = ReadFrameInto(c, deadline, stop_, &n);
+  Rf rf = ReadFrameInto(c, deadline, stop_, &n, slice);
   if (rf == Rf::kBadLen) return SignIn{SignIn::Result::kBadServer};
   if (rf != Rf::kOk) return r;
   wire::FrameError fe = wire::FrameError::kNone;
@@ -798,11 +816,11 @@ SignIn Client::Handshake(Conn* c, Clock::time_point deadline) {
     return r;
   }
   f = wire::Frame(c->key, wire::kDirClient, wire::kTypeSignin, 2, si_body);
-  if (f.empty() || !SendAll(c, f, deadline, stop_)) return r;
+  if (f.empty() || !SendAll(c, f, deadline, stop_, slice)) return r;
   c->send_seq = 2;
 
   // WELCOME (server seq 2, key K) or REFUSE (server seq 2, zero mac: ledger R11)
-  rf = ReadFrameInto(c, deadline, stop_, &n);
+  rf = ReadFrameInto(c, deadline, stop_, &n, slice);
   if (rf == Rf::kBadLen) return SignIn{SignIn::Result::kBadServer};
   if (rf != Rf::kOk) return r;
   frame.assign(c->in.begin(), c->in.begin() + n);
