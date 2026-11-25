@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import traceback
+import types
 import zipfile
 
 sys.dont_write_bytecode = True  # load() must not leave tools/__pycache__ in the tree
@@ -792,6 +793,84 @@ def test_np_offline_check_sdl_pads(root):
     got = started_with("offline_caller", **{var: "0x1234/0x5678", "DOA4_NP": "record"})
     check(got.get(var) == "0x1234/0x5678", f"np_offline_check: the caller's {var} is kept: {got!r}")
     check(got.get("DOA4_NP") == "(unset)", f"np_offline_check: no DOA4_NP reaches the offline game: {got!r}")
+
+
+def test_np_offline_check_library_options(root):
+    # Costume library Task 10 (ruling C74): --userdata DIR (the folder copied into the run's ud; default the pristine
+    # save), --seconds N (default 95, refused above 140 and below 1), DOA4_LIBRARY_TEST_FORCE and DOA4_SUITS_PHOTOS reach
+    # the game (other DOA4_ variables still do not), and the game always starts muted (--audio_mute=true).
+    mod = load("np_offline_check")
+    env = mod.child_env({"DOA4_LIBRARY_TEST_FORCE": "1", "DOA4_SUITS_PHOTOS": "200:40:30", "DOA4_NP": "record",
+                         "DOA4_PROBE_FULL": "first"})
+    check(env.get("DOA4_LIBRARY_TEST_FORCE") == "1", f"child_env passes DOA4_LIBRARY_TEST_FORCE: {env!r}")
+    check(env.get("DOA4_SUITS_PHOTOS") == "200:40:30", f"child_env passes DOA4_SUITS_PHOTOS: {env!r}")
+    check("DOA4_NP" not in env and "DOA4_PROBE_FULL" not in env, f"child_env: other DOA4_ variables stay out: {env!r}")
+
+    def parsed(*args):
+        try:
+            return mod.parse_args(["np_offline_check.py", *args])
+        except SystemExit as e:
+            return ("refused", str(e))
+
+    got = parsed("game.exe", "run1")
+    check(got == ("game.exe", "run1", mod.PRISTINE, 95), f"np_offline_check: defaults (pristine save, 95 s): {got!r}")
+    got = parsed("--userdata", "D:/ud_lib", "--seconds", "140", "game.exe", "run2")
+    check(got == ("game.exe", "run2", "D:/ud_lib", 140), f"np_offline_check: --userdata and --seconds 140: {got!r}")
+    for bad in ("141", "0", "-5", "ten"):
+        got = parsed("--seconds", bad, "game.exe", "run3")
+        check(got[0] == "refused", f"np_offline_check: --seconds {bad} is refused: {got!r}")
+    check(parsed("game.exe")[0] == "refused", "np_offline_check: a missing NAME is refused")
+
+    ud = make_userdata(root)
+    lib = os.path.join(root, "ud_lib")
+    shutil.copytree(ud, lib)
+    os.makedirs(os.path.join(lib, "doax2_suits"))
+    with open(os.path.join(lib, "doax2_suits", "marker.txt"), "w") as f:
+        f.write("library copy\n")
+    runs = os.path.join(root, "runs")
+    os.makedirs(runs)
+    fake_exe = os.path.join(HERE, "fake_offline_game.cmd")
+    slept = []
+    keys = ("FAKE_GAME_PYTHON", "DOA4_LIBRARY_TEST_FORCE", "DOA4_SUITS_PHOTOS", "DOA4_NP")
+    saved = {k: os.environ.get(k) for k in keys}
+    old = (mod.RUNS, mod.PRISTINE, mod.CACHE, mod.GAME, mod.time)
+    try:
+        os.environ["FAKE_GAME_PYTHON"] = sys.executable
+        os.environ["DOA4_LIBRARY_TEST_FORCE"] = "1"
+        os.environ["DOA4_SUITS_PHOTOS"] = "200:40:30"
+        os.environ["DOA4_NP"] = "record"
+        mod.RUNS, mod.PRISTINE, mod.CACHE, mod.GAME = runs, ud, os.path.join(root, "cache"), root
+        # The asked time is recorded; the wait itself is 2 s, long enough for the stand-in to write its log (as the
+        # other offline tests' RUN_SECONDS of 1-2).
+        mod.time = types.SimpleNamespace(sleep=lambda s: (slept.append(s), time.sleep(2)))
+        with contextlib.redirect_stdout(io.StringIO()):
+            mod.main(["np_offline_check.py", "--userdata", lib, "--seconds", "140", fake_exe, "lib_run"])
+            mod.main(["np_offline_check.py", fake_exe, "plain_run"])
+    finally:
+        (mod.RUNS, mod.PRISTINE, mod.CACHE, mod.GAME, mod.time) = old
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    check(slept == [140, 95], f"np_offline_check: the game runs --seconds, else 95: {slept!r}")
+
+    def started(name):
+        path = os.path.join(runs, name, "game.log")
+        text = open(path).read() if os.path.exists(path) else ""
+        return {m.group(1): m.group(2) for m in re.finditer(r"^stand-in offline game: (\w+)=(.*)$", text, re.M)}
+
+    got = started("lib_run")
+    check(got.get("DOA4_LIBRARY_TEST_FORCE") == "1" and got.get("DOA4_SUITS_PHOTOS") == "200:40:30",
+          f"np_offline_check: the two switches reach the game: {got!r}")
+    check(got.get("DOA4_NP") == "(unset)", f"np_offline_check: DOA4_NP still does not reach the game: {got!r}")
+    check("--audio_mute=true" in got.get("args", "").split(" "), f"np_offline_check: the game starts muted: {got!r}")
+    check(os.path.isfile(os.path.join(runs, "lib_run", "ud", "doax2_suits", "marker.txt")),
+          "np_offline_check: --userdata is the folder copied into the run's ud")
+    check(not os.path.exists(os.path.join(runs, "plain_run", "ud", "doax2_suits")),
+          "np_offline_check: without --userdata the pristine save is copied")
+    check("--audio_mute=true" in started("plain_run").get("args", "").split(" "),
+          "np_offline_check: a run without options starts muted too")
 
 
 def test_np_run_exit_status(root):

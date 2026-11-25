@@ -166,8 +166,11 @@ using AllocFn = std::function<uint32_t(uint32_t size)>;
 // three) and the ones before it stay. `Applied::replaced` marks a replacing extra.
 // `costume_limit` is the costume maximum's limit; every product call leaves it at kMaxCostumesLimit (host tests pass 17 to
 // show the raise changes nothing for a match process's input, ruling C60).
+// `bounded_records` (the costume library's lobby path, ruling C64): each character's record count is RecordCountBounded
+// instead of RecordCount, so the last block (Bayman's) can take rows. The match path leaves it false.
 ApplyResult Apply(const GuestBytes& guest, const AllocFn& alloc, const std::vector<Extra>& extras,
-                  const std::vector<suits::Suit>& suits, uint32_t costume_limit = kMaxCostumesLimit);
+                  const std::vector<suits::Suit>& suits, uint32_t costume_limit = kMaxCostumesLimit,
+                  bool bounded_records = false);
 // The same with no extras (every caller before the colour costumes).
 ApplyResult Apply(const GuestBytes& guest, const AllocFn& alloc, const std::vector<suits::Suit>& suits);
 

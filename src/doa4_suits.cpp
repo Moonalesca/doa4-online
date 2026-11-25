@@ -56,17 +56,6 @@ std::shared_ptr<const afs::Source> OpenChecked(const std::filesystem::path& fold
   return source;
 }
 
-namespace {
-
-// What an entry of a game archive is, for a suit that wants to replace it.
-enum class Slot {
-  kEmpty,      // 16 bytes, every one kPlaceholderByte: an empty costume slot
-  kWrongSize,  // not 16 bytes
-  kHoldsData,  // 16 bytes that are not all kPlaceholderByte (or cannot be read: not provably empty)
-};
-
-// `entry` must be below toc.count. Reads the entry's bytes at its TOC offset, the offset the
-// combined archive copies the original entries from.
 Slot ClassifySlot(const afs::Source& archive, const afs::Toc& toc, uint32_t entry) {
   if (toc.sizes[entry] != kPlaceholderSize) return Slot::kWrongSize;
   uint8_t bytes[kPlaceholderSize];
@@ -76,6 +65,8 @@ Slot ClassifySlot(const afs::Source& archive, const afs::Toc& toc, uint32_t entr
   }
   return Slot::kEmpty;
 }
+
+namespace {
 
 // The combined archive as a byte source, so its rewritten TOC and its entries are read the way the
 // game reads them (through the overlay), with the same code as an original archive.

@@ -38,4 +38,11 @@ void InstallSuitCounts(const costumes::SuitCounts& counts);
 // The installed counts, read back from the hook's state for the start-up log.
 costumes::SuitCounts InstalledSuitCounts();
 
+// The costume library's test switch DOA4_LIBRARY_TEST_FORCE (costume limit plan Task 10, D8): per charId the model that
+// every load request for her loads instead of the one asked (her first held library costume's model), 255 = none. The
+// load-request hook sub_823FE870 rewrites the request's model (r5) before the guard decides, so the guard still checks
+// the forced model. Called once, in a lobby process only, from OnPostSetup before any guest code runs; never called, no
+// request is changed.
+void InstallLibraryForce(const std::array<uint8_t, costumes::kCharCount>& models);
+
 }  // namespace doa4::suits

@@ -82,6 +82,10 @@
 #include "doa4_setup_win.h"
 #include "doa4_afs_overlay.h"
 #include "doa4_afs_vfs.h"
+#include "doa4_archive_grow.h"
+#include "doa4_file_rows.h"
+#include "doa4_library.h"
+#include "doa4_library_layout.h"
 #include "doa4_colour_costumes.h"
 #include "doa4_colour_make.h"
 #include "doa4_colourgen.h"
@@ -2271,6 +2275,12 @@ class DeadOrAlive4App : public rex::ReXApp {
     std::string extras_error;
   };
   void SetUpSuits() {
+    // The costume library's test switch acts in a lobby process only (InstallLobbyCostumes, ruling C76): a match process
+    // says once that it ignores it, and nothing else reads it there.
+    if (const char* force = std::getenv("DOA4_LIBRARY_TEST_FORCE");
+        force && force[0] && kind_ == doa4::colour_costumes::ProcessKind::kMatch) {
+      REXLOG_WARN("[doa4][LIBRARY] test switch DOA4_LIBRARY_TEST_FORCE ignored: a match process has no costume library");
+    }
     ColourSetup colour;  // kNotUsable until InstallSuitsAndColours installs: also on its early return
     InstallSuitsAndColours(&colour);
     // The one exit. Every way out of the install passes here, so a match process that did not install the colour
@@ -2426,6 +2436,12 @@ class DeadOrAlive4App : public rex::ReXApp {
       suits_status_ = doa4::suits::LoadImport(UserData() / "doax2_suits", game_root, guest_);
     }
     if (session) suits_status_.suits = doa4::suits::SessionFiles(suits_status_);
+    // The costume library (costume limit plan Task 10): a LOBBY process takes it from here; a match process (an online
+    // session, a record run, a replay) runs the code below, the 0.3.8 path, unchanged (ruling C1).
+    if (kind_ == doa4::colour_costumes::ProcessKind::kLobby) {
+      InstallLobbyCostumes(colour, colours, game_root, guard);
+      return;
+    }
     // The combined archives that were really put in place (empty when there are none, or when
     // installing them failed): the empty-slot marks are read through exactly these.
     std::map<std::string, std::shared_ptr<const doa4::afs::Overlay>> installed;
@@ -2655,6 +2671,435 @@ class DeadOrAlive4App : public rex::ReXApp {
                 suits_status_.fingerprint.empty() ? std::string()
                                                   : " (manifest " + suits_status_.fingerprint + ")");
     for (const std::string& s : suits_status_.skipped) REXLOG_WARN("[doa4][SUITS] skipped {}", s);
+  }
+
+  // The costume library in a LOBBY process (costume limit plan Task 10; a match process keeps the 0.3.8 path in
+  // InstallSuitsAndColours, ruling C1). Called by InstallSuitsAndColours once LoadImport has run: its status gives the
+  // swimsuit checksum and the Extras tab's text only (no overlay is built from it, no dummy pair is replaced). In order,
+  // all before any guest code runs (OnPostSetup):
+  //  1. library::Load (the legacy folder doax2_suits and the sub-folders of costumes/), library::Order. The colour slots
+  //     keep today's path until Task 11 (ruling C73): Order's builtin is empty, and Apply below takes the colour rows
+  //     first and the library rows after them, per character (D1). Vanilla mode: no library at all (no rows, the
+  //     archive is not grown).
+  //  2. chrone.afs with the layout's appended entries (afs::Overlay::Build), the second table's rows
+  //     (Layout::SecondTable; empty = the archive cannot be grown), file 952 as served is an empty slot (ruling C13), the
+  //     second table's guest block, then archive_grow::Grow. Grow runs before the overlays go in: the order of every
+  //     grown run of the Task 5 probe (ruling C72), and a larger zeroed ptinfo block is harmless to a retail archive.
+  //  3. the overlays, joined: the colour entries (avt.afs), the extras copies (chrtwo.afs) and the grown chrone.afs, with
+  //     today's retry rule: the copies drop out first; then the colour entries drop out and the library with them (a
+  //     lobby process has no swimsuit overlay, so nothing is left to retry).
+  //  4. file_rows::Install, last among the library steps (every step that can fail ran before it); then Apply (the
+  //     bounded record count, ruling C64), the counts, CarrySuits, SetSuitCostumes, MarkEmptySlots (through the installed
+  //     overlays and the second table: an unheld or placeholder appended entry marks its model) and the guards.
+  // A failure in 1-3 leaves the game as with no library: retail tables for the library's numbers, the extras copies and
+  // the colour slots as today; one log line names the step, and the Extras tab's swimsuit status says so. Grown ptinfo
+  // blocks left behind by a failure after Grow stay allocated and unused (accepted, ruling C72).
+  void InstallLobbyCostumes(ColourSetup* colour, const doa4::colour_costumes::Status& colours,
+                            const std::filesystem::path& game_root, doa4::costumes::GuardState guard) {
+    namespace lib = doa4::library;
+    namespace cc = doa4::colour_costumes;
+    using doa4::costumes::kCharCount;
+    rex::Runtime* rt = runtime();
+    rex::memory::Memory* memory = rt->memory();
+    const auto alloc = [memory](uint32_t size) { return memory->SystemHeapAlloc(size); };
+    // What the lobby tells the other player (Hello.suits): 0.3.8's ImportChecksum of LoadImport's status. A lobby process
+    // builds no swimsuit overlay, so no overlay failure clears it here.
+    suits_checksum_ = doa4::suits::ImportChecksum(suits_status_);
+    const bool vanilla = doa4::vanilla::Running();
+    bool force = false;
+    if (const char* v = doa4::np::TestSwitch("DOA4_LIBRARY_TEST_FORCE"); v && v[0] == '1') {
+      force = true;
+      REXLOG_WARN("[doa4][LIBRARY] test switch DOA4_LIBRARY_TEST_FORCE: every load request for a character with a held "
+                  "library costume loads her first one (a lobby process)");
+    }
+    // Retail head parts per character (ruling C36), read once now, before Apply moves any record block. "Is a
+    // placeholder" is judged on the RETAIL archives as on disk, never through an overlay (the swimsuit overlays fill
+    // placeholder entries), at the file table's retail rows (no second table is installed yet).
+    struct RetailArchive {
+      std::shared_ptr<doa4::afs::FileSource> source;
+      std::optional<doa4::afs::Toc> toc;
+    };
+    std::map<std::string, RetailArchive> retail;
+    const auto is_placeholder = [&](uint32_t file) {
+      const std::optional<doa4::costumes::FileLoc> loc = doa4::costumes::FileLocation(guest_, file);
+      if (!loc) return false;
+      auto it = retail.find(loc->archive);
+      if (it == retail.end()) {
+        RetailArchive a;
+        a.source = doa4::afs::FileSource::Open(game_root / loc->archive);
+        std::string why;
+        if (a.source) a.toc = doa4::afs::ReadToc(*a.source, &why);
+        it = retail.emplace(loc->archive, std::move(a)).first;
+      }
+      const RetailArchive& a = it->second;
+      return a.source && a.toc && loc->entry < a.toc->count &&
+             doa4::suits::ClassifySlot(*a.source, *a.toc, loc->entry) == doa4::suits::Slot::kEmpty;
+    };
+    std::array<std::vector<lib::HeadPair>, kCharCount> head_table;
+    for (uint32_t c = 0; c < kCharCount; ++c) head_table[c] = lib::RetailHeads(guest_, c, is_placeholder);
+    const std::function<std::vector<lib::HeadPair>(uint32_t)> heads = [&head_table](uint32_t c) {
+      return c < kCharCount ? head_table[c] : std::vector<lib::HeadPair>{};
+    };
+    // Step 1.
+    std::string fail_step, fail_why;  // the first step that stopped the library, and why
+    const auto fail = [&](const std::string& step, const std::string& why) {
+      if (fail_step.empty()) {
+        fail_step = step;
+        fail_why = why;
+      }
+    };
+    lib::Loaded loaded;
+    lib::Layout layout;
+    if (vanilla) {
+      REXLOG_INFO("[doa4][VANILLA] costume library: off (no rows, chrone.afs is not grown)");
+    } else {
+      loaded = lib::Load(UserData(), heads);
+      for (const std::string& s : loaded.skipped) REXLOG_WARN("[doa4][LIBRARY] skipped {}", s);
+      layout = lib::Order({}, loaded.costumes);
+      for (const std::string& s : layout.refused) REXLOG_WARN("[doa4][LIBRARY] refused {}", s);
+    }
+    const size_t listed = layout.list.size();
+    REXLOG_INFO("[doa4][LIBRARY] {} library costumes listed ({} loaded, {} skipped, {} refused){}", listed,
+                loaded.costumes.size(), loaded.skipped.size(), layout.refused.size(),
+                listed ? "" : "; tables and archives as retail");
+    for (size_t k = 0; k < listed; ++k) {
+      const lib::Costume& c = layout.list[k].costume;
+      REXLOG_INFO("[doa4][LIBRARY] k {}: {}/{} charId {:#x} head {} files {}-{}", k, c.source, c.label, c.character,
+                  c.head == lib::kOwnHead ? std::string("own") : std::to_string(c.head), layout.FileNumber(k, 0),
+                  layout.FileNumber(k, 3));
+    }
+    // Step 2.
+    constexpr uint8_t kChroneArchive = 3;  // the file table's archive byte for chrone.afs (costumes::FileLocation)
+    std::shared_ptr<const doa4::afs::Overlay> grown;
+    uint32_t chrone_count = 0, second_table = 0, second_rows = 0;
+    size_t holding = 0;  // appended entries that hold bytes
+    std::map<uint32_t, std::string> appended_labels;
+    doa4::archive_grow::Grown moved;
+    bool grew = false;
+    const std::map<std::string, std::vector<doa4::afs::Replacement>> colour_entries =
+        cc::Replacements(colours, guest_);  // empty unless colours.usable
+    if (listed) {
+      std::string why;
+      const std::shared_ptr<doa4::afs::FileSource> chrone = doa4::afs::FileSource::Open(game_root / "chrone.afs");
+      const std::optional<doa4::afs::Toc> toc = chrone ? doa4::afs::ReadToc(*chrone, &why) : std::nullopt;
+      std::vector<uint8_t> table_rows;
+      if (!toc) {
+        fail("the archive cannot be grown", "chrone.afs: " + (chrone ? why : std::string("cannot be opened in the game folder")));
+      } else {
+        chrone_count = toc->count;
+        table_rows = layout.SecondTable(kChroneArchive, chrone_count);
+        if (table_rows.empty()) {
+          fail("the archive cannot be grown", fmt::format("chrone.afs has {} entries; {} more would pass 65536",
+                                                          chrone_count, 4 * listed));
+        }
+      }
+      if (fail_step.empty()) {
+        std::vector<doa4::afs::Appended> appended = layout.AppendedEntries(loaded.costumes);
+        static constexpr const char* kParts[4] = {"body tpr", "body cat", "part tpr", "part cat"};
+        for (size_t i = 0; i < appended.size(); ++i) {
+          if (appended[i].data) ++holding;
+          const lib::Costume& c = layout.list[i / 4].costume;
+          appended_labels[chrone_count + uint32_t(i)] = c.source + "/" + c.label + " " + kParts[i % 4];
+        }
+        grown = doa4::afs::Overlay::Build(chrone, {}, std::move(appended), &why);
+        if (!grown) fail("the archive cannot be grown", "chrone.afs: " + why);
+      }
+      if (fail_step.empty()) {
+        // Ruling C13: a stray file number loads file 952 (file_rows::kSafeFile); it must be an empty slot as served,
+        // through every replacement this process would install (a replacement of its entry, else the retail archive).
+        std::string safe_why;
+        bool safe = false;
+        const std::optional<doa4::costumes::FileLoc> loc = doa4::costumes::FileLocation(guest_, doa4::file_rows::kSafeFile);
+        std::shared_ptr<const doa4::afs::Source> replaced;  // the bytes a start-up replacement serves for it, if any
+        bool is_replaced = false;
+        if (!loc) {
+          safe_why = "it has no place in the archives";
+        } else {
+          const auto check = [&](const std::string& archive, const std::vector<doa4::afs::Replacement>& list) {
+            if (archive != loc->archive) return;
+            for (const doa4::afs::Replacement& r : list) {
+              if (r.entry == loc->entry) is_replaced = true, replaced = r.data;
+            }
+          };
+          for (const auto& [archive, list] : colour_entries) check(archive, list);
+          check("chrtwo.afs", extras_built_.chrtwo);
+          if (is_replaced) {
+            uint8_t b[16] = {};
+            safe = replaced && replaced->size() == doa4::suits::kPlaceholderSize && replaced->Read(0, b, 16) &&
+                   std::all_of(std::begin(b), std::end(b), [](uint8_t x) { return x == doa4::suits::kPlaceholderByte; });
+            if (!safe) safe_why = "a start-up replacement serves other bytes for it";
+          } else {
+            safe = is_placeholder(doa4::file_rows::kSafeFile);  // the retail archive as on disk, as the heads read it
+            if (!safe) safe_why = "the game folder's archive does not hold 16 bytes of 0x77 there";
+          }
+        }
+        if (safe) {
+          REXLOG_INFO("[doa4][LIBRARY] file {} ({} entry {}) as served: 16 bytes of 0x77, {}", doa4::file_rows::kSafeFile,
+                      loc->archive, loc->entry, is_replaced ? "a start-up replacement" : "the game folder's archive");
+        } else {
+          fail("the archive cannot be grown", fmt::format("file {} is not an empty slot as served: {}",
+                                                          doa4::file_rows::kSafeFile, safe_why));
+        }
+      }
+      if (fail_step.empty()) {
+        second_rows = uint32_t(table_rows.size() / 4);
+        second_table = alloc(uint32_t(table_rows.size()));
+        if (!second_table) {
+          fail("the second file table", fmt::format("no guest memory for {} bytes", table_rows.size()));
+        } else {
+          for (size_t i = 0; i < table_rows.size(); ++i) guest_.Write(second_table + uint32_t(i), table_rows[i]);
+        }
+      }
+      if (fail_step.empty()) {
+        const std::string error = doa4::archive_grow::Grow(guest_, alloc, "chrone.afs", grown->entry_count(), &moved);
+        if (error.empty()) {
+          grew = true;
+        } else {
+          fail("the ptinfo move", error);
+        }
+      }
+    }
+    const bool library_ready = listed && fail_step.empty();
+    // Step 3. Each attempt builds its overlays (none from the swimsuit import) and installs them together;
+    // InstallOverlays checks every target before it replaces any, so a failed attempt left nothing behind.
+    const doa4::suits::ImportStatus no_suits;
+    std::map<std::string, std::shared_ptr<const doa4::afs::Overlay>> installed;
+    const auto attempt = [&](bool with_colours, bool with_copies, bool with_library, std::string* error) {
+      std::map<std::string, std::vector<doa4::afs::Replacement>> entries;
+      std::map<std::string, std::map<uint32_t, std::string>> labels;
+      if (with_colours) {
+        entries = colour_entries;
+        for (const auto& [archive, list] : cc::EntryLabels(colours, guest_)) labels[archive].insert(list.begin(), list.end());
+      }
+      if (with_copies) {
+        entries["chrtwo.afs"] = extras_built_.chrtwo;  // the colours' key is avt.afs only (doa4_colour_costumes.h)
+        for (const doa4::extras_copies::Costume& c : doa4::extras_copies::Costumes()) {
+          for (const doa4::afs::Replacement& r : extras_built_.chrtwo) {
+            if (r.entry == c.tpr_entry || r.entry == c.cat_entry) labels["chrtwo.afs"][r.entry] = c.label;
+          }
+        }
+      }
+      std::map<std::string, std::shared_ptr<const doa4::afs::Overlay>> overlays;
+      if (!entries.empty()) {
+        overlays = doa4::suits::BuildOverlays(no_suits, game_root, guest_, error, entries);
+        if (overlays.empty()) return false;
+      }
+      if (with_library) {
+        if (overlays.count("chrone.afs")) {
+          *error = "chrone.afs has another start-up replacement";
+          return false;
+        }
+        overlays.emplace("chrone.afs", grown);
+        labels["chrone.afs"] = appended_labels;
+      }
+      *error = doa4::afs::InstallOverlays(*rt->file_system(), overlays, labels);
+      if (!error->empty()) return false;
+      installed = std::move(overlays);
+      return true;
+    };
+    bool library_installed = false;
+    bool extras_installed = false;
+    if (!extras_built_.chrtwo.empty()) {
+      // Attempt X: the extras copies, the colour entries when usable, and the library.
+      std::string x_error;
+      if (attempt(colours.usable, true, library_ready, &x_error)) {
+        extras_installed = true;
+        colour->extras_installed = true;
+        colour->outcome = cc::Decide(colours.usable, true, true, false);
+        library_installed = library_ready;
+        REXLOG_INFO("[doa4][EXTRAS] installed: {} copies ({} chrtwo.afs entries overlaid)", extras_built_.chrtwo.size() / 2,
+                    extras_built_.chrtwo.size());
+      } else {
+        colour->extras_error = x_error;
+        REXLOG_WARN("[doa4][EXTRAS] the attempt with the extras copies failed: {}; installing without them", x_error);
+      }
+    }
+    if (!extras_installed && (colours.usable || library_ready)) {
+      std::string error;
+      const bool first_ok = attempt(colours.usable, false, library_ready, &error);
+      library_installed = first_ok && library_ready;
+      // The retry without the colour entries (and without the library, ruling C72) has nothing left to install.
+      colour->outcome = colours.usable ? cc::Decide(true, first_ok, first_ok, true) : cc::InstallOutcome::kNotUsable;
+      colour->error = error;
+      if (!first_ok) {
+        REXLOG_WARN("[doa4][COLOURS] the overlays failed ({}); the colour entries{} left out", error,
+                    library_ready ? " and the costume library are" : " are");
+        // Ruling C84: the joined install with the library failed, as 0.3.8's lobby overlay failure (kFailed, then
+        // ImportStatus::Fail): the lobby then told the other player no swimsuits. A library-only step failing (C13, an
+        // empty SecondTable, the second table's block, Grow) keeps the checksum: the match path does not read the library.
+        if (library_ready) suits_checksum_.clear();
+      }
+    }
+    size_t colour_entry_count = 0;
+    for (const auto& [archive, list] : colour_entries) colour_entry_count += list.size();
+    if (colour->outcome == cc::InstallOutcome::kInstalled) {
+      REXLOG_INFO("[doa4][COLOURS] installed: {} colour entries overlaid", colour_entry_count);
+    } else if (colour->outcome == cc::InstallOutcome::kNotUsable) {
+      REXLOG_INFO("[doa4][COLOURS] none installed (not usable)");
+    }
+    if (library_ready && !library_installed) fail("the overlays", colour->error.empty() ? colour->extras_error : colour->error);
+    // Step 4: the second table, last; from here nothing fails for the library as a whole.
+    if (library_installed) {
+      doa4::file_rows::Install(doa4::file_rows::Second{second_table, second_rows});
+      const doa4::file_rows::Second second = doa4::file_rows::Installed();
+      REXLOG_INFO("[doa4][LIBRARY] in place: chrone.afs entries {} -> {} ({} appended, {} hold bytes); second table {} rows "
+                  "at {:#010x} (files 1640-{}); ptinfo moved: table A row {} {:#010x} -> {:#010x}, table B row {} {:#010x} "
+                  "-> {:#010x} ({} bytes each); 0 retail entries replaced by the library",
+                  chrone_count, grown->entry_count(), grown->entry_count() - chrone_count, holding, second.count,
+                  second.table, 1640 + second.count - 1, moved.row_a, moved.old_a, moved.new_a, moved.row_b, moved.old_b,
+                  moved.new_b, moved.bytes);
+    }
+    if (!fail_step.empty()) {
+      REXLOG_WARN("[doa4][LIBRARY] not installed: {}: {}; this start runs without the costume library{}", fail_step,
+                  fail_why, grew ? " (the moved ptinfo blocks stay, unused)" : "");
+      suits_status_.Fail("the costume library is not installed this start (" + fail_step + ": " + fail_why + ")");
+    }
+    // The rows: per character her colour rows, then her library rows (D1), only where this process has them on.
+    const cc::TableRowsChoice rows = cc::ChooseTableRows(kind_, vanilla, colour->outcome, colour->test_unequal);
+    if (vanilla) REXLOG_INFO("[doa4][VANILLA] tables: no suit rows, no colour rows (the overlays are installed as without it)");
+    std::vector<doa4::costumes::Extra> extras;
+    if (rows.colour_rows) extras = cc::TableExtras(colours);
+    std::set<std::string> colour_labels;
+    for (const doa4::costumes::Extra& e : extras) colour_labels.insert(e.label);
+    const size_t colour_rows = extras.size();
+    if (library_installed && rows.offline_suit_rows) {
+      for (doa4::costumes::Extra& e : layout.TableRows(heads)) extras.push_back(std::move(e));
+    }
+    std::array<uint32_t, kCharCount> max_before{}, library_listed{}, library_in{};
+    for (uint32_t c = 0; c < kCharCount; ++c) max_before[c] = guest_.Read(doa4::costumes::kMaxTable + c);
+    for (size_t i = colour_rows; i < extras.size(); ++i) ++library_listed[extras[i].character];
+    bool any_applied = false;
+    std::array<uint8_t, kCharCount> force_models;
+    force_models.fill(255);
+    if (!extras.empty()) {
+      const doa4::costumes::ApplyResult applied =
+          doa4::costumes::Apply(guest_, alloc, extras, {}, doa4::costumes::kMaxCostumesLimit, /*bounded_records=*/true);
+      for (const std::string& e : applied.errors) REXLOG_ERROR("[doa4][LIBRARY] {}", e);
+      for (const auto& a : applied.applied) {
+        if (colour_labels.count(a.label)) {
+          REXLOG_INFO("[doa4][COLOURS] {}: charId {:#x} costume #{} = model {}{}", a.label, a.character, a.costume, a.model,
+                      a.replaced ? " (takes over that costume's list entry)" : "");
+        } else {
+          ++library_in[a.character];
+          if (force_models[a.character] == 255) force_models[a.character] = uint8_t(a.model);  // her first, in D1 order
+          REXLOG_INFO("[doa4][LIBRARY] {}: charId {:#x} costume #{} = model {}", a.label, a.character, a.costume, a.model);
+        }
+      }
+      // The swimsuit status for the Extras tab: the import's suits that went in (as library costumes, same labels).
+      std::vector<doa4::suits::LoadedSuit> kept;
+      for (const doa4::suits::LoadedSuit& l : suits_status_.suits) {
+        bool in = false;
+        for (const auto& a : applied.applied) in = in || a.label == l.suit.Label();
+        if (in) {
+          kept.push_back(l);
+        } else {
+          const auto refused = applied.refused.find(l.suit.Label());
+          suits_status_.skipped.push_back(l.suit.Label() + ": " +
+                                          (refused != applied.refused.end() ? refused->second
+                                                                            : "not in the tables as a library costume"));
+        }
+      }
+      suits_status_.suits = std::move(kept);
+      if (rows.colour_rows) {  // Alpha's colour rows per model, as InstallSuitsAndColours
+        const doa4::alpha_colours::RowMap alpha = doa4::alpha_colours::RowsByModel(applied.applied);
+        doa4::alpha_colours::Install(alpha.by_model, alpha.names);
+        std::string named;
+        for (uint32_t model = 0; model < alpha.by_model.size(); ++model) {
+          if (alpha.by_model[model]) named += (named.empty() ? "" : ", ") + alpha.names[model] + " = model " + std::to_string(model);
+        }
+        REXLOG_INFO("[doa4][COLOURS] Alpha-152's colour rows installed: {}", named.empty() ? std::string("none") : named);
+      }
+      for (const auto& [character, list] : doa4::costumes::AppendedModels(applied.applied)) {
+        const std::string error = patcher_.CarrySuits(guest_, alloc, character, list);
+        if (!error.empty()) REXLOG_ERROR("[doa4][LIBRARY] {}", error);
+      }
+      const doa4::costumes::SuitCounts suit_counts = doa4::costumes::CountSuits(applied.applied);
+      doa4::suits::InstallSuitCounts(suit_counts);
+      doa4::unlocks::SetSuitCostumes(suit_counts);
+      guard = applied.guard;
+      any_applied = !applied.applied.empty();
+      // Ruling C15: every library costume in the tables is counted in the suit counts (g_suit_costumes gets the same
+      // array), read back from the installed counts. Ruling C77: per character the retail maximum, the library costumes
+      // listed and the new maximum (the select screen's count line may never fire in an attract run).
+      const doa4::costumes::SuitCounts counted = doa4::suits::InstalledSuitCounts();
+      size_t library_total = 0;
+      std::string short_of;
+      for (uint32_t c = 0; c < kCharCount; ++c) {
+        library_total += library_in[c];
+        uint32_t colour_appended = 0;
+        for (const auto& a : applied.applied) colour_appended += colour_labels.count(a.label) && !a.replaced && a.character == c;
+        if (counted[c] != colour_appended + library_in[c]) {
+          short_of += fmt::format(" charId {:#x} counts {} for {} colour + {} library", c, counted[c], colour_appended, library_in[c]);
+        }
+        if (library_listed[c]) {
+          REXLOG_INFO("[doa4][LIBRARY] charId {:#x}: max before {} (retail, with the Extras boxes), library costumes listed {}, "
+                      "in the tables {}, new max {}", c,
+                      max_before[c], library_listed[c], library_in[c], guest_.Read(doa4::costumes::kMaxTable + c));
+        }
+      }
+      if (short_of.empty()) {
+        REXLOG_INFO("[doa4][LIBRARY] suit counts: all {} library costumes in the tables are counted", library_total);
+      } else {
+        REXLOG_ERROR("[doa4][LIBRARY] suit counts: a library costume is not counted:{}", short_of);
+      }
+    }
+    if (force && library_installed) {
+      doa4::suits::InstallLibraryForce(force_models);
+      std::string named;
+      for (uint32_t c = 0; c < kCharCount; ++c) {
+        if (force_models[c] != 255) named += fmt::format("{}charId {:#x} model {}", named.empty() ? "" : ", ", c, force_models[c]);
+      }
+      REXLOG_WARN("[doa4][LIBRARY] test: load requests forced to: {}", named.empty() ? std::string("none") : named);
+    } else if (force) {
+      REXLOG_WARN("[doa4][LIBRARY] test: nothing forced (no library in place)");
+    }
+    // The final guard state: Apply's counts (else the image's), and every model whose body files are empty slots in the
+    // archives as the game reads them (the installed overlays, the second table's rows).
+    const std::string guard_note = doa4::suits::MarkEmptySlots(&guard, guest_, game_root, installed);
+    if (!guard_note.empty()) REXLOG_WARN("[doa4][SUITS] load-request guard: {}", guard_note);
+    doa4::suits::InstallGuards(guard);
+    REXLOG_INFO("[doa4][SUITS] load-request guard: {} costume records point at empty slots",
+                doa4::suits::InstalledEmptySlots());
+    if (any_applied) SetUpLabels(memory, game_root);
+    LogSafeFileAsServed();  // after the last overlay install of a lobby start (SetUpLabels' spr.afs)
+    REXLOG_INFO("[doa4][SUITS] {}{}", suits_status_.Summary(),
+                suits_status_.fingerprint.empty() ? std::string() : " (manifest " + suits_status_.fingerprint + ")");
+    for (const std::string& s : suits_status_.skipped) REXLOG_WARN("[doa4][SUITS] skipped {}", s);
+  }
+
+  // Ruling C83's observing line: file 952 (file_rows::kSafeFile) read through the installed VFS on d:
+  // (\Device\Cdrom0), its TOC entry and its bytes, as the game would read them. Evidence only: nothing depends on it.
+  void LogSafeFileAsServed() {
+    using rex::X_STATUS;  // the X_STATUS_* codes are macros that cast to the unqualified name (as doa4_afs_vfs.cpp)
+    const char* verdict = "no";
+    uint64_t bytes = 0;
+    const std::optional<doa4::costumes::FileLoc> loc = doa4::costumes::FileLocation(guest_, doa4::file_rows::kSafeFile);
+    rex::filesystem::Entry* entry =
+        loc ? runtime()->file_system()->ResolvePath(std::string("\\Device\\Cdrom0\\") + loc->archive) : nullptr;
+    rex::filesystem::File* file = nullptr;
+    if (entry && entry->Open(rex::filesystem::FileAccess::kGenericRead, &file) == X_STATUS_SUCCESS && file) {
+      const auto read = [file](uint64_t at, std::span<uint8_t> out) {
+        size_t n = 0;
+        return file->ReadSync(out, size_t(at), &n) == X_STATUS_SUCCESS && n == out.size();
+      };
+      std::vector<uint8_t> toc(8 + 8 * (size_t(loc->entry) + 1));
+      if (read(0, toc)) {
+        const auto le32 = [&toc](size_t i) {
+          return uint32_t(toc[i]) | uint32_t(toc[i + 1]) << 8 | uint32_t(toc[i + 2]) << 16 | uint32_t(toc[i + 3]) << 24;
+        };
+        if (loc->entry < le32(4)) {
+          const uint32_t offset = le32(8 + 8 * size_t(loc->entry)), size = le32(12 + 8 * size_t(loc->entry));
+          bytes = size;
+          uint8_t b[16] = {};
+          if (size == doa4::suits::kPlaceholderSize && read(offset, b) &&
+              std::all_of(std::begin(b), std::end(b), [](uint8_t x) { return x == doa4::suits::kPlaceholderByte; })) {
+            verdict = "yes";
+          }
+        }
+      }
+      file->Destroy();
+    }
+    REXLOG_INFO("[doa4][LIBRARY] file {} as served: 16 x 0x77 {} ({} bytes)", doa4::file_rows::kSafeFile, verdict, bytes);
   }
 
   // Costume-select labels past COS. 10 (doa4_suits_labels.h; SetUpSuits calls it only when a suit

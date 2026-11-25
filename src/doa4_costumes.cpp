@@ -178,7 +178,7 @@ ApplyResult Apply(const GuestBytes& g, const AllocFn& alloc, const std::vector<s
 }
 
 ApplyResult Apply(const GuestBytes& g, const AllocFn& alloc, const std::vector<Extra>& extras,
-                  const std::vector<suits::Suit>& suits, uint32_t costume_limit) {
+                  const std::vector<suits::Suit>& suits, uint32_t costume_limit, bool bounded_records) {
   ApplyResult result;
   result.guard = ReadGuardState(g);
   // One accepted costume of hers: an extra or a suit, in the order they go in (her extras, then her suits).
@@ -189,7 +189,7 @@ ApplyResult Apply(const GuestBytes& g, const AllocFn& alloc, const std::vector<E
   };
   for (uint32_t c = 0; c < kCharCount; ++c) {
     const std::string who = "charId " + std::to_string(c);
-    const uint32_t count = result.guard.records[c];
+    const uint32_t count = bounded_records ? RecordCountBounded(g, c) : result.guard.records[c];
     const uint32_t records = g.ReadBe32(kModelTable + 8 * c + 4);
     const costume_lists::Tables now = costume_lists::Read(g, c);  // as they stand: after the Extras boxes
     const uint32_t len = now.length;

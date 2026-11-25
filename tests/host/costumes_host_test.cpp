@@ -1861,6 +1861,41 @@ static void TestRecordCountBounded() {
   CHECK(RecordCountBounded(h.guest, 5) == 0);
 }
 
+// Task 10, ruling C64: the library path counts a character's records with RecordCountBounded (Apply's
+// `bounded_records`). Bayman's block (charId 24) is the last: RecordCount gives 0, so the match path's Apply cannot
+// count his records and adds nothing for him; the bounded count ends his block at the model table (3 records), so a
+// library row for him appends model 3 after his three. Another character is the same either way.
+static void TestApplyBoundedRecords() {
+  const Extra lib{24, 1640, 1641, -1, "lib24", 0xFFFF, 0xFFFF};
+  {
+    FakeGuest g;
+    CHECK(RecordCount(g.guest, 24) == 0 && RecordCountBounded(g.guest, 24) == 3);  // precondition
+    CHECK(g.Get(kMaxTable + 24) == 3);                                              // precondition
+    const ApplyResult r = Apply(g.guest, g.alloc, {lib}, {}, kMaxCostumesLimit, true);
+    CHECK(r.errors.empty() && r.refused.empty());
+    CHECK(r.applied.size() == 1 && AppliedIs(r, 0, 24, 3, 3, false, "lib24"));
+    CHECK(r.guard.records[24] == 4 && g.Get(kMaxTable + 24) == 4);
+    const uint32_t block = g.guest.ReadBe32(kModelTable + 8 * 24 + 4);
+    CHECK(block != 0x82C5E720 && g.Be16(block + 8 * 3) == 1640 && g.Be16(block + 8 * 3 + 2) == 1641);
+    CHECK(g.Be16(block) == 503 && g.Be16(block + 8 * 2 + 2) == 508);  // his three records copied
+  }
+  {
+    FakeGuest g;  // the default (the match path): RecordCount, which gives 0 for him
+    const ApplyResult r = Apply(g.guest, g.alloc, {lib}, {});
+    CHECK(r.applied.empty() && r.errors.size() == 1 &&
+          r.errors[0].find("her model records cannot be counted") != std::string::npos);
+    CHECK(g.guest.ReadBe32(kModelTable + 8 * 24 + 4) == 0x82C5E720 && g.Get(kMaxTable + 24) == 3);
+  }
+  {
+    const Extra kasumi{5, 1640, 1641, -1, "lib5", 1642, 1643};
+    FakeGuest a, b;
+    const ApplyResult ra = Apply(a.guest, a.alloc, {kasumi}, {}, kMaxCostumesLimit, true);
+    const ApplyResult rb = Apply(b.guest, b.alloc, {kasumi}, {});
+    CHECK(ra.applied.size() == 1 && SameApplied(ra.applied, rb.applied) && ra.guard.records == rb.guard.records);
+    CHECK(a.bytes == b.bytes);
+  }
+}
+
 // A library costume's record carries its head part (Extra::part_tpr/part_cat); a colour slot's keeps 0xFFFF, 0xFFFF.
 static void TestExtraPartWords() {
   FakeGuest g;
@@ -2135,6 +2170,7 @@ int main() {
     TestListLengthLimit();
     TestRecordLimit250();
     TestRecordCountBounded();
+    TestApplyBoundedRecords();
     TestExtraPartWords();
     TestMatchInputSameAt17And255();
     TestReplaceRefusals();

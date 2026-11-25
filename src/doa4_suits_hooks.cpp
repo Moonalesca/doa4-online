@@ -123,6 +123,10 @@ namespace {
 doa4::costumes::GuardState g_state_storage;  // written before guest code, read after
 std::atomic<const doa4::costumes::GuardState*> g_state{nullptr};
 std::atomic<int> g_model_logs{0};
+// DOA4_LIBRARY_TEST_FORCE (InstallLibraryForce): written once before guest code, read after; off unless installed.
+std::array<uint8_t, doa4::costumes::kCharCount> g_force_storage{};
+std::atomic<bool> g_force_on{false};
+std::atomic<int> g_force_logs{0};
 std::atomic<uint64_t> g_fur_skips{0};
 
 uint32_t Be32(uint8_t* base, uint32_t a) { return rex::memory::load_and_swap<uint32_t>(base + a); }
@@ -323,6 +327,11 @@ void doa4::suits::InstallSuitCounts(const costumes::SuitCounts& counts) {
 
 doa4::costumes::SuitCounts doa4::suits::InstalledSuitCounts() { return g_suit_counts; }
 
+void doa4::suits::InstallLibraryForce(const std::array<uint8_t, costumes::kCharCount>& models) {
+  g_force_storage = models;
+  g_force_on.store(true, std::memory_order_release);
+}
+
 uint32_t doa4::suits::InstalledEmptySlots() {
   const doa4::costumes::GuardState* state = g_state.load(std::memory_order_acquire);
   uint32_t marked = 0;
@@ -493,6 +502,17 @@ REX_HOOK_RAW(sub_823C15E8) {
 }
 
 REX_HOOK_RAW(sub_823FE870) {
+  if (g_force_on.load(std::memory_order_acquire)) {  // DOA4_LIBRARY_TEST_FORCE, a lobby process only
+    const uint32_t character = ctx.r4.u32 & 0xFF, asked = ctx.r5.u32 & 0xFF;
+    const uint32_t to = character < doa4::costumes::kCharCount ? g_force_storage[character] : 255u;
+    if (asked != 255 && to != 255 && to != asked) {
+      ctx.r5.u64 = to;
+      if (g_force_logs.fetch_add(1, std::memory_order_relaxed) < 32) {
+        REXLOG_INFO("[doa4][LIBRARY] test: load request charId {:#x} model {} -> model {} (her first library costume)",
+                    character, asked, to);
+      }
+    }
+  }
   const doa4::costumes::GuardState* state = g_state.load(std::memory_order_acquire);
   const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; }, {}};
   const doa4::costumes::LoadDecision d = doa4::costumes::DecideLoad(state, guest, ctx.r4.u32, ctx.r5.u32);
