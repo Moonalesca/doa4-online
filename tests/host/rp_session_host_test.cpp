@@ -590,6 +590,65 @@ int main() {
           answers[0].code == answers[1].code && answers[1].code == answers[2].code);
   }
 
+  // ---- Real online M1 Task 14: HostForm::kPlayer (DOA4_RP=online), the record's host a player number ----
+  {  // FromRecord's host range per form: 3 is a player number but not a copy; 0, low byte 0 or 255 fail under both
+    const Record good = SessionRecord(2, create, 7, settings);
+    auto host = [&](const std::string& v) {
+      Record r = good;
+      r["host"] = v;
+      return r;
+    };
+    std::string why;
+    CHECK(!FromRecord(1, host("3"), why, HostForm::kCopy).has_value() && why.find("host") != std::string::npos);
+    CHECK(!FromRecord(1, host("3"), why).has_value());  // the default is kCopy (DOA4_RP=on unchanged)
+    const auto p3 = FromRecord(1, host("3"), why, HostForm::kPlayer);
+    CHECK(p3.has_value() && p3->host == 3 && why.empty());
+    const auto big = FromRecord(1, host("66051"), why, HostForm::kPlayer);  // 0x010203
+    CHECK(big.has_value() && big->host == 0x010203);
+    CHECK(FromRecord(1, host("16777214"), why, HostForm::kPlayer).has_value());  // 0xFFFFFE, the largest number
+    for (const char* v : {"0", "255", "256", "511", "16777215", "16777216"}) {  // 0, low byte 255/0/255, past the top
+      std::string w1, w2;
+      const bool copy_refused = !FromRecord(1, host(v), w1, HostForm::kCopy).has_value();
+      const bool player_refused = !FromRecord(1, host(v), w2, HostForm::kPlayer).has_value();
+      CHECK(copy_refused && player_refused && w2.find("host") != std::string::npos);
+      if (!copy_refused || !player_refused) std::printf("  host %s: copy %d player %d\n", v, copy_refused, player_refused);
+    }
+    CHECK(FromRecord(1, host("1"), why, HostForm::kPlayer).has_value());  // 1 and 2 are player numbers too
+    CHECK(FromRecord(1, host("2"), why, HostForm::kCopy).has_value());
+  }
+  // Player 0x010203's XNADDR written out from WIRE.md W3 (never through rpo_addr): 10.1.2.3 twice, port 03 E8, abEnet
+  // 02 44 34 01 02 03, abOnline 00 01 02 03 then 12 zeros, byte 32 = 01, 3 zeros
+  const uint8_t w3[36] = {0x0A, 0x01, 0x02, 0x03, 0x0A, 0x01, 0x02, 0x03, 0x03, 0xE8, 0x02, 0x44,
+                          0x34, 0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x03, 0, 0, 0, 0,
+                          0,    0,    0,    0,    0,    0,    0,    0,    0x01, 0, 0, 0};
+  {  // InfoBytes under kPlayer: the id, the W3 XNADDR, the key; under the default the copy's record as before
+    const auto info = InfoBytes(0x8023456789ABCDEFull, 0x010203, HostForm::kPlayer);
+    Bytes want(60, 0);
+    Put64(want, 0, 0x8023456789ABCDEFull);
+    std::memcpy(want.data() + 8, w3, 36);
+    for (int i = 0; i < 16; ++i) want[44 + size_t(i)] = uint8_t(i);
+    CHECK(Same(Bytes(info.begin(), info.end()), want));
+    Bytes want_copy(60, 0);
+    PutInfo(want_copy, 0, 0x8023456789ABCDEFull, 2);
+    const auto copy2 = InfoBytes(0x8023456789ABCDEFull, 2);
+    CHECK(Same(Bytes(copy2.begin(), copy2.end()), want_copy));
+  }
+  {  // BuildSearch under kPlayer: the result's host address is the player's W3 XNADDR; the own check is by number
+    Session p;
+    p.id = 0x8011223344556677ull;
+    p.host = 0x010203;
+    p.open_public = 1;
+    const SearchReply r = BuildSearch(Search(25, 14708, at), {p}, 0x0A0B0C, HostForm::kPlayer);
+    Bytes want_info(60, 0);
+    Put64(want_info, 0, p.id);
+    std::memcpy(want_info.data() + 8, w3, 36);
+    for (int i = 0; i < 16; ++i) want_info[44 + size_t(i)] = uint8_t(i);
+    CHECK(r.code == kSuccess && r.ids.size() == 1 && r.own == 0 && r.bytes.size() >= 68 &&
+          Same(Bytes(r.bytes.begin() + 8, r.bytes.begin() + 68), want_info));
+    const SearchReply own = BuildSearch(Search(25, 14708, at), {p}, 0x010203, HostForm::kPlayer);
+    CHECK(own.code == kSuccess && own.ids.empty() && own.own == 1);
+  }
+
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

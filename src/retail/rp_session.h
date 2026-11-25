@@ -3,7 +3,7 @@
 // into the meeting store (rp_meet.h) for that session, and the reply it builds for XSessionSearch from the store's
 // sessions. All XGI messages (application 0xFB). Pure functions over bytes: no SDK and no store (only the store's
 // Record type, a std::map). The host test (tests/host/rp_session_host_test.cpp) builds rp_session.cpp with
-// rp_rules.cpp (for XnAddrBytes); rp_live.cpp reads the requests from guest memory, calls these and writes the results.
+// rp_rules.cpp (for XnAddrBytes) and, from Task 14, rpo_addr.cpp (XnAddrOf, ValidNumber); rp_live.cpp reads the requests from guest memory, calls these and writes the results.
 //
 // Layouts (every field big-endian, as the guest sees it), each read in the reference and, where the game reads it, in
 // the generated code:
@@ -39,7 +39,8 @@
 // only the copy that hosts a session writes sessions/<id>.txt).
 //
 // The session record (rp_meet.h Record; each value in one form, since a filter compares values as strings):
-//   host=<1|2>                   the hosting copy's index (decimal): its XNADDR is XnAddrBytes(host)
+//   host=<1|2>                   the hosting copy's index (decimal): its XNADDR is XnAddrBytes(host); Task 14, under
+//                                DOA4_RP=online: the host's player number, its XNADDR rpo::XnAddrOf(host) (HostForm)
 //   flags=<8 hex>                the create's flags, uppercase
 //   public=<n> private=<n>       the create's slot counts (decimal)
 //   open_public=<n> open_private=<n> filled_public=<n> filled_private=<n>
@@ -128,9 +129,15 @@ struct CreateRequest {
 CreateRequest DecodeCreate(std::span<const uint8_t, kCreateRequestSize> bytes);
 inline bool Hosts(uint32_t flags) { return (flags & kHostFlag) != 0; }
 
+// Real online M1 Task 14: what a record's `host` names, and so whose XNADDR the info holds. kCopy (DOA4_RP=on, the
+// proof): a copy index, 1 or 2 only, XNADDR rp_rules.h XnAddrBytes(host). kPlayer (DOA4_RP=online): a player number,
+// rpo_addr.h ValidNumber only, XNADDR rpo_addr.h XnAddrOf(host). Every default below is kCopy, so DOA4_RP=on's callers
+// are unchanged.
+enum class HostForm { kCopy, kPlayer };
+
 uint64_t SessionId(uint64_t random);
 std::array<uint8_t, 16> Key();
-std::array<uint8_t, kInfoSize> InfoBytes(uint64_t id, int host_index);
+std::array<uint8_t, kInfoSize> InfoBytes(uint64_t id, int host_index, HostForm form = HostForm::kCopy);
 std::array<uint8_t, 8> NonceBytes(uint64_t nonce);
 
 // The record a hosted session is put with (see the top of this file).
@@ -144,8 +151,10 @@ struct Session {
   std::vector<std::pair<uint32_t, uint32_t>> contexts;                // ascending by id
   std::vector<std::pair<uint32_t, std::vector<uint8_t>>> properties;  // ascending by id
 };
-// No value when the record breaks the form above (`why` then says which key).
-std::optional<Session> FromRecord(uint64_t id, const meet::Record& record, std::string& why);
+// No value when the record breaks the form above (`why` then says which key). Task 14: `host` is 1 or 2 under kCopy and
+// a ValidNumber under kPlayer (0 and a number whose low byte is 0 or 255 fail under both).
+std::optional<Session> FromRecord(uint64_t id, const meet::Record& record, std::string& why,
+                                  HostForm form = HostForm::kCopy);
 
 // ---- XSessionSearch ----
 struct SearchRequest {
@@ -164,8 +173,11 @@ struct SearchReply {
   uint32_t no_room = 0;        // left out because they did not fit
 };
 // kInvalidArg with nothing to write when results_ptr is 0, results_size is below the header, or the buffer passes the
-// end of the 32-bit guest space; otherwise kSuccess and the reply (see the top of this file).
-SearchReply BuildSearch(const SearchRequest& r, const std::vector<Session>& sessions, int own_index);
+// end of the 32-bit guest space; otherwise kSuccess and the reply (see the top of this file). Task 14: each result's host
+// address is InfoBytes(id, host, form); under kPlayer `own_index` is the searcher's player number (the server already
+// leaves out the asker's own room; this check by number stays).
+SearchReply BuildSearch(const SearchRequest& r, const std::vector<Session>& sessions, int own_index,
+                        HostForm form = HostForm::kCopy);
 
 // "<16 uppercase hex>" for a session id (the store's file name form).
 std::string IdText(uint64_t id);

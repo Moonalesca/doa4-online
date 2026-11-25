@@ -33,6 +33,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -186,6 +187,60 @@ class FakeServer {
   void set_refuse_later_code(uint8_t code) {  // read at each new connection's sign-in
     std::lock_guard<std::mutex> l(mu_);
     o_.refuse_later_code = code;
+  }
+
+  // ---- Task 14 (additive, PR-G3): room scripting, any thread. Only the default answer path (no handler set) reads
+  // it, and with nothing scripted that path is DefaultReply as before. The statuses a test scripts are the Go server's:
+  // rooms.go Create returns 5 (:201), 2 (:205, :210, :223), 0 (:250); Join 5 (:294), 3 (:299), 2 (:303), 4 (:307), 0
+  // (:314); Heartbeat 3 (:406), 6 (:409), 0 (:415); reqside/serve.go:800 answers ANY request over the rate with ACK 7.
+  // The fake sends a scripted status with the reply type WIRE.md names (Go: reqside sends the same types).
+  // The next request of `request_type` is answered with `status` in its own reply type (ROOM_CREATED, ROOM_JOINED,
+  // or an ACK for 16-20 and 30); queued per type, one per request.
+  void AnswerNext(uint8_t request_type, uint8_t status) {
+    std::lock_guard<std::mutex> l(mu_);
+    script_.push_back({request_type, status, false});
+  }
+  // The next request of `request_type` is answered with an ACK of `status` (7: over the rate), whatever its reply type.
+  void AckNext(uint8_t request_type, uint8_t status) {
+    std::lock_guard<std::mutex> l(mu_);
+    script_.push_back({request_type, status, true});
+  }
+  // Replies of `reply_type` are kept back (not sent) until ReleaseReplies(reply_type) queues them on the connection.
+  // A held reply names the seq of the connection it answered: release it on that connection only.
+  void HoldReplies(uint8_t reply_type) {
+    std::lock_guard<std::mutex> l(mu_);
+    hold_types_.push_back(reply_type);
+  }
+  void ReleaseReplies(uint8_t reply_type) {
+    std::lock_guard<std::mutex> l(mu_);
+    hold_types_.erase(std::remove(hold_types_.begin(), hold_types_.end(), reply_type), hold_types_.end());
+    for (auto it = held_.begin(); it != held_.end();) {
+      if (it->type == reply_type) {
+        cmds_.push_back({Cmd::kFrame, it->type, std::move(it->body)});
+        it = held_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  size_t held_count(uint8_t reply_type) const {
+    std::lock_guard<std::mutex> l(mu_);
+    size_t n = 0;
+    for (const auto& h : held_) n += h.type == reply_type;
+    return n;
+  }
+  void PushMembers(const wire::Members& m) { SendFrame(wire::kTypeMembers, wire::Encode(m)); }
+  void PushRoomGone(const wire::Sid& sid, uint8_t reason) {
+    SendFrame(wire::kTypeRoomGone, wire::Encode(wire::RoomGone{sid, reason}));
+  }
+  // Every request of one type the fake received, in order (decode the bodies with rpo::wire).
+  std::vector<Received> received_of(uint8_t type) const {
+    std::lock_guard<std::mutex> l(mu_);
+    std::vector<Received> out;
+    for (const auto& r : got_) {
+      if (r.type == type) out.push_back(r);
+    }
+    return out;
   }
 
   // ---- faults, any thread; they act on the connection being served (after its WELCOME) ----
@@ -484,11 +539,16 @@ class FakeServer {
       if (r.type != wire::kTypePong && ack_rate_next_.exchange(false)) {  // over the rate (serve.go dispatch)
         if (r.type != wire::kTypeRttReport) replies = {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 7})}};
       } else {
-        replies = h ? h(r) : DefaultReply(r);
+        replies = h ? h(r) : Scripted(r);
       }
       auto now = std::chrono::steady_clock::now();
       for (auto& rep : replies) {
         if (rep.type == 0) return;  // a handler's "close the connection now"
+        if (!h && Holds(rep.type)) {  // Task 14: kept back until ReleaseReplies
+          std::lock_guard<std::mutex> l(mu_);
+          held_.push_back({now, rep.type, std::move(rep.body)});
+          continue;
+        }
         pending_.push_back({now + std::chrono::milliseconds(rep.delay_ms), rep.type, std::move(rep.body)});
       }
       SendDue(s);
@@ -497,6 +557,37 @@ class FakeServer {
 
   void Ended(bool by_peer) {
     if (by_peer) ++peer_closes_;
+  }
+
+  // Task 14: the default answer with the room script applied (no script: DefaultReply).
+  std::vector<Reply> Scripted(const Received& r) {
+    std::optional<ScriptStep> step;
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      for (auto it = script_.begin(); it != script_.end(); ++it) {
+        if (it->request_type == r.type) {
+          step = *it;
+          script_.erase(it);
+          break;
+        }
+      }
+    }
+    if (!step) return DefaultReply(r);
+    if (step->ack) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, step->status})}};
+    wire::Token tok{};
+    tok[0] = 0x77;
+    switch (r.type) {
+      case wire::kTypeRoomCreate:
+        return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, step->status, tok})}};
+      case wire::kTypeRoomJoin:
+        return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, step->status, tok})}};
+      default:
+        return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, step->status})}};
+    }
+  }
+  bool Holds(uint8_t type) const {
+    std::lock_guard<std::mutex> l(mu_);
+    return std::find(hold_types_.begin(), hold_types_.end(), type) != hold_types_.end();
   }
 
   static void PutLe32To(std::vector<uint8_t>* b, uint32_t v) { PutLe32(b, v); }
@@ -575,6 +666,15 @@ class FakeServer {
   std::vector<std::vector<uint8_t>> udp_got_;  // under mu_
   std::array<uint8_t, 16> udp_ticket_{};       // under mu_
   uint32_t udp_number_ = 0;                    // under mu_
+  // Task 14: the room script (under mu_)
+  struct ScriptStep {
+    uint8_t request_type = 0;
+    uint8_t status = 0;
+    bool ack = false;
+  };
+  std::deque<ScriptStep> script_;
+  std::vector<uint8_t> hold_types_;
+  std::deque<Pending> held_;
 };
 
 }  // namespace doa4::rpo::fake

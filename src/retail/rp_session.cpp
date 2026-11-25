@@ -4,6 +4,7 @@
 #include <algorithm>
 
 #include "rp_rules.h"
+#include "rpo_addr.h"  // Task 14: HostForm::kPlayer (ValidNumber, XnAddrOf)
 
 namespace doa4::rp::session {
 namespace {
@@ -123,10 +124,12 @@ std::array<uint8_t, 16> Key() {
   return k;
 }
 
-std::array<uint8_t, kInfoSize> InfoBytes(uint64_t id, int host_index) {
+std::array<uint8_t, kInfoSize> InfoBytes(uint64_t id, int host_index, HostForm form) {
   std::array<uint8_t, kInfoSize> b{};
   Put64(b.data(), id);
-  const std::array<uint8_t, 36> addr = XnAddrBytes(host_index);
+  // Task 14: under kPlayer the host is a player number (rpo_addr.h W3 address); under kCopy the proof's copy record
+  const std::array<uint8_t, 36> addr =
+      form == HostForm::kPlayer ? rpo::XnAddrOf(uint32_t(host_index)) : XnAddrBytes(host_index);
   std::copy(addr.begin(), addr.end(), b.begin() + 8);
   const std::array<uint8_t, 16> key = Key();
   std::copy(key.begin(), key.end(), b.begin() + 44);
@@ -166,7 +169,7 @@ meet::Record SessionRecord(int host_index, const CreateRequest& create, uint64_t
   return r;
 }
 
-std::optional<Session> FromRecord(uint64_t id, const meet::Record& record, std::string& why) {
+std::optional<Session> FromRecord(uint64_t id, const meet::Record& record, std::string& why, HostForm form) {
   why.clear();
   Session s;
   s.id = id;
@@ -181,8 +184,9 @@ std::optional<Session> FromRecord(uint64_t id, const meet::Record& record, std::
     return true;
   };
   uint32_t host = 0;
-  if (!number("host", host) || (host != 1 && host != 2)) {
-    if (why.empty()) why = "key host not 1 or 2";
+  // Task 14: a copy index (1 or 2) under kCopy, a player number (rpo_addr.h ValidNumber) under kPlayer
+  if (!number("host", host) || !(form == HostForm::kPlayer ? rpo::ValidNumber(host) : (host == 1 || host == 2))) {
+    if (why.empty()) why = form == HostForm::kPlayer ? "key host not a player number" : "key host not 1 or 2";
     return std::nullopt;
   }
   s.host = int(host);
@@ -235,7 +239,7 @@ SearchRequest DecodeSearch(std::span<const uint8_t, kSearchRequestSize> b) {
   return r;
 }
 
-SearchReply BuildSearch(const SearchRequest& r, const std::vector<Session>& sessions, int own_index) {
+SearchReply BuildSearch(const SearchRequest& r, const std::vector<Session>& sessions, int own_index, HostForm form) {
   SearchReply reply;
   if (r.results_ptr == 0 || r.results_size < kHeaderSize ||
       uint64_t(r.results_ptr) + r.results_size > 0x100000000ull) {
@@ -283,7 +287,7 @@ SearchReply BuildSearch(const SearchRequest& r, const std::vector<Session>& sess
   for (size_t i = 0; i < k; ++i) {
     const Session& s = *found[i];
     uint8_t* res = out + kHeaderSize + kResultSize * i;
-    const std::array<uint8_t, kInfoSize> info = InfoBytes(s.id, s.host);
+    const std::array<uint8_t, kInfoSize> info = InfoBytes(s.id, s.host, form);
     std::copy(info.begin(), info.end(), res);
     Put32(res + 60, s.open_public);
     Put32(res + 64, s.open_private);

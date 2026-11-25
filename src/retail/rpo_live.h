@@ -32,20 +32,31 @@
 // Hook decisions (pure, with the start as an input): SigninStateFor (user 0: 2 online, 1 offline; other users and a
 // start that does not answer: no value, the SDK's own), XuidFor, NameFor.
 //
-// No function here runs on the game's main thread except the getters and the pure decisions (no network, no disk);
+// No function here runs on the game's main thread except the getters, the pure decisions and (Task 14) the rooms' calls
+// below, none of which blocks (no network, no disk: they move data to and from the client's and the carrier's queues);
 // AtPostSetup runs before guest code. Portable: no OS call outside rpo_client.cpp / rpo_identity.cpp, except CutLog's
 // std::filesystem and stdio.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <map>
 #include <optional>
+#include <span>
 #include <string>
+#include <vector>
 
+#include "rp_async.h"
+#include "rp_meet.h"
+#include "rp_session.h"
 #include "rp_switch.h"
 #include "rpo_client.h"
 #include "rpo_identity.h"
+#include "rpo_net.h"
+#include "rpo_wire.h"
 
 namespace doa4::rpo::live {
 
@@ -155,5 +166,157 @@ void SetCarrierFailForTest(bool fail);
 // TEST SEAM (Task 13): the first UDP port the carrier of later online starts tries, in place of DOA4_RPO_UDP_PORT (whose
 // switch accepts only 1024-65535): host tests pass 0 (any free port) so they never bind 7240. Never called in the game.
 void SetCarrierPortForTest(uint16_t first_port);
+
+// ======== Rooms through the server (plan Task 14; design 7.3, 7.5, 8, 9; WIRE.md W1 types 9-20, 40, 50, 51) ========
+//
+// rp_live.cpp calls these under kOnline only. None blocks: each takes the rooms mutex (a leaf: nothing is called while
+// it is held but the client's and the carrier's own short-locked methods) and moves data. Begin* run on the guest
+// thread that starts the request (rp_live.cpp LaterHook); Ready on the frame step under the request queue's lock
+// (rp_async.h TakeDue): it reads the client's state only (Client::Ready, the client's mutex), never the rooms mutex;
+// Finish*, OnFrame and HeldUntil on the frame step; Report, CurrentSid and GamePort on any guest thread.
+//
+// The clock: one seam (SetClockForTest, default rp::async::NowMs); OnFrame gets the same clock's value from its caller.
+// Every comparison on it is by signed 32-bit difference (wrap-safe).
+//
+// Held requests (create, search, join). Begin* submit the request (rpo_client.h Submit) and return its client ticket,
+// or 0 = refuse the game's request now (no client; for create and join no running carrier, R91; a body the codec
+// refuses; the client's 64 tickets taken). rp_live.cpp adds the game's request with held = the ticket and held_until_ms
+// = HeldUntil(ticket) = the clock at the Begin + kHoldMs. TakeDue hands it to the frame step when Ready(ticket) or at
+// that limit; the frame step calls the matching Finish*: a reply of the expected type with status 0 is success (0, or
+// the rooms for a search); ANY other reply (an ACK of any status, ACK 7 included; a ROOM_CREATED or ROOM_JOINED with a
+// non-zero status), a failed ticket, a malformed reply, or no reply yet (the limit) gives kRefusedResult = rp::async::
+// kRefused (0x80004005) for every type. A ticket finished with no reply yet is kept as ABANDONED and Taken at every
+// OnFrame until the client stops saying pending, or until the clock reaches its Begin + kExpireMs (8000, the client's
+// request_limit_ms), whichever first: a reply taken before that is LATE (a successful ROOM_CREATED is answered with a
+// ROOM_DELETE for its sid through Post, counted late_deleted; ruling R104: a successful ROOM_JOINED with a ROOM_LEAVE
+// for its sid, counted late_left, so no ghost member stays in the room; any other late reply is dropped, counted
+// late_dropped); a
+// reply taken after it is EXPIRED (dropped, counted expired, no ROOM_DELETE). Abandon(ticket) does the same for a held
+// request the game will never finish (a cancel, a newer start on its overlapped, a refused add). Each held request,
+// when it is finished or abandoned, writes one log line:
+//   rooms: held <create|search|join> <ms from Begin> max gap <ms>
+// (max gap: the largest stretch of this clock without an OnFrame while it was held).
+//
+// The game's room. The current sid is set at BeginCreate and BeginJoin and cleared by a failed Finish, an Abandon of that
+// request, and Report of a leave or a delete. After FinishCreate succeeds the game HOSTS that sid; after FinishJoin
+// succeeds it is a MEMBER. Report(type, sid) posts ROOM_LEAVE / ROOM_DELETE / ROOM_START / ROOM_END (types 16-19) for a
+// non-zero sid (fire and forget, Post); a leave or delete of the current sid also clears the carrier's room
+// (Carrier::ClearRoom), the MEMBERS cache, hosting, membership and the re-join.
+//
+// OnFrame(now_ms), in this order:
+//  1. the gap of every held request;
+//  2. Client::signins() rising over the last value seen (the first seen is CarrierSigninsAtStart(), F4): SetTicket(
+//     udp_ticket()) on the running carrier; and, when the game is a MEMBER (not hosting) of a sid, the re-join starts;
+//  3. every MEMBERS push: names through SanitiseName first; a MEMBERS whose sid is the current sid replaces the cache,
+//     takes the room's token and goes to Carrier::SetRoom; any other is dropped and counted (members_dropped);
+//  4. every ROOM_GONE push: one log line "rooms: room gone <low 4 bytes of the sid, hex> reason <n>" and a counter; NO
+//     state changes (D20: the carrier keeps its room; a host learns of expiry from its heartbeat's ACK 3);
+//  5. while HOSTING: ROOM_HEARTBEAT {sid, filled = the entries of the cached MEMBERS (1 with none, PR-14c), qos empty}
+//     through Submit whenever kHeartbeatMs have passed since the last (or since FinishCreate); its reply, Taken at later
+//     OnFrames: ACK status 3 = the room is gone: ROOM_CREATE again through Post with the same sid, slots, record and QoS
+//     data, has_token 1 and the room's current token (Review Focus 4); ACK 7 and every other answer: nothing (the next
+//     heartbeat is the retry);
+//  6. the re-join (D20, PR-14a): while active and no ROOM_JOIN of it is outstanding, ROOM_JOIN {current sid} through
+//     Submit when kRejoinMs have passed since its last (at once when it starts); a ROOM_JOINED with status 0 or 5 (in
+//     a room already, rooms.go StatusInRoom) or 4 (full) stops it; any other answer (status 3, ACK 7, 2, a failed
+//     ticket) leaves it active;
+//  7. the abandoned tickets (above);
+//  8. RTT_REPORT {ServerRttMs} through Post when rpo_ping.h RttReportDue says so on this clock; nothing while the carrier
+//     has no value.
+//
+// Search results (design section 8 row 4, R66 M2): the ROOM_LIST is cut to its first kMaxRooms (25) entries (the rest
+// counted rooms_cut); each record passes DecodeRecord, rp_meet's record rules (RecordFollowsMeetRules) and
+// rp::session::FromRecord(kPlayer), and its `host` key must be the entry's host_number; a record failing any of these is
+// dropped whole and counted (rooms_dropped). WIRE.md's ROOM_LIST carries no name field and the proof's session record
+// holds none, so no ROOM_LIST name reaches the game or a log. The kept entries' host_number, host_rtt_ms and QoS data
+// are kept by sid until the next search (LastRoomList, for Task 15).
+//
+// What one hostile frame can hold here (#0884): a ROOM_LIST allocates at most one frame (65535 bytes) of entries, cut to
+// 25, kept until the next search; a MEMBERS at most 16 members (the codec's bound), one cached per sid; a ROOM_GONE one
+// log line; a status changes only the request it answers. The abandoned list holds at most the client's 64 tickets, each
+// for at most kExpireMs.
+inline constexpr uint32_t kHoldMs = 5000;
+inline constexpr uint32_t kExpireMs = 8000;  // = ClientConfig::request_limit_ms
+inline constexpr uint32_t kHeartbeatMs = 5000;
+inline constexpr uint32_t kRejoinMs = 5000;
+inline constexpr size_t kMaxRooms = 25;  // ROOM_SEARCH max, and the cut of a ROOM_LIST
+inline constexpr uint32_t kRefusedResult = 0x80004005;  // = rp::async::kRefused (X_E_FAIL)
+
+uint32_t BeginCreate(uint64_t sid, const rp::meet::Record& record, std::span<const uint8_t> qos, uint8_t pub,
+                     uint8_t priv);
+uint32_t BeginSearch();
+uint32_t BeginJoin(uint64_t sid);
+uint32_t HeldUntil(uint32_t ticket);  // the held request's limit (its Begin + kHoldMs); 0 for an unknown ticket
+bool Ready(uint32_t ticket);          // = Client::Ready (false with no client)
+uint32_t FinishCreate(uint32_t ticket);
+// `result` (when given) gets 0 or kRefusedResult: an empty list is also a refusal's answer (deviation: the brief's
+// signature has no result for the search; this out-parameter is additive).
+std::vector<rp::meet::Entry> FinishSearch(uint32_t ticket, uint32_t* result = nullptr);
+uint32_t FinishJoin(uint32_t ticket);
+void Abandon(uint32_t ticket);
+void Report(uint8_t type, uint64_t sid);
+void OnFrame(uint32_t now_ms);
+
+// The game's XSessionCreate under kOnline (rp_live.cpp: Begin at the call, Finish on the frame step). With the host bit:
+// BeginCreate(SessionId(random_id), SessionRecord(Number(), create, nonce, settings) (the host a player number), no QoS
+// data yet (Task 15), the create's slot counts each capped at 255); without it (a joiner's create): BeginJoin(the sid
+// of the info the game filled in, `joined`; 0 when it could not be read). FinishGameCreate finishes either.
+struct CreateCall {
+  uint32_t ticket = 0;
+  bool host = false;
+  uint64_t sid = 0, nonce = 0;
+};
+CreateCall BeginGameCreate(const rp::session::CreateRequest& create, std::optional<uint64_t> joined,
+                           const rp::session::Settings& settings, uint64_t random_id, uint64_t nonce);
+std::optional<CreateCall> GameCreate(uint32_t ticket);  // a ticket of BeginGameCreate not yet finished
+uint32_t FinishGameCreate(uint32_t ticket);
+
+// The XGI messages rp_live.cpp reports (Report's type): 0x000B0011 delete, 0x000B0013 leave, 0x000B0014 start,
+// 0x000B0015 end (sdk-ro xgi_app.cpp; leave per the proof's read, task-7-calls-read.md:278); no value for any other.
+std::optional<uint8_t> ReportTypeFor(uint32_t message);
+uint64_t CurrentSid();  // 0 = none (a session id always has its top byte 0x80)
+bool Hosting();
+
+// R81/R83(b): whether a deferred answer may ask again (rp_async.h Retry): never for a held request (its Finish decides
+// it, once); otherwise when the message asks and its retries are below rp::async::kMaxRetries.
+bool MayAskAgain(const rp::async::Request& r, bool message_asks);
+
+// R84 (Task 14's two xuid readers in rp_live.cpp): this copy's own xuid: Xuid() under kOnline, rp::Xuid(index) else.
+uint64_t OwnXuid(bool online, int copy_index);
+// rp_live.cpp OwnUser: a request is this copy's user's when its xuid is OwnXuid, or, with xuid 0, user 0.
+bool IsOwnUser(uint32_t user_index, uint64_t xuid, bool online, int copy_index);
+
+// The room carrier as the game's socket sees it (rpo_net.h CarrierPort): Send/Recv through the process carrier
+// (false with none), IsMember from the cached MEMBERS of the current sid (our own number left out), Self() = Number().
+net::CarrierPort& GamePort();
+
+// The latest MEMBERS of the current sid (names sanitised), for Task 15; no value with none.
+std::optional<wire::Members> CurrentMembers();
+struct ListedRoom {
+  uint32_t host_number = 0;
+  uint16_t host_rtt_ms = 0;
+  std::vector<uint8_t> qos;
+};
+std::map<uint64_t, ListedRoom> LastRoomList();  // the kept entries of the latest ROOM_LIST, by sid
+
+struct RoomCounters {
+  uint32_t late_deleted = 0, late_left = 0, late_dropped = 0, expired = 0;
+  uint32_t rooms_cut = 0, rooms_dropped = 0;
+  uint32_t members_dropped = 0, rooms_gone = 0;
+  uint32_t heartbeats = 0, recreates = 0, rejoins = 0, rtt_reports = 0, set_tickets = 0;
+};
+RoomCounters Counters();
+
+// The 8 bytes of a session id on the wire: the XNKID the game sees, big-endian; and back.
+wire::Sid SidBytes(uint64_t sid);
+uint64_t SidValue(const wire::Sid& sid);
+// rp_meet.h's record rules (keys 1-32 of a-z 0-9 _, none starting with _, values 0-8192 bytes 0x20-0x7E, at most 64
+// keys): rp_meet.cpp CheckRecord's rule, which that file keeps private.
+bool RecordFollowsMeetRules(const rp::meet::Record& record);
+
+// TEST SEAMS (never called in the game): the clock of the rooms (default rp::async::NowMs; an empty function restores
+// it), and the client's reconnect schedule for later online starts (default ClientConfig's).
+void SetClockForTest(std::function<uint32_t()> now_ms);
+void SetReconnectForTest(std::optional<std::array<uint32_t, 4>> reconnect_ms);
 
 }  // namespace doa4::rpo::live

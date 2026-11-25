@@ -24,6 +24,11 @@
 //     does not wait). A second request on the overlapped of a running one supersedes it: the running one is never
 //     completed (the reference compares the request id at completion the same way, kernel_state.cc:1313-1325). Only
 //     the frame step's thread calls TakeDue and Finish, and it finishes every request it took before it takes again;
+//   - real online Task 14 (R83 (a)): a HELD request (held = a client ticket, rpo_live.h) is completed by the frame step
+//     once, through Finish, with what its answer decides at completion (rpo_live.h FinishGameCreate / FinishSearch): the
+//     server's success, or kRefused (X_E_FAIL, the value the proof gives a refused request) for any other reply, a failed
+//     ticket or no reply by held_until_ms; a held request never asks again (rpo_live.h MayAskAgain is false for it), so
+//     it never reaches Retry;
 //   - round 3a (review F4): a message buffer shorter than the request its answer reads is not copied (CopySize's need);
 //   - more than kMaxPending requests pending: the newest is refused, completed at once with X_E_FAIL (the code the
 //     reference gives a message it cannot serve, fork: src/xenia/kernel/xam/apps/xlivebase_app.cc:363-370), and logged;
@@ -98,7 +103,9 @@ enum class Retried {
   kRequeued,    // pending again (its retries one more, its call frame the frame given, its delay kRetryDelay); the
                 // copy stays with it
   kCancelled,   // a cancel came while it ran: removed; complete the overlapped as cancelled
-  kSuperseded,  // a newer request on the overlapped took its place (or a declined start): complete nothing
+  kSuperseded,  // a newer request on the overlapped took its place (or a declined start): complete nothing; Task 11/14:
+                // also a HELD request, which then stays running and is completed by its Finish, once (the frame step
+                // never asks again for a held request: rpo_live.h MayAskAgain)
 };
 
 // Round 3a (review F3): a request is pending from Add until the frame step takes it (TakeDue), then running until the

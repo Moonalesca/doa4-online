@@ -3,7 +3,8 @@ rem Builds and runs the DOA ONLINE mode's start host test (src/retail/rpo_live.h
 rem with clang-cl (no CMake), against the Task 10 fake server tests/host/rpo_fake_server.h. rpo_live uses the switch
 rem (rp_switch.cpp, rp_answers.cpp), the client (rpo_client.cpp over rpo_wire, rpo_crypto and the vendored Monocypher
 rem 4.0.2: third_party/monocypher's two .c files compiled as C in a separate step), the identity file (rpo_identity.cpp)
-rem and rpo_addr.cpp. Needs nothing from the SDK; REXSDK_DIR is set (default sdk-ro beside this worktree) only to keep the
+rem and rpo_addr.cpp; from Task 14 also the rooms' rpo_net.cpp, rp_async.cpp (the clock and the request type),
+rem rp_session.cpp and rp_rules.cpp. Needs nothing from the SDK but rex/system/xam/live_endpoint.h (rpo_net.h); REXSDK_DIR is set (default sdk-ro beside this worktree) only to keep the
 rem runners alike and for rpo_wire.h's include of rp_meet.h. Links ws2_32.lib (sockets) and bcrypt.lib (OsRandom). The
 rem test opens TCP and UDP sockets on 127.0.0.1 only (the fake listens on port 0; an online start's carrier binds port 0
 rem through rpo_live's SetCarrierPortForTest, Task 13; iphlpapi.lib for np_rules) and makes and removes its own folder under
@@ -31,7 +32,7 @@ if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1
 )
-clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /I"%REXSDK_DIR%\include" /I"%MONO%" "%~dp0rpo_live_start_host_test.cpp" "%~dp0..\..\src\retail\rpo_live.cpp" "%~dp0..\..\src\retail\rpo_carrier.cpp" "%~dp0..\..\src\retail\rpo_ping.cpp" "%~dp0..\..\src\retail\rpo_client.cpp" "%~dp0..\..\src\retail\rpo_wire.cpp" "%~dp0..\..\src\retail\rpo_crypto.cpp" "%~dp0..\..\src\retail\rpo_identity.cpp" "%~dp0..\..\src\retail\rpo_addr.cpp" "%~dp0..\..\src\retail\rp_switch.cpp" "%~dp0..\..\src\retail\rp_answers.cpp" "%OUT%\np_transport.obj" "%OUT%\np_wire.obj" "%OUT%\np_rules.obj" "%OUT%\monocypher.obj" "%OUT%\monocypher-ed25519.obj" ws2_32.lib iphlpapi.lib bcrypt.lib /Fo"%OUT%\\" /Fe"%OUT%\rpo_live_start_host_test.exe"
+clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /I"%REXSDK_DIR%\include" /I"%MONO%" "%~dp0rpo_live_start_host_test.cpp" "%~dp0..\..\src\retail\rpo_live.cpp" "%~dp0..\..\src\retail\rpo_carrier.cpp" "%~dp0..\..\src\retail\rpo_ping.cpp" "%~dp0..\..\src\retail\rpo_client.cpp" "%~dp0..\..\src\retail\rpo_wire.cpp" "%~dp0..\..\src\retail\rpo_crypto.cpp" "%~dp0..\..\src\retail\rpo_identity.cpp" "%~dp0..\..\src\retail\rpo_addr.cpp" "%~dp0..\..\src\retail\rp_switch.cpp" "%~dp0..\..\src\retail\rp_answers.cpp" "%~dp0..\..\src\retail\rpo_net.cpp" "%~dp0..\..\src\retail\rp_async.cpp" "%~dp0..\..\src\retail\rp_session.cpp" "%~dp0..\..\src\retail\rp_rules.cpp" "%OUT%\np_transport.obj" "%OUT%\np_wire.obj" "%OUT%\np_rules.obj" "%OUT%\monocypher.obj" "%OUT%\monocypher-ed25519.obj" ws2_32.lib iphlpapi.lib bcrypt.lib /Fo"%OUT%\\" /Fe"%OUT%\rpo_live_start_host_test.exe"
 if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1

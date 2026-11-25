@@ -22,6 +22,7 @@
 
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -97,6 +98,16 @@ static_assert(int(xam::LiveAddressKind::kNoAnswer) == int(AddressKind::kNoAnswer
                   int(xam::LiveAddressKind::kUse) == int(AddressKind::kUse) &&
                   int(xam::LiveAddressKind::kDrop) == int(AddressKind::kDrop),
               "rp_rules.h answer kinds are the SDK's LiveAddressKind");
+// Task 14: rpo_net.h mirrors the same two enums (a pure host runner cannot include live_hooks.h)
+static_assert(int(xam::LiveRoute::kBind) == int(rpo::net::Route::kBind) &&
+                  int(xam::LiveRoute::kSendTo) == int(rpo::net::Route::kSendTo) &&
+                  int(xam::LiveRoute::kRecvFrom) == int(rpo::net::Route::kRecvFrom),
+              "rpo_net.h Route is the SDK's LiveRoute");
+static_assert(int(xam::LiveAddressKind::kNoAnswer) == int(rpo::net::Kind::kNoAnswer) &&
+                  int(xam::LiveAddressKind::kUse) == int(rpo::net::Kind::kUse) &&
+                  int(xam::LiveAddressKind::kDrop) == int(rpo::net::Kind::kDrop),
+              "rpo_net.h Kind is the SDK's LiveAddressKind");
+static_assert(rpo::live::kRefusedResult == async::kRefused, "a refused held request completes with X_E_FAIL");
 
 // A watched value: logged at its first sample and on every change.
 struct Watch {
@@ -185,6 +196,15 @@ std::atomic<bool> g_on{false};
 std::atomic<bool> g_online{false};
 // The Live connection's order is still to be set from the start (g_online; the frame step, under State::mu).
 bool g_online_order_pending = false;
+// Task 14: no kOnline path reaches the meeting store (Install never makes one under online); a debug assert after each
+// call site's null check (the 10 sites of GetQos, ReadStats x2, WriteStats, RemoveSessionsOfHost x2, RemoveSession,
+// FindSessions, PutSession, PutQos).
+inline void AssertNotOnline() { assert(!g_online.load(std::memory_order_relaxed)); }
+// Task 14: the client ticket of the held request whose answer runs on this thread (Complete sets it around the answer;
+// 0 on the inline route and for an unheld request).
+thread_local uint32_t t_held = 0;
+// Task 14: this guest thread's state for rpo_net.h Answer (WSAGetLastError after a sendto/recvfrom answered here).
+thread_local rpo::net::ThreadState t_net;
 thread_local int t_bound_port = -1;  // the host port this thread's last bind was mapped to (the socket line)
 // Task 7 round 3b (review M-a): true on the frame step's thread while it completes the requests it took (OnFrame). A
 // request is running only then, and that thread runs no guest code meanwhile (the answers and CompleteOverlappedEx run
@@ -446,7 +466,7 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
         const uint32_t p = rex::memory::load_and_swap<uint32_t>(Host(r->ids + 4 * i));
         if (p != 0 && Readable(p, 8)) id = rex::memory::load_and_swap<uint64_t>(Host(p));
       }
-      if (id && s.store) data[i] = s.store->GetQos(*id);
+      if (id && s.store) data[i] = (AssertNotOnline(), s.store->GetQos(*id));
       ids += (i ? "," : "") + IdOrUnknown(id);
       sizes += (i ? "," : "") + (data[i] ? std::to_string(data[i]->size()) : std::string("none"));
     }
@@ -573,6 +593,7 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
           stats::ReadRecord read;
           if (store) {
             read = [store](uint64_t id, uint32_t view, meet::StatsMiss* miss) {
+              AssertNotOnline();  // Task 14 (Task 16 replaces the stats sites under online)
               return store->ReadStats(id, view, miss);
             };
           }
@@ -633,8 +654,19 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
   return rep.code;
 }
 
+// Task 14, the kOnline branch: every export goes to rpo_net.h Answer first (it clears this thread's WSAGetLastError
+// state on every other name); an export it owns ends here with its answer or the SDK's own path; the others go on to
+// the proof's answers below (the QoS answers, the stats enumerator, the answers file).
+constexpr uint32_t kGuestFlatEnd = 0xE0000000;  // from here a heap adds a host offset: rpo_net leaves it to the SDK
+
 std::optional<uint32_t> NetHook(std::string_view name, std::span<const uint32_t> args) {
   State& s = St();
+  if (g_online.load(std::memory_order_relaxed)) {  // wiring, compiled by t14a, run first by Task 18
+    auto* ks = rex::system::kernel_state();
+    const rpo::net::GuestMemory mem{ks ? ks->memory()->virtual_membase() : nullptr, kGuestFlatEnd};
+    const std::optional<uint32_t> a = rpo::net::Answer(name, args, mem, rpo::live::GamePort(), t_net);
+    if (a || rpo::net::Owns(name)) return a;
+  }
   if (name == "NetDll_XNetGetTitleXnAddr") {
     // (caller, XNADDR*) -> status
     if (s.answers.Skipped("xnaddr") || args.size() < 2) return std::nullopt;
@@ -737,7 +769,10 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
         // Task 11: the store's rows (it is called here with neither State lock held, R92)
         stats::ReadRecord read;
         if (store) {
-          read = [store](uint64_t id, uint32_t view, meet::StatsMiss* miss) { return store->ReadStats(id, view, miss); };
+          read = [store](uint64_t id, uint32_t view, meet::StatsMiss* miss) {
+            AssertNotOnline();  // Task 14 (Task 16 replaces the stats sites under online)
+            return store->ReadStats(id, view, miss);
+          };
         }
         stats::StoreOutcome outcome = stats::StoreOutcome::kAnswer;
         const stats::Reply reply =
@@ -836,6 +871,7 @@ uint32_t StatsWrite(uint32_t buffer) {
           } else if (!store) {
             result = {stats::StoreResult::Kind::kOff, {}};
           } else {
+            AssertNotOnline();      // Task 14 (Task 16 replaces the stats sites under online)
             bool replaced = false;  // the view's file did not parse and was replaced whole (Task 11 fix round, S2)
             // Task 11 cols round: the title table's sum, read-add-write as one step under the store's lock
             const meet::Status put = store->WriteStats(r.xuid, v.id, record, &replaced, stats::SumCombine(v.id, &sums));
@@ -925,7 +961,10 @@ uint32_t StoragePath(uint32_t buffer) {
       file = *name;
       const bool on_live = OnLive();
       const std::optional<uint64_t> user_xuid =
-          (r.user_index == 0 && on_live) ? std::optional<uint64_t>(Xuid(s.index)) : std::nullopt;
+          (r.user_index == 0 && on_live)
+              // Task 14 (R84): under online the start's xuid (rpo_live.h OwnXuid); wiring, compiled by t14a
+              ? std::optional<uint64_t>(rpo::live::OwnXuid(g_online.load(std::memory_order_relaxed), s.index))
+              : std::nullopt;
       auto* ks = rex::system::kernel_state();
       reply = storage::BuildServerPath(r, on_live, user_xuid, file, *length_in, ks ? ks->title_id() : 0);
       if (reply.code == storage::kSuccess) {
@@ -1099,9 +1138,10 @@ uint64_t Random64() {
   }
 }
 
-// The user this copy has signed in (user 0, Xuid(index)): a request for another user is not remembered.
+// The user this copy has signed in (user 0, Xuid(index); Task 14 (R84): under online the start's xuid, rpo_live.h
+// IsOwnUser): a request for another user is not remembered.
 bool OwnUser(uint32_t user_index, uint64_t xuid) {
-  return xuid != 0 ? xuid == Xuid(St().index) : user_index == 0;
+  return rpo::live::IsOwnUser(user_index, xuid, g_online.load(std::memory_order_relaxed), St().index);  // wiring
 }
 
 // XUserSetContext (built-in answer session_context). The request's 0x18 bytes are read through a check; the value is
@@ -1181,9 +1221,59 @@ uint32_t SessionProperty(uint32_t buffer) {
 //     not removed: <reason>)> -> 0x<code>
 //   stand-in session_create: flags=0x<f> public=<n> private=<n> user=0x<n> join: nothing written, nothing put -> 0x0
 //   stand-in session_create: flags=.. public=.. private=.. user=.. -> 0x80070057 (<why>)
+// Task 14, the kOnline branch of XSessionCreate (wiring, compiled by t14a, run first by Task 18). The request was begun
+// at the call (LaterHook: rpo_live.h BeginGameCreate) and this is its completion on the frame step (t_held, Complete);
+// rpo_live.h FinishGameCreate decides the result. A host's success writes the nonce and the info (the session id, the
+// player's W3 XNADDR, rp_session.h InfoBytes kPlayer) when both targets are writable; otherwise the room just made is
+// deleted again (Report) and the answer is X_E_INVALIDARG. A create that was not held (the inline route) is refused
+// (R87: never success without the server). One line:
+//   stand-in session_create: online <host|join> id=<16 hex> -> 0x<code>[ (<why>)]
+//   stand-in session_create: online not held -> 0x80004005
+uint32_t SessionCreateOnline(uint32_t buffer) {
+  const uint32_t ticket = t_held;
+  uint32_t code = rpo::live::kRefusedResult;
+  std::string what = "not held", why;
+  try {
+    const std::optional<rpo::live::CreateCall> call = ticket ? rpo::live::GameCreate(ticket) : std::nullopt;
+    if (call) {
+      code = rpo::live::FinishGameCreate(ticket);  // first: the ticket is taken whatever follows
+      what = std::string(call->host ? "host" : "join") + " id=" + session::IdText(call->sid);
+      if (code == 0 && call->host) {
+        session::CreateRequest c;
+        bool ok = buffer != 0 && Readable(buffer, session::kCreateRequestSize);
+        if (ok) {
+          c = session::DecodeCreate(
+              std::span<const uint8_t, session::kCreateRequestSize>(Host(buffer), session::kCreateRequestSize));
+          ok = Mapped(c.info_ptr, session::kInfoSize, rex::memory::PageAccess::kReadWrite) &&
+               Mapped(c.nonce_ptr, 8, rex::memory::PageAccess::kReadWrite);
+        }
+        if (!ok) {
+          rpo::live::Report(rpo::wire::kTypeRoomDelete, call->sid);
+          code = session::kInvalidArg;
+          why = "info or nonce not writable: the room is deleted again";
+        } else {
+          const std::array<uint8_t, 8> nonce = session::NonceBytes(call->nonce);
+          const std::array<uint8_t, session::kInfoSize> info =
+              session::InfoBytes(call->sid, int(rpo::live::Number()), session::HostForm::kPlayer);
+          std::memcpy(Host(c.nonce_ptr), nonce.data(), nonce.size());
+          std::memcpy(Host(c.info_ptr), info.data(), info.size());
+        }
+      }
+    } else if (ticket != 0) {
+      what = "ticket unknown";
+    }
+  } catch (...) {  // an allocation failure never leaves through the hook (R52 m2)
+    code = session::kFail;
+    why = "internal error";
+  }
+  rp::LogLine(fmt::format("stand-in session_create: online {} -> {:#x}{}", what, code, why.empty() ? "" : " (" + why + ")"));
+  return code;
+}
+
 uint32_t SessionCreate(uint32_t buffer) {
   State& s = St();
   ThreadLine(g_create_answered, "session_create", "answered");
+  if (g_online.load(std::memory_order_relaxed)) return SessionCreateOnline(buffer);  // Task 14 (wiring)
   session::CreateRequest c;
   uint32_t code = session::kInvalidArg;
   std::string why, detail;
@@ -1211,7 +1301,7 @@ uint32_t SessionCreate(uint32_t buffer) {
         // (the store with neither State lock held, R92: both were released above and are not taken again until the
         // put is done); the answer never depends on the removals (neither store call throws, and their results only
         // reach the line)
-        const int removed = s.store ? s.store->RemoveSessionsOfHost(uint32_t(s.index)) : 0;
+        const int removed = s.store ? (AssertNotOnline(), s.store->RemoveSessionsOfHost(uint32_t(s.index))) : 0;
         // R94: the answer (code, nonce, info) never depends on the put; a failed put waits in the Putter and the
         // frame step puts it again (OnFrame)
         const session::HostCreateAnswer a =
@@ -1221,7 +1311,8 @@ uint32_t SessionCreate(uint32_t buffer) {
         // is removed too)
         std::string previous_text = "none";
         if (previous && *previous != a.id) {
-          const meet::Removed r = s.store ? s.store->RemoveSession(*previous) : meet::Removed{false, false, "no store"};
+          const meet::Removed r = s.store ? (AssertNotOnline(), s.store->RemoveSession(*previous))
+                                          : meet::Removed{false, false, "no store"};
           previous_text = session::IdText(*previous) + (!r.ok      ? " (not removed: " + r.reason + ")"
                                                         : r.existed ? std::string(" (removed)")
                                                                     : std::string(" (not there)"));
@@ -1260,9 +1351,73 @@ uint32_t SessionCreate(uint32_t buffer) {
 // for the same request and store (it folds):
 //   stand-in session_search: results=<n> [<ids>] found=<n> own=<n> unreadable=<n>[ (<id>: <why>)] over=<n> no_room=<n>
 //     max=<n> size=0x<size> at=@<8 hex> -> 0x<code>[ (<why>)]
+// Task 14, the kOnline branch of XSessionSearch (wiring, compiled by t14a, run first by Task 18): the held search's
+// completion (t_held). rpo_live.h FinishSearch first (it takes the ticket; its rooms are bounded and checked there);
+// a refusal writes nothing and answers 0x80004005; otherwise the rooms are read back (rp_session.h FromRecord kPlayer),
+// the reply built (BuildSearch kPlayer, the own check by player number) and written as on the proof's path. One line:
+//   stand-in session_search: online results=<n> [<ids>] rooms=<n> unreadable=<n> max=<n> size=0x<size> at=@<8 hex>
+//     -> 0x<code>[ (<why>)]
+uint32_t SessionSearchOnline(uint32_t buffer) {
+  const uint32_t ticket = t_held;
+  session::SearchRequest r;
+  session::SearchReply reply;
+  uint32_t code = rpo::live::kRefusedResult;
+  size_t rooms = 0, unreadable = 0;
+  std::string why, ids;
+  try {
+    uint32_t finished = rpo::live::kRefusedResult;
+    const std::vector<meet::Entry> entries =
+        ticket ? rpo::live::FinishSearch(ticket, &finished) : std::vector<meet::Entry>{};
+    rooms = entries.size();
+    if (finished != 0) {
+      why = ticket ? "refused or no answer" : "not held";
+    } else if (buffer == 0 || !Readable(buffer, session::kSearchRequestSize)) {
+      code = session::kInvalidArg;
+      why = "request @" + Hex8(buffer) + " not readable";
+    } else {
+      r = session::DecodeSearch(
+          std::span<const uint8_t, session::kSearchRequestSize>(Host(buffer), session::kSearchRequestSize));
+      if (r.results_ptr == 0 || r.results_size < session::kHeaderSize ||
+          !Mapped(r.results_ptr, r.results_size, rex::memory::PageAccess::kReadWrite)) {
+        code = session::kInvalidArg;
+        why = "result buffer not writable";
+      } else {
+        std::vector<session::Session> sessions;
+        for (const meet::Entry& e : entries) {
+          std::string w;
+          if (std::optional<session::Session> one =
+                  session::FromRecord(e.id, e.record, w, session::HostForm::kPlayer)) {
+            sessions.push_back(std::move(*one));
+          } else {
+            ++unreadable;
+          }
+        }
+        reply = session::BuildSearch(r, sessions, int(rpo::live::Number()), session::HostForm::kPlayer);
+        code = reply.code;
+        if (code == session::kSuccess) {
+          std::memset(Host(r.results_ptr), 0, r.results_size);
+          std::memcpy(Host(r.results_ptr), reply.bytes.data(), reply.bytes.size());  // <= results_size bytes
+        } else {
+          why = "refused by the reply's checks";
+        }
+        for (uint64_t id : reply.ids) ids += (ids.empty() ? "" : ",") + session::IdText(id);
+      }
+    }
+  } catch (...) {  // an allocation failure never leaves through the hook (R52 m2); nothing was written to the game
+    code = session::kFail;
+    why = "internal error";
+  }
+  rp::LogLine(fmt::format("stand-in session_search: online results={} [{}] rooms={} unreadable={} max={} size={:#x} "
+                          "at=@{} -> {:#x}{}",
+                          reply.ids.size(), ids, rooms, unreadable, r.num_results, r.results_size, Hex8(r.results_ptr),
+                          code, why.empty() ? "" : " (" + why + ")"));
+  return code;
+}
+
 uint32_t SessionSearch(uint32_t buffer) {
   State& s = St();
   ThreadLine(g_search_answered, "session_search", "answered");
+  if (g_online.load(std::memory_order_relaxed)) return SessionSearchOnline(buffer);  // Task 14 (wiring)
   session::SearchRequest r;
   session::SearchReply reply;
   uint32_t code = session::kInvalidArg;
@@ -1280,7 +1435,8 @@ uint32_t SessionSearch(uint32_t buffer) {
         why = "result buffer not writable";
       } else {
         const uint32_t misses_before = t_meet_misses;
-        const std::vector<meet::Entry> entries = s.store ? s.store->FindSessions({}) : std::vector<meet::Entry>{};
+        const std::vector<meet::Entry> entries =
+            s.store ? (AssertNotOnline(), s.store->FindSessions({})) : std::vector<meet::Entry>{};
         missed = t_meet_misses - misses_before;
         if (missed != 0 && t_may_retry) {
           // review m4 (R96): a file the listing could not read; ask again at a later frame step (rp_async.h Retry, at
@@ -1327,6 +1483,14 @@ uint32_t SessionSearch(uint32_t buffer) {
 
 std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer, uint32_t) {
   State& s = St();
+  // Task 14, the kOnline branch (wiring, compiled by t14a, run first by Task 18): XSessionDelete, leave, start and end
+  // are reported to the server for the game's current room (rpo_live.h Report, fire and forget); the SDK answers them
+  // as before (no value here), on both XMsg routes (the SDK's dispatch asks this hook for either).
+  if (g_online.load(std::memory_order_relaxed) && app == session::kApp) {
+    if (const std::optional<uint8_t> type = rpo::live::ReportTypeFor(message)) {
+      rpo::live::Report(*type, rpo::live::CurrentSid());
+    }
+  }
   if (app == session::kApp) {  // Task 7 round 3b
     if (message == session::kSetContext && !s.answers.Skipped("session_context")) return SessionContext(buffer);
     if (message == session::kSetProperty && !s.answers.Skipped("session_property")) return SessionProperty(buffer);
@@ -1358,6 +1522,32 @@ std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer
   }
   if (const auto it = s.answers.xmsg.find({app, message}); it != s.answers.xmsg.end()) return it->second;
   return std::nullopt;
+}
+
+// Task 14 (wiring, compiled by t14a, run first by Task 18): the server request of a held create or search, at the call,
+// from the request's copy (`copy`, LaterHook): rpo_live.h BeginSearch, or BeginGameCreate with the create's 28 bytes,
+// the sid of the info a joiner's game filled in (its 8 bytes big-endian, read through a check) and this copy's
+// settings. A host's create whose info or nonce is not writable is not begun (no room is made that the game cannot be
+// told about). 0: nothing was begun.
+uint32_t OnlineBegin(uint32_t message, uint32_t copy) {
+  if (message == session::kSearch) return rpo::live::BeginSearch();
+  if (copy == 0 || !Readable(copy, session::kCreateRequestSize)) return 0;
+  const session::CreateRequest c =
+      session::DecodeCreate(std::span<const uint8_t, session::kCreateRequestSize>(Host(copy), session::kCreateRequestSize));
+  std::optional<uint64_t> joined;
+  if (!session::Hosts(c.flags)) {
+    if (c.info_ptr != 0 && Readable(c.info_ptr, 8)) joined = rex::memory::load_and_swap<uint64_t>(Host(c.info_ptr));
+  } else if (!Mapped(c.info_ptr, session::kInfoSize, rex::memory::PageAccess::kReadWrite) ||
+             !Mapped(c.nonce_ptr, 8, rex::memory::PageAccess::kReadWrite)) {
+    return 0;
+  }
+  session::Settings settings;
+  {
+    State& s = St();
+    std::lock_guard<std::mutex> lock(s.mu);
+    settings = s.settings;
+  }
+  return rpo::live::BeginGameCreate(c, joined, settings, Random64(), Random64()).ticket;
 }
 
 // ---- round 4: answered asynchronous messages completed later (rp_async.h) ----
@@ -1484,6 +1674,7 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
     }
     if (superseded == async::Superseded::kDropped && dropped) {
       FreeCopy(dropped->copy);
+      if (dropped->held != 0) rpo::live::Abandon(dropped->held);  // Task 14 (wiring): its ticket is Taken until done
       rp::LogLine(fmt::format("stand-in async: {:X}:{:08X} @{} (not answered) started while {:X}:{:08X} was pending; "
                               "the earlier is dropped",
                               app, message, Hex8(overlapped), dropped->app, dropped->message));
@@ -1518,6 +1709,21 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
                             "the answer refuses it",
                             app, message, Hex8(overlapped), length, need));
   }
+  // Task 14 (wiring, compiled by t14a, run first by Task 18): under online a create or a search is HELD: begun now
+  // through the server (rpo_live.h), with no lock of the stand-in held, and completed by the frame step when its reply
+  // is in or at HeldUntil (rp_async.h TakeDue with rpo::live::Ready). No ticket: refused now (R87, R91).
+  //   stand-in async refused: FB:<message> @<overlapped> online: no request to the server -> 0x80004005
+  if (g_online.load(std::memory_order_relaxed) && app == session::kApp &&
+      (message == session::kCreate || message == session::kSearch)) {
+    r.held = OnlineBegin(message, r.copy);
+    if (r.held == 0) {
+      FreeCopy(r.copy);
+      rp::LogLine(fmt::format("stand-in async refused: {:X}:{:08X} @{} online: no request to the server -> {:#x}", app,
+                              message, Hex8(overlapped), async::kRefused));
+      return async::kRefused;
+    }
+    r.held_until_ms = rpo::live::HeldUntil(r.held);
+  }
   std::optional<async::Request> dropped;
   async::Added added;
   size_t size;
@@ -1532,12 +1738,14 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
   }
   if (added == async::Added::kRefused) {
     FreeCopy(r.copy);
+    if (r.held != 0) rpo::live::Abandon(r.held);  // Task 14 (wiring)
     rp::LogLine(fmt::format("stand-in async refused: {:X}:{:08X} @{} {} pending -> {:#x}", app, message,
                             Hex8(overlapped), size, async::kRefused));
     return async::kRefused;
   }
   if (added == async::Added::kReplaced && dropped) {
     FreeCopy(dropped->copy);
+    if (dropped->held != 0) rpo::live::Abandon(dropped->held);  // Task 14 (wiring)
     rp::LogLine(fmt::format("stand-in async: {:X}:{:08X} @{} started again while pending; the earlier {:X}:{:08X} is "
                             "dropped",
                             app, message, Hex8(overlapped), dropped->app, dropped->message));
@@ -1560,13 +1768,16 @@ void Complete(const async::Request& r, uint32_t frame) {
   State& s = St();
   // Review m4 (R96): the search may ask again (rp_async.h Retry) while its retries are below kMaxRetries; the
   // look-around fix round (B4): so may the stats read (StatsRead asks only when the store reported "unreadable: retry")
-  t_may_retry = ((r.app == session::kApp && r.message == session::kSearch) ||
-                 (r.app == stats::kApp && r.message == stats::kMessage)) &&
-                r.retries < async::kMaxRetries;
+  // Task 14 (R81, R83 (b); wiring): a held request never asks again (rpo_live.h MayAskAgain), so it never reaches Retry:
+  // its answer (FinishGameCreate / FinishSearch through t_held) decides it, once
+  t_may_retry = rpo::live::MayAskAgain(r, (r.app == session::kApp && r.message == session::kSearch) ||
+                                              (r.app == stats::kApp && r.message == stats::kMessage));
   t_retries = r.retries;
   t_retry = false;
   t_call_frame = r.call_frame;  // Task 11: the stats write's and flush's "started=" (StartedFrame)
+  t_held = r.held;              // Task 14 (wiring): the ticket the online answers finish
   uint32_t code = XmsgHook(r.app, r.message, r.copy, r.length).value_or(async::kRefused);
+  t_held = 0;
   t_call_frame.reset();
   const bool again = t_retry;
   t_may_retry = t_retry = false;
@@ -1702,14 +1913,20 @@ bool CancelHook(uint32_t overlapped) {
   }
   if (!r) return true;
   FreeCopy(r->copy);
+  if (r->held != 0) rpo::live::Abandon(r->held);  // Task 14 (wiring): its ticket is Taken until done
   rp::LogLine(fmt::format("stand-in async cancelled: {:X}:{:08X} @{} +{} frames -> {:#x}{}", r->app, r->message,
                           Hex8(overlapped), doa4::intro_skip::Frames() - r->call_frame, c.result, why));
   return true;
 }
 
 // The socket mapping (built-in answer socket, never skipped): rp_rules.h AnswerAddress decides; the bind's host port
-// is kept for the socket line (AfterHook).
+// is kept for the socket line (AfterHook). Task 14, the kOnline branch: rpo_net.h AnswerAddress (bind: 127.0.0.1 port
+// 0; sendto and recvfrom: no answer).
 xam::LiveAddress AddressHook(xam::LiveRoute route, xam::LiveEndpoint e) {
+  if (g_online.load(std::memory_order_relaxed)) {  // wiring, compiled by t14a, run first by Task 18
+    const rpo::net::Address o = rpo::net::AnswerAddress(rpo::net::Route(int(route)), e);
+    return xam::LiveAddress{xam::LiveAddressKind(int(o.kind)), o.endpoint};
+  }
   const AddressAnswer a = AnswerAddress(int(route), Endpoint{e.address, e.port}, St().index);
   if (route == xam::LiveRoute::kBind && a.kind == AddressKind::kUse) t_bound_port = a.endpoint.port;
   return xam::LiveAddress{xam::LiveAddressKind(int(a.kind)), xam::LiveEndpoint{a.endpoint.address, a.endpoint.port}};
@@ -1890,14 +2107,14 @@ void Install(const Switch& sw) {
     s.stats_empty = sw.stats_empty;
     s.putter = new session::Putter([](uint64_t id, const meet::Record& record) {
       meet::Store* store = St().store;
-      return store ? store->PutSession(id, record) : meet::Status{false, "no store"};
+      return store ? (AssertNotOnline(), store->PutSession(id, record)) : meet::Status{false, "no store"};
     });
     // Round 3b, second half: the QoS data's put (R94), its record rp_net.h QosRecord
     s.qos_putter = new session::Putter([](uint64_t id, const meet::Record& record) {
       meet::Store* store = St().store;
       const std::optional<std::vector<uint8_t>> bytes = net::QosFromRecord(record);
       if (!bytes) return meet::Status{false, "not a QoS record"};
-      return store ? store->PutQos(id, *bytes) : meet::Status{false, "no store"};
+      return store ? (AssertNotOnline(), store->PutQos(id, *bytes)) : meet::Status{false, "no store"};
     });
     s.ping = uint32_t(sw.ping_ms);
     if (online) g_online.store(true, std::memory_order_release);  // before g_on: no hook runs yet (before guest code)
@@ -1936,6 +2153,7 @@ void Install(const Switch& sw) {
   // before guest code, with State::mu released above and State::overlapped_mu never taken by Install (R92). One line:
   //   stand-in meet: removed <n> session(s) of copy <k> at start
   if (s.store) {
+    AssertNotOnline();
     const int removed = s.store->RemoveSessionsOfHost(uint32_t(s.index));
     rp::LogLine(fmt::format("stand-in meet: removed {} session(s) of copy {} at start", removed, s.index));
   }
@@ -1948,7 +2166,8 @@ void Install(const Switch& sw) {
   }
   REXLOG_INFO("[doa4][RP] stand-in: {}", given);
   REXLOG_INFO("[doa4][RP] meet: {}", s.store  ? "store opened on DOA4_RP_DIR"
-                                     : online ? "no store (DOA4_RP=online: every store answer is a refusal or no row)"
+                                     : online ? "no store (DOA4_RP=online: rooms through the server; stats still a "
+                                                "refusal or no row until Task 16)"
                                               : "no store (it could not be opened)");
   if (online) {
     REXLOG_INFO("[doa4][RP] sign-in order: by the start (online: state 2, Live connection at the first listener; "
@@ -1983,6 +2202,10 @@ void OnFrame(uint8_t*) {
       rp::LogLine(fmt::format("diag thread frame_step on {:#x}", ThreadNumber()));
     }
   }
+  // Task 14 (wiring, compiled by t14a, run first by Task 18): the rooms' frame step (pushes, heartbeat, re-join, late
+  // replies, RTT_REPORT), with no lock of the stand-in held, before the held requests are taken below
+  const bool online = g_online.load(std::memory_order_relaxed);
+  if (online) rpo::live::OnFrame(async::NowMs());
   {
     std::lock_guard<std::mutex> lock(s.mu);
     if (g_online_order_pending) {
@@ -1992,7 +2215,12 @@ void OnFrame(uint8_t*) {
       s.live = LiveConnection(rpo::live::Online() ? SigninOrder::kBoot : SigninOrder::kNever, false);
     }
     // round 4: empty unless taken; Task 11: the clock for held requests (none exists under kOn, so kOn is unchanged)
-    if (g_on.load(std::memory_order_relaxed)) complete = s.pending.TakeDue(frame, async::NowMs());
+    // Task 14 (wiring): under online a held request is also due when rpo::live::Ready says its reply is in (R83 (d):
+    // Ready reads the client's state only; the order is State::mu -> the client's mutex, never the other way)
+    if (g_on.load(std::memory_order_relaxed)) {
+      complete = online ? s.pending.TakeDue(frame, async::NowMs(), rpo::live::Ready)
+                        : s.pending.TakeDue(frame, async::NowMs());
+    }
     if (g_on.load(std::memory_order_relaxed)) {
       due = s.schedule.Due(doa4::intro_skip::Frames());  // {0xA/1, 9/0} or empty
       if (!due.empty()) {
