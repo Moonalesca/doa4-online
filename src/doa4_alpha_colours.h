@@ -115,10 +115,12 @@ inline void Install(const ByModel& by_model, const std::array<std::string, 256>&
   detail::InstalledFlag().store(true, std::memory_order_release);
 }
 inline bool Installed() { return detail::InstalledFlag().load(std::memory_order_acquire); }
-// The slot name of a model's row ("alpha_red"), empty for a model with none.
-inline std::string RowName(uint32_t model) {
-  return Installed() && model < 256 ? detail::State().names[model] : std::string();
+// The slot name of a model's row ("alpha_red") in `rows`, empty for a model with none or when `rows` is not installed.
+inline std::string RowName(const Rows& rows, uint32_t model) {
+  return rows.installed && model < 256 ? rows.names[model] : std::string();
 }
+// The slot name of a model's row ("alpha_red"), empty for a model with none.
+inline std::string RowName(uint32_t model) { return Installed() ? RowName(detail::State(), model) : std::string(); }
 
 // The load slot player `p`'s draws use, read as sub_8234FCB0 / sub_8234F9A8 read it.
 inline uint32_t SlotForPlayer(const GuestBytes& g, uint32_t p) {

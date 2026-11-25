@@ -1,6 +1,6 @@
 // Host test for the colour generator: src/doa4_colourgen_alpha.cpp (the Alpha-152 effect recolour),
-// src/doa4_colourgen_spartan.cpp (the Spartan-458 armour repaint, MakeSpartan, Make) and src/doa4_colourgen_dxt.cpp
-// (DXT1 and tiling). Built and run by run_colourgen_test.bat under the converter's floating-point flags.
+// src/doa4_colourgen_spartan.cpp (the Spartan-458 armour repaint, MakeSpartan, Make), src/doa4_colourgen_dxt.cpp
+// (DXT1 and tiling) and src/doa4_colourgen_light.cpp (the Alpha-152 teleport light recolour). Built and run by run_colourgen_test.bat under the converter's floating-point flags.
 //
 // Groups:
 //   alpha_exhaustive        SHA-1 of AlphaRecolour565 over all 65,536 inputs, per recipe, equals kAlphaPin
@@ -27,22 +27,36 @@
 //   make_by_name            the seven slot names give their recipe's output; other names refuse
 //   source_table            cg::kSources agrees with colour_costumes::Slots() (names, order, stand-in files) and with
 //                           the chrthree.afs numbering; Make accepts every Slots() name on its kind's synthetic source
-//   real_files              gated on DOA4_SUITS_GAME_DIR (the game folder holding chrthree.afs, read only): each
+//   light_exhaustive        SHA-1 of RecolourLightDxt1 over 327,680 synthetic DXT1 blocks, per recipe, equals kLightPin
+//                           (colourgen_pins.h: the reference efc_recolour.py's own block rule on the same set)
+//   light_samples           one literal block per case (four-colour kept, swapped, equal after the recolour with blue
+//                           < 31 and = 31, three-colour kept, swapped, c0 == c1, all zero) and recipe; each recipe's
+//                           eight blocks again in one call
+//   light_refusals          size 7, size 9, a recipe with hue 361: false and the buffer unchanged, beside the accepted
+//                           control (size 8, kAlphaRed) that changes the same bytes
+//   light_recipe_names      AlphaRecipeFor: the three Alpha names give their recipes and Make's file; every Slots() row of
+//                           character 16 has a recipe; other names (a trailing space, a Spartan name, a prefix, an
+//                           embedded NUL) give nullopt
+//   real_files             gated on DOA4_SUITS_GAME_DIR (the game folder holding chrthree.afs, read only): each
 //                           slot's retail source entry has kSources' size and SHA-1, and Make of it has Slots()' size
 //                           and SHA-1; then the seven again on four threads, byte-equal. Unset: SKIPPED (one skipped
 //                           section); set but unreadable: one failed check. Prints time lines (never asserted). On a
 //                           SHA-1 miss, with DOA4_COLOURGEN_APPROVED_DIR (a folder of <slot>.tpr) set, "diag" lines
-//                           compare the made file with the approved one (no check).
+//                           compare the made file with the approved one (no check). First the teleport light: cmn.afs
+//                           entry 2 (efc0.tpr), textures 0 and 1 checked for layout and recoloured with each recipe;
+//                           with DOA4_TPC_LIGHT_OUT set the six outputs are written there for compare_light.py.
 //   make_perturbed_fp       Make on a worker thread whose rounding and denormal modes were changed: the same bytes,
 //                           and the worker keeps the state it set
-//   real_make_missing       gated on DOA4_SUITS_GAME_DIR and DOA4_COLOURGEN_UD (a test user-data folder; the game
+//   light_perturbed_fp      the same for RecolourLightDxt1 (kLightPin's set, kAlphaRed): main() holds an FpEnvGuard,
+//                           so only a worker can see a recolour run outside num::RunUnderConvertEnv
+//   real_make_missing      gated on DOA4_SUITS_GAME_DIR and DOA4_COLOURGEN_UD (a test user-data folder; the game
 //                           folder set and this one unset or not creatable: one failed check):
 //                           colour_costumes::MakeMissing makes the seven files into
 //                           <DOA4_COLOURGEN_UD>/colourgen_make_test/colour_costumes, Load serves them, a second
 //                           call touches nothing, two deleted files are made again; only
 //                           <DOA4_COLOURGEN_UD>/colourgen_make_test is removed (at the start and at the end)
 // Every group prints its run time. No byte of any game file is stored; only real_make_missing writes files (into its
-// own folder, removed when it ends). The last four lines:
+// own folder, removed when it ends) and real_files' light part (only with DOA4_TPC_LIGHT_OUT set). The last four lines:
 // GREEN-SITES and RED-SITES (check lines that ran without and with a failure: the mutation probe census),
 // "skipped sections: K", then "PASSED: N checks, 0 failures" or "FAILED: N checks, M failures".
 
@@ -1532,6 +1546,144 @@ static void TestSourceTable() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// The teleport light: RecolourLightDxt1 and AlphaRecipeFor. Expected values (kLightPin, kLightSample) come from the
+// private reference efc_recolour.py (its recolour565 and remap, and its build() rule for DXT1 blocks) through
+// colourgen_pins.h; the block sets are synthetic. A block here is 8 bytes in the file's byte order: c0 and c1
+// big-endian, then the four index bytes (an index word below is those four bytes read big-endian).
+// ---------------------------------------------------------------------------------------------------------------
+
+static void PutLightBlock(uint8_t* p, uint16_t c0, uint16_t c1, uint32_t idx) {
+  p[0] = uint8_t(c0 >> 8), p[1] = uint8_t(c0 & 0xFF), p[2] = uint8_t(c1 >> 8), p[3] = uint8_t(c1 & 0xFF);
+  p[4] = uint8_t(idx >> 24), p[5] = uint8_t(idx >> 16), p[6] = uint8_t(idx >> 8), p[7] = uint8_t(idx);
+}
+
+static std::string Hex8(const uint8_t* p) {
+  char s[24];
+  std::snprintf(s, sizeof s, "%02X%02X %02X%02X %02X%02X%02X%02X", p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+  return s;
+}
+
+static std::span<uint8_t> MutSp(Bytes& b, size_t n) { return std::span<uint8_t>(b.data(), n); }
+
+// kLightPin's set: c0 = 0..65535 outer, c1 inner over 0x0000, c0 - 1, c0, c0 + 1, 0xFFFF (mod 2**16), index bytes
+// E4 E4 E4 E4. Its c1 = c0 + 1 rows are three-colour blocks, c1 = c0 - 1 four-colour ones, c1 = c0 equal endpoints.
+static constexpr size_t kLightSetBlocks = 65536 * 5;
+
+static Bytes LightSet() {
+  Bytes b(kLightSetBlocks * 8);
+  size_t k = 0;
+  for (uint32_t c0 = 0; c0 < 65536; ++c0)
+    for (const uint32_t c1 : {0u, (c0 - 1) & 0xFFFFu, c0, (c0 + 1) & 0xFFFFu, 0xFFFFu})
+      PutLightBlock(b.data() + 8 * k++, uint16_t(c0), uint16_t(c1), 0xE4E4E4E4u);
+  return b;
+}
+
+static void TestLightExhaustive() {
+  Group("light_exhaustive");
+  const Bytes in = LightSet();
+  CK(in.size() == kLightSetBlocks * 8);
+  for (int i = 0; i < 3; ++i) {
+    Bytes w = in;
+    const bool ok = cg::RecolourLightDxt1(MutSp(w, w.size()), kRecipes[i]);
+    size_t changed = 0;
+    for (size_t k = 0; k < w.size(); k += 8) changed += !std::equal(w.begin() + k, w.begin() + k + 8, in.begin() + k);
+    const std::string got = Sha1(w);
+    CKF(ok, "%s: refused the set", kRecipeNames[i]);
+    CKF(got == colourgen_pins::kLightPin[i], "%s: sha1 %s, pin %s (%zu of %zu blocks changed)", kRecipeNames[i],
+        got.c_str(), colourgen_pins::kLightPin[i], changed, kLightSetBlocks);
+  }
+}
+
+// One block per case and recipe (colourgen_pins.h names the case of each); then each recipe's blocks again in one
+// call, so a walk that does not step 8 bytes at a time shows.
+static void TestLightSamples() {
+  Group("light_samples");
+  CK(colourgen_pins::kLightSampleCount == 24);
+  Bytes all[3], want_all[3];
+  for (const colourgen_pins::LightSample& s : colourgen_pins::kLightSample) {
+    const bool known = s.recipe < 3;
+    CKF(known, "%s: recipe %u is not an Alpha recipe", s.what, unsigned(s.recipe));
+    if (!known) continue;
+    Bytes b(8), want(8);
+    PutLightBlock(b.data(), s.c0, s.c1, s.idx);
+    PutLightBlock(want.data(), s.n0, s.n1, s.nidx);
+    all[s.recipe].insert(all[s.recipe].end(), b.begin(), b.end());
+    want_all[s.recipe].insert(want_all[s.recipe].end(), want.begin(), want.end());
+    const bool ok = cg::RecolourLightDxt1(MutSp(b, 8), kRecipes[s.recipe]);
+    CKF(ok && b == want, "%s %s: %04X %04X %08X -> %s (returned %d), the reference's %s", kRecipeNames[s.recipe],
+        s.what, unsigned(s.c0), unsigned(s.c1), unsigned(s.idx), Hex8(b.data()).c_str(), int(ok),
+        Hex8(want.data()).c_str());
+  }
+  for (int i = 0; i < 3; ++i) {
+    const bool ok = cg::RecolourLightDxt1(MutSp(all[i], all[i].size()), kRecipes[i]);
+    CKF(ok && all[i].size() == 64 && all[i] == want_all[i], "%s: the eight blocks in one call (%zu bytes, returned %d)",
+        kRecipeNames[i], all[i].size(), int(ok));
+  }
+}
+
+// Refusals: each input differs from the accepted control in one property (size 7, size 9, hue 361). The block is one
+// kAlphaRed changes (the control shows it), so "unchanged" can only mean "refused"; byte 8 is a byte after the block.
+static void TestLightRefusals() {
+  Group("light_refusals");
+  Bytes base(9);
+  PutLightBlock(base.data(), 0x1AAA, 0x129D, 0xE41B4EB1u);  // light_samples' red "four swapped" input
+  base[8] = 0x5A;
+  {
+    Bytes b = base;
+    const bool ok = cg::RecolourLightDxt1(MutSp(b, 8), cg::kAlphaRed);
+    CKF(ok && !std::equal(b.begin(), b.begin() + 8, base.begin()) && b[8] == base[8],
+        "control (size 8, kAlphaRed): returned %d, block %s", int(ok), Hex8(b.data()).c_str());
+  }
+  for (const size_t n : {size_t(7), size_t(9)}) {
+    Bytes b = base;
+    const bool ok = cg::RecolourLightDxt1(MutSp(b, n), cg::kAlphaRed);
+    CKF(!ok && b == base, "size %zu: returned %d, block %s", n, int(ok), Hex8(b.data()).c_str());
+  }
+  cg::AlphaRecipe hue361 = cg::kAlphaRed;
+  hue361.hue = 361.0;
+  CK(!cg::AlphaRecipeInDomain(hue361) && cg::AlphaRecipeInDomain(cg::kAlphaRed));
+  {
+    Bytes b = base;
+    const bool ok = cg::RecolourLightDxt1(MutSp(b, 8), hue361);
+    CKF(!ok && b == base, "hue 361 (size 8): returned %d, block %s", int(ok), Hex8(b.data()).c_str());
+  }
+  {
+    Bytes b = base;
+    const bool ok = cg::RecolourLightDxt1(MutSp(b, 0), cg::kAlphaRed);
+    CKF(ok && b == base, "size 0: returned %d", int(ok));
+  }
+}
+
+// AlphaRecipeFor: the three names give their recipes (and the made file equals Make by that name); other names give
+// nothing, a name with a trailing space or a string that only starts with a name among them.
+static void TestLightRecipeNames() {
+  Group("light_recipe_names");
+  static const char* const kNames[3] = {"alpha_red", "alpha_blue", "alpha_lilac"};
+  const Bytes src = Pack(GoodLayout());
+  for (int i = 0; i < 3; ++i) {
+    const std::optional<cg::AlphaRecipe> r = cg::AlphaRecipeFor(kNames[i]);
+    CKF(r.has_value() && r->hue == kRecipes[i].hue && r->spread == kRecipes[i].spread && r->sat == kRecipes[i].sat,
+        "%s: %s", kNames[i], r ? "another recipe" : "nullopt");
+    const std::optional<Bytes> direct = r ? cg::MakeAlpha(Sp(src), *r, nullptr) : std::nullopt;
+    const std::optional<Bytes> by_name = cg::Make(kNames[i], Sp(src), nullptr);
+    CKF(direct.has_value() && by_name.has_value() && *direct == *by_name, "%s: MakeAlpha(src, *AlphaRecipeFor) %s Make",
+        kNames[i], direct ? "differs from" : "missing beside");
+  }
+  // one name-to-recipe table (ruling TC30): every Alpha slot of the real slot table has a recipe
+  for (const doa4::colour_costumes::SlotDef& d : doa4::colour_costumes::Slots()) {
+    if (d.character != 16) continue;
+    CKF(cg::AlphaRecipeFor(d.name).has_value(), "Slots() row %s has no Alpha recipe", d.name);
+  }
+  for (const std::string_view bad : {std::string_view("alpha_red "), std::string_view("spartan_h3_pink"),
+                                     std::string_view(" alpha_red"), std::string_view("Alpha_Red"),
+                                     std::string_view("alpha_re"), std::string_view("alpha_redx"), std::string_view(""),
+                                     std::string_view("alpha_green"), std::string_view("alpha_red\0x", 11)}) {
+    const std::string shown(bad.begin(), bad.end());
+    CKF(!cg::AlphaRecipeFor(bad).has_value(), "'%s' (%zu bytes) gave a recipe", shown.c_str(), bad.size());
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // real_files: the seven slots made from the retail chrthree.afs (gated on DOA4_SUITS_GAME_DIR), each source entry
 // checked against kSources before Make sees it, each result against Slots()' size and SHA-1 (the gate); a second pass
 // on four threads must give the same bytes. Nothing is written; the made files live in memory only.
@@ -1690,6 +1842,98 @@ static std::optional<Bytes> WorkerMake(size_t i, const char* name, std::span<con
   return cg::Make(name, src, why);
 }
 
+// The teleport light on the retail efc0.tpr (cmn.afs entry 2, read only): textures 0 and 1 (fetch words read as
+// efc_recolour.py build() reads them) must be one-level tiled 16-bit-swapped DXT1, 128x128 and 128x256; a copy of each
+// is recoloured with each Alpha recipe (accepted, and changed). With DOA4_TPC_LIGHT_OUT set (only ever
+// ou_runs/tpc_light/cpp, outside every repository) the six outputs are written there as <recipe>_tex<k>.bin for
+// ou_runs/colourgen/ref/compare_light.py, which runs the reference on the same entry and compares byte for byte.
+// Prints the entry's SHA-1 and the time to recolour one pair (never asserted).
+static void RealLightBody(const fs::path& game) {
+  const fs::path afs_path = game / "cmn.afs";
+  const std::shared_ptr<doa4::afs::FileSource> archive = doa4::afs::FileSource::Open(afs_path);
+  std::optional<doa4::afs::Toc> toc;
+  std::string toc_why;
+  if (archive) toc = doa4::afs::ReadToc(*archive, &toc_why);
+  const bool usable = archive && toc && toc->count > 2;
+  CKF(usable, "light: %s cannot be read: %s", PathText(afs_path).c_str(),
+      !archive ? "cannot be opened" : !toc ? toc_why.c_str() : "fewer than 3 entries");
+  if (!usable) return;
+  Bytes e(toc->sizes[2], 0);
+  const bool read_ok = archive->Read(toc->offsets[2], e.data(), e.size());
+  CKF(read_ok, "light: cmn.afs entry 2 (%zu bytes) cannot be read", e.size());
+  if (!read_ok) return;
+  std::printf("   light: cmn.afs entry 2 %zu bytes SHA-1 %s\n", e.size(), Sha1(e).c_str());
+  const tp::Xpr x = tp::Xpr::Parse(Sp(e));
+  CK(x.hs.has_value());
+  if (!x.hs) return;
+  const uint64_t data0 = 12ull + *x.hs;
+  const std::vector<size_t> tex = x.OfType(tp::MakeFourcc("TX2D"));
+  CKF(tex.size() == 180, "light: efc0.tpr has %zu textures, not 180", tex.size());
+  if (tex.size() < 2) return;
+  static const uint32_t kW[2] = {128, 128}, kH[2] = {128, 256};
+  uint64_t start[2] = {}, bytes[2] = {};
+  bool layout_ok = true;
+  for (int k = 0; k < 2; ++k) {
+    const std::array<uint32_t, 6> fc = tp::TexFc(x.res[tex[size_t(k)]].blob);
+    const uint32_t fmt = fc[1] & 0x3F, endian = (fc[1] >> 6) & 3, tiled = (fc[0] >> 31) & 1;
+    const uint32_t w = (fc[2] & 0x1FFF) + 1, h = ((fc[2] >> 13) & 0x1FFF) + 1;
+    const uint32_t base = fc[1] & 0xFFFFF000u, mip_addr = fc[5] & 0xFFFFF000u;
+    start[k] = data0 + base;
+    bytes[k] = uint64_t(w / 4) * (h / 4) * 8;
+    const bool ok = fmt == 0x12 && endian == 1 && tiled == 1 && mip_addr == 0 && w == kW[k] && h == kH[k] &&
+                    start[k] + bytes[k] <= e.size();
+    CKF(ok, "light: texture %d: format 0x%X endian %u tiled %u mip 0x%X %ux%u, blocks at 0x%llX + %llu of %zu", k, fmt,
+        endian, tiled, mip_addr, w, h, static_cast<unsigned long long>(start[k]),
+        static_cast<unsigned long long>(bytes[k]), e.size());
+    layout_ok = layout_ok && ok;
+  }
+  if (!layout_ok) return;
+  const std::optional<fs::path> out = EnvPath(L"DOA4_TPC_LIGHT_OUT");
+  if (out) std::filesystem::create_directories(*out);
+  for (int i = 0; i < 3; ++i)
+    for (int k = 0; k < 2; ++k) {
+      const auto first = e.begin() + std::ptrdiff_t(start[k]);
+      const Bytes src(first, first + std::ptrdiff_t(bytes[k]));
+      Bytes b = src;
+      const bool ok = cg::RecolourLightDxt1(MutSp(b, b.size()), kRecipes[i]);
+      CKF(ok && b != src, "light: %s texture %d: returned %d, %s", kRecipeNames[i], k, int(ok),
+          b == src ? "unchanged" : "changed");
+      if (!out) continue;
+      const fs::path p = *out / (std::string(kRecipeNames[i]) + "_tex" + std::to_string(k) + ".bin");
+      std::ofstream f(p, std::ios::binary | std::ios::trunc);
+      f.write(reinterpret_cast<const char*>(b.data()), std::streamsize(b.size()));
+      f.close();
+      CKF(!f.fail(), "light: cannot write %s", PathText(p).c_str());
+      std::printf("   light: wrote %s (%zu bytes)\n", PathText(p).c_str(), b.size());
+    }
+  // the time to recolour one pair (textures 0 and 1: 3,072 blocks), kAlphaRed, 21 calls: the first and the median
+  const auto first0 = e.begin() + std::ptrdiff_t(start[0]);
+  const auto first1 = e.begin() + std::ptrdiff_t(start[1]);
+  const Bytes s0(first0, first0 + std::ptrdiff_t(bytes[0])), s1(first1, first1 + std::ptrdiff_t(bytes[1]));
+  std::vector<double> ms;
+  for (int rep = 0; rep < 21; ++rep) {
+    Bytes b0 = s0, b1 = s1;
+    const auto t0 = std::chrono::steady_clock::now();
+    cg::RecolourLightDxt1(MutSp(b0, b0.size()), cg::kAlphaRed);
+    cg::RecolourLightDxt1(MutSp(b1, b1.size()), cg::kAlphaRed);
+    ms.push_back(Secs(t0, std::chrono::steady_clock::now()) * 1000.0);
+  }
+  const double first_ms = ms[0];
+  std::sort(ms.begin(), ms.end());
+  std::printf("   time light pair (%llu blocks): first %.3f ms, median %.3f ms, min %.3f ms, max %.3f ms of 21\n",
+              static_cast<unsigned long long>((bytes[0] + bytes[1]) / 8), first_ms, ms[10], ms[0], ms[20]);
+}
+
+static void RealLight(const fs::path& game) {
+  try {
+    RealLightBody(game);
+  } catch (const std::exception& ex) {
+    CKF(false, "light: threw %s", ex.what());
+  } catch (...) {
+    CKF(false, "light: threw an unknown exception");
+  }
+}
+
 static void TestRealFiles() {
   Group("real_files");
   const std::optional<fs::path> game = EnvPath(L"DOA4_SUITS_GAME_DIR");
@@ -1698,6 +1942,7 @@ static void TestRealFiles() {
     ++g_skipped;
     return;
   }
+  RealLight(*game);
   const fs::path afs_path = *game / "chrthree.afs";
   const std::string afs_text = PathText(afs_path);
   const std::shared_ptr<doa4::afs::FileSource> archive = doa4::afs::FileSource::Open(afs_path);
@@ -1898,6 +2143,61 @@ static void TestMakePerturbedFp() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// light_perturbed_fp (always on): RecolourLightDxt1 on kLightPin's set with kAlphaRed, on a plain worker and on a worker
+// whose rounding and denormal modes were changed first (as make_perturbed_fp; the teleport light is recoloured on a
+// game thread): both give the reference's bytes (kLightPin), and the bent worker's control state after the call is
+// the state it set. main() holds an FpEnvGuard for the whole run, so only a worker can see a recolour that runs outside
+// num::RunUnderConvertEnv. The positive control (1/3 and a denormal product) shows the perturbation took effect.
+// ---------------------------------------------------------------------------------------------------------------
+
+static void TestLightPerturbedFp() {
+  Group("light_perturbed_fp");
+#if defined(_M_X64) || defined(__x86_64__)
+  const Bytes in = LightSet();
+  struct Out {
+    Bytes b;
+    bool ok = false;
+    unsigned set = 0, after = 0, cw_set = 0, cw_after = 0;
+    float third = 0, tiny = 0;
+  };
+  Out plain, bent;
+  auto worker = [&in](Out* o, bool perturb) {
+    if (perturb) {
+      unsigned int cw = 0;
+      _controlfp_s(&cw, _RC_CHOP, _MCW_RC);  // rounding toward zero
+      _mm_setcsr(_mm_getcsr() | 0x8040);     // flush-to-zero (bit 15) and denormals-are-zero (bit 6)
+    }
+    volatile float one = 1.0f, three = 3.0f, small = 1e-39f, unit = 1.0f;
+    o->third = one / three;
+    o->tiny = small * unit;
+    o->b = in;
+    o->set = _mm_getcsr();
+    _controlfp_s(&o->cw_set, 0, 0);
+    o->ok = cg::RecolourLightDxt1(MutSp(o->b, o->b.size()), cg::kAlphaRed);
+    o->after = _mm_getcsr();
+    _controlfp_s(&o->cw_after, 0, 0);
+  };
+  std::thread(worker, &plain, false).join();
+  std::thread(worker, &bent, true).join();
+  const unsigned kControl = 0xFFC0;  // MXCSR without its six status flags
+  CKF((bent.set & 0xE040) == 0xE040 && (plain.set & 0xE040) == 0, "MXCSR set: bent 0x%X plain 0x%X", bent.set, plain.set);
+  CKF(std::bit_cast<uint32_t>(bent.third) != std::bit_cast<uint32_t>(plain.third), "1/3: bent 0x%08X plain 0x%08X",
+      std::bit_cast<uint32_t>(bent.third), std::bit_cast<uint32_t>(plain.third));
+  CKF(bent.tiny == 0.0f && plain.tiny != 0.0f, "denormal product: bent %g plain %g", double(bent.tiny), double(plain.tiny));
+  const std::string sp = Sha1(plain.b), sb = Sha1(bent.b);
+  CKF(plain.ok && sp == colourgen_pins::kLightPin[0], "plain worker: returned %d, sha1 %s, pin %s", int(plain.ok),
+      sp.c_str(), colourgen_pins::kLightPin[0]);
+  CKF(bent.ok && sb == colourgen_pins::kLightPin[0], "bent worker: returned %d, sha1 %s, pin %s", int(bent.ok),
+      sb.c_str(), colourgen_pins::kLightPin[0]);
+  CKF((bent.after & kControl) == (bent.set & kControl), "after the recolour: MXCSR 0x%X, set 0x%X", bent.after, bent.set);
+  CKF(bent.cw_after == bent.cw_set && bent.cw_set != plain.cw_set, "control word: bent 0x%X then 0x%X, plain 0x%X",
+      bent.cw_set, bent.cw_after, plain.cw_set);
+#else
+  std::printf("light_perturbed_fp: not an x86-64 build, nothing to perturb\n");
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // real_make_missing: gated on DOA4_SUITS_GAME_DIR as real_files is (unset: this group prints SKIPPED and adds no
 // skipped section of its own), plus DOA4_COLOURGEN_UD, a test user-data folder (game folder set but this unset or not
 // creatable: one failed check). colour_costumes::MakeMissing with the real slot table, MakeDefs(), Make, the folder's
@@ -2074,8 +2374,13 @@ int main() {
   RunGroup(TestMakeSpartanRefusals, "make_spartan_refusals");
   RunGroup(TestMakeByName, "make_by_name");
   RunGroup(TestSourceTable, "source_table");
+  RunGroup(TestLightExhaustive, "light_exhaustive");
+  RunGroup(TestLightSamples, "light_samples");
+  RunGroup(TestLightRefusals, "light_refusals");
+  RunGroup(TestLightRecipeNames, "light_recipe_names");
   RunGroup(TestRealFiles, "real_files");
   RunGroup(TestMakePerturbedFp, "make_perturbed_fp");
+  RunGroup(TestLightPerturbedFp, "light_perturbed_fp");
   RunGroup(TestRealMakeMissing, "real_make_missing");
   std::printf("   (all groups: %.2f s)\n",
               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());

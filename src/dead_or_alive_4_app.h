@@ -69,6 +69,7 @@
 #include "doa4_alpha_colours.h"
 #include "doa4_alpha_select.h"
 #include "doa4_move_guard.h"
+#include "doa4_teleport_light.h"
 #include "doa4_net_overlay.h"
 #include "doa4_online_view.h"
 #include "doa4_photo_hook.h"
@@ -2742,6 +2743,28 @@ class DeadOrAlive4App : public rex::ReXApp {
       const uint32_t block = memory->SystemHeapAlloc(doa4::move_guard::kEmptyBlockSize);
       if (block) doa4::move_guard::FillEmptyRecord(block, [this](uint32_t a, uint8_t v) { guest_.Write(a, v); });
       doa4::move_guard::Install(block);
+    }
+    {  // Alpha-152's teleport light block (doa4_teleport_light.h, plan D2 / ruling TC19): in every process, never
+       // conditional on colour rows, the lowest free vE range bottom-up (0xE0FFF000 = physical 0x01000000 expected, just
+       // above the SDK's GPU writeback); the game allocates top-down there. A failed reservation installs nothing.
+      namespace tl = doa4::teleport_light;
+      rex::memory::BaseHeap* heap = memory->LookupHeapByType(true, 4096);
+      uint32_t address = 0;
+      const bool ok = heap && heap->AllocRange(0xE0000000u, 0xFFCFFFFFu, tl::kBlockBytes, 4096,
+                                               rex::memory::kMemoryAllocationReserve |
+                                                   rex::memory::kMemoryAllocationCommit,
+                                               rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite,
+                                               false, &address);
+      if (ok && address) {
+        const uint32_t physical = memory->GetPhysicalAddress(address);
+        tl::InstallBlock(address, physical);
+        REXLOG_INFO("[doa4][COLOURS] teleport light: block {:#010x} physical {:#010x} size {:#x} ({} sets)", address,
+                    physical, tl::kBlockBytes, tl::kMaxLightSets);
+      } else {
+        REXLOG_WARN("[doa4][COLOURS] teleport light: Part C off: the block of {:#x} bytes could not be reserved in vE "
+                    "({}); the teleport light stays the game's",
+                    tl::kBlockBytes, heap ? "no free range" : "no vE heap");
+      }
     }
     guest_ready_ = true;
     const auto& tweaks = doa4::tweaks::AllTweaks();

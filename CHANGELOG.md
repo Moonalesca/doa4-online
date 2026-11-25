@@ -3,6 +3,9 @@
 ## 0.3.9 (not released yet)
 
 ### New
+- **Alpha-152's teleport light takes her colour costume's colour.** In one of her colour costumes, the light of her
+  teleport is drawn in that costume's colour instead of the retail teal, for each fighter on its own (also in Tag,
+  online and in replays).
 - **F8 saves a frame-by-frame trace.** In an online session, F8 marks a glitch, and about 2 seconds later the last 12
   seconds (each frame's timings, the network wait, the sound output and the pads) are saved as `trace_f<frame>.csv`
   in the session's folder; a session that ends in the game (not after a crash) also saves `trace_end_f<frame>.csv`.

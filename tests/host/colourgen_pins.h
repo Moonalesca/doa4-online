@@ -19,6 +19,66 @@ static const char* const kAlphaPin[3] = {
     "54898ad7e7fbc1d3638e5125de33816039367450",
 };
 
+// Teleport light (teleport colour plan, Task 3): RecolourLightDxt1. Expected values from the private
+// ou_runs/alpha_colour/scripts/efc_recolour.py: its own recolour565 (line 29) and remap (line 50), with its
+// build() block rule for DXT1 (format 0x12, lines 92-101) restated once in make_pins.py light_block; its
+// recolour565 equals alp_recolour.py recolour565 on all 65,536 inputs of each recipe (asserted).
+// kLightPin, per recipe kAlphaRed, kAlphaBlue, kAlphaLilac: SHA-1 of the output of 327,680 synthetic DXT1
+// blocks in the file's byte order (c0 big-endian, c1 big-endian, index bytes E4 E4 E4 E4): c0 = 0..65535
+// outer, c1 inner over 0x0000, c0 - 1, c0, c0 + 1, 0xFFFF (mod 2**16), in that order.
+static const char* const kLightPin[3] = {
+    "6a8762d8639f22dbb4a8e5ede2244fa0fd084c4d",
+    "482e228cd7210a399aa7c698cfb27f17d8889a41",
+    "a17029fb7868aed8ffd82b226609f0b815b0113c",
+};
+// Per recipe on that set: four-colour blocks; four-colour blocks whose endpoints recolour equal, blue field
+// < 31 and = 31 (the nudge); blocks whose indices were remapped (endpoints swapped back).
+//   red   131071 four-colour of 327680; equal blue < 31: 15064; equal blue = 31: 27; remapped: 27554
+//   blue  131071 four-colour of 327680; equal blue < 31: 12824; equal blue = 31: 1293; remapped: 40004
+//   lilac 131071 four-colour of 327680; equal blue < 31: 15128; equal blue = 31: 1227; remapped: 13088
+// Light controls (asserted by the generator): wrong block rules run on the same set; blocks whose 8 bytes
+// differ from the reference rule (0 = the hash equals the pin).
+//   nudge removed:                       red 15091, blue 14117, lilac 16355
+//   three-colour remap on every index:   red 13777, blue 20002, lilac 6544
+//   swap test >=:                        red 80628, blue 79654, lilac 81892
+//   nudge < 31 as <= 31:                 red 27, blue 1293, lilac 1227
+//   nudge second step dropped:           red 27, blue 1293, lilac 1227
+// Literal samples: one block per case and recipe (recipe 0 red, 1 blue, 2 lilac). The
+// input c0, c1 are drawn from a 32-bit xorshift (seed 0x7E1E0003, c0 = x >> 16, c1 = x & 0xFFFF per draw),
+// the first draw that meets the case; the two equal cases take the smallest recoloured value with two or
+// more inputs and the blue condition (c0 = the largest of those inputs, c1 = the smallest); c0 == c1 the
+// first drawn c0 whose colour changes. Index bytes 0xE41B4EB1 (each byte holds every 2-bit value once),
+// 0 for the all-zero block; idx and nidx are the four index bytes read big-endian (byte +4 highest).
+// "differs under" names the wrong block rules (above) whose output differs from the reference on that block.
+struct LightSample { uint8_t recipe; const char* what; uint16_t c0, c1; uint32_t idx; uint16_t n0, n1; uint32_t nidx; };
+static constexpr size_t kLightSampleCount = 24;
+static const LightSample kLightSample[kLightSampleCount] = {
+    {0, "four kept", 0xAC48, 0x8BA3, 0xE41B4EB1, 0xA972, 0x880E, 0xE41B4EB1},  // differs under: none
+    {0, "four swapped", 0x1AAA, 0x129D, 0xE41B4EB1, 0xE8A0, 0x5063, 0xB14E1BE4},  // differs under: none
+    {0, "four equal blue < 31", 0x0020, 0x0000, 0xE41B4EB1, 0x0001, 0x0000, 0xE41B4EB1},  // differs under: nudge removed
+    {0, "four equal blue = 31", 0xF9A5, 0xF800, 0xE41B4EB1, 0xF01F, 0xF01E, 0xE41B4EB1},  // differs under: nudge removed, nudge < 31 as <= 31, nudge second step dropped
+    {0, "three kept", 0x7DD9, 0xDE8C, 0xE41B4EB1, 0xCB4E, 0xDA57, 0xE41B4EB1},  // differs under: none
+    {0, "three swapped", 0x8707, 0xCC88, 0xE41B4EB1, 0xC936, 0xE0D1, 0xE14B1EB4},  // differs under: three-colour remap on every index
+    {0, "c0 == c1", 0x7DD9, 0x7DD9, 0xE41B4EB1, 0xCB4E, 0xCB4E, 0xE41B4EB1},  // differs under: swap test >=
+    {0, "all zero", 0x0000, 0x0000, 0x00000000, 0x0000, 0x0000, 0x00000000},  // differs under: swap test >=
+    {1, "four kept", 0xAC48, 0x8BA3, 0xE41B4EB1, 0x2C55, 0x0311, 0xE41B4EB1},  // differs under: none
+    {1, "four swapped", 0x1AAA, 0x129D, 0xE41B4EB1, 0x281D, 0x108A, 0xB14E1BE4},  // differs under: none
+    {1, "four equal blue < 31", 0x0020, 0x0000, 0xE41B4EB1, 0x0001, 0x0000, 0xE41B4EB1},  // differs under: nudge removed
+    {1, "four equal blue = 31", 0x2F5F, 0x06BF, 0xE41B4EB1, 0x001F, 0x001E, 0xE41B4EB1},  // differs under: nudge removed, nudge < 31 as <= 31, nudge second step dropped
+    {1, "three kept", 0x8707, 0xCC88, 0xE41B4EB1, 0x1BBC, 0x2D39, 0xE41B4EB1},  // differs under: none
+    {1, "three swapped", 0x7DD9, 0xDE8C, 0xE41B4EB1, 0x4D5B, 0x6B59, 0xE14B1EB4},  // differs under: three-colour remap on every index
+    {1, "c0 == c1", 0x7DD9, 0x7DD9, 0xE41B4EB1, 0x6B59, 0x6B59, 0xE41B4EB1},  // differs under: swap test >=
+    {1, "all zero", 0x0000, 0x0000, 0x00000000, 0x0000, 0x0000, 0x00000000},  // differs under: swap test >=
+    {2, "four kept", 0xAC48, 0x8BA3, 0xE41B4EB1, 0x3B55, 0x1211, 0xE41B4EB1},  // differs under: none
+    {2, "four swapped", 0x1AAA, 0x129D, 0xE41B4EB1, 0x701D, 0x20AA, 0xB14E1BE4},  // differs under: none
+    {2, "four equal blue < 31", 0x0020, 0x0000, 0xE41B4EB1, 0x0001, 0x0000, 0xE41B4EB1},  // differs under: nudge removed
+    {2, "four equal blue = 31", 0x1FE7, 0x07C3, 0xE41B4EB1, 0x001F, 0x001E, 0xE41B4EB1},  // differs under: nudge removed, nudge < 31 as <= 31, nudge second step dropped
+    {2, "three kept", 0x8707, 0xCC88, 0xE41B4EB1, 0x2A5C, 0x33D9, 0xE41B4EB1},  // differs under: none
+    {2, "three swapped", 0x7DD9, 0xDE8C, 0xE41B4EB1, 0x543B, 0x9399, 0xE14B1EB4},  // differs under: three-colour remap on every index
+    {2, "c0 == c1", 0x7DD9, 0x7DD9, 0xE41B4EB1, 0x9399, 0x9399, 0xE41B4EB1},  // differs under: swap test >=
+    {2, "all zero", 0x0000, 0x0000, 0x00000000, 0x0000, 0x0000, 0x00000000},  // differs under: swap test >=
+};
+
 // Repaint, per recipe kH3Pink, kH3Orchid, kH2Orange, kH2Cyan: SHA-1 over all 16,777,216 input colours in
 // order (r outermost, then g, then b; input = (r << 16) | (g << 8) | b, 0..0xFFFFFF), three output bytes
 // r, g, b per colour.
