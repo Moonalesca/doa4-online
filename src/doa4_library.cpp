@@ -229,6 +229,8 @@ std::string CheckCharacter(uint32_t character) {
   return {};
 }
 
+}  // namespace
+
 // A source folder's name as UTF-8 text, by a conversion that cannot fail or throw (path::u8string can throw on Windows
 // for a name holding an unpaired UTF-16 surrogate, which NTFS allows). Windows: the UTF-16 name converted here, each
 // unpaired surrogate becoming '?'. Elsewhere: the name's bytes as they are. Then each byte below 0x20 and 0x7F becomes
@@ -271,6 +273,8 @@ std::string SourceName(const std::filesystem::path& name) {
   }
   return out;
 }
+
+namespace {
 
 // A source folder's manifest.txt as text; false with *why set when there is none or it cannot be read.
 bool ReadManifest(const std::filesystem::path& folder, std::string* text, std::string* why) {

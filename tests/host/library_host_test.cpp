@@ -729,6 +729,11 @@ static std::vector<uint8_t> Content(const std::string& name, size_t n) {
   return out;
 }
 
+static std::string Hex2(uint8_t b) {
+  static const char* kDigits = "0123456789abcdef";
+  return std::string{kDigits[b >> 4], kDigits[b & 15], ' '};
+}
+
 static std::string ShaOf(const std::vector<uint8_t>& b) { return doa4_test::Sha1Hex(b.data(), b.size()); }
 
 // Writes `bytes` as folder/name and returns its manifest fields "name size sha1".
@@ -964,6 +969,27 @@ static void TestLoadLegacy() {
   CHECK(l4.costumes.empty() && l4.skipped.empty());
 }
 
+// Fix round 2: SourceName directly, no folder created. Each byte below 0x20 and 0x7F becomes '?'; a space, '~' (0x7E)
+// and a character above 0x7F (U+3042, bytes E3 81 82) stay. Compared as bytes.
+static void TestSourceName() {
+  std::string want = "a??? ?~";
+  want += char(0xE3);
+  want += char(0x81);
+  want += char(0x82);
+#if defined(_WIN32)
+  const std::wstring name{L'a', wchar_t(0x01), wchar_t(0x09), wchar_t(0x1F), L' ', wchar_t(0x7F), wchar_t(0x7E), wchar_t(0x3042)};
+  const std::string got = doa4::library::SourceName(fs::path(name));
+#else
+  std::string name = "a";
+  for (int b : {0x01, 0x09, 0x1F, 0x20, 0x7F, 0x7E, 0xE3, 0x81, 0x82}) name += char(b);
+  const std::string got = doa4::library::SourceName(fs::path(name));
+#endif
+  std::string got_hex, want_hex;
+  for (char ch : got) got_hex += Hex2(uint8_t(ch));
+  for (char ch : want) want_hex += Hex2(uint8_t(ch));
+  CheckText("SourceName bytes", got_hex, want_hex);
+}
+
 // Fix round 1: a folder name that cannot be converted to UTF-8 (Windows: an unpaired surrogate) or holds a control byte
 // (POSIX: a newline) is skipped as "unsafe folder name", echoed with '?' for each such unit, and Load does not throw.
 static void TestLoadNames() {
@@ -984,7 +1010,14 @@ static void TestLoadNames() {
   }
   const std::string kana8{char(0xE3), char(0x81), char(0x82)};
   const std::string smile8{char(0xF0), char(0x9F), char(0x98), char(0x80)};
-  const std::vector<std::string> want_all = {want, kana8 + ": unsafe folder name", smile8 + ": unsafe folder name"};
+  // Fix round 2: a DEL (0x7F) in a Windows name, which NTFS allows: echoed as '?'.
+  const std::wstring del = L"a" + std::wstring(1, wchar_t(0x7F)) + L"b";
+  std::error_code del_ec;
+  fs::create_directories(costumes / del, del_ec);
+  CHECK(!del_ec && fs::is_directory(costumes / del, del_ec));  // fixture precondition: the DEL folder exists
+  WriteText(costumes / del / "manifest.txt", kHeader);
+  const std::vector<std::string> want_all = {want, "a?b: unsafe folder name", kana8 + ": unsafe folder name",
+                                             smile8 + ": unsafe folder name"};
 #else
   const fs::path odd = costumes / (std::string("a") + char(10) + "b");  // a newline in the name
   const std::string want = "a?b: unsafe folder name";
@@ -1052,6 +1085,7 @@ static void TestLoad() {
   TestLoadSources();
   TestLoadCostumes();
   TestLoadLegacy();
+  TestSourceName();
   TestLoadNames();
   TestLoadHolds();
   fs::remove_all(g_root, ec);

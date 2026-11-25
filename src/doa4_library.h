@@ -93,6 +93,10 @@ ParseResult ParseLibraryManifest(std::string_view text);
 // K", with no costumes (Load maps suit by suit, so one refused suit leaves the others).
 ParseResult FromSuitsManifest(const suits::Manifest& m, const std::function<std::vector<HeadPair>(uint32_t)>& heads);
 
+// A source folder's name (one path component) as UTF-8 with '?' for each unpaired surrogate and each byte below 0x20 or
+// 0x7F; never throws. Load names its sources with it; exposed for the host test.
+std::string SourceName(const std::filesystem::path& name);
+
 // D3. Reads the sources under `user_data`: the legacy folder doax2_suits (its doax2-suits 1 manifest) first, then each
 // sub-folder of costumes that holds a manifest.txt, in bytewise order of the folder's UTF-8 name. A missing doax2_suits or
 // costumes folder (or a plain file by that name) is no source and no skip. Checks each costume in this order, the first
