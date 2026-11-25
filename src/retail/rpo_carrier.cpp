@@ -33,9 +33,12 @@ uint32_t SteadyMs() {
                       .count());
 }
 
-constexpr uint32_t kMaxRttMs = 60000;  // an answer older than this (or "from the future") is not a round trip
-
 }  // namespace
+
+uint32_t HeldAgeMs(uint32_t now, uint32_t at) {
+  const int32_t d = int32_t(now - at);  // F2: a stamp newer than `now` (d < 0) is age 0, never a wrapped huge age
+  return d < 0 ? 0u : uint32_t(d);
+}
 
 std::array<uint8_t, 16> Hello1Mac(const std::array<uint8_t, 16>& udp_ticket, uint32_t number,
                                   const std::array<uint8_t, 16>& cookie, uint32_t counter) {
@@ -69,7 +72,13 @@ struct Carrier::Impl {
   enum class Hello { kHello0Due, kWaitCookie, kWaitOk, kOk } hello = Hello::kHello0Due;
   std::array<uint8_t, 16> cookie{};
   uint32_t counter = 0;      // the last HELLO1's counter under this ticket (0: none yet)
+  // F3: the first HELLO1 counter of the current epoch (since the last SetTicket and the last COOKIE); a HELLO_OK counts
+  // when its counter lies in [epoch_first, counter]
+  uint32_t epoch_first = 1;
   uint32_t hello_at = 0;     // when the last HELLO0 / HELLO1 left
+  uint32_t hello1_at = 0;    // F10: when the last HELLO1 left (a COOKIE-triggered HELLO1 waits 1 s after it)
+  bool hello1_ever = false;
+  bool cookie_hello_due = false;  // F10: a COOKIE arrived inside the window: its HELLO1 leaves when the window ends
   uint32_t ping_at = 0;      // when the last PING left
   bool ping_ever = false;
   RttWindow server_rtt;
@@ -94,6 +103,12 @@ struct Carrier::Impl {
   // ---- the rings ----
   std::mutex in_mu;
   std::deque<std::pair<uint32_t, Bytes>> in;  // (from, payload)
+  // out_mu (ruling R95(a), F5): held across Transport::PushCarrier in DrainOut, so the game's datagrams keep their
+  // order when the game thread and the I/O thread drain at once. PushCarrier makes no socket call (it queues under the
+  // transport's carrier_mu and sets an event). Lock order: out_mu -> mu -> in_mu (SendFromGame's out_full count takes
+  // mu under out_mu; AcceptLocked takes in_mu under mu); no path takes them in reverse. Rule: no code may call into the
+  // carrier while holding the transport's carrier_mu (the transport never does: it drains its queue into a local copy
+  // and sends after releasing it). Cost if wrong: the game thread waits while up to kRing pushes go out.
   std::mutex out_mu;
   std::deque<Bytes> out;  // whole RELAY datagrams
 
@@ -131,11 +146,14 @@ struct Carrier::Impl {
     ++c.hello1_sent;
     if (hello != Hello::kOk) hello = Hello::kWaitOk;
     hello_at = now;
+    hello1_at = now;
+    hello1_ever = true;
+    cookie_hello_due = false;  // this HELLO1 carries the latest cookie
   }
 
-  // Held datagrams older than kHoldMs are dropped. Under mu.
+  // Held datagrams older than kHoldMs are dropped (HeldAgeMs: a stamp newer than `now` is age 0). Under mu.
   void ExpireLocked(uint32_t now) {
-    while (!held.empty() && uint32_t(now - held.front().at) >= kHoldMs) {
+    while (!held.empty() && HeldAgeMs(now, held.front().at) >= kHoldMs) {
       held.pop_front();
       ++c.held_expired;
     }
@@ -215,8 +233,15 @@ void Carrier::Impl::OnDatagram(const Endpoint& from, std::span<const uint8_t> d)
         }
         ++c.cookies;
         cookie = m->cookie;
-        hello = Hello::kWaitOk;  // PING waits for the HELLO_OK of this cookie (R92(a))
-        SendHello1Locked(now, &s);
+        epoch_first = counter + 1;  // F3: a new epoch; the next HELLO1 is its first
+        // the first cookie of a ticket moves the hello on; a later one (kOk) leaves PING running (F10(b), R95(b))
+        if (hello == Hello::kHello0Due || hello == Hello::kWaitCookie) hello = Hello::kWaitOk;
+        // F10(a): at most one HELLO1 per kRetryMs for COOKIEs; inside the window the HELLO1 waits for its end
+        if (!hello1_ever || uint32_t(now - hello1_at) >= kRetryMs) {
+          SendHello1Locked(now, &s);
+        } else {
+          cookie_hello_due = true;
+        }
         break;
       }
       case wire::kKindHelloOk: {
@@ -225,8 +250,11 @@ void Carrier::Impl::OnDatagram(const Endpoint& from, std::span<const uint8_t> d)
           ++c.drop_malformed;
           return;
         }
-        if (counter == 0 || m->counter != counter || hello == Hello::kHello0Due || hello == Hello::kWaitCookie) {
-          ++c.drop_kind;  // an answer to an older HELLO1 (or none): not ours to act on
+        // F3: any HELLO1 of the current epoch counts (an answer slower than the 1 s resend is still an answer); a counter
+        // from an earlier epoch (before the last SetTicket or COOKIE) or above the last sent does not
+        if (counter == 0 || m->counter < epoch_first || m->counter > counter || hello == Hello::kHello0Due ||
+            hello == Hello::kWaitCookie) {
+          ++c.drop_kind;  // not an answer to a HELLO1 of this epoch: not ours to act on
           return;
         }
         ++c.hello_oks;
@@ -308,6 +336,8 @@ void Carrier::Impl::OnTick() {
   {
     std::lock_guard<std::mutex> l(mu);
     lines.swap(pending_lines);
+    // F10(a): the HELLO1 of a COOKIE that came inside the window, once the window ended (it carries the latest cookie)
+    if (cookie_hello_due && uint32_t(now - hello1_at) >= kRetryMs) SendHello1Locked(now, &s);
     switch (hello) {
       case Hello::kHello0Due:
         SendHello0Locked(now, &s);
@@ -387,6 +417,7 @@ bool Carrier::Start(const CarrierConfig& config, Log log) {
   tc.stun = !tc.loopback;
   tc.lan_broadcast = false;
   tc.upnp = false;
+  tc.log_mapped = false;  // R93 (F1): the STUN line names the NAT class, never this player's public address
   m.transport.on_carrier = [&m](const Endpoint& from, std::span<const uint8_t> d) { m.OnDatagram(from, d); };
   m.transport.on_tick = [&m](uint32_t) { m.OnTick(); };
   std::string error;
@@ -413,19 +444,24 @@ uint16_t Carrier::port() const { return impl_->transport.port(); }
 void Carrier::SetTicket(const std::array<uint8_t, 16>& ticket) {
   Impl& m = *impl_;
   std::lock_guard<std::mutex> l(m.mu);
+  // F4: the ticket in use again changes nothing (a redundant call must not restart the counter at 1: the server keeps
+  // the last counter it accepted for a ticket and would refuse every HELLO1 up to it)
+  if (ticket == m.ticket) return;
   m.ticket = ticket;
   m.counter = 0;
+  m.epoch_first = 1;
   m.cookie = {};
+  m.cookie_hello_due = false;
   m.hello = Impl::Hello::kHello0Due;  // the next tick sends HELLO0; PING stops until the next HELLO_OK
   m.pending_lines.push_back("new ticket: hello again");
 }
 
 void Carrier::SetRoom(const wire::Members& members) {
   Impl& m = *impl_;
-  const uint32_t now = m.Now();
   Impl::Sends s;
   {
     std::lock_guard<std::mutex> l(m.mu);
+    const uint32_t now = m.Now();  // F2: under mu, so no held stamp is newer than `now`
     m.ExpireLocked(now);
     const bool same = m.room && m.token == members.token;
     std::set<uint32_t> next;
@@ -447,6 +483,7 @@ void Carrier::SetRoom(const wire::Members& members) {
     for (auto& h : m.held) {
       if (m.members.count(h.relay.from) != 0) {
         m.AcceptLocked(h.relay, now, &s);
+        ++m.c.held_released;
       } else {
         keep.push_back(std::move(h));
       }

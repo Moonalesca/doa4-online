@@ -20,11 +20,15 @@
 // mutexes; the outbound ring's is held across PushCarrier (no socket call; it keeps the order of the game's datagrams).
 //
 // Hello (WIRE.md W2, ruling R92(a)). At Start: HELLO0. A COOKIE from the server at any time: HELLO1 with that cookie
-// and the next counter, at once. The counter starts at 1 for a ticket and rises by 1 with every HELLO1. HELLO_OK
-// counts only when its counter is the last HELLO1's. After HELLO_OK: HELLO1 every 10 s (keep-alive; the server forgets
-// an endpoint after 45 s). While unanswered (no COOKIE after a HELLO0, no HELLO_OK after a HELLO1) the same step is
-// repeated every 1 s. SetTicket takes the new ticket, restarts at HELLO0 with the counter at 1, and stops PING until
-// the next HELLO_OK; a COOKIE also stops PING until the next HELLO_OK. PING once a second after HELLO_OK (t_ms = the
+// and the next counter, at once, but at most one such HELLO1 per 1 s of the carrier's clock: a COOKIE inside that
+// window replaces the stored cookie and its HELLO1 leaves when the window ends (F10, R95(b): a COOKIE flood cannot
+// exhaust the server's hello bucket). The counter starts at 1 for a ticket and rises by 1 with every HELLO1. An
+// epoch begins at each SetTicket and each COOKIE; a HELLO_OK counts when its counter is any HELLO1 counter sent in the
+// current epoch (F3: an answer slower than the 1 s resend still counts). After HELLO_OK: HELLO1 every 10 s
+// (keep-alive; the server forgets an endpoint after 45 s). While unanswered (no COOKIE after a HELLO0, no HELLO_OK
+// after a HELLO1) the same step is repeated every 1 s. SetTicket with a new ticket restarts at HELLO0 with the counter
+// at 1 and stops PING until the next HELLO_OK; SetTicket with the ticket in use changes nothing (F4); a COOKIE does not
+// stop PING. PING once a second after HELLO_OK (t_ms = the
 // carrier's clock); ServerRttMs is the median of the last 9 PONG round trips, none before the first PONG. RTT_REPORT is
 // not sent here (no TCP client): Task 14 sends ServerRttMs through Client::Post on rpo_ping.h RttReportDue.
 //
@@ -51,9 +55,10 @@
 // Queues: each direction a ring of kRing (256) datagrams of at most 1210 bytes; full: the new datagram is dropped, a
 // counter rises, and at most one log line a second names the count. Nothing ever blocks.
 //
-// Logs name players by number only; no address or port of the server, of a member or of this player (HELLO_OK's
-// ip/port included) is ever formatted. The transport's own lines are passed on (with STUN on, its STUN line names this
-// player's mapped address: Task 25's reader).
+// Logs name players by number only; no address or port of the server or of a member, and no address of this player
+// (HELLO_OK's ip/port included), is ever formatted. The one port in a line is this carrier's own bound port, in the
+// transport's start line, which is passed on with the transport's other lines; the transport's STUN line names the NAT
+// class but not the mapped address (Config::log_mapped false, R93; Task 25 reads the class).
 #pragma once
 
 #include <array>
@@ -86,6 +91,7 @@ struct CarrierCounters {
            drop_from = 0, drop_payload = 0;
   uint32_t held = 0;                 // held now (not a running total)
   uint32_t held_expired = 0, held_overflow = 0, held_cleared = 0;
+  uint32_t held_released = 0;        // held datagrams accepted by a SetRoom naming their `from` (D21)
   uint32_t in_full = 0;              // inbound ring full: dropped
   uint32_t out_full = 0;             // outbound ring full: dropped
   uint32_t delivered = 0;            // game datagrams put in the inbound ring
@@ -104,6 +110,10 @@ std::array<uint8_t, 16> Hello1Mac(const std::array<uint8_t, 16>& udp_ticket, uin
                                   const std::array<uint8_t, 16>& cookie, uint32_t counter);
 std::array<uint8_t, 16> UdpPingMac(const std::array<uint8_t, 16>& udp_ticket, uint32_t number, uint32_t t_ms);
 
+// F2: the age of a held datagram stamped `at`, on the carrier clock at `now` (wrap-safe); a stamp newer than `now` (the
+// signed 32-bit difference below 0) is age 0. A held datagram is dropped at age kHoldMs.
+uint32_t HeldAgeMs(uint32_t now, uint32_t at);
+
 class Carrier {
  public:
   using Log = std::function<void(const std::string&)>;
@@ -115,6 +125,7 @@ class Carrier {
   static constexpr uint32_t kPingEveryMs = 1000;
   static constexpr uint32_t kProbeEveryMs = 250;
   static constexpr uint32_t kRttWindow = 9;
+  static constexpr uint32_t kMaxRttMs = 60000;  // a PONG or probe answer older than this is not a round trip
   static constexpr uint8_t kChanGame = 0, kChanProbe = 1, kChanAnswer = 2;
 
   Carrier();

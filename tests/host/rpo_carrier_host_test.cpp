@@ -236,6 +236,19 @@ struct Fake {
   }
 };
 
+// A STUN binding success answering `req` (its transaction id at bytes 8-19) with `e` as XOR-MAPPED-ADDRESS (RFC 5389;
+// the same bytes as np_transport_host_test.cpp's StunSuccess).
+Bytes StunSuccess(const Bytes& req, const Endpoint& e) {
+  Bytes r = {0x01, 0x01, 0x00, 0x0C, 0x21, 0x12, 0xA4, 0x42};
+  r.insert(r.end(), req.begin() + 8, req.begin() + 20);
+  const uint16_t xp = uint16_t(e.port ^ 0x2112);
+  const uint8_t ck[4] = {0x21, 0x12, 0xA4, 0x42};
+  Bytes attr = {0x00, 0x20, 0x00, 0x08, 0x00, 0x01, uint8_t(xp >> 8), uint8_t(xp)};
+  for (int i = 0; i < 4; ++i) attr.push_back(uint8_t(e.ip[size_t(i)] ^ ck[i]));
+  r.insert(r.end(), attr.begin(), attr.end());
+  return r;
+}
+
 bool Chan(const Bytes& b, uint8_t chan) {
   auto r = wire::DecodeRelay(b);
   return r && r->chan == chan;
@@ -382,6 +395,46 @@ void TransportGroup() {
     CHECK(!t.PushCarrier(sink.Ep(), Bytes()) && t.stats().carrier_refused == 2);
     t.Stop();
   }
+  // F1 (R93): the STUN line with log_mapped false names the NAT class and no mapped address or port; with the default
+  // it names them as before. A fake STUN server on loopback answers the transport's request with 203.0.113.9:40123.
+  const auto stun_line = [&](bool set_false) -> std::string {
+    Udp stun;
+    if (!stun.Open()) return "";
+    npn::Transport t;
+    std::mutex mu;
+    std::string line;
+    npn::Config c;
+    c.port = 0;
+    c.loopback = true;
+    c.stun = true;
+    c.stun_servers = {"127.0.0.1:" + std::to_string(stun.port)};
+    if (set_false) c.log_mapped = false;
+    std::string err;
+    if (!t.Start(c, [&](const std::string& l) {
+          std::lock_guard<std::mutex> g(mu);
+          if (l.find("STUN:") != std::string::npos) line = l;
+        }, &err))
+      return "";
+    uint16_t from = 0;
+    auto req = stun.Recv(500, &from);
+    if (req && req->size() == 20) stun.Send(from, StunSuccess(*req, Endpoint{{203, 0, 113, 9}, 40123}));
+    W([&] {
+      std::lock_guard<std::mutex> g(mu);
+      return !line.empty();
+    });
+    t.Stop();
+    std::lock_guard<std::mutex> g(mu);
+    return line;
+  };
+  {
+    const std::string off = stun_line(true), on = stun_line(false);
+    std::printf("  STUN line, log_mapped false: %s\n  STUN line, default: %s\n", off.c_str(), on.c_str());
+    CHECK(off.find("NAT one answer") != std::string::npos && off.find("mapped address not logged") != std::string::npos);
+    CHECK(!std::regex_search(off, std::regex(R"([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)")) &&
+          off.find("40123") == std::string::npos);
+    CHECK(on.find("NAT one answer, mapped 203.0.113.9:40123") != std::string::npos);
+    CHECK(npn::Config{}.log_mapped);
+  }
   {  // on_carrier unset: a D4RM datagram goes the old way (kMagic), exactly as before
     npn::Transport t;
     int packets = 0;
@@ -477,11 +530,12 @@ void HelloAndPing() {
   auto h1b = r.fake.Take(wire::kKindHello1);
   auto m1b = h1b ? wire::DecodeHello1(*h1b) : std::nullopt;
   CHECK(m1b && m1b->counter == 2);
-  // HELLO_OK for an older counter: nothing changes
-  r.To(wire::Encode(wire::HelloOk{1, {198, 51, 100, 7}, 54321}));
+  // HELLO_OK for a counter above the last sent: nothing changes
+  r.To(wire::Encode(wire::HelloOk{3, {198, 51, 100, 7}, 54321}));
   Quiet();
   CHECK(r.car.counters().hello_oks == 0);
-  r.To(wire::Encode(wire::HelloOk{2, {198, 51, 100, 7}, 54321}));
+  // F3: the answer to HELLO1 1, slower than the 1 s resend (HELLO1 2 is out): it counts, kOk, PING starts
+  r.To(wire::Encode(wire::HelloOk{1, {198, 51, 100, 7}, 54321}));
   CHECK(W([&] { return r.car.counters().hello_oks == 1; }));
   // PING at once after HELLO_OK, with its mac and the carrier's clock
   auto pg = r.fake.Take(wire::kKindPing);
@@ -502,6 +556,13 @@ void HelloAndPing() {
   if (pm2) r.To(wire::Encode(wire::UdpPong{pm2->t_ms}));
   CHECK(W([&] { return r.car.counters().pongs == 2; }));
   CHECK(r.car.ServerRttMs() == std::optional<uint32_t>(30));  // 30, 90: the lower middle, not the mean 60
+  {  // F7(b): a PONG at the round-trip limit counts, one past it does not
+    const CarrierCounters b = r.car.counters();
+    r.To(wire::Encode(wire::UdpPong{105090 - Carrier::kMaxRttMs}));
+    CHECK(W([&] { return r.car.counters().pongs == b.pongs + 1; }));
+    r.To(wire::Encode(wire::UdpPong{105090 - Carrier::kMaxRttMs - 1}));
+    CHECK(W([&] { return r.car.counters().drop_kind == b.drop_kind + 1; }) && r.car.counters().pongs == b.pongs + 1);
+  }
   // the keep-alive: HELLO1 10 s after the last one (104000), not before
   r.Set(113999);
   CHECK(r.fake.Drain(wire::kKindHello1) == 0);
@@ -511,7 +572,10 @@ void HelloAndPing() {
   CHECK(km && km->counter == 3 && km->cookie == r.cookie);
   if (km) r.To(wire::Encode(wire::HelloOk{km->counter, {198, 51, 100, 7}, 54321}));
   CHECK(W([&] { return r.car.counters().hello_oks == 2; }));
-  // a fresh COOKIE mid-session (Review Focus 3, client half): HELLO1 with it at once, the counter rising
+  // a fresh COOKIE mid-session (Review Focus 3, client half), 1 s after the last HELLO1: HELLO1 with it at once, the
+  // counter rising; PING goes on across it (F10(b))
+  r.Set(115000);
+  r.fake.Drain(wire::kKindPing);
   std::array<uint8_t, 16> fresh{};
   fresh.fill(0xC5);
   r.To(wire::Encode(wire::Cookie{fresh}));
@@ -521,14 +585,61 @@ void HelloAndPing() {
   });
   auto c2m = c2 ? wire::DecodeHello1(*c2) : std::nullopt;
   CHECK(c2m && c2m->counter == 4 && c2m->mac == Hello1Mac(r.ticket, kMe, fresh, 4));
-  // SetTicket: HELLO0 again, PING stops until the next HELLO_OK, the counter restarts at 1 under the new ticket
+  r.Set(116000);
+  CHECK(r.fake.Drain(wire::kKindPing) >= 1);  // F10(b): the COOKIE did not stop PING
+  // F3: a HELLO_OK of the epoch before the COOKIE (counter 3) does not count; this epoch's (4) does
+  r.To(wire::Encode(wire::HelloOk{3, {198, 51, 100, 7}, 54321}));
+  Quiet();
+  CHECK(r.car.counters().hello_oks == 2);
   if (c2m) r.To(wire::Encode(wire::HelloOk{c2m->counter, {198, 51, 100, 7}, 54321}));
   CHECK(W([&] { return r.car.counters().hello_oks == 3; }));
+  {  // F10(a): 20 COOKIEs within 100 ms: one HELLO1 at the first; the window holds the rest; at its end one HELLO1
+     // carrying the LAST cookie
+    r.Set(117000);
+    r.fake.Drain(wire::kKindHello1);
+    const uint32_t cookies0 = r.car.counters().cookies;
+    std::array<uint8_t, 16> ck{};
+    for (int i = 0; i < 20; ++i) {
+      ck.fill(uint8_t(0xD0 + i));
+      r.clock = 117000 + uint32_t(5 * i);
+      r.To(wire::Encode(wire::Cookie{ck}));
+      W([&] { return r.car.counters().cookies == cookies0 + uint32_t(i) + 1; });
+    }
+    CHECK(r.car.counters().cookies == cookies0 + 20);
+    size_t first_window = 0;
+    bool first_is_first = false;
+    r.fake.Pump(60);
+    for (size_t i = 0; i < r.fake.got.size(); ++i)
+      if (!r.fake.taken[i] && Fake::Is(r.fake.got[i], wire::kKindHello1)) {
+        r.fake.taken[i] = true;
+        ++first_window;
+        auto m = wire::DecodeHello1(r.fake.got[i]);
+        first_is_first = m && m->cookie[0] == 0xD0 && m->counter == 5;
+      }
+    CHECK(first_window == 1 && first_is_first);
+    r.Set(117999);
+    CHECK(r.fake.Drain(wire::kKindHello1) == 0);
+    r.Set(118000);
+    auto last = r.fake.Take(wire::kKindHello1);
+    auto lm = last ? wire::DecodeHello1(*last) : std::nullopt;
+    CHECK(lm && lm->cookie == ck && lm->counter == 6 && lm->mac == Hello1Mac(r.ticket, kMe, ck, 6));
+    CHECK(r.fake.Drain(wire::kKindHello1) == 0);
+    if (lm) r.To(wire::Encode(wire::HelloOk{6, {198, 51, 100, 7}, 54321}));
+    CHECK(W([&] { return r.car.counters().hello_oks == 4; }));
+  }
+  // F4: SetTicket with the ticket in use changes nothing (no HELLO0, the counter not restarted)
+  r.car.SetTicket(r.ticket);
+  CHECK(r.fake.Drain(wire::kKindHello0) == 0);
+  // SetTicket: HELLO0 again, PING stops until the next HELLO_OK, the counter restarts at 1 under the new ticket
   r.fake.Drain(wire::kKindPing);
   const auto t2 = Ticket(0x60);
   r.car.SetTicket(t2);
   CHECK(r.fake.Take(wire::kKindHello0).has_value());
-  r.Set(117000);
+  const uint32_t oks_before = r.car.counters().hello_oks;
+  r.To(wire::Encode(wire::HelloOk{6, {198, 51, 100, 7}, 54321}));  // the old ticket's: refused
+  Quiet();
+  CHECK(r.car.counters().hello_oks == oks_before);
+  r.Set(121000);
   CHECK(r.fake.Drain(wire::kKindPing) == 0);
   r.To(wire::Encode(wire::Cookie{r.cookie}));
   auto n1 = r.fake.Take(wire::kKindHello1, [](const Bytes& b) {
@@ -605,6 +716,16 @@ void SendAndReceiveRule() {
   r.Set(t0 + 2000);
   CHECK(W([&] { return r.car.counters().held_expired == 1 && r.car.counters().held == 0; }));
   CHECK(!r.car.RecvForGame(&d, &from));
+  // F7(a): the largest game payload, 1210 bytes, from a member is delivered whole
+  {
+    Bytes big(wire::kMaxGamePayload, 0x5A);
+    big.back() = 0x01;
+    r.To(RelayB(tok, 2, kMe, 0, big));
+    CHECK(W([&] { return r.car.RecvForGame(&d, &from); }) && from == 2 && d == big);
+  }
+  // F7(c): after ClearRoom a RELAY with the old token is dropped as no_room
+  r.car.ClearRoom();
+  one("after ClearRoom", [&] { r.To(RelayB(tok, 2, kMe, 0, {1})); }, &CarrierCounters::drop_no_room);
   r.car.Stop();
 }
 
@@ -634,7 +755,34 @@ void InboundRing() {
     ++n;
   }
   CHECK(n == 256 && order);
+  // F7(e), the once-a-second "queue full" line (inbound: the same rule as outbound): one line at the first overflow,
+  // none for a second overflow within 1 s of the carrier's clock, the next once the second has passed
+  const auto full_lines = [] {
+    int k = 0;
+    for (const auto& l : g_log.All()) k += l.find("carrier: queue full:") != std::string::npos ? 1 : 0;
+    return k;
+  };
+  CHECK(W([&] { return full_lines() == 1; }));
+  const auto overflow = [&] {
+    const uint32_t f = r.car.counters().in_full;
+    for (int i = 0; i < 257; ++i) r.To(RelayB(tok, 2, kMe, 0, {1}));
+    W([&] { return r.car.counters().in_full == f + 1; });
+    while (r.car.RecvForGame(&d, &from)) {
+    }
+  };
+  overflow();
+  Quiet();
+  CHECK(full_lines() == 1);
+  r.Set(r.clock.load() + 1000);
+  CHECK(W([&] { return full_lines() == 2; }));
+  // F7(e), the outbound ring: with the transport stopped (nothing drains its 512-entry queue) the 768 game datagrams
+  // after the first 512 wait in the ring until it holds 256; the next is dropped and counted out_full
   r.car.Stop();
+  const Bytes g = {7};
+  for (int i = 0; i < 512 + 256; ++i) r.car.SendFromGame(2, g);
+  CHECK(r.car.counters().out_full == 0 && r.car.counters().relays_queued == 768);
+  CHECK(r.car.SendFromGame(2, g));
+  CHECK(r.car.counters().out_full == 1 && r.car.counters().relays_queued == 768);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -686,6 +834,24 @@ void Probes() {
   auto ans = r.fake.Take(wire::kKindRelay, [](const Bytes& b) { return Chan(b, 2); });
   auto am = ans ? wire::DecodeRelay(*ans) : std::nullopt;
   CHECK(am && am->from == kMe && am->to == 2 && am->token == tok && am->payload == theirs);
+  {  // F7(b): an answer at the round-trip limit counts, one past it does not (40 50 60 60000: the median stays 50)
+    const auto ans_at = [&](uint32_t t) {
+      Bytes p;
+      for (int i = 0; i < 4; ++i) p.push_back(uint8_t(99 >> (8 * i)));
+      for (int i = 0; i < 4; ++i) p.push_back(uint8_t(t >> (8 * i)));
+      r.To(RelayB(tok, 2, kMe, 2, p));
+    };
+    const uint32_t a0 = r.car.counters().probe_answers;
+    ans_at(c0 + 550 - Carrier::kMaxRttMs);
+    CHECK(W([&] { return r.car.counters().probe_answers == a0 + 1; }));
+    ans_at(c0 + 550 - Carrier::kMaxRttMs - 1);
+    r.To(RelayB(tok, 2, kMe, 0, {0x77}));  // a marker behind it: once it is delivered the answer was handled
+    Bytes md;
+    uint32_t mf = 0;
+    CHECK(W([&] { return r.car.RecvForGame(&md, &mf); }) && md == Bytes{0x77});
+    CHECK(r.car.counters().probe_answers == a0 + 1);
+    CHECK(r.car.PingMs(2) == std::optional<uint32_t>(50));
+  }
   // MEMBERS again with the same token: the entry stays; without the member: it goes; a new token clears it
   r.car.SetRoom(Room(tok, {kMe, 2}));
   CHECK(r.car.PingMs(2) == std::optional<uint32_t>(50));
@@ -735,6 +901,36 @@ void Held() {
     CHECK(seen == (std::vector<uint8_t>{0xA0, 0xA1, 0xA2}));
     CHECK(r.car.counters().held == 0 && r.car.counters().held_expired == 0);
     r.car.Stop();
+  }
+  {  // F6(a): 2 and 7 held, interleaved; a MEMBERS naming only 2: 2's three in arrival order, 7's two stay held and
+     // are dropped at 2000 ms (held_expired 2)
+    Rig r;
+    CHECK(r.Up() && r.Hello());
+    r.Set(400000);
+    r.car.SetRoom(Room(tok, {kMe, 1}));
+    const std::vector<std::pair<uint32_t, uint8_t>> sent = {{2, 0xB0}, {7, 0x70}, {2, 0xB1}, {7, 0x71}, {2, 0xB2}};
+    for (const auto& [f, b] : sent) r.To(RelayB(tok, f, kMe, 0, {b}));
+    CHECK(W([&] { return r.car.counters().held == 5; }));
+    r.Set(400500);
+    r.car.SetRoom(Room(tok, {kMe, 1, 2}));
+    std::vector<uint8_t> seen;
+    while (r.car.RecvForGame(&d, &from)) seen.push_back(from == 2 && d.size() == 1 ? d[0] : 0);
+    CHECK(seen == (std::vector<uint8_t>{0xB0, 0xB1, 0xB2}));
+    CHECK(r.car.counters().held == 2 && r.car.counters().held_released == 3);
+    r.Set(401999);
+    Quiet();
+    CHECK(r.car.counters().held == 2 && r.car.counters().held_expired == 0);
+    r.Set(402000);
+    CHECK(W([&] { return r.car.counters().held_expired == 2 && r.car.counters().held == 0; }));
+    CHECK(!r.car.RecvForGame(&d, &from));
+    r.car.Stop();
+  }
+  {  // F2: the held age (a stamp newer than `now` is age 0, never a wrapped huge age that drops it at once)
+    CHECK(HeldAgeMs(1000, 1001) == 0);
+    CHECK(HeldAgeMs(1000, 1000 + 0x7FFFFFFFu) == 0);
+    CHECK(HeldAgeMs(5000, 3000) == 2000 && HeldAgeMs(5000, 3000) >= Carrier::kHoldMs);
+    CHECK(HeldAgeMs(5000, 3001) == 1999 && HeldAgeMs(5000, 3001) < Carrier::kHoldMs);
+    CHECK(HeldAgeMs(5, 0xFFFFFFFFu) == 6);  // across the clock's wrap
   }
   {  // no MEMBERS: still held at 1999 ms, dropped at 2000 ms
     Rig r;
@@ -798,9 +994,11 @@ void RoomKept() {
   r.car.SetRoom(Room(t1, {kMe, 2}));
   r.car.SetTicket(Ticket(0x70));
   r.ticket = Ticket(0x70);
+  r.Set(r.clock.load() + 1000);  // past the 1 s COOKIE window of the first hello's HELLO1 (F10)
   CHECK(r.Hello(0xA0));  // the re-hello under the new ticket
   std::array<uint8_t, 16> restart{};
   restart.fill(0xEE);
+  r.Set(r.clock.load() + 1000);  // past the 1 s COOKIE window of the re-hello's HELLO1 (F10)
   r.To(wire::Encode(wire::Cookie{restart}));  // the server restarted: a new COOKIE
   CHECK(r.fake.Take(wire::kKindHello1, [&](const Bytes& b) {
     auto m = wire::DecodeHello1(b);
@@ -843,18 +1041,25 @@ void Locks() {
   r.car.SetRoom(Room(tok, {kMe, 2}));
   std::atomic<bool> feeding{true};
   std::atomic<int> fed{0};
+  // F6(b): the carrier's clock moves on during the run (kHoldMs per 32 datagrams fed), so held datagrams expire and
+  // the 32 places do not stay full of 9's; both threads pace themselves so they overlap past the first 100 ms
+  std::atomic<bool> setting{true};
   std::thread setter([&] {
     for (int i = 0; i < 10000; ++i) {
       r.car.SetRoom(Room(tok, {kMe, i % 2 == 0 ? 3u : 2u}));
-      if (i % 16 == 0) std::this_thread::yield();
+      if (i % 100 == 99) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    setting = false;
   });
   std::thread feeder([&] {
     const uint32_t froms[3] = {2, 3, 9};
     for (int i = 0; i < 6000; ++i) {
       r.To(RelayB(tok, froms[i % 3], kMe, 0, {uint8_t(i)}));
       ++fed;
-      if (i % 128 == 127) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      if (i % 32 == 31) {
+        r.clock += Carrier::kHoldMs;  // what this batch left held expires at the next tick
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
     }
     feeding = false;
   });
@@ -862,13 +1067,18 @@ void Locks() {
   bool only_members = true;
   Bytes d;
   uint32_t from = 0;
-  while (feeding.load()) {
+  const auto t_run = Clock::now();
+  std::optional<uint32_t> released_at_100;
+  while (feeding.load() || setting.load()) {
     while (r.car.RecvForGame(&d, &from)) {
       ++delivered;
       if (from != 2 && from != 3) only_members = false;
     }
+    if (!released_at_100 && Clock::now() - t_run >= std::chrono::milliseconds(100))
+      released_at_100 = r.car.counters().held_released;
     std::this_thread::yield();
   }
+  const bool setter_outlived_100 = released_at_100.has_value();
   setter.join();
   feeder.join();
   bool balanced = W([&] {
@@ -880,11 +1090,17 @@ void Locks() {
     return uint32_t(delivered) + c.DroppedTotal() + c.held == uint32_t(fed.load());
   });
   const auto c = r.car.counters();
-  std::printf("  locks: fed %d delivered %d dropped %u held %u (in_full %u overflow %u)\n", fed.load(), delivered,
-              c.DroppedTotal(), c.held, c.in_full, c.held_overflow);
+  const uint32_t late = released_at_100 ? c.held_released - *released_at_100 : 0;
+  std::printf("  locks: fed %d delivered %d dropped %u (in_full %u overflow %u expired %u) held at end %u; released by "
+              "SetRoom %u, of them after the first 100 ms %u; run %lld ms\n",
+              fed.load(), delivered, c.DroppedTotal(), c.in_full, c.held_overflow, c.held_expired, c.held,
+              c.held_released, late,
+              (long long)std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t_run).count());
   CHECK(only_members);
   CHECK(balanced);
   CHECK(delivered > 0);
+  CHECK(setter_outlived_100 && late > 0);  // SetRoom delivered held datagrams throughout, not only at the start
+  CHECK(c.held_expired > 0);               // the clock moved: held datagrams expired during the run
   r.car.Stop();
 }
 

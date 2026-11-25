@@ -411,7 +411,8 @@ void Transport::Impl::ReceiveAll(std::vector<uint8_t>& buf) {
 void Transport::Impl::Handle(const rules::Endpoint& from, std::span<const uint8_t> d, bool* arrived_any) {
   if (stun_on && rules::IsStun(d) && HandleStun(from, d)) return;
   // the room carrier's datagrams (WIRE.md W2, "D4RM"): only when a carrier listens; never decoded or counted here
-  if (owner->on_carrier && d.size() >= 6 && d[0] == 0x44 && d[1] == 0x34 && d[2] == 0x52 && d[3] == 0x4D) {
+  if (owner->on_carrier && d.size() >= 6 &&
+      (uint32_t(d[0]) | uint32_t(d[1]) << 8 | uint32_t(d[2]) << 16 | uint32_t(d[3]) << 24) == kCarrierMagic) {
     owner->on_carrier(from, d);
     return;
   }
@@ -535,7 +536,9 @@ void Transport::Impl::StunClassify(uint32_t now_ms) {
     logged_nat = nat;
     logged_mapped = mapped;
     Log("[doa4][NET] STUN: " + std::to_string(got.size()) + " of " + std::to_string(stun_eps.size()) +
-        " servers answered recently, NAT " + NatName(nat) + (mapped ? ", mapped " + rules::EndpointText(*mapped) : ", no mapped address"));
+        " servers answered recently, NAT " + NatName(nat) +
+        (!mapped ? ", no mapped address"
+                 : config.log_mapped ? ", mapped " + rules::EndpointText(*mapped) : std::string(", mapped address not logged")));
   }
 }
 

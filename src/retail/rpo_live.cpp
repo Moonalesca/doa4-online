@@ -36,6 +36,8 @@ struct Process {
   // in the game, like `client`. Task 14 drives it from OnFrame (SetTicket, SetRoom, ClearRoom, SendFromGame...).
   Carrier* carrier = nullptr;
   std::optional<uint16_t> carrier_port_for_test;  // SetCarrierPortForTest; never set in the game
+  bool carrier_fail_for_test = false;             // SetCarrierFailForTest; never set in the game
+  uint32_t carrier_signins = 0;                   // Client::signins() read before the carrier's ticket (F4)
   std::atomic<uint32_t> notices_asked{0};
   std::atomic<uint32_t> notices_taken{0};
 };
@@ -239,8 +241,11 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
     } else {
       CarrierConfig c;
       c.first_port = p.carrier_port_for_test ? *p.carrier_port_for_test : sw.rpo_udp_port;
-      c.server = np::rules::Endpoint{ip, port};
+      c.server = np::rules::Endpoint{ip, p.carrier_fail_for_test ? uint16_t(0) : port};
       c.number = s.number;
+      // F4: the sign-in count BEFORE the ticket, so a re-sign-in between the two reads shows to Task 14 as a rise (at
+      // worst one SetTicket with the ticket already in use, which the carrier ignores)
+      p.carrier_signins = p.client->signins();
       c.udp_ticket = p.client->udp_ticket();
       c.allow_private = sw.rpo_allow_private;
       if (!p.carrier) p.carrier = new Carrier;
@@ -308,6 +313,12 @@ bool TakeNotice(std::string* text) {
 
 void SetCarrierPortForTest(uint16_t first_port) { P().carrier_port_for_test = first_port; }
 
+void SetCarrierFailForTest(bool fail) { P().carrier_fail_for_test = fail; }
+
+bool CarrierRunning() { return Started() && P().carrier && P().carrier->Running(); }
+
+uint32_t CarrierSigninsAtStart() { return Started() ? P().carrier_signins : 0; }
+
 void ResetForTest() {
   Process& p = P();
   if (p.carrier) {  // before the client: the carrier's log may share the test's sink
@@ -321,6 +332,7 @@ void ResetForTest() {
     p.client = nullptr;
   }
   p.start.store(-1, std::memory_order_release);
+  p.carrier_signins = 0;
   p.report = {};
   p.online = false;
   p.number = 0;

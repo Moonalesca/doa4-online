@@ -363,6 +363,10 @@ static void Starts(const fs::path& root) {
       CHECK(h0 && h0->number == 0x010203u);
     }
     CHECK(WaitUntil([&] { return fake.udp_count(doa4::rpo::wire::kKindPing) >= 1; }, 500));
+    // F4: the sign-in count the carrier's ticket belongs to (read before the ticket) is the client's at start
+    CHECK(live::CarrierRunning());
+    CHECK(live::ProcessClient() && live::CarrierSigninsAtStart() == live::ProcessClient()->signins() &&
+          live::CarrierSigninsAtStart() == 1u);
     CHECK(live::ProcessClient() && live::ProcessClient()->link() == Client::Link::kUp);
     CHECK(live::TabLine() == "DOA ONLINE test: signed in as " + id.name + " (player 66051)");
     CHECK(fake.welcomes() == 1);
@@ -370,6 +374,28 @@ static void Starts(const fs::path& root) {
     CHECK(!live::TakeNotice(&notice));
     live::ResetForTest();
     CHECK(!live::Started() && !live::Online() && live::ProcessClient() == nullptr);
+  }
+  {  // F7(d): a carrier that does not start (the seam gives it server port 0): its one log line, the start stays
+     // kOnline, no carrier runs, nothing reaches the fake's UDP side
+    FakeServer::Options o;
+    o.number = 0x010203;
+    FakeServer fake(o);
+    CHECK(fake.Start());
+    log.Take();  // lines the earlier start's carrier logged after that block took its lines (its I/O thread)
+    live::SetCarrierFailForTest(true);
+    const StartReport r = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink());
+    live::SetCarrierFailForTest(false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const std::vector<std::string> lines = log.Take();
+    int carrier_lines = 0;
+    for (const auto& l : lines) carrier_lines += l.rfind("carrier:", 0) == 0 ? 1 : 0;
+    if (carrier_lines != 1)
+      for (const auto& l : lines) std::printf("  failed-carrier start line: %s\n", l.c_str());
+    CHECK(r == (StartReport{Start::kOnline, ""}) && live::Online());
+    CHECK(carrier_lines == 1 && AnyHolds(lines, "carrier: not started"));
+    CHECK(!live::CarrierRunning());
+    CHECK(fake.udp_received().empty());
+    live::ResetForTest();
   }
   const std::string id_bytes = ReadAll(idf);
   {  // a silent fake: offline with the no-answer text within 4.2 s; Xuid() is the cached number's; the file unchanged
@@ -388,6 +414,7 @@ static void Starts(const fs::path& root) {
     CHECK(fake.connections() == 1 && fake.count_type(doa4::rpo::wire::kTypeHello) == 1);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     CHECK(fake.udp_received().empty());  // Task 13: an offline start starts no carrier, sends no HELLO
+    CHECK(!live::CarrierRunning() && live::CarrierSigninsAtStart() == 0);
     CHECK(!live::Online() && live::Number() == 0x010203u && live::Xuid() == 0x0009000000010203ull);
     CHECK(ReadAll(idf) == id_bytes);
     CHECK(Has(lines, std::string("start: offline: ") + live::kNoAnswerText));

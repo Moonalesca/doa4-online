@@ -142,6 +142,16 @@ bool TakeNotice(std::string* text);
 // TEST SEAM (tests/host/rpo_live_start_host_test.cpp only): stops the carrier and the client and returns every process
 // value to its initial state (the carrier port of SetCarrierPortForTest stays). No other thread may use this file then.
 void ResetForTest();
+// The room carrier (Task 13): running = an online start made one and its Start succeeded (Task 14 refuses room
+// create/join otherwise). CarrierSigninsAtStart = Client::signins() as read just BEFORE the carrier's ticket (F4): Task
+// 14's OnFrame calls SetTicket when signins() rises above it. Both false / 0 before a start.
+bool CarrierRunning();
+uint32_t CarrierSigninsAtStart();
+
+// TEST SEAM (Task 13 F7(d)): later online starts give the carrier a server port of 0, so Carrier::Start fails (its one
+// log line; the start stays kOnline; no carrier runs). Never called in the game.
+void SetCarrierFailForTest(bool fail);
+
 // TEST SEAM (Task 13): the first UDP port the carrier of later online starts tries, in place of DOA4_RPO_UDP_PORT (whose
 // switch accepts only 1024-65535): host tests pass 0 (any free port) so they never bind 7240. Never called in the game.
 void SetCarrierPortForTest(uint16_t first_port);

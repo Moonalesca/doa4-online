@@ -59,6 +59,10 @@ struct Config {
   // app sets it from netplay_upnp and DOA4_NP_UPNP and leaves it off with loopback. Off by default: host tests call
   // np_upnp only through stand-ins.
   bool upnp = false;
+  // The STUN line names this socket's mapped (public) address and port when true (the released netplay's line, kept
+  // byte for byte). False (the room carrier, real online M1, ruling R93): the line keeps the server count and the NAT
+  // class and says ", mapped address not logged" in place of the address (", no mapped address" when there is none).
+  bool log_mapped = true;
 };
 
 struct Stats {
