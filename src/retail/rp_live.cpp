@@ -1815,6 +1815,7 @@ void Complete(const async::Request& r, uint32_t frame) {
                                 : std::string("none (a newer request on the overlapped took its place: not completed)")));
     return;
   }
+  bool delivered = false;  // Task 14 fix round 1 (R107): the overlapped was completed with the answer's result
   {
     std::lock_guard<std::mutex> olock(s.overlapped_mu);
     async::Finished finished;
@@ -1836,9 +1837,14 @@ void Complete(const async::Request& r, uint32_t frame) {
         why += " (overlapped not writable: not completed)";
       } else {
         ks->CompleteOverlappedEx(r.overlapped, c.result, c.extended, c.length);
+        delivered = finished == async::Finished::kComplete;
       }
     }
   }
+  // Task 14 fix round 1 (R107; wiring, compiled by t14b, run first by Task 18): a held create or join whose answer was
+  // NOT delivered (cancelled, superseded, overlapped not writable) leaves the room it made (rpo_live.h; a no-op unless
+  // that ticket finished with success)
+  if (r.held != 0 && !delivered) rpo::live::UndeliveredCreate(r.held);
   FreeCopy(r.copy);
   rp::LogLine(fmt::format("stand-in async done: {:X}:{:08X} @{} +{} frames -> {:#x}{}{}", r.app, r.message,
                           Hex8(r.overlapped), frame - r.call_frame, code, why, MachineDetail()));

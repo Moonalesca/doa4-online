@@ -169,8 +169,9 @@ void SetCarrierPortForTest(uint16_t first_port);
 
 // ======== Rooms through the server (plan Task 14; design 7.3, 7.5, 8, 9; WIRE.md W1 types 9-20, 40, 50, 51) ========
 //
-// rp_live.cpp calls these under kOnline only. None blocks: each takes the rooms mutex (a leaf: nothing is called while
-// it is held but the client's and the carrier's own short-locked methods) and moves data. Begin* run on the guest
+// rp_live.cpp calls these under kOnline only. None blocks: each takes the rooms mutex and moves data; while it is held
+// only the client's and the carrier's own short-locked methods are called (they queue data and set an event, and none
+// takes the rooms mutex, State::mu or the request queue's lock). Begin* run on the guest
 // thread that starts the request (rp_live.cpp LaterHook); Ready on the frame step under the request queue's lock
 // (rp_async.h TakeDue): it reads the client's state only (Client::Ready, the client's mutex), never the rooms mutex;
 // Finish*, OnFrame and HeldUntil on the frame step; Report, CurrentSid and GamePort on any guest thread.
@@ -200,13 +201,22 @@ void SetCarrierPortForTest(uint16_t first_port);
 // The game's room. The current sid is set at BeginCreate and BeginJoin and cleared by a failed Finish, an Abandon of that
 // request, and Report of a leave or a delete. After FinishCreate succeeds the game HOSTS that sid; after FinishJoin
 // succeeds it is a MEMBER. Report(type, sid) posts ROOM_LEAVE / ROOM_DELETE / ROOM_START / ROOM_END (types 16-19) for a
-// non-zero sid (fire and forget, Post); a leave or delete of the current sid also clears the carrier's room
-// (Carrier::ClearRoom), the MEMBERS cache, hosting, membership and the re-join.
+// non-zero sid (fire and forget, Post); a delete of the current sid, or a leave of it by a NON-host, also clears the
+// carrier's room (Carrier::ClearRoom), the MEMBERS cache, hosting, membership and the re-join. Ruling R105: a leave
+// while HOSTING the sid is the host's report that a member left (the proof's game sends 0x000B0013 only then): it is
+// posted and changes nothing here (the host goes on hosting and heartbeating; the next MEMBERS updates the room).
+// Ruling R106: the last delete or non-host leave posted is posted ONCE more at the next sign-in rise (Client::Post drops
+// a request while the link is down), when it is younger than kRepostMs and the game is not in that room now (an
+// unneeded repeat is answered status 3 by the server); a host's leave is never re-posted.
+// Ruling R107: UndeliveredCreate(ticket) is called by the frame step when a held create or join whose Finish succeeded
+// was NOT delivered to the game (cancelled, superseded, its overlapped not writable): the room is left as a late
+// success is (ROOM_DELETE for a create, ROOM_LEAVE for a join) and the local room ends.
 //
 // OnFrame(now_ms), in this order:
 //  1. the gap of every held request;
 //  2. Client::signins() rising over the last value seen (the first seen is CarrierSigninsAtStart(), F4): SetTicket(
-//     udp_ticket()) on the running carrier; and, when the game is a MEMBER (not hosting) of a sid, the re-join starts;
+//     udp_ticket()) on the running carrier; when the game is a MEMBER (not hosting) of a sid, the re-join starts; and
+//     the last end-of-room report is posted once more (R106);
 //  3. every MEMBERS push: names through SanitiseName first; a MEMBERS whose sid is the current sid replaces the cache,
 //     takes the room's token and goes to Carrier::SetRoom; any other is dropped and counted (members_dropped);
 //  4. every ROOM_GONE push: one log line "rooms: room gone <low 4 bytes of the sid, hex> reason <n>" and a counter; NO
@@ -239,6 +249,7 @@ inline constexpr uint32_t kHoldMs = 5000;
 inline constexpr uint32_t kExpireMs = 8000;  // = ClientConfig::request_limit_ms
 inline constexpr uint32_t kHeartbeatMs = 5000;
 inline constexpr uint32_t kRejoinMs = 5000;
+inline constexpr uint32_t kRepostMs = 30000;  // R106: an end-of-room report this young is posted again after a sign-in
 inline constexpr size_t kMaxRooms = 25;  // ROOM_SEARCH max, and the cut of a ROOM_LIST
 inline constexpr uint32_t kRefusedResult = 0x80004005;  // = rp::async::kRefused (X_E_FAIL)
 
@@ -255,6 +266,7 @@ std::vector<rp::meet::Entry> FinishSearch(uint32_t ticket, uint32_t* result = nu
 uint32_t FinishJoin(uint32_t ticket);
 void Abandon(uint32_t ticket);
 void Report(uint8_t type, uint64_t sid);
+void UndeliveredCreate(uint32_t ticket);  // R107 (above); a ticket that did not finish with success: nothing
 void OnFrame(uint32_t now_ms);
 
 // The game's XSessionCreate under kOnline (rp_live.cpp: Begin at the call, Finish on the frame step). With the host bit:
@@ -304,6 +316,7 @@ struct RoomCounters {
   uint32_t rooms_cut = 0, rooms_dropped = 0;
   uint32_t members_dropped = 0, rooms_gone = 0;
   uint32_t heartbeats = 0, recreates = 0, rejoins = 0, rtt_reports = 0, set_tickets = 0;
+  uint32_t reposts = 0, undelivered = 0;  // R106, R107
 };
 RoomCounters Counters();
 

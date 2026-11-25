@@ -425,6 +425,187 @@ static void LateJoin() {
   live::ResetForTest();
 }
 
+// ---- fix round 1 ----
+
+// A host's game, its room made and its joiner listed (MEMBERS of 2). Returns the sid.
+static uint64_t HostWithJoiner(FakeServer& fake, uint32_t at, uint32_t* ticket = nullptr) {
+  At(at);
+  const live::CreateCall call = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x5151, 0x77);
+  CHECK(call.ticket != 0);
+  CHECK(WaitUntil([&] { return live::Ready(call.ticket); }, 500));
+  CHECK(live::FinishGameCreate(call.ticket) == 0 && live::Hosting());
+  if (ticket) *ticket = call.ticket;
+  wire::Members ms;
+  ms.sid = live::SidBytes(call.sid);
+  ms.token = Tok77();
+  ms.members = {M(0x010203, "ME", 1), M(kHostNumber, "JOINER", 0)};
+  fake.PushMembers(ms);
+  CHECK(WaitUntil([&] { Frame(at + 1); return live::CurrentMembers().has_value(); }, 500));
+  return call.sid;
+}
+
+// R105: the host's leave (a member left) changes nothing locally; the room goes on.
+static void HostLeave() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  const uint64_t sid = HostWithJoiner(fake, 1000);
+  live::Report(*live::ReportTypeFor(0x000B0013), live::CurrentSid());
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomLeave).size() == 1; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypeRoomLeave);
+    const auto m = got.empty() ? std::nullopt : wire::DecodeRoomLeave(got[0].body);
+    CHECK(m && m->sid == live::SidBytes(sid));
+  }
+  CHECK(live::Hosting() && live::CurrentSid() == sid && live::CurrentMembers().has_value());
+  // the next heartbeat still goes, same sid, at +5000 from the create's finish
+  Frame(5999);
+  CHECK(live::Counters().heartbeats == 0);
+  Frame(6000);
+  CHECK(live::Counters().heartbeats == 1);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomHeartbeat).size() == 1; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypeRoomHeartbeat);
+    const auto h = got.empty() ? std::nullopt : wire::DecodeRoomHeartbeat(got[0].body);
+    CHECK(h && h->sid == live::SidBytes(sid));
+  }
+  // the server's next MEMBERS (the joiner gone) still reaches the room
+  wire::Members alone;
+  alone.sid = live::SidBytes(sid);
+  alone.token = Tok77();
+  alone.members = {M(0x010203, "ME", 1)};
+  fake.PushMembers(alone);
+  CHECK(WaitUntil([&] {
+    Frame(6001);
+    const auto m = live::CurrentMembers();
+    return m && m->members.size() == 1;
+  }, 500));
+  CHECK(!live::GamePort().IsMember(kHostNumber) && live::Counters().members_dropped == 0);
+  // R106: a host's leave is not posted again after a sign-in
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 2; }, 500));
+  Frame(6100);
+  CHECK(live::Counters().reposts == 0);
+  QuietMs(100);
+  CHECK(fake.received_of(wire::kTypeRoomLeave).size() == 1);
+  // the later delete: ROOM_DELETE for the sid, and the room ends
+  live::Report(*live::ReportTypeFor(0x000B0011), live::CurrentSid());
+  CHECK(!live::Hosting() && live::CurrentSid() == 0);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 1; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypeRoomDelete);
+    const auto m = got.empty() ? std::nullopt : wire::DecodeRoomDelete(got[0].body);
+    CHECK(m && m->sid == live::SidBytes(sid));
+  }
+  live::ResetForTest();
+}
+
+// R105: a NON-host's leave (not seen in the proof) ends the local room as before.
+static void NonHostLeave() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  At(1000);
+  const uint32_t t = live::BeginJoin(kRoomSid);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0 && live::CurrentSid() == kRoomSid);
+  live::Report(*live::ReportTypeFor(0x000B0013), kRoomSid);
+  CHECK(live::CurrentSid() == 0 && !live::Hosting());
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomLeave).size() == 1; }, 500));
+  live::ResetForTest();
+}
+
+// R106: an end-of-room report posted while the link was down is posted once more after the re-sign-in; one older than
+// 30000 ms is not; once per report.
+static void Repost() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  At(1000);
+  uint32_t t = live::BeginJoin(kRoomSid);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0);
+  Frame(1001);
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->link() != doa4::rpo::Client::Link::kUp; }, 500));
+  At(1500);
+  live::Report(*live::ReportTypeFor(0x000B0011), kRoomSid);  // the joiner's delete, while the link is down
+  CHECK(live::CurrentSid() == 0);
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 2; }, 500));
+  QuietMs(60);
+  CHECK(fake.received_of(wire::kTypeRoomDelete).empty());  // the first Post was dropped
+  Frame(31499);  // 29999 ms after the report: posted again
+  CHECK(live::Counters().reposts == 1);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 1; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypeRoomDelete);
+    const auto m = got.empty() ? std::nullopt : wire::DecodeRoomDelete(got[0].body);
+    CHECK(m && m->sid == live::SidBytes(kRoomSid) && !got.empty() && got[0].conn == 2);
+  }
+  CHECK(g_log.Holds("rooms: delete posted again after a sign-in"));
+  // once per report: another sign-in posts nothing more
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 3; }, 500));
+  Frame(31600);
+  CHECK(live::Counters().reposts == 1);
+  // a report 30000 ms old at the sign-in: not posted again
+  At(40000);
+  t = live::BeginJoin(0x80AABBCCDDEEFF02ull);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0);
+  live::Report(wire::kTypeRoomDelete, 0x80AABBCCDDEEFF02ull);  // link up: the fake gets it
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 2; }, 500));
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 4; }, 500));
+  Frame(70000);
+  CHECK(live::Counters().reposts == 1);
+  QuietMs(100);
+  CHECK(fake.received_of(wire::kTypeRoomDelete).size() == 2);
+  live::ResetForTest();
+}
+
+// R107: a held create or join whose success was not delivered to the game leaves its room.
+static void Undelivered() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  uint32_t ticket = 0;
+  const uint64_t sid = HostWithJoiner(fake, 1000, &ticket);
+  live::UndeliveredCreate(ticket + 1000);  // another ticket: nothing
+  CHECK(live::Hosting() && live::Counters().undelivered == 0);
+  live::UndeliveredCreate(ticket);
+  CHECK(!live::Hosting() && live::CurrentSid() == 0 && !live::CurrentMembers().has_value());
+  CHECK(live::Counters().undelivered == 1);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 1; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypeRoomDelete);
+    const auto m = got.empty() ? std::nullopt : wire::DecodeRoomDelete(got[0].body);
+    CHECK(m && m->sid == live::SidBytes(sid));
+  }
+  Frame(6000);  // +5000: no heartbeat for a room the game was never told about
+  CHECK(live::Counters().heartbeats == 0);
+  live::UndeliveredCreate(ticket);  // once
+  CHECK(live::Counters().undelivered == 1);
+  // a join: ROOM_LEAVE
+  At(7000);
+  const live::CreateCall j = live::BeginGameCreate(JoinCreate(), kRoomSid, SomeSettings(), 0, 0);
+  CHECK(WaitUntil([&] { return live::Ready(j.ticket); }, 500));
+  CHECK(live::FinishGameCreate(j.ticket) == 0 && live::CurrentSid() == kRoomSid);
+  live::UndeliveredCreate(j.ticket);
+  CHECK(live::CurrentSid() == 0 && live::Counters().undelivered == 2);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomLeave).size() == 1; }, 500));
+  // a refused create: nothing to leave
+  fake.AnswerNext(wire::kTypeRoomCreate, 2);
+  const live::CreateCall c = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 3, 3);
+  CHECK(WaitUntil([&] { return live::Ready(c.ticket); }, 500));
+  CHECK(live::FinishGameCreate(c.ticket) == 0x80004005u);
+  live::UndeliveredCreate(c.ticket);
+  CHECK(live::Counters().undelivered == 2);
+  QuietMs(100);
+  CHECK(fake.received_of(wire::kTypeRoomDelete).size() == 1);
+  live::ResetForTest();
+}
+
 static Bytes RecordFor(uint32_t host) {
   session::CreateRequest c = HostCreate();
   doa4::rp::meet::Record r = session::SessionRecord(int(host), c, 9, SomeSettings());
@@ -621,13 +802,14 @@ static void JoinAndMembers() {
   CHECK(WaitUntil([&] { Frame(2300); return live::Counters().rooms_gone == 1; }, 500));
   CHECK(g_log.Holds("rooms: room gone 44556677 reason 1"));
   CHECK(live::CurrentSid() == kRoomSid && live::GamePort().IsMember(kHostNumber));
-  // the leave (0x000B0013): ROOM_LEAVE for the sid, the room ends here
-  live::Report(*live::ReportTypeFor(0x000B0013), live::CurrentSid());
+  // the joiner's end of the room is its DELETE (0x000B0011; the recorded shape, task-7-g2-evidence.md:100-112):
+  // ROOM_DELETE for the sid, the room ends here
+  live::Report(*live::ReportTypeFor(0x000B0011), live::CurrentSid());
   CHECK(live::CurrentSid() == 0 && !live::CurrentMembers().has_value() && !live::GamePort().IsMember(kHostNumber));
-  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomLeave).size() == 1; }, 500));
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 1; }, 500));
   {
-    const auto got = fake.received_of(wire::kTypeRoomLeave);
-    const auto m = got.empty() ? std::nullopt : wire::DecodeRoomLeave(got[0].body);
+    const auto got = fake.received_of(wire::kTypeRoomDelete);
+    const auto m = got.empty() ? std::nullopt : wire::DecodeRoomDelete(got[0].body);
     CHECK(m && m->sid == live::SidBytes(kRoomSid));
   }
   live::Report(wire::kTypeRoomStart, 0);  // no sid: nothing sent
@@ -903,6 +1085,10 @@ int main() {
   ReSignIn(4);
   ReSignIn(5);
   HostNoRejoin();
+  HostLeave();
+  NonHostLeave();
+  Repost();
+  Undelivered();
   TicketRiseBeforeFirstFrame();
   RttReport();
   Offline();

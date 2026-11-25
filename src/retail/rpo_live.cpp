@@ -454,7 +454,10 @@ struct Background {  // a heartbeat's or a re-join's ticket, Taken at every OnFr
 };
 
 struct Rooms {
-  std::mutex mu;  // guards everything below; a leaf lock (only the client's and the carrier's own locks inside it)
+  // guards everything below. Held across the client's and the carrier's short-locked calls (Submit, Post, Take,
+  // TakeMembers, Carrier::SetRoom / ClearRoom / SetTicket, which queue data and set an event); none of those takes the
+  // rooms mutex, State::mu or the request queue's lock, so the order rooms -> client / carrier is never reversed
+  std::mutex mu;
   std::map<uint32_t, Held> held, abandoned;
   std::map<uint32_t, Background> background;
   uint64_t sid = 0;  // the game's current sid (0 = none)
@@ -472,6 +475,21 @@ struct Rooms {
   std::optional<uint32_t> last_frame;
   std::map<uint64_t, ListedRoom> listed;
   RoomCounters counters;
+  // R106: the last end-of-room report posted (a delete, or a non-host's leave), re-posted once at the next sign-in rise
+  // within kRepostMs (Client::Post drops a request while the link is down)
+  struct EndReport {
+    uint8_t type = 0;
+    uint64_t sid = 0;
+    uint32_t at = 0;
+  };
+  std::optional<EndReport> last_end;
+  // R107: the latest held create or join that finished with success, until the frame step says it was delivered
+  struct Success {
+    uint32_t ticket = 0;
+    uint8_t type = 0;
+    uint64_t sid = 0;
+  };
+  std::optional<Success> last_success;
 };
 
 Rooms& RM() {
@@ -579,6 +597,8 @@ void ResetRoomsForTest() {
   r.last_frame.reset();
   r.listed.clear();
   r.counters = {};
+  r.last_end.reset();
+  r.last_success.reset();
 }
 
 void SetClockForTest(std::function<uint32_t()> now_ms) {
@@ -699,6 +719,7 @@ uint32_t FinishCreate(uint32_t ticket) {
         r.member = false;
         r.token = m->token;
         r.last_heartbeat = now;
+        r.last_success = Rooms::Success{ticket, wire::kTypeRoomCreate, h.sid};  // R107: until delivered
         r.room = std::move(h);
         result = 0;
       } else {
@@ -796,6 +817,7 @@ uint32_t FinishJoin(uint32_t ticket) {
         r.member = true;
         r.hosting = false;
         r.token = m->token;
+        r.last_success = Rooms::Success{ticket, wire::kTypeRoomJoin, h.sid};  // R107: until delivered
         result = 0;
       } else {
         // joined a room the game has since left (a leave or delete reported while it was held): left again
@@ -877,13 +899,44 @@ void Report(uint8_t type, uint64_t sid) {
     case wire::kTypeRoomEnd: body = wire::Encode(wire::RoomEnd{b}); break;
     default: return;
   }
+  const uint32_t now = Now();
   c->Post(type, std::move(body));
   if (type != wire::kTypeRoomLeave && type != wire::kTypeRoomDelete) return;
   Rooms& r = RM();
   std::lock_guard<std::mutex> l(r.mu);
+  // R105: the game's leave (0x000B0013) is the HOST's when a member leaves; the host goes on hosting: nothing changes
+  // here (the server answers it 0 and changes nothing, R22a; its next MEMBERS updates the room), and it is not
+  // re-posted (R106)
+  if (type == wire::kTypeRoomLeave && r.hosting && r.sid == sid) return;
+  r.last_end = Rooms::EndReport{type, sid, now};  // R106: re-posted once at the next sign-in rise
   if (r.sid != sid) return;
   EndRoomLocked(r, sid);
   if (Carrier* k = TheCarrier()) k->ClearRoom();
+}
+
+void UndeliveredCreate(uint32_t ticket) {
+  Client* c = TheClient();
+  Rooms& r = RM();
+  std::vector<std::string> lines;
+  {
+    std::lock_guard<std::mutex> l(r.mu);
+    if (!c || !r.last_success || r.last_success->ticket != ticket) return;
+    const Rooms::Success s = *r.last_success;
+    r.last_success.reset();
+    if (s.type == wire::kTypeRoomCreate) {
+      c->Post(wire::kTypeRoomDelete, wire::Encode(wire::RoomDelete{SidBytes(s.sid)}));
+      lines.push_back("rooms: create not delivered to the game: deleted");
+    } else {
+      c->Post(wire::kTypeRoomLeave, wire::Encode(wire::RoomLeave{SidBytes(s.sid)}));
+      lines.push_back("rooms: join not delivered to the game: left");
+    }
+    ++r.counters.undelivered;
+    if (r.sid == s.sid) {
+      EndRoomLocked(r, s.sid);
+      if (Carrier* k = TheCarrier()) k->ClearRoom();
+    }
+  }
+  Say(lines);
 }
 
 void OnFrame(uint32_t now) {
@@ -914,6 +967,20 @@ void OnFrame(uint32_t now) {
       if (r.member && !r.hosting && r.sid != 0) {
         r.rejoin = true;
         r.rejoin_now = true;
+      }
+      // R106: the last end-of-room report once more (a Post made while the link was down was dropped), when it is
+      // younger than kRepostMs and the game is not in that room now; once per report
+      if (r.last_end) {
+        const Rooms::EndReport e = *r.last_end;
+        r.last_end.reset();
+        if (int32_t(now - e.at) >= 0 && now - e.at < kRepostMs && r.sid != e.sid) {
+          const wire::Sid b = SidBytes(e.sid);
+          c->Post(e.type, e.type == wire::kTypeRoomDelete ? wire::Encode(wire::RoomDelete{b})
+                                                          : wire::Encode(wire::RoomLeave{b}));
+          ++r.counters.reposts;
+          lines.push_back(std::string("rooms: ") + (e.type == wire::kTypeRoomDelete ? "delete" : "leave") +
+                          " posted again after a sign-in");
+        }
       }
     }
     // 3, 4. the pushes
