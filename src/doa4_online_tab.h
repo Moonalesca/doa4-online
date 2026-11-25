@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "doa4_online_view.h"
+#include "retail/rpo_live.h"  // real online Task 17: the player name field (PendingName, SetPendingName, TimedText)
 
 namespace doa4 {
 
@@ -46,6 +47,12 @@ class OnlineTab {
   char join_[64] = {};
   char reach_[64] = {};
   bool join_seeded_ = false;  // the join field starts from the last code once
+  // Real online Task 17 (R171, R172): the `Player name` field (15 characters + NUL), seeded once from PendingName() the
+  // first time it is shown; the last Save's result text, shown for rpo::live::kNoticeMs, and which result it was.
+  char name_[16] = {};
+  bool name_seeded_ = false;
+  rpo::live::TimedText name_result_;
+  rpo::live::NameSet name_result_kind_ = rpo::live::NameSet::kSaved;
 };
 
 }  // namespace doa4

@@ -65,6 +65,13 @@ struct Process {
   stats::Boards boards;
   // Task 16b fix round 1 (F1): the client's outbox, `unsent` wrapped so that each ACK ends its write's pending views
   StatsOutbox* watched = nullptr;
+  // Task 17 (R169): this start's identity file, written by AtPostSetup before `start` for EVERY start (a refused one
+  // included) and not changed after it; SetPendingName reads and saves it. pending_name: the name the next start uses,
+  // the start's name for an online or offline start ("" for a refused one), then each saved name; guarded by name_mu
+  // (a leaf: nothing else is locked while it is held), which also serialises SetPendingName's read and save.
+  std::filesystem::path identity_file;
+  std::mutex name_mu;
+  std::string pending_name;
 };
 
 // Fix round 1 (R158, F1), fix round 2 (R163, N1/N2): the unsent file as the client's outbox, keeping Boards' pending
@@ -237,6 +244,20 @@ const std::string& TimedText::Text(uint64_t now_ms) const {
   return now_ms < until_ms_ ? text_ : kNone;
 }
 
+bool NameFieldShown(std::optional<Start> started) { return Answers(started); }
+
+std::string NameSetText(NameSet result) {
+  switch (result) {
+    case NameSet::kSaved:
+      return "Name saved.";
+    case NameSet::kInvalid:
+      return "Use 1 to 15 letters A-Z and digits 0-9, no spaces.";
+    case NameSet::kCannotSave:
+      break;
+  }
+  return "The name could not be saved: the identity file cannot be written.";
+}
+
 bool CutLog(const std::filesystem::path& file, uintmax_t keep, std::string* why) {
   namespace fs = std::filesystem;
   std::error_code ec;
@@ -302,6 +323,7 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
     if (log) log(line);
   };
   const std::filesystem::path file = IdentityFile(user_data);
+  p.identity_file = file;  // Task 17 (R169): every start, a refused one included
   IdentityError error = IdentityError::kNone;
   Identity id = LoadOrCreateIdentity(file, &error);
   if (const std::optional<StartReport> refused = IdentityRefusal(error, file)) {
@@ -310,6 +332,10 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
     p.number = 0;
     p.xuid = kNeverSignedInXuid;
     p.name.clear();
+    {
+      std::lock_guard<std::mutex> l(p.name_mu);
+      p.pending_name.clear();  // Task 17 (R170): no name field after a refused start
+    }
     say("start: refused: " + refused->text);
     p.start.store(int(Start::kRefusedToStart), std::memory_order_release);
     return p.report;
@@ -332,6 +358,10 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
   const SignIn s = p.client->Start(config, id, log);
   p.report = ReportFor(s);
   p.name = id.name;
+  {
+    std::lock_guard<std::mutex> l(p.name_mu);
+    p.pending_name = id.name;  // Task 17 (R170): the start's name until a save
+  }
   if (p.report.start == Start::kOnline) {
     p.online = true;
     p.number = s.number;
@@ -409,6 +439,31 @@ std::string TabLine() {
   return TabLineFor(in);
 }
 
+// Task 17 (R169, R170): the player name field. identity_file is read only after Started() has a value (it was written
+// before `start` was stored, release / acquire).
+std::string PendingName() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.name_mu);
+  return p.pending_name;
+}
+
+NameSet SetPendingName(std::string_view typed) {
+  std::string upper(typed);
+  for (char& c : upper) {
+    if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');  // (1) a-z only; nothing dropped
+  }
+  if (!ValidName(upper)) return NameSet::kInvalid;  // (2)
+  if (!Answers(Started())) return NameSet::kCannotSave;  // (3) no start, or a refused one: the file is never touched
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.name_mu);
+  std::optional<Identity> id = ReadIdentity(p.identity_file, nullptr);  // (4) never creates a missing file
+  if (!id) return NameSet::kCannotSave;
+  id->name = upper;  // (5) seed and number as the file holds them
+  if (!SaveIdentity(p.identity_file, *id)) return NameSet::kCannotSave;
+  p.pending_name = upper;
+  return NameSet::kSaved;
+}
+
 void NoteSigninUi() {
   if (Started() != Start::kOffline) return;
   P().notices_asked.fetch_add(1, std::memory_order_acq_rel);
@@ -459,6 +514,11 @@ void ResetForTest() {
   p.number = 0;
   p.xuid = kNeverSignedInXuid;
   p.name.clear();
+  p.identity_file.clear();  // Task 17
+  {
+    std::lock_guard<std::mutex> l(p.name_mu);
+    p.pending_name.clear();
+  }
   p.log = nullptr;
   p.notices_asked.store(0);
   p.notices_taken.store(0);

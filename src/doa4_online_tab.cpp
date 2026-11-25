@@ -5,6 +5,8 @@
 #include <imgui.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -27,6 +29,16 @@ constexpr float kCodeFieldWidth = 220.0f;  // the join and reach-out code fields
 constexpr const char* kDelayNote = "The host decides the delay for both players.";
 constexpr const char* kStatsLabel = "Show ping and input delay over the game (F9)";
 constexpr const char* kNoticeLabel = "Tell me about new versions at start-up";
+// Real online Task 17 (R171): the player name field's texts.
+constexpr const char* kNameLabel = "Player name";
+constexpr const char* kNameNextStart = "A new name is used from the next start.";
+
+// Steady-clock milliseconds, as doa4_net_overlay.cpp NowMs (the name field's result text, R172).
+uint64_t NowMs() {
+  return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count());
+}
 
 // The code fields drop whitespace as it is typed or pasted with Ctrl+V (ImGui runs each pasted character through the
 // filter too); the user, 2026-11-11: a copied code often carries spaces or a line break.
@@ -57,6 +69,30 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
 
   ImGui::SeparatorText("Online play");
   ImGui::TextWrapped("%s", view.status_line.c_str());
+  // Real online Task 17 (R171, R172), the kOnline branch: NameFieldShown is true only after an online or offline start
+  // of the DOA ONLINE mode (Started() has no value under kOff, kLog and kOn), so no other mode draws or runs this.
+  if (rpo::live::NameFieldShown(rpo::live::Started())) {
+    if (!name_seeded_) {
+      name_seeded_ = true;
+      const std::string pending = rpo::live::PendingName();
+      std::snprintf(name_, sizeof name_, "%s", pending.c_str());
+    }
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(kNameLabel);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()));
+    ImGui::InputText("##player_name", name_, sizeof name_, ImGuiInputTextFlags_CharsUppercase);
+    ImGui::SameLine();
+    if (ImGui::Button("Save##player_name")) {
+      name_result_kind_ = rpo::live::SetPendingName(name_);
+      name_result_.Show(rpo::live::NameSetText(name_result_kind_), NowMs(), rpo::live::kNoticeMs);
+    }
+    ImGui::TextDisabled("%s", kNameNextStart);
+    if (const std::string& said = name_result_.Text(NowMs()); !said.empty()) {
+      const bool saved = name_result_kind_ == rpo::live::NameSet::kSaved;
+      ImGui::TextColored(saved ? kDoneColor : kErrorColor, "%s", said.c_str());
+    }
+  }
   if (!view.suits_line.empty()) ImGui::TextWrapped("%s", view.suits_line.c_str());
   if (!view.event_line.empty()) {
     const bool refusal = in.lobby.refusal != "none" || in.lobby.session_refused;
@@ -233,6 +269,16 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
     w.push_back(text(*t));
   }
   if (restart_warning) w.push_back(text(restart_warning));
+  // Real online Task 17: the name field's rows, only while Draw draws them (the menu's width in every other mode is as
+  // before); the result line may be any of the three texts
+  if (rpo::live::NameFieldShown(rpo::live::Started())) {
+    w.push_back(row({text(kNameLabel), display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()), button("Save##player_name")}));
+    w.push_back(text(kNameNextStart));
+    for (const rpo::live::NameSet r :
+         {rpo::live::NameSet::kSaved, rpo::live::NameSet::kInvalid, rpo::live::NameSet::kCannotSave}) {
+      w.push_back(text(rpo::live::NameSetText(r)));
+    }
+  }
   return *std::max_element(w.begin(), w.end());
 }
 

@@ -662,6 +662,47 @@ int main() {
     CHECK(Temps(dirfile).empty());
   }
 
+  std::printf("group: ReadIdentity reads and never creates (Task 17, R169)\n");
+  {
+    // a missing file in a missing folder: nullopt, kUnreadable, neither the file nor its folder made
+    const fs::path dir = root / ("c" + std::to_string(++case_no));  // never created
+    const fs::path missing = dir / "identity";
+    IdentityError e = IdentityError::kNone;
+    CHECK(!ReadIdentity(missing, &e).has_value());
+    CHECK(e == IdentityError::kUnreadable);
+    CHECK(!fs::exists(dir));
+    // a missing file in an existing folder: the same, no file and no temp made
+    const fs::path missing2 = fresh();
+    e = IdentityError::kNone;
+    CHECK(!ReadIdentity(missing2, &e).has_value());
+    CHECK(e == IdentityError::kUnreadable);
+    CHECK(!fs::exists(missing2) && Temps(missing2).empty());
+    // malformed (one change from a good file, bytes the writer never writes): nullopt, kMalformed, bytes unchanged
+    const fs::path bad = fresh();
+    const std::string junk = "v=1\r\nseed=zz\r\nname=KASUMI\r\nnumber=66051\r\n";
+    Put(bad, junk);
+    e = IdentityError::kNone;
+    CHECK(!ReadIdentity(bad, &e).has_value());
+    CHECK(e == IdentityError::kMalformed);
+    CHECK(Get(bad) == std::optional<std::string>(junk));
+    // a good file (CR LF, a hand-edited lower-case name): equal to LoadOrCreateIdentity's result, kNone, not rewritten
+    const fs::path good = fresh();
+    const std::string text = "v=1\r\nseed=" + std::string(kSeedAHex) + "\r\nname=kasumi\r\nnumber=66051\r\n";
+    Put(good, text);
+    e = IdentityError::kMalformed;
+    const std::optional<Identity> read = ReadIdentity(good, &e);
+    CHECK(e == IdentityError::kNone);
+    IdentityError e2 = IdentityError::kMalformed;
+    const Identity loaded = LoadOrCreateIdentity(good, &e2);
+    CHECK(e2 == IdentityError::kNone);
+    CHECK(read.has_value() && *read == loaded);
+    CHECK(read.has_value() && read->seed == SeedA() && read->name == "KASUMI" && read->number == 66051u);
+    CHECK(Get(good) == std::optional<std::string>(text));
+    // a null error pointer is allowed
+    CHECK(ReadIdentity(good, nullptr) == std::optional<Identity>(loaded));
+    CHECK(!ReadIdentity(missing, nullptr).has_value() && !fs::exists(dir));
+  }
+
   std::printf("group: leftover temp files are ignored and left alone\n");
   {
     // Both temp shapes: the save's own <file>.<16 hex>.tmp and the older <file>.tmp. The good file is NOT in the

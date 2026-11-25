@@ -66,6 +66,11 @@ struct Identity {
 enum class IdentityError { kNone, kUnreadable, kMalformed, kCannotCreate };
 
 Identity LoadOrCreateIdentity(const std::filesystem::path& file, IdentityError* error);
+// Task 17 (ruling R169): LoadOrCreateIdentity's reading half, which never creates or writes anything. A file that
+// exists and loads: its Identity (the name SanitiseName'd), *error = kNone. Otherwise std::nullopt with *error =
+// kUnreadable (a MISSING file included, and every case LoadOrCreateIdentity calls kUnreadable) or kMalformed (as
+// LoadOrCreateIdentity). `error` may be null.
+std::optional<Identity> ReadIdentity(const std::filesystem::path& file, IdentityError* error);
 bool SaveIdentity(const std::filesystem::path& file, const Identity& identity);
 
 bool ValidName(std::string_view name);

@@ -379,6 +379,15 @@ bool ReplaceFileBytes(const fs::path& file, std::string_view bytes) {
   return c == Commit::kDone;
 }
 
+// Task 17 (R169): ReadExisting alone. A missing file is not a regular file there, so it is kUnreadable; nothing is made.
+std::optional<Identity> ReadIdentity(const fs::path& file, IdentityError* error) {
+  IdentityError local = IdentityError::kNone;
+  IdentityError& err = error ? *error : local;
+  Identity id = ReadExisting(file, err);
+  if (err != IdentityError::kNone) return std::nullopt;
+  return id;
+}
+
 Identity LoadOrCreateIdentity(const fs::path& file, IdentityError* error) {
   IdentityError local = IdentityError::kNone;
   IdentityError& err = error ? *error : local;

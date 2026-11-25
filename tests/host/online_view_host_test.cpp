@@ -703,7 +703,31 @@ static void TestCodeSpaces() {
   CHECK_EQ(PastedCode("  AB", 3), "AB");                                          // stripped before the cut (not "")
 }
 
+// Real online Task 12 (doa4_online_view.cpp, the rpo_line branch; R87 M4, carried to Task 17): a non-empty rpo_line
+// is the status line and hides Join, Host, the code, Reach out, Start and Disconnect. Each fixture is first shown to
+// set the flags it covers without the line, so every cleared flag is seen going from true to false.
+static void TestRpoLine() {
+  const std::string line = "DOA ONLINE test: signed in as KASUMI (player 66051)";
+  In offline;  // Join and Host
+  In hosting = Open(State::kHosting, true);  // the code, Reach out and Disconnect
+  hosting.lobby.my_code = "AbCdEfG";
+  In connected = Open(State::kConnected, true);  // Start and Disconnect
+  connected.lobby.ping_samples = 4;
+  connected.lobby.can_start = true;
+  const View vo = Describe(offline), vh = Describe(hosting), vc = Describe(connected);
+  CHECK(vo.show_join && vo.show_host);
+  CHECK(vh.show_code && vh.show_reach_out && vh.show_disconnect);
+  CHECK(vc.show_start && vc.show_disconnect);
+  for (In in : {offline, hosting, connected}) {
+    in.rpo_line = line;
+    const View v = Describe(in);
+    CHECK_EQ(v.status_line, line);
+    CHECK(!v.show_join && !v.show_host && !v.show_code && !v.show_reach_out && !v.show_start && !v.show_disconnect);
+  }
+}
+
 int main() {
+  TestRpoLine();
   TestCodeSpaces();
   TestOffline();
   TestHosting();
