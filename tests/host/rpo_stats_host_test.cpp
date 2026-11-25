@@ -589,18 +589,21 @@ void BoardsOwnWrites() {
   CHECK(a.Put(k, p0F, 200));
   a.Done(k);
   CHECK(a.Get(k, 200).has_value() && a.counters().stale_puts == 1);
-  // (2) hand-over (WriteQueued), a page sent and answered before the write's ACK -> nothing; a page sent before the
-  // ACK and Put after it -> nothing; a fetch sent after the ACK -> fresh; another view unaffected
+  // (2) fetches in flight at the hand-over (WriteQueued): one answered before the write's ACK -> nothing; one Put after
+  // the ACK -> nothing (an older generation); a fetch sent after the ACK -> fresh; another view unaffected.
+  // Fix round 2 (D1, R164): a key of a view with a write pending is HELD by NextWant (not sent; it keeps its place).
   rs::Boards b;
   CHECK(b.Put(k, p0F, 100) && b.Get(k, 100).has_value());
+  CHECK(b.Want(k) && SameKey(b.NextWant(), k));    // in flight before the hand-over
+  CHECK(b.Want(k2) && SameKey(b.NextWant(), k2));  // in flight before the hand-over
   b.WriteQueued(0x0F);
   CHECK(b.PendingWrites(0x0F) == 1 && !b.Get(k, 100));  // marked at the hand-over
-  CHECK(b.Want(k) && SameKey(b.NextWant(), k));
-  CHECK(b.Put(k, p0F, 150));  // sent after the hand-over, answered before the ACK
+  CHECK(b.Put(k, p0F, 150));  // answered before the ACK
   b.Done(k);
   CHECK(!b.Get(k, 150));
-  CHECK(b.Want(k2) && SameKey(b.NextWant(), k2));  // sent before the ACK
-  CHECK(b.Want(k4) && SameKey(b.NextWant(), k4));  // view 0x04: no write of its own
+  CHECK(b.Want(k) && b.Want(k4));
+  CHECK(SameKey(b.NextWant(), k4));  // view 0x04: no write of its own; 0x0F's key k (wanted first) is held
+  CHECK(!b.NextWant().has_value());  // only the held key waits
   b.WriteAcked(0x0F);
   CHECK(b.PendingWrites(0x0F) == 0);
   CHECK(b.Put(k2, p0F, 160));  // Put after the ACK, sent before it: an older generation
@@ -608,20 +611,30 @@ void BoardsOwnWrites() {
   CHECK(!b.Get(k2, 160));
   CHECK(b.Put(k4, p04, 160) && b.Get(k4, 160).has_value());
   b.Done(k4);
-  CHECK(b.Want(k) && SameKey(b.NextWant(), k));  // sent after the ACK
+  CHECK(SameKey(b.NextWant(), k));  // released at pending 0: sent after the ACK
   CHECK(b.Put(k, p0F, 170));
   b.Done(k);
   CHECK(b.Get(k, 170).has_value());
   CHECK(b.counters().stale_puts == 2 && b.counters().writes_queued == 1 && b.counters().writes_acked == 1);
-  // two writes pending: the first ACK leaves one pending, so a fetch sent between the two ACKs is still not fresh
+  // two writes pending: the first ACK leaves one pending, so the key stays held; a fetch in flight from before stays
+  // not fresh
+  CHECK(b.Want(k2) && SameKey(b.NextWant(), k2));
   b.WriteQueued(0x0F);
   b.WriteQueued(0x0F);
   b.WriteAcked(0x0F);
   CHECK(b.PendingWrites(0x0F) == 1);
-  CHECK(b.Want(k) && SameKey(b.NextWant(), k));
-  CHECK(b.Put(k, p0F, 180));
+  CHECK(b.Want(k) && !b.NextWant().has_value());
+  CHECK(b.Put(k2, p0F, 180));
+  b.Done(k2);
+  CHECK(!b.Get(k2, 180));
+  // a held key is never dropped: the wants cap still counts it (8 waiting, the 9th refused)
+  for (uint32_t i = 10; i < 17; ++i) CHECK(b.Want(Key(0x0F, 0, i, 0, 10)));
+  CHECK(!b.Want(Key(0x0F, 0, 17, 0, 10)));
+  b.WriteAcked(0x0F);
+  CHECK(SameKey(b.NextWant(), k));  // the held key first (its place kept)
+  for (uint32_t i = 10; i < 17; ++i) CHECK(SameKey(b.NextWant(), Key(0x0F, 0, i, 0, 10)));
+  for (uint32_t i = 10; i < 17; ++i) b.Done(Key(0x0F, 0, i, 0, 10));
   b.Done(k);
-  CHECK(!b.Get(k, 180));
   b.WriteAcked(0x0F);
   b.WriteAcked(0x0F);  // one more than queued: never below 0
   CHECK(b.PendingWrites(0x0F) == 0);

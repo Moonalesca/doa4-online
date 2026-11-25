@@ -363,9 +363,14 @@ bool Boards::Want(const BoardKey& key) {
 
 std::optional<BoardKey> Boards::NextWant() {
   std::lock_guard<std::mutex> l(mu_);
-  if (wants_.empty()) return std::nullopt;
-  const BoardKey k = wants_.front();
-  wants_.erase(wants_.begin());
+  // fix round 2 (D1, R164): the oldest wanted key whose view has no own write pending; a held key keeps its place
+  const auto it = std::find_if(wants_.begin(), wants_.end(), [&](const BoardKey& w) {
+    const auto p = pending_.find(w.view);
+    return p == pending_.end() || p->second == 0;
+  });
+  if (it == wants_.end()) return std::nullopt;
+  const BoardKey k = *it;
+  wants_.erase(it);
   flying_.push_back(Flight{k, gen_[k.view]});  // F1: the view's generation at send
   return k;
 }

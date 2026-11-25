@@ -114,6 +114,10 @@ class Views {
 // but never served (Get none, Stale true), so the game's next create answers the own row and wants it again; a fetch
 // sent after the last pending write's ACK is answered after the server applied it, and is stored fresh. A Put of a key
 // not in flight (a direct call) counts as sent at the current generation.
+// Fix round 2 (R164, D1): NextWant gives the oldest wanted key whose view has NO own write pending; a key of a view with
+// one is held (not sent, kept in its place, still counted against kMaxBoardWants, never dropped for being held) and goes
+// out at the first NextWant after the view's pending count reaches 0, so the first refetch after an own write is sent
+// after its ACK and is fresh. The generation compare stays for fetches already in flight when a write is queued.
 // Fix round 1 (R159, R2): a page holding a row of rank 0 is dropped, counted (the server ranks from 1: stats.go
 // PageStart; R168's rank rule covers by-rank creates only). Put's `why` (when given) names a drop: "mismatch" or
 // "rank 0".

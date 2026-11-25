@@ -67,27 +67,73 @@ struct Process {
   StatsOutbox* watched = nullptr;
 };
 
-// Fix round 1 (R158, F1): the unsent file as the client's outbox, seeing each write's ACK. Acked(write_id) is called by
-// the client thread for ACK 0, 1 or 2 (rpo_client.h) and for a front record that does not decode (nothing to end
-// then): the views of the record with that write_id each get Boards::WriteAcked, then the call goes on to the file.
-// Boards' leaf mutex only; never the client's (the client calls the outbox with its mutex free).
+// Fix round 1 (R158, F1), fix round 2 (R163, N1/N2): the unsent file as the client's outbox, keeping Boards' pending
+// counts equal to the records in it. The rule: every record in the outbox is pending exactly once, from the moment it is
+// in the outbox until it leaves it (its ACK 0, 1 or 2, or a removal without one). A body handed to the client was
+// counted at the hand-over (StatsWrite's WriteQueued); the records an earlier run left in the file at Load were counted
+// at the start (AtPostSetup). Every other change is seen by comparing the file's records (inner All()) before and after
+// each call: on Append, the records that appeared other than this body (an earlier run's records adopted, rpo_unsent.h
+// Adopt) are WriteQueued, the records that left (an adoption that drops this run's newest when full) are WriteAcked,
+// and the body itself, when it did not land (full, a bad length, dropped at once), is WriteAcked; on Acked, the records
+// that left (the acked one, and any an adoption dropped) are WriteAcked and the ones that appeared are WriteQueued. So a
+// record never counted (adopted and acked in one call) is never WriteAcked. A record that does not decode counts nothing
+// either way. Called on the client thread only (rpo_client.h), with the client's mutex free; Boards' leaf mutex only.
 class WatchedOutbox : public StatsOutbox {
  public:
   WatchedOutbox(StatsOutbox* inner, stats::Boards* boards) : inner_(inner), boards_(boards) {}
-  bool Append(std::span<const uint8_t> body) override { return inner_->Append(body); }
-  void Acked(std::span<const uint8_t, 16> write_id) override {
-    for (const std::vector<uint8_t>& rec : inner_->All()) {
-      if (rec.size() < 16 || !std::equal(write_id.begin(), write_id.end(), rec.begin())) continue;
-      if (const std::optional<wire::StatsWrite> w = wire::DecodeStatsWrite(rec)) {
-        for (const wire::View& v : w->views) boards_->WriteAcked(v.view_id);
-      }
-      break;  // the oldest record with that write_id: the one the file removes
+  bool Append(std::span<const uint8_t> body) override {
+    const Records before = Count(inner_->All());
+    const bool ok = inner_->Append(body);
+    Records after = Count(inner_->All());
+    const std::vector<uint8_t> mine(body.begin(), body.end());
+    const auto landed = after.find(mine);
+    const auto had = before.find(mine);
+    const int grew = (landed == after.end() ? 0 : landed->second) - (had == before.end() ? 0 : had->second);
+    if (grew > 0) {
+      after[mine] -= 1;  // this body: counted at its hand-over
+    } else {
+      Ended(mine);  // did not land: its hand-over's count ends here
     }
+    Diff(before, after);
+    return ok;
+  }
+  void Acked(std::span<const uint8_t, 16> write_id) override {
+    const Records before = Count(inner_->All());
     inner_->Acked(write_id);
+    Diff(before, Count(inner_->All()));
   }
   std::vector<std::vector<uint8_t>> All() const override { return inner_->All(); }
 
  private:
+  using Records = std::map<std::vector<uint8_t>, int>;
+  static Records Count(const std::vector<std::vector<uint8_t>>& all) {
+    Records r;
+    for (const std::vector<uint8_t>& rec : all) ++r[rec];
+    return r;
+  }
+  void Views(const std::vector<uint8_t>& rec, bool queued) {
+    const std::optional<wire::StatsWrite> w = wire::DecodeStatsWrite(rec);
+    if (!w) return;
+    for (const wire::View& v : w->views) {
+      if (queued) {
+        boards_->WriteQueued(v.view_id);
+      } else {
+        boards_->WriteAcked(v.view_id);
+      }
+    }
+  }
+  void Ended(const std::vector<uint8_t>& rec) { Views(rec, false); }
+  // records that left -> WriteAcked; records that appeared -> WriteQueued (each copy once)
+  void Diff(const Records& before, const Records& after) {
+    for (const auto& [rec, n] : before) {
+      const auto a = after.find(rec);
+      for (int i = a == after.end() ? 0 : a->second; i < n; ++i) Ended(rec);
+    }
+    for (const auto& [rec, n] : after) {
+      const auto b = before.find(rec);
+      for (int i = b == before.end() ? 0 : b->second; i < n; ++i) Views(rec, true);
+    }
+  }
   StatsOutbox* inner_;
   stats::Boards* boards_;
 };

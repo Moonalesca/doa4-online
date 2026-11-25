@@ -719,23 +719,205 @@ void BoardsOwnWriteOrder(const fs::path& root) {
         live::Start::kOnline);
   CHECK(Frames([&] { return live::BoardCount().pages == 2; }, 3000));  // the prefetch
   CHECK(live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
-  // the write, then the create at once: the own row (stale), one pending write
+  // a fetch IN FLIGHT when the write is handed over (the page around kOther: sent by one frame, Put by a later one)
+  CHECK(!live::BoardFor(0, kOther, 10, Spec(0x0F)).has_value());
+  const size_t sent0 = go.Reads().size();
+  live::OnFrame(g_now);
+  CHECK(WaitUntil([&] { return go.Reads().size() == sent0 + 1; }, 2000));
+  // the write, then the own create at once: the own row (stale), one pending write
   CHECK(live::StatsWrite(kOwn, {{0x0F, {{"p20000018", "00000000000026ac"}}}}).fate == live::WriteFate::kQueued);
   CHECK(live::BoardsPendingWrites(0x0F) == 1);
   CHECK(!live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
-  // the read is answered before the ACK (700 ms): Put, but stored stale
+  // the in-flight read is answered before the ACK (700 ms): Put, but stored stale (F1's generation)
   CHECK(Frames([&] { return live::BoardCount().pages == 3; }, 3000));
   CHECK(live::BoardsPendingWrites(0x0F) == 1);  // the precondition: the page arrived before the ACK
-  CHECK(live::BoardsCacheCount().stale_puts >= 1);
+  CHECK(live::BoardsCacheCount().stale_puts == 1);
+  CHECK(!live::BoardFor(0, kOther, 10, Spec(0x0F)).has_value());
+  // fix round 2 (D1, R164): the own key's want is HELD while the write is pending: no BOARD_READ for 300 ms of frames
+  Frames([] { return false; }, 300);
+  CHECK(live::BoardsPendingWrites(0x0F) == 1);  // the precondition: still before the ACK
+  CHECK(go.Reads().size() == sent0 + 1);
   CHECK(!live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
-  CHECK(log.Count("boards: create view 0x0000000F type 0 rows 10 -> own row (stale)") == 2);
-  // the ACK reaches the outbox: nothing pending; a create then wants it again, and the fetch sent now is fresh
+  // three stale creates of view 0x0F so far: kOwn after the write, kOther after its stale Put, kOwn now
+  CHECK(log.Count("boards: create view 0x0000000F type 0 rows 10 -> own row (stale)") == 3);
+  // the ACK reaches the outbox: nothing pending; the next frames send the held keys, and their pages are fresh
   CHECK(WaitUntil([] { return live::BoardsPendingWrites(0x0F) == 0; }, 3000));
   CHECK(live::BoardsCacheCount().writes_acked == 1);
-  // each frame a create (the game asking again): it wants the page while stale; a fetch sent after the ACK is fresh
-  CHECK(Frames([&] { return live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value(); }, 3000));
+  CHECK(Frames([&] { return live::BoardCount().pages == 5; }, 3000));
+  CHECK(go.Reads().size() == sent0 + 3);
+  CHECK(live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
+  CHECK(live::BoardFor(0, kOther, 10, Spec(0x0F)).has_value());
   live::ResetForTest();
   live::SetClockForTest({});
+}
+
+// Fix round 2 (D1, R164): the Survival end's timing. The game asks the Survival board twice after a run, 13 frames apart
+// (rp13b_sv1 f=4295, f=4308; recon Q2c). With the STATS_WRITE's ACK and the page each answered at once, the first create
+// answers the own row and the second gets the real page. Wrong versions: the want sent before the ACK (its page is then
+// stored stale and nothing asks again before the second create: the 5f93c68 code), a held want never released.
+void BoardsSurvivalTiming(const fs::path& root) {
+  const fs::path ud = root / "boards_survival";
+  FakeServer fake(Opts());
+  GoLikeBoards go;
+  fake.set_handler(go.Handler());  // STATS_WRITE: the default ACK 0, at once
+  CHECK(fake.Start());
+  Lines log;
+  g_now = 9000;
+  live::SetClockForTest([] { return g_now; });
+  CHECK(live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink()).start ==
+        live::Start::kOnline);
+  CHECK(Frames([&] { return live::BoardCount().pages == 2; }, 3000));  // the prefetch (0x04 and 0x0F)
+  // the run's end: the write of view 0x04 (its rating p20000007), the first create at once
+  CHECK(live::StatsWrite(kOwn, {{0x04, {{"p20000007", "0000000000000064"}}}}).fate == live::WriteFate::kQueued);
+  CHECK(!live::BoardFor(0, kOwn, 10, Spec(0x04)).has_value());
+  CHECK(log.Holds("boards: create view 0x00000004 type 0 rows 10 -> own row (stale)"));
+  // 13 game frames (16 ms each), then the second create: the real page
+  for (int i = 0; i < 13; ++i) {
+    g_now += 16;
+    live::OnFrame(g_now);
+    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+  }
+  const std::optional<wire::BoardPage> page = live::BoardFor(0, kOwn, 10, Spec(0x04));
+  CHECK(page && page->rows.size() == 1 && page->rows[0].xuid == kOwn);
+  live::ResetForTest();
+  live::SetClockForTest({});
+}
+
+// Fix round 2 (N1, N2; R163): every record in the outbox is pending exactly once, from the moment it is in the outbox
+// until its ACK or its removal without one. Helpers: an earlier run's file of `n` records of `view`.
+Bytes OldWrite(uint32_t view, uint16_t prop_id, uint32_t i) {
+  wire::StatsWrite old;
+  old.write_id.fill(0x5B);
+  old.write_id[0] = uint8_t(i), old.write_id[1] = uint8_t(i >> 8), old.write_id[2] = uint8_t(view);
+  old.xuid = kOwn;
+  wire::View v;
+  v.view_id = view;
+  wire::Prop p;
+  p.prop_id = prop_id;
+  p.op = 1;
+  p.type = 2;
+  p.raw[0] = 1;
+  v.props.push_back(p);
+  old.views.push_back(v);
+  return wire::Encode(old);
+}
+void FileOf(const fs::path& ud, uint32_t view, uint16_t prop_id, uint32_t n) {
+  std::error_code ec;
+  fs::create_directories(ud / "online", ec);
+  Unsent u(live::UnsentFile(ud));
+  u.Load();
+  uint32_t kept = 0;
+  for (uint32_t i = 0; i < n; ++i) kept += u.Append(OldWrite(view, prop_id, i)) ? 1 : 0;
+  CHECK(kept == n && u.All().size() == n);
+}
+// No share at all: Load (and every Adopt while held) cannot read the file (R134's case).
+HANDLE HoldFile(const fs::path& f) {
+  return CreateFileW(f.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+}
+
+// N1, the re-reviewer's P1 (np_runs/ro/t16b/rereview1 p1b.log): an earlier run's record of view 0x0F that Load could
+// not read is adopted at this run's first Append and sent FIRST; its ACK must not end this run's pending write W of
+// 0x0F (W's ACK 1500 ms late). Wrong versions: WriteAcked for a record never counted (the 5f93c68 code: "pending 0
+// acked 1" and the page served fresh before W's ACK), the adopted record not counted.
+void BoardsAdoptedRecord(const fs::path& root) {
+  const fs::path ud = root / "adopt";
+  FileOf(ud, 0x0F, 0x2018, 1);
+  const Bytes old_body = OldWrite(0x0F, 0x2018, 0);
+  FakeServer fake(Opts());
+  GoLikeBoards go;
+  const FakeServer::Handler boards = go.Handler();
+  fake.set_handler([&boards, old_body](const Received& r) -> std::vector<Reply> {
+    if (r.type == wire::kTypeStatsWrite)
+      return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0}), r.body == old_body ? 0u : 1500u}};
+    return boards(r);
+  });
+  CHECK(fake.Start());
+  Lines log;
+  g_now = 5000;
+  live::SetClockForTest([] { return g_now; });
+  HANDLE h = HoldFile(live::UnsentFile(ud));
+  CHECK(h != INVALID_HANDLE_VALUE);
+  CHECK(live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink()).start ==
+        live::Start::kOnline);
+  CHECK(log.Holds("stats: 0 unsent write(s) from an earlier run"));  // the precondition: Load could not read it
+  if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+  CHECK(Frames([&] { return live::BoardCount().pages == 2; }, 3000));  // the prefetch
+  CHECK(live::StatsWrite(kOwn, {{0x0F, {{"p20000018", "00000000000026ac"}}}}).fate == live::WriteFate::kQueued);
+  // the old record is adopted at W's Append (counted), sent first and acked at once: W stays pending
+  CHECK(WaitUntil([&] { return live::BoardsCacheCount().writes_acked >= 1; }, 3000));
+  const std::vector<Received> got = fake.received_of(wire::kTypeStatsWrite);
+  CHECK(!got.empty() && got[0].body == old_body);  // the precondition: the adopted record went first
+  CHECK(live::BoardsPendingWrites(0x0F) == 1);
+  CHECK(live::BoardsCacheCount().writes_queued == 2);  // W at its hand-over, the old record at its adoption
+  bool served = false;
+  Frames([&] {
+    served = served || live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value();
+    return live::BoardsCacheCount().writes_acked >= 2;  // until W's ACK
+  }, 3000);
+  CHECK(!served);  // F1's property: no page of 0x0F served fresh before W's ACK
+  CHECK(WaitUntil([] { return live::BoardsPendingWrites(0x0F) == 0; }, 3000));
+  CHECK(Frames([&] { return live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value(); }, 3000));  // after it: fresh
+  live::ResetForTest();
+  live::SetClockForTest({});
+}
+
+// N2: a body that does not land (the outbox full: 256 records of an earlier run, which the fake never ACKs) ends its
+// pending write when its Append is refused. Wrong version: pending for the rest of the run (the 5f93c68 code).
+void BoardsOutboxFull(const fs::path& root) {
+  const fs::path ud = root / "full";
+  FileOf(ud, 0x0D, 0x2012, 256);
+  FakeServer fake(Opts());
+  GoLikeBoards go;
+  const FakeServer::Handler boards = go.Handler();
+  fake.set_handler([&boards](const Received& r) -> std::vector<Reply> {
+    if (r.type == wire::kTypeStatsWrite) return {};  // never answered: the file stays full
+    return boards(r);
+  });
+  CHECK(fake.Start());
+  Lines log;
+  CHECK(live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink()).start ==
+        live::Start::kOnline);
+  CHECK(live::BoardsPendingWrites(0x0D) == 256);
+  CHECK(live::StatsWrite(kOwn, {{0x0F, {{"p20000018", "00000000000026ac"}}}}).fate == live::WriteFate::kQueued);
+  const Client* c = live::ProcessClient();
+  CHECK(c && WaitUntil([&] { return c->counters().stats_full == 1; }, 3000));  // the precondition: refused, full
+  CHECK(WaitUntil([] { return live::BoardsPendingWrites(0x0F) == 0; }, 1000));
+  CHECK(live::BoardsPendingWrites(0x0D) == 256);
+  live::ResetForTest();
+}
+
+// N1/N2: an adoption that drops this run's newest when full. The earlier file (256 records of 0x0D) cannot be read at
+// the start nor at W's filing (held), so W (0x0F) is kept in memory; once the file can be read, the next write W2
+// (0x04) adopts it: 256 old records first, W dropped (full), W2 refused (full). Pending after: 0x0D 256 (adopted),
+// 0x0F 0, 0x04 0. Wrong versions: adopted records not counted (0x0D 0), W's drop or W2's refusal never ending theirs.
+void BoardsAdoptionDrops(const fs::path& root) {
+  const fs::path ud = root / "adopt_full";
+  FileOf(ud, 0x0D, 0x2012, 256);
+  FakeServer fake(Opts());
+  GoLikeBoards go;
+  const FakeServer::Handler boards = go.Handler();
+  fake.set_handler([&boards](const Received& r) -> std::vector<Reply> {
+    if (r.type == wire::kTypeStatsWrite) return {};
+    return boards(r);
+  });
+  CHECK(fake.Start());
+  Lines log;
+  HANDLE h = HoldFile(live::UnsentFile(ud));
+  CHECK(h != INVALID_HANDLE_VALUE);
+  CHECK(live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink()).start ==
+        live::Start::kOnline);
+  CHECK(live::StatsWrite(kOwn, {{0x0F, {{"p20000018", "00000000000026ac"}}}}).fate == live::WriteFate::kQueued);
+  // W filed while the file is held (kept in memory only) and sent: the precondition
+  CHECK(WaitUntil([&] { return fake.count_type(wire::kTypeStatsWrite) >= 1; }, 3000));
+  CHECK(live::BoardsPendingWrites(0x0F) == 1);
+  if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+  CHECK(live::StatsWrite(kOwn, {{0x04, {{"p20000007", "0000000000000064"}}}}).fate == live::WriteFate::kQueued);
+  const Client* c = live::ProcessClient();
+  CHECK(c && WaitUntil([&] { return c->counters().stats_full >= 1; }, 3000));
+  CHECK(WaitUntil([] { return live::BoardsPendingWrites(0x04) == 0 && live::BoardsPendingWrites(0x0F) == 0; }, 1000));
+  CHECK(live::BoardsPendingWrites(0x0D) == 256);
+  CHECK(log.Holds("of this run's newest writes are not kept and never sent"));
+  live::ResetForTest();
 }
 
 // Task 16b: an offline start: the own row (offline), nothing wanted.
@@ -767,6 +949,10 @@ int main() {
   ClientEnded(root);
   BoardsOnline(root);
   BoardsOwnWriteOrder(root);
+  BoardsSurvivalTiming(root);
+  BoardsAdoptedRecord(root);
+  BoardsOutboxFull(root);
+  BoardsAdoptionDrops(root);
   BoardsOffline(root);
   live::ResetForTest();
   CHECK(g_unexpected_stops == 0);

@@ -475,7 +475,11 @@ StatsCounters StatsCount();
 // the client's outbox is the unsent file wrapped by this file (AtPostSetup), whose Acked(write_id), called by the
 // client thread for ACK 0, 1 or 2, calls WriteAcked for each view of the record with that write_id before passing the
 // call on; the records an earlier run left in the file are WriteQueued at the start. BoardsPendingWrites(view) reads
-// the count.
+// the count. Fix round 2 (R163, N1/N2): the wrapper keeps the count equal to the outbox's records by comparing them
+// before and after each Append and Acked (rpo_live.cpp WatchedOutbox): adopted records are counted when they appear,
+// a body that does not land and a record that leaves without an ACK end theirs, and a record never counted is never
+// ended. Fix round 2 (R164, D1): a wanted key of a view with a write pending is held by Boards::NextWant until the
+// count reaches 0, so OnFrame step 9 (c) sends it at the first frame after the write's ACK.
 uint32_t BoardsPendingWrites(uint32_t view);
 inline constexpr size_t kMaxBoardFetches = 2;
 inline constexpr std::array<uint32_t, 2> kPrefetchViews = {0x04, 0x0F};
