@@ -255,5 +255,68 @@ class CopiesMatchGenerated(unittest.TestCase):
             self.assertNotEqual(self.mutated(name, edit), [], name)
 
 
+# Task 3 follow-up (ruling C28): two lines outside the copied bodies that the marker rule cannot see.
+# (a) Row() is where every marked read gets its address: it must return the installed table's row, not the retail one.
+# (b) The poll hook's first statement is the trace call that the generated sub_824026E8 made before Task 3 moved it here.
+ROW_HEADER = "uint32_t Row(Call& call, uint32_t file) {"
+ROW_RETURN = "  return fr::RowAddress(fr::Installed(), file);"
+POLL_HOOK = "REX_HOOK_RAW(sub_824026E8) {"
+POLL_TRACE = "doa4::np::det::TraceRead(doa4::np::det::kRdCall0, uint32_t(ctx.lr));"
+
+
+def pin_problems(lines):
+    """What is wrong with the two pinned lines in the copies file (an empty list when both hold)."""
+    problems = []
+    try:
+        row = body(lines, ROW_HEADER)
+    except LookupError as e:
+        problems.append(f"Row(): {e}")
+    else:
+        returns = [line for line in row if line.strip().startswith("return")]
+        if returns != [ROW_RETURN]:
+            problems.append(f"Row(): return lines {returns!r}, expected [{ROW_RETURN!r}]")
+    try:
+        hook = body(lines, POLL_HOOK)
+    except LookupError as e:
+        problems.append(f"poll hook: {e}")
+    else:
+        statements = [line.split("//", 1)[0].strip() for line in hook]
+        statements = [s for s in statements if s]
+        if not statements or statements[0] != POLL_TRACE:
+            problems.append(f"poll hook: first statement {statements[:1]!r}, expected {POLL_TRACE!r}")
+    return problems
+
+
+class PinnedLines(unittest.TestCase):
+    def setUp(self):
+        self.our_lines = read_lines(COPIES)
+
+    def test_row_and_poll_trace_hold(self):
+        self.assertEqual(pin_problems(self.our_lines), [])
+
+    def edited(self, old, new):
+        hits = [i for i, line in enumerate(self.our_lines) if line == old]
+        self.assertEqual(len(hits), 1, old)  # the control's edit lands exactly once
+        lines = list(self.our_lines)
+        if new is None:
+            del lines[hits[0]]
+        else:
+            lines[hits[0]] = new
+        self.assertNotEqual(lines, self.our_lines)
+        return pin_problems(lines)
+
+    def test_control_row_returning_the_retail_row_fails(self):
+        problems = self.edited(ROW_RETURN, "  return fr::kRetailTable + 4 * file;")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith("Row():"), problems)
+
+    def test_control_trace_line_deleted_fails(self):
+        trace = [line for line in self.our_lines if POLL_TRACE in line]
+        self.assertEqual(len(trace), 1, trace)
+        problems = self.edited(trace[0], None)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith("poll hook:"), problems)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
