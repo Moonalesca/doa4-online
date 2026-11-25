@@ -207,7 +207,9 @@ struct State {
   uint32_t adiag_lines = 0;
   // output speed diagnostics (read-only telemetry, rex_audio_speed_stats): the 600-frame window's "aspeed:" line and
   // the session's "aspeed total:" line at Quit, from deltas of the SDK's cumulative counters
-  bool aspeed_init = false;
+  // aspeed_init: set (release) by the game thread once aspeed_base is filled; the end routes may run on another thread
+  std::atomic<bool> aspeed_init{false};
+  std::atomic<bool> aspeed_total_logged{false};  // AspeedTotal: once per session, whichever end route comes first
   rex::audio::AudioSpeedStats aspeed_base{};  // at the session's first frame hook
   rex::audio::AudioSpeedStats aspeed_prev{};  // at the last window line
 
@@ -694,10 +696,10 @@ void WriterLoop() {
 // Output speed diagnostics (rex_audio_speed_stats; read-only: nothing sent, hashed or written to guest memory). The
 // baseline is taken at the session's first frame hook, like adiag_init.
 void AspeedInit(State& s) {
-  if (s.aspeed_init) return;
-  s.aspeed_init = true;
+  if (s.aspeed_init.load(std::memory_order_relaxed)) return;
   rex_audio_speed_stats(&s.aspeed_base);
   s.aspeed_prev = s.aspeed_base;
+  s.aspeed_init.store(true, std::memory_order_release);
 }
 
 // The text after "aspeed: frames A-B: " / "aspeed total: ", from the counters' change between `prev` and `now`:
@@ -773,11 +775,22 @@ std::string AspeedText(const rex::audio::AudioSpeedStats& now, const rex::audio:
 
 // The 600-frame window's line (frames f - 599 to f), beside the window's timing line; then the window moves on.
 void AspeedWindowLine(State& s, uint32_t f) {
-  if (!s.aspeed_init) return;
+  if (!s.aspeed_init.load(std::memory_order_relaxed)) return;
   rex::audio::AudioSpeedStats now{};
   rex_audio_speed_stats(&now);
   Log("aspeed: frames " + std::to_string(f - 599) + "-" + std::to_string(f) + ": " + AspeedText(now, s.aspeed_prev));
   s.aspeed_prev = now;
+}
+
+// The session's "aspeed total:" line (now - the first hook's baseline), once per session, from every end route: Quit
+// (record and replay, and Shutdown's non-online branch), EndOnline, and Shutdown's online branch when the game is
+// closed during a session. Nothing when no frame hook ran.
+void AspeedTotal(State& s) {
+  if (!s.aspeed_init.load(std::memory_order_acquire)) return;
+  if (s.aspeed_total_logged.exchange(true)) return;
+  rex::audio::AudioSpeedStats now{};
+  rex_audio_speed_stats(&now);
+  Log("aspeed total: " + AspeedText(now, s.aspeed_base));
 }
 
 void CloseFiles(State& s) {
@@ -796,11 +809,7 @@ void Quit(State& s, const std::string& why, bool ask_host = true) {
   s.quitting = true;
   Log(std::string("quit at frame ") + std::to_string(s.frame ? s.frame - 1 : 0) + ": " + why);
   LogDraws();  // the session's end (a record or replay run)
-  if (s.aspeed_init) {  // the output speed follower over the whole session (read-only telemetry)
-    rex::audio::AudioSpeedStats now{};
-    rex_audio_speed_stats(&now);
-    Log("aspeed total: " + AspeedText(now, s.aspeed_base));
-  }
+  AspeedTotal(s);  // the output speed follower over the whole session (read-only telemetry)
   CloseFiles(s);
   det::Stop();
   g_active.store(false, std::memory_order_release);  // the hooks pass through from here on
@@ -1131,6 +1140,7 @@ void EndOnline(State& s, const live::FrameResult& r, bool at_hook, bool by_abort
   if (!r.why.empty()) Log("session end: " + std::string(live::EndText(r.end)) + " (" + r.why + ")");
   const uint32_t handed = s.ex ? s.ex->saves_filled() : 0;
   if (at_hook) LogNetStats(s, "at the end");
+  AspeedTotal(s);  // the output speed follower over the whole session (read-only telemetry; every end, hook or not)
   Log("session ended at frame " + std::to_string(f) + ": " + reason);
   Log("checksums handed to GekkoNet: " + std::to_string(handed));
   LogGeneratorSync(s);
@@ -2448,6 +2458,7 @@ void Shutdown() {
       Event(s, UnixMs(), "session ended at frame " + std::to_string(f) + ": left");
       EndTrace(s);  // the end's trace file, before the writer stops below
       if (s.live) s.live->Close();
+      AspeedTotal(s);  // the output speed follower over the whole session (read-only telemetry)
       CloseFiles(s);
       det::Stop();
       g_active.store(false, std::memory_order_release);
