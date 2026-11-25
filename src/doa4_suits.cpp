@@ -13,8 +13,6 @@
 
 namespace doa4::suits {
 
-namespace {
-
 bool ReadSmallFile(const std::filesystem::path& path, uint64_t limit, std::string* out) {
   std::error_code ec;
   const uint64_t size = std::filesystem::file_size(path, ec);
@@ -57,6 +55,8 @@ std::shared_ptr<const afs::Source> OpenChecked(const std::filesystem::path& fold
   }
   return source;
 }
+
+namespace {
 
 // What an entry of a game archive is, for a suit that wants to replace it.
 enum class Slot {

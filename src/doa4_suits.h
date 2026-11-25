@@ -38,6 +38,17 @@ inline constexpr uint64_t kPlaceholderSize = 16;
 inline constexpr uint8_t kPlaceholderByte = 0x77;
 inline constexpr uint64_t kManifestLimit = 1 << 20;
 
+// The file checks LoadImport uses, shared with the costume library's loader (doa4_library.cpp).
+// ReadSmallFile: the whole file into *out; false when it cannot be read or is over `limit` bytes.
+bool ReadSmallFile(const std::filesystem::path& path, uint64_t limit, std::string* out);
+// HashSource: the SHA-1 of every byte of `source`, as 40 lower-case hex digits; "" when a read fails.
+std::string HashSource(const afs::Source& source);
+// OpenChecked: folder / f.name opened with afs::FileSource::Open (on Windows: shared for reading only), then its size
+// and SHA-1 compared with f's. Null and *why set on the first failure: "<name> is missing or in use",
+// "<name> is N bytes, the manifest says M", "<name> does not match its checksum".
+std::shared_ptr<const afs::Source> OpenChecked(const std::filesystem::path& folder, const SuitFile& f,
+                                               std::string* why);
+
 struct LoadedSuit {
   Suit suit;
   std::shared_ptr<const afs::Source> tpr;

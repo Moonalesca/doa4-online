@@ -9,6 +9,11 @@
 // - real archives: needs DOA4_TEST_GAME_DIR (a game folder holding chrone.afs, chrtwo.afs and chrthree.afs, opened for
 //   reading only) and the image. The placeholder predicate is this test's own: the image's file table row, then the
 //   archive's table of contents read by the small reader below, then the entry's bytes.
+// - parse, legacy: always run. The D4 grammar at each field's edges (every refusal row asserts its exact text), and the
+//   doax2-suits 1 mapping (FromSuitsManifest).
+// - load: always runs, in a folder of its own under the temp directory (named with the process id; removed at the end).
+//   Synthetic sources only: D3's order, every source and costume refusal by its exact "<source>[/<label>]: <why>" line,
+//   C46's identity, and (Windows) that a held file cannot be opened for writing while the Loaded lives.
 // An unset variable prints a SKIPPED line and counts nothing; a variable that is set but cannot be used FAILS.
 // Built and run by run_library_test.bat.
 #include "../../src/doa4_library.h"
@@ -29,6 +34,14 @@
 #include <vector>
 
 #include "doa4_test_image.h"
+
+#if defined(_WIN32)
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -453,6 +466,555 @@ static void TestArchiveHeads(const doa4_test::CostumeImage& image, const std::fi
   std::printf("library real archives: RUN, %d checks, %d placeholder answers\n", g_checks - before, placeholders);
 }
 
+// ---------------------------------------------------------------- Task 7: manifests, sources, checks
+namespace fs = std::filesystem;
+using doa4::library::Checked;
+using doa4::library::FromSuitsManifest;
+using doa4::library::Load;
+using doa4::library::Loaded;
+using doa4::library::ParseLibraryManifest;
+using doa4::library::ParseResult;
+using HeadsFn = std::function<Heads(uint32_t)>;
+
+static void CheckText(const std::string& what, const std::string& got, const std::string& want) {
+  ++g_checks;
+  if (got != want) {
+    std::printf("FAIL %s: got \"%s\" want \"%s\"\n", what.c_str(), got.c_str(), want.c_str());
+    std::fflush(stdout);
+    ++g_failures;
+  }
+}
+
+static std::string Joined(const std::vector<std::string>& lines) {
+  std::string out;
+  for (const std::string& l : lines) out += "\n    [" + l + "]";
+  return out;
+}
+
+static void CheckLines(const std::string& what, const std::vector<std::string>& got,
+                       const std::vector<std::string>& want) {
+  ++g_checks;
+  if (got != want) {
+    std::printf("FAIL %s:\n  got%s\n  want%s\n", what.c_str(), Joined(got).c_str(), Joined(want).c_str());
+    std::fflush(stdout);
+    ++g_failures;
+  }
+}
+
+static std::string FileText(const File& f) { return f.name + ":" + std::to_string(f.size) + ":" + f.sha1; }
+
+// Every field of a costume but its identity, as one line.
+static std::string Describe(const Costume& c) {
+  std::string out = c.source + "/" + c.label + " c" + std::to_string(c.character) + " h" + std::to_string(c.head);
+  out += " " + FileText(c.body_tpr);
+  out += " " + (c.body_cat ? FileText(*c.body_cat) : std::string("-"));
+  out += " " + (c.part_tpr ? FileText(*c.part_tpr) : std::string("-"));
+  out += " " + (c.part_cat ? FileText(*c.part_cat) : std::string("-"));
+  return out;
+}
+
+static bool ZeroIdentity(const Costume& c) { return c.identity == std::array<uint8_t, 20>{}; }
+
+static std::string Sha(char digit) { return std::string(40, digit); }
+
+// ---- the D4 grammar (text only)
+static const std::string kHeader = "doa4-costumes 1\n";
+
+// A costume line naming files that need not exist: index heads without part fields, `parts` adds them.
+static std::string TextLine(const std::string& ch, const std::string& head, const std::string& label, bool parts) {
+  std::string s = "costume " + ch + " " + head + " " + label + " b.tpr 100 " + Sha('a') + " b.cat 200 " + Sha('b');
+  if (parts) s += " p.tpr 300 " + Sha('c') + " p.cat 400 " + Sha('d');
+  return s + "\n";
+}
+
+// The parser's error for `text`; exactly one check (an error comes with no costumes).
+static std::string ParseError(const std::string& text) {
+  const ParseResult r = ParseLibraryManifest(text);
+  CHECK(r.error.empty() || r.costumes.empty());
+  return r.error;
+}
+
+static void TestParseGood() {
+  const std::string text = kHeader + TextLine("5", "own", "Kasu_1", true) + TextLine("24", "254", "x.y-Z", false) +
+                           TextLine("0", "0", std::string(32, 'L'), false);
+  const ParseResult r = ParseLibraryManifest(text);
+  CheckText("parse good: error", r.error, "");
+  CHECK(r.costumes.size() == 3);
+  if (r.costumes.size() != 3) return;
+  CheckText("parse good: own head with parts", Describe(r.costumes[0]),
+            "/Kasu_1 c5 h255 b.tpr:100:" + Sha('a') + " b.cat:200:" + Sha('b') + " p.tpr:300:" + Sha('c') +
+                " p.cat:400:" + Sha('d'));
+  CheckText("parse good: char 24 head 254", Describe(r.costumes[1]),
+            "/x.y-Z c24 h254 b.tpr:100:" + Sha('a') + " b.cat:200:" + Sha('b') + " - -");
+  CheckText("parse good: label of 32", r.costumes[2].label, std::string(32, 'L'));
+  CHECK(r.costumes[2].character == 0 && r.costumes[2].head == 0);
+  CHECK(ZeroIdentity(r.costumes[0]) && ZeroIdentity(r.costumes[1]) && ZeroIdentity(r.costumes[2]));
+}
+
+// A UTF-8 BOM, CRLF line ends, tabs, blank and '#' lines give the same costumes as the plain text.
+static void TestParseForms() {
+  const std::string plain = kHeader + TextLine("5", "own", "a", true) + TextLine("3", "1", "b", false);
+  std::string crlf;
+  for (char ch : plain) {
+    if (ch == '\n') crlf += '\r';
+    crlf += ch;
+  }
+  const std::string bom = std::string{char(0xEF), char(0xBB), char(0xBF)};
+  const std::string decorated = bom + "# a comment\r\n\r\n" + crlf.substr(0, kHeader.size() + 1) + "   \r\n" +
+                                "# costume 99 own nothing\r\n" + crlf.substr(kHeader.size() + 1);
+  std::string tabs = plain;
+  for (char& ch : tabs) {
+    if (ch == ' ') ch = '\t';
+  }
+  const ParseResult p = ParseLibraryManifest(plain);
+  CHECK(p.error.empty() && p.costumes.size() == 2);
+  for (const auto& [what, text] : std::vector<std::pair<std::string, std::string>>{
+           {"CRLF", crlf}, {"BOM + CRLF + blank + comments", decorated}, {"BOM, LF", bom + plain}, {"tabs", tabs}}) {
+    const ParseResult r = ParseLibraryManifest(text);
+    CheckText("parse " + what + ": error", r.error, "");
+    CHECK(r.costumes.size() == p.costumes.size());
+    for (size_t i = 0; i < r.costumes.size() && i < p.costumes.size(); ++i) {
+      CheckText("parse " + what + ": costume " + std::to_string(i), Describe(r.costumes[i]), Describe(p.costumes[i]));
+    }
+  }
+  // A line number counts every line, the skipped ones too.
+  CheckText("parse line numbers count comments", ParseError("# hi\n\n" + kHeader + TextLine("25", "0", "a", false)),
+            "line 4: bad character '25'");
+}
+
+static void TestParseRefusals() {
+  const auto row = [](const std::string& what, const std::string& body, const std::string& want) {
+    CheckText("parse refuses " + what, ParseError(kHeader + body), want);
+  };
+  CheckText("parse refuses an empty text", ParseError(""), "empty manifest");
+  CheckText("parse refuses comments only", ParseError("# x\n\n"), "empty manifest");
+  CheckText("parse refuses another header", ParseError("doa4-costumes 2\n"), "line 1: not a doa4-costumes 1 manifest");
+  CheckText("parse refuses a costume before the header", ParseError(TextLine("5", "0", "a", false)),
+            "line 1: not a doa4-costumes 1 manifest");
+  row("an unknown line", "suit 5 0\n", "line 2: unknown line 'suit'");
+  row("a short costume line", "costume 5\n", "line 2: a costume line has 10 or 16 words, this one has 2");
+  row("char 25", TextLine("25", "0", "a", false), "line 2: bad character '25'");
+  row("char -1", TextLine("-1", "0", "a", false), "line 2: bad character '-1'");
+  row("head 255", TextLine("5", "255", "a", false), "line 2: bad head '255'");
+  row("head OWN", TextLine("5", "OWN", "a", true), "line 2: bad head 'OWN'");
+  row("a label of 33", TextLine("5", "0", std::string(33, 'L'), false),
+      "line 2: bad label '" + std::string(33, 'L') + "'");
+  row("a label with a slash", TextLine("5", "0", "a/b", false), "line 2: bad label 'a/b'");
+  row("part fields with an index head", TextLine("5", "3", "a", true),
+      "line 2: a costume with head 3 has 10 words, this one has 16");
+  row("no part fields with head own", TextLine("5", "own", "a", false),
+      "line 2: a costume with head own has 16 words, this one has 10");
+  const std::string tail = " b.cat 200 " + Sha('b') + "\n";
+  row("an unsafe file name", "costume 5 0 a ../b.tpr 100 " + Sha('a') + tail, "line 2: bad file name '../b.tpr'");
+  row("an unsafe part file name",
+      "costume 5 own a b.tpr 100 " + Sha('a') + " b.cat 200 " + Sha('b') + " p.tpr 300 " + Sha('c') + " .p.cat 400 " +
+          Sha('d') + "\n",
+      "line 2: bad file name '.p.cat'");
+  row("a 39-digit sha1", "costume 5 0 a b.tpr 100 " + std::string(39, 'a') + tail,
+      "line 2: bad sha1 '" + std::string(39, 'a') + "'");
+  row("a 41-digit sha1", "costume 5 0 a b.tpr 100 " + std::string(41, 'a') + tail,
+      "line 2: bad sha1 '" + std::string(41, 'a') + "'");
+  row("an upper-case sha1", "costume 5 0 a b.tpr 100 " + std::string(40, 'A') + tail,
+      "line 2: bad sha1 '" + std::string(40, 'A') + "'");
+  row("a size that is not a number", "costume 5 0 a b.tpr 1x " + Sha('a') + tail, "line 2: bad size '1x'");
+  row("a size past 64 bits", "costume 5 0 a b.tpr 18446744073709551616 " + Sha('a') + tail,
+      "line 2: bad size '18446744073709551616'");
+  // A refusal on line 3 drops the good costume on line 2 too (nothing partial).
+  row("a bad second costume", TextLine("5", "0", "a", false) + TextLine("5", "0", "b", false).replace(8, 1, "x"),
+      "line 3: bad character 'x'");
+  // Sizes are not bounded by the grammar: Load refuses them by name.
+  const ParseResult big = ParseLibraryManifest(kHeader + "costume 5 0 a b.tpr 134215681 " + Sha('a') + " b.cat 0 " +
+                                               Sha('b') + "\n");
+  CheckText("parse keeps a size above the entry limit and 0", big.error, "");
+  CHECK(big.costumes.size() == 1 && big.costumes[0].body_tpr.size == 134215681 && big.costumes[0].body_cat &&
+        big.costumes[0].body_cat->size == 0);
+}
+
+// ---- the legacy mapping
+static doa4::suits::Suit LegacySuit(uint8_t character, uint16_t part_tpr, uint16_t part_cat, const std::string& design,
+                                    int colour) {
+  doa4::suits::Suit s;
+  s.character = character;
+  s.own_model = 3;
+  s.body_tpr = 600;
+  s.body_cat = 601;
+  s.part_tpr = part_tpr;
+  s.part_cat = part_cat;
+  s.design = design;
+  s.colour = colour;
+  s.tpr = doa4::suits::SuitFile{design + ".tpr", 100, Sha('1')};
+  s.cat = doa4::suits::SuitFile{design + ".cat", 200, Sha('2')};
+  return s;
+}
+
+static doa4::suits::Manifest OneSuit(const doa4::suits::Suit& s) { return doa4::suits::Manifest{"t7", {s}}; }
+
+static void TestFromSuits() {
+  std::vector<uint32_t> calls;
+  const HeadsFn heads = [&](uint32_t c) -> Heads {
+    calls.push_back(c);
+    if (c == 5) return {{10, 11}, {20, 21}};
+    return {};
+  };
+  const doa4::suits::Suit second = LegacySuit(5, 20, 21, "vks_ch_d", 2);
+  ParseResult r = FromSuitsManifest(OneSuit(second), heads);
+  CheckText("legacy: index 1 of two: error", r.error, "");
+  CHECK(r.costumes.size() == 1);
+  if (r.costumes.size() == 1) {
+    CheckText("legacy: index 1 of two", Describe(r.costumes[0]),
+              "doax2_suits/vks_ch_d c2 c5 h1 vks_ch_d.tpr:100:" + Sha('1') + " vks_ch_d.cat:200:" + Sha('2') + " - -");
+    CHECK(ZeroIdentity(r.costumes[0]));
+  }
+  CHECK(calls == std::vector<uint32_t>{5});
+  // File numbers and own:N are not part of the costume.
+  doa4::suits::Suit moved = second;
+  moved.own_model = -1;
+  moved.body_tpr = 900;
+  moved.body_cat = 901;
+  const ParseResult m = FromSuitsManifest(OneSuit(moved), heads);
+  CHECK(m.costumes.size() == 1 && r.costumes.size() == 1 && Describe(m.costumes[0]) == Describe(r.costumes[0]));
+  const ParseResult first = FromSuitsManifest(OneSuit(LegacySuit(5, 10, 11, "vks_ch_d", 2)), heads);
+  CHECK(first.error.empty() && first.costumes.size() == 1 && first.costumes[0].head == 0);
+  // A pair not in her list: reversed, or with only its tpr or only its cat in the list.
+  for (const HeadPair& pair : {HeadPair(21, 20), HeadPair(20, 11), HeadPair(10, 21)}) {
+    const ParseResult bad = FromSuitsManifest(OneSuit(LegacySuit(5, pair.first, pair.second, "vks_ch_d", 2)), heads);
+    CheckText("legacy: pair (" + std::to_string(pair.first) + "," + std::to_string(pair.second) + ")", bad.error,
+              "vks_ch_d c2: not one of her head parts");
+    CHECK(bad.costumes.empty());
+  }
+  // No part: head 0 when her list is empty, refused when it is not.
+  const ParseResult tina = FromSuitsManifest(OneSuit(LegacySuit(1, doa4::suits::kNoPart, doa4::suits::kNoPart, "tina_x", 0)), heads);
+  CheckText("legacy: no part, empty list: error", tina.error, "");
+  CHECK(tina.costumes.size() == 1 && tina.costumes[0].head == 0 && tina.costumes[0].character == 1 &&
+        !tina.costumes[0].part_tpr && !tina.costumes[0].part_cat);
+  const ParseResult nohead = FromSuitsManifest(OneSuit(LegacySuit(5, doa4::suits::kNoPart, doa4::suits::kNoPart, "vks_x", 4)), heads);
+  CheckText("legacy: no part, two heads", nohead.error, "vks_x c4: names no head part, but she has 2");
+  CHECK(nohead.costumes.empty());
+  // A head index is one byte and 255 means her own head: index 254 maps, index 255 of a 256-pair list is refused.
+  const HeadsFn many = [](uint32_t) {
+    Heads out;
+    for (uint16_t i = 0; i < 256; ++i) out.push_back({uint16_t(1000 + i), uint16_t(2000 + i)});
+    return out;
+  };
+  const ParseResult at254 = FromSuitsManifest(OneSuit(LegacySuit(5, 1254, 2254, "vks_z", 0)), many);
+  CHECK(at254.error.empty() && at254.costumes.size() == 1 && at254.costumes[0].head == 254);
+  const ParseResult at255 = FromSuitsManifest(OneSuit(LegacySuit(5, 1255, 2255, "vks_z", 0)), many);
+  CheckText("legacy: index 255 of 256", at255.error, "vks_z c0: not one of her head parts");
+  // Two suits, the second refused: the error names it and nothing comes back.
+  doa4::suits::Manifest two{"t7", {second, LegacySuit(5, 30, 31, "vks_y", 1)}};
+  two.suits[1].body_tpr = 602;
+  two.suits[1].body_cat = 603;
+  const ParseResult both = FromSuitsManifest(two, heads);
+  CheckText("legacy: second of two refused", both.error, "vks_y c1: not one of her head parts");
+  CHECK(both.costumes.empty());
+}
+
+// ---- Load over synthetic folders (this run's private folder under the temp directory)
+static fs::path g_root;
+
+static void WriteBytes(const fs::path& path, const std::vector<uint8_t>& bytes) {
+  std::error_code ec;
+  fs::create_directories(path.parent_path(), ec);
+  std::ofstream out(path, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+}
+
+static void WriteText(const fs::path& path, const std::string& text) {
+  WriteBytes(path, std::vector<uint8_t>(text.begin(), text.end()));
+}
+
+static std::vector<uint8_t> Content(const std::string& name, size_t n) {
+  std::vector<uint8_t> out(n);
+  for (size_t i = 0; i < n; ++i) out[i] = uint8_t(name[i % name.size()] + i);
+  return out;
+}
+
+static std::string ShaOf(const std::vector<uint8_t>& b) { return doa4_test::Sha1Hex(b.data(), b.size()); }
+
+// Writes `bytes` as folder/name and returns its manifest fields "name size sha1".
+static std::string Put(const fs::path& folder, const std::string& name, const std::vector<uint8_t>& bytes) {
+  WriteBytes(folder / name, bytes);
+  return name + " " + std::to_string(bytes.size()) + " " + ShaOf(bytes);
+}
+
+// Fields for a file that is not written.
+static std::string Absent(const std::string& name, uint64_t size) { return name + " " + std::to_string(size) + " " + Sha('e'); }
+
+// The four files of a good costume (40, 50, 60 and 70 bytes), written into `folder`.
+static std::string GoodTpr(const fs::path& f, const std::string& l) { return Put(f, l + ".tpr", Content(l + ".tpr", 40)); }
+static std::string GoodCat(const fs::path& f, const std::string& l) { return Put(f, l + ".cat", Content(l + ".cat", 50)); }
+static std::string GoodPartTpr(const fs::path& f, const std::string& l) { return Put(f, l + "_h.tpr", Content(l + "_h.tpr", 60)); }
+static std::string GoodPartCat(const fs::path& f, const std::string& l) { return Put(f, l + "_h.cat", Content(l + "_h.cat", 70)); }
+
+static std::string Costume4(int ch, const std::string& head, const std::string& label, const std::string& tpr,
+                            const std::string& cat, const std::string& parts = "") {
+  return "costume " + std::to_string(ch) + " " + head + " " + label + " " + tpr + " " + cat + (parts.empty() ? "" : " " + parts) + "\n";
+}
+
+// A good costume with an index head (own = false) or its own head, its files written into `folder`.
+static std::string GoodLine(const fs::path& folder, int ch, const std::string& head, const std::string& label) {
+  const std::string parts = head == "own" ? GoodPartTpr(folder, label) + " " + GoodPartCat(folder, label) : "";
+  return Costume4(ch, head, label, GoodTpr(folder, label), GoodCat(folder, label), parts);
+}
+
+// Her head pairs: Kasumi (5) two, Tina (1) and 24 none, everyone else one.
+static Heads TestHeads(uint32_t c) {
+  if (c == 5) return {{509, 510}, {511, 512}};
+  if (c == 1 || c == 24) return {};
+  return {{1, 2}};
+}
+
+static std::vector<std::string> Names(const Loaded& l) {
+  std::vector<std::string> out;
+  for (const Checked& c : l.costumes) out.push_back(c.costume.source + "/" + c.costume.label);
+  return out;
+}
+
+static void TestLoadGood() {
+  const fs::path user = g_root / "good";
+  const fs::path folder = user / "costumes" / "alpha";
+  WriteText(folder / "manifest.txt", kHeader + GoodLine(folder, 5, "own", "k_own") + GoodLine(folder, 5, "1", "k_head1"));
+  const Loaded l = Load(user, TestHeads);
+  CheckLines("load good: skipped", l.skipped, {});
+  CheckLines("load good: costumes", Names(l), {"alpha/k_own", "alpha/k_head1"});
+  if (l.costumes.size() != 2) return;
+  const Checked& own = l.costumes[0];
+  const Checked& head1 = l.costumes[1];
+  CheckText("load good: own costume", Describe(own.costume),
+            "alpha/k_own c5 h255 " + std::string("k_own.tpr:40:") + ShaOf(Content("k_own.tpr", 40)) + " k_own.cat:50:" +
+                ShaOf(Content("k_own.cat", 50)) + " k_own_h.tpr:60:" + ShaOf(Content("k_own_h.tpr", 60)) +
+                " k_own_h.cat:70:" + ShaOf(Content("k_own_h.cat", 70)));
+  CHECK(head1.costume.head == 1 && !head1.costume.part_tpr && !head1.costume.part_cat);
+  // Each source is its own file, held open.
+  CHECK(own.body_tpr && own.body_cat && own.part_tpr && own.part_cat && own.body_tpr->size() == 40 &&
+        own.body_cat->size() == 50 && own.part_tpr->size() == 60 && own.part_cat->size() == 70);
+  CHECK(head1.body_tpr && head1.body_cat && !head1.part_tpr && !head1.part_cat);
+  uint8_t first = 0;
+  CHECK(own.part_cat && own.part_cat->Read(0, &first, 1) && first == Content("k_own_h.cat", 70)[0]);
+  // C46: a kept costume carries the identity D5 gives.
+  for (const Checked& c : l.costumes) {
+    Costume plain = c.costume;
+    plain.identity = {};
+    CHECK(!ZeroIdentity(c.costume) && c.costume.identity == Identity(plain));
+  }
+}
+
+// D3's order: doax2_suits first, then the sub-folders by the bytes of their names ("Zed" before "alpha").
+static void TestLoadOrder() {
+  const fs::path user = g_root / "order";
+  const fs::path legacy = user / "doax2_suits";
+  WriteText(legacy / "manifest.txt", "doax2-suits 1\nconverter t7\n" +
+                                         ("suit 5 append 600 601 511 512 vks_ch_d 0 " + GoodTpr(legacy, "s0") + " " +
+                                          GoodCat(legacy, "s0") + "\n") +
+                                         ("suit 1 own:2 602 603 - - tina_x 1 " + GoodTpr(legacy, "s1") + " " +
+                                          GoodCat(legacy, "s1") + "\n"));
+  for (const std::string name : {"alpha", "beta", "Zed"}) {
+    const fs::path folder = user / "costumes" / name;
+    WriteText(folder / "manifest.txt", kHeader + GoodLine(folder, 3, "0", name + "1"));
+  }
+  const Loaded l = Load(user, TestHeads);
+  CheckLines("load order: skipped", l.skipped, {});
+  CheckLines("load order: costumes", Names(l),
+             {"doax2_suits/vks_ch_d c0", "doax2_suits/tina_x c1", "Zed/Zed1", "alpha/alpha1", "beta/beta1"});
+  if (l.costumes.size() != 5) return;
+  CHECK(l.costumes[0].costume.head == 1 && l.costumes[0].costume.character == 5 && l.costumes[1].costume.head == 0 &&
+        l.costumes[1].costume.character == 1);
+  CHECK(l.costumes[0].body_tpr && l.costumes[0].body_tpr->size() == 40 && l.costumes[0].body_cat &&
+        l.costumes[0].body_cat->size() == 50 && !l.costumes[0].part_tpr && !l.costumes[0].part_cat);
+}
+
+// Review Focus 3: a source that cannot be read is skipped by name; the others load, in D3's order.
+static void TestLoadSources() {
+  const fs::path user = g_root / "sources";
+  const fs::path costumes = user / "costumes";
+  const auto good = [&](const std::string& name) {
+    const fs::path folder = costumes / fs::path(std::u8string(name.begin(), name.end()));
+    WriteText(folder / "manifest.txt", kHeader + GoodLine(folder, 3, "0", "g"));
+  };
+  good("a_good");
+  WriteText(costumes / "b_plain", "doa4-costumes 1\n");
+  fs::create_directories(costumes / "c_nomani");
+  // d_big: a manifest one byte over 1 MiB; e_edge: exactly 1 MiB. Both parse.
+  for (const auto& [name, size] : std::vector<std::pair<std::string, size_t>>{{"d_big", 1048577}, {"e_edge", 1048576}}) {
+    const fs::path folder = costumes / name;
+    const std::string body = kHeader + GoodLine(folder, 3, "0", "g");
+    const std::string text = body + "#" + std::string(size - body.size() - 2, 'x') + "\n";
+    CHECK(text.size() == size);
+    WriteText(folder / "manifest.txt", text);
+  }
+  good("f space");
+  std::string cafe = "g_caf";
+  cafe += char(0xC3);
+  cafe += char(0xA9);
+  good(cafe);
+  WriteText(costumes / "h_bad" / "manifest.txt", kHeader + TextLine("25", "0", "a", false));
+  fs::create_directories(costumes / "i_dir" / "manifest.txt");
+  good("j_good");
+  const Loaded l = Load(user, TestHeads);
+  CheckLines("load sources: skipped", l.skipped,
+             {"b_plain: not a folder", "c_nomani: no manifest.txt", "d_big: manifest.txt is over 1 MiB",
+              "f space: unsafe folder name", cafe + ": unsafe folder name", "h_bad: line 2: bad character '25'",
+              "i_dir: manifest.txt is unreadable"});
+  CheckLines("load sources: costumes", Names(l), {"a_good/g", "e_edge/g", "j_good/g"});
+}
+
+// Each costume is refused by its first failing check, by name; its neighbours load.
+static void TestLoadCostumes() {
+  const fs::path user = g_root / "costumes";
+  const fs::path x = user / "costumes" / "x";
+  std::string m = kHeader;
+  m += GoodLine(x, 21, "0", "c21");
+  m += GoodLine(x, 22, "0", "c22");
+  m += GoodLine(x, 23, "0", "c23");
+  m += GoodLine(x, 24, "0", "c24");
+  m += GoodLine(x, 5, "1", "h1of2");
+  m += GoodLine(x, 5, "2", "h2of2");
+  m += GoodLine(x, 1, "1", "h1of0");
+  m += GoodLine(x, 1, "0", "h0of0");
+  // The size limit: 134215680 passes it (the file then fails on its size), 134215681 is refused before any open (no file).
+  m += Costume4(5, "0", "lim0", "lim0.tpr 134215680 " + ShaOf(Content("lim0.tpr", 40)), GoodCat(x, "lim0"));
+  WriteBytes(x / "lim0.tpr", Content("lim0.tpr", 40));
+  m += Costume4(5, "0", "lim1", Absent("lim1.tpr", 134215681), GoodCat(x, "lim1"));
+  m += Costume4(5, "0", "limcat", Absent("limcat.tpr", 40), Absent("limcat.cat", 134215681));
+  m += Costume4(5, "own", "limpart", GoodTpr(x, "limpart"), GoodCat(x, "limpart"),
+                GoodPartTpr(x, "limpart") + " " + Absent("limpart_h.cat", 134215681));
+  m += Costume4(5, "0", "badsha", GoodTpr(x, "badsha"), "badsha.cat 50 " + ShaOf(Content("other", 50)));
+  WriteBytes(x / "badsha.cat", Content("badsha.cat", 50));
+  m += Costume4(5, "0", "badsize", "badsize.tpr 41 " + ShaOf(Content("badsize.tpr", 40)), GoodCat(x, "badsize"));
+  WriteBytes(x / "badsize.tpr", Content("badsize.tpr", 40));
+  m += Costume4(5, "0", "missing", GoodTpr(x, "missing"), Absent("missing.cat", 50));
+  m += Costume4(5, "0", "slot", Put(x, "slot.tpr", std::vector<uint8_t>(16, 0x77)), GoodCat(x, "slot"));
+  m += Costume4(5, "0", "short", GoodTpr(x, "short"), Put(x, "short.cat", std::vector<uint8_t>(15, 0x77)));
+  m += Costume4(5, "0", "zero", Put(x, "zero.tpr", {}), GoodCat(x, "zero"));
+  std::vector<uint8_t> almost(16, 0x77);  // not named "near": windows.h defines that
+  almost[15] = 0x76;
+  m += Costume4(5, "0", "near", Put(x, "near.tpr", almost), GoodCat(x, "near"));
+  m += Costume4(5, "0", "slot17", Put(x, "slot17.tpr", std::vector<uint8_t>(17, 0x77)), GoodCat(x, "slot17"));
+  m += Costume4(5, "own", "partslot", GoodTpr(x, "partslot"), GoodCat(x, "partslot"),
+                GoodPartTpr(x, "partslot") + " " + Put(x, "partslot_h.cat", std::vector<uint8_t>(16, 0x77)));
+  // The order of the checks.
+  m += Costume4(22, "0", "ord_ch", Absent("ord_ch.tpr", 134215681), Absent("ord_ch.cat", 50));
+  m += Costume4(5, "7", "ord_head", Absent("ord_head.tpr", 134215681), Absent("ord_head.cat", 50));
+  m += Costume4(5, "0", "ord_open", Absent("ord_open.tpr", 40), "ord_open.cat 50 " + Sha('f'));
+  WriteBytes(x / "ord_open.cat", Content("ord_open.cat", 50));
+  m += Costume4(5, "0", "ord_short", Put(x, "ord_short.tpr", std::vector<uint8_t>(15, 1)), "ord_short.cat 50 " + Sha('f'));
+  WriteBytes(x / "ord_short.cat", Content("ord_short.cat", 50));
+  WriteText(x / "manifest.txt", m);
+  const Loaded l = Load(user, TestHeads);
+  CheckLines("load costumes: skipped", l.skipped,
+             {"x/c22: character 22 takes no costumes", "x/c23: character 23 takes no costumes",
+              "x/h2of2: head 2 is not one of her 2 head parts", "x/h1of0: head 1 is not one of her 0 head parts",
+              "x/lim0: lim0.tpr is 40 bytes, the manifest says 134215680", "x/lim1: lim1.tpr is above 134215680 bytes",
+              "x/limcat: limcat.cat is above 134215680 bytes", "x/limpart: limpart_h.cat is above 134215680 bytes",
+              "x/badsha: badsha.cat does not match its checksum", "x/badsize: badsize.tpr is 40 bytes, the manifest says 41",
+              "x/missing: missing.cat is missing or in use", "x/slot: slot.tpr is an empty slot's bytes",
+              "x/short: short.cat is shorter than 16 bytes", "x/zero: zero.tpr is shorter than 16 bytes",
+              "x/partslot: partslot_h.cat is an empty slot's bytes", "x/ord_ch: character 22 takes no costumes",
+              "x/ord_head: head 7 is not one of her 2 head parts", "x/ord_open: ord_open.tpr is missing or in use",
+              "x/ord_short: ord_short.tpr is shorter than 16 bytes"});
+  CheckLines("load costumes: kept", Names(l), {"x/c21", "x/c24", "x/h1of2", "x/h0of0", "x/near", "x/slot17"});
+}
+
+// The legacy folder: its suits are mapped one by one, a refused suit leaves the others; its parse failure leaves the
+// library sources.
+static void TestLoadLegacy() {
+  const fs::path user = g_root / "legacy";
+  const fs::path legacy = user / "doax2_suits";
+  std::string m = "doax2-suits 1\nconverter t7\n";
+  const auto suit = [&](int ch, const std::string& part, const std::string& design, int colour, const std::string& files,
+                        int number) {
+    m += "suit " + std::to_string(ch) + " append " + std::to_string(number) + " " + std::to_string(number + 1) + " " +
+         part + " " + design + " " + std::to_string(colour) + " " + files + "\n";
+  };
+  suit(5, "511 512", "vks_a", 0, GoodTpr(legacy, "a") + " " + GoodCat(legacy, "a"), 600);
+  suit(5, "509 512", "vks_b", 0, GoodTpr(legacy, "b") + " " + GoodCat(legacy, "b"), 602);
+  suit(5, "- -", "vks_c", 0, GoodTpr(legacy, "c") + " " + GoodCat(legacy, "c"), 604);
+  suit(1, "- -", "tina_d", 3, GoodTpr(legacy, "d") + " " + GoodCat(legacy, "d"), 606);
+  WriteBytes(legacy / "e.cat", Content("e.cat", 50));
+  suit(5, "509 510", "vks_e", 0, GoodTpr(legacy, "e") + " e.cat 50 " + Sha('f'), 608);
+  suit(22, "7 8", "vks_f", 0, Absent("f.tpr", 40) + " " + Absent("f.cat", 50), 610);
+  WriteText(legacy / "manifest.txt", m);
+  const Loaded l = Load(user, TestHeads);
+  CheckLines("load legacy: skipped", l.skipped,
+             {"doax2_suits/vks_b c0: not one of her head parts", "doax2_suits/vks_c c0: names no head part, but she has 2",
+              "doax2_suits/vks_e c0: e.cat does not match its checksum",
+              "doax2_suits/vks_f c0: character 22 takes no costumes"});
+  CheckLines("load legacy: kept", Names(l), {"doax2_suits/vks_a c0", "doax2_suits/tina_d c3"});
+  CHECK(l.costumes.size() == 2 && l.costumes[0].costume.head == 1 && l.costumes[1].costume.head == 0 &&
+        !ZeroIdentity(l.costumes[0].costume));
+
+  const fs::path user2 = g_root / "legacy_bad";
+  WriteText(user2 / "doax2_suits" / "manifest.txt", "doax2-suits 2\n");
+  const fs::path lib = user2 / "costumes" / "lib";
+  WriteText(lib / "manifest.txt", kHeader + GoodLine(lib, 3, "0", "g"));
+  const Loaded l2 = Load(user2, TestHeads);
+  CheckLines("load legacy parse failure: skipped", l2.skipped, {"doax2_suits: line 1: not a doax2-suits 1 manifest"});
+  CheckLines("load legacy parse failure: library kept", Names(l2), {"lib/g"});
+
+  const fs::path user3 = g_root / "legacy_nomani";
+  fs::create_directories(user3 / "doax2_suits");
+  const Loaded l3 = Load(user3, TestHeads);
+  CheckLines("load legacy without manifest: skipped", l3.skipped, {"doax2_suits: no manifest.txt"});
+  CHECK(l3.costumes.empty());
+
+  // Nothing there: no source, nothing skipped (C48).
+  const fs::path user4 = g_root / "empty";
+  fs::create_directories(user4);
+  const Loaded l4 = Load(user4, TestHeads);
+  CHECK(l4.costumes.empty() && l4.skipped.empty());
+}
+
+// While the Loaded lives, its files cannot be opened for writing (Windows: FileSource shares for reading only).
+static void TestLoadHolds() {
+#if defined(_WIN32)  // the share mode is Windows': POSIX has no mandatory open lock
+  const fs::path user = g_root / "holds";
+  const fs::path folder = user / "costumes" / "alpha";
+  WriteText(folder / "manifest.txt", kHeader + GoodLine(folder, 5, "own", "k"));
+  const auto can_open = [](const fs::path& path, DWORD access) {
+    HANDLE h = CreateFileW(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    return true;
+  };
+  std::optional<Loaded> l = Load(user, TestHeads);
+  CHECK(l->costumes.size() == 1);
+  for (const char* name : {"k.tpr", "k.cat", "k_h.tpr", "k_h.cat"}) {
+    CHECK(can_open(folder / name, GENERIC_READ));
+    CHECK(!can_open(folder / name, GENERIC_WRITE));
+  }
+  l.reset();
+  for (const char* name : {"k.tpr", "k.cat", "k_h.tpr", "k_h.cat"}) CHECK(can_open(folder / name, GENERIC_WRITE));
+#else
+  std::printf("library load holds: SKIPPED (POSIX has no share mode)\n");
+#endif
+}
+
+static void TestLoad() {
+#if defined(_WIN32)
+  const std::string pid = std::to_string(GetCurrentProcessId());
+#else
+  const std::string pid = std::to_string(getpid());
+#endif
+  g_root = fs::temp_directory_path() / ("doa4_library_t7_" + pid);
+  std::error_code ec;
+  if (fs::exists(g_root, ec)) {  // never delete what this run did not make
+    ++g_checks;
+    ++g_failures;
+    std::printf("FAIL library load: %s already exists\n", g_root.string().c_str());
+    return;
+  }
+  fs::create_directories(g_root, ec);
+  TestLoadGood();
+  TestLoadOrder();
+  TestLoadSources();
+  TestLoadCostumes();
+  TestLoadLegacy();
+  TestLoadHolds();
+  fs::remove_all(g_root, ec);
+  CHECK(!ec);  // every Loaded is gone, so nothing is held
+}
+
 // The folder named by DOA4_TEST_GAME_DIR, if set and non-empty (read as UTF-16 on Windows, as ImagePath does).
 static std::optional<std::filesystem::path> GameDir() {
 #ifdef _WIN32
@@ -476,6 +1038,11 @@ int main() {
   TestIdentityDependsOn();
   TestIdentityMalformed();
   TestSyntheticHeads();
+  TestParseGood();
+  TestParseForms();
+  TestParseRefusals();
+  TestFromSuits();
+  TestLoad();
   std::string why;
   const std::optional<doa4_test::CostumeImage> image = doa4_test::LoadCostumeImage(&why);
   if (image) {
