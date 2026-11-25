@@ -195,13 +195,19 @@ bool Unsent::Adopt() {
   if (r == Read::kUnreadable) return false;
   unread_ = false;
   file_matches_ = false;  // this run's records are not on disk yet
+  size_t dropped = 0;
   for (std::vector<uint8_t>& mine : records_) {
     if (std::find(file.begin(), file.end(), mine) != file.end()) continue;
     if (file.size() >= kMaxRecords) {
       ++counters_.full;
+      ++dropped;
       continue;
     }
     file.push_back(std::move(mine));
+  }
+  if (dropped != 0) {  // fix round 2 (H2, R142): these had been accepted by Append: one line names how many
+    Say("full (" + std::to_string(kMaxRecords) + " unsent writes) when the file was taken in: " +
+        std::to_string(dropped) + " of this run's newest writes are not kept and never sent");
   }
   records_ = std::move(file);
   Say(r == Read::kMissing ? std::string("the file that could not be read is gone: this run's writes are kept")

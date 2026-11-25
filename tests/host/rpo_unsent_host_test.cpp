@@ -478,6 +478,103 @@ void UnreadableKept() {
   }
 }
 
+// Fix round 2 (H1, R141): a deny-read-data ACL for Everyone on the file (the re-review's P2 form): our read fails while
+// the append-only open and a rename over the file stay allowed (unreadable but writable: a cloud placeholder that fails to
+// download, a permission error, any POSIX build). icacls runs unelevated on a file this test made. The destructor resets
+// the ACL on every exit path of the scope (a crash leaves it; the run's folder is still removed: delete is not denied).
+struct DenyRead {
+  fs::path f;
+  int rc = -1;
+  explicit DenyRead(fs::path file) : f(std::move(file)) {
+    const std::wstring cmd = L"icacls \"" + f.wstring() + L"\" /deny *S-1-1-0:(RD) >nul 2>&1";
+    rc = _wsystem(cmd.c_str());
+  }
+  ~DenyRead() {
+    const std::wstring cmd = L"icacls \"" + f.wstring() + L"\" /reset >nul 2>&1";
+    _wsystem(cmd.c_str());
+  }
+};
+
+bool CanRead(const fs::path& f) {
+  HANDLE h = CreateFileW(f.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  CloseHandle(h);
+  return true;
+}
+
+// Fix round 2 (H1): while the file cannot be READ but could be written, Append writes nothing (the earlier run's
+// records are not followed by this run's) and Acked rewrites nothing (they are not replaced by this run's list). Each
+// gate alone is named by one block. Wrong versions: Append's early return removed (an append in place behind unread
+// records), Acked's `if (can_write)` removed (a rewrite from memory drops the earlier run's records).
+void UnreadableButWritable() {
+  const Bytes a = Body(101), b = Body(102), c = Body(103);
+  for (const bool ack : {false, true}) {
+    const fs::path f = Dir(ack ? "unread_writable_acked" : "unread_writable_append") / "unsent_stats.bin";
+    {
+      Unsent prev(f);
+      prev.Load();
+      prev.Append(a);
+      prev.Append(b);
+    }
+    const Bytes before = ReadAll(f);
+    {
+      DenyRead deny(f);
+      CHECK(deny.rc == 0);
+      CHECK(!CanRead(f));  // precondition: the read fails ...
+      Unsent u(f);
+      CHECK(u.Load() == 0);
+      CHECK(u.counters().unreadable == 1);
+      CHECK(u.Append(c));
+      CHECK((u.All() == std::vector<Bytes>{c}));
+      if (ack) {
+        u.Acked(IdOf(c));
+        CHECK(u.All().empty());
+      }
+      CHECK(u.counters().write_failures == 0);  // ... and nothing failed: no write was even tried
+    }
+    CHECK(CanRead(f));  // the ACL is back
+    CHECK(ReadAll(f) == before);
+    CHECK((Loaded(f) == std::vector<Bytes>{a, b}));
+  }
+}
+
+// Fix round 2 (H2, R142): adoption past the cap drops this run's newest records with one log line naming how many (they
+// had been accepted by Append). 250 in the file, 10 in memory while it was held: 256 kept, 4 dropped, then the next
+// write is refused full. Wrong versions: dropped silently, the file's (older) records dropped instead.
+void AdoptPastCap() {
+  const fs::path f = Dir("adopt_cap") / "unsent_stats.bin";
+  std::vector<Bytes> old;
+  for (int i = 0; i < 250; ++i) {
+    Bytes x = Body(uint8_t(i), 26);
+    x[1] = 0xA0;
+    old.push_back(x);
+  }
+  WriteAll(f, ExpectFile(old));
+  std::vector<std::string> lines;
+  Unsent u(f, [&lines](const std::string& l) { lines.push_back(l); });
+  HANDLE h = Hold(f);
+  CHECK(h != INVALID_HANDLE_VALUE);
+  CHECK(u.Load() == 0);
+  std::vector<Bytes> mine;
+  for (int i = 0; i < 10; ++i) {
+    Bytes x = Body(uint8_t(i), 27);
+    x[1] = 0xB0;
+    mine.push_back(x);
+    CHECK(u.Append(x));
+  }
+  if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+  const Bytes extra = Body(0xEE, 28);
+  CHECK(!u.Append(extra));  // taken in now: 250 + the 6 oldest of this run's 10; the write itself is refused full
+  std::vector<Bytes> want = old;
+  want.insert(want.end(), mine.begin(), mine.begin() + 6);
+  CHECK(u.All() == want);
+  CHECK(u.counters().full == 5);  // 4 dropped at the adoption + the refused write
+  size_t named = 0;
+  for (const std::string& l : lines) named += l.find("4 of this run's newest") != std::string::npos ? 1 : 0;
+  CHECK(named == 1);
+}
+
 // Fix round 1, G1: the in-place append fails (the file held by another handle after a good Load): the record is kept
 // in memory and counted, and the next change rewrites the whole file. Wrong versions: Append false, the record lost,
 // the next record appended behind a file that lacks the failed one.
@@ -517,6 +614,8 @@ int main() {
   ReadOnlyTarget();
   UnreadableKept();
   AppendInPlaceFails();
+  UnreadableButWritable();
+  AdoptPastCap();
   fs::remove_all(g_root, ec);
   if (ec) {
     std::printf("FAIL cleanup: %s\n", ec.message().c_str());

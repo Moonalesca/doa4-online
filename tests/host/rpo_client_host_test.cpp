@@ -1417,9 +1417,12 @@ void StatsHandOverDuringSignin() {
   CHECK(p.client.link() == Client::Link::kDown);
   const auto t0 = Clock::now();
   CHECK(p.client.QueueStatsWrite(StatsBody(0xA7)));
-  CHECK(WaitFor([&] { return box.Size() == 1; }, 150));
+  const bool filed = WaitFor([&] { return box.Size() == 1; }, 150);
+  CHECK(filed);
   const long long ms = MsSince(t0);
-  std::printf("note: hand-over during a re-sign-in filed after %lld ms\n", ms);
+  std::printf(filed ? "note: hand-over during a re-sign-in filed after %lld ms\n"
+                    : "note: hand-over during a re-sign-in not filed within %lld ms\n",
+              ms);
   CHECK(p.fake.connections() == 2);  // still the same handshake (no new attempt in between)
   p.fake.set_silent_after_hello(false);
 }
