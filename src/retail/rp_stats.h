@@ -424,9 +424,10 @@ struct SumNote {
 // (key order); every other key: the written value, no note.
 meet::Combine SumCombine(uint32_t view, std::vector<SumNote>* notes);
 
-// What the store did with a view's record, for its log line.
+// What the store did with a view's record, for its log line. kOnline (real online Task 16a, item 12, R127): under
+// DOA4_RP=online the view went to the server's write: "queued" with an empty reason, else "not kept (<reason>)".
 struct StoreResult {
-  enum class Kind { kStored, kRefused, kOff, kNotAttempted };
+  enum class Kind { kStored, kRefused, kOff, kNotAttempted, kOnline };
   Kind kind = Kind::kNotAttempted;
   std::string reason;  // kRefused: the store's reason; kNotAttempted: why
   bool replaced_malformed = false;  // kStored: the view's file did not parse and was replaced whole (Task 11 fix round)

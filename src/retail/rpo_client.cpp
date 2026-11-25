@@ -475,6 +475,119 @@ uint32_t Client::Submit(uint8_t type, std::vector<uint8_t> body) {
 
 void Client::Post(uint8_t type, std::vector<uint8_t> body) { Enqueue(type, std::move(body), true); }
 
+bool Client::QueueStatsWrite(std::vector<uint8_t> body) {
+  const bool valid = wire::DecodeStatsWrite(body).has_value();
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    if (!valid) {
+      ++counters_.encode_failures;
+      return false;
+    }
+    if (!cfg_.outbox || !thread_running_ || stop_) return false;
+    stats_in_.push_back(std::move(body));
+  }
+  cv_.notify_all();  // wakes the reconnect wait (the thread files the body at once)
+  return true;
+}
+
+// ---- Task 16a: stats writes, the client's thread only ----
+
+// Every handed-over body to the outbox, oldest first; the outbox is called with mu_ free.
+void Client::FileHandOvers() {
+  std::deque<std::vector<uint8_t>> in;
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    in.swap(stats_in_);
+  }
+  if (!cfg_.outbox) return;
+  for (const auto& b : in) cfg_.outbox->Append(b);
+}
+
+// Sends the oldest write when none is in flight and it is due (after an ACK 7: stats_due_). A front record that does
+// not decode is dropped by its first 16 bytes.
+void Client::StatsStep(Conn* c) {
+  if (!cfg_.outbox) return;
+  const auto now = Clock::now();
+  if (stats_inflight_) {
+    if (now - stats_sent_at_ < std::chrono::milliseconds(cfg_.request_limit_ms)) return;
+    stats_inflight_ = false;  // no ACK in time: the same write again below
+  }
+  if (now < stats_due_) return;
+  while (true) {
+    const std::vector<std::vector<uint8_t>> all = cfg_.outbox->All();
+    if (all.empty()) return;
+    const std::vector<uint8_t>& front = all.front();
+    std::array<uint8_t, 16> id{};
+    std::copy(front.begin(), front.begin() + std::min<size_t>(16, front.size()), id.begin());
+    if (!wire::DecodeStatsWrite(front).has_value()) {
+      {
+        std::lock_guard<std::mutex> l(mu_);
+        ++counters_.encode_failures;
+      }
+      Say("error: an unsent record is not a stats write: dropped");
+      if (front.size() < 16) return;  // cannot be named; Unsent never holds one (its kMinBody)
+      cfg_.outbox->Acked(id);
+      stats_front_sent_ = false;
+      continue;
+    }
+    if (id != stats_front_id_) {
+      stats_front_id_ = id;
+      stats_front_sent_ = false;
+    }
+    const uint32_t seq = c->send_seq + 1;
+    if (!QueueFrame(c, wire::kTypeStatsWrite, front)) return;
+    stats_inflight_ = true;
+    stats_seq_ = seq;
+    stats_sent_at_ = now;
+    std::lock_guard<std::mutex> l(mu_);
+    ++counters_.stats_sent;
+    if (stats_front_sent_) ++counters_.stats_resent;
+    stats_front_sent_ = true;
+    return;
+  }
+}
+
+// A reply whose req is the write in flight. ACK 0/1: done; 2 (and any status WIRE.md does not give a STATS_WRITE):
+// refused for good; 7: the same write after stats_retry_ms; another type: the same write again at once.
+bool Client::StatsAck(uint8_t type, std::span<const uint8_t> body) {
+  if (!stats_inflight_ || body.size() < 4 || Le32(body.data()) != stats_seq_) return false;
+  stats_inflight_ = false;
+  if (type != wire::kTypeAck) {
+    std::lock_guard<std::mutex> l(mu_);
+    ++counters_.late_replies;
+    return true;
+  }
+  const uint8_t status = body[4];
+  if (status == 7) {
+    stats_due_ = Clock::now() + std::chrono::milliseconds(cfg_.stats_retry_ms);
+    std::lock_guard<std::mutex> l(mu_);
+    ++counters_.stats_rate;
+    return true;
+  }
+  if (cfg_.outbox) cfg_.outbox->Acked(stats_front_id_);
+  stats_front_sent_ = false;
+  if (status == 0 || status == 1) {
+    std::lock_guard<std::mutex> l(mu_);
+    ++counters_.stats_acked;
+    return true;
+  }
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    ++counters_.stats_refused;
+  }
+  Say("error: stats write refused by the server (status " + std::to_string(status) + "): dropped, never resent");
+  return true;
+}
+
+// The thread ends: QueueStatsWrite is false from here on; the bodies handed over before are filed (outside mu_).
+void Client::EndThread() {
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    thread_running_ = false;
+  }
+  FileHandOvers();
+}
+
 Client::Poll Client::Take(uint32_t ticket, uint8_t* type, std::vector<uint8_t>* body) {
   std::lock_guard<std::mutex> l(mu_);
   auto it = tickets_.find(ticket);
@@ -747,6 +860,7 @@ bool Client::HandleFrame(Conn* c, std::span<const uint8_t> bytes, End* end) {
       Say("malformed reply from the server: connection closed");
       return false;
     }
+    if (StatsAck(type, body)) return true;  // Task 16a: the stats write in flight (the outbox is called with mu_ free)
     uint32_t req = Le32(body.data());
     std::lock_guard<std::mutex> l(mu_);
     auto st = seq_to_ticket_.find(req);
@@ -852,6 +966,9 @@ Client::End Client::Serve(Conn* c) {
         if (post_seqs_.size() > kMaxPostSeqs) post_seqs_.pop_front();
       }
     }
+    // Task 16a: the game's stats writes to the outbox, then the oldest one out when none is in flight
+    FileHandOvers();
+    StatsStep(c);
     // keep-alive (WIRE.md W4): PING after keepalive_ms with no frame sent, and (ruling R74) once per receive-silence
     // after keepalive_ms with no frame received: Go PINGs only when IT has received nothing, and a client that keeps
     // Posting reply-less RTT_REPORTs is never send-silent, so without this nothing would come back and the idle bound
@@ -932,8 +1049,7 @@ void Client::Run() {
   if (!keep) {
     c.Close();
     Say(std::string("sign-in: ") + ResultName(r.result) + ": this start is offline");
-    std::lock_guard<std::mutex> l(mu_);
-    thread_running_ = false;
+    EndThread();
     return;
   }
   Say("signed in");
@@ -951,18 +1067,34 @@ void Client::Run() {
       }
     }
     if (end == End::kReplaced) Say("signed in elsewhere (REPLACED): the client stops");
+    // Task 16a: a write in flight is sent again from the oldest after the next sign-in
+    stats_inflight_ = false;
+    stats_due_ = {};
     if (end != End::kLost) break;
     // reconnect: 1 s, 2 s, 4 s, then every 8 s (the seams' values), signing in again with the same identity
     bool back = false;
     bool give_up = false;
     for (size_t attempt = 0; !stop_.load(); ++attempt) {
       uint32_t wait_ms = cfg_.reconnect_ms[std::min(attempt, cfg_.reconnect_ms.size() - 1)];
-      {
+      // the whole wait; a stats hand-over wakes it to be filed (Task 16a) and the wait goes on to its end
+      const auto until = Clock::now() + std::chrono::milliseconds(wait_ms);
+      bool stopping = false;
+      while (true) {
         std::unique_lock<std::mutex> l(mu_);
-        cv_.wait_for(l, std::chrono::milliseconds(wait_ms), [&] { return stop_.load(); });
-        if (stop_.load()) break;
+        cv_.wait_until(l, until, [&] { return stop_.load() || !stats_in_.empty(); });
+        if (stop_.load()) {
+          stopping = true;
+          break;
+        }
+        if (!stats_in_.empty()) {
+          l.unlock();
+          FileHandOvers();
+          continue;
+        }
         ++counters_.signin_attempts;
+        break;
       }
+      if (stopping) break;
       Conn n;
       SignIn s = Handshake(&n, Clock::now() + std::chrono::milliseconds(cfg_.signin_wait_ms));
       if (s.result != SignIn::Result::kOk) {
@@ -1011,8 +1143,7 @@ void Client::Run() {
     if (!back || give_up) break;
   }
   c.Close();
-  std::lock_guard<std::mutex> l(mu_);
-  thread_running_ = false;
+  EndThread();
 }
 
 }  // namespace doa4::rpo

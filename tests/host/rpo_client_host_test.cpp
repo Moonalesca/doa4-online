@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -1091,6 +1092,313 @@ void ExpiryArms() {
   }
 }
 
+// ---- Task 16a: stats writes through the client (ruling R125, PR-16a) ----
+
+using Bytes = std::vector<uint8_t>;
+
+// An in-memory outbox with rpo_unsent.h Unsent's contract (Append at the end, false at 256 records; Acked removes the
+// oldest record whose body starts with the write_id; All oldest first). A hypothesis about Unsent: its file and its
+// body-size refusal are not modelled. It records the threads that call it and, with `probe` set, whether the client's
+// mutex was free during each call (a getter of the client answered from another thread within 200 ms).
+struct MemOutbox : StatsOutbox {
+  mutable std::mutex mu;
+  std::vector<Bytes> recs;
+  std::vector<std::array<uint8_t, 16>> acked;
+  mutable std::vector<std::thread::id> callers;
+  const Client* probe = nullptr;
+  mutable bool lock_free = true;
+  mutable std::vector<std::future<void>> waits;
+
+  void Probe() const {
+    if (!probe) return;
+    auto f = std::async(std::launch::async, [c = probe] { (void)c->counters(); });
+    if (f.wait_for(std::chrono::milliseconds(200)) != std::future_status::ready) lock_free = false;
+    waits.push_back(std::move(f));  // a held mutex frees once this call returns; the future then completes
+  }
+  bool Append(std::span<const uint8_t> body) override {
+    Probe();
+    std::lock_guard<std::mutex> l(mu);
+    callers.push_back(std::this_thread::get_id());
+    if (recs.size() >= 256) return false;
+    recs.emplace_back(body.begin(), body.end());
+    return true;
+  }
+  void Acked(std::span<const uint8_t, 16> id) override {
+    Probe();
+    std::lock_guard<std::mutex> l(mu);
+    callers.push_back(std::this_thread::get_id());
+    std::array<uint8_t, 16> a{};
+    std::copy(id.begin(), id.end(), a.begin());
+    acked.push_back(a);
+    for (auto it = recs.begin(); it != recs.end(); ++it) {
+      if (it->size() >= 16 && std::equal(id.begin(), id.end(), it->begin())) {
+        recs.erase(it);
+        return;
+      }
+    }
+  }
+  std::vector<Bytes> All() const override {
+    Probe();
+    std::lock_guard<std::mutex> l(mu);
+    callers.push_back(std::this_thread::get_id());
+    return recs;
+  }
+  size_t Size() const {
+    std::lock_guard<std::mutex> l(mu);
+    return recs.size();
+  }
+  void Put(Bytes b) {  // a record from "an earlier run", before Start
+    std::lock_guard<std::mutex> l(mu);
+    recs.push_back(std::move(b));
+  }
+};
+
+// A STATS_WRITE body whose write_id is 16 x `tag`.
+Bytes StatsBody(uint8_t tag) {
+  wire::StatsWrite w;
+  w.write_id.fill(tag);
+  w.xuid = 0x0009000000010203ull;
+  wire::View v;
+  v.view_id = 0x0D;
+  wire::Prop p;
+  p.prop_id = 0x2012;
+  p.op = 1;
+  p.type = 2;
+  p.raw[0] = tag;
+  v.props.push_back(p);
+  w.views.push_back(v);
+  return wire::Encode(w);
+}
+
+std::vector<Bytes> StatsSeen(const FakeServer& f) {
+  std::vector<Bytes> out;
+  for (const Received& r : f.received_of(wire::kTypeStatsWrite)) out.push_back(r.body);
+  return out;
+}
+
+size_t CountOf(const std::vector<Bytes>& v, const Bytes& b) { return size_t(std::count(v.begin(), v.end(), b)); }
+
+// PR-G5: one check pins each new default. Wrong versions: another retry wait, an outbox by default.
+void StatsDefaults() {
+  ClientConfig d;
+  CHECK(d.stats_retry_ms == 1000);
+  CHECK(d.outbox == nullptr);
+}
+
+// QueueStatsWrite's refusals. Wrong versions: true with no outbox, true before the thread started, a body that does
+// not decode handed over (it would sit at the front of the file for ever).
+void StatsQueueRefusals() {
+  {
+    MemOutbox box;
+    Client c;
+    CHECK(!c.QueueStatsWrite(StatsBody(1)));  // never started
+  }
+  {
+    Pair p;
+    CHECK(p.Up());  // no outbox
+    CHECK(!p.client.QueueStatsWrite(StatsBody(1)));
+  }
+  {
+    MemOutbox box;
+    Pair p;
+    CHECK(p.Up([&](ClientConfig* c) { c->outbox = &box; }));
+    const uint32_t before = p.client.counters().encode_failures;
+    CHECK(!p.client.QueueStatsWrite(Bytes{1, 2, 3}));
+    CHECK(p.client.counters().encode_failures == before + 1);
+    Sleep(100);
+    CHECK(box.Size() == 0);
+    CHECK(p.fake.count_type(wire::kTypeStatsWrite) == 0);
+  }
+}
+
+// An earlier run's records go first, in order, at the first sign-in; a new write after them; each ACK 0 is Acked; the
+// outbox is called on the client's thread only and never under the client's mutex (R125). Wrong versions: the new write
+// first, Acked not called (resent at the next start), the outbox called from the game's thread or under mu_.
+void StatsSendAndAck() {
+  MemOutbox box;
+  const Bytes a = StatsBody(0xA1), b = StatsBody(0xB2), c = StatsBody(0xC3);
+  box.Put(a);
+  box.Put(b);
+  Pair p;
+  box.probe = &p.client;
+  CHECK(p.Up([&](ClientConfig* cfg) { cfg->outbox = &box; }));
+  CHECK(WaitFor([&] { return box.Size() == 0; }, 2000));
+  CHECK(p.client.QueueStatsWrite(c));
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeStatsWrite) == 3 && box.Size() == 0; }, 2000));
+  const std::vector<Bytes> seen = StatsSeen(p.fake);
+  CHECK((seen == std::vector<Bytes>{a, b, c}));
+  const ClientCounters k = p.client.counters();
+  CHECK(k.stats_sent == 3 && k.stats_acked == 3 && k.stats_resent == 0 && k.stats_refused == 0);
+  p.client.Stop();
+  const std::thread::id main_id = std::this_thread::get_id();
+  bool off_main = true;
+  {
+    std::lock_guard<std::mutex> l(box.mu);
+    for (const auto& t : box.callers) off_main = off_main && t != main_id;
+    CHECK(box.acked.size() == 3);
+  }
+  CHECK(off_main);
+  CHECK(box.lock_free);
+  box.probe = nullptr;
+}
+
+// One write in flight: the next only after the previous got its ACK (#0883). Wrong version: every record sent at once.
+void StatsOneInFlight() {
+  MemOutbox box;
+  const Bytes a = StatsBody(0x11), b = StatsBody(0x22);
+  box.Put(a);
+  box.Put(b);
+  Pair p;
+  p.fake.HoldReplies(wire::kTypeAck);
+  CHECK(p.Up([&](ClientConfig* cfg) { cfg->outbox = &box; }));
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeStatsWrite) == 1; }, 2000));
+  Sleep(300);
+  CHECK(p.fake.count_type(wire::kTypeStatsWrite) == 1);
+  CHECK(box.Size() == 2);
+  p.fake.ReleaseReplies(wire::kTypeAck);
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeStatsWrite) == 2; }, 2000));
+  CHECK((StatsSeen(p.fake) == std::vector<Bytes>{a, b}));
+}
+
+// ACK 2 (and a status WIRE.md does not give a STATS_WRITE, here 3): Acked, counted, one line, never resent (D18), the
+// next goes. Wrong versions: a refused write kept and resent, the next one held behind it, 3 retried for ever.
+void StatsRefused() {
+  for (const uint8_t status : {uint8_t(2), uint8_t(3)}) {
+    MemOutbox box;
+    const Bytes a = StatsBody(0x31), b = StatsBody(0x32);
+    box.Put(a);
+    box.Put(b);
+    Pair p;
+    p.fake.AnswerNext(wire::kTypeStatsWrite, status);
+    CHECK(p.Up([&](ClientConfig* cfg) { cfg->outbox = &box; cfg->stats_retry_ms = 100; cfg->request_limit_ms = 300; }));
+    CHECK(WaitFor([&] { return box.Size() == 0; }, 2000));
+    Sleep(500);  // past every retry wait
+    const std::vector<Bytes> seen = StatsSeen(p.fake);
+    CHECK(CountOf(seen, a) == 1);
+    CHECK(CountOf(seen, b) == 1);
+    CHECK(p.client.counters().stats_refused == 1);
+    CHECK(p.client.counters().stats_acked == 1);
+    CHECK(p.log.Has("stats write refused"));
+  }
+}
+
+// ACK 7: the same write again after stats_retry_ms, not before; the next one waits behind it. Wrong versions: dropped
+// at 7, resent at once (a busy loop against the rate limit), the next sent first.
+void StatsRateLimited() {
+  MemOutbox box;
+  const Bytes a = StatsBody(0x41), b = StatsBody(0x42);
+  box.Put(a);
+  box.Put(b);
+  Pair p;
+  p.fake.AckNext(wire::kTypeStatsWrite, 7);
+  CHECK(p.Up([&](ClientConfig* cfg) { cfg->outbox = &box; cfg->stats_retry_ms = 400; }));
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeStatsWrite) == 1; }, 2000));
+  const auto t1 = Clock::now();
+  // >= 2: the next write follows the resend's ACK within milliseconds, so "exactly 2" can be missed between polls
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeStatsWrite) >= 2; }, 3000));
+  const long long gap = MsSince(t1);
+  CHECK(gap >= 330 && gap <= 1500);
+  CHECK(WaitFor([&] { return box.Size() == 0; }, 2000));
+  CHECK((StatsSeen(p.fake) == std::vector<Bytes>{a, a, b}));
+  const ClientCounters k = p.client.counters();
+  CHECK(k.stats_rate == 1 && k.stats_resent == 1 && k.stats_sent == 3 && k.stats_acked == 2);
+}
+
+// No ACK within request_limit_ms while the link is up: the same write again (the server answers a repeat 1). Wrong
+// versions: waiting for ever, a new write sent past the silent one.
+void StatsNoAckResent() {
+  MemOutbox box;
+  const Bytes a = StatsBody(0x51), b = StatsBody(0x52);
+  box.Put(a);
+  box.Put(b);
+  Pair p;
+  std::atomic<int> writes{0};
+  p.fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+    if (r.type == wire::kTypeStatsWrite && writes++ == 0) return {};  // the first one is never answered
+    return FakeServer::DefaultReply(r);
+  });
+  CHECK(p.Up([&](ClientConfig* cfg) { cfg->outbox = &box; cfg->request_limit_ms = 400; }));
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeStatsWrite) == 1; }, 2000));
+  const auto t1 = Clock::now();
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeStatsWrite) >= 2; }, 3000));  // >= 2: as above
+  CHECK(MsSince(t1) >= 330);
+  CHECK(WaitFor([&] { return box.Size() == 0; }, 2000));
+  CHECK((StatsSeen(p.fake) == std::vector<Bytes>{a, a, b}));
+  CHECK(p.fake.connections() == 1);
+  CHECK(p.client.counters().stats_resent == 1);
+}
+
+// A loss with a write in flight: after the next sign-in the same write goes again, from the oldest. Wrong versions: the
+// write dropped at the loss, the next record sent first after the reconnect.
+void StatsResentAfterLoss() {
+  MemOutbox box;
+  const Bytes a = StatsBody(0x61), b = StatsBody(0x62);
+  box.Put(a);
+  box.Put(b);
+  Pair p;
+  std::atomic<int> writes{0};
+  p.fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+    if (r.type == wire::kTypeStatsWrite && writes++ == 0) return {{0, {}}};  // close before the ACK
+    return FakeServer::DefaultReply(r);
+  });
+  CHECK(p.Up([&](ClientConfig* cfg) { cfg->outbox = &box; }));
+  CHECK(WaitFor([&] { return box.Size() == 0; }, 3000));
+  const std::vector<Received> got = p.fake.received_of(wire::kTypeStatsWrite);
+  CHECK(got.size() == 3);
+  if (got.size() == 3) {
+    CHECK(got[0].conn == 1 && got[0].body == a);
+    CHECK(got[1].conn == 2 && got[1].body == a);
+    CHECK(got[2].conn == 2 && got[2].body == b);
+  }
+  CHECK(p.client.counters().stats_resent == 1);
+}
+
+// A hand-over while the link is down is filed at once (it wakes the reconnect wait) and the reconnect still waits its
+// full time; the write goes after the sign-in. Wrong versions: the body kept only in memory until the link is up (lost
+// if the game ends first), the hand-over cutting the reconnect wait short.
+void StatsHandOverWhileDown() {
+  MemOutbox box;
+  Pair p;
+  CHECK(p.Up([&](ClientConfig* cfg) { cfg->outbox = &box; cfg->reconnect_ms = {1500, 1500, 1500, 1500}; }));
+  p.fake.CloseConn();
+  CHECK(WaitFor([&] { return p.client.link() == Client::Link::kDown; }, 2000));
+  const auto t0 = Clock::now();
+  const Bytes c = StatsBody(0x71);
+  CHECK(p.client.QueueStatsWrite(c));
+  CHECK(WaitFor([&] { return box.Size() == 1; }, 300));
+  while (MsSince(t0) < 1000) Sleep(5);
+  CHECK(p.fake.connections() == 1);
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeStatsWrite) == 1 && box.Size() == 0; }, 3000));
+  CHECK(p.fake.connections() == 2);
+}
+
+// QueueStatsWrite is false once the client thread has ended (REPLACED). Wrong version: accepted and never filed.
+void StatsAfterEnd() {
+  MemOutbox box;
+  Pair p;
+  CHECK(p.Up([&](ClientConfig* cfg) { cfg->outbox = &box; }));
+  p.fake.Replace();
+  CHECK(WaitFor([&] { return !p.client.ThreadRunning(); }, 2000));
+  CHECK(!p.client.QueueStatsWrite(StatsBody(0x81)));
+  CHECK(box.Size() == 0);
+}
+
+// A front record that does not decode (a file from another version) is dropped by its first 16 bytes, counted and
+// logged; the next one goes. Wrong versions: the client stuck on it for ever, the junk sent.
+void StatsBadFront() {
+  MemOutbox box;
+  Bytes junk(30, 0x99);
+  const Bytes a = StatsBody(0x91);
+  box.Put(junk);
+  box.Put(a);
+  Pair p;
+  CHECK(p.Up([&](ClientConfig* cfg) { cfg->outbox = &box; }));
+  CHECK(WaitFor([&] { return box.Size() == 0; }, 2000));
+  CHECK((StatsSeen(p.fake) == std::vector<Bytes>{a}));
+  CHECK(p.client.counters().encode_failures == 1);
+  CHECK(p.log.Has("not a stats write"));
+}
+
 }  // namespace
 
 int main() {
@@ -1131,6 +1439,17 @@ int main() {
   UnknownRefuseCodesRetried();
   RefusalClearedAtWelcome();
   ExpiryArms();
+  StatsDefaults();
+  StatsQueueRefusals();
+  StatsSendAndAck();
+  StatsOneInFlight();
+  StatsRefused();
+  StatsRateLimited();
+  StatsNoAckResent();
+  StatsResentAfterLoss();
+  StatsHandOverWhileDown();
+  StatsAfterEnd();
+  StatsBadFront();
   std::printf("note: run took %lld ms\n", MsSince(t0));
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

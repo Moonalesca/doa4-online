@@ -45,6 +45,26 @@
 // - Locks: one mutex guards every member the game thread reads; Submit, Post, Take, Ready, TakeMembers,
 //   TakeRoomGone and the getters hold it only to move data. The thread never holds it across a socket call.
 // - The client never writes the identity file and never logs an address.
+//
+// Stats writes (plan Task 16a, ruling R125, PR-16a). ClientConfig::outbox (null = no stats sending) is the unsent file
+// (rpo_unsent.h), filed and read by the client's thread only once Start runs. QueueStatsWrite(body) hands a
+// STATS_WRITE body over (any thread; the body must decode as one): false with no outbox, once the client thread has
+// ended (after REPLACED, a permanent REFUSE, a re-sign-in with another number, a failed first sign-in, Stop) or before
+// it started, or for a body that does not decode (counted in encode_failures). The thread files every handed-over body
+// (outbox->Append, outside mu_) at its next wake whatever the link state: a hand-over wakes the reconnect wait (the
+// wait still lasts its full time), and the thread files what is left when it ends. While the link is up it sends the
+// outbox's writes ONE AT A TIME, oldest first (All().front()), as its own frames (no ticket: kMaxTickets and Take are
+// untouched), the next only after the previous got its ACK:
+//   ACK 0 or 1        -> outbox->Acked(write_id), counted stats_acked;
+//   ACK 2             -> outbox->Acked, counted stats_refused, one log line (D18: never resent);
+//   ACK 7             -> the same write again after stats_retry_ms, counted stats_rate;
+//   any other status  -> handled as 2 (a STATS_WRITE has no other WIRE.md answer; never resent for ever);
+//   another reply type for its seq, or no ACK within request_limit_ms while the link is up -> the same write again;
+//   a loss            -> from the oldest again after the next sign-in (the first sign-in too: an earlier run's records
+//                        go first).
+// A front record that does not decode as a STATS_WRITE (a file written by another version) is dropped from the outbox
+// (Acked by its first 16 bytes), counted in encode_failures and logged. stats_sent counts every STATS_WRITE frame,
+// stats_resent those whose write had been sent before by this client.
 #pragma once
 
 #include <array>
@@ -71,6 +91,16 @@ namespace doa4::rpo {
 
 using Log = std::function<void(const std::string&)>;
 
+// The unsent stats writes as the client uses them (rpo_unsent.h Unsent implements it). Called on the client's thread
+// only (after Start), never with the client's mutex held.
+class StatsOutbox {
+ public:
+  virtual ~StatsOutbox() = default;
+  virtual bool Append(std::span<const uint8_t> body) = 0;              // false: not kept (full or not a body)
+  virtual void Acked(std::span<const uint8_t, 16> write_id) = 0;      // removes the oldest record with that write_id
+  virtual std::vector<std::vector<uint8_t>> All() const = 0;          // every record, oldest first
+};
+
 struct ClientConfig {
   std::string host;  // IPv4 literal or a name resolved to IPv4; empty = no built-in server
   uint16_t port = 0;
@@ -82,9 +112,13 @@ struct ClientConfig {
   uint32_t keepalive_ms = 20000;  // WIRE.md W4: PING after this long with no frame sent, or none received (R74)
   std::array<uint32_t, 4> reconnect_ms = {1000, 2000, 4000, 8000};  // the last one repeats
   uint32_t recv_idle_ms = 60000;  // WIRE.md W4: no frame from the server this long = a loss
+  // Task 16a (R125): the unsent stats writes (null = no stats sending) and the wait before a write answered ACK 7 is
+  // sent again.
+  StatsOutbox* outbox = nullptr;
+  uint32_t stats_retry_ms = 1000;
 };
 
-struct Refusal {  // the latest REFUSE (code 0 = none)
+struct Refusal {  // the latest REFUSE (code 0 and an empty text = none)
   uint8_t code = 0;
   std::string text;  // sanitised
 };
@@ -115,6 +149,12 @@ struct ClientCounters {
   uint32_t signin_attempts = 0;  // re-sign-in attempts after a loss
   uint32_t tickets_expired = 0;  // tickets replied or failed and not taken in time (R70)
   uint32_t idle_losses = 0;      // of the losses, those from recv_idle_ms with no frame
+  // Task 16a: stats writes (see the header comment)
+  uint32_t stats_sent = 0;     // STATS_WRITE frames sent
+  uint32_t stats_acked = 0;    // ACK 0 or 1
+  uint32_t stats_refused = 0;  // ACK 2 (or a status WIRE.md does not give a STATS_WRITE): dropped for good
+  uint32_t stats_rate = 0;     // ACK 7
+  uint32_t stats_resent = 0;   // of the sent, writes this client had sent before
 };
 
 // WIRE.md W1 REFUSE text as shown: at most 120 bytes, bytes outside 0x20-0x7E become '?'.
@@ -142,6 +182,8 @@ class Client {
   bool Ready(uint32_t ticket) const;
   bool TakeMembers(wire::Members* out);
   bool TakeRoomGone(wire::RoomGone* out);
+  // Task 16a: hands a STATS_WRITE body to the client's thread (see the header comment).
+  bool QueueStatsWrite(std::vector<uint8_t> body);
 
   Link link() const;
   uint32_t signins() const;
@@ -184,6 +226,19 @@ class Client {
   void EraseSeqLocked(uint32_t ticket, uint32_t seq);
   void Say(const std::string& line) const;
   uint32_t Enqueue(uint8_t type, std::vector<uint8_t> body, bool post);
+  // Task 16a, the client's thread only (no lock: only that thread reads or writes the stats_* members below)
+  void FileHandOvers();                       // moves stats_in_ to the outbox (outside mu_)
+  void StatsStep(Conn* c);                     // sends the oldest write when none is in flight and it is due
+  bool StatsAck(uint8_t type, std::span<const uint8_t> body);  // a reply to the write in flight; false: not it
+  void EndThread();                            // thread_running_ false (under mu_), then the hand-overs left are filed
+
+  // the client's thread only
+  bool stats_inflight_ = false;
+  uint32_t stats_seq_ = 0;
+  Clock::time_point stats_sent_at_{};
+  Clock::time_point stats_due_{};          // ACK 7: not before this
+  std::array<uint8_t, 16> stats_front_id_{};
+  bool stats_front_sent_ = false;          // the front write was sent before by this client (a resend counts)
 
   ClientConfig cfg_;
   Identity id_;
@@ -215,6 +270,7 @@ class Client {
   std::deque<Out> out_;
   std::deque<wire::Members> members_;
   std::deque<wire::RoomGone> gone_;
+  std::deque<std::vector<uint8_t>> stats_in_;  // Task 16a: bodies handed over by QueueStatsWrite, not yet filed
 };
 
 }  // namespace doa4::rpo

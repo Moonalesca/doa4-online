@@ -71,8 +71,14 @@ bool SaveIdentity(const std::filesystem::path& file, const Identity& identity);
 bool ValidName(std::string_view name);
 std::string SanitiseName(std::string_view name);
 
-// TEST SEAM (tests/host/rpo_identity_host_test.cpp only; production never sets it). Every save, the creation's
-// included, calls the hook at kSynced (the temp file is written and flushed to the disk, still open) and at
+// Task 16a (ruling R126): replaces `file` with `bytes` the way SaveIdentity does (a temp file of its own beside it,
+// <file>.<16 hex from OsRandom>.tmp, created exclusively and flushed to the disk, then renamed over the file; POSIX:
+// then the folder is fsynced). Any failure before the rename removes the temp file and leaves the old file as it was;
+// it then returns false. On Windows a read-only `file` is not replaced (false). Used by rpo_unsent.cpp.
+bool ReplaceFileBytes(const std::filesystem::path& file, std::string_view bytes);
+
+// TEST SEAM (tests/host/rpo_identity_host_test.cpp and rpo_unsent_host_test.cpp only; production never sets it). Every
+// save, the creation's included, and every ReplaceFileBytes, calls the hook at kSynced (the temp file is written and flushed to the disk, still open) and at
 // kBeforeCommit (the temp file is closed; the rename or the no-replace commit is next). A hook returning false makes
 // that step fail as the OS call would (the save removes its temp file and fails). Set it only while no save runs.
 namespace detail {

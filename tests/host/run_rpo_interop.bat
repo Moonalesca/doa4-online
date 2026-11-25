@@ -4,7 +4,8 @@ rem tests/host/rpo_interop.cpp with clang-cl (no CMake) and runs it against a ru
 rem   run_rpo_interop.bat <server IPv4> <port> <server public key hex>
 rem Start the server first (py -3 -I tools\rpo_server.py start --run-dir <dir> --build m1-dev; its public key is in
 rem <dir>\server.pub) and stop it after. Two clients and two room carriers sign in, A creates a room, B joins, a chan 0
-rem datagram crosses each way. Last line: "interop PASSED" or "interop FAILED: <step>". Links ws2_32, iphlpapi, bcrypt.
+rem datagram crosses each way; then (Task 16a) A's stats write twice (ACK 0, then 1), a read back, and a write naming B
+rem (ACK 2). Last line: "interop PASSED" or "interop FAILED: <step>". Links ws2_32, iphlpapi, bcrypt.
 setlocal
 if "%REXSDK_DIR%"=="" set "REXSDK_DIR=%~dp0..\..\..\sdk-ro"
 if not defined DOA4_VSDEVCMD set "DOA4_VSDEVCMD=C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools\VsDevCmd.bat"
@@ -27,7 +28,8 @@ if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1
 )
-clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /I"%REXSDK_DIR%\include" /I"%MONO%" "%~dp0rpo_interop.cpp" "%R%\rpo_carrier.cpp" "%R%\rpo_ping.cpp" "%R%\rpo_client.cpp" "%R%\rpo_wire.cpp" "%R%\rpo_crypto.cpp" "%OUT%\np_transport.obj" "%OUT%\np_wire.obj" "%OUT%\np_rules.obj" "%OUT%\monocypher.obj" "%OUT%\monocypher-ed25519.obj" ws2_32.lib iphlpapi.lib bcrypt.lib /Fo"%OUT%\\" /Fe"%OUT%\rpo_interop.exe"
+rem Task 16a: the stats case encodes with rpo_stats.cpp (and rp_stats.cpp's title table)
+clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /I"%REXSDK_DIR%\include" /I"%MONO%" "%~dp0rpo_interop.cpp" "%R%\rpo_stats.cpp" "%R%\rp_stats.cpp" "%R%\rpo_carrier.cpp" "%R%\rpo_ping.cpp" "%R%\rpo_client.cpp" "%R%\rpo_wire.cpp" "%R%\rpo_crypto.cpp" "%OUT%\np_transport.obj" "%OUT%\np_wire.obj" "%OUT%\np_rules.obj" "%OUT%\monocypher.obj" "%OUT%\monocypher-ed25519.obj" ws2_32.lib iphlpapi.lib bcrypt.lib /Fo"%OUT%\\" /Fe"%OUT%\rpo_interop.exe"
 if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1

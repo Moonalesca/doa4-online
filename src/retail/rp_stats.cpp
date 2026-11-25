@@ -670,6 +670,8 @@ std::string WriteViewLine(uint64_t xuid, const WriteView& view, const std::vecto
       return s + "refused (" + store.reason + ")";
     case StoreResult::Kind::kOff:
       return s + "off (no store)";
+    case StoreResult::Kind::kOnline:  // real online Task 16a (R127): never "stored" or "off" under online
+      return s + (store.reason.empty() ? std::string("queued") : "not kept (" + store.reason + ")");
     case StoreResult::Kind::kNotAttempted:
       break;
   }

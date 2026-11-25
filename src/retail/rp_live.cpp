@@ -200,6 +200,15 @@ bool g_online_order_pending = false;
 // call site's null check (the 10 sites of GetQos, ReadStats x2, WriteStats, RemoveSessionsOfHost x2, RemoveSession,
 // FindSessions, PutSession, PutQos).
 inline void AssertNotOnline() { assert(!g_online.load(std::memory_order_relaxed)); }
+// Real online Task 16a (item 10(b), R128): under kOnline the stats reads' records come from rpo::live StatsRead (the
+// player's own rows; any other id "no row"), never from a store. Wiring, compiled by t16a, run first by Task 18.
+stats::ReadRecord OnlineReadRecord() {
+  return [](uint64_t id, uint32_t view, meet::StatsMiss* miss) {
+    std::optional<meet::Record> record = rpo::live::StatsRead(id, view);
+    if (miss) *miss = record ? meet::StatsMiss::kNone : meet::StatsMiss::kNoFile;
+    return record;
+  };
+}
 // Task 14: the client ticket of the held request whose answer runs on this thread (Complete sets it around the answer;
 // 0 on the inline route and for an unheld request).
 thread_local uint32_t t_held = 0;
@@ -621,7 +630,11 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
   std::vector<stats::StoredMiss> misses;
   std::string stored, cut;
   meet::Store* store = s.store;
-  const std::string none_why = !store ? "no store" : s.stats_empty ? "DOA4_RP_STATS=empty" : "";
+  // Task 16a: under online the rows are the player's own (rpo::live StatsRead); wiring, compiled by t16a (Task 18)
+  const std::string none_why = g_online.load(std::memory_order_relaxed) ? "online: no own row"
+                               : !store                                 ? "no store"
+                               : s.stats_empty                          ? "DOA4_RP_STATS=empty"
+                                                                        : "";
   const auto writable = [](uint32_t p) { return p != 0 && Mapped(p, 4, rex::memory::PageAccess::kReadWrite); };
   const stats_enum::Check check = stats_enum::CheckRequest(r, writable(r.handle_ptr), writable(r.size_ptr));
   rep.code = check.code;
@@ -645,13 +658,17 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
           rep.why = "no system heap block";
         } else {
           stats::ReadRecord read;
-          if (store) {
+          if (g_online.load(std::memory_order_relaxed)) {  // wiring, compiled by t16a, run first by Task 18
+            read = OnlineReadRecord();                      // wiring, compiled by t16a, run first by Task 18 (R130)
+          } else if (store) {
             read = [store](uint64_t id, uint32_t view, meet::StatsMiss* miss) {
               AssertNotOnline();  // Task 14 (Task 16 replaces the stats sites under online)
               return store->ReadStats(id, view, miss);
             };
           }
-          const uint64_t row = stats_enum::RowId(r, Xuid(s.index));
+          // R130 (CARRY R84): the own row's id is the start's xuid under online, as OwnXuid at the storage path does
+          const uint64_t row =
+              stats_enum::RowId(r, rpo::live::OwnXuid(g_online.load(std::memory_order_relaxed), s.index));  // wiring
           const stats::Shape shape = stats_enum::ShapeFor(s.answers);
           const stats::Reply reply = stats_enum::BuildResults(r, row, *rep.views, block, size, shape,
                                                               stats::StoreRows(read, &hits, &misses));
@@ -797,7 +814,11 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
   std::vector<stats::StoredMiss> misses;  // Task 11 fix round: asked views whose file is malformed or unreadable
   std::string cut;                        // Task 11 cols round: stats::DescribeCut of the reply written
   meet::Store* store = s.store;
-  const std::string none_why = !store ? "no store" : s.stats_empty ? "DOA4_RP_STATS=empty" : "";
+  // Task 16a: under online the rows are the player's own (rpo::live StatsRead); wiring, compiled by t16a (Task 18)
+  const std::string none_why = g_online.load(std::memory_order_relaxed) ? "online: no own row"
+                               : !store                                 ? "no store"
+                               : s.stats_empty                          ? "DOA4_RP_STATS=empty"
+                                                                        : "";
   if (buffer == 0 || !Readable(buffer, stats::kRequestSize)) {  // round 3a: 0 is the deferred route's "no copy" (F4)
     why = "request @" + Hex8(buffer) + " not readable";
   } else {
@@ -822,7 +843,9 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
       } else {
         // Task 11: the store's rows (it is called here with neither State lock held, R92)
         stats::ReadRecord read;
-        if (store) {
+        if (g_online.load(std::memory_order_relaxed)) {  // wiring, compiled by t16a, run first by Task 18
+          read = OnlineReadRecord();                      // wiring, compiled by t16a, run first by Task 18 (item 10(b))
+        } else if (store) {
           read = [store](uint64_t id, uint32_t view, meet::StatsMiss* miss) {
             AssertNotOnline();  // Task 14 (Task 16 replaces the stats sites under online)
             return store->ReadStats(id, view, miss);
@@ -880,6 +903,7 @@ uint32_t StartedFrame() { return t_call_frame ? *t_call_frame : doa4::intro_skip
 //   stand-in stats_write view: xuid=<16 hex> view=0x<8 hex> properties=<asked> taken=<n> at=@<8 hex>
 //     [p<id 8 hex>:<type>=<value hex>[ (<decimal>)][ total=<hex>[ (<decimal>)][ restarted (<case>)]]|not-stored, ...]
 //     store=<stored|stored (replaced a malformed file)|refused (<reason>)|off (no store)|not attempted (<why>)>
+//     (Task 16a, under DOA4_RP=online: store=<queued|not kept (<reason>)|not attempted (<why>)>, never stored or off)
 //   (total= only for a summed property and only with store=stored: the value the store now holds, on the last copy of
 //   a property id written twice; restarted when there was nothing to add to: no file, no key, replaced a malformed
 //   file, old value not <8|16> hex digits)
@@ -900,6 +924,10 @@ uint32_t StatsWrite(uint32_t buffer) {
   uint32_t taken_shown = taken;  // the line's taken=: 0 when the views could not be read (Task 11 fix round, S3)
   std::vector<std::string> lines;
   std::string why;
+  // Real online Task 16a (item 11, R133): under kOnline the views that pass NotStoredWhy go to ONE rpo::live::StatsWrite
+  // after the loop (this branch sits before the store branch); their lines say "queued" or "not kept (<reason>)".
+  const bool online = g_online.load(std::memory_order_relaxed);  // wiring, compiled by t16a, run first by Task 18
+  std::vector<std::pair<uint32_t, meet::Record>> online_views;   // wiring, compiled by t16a, run first by Task 18
   try {
     if (taken != 0 && (r.views_ptr == 0 || !Readable(r.views_ptr, taken * stats::kWriteViewSize))) {
       why = "views @" + Hex8(r.views_ptr) + " not readable";
@@ -907,6 +935,14 @@ uint32_t StatsWrite(uint32_t buffer) {
     } else if (taken != 0) {
       const std::vector<stats::WriteView> views = stats::DecodeWriteViews(
           std::span<const uint8_t>(Host(r.views_ptr), taken * stats::kWriteViewSize), r.num_views);
+      struct ViewLine {
+        stats::WriteView view;
+        std::vector<stats::Property> properties;
+        stats::StoreResult result;
+        std::vector<stats::SumNote> sums;
+        bool online = false;  // Task 16a: the result is the online write's, set after the loop
+      };
+      std::vector<ViewLine> view_lines;
       for (const stats::WriteView& v : views) {
         const uint32_t n = stats::TakenProperties(v.properties_count);
         std::vector<stats::Property> properties;
@@ -919,9 +955,13 @@ uint32_t StatsWrite(uint32_t buffer) {
             properties = stats::DecodeProperties(
                 std::span<const uint8_t>(Host(v.properties_ptr), n * stats::kPropertySize), v.properties_count);
           }
-          const meet::Record record = stats::ViewRecord(properties);
+          meet::Record record = stats::ViewRecord(properties);
           if (std::string not_stored = stats::NotStoredWhy(r.xuid, record); !not_stored.empty()) {
             result = {stats::StoreResult::Kind::kNotAttempted, std::move(not_stored)};
+          } else if (online) {  // wiring, compiled by t16a, run first by Task 18
+            online_views.emplace_back(v.id, std::move(record));  // wiring, compiled by t16a, run first by Task 18
+            view_lines.push_back({v, std::move(properties), {}, {}, true});
+            continue;
           } else if (!store) {
             result = {stats::StoreResult::Kind::kOff, {}};
           } else {
@@ -933,7 +973,21 @@ uint32_t StatsWrite(uint32_t buffer) {
                             : stats::StoreResult{stats::StoreResult::Kind::kRefused, put.reason};
           }
         }
-        lines.push_back(stats::WriteViewLine(r.xuid, v, properties, result, sums));
+        if (!online) {  // as before Task 16a: the line at once
+          lines.push_back(stats::WriteViewLine(r.xuid, v, properties, result, sums));
+          continue;
+        }
+        view_lines.push_back({v, std::move(properties), std::move(result), std::move(sums), false});  // wiring (t16a)
+      }
+      if (!online_views.empty()) {  // wiring, compiled by t16a, run first by Task 18: ONE write (R133)
+        const rpo::live::WriteOutcome out = rpo::live::StatsWrite(r.xuid, online_views);  // wiring (t16a, Task 18)
+        const std::string kept = out.fate == rpo::live::WriteFate::kQueued ? std::string() : out.reason;  // wiring
+        for (ViewLine& l : view_lines) {
+          if (l.online) l.result = {stats::StoreResult::Kind::kOnline, kept};  // wiring, compiled by t16a (Task 18)
+        }
+      }
+      for (const ViewLine& l : view_lines) {
+        lines.push_back(stats::WriteViewLine(r.xuid, l.view, l.properties, l.result, l.sums));
       }
     }
   } catch (...) {
@@ -2226,8 +2280,7 @@ void Install(const Switch& sw) {
   }
   REXLOG_INFO("[doa4][RP] stand-in: {}", given);
   REXLOG_INFO("[doa4][RP] meet: {}", s.store  ? "store opened on DOA4_RP_DIR"
-                                     : online ? "no store (DOA4_RP=online: rooms through the server; stats still a "
-                                                "refusal or no row until Task 16)"
+                                     : online ? "no store (DOA4_RP=online: rooms and stats through the server)"
                                               : "no store (it could not be opened)");
   if (online) {
     REXLOG_INFO("[doa4][RP] sign-in order: by the start (online: state 2, Live connection at the first listener; "

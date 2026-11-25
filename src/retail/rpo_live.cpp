@@ -16,7 +16,9 @@
 #include "rpo_addr.h"
 #include "rpo_carrier.h"
 #include "rpo_config.h"
-#include "rpo_ping.h"  // Task 14: RttReportDue
+#include "rpo_ping.h"    // Task 14: RttReportDue
+#include "rpo_stats.h"   // Task 16a: the player's own rows
+#include "rpo_unsent.h"  // Task 16a: the unsent stats writes
 
 namespace doa4::rpo::live {
 
@@ -49,6 +51,13 @@ struct Process {
   std::optional<std::array<uint32_t, 4>> reconnect_for_test;  // SetReconnectForTest; never set in the game
   std::atomic<uint32_t> notices_asked{0};
   std::atomic<uint32_t> notices_taken{0};
+  // Task 16a: the unsent stats writes (made by AtPostSetup when the identity loaded; never destroyed in the game, the
+  // client's thread uses it), the player's own rows (seeded by an online start before `start` is stored) and the
+  // stats decisions' counters (stats_mu, a leaf).
+  Unsent* unsent = nullptr;
+  stats::Views views;
+  std::mutex stats_mu;
+  StatsCounters stats_count;
 };
 
 Process& P() {
@@ -230,6 +239,11 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
   if (!p.client) p.client = new Client;
   ClientConfig config = ConfigFor(sw);
   if (p.reconnect_for_test) config.reconnect_ms = *p.reconnect_for_test;  // Task 14 test seam; never in the game
+  // Task 16a (R126): the unsent stats writes, loaded BEFORE the client's thread exists; the client sends them first
+  if (!p.unsent) p.unsent = new Unsent(UnsentFile(user_data), log);
+  const size_t kept = p.unsent->Load();
+  say("stats: " + std::to_string(kept) + " unsent write(s) from an earlier run");
+  config.outbox = p.unsent;
   const SignIn s = p.client->Start(config, id, log);
   p.report = ReportFor(s);
   p.name = id.name;
@@ -237,6 +251,7 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
     p.online = true;
     p.number = s.number;
     p.xuid = s.xuid;
+    p.views.Seed(s.views);  // Task 16a (design 7.4, R124): the start-up reads are answered from the WELCOME's views
     if (id.number != s.number) {
       Identity saved = id;
       saved.number = s.number;
@@ -342,6 +357,13 @@ void ResetForTest() {
     p.client->Stop();
     delete p.client;
     p.client = nullptr;
+  }
+  delete p.unsent;  // Task 16a: after the client's thread ended (it is the file's only user)
+  p.unsent = nullptr;
+  p.views.Clear();
+  {
+    std::lock_guard<std::mutex> l(p.stats_mu);
+    p.stats_count = {};
   }
   p.start.store(-1, std::memory_order_release);
   p.carrier_signins = 0;
@@ -1299,6 +1321,75 @@ class LivePort final : public net::CarrierPort {
 net::CarrierPort& GamePort() {
   static LivePort* port = new LivePort;
   return *port;
+}
+
+// ======== Stats through the server (Task 16a; rpo_live.h) ========
+
+std::filesystem::path UnsentFile(const std::filesystem::path& user_data) {
+  return user_data / "online" / "unsent_stats.bin";
+}
+
+namespace {
+
+std::string Hex64(uint64_t v) {
+  char t[24];
+  std::snprintf(t, sizeof t, "%016llx", static_cast<unsigned long long>(v));
+  return t;
+}
+
+void StatsSay(const std::string& line) { Say(std::vector<std::string>{line}); }
+
+void CountStats(uint32_t StatsCounters::*field) {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.stats_mu);
+  ++(p.stats_count.*field);
+}
+
+}  // namespace
+
+WriteOutcome StatsWrite(uint64_t xuid, const std::vector<std::pair<uint32_t, rp::meet::Record>>& views) {
+  Process& p = P();
+  if (xuid != Xuid()) {  // settled item 6: the game only ever writes its own player (calls.md:408)
+    stats::detail::Stop("stats: a write names another player");
+    CountStats(&StatsCounters::other_xuid);
+    StatsSay("stats: write dropped: it names another player (xuid " + Hex64(xuid) + ")");
+    return {WriteFate::kOtherXuid, "another player"};
+  }
+  const uint32_t left_before = p.views.counters().left_out;
+  const wire::StatsWrite w = p.views.Apply(xuid, views);
+  const uint32_t left = p.views.counters().left_out - left_before;
+  if (left != 0) {
+    StatsSay("stats: " + std::to_string(left) + (left == 1 ? " property" : " properties") + " left out (no wire form)");
+  }
+  if (!Online()) {
+    CountStats(&StatsCounters::offline_not_sent);
+    StatsSay("stats: write not sent (offline start)");
+    return {WriteFate::kOfflineStart, "offline start"};
+  }
+  if (!p.client || !p.client->QueueStatsWrite(wire::Encode(w))) {
+    CountStats(&StatsCounters::client_ended);
+    StatsSay("stats: write not kept (client ended)");
+    return {WriteFate::kClientEnded, "client ended"};
+  }
+  CountStats(&StatsCounters::queued);
+  StatsSay("stats: write queued (" + std::to_string(w.views.size()) + " view(s))");
+  return {};
+}
+
+std::optional<rp::meet::Record> StatsRead(uint64_t id, uint32_t view) {
+  if (!Started()) return std::nullopt;
+  if (id != Xuid()) {  // R128: only the player's own rows are kept
+    CountStats(&StatsCounters::other_reads);
+    StatsSay("stats: read of another player (xuid " + Hex64(id) + "): no row");
+    return std::nullopt;
+  }
+  return P().views.Read(view);
+}
+
+StatsCounters StatsCount() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.stats_mu);
+  return p.stats_count;
 }
 
 }  // namespace doa4::rpo::live

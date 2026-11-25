@@ -47,6 +47,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "rp_async.h"
@@ -392,5 +393,50 @@ bool RecordFollowsMeetRules(const rp::meet::Record& record);
 // it), and the client's reconnect schedule for later online starts (default ClientConfig's).
 void SetClockForTest(std::function<uint32_t()> now_ms);
 void SetReconnectForTest(std::optional<std::array<uint32_t, 4>> reconnect_ms);
+
+// ======== Stats through the server (plan Task 16a; design 7.4, 7.7, section 9; rulings R121-R133) ========
+//
+// AtPostSetup (identity loaded, any start that answers) makes the process's unsent file (rpo_unsent.h) at
+// UnsentFile(user_data) and Loads it BEFORE Client::Start (no other thread exists then), logs
+//   stats: <n> unsent write(s) from an earlier run
+// and gives it to the client as ClientConfig::outbox (the client sends its records first at the first sign-in). An
+// online start then seeds the process's rows (rpo_stats.h Views) from the WELCOME's views before it returns, so the
+// game's start-up reads are answered from them; an offline start seeds nothing (every read "no row", design 7.4). A
+// refused start makes no file. rp_live.cpp calls the two functions below under kOnline only; neither blocks (Views'
+// leaf mutex, the client's mutex to hand a body over).
+//
+// StatsWrite(xuid, views): ONE game write (XSessionWriteStats: its header's one xuid and every view record the proof's
+// stats::ViewRecord made and NotStoredWhy passed, in the game's order; R133). Decisions (settled item 6, R127, R129):
+//   xuid != Xuid()            -> rpo_stats.h detail::Stop (a debug assert); release: dropped (no row changes, nothing
+//                                sent), counted other_xuid, logged "stats: write dropped: it names another player (xuid
+//                                <16 hex>)"; kOtherXuid.
+//   not Online() (an offline start; also a refused one) -> applied to the rows only, never queued, counted
+//                                offline_not_sent, logged "stats: write not sent (offline start)"; kOfflineStart.
+//   Client::QueueStatsWrite false (the client thread ended) -> applied, counted client_ended, logged "stats: write not
+//                                kept (client ended)"; kClientEnded.
+//   otherwise                 -> applied (Views::Apply), the wire write handed to the client, counted queued, logged
+//                                "stats: write queued (<n> view(s))"; kQueued.
+// The game's answer does not depend on the outcome (R127, D9: success two frames later, as today); no line says a write
+// was stored. A write whose properties the wire cannot carry adds one line "stats: <n> propert(y|ies) left out (no
+// wire form)".
+// StatsRead(id, view): id == Xuid() -> the row (no value = "no row"); any other id -> no value, counted other_reads, one
+// line "stats: read of another player (xuid <16 hex>): no row" (R128).
+//
+// What one hostile WELCOME or ACK can make the game keep or do (#0884): the rows hold at most the WELCOME's 255 views x
+// 64 props (one frame: about 5400 props), for the process; an ACK changes only the write in flight (an ACK 2 drops it
+// for good, an ACK 7 delays its resend by ClientConfig::stats_retry_ms); the unsent file holds at most 256 of the game's
+// own writes; resends are one write at a time.
+std::filesystem::path UnsentFile(const std::filesystem::path& user_data);  // <user_data>/online/unsent_stats.bin
+enum class WriteFate { kQueued, kOtherXuid, kOfflineStart, kClientEnded };
+struct WriteOutcome {
+  WriteFate fate = WriteFate::kQueued;
+  std::string reason;  // empty for kQueued; else "another player", "offline start", "client ended"
+};
+WriteOutcome StatsWrite(uint64_t xuid, const std::vector<std::pair<uint32_t, rp::meet::Record>>& views);
+std::optional<rp::meet::Record> StatsRead(uint64_t id, uint32_t view);
+struct StatsCounters {
+  uint32_t queued = 0, other_xuid = 0, offline_not_sent = 0, client_ended = 0, other_reads = 0;
+};
+StatsCounters StatsCount();
 
 }  // namespace doa4::rpo::live

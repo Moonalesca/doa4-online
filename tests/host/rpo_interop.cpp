@@ -7,7 +7,9 @@
 // Two clients sign in (two fresh identities in memory: nothing is written), each starts a room carrier (first_port 0:
 // any free port, on 127.0.0.1 when the server is a loopback address), both carriers say hello until HELLO_OK; client A
 // creates a room, client B joins it by its sid; each takes its MEMBERS and gives it to its carrier; a chan 0 game
-// datagram crosses A -> B and B -> A through the server's RELAY. The last line is "interop PASSED" (exit 0) or
+// datagram crosses A -> B and B -> A through the server's RELAY; then (Task 16a) A's stats write from the game's encoder
+// is sent twice with one write_id (ACK 0, then 1), read back (applied once), and a write naming B gets ACK 2. The last
+// line is "interop PASSED" (exit 0) or
 // "interop FAILED: <step>" (exit 1). No address is printed.
 
 #include "../../src/retail/rpo_carrier.h"
@@ -15,9 +17,11 @@
 #include "../../src/retail/rpo_config.h"
 #include "../../src/retail/rpo_crypto.h"
 #include "../../src/retail/rpo_identity.h"
+#include "../../src/retail/rpo_stats.h"
 #include "../../src/retail/rpo_wire.h"
 
 #include <chrono>
+#include <optional>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -187,6 +191,40 @@ int main(int argc, char** argv) {
   const auto ca = a.carrier.counters(), cb = b.carrier.counters();
   std::printf("carrier A: relays %u delivered %u pongs %u; carrier B: relays %u delivered %u pongs %u\n",
               ca.relays_queued, ca.delivered, ca.pongs, cb.relays_queued, cb.delivered, cb.pongs);
+
+  // Task 16a (item 13): a stats write from the game's own encoder (rpo_stats.h Views::Apply: an int64 sum, an int32
+  // sum, a context set in view 0x0D, rp_stats.h:232-235) sent twice with the same write_id gets ACK 0 then 1; a
+  // STATS_READ then shows the sums applied once (A is a new player: no stats before); a write naming B's xuid gets 2.
+  {
+    namespace rs = doa4::rpo::stats;
+    using Record = doa4::rp::meet::Record;
+    const Record written = {{"p20000012", "0000000000000003"}, {"p10000014", "00000002"}, {"p00000005", "00000000"}};
+    rs::Views mine;
+    const std::vector<uint8_t> w = wire::Encode(mine.Apply(a.signin.xuid, {{0x0D, written}}));
+    std::vector<uint8_t> reply;
+    const auto ack = [&](const std::vector<uint8_t>& body, uint8_t* out) {
+      if (!Ask(a.client, wire::kTypeStatsWrite, body, &type, &reply)) return false;
+      const auto k = wire::DecodeAck(reply);
+      if (type != wire::kTypeAck || !k) return false;
+      *out = k->status;
+      return true;
+    };
+    uint8_t status = 99;
+    if (!ack(w, &status) || status != 0) return Fail("STATS_WRITE: ACK 0 (status " + std::to_string(status) + ")");
+    if (!ack(w, &status) || status != 1) return Fail("STATS_WRITE again: ACK 1 (status " + std::to_string(status) + ")");
+    if (!Ask(a.client, wire::kTypeStatsRead, wire::Encode(wire::StatsRead{a.signin.xuid, {0x0D}}), &type, &reply))
+      return Fail("STATS_READ: no reply");
+    const auto st = wire::DecodeStats(reply);
+    if (type != wire::kTypeStats || !st) return Fail("STATS_READ: not a STATS");
+    rs::Views back;
+    back.Seed(st->views);
+    const std::optional<Record> got = back.Read(0x0D);
+    if (!got || *got != written) return Fail("STATS_READ: the sums were not applied exactly once");
+    std::printf("stats: ACK 0 then 1 for one write_id; read back applied once\n");
+    const std::vector<uint8_t> other = wire::Encode(mine.Apply(b.signin.xuid, {{0x0D, written}}));
+    if (!ack(other, &status) || status != 2) return Fail("STATS_WRITE of another xuid: ACK 2");
+    std::printf("stats: a write naming another player: ACK 2\n");
+  }
   for (Player* p : {&a, &b}) {
     p->carrier.Stop();
     p->client.Stop();

@@ -1,0 +1,426 @@
+// Host test for the unsent stats writes file (src/retail/rpo_unsent.h, rpo_unsent.cpp; real online plan Task 16a,
+// ruling R126). Built and run by run_rpo_unsent_test.bat (with rpo_identity.cpp for the temp-and-rename helper,
+// rpo_addr.cpp, rpo_crypto.cpp over Monocypher, bcrypt.lib; xxHash header only).
+//
+// Oracle: the brief's record format, computed HERE independently of the code under test: u32 length little-endian,
+// the body, u32 = the low 32 bits of XXH3_64bits(body) little-endian (Expect* below). Every file is made under this
+// run's own folder %TEMP%\doa4_rpo_unsent_test\run_<pid>, removed at the end.
+//
+// Wrong implementations each group excludes are named at the group.
+
+#ifndef XXH_INLINE_ALL
+#define XXH_INLINE_ALL
+#endif
+#include <xxhash.h>
+
+#include "../../src/retail/rpo_identity.h"
+#include "../../src/retail/rpo_unsent.h"
+#include "../../src/retail/rpo_wire.h"
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#include <process.h>
+
+static int g_checks = 0;
+static int g_failures = 0;
+#define CHECK(cond)                                               \
+  do {                                                            \
+    ++g_checks;                                                   \
+    if (!(cond)) {                                                \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      std::fflush(stdout);                                        \
+      ++g_failures;                                               \
+    }                                                             \
+  } while (0)
+
+namespace fs = std::filesystem;
+using doa4::rpo::Unsent;
+using Bytes = std::vector<uint8_t>;
+
+namespace {
+
+fs::path g_root;
+
+// A STATS_WRITE-shaped body of `size` bytes (at least 25): write_id = 16 bytes from `tag`, then filler from `tag`.
+Bytes Body(uint8_t tag, size_t size = 40) {
+  Bytes b(size);
+  for (size_t i = 0; i < size; ++i) b[i] = uint8_t(tag * 7 + i * 13 + (i < 16 ? 0 : 1));
+  b[0] = tag;
+  return b;
+}
+
+std::array<uint8_t, 16> IdOf(const Bytes& body) {
+  std::array<uint8_t, 16> id{};
+  for (size_t i = 0; i < 16; ++i) id[i] = body[i];
+  return id;
+}
+
+void PutLe32(Bytes* out, uint32_t v) {
+  for (int i = 0; i < 4; ++i) out->push_back(uint8_t(v >> (8 * i)));
+}
+
+// The record of `body` as the brief defines it (independent of rpo_unsent.cpp).
+Bytes ExpectRecord(const Bytes& body) {
+  Bytes r;
+  PutLe32(&r, uint32_t(body.size()));
+  r.insert(r.end(), body.begin(), body.end());
+  PutLe32(&r, uint32_t(XXH3_64bits(body.data(), body.size()) & 0xFFFFFFFFu));
+  return r;
+}
+
+Bytes ExpectFile(const std::vector<Bytes>& bodies) {
+  Bytes f;
+  for (const Bytes& b : bodies) {
+    const Bytes r = ExpectRecord(b);
+    f.insert(f.end(), r.begin(), r.end());
+  }
+  return f;
+}
+
+Bytes ReadAll(const fs::path& p) {
+  std::ifstream in(p, std::ios::binary);
+  return Bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+void WriteAll(const fs::path& p, const Bytes& bytes) {
+  std::ofstream out(p, std::ios::binary | std::ios::trunc);
+  out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+}
+
+bool Exists(const fs::path& p) {
+  std::error_code ec;
+  return fs::exists(fs::symlink_status(p, ec));
+}
+
+// A fresh folder per group, under this run's root.
+fs::path Dir(const std::string& name) {
+  std::error_code ec;
+  const fs::path d = g_root / name;
+  fs::create_directories(d, ec);
+  return d;
+}
+
+std::vector<Bytes> Loaded(const fs::path& file, size_t* n = nullptr) {
+  Unsent u(file);
+  const size_t got = u.Load();
+  if (n) *n = got;
+  return u.All();
+}
+
+// ---- groups ----
+
+// Plan Step 1: append three, reload: three, equal bytes. Wrong versions: a record without its length or check, the
+// check over another span (the length included) or another width (all 64 bits), big-endian fields, an append that
+// rewrites or loses an earlier record, Load reading in another order.
+void AppendThreeReload() {
+  const fs::path f = Dir("three") / "unsent_stats.bin";
+  const Bytes a = Body(1), b = Body(2, 25), c = Body(3, 300);
+  {
+    Unsent u(f);
+    CHECK(u.Load() == 0);
+    CHECK(!Exists(f));  // a Load of a missing file makes none
+    CHECK(u.Append(a));
+    CHECK(ReadAll(f) == ExpectFile({a}));  // the first append makes the file: one whole record
+    CHECK(u.Append(b));
+    CHECK(u.Append(c));
+    CHECK(ReadAll(f) == ExpectFile({a, b, c}));
+    CHECK((u.All() == std::vector<Bytes>{a, b, c}));
+  }
+  size_t n = 99;
+  const std::vector<Bytes> got = Loaded(f, &n);
+  CHECK(n == 3);
+  CHECK((got == std::vector<Bytes>{a, b, c}));
+  CHECK(ReadAll(f) == ExpectFile({a, b, c}));  // a clean Load does not change the file
+}
+
+// Plan Step 1 + Review Focus 5: a file cut inside the third record loads two and is rewritten to end after the second.
+// Cuts inside the length, the body and the check. Wrong versions: Load keeping the torn record, Load giving up on the
+// whole file, the file left with the torn tail (a later append would then be lost behind it), a cut one byte off.
+void CutThird() {
+  const Bytes a = Body(11), b = Body(12, 60), c = Body(13, 100);
+  const Bytes whole = ExpectFile({a, b, c});
+  const size_t two = ExpectFile({a, b}).size();
+  const size_t cuts[] = {two + 2, two + 4 + 50, whole.size() - 1};  // in the length, the body, the check
+  int i = 0;
+  for (const size_t cut : cuts) {
+    const fs::path f = Dir("cut" + std::to_string(i++)) / "unsent_stats.bin";
+    WriteAll(f, Bytes(whole.begin(), whole.begin() + ptrdiff_t(cut)));
+    size_t n = 99;
+    const std::vector<Bytes> got = Loaded(f, &n);
+    CHECK(n == 2);
+    CHECK((got == std::vector<Bytes>{a, b}));
+    CHECK(ReadAll(f).size() == two);
+    CHECK(ReadAll(f) == ExpectFile({a, b}));
+  }
+  {  // the repaired file takes a new record behind the second (the torn tail is gone)
+    const fs::path f = Dir("cut_then_append") / "unsent_stats.bin";
+    WriteAll(f, Bytes(whole.begin(), whole.begin() + ptrdiff_t(two + 30)));
+    Unsent u(f);
+    CHECK(u.Load() == 2);
+    const Bytes d = Body(14);
+    CHECK(u.Append(d));
+    CHECK((Loaded(f) == std::vector<Bytes>{a, b, d}));
+  }
+}
+
+// Plan Step 1: a byte flipped inside the second record loads one (its body, and separately its check). Wrong versions:
+// no check, a check of the length only, Load skipping the bad record and keeping the third.
+void FlipSecond() {
+  const Bytes a = Body(21), b = Body(22), c = Body(23);
+  const Bytes whole = ExpectFile({a, b, c});
+  const size_t one = ExpectRecord(a).size();
+  const size_t at[] = {one + 4 + 5, one + 4 + b.size() + 1};  // a body byte; a check byte
+  int i = 0;
+  for (const size_t pos : at) {
+    const fs::path f = Dir("flip" + std::to_string(i++)) / "unsent_stats.bin";
+    Bytes bad = whole;
+    bad[pos] ^= 0x20;
+    WriteAll(f, bad);
+    size_t n = 99;
+    const std::vector<Bytes> got = Loaded(f, &n);
+    CHECK(n == 1);
+    CHECK((got == std::vector<Bytes>{a}));
+    CHECK(ReadAll(f) == ExpectFile({a}));
+  }
+}
+
+// A length outside 25 .. wire::kMaxFrameBody is a bad record (R126: "a larger length is a bad record"; below 25 no
+// STATS_WRITE body fits). Wrong versions: no bound (a huge length read as "short" and the rest kept unread), a bound one
+// off at either edge.
+void LengthBounds() {
+  const Bytes a = Body(31);
+  {
+    const fs::path f = Dir("len_big") / "unsent_stats.bin";
+    Bytes file = ExpectFile({a});
+    Bytes big(4 + doa4::rpo::wire::kMaxFrameBody + 1 + 4, 0x41);
+    const uint32_t len = uint32_t(doa4::rpo::wire::kMaxFrameBody + 1);
+    for (int k = 0; k < 4; ++k) big[size_t(k)] = uint8_t(len >> (8 * k));
+    file.insert(file.end(), big.begin(), big.end());
+    WriteAll(f, file);
+    CHECK(Loaded(f).size() == 1);
+    CHECK(ReadAll(f) == ExpectFile({a}));
+  }
+  {  // the largest body is a good record
+    const fs::path f = Dir("len_max") / "unsent_stats.bin";
+    const Bytes m = Body(32, doa4::rpo::wire::kMaxFrameBody);
+    WriteAll(f, ExpectFile({a, m}));
+    CHECK(Loaded(f).size() == 2);
+  }
+  {  // 24 is bad, 25 is good
+    const fs::path f = Dir("len_small") / "unsent_stats.bin";
+    const Bytes s25 = Body(33, 25);
+    Bytes s24 = Body(34, 24);
+    WriteAll(f, ExpectFile({s25, s24, a}));
+    CHECK((Loaded(f) == std::vector<Bytes>{s25}));
+  }
+  {  // Append refuses what Load would refuse
+    const fs::path f = Dir("len_append") / "unsent_stats.bin";
+    Unsent u(f);
+    u.Load();
+    CHECK(!u.Append(Body(35, 24)));
+    CHECK(!u.Append(Bytes(doa4::rpo::wire::kMaxFrameBody + 1, 1)));
+    CHECK(u.All().empty());
+    CHECK(u.counters().bad_bodies == 2);
+    CHECK(u.Append(Body(36, 25)));
+  }
+}
+
+// Plan Step 1: Acked of the first leaves the others in order; the middle too. Wrong versions: Acked removing the last
+// or the first whatever the id, the file not rewritten (a reload gives the acked record back), an unknown id removing
+// something.
+void AckedKeepsOrder() {
+  const fs::path f = Dir("acked") / "unsent_stats.bin";
+  const Bytes a = Body(41), b = Body(42), c = Body(43), d = Body(44);
+  Unsent u(f);
+  u.Load();
+  for (const Bytes* x : {&a, &b, &c, &d}) CHECK(u.Append(*x));
+  u.Acked(IdOf(a));
+  CHECK((u.All() == std::vector<Bytes>{b, c, d}));
+  CHECK((Loaded(f) == std::vector<Bytes>{b, c, d}));
+  u.Acked(IdOf(c));
+  CHECK((u.All() == std::vector<Bytes>{b, d}));
+  CHECK(ReadAll(f) == ExpectFile({b, d}));
+  std::array<uint8_t, 16> none{};
+  none.fill(0xEE);
+  u.Acked(none);
+  CHECK((u.All() == std::vector<Bytes>{b, d}));
+  CHECK(u.counters().unknown_acks == 1);
+  CHECK(ReadAll(f) == ExpectFile({b, d}));
+}
+
+// Plan Step 1: the 257th Append is false (counted), and is not in the list or the file. Wrong versions: a cap of 255 or
+// 257, a cap that drops the OLDEST, the 257th written to the file anyway.
+void CapAt256() {
+  const fs::path f = Dir("cap") / "unsent_stats.bin";
+  Unsent u(f);
+  u.Load();
+  int ok = 0;
+  for (int i = 0; i < 256; ++i) {
+    Bytes b = Body(uint8_t(i), 30);
+    b[1] = uint8_t(i >> 8);
+    b[2] = 0xC0;
+    ok += u.Append(b) ? 1 : 0;
+  }
+  CHECK(ok == 256);
+  CHECK(u.counters().full == 0);
+  Bytes extra = Body(0x77, 30);
+  extra[2] = 0xD0;
+  CHECK(!u.Append(extra));
+  CHECK(u.counters().full == 1);
+  const std::vector<Bytes> all = u.All();
+  CHECK(all.size() == 256);
+  CHECK(!all.empty() && all.front()[0] == 0 && all.front()[2] == 0xC0);  // the oldest is kept
+  size_t n = 0;
+  const std::vector<Bytes> again = Loaded(f, &n);
+  CHECK(n == 256);
+  CHECK(again == all);
+  if (!all.empty()) u.Acked(IdOf(all.front()));  // one acked: room for one more (guarded: T1.7)
+  CHECK(u.Append(extra));
+  const std::vector<Bytes> after = u.All();
+  CHECK(after.size() == 256 && after.back() == extra);
+}
+
+// A file holding more than 256 whole records (no run of this code writes one) loads the first 256 and is rewritten so.
+void LoadCapsAt256() {
+  const fs::path f = Dir("loadcap") / "unsent_stats.bin";
+  std::vector<Bytes> bodies;
+  for (int i = 0; i < 257; ++i) {
+    Bytes b = Body(uint8_t(i), 26);
+    b[1] = uint8_t(i >> 8);
+    bodies.push_back(b);
+  }
+  WriteAll(f, ExpectFile(bodies));
+  size_t n = 0;
+  const std::vector<Bytes> got = Loaded(f, &n);
+  CHECK(n == 256);
+  bodies.pop_back();
+  CHECK(got == bodies);
+  CHECK(ReadAll(f) == ExpectFile(bodies));
+}
+
+// Plan Step 1: an interrupted rewrite (a leftover temp file beside the old file) loads the old file. Load removes the
+// helper's own temp names (<file>.<16 lowercase hex>.tmp) only. Wrong versions: Load reading the temp, Load removing
+// every *.tmp (another program's or another file's), Load keeping its own leftovers for ever.
+void LeftoverTemp() {
+  const fs::path d = Dir("leftover");
+  const fs::path f = d / "unsent_stats.bin";
+  const Bytes a = Body(51), b = Body(52);
+  WriteAll(f, ExpectFile({a, b}));
+  const fs::path own = d / "unsent_stats.bin.0123456789abcdef.tmp";
+  // other digits than `own`: Windows names ignore case, so the same digits in upper case would be the same file
+  const fs::path upper = d / "unsent_stats.bin.FEDCBA9876543210.tmp";
+  const fs::path short_hex = d / "unsent_stats.bin.0123.tmp";
+  const fs::path plain = d / "unsent_stats.bin.tmp";
+  const fs::path other = d / "identity.0123456789abcdef.tmp";
+  WriteAll(own, ExpectFile({Body(53)}));
+  for (const fs::path* p : {&upper, &short_hex, &plain, &other}) WriteAll(*p, Bytes{1, 2, 3});
+  size_t n = 0;
+  const std::vector<Bytes> got = Loaded(f, &n);
+  CHECK(n == 2);
+  CHECK((got == std::vector<Bytes>{a, b}));
+  CHECK(!Exists(own));
+  CHECK(Exists(upper));
+  CHECK(Exists(short_hex));
+  CHECK(Exists(plain));
+  CHECK(Exists(other));
+}
+
+// R126: a failed rewrite (through the identity saves' seam, which ReplaceFileBytes shares) keeps the in-memory records
+// and the old file, logs and counts; the next change then writes the whole file. Wrong versions: Acked keeping the
+// record in memory (it would be resent at once and for ever), the old file damaged, a later Append appended behind a
+// file that does not hold the in-memory records (after a failed repair the new record would sit behind a torn one).
+void FailedRewrite() {
+  namespace detail = doa4::rpo::detail;
+  const Bytes a = Body(61), b = Body(62), c = Body(63), d = Body(64);
+  {  // Acked
+    const fs::path f = Dir("fail_acked") / "unsent_stats.bin";
+    Unsent u(f);
+    u.Load();
+    for (const Bytes* x : {&a, &b, &c}) u.Append(*x);
+    const Bytes before = ReadAll(f);
+    detail::SetSaveHookForTest([](detail::SaveStage s, const fs::path&, const fs::path&) {
+      return s != detail::SaveStage::kBeforeCommit;
+    });
+    u.Acked(IdOf(a));
+    detail::SetSaveHookForTest(nullptr);
+    CHECK((u.All() == std::vector<Bytes>{b, c}));
+    CHECK(ReadAll(f) == before);
+    CHECK(u.counters().write_failures == 1);
+    CHECK(u.Append(d));
+    CHECK(ReadAll(f) == ExpectFile({b, c, d}));
+  }
+  {  // Load's repair
+    const fs::path f = Dir("fail_repair") / "unsent_stats.bin";
+    const Bytes whole = ExpectFile({a, b, c});
+    const Bytes torn(whole.begin(), whole.end() - 3);
+    WriteAll(f, torn);
+    Unsent u(f);
+    detail::SetSaveHookForTest([](detail::SaveStage, const fs::path&, const fs::path&) { return false; });
+    CHECK(u.Load() == 2);
+    detail::SetSaveHookForTest(nullptr);
+    CHECK(ReadAll(f) == torn);
+    CHECK(u.counters().write_failures == 1);
+    CHECK(u.Append(d));
+    CHECK((Loaded(f) == std::vector<Bytes>{a, b, d}));
+  }
+}
+
+// Task 9's note (R126): on Windows a rename does not replace a read-only file: the failed-rewrite case for real. The
+// old file stays; the acked record leaves the list (it may come back at the next run and get ACK 1).
+void ReadOnlyTarget() {
+  const fs::path f = Dir("readonly") / "unsent_stats.bin";
+  const Bytes a = Body(71), b = Body(72);
+  Unsent u(f);
+  u.Load();
+  u.Append(a);
+  u.Append(b);
+  const Bytes before = ReadAll(f);
+  std::error_code ec;
+  fs::permissions(f, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write,
+                  fs::perm_options::remove, ec);
+  CHECK(!ec);
+  u.Acked(IdOf(a));
+  CHECK((u.All() == std::vector<Bytes>{b}));
+  CHECK(ReadAll(f) == before);
+  CHECK(u.counters().write_failures == 1);
+  fs::permissions(f, fs::perms::owner_write, fs::perm_options::add, ec);
+  CHECK((Loaded(f) == std::vector<Bytes>{a, b}));  // the next run would resend a (the server answers 1)
+}
+
+}  // namespace
+
+int main() {
+  std::error_code ec;
+  g_root = fs::temp_directory_path(ec) / "doa4_rpo_unsent_test" / ("run_" + std::to_string(_getpid()));
+  fs::remove_all(g_root, ec);
+  fs::create_directories(g_root, ec);
+  AppendThreeReload();
+  CutThird();
+  FlipSecond();
+  LengthBounds();
+  AckedKeepsOrder();
+  CapAt256();
+  LoadCapsAt256();
+  LeftoverTemp();
+  FailedRewrite();
+  ReadOnlyTarget();
+  fs::remove_all(g_root, ec);
+  if (ec) {
+    std::printf("FAIL cleanup: %s\n", ec.message().c_str());
+    ++g_failures;
+  }
+  if (g_failures == 0) {
+    std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+    return 0;
+  }
+  std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+  return 1;
+}

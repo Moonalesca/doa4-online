@@ -365,6 +365,20 @@ bool SaveIdentity(const fs::path& file, const Identity& identity) {
   return Store(file, identity, /*replace=*/true) == Commit::kDone;
 }
 
+// Task 16a (R126): Store's steps with the bytes given, always replacing; the helpers are unchanged.
+bool ReplaceFileBytes(const fs::path& file, std::string_view bytes) {
+  const std::optional<fs::path> tmp = NewTempOf(file);
+  if (!tmp) return false;
+  if (!WriteTemp(*tmp, file, std::string(bytes))) return false;
+  Commit c = Commit::kFailed;
+  if (HookOk(detail::SaveStage::kBeforeCommit, *tmp, file)) c = CommitTemp(*tmp, file, /*replace=*/true);
+  if (c != Commit::kDone) {
+    std::error_code ec;
+    fs::remove(*tmp, ec);
+  }
+  return c == Commit::kDone;
+}
+
 Identity LoadOrCreateIdentity(const fs::path& file, IdentityError* error) {
   IdentityError local = IdentityError::kNone;
   IdentityError& err = error ? *error : local;
