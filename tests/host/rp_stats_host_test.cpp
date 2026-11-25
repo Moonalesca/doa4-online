@@ -471,7 +471,7 @@ int main() {
     CHECK(same(RowFromRecord(0x0E, {{"p20000018", "FFFFFF9C"}}), 1, -100));  // either case of digit
     CHECK(!RowFromRecord(0x0B, gp));  // 0x0B's table does not hold 0x20000018 (rp11a: a view not in its table)
     CHECK(!RowFromRecord(0x10, gp) && !RowFromRecord(0x0D, gp));
-    CHECK(!RowFromRecord(0x0A, gp) && !RowFromRecord(0x12, gp));  // views not in the title table
+    CHECK(!RowFromRecord(0x23, gp));  // a view not in the title table (Task 16b R154: 0x0A and 0x12 are in it now)
     CHECK(!RowFromRecord(0x0E, {}));                    // a record without the key
     CHECK(!RowFromRecord(0x0E, {{"p20000019", "0000000000002774"}, {"p10000018", "00002774"}}));  // other properties only
     CHECK(!RowFromRecord(0x0E, {{"p20000018", "2774"}}));                 // neither 8 nor 16 digits
@@ -479,7 +479,7 @@ int main() {
     CHECK(!RowFromRecord(0x0E, {{"p20000018", "00000000000027740"}}));    // 17 digits
     // the hand keys alone (a view in the title table, and one not in it), each alone, and both with the property
     // present: they take precedence
-    CHECK(same(RowFromRecord(0x0A, {{"rating", "500"}}), 1, 500));
+    CHECK(same(RowFromRecord(0x23, {{"rating", "500"}}), 1, 500));  // Task 16b (R154): 0x0A is in the table now
     CHECK(same(RowFromRecord(0x0B, {{"rating", "500"}}), 1, 500));
     CHECK(same(RowFromRecord(0x0B, {{"rank", "7"}}), 7, 0));
     CHECK(same(RowFromRecord(0x0B, {{"rank", "7"}, {"rating", "-500"}}), 7, -500));
@@ -755,7 +755,7 @@ int main() {
   using Cols = std::vector<Column>;
   using Ids16 = std::vector<uint16_t>;
   {  // A. the title table: per view its count of sum and last columns (the controller's count over view_table.txt);
-     // every view has its rating column; 201 entries and no other view
+     // every view has its rating column; 201 entries in these 12 views, 555 in the table (Task 16b: every view)
     struct Count {
       uint32_t view;
       int sum, last;
@@ -774,9 +774,12 @@ int main() {
       CHECK(InTitleTable(c.view));
       CHECK(FindTitleColumn(c.view, 65534) != nullptr);
     }
-    CHECK(total == 201 && kTitleColumns.size() == 201);
+    // real online Task 16b (R146, R154): the table holds every view of the title data, 555 entries; these 12 still 201
+    CHECK(total == 201 && kTitleColumns.size() == 555);
     // the whole table pinned (fix round, R156 item 2): 64-bit FNV-1a over 11 bytes per entry in order (view 4 bytes
     // big-endian, column 2, property 4, then 1 for sum or 0); the value is the controller's script over view_table.txt
+    // (Task 16b, R154: re-pinned from np_runs/ro/t16b/impl/fnv_table.py over the 555-entry table, which gives the old
+    // 0x975d6a9beeb1633d over the old 201-entry table)
     uint64_t fnv = 0xcbf29ce484222325ull;
     for (const TitleColumn& t : kTitleColumns) {
       Bytes e(11, 0);
@@ -786,8 +789,8 @@ int main() {
       e[10] = t.sum ? 1 : 0;
       for (const uint8_t byte : e) fnv = (fnv ^ byte) * 0x100000001b3ull;
     }
-    CHECK(fnv == 0x975d6a9beeb1633dull);
-    if (fnv != 0x975d6a9beeb1633dull) std::printf("  table FNV-1a 0x%016llx\n", static_cast<unsigned long long>(fnv));
+    CHECK(fnv == 0x206d5fa5bdcd12b9ull);
+    if (fnv != 0x206d5fa5bdcd12b9ull) std::printf("  table FNV-1a 0x%016llx\n", static_cast<unsigned long long>(fnv));
     // no (view, column) and no (view, property) twice
     int repeats = 0;
     for (size_t i = 0; i < kTitleColumns.size(); ++i) {
@@ -798,7 +801,7 @@ int main() {
       }
     }
     CHECK(repeats == 0);
-    for (const uint32_t v : {0x0Au, 0x12u, 0x17u, 0x1Bu, 0x1Du, 0x20u, 0xFFFF0000u, 0u}) {
+    for (const uint32_t v : {0x23u, 0x24u, 0x7Fu, 0xFFFF0000u, 0u}) {  // Task 16b (R154): views outside the 555
       CHECK(!InTitleTable(v) && !FindTitleColumn(v, 1) && !FindTitleColumn(v, 65534) &&
             !FindTitleProperty(v, 0x00000005) && !FindTitleProperty(v, 0x20000009));
     }
@@ -866,7 +869,7 @@ int main() {
     if (notes != want) std::printf("  notes: %zu\n", notes.size());
     // the same write to a view not in the table: as written, no note
     std::vector<SumNote> none;
-    const meet::Combine x = SumCombine(0x0A, &none);
+    const meet::Combine x = SumCombine(0x23, &none);  // Task 16b (R154): 0x0A is in the table now (no sum column)
     CHECK(x("p20000009", "0000000000000007", OldValue::kHeld, "0000000000000005") == "0000000000000007" &&
           none.empty());
     // a 32-bit summed property (0x0D column 8, p10000014): 1 then -1; 0x0D's rating p20000015 sums, 0x1A's does not
@@ -962,7 +965,7 @@ int main() {
     // the hand keys alone: on a view in the table its asked columns as UNSET; on a view not in it all left out
     r = RowFromRecord(0x0C, {{"rank", "4"}}, {2});
     CHECK(r && r->rank == 4 && r->columns == (Cols{{2, 0xFF, 0}}));
-    r = RowFromRecord(0x0A, {{"rating", "1"}}, {2, 3});
+    r = RowFromRecord(0x23, {{"rating", "1"}}, {2, 3});  // Task 16b (R154): 0x0A is in the table now
     CHECK(r && r->columns.empty() && r->left_out == (Ids16{2, 3}));
     // 0x0E: its column 2 (p20000015) when asked; the rating column 65534 is never a column
     r = RowFromRecord(0x0E, {{"p20000018", "0000000000002774"}, {"p20000015", "0000000000000009"}}, {2, 65534});

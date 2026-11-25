@@ -148,7 +148,11 @@ Reply BuildReply(const Request& r, const std::vector<uint64_t>& ids, const std::
       Put64(b, row, list[i].id);
       Put32(b, row + 8, list[i].values.rank);
       Put64(b, row + 16, uint64_t(list[i].values.rating));
-      // the gamertag (+24) stays 0; num_columns (+40) and columns_ptr (+44) stay 0 for a row without columns (:439-441)
+      // the gamertag (+24): the row's name as ASCII, at most kMaxGamertag bytes, the rest of its 16 bytes 0 (real online
+      // Task 16b, a board page's row; the proof's rows have no name: 16 zeros as before)
+      const std::string& name = list[i].values.name;
+      for (size_t c = 0; c < name.size() && c < kMaxGamertag; ++c) b[row + 24 + c] = uint8_t(name[c]);
+      // num_columns (+40) and columns_ptr (+44) stay 0 for a row without columns (:439-441)
       if (!columns_at[i]) continue;
       const std::vector<Column>& cols = list[i].values.columns;
       Put32(b, row + 40, uint32_t(cols.size()));

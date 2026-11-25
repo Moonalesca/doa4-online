@@ -2,12 +2,15 @@
 // rp_stats.cpp (the title table and the sum), rpo_wire.cpp and rpo_crypto.cpp.
 #include "rpo_stats.h"
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <memory>
 
 #include "rp_stats.h"
 #include "rpo_crypto.h"
+#include "rpo_identity.h"  // Task 16b: SanitiseName (Boards::Put)
 
 namespace doa4::rpo::stats {
 
@@ -222,6 +225,213 @@ void Views::Clear() {
   rows_.clear();
   counters_ = {};
   fallback_ids_ = 0;
+}
+
+// ======== Boards (Task 16b; rpo_stats.h) ========
+
+std::optional<uint16_t> WirePropId(uint32_t id) {
+  uint8_t type = 0;
+  const Kind kind = KindOf(id, &type);
+  if (kind == Kind::kNoValue || kind == Kind::kRefused || (id & 0x0FFFF000u) != 0) return std::nullopt;
+  return uint16_t(((id >> 28) << 12) | (id & 0xFFFu));
+}
+
+std::optional<uint16_t> RatingPropOf(uint32_t view) {
+  const pstats::TitleColumn* c = pstats::FindTitleColumn(view, pstats::kRatingColumn);
+  if (!c) return std::nullopt;
+  return WirePropId(c->property);
+}
+
+BoardAsk AskFor(uint32_t type, uint64_t pivot, uint32_t rows, const std::vector<pstats::View>& views) {
+  BoardAsk a;
+  if (type == 3) {  // BY_RATING: no wire mode
+    a.reason = "by rating";
+    return a;
+  }
+  if (views.size() != 1) {
+    a.reason = "specs not 1";
+    return a;
+  }
+  const uint32_t view = views[0].id;
+  if (std::find(kVoteTotalViews.begin(), kVoteTotalViews.end(), view) != kVoteTotalViews.end()) {
+    a.reason = "vote totals";
+    return a;
+  }
+  if (!pstats::FindTitleColumn(view, pstats::kRatingColumn)) {
+    a.reason = "no rating column";
+    return a;
+  }
+  if (!RatingPropOf(view)) {
+    a.reason = "no wire rating";
+    return a;
+  }
+  BoardKey k;
+  k.view = view;
+  k.rows = uint8_t(std::min<uint32_t>(rows, uint32_t(wire::kMaxBoardRows)));
+  if (type == 0) {  // by id: the page around the pivot's player
+    k.mode = kModeAround;
+    k.xuid = pivot;
+  } else {  // 1 (rank), 2 (rank per spec): from the pivot's rank (rp_enum.h CheckRequest refuses a type above 3)
+    k.mode = kModeFromRank;
+    k.start_rank = pivot > UINT32_MAX ? UINT32_MAX : uint32_t(pivot);
+  }
+  a.key = k;
+  return a;
+}
+
+namespace {
+// Stale by the header's rule: marked, or an unsigned age of kBoardFreshMs or more.
+bool StaleAt(bool marked, uint32_t stamp, uint32_t now_ms) { return marked || uint32_t(now_ms - stamp) >= kBoardFreshMs; }
+}  // namespace
+
+std::optional<wire::BoardPage> Boards::Get(const BoardKey& key, uint32_t now_ms) const {
+  std::lock_guard<std::mutex> l(mu_);
+  for (const Page& p : pages_) {
+    if (p.key == key) {
+      if (StaleAt(p.stale, p.stamp, now_ms)) return std::nullopt;
+      return p.page;
+    }
+  }
+  return std::nullopt;
+}
+
+bool Boards::Stale(const BoardKey& key, uint32_t now_ms) const {
+  std::lock_guard<std::mutex> l(mu_);
+  for (const Page& p : pages_) {
+    if (p.key == key) return StaleAt(p.stale, p.stamp, now_ms);
+  }
+  return true;
+}
+
+bool Boards::Held(const BoardKey& key) const {
+  std::lock_guard<std::mutex> l(mu_);
+  return std::any_of(pages_.begin(), pages_.end(), [&](const Page& p) { return p.key == key; });
+}
+
+bool Boards::Put(const BoardKey& key, wire::BoardPage page, uint32_t now_ms) {
+  // before the lock: pure functions of the key and the page (no call out under the mutex)
+  const std::optional<uint16_t> rating = RatingPropOf(key.view);
+  for (wire::BoardRow& r : page.rows) r.name = SanitiseName(r.name);
+  std::lock_guard<std::mutex> l(mu_);
+  if (page.view_id != key.view || !rating || page.rating_prop != *rating) {
+    ++counters_.dropped;
+    return false;
+  }
+  ++counters_.puts;
+  for (Page& p : pages_) {
+    if (p.key == key) {
+      p.page = std::move(page);
+      p.stamp = now_ms;
+      p.stale = false;
+      return true;
+    }
+  }
+  if (pages_.size() >= kMaxBoardPages) {  // the oldest stamp: the largest unsigned age at now
+    const auto oldest = std::max_element(pages_.begin(), pages_.end(), [now_ms](const Page& a, const Page& b) {
+      return uint32_t(now_ms - a.stamp) < uint32_t(now_ms - b.stamp);
+    });
+    pages_.erase(oldest);
+    ++counters_.evicted;
+  }
+  pages_.push_back(Page{key, std::move(page), now_ms, false});
+  return true;
+}
+
+bool Boards::Want(const BoardKey& key) {
+  std::lock_guard<std::mutex> l(mu_);
+  const bool known = std::find(wants_.begin(), wants_.end(), key) != wants_.end() ||
+                     std::find(flying_.begin(), flying_.end(), key) != flying_.end();
+  if (known || wants_.size() >= kMaxBoardWants) {
+    ++counters_.wants_refused;
+    return false;
+  }
+  wants_.push_back(key);
+  return true;
+}
+
+std::optional<BoardKey> Boards::NextWant() {
+  std::lock_guard<std::mutex> l(mu_);
+  if (wants_.empty()) return std::nullopt;
+  const BoardKey k = wants_.front();
+  wants_.erase(wants_.begin());
+  flying_.push_back(k);
+  return k;
+}
+
+void Boards::Done(const BoardKey& key) {
+  std::lock_guard<std::mutex> l(mu_);
+  flying_.erase(std::remove(flying_.begin(), flying_.end(), key), flying_.end());
+}
+
+void Boards::MarkStale(uint32_t view) {
+  std::lock_guard<std::mutex> l(mu_);
+  for (Page& p : pages_) {
+    if (p.key.view == view) p.stale = true;
+  }
+}
+
+size_t Boards::InFlight() const {
+  std::lock_guard<std::mutex> l(mu_);
+  return flying_.size();
+}
+
+size_t Boards::Pages() const {
+  std::lock_guard<std::mutex> l(mu_);
+  return pages_.size();
+}
+
+BoardsCounters Boards::counters() const {
+  std::lock_guard<std::mutex> l(mu_);
+  return counters_;
+}
+
+void Boards::Clear() {
+  std::lock_guard<std::mutex> l(mu_);
+  pages_.clear();
+  wants_.clear();
+  flying_.clear();
+  counters_ = {};
+}
+
+GuestPage GuestRows(const wire::BoardPage& page, uint32_t* skipped) {
+  struct Kept {
+    uint64_t xuid;
+    uint32_t rank;
+    std::string name;
+    rp::meet::Record record;
+  };
+  auto kept = std::make_shared<std::vector<Kept>>();
+  auto used = std::make_shared<std::vector<bool>>(page.rows.size(), false);
+  GuestPage g;
+  for (const wire::BoardRow& r : page.rows) {
+    Kept k{r.xuid, r.rank, r.name, {}};
+    for (const wire::Prop& p : r.props) {
+      if (const auto got = FromWireProp(p)) {
+        k.record[pstats::PropertyKey(got->first)] = got->second;
+      } else if (skipped) {
+        ++*skipped;
+      }
+    }
+    g.ids.push_back(r.xuid);
+    kept->push_back(std::move(k));
+  }
+  const uint32_t view = page.view_id;
+  g.rows = [kept, used, view](uint32_t asked_view, uint64_t id,
+                              const std::vector<uint16_t>& columns) -> std::optional<pstats::StoredRow> {
+    if (asked_view != view) return std::nullopt;
+    for (size_t i = 0; i < kept->size(); ++i) {
+      const Kept& k = (*kept)[i];
+      if (k.xuid != id || (*used)[i]) continue;
+      (*used)[i] = true;
+      std::optional<pstats::StoredRow> row = pstats::RowFromRecord(view, k.record, columns);
+      if (!row) row = pstats::StoredRow{};
+      row->rank = k.rank;
+      row->name = k.name;
+      return row;
+    }
+    return std::nullopt;
+  };
+  return g;
 }
 
 }  // namespace doa4::rpo::stats

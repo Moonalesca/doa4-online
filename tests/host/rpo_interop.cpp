@@ -225,6 +225,65 @@ int main(int argc, char** argv) {
     if (!ack(other, &status) || status != 2) return Fail("STATS_WRITE of another xuid: ACK 2");
     std::printf("stats: a write naming another player: ACK 2\n");
   }
+  // Task 16b (item 10, R152): A and B write view 0x0F's rating p20000018 (a set, rp_stats.h's table) with different
+  // values (A 9000, B 7000); a BOARD_READ from the game's own ask (rpo_stats.h AskFor: a by-rank create, pivot 1 -> mode
+  // 0; a by-id create of B's xuid -> mode 1) gives both rows ordered by value, total 2, names their sign-in names, and the
+  // page around B starting at rank 1; Boards::Put keeps each page (its view and rating prop are the ask's). Needs a fresh
+  // server store (the controller's new --run-dir): another player holding 0x0F's rating would change the total.
+  {
+    namespace rs = doa4::rpo::stats;
+    using Record = doa4::rp::meet::Record;
+    const auto write = [&](Player& p, const char* hex) {
+      rs::Views mine;
+      const std::vector<uint8_t> w = wire::Encode(mine.Apply(p.signin.xuid, {{0x0F, Record{{"p20000018", hex}}}}));
+      std::vector<uint8_t> reply;
+      if (!Ask(p.client, wire::kTypeStatsWrite, w, &type, &reply)) return false;
+      const auto k = wire::DecodeAck(reply);
+      return type == wire::kTypeAck && k && k->status == 0;
+    };
+    if (!write(a, "0000000000002328") || !write(b, "0000000000001b58")) return Fail("boards: the 0x0F writes");
+    const auto read = [&](const rs::BoardAsk& ask, wire::BoardPage* out) {
+      if (!ask.key) return false;
+      wire::BoardRead q;
+      q.view_id = ask.key->view;
+      q.rating_prop = rs::RatingPropOf(ask.key->view).value_or(0);
+      q.mode = ask.key->mode;
+      q.start_rank = ask.key->start_rank;
+      q.xuid = ask.key->xuid;
+      q.rows = ask.key->rows;
+      std::vector<uint8_t> reply;
+      if (!Ask(a.client, wire::kTypeBoardRead, wire::Encode(q), &type, &reply)) return false;
+      const auto bd = wire::DecodeBoard(reply);
+      if (type != wire::kTypeBoard || !bd) return false;
+      rs::Boards cache;
+      if (!cache.Put(*ask.key, bd->page, 0)) return false;  // the server's page passes the ask's checks
+      *out = bd->page;
+      return true;
+    };
+    const std::vector<doa4::rp::stats::View> spec = {doa4::rp::stats::View{0x0F, {1, 2}}};
+    const auto rating_of = [](const wire::BoardRow& r) {
+      for (const wire::Prop& p : r.props) {
+        if (const auto got = rs::FromWireProp(p); got && got->first == 0x20000018u) return got->second;
+      }
+      return std::string("<none>");
+    };
+    wire::BoardPage top;
+    if (!read(rs::AskFor(1, 1, 10, spec), &top)) return Fail("boards: BOARD_READ mode 0");
+    if (top.total != 2 || top.rows.size() != 2) return Fail("boards: mode 0 total " + std::to_string(top.total));
+    if (top.rows[0].xuid != a.signin.xuid || top.rows[0].rank != 1 || top.rows[0].name != a.id.name ||
+        rating_of(top.rows[0]) != "0000000000002328")
+      return Fail("boards: mode 0 row 1 is not A's");
+    if (top.rows[1].xuid != b.signin.xuid || top.rows[1].rank != 2 || top.rows[1].name != b.id.name ||
+        rating_of(top.rows[1]) != "0000000000001b58")
+      return Fail("boards: mode 0 row 2 is not B's");
+    std::printf("boards: mode 0 gives A then B, total 2, their names\n");
+    wire::BoardPage around;
+    if (!read(rs::AskFor(0, b.signin.xuid, 10, spec), &around)) return Fail("boards: BOARD_READ mode 1");
+    if (around.total != 2 || around.rows.empty() || around.rows[0].rank != 1 || around.rows.size() != 2 ||
+        around.rows[1].xuid != b.signin.xuid)
+      return Fail("boards: mode 1 around B does not start at rank 1");
+    std::printf("boards: mode 1 around B starts at rank 1\n");
+  }
   for (Player* p : {&a, &b}) {
     p->carrier.Stop();
     p->client.Stop();

@@ -670,14 +670,30 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
           const uint64_t row =
               stats_enum::RowId(r, rpo::live::OwnXuid(g_online.load(std::memory_order_relaxed), s.index));  // wiring
           const stats::Shape shape = stats_enum::ShapeFor(s.answers);
-          const stats::Reply reply = stats_enum::BuildResults(r, row, *rep.views, block, size, shape,
-                                                              stats::StoreRows(read, &hits, &misses));
+          // Task 16b (R151): under online, this create's board page from the cache (rpo_live.h BoardFor: memory only,
+          // one rpo.log line); a page -> rp_enum BuildPageResults over rpo_stats GuestRows, none -> the own-row page
+          // as before. Wiring, compiled by t16d, run first by Task 18.
+          std::optional<rpo::wire::BoardPage> page;                                                 // wiring (t16d)
+          if (g_online.load(std::memory_order_relaxed)) {                                           // wiring (t16d)
+            page = rpo::live::BoardFor(r.type, r.pivot, r.rows, *rep.views);                       // wiring (t16d)
+          }
+          uint32_t skipped = 0;                                                                     // wiring (t16d)
+          const rpo::stats::GuestPage guest = page ? rpo::stats::GuestRows(*page, &skipped)        // wiring (t16d)
+                                                   : rpo::stats::GuestPage{};                       // wiring (t16d)
+          const stats::Reply reply =
+              page ? stats_enum::BuildPageResults(r, *rep.views, block, size, guest.ids, page->total,  // wiring (t16d)
+                                                  guest.rows)                                            // wiring (t16d)
+                   : stats_enum::BuildResults(r, row, *rep.views, block, size, shape,
+                                              stats::StoreRows(read, &hits, &misses));
           if (reply.code != stats_enum::kSuccess) {
             rep.code = reply.code;
             rep.why = "the results do not fit";
           } else {
             // the line's texts first: nothing that can throw runs once the block is kept
-            std::string stored_text = stats::DescribeStored(hits, none_why, misses);
+            std::string stored_text =                                                          // wiring (t16d)
+                page ? " from_board=" + std::to_string(page->rows.size()) + " rows, " +           // wiring (t16d)
+                           std::to_string(skipped) + " props skipped"                             // wiring (t16d)
+                     : stats::DescribeStored(hits, none_why, misses);
             std::string cut_text = stats::DescribeCut(reply);
             auto e = rex::system::make_object<rex::system::XStaticUntypedEnumerator>(ks, 1, size);
             const rex::X_STATUS init = e->Initialize(stats_enum::kUserNone, stats_enum::kApp,

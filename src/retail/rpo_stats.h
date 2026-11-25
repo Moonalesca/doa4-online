@@ -1,5 +1,6 @@
 // Real online, milestone 1: the player's own stats rows in memory and the wire's stats write (plan Task 16a; rulings
-// R122-R124, R133; design 7.4 "WELCOME carries the player's own stats views", 7.7). No SDK, no file, no socket.
+// R122-R124, R133; design 7.4 "WELCOME carries the player's own stats views", 7.7), and the ranking boards' cache (Task
+// 16b, below). No SDK, no file, no socket.
 //
 // THE ID MAP (R122). The game's property ids are 32-bit with the type in the top four bits (rp_stats.h; ValueSize reads
 // the size from them); the wire's PROP has a u16 prop_id and a type 1-3 (WIRE.md:68). prop_id = (id >> 28) << 12 |
@@ -46,6 +47,7 @@
 #include <vector>
 
 #include "rp_meet.h"
+#include "rp_stats.h"  // Task 16b: the proof's views and rows source (GuestRows, AskFor)
 #include "rpo_wire.h"
 
 namespace doa4::rpo::stats {
@@ -76,6 +78,105 @@ class Views {
   ViewsCounters counters_;
   uint64_t fallback_ids_ = 0;
 };
+
+// ======== Boards (plan Task 16, part 16b; rulings R145-R153, R156) ========
+//
+// THE ASK (R147). A game create (rp_enum.h Request: type, pivot, rows; its decoded specs) becomes a BOARD_READ key:
+// type 0 (by id) with pivot X -> mode 1 (around xuid), xuid X, start_rank 0; type 1 (rank) or 2 (rank per spec) with
+// pivot P -> mode 0 (from rank), start_rank P (clamped to 32 bits, R156), xuid 0; rows = min(game rows,
+// wire::kMaxBoardRows). The ask's rating_prop is RatingPropOf(view): the view's 65534 property (rp_stats.h
+// kTitleColumns) through the id map (WirePropId, THE ID MAP above). No key, with the reason the create's log line names,
+// for (checked in this order): type 3 "by rating" (no wire mode); a specs count other than 1 "specs not 1"; views 0x12 to
+// 0x15 "vote totals" (kVoteTotalViews); a view with no 65534 entry "no rating column"; a rating id outside the map "no
+// wire rating" (no view of the title table has one: the branch guards a table regenerated later).
+//
+// THE CACHE (R148; a deviation from plan :403's signatures). Pages by BoardKey {view, mode, start_rank, xuid, rows},
+// equality on all five. Stale(key, now) is true when no page is held for the key, when an own stats write marked it
+// (MarkStale), or when now - stamp >= kBoardFreshMs by UNSIGNED 32-bit difference (rp::async::NowMs wraps; a stamp newer
+// than `now`, possible when the reader read its clock before a Put, therefore reads stale: the harmless direction, the
+// own row and one more fetch). Get(key, now) gives the page only while it is not Stale. Put(key, page, now) stamps the
+// page with `now`, passes every row name through SanitiseName (rpo_identity.h; before the lock: a pure function) and
+// drops it, counted, when its view_id is not the key's view or its rating_prop is not RatingPropOf(key.view); a Put of a
+// key not held while kMaxBoardPages pages are held first evicts the page with the oldest stamp (the largest unsigned age
+// at `now`), counted. Want(key) queues a fetch; false, counted, for a key already wanted or in flight, or while
+// kMaxBoardWants keys wait to be sent (keys in flight are not counted there: OnFrame keeps at most two). NextWant() moves
+// the oldest wanted key to in flight; Done(key) ends its flight (after its Put or its drop). One leaf mutex, held for each
+// whole call, never across a call out.
+//
+// THE GUEST ROWS (R150). GuestRows(page) gives the ids (the page's xuids in page order) and a rows source for rp_enum.h
+// BuildPageResults: for each id, the next unused page row of that xuid (so a page naming one xuid twice gives each row
+// once): its props mapped back by FromWireProp (a prop it refuses is skipped and counted in *skipped) into a record, the
+// row from rp_stats.h RowFromRecord(view, record, asked columns) (rank 1, rating 0, no column when the record gives no
+// row), then rank = the page row's rank and name = its name.
+//
+// What one hostile BOARD can make the game keep (R153, #0884): a page is at most 10 rows (the codec) of a 15-byte name
+// and 64 props of 12 bytes each, so about 8 KB; the cache keeps at most 32 pages (about 250 KB) until they are evicted or
+// the process ends, and answers each for at most 60 s after its Put; the wants at most 8 keys. Each create's results
+// block is the size the game's own request gives (rp_enum.h BufferSize), page or not.
+inline constexpr uint32_t kBoardFreshMs = 60000;
+inline constexpr size_t kMaxBoardPages = 32;
+inline constexpr size_t kMaxBoardWants = 8;
+inline constexpr uint8_t kModeFromRank = 0, kModeAround = 1;  // BOARD_READ mode (WIRE.md:58)
+// vote totals: no player board, R145
+inline constexpr std::array<uint32_t, 4> kVoteTotalViews = {0x12, 0x13, 0x14, 0x15};
+
+// The id map alone: the wire prop_id of a game property id, or none outside the map (top bits 4, 6, 8-15, or non-zero
+// bits 12-27). No stop (ToWireProp's stops are for game writes).
+std::optional<uint16_t> WirePropId(uint32_t id);
+// The view's rating property (its 65534 entry) as a wire prop_id, or none.
+std::optional<uint16_t> RatingPropOf(uint32_t view);
+
+struct BoardKey {
+  uint32_t view = 0;
+  uint8_t mode = 0;
+  uint32_t start_rank = 0;
+  uint64_t xuid = 0;
+  uint8_t rows = 0;
+  bool operator==(const BoardKey&) const = default;
+};
+struct BoardAsk {
+  std::optional<BoardKey> key;
+  std::string reason;  // empty with a key
+};
+BoardAsk AskFor(uint32_t type, uint64_t pivot, uint32_t rows, const std::vector<rp::stats::View>& views);
+
+struct BoardsCounters {
+  uint32_t puts = 0, dropped = 0, evicted = 0, wants_refused = 0;
+};
+
+class Boards {
+ public:
+  std::optional<wire::BoardPage> Get(const BoardKey& key, uint32_t now_ms) const;
+  bool Stale(const BoardKey& key, uint32_t now_ms) const;
+  bool Held(const BoardKey& key) const;  // a page is held for the key, fresh or stale
+  bool Put(const BoardKey& key, wire::BoardPage page, uint32_t now_ms);  // false: dropped
+  bool Want(const BoardKey& key);
+  std::optional<BoardKey> NextWant();
+  void Done(const BoardKey& key);
+  void MarkStale(uint32_t view);
+  size_t InFlight() const;
+  size_t Pages() const;
+  BoardsCounters counters() const;
+  void Clear();  // every page, want and counter (the process's test reset)
+
+ private:
+  struct Page {
+    BoardKey key;
+    wire::BoardPage page;
+    uint32_t stamp = 0;
+    bool stale = false;
+  };
+  mutable std::mutex mu_;  // a leaf: held for each whole call, never across a call out
+  std::vector<Page> pages_;
+  std::vector<BoardKey> wants_, flying_;
+  BoardsCounters counters_;
+};
+
+struct GuestPage {
+  std::vector<uint64_t> ids;
+  rp::stats::RowsSource rows;
+};
+GuestPage GuestRows(const wire::BoardPage& page, uint32_t* skipped);
 
 namespace detail {
 // R34's stop and report: with a hook set (host tests only) the hook gets the text and the caller goes on as a release

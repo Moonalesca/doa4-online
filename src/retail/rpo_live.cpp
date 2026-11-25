@@ -23,6 +23,8 @@
 namespace doa4::rpo::live {
 
 void ResetRoomsForTest();  // Task 14 (below): ResetForTest's part for the rooms
+void ResetBoardsForTest();               // Task 16b (below): ResetForTest's part for the boards
+void BoardsFrame(Client& c, uint32_t now);  // Task 16b (below): OnFrame step 9
 
 namespace {
 
@@ -58,6 +60,9 @@ struct Process {
   stats::Views views;
   std::mutex stats_mu;
   StatsCounters stats_count;
+  // Task 16b: the ranking boards' pages and wants (rpo_stats.h Boards, its own leaf mutex): read and wanted by BoardFor
+  // (a guest thread), filled by OnFrame step 9 (the frame step)
+  stats::Boards boards;
 };
 
 Process& P() {
@@ -376,6 +381,7 @@ void ResetForTest() {
   p.notices_asked.store(0);
   p.notices_taken.store(0);
   ResetRoomsForTest();
+  ResetBoardsForTest();
 }
 
 // ======== Rooms through the server (Task 14; rpo_live.h) ========
@@ -1139,6 +1145,7 @@ void OnFrame(uint32_t now) {
     }
   }
   Say(lines);
+  BoardsFrame(*c, now);  // 9. Task 16b: the boards' fetch, outside the rooms mutex
 }
 
 uint64_t CurrentSid() {
@@ -1357,6 +1364,7 @@ WriteOutcome StatsWrite(uint64_t xuid, const std::vector<std::pair<uint32_t, rp:
   }
   const uint32_t left_before = p.views.counters().left_out;
   const wire::StatsWrite w = p.views.Apply(xuid, views);
+  for (const auto& v : views) p.boards.MarkStale(v.first);  // Task 16b (R149): an own write makes its views' pages stale
   const uint32_t left = p.views.counters().left_out - left_before;
   if (left != 0) {
     StatsSay("stats: " + std::to_string(left) + (left == 1 ? " property" : " properties") + " left out (no wire form)");
@@ -1391,5 +1399,146 @@ StatsCounters StatsCount() {
   std::lock_guard<std::mutex> l(p.stats_mu);
   return p.stats_count;
 }
+
+// ======== Ranking boards through the server (Task 16b; rpo_live.h) ========
+
+namespace {
+
+// OnFrame step 9's state: the live board tickets and their keys, the sign-ins seen, the counters. `mu` is held across
+// step 9 (the client's short-locked Submit/Take and Boards' leaf calls only; neither calls back) and by BoardCount.
+struct Fetch {
+  std::mutex mu;
+  std::map<uint32_t, stats::BoardKey> tickets;
+  uint32_t signins_seen = 0;
+  BoardCounters counters;
+};
+Fetch& FX() {
+  static Fetch* f = new Fetch;  // never destroyed, like Process
+  return *f;
+}
+
+}  // namespace
+
+void ResetBoardsForTest() {
+  P().boards.Clear();
+  Fetch& f = FX();
+  std::lock_guard<std::mutex> l(f.mu);
+  f.tickets.clear();
+  f.signins_seen = 0;
+  f.counters = {};
+}
+
+std::optional<wire::BoardPage> BoardFor(uint32_t type, uint64_t pivot, uint32_t rows,
+                                        const std::vector<rp::stats::View>& views) {
+  const uint32_t now = Now();
+  std::string outcome;
+  std::optional<wire::BoardPage> page;
+  if (!Online()) {
+    outcome = "own row (offline)";
+  } else if (!P().client) {
+    outcome = "own row (no client)";
+  } else if (const stats::BoardAsk ask = stats::AskFor(type, pivot, rows, views); !ask.key) {
+    outcome = "own row (" + ask.reason + ")";
+  } else {
+    stats::Boards& b = P().boards;
+    page = b.Get(*ask.key, now);
+    if (!page) {
+      outcome = b.Held(*ask.key) ? "own row (stale)" : "own row (missing)";
+      b.Want(*ask.key);
+    } else if (page->rows.empty()) {  // never answered as 0 rows (rows_ptr 0 crashes the game); fresh: not wanted
+      page.reset();
+      outcome = "own row (missing)";
+    } else {
+      outcome = "page (" + std::to_string(page->rows.size()) + " rows, total " + std::to_string(page->total) + ")";
+    }
+  }
+  char t[96];
+  std::snprintf(t, sizeof t, "boards: create view 0x%08X type %u rows %u -> ", views.empty() ? 0u : views[0].id, type,
+                rows);
+  StatsSay(t + outcome);
+  return page;
+}
+
+void BoardsFrame(Client& c, uint32_t now) {
+  Process& p = P();
+  Fetch& f = FX();
+  std::vector<std::string> lines;
+  {
+    std::lock_guard<std::mutex> l(f.mu);
+    const auto drop = [&](const stats::BoardKey& key, const std::string& why) {
+      p.boards.Done(key);
+      ++f.counters.dropped;
+      char t[64];
+      std::snprintf(t, sizeof t, "boards: fetch of view 0x%08X dropped (", key.view);
+      lines.push_back(t + why + ")");
+    };
+    // (a) every live ticket is Taken (any reply may be ACK 7)
+    for (auto it = f.tickets.begin(); it != f.tickets.end();) {
+      uint8_t type = 0;
+      std::vector<uint8_t> body;
+      const Client::Poll poll = c.Take(it->first, &type, &body);
+      if (poll == Client::Poll::kWaiting) {
+        ++it;
+        continue;
+      }
+      const stats::BoardKey key = it->second;
+      it = f.tickets.erase(it);
+      if (poll == Client::Poll::kFailed) {
+        drop(key, "failed");
+      } else if (type == wire::kTypeAck) {
+        const std::optional<wire::Ack> a = wire::DecodeAck(body);
+        drop(key, a ? "ack " + std::to_string(a->status) : std::string("malformed"));
+      } else if (type != wire::kTypeBoard) {
+        drop(key, "type " + std::to_string(type));
+      } else if (const std::optional<wire::Board> b = wire::DecodeBoard(body); !b) {
+        drop(key, "malformed");
+      } else if (!p.boards.Put(key, b->page, now)) {
+        drop(key, "mismatch");
+      } else {
+        p.boards.Done(key);
+        ++f.counters.pages;
+      }
+    }
+    // (b) a sign-in (the first one this step sees, then each re-sign-in): the own pages of kPrefetchViews (D11)
+    const uint32_t signins = c.signins();
+    if (int32_t(signins - f.signins_seen) > 0) {
+      f.signins_seen = signins;
+      ++f.counters.prefetches;
+      for (const uint32_t view : kPrefetchViews) {
+        if (const stats::BoardAsk a = stats::AskFor(0, Xuid(), 10, {rp::stats::View{view, {}}}); a.key) {
+          p.boards.Want(*a.key);
+        }
+      }
+    }
+    // (c) the wants, while fewer than kMaxBoardFetches tickets are live
+    while (f.tickets.size() < kMaxBoardFetches) {
+      const std::optional<stats::BoardKey> key = p.boards.NextWant();
+      if (!key) break;
+      wire::BoardRead q;
+      q.view_id = key->view;
+      q.rating_prop = stats::RatingPropOf(key->view).value_or(0);  // a key from AskFor always has one
+      q.mode = key->mode;
+      q.start_rank = key->start_rank;
+      q.xuid = key->xuid;
+      q.rows = key->rows;
+      const uint32_t t = c.Submit(wire::kTypeBoardRead, wire::Encode(q));
+      if (t == 0) {
+        drop(*key, "no ticket");
+        continue;
+      }
+      f.tickets[t] = *key;
+      ++f.counters.sent;
+    }
+  }
+  Say(lines);
+}
+
+BoardCounters BoardCount() {
+  Fetch& f = FX();
+  std::lock_guard<std::mutex> l(f.mu);
+  return f.counters;
+}
+
+stats::BoardsCounters BoardsCacheCount() { return P().boards.counters(); }
 
 }  // namespace doa4::rpo::live

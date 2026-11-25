@@ -66,6 +66,7 @@
 // after next).
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -132,6 +133,15 @@ inline stats::Shape ShapeFor(const Answers& answers);
 // not fit or the range wraps (rp_stats BuildReply's refusals).
 inline stats::Reply BuildResults(const Request& r, uint64_t row, const std::vector<stats::View>& views, uint32_t at,
                                  uint32_t size, stats::Shape shape, const stats::RowsSource& rows);
+
+// Real online Task 16b (R150): the results block of a real board page. The stats read's layout (BuildReply, shape
+// kNoRows) for `ids`, the page's xuids in page order, from `rows` (rpo_stats.h GuestRows: each row its page rank, rating,
+// columns and name, the name at +24); each view's total_view_rows is max(total, its num_rows); for a by-rank type (1, 2)
+// a row's rank 0 is made 1 (R168, as BuildResults). kInvalidParameter with no bytes when `ids` is empty or a view gets
+// no row (a page of no row is never answered: rows_ptr 0 crashes the game, the header), and on BuildReply's refusals.
+inline stats::Reply BuildPageResults(const Request& r, const std::vector<stats::View>& views, uint32_t at,
+                                     uint32_t size, const std::vector<uint64_t>& ids, uint32_t total,
+                                     const stats::RowsSource& rows);
 
 // One call's line, from "stand-in stats_enum:":
 //   stand-in stats_enum: title=0x<8 hex> type=<n> pivot=<16 hex> rows=<n> specs=<n> @<8 hex>[ views=[<view>...]]
@@ -277,15 +287,20 @@ inline stats::Shape ShapeFor(const Answers& answers) {
   return answers.Skipped("stats_rows") ? stats::Shape::kNoRows : stats::Shape::kRowPerId;
 }
 
-inline stats::Reply BuildResults(const Request& r, uint64_t row, const std::vector<stats::View>& views, uint32_t at,
-                                 uint32_t size, stats::Shape shape, const stats::RowsSource& rows) {
+namespace detail {
+// BuildResults and BuildPageResults: BuildReply for `ids`, then each view's total_view_rows (+4) and, for a by-rank type,
+// the rank rule. `page_total` none: the own-row page (total = num_rows, the bytes of every build before Task 16b); a
+// value: a real page (total = max(page total, num_rows), and a view without a row refuses the whole block).
+inline stats::Reply Results(const Request& r, const std::vector<uint64_t>& ids, const std::vector<stats::View>& views,
+                            uint32_t at, uint32_t size, stats::Shape shape, const stats::RowsSource& rows,
+                            std::optional<uint32_t> page_total) {
   stats::Request read;
   read.title_id = r.title;
-  read.xuids_count = 1;
+  read.xuids_count = uint32_t(ids.size());
   read.specs_count = uint32_t(views.size());
   read.results_size = size;
   read.results_ptr = at;
-  stats::Reply reply = stats::BuildReply(read, {row}, views, shape, rows);
+  stats::Reply reply = stats::BuildReply(read, ids, views, shape, rows);
   if (reply.code != stats::kSuccess) return stats::Reply{kInvalidParameter, {}, 0, 0};
   reply.code = kSuccess;
   // every view's total_view_rows (+4) is its num_rows (+8); the views start at offset 8 when there are any
@@ -293,7 +308,8 @@ inline stats::Reply BuildResults(const Request& r, uint64_t row, const std::vect
   for (size_t v = 0; v < views.size(); ++v) {
     const size_t view = detail::kResultsSize + detail::kViewSize * v;
     const uint32_t num_rows = detail::Be32(reply.bytes, view + 8);
-    detail::Put32(reply.bytes, view + 4, num_rows);
+    if (page_total && num_rows == 0) return stats::Reply{kInvalidParameter, {}, 0, 0};  // never rows_ptr 0 (Task 16b)
+    detail::Put32(reply.bytes, view + 4, page_total ? std::max(*page_total, num_rows) : num_rows);
     // The look-around fix round (U7): a by-rank row's rank (+8) is the store row's when above 0, else 1. rows_ptr (+12)
     // is a guest address inside [at, at + size) whenever num_rows is not 0 (BuildReply's layout).
     if (!by_rank || num_rows == 0) continue;
@@ -304,6 +320,19 @@ inline stats::Reply BuildResults(const Request& r, uint64_t row, const std::vect
     }
   }
   return reply;
+}
+}  // namespace detail
+
+inline stats::Reply BuildResults(const Request& r, uint64_t row, const std::vector<stats::View>& views, uint32_t at,
+                                 uint32_t size, stats::Shape shape, const stats::RowsSource& rows) {
+  return detail::Results(r, {row}, views, at, size, shape, rows, std::nullopt);
+}
+
+inline stats::Reply BuildPageResults(const Request& r, const std::vector<stats::View>& views, uint32_t at,
+                                     uint32_t size, const std::vector<uint64_t>& ids, uint32_t total,
+                                     const stats::RowsSource& rows) {
+  if (ids.empty()) return stats::Reply{kInvalidParameter, {}, 0, 0};  // never a page of no row
+  return detail::Results(r, ids, views, at, size, stats::Shape::kNoRows, rows, total);
 }
 
 inline std::string Line(const Report& report) {

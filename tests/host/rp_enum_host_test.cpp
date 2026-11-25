@@ -92,6 +92,44 @@ static bool Passed(const se::Check& c) {
   return ok;
 }
 
+// Real online Task 16b (R150): rp_enum.h BuildResults as it stood at 62ae6cb, copied verbatim (its own-row page must keep
+// these bytes EXACTLY); it calls the tree's BuildReply, whose rows without a name write the gamertag's 16 zeros as before.
+static st::Reply Old62ae6cbBuildResults(const se::Request& r, uint64_t row, const std::vector<st::View>& views,
+                                        uint32_t at, uint32_t size, st::Shape shape, const st::RowsSource& rows) {
+  st::Request read;
+  read.title_id = r.title;
+  read.xuids_count = 1;
+  read.specs_count = uint32_t(views.size());
+  read.results_size = size;
+  read.results_ptr = at;
+  st::Reply reply = st::BuildReply(read, {row}, views, shape, rows);
+  if (reply.code != st::kSuccess) return st::Reply{se::kInvalidParameter, {}, 0, 0};
+  reply.code = se::kSuccess;
+  const bool by_rank = r.type == se::kTypeRank || r.type == se::kTypeRankPerSpec;
+  for (size_t v = 0; v < views.size(); ++v) {
+    const size_t view = se::detail::kResultsSize + se::detail::kViewSize * v;
+    const uint32_t num_rows = se::detail::Be32(reply.bytes, view + 8);
+    se::detail::Put32(reply.bytes, view + 4, num_rows);
+    if (!by_rank || num_rows == 0) continue;
+    const size_t rows_at = size_t(se::detail::Be32(reply.bytes, view + 12) - at);
+    for (uint32_t i = 0; i < num_rows; ++i) {
+      const size_t rank = rows_at + se::detail::kRowSize * i + 8;
+      if (se::detail::Be32(reply.bytes, rank) == 0) se::detail::Put32(reply.bytes, rank, 1);
+    }
+  }
+  return reply;
+}
+
+static std::vector<uint8_t> Bytes8(uint64_t v) {
+  std::vector<uint8_t> b(8);
+  for (int i = 0; i < 8; ++i) b[size_t(i)] = uint8_t(v >> (56 - 8 * i));
+  return b;
+}
+static std::vector<uint8_t> Bytes4(uint32_t v) {
+  return {uint8_t(v >> 24), uint8_t(v >> 16), uint8_t(v >> 8), uint8_t(v)};
+}
+static std::vector<uint8_t> Ascii(const std::string& s) { return std::vector<uint8_t>(s.begin(), s.end()); }
+
 int main() {
   {  // the nine values the SDK gives the net hook: r3..r10 (low halves), then r5's high half
     const uint32_t args[9] = {0x0, 0x0, 0x1, 0xA, 0x1, 0x82C4E1E8, 0x7001FF50, 0x8341F3C0, 0x00090000};
@@ -462,6 +500,138 @@ int main() {
     CHECK(LineIs(se::Line(late),
                  "stand-in stats_enum: title=0x4D53080F type=0 pivot=0009000000000001 rows=10 specs=2 @82C4E1E8 "
                  "views=[0x0000000E:1,2 0x0000000B:-] size=0x114 -> 0x8 (no system heap block)"));
+  }
+
+  // ======== real online Task 16b (R150): the own-row page unchanged, and a real board page ========
+  {  // the own-row page keeps 62ae6cb's bytes EXACTLY: every fixture shape above (types 0, 1, 2, 3; shapes kRowPerId and
+     // kNoRows; one and two views; a source with a row of rank 0, 5, columns; the two refusals) through both builders
+    st::StoredRow cols_row;
+    cols_row.rank = 1;
+    cols_row.rating = -2;
+    cols_row.columns = {st::Column{1, 2, 0x5}, st::Column{2, 1, 0x0000000700000000ull}};
+    const auto with = [](std::optional<st::StoredRow> row) {
+      return st::RowsSource([row](uint32_t, uint64_t, const std::vector<uint16_t>&) { return row; });
+    };
+    st::StoredRow rank5;
+    rank5.rank = 5;
+    const std::vector<st::RowsSource> sources = {st::EmptyRows(), with(st::StoredRow{}), with(rank5), with(cols_row)};
+    se::Request by_rank = Logged(), per_spec = Logged(), by_rating = Logged();
+    by_rank.type = 1, by_rank.pivot = 1, per_spec.type = 2, by_rating.type = 3;
+    const std::vector<std::vector<st::View>> view_sets = {{st::View{0x03, {1, 2, 3}}},
+                                                          {st::View{0x0E, {1, 2}}},
+                                                          {st::View{0x03, {1}}, st::View{0x0E, {1, 2}}}};
+    int compared = 0, equal = 0;
+    for (const se::Request& r : {Logged(), by_rank, per_spec, by_rating}) {
+      for (const auto& views : view_sets) {
+        for (const st::Shape shape : {st::Shape::kRowPerId, st::Shape::kNoRows}) {
+          for (const st::RowsSource& src : sources) {
+            for (const auto& [at, size] : {std::pair<uint32_t, uint32_t>{0x40001000, 0x540},
+                                           {0x40002000, 0x428}, {0xFFFFFF00, 0x540}, {0x40001000, 0x10}}) {
+              const st::Reply a = se::BuildResults(r, kP, views, at, size, shape, src);
+              const st::Reply b = Old62ae6cbBuildResults(r, kP, views, at, size, shape, src);
+              ++compared;
+              equal += a.code == b.code && a.bytes == b.bytes && a.rows_cut == b.rows_cut &&
+                       a.columns_cut == b.columns_cut;
+            }
+          }
+        }
+      }
+    }
+    CHECK(compared == 384 && equal == compared);  // 4 types x 3 view sets x 2 shapes x 4 sources x 4 blocks
+    if (equal != compared) std::printf("  own-row bytes: %d of %d equal\n", equal, compared);
+  }
+  {  // a 3-row page (R150), every byte. Fixture traced by hand (#0759): the page's order is NOT the order of its ranks
+     // (12, 11, 13), of its ratings (500, 900, -7) or of its xuids (...05, ...09, ...02), so a builder that sorts by any
+     // of them, or numbers the rows by position, differs; the total (40) is not the row count (3).
+     // Request type 0, view 0x0F columns {1, 2}; at 0x40005000; size 1 * (0x30 * 10 + 0x10) + 8 + 0x1C * 10 * 2 = 0x428.
+     // Allocator: header 0..8; view 8..0x18; rows 0x18..0xA8 (3 x 0x30); row 0's columns 0xA8..0xD8; row 1's 0xD8..0x108;
+     // row 2 has none (num_columns 0, columns_ptr 0).
+     // Row i at 0x18 + 0x30 i: xuid +0, rank +8, rating +16, gamertag +24 (16 bytes), num_columns +40, columns_ptr +44.
+    const std::vector<uint64_t> ids = {0x0009000000000005ull, 0x0009000000000009ull, 0x0009000000000002ull};
+    std::vector<st::StoredRow> page(3);
+    page[0].rank = 12, page[0].rating = 500, page[0].name = "ABC";
+    page[0].columns = {st::Column{1, 0, 0x0000000700000000ull}, st::Column{2, 2, 3}};
+    page[1].rank = 11, page[1].rating = 900, page[1].name = "ABCDEFGHIJKLMNO";  // 15: the longest name, then one NUL
+    page[1].columns = {st::Column{1, 0, 0x0000000100000000ull}, st::Column{2, 2, 0xFFFFFFFFFFFFFFF0ull}};
+    page[2].rank = 13, page[2].rating = -7, page[2].name = "Z9";
+    std::vector<uint64_t> asked;
+    const st::RowsSource src = [&](uint32_t view, uint64_t id, const std::vector<uint16_t>& c) -> std::optional<st::StoredRow> {
+      asked.push_back(id);
+      if (view != 0x0F || c != std::vector<uint16_t>{1, 2}) return std::nullopt;
+      for (size_t i = 0; i < ids.size(); ++i)
+        if (ids[i] == id) return page[i];
+      return std::nullopt;
+    };
+    const st::Reply b = se::BuildPageResults(Logged(), {st::View{0x0F, {1, 2}}}, 0x40005000, 0x428, ids, 40, src);
+    CHECK(b.code == se::kSuccess && b.rows_cut == 0 && b.columns_cut == 0);
+    CHECK(asked == ids);  // asked in page order
+    CHECK(Same(b.bytes, Expect(0x428, {{0x00, Bytes4(1)},           // num_views
+                                       {0x04, Bytes4(0x40005008)},  // views_ptr
+                                       {0x08, Bytes4(0x0F)},        // view_id
+                                       {0x0C, Bytes4(40)},          // total_view_rows = max(40, 3) (NOT 3)
+                                       {0x10, Bytes4(3)},           // num_rows
+                                       {0x14, Bytes4(0x40005018)},  // rows_ptr
+                                       {0x18, Bytes8(0x0009000000000005ull)},  // row 0 (page order kept)
+                                       {0x20, Bytes4(12)},                    // its page rank (NOT 1, NOT 11)
+                                       {0x28, Bytes8(500)},
+                                       {0x30, Ascii("ABC")},                  // gamertag, NUL-padded to 0x3F
+                                       {0x40, Bytes4(2)},
+                                       {0x44, Bytes4(0x400050A8)},
+                                       {0x48, Bytes8(0x0009000000000009ull)},  // row 1
+                                       {0x50, Bytes4(11)},
+                                       {0x58, Bytes8(900)},
+                                       {0x60, Ascii("ABCDEFGHIJKLMNO")},      // 0x60..0x6E, 0x6F the NUL
+                                       {0x70, Bytes4(2)},
+                                       {0x74, Bytes4(0x400050D8)},
+                                       {0x78, Bytes8(0x0009000000000002ull)},  // row 2: no column
+                                       {0x80, Bytes4(13)},
+                                       {0x88, Bytes8(uint64_t(int64_t(-7)))},
+                                       {0x90, Ascii("Z9")},
+                                       {0xA8, {0x00, 0x01}},                   // row 0, column 1: type 0, 7 high
+                                       {0xB8, Bytes8(0x0000000700000000ull)},
+                                       {0xC0, {0x00, 0x02}},                   // row 0, column 2: type 2, 3
+                                       {0xC8, {0x02}},
+                                       {0xD0, Bytes8(3)},
+                                       {0xD8, {0x00, 0x01}},                   // row 1, column 1
+                                       {0xE8, Bytes8(0x0000000100000000ull)},
+                                       {0xF0, {0x00, 0x02}},                   // row 1, column 2: -16
+                                       {0xF8, {0x02}},
+                                       {0x100, Bytes8(0xFFFFFFFFFFFFFFF0ull)}})));
+    // the gamertag's 16 bytes one by one (a writer that pads with spaces, or writes 16 name bytes, differs)
+    CHECK(b.bytes.size() == 0x428 &&
+          std::vector<uint8_t>(b.bytes.begin() + 0x30, b.bytes.begin() + 0x40) ==
+              (std::vector<uint8_t>{'A', 'B', 'C', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
+    CHECK(b.bytes.size() == 0x428 && b.bytes[0x6E] == 'O' && b.bytes[0x6F] == 0);
+    // total below the row count: total_view_rows = 3 (NOT the page's 2)
+    const st::Reply low = se::BuildPageResults(Logged(), {st::View{0x0F, {1, 2}}}, 0x40005000, 0x428, ids, 2, src);
+    CHECK(low.code == se::kSuccess && low.bytes.size() == 0x428 && low.bytes[0x0F] == 3 && low.bytes[0x0C] == 0);
+    // a by-rank create (type 1, R168): a page row of rank 0 is rank 1, the others keep their page rank
+    page[1].rank = 0;
+    se::Request by_rank = Logged();
+    by_rank.type = 1, by_rank.pivot = 11;
+    const st::Reply r1 = se::BuildPageResults(by_rank, {st::View{0x0F, {1, 2}}}, 0x40005000, 0x428, ids, 40, src);
+    CHECK(r1.code == se::kSuccess && r1.bytes.size() == 0x428 && r1.bytes[0x23] == 12 && r1.bytes[0x53] == 1 &&
+          r1.bytes[0x83] == 13);
+    // type 0 keeps a page rank of 0 (the rule is the by-rank types' only, as the own-row page)
+    const st::Reply r0 = se::BuildPageResults(Logged(), {st::View{0x0F, {1, 2}}}, 0x40005000, 0x428, ids, 40, src);
+    CHECK(r0.code == se::kSuccess && r0.bytes.size() == 0x428 && r0.bytes[0x53] == 0);
+    page[1].rank = 11;
+    // a name of 17 bytes: 15 written, the 16th byte NUL (the field always ends in a NUL)
+    page[2].name = "ABCDEFGHIJKLMNOPQ";
+    const st::Reply longn = se::BuildPageResults(Logged(), {st::View{0x0F, {1, 2}}}, 0x40005000, 0x428, ids, 40, src);
+    CHECK(longn.code == se::kSuccess && longn.bytes.size() == 0x428 && longn.bytes[0x9E] == 'O' &&
+          longn.bytes[0x9F] == 0 && longn.bytes[0xA0] == 0);
+    // refusals (code 0x57, no bytes): no id (a page of no row is never answered: rows_ptr 0 crashes the game); a view
+    // that gets no row (the source has nothing for it); the block too small for the views
+    CHECK(se::BuildPageResults(Logged(), {st::View{0x0F, {1, 2}}}, 0x40005000, 0x428, {}, 40, src).code ==
+          se::kInvalidParameter);
+    const st::Reply none = se::BuildPageResults(Logged(), {st::View{0x0E, {1, 2}}}, 0x40005000, 0x428, ids, 40, src);
+    CHECK(none.code == se::kInvalidParameter && none.bytes.empty());
+    const st::Reply small = se::BuildPageResults(Logged(), {st::View{0x0F, {1, 2}}}, 0x40005000, 0x10, ids, 40, src);
+    CHECK(small.code == se::kInvalidParameter && small.bytes.empty());
+    // the control: the same source and ids through the own-row builder give one row (the id kP has none here: rank 0)
+    CHECK(se::BuildResults(Logged(), kP, {st::View{0x0F, {1, 2}}}, 0x40005000, 0x428, st::Shape::kRowPerId, src)
+              .bytes[0x13] == 1);
   }
 
   if (g_failures == 0) {

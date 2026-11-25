@@ -57,6 +57,7 @@
 #include "rpo_client.h"
 #include "rpo_identity.h"
 #include "rpo_net.h"
+#include "rpo_stats.h"  // Task 16b: the boards cache's types
 #include "rpo_wire.h"
 
 namespace doa4::rpo::live {
@@ -235,7 +236,8 @@ void SetCarrierPortForTest(uint16_t first_port);
 //     ticket) leaves it active;
 //  7. the abandoned tickets (above);
 //  8. RTT_REPORT {ServerRttMs} through Post when rpo_ping.h RttReportDue says so on this clock; nothing while the carrier
-//     has no value.
+//     has no value;
+//  9. (Task 16b) the ranking boards' fetch, outside the rooms mutex ("Ranking boards through the server", below).
 //
 // Search results (design section 8 row 4, R66 M2): the ROOM_LIST is cut to its first kMaxRooms (25) entries (the rest
 // counted rooms_cut); each record passes DecodeRecord, rp_meet's record rules (RecordFollowsMeetRules) and
@@ -438,5 +440,44 @@ struct StatsCounters {
   uint32_t queued = 0, other_xuid = 0, offline_not_sent = 0, client_ended = 0, other_reads = 0;
 };
 StatsCounters StatsCount();
+
+// ======== Ranking boards through the server (plan Task 16, part 16b; design 7.3, 7.7, section 9; R145-R153, R156) ====
+//
+// BoardFor(type, pivot, rows, views): rp_live.cpp's stats enumerator create, under kOnline only, on the calling guest
+// thread inside the game's synchronous call (design 7.3 :214-215: no network, no disk): it calls only the process's
+// rpo_stats.h Boards (Get, Stale, Want; a leaf mutex) and the log sink. The answer: the fresh page to build the results
+// from (rp_enum.h BuildPageResults over rpo_stats.h GuestRows), or no value = the proof's own-row page, today's answer
+// (design section 9). In order: not Online() "offline"; no client "no client"; rpo_stats.h AskFor's reasons; no fresh
+// page: Want(key) and "missing" (none held) or "stale" (held but stale); a fresh page with no row "missing" (never
+// answered as 0 rows; not fetched again until it is stale, R156). The clock is the rooms' (SetClockForTest). Each call
+// writes ONE rpo.log line:
+//   boards: create view 0x<8 hex> type <n> rows <n> -> page (<rows> rows, total <n>)
+//   boards: create view 0x<8 hex> type <n> rows <n> -> own row (<reason>)
+// (view 0 when no spec was given). Since the game reads the results at the create (rp_enum.h), a page fetched after a
+// missing or stale answer reaches only the game's next create of that key (plan :403 "the next ask gets the real one").
+//
+// The fetch (OnFrame step 9, on the frame step, after step 8 and outside the rooms mutex: it needs no room state and
+// must not hold that lock across the client's calls more than the rooms need): (a) Take on EVERY live board ticket
+// (CARRY: any reply may be ACK 7): a BOARD (type 34) that decodes is Put under its ticket's key and the key is Done; an
+// ACK of any status, kFailed, another type, a BOARD that does not decode or a Put that drops the page drops that want
+// (Done, counted, one line "boards: fetch of view 0x<8 hex> dropped (<ack <n>|failed|type <n>|malformed|mismatch>)");
+// nothing is resent by itself (the game's next create of the key wants it again); (b) a rise of Client::signins() over
+// the last value this step saw (the first OnFrame after an online start sees the start's sign-in; then every
+// re-sign-in): Want the player's own mode-1 pages, rows 10, of views 0x04 and 0x0F (kPrefetchViews; D11); (c) while
+// fewer than kMaxBoardFetches tickets are live, NextWant() goes out as BOARD_READ through Submit (a Submit of 0 drops
+// that want: Done, counted, one line "... dropped (no ticket)"). Taking first frees a slot for this frame's send; the
+// prefetch before the sends lets the first frame after a sign-in send at once. The fetch's own mutex is held across
+// these steps; it calls the client (short-locked) and Boards (a leaf), and neither calls back.
+// StatsWrite (above): an own write (any fate but kOtherXuid) marks the pages of each view it names stale
+// (Boards::MarkStale; R149).
+inline constexpr size_t kMaxBoardFetches = 2;
+inline constexpr std::array<uint32_t, 2> kPrefetchViews = {0x04, 0x0F};
+std::optional<wire::BoardPage> BoardFor(uint32_t type, uint64_t pivot, uint32_t rows,
+                                        const std::vector<rp::stats::View>& views);
+struct BoardCounters {
+  uint32_t sent = 0, pages = 0, dropped = 0, prefetches = 0;
+};
+BoardCounters BoardCount();
+stats::BoardsCounters BoardsCacheCount();
 
 }  // namespace doa4::rpo::live

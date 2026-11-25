@@ -344,10 +344,237 @@ void StandInLine() {
   }
 }
 
+// ======== Task 16b: the boards cache (rpo_stats.h "Boards"; brief items 3, 4, 7; R145-R150, R156) ========
+
+namespace ps16 = doa4::rp::stats;
+
+wire::BoardRow Row(uint32_t rank, uint64_t xuid, std::string name, std::vector<wire::Prop> props = {}) {
+  wire::BoardRow r;
+  r.rank = rank;
+  r.xuid = xuid;
+  r.name = std::move(name);
+  r.props = std::move(props);
+  return r;
+}
+// A page as the server answers the ask for `view` (its view and the view's rating prop): view 0x0F -> 0x2018.
+wire::BoardPage PageOf(uint32_t view, uint16_t rating, uint32_t total, std::vector<wire::BoardRow> rows) {
+  wire::BoardPage p;
+  p.view_id = view;
+  p.rating_prop = rating;
+  p.total = total;
+  p.rows = std::move(rows);
+  return p;
+}
+rs::BoardKey Key(uint32_t view, uint8_t mode, uint32_t start, uint64_t xuid, uint8_t rows) {
+  rs::BoardKey k;
+  k.view = view;
+  k.mode = mode;
+  k.start_rank = start;
+  k.xuid = xuid;
+  k.rows = rows;
+  return k;
+}
+bool SameKey(const std::optional<rs::BoardKey>& a, const rs::BoardKey& b) { return a && *a == b; }
+std::vector<ps16::View> One(uint32_t view) { return {ps16::View{view, {1, 2}}}; }
+
+// Item 3 (R147): the ask per type and every no-fetch reason. Oracles: the brief's map (type 0 pivot X -> mode 1 xuid X
+// start 0; 1/2 pivot P -> mode 0 start P xuid 0; rows min(rows, 10)); rating ids from rp_stats.h's table (0x0F 65534 =
+// 0x20000018 -> 0x2018; 0x04 65534 = 0x20000007 -> 0x2007, derive_out.txt). Wrong versions: type 0 sent as mode 0 (or
+// 1/2 as mode 1), the pivot dropped, rows not capped (or capped at 9/11), a vote-total or by-rating create fetched,
+// specs 2 fetched, the reasons' order.
+void AskMap() {
+  CHECK(rs::WirePropId(0x20000018) == std::optional<uint16_t>(0x2018));
+  CHECK(rs::WirePropId(0x10000014) == std::optional<uint16_t>(0x1014));
+  CHECK(rs::WirePropId(0x00000005) == std::optional<uint16_t>(0x0005));
+  CHECK(!rs::WirePropId(0x20001018));  // bit 12 set: outside the map
+  CHECK(!rs::WirePropId(0x40000018));  // a wide string: no value
+  CHECK(!rs::WirePropId(0x60000018));  // binary
+  CHECK(!rs::WirePropId(0x80000018));  // top bits 8
+  CHECK(rs::RatingPropOf(0x0F) == std::optional<uint16_t>(0x2018));
+  CHECK(rs::RatingPropOf(0x04) == std::optional<uint16_t>(0x2007));
+  CHECK(!rs::RatingPropOf(0x23));  // not in the table
+  const uint64_t x = 0x0009000000ABCDEFull;
+  rs::BoardAsk a = rs::AskFor(0, x, 10, One(0x0F));
+  CHECK(a.reason.empty() && SameKey(a.key, Key(0x0F, 1, 0, x, 10)));
+  a = rs::AskFor(1, 21, 10, One(0x04));
+  CHECK(a.reason.empty() && SameKey(a.key, Key(0x04, 0, 21, 0, 10)));
+  a = rs::AskFor(2, 31, 3, One(0x0F));
+  CHECK(a.reason.empty() && SameKey(a.key, Key(0x0F, 0, 31, 0, 3)));
+  CHECK(SameKey(rs::AskFor(1, 0x100000005ull, 10, One(0x0F)).key, Key(0x0F, 0, 0xFFFFFFFFu, 0, 10)));  // clamped
+  // rows: 9 and 10 as asked, 11 and 100 -> 10
+  CHECK(SameKey(rs::AskFor(0, x, 9, One(0x0F)).key, Key(0x0F, 1, 0, x, 9)));
+  CHECK(SameKey(rs::AskFor(0, x, 11, One(0x0F)).key, Key(0x0F, 1, 0, x, 10)));
+  CHECK(SameKey(rs::AskFor(0, x, 100, One(0x0F)).key, Key(0x0F, 1, 0, x, 10)));
+  // no fetch, each refused BY its own check (the reason names it, #0810)
+  a = rs::AskFor(3, x, 10, One(0x0F));
+  CHECK(!a.key && a.reason == "by rating");
+  a = rs::AskFor(0, x, 10, {ps16::View{0x0F, {1}}, ps16::View{0x04, {1}}});
+  CHECK(!a.key && a.reason == "specs not 1");
+  a = rs::AskFor(0, x, 10, {});
+  CHECK(!a.key && a.reason == "specs not 1");
+  for (const uint32_t v : {0x12u, 0x13u, 0x14u, 0x15u}) {
+    a = rs::AskFor(1, 1, 10, One(v));
+    CHECK(!a.key && a.reason == "vote totals");
+  }
+  CHECK(rs::AskFor(1, 1, 10, One(0x16)).key.has_value());  // 0x16 (next to the vote totals) is fetched
+  CHECK(rs::AskFor(1, 1, 10, One(0x11)).key.has_value());
+  a = rs::AskFor(1, 1, 10, One(0x23));
+  CHECK(!a.key && a.reason == "no rating column");
+  // the order: by rating before specs, specs before vote totals
+  CHECK(rs::AskFor(3, x, 10, {}).reason == "by rating");
+  CHECK(rs::AskFor(1, 1, 10, {ps16::View{0x12, {1}}, ps16::View{0x12, {1}}}).reason == "specs not 1");
+}
+
+// Item 4 (R148): Get after Put, Stale at 60,000 and not at 59,999 (and across the wrap), the names, the mismatch drop.
+// Wrong versions: > for >= (fresh at 60,000), a signed difference (a stamp past now fresh; an age of 2^31 fresh), a
+// difference that does not wrap (now < stamp read as age 0... or as huge), SanitiseName skipped, a mismatched page kept.
+void BoardsFresh() {
+  rs::Boards b;
+  const rs::BoardKey k = Key(0x0F, 1, 0, 0x0009000000000007ull, 10);
+  CHECK(b.Stale(k, 1000) && !b.Get(k, 1000) && !b.Held(k));  // nothing held
+  const wire::BoardPage page = PageOf(0x0F, 0x2018, 7, {Row(1, 0x0009000000000003ull, "ab-c"),
+                                                        Row(2, 0x0009000000000007ull, "kas umi")});
+  CHECK(b.Put(k, page, 1000));
+  std::optional<wire::BoardPage> got = b.Get(k, 1000);
+  CHECK(got && got->view_id == 0x0F && got->rating_prop == 0x2018 && got->total == 7 && got->rows.size() == 2);
+  if (got && got->rows.size() == 2) {
+    CHECK(got->rows[0].name == "ABC");  // the plan's Step 1
+    CHECK(got->rows[1].name == "KASUMI");
+    CHECK(got->rows[0].rank == 1 && got->rows[0].xuid == 0x0009000000000003ull);
+  }
+  CHECK(!b.Stale(k, 1000 + 59999) && b.Get(k, 1000 + 59999).has_value());
+  CHECK(b.Stale(k, 1000 + 60000) && !b.Get(k, 1000 + 60000));
+  CHECK(b.Held(k));  // stale, still held
+  CHECK(b.Stale(k, 999));  // a stamp newer than now: stale (unsigned difference; R156)
+  CHECK(b.Stale(k, 1000 + 0x80000000u));  // an age of 2^31: stale (a signed difference reads it as negative)
+  // another key (rows 9) is its own page
+  CHECK(b.Stale(Key(0x0F, 1, 0, 0x0009000000000007ull, 9), 1000));
+  CHECK(b.Stale(Key(0x0F, 1, 1, 0x0009000000000007ull, 10), 1000));
+  CHECK(b.Stale(Key(0x0F, 0, 0, 0x0009000000000007ull, 10), 1000));
+  CHECK(b.Stale(Key(0x0F, 1, 0, 0x0009000000000008ull, 10), 1000));
+  // across the uint32 wrap: stamp 0xFFFFFFF0, fresh at +59,999 (now 59,983), stale at +60,000
+  rs::Boards w;
+  CHECK(w.Put(k, page, 0xFFFFFFF0u));
+  CHECK(!w.Stale(k, 0xFFFFFFF0u + 59999u) && w.Get(k, 59983u).has_value());
+  CHECK(w.Stale(k, 0xFFFFFFF0u + 60000u));
+  // a Put over a held key replaces it and restamps
+  CHECK(b.Put(k, PageOf(0x0F, 0x2018, 9, {Row(4, 1, "")}), 70000));
+  got = b.Get(k, 70000);
+  CHECK(got && got->total == 9 && got->rows.size() == 1 && got->rows[0].name == "PLAYER" && b.Pages() == 1);
+  // the mismatch drop: another view, another rating prop (each alone), counted; the held page is unchanged
+  CHECK(!b.Put(k, PageOf(0x0E, 0x2018, 1, {Row(1, 1, "X")}), 70001));
+  CHECK(!b.Put(k, PageOf(0x0F, 0x2015, 1, {Row(1, 1, "X")}), 70002));
+  CHECK(b.counters().dropped == 2 && b.counters().puts == 2);
+  got = b.Get(k, 70003);
+  CHECK(got && got->total == 9);
+  rs::Boards fresh;  // a dropped page leaves nothing behind
+  CHECK(!fresh.Put(k, PageOf(0x0F, 0x2007, 1, {Row(1, 1, "X")}), 5) && !fresh.Held(k) && fresh.Pages() == 0);
+  CHECK(fresh.Put(Key(0x04, 1, 0, 1, 10), PageOf(0x04, 0x2007, 1, {Row(1, 1, "X")}), 5));  // 0x04's own: kept
+  // MarkStale(view): that view's pages stale (and Get none), another view's fresh
+  rs::Boards m;
+  const rs::BoardKey k4 = Key(0x04, 1, 0, 7, 10);
+  CHECK(m.Put(k, page, 100) && m.Put(k4, PageOf(0x04, 0x2007, 1, {Row(1, 7, "A")}), 100));
+  m.MarkStale(0x0F);
+  CHECK(m.Stale(k, 100) && !m.Get(k, 100) && m.Held(k));
+  CHECK(!m.Stale(k4, 100) && m.Get(k4, 100).has_value());
+  CHECK(m.Put(k, page, 200) && !m.Stale(k, 200));  // a new Put clears the mark
+}
+
+// Item 4 (R148): at most 32 pages, the oldest STAMP evicted (the stamps are not in insertion order, so evicting the first
+// inserted differs); at most 8 wants; a key wanted or in flight refused. Wrong versions: 31 or 33, the first inserted
+// evicted, a replace counted as an eviction, a 9th want taken, a duplicate want or an in-flight key queued again.
+void BoardsBounds() {
+  rs::Boards b;
+  // 32 keys (start ranks 1..32), stamps 5000 + i except key 7 stamped 10 (the oldest), key 1 stamped 9000 (the newest)
+  for (uint32_t i = 1; i <= 32; ++i) {
+    const uint32_t stamp = i == 7 ? 10u : i == 1 ? 9000u : 5000u + i;
+    CHECK(b.Put(Key(0x0F, 0, i, 0, 10), PageOf(0x0F, 0x2018, 1, {Row(i, i, "A")}), stamp));
+  }
+  CHECK(b.Pages() == 32 && b.counters().evicted == 0);  // the 32nd evicts nothing
+  CHECK(b.Put(Key(0x0F, 0, 7, 0, 10), PageOf(0x0F, 0x2018, 1, {Row(7, 7, "A")}), 9100));  // a replace: no eviction
+  CHECK(b.Pages() == 32 && b.counters().evicted == 0);
+  // now key 2 (stamp 5002) is the oldest
+  CHECK(b.Put(Key(0x0F, 0, 33, 0, 10), PageOf(0x0F, 0x2018, 1, {Row(33, 33, "A")}), 9200));
+  CHECK(b.Pages() == 32 && b.counters().evicted == 1);
+  CHECK(!b.Held(Key(0x0F, 0, 2, 0, 10)));
+  CHECK(b.Held(Key(0x0F, 0, 1, 0, 10)) && b.Held(Key(0x0F, 0, 7, 0, 10)) && b.Held(Key(0x0F, 0, 3, 0, 10)) &&
+        b.Held(Key(0x0F, 0, 33, 0, 10)));
+  // across the wrap: a stamp just before the wrap is older than one just after it
+  rs::Boards w;
+  for (uint32_t i = 1; i <= 32; ++i) w.Put(Key(0x0F, 0, i, 0, 10), PageOf(0x0F, 0x2018, 1, {}), 10u + i);
+  w.Put(Key(0x0F, 0, 5, 0, 10), PageOf(0x0F, 0x2018, 1, {}), 0xFFFFFFF0u);  // key 5: before the wrap, oldest at now 50
+  for (uint32_t i = 1; i <= 32; ++i)
+    if (i != 5) w.Put(Key(0x0F, 0, i, 0, 10), PageOf(0x0F, 0x2018, 1, {}), 20u + i);
+  w.Put(Key(0x0F, 0, 40, 0, 10), PageOf(0x0F, 0x2018, 1, {}), 60);
+  CHECK(!w.Held(Key(0x0F, 0, 5, 0, 10)) && w.Held(Key(0x0F, 0, 1, 0, 10)) && w.Pages() == 32);
+
+  // wants
+  rs::Boards q;
+  for (uint32_t i = 1; i <= 8; ++i) CHECK(q.Want(Key(0x0F, 0, i, 0, 10)));
+  CHECK(!q.Want(Key(0x0F, 0, 9, 0, 10)));   // a 9th waits: refused
+  CHECK(!q.Want(Key(0x0F, 0, 3, 0, 10)));   // already wanted
+  CHECK(q.counters().wants_refused == 2);
+  CHECK(SameKey(q.NextWant(), Key(0x0F, 0, 1, 0, 10)));  // the oldest want first
+  CHECK(q.InFlight() == 1);
+  CHECK(!q.Want(Key(0x0F, 0, 1, 0, 10)));   // in flight: refused
+  CHECK(q.Want(Key(0x0F, 0, 9, 0, 10)));    // 7 wait now: the 8th is taken (in flight is not counted)
+  CHECK(!q.Want(Key(0x0F, 0, 10, 0, 10)));
+  q.Done(Key(0x0F, 0, 1, 0, 10));
+  CHECK(q.InFlight() == 0);
+  CHECK(!q.Want(Key(0x0F, 0, 11, 0, 10)));  // still 8 waiting
+  CHECK(SameKey(q.NextWant(), Key(0x0F, 0, 2, 0, 10)));
+  CHECK(q.Want(Key(0x0F, 0, 1, 0, 10)));    // done: wanted again
+  CHECK(q.counters().wants_refused == 5);
+  rs::Boards e;
+  CHECK(!e.NextWant().has_value() && e.InFlight() == 0);
+}
+
+// Item 7 (R150): the guest rows of a page. Oracles: FromWireProp's map (0x2018 type 2 raw 0x80 0x25 -> p20000018 =
+// 9600; 0x0005 type 1 -> p00000005), rp_stats.h's table for 0x0F (column 1 = p00000005 type 0, 65534 = p20000018,
+// column 2 = p20000015 type 2). Wrong versions: rows by position not by xuid, the page rank replaced by RowFromRecord's 1,
+// a refused prop kept or not counted, the name dropped, a duplicate xuid answered twice from its first row.
+void GuestRowsOfPage() {
+  const wire::Prop gp = P(0x2018, 2, {0x80, 0x25, 0, 0, 0, 0, 0, 0});  // 9600
+  const wire::Prop c1 = P(0x0005, 1, {0x07, 0, 0, 0, 0, 0, 0, 0});     // column 1: 7
+  const wire::Prop bad = P(0x2015, 1, {1, 0, 0, 0, 0, 0, 0, 0});       // type 1 for a type 2 id: refused
+  const wire::Prop c2 = P(0x2015, 2, {3, 0, 0, 0, 0, 0, 0, 0});        // column 2: 3
+  const wire::BoardPage page =
+      PageOf(0x0F, 0x2018, 40, {Row(12, 0x0009000000000005ull, "ABC", {gp, c1, bad}),
+                                Row(11, 0x0009000000000009ull, "DEF", {c2}),
+                                Row(13, 0x0009000000000005ull, "GHI", {})});  // the same xuid again, no prop
+  uint32_t skipped = 0;
+  const rs::GuestPage g = rs::GuestRows(page, &skipped);
+  CHECK(skipped == 1);
+  CHECK((g.ids == std::vector<uint64_t>{0x0009000000000005ull, 0x0009000000000009ull, 0x0009000000000005ull}));
+  CHECK(static_cast<bool>(g.rows));
+  if (!g.rows) return;
+  std::optional<ps16::StoredRow> r = g.rows(0x0F, 0x0009000000000005ull, {1, 2});
+  CHECK(r && r->rank == 12 && r->rating == 9600 && r->name == "ABC" && r->columns.size() == 2);
+  if (r && r->columns.size() == 2) {
+    CHECK(r->columns[0].id == 1 && r->columns[0].type == 0 && r->columns[0].value == 0x0000000700000000ull);
+    CHECK(r->columns[1].id == 2 && r->columns[1].type == ps16::kTypeUnset);  // the refused prop is not held
+  }
+  r = g.rows(0x0F, 0x0009000000000009ull, {1, 2});
+  CHECK(r && r->rank == 11 && r->rating == 0 && r->name == "DEF" && r->columns.size() == 2);
+  if (r && r->columns.size() == 2) CHECK(r->columns[1].type == 2 && r->columns[1].value == 3);
+  // the second row of xuid ...05: its own (rank 13, no prop: rating 0, no column, the name)
+  r = g.rows(0x0F, 0x0009000000000005ull, {1, 2});
+  CHECK(r && r->rank == 13 && r->rating == 0 && r->name == "GHI" && r->columns.empty());
+  CHECK(!g.rows(0x0F, 0x0009000000000005ull, {1, 2}));  // each page row once
+  CHECK(!g.rows(0x0F, 0x0009000000000001ull, {1, 2}));  // not on the page
+  // another view than the page's: no row
+  const rs::GuestPage h = rs::GuestRows(page, nullptr);
+  CHECK(h.rows && !h.rows(0x0E, 0x0009000000000009ull, {1, 2}));
+}
+
 }  // namespace
 
 int main() {
   DefaultStops();
+  AskMap();
+  BoardsFresh();
+  BoardsBounds();
+  GuestRowsOfPage();
   StandInLine();
   IdMap();
   FromWire();
