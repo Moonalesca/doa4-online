@@ -24,8 +24,11 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -104,6 +107,13 @@ struct Appended {
   std::shared_ptr<const Source> data;
 };
 
+// An entry whose first read the VFS logs: a replaced one, or an appended one (placeholder = no data, the 16 x 0x77).
+struct FirstRead {
+  uint32_t entry = 0;
+  bool appended = false;
+  bool placeholder = false;
+};
+
 class Overlay {
  public:
   // The combined archive, or null with *error (error may be null). Entry original_count + i is
@@ -130,6 +140,8 @@ class Overlay {
   uint64_t entry_size(uint32_t i) const { return entry_sizes_[i]; }
   // The replaced entry whose bytes hold `offset`, or -1.
   int ReplacedEntryAt(uint64_t offset) const;
+  // The replaced or appended entry whose bytes hold `offset`, or nothing (a retail entry, the header, padding, names).
+  std::optional<FirstRead> NotedEntryAt(uint64_t offset) const;
 
  private:
   Overlay() = default;
@@ -140,6 +152,8 @@ class Overlay {
     uint64_t source_offset = 0;
     const std::vector<uint8_t>* bytes = nullptr;  // copy from memory, or (both null) zeros
     int replaced_entry = -1;
+    int appended_entry = -1;  // its archive entry number, for an appended entry
+    bool placeholder = false;
   };
   const Segment* Find(uint64_t offset) const;
 
@@ -154,5 +168,20 @@ class Overlay {
   std::vector<uint64_t> entry_sizes_;
   uint64_t size_ = 0;
 };
+
+// The first-read log of one VFS entry (doa4_afs_vfs.cpp keeps one per device and archive): Note returns the replaced
+// or appended entry a read at `offset` starts in, the first time only; nothing for anything else. Thread-safe.
+class FirstReads {
+ public:
+  std::optional<FirstRead> Note(const Overlay& overlay, uint64_t offset);
+
+ private:
+  std::mutex mutex_;
+  std::set<uint32_t> seen_;
+};
+
+// The log line's text after "read: ": a replaced entry's label or "?"; "appended" and the label when there is one;
+// "appended placeholder".
+std::string FirstReadText(const FirstRead& read, const std::map<uint32_t, std::string>& labels);
 
 }  // namespace doa4::afs

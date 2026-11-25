@@ -240,7 +240,8 @@ std::shared_ptr<const Overlay> Overlay::Build(std::shared_ptr<const Source> orig
   for (uint32_t i = 0; i < total; ++i) {
     const uint64_t start = o->entry_offsets_[i], length = o->entry_sizes_[i];
     if (i >= n) {
-      add({start, length, added[i - n] ? added[i - n] : o->placeholder_.get(), 0, nullptr, -1});
+      add({start, length, added[i - n] ? added[i - n] : o->placeholder_.get(), 0, nullptr, -1, int(i),
+           added[i - n] == nullptr});
     } else if (by_entry[i]) {
       add({start, length, by_entry[i], 0, nullptr, int(i)});
     } else {
@@ -287,6 +288,29 @@ bool Overlay::Read(uint64_t offset, void* dst, size_t n) const {
 int Overlay::ReplacedEntryAt(uint64_t offset) const {
   const Segment* s = Find(offset);
   return s ? s->replaced_entry : -1;
+}
+
+std::optional<FirstRead> Overlay::NotedEntryAt(uint64_t offset) const {
+  const Segment* s = Find(offset);
+  if (!s) return std::nullopt;
+  if (s->replaced_entry >= 0) return FirstRead{uint32_t(s->replaced_entry), false, false};
+  if (s->appended_entry >= 0) return FirstRead{uint32_t(s->appended_entry), true, s->placeholder};
+  return std::nullopt;
+}
+
+std::optional<FirstRead> FirstReads::Note(const Overlay& overlay, uint64_t offset) {
+  const std::optional<FirstRead> read = overlay.NotedEntryAt(offset);
+  if (!read) return std::nullopt;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!seen_.insert(read->entry).second) return std::nullopt;
+  return read;
+}
+
+std::string FirstReadText(const FirstRead& read, const std::map<uint32_t, std::string>& labels) {
+  const auto it = labels.find(read.entry);
+  if (!read.appended) return it == labels.end() ? std::string("?") : it->second;
+  if (read.placeholder) return "appended placeholder";
+  return it == labels.end() ? std::string("appended") : "appended " + it->second;
 }
 
 }  // namespace doa4::afs

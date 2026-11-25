@@ -10,6 +10,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -722,6 +724,53 @@ static void TestAppendOver4GiB() {
   CHECK(o->Read(8 + 8 * 43, word, 4) && Get32(std::vector<uint8_t>(word, word + 4), 0) == 0x3FFEE800u);
 }
 
+// The first-read log (ruling C29). doa4_afs_vfs.cpp's OverlayEntry::NoteRead (one per device and archive) asks its
+// FirstReads which entry a read's offset starts in and logs "[doa4][AFS] <archive> entry <n> read: <FirstReadText>
+// via <device>" the first time only. That VFS file needs the SDK and no host runner builds it, so this test drives the
+// seam it calls: FirstReads::Note and FirstReadText.
+// Layout (three-entry archive, e1 replaced by 5000 bytes, two appends: 5000 bytes and the placeholder): e0 0x800/100,
+// e1 0x1000/5000, e2 0x2800/10, e3 0x3000/5000, e4 0x4800/16, names 0x5000.
+static void TestFirstReads() {
+  const std::vector<uint8_t> x = Bytes(20, 5000);
+  std::string error;
+  const auto o = Overlay::Build(Mem(ThreeEntryArchive()), {{1, Mem(Bytes(9, 5000))}}, {{Mem(x)}, {nullptr}}, &error);
+  CHECK(o != nullptr);
+  if (!o) return;
+  CHECK(o->entry_offset(3) == 0x3000 && o->entry_offset(4) == 0x4800);
+  FirstReads reads;
+  // Retail entries, the header, padding and the name table: never reported (excludes reporting every entry).
+  for (uint64_t at : {uint64_t(0), uint64_t(0x800), uint64_t(0x2800), uint64_t(0x3000 + 5000), uint64_t(0x5000)}) {
+    CHECK(!reads.Note(*o, at).has_value());
+  }
+  CHECK(!reads.Note(*o, 0x800).has_value());  // a retail entry's second read: still nothing
+  // An appended entry with data: reported once, by its archive entry number, as appended (excludes numbering from the
+  // append list, and reporting it as replaced).
+  const std::optional<FirstRead> a = reads.Note(*o, 0x3000 + 10);
+  CHECK(a.has_value() && a->entry == 3 && a->appended && !a->placeholder);
+  CHECK(!reads.Note(*o, 0x3000).has_value());         // once
+  CHECK(!reads.Note(*o, 0x3000 + 4999).has_value());  // once, whatever the offset inside it
+  // The placeholder: reported once, as appended and as the placeholder.
+  const std::optional<FirstRead> p = reads.Note(*o, 0x4800);
+  CHECK(p.has_value() && p->entry == 4 && p->appended && p->placeholder);
+  CHECK(!reads.Note(*o, 0x4800 + 15).has_value());
+  // A replaced entry: reported once, not as appended (today's behaviour).
+  const std::optional<FirstRead> r = reads.Note(*o, 0x1000);
+  CHECK(r.has_value() && r->entry == 1 && !r->appended && !r->placeholder);
+  CHECK(!reads.Note(*o, 0x1000 + 100).has_value());
+  // Once per FirstReads (the VFS keeps one per device and archive): a second one reports entry 3 again.
+  FirstReads other;
+  const std::optional<FirstRead> again = other.Note(*o, 0x3000);
+  CHECK(again.has_value() && again->entry == 3 && again->appended);
+  // The text after "read: ". A replaced entry: its label or "?", as before. An appended one says "appended", then its
+  // label when it has one; the placeholder says "appended placeholder".
+  const std::map<uint32_t, std::string> labels{{1, "suit A"}, {3, "suit B"}};
+  CHECK(FirstReadText(FirstRead{1, false, false}, labels) == "suit A");
+  CHECK(FirstReadText(FirstRead{2, false, false}, labels) == "?");
+  CHECK(FirstReadText(FirstRead{3, true, false}, labels) == "appended suit B");
+  CHECK(FirstReadText(FirstRead{5, true, false}, labels) == "appended");
+  CHECK(FirstReadText(FirstRead{4, true, true}, labels) == "appended placeholder");
+}
+
 // The Source contract on both sources, and FileSource's share mode: while one is open nobody can
 // write to the file or delete it (a checked file cannot change under the game); once it is closed
 // both are possible again, which is the control for the first half.
@@ -822,6 +871,7 @@ int main() {
   TestAppendMovesEntry0();
   TestAppendLimits();
   TestAppendOver4GiB();
+  TestFirstReads();
   TestSources();
   RealArchive();
   if (g_failures) {
