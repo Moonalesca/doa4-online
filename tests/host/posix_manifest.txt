@@ -112,6 +112,6 @@ vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 !suits | windows header: tests/host/suits_host_test.cpp:33 windows.h
 !suits_labels | windows header: tests/host/suits_labels_host_test.cpp:29 windows.h
 !teleport_light | other: multi-step build (3 compile lines)
-!toml_upsert |needs the SDK: ../rexglue-sdk/thirdparty/tomlplusplus/include
+!toml_upsert | needs the SDK: ../rexglue-sdk/thirdparty/tomlplusplus/include
 !updater | windows header: tests/host/updater_host_test.cpp:13 windows.h
 !xdvdfs | windows header: tests/host/xdvdfs_host_test.cpp:7 windows.h

@@ -1,7 +1,8 @@
 // Host test for src/doa4_teleport_light.h: Alpha-152's teleport light in her colour costume's colour (plan Part C, Task 4).
 // The pure logic the two hooks call: finding efc0's two light textures (FindEfcLight, DecodeDescriptor), building and
 // checking a light set in a guest block (BuildLightSet, SetIntact, RewriteLightSet), the set store (SetStore), the
-// fighter scope (FighterScope), the recipe for a fighter (RecipeIndexFor) and the swap decision (Replacement); plus
+// fighter scope (FighterScope), the recipe for a fighter (RecipeIndexFor, RecipeForIndex) and the swap decision
+// (Replacement: the descriptor, the store's place and set); plus
 // alpha_colours::RowName(const Rows&, model). All on synthetic guest bytes (a map; unset bytes read 0): no byte of any
 // game file is in this file. Built and run by run_teleport_light_test.bat. Each test prints "-- <name>" when it starts;
 // the last lines are GREEN-SITES and RED-SITES (check lines that ran without and with a failure: the mutation probe
@@ -313,7 +314,8 @@ static void TestFindRefuses() {
   {
     Fake f;  // nothing laid at all: the root reads 0
     std::string why;
-    CKF(!tl::FindEfcLight(f.g, &why) && Has(why, "chain"), "empty memory: why '%s'", why.c_str());
+    const bool found = tl::FindEfcLight(f.g, &why).has_value();
+    CKF(!found && Has(why, "chain"), "empty memory: why '%s'", why.c_str());
   }
 }
 
@@ -338,8 +340,11 @@ static void TestBuildLayout() {
       f.guarded.push_back({src_data[k], src_data[k] + uint32_t(src_bytes[k].size())});
     }
     tl::LightSet s{};
+    const size_t writes_before = f.writes;
     const bool ok = tl::BuildLightSet(f.g, *e, cg::kAlphaBlue, kSetVa, kSetPhys, &s, &why);
     CKF(ok, "order %d: refused: %s", order, why.c_str());
+    // the contract's writes, each once: the 0x6000 data bytes and the two 40-byte descriptors
+    CKF(f.writes - writes_before == 0x6000 + 2 * 40, "order %d: %zu writes", order, f.writes - writes_before);
     CKF(s.desc[0] == kSetVa + 0x6000 && s.desc[1] == kSetVa + 0x6040, "order %d: desc %08x %08x", order, s.desc[0],
         s.desc[1]);
     // data by SIZE: the 128x128 texture's at +0x0000, the 128x256's at +0x2000, whichever of tex[0] / tex[1] it is
@@ -379,19 +384,20 @@ static void TestBuildLayout() {
   CKF(e.has_value(), "refusal fixture: %s", why.c_str());
   if (!e) return;
   tl::LightSet s{};
+  // (each call is its own statement: a check's message arguments may be evaluated before its condition, #0811)
   const size_t w0 = f.writes;
-  CKF(!tl::BuildLightSet(f.g, *e, cg::kAlphaBlue, kSetVa + 0x800, kSetPhys + 0x800, &s, &why) &&
-          Has(why, "not 4 KiB aligned") && f.writes == w0,
-      "an unaligned set address: why '%s', %zu writes", why.c_str(), f.writes - w0);
+  bool ok = tl::BuildLightSet(f.g, *e, cg::kAlphaBlue, kSetVa + 0x800, kSetPhys + 0x800, &s, &why);
+  CKF(!ok && Has(why, "not 4 KiB aligned") && f.writes == w0, "an unaligned set address: why '%s', %zu writes",
+      why.c_str(), f.writes - w0);
   tl::EfcLight twice = *e;
   twice.tex[1] = twice.tex[0];
   why.clear();
-  CKF(!tl::BuildLightSet(f.g, twice, cg::kAlphaBlue, kSetVa, kSetPhys, &s, &why) && Has(why, "sizes") && f.writes == w0,
-      "128x128 twice: why '%s', %zu writes", why.c_str(), f.writes - w0);
+  ok = tl::BuildLightSet(f.g, twice, cg::kAlphaBlue, kSetVa, kSetPhys, &s, &why);
+  CKF(!ok && Has(why, "sizes") && f.writes == w0, "128x128 twice: why '%s', %zu writes", why.c_str(), f.writes - w0);
   why.clear();
-  CKF(!tl::BuildLightSet(f.g, *e, cg::AlphaRecipe{361.0, 0.3, 1.2}, kSetVa, kSetPhys, &s, &why) && Has(why, "recolour") &&
-          f.writes == w0,
-      "a recipe outside the domain: why '%s', %zu writes", why.c_str(), f.writes - w0);
+  ok = tl::BuildLightSet(f.g, *e, cg::AlphaRecipe{361.0, 0.3, 1.2}, kSetVa, kSetPhys, &s, &why);
+  CKF(!ok && Has(why, "recolour") && f.writes == w0, "a recipe outside the domain: why '%s', %zu writes", why.c_str(),
+      f.writes - w0);
 }
 
 static void TestSetIntact() {
@@ -403,7 +409,8 @@ static void TestSetIntact() {
   CKF(e.has_value(), "fixture: %s", why.c_str());
   if (!e) return;
   tl::LightSet s{};
-  CKF(tl::BuildLightSet(f.g, *e, cg::kAlphaLilac, kSetVa, kSetPhys, &s, &why), "build: %s", why.c_str());
+  const bool built = tl::BuildLightSet(f.g, *e, cg::kAlphaLilac, kSetVa, kSetPhys, &s, &why);
+  CKF(built, "build: %s", why.c_str());
   CK(tl::SetIntact(f.g, s, kSetVa));
   const uint32_t d0 = kSetVa + 0x6000, d1 = kSetVa + 0x6040;
   // one byte changed, the check, the byte put back (each from the intact set)
@@ -453,7 +460,8 @@ static void TestSetIntact() {
   const uint32_t bind1 = f.Get32(d1);
   CK(!tl::SetIntact(f.g, s, kSetVa));
   const size_t w0 = f.writes;
-  CKF(tl::RewriteLightSet(f.g, *e, cg::kAlphaLilac, kSetVa, s, &why), "rewrite: %s", why.c_str());
+  const bool rewritten = tl::RewriteLightSet(f.g, *e, cg::kAlphaLilac, kSetVa, s, &why);
+  CKF(rewritten, "rewrite: %s", why.c_str());
   CK(tl::SetIntact(f.g, s, kSetVa));
   CKF(f.GetBytes(kSetVa, 0x6000) == built_data, "the rewrite did not put the data back");
   CKF(f.Get32(d0) == (built0 | 0x00500000u), "desc 0 +0 after the rewrite %08x (want %08x: type back, bind count kept)",
@@ -464,6 +472,45 @@ static void TestSetIntact() {
           f.GetBytes(d1 + 8, 32) == Bytes(s.built_desc[1].begin() + 8, s.built_desc[1].end()),
       "+8..+39 not put back");
   CKF(f.writes > w0 && f.guarded_writes == 0, "%zu writes, %zu into a source range", f.writes - w0, f.guarded_writes);
+}
+
+static void TestRewriteRefusals() {
+  Group("RewriteRefusals");
+  // ruling TC40: every refusal of RewriteLightSet by its own reason, nothing written
+  Fake f;
+  Lay(f, Layout());
+  std::string why;
+  const std::optional<tl::EfcLight> e = tl::FindEfcLight(f.g, &why);
+  CKF(e.has_value(), "fixture: %s", why.c_str());
+  if (!e) return;
+  tl::LightSet s{};
+  const bool built = tl::BuildLightSet(f.g, *e, cg::kAlphaRed, kSetVa, kSetPhys, &s, &why);
+  CKF(built, "build: %s", why.c_str());
+  f.Put8(kSetVa + 0x1234, uint8_t(f.Get8(kSetVa + 0x1234) ^ 0x5A));  // damage: the set is not intact
+  CK(!tl::SetIntact(f.g, s, kSetVa));
+  // (each call is its own statement: a check's message arguments may be evaluated before its condition, #0811)
+  const size_t w0 = f.writes;
+  why.clear();
+  bool ok = tl::RewriteLightSet(f.g, *e, cg::kAlphaRed, kSetVa + 0x800, s, &why);
+  CKF(!ok && Has(why, "not 4 KiB aligned") && f.writes == w0, "rewrite, an unaligned set address: why '%s', %zu writes",
+      why.c_str(), f.writes - w0);
+  tl::EfcLight twice = *e;
+  twice.tex[1] = twice.tex[0];
+  why.clear();
+  ok = tl::RewriteLightSet(f.g, twice, cg::kAlphaRed, kSetVa, s, &why);
+  CKF(!ok && Has(why, "sizes") && f.writes == w0, "rewrite, 128x128 twice: why '%s', %zu writes", why.c_str(),
+      f.writes - w0);
+  why.clear();
+  ok = tl::RewriteLightSet(f.g, *e, cg::AlphaRecipe{361.0, 0.3, 1.2}, kSetVa, s, &why);
+  CKF(!ok && Has(why, "recolour") && f.writes == w0, "rewrite, a recipe outside the domain: why '%s', %zu writes",
+      why.c_str(), f.writes - w0);
+  // efc0's data changed since the build (one index byte of texture B: its recolour differs): refused, nothing written
+  f.Put8(kDataB + 8 * 10 + 5, uint8_t(f.Get8(kDataB + 8 * 10 + 5) ^ 0x0F));
+  why.clear();
+  ok = tl::RewriteLightSet(f.g, *e, cg::kAlphaRed, kSetVa, s, &why);
+  CKF(!ok && Has(why, "source changed") && f.writes == w0, "rewrite, source changed: why '%s', %zu writes", why.c_str(),
+      f.writes - w0);
+  CK(!tl::SetIntact(f.g, s, kSetVa));
 }
 
 // ---- fighters, rows and the store ----
@@ -516,19 +563,31 @@ struct World {
   ac::Rows rows = FullRows();
   tl::SetStore store;
   std::vector<std::array<uint32_t, 4>> builds;  // (recipe, set index, tex[0].desc, tex[1].desc) per build call
+  std::vector<tl::LightSet> wrote;              // the set each build call wrote
   bool build_ok = true;
   std::function<bool(const tl::EfcLight&, uint32_t, uint32_t, tl::LightSet*)> build =
       [this](const tl::EfcLight& e, uint32_t recipe, uint32_t index, tl::LightSet* out) {
         builds.push_back({recipe, index, e.tex[0].desc, e.tex[1].desc});
         out->desc[0] = kBlockVa + 0x7000 * index + 0x6000;
         out->desc[1] = out->desc[0] + 0x40;
-        out->data_hash = recipe;
+        out->data_hash = 0xABC00000ull + 16 * recipe + index;
+        out->built_desc[0].fill(uint8_t(0x10 + index));
+        out->built_desc[1].fill(uint8_t(0x20 + recipe));
+        wrote.push_back(*out);
         return build_ok;
       };
-  std::optional<uint32_t> Swap(uint32_t lr, int fighter, const tl::EfcLight& e = Efc()) {
+  std::optional<tl::Swap> SwapFull(uint32_t lr, int fighter, const tl::EfcLight& e = Efc()) {
     return tl::Replacement(f.g, lr, kR5, fighter, e, rows, store, build);
   }
+  // the descriptor of the swap (Replacement's desc), or none
+  std::optional<uint32_t> Swap(uint32_t lr, int fighter, const tl::EfcLight& e = Efc()) {
+    const std::optional<tl::Swap> s = SwapFull(lr, fighter, e);
+    return s ? std::optional<uint32_t>(s->desc) : std::nullopt;
+  }
 };
+static bool SameSet(const tl::LightSet& a, const tl::LightSet& b) {
+  return a.desc[0] == b.desc[0] && a.desc[1] == b.desc[1] && a.data_hash == b.data_hash && a.built_desc == b.built_desc;
+}
 static uint32_t SetDesc(uint32_t index, int k) { return kBlockVa + 0x7000 * index + 0x6000 + 0x40 * uint32_t(k); }
 
 static void TestResolveFollowsModel() {
@@ -870,6 +929,50 @@ static void TestRecipeIndexSlots() {
   CK(!tl::RecipeIndexFor(w.f.g, 0, w.rows).has_value());
 }
 
+static void TestSwapCarriesStoreSet() {
+  Group("SwapCarriesStoreSet");
+  // ruling TC41: Replacement gives the store's place and its copy of the set, for the hook's D9 check
+  World w;
+  SetPlayerSlot(w.f, 0, 0);
+  SetPlayerSlot(w.f, 1, 1);
+  SetLoadRow(w.f, 0, 16, kRed);
+  SetLoadRow(w.f, 1, 16, kLilac);
+  SetList(w.f, kDescA);
+  const std::optional<tl::Swap> a = w.SwapFull(kCallA, 0);  // the first key: place 0
+  SetList(w.f, kDescB);
+  const std::optional<tl::Swap> b = w.SwapFull(kCallB, 1);  // the second key: place 1
+  const std::optional<tl::Swap> again = w.SwapFull(kCallB, 0);  // the first key again, from the store
+  CKF(w.wrote.size() == 2, "%zu builds", w.wrote.size());
+  if (w.wrote.size() != 2) return;
+  CKF(a && a->set_index == 0 && a->desc == SetDesc(0, 0) && SameSet(a->set, w.wrote[0]), "first: index %u",
+      a ? a->set_index : 99u);
+  CKF(b && b->set_index == 1 && b->desc == SetDesc(1, 1) && SameSet(b->set, w.wrote[1]), "second: index %u",
+      b ? b->set_index : 99u);
+  CKF(again && again->set_index == 0 && again->desc == SetDesc(0, 1) && SameSet(again->set, w.wrote[0]),
+      "first again: index %u", again ? again->set_index : 99u);
+  CK(!SameSet(w.wrote[0], w.wrote[1]));  // fixture: the two builds wrote different sets
+}
+
+static void TestRecipeForIndex() {
+  Group("RecipeForIndexFromSlots");
+  // the inverse of RecipeIndexFor's index over the real colour_costumes::Slots() rows of character 16
+  uint32_t i = 0;
+  for (const cc::SlotDef& d : cc::Slots()) {
+    if (d.character != 16) continue;
+    const std::optional<cg::AlphaRecipe> want = cg::AlphaRecipeFor(d.name), got = tl::RecipeForIndex(i);
+    CKF(want && got && got->hue == want->hue && got->spread == want->spread && got->sat == want->sat, "%u (%s)", i,
+        d.name);
+    ++i;
+  }
+  CKF(!tl::RecipeForIndex(i).has_value() && !tl::RecipeForIndex(0xFFFFFFFFu).has_value(), "past the %u rows", i);
+  // D1's order, by hand: red 0, blue 1, lilac 2
+  const cg::AlphaRecipe pins[3] = {cg::kAlphaRed, cg::kAlphaBlue, cg::kAlphaLilac};
+  for (uint32_t k = 0; k < 3; ++k) {
+    const std::optional<cg::AlphaRecipe> got = tl::RecipeForIndex(k);
+    CKF(got && got->hue == pins[k].hue && got->sat == pins[k].sat, "index %u", k);
+  }
+}
+
 static void TestRowNameRows() {
   Group("RowNameRows");
   ac::Rows r = FullRows();
@@ -931,6 +1034,9 @@ int main() {
   RunGroup(TestScopeThrow, "FighterScopeRestoresOnThrow");
   RunGroup(TestRecipeIndexSlots, "RecipeIndexFromSlots");
   RunGroup(TestRowNameRows, "RowNameRows");
+  RunGroup(TestRewriteRefusals, "RewriteRefusals");
+  RunGroup(TestSwapCarriesStoreSet, "SwapCarriesStoreSet");
+  RunGroup(TestRecipeForIndex, "RecipeForIndexFromSlots");
   PrintSites();
   std::printf("teleport_light: %d checks run\n", g_checks);
   if (g_failures) {

@@ -129,12 +129,11 @@ inline uint32_t Be(const std::array<uint8_t, kDescCopyBytes>& d, uint32_t at) {
 inline void SetBe(std::array<uint8_t, kDescCopyBytes>& d, uint32_t at, uint32_t v) {
   for (uint32_t i = 0; i < 4; ++i) d[at + i] = uint8_t(v >> (24 - 8 * i));
 }
+inline constexpr uint64_t kFnvBasis = 0xCBF29CE484222325ull;
+inline uint64_t Fnv1a64Step(uint64_t h, uint8_t v) { return (h ^ v) * 0x100000001B3ull; }
 inline uint64_t Fnv1a64(const GuestBytes& g, uint32_t at, uint32_t n) {
-  uint64_t h = 0xCBF29CE484222325ull;
-  for (uint32_t i = 0; i < n; ++i) {
-    h ^= g.Read(at + i);
-    h *= 0x100000001B3ull;
-  }
+  uint64_t h = kFnvBasis;
+  for (uint32_t i = 0; i < n; ++i) h = Fnv1a64Step(h, g.Read(at + i));
   return h;
 }
 // A byte written only when it differs (the rewrite: a word the game may read meanwhile is never rewritten needlessly).
@@ -276,8 +275,9 @@ inline bool SetIntact(const GuestBytes& g, const LightSet& s, uint32_t set_va) {
 // The rewrite after a failed SetIntact (ruling TC36): the data copied and recoloured from the source again (as
 // BuildLightSet does), and per descriptor +8..+39 and +0's bits outside kGameWrittenMask0 from s.built_desc; the bind
 // count bits as they are now and +4 are never written (a device stage slot may still hold the descriptor). Only bytes
-// that differ are written; never a source byte. False (+ *why) and nothing written when BuildLightSet would refuse. When
-// efc0's data changed since the build, the data written is the new recolour and SetIntact stays false.
+// that differ are written; never a source byte. False (+ *why) and nothing written when BuildLightSet would refuse, and
+// when the copies made now do not hash to s.data_hash ("source changed": efc0's data is no longer what the set was built
+// from, and rewriting it would put bytes in the set that were never built; plan D9's invariant, ruling TC40).
 inline bool RewriteLightSet(const GuestBytes& g, const EfcLight& efc, const colourgen::AlphaRecipe& r, uint32_t set_va,
                             const LightSet& s, std::string* why) {
   if ((set_va & 0xFFFu) != 0) {
@@ -286,6 +286,13 @@ inline bool RewriteLightSet(const GuestBytes& g, const EfcLight& efc, const colo
   }
   detail::Copies c;
   if (!detail::MakeCopies(g, efc, r, &c, why)) return false;
+  uint64_t h = detail::kFnvBasis;
+  for (int slot = 0; slot < 2; ++slot)
+    for (uint8_t v : c.data[slot]) h = detail::Fnv1a64Step(h, v);
+  if (h != s.data_hash) {
+    detail::SetWhy(why, "light set: source changed since the build (the data no longer hashes to the built set's)");
+    return false;
+  }
   for (int slot = 0; slot < 2; ++slot)
     for (uint32_t i = 0; i < c.data[slot].size(); ++i)
       detail::WriteIfDiffers(g, set_va + kDataOffset[slot] + i, c.data[slot][i]);
@@ -309,14 +316,20 @@ struct SetKey {
 // place's index) the first time the key is asked for; a build that fails (or throws) marks its place failed, and that
 // key gets nullopt from then on, never a second build. A key that finds no free place gets nullopt and sets Full(). A
 // built set is never built again (D9's rewrite writes the same bytes, outside the store). One mutex: a second caller of a
-// key being built waits and gets the same set. `build` runs under it and must not call Get.
+// key being built waits and gets the same set. `build` runs under it and must not call Get. When a set is returned and
+// index_out is given, *index_out is its place's index (the set's address is the block's + kSetStride * index).
 class SetStore {
  public:
   using Build = std::function<bool(uint32_t set_index, LightSet* out)>;
-  std::optional<LightSet> Get(const SetKey& key, const Build& build) {
+  std::optional<LightSet> Get(const SetKey& key, const Build& build, uint32_t* index_out = nullptr) {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (const Place& p : places_)
-      if (p.key == key) return p.built ? std::optional<LightSet>(p.set) : std::nullopt;
+    for (uint32_t i = 0; i < places_.size(); ++i) {
+      const Place& p = places_[i];
+      if (!(p.key == key)) continue;
+      if (!p.built) return std::nullopt;
+      if (index_out) *index_out = i;
+      return p.set;
+    }
     if (places_.size() >= kMaxLightSets) {
       full_ = true;
       return std::nullopt;
@@ -328,6 +341,7 @@ class SetStore {
     places_[index].built = ok;
     if (!ok) return std::nullopt;
     places_[index].set = s;
+    if (index_out) *index_out = index;
     return s;
   }
   // A key found no free place (once set, it stays set).
@@ -389,12 +403,31 @@ inline std::optional<uint32_t> RecipeIndexFor(const GuestBytes& g, uint32_t figh
   return std::nullopt;
 }
 
-// The swap decision at one call of sub_82737418 (return address lr, its r5): the guest address of the descriptor to put
-// in place of the word *(*(r5 + kListPtr)) for this call, or nullopt to leave it. nullopt unless lr is kCallA or kCallB,
-// fighter is 0-3, that word is efc0's own descriptor for the call (tex[0] for A, tex[1] for B), RecipeIndexFor gives an
-// index, and the store gives the set of (that index, efc0's two descriptors), built with `build` on first need; then the
-// set's desc[0] (A) or desc[1] (B). Writes nothing.
-inline std::optional<uint32_t> Replacement(
+// The inverse of RecipeIndexFor's index: the recipe of the index-th colour_costumes::Slots() row with character 16
+// (colourgen::AlphaRecipeFor of its name), nullopt past the last one.
+inline std::optional<colourgen::AlphaRecipe> RecipeForIndex(uint32_t index) {
+  uint32_t i = 0;
+  for (const colour_costumes::SlotDef& d : colour_costumes::Slots()) {
+    if (d.character != alpha_colours::kAlphaCharacter) continue;
+    if (i == index) return colourgen::AlphaRecipeFor(d.name);
+    ++i;
+  }
+  return std::nullopt;
+}
+
+// A swap (ruling TC41): the descriptor to put in place of the stack word, and the store's place and copy of its set (the
+// hook's D9 check runs on that set at kSetStride * set_index into the block).
+struct Swap {
+  uint32_t desc, set_index;
+  LightSet set;
+};
+
+// The swap decision at one call of sub_82737418 (return address lr, its r5), or nullopt to leave the word
+// *(*(r5 + kListPtr)) as it is. nullopt unless lr is kCallA or kCallB, fighter is 0-3, that word is efc0's own descriptor
+// for the call (tex[0] for A, tex[1] for B), RecipeIndexFor gives an index, and the store gives the set of (that index,
+// efc0's two descriptors), built with `build` on first need; then the set's desc[0] (A) or desc[1] (B), its place and the
+// set. Writes nothing.
+inline std::optional<Swap> Replacement(
     const GuestBytes& g, uint32_t lr, uint32_t r5, int fighter, const EfcLight& efc, const alpha_colours::Rows& rows,
     SetStore& store, const std::function<bool(const EfcLight&, uint32_t recipe, uint32_t set_index, LightSet*)>& build) {
   if (lr != kCallA && lr != kCallB) return std::nullopt;
@@ -404,11 +437,12 @@ inline std::optional<uint32_t> Replacement(
   if (g.ReadBe32(list) != efc.tex[k].desc) return std::nullopt;
   const std::optional<uint32_t> recipe = RecipeIndexFor(g, uint32_t(fighter), rows);
   if (!recipe) return std::nullopt;
+  uint32_t index = 0;
   const std::optional<LightSet> set =
       store.Get(SetKey{*recipe, efc.tex[0].desc, efc.tex[1].desc},
-                [&](uint32_t index, LightSet* out) { return build(efc, *recipe, index, out); });
+                [&](uint32_t i, LightSet* out) { return build(efc, *recipe, i, out); }, &index);
   if (!set) return std::nullopt;
-  return set->desc[k];
+  return Swap{set->desc[k], index, *set};
 }
 
 }  // namespace doa4::teleport_light
