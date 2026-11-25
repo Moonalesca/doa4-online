@@ -260,6 +260,14 @@ int main() {
     CHECK(BuildQos(at, 8, std::vector<uint32_t>{}, data).empty());
     CHECK(BuildQos(at, 8, std::vector<uint32_t>{}, Data{}) == (Bytes{0, 0, 0, 0, 0, 0, 0, 0}));  // no console: count 0
   }
+  {  // fix round 1 (R118): the QoS data's log fingerprint, 32-bit FNV-1a; values from a second implementation (Python,
+     // np_runs/ro/t15/fnv_check.py); "foobar" is also the FNV reference suite's vector 0xBF9CF968
+    CHECK(DataHash({}) == 0x811C9DC5u);
+    const Bytes a = {'a'};
+    CHECK(DataHash(a) == 0xE40C292Cu);
+    const Bytes foobar = {'f', 'o', 'o', 'b', 'a', 'r'};
+    CHECK(DataHash(foobar) == 0xBF9CF968u);
+  }
   {  // XNADDR to in_addr: either copy's exact record; anything else none
     CHECK(InAddrFor(XnAddr(1)) == (std::array<uint8_t, 4>{10, 99, 0, 1}));
     CHECK(InAddrFor(XnAddr(2)) == (std::array<uint8_t, 4>{10, 99, 0, 2}));

@@ -102,6 +102,11 @@ std::vector<uint8_t> BuildQos(uint32_t at, uint32_t probes, uint32_t ping,
 std::vector<uint8_t> BuildQos(uint32_t at, uint32_t probes, std::span<const uint32_t> pings,
                               const std::vector<std::optional<std::vector<uint8_t>>>& data);
 
+// Real online Task 15 fix round 1 (R118): a 32-bit FNV-1a of the bytes (offset basis 0x811C9DC5, prime 0x01000193), for
+// the stand-in's QoS lines under online, so a run can tell whether the host's QoS data changed between its listens and
+// which data a lookup handed out. Not a check of anything: a log fingerprint only.
+uint32_t DataHash(std::span<const uint8_t> bytes);
+
 // ---- XNetXnAddrToInAddr ----
 // The in_addr (4 bytes, network order) for an XNADDR that is copy 1's or copy 2's address record; else no value.
 std::optional<std::array<uint8_t, 4>> InAddrFor(std::span<const uint8_t, 36> xnaddr);

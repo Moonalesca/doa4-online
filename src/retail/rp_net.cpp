@@ -160,6 +160,15 @@ std::vector<uint8_t> BuildQos(uint32_t at, uint32_t probes, std::span<const uint
   return b;
 }
 
+uint32_t DataHash(std::span<const uint8_t> bytes) {
+  uint32_t h = 0x811C9DC5u;
+  for (uint8_t b : bytes) {
+    h ^= b;
+    h *= 0x01000193u;
+  }
+  return h;
+}
+
 int CopyOf(std::span<const uint8_t, 36> xnaddr) {
   for (int k = 1; k <= 2; ++k) {
     const std::array<uint8_t, 36> record = XnAddrBytes(k);

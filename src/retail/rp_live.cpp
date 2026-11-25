@@ -392,6 +392,7 @@ std::string IdOrUnknown(const std::optional<uint64_t>& id) { return id ? session
 // next heartbeat carries it to the server); no store, no Putter. One line:
 //   stand-in qos_listen: flags=0x<f> (<names>) id=<16 hex|?> size=<n> bits=<n> -> 0x0 (<put: ok | put: failed:
 //     <reason> (tried again later) | kept for the server | nothing to keep | not kept: <why>>)
+//   (online: size=<n> hash=<8 hex FNV-1a of the data given | none>)
 uint32_t QosListen(std::span<const uint32_t> args) {
   State& s = St();
   const uint32_t id_ptr = args[1], data = args[2], size = args[3], bits = args[4], flags = args[5];
@@ -429,8 +430,16 @@ uint32_t QosListen(std::span<const uint32_t> args) {
   } else if (action != net::ListenAction::kNothing) {
     what = "not kept: " + what;
   }
+  // fix round 1 (R118; wiring, compiled by t15b, run first by Task 18): under online the line names the data it was given,
+  // kept or not, by its FNV-1a (rp_net.h DataHash), "none" when there is no readable data of at most kMaxQosBytes
+  std::string size_text = std::to_string(size);
+  if (online) {
+    const bool hashable = data != 0 && size != 0 && size <= meet::kMaxQosBytes && Readable(data, size);
+    size_text += " hash=" + (hashable ? fmt::format("{:08x}", net::DataHash(std::span<const uint8_t>(Host(data), size)))
+                                      : std::string("none"));
+  }
   rp::LogLine(fmt::format("stand-in qos_listen: flags={:#x} ({}) id={} size={} bits={} -> 0x0 ({})", flags,
-                          net::ListenFlags(flags), IdOrUnknown(id), size, bits, what));
+                          net::ListenFlags(flags), IdOrUnknown(id), size_text, bits, what));
   return 0;
 }
 
@@ -450,7 +459,7 @@ uint32_t QosListen(std::span<const uint32_t> args) {
 // store), and the block is the per-entry BuildQos; a refused block (empty, R113) is the internal-error answer. One line:
 //   stand-in qos_lookup: consoles=<n> ids=[<16 hex|?>,..] data=[<n|none>,..] probes=<n> ping=<ms> event=<none|set|
 //     not found> block=@<8 hex> size=0x<n> -> 0x0
-//   (online: ping=[<ms> <measured|sum|fixed>,..])
+//   (online: data=[<n>/<8 hex FNV-1a>|none,..] ping=[<ms> <measured|sum|fixed>,..])
 //   stand-in qos_lookup: consoles=<n> gateways=<n> -> not answered (<why>)
 //   stand-in qos_lookup: consoles=<n> ... -> 0x<code> (<why>)
 std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
@@ -501,7 +510,10 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
         data[i] = (AssertNotOnline(), s.store->GetQos(*id));
       }
       ids += (i ? "," : "") + IdOrUnknown(id);
-      sizes += (i ? "," : "") + (data[i] ? std::to_string(data[i]->size()) : std::string("none"));
+      // fix round 1 (R118; wiring, compiled by t15b): under online each data as <n>/<FNV-1a, 8 hex> (or none)
+      std::string one = data[i] ? std::to_string(data[i]->size()) : std::string("none");
+      if (online && data[i]) one += fmt::format("/{:08x}", net::DataHash(*data[i]));
+      sizes += (i ? "," : "") + one;
     }
     const uint32_t size = net::QosBlockSize(data);
     block = ks ? ks->memory()->SystemHeapAlloc(size) : 0;

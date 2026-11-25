@@ -1179,6 +1179,9 @@ const char* SourceText(PingAnswer::Source source) {
 PingAnswer PingFor(std::span<const uint8_t, 36> xnaddr) {
   const std::optional<uint32_t> number = NumberOfXnAddr(xnaddr);
   PingAnswer a{kFixedPingMs, PingAnswer::Source::kFixed};
+  // fix round 1 (R119, F4): why a fixed answer is fixed, in the order the checks are made
+  const char* why = "unknown";
+  if (number && *number == Number()) why = "self";
   if (number && *number != Number()) {
     // the first listing naming the number: the joined room's copy, then the latest ROOM_LIST (rooms mutex: a copy only)
     std::optional<uint16_t> host_rtt;
@@ -1214,10 +1217,18 @@ PingAnswer PingFor(std::span<const uint8_t, 36> xnaddr) {
     } else if (own && host_rtt && *host_rtt != 0) {  // R21: host_rtt_ms 0 = the host never reported: none
       a = PingAnswer{uint32_t(std::min<uint64_t>(uint64_t(*own) + *host_rtt, kMaxPingMs)),
                      PingAnswer::Source::kServerSum};
+    } else if (!host_rtt) {
+      why = "not-listed";
+    } else if (*host_rtt == 0) {
+      why = "host-rtt-0";
+    } else {
+      why = "no-own-rtt";
     }
   }
-  Say({"qos: ping " + (number ? std::to_string(*number) : std::string("?")) + " " + std::to_string(a.ms) + " " +
-       SourceText(a.source)});
+  std::string line = "qos: ping " + (number ? std::to_string(*number) : std::string("?")) + " " +
+                     std::to_string(a.ms) + " " + SourceText(a.source);
+  if (a.source == PingAnswer::Source::kFixed) line += std::string(" ") + why;
+  Say({line});
   return a;
 }
 

@@ -344,6 +344,9 @@ std::map<uint64_t, ListedRoom> LastRoomList();  // the kept entries of the lates
 // (kFixedPingMs, kFixed). Every ms is capped at 65535 (the XNQOSINFO's u16 rtt fields). Each call writes ONE rpo.log line
 // (R116), outside every lock:
 //   qos: ping <number in decimal|?> <ms> <measured|sum|fixed>
+// and a fixed line names why (fix round 1, R119): " unknown" (no number from the XNADDR), " self" (our own number),
+// " not-listed" (no listing names the number), " host-rtt-0" (the listing's host_rtt_ms is 0), " no-own-rtt" (own RTT has
+// no value), checked in that order.
 //
 // What one hostile frame can make the game see (#0884): a ROOM_LIST entry's host_rtt_ms (u16) makes a searcher's ping
 // for that host up to 65535 ms (the sum saturates), kept until the next search, or until that room ends when it was
@@ -364,8 +367,8 @@ std::optional<uint64_t> HostedSid();
 bool KeepHostedQos(uint64_t sid, std::span<const uint8_t> data);
 
 // TEST SEAM (R115; never called in the game): PingFor's two carrier values from these functions in place of the process
-// carrier's PingMs(number) and ServerRttMs(); an empty pair restores the process carrier. ResetForTest leaves it as it
-// is (as SetClockForTest's clock).
+// carrier's PingMs(number) and ServerRttMs(); an empty pair restores the process carrier (the initial state). ResetForTest
+// leaves it as it is (as SetClockForTest's clock).
 void SetPingsForTest(std::function<std::optional<uint32_t>(uint32_t)> member_ping,
                      std::function<std::optional<uint32_t>()> server_rtt);
 

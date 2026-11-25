@@ -274,18 +274,23 @@ static void PingPrecedence() {
   CHECK(PingIs(Xn(kOther), 48, Source::kMeasured, "qos: ping 658189 48 measured"));
   // (b) the sum needs own RTT: a listing with 45 and NO own RTT gives the fixed 150
   g_p.Set({}, std::nullopt);
-  CHECK(PingIs(Xn(kHost), 150, Source::kFixed, "qos: ping 658188 150 fixed"));
+  CHECK(PingIs(Xn(kHost), 150, Source::kFixed, "qos: ping 658188 150 fixed no-own-rtt"));
   // own RTT 0 is a value: 0 + 45
   g_p.Set({}, 0);
   CHECK(PingIs(Xn(kHost), 45, Source::kServerSum, "qos: ping 658188 45 sum"));
   // a listing of ANOTHER host with 45 and own 30: no listing names kHost: fixed
   g_p.Set({}, 30);
   CHECK(lister.Search({Entry(kSidA, kOther, 45, {0xA1})}));
-  CHECK(PingIs(Xn(kHost), 150, Source::kFixed, "qos: ping 658188 150 fixed"));
+  CHECK(PingIs(Xn(kHost), 150, Source::kFixed, "qos: ping 658188 150 fixed not-listed"));
   CHECK(PingIs(Xn(kOther), 75, Source::kServerSum, "qos: ping 658189 75 sum"));
   // host_rtt_ms 0 (the host never reported, R21) with own 30: none, never 0 ms: fixed
   CHECK(lister.Search({Entry(kSidA, kHost, 0, {0xA1})}));
-  CHECK(PingIs(Xn(kHost), 150, Source::kFixed, "qos: ping 658188 150 fixed"));
+  CHECK(PingIs(Xn(kHost), 150, Source::kFixed, "qos: ping 658188 150 fixed host-rtt-0"));
+  // the reasons' order (F4): with own RTT missing too, host-rtt-0 is named before no-own-rtt, and not-listed before both
+  g_p.Set({}, std::nullopt);
+  CHECK(PingIs(Xn(kHost), 150, Source::kFixed, "qos: ping 658188 150 fixed host-rtt-0"));
+  CHECK(PingIs(Xn(kOther), 150, Source::kFixed, "qos: ping 658189 150 fixed not-listed"));
+  g_p.Set({}, 30);
   // host_rtt_ms 65535 with own 30: the sum saturates at 65535
   CHECK(lister.Search({Entry(kSidA, kHost, 65535, {0xA1})}));
   CHECK(PingIs(Xn(kHost), 65535, Source::kServerSum, "qos: ping 658188 65535 sum"));
@@ -294,13 +299,13 @@ static void PingPrecedence() {
   CHECK(PingIs(Xn(kHost), 65535, Source::kMeasured, "qos: ping 658188 65535 measured"));
   // an XNADDR that is no player's (all zeros; kHost's with one byte changed), while the seam answers 48 for EVERY number
   g_p.Set({}, 30, 48);
-  CHECK(PingIs(std::array<uint8_t, 36>{}, 150, Source::kFixed, "qos: ping ? 150 fixed"));
+  CHECK(PingIs(std::array<uint8_t, 36>{}, 150, Source::kFixed, "qos: ping ? 150 fixed unknown"));
   std::array<uint8_t, 36> one_off = Xn(kHost);  // ("near" is a Windows macro)
   one_off[8] ^= 0x01;                            // the port's high byte
-  CHECK(PingIs(one_off, 150, Source::kFixed, "qos: ping ? 150 fixed"));
+  CHECK(PingIs(one_off, 150, Source::kFixed, "qos: ping ? 150 fixed unknown"));
   // our own number, with 48 for every number and a listing naming it
   CHECK(lister.Search({Entry(kSidB, kSelf, 45, {0xB1})}));
-  CHECK(PingIs(Xn(kSelf), 150, Source::kFixed, "qos: ping 66051 150 fixed"));
+  CHECK(PingIs(Xn(kSelf), 150, Source::kFixed, "qos: ping 66051 150 fixed self"));
   CHECK(PingIs(Xn(kHost), 48, Source::kMeasured, "qos: ping 658188 48 measured"));  // the same seam answers others
   live::SetPingsForTest({}, {});
   live::ResetForTest();
@@ -326,6 +331,9 @@ static void JoinedCopy() {
   CHECK(lister.Search({Entry(kSidA, kHost, 20, {0xC1}), Entry(kSidB, kOther, 41, {0xB1})}));
   CHECK(live::QosDataFor(kSidA) == std::optional<Bytes>(Bytes{0xA1, 0xA2}));
   CHECK(PingIs(Xn(kHost), 75, Source::kServerSum, "qos: ping 658188 75 sum"));  // 30 + the copy's 45, not 20
+  // F2 (R119): the copy answers for ITS host only: kOther is named by the later list (kSidB, 41): 30 + 41, not the
+  // copy's 45
+  CHECK(PingIs(Xn(kOther), 71, Source::kServerSum, "qos: ping 658189 71 sum"));
   CHECK(live::QosDataFor(kSidB) == std::optional<Bytes>(Bytes{0xB1}));  // (c) for a sid not the current one
   // a later search that drops every room: the copy stays
   CHECK(lister.Search({}));
@@ -337,7 +345,7 @@ static void JoinedCopy() {
   live::Report(wire::kTypeRoomDelete, kSidA);
   CHECK(live::CurrentSid() == 0);
   CHECK(!live::QosDataFor(kSidA).has_value());
-  CHECK(PingIs(Xn(kHost), 150, Source::kFixed, "qos: ping 658188 150 fixed"));
+  CHECK(PingIs(Xn(kHost), 150, Source::kFixed, "qos: ping 658188 150 fixed not-listed"));
   // a join with no listing of its sid: no copy; a later ROOM_LIST of it then answers (c); an empty qos is none
   CHECK(Join(kSidB));
   CHECK(!live::QosDataFor(kSidB).has_value());
@@ -455,13 +463,13 @@ static void HostedData() {
   live::ResetForTest();
 }
 
-// The default path (R115, #0850): the real carrier's server round trip from the fake's PONG, a listed host: the sum.
+// The default path (R115, #0850): the real carrier's server round trip from the fake's PONG, a listed host: the sum. Run
+// FIRST in main, before any SetPingsForTest call, so it reads the seam's initial state (fix round 1, F3).
 static void DefaultPath() {
   FakeServer fake({});
   CHECK(fake.Start());
   Lister lister;
   lister.On(fake);
-  live::SetPingsForTest({}, {});
   CHECK(StartOnline(fake));
   uint32_t t = 100;
   CHECK(WaitUntil([&] { Frame(t += 1); return live::Counters().rtt_reports == 1; }, 500));  // the carrier has own RTT
@@ -472,7 +480,7 @@ static void DefaultPath() {
   CHECK(a.source == Source::kServerSum && a.ms >= 45 && a.ms < 45 + 100);  // loopback: own RTT a few ms
   CHECK(lines.size() == 1 && !lines.empty() && lines[0] == "qos: ping 658188 " + std::to_string(a.ms) + " sum");
   // a number no listing names and no member: fixed (the carrier measures members only)
-  CHECK(live::PingFor(Xn(kOther)) == (live::PingAnswer{150, Source::kFixed}));
+  CHECK(PingIs(Xn(kOther), 150, Source::kFixed, "qos: ping 658189 150 fixed not-listed"));
   live::ResetForTest();
 }
 
@@ -486,10 +494,10 @@ int main() {
   live::SetReconnectForTest(std::array<uint32_t, 4>{50, 50, 50, 50});
   live::SetClockForTest([] { return g_now.load(); });
 
+  DefaultPath();  // first: no SetPingsForTest call before it (F3, #0850)
   PingPrecedence();
   JoinedCopy();
   HostedData();
-  DefaultPath();
 
   live::SetPingsForTest({}, {});
   live::SetClockForTest({});
