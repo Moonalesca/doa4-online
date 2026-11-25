@@ -109,18 +109,23 @@ void NotePair(const tl::EfcLight& e) {
               e.tex[1].width, e.tex[1].height, g_pair_changes.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
-// TC46: SetIntact's time, one entry per call that ran it.
+// TC46 / TC54: SetIntact's time. Counted per DecideSwap call that ran it (calls), per SetIntact check (checks: 1 or 2
+// per call) and per swap given (swaps); mean and max are per CHECK. The line at the first such call and every 256th.
 std::mutex g_time_mutex;
-uint64_t g_time_n = 0, g_time_sum_ns = 0, g_time_max_ns = 0;
+uint64_t g_time_calls = 0, g_time_checks = 0, g_time_swaps = 0, g_time_sum_ns = 0, g_time_max_ns = 0;
 void NoteTiming(const tl::SwapDecision& d) {
   if (d.intact_checks == 0) return;
   std::lock_guard<std::mutex> lock(g_time_mutex);
-  ++g_time_n;
+  ++g_time_calls;
+  g_time_checks += d.intact_checks;
+  if (d.swap) ++g_time_swaps;
   g_time_sum_ns += d.intact_ns;
-  if (d.intact_ns > g_time_max_ns) g_time_max_ns = d.intact_ns;
-  if (g_time_n == 1 || g_time_n % 256 == 0) {
-    REXLOG_INFO("[doa4][COLOURS] teleport light: SetIntact timing: {} swaps checked, mean {:.1f} us, max {:.1f} us",
-                g_time_n, double(g_time_sum_ns) / double(g_time_n) / 1000.0, double(g_time_max_ns) / 1000.0);
+  if (d.intact_max_ns > g_time_max_ns) g_time_max_ns = d.intact_max_ns;
+  if (g_time_calls == 1 || g_time_calls % 256 == 0) {
+    REXLOG_INFO("[doa4][COLOURS] teleport light: SetIntact timing: {} calls, {} checks, {} swaps; per check mean {:.1f} "
+                "us, max {:.1f} us",
+                g_time_calls, g_time_checks, g_time_swaps, double(g_time_sum_ns) / double(g_time_checks) / 1000.0,
+                double(g_time_max_ns) / 1000.0);
   }
 }
 

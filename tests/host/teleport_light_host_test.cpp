@@ -97,9 +97,12 @@ struct Fake {
   std::vector<std::pair<uint32_t, uint32_t>> read_watch;
   size_t watched_reads = 0;
   std::vector<std::pair<uint32_t, uint32_t>> stuck;
+  // Task 5 fix round 1 (additive): called at every read before the byte is returned (a state change timed by a read).
+  std::function<void(uint32_t)> on_read;
   doa4::GuestBytes g;
   Fake()
       : g{[this](uint32_t a) {
+            if (on_read) on_read(a);
             for (const auto& r : read_watch)
               if (a >= r.first && a < r.second) ++watched_reads;
             const auto it = mem.find(a);
@@ -1035,9 +1038,17 @@ struct Live {
     SetLoadRow(f, 1, 16, kLilac);
     SetList(f, kDescA);
     f.read_watch = {{kDataA, kDataA + 8192}, {kDataB, kDataB + 16384}};  // efc0's data: read only by a build or rewrite
+    // production's shape (the hook's Guest() always sets write_be32; ruling TC53): a descriptor's +0 is rewritten by one
+    // 32-bit store, counted here and not in f.writes. The byte-wise +0 branch stays covered by
+    // SetIntactDetectsZeroedBlock's rewrite (a Fake without write_be32).
+    f.g.write_be32 = [this](uint32_t a, uint32_t v) {
+      ++be32;
+      f.Put32(a, v);
+    };
   }
   Live(const Live&) = delete;
   Live& operator=(const Live&) = delete;
+  size_t be32 = 0;
   tl::SwapDecision Decide(uint32_t lr, int fighter) {
     return tl::DecideSwap(f.g, lr, kR5, fighter, efc, rows, store, build, kBlockVa, latch);
   }
@@ -1045,6 +1056,7 @@ struct Live {
     f.writes = 0;
     f.watched_reads = 0;
     f.guarded_writes = 0;
+    be32 = 0;
   }
 };
 static uint32_t Desc0(const tl::SwapDecision& d) { return d.swap ? d.swap->desc : 0; }
@@ -1083,13 +1095,26 @@ static void TestDecideRewrites() {
       "damaged: swap %08x, rewrote %d, why '%s', %u checks", Desc0(d), int(d.rewrote), d.why.c_str(), d.intact_checks);
   CKF(L.f.GetBytes(kBlockVa, 0x6000) == built && L.f.watched_reads > 0 && L.f.writes == 1,
       "the data put back by one write: %zu writes, %zu source reads", L.f.writes, L.f.watched_reads);
+  // ruling TC54: the timing gives the longest single check beside the total (two checks here, each a 24 KiB hash)
+  CKF(d.intact_max_ns > 0 && d.intact_max_ns < d.intact_ns, "two checks: max %llu ns, total %llu ns",
+      (unsigned long long)d.intact_max_ns, (unsigned long long)d.intact_ns);
+  // desc 0's +0 damaged (a type bit): put back by one 32-bit store, no byte write (production's write_be32)
+  const uint32_t d0 = kBlockVa + 0x6000;
+  const uint32_t w0 = L.f.Get32(d0);
+  L.f.Put32(d0, w0 ^ 0x00040000u);
+  L.Zero();
+  const tl::SwapDecision e = L.Decide(kCallA, 0);
+  CKF(Desc0(e) == SetDesc(0, 0) && e.rewrote && L.be32 == 1 && L.f.writes == 0 && L.f.Get32(d0) == w0,
+      "+0 damaged: swap %08x, rewrote %d, %zu 32-bit stores, %zu byte writes, +0 %08x (want %08x)", Desc0(e),
+      int(e.rewrote), L.be32, L.f.writes, L.f.Get32(d0), w0);
 }
 
 static void TestDecideLatch() {
   Group("DecideSwapSourceChangedLatched");
   Live L;
   CK(L.Decide(kCallA, 0).swap.has_value());  // red's set, place 0
-  L.f.Put8(kBlockVa + 0x10, uint8_t(L.f.Get8(kBlockVa + 0x10) ^ 0x01));  // the set damaged
+  const uint8_t set_byte = L.f.Get8(kBlockVa + 0x10);
+  L.f.Put8(kBlockVa + 0x10, uint8_t(set_byte ^ 0x01));  // the set damaged
   const uint8_t src = L.f.Get8(kDataB + 8 * 10 + 5);
   L.f.Put8(kDataB + 8 * 10 + 5, uint8_t(src ^ 0x0F));  // efc0's data changed since the build (an index byte)
   L.Zero();
@@ -1107,6 +1132,14 @@ static void TestDecideLatch() {
   const tl::SwapDecision d3 = L.Decide(kCallA, 0);
   CKF(!d3.swap && d3.why.empty() && L.f.watched_reads == 0, "third: swap %08x, why '%s', %zu source reads", Desc0(d3),
       d3.why.c_str(), L.f.watched_reads);
+  // ruling TC51: the latch stops rewrites, never the swap of an intact set: the key is still latched and its set is
+  // intact again (the damaged byte put back by hand), so the first SetIntact decides: a swap after one check
+  L.f.Put8(kBlockVa + 0x10, set_byte);
+  L.Zero();
+  const tl::SwapDecision d5 = L.Decide(kCallA, 0);
+  CKF(Desc0(d5) == SetDesc(0, 0) && d5.intact_checks == 1 && !d5.rewrote && d5.why.empty() && L.f.watched_reads == 0,
+      "latched, intact again: swap %08x, %u checks, rewrote %d, why '%s', %zu source reads", Desc0(d5),
+      d5.intact_checks, int(d5.rewrote), d5.why.c_str(), L.f.watched_reads);
   // per key: lilac's set (another key, place 1) damaged gets its own rewrite
   CK(L.Decide(kCallA, 1).swap.has_value());
   L.f.Put8(kBlockVa + kStride + 0x10, uint8_t(L.f.Get8(kBlockVa + kStride + 0x10) ^ 0x01));
@@ -1114,6 +1147,30 @@ static void TestDecideLatch() {
   const tl::SwapDecision d4 = L.Decide(kCallA, 1);
   CKF(Desc0(d4) == SetDesc(1, 0) && d4.rewrote && L.f.watched_reads > 0, "lilac: swap %08x, rewrote %d", Desc0(d4),
       int(d4.rewrote));
+}
+
+static void TestDecideRecipeReadOnce() {
+  Group("DecideSwapRecipeReadOnce");
+  // ruling TC52: the rewrite takes the recipe index the set's key was made with (read once, inside Replacement). The
+  // load row changes from red to blue between that read and the rewrite (when SetIntact first reads the set's data):
+  // the rewrite must still be red's.
+  Live L;
+  CK(L.Decide(kCallA, 0).swap.has_value());  // red (recipe 0) in place 0
+  const Bytes built = L.f.GetBytes(kBlockVa, 0x6000);
+  L.f.Put8(kBlockVa + 0x2000 + 40, uint8_t(L.f.Get8(kBlockVa + 0x2000 + 40) ^ 0x21));
+  bool fired = false;
+  L.f.on_read = [&L, &fired](uint32_t a) {
+    if (fired || a != kBlockVa) return;
+    fired = true;
+    SetLoadRow(L.f, 0, 16, kBlue);  // fighter 0 now blue (recipe 1)
+  };
+  L.Zero();
+  const tl::SwapDecision d = L.Decide(kCallA, 0);
+  L.f.on_read = nullptr;
+  CKF(fired && tl::RecipeIndexFor(L.f.g, 0, L.rows) == std::optional<uint32_t>(1), "fixture: the row changed to blue");
+  CKF(Desc0(d) == SetDesc(0, 0) && d.rewrote && d.why.empty(), "red's set rewritten: swap %08x, rewrote %d, why '%s'",
+      Desc0(d), int(d.rewrote), d.why.c_str());
+  CKF(L.f.GetBytes(kBlockVa, 0x6000) == built, "place 0 is not red's data after the rewrite");
 }
 
 static void TestDecideStillDamaged() {
@@ -1265,6 +1322,7 @@ int main() {
   RunGroup(TestDecideRewrites, "DecideSwapRewritesDamaged");
   RunGroup(TestDecideLatch, "DecideSwapSourceChangedLatched");
   RunGroup(TestDecideStillDamaged, "DecideSwapStillNotIntact");
+  RunGroup(TestDecideRecipeReadOnce, "DecideSwapRecipeReadOnce");
   RunGroup(TestDecideRecipeNotPlace, "DecideSwapRewriteRecipeNotPlace");
   RunGroup(TestDecideNoReplacement, "DecideSwapNoReplacementNothing");
   RunGroup(TestRewriteBe32, "RewriteStoresWordZeroOnce");

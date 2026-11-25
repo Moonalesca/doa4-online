@@ -426,10 +426,12 @@ inline std::optional<colourgen::AlphaRecipe> RecipeForIndex(uint32_t index) {
 }
 
 // A swap (ruling TC41): the descriptor to put in place of the stack word, and the store's place and copy of its set (the
-// hook's D9 check runs on that set at kSetStride * set_index into the block).
+// hook's D9 check runs on that set at kSetStride * set_index into the block), and the recipe index the set's key was made
+// with (RecipeIndexFor's, read once: DecideSwap's rewrite and latch key use it, ruling TC52).
 struct Swap {
   uint32_t desc, set_index;
   LightSet set;
+  uint32_t recipe_index = 0;
 };
 
 // The swap decision at one call of sub_82737418 (return address lr, its r5), or nullopt to leave the word
@@ -452,7 +454,7 @@ inline std::optional<Swap> Replacement(
       store.Get(SetKey{*recipe, efc.tex[0].desc, efc.tex[1].desc},
                 [&](uint32_t i, LightSet* out) { return build(efc, *recipe, i, out); }, &index);
   if (!set) return std::nullopt;
-  return Swap{set->desc[k], index, *set};
+  return Swap{set->desc[k], index, *set, *recipe};
 }
 
 // The block (plan D2, ruling TC19): reserved once at start-up before any guest code (dead_or_alive_4_app.h, beside the
@@ -499,17 +501,20 @@ struct SwapDecision {
   bool rewrote = false;        // the set was not intact and RewriteLightSet put it back (the hook logs it)
   std::string why;             // a degrade at this call, for one log line; empty when there is nothing to say
   uint32_t intact_checks = 0;  // SetIntact calls made at this call (0, 1 or 2)
-  uint64_t intact_ns = 0;      // their time, for the hook's timing line (ruling TC46)
+  uint64_t intact_ns = 0;      // their time together, for the hook's timing line (rulings TC46, TC54)
+  uint64_t intact_max_ns = 0;  // the longest single SetIntact call of them
 };
 using SetBuilder = std::function<bool(const EfcLight&, uint32_t recipe, uint32_t set_index, LightSet*)>;
 
 // The swap sequence at one call of sub_82737418 (rulings TC40, TC44): Replacement (nothing at all when it gives none);
-// the set's address = block_va + set_index * kSetStride; SetIntact(set) true: swap. False: the recipe for the rewrite
-// is RecipeIndexFor(fighter) -> RecipeForIndex, never the set's place (places are given out in order of first need, so a
-// place's index is not a recipe index); a key latched by an earlier "source changed" refusal stops here (no rewrite
-// attempt, no line); else RewriteLightSet, and on true SetIntact again: swap only when it now holds. Every other outcome
-// is no swap (the stack word is left alone) and one reason in `why`; a "source changed" refusal latches the key. The
-// SetIntact calls are timed (steady clock) for the hook's timing line. Writes only through RewriteLightSet.
+// the set's address = block_va + set_index * kSetStride; SetIntact(set) true: swap (also for a latched key: the latch
+// stops rewrites, never a swap of an intact set). False: the recipe for the rewrite is the index RecipeIndexFor gave
+// inside Replacement (Swap::recipe_index, the index the set's key was made with; read once, ruling TC52) ->
+// RecipeForIndex, never the set's place (places are given out in order of first need, so a place's index is not a
+// recipe index); a key latched by an earlier "source changed" refusal stops here (no rewrite attempt, no line); else
+// RewriteLightSet, and on true SetIntact again: swap only when it now holds. Every other outcome is no swap (the stack
+// word is left alone) and one reason in `why`; a "source changed" refusal latches the key. The SetIntact calls are
+// timed (steady clock) for the hook's timing line. Writes only through RewriteLightSet.
 inline SwapDecision DecideSwap(const GuestBytes& g, uint32_t lr, uint32_t r5, int fighter, const EfcLight& efc,
                                const alpha_colours::Rows& rows, SetStore& store, const SetBuilder& build,
                                uint32_t block_va, RefusalLatch& latch) {
@@ -517,11 +522,14 @@ inline SwapDecision DecideSwap(const GuestBytes& g, uint32_t lr, uint32_t r5, in
   const std::optional<Swap> r = Replacement(g, lr, r5, fighter, efc, rows, store, build);
   if (!r) return d;
   const uint32_t set_va = block_va + r->set_index * kSetStride;
+  const SetKey key{r->recipe_index, efc.tex[0].desc, efc.tex[1].desc};
   const auto intact = [&] {
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = SetIntact(g, r->set, set_va);
-    d.intact_ns += uint64_t(
+    const uint64_t ns = uint64_t(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    d.intact_ns += ns;
+    if (ns > d.intact_max_ns) d.intact_max_ns = ns;
     ++d.intact_checks;
     return ok;
   };
@@ -530,16 +538,10 @@ inline SwapDecision DecideSwap(const GuestBytes& g, uint32_t lr, uint32_t r5, in
     return d;
   }
   const std::string place = "set " + std::to_string(r->set_index) + " (" + detail::Hex(set_va) + ")";
-  const std::optional<uint32_t> recipe = RecipeIndexFor(g, uint32_t(fighter), rows);
-  if (!recipe) {
-    d.why = place + " not intact, and no recipe for the rewrite";
-    return d;
-  }
-  const SetKey key{*recipe, efc.tex[0].desc, efc.tex[1].desc};
   if (latch.Has(key)) return d;
-  const std::optional<colourgen::AlphaRecipe> recipe_values = RecipeForIndex(*recipe);
+  const std::optional<colourgen::AlphaRecipe> recipe_values = RecipeForIndex(r->recipe_index);
   if (!recipe_values) {
-    d.why = place + " not intact, and recipe index " + std::to_string(*recipe) + " has no recipe";
+    d.why = place + " not intact, and recipe index " + std::to_string(r->recipe_index) + " has no recipe";
     return d;
   }
   std::string why;
