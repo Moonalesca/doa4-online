@@ -89,6 +89,11 @@ REQUESTS = {"pad": "np_pad.on", "shot": "np_shot.on", "quit": "np_ctl.on"}
 # (Task 18, R181: ud/online/rpo.log is the copy's rpo.log under DOA4_RP=online, <user data root>/online/rpo.log,
 # src/retail/rpo_live.cpp:159; the copy's user data root is <run>/ud)
 WAIT_FILES = ("game.log", "out/live_calls.log", "out/rp_fight_hash.txt", "ud/online/rpo.log")
+RPO_WAIT_FILE = "ud/online/rpo.log"
+# Fix round 1 (F1, R194a): the first line of a start in rpo.log, "<seq> f=<frame> rpo.log: start at <ISO local>, pid <pid>,
+# appended" (src/retail/rp_log.cpp OnlineStartLine / StartLine, <pid> = the game's _getpid(): the process the driver
+# started). A wait on rpo.log reads only the lines after the start line carrying this copy's pid.
+RPO_START_RE = re.compile(r"(?:^|\s)rpo\.log: start at \S+, pid ([0-9]+), appended$")
 # The game's log (--log_file) and its rolled files (game_log_files). A copy is started with the log's size limit raised
 # (sdk src/core/logging.cpp: the cvar log_max_file_size_mb, default 5, range 1 to 100, read once at start) so that a
 # two-match run under --diag does not roll; the verdict reads every file anyway, so a run that rolls is still judged.
@@ -156,6 +161,14 @@ SERVER_COUNTS = "counts "  # a server.log counts line holds this (server/interna
 # variables' names, never their values)
 SERVER_MODE_PART = ", server DOA4_RPO_SERVER, key DOA4_RPO_KEY, "
 CREATE_NO_WINDOW = 0x08000000
+# Fix round 1 (F2, R194b): the stop tool's two exit-0 texts for a server that was not running (tools/rpo_server.py:140-148)
+SERVER_GONE_RE = re.compile(r"rpo_server: (no server\.pid in .*: nothing to stop|pid [0-9]+ is not a running d4ro-server: "
+                            r"nothing ended, server\.pid removed)")
+
+
+def server_gone_line(lines):
+    """The stop tool's output line that says the server was not running (SERVER_GONE_RE, the whole line), else None."""
+    return next((l.strip() for l in lines if SERVER_GONE_RE.fullmatch(l.strip())), None)
 
 
 class StepFailure(Exception):
@@ -1471,6 +1484,7 @@ class Copy:
         self.ended_by_driver = False
         self.mask_seen = None
         self.positions = {}  # wait file -> (byte position, lines before it): where the last successful wait on it left off
+        self.rpo_opened = False  # fix round 1 (F1): that position lies after this copy's own rpo.log start line
         self.np_pos = 0  # out/np_log.txt: how far the request confirmations have read
         self.launch_before = None  # the driver's job members just before this copy's launch (set when the launch begins)
         self.unrecorded = []  # the driver's own children new in its job since that launch, when its handle was never recorded
@@ -1677,20 +1691,27 @@ class Run:
 
     def stop_server(self, step=None):
         """R178: `stop --run-dir D`, once (a `server stop` step, `step`, or the end); a stop that exits non-zero is the
-        problem 'server stop failed: <last line>'. Then D/server.log is copied to NAME_server.log (D is shared by several
-        runs, and the next start moves the log aside). (exit code, last line)."""
+        problem 'server stop failed: <last line>'; after a good start, a stop whose output says the server was not running
+        (server_gone_line: the tool exits 0 for it) is the problem 'server ended before its stop (<that line>)' (fix round
+        1, F2). Then D/server.log is copied to NAME_server.log (D is shared by several runs, and the next start moves the
+        log aside); a copy that fails is the problem 'not judged: server log not copied: <why>' (F3). (exit code, last
+        line)."""
         self.server_stopped = True
         self.server_step = step
         code, lines = self.server_call(["stop", "--run-dir", self.server_dir], SERVER_STOP_TIMEOUT)
         last = lines[-1].strip() if lines else "(no output)"
         if code != 0:
             self.problem("failed", f"server stop failed: {last}")
+        gone = server_gone_line(lines) if self.server_started else None
+        if gone:  # fix round 1 (F2): the server died during the run (the tool exits 0 for it)
+            self.problem("failed", f"server ended before its stop ({gone})")
         dst = run_path(self.a.runs, self.a.name, "_server.log")
         try:
             shutil.copyfile(self.server_file("server.log"), dst)
             self.server_log_line = f"server log: copied to {dst}"
         except OSError as e:
             self.server_log_line = f"server log: not copied ({e})"
+            self.problem("not judged", f"server log not copied: {e}")  # fix round 1 (F3): the run's only server record
         return code, last
 
     def do_server_stop(self, i, step):
@@ -1842,6 +1863,10 @@ class Run:
         t = time.monotonic()
         end = t + step.seconds
         scan = {c.n: c.positions.get(step.file, (0, 0)) for c in cs}
+        # fix round 1 (F1, R194a): on rpo.log only the lines after this copy's own start line count (the save may carry
+        # earlier starts' lines); `opened` is whether that line has been passed in the file as it is now
+        own = step.file == RPO_WAIT_FILE
+        opened = {c.n: getattr(c, "rpo_opened", False) for c in cs}
         pending = [c for c in cs]
         while pending:
             for c in list(pending):
@@ -1849,11 +1874,18 @@ class Run:
                 got = read_lines(os.path.join(c.run, *step.file.split("/")), pos)
                 if got and got[0][0] <= pos:
                     count = 0  # the file became shorter than the position: read_lines starts again from its start (M8)
+                    opened[c.n] = False  # (F1: a cut file: its own start line is looked for again, old lines never read)
                 for nxt, text in got:
                     count += 1
                     pos = nxt
+                    if own and not opened[c.n]:
+                        m = RPO_START_RE.search(text)
+                        opened[c.n] = bool(m and c.popen is not None and int(m.group(1)) == c.popen.pid)
+                        continue
                     if step.regex.search(text):
                         c.positions[step.file] = (pos, count)
+                        if own:
+                            c.rpo_opened = True
                         pending.remove(c)
                         self.note(i, step, c, f"matched {step.file} line {count} after {time.monotonic() - t:.1f} s: {text}")
                         break

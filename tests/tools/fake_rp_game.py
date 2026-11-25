@@ -45,6 +45,10 @@ Bad days (comma-separated suffixes of the run folder's name, e.g. FAKE_RP_NO_MUT
                         DOA4_RPO_KEY are set (Task 18)
 Under DOA4_RP=online (Task 18, R181) it also writes <--user_data_root>/online/rpo.log (appended): this start's line
 "1 f=0 rpo.log: start at <iso>, pid <pid>, appended" and "2 f=0 rpo start: offline: <the offline text>" (online_lines).
+<pid> is the pid the driver holds, the .cmd wrapper's cmd.exe (os.getppid()): the wrapper and this script together stand
+in for the game process, which writes its own pid (fix round 1, F1). Before it writes, it cuts a file over
+FAKE_RP_RPO_KEEP bytes (default 1 MB, rpo_live.h kLogKeepBytes) to its last whole lines as rpo_live.cpp CutLog does, after
+waiting FAKE_RP_RPO_DELAY seconds (default 0; a check uses it to let the driver read a carried file before the cut).
 Task 5's lines (the build that reads these variables is Task 5's; the grammar is the driver's README): with the switch applied,
 DOA4_RP_DIAG=1 prints "[doa4][RP] diagnostics on", and DOA4_RP_ANSWERS=<file> prints "[doa4][RP] answers: <s> skip, <r>
 result" (a line is read without its outer spaces; blank lines and lines starting with # are nothing, a line whose first
@@ -219,8 +223,13 @@ def online_lines(lines):
         return lines
     offline = "DOA ONLINE is offline: the server did not answer. Restart the game to try again."
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    time.sleep(float(os.environ.get("FAKE_RP_RPO_DELAY") or 0))
+    cut_rpo_log(path, int(os.environ.get("FAKE_RP_RPO_KEEP") or RPO_KEEP))
     with open(path, "a", encoding="utf-8", newline="\n") as f:
-        f.write(f"1 f=0 rpo.log: start at {datetime.datetime.now().isoformat(timespec='seconds')}, pid {os.getpid()}, "
+        # (the pid: the process the driver started and holds, the .cmd wrapper's cmd.exe, which with this script stands
+        # in for the game process; the real game writes its own _getpid(), rp_log.cpp StartLine, which is the process
+        # the driver started)
+        f.write(f"1 f=0 rpo.log: start at {datetime.datetime.now().isoformat(timespec='seconds')}, pid {os.getppid()}, "
                 "appended\n")
         f.write(f"2 f=0 rpo start: offline: {offline}\n")
     server = os.environ.get("DOA4_RPO_SERVER")
@@ -236,6 +245,25 @@ def online_lines(lines):
     lines.append(f"[doa4][RPO] start: offline: {offline}")
     lines.append("[doa4][RP] the DOA ONLINE block is lifted")
     return lines
+
+
+RPO_KEEP = 1 << 20  # rpo_live.h kLogKeepBytes: rpo.log is cut to its last 1 MB when the game opens it
+
+
+def cut_rpo_log(path, keep):
+    """src/retail/rpo_live.cpp CutLog: a file over `keep` bytes keeps its last `keep` bytes from the first whole line
+    in them (the byte before the kept span tells whether the span starts a line); written whole, then appended to."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return
+    if len(data) <= keep:
+        return
+    tail = data[len(data) - keep - 1:]
+    tail = tail[1:] if tail[:1] == b"\n" else tail[tail.find(b"\n") + 1:] if b"\n" in tail else b""
+    with open(path, "wb") as f:
+        f.write(tail)
 
 
 def answers_line(path):

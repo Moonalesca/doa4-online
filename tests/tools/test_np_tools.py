@@ -7029,6 +7029,7 @@ def test_rp_pair_server_env(root):
     calls, children = rp_srv_calls(d)
     check([c[0] for c in calls] == ["start", "stop"] and len(children) == 1,
           f"rp_pair server env: one start, then one stop, one server child: {calls} {children}")
+    check(calls != [], "rp_pair server env: the fake server was called (fix round 1, F4: the argument checks below need it)")
     if calls:
         a = calls[0][1]
         check(len(a) == 4 and a[0] == "--run-dir" and rp_same(a[1], d) and a[2:] == ["--build", "m1-dev"],
@@ -7246,20 +7247,103 @@ def test_rp_pair_server_mode(root):
 
 
 def test_rp_pair_rpo_log_wait(root):
-    # R181 (item 7): ud/online/rpo.log is a wait file (the copy's user-data root), read with the per-copy positions
-    code, out, runs = rp_run(root, "rw", "1 wait ud/online/rpo.log:rpo\\.log: start at 10\n"
-                             "1 wait ud/online/rpo.log:^2 f=0 rpo start: offline: 10\n1 quit\n", "--solo", "--rp", "online")
+    # R181 (item 7): ud/online/rpo.log is a wait file (the copy's user-data root), read with the per-copy positions; fix
+    # round 1 (F1, R194a): only the lines after this copy's own start line ("rpo.log: start at <iso>, pid <the pid the
+    # driver started>, appended") count, so the start line itself is never matched
+    code, out, runs = rp_run(root, "rw", "1 wait ud/online/rpo.log:^2 f=0 rpo start: offline: 10\n1 quit\n", "--solo", "--rp", "online")
     v = rp_verdict(runs, "rw")
     steps = rp_steps(v)
     check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair rpo.log wait: ok: exit {code}\n{v}\n{out}")
-    check(any(s.startswith("step 1 line 1 copy 1: matched ud/online/rpo.log line 1 after ") for s in steps)
-          and any(s.startswith("step 2 line 2 copy 1: matched ud/online/rpo.log line 2 after ") for s in steps),
-          f"rp_pair rpo.log wait: lines 1 and 2 matched in order: {steps}")
+    check(any(s.startswith("step 1 line 1 copy 1: matched ud/online/rpo.log line 2 after ") for s in steps),
+          f"rp_pair rpo.log wait: line 2 matched: {steps}")
+    code, out, runs = rp_run(root, "rs", "1 wait ud/online/rpo.log:rpo\\.log: start at 2\n1 quit\n", "--solo", "--rp", "online")
+    v = rp_verdict(runs, "rs")
+    check(code == 1 and "timed out after 2 s" in rp_first(v),
+          f"rp_pair rpo.log wait: the copy's own start line opens the window and is not itself matched: exit {code}\n{v}\n{out}")
     code, out, runs = rp_run(root, "rt", "1 wait ud/online/rpo.log:rpo start: online as 2\n1 quit\n", "--solo", "--rp", "online")
     v = rp_verdict(runs, "rt")
     check(code == 1 and rp_first(v) == "verdict failed: step 1 (line 1: 1 wait ud/online/rpo.log:rpo start: online as 2): "
           "copy 1 timed out after 2 s waiting for ud/online/rpo.log:rpo start: online as",
           f"rp_pair rpo.log wait: a line that never comes times out: exit {code}\n{v}\n{out}")
+
+
+def rp_carried_rpo(root, lines):
+    """The test's save source (rp_setup) with online/rpo.log holding `lines`, as a copy of an earlier run's user data has
+    it; returns the file's size."""
+    _, ud, _ = rp_setup(root)
+    os.makedirs(os.path.join(ud, "online"), exist_ok=True)
+    path = os.path.join(ud, "online", "rpo.log")
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("".join(l + "\n" for l in lines))
+    return os.path.getsize(path)
+
+
+def test_rp_pair_rpo_log_carry(root):
+    # fix round 1 (F1, R194a; review I1): a save that carries an earlier start's rpo.log (gate run 5). Only lines after this
+    # copy's own start line count: a start line of another pid never opens the window, and a file the game cuts (shrinks)
+    # at its open is searched again for the copy's own start line, never read from its start into old lines.
+    rp_carried_rpo(root, ["1 f=0 rpo.log: start at 2026-11-25T10:00:00, pid 1, appended", "2 f=0 rpo start: online as OLDRUN"])
+    code, out, runs = rp_run(root, "rc", "1 wait ud/online/rpo.log:rpo start: online as 3\n1 quit\n", "--solo", "--rp", "online")
+    v = rp_verdict(runs, "rc")
+    check(code == 1 and rp_first(v).startswith("verdict failed: step 1 ") and "timed out after 3 s" in rp_first(v),
+          f"rp_pair rpo.log carry: a line only an earlier start wrote (after another pid's start line) does not satisfy the "
+          f"wait: exit {code}\n{v}\n{out}")
+    rp_carried_rpo(root, ["1 f=0 rpo.log: start at 2026-11-25T10:00:00, pid 1, appended", "2 f=0 rpo start: offline: OLD"])
+    code, out, runs = rp_run(root, "rn", "1 wait ud/online/rpo.log:^[0-9]+ f=0 rpo start: offline: 10\n1 quit\n", "--solo", "--rp", "online")
+    v = rp_verdict(runs, "rn")
+    steps = rp_steps(v)
+    check(code == 0 and any(s.startswith("step 1 line 1 copy 1: matched ud/online/rpo.log line 4 after ")
+                            and s.endswith("Restart the game to try again.") for s in steps),
+          f"rp_pair rpo.log carry: the new line after the copy's own start line matches, not the carried one: exit {code} {steps}\n{v}")
+    old = [f"{i} f=0 rpo start: offline: OLD {i:04d}" for i in range(1, 60)]
+    size = rp_carried_rpo(root, ["1 f=0 rpo.log: start at 2026-11-25T10:00:00, pid 1, appended"] + old)
+    code, out, runs = rp_run(root, "rk", "1 wait ud/online/rpo.log:^[0-9]+ f=0 rpo start: offline: 10\n1 quit\n", "--solo", "--rp", "online",
+                             FAKE_RP_RPO_KEEP="400", FAKE_RP_RPO_DELAY="1.5")
+    v = rp_verdict(runs, "rk")
+    steps = rp_steps(v)
+    after = os.path.getsize(os.path.join(runs, "rk_1", "ud", "online", "rpo.log")) if os.path.exists(os.path.join(runs, "rk_1", "ud", "online", "rpo.log")) else 0
+    check(0 < after < size, f"rp_pair rpo.log cut: precondition: the stand-in cut the carried file ({size} bytes) at its open: {after}")
+    check(code == 0 and any(s.startswith("step 1 line 1 copy 1: matched ud/online/rpo.log line ") and s.endswith("Restart the game to try again.")
+                            for s in steps),
+          f"rp_pair rpo.log cut: after the cut the copy's own start line is found again and the new line matches, no carried "
+          f"one: exit {code} {steps}\n{v}")
+
+
+def test_rp_pair_server_died(root):
+    # fix round 1 (F2, R194b; review M1): after a good start, a stop (the end's or a step's) that finds the server not
+    # running is a failure, though the tool exits 0
+    mod = rp_mod()
+    gone = getattr(mod, "server_gone_line", None)
+    texts = [(["rpo_server: pid 77 is not a running d4ro-server: nothing ended, server.pid removed"], True),
+             (["rpo_server: no server.pid in C:\\x\\np_runs\\srv: nothing to stop"], True),
+             (["rpo_server: pid 77 ended"], False), ([], False)]
+    for lines, want in texts:
+        got = gone(lines) if gone else "missing"
+        check((got == lines[0]) if want else got is None, f"rp_pair server died: the stop's output {lines} is read as not running "
+              f"= {want}: {got!r}")
+    (code, out, runs), d = rp_srv_run(root, "sd", "1 frames 360\nserver stop\n1 quit\n", "--solo", "--rp", "online",
+                                      FAKE_RPO_CHILD_DIES="1")
+    v = rp_verdict(runs, "sd")
+    check(code == 1 and re.fullmatch(r"verdict failed: server ended before its stop \(rpo_server: pid \d+ is not a running "
+                                     r"d4ro-server: nothing ended, server\.pid removed\)", rp_first(v)) is not None,
+          f"rp_pair server died before a stop step: failed: exit {code}\n{v}\n{out}")
+    (code, out, runs), d = rp_srv_run(root, "se2", "1 frames 360\n1 quit\n", "--solo", "--rp", "online", "--server-counts-wait", "2",
+                                      server_dir=os.path.join(root, "np_runs", "srvd"), FAKE_RPO_CHILD_DIES="1")
+    v = rp_verdict(runs, "se2")
+    check(code == 1 and re.search(r"^problem: failed: server ended before its stop \(rpo_server: pid \d+ is not a running "
+                                  r"d4ro-server: nothing ended, server\.pid removed\)$", v, re.M) is not None,
+          f"rp_pair server died before the end's stop: a failure among the problems: exit {code}\n{v}\n{out}")
+
+
+def test_rp_pair_server_log_lost(root):
+    # fix round 1 (F3, R194b; review M4): a server log that cannot be copied to NAME_server.log is 'not judged'
+    (code, out, runs), d = rp_srv_run(root, "sl", "1 quit\n", "--solo", "--rp", "online", "--server-counts-wait", "5",
+                                      FAKE_RPO_STOP_RM_LOG="1")
+    v = rp_verdict(runs, "sl")
+    check(code == 1 and rp_first(v).startswith("verdict not judged: server log not copied: ")
+          and (rp_srv_line(v, "server log") or "").startswith("not copied (")
+          and not os.path.exists(os.path.join(runs, "sl_server.log")),
+          f"rp_pair server log lost: not judged, said in the server log line: exit {code}\n{v}\n{out}")
 
 
 def test_rp_pair_online_two_leave(root):

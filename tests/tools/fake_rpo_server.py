@@ -21,7 +21,9 @@ Every call appends its arguments, joined by |, as one line `<verb> <args>` to D/
 
 Differences from the real tool (a hypothesis about it): no port check (the real start refuses when TCP or UDP 7400 is
 bound), no Go build, no d4ro.json, no keygen program; the child is a Python process, not a d4ro-server.exe (the real stop
-checks the image name with tasklist, this one only that the pid runs); counts lines come every FAKE_RPO_COUNTS_EVERY
+checks the image name with tasklist, this one only that the pid runs; for a pid that does not run both print the same
+exit-0 text "pid <pid> is not a running d4ro-server: nothing ended, server.pid removed", and for a missing server.pid
+"no server.pid in <run>: nothing to stop"); counts lines come every FAKE_RPO_COUNTS_EVERY
 seconds instead of every 60 s, and their fields are made up; the real stop uses taskkill /F, this one TerminateProcess.
 
 Bad days (environment variables; set and not empty = on):
@@ -33,6 +35,11 @@ Bad days (environment variables; set and not empty = on):
   FAKE_RPO_COUNTS_MAX=N       the child writes at most N counts lines
   FAKE_RPO_STOP_FAIL          stop exits 1 with the real tool's text "pid <pid> still runs 10 s after taskkill" and leaves
                               the child running
+  FAKE_RPO_CHILD_DIES=S       the child ends itself after S seconds (a server that died during the run); stop then
+                              prints the real tool's exit-0 text for a pid that does not run, "pid <pid> is not a
+                              running d4ro-server: nothing ended, server.pid removed" (rpo_server.py:145-148)
+  FAKE_RPO_STOP_RM_LOG        stop removes D/server.log after ending the child (a log the driver cannot copy; the real
+                              tool never does this)
 """
 import os
 import subprocess
@@ -110,7 +117,8 @@ def child(run):
     t0 = time.time()
     k = 0
     nxt = t0 + every
-    while time.time() - t0 < LIFETIME_S:
+    lifetime = float(os.environ.get("FAKE_RPO_CHILD_DIES") or LIFETIME_S)
+    while time.time() - t0 < min(lifetime, LIFETIME_S):
         time.sleep(0.05)
         if time.time() >= nxt:
             nxt += every
@@ -194,6 +202,8 @@ def stop(run, args):
             sys.exit(f"rpo_server: pid {pid} still runs 10 s after taskkill")
         time.sleep(0.05)
     os.remove(pid_file)
+    if os.environ.get("FAKE_RPO_STOP_RM_LOG"):
+        os.remove(os.path.join(run, "server.log"))
     say(f"pid {pid} ended")
 
 

@@ -76,10 +76,12 @@ after the copies:
     ended first, leaving the server alone; then the driver waits up to --server-counts-wait seconds (default 75; the
     server writes a "counts ..." line to D/server.log once a minute) for one more line holding "counts " than D/server.log
     had when the copies had ended, and quotes the newest; then "<python> -I tools/rpo_server.py stop --run-dir D" runs,
-    once (output appended to NAME_server.txt; a non-zero exit is "failed: server stop failed: <its last line>"), and
-    D/server.log is copied to <DIR>/NAME_server.log (D is shared by several runs, and the next start moves the log
-    aside); only then are the processes left running listed, so a server the stop could not end is named there and fails
-    the run.
+    once (output appended to NAME_server.txt; a non-zero exit is "failed: server stop failed: <its last line>"; an exit-0
+    output that says the server was not running, "no server.pid in D: nothing to stop" or "pid N is not a running
+    d4ro-server: nothing ended, server.pid removed", is "failed: server ended before its stop (<that line>)", also after
+    a server stop step), and D/server.log is copied to <DIR>/NAME_server.log (D is shared by several runs, and the next
+    start moves the log aside; a copy that fails is "not judged: server log not copied: <why>"); only then are the
+    processes left running listed, so a server the stop could not end is named there and fails the run.
   - a `server stop` step (see Scenario files) runs that stop at its place in the scenario instead (once: nothing is
     stopped at the end), and the counts are then not read.
   - the verdict file has the lines "server: <the rpo_server line the start printed>" (or "server: not started: <why>"),
@@ -134,6 +136,13 @@ One step per line; blank lines and lines starting with # are skipped. A step nam
       again. A wait that times out moves nothing. A watched file must only be appended to: if it becomes shorter than the
       position (rewritten), the next wait reads it again from its start (line numbers too); a rewrite that is not shorter
       than the position is not noticed, and the first line read can then be a fragment.
+      ud/online/rpo.log (fix round 1, F1): the save a copy starts from may carry an earlier start's rpo.log (a copy of
+      an earlier run's user data), and the game appends to it. So a wait on rpo.log considers only the lines after this
+      copy's own start line, "<seq> f=<frame> rpo.log: start at <ISO local>, pid <pid>, appended" whose <pid> is the
+      process the driver started (the game writes its own pid; the start line itself is never matched); a start line
+      of another pid opens nothing. The game cuts a file over 1 MB to its last 1 MB when it opens it: a file that became
+      shorter than the position is searched again from its start for the copy's own start line, so the carried lines
+      before it are never read as this start's.
       game.log across a roll-over: a wait reads the live game.log only. When the log rolls (see the arguments above), the
       new game.log is shorter than the wait's position, so the next read starts at its line 1 (and the "matched game.log
       line N" count with it); the lines the copy wrote into the old file after the wait's last read (up to 0.1 s of
@@ -522,7 +531,8 @@ The verdict
                                           no socket line for copy N / diagnostics not shown for copy N /
                                           answers not applied for copy N / <image> pid <n> started during the run /
                                           mode line shows a built-in server or key for copy N / no server counts line
-                                          within <S> s (the last two: --server-run-dir, "The local server")
+                                          within <S> s / server log not copied: <why> (the last three:
+                                          --server-run-dir, "The local server")
   verdict failed: <why>         (exit 1): a step, a judge, an exit code, a copy the driver had to end, a leftover process
 then every problem ("problem: <kind>: <text>"; the verdict is decided from this one list: the first refusal, else the first
 not-judged problem, else the first failure), then the build line ("build: " and the first line of snapshot.txt in the
