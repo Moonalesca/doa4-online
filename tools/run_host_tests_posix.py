@@ -61,13 +61,15 @@ DEFAULT_COMPILE_TIMEOUT = 1800  # seconds for each compile
 
 # The Windows-only headers (#include <...>), lower case. Built from the sources: every angle include in the closures
 # of the 75 host tests was placed once (C or C++ standard, POSIX, Linux or compiler, Windows-only, SDK or third party;
-# 71 at first, the four 0.3.8 runners' includes checked at the 0.3.8 merge: all standard or already listed).
+# 71 at first, the four 0.3.8 runners' includes checked at the 0.3.8 merge: all standard or already listed; share.h
+# added when the real online M1 runners came in: src/retail/rp_hash.cpp and rpo_live.cpp include it for _wfsopen's
+# _SH_DENYWR, inside their _WIN32 blocks).
 # The first three rows are the Windows-only ones found there (tests/tools/test_release_tools.py checks that every
 # header found inside a Windows-only block is one of them); the last row is others of the kind, which no test names yet.
 WINDOWS_HEADERS = frozenset((
     "windows.h", "winsock2.h", "ws2tcpip.h", "winhttp.h", "bcrypt.h", "iphlpapi.h", "intrin.h", "process.h", "psapi.h",
     "shlobj.h", "shellapi.h", "shobjidl.h", "knownfolders.h", "objbase.h", "wincodec.h", "winioctl.h", "wrl/client.h",
-    "mstcpip.h", "wlanapi.h",
+    "mstcpip.h", "wlanapi.h", "share.h",
     "io.h", "direct.h", "conio.h",
 ))
 

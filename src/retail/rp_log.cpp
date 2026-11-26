@@ -38,7 +38,13 @@
 #include <string_view>
 #include <vector>
 
+#ifdef _WIN32
 #include <process.h>  // _getpid (LR8's start line)
+#define RP_LOG_GETPID _getpid
+#else
+#include <unistd.h>  // getpid (LR8's start line)
+#define RP_LOG_GETPID getpid
+#endif
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -54,12 +60,17 @@ namespace doa4::rp {
 namespace {
 
 std::string EnvValue(const char* name) {
+#ifdef _WIN32
   char* v = nullptr;
   size_t size = 0;
   if (_dupenv_s(&v, &size, name) != 0 || !v) return std::string();
   std::string value(v);
   std::free(v);
   return value;
+#else
+  const char* v = std::getenv(name);
+  return v ? std::string(v) : std::string();
+#endif
 }
 
 // Never destroyed: a guest thread may still log while the process exits.
@@ -141,10 +152,15 @@ std::string StartLine() {
   char when[32] = "?";
   const std::time_t now = std::time(nullptr);
   std::tm local{};
-  if (now != std::time_t(-1) && localtime_s(&local, &now) == 0) {
+#ifdef _WIN32
+  const bool have_local = now != std::time_t(-1) && localtime_s(&local, &now) == 0;
+#else
+  const bool have_local = now != std::time_t(-1) && localtime_r(&now, &local) != nullptr;
+#endif
+  if (have_local) {
     if (std::strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%S", &local) == 0) std::snprintf(when, sizeof when, "?");
   }
-  return std::string("stand-in log: start at ") + when + ", pid " + std::to_string(_getpid()) + ", appended";
+  return std::string("stand-in log: start at ") + when + ", pid " + std::to_string(RP_LOG_GETPID()) + ", appended";
 }
 
 // Task 12: rpo.log's first line of a start (the file is appended to across starts, cut to its last 1 MB).
