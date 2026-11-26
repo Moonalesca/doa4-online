@@ -797,16 +797,18 @@ def test_np_offline_check_sdl_pads(root):
 
 def test_np_offline_check_library_options(root):
     # Costume library Task 10 (ruling C74): --userdata DIR (the folder copied into the run's ud; default the pristine
-    # save), --seconds N (default 95, refused above 140 and below 1), DOA4_LIBRARY_TEST_FORCE and DOA4_SUITS_PHOTOS reach
-    # the game (other DOA4_ variables still do not), and the game always starts muted (--audio_mute=true).
+    # save), --seconds N (default 95, refused above 140 and below 1), DOA4_LIBRARY_TEST_FORCE, DOA4_SUITS_PHOTOS and
+    # DOA4_SUITS_SCENE (DOA2U Task 6b: the attract scene force) reach the game (other DOA4_ variables still do not), and the
+    # game always starts muted (--audio_mute=true).
     mod = load("np_offline_check")
     env = mod.child_env({"DOA4_LIBRARY_TEST_FORCE": "1", "DOA4_SUITS_PHOTOS": "200:40:30", "DOA4_NP": "record",
-                         "DOA4_PROBE_FULL": "first", "DOA4_SUITS_SCENE": "0=5:#1"})
+                         "DOA4_PROBE_FULL": "first", "DOA4_SUITS_SCENE": "0=5:#1", "DOA4_SUITS_COUNT_TRACE": "1"})
     check(env.get("DOA4_LIBRARY_TEST_FORCE") == "1", f"child_env passes DOA4_LIBRARY_TEST_FORCE: {env!r}")
     check(env.get("DOA4_SUITS_PHOTOS") == "200:40:30", f"child_env passes DOA4_SUITS_PHOTOS: {env!r}")
+    check(env.get("DOA4_SUITS_SCENE") == "0=5:#1", f"child_env passes DOA4_SUITS_SCENE: {env!r}")
     check("DOA4_NP" not in env and "DOA4_PROBE_FULL" not in env, f"child_env: other DOA4_ variables stay out: {env!r}")
-    # By name, not by prefix: a DOA4_SUITS_ switch other than DOA4_SUITS_PHOTOS stays out too.
-    check("DOA4_SUITS_SCENE" not in env, f"child_env: DOA4_SUITS_SCENE stays out: {env!r}")
+    # By name, not by prefix: a DOA4_SUITS_ switch other than DOA4_SUITS_PHOTOS and DOA4_SUITS_SCENE stays out too.
+    check("DOA4_SUITS_COUNT_TRACE" not in env, f"child_env: DOA4_SUITS_COUNT_TRACE stays out: {env!r}")
 
     def parsed(*args):
         try:

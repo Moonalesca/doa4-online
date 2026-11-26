@@ -209,7 +209,9 @@ In the count line, `installed` counts distinct packages (entries naming one mode
 `refused` counts entries. The install runs once per start, in a lobby process only (never in an online session, a
 record run or a replay), before any game code runs. Without the library in place, or with its rows off, the list is
 empty and the runtime says `[doa4][DOA2U] no packages, native rendering active`. An outfit refused later, by its limit,
-leaves its package installed and unused. Captures stay off unless `doa2u-capture.enabled` is in the user data `logs`
+leaves its package installed and unused. An outfit refused by one of its install entries (its body's or a part's
+package) keeps its other entries installed, and they may switch the runtime on: the same kind of cost as an outfit
+refused after the install. Captures stay off unless `doa2u-capture.enabled` is in the user data `logs`
 folder.
 
 **Leon's split.** A listed Leon (8) outfit with a `part` row gives Leon the split 0x1000000 / 0x200000 at start (see

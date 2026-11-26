@@ -12,7 +12,7 @@ game N seconds (default 95, at most 140: a longer call outlives a subagent's for
 process started here is ended (never another game process). The game starts muted and gets
 SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT=0x0000/0x0000 (SDL opens no real controller) unless this script's own
 environment already sets that variable. Of the caller's DOA4_ variables only the test switches in PASS_THROUGH
-reach the game.
+reach the game (DOA4_LIBRARY_TEST_FORCE, DOA4_SUITS_PHOTOS, DOA4_SUITS_SCENE).
 """
 import os
 import shutil
@@ -32,8 +32,9 @@ CACHE = os.path.join(RUNS, "cache_shared")
 GAME = np_run.GAME_DIR
 RUN_SECONDS = 95  # how long the game runs before this script ends it, without --seconds (the tools test shortens it)
 MAX_SECONDS = 140  # the most --seconds takes
-# The caller's DOA4_ variables that reach the game: the costume library's test switch and the photo burst.
-PASS_THROUGH = ("DOA4_LIBRARY_TEST_FORCE", "DOA4_SUITS_PHOTOS")
+# The caller's DOA4_ variables that reach the game: the costume library's test switch, the photo burst and the attract
+# scene force (DOA2U Task 6b; offline-only test switches).
+PASS_THROUGH = ("DOA4_LIBRARY_TEST_FORCE", "DOA4_SUITS_PHOTOS", "DOA4_SUITS_SCENE")
 
 # The runtime opens the host's game controllers through SDL even without a session, and a game running
 # unattended would read the user's pad (a pad in use in another game took the attract demo into the menus). This

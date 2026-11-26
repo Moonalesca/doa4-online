@@ -16,7 +16,11 @@ The start-up call (ruling Q6.4a, DOA2U Task 6; it replaced Q1.6): doa2u::Install
 doa2u::InstallAtStartUp in doa2u_runtime.cpp (which sets the capture folder first); that is called once in src, as a
 top-level statement of the app's InstallLobbyCostumes (not nested in a condition), and InstallLobbyCostumes is called once,
 inside the lobby-process block of InstallSuitsAndColours (the gate of the costume library's Apply), never in a match
-process (an online session, a record run, a replay).
+process (an online session, a record run, a replay). Task 6b (6a review M1) tightened it with four rules: the call's
+statement is one of two allowed shapes (a declaration initialised by the call, or the call alone); InstallLobbyCostumes
+has no return of its own before the call (a lambda's return does not count); InstallPackages is matched by identifier
+(any qualification, comments cut), one call outside its definition and declaration; and the call sits after the
+WriteSplitsAndCheck call and before the ApplyExcept call, each named once in InstallLobbyCostumes' body.
 
 Run: py -3 -I tests/tools/test_doa2u_copies.py   (binds nothing, writes nothing)
 """
@@ -194,7 +198,13 @@ def block(lines, open_index):
 
 LOBBY_IF = "if (kind_ == doa4::colour_costumes::ProcessKind::kLobby) {"
 RUNTIME = os.path.join(SRC, "doa2u_runtime.cpp")
-INSTALL = "doa2u::InstallPackages("
+RUNTIME_H = os.path.join(SRC, "doa2u_runtime.h")
+INSTALL_ID = re.compile(r"\bInstallPackages\s*\(")  # by identifier: InstallPackages(, doa2u::.., d2::.. alike
+INSTALL_DEF = "InstallResult InstallPackages("  # its definition (doa2u_runtime.cpp) and declaration (doa2u_runtime.h)
+CALL_SHAPES = (r"^(const\s+)?[\w:]+\s+\w+\s*=\s*doa4::doa2u::InstallAtStartUp\(.*\);$",
+               r"^doa4::doa2u::InstallAtStartUp\(.*\);$")
+SPLITS_CALL = "WriteSplitsAndCheck("
+APPLY_CALL = "ApplyExcept("
 START_DEF = "InstallResult InstallAtStartUp("  # its definition in doa2u_runtime.cpp
 START_CALL = "doa4::doa2u::InstallAtStartUp("
 LIBRARY_DEF = "void InstallLobbyCostumes("
@@ -209,17 +219,60 @@ def body_of(lines, first):
     raise LookupError("no opening brace")
 
 
-def startup_problems(app_lines, src_texts):
-    """What is wrong with the start-up call's placement (ruling Q6.4a, which replaced Q1.6)."""
+def install_package_sites(src_texts):
+    """(calls, definitions): every `InstallPackages(` by identifier in the code of src's lines (any qualification: plain,
+    doa2u::, the runtime's d2:: alias), as (path, 1-based line) once per occurrence; lines whose code starts with the
+    definition's or declaration's text are the second list."""
+    calls, defs = [], []
+    for path in sorted(src_texts):
+        for n, line in enumerate(src_texts[path].split("\n"), 1):
+            c = code(line)
+            hits = len(INSTALL_ID.findall(c))
+            if hits:
+                (defs if c.startswith(INSTALL_DEF) else calls).extend([(path, n)] * hits)
+    return calls, defs
+
+
+def early_returns(app_lines, library_body, call):
+    """(returns, in_lambdas): the 0-based lines of InstallLobbyCostumes' own `return` statements before the call, and the
+    lines of the returns there that sit inside a lambda: a brace block opened on a line whose code holds `](` before that
+    brace (a one-line `[..](..) { return ..; }` included). Any other brace block (an if, a loop, a bare block) counts as
+    the function's own."""
+    stack, returns, in_lambdas = [], [], []
+    for i in library_body:
+        if i >= call:
+            break
+        c = code(app_lines[i])
+        for m in re.finditer(r"[{}]|\breturn\b", c):
+            if m.group() == "{":
+                stack.append("](" in c[: m.start()])
+            elif m.group() == "}":
+                if stack:
+                    stack.pop()
+            else:
+                (in_lambdas if any(stack) else returns).append(i)
+    return returns, in_lambdas
+
+
+def startup_problems(app_lines, src_texts, info=None):
+    """What is wrong with the start-up call's placement (ruling Q6.4a, which replaced Q1.6; Task 6b's four rules: the call's
+    statement shape, no early return before it, InstallPackages by identifier, and its place between the split check
+    and Apply). `info` (a dict), when given, receives what the rules matched."""
     problems = []
-    install_sites = [(p, t.count(INSTALL)) for p, t in src_texts.items() if INSTALL in t]
-    if install_sites != [(RUNTIME, 1)]:
-        problems.append(f"doa2u::InstallPackages call sites in src: {install_sites!r}, expected one in doa2u_runtime.cpp")
+    info = {} if info is None else info
+    calls, defs = install_package_sites(src_texts)
+    info["install_calls"], info["install_defs"] = calls, defs
+    if sorted(p for p, _ in defs) != sorted([RUNTIME, RUNTIME_H]):
+        problems.append(f"InstallPackages definition and declaration lines: {defs!r}, expected one each in "
+                        "doa2u_runtime.cpp and doa2u_runtime.h")
+    if [p for p, _ in calls] != [RUNTIME]:
+        problems.append(f"doa2u::InstallPackages call sites in src (by identifier): {calls!r}, expected one in "
+                        "doa2u_runtime.cpp")
     runtime_lines = src_texts.get(RUNTIME, "").split("\n")
     defs = [i for i, line in enumerate(runtime_lines) if code(line).startswith(START_DEF) and code(line).endswith("{")]
     if len(defs) != 1:
         return problems + [f"{START_DEF} defined {len(defs)} times in doa2u_runtime.cpp (expected 1)"]
-    if not any(INSTALL in runtime_lines[i] for i in body_of(runtime_lines, defs[0])):
+    if not any(INSTALL_ID.search(code(runtime_lines[i])) for i in body_of(runtime_lines, defs[0])):
         problems.append(f"{START_DEF} does not call InstallPackages")
     call_sites = [(p, t.count(START_CALL)) for p, t in src_texts.items() if START_CALL in t]
     if call_sites != [(APP, 1)]:
@@ -238,6 +291,22 @@ def startup_problems(app_lines, src_texts):
     prev = [i for i in library_body if i < call and code(app_lines[i])]
     if prev and not code(app_lines[prev[-1]]).endswith((";", "}")):
         problems.append(f"the start-up call follows a line that does not end a statement: {app_lines[prev[-1]].strip()!r}")
+    # (1) Statement shape, an allow-list: a declaration initialised by the call, or the call alone.
+    if not any(re.match(shape, code(app_lines[call])) for shape in CALL_SHAPES):
+        problems.append(f"the start-up call's statement shape is not allowed: {code(app_lines[call])!r}")
+    # (2) No return of InstallLobbyCostumes itself before the call (a lambda's return does not count).
+    returns, in_lambdas = early_returns(app_lines, library_body, call)
+    info["returns_in_lambdas"] = [i + 1 for i in in_lambdas]
+    if returns:
+        problems.append(f"InstallLobbyCostumes returns before the start-up call (lines {[i + 1 for i in returns]})")
+    # (4) Placement: after the split check, before Apply, each named once in the body.
+    splits = [i for i in library_body for _ in range(code(app_lines[i]).count(SPLITS_CALL))]
+    applies = [i for i in library_body for _ in range(code(app_lines[i]).count(APPLY_CALL))]
+    info["placement"] = ([i + 1 for i in splits], call + 1, [i + 1 for i in applies])
+    if len(splits) != 1 or len(applies) != 1 or not splits[0] < call < applies[0]:
+        problems.append(f"the start-up call's placement: {SPLITS_CALL} at {[i + 1 for i in splits]}, the call at {call + 1}, "
+                        f"{APPLY_CALL} at {[i + 1 for i in applies]} in InstallLobbyCostumes (expected each once, the call "
+                        "between them)")
     named = sum(t.count(LIBRARY_CALL) for t in src_texts.values())
     if named != 2:  # its definition and its one call
         problems.append(f"InstallLobbyCostumes is named {named} times in src (expected its definition and one call)")
@@ -386,7 +455,13 @@ class StartupCallInTheLobbyGate(unittest.TestCase):
         self.src = src_texts()
 
     def test_one_call_in_the_lobby_block(self):
-        problems = startup_problems(self.app_lines, self.src)
+        info = {}
+        problems = startup_problems(self.app_lines, self.src, info)
+        rel = lambda sites: [(os.path.relpath(p, ROOT).replace(os.sep, "/"), n) for p, n in sites]
+        print(f"InstallPackages calls by identifier: {rel(info.get('install_calls', []))}; "
+              f"definition/declaration lines: {rel(info.get('install_defs', []))}")
+        print(f"returns before the call inside lambdas (excluded): {len(info.get('returns_in_lambdas', []))} at "
+              f"{info.get('returns_in_lambdas')}; placement (splits, call, apply): {info.get('placement')}")
         self.assertEqual(problems, [], "\n".join(problems))
 
     def moved(self, edit):
@@ -449,6 +524,70 @@ class StartupCallInTheLobbyGate(unittest.TestCase):
         src["elsewhere.cpp"] = "void f() { doa4::doa2u::InstallPackages({}); }\n"
         problems = startup_problems(self.app_lines, src)
         self.assertTrue(any("doa2u::InstallPackages call sites" in p for p in problems), problems)
+
+    # Task 6b (6a review M1): the four rules' controls. Each fails by its own problem text.
+    def call_replaced(self, text):
+        def edit(lines):
+            i = self.call_index(lines)
+            lines[i] = lines[i][: len(lines[i]) - len(lines[i].lstrip())] + text
+        return self.moved(edit)
+
+    def test_control_call_in_a_ternary_fails(self):
+        problems = self.call_replaced("const doa4::doa2u::InstallResult doa2u_result = vanilla ? doa4::doa2u::InstallResult{} : "
+                                      "doa4::doa2u::InstallAtStartUp(UserData() / \"logs\", packages.files);")
+        self.assertTrue(any("statement shape" in p for p in problems), problems)
+
+    def test_control_call_under_a_same_line_if_fails(self):
+        problems = self.call_replaced("if (!vanilla) doa4::doa2u::InstallAtStartUp(UserData() / \"logs\", packages.files);")
+        self.assertTrue(any("statement shape" in p for p in problems), problems)
+
+    def test_control_call_in_a_lambda_wrapper_fails(self):
+        problems = self.call_replaced("const auto install = [&] { return doa4::doa2u::InstallAtStartUp(UserData() / \"logs\", "
+                                      "packages.files); };")
+        self.assertTrue(any("statement shape" in p for p in problems), problems)
+
+    def early_return(self, added):
+        def edit(lines):
+            i = self.call_index(lines)
+            indent = lines[i][: len(lines[i]) - len(lines[i].lstrip())]
+            for k, line in enumerate(added):
+                lines.insert(i - 3 + k, indent + line)
+        return self.moved(edit)
+
+    def test_control_early_return_three_lines_above_fails(self):
+        problems = self.early_return(["if (vanilla) return;"])
+        self.assertTrue(any("returns before the start-up call" in p for p in problems), problems)
+
+    def test_control_early_return_in_an_if_block_fails(self):
+        problems = self.early_return(["if (vanilla) {", "  return;", "}"])
+        self.assertTrue(any("returns before the start-up call" in p for p in problems), problems)
+
+    def runtime_call_added(self, statement):
+        lines = self.src[RUNTIME].split("\n")
+        i = next(i for i, line in enumerate(lines) if code(line) == "return doa4::doa2u::InstallPackages(packages);")
+        lines.insert(i, "  " + statement)
+        src = dict(self.src)
+        src[RUNTIME] = "\n".join(lines)
+        return startup_problems(self.app_lines, src)
+
+    def test_control_unqualified_second_install_call_fails(self):
+        problems = self.runtime_call_added("InstallPackages(packages);")
+        self.assertTrue(any("InstallPackages call sites in src (by identifier)" in p for p in problems), problems)
+
+    def test_control_alias_qualified_install_call_fails(self):
+        problems = self.runtime_call_added("d2::InstallPackages(packages);")
+        self.assertTrue(any("InstallPackages call sites in src (by identifier)" in p for p in problems), problems)
+
+    def test_control_call_after_the_apply_block_fails(self):
+        def edit(lines):
+            line = lines.pop(self.call_index(lines))
+            apply = next(i for i, l in enumerate(lines) if "ApplyExcept(" in code(l))
+            opener = max(i for i in range(apply) if code(lines[i]) == "if (!extras.empty()) {")
+            inside = block(lines, opener)
+            self.assertIn(apply, inside)
+            lines.insert(inside[-1] + 2, line)  # after the block's closing line
+        problems = self.moved(edit)
+        self.assertTrue(any("placement" in p for p in problems), problems)
 
 
 if __name__ == "__main__":

@@ -2523,6 +2523,20 @@ static void TestLimitDropsDoa2uFirst() {
     CHECK(r.errors == std::vector<std::string>{"charId 24: Z: " + at255});
     CHECK(r.applied.size() == 2 && HasApplied(r, "doa2u/D1") && HasApplied(r, "doa2u/D2") && r.guard.records[24] == 255);
   }
+  {  // A replacing extra's record counts (Task 6a review M6). Bayman at 247 records, max 3, len 3: D1 (4) D2 (4) and the
+     // colour slot C replacing her costume 0 (one record, no costume), listed after them. The others take C's record
+     // (248), D1 4 more (252), D2 4 more would be 256: D2 goes, C stays. A trial that left the replacing extra out would
+     // keep D2 (247 + 8 = 255), and the pass would then refuse C by the record limit instead.
+    FakeGuest g;
+    PokeBe32(g, kModelTable + 4, 0x82C5E720 + 8 * 247);
+    CHECK(RecordCount(g.guest, 24) == 247 && g.Get(kMaxTable + 24) == 3 && g.Get(kLenTable + 24) == 3);  // precondition
+    const std::vector<Extra> x = {OutfitExtra(24, "D1", "doa2u/D1", 4, 0x6000), OutfitExtra(24, "D2", "doa2u/D2", 4, 0x6100),
+                                  MakeExtra(24, 0x6200, 0x6201, 0, "C")};
+    const ApplyResult r = ApplyExcept(g.guest, g.alloc, x, {}, kMaxCostumesLimit, false, {"doa2u/D1", "doa2u/D2"});
+    CHECK(RefusedKeys(r) == "doa2u/D2:" + at255);
+    CHECK(r.errors == std::vector<std::string>{"charId 24: D2: " + at255});
+    CHECK(r.applied.size() == 2 && HasApplied(r, "doa2u/D1") && HasApplied(r, "C") && r.guard.records[24] == 252);
+  }
   {  // A split refusal (ApplyExcept's `refused`) keeps its reason and takes no room: D2 pre-refused, D1 and S fit.
     FakeGuest g;
     const uint8_t c = 12;
