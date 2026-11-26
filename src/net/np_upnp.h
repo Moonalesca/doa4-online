@@ -20,6 +20,9 @@ struct Result {
   State state = State::kIdle;
   std::string external_ip, lan_ip, message;
   uint32_t lost = 0;  // how many leased mappings ran out unrenewed in this process (each one: message says so)
+  // Behind another router: true only with State::kOk, when the gateway's verdict was private or it gave no outside
+  // address (the port is open on this router, but not from the internet).
+  bool behind_router = false;
 };
 
 inline constexpr uint32_t kLeaseSeconds = 3600;
