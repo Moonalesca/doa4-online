@@ -1109,6 +1109,36 @@ static void TestNatPmpDeleteOnShutdown() {
   const auto s = g.Sends();
   CHECK(!s.empty() && s.back().bytes == (Bytes{0x00, 0x01, 0x00, 0x00, 0x1C, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
   CHECK(CountIf(s, IsNatMap) == 2);
+  {
+    // the delete's wait is paced too (Task 2 re-review N1): every Receive returns 0 at once once the map is held, so
+    // the unanswered delete's 250 ms costs one Receive call per slice (100 + 100 + 50), never a spin
+    FakeRouter r2;
+    r2.verdict = upnp::detail::Igd::kNoDevice;
+    FakeGateway g2;
+    g2.answer = g.answer;
+    Reset(&r2, &g2, FastDefaultPm());
+    upnp::MapAsync(7200, kAll);
+    CHECK(WaitState(upnp::State::kOk, 2000));
+    int before = 0;
+    {
+      std::lock_guard<std::mutex> l(g2.mu);
+      g2.early = -1;  // the worker is between renewals (no Receive call in flight): the delete meets only early zeros
+      before = g2.receives;
+    }
+    const auto t2 = Clock::now();
+    upnp::Shutdown(2000);
+    const int64_t took2 = Ms(t2);
+    int calls = 0;
+    {
+      std::lock_guard<std::mutex> l(g2.mu);
+      calls = g2.receives - before;
+    }
+    CHECKF(calls >= 1 && calls <= 8, "%d Receive calls in the delete's 250 ms (about 3: one per slice)", calls);
+    CHECKF(took2 >= 240 && took2 < 500, "early-mode Shutdown took %lld ms", (long long)took2);
+    const auto s2 = g2.Sends();
+    CHECK(!s2.empty() && s2.back().bytes == (Bytes{0x00, 0x01, 0x00, 0x00, 0x1C, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                                    0x00}));  // the delete went out
+  }
 }
 
 static void TestUnmapDuringStepCancelsAndDeletes() {
@@ -1396,7 +1426,9 @@ static void TestNatPmpShippedCapEndsMap() {
     if (!g.close_t.empty()) end = g.close_t.back();
   }
   CHECKF(map_first >= 0 && nat_first >= 0, "no map sent");
-  CHECKF(end - nat_first >= 1990 && end - nat_first < 2150, "NAT-PMP ended %lld ms after its first send (cap 2000)",
+  // 1,950: the cap starts before Open and the first Send stamp, so 1,990 left about 10 ms on a loaded PC (Task 2
+  // re-review N2); a smaller cap (1,900) still ends below it
+  CHECKF(end - nat_first >= 1950 && end - nat_first < 2150, "NAT-PMP ended %lld ms after its first send (cap 2000)",
          (long long)(end - nat_first));
   CHECKF(map_first >= 0 && end - map_first < 700, "the map exchange lasted %lld ms", (long long)(end - map_first));
   CHECKF(EndsWith(upnp::Get().message, " PCP / NAT-PMP: no answer from the router."), "message '%s'", upnp::Get().message.c_str());
