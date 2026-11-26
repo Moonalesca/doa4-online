@@ -209,7 +209,8 @@ struct State {
   slow_fps::Window slow_window;      // DOA4_NP_TEST_SLOW_FPS: the 600-frame window's sleeps (its line beside the window line)
   uint32_t adiag_lines = 0;
   // output speed diagnostics (read-only telemetry, rex_audio_speed_stats): the 600-frame window's "aspeed:" line and
-  // the session's "aspeed total:" line at Quit, from deltas of the SDK's cumulative counters
+  // the session's "aspeed total:" line at the session's end (every end route: Quit, EndOnline, Shutdown's online
+  // branch; AspeedTotal), from deltas of the SDK's cumulative counters
   // aspeed_init: set (release) by the game thread once aspeed_base is filled; the end routes may run on another thread
   std::atomic<bool> aspeed_init{false};
   std::atomic<bool> aspeed_total_logged{false};  // AspeedTotal: once per session, whichever end route comes first
@@ -697,9 +698,12 @@ void WriterLoop() {
 }
 
 // Output speed diagnostics (rex_audio_speed_stats; read-only: nothing sent, hashed or written to guest memory). The
-// baseline is taken at the session's first frame hook, like adiag_init.
+// baseline is taken at the session's first frame hook, like adiag_init. The switch's value at that hook is logged
+// once per session ("aspeed switch:"; a flip during the session is the menu's "[doa4][UI]" line).
 void AspeedInit(State& s) {
   if (s.aspeed_init.load(std::memory_order_relaxed)) return;
+  Log(std::string("aspeed switch: audio_follow_speed ") +
+      (rex::cvar::Query<bool>("audio_follow_speed") ? "true" : "false"));
   rex_audio_speed_stats(&s.aspeed_base);
   s.aspeed_prev = s.aspeed_base;
   s.aspeed_init.store(true, std::memory_order_release);
