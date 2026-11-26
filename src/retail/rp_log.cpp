@@ -126,8 +126,9 @@ FILE* OpenCallLog(const Switch& s, const std::string& np_dir, std::string& shown
            " is not a path");
     return nullptr;
   }
-  FILE* f = nullptr;
-  if (_wfopen_s(&f, path.c_str(), appended ? L"ab" : L"wb") != 0 || !f) {
+  // R199: shared for reading (rpo_live.h OpenSharedLog), so a run driver can read the log while the game holds it
+  FILE* f = rpo::live::OpenSharedLog(path, appended);
+  if (!f) {
     Refuse(shown);
     return nullptr;
   }
@@ -177,8 +178,8 @@ static FILE* OpenRpoLog(const std::filesystem::path& user_data, std::string& sho
   if (!rpo::live::CutLog(path, rpo::live::kLogKeepBytes, &why)) {
     REXLOG_INFO("[doa4][RP] rpo.log not cut ({}): appended as it is", why);
   }
-  FILE* f = nullptr;
-  if (_wfopen_s(&f, path.c_str(), L"ab") != 0 || !f) {
+  FILE* f = rpo::live::OpenSharedLog(path, true);  // R199: shared for reading (the run driver's waits)
+  if (!f) {
     REXLOG_INFO("[doa4][RP] rpo.log not opened: {}; running as the base build", shown);
     return nullptr;
   }

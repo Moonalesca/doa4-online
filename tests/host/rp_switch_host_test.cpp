@@ -198,8 +198,32 @@ static void OnlineChecks(const std::string& missing) {
     CHECK(Asked(asked, "DOA4_RPO_SERVER") && Asked(asked, "DOA4_RPO_KEY") && Asked(asked, "DOA4_RPO_UDP_PORT") &&
           Asked(asked, "DOA4_RPO_ALLOW_PRIVATE") && Asked(asked, "DOA4_RPO_BLOCK_DIRECT"));
   }
-  {  // DOA4_RPO_SERVER: host:port; an IPv4 address or a name; port 1 to 65535
-    const auto server = [](const std::string& v) { return Run(Online({{"DOA4_RPO_SERVER", v}})); };
+  // A valid DOA4_RPO_KEY (review C1: a server needs one): bytes 0x11 .. 0x30.
+  std::string some_key;
+  for (int i = 0; i < 32; ++i) {
+    char b[3];
+    std::snprintf(b, sizeof b, "%02x", 0x11 + i);
+    some_key += b;
+  }
+  {  // review C1: a server with no key, or an all-zero key, is refused (the zero key is "no key"; Ed25519 accepts a
+     // forged signature against it). Wrong versions: no check (the server applied with the zero key), the check
+     // only for a missing key (64 zeros pass), the check also without a server (the built-in empty host).
+    const std::string zeros(64, '0');
+    const char* need = "DOA4_RPO_KEY is missing or all zero";
+    CHECK(Refused(Run(Online({{"DOA4_RPO_SERVER", "127.0.0.1:7400"}})), need));
+    CHECK(Refused(Run(Online({{"DOA4_RPO_SERVER", "rpo.example.com:7400"}, {"DOA4_RPO_KEY", zeros}})), need));
+    const Switch k = Run(Online({{"DOA4_RPO_SERVER", "127.0.0.1:7400"}, {"DOA4_RPO_KEY", some_key}}));
+    CHECK(k.mode == Mode::kOnline && k.problem.empty() && k.rpo_server_given && k.rpo_key_given && k.rpo_key[0] == 0x11);
+    const Switch z = Run(Online({{"DOA4_RPO_KEY", zeros}}));  // no server (the built-in host is empty): no problem
+    CHECK(z.mode == Mode::kOnline && z.problem.empty() && z.rpo_host.empty() && z.rpo_key == Key{} && z.rpo_key_given);
+    // a malformed key beside a server: the key's own problem only
+    const Switch m = Run(Online({{"DOA4_RPO_SERVER", "127.0.0.1:7400"}, {"DOA4_RPO_KEY", "x"}}));
+    CHECK(Refused(m, "DOA4_RPO_KEY=x is not 64 hex digits") && !Names(m, need));
+  }
+  {  // DOA4_RPO_SERVER: host:port; an IPv4 address or a name; port 1 to 65535 (each with a key: review C1)
+    const auto server = [&some_key](const std::string& v) {
+      return Run(Online({{"DOA4_RPO_SERVER", v}, {"DOA4_RPO_KEY", some_key}}));
+    };
     const auto good = [&server](const std::string& v, const char* host, uint16_t port) {
       const Switch s = server(v);
       return s.mode == Mode::kOnline && s.problem.empty() && s.rpo_server_given && s.rpo_host == host &&

@@ -33,6 +33,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "rpo_addr.h"  // review C2: ValidNumber, XuidOf (WIRE.md W3)
+
 namespace doa4::rpo {
 
 namespace {
@@ -388,6 +390,10 @@ SignIn Client::Start(const ClientConfig& config, const Identity& identity, Log l
   log_ = std::move(log);
   if (cfg_.host.empty()) {
     Say("no built-in server: this start is offline");
+    return SignIn{};
+  }
+  if (cfg_.server_key == crypto::Key32{}) {  // review C1: the zero key is "no key", never a pinned one
+    Say("no server key: this start is offline");
     return SignIn{};
   }
   if (!NetInit()) {
@@ -838,6 +844,8 @@ SignIn Client::Handshake(Conn* c, Clock::time_point deadline) {
   if (!fv || fv->type != wire::kTypeWelcome) return SignIn{SignIn::Result::kBadServer};
   auto w = wire::DecodeWelcome(fv->body);
   if (!w) return SignIn{SignIn::Result::kBadServer};
+  // review C2: the number and xuid follow WIRE.md W3 (the server never issues another), or nothing is adopted
+  if (!ValidNumber(w->number) || w->xuid != XuidOf(w->number)) return SignIn{SignIn::Result::kBadServer};
   c->recv_seq = 2;
   c->last_queued = Clock::now();
   c->last_recv = c->last_queued;

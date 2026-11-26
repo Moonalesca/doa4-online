@@ -13,7 +13,8 @@
 //   ClientConfig::signin_wait_ms (4000), plus the resolve of a host NAME, which has no time limit (Task 10 deferred
 //   minor 4; an IPv4 literal resolves at once). kOk: an online start (kOnline, empty text); the WELCOME's number is
 //   written into the identity file when it differs from the file's (SaveIdentity; a failed save is logged, the start
-//   stays online). kNoAnswer and kBadServer: kOffline with kNoAnswerText. kRefused: kOffline with kRefusedPrefix + the
+//   stays online). kNoAnswer: kOffline with kNoAnswerText; kBadServer: kOffline with kBadServerText (review L4).
+//   kRefused: kOffline with kRefusedPrefix + the
 //   client's sanitised REFUSE text (whatever its code: the start follows SignIn::Result, never the code). An empty host
 //   (the built-in kServerHost of this milestone) is kNoAnswer with no connection attempt (rpo_client.h).
 // - logs one line through `log`: "start: online as <name> (player <number>)", "start: offline: <text>" or
@@ -41,6 +42,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -74,6 +76,13 @@ struct StartReport {
 inline constexpr const char* kNoAnswerText =
     "DOA ONLINE is offline: the server did not answer. Restart the game to try again.";
 inline constexpr const char* kRefusedPrefix = "DOA ONLINE is offline: ";
+// Review L4: kBadServer (a CHALLENGE that does not verify under the key, or a protocol fault: a wrong DOA4_RPO_KEY or
+// another server version) and kReplaced (this player signed in on another copy) each have their own text, no longer
+// than kNoAnswerText, plain ASCII.
+inline constexpr const char* kBadServerText =
+    "DOA ONLINE is offline: wrong server key or version. Check the game's version.";
+inline constexpr const char* kReplacedText =
+    "DOA ONLINE is offline: you signed in on another copy of the game.";
 // The proof's copy-1 xuid (rp_rules.h Xuid(1) = 0x0009000000000000 + 1): Xuid() of an identity that never signed in.
 inline constexpr uint64_t kNeverSignedInXuid = 0x0009000000000001ull;
 // The time the start text is shown on screen after an offline start's sign-in UI call (NetOverlay).
@@ -84,6 +93,11 @@ inline constexpr uintmax_t kLogKeepBytes = 1024 * 1024;
 // ---- pure ----
 std::filesystem::path IdentityFile(const std::filesystem::path& user_data);  // <user_data>/online/identity
 std::filesystem::path LogFile(const std::filesystem::path& user_data);       // <user_data>/online/rpo.log
+// R199: opens a log the game keeps open (rpo.log, live_calls.log; rp_log.cpp) for append ("ab") or new ("wb"), shared
+// for reading and not for writing, so another program (the run driver) can read it while the game holds it:
+// _wfsopen(..., _SH_DENYWR) under _WIN32, as rp_hash.cpp's fight hash file; std::fopen elsewhere. nullptr when it
+// cannot be opened.
+FILE* OpenSharedLog(const std::filesystem::path& path, bool append);
 // The start of a first sign-in's result (kOk: kOnline, ""; see the header comment).
 StartReport ReportFor(const SignIn& signin);
 // The refusal of an identity error (no value for kNone). `file` is shown as its full path.
@@ -107,8 +121,8 @@ std::optional<std::string> NameFor(uint32_t user, std::optional<Start> start, co
 // The Online tab's one line in place of Host and Join (rule 6 of the brief). Empty: no line (no start: the tab as
 // before). A refused or offline start: its report text, for the whole process. An online start: while link() is kUp
 // "DOA ONLINE test: signed in as <name> (player <number>)"; while it is kDown with last_refuse().code != 0 (a
-// permanent REFUSE on a re-sign-in stopped the client) kRefusedPrefix + its text; otherwise (kDown without a refusal,
-// and kReplaced) kNoAnswerText.
+// permanent REFUSE on a re-sign-in stopped the client) kRefusedPrefix + its text; while it is kReplaced kReplacedText
+// (review L4); otherwise (kDown without a refusal) kNoAnswerText.
 struct TabIn {
   std::optional<Start> start;
   std::string report_text;
@@ -246,8 +260,10 @@ void SetCarrierPortForTest(uint16_t first_port);
 //     the last end-of-room report is posted once more (R106);
 //  3. every MEMBERS push: names through SanitiseName first; a MEMBERS whose sid is the current sid replaces the cache,
 //     takes the room's token and goes to Carrier::SetRoom; any other is dropped and counted (members_dropped);
-//  4. every ROOM_GONE push: one log line "rooms: room gone <low 4 bytes of the sid, hex> reason <n>" and a counter; NO
-//     state changes (D20: the carrier keeps its room; a host learns of expiry from its heartbeat's ACK 3);
+//  4. every ROOM_GONE push: one log line "rooms: room gone <low 4 bytes of the sid, hex> reason <n>" and a counter; the
+//     room, its cache and the carrier's room are kept (D20; a host learns of expiry from its heartbeat's ACK 3). Review
+//     L1: a reason 1 (expired) for the current sid while a MEMBER (not hosting) starts the re-join (step 6), so the
+//     member joins the room its host re-creates; reason 2 (the host deleted it) and another sid's start nothing;
 //  5. while HOSTING: ROOM_HEARTBEAT {sid, filled = the entries of the cached MEMBERS (1 with none, PR-14c), qos = the
 //     hosted room's QoS data (Task 15: KeepHostedQos below; empty only while none was kept)} through Submit whenever
 //     kHeartbeatMs have passed since the last (or since FinishCreate), and at once when the kept data differs from the

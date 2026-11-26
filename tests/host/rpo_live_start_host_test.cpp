@@ -32,6 +32,7 @@
 #include <vector>
 
 #include <process.h>
+#include <share.h>  // _SH_DENYNO (R199's second writer)
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -167,6 +168,39 @@ static void Pure(const fs::path& root) {
   CHECK(live::LogFile(u) == u / "online" / "rpo.log");
   CHECK(std::string(live::kNoAnswerText) ==
         "DOA ONLINE is offline: the server did not answer. Restart the game to try again.");
+  {  // R199: OpenSharedLog (rp_log.cpp opens rpo.log and live_calls.log through it): while the game holds the log,
+     // a second handle reads it (the run driver's waits); a second writer is refused; "ab" keeps the old bytes and
+     // "wb" starts the file anew. Wrong versions: no read sharing (_wfopen_s, the code before R199), write sharing
+     // too, one mode for both.
+    const fs::path lf = root / "shared_log" / "rpo.log";
+    std::error_code ec;
+    fs::create_directories(lf.parent_path(), ec);
+    {
+      std::ofstream old(lf, std::ios::binary | std::ios::trunc);
+      old << "old\n";
+    }
+    const auto read_all = [&lf](bool* opened) {
+      std::ifstream in(lf, std::ios::binary);  // MSVC's filebuf opens with _SH_DENYNO, as a reader that shares
+      *opened = in.is_open();
+      return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    for (const bool append : {true, false}) {
+      FILE* w = live::OpenSharedLog(lf, append);
+      CHECK(w != nullptr);
+      if (!w) continue;
+      std::fputs("line one\n", w);
+      std::fflush(w);
+      bool opened = false;
+      const std::string got = read_all(&opened);
+      CHECK(opened);  // R199: readable while held
+      CHECK(got == (append ? "old\nline one\n" : "line one\n"));
+      FILE* w2 = _wfsopen(lf.c_str(), L"ab", _SH_DENYNO);
+      CHECK(w2 == nullptr);  // no second writer
+      if (w2) std::fclose(w2);
+      std::fclose(w);
+    }
+    CHECK(live::OpenSharedLog(root / "no such folder" / "rpo.log", true) == nullptr);
+  }
 
   {  // ReportFor: the start follows SignIn::Result, never the code (R75, brief "client facts")
     SignIn s;
@@ -175,8 +209,9 @@ static void Pure(const fs::path& root) {
     CHECK(live::ReportFor(s) == (StartReport{Start::kOnline, ""}));
     s.result = SignIn::Result::kNoAnswer;
     CHECK(live::ReportFor(s) == (StartReport{Start::kOffline, live::kNoAnswerText}));
-    s.result = SignIn::Result::kBadServer;
-    CHECK(live::ReportFor(s) == (StartReport{Start::kOffline, live::kNoAnswerText}));
+    s.result = SignIn::Result::kBadServer;  // review L4: its own text, not the no-answer one
+    CHECK(live::ReportFor(s) == (StartReport{Start::kOffline, live::kBadServerText}));
+    CHECK(live::ReportFor(s).text != live::kNoAnswerText);
     s.result = SignIn::Result::kRefused;
     s.refuse_code = 2;
     s.refuse_text = "NAME TAKEN";
@@ -259,9 +294,26 @@ static void Pure(const fs::path& root) {
     CHECK(live::TabLineFor(in) == live::kNoAnswerText);
     in.last_refuse = {};
     CHECK(live::TabLineFor(in) == live::kNoAnswerText);
-    in.link = Client::Link::kReplaced;
+    in.link = Client::Link::kReplaced;  // review L4: its own text, a refusal the client still holds or not
     in.last_refuse = {2, "NAME TAKEN"};
-    CHECK(live::TabLineFor(in) == live::kNoAnswerText);  // only kDown shows the refusal
+    CHECK(live::TabLineFor(in) == live::kReplacedText);  // only kDown shows the refusal
+    in.last_refuse = {};
+    CHECK(live::TabLineFor(in) == live::kReplacedText);
+    CHECK(live::TabLineFor(in) != live::kNoAnswerText);
+  }
+  {  // review L4: the two texts, pinned; distinct from each other and from the no-answer text; plain printable ASCII
+     // and no longer than kNoAnswerText (80 bytes), the text they stand beside on the tab and in the notice
+    CHECK(std::string(live::kBadServerText) ==
+          "DOA ONLINE is offline: wrong server key or version. Check the game's version.");
+    CHECK(std::string(live::kReplacedText) == "DOA ONLINE is offline: you signed in on another copy of the game.");
+    const std::string none = live::kNoAnswerText;
+    CHECK(none.size() == 80);
+    for (const std::string t : {std::string(live::kBadServerText), std::string(live::kReplacedText)}) {
+      bool ascii = !t.empty();
+      for (const char ch : t) ascii = ascii && ch >= 0x20 && ch <= 0x7E;
+      CHECK(ascii && t.size() <= none.size() && t != none && t.rfind(live::kRefusedPrefix, 0) == 0);
+    }
+    CHECK(std::string(live::kBadServerText) != live::kReplacedText);
   }
   {  // TimedText: shown from Show's time for for_ms, the last millisecond included, the next one not
     live::TimedText t;
@@ -372,6 +424,10 @@ static void Starts(const fs::path& root) {
     CHECK(fake.welcomes() == 1);
     live::NoteSigninUi();  // an online start asks for no notice
     CHECK(!live::TakeNotice(&notice));
+    // review L4: REPLACED (this player signed in on another copy): the tab shows the replaced text
+    fake.Replace();
+    CHECK(WaitUntil([&] { return live::ProcessClient()->link() == Client::Link::kReplaced; }, 1000));
+    CHECK(live::TabLine() == live::kReplacedText);
     live::ResetForTest();
     CHECK(!live::Started() && !live::Online() && live::ProcessClient() == nullptr);
   }
@@ -446,14 +502,15 @@ static void Starts(const fs::path& root) {
     CHECK(live::TabLine() == "DOA ONLINE is offline: NAME TAKEN");
     live::ResetForTest();
   }
-  {  // a CHALLENGE signed by another key (kBadServer): the no-answer text
+  {  // a CHALLENGE signed by another key (kBadServer): the bad-server text (review L4), on the tab too
     FakeServer::Options o;
     o.challenge_other_key = true;
     FakeServer fake(o);
     CHECK(fake.Start());
     const StartReport r = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink());
     log.Take();
-    CHECK(r == (StartReport{Start::kOffline, live::kNoAnswerText}) && fake.welcomes() == 0);
+    CHECK(r == (StartReport{Start::kOffline, live::kBadServerText}) && fake.welcomes() == 0);
+    CHECK(live::TabLine() == live::kBadServerText);
     live::ResetForTest();
   }
   {  // the built-in host (empty in this milestone): offline at once, no connection, no client thread

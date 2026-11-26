@@ -79,6 +79,10 @@ class FakeServer {
     std::string refuse_text = "refused";  // the REFUSE text (any byte; rpo::wire's Encode keeps it)
     uint32_t number = 0x010203;           // WELCOME number on the first connection
     uint32_t number_later = 0;            // non-zero: WELCOME number on every later connection
+    // Review fix wave (C1, C2; additive, the defaults keep every earlier test's bytes):
+    uint64_t welcome_xuid = 0;            // non-zero: WELCOME xuid in place of 0x0009000000000000 + number
+    bool challenge_zero_sig = false;      // CHALLENGE sig = {01, 0 x 63} (R = the identity point, S = 0): the
+                                          // forgery Monocypher accepts against the all-zero public key
     std::array<uint8_t, 16> udp_ticket{};
     uint16_t udp_port = 7400;
     uint8_t heartbeat_s = 5;
@@ -472,6 +476,10 @@ class FakeServer {
     crypto::Key32 signer = o.server_seed;
     if (o.challenge_other_key) signer[0] ^= 0x5A;
     ch.sig = crypto::Ed25519Sign(signer, msg);
+    if (o.challenge_zero_sig) {
+      ch.sig = {};
+      ch.sig[0] = 0x01;
+    }
     std::vector<uint8_t> ch_body = wire::Encode(ch);
     crypto::Key32 shared{};
     if (!crypto::X25519Shared(eph, hello->client_eph, &shared)) return;
@@ -508,7 +516,7 @@ class FakeServer {
     }
     wire::Welcome w;
     w.number = (conn > 1 && o.number_later != 0) ? o.number_later : o.number;
-    w.xuid = 0x0009000000000000ull + w.number;
+    w.xuid = o.welcome_xuid != 0 ? o.welcome_xuid : 0x0009000000000000ull + w.number;
     w.udp_ticket = o.udp_ticket;
     w.udp_ticket[15] = uint8_t(conn);  // each sign-in's ticket differs
     w.udp_port = o.udp_port;

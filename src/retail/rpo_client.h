@@ -12,7 +12,10 @@
 // Rules (plan Task 10, controller rulings in the task brief):
 // - A failed FIRST sign-in (kNoAnswer, kRefused, kBadServer) ends the thread: this start is offline (design 7.4,
 //   "going online needs a restart"). An empty ClientConfig::host means "no built-in server": kNoAnswer at once, no
-//   connection attempt, no thread.
+//   connection attempt, no thread. So does an all-zero ClientConfig::server_key (review C1: the zero key is "no key
+//   given", and Ed25519 accepts a forged signature against it), with the line "no server key: this start is offline".
+// - A WELCOME whose number is not rpo_addr.h ValidNumber, or whose xuid is not XuidOf(number) (WIRE.md W3), is
+//   kBadServer (review C2): nothing of it is adopted.
 // - link() is kReplaced exactly when a REPLACED frame (52) arrived; the thread then stops. A close without it is a
 //   loss (kDown, then the reconnect schedule).
 // - A re-sign-in whose WELCOME carries another number than the first sign-in's is refused: the connection is

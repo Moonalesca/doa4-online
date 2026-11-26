@@ -282,6 +282,63 @@ void BadChallengeKey() {
   CHECK(p.client.link() == Client::Link::kDown);
 }
 
+// Review C1: an all-zero server key is "no server" (as an empty host): offline at once, no connection, no thread.
+// The fake signs CHALLENGE with the forgery {01, 0 x 63}, which Monocypher verifies against the zero key. Wrong
+// versions: the zero key used as a pinned key (the client signs in to the forger), a connection attempt anyway.
+void ZeroKeyNoConnection() {
+  FakeServer::Options o = FakeOpts();
+  o.challenge_zero_sig = true;
+  FakeServer fake(o);
+  CHECK(fake.Start());
+  ClientConfig cfg = Cfg(fake);
+  cfg.server_key = crypto::Key32{};
+  Lines log;
+  Client c;
+  auto t0 = Clock::now();
+  SignIn r = c.Start(cfg, TestId(), log.sink());
+  CHECK(r.result == SignIn::Result::kNoAnswer);
+  CHECK(MsSince(t0) < 200);
+  CHECK(log.Has("no server key"));
+  CHECK(!c.ThreadRunning() && c.link() == Client::Link::kDown && c.signins() == 0);
+  Sleep(300);
+  CHECK(fake.connections() == 0 && fake.welcomes() == 0);
+  // the control: the same forgery against a real key is refused by the signature check (kBadServer), so the row above
+  // is decided by the zero key, not by the forgery failing to verify
+  Pair p(o);
+  CHECK(!p.Up());
+  CHECK(p.first.result == SignIn::Result::kBadServer && p.fake.welcomes() == 0);
+}
+
+// Review C2: WELCOME's number must be a ValidNumber and its xuid XuidOf(number) (WIRE.md W3), else kBadServer and
+// nothing adopted. Wrong versions: no check (the number adopted), the number checked but not the xuid, a bound off by
+// one (0xFFFFFE refused, 0x1000001 accepted), a low-byte rule that refuses 254.
+void WelcomeNumberChecked() {
+  struct Row {
+    uint32_t number;
+    uint64_t xuid;  // 0: the fake's 0x0009000000000000 + number
+  };
+  for (const Row& w : {Row{0x100, 0}, Row{0x1FF, 0}, Row{0x1000001, 0}, Row{0, 0x0009000000000000ull},
+                       Row{0x010203, 0x0009000000010204ull}, Row{0x010203, 0x0008000000010203ull}}) {
+    FakeServer::Options o = FakeOpts();
+    o.number = w.number;
+    o.welcome_xuid = w.xuid;
+    Pair p(o);
+    const bool up = p.Up();
+    if (up) std::printf("  adopted: number 0x%X xuid 0x%llX\n", w.number, (unsigned long long)p.first.xuid);
+    CHECK(!up);
+    CHECK(p.first.result == SignIn::Result::kBadServer && p.first.number == 0 && p.first.xuid == 0);
+    CHECK(p.fake.welcomes() == 1);  // the WELCOME arrived: it is the check that refused it
+    CHECK(!p.client.ThreadRunning() && p.client.link() == Client::Link::kDown && p.client.signins() == 0);
+  }
+  for (const uint32_t n : {0x000001u, 0xFFFFFEu, 0x0101FEu}) {  // the bounds and a low byte of 254: signed in
+    FakeServer::Options o = FakeOpts();
+    o.number = n;
+    Pair p(o);
+    CHECK(p.Up() && p.first.number == n && p.first.xuid == 0x0009000000000000ull + n);
+    p.client.Stop();
+  }
+}
+
 // The one wall-clock test: kNoAnswer at the default 4000 ms, not before 3900, at most 100 ms late.
 void SilentServerNoAnswer() {
   FakeServer::Options o = FakeOpts();
@@ -1454,6 +1511,8 @@ int main() {
   ServerAddress();
   NameResolvesToIpv4();
   BadChallengeKey();
+  ZeroKeyNoConnection();
+  WelcomeNumberChecked();
   SilentServerNoAnswer();
   RefusedSignIn();
   SubmitAndTake();

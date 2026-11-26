@@ -32,7 +32,9 @@
 //                         63, no label starting or ending with '-', at most 253 bytes); port 1 to 65535. Unset: the
 //                         built-in rpo_config.h kServerHost / kServerPort (an empty built-in host: no server, the start
 //                         is offline with no connection attempt).
-//   DOA4_RPO_KEY          64 hex digits (either case): the server's Ed25519 public key. Unset: kServerKey.
+//   DOA4_RPO_KEY          64 hex digits (either case): the server's Ed25519 public key. Unset: kServerKey. A server
+//                         (given or built in) whose key is missing or all zero is a problem (review C1: the zero
+//                         key means "no key").
 //   DOA4_RPO_UDP_PORT     1024 to 65535 (default 7240): the carrier's UDP port (Task 13 on).
 //   DOA4_RPO_ALLOW_PRIVATE, DOA4_RPO_BLOCK_DIRECT   unset or 1 (Tasks 13 on).
 // `off` is kOff in every build. In a build with the DOA4_RPO_TEST_BUILD define an unset DOA4_RP is `online` (plan

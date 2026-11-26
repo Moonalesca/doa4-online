@@ -12,6 +12,10 @@
 
 #include <algorithm>
 
+#ifdef _WIN32
+#include <share.h>  // _SH_DENYWR (OpenSharedLog)
+#endif
+
 #include "rp_rules.h"  // Task 14: rp::Xuid (OwnXuid)
 #include "rpo_addr.h"
 #include "rpo_carrier.h"
@@ -158,14 +162,23 @@ std::filesystem::path IdentityFile(const std::filesystem::path& user_data) { ret
 
 std::filesystem::path LogFile(const std::filesystem::path& user_data) { return user_data / "online" / "rpo.log"; }
 
+FILE* OpenSharedLog(const std::filesystem::path& path, bool append) {
+#ifdef _WIN32
+  return _wfsopen(path.c_str(), append ? L"ab" : L"wb", _SH_DENYWR);
+#else
+  return std::fopen(path.c_str(), append ? "ab" : "wb");
+#endif
+}
+
 StartReport ReportFor(const SignIn& signin) {
   switch (signin.result) {
     case SignIn::Result::kOk:
       return {Start::kOnline, ""};
     case SignIn::Result::kRefused:
       return {Start::kOffline, kRefusedPrefix + signin.refuse_text};
-    case SignIn::Result::kNoAnswer:
     case SignIn::Result::kBadServer:
+      return {Start::kOffline, kBadServerText};  // review L4
+    case SignIn::Result::kNoAnswer:
       break;
   }
   return {Start::kOffline, kNoAnswerText};
@@ -231,6 +244,7 @@ std::string TabLineFor(const TabIn& in) {
     return "DOA ONLINE test: signed in as " + in.name + " (player " + std::to_string(in.number) + ")";
   }
   if (in.link == Client::Link::kDown && in.last_refuse.code != 0) return kRefusedPrefix + in.last_refuse.text;
+  if (in.link == Client::Link::kReplaced) return kReplacedText;  // review L4
   return kNoAnswerText;
 }
 
@@ -738,6 +752,13 @@ void DrainPushesLocked(Rooms& r, Client& c, std::vector<std::string>& lines) {
     ++r.counters.rooms_gone;
     const uint32_t low = uint32_t(g.sid[4]) << 24 | uint32_t(g.sid[5]) << 16 | uint32_t(g.sid[6]) << 8 | g.sid[7];
     lines.push_back("rooms: room gone " + Hex32(low) + " reason " + std::to_string(g.reason));
+    // review L1: the room expired (reason 1; the host may re-create it, Review Focus 4) while the game is a member of
+    // it: the re-join (OnFrame step 6) retries until the server answers status 0, 4 or 5. Reason 2 (the host deleted
+    // it) starts nothing.
+    if (g.reason == 1 && r.sid != 0 && SidValue(g.sid) == r.sid && r.member && !r.hosting) {
+      r.rejoin = true;
+      r.rejoin_now = true;
+    }
   }
 }
 

@@ -868,10 +868,35 @@ static void JoinAndMembers() {
   fake.PushMembers(other);
   CHECK(WaitUntil([&] { Frame(2200); return live::Counters().members_dropped == 1; }, 500));
   CHECK(!live::GamePort().IsMember(0x0A0B0E) && live::GamePort().IsMember(kHostNumber));
-  // ROOM_GONE: a line and a counter, nothing else (D20)
-  fake.PushRoomGone(live::SidBytes(kRoomSid), 1);
+  // ROOM_GONE (review L1): a line and a counter; the room and its cache are kept (D20). Reason 2 (the host deleted
+  // it) starts nothing; reason 1 (expired: the host may re-create it, Review Focus 4) starts the member's re-join at
+  // the next Frame. Wrong versions: no re-join for reason 1 (the code before L1), a re-join for reason 2 too, a
+  // re-join for another sid's ROOM_GONE.
+  CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 1);  // the join above only
+  fake.PushRoomGone(live::SidBytes(kRoomSid), 2);
   CHECK(WaitUntil([&] { Frame(2300); return live::Counters().rooms_gone == 1; }, 500));
+  CHECK(g_log.Holds("rooms: room gone 44556677 reason 2"));
+  fake.PushRoomGone(live::SidBytes(0x80FFFFFFFFFFFF01ull), 1);  // another sid's expiry: nothing either
+  CHECK(WaitUntil([&] { Frame(2310); return live::Counters().rooms_gone == 2; }, 500));
+  for (uint32_t t = 2320; t <= 2400; t += 10) Frame(t);
+  QuietMs(150);
+  CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 1 && live::Counters().rejoins == 0);
+  CHECK(live::CurrentSid() == kRoomSid && live::GamePort().IsMember(kHostNumber));
+  fake.PushRoomGone(live::SidBytes(kRoomSid), 1);
+  CHECK(WaitUntil([&] { Frame(2500); return live::Counters().rooms_gone == 3; }, 500));
   CHECK(g_log.Holds("rooms: room gone 44556677 reason 1"));
+  CHECK(live::Counters().rejoins == 1);  // the re-join went out in the same Frame as the drain (OnFrame step 6)
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomJoin).size() == 2; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypeRoomJoin);
+    const auto m = got.size() < 2 ? std::nullopt : wire::DecodeRoomJoin(got[1].body);
+    CHECK(m && m->sid == live::SidBytes(kRoomSid));
+  }
+  // the fake answers ROOM_JOINED status 0: the re-join stops; later Frames send no more
+  CHECK(WaitUntil([&] { Frame(2600); return g_log.Holds("rooms: re-join answered 0: stopped"); }, 500));
+  for (uint32_t t = 2700; t <= 2700 + 2 * live::kRejoinMs; t += 500) Frame(t);
+  QuietMs(150);
+  CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 2 && live::Counters().rejoins == 1);
   CHECK(live::CurrentSid() == kRoomSid && live::GamePort().IsMember(kHostNumber));
   // the joiner's end of the room is its DELETE (0x000B0011; the recorded shape, task-7-g2-evidence.md:100-112):
   // ROOM_DELETE for the sid, the room ends here

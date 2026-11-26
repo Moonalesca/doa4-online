@@ -169,12 +169,20 @@ void ParseOnline(const std::function<std::string(const char*)>& env, Switch& s, 
                          " is not host:port (an IPv4 address or a name, port 1 to 65535)");
     }
   }
+  bool key_refused = false;
   if (const std::string v = env("DOA4_RPO_KEY"); !v.empty()) {
     if (KeyText(v, &s.rpo_key)) {
       s.rpo_key_given = true;
     } else {
       problems.push_back("DOA4_RPO_KEY=" + Printable(v) + " is not 64 hex digits");
+      key_refused = true;
     }
+  }
+  // Review C1: a server with the all-zero key is "no server" (the zero key means "no key given", and Ed25519 accepts a
+  // forged signature against it): refused as a bad value. rpo_config.h asserts the built-ins never pair that way.
+  if (!s.rpo_host.empty() && s.rpo_key == std::array<uint8_t, 32>{} && !key_refused) {
+    problems.push_back("DOA4_RPO_KEY is missing or all zero: DOA4_RPO_SERVER=" + Printable(s.rpo_host + ":" +
+                       std::to_string(s.rpo_port)) + " needs the server's key");
   }
   if (const std::string v = env("DOA4_RPO_UDP_PORT"); !v.empty()) {
     const std::optional<uint32_t> n = Number(v);
