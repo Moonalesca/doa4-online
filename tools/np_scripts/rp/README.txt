@@ -7,7 +7,7 @@ Scenarios for tools/rp_pair.py, the pair driver of the retail DOA ONLINE proof
       [--cache DIR] [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE]
       [--quiet-pc] [--xma-trace] [--server-run-dir D [--server-delay-ms N] [--server-counts-wait S]]
 
-Real runs use --exe C:/Users/fsop1/doa4/np_runs/rp/bin/dead_or_alive_4.exe (bin/snapshot.txt names the build).
+Real runs use --exe <checkout>/np_runs/rp/bin/dead_or_alive_4.exe (bin/snapshot.txt names the build).
 Defaults: --userdata <DOA4_ROOT>/np_phase0/ud_pristine, --cache <DOA4_ROOT>/np_runs/rp/cache, --index-1 1, --index-2 2,
 --name-1 PLAYER1, --name-2 PLAYER2, --fix none, --timeout 1800, --take-timeout 30, --quit-grace 60, --stall-timeout 60
 (each of the four a finite number of seconds above 0, else the run is refused before anything: final review C2).

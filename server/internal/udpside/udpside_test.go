@@ -1105,6 +1105,23 @@ func TestHelloSourcesCap(t *testing.T) {
 	asCookie(t, r.recv())
 	e.lens("room again", 1, 1, 1, 0)
 	e.check("room again")
+
+	// Re-review RR2 (R223): the map full WITH r's own address in it (cap 2:
+	// 127.0.0.1 and .2). The cap refuses only a NEW address, so r's HELLO0
+	// (an address that already holds a bucket, say mid-registration) is
+	// answered and Rate stays. A guard that refused whenever the map is full
+	// would drop it.
+	e.clk.set(t0.Add(3500 * time.Millisecond))
+	e.side.handle(badPadHello0(n1), netip.MustParseAddrPort("127.0.0.2:1000"))
+	e.want.Malformed++
+	e.lens("full with r's own bucket", 1, 1, 2, 0)
+	if !e.side.hasHello("127.0.0.1") {
+		t.Fatalf("full with r's own bucket: 127.0.0.1 has no hello bucket; the fixture needs it in the full map")
+	}
+	e.side.handle(h0, r.addr())
+	e.check("own bucket while full")
+	asCookie(t, r.recv())
+	e.lens("own bucket while full", 1, 1, 2, 0)
 }
 
 // R52 M2: configured RelayBurst, RelayRate and ForgetAfter are used, not the defaults.

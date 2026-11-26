@@ -7482,6 +7482,14 @@ def test_rp_pair_rpo_log_wait(root):
     check(code == 1 and rp_first(v) == "verdict failed: step 1 (line 1: 1 wait ud/online/rpo.log:rpo start: online as 2): "
           "copy 1 timed out after 2 s waiting for ud/online/rpo.log:rpo start: online as",
           f"rp_pair rpo.log wait: a line that never comes times out: exit {code}\n{v}\n{out}")
+    # re-review RR1 (R222): the game opens rpo.log and live_calls.log only through the shared-read open (rp_log.cpp, the
+    # T1 game half); a call site put back to _wfopen_s (a merge, a rebase) would deny the waits' reads again while the
+    # OpenSharedLog test itself stays green. rp_log.cpp opens no other file, so no fopen of any spelling may appear.
+    log_src = rp_text(os.path.normpath(os.path.join(HERE, "..", "..", "src", "retail", "rp_log.cpp")))
+    check(log_src != "" and log_src.count("rpo::live::OpenSharedLog(") == 2 and "fopen" not in log_src,
+          f"rp_log.cpp: both game logs open through rpo::live::OpenSharedLog and nothing through fopen/_wfopen_s "
+          f"(read {len(log_src)} chars, OpenSharedLog calls {log_src.count('rpo::live::OpenSharedLog(')}, "
+          f"fopen {log_src.count('fopen')})")
     # review T1 (R199): read_lines reports a read that failed (its result's `error`), and a good read reports none
     mod = rp_mod()
     rl = getattr(mod, "read_lines", None)
@@ -7623,6 +7631,10 @@ def test_rp_pair_online_two_leave(root):
           and "online_two_leave.scn (Task 18; run under --rp online in Task 18 Step 2 run 1, verdict ok)" in readme
           and "Its leave tail does not leave the room" in readme and "nothing checks the leave" in readme,
           "rp_pair README: online_two_leave.scn was run, its leave tail does not leave, nothing checks it; waits read rpo.log")
+    # re-review R226: the README names no real user's folder (it ships with the tools); a placeholder such as
+    # C:/Users/<you>/... (the rules section) is fine
+    users = re.findall("[a-z]:/users/[^</ ]+", readme.replace(chr(92), "/").lower())
+    check(readme != "" and users == [], f"rp_pair README: no path under a real user's folder: {users}")
 
 
 # An answers file with every line class of the README's grammar (fix round 2, F): 3 skip lines, 4 result lines, derived by
