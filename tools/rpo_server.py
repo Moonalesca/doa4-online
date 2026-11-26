@@ -8,7 +8,8 @@ start: refuses when TCP or UDP 7400 on 127.0.0.1 is bound; builds the Windows se
 missing (public key in <dir>/server.pub); writes <dir>/d4ro.json (listen_tcp and listen_udp
 127.0.0.1:7400, data in <dir>/data, the --build ids served, debug_delay_ms passed through); starts the
 server hidden (no window), its log in <dir>/server.log; records the PID it launched in <dir>/server.pid;
-waits for the server's first line and prints the addresses from it.
+waits for the server's first line and prints the addresses from it. It refuses a --run-dir inside this
+checkout (the private key server.key is written there). The go binary is --go, else D4RO_GO, else go on PATH.
 stop: ends the PID in <dir>/server.pid (that process only, after checking it is a d4ro-server) and
 removes the file.
 """
@@ -16,14 +17,15 @@ import argparse
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SERVER = os.path.join(os.path.dirname(HERE), "server")
-DEFAULT_GO = r"C:/Users/fsop1/tools/go/bin/go.exe"
+REPO = os.path.dirname(HERE)  # this checkout (tools/ is in it)
+SERVER = os.path.join(REPO, "server")
 HOST, PORT = "127.0.0.1", 7400
 ADDR = f"{HOST}:{PORT}"
 FIRST_LINE = re.compile(r"listening tcp (\S+) udp (\S+)")
@@ -69,12 +71,30 @@ def pid_is_server(pid):
     return any(line.startswith('"d4ro-server') and f'"{pid}"' in line for line in out.splitlines())
 
 
+def default_go():
+    """review T4: the go binary: D4RO_GO when set and not empty, else go on PATH (shutil.which); None when neither."""
+    return os.environ.get("D4RO_GO") or shutil.which("go")
+
+
+def inside_repo(path):
+    """review T5: whether the absolute path `path` is this checkout's folder or under it, as text (case folded, '/' and
+    '\\' alike, no link followed)."""
+    a, r = os.path.normcase(os.path.normpath(path)), os.path.normcase(os.path.normpath(REPO))
+    return a == r or a.startswith(r.rstrip("\\/") + os.sep)
+
+
 def go_env():
     return dict(os.environ, GOFLAGS="-mod=mod", GOTOOLCHAIN="local", GOPROXY="off", GOTELEMETRY="off")
 
 
 def start(a):
     run = os.path.abspath(a.run_dir)
+    if inside_repo(run):  # review T5: server.key (the private key) is written into the run folder
+        sys.exit(f"rpo_server: refused: --run-dir {run} is inside this checkout {REPO}; the server's private key "
+                 "server.key would be written there (give a folder outside the repository)")
+    go = a.go or default_go()
+    if not a.exe and not go:  # review T4
+        sys.exit("rpo_server: no go binary: set D4RO_GO, put go on PATH, or give --go or --exe")
     os.makedirs(run, exist_ok=True)
     pid_file = os.path.join(run, "server.pid")
     if os.path.exists(pid_file):
@@ -89,7 +109,7 @@ def start(a):
 
     exe = os.path.abspath(a.exe) if a.exe else os.path.join(run, "d4ro-server.exe")
     if not a.exe:
-        subprocess.run([a.go, "build", "-o", exe, "./cmd/d4ro-server"], cwd=SERVER, env=go_env(), check=True)
+        subprocess.run([go, "build", "-o", exe, "./cmd/d4ro-server"], cwd=SERVER, env=go_env(), check=True)
     key = os.path.join(run, "server.key")
     pub_file = os.path.join(run, "server.pub")
     if not os.path.exists(key):
@@ -164,7 +184,7 @@ def main():
     s.add_argument("--debug-delay-ms", type=int, default=0)
     s.add_argument("--build", action="append", default=[], help="a build id the server serves (repeatable)")
     s.add_argument("--exe", help="a built d4ro-server.exe (default: build one into the run folder)")
-    s.add_argument("--go", default=os.environ.get("D4RO_GO", DEFAULT_GO))
+    s.add_argument("--go", help="the go binary (default: D4RO_GO when set, else go on PATH)")
     t = sub.add_parser("stop")
     t.add_argument("--run-dir", required=True)
     a = ap.parse_args()

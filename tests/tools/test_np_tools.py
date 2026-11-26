@@ -7133,7 +7133,8 @@ def test_rp_pair_server_parse(root):
 
 def test_rp_pair_server_start_fail(root):
     # R178 (item 3): a failed start is a refusal naming the cause and the tool's last line; no copy starts; the stop runs
-    # when D/server.pid exists (the real tool leaves a server running when its ready line is late), and only then
+    # when D/server.pid names the server this start launched (the real tool leaves a server running when its ready line is
+    # late; review T2: test_rp_pair_server_start_other has the start that launched nothing), and only then
     (code, out, runs), d = rp_srv_run(root, "sfl", "1 quit\n", "--solo", "--rp", "online", FAKE_RPO_START_FAIL="late")
     v = rp_verdict(runs, "sfl")
     calls, children = rp_srv_calls(d)
@@ -7162,6 +7163,222 @@ def test_rp_pair_server_start_fail(root):
           f"rp_pair server bad key: refused naming the key and the start's last line: exit {code}\n{v}\n{out}")
     check([c[0] for c in calls] == ["start", "stop"] and rp_srv_gone(children) == [] and rp_report(runs, "sfp", 1) == {},
           f"rp_pair server bad key: stopped, no copy launched: {calls} {children}")
+
+
+def test_rp_pair_server_start_other(root):
+    # review T2 (R195 M3): a start refused because a server started from D still runs (another driver's; here a process of
+    # this test named in D/server.pid, which the stand-in's start finds running) stops nothing, neither after the start
+    # nor at the end: no stop call, that process still runs, its server.pid stays
+    d = os.path.join(root, "np_runs", "srvo")
+    os.makedirs(d)
+    other = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(120)"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        pid_file = os.path.join(d, "server.pid")
+        with open(pid_file, "w", encoding="ascii") as f:
+            f.write(f"{other.pid}\n")
+        (code, out, runs), _ = rp_srv_run(root, "sfo", "1 quit\n", "--solo", "--rp", "online", server_dir=d)
+        v = rp_verdict(runs, "sfo")
+        calls, children = rp_srv_calls(d)
+        check(code == 2 and rp_first(v).startswith("verdict refused: the local server did not start (rpo_server.py start exit 1): "
+                                                   "rpo_server: a server started from ")
+              and rp_first(v).endswith(f" still runs (pid {other.pid}); stop it first"),
+              f"rp_pair server start, another run's server: refused naming it: exit {code}\n{v}\n{out}")
+        check([c[0] for c in calls] == ["start"] and children == [],
+              f"rp_pair server start, another run's server: no stop call (the server is not this run's): {calls} {children}")
+        check(other.poll() is None and rp_text(pid_file).strip() == str(other.pid),
+              f"rp_pair server start, another run's server: it still runs and its server.pid stays: exit "
+              f"{other.poll()} {rp_text(pid_file)!r}")
+    finally:
+        other.kill()
+        other.wait()
+    # server_ours in process, every combination of (the file now, its text before the start, the pid the start's output
+    # named): ours only when the file exists and changed, or names the pid the start says it left running
+    run_cls = getattr(rp_mod(), "Run", None)
+    d2 = os.path.join(root, "np_runs", "srvu")
+    os.makedirs(d2)
+    rows = [(None, None, None, False), (None, "5", "5", False), ("5", "5", None, False), ("5", None, None, True),
+            ("6", "5", None, True), ("5", "5", "5", True), ("5", "5", "6", False)]
+    for now, before, launched, want in rows:
+        pid_path = os.path.join(d2, "server.pid")
+        if now is None:
+            if os.path.exists(pid_path):
+                os.remove(pid_path)
+        else:
+            with open(pid_path, "w", encoding="ascii") as f:
+                f.write(now + "\n")
+        got = "missing"
+        if run_cls is not None:
+            run = run_cls(rp_ns(root, rp="online", server_run_dir=d2), [])
+            run.server_pid_before, run.server_launched = before, launched
+            ours = getattr(run, "server_ours", None)
+            got = ours() if ours else "missing"
+        check(got is want, f"rp_pair server_ours: file {now!r}, before {before!r}, named {launched!r}: {want}: {got!r}")
+
+
+def test_rp_pair_same_identity(root):
+    # review T3: under --rp online a pair whose two save sources hold online/identity with equal bytes would sign in as one
+    # player; it is refused (disk stage) unless --same-identity. Rows: equal bytes in one source and in two sources refuse;
+    # different bytes, a missing file on either side, --same-identity, --rp on and --solo do not
+    mod = rp_mod()
+    dp = getattr(mod, "disk_problems", None)
+    _, ud, _ = rp_setup(root)
+
+    def save(name, ident):
+        s = os.path.join(root, name)
+        shutil.copytree(ud, s)
+        if ident is not None:
+            os.makedirs(os.path.join(s, "online"))
+            with open(os.path.join(s, "online", "identity"), "wb") as f:
+                f.write(ident)
+        return s
+
+    a1, a2 = save("id_a1", b"identity A " * 4), save("id_a2", b"identity A " * 4)
+    b, none = save("id_b", b"identity B " * 4), save("id_none", None)
+    msg = "copies 1 and 2 would sign in as one player: "
+    rows = [("one source with an identity, both copies", dict(userdata=a1), True),
+            ("two sources, equal identity bytes", dict(userdata_1=a1, userdata_2=a2), True),
+            ("two sources, different identities", dict(userdata_1=a1, userdata_2=b), False),
+            ("one source without an identity", dict(userdata=none), False),
+            ("only copy 1's source has one", dict(userdata_1=a1, userdata_2=none), False),
+            ("only copy 2's source has one", dict(userdata_1=none, userdata_2=a1), False),
+            ("--same-identity", dict(userdata=a1, same_identity=True), False),
+            ("--rp on", dict(userdata=a1, rp="on"), False),
+            ("--solo", dict(userdata=a1, solo=True), False)]
+    for label, over, want in rows:
+        ns = dict(solo=False, rp="online")
+        ns.update(over)
+        got = dp(rp_ns(root, **ns), []) if dp else ["missing"]
+        hits = [p for p in got if p.startswith(msg)]
+        check(len(hits) == (1 if want else 0) and len(got) == len(hits),
+              f"rp_pair same identity: {label}: refused = {want}: {got}")
+    # through main: refused before anything with the shared save; --same-identity runs the pair
+    code, out, runs = rp_run(root, "sid", "both quit\n", "--rp", "online", "--userdata", a1)
+    made = sorted(os.listdir(runs)) if os.path.isdir(runs) else []
+    check(code == 2 and f"verdict refused: {msg}" in out and "nothing was created or started" in out and rp_nothing_made(made, "sid"),
+          f"rp_pair same identity: a pair from one save with an identity is refused before anything: exit {code} {made}\n{out}")
+    code, out, runs = rp_run(root, "sio", "both quit\n", "--rp", "online", "--userdata", a1, "--same-identity")
+    v = rp_verdict(runs, "sio")
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair same identity: --same-identity runs the pair: exit {code}\n{v}\n{out}")
+
+
+class RpoPortReached(Exception):
+    """Raised by the checks' stand-in for rpo_server.port_in_use: start() got as far as its port check (which would bind
+    127.0.0.1:7400), so nothing before it refused."""
+
+
+def rpo_server_start(srv, run_dir, go):
+    """rpo_server.start in this process with port_in_use replaced (RpoPortReached; nothing is bound, built or started):
+    the SystemExit text of a refusal, or 'port check reached', or 'returned' / 'raised ...'."""
+    import types
+
+    def reached(*_a, **_k):
+        raise RpoPortReached()
+
+    srv.port_in_use = reached
+    try:
+        srv.start(types.SimpleNamespace(run_dir=run_dir, exe=None, go=go, build=["m1-dev"], debug_delay_ms=0))
+        return "returned"
+    except SystemExit as e:
+        return str(e.code)
+    except RpoPortReached:
+        return "port check reached"
+    except Exception as e:
+        return f"raised {type(e).__name__}: {e}"
+
+
+def test_rpo_tools_go_binary(root):
+    # review T4: rpo_server.py and rpo_probe.py hold no user's path; the go binary is D4RO_GO when set and not empty, else go
+    # on PATH (shutil.which), else none, which each tool refuses before running anything (in process: nothing is started)
+    gobin, nobin = os.path.join(root, "gobin"), os.path.join(root, "nobin")
+    os.makedirs(gobin)
+    os.makedirs(nobin)
+    fake_go = os.path.join(gobin, "go.exe")
+    open(fake_go, "wb").close()
+    saved = {k: os.environ.get(k) for k in ("D4RO_GO", "PATH")}
+
+    def env(go, path):
+        if go is None:
+            os.environ.pop("D4RO_GO", None)
+        else:
+            os.environ["D4RO_GO"] = go
+        os.environ["PATH"] = path
+
+    try:
+        for name in ("rpo_server", "rpo_probe"):
+            text = rp_text(os.path.join(TOOLS, name + ".py"))
+            check(text != "" and "c:/users/" not in text.lower().replace("\\", "/") and "fsop1" not in text.lower(),
+                  f"{name}.py: names no user's folder")
+            mod = load(name)
+            dg = getattr(mod, "default_go", None)
+            got = {}
+            for label, go, path in (("set", "X:/tools/go/bin/go.exe", gobin), ("unset", None, gobin), ("empty", "", gobin),
+                                    ("none", None, nobin)):
+                env(go, path)
+                got[label] = dg() if dg else "missing"
+            check(got["set"] == "X:/tools/go/bin/go.exe", f"{name}: D4RO_GO wins over PATH: {got}")
+            check(isinstance(got["unset"], str) and os.path.normcase(got["unset"]) == os.path.normcase(fake_go)
+                  and got["empty"] == got["unset"], f"{name}: without D4RO_GO (or with it empty), go on PATH: {got}")
+            check(got["none"] is None, f"{name}: no D4RO_GO and no go on PATH: none: {got}")
+        # the call sites, with no go anywhere: each tool refuses before running or binding anything
+        env(None, nobin)
+        probe = load("rpo_probe")
+        buf = io.StringIO()
+        rc = "not called: rpo_probe has no default_go (a tool without it would run its built-in go path)"
+        if getattr(probe, "default_go", None) is not None:
+            with contextlib.redirect_stdout(buf):
+                try:
+                    rc = probe.main(["--host", "127.0.0.1", "--port", "1", "--key", "a" * 64])
+                except Exception as e:
+                    rc = f"raised {type(e).__name__}: {e}"
+        check(rc == 1 and buf.getvalue().startswith("probe failed: no go binary"),
+              f"rpo_probe: no go binary: refused before running go: {rc!r} {buf.getvalue()!r}")
+        run_dir = os.path.join(root, "np_runs", "go")
+        got = rpo_server_start(load("rpo_server"), run_dir, None)
+        check(got.startswith("rpo_server: no go binary") and not os.path.exists(run_dir),
+              f"rpo_server start: no go binary: refused before anything: {got!r}")
+    finally:
+        for k, val in saved.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
+
+
+def test_rpo_server_run_dir_in_repo(root):
+    # review T5: a server run folder inside this checkout is refused (the private key server.key is written into it): by the
+    # driver's text rules (rows; a sibling folder whose name starts with the checkout's, and the real run folders beside the
+    # checkout, are not) and by rpo_server.py start before it makes or binds anything; .gitignore covers server.key and
+    # /np_runs/
+    repo = os.path.dirname(TOOLS)
+    mod = rp_mod()
+    tp = getattr(mod, "text_problems", None)
+    rows = [(os.path.join(repo, "np_runs", "x"), 1), (repo.upper() + "\\np_runs\\x", 1),
+            (repo.replace("\\", "/") + "/server/np_runs", 1), (repo + "-other\\np_runs\\x", 0),
+            (os.path.join(os.path.dirname(repo), "np_runs", "ro", "x"), 0)]
+    for value, want in rows:
+        got = tp(rp_ns(root, rp="online", server_run_dir=value)) if tp else ["missing"]
+        hits = [p for p in got if "is inside this checkout" in p]
+        check(len(hits) == want and len(got) == want, f"rp_pair --server-run-dir {value}: {want} inside-checkout refusal: {got}")
+    np_runs = os.path.join(repo, "np_runs")
+    existed = os.path.exists(np_runs)
+    target = os.path.join(np_runs, f"t5_check_{os.getpid()}")
+    check(not os.path.exists(target), f"rpo_server run dir in repo: precondition: {target} does not exist")
+    try:
+        got = rpo_server_start(load("rpo_server"), target, "X:/tools/go/bin/go.exe")
+    finally:
+        made = os.path.exists(target)
+        if made:
+            shutil.rmtree(target, ignore_errors=True)
+        if not existed and os.path.isdir(np_runs) and not os.listdir(np_runs):
+            os.rmdir(np_runs)
+    check(got.startswith("rpo_server: refused: --run-dir ") and "is inside this checkout" in got and not made,
+          f"rpo_server start: a run dir inside the checkout is refused before anything is made: {got!r} made={made}")
+    outside = os.path.join(root, "np_runs", "srv")
+    got = rpo_server_start(load("rpo_server"), outside, "X:/tools/go/bin/go.exe")
+    check(got == "port check reached", f"rpo_server start: control: a run dir outside the checkout gets as far as the port check: {got!r}")
+    lines = [l.strip() for l in rp_text(os.path.join(repo, ".gitignore")).splitlines()]
+    check("server.key" in lines and "/np_runs/" in lines, f".gitignore: server.key and /np_runs/ are ignored: {lines}")
 
 
 def test_rp_pair_server_counts(root):
@@ -7265,6 +7482,38 @@ def test_rp_pair_rpo_log_wait(root):
     check(code == 1 and rp_first(v) == "verdict failed: step 1 (line 1: 1 wait ud/online/rpo.log:rpo start: online as 2): "
           "copy 1 timed out after 2 s waiting for ud/online/rpo.log:rpo start: online as",
           f"rp_pair rpo.log wait: a line that never comes times out: exit {code}\n{v}\n{out}")
+    # review T1 (R199): read_lines reports a read that failed (its result's `error`), and a good read reports none
+    mod = rp_mod()
+    rl = getattr(mod, "read_lines", None)
+    missing = rl(os.path.join(root, "no_such.log"), 0) if rl else None
+    good_path = os.path.join(root, "good.log")
+    with open(good_path, "wb") as f:
+        f.write(b"a\n")
+    good = rl(good_path, 0) if rl else None
+    check(missing == [] and isinstance(getattr(missing, "error", None), FileNotFoundError),
+          f"rp_pair read_lines: a file that cannot be read gives no lines and its error: {missing!r} "
+          f"{getattr(missing, 'error', 'no error attribute')!r}")
+    check(good == [(2, "a")] and hasattr(good, "error") and good.error is None,
+          f"rp_pair read_lines: a good read gives its lines and no error: {good!r} {getattr(good, 'error', 'no error attribute')!r}")
+    # review T1 (R199): a copy that holds rpo.log open without read sharing (the stand-in opens it as the game's
+    # rp_log.cpp:181 did before the fix, ucrtbase _wfopen_s "ab", and keeps it open) makes the wait time out naming why;
+    # the control "rv" is the same wait on a readable file, which matches
+    scen = "1 wait ud/online/rpo.log:rpo start: offline 2\n1 quit\n"
+    code, out, runs = rp_run(root, "rv", scen, "--solo", "--rp", "online")
+    v = rp_verdict(runs, "rv")
+    check(code == 0 and rp_first(v) == "verdict ok",
+          f"rp_pair rpo.log unshared: control: the same wait on a readable rpo.log matches: exit {code}\n{v}\n{out}")
+    code, out, runs = rp_run(root, "ru", scen, "--solo", "--rp", "online", FAKE_RP_RPO_NOSHARE="_1")
+    v = rp_verdict(runs, "ru")
+    held = rp_text(os.path.join(runs, "ru_1", "ud", "online", "rpo.log"))
+    check(re.search(r"^2 f=0 rpo start: offline: ", held, re.M) is not None,
+          f"rp_pair rpo.log unshared: precondition: the stand-in wrote the line the wait looks for, so only the read "
+          f"failed: {held!r}")
+    check(code == 1 and rp_first(v).startswith(
+              "verdict failed: step 1 (line 1: 1 wait ud/online/rpo.log:rpo start: offline 2): copy 1 timed out after 2 s "
+              "waiting for ud/online/rpo.log:rpo start: offline (copy 1's last read: not readable: [Errno 13] ")
+          and rp_first(v).endswith(")"),
+          f"rp_pair rpo.log unshared: the timeout names the refused read: exit {code}\n{v}\n{out}")
 
 
 def rp_carried_rpo(root, lines):
@@ -7367,6 +7616,13 @@ def test_rp_pair_online_two_leave(root):
         check(steps[5].file == "out/rp_fight_hash.txt" and steps[5].regex.pattern == "^match-end 2 winner="
               and steps[8].pad_text.count("DOWN") == 29 and steps[8].pad_text == steps[10].pad_text,
               "rp_pair online_two_leave.scn: both wait for match-end 2; both leave with the 29-DOWN Quit Session lines")
+    # review T6 (text only; the scenario stays byte for byte as gate run 1 played it): the README says it was run, that its
+    # leave tail does not leave and nothing checks the leave, and no longer that the driver never reads rpo.log
+    readme = " ".join(rp_text(os.path.join(TOOLS, "np_scripts", "rp", "README.txt")).split())
+    check(readme != "" and "UNRUN" not in readme and "The driver does not read the copies' rpo.log" not in readme
+          and "online_two_leave.scn (Task 18; run under --rp online in Task 18 Step 2 run 1, verdict ok)" in readme
+          and "Its leave tail does not leave the room" in readme and "nothing checks the leave" in readme,
+          "rp_pair README: online_two_leave.scn was run, its leave tail does not leave, nothing checks it; waits read rpo.log")
 
 
 # An answers file with every line class of the README's grammar (fix round 2, F): 3 skip lines, 4 result lines, derived by

@@ -3,7 +3,7 @@ sessions, steps them through a scenario file by what each copy reports, ends eve
 
   py -3 -I tools/rp_pair.py NAME --exe EXE --runs DIR --scenario FILE [--solo] [--rp log|on|online] [--fix LIST] [--ping MS]
       [--poke-copy 1|2 --poke FRAME] [--stats-copy N=empty] [--userdata DIR] [--userdata-1 DIR] [--userdata-2 DIR]
-      [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME] [--cache DIR]
+      [--same-identity] [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME] [--cache DIR]
       [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE] [--quiet-pc]
       [--xma-trace] [--server-run-dir D [--server-delay-ms N] [--server-counts-wait S]]
 
@@ -40,11 +40,11 @@ of run it was and which of them any listing of the run saw ("quiet pc: ...", "ma
 the exe with an argument list, minimized without activation (np_run.hidden_startupinfo()).
 
 The local server (real online Task 18, rulings R177-R192): with --server-run-dir D (a folder with a path element named
-np_runs; with --rp online or without --rp) the driver runs `<python> -I SERVER_TOOL start --run-dir D --build m1-dev
-[--debug-delay-ms N]` (tools/rpo_server.py, hidden, waited for, its output in NAME_server.txt) after every refusal and
-before the first launch; a start that fails, or after which D/server.pub is not 64 hex digits, refuses the run (and runs
-`stop` when D/server.pid exists). Under --rp online each copy then gets DOA4_RPO_SERVER=127.0.0.1:7400, DOA4_RPO_KEY=<the
-key in D/server.pub> and DOA4_RPO_ALLOW_PRIVATE=1 instead of the caller's DOA4_RPO_* values. The server it starts is a
+np_runs, outside this checkout; with --rp online or without --rp) the driver runs `<python> -I SERVER_TOOL start
+--run-dir D --build m1-dev [--debug-delay-ms N]` (tools/rpo_server.py, hidden, waited for, its output in NAME_server.txt)
+after every refusal and before the first launch; a start that fails, or after which D/server.pub is not 64 hex digits,
+refuses the run (and runs `stop` when D/server.pid names a server that start launched, server_ours). Under --rp online
+each copy then gets DOA4_RPO_SERVER=127.0.0.1:7400, DOA4_RPO_KEY=<the key in D/server.pub> and DOA4_RPO_ALLOW_PRIVATE=1 instead of the caller's DOA4_RPO_* values. The server it starts is a
 member of the driver's job: the ending (end_all) leaves exactly the pid in D/server.pid alone, then the driver waits up to
 --server-counts-wait seconds for a new `counts` line in D/server.log, then runs `SERVER_TOOL stop --run-dir D` (the one
 helper process the driver starts to end a process: by the pid the tool recorded, never by image name; once, unless a
@@ -156,6 +156,9 @@ SERVER_ADDR = "127.0.0.1:7400"  # where rpo_server.py's server listens (rpo_serv
 SERVER_COUNTS_WAIT = 75.0  # --server-counts-wait's default, seconds (the server writes a counts line once a minute)
 SERVER_STOP_TIMEOUT = 120.0  # seconds the stop tool may take (rpo_server.py stop waits up to 10 s for the pid to end)
 SERVER_KEY_RE = re.compile(r"[0-9A-Fa-f]{64}")  # D/server.pub's text after strip (rp_switch.cpp KeyText: 64 hex digits)
+# review T2: the start's line for a server it launched and left running (rpo_server.py start: "no 'listening' line from
+# pid N within 15 s (it is left running; run stop)")
+SERVER_LATE_RE = re.compile(r"no 'listening' line from pid ([0-9]+) ")
 SERVER_COUNTS = "counts "  # a server.log counts line holds this (server/internal/logx/logx.go Tick: "<date> <time> counts a=1 ...")
 # R190: what the online mode line holds when the copy took both variables (src/retail/rp_log.cpp:265-267 prints the
 # variables' names, never their values)
@@ -832,6 +835,16 @@ def answers_byte_problem(data):
 TIMEOUT_OPTIONS = ("timeout", "take_timeout", "quit_grace", "stall_timeout")  # the four wait limits, in seconds (F2)
 
 
+REPO = os.path.dirname(HERE)  # this checkout (tools/ is in it)
+
+
+def inside_repo(path):
+    """review T5: whether the absolute path `path` is this checkout's folder or under it, as text (case folded, '/' and
+    '\\' alike, no link followed)."""
+    a, r = os.path.normcase(os.path.normpath(path)), os.path.normcase(os.path.normpath(REPO))
+    return a == r or a.startswith(r.rstrip("\\/") + os.sep)
+
+
 def text_problems(a):
     """Stage 1: every reason to refuse the run that is in the text of the options alone; [] when there is none. Reads
     a.given (every path option as the caller gave it) and the other options; makes no file system call, and builds nothing
@@ -898,6 +911,9 @@ def text_problems(a):
                 p.append(f"--server-run-dir {value}: made absolute it is {made}, which has no path element named np_runs (the "
                          "local server is for test runs only; its debug delay needs one: server/internal/reqside/serve.go "
                          "CheckDebugDelay)")
+            if inside_repo(made):  # review T5: the server writes its private key, server.key, into D
+                p.append(f"--server-run-dir {value}: made absolute it is {made}, which is inside this checkout {REPO} (the "
+                         "server writes its private key server.key there; give a folder outside the repository)")
         if delay is not None and not re.fullmatch(r"[0-9]+", delay):
             p.append(f"--server-delay-ms {delay!r} is not a whole number of 0 or more (milliseconds)")
         if counts_wait is not None and not (math.isfinite(counts_wait) and counts_wait > 0):
@@ -1013,6 +1029,9 @@ def disk_problems(a, scenario_errors):
         if why:
             label = "the default save source" if opt == DEFAULT_SOURCE else f"--{opt.replace('_', '-')}"
             p.append(f"{label} {src}: {why}")
+    why = same_identity_problem(a)
+    if why:
+        p.append(why)
     p += scenario_errors
     for n in copies:
         run = run_path(a.runs, a.name, f"_{n}")
@@ -1034,6 +1053,31 @@ def disk_problems(a, scenario_errors):
             if os.path.lexists(path):
                 p.append(f"the server file {path} exists")
     return p
+
+
+IDENTITY_FILE = ("online", "identity")  # a save's online identity (src/retail/rpo_live.cpp:161 IdentityFile)
+
+
+def same_identity_problem(a):
+    """review T3: under --rp online a pair whose two save sources both hold online/identity with equal bytes would sign in
+    as one player (the server replaces the older sign-in, REPLACED, and that copy goes "server lost"); the text that
+    refuses it, or None. None under --solo, without --rp online, with --same-identity (one player on purpose), or when
+    either source has no readable identity file (each copy then makes or keeps its own)."""
+    if a.solo or a.rp != "online" or getattr(a, "same_identity", False):
+        return None
+    files, data = [], []
+    for n in (1, 2):
+        files.append(os.path.join(copy_userdata(a, n), *IDENTITY_FILE))
+        try:
+            with open(files[-1], "rb") as f:
+                data.append(f.read())
+        except OSError:
+            return None
+    if data[0] != data[1]:
+        return None
+    return (f"copies 1 and 2 would sign in as one player: {files[0]} and {files[1]} hold the same online identity (a save "
+            "copied from an earlier online run?); give each copy its own save (--userdata-1, --userdata-2), or "
+            "--same-identity to run them as one player on purpose")
 
 
 def copy_userdata(a, n):
@@ -1287,26 +1331,39 @@ def rec_fixes(out_dir):
     return next((l for l in meta.split("\n") if l.startswith("fixes=")), None)
 
 
+class Lines(list):
+    """read_lines' result: a list of (end byte, text); `error` is the OSError of a read that failed, else None."""
+    error = None
+
+
 def read_lines(path, pos):
     """[(end byte, text)] of the whole lines of `path` from byte `pos` (a line still being written is left for later). A
     position past the end of the file (the file became shorter: it was rewritten) reads again from byte 0, which a caller
     sees as a first line that ends at or before `pos`. A watched file must only be appended to (README): a rewrite that is
-    not shorter than the position is not noticed."""
+    not shorter than the position is not noticed. A file that cannot be read (missing, or held open by its writer without
+    read sharing) gives no lines, and the result's `error` holds the OSError (review T1, R199: a wait names it)."""
+    out = Lines()
     try:
         with open(path, "rb") as f:
             if pos > f.seek(0, 2):
                 pos = 0
             f.seek(pos)
             data = f.read()
-    except OSError:
-        return []
-    out, at = [], 0
+    except OSError as e:
+        out.error = e
+        return out
+    at = 0
     while True:
         nl = data.find(b"\n", at)
         if nl < 0:
             return out
         out.append((pos + nl + 1, data[at:nl].decode("utf-8", "replace").rstrip("\r")))
         at = nl + 1
+
+
+def read_error_text(e):
+    """An OSError as the wait's timeout text names it: '[Errno N] <text>' (the path is the wait's own), else str(e)."""
+    return f"[Errno {e.errno}] {e.strerror}" if e.errno is not None and e.strerror else str(e)
 
 
 def text_lines(path):
@@ -1514,6 +1571,8 @@ class Run:
         self.server_dir = getattr(a, "server_run_dir", None)
         self.server_txt = run_path(a.runs, a.name, "_server.txt") if self.server_dir is not None else None
         self.server_tried = False  # the start tool was run (or was being run)
+        self.server_pid_before = None  # review T2: D/server.pid's text just before the start (None: no file)
+        self.server_launched = None  # review T2: the pid the start's output says it left running, as text
         self.server_started = False  # it succeeded: the copies may use the server
         self.server_stopped = False  # the stop tool ran (once only)
         self.server_step = None  # the step that ran it, else None
@@ -1634,6 +1693,20 @@ class Run:
     def server_file(self, name):
         return os.path.join(self.server_dir, name)
 
+    def server_pid_text(self):
+        """D/server.pid's text without outer spaces, or None when there is no such file."""
+        path = self.server_file("server.pid")
+        return "".join(text_lines(path)).strip() if os.path.exists(path) else None
+
+    def server_ours(self):
+        """review T2 (R195 M3): whether D/server.pid names a server this run's start launched, so that this run may stop
+        it: the file exists and either changed during the start (server_pid_before) or names the pid the start's output
+        says it left running (server_launched). A start refused because a server started from D still runs (another
+        driver's, rpo_server.py "a server started from D still runs (pid N); stop it first") leaves the file as it was:
+        that server is not this run's to stop."""
+        now = self.server_pid_text()
+        return now is not None and (now != self.server_pid_before or now == self.server_launched)
+
     def server_call(self, args, timeout):
         """Runs `<python> -I SERVER_TOOL <args>` hidden (python is a console program: CREATE_NO_WINDOW), waits for it to
         end (a tool still running after `timeout` seconds is ended: exit None), and appends the command, its output and its
@@ -1655,14 +1728,17 @@ class Run:
         """R178: `start --run-dir D --build m1-dev [--debug-delay-ms N]`, after every refusal and before the first launch. A
         start that exits non-zero, or after which D/server.pub is not 64 hex digits or D/server.pid holds no pid, refuses the
         run (Refusal: no copy starts) naming the cause and the tool's last line, after running the stop when D/server.pid
-        exists (rpo_server.py leaves a server running when its ready line is late)."""
+        names a server this start launched (server_ours: rpo_server.py leaves a server running when its ready line is
+        late; a start refused because another run's server from D still runs stops nothing, review T2)."""
         a = self.a
         self.label = "the start of the local server"
         args = ["start", "--run-dir", self.server_dir, "--build", SERVER_BUILD]
         if getattr(a, "server_delay_ms", None) is not None:
             args += ["--debug-delay-ms", str(int(a.server_delay_ms))]
+        self.server_pid_before = self.server_pid_text()
         self.server_tried = True
         code, lines = self.server_call(args, max(1.0, self.deadline - time.monotonic()))
+        self.server_launched = next((m.group(1) for m in map(SERVER_LATE_RE.search, lines) if m), None)
         last = lines[-1].strip() if lines else "(no output)"
         why = None
         if code != 0:
@@ -1683,7 +1759,7 @@ class Run:
                 self.server_pub, self.server_pid = pub, int(pid_text)
         if why:
             self.server_line = f"server: not started: {why}"
-            if os.path.exists(self.server_file("server.pid")):
+            if self.server_ours():
                 self.stop_server()
             raise Refusal(why)
         self.server_line = "server: " + next((l.strip() for l in reversed(lines) if l.startswith("rpo_server: pid ")), last)
@@ -1867,11 +1943,13 @@ class Run:
         # earlier starts' lines); `opened` is whether that line has been passed in the file as it is now
         own = step.file == RPO_WAIT_FILE
         opened = {c.n: getattr(c, "rpo_opened", False) for c in cs}
+        unread = {c.n: None for c in cs}  # review T1 (R199): the OSError of each copy's last read, None after a good one
         pending = [c for c in cs]
         while pending:
             for c in list(pending):
                 pos, count = scan[c.n]
                 got = read_lines(os.path.join(c.run, *step.file.split("/")), pos)
+                unread[c.n] = got.error
                 if got and got[0][0] <= pos:
                     count = 0  # the file became shorter than the position: read_lines starts again from its start (M8)
                     opened[c.n] = False  # (F1: a cut file: its own start line is looked for again, old lines never read)
@@ -1894,7 +1972,10 @@ class Run:
                 break
             if time.monotonic() > end:
                 who = " and ".join(f"copy {c.n}" for c in pending)
-                raise StepFailure(f"{who} timed out after {step.seconds:g} s waiting for {step.file}:{step.regex.pattern}")
+                # review T1 (R199): a file the copy holds without read sharing reads as no lines; say so, not only "timed out"
+                why = "".join(f" (copy {c.n}'s last read: not readable: {read_error_text(unread[c.n])})"
+                              for c in pending if unread[c.n] is not None)
+                raise StepFailure(f"{who} timed out after {step.seconds:g} s waiting for {step.file}:{step.regex.pattern}{why}")
             self.tick()
 
     def play(self):
@@ -2135,8 +2216,8 @@ class Run:
                 self.read_counts()
             except (Exception, KeyboardInterrupt) as e:
                 self.phase_error("reading the server's counts", e)
-        if self.server_tried and not self.server_stopped and (self.server_started
-                                                              or os.path.exists(self.server_file("server.pid"))):
+        # (review T2: after a start that failed or was cut short, only a server that start launched: server_ours)
+        if self.server_tried and not self.server_stopped and (self.server_started or self.server_ours()):
             try:
                 self.stop_server()
             except (Exception, KeyboardInterrupt) as e:
@@ -2235,6 +2316,9 @@ def build_parser():
     ap.add_argument("--userdata", help="the save both copies start from (default <DOA4_ROOT>/np_phase0/ud_pristine)")
     ap.add_argument("--userdata-1", help="copy 1's own save (overrides --userdata)")
     ap.add_argument("--userdata-2", help="copy 2's own save (overrides --userdata)")
+    ap.add_argument("--same-identity", action="store_true",
+                    help="under --rp online, let both copies start from saves holding the same online/identity (they "
+                         "then sign in as one player; refused without it)")
     ap.add_argument("--mask-1", help="copy 1's logical CPU mask (a job limit, read back from the process)")
     ap.add_argument("--mask-2", help="copy 2's logical CPU mask")
     ap.add_argument("--index-1", default="1", help="copy 1's DOA4_RP_INDEX (1 or 2; host port 7300 + index)")

@@ -43,6 +43,9 @@ Bad days (comma-separated suffixes of the run folder's name, e.g. FAKE_RP_NO_MUT
   FAKE_RP_STATS_KEEP    the `on` mode line says "stats keep" although DOA4_RP_STATS=empty (a build that misread it)
   FAKE_RP_RPO_BUILTIN   the `online` mode line says "server built-in, key built-in" although DOA4_RPO_SERVER and
                         DOA4_RPO_KEY are set (Task 18)
+  FAKE_RP_RPO_NOSHARE   rpo.log is written through ucrtbase _wfopen_s "ab" (no read sharing) and held open for the
+                        copy's life, as the game opened it before review fix T1 (rp_log.cpp:181): no other program can
+                        read it while the copy runs (hold_unshared)
 Under DOA4_RP=online (Task 18, R181) it also writes <--user_data_root>/online/rpo.log (appended): this start's line
 "1 f=0 rpo.log: start at <iso>, pid <pid>, appended" and "2 f=0 rpo start: offline: <the offline text>" (online_lines).
 <pid> is the pid the driver holds, the .cmd wrapper's cmd.exe (os.getppid()): the wrapper and this script together stand
@@ -225,13 +228,16 @@ def online_lines(lines):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     time.sleep(float(os.environ.get("FAKE_RP_RPO_DELAY") or 0))
     cut_rpo_log(path, int(os.environ.get("FAKE_RP_RPO_KEEP") or RPO_KEEP))
-    with open(path, "a", encoding="utf-8", newline="\n") as f:
-        # (the pid: the process the driver started and holds, the .cmd wrapper's cmd.exe, which with this script stands
-        # in for the game process; the real game writes its own _getpid(), rp_log.cpp StartLine, which is the process
-        # the driver started)
-        f.write(f"1 f=0 rpo.log: start at {datetime.datetime.now().isoformat(timespec='seconds')}, pid {os.getppid()}, "
-                "appended\n")
-        f.write(f"2 f=0 rpo start: offline: {offline}\n")
+    # (the pid: the process the driver started and holds, the .cmd wrapper's cmd.exe, which with this script stands in
+    # for the game process; the real game writes its own _getpid(), rp_log.cpp StartLine, which is the process the driver
+    # started)
+    start = (f"1 f=0 rpo.log: start at {datetime.datetime.now().isoformat(timespec='seconds')}, pid {os.getppid()}, "
+             f"appended\n2 f=0 rpo start: offline: {offline}\n")
+    if listed("FAKE_RP_RPO_NOSHARE"):
+        hold_unshared(path, start.encode("utf-8"))
+    else:
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(start)
     server = os.environ.get("DOA4_RPO_SERVER")
     udp = os.environ.get("DOA4_RPO_UDP_PORT") or "7240"
     builtin = listed("FAKE_RP_RPO_BUILTIN")
@@ -248,6 +254,29 @@ def online_lines(lines):
 
 
 RPO_KEEP = 1 << 20  # rpo_live.h kLogKeepBytes: rpo.log is cut to its last 1 MB when the game opens it
+HELD = []  # FAKE_RP_RPO_NOSHARE: the C runtime FILE* kept open for this process's life
+
+
+def hold_unshared(path, data):
+    """FAKE_RP_RPO_NOSHARE (review T1, R199): rpo.log opened the way src/retail/rp_log.cpp:181 OpenRpoLog opened it before
+    review fix T1, ucrtbase _wfopen_s(&f, path, L"ab") (no read sharing: another program's open for reading is refused,
+    PermissionError, while it is open), `data` written through it and flushed, and the file kept open until this process
+    ends (the game keeps its rpo.log open for its whole run). The same CRT calls as reviewer T's probe
+    (np_runs/ro/final_p12/reviewer_T/probe_share.py)."""
+    import ctypes
+    ucrt = ctypes.CDLL("ucrtbase")
+    ucrt._wfopen_s.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_wchar_p, ctypes.c_wchar_p]
+    ucrt._wfopen_s.restype = ctypes.c_int
+    ucrt.fwrite.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p]
+    ucrt.fwrite.restype = ctypes.c_size_t
+    ucrt.fflush.argtypes = [ctypes.c_void_p]
+    fp = ctypes.c_void_p()
+    rc = ucrt._wfopen_s(ctypes.byref(fp), path, "ab")
+    if rc != 0 or not fp.value:
+        raise OSError(f"fake_rp_game: _wfopen_s ab {path} failed: {rc}")
+    if ucrt.fwrite(data, 1, len(data), fp) != len(data) or ucrt.fflush(fp) != 0:
+        raise OSError(f"fake_rp_game: writing {path} through the CRT failed")
+    HELD.append((ucrt, fp))
 
 
 def cut_rpo_log(path, keep):

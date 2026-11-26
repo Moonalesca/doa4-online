@@ -3,7 +3,7 @@ Scenarios for tools/rp_pair.py, the pair driver of the retail DOA ONLINE proof
 
   py -3 -I tools/rp_pair.py NAME --exe EXE --runs DIR --scenario FILE [--solo] [--rp log|on|online] [--fix LIST]
       [--ping MS] [--poke-copy 1|2 --poke FRAME] [--stats-copy N=empty] [--userdata DIR] [--userdata-1 DIR]
-      [--userdata-2 DIR] [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME]
+      [--userdata-2 DIR] [--same-identity] [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME]
       [--cache DIR] [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE]
       [--quiet-pc] [--xma-trace] [--server-run-dir D [--server-delay-ms N] [--server-counts-wait S]]
 
@@ -53,7 +53,11 @@ ends it.
 Under --rp online (real online Task 12) a copy gets DOA4_RP=online and no DOA4_RP_INDEX, _NAME or _DIR (the game ignores
 them under online); without --server-run-dir the caller's DOA4_RPO_SERVER, DOA4_RPO_KEY, DOA4_RPO_UDP_PORT,
 DOA4_RPO_ALLOW_PRIVATE and DOA4_RPO_BLOCK_DIRECT are handed on when set (they are DOA4_ variables, removed otherwise).
-Its rpo.log is <run>/ud/online/rpo.log (its own user data root: each copy makes its own identity).
+Its rpo.log is <run>/ud/online/rpo.log (its own user data root). Its online identity is <run>/ud/online/identity: a save
+without one makes its own at the first start, but a save copied from an earlier online run carries it, and two copies
+started from such saves sign in as one player (the server replaces the older sign-in). So under --rp online a pair whose
+two save sources both hold online/identity with equal bytes is refused ("copies 1 and 2 would sign in as one player:
+..."), unless --same-identity asks for it (review T3).
 
 The local server (real online Task 18, rulings R177-R192)
 --------------------------------------------------------
@@ -67,8 +71,12 @@ after the copies:
     hidden, waited for, its output in <DIR>/NAME_server.txt. A start that exits non-zero, or after which D/server.pub is not
     64 hex digits (or D/server.pid holds no pid), refuses the run ("verdict refused: the local server did not start
     (rpo_server.py start exit N): <its last line>" or "... the local server's key D/server.pub is not 64 hex digits ...");
-    no copy starts, and "stop" runs when D/server.pid exists (rpo_server.py leaves a server running when its ready line
-    is late). rpo_server.py itself refuses when TCP or UDP 7400 is bound.
+    no copy starts, and "stop" runs when D/server.pid names a server this start launched: the file changed during the
+    start, or the start's output names its pid ("no 'listening' line from pid N": rpo_server.py leaves a server running
+    when its ready line is late). A start refused because a server started from D still runs (another driver's) stops
+    nothing (review T2). rpo_server.py itself refuses when TCP or UDP 7400 is bound, and a D inside this checkout (its
+    private key server.key is written into D; the driver refuses such a D before anything too, review T5). The go
+    binary that builds the server is D4RO_GO when set, else go on PATH.
   - under --rp online each copy then gets DOA4_RPO_SERVER=127.0.0.1:7400, DOA4_RPO_KEY=<D/server.pub's text> and
     DOA4_RPO_ALLOW_PRIVATE=1, and none of the caller's five DOA4_RPO_* values (command.txt records what it got); without
     --rp the copies get no DOA4_RP* value at all (a plain run beside a running server).
@@ -91,11 +99,15 @@ after the copies:
     must also hold ", server DOA4_RPO_SERVER, key DOA4_RPO_KEY, " (the game prints the variables' names, never their
     values, src/retail/rp_log.cpp AtStart): else "not judged: mode line shows a built-in server or key for copy N".
   - NAME_server.txt and NAME_server.log that exist refuse the run before anything, like NAME_pair.txt.
-The driver does not read the copies' rpo.log, the fight hash files or the counts' values: those are the caller's.
-online_two_leave.scn (Task 18, UNRUN under online: Step 2's first run repairs it) is the gate's pair: copy 1 creates,
+The driver reads a copy's rpo.log, fight hash file and live_calls.log only in a wait step (a line that matches the
+step's regex, see Scenario files), and quotes the server's counts line without judging its values: what they say is the
+caller's to judge.
+online_two_leave.scn (Task 18; run under --rp online in Task 18 Step 2 run 1, verdict ok) is the gate's pair: copy 1 creates,
 copy 2 searches and joins, two whole matches (rp11b_two.scn's pad lines, unchanged), both wait for their hash file's
 "match-end 2" line, rest 600 frames, then copy 2 and then copy 1 leave through the lobby menu's "Quit Session"
 (room_leave.scn's lines), then both quit; its header says how to run it and which timings are predictions.
+Its leave tail does not leave the room (run 1: after a match the room goes on to WINNER STAYS and the next match's
+selects, where those presses change nothing), and nothing checks the leave: its "verdict ok" says nothing about leaving.
 The game's log and its roll-over (Task 11 round 2): the SDK's log rolls at its size limit (the setting
 log_max_file_size_mb, default 5 MB, read once at start; sdk src/core/logging.cpp, spdlog's rotating file sink): game.log
 is renamed game.1.log, an older game.<N>.log becomes game.<N+1>.log, and a new game.log is started. Under --diag a
@@ -127,7 +139,10 @@ One step per line; blank lines and lines starting with # are skipped. A step nam
       Waits until a whole line of <file> matches the regex (Python re.search on the line, without its line end).
       <file> is game.log, out/live_calls.log, out/rp_fight_hash.txt or ud/online/rpo.log (the copy's rpo.log under --rp
       online, in its user data root; from Task 18; the game opens it for append and keeps its last 1 MB, so a start
-      after an earlier one in the same ud adds to it). The regex is everything between the first ':' and
+      after an earlier one in the same ud adds to it). A wait that times out while its last read of the file failed (no
+      such file, or a writer that holds it open without read sharing, as the game held rpo.log before review T1) says
+      so after its timeout text: " (copy N's last read: not readable: [Errno 13] Permission denied)".
+      The regex is everything between the first ':' and
       the last word, spaces included. game.log lines carry a prefix ("[2026-11-13 02:14:41.279] [info] [core] [t59196] "),
       so match the part from the tag on, e.g. "\[doa4\]\[UPDATE\] title: PRESS START on screen".
       Read positions (R15): each copy keeps a position per watched file. The first wait on a file reads it from its start;
