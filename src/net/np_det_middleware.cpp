@@ -185,12 +185,23 @@ int64_t SlowFpsSleepUntil(int64_t point_us) {
   return now;
 }
 
-// At the end of the frame boundary (MiddlewareFrame), on the game thread, holding no lock.
-void SlowFpsFrame(uint32_t frame) {
+// At the end of the frame boundary (MiddlewareFrame), on the game thread, holding no lock. The first or a restarted
+// point counts from the boundary's start (g_frame_hook_time, as the slow-motion schedule's first point does). The sleep
+// goes into the boundary's times (slow_fps_ms), which the session's readers keep apart from the det time.
+void SlowFpsFrame(uint32_t frame, BoundaryTimes& times) {
   if (!g_slow_fps_on || Stopped()) return;
-  const doa4::np::slow_fps::Step step = g_slow_fps.Next(frame, SteadyUs());
-  if (step.wait_us > 0) g_slow_fps.NoteWake(step.point_us, SlowFpsSleepUntil(step.point_us));
-  std::lock_guard lk(g_slow_fps_mu);
+  const int64_t start_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(g_frame_hook_time.time_since_epoch()).count();
+  const int64_t t0 = SteadyUs();
+  const doa4::np::slow_fps::Step step = g_slow_fps.Next(frame, start_us, t0);
+  int64_t t1 = t0;
+  if (step.wait_us > 0) {
+    t1 = SlowFpsSleepUntil(step.point_us);
+    g_slow_fps.NoteWake(step.point_us, t1);
+  }
+  times.slow_fps_ms = double(t1 - t0) / 1000.0;
+  times.slow_fps_late = step.late_us > 0;
+  std::lock_guard lk(g_slow_fps_mu);  // never held while sleeping; the end line only try-locks it (MiddlewareStop)
   g_slow_fps_stats = g_slow_fps.stats();
 }
 
@@ -436,8 +447,9 @@ void MiddlewareStart() {
 // notify below cannot be lost.
 void MiddlewareStop() {
   if (g_slow_fps_on) {  // the session's end line of DOA4_NP_TEST_SLOW_FPS (det::Stop, once), also after a window close
-    std::lock_guard lk(g_slow_fps_mu);
-    LogLine(doa4::np::slow_fps::EndLine(g_slow_fps_stats));
+    // try_lock: a game thread force-ended inside the copy could hold the mutex for good; Stop must not wait on it.
+    std::unique_lock lk(g_slow_fps_mu, std::try_to_lock);
+    LogLine(lk.owns_lock() ? doa4::np::slow_fps::EndLine(g_slow_fps_stats) : std::string("slow fps: stats busy"));
   }
   auto pass = GuestWakePass();  // issue #22: after a window close the sleepers are dead; no wake
   if (!pass.owns_lock()) return;
@@ -451,6 +463,7 @@ void MiddlewareStop() {
 // Audio diagnostics: the boundary's step times (game thread only, read by the session's frame hook after det::OnFrame).
 BoundaryTimes g_boundary_times;
 BoundaryTimes LastBoundaryTimes() { return g_boundary_times; }
+bool SlowFpsOn() { return g_slow_fps_on.load(std::memory_order_relaxed); }
 
 void MiddlewareFrame(uint32_t frame, PPCContext& ctx, uint8_t* base) {
   using Clk = std::chrono::steady_clock;
@@ -493,7 +506,7 @@ void MiddlewareFrame(uint32_t frame, PPCContext& ctx, uint8_t* base) {
   g_watch.Check(base, frame, "in the audio step");
   // Last: after the audio step's grant and its wait, with no lock of this file held (the loader's and CRI's locks were
   // released inside their steps), outside any guest wake pass. Off unless DOA4_NP_TEST_SLOW_FPS is set.
-  SlowFpsFrame(frame);
+  SlowFpsFrame(frame, g_boundary_times);
 }
 
 // The trigger (a second tick-count read from one call site on the main thread in a frame) is a function

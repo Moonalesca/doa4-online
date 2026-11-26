@@ -70,6 +70,7 @@
 #include "np_gekko.h"
 #include "np_rules.h"
 #include "np_selftest.h"
+#include "np_slow_fps.h"
 #include "np_trace.h"
 #include "np_transport.h"
 
@@ -203,7 +204,9 @@ struct State {
   uint64_t adiag_fills = 0;          // rex_audio_out_stats silence chunks at the last frame hook
   uint64_t adiag_window_fills = 0;   // in the current 600-frame window
   uint32_t adiag_window_min_depth = UINT32_MAX;
-  double adiag_prev_hook_us = 0;     // the previous frame hook's own duration (t1 - t0)
+  double adiag_prev_hook_us = 0;     // the previous frame hook's own duration (t1 - t0, less the slow-fps sleep)
+  double adiag_prev_slow_us = 0;     // the previous frame hook's slow-fps sleep (DOA4_NP_TEST_SLOW_FPS; 0 when off)
+  slow_fps::Window slow_window;      // DOA4_NP_TEST_SLOW_FPS: the 600-frame window's sleeps (its line beside the window line)
   uint32_t adiag_lines = 0;
   // output speed diagnostics (read-only telemetry, rex_audio_speed_stats): the 600-frame window's "aspeed:" line and
   // the session's "aspeed total:" line at Quit, from deltas of the SDK's cumulative counters
@@ -1544,7 +1547,12 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
   // (4) the determinism boundary (R1: before any wait for the other side)
   const double d0 = Now(s);
   det::OnFrame(f, ctx, base);
-  const double det_us = Now(s) - d0;
+  // DOA4_NP_TEST_SLOW_FPS: the boundary ends with the switch's sleep; every reader below keeps it apart from the det
+  // time and the hook (fix round 1, F1), so a cost added elsewhere shows as a shorter sleep, not as a hidden one.
+  const det::BoundaryTimes boundary = det::LastBoundaryTimes();
+  const double slow_us = boundary.slow_fps_ms * 1000;
+  const double det_us = std::max(0.0, Now(s) - d0 - slow_us);
+  if (det::SlowFpsOn()) s.slow_window.Add(boundary.slow_fps_ms, boundary.slow_fps_late);
   // The third read (a guard; design section 6): a request found after det::OnFrame ends the session before step 5 (so a script's
   // quit of this frame is not acted on) and before step 6 hands this frame's checksum and input to the other PC.
   if (EndOnWorkerRequest(s, f)) return;
@@ -1599,10 +1607,11 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
   if (s.shot_every && f % s.shot_every == 0) shot = true;
   if (shot) Enqueue({Job::kShot, f, {}});
 
-  // (8) timing: online hook = the frame hook's time minus det, wait and pacer (net included; ruling F19)
+  // (8) timing: online hook = the frame hook's time minus det, wait and pacer (net included; ruling F19), and minus the
+  // slow-fps sleep
   const double t1 = Now(s);
   const double net = double(r.timing.net_us), wait = double(r.timing.wait_us), pacer = double(r.timing.pacer_us);
-  const double hook = std::max(0.0, t1 - t0 - det_us - wait - pacer), hash = h1 - h0;
+  const double hook = std::max(0.0, t1 - t0 - det_us - slow_us - wait - pacer), hash = h1 - h0;
   s.sum_det_us += det_us;
   s.max_det_us = std::max(s.max_det_us, det_us);
   s.sum_hook_us += hook;
@@ -1639,19 +1648,28 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
     const double period_ms = s.last_frame_qpc ? (t0 - double(s.last_frame_qpc)) / 1000 : 0;
     if ((period_ms > 30 || new_fills) && s.adiag_lines < 4000) {
       ++s.adiag_lines;
-      const det::BoundaryTimes bt = det::LastBoundaryTimes();
-      char line[440];
+      const det::BoundaryTimes& bt = boundary;
+      // DOA4_NP_TEST_SLOW_FPS on: the sleeps on their own (the previous hook's, and this hook's at the end); off: the
+      // line is as before
+      char prev_slow[48] = "", this_slow[32] = "";
+      if (det::SlowFpsOn()) {
+        std::snprintf(prev_slow, sizeof prev_slow, ", previous slow %.1f", s.adiag_prev_slow_us / 1000);
+        std::snprintf(this_slow, sizeof this_slow, " | slow %.1f", slow_us / 1000);
+      }
+      char line[520];
       std::snprintf(line, sizeof(line),
-                    "adiag: frame %u period %.1f ms (game between hooks %.1f, previous hook %.1f) | this hook %.1f ms: "
+                    "adiag: frame %u period %.1f ms (game between hooks %.1f, previous hook %.1f%s) | this hook %.1f ms: "
                     "det %.1f (loader %.1f cri %.1f audio %.1f) wait %.1f net %.1f pacer %.1f | spin %u (%.1f ms, "
-                    "lr %08X) | out silence +%llu depth %u | vblank counter %08X",
-                    f, period_ms, std::max(0.0, period_ms - s.adiag_prev_hook_us / 1000), s.adiag_prev_hook_us / 1000,
-                    (t1 - t0) / 1000, det_us / 1000, bt.loader_ms, bt.cri_ms, bt.audio_ms, wait / 1000, net / 1000,
-                    pacer / 1000, bt.spin_steps, bt.spin_ms, bt.spin_lr, static_cast<unsigned long long>(new_fills),
-                    depth, rex::memory::load_and_swap<uint32_t>(base + 0x831A7AC0));
+                    "lr %08X) | out silence +%llu depth %u | vblank counter %08X%s",
+                    f, period_ms, std::max(0.0, period_ms - (s.adiag_prev_hook_us + s.adiag_prev_slow_us) / 1000),
+                    s.adiag_prev_hook_us / 1000, prev_slow, (t1 - t0 - slow_us) / 1000, det_us / 1000, bt.loader_ms,
+                    bt.cri_ms, bt.audio_ms, wait / 1000, net / 1000, pacer / 1000, bt.spin_steps, bt.spin_ms, bt.spin_lr,
+                    static_cast<unsigned long long>(new_fills), depth,
+                    rex::memory::load_and_swap<uint32_t>(base + 0x831A7AC0), this_slow);
       Log(line);
     }
-    s.adiag_prev_hook_us = t1 - t0;
+    s.adiag_prev_hook_us = t1 - t0 - slow_us;
+    s.adiag_prev_slow_us = slow_us;
   }
   // The trace row (np_trace.h): this frame's times and pads into the ring, an F8 request taken, and a file queued when
   // one is due. Guest memory is read only at base[kFightState]; nothing here is sent, hashed or written back.
@@ -1724,6 +1742,10 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
                   s.max_period_us / 1000, s.sum_net_us / 600, s.max_net_us, s.sum_wait_us / 600, s.max_wait_us,
                   s.sum_pacer_us / 600, unsigned(r.holds), s.sum_ahead / 600);
     Log(line);
+    if (det::SlowFpsOn()) {  // DOA4_NP_TEST_SLOW_FPS: the window's sleeps, which the line above leaves out
+      Log(s.slow_window.Line(f - 599, f));
+      s.slow_window.Reset();
+    }
     {
       char a[260];
       std::snprintf(a, sizeof a,
@@ -1825,7 +1847,11 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
   }
   const double d0 = Now(s);
   det::OnFrame(f, ctx, base);
-  const double det_us = Now(s) - d0;
+  // DOA4_NP_TEST_SLOW_FPS: the boundary's sleep stays out of the det time and the hook (fix round 1, F1)
+  const det::BoundaryTimes boundary = det::LastBoundaryTimes();
+  const double slow_us = boundary.slow_fps_ms * 1000;
+  const double det_us = std::max(0.0, Now(s) - d0 - slow_us);
+  if (det::SlowFpsOn()) s.slow_window.Add(boundary.slow_fps_ms, boundary.slow_fps_late);
   if (std::string cause; det::EndRequested(&cause)) {  // the second read (design 6): a request raised since the first ends the run here
     Quit(s, "lanes end request: " + cause);
     return;
@@ -1861,7 +1887,7 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
   // 4. Timing: hook cost (without the determinism layer's waits), hash cost,
   // the determinism layer (audio wait), frame period; 600-frame averages.
   const double t1 = Now(s);
-  const double hook = t1 - t0 - det_us, hash = h1 - h0;
+  const double hook = t1 - t0 - det_us - slow_us, hash = h1 - h0;
   AspeedInit(s);  // the output speed diagnostics' baseline at the session's first frame hook
   s.sum_det_us += det_us;
   s.max_det_us = std::max(s.max_det_us, det_us);
@@ -1884,6 +1910,10 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
                   s.sum_det_us / 600, s.max_det_us, s.sum_period_us / 600 / 1000,
                   600e6 / std::max(1.0, s.sum_period_us), s.max_period_us / 1000);
     Log(line);
+    if (det::SlowFpsOn()) {  // DOA4_NP_TEST_SLOW_FPS: the window's sleeps, which the line above leaves out
+      Log(s.slow_window.Line(f - 599, f));
+      s.slow_window.Reset();
+    }
     AspeedWindowLine(s, f);
     s.window = 0;
     s.sum_hook_us = s.max_hook_us = s.sum_hash_us = s.max_hash_us = 0;

@@ -36,7 +36,7 @@ static void Group(const char* name) {
 }
 
 static const std::string kForm = "not a number of the form digits or digits.digits";
-static const std::string kRange = "out of range: the target must be at least 30 and below 60 fps";
+static const std::string kRange = "out of range: the target must be at least 34 and below 60 fps";
 
 static void TestParse() {
   Group("unset_is_off_and_silent");
@@ -55,7 +55,9 @@ static void TestParse() {
     if (!ok) std::printf("  text '%s': set %d on %d why '%s'\n", t, int(s.set), int(s.on), s.why.c_str());
   }
   Group("refused_by_range");
-  for (const char* t : {"0", "29.9", "29.999", "60", "60.0", "61", "120", "00000000000000000000000000000000060"}) {
+  // 34 is the floor (fix round 1, F4): a step of 30 ms or more would make every frame one of adiag's over-30-ms lines.
+  for (const char* t : {"0", "29.9", "29.999", "30", "30.0", "33.9", "33.999", "60", "60.0", "61", "120",
+                        "00000000000000000000000000000000060"}) {
     const sf::Switch s = sf::Parse(t);
     const bool ok = s.set && !s.on && s.why == kRange;
     CHECK(ok);
@@ -68,8 +70,8 @@ static void TestParse() {
     int64_t step_us;  // round(1e6 / fps)
   };
   for (const Want& w : {Want{"50", 50.0, 20000}, Want{"45", 45.0, 22222}, Want{"52.5", 52.5, 19048},
-                        Want{"30", 30.0, 33333}, Want{"59.999", 59.999, 16667}, Want{"050", 50.0, 20000},
-                        Want{"30.0", 30.0, 33333}}) {
+                        Want{"34", 34.0, 29412}, Want{"59.999", 59.999, 16667}, Want{"050", 50.0, 20000},
+                        Want{"34.0", 34.0, 29412}}) {
     const sf::Switch s = sf::Parse(w.text);
     const bool ok = s.set && s.on && s.why.empty() && std::fabs(s.fps - w.fps) < 1e-9 && s.step_us == w.step_us;
     CHECK(ok);
@@ -104,7 +106,7 @@ static Run Drive(sf::Schedule& sch, uint32_t first_frame, int64_t t0, const std:
   Run r;
   int64_t now = t0;
   for (size_t i = 0; i < work.size(); ++i) {
-    const sf::Step s = sch.Next(first_frame + uint32_t(i), now);
+    const sf::Step s = sch.Next(first_frame + uint32_t(i), now, now);  // the boundary starts as it arrives
     r.steps.push_back(s);
     r.arrivals.push_back(now);
     const int64_t late = i < wake_late.size() ? wake_late[i] : 0;
@@ -194,11 +196,11 @@ static void TestSchedule() {
     sf::Schedule sch(20000);
     Run r = Drive(sch, 0, 0, std::vector<int64_t>(5, 4000));
     const int64_t now = r.steps[4].point_us + 4000;
-    const sf::Step jump = sch.Next(10, now);  // frames 5-9 never came to the boundary
+    const sf::Step jump = sch.Next(10, now, now);  // frames 5-9 never came to the boundary
     CHECK(jump.restarted && jump.point_us == now + 20000 && jump.wait_us == 20000 && jump.late_us == 0);
-    const sf::Step again = sch.Next(10, jump.point_us + 4000);  // the same frame number again: not a following one
+    const sf::Step again = sch.Next(10, jump.point_us + 4000, jump.point_us + 4000);  // the same number again
     CHECK(again.restarted && again.wait_us == 20000);
-    const sf::Step next = sch.Next(11, again.point_us + 4000);
+    const sf::Step next = sch.Next(11, again.point_us + 4000, again.point_us + 4000);
     CHECK(!next.restarted && next.wait_us == 16000);
     CHECK(sch.stats().late == 0);
   }
@@ -206,9 +208,61 @@ static void TestSchedule() {
   {
     // a gap in frame numbers with a long time between: the restarted frame still waits a full step (no lateness).
     sf::Schedule sch(20000);
-    (void)sch.Next(0, 0);
-    const sf::Step s = sch.Next(7, 5000000);
+    (void)sch.Next(0, 0, 0);
+    const sf::Step s = sch.Next(7, 5000000, 5000000);
     CHECK(s.restarted && s.wait_us == 20000 && s.late_us == 0 && sch.stats().late == 0);
+  }
+  Group("restart_counts_from_the_boundary_start");
+  {
+    // (fix round 1, F3) the first or a restarted point is the frame boundary's start + step, not the time the schedule
+    // is asked: the boundary's own steps (3 ms here) come off the first wait.
+    sf::Schedule sch(20000);
+    const sf::Step first = sch.Next(0, 1000000, 1003000);
+    CHECK(first.restarted && first.point_us == 1020000 && first.wait_us == 17000);
+    const sf::Step gap = sch.Next(5, 2000000, 2003000);
+    CHECK(gap.restarted && gap.point_us == 2020000 && gap.wait_us == 17000);
+    // a boundary whose own steps took longer than a step: no wait, and a restart is never counted late
+    const sf::Step slow = sch.Next(9, 3000000, 3025000);
+    CHECK(slow.restarted && slow.wait_us == 0 && slow.late_us == 0 && sch.stats().late == 0);
+    // continued frames use the arrival time (the catch-up rule), as before: frame 9 passed 5 ms after its point
+    // (3020000), so frame 10's point is 3040000 and its wait 5 ms shorter
+    const sf::Step next = sch.Next(10, 3030000, 3035000);
+    CHECK(!next.restarted && next.point_us == 3040000 && next.wait_us == 5000);
+  }
+  Group("arrival_exactly_on_the_point_is_not_late");
+  {
+    // (F5) frame 3's work takes exactly step - 0: frame 4 arrives on its nominal point: no wait, not late, not waited.
+    sf::Schedule sch(20000);
+    std::vector<int64_t> work(6, 4000);
+    work[3] = 20000;
+    const Run r = Drive(sch, 0, 0, work);
+    CHECK(r.steps[4].wait_us == 0 && r.steps[4].late_us == 0 && r.steps[4].point_us == r.arrivals[4]);
+    CHECK(sch.stats().late == 0 && sch.stats().waited == 5 && sch.stats().frames == 6);
+    CHECK(r.steps[5].wait_us == 16000);
+  }
+  Group("end_line_without_waits");
+  {
+    sf::Stats st;
+    st.frames = 3;
+    st.late = 2;
+    st.worst_late_us = 1500;
+    CHECK(sf::EndLine(st) ==
+          "slow fps: frames 3, waited 0 (avg 0.000 ms), late 2 (worst 1.500 ms), wait error worst 0.000 ms");
+  }
+  Group("window_line");
+  {
+    // (F1 c) the 600-frame line: the average is over the window's frames (a frame with no wait counts 0 ms).
+    sf::Window w;
+    CHECK(w.frames == 0);
+    w.Add(16.0, false);
+    w.Add(0.0, true);
+    w.Add(14.5, false);
+    w.Add(0.0, false);
+    CHECK(w.frames == 4 && w.late == 1);
+    CHECK(w.Line(600, 1199) == "slow fps: frames 600-1199: waited avg 7.625 ms max 16.000 ms, late 1");
+    w.Reset();
+    CHECK(w.frames == 0 && w.late == 0 && w.sum_ms == 0 && w.max_ms == 0);
+    CHECK(w.Line(1200, 1799) == "slow fps: frames 1200-1799: waited avg 0.000 ms max 0.000 ms, late 0");
   }
 }
 

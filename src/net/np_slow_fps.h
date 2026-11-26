@@ -16,11 +16,13 @@
 
 namespace doa4::np::slow_fps {
 
-inline constexpr double kMinFps = 30.0;  // accepted: kMinFps <= T < kMaxFps
+// accepted: kMinFps <= T < kMaxFps. The floor keeps the step under 30 ms: adiag (np_session.cpp) logs a line for every
+// frame slower than 30 ms, up to a cap, which a slower schedule would fill with its own frames (fix round 1, F4).
+inline constexpr double kMinFps = 34.0;
 inline constexpr double kMaxFps = 60.0;
 inline constexpr const char* kName = "DOA4_NP_TEST_SLOW_FPS";
 inline constexpr const char* kWhyForm = "not a number of the form digits or digits.digits";
-inline constexpr const char* kWhyRange = "out of range: the target must be at least 30 and below 60 fps";
+inline constexpr const char* kWhyRange = "out of range: the target must be at least 34 and below 60 fps";
 
 struct Switch {
   bool set = false;  // the text was not empty
@@ -98,14 +100,18 @@ struct Stats {
 struct Step {
   int64_t point_us = 0;  // sleep until this time
   int64_t wait_us = 0;   // point - now, or 0
-  int64_t late_us = 0;   // no wait: how far past its nominal point (previous point + step) the frame arrived
+  int64_t late_us = 0;   // a following frame that arrived after its nominal point (previous point + step): by how much
   bool restarted = false;  // the first frame, or a frame number that does not follow the last one
 };
 
-// The schedule: the first frame (or one whose number does not follow the last one) waits until its start + step;
-// every later frame until max(previous point, now - step) + step, the slow-motion schedule's catch-up rule
-// (np_det_middleware.cpp): a frame that starts late is made up by the next ones' shorter waits, but a stall longer than
-// a step is made up by at most one step, never run off as a burst of unpaced frames.
+// The schedule. The first frame (or one whose number does not follow the last one) waits until its boundary's start
+// + step. Every later frame waits until max(previous point, arrival - step) + step, the slow-motion schedule's catch-up
+// rule (np_det_middleware.cpp):
+// - a late WAKE (the sleep returned after its point, or the boundary's steps ran long before the next arrival) is made
+//   up by the next frame's shorter wait, since the next point counts from the previous point, not from the wake;
+// - a late ARRIVAL (the frame's own work ran past its nominal point) is rebased: that frame has no wait and the next
+//   one waits a whole step from it, so a stall is made up by at most one step, never run off as a burst of unpaced
+//   frames. Only an arrival strictly after the nominal point is counted late; one exactly on it is not.
 class Schedule {
  public:
   explicit Schedule(int64_t step_us = 0) : step_(step_us) {}
@@ -113,22 +119,24 @@ class Schedule {
   int64_t step_us() const { return step_; }
   const Stats& stats() const { return stats_; }
 
-  Step Next(uint32_t frame, int64_t now_us) {
+  // frame_start_us: when the frame boundary began (the first or a restarted point counts from it); now_us: now.
+  Step Next(uint32_t frame, int64_t frame_start_us, int64_t now_us) {
     Step s;
     const bool continued = have_ && frame == last_frame_ + 1;
     if (!continued) {
       s.restarted = true;
-      s.point_us = now_us + step_;
+      s.point_us = frame_start_us + step_;
     } else {
       s.point_us = std::max(point_, now_us - step_) + step_;
+      s.late_us = std::max<int64_t>(0, now_us - (point_ + step_));
     }
     s.wait_us = s.point_us > now_us ? s.point_us - now_us : 0;
     ++stats_.frames;
     if (s.wait_us > 0) {
       ++stats_.waited;
       stats_.wait_sum_us += s.wait_us;
-    } else {
-      s.late_us = std::max<int64_t>(0, now_us - (point_ + step_));
+    }
+    if (s.late_us > 0) {
       ++stats_.late;
       stats_.worst_late_us = std::max(stats_.worst_late_us, s.late_us);
     }
@@ -149,6 +157,26 @@ class Schedule {
   uint32_t last_frame_ = 0;
   bool have_ = false;
   Stats stats_;
+};
+
+// The 600-frame window of the switch's sleeps (np_session.cpp logs Line beside its window line). The average is over
+// the window's frames: a frame with no wait counts 0 ms.
+struct Window {
+  uint32_t frames = 0, late = 0;
+  double sum_ms = 0, max_ms = 0;
+  void Add(double wait_ms, bool was_late) {
+    ++frames;
+    sum_ms += wait_ms;
+    max_ms = std::max(max_ms, wait_ms);
+    if (was_late) ++late;
+  }
+  void Reset() { *this = Window{}; }
+  std::string Line(uint32_t first, uint32_t last) const {
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "slow fps: frames %u-%u: waited avg %.3f ms max %.3f ms, late %u", first, last,
+                  frames ? sum_ms / frames : 0.0, max_ms, late);
+    return buf;
+  }
 };
 
 // The end line (logged at the session's end when the switch was on).
