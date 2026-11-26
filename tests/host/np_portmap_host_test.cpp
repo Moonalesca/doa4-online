@@ -310,6 +310,20 @@ static void pcp_reply_mismatch_ignored() {
   r = ok;
   r.resize(1104, 0);  // past it
   CHECK(ParsePcp(r, BaseMap()).kind == Reply::kIgnore);
+  // Task 2 fix 1: a success naming outside port 0 names no mapping (ignored); port 1 is the edge that counts.
+  r = ok;
+  r[42] = 0;
+  r[43] = 0;
+  CHECK(ParsePcp(r, BaseMap()).kind == Reply::kIgnore);
+  r = ok;
+  r[42] = 0;
+  r[43] = 1;
+  CHECK(ParsePcp(r, BaseMap()).kind == Reply::kOk && ParsePcp(r, BaseMap()).external_port == 1);
+  r = ok;
+  r[3] = 8;  // a refusal with port 0 is still a refusal (its port is not read)
+  r[42] = 0;
+  r[43] = 0;
+  CHECK(ParsePcp(r, BaseMap()).kind == Reply::kRefused);
   // A reply to another nonce is ignored even when it refuses (only UNSUPP_VERSION skips the match).
   r = ok;
   r[3] = 2;
@@ -349,6 +363,9 @@ static void natpmp_reply_mismatch_ignored() {
   CHECK(ParseMap(Hex("00 82 00 00 00 00 00 2A 1C 20 1C 84 00 00 07 08"), 7200).kind == Reply::kIgnore);
   CHECK(ParseMap(Hex("00 81 00 02 00 00 00"), 7200).kind == Reply::kIgnore);           // 7 bytes
   CHECK(ParseMap(Hex("01 81 00 00 00 00 00 2A 1C 20 1C 84 00 00 07 08"), 7200).kind == Reply::kIgnore);  // version 1
+  // Task 2 fix 1: a success naming outside port 0 is ignored; port 1 is the edge that counts
+  CHECK(ParseMap(Hex("00 81 00 00 00 00 00 2A 1C 20 00 00 00 00 07 08"), 7200).kind == Reply::kIgnore);
+  CHECK(ParseMap(Hex("00 81 00 00 00 00 00 2A 1C 20 00 01 00 00 07 08"), 7200).kind == Reply::kOk);
   CHECK(ParseAddr(Hex("00 80 00 00 00 00 00 2A C6 33 64")).kind == Reply::kIgnore);    // 11 bytes
   CHECK(ParseAddr(Hex("00 81 00 00 00 00 00 2A C6 33 64 07")).kind == Reply::kIgnore); // a map reply's opcode
   CHECK(ParseAddr(Hex("00 00 00 01 00 00 00 2A C6 33 64 07")).kind == Reply::kIgnore); // no R bit

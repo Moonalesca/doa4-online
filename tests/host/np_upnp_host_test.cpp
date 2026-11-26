@@ -68,10 +68,11 @@ struct FakeRouter final : upnp::detail::Router {
   int add_default = 0;
   upnp::detail::Igd verdict = upnp::detail::Igd::kConnected;  // what Discover answers (kPrivate: behind another router)
   std::string ext = "203.0.113.9";                             // the external address Discover gives ("" = none)
+  std::string lan_text = "192.168.1.20";                       // the LAN address Discover gives
   upnp::detail::Igd Discover(std::string* lan, std::string* external) override {
     std::lock_guard<std::mutex> l(mu);
     ++discovers;
-    *lan = "192.168.1.20";
+    *lan = lan_text;
     *external = ext;
     return verdict;
   }
@@ -124,11 +125,13 @@ struct FakeGateway final : upnp::detail::Gateway {
   struct Pending { Bytes bytes; Clock::time_point due; pm::Ipv4 src; uint16_t port; };
   std::mutex mu;
   Clock::time_point t0 = Clock::now();
-  bool find_ok = true, open_ok = true;
+  bool find_ok = true, open_ok = true, send_ok = true;  // send_ok false: Send records the attempt and fails
+  int early = 0;  // Receive returns 0 at once (a receive error) for the first `early` calls; -1 = every call
   pm::Ipv4 gw{192, 168, 1, 1}, self{192, 168, 1, 20};
   int finds = 0, opens = 0, closes = 0, receives = 0;
   std::string hint;
   std::vector<SendRec> sends;
+  std::vector<int64_t> close_t;  // when each Close ran (ms since t0): the worker's own end of an exchange
   std::vector<pm::Nonce> made;
   std::vector<Pending> pending;
   std::function<std::vector<Datagram>(const Bytes& req)> answer;
@@ -151,6 +154,7 @@ struct FakeGateway final : upnp::detail::Gateway {
     std::lock_guard<std::mutex> l(mu);
     const Bytes b(p, p + n);
     sends.push_back({b, Ms(t0)});
+    if (!send_ok) return false;
     if (answer) {
       const auto now = Clock::now();
       for (const Datagram& d : answer(b)) pending.push_back({d.bytes, now + std::chrono::milliseconds(d.delay_ms), d.src, d.src_port});
@@ -164,6 +168,7 @@ struct FakeGateway final : upnp::detail::Gateway {
     {
       std::lock_guard<std::mutex> l(mu);
       ++receives;
+      if (early < 0 || receives <= early) return 0;  // an immediate receive error: no wait at all
       size_t best = pending.size();
       for (size_t i = 0; i < pending.size(); ++i) {
         if (pending[i].due <= deadline && (best == pending.size() || pending[i].due < pending[best].due)) best = i;
@@ -188,6 +193,7 @@ struct FakeGateway final : upnp::detail::Gateway {
   void Close() override {
     std::lock_guard<std::mutex> l(mu);
     ++closes;
+    close_t.push_back(Ms(t0));
     pending.clear();
   }
   pm::Nonce MakeNonce() override {
@@ -766,7 +772,11 @@ static void TestNatPmpCapSpansBothExchanges() {
   Reset(&r, &g);
   upnp::MapAsync(7200, kAll);
   CHECK(WaitState(upnp::State::kFailed, 2000));
-  const int64_t t_fail = Ms(g.t0);
+  int64_t t_fail = -1;  // the map exchange's Close, stamped on the worker (fix round 1: not the test thread's poll)
+  {
+    std::lock_guard<std::mutex> l(g.mu);
+    if (!g.close_t.empty()) t_fail = g.close_t.back();
+  }
   const auto s = g.Sends();
   int64_t nat_first = -1, map_first = -1;
   for (const auto& x : s) {
@@ -1095,6 +1105,7 @@ static void TestNatPmpDeleteOnShutdown() {
   upnp::Shutdown(2000);
   const int64_t took = Ms(t);
   CHECKF(took < 500, "Shutdown took %lld ms", (long long)took);
+  CHECKF(took >= 240, "Shutdown took %lld ms (the unanswered delete waits pm_delete_wait_ms, 250)", (long long)took);
   const auto s = g.Sends();
   CHECK(!s.empty() && s.back().bytes == (Bytes{0x00, 0x01, 0x00, 0x00, 0x1C, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
   CHECK(CountIf(s, IsNatMap) == 2);
@@ -1141,7 +1152,7 @@ static void TestShutdownDuringStepWithin2000() {
   const auto t = Clock::now();
   upnp::Shutdown(2000);
   const int64_t took = Ms(t);
-  CHECKF(took < 2000, "Shutdown took %lld ms", (long long)took);
+  CHECKF(took < 600, "Shutdown took %lld ms (cancel within ~100 ms; fix round 1 bound)", (long long)took);
   CHECK(upnp::Get().state == upnp::State::kIdle);
   std::printf("info: shutdown during the step took %lld ms\n", (long long)took);
 }
@@ -1192,6 +1203,206 @@ static void TestWorkingMessage() {
   upnp::Shutdown(2000);
 }
 
+// ================= Task 2 fix round 1 =================
+
+static void TestEarlyReceiveIsPaced() {
+  std::printf("group: early_receive_is_paced (ruling A)\n");
+  {
+    // every Receive returns 0 at once: the exchange still ends at its give-up, one Receive call per slice
+    FakeRouter r;
+    r.verdict = upnp::detail::Igd::kNoDevice;
+    FakeGateway g;
+    g.early = -1;
+    Reset(&r, &g);
+    upnp::MapAsync(7200, kAll);
+    CHECK(WaitState(upnp::State::kFailed, 2000));
+    CHECKF(EndsWith(upnp::Get().message, " PCP / NAT-PMP: no answer from the router."), "message '%s'",
+           upnp::Get().message.c_str());
+    const auto s = g.Sends();
+    {
+      std::lock_guard<std::mutex> l(g.mu);
+      const int64_t end = g.close_t.empty() || s.empty() ? -1 : g.close_t.back() - s[0].t;
+      // Fast: sends at 0 / 20 / 60, give-up at 150 -> slices 0-20, 20-60, 60-150 (90 ms: one slice) = 3 calls
+      CHECKF(end >= 145 && end < 300, "the exchange ended %lld ms after its first send (give-up 150)", (long long)end);
+      CHECKF(g.receives >= 2 && g.receives <= 8, "%d Receive calls in one exchange (about give-up / 100 + 3)",
+             g.receives);
+      CHECKF(s.size() == 3, "%zu sends", s.size());
+    }
+    upnp::Shutdown(2000);  // while r and g live
+  }
+  {
+    // two early zeros, then a reply 30 ms after the send: the early errors do not end the exchange
+    FakeRouter r;
+    r.verdict = upnp::detail::Igd::kNoDevice;
+    FakeGateway g;
+    g.early = 2;
+    g.answer = [](const Bytes& req) -> std::vector<Datagram> {
+      if (IsPcpMap(req)) return {Datagram{PcpReply(req, 0, 3600, 7200, Mapped(5, 6, 7, 8)), 30}};
+      return {};
+    };
+    Reset(&r, &g);
+    upnp::MapAsync(7200, kAll);
+    CHECK(WaitState(upnp::State::kOk, 2000));
+    upnp::Shutdown(2000);
+  }
+}
+
+static void TestSendFailureIsNoAnswer() {
+  std::printf("group: send_failure_is_no_answer (ruling A)\n");
+  FakeRouter r;
+  r.verdict = upnp::detail::Igd::kNoDevice;
+  FakeGateway g;
+  g.send_ok = false;
+  AnswerPcpOk(g, 3600, 7200, Mapped(5, 6, 7, 8));
+  Reset(&r, &g);
+  upnp::MapAsync(7200, kAll);
+  CHECK(WaitState(upnp::State::kFailed, 2000));
+  CHECKF(upnp::Get().message == std::string(kNoDeviceText) + " PCP / NAT-PMP: no answer from the router.", "message '%s'",
+         upnp::Get().message.c_str());
+  {
+    std::lock_guard<std::mutex> l(g.mu);
+    CHECKF(g.sends.size() == 1 && g.opens == 1 && g.closes == 1, "%zu send attempts, %d opens, %d closes",
+           g.sends.size(), g.opens, g.closes);  // no further sends in that exchange, no NAT-PMP
+  }
+  upnp::Shutdown(2000);
+}
+
+// A mapping granted with lifetime 1 whose every renewal gets `renewal`: the give-up text names the protocol once.
+static std::string RenewalGiveUpText(bool natpmp, std::function<Bytes(const Bytes& req)> renewal) {
+  FakeRouter r;
+  r.verdict = upnp::detail::Igd::kNoDevice;
+  FakeGateway g;
+  int maps = 0;
+  g.answer = [&maps, natpmp, renewal](const Bytes& req) -> std::vector<Datagram> {
+    if (natpmp) {
+      if (IsPcp(req)) return {Datagram{kPcpUnsupported}};
+      if (IsNatAddr(req)) return {Datagram{NatAddrReply(0, {5, 6, 7, 8})}};
+      if (!IsNatMap(req) || Be32(req, 8) == 0) return {};
+      if (maps++ == 0) return {Datagram{NatMapReply(req, 0, 7200, 1)}};
+      return {Datagram{renewal(req)}};
+    }
+    if (!IsPcpMap(req)) return {};
+    if (maps++ == 0) return {Datagram{PcpReply(req, 0, 1, 7200, Mapped(5, 6, 7, 8))}};
+    return {Datagram{renewal(req)}};
+  };
+  Reset(&r, &g);
+  upnp::MapAsync(7200, kAll);
+  CHECK(WaitState(upnp::State::kOk, 2000));
+  CHECK(WaitState(upnp::State::kFailed, 3000));
+  const std::string m = upnp::Get().message;
+  upnp::Shutdown(2000);
+  return m;
+}
+
+static void TestRenewalGiveUpNamesProtocolOnce() {
+  std::printf("group: renewal_give_up_names_protocol_once (ruling C)\n");
+  const std::string tail = " Forward UDP 7200 by hand, or play over Tailscale/ZeroTier.";
+  const std::string refused =
+      RenewalGiveUpText(false, [](const Bytes& req) { return PcpReply(req, 8, 30, 7200, Mapped(5, 6, 7, 8)); });
+  CHECKF(refused == "The router's mapping of UDP 7200 ran out and could not be renewed (PCP result 8: no resources)." + tail,
+         "message '%s'", refused.c_str());
+  const std::string zero =
+      RenewalGiveUpText(false, [](const Bytes& req) { return PcpReply(req, 0, 0, 7200, Mapped(5, 6, 7, 8)); });
+  CHECKF(zero == "The router's mapping of UDP 7200 ran out and could not be renewed (PCP granted no lifetime)." + tail,
+         "message '%s'", zero.c_str());
+  const std::string nat = RenewalGiveUpText(true, [](const Bytes& req) { return NatMapReply(req, 3, 7200, 0); });
+  CHECKF(nat == "The router's mapping of UDP 7200 ran out and could not be renewed (NAT-PMP result 3: network failure)." +
+                    tail,
+         "message '%s'", nat.c_str());
+}
+
+static void TestNotIgdThenPcpOk() {
+  std::printf("group: not_igd_then_pcp_ok\n");
+  FakeRouter r;
+  r.verdict = upnp::detail::Igd::kNotIgd;
+  FakeGateway g;
+  AnswerPcpOk(g, 3600, 7200, Mapped(5, 6, 7, 8));
+  Reset(&r, &g);
+  upnp::MapAsync(7200, kAll);
+  CHECK(WaitState(upnp::State::kOk, 2000));
+  const upnp::Result res = upnp::Get();
+  CHECKF(res.method == upnp::Method::kPcp && res.message == "UDP 7200 opened on the router via PCP.", "method %d '%s'",
+         int(res.method), res.message.c_str());
+  upnp::Shutdown(2000);
+}
+
+static void TestUnmapDuringNatPmpMapDeletes() {
+  std::printf("group: unmap_during_natpmp_map_deletes (shipped PCP / NAT-PMP timings)\n");
+  FakeRouter r;
+  r.verdict = upnp::detail::Igd::kNoDevice;
+  FakeGateway g;
+  g.answer = [](const Bytes& req) -> std::vector<Datagram> {
+    if (IsPcp(req)) return {Datagram{kPcpUnsupported}};
+    if (IsNatAddr(req)) return {Datagram{NatAddrReply(0, {5, 6, 7, 8})}};
+    return {};  // the map: silent
+  };
+  Reset(&r, &g, FastDefaultPm());
+  upnp::MapAsync(7200, kAll);
+  CHECK(WaitFor([&] { return CountIf(g.Sends(), IsNatMap) >= 1; }, 2000));
+  upnp::Unmap();
+  CHECK(WaitState(upnp::State::kIdle, 300));
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  const auto s = g.Sends();
+  size_t maps = 0, dels = 0;
+  for (const auto& x : s) {
+    if (IsNatMap(x.bytes)) (Be32(x.bytes, 8) != 0 ? maps : dels) += 1;
+  }
+  CHECKF(maps == 1 && dels == 1, "%zu NAT-PMP maps, %zu deletes", maps, dels);
+  CHECK(!s.empty() && s.back().bytes == (Bytes{0x00, 0x01, 0x00, 0x00, 0x1C, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
+  upnp::Shutdown(2000);
+}
+
+static void TestLanIpFromSelfWhenUpnpGaveNone() {
+  std::printf("group: lan_ip_from_self_when_upnp_gave_none\n");
+  for (const bool upnp_lan : {false, true}) {
+    FakeRouter r;
+    r.verdict = upnp::detail::Igd::kNoDevice;
+    r.lan_text = upnp_lan ? "192.168.1.20" : "";
+    FakeGateway g;
+    g.self = {192, 168, 1, 33};  // differs from UPnP's LAN address, so the two sources are told apart
+    AnswerPcpOk(g, 3600, 7200, Mapped(5, 6, 7, 8));
+    Reset(&r, &g);
+    upnp::MapAsync(7200, kAll);
+    CHECK(WaitState(upnp::State::kOk, 2000));
+    const std::string want = upnp_lan ? "192.168.1.20" : "192.168.1.33";
+    CHECKF(upnp::Get().lan_ip == want, "lan_ip '%s' (want '%s')", upnp::Get().lan_ip.c_str(), want.c_str());
+    upnp::Shutdown(2000);
+  }
+}
+
+static void TestNatPmpShippedCapEndsMap() {
+  std::printf("group: natpmp_shipped_cap_ends_map (shipped timings, about 2 s)\n");
+  FakeRouter r;
+  r.verdict = upnp::detail::Igd::kNoDevice;
+  FakeGateway g;
+  // the address answered at 1,500 ms (inside its 1,750 ms give-up), the map silent: the 2,000 ms NAT-PMP cap ends the
+  // map exchange about 500 ms after its first send, long before that exchange's own give-up (1,750)
+  g.answer = [](const Bytes& req) -> std::vector<Datagram> {
+    if (IsPcp(req)) return {Datagram{kPcpUnsupported}};
+    if (IsNatAddr(req)) return {Datagram{NatAddrReply(0, {5, 6, 7, 8}), 1500}};
+    return {};
+  };
+  Reset(&r, &g, upnp::detail::Timing{});
+  upnp::MapAsync(7200, kAll);
+  CHECK(WaitState(upnp::State::kFailed, 5000));
+  const auto s = g.Sends();
+  int64_t nat_first = -1, map_first = -1, end = -1;
+  for (const auto& x : s) {
+    if (nat_first < 0 && IsNat(x.bytes)) nat_first = x.t;
+    if (map_first < 0 && IsNatMap(x.bytes)) map_first = x.t;
+  }
+  {
+    std::lock_guard<std::mutex> l(g.mu);
+    if (!g.close_t.empty()) end = g.close_t.back();
+  }
+  CHECKF(map_first >= 0 && nat_first >= 0, "no map sent");
+  CHECKF(end - nat_first >= 1990 && end - nat_first < 2150, "NAT-PMP ended %lld ms after its first send (cap 2000)",
+         (long long)(end - nat_first));
+  CHECKF(map_first >= 0 && end - map_first < 700, "the map exchange lasted %lld ms", (long long)(end - map_first));
+  CHECKF(EndsWith(upnp::Get().message, " PCP / NAT-PMP: no answer from the router."), "message '%s'", upnp::Get().message.c_str());
+  upnp::Shutdown(2000);
+}
+
 int main() {
   const auto t0 = Clock::now();
   TestRenewal();
@@ -1231,6 +1442,13 @@ int main() {
   TestJoinerMethodsNeverTouchGateway();
   TestOnlyNatPmpSkipsUpnp();
   TestWorkingMessage();
+  TestEarlyReceiveIsPaced();
+  TestSendFailureIsNoAnswer();
+  TestRenewalGiveUpNamesProtocolOnce();
+  TestNotIgdThenPcpOk();
+  TestUnmapDuringNatPmpMapDeletes();
+  TestLanIpFromSelfWhenUpnpGaveNone();
+  TestNatPmpShippedCapEndsMap();
   FakeRouter last;
   Reset(&last);
   std::printf("info: run time %lld ms\n", (long long)Ms(t0));

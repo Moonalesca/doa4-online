@@ -123,6 +123,7 @@ Parsed ParsePcpReply(const uint8_t* p, size_t n, const PcpMap& sent) {
     r.kind = Reply::kRefused;
     return r;
   }
+  if (Be16(p + 42) == 0) return r;  // a success with no outside port names no mapping (Task 2 fix 1): kIgnore
   r.kind = Reply::kOk;
   r.external_port = Be16(p + 42);
   bool mapped = p[54] == 0xFF && p[55] == 0xFF;
@@ -158,6 +159,7 @@ Parsed ParseNatPmpMapReply(const uint8_t* p, size_t n, uint16_t internal_port) {
     return r;
   }
   if (n < 16 || Be16(p + 8) != internal_port) return r;
+  if (Be16(p + 10) == 0) return r;  // a success with no outside port names no mapping (Task 2 fix 1): kIgnore
   r.kind = Reply::kOk;
   r.external_port = Be16(p + 10);
   r.lifetime_s = Be32(p + 12);

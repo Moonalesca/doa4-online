@@ -80,7 +80,9 @@ struct Gateway {
   virtual bool Find(const std::string& lan_hint, portmap::Ipv4* gateway, portmap::Ipv4* self) = 0;
   virtual bool Open(const portmap::Ipv4& gateway) = 0;  // one UDP socket for one exchange (any local port)
   virtual bool Send(const uint8_t* p, size_t n) = 0;    // to gateway:5351
-  // One datagram within wait_ms and its source; 0 = none (a receive error, e.g. WSAECONNRESET, counts as none).
+  // One datagram within wait_ms and its source; 0 = none (a receive error, e.g. WSAECONNRESET, counts as none). It may
+  // return 0 before wait_ms is over (an error at once); the caller paces: it waits out the rest of that slice before
+  // the next call, so an early 0 never becomes a busy loop. Send returning false counts as no answer for the exchange.
   virtual size_t Receive(uint8_t* buf, size_t cap, uint32_t wait_ms, portmap::Ipv4* from, uint16_t* from_port) = 0;
   virtual void Close() = 0;
   virtual portmap::Nonce MakeNonce() = 0;

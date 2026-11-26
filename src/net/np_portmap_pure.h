@@ -15,6 +15,7 @@
 //   ones sent; then result 0 is kOk and any other result kRefused (its lifetime is how long the error holds).
 // - ParseNatPmpAddressReply / ParseNatPmpMapReply: version 0, opcode 128 + 0 / 128 + 1; a map success must name the
 //   internal port asked for. Anything that fails a check is kIgnore.
+// - A PCP or NAT-PMP map success naming outside port 0 names no mapping: kIgnore (plan Task 2 fix 1).
 #pragma once
 
 #include <array>

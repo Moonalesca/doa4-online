@@ -202,6 +202,13 @@ uint32_t CeilMs(Steady::duration d) {
   return us <= 0 ? 0u : uint32_t((us + 999) / 1000);
 }
 
+// The caller paces (detail::Gateway): a Receive that returned 0 before its slice (wait_ms from slice_start) was over is
+// waited out here, so an immediate receive error costs one call per slice, not a spin taking mu every turn. The slice
+// is at most 100 ms, so a queued unmap is still seen within about 100 ms (task-2 fix round 1, ruling A).
+void PaceSlice(Steady::time_point slice_start, uint32_t wait_ms) {
+  std::this_thread::sleep_until(slice_start + std::chrono::milliseconds(wait_ms));
+}
+
 enum class Ex : uint8_t { kReply, kNone, kCancelled };
 
 // One exchange with the gateway: Open; the request sent at 0, pm_resend1_ms and pm_resend2_ms after the first send;
@@ -243,6 +250,7 @@ Ex Exchange(Shared& s, const uint8_t* req, size_t n, Steady::time_point cap_end,
     portmap::Ipv4 from{};
     uint16_t from_port = 0;
     const size_t got = g.Receive(buf, sizeof buf, wait, &from, &from_port);
+    if (got == 0) PaceSlice(now, wait);  // a Receive that returned early (an error) must not turn into a spin
     if (UnmapQueued(s)) {
       out = Ex::kCancelled;
       break;
@@ -268,7 +276,9 @@ void SendDelete(Shared& s, const uint8_t* req, size_t n, uint32_t wait_ms) {
       if (now >= end) break;
       portmap::Ipv4 from{};
       uint16_t from_port = 0;
-      const size_t got = g.Receive(buf, sizeof buf, (std::min)(100u, CeilMs(end - now)), &from, &from_port);
+      const uint32_t wait = (std::min)(100u, CeilMs(end - now));
+      const size_t got = g.Receive(buf, sizeof buf, wait, &from, &from_port);
+      if (got == 0) PaceSlice(now, wait);
       if (got > 0 && from == s.gw && from_port == portmap::kServerPort) break;
     }
   }
@@ -481,10 +491,12 @@ void RenewPm(Shared& s) {
     if (changed) PublishPm(s);
     return;
   }
+  // the protocol named once (task-2 fix round 1, ruling C): "PCP: no answer from the router", "PCP result 8: no
+  // resources" (ReasonText names it), "PCP granted no lifetime"
   const char* name = MethodName(s.method);
   std::string why;
   if (ex != Ex::kReply) {
-    why = "no answer from the router";
+    why = std::string(name) + ": no answer from the router";
   } else if (p.kind == portmap::Reply::kOk) {
     why = std::string(name) + " granted no lifetime";
   } else {
@@ -496,7 +508,7 @@ void RenewPm(Shared& s) {
     s.mapped = s.leased = s.retrying = false;
     ResetPm(s);
     SetResult(State::kFailed, nullptr, nullptr,
-              "The router's mapping of UDP " + port + " ran out and could not be renewed (" + name + ": " + why +
+              "The router's mapping of UDP " + port + " ran out and could not be renewed (" + why +
                   "). Forward UDP " + port + " by hand, or play over Tailscale/ZeroTier.",
               /*lost=*/true);
     return;
