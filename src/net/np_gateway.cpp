@@ -10,7 +10,8 @@
 // loopback exchange never listens on the network); Windows: SIO_UDP_CONNRESET off, as np_transport.cpp does, so an
 // ICMP port unreachable from a gateway without PCP / NAT-PMP does not fail later receives with WSAECONNRESET.
 // Receive: waits up to wait_ms (select / poll) for one datagram and reports its source, whoever sent it (the worker
-// drops anything that is not gateway:5351). A receive error counts as nothing and the wait goes on to wait_ms, an error
+// drops anything that is not gateway:5351). A receive error, an empty datagram or one longer than cap counts as
+// nothing (POSIX reads with MSG_DONTWAIT | MSG_TRUNC) and the wait goes on to wait_ms, an error
 // costing at least kErrorPauseMs, so a repeating error never spins.
 // MakeNonce: Windows BCryptGenRandom (system-preferred RNG); POSIX getrandom; on failure a mix of the steady clock, the
 // process id and a call counter (a nonce only has to differ between mappings).
@@ -188,16 +189,23 @@ class RealGatewayImpl final : public Gateway {
       sockaddr_in src{};
 #if defined(_WIN32)
       int sl = sizeof src;
+      // a datagram longer than cap fails with WSAEMSGSIZE (the error branch below)
+      const auto n = recvfrom(sock_, reinterpret_cast<char*>(buf), int(cap), 0, reinterpret_cast<sockaddr*>(&src), &sl);
 #else
       socklen_t sl = sizeof src;
+      // MSG_DONTWAIT: Linux can report a UDP socket readable and then drop the datagram (a bad checksum, select(2)
+      // BUGS); a blocking read would then sit past wait_ms and miss a queued Unmap. EAGAIN takes the error branch.
+      // MSG_TRUNC: n is the datagram's real length, so one longer than cap is refused below, as Windows refuses it
+      // (np_transport.cpp's ReceiveAll does the same).
+      const auto n = recvfrom(sock_, buf, cap, MSG_DONTWAIT | MSG_TRUNC, reinterpret_cast<sockaddr*>(&src), &sl);
 #endif
-      const auto n = recvfrom(sock_, reinterpret_cast<char*>(buf), int(cap), 0, reinterpret_cast<sockaddr*>(&src), &sl);
-      if (n > 0 && src.sin_family == AF_INET) {
+      if (n > 0 && size_t(n) <= cap && src.sin_family == AF_INET) {
         *from = FromSockaddr(src);
         *from_port = ntohs(src.sin_port);
         return size_t(n);
       }
-      // an error (WSAECONNRESET from an ICMP report, a datagram longer than cap) or an empty datagram: nothing
+      // an error (WSAECONNRESET from an ICMP report, WSAEMSGSIZE, POSIX EAGAIN), a datagram longer than cap (POSIX:
+      // MSG_TRUNC's length) or an empty datagram: nothing
       if (Steady::now() >= deadline) return 0;
       PauseAfterError(deadline);
     }

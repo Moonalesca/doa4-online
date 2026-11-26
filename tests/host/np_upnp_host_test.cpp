@@ -1430,6 +1430,7 @@ static void TestNatPmpShippedCapEndsMap() {
   // re-review N2); a smaller cap (1,900) still ends below it
   CHECKF(end - nat_first >= 1950 && end - nat_first < 2150, "NAT-PMP ended %lld ms after its first send (cap 2000)",
          (long long)(end - nat_first));
+  std::printf("info: NAT-PMP ended %lld ms after its first send (bounds 1950-2150)\n", (long long)(end - nat_first));
   CHECKF(map_first >= 0 && end - map_first < 700, "the map exchange lasted %lld ms", (long long)(end - map_first));
   CHECKF(EndsWith(upnp::Get().message, " PCP / NAT-PMP: no answer from the router."), "message '%s'", upnp::Get().message.c_str());
   upnp::Shutdown(2000);

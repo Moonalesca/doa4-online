@@ -129,6 +129,43 @@ static void TestOtherSourceReported(SOCKET responder) {
   g.Close();
 }
 
+// A datagram Receive must count as nothing (first_len bytes: 1,200 > cap = WSAEMSGSIZE on Windows, MSG_TRUNC's
+// length on POSIX; or 0 bytes) arrives first, the real 16-byte reply about 100 ms later: Receive keeps waiting and
+// returns the reply (fix round 1 M3: the keep-waiting branch reached without a fault double).
+static void TestBadDatagramThenReply(SOCKET responder, int first_len) {
+  std::printf("group: bad_datagram_then_reply (%d bytes first)\n", first_len);
+  upnp::detail::Gateway& g = upnp::detail::RealGateway();
+  CHECK(g.Open(kLoop));
+  const uint8_t req[2] = {0, 0};
+  CHECK(g.Send(req, sizeof req));
+  uint8_t got[64];
+  sockaddr_in src{};
+  const int n = RecvWithin(responder, got, sizeof got, 1000, &src);  // the gateway socket's own port
+  CHECKF(n == 2, "the responder got %d bytes", n);
+  static uint8_t big[1200];
+  for (int i = 0; i < 1200; ++i) big[i] = uint8_t(i);
+  uint8_t reply[16];
+  for (int i = 0; i < 16; ++i) reply[i] = uint8_t(0x40 + i);
+  const auto t = Clock::now();
+  if (n > 0) {
+    sendto(responder, reinterpret_cast<const char*>(big), first_len, 0, reinterpret_cast<sockaddr*>(&src), sizeof src);
+  }
+  std::thread later([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (n > 0) sendto(responder, reinterpret_cast<const char*>(reply), 16, 0, reinterpret_cast<sockaddr*>(&src), sizeof src);
+  });
+  uint8_t buf[1100] = {};
+  pm::Ipv4 from{};
+  uint16_t from_port = 0;
+  const size_t r = g.Receive(buf, sizeof buf, 1000, &from, &from_port);
+  const int64_t took = Ms(t);
+  later.join();
+  CHECKF(r == 16 && std::memcmp(buf, reply, 16) == 0 && from == kLoop && from_port == pm::kServerPort,
+         "Receive returned %zu bytes after %lld ms", r, (long long)took);
+  CHECKF(took >= 80 && took < 900, "Receive took %lld ms (the reply was sent at about 100)", (long long)took);
+  g.Close();
+}
+
 // Nobody on 127.0.0.1:5351: the send draws an ICMP port unreachable. Receive must count it as nothing and wait out
 // its wait_ms, twice in a row (no error that repeats at once).
 static void TestConnresetCountsAsNothing() {
@@ -146,7 +183,7 @@ static void TestConnresetCountsAsNothing() {
     const size_t r = g.Receive(buf, sizeof buf, 200, &from, &from_port);
     const int64_t took = Ms(t);
     CHECKF(r == 0, "round %d: Receive returned %zu", round, r);
-    CHECKF(took >= 150 && took < 1000, "round %d: Receive took %lld ms (wait 200)", round, (long long)took);
+    CHECKF(took >= 150 && took < 450, "round %d: Receive took %lld ms (wait 200)", round, (long long)took);
     std::printf("info: round %d: Receive returned %zu after %lld ms\n", round, r, (long long)took);
     CHECK(g.Send(req, sizeof req));  // another report for the second round
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -178,6 +215,12 @@ static void TestFindAnswersOrDeclines() {
   pm::Ipv4 gw3{}, self3{};
   const bool found3 = g.Find("not an address", &gw3, &self3);
   CHECKF(found3 == found && (!found || (gw3 == gw && self3 == self)), "Find with a bad hint answered differently");
+  if (found) {
+    // production's hint: UPnP's LAN address, i.e. this PC's own address (fix round 1 M6)
+    pm::Ipv4 gw4{}, self4{};
+    const bool found4 = g.Find(pm::Ipv4Text(self), &gw4, &self4);
+    CHECKF(found4 && gw4 == gw && self4 == self, "Find with this PC's own address as the hint answered differently");
+  }
 }
 
 int main() {
@@ -192,6 +235,8 @@ int main() {
   } else {
     TestExchangeOnLoopback(responder);
     TestOtherSourceReported(responder);
+    TestBadDatagramThenReply(responder, 1200);
+    TestBadDatagramThenReply(responder, 0);
     closesocket(responder);
     TestConnresetCountsAsNothing();
   }
