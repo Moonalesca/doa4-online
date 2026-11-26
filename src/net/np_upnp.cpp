@@ -92,8 +92,9 @@ std::string ErrorText(int r) {
 std::string ErrorText(int r) { return std::to_string(r); }
 #endif
 
-// Until np_gateway.cpp (plan Task 3) gives detail::RealGateway(), a null gateway finds none: the second step then ends
-// "no gateway found" and nothing dereferences null.
+#ifdef DOA4_UPNP_NO_MINIUPNPC
+// The host test's build has no real gateway (np_gateway.cpp is not linked there): a test that sets none gets a null
+// gateway that finds none, so the second step ends "no gateway found" and nothing dereferences null.
 class NoGateway final : public detail::Gateway {
  public:
   bool Find(const std::string&, portmap::Ipv4*, portmap::Ipv4*) override { return false; }
@@ -103,6 +104,7 @@ class NoGateway final : public detail::Gateway {
   void Close() override {}
   portmap::Nonce MakeNonce() override { return {}; }
 };
+#endif
 
 struct Job {
   uint16_t port = 0;  // 0 = unmap, else map that port
@@ -118,7 +120,7 @@ struct Shared {
   bool worker_running = false;  // a worker thread exists; it ends when no job is left
   Result res;
   detail::Router* router = nullptr;  // the test's; else the miniupnpc one
-  detail::Gateway* gateway = nullptr;  // the test's; else (Task 3) the real one
+  detail::Gateway* gateway = nullptr;  // the test's; else the real one (np_gateway.cpp)
   detail::Timing timing;
   // ---- worker only (one worker at a time: worker_running is set and cleared under mu) ----
   bool have_session = false;  // Discover succeeded and no Forget since
@@ -153,8 +155,13 @@ detail::Router& R(Shared& s) {
 }
 
 detail::Gateway& G(Shared& s) {
-  static NoGateway* none = new NoGateway;  // plan Task 3: detail::RealGateway() outside the host test
-  return s.gateway ? *s.gateway : *none;
+  if (s.gateway) return *s.gateway;
+#ifndef DOA4_UPNP_NO_MINIUPNPC
+  return detail::RealGateway();
+#else
+  static NoGateway* none = new NoGateway;
+  return *none;
+#endif
 }
 
 bool PmHeld(const Shared& s) { return s.method == Method::kPcp || s.method == Method::kNatPmp; }
