@@ -178,7 +178,8 @@ ApplyResult Apply(const GuestBytes& g, const AllocFn& alloc, const std::vector<s
 }
 
 ApplyResult Apply(const GuestBytes& g, const AllocFn& alloc, const std::vector<Extra>& extras,
-                  const std::vector<suits::Suit>& suits, uint32_t costume_limit, bool bounded_records) {
+                  const std::vector<suits::Suit>& suits, uint32_t costume_limit, bool bounded_records,
+                  const std::set<std::string>& yielding) {
   ApplyResult result;
   result.guard = ReadGuardState(g);
   // One accepted costume of hers: an extra or a suit, in the order they go in (her extras, then her suits).
@@ -202,11 +203,18 @@ ApplyResult Apply(const GuestBytes& g, const AllocFn& alloc, const std::vector<E
     // records: it fits when len + listed + V <= 255, max + added + 1 <= costume_limit and count + appends + V <= 255 (its
     // highest model count + appends + V - 1 <= 254). At V = 1 these are the checks below as they were before DOA2U Task 4.
     // A refused one takes none of its records, list entries or costume.
-    std::vector<Item> mine;
-    uint32_t appends = 0;  // records appended
-    uint32_t added = 0;    // costumes appended
-    uint32_t listed = 0;   // list entries appended (the sum of the appended costumes' variant counts)
-    std::vector<bool> replaced(256, false);
+    // What her pass has accepted so far.
+    struct Taken {
+      std::vector<Item> mine;
+      uint32_t appends = 0;  // records appended
+      uint32_t added = 0;    // costumes appended
+      uint32_t listed = 0;   // list entries appended (the sum of the appended costumes' variant counts)
+      std::vector<bool> replaced = std::vector<bool>(256, false);
+    } taken;
+    std::vector<Item>& mine = taken.mine;
+    uint32_t& appends = taken.appends;
+    uint32_t& added = taken.added;
+    uint32_t& listed = taken.listed;
     bool any = false;
     // `label` is printed in the errors line; `key` files the refusal (an extra's KeyOf, a suit's Label()).
     const auto refuse = [&](const std::string& label, const std::string& key, const std::string& why) {
@@ -214,53 +222,68 @@ ApplyResult Apply(const GuestBytes& g, const AllocFn& alloc, const std::vector<E
       result.refused[key] = why;
     };
     const std::string too_many = "too many costumes (at most " + std::to_string(costume_limit) + "); not added";
-    for (const Extra& e : extras) {
-      if (e.character != c) continue;
-      any = true;
+    // Her acceptance step for one extra: "" when it goes in (recorded in `t`), else why not (`t` unchanged).
+    const auto accept = [&](const Extra& e, Taken& t) -> std::string {
       if (e.replaces == -1) {
         const uint32_t v = VariantsOf(e);
-        if (len + listed + v > kTableBlock - 1 || max + added + 1 > costume_limit || count + appends + v > 255) {
-          refuse(e.label, KeyOf(e), too_many);
-          continue;
+        if (len + t.listed + v > kTableBlock - 1 || max + t.added + 1 > costume_limit || count + t.appends + v > 255) {
+          return too_many;
         }
-        mine.push_back({&e, nullptr, 0});
-        ++added;
-        listed += v;
-        appends += v;
-        continue;
+        t.mine.push_back({&e, nullptr, 0});
+        ++t.added;
+        t.listed += v;
+        t.appends += v;
+        return {};
       }
       // A replacing extra: her costume `replaces` (as her tables stand, before this pass) with one variant becomes the
       // new model at list index sum(var[0..replaces)), the lookup's index for its variant 0 (sub_82526B78).
       if (e.replaces < 0 || uint32_t(e.replaces) >= max) {
-        refuse(e.label, KeyOf(e), "costume " + std::to_string(e.replaces) + " does not exist (she has " + std::to_string(max) +
-                            "); not added");
-        continue;
+        return "costume " + std::to_string(e.replaces) + " does not exist (she has " + std::to_string(max) + "); not added";
       }
       const uint32_t r = uint32_t(e.replaces);
       const uint32_t variants = g.Read(now.variants + r);
       if (variants != 1) {
-        refuse(e.label, KeyOf(e), "costume " + std::to_string(r) + " has " + std::to_string(variants) +
-                            " variants (only a costume with one can be replaced); not added");
-        continue;
+        return "costume " + std::to_string(r) + " has " + std::to_string(variants) +
+               " variants (only a costume with one can be replaced); not added";
       }
       uint32_t index = 0;
       for (uint32_t k = 0; k < r; ++k) index += g.Read(now.variants + k);
       if (index >= len) {
-        refuse(e.label, KeyOf(e), "costume " + std::to_string(r) + " is at list index " + std::to_string(index) +
-                            ", past her list of " + std::to_string(len) + "; not added");
+        return "costume " + std::to_string(r) + " is at list index " + std::to_string(index) + ", past her list of " +
+               std::to_string(len) + "; not added";
+      }
+      if (t.replaced[r]) return "costume " + std::to_string(r) + " is already replaced by another extra; not added";
+      if (count + t.appends + 1 > 255) return "too many model records (at most 255); not added";
+      t.replaced[r] = true;
+      t.mine.push_back({&e, nullptr, index});
+      ++t.appends;
+      return {};
+    };
+    // Ruling Q6.2 (DOA2U Task 6): her yielding extras give way. A trial over a copy of her state: her other extras in list
+    // order, then her yielding ones in list order while each fits; the first that does not, and every yielding one after
+    // it, are dropped. With no yielding extra of hers nothing is dropped and the pass below is the one before Task 6.
+    std::set<const Extra*> dropped;
+    if (!yielding.empty()) {
+      Taken trial;
+      for (const Extra& e : extras) {
+        if (e.character == c && !yielding.count(KeyOf(e))) accept(e, trial);
+      }
+      bool stop = false;
+      for (const Extra& e : extras) {
+        if (e.character != c || !yielding.count(KeyOf(e))) continue;
+        if (!stop && !accept(e, trial).empty()) stop = true;
+        if (stop) dropped.insert(&e);
+      }
+    }
+    for (const Extra& e : extras) {
+      if (e.character != c) continue;
+      any = true;
+      if (dropped.count(&e)) {
+        refuse(e.label, KeyOf(e), too_many);
         continue;
       }
-      if (replaced[r]) {
-        refuse(e.label, KeyOf(e), "costume " + std::to_string(r) + " is already replaced by another extra; not added");
-        continue;
-      }
-      if (count + appends + 1 > 255) {
-        refuse(e.label, KeyOf(e), "too many model records (at most 255); not added");
-        continue;
-      }
-      replaced[r] = true;
-      mine.push_back({&e, nullptr, index});
-      ++appends;
+      const std::string why = accept(e, taken);
+      if (!why.empty()) refuse(e.label, KeyOf(e), why);
     }
     for (const suits::Suit& s : suits) {
       if (s.character != c) continue;
@@ -551,12 +574,13 @@ std::map<std::string, std::string> WriteSplitsAndCheck(const GuestBytes& g, cons
 }
 
 ApplyResult ApplyExcept(const GuestBytes& g, const AllocFn& alloc, const std::vector<Extra>& extras,
-                        const std::map<std::string, std::string>& refused, uint32_t costume_limit, bool bounded_records) {
+                        const std::map<std::string, std::string>& refused, uint32_t costume_limit, bool bounded_records,
+                        const std::set<std::string>& yielding) {
   std::vector<Extra> kept;
   for (const Extra& e : extras) {
     if (!refused.count(KeyOf(e))) kept.push_back(e);
   }
-  ApplyResult r = Apply(g, alloc, kept, {}, costume_limit, bounded_records);
+  ApplyResult r = Apply(g, alloc, kept, {}, costume_limit, bounded_records, yielding);
   for (const auto& [key, why] : refused) r.refused.emplace(key, why);
   return r;
 }

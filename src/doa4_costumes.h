@@ -23,6 +23,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -197,9 +198,15 @@ using AllocFn = std::function<uint32_t(uint32_t size)>;
 // show the raise changes nothing for a match process's input, ruling C60).
 // `bounded_records` (the costume library's lobby path, ruling C64): each character's record count is RecordCountBounded
 // instead of RecordCount, so the last block (Bayman's) can take rows. The match path leaves it false.
+// `yielding` (DOA2U Task 6, ruling Q6.2; the keys of Layout::YieldingKeys, empty everywhere else): when a character's limit
+// binds, her yielding extras give way to her others. Per character, her acceptance first runs over her other extras (list
+// order, the rule above), then admits her yielding extras in list order while each still fits beside what it accepted; the
+// first that does not fit and every yielding extra of hers after it are refused ("too many costumes (at most N); not added",
+// an errors line and a refused entry, as any limit refusal), then the pass above runs over the rest in list order. With no
+// yielding extra of hers, her pass is the one above unchanged. Suits never yield (the library's Apply passes none).
 ApplyResult Apply(const GuestBytes& guest, const AllocFn& alloc, const std::vector<Extra>& extras,
                   const std::vector<suits::Suit>& suits, uint32_t costume_limit = kMaxCostumesLimit,
-                  bool bounded_records = false);
+                  bool bounded_records = false, const std::set<std::string>& yielding = {});
 // The same with no extras (every caller before the colour costumes).
 ApplyResult Apply(const GuestBytes& guest, const AllocFn& alloc, const std::vector<suits::Suit>& suits);
 
@@ -253,9 +260,10 @@ std::map<std::string, std::string> CheckSplits(const Splits& splits, const std::
 std::map<std::string, std::string> WriteSplitsAndCheck(const GuestBytes& guest, const std::vector<SplitRecord>& records);
 // Apply over the extras whose KeyOf is not in `refused`, with `refused` added to the result's refused map (an extra refused
 // before Apply, by WriteSplitsAndCheck, prints through the same refusal lines; its key wins over none of Apply's own).
+// `yielding` as Apply's.
 ApplyResult ApplyExcept(const GuestBytes& guest, const AllocFn& alloc, const std::vector<Extra>& extras,
                         const std::map<std::string, std::string>& refused, uint32_t costume_limit = kMaxCostumesLimit,
-                        bool bounded_records = false);
+                        bool bounded_records = false, const std::set<std::string>& yielding = {});
 
 // Every byte of the costume tables as the game reads them, in a fixed order: per character her maximum, length, the list and
 // variant pointers and what they point at, her record pointer and her `state.records[c]` records. The session logs its digest,

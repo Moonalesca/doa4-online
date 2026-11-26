@@ -2397,6 +2397,193 @@ static void TestApplyExcept() {
   CHECK(r.refused.size() == 1 && r.refused.count("s/A") && r.refused.at("s/A") == "why");
 }
 
+// ---- DOA2U Task 6: the limit counted by priority (ruling Q6.2) --------------------------------------------------------
+
+// "k1:why|k2:why" over a refused map (key order), and every applied key joined, for exact comparisons.
+static std::string RefusedKeys(const ApplyResult& r) {
+  std::string out;
+  for (const auto& [k, why] : r.refused) out += (out.empty() ? "" : "|") + k + ":" + why;
+  return out;
+}
+
+static bool SameResult(const ApplyResult& a, const ApplyResult& b) {
+  if (a.applied.size() != b.applied.size() || a.refused != b.refused || a.errors != b.errors ||
+      a.guard.records != b.guard.records) {
+    return false;
+  }
+  for (size_t i = 0; i < a.applied.size(); ++i) {
+    const Applied &x = a.applied[i], &y = b.applied[i];
+    if (x.character != y.character || x.model != y.model || x.costume != y.costume || x.label != y.label ||
+        x.replaced != y.replaced || x.variants != y.variants || x.key != y.key) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// `n` one-record extras of character c, keys "x/f<j>" (non-yielding: format 1 rows, as the swimsuits).
+static void AddFillers(std::vector<Extra>* out, uint8_t c, int n, uint16_t base) {
+  for (int j = 0; j < n; ++j) {
+    Extra e = MakeExtra(c, uint16_t(base + 2 * j), uint16_t(base + 2 * j + 1), -1, ("f" + std::to_string(j)).c_str());
+    e.key = "x/f" + std::to_string(j);
+    out->push_back(e);
+  }
+}
+
+static Extra Swim(uint8_t c, uint16_t base) {
+  Extra e = MakeExtra(c, base, uint16_t(base + 1), -1, "S");
+  e.key = "doax2_suits/S";
+  return e;
+}
+
+static bool HasApplied(const ApplyResult& r, const std::string& key) {
+  for (const Applied& a : r.applied)
+    if (a.key == key) return true;
+  return false;
+}
+
+// limit_drops_doa2u_first: per character her doa2u outfits (listed first, D1) give way to her other costumes when a limit
+// binds: the longest prefix of her doa2u run that fits beside the others is kept, the rest refused with the limit's own
+// text; costumes of other sources keep their places. Every row holds two or more doa2u outfits of different variant counts
+// and asserts the refused keys and the exact reason. Without the rule (today's list-order pass) each row but the last
+// refuses the swimsuit S instead.
+static void TestLimitDropsDoa2uFirst() {
+  std::printf("group: limit_drops_doa2u_first\n");
+  const std::string at255 = "too many costumes (at most 255); not added";
+  {  // List length 255. Lei Fang (12): len 70, max 7, records 48. D1 (4) D2 (6), 175 fillers, S: the others take 176 of
+     // 185, so 9 are left: D1 fits (4), D2 (6 more) does not. Only the list length binds (asserted).
+    FakeGuest g;
+    const uint8_t c = 12;
+    CHECK(g.Get(kLenTable + c) == 70 && g.Get(kMaxTable + c) == 7 && RecordCount(g.guest, c) == 48);  // precondition
+    std::vector<Extra> x = {OutfitExtra(c, "D1", "doa2u/D1", 4, 0x6000), OutfitExtra(c, "D2", "doa2u/D2", 6, 0x6100)};
+    AddFillers(&x, c, 175, 0x2000);
+    x.push_back(Swim(c, 0x3000));
+    CHECK(7 + 2 + 176 <= 255 && 48 + 10 + 176 <= 255);  // precondition: neither the costume nor the record limit binds
+    const ApplyResult r = ApplyExcept(g.guest, g.alloc, x, {}, kMaxCostumesLimit, false, {"doa2u/D1", "doa2u/D2"});
+    CHECK(RefusedKeys(r) == "doa2u/D2:" + at255);
+    CHECK(r.errors == std::vector<std::string>{"charId 12: D2: " + at255});
+    CHECK(r.applied.size() == 177 && HasApplied(r, "doa2u/D1") && HasApplied(r, "doax2_suits/S"));
+    CHECK(g.Get(kLenTable + c) == 250 && g.Get(kMaxTable + c) == 184);
+  }
+  {  // Two must drop (list length). 178 fillers and S leave 6: D1 (4) fits; D2 (3) and D3 (2) do not both fit beside it
+     // (dropping only D3 still leaves 7 > 6), so D2 and D3 go. Dropping from the front would refuse D1 alone (3 + 2 <= 6).
+    FakeGuest g;
+    const uint8_t c = 12;
+    std::vector<Extra> x = {OutfitExtra(c, "D1", "doa2u/D1", 4, 0x6000), OutfitExtra(c, "D2", "doa2u/D2", 3, 0x6100),
+                            OutfitExtra(c, "D3", "doa2u/D3", 2, 0x6200)};
+    AddFillers(&x, c, 178, 0x2000);
+    x.push_back(Swim(c, 0x3000));
+    CHECK(7 + 3 + 179 <= 255 && 48 + 9 + 179 <= 255);  // precondition: only the list length binds
+    const ApplyResult r =
+        ApplyExcept(g.guest, g.alloc, x, {}, kMaxCostumesLimit, false, {"doa2u/D1", "doa2u/D2", "doa2u/D3"});
+    CHECK(RefusedKeys(r) == "doa2u/D2:" + at255 + "|doa2u/D3:" + at255);
+    CHECK(r.errors == (std::vector<std::string>{"charId 12: D2: " + at255, "charId 12: D3: " + at255}));
+    CHECK(r.applied.size() == 180 && HasApplied(r, "doa2u/D1") && HasApplied(r, "doax2_suits/S"));
+    CHECK(g.Get(kLenTable + c) == 253);
+  }
+  {  // Costume limit 17 (Task 4 review N1). Spartan (18): max 7, len 7, 8 records. D1 (3) D2 (2), 8 fillers, S: the others
+     // make 16 costumes, D1 the 17th, D2 one past. Counting list entries (max + listed + 1) would refuse filler 7 and S
+     // too; counting variants (max + added + v) would refuse D1 too.
+    FakeGuest g;
+    const uint8_t c = 18;
+    CHECK(g.Get(kMaxTable + c) == 7 && g.Get(kLenTable + c) == 7 && RecordCount(g.guest, c) == 8);  // precondition
+    std::vector<Extra> x = {OutfitExtra(c, "D1", "doa2u/D1", 3, 0x6000), OutfitExtra(c, "D2", "doa2u/D2", 2, 0x6100)};
+    AddFillers(&x, c, 8, 0x2000);
+    x.push_back(Swim(c, 0x3000));
+    const ApplyResult r = ApplyExcept(g.guest, g.alloc, x, {}, 17, false, {"doa2u/D1", "doa2u/D2"});
+    const std::string at17 = "too many costumes (at most 17); not added";
+    CHECK(RefusedKeys(r) == "doa2u/D2:" + at17);
+    CHECK(r.errors == std::vector<std::string>{"charId 18: D2: " + at17});
+    CHECK(r.applied.size() == 10 && HasApplied(r, "doa2u/D1") && HasApplied(r, "x/f7") && HasApplied(r, "doax2_suits/S"));
+    CHECK(g.Get(kMaxTable + c) == 17 && g.Get(kLenTable + c) == 19);
+  }
+  {  // 255 records. Bayman (24) poked to 240 records, len 3, max 3. D1 (4) D2 (5), 6 fillers, S: the others take 7 of 15,
+     // D1 4 more (251), D2 5 more would be 256.
+    FakeGuest g;
+    PokeBe32(g, kModelTable + 4, 0x82C5E720 + 8 * 240);
+    CHECK(RecordCount(g.guest, 24) == 240 && g.Get(kMaxTable + 24) == 3 && g.Get(kLenTable + 24) == 3);  // precondition
+    std::vector<Extra> x = {OutfitExtra(24, "D1", "doa2u/D1", 4, 0x6000), OutfitExtra(24, "D2", "doa2u/D2", 5, 0x6100)};
+    AddFillers(&x, 24, 6, 0x2000);
+    x.push_back(Swim(24, 0x3000));
+    const ApplyResult r = ApplyExcept(g.guest, g.alloc, x, {}, kMaxCostumesLimit, false, {"doa2u/D1", "doa2u/D2"});
+    CHECK(RefusedKeys(r) == "doa2u/D2:" + at255);
+    CHECK(r.errors == std::vector<std::string>{"charId 24: D2: " + at255});
+    CHECK(r.applied.size() == 8 && HasApplied(r, "doa2u/D1") && HasApplied(r, "doax2_suits/S"));
+    CHECK(r.guard.records[24] == 251);
+  }
+  {  // A non-doa2u extra too large to fit even alone: Bayman at 250 records, D1 (2) D2 (3) and Z (zzz, 6). Z is refused by
+     // today's rule (256 > 255 with nothing else in); the doa2u outfits fit beside the others (255) and stay.
+    FakeGuest g;
+    PokeBe32(g, kModelTable + 4, 0x82C5E720 + 8 * 250);
+    CHECK(RecordCount(g.guest, 24) == 250);  // precondition
+    const std::vector<Extra> x = {OutfitExtra(24, "D1", "doa2u/D1", 2, 0x6000), OutfitExtra(24, "D2", "doa2u/D2", 3, 0x6100),
+                                  OutfitExtra(24, "Z", "zzz/Z", 6, 0x6200)};
+    const ApplyResult r = ApplyExcept(g.guest, g.alloc, x, {}, kMaxCostumesLimit, false, {"doa2u/D1", "doa2u/D2"});
+    CHECK(RefusedKeys(r) == "zzz/Z:" + at255);
+    CHECK(r.errors == std::vector<std::string>{"charId 24: Z: " + at255});
+    CHECK(r.applied.size() == 2 && HasApplied(r, "doa2u/D1") && HasApplied(r, "doa2u/D2") && r.guard.records[24] == 255);
+  }
+  {  // A split refusal (ApplyExcept's `refused`) keeps its reason and takes no room: D2 pre-refused, D1 and S fit.
+    FakeGuest g;
+    const uint8_t c = 12;
+    std::vector<Extra> x = {OutfitExtra(c, "D1", "doa2u/D1", 4, 0x6000), OutfitExtra(c, "D2", "doa2u/D2", 6, 0x6100)};
+    AddFillers(&x, c, 175, 0x2000);
+    x.push_back(Swim(c, 0x3000));
+    const ApplyResult r =
+        ApplyExcept(g.guest, g.alloc, x, {{"doa2u/D2", "split"}}, kMaxCostumesLimit, false, {"doa2u/D1", "doa2u/D2"});
+    CHECK(RefusedKeys(r) == "doa2u/D2:split" && r.errors.empty() && r.applied.size() == 177);
+  }
+}
+
+// yielding_none_same_as_before: a `yielding` set naming none of her extras gives the result and the guest bytes of the call
+// without it (the list-order pass), on the limit row above where the two rules differ. A guard, not a RED: the parameter's
+// default is that call.
+static void TestYieldingNoneSameAsBefore() {
+  std::printf("group: yielding_none_same_as_before\n");
+  const uint8_t c = 12;
+  std::vector<Extra> x = {OutfitExtra(c, "D1", "doa2u/D1", 4, 0x6000), OutfitExtra(c, "D2", "doa2u/D2", 6, 0x6100)};
+  AddFillers(&x, c, 175, 0x2000);
+  x.push_back(Swim(c, 0x3000));
+  FakeGuest a, b, d;
+  const ApplyResult ra = ApplyExcept(a.guest, a.alloc, x, {}, kMaxCostumesLimit, true);
+  const ApplyResult rb = ApplyExcept(b.guest, b.alloc, x, {}, kMaxCostumesLimit, true, {"doa2u/other", "doa2u/D1x"});
+  CHECK(SameResult(ra, rb) && a.bytes == b.bytes && a.written == b.written);
+  CHECK(RefusedKeys(ra) == "doax2_suits/S:too many costumes (at most 255); not added");  // the list-order pass
+  // Yielding keys of another character's extras leave hers alone.
+  std::vector<Extra> y = x;
+  y.push_back(OutfitExtra(18, "E", "doa2u/E", 2, 0x6300));
+  const ApplyResult rd = ApplyExcept(d.guest, d.alloc, y, {}, kMaxCostumesLimit, true, {"doa2u/E"});
+  CHECK(RefusedKeys(rd) == RefusedKeys(ra) && HasApplied(rd, "doa2u/E"));
+}
+
+// apply_to_carrysuits_variants (Task 4's carrysuits_variant_counts, carried): a real ApplyExcept result for Kokoro with a
+// doa2u outfit of 3 variants and a costume of 1, handed to CarrySuits the way the app does (AppendedModels and
+// AppendedVariants); the box switched on and off keeps her variant bytes 3 and 1 at the end of her list.
+static void TestApplyToCarrySuitsVariants() {
+  std::printf("group: apply_to_carrysuits_variants\n");
+  namespace tw = doa4::tweaks;
+  FakeGuest g;
+  tw::TweakPatcher patcher;
+  patcher.CaptureOriginals(g.guest, g.alloc);
+  Extra one = MakeExtra(10, 0x6600, 0x6601, -1, "one");
+  one.key = "x/one";
+  const ApplyResult r = ApplyExcept(g.guest, g.alloc, {OutfitExtra(10, "o", "doa2u/o", 3, 0x6500), one}, {},
+                                    kMaxCostumesLimit, true, {"doa2u/o"});
+  CHECK(r.refused.empty() && r.applied.size() == 2);
+  // The app's lines (dead_or_alive_4_app.h, InstallLobbyCostumes): CarrySuits per character with the variant counts.
+  auto carried = AppendedVariants(r.applied);
+  for (const auto& [character, list] : AppendedModels(r.applied)) {
+    CHECK(patcher.CarrySuits(g.guest, g.alloc, character, list, carried[character]).empty());
+  }
+  CHECK(carried[10] == (std::vector<uint8_t>{3, 1}));
+  for (const bool on : {true, false, true}) {
+    CHECK(patcher.Apply(g.guest, tw::kKokoroKimonos, on, AnyAddress).empty());
+    const std::vector<uint8_t> var = VariantsOf(g, 10);
+    CHECK(var.size() >= 2 && var[var.size() - 2] == 3 && var.back() == 1);
+    CHECK(g.Get(kLenTable + 10) == g.Get(kMaxTable + 10) + 2);  // her own costumes have one entry each; the outfit 3
+  }
+}
+
 int main() {
   // The image first (before TestImageReader touches the variable and puts it back).
   std::string why;
@@ -2469,6 +2656,9 @@ int main() {
     TestLeonSplitNotWrittenWithoutLibrary();
     TestRetailLeonUnaffected();
     TestApplyExcept();
+    TestLimitDropsDoa2uFirst();
+    TestYieldingNoneSameAsBefore();
+    TestApplyToCarrySuitsVariants();
   } else if (doa4_test::ReportNoImage("costumes: the checks on the image's costume tables", image ? why_max : why)) {
     ++g_checks;
     ++g_failures;

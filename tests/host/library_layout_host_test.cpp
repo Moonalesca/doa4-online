@@ -986,7 +986,171 @@ static void TestOutfitTwoBodiesSplit() {
   }
 }
 
+// ---- DOA2U Task 6: the doa2u order, the yielding keys, the package list and the start-up lines ---------------------------
+
+// An outfit's packages set the way the parser sets them (one per model: each body in body order, then each kPart row in
+// row order; a model with no package line has empty roles), with its identity recomputed (packages are part of it).
+static lib::CheckedOutfit WithPackages(lib::CheckedOutfit k, const std::vector<std::vector<std::pair<std::string, File>>>& roles) {
+  k.outfit.packages.clear();
+  size_t i = 0;
+  const auto next = [&]() { return i < roles.size() ? roles[i++] : std::vector<std::pair<std::string, File>>{}; };
+  for (const lib::FilePair& b : k.outfit.bodies) k.outfit.packages.push_back(lib::PackageRef{b.tpr, next()});
+  for (const lib::PartRef& p : k.outfit.parts) {
+    if (p.kind == lib::PartRef::Kind::kPart) k.outfit.packages.push_back(lib::PackageRef{p.files.tpr, next()});
+  }
+  k.outfit.identity = lib::Identity(k.outfit);
+  return k;
+}
+
+// doa2u_source_before_suits (ruling Q6.1): per character the colour slots, then the outfits of source exactly "doa2u" in
+// Load's order, then the format 1 costumes as before (doax2_suits first, then by source bytes: the format 1 costume of
+// source doa2u keeps its byte-order place), then every other outfit in Load's order (DOA2U, doa2u_old, zzz: neither a case
+// fold nor a prefix makes a source doa2u). The numbers (D2) follow that order; only "doa2u/OD" yields.
+static void TestDoa2uSourceBeforeSuits() {
+  std::printf("group: doa2u_source_before_suits\n");
+  CHECK(lib::IsDoa2uSource("doa2u"));
+  CHECK(!lib::IsDoa2uSource("doa2u_old") && !lib::IsDoa2uSource("DOA2U") && !lib::IsDoa2uSource("Doa2u") &&
+        !lib::IsDoa2uSource("doa2") && !lib::IsDoa2uSource("") && !lib::IsDoa2uSource("xdoa2u"));
+  const std::vector<Checked> loaded = {Hold(HeadIdx(3, 0, "suit", "doax2_suits", 800)), Hold(Own(3, "a1", "aaa", 810)),
+                                       Hold(Own(3, "f1", "doa2u", 820))};
+  // Load's outfit order: sources by bytes (DOA2U < doa2u < doa2u_old < zzz); O1 (character 1) is given last.
+  const std::vector<lib::CheckedOutfit> outfits = {
+      HoldOutfit(3, "OU", "DOA2U", {Pair("ou", 900)}, {NoneRow()}), HoldOutfit(3, "OD", "doa2u", {Pair("od", 910)}, {NoneRow()}),
+      HoldOutfit(3, "OO", "doa2u_old", {Pair("oo", 920)}, {NoneRow()}), HoldOutfit(3, "OZ", "zzz", {Pair("oz", 930)}, {NoneRow()}),
+      HoldOutfit(1, "O1", "doa2u", {Pair("o1", 940)}, {NoneRow()})};
+  const Layout l = lib::Order({Slot(Colour(3, "colour x", 790), -1, 700)}, loaded, outfits);
+  CHECK(Joined(Labels(l)) == "[O1][colour x][OD][suit][a1][f1][OU][OO][OZ]");
+  CHECK(l.refused.empty());
+  // An outfit of one body and a none row takes 2 numbers, a colour slot and a format 1 costume 4.
+  CHECK(l.first == (std::vector<uint32_t>{1640, 1642, 1646, 1648, 1652, 1656, 1660, 1662, 1664}));
+  CHECK(l.NumberCount() == 26);
+  CHECK(l.YieldingKeys() == (std::set<std::string>{"doa2u/O1", "doa2u/OD"}));
+  // A library with no doa2u outfit: the outfits stay after the format 1 costumes (as before Task 6).
+  const Layout m = lib::Order({}, loaded, {outfits[0], outfits[2], outfits[3]});
+  CHECK(Joined(Labels(m)) == "[suit][a1][f1][OU][OO][OZ]");
+  CHECK(m.YieldingKeys().empty());
+}
+
+static File Fn(const char* name, uint32_t n) { return File{name, 64, Sha(n)}; }
+
+// Three doa2u outfits of character 3: A (body 0 and a `body default`, so one model named twice; the shared part pp), B
+// (its body has no package line; the shared part pp), C (all eight parser roles on one model).
+static std::vector<lib::CheckedOutfit> PackageOutfits() {
+  const lib::PartRef pp = PartRow("pp", 1010);
+  const std::vector<std::pair<std::string, File>> a0 = {{"arm-roll", Fn("a0r.bin", 1)}, {"surface", Fn("a0s.bin", 2)}};
+  const std::vector<std::pair<std::string, File>> part = {{"surface", Fn("pps.bin", 3)}};
+  const std::vector<std::pair<std::string, File>> all = {
+      {"accessories", Fn("c_acc.bin", 4)}, {"arm-roll", Fn("c_arm.bin", 5)},  {"chains", Fn("c_ch.bin", 6)},
+      {"eyes", Fn("c_eye.bin", 7)},        {"grids", Fn("c_gr.bin", 8)},      {"head-chains", Fn("c_hc.bin", 9)},
+      {"materials", Fn("c_mat.bin", 10)},  {"surface", Fn("c_sur.bin", 11)}};
+  return {WithPackages(HoldOutfit(3, "A", "doa2u", {Pair("a0", 1000), Pair("a0", 1000)}, {pp}, {false, true}), {a0, a0, part}),
+          WithPackages(HoldOutfit(3, "B", "doa2u", {Pair("b0", 1020)}, {pp}), {{}, part}),
+          WithPackages(HoldOutfit(3, "C", "doa2u", {Pair("c0", 1030)}, {NoneRow()}), {all})};
+}
+
+static std::string Opt(const std::optional<std::filesystem::path>& p) { return p ? p->generic_string() : "-"; }
+
+// package_list (rulings Q6.3, Q6.4): the gate, the entries, the names, the paths and the role map.
+static void TestPackageList() {
+  std::printf("group: package_list\n");
+  const std::filesystem::path user("U:/ud");
+  const std::vector<lib::CheckedOutfit> outfits = PackageOutfits();
+  const Layout l = lib::Order({}, {Hold(Own(3, "f1", "s", 1100))}, outfits);
+  CHECK(Joined(Labels(l)) == "[A][B][C][f1]");
+  const std::vector<Extra> rows = l.TableRows(TestHeads);
+  // Apply's gate: the library not installed, or its rows off: nothing, although outfits are listed.
+  for (const auto& [installed, on] : {std::pair{false, true}, std::pair{true, false}, std::pair{false, false}}) {
+    const Layout::PackageList none = l.Packages(user, rows, {}, installed, on);
+    CHECK(none.files.empty() && none.keys.empty() && none.refused.empty());
+  }
+  const Layout::PackageList p = l.Packages(user, rows, {}, true, true);
+  std::vector<std::string> names;
+  for (const auto& f : p.files) names.push_back(f.name);
+  // A: a0.tpr once (body default names it again), then pp.tpr; B: pp.tpr only (its body has no package); C: c0.tpr.
+  CHECK(Joined(names) == "[doa2u/A a0.tpr][doa2u/A pp.tpr][doa2u/B pp.tpr][doa2u/C c0.tpr]");
+  CHECK(Joined(p.keys) == "[doa2u/A][doa2u/A][doa2u/B][doa2u/C]");
+  CHECK(p.refused.empty());
+  if (p.files.size() != 4) return;
+  const std::string dir = "U:/ud/costumes/doa2u/";
+  CHECK(p.files[0].surface.generic_string() == dir + "a0s.bin" && Opt(p.files[0].arm_roll) == dir + "a0r.bin");
+  CHECK(Opt(p.files[0].chains) == "-" && Opt(p.files[0].head_chains) == "-" && Opt(p.files[0].grids) == "-" &&
+        Opt(p.files[0].accessories) == "-" && Opt(p.files[0].materials) == "-" && Opt(p.files[0].eyes) == "-");
+  CHECK(p.files[1].surface.generic_string() == dir + "pps.bin" && p.files[2].surface.generic_string() == dir + "pps.bin");
+  // Every parser role (doa4_library.cpp kRoles) to its field.
+  const doa4::doa2u::PackageFiles& c = p.files[3];
+  CHECK(c.surface.generic_string() == dir + "c_sur.bin" && Opt(c.arm_roll) == dir + "c_arm.bin" &&
+        Opt(c.chains) == dir + "c_ch.bin" && Opt(c.head_chains) == dir + "c_hc.bin" && Opt(c.grids) == dir + "c_gr.bin" &&
+        Opt(c.accessories) == dir + "c_acc.bin" && Opt(c.materials) == dir + "c_mat.bin" && Opt(c.eyes) == dir + "c_eye.bin");
+  // A key the split check refused gives no entry; the others stay.
+  const Layout::PackageList s = l.Packages(user, rows, {{"doa2u/A", "split"}}, true, true);
+  CHECK(Joined(s.keys) == "[doa2u/B][doa2u/C]");
+  // A role with no runtime field (outside the parser's list) refuses its outfit, with no entry.
+  std::vector<lib::CheckedOutfit> odd = {WithPackages(HoldOutfit(3, "D", "doa2u", {Pair("d0", 1040)}, {NoneRow()}),
+                                                      {{{"surface", Fn("d_s.bin", 12)}, {"wings", Fn("d_w.bin", 13)}}})};
+  const Layout ld = lib::Order({}, {}, odd);
+  const Layout::PackageList pd = ld.Packages(user, ld.TableRows(TestHeads), {}, true, true);
+  CHECK(pd.files.empty() && pd.keys.empty());
+  CHECK(RefusedText(pd.refused) == "doa2u/D: package role \"wings\" has no runtime field");
+}
+
+// package_refusals (ruling Q6.3): a refused entry refuses the outfit that holds it, by the entry's name; a part shared by
+// two outfits has an entry in each, so both are refused; names the list does not hold change nothing; the first reason
+// per outfit is kept; the list's own refusals come first.
+static void TestPackageRefusals() {
+  std::printf("group: package_refusals\n");
+  const Layout l = lib::Order({}, {}, PackageOutfits());
+  Layout::PackageList p = l.Packages("ud", l.TableRows(TestHeads), {}, true, true);
+  doa4::doa2u::InstallResult r;
+  r.loaded = 1;
+  r.refused = {{"doa2u/A pp.tpr", "bad part"}, {"doa2u/B pp.tpr", "bad part"}, {"doa2u/A a0.tpr", "later"}, {"nobody", "x"}};
+  CHECK(RefusedText(lib::PackageRefusals(p, r)) == "doa2u/A: bad part | doa2u/B: bad part");
+  p.refused["doa2u/A"] = "built";
+  CHECK(RefusedText(lib::PackageRefusals(p, r)) == "doa2u/A: built | doa2u/B: bad part");
+  CHECK(lib::PackageRefusals(p, {}).size() == 1);
+  CHECK(lib::PackageCountLine(r) == "1 packages installed, 4 refused");
+  CHECK(lib::PackageCountLine({}) == "0 packages installed, 0 refused");
+}
+
+// start_up_lines (rulings Q6.5, Q6.6): the appended entries' labels, the outfit's k line, the format 2 line, the archive
+// limit's count. A format 1 entry's label is the text the app built before Task 6: "<name> " + {body tpr, body cat,
+// part tpr, part cat}[i % 4] of list entry i / 4.
+static void TestStartUpLines() {
+  std::printf("group: start_up_lines\n");
+  const lib::PartRef pk1 = PartRow("pk1", 500), pk2 = PartRow("pk2", 510), pk3 = PartRow("pk3", 520);
+  const lib::CheckedOutfit a = HoldOutfit(3, "A", "d", {Pair("a0", 600), Pair("a1", 610)}, {pk1, pk2});
+  const lib::CheckedOutfit b = HoldOutfit(3, "B", "d", {Pair("b0", 620)}, {pk1, NoneRow(), pk3});
+  const std::vector<Checked> loaded = {Hold(Own(5, "o5", "s", 60)), Hold(Own(3, "o3", "s", 10))};
+  const Layout l = lib::Order({Slot(Colour(3, "colour x", 90), -1, 700)}, loaded, {a, b});
+  CHECK(Joined(Labels(l)) == "[colour x][o3][A][B][o5]");
+  CHECK(l.NumberCount() == 24);
+  std::vector<std::string> labels;
+  for (size_t i = 0; i < 25; ++i) labels.push_back(l.UseLabel(i));
+  CHECK(Joined(labels) ==
+        "[colour x body tpr][colour x body cat][colour x part tpr][colour x part cat]"
+        "[s/o3 body tpr][s/o3 body cat][s/o3 part tpr][s/o3 part cat]"
+        "[d/A body 0 tpr][d/A body 0 cat][d/A body 1 tpr][d/A body 1 cat][d/A part pk1 tpr][d/A part pk1 cat]"
+        "[d/A part pk2 tpr][d/A part pk2 cat][d/B body 0 tpr][d/B body 0 cat][d/B part pk3 tpr][d/B part pk3 cat]"
+        "[s/o5 body tpr][s/o5 body cat][s/o5 part tpr][s/o5 part cat][]");
+  // A hand-built layout (no uses): entry i / 4, file i % 4.
+  Layout h;
+  h.list = l.list;
+  h.list.resize(2);
+  CHECK(h.UseLabel(5) == "s/o3 body cat" && h.UseLabel(8).empty());
+  CHECK(l.OutfitLine(0).empty() && l.OutfitLine(1).empty() && l.OutfitLine(9).empty());
+  CHECK(l.OutfitLine(2) == "k 2: d/A charId 0x3 outfit U2 R2 files 1648-1655");
+  CHECK(l.OutfitLine(3) == "k 3: d/B charId 0x3 outfit U1 R3 files 1656-1659");
+  CHECK(l.GrowRefusal(65520) == "chrone.afs has 65520 entries; 24 more would pass 65536");  // 4 per entry would say 20
+  CHECK(l.Format2Line(0).empty());
+  CHECK(l.Format2Line(3) == "format 2: 3 outfits loaded, 2 listed");
+  const Layout f1 = lib::Order({}, loaded, {});
+  CHECK(f1.Format2Line(0).empty() && f1.GrowRefusal(7) == "chrone.afs has 7 entries; 8 more would pass 65536");
+}
+
 int main() {
+  TestDoa2uSourceBeforeSuits();
+  TestPackageList();
+  TestPackageRefusals();
+  TestStartUpLines();
   TestOutfitTwoBodiesSplit();
   TestOwnHeadOnUnsplitCharacterRefused();
   TestBodyOverSplitRefused();

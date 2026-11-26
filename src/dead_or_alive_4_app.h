@@ -2442,8 +2442,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     // The costume library (costume limit plan Task 10): a LOBBY process takes it from here; a match process (an online
     // session, a record run, a replay) runs the code below, the 0.3.8 path, unchanged (ruling C1).
     if (kind_ == doa4::colour_costumes::ProcessKind::kLobby) {
-      InstallLobbyCostumes(colour, colours, game_root, guard);
-      InstallDoa2uPackages();  // after the library's Apply, still before any guest code runs; never in a match process
+      InstallLobbyCostumes(colour, colours, game_root, guard);  // also installs the DOA2U packages (never in a match process)
       return;
     }
     // The combined archives that were really put in place (empty when there are none, or when
@@ -2678,19 +2677,6 @@ class DeadOrAlive4App : public rex::ReXApp {
     for (const std::string& s : suits_status_.skipped) REXLOG_WARN("[doa4][SUITS] skipped {}", s);
   }
 
-  // The DOA2U runtime's packages (DOA2U phase 2, Task 1b; third-party code, see THIRD_PARTY_NOTICES.md). Called once,
-  // by InstallSuitsAndColours in a LOBBY process only, right after InstallLobbyCostumes (the costume library's Apply):
-  // the same process gate as the library, so an online session, a record run and a replay never install a package
-  // and every DOA2U hook there runs the generated body alone. Before any guest code runs (OnPostSetup), so the hooks
-  // only read what this installs. The list is empty until the library names its DOA2U costumes (plan Task 6): the log
-  // then says "[doa4][DOA2U] no packages, native rendering active". Captures stay off unless the file
-  // doa2u-capture.enabled is in the user data logs folder.
-  void InstallDoa2uPackages() {
-    doa4::doa2u::SetCaptureLogsFolder(UserData() / "logs");
-    const doa4::doa2u::InstallResult result = doa4::doa2u::InstallPackages({});
-    for (const auto& [name, reason] : result.refused) REXLOG_WARN("[doa4][DOA2U] refused {}: {}", name, reason);
-  }
-
   // The costume library in a LOBBY process (costume limit plan Task 10; a match process keeps the 0.3.8 path in
   // InstallSuitsAndColours, ruling C1). Called by InstallSuitsAndColours once LoadImport has run: its status gives the
   // swimsuit checksum and the Extras tab's text only (no overlay is built from it, no dummy pair is replaced). In order,
@@ -2707,9 +2693,11 @@ class DeadOrAlive4App : public rex::ReXApp {
   //     C72), and a larger zeroed ptinfo block is harmless to a retail archive.
   //  3. the overlays, joined: the extras copies (chrtwo.afs) and the grown chrone.afs; the copies drop out first, then
   //     nothing is left to retry. avt.afs is not replaced (design 5.4: its entries 373-379 are no longer the slots').
-  //  4. file_rows::Install, last among the library steps (every step that can fail ran before it); then Apply (the
-  //     bounded record count, ruling C64), the counts, CarrySuits, SetSuitCostumes, MarkEmptySlots (through the installed
-  //     overlays and the second table: an unheld or placeholder appended entry marks its model) and the guards.
+  //  4. file_rows::Install, last among the library steps (every step that can fail ran before it); then the rows, Leon's
+  //     split and the split check (DOA2U Task 5), the DOA2U packages (DOA2U Task 6, below), Apply (the bounded record
+  //     count, ruling C64; a character's doa2u outfits yield to her other costumes when a limit binds, ruling Q6.2), the
+  //     counts, CarrySuits, SetSuitCostumes, MarkEmptySlots (through the installed overlays and the second table: an
+  //     unheld or placeholder appended entry marks its model) and the guards.
   // A failure in 1-3 leaves the game as with no library: retail tables, the extras copies as today, and no colour slot
   // either (design 8, "the archive cannot be grown": plays retail; ruling C92); one log line names the step, and the
   // Extras tab's swimsuit status says so. Grown ptinfo blocks left behind by a failure after Grow stay allocated and
@@ -2786,7 +2774,7 @@ class DeadOrAlive4App : public rex::ReXApp {
         held = cc::Held(colours);
       }
       held.insert(held.end(), loaded.costumes.begin(), loaded.costumes.end());
-      layout = lib::Order(builtin, loaded.costumes);
+      layout = lib::Order(builtin, loaded.costumes, loaded.outfits);  // the doa2u outfits before the swimsuits (Q6.1)
       for (const std::string& s : layout.refused) REXLOG_WARN("[doa4][LIBRARY] refused {}", s);
     }
     const size_t listed = layout.list.size();
@@ -2796,7 +2784,12 @@ class DeadOrAlive4App : public rex::ReXApp {
     REXLOG_INFO("[doa4][LIBRARY] {} costumes listed ({} colour slots, {} library; {} loaded, {} skipped, {} refused){}",
                 listed, slots_listed, library_listed_total, loaded.costumes.size(), loaded.skipped.size(),
                 layout.refused.size(), listed ? "" : "; tables and archives as retail");
+    if (const std::string f2 = layout.Format2Line(loaded.outfits.size()); !f2.empty()) REXLOG_INFO("[doa4][LIBRARY] {}", f2);
     for (size_t k = 0; k < listed; ++k) {
+      if (layout.list[k].outfit) {  // a format 2 outfit (DOA2U Task 6, ruling Q6.6)
+        REXLOG_INFO("[doa4][LIBRARY] {}", layout.OutfitLine(k));
+        continue;
+      }
       const lib::Costume& c = layout.list[k].costume;
       REXLOG_INFO("[doa4][LIBRARY] k {}: {} charId {:#x} head {} files {}-{}", k, name_of(c), c.character,
                   c.head == lib::kOwnHead ? std::string("own") : std::to_string(c.head), layout.FileNumber(k, 0),
@@ -2824,16 +2817,15 @@ class DeadOrAlive4App : public rex::ReXApp {
         chrone_count = toc->count;
         table_rows = layout.SecondTable(kChroneArchive, chrone_count);
         if (table_rows.empty()) {
-          fail("the archive cannot be grown", fmt::format("chrone.afs has {} entries; {} more would pass 65536",
-                                                          chrone_count, 4 * listed));
+          fail("the archive cannot be grown", layout.GrowRefusal(chrone_count));  // its count: NumberCount() (Task 4 N4)
         }
       }
       if (fail_step.empty()) {
-        std::vector<doa4::afs::Appended> appended = layout.AppendedEntries(held);
-        static constexpr const char* kParts[4] = {"body tpr", "body cat", "part tpr", "part cat"};
+        // The outfits' held sources are kept alive past this function by the overlay holding these entries.
+        std::vector<doa4::afs::Appended> appended = layout.AppendedEntries(held, loaded.outfits);
         for (size_t i = 0; i < appended.size(); ++i) {
           if (appended[i].data) ++holding;
-          appended_labels[chrone_count + uint32_t(i)] = name_of(layout.list[i / 4].costume) + " " + kParts[i % 4];
+          appended_labels[chrone_count + uint32_t(i)] = layout.UseLabel(i);  // from layout.uses[i] (DOA2U Task 6)
         }
         grown = doa4::afs::Overlay::Build(chrone, chrone_replaced, std::move(appended), &why);
         if (!grown) fail("the archive cannot be grown", "chrone.afs: " + why);
@@ -3006,6 +2998,19 @@ class DeadOrAlive4App : public rex::ReXApp {
       extras = layout.TableRows(heads);  // row k is list entry k
       split_refused = doa4::costumes::WriteSplitsAndCheck(guest_, layout.SplitRecords(extras));
     }
+    // The DOA2U runtime's packages (DOA2U Task 6, ruling Q6.4; third-party code, see THIRD_PARTY_NOTICES.md): installed
+    // once, here, on every path of a LOBBY process (a match process never comes here: an online session, a record run and
+    // a replay install none, and every DOA2U hook there runs the generated body alone), before any guest code runs. The
+    // list holds the packages of the listed outfits the split check kept, under Apply's own gate (library in place, rows
+    // on); otherwise it is empty and the log says "[doa4][DOA2U] no packages, native rendering active". A refused package
+    // refuses every outfit that holds it, through the refused map (a split refusal keeps its own reason). Captures stay
+    // off unless the file doa2u-capture.enabled is in the user data logs folder.
+    const lib::Layout::PackageList packages =
+        layout.Packages(UserData(), extras, split_refused, library_installed, rows.offline_suit_rows);
+    const doa4::doa2u::InstallResult doa2u_result = doa4::doa2u::InstallAtStartUp(UserData() / "logs", packages.files);
+    for (const auto& [name, reason] : doa2u_result.refused) REXLOG_WARN("[doa4][DOA2U] refused {}: {}", name, reason);
+    REXLOG_INFO("[doa4][DOA2U] {}", lib::PackageCountLine(doa2u_result));
+    for (const auto& [key, why] : lib::PackageRefusals(packages, doa2u_result)) split_refused.emplace(key, why);
     const auto slot_row = [&](size_t k) { return k < layout.list.size() && is_slot(layout.list[k].costume); };
     std::array<uint32_t, kCharCount> max_before{}, slots_per{}, library_listed{}, slots_in{}, library_in{};
     for (uint32_t c = 0; c < kCharCount; ++c) max_before[c] = guest_.Read(doa4::costumes::kMaxTable + c);
@@ -3015,7 +3020,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     force_models.fill(255);
     if (!extras.empty()) {
       const doa4::costumes::ApplyResult applied = doa4::costumes::ApplyExcept(
-          guest_, alloc, extras, split_refused, doa4::costumes::kMaxCostumesLimit, /*bounded_records=*/true);
+          guest_, alloc, extras, split_refused, doa4::costumes::kMaxCostumesLimit, /*bounded_records=*/true,
+          layout.YieldingKeys());
       for (const std::string& e : applied.errors) REXLOG_ERROR("[doa4][LIBRARY] {}", e);
       // Every refused row by name: a colour slot with 0.3.8's own line, a library costume with its source and label.
       for (size_t k = 0; k < extras.size(); ++k) {
@@ -3038,7 +3044,8 @@ class DeadOrAlive4App : public rex::ReXApp {
                       a.replaced ? " (takes over that costume's list entry)" : "");
         } else {
           ++library_in[a.character];
-          if (force_models[a.character] == 255) force_models[a.character] = uint8_t(a.model);  // her first library one (D8)
+          // Her first library one (D8): a doa2u outfit when she has one (listed first, ruling Q6.1).
+          if (force_models[a.character] == 255) force_models[a.character] = uint8_t(a.model);
           REXLOG_INFO("[doa4][LIBRARY] {}: charId {:#x} costume #{} = model {}", a.label, a.character, a.costume, a.model);
         }
       }

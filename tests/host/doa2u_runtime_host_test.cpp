@@ -30,6 +30,8 @@
 #include "../../src/doa2u_shadow_shaders.h"
 #include "../../src/doa4_doa2u_copies.h"
 #include "../../src/doa4_sha256.h"
+#include "../../src/doa4_gamefiles.h"
+#include "../../src/doa4_library_layout.h"
 
 #include <algorithm>
 #include <array>
@@ -44,7 +46,9 @@
 #include <functional>
 #include <initializer_list>
 #include <span>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -864,6 +868,214 @@ void CaseCapturesOnWithSwitch() {
   if (g_failures) DumpLog();
 }
 
+// ---- DOA2U Task 6: the start-up function and the library's packages through the runtime ---------------------------
+// Each case below makes the one InstallPackages call of its process; every one holds a good LiveSurface package so the
+// install accepts at least one (captures are decided only then).
+
+namespace lib = doa4::library;
+using Roles = std::vector<std::pair<std::string, lib::File>>;
+
+std::string Sha40(uint32_t n) {
+  char tail[9];
+  std::snprintf(tail, sizeof tail, "%08x", n);
+  return std::string(32, 'e') + tail;
+}
+lib::File LibFile(const std::string& name, uint32_t seed) { return lib::File{name, 32, Sha40(seed)}; }
+lib::File RealFile(const std::string& name, const Bytes& b) {
+  return lib::File{name, b.size(), doa4::gamefiles::Sha1Hex(b.data(), b.size())};
+}
+
+lib::PartRef SharedPart(const std::string& id, uint32_t seed) {
+  lib::PartRef r;
+  r.kind = lib::PartRef::Kind::kPart;
+  r.id = id;
+  r.files = {LibFile(id + ".tpr", seed), LibFile(id + ".cat", seed + 1)};
+  r.row_name = "ROW";
+  return r;
+}
+
+// A doa2u outfit of character 3 built as Load builds one (the format 2 parser's packages order: its body, then each kPart
+// row), its files only named: Packages reads names, and the runtime the role files the case writes.
+lib::CheckedOutfit HandOutfit(const std::string& label, uint32_t seed, const std::vector<lib::PartRef>& parts,
+                              const std::vector<Roles>& roles) {
+  lib::CheckedOutfit k;
+  k.outfit.character = 3;
+  k.outfit.label = label;
+  k.outfit.source = "doa2u";
+  k.outfit.underwear = 1;
+  k.outfit.bodies = {{LibFile(label + "0.tpr", seed), LibFile(label + "0.cat", seed + 1)}};
+  k.outfit.parts = parts.empty() ? std::vector<lib::PartRef>{lib::PartRef{}} : parts;
+  size_t i = 0;
+  const auto next = [&]() { return i < roles.size() ? roles[i++] : Roles{}; };
+  k.outfit.packages.push_back({k.outfit.bodies[0].tpr, next()});
+  for (const lib::PartRef& p : k.outfit.parts)
+    if (p.kind == lib::PartRef::Kind::kPart) k.outfit.packages.push_back({p.files.tpr, next()});
+  k.outfit.identity = lib::Identity(k.outfit);
+  k.bodies = {lib::HeldPair{}};
+  k.parts.assign(k.outfit.parts.size(), lib::HeldPair{});
+  return k;
+}
+
+std::vector<lib::HeadPair> NoHeads(uint32_t) { return {}; }
+
+// Order, the rows, the package list (the library in place, rows on), the start-up install, the refusals by key: the
+// steps InstallLobbyCostumes runs.
+struct StartUp {
+  lib::Layout::PackageList list;
+  doa4::doa2u::InstallResult result;
+  std::map<std::string, std::string> refused;
+};
+StartUp RunStartUp(const fs::path& user, const std::vector<lib::Checked>& loaded,
+                   const std::vector<lib::CheckedOutfit>& outfits, bool* threw) {
+  StartUp s;
+  const lib::Layout layout = lib::Order({}, loaded, outfits);
+  s.list = layout.Packages(user, layout.TableRows(NoHeads), {}, true, true);
+  *threw = false;
+  try {
+    s.result = doa4::doa2u::InstallAtStartUp(user / "logs", s.list.files);
+  } catch (...) {
+    *threw = true;
+  }
+  s.refused = lib::PackageRefusals(s.list, s.result);
+  return s;
+}
+
+std::string RefusedText(const std::map<std::string, std::string>& m) {
+  std::string out;
+  for (const auto& [k, why] : m) out += (out.empty() ? "" : " | ") + k + ": " + why;
+  return out;
+}
+
+// startup_captures_set_first (Q6.4, 1b Minor 5): the start-up function gives the runtime the logs folder before it
+// installs, so with doa2u-capture.enabled present the capture folder is made and captures=true prints once. With the two
+// calls the other way round the install sees no folder: captures=false, no capture folder.
+void CaseStartUpCapturesSetFirst() {
+  Scratch s("sucap");
+  const fs::path logs = s.root / "logs";
+  s.Write("logs/doa2u-capture.enabled", {});
+  doa4::doa2u::PackageFiles p{.name = "cap", .surface = s.Write("p/s.bin", LiveSurface(FixedHash(0x1B)))};
+  doa4::doa2u::InstallResult r;
+  bool threw = false;
+  try {
+    r = doa4::doa2u::InstallAtStartUp(logs, {p});
+  } catch (...) {
+    threw = true;
+  }
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(fs::is_directory(logs / ("doa2u-surface-" + std::to_string(ProcessId()))));
+  CHECK(CountLines("captures=true") == 1);
+  CHECK(CountLines("captures=false") == 0);
+  if (g_failures) DumpLog();
+}
+
+// missing_package_refuses_costume (a) + the held read (Q6.3): a format 2 library on disk, read by library::Load (each
+// package file checked by size and SHA-1 and held open, on Windows shared for reading only). Outfit B's surface file
+// passes Load (declared with its real bytes) but is not a live surface package: the runtime refuses its entry, and the
+// refusal maps back to B by key; A's package, read by the runtime while Load holds it, is installed (loaded == 1).
+void CasePackageRefusedThroughLibrary() {
+  Scratch s("pkga");
+  const fs::path user = s.root / "ud";
+  const std::string dir = "ud/costumes/doa2u/";
+  Bytes a0(32), a1(32), b0(32), b1(32);
+  for (uint8_t i = 0; i < 32; ++i) a0[i] = uint8_t(i + 1), a1[i] = uint8_t(i + 50), b0[i] = uint8_t(i + 100), b1[i] = uint8_t(i + 150);
+  const Bytes as = LiveSurface(FixedHash(0x2B));
+  Bytes bs = LiveSurface(FixedHash(0x3B));
+  bs.resize(40);  // cut inside the 52-byte header
+  std::string text = "doa4-costumes 2\n";
+  for (const auto& [name, bytes] : std::vector<std::pair<std::string, Bytes>>{
+           {"a0.tpr", a0}, {"a0.cat", a1}, {"b0.tpr", b0}, {"b0.cat", b1}, {"as.bin", as}, {"bs.bin", bs}}) {
+    s.Write(dir + name, bytes);
+    const lib::File f = RealFile(name, bytes);
+    text += "file " + f.name + " " + std::to_string(f.size) + " " + f.sha1 + "\n";
+  }
+  text += "outfit 3 A 1 none\nbody a0.tpr a0.cat\noutfit 3 B 1 none\nbody b0.tpr b0.cat\n";
+  text += "package a0.tpr surface=as.bin\npackage b0.tpr surface=bs.bin\n";
+  s.Write(dir + "manifest.txt", Bytes(text.begin(), text.end()));
+  const lib::Loaded loaded = lib::Load(user, NoHeads);
+  CHECK(loaded.skipped.empty() && loaded.outfits.size() == 2);
+  for (const std::string& why : loaded.skipped) std::printf("  skipped %s\n", why.c_str());
+  if (loaded.outfits.size() != 2) return;
+  CHECK(loaded.outfits[0].package_files.size() == 1 && loaded.outfits[0].package_files[0] != nullptr);  // held now
+#if defined(_WIN32)
+  // Held: the file cannot be opened for writing (no write sharing), yet the runtime reads it below.
+  {
+    std::ofstream w(s.root / "ud" / "costumes" / "doa2u" / "as.bin", std::ios::binary | std::ios::app);
+    CHECK(!w.is_open());
+  }
+#endif
+  bool threw;
+  const StartUp u = RunStartUp(user, loaded.costumes, loaded.outfits, &threw);
+  CHECK(!threw);
+  CHECK(u.list.files.size() == 2 && u.list.files[0].name == "doa2u/A a0.tpr" && u.list.files[1].name == "doa2u/B b0.tpr");
+  CHECK(u.result.loaded == 1);
+  CHECK(RefusedText(u.refused) == "doa2u/B: invalid live surface package");
+  CHECK(CountLines("DOA2U package loaded: doa2u/A a0.tpr objects=4") == 1);
+  if (g_failures) DumpLog();
+}
+
+// (b) A role file gone at install time. Load would refuse the outfit first (it opens every role file with its size and
+// SHA-1), so the outfit is built by hand: its arm-roll file was never written. The runtime refuses the entry; the outfit
+// is refused by key with the runtime's reason; the good one loads.
+void CasePackageRoleFileMissing() {
+  Scratch s("pkgb");
+  const fs::path user = s.root / "ud";
+  s.Write("ud/costumes/doa2u/g_s.bin", LiveSurface(FixedHash(0x4B)));
+  s.Write("ud/costumes/doa2u/m_s.bin", LiveSurface(FixedHash(0x5B)));
+  const lib::CheckedOutfit g = HandOutfit("G", 10, {}, {{{"surface", LibFile("g_s.bin", 11)}}});
+  const lib::CheckedOutfit m =
+      HandOutfit("M", 20, {}, {{{"arm-roll", LibFile("m_gone.bin", 21)}, {"surface", LibFile("m_s.bin", 22)}}});
+  bool threw;
+  const StartUp u = RunStartUp(user, {}, {g, m}, &threw);
+  CHECK(!threw);
+  CHECK(u.result.loaded == 1);
+  CHECK(RefusedText(u.refused) == "doa2u/M: arm roll file missing");
+  if (g_failures) DumpLog();
+}
+
+// (c) One package with both chains and head-chains (the parser takes it; the runtime refuses it): that outfit refused.
+void CasePackageTwoChainRoles() {
+  Scratch s("pkgc");
+  const fs::path user = s.root / "ud";
+  s.Write("ud/costumes/doa2u/g_s.bin", LiveSurface(FixedHash(0x6B)));
+  s.Write("ud/costumes/doa2u/c_s.bin", LiveSurface(FixedHash(0x7B)));
+  s.Write("ud/costumes/doa2u/c_c.bin", Bytes(44, 0));
+  s.Write("ud/costumes/doa2u/c_h.bin", Bytes(44, 0));
+  const lib::CheckedOutfit g = HandOutfit("G", 30, {}, {{{"surface", LibFile("g_s.bin", 31)}}});
+  const lib::CheckedOutfit c = HandOutfit("C2", 40, {},
+                                          {{{"chains", LibFile("c_c.bin", 41)},
+                                            {"head-chains", LibFile("c_h.bin", 42)},
+                                            {"surface", LibFile("c_s.bin", 43)}}});
+  bool threw;
+  const StartUp u = RunStartUp(user, {}, {g, c}, &threw);
+  CHECK(!threw);
+  CHECK(u.result.loaded == 1);
+  CHECK(RefusedText(u.refused) == "doa2u/C2: choose one source-chain allowlist");
+  if (g_failures) DumpLog();
+}
+
+// (d) A part shared by two outfits, its package refused by the runtime: BOTH outfits refused (each holds an entry of it).
+void CasePackageSharedPartRefusesBoth() {
+  Scratch s("pkgd");
+  const fs::path user = s.root / "ud";
+  s.Write("ud/costumes/doa2u/g_s.bin", LiveSurface(FixedHash(0x8B)));
+  Bytes cut = LiveSurface(FixedHash(0x9B));
+  cut.resize(40);
+  s.Write("ud/costumes/doa2u/pp_s.bin", cut);
+  const lib::PartRef pp = SharedPart("pp", 50);
+  const Roles part = {{"surface", LibFile("pp_s.bin", 51)}};
+  const lib::CheckedOutfit g = HandOutfit("G", 60, {}, {{{"surface", LibFile("g_s.bin", 61)}}});
+  const lib::CheckedOutfit a = HandOutfit("PA", 70, {pp}, {Roles{}, part});
+  const lib::CheckedOutfit b = HandOutfit("PB", 80, {pp}, {Roles{}, part});
+  bool threw;
+  const StartUp u = RunStartUp(user, {}, {g, a, b}, &threw);
+  CHECK(!threw);
+  CHECK(u.list.files.size() == 3);
+  CHECK(u.result.loaded == 1);
+  CHECK(RefusedText(u.refused) == "doa2u/PA: invalid live surface package | doa2u/PB: invalid live surface package");
+  if (g_failures) DumpLog();
+}
+
 // ---- fix round 1: shaders derived from the image, and the other role files' hash checks ---------------------------
 
 // A synthetic "image" inside committed guest memory: [kFakeImage, kFakeImageEnd), with a 64-byte source blob at
@@ -1128,6 +1340,11 @@ const Case kCases[] = {
     {"every_entry_refused_no_packages", CaseEveryEntryRefusedNoPackages},
     {"hooks_inert_without_packages", CaseHooksInertWithoutPackages},
     {"hooks_route_to_runtime_with_package", CaseHooksRouteToRuntimeWithPackage},
+    {"startup_captures_set_first", CaseStartUpCapturesSetFirst},
+    {"missing_package_a_refused_through_library", CasePackageRefusedThroughLibrary},
+    {"missing_package_b_role_file_missing", CasePackageRoleFileMissing},
+    {"missing_package_c_two_chain_roles", CasePackageTwoChainRoles},
+    {"missing_package_d_shared_part_refuses_both", CasePackageSharedPartRefusesBoth},
 };
 
 int RunCase(const std::string& name) {

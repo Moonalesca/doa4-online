@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <map>
 #include <optional>
 #include <utility>
 
 #include "doa4_file_rows.h"
+#include "doa4_utf8.h"
 
 namespace doa4::library {
 
@@ -168,6 +170,10 @@ Layout Order(const std::vector<Entry>& builtin, const std::vector<Checked>& load
   std::vector<Entry> all;
   all.reserve(builtin.size() + loaded.size() + outfits.size());
   all.insert(all.end(), builtin.begin(), builtin.end());
+  // Design 6 (DOA2U Task 6, ruling Q6.1): the doa2u outfits before the format 1 costumes (the swimsuits among them).
+  for (const CheckedOutfit& c : outfits) {
+    if (IsDoa2uSource(c.outfit.source)) all.push_back(OutfitEntry(c));
+  }
   for (const Checked& c : loaded) {
     Entry e;
     e.costume = c.costume;
@@ -176,9 +182,11 @@ Layout Order(const std::vector<Entry>& builtin, const std::vector<Checked>& load
     e.retail_cat = kNone;
     all.push_back(std::move(e));
   }
-  for (const CheckedOutfit& c : outfits) all.push_back(OutfitEntry(c));
-  // D1: characters ascending; stable, so builtin stays before loaded, loaded before the outfits, and each keeps its own
-  // order inside a character.
+  for (const CheckedOutfit& c : outfits) {
+    if (!IsDoa2uSource(c.outfit.source)) all.push_back(OutfitEntry(c));
+  }
+  // D1: characters ascending; stable, so builtin stays before the doa2u outfits, those before loaded, loaded before the
+  // other outfits, and each keeps its own order inside a character.
   std::stable_sort(all.begin(), all.end(),
                    [](const Entry& a, const Entry& b) { return a.costume.character < b.costume.character; });
 
@@ -260,6 +268,144 @@ Layout Order(const std::vector<Entry>& builtin, const std::vector<Checked>& load
     out.list.push_back(std::move(e));
   }
   return out;
+}
+
+// ---- DOA2U Task 6 ----
+
+bool IsDoa2uSource(std::string_view source) { return source == "doa2u"; }
+
+std::set<std::string> Layout::YieldingKeys() const {
+  std::set<std::string> out;
+  for (const Entry& e : list) {
+    if (e.outfit && IsDoa2uSource(e.costume.source)) out.insert(e.costume.source + "/" + e.costume.label);
+  }
+  return out;
+}
+
+std::string Layout::UseLabel(size_t i) const {
+  if (i >= NumberCount()) return {};
+  const Use u = uses.empty() ? Use{i / 4, uint8_t(i % 4), 0} : uses[i];
+  if (u.k >= list.size()) return {};
+  const Entry& e = list[u.k];
+  const std::string name = Name(e.costume);
+  static constexpr const char* kParts[4] = {"body tpr", "body cat", "part tpr", "part cat"};
+  if (!e.outfit) return name + " " + kParts[u.file % 4];
+  const char* half = u.file % 2 == 0 ? "tpr" : "cat";
+  if (u.file < 2) return name + " body " + std::to_string(u.index) + " " + half;
+  const std::vector<PartRef>& parts = e.outfit->parts;
+  const std::string id = size_t(u.index) < parts.size() ? parts[size_t(u.index)].id : std::string("?");
+  return name + " part " + id + " " + half;
+}
+
+std::string Layout::GrowRefusal(uint32_t entries) const {
+  return "chrone.afs has " + std::to_string(entries) + " entries; " + std::to_string(NumberCount()) +
+         " more would pass 65536";
+}
+
+std::string Layout::OutfitLine(size_t k) const {
+  if (k >= list.size() || !list[k].outfit) return {};
+  const Entry& e = list[k];
+  uint32_t low = 0, high = 0;
+  bool any = false;
+  for (size_t i = 0; i < uses.size(); ++i) {
+    if (uses[i].k != k) continue;
+    const uint32_t n = kFirstNumber + uint32_t(i);
+    low = any ? std::min(low, n) : n;
+    high = any ? std::max(high, n) : n;
+    any = true;
+  }
+  char character[8];
+  std::snprintf(character, sizeof character, "%#x", unsigned(e.costume.character));  // fmt's {:#x}: 0x0, 0x3, 0x18
+  return "k " + std::to_string(k) + ": " + Name(e.costume) + " charId " + character + " outfit U" +
+         std::to_string(e.outfit->bodies.size()) + " R" + std::to_string(e.outfit->parts.size()) + " files " +
+         std::to_string(low) + "-" + std::to_string(high);
+}
+
+std::string Layout::Format2Line(size_t outfits_loaded) const {
+  if (outfits_loaded == 0) return {};
+  size_t listed = 0;
+  for (const Entry& e : list) listed += e.outfit ? 1 : 0;
+  return "format 2: " + std::to_string(outfits_loaded) + " outfits loaded, " + std::to_string(listed) + " listed";
+}
+
+namespace {
+
+// A role (doa4_library.cpp kRoles, the parser's list) to its PackageFiles field; false for a role with no field.
+bool SetRole(doa2u::PackageFiles* f, const std::string& role, const std::filesystem::path& path) {
+  if (role == "surface") {
+    f->surface = path;
+  } else if (role == "arm-roll") {
+    f->arm_roll = path;
+  } else if (role == "chains") {
+    f->chains = path;
+  } else if (role == "head-chains") {
+    f->head_chains = path;
+  } else if (role == "grids") {
+    f->grids = path;
+  } else if (role == "accessories") {
+    f->accessories = path;
+  } else if (role == "materials") {
+    f->materials = path;
+  } else if (role == "eyes") {
+    f->eyes = path;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+Layout::PackageList Layout::Packages(const std::filesystem::path& user_data, const std::vector<costumes::Extra>& rows,
+                                     const std::map<std::string, std::string>& refused, bool library_installed,
+                                     bool offline_suit_rows) const {
+  PackageList out;
+  if (!library_installed || !offline_suit_rows) return out;  // Apply's own gate: nothing installs without the library
+  for (size_t k = 0; k < list.size() && k < rows.size(); ++k) {
+    const Entry& e = list[k];
+    if (!e.outfit) continue;
+    const std::string& key = rows[k].key;
+    if (refused.count(key)) continue;
+    // The source folder as Load opened it (Load reads <user data>/costumes/<folder> and names it with its UTF-8 name).
+    const std::filesystem::path folder = user_data / "costumes" / PathFromUtf8(e.costume.source);
+    std::vector<doa2u::PackageFiles> mine;
+    std::set<std::string> models;
+    std::string why;
+    for (const PackageRef& p : e.outfit->packages) {
+      if (p.roles.empty() || !models.insert(p.model.name).second) continue;  // no package, or a model named again
+      doa2u::PackageFiles f;
+      f.name = key + " " + p.model.name;
+      for (const auto& [role, file] : p.roles) {
+        if (!SetRole(&f, role, folder / PathFromUtf8(file.name)) && why.empty()) {
+          why = "package role \"" + role + "\" has no runtime field";
+        }
+      }
+      mine.push_back(std::move(f));
+    }
+    if (!why.empty()) {
+      out.refused.emplace(key, why);
+      continue;
+    }
+    for (doa2u::PackageFiles& f : mine) {
+      out.files.push_back(std::move(f));
+      out.keys.push_back(key);
+    }
+  }
+  return out;
+}
+
+std::map<std::string, std::string> PackageRefusals(const Layout::PackageList& list, const doa2u::InstallResult& result) {
+  std::map<std::string, std::string> out = list.refused;
+  for (const auto& [name, why] : result.refused) {
+    for (size_t i = 0; i < list.files.size() && i < list.keys.size(); ++i) {
+      if (list.files[i].name == name) out.emplace(list.keys[i], why);
+    }
+  }
+  return out;
+}
+
+std::string PackageCountLine(const doa2u::InstallResult& result) {
+  return std::to_string(result.loaded) + " packages installed, " + std::to_string(result.refused.size()) + " refused";
 }
 
 std::vector<costumes::SplitRecord> Layout::SplitRecords(const std::vector<costumes::Extra>& rows) const {

@@ -139,8 +139,8 @@ outfits refuses each of them with the same reason. A whole source the parser ref
 ### Outfit numbers and limits
 
 An outfit of U bodies and R rows is one costume in her list (COS. number, `max` + 1) with U x R variants, one model
-record each: variant v = r x U + u wears body u and row r. Its file numbers follow the format 1 costumes before it in
-list order: 2 for each body (a `body default`, or any body with body 0's bytes, reuses that body's 2) and 2 for each part
+record each: variant v = r x U + u wears body u and row r. Its file numbers follow the entries before it in list order
+(see "DOA2U outfits at start" for the order): 2 for each body (a `body default`, or any body with body 0's bytes, reuses that body's 2) and 2 for each part
 the first time a listed outfit of its source names it (later outfits naming the part reuse its numbers); `none` and
 `retail:N` rows take none. A format 1 costume still takes 4 numbers, so a library without outfits is numbered as before.
 An outfit goes into her tables only if all of these hold, counting what went in before it for her: her list length
@@ -172,6 +172,48 @@ Labels, file names and sizes are not part of it.
 `tests/data/library_manifest_cases/` holds format 2 manifests with their expected results (its `README.md` defines
 the verdict files). The game's host test and the importer's checks both read it, so both sides agree on what a
 manifest means.
+
+### DOA2U outfits at start
+
+A **DOA2U source** is a source folder named exactly `doa2u` (the bytes `doa2u`: not `DOA2U`, not `doa2u_old`) under
+`costumes`. The DOA2U importer writes its outfits there.
+
+**The list order.** Per character, in this order: her colour slots; the outfits of the `doa2u` source; the format 1
+costumes as before (the swimsuits of `doax2_suits` first, then each source by the bytes of its name); then every other
+outfit. Each group keeps the order Load read it in. Only outfits move: a format 1 manifest in a folder named `doa2u` stays
+among the format 1 costumes, so a library with no `doa2u` outfit is listed, numbered and logged as before.
+
+**The limits by priority.** When one of her limits (list length 255, 255 costumes, 255 model records) binds, her
+`doa2u` outfits give way to her other costumes, which keep their places: first her other costumes are taken in list order
+(one that does not fit is refused as always), then her `doa2u` outfits in list order while each still fits beside them.
+The first `doa2u` outfit that does not fit, and every `doa2u` outfit of hers after it, are refused with the limit's own
+text, `[doa4][LIBRARY] charId <c>: <label>: too many costumes (at most 255); not added` and
+`[doa4][LIBRARY] doa2u/<label> refused: too many costumes (at most 255); not added`. The list is still drawn in the order
+above. With the test switch `DOA4_LIBRARY_TEST_FORCE`, her "first library costume" is her first `doa2u` outfit when she
+has one.
+
+**Packages.** Once the library is in place with its rows on, the DOA2U runtime is given the `package` lines of every
+listed outfit the split check kept: one entry per model with a package (a model named twice by one outfit, as
+`body default` does, once), named `<source>/<label> <model file>`, each role file read from the source folder. The roles
+map to the runtime's files of the same name; `eyes` is passed on but the runtime does not read it yet (it is neither
+checked nor compared). The runtime reads and checks each entry; a refused entry refuses every outfit that holds it (a
+part's package shared by two outfits refuses both), with the runtime's reason:
+
+```
+[doa4][DOA2U] refused doa2u/kas_beach kas_beach_a.tpr: invalid live surface package
+[doa4][DOA2U] 1 packages installed, 1 refused
+[doa4][LIBRARY] doa2u/kas_beach refused: invalid live surface package
+```
+
+In the count line, `installed` counts distinct packages (entries naming one model with equal role files count once) and
+`refused` counts entries. The install runs once per start, in a lobby process only (never in an online session, a
+record run or a replay), before any game code runs. Without the library in place, or with its rows off, the list is
+empty and the runtime says `[doa4][DOA2U] no packages, native rendering active`. An outfit refused later, by its limit,
+leaves its package installed and unused. Captures stay off unless `doa2u-capture.enabled` is in the user data `logs`
+folder.
+
+**Leon's split.** A listed Leon (8) outfit with a `part` row gives Leon the split 0x1000000 / 0x200000 at start (see
+Limits), written before the packages are installed: an outfit refused only by its package leaves the split written.
 
 ## Limits
 
@@ -243,3 +285,15 @@ Each listed costume then gets a line with its place in the list and the file num
 ```
 [doa4][LIBRARY] k 0: my_costumes/red_dress charId 0x5 head 0 files 1640-1643
 ```
+
+When Load kept at least one format 2 outfit, one more line follows the count line, and each listed outfit's line gives
+its bodies (U), its rows (R) and the lowest and highest file number it uses:
+
+```
+[doa4][LIBRARY] format 2: 3 outfits loaded, 3 listed
+[doa4][LIBRARY] k 7: doa2u/kas_beach charId 0x3 outfit U2 R2 files 1668-1673
+```
+
+When the archive cannot take the numbers, the start runs without the library:
+`[doa4][LIBRARY] not installed: the archive cannot be grown: chrone.afs has <n> entries; <m> more would pass 65536; this
+start runs without the costume library`, `<m>` being every file number the list gives out.

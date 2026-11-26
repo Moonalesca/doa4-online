@@ -29,6 +29,8 @@ void SetCaptureLogsFolder(const std::filesystem::path& logs);
 // that model. Never throws. Runs at most once per process: a later call refuses every entry "already installed" and
 // changes nothing. With nothing installed every hook stays null (native rendering).
 InstallResult InstallPackages(const std::vector<PackageFiles>& packages);
+// The app's one start-up call (DOA2U Task 6, ruling Q6.4): SetCaptureLogsFolder(logs), then InstallPackages(packages).
+InstallResult InstallAtStartUp(const std::filesystem::path& logs, const std::vector<PackageFiles>& packages);
 // DOA4 Online: true once InstallPackages loaded at least one package (set with the hooks, before any guest code runs;
 // never changed after). The game hooks (doa4_doa2u_hooks.cpp) run the generated body alone while it is false.
 bool Active();

@@ -766,6 +766,13 @@ InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
   }
   return result;
 }
+
+// The app's one start-up call (DOA2U Task 6, ruling Q6.4; 1b Minor 5): the capture folder first, since InstallPackages
+// decides captures from it. tests/tools/test_doa2u_copies.py pins this as InstallPackages' one call site in src/.
+InstallResult InstallAtStartUp(const std::filesystem::path& logs, const std::vector<PackageFiles>& packages) {
+  SetCaptureLogsFolder(logs);
+  return doa4::doa2u::InstallPackages(packages);
+}
 }  // namespace doa2u
 
 void ReportDoa2uSurface() {

@@ -12,9 +12,11 @@ src/doa4_doa2u_hooks.cpp holds the 14 REX_HOOK_RAW wrappers (7 entry/exit wrappe
 call the copies). Each one's statements are pinned; the first is the inert guard (no package loaded: the generated body
 runs and nothing else). Each target is hooked once in src/.
 
-The start-up call (ruling Q1.6): doa2u::InstallPackages is called in one place, the app's InstallDoa2uPackages, and that
-is called once, as a statement of the lobby-process block of InstallSuitsAndColours (the gate of the costume library's
-Apply), never in a match process (an online session, a record run, a replay).
+The start-up call (ruling Q6.4a, DOA2U Task 6; it replaced Q1.6): doa2u::InstallPackages is called in one place in src,
+doa2u::InstallAtStartUp in doa2u_runtime.cpp (which sets the capture folder first); that is called once in src, as a
+top-level statement of the app's InstallLobbyCostumes (not nested in a condition), and InstallLobbyCostumes is called once,
+inside the lobby-process block of InstallSuitsAndColours (the gate of the costume library's Apply), never in a match
+process (an online session, a record run, a replay).
 
 Run: py -3 -I tests/tools/test_doa2u_copies.py   (binds nothing, writes nothing)
 """
@@ -191,44 +193,58 @@ def block(lines, open_index):
 
 
 LOBBY_IF = "if (kind_ == doa4::colour_costumes::ProcessKind::kLobby) {"
-START_CALL = "InstallDoa2uPackages();"
-START_DEF = "void InstallDoa2uPackages() {"
-INSTALL = "doa4::doa2u::InstallPackages("
+RUNTIME = os.path.join(SRC, "doa2u_runtime.cpp")
+INSTALL = "doa2u::InstallPackages("
+START_DEF = "InstallResult InstallAtStartUp("  # its definition in doa2u_runtime.cpp
+START_CALL = "doa4::doa2u::InstallAtStartUp("
+LIBRARY_DEF = "void InstallLobbyCostumes("
+LIBRARY_CALL = "InstallLobbyCostumes("
+
+
+def body_of(lines, first):
+    """The body lines of the function whose definition starts at lines[first] (its '{' may close a later line)."""
+    for i in range(first, len(lines)):
+        if code(lines[i]).endswith("{"):
+            return block(lines, i)
+    raise LookupError("no opening brace")
 
 
 def startup_problems(app_lines, src_texts):
-    """What is wrong with the start-up call's placement (ruling Q1.6)."""
+    """What is wrong with the start-up call's placement (ruling Q6.4a, which replaced Q1.6)."""
     problems = []
     install_sites = [(p, t.count(INSTALL)) for p, t in src_texts.items() if INSTALL in t]
-    if install_sites != [(APP, 1)]:
-        problems.append(f"doa2u::InstallPackages call sites in src: {install_sites!r}, expected one in the app")
-    defs = [i for i, line in enumerate(app_lines) if code(line) == START_DEF]
+    if install_sites != [(RUNTIME, 1)]:
+        problems.append(f"doa2u::InstallPackages call sites in src: {install_sites!r}, expected one in doa2u_runtime.cpp")
+    runtime_lines = src_texts.get(RUNTIME, "").split("\n")
+    defs = [i for i, line in enumerate(runtime_lines) if code(line).startswith(START_DEF) and code(line).endswith("{")]
     if len(defs) != 1:
-        return problems + [f"{START_DEF} found {len(defs)} times"]
-    definition = [app_lines[i] for i in block(app_lines, defs[0])]
-    if not any(INSTALL in line for line in definition):
+        return problems + [f"{START_DEF} defined {len(defs)} times in doa2u_runtime.cpp (expected 1)"]
+    if not any(INSTALL in runtime_lines[i] for i in body_of(runtime_lines, defs[0])):
         problems.append(f"{START_DEF} does not call InstallPackages")
-    calls = [i for i, line in enumerate(app_lines) if code(line) == START_CALL]
-    if len(calls) != 1:
-        return problems + [f"{START_CALL} appears {len(calls)} times as a statement (expected 1)"]
-    call = calls[0]
-    if sum(line.count("InstallDoa2uPackages(") for line in app_lines) != 2:  # the definition and the one call
-        problems.append("InstallDoa2uPackages is named other than by its definition and one call")
-    lobby = [i for i, line in enumerate(app_lines) if code(line) == LOBBY_IF]
-    owner = [i for i in lobby if call in block(app_lines, i)]
-    if len(owner) != 1:
-        return problems + [f"the call is inside {len(owner)} lobby-process blocks (expected 1)"]
-    inside = block(app_lines, owner[0])
-    lobby_call = [i for i in inside if app_lines[i].strip().startswith("InstallLobbyCostumes(")]
-    if len(lobby_call) != 1:
-        problems.append("the lobby block holding the call is not the costume library's (no InstallLobbyCostumes call)")
+    call_sites = [(p, t.count(START_CALL)) for p, t in src_texts.items() if START_CALL in t]
+    if call_sites != [(APP, 1)]:
+        return problems + [f"{START_CALL} call sites in src: {call_sites!r}, expected one in the app"]
+    call = next(i for i, line in enumerate(app_lines) if START_CALL in line)
+    library_defs = [i for i, line in enumerate(app_lines) if code(line).startswith(LIBRARY_DEF)]
+    if len(library_defs) != 1:
+        return problems + [f"{LIBRARY_DEF} defined {len(library_defs)} times (expected 1)"]
+    library_body = body_of(app_lines, library_defs[0])
+    if call not in library_body:
+        return problems + ["the start-up call is not inside InstallLobbyCostumes"]
     indent = len(app_lines[call]) - len(app_lines[call].lstrip())
-    want = len(app_lines[inside[0]]) - len(app_lines[inside[0]].lstrip())
+    want = len(app_lines[library_body[0]]) - len(app_lines[library_body[0]].lstrip())
     if indent != want:
-        problems.append(f"the call is nested inside the lobby block (indent {indent}, the block's statements {want})")
-    prev = [i for i in inside if i < call and app_lines[i].split("//", 1)[0].strip()]
-    if prev and not app_lines[prev[-1]].split("//", 1)[0].rstrip().endswith((";", "}")):
-        problems.append(f"the call follows a line that does not end a statement: {app_lines[prev[-1]].strip()!r}")
+        problems.append(f"the start-up call is nested in InstallLobbyCostumes (indent {indent}, its statements {want})")
+    prev = [i for i in library_body if i < call and code(app_lines[i])]
+    if prev and not code(app_lines[prev[-1]]).endswith((";", "}")):
+        problems.append(f"the start-up call follows a line that does not end a statement: {app_lines[prev[-1]].strip()!r}")
+    named = sum(t.count(LIBRARY_CALL) for t in src_texts.values())
+    if named != 2:  # its definition and its one call
+        problems.append(f"InstallLobbyCostumes is named {named} times in src (expected its definition and one call)")
+    lobby_calls = [i for i, line in enumerate(app_lines) if code(line).startswith(LIBRARY_CALL)]
+    lobby = [i for i, line in enumerate(app_lines) if code(line) == LOBBY_IF]
+    if len(lobby_calls) != 1 or not any(lobby_calls[0] in block(app_lines, i) for i in lobby):
+        problems.append("InstallLobbyCostumes is not called exactly once, inside the lobby-process block")
     return problems
 
 
@@ -377,38 +393,62 @@ class StartupCallInTheLobbyGate(unittest.TestCase):
         lines = list(self.app_lines)
         edit(lines)
         self.assertNotEqual(lines, self.app_lines)
-        return startup_problems(lines, self.src)
+        src = dict(self.src)
+        src[APP] = "\n".join(lines)  # the counts over src see the edited app too
+        return startup_problems(lines, src)
 
     def call_index(self, lines):
-        hits = [i for i, line in enumerate(lines) if code(line) == START_CALL]
+        hits = [i for i, line in enumerate(lines) if START_CALL in line]
         self.assertEqual(len(hits), 1)
         return hits[0]
 
-    def test_control_call_before_the_gate_fails(self):
+    def test_control_second_call_fails(self):
         def edit(lines):
-            line = lines.pop(self.call_index(lines))
-            gate = next(i for i, l in enumerate(lines) if code(l) == LOBBY_IF)
-            lines.insert(gate, line)
-        self.assertNotEqual(self.moved(edit), [])
+            i = self.call_index(lines)
+            lines.insert(i, lines[i])
+        problems = self.moved(edit)
+        self.assertTrue(any("call sites" in p for p in problems), problems)
 
     def test_control_call_under_a_braceless_condition_fails(self):
         def edit(lines):
             i = self.call_index(lines)
             indent = lines[i][: len(lines[i]) - len(lines[i].lstrip())]
             lines.insert(i, indent + "if (session_.has_value())")
-        self.assertNotEqual(self.moved(edit), [])
+        problems = self.moved(edit)
+        self.assertTrue(any("does not end a statement" in p for p in problems), problems)
 
-    def test_control_second_call_fails(self):
+    def test_control_call_nested_in_an_if_block_fails(self):
         def edit(lines):
             i = self.call_index(lines)
-            lines.insert(i, lines[i])
-        self.assertNotEqual(self.moved(edit), [])
+            indent = lines[i][: len(lines[i]) - len(lines[i].lstrip())]
+            lines[i] = "  " + lines[i]
+            lines.insert(i + 1, indent + "}")
+            lines.insert(i, indent + "if (library_installed) {")
+        problems = self.moved(edit)
+        self.assertTrue(any("nested in InstallLobbyCostumes" in p for p in problems), problems)
+
+    def test_control_call_outside_install_lobby_costumes_fails(self):
+        def edit(lines):
+            line = lines.pop(self.call_index(lines))
+            gate = next(i for i, l in enumerate(lines) if code(l) == LOBBY_IF)
+            lines.insert(gate, line)
+        problems = self.moved(edit)
+        self.assertTrue(any("not inside InstallLobbyCostumes" in p for p in problems), problems)
+
+    def test_control_install_lobby_costumes_outside_the_lobby_block_fails(self):
+        def edit(lines):
+            i = next(i for i, l in enumerate(lines) if code(l).startswith(LIBRARY_CALL))
+            line = lines.pop(i)
+            gate = next(i for i, l in enumerate(lines) if code(l) == LOBBY_IF)
+            lines.insert(gate, line)
+        problems = self.moved(edit)
+        self.assertTrue(any("inside the lobby-process block" in p for p in problems), problems)
 
     def test_control_install_called_elsewhere_fails(self):
         src = dict(self.src)
         src["elsewhere.cpp"] = "void f() { doa4::doa2u::InstallPackages({}); }\n"
         problems = startup_problems(self.app_lines, src)
-        self.assertNotEqual(problems, [])
+        self.assertTrue(any("doa2u::InstallPackages call sites" in p for p in problems), problems)
 
 
 if __name__ == "__main__":

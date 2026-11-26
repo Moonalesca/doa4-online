@@ -9,8 +9,8 @@
 //
 // Inert without packages: the first statement of every wrapper runs the generated body alone and returns unless
 // doa2u::Active() (InstallPackages loaded at least one package). Active, the bridge hook pointers and the runtime's
-// package state are all written by InstallPackages, once, in OnPostSetup before any guest code runs (the app's
-// InstallDoa2uPackages); the hooks only read them.
+// package state are all written by InstallPackages, once, in OnPostSetup before any guest code runs (doa2u::InstallAtStartUp,
+// called by the app's InstallLobbyCostumes in a lobby process); the hooks only read them.
 //
 // tests/tools/test_doa2u_copies.py pins every wrapper's statements; tests/host/doa2u_runtime_host_test.cpp drives
 // them (cases hooks_inert_without_packages and hooks_route_to_runtime_with_package).
