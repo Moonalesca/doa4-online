@@ -262,4 +262,47 @@ Layout Order(const std::vector<Entry>& builtin, const std::vector<Checked>& load
   return out;
 }
 
+std::vector<costumes::SplitRecord> Layout::SplitRecords(const std::vector<costumes::Extra>& rows) const {
+  const auto file = [](const File& f) { return costumes::SplitFile{f.name, f.size}; };
+  const auto has_part = [](uint16_t tpr, uint16_t cat) { return tpr != kNone || cat != kNone; };
+  std::vector<costumes::SplitRecord> out;
+  for (size_t k = 0; k < list.size() && k < rows.size(); ++k) {
+    const Entry& e = list[k];
+    if (!e.outfit && IsColourSlot(e.costume)) continue;
+    const costumes::Extra& x = rows[k];
+    costumes::SplitRecord r;
+    r.key = x.key;
+    r.character = e.costume.character;
+    if (e.outfit) {
+      const Outfit& o = *e.outfit;
+      for (const FilePair& b : o.bodies) r.bodies.push_back({file(b.tpr), file(b.cat)});
+      const size_t u_count = std::max<size_t>(o.bodies.size(), 1);
+      for (size_t row = 0; row < o.parts.size(); ++row) {
+        const size_t v = row * u_count;  // the row's first record (v = r * U + u)
+        const bool part = v < x.records.size() && has_part(x.records[v].part_tpr, x.records[v].part_cat);
+        if (!part) {
+          r.without_part = true;
+        } else if (o.parts[row].kind == PartRef::Kind::kPart) {
+          r.parts.push_back({file(o.parts[row].files.tpr), file(o.parts[row].files.cat)});
+          r.outfit_part = true;
+        } else {
+          r.retail_part = true;
+        }
+      }
+    } else {
+      const Costume& c = e.costume;
+      r.bodies.push_back({file(c.body_tpr), c.body_cat ? file(*c.body_cat) : costumes::SplitFile{}});
+      if (!has_part(x.part_tpr, x.part_cat)) {
+        r.without_part = true;
+      } else if (c.head == kOwnHead && c.part_tpr && c.part_cat) {
+        r.parts.push_back({file(*c.part_tpr), file(*c.part_cat)});
+      } else {
+        r.retail_part = true;
+      }
+    }
+    out.push_back(std::move(r));
+  }
+  return out;
+}
+
 }  // namespace doa4::library

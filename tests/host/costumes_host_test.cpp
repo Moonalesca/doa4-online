@@ -2273,6 +2273,130 @@ static void TestImageReader() {
   std::filesystem::remove(path, ec);
 }
 
+// ---- Head-part splits (DOA2U Task 5) on the image's table --------------------------------------------------------------
+
+static std::vector<uint8_t> SplitBytes(const FakeGuest& g) {
+  std::vector<uint8_t> out;
+  for (uint32_t i = 0; i < 8 * kCharCount; ++i) out.push_back(g.Get(kSplitTable + i));
+  return out;
+}
+
+static SplitRecord LeonOutfitWithPart() {
+  SplitRecord r;
+  r.key = "d/glasses";
+  r.character = kLeonCharacter;
+  r.bodies.push_back({{"b.tpr", 0xFA2800}, {"b.cat", 0xE8D10}});
+  r.parts.push_back({{"p.tpr", 0x100000}, {"p.cat", 0x10000}});
+  r.without_part = true;  // its `none` row
+  r.outfit_part = true;
+  return r;
+}
+
+// Ruling Q5.1's pin: the characters whose split is {0, 0} in the image (the list the plan names; 22 and 23 take no
+// costumes), and ReadSplits equal to the table's be32 pairs for all 25.
+static void TestSplitTablePin() {
+  std::printf("group: split_table_pin\n");
+  FakeGuest g;
+  const Splits s = ReadSplits(g.guest);
+  std::string zero;
+  bool equal = true;
+  for (uint32_t c = 0; c < kCharCount; ++c) {
+    if (s[c].tpr == 0 && s[c].cat == 0) zero += (zero.empty() ? "" : " ") + std::to_string(c);
+    equal = equal && s[c].tpr == g.Be32(kSplitTable + 8 * c) && s[c].cat == g.Be32(kSplitTable + 8 * c + 4);
+  }
+  CHECK(zero == "0 1 4 6 8 9 11 16 17 18 19 22 23 24");
+  CHECK(equal);
+  CHECK(s[3].tpr != 0 || s[3].cat != 0);  // a split character, so the list above is not an all-zero read
+  std::printf("  split {0, 0}: %s\n", zero.c_str());
+}
+
+// leon_split_written_only_with_leon_part: a Leon outfit with a `part` row writes {0x1000000, 0x200000} at 8 * 8 (8 bytes,
+// nothing else), and its part is then checked against that split (accepted: the write comes before the check). A part
+// outfit of another character, a Leon outfit without a part and a format 1 Leon own head write nothing.
+static void TestLeonSplitWrittenOnlyWithLeonPart() {
+  std::printf("group: leon_split_written_only_with_leon_part\n");
+  {
+    FakeGuest g;
+    const auto refused = WriteSplitsAndCheck(g.guest, {LeonOutfitWithPart()});
+    CHECK(refused.empty());
+    CHECK(g.written.size() == 8);
+    const std::vector<uint8_t> want = {0x01, 0, 0, 0, 0, 0x20, 0, 0};
+    std::vector<uint8_t> got;
+    for (uint32_t i = 0; i < 8; ++i) got.push_back(g.Get(kSplitTable + 64 + i));
+    CHECK(got == want);
+  }
+  {
+    FakeGuest g;
+    SplitRecord other = LeonOutfitWithPart();
+    other.character = 3;
+    other.key = "d/other";
+    WriteSplitsAndCheck(g.guest, {other});
+    CHECK(g.written.empty());
+  }
+  {
+    FakeGuest g;
+    SplitRecord no_part = LeonOutfitWithPart();
+    no_part.parts.clear();
+    no_part.outfit_part = false;
+    CHECK(WriteSplitsAndCheck(g.guest, {no_part}).empty());
+    CHECK(g.written.empty());
+  }
+  {
+    FakeGuest g;
+    SplitRecord own = LeonOutfitWithPart();
+    own.outfit_part = false;  // a format 1 `own` head
+    own.without_part = false;
+    own.key = "s/own";
+    const auto refused = WriteSplitsAndCheck(g.guest, {own});
+    CHECK(refused.size() == 1 && refused.count("s/own") && refused.at("s/own") == "character 8 has no room for a head part");
+    CHECK(g.written.empty());
+  }
+}
+
+// leon_split_not_written_without_library: no records, nothing written, nothing refused.
+static void TestLeonSplitNotWrittenWithoutLibrary() {
+  std::printf("group: leon_split_not_written_without_library\n");
+  FakeGuest g;
+  CHECK(WriteSplitsAndCheck(g.guest, {}).empty());
+  CHECK(g.written.empty());
+}
+
+// retail_leon_unaffected: the table's bytes for every character but 8 are equal before and after the Leon write; 8's are
+// {0, 0} before (retail Leon has no part, so his records take the whole budget at :160-167 of the loader either way).
+static void TestRetailLeonUnaffected() {
+  std::printf("group: retail_leon_unaffected\n");
+  FakeGuest g;
+  const std::vector<uint8_t> before = SplitBytes(g);
+  WriteSplitsAndCheck(g.guest, {LeonOutfitWithPart()});
+  const std::vector<uint8_t> after = SplitBytes(g);
+  bool others_equal = before.size() == after.size();
+  for (size_t i = 0; others_equal && i < before.size(); ++i) others_equal = (i / 8 == 8) || before[i] == after[i];
+  CHECK(others_equal);
+  CHECK(before.size() == 200 && std::vector<uint8_t>(before.begin() + 64, before.begin() + 72) == std::vector<uint8_t>(8, 0));
+  CHECK(after.size() == 200 && after[64] == 0x01 && after[69] == 0x20);
+}
+
+// ApplyExcept: an extra whose key is refused before Apply takes no record (the next one gets the model it would have had)
+// and is in the result's refused map with its reason.
+static void TestApplyExcept() {
+  std::printf("group: apply_except\n");
+  FakeGuest g0, g1;
+  Extra a;
+  a.character = 3;
+  a.body_tpr = 2000;
+  a.body_cat = 2001;
+  a.label = "A";
+  a.key = "s/A";
+  Extra b = a;
+  b.label = "B";
+  b.key = "s/B";
+  const ApplyResult plain = Apply(g0.guest, g0.alloc, {b}, {});
+  const ApplyResult r = ApplyExcept(g1.guest, g1.alloc, {a, b}, {{"s/A", "why"}});
+  CHECK(r.applied.size() == 1 && plain.applied.size() == 1 && r.applied[0].key == "s/B" &&
+        r.applied[0].model == plain.applied[0].model);
+  CHECK(r.refused.size() == 1 && r.refused.count("s/A") && r.refused.at("s/A") == "why");
+}
+
 int main() {
   // The image first (before TestImageReader touches the variable and puts it back).
   std::string why;
@@ -2340,6 +2464,11 @@ int main() {
     TestOneApplyPass();
     TestExtrasAllocFailure();
     TestOldOverloadNoExtras();
+    TestSplitTablePin();
+    TestLeonSplitWrittenOnlyWithLeonPart();
+    TestLeonSplitNotWrittenWithoutLibrary();
+    TestRetailLeonUnaffected();
+    TestApplyExcept();
   } else if (doa4_test::ReportNoImage("costumes: the checks on the image's costume tables", image ? why_max : why)) {
     ++g_checks;
     ++g_failures;

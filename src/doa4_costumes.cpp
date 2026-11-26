@@ -486,4 +486,79 @@ void EndLoaderTick(const LoaderTick& tick, const GuestBytes& guest, uint32_t slo
   if (guest.Read(row + 5) == tick.character && guest.Read(row + 6) == tick.file) guest.Write(row + 6, tick.asked);
 }
 
+// ---- Head-part splits (DOA2U Task 5)
+
+Splits ReadSplits(const GuestBytes& g) {
+  Splits s{};
+  for (uint32_t c = 0; c < kCharCount; ++c) {
+    s[c].tpr = g.ReadBe32(kSplitTable + 8 * c);
+    s[c].cat = g.ReadBe32(kSplitTable + 8 * c + 4);
+  }
+  return s;
+}
+
+namespace {
+
+// Why `r` would overrun the loader's buffers with `split`, or empty (doa4_costumes.h CheckSplits).
+std::string SplitWhy(const Split& split, const SplitRecord& r) {
+  const auto over = [](const char* what, const SplitFile& f, uint64_t limit, const char* tail) {
+    return std::string(what) + " " + f.name + " is " + Hex(f.size) + " bytes, over " + tail + Hex(limit) +
+           (std::string(tail) == "the split " ? " (a head part takes the rest)" : "");
+  };
+  const bool has_part = !r.parts.empty() || r.retail_part;
+  if (has_part) {
+    if (split.tpr == 0 && split.cat == 0) return "character " + std::to_string(r.character) + " has no room for a head part";
+    for (const SplitFiles& b : r.bodies) {
+      if (b.tpr.size > split.tpr) return over("body tpr", b.tpr, split.tpr, "the split ");
+      if (b.cat.size > split.cat) return over("body cat", b.cat, split.cat, "the split ");
+    }
+    const uint64_t rest_tpr = split.tpr < kWholeTpr ? kWholeTpr - split.tpr : 0;
+    const uint64_t rest_cat = split.cat < kWholeCat ? kWholeCat - split.cat : 0;
+    for (const SplitFiles& p : r.parts) {
+      if (p.tpr.size > rest_tpr) return over("head part tpr", p.tpr, rest_tpr, "the room left ");
+      if (p.cat.size > rest_cat) return over("head part cat", p.cat, rest_cat, "the room left ");
+    }
+  }
+  if (r.without_part) {
+    for (const SplitFiles& b : r.bodies) {
+      if (b.tpr.size > kWholeTpr) return over("body tpr", b.tpr, kWholeTpr, "the whole budget ");
+      if (b.cat.size > kWholeCat) return over("body cat", b.cat, kWholeCat, "the whole budget ");
+    }
+  }
+  return {};
+}
+
+}  // namespace
+
+std::map<std::string, std::string> CheckSplits(const Splits& splits, const std::vector<SplitRecord>& records) {
+  std::map<std::string, std::string> refused;
+  for (const SplitRecord& r : records) {
+    if (r.character >= kCharCount) continue;  // Load refuses these first; no split to read
+    std::string why = SplitWhy(splits[r.character], r);
+    if (!why.empty()) refused.emplace(r.key, std::move(why));
+  }
+  return refused;
+}
+
+std::map<std::string, std::string> WriteSplitsAndCheck(const GuestBytes& g, const std::vector<SplitRecord>& records) {
+  bool leon = false;
+  for (const SplitRecord& r : records) leon = leon || (r.character == kLeonCharacter && r.outfit_part);
+  if (leon) {
+    PutBe32(g, kSplitTable + 8 * kLeonCharacter, kLeonSplit.tpr);
+    PutBe32(g, kSplitTable + 8 * kLeonCharacter + 4, kLeonSplit.cat);
+  }
+  return CheckSplits(ReadSplits(g), records);
+}
+
+ApplyResult ApplyExcept(const GuestBytes& g, const AllocFn& alloc, const std::vector<Extra>& extras,
+                        const std::map<std::string, std::string>& refused, uint32_t costume_limit, bool bounded_records) {
+  std::vector<Extra> kept;
+  for (const Extra& e : extras) {
+    if (!refused.count(KeyOf(e))) kept.push_back(e);
+  }
+  ApplyResult r = Apply(g, alloc, kept, {}, costume_limit, bounded_records);
+  for (const auto& [key, why] : refused) r.refused.emplace(key, why);
+  return r;
+}
+
 }  // namespace doa4::costumes

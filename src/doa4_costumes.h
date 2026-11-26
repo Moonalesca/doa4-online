@@ -203,6 +203,60 @@ ApplyResult Apply(const GuestBytes& guest, const AllocFn& alloc, const std::vect
 // The same with no extras (every caller before the colour costumes).
 ApplyResult Apply(const GuestBytes& guest, const AllocFn& alloc, const std::vector<suits::Suit>& suits);
 
+// ---- Head-part splits (DOA2U Task 5; R2 Q3). The loader sub_823FE150 loads a record WITH a head part (a part to load now)
+// with the body's limits {tpr, cat} = kSplitTable[c] and the part at buffer + split with the rest of the per-player budget
+// (kWholeTpr - tpr, kWholeCat - cat); a record without a part gets the whole budget. {0, 0} gives no part any room.
+struct Split {
+  uint32_t tpr = 0, cat = 0;
+};
+using Splits = std::array<Split, kCharCount>;
+inline constexpr uint32_t kLeonCharacter = 8;
+// Leon's split, written at start-up when the library lists a Leon outfit with a `part` row (R2 Q3 [P]: retail Leon's largest
+// body tpr 0xFA2800 and cat 0xE8D10 fit; his retail records have no part and keep the whole budget).
+inline constexpr Split kLeonSplit{0x1000000, 0x200000};
+// The 25 pairs as the table holds them now.
+Splits ReadSplits(const GuestBytes& guest);
+
+// One library costume or outfit as the split check reads it: every record it puts in the tables is one of its bodies with,
+// or without, one of its head parts.
+struct SplitFile {
+  std::string name;
+  uint64_t size = 0;
+};
+struct SplitFiles {
+  SplitFile tpr, cat;
+};
+struct SplitRecord {
+  std::string key;  // "<source>/<label>" (Extra::key): the refused map's key
+  uint8_t character = 0;
+  std::vector<SplitFiles> bodies;
+  std::vector<SplitFiles> parts;  // its own head parts (format 1 `own`, format 2 `part` rows), with their sizes
+  bool retail_part = false;       // a record carries a retail head part: it has no sizes here, only the body is checked
+  bool without_part = false;      // a record carries no head part (`none`, retail on an empty list, format 1 head 0 there)
+  bool outfit_part = false;       // a format 2 outfit with a `part` row: asks for Leon's split (kLeonSplit) when he is 8
+};
+// key -> why for each record that would overrun the loader's buffers with `splits` (checked in this order, the first
+// failure naming it; a record with a part is one with `parts` or `retail_part`):
+//   with a part on a character whose split is {0, 0}:  "character <c> has no room for a head part"
+//   with a part, a body over the split:                "body tpr <name> is <size> bytes, over the split <tpr> (a head
+//                                                       part takes the rest)", the same with "body cat"
+//   an own part over the rest of the budget:           "head part tpr <name> is <size> bytes, over the room left <rest>",
+//                                                       the same with "head part cat" (rest = kWhole* - split)
+//   without a part, a body over the whole budget:      "body tpr <name> is <size> bytes, over the whole budget 0x1400000",
+//                                                       the same with "body cat" and 0x400000
+// Sizes as 0x and upper-case hex digits (0xA00001). A record whose character is 25 or more is skipped (Load refuses it
+// first). No guest: the caller reads the splits after its writes.
+std::map<std::string, std::string> CheckSplits(const Splits& splits, const std::vector<SplitRecord>& records);
+// The start-up step before the library's Apply, in its process gate: writes kLeonSplit at kSplitTable + 8 * 8 (byte writes,
+// as Apply's) when some record of character 8 has `outfit_part`, then reads the 25 pairs back and returns CheckSplits.
+// Nothing is written otherwise.
+std::map<std::string, std::string> WriteSplitsAndCheck(const GuestBytes& guest, const std::vector<SplitRecord>& records);
+// Apply over the extras whose KeyOf is not in `refused`, with `refused` added to the result's refused map (an extra refused
+// before Apply, by WriteSplitsAndCheck, prints through the same refusal lines; its key wins over none of Apply's own).
+ApplyResult ApplyExcept(const GuestBytes& guest, const AllocFn& alloc, const std::vector<Extra>& extras,
+                        const std::map<std::string, std::string>& refused, uint32_t costume_limit = kMaxCostumesLimit,
+                        bool bounded_records = false);
+
 // Every byte of the costume tables as the game reads them, in a fixed order: per character her maximum, length, the list and
 // variant pointers and what they point at, her record pointer and her `state.records[c]` records. The session logs its digest,
 // so two peers' logs compare the moved blocks too, which the frame-0 .data dump does not reach.

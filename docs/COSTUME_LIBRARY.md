@@ -183,6 +183,26 @@ manifest means.
 - A costume that is already listed (same character, same head and the same file contents, whatever its
   name or label) is listed once: the first one stays.
 - The costume select list shows 15 rows and scrolls; each row is numbered (COS. 1 to COS. 255).
+- Head parts and model sizes (the split). The game gives each player 20 MiB (0x1400000 bytes) for a
+  model's .tpr files and 4 MiB (0x400000) for its .cat files. A costume drawn with a head part (format 1
+  `own` or a retail head, a format 2 `part` or `retail:N` row) splits that budget: its body gets the
+  character's split and the head part the rest. A costume without a head part gets the whole budget. Many
+  characters have no split (0, 1, 4, 6, 8, 9, 11, 16 to 19 and 24): a head part has no room there. Leon
+  (8) gets the split 0x1000000 / 0x200000 at start when the library lists a format 2 Leon outfit with a
+  `part` row (his glasses); a format 1 Leon `own` head alone does not give him one. At start, after the
+  list is made and before the costumes go into the tables, every library costume or outfit is checked;
+  one that does not fit is refused by its source and label (its file numbers stay as listed):
+
+  | Check | Refusal (`<why>`) |
+  |---|---|
+  | a head part on a character with no split | `character <c> has no room for a head part` |
+  | with a head part, a body over the split | `body tpr <file> is <size> bytes, over the split <split> (a head part takes the rest)`, and the same with `body cat` |
+  | an own head part over the rest | `head part tpr <file> is <size> bytes, over the room left <rest>`, and the same with `head part cat` |
+  | without a head part, a body over the whole budget | `body tpr <file> is <size> bytes, over the whole budget 0x1400000`, and `body cat ... 0x400000` |
+
+  Sizes are written as hexadecimal (`0xA00001`). A retail head part's size is not known here; only the
+  body is checked against the split. Each refused costume prints
+  `[doa4][LIBRARY] <source>/<label> refused: <why>`.
 
 ## Reading the log
 

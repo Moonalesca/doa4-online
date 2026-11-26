@@ -2999,7 +2999,13 @@ class DeadOrAlive4App : public rex::ReXApp {
     const cc::TableRowsChoice rows = cc::ChooseTableRows(kind_, vanilla, colour->outcome, colour->test_unequal);
     if (vanilla) REXLOG_INFO("[doa4][VANILLA] tables: no suit rows, no colour rows (the overlays are installed as without it)");
     std::vector<doa4::costumes::Extra> extras;
-    if (library_installed && rows.offline_suit_rows) extras = layout.TableRows(heads);  // row k is list entry k
+    // Head-part splits (DOA2U Task 5, ruling Q5.7): Leon's split is written when a listed Leon outfit has a part, then every
+    // library row is checked against the splits; a refused row is kept out of Apply and prints through its refusal line.
+    std::map<std::string, std::string> split_refused;
+    if (library_installed && rows.offline_suit_rows) {
+      extras = layout.TableRows(heads);  // row k is list entry k
+      split_refused = doa4::costumes::WriteSplitsAndCheck(guest_, layout.SplitRecords(extras));
+    }
     const auto slot_row = [&](size_t k) { return k < layout.list.size() && is_slot(layout.list[k].costume); };
     std::array<uint32_t, kCharCount> max_before{}, slots_per{}, library_listed{}, slots_in{}, library_in{};
     for (uint32_t c = 0; c < kCharCount; ++c) max_before[c] = guest_.Read(doa4::costumes::kMaxTable + c);
@@ -3008,8 +3014,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     std::array<uint8_t, kCharCount> force_models;
     force_models.fill(255);
     if (!extras.empty()) {
-      const doa4::costumes::ApplyResult applied =
-          doa4::costumes::Apply(guest_, alloc, extras, {}, doa4::costumes::kMaxCostumesLimit, /*bounded_records=*/true);
+      const doa4::costumes::ApplyResult applied = doa4::costumes::ApplyExcept(
+          guest_, alloc, extras, split_refused, doa4::costumes::kMaxCostumesLimit, /*bounded_records=*/true);
       for (const std::string& e : applied.errors) REXLOG_ERROR("[doa4][LIBRARY] {}", e);
       // Every refused row by name: a colour slot with 0.3.8's own line, a library costume with its source and label.
       for (size_t k = 0; k < extras.size(); ++k) {

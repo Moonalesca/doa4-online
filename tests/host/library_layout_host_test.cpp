@@ -792,7 +792,180 @@ static void TestV2RefusedTakesNoNumbers() {
   CHECK(m.SecondTable(3, 0).size() == 4 * (4 * 15973 + 2));
 }
 
+// ---- head-part splits (DOA2U Task 5): Layout::SplitRecords into costumes::CheckSplits / WriteSplitsAndCheck --------------
+
+namespace co = doa4::costumes;
+
+// key: why, joined with " | " in key order (a std::map's order).
+static std::string RefusedText(const std::map<std::string, std::string>& m) {
+  std::string out;
+  for (const auto& [k, why] : m) out += (out.empty() ? "" : " | ") + k + ": " + why;
+  return out;
+}
+
+// Synthetic splits: every character {0, 0} except 3 = {0xA00000, 0x200000} (a split character) and 1 = {0, 0x200000} (a
+// half-zero pair no real table holds: it is not "no room", its body limit is 0).
+static co::Splits SynthSplits() {
+  co::Splits s{};
+  s[3] = {0xA00000, 0x200000};
+  s[1] = {0, 0x200000};
+  return s;
+}
+
+static co::SplitRecord Rec(const char* key, uint8_t ch, uint64_t btpr, uint64_t bcat) {
+  co::SplitRecord r;
+  r.key = key;
+  r.character = ch;
+  r.bodies.push_back({{"b.tpr", btpr}, {"b.cat", bcat}});
+  return r;
+}
+static co::SplitRecord WithPart(co::SplitRecord r, uint64_t ptpr, uint64_t pcat) {
+  r.parts.push_back({{"p.tpr", ptpr}, {"p.cat", pcat}});
+  return r;
+}
+
+// Guest memory for WriteSplitsAndCheck: unset bytes read 0 (every split {0, 0} until set); records written addresses.
+struct SplitGuest {
+  std::map<uint32_t, uint8_t> bytes;
+  std::set<uint32_t> written;
+  doa4::GuestBytes guest{[this](uint32_t a) {
+                           auto it = bytes.find(a);
+                           return it == bytes.end() ? uint8_t(0) : it->second;
+                         },
+                         [this](uint32_t a, uint8_t v) {
+                           bytes[a] = v;
+                           written.insert(a);
+                         }};
+  void Set(uint32_t c, uint32_t tpr, uint32_t cat) {
+    for (int i = 0; i < 4; ++i) {
+      bytes[co::kSplitTable + 8 * c + uint32_t(i)] = uint8_t(tpr >> (24 - 8 * i));
+      bytes[co::kSplitTable + 8 * c + 4 + uint32_t(i)] = uint8_t(cat >> (24 - 8 * i));
+    }
+  }
+};
+
+static Costume Sized(Costume c, uint64_t btpr, uint64_t bcat) {  // sizes are not part of the identity
+  c.body_tpr.size = btpr;
+  c.body_cat->size = bcat;
+  return c;
+}
+
+// own_head_on_unsplit_character_refused: through Order, TableRows and SplitRecords. A format 1 own head and a format 2
+// `part` row on a {0, 0} character are refused "no room"; a retail head on a split character, format 1 head 0 and
+// retail:0 on an empty head list (records without a part) and a `none` row are not; the half-zero pair is refused by its
+// body limit 0, not as "no room".
+static void TestOwnHeadOnUnsplitCharacterRefused() {
+  std::printf("group: own_head_on_unsplit_character_refused\n");
+  const lib::CheckedOutfit part0 = HoldOutfit(0, "P0", "d", {Pair("q0", 900)}, {PartRow("pz", 910)});
+  const lib::CheckedOutfit retail4 = HoldOutfit(4, "R4", "d", {Pair("q4", 920)}, {RetailRow(0)});
+  const lib::CheckedOutfit none0 = HoldOutfit(0, "N0", "d", {Pair("q5", 930)}, {NoneRow()});
+  const Layout l = lib::Order({}, {Hold(Own(0, "O0", "s", 800)), Hold(Own(1, "O1", "s", 810)),
+                                   Hold(HeadIdx(3, 1, "H3", "s", 820)), Hold(HeadIdx(4, 0, "H4", "s", 830))},
+                              {part0, retail4, none0});
+  const std::vector<Extra> rows = l.TableRows(TestHeads);
+  const std::vector<co::SplitRecord> recs = l.SplitRecords(rows);
+  CHECK(recs.size() == 7);
+  const std::string got = RefusedText(co::CheckSplits(SynthSplits(), recs));
+  CHECK(got ==
+        "d/P0: character 0 has no room for a head part | s/O0: character 0 has no room for a head part | "
+        "s/O1: body tpr b.tpr is 0x64 bytes, over the split 0x0 (a head part takes the rest)");
+  std::printf("  refused: %s\n", got.c_str());
+}
+
+// body_over_split_refused: a record with a part on {0xA00000, 0x200000}: body tpr 0xA00000 accepted, +1 refused; body cat
+// 0x200000 accepted, +1 refused; a retail part checks its body the same way. Every other size is small.
+static void TestBodyOverSplitRefused() {
+  std::printf("group: body_over_split_refused\n");
+  co::SplitRecord retail_over = Rec("r/T", 3, 0xA00001, 16);
+  retail_over.retail_part = true;
+  co::SplitRecord retail_at = Rec("r/U", 3, 0xA00000, 0x200000);
+  retail_at.retail_part = true;
+  const std::vector<co::SplitRecord> recs = {WithPart(Rec("a/tpr_at", 3, 0xA00000, 16), 16, 16),
+                                             WithPart(Rec("a/tpr_over", 3, 0xA00001, 16), 16, 16),
+                                             WithPart(Rec("a/cat_at", 3, 16, 0x200000), 16, 16),
+                                             WithPart(Rec("a/cat_over", 3, 16, 0x200001), 16, 16), retail_over, retail_at};
+  CHECK(RefusedText(co::CheckSplits(SynthSplits(), recs)) ==
+        "a/cat_over: body cat b.cat is 0x200001 bytes, over the split 0x200000 (a head part takes the rest) | "
+        "a/tpr_over: body tpr b.tpr is 0xA00001 bytes, over the split 0xA00000 (a head part takes the rest) | "
+        "r/T: body tpr b.tpr is 0xA00001 bytes, over the split 0xA00000 (a head part takes the rest)");
+}
+
+// part_over_remainder_refused: own part tpr 0x1400000 - 0xA00000 = 0xA00000 accepted, +1 refused; part cat 0x400000 -
+// 0x200000 = 0x200000 accepted, +1 refused. Against the whole budget instead, +1 would pass.
+static void TestPartOverRemainderRefused() {
+  std::printf("group: part_over_remainder_refused\n");
+  const std::vector<co::SplitRecord> recs = {
+      WithPart(Rec("p/tpr_at", 3, 16, 16), 0xA00000, 16), WithPart(Rec("p/tpr_over", 3, 16, 16), 0xA00001, 16),
+      WithPart(Rec("p/cat_at", 3, 16, 16), 16, 0x200000), WithPart(Rec("p/cat_over", 3, 16, 16), 16, 0x200001)};
+  CHECK(RefusedText(co::CheckSplits(SynthSplits(), recs)) ==
+        "p/cat_over: head part cat p.cat is 0x200001 bytes, over the room left 0x200000 | "
+        "p/tpr_over: head part tpr p.tpr is 0xA00001 bytes, over the room left 0xA00000");
+}
+
+// record_without_part_whole_budget: on a split character a record without a part gets the whole budget: body tpr
+// 0x1400000 accepted, 0x1400001 refused; cat 0x400000 accepted, 0x400001 refused. The same on a {0, 0} character.
+static void TestRecordWithoutPartWholeBudget() {
+  std::printf("group: record_without_part_whole_budget\n");
+  std::vector<co::SplitRecord> recs = {Rec("w/tpr_at", 3, 0x1400000, 16), Rec("w/tpr_over", 3, 0x1400001, 16),
+                                       Rec("w/cat_at", 3, 16, 0x400000), Rec("w/cat_over", 3, 16, 0x400001),
+                                       Rec("w/zero_at", 0, 0x1400000, 0x400000)};
+  for (co::SplitRecord& r : recs) r.without_part = true;
+  CHECK(RefusedText(co::CheckSplits(SynthSplits(), recs)) ==
+        "w/cat_over: body cat b.cat is 0x400001 bytes, over the whole budget 0x400000 | "
+        "w/tpr_over: body tpr b.tpr is 0x1400001 bytes, over the whole budget 0x1400000");
+}
+
+// Q5.3: a format 1 Leon own head does not ask for his split: alone it is refused "no room" and nothing is written; beside a
+// format 2 Leon outfit with a part it is checked against {0x1000000, 0x200000} (body tpr 0x1000000 accepted, 0x1000001
+// refused). Through Order, TableRows, SplitRecords and WriteSplitsAndCheck on a guest whose table is all {0, 0}.
+static void TestLeonOwnHeadRows() {
+  std::printf("group: leon_own_head_rows\n");
+  const Costume own_at = Sized(Own(8, "LA", "s", 950), 0x1000000, 0x200000);
+  const Costume own_over = Sized(Own(8, "LB", "s", 960), 0x1000001, 16);
+  {
+    SplitGuest g;
+    const Layout l = lib::Order({}, {Hold(own_at)});
+    const auto refused = co::WriteSplitsAndCheck(g.guest, l.SplitRecords(l.TableRows(TestHeads)));
+    CHECK(RefusedText(refused) == "s/LA: character 8 has no room for a head part");
+    CHECK(g.written.empty());
+  }
+  {
+    SplitGuest g;
+    const lib::CheckedOutfit glasses = HoldOutfit(8, "G", "d", {Pair("lg", 970)}, {NoneRow(), PartRow("gl", 980)});
+    const Layout l = lib::Order({}, {Hold(own_at), Hold(own_over)}, {glasses});
+    const auto refused = co::WriteSplitsAndCheck(g.guest, l.SplitRecords(l.TableRows(TestHeads)));
+    CHECK(RefusedText(refused) == "s/LB: body tpr b.tpr is 0x1000001 bytes, over the split 0x1000000 (a head part takes the rest)");
+    CHECK(g.written.size() == 8);
+  }
+}
+
+// SplitRecords' fields, one entry each: an own head (parts with sizes), a retail head (retail_part), a colour slot (no
+// record), an outfit with part, none and retail rows on a character with heads (all three flags, U bodies).
+static void TestSplitRecordsFields() {
+  std::printf("group: split_records_fields\n");
+  const lib::CheckedOutfit mix = HoldOutfit(5, "M", "d", {Pair("m0", 990), Pair("m1", 1000)},
+                                            {PartRow("mp", 1010), NoneRow(), RetailRow(1)});
+  const Layout l = lib::Order({Slot(Colour(5, "slot", 1020), -1, 300)},
+                              {Hold(Sized(Own(5, "O", "s", 1030), 7, 9)), Hold(HeadIdx(5, 1, "H", "s", 1040))}, {mix});
+  const std::vector<co::SplitRecord> r = l.SplitRecords(l.TableRows(TestHeads));
+  const bool shape = r.size() == 3;
+  CHECK(shape);
+  if (!shape) return;
+  CHECK(r[0].key == "s/O" && r[0].character == 5 && r[0].bodies.size() == 1 && r[0].bodies[0].tpr.size == 7 &&
+        r[0].bodies[0].cat.size == 9 && r[0].parts.size() == 1 && r[0].parts[0].tpr.name == "p.tpr" &&
+        r[0].parts[0].tpr.size == 100 && !r[0].retail_part && !r[0].without_part && !r[0].outfit_part);
+  CHECK(r[1].key == "s/H" && r[1].parts.empty() && r[1].retail_part && !r[1].without_part && !r[1].outfit_part);
+  CHECK(r[2].key == "d/M" && r[2].bodies.size() == 2 && r[2].bodies[1].tpr.name == "m1.tpr" && r[2].parts.size() == 1 &&
+        r[2].parts[0].cat.name == "mp.cat" && r[2].retail_part && r[2].without_part && r[2].outfit_part);
+}
+
 int main() {
+  TestOwnHeadOnUnsplitCharacterRefused();
+  TestBodyOverSplitRefused();
+  TestPartOverRemainderRefused();
+  TestRecordWithoutPartWholeBudget();
+  TestLeonOwnHeadRows();
+  TestSplitRecordsFields();
   TestV2PartNumberedOnce();
   TestV2RefusedTakesNoNumbers();
   TestV1NumbersUnchanged();

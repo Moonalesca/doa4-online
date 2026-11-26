@@ -84,6 +84,14 @@ struct Layout {
   // (a part's numbers; a retail:n row heads(character)[n], (0xFFFF, 0xFFFF) when n is not below that list's size; a none
   // row (0xFFFF, 0xFFFF)); its body and part fields hold record 0.
   std::vector<costumes::Extra> TableRows(const std::function<std::vector<HeadPair>(uint32_t)>& heads) const;
+
+  // The split check's records (costumes::WriteSplitsAndCheck, DOA2U Task 5): one per library costume or outfit of the list,
+  // in list order (colour slots take none), `rows` being this layout's TableRows. Key and character as the row's; bodies the
+  // entry's body files (an outfit's U bodies); a record's head part is read from its row: a part pair other than (0xFFFF,
+  // 0xFFFF) is the costume's own part (format 1 `own`, an outfit's `part` row: `parts` with the files' sizes) or a retail
+  // part (`retail_part`); (0xFFFF, 0xFFFF) sets `without_part` (none, retail on an empty list, format 1 head 0 there).
+  // `outfit_part`: an outfit with a `part` row. A row missing from `rows` (a shorter vector) gives that entry no record.
+  std::vector<costumes::SplitRecord> SplitRecords(const std::vector<costumes::Extra>& rows) const;
 };
 
 // D1: sorts `builtin` (the colour slots, held as given), `loaded` (each held) and `outfits` (each held) stably by
