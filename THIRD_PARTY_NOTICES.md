@@ -138,6 +138,18 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+### DOA2U import patch: the DOA2U costume runtime (used with its authors' permission)
+
+The DOA2U import patch for the community DOA4 recomp (its `README-DOA2U-IMPORT.txt`, dated 2026-11-04) by its
+authors: the runtime that draws imported DOA2U costumes (body bending, chains, arm roll, accessory, effect and
+material drawing). `src/doa2u_*.cpp` and `src/doa2u_*.h` are taken from it, each marked as third-party in its first
+line; DOA4 Online changed them to run on every platform it builds for and to load packages named by its costume
+library. The patch's replacement shaders are not stored here: `src/doa2u_material_shaders.h` and
+`src/doa2u_shadow_shaders.h` hold recipes that derive them at run time from the player's own DOA4 image, plus the
+authors' own changed bytes (`src/doa2u_shader_recipe.h`). The patch states no licence terms (its readme and `doa2u-import-patch.json` say nothing about them); its
+authors gave their permission to use this code in DOA4 Online builds (2026-11-25), and it is used with that
+permission, not under this repository's MIT licence.
+
 ### numpy (BSD 3-Clause)
 
 Copyright (c) 2005-2023, NumPy Developers. Upstream: https://github.com/numpy/numpy, tag v1.26.3. The swimsuit

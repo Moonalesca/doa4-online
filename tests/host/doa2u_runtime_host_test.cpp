@@ -1,0 +1,975 @@
+// Host test of the DOA2U runtime port (DOA2U phase 2, Task 1a): doa4::Sha256, doa4::doa2u::InstallPackages (package
+// files given by role, keyed by model hash, refused one by one, never throwing, at most once per process), the capture
+// switch, the "bound <name>" line, and the accessory angle store removed from doa2u::EmitAccessoryDraw.
+//
+// Built by run_doa2u_runtime_test.bat from src/doa2u_*.cpp and src/doa4_sha256.cpp, with the SDK's headers and the
+// real generated/default/dead_or_alive_4_init.h (PPCContext, REX_LOAD/REX_STORE, the guest function declarations).
+// Stand-ins, both in this test only:
+// - tests/host/doa2u_shim/rex/logging/macros.h replaces the SDK's log macros (whose functions live in the SDK library
+//   no host test links); each REXLOG_* call appends one formatted line to doa4_test_log::Lines().
+// - the guest functions the runtime calls (sub_82334FE8 and eight more) are defined below as counters; the runtime
+//   only calls them, so a counter shows a call was made and with which registers.
+// Guest memory is a reserved 4 GB range with the pages the fixtures use committed, so REX_LOAD/REX_STORE address it
+// exactly as the game's code does (base + guest address).
+//
+// InstallPackages latches once per process, so every case runs in its own child process (this program started again
+// with --case <name>); the parent adds up the children's counts and prints the summary line
+// "PASSED: N checks, 0 failures" or "FAILED: N checks, M failures". A child that ends without its CASE line (a crash, an
+// escaped exception) is a failure of that case.
+
+#include "generated/default/dead_or_alive_4_init.h"
+
+#include "../../src/doa2u_bridge.h"
+#include "../../src/doa2u_guest_accessory.h"
+#include "../../src/doa2u_guest_material.h"
+#include "../../src/doa2u_material_shaders.h"
+#include "../../src/doa2u_runtime.h"
+#include "../../src/doa2u_shader_recipe.h"
+#include "../../src/doa2u_shadow_shaders.h"
+#include "../../src/doa4_sha256.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <span>
+#include <string>
+#include <vector>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <process.h>
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+namespace fs = std::filesystem;
+using Bytes = std::vector<uint8_t>;
+using Hash = std::array<uint8_t, 32>;
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+#define CHECK(cond)                                         \
+  do {                                                      \
+    ++g_checks;                                             \
+    if (!(cond)) {                                          \
+      ++g_failures;                                         \
+      std::printf("FAIL line %d: %s\n", __LINE__, #cond);   \
+      std::fflush(stdout);                                  \
+    }                                                       \
+  } while (0)
+
+long long ProcessId() {
+#if defined(_WIN32)
+  return _getpid();
+#else
+  return getpid();
+#endif
+}
+
+// ---- guest stand-ins --------------------------------------------------------------------------------------------
+
+struct GuestCalls {
+  int accessory_draw = 0;  // sub_82334FE8
+  uint32_t accessory_r4 = 0;
+  uint64_t accessory_r5 = 0;
+  int pixel_shader = 0;   // sub_827517E8 (creates a pixel shader from the blob at r3)
+  int vertex_shader = 0;  // sub_82751AF0 (creates a vertex shader from the blob at r3)
+  int other = 0;          // every other guest function
+} g_guest;
+
+}  // namespace
+
+extern "C" REX_FUNC(sub_82334FE8) {
+  ++g_guest.accessory_draw;
+  g_guest.accessory_r4 = ctx.r4.u32;
+  g_guest.accessory_r5 = ctx.r5.u64;
+}
+extern "C" REX_FUNC(sub_82335418) { ++g_guest.other; }
+extern "C" REX_FUNC(sub_82377B18) { ++g_guest.other; }
+extern "C" REX_FUNC(sub_82377EE0) { ++g_guest.other; }
+// The shader creators answer a non-zero handle (r3 keeps the blob's address), as the game's do on success.
+extern "C" REX_FUNC(sub_827517E8) { ++g_guest.pixel_shader; }
+extern "C" REX_FUNC(sub_82751AF0) { ++g_guest.vertex_shader; }
+extern "C" REX_FUNC(sub_82768738) { ++g_guest.other; }
+extern "C" REX_FUNC(sub_827687A8) { ++g_guest.other; }
+extern "C" REX_FUNC(sub_8277EA38) { ++g_guest.other; }
+
+namespace {
+
+// Guest addresses of the fixtures (all inside committed pages).
+constexpr uint32_t kResource = 0x00100000;   // the model's "XPR2" resource, kModelBytes long
+constexpr uint32_t kModel = 0x00200000;      // a model object: its first word points at the resource
+constexpr uint32_t kModel2 = 0x00200100;     // a second model object over the same resource
+constexpr uint32_t kHolder = 0x00300000;     // holder: its first word is the model object
+constexpr uint32_t kOwner = 0x00400000;      // accessory owner: +0x38708 = holder (part 0)
+constexpr uint32_t kDescriptor = 0x00500000; // kind-0 accessory descriptor
+constexpr uint32_t kStack = 0x00608000;      // guest stack pointer r1
+constexpr uint32_t kSharedMatrix = 0x8319F2C0;  // the shared matrix EmitAccessoryDraw saves and restores
+constexpr uint32_t kModelBytes = 4096;
+
+uint8_t* Guest() {
+  static uint8_t* base = [] {
+#if defined(_WIN32)
+    auto* b = static_cast<uint8_t*>(VirtualAlloc(nullptr, size_t(1) << 32, MEM_RESERVE, PAGE_READWRITE));
+    if (b) {
+      if (!VirtualAlloc(b + 0x00100000, 0x00600000, MEM_COMMIT, PAGE_READWRITE)) b = nullptr;
+      // the whole image range 0x82000000..0x83600000 (zeros unless a case loads DOA4_TEST_IMAGE), which also holds
+      // the shared matrix at 0x8319F2C0
+      else if (!VirtualAlloc(b + 0x82000000, 0x01600000, MEM_COMMIT, PAGE_READWRITE)) b = nullptr;
+    }
+#else
+    void* p = mmap(nullptr, size_t(1) << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    auto* b = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
+#endif
+    if (!b) {
+      std::printf("FAIL: cannot reserve guest memory\n");
+      std::fflush(stdout);
+      std::exit(3);
+    }
+    return b;
+  }();
+  return base;
+}
+
+void Put32(uint32_t address, uint32_t value) {
+  uint8_t* base = Guest();
+  REX_STORE_U32(address, value);
+}
+
+// The resource the binding hook hashes: "XPR2", then two big-endian sizes whose sum + 12 is kModelBytes, then filler.
+Hash BuildResource() {
+  uint8_t* base = Guest();
+  for (uint32_t i = 12; i < kModelBytes; ++i) base[kResource + i] = uint8_t(i * 7 + 3);
+  Put32(kResource, 0x58505232);
+  Put32(kResource + 4, 2048);
+  Put32(kResource + 8, kModelBytes - 12 - 2048);
+  return doa4::Sha256(std::span<const uint8_t>(base + kResource, kModelBytes));
+}
+
+// Drives the bind hook the way the game's sub_8277E158 wrapper will: entry, then exit with r3 = 1.
+void Bind(uint32_t model) {
+  uint8_t* base = Guest();
+  Put32(model, kResource);
+  PPCContext ctx{};
+  {
+    doa4::SurfaceBindingScope scope(ctx, base, model, kResource);
+    ctx.r3.u64 = 1;
+  }
+}
+
+// ---- log reading ------------------------------------------------------------------------------------------------
+
+int CountLines(const std::string& needle) {
+  int n = 0;
+  for (const auto& line : doa4_test_log::Lines())
+    if (line.find(needle) != std::string::npos) ++n;
+  return n;
+}
+int CountExact(const std::string& text) {
+  return int(std::count(doa4_test_log::Lines().begin(), doa4_test_log::Lines().end(), text));
+}
+void DumpLog() {
+  for (const auto& line : doa4_test_log::Lines()) std::printf("  log: %s\n", line.c_str());
+  std::fflush(stdout);
+}
+
+// ---- package file builders (synthetic bytes, laid out as src/doa2u_runtime.cpp ReadPackage and its readers read) --
+
+void Le32(Bytes& b, uint32_t v) {
+  for (int i = 0; i < 4; ++i) b.push_back(uint8_t(v >> (8 * i)));
+}
+void F32(Bytes& b, float f) { Le32(b, std::bit_cast<uint32_t>(f)); }
+void Append(Bytes& b, std::span<const uint8_t> s) { b.insert(b.end(), s.begin(), s.end()); }
+void Magic(Bytes& b, const char (&m)[9]) { b.insert(b.end(), m, m + 8); }
+
+constexpr uint32_t kNone = 0xFFFFFFFFu;
+
+// doa2u_surface.cpp ReadSurface, "D2SURF1": rigid objects (kind 0, no groups), `vertices` vertices each.
+Bytes SurfacePayload(const std::vector<uint32_t>& sources, uint32_t vertices) {
+  Bytes b;
+  Magic(b, "D2SURF1\0");
+  Le32(b, uint32_t(sources.size()));
+  for (uint32_t source : sources) {
+    for (uint32_t w : {source, 0u, 0u, 0u, vertices, 0u}) Le32(b, w);  // source, bone1, bone2, kind, vertices, groups
+    for (int i = 0; i < 30; ++i) F32(b, 0.0f);                             // 10 control vectors
+    for (uint32_t v = 0; v < vertices; ++v) {
+      for (float f : {float(v), 0.0f, 0.0f, 0.0f, 0.0f, 1.0f}) F32(b, f);  // position, normal
+    }
+  }
+  return b;
+}
+
+// doa2u_runtime.cpp ReadPackage, "D2LIVE2": model byte count at 8, model SHA-256 at 12..43, object count at 44,
+// payload size at 48; one 16-byte row (source, target, draw bone, vertices) and a neighbour count (0) per object.
+Bytes LiveSurface(const Hash& hash, const std::vector<uint32_t>& sources = {1, 2, 3, 4}, uint32_t vertices = 3) {
+  const Bytes payload = SurfacePayload(sources, vertices);
+  Bytes b;
+  Magic(b, "D2LIVE2\0");
+  Le32(b, kModelBytes);
+  Append(b, hash);
+  Le32(b, uint32_t(sources.size()));
+  Le32(b, uint32_t(payload.size()));
+  for (uint32_t i = 0; i < sources.size(); ++i) {
+    for (uint32_t w : {sources[i], i, 0u, vertices, 0u}) Le32(b, w);
+  }
+  Append(b, payload);
+  return b;
+}
+
+// doa2u_arm_roll.cpp ReadArmRoll, "D2ROLL2": two sides (upper 8/14, forearm 4/10, raw 30/31, aligned 26/27), no
+// shoulder or elbow (allowed in version 2), arm and forearm objects 1,2 and 3,4 of LiveSurface's default sources.
+Bytes ArmRoll(const Hash& hash, float upper_end = 1.0f) {
+  Bytes b;
+  Magic(b, "D2ROLL2\0");
+  Append(b, hash);
+  Le32(b, 2);
+  const uint32_t side[2][7] = {{8, 4, 30, 26, 1, 2, 2}, {14, 10, 31, 27, 3, 4, 4}};
+  for (const auto& s : side) {
+    for (uint32_t w : {s[0], s[1], s[2], s[3], kNone, kNone, s[4], s[5], s[6], kNone}) Le32(b, w);
+    F32(b, 0.0f);
+    F32(b, upper_end);
+    F32(b, 0.0f);
+    Le32(b, 1);      // one forearm piece
+    Le32(b, s[5]);   // the primary forearm
+    Le32(b, kNone);  // no native input
+  }
+  return b;
+}
+
+// "D2ACC1": one kind-0 rule (52-byte signature) for source object 1.
+Bytes Accessories(const Hash& hash, const Bytes& signature) {
+  Bytes b;
+  Magic(b, "D2ACC1\0\0");
+  Append(b, hash);
+  Le32(b, 1);
+  for (uint32_t w : {0u, 1u, uint32_t(signature.size())}) Le32(b, w);
+  Append(b, signature);
+  return b;
+}
+
+Hash FixedHash(uint8_t seed) {
+  Hash h;
+  for (int i = 0; i < 32; ++i) h[i] = uint8_t(seed + i * 13);
+  return h;
+}
+
+struct Scratch {
+  fs::path root;
+  explicit Scratch(const std::string& name)
+      : root(fs::temp_directory_path() / ("doa2u_rt_" + std::to_string(ProcessId()) + "_" + name)) {
+    fs::create_directories(root);
+  }
+  ~Scratch() {
+    std::error_code ec;
+    fs::remove_all(root, ec);  // this case's own folder, created above
+  }
+  fs::path Write(const std::string& rel, const Bytes& bytes) const {
+    const fs::path p = root / rel;
+    fs::create_directories(p.parent_path());
+    std::ofstream f(p, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    return p;
+  }
+};
+
+const char* RefusalOf(const doa4::doa2u::InstallResult& r, const std::string& name) {
+  for (const auto& [n, reason] : r.refused)
+    if (n == name) return reason.c_str();
+  return nullptr;
+}
+bool RefusedWith(const doa4::doa2u::InstallResult& r, const std::string& name, const std::string& reason_part) {
+  const char* reason = RefusalOf(r, name);
+  if (!reason) return false;
+  const bool ok = std::string(reason).find(reason_part) != std::string::npos;
+  if (!ok) std::printf("  %s refused with \"%s\", expected a reason containing \"%s\"\n", name.c_str(), reason, reason_part.c_str());
+  return ok;
+}
+
+// Installs without letting an exception out, so a throw is a failed check and not a lost run.
+doa4::doa2u::InstallResult InstallNoThrow(const std::vector<doa4::doa2u::PackageFiles>& list, bool* threw) {
+  *threw = false;
+  try {
+    return doa4::doa2u::InstallPackages(list);
+  } catch (const std::exception& e) {
+    std::printf("  InstallPackages threw: %s\n", e.what());
+  } catch (...) {
+    std::printf("  InstallPackages threw a non-std exception\n");
+  }
+  *threw = true;
+  return {};
+}
+
+struct HookSet {
+  void* p[10];
+  bool operator==(const HookSet&) const = default;
+};
+HookSet Hooks() {
+  return {{reinterpret_cast<void*>(doa4::surface_bind_hook), reinterpret_cast<void*>(doa4::surface_draw_hook),
+           reinterpret_cast<void*>(doa4::surface_destroy_hook), reinterpret_cast<void*>(doa4::surface_submit_hook),
+           reinterpret_cast<void*>(doa4::source_chain_hook), reinterpret_cast<void*>(doa4::source_grid_select_hook),
+           reinterpret_cast<void*>(doa4::source_grid_complete_hook),
+           reinterpret_cast<void*>(doa4::source_accessory_draw_hook), reinterpret_cast<void*>(doa4::source_material_hook),
+           reinterpret_cast<void*>(doa4::source_effect_hook)}};
+}
+int NullHooks() {
+  const auto h = Hooks();
+  return int(std::count(std::begin(h.p), std::end(h.p), nullptr));
+}
+
+std::string Hex(const Hash& h) {
+  static const char* digits = "0123456789abcdef";
+  std::string s;
+  for (uint8_t b : h) {
+    s += digits[b >> 4];
+    s += digits[b & 15];
+  }
+  return s;
+}
+std::string HexOf(const std::string& text) {
+  return Hex(doa4::Sha256(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(text.data()), text.size())));
+}
+
+// ---- cases ------------------------------------------------------------------------------------------------------
+
+void CaseSha256Vectors() {
+  // FIPS 180-2 appendix B vectors, and the empty string.
+  CHECK(HexOf("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  CHECK(HexOf("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  CHECK(HexOf("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+  CHECK(HexOf(std::string(1000000, 'a')) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+  // Padding edges (one block holds 55 message bytes with the length; 56..63 need a second block; 64 fills one):
+  // values from Python's hashlib (np_runs/d2u2/t1a/sha_vectors.out), not from the code under test.
+  const std::pair<int, const char*> edges[] = {
+      {55, "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"},
+      {56, "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"},
+      {57, "f13b2d724659eb3bf47f2dd6af1accc87b81f09f59f2b75e5c0bed6589dfe8c6"},
+      {63, "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"},
+      {64, "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"},
+      {65, "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"},
+      {119, "31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb"},
+      {120, "2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c"},
+  };
+  for (const auto& [n, hex] : edges) {
+    const bool ok = HexOf(std::string(size_t(n), 'a')) == hex;
+    if (!ok) std::printf("  sha256 of %d x 'a' differs\n", n);
+    CHECK(ok);
+  }
+}
+
+void CasePackageRolesParse() {
+  Scratch s("roles");
+  const Hash h = FixedHash(0x11);
+  doa4::doa2u::PackageFiles a;
+  a.name = "pkgA";
+  a.surface = s.Write("a/doa2u-surface.bin", LiveSurface(h));
+  a.arm_roll = s.Write("a/doa2u-arm-roll.bin", ArmRoll(h));
+  bool threw;
+  const auto r = InstallNoThrow({a}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(r.refused.empty());
+  CHECK(CountLines("DOA2U package loaded: pkgA objects=4") == 1);
+  CHECK(CountLines("no packages") == 0);
+  // Installed: every hook but the capture-only submit hook is set (no capture logs folder was given: captures off).
+  CHECK(NullHooks() == 1);
+  CHECK(doa4::surface_submit_hook == nullptr);
+  CHECK(doa4::surface_bind_hook != nullptr);
+  CHECK(doa4::source_accessory_draw_hook != nullptr);
+  CHECK(CountLines("captures=false") == 1);
+  if (g_failures) DumpLog();
+}
+
+void CaseBadPackageRefusedNotThrown() {
+  Scratch s("bad");
+  const Hash hg = FixedHash(0x21), h1 = FixedHash(0x31), h2 = FixedHash(0x41), h3 = FixedHash(0x51), h4 = FixedHash(0x61);
+  doa4::doa2u::PackageFiles good{.name = "good", .surface = s.Write("g/s.bin", LiveSurface(hg))};
+  good.arm_roll = s.Write("g/r.bin", ArmRoll(hg));
+  // B1: the arm-roll file carries another model's hash.
+  doa4::doa2u::PackageFiles b1{.name = "b1_hash", .surface = s.Write("b1/s.bin", LiveSurface(h1))};
+  b1.arm_roll = s.Write("b1/r.bin", ArmRoll(FixedHash(0x77)));
+  // B2: a surface file cut inside its 52-byte header.
+  Bytes cut = LiveSurface(h2);
+  cut.resize(40);
+  doa4::doa2u::PackageFiles b2{.name = "b2_truncated", .surface = s.Write("b2/s.bin", cut)};
+  // B3: both chain roles set (they are exclusive).
+  doa4::doa2u::PackageFiles b3{.name = "b3_two_chains", .surface = s.Write("b3/s.bin", LiveSurface(h3))};
+  b3.chains = s.Write("b3/c.bin", Bytes(44, 0));
+  b3.head_chains = s.Write("b3/h.bin", Bytes(44, 0));
+  // B4: an optional role named but its file missing.
+  doa4::doa2u::PackageFiles b4{.name = "b4_missing", .surface = s.Write("b4/s.bin", LiveSurface(h4))};
+  b4.arm_roll = s.root / "b4" / "no-such-file.bin";
+  bool threw;
+  const auto r = InstallNoThrow({b1, good, b2, b3, b4}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(r.refused.size() == 4);
+  CHECK(RefusalOf(r, "good") == nullptr);
+  CHECK(RefusedWith(r, "b1_hash", "Invalid arm roll package identity"));
+  CHECK(RefusedWith(r, "b2_truncated", "invalid live surface package"));
+  CHECK(RefusedWith(r, "b3_two_chains", "choose one source-chain allowlist"));
+  CHECK(RefusedWith(r, "b4_missing", "missing"));
+  CHECK(CountLines("DOA2U package loaded: good objects=4") == 1);
+  CHECK(CountLines("DOA2U package loaded:") == 1);
+  CHECK(doa4::surface_bind_hook != nullptr);
+  if (g_failures) DumpLog();
+}
+
+void CaseSameModelTwoNamesOnePackage() {
+  Scratch s("same");
+  const Hash h = BuildResource();
+  doa4::doa2u::PackageFiles a{.name = "pA", .surface = s.Write("a/s.bin", LiveSurface(h))};
+  a.arm_roll = s.Write("a/r.bin", ArmRoll(h));
+  doa4::doa2u::PackageFiles b{.name = "pB", .surface = s.Write("b/s.bin", LiveSurface(h))};  // same bytes, own folder
+  b.arm_roll = s.Write("b/r.bin", ArmRoll(h));
+  bool threw;
+  const auto r = InstallNoThrow({a, b}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(r.refused.empty());
+  CHECK(CountLines("DOA2U package loaded:") == 1);
+  Bind(kModel);
+  CHECK(CountLines("DOA2U surface bound: model=00200000") == 1);
+  CHECK(CountExact("INFO [doa4][DOA2U] bound pA, pB") == 1);  // NOT "bound pA" alone: every name maps to it
+  if (g_failures) DumpLog();
+}
+
+void CaseSameModelConflictingPackagesRefused() {
+  Scratch s("conflict");
+  const Hash h = FixedHash(0x13), h2 = FixedHash(0x23), hd = FixedHash(0x33);
+  // Group 1 (hash h): pA and pB equal (surface only), pC adds an arm-roll file -> all three refused.
+  doa4::doa2u::PackageFiles a{.name = "pA", .surface = s.Write("a/s.bin", LiveSurface(h))};
+  doa4::doa2u::PackageFiles b{.name = "pB", .surface = s.Write("b/s.bin", LiveSurface(h))};
+  doa4::doa2u::PackageFiles c{.name = "pC", .surface = s.Write("c/s.bin", LiveSurface(h))};
+  c.arm_roll = s.Write("c/r.bin", ArmRoll(h));
+  // Group 2 (hash h2): pE and pF both have an arm-roll file, with different bytes -> both refused.
+  doa4::doa2u::PackageFiles e{.name = "pE", .surface = s.Write("e/s.bin", LiveSurface(h2))};
+  e.arm_roll = s.Write("e/r.bin", ArmRoll(h2, 1.0f));
+  doa4::doa2u::PackageFiles f{.name = "pF", .surface = s.Write("f/s.bin", LiveSurface(h2))};
+  f.arm_roll = s.Write("f/r.bin", ArmRoll(h2, 2.0f));
+  // pD: another model, loads.
+  doa4::doa2u::PackageFiles d{.name = "pD", .surface = s.Write("d/s.bin", LiveSurface(hd))};
+  bool threw;
+  const auto r = InstallNoThrow({a, b, c, d, e, f}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(r.refused.size() == 5);
+  CHECK(RefusalOf(r, "pD") == nullptr);
+  for (const char* name : {"pA", "pB", "pC", "pE", "pF"}) {
+    const bool ok = RefusedWith(r, name, "different role files");
+    if (!ok) std::printf("  %s not refused as a conflict\n", name);
+    CHECK(ok);
+  }
+  CHECK(CountLines("DOA2U package loaded:") == 1);
+  CHECK(CountLines("DOA2U package loaded: pD ") == 1);
+  if (g_failures) DumpLog();
+}
+
+void CaseNoPackagesInert() {
+  bool threw;
+  const auto r = InstallNoThrow({}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 0);
+  CHECK(r.refused.empty());
+  CHECK(NullHooks() == 10);
+  CHECK(CountExact("INFO [doa4][DOA2U] no packages, native rendering active") == 1);
+  CHECK(CountLines("import runtime enabled") == 0);
+  if (g_failures) DumpLog();
+}
+
+void CaseSecondInstallRefused() {
+  Scratch s("second");
+  const Hash h = FixedHash(0x15), h2 = FixedHash(0x25);
+  doa4::doa2u::PackageFiles a{.name = "first", .surface = s.Write("a/s.bin", LiveSurface(h))};
+  doa4::doa2u::PackageFiles b{.name = "second", .surface = s.Write("b/s.bin", LiveSurface(h2))};
+  bool threw;
+  const auto r1 = InstallNoThrow({a}, &threw);
+  CHECK(!threw);
+  CHECK(r1.loaded == 1);
+  const HookSet before = Hooks();
+  const auto r2 = InstallNoThrow({b}, &threw);
+  CHECK(!threw);
+  CHECK(r2.loaded == 0);
+  CHECK(r2.refused.size() == 1);
+  CHECK(RefusedWith(r2, "second", "already installed"));
+  CHECK(Hooks() == before);
+  CHECK(CountLines("DOA2U package loaded:") == 1);
+  CHECK(CountLines("import runtime enabled") == 1);
+  // A second call with an empty list changes nothing either and does not claim "no packages".
+  const auto r3 = InstallNoThrow({}, &threw);
+  CHECK(!threw);
+  CHECK(r3.loaded == 0 && r3.refused.empty());
+  CHECK(CountLines("no packages") == 0);
+  CHECK(Hooks() == before);
+  if (g_failures) DumpLog();
+}
+
+// Fills the kind-0 accessory descriptor: bytes +18..+23 (the three angles the old code stored) hold a sentinel that no
+// angle store of an identity matrix (all angles 0) can leave, +144 holds an identity matrix, ownership points at
+// kOwner part 0, and +1 is non-zero so EmitAccessoryDraw does not return before the draw.
+void BuildDescriptor() {
+  uint8_t* base = Guest();
+  std::memset(base + kDescriptor, 0, 256);
+  base[kDescriptor + 0] = 0;
+  base[kDescriptor + 1] = 1;
+  base[kDescriptor + 2] = 5;
+  base[kDescriptor + 10] = 0x01;
+  base[kDescriptor + 11] = 0x23;  // r4 = u16 at +10 = 0x0123
+  const uint8_t sentinel[6] = {0xDE, 0xAD, 0xBE, 0xEF, 0x12, 0x34};
+  std::memcpy(base + kDescriptor + 18, sentinel, 6);
+  for (int k = 0; k < 16; ++k) Put32(kDescriptor + 144 + 4 * k, std::bit_cast<uint32_t>(k % 5 == 0 ? 1.0f : 0.0f));
+  Put32(kDescriptor + 128, kOwner);
+  Put32(kDescriptor + 132, 0);
+  Put32(kOwner + 0x38708, kHolder);
+  Put32(kHolder, kModel);
+}
+bool AnglesUntouched() {
+  const uint8_t sentinel[6] = {0xDE, 0xAD, 0xBE, 0xEF, 0x12, 0x34};
+  return std::memcmp(Guest() + kDescriptor + 18, sentinel, 6) == 0;
+}
+// The 52-byte kind-0 signature, laid out from the descriptor as doa2u_guest_accessory.cpp AccessorySignature reads it:
+// [1..3] = +2..+4, [4..27] = +36..+59, [28..39] = +64..+75, [44..49] = +12..+17, [50..51] = +10..+11.
+Bytes Kind0Signature() {
+  const uint8_t* d = Guest() + kDescriptor;
+  Bytes out(52, 0);
+  std::memcpy(out.data() + 1, d + 2, 3);
+  std::memcpy(out.data() + 4, d + 36, 24);
+  std::memcpy(out.data() + 28, d + 64, 12);
+  std::memcpy(out.data() + 44, d + 12, 6);
+  std::memcpy(out.data() + 50, d + 10, 2);
+  return out;
+}
+
+void CaseAccessoryAnglesNotWritten() {
+  uint8_t* base = Guest();
+  // (a) The unit that held the store: doa2u::EmitAccessoryDraw, kind 0, stage 0.
+  BuildDescriptor();
+  {
+    PPCContext ctx{};
+    ctx.r1.u64 = kStack;
+    doa4::doa2u::EmitAccessoryDraw(ctx, base, kDescriptor, 0, 0);
+    CHECK(ctx.r1.u64 == kStack);  // registers restored
+  }
+  CHECK(g_guest.accessory_draw == 1);  // positive control: the draw was reached, past where the store sat
+  CHECK(g_guest.accessory_r4 == 0x0123);
+  CHECK(AnglesUntouched());
+  // (b) The whole kind-0 stage-0 accessory scope: install a package with a matching kind-0 rule, bind the model, run
+  // doa4::SourceAccessoryScope (the bridge the game's sub_8233F8C8 wrapper will use).
+  Scratch s("accessory");
+  const Hash h = BuildResource();
+  BuildDescriptor();
+  doa4::doa2u::PackageFiles p{.name = "acc", .surface = s.Write("p/s.bin", LiveSurface(h))};
+  p.accessories = s.Write("p/a.bin", Accessories(h, Kind0Signature()));
+  bool threw;
+  const auto r = InstallNoThrow({p}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  Bind(kModel);
+  CHECK(CountLines("DOA2U surface bound: model=00200000") == 1);
+  {
+    PPCContext ctx{};
+    ctx.r1.u64 = kStack;
+    doa4::SourceAccessoryScope scope{ctx, base, kDescriptor, 0, 0};
+  }
+  CHECK(g_guest.accessory_draw == 2);  // positive control: the scope reached the draw
+  CHECK(AnglesUntouched());
+  CHECK(CountLines("accessory draw rejected") == 0);
+  if (g_failures) DumpLog();
+}
+
+void CaseBoundLoggedOncePerPackage() {
+  Scratch s("bound");
+  const Hash h = BuildResource();
+  doa4::doa2u::PackageFiles p{.name = "pkgB", .surface = s.Write("p/s.bin", LiveSurface(h))};
+  bool threw;
+  const auto r = InstallNoThrow({p}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(CountLines("[doa4][DOA2U] bound") == 0);  // nothing bound yet
+  Bind(kModel);
+  Bind(kModel2);
+  CHECK(CountLines("DOA2U surface bound: model=") == 2);  // both binds matched (so "once" is not vacuous)
+  CHECK(CountExact("INFO [doa4][DOA2U] bound pkgB") == 1);
+  if (g_failures) DumpLog();
+}
+
+void CaseCapturesOffWithoutSwitch() {
+  Scratch s("capoff");
+  const fs::path logs = s.root / "logs";
+  fs::create_directories(logs);
+  doa4::doa2u::SetCaptureLogsFolder(logs);
+  doa4::doa2u::PackageFiles p{.name = "cap", .surface = s.Write("p/s.bin", LiveSurface(FixedHash(0x17)))};
+  bool threw;
+  const auto r = InstallNoThrow({p}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(doa4::surface_submit_hook == nullptr);
+  CHECK(fs::is_empty(logs));
+  CHECK(CountLines("captures=false") == 1);
+  if (g_failures) DumpLog();
+}
+
+void CaseCapturesOnWithSwitch() {
+  Scratch s("capon");
+  const fs::path logs = s.root / "logs";
+  s.Write("logs/doa2u-capture.enabled", {});
+  doa4::doa2u::SetCaptureLogsFolder(logs);
+  doa4::doa2u::PackageFiles p{.name = "cap", .surface = s.Write("p/s.bin", LiveSurface(FixedHash(0x19)))};
+  bool threw;
+  const auto r = InstallNoThrow({p}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(doa4::surface_submit_hook != nullptr);
+  CHECK(fs::is_directory(logs / ("doa2u-surface-" + std::to_string(ProcessId()))));
+  CHECK(CountLines("captures=true") == 1);
+  if (g_failures) DumpLog();
+}
+
+// ---- fix round 1: shaders derived from the image, and the other role files' hash checks ---------------------------
+
+// A synthetic "image" inside committed guest memory: [kFakeImage, kFakeImageEnd), with a 64-byte source blob at
+// kFakeSource. No game bytes: the values are i*37+11.
+constexpr uint32_t kFakeImage = 0x00680000, kFakeImageEnd = 0x00681000, kFakeSource = 0x00680100;
+
+void BuildFakeImage() {
+  uint8_t* base = Guest();
+  std::memset(base + kFakeImage, 0, kFakeImageEnd - kFakeImage);
+  for (uint32_t i = 0; i < kFakeImageEnd - kFakeImage; ++i) base[kFakeImage + i] = uint8_t(i * 37 + 11);
+}
+Hash HashOf(std::span<const uint8_t> b) { return doa4::Sha256(b); }
+
+// Recipe: source bytes 0..19, then 3 literal bytes (the "edit" over source bytes 20..22), then source bytes 23..63.
+constexpr uint8_t kLiteral[3] = {0xA1, 0xB2, 0xC3};
+constexpr doa4::doa2u::ShaderPiece kPieces[] = {{kFakeSource, 20}, {0, 3}, {kFakeSource + 23, 41}};
+Bytes ExpectedBlob() {  // built from the source by applying the edit, independently of DeriveShader
+  const uint8_t* s = Guest() + kFakeSource;
+  Bytes b(s, s + 64);
+  b[20] = 0xA1;
+  b[21] = 0xB2;
+  b[22] = 0xC3;
+  return b;
+}
+doa4::doa2u::ShaderRecipe GoodRecipe() { return {"shader_good", kPieces, kLiteral, 64, HashOf(ExpectedBlob())}; }
+
+std::vector<uint8_t> DeriveNoThrow(const doa4::doa2u::ShaderRecipe& r, std::string* reason, bool* threw,
+                                   uint32_t begin = kFakeImage, uint32_t end = kFakeImageEnd) {
+  *threw = false;
+  try {
+    return doa4::doa2u::DeriveShader(Guest(), begin, end, r, reason);
+  } catch (...) {
+    *threw = true;
+  }
+  return {};
+}
+
+void CaseShaderDerivedFromImage() {
+  BuildFakeImage();
+  std::string reason = "unset";
+  bool threw;
+  const auto blob = DeriveNoThrow(GoodRecipe(), &reason, &threw);
+  CHECK(!threw);
+  CHECK(blob == ExpectedBlob());
+  CHECK(reason.empty());
+  // NOT the unedited source: the edit landed at bytes 20..22 only.
+  const uint8_t* s = Guest() + kFakeSource;
+  CHECK(blob.size() == 64 && !std::equal(blob.begin(), blob.end(), s));
+  CHECK(blob.size() == 64 && std::equal(blob.begin(), blob.begin() + 20, s) && std::equal(blob.begin() + 23, blob.end(), s + 23));
+}
+
+void CaseShaderHashMismatchRefused() {
+  BuildFakeImage();
+  auto bad = GoodRecipe();
+  bad.name = "shader_bad";
+  bad.sha256[5] ^= 0x01;
+  std::string reason, reason_good;
+  bool threw, threw_good;
+  const auto before = DeriveNoThrow(GoodRecipe(), &reason_good, &threw_good);
+  const auto blob = DeriveNoThrow(bad, &reason, &threw);
+  CHECK(!threw);
+  CHECK(blob.empty());  // never a partial blob
+  CHECK(reason.find("shader_bad") != std::string::npos && reason.find("SHA-256") != std::string::npos);
+  // The other recipe is unaffected, before and after the refusal.
+  const auto after = DeriveNoThrow(GoodRecipe(), &reason_good, &threw_good);
+  CHECK(!threw_good && before == ExpectedBlob() && after == ExpectedBlob());
+  // The image changed under a recipe (one source byte): refused the same way. The recipe (its SHA-256) is taken before
+  // the change.
+  const auto pinned = GoodRecipe();
+  Guest()[kFakeSource + 40] ^= 0xFF;
+  const auto changed = DeriveNoThrow(pinned, &reason, &threw);
+  CHECK(!threw && changed.empty() && reason.find("SHA-256") != std::string::npos);
+  if (g_failures) std::printf("  reason: %s\n", reason.c_str());
+}
+
+void CaseShaderRangeOutsideImageRefused() {
+  BuildFakeImage();
+  uint8_t* base = Guest();
+  // Pieces whose bytes exist in committed memory but lie outside [kFakeImage, kFakeImageEnd): each recipe's SHA-256 is
+  // that of the bytes there, so only the range check can refuse it.
+  struct Row {
+    const char* name;
+    uint32_t address, length;
+    bool accept;
+  } rows[] = {
+      {"past_end", kFakeImageEnd - 10, 20, false},   // runs 10 bytes past the end
+      {"at_end", kFakeImageEnd - 20, 20, true},      // ends exactly at the end: the last accepted range
+      {"before_begin", kFakeImage - 8, 16, false},   // starts 8 bytes before the image
+      {"at_begin", kFakeImage, 16, true},            // starts exactly at the beginning
+  };
+  for (const auto& row : rows) {
+    const doa4::doa2u::ShaderPiece piece[1] = {{row.address, row.length}};
+    const doa4::doa2u::ShaderRecipe r{row.name, piece, std::span<const uint8_t>(), row.length,
+                                      HashOf(std::span<const uint8_t>(base + row.address, row.length))};
+    std::string reason;
+    bool threw;
+    const auto blob = DeriveNoThrow(r, &reason, &threw);
+    const bool ok = !threw && (row.accept ? blob.size() == row.length && reason.empty()
+                                          : blob.empty() && reason.find(row.name) != std::string::npos &&
+                                                reason.find("outside the image") != std::string::npos);
+    if (!ok) std::printf("  row %s: size %zu reason \"%s\"\n", row.name, blob.size(), reason.c_str());
+    CHECK(ok);
+  }
+}
+
+// The real recipes on an image that is not DOA4's (zeros): each creator refuses by name, returns kShaderRefused, throws
+// nothing and never calls the guest's shader creation.
+void CaseShaderRefusalKeepsNative() {
+  uint8_t* base = Guest();
+  PPCContext ctx{};
+  ctx.r1.u64 = kStack;
+  bool threw = false;
+  uint32_t pixel = 0, vertex = 0;
+  try {
+    pixel = doa4::doa2u::CreateMaterialPixelShader(ctx, base, 1);
+    vertex = doa4::doa2u::CreateShadowVertexShader(ctx, base);
+  } catch (const std::exception& e) {
+    std::printf("  threw: %s\n", e.what());
+    threw = true;
+  }
+  CHECK(!threw);
+  CHECK(pixel == doa4::doa2u::kShaderRefused);
+  CHECK(vertex == doa4::doa2u::kShaderRefused);
+  CHECK(g_guest.pixel_shader == 0 && g_guest.vertex_shader == 0);
+  CHECK(CountLines("[doa4][DOA2U] shader material_shader_1 refused") == 1);
+  CHECK(CountLines("[doa4][DOA2U] shader shadow_vertex_0 refused") == 1);
+  CHECK(ctx.r1.u64 == kStack);
+  if (g_failures) DumpLog();
+}
+
+// With DOA4_TEST_IMAGE (a decrypted image of the player's own default.xex): load it at 0x82000000 and derive all five
+// real recipes, which must reproduce the patch's shaders (their SHA-256 pins). Without it: SKIPPED, no check counted.
+void CaseRealImageShaders() {
+  std::string path;
+#if defined(_WIN32)
+  char* value = nullptr;
+  size_t length = 0;
+  if (_dupenv_s(&value, &length, "DOA4_TEST_IMAGE") == 0 && value) path = value;
+  std::free(value);
+#else
+  if (const char* value = std::getenv("DOA4_TEST_IMAGE")) path = value;
+#endif
+  if (path.empty()) {
+    std::printf("SKIPPED (DOA4_TEST_IMAGE unset)\n");
+    return;
+  }
+  std::ifstream f(path, std::ios::binary);
+  Bytes image{std::istreambuf_iterator<char>(f), {}};
+  CHECK(image.size() == 0x01600000);
+  if (image.size() != 0x01600000) return;
+  uint8_t* base = Guest();
+  std::memcpy(base + 0x82000000, image.data(), image.size());
+  PPCContext ctx{};
+  ctx.r1.u64 = kStack;
+  int made = 0;
+  for (unsigned kind = 1; kind <= 4; ++kind) {
+    const auto* recipe = doa4::doa2u::MaterialShaderRecipe(kind);
+    std::string reason;
+    const auto blob = doa4::doa2u::DeriveShader(base, 0x82000000, 0x83600000, *recipe, &reason);
+    const bool ok = blob.size() == recipe->size && reason.empty();
+    if (!ok) std::printf("  %s: %s\n", recipe->name, reason.c_str());
+    CHECK(ok);
+    if (doa4::doa2u::CreateMaterialPixelShader(ctx, base, kind) != doa4::doa2u::kShaderRefused) ++made;
+  }
+  if (doa4::doa2u::CreateShadowVertexShader(ctx, base) != doa4::doa2u::kShaderRefused) ++made;
+  CHECK(made == 5);
+  CHECK(g_guest.pixel_shader == 4 && g_guest.vertex_shader == 1);
+  CHECK(CountLines("refused") == 0);
+  if (g_failures) DumpLog();
+}
+
+// The role files other than the arm roll, each carrying another model's hash: refused by name with that role's
+// reason. "all_roles" has the four files with the right hash and loads (the builders make valid files).
+Bytes HeadChains(const Hash& h) {
+  Bytes b;
+  Magic(b, "D2HEAD1\0");
+  Append(b, h);
+  Le32(b, 1);
+  Le32(b, 1);                       // rule source 1
+  b.insert(b.end(), 100, uint8_t(3));  // its 100-byte signature
+  return b;
+}
+Bytes Grids(const Hash& h) {
+  Bytes b;
+  Magic(b, "D2GRID1\0");
+  Append(b, h);
+  Le32(b, 1);
+  Le32(b, 1);  // rule source 1
+  Bytes header(56, 0);
+  header[5] = 1;   // object 1
+  header[6] = 1;   // columns
+  header[7] = 2;   // rows
+  header[14] = 1;  // flag bit 0
+  Append(b, header);
+  return b;
+}
+Bytes Materials(const Hash& h) {
+  Bytes b;
+  Magic(b, "D2MAT1\0\0");
+  Append(b, h);
+  Le32(b, 1);
+  Le32(b, 0);  // offset 0
+  Le32(b, 1);  // kind 1
+  return b;
+}
+
+void CaseRoleHashMismatchRefused() {
+  Scratch s("rolehash");
+  const Hash wrong = FixedHash(0x99);
+  const Bytes signature(52, 7);
+  const Hash h0 = FixedHash(0x1A);
+  doa4::doa2u::PackageFiles all{.name = "all_roles", .surface = s.Write("all/s.bin", LiveSurface(h0))};
+  all.head_chains = s.Write("all/h.bin", HeadChains(h0));
+  all.grids = s.Write("all/g.bin", Grids(h0));
+  all.accessories = s.Write("all/a.bin", Accessories(h0, signature));
+  all.materials = s.Write("all/m.bin", Materials(h0));
+  const Hash h1 = FixedHash(0x2A), h2 = FixedHash(0x3A), h3 = FixedHash(0x4A), h4 = FixedHash(0x5A);
+  doa4::doa2u::PackageFiles c{.name = "chains_hash", .surface = s.Write("c/s.bin", LiveSurface(h1))};
+  c.chains = s.Write("c/c.bin", HeadChains(wrong));
+  doa4::doa2u::PackageFiles g{.name = "grids_hash", .surface = s.Write("g/s.bin", LiveSurface(h2))};
+  g.grids = s.Write("g/g.bin", Grids(wrong));
+  doa4::doa2u::PackageFiles a{.name = "accessories_hash", .surface = s.Write("a/s.bin", LiveSurface(h3))};
+  a.accessories = s.Write("a/a.bin", Accessories(wrong, signature));
+  doa4::doa2u::PackageFiles m{.name = "materials_hash", .surface = s.Write("m/s.bin", LiveSurface(h4))};
+  m.materials = s.Write("m/m.bin", Materials(wrong));
+  bool threw;
+  const auto r = InstallNoThrow({c, g, all, a, m}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(r.refused.size() == 4);
+  CHECK(RefusalOf(r, "all_roles") == nullptr);
+  CHECK(CountLines("DOA2U package loaded: all_roles objects=4 source_chains=1 source_grid_terminals=1 source_accessories=1 source_materials=1") == 1);
+  CHECK(RefusedWith(r, "chains_hash", "head-chain package/resource mismatch"));
+  CHECK(RefusedWith(r, "grids_hash", "grid package/resource mismatch"));
+  CHECK(RefusedWith(r, "accessories_hash", "accessory package/resource mismatch"));
+  CHECK(RefusedWith(r, "materials_hash", "material package/resource mismatch"));
+  if (g_failures) DumpLog();
+}
+
+struct Case {
+  const char* name;
+  void (*run)();
+};
+const Case kCases[] = {
+    {"sha256_vectors", CaseSha256Vectors},
+    {"package_roles_parse", CasePackageRolesParse},
+    {"bad_package_refused_not_thrown", CaseBadPackageRefusedNotThrown},
+    {"same_model_two_names_one_package", CaseSameModelTwoNamesOnePackage},
+    {"same_model_conflicting_packages_refused", CaseSameModelConflictingPackagesRefused},
+    {"no_packages_inert", CaseNoPackagesInert},
+    {"second_install_refused", CaseSecondInstallRefused},
+    {"accessory_angles_not_written", CaseAccessoryAnglesNotWritten},
+    {"bound_logged_once_per_package", CaseBoundLoggedOncePerPackage},
+    {"captures_off_without_switch", CaseCapturesOffWithoutSwitch},
+    {"captures_on_with_switch", CaseCapturesOnWithSwitch},
+    {"shader_derived_from_image", CaseShaderDerivedFromImage},
+    {"shader_hash_mismatch_refused", CaseShaderHashMismatchRefused},
+    {"shader_range_outside_image_refused", CaseShaderRangeOutsideImageRefused},
+    {"shader_refusal_keeps_native", CaseShaderRefusalKeepsNative},
+    {"real_image_shaders", CaseRealImageShaders},
+    {"role_hash_mismatch_refused", CaseRoleHashMismatchRefused},
+};
+
+int RunCase(const std::string& name) {
+  for (const auto& c : kCases) {
+    if (name != c.name) continue;
+    try {
+      c.run();
+    } catch (const std::exception& e) {
+      std::printf("FAIL: case %s threw: %s\n", c.name, e.what());
+      ++g_failures;
+    }
+    std::printf("CASE %s checks=%d failures=%d\n", c.name, g_checks, g_failures);
+    std::fflush(stdout);
+    return g_failures ? 1 : 0;
+  }
+  std::printf("FAIL: no case named %s\n", name.c_str());
+  return 2;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc == 3 && std::string(argv[1]) == "--case") return RunCase(argv[2]);
+  const std::string exe = argv[0];
+  int checks = 0, failures = 0;
+  for (const auto& c : kCases) {
+    std::printf("== %s\n", c.name);
+    std::fflush(stdout);
+#if defined(_WIN32)
+    const std::string command = "\"\"" + exe + "\" --case " + c.name + " 2>&1\"";
+    FILE* pipe = _popen(command.c_str(), "r");
+#else
+    const std::string command = "'" + exe + "' --case " + c.name + " 2>&1";
+    FILE* pipe = popen(command.c_str(), "r");
+#endif
+    int child_checks = -1, child_failures = -1;
+    if (pipe) {
+      char line[4096];
+      const std::string tag = std::string("CASE ") + c.name + " checks=";
+      while (std::fgets(line, sizeof line, pipe)) {
+        std::fputs(line, stdout);
+        const std::string text = line;
+        const size_t f = text.find(" failures=");
+        if (text.rfind(tag, 0) == 0 && f != std::string::npos) {
+          child_checks = std::atoi(text.c_str() + tag.size());
+          child_failures = std::atoi(text.c_str() + f + 10);
+        }
+      }
+    }
+#if defined(_WIN32)
+    const int status = pipe ? _pclose(pipe) : -1;
+#else
+    const int status = pipe ? pclose(pipe) : -1;
+#endif
+    ++checks;  // the case ran to its CASE line, and its exit status agrees with its count
+    if (child_checks < 0) {
+      std::printf("FAIL: case %s ended without its CASE line (exit status %d)\n", c.name, status);
+      ++failures;
+      continue;
+    }
+    if ((child_failures == 0) != (status == 0)) {
+      std::printf("FAIL: case %s exit status %d disagrees with failures=%d\n", c.name, status, child_failures);
+      ++failures;
+    }
+    checks += child_checks;
+    failures += child_failures;
+  }
+  if (failures == 0)
+    std::printf("PASSED: %d checks, 0 failures\n", checks);
+  else
+    std::printf("FAILED: %d checks, %d failures\n", checks, failures);
+  return failures == 0 ? 0 : 1;
+}

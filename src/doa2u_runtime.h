@@ -1,0 +1,35 @@
+// Third-party code: DOA2U import patch (2026-11-04), used in DOA4 Online with its authors' permission; see THIRD_PARTY_NOTICES.md.
+#pragma once
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+namespace doa4::doa2u {
+// One costume's DOA2U package, its files named by role (the start-up check finds them; the runtime never scans a
+// folder). `chains` and `head_chains` are exclusive. `eyes` is Task 9's role and is not read yet.
+struct PackageFiles {
+  std::string name;
+  std::filesystem::path surface;
+  std::optional<std::filesystem::path> arm_roll, chains, head_chains, grids, accessories, materials, eyes;
+};
+// loaded: the number of distinct packages installed (entries naming one model with equal role-file bytes count once).
+// refused: (name, reason) for every entry not installed.
+struct InstallResult {
+  int loaded = 0;
+  std::vector<std::pair<std::string, std::string>> refused;
+};
+// Where captures may go: the user data `logs` folder. Captures are on only when `<logs>/doa2u-capture.enabled`
+// exists at InstallPackages; they are written under `<logs>/doa2u-surface-<process id>`. Not called: captures off.
+// Call before InstallPackages.
+void SetCaptureLogsFolder(const std::filesystem::path& logs);
+// Reads and checks every package, keyed by model hash (the SHA-256 and byte count of the converted .tpr, read from
+// the surface file; every role file carries the same hash). A package whose file is missing or fails a check is
+// refused alone, with its name and the reason; an equal model hash with different role files refuses every entry of
+// that model. Never throws. Runs at most once per process: a later call refuses every entry "already installed" and
+// changes nothing. With nothing installed every hook stays null (native rendering).
+InstallResult InstallPackages(const std::vector<PackageFiles>& packages);
+}  // namespace doa4::doa2u
+namespace doa4 {
+void ReportDoa2uSurface();
+}

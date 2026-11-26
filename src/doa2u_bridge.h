@@ -1,0 +1,65 @@
+// Third-party code: DOA2U import patch (2026-11-04), used in DOA4 Online with its authors' permission; see THIRD_PARTY_NOTICES.md.
+#pragma once
+#include <cstdint>
+#include <exception>
+
+// Maintained-source insertion points. Ordinary executables leave these null;
+// the opt-in surface executable installs them before guest threads start.
+struct PPCContext;
+namespace doa4 {
+using SurfaceBindHook = void (*)(PPCContext&, uint8_t*, uint32_t, uint32_t, bool);
+using SurfaceDrawHook = void (*)(PPCContext&, uint8_t*, uint32_t, uint32_t);
+using SurfaceDestroyHook = void (*)(uint32_t);
+using SurfaceSubmitHook = void (*)(PPCContext&, uint8_t*, uint32_t, uint32_t);
+using SourceChainHook = bool (*)(PPCContext&, uint8_t*, uint32_t, bool);
+using SourceGridSelectHook = uint64_t (*)(uint8_t*, uint32_t);
+using SourceGridCompleteHook = void (*)(PPCContext&, uint8_t*, uint32_t, uint32_t, uint64_t);
+using SourceAccessoryDrawHook = void (*)(PPCContext&, uint8_t*, uint32_t, uint32_t, uint32_t);
+using SourceMaterialHook = void (*)(PPCContext&,uint8_t*,uint32_t);
+using SourceEffectHook = bool (*)(PPCContext&,uint8_t*,uint32_t,uint32_t);
+inline SurfaceBindHook surface_bind_hook = nullptr;
+inline SurfaceDrawHook surface_draw_hook = nullptr;
+inline SurfaceDestroyHook surface_destroy_hook = nullptr;
+inline SurfaceSubmitHook surface_submit_hook = nullptr;
+inline SourceChainHook source_chain_hook = nullptr;
+inline SourceGridSelectHook source_grid_select_hook = nullptr;
+inline SourceGridCompleteHook source_grid_complete_hook = nullptr;
+inline SourceAccessoryDrawHook source_accessory_draw_hook = nullptr;
+inline SourceMaterialHook source_material_hook = nullptr;
+inline SourceEffectHook source_effect_hook = nullptr;
+struct SourceMaterialScope {
+  PPCContext& context;uint8_t* base;uint32_t submesh;
+  int exception_depth=std::uncaught_exceptions();
+  ~SourceMaterialScope(){if(source_material_hook && std::uncaught_exceptions()==exception_depth)source_material_hook(context,base,submesh);}
+};
+struct SourceAccessoryScope {
+  PPCContext& context;uint8_t* base;uint32_t descriptor,kind,stage=0;
+  int exception_depth=std::uncaught_exceptions();
+  ~SourceAccessoryScope(){if(source_accessory_draw_hook && std::uncaught_exceptions()==exception_depth)source_accessory_draw_hook(context,base,descriptor,kind,stage);}
+};
+struct SourceGridScope {
+  PPCContext& context; uint8_t* base;
+  uint32_t descriptor, selector; uint64_t ticket;
+  int exception_depth=std::uncaught_exceptions();
+  bool completed=false;
+  SourceGridScope(PPCContext& c,uint8_t* b,uint32_t d,uint32_t s)
+      :context(c),base(b),descriptor(d),selector(s),
+       ticket(source_grid_select_hook?source_grid_select_hook(b,d):0) {}
+  ~SourceGridScope() {
+    if(completed && ticket && source_grid_complete_hook && std::uncaught_exceptions()==exception_depth)
+      source_grid_complete_hook(context,base,descriptor,selector,ticket);
+  }
+};
+struct SurfaceBindingScope {
+  PPCContext& context;
+  uint8_t* base;
+  uint32_t object, resource;
+  SurfaceBindingScope(PPCContext& c,uint8_t* b,uint32_t o,uint32_t r)
+      : context(c),base(b),object(o),resource(r) {
+    if(surface_bind_hook) surface_bind_hook(context,base,object,resource,true);
+  }
+  ~SurfaceBindingScope() {
+    if(surface_bind_hook) surface_bind_hook(context,base,object,resource,false);
+  }
+};
+}  // namespace doa4
