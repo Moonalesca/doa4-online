@@ -554,6 +554,8 @@ static void TestConnect() {
   if (!StartLobby(host, hs) || !StartLobby(joiner, js)) return;
   online::Status h0 = host.status();
   CHECK(h0.state == State::kOffline && !h0.is_host && h0.ping_samples == 0 && !h0.can_start);
+  // review I1: before any Pong Auto picks DelayFromRtt(-1) = 8, not the field's default 2 (pins the snapshot's setter)
+  CHECKF(h0.delay_auto_pick == 8, "delay_auto_pick %d before any Pong (want 8)", h0.delay_auto_pick);
   CHECKF(h0.port != 0 && h0.port == host.transport().port(), "port %u, transport %u", h0.port, host.transport().port());
   const int64_t t0 = NowUs();
   host.Host(0);
