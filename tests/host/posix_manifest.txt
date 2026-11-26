@@ -53,6 +53,7 @@ np_core | tests/host/np_core_host_test.cpp src/net/np_core.cpp |
 np_lanes | tests/host/np_lanes_host_test.cpp src/net/np_lanes_pure.cpp | -D_GLIBCXX_ASSERTIONS
 np_restart | tests/host/np_restart_host_test.cpp src/net/np_restart.cpp src/net/np_handoff.cpp src/net/np_rules.cpp src/net/np_wire.cpp src/doa4_tweaks.cpp | -D_GLIBCXX_ASSERTIONS
 np_rules | tests/host/np_rules_host_test.cpp src/net/np_rules.cpp src/net/np_wire.cpp | -D_GLIBCXX_ASSERTIONS
+np_slow_fps | tests/host/np_slow_fps_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 np_stage_wait | tests/host/np_stage_wait_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 np_start_rules | tests/host/np_start_rules_host_test.cpp src/net/np_start_rules.cpp | -D_GLIBCXX_ASSERTIONS
 np_title_mask | tests/host/np_title_mask_host_test.cpp | -D_GLIBCXX_ASSERTIONS
