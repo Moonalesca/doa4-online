@@ -106,8 +106,21 @@ static std::mutex g_upnp_mu;
 static doa4::np::upnp::Result g_upnp_result;  // what Get returns (the UPnP group sets a give-up)
 static int UpnpCalls() { return g_upnp_map + g_upnp_get + g_upnp_unmap + g_upnp_shutdown; }
 static int g_upnp_expected = 0;  // the calls the UPnP group made
+static doa4::np::upnp::Methods g_upnp_methods{false, false, false};  // the last MapAsync's methods (under g_upnp_mu)
+static void ClearMethods() {
+  std::lock_guard<std::mutex> lock(g_upnp_mu);
+  g_upnp_methods = {false, false, false};
+}
+static bool SameMethods(bool upnp, bool pcp, bool natpmp) {
+  std::lock_guard<std::mutex> lock(g_upnp_mu);
+  return g_upnp_methods.upnp == upnp && g_upnp_methods.pcp == pcp && g_upnp_methods.natpmp == natpmp;
+}
 namespace doa4::np::upnp {
-void MapAsync(uint16_t port) {
+void MapAsync(uint16_t port, Methods methods) {
+  {
+    std::lock_guard<std::mutex> lock(g_upnp_mu);
+    g_upnp_methods = methods;
+  }
   g_upnp_port = port;
   ++g_upnp_map;
 }
@@ -2658,26 +2671,68 @@ static void TestUpnpCalls() {
     online::Lobby l;
     const int m0 = g_upnp_map, u0 = g_upnp_unmap;
     if (!StartLobby(l, s, c)) return;
+    ClearMethods();
     l.Host(0);
     CHECK(WaitFor([&] { return g_upnp_map.load() == m0 + 1; }, 1000));
     CHECK(g_upnp_port.load() == l.status().port);
+    CHECK(SameMethods(true, true, true));  // PCP / NAT-PMP plan Task 2: the host may use the second step
     l.Stop();
     CHECK(g_upnp_unmap.load() == u0 + 1);
   }
   {
-    Side s("upnp_sess");
+    // the test switch DOA4_NP_PORTMAP=natpmp (net::Config::portmap): the host asks NAT-PMP only
+    Side s("upnp_lobby_natpmp");
     online::Lobby l;
+    net::Config cn = c;
+    cn.portmap = "natpmp";
+    const int m0 = g_upnp_map;
+    if (!StartLobby(l, s, cn)) return;
+    ClearMethods();
+    l.Host(0);
+    CHECK(WaitFor([&] { return g_upnp_map.load() == m0 + 1; }, 1000));
+    CHECK(SameMethods(false, false, true));
+    l.Stop();
+  }
+  for (const char* only : {"", "pcp"}) {
+    // SessionHandoff is a JOINER's hand-off: its session maps with UPnP only, whatever the test switch says
+    Side s(*only ? "upnp_sess_pcp" : "upnp_sess");
+    online::Lobby l;
+    net::Config cs = c;
+    cs.portmap = only;
     const int m0 = g_upnp_map, u0 = g_upnp_unmap;
     const handoff::Handoff h = SessionHandoff(DeadPort(), 0x77u);
     std::string e;
-    CHECKF(l.StartInSession(s.P(), c, h, nullptr, &e), "StartInSession: %s", e.c_str());
+    ClearMethods();
+    CHECKF(l.StartInSession(s.P(), cs, h, nullptr, &e), "StartInSession: %s", e.c_str());
     CHECKF(g_upnp_map.load() == m0 + 1 && g_upnp_port.load() == h.local_port, "session map calls %d, port %u (want %u)",
            g_upnp_map.load() - m0, g_upnp_port.load(), h.local_port);
+    CHECKF(SameMethods(true, false, false), "joiner session, portmap '%s'", only);
+    if (*only) {
+      l.Stop();
+      CHECK(g_upnp_unmap.load() == u0 + 1);
+      continue;
+    }
     // router advice (Task 3): the session process polls UPnP too (kUpnpPollMs), but writes no router line
     const int g0 = g_upnp_get;
     SleepMs(1200);
     CHECKF(g_upnp_get.load() >= g0 + 1, "the session process did not poll UPnP (%d Get calls in 1200 ms)", g_upnp_get.load() - g0);
     CHECKF(s.log.Count("[doa4][NET] router:") == 0, "a session process logged %d router lines", s.log.Count("[doa4][NET] router:"));
+    l.Stop();
+    CHECK(g_upnp_unmap.load() == u0 + 1);
+  }
+  {
+    // PCP / NAT-PMP plan Task 2 (design 4.8): the HOST's session process may use the second step
+    Side s("upnp_sess_host");
+    online::Lobby l;
+    const int m0 = g_upnp_map, u0 = g_upnp_unmap;
+    handoff::Handoff h = SessionHandoff(DeadPort(), 0x78u);
+    h.role = handoff::Role::kHost;
+    std::string e;
+    ClearMethods();
+    CHECKF(l.StartInSession(s.P(), c, h, nullptr, &e), "StartInSession: %s", e.c_str());
+    CHECKF(g_upnp_map.load() == m0 + 1 && g_upnp_port.load() == h.local_port, "host session map calls %d",
+           g_upnp_map.load() - m0);
+    CHECK(SameMethods(true, true, true));
     l.Stop();
     CHECK(g_upnp_unmap.load() == u0 + 1);
   }

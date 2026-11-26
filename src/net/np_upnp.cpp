@@ -4,8 +4,11 @@
 // thread instead of one thread per request; Shutdown capped at max_ms (the 5 s shutdown watchdog, #0321); the IGD
 // verdict kept in its own variable (DOA2U compared it after AddPortMapping had overwritten it); the renewal re-adds the
 // same mapping and retries (final review R2-I1). The router calls go through detail::Router (the host test's fake);
-// built with DOA4_UPNP_NO_MINIUPNPC (the host test) there is no miniupnpc router.
+// built with DOA4_UPNP_NO_MINIUPNPC (the host test) there is no miniupnpc router. PCP / NAT-PMP plan Task 2: the second
+// step (PCP, then NAT-PMP) after a UPnP failure, through detail::Gateway; the packets are np_portmap_pure's.
 #include "np_upnp.h"
+
+#include "np_rules.h"  // rules::IsPublicIpv4
 
 #if defined(_WIN32)
 #include <winsock2.h>
@@ -14,6 +17,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -88,24 +92,51 @@ std::string ErrorText(int r) {
 std::string ErrorText(int r) { return std::to_string(r); }
 #endif
 
+// Until np_gateway.cpp (plan Task 3) gives detail::RealGateway(), a null gateway finds none: the second step then ends
+// "no gateway found" and nothing dereferences null.
+class NoGateway final : public detail::Gateway {
+ public:
+  bool Find(const std::string&, portmap::Ipv4*, portmap::Ipv4*) override { return false; }
+  bool Open(const portmap::Ipv4&) override { return false; }
+  bool Send(const uint8_t*, size_t) override { return false; }
+  size_t Receive(uint8_t*, size_t, uint32_t, portmap::Ipv4*, uint16_t*) override { return 0; }
+  void Close() override {}
+  portmap::Nonce MakeNonce() override { return {}; }
+};
+
+struct Job {
+  uint16_t port = 0;  // 0 = unmap, else map that port
+  Methods methods;
+};
+
 // Shared between the callers and the worker. Allocated once and never freed: a worker still waiting on a slow router
 // when the process exits must not find this destroyed by static destructors.
 struct Shared {
   std::mutex mu;
   std::condition_variable cv;
-  std::deque<uint16_t> jobs;  // 0 = unmap, else map that port
+  std::deque<Job> jobs;
   bool worker_running = false;  // a worker thread exists; it ends when no job is left
   Result res;
   detail::Router* router = nullptr;  // the test's; else the miniupnpc one
+  detail::Gateway* gateway = nullptr;  // the test's; else (Task 3) the real one
   detail::Timing timing;
   // ---- worker only (one worker at a time: worker_running is set and cleared under mu) ----
   bool have_session = false;  // Discover succeeded and no Forget since
   std::string lan;
   bool mapped = false;
-  bool leased = false;  // mapped with kLeaseSeconds (not the permanent fallback): renewed by the worker
+  bool leased = false;  // mapped with a lease (not UPnP's permanent fallback): renewed by the worker
   bool retrying = false;  // a renewal failed: the next attempt is at retry_due
   Steady::time_point mapped_at{}, lease_end{}, retry_due{};
   uint16_t mapped_port = 0;
+  Method method = Method::kNone;  // what holds mapped_port
+  // PCP / NAT-PMP: the gateway and this PC's address toward it (Find), the outside address (0.0.0.0 = unknown), the
+  // PCP nonce of the mapping (renewals and the delete reuse it), the outside port the router gave.
+  portmap::Ipv4 gw{}, self{}, external_addr{};
+  portmap::Nonce nonce{};
+  uint16_t external_port = 0;
+  // Per mapping: UPnP = timing.renew_ms / timing.lease_ms; PCP / NAT-PMP = RenewDelayMs(g) / g * 1000 with
+  // g = min(granted, kLeaseSeconds) (plan Deviation 5: 2^32-1, a static mapping, must not reach uint32 ms arithmetic).
+  uint32_t renew_ms = 0, lease_ms = 0;
 };
 
 Shared& S() {
@@ -121,9 +152,26 @@ detail::Router& R(Shared& s) {
   return *s.router;
 }
 
-// behind: Result::behind_router, set on every call (true only from DoMap's kOk behind another router).
+detail::Gateway& G(Shared& s) {
+  static NoGateway* none = new NoGateway;  // plan Task 3: detail::RealGateway() outside the host test
+  return s.gateway ? *s.gateway : *none;
+}
+
+bool PmHeld(const Shared& s) { return s.method == Method::kPcp || s.method == Method::kNatPmp; }
+const char* MethodName(Method m) { return m == Method::kPcp ? "PCP" : m == Method::kNatPmp ? "NAT-PMP" : "UPnP"; }
+
+// Every site that ends a mapping or fails one: no method, no outside port or address, no nonce.
+void ResetPm(Shared& s) {
+  s.method = Method::kNone;
+  s.external_port = 0;
+  s.external_addr = {};
+  s.nonce = {};
+}
+
+// behind: Result::behind_router; method, external_port: Result's; all three set on every call (true / non-kNone / non-0
+// only from a kOk).
 void SetResult(State state, const std::string* ext, const std::string* lan, const std::string& msg, bool lost = false,
-               bool behind = false) {
+               bool behind = false, Method method = Method::kNone, uint16_t external_port = 0) {
   Shared& s = S();
   std::lock_guard<std::mutex> lock(s.mu);
   s.res.state = state;
@@ -132,6 +180,8 @@ void SetResult(State state, const std::string* ext, const std::string* lan, cons
   s.res.message = msg;
   if (lost) ++s.res.lost;
   s.res.behind_router = behind;
+  s.res.method = method;
+  s.res.external_port = external_port;
 }
 
 void Forget(Shared& s) {
@@ -139,13 +189,320 @@ void Forget(Shared& s) {
   s.have_session = false;
 }
 
-// Unmap (or a map of another port): the only place a mapping is deleted.
+// ---- PCP / NAT-PMP (design 4.3, 4.5) ----
+
+// An unmap job (Unmap, Shutdown) is queued: the exchange in progress stops (plan Deviation 2). mu only for the look.
+bool UnmapQueued(Shared& s) {
+  std::lock_guard<std::mutex> lock(s.mu);
+  return std::any_of(s.jobs.begin(), s.jobs.end(), [](const Job& j) { return j.port == 0; });
+}
+
+uint32_t CeilMs(Steady::duration d) {
+  const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(d).count();
+  return us <= 0 ? 0u : uint32_t((us + 999) / 1000);
+}
+
+enum class Ex : uint8_t { kReply, kNone, kCancelled };
+
+// One exchange with the gateway: Open; the request sent at 0, pm_resend1_ms and pm_resend2_ms after the first send;
+// replies waited for until min(first send + pm_give_up_ms, cap_end) in Receive calls of at most 100 ms; Close. A
+// datagram counts only from gateway:5351 and when counts(p, n) (its parse is not kIgnore); anything else is dropped and
+// the wait goes on. Open or Send failing = no answer (no further sends). Before each send and after each Receive call a
+// queued unmap stops it (kCancelled). *sent: the request went out at least once.
+template <class Counts>
+Ex Exchange(Shared& s, const uint8_t* req, size_t n, Steady::time_point cap_end, bool* sent, Counts counts) {
+  *sent = false;
+  if (Steady::now() >= cap_end) return Ex::kNone;  // the protocol's cap is spent: no request that could go unseen
+  detail::Gateway& g = G(s);
+  if (!g.Open(s.gw)) return Ex::kNone;
+  const uint32_t at[3] = {0, s.timing.pm_resend1_ms, s.timing.pm_resend2_ms};
+  Steady::time_point first{}, end{};
+  size_t next = 0;  // the next of the three sends
+  Ex out = Ex::kNone;
+  uint8_t buf[1100];  // RFC 6887 7: the largest PCP message
+  for (;;) {
+    const auto now = Steady::now();
+    if (next > 0 && now >= end) break;  // given up: no answer
+    if (next < 3 && (next == 0 || now >= first + std::chrono::milliseconds(at[next]))) {
+      if (UnmapQueued(s)) {
+        out = Ex::kCancelled;
+        break;
+      }
+      if (next == 0) {
+        first = now;
+        end = (std::min)(first + std::chrono::milliseconds(s.timing.pm_give_up_ms), cap_end);
+      }
+      if (!g.Send(req, n)) break;
+      *sent = true;
+      ++next;
+      continue;
+    }
+    Steady::time_point until = end;
+    if (next < 3) until = (std::min)(until, first + std::chrono::milliseconds(at[next]));
+    const uint32_t wait = (std::min)(100u, CeilMs(until - now));
+    portmap::Ipv4 from{};
+    uint16_t from_port = 0;
+    const size_t got = g.Receive(buf, sizeof buf, wait, &from, &from_port);
+    if (UnmapQueued(s)) {
+      out = Ex::kCancelled;
+      break;
+    }
+    if (got > 0 && from == s.gw && from_port == portmap::kServerPort && counts(buf, got)) {
+      out = Ex::kReply;
+      break;
+    }
+  }
+  g.Close();
+  return out;
+}
+
+// A delete: one Open / Send, at most wait_ms of Receive (any datagram from gateway:5351 ends it), Close; no retries.
+void SendDelete(Shared& s, const uint8_t* req, size_t n, uint32_t wait_ms) {
+  detail::Gateway& g = G(s);
+  if (!g.Open(s.gw)) return;
+  if (g.Send(req, n)) {
+    const auto end = Steady::now() + std::chrono::milliseconds(wait_ms);
+    uint8_t buf[1100];
+    for (;;) {
+      const auto now = Steady::now();
+      if (now >= end) break;
+      portmap::Ipv4 from{};
+      uint16_t from_port = 0;
+      const size_t got = g.Receive(buf, sizeof buf, (std::min)(100u, CeilMs(end - now)), &from, &from_port);
+      if (got > 0 && from == s.gw && from_port == portmap::kServerPort) break;
+    }
+  }
+  g.Close();
+}
+
+// RFC 6887 15: a delete is the MAP with lifetime 0, the same nonce, suggested port 0 and suggested address 0.0.0.0.
+std::array<uint8_t, 60> PcpDeleteRequest(const Shared& s, uint16_t internal_port, const portmap::Nonce& nonce) {
+  portmap::PcpMap m;
+  m.client = s.self;
+  m.nonce = nonce;
+  m.internal_port = internal_port;
+  return portmap::PcpMapRequest(m);
+}
+
+// The held PCP / NAT-PMP mapping deleted (RFC 6886 3.4: NAT-PMP map with suggested port 0 and lifetime 0).
+void DeletePm(Shared& s) {
+  if (s.method == Method::kPcp) {
+    const auto d = PcpDeleteRequest(s, s.mapped_port, s.nonce);
+    SendDelete(s, d.data(), d.size(), s.timing.pm_delete_wait_ms);
+  } else {
+    const auto d = portmap::NatPmpMapRequest(s.mapped_port, 0, 0);
+    SendDelete(s, d.data(), d.size(), s.timing.pm_delete_wait_ms);
+  }
+}
+
+// Unmap (or a map of another port, or of the same port held by PCP / NAT-PMP): the only place a mapping is deleted.
 void DeleteMapping(Shared& s) {
-  if (s.mapped && s.have_session) R(s).Delete(s.mapped_port);
+  if (s.mapped) {
+    if (PmHeld(s)) {
+      DeletePm(s);
+    } else if (s.have_session) {
+      R(s).Delete(s.mapped_port);
+    }
+  }
   s.mapped = false;
   s.leased = false;
   s.retrying = false;
+  ResetPm(s);
   Forget(s);
+}
+
+std::string OpenedText(Method m, uint16_t want, uint16_t q, bool behind) {
+  const std::string p = std::to_string(want);
+  const std::string via = std::string(" opened on the router via ") + MethodName(m);
+  if (behind) {
+    return "UDP " + p + via + ", but it sits behind another router (no public address). Use the LAN code, or "
+                              "Tailscale/ZeroTier.";
+  }
+  if (q == want) return "UDP " + p + via + ".";
+  return "UDP " + p + via + " as outside port " + std::to_string(q) + ".";
+}
+
+// The Result of the held PCP / NAT-PMP mapping (kOk).
+void PublishPm(Shared& s) {
+  const bool have = s.external_addr != portmap::Ipv4{};
+  const std::string ext = have ? portmap::Ipv4Text(s.external_addr) : std::string();
+  const std::string lan = s.lan.empty() ? portmap::Ipv4Text(s.self) : s.lan;
+  const bool behind = !have || !rules::IsPublicIpv4(s.external_addr);
+  SetResult(State::kOk, &ext, &lan, OpenedText(s.method, s.mapped_port, s.external_port, behind), /*lost=*/false, behind,
+            s.method, s.external_port);
+}
+
+// A granted lifetime (seconds, > 0) as the mapping's renewal and lease (plan Deviation 5: clamped first).
+void SetLease(Shared& s, uint32_t granted_s, Steady::time_point now) {
+  const uint32_t g = (std::min)(granted_s, kLeaseSeconds);
+  s.renew_ms = RenewDelayMs(g);
+  s.lease_ms = g * 1000u;
+  s.mapped_at = now;
+  s.lease_end = now + std::chrono::milliseconds(s.lease_ms);
+}
+
+enum class Outcome : uint8_t { kMapped, kNoGateway, kNoAnswer, kRefused, kCancelled };
+struct StepEnd {
+  Outcome outcome = Outcome::kNoAnswer;
+  std::string refusal;  // kRefused: ReasonText, or "<M> granted no lifetime"
+};
+struct Grant {
+  Method method = Method::kNone;
+  uint16_t external_port = 0;
+  uint32_t lifetime_s = 0;
+  portmap::Ipv4 addr{};  // 0.0.0.0 = unknown
+  portmap::Nonce nonce{};
+};
+
+// The second step (design 4.2, 4.3): Find; PCP when asked; NAT-PMP after PCP's "unsupported version" (or directly when
+// PCP is not asked). PCP silent -> no answer, NAT-PMP not tried. Each protocol capped at pm_cap_ms from its start.
+StepEnd Step(Shared& s, uint16_t want, const Methods& methods, Grant* grant) {
+  if (!G(s).Find(s.lan, &s.gw, &s.self)) return {Outcome::kNoGateway, {}};
+  if (methods.pcp) {
+    const auto start = Steady::now();
+    portmap::PcpMap m;
+    m.client = s.self;
+    m.nonce = G(s).MakeNonce();
+    m.internal_port = want;
+    m.suggested_port = want;
+    m.lifetime_s = kLeaseSeconds;
+    const auto req = portmap::PcpMapRequest(m);
+    portmap::Parsed p;
+    bool sent = false;
+    const Ex ex = Exchange(s, req.data(), req.size(), start + std::chrono::milliseconds(s.timing.pm_cap_ms), &sent,
+                           [&](const uint8_t* b, size_t n) {
+                             p = portmap::ParsePcpReply(b, n, m);
+                             return p.kind != portmap::Reply::kIgnore;
+                           });
+    if (ex == Ex::kCancelled) {
+      if (sent) {  // plan Deviation 2: a grant arriving after the stop would stay on the router unseen
+        const auto d = PcpDeleteRequest(s, want, m.nonce);
+        SendDelete(s, d.data(), d.size(), 0);
+      }
+      return {Outcome::kCancelled, {}};
+    }
+    if (ex == Ex::kNone) return {Outcome::kNoAnswer, {}};
+    if (p.kind == portmap::Reply::kOk) {
+      if (p.lifetime_s == 0) return {Outcome::kRefused, "PCP granted no lifetime"};
+      *grant = {Method::kPcp, p.external_port, p.lifetime_s, p.have_ip ? p.external_ip : portmap::Ipv4{}, m.nonce};
+      return {Outcome::kMapped, {}};
+    }
+    if (p.kind == portmap::Reply::kRefused) {
+      std::string why = portmap::ReasonText(portmap::Proto::kPcp, p.result);
+      if (p.result == 2 && p.lifetime_s > 0) {  // plan Deviation 11
+        why += "; an earlier mapping of this port may still be held for up to " + std::to_string(p.lifetime_s) + " s";
+      }
+      return {Outcome::kRefused, why};
+    }
+    // kUnsupportedVersion: a NAT-PMP server (or an older PCP)
+    if (!methods.natpmp) return {Outcome::kRefused, portmap::ReasonText(portmap::Proto::kPcp, 1)};
+  }
+  // NAT-PMP: the public address, then the map, both under one cap
+  const auto cap_end = Steady::now() + std::chrono::milliseconds(s.timing.pm_cap_ms);
+  portmap::Parsed a;
+  bool sent = false;
+  const auto areq = portmap::NatPmpAddressRequest();
+  Ex ex = Exchange(s, areq.data(), areq.size(), cap_end, &sent, [&](const uint8_t* b, size_t n) {
+    a = portmap::ParseNatPmpAddressReply(b, n);
+    return a.kind != portmap::Reply::kIgnore;
+  });
+  if (ex == Ex::kCancelled) return {Outcome::kCancelled, {}};  // no map was sent
+  if (ex == Ex::kNone) return {Outcome::kNoAnswer, {}};
+  if (a.kind != portmap::Reply::kOk) return {Outcome::kRefused, portmap::ReasonText(portmap::Proto::kNatPmp, a.result)};
+  portmap::Parsed p;
+  const auto req = portmap::NatPmpMapRequest(want, want, kLeaseSeconds);
+  ex = Exchange(s, req.data(), req.size(), cap_end, &sent, [&](const uint8_t* b, size_t n) {
+    p = portmap::ParseNatPmpMapReply(b, n, want);
+    return p.kind != portmap::Reply::kIgnore;
+  });
+  if (ex == Ex::kCancelled) {
+    if (sent) {
+      const auto d = portmap::NatPmpMapRequest(want, 0, 0);
+      SendDelete(s, d.data(), d.size(), 0);
+    }
+    return {Outcome::kCancelled, {}};
+  }
+  if (ex == Ex::kNone) return {Outcome::kNoAnswer, {}};
+  if (p.kind != portmap::Reply::kOk) return {Outcome::kRefused, portmap::ReasonText(portmap::Proto::kNatPmp, p.result)};
+  if (p.lifetime_s == 0) return {Outcome::kRefused, "NAT-PMP granted no lifetime"};
+  *grant = {Method::kNatPmp, p.external_port, p.lifetime_s, a.external_ip, {}};
+  return {Outcome::kMapped, {}};
+}
+
+std::string OutcomeText(const StepEnd& e) {
+  switch (e.outcome) {
+    case Outcome::kNoGateway:
+      return "no gateway found";
+    case Outcome::kRefused:
+      return "refused (" + e.refusal + ")";
+    default:
+      return "no answer from the router";
+  }
+}
+
+// A PCP / NAT-PMP mapping renewed by one exchange of its own method (design 4.5; never UPnP, never the other
+// protocol): PCP with the same nonce, the assigned port and address as the suggestion (plan Deviation 12); NAT-PMP the
+// map alone. A failure goes the UPnP renewal's way: retried every retry_ms, given up at the lease's end.
+void RenewPm(Shared& s) {
+  const bool pcp = s.method == Method::kPcp;
+  const auto cap_end = Steady::now() + std::chrono::milliseconds(s.timing.pm_cap_ms);
+  portmap::Parsed p;
+  bool sent = false;
+  Ex ex;
+  if (pcp) {
+    portmap::PcpMap m;
+    m.client = s.self;
+    m.nonce = s.nonce;
+    m.internal_port = s.mapped_port;
+    m.suggested_port = s.external_port;
+    m.lifetime_s = kLeaseSeconds;
+    m.suggested_ip = s.external_addr;
+    const auto req = portmap::PcpMapRequest(m);
+    ex = Exchange(s, req.data(), req.size(), cap_end, &sent, [&](const uint8_t* b, size_t n) {
+      p = portmap::ParsePcpReply(b, n, m);
+      return p.kind != portmap::Reply::kIgnore;
+    });
+  } else {
+    const auto req = portmap::NatPmpMapRequest(s.mapped_port, s.external_port, kLeaseSeconds);
+    ex = Exchange(s, req.data(), req.size(), cap_end, &sent, [&](const uint8_t* b, size_t n) {
+      p = portmap::ParseNatPmpMapReply(b, n, s.mapped_port);
+      return p.kind != portmap::Reply::kIgnore;
+    });
+  }
+  if (ex == Ex::kCancelled) return;  // still held: the queued unmap deletes it at once
+  const auto now = Steady::now();
+  if (ex == Ex::kReply && p.kind == portmap::Reply::kOk && p.lifetime_s > 0) {
+    SetLease(s, p.lifetime_s, now);
+    s.retrying = false;
+    bool changed = p.external_port != s.external_port;
+    if (pcp && p.have_ip && p.external_ip != s.external_addr) changed = true;
+    s.external_port = p.external_port;
+    if (pcp && p.have_ip) s.external_addr = p.external_ip;
+    if (changed) PublishPm(s);
+    return;
+  }
+  const char* name = MethodName(s.method);
+  std::string why;
+  if (ex != Ex::kReply) {
+    why = "no answer from the router";
+  } else if (p.kind == portmap::Reply::kOk) {
+    why = std::string(name) + " granted no lifetime";
+  } else {
+    const auto proto = pcp ? portmap::Proto::kPcp : portmap::Proto::kNatPmp;
+    why = portmap::ReasonText(proto, p.kind == portmap::Reply::kUnsupportedVersion ? 1 : p.result);
+  }
+  if (now >= s.lease_end) {
+    const std::string port = std::to_string(s.mapped_port);
+    s.mapped = s.leased = s.retrying = false;
+    ResetPm(s);
+    SetResult(State::kFailed, nullptr, nullptr,
+              "The router's mapping of UDP " + port + " ran out and could not be renewed (" + name + ": " + why +
+                  "). Forward UDP " + port + " by hand, or play over Tailscale/ZeroTier.",
+              /*lost=*/true);
+    return;
+  }
+  s.retrying = true;
+  s.retry_due = (std::min)(now + std::chrono::milliseconds(s.timing.retry_ms), s.lease_end);
 }
 
 // A session on the gateway: "" or the failure message (the result is set by the caller).
@@ -169,46 +526,109 @@ std::string OpenSession(Shared& s, detail::Igd* igd, std::string* ext) {
   }
 }
 
-void DoMap(Shared& s, uint16_t want) {
-  if (s.mapped && s.mapped_port != want) DeleteMapping(s);  // another port's mapping: replaced (not a renewal)
-  detail::Igd igd = detail::Igd::kNoDevice;
-  std::string ext;
-  if (const std::string why = OpenSession(s, &igd, &ext); !why.empty()) {
-    s.mapped = s.leased = s.retrying = false;
-    SetResult(State::kFailed, nullptr, s.lan.empty() ? nullptr : &s.lan, why);
-    return;
-  }
-  const std::string lease = std::to_string(kLeaseSeconds);
-  int r = R(s).Add(want, s.lan, lease.c_str());  // never a delete first: an existing mapping of ours is simply refreshed
-  const bool leased = r != kOnlyPermanentLeases;
-  if (r == kOnlyPermanentLeases) r = R(s).Add(want, s.lan, kPermanent);
+// UPnP as before (design 4.1), then the second step when `methods` allows it and UPnP found no gateway (kNoDevice,
+// kNotIgd) or its Add was refused (any code); never on kDown, never after a UPnP success. While the step runs the
+// result stays kWorking (MapAsync set it).
+void DoMap(Shared& s, uint16_t want, const Methods& methods) {
+  // another port's mapping, or this port held by PCP / NAT-PMP (plan Deviation 7): replaced (not a renewal)
+  if (s.mapped && (s.mapped_port != want || PmHeld(s))) DeleteMapping(s);
+  const bool step = methods.pcp || methods.natpmp;
   const std::string port = std::to_string(want);
-  if (r != 0) {
-    s.mapped = s.leased = s.retrying = false;
-    SetResult(State::kFailed, ext.empty() ? nullptr : &ext, &s.lan,
-              "The router refused the port mapping (" + ErrorText(r) + "). Forward UDP " + port +
-                  " by hand, or play over Tailscale/ZeroTier.");
+  std::string upnp_why;                 // UPnP's failure message; the step's outcome is added to it
+  const std::string* fail_ext = nullptr;  // what UPnP's failure would have written (external_ip as UPnP left it)
+  const std::string* fail_lan = nullptr;
+  std::string ext;
+  if (methods.upnp) {
+    detail::Igd igd = detail::Igd::kNoDevice;
+    if (const std::string why = OpenSession(s, &igd, &ext); !why.empty()) {
+      s.mapped = s.leased = s.retrying = false;
+      ResetPm(s);
+      if (!step || (igd != detail::Igd::kNoDevice && igd != detail::Igd::kNotIgd)) {
+        SetResult(State::kFailed, nullptr, s.lan.empty() ? nullptr : &s.lan, why);
+        return;
+      }
+      upnp_why = why;
+      fail_lan = s.lan.empty() ? nullptr : &s.lan;
+    } else {
+      const std::string lease = std::to_string(kLeaseSeconds);
+      int r = R(s).Add(want, s.lan, lease.c_str());  // never a delete first: an existing mapping of ours is refreshed
+      const bool leased = r != kOnlyPermanentLeases;
+      if (r == kOnlyPermanentLeases) r = R(s).Add(want, s.lan, kPermanent);
+      if (r != 0) {
+        s.mapped = s.leased = s.retrying = false;
+        ResetPm(s);
+        const std::string why = "The router refused the port mapping (" + ErrorText(r) + "). Forward UDP " + port +
+                                " by hand, or play over Tailscale/ZeroTier.";
+        if (!step) {
+          SetResult(State::kFailed, ext.empty() ? nullptr : &ext, &s.lan, why);
+          return;
+        }
+        upnp_why = why;
+        fail_ext = ext.empty() ? nullptr : &ext;
+        fail_lan = &s.lan;
+      } else {
+        s.mapped = true;
+        s.leased = leased;
+        s.retrying = false;
+        s.method = Method::kUpnp;
+        s.external_port = want;
+        s.renew_ms = s.timing.renew_ms;
+        s.lease_ms = s.timing.lease_ms;
+        s.mapped_at = Steady::now();
+        s.lease_end = s.mapped_at + std::chrono::milliseconds(s.lease_ms);
+        s.mapped_port = want;
+        if (igd == detail::Igd::kPrivate || ext.empty()) {
+          SetResult(State::kOk, ext.empty() ? nullptr : &ext, &s.lan,
+                    "UDP " + port + " opened on the router, but it sits behind another router (no public address). Use "
+                                    "the LAN code, or Tailscale/ZeroTier.",
+                    /*lost=*/false, /*behind=*/true, Method::kUpnp, want);
+        } else {
+          SetResult(State::kOk, &ext, &s.lan, "UDP " + port + " opened on the router via UPnP.", /*lost=*/false,
+                    /*behind=*/false, Method::kUpnp, want);
+        }
+        return;
+      }
+    }
+  } else {
+    s.lan.clear();  // no UPnP session this time: no stale LAN hint for Find
+    if (!step) {     // not reachable from portmap::MethodsFor
+      SetResult(State::kFailed, nullptr, nullptr, "No way to open the port was asked (UPnP, PCP or NAT-PMP).");
+      return;
+    }
+  }
+  Grant grant;
+  const StepEnd e = Step(s, want, methods, &grant);
+  if (e.outcome == Outcome::kCancelled) return;  // the queued unmap resets the result
+  if (e.outcome == Outcome::kMapped) {
+    s.mapped = true;
+    s.leased = true;  // else the worker ends with nothing renewing it
+    s.retrying = false;
+    s.mapped_port = want;
+    s.method = grant.method;
+    s.external_port = grant.external_port;
+    s.external_addr = grant.addr;
+    s.nonce = grant.nonce;
+    SetLease(s, grant.lifetime_s, Steady::now());
+    PublishPm(s);
     return;
   }
-  s.mapped = true;
-  s.leased = leased;
-  s.retrying = false;
-  s.mapped_at = Steady::now();
-  s.lease_end = s.mapped_at + std::chrono::milliseconds(s.timing.lease_ms);
-  s.mapped_port = want;
-  if (igd == detail::Igd::kPrivate || ext.empty()) {
-    SetResult(State::kOk, ext.empty() ? nullptr : &ext, &s.lan,
-              "UDP " + port + " opened on the router, but it sits behind another router (no public address). Use the LAN "
-                              "code, or Tailscale/ZeroTier.",
-              /*lost=*/false, /*behind=*/true);
-  } else {
-    SetResult(State::kOk, &ext, &s.lan, "UDP " + port + " opened on the router via UPnP.");
+  s.mapped = s.leased = s.retrying = false;
+  ResetPm(s);
+  if (methods.upnp) {
+    SetResult(State::kFailed, fail_ext, fail_lan, upnp_why + " PCP / NAT-PMP: " + OutcomeText(e) + ".");
+  } else {  // plan Deviation 6: the test switch asked PCP / NAT-PMP only
+    SetResult(State::kFailed, nullptr, nullptr,
+              "PCP / NAT-PMP: " + OutcomeText(e) + ". Forward UDP " + port + " by hand, or play over Tailscale/ZeroTier.");
   }
 }
 
 // R2-I1: the same mapping added again (no delete). A failure is retried every retry_ms, the last attempt at the lease's
-// end; a failure at or after the lease's end gives up.
+// end; a failure at or after the lease's end gives up. A PCP / NAT-PMP mapping: RenewPm.
 void Renew(Shared& s) {
+  if (PmHeld(s)) {
+    RenewPm(s);
+    return;
+  }
   const std::string lease = std::to_string(kLeaseSeconds);
   int r = s.have_session ? R(s).Add(s.mapped_port, s.lan, lease.c_str()) : -1;
   if (r != 0) {  // the session may be stale (a router restart): a fresh one, then the same add
@@ -221,12 +641,13 @@ void Renew(Shared& s) {
   if (r == 0) {
     s.retrying = false;
     s.mapped_at = now;
-    s.lease_end = now + std::chrono::milliseconds(s.timing.lease_ms);
+    s.lease_end = now + std::chrono::milliseconds(s.lease_ms);
     return;
   }
   const std::string port = std::to_string(s.mapped_port);
   if (now >= s.lease_end) {
     s.mapped = s.leased = s.retrying = false;
+    ResetPm(s);
     Forget(s);
     SetResult(State::kFailed, nullptr, nullptr,
               "The router's mapping of UDP " + port + " ran out and could not be renewed (" + ErrorText(r) +
@@ -245,7 +666,8 @@ void Worker() {
 #endif
   Shared& s = S();
   for (;;) {
-    int job = -1;  // -1 = renew, 0 = unmap, else map that port
+    bool renew = false;
+    Job job;
     {
       std::unique_lock<std::mutex> lock(s.mu);
       bool end = false;
@@ -262,22 +684,25 @@ void Worker() {
           break;
         }
         // carry 2f: renew the lease before it runs out (a job arriving first is served first; Enqueue notifies)
-        const auto due = s.retrying ? s.retry_due : s.mapped_at + std::chrono::milliseconds(s.timing.renew_ms);
-        if (Steady::now() >= due) break;
+        const auto due = s.retrying ? s.retry_due : s.mapped_at + std::chrono::milliseconds(s.renew_ms);
+        if (Steady::now() >= due) {
+          renew = true;
+          break;
+        }
         s.cv.wait_until(lock, due);
       }
       if (end) break;
     }
-    if (job == 0) {
+    if (renew) {
+      Renew(s);
+    } else if (job.port == 0) {
       DeleteMapping(s);
       std::lock_guard<std::mutex> lock(s.mu);
       const uint32_t lost = s.res.lost;
       s.res = Result{};
       s.res.lost = lost;
-    } else if (job > 0) {
-      DoMap(s, uint16_t(job));
     } else {
-      Renew(s);
+      DoMap(s, job.port, job.methods);
     }
   }
 #if defined(_WIN32)
@@ -285,7 +710,7 @@ void Worker() {
 #endif
 }
 
-void Enqueue(uint16_t job) {
+void Enqueue(const Job& job) {
   Shared& s = S();
   std::lock_guard<std::mutex> lock(s.mu);
   s.jobs.push_back(job);
@@ -296,20 +721,22 @@ void Enqueue(uint16_t job) {
     s.worker_running = true;
   } catch (...) {
     s.jobs.pop_back();
-    if (job != 0) {
+    if (job.port != 0) {
       s.res.state = State::kFailed;
       s.res.message = "Could not start the UPnP thread.";
       s.res.behind_router = false;  // true only with kOk (this write bypasses SetResult)
+      s.res.method = Method::kNone;
+      s.res.external_port = 0;
     }
   }
 }
 
 }  // namespace
 
-void MapAsync(uint16_t port) {
+void MapAsync(uint16_t port, Methods methods) {
   if (port == 0) return;
-  SetResult(State::kWorking, nullptr, nullptr, "Asking the router to open the port (UPnP)...");
-  Enqueue(port);
+  SetResult(State::kWorking, nullptr, nullptr, "Asking the router to open the port...");
+  Enqueue(Job{port, methods});
 }
 
 Result Get() {
@@ -324,7 +751,7 @@ void Unmap() {
     std::lock_guard<std::mutex> lock(s.mu);
     if (s.res.state == State::kIdle && !s.worker_running) return;  // nothing mapped, nothing in flight
   }
-  Enqueue(0);
+  Enqueue(Job{});
 }
 
 void Shutdown(uint32_t max_ms) {
@@ -342,6 +769,10 @@ void SetRouterForTest(Router* router) {
 void SetTimingForTest(const Timing& timing) {
   std::lock_guard<std::mutex> lock(S().mu);
   S().timing = timing;
+}
+void SetGatewayForTest(Gateway* gateway) {
+  std::lock_guard<std::mutex> lock(S().mu);
+  S().gateway = gateway;
 }
 }  // namespace detail
 

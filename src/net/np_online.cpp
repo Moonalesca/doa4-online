@@ -44,6 +44,7 @@
 #include <utility>
 
 #include "../doa4_updater.h"  // its texts only: the updater itself is reached through Providers::updater
+#include "np_portmap_pure.h"  // portmap::MethodsFor
 #include "np_upnp.h"
 
 namespace doa4::np::online {
@@ -1376,7 +1377,7 @@ void Lobby::Impl::Apply(const Command& c, uint32_t now) {
       state = State::kHosting;
       if (cfg.upnp && !upnp_started) {
         upnp_started = true;
-        upnp::MapAsync(t.port());
+        upnp::MapAsync(t.port(), portmap::MethodsFor(true, cfg.portmap));
       }
       SetEvent("Hosting: give the other player your code.");
       return;
@@ -1682,7 +1683,7 @@ bool Lobby::StartInSession(Providers providers, const net::Config& transport, co
   if (m.cfg.upnp) {  // M-3: the session process maps its port again (the lobby's mapping went with the old process)
     std::lock_guard<std::mutex> lock(m.mu);
     m.upnp_started = true;
-    upnp::MapAsync(m.t.port());
+    upnp::MapAsync(m.t.port(), portmap::MethodsFor(m.is_host, m.cfg.portmap));  // design 4.8: a joiner's is UPnP only
   }
   m.LogNow("[doa4][NET] session process: port " + std::to_string(m.t.port()) + ", peer " + rules::EndpointText(h.peer) + ", " +
         (m.is_host ? "host" : "joiner"));

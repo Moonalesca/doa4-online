@@ -16,7 +16,7 @@ set "OUT=%NP_ONLINE_OUT%"
 set "N=%~dp0..\..\src\net"
 if not exist "%OUT%" mkdir "%OUT%"
 if exist "%OUT%\np_online_host_test.exe" del "%OUT%\np_online_host_test.exe"
-clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DNOMINMAX "%~dp0np_online_host_test.cpp" "%N%\np_online.cpp" "%N%\np_transport.cpp" "%N%\np_wire.cpp" "%N%\np_rules.cpp" "%N%\np_handoff.cpp" "%~dp0..\..\src\doa4_tweaks.cpp" /Fo"%OUT%\\" /Fe"%OUT%\np_online_host_test.exe" ws2_32.lib iphlpapi.lib
+clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DNOMINMAX "%~dp0np_online_host_test.cpp" "%N%\np_online.cpp" "%N%\np_transport.cpp" "%N%\np_wire.cpp" "%N%\np_rules.cpp" "%N%\np_handoff.cpp" "%N%\np_portmap_pure.cpp" "%~dp0..\..\src\doa4_tweaks.cpp" /Fo"%OUT%\\" /Fe"%OUT%\np_online_host_test.exe" ws2_32.lib iphlpapi.lib
 if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1
