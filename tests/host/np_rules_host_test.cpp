@@ -810,7 +810,8 @@ static void TestNat() {
     const std::string base =
         "Could not reach the host. Check that the host allows the game in Windows Firewall (Private AND Public networks)"
         " and has UPnP on the router, or forward UDP 7200 to the host's PC. Also check the code you entered (capital "
-        "letters matter). If it still fails, swap: let the other player host. If all of that is in place, a direct "
+        "letters matter). If it still fails, swap: you host, and the other player joins with your code. If all of that "
+        "is in place, a direct "
         "connection is not possible between your networks; relay arrives with lobbies.";
     CHECK(rules::ConnectTimeoutText(rules::Nat::kCone, 7200) == base);
     CHECK(rules::ConnectTimeoutText(rules::Nat::kSymmetric, 7200) == base + " (Your network changes ports per destination.)");
@@ -822,11 +823,11 @@ static void TestNat() {
     // the order the brief asks for: firewall, UPnP/forward, the code, the swap, the relay (each is found: a missing
     // one is npos, which no '<' before it can pass, and fw is checked against npos itself)
     const size_t fw = base.find("Windows Firewall"), up = base.find("UPnP"), code = base.find("check the code"),
-                 swap = base.find("swap: let the other player host"), relay = base.find("relay arrives");
+                 swap = base.find("swap: you host"), relay = base.find("relay arrives");
     CHECK(fw != std::string::npos && fw < up && up < code && code < swap && swap < relay);
     // ...and the code under test keeps that order (base is the test's own text)
     const std::string got = rules::ConnectTimeoutText(rules::Nat::kCone, 7200);
-    const size_t g_code = got.find("check the code"), g_swap = got.find("swap: let the other player host"),
+    const size_t g_code = got.find("check the code"), g_swap = got.find("swap: you host"),
                  g_relay = got.find("relay arrives");
     CHECK(g_code != std::string::npos && g_code < g_swap && g_swap < g_relay && g_relay != std::string::npos);
     // the host's waiting hint names the same causes, for this PC and its port (router outcome opened: today's text)
@@ -934,6 +935,10 @@ static void TestRouterAdvice() {
     CHECK(rules::RouterOf(f) == RouterOutcome::kWorking);
     // failed -> kNotOpened (failed_wins_over_opened_flags: opened false, behind true)
     f = {}; f.upnp_on = true; f.asked = true; f.failed = true; f.opened = false; f.behind_router = true;
+    CHECK(rules::RouterOf(f) == RouterOutcome::kNotOpened);
+    // final review F5: failed is read BEFORE opened (failed and opened both set, nothing else -> kNotOpened; a RouterOf
+    // that tests opened first answers kOpened here)
+    f = {}; f.upnp_on = true; f.asked = true; f.failed = true; f.opened = true;
     CHECK(rules::RouterOf(f) == RouterOutcome::kNotOpened);
     // opened && behind -> kBehindRouter
     f = {}; f.upnp_on = true; f.asked = true; f.opened = true; f.behind_router = true;

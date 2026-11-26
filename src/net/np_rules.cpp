@@ -435,7 +435,7 @@ std::string ConnectTimeoutText(Nat nat, uint16_t port) {
       "Could not reach the host. Check that the host allows the game in Windows Firewall (Private AND Public networks) "
       "and has UPnP on the router, or forward UDP " + std::to_string(port) + " to the host's PC.";
   text += " Also check the code you entered (capital letters matter).";  // a mistyped code can still be someone's code
-  text += " If it still fails, swap: let the other player host.";  // router advice: the other side's router may open
+  text += " If it still fails, swap: you host, and the other player joins with your code.";  // the joiner hosts instead
   text += " If all of that is in place, a direct connection is not possible between your networks; relay arrives with lobbies.";
   if (nat == Nat::kSymmetric) text += " (Your network changes ports per destination.)";
   return text;

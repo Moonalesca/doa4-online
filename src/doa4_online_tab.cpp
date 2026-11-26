@@ -239,7 +239,7 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
       toggle(kNoticeLabel),
       button("Open session logs"),
   };
-  // the notes this state shows (each drawn on its own line, unwrapped)
+  // the notes this state shows (each on its own line; event_line wraps but is still measured whole)
   for (const std::string* t : {&view.event_line, &view.diagnostics_line, &view.display_note, &view.session_note,
                                &view.code_note, &view.join_host_note}) {
     w.push_back(text(*t));

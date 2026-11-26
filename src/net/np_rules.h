@@ -64,8 +64,8 @@ const char* NatNote(Nat nat);
 // (port = the port of the code the joiner typed):
 //   "Could not reach the host. Check that the host allows the game in Windows Firewall (Private AND Public networks)
 //    and has UPnP on the router, or forward UDP <port> to the host's PC. Also check the code you entered (capital
-//    letters matter). If it still fails, swap: let the other player host. If all of that is in place, a direct
-//    connection is not possible between your networks; relay arrives with lobbies."
+//    letters matter). If it still fails, swap: you host, and the other player joins with your code. If all of that
+//    is in place, a direct connection is not possible between your networks; relay arrives with lobbies."
 // with " (Your network changes ports per destination.)" appended when this side is kSymmetric.
 std::string ConnectTimeoutText(Nat nat, uint16_t port);
 

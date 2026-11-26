@@ -167,6 +167,7 @@ static void TestRenewalGivesUp() {
   std::this_thread::sleep_for(std::chrono::milliseconds(400));
   CHECK(r.AddCount() == n);
   CHECK(upnp::Get().lost == lost0 + 1);
+  upnp::Shutdown(2000);  // final review F4: end while r lives, so the next group's Reset never reaches a destroyed fake
 }
 
 static void TestRenewalRecovers() {
@@ -210,8 +211,11 @@ static void TestOtherPortAndPermanent() {
   upnp::MapAsync(7203);
   CHECK(WaitFor([&] { return upnp::Get().state == upnp::State::kOk; }, 1000));
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
-  std::lock_guard<std::mutex> l(p.mu);
-  CHECKF(p.adds.size() == 2 && p.adds[1].lease == "0", "%zu adds", p.adds.size());
+  {
+    std::lock_guard<std::mutex> l(p.mu);
+    CHECKF(p.adds.size() == 2 && p.adds[1].lease == "0", "%zu adds", p.adds.size());
+  }
+  upnp::Shutdown(2000);  // final review F4: end while p lives (its Delete + Forget land on p, not on the next fake)
 }
 
 // Router advice, part 2: Result::behind_router is true only with kOk when the gateway's verdict was private or it gave
