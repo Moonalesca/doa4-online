@@ -169,6 +169,13 @@ static void pcp_reply_ok() {
   CHECK(p.kind == Reply::kOk);
   CHECKF(p.external_port == 7300, "port %u", p.external_port);
   CHECK(!p.have_ip);
+  // An IPv4-compatible address ::203.0.113.7 (bytes 44-53 zero, 54-55 not FF FF): ok, but not IPv4-mapped.
+  std::vector<uint8_t> compat = r;
+  compat[54] = 0;
+  compat[55] = 0;
+  p = ParsePcp(compat, BaseMap());
+  CHECK(p.kind == Reply::kOk);
+  CHECK(!p.have_ip);
 }
 
 static void pcp_reply_refused() {
@@ -236,9 +243,11 @@ static void pcp_reply_unsupported() {
   p = ParsePcp(v2, BaseMap());
   CHECK(p.kind == Reply::kUnsupportedVersion);
   CHECKF(p.result == 1, "result %u", p.result);
-  // Shorter than 4 bytes: dropped (RFC 6887 8.3).
+  // Shorter than 4 bytes: dropped (RFC 6887 8.3); exactly 4 is enough to read the version answer.
   p = ParsePcp(Hex("00 00 00"), BaseMap());
   CHECK(p.kind == Reply::kIgnore);
+  p = ParsePcp(Hex("00 00 00 01"), BaseMap());
+  CHECK(p.kind == Reply::kUnsupportedVersion);
   // Version 1 with result 1 but no R bit: dropped (RFC 6887 8.3: R clear is silently dropped).
   std::vector<uint8_t> v3 = v1;
   v3[1] = 0x01;
@@ -343,6 +352,10 @@ static void natpmp_reply_mismatch_ignored() {
   CHECK(ParseAddr(Hex("00 80 00 00 00 00 00 2A C6 33 64")).kind == Reply::kIgnore);    // 11 bytes
   CHECK(ParseAddr(Hex("00 81 00 00 00 00 00 2A C6 33 64 07")).kind == Reply::kIgnore); // a map reply's opcode
   CHECK(ParseAddr(Hex("00 00 00 01 00 00 00 2A C6 33 64 07")).kind == Reply::kIgnore); // no R bit
+  // A PCP server's UNSUPP_VERSION answer to our version-0 address request (24 bytes): not a NAT-PMP reply.
+  std::vector<uint8_t> pcp_answer = Hex("02 80 00 01");
+  pcp_answer.resize(24, 0);
+  CHECK(ParseAddr(pcp_answer).kind == Reply::kIgnore);
 }
 
 static void methods_for() {
@@ -384,8 +397,11 @@ static void proc_route_gateway() {
                                   "eth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n"
                                   "wlan0 00000000 01FEA8C0 0003 0 0 100 00000000 0 0 0\n");
   CHECK(g.has_value() && *g == (Ipv4{192, 168, 1, 1}));
-  // Flags 0001 (up, no gateway): no row counts.
+  // Flags 0001 (up, no gateway): no row counts (pins RTF_GATEWAY, 0x2).
   g = DefaultGatewayFromProcRoute(header + "eth0 00000000 0101A8C0 0001 0 0 600 00000000 0 0 0\n");
+  CHECK(!g.has_value());
+  // Flags 0002 (gateway, not up): no row counts (pins RTF_UP, 0x1).
+  g = DefaultGatewayFromProcRoute(header + "eth0 00000000 0101A8C0 0002 0 0 600 00000000 0 0 0\n");
   CHECK(!g.has_value());
   // Gateway 00000000: no row counts.
   g = DefaultGatewayFromProcRoute(header + "eth0 00000000 00000000 0003 0 0 600 00000000 0 0 0\n");

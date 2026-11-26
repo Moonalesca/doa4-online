@@ -1,7 +1,7 @@
 @echo off
 rem Builds and runs the PCP / NAT-PMP packet host test with clang-cl (no CMake): np_portmap_pure.cpp (request bytes,
 rem reply checks, reason texts, method choice, the Linux default-route read) under the test. Pure code: no socket, no
-rem Windows header. /std:c++20 so that the pure file's C++20 limit is checked by a build (the product builds at C++20).
+rem Windows header. /std:c++20: the product builds at C++23 (CMakeLists.txt:8); the runner holds the pure file to C++20.
 rem _MSVC_STL_HARDENING makes an out-of-range index fast-fail.
 rem NP_PORTMAP_OUT (optional) names the output folder; the mutation probes use it so that they never share one.
 setlocal
