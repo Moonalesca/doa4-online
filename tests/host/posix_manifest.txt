@@ -51,6 +51,7 @@ lagtrace | tests/host/lagtrace_host_test.cpp src/doa4_lagtrace.cpp |
 move_guard | tests/host/move_guard_host_test.cpp |
 np_core | tests/host/np_core_host_test.cpp src/net/np_core.cpp |
 np_lanes | tests/host/np_lanes_host_test.cpp src/net/np_lanes_pure.cpp | -D_GLIBCXX_ASSERTIONS
+np_portmap | tests/host/np_portmap_host_test.cpp src/net/np_portmap_pure.cpp | -D_GLIBCXX_ASSERTIONS
 np_restart | tests/host/np_restart_host_test.cpp src/net/np_restart.cpp src/net/np_handoff.cpp src/net/np_rules.cpp src/net/np_wire.cpp src/doa4_tweaks.cpp | -D_GLIBCXX_ASSERTIONS
 np_rules | tests/host/np_rules_host_test.cpp src/net/np_rules.cpp src/net/np_wire.cpp | -D_GLIBCXX_ASSERTIONS
 np_stage_wait | tests/host/np_stage_wait_host_test.cpp | -D_GLIBCXX_ASSERTIONS
