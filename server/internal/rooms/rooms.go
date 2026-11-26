@@ -190,24 +190,52 @@ func (t *Table) Settings() Config {
 	return t.cfg
 }
 
+// Why Create refused (deferred item R205 (2), review S4): the server counts
+// each under room_create_refused_<cause>. "" when it did not refuse.
+const (
+	CauseInRoom  = "in_room"  // status 5: the host is in a room
+	CauseTotal   = "total"    // status 2: MaxRooms rooms exist
+	CausePerAddr = "per_addr" // status 2: MaxPerAddr rooms from this address exist
+	CauseSid     = "sid"      // status 2: a live room has this sid
+	CauseToken   = "token"    // status 2: a live room holds the given token
+	CauseDraw    = "draw"     // status 2: no free token could be drawn
+)
+
 // Create makes a room hosted by host. given non-nil (ROOM_CREATE has_token 1)
 // makes the room take that token (plan D20); a token a live room holds is
 // refused. Statuses: 0, 2 (a limit, a sid or token a live room holds, or no
 // token could be drawn), 5 (host is in a room).
 func (t *Table) Create(host Member, addrKey string, sid [8]byte, pub, priv uint8, given *[16]byte, record, qos []byte) (token [16]byte, status uint8) {
+	token, status, _ = t.CreateWhy(host, addrKey, sid, pub, priv, given, record, qos)
+	return token, status
+}
+
+// CreateWhy is Create that also names the cause of a refusal (a Cause*
+// constant; "" on success). The checks run in this order: in_room, total,
+// per_addr, sid, then token or draw.
+func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv uint8, given *[16]byte, record, qos []byte) (token [16]byte, status uint8, cause string) {
 	t.mu.Lock()
 	if t.byPlayer[host.Number] != nil {
 		t.mu.Unlock()
-		return token, StatusInRoom
+		return token, StatusInRoom, CauseInRoom
 	}
-	if len(t.bySid) >= t.cfg.MaxRooms || t.perAddr[addrKey] >= t.cfg.MaxPerAddr || t.bySid[sid] != nil {
+	refuse := ""
+	switch {
+	case len(t.bySid) >= t.cfg.MaxRooms:
+		refuse = CauseTotal
+	case t.perAddr[addrKey] >= t.cfg.MaxPerAddr:
+		refuse = CausePerAddr
+	case t.bySid[sid] != nil:
+		refuse = CauseSid
+	}
+	if refuse != "" {
 		t.mu.Unlock()
-		return token, StatusRefused
+		return token, StatusRefused, refuse
 	}
 	if given != nil {
 		if t.byToken[*given] != nil {
 			t.mu.Unlock()
-			return token, StatusRefused
+			return token, StatusRefused, CauseToken
 		}
 		token = *given
 	} else {
@@ -220,7 +248,7 @@ func (t *Table) Create(host Member, addrKey string, sid [8]byte, pub, priv uint8
 		}
 		if !ok {
 			t.mu.Unlock()
-			return [16]byte{}, StatusRefused
+			return [16]byte{}, StatusRefused, CauseDraw
 		}
 	}
 	total := int(pub) + int(priv)
@@ -247,7 +275,7 @@ func (t *Table) Create(host Member, addrKey string, sid [8]byte, pub, priv uint8
 	snap := t.changed(r)
 	t.mu.Unlock()
 	t.notify(snap)
-	return token, StatusDone
+	return token, StatusDone, ""
 }
 
 // Search lists up to max rooms of the asker's build that the asker is not in

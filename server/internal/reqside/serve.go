@@ -31,6 +31,7 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -371,6 +372,22 @@ func (s *Server) Close() {
 		c.kill()
 	}
 	s.wg.Wait()
+}
+
+// joinRefusal names a refused ROOM_JOIN's status for its counter
+// room_join_refused_<name> (review S4); rooms.Join's statuses.
+func joinRefusal(st uint8) string {
+	switch st {
+	case rooms.StatusRefused:
+		return "build" // the room is another build's
+	case rooms.StatusNoRoom:
+		return "no_room"
+	case rooms.StatusFull:
+		return "full"
+	case rooms.StatusInRoom:
+		return "in_room"
+	}
+	return "status_" + strconv.Itoa(int(st))
 }
 
 func addrKey(a net.Addr) string {
@@ -811,9 +828,10 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			t := m.Token
 			given = &t
 		}
-		tok, st := s.rooms.Create(c.member(), c.addr, m.Sid, m.PublicSlots, m.PrivateSlots, given, m.Record, m.Qos)
+		tok, st, why := s.rooms.CreateWhy(c.member(), c.addr, m.Sid, m.PublicSlots, m.PrivateSlots, given, m.Record, m.Qos)
 		if st != rooms.StatusDone {
 			tok = [16]byte{}
+			s.log.Count("room_create_refused_"+why, 1) // R205 (2), review S4: a count, no address
 		}
 		return s.replyHeld(c, wire.TypeRoomCreated, wire.RoomCreated{Req: f.Seq, Status: st, Token: tok})
 
@@ -839,8 +857,10 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 				st, tok = rooms.StatusNoRoom, [16]byte{}
 			}
 			s.mu.Unlock()
-		} else {
+		}
+		if st != rooms.StatusDone {
 			tok = [16]byte{}
+			s.log.Count("room_join_refused_"+joinRefusal(st), 1) // review S4: by the status sent
 		}
 		return s.reply(c, wire.TypeRoomJoined, wire.RoomJoined{Req: f.Seq, Status: st, Token: tok})
 

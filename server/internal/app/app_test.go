@@ -156,11 +156,20 @@ func TestBadSettingsStopTheStart(t *testing.T) {
 		{`{"udp_max_hello_sources": -1}`, "udp_max_hello_sources is -1"},
 		{`{"debug_delay_ms": 3000}`, "debug_delay_ms is 3000"},
 		{`{} {}`, "more than one JSON value"},
+		// Review L3: the game sends UDP to the TCP port (R89) and heartbeats every 5 s.
+		{`{"listen_tcp": "127.0.0.1:17400", "listen_udp": "127.0.0.1:17401"}`,
+			"listen_udp port 17401 differs from listen_tcp port 17400"},
+		{`{"listen_tcp": ":17400", "listen_udp": ":0"}`, "listen_udp port 0 differs from listen_tcp port 17400"},
+		{`{"listen_tcp": "127.0.0.1:0", "listen_udp": "127.0.0.1:0", "room_expiry_s": 9}`,
+			"room_expiry_s is 9, must be at least 10"},
 	} {
 		p := writeSettings(t, c.body)
 		_, err := LoadSettings(p)
 		if err == nil || !strings.Contains(err.Error(), c.needle) || !strings.Contains(err.Error(), p) {
 			t.Errorf("%s: LoadSettings error %v, want one naming %q and the file", c.body, err, c.needle)
+		}
+		if err == nil {
+			continue // Main would serve this file and wait for a signal
 		}
 		var out, errb bytes.Buffer
 		if code := Main([]string{"-config", p}, &out, &errb); code != 1 || !strings.Contains(errb.String(), c.needle) {
@@ -172,6 +181,28 @@ func TestBadSettingsStopTheStart(t *testing.T) {
 	st, err := LoadSettings(p)
 	if err != nil || st.RoomCap != 3 || len(st.Builds) != 1 || st.DataDir != filepath.Join(filepath.Dir(p), "data") {
 		t.Errorf("good file: %+v %v", st, err)
+	}
+}
+
+// Review L3's accept side, through LoadSettings only (nothing is bound): an
+// expiry of exactly 10 s, the same port on two hosts, the shipped
+// deploy/d4ro.json, and the file tools/rpo_server.py writes (its keys and
+// values copied from rpo_server.py's settings dict) all load.
+func TestL3SettingsThatLoad(t *testing.T) {
+	dir := t.TempDir()
+	for _, body := range []string{
+		`{"room_expiry_s": 10}`,
+		`{"listen_tcp": "127.0.0.1:17400", "listen_udp": ":17400"}`,
+		`{"listen_tcp": "127.0.0.1:7400", "listen_udp": "127.0.0.1:7400", "data_dir": ` + strconv.Quote(filepath.Join(dir, "data")) +
+			`, "key_file": ` + strconv.Quote(filepath.Join(dir, "server.key")) + `, "builds": [{"id": "m1-dev", "refuse_text": ""}], "debug_delay_ms": 0}`,
+	} {
+		if _, err := LoadSettings(writeSettings(t, body)); err != nil {
+			t.Errorf("%s: %v, want it to load", body, err)
+		}
+	}
+	st, err := LoadSettings(filepath.Join("..", "..", "deploy", "d4ro.json"))
+	if err != nil || st.ListenTcp != ":7400" || st.ListenUdp != ":7400" || st.RoomExpiryS != 15 {
+		t.Errorf("deploy/d4ro.json: %+v %v", st, err)
 	}
 }
 

@@ -38,6 +38,10 @@ const Version = "m1-1"
 // CounterEvery is how often the counter line is written.
 const CounterEvery = time.Minute
 
+// MinRoomExpiryS is the least room_expiry_s: two of the game's fixed 5 s
+// heartbeats (review L3).
+const MinRoomExpiryS = 2 * 5
+
 // Build is one entry of the "builds" setting; an empty refuse_text means served.
 type Build struct {
 	Id         string `json:"id"`
@@ -140,12 +144,22 @@ func LoadSettings(path string) (Settings, error) {
 
 // Check reports the first setting out of range, by its key.
 func (st Settings) Check() error {
-	for _, a := range []struct{ key, v string }{{"listen_tcp", st.ListenTcp}, {"listen_udp", st.ListenUdp}} {
-		if _, p, err := net.SplitHostPort(a.v); err != nil {
+	var ports [2]uint64
+	for i, a := range []struct{ key, v string }{{"listen_tcp", st.ListenTcp}, {"listen_udp", st.ListenUdp}} {
+		_, p, err := net.SplitHostPort(a.v)
+		if err != nil {
 			return fmt.Errorf("%s %q: %v", a.key, a.v, err)
-		} else if _, err := strconv.ParseUint(p, 10, 16); err != nil {
+		}
+		if ports[i], err = strconv.ParseUint(p, 10, 16); err != nil {
 			return fmt.Errorf("%s %q: port: %v", a.key, a.v, err)
 		}
+	}
+	// The game takes the server's UDP port from the TCP port in DOA4_RPO_SERVER
+	// (ruling R89; review L3), so a different listen_udp port would get no
+	// HELLO0 at all. (Port 0 on both, a test's choice, binds two free ports;
+	// the probe and the tests read WELCOME's udp_port.)
+	if ports[0] != ports[1] {
+		return fmt.Errorf("listen_udp port %d differs from listen_tcp port %d: the game sends UDP to the TCP port", ports[1], ports[0])
 	}
 	if st.DataDir == "" {
 		return errors.New("data_dir is empty")
@@ -189,6 +203,13 @@ func (st Settings) Check() error {
 		if !(p.v > 0) {
 			return fmt.Errorf("%s is %v, must be above 0", p.key, p.v)
 		}
+	}
+	// The game sends ROOM_HEARTBEAT every 5 s whatever WELCOME's heartbeat_s
+	// says (kHeartbeatMs in src/retail/rpo_live.h; review L3), so an expiry
+	// under two of its heartbeats would end live rooms after one late or lost
+	// heartbeat.
+	if st.RoomExpiryS < MinRoomExpiryS {
+		return fmt.Errorf("room_expiry_s is %d, must be at least %d (2 x the game's fixed 5 s heartbeat)", st.RoomExpiryS, MinRoomExpiryS)
 	}
 	if st.DebugDelayMs < 0 {
 		return fmt.Errorf("debug_delay_ms is %d, must be 0 or more", st.DebugDelayMs)

@@ -292,6 +292,15 @@ func (c *client) cookie(n uint32) [16]byte {
 	return asCookie(c.e.t, c.exchange(wire.Hello0{Number: n}.Marshal()))
 }
 
+// badPadHello0 is a 64-byte HELLO0 whose last padding byte is not zero: the
+// right header and length, so it takes a hello bucket (review S2), then fails
+// to decode (Malformed) and gets no reply.
+func badPadHello0(n uint32) []byte {
+	b := wire.Hello0{Number: n}.Marshal()
+	b[wire.HelloSize-1] = 1
+	return b
+}
+
 func hello1(n uint32, tk, ck [16]byte, ctr uint32) []byte {
 	return wire.Hello1{Number: n, Cookie: ck, Counter: ctr, Mac: wire.Hello1Mac(tk, n, ck, ctr)}.Marshal()
 }
@@ -904,10 +913,11 @@ func TestSweep(t *testing.T) {
 	r := e.client()
 	h0 := wire.Hello0{Number: n1}.Marshal()
 	// quiet runs the sweep at t0+d with a malformed HELLO0 from 127.0.0.9,
-	// which takes only that address's hello bucket.
+	// which takes only that address's hello bucket (badPadHello0: the right
+	// length, so it reaches the bucket since review S2).
 	quiet := func(d time.Duration) {
 		e.clk.set(t0.Add(d))
-		e.side.handle(h0[:63], netip.MustParseAddrPort("127.0.0.9:1000"))
+		e.side.handle(badPadHello0(n1), netip.MustParseAddrPort("127.0.0.9:1000"))
 	}
 
 	e.side.handle(h0, r.addr())
@@ -968,6 +978,28 @@ func TestNoBucketBeforeChecks(t *testing.T) {
 	}
 	e.lens("after bad headers", 0, 0, 0, 0)
 
+	// Review S2: a right header with the wrong length for its kind (WIRE.md
+	// W2: HELLO0 and HELLO1 exactly 64, PING 30) takes no bucket either.
+	tk := ticketOf(n1, 1)
+	for _, w := range []struct {
+		name string
+		b    []byte
+	}{
+		{"63-byte HELLO0", h0[:63]},
+		{"65-byte HELLO0", append(append([]byte(nil), h0...), 0)},
+		{"63-byte HELLO1", hello1(n1, tk, [16]byte{}, 1)[:63]},
+		{"65-byte HELLO1", append(hello1(n1, tk, [16]byte{}, 1), 0)},
+		{"6-byte HELLO1", hello1(n1, tk, [16]byte{}, 1)[:6]},
+		{"29-byte PING", ping(n1, 1, tk)[:29]},
+		{"31-byte PING", append(ping(n1, 1, tk), 0)},
+		{"64-byte PING", append(ping(n1, 1, tk), make([]byte, 34)...)},
+	} {
+		e.side.handle(w.b, src)
+		e.want.Malformed++
+		e.check(w.name)
+		e.lens(w.name, 0, 0, 0, 0)
+	}
+
 	good := relay(roomR, n1, n2, 0, []byte("x"))
 	bad := append([]byte(nil), good...)
 	bad[0] ^= 1
@@ -979,12 +1011,20 @@ func TestNoBucketBeforeChecks(t *testing.T) {
 	e.want.WrongSource++
 	e.check("relays")
 	e.lens("after relays", 0, 0, 0, 0)
+
+	// The control: from the same source, a right-length HELLO0 that does not
+	// decode (non-zero padding) does take a bucket, so the rows above were
+	// refused by their length, not by anything about the source.
+	e.side.handle(badPadHello0(n1), src)
+	e.want.Malformed++
+	e.check("right length, bad padding")
+	e.lens("right length, bad padding", 0, 0, 1, 0)
 }
 
 // R50 (c): at the W4 defaults (10 a second, burst 10) a hello bucket is swept once it has been idle 1 s.
 func TestHelloBucketIdle(t *testing.T) {
 	e := newSide(t, Limits{})
-	bad := wire.Hello0{Number: n1}.Marshal()[:63]
+	bad := badPadHello0(n1) // the right length (review S2), so it takes a bucket
 	at := func(d time.Duration, ip string) {
 		e.clk.set(t0.Add(d))
 		e.side.handle(bad, netip.MustParseAddrPort(ip+":1000"))
@@ -1003,29 +1043,68 @@ func TestHelloBucketIdle(t *testing.T) {
 	}
 }
 
-// R50 (d): with MaxHelloSources 2 a third address is dropped (Rate) until the first two have gone idle.
+// R50 (d) as revised by review S2: with MaxHelloSources 2 and the map full of
+// two other addresses, a HELLO0 from a new address, and a HELLO1 or PING that
+// is not from its number's live registered endpoint, are dropped (Rate); a
+// HELLO1 keep-alive and a PING from n1's live endpoint are still served (each
+// takes a bucket beyond the cap). Before S2 the keep-alive was dropped, so a
+// spoofed flood that kept the map full locked every registered player out.
 func TestHelloSourcesCap(t *testing.T) {
 	e := newSide(t, Limits{MaxHelloSources: 2})
-	r := e.client()
+	r, q := e.client(), e.client() // q shares r's address 127.0.0.1, on another port
 	h0 := wire.Hello0{Number: n1}.Marshal()
 	e.side.handle(h0, r.addr())
 	ck := asCookie(t, r.recv())
+	e.side.handle(hello1(n1, r.ticket(n1), ck, 1), r.addr())
+	r.wantOk(r.recv(), 1)
+	e.wantEndpoint(n1, r)
+	e.lens("registered", 1, 1, 1, 0)
 
-	e.clk.set(t0.Add(time.Second)) // 127.0.0.1's bucket goes in this sweep
-	e.side.handle(h0[:63], netip.MustParseAddrPort("127.0.0.2:1000"))
-	e.side.handle(h0[:63], netip.MustParseAddrPort("127.0.0.3:1000"))
-	e.want.Malformed += 2
-	e.side.handle(hello1(n1, r.ticket(n1), ck, 1), r.addr()) // a good HELLO1 from a third address
+	// fill moves the clock to t0+d, where the sweep removes every bucket idle
+	// 1 s (127.0.0.1's among them), and fills the map with .2 and .3.
+	fill := func(step string, d time.Duration) {
+		t.Helper()
+		e.clk.set(t0.Add(d))
+		e.side.handle(badPadHello0(n1), netip.MustParseAddrPort("127.0.0.2:1000"))
+		e.side.handle(badPadHello0(n1), netip.MustParseAddrPort("127.0.0.3:1000"))
+		e.want.Malformed += 2
+		e.check(step)
+		e.lens(step, 1, 1, 2, 0)
+		if e.side.hasHello("127.0.0.1") {
+			t.Fatalf("%s: 127.0.0.1 still has a hello bucket; the fixture needs the map full without it", step)
+		}
+	}
+
+	fill("full at 1 s", time.Second)
+	e.side.handle(h0, r.addr()) // the cap stays for HELLO0, even from a registered endpoint
 	e.want.Rate++
-	e.check("third address")
-	e.lens("third address", 0, 0, 2, 0)
+	e.check("HELLO0 while full")
+	e.side.handle(ping(n1, 5, q.ticket(n1)), q.addr()) // n1's number and mac, not n1's endpoint
+	e.want.Rate++
+	e.check("PING from another port while full")
+	e.side.handle(hello1(n2, q.ticket(n2), ck, 1), q.addr()) // n2 has no registration
+	e.want.Rate++
+	e.check("unregistered HELLO1 while full")
+	e.lens("after the refusals", 1, 1, 2, 0)
 
-	e.clk.set(t0.Add(2 * time.Second)) // .2 and .3 idle 1 s: swept
+	e.side.handle(hello1(n1, r.ticket(n1), ck, 2), r.addr()) // the keep-alive
+	e.check("keep-alive while full")
+	// The next datagram at r is this HELLO_OK: the HELLO0 above got no COOKIE.
+	r.wantOk(r.recv(), 2)
+	e.lens("keep-alive while full", 1, 1, 3, 0)
+
+	fill("full at 2 s", 2*time.Second)
+	e.side.handle(ping(n1, 7, r.ticket(n1)), r.addr())
+	e.check("PING while full")
+	r.wantPong(r.recv(), 7)
+	e.lens("PING while full", 1, 1, 3, 0)
+
+	// Once the others are idle the map has room: a HELLO0 from r is answered.
+	e.clk.set(t0.Add(3 * time.Second))
 	e.side.handle(h0, r.addr())
-	// The next datagram at r is this COOKIE; had the HELLO1 been answered, a HELLO_OK would come first.
 	asCookie(t, r.recv())
-	e.wantNoEndpoint(n1)
-	e.lens("new address", 0, 0, 1, 0)
+	e.lens("room again", 1, 1, 1, 0)
+	e.check("room again")
 }
 
 // R52 M2: configured RelayBurst, RelayRate and ForgetAfter are used, not the defaults.

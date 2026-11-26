@@ -32,7 +32,8 @@ type Limits struct {
 	ForgetAfter time.Duration // endpoint forgotten without a HELLO1 (45 s)
 	// MaxHelloSources caps the hello buckets (one per source address); when
 	// the map is full a datagram from a new address is dropped and counted
-	// under Rate (65536).
+	// under Rate (65536), unless it is a HELLO1 or PING from its number's live
+	// registered endpoint (review S2).
 	MaxHelloSources int
 }
 
@@ -226,7 +227,14 @@ func (s *Side) handle(b []byte, src netip.AddrPort) {
 	}
 	switch kind := b[5]; kind {
 	case wire.KindHello0, wire.KindHello1, wire.KindPing:
-		if !s.takeHello(now, src.Addr()) {
+		// The exact length for the kind (WIRE.md W2) is checked before a
+		// bucket is taken too (review S2): a datagram no client sends costs
+		// no memory.
+		if len(b) != helloLen(kind) {
+			s.count(func(c *Counts) { c.Malformed++ })
+			return
+		}
+		if !s.takeHello(now, src, b) {
 			return
 		}
 		switch kind {
@@ -244,17 +252,45 @@ func (s *Side) handle(b []byte, src netip.AddrPort) {
 	}
 }
 
+// pingLen is a PING's exact length (WIRE.md W2: header, u32 number, u32 t_ms, mac[16]).
+const pingLen = wire.UdpHeader + 4 + 4 + 16
+
+// helloLen is the exact length of a HELLO0, HELLO1 or PING.
+func helloLen(kind uint8) int {
+	if kind == wire.KindPing {
+		return pingLen
+	}
+	return wire.HelloSize
+}
+
 // takeHello spends a token from the source address's hello bucket. While the
-// map holds MaxHelloSources buckets, a new address is refused (counted Rate).
-func (s *Side) takeHello(now time.Time, a netip.Addr) bool {
+// map holds MaxHelloSources buckets, a new address is refused (counted Rate),
+// except a HELLO1 or PING whose number's live registered endpoint is src
+// (review S2: a spoofed flood that fills the map must not lock a registered
+// player out). The cap stays for HELLO0, which anyone may send. The map then
+// holds at most MaxHelloSources plus the live registrations.
+// b has passed handle's header and length checks, so its number is b[6:10].
+func (s *Side) takeHello(now time.Time, src netip.AddrPort, b []byte) bool {
+	a := src.Addr()
+	s.mu.Lock()
+	full := s.helloB[a] == nil && len(s.helloB) >= s.lim.MaxHelloSources
+	s.mu.Unlock()
+	// Only Serve's goroutine adds to or sweeps helloB, so what was read above
+	// still holds after live (which takes the lock itself and calls Deps).
+	if full {
+		if b[5] == wire.KindHello0 {
+			s.count(func(c *Counts) { c.Rate++ })
+			return false
+		}
+		if ep, ok := s.live(binary.LittleEndian.Uint32(b[wire.UdpHeader:])); !ok || ep != src {
+			s.count(func(c *Counts) { c.Rate++ })
+			return false
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e := s.helloB[a]
 	if e == nil {
-		if len(s.helloB) >= s.lim.MaxHelloSources {
-			s.counts.Rate++
-			return false
-		}
 		e = &bucket{b: limits.NewBucket(s.lim.HelloRate, s.lim.HelloBurst, s.now)}
 		s.helloB[a] = e
 	}

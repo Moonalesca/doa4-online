@@ -2,6 +2,7 @@ package reqside
 
 import (
 	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -209,17 +210,29 @@ type signOpt struct {
 	player  ed25519.PrivateKey // nil: the seed's own key
 	hasFp   uint8
 	fp      [32]byte
-	noReads bool // do not start the reader goroutine
+	noReads bool     // do not start the reader goroutine
+	remote  net.Addr // nil: 127.0.0.1 with a new port (se.dial)
+	build   string   // "": buildServed
 }
 
 func (se *senv) signIn(name string, seed byte, o signOpt) *sclient {
 	se.t.Helper()
-	conn, rc := se.dial(name)
+	var conn net.Conn
+	var rc *recConn
+	if o.remote != nil {
+		conn, rc = se.dialFrom(name, o.remote)
+	} else {
+		conn, rc = se.dial(name)
+	}
 	c := newClient(se.t, conn, seed)
 	if o.player != nil {
 		c.player = o.player
 	}
-	c.sendHello(1, buildServed)
+	build := buildServed
+	if o.build != "" {
+		build = o.build
+	}
+	c.sendHello(1, build)
 	c.readChallenge(se.srvPub)
 	c.sendSignin(signinOpt{name: name, hasFp: o.hasFp, fp: o.fp})
 	sc := &sclient{client: c, w: c.readWelcome(), srvEnd: rc, frames: make(chan wire.Frame, 512), rerr: make(chan error, 1)}
@@ -1037,6 +1050,120 @@ func TestRoomListCutToOneFrame(t *testing.T) {
 	if rl := se.srv.roomList(1, small); len(rl.Rooms) != 25 {
 		t.Fatalf("small rooms: %d kept, want all 25", len(rl.Rooms))
 	}
+}
+
+// failRand reads crypto/rand until fail is set; then every read fails, so
+// rooms draws no token.
+type failRand struct{ fail atomic.Bool }
+
+func (f *failRand) Read(b []byte) (int, error) {
+	if f.fail.Load() {
+		return 0, errors.New("no randomness")
+	}
+	return rand.Read(b)
+}
+
+const buildTwo = "m1-two" // a second served build
+
+// Review S4 (deferred item R205 (2)): each refused ROOM_CREATE is counted as
+// room_create_refused_<cause> and each refused ROOM_JOIN as
+// room_join_refused_<status name>; successes count nothing. Every step
+// triggers one cause (the last create row three at once: the order is total,
+// per_addr, sid) and compares the whole set of room refusal counters, so a
+// refusal counted under another name shows. Counters carry no address.
+func TestRoomRefusalCounters(t *testing.T) {
+	fr := &failRand{}
+	se := newServeEnv(t, func(c *ServeConfig) {
+		c.Rooms.MaxRooms, c.Rooms.MaxPerAddr, c.Rooms.Rand = 3, 2, fr
+		c.Handshake.Builds = append(append([]Build(nil), c.Handshake.Builds...), Build{Id: buildTwo})
+	})
+	names := []string{
+		"room_create_refused_in_room", "room_create_refused_total", "room_create_refused_per_addr",
+		"room_create_refused_sid", "room_create_refused_token", "room_create_refused_draw",
+		"room_join_refused_in_room", "room_join_refused_build", "room_join_refused_no_room", "room_join_refused_full",
+	}
+	want := map[string]int{}
+	check := func(step string) {
+		t.Helper()
+		for _, n := range names {
+			if got := se.log.get(n); got != want[n] {
+				t.Fatalf("%s: %s = %d, want %d", step, n, got, want[n])
+			}
+		}
+		se.log.mu.Lock()
+		defer se.log.mu.Unlock()
+		for k := range se.log.counts {
+			if strings.HasPrefix(k, "room_") && strings.Contains(k, "_refused_") {
+				if _, known := want[k]; !known {
+					t.Fatalf("%s: unexpected counter %s = %d", step, k, se.log.counts[k])
+				}
+			}
+		}
+	}
+	for _, n := range names {
+		want[n] = 0
+	}
+	from := func(ip byte) signOpt { return signOpt{remote: &net.TCPAddr{IP: net.IPv4(10, 0, 0, ip), Port: 1000}} }
+	a := se.signIn("KASUMI", 0x10, signOpt{}) // a, b, c: 127.0.0.1
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	c := se.signIn("AYANE", 0x30, signOpt{})
+	d := se.signIn("RYU", 0x40, from(4))
+	e := se.signIn("LEI", 0x50, from(5))
+	f := se.signIn("TINA", 0x60, signOpt{remote: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 6), Port: 1000}, build: buildTwo})
+	check("signed in")
+
+	sidB := [8]byte{'S', 'I', 'D', 'B'}
+	sidC := [8]byte{'S', 'I', 'D', 'C'}
+	sidD := [8]byte{'S', 'I', 'D', 'D'}
+	sidE := [8]byte{'S', 'I', 'D', 'E'}
+	sidZ := [8]byte{'S', 'I', 'D', 'Z'} // never created
+	refuseCreate := func(cl *sclient, sid [8]byte, given *[16]byte, wantSt uint8, cause string) {
+		t.Helper()
+		m := wire.RoomCreate{Sid: sid, PublicSlots: 2, Record: []byte("rec"), Qos: []byte("qos")}
+		if given != nil {
+			m.HasToken, m.Token = 1, *given
+		}
+		seq := cl.send(wire.TypeRoomCreate, m.Marshal())
+		rc, err := wire.UnmarshalRoomCreated(cl.expect(wire.TypeRoomCreated).Body)
+		if err != nil || rc.Req != seq || rc.Status != wantSt {
+			t.Fatalf("create %s: ROOM_CREATED %+v %v, want req %d status %d", cause, rc, err, seq, wantSt)
+		}
+		want["room_create_refused_"+cause]++
+		check("create refused: " + cause)
+	}
+	refuseJoin := func(cl *sclient, sid [8]byte, wantSt uint8, name string) {
+		t.Helper()
+		if rj := cl.join(sid); rj.Status != wantSt {
+			t.Fatalf("join %s: status %d, want %d", name, rj.Status, wantSt)
+		}
+		want["room_join_refused_"+name]++
+		check("join refused: " + name)
+	}
+
+	tokA := a.create(sidA)
+	check("a creates A")
+	refuseCreate(a, sidB, nil, rooms.StatusInRoom, "in_room")
+	refuseCreate(b, sidA, nil, rooms.StatusRefused, "sid")
+	refuseCreate(b, sidB, &tokA, rooms.StatusRefused, "token")
+	fr.fail.Store(true)
+	refuseCreate(b, sidB, nil, rooms.StatusRefused, "draw")
+	fr.fail.Store(false)
+	b.create(sidB) // 127.0.0.1 now hosts 2
+	check("b creates B")
+	refuseCreate(c, sidC, nil, rooms.StatusRefused, "per_addr")
+	d.create(sidD) // 3 rooms
+	check("d creates D")
+	refuseCreate(e, sidE, nil, rooms.StatusRefused, "total")
+	refuseCreate(c, sidA, nil, rooms.StatusRefused, "total") // total, per_addr and sid all hold
+
+	refuseJoin(a, sidD, rooms.StatusInRoom, "in_room")
+	refuseJoin(f, sidD, rooms.StatusRefused, "build")
+	refuseJoin(c, sidZ, rooms.StatusNoRoom, "no_room")
+	if rj := c.join(sidD); rj.Status != rooms.StatusDone {
+		t.Fatalf("c joins D: status %d", rj.Status)
+	}
+	check("c joins D")
+	refuseJoin(e, sidD, rooms.StatusFull, "full")
 }
 
 // R25 with both orders forced (R56 M2): a REPLACED joiner leaves its room
