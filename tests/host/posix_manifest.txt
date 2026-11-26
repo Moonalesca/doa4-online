@@ -84,7 +84,7 @@ vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 !colourgen | other: multi-step build (6 compile lines)
 !d3d12_intel_policy | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
 !doa2u_runtime | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde, %REXSDK_DIR%\thirdparty\fmt\include, %REXSDK_DIR%\thirdparty\spdlog\include
-!dot_product |needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde, %REXSDK_DIR%\thirdparty\fmt\include, %REXSDK_DIR%\thirdparty\spdlog\include
+!dot_product | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde, %REXSDK_DIR%\thirdparty\fmt\include, %REXSDK_DIR%\thirdparty\spdlog\include
 !dpps | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde
 !early_swap | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
 !exclusive_mode | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include

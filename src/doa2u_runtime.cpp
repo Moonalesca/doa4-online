@@ -18,6 +18,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -78,6 +79,7 @@ std::filesystem::path capture_root;
 bool capture_enabled=false;
 std::filesystem::path capture_logs;      // SetCaptureLogsFolder; empty: captures off
 bool installed=false;                    // InstallPackages has run (at most once per process)
+std::atomic<bool> active{false};         // doa2u::Active(): a package loaded; set last in InstallPackages, never cleared
 std::set<const Package*> bound_logged;   // packages whose "bound" line was written (under registry_mutex)
 struct SubmissionSample {
   uint32_t model,resource,generation,target,frame,calls,vertices,stride,pointer;
@@ -670,6 +672,7 @@ std::string joined(const std::vector<std::string>& names) {
 
 namespace doa2u {
 void SetCaptureLogsFolder(const std::filesystem::path& logs) { capture_logs=logs; }
+bool Active() { return active.load(std::memory_order_acquire); }
 
 InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
   InstallResult result;
@@ -746,6 +749,7 @@ InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
     source_accessory_draw_hook=accessory_draw;
     source_material_hook=material;
     source_effect_hook=effect;
+    active.store(true,std::memory_order_release);  // after every hook: a wrapper that sees it sees them
     result.loaded=int(accepted.size());
   } catch(const std::exception& e) {
     // Only before any hook was set (see above): nothing is installed; every entry not refused yet is refused.

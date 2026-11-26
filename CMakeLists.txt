@@ -88,6 +88,9 @@ set(DEADORALIVE4_SOURCES
     src/doa2u_guest_effects.cpp
     src/doa2u_guest_material.cpp
     src/doa2u_shader_recipe.cpp
+    # Its game hooks: 14 REX_HOOK_RAW wrappers, 7 of them calling CopyOf_ copies (tests/tools/test_doa2u_copies.py).
+    src/doa4_doa2u_hooks.cpp
+    src/doa4_doa2u_copies.cpp
     src/net/np_core.cpp
     src/net/np_exec.cpp
     src/net/np_gekko.cpp

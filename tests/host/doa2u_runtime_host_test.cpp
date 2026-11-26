@@ -1,6 +1,8 @@
 // Host test of the DOA2U runtime port (DOA2U phase 2, Task 1a): doa4::Sha256, doa4::doa2u::InstallPackages (package
 // files given by role, keyed by model hash, refused one by one, never throwing, at most once per process), the capture
-// switch, the "bound <name>" line, and the accessory angle store removed from doa2u::EmitAccessoryDraw.
+// switch, the "bound <name>" line, and the accessory angle store removed from doa2u::EmitAccessoryDraw. Task 1b adds
+// the game hooks (src/doa4_doa2u_hooks.cpp, compiled here with the SDK's rex/hook.h): with no package every hook runs
+// the generated body only; with one, the runtime is reached where the patch reached it.
 //
 // Built by run_doa2u_runtime_test.bat from src/doa2u_*.cpp and src/doa4_sha256.cpp, with the SDK's headers and the
 // real generated/default/dead_or_alive_4_init.h (PPCContext, REX_LOAD/REX_STORE, the guest function declarations).
@@ -26,6 +28,7 @@
 #include "../../src/doa2u_runtime.h"
 #include "../../src/doa2u_shader_recipe.h"
 #include "../../src/doa2u_shadow_shaders.h"
+#include "../../src/doa4_doa2u_copies.h"
 #include "../../src/doa4_sha256.h"
 
 #include <algorithm>
@@ -39,6 +42,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <span>
 #include <string>
 #include <vector>
@@ -422,7 +426,7 @@ void CaseBadPackageRefusedNotThrown() {
   CHECK(RefusedWith(r, "b1_hash", "Invalid arm roll package identity"));
   CHECK(RefusedWith(r, "b2_truncated", "invalid live surface package"));
   CHECK(RefusedWith(r, "b3_two_chains", "choose one source-chain allowlist"));
-  CHECK(RefusedWith(r, "b4_missing", "missing"));
+  CHECK(RefusedWith(r, "b4_missing", "arm roll file missing"));
   CHECK(CountLines("DOA2U package loaded: good objects=4") == 1);
   CHECK(CountLines("DOA2U package loaded:") == 1);
   CHECK(doa4::surface_bind_hook != nullptr);
@@ -486,9 +490,230 @@ void CaseNoPackagesInert() {
   CHECK(r.loaded == 0);
   CHECK(r.refused.empty());
   CHECK(NullHooks() == 10);
+  CHECK(!doa4::doa2u::Active());
   CHECK(CountExact("INFO [doa4][DOA2U] no packages, native rendering active") == 1);
   CHECK(CountLines("import runtime enabled") == 0);
   if (g_failures) DumpLog();
+}
+
+// Task 1b, 1a minor (3): every entry refused is the empty case too: the exact "no packages" line, nothing active.
+void CaseEveryEntryRefusedNoPackages() {
+  Scratch s("allrefused");
+  Bytes cut = LiveSurface(FixedHash(0x19));
+  cut.resize(40);
+  doa4::doa2u::PackageFiles a{.name = "cut", .surface = s.Write("a/s.bin", cut)};
+  doa4::doa2u::PackageFiles b{.name = "gone", .surface = s.root / "b" / "no-such-surface.bin"};
+  bool threw;
+  const auto r = InstallNoThrow({a, b}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 0);
+  CHECK(r.refused.size() == 2);
+  CHECK(RefusedWith(r, "cut", "invalid live surface package"));
+  CHECK(RefusedWith(r, "gone", "source surface package file missing"));
+  CHECK(NullHooks() == 10);
+  CHECK(!doa4::doa2u::Active());
+  CHECK(CountExact("INFO [doa4][DOA2U] no packages, native rendering active") == 1);
+  CHECK(CountLines("DOA2U package loaded:") == 0);
+  CHECK(CountLines("import runtime enabled") == 0);
+  if (g_failures) DumpLog();
+}
+
+// ---- the game hooks (Task 1b): src/doa4_doa2u_hooks.cpp's 14 REX_HOOK_RAW wrappers, driven as the game calls them.
+// Every hook pointer of doa2u_bridge.h is replaced by a recorder below, so the test sees which runtime entry a wrapper
+// reaches, with which arguments and in which order against the generated body (__imp__, a recorder too, which then
+// clobbers r3-r5 so a value read after the body differs from the one read at entry). The copies are recorders as well
+// (src/doa4_doa2u_copies.cpp needs the whole generated code; tests/tools/test_doa2u_copies.py checks their text).
+
+struct Event {
+  std::string what;  // "imp sub_X", "copy sub_X", or the hook's name
+  uint64_t a = 0, b = 0, c = 0;
+};
+std::vector<Event> g_events;
+bool g_effect_answer = false;
+
+void Note(std::string what, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0) {
+  g_events.push_back({std::move(what), a, b, c});
+}
+
+constexpr uint64_t kClobber = 0xDDDD0000;
+
+}  // namespace
+
+#define DOA2U_TEST_IMP(name)                \
+  extern "C" REX_FUNC(__imp__##name) {      \
+    (void)base;                             \
+    Note("imp " #name, ctx.r3.u32);         \
+    ctx.r3.u64 = kClobber + 3;              \
+    ctx.r4.u64 = kClobber + 4;              \
+    ctx.r5.u64 = kClobber + 5;              \
+  }
+DOA2U_TEST_IMP(sub_8233F708)
+DOA2U_TEST_IMP(sub_8233F8C8)
+DOA2U_TEST_IMP(sub_823415D8)
+DOA2U_TEST_IMP(sub_82342668)
+DOA2U_TEST_IMP(sub_8277E158)
+DOA2U_TEST_IMP(sub_8277E408)
+DOA2U_TEST_IMP(sub_82783218)
+DOA2U_TEST_IMP(sub_82337CB0)
+DOA2U_TEST_IMP(sub_82338668)
+DOA2U_TEST_IMP(sub_82338C30)
+DOA2U_TEST_IMP(sub_8233B8B8)
+DOA2U_TEST_IMP(sub_82342408)
+DOA2U_TEST_IMP(sub_82350598)
+DOA2U_TEST_IMP(sub_82783700)
+
+#define DOA2U_TEST_COPY(name) \
+  void CopyOf_##name(PPCContext& __restrict ctx, uint8_t* base) { (void)base; Note("copy " #name, ctx.r3.u32); }
+namespace doa4::doa2u_copy {
+DOA2U_TEST_COPY(sub_82337CB0)
+DOA2U_TEST_COPY(sub_82338668)
+DOA2U_TEST_COPY(sub_82338C30)
+DOA2U_TEST_COPY(sub_8233B8B8)
+DOA2U_TEST_COPY(sub_82342408)
+DOA2U_TEST_COPY(sub_82350598)
+DOA2U_TEST_COPY(sub_82783700)
+}  // namespace doa4::doa2u_copy
+
+namespace {
+
+void RecordBind(PPCContext&, uint8_t*, uint32_t object, uint32_t resource, bool entry) {
+  Note(entry ? "bind entry" : "bind exit", object, resource);
+}
+void RecordDraw(PPCContext&, uint8_t*, uint32_t a, uint32_t b) { Note("draw", a, b); }
+void RecordDestroy(uint32_t object) { Note("destroy", object); }
+void RecordSubmit(PPCContext&, uint8_t*, uint32_t a, uint32_t b) { Note("submit", a, b); }
+bool RecordChain(PPCContext&, uint8_t*, uint32_t a, bool reset) { Note("chain", a, reset); return false; }
+uint64_t RecordGridSelect(uint8_t*, uint32_t d) { Note("grid select", d); return 0; }
+void RecordGridComplete(PPCContext&, uint8_t*, uint32_t d, uint32_t s, uint64_t) { Note("grid complete", d, s); }
+void RecordAccessory(PPCContext&, uint8_t*, uint32_t descriptor, uint32_t kind, uint32_t stage) {
+  Note("accessory", descriptor, kind, stage);
+}
+void RecordMaterial(PPCContext&, uint8_t*, uint32_t submesh) { Note("material", submesh); }
+bool RecordEffect(PPCContext&, uint8_t*, uint32_t descriptor, uint32_t kind) {
+  Note("effect", descriptor, kind);
+  return g_effect_answer;
+}
+
+void SetRecorders() {
+  doa4::surface_bind_hook = RecordBind;
+  doa4::surface_draw_hook = RecordDraw;
+  doa4::surface_destroy_hook = RecordDestroy;
+  doa4::surface_submit_hook = RecordSubmit;
+  doa4::source_chain_hook = RecordChain;
+  doa4::source_grid_select_hook = RecordGridSelect;
+  doa4::source_grid_complete_hook = RecordGridComplete;
+  doa4::source_accessory_draw_hook = RecordAccessory;
+  doa4::source_material_hook = RecordMaterial;
+  doa4::source_effect_hook = RecordEffect;
+}
+
+using GuestFn = void (*)(PPCContext&, uint8_t*);
+struct Target {
+  const char* name;
+  GuestFn hook;  // the REX_HOOK_RAW symbol (the game's calls land here)
+  bool copied;
+};
+const Target kTargets[] = {
+    {"sub_8233F708", sub_8233F708, false}, {"sub_8233F8C8", sub_8233F8C8, false},
+    {"sub_823415D8", sub_823415D8, false}, {"sub_82342668", sub_82342668, false},
+    {"sub_8277E158", sub_8277E158, false}, {"sub_8277E408", sub_8277E408, false},
+    {"sub_82783218", sub_82783218, false}, {"sub_82337CB0", sub_82337CB0, true},
+    {"sub_82338668", sub_82338668, true},  {"sub_82338C30", sub_82338C30, true},
+    {"sub_8233B8B8", sub_8233B8B8, true},  {"sub_82342408", sub_82342408, true},
+    {"sub_82350598", sub_82350598, true},  {"sub_82783700", sub_82783700, true},
+};
+
+// Calls one hook with r3/r4/r5 set to distinct values; returns the events it caused.
+std::vector<Event> Drive(GuestFn hook, uint32_t r3, uint32_t r4, uint32_t r5) {
+  g_events.clear();
+  PPCContext ctx{};
+  ctx.r3.u64 = r3;
+  ctx.r4.u64 = r4;
+  ctx.r5.u64 = r5;
+  hook(ctx, Guest());
+  return g_events;
+}
+
+bool Is(const std::vector<Event>& e, std::initializer_list<Event> want) {
+  if (e.size() != want.size()) return false;
+  size_t i = 0;
+  for (const auto& w : want) {
+    if (e[i].what != w.what || e[i].a != w.a || e[i].b != w.b || e[i].c != w.c) return false;
+    ++i;
+  }
+  return true;
+}
+
+void Print(const char* name, const std::vector<Event>& e) {
+  std::printf("  %s:", name);
+  for (const auto& x : e) std::printf(" [%s %llx %llx %llx]", x.what.c_str(), (unsigned long long)x.a,
+                                      (unsigned long long)x.b, (unsigned long long)x.c);
+  std::printf("\n");
+}
+
+// No package loaded: every hook runs the generated body once and nothing else, even with every bridge pointer set
+// (the recorders stand for pointers left set by mistake; InstallPackages leaves them null in this state).
+void CaseHooksInertWithoutPackages() {
+  bool threw;
+  const auto r = InstallNoThrow({}, &threw);
+  CHECK(!threw && r.loaded == 0);
+  CHECK(!doa4::doa2u::Active());
+  SetRecorders();
+  g_effect_answer = true;  // an effect hook reached would skip the body
+  for (const auto& t : kTargets) {
+    const auto e = Drive(t.hook, 0x1003, 0x1004, 0x1005);
+    const bool ok = Is(e, {{std::string("imp ") + t.name, 0x1003}});
+    if (!ok) Print(t.name, e);
+    CHECK(ok);
+  }
+}
+
+// One package loaded: the seven copied functions run their copy (never the generated body); the seven wrappers run
+// the generated body once, with the runtime reached at the patch's place (entry or exit) and with the register value
+// the patch read at entry.
+void CaseHooksRouteToRuntimeWithPackage() {
+  Scratch s("hooks");
+  const Hash h = FixedHash(0x1B);
+  doa4::doa2u::PackageFiles a{.name = "hooked", .surface = s.Write("a/s.bin", LiveSurface(h))};
+  bool threw;
+  const auto r = InstallNoThrow({a}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  CHECK(doa4::doa2u::Active());
+  SetRecorders();
+  for (const auto& t : kTargets) {
+    if (!t.copied) continue;
+    const auto e = Drive(t.hook, 0x2003, 0x2004, 0x2005);
+    const bool ok = Is(e, {{std::string("copy ") + t.name, 0x2003}});
+    if (!ok) Print(t.name, e);
+    CHECK(ok);
+  }
+  const auto check = [](const char* name, const std::vector<Event>& e, std::initializer_list<Event> want) {
+    const bool ok = Is(e, want);
+    if (!ok) Print(name, e);
+    CHECK(ok);
+  };
+  // Accessory scopes: the descriptor from r3 / r5 / r4 at entry, the hook after the body.
+  check("sub_8233F708", Drive(sub_8233F708, 0x3003, 0x3004, 0x3005),
+        {{"imp sub_8233F708", 0x3003}, {"accessory", 0x3003, 0, 1}});
+  check("sub_8233F8C8", Drive(sub_8233F8C8, 0x3103, 0x3104, 0x3105),
+        {{"imp sub_8233F8C8", 0x3103}, {"accessory", 0x3105, 0, 0}});
+  check("sub_823415D8", Drive(sub_823415D8, 0x3203, 0x3204, 0x3205),
+        {{"imp sub_823415D8", 0x3203}, {"accessory", 0x3204, 7, 0}});
+  // Effect 9: asked first with r4; "handled" skips the body, "not handled" runs it.
+  g_effect_answer = true;
+  check("sub_82342668 handled", Drive(sub_82342668, 0x3303, 0x3304, 0x3305), {{"effect", 0x3304, 9}});
+  g_effect_answer = false;
+  check("sub_82342668 not handled", Drive(sub_82342668, 0x3303, 0x3304, 0x3305),
+        {{"effect", 0x3304, 9}, {"imp sub_82342668", 0x3303}});
+  // Binding scope: entry before the body, exit after it, both with r3/r4 read at entry.
+  check("sub_8277E158", Drive(sub_8277E158, 0x3403, 0x3404, 0x3405),
+        {{"bind entry", 0x3403, 0x3404}, {"imp sub_8277E158", 0x3403}, {"bind exit", 0x3403, 0x3404}});
+  // Destroy: before the body.
+  check("sub_8277E408", Drive(sub_8277E408, 0x3503, 0x3504, 0x3505),
+        {{"destroy", 0x3503}, {"imp sub_8277E408", 0x3503}});
+  // Material scope: after the body, the submesh from r3 at entry.
+  check("sub_82783218", Drive(sub_82783218, 0x3603, 0x3604, 0x3605),
+        {{"imp sub_82783218", 0x3603}, {"material", 0x3603}});
 }
 
 void CaseSecondInstallRefused() {
@@ -900,6 +1125,9 @@ const Case kCases[] = {
     {"shader_refusal_keeps_native", CaseShaderRefusalKeepsNative},
     {"real_image_shaders", CaseRealImageShaders},
     {"role_hash_mismatch_refused", CaseRoleHashMismatchRefused},
+    {"every_entry_refused_no_packages", CaseEveryEntryRefusedNoPackages},
+    {"hooks_inert_without_packages", CaseHooksInertWithoutPackages},
+    {"hooks_route_to_runtime_with_package", CaseHooksRouteToRuntimeWithPackage},
 };
 
 int RunCase(const std::string& name) {

@@ -84,6 +84,7 @@
 #include "doa4_afs_vfs.h"
 #include "doa4_archive_grow.h"
 #include "doa4_file_rows.h"
+#include "doa2u_runtime.h"
 #include "doa4_library.h"
 #include "doa4_library_layout.h"
 #include "doa4_colour_costumes.h"
@@ -2442,6 +2443,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     // session, a record run, a replay) runs the code below, the 0.3.8 path, unchanged (ruling C1).
     if (kind_ == doa4::colour_costumes::ProcessKind::kLobby) {
       InstallLobbyCostumes(colour, colours, game_root, guard);
+      InstallDoa2uPackages();  // after the library's Apply, still before any guest code runs; never in a match process
       return;
     }
     // The combined archives that were really put in place (empty when there are none, or when
@@ -2673,6 +2675,19 @@ class DeadOrAlive4App : public rex::ReXApp {
                 suits_status_.fingerprint.empty() ? std::string()
                                                   : " (manifest " + suits_status_.fingerprint + ")");
     for (const std::string& s : suits_status_.skipped) REXLOG_WARN("[doa4][SUITS] skipped {}", s);
+  }
+
+  // The DOA2U runtime's packages (DOA2U phase 2, Task 1b; third-party code, see THIRD_PARTY_NOTICES.md). Called once,
+  // by InstallSuitsAndColours in a LOBBY process only, right after InstallLobbyCostumes (the costume library's Apply):
+  // the same process gate as the library, so an online session, a record run and a replay never install a package
+  // and every DOA2U hook there runs the generated body alone. Before any guest code runs (OnPostSetup), so the hooks
+  // only read what this installs. The list is empty until the library names its DOA2U costumes (plan Task 6): the log
+  // then says "[doa4][DOA2U] no packages, native rendering active". Captures stay off unless the file
+  // doa2u-capture.enabled is in the user data logs folder.
+  void InstallDoa2uPackages() {
+    doa4::doa2u::SetCaptureLogsFolder(UserData() / "logs");
+    const doa4::doa2u::InstallResult result = doa4::doa2u::InstallPackages({});
+    for (const auto& [name, reason] : result.refused) REXLOG_WARN("[doa4][DOA2U] refused {}: {}", name, reason);
   }
 
   // The costume library in a LOBBY process (costume limit plan Task 10; a match process keeps the 0.3.8 path in
