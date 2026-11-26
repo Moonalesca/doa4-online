@@ -198,57 +198,64 @@ ApplyResult Apply(const GuestBytes& g, const AllocFn& alloc, const std::vector<E
     // before it stay. The limits count extras and suits together. Model index 255 means "none" to the loader
     // (sub_823FE870 returns without loading, .9.cpp:53983-53987), so the highest index an append may produce is 254:
     // count + appends <= 255. Every extra appends a record; a replacing one adds no costume.
+    // An appending extra of V variants (a format 2 outfit's U x R records, else 1) is one costume of V list entries and V
+    // records: it fits when len + listed + V <= 255, max + added + 1 <= costume_limit and count + appends + V <= 255 (its
+    // highest model count + appends + V - 1 <= 254). At V = 1 these are the checks below as they were before DOA2U Task 4.
+    // A refused one takes none of its records, list entries or costume.
     std::vector<Item> mine;
     uint32_t appends = 0;  // records appended
-    uint32_t added = 0;    // costumes appended (list entries with one variant each)
+    uint32_t added = 0;    // costumes appended
+    uint32_t listed = 0;   // list entries appended (the sum of the appended costumes' variant counts)
     std::vector<bool> replaced(256, false);
     bool any = false;
-    const auto refuse = [&](const std::string& label, const std::string& why) {
+    // `label` is printed in the errors line; `key` files the refusal (an extra's KeyOf, a suit's Label()).
+    const auto refuse = [&](const std::string& label, const std::string& key, const std::string& why) {
       result.errors.push_back(who + ": " + label + ": " + why);
-      result.refused[label] = why;
+      result.refused[key] = why;
     };
     const std::string too_many = "too many costumes (at most " + std::to_string(costume_limit) + "); not added";
     for (const Extra& e : extras) {
       if (e.character != c) continue;
       any = true;
       if (e.replaces == -1) {
-        const uint32_t taken = added + 1;
-        if (len + taken > kTableBlock - 1 || max + taken > costume_limit || count + appends + 1 > 255) {
-          refuse(e.label, too_many);
+        const uint32_t v = VariantsOf(e);
+        if (len + listed + v > kTableBlock - 1 || max + added + 1 > costume_limit || count + appends + v > 255) {
+          refuse(e.label, KeyOf(e), too_many);
           continue;
         }
         mine.push_back({&e, nullptr, 0});
         ++added;
-        ++appends;
+        listed += v;
+        appends += v;
         continue;
       }
       // A replacing extra: her costume `replaces` (as her tables stand, before this pass) with one variant becomes the
       // new model at list index sum(var[0..replaces)), the lookup's index for its variant 0 (sub_82526B78).
       if (e.replaces < 0 || uint32_t(e.replaces) >= max) {
-        refuse(e.label, "costume " + std::to_string(e.replaces) + " does not exist (she has " + std::to_string(max) +
+        refuse(e.label, KeyOf(e), "costume " + std::to_string(e.replaces) + " does not exist (she has " + std::to_string(max) +
                             "); not added");
         continue;
       }
       const uint32_t r = uint32_t(e.replaces);
       const uint32_t variants = g.Read(now.variants + r);
       if (variants != 1) {
-        refuse(e.label, "costume " + std::to_string(r) + " has " + std::to_string(variants) +
+        refuse(e.label, KeyOf(e), "costume " + std::to_string(r) + " has " + std::to_string(variants) +
                             " variants (only a costume with one can be replaced); not added");
         continue;
       }
       uint32_t index = 0;
       for (uint32_t k = 0; k < r; ++k) index += g.Read(now.variants + k);
       if (index >= len) {
-        refuse(e.label, "costume " + std::to_string(r) + " is at list index " + std::to_string(index) +
+        refuse(e.label, KeyOf(e), "costume " + std::to_string(r) + " is at list index " + std::to_string(index) +
                             ", past her list of " + std::to_string(len) + "; not added");
         continue;
       }
       if (replaced[r]) {
-        refuse(e.label, "costume " + std::to_string(r) + " is already replaced by another extra; not added");
+        refuse(e.label, KeyOf(e), "costume " + std::to_string(r) + " is already replaced by another extra; not added");
         continue;
       }
       if (count + appends + 1 > 255) {
-        refuse(e.label, "too many model records (at most 255); not added");
+        refuse(e.label, KeyOf(e), "too many model records (at most 255); not added");
         continue;
       }
       replaced[r] = true;
@@ -258,14 +265,14 @@ ApplyResult Apply(const GuestBytes& g, const AllocFn& alloc, const std::vector<E
     for (const suits::Suit& s : suits) {
       if (s.character != c) continue;
       any = true;
-      const uint32_t taken = added + 1;
       const uint32_t would_append = appends + (s.own_model < 0 ? 1u : 0u);
-      if (len + taken > kTableBlock - 1 || max + taken > costume_limit || count + would_append > 255) {
-        refuse(s.Label(), too_many);
+      if (len + listed + 1 > kTableBlock - 1 || max + added + 1 > costume_limit || count + would_append > 255) {
+        refuse(s.Label(), s.Label(), too_many);
         continue;
       }
       mine.push_back({nullptr, &s, 0});
       ++added;
+      ++listed;
       appends = would_append;
     }
     if (!any || mine.empty()) continue;
@@ -287,22 +294,31 @@ ApplyResult Apply(const GuestBytes& g, const AllocFn& alloc, const std::vector<E
       current = record_block;
     }
     uint32_t next_model = count;
-    std::vector<uint8_t> appended;                                // models of the appended costumes, in order
+    std::vector<uint8_t> appended;                                // the appended list entries (models), in order
+    std::vector<uint8_t> appended_variants;                       // each appended costume's variant count, in order
     std::vector<std::pair<uint32_t, uint32_t>> replacements;      // (list index, model)
     for (const Item& item : mine) {
       uint32_t m = 0;
       if (item.extra) {
-        m = next_model++;
-        const uint32_t r = current + 8 * m;
-        PutBe16(g, r, item.extra->body_tpr);
-        PutBe16(g, r + 2, item.extra->body_cat);
-        PutBe16(g, r + 4, item.extra->part_tpr);  // 0xFFFF, 0xFFFF for a colour slot (no part)
-        PutBe16(g, r + 6, item.extra->part_cat);
-        const bool replacing = item.extra->replaces != -1;
+        const Extra& e = *item.extra;
+        const bool replacing = e.replaces != -1;
+        // Its records in variant order: a format 2 outfit's U x R (consecutive models), else one from the fields.
+        const uint32_t v = replacing ? 1u : VariantsOf(e);
+        m = next_model;
+        for (uint32_t i = 0; i < v; ++i) {
+          const ExtraRecord rec = e.records.empty() ? ExtraRecord{e.body_tpr, e.body_cat, e.part_tpr, e.part_cat} : e.records[i];
+          const uint32_t r = current + 8 * next_model++;
+          PutBe16(g, r, rec.body_tpr);
+          PutBe16(g, r + 2, rec.body_cat);
+          PutBe16(g, r + 4, rec.part_tpr);  // 0xFFFF, 0xFFFF for a colour slot (no part)
+          PutBe16(g, r + 6, rec.part_cat);
+          if (!replacing) appended.push_back(uint8_t(m + i));
+        }
         if (replacing) replacements.push_back({item.list_index, m});
-        if (!replacing) appended.push_back(uint8_t(m));
-        result.applied.push_back({uint8_t(c), m, replacing ? uint32_t(item.extra->replaces) : max + uint32_t(appended.size()) - 1,
-                                  item.extra->label, replacing});
+        if (!replacing) appended_variants.push_back(uint8_t(v));
+        result.applied.push_back({uint8_t(c), m,
+                                  replacing ? uint32_t(e.replaces) : max + uint32_t(appended_variants.size()) - 1, e.label,
+                                  replacing, v, KeyOf(e)});
         continue;
       }
       const suits::Suit* s = item.suit;
@@ -322,14 +338,15 @@ ApplyResult Apply(const GuestBytes& g, const AllocFn& alloc, const std::vector<E
         PutBe16(g, r + 6, s->part_cat);
       }
       appended.push_back(uint8_t(m));
-      result.applied.push_back({uint8_t(c), m, max + uint32_t(appended.size()) - 1, s->Label()});
+      appended_variants.push_back(1);
+      result.applied.push_back({uint8_t(c), m, max + uint32_t(appended_variants.size()) - 1, s->Label(), false, 1, s->Label()});
     }
-    costume_lists::FillMoved(g, now, appended, list_block, var_block, kTableBlock);
+    costume_lists::FillMoved(g, now, appended, list_block, var_block, kTableBlock, appended_variants);
     for (const auto& [index, m] : replacements) g.Write(list_block + index, uint8_t(m));
     if (appends) PutBe32(g, kModelTable + 8 * c + 4, record_block);
     PutBe32(g, kListTable + 4 * c, list_block);
     PutBe32(g, kVarTable + 4 * c, var_block);
-    g.Write(kLenTable + c, uint8_t(len + added));
+    g.Write(kLenTable + c, uint8_t(len + listed));
     g.Write(kMaxTable + c, uint8_t(max + added));
     result.guard.records[c] = count + appends;
   }
@@ -381,6 +398,27 @@ std::map<uint32_t, std::vector<uint8_t>> AppendedModels(const std::vector<Applie
     if (!a.replaced) models[a.character].push_back(uint8_t(a.model));
   }
   return models;
+}
+
+std::map<uint32_t, std::vector<uint8_t>> AppendedVariants(const std::vector<Applied>& applied) {
+  std::map<uint32_t, std::vector<uint8_t>> variants;
+  for (const Applied& a : applied) {
+    if (!a.replaced) variants[a.character].push_back(uint8_t(a.variants));
+  }
+  return variants;
+}
+
+std::string KeyOf(const Extra& e) { return e.key.empty() ? e.label : e.key; }
+
+uint32_t VariantsOf(const Extra& e) { return e.records.empty() ? 1u : uint32_t(e.records.size()); }
+
+const std::string* RefusedLabel(const ApplyResult& r, const std::vector<Extra>& rows, const std::string& label) {
+  for (const Extra& e : rows) {
+    if (e.label != label) continue;
+    const auto it = r.refused.find(KeyOf(e));
+    if (it != r.refused.end()) return &it->second;
+  }
+  return nullptr;
 }
 
 std::vector<Raised> RaiseCountRow(const GuestBytes& g, uint32_t row, const SuitCounts& suits) {

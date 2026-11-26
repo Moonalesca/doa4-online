@@ -301,6 +301,10 @@ class Format2 {
     o.character = int(v);
     if (!LabelText(w[2])) return At(n, "bad label " + Quoted(w[2]));
     o.label = std::string(w[2]);
+    if (const auto it = outfit_labels_.find(o.label); it != outfit_labels_.end()) {
+      return At(n, "outfit " + Quoted(w[2]) + " is declared twice (first on line " + std::to_string(it->second) + ")");
+    }
+    outfit_labels_.emplace(o.label, n);
     if (!Number(w[3], kMaxUnderwear, &v) || v == 0) return At(n, "bad underwear count " + Quoted(w[3]));
     o.underwear = int(v);
     std::vector<std::string_view> entries;
@@ -336,6 +340,11 @@ class Format2 {
         ref.id = part.id;
         ref.files = part.files;
         ref.row_name = part.row_name;
+      }
+      for (const PartRef& had : o.parts) {
+        if (had.kind == ref.kind && had.id == ref.id && had.retail == ref.retail) {
+          return At(n, "parts list entry " + Quoted(e) + " is named twice");
+        }
       }
       o.parts.push_back(std::move(ref));
     }
@@ -407,6 +416,7 @@ class Format2 {
   std::set<std::string> model_tprs_;  // the tprs of every body and part line
   bool open_ = false;                 // the last outfit still takes body lines
   size_t outfit_line_ = 0;
+  std::map<std::string, size_t> outfit_labels_;  // label -> its outfit line (refusals are keyed by source/label)
 };
 
 }  // namespace

@@ -893,6 +893,66 @@ static void TestBoxSwitchKeepsManyCarried() {
   }
 }
 
+// carrysuits_variant_counts (DOA2U Task 4): Kokoro's tables as costumes::Apply leaves them for a library outfit of 3
+// variants (models 20, 21, 22) and a costume of 1 (model 23), built with the same helper Apply uses; CarrySuits is given
+// (first model, variant count) per costume. The box switched off and on twice from each start state keeps both: her list
+// is her own 7, the box's 2 when on, then 20 21 22 23; her variants are 1 each, then 3 and 1; len and max follow (len +4,
+// max +2). Variant count 1 for the outfit would give list 20 23 with max right but len 2 short and var 1 1.
+static void TestCarrySuitsVariantCounts() {
+  namespace cl = doa4::costume_lists;
+  const auto any = [](uint32_t, uint32_t, bool) { return true; };
+  const CostumeTables& t = g_tables[0x0A];
+  CHECK(t.length == 7 && t.maximum == 7);  // precondition: one list entry per retail costume
+  for (const bool start_on : {true, false}) {
+    CostumeGuest g;
+    TweakPatcher patcher;
+    patcher.CaptureOriginals(g.guest, g.alloc);
+    if (start_on) CHECK(patcher.Apply(g.guest, kKokoroKimonos, true, any).empty());
+    const cl::Tables now = cl::Read(g.guest, 0x0A);
+    const uint32_t list = g.alloc(256), variants = g.alloc(256);
+    cl::FillMoved(g.guest, now, {20, 21, 22, 23}, list, variants, 256, {3, 1});
+    g.SetBe32(kCostumeList + 4 * 0x0A, list);
+    g.SetBe32(kCostumeVariants + 4 * 0x0A, variants);
+    g.bytes[kCostumeLength + 0x0A] = uint8_t(now.length + 4);
+    g.bytes[kCostumeMax + 0x0A] = uint8_t(now.maximum + 2);
+    // A variant list of another size: refused by name before anything is allocated or changed.
+    const int allocs_before = g.allocs;
+    CHECK(patcher.CarrySuits(g.guest, g.alloc, 0x0A, {20, 23}, {3}) == "charId 10: 1 variant counts for 2 costumes");
+    CHECK(g.allocs == allocs_before);
+    CHECK(patcher.CarrySuits(g.guest, g.alloc, 0x0A, {20, 23}, {3, 1}).empty());
+    const auto expect = [&](bool on) {
+      std::vector<uint8_t> want_list(t.list.begin(), t.list.end()), want_var(t.variants.begin(), t.variants.end());
+      if (on) {
+        want_list.insert(want_list.end(), {0x08, 0x03});
+        want_var.insert(want_var.end(), {1, 1});
+      }
+      want_list.insert(want_list.end(), {20, 21, 22, 23});
+      want_var.insert(want_var.end(), {3, 1});
+      const uint32_t l = g.Be32(kCostumeList + 4 * 0x0A), v = g.Be32(kCostumeVariants + 4 * 0x0A);
+      const uint32_t n = uint32_t(want_list.size()), m = uint32_t(want_var.size());
+      CHECK(g.guest.Read(kCostumeLength + 0x0A) == n && g.guest.Read(kCostumeMax + 0x0A) == m);
+      bool listed = true, counted = true, zeros = true;
+      for (uint32_t i = 0; i < n; ++i) listed = listed && g.guest.Read(l + i) == want_list[i];
+      for (uint32_t i = 0; i < m; ++i) counted = counted && g.guest.Read(v + i) == want_var[i];
+      for (uint32_t i = n; i < 256; ++i) zeros = zeros && g.guest.Read(l + i) == 0;
+      for (uint32_t i = m; i < 256; ++i) zeros = zeros && g.guest.Read(v + i) == 0;
+      CHECK(listed);
+      CHECK(counted);
+      CHECK(zeros);
+      CHECK(LookUp(g, 0x0A, m - 2) == 20 && LookUp(g, 0x0A, m - 1) == 23);
+      CHECK(patcher.IsOn(g.guest, kKokoroKimonos) == on);
+      CHECK(g.stray_writes == 0);
+    };
+    expect(start_on);
+    for (int round = 0; round < 2; ++round) {
+      CHECK(patcher.Apply(g.guest, kKokoroKimonos, !start_on, any).empty());
+      expect(!start_on);
+      CHECK(patcher.Apply(g.guest, kKokoroKimonos, start_on, any).empty());
+      expect(start_on);
+    }
+  }
+}
+
 // The tests that use the patch sites' originals.
 // A general rule (first written for the vanilla box's Task 7, whose load skipped the tweaks; vanilla mode no longer does):
 // Apply(i, false) on a live tweak that was never applied, after EndLoad (the wipe turning off a box whose apply at load
@@ -1016,6 +1076,7 @@ int main() {
     TestCostumeBlockFailure();
     TestNeverAppliedCostumeOffWritesNothing();
     TestBoxSwitchKeepsManyCarried();
+    TestCarrySuitsVariantCounts();
   } else if (doa4_test::ReportNoImage("tweaks: the costume tweaks on the image's costume tables", why)) {
     ++g_checks;
     ++g_failures;

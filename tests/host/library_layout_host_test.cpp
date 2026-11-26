@@ -556,7 +556,246 @@ static void TestShuffles() {
   }
 }
 
+// ---- v1_numbers_unchanged (Task 4): a format 1 only library keeps BASE c157714's numbers, rows, appended entries and
+// second table byte for byte. The expected strings were printed by this same function run on BASE (before any Task 4
+// source change; np_runs/d2u2/t4/logs/pin_base.log) and pasted here: they are BASE's output, not values typed from reading.
+
+static std::string HexBytes(const std::vector<uint8_t>& v) {
+  static const char* kDigits = "0123456789abcdef";
+  std::string out;
+  for (uint8_t b : v) {
+    out.push_back(kDigits[b >> 4]);
+    out.push_back(kDigits[b & 15]);
+  }
+  return out;
+}
+
+static std::string Joined(const std::vector<std::string>& v) {
+  std::string out;
+  for (const std::string& s : v) out += "[" + s + "]";
+  return out;
+}
+
+static void CheckPin(const char* what, const std::string& got, const std::string& want) {
+  ++g_checks;
+  if (got != want) {
+    std::printf("FAIL v1_numbers_unchanged %s:\n  got  %s\n  want %s\n", what, got.c_str(), want.c_str());
+    std::fflush(stdout);
+    ++g_failures;
+  }
+}
+
+static void TestV1NumbersUnchanged() {
+  std::printf("group: v1_numbers_unchanged\n");
+  const std::vector<Entry> builtin = {Slot(Colour(16, "colour red", 900), 1, 700),
+                                      Slot(Colour(16, "colour blue", 901), -1, 701)};
+  const std::vector<Checked> loaded = {Hold(Own(20, "o20", "t", 40)), Hold(Own(3, "o3", "s", 10)),
+                                       Hold(HeadIdx(3, 1, "h3", "s", 20)), Hold(HeadIdx(5, 0, "h5", "t", 30)),
+                                       Hold(HeadIdx(7, 0, "h7", "t", 50)), Hold(Own(3, "dup3", "s", 10))};
+  const Layout l = lib::Order(builtin, loaded);
+  std::vector<std::string> numbers;
+  for (size_t k = 0; k < l.list.size(); ++k) {
+    std::string n;
+    for (uint32_t j = 0; j < 4; ++j) n += (j ? " " : "") + std::to_string(l.FileNumber(k, j));
+    numbers.push_back(n);
+  }
+  std::vector<Checked> held = loaded;
+  for (const Entry& e : builtin) held.push_back(Hold(e.costume));
+  const std::vector<afs::Appended> app = l.AppendedEntries(held);
+  std::string mask;
+  for (const afs::Appended& a : app) mask += a.data ? '1' : '0';
+  const std::string got_labels = Joined(Labels(l)), got_numbers = Joined(numbers);
+  const std::string got_rows = Joined(Rows(l.TableRows(TestHeads))), got_refused = Joined(l.refused);
+  const std::string got_second = HexBytes(l.SecondTable(3, 2000));
+  std::printf("PIN labels=%s\nPIN numbers=%s\nPIN rows=%s\nPIN refused=%s\nPIN appended=%s\nPIN second=%s\n",
+              got_labels.c_str(), got_numbers.c_str(), got_rows.c_str(), got_refused.c_str(), mask.c_str(),
+              got_second.c_str());
+  CheckPin("labels", got_labels, "[o3][h3][h5][h7][colour red][colour blue][o20]");
+  CheckPin("numbers", got_numbers,
+           "[1640 1641 1642 1643][1644 1645 1646 1647][1648 1649 1650 1651][1652 1653 1654 1655][1656 1657 1658 1659]"
+           "[1660 1661 1662 1663][1664 1665 1666 1667]");
+  CheckPin("rows", got_rows,
+           "[3 1640 1641 1642 1643 -1 o3][3 1644 1645 102 103 -1 h3][5 1648 1649 110 111 -1 h5]"
+           "[7 1652 1653 65535 65535 -1 h7][16 1656 700 65535 65535 1 colour red][16 1660 701 65535 65535 -1 colour blue]"
+           "[20 1664 1665 1666 1667 -1 o20]");
+  CheckPin("refused", got_refused, "[s/dup3: the same costume as s/o3]");
+  CheckPin("appended", mask, "1111110011001100100010001111");
+  CheckPin("second", got_second,
+           "030007d0030007d1030007d2030007d3030007d4030007d5030007d6030007d7030007d8030007d9030007da030007db030007dc"
+           "030007dd030007de030007df030007e0030007e1030007e2030007e3030007e4030007e5030007e6030007e7030007e8030007e9"
+           "030007ea030007eb");
+}
+
+// ---- format 2 outfits (Task 4): numbering, rows and appended entries ----------------------------------------------------
+
+static lib::FilePair Pair(const char* stem, uint32_t seed) {
+  return lib::FilePair{F((std::string(stem) + ".tpr").c_str(), seed), F((std::string(stem) + ".cat").c_str(), seed + 1)};
+}
+
+static lib::PartRef PartRow(const char* id, uint32_t seed) {
+  lib::PartRef r;
+  r.kind = lib::PartRef::Kind::kPart;
+  r.id = id;
+  r.files = Pair(id, seed);
+  r.row_name = "ROW";
+  return r;
+}
+
+static lib::PartRef NoneRow() {
+  lib::PartRef r;
+  r.kind = lib::PartRef::Kind::kNone;
+  r.row_name = "ORIGINAL";
+  return r;
+}
+
+static lib::PartRef RetailRow(uint8_t n) {
+  lib::PartRef r;
+  r.kind = lib::PartRef::Kind::kRetail;
+  r.retail = n;
+  return r;
+}
+
+// A checked outfit the way Load makes one: bodies[i] (a `body default` is a copy of body 0's pair and shares its held
+// sources), one held pair per kPart row (null for none and retail rows); identity from library::Identity.
+static lib::CheckedOutfit HoldOutfit(int ch, const char* label, const char* source, const std::vector<lib::FilePair>& bodies,
+                                     const std::vector<lib::PartRef>& parts, const std::vector<bool>& is_default = {}) {
+  lib::CheckedOutfit k;
+  k.outfit.character = ch;
+  k.outfit.label = label;
+  k.outfit.source = source;
+  k.outfit.underwear = int(bodies.size());
+  k.outfit.bodies = bodies;
+  k.outfit.parts = parts;
+  k.outfit.identity = lib::Identity(k.outfit);
+  for (size_t u = 0; u < bodies.size(); ++u) {
+    if (u < is_default.size() && is_default[u]) {
+      k.bodies.push_back(k.bodies[0]);
+    } else {
+      k.bodies.push_back(lib::HeldPair{Src(), Src()});
+    }
+  }
+  for (const lib::PartRef& p : parts) {
+    k.parts.push_back(p.kind == lib::PartRef::Kind::kPart ? lib::HeldPair{Src(), Src()} : lib::HeldPair{});
+  }
+  return k;
+}
+
+static std::string Records(const Extra& e) {
+  std::string out;
+  for (const doa4::costumes::ExtraRecord& r : e.records) {
+    out += "[" + std::to_string(r.body_tpr) + " " + std::to_string(r.body_cat) + " " + std::to_string(r.part_tpr) + " " +
+           std::to_string(r.part_cat) + "]";
+  }
+  return out;
+}
+
+// v2_part_numbered_once: a part takes 2 numbers at its first use by a listed outfit and none after; an outfit takes 2 per
+// distinct body (`body default` reuses body 0's); format 1 entries keep 4 each, densely around the outfits.
+static void TestV2PartNumberedOnce() {
+  std::printf("group: v2_part_numbered_once\n");
+  const lib::PartRef pk1 = PartRow("pk1", 500), pk2 = PartRow("pk2", 510), pk3 = PartRow("pk3", 520);
+  const lib::CheckedOutfit a = HoldOutfit(3, "A", "d", {Pair("a0", 600), Pair("a1", 610)}, {pk1, pk2});
+  const lib::CheckedOutfit b = HoldOutfit(3, "B", "d", {Pair("b0", 620)}, {pk1, NoneRow(), pk3});
+  // body default: bodies 0 and 1 are one pair; body 2 its own. Retail row 1 of character 5 (TestHeads: 112, 113).
+  const lib::CheckedOutfit c =
+      HoldOutfit(5, "C", "d", {Pair("c0", 630), Pair("c0", 630), Pair("c2", 640)}, {RetailRow(1)}, {false, true, false});
+  const std::vector<Checked> loaded = {Hold(Own(5, "o5", "s", 60)), Hold(Own(3, "o3", "s", 10))};
+  const Layout l = lib::Order({}, loaded, {c, a, b});
+  CHECK(Joined(Labels(l)) == "[o3][A][B][o5][C]");
+  CHECK(l.refused.empty());
+  // First numbers: o3 4, A 2 bodies + pk1 + pk2 = 8, B 1 body + pk3 = 4 (pk1 already numbered), o5 4, C 2 distinct bodies.
+  CHECK(l.list.size() == 5 && l.FileNumber(0, 0) == 1640 && l.FileNumber(1, 0) == 1644 && l.FileNumber(2, 0) == 1652 &&
+        l.FileNumber(3, 0) == 1656 && l.FileNumber(4, 0) == 1660);
+  CHECK(l.SecondTable(3, 2000).size() == 4 * 24);  // 4 + 8 + 4 + 4 + 4 numbers
+  const std::vector<Extra> rows = l.TableRows(TestHeads);
+  CHECK(rows.size() == 5);
+  if (rows.size() != 5) return;
+  CHECK(RowText(rows[0]) == "3 1640 1641 1642 1643 -1 o3" && rows[0].records.empty());
+  // v = r * U + u
+  CHECK(Records(rows[1]) == "[1644 1645 1648 1649][1646 1647 1648 1649][1644 1645 1650 1651][1646 1647 1650 1651]");
+  CHECK(Records(rows[2]) == "[1652 1653 1648 1649][1652 1653 65535 65535][1652 1653 1654 1655]");
+  CHECK(RowText(rows[3]) == "5 1656 1657 1658 1659 -1 o5");
+  CHECK(Records(rows[4]) == "[1660 1661 112 113][1660 1661 112 113][1662 1663 112 113]");
+  // same_label_two_sources_distinct (layout half): a library row's key is "<source>/<label>", a colour slot's is empty.
+  CHECK(rows[0].key == "s/o3" && rows[1].key == "d/A" && rows[4].key == "d/C");
+  {
+    const Layout s = lib::Order({Slot(Colour(16, "colour red", 900), 1, 700)}, {Hold(Own(16, "colour", "s", 70))});
+    const std::vector<Extra> srows = s.TableRows(TestHeads);
+    CHECK(srows.size() == 2 && srows[0].key.empty() && srows[1].key == "s/colour");
+  }
+  // Record 0 is also the row's own fields; one list entry, replaces -1.
+  CHECK(RowText(rows[1]) == "3 1644 1645 1648 1649 -1 A" && RowText(rows[4]) == "5 1660 1661 112 113 -1 C");
+  // Appended entries: each number's held source, the part from the outfit that numbered it.
+  std::vector<Checked> held = loaded;
+  const std::vector<afs::Appended> app = l.AppendedEntries(held, {a, b, c});
+  CHECK(app.size() == 24);
+  if (app.size() != 24) return;
+  const std::vector<const afs::Source*> p = Ptrs(app);
+  CHECK(p[4] == a.bodies[0].tpr.get() && p[5] == a.bodies[0].cat.get() && p[6] == a.bodies[1].tpr.get() &&
+        p[7] == a.bodies[1].cat.get());
+  CHECK(p[8] == a.parts[0].tpr.get() && p[9] == a.parts[0].cat.get() && p[10] == a.parts[1].tpr.get() &&
+        p[11] == a.parts[1].cat.get());
+  CHECK(p[12] == b.bodies[0].tpr.get() && p[13] == b.bodies[0].cat.get() && p[14] == b.parts[2].tpr.get() &&
+        p[15] == b.parts[2].cat.get());
+  CHECK(p[20] == c.bodies[0].tpr.get() && p[21] == c.bodies[0].cat.get() && p[22] == c.bodies[2].tpr.get() &&
+        p[23] == c.bodies[2].cat.get());
+  // Not held: placeholders, same count.
+  const std::vector<afs::Appended> none = l.AppendedEntries({}, {});
+  bool all_null = none.size() == 24;
+  for (const afs::Appended& x : none) all_null = all_null && !x.data;
+  CHECK(all_null);
+}
+
+// An outfit refused by Order takes no numbers: the part it would have numbered first is numbered by the next listed outfit.
+// Its refusal names it "<source>/<label>"; "no file number left" refuses an outfit whose numbers would pass 0xFFFE, and a
+// later smaller entry that still fits takes the numbers.
+static void TestV2RefusedTakesNoNumbers() {
+  std::printf("group: v2 refused outfit takes no numbers\n");
+  const lib::PartRef pk9 = PartRow("pk9", 700);
+  lib::CheckedOutfit x = HoldOutfit(4, "X", "d", {Pair("x0", 710)}, {pk9});
+  x.outfit.identity = {};
+  const lib::CheckedOutfit y = HoldOutfit(4, "Y", "d", {Pair("y0", 720)}, {pk9});
+  const lib::CheckedOutfit y2 = HoldOutfit(4, "Y2", "e", {Pair("y0", 720)}, {pk9});  // Y's identity
+  const Layout l = lib::Order({}, {}, {x, y, y2});
+  CHECK(Joined(Labels(l)) == "[Y]");
+  CHECK(Joined(l.refused) == "[d/X: its identity could not be computed][e/Y2: the same costume as d/Y]");
+  const std::vector<Extra> rows = l.TableRows(TestHeads);
+  CHECK(rows.size() == 1 && Records(rows[0]) == "[1640 1641 1642 1643]");
+  CHECK(l.SecondTable(3, 2000).size() == 16);
+
+  // The number limit: 15973 format 1 entries end at 65531 (as TestRefusals); an outfit of 3 number pairs (2 bodies and a
+  // part: 6 numbers) would need 65532..65537 and is refused by name; an outfit of 2 numbers after it (one body, a none
+  // row) still fits: 65532..65533.
+  std::vector<Checked> loaded;
+  loaded.reserve(15973);
+  for (uint32_t i = 0; i < 15973; ++i) {
+    Checked k;
+    k.costume.character = 0;
+    k.costume.label = "n" + std::to_string(i);
+    k.costume.body_cat = File{};
+    k.costume.part_tpr = File{};
+    k.costume.part_cat = File{};
+    k.costume.identity.fill(0x5A);
+    k.costume.identity[0] = uint8_t(i >> 24);
+    k.costume.identity[1] = uint8_t(i >> 16);
+    k.costume.identity[2] = uint8_t(i >> 8);
+    k.costume.identity[3] = uint8_t(i);
+    loaded.push_back(std::move(k));
+  }
+  const lib::CheckedOutfit big = HoldOutfit(0, "Big", "d", {Pair("g0", 730), Pair("g1", 740)}, {PartRow("pq", 750)});
+  const lib::CheckedOutfit small = HoldOutfit(0, "Small", "d", {Pair("s0", 760)}, {NoneRow()});
+  const Layout m = lib::Order({}, loaded, {big, small});
+  CHECK(m.list.size() == 15974);
+  CHECK(Joined(m.refused) == "[d/Big: no file number left]");
+  const std::vector<Extra> mrows = m.TableRows(TestHeads);
+  CHECK(mrows.size() == 15974 && Records(mrows.back()) == "[65532 65533 65535 65535]");
+  CHECK(m.SecondTable(3, 0).size() == 4 * (4 * 15973 + 2));
+}
+
 int main() {
+  TestV2PartNumberedOnce();
+  TestV2RefusedTakesNoNumbers();
+  TestV1NumbersUnchanged();
   TestNumbers();
   TestTwoPcs();
   TestAppended();

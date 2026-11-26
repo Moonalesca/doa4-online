@@ -138,20 +138,20 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### DOA2U import patch: the DOA2U costume runtime (used with its authors' permission)
+### DOA2U import patch: the DOA2U costume runtime (used with its author's permission)
 
-The DOA2U import patch for the community DOA4 recomp (its `README-DOA2U-IMPORT.txt`, dated 2026-11-04) by its
-authors: the runtime that draws imported DOA2U costumes (body bending, chains, arm roll, accessory, effect and
+The DOA2U import patch for the community DOA4 recomp (its `README-DOA2U-IMPORT.txt`, dated 2026-11-04) by cambion0685
+(Discord): the runtime that draws imported DOA2U costumes (body bending, chains, arm roll, accessory, effect and
 material drawing). `src/doa2u_*.cpp` and `src/doa2u_*.h` are taken from it, each marked as third-party in its first
 line, except `src/doa2u_shader_recipe.cpp` and `src/doa2u_shader_recipe.h`, which are DOA4 Online's own code; DOA4
 Online changed the others to run on every platform it builds for and to load packages named by its costume library. The
 patch's replacement shaders are not stored here: `src/doa2u_material_shaders.h` and `src/doa2u_shadow_shaders.h` hold
-recipes that derive them at run time from the player's own DOA4 image (with `src/doa2u_shader_recipe.h`), and the
-authors' own changed bytes are the literal bytes in those two headers. The patch's edits to the game's generated code
+recipes that derive them at run time from the player's own DOA4 image (with `src/doa2u_shader_recipe.h`), and its
+author's own changed bytes are the literal bytes in those two headers. The patch's edits to the game's generated code
 are carried by `src/doa4_doa2u_hooks.cpp` (wrappers that make the same calls at the same function entries and exits)
 and `src/doa4_doa2u_copies.cpp` (copies of seven generated functions whose lines ending `// doa2u` are the patch's
 lines). The patch states no licence terms (its readme and `doa2u-import-patch.json` say nothing about them); its
-authors gave their permission to use this code in DOA4 Online builds (2026-11-25), and it is used with that
+author gave permission to use this code in DOA4 Online builds (2026-11-25), and it is used with that
 permission, not under this repository's MIT licence.
 
 ### numpy (BSD 3-Clause)

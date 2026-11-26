@@ -374,7 +374,10 @@ std::vector<size_t> AppliedRows(const std::vector<costumes::Extra>& rows, const 
   std::map<uint8_t, size_t> next;  // per character: the first row after her last match
   for (const costumes::Applied& a : applied) {
     size_t i = next[a.character];
-    while (i < rows.size() && !(rows[i].character == a.character && rows[i].label == a.label)) ++i;
+    // By key (DOA2U Task 4, ruling Q4.8): a row's KeyOf ("<source>/<label>", a colour slot's label) against the Applied's
+    // key, or its label when it carries none.
+    const std::string& key = a.key.empty() ? a.label : a.key;
+    while (i < rows.size() && !(rows[i].character == a.character && costumes::KeyOf(rows[i]) == key)) ++i;
     if (i < rows.size()) next[a.character] = i + 1;
     out.push_back(i);
   }

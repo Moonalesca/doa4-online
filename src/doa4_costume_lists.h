@@ -47,15 +47,21 @@ inline Tables Read(const GuestBytes& guest, uint32_t character) {
 }
 
 // Fills the two blocks: `from`, then `added`, then zeros. Nothing the game reads changes.
+// `added` is the list entries appended (models, in list order). `added_variants` is each appended costume's variant byte,
+// in order: empty means one costume of one variant per entry of `added` (every caller before DOA2U Task 4); otherwise its
+// sum must equal added.size() (a format 2 outfit of N records is N list entries and one variant byte N).
 inline void FillMoved(const GuestBytes& guest, const Tables& from, const std::vector<uint8_t>& added, uint32_t list_block,
-                      uint32_t variants_block, uint32_t block_size) {
+                      uint32_t variants_block, uint32_t block_size, const std::vector<uint8_t>& added_variants = {}) {
   const uint32_t n = uint32_t(added.size());
+  const uint32_t costumes = added_variants.empty() ? n : uint32_t(added_variants.size());
   for (uint32_t i = 0; i < block_size; ++i) {
     const uint8_t entry = i < from.length ? guest.Read(from.list + i)
                           : i < from.length + n ? added[i - from.length]
                                                 : uint8_t(0);
     guest.Write(list_block + i, entry);
-    const uint8_t count = i < from.maximum ? guest.Read(from.variants + i) : i < from.maximum + n ? uint8_t(1) : uint8_t(0);
+    const uint8_t count = i < from.maximum           ? guest.Read(from.variants + i)
+                          : i < from.maximum + costumes ? (added_variants.empty() ? uint8_t(1) : added_variants[i - from.maximum])
+                                                        : uint8_t(0);
     guest.Write(variants_block + i, count);
   }
 }

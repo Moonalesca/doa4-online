@@ -109,6 +109,8 @@ line N: ...`). The texts after `line N: `:
 | `a parts list has 1 to 16 entries, this one has N` | |
 | `bad retail head 'retail:<x>'` | not 0 to 254 |
 | `'<id>' is not a part of character C in this source` | no `part` line of that character with that id before the outfit |
+| `outfit '<label>' is declared twice (first on line M)` | a second outfit with a label already used in this source (an outfit is named `<source>/<label>`) |
+| `parts list entry '<x>' is named twice` | one parts list naming a part id, `none` or `retail:N` twice |
 | `outfit '<label>' needs U body lines, it has K` | named at the outfit's line: another line came, or the text ended, before its U bodies |
 | `a body line that no outfit asked for` | a body line with no outfit before it, or past U |
 | `a body line has 3 words, or 2 for body default; this one has N` | |
@@ -121,11 +123,31 @@ line N: ...`). The texts after `line N: `:
 | `package model '<x>' is not the tpr of a body or part line` | checked when the text ends, at the package's line |
 | `unknown line '<x>'` | any other first word (`costume` too) |
 
-An outfit that passes the grammar is then checked at start, like a format 1 costume, and refused whole by its first
-failing check (`[doa4][LIBRARY] refused <source>/<label>: ...`): `character 22 takes no costumes`, `retail:N is not
-one of her K head parts`, a body or part file above the size limit, missing, of another size or SHA-1, shorter than 16
-bytes or an empty slot's bytes (format 1's texts), then a package file missing or of another size or SHA-1. Each file
-of a source is checked once: a bad file shared by several outfits refuses each of them with the same reason.
+An outfit that passes the grammar is then checked at start, like a format 1 costume, and left out whole by its first
+failing check, logged as `[doa4][LIBRARY] skipped <source>/<label>: <why>` (the same line as a skipped format 1
+costume): `character 22 takes no costumes`, `retail:N is not one of her K head parts`, a body or part file above the
+size limit, missing, of another size or SHA-1, shorter than 16 bytes or an empty slot's bytes (format 1's texts), then a
+package file missing or of another size or SHA-1. Each file of a source is checked once: a bad file shared by several
+outfits refuses each of them with the same reason. A whole source the parser refuses is `[doa4][LIBRARY] skipped
+<source>: line N: ...`. Two later steps can still refuse a listed outfit:
+
+- the list (D1's order): `[doa4][LIBRARY] refused <source>/<label>: <why>`, with `the same costume as
+  <source>/<label>` (an equal identity already listed) or `no file number left`;
+- the costume tables, per character: first `[doa4][LIBRARY] charId <c>: <label>: <why>`, then `[doa4][LIBRARY]
+  <source>/<label> refused: <why>`, with `too many costumes (at most 255); not added` for each of the limits below.
+
+### Outfit numbers and limits
+
+An outfit of U bodies and R rows is one costume in her list (COS. number, `max` + 1) with U x R variants, one model
+record each: variant v = r x U + u wears body u and row r. Its file numbers follow the format 1 costumes before it in
+list order: 2 for each body (a `body default`, or any body with body 0's bytes, reuses that body's 2) and 2 for each part
+the first time a listed outfit of its source names it (later outfits naming the part reuse its numbers); `none` and
+`retail:N` rows take none. A format 1 costume still takes 4 numbers, so a library without outfits is numbered as before.
+An outfit goes into her tables only if all of these hold, counting what went in before it for her: her list length
+plus U x R is at most 255, her costumes plus 1 at most 255, and her model records plus U x R at most 255 (model 255
+means "none"). One that does not fit is refused whole (none of its records, list entries or costume) and the ones
+after it are still tried. Its file numbers stay reserved: the numbers depend only on the list, so two PCs with one list
+number it alike.
 
 ### Outfit identity
 

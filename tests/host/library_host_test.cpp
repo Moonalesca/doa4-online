@@ -540,7 +540,20 @@ static std::string ParseError(const std::string& text) {
   return r.error;
 }
 
+// Format 1 duplicate labels (Task 4 ruling Q4.2, pinned at BASE c157714 before any Task 4 source change): two costume
+// lines of one source with the same label and different files both parse, in line order, with no error. Keying Apply's
+// refusals by source/label must keep this (the format 2 duplicate-outfit skip does not apply to format 1).
+static void TestFormat1DuplicateLabelPin() {
+  const std::string other = "costume 5 0 Same b2.tpr 100 " + Sha('e') + " b2.cat 200 " + Sha('f') + "\n";
+  const ParseResult r = ParseLibraryManifest(kHeader + TextLine("5", "0", "Same", false) + other);
+  CheckText("format 1 duplicate label: error", r.error, "");
+  CHECK(r.costumes.size() == 2);
+  CHECK(r.costumes.size() == 2 && r.costumes[0].label == "Same" && r.costumes[1].label == "Same" &&
+        r.costumes[0].body_tpr.name == "b.tpr" && r.costumes[1].body_tpr.name == "b2.tpr");
+}
+
 static void TestParseGood() {
+  TestFormat1DuplicateLabelPin();
   const std::string text = kHeader + TextLine("5", "own", "Kasu_1", true) + TextLine("24", "254", "x.y-Z", false) +
                            TextLine("0", "0", std::string(32, 'L'), false);
   const ParseResult r = ParseLibraryManifest(text);
@@ -779,7 +792,8 @@ static const char* const kRequiredCases[] = {
     "v2_minimal_outfit", "v2_shared_part", "v2_fold_order", "v2_undeclared_file_skips", "v2_declared_twice_skips",
     "v2_body_count_mismatch_skips_short", "v2_body_count_mismatch_skips_long", "v2_part_other_character_refused",
     "v2_package_unknown_model_refused", "v2_identity_differs_by_part_order", "v2_body_default_repeats_body0",
-    "v2_none_row_names", "v2_package_twice_skips", "v2_forms", "v2_header_only", "v2_parts_16", "v2_parts_17"};
+    "v2_none_row_names", "v2_package_twice_skips", "v2_forms", "v2_header_only", "v2_parts_16", "v2_parts_17",
+    "v2_outfit_label_twice_skips", "v2_parts_entry_twice_skips"};
 
 static void TestManifestCases() {
   const fs::path folder = CaseFolder();

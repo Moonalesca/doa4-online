@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <optional>
 #include <utility>
 
 #include "doa4_file_rows.h"
@@ -12,6 +13,8 @@ namespace doa4::library {
 namespace {
 
 constexpr uint16_t kNone = 0xFFFF;
+constexpr uint32_t kFirstNumber = 1640;
+constexpr uint32_t kLastNumber = 0xFFFE;  // 65535 is "no file"
 
 // "<source>/<label>", or "<label>" when the source is empty (the shape of Loaded::skipped).
 std::string Name(const Costume& c) { return c.source.empty() ? c.label : c.source + "/" + c.label; }
@@ -23,10 +26,35 @@ bool AllZero(const std::array<uint8_t, 20>& id) {
 // D5: a colour slot is the costume with one file (no body cat).
 bool IsColourSlot(const Costume& c) { return !c.body_cat; }
 
+// A format 2 part's numbering key: its source, character and id (a part line belongs to one source and character).
+std::string PartKey(const Outfit& o, const PartRef& p) {
+  return o.source + "\n" + std::to_string(o.character) + "\n" + p.id;
+}
+
+// An outfit as a list entry's identity set: character, label, source, identity; body 0's pair as its body files (so it is
+// never read as a colour slot), no part files.
+Entry OutfitEntry(const CheckedOutfit& c) {
+  Entry e;
+  e.costume.character = uint8_t(c.outfit.character);
+  e.costume.head = kOwnHead;
+  e.costume.label = c.outfit.label;
+  e.costume.source = c.outfit.source;
+  if (!c.outfit.bodies.empty()) {
+    e.costume.body_tpr = c.outfit.bodies[0].tpr;
+    e.costume.body_cat = c.outfit.bodies[0].cat;
+  }
+  e.costume.identity = c.outfit.identity;
+  e.outfit = c.outfit;
+  e.held = true;
+  return e;
+}
+
 }  // namespace
 
+uint64_t Layout::NumberCount() const { return uses.empty() ? 4 * uint64_t(list.size()) : uint64_t(uses.size()); }
+
 std::vector<uint8_t> Layout::SecondTable(uint8_t archive, uint32_t first_entry) const {
-  const uint64_t rows = 4 * uint64_t(list.size());
+  const uint64_t rows = NumberCount();
   if (rows == 0 || uint64_t(first_entry) + rows > 65536) return {};
   std::vector<uint8_t> out;
   out.reserve(size_t(rows) * 4);
@@ -37,20 +65,42 @@ std::vector<uint8_t> Layout::SecondTable(uint8_t archive, uint32_t first_entry) 
   return out;
 }
 
-std::vector<afs::Appended> Layout::AppendedEntries(const std::vector<Checked>& held) const {
-  std::vector<afs::Appended> out(4 * list.size());
-  for (size_t k = 0; k < list.size(); ++k) {
-    const Entry& e = list[k];
+std::vector<afs::Appended> Layout::AppendedEntries(const std::vector<Checked>& held,
+                                                   const std::vector<CheckedOutfit>& held_outfits) const {
+  std::vector<afs::Appended> out(static_cast<size_t>(NumberCount()));
+  // Each use's list entry k, its file j (0 body tpr, 1 body cat, 2 part tpr, 3 part cat) and the body or row index.
+  std::vector<Use> all = uses;
+  if (all.empty()) {
+    for (size_t k = 0; k < list.size(); ++k) {
+      for (uint8_t j = 0; j < 4; ++j) all.push_back({k, j, 0});
+    }
+  }
+  for (size_t i = 0; i < all.size(); ++i) {
+    const Use& u = all[i];
+    const Entry& e = list[u.k];
     if (!e.held) continue;
+    if (e.outfit) {
+      const auto match = std::find_if(held_outfits.begin(), held_outfits.end(), [&](const CheckedOutfit& c) {
+        return c.outfit.identity == e.costume.identity;
+      });
+      if (match == held_outfits.end()) continue;  // a placeholder
+      const std::vector<HeldPair>& pairs = u.file < 2 ? match->bodies : match->parts;
+      if (size_t(u.index) >= pairs.size()) continue;
+      out[i].data = (u.file % 2 == 0) ? pairs[size_t(u.index)].tpr : pairs[size_t(u.index)].cat;
+      continue;
+    }
     const auto match = std::find_if(held.begin(), held.end(),
                                     [&](const Checked& c) { return c.costume.identity == e.costume.identity; });
     if (match == held.end()) continue;  // a placeholder; MarkEmptySlots marks it
-    out[4 * k + 0].data = match->body_tpr;
-    if (IsColourSlot(e.costume)) continue;
-    out[4 * k + 1].data = match->body_cat;
-    if (e.costume.head != kOwnHead) continue;
-    out[4 * k + 2].data = match->part_tpr;
-    out[4 * k + 3].data = match->part_cat;
+    if (u.file == 0) {
+      out[i].data = match->body_tpr;
+    } else if (!IsColourSlot(e.costume) && u.file == 1) {
+      out[i].data = match->body_cat;
+    } else if (!IsColourSlot(e.costume) && e.costume.head == kOwnHead && u.file == 2) {
+      out[i].data = match->part_tpr;
+    } else if (!IsColourSlot(e.costume) && e.costume.head == kOwnHead && u.file == 3) {
+      out[i].data = match->part_cat;
+    }
   }
   return out;
 }
@@ -63,6 +113,31 @@ std::vector<costumes::Extra> Layout::TableRows(const std::function<std::vector<H
     costumes::Extra x;
     x.character = e.costume.character;
     x.label = e.costume.label;
+    x.key = e.costume.source.empty() ? std::string() : e.costume.source + "/" + e.costume.label;
+    if (e.outfit) {
+      const Outfit& o = *e.outfit;
+      const std::vector<HeadPair> pairs = heads ? heads(e.costume.character) : std::vector<HeadPair>{};
+      const size_t u_count = e.body_numbers.size();
+      for (size_t v = 0; v < u_count * o.parts.size(); ++v) {
+        const size_t u = v % u_count, r = v / u_count;  // v = r * U + u (R2 Q1)
+        HeadPair part{kNone, kNone};
+        if (o.parts[r].kind == PartRef::Kind::kPart && r < e.row_numbers.size()) {
+          part = e.row_numbers[r];
+        } else if (o.parts[r].kind == PartRef::Kind::kRetail && o.parts[r].retail < pairs.size()) {
+          part = pairs[o.parts[r].retail];
+        }
+        x.records.push_back({e.body_numbers[u].first, e.body_numbers[u].second, part.first, part.second});
+      }
+      x.replaces = -1;
+      if (!x.records.empty()) {
+        x.body_tpr = x.records[0].body_tpr;
+        x.body_cat = x.records[0].body_cat;
+        x.part_tpr = x.records[0].part_tpr;
+        x.part_cat = x.records[0].part_cat;
+      }
+      out.push_back(std::move(x));
+      continue;
+    }
     x.body_tpr = uint16_t(FileNumber(k, 0));
     if (IsColourSlot(e.costume)) {
       x.body_cat = e.retail_cat;
@@ -89,9 +164,9 @@ std::vector<costumes::Extra> Layout::TableRows(const std::function<std::vector<H
   return out;
 }
 
-Layout Order(const std::vector<Entry>& builtin, const std::vector<Checked>& loaded) {
+Layout Order(const std::vector<Entry>& builtin, const std::vector<Checked>& loaded, const std::vector<CheckedOutfit>& outfits) {
   std::vector<Entry> all;
-  all.reserve(builtin.size() + loaded.size());
+  all.reserve(builtin.size() + loaded.size() + outfits.size());
   all.insert(all.end(), builtin.begin(), builtin.end());
   for (const Checked& c : loaded) {
     Entry e;
@@ -101,12 +176,16 @@ Layout Order(const std::vector<Entry>& builtin, const std::vector<Checked>& load
     e.retail_cat = kNone;
     all.push_back(std::move(e));
   }
-  // D1: characters ascending; stable, so builtin stays before loaded and each keeps its own order inside a character.
+  for (const CheckedOutfit& c : outfits) all.push_back(OutfitEntry(c));
+  // D1: characters ascending; stable, so builtin stays before loaded, loaded before the outfits, and each keeps its own
+  // order inside a character.
   std::stable_sort(all.begin(), all.end(),
                    [](const Entry& a, const Entry& b) { return a.costume.character < b.costume.character; });
 
   Layout out;
   std::map<std::array<uint8_t, 20>, size_t> listed;  // identity -> its index in out.list
+  std::map<std::string, HeadPair> part_numbers;      // PartKey -> its numbers, from its first listed use
+  const auto next = [&]() { return kFirstNumber + uint32_t(out.uses.size()); };
   for (Entry& e : all) {
     const std::string name = Name(e.costume);
     if (AllZero(e.costume.identity)) {
@@ -117,11 +196,67 @@ Layout Order(const std::vector<Entry>& builtin, const std::vector<Checked>& load
       out.refused.push_back(name + ": the same costume as " + Name(out.list[it->second].costume));
       continue;
     }
-    if (out.FileNumber(out.list.size(), 3) > 0xFFFE) {  // 65535 is "no file"
+    const size_t k = out.list.size();
+    if (!e.outfit) {
+      if (next() + 3 > kLastNumber) {  // D2's 4 numbers
+        out.refused.push_back(name + ": no file number left");
+        continue;
+      }
+      out.first.push_back(next());
+      for (uint8_t j = 0; j < 4; ++j) out.uses.push_back({k, j, 0});
+      listed.emplace(e.costume.identity, k);
+      out.list.push_back(std::move(e));
+      continue;
+    }
+    // An outfit: 2 numbers per distinct body (`body default`, or any body with body u's bytes, reuses that body's), 2 per
+    // part at its first use by a listed outfit, none for a part already numbered; none for none and retail rows. A refused
+    // outfit takes none.
+    const Outfit& o = *e.outfit;
+    std::vector<int> body_from(o.bodies.size(), -1);  // the earlier body whose numbers body u reuses, or -1
+    uint32_t needed = 0;
+    for (size_t u = 0; u < o.bodies.size(); ++u) {
+      for (size_t w = 0; w < u && body_from[u] < 0; ++w) {
+        if (body_from[w] < 0 && o.bodies[w].tpr.sha1 == o.bodies[u].tpr.sha1 && o.bodies[w].cat.sha1 == o.bodies[u].cat.sha1) {
+          body_from[u] = int(w);
+        }
+      }
+      if (body_from[u] < 0) needed += 2;
+    }
+    for (const PartRef& p : o.parts) {
+      if (p.kind == PartRef::Kind::kPart && !part_numbers.count(PartKey(o, p))) needed += 2;
+    }
+    if (next() + needed - 1 > kLastNumber) {
       out.refused.push_back(name + ": no file number left");
       continue;
     }
-    listed.emplace(e.costume.identity, out.list.size());
+    out.first.push_back(next());
+    for (size_t u = 0; u < o.bodies.size(); ++u) {
+      if (body_from[u] >= 0) {
+        e.body_numbers.push_back(e.body_numbers[size_t(body_from[u])]);
+        continue;
+      }
+      e.body_numbers.push_back({uint16_t(next()), uint16_t(next() + 1)});
+      out.uses.push_back({k, 0, int(u)});
+      out.uses.push_back({k, 1, int(u)});
+    }
+    for (size_t r = 0; r < o.parts.size(); ++r) {
+      const PartRef& p = o.parts[r];
+      if (p.kind != PartRef::Kind::kPart) {
+        e.row_numbers.push_back({kNone, kNone});
+        continue;
+      }
+      const std::string key = PartKey(o, p);
+      if (const auto it = part_numbers.find(key); it != part_numbers.end()) {
+        e.row_numbers.push_back(it->second);
+        continue;
+      }
+      const HeadPair pair{uint16_t(next()), uint16_t(next() + 1)};
+      out.uses.push_back({k, 2, int(r)});
+      out.uses.push_back({k, 3, int(r)});
+      part_numbers.emplace(key, pair);
+      e.row_numbers.push_back(pair);
+    }
+    listed.emplace(e.costume.identity, k);
     out.list.push_back(std::move(e));
   }
   return out;

@@ -1846,6 +1846,162 @@ static void TestRecordLimit250() {
   CHECK(AppliedIs(r, 4, 24, 254, 7, false, "c24_4 c0"));
 }
 
+// Format 1 duplicate labels in one source (Task 4 ruling Q4.2; pinned at BASE c157714, np_runs/d2u2/t4/logs/pin_base.log):
+// two library rows of one source with one label, the first accepted and the second refused by the record limit. The app
+// (dead_or_alive_4_app.h, the "[doa4][LIBRARY] {}/{} refused" loop) looks each row up in `refused`: at BASE by label, so
+// BOTH rows read as refused. Keyed by source/label the two rows share the key, so the result must stay the same.
+// After Task 4 the app looks each row up by KeyOf(row) (the row's key, "s/dup" for both here); the pinned result is BASE's.
+static std::string FlaggedRows(const ApplyResult& r, const std::vector<Extra>& rows) {
+  std::string out;
+  for (const Extra& e : rows) out += r.refused.count(KeyOf(e)) ? '1' : '0';
+  return out;
+}
+
+static void TestFormat1DuplicateLabels() {
+  FakeGuest g;
+  PokeBe32(g, kModelTable + 4, 0x82C5E720 + 8 * 254);
+  CHECK(RecordCount(g.guest, 24) == 254);  // precondition: one record left
+  std::vector<Extra> rows = {MakeExtra(24, 901, 902, -1, "dup"), MakeExtra(24, 903, 904, -1, "dup")};
+  rows[0].key = rows[1].key = "s/dup";
+  const ApplyResult r = Apply(g.guest, g.alloc, rows, {});
+  std::printf("PIN format1 dup: flagged=%s applied=%zu refused=%zu errors=%zu\n", FlaggedRows(r, rows).c_str(),
+              r.applied.size(), r.refused.size(), r.errors.size());
+  CHECK(FlaggedRows(r, rows) == "11");
+  CHECK(r.applied.size() == 1 && AppliedIs(r, 0, 24, 254, 3, false, "dup"));
+  CHECK(r.refused.size() == 1 && r.errors.size() == 1 &&
+        r.errors[0] == "charId 24: dup: too many costumes (at most 255); not added");
+}
+
+// ---- format 2 outfits (Task 4): U x R records per list entry -----------------------------------------------------------
+
+// An outfit row of `n` records: record v = {base + 2v, base + 2v + 1, 0x4000 + v, 0x5000 + v}; record 0 also in the fields.
+static Extra OutfitExtra(uint8_t c, const std::string& label, const std::string& key, uint32_t n, uint16_t base) {
+  Extra e = MakeExtra(c, base, uint16_t(base + 1), -1, label.c_str());
+  e.key = key;
+  for (uint32_t v = 0; v < n; ++v) {
+    e.records.push_back({uint16_t(base + 2 * v), uint16_t(base + 2 * v + 1), uint16_t(0x4000 + v), uint16_t(0x5000 + v)});
+  }
+  e.part_tpr = 0x4000;
+  e.part_cat = 0x5000;
+  return e;
+}
+
+// v2_records_fold: an outfit of U x R = 4 (U 2, R 2) is one list entry with 4 variants: records count..count+3 in variant
+// order, list bytes the same models, var byte 4, len += 4, max += 1; the lookup gives record count + v for variant v; one
+// Applied (first model, variants 4); the guard and TableBytes cover all 4 records.
+static void TestV2RecordsFold() {
+  FakeGuest g;
+  const uint32_t c = 18;  // Spartan: 8 records, max 7, len 7
+  CHECK(RecordCount(g.guest, c) == 8 && g.Get(kMaxTable + c) == 7 && g.Get(kLenTable + c) == 7);  // precondition
+  const Extra o = OutfitExtra(uint8_t(c), "fold", "d/fold", 4, 0x6100);
+  const Extra after = OutfitExtra(uint8_t(c), "after", "d/after", 1, 0x6200);
+  const ApplyResult r = Apply(g.guest, g.alloc, {o, after}, {});
+  CHECK(r.errors.empty() && r.refused.empty());
+  CHECK(r.applied.size() == 2);
+  if (r.applied.size() != 2) return;
+  CHECK(AppliedIs(r, 0, uint8_t(c), 8, 7, false, "fold") && r.applied[0].variants == 4);
+  CHECK(AppliedIs(r, 1, uint8_t(c), 12, 8, false, "after") && r.applied[1].variants == 1);
+  for (uint32_t v = 0; v < 4; ++v) {
+    CHECK(RecordIs(g, c, 8 + v, uint16_t(0x6100 + 2 * v), uint16_t(0x6101 + 2 * v), uint16_t(0x4000 + v), uint16_t(0x5000 + v)));
+    CHECK(GameLookup(g, c, 7, v) == 8 + v);
+  }
+  CHECK(RecordIs(g, c, 12, 0x6200, 0x6201, 0x4000, 0x5000) && GameLookup(g, c, 8, 0) == 12);
+  CHECK(g.Get(kLenTable + c) == 12 && g.Get(kMaxTable + c) == 9);
+  const std::vector<uint8_t> var = VariantsOf(g, c), list = ListOf(g, c);
+  CHECK(var.size() == 9 && var[7] == 4 && var[8] == 1);
+  CHECK(list.size() == 12 && list[7] == 8 && list[8] == 9 && list[9] == 10 && list[10] == 11 && list[11] == 12);
+  CHECK(r.guard.records[c] == 13);
+  // TableBytes reads state.records[c] records: the last outfit record's 8 bytes are in it, and a guard one short leaves
+  // exactly 8 bytes out.
+  GuardState shorter = r.guard;
+  shorter.records[c] = 12;
+  CHECK(TableBytes(g.guest, r.guard).size() == TableBytes(g.guest, shorter).size() + 8);
+  // The counts: one costume per outfit (CountSuits), and its (first model, variant count) for CarrySuits.
+  CHECK(CountSuits(r.applied)[c] == 2);
+  const auto models = AppendedModels(r.applied);
+  const auto variants = AppendedVariants(r.applied);
+  CHECK(models.count(c) == 1 && models.at(c) == (std::vector<uint8_t>{8, 12}));
+  CHECK(variants.count(c) == 1 && variants.at(c) == (std::vector<uint8_t>{4, 1}));
+}
+
+// v2_len_limit_counts_variants: Lei Fang (len 70, max 7, records 48) brought to len 250 by 180 one-record extras; then an
+// outfit of 8 or 6 records is refused by the LIST LENGTH (250 + 6 > 255) and one of 5 accepted (250 + 5 = 255). Only the
+// len limit can fire: max 187 + 1 <= 255, records 228 + 8 <= 255 (asserted). Then three outfits of 64: the third would
+// make len 70 + 192 = 262 (counting list entries instead of records would accept it: 70 + 2 + 64 = 136).
+static void TestV2LenLimitCountsVariants() {
+  const uint8_t c = 12;
+  for (const uint32_t n : {8u, 6u, 5u}) {
+    FakeGuest g;
+    CHECK(g.Get(kLenTable + c) == 70 && g.Get(kMaxTable + c) == 7 && RecordCount(g.guest, c) == 48);  // precondition
+    std::vector<Extra> extras;
+    for (int j = 0; j < 180; ++j) extras.push_back(MakeExtra(c, uint16_t(2000 + 2 * j), uint16_t(2001 + 2 * j), -1, ("one" + std::to_string(j)).c_str()));
+    extras.push_back(OutfitExtra(c, "lf", "d/lf", n, 0x6300));
+    CHECK(7 + 180 + 1 <= 255 && 48 + 180 + n <= 255);  // precondition: only the len limit can fire
+    const ApplyResult r = Apply(g.guest, g.alloc, extras, {});
+    if (n > 5) {
+      CHECK(r.applied.size() == 180 && r.refused.size() == 1 && r.refused.count("d/lf") == 1 && r.refused.count("lf") == 0);
+      CHECK(r.errors.size() == 1 && r.errors[0] == "charId 12: lf: too many costumes (at most 255); not added");
+      CHECK(g.Get(kLenTable + c) == 250 && g.Get(kMaxTable + c) == 187 && r.guard.records[c] == 228);
+    } else {
+      CHECK(r.applied.size() == 181 && r.refused.empty());
+      CHECK(g.Get(kLenTable + c) == 255 && g.Get(kMaxTable + c) == 188 && r.guard.records[c] == 233);
+    }
+  }
+  {
+    FakeGuest g;
+    const std::vector<Extra> extras = {OutfitExtra(c, "w1", "d/w1", 64, 0x7000), OutfitExtra(c, "w2", "d/w2", 64, 0x7100),
+                                       OutfitExtra(c, "w3", "d/w3", 64, 0x7200)};
+    CHECK(48 + 3 * 64 <= 255 && 7 + 3 <= 255);  // precondition: records and costumes fit all three
+    const ApplyResult r = Apply(g.guest, g.alloc, extras, {});
+    CHECK(r.applied.size() == 2 && r.refused.size() == 1 && r.refused.count("d/w3") == 1);
+    CHECK(g.Get(kLenTable + c) == 198 && g.Get(kMaxTable + c) == 9 && r.guard.records[c] == 176);
+  }
+}
+
+// v2_records_limit: Bayman (char 24) poked to 251 records, max 3 and len 3 far from theirs: an outfit of 4 lands exactly
+// on 255 records (models 251..254) and is accepted; one of 5 is refused by the record limit, taking nothing.
+static void TestV2RecordsLimit() {
+  for (const uint32_t n : {4u, 5u}) {
+    FakeGuest g;
+    PokeBe32(g, kModelTable + 4, 0x82C5E720 + 8 * 251);
+    CHECK(RecordCount(g.guest, 24) == 251 && g.Get(kMaxTable + 24) == 3 && g.Get(kLenTable + 24) == 3);  // precondition
+    const ApplyResult r = Apply(g.guest, g.alloc, {OutfitExtra(24, "by", "d/by", n, 0x6400)}, {});
+    if (n == 4) {
+      CHECK(r.refused.empty() && r.applied.size() == 1 && AppliedIs(r, 0, 24, 251, 3, false, "by") && r.applied[0].variants == 4);
+      CHECK(r.guard.records[24] == 255 && g.Get(kLenTable + 24) == 7 && g.Get(kMaxTable + 24) == 4);
+      CHECK(RecordIs(g, 24, 254, 0x6406, 0x6407, 0x4003, 0x5003));
+    } else {
+      CHECK(r.applied.empty() && r.refused.size() == 1 && r.refused.count("d/by") == 1);
+      CHECK(r.errors.size() == 1 && r.errors[0] == "charId 24: by: too many costumes (at most 255); not added");
+      CHECK(g.written.empty());
+    }
+  }
+}
+
+// same_label_two_sources_distinct (Apply half): two rows labelled "same" from sources a and b; at 254 records the first
+// takes the last record and the second is refused: refused holds "b/same" only, and each Applied carries its row's key.
+static void TestSameLabelTwoSourcesDistinct() {
+  FakeGuest g;
+  PokeBe32(g, kModelTable + 4, 0x82C5E720 + 8 * 254);
+  CHECK(RecordCount(g.guest, 24) == 254);  // precondition
+  std::vector<Extra> rows = {MakeExtra(24, 901, 902, -1, "same"), MakeExtra(24, 903, 904, -1, "same")};
+  rows[0].key = "a/same";
+  rows[1].key = "b/same";
+  const ApplyResult r = Apply(g.guest, g.alloc, rows, {});
+  CHECK(r.refused.size() == 1 && r.refused.count("b/same") == 1 && r.refused.count("a/same") == 0 &&
+        r.refused.count("same") == 0);
+  CHECK(r.applied.size() == 1 && r.applied[0].key == "a/same" && r.applied[0].label == "same");
+  CHECK(r.errors.size() == 1 && r.errors[0] == "charId 24: same: too many costumes (at most 255); not added");
+  CHECK(FlaggedRows(r, rows) == "01");
+  // A colour slot (key empty) keys by its label, as before.
+  Extra slot = MakeExtra(24, 905, 906, -1, "colour x");
+  CHECK(KeyOf(slot) == "colour x" && KeyOf(rows[1]) == "b/same");
+  // The app's swimsuit status asks by label: the refused row's reason, never an accepted row's.
+  const std::string* why = RefusedLabel(r, rows, "same");
+  CHECK(why && *why == "too many costumes (at most 255); not added");
+  CHECK(RefusedLabel(r, rows, "other") == nullptr);
+}
+
 // Bayman's block (char 24) is the last: RecordCount gives 0. The bounded count ends it at the model table's start
 // (0x82C5E738): 3 records (census C16). Every other character's equals RecordCount.
 static void TestRecordCountBounded() {
@@ -2169,6 +2325,11 @@ int main() {
     TestExtrasLimit();
     TestListLengthLimit();
     TestRecordLimit250();
+    TestFormat1DuplicateLabels();
+    TestV2RecordsFold();
+    TestV2LenLimitCountsVariants();
+    TestV2RecordsLimit();
+    TestSameLabelTwoSourcesDistinct();
     TestRecordCountBounded();
     TestApplyBoundedRecords();
     TestExtraPartWords();

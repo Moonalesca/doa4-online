@@ -1219,6 +1219,17 @@ static void TestAppliedRows() {
   // An Applied with no row: rows.size().
   CHECK((AppliedRows(rows, {app(9, "dup")}) == std::vector<size_t>{4}));
   CHECK(AppliedRows(rows, {}).empty());
+  // same_label_two_sources_distinct (Task 4, ruling Q4.8): rows keyed "<source>/<label>"; a/same refused, b/same applied:
+  // the Applied (key b/same) is row 1, never row 0 by its label. A colour slot's key is empty: matched by label as before.
+  std::vector<costumes::Extra> keyed = {row(24, "same"), row(24, "same"), row(24, "colour x")};
+  keyed[0].key = "a/same";
+  keyed[1].key = "b/same";
+  costumes::Applied b = app(24, "same");
+  b.key = "b/same";
+  CHECK((AppliedRows(keyed, {b}) == std::vector<size_t>{1}));
+  costumes::Applied slot = app(24, "colour x");
+  slot.key = "colour x";
+  CHECK((AppliedRows(keyed, {b, slot}) == std::vector<size_t>{1, 2}));
 }
 
 // On the image, the lobby's rows (Order + TableRows) through Apply as the lobby calls it (bounded records, ruling C64):

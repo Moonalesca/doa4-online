@@ -122,6 +122,16 @@ struct Applied {
   uint32_t costume = 0;  // her costume number for the suit (the lookup's argument)
   std::string label;
   bool replaced = false;  // an Extra that took the list entry of costume `costume` (no costume was added)
+  // Its variant count: one list entry of `variants` models, `model` .. model + variants - 1 (a format 2 outfit's U x R
+  // records, doa4_library_layout.h TableRows); 1 for a suit, a colour slot and a format 1 library costume.
+  uint32_t variants = 1;
+  // The key its refusal would be filed under (KeyOf of its Extra; a suit's Label()). Empty in an Applied made by hand: the
+  // readers (colour_costumes::AppliedRows) then use the label.
+  std::string key;
+};
+// One model record of an Extra: {body tpr, body cat, part tpr, part cat} file numbers.
+struct ExtraRecord {
+  uint16_t body_tpr = 0, body_cat = 0, part_tpr = 0xFFFF, part_cat = 0xFFFF;
 };
 // A costume put in by Apply before the suits: a colour costume (doa4_colour_costumes) or a library costume's row
 // (doa4_library_layout.h TableRows). Its record is {body_tpr, body_cat, part_tpr, part_cat}.
@@ -132,14 +142,29 @@ struct Extra {
   std::string label;
   // A library costume's head part (doa4_library_layout.h TableRows); 0xFFFF, 0xFFFF = no part (a colour slot's record).
   uint16_t part_tpr = 0xFFFF, part_cat = 0xFFFF;
+  // "<source>/<label>" for a library row (doa4_library_layout.h TableRows), empty for a colour slot. Apply files a refusal
+  // under KeyOf (this, or the label when empty); `label` stays the printed text.
+  std::string key;
+  // A format 2 outfit's U x R records in variant order (v = row * U + body; record 0 is also the fields above). Empty for
+  // every other row: one record from the fields. An appending row only (replaces -1).
+  std::vector<ExtraRecord> records;
 };
+// The key Apply files an Extra's refusal under, and its Applied carries: `key`, or `label` when the key is empty.
+std::string KeyOf(const Extra& e);
+// Its variant count: records.size(), or 1 when it has none.
+uint32_t VariantsOf(const Extra& e);
 struct ApplyResult {
   std::vector<Applied> applied;
   // One per character left unpatched, and one per suit refused while her others went in; each names what it refused.
   std::vector<std::string> errors;
-  std::map<std::string, std::string> refused;  // suit label -> why, for a suit refused while her others went in
+  // key -> why, for a suit or extra refused while her others went in: a suit's Label(), an extra's KeyOf.
+  std::map<std::string, std::string> refused;
   GuardState guard;
 };
+// The reason of the first row of `rows` labelled `label` whose key Apply refused, or null when none was: how a reader that
+// knows only a label (the app's swimsuit status) asks, so an accepted row with the same label from another source is
+// never read as refused.
+const std::string* RefusedLabel(const ApplyResult& r, const std::vector<Extra>& rows, const std::string& label);
 // Guest memory for the moved tables: a block of `size` bytes, or 0.
 using AllocFn = std::function<uint32_t(uint32_t size)>;
 
@@ -161,9 +186,13 @@ using AllocFn = std::function<uint32_t(uint32_t size)>;
 // (replaces -1) adds a costume like a suit. A replacing extra writes its model into her list at index sum(var[0..replaces)),
 // with max and len unchanged (it adds no costume); it needs 0 <= replaces < max as her tables stand before this call,
 // var[replaces] == 1, that index inside her list, and no earlier extra replacing the same costume; else it is refused by name
-// (`refused[label]`, adding no record) and the others go in. The three limits (list length 255, costumes kMaxCostumesLimit,
-// 255 records) count extras and suits together: one past a limit is refused by name ("too many costumes (at most N)" for all
-// three) and the ones before it stay. `Applied::replaced` marks a replacing extra.
+// (`refused[KeyOf(extra)]`, adding no record) and the others go in. The three limits (list length 255, costumes
+// kMaxCostumesLimit, 255 records) count extras and suits together: one past a limit is refused by name ("too many costumes
+// (at most N)" for all three) and the ones before it stay. `Applied::replaced` marks a replacing extra.
+// An appending extra with `records` (a format 2 outfit, DOA2U Task 4) is ONE costume of V = records.size() variants: V
+// records (consecutive models, in variant order), V list entries and one variant byte V. It goes in only if her list length
+// + V <= 255, her costumes + 1 <= costume_limit and her records + V <= 255 (each counting what went in before it for her),
+// else it is refused whole. Its Applied has the first model and variants V. The errors line names an extra by its label.
 // `costume_limit` is the costume maximum's limit; every product call leaves it at kMaxCostumesLimit (host tests pass 17 to
 // show the raise changes nothing for a match process's input, ruling C60).
 // `bounded_records` (the costume library's lobby path, ruling C64): each character's record count is RecordCountBounded
@@ -204,6 +233,9 @@ SuitCounts CountSuits(const std::vector<Applied>& applied);
 // (CarrySuits requires her costume count = her box's state + the models it is given). A character with none has no entry.
 // The same rule as CountSuits: each list's size is her count there.
 std::map<uint32_t, std::vector<uint8_t>> AppendedModels(const std::vector<Applied>& applied);
+// The variant count of each of AppendedModels' costumes, in the same order (Applied::variants): with AppendedModels, the
+// (first model, variant count) pairs CarrySuits takes.
+std::map<uint32_t, std::vector<uint8_t>> AppendedVariants(const std::vector<Applied>& applied);
 
 // One girl's copy raised to what VisibleCount offers.
 struct Raised {

@@ -2643,8 +2643,9 @@ class DeadOrAlive4App : public rex::ReXApp {
       }
       // The boxes can be toggled from the menu later: each state of her box holds her suits too, and her appended colour
       // costumes; a replacing one adds no costume, so it is not carried (plan F19: costumes::AppendedModels).
+      auto carried_variants = doa4::costumes::AppendedVariants(applied.applied);  // (first model, variant count) per costume
       for (const auto& [character, list] : doa4::costumes::AppendedModels(applied.applied)) {
-        const std::string error = patcher_.CarrySuits(guest_, alloc, character, list);
+        const std::string error = patcher_.CarrySuits(guest_, alloc, character, list, carried_variants[character]);
         if (!error.empty()) REXLOG_ERROR("[doa4][SUITS] {}", error);
       }
       // The select screen offers a girl with suits all of her costumes whatever her save's count says (the hooks on the
@@ -3012,7 +3013,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       for (const std::string& e : applied.errors) REXLOG_ERROR("[doa4][LIBRARY] {}", e);
       // Every refused row by name: a colour slot with 0.3.8's own line, a library costume with its source and label.
       for (size_t k = 0; k < extras.size(); ++k) {
-        const auto refused = applied.refused.find(extras[k].label);
+        const auto refused = applied.refused.find(doa4::costumes::KeyOf(extras[k]));  // by source/label (ruling Q4.8)
         if (refused == applied.refused.end()) continue;
         if (slot_row(k)) {
           REXLOG_ERROR("[doa4][COLOURS] {} refused: {}", extras[k].label, refused->second);
@@ -3043,10 +3044,9 @@ class DeadOrAlive4App : public rex::ReXApp {
         if (in) {
           kept.push_back(l);
         } else {
-          const auto refused = applied.refused.find(l.suit.Label());
+          const std::string* refused = doa4::costumes::RefusedLabel(applied, extras, l.suit.Label());
           suits_status_.skipped.push_back(l.suit.Label() + ": " +
-                                          (refused != applied.refused.end() ? refused->second
-                                                                            : "not in the tables as a library costume"));
+                                          (refused ? *refused : std::string("not in the tables as a library costume")));
         }
       }
       suits_status_.suits = std::move(kept);
@@ -3059,8 +3059,9 @@ class DeadOrAlive4App : public rex::ReXApp {
         }
         REXLOG_INFO("[doa4][COLOURS] Alpha-152's colour rows installed: {}", named.empty() ? std::string("none") : named);
       }
+      auto carried_variants = doa4::costumes::AppendedVariants(applied.applied);  // (first model, variant count) per costume
       for (const auto& [character, list] : doa4::costumes::AppendedModels(applied.applied)) {
-        const std::string error = patcher_.CarrySuits(guest_, alloc, character, list);
+        const std::string error = patcher_.CarrySuits(guest_, alloc, character, list, carried_variants[character]);
         if (!error.empty()) REXLOG_ERROR("[doa4][LIBRARY] {}", error);
       }
       const doa4::costumes::SuitCounts suit_counts = doa4::costumes::CountSuits(applied.applied);
