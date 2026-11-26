@@ -7357,8 +7357,12 @@ def test_rp_pair_online_two_leave(root):
     want = [("pad", (1,)), ("pad", (2,)), ("wait", (2,)), ("pad", (2,)), ("pad", (1,)), ("wait", (1, 2)), ("shot", (1, 2)),
             ("pad", (1, 2)), ("pad", (2,)), ("frames", (2,)), ("pad", (1,)), ("frames", (1,)), ("quit", (1, 2))]
     check(errors == [] and got == want, f"rp_pair online_two_leave.scn: 13 steps in order: {errors} {got}")
-    check("UNRUN" in text and "run with: --rp online --server-run-dir <D> --mask-1 0x0005 --mask-2 0xffff" in text,
-          "rp_pair online_two_leave.scn: the header says UNRUN and how to run it")
+    # Task 18 Step 3 (L18ab): run 1 played it, so the header no longer says UNRUN ("UNRUN under" holds "RUN under": the
+    # pin is the word's absence plus run 1b's own reference) and says how to run it, with R198's saves and timeout
+    check("UNRUN" not in text and "Task 18 Step 2 run 1, np_runs/ro/t18/runs/ro18_r1b, verdict ok" in text
+          and "run with: --rp online --server-run-dir <D> --mask-1 0x0005 --mask-2 0xffff" in text
+          and "--userdata-1 np_runs/rp/saves/with_lobby --userdata-2 np_phase0/ud_pristine --timeout 2400" in text,
+          "rp_pair online_two_leave.scn: the header says it was run (run 1b) and how to run it (R198's saves, timeout)")
     if len(steps) == 13:
         check(steps[5].file == "out/rp_fight_hash.txt" and steps[5].regex.pattern == "^match-end 2 winner="
               and steps[8].pad_text.count("DOWN") == 29 and steps[8].pad_text == steps[10].pad_text,

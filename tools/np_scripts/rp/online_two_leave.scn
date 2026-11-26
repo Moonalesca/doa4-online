@@ -1,8 +1,10 @@
 # online_two_leave.scn: real online M1 Task 18 (ruling R183): create, search, join, two whole matches, then both copies
-# leave the room through the lobby menu's "Quit Session", then both quit. UNRUN under --rp online: written from the files
-# below, never played against a server; Task 18 Step 2's first gate run repairs it (every frame and wait below that is
-# not a copied pad line is a prediction).
+# leave the room through the lobby menu's "Quit Session", then both quit. Written from the files below before any run
+# against a server; played under --rp online in Task 18 Step 2 (Task 18 Step 2 run 1, np_runs/ro/t18/runs/ro18_r1b,
+# verdict ok; see "RUN under --rp online" below: everything up to both matches holds, the leave tail does not leave).
 # run with: --rp online --server-run-dir <D> --mask-1 0x0005 --mask-2 0xffff
+#   --userdata-1 np_runs/rp/saves/with_lobby --userdata-2 np_phase0/ud_pristine --timeout 2400 (R198: copy 1's save owns
+#   a Lobby, as the proof pair's np_runs/rp/t11/run_rp11b_two.cmd; run 1b took about 900 s)
 #   (the masks are the ones rp11b_two.scn's wrapper gave, its header: "The wrapper gives the masks 0x0005 and 0xffff";
 #   that run was --rp on; --diag is refused under online and is not used; that the default --timeout 1800 suffices is
 #   a prediction: at least about 35900 frames of queued input (28300 in each copied pad line, 902 for the second
@@ -30,13 +32,19 @@
 #   "Quit Session" at the same place (29 DOWN) is a prediction from the joiner's menu only; what a host's leave does on
 #   the server is R105 (a host's Report(leave) posts ROOM_LEAVE, a delete ends the room).
 # - both quit.
+# RUN under --rp online (Task 18 Step 2 run 1, np_runs/ro/t18/runs/ro18_r1b, verdict ok, ledger L18x, R201): create,
+#   search, join and both matches play as predicted (copy 1 must start from a save that owns a Lobby: the proof's
+#   np_runs/rp/saves/with_lobby, R198). The leave tail does NOT leave: with two players the room goes from the match end
+#   to WINNER STAYS (TIME counting down) to the next match's select on its timers, and START, the DOWN presses and the
+#   A presses there change nothing (shots f045555 to f048597); match 3's selects begin before the quit. The room lobby
+#   where START opens "Quit Session" (room_leave.scn) is not reached after a match. The tail is kept as run 1 played it.
 1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 710 -; 4 A; 345 -; 4 RIGHT; 350 -; 4 RIGHT; 460 -; shot; 4 A; 100 -; shot; 465 -; shot; 4 X; 100 -; shot; 1512 -; shot; 434 -; shot; 264 -; shot; 104 -; shot; 390 -; shot; 4 START; 100 -; shot; 4 A; 100 -; shot; 160 -; shot; 4 A; 100 -; shot; 218 -; shot; 64 -; shot; 104 -; shot; 200 -; shot; 60 -; shot; 100 -; shot; 200 -; shot; 120 -; shot; 100 -; shot; 24 -; 4 DOWN; 122 -; shot; 4 A; 96 -; shot; 200 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 4 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 40 -; shot; 362 -; shot; 166 -; shot; 300 -; shot; 34 -; shot; 300 -; shot; random 1200 55 0; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot
 2 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 1595 -; 4 A; 2025 -; shot; 4 A; 100 -; shot; 205 -; shot; 4 A; 125 -; shot; 335 -; shot; 4 START; 100 -; shot; 4 A; 100 -; shot; 160 -; shot; 4 A; 100 -; shot; 200 -; shot; 550 -; shot; 310 -; shot; 4 DOWN; 60 -; shot; 4 A; 100 -; shot; 200 -; shot; 60 -; shot; 4 A; 96 -; shot; 200 -; shot; 20 -; 4 DOWN; 96 -; shot; 4 A; 96 -; shot; 200 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 299 -; shot; random 1200 56 0; shot; 1 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot
 # The second match, as rp11b_two.scn: nothing is pressed between the matches; the waits read each copy's own hash file.
 2 wait out/rp_fight_hash.txt:^h 2 600 [0-9a-f] 1100
 2 pad 2 -; random 900 58 0
 1 pad 2 -; random 900 57 0
-# The leave tail (added; UNRUN, every timing a prediction, see the header).
+# The leave tail (added; every timing a prediction; run 1b showed it does not leave, see "RUN under --rp online" above).
 both wait out/rp_fight_hash.txt:^match-end 2 winner= 600
 both shot
 both pad 600 -; shot
