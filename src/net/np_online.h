@@ -85,6 +85,11 @@ struct Status {
   std::string peer_release;
   float ping_ms = 0; int ping_samples = 0;
   int delay = 2; bool delay_auto = true;   // what Start would use
+  // What Auto would pick for the measured ping (rules::DelayFromRtt of the rounded RTT, or of -1 before the first Pong),
+  // whatever delay_auto says (with Manual selected, `delay` is the Manual value and this is still Auto's pick). The
+  // DOA4_NP_DELAY test override does not apply to it. Meaningful only when ping_samples > 0 (before that it is 8).
+  // Read by the host's Online tab (online_view::View::delay_pick_line).
+  int delay_auto_pick = 2;
   rules::Nat nat = rules::Nat::kNoAnswer;
   std::string upnp;                 // upnp::Result message ("UPnP off" when net::Config::upnp is off or loopback)
   // what the router did (RouterOf over the UPnP result and STUN); the view shows it to the host while hosting

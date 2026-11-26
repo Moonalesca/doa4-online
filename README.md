@@ -293,7 +293,7 @@ The top of the Game tab:
   presses **Start online session** to begin, and **Leave online session** ends it. **Disconnect**
   stops hosting or drops the connection before a session starts.
 - **Input delay:** **Auto**, or **Manual** with a slider from 1 to 8 frames. The host's choice applies
-  to both players.
+  to both players. Once the other player has connected, the host sees what Auto picks for the measured ping.
 - **Router:** (the host, while hosting) what the router did with the game's port: opened it, sits behind
   another router or the internet provider's equipment, opened it but the game's traffic may leave
   through another address (a VPN, or a second internet connection), or did not open it. In the last

@@ -24,7 +24,6 @@ constexpr ImVec4 kDoneColor(0.45f, 0.9f, 0.5f, 1.0f);
 // Texts drawn without wrapping, named so WidestRow measures what Draw draws.
 constexpr const char* kNotAvailable = "Online play is not available in this build.";
 constexpr float kCodeFieldWidth = 220.0f;  // the join and reach-out code fields and the delay slider
-constexpr const char* kDelayNote = "The host decides the delay for both players.";
 constexpr const char* kStatsLabel = "Show ping and input delay over the game (F9)";
 constexpr const char* kNoticeLabel = "Tell me about new versions at start-up";
 
@@ -171,7 +170,7 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
   if (changed && host.set_delay) {
     host.set_delay(rex::cvar::Query<bool>("netplay_delay_auto"), rex::cvar::Query<int32_t>("netplay_delay"));
   }
-  ImGui::TextDisabled("%s", kDelayNote);
+  if (!view.delay_pick_line.empty()) ImGui::TextUnformatted(view.delay_pick_line.c_str());
 
   bool show = rex::cvar::Query<bool>("netplay_show_stats");
   if (ImGui::Checkbox(kStatsLabel, &show)) {
@@ -233,7 +232,6 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
       row({button("Start online session"), button("Leave online session"), button("Disconnect")}),
       row({toggle("Auto"), toggle("Manual")}),
       display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()) + st.ItemInnerSpacing.x + text("frames"),
-      text(kDelayNote),
       toggle(kStatsLabel),
       row({button("Check for Updates"), button("Restart game"), text(view.update_note.empty() ? updater::kOnlineText : view.update_note)}),
       toggle(kNoticeLabel),
@@ -241,7 +239,7 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
   };
   // the notes this state shows (each on its own line; event_line wraps but is still measured whole)
   for (const std::string* t : {&view.event_line, &view.diagnostics_line, &view.display_note, &view.session_note,
-                               &view.code_note, &view.join_host_note}) {
+                               &view.code_note, &view.join_host_note, &view.delay_pick_line}) {
     w.push_back(text(*t));
   }
   if (restart_warning) w.push_back(text(restart_warning));

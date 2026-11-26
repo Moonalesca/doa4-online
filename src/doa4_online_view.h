@@ -40,6 +40,10 @@ struct View {
   bool show_join = false, show_host = false, show_code = false, show_reach_out = false, show_start = false,
        show_leave = false, show_disconnect = false;
   bool start_enabled = false, delay_enabled = false;  // delay locked while starting / in a session
+  // Auto delay pick: "For this ping (<ping>), Auto picks N frame(s)." with N = Status::delay_auto_pick (never
+  // Status::delay) and the ping as the status line writes it. Read by the host's Online tab under the input delay; set
+  // only for the host, lobby Connected, outside a session, once ping_samples > 0; else empty.
+  std::string delay_pick_line;
   std::string code_note, hint, version_line;           // version_line: "<tag> (build <16 hex>)" or "<tag>, self-built ..."
   std::vector<std::string> stats_lines;                // F9 box; empty when not connected or show_stats is off
   std::string diagnostics_line;                        // "Dropped packets: N" (spec 7); empty when Offline

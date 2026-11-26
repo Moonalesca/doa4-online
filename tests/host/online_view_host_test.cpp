@@ -559,6 +559,76 @@ static void TestRouterLineOnlyHostHosting() {
   }
 }
 
+// Auto delay pick (plan 2026-11-25 Task 1): the host, Connected outside a session with at least one ping sample, sees
+// "For this ping (<PingText>), Auto picks N frame(s)." where N is Status::delay_auto_pick (never Status::delay, which
+// holds the Manual value when Manual is selected, and never recomputed from the ping). Everyone else sees "".
+static std::string Between(const std::string& s, const std::string& open, const std::string& close) {
+  const size_t a = s.find(open);
+  if (a == std::string::npos) return "<no '" + open + "'>";
+  const size_t b = s.find(close, a + open.size());
+  if (b == std::string::npos) return "<no '" + close + "'>";
+  return s.substr(a + open.size(), b - a - open.size());
+}
+
+static In PickHost(float ping_ms, int pick) {
+  In in = Open(State::kConnected, true);
+  in.lobby.ping_samples = 1;
+  in.lobby.ping_ms = ping_ms;
+  in.lobby.delay_auto_pick = pick;
+  in.lobby.delay = 5;  // what Start would use differs from the pick: the line must not read it
+  in.lobby.delay_auto = true;
+  return in;
+}
+
+static void TestDelayPickLine() {
+  // Auto, delay 5 beside pick 3: the line reads the pick (NOT "5 frames")
+  In a = PickHost(42.4f, 3);
+  CHECK_EQ(Describe(a).delay_pick_line, "For this ping (42 ms), Auto picks 3 frames.");
+  // pick 7 at 42 ms: no recomputation from the ping (DelayFromRtt(42) is 3, NOT 7)
+  CHECK_EQ(Describe(PickHost(42.4f, 7)).delay_pick_line, "For this ping (42 ms), Auto picks 7 frames.");
+  // singular
+  CHECK_EQ(Describe(PickHost(42.4f, 1)).delay_pick_line, "For this ping (42 ms), Auto picks 1 frame.");
+  // Manual 6 selected: the host still sees Auto's pick (NOT 6)
+  In m = PickHost(42.4f, 3);
+  m.lobby.delay_auto = false;
+  m.lobby.delay = 6;
+  CHECK_EQ(Describe(m).delay_pick_line, "For this ping (42 ms), Auto picks 3 frames.");
+  // the ping on the line is the status line's ping (both PingText): 42.4 -> 42 and 42.5 -> 43 on both lines
+  for (const float ping : {42.4f, 42.5f}) {
+    const View v = Describe(PickHost(ping, 3));
+    const std::string want = ping < 42.45f ? "42 ms" : "43 ms";
+    CHECK(Has(v.delay_pick_line, want) && Has(v.status_line, want));
+    CHECK_EQ(Between(v.delay_pick_line, "For this ping (", ")"), Between(v.status_line, "(ping ", ")"));
+    CHECK_EQ(Between(v.delay_pick_line, "For this ping (", ")"), want);
+  }
+  // before the first Pong: DelayFromRtt(-1) gives 8, and no line is shown
+  In none = PickHost(0.0f, 8);
+  none.lobby.ping_samples = 0;
+  CHECK_EQ(Describe(none).delay_pick_line, "");
+  // the joiner, Connected with samples
+  In j = PickHost(42.4f, 3);
+  j.lobby.is_host = false;
+  j.lobby.ping_samples = 5;
+  CHECK_EQ(Describe(j).delay_pick_line, "");
+  // the host in every other lobby state, with samples
+  for (const State s : {State::kHosting, State::kConnecting, State::kStarting, State::kRestarting, State::kInSession,
+                        State::kOffline}) {
+    In o = PickHost(42.4f, 3);
+    o.lobby.state = s;
+    o.lobby.ping_samples = 5;
+    CHECK_EQ(Describe(o).delay_pick_line, "");
+  }
+  // the host in a session process whose lobby says connected, and a lobby that is not open
+  In sess = PickHost(42.4f, 3);
+  sess.in_session = true;
+  CHECK_EQ(Describe(sess).delay_pick_line, "");
+  In closed = PickHost(42.4f, 3);
+  closed.lobby_open = false;
+  CHECK_EQ(Describe(closed).delay_pick_line, "");
+  // the positive row again after the negative rows (the same In shape, so a negative row's pass is not a blank view)
+  CHECK(!Describe(a).delay_pick_line.empty());
+}
+
 // Plan 1b Task 4: Check for Updates is enabled only when the lobby is Offline (or was never opened) and no session runs
 // (spec 3.1 "disabled while online"); the note beside the disabled button is the updater's kOnlineText.
 // The Restart button beside Check for Updates: only once a check has swapped a release in, and never while the game is
@@ -850,6 +920,7 @@ int main() {
   TestBannerReason();
   TestTabLogLine();
   TestRouterLineOnlyHostHosting();
+  TestDelayPickLine();
   TestUpdateButton();
   TestUpdateLocksJoinHost();
   TestJoinerCodeWhileConnecting();

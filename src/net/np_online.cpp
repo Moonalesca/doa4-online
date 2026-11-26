@@ -418,8 +418,10 @@ struct Lobby::Impl {
     uint64_t v = 0;
     if (ParseU64(Test("DOA4_NP_DELAY"), &v) && v >= 1 && v <= 8) return int(v);
     if (!delay_auto) return delay_manual;
-    return rules::DelayFromRtt(rtt_n ? int(std::lround(rtt)) : -1);
+    return AutoDelay();
   }
+  // What Auto picks for the measured ping (8 before the first Pong); Status::delay_auto_pick, whatever delay_auto says.
+  int AutoDelay() const { return rules::DelayFromRtt(rtt_n ? int(std::lround(rtt)) : -1); }
   void Drop(wire::Drop why) { ++drops[size_t(why)]; }
   // Fix round I-1: Host and Join are refused while a check downloads and once one swapped files in this process (the
   // relaunch into a session would start the new exe, whose hand-off build check refuses the session). True = refused:
@@ -502,6 +504,7 @@ Status Lobby::Impl::SnapshotLocked() const {
   s.ping_samples = rtt_n;
   s.delay = Delay();
   s.delay_auto = delay_auto;
+  s.delay_auto_pick = AutoDelay();
   s.port = t.port();
   const net::Stats ts = t.stats();
   s.nat = ts.nat;

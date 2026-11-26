@@ -580,6 +580,9 @@ static void TestConnect() {
   CHECKF(h.delay_auto && h.delay == rules::DelayFromRtt(int(std::lround(h.ping_ms))), "host delay %d (auto %d) at ping %.2f", h.delay,
          int(h.delay_auto), h.ping_ms);
   CHECK(j.delay_auto && j.delay == rules::DelayFromRtt(int(std::lround(j.ping_ms))));
+  // Auto delay pick (plan 2026-11-25 Task 1): with Auto selected, the pick is what Start would use
+  CHECKF(h.delay_auto_pick == h.delay, "host delay_auto_pick %d, delay %d", h.delay_auto_pick, h.delay);
+  CHECKF(j.delay_auto_pick == j.delay, "joiner delay_auto_pick %d, delay %d", j.delay_auto_pick, j.delay);
   CHECK(h.ping_ms >= 0 && h.ping_ms < 100);
   CHECK(h.nat == rules::Nat::kNoAnswer && h.code_note == rules::NatNote(rules::Nat::kNoAnswer));
   CHECK(j.nat == rules::Nat::kNoAnswer && j.code_note == rules::NatNote(rules::Nat::kNoAnswer));
@@ -600,6 +603,14 @@ static void TestConnect() {
   host.SetDelay(false, 5);
   CHECKF(WaitFor([&] { return host.status().delay == 5 && !host.status().delay_auto; }, 200), "delay %d auto %d after SetDelay(false, 5)",
          host.status().delay, int(host.status().delay_auto));
+  {
+    // Manual 5 does not leak into the pick: one snapshot, whose delay is the Manual 5, carries Auto's pick for its ping
+    // (DelayFromRtt of a loopback ping is 2, not 5)
+    const online::Status s = host.status();
+    CHECKF(s.delay == 5 && !s.delay_auto && s.delay_auto_pick == rules::DelayFromRtt(int(std::lround(s.ping_ms))),
+           "Manual 5: delay %d auto %d delay_auto_pick %d at ping %.2f", s.delay, int(s.delay_auto), s.delay_auto_pick,
+           s.ping_ms);
+  }
   host.SetDelay(false, 99);
   CHECK(WaitFor([&] { return host.status().delay == 8; }, 200));
   host.SetDelay(false, 0);
