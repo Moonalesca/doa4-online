@@ -60,12 +60,14 @@ struct FakeRouter final : upnp::detail::Router {
   int discovers = 0, forgets = 0;
   std::deque<int> add_script;
   int add_default = 0;
-  upnp::detail::Igd Discover(std::string* lan, std::string* ext) override {
+  upnp::detail::Igd verdict = upnp::detail::Igd::kConnected;  // what Discover answers (kPrivate: behind another router)
+  std::string ext = "203.0.113.9";                             // the external address Discover gives ("" = none)
+  upnp::detail::Igd Discover(std::string* lan, std::string* external) override {
     std::lock_guard<std::mutex> l(mu);
     ++discovers;
     *lan = "192.168.1.20";
-    *ext = "203.0.113.9";
-    return upnp::detail::Igd::kConnected;
+    *external = ext;
+    return verdict;
   }
   int Add(uint16_t port, const std::string& lan, const char* lease) override {
     std::lock_guard<std::mutex> l(mu);
@@ -165,6 +167,7 @@ static void TestRenewalGivesUp() {
   std::this_thread::sleep_for(std::chrono::milliseconds(400));
   CHECK(r.AddCount() == n);
   CHECK(upnp::Get().lost == lost0 + 1);
+  upnp::Shutdown(2000);  // final review F4: end while r lives, so the next group's Reset never reaches a destroyed fake
 }
 
 static void TestRenewalRecovers() {
@@ -208,8 +211,93 @@ static void TestOtherPortAndPermanent() {
   upnp::MapAsync(7203);
   CHECK(WaitFor([&] { return upnp::Get().state == upnp::State::kOk; }, 1000));
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
-  std::lock_guard<std::mutex> l(p.mu);
-  CHECKF(p.adds.size() == 2 && p.adds[1].lease == "0", "%zu adds", p.adds.size());
+  {
+    std::lock_guard<std::mutex> l(p.mu);
+    CHECKF(p.adds.size() == 2 && p.adds[1].lease == "0", "%zu adds", p.adds.size());
+  }
+  upnp::Shutdown(2000);  // final review F4: end while p lives (its Delete + Forget land on p, not on the next fake)
+}
+
+// Router advice, part 2: Result::behind_router is true only with kOk when the gateway's verdict was private or it gave
+// no outside address.
+static void TestBehindRouterPrivateVerdict() {
+  std::printf("group: behind_router_private_verdict\n");
+  FakeRouter r;
+  Reset(&r);
+  {
+    std::lock_guard<std::mutex> l(r.mu);
+    r.verdict = upnp::detail::Igd::kPrivate;
+    r.ext = "100.64.0.5";
+  }
+  upnp::MapAsync(7200);
+  CHECK(WaitFor([&] { return upnp::Get().state == upnp::State::kOk; }, 1000));
+  const upnp::Result res = upnp::Get();
+  CHECK(res.behind_router);
+  CHECKF(res.message.find("behind another router") != std::string::npos, "message '%s'", res.message.c_str());
+  upnp::Shutdown(2000);  // the leased mapping is torn down while this fake lives (never by the next group's Reset)
+  CHECK(r.DeleteCount() == 1);
+}
+
+static void TestBehindRouterNoOutsideAddress() {
+  std::printf("group: behind_router_no_outside_address\n");
+  FakeRouter r;
+  Reset(&r);
+  {
+    std::lock_guard<std::mutex> l(r.mu);
+    r.verdict = upnp::detail::Igd::kConnected;
+    r.ext = "";
+  }
+  upnp::MapAsync(7200);
+  CHECK(WaitFor([&] { return upnp::Get().state == upnp::State::kOk; }, 1000));
+  CHECK(upnp::Get().behind_router);
+  upnp::Shutdown(2000);  // the leased mapping is torn down while this fake lives (never by the next group's Reset)
+  CHECK(r.DeleteCount() == 1);
+}
+
+static void TestPublicRouteNotBehind() {
+  std::printf("group: public_route_not_behind\n");
+  FakeRouter r;
+  Reset(&r);
+  upnp::MapAsync(7200);
+  CHECK(WaitFor([&] { return upnp::Get().state == upnp::State::kOk; }, 1000));
+  const upnp::Result res = upnp::Get();
+  CHECK(!res.behind_router);
+  CHECKF(res.external_ip == "203.0.113.9", "external_ip '%s'", res.external_ip.c_str());
+  upnp::Shutdown(2000);  // the leased mapping is torn down while this fake lives (never by the next group's Reset)
+  CHECK(r.DeleteCount() == 1);
+}
+
+static void TestFailureAndUnmapClearBehind() {
+  std::printf("group: failure_and_unmap_clear_behind\n");
+  FakeRouter r;
+  Reset(&r);
+  {
+    std::lock_guard<std::mutex> l(r.mu);
+    r.verdict = upnp::detail::Igd::kPrivate;
+    r.ext = "100.64.0.5";
+  }
+  upnp::MapAsync(7200);
+  CHECK(WaitFor([&] { return upnp::Get().state == upnp::State::kOk; }, 1000));
+  CHECK(upnp::Get().behind_router);  // precondition: the private map set it
+  {
+    std::lock_guard<std::mutex> l(r.mu);
+    r.add_default = 718;  // ConflictInMappingEntry: the router refuses the next map
+  }
+  upnp::MapAsync(7201);  // another port: a fresh map that the router refuses
+  CHECK(WaitFor([&] { return upnp::Get().state == upnp::State::kFailed; }, 1000));
+  CHECK(!upnp::Get().behind_router);  // kWorking then kFailed both clear it (np_upnp.cpp MapAsync / DoMap)
+  {
+    std::lock_guard<std::mutex> l(r.mu);
+    r.add_default = 0;
+  }
+  upnp::MapAsync(7200);  // a private map again
+  CHECK(WaitFor([&] { return upnp::Get().state == upnp::State::kOk; }, 1000));
+  CHECK(upnp::Get().behind_router);  // precondition for the Unmap half
+  upnp::Unmap();
+  CHECK(WaitFor([&] { return upnp::Get().state == upnp::State::kIdle; }, 1000));
+  CHECK(!upnp::Get().behind_router);  // the reset path (s.res = Result{}), not SetResult
+  upnp::Shutdown(2000);  // the worker ends while this fake lives (it can still run just after kIdle; a Reset then
+                         // would queue another unmap, whose Forget would reach this fake after it is gone)
 }
 
 int main() {
@@ -218,6 +306,10 @@ int main() {
   TestRenewalGivesUp();
   TestRenewalRecovers();
   TestOtherPortAndPermanent();
+  TestBehindRouterPrivateVerdict();
+  TestBehindRouterNoOutsideAddress();
+  TestPublicRouteNotBehind();
+  TestFailureAndUnmapClearBehind();
   FakeRouter last;
   Reset(&last);
   std::printf("info: run time %lld ms\n", (long long)Ms(t0));

@@ -102,7 +102,11 @@ router does not, the host's tab offers **Strict router?** ("If the other player 
 the code they show and press Reach out."); failing that, forward UDP port 7200 (DOA4 uses 7200-7215:
 7200 unless another program holds it) on the host's router to the host PC. Some routers refuse a
 mapping that expires after an hour; the game then asks for a permanent one. A permanent mapping stays
-until the router restarts or you remove it in the router's own settings.
+until the router restarts or you remove it in the router's own settings. While hosting, the host's tab
+shows a **Router:** line: whether the router opened the port, whether it sits behind another router or
+the internet provider's equipment, or whether the game's traffic may leave through another address (a
+VPN, or a second internet connection). When it says so, the other player hosts instead, or the host
+uses **Reach out** with the joiner's code; for a VPN, the host can also turn the VPN off for the game.
 
 **What the messages mean:**
 
@@ -111,7 +115,7 @@ until the router restarts or you remove it in the router's own settings.
 | "You have an older release (...): press Check for Updates, then restart the game." / "The other player has an older release (...): they need to press Check for Updates." | Two different releases: refused at the handshake. The older side updates. A copy from the old `netplay-v1.0.x` releases is always the older one, whatever its numbers; the message then shows both full tags. |
 | "You run a self-built exe ..." / "The other player runs a self-built exe ..." | One game was built from source: both should use the latest release. On an old `netplay-v1.0.x` copy, "The other player runs a self-built exe" also appears when the other player has the alpha: press **Check for Updates**. |
 | "The game files differ (...): both players need the same game files." | The named file groups of the two games' data differ. |
-| "A direct connection is not possible between your networks; relay arrives with lobbies." | The routers change the port per destination (symmetric NAT), or every attempt to connect failed: the two PCs cannot reach each other directly yet. |
+| "A direct connection is not possible between your networks; relay arrives with lobbies." | The routers change the port per destination (symmetric NAT), or every attempt to connect failed: the two PCs cannot reach each other directly yet. Before that sentence the message asks the joiner to swap ("If it still fails, swap: you host, and the other player joins with your code."): the joiner hosts and the host joins with the joiner's code, which often works when only one router is the problem. |
 | "Waiting for the other player..." | The other player's input is late and the game holds. After 10 s: "The other player stopped responding. The session ended; both games restart." |
 | "The games went out of sync. The session ended; both games restart." | A desync. Both games wrote diagnostics: send the session logs (below). |
 | "This PC could not keep the session's timing. The session ended; both games restart." / "The other player's PC could not keep the session's timing. ..." | One PC fell more than 8 seconds behind in a frame (a long hitch: a virus scan, another heavy program) and ended the session cleanly before the games could go out of sync. Close other heavy programs and start a new session. If it happens again, send the session logs (below) of the PC that shows "This PC". A hitch longer than 10 s can show "The other player stopped responding" on the other PC instead. |
@@ -289,7 +293,12 @@ The top of the Game tab:
   presses **Start online session** to begin, and **Leave online session** ends it. **Disconnect**
   stops hosting or drops the connection before a session starts.
 - **Input delay:** **Auto**, or **Manual** with a slider from 1 to 8 frames. The host's choice applies
-  to both players.
+  to both players. Once the other player has connected, the host sees what Auto picks for the measured ping.
+- **Router:** (the host, while hosting) what the router did with the game's port: opened it, sits behind
+  another router or the internet provider's equipment, opened it but the game's traffic may leave
+  through another address (a VPN, or a second internet connection), or did not open it. In the last
+  three cases the line is highlighted and the hint below says what to do: often, let the other player
+  host; for a VPN, turn the VPN off for the game.
 - **Strict router?:** if the other player cannot connect, type the code their game shows and press
   **Reach out**.
 - **Show ping and input delay over the game (F9).**

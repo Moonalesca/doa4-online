@@ -97,6 +97,13 @@ View Describe(const In& in) {
         v.show_disconnect = true;
         v.show_start = st.is_host;
         v.start_enabled = st.is_host && st.can_start;
+        // Auto delay pick: the host compares Auto's pick with its own choice; the pick, never st.delay (the Manual
+        // value when Manual is selected), and no line before the first Pong (the pick is then DelayFromRtt(-1) = 8)
+        if (st.is_host && st.ping_samples > 0) {
+          const int n = st.delay_auto_pick;
+          v.delay_pick_line = "For this ping (" + PingText(st.ping_ms) + "), Auto picks " + std::to_string(n) +
+                              (n == 1 ? " frame." : " frames.");
+        }
         break;
       case State::kStarting:
         v.status_line = "Starting the online session...";
@@ -141,6 +148,13 @@ View Describe(const In& in) {
   if (!session && (state == State::kHosting || (state == State::kConnected && st.is_host) || joiner_waiting) &&
       !st.my_code.empty()) {
     v.show_code = true;
+  }
+  // router advice: what the router did for the host's port, only while the host waits for a joiner
+  if (!session && state == State::kHosting && st.is_host) {
+    v.router_line = np::rules::RouterLine(st.router, st.port);
+    v.router_warn = st.router == np::rules::RouterOutcome::kBehindRouter ||
+                    st.router == np::rules::RouterOutcome::kOtherAddress ||
+                    st.router == np::rules::RouterOutcome::kNotOpened;
   }
   v.code_note = joiner_waiting ? kJoinerCodeNote : st.code_note;
   v.hint = (state == State::kConnected && !st.is_host && !session) ? kJoinerHint : st.hint;
@@ -233,6 +247,7 @@ std::string TabLogLine(const In& in, const View& view) {
   return std::string("[doa4][NET] tab: ") + StateText(state) + " start=" + (view.start_enabled ? "1" : "0") +
          " leave=" + (view.show_leave ? "1" : "0") +
          " join_host=" + (view.join_host_enabled ? "1" : "0") +
+         (view.router_line.empty() ? std::string() : std::string(" router=") + np::rules::RouterName(in.lobby.router)) +
          (view.join_host_note.empty() ? std::string() : " note=" + view.join_host_note);
 }
 

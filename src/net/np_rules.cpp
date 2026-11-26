@@ -435,12 +435,113 @@ std::string ConnectTimeoutText(Nat nat, uint16_t port) {
       "Could not reach the host. Check that the host allows the game in Windows Firewall (Private AND Public networks) "
       "and has UPnP on the router, or forward UDP " + std::to_string(port) + " to the host's PC.";
   text += " Also check the code you entered (capital letters matter).";  // a mistyped code can still be someone's code
+  text += " If it still fails, swap: you host, and the other player joins with your code.";  // the joiner hosts instead
   text += " If all of that is in place, a direct connection is not possible between your networks; relay arrives with lobbies.";
   if (nat == Nat::kSymmetric) text += " (Your network changes ports per destination.)";
   return text;
 }
 
-std::string HostWaitingHint(uint16_t port) {
+// ---- Router advice ----
+
+namespace {
+// The reserved blocks of third_party/miniupnpc/src/addr_is_reserved.c (its reserved[] table), as data: the block's
+// first address and its prefix length. Written out here so np_rules needs neither miniupnpc nor a socket header.
+struct Ipv4Block { uint8_t a, b, c, d; int prefix; };
+constexpr Ipv4Block kReservedIpv4[] = {
+    {0, 0, 0, 0, 8},       // RFC1122 "This host on this network"
+    {10, 0, 0, 0, 8},      // RFC1918 Private-Use
+    {100, 64, 0, 0, 10},   // RFC6598 Shared Address Space
+    {127, 0, 0, 0, 8},     // RFC1122 Loopback
+    {169, 254, 0, 0, 16},  // RFC3927 Link-Local
+    {172, 16, 0, 0, 12},   // RFC1918 Private-Use
+    {192, 0, 0, 0, 24},    // RFC6890 IETF Protocol Assignments
+    {192, 0, 2, 0, 24},    // RFC5737 Documentation (TEST-NET-1)
+    {192, 31, 196, 0, 24}, // RFC7535 AS112-v4
+    {192, 52, 193, 0, 24}, // RFC7450 AMT
+    {192, 88, 99, 0, 24},  // RFC7526 6to4 Relay Anycast
+    {192, 168, 0, 0, 16},  // RFC1918 Private-Use
+    {192, 175, 48, 0, 24}, // RFC7534 Direct Delegation AS112 Service
+    {198, 18, 0, 0, 15},   // RFC2544 Benchmarking
+    {198, 51, 100, 0, 24}, // RFC5737 Documentation (TEST-NET-2)
+    {203, 0, 113, 0, 24},  // RFC5737 Documentation (TEST-NET-3)
+    {224, 0, 0, 0, 4},     // RFC1112 Multicast
+    {240, 0, 0, 0, 4},     // RFC1112 Reserved for Future Use + RFC919 Limited Broadcast
+};
+uint32_t Ipv4Word(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+  return (uint32_t(a) << 24) | (uint32_t(b) << 16) | (uint32_t(c) << 8) | uint32_t(d);
+}
+}  // namespace
+
+bool IsPublicIpv4(const std::array<uint8_t, 4>& ip) {
+  const uint32_t addr = Ipv4Word(ip[0], ip[1], ip[2], ip[3]);
+  for (const Ipv4Block& r : kReservedIpv4) {
+    const int shift = 32 - r.prefix;  // prefixes are 4..24: the shift is 8..28, never 32
+    if ((addr >> shift) == (Ipv4Word(r.a, r.b, r.c, r.d) >> shift)) return false;
+  }
+  return true;
+}
+
+bool DifferentPublicAddress(std::string_view router_ip, const std::optional<Endpoint>& stun) {
+  if (!stun.has_value()) return false;
+  size_t pos = 0;
+  std::array<uint8_t, 4> router{};
+  if (!ParseIpv4(router_ip, &pos, &router) || pos != router_ip.size()) return false;  // the whole text, nothing around it
+  return IsPublicIpv4(router) && IsPublicIpv4(stun->ip) && router != stun->ip;  // ports are not compared
+}
+
+RouterOutcome RouterOf(const RouterFacts& f) {
+  if (!f.upnp_on) return RouterOutcome::kOff;
+  if (!f.asked) return RouterOutcome::kWorking;
+  if (f.failed) return RouterOutcome::kNotOpened;
+  if (f.opened && f.behind_router) return RouterOutcome::kBehindRouter;
+  if (f.opened && DifferentPublicAddress(f.router_ip, f.stun)) return RouterOutcome::kOtherAddress;
+  if (f.opened) return RouterOutcome::kOpened;
+  return RouterOutcome::kWorking;
+}
+
+const char* RouterName(RouterOutcome o) {
+  switch (o) {
+    case RouterOutcome::kOff: return "off";
+    case RouterOutcome::kWorking: return "working";
+    case RouterOutcome::kOpened: return "opened";
+    case RouterOutcome::kBehindRouter: return "behind_router";
+    case RouterOutcome::kOtherAddress: return "other_address";
+    case RouterOutcome::kNotOpened: return "not_opened";
+  }
+  return "";
+}
+
+std::string RouterLine(RouterOutcome o, uint16_t port) {
+  const std::string p = std::to_string(port);
+  switch (o) {
+    case RouterOutcome::kOff: return "Router: UPnP is off (setting)";
+    case RouterOutcome::kWorking: return "Router: asking it to open UDP " + p + " (UPnP)...";
+    case RouterOutcome::kOpened: return "Router: opened UDP " + p + " (UPnP)";
+    case RouterOutcome::kBehindRouter:
+      return "Router: opened UDP " + p + ", but another router or your internet provider sits in front of it";
+    case RouterOutcome::kOtherAddress:
+      return "Router: opened UDP " + p + ", but the game's traffic may leave through another address";
+    case RouterOutcome::kNotOpened: return "Router: did not open UDP " + p;  // one literal: Task 3 finds it in the exe
+  }
+  return "";
+}
+
+std::string HostWaitingHint(uint16_t port, RouterOutcome o) {
+  switch (o) {
+    case RouterOutcome::kBehindRouter:
+      return "Your router opened the port, but another router or your internet provider sits in front of it, so players "
+             "outside cannot reach you. Let the other player host, or ask for their code and press Reach out.";
+    case RouterOutcome::kOtherAddress:
+      return "Your game's traffic may leave through a different address than your router's (a VPN, or a second internet "
+             "connection). Turn the VPN off for the game, or let the other player host.";
+    case RouterOutcome::kNotOpened:
+      return "Your router did not open the port. Turn on UPnP, forward UDP " + std::to_string(port) +
+             " to this PC, or let the other player host / use Reach out.";
+    case RouterOutcome::kOff:
+    case RouterOutcome::kWorking:
+    case RouterOutcome::kOpened:
+      break;
+  }
   return "Give the other player your code; they join with it. If they cannot connect: allow the game in Windows Firewall "
          "(Private AND Public networks), and use UPnP on the router, or forward UDP " + std::to_string(port) + " to this PC.";
 }

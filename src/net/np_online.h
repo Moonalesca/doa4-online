@@ -54,7 +54,8 @@
 // UPnP: with net::Config::upnp, Host maps the port and so does StartInSession (the session process maps it again);
 // Stop unmaps. Every kUpnpPollMs the lobby reads upnp::Get(): a
 // renewal that gave up (Result::lost moved) becomes the event line, once per give-up (R2-I1). The app leaves upnp off
-// with loopback.
+// with loopback. Router advice: Status::router is rules::RouterOf over that result and STUN's address; a lobby (never a
+// session process) logs "[doa4][NET] router: <word> - <message>" once per change of it.
 #pragma once
 #include <array>
 #include <cstdint>
@@ -84,8 +85,15 @@ struct Status {
   std::string peer_release;
   float ping_ms = 0; int ping_samples = 0;
   int delay = 2; bool delay_auto = true;   // what Start would use
+  // What Auto would pick for the measured ping (rules::DelayFromRtt of the rounded RTT, or of -1 before the first Pong),
+  // whatever delay_auto says (with Manual selected, `delay` is the Manual value and this is still Auto's pick). The
+  // DOA4_NP_DELAY test override does not apply to it. Meaningful only when ping_samples > 0 (before that it is 8).
+  // Read by the host's Online tab (online_view::View::delay_pick_line).
+  int delay_auto_pick = 2;
   rules::Nat nat = rules::Nat::kNoAnswer;
   std::string upnp;                 // upnp::Result message ("UPnP off" when net::Config::upnp is off or loopback)
+  // what the router did (RouterOf over the UPnP result and STUN); the view shows it to the host while hosting
+  rules::RouterOutcome router = rules::RouterOutcome::kOff;
   uint16_t port = 0;
   uint32_t dropped = 0;             // all Drop reasons summed (the diagnostics line, spec 7): transport + lobby
   bool can_start = false;           // host, connected, >= 4 ping samples (R14)

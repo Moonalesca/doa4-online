@@ -10,6 +10,13 @@
   seconds (each frame's timings, the network wait, the sound output and the pads) are saved as `trace_f<frame>.csv`
   in the session's folder; a session that ends in the game (not after a crash) also saves `trace_end_f<frame>.csv`.
   The trace is only written to your own disk: nothing is sent to the other player and nothing in the match changes.
+- **The Online tab says what your router did.** While you host, a **Router:** line shows whether the router opened
+  the game's port (UPnP), sits behind another router or your internet provider's equipment, or whether the game's
+  traffic may leave through another address (a VPN). When the port cannot be reached from outside, the hint says to
+  let the other player host (or to use **Reach out** with their code), and a joiner's connect-timeout message now asks
+  the two players to swap who hosts.
+- **The Online tab shows the delay Auto picks.** Once the other player has connected, the host sees the line "For this
+  ping (42 ms), Auto picks 3 frames." under the input delay, so a host who prefers **Manual** can compare.
 
 ### Fixed
 - **Crash message when you close the game window (issue #22).** Since 0.3.4, closing the window often ended with

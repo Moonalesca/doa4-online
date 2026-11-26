@@ -23,6 +23,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -804,13 +805,14 @@ static void TestNat() {
         "Your network changes ports per destination (symmetric NAT): players outside it may not reach you");
   {
     // final review R2-I2: the likely causes first (the host's firewall for both network kinds, then UPnP or a forward
-    // of the port the code names), then the ask to check the code (fix round 1), then the relay sentence, then the
-    // symmetric-NAT note when it applies
+    // of the port the code names), then the ask to check the code (fix round 1), then the ask to swap roles (router
+    // advice), then the relay sentence, then the symmetric-NAT note when it applies
     const std::string base =
         "Could not reach the host. Check that the host allows the game in Windows Firewall (Private AND Public networks)"
         " and has UPnP on the router, or forward UDP 7200 to the host's PC. Also check the code you entered (capital "
-        "letters matter). If all of that is in place, a direct connection is not possible between your networks; relay "
-        "arrives with lobbies.";
+        "letters matter). If it still fails, swap: you host, and the other player joins with your code. If all of that "
+        "is in place, a direct "
+        "connection is not possible between your networks; relay arrives with lobbies.";
     CHECK(rules::ConnectTimeoutText(rules::Nat::kCone, 7200) == base);
     CHECK(rules::ConnectTimeoutText(rules::Nat::kSymmetric, 7200) == base + " (Your network changes ports per destination.)");
     CHECK(rules::ConnectTimeoutText(rules::Nat::kNoAnswer, 7200) == base);   // the suffix is for a symmetric NAT only
@@ -818,14 +820,205 @@ static void TestNat() {
     // the port named is the one the code carries (a code outside 7200-7215 names its own)
     const std::string other = rules::ConnectTimeoutText(rules::Nat::kCone, 40123);
     CHECK(other.find("forward UDP 40123 to the host's PC") != std::string::npos && other.find("7200") == std::string::npos);
-    // the order the brief asks for: firewall, UPnP/forward, the code, the relay
+    // the order the brief asks for: firewall, UPnP/forward, the code, the swap, the relay (each is found: a missing
+    // one is npos, which no '<' before it can pass, and fw is checked against npos itself)
     const size_t fw = base.find("Windows Firewall"), up = base.find("UPnP"), code = base.find("check the code"),
-                 relay = base.find("relay arrives");
-    CHECK(fw != std::string::npos && fw < up && up < code && code < relay);
-    // the host's waiting hint names the same causes, for this PC and its port
-    CHECK(rules::HostWaitingHint(7203) ==
+                 swap = base.find("swap: you host"), relay = base.find("relay arrives");
+    CHECK(fw != std::string::npos && fw < up && up < code && code < swap && swap < relay);
+    // ...and the code under test keeps that order (base is the test's own text)
+    const std::string got = rules::ConnectTimeoutText(rules::Nat::kCone, 7200);
+    const size_t g_code = got.find("check the code"), g_swap = got.find("swap: you host"),
+                 g_relay = got.find("relay arrives");
+    CHECK(g_code != std::string::npos && g_code < g_swap && g_swap < g_relay && g_relay != std::string::npos);
+    // the host's waiting hint names the same causes, for this PC and its port (router outcome opened: today's text)
+    CHECK(rules::HostWaitingHint(7203, rules::RouterOutcome::kOpened) ==
           "Give the other player your code; they join with it. If they cannot connect: allow the game in Windows "
           "Firewall (Private AND Public networks), and use UPnP on the router, or forward UDP 7203 to this PC.");
+  }
+}
+
+// =====================================================================================================
+// Router advice: what the router did for the host's port, and what the tab says about it
+// =====================================================================================================
+
+static std::array<uint8_t, 4> Ip(int a, int b, int c, int d) { return {uint8_t(a), uint8_t(b), uint8_t(c), uint8_t(d)}; }
+
+// Whether s holds four dot-separated groups of digits anywhere (an IPv4 address, written out). Hand-written, no
+// <regex>: at each start, digits '.' digits '.' digits '.' digits.
+static bool HoldsDottedQuad(std::string_view s) {
+  for (size_t start = 0; start < s.size(); ++start) {
+    size_t i = start;
+    bool ok = true;
+    for (int g = 0; g < 4 && ok; ++g) {
+      const size_t first = i;
+      while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+      if (i == first) ok = false;
+      else if (g < 3) {
+        if (i < s.size() && s[i] == '.') ++i;
+        else ok = false;
+      }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+static void TestRouterAdvice() {
+  using rules::RouterOutcome;
+  Group("router advice: public_address_edges (the 18 reserved blocks of miniupnpc addr_is_reserved.c, both ends, and the neighbours outside)");
+  {
+    // first and last address of each block, written by hand from third_party/miniupnpc/src/addr_is_reserved.c:35-54
+    // (IP + MSK pairs), never computed from a mask here
+    const std::array<uint8_t, 4> reserved_edges[][2] = {
+        {Ip(0, 0, 0, 0), Ip(0, 255, 255, 255)},         // 0/8
+        {Ip(10, 0, 0, 0), Ip(10, 255, 255, 255)},       // 10/8
+        {Ip(100, 64, 0, 0), Ip(100, 127, 255, 255)},    // 100.64/10
+        {Ip(127, 0, 0, 0), Ip(127, 255, 255, 255)},     // 127/8
+        {Ip(169, 254, 0, 0), Ip(169, 254, 255, 255)},   // 169.254/16
+        {Ip(172, 16, 0, 0), Ip(172, 31, 255, 255)},     // 172.16/12
+        {Ip(192, 0, 0, 0), Ip(192, 0, 0, 255)},         // 192.0.0/24
+        {Ip(192, 0, 2, 0), Ip(192, 0, 2, 255)},         // 192.0.2/24
+        {Ip(192, 31, 196, 0), Ip(192, 31, 196, 255)},   // 192.31.196/24
+        {Ip(192, 52, 193, 0), Ip(192, 52, 193, 255)},   // 192.52.193/24
+        {Ip(192, 88, 99, 0), Ip(192, 88, 99, 255)},     // 192.88.99/24
+        {Ip(192, 168, 0, 0), Ip(192, 168, 255, 255)},   // 192.168/16
+        {Ip(192, 175, 48, 0), Ip(192, 175, 48, 255)},   // 192.175.48/24
+        {Ip(198, 18, 0, 0), Ip(198, 19, 255, 255)},     // 198.18/15
+        {Ip(198, 51, 100, 0), Ip(198, 51, 100, 255)},   // 198.51.100/24
+        {Ip(203, 0, 113, 0), Ip(203, 0, 113, 255)},     // 203.0.113/24
+        {Ip(224, 0, 0, 0), Ip(239, 255, 255, 255)},     // 224/4
+        {Ip(240, 0, 0, 0), Ip(255, 255, 255, 255)},     // 240/4
+    };
+    CHECK(std::size(reserved_edges) == 18);
+    for (const auto& block : reserved_edges) {
+      CHECK(!rules::IsPublicIpv4(block[0]));
+      CHECK(!rules::IsPublicIpv4(block[1]));
+    }
+    // the addresses just outside each block are public (between two adjacent blocks: one such address)
+    const std::array<uint8_t, 4> outside[] = {
+        Ip(1, 0, 0, 0),       Ip(9, 255, 255, 255),   Ip(11, 0, 0, 0),        Ip(100, 63, 255, 255),
+        Ip(100, 128, 0, 0),   Ip(126, 255, 255, 255), Ip(128, 0, 0, 0),       Ip(169, 253, 255, 255),
+        Ip(169, 255, 0, 0),   Ip(172, 15, 255, 255),  Ip(172, 32, 0, 0),      Ip(192, 0, 1, 0),
+        Ip(192, 0, 3, 0),     Ip(192, 167, 255, 255), Ip(192, 169, 0, 0),     Ip(198, 17, 255, 255),
+        Ip(198, 20, 0, 0),    Ip(198, 51, 99, 255),   Ip(198, 51, 101, 0),    Ip(203, 0, 112, 255),
+        Ip(203, 0, 114, 0),   Ip(223, 255, 255, 255), Ip(192, 31, 195, 255),  Ip(192, 31, 197, 0),
+        Ip(192, 52, 192, 255), Ip(192, 52, 194, 0),   Ip(192, 88, 98, 255),   Ip(192, 88, 100, 0),
+        Ip(192, 175, 47, 255), Ip(192, 175, 49, 0),
+    };
+    for (const auto& ip : outside) CHECK(rules::IsPublicIpv4(ip));
+    CHECK(rules::IsPublicIpv4(Ip(8, 8, 8, 8)));
+  }
+
+  Group("router advice: different_address_no_claim_cases (router address vs the STUN answer; no claim without both)");
+  {
+    const std::optional<rules::Endpoint> stun = Ep(5, 6, 7, 8, 7200);
+    CHECK(rules::DifferentPublicAddress("1.2.3.4", stun));                      // the one case that claims
+    CHECK(!rules::DifferentPublicAddress("1.2.3.4", std::nullopt));             // no STUN answer
+    CHECK(!rules::DifferentPublicAddress("", stun));                            // the router gave no address
+    CHECK(!rules::DifferentPublicAddress("1.2.3", stun));                       // not a whole address
+    CHECK(!rules::DifferentPublicAddress("1.2.3.4 ", stun));                    // trailing blank: not the whole text
+    CHECK(!rules::DifferentPublicAddress("1.2.3.4x", stun));                    // trailing junk
+    CHECK(!rules::DifferentPublicAddress(" 1.2.3.4", stun));                    // leading blank: parsed from position 0
+    CHECK(!rules::DifferentPublicAddress("10.0.0.1", stun));                    // router address not public
+    CHECK(!rules::DifferentPublicAddress("1.2.3.4", Ep(100, 64, 1, 1, 7200)));  // STUN address not public
+    CHECK(!rules::DifferentPublicAddress("5.6.7.8", Ep(5, 6, 7, 8, 9999)));     // same address, port differs: ignored
+  }
+
+  Group("router advice: router_of_table (first match wins)");
+  {
+    rules::RouterFacts f;
+    // !upnp_on -> kOff, whatever else the facts say
+    f.upnp_on = false; f.asked = true; f.opened = true; f.behind_router = true;
+    CHECK(rules::RouterOf(f) == RouterOutcome::kOff);
+    // !asked -> kWorking, even with failed set (router_of_not_asked_with_failed)
+    f = {}; f.upnp_on = true; f.asked = false; f.failed = true;
+    CHECK(rules::RouterOf(f) == RouterOutcome::kWorking);
+    // failed -> kNotOpened (failed_wins_over_opened_flags: opened false, behind true)
+    f = {}; f.upnp_on = true; f.asked = true; f.failed = true; f.opened = false; f.behind_router = true;
+    CHECK(rules::RouterOf(f) == RouterOutcome::kNotOpened);
+    // final review F5: failed is read BEFORE opened (failed and opened both set, nothing else -> kNotOpened; a RouterOf
+    // that tests opened first answers kOpened here)
+    f = {}; f.upnp_on = true; f.asked = true; f.failed = true; f.opened = true;
+    CHECK(rules::RouterOf(f) == RouterOutcome::kNotOpened);
+    // opened && behind -> kBehindRouter
+    f = {}; f.upnp_on = true; f.asked = true; f.opened = true; f.behind_router = true;
+    CHECK(rules::RouterOf(f) == RouterOutcome::kBehindRouter);
+    // router_of_behind_wins_over_mismatch: opened, behind, router 1.2.3.4 vs STUN 5.6.7.8
+    f.router_ip = "1.2.3.4"; f.stun = Ep(5, 6, 7, 8, 7200);
+    CHECK(rules::RouterOf(f) == RouterOutcome::kBehindRouter);
+    // opened && the addresses differ -> kOtherAddress
+    f.behind_router = false;
+    CHECK(rules::RouterOf(f) == RouterOutcome::kOtherAddress);
+    // opened, same address (port ignored) -> kOpened; opened without a STUN answer -> kOpened
+    f.stun = Ep(1, 2, 3, 4, 9999);
+    CHECK(rules::RouterOf(f) == RouterOutcome::kOpened);
+    f.stun.reset();
+    CHECK(rules::RouterOf(f) == RouterOutcome::kOpened);
+    // asked, the answer not in yet -> kWorking, and the behind / mismatch facts need opened to count
+    f = {}; f.upnp_on = true; f.asked = true;
+    CHECK(rules::RouterOf(f) == RouterOutcome::kWorking);
+    f.behind_router = true; f.router_ip = "1.2.3.4"; f.stun = Ep(5, 6, 7, 8, 7200);
+    CHECK(rules::RouterOf(f) == RouterOutcome::kWorking);
+  }
+
+  Group("router advice: router_texts (RouterName, RouterLine, HostWaitingHint, exactly)");
+  {
+    CHECK(std::string(rules::RouterName(RouterOutcome::kOff)) == "off");
+    CHECK(std::string(rules::RouterName(RouterOutcome::kWorking)) == "working");
+    CHECK(std::string(rules::RouterName(RouterOutcome::kOpened)) == "opened");
+    CHECK(std::string(rules::RouterName(RouterOutcome::kBehindRouter)) == "behind_router");
+    CHECK(std::string(rules::RouterName(RouterOutcome::kOtherAddress)) == "other_address");
+    CHECK(std::string(rules::RouterName(RouterOutcome::kNotOpened)) == "not_opened");
+
+    CHECK(rules::RouterLine(RouterOutcome::kOff, 7203) == "Router: UPnP is off (setting)");
+    CHECK(rules::RouterLine(RouterOutcome::kWorking, 7203) == "Router: asking it to open UDP 7203 (UPnP)...");
+    CHECK(rules::RouterLine(RouterOutcome::kOpened, 7203) == "Router: opened UDP 7203 (UPnP)");
+    CHECK(rules::RouterLine(RouterOutcome::kBehindRouter, 7203) ==
+          "Router: opened UDP 7203, but another router or your internet provider sits in front of it");
+    CHECK(rules::RouterLine(RouterOutcome::kOtherAddress, 7203) ==
+          "Router: opened UDP 7203, but the game's traffic may leave through another address");
+    CHECK(rules::RouterLine(RouterOutcome::kNotOpened, 7203) == "Router: did not open UDP 7203");
+
+    const std::string today_7203 =
+        "Give the other player your code; they join with it. If they cannot connect: allow the game in Windows "
+        "Firewall (Private AND Public networks), and use UPnP on the router, or forward UDP 7203 to this PC.";
+    CHECK(rules::HostWaitingHint(7203, RouterOutcome::kOff) == today_7203);
+    CHECK(rules::HostWaitingHint(7203, RouterOutcome::kWorking) == today_7203);
+    CHECK(rules::HostWaitingHint(7203, RouterOutcome::kOpened) == today_7203);
+    CHECK(rules::HostWaitingHint(7203, RouterOutcome::kBehindRouter) ==
+          "Your router opened the port, but another router or your internet provider sits in front of it, so "
+          "players outside cannot reach you. Let the other player host, or ask for their code and press Reach out.");
+    CHECK(rules::HostWaitingHint(7203, RouterOutcome::kOtherAddress) ==
+          "Your game's traffic may leave through a different address than your router's (a VPN, or a second "
+          "internet connection). Turn the VPN off for the game, or let the other player host.");
+    CHECK(rules::HostWaitingHint(7203, RouterOutcome::kNotOpened) ==
+          "Your router did not open the port. Turn on UPnP, forward UDP 7203 to this PC, or let the other player "
+          "host / use Reach out.");
+
+    // the port is the argument, not a constant
+    CHECK(rules::RouterLine(RouterOutcome::kOpened, 40123) == "Router: opened UDP 40123 (UPnP)");
+    CHECK(rules::HostWaitingHint(40123, RouterOutcome::kNotOpened) ==
+          "Your router did not open the port. Turn on UPnP, forward UDP 40123 to this PC, or let the other player "
+          "host / use Reach out.");
+  }
+
+  Group("router advice: texts_hold_no_address (no dotted address in any Router line or hint)");
+  {
+    // positive and negative controls on the scanner itself, so one that always says "no" (or "yes") goes red
+    CHECK(HoldsDottedQuad("1.2.3.4"));
+    CHECK(HoldsDottedQuad("x 10.0.0.1 y"));
+    CHECK(!HoldsDottedQuad("UDP 7200."));
+    const RouterOutcome all[] = {RouterOutcome::kOff,         RouterOutcome::kWorking,      RouterOutcome::kOpened,
+                                 RouterOutcome::kBehindRouter, RouterOutcome::kOtherAddress, RouterOutcome::kNotOpened};
+    int texts = 0;
+    for (const uint16_t port : {uint16_t(7200), uint16_t(40123)})
+      for (const RouterOutcome o : all) {
+        const std::string line = rules::RouterLine(o, port), hint = rules::HostWaitingHint(port, o);
+        CHECK(!line.empty() && !HoldsDottedQuad(line));
+        CHECK(!hint.empty() && !HoldsDottedQuad(hint));
+        texts += 2;
+      }
+    CHECK(texts == 24);
   }
 }
 
@@ -1523,6 +1716,7 @@ int main(int argc, char** argv) {
   TestJoinCodes();
   TestStun();
   TestNat();
+  TestRouterAdvice();
   TestDelayPacer();
   TestVersions();
   TestPickRelease();

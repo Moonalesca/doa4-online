@@ -121,7 +121,9 @@ detail::Router& R(Shared& s) {
   return *s.router;
 }
 
-void SetResult(State state, const std::string* ext, const std::string* lan, const std::string& msg, bool lost = false) {
+// behind: Result::behind_router, set on every call (true only from DoMap's kOk behind another router).
+void SetResult(State state, const std::string* ext, const std::string* lan, const std::string& msg, bool lost = false,
+               bool behind = false) {
   Shared& s = S();
   std::lock_guard<std::mutex> lock(s.mu);
   s.res.state = state;
@@ -129,6 +131,7 @@ void SetResult(State state, const std::string* ext, const std::string* lan, cons
   if (lan) s.res.lan_ip = *lan;
   s.res.message = msg;
   if (lost) ++s.res.lost;
+  s.res.behind_router = behind;
 }
 
 void Forget(Shared& s) {
@@ -196,7 +199,8 @@ void DoMap(Shared& s, uint16_t want) {
   if (igd == detail::Igd::kPrivate || ext.empty()) {
     SetResult(State::kOk, ext.empty() ? nullptr : &ext, &s.lan,
               "UDP " + port + " opened on the router, but it sits behind another router (no public address). Use the LAN "
-                              "code, or Tailscale/ZeroTier.");
+                              "code, or Tailscale/ZeroTier.",
+              /*lost=*/false, /*behind=*/true);
   } else {
     SetResult(State::kOk, &ext, &s.lan, "UDP " + port + " opened on the router via UPnP.");
   }
@@ -295,6 +299,7 @@ void Enqueue(uint16_t job) {
     if (job != 0) {
       s.res.state = State::kFailed;
       s.res.message = "Could not start the UPnP thread.";
+      s.res.behind_router = false;  // true only with kOk (this write bypasses SetResult)
     }
   }
 }
