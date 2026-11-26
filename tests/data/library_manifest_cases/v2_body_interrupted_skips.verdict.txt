@@ -1,0 +1,4 @@
+# An outfit's body lines follow it with no other line between them (comments and blank lines aside).
+result=skipped
+skip_line=7
+error=line 7: outfit 'k1' needs 2 body lines, it has 1

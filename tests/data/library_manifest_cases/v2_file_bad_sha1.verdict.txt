@@ -1,0 +1,3 @@
+result=skipped
+skip_line=2
+error=line 2: bad sha1 'A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1'

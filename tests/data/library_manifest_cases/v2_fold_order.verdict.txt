@@ -1,0 +1,37 @@
+# U 2, R 3: record 4 = body 0 + row 2 (hair1). Rows keep the list's order, not the part lines' order.
+# Package roles are listed by role name whatever the line's order.
+result=ok
+files=10
+file.0=hair1-part.cat 256 f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6
+file.1=hair1-part.tpr 512 e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5
+file.2=hair2-part.cat 384 2828282828282828282828282828282828282828
+file.3=hair2-part.tpr 768 1717171717171717171717171717171717171717
+file.4=k1-body.cat 2048 b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
+file.5=k1-body.tpr 4096 a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+file.6=k1-chains.bin 200 4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a
+file.7=k1-surface.bin 100 3939393939393939393939393939393939393939
+file.8=k1u2-body.cat 2050 7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d
+file.9=k1u2-body.tpr 4100 6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c
+parts=2
+part.0=3 hair1 hair1-part.tpr hair1-part.cat HAIR_DOWN
+part.0.package=-
+part.1=3 hair2 hair2-part.tpr hair2-part.cat HIGH_PONYTAIL
+part.1.package=-
+outfits=1
+outfit.0=3 fold 2 3
+outfit.0.body.0=k1-body.tpr k1-body.cat
+outfit.0.body.1=k1u2-body.tpr k1u2-body.cat
+outfit.0.row.0=part hair2 hair2-part.tpr hair2-part.cat HIGH_PONYTAIL
+outfit.0.row.1=none ORIGINAL
+outfit.0.row.2=part hair1 hair1-part.tpr hair1-part.cat HAIR_DOWN
+outfit.0.record.0=body 0 row 0
+outfit.0.record.1=body 1 row 0
+outfit.0.record.2=body 0 row 1
+outfit.0.record.3=body 1 row 1
+outfit.0.record.4=body 0 row 2
+outfit.0.record.5=body 1 row 2
+outfit.0.package.0=k1-body.tpr chains=k1-chains.bin surface=k1-surface.bin
+outfit.0.package.1=k1u2-body.tpr -
+outfit.0.package.2=hair2-part.tpr -
+outfit.0.package.3=hair1-part.tpr -
+outfit.0.identity=c926d2978f7287eff507d55dfc7655195c69dfff

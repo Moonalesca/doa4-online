@@ -1,0 +1,3 @@
+doa4-costumes 2
+file hair1-part.tpr 512 e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5
+part 3 hair1 hair1-part.tpr hair1-part.cat HAIR_DOWN

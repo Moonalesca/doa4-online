@@ -1,0 +1,4 @@
+# U 2 with one body line before the next outfit: the skip names the outfit's line.
+result=skipped
+skip_line=6
+error=line 6: outfit 'k1' needs 2 body lines, it has 1

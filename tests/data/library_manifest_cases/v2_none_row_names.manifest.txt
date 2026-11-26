@@ -1,0 +1,9 @@
+doa4-costumes 2
+file k1-body.tpr 4096 a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+file k1-body.cat 2048 b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
+outfit 8 leon 1 none,retail:2
+body k1-body.tpr k1-body.cat
+outfit 7 seven 1 none
+body k1-body.tpr k1-body.cat
+outfit 9 nine 1 none
+body k1-body.tpr k1-body.cat

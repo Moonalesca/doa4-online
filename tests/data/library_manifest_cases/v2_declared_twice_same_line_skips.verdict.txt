@@ -1,0 +1,4 @@
+# The same file line twice: the second copy (line 5) is refused.
+result=skipped
+skip_line=5
+error=line 5: file 'k1-body.cat' is declared twice (first on line 4)

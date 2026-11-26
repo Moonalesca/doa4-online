@@ -1,0 +1,3 @@
+result=skipped
+skip_line=4
+error=line 4: bad row name 'HAIR_DOWN_0123456789ABCDE'

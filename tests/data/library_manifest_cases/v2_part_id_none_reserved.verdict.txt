@@ -1,0 +1,4 @@
+# An outfit's `none` entry means no part, so no part may be called none.
+result=skipped
+skip_line=4
+error=line 4: part id 'none' is reserved

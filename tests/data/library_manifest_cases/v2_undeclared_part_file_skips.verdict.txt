@@ -1,0 +1,3 @@
+result=skipped
+skip_line=3
+error=line 3: file 'hair1-part.cat' has no file line

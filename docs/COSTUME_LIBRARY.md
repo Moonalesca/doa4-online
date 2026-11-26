@@ -52,6 +52,105 @@ costume <character> own <label> <tpr file> <size> <sha1> <cat file> <size> <sha1
   inside the source folder), its size in bytes, and its SHA-1 as 40 lower-case hex digits. A file whose
   size or SHA-1 differs from the line is refused.
 
+## Format 2 (DOA2U outfits)
+
+A source whose manifest starts with `doa4-costumes 2` holds outfits: DOA2U costumes with one body per underwear and a
+second list of head parts (hairstyles, or Leon's glasses). The DOA2U importer writes it; it is not meant to be written
+by hand. Words, comments, blank lines, the BOM, line ends and the 1 MiB cap are as in format 1.
+
+```
+doa4-costumes 2
+file <name> <size> <sha1>
+part <character> <part-id> <tpr file> <cat file> <row-name>
+outfit <character> <label> <U> <parts>
+body <tpr file> <cat file>
+body default
+package <model tpr file> <role>=<file> [<role>=<file> ...]
+```
+
+- `file`: every file the other lines name, declared once, before the first line that names it, with its size and
+  SHA-1 (names, sizes and SHA-1s as in format 1). Other lines name files by name only.
+- `part`: a head part of one character (0 to 24), shared by every outfit of the source that names it. `part-id`
+  follows the label rules and is not `none`; one id per character (two characters may each have a part of the same
+  id). `row-name`: 1 to 24 characters of `A-Z 0-9 _`, the row's name in the second list (`_` is drawn as a space).
+  A part line comes before the outfits that name it.
+- `outfit`: `label` as in format 1; `U` = 1 to 4 underwear bodies; `parts` = a comma list of 1 to 16 entries with no
+  spaces, each one of: a `part-id` of the outfit's character in this source, `none` (no part: the body is drawn
+  whole; its row is named `NO_GLASSES` for Leon, character 8, and `ORIGINAL` for anyone else), or `retail:<n>` (a
+  number of the character's own head parts as format 1's `head`, 0 to 254; its row has no name yet). R = the list's
+  length.
+- `body`: exactly U body lines follow their outfit line, with no other line between (comments and blank lines aside),
+  in underwear order: A, X, Y, Start. `body default` repeats body 0 (so it cannot be the first one).
+- `package`: the DOA2U runtime files of one model, the model being the tpr of a `body` or `part` line of this source
+  (the line may come anywhere after its `file` lines). Roles: `surface` (required), `arm-roll`, `chains`,
+  `head-chains`, `grids`, `accessories`, `materials`, `eyes`, each at most once. One package per model file.
+- Records: an outfit has U x R looks; look `v = r * U + u` is body `u` with row `r`'s part. With R = 1 the confirm
+  buttons give `u` directly.
+
+### Format 2 skips and refusals
+
+Any line that breaks the grammar skips the whole source, with the line number (`[doa4][LIBRARY] skipped <source>:
+line N: ...`). The texts after `line N: `:
+
+| Text | When |
+|---|---|
+| `a file line has 4 words, this one has N` | |
+| `bad file name '<x>'`, `bad size '<x>'`, `bad sha1 '<x>'` | as format 1 |
+| `file '<name>' is declared twice (first on line M)` | a second `file` line for one name, even an equal one |
+| `file '<name>' has no file line` | a name used before (or without) its `file` line |
+| `a part line has 6 words, this one has N` | |
+| `bad character '<x>'` | not 0 to 24 |
+| `bad part id '<x>'`, `part id 'none' is reserved` | |
+| `bad row name '<x>'` | |
+| `part '<id>' of character C is declared twice (first on line M)` | |
+| `an outfit line has 5 words, this one has N` | |
+| `bad label '<x>'`, `bad underwear count '<x>'` | label rules; U not 1 to 4 |
+| `bad parts list '<list>'` | an empty entry (`a,,b`, a trailing comma) |
+| `a parts list has 1 to 16 entries, this one has N` | |
+| `bad retail head 'retail:<x>'` | not 0 to 254 |
+| `'<id>' is not a part of character C in this source` | no `part` line of that character with that id before the outfit |
+| `outfit '<label>' needs U body lines, it has K` | named at the outfit's line: another line came, or the text ended, before its U bodies |
+| `a body line that no outfit asked for` | a body line with no outfit before it, or past U |
+| `a body line has 3 words, or 2 for body default; this one has N` | |
+| `body default cannot be the first body` | |
+| `a package line has at least 3 words, this one has N` | |
+| `file '<model>' already has a package (line M)` | a second package for one model file |
+| `bad package entry '<x>'` | not `<role>=<file>` |
+| `unknown package role '<x>'`, `package role '<x>' named twice` | |
+| `a package needs a surface file` | |
+| `package model '<x>' is not the tpr of a body or part line` | checked when the text ends, at the package's line |
+| `unknown line '<x>'` | any other first word (`costume` too) |
+
+An outfit that passes the grammar is then checked at start, like a format 1 costume, and refused whole by its first
+failing check (`[doa4][LIBRARY] refused <source>/<label>: ...`): `character 22 takes no costumes`, `retail:N is not
+one of her K head parts`, a body or part file above the size limit, missing, of another size or SHA-1, shorter than 16
+bytes or an empty slot's bytes (format 1's texts), then a package file missing or of another size or SHA-1. Each file
+of a source is checked once: a bad file shared by several outfits refuses each of them with the same reason.
+
+### Outfit identity
+
+Two outfits with the same files and choices are the same costume. Their identity is the SHA-1 of this text (ASCII, an
+LF after every line, numbers in decimal, each sha1 as the file's 40 lower-case hex digits):
+
+```
+doa4-outfit-2
+character <c>
+underwear <U>
+rows <R>
+body <tpr sha1> <cat sha1>                                    (U lines, in body order; body default = body 0's)
+row <tpr sha1> <cat sha1>  |  row none  |  row retail:<n>     (R lines, in row order)
+package <role>=<sha1> <role>=<sha1> ...  |  package -         (one line per model: each body in body order, then
+                                                               each part row in row order; roles sorted by name)
+```
+
+Labels, file names and sizes are not part of it.
+
+### Test cases
+
+`tests/data/library_manifest_cases/` holds format 2 manifests with their expected results (its `README.md` defines
+the verdict files). The game's host test and the importer's checks both read it, so both sides agree on what a
+manifest means.
+
 ## Limits
 
 - One file is at most 134,215,680 bytes (65535 x 2048).

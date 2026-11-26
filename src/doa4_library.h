@@ -1,5 +1,6 @@
-// The costume library: costumes, their identities, a character's retail head parts, the library manifest's parser, the
-// legacy swimsuit manifest's mapping, and Load, which reads and checks every costume source under a user-data folder.
+// The costume library: costumes, their identities, a character's retail head parts, the library manifest's parser
+// (format 1 costumes; format 2 DOA2U outfits, parts and packages), the legacy swimsuit manifest's mapping, and Load,
+// which reads and checks every costume source under a user-data folder.
 //
 // Identity (plan rule D5): SHA-1 over
 //   the ASCII text "doa4-costume 1", one LF (0x0A),
@@ -66,14 +67,94 @@ struct Checked {
   std::shared_ptr<const afs::Source> body_tpr, body_cat, part_tpr, part_cat;
 };
 
+// ---- Manifest format 2 (DOA2U outfits; docs/COSTUME_LIBRARY.md "Format 2"). Every file is a `file` line's File.
+inline constexpr int kMaxUnderwear = 4;  // U: underwear bodies of one outfit (buttons A, X, Y, Start)
+inline constexpr int kMaxRows = 16;      // R: entries of one outfit's parts list
+inline constexpr int kLeon = 8;          // the character whose `none` row is NO_GLASSES
+
+struct FilePair {
+  File tpr, cat;
+};
+
+// One model's DOA2U runtime files (a `package` line), roles sorted by role name (byte order). roles is empty when no
+// `package` line names the model.
+struct PackageRef {
+  File model;  // the model's tpr
+  std::vector<std::pair<std::string, File>> roles;
+};
+
+// A `part` line: a head part of one character, shared by every outfit of its source that names it.
+struct Part {
+  int character = 0;
+  std::string id;
+  FilePair files;
+  std::string row_name;  // 1-24 of A-Z 0-9 _ ('_' is drawn as a space)
+  PackageRef package;    // model = files.tpr
+};
+
+// One entry of an outfit's parts list (one row of its second list).
+struct PartRef {
+  enum class Kind : uint8_t { kPart, kNone, kRetail };
+  Kind kind = Kind::kNone;
+  std::string id;        // kPart: the part's id; else empty
+  uint8_t retail = 0;    // kRetail: n of retail:<n>, an index into RetailHeads(character) as format 1's head
+  FilePair files;        // kPart: the part's files; else empty
+  std::string row_name;  // kPart: the part's; kNone: NO_GLASSES for kLeon, else ORIGINAL; kRetail: empty (Task 8)
+};
+
+struct Outfit {
+  int character = 0;
+  std::string label;
+  int underwear = 0;                 // U, 1 to kMaxUnderwear
+  std::vector<PartRef> parts;        // R = parts.size(), 1 to kMaxRows, in row order
+  std::vector<FilePair> bodies;      // U, in underwear order (A, X, Y, Start); `body default` gives body 0's pair
+  std::vector<PackageRef> packages;  // one per model: each body in body order, then each kPart row in row order
+  std::string source;                // set by Load (logs only)
+  std::array<uint8_t, 20> identity{};  // set by Load
+};
+
+// The records of an outfit: variant v = row * U + body (R2 Q1), v in [0, U * R).
+struct RecordLook {
+  int body = 0;
+  int row = 0;
+};
+int RecordOf(const Outfit& o, int body, int row);
+RecordLook LookOf(const Outfit& o, int v);
+
+// SHA-1 over the text below (ASCII, each line ending in one LF, numbers in decimal without leading zeros, sha1 as the
+// file's 40 lower-case hex digits). Reads only character, U, the bodies, the parts and the packages:
+//   doa4-outfit-2
+//   character <c>
+//   underwear <U>
+//   rows <R>
+//   body <tpr sha1> <cat sha1>                         U lines, body order
+//   row <tpr sha1> <cat sha1> | row none | row retail:<n>   R lines, row order
+//   package <role>=<sha1> ... | package -              one per model, in `packages` order, roles sorted by role name
+// All zero bytes when a sha1 is not 40 lower-case hex digits (outside the parser's contract).
+std::array<uint8_t, 20> Identity(const Outfit& o);
+
+// A format 2 outfit that passed every check, its files held open: one pair per body, one per row (null for none and
+// retail rows), and every package role file. A file named twice is the same held source.
+struct HeldPair {
+  std::shared_ptr<const afs::Source> tpr, cat;
+};
+struct CheckedOutfit {
+  Outfit outfit;  // source and identity set
+  std::vector<HeldPair> bodies, parts;
+  std::vector<std::shared_ptr<const afs::Source>> package_files;  // in packages order, roles in their order
+};
+
 struct Loaded {
   std::vector<Checked> costumes;     // D3's source order, then each source's manifest order; Order() sorts per character
   std::vector<std::string> skipped;  // "<source>/<label>: <why>" for a costume, "<source>: <why>" for a whole source
+  std::vector<CheckedOutfit> outfits;  // format 2 sources, in D3's source order, then manifest order
 };
 
 struct ParseResult {
   std::vector<Costume> costumes;  // empty when error is set (nothing partial)
   std::string error;
+  std::vector<Part> parts;      // format 2: every `part` line, in line order; empty when error is set
+  std::vector<Outfit> outfits;  // format 2: every outfit, in line order (source empty, identity zero); empty on error
 };
 
 // D4. The library manifest (manifest.txt of a sub-folder of <user data>/costumes):
@@ -84,6 +165,17 @@ struct ParseResult {
 // lower-case hex digits. The part fields are present exactly when head is own. The error is "line N: ..." for a line, or
 // "empty manifest". Costumes come back with source empty and identity zero; a size is not bounded here (Load refuses one
 // above afs::kEntryLimit - 1 by name). Characters 22 and 23 parse; Load refuses them.
+// Format 2 (header "doa4-costumes 2"; the same words, comments, BOM and line ends) fills parts and outfits instead:
+//   file <name> <size> <sha1>                                   each name once, before any line that names it
+//   part <char> <part-id: a label, not "none"> <tpr> <cat> <row-name: 1-24 of A-Z0-9_>   before the outfits naming it
+//   outfit <char> <label> <U: 1-4> <parts: 1-16 of part-id|none|retail:<0-254>, comma-separated>
+//   body <tpr> <cat> | body default                             exactly U, right after their outfit
+//   package <model tpr> <role>=<file> ...                       roles surface (required), arm-roll, chains,
+//                                                               head-chains, grids, accessories, materials, eyes, each
+//                                                               once; one package per model, the model being the tpr
+//                                                               of a body or part line of the text
+// Any error skips the whole text ("line N: ..."; docs/COSTUME_LIBRARY.md quotes every one). Outfits come back with source
+// empty and identity zero, retail rows unchecked against her head parts (Load checks them).
 ParseResult ParseLibraryManifest(std::string_view text);
 
 // A doax2-suits 1 manifest as library costumes: character, label = suit.Label(), source "doax2_suits", body tpr and cat =
@@ -104,6 +196,10 @@ std::string SourceName(const std::filesystem::path& name);
 // list is empty), each file's manifest size (below afs::kEntryLimit), then each file in the order body tpr, body cat, part
 // tpr, part cat: suits::OpenChecked, then not shorter than 16 bytes and not an empty slot's bytes (16 of 0x77); then its
 // identity (D5), which must not be all zero. Every file of a kept costume stays open in its Checked.
+// A format 2 source's outfits go to Loaded::outfits, each refused whole by its first failing check (in order: character,
+// retail rows against heads(character), model file sizes, model files as above, package role files by size and SHA-1,
+// identity), "<source>/<label>: <why>". Each file of a source is opened and checked once, at its first use, and that
+// one held source serves every outfit naming it (a failed file refuses each outfit naming it, with the same reason).
 Loaded Load(const std::filesystem::path& user_data, const std::function<std::vector<HeadPair>(uint32_t)>& heads);
 
 }  // namespace doa4::library

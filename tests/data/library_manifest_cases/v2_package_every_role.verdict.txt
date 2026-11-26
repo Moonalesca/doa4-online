@@ -1,0 +1,22 @@
+# Every role the grammar names, in the plan's order on the line, listed by role name. The parser checks names only:
+# any declared file may fill a role (chains and head-chains together are the runtime's refusal, not the parser's).
+result=ok
+files=10
+file.0=hair1-surface.bin 300 5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b
+file.1=k1-body.cat 2048 b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
+file.2=k1-body.tpr 4096 a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+file.3=k1-chains.bin 200 4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a
+file.4=k1-surface.bin 100 3939393939393939393939393939393939393939
+file.5=k1u2-body.cat 2050 7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d
+file.6=k1u2-body.tpr 4100 6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c
+file.7=k1u4-body.cat 2100 9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f
+file.8=k1u4-body.tpr 4200 8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e
+file.9=k2-body.tpr 8192 c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+parts=0
+outfits=1
+outfit.0=3 k1 1 1
+outfit.0.body.0=k1-body.tpr k1-body.cat
+outfit.0.row.0=none ORIGINAL
+outfit.0.record.0=body 0 row 0
+outfit.0.package.0=k1-body.tpr accessories=k1u4-body.tpr arm-roll=k1-chains.bin chains=hair1-surface.bin eyes=k2-body.tpr grids=k1u2-body.cat head-chains=k1u2-body.tpr materials=k1u4-body.cat surface=k1-surface.bin
+outfit.0.identity=9e3ea8ba0fb0734569892eb7f41dccfaac132f6b

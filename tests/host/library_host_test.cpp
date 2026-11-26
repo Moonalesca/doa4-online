@@ -11,14 +11,18 @@
 //   archive's table of contents read by the small reader below, then the entry's bytes.
 // - parse, legacy: always run. The D4 grammar at each field's edges (every refusal row asserts its exact text), and the
 //   doax2-suits 1 mapping (FromSuitsManifest).
+// - manifest cases: always runs. Format 2 (DOA2U outfits): every case of tests/data/library_manifest_cases, its
+//   manifest parsed and written out in the folder's verdict form, compared with its verdict file.
 // - load: always runs, in a folder of its own under the temp directory (named with the process id; removed at the end).
 //   Synthetic sources only: D3's order, every source and costume refusal by its exact "<source>[/<label>]: <why>" line,
-//   C46's identity, and (Windows) that a held file cannot be opened for writing while the Loaded lives.
+//   C46's identity, and (Windows) that a held file cannot be opened for writing while the Loaded lives; a format 2
+//   source's outfits (each refused whole by its first failing check, each file checked once and held once).
 // An unset variable prints a SKIPPED line and counts nothing; a variable that is set but cannot be used FAILS.
 // Built and run by run_library_test.bat.
 #include "../../src/doa4_library.h"
 #include "../../src/doa4_costumes.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -27,9 +31,11 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -588,7 +594,8 @@ static void TestParseRefusals() {
   };
   CheckText("parse refuses an empty text", ParseError(""), "empty manifest");
   CheckText("parse refuses comments only", ParseError("# x\n\n"), "empty manifest");
-  CheckText("parse refuses another header", ParseError("doa4-costumes 2\n"), "line 1: not a doa4-costumes 1 manifest");
+  // (doa4-costumes 2 is format 2 since Task 3 of the DOA2U phase 2 plan: case v2_header_only.)
+  CheckText("parse refuses another header", ParseError("doa4-costumes 3\n"), "line 1: not a doa4-costumes 1 manifest");
   CheckText("parse refuses a costume before the header", ParseError(TextLine("5", "0", "a", false)),
             "line 1: not a doa4-costumes 1 manifest");
   row("an unknown line", "suit 5 0\n", "line 2: unknown line 'suit'");
@@ -628,6 +635,199 @@ static void TestParseRefusals() {
   CheckText("parse keeps a size above the entry limit and 0", big.error, "");
   CHECK(big.costumes.size() == 1 && big.costumes[0].body_tpr.size == 134215681 && big.costumes[0].body_cat &&
         big.costumes[0].body_cat->size == 0);
+}
+
+// ---- format 2: the shared case folder tests/data/library_manifest_cases (its README.md defines the verdicts). The
+// expected values there are hand-written; the identities were computed outside src/ with Python hashlib over the
+// layout in docs/COSTUME_LIBRARY.md (np_runs/d2u2/t3/make_cases.py, which writes the folder).
+using doa4::library::FilePair;
+using doa4::library::LookOf;
+using doa4::library::Outfit;
+using doa4::library::PackageRef;
+using doa4::library::Part;
+using doa4::library::PartRef;
+using doa4::library::RecordOf;
+
+// The repository's case folder: the bat compiles this file by its full path, so __FILE__ is absolute.
+static fs::path CaseFolder() {
+  return fs::absolute(fs::path(__FILE__)).parent_path().parent_path() / "data" / "library_manifest_cases";
+}
+
+static std::string ReadAll(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+// A verdict file's key=value lines (blank and '#' lines dropped, a CR before the LF dropped).
+static std::vector<std::string> VerdictLines(const std::string& text) {
+  std::vector<std::string> out;
+  size_t at = 0;
+  while (at < text.size()) {
+    size_t nl = text.find('\n', at);
+    if (nl == std::string::npos) nl = text.size();
+    std::string line = text.substr(at, nl - at);
+    at = nl + 1;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty() || line[0] == '#') continue;
+    out.push_back(line);
+  }
+  return out;
+}
+
+static std::string RolesText(const PackageRef& p) {
+  if (p.roles.empty()) return "-";
+  std::string out;
+  for (const auto& [role, file] : p.roles) out += (out.empty() ? "" : " ") + role + "=" + file.name;
+  return out;
+}
+
+static std::string RowText(const PartRef& r) {
+  switch (r.kind) {
+    case PartRef::Kind::kPart:
+      return "part " + r.id + " " + r.files.tpr.name + " " + r.files.cat.name + " " + r.row_name;
+    case PartRef::Kind::kNone:
+      return "none " + r.row_name;
+    case PartRef::Kind::kRetail:
+      return "retail " + std::to_string(r.retail) + (r.row_name.empty() ? "" : " " + r.row_name);
+  }
+  return "?";
+}
+
+// The parse result in the README's verdict form.
+static std::vector<std::string> Render(const ParseResult& r) {
+  if (!r.error.empty()) {
+    const int line = r.error.rfind("line ", 0) == 0 ? std::atoi(r.error.c_str() + 5) : 0;
+    return {"result=skipped", "skip_line=" + std::to_string(line), "error=" + r.error};
+  }
+  std::vector<std::string> out{"result=ok"};
+  std::vector<std::tuple<std::string, uint64_t, std::string>> files;
+  const auto add = [&](const File& f) {
+    const auto key = std::make_tuple(f.name, f.size, f.sha1);
+    if (std::find(files.begin(), files.end(), key) == files.end()) files.push_back(key);
+  };
+  const auto add_package = [&](const PackageRef& p) {
+    add(p.model);
+    for (const auto& role : p.roles) add(role.second);
+  };
+  for (const Part& p : r.parts) {
+    add(p.files.tpr);
+    add(p.files.cat);
+    for (const auto& role : p.package.roles) add(role.second);
+  }
+  for (const Outfit& o : r.outfits) {
+    for (const FilePair& b : o.bodies) add(b.tpr), add(b.cat);
+    for (const PartRef& p : o.parts) {
+      if (p.kind == PartRef::Kind::kPart) add(p.files.tpr), add(p.files.cat);
+    }
+    for (const PackageRef& p : o.packages) add_package(p);
+  }
+  std::sort(files.begin(), files.end());
+  out.push_back("files=" + std::to_string(files.size()));
+  for (size_t k = 0; k < files.size(); ++k) {
+    out.push_back("file." + std::to_string(k) + "=" + std::get<0>(files[k]) + " " + std::to_string(std::get<1>(files[k])) +
+                  " " + std::get<2>(files[k]));
+  }
+  out.push_back("parts=" + std::to_string(r.parts.size()));
+  for (size_t i = 0; i < r.parts.size(); ++i) {
+    const Part& p = r.parts[i];
+    const std::string at = "part." + std::to_string(i);
+    out.push_back(at + "=" + std::to_string(p.character) + " " + p.id + " " + p.files.tpr.name + " " + p.files.cat.name +
+                  " " + p.row_name);
+    out.push_back(at + ".package=" + RolesText(p.package));
+  }
+  out.push_back("outfits=" + std::to_string(r.outfits.size()));
+  for (size_t i = 0; i < r.outfits.size(); ++i) {
+    const Outfit& o = r.outfits[i];
+    const std::string at = "outfit." + std::to_string(i);
+    const int rows = int(o.parts.size());
+    out.push_back(at + "=" + std::to_string(o.character) + " " + o.label + " " + std::to_string(o.underwear) + " " +
+                  std::to_string(rows));
+    for (size_t u = 0; u < o.bodies.size(); ++u) {
+      out.push_back(at + ".body." + std::to_string(u) + "=" + o.bodies[u].tpr.name + " " + o.bodies[u].cat.name);
+    }
+    for (size_t k = 0; k < o.parts.size(); ++k) out.push_back(at + ".row." + std::to_string(k) + "=" + RowText(o.parts[k]));
+    for (int v = 0; v < o.underwear * rows; ++v) {
+      const doa4::library::RecordLook look = LookOf(o, v);
+      out.push_back(at + ".record." + std::to_string(v) + "=body " + std::to_string(look.body) + " row " +
+                    std::to_string(look.row));
+    }
+    for (size_t m = 0; m < o.packages.size(); ++m) {
+      out.push_back(at + ".package." + std::to_string(m) + "=" + o.packages[m].model.name + " " +
+                    RolesText(o.packages[m]));
+    }
+    out.push_back(at + ".identity=" + Hex(Identity(o)));
+  }
+  return out;
+}
+
+// One check: the two verdicts are equal; on a difference, the first differing line and both counts.
+static void CheckVerdict(const std::string& name, const std::vector<std::string>& got,
+                         const std::vector<std::string>& want) {
+  ++g_checks;
+  if (got == want) return;
+  size_t k = 0;
+  while (k < got.size() && k < want.size() && got[k] == want[k]) ++k;
+  std::printf("FAIL case %s: line %zu of the verdict: got \"%s\" want \"%s\" (%zu lines, %zu wanted)\n", name.c_str(),
+              k + 1, k < got.size() ? got[k].c_str() : "<end>", k < want.size() ? want[k].c_str() : "<end>", got.size(),
+              want.size());
+  std::fflush(stdout);
+  ++g_failures;
+}
+
+// The plan's named cases (Task 3 Step 1) and the ones that pin a grammar edge; each must be in the folder.
+static const char* const kRequiredCases[] = {
+    "v2_minimal_outfit", "v2_shared_part", "v2_fold_order", "v2_undeclared_file_skips", "v2_declared_twice_skips",
+    "v2_body_count_mismatch_skips_short", "v2_body_count_mismatch_skips_long", "v2_part_other_character_refused",
+    "v2_package_unknown_model_refused", "v2_identity_differs_by_part_order", "v2_body_default_repeats_body0",
+    "v2_none_row_names", "v2_package_twice_skips", "v2_forms", "v2_header_only", "v2_parts_16", "v2_parts_17"};
+
+static void TestManifestCases() {
+  const fs::path folder = CaseFolder();
+  std::error_code ec;
+  std::map<std::string, std::pair<bool, bool>> cases;  // name -> (manifest, verdict)
+  for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+    const std::string file = it->path().filename().string();
+    const auto ends = [&](const std::string& tail) {
+      return file.size() > tail.size() && file.compare(file.size() - tail.size(), tail.size(), tail) == 0;
+    };
+    if (ends(".manifest.txt")) {
+      cases[file.substr(0, file.size() - 13)].first = true;
+    } else if (ends(".verdict.txt")) {
+      cases[file.substr(0, file.size() - 12)].second = true;
+    } else if (file != "README.md" && file != ".gitattributes") {
+      CheckText("cases: an unknown file in the case folder", file, "");
+    }
+  }
+  CheckText("cases: the folder can be listed (" + folder.string() + ")", ec.message(), std::error_code().message());
+  for (const char* name : kRequiredCases) {
+    ++g_checks;
+    if (!cases.count(name)) {
+      std::printf("FAIL cases: %s is missing\n", name);
+      ++g_failures;
+    }
+  }
+  int run = 0;
+  for (const auto& [name, have] : cases) {
+    if (!have.first || !have.second) {
+      CheckText("cases: " + name + " has both files", have.first ? "a verdict is missing" : "a manifest is missing", "");
+      continue;
+    }
+    const ParseResult r = ParseLibraryManifest(ReadAll(folder / (name + ".manifest.txt")));
+    CHECK(r.error.empty() || (r.costumes.empty() && r.parts.empty() && r.outfits.empty()));  // nothing partial
+    CHECK(r.costumes.empty());                                                                 // format 2 only
+    CheckVerdict(name, Render(r), VerdictLines(ReadAll(folder / (name + ".verdict.txt"))));
+    for (const Outfit& o : r.outfits) {
+      for (int v = 0; v < o.underwear * int(o.parts.size()); ++v) {
+        const doa4::library::RecordLook look = LookOf(o, v);
+        CHECK(RecordOf(o, look.body, look.row) == v);
+      }
+    }
+    if (name == "v2_identity_differs_by_part_order") {
+      CHECK(r.outfits.size() == 2 && Identity(r.outfits[0]) != Identity(r.outfits[1]));
+    }
+    ++run;
+  }
+  std::printf("library manifest cases: %d run from %s\n", run, folder.string().c_str());
 }
 
 // ---- the legacy mapping
@@ -1065,6 +1265,88 @@ static void TestLoadHolds() {
 #endif
 }
 
+// ---- Load over a format 2 source: each outfit checked whole (its first failing check names it), each file opened and
+// checked once per source (a file two outfits name is one held source), the rest loading.
+using doa4::library::CheckedOutfit;
+
+static std::string FileLine(const fs::path& folder, const std::string& name, const std::vector<uint8_t>& bytes) {
+  return "file " + Put(folder, name, bytes) + "\n";
+}
+
+static std::vector<std::string> OutfitNames(const Loaded& l) {
+  std::vector<std::string> out;
+  for (const CheckedOutfit& c : l.outfits) out.push_back(c.outfit.source + "/" + c.outfit.label);
+  return out;
+}
+
+static void TestLoadOutfits() {
+  const fs::path user = g_root / "outfits";
+  const fs::path x = user / "costumes" / "d2u";
+  std::string m = "doa4-costumes 2\n";
+  m += FileLine(x, "a-body.tpr", Content("a-body.tpr", 40)) + FileLine(x, "a-body.cat", Content("a-body.cat", 50));
+  m += FileLine(x, "u2-body.tpr", Content("u2-body.tpr", 41)) + FileLine(x, "u2-body.cat", Content("u2-body.cat", 51));
+  m += FileLine(x, "hair-part.tpr", Content("hair-part.tpr", 60)) + FileLine(x, "hair-part.cat", Content("hair-part.cat", 70));
+  m += FileLine(x, "a-surface.bin", Content("a-surface.bin", 30));
+  m += FileLine(x, "hair-surface.bin", Content("hair-surface.bin", 31));
+  m += "file bad-part.tpr 60 " + ShaOf(Content("other", 60)) + "\n";  // its bytes do not match
+  WriteBytes(x / "bad-part.tpr", Content("bad-part.tpr", 60));
+  m += FileLine(x, "bad-part.cat", Content("bad-part.cat", 70));
+  m += FileLine(x, "slot-body.tpr", std::vector<uint8_t>(16, 0x77));
+  m += FileLine(x, "r-body.tpr", Content("r-body.tpr", 42));
+  m += "file missing-surface.bin 30 " + ShaOf(Content("missing-surface.bin", 30)) + "\n";  // never written
+  m += "file absent.tpr 40 " + Sha('e') + "\n";                                            // never written
+  m += "file big.tpr 134215681 " + Sha('e') + "\n";                                        // never written
+  m += "part 5 hair hair-part.tpr hair-part.cat HAIR_DOWN\npart 5 bad bad-part.tpr bad-part.cat BAD\n";
+  m += "outfit 5 good 2 hair,none,retail:1\nbody a-body.tpr a-body.cat\nbody default\n";
+  m += "outfit 5 good2 1 hair\nbody u2-body.tpr u2-body.cat\n";
+  m += "outfit 5 badpart1 1 bad,none\nbody a-body.tpr a-body.cat\n";
+  m += "outfit 5 badpart2 1 none,bad\nbody u2-body.tpr u2-body.cat\n";
+  m += "outfit 5 retail2 1 retail:2\nbody absent.tpr a-body.cat\n";  // the head before the files
+  m += "outfit 22 c22 1 retail:9\nbody absent.tpr a-body.cat\n";     // the character before the head
+  m += "outfit 1 tina 1 retail:0\nbody a-body.tpr a-body.cat\n";      // her list is empty: retail:0 is her own head
+  m += "outfit 5 slot 1 none\nbody slot-body.tpr a-body.cat\n";
+  m += "outfit 5 big 2 bad\nbody a-body.tpr a-body.cat\nbody big.tpr a-body.cat\n";  // the size limit before any open
+  m += "outfit 5 badrole 1 none\nbody r-body.tpr a-body.cat\n";
+  m += "package a-body.tpr surface=a-surface.bin\npackage hair-part.tpr surface=hair-surface.bin\n";
+  m += "package r-body.tpr surface=missing-surface.bin\n";
+  WriteText(x / "manifest.txt", m);
+  WriteText(user / "costumes" / "e_bad" / "manifest.txt", "doa4-costumes 2\noutfit 3 k 1 none\n");
+  const Loaded l = Load(user, TestHeads);
+  CheckLines("load outfits: skipped", l.skipped,
+             {"d2u/badpart1: bad-part.tpr does not match its checksum",
+              "d2u/badpart2: bad-part.tpr does not match its checksum",
+              "d2u/retail2: retail:2 is not one of her 2 head parts", "d2u/c22: character 22 takes no costumes",
+              "d2u/slot: slot-body.tpr is an empty slot's bytes", "d2u/big: big.tpr is above 134215680 bytes",
+              "d2u/badrole: missing-surface.bin is missing or in use",
+              "e_bad: line 2: outfit 'k' needs 1 body lines, it has 0"});
+  CheckLines("load outfits: kept", OutfitNames(l), {"d2u/good", "d2u/good2", "d2u/tina"});
+  CHECK(l.costumes.empty());
+  if (l.outfits.size() != 3) return;
+  const CheckedOutfit& good = l.outfits[0];
+  const CheckedOutfit& good2 = l.outfits[1];
+  for (const CheckedOutfit& c : l.outfits) {
+    Outfit plain = c.outfit;
+    plain.identity = {};
+    plain.source.clear();
+    CHECK(c.outfit.identity != (std::array<uint8_t, 20>{}) && c.outfit.identity == Identity(plain));
+  }
+  // Every body and part file held; body default is body 0's held file; none and retail rows hold nothing.
+  CHECK(good.bodies.size() == 2 && good.parts.size() == 3 && good.package_files.size() == 3);
+  if (good.bodies.size() != 2 || good.parts.size() != 3 || good.package_files.size() != 3) return;
+  CHECK(good.bodies[0].tpr && good.bodies[0].cat && good.bodies[0].tpr->size() == 40 && good.bodies[0].cat->size() == 50);
+  CHECK(good.bodies[1].tpr == good.bodies[0].tpr && good.bodies[1].cat == good.bodies[0].cat);
+  CHECK(good.parts[0].tpr && good.parts[0].cat && good.parts[0].tpr->size() == 60 && good.parts[0].cat->size() == 70);
+  CHECK(!good.parts[1].tpr && !good.parts[1].cat && !good.parts[2].tpr && !good.parts[2].cat);
+  // Packages in packages order: body 0's, body default's (the same file), the hair part's.
+  CHECK(good.package_files[0] && good.package_files[0]->size() == 30 && good.package_files[1] == good.package_files[0] &&
+        good.package_files[2] && good.package_files[2]->size() == 31);
+  // Checked once: the part two outfits name is one held source.
+  CHECK(good2.parts.size() == 1 && good2.parts[0].tpr && good2.parts[0].tpr == good.parts[0].tpr);
+  CHECK(good2.bodies.size() == 1 && good2.bodies[0].tpr && good2.bodies[0].tpr->size() == 41);
+  uint8_t first = 0;
+  CHECK(good.parts[0].cat && good.parts[0].cat->Read(0, &first, 1) && first == Content("hair-part.cat", 70)[0]);
+}
+
 static void TestLoad() {
 #if defined(_WIN32)
   const std::string pid = std::to_string(GetCurrentProcessId());
@@ -1088,6 +1370,7 @@ static void TestLoad() {
   TestSourceName();
   TestLoadNames();
   TestLoadHolds();
+  TestLoadOutfits();
   fs::remove_all(g_root, ec);
   CHECK(!ec);  // every Loaded is gone, so nothing is held
 }
@@ -1118,6 +1401,7 @@ int main() {
   TestParseGood();
   TestParseForms();
   TestParseRefusals();
+  TestManifestCases();
   TestFromSuits();
   TestLoad();
   std::string why;

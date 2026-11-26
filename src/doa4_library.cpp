@@ -5,6 +5,9 @@
 #include <algorithm>
 #include <charconv>
 #include <iterator>
+#include <map>
+#include <optional>
+#include <set>
 #include <string_view>
 
 #include "doa4_costumes.h"
@@ -109,6 +112,51 @@ std::array<uint8_t, 20> Identity(const Costume& c) {
   return out;
 }
 
+int RecordOf(const Outfit& o, int body, int row) { return row * o.underwear + body; }
+
+RecordLook LookOf(const Outfit& o, int v) {
+  if (o.underwear <= 0) return {};  // outside the parser's contract (U is 1 to kMaxUnderwear)
+  return {v % o.underwear, v / o.underwear};
+}
+
+std::array<uint8_t, 20> Identity(const Outfit& o) {
+  std::string text = "doa4-outfit-2\ncharacter " + std::to_string(o.character) + "\nunderwear " +
+                     std::to_string(o.underwear) + "\nrows " + std::to_string(o.parts.size()) + "\n";
+  bool good = true;
+  const auto sha = [&](const File& f) {
+    good = good && Sha1Text(f.sha1);
+    return f.sha1;
+  };
+  for (const FilePair& b : o.bodies) text += "body " + sha(b.tpr) + " " + sha(b.cat) + "\n";
+  for (const PartRef& p : o.parts) {
+    switch (p.kind) {
+      case PartRef::Kind::kPart:
+        text += "row " + sha(p.files.tpr) + " " + sha(p.files.cat) + "\n";
+        break;
+      case PartRef::Kind::kNone:
+        text += "row none\n";
+        break;
+      case PartRef::Kind::kRetail:
+        text += "row retail:" + std::to_string(p.retail) + "\n";
+        break;
+    }
+  }
+  for (const PackageRef& p : o.packages) {
+    std::vector<std::pair<std::string, File>> roles = p.roles;
+    std::sort(roles.begin(), roles.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    text += "package";
+    if (roles.empty()) text += " -";
+    for (const auto& [role, file] : roles) text += " " + role + "=" + sha(file);
+    text += "\n";
+  }
+  std::array<uint8_t, 20> out{};
+  if (!good) return out;
+  std::vector<uint8_t> raw;
+  if (!RawSha1(gamefiles::Sha1Hex(reinterpret_cast<const uint8_t*>(text.data()), text.size()), &raw)) return out;
+  std::copy(raw.begin(), raw.end(), out.begin());
+  return out;
+}
+
 std::vector<HeadPair> RetailHeads(const GuestBytes& guest, uint32_t character,
                                   const std::function<bool(uint32_t file)>& is_placeholder) {
   std::vector<HeadPair> heads;
@@ -125,6 +173,244 @@ std::vector<HeadPair> RetailHeads(const GuestBytes& guest, uint32_t character,
   return heads;
 }
 
+namespace {
+
+// Format 2's row name: 1-24 of [A-Z0-9_].
+bool RowNameText(std::string_view text) {
+  if (text.empty() || text.size() > 24) return false;
+  for (char c : text) {
+    if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) return false;
+  }
+  return true;
+}
+
+constexpr std::string_view kRoles[] = {"surface", "arm-roll", "chains",    "head-chains",
+                                       "grids",   "accessories", "materials", "eyes"};
+
+// The format 2 lines after the header, one call per line, then Finish. Each returns "" or the error ("line N: ...").
+class Format2 {
+ public:
+  explicit Format2(ParseResult* out) : out_(*out) {}
+
+  std::string Line(size_t n, const std::vector<std::string_view>& w) {
+    if (open_ && w[0] != "body") return Short();
+    if (w[0] == "file") return FileLine(n, w);
+    if (w[0] == "part") return PartLine(n, w);
+    if (w[0] == "outfit") return OutfitLine(n, w);
+    if (w[0] == "body") return BodyLine(n, w);
+    if (w[0] == "package") return PackageLine(n, w);
+    return At(n, "unknown line " + Quoted(w[0]));
+  }
+
+  std::string Finish() {
+    if (open_) return Short();
+    std::vector<const Package*> by_line;
+    for (const auto& [name, p] : packages_) by_line.push_back(&p);
+    std::sort(by_line.begin(), by_line.end(), [](const Package* a, const Package* b) { return a->line < b->line; });
+    for (const Package* p : by_line) {
+      if (!model_tprs_.count(p->ref.model.name)) {
+        return At(p->line, "package model " + Quoted(p->ref.model.name) + " is not the tpr of a body or part line");
+      }
+    }
+    for (Part& part : out_.parts) part.package = PackageOf(part.files.tpr);
+    for (Outfit& o : out_.outfits) {
+      for (const FilePair& b : o.bodies) o.packages.push_back(PackageOf(b.tpr));
+      for (const PartRef& p : o.parts) {
+        if (p.kind == PartRef::Kind::kPart) o.packages.push_back(PackageOf(p.files.tpr));
+      }
+    }
+    return {};
+  }
+
+ private:
+  struct Declared {
+    File file;
+    size_t line = 0;
+  };
+  struct Package {
+    PackageRef ref;
+    size_t line = 0;
+  };
+
+  // The declared file `name`, or null with *why set.
+  const File* Find(size_t n, std::string_view name, std::string* why) const {
+    const auto it = files_.find(std::string(name));
+    if (it == files_.end()) {
+      *why = At(n, "file " + Quoted(name) + " has no file line");
+      return nullptr;
+    }
+    return &it->second.file;
+  }
+
+  // The open outfit has fewer body lines than its U: named at the outfit's line.
+  std::string Short() const {
+    const Outfit& o = out_.outfits.back();
+    return At(outfit_line_, "outfit " + Quoted(o.label) + " needs " + std::to_string(o.underwear) +
+                                " body lines, it has " + std::to_string(o.bodies.size()));
+  }
+
+  PackageRef PackageOf(const File& model) const {
+    const auto it = packages_.find(model.name);
+    return it == packages_.end() ? PackageRef{model, {}} : it->second.ref;
+  }
+
+  std::string FileLine(size_t n, const std::vector<std::string_view>& w) {
+    if (w.size() != 4) return At(n, "a file line has 4 words, this one has " + std::to_string(w.size()));
+    uint64_t size = 0;
+    if (!suits::SafeFileName(w[1])) return At(n, "bad file name " + Quoted(w[1]));
+    if (!Number(w[2], UINT64_MAX, &size)) return At(n, "bad size " + Quoted(w[2]));
+    if (!Sha1Text(w[3])) return At(n, "bad sha1 " + Quoted(w[3]));
+    const std::string name(w[1]);
+    const auto it = files_.find(name);
+    if (it != files_.end()) {
+      return At(n, "file " + Quoted(name) + " is declared twice (first on line " + std::to_string(it->second.line) + ")");
+    }
+    files_.emplace(name, Declared{File{name, size, std::string(w[3])}, n});
+    return {};
+  }
+
+  std::string PartLine(size_t n, const std::vector<std::string_view>& w) {
+    if (w.size() != 6) return At(n, "a part line has 6 words, this one has " + std::to_string(w.size()));
+    uint64_t v = 0;
+    if (!Number(w[1], kCharacters - 1, &v)) return At(n, "bad character " + Quoted(w[1]));
+    if (!LabelText(w[2])) return At(n, "bad part id " + Quoted(w[2]));
+    if (w[2] == "none") return At(n, "part id 'none' is reserved");
+    std::string why;
+    const File* tpr = Find(n, w[3], &why);
+    if (!tpr) return why;
+    const File* cat = Find(n, w[4], &why);
+    if (!cat) return why;
+    if (!RowNameText(w[5])) return At(n, "bad row name " + Quoted(w[5]));
+    const auto key = std::make_pair(int(v), std::string(w[2]));
+    const auto it = part_lines_.find(key);
+    if (it != part_lines_.end()) {
+      return At(n, "part " + Quoted(w[2]) + " of character " + std::to_string(v) + " is declared twice (first on line " +
+                       std::to_string(it->second.first) + ")");
+    }
+    part_lines_.emplace(key, std::make_pair(n, out_.parts.size()));
+    model_tprs_.insert(tpr->name);
+    out_.parts.push_back(Part{int(v), std::string(w[2]), FilePair{*tpr, *cat}, std::string(w[5]), {}});
+    return {};
+  }
+
+  std::string OutfitLine(size_t n, const std::vector<std::string_view>& w) {
+    if (w.size() != 5) return At(n, "an outfit line has 5 words, this one has " + std::to_string(w.size()));
+    Outfit o;
+    uint64_t v = 0;
+    if (!Number(w[1], kCharacters - 1, &v)) return At(n, "bad character " + Quoted(w[1]));
+    o.character = int(v);
+    if (!LabelText(w[2])) return At(n, "bad label " + Quoted(w[2]));
+    o.label = std::string(w[2]);
+    if (!Number(w[3], kMaxUnderwear, &v) || v == 0) return At(n, "bad underwear count " + Quoted(w[3]));
+    o.underwear = int(v);
+    std::vector<std::string_view> entries;
+    for (std::string_view list = w[4];;) {
+      const size_t comma = list.find(',');
+      entries.push_back(list.substr(0, comma));
+      if (comma == std::string_view::npos) break;
+      list.remove_prefix(comma + 1);
+    }
+    for (std::string_view e : entries) {
+      if (e.empty()) return At(n, "bad parts list " + Quoted(w[4]));
+    }
+    if (entries.size() > size_t(kMaxRows)) {
+      return At(n, "a parts list has 1 to " + std::to_string(kMaxRows) + " entries, this one has " +
+                       std::to_string(entries.size()));
+    }
+    for (std::string_view e : entries) {
+      PartRef ref;
+      if (e == "none") {
+        ref.kind = PartRef::Kind::kNone;
+        ref.row_name = o.character == kLeon ? "NO_GLASSES" : "ORIGINAL";
+      } else if (e.substr(0, 7) == "retail:") {
+        if (!Number(e.substr(7), kOwnHead - 1, &v)) return At(n, "bad retail head " + Quoted(e));
+        ref.kind = PartRef::Kind::kRetail;
+        ref.retail = uint8_t(v);
+      } else {
+        const auto it = part_lines_.find(std::make_pair(o.character, std::string(e)));
+        if (it == part_lines_.end()) {
+          return At(n, Quoted(e) + " is not a part of character " + std::to_string(o.character) + " in this source");
+        }
+        const Part& part = out_.parts[it->second.second];
+        ref.kind = PartRef::Kind::kPart;
+        ref.id = part.id;
+        ref.files = part.files;
+        ref.row_name = part.row_name;
+      }
+      o.parts.push_back(std::move(ref));
+    }
+    out_.outfits.push_back(std::move(o));
+    open_ = true;
+    outfit_line_ = n;
+    return {};
+  }
+
+  std::string BodyLine(size_t n, const std::vector<std::string_view>& w) {
+    if (!open_) return At(n, "a body line that no outfit asked for");
+    Outfit& o = out_.outfits.back();
+    if (w.size() == 2 && w[1] == "default") {
+      if (o.bodies.empty()) return At(n, "body default cannot be the first body");
+      o.bodies.push_back(o.bodies[0]);
+    } else if (w.size() == 3) {
+      std::string why;
+      const File* tpr = Find(n, w[1], &why);
+      if (!tpr) return why;
+      const File* cat = Find(n, w[2], &why);
+      if (!cat) return why;
+      model_tprs_.insert(tpr->name);
+      o.bodies.push_back(FilePair{*tpr, *cat});
+    } else {
+      return At(n, "a body line has 3 words, or 2 for body default; this one has " + std::to_string(w.size()));
+    }
+    open_ = int(o.bodies.size()) < o.underwear;
+    return {};
+  }
+
+  std::string PackageLine(size_t n, const std::vector<std::string_view>& w) {
+    if (w.size() < 3) return At(n, "a package line has at least 3 words, this one has " + std::to_string(w.size()));
+    std::string why;
+    const File* model = Find(n, w[1], &why);
+    if (!model) return why;
+    const auto it = packages_.find(model->name);
+    if (it != packages_.end()) {
+      return At(n, "file " + Quoted(model->name) + " already has a package (line " + std::to_string(it->second.line) + ")");
+    }
+    Package p{PackageRef{*model, {}}, n};
+    for (size_t k = 2; k < w.size(); ++k) {
+      const size_t eq = w[k].find('=');
+      if (eq == std::string_view::npos || eq == 0 || eq + 1 == w[k].size()) {
+        return At(n, "bad package entry " + Quoted(w[k]));
+      }
+      const std::string_view role = w[k].substr(0, eq);
+      if (std::find(std::begin(kRoles), std::end(kRoles), role) == std::end(kRoles)) {
+        return At(n, "unknown package role " + Quoted(role));
+      }
+      for (const auto& have : p.ref.roles) {
+        if (have.first == role) return At(n, "package role " + Quoted(role) + " named twice");
+      }
+      const File* file = Find(n, w[k].substr(eq + 1), &why);
+      if (!file) return why;
+      p.ref.roles.emplace_back(std::string(role), *file);
+    }
+    std::sort(p.ref.roles.begin(), p.ref.roles.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    if (std::none_of(p.ref.roles.begin(), p.ref.roles.end(), [](const auto& r) { return r.first == "surface"; })) {
+      return At(n, "a package needs a surface file");
+    }
+    packages_.emplace(model->name, std::move(p));
+    return {};
+  }
+
+  ParseResult& out_;
+  std::map<std::string, Declared> files_;
+  std::map<std::pair<int, std::string>, std::pair<size_t, size_t>> part_lines_;  // (character, id) -> (line, index)
+  std::map<std::string, Package> packages_;                                     // model tpr name -> its package
+  std::set<std::string> model_tprs_;  // the tprs of every body and part line
+  bool open_ = false;                 // the last outfit still takes body lines
+  size_t outfit_line_ = 0;
+};
+
+}  // namespace
+
 ParseResult ParseLibraryManifest(std::string_view text) {
   if (text.size() >= 3 && uint8_t(text[0]) == 0xEF && uint8_t(text[1]) == 0xBB && uint8_t(text[2]) == 0xBF) {
     text.remove_prefix(3);
@@ -136,6 +422,7 @@ ParseResult ParseLibraryManifest(std::string_view text) {
   };
   ParseResult result;
   bool header = false;
+  std::optional<Format2> v2;
   size_t line_no = 0;
   while (!text.empty()) {
     const size_t nl = text.find('\n');
@@ -146,10 +433,17 @@ ParseResult ParseLibraryManifest(std::string_view text) {
     const std::vector<std::string_view> w = Words(line);
     if (w.empty() || w[0][0] == '#') continue;
     if (!header) {
-      if (w.size() != 2 || w[0] != "doa4-costumes" || w[1] != "1") {
+      if (w.size() == 2 && w[0] == "doa4-costumes" && w[1] == "2") {
+        v2.emplace(&result);
+      } else if (w.size() != 2 || w[0] != "doa4-costumes" || w[1] != "1") {
         return fail(At(line_no, "not a doa4-costumes 1 manifest"));
       }
       header = true;
+      continue;
+    }
+    if (v2) {
+      const std::string why = v2->Line(line_no, w);
+      if (!why.empty()) return fail(why);
       continue;
     }
     if (w[0] != "costume") return fail(At(line_no, "unknown line " + Quoted(w[0])));
@@ -191,6 +485,10 @@ ParseResult ParseLibraryManifest(std::string_view text) {
     result.costumes.push_back(std::move(c));
   }
   if (!header) return fail("empty manifest");
+  if (v2) {
+    const std::string why = v2->Finish();
+    if (!why.empty()) return fail(why);
+  }
   return result;
 }
 
@@ -296,6 +594,22 @@ bool ReadManifest(const std::filesystem::path& folder, std::string* text, std::s
   return true;
 }
 
+// A model file's bytes: not shorter than 16 bytes and not an empty slot's (16 of 0x77); "" when they pass.
+std::string ModelBytes(const File& f, const afs::Source& source) {
+  if (source.size() < suits::kPlaceholderSize) {
+    return f.name + " is shorter than " + std::to_string(suits::kPlaceholderSize) + " bytes";
+  }
+  if (source.size() == suits::kPlaceholderSize) {
+    // Refused also when the bytes cannot be read back: then they are not shown to be anything else.
+    uint8_t bytes[suits::kPlaceholderSize];
+    const bool read = source.Read(0, bytes, sizeof bytes);
+    if (!read || std::all_of(std::begin(bytes), std::end(bytes), [](uint8_t b) { return b == suits::kPlaceholderByte; })) {
+      return f.name + " is an empty slot's bytes";
+    }
+  }
+  return {};
+}
+
 // C45's checks in their order; "" and *out filled (identity set, files held) when every one passes.
 std::string CheckCostume(const std::filesystem::path& folder, const Costume& costume,
                          const std::function<std::vector<HeadPair>(uint32_t)>& heads, Checked* out) {
@@ -319,22 +633,84 @@ std::string CheckCostume(const std::filesystem::path& folder, const Costume& cos
     if (!f) continue;
     std::shared_ptr<const afs::Source> source = suits::OpenChecked(folder, suits::SuitFile{f->name, f->size, f->sha1}, &why);
     if (!source) return why;
-    if (source->size() < suits::kPlaceholderSize) {
-      return f->name + " is shorter than " + std::to_string(suits::kPlaceholderSize) + " bytes";
-    }
-    if (source->size() == suits::kPlaceholderSize) {
-      // Refused also when the bytes cannot be read back: then they are not shown to be anything else.
-      uint8_t bytes[suits::kPlaceholderSize];
-      const bool read = source->Read(0, bytes, sizeof bytes);
-      if (!read || std::all_of(std::begin(bytes), std::end(bytes), [](uint8_t b) { return b == suits::kPlaceholderByte; })) {
-        return f->name + " is an empty slot's bytes";
-      }
-    }
+    why = ModelBytes(*f, *source);
+    if (!why.empty()) return why;
     *held[i] = std::move(source);
   }
   out->costume = costume;
   out->costume.identity = Identity(costume);
   if (out->costume.identity == std::array<uint8_t, 20>{}) return "its identity could not be computed";
+  return {};
+}
+
+// Format 2: each file of a source opened and checked (suits::OpenChecked: size and SHA-1) once, at its first use.
+struct Opened {
+  std::shared_ptr<const afs::Source> source;  // null when the check failed
+  std::string why;
+};
+using OpenCache = std::map<std::string, Opened>;
+
+const Opened& OpenOnce(const std::filesystem::path& folder, const File& f, OpenCache* cache) {
+  auto it = cache->find(f.name);
+  if (it == cache->end()) {
+    Opened o;
+    o.source = suits::OpenChecked(folder, suits::SuitFile{f.name, f.size, f.sha1}, &o.why);
+    it = cache->emplace(f.name, std::move(o)).first;
+  }
+  return it->second;
+}
+
+// A format 2 outfit's checks in their order, the first failure naming it: character (22 and 23 take none), each retail
+// row (an index below the size of heads(character), or 0 when that list is empty), each model file's manifest size
+// (below afs::kEntryLimit; bodies in body order, then part rows in row order, tpr before cat), then each model file in
+// that order (OpenOnce, then ModelBytes), then each package role file (OpenOnce), then its identity (not all zero).
+std::string CheckOutfit(const std::filesystem::path& folder, const Outfit& outfit,
+                        const std::function<std::vector<HeadPair>(uint32_t)>& heads, OpenCache* cache,
+                        CheckedOutfit* out) {
+  std::string why = CheckCharacter(uint32_t(outfit.character));
+  if (!why.empty()) return why;
+  std::optional<size_t> count;  // her head parts, asked once
+  for (const PartRef& p : outfit.parts) {
+    if (p.kind != PartRef::Kind::kRetail) continue;
+    if (!count) count = heads(uint32_t(outfit.character)).size();
+    if (p.retail >= *count && !(p.retail == 0 && *count == 0)) {
+      return "retail:" + std::to_string(p.retail) + " is not one of her " + std::to_string(*count) + " head parts";
+    }
+  }
+  std::vector<const FilePair*> models;  // bodies, then part rows (null for none and retail rows)
+  for (const FilePair& b : outfit.bodies) models.push_back(&b);
+  for (const PartRef& p : outfit.parts) models.push_back(p.kind == PartRef::Kind::kPart ? &p.files : nullptr);
+  for (const FilePair* m : models) {
+    for (const File* f : {m ? &m->tpr : nullptr, m ? &m->cat : nullptr}) {
+      if (f && f->size >= afs::kEntryLimit) return f->name + " is above " + std::to_string(afs::kEntryLimit - 1) + " bytes";
+    }
+  }
+  std::vector<HeldPair> held;
+  for (const FilePair* m : models) {
+    HeldPair pair;
+    if (m) {
+      for (const auto& [f, slot] : {std::make_pair(&m->tpr, &pair.tpr), std::make_pair(&m->cat, &pair.cat)}) {
+        const Opened& o = OpenOnce(folder, *f, cache);
+        if (!o.source) return o.why;
+        why = ModelBytes(*f, *o.source);
+        if (!why.empty()) return why;
+        *slot = o.source;
+      }
+    }
+    held.push_back(std::move(pair));
+  }
+  for (const PackageRef& p : outfit.packages) {
+    for (const auto& role : p.roles) {
+      const Opened& o = OpenOnce(folder, role.second, cache);
+      if (!o.source) return o.why;
+      out->package_files.push_back(o.source);
+    }
+  }
+  out->bodies.assign(held.begin(), held.begin() + ptrdiff_t(outfit.bodies.size()));
+  out->parts.assign(held.begin() + ptrdiff_t(outfit.bodies.size()), held.end());
+  out->outfit = outfit;
+  out->outfit.identity = Identity(outfit);
+  if (out->outfit.identity == std::array<uint8_t, 20>{}) return "its identity could not be computed";
   return {};
 }
 
@@ -399,6 +775,17 @@ Loaded Load(const std::filesystem::path& user_data, const std::function<std::vec
       for (Costume costume : parsed.costumes) {
         costume.source = name;
         check(folder, costume);
+      }
+      OpenCache opened;  // format 2: this source's files, each checked once
+      for (Outfit outfit : parsed.outfits) {
+        outfit.source = name;
+        CheckedOutfit checked;
+        const std::string refused = CheckOutfit(folder, outfit, heads, &opened, &checked);
+        if (refused.empty()) {
+          loaded.outfits.push_back(std::move(checked));
+        } else {
+          loaded.skipped.push_back(name + "/" + outfit.label + ": " + refused);
+        }
       }
     }
     if (!why.empty()) loaded.skipped.push_back(name + ": " + why);

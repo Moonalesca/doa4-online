@@ -1,0 +1,4 @@
+# The cases are read byte for byte by the C++ host test and by Python checks: LF everywhere, on every checkout.
+* text eol=lf
+# This one tests a BOM, CRLF line ends and tabs: its bytes are kept as they are.
+v2_forms.manifest.txt -text

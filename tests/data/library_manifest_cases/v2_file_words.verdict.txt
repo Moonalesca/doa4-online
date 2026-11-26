@@ -1,0 +1,3 @@
+result=skipped
+skip_line=2
+error=line 2: a file line has 4 words, this one has 3

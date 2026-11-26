@@ -1,0 +1,4 @@
+# Q3.2: one package per model file; the skip names the second line.
+result=skipped
+skip_line=9
+error=line 9: file 'k1-body.tpr' already has a package (line 8)

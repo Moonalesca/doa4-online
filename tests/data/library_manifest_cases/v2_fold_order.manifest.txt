@@ -1,0 +1,17 @@
+doa4-costumes 2
+file k1-body.tpr 4096 a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+file k1-body.cat 2048 b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
+file k1u2-body.tpr 4100 6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c
+file k1u2-body.cat 2050 7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d
+file k1-surface.bin 100 3939393939393939393939393939393939393939
+file k1-chains.bin 200 4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a
+file hair1-part.tpr 512 e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5
+file hair1-part.cat 256 f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6
+file hair2-part.tpr 768 1717171717171717171717171717171717171717
+file hair2-part.cat 384 2828282828282828282828282828282828282828
+part 3 hair1 hair1-part.tpr hair1-part.cat HAIR_DOWN
+part 3 hair2 hair2-part.tpr hair2-part.cat HIGH_PONYTAIL
+outfit 3 fold 2 hair2,none,hair1
+body k1-body.tpr k1-body.cat
+body k1u2-body.tpr k1u2-body.cat
+package k1-body.tpr chains=k1-chains.bin surface=k1-surface.bin

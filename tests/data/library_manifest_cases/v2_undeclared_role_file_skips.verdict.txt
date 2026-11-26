@@ -1,0 +1,3 @@
+result=skipped
+skip_line=6
+error=line 6: file 'k1-surface.bin' has no file line

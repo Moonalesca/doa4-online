@@ -1,0 +1,3 @@
+result=skipped
+skip_line=5
+error=line 5: body default cannot be the first body

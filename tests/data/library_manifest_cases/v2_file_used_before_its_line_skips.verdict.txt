@@ -1,0 +1,4 @@
+# A file line comes before the lines that name it.
+result=skipped
+skip_line=4
+error=line 4: file 'k1-body.cat' has no file line
