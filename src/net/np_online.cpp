@@ -536,7 +536,7 @@ Status Lobby::Impl::SnapshotLocked() const {
   s.can_start = is_host && state == State::kConnected && rtt_n >= 4;
   switch (state) {
     case State::kOffline: s.hint = ""; break;
-    case State::kHosting: s.hint = rules::HostWaitingHint(s.port); break;  // R2-I2: the likely causes if nobody gets in
+    case State::kHosting: s.hint = rules::HostWaitingHint(s.port, rules::RouterOutcome::kOpened); break;  // R2-I2: the likely causes if nobody gets in
     case State::kConnecting: s.hint = session ? "Waiting for the other player's game to come back." : "Waiting for the host to answer."; break;
     case State::kConnected:
       s.hint = is_host ? (s.can_start ? "Press Start online session (both games restart)." : "Measuring the ping...")

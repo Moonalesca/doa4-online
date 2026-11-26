@@ -2346,7 +2346,7 @@ static void TestTentativePeer() {
   host.Host(0);
   CHECK(WaitState(host, State::kHosting, 1000));
   const uint16_t hp = host.status().port;
-  CHECKF(host.status().hint == rules::HostWaitingHint(hp), "hosting hint '%s'", host.status().hint.c_str());
+  CHECKF(host.status().hint == rules::HostWaitingHint(hp, rules::RouterOutcome::kOpened), "hosting hint '%s'", host.status().hint.c_str());
   // the spoofed holder: a valid Hello from an address that never answers a Ping (pong_token stays 0)
   FakePeer spoof;
   spoof.Send(hp, wire::Type::kHello, 0, HelloBody(hs.build, "dev", kFilesText));
