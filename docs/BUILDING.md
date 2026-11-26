@@ -2,7 +2,8 @@
 
 This is for contributors. Players do not need it: they download a release (see the
 [README](../README.md)). The repository holds **no game data**: you build the game, then run it against
-files extracted from your own copy of *Dead or Alive 4*.
+files extracted from your own copy of *Dead or Alive 4*. Sections 1 to 11 are the Windows build; the native
+Linux build is [section 12](#12-native-linux-build).
 
 The game is a static recompilation: the Xbox 360 code is translated ahead of time into C++
 (`generated/`, checked in), and the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) supplies the
@@ -34,7 +35,7 @@ Versions are the ones the release workflow and the maintainers use; nearby versi
 
 | Tool | Version used | Where to get it |
 |---|---|---|
-| Windows 10/11, 64-bit, CPU with AVX2 (Intel Haswell / AMD Zen or newer) | Windows 11 | The build targets `x86-64-v3`. |
+| Windows 10/11, 64-bit, a CPU with SSE4.2 (Intel Core from 2008 (Nehalem) / AMD FX from 2011 (Bulldozer) or newer) | Windows 11 | The build targets `x86-64-v2`. |
 | Git | any recent | <https://git-scm.com> or `winget install Git.Git` |
 | Visual Studio 2026 Build Tools (v18), workload **Desktop development with C++** | 18 | <https://visualstudio.microsoft.com/downloads/>. It provides the Windows SDK, the MSVC libraries, CMake and Ninja (the build uses the bundled CMake and Ninja). |
 | LLVM / Clang (the compiler; MSVC's compiler is not used) | 23.1.4 | `winget install LLVM.LLVM` (installs to `C:\Program Files\LLVM`) |
@@ -136,6 +137,10 @@ tools\np_build.bat build
 old default was `netplay`) moves to `alpha` too; check `out\build\win-amd64-release\CMakeCache.txt` for
 `DOA4_RELEASE_CHANNEL:STRING=alpha`.
 
+`configure` also decides whether the build uses the profile in `pgo/` (profile-guided optimisation, `DOA4_PGO`);
+[PGO.md](PGO.md) says how, and how to make the profile. If it refuses (`pgo: refused:`), `set DOA4_PGO=off`
+builds without the profile; in CI, deleting `pgo/doa4.profdata` and `pgo/source.txt` does the same.
+
 `configure` runs once (or after deleting `out\build`); `build` every time. It expects Visual Studio's
 Build Tools at `C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools` and LLVM at
 `C:\Program Files\LLVM`; for other install folders, run the commands by hand as below. `build` with a
@@ -152,7 +157,7 @@ set "PATH=C:\Program Files\LLVM\bin;%PATH%"
 cd /d C:\doa4\doa4-online
 
 rem Configure (once, or after deleting out\build):
-cmake --preset win-amd64-release -DREXSDK_DIR=C:/doa4/rexglue-sdk "-DCMAKE_C_FLAGS=-march=x86-64-v3" "-DCMAKE_CXX_FLAGS=-march=x86-64-v3" -DDOA4_RELEASE_CHANNEL=alpha
+cmake --preset win-amd64-release -DREXSDK_DIR=C:/doa4/rexglue-sdk "-DCMAKE_C_FLAGS=-march=x86-64-v2" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2" -DDOA4_RELEASE_CHANNEL=alpha
 
 rem Build (every time):
 cmake --build --preset win-amd64-release
@@ -162,8 +167,8 @@ cmake --build --preset win-amd64-release
   first on `PATH` so `clang` / `clang++` are found (the presets name them).
 - `REXSDK_DIR` builds the SDK from source alongside the game (no separate SDK install). Use forward
   slashes.
-- The `-march=x86-64-v3` flags are required: the preset does not set a CPU level and the SDK uses
-  SSSE3/AVX intrinsics, which fail to compile without it.
+- The `-march=x86-64-v2` flags are required: the preset does not set a CPU level and the SDK uses
+  SSSE3/SSE4.1 intrinsics, which fail to compile without it.
 - The first build compiles the SDK and the large generated code and takes a while; later builds are
   incremental.
 - The swimsuit converter's files are compiled with floating-point flags of their own (`CMakeLists.txt`,
@@ -193,7 +198,7 @@ off) and `--user_data_root=<folder>` (saves and the shader cache). Logs are in
 
 ```bat
 cmake --build --preset win-amd64-release --target dead_or_alive_4_codegen
-cmake --preset win-amd64-release -DREXSDK_DIR=C:/doa4/rexglue-sdk "-DCMAKE_C_FLAGS=-march=x86-64-v3" "-DCMAKE_CXX_FLAGS=-march=x86-64-v3"
+cmake --preset win-amd64-release -DREXSDK_DIR=C:/doa4/rexglue-sdk "-DCMAKE_C_FLAGS=-march=x86-64-v2" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2"
 cmake --build --preset win-amd64-release
 ```
 
@@ -269,8 +274,90 @@ published.
 | Symptom | Cause and fix |
 |---|---|
 | Compile errors in `thirdparty/libmspack/...` or `thirdparty/o1heap/...` | Symlink stubs: run `tools/fix_git_symlinks.py` on the SDK folder (section 4). |
-| Errors about SSSE3 / AVX intrinsics (`_mm_...` functions) | Configure was run without the `-march=x86-64-v3` flags. Delete `out\build\win-amd64-release` and configure again. |
+| Errors about SSSE3 / SSE4.1 intrinsics (`_mm_...` functions) | Configure was run without the `-march=x86-64-v2` flags. Delete `out\build\win-amd64-release` and configure again. |
 | `imgui.h` or `rex/version.h` not found | The two include directories after `rexglue_setup_target(dead_or_alive_4)` in `CMakeLists.txt` are missing (an old checkout, or a clone of the upstream repository, which lacks them). |
 | `clang` not found / CMake picks the wrong compiler | LLVM's `bin` folder is not first on `PATH` in that window. |
 | CMake warning `no v* tag reachable from HEAD` | Harmless; the build is not affected. |
 | `no XDVDFS volume found` from the extractor | The file is not an Xbox / Xbox 360 game image (or is damaged). |
+
+## 12. Native Linux build
+
+Since 0.3.8 the source also builds as a native Linux program (x86-64), thanks to rynoster. There is no Linux
+download: this is for people who build it themselves. **Players who want to play online with everyone else should
+use the Windows release under Proton** (see the README's Linux section). A self-built game reports the release
+tag `dev`, and online it can only join the same self-built game (section 6, "Release identity").
+
+The steps below are the ones the CI job `.github/workflows/linux-build.yml` runs on every push to `main`, on
+Ubuntu 24.04. That job builds the game and runs its host tests, but it does not start the game, so the
+"Run" part is less tested than the build. Other distributions need the same packages under their own names.
+
+**Packages (Ubuntu 24.04).** clang 23 from [apt.llvm.org](https://apt.llvm.org), by its own script, then the build
+tools and the libraries the SDK and SDL3 need:
+
+```sh
+sudo apt-get update
+sudo apt-get install -y wget gnupg lsb-release
+wget https://apt.llvm.org/llvm.sh
+chmod +x llvm.sh
+sudo ./llvm.sh 23
+sudo apt-get install -y clang-23
+sudo apt-get install -y cmake ninja-build build-essential git curl unzip autoconf python3 libstdc++-14-dev
+sudo apt-get install -y pkg-config libx11-xcb-dev libwayland-dev libgtk-3-dev
+sudo apt-get install -y libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
+  libxss-dev libxtst-dev libxkbcommon-dev libdecor-0-dev libdbus-1-dev libibus-1.0-dev libudev-dev \
+  libdrm-dev libgbm-dev libegl1-mesa-dev
+sudo apt-get install -y libasound2-dev libpulse-dev libpipewire-0.3-dev
+sudo apt-get install -y libvulkan-dev glslc glslang-tools
+```
+
+The game draws with Vulkan, so the PC also needs a working Vulkan driver (Mesa's `mesa-vulkan-drivers` on AMD
+and Intel, NVIDIA's own driver on NVIDIA); `vulkaninfo --summary` (package `vulkan-tools`) shows whether one is
+found.
+
+**Sources.** The same as section 4, without the symlink fix (git on Linux checks symlinks out as symlinks):
+
+```sh
+mkdir -p ~/doa4 && cd ~/doa4
+git clone -b main https://github.com/Dwreckgg/doa4-online doa4-online
+cat doa4-online/netplay_sdk.txt
+git clone --filter=blob:none https://github.com/Dwreckgg/rexglue-sdk rexglue-sdk
+git -C rexglue-sdk checkout <the commit from netplay_sdk.txt>
+git -C rexglue-sdk submodule update --init --recursive
+```
+
+**Build.** From the `doa4-online` folder:
+
+```sh
+cd ~/doa4/doa4-online
+cmake --preset linux-amd64-release -DCMAKE_C_COMPILER=clang-23 -DCMAKE_CXX_COMPILER=clang++-23 \
+  "-DCMAKE_C_FLAGS=-march=x86-64-v2" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2" -DREXSDK_DIR=$HOME/doa4/rexglue-sdk
+cmake --build --preset linux-amd64-release -- -j 2
+```
+
+- The compiler flags name clang 23 because the preset's default (`clang-20`) is not what the CI job uses.
+- `-march=x86-64-v2` is required, as on Windows (section 6).
+- `-j 2`: the largest recompiled files take several GB of memory each to compile. Two at a time is what the CI job
+  runs on a 16 GB machine; raise it only with more memory. The first build takes a long time (the CI job allows up
+  to four hours on two cores).
+- The Linux build does not use the PGO profile in `pgo/` (that is part of the Windows build script only).
+
+The result is `out/build/linux-amd64-release/dead_or_alive_4` with `librexruntime.so` beside it. Keep the two
+together: the program looks for the library in its own folder. `ldd out/build/linux-amd64-release/dead_or_alive_4`
+should show no "not found" line.
+
+**Run.** Start `out/build/linux-amd64-release/dead_or_alive_4`. The first start shows the same setup screen as on
+Windows (section 5); its file dialog is SDL3's, which uses your desktop's file chooser. Without a usable chooser,
+extract the game by hand with `python3 tools/xdvdfs_extract.py "<image>.iso" ~/doa4/xex/DOA4` (section 5) and start
+the game with `--game_data_root=$HOME/doa4/xex/DOA4`.
+
+- Settings: `dead_or_alive_4.toml` beside the program.
+- Logs: the `logs` folder beside the program.
+- Saves and the shader cache: `$XDG_DATA_HOME/dead_or_alive_4`, or `~/.local/share/dead_or_alive_4` when
+  `XDG_DATA_HOME` is not set; `--user_data_root=<folder>` overrides it.
+
+**Host tests.** The host tests listed in `tests/host/posix_manifest.txt` run on Linux too:
+
+```sh
+cd ~/doa4/doa4-online
+DOA4_CI=1 REXSDK_DIR=$HOME/doa4/rexglue-sdk python3 -I tools/run_host_tests_posix.py --cxx clang++-23
+```

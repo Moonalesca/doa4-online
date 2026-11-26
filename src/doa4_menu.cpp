@@ -1,6 +1,7 @@
 // In-game menu (Escape): Game, Controls, Photo, Extras and Online tabs. See doa4_menu.h.
 
 #include "doa4_menu.h"
+#include "doa4_vanilla.h"
 
 #include <imgui.h>
 
@@ -16,17 +17,21 @@
 
 #include <fmt/format.h>
 
+#include <rex/audio/output_gain.h>
 #include <rex/audio/speaker_mode.h>
 #include <rex/cvar.h>
 #include <rex/input/input_system.h>
 #include <rex/input/pad_remap.h>
+#include <rex/input/pad_vibration.h>
 #include <rex/logging.h>
-#include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/display_mode.h>
 #include <rex/ui/imgui_drawer.h>
 #include <rex/ui/keybinds.h>
 #include <rex/ui/ui_event.h>
 #include <rex/ui/window.h>
+
+#if defined(_WIN32)
+#include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/window_win.h>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -36,17 +41,21 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 
 #include "doa4_config.h"
 #include "doa4_discord.h"
 #include "doa4_display.h"
+#include "doa4_extras_copies.h"
 #include "doa4_gamefiles.h"
 #include "doa4_graphics.h"
 #include "doa4_language.h"
 #include "doa4_photo_win.h"
 #include "doa4_suits_import_view.h"
 #include "doa4_speakers.h"
+#include "doa4_suits_bust.h"
 #include "doa4_utf8.h"
+#include "net/np_restart.h"
 #include "net/np_session.h"
 #include "doa4_unlocks.h"
 
@@ -136,6 +145,9 @@ constexpr std::array<KeyRow, 21> kKeyRows = {{
 
 constexpr ImVec4 kErrorColor(1.0f, 0.45f, 0.4f, 1.0f);
 constexpr ImVec4 kNoteColor(1.0f, 0.85f, 0.4f, 1.0f);
+// Beside the Extras tab's "Vanilla DoA4 content only" box (the user's text, 2026-11-23).
+constexpr const char* kVanillaNote =
+    "(Turns off all custom costumes not included inside the retail DoA4 game files)";
 constexpr ImVec4 kDoneColor(0.45f, 0.9f, 0.5f, 1.0f);
 
 struct UnlockRow {
@@ -164,9 +176,16 @@ constexpr std::array<const char*, 2> kAntiAliasingNote = {
     "The game uses 2x MSAA; FXAA Extreme suits it best. FXAA also softens", "text a little."};
 constexpr std::array<const char*, 2> kTextureFilteringNote = {
     "Applies to textures as the game draws them; you may see it after the", "next screen loads."};
+constexpr const char* kGpuUploadsLabel = "Batch GPU uploads (for slower graphics cards)";
+constexpr std::array<const char*, 3> kGpuUploadsNote = {
+    "May raise the frame rate when the graphics card is the limit. Side effect:",
+    "hair and other moving parts can be drawn one frame late now and then.",
+    "In an online session the host's choice is used."};
 constexpr std::array<const char*, 2> kSpeakersNote = {
     "Automatic follows Windows: 5.1 when the speakers are set to 5.1 or more,",
     "stereo otherwise. 5.1 surround always sends six channels."};
+constexpr float kVolumeSliderWidth = 260.0f;
+constexpr const char* kVolumeSessionNote = "In an online session the volume is kept until the game closes.";
 constexpr float kLanguageComboWidth = 220.0f;
 constexpr const char* kSkipIntroLabel = "Skip the intro at start-up";
 constexpr const char* kSkipIntroNote = "Starts at the title screen. Applies at the next start.";
@@ -184,8 +203,7 @@ constexpr float kTableFirstColumnWidth = 140.0f;
 constexpr float kExtrasButtonWidth = 220.0f;
 constexpr const char* kLoadProfileNote = "Load a profile first (reach the main menu).";
 constexpr const char* kWipeQuestion = "Lock everything again, as in a new save?";
-constexpr const char* kBustLabel = "Full DOAX2 breast movement";
-constexpr const char* kBustNote = "Up and down range of DOAX2 instead of the character's DOA4 range. Takes effect at once.";
+constexpr float kBustAgeSliderWidth = 260.0f;  // the "Age:" slider, as wide as the Volume slider
 // Under Alpha-152's box while the saved setting differs from the running game (the game copies her select cell at boot, so
 // the box only saves): `running` = she is in the running game.
 constexpr const char* AlphaRestartNote(bool running) {
@@ -236,6 +254,8 @@ bool MenuDialog::SuitsImportEnabled(std::string* why) const {
     reason = "no import in this build";
   } else if (host_.suits_import->busy()) {
     reason = "an import is running";
+  } else if (vanilla::Running()) {
+    reason = vanilla::kOffText;  // the button greyed in vanilla mode; the files on disk stay as they are
   } else if (Locked(online_view::Control::kExtras)) {
     reason = online_view::kLockedText;
   } else if (host_.online.state) {
@@ -419,7 +439,11 @@ float MenuDialog::WidestRow() {
   }
   for (const char* t : kAntiAliasingNote) w.push_back(text(t));
   for (const char* t : kTextureFilteringNote) w.push_back(text(t));
+  w.push_back(toggle(kGpuUploadsLabel));
+  for (const char* t : kGpuUploadsNote) w.push_back(text(t));
   for (const char* t : kSpeakersNote) w.push_back(text(t));
+  w.push_back(text(kVolumeSessionNote));
+  w.push_back(row({display::MenuPx(kVolumeSliderWidth, ImGui::GetFontSize()), text("Reset")}));
   w.push_back(text(fmt::format("Custom ({}) set in dead_or_alive_4.toml.", rex::cvar::Query<int32_t>("anisotropic_override"))));
   {
     ExtrasState unsaved;  // both restart warnings (UnsavedUnlocksWarning), whichever shows
@@ -435,6 +459,7 @@ float MenuDialog::WidestRow() {
   w.push_back(row({button("Change..."), text(online_view::kLockedText), button("Open folder")}));
   // Controls
   w.push_back(toggles(std::array<std::string, 4>{"Player 1", "Player 2", "Player 3", "Player 4"}));
+  w.push_back(toggle("Vibration (Player 4)"));
   w.push_back(text(kNoControllerNote));
   w.push_back(text(kButtonNotesNote));
   for (const auto& note : kButtonNotes) w.push_back(table(text(note[1])));
@@ -457,10 +482,14 @@ float MenuDialog::WidestRow() {
   w.push_back(text(kWipeQuestion));
   w.push_back(row({button("Yes, wipe unlocks"), button("Cancel")}));
   w.push_back(text("Waiting for the game to save..."));
+  w.push_back(toggle("Vanilla DoA4 content only"));  // kVanillaNote beside it is wrapped: not measured
+  w.push_back(row({text("Applies after a restart"), button("Restart now")}));
   for (const tweaks::Tweak& t : tweaks::AllTweaks()) w.push_back(toggle(t.label));
   for (const bool running : {false, true}) w.push_back(text(AlphaRestartNote(running)));  // the "Restart now" button: above
-  w.push_back(toggle(kBustLabel));
-  w.push_back(text(kBustNote));
+  for (const char* t : extras_copies::kRestartNote) w.push_back(text(t));  // under the extra-costume boxes
+  w.push_back(button(extras_copies::kRestartButton));  // CalcTextSize hides the "##extrascopies" part
+  w.push_back(toggle("Age:"));
+  w.push_back(display::MenuPx(kBustAgeSliderWidth, ImGui::GetFontSize()));  // "##bust_age": its label draws no text
   for (const std::string& note : host_.suits_notes) w.push_back(text(note));
   // Online
   online_view::In in;
@@ -472,7 +501,7 @@ float MenuDialog::WidestRow() {
   return widest;
 }
 
-// The Game tab's first part: display mode, Show FPS, render scale, anti-aliasing, texture filtering.
+// The Game tab's first part: display mode, Show FPS, render scale, anti-aliasing, texture filtering, performance.
 void MenuDialog::DrawVideoSettings() {
   ImGui::SeparatorText("Display mode");
   DrawDisplayRows();
@@ -547,10 +576,57 @@ void MenuDialog::DrawVideoSettings() {
     ImGui::TextColored(kNoteColor, "Custom (%d) set in dead_or_alive_4.toml.", aniso);
   }
   for (const char* line : kTextureFilteringNote) ImGui::TextDisabled("%s", line);
+
+  // gpu_upload_prefetch is read by the SDK at every swap: no further call needed. The hand-off carries the host's value to
+  // the joiner, so in a session the box shows the value in effect and is locked (drawn disabled; no other menu code acts on
+  // kGpuUploads). The SDK's F4 settings overlay and the DOA4_GX test switch can still set the cvar in a session.
+  ImGui::SeparatorText("Performance");
+  bool prefetch = rex::cvar::Query<bool>("gpu_upload_prefetch");
+  const bool uploads_locked = Locked(online_view::Control::kGpuUploads);
+  ImGui::BeginDisabled(uploads_locked);
+  if (ImGui::Checkbox(kGpuUploadsLabel, &prefetch)) {
+    SaveThenSet("gpu_upload_prefetch", prefetch ? "true" : "false", false);
+  }
+  ImGui::EndDisabled();
+  if (uploads_locked) {
+    ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
+  }
+  for (const char* line : kGpuUploadsNote) ImGui::TextDisabled("%s", line);
 }
 
 // The Game tab's speakers part: the Speakers choice (its own separator) and the Output device block.
 void MenuDialog::DrawSpeakerSettings() {
+  // Master volume (audio_volume, read by the audio driver for every chunk it plays): a drag is heard at
+  // once and the value is written to the settings file when the drag ends. It changes only this PC's
+  // output, so it stays usable in an online session; there it is set in memory only, like every other
+  // setting near a session (the session restores the settings file at its end).
+  ImGui::SeparatorText("Volume");
+  ImGui::PushID("volume");
+  int volume = rex::cvar::Query<int32_t>("audio_volume");
+  ImGui::SetNextItemWidth(display::MenuPx(kVolumeSliderWidth, ImGui::GetFontSize()));
+  if (ImGui::SliderInt("##volume", &volume, rex::audio::kVolumePercentMin, rex::audio::kVolumePercentMax,
+                       "%d %%", ImGuiSliderFlags_AlwaysClamp)) {
+    if (!rex::cvar::SetFlagByName("audio_volume", std::to_string(volume))) {
+      status_ = fmt::format("Could not set audio_volume to {}.", volume);
+    }
+  }
+  if (ImGui::IsItemDeactivatedAfterEdit() && !SessionLocked()) {
+    std::string error = SaveTomlKey(host_.config_path, "audio_volume",
+                                    std::to_string(rex::cvar::Query<int32_t>("audio_volume")));
+    if (error.empty()) {
+      status_.clear();
+      REXLOG_INFO("[doa4][UI] audio_volume = {} saved", rex::cvar::Query<int32_t>("audio_volume"));
+    } else {
+      status_ = "Could not save settings: " + error;
+    }
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("Reset")) {
+    SetPresentationSetting("audio_volume", std::to_string(rex::audio::kVolumePercentDefault), false);
+  }
+  ImGui::PopID();
+  if (SessionLocked()) ImGui::TextColored(kNoteColor, "%s", kVolumeSessionNote);
+
   ImGui::SeparatorText("Speakers");
   if (!host_.saved_speakers) return;
   std::string& saved = *host_.saved_speakers;
@@ -628,6 +704,23 @@ void MenuDialog::DrawPadSection() {
       slot_ = slot;
       pad_connected_ = false;
       if (listen_ == Listen::kPad) listen_ = Listen::kNone;
+    }
+  }
+  // Issue #25: this slot's rumble on or off (SDK pad_vibration_pN; every backend, so above the SDL-only note). Saved at
+  // once; turning it off also stops a rumble already running (SDL keeps the motors on until the next call).
+  {
+    const std::string_view cvar = rex::input::kPadVibrationCvars[slot_];
+    bool vibration = rex::cvar::Query<bool>(cvar);
+    const std::string label = fmt::format("Vibration (Player {})", slot_ + 1);
+    if (ImGui::Checkbox(label.c_str(), &vibration)) {
+      SetAndSave(cvar, vibration ? "true" : "false", false);
+      rex::input::InputSystem* input = host_.input ? host_.input() : nullptr;
+      if (!vibration && input) {
+        rex::input::X_INPUT_VIBRATION stop;
+        stop.left_motor_speed = uint16_t(0);
+        stop.right_motor_speed = uint16_t(0);
+        input->SetState(static_cast<uint32_t>(slot_), &stop);
+      }
     }
   }
   if (rex::cvar::Query<std::string>("input_backend") != "sdl") {
@@ -726,10 +819,45 @@ void MenuDialog::DrawKeyboardSection() {
 }
 
 void MenuDialog::DrawExtrasTab() {
-  ImGui::SeparatorText("Unlocks");
   // In an online session nothing here may touch the player's real save or the guest's tables (spec 6).
   const bool extras_locked = Locked(online_view::Control::kExtras);
+  // Vanilla mode as this process latched it at start-up (doa4_vanilla.h); the box below changes the saved setting only.
+  const bool vanilla_running = vanilla::Running();
+  ImGui::SeparatorText("Extras");
   if (extras_locked) ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
+  {
+    bool saved = rex::cvar::Query<bool>("doa4_vanilla_only");
+    ImGui::BeginDisabled(extras_locked);
+    if (ImGui::Checkbox("Vanilla DoA4 content only", &saved)) {
+      // The doa4_skip_intro writer: the cvar and the toml key, nothing else; it applies at the next start.
+      if (SetPresentationSetting("doa4_vanilla_only", saved ? "true" : "false", false)) {
+        REXLOG_INFO("[doa4][VANILLA] doa4_vanilla_only = {}: saved for the next start", saved);
+      }
+    }
+    ImGui::EndDisabled();
+    // What the box does, beside it (the user's words, 2026-11-23). Grey and wrapped: it follows the window's width and
+    // is not measured by WidestRow, so it never widens the menu.
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", kVanillaNote);
+    ImGui::PopStyleColor();
+    // The same note and "Restart now" as the Alpha-152 box: while the saved setting differs from the running one.
+    // On the line below the box (its own line, since the note above takes the rest of the box's line).
+    if (rex::cvar::Query<bool>("doa4_vanilla_only") != vanilla_running) {
+      ImGui::TextColored(kNoteColor, "Applies after a restart");
+      ImGui::SameLine();
+      ImGui::BeginDisabled(extras_locked);
+      if (ImGui::Button("Restart now##vanilla")) {
+        Restart(online_view::Control::kExtras);
+      }
+      ImGui::EndDisabled();
+      if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
+        ImGui::TextColored(kErrorColor, "%s", warning);
+      }
+    }
+  }
+
+  ImGui::SeparatorText("Unlocks");
   const std::optional<uint32_t> profile =
       host_.guest ? unlocks::FindProfile(*host_.guest) : std::nullopt;
   if (!profile) {
@@ -824,18 +952,54 @@ void MenuDialog::DrawExtrasTab() {
       }
     }
   }
+  // Directly under the extra-costume boxes (the loop's last rows): the restart note, always shown, and "Restart now"
+  // while a box is on now that was off at start (its reflection and shadow copies are built only at start-up,
+  // doa4_extras_copies.h). Both values are asked each draw: this menu may be built before the load.
+  for (const char* line : extras_copies::kRestartNote) ImGui::TextDisabled("%s", line);
+  {
+    const int at_start = host_.extras_copies_at_start ? host_.extras_copies_at_start() : -1;
+    const bool opera_now = rex::cvar::Query<bool>(tweaks::AllTweaks()[tweaks::kHelenaOpera].cvar);
+    const bool kimonos_now = rex::cvar::Query<bool>(tweaks::AllTweaks()[tweaks::kKokoroKimonos].cvar);
+    if (extras_copies::ShowRestartButton(at_start, opera_now, kimonos_now)) {
+      ImGui::BeginDisabled(extras_locked);
+      if (ImGui::Button(extras_copies::kRestartButton)) {
+        Restart(online_view::Control::kExtras);
+      }
+      ImGui::EndDisabled();
+      if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
+        ImGui::TextColored(kErrorColor, "%s", warning);
+      }
+    }
+  }
+
+  ImGui::SeparatorText("Physics");
+  // The "Age:" box on its own line, the slider below it. Box off: retail DOA4 for every costume, the slider greyed.
+  // Shown (display only; the hook latches its own): in a session (online, or a replay) the session's box and age
+  // (np::SessionBust), offline this PC's saved ones through this line's rule. Locked in a session like the rest of the
+  // tab (its lock note above covers it), and whenever the session's values are shown, so they are never saved here.
+  if (!session_bust_) session_bust_.emplace(np::SessionBust());  // engaged even when SessionBust has nothing
+  const bool session_shown = session_bust_->has_value();
+  suits::bust::AgeSetting s =
+      session_shown ? **session_bust_
+                    : suits::bust::LineSetting(rex::cvar::Query<int32_t>("doa4_bust_age"),
+                                               rex::cvar::Query<bool>("doa4_bust_age_on"));
+  ImGui::BeginDisabled(extras_locked || session_shown);
+  if (ImGui::Checkbox("Age:", &s.on)) SaveBustSetting(s);
+  ImGui::BeginDisabled(!s.on);
+  ImGui::SetNextItemWidth(display::MenuPx(kBustAgeSliderWidth, ImGui::GetFontSize()));
+  if (ImGui::SliderInt("##bust_age", &s.age, 1, 99, "%d", ImGuiSliderFlags_AlwaysClamp)) {
+    SetBustSetting(s);  // live while dragging; the toml is saved once, on release
+  }
+  if (ImGui::IsItemDeactivatedAfterEdit()) SaveBustSetting(s);
+  ImGui::EndDisabled();
+  ImGui::EndDisabled();
+  // After EndDisabled, so the tooltip is drawn at full strength (EndDisabled keeps the last item, the slider).
+  ImGui::SetItemTooltip("Breast movement. 18 is the default amount of physics in retail DOA4.");
 
   ImGui::SeparatorText("DOAX2 swimsuits");
   ImGui::TextWrapped("%s", host_.suits_summary.empty() ? "DOAX2 swimsuits: none imported" : host_.suits_summary.c_str());
   for (const std::string& note : host_.suits_notes) ImGui::TextColored(kErrorColor, "%s", note.c_str());
   ImGui::TextWrapped("Imported suits come after each character's own and extra costumes.");
-  bool full_bust = rex::cvar::Query<bool>("doa4_suits_full_bust");
-  ImGui::BeginDisabled(extras_locked);  // its rescale writes guest memory
-  if (ImGui::Checkbox(kBustLabel, &full_bust)) {
-    SaveThenSet("doa4_suits_full_bust", full_bust ? "true" : "false", false);
-  }
-  ImGui::EndDisabled();
-  ImGui::TextDisabled("%s", kBustNote);
   DrawSuitsImport();
 }
 
@@ -1050,7 +1214,9 @@ void MenuDialog::DrawDisplayRows() {
   Mode want = mode;
   if (ImGui::RadioButton(kDisplayModes[0], mode == kWindowed)) want = kWindowed;
   if (ImGui::RadioButton(kDisplayModes[1], mode == kBorderless)) want = kBorderless;
-  if (ImGui::RadioButton(kDisplayModes[2], mode == kExclusive)) want = kExclusive;
+#if defined(_WIN32)
+  if (ImGui::RadioButton(kDisplayModes[2], mode == kExclusive)) want = kExclusive;  // DXGI exclusive: Windows only
+#endif
   // A click on Borderless while the wish is still exclusive (entry refused or lost) also clears the wish.
   if (want != mode || (want == kBorderless && window->IsFullscreenExclusive())) {
     const bool fs = want != kWindowed;
@@ -1135,7 +1301,9 @@ void MenuDialog::DrawDisplayRows() {
 // inside the draw, and at most once per opening while exclusive is off (display::ExclusiveModesStep). The SDK merges the
 // output's live mode in as the desktop entry: made while exclusive is off that is the desktop mode; made while it is on
 // (only when the game started in exclusive and no list exists yet) it is the mode exclusive set, so it is dropped.
+// DXGI exclusive fullscreen is the only source of the list: Windows only.
 void MenuDialog::EnsureExclusiveModes() {
+#if defined(_WIN32)
   const bool first_frame = exclusive_modes_first_frame_;
   exclusive_modes_first_frame_ = false;
   if (!host_.window) return;
@@ -1165,6 +1333,7 @@ void MenuDialog::EnsureExclusiveModes() {
     cache.built = true;
     cache.from_active = active_now;
   });
+#endif
 }
 
 void MenuDialog::DrawGameTab() {
@@ -1254,8 +1423,7 @@ void MenuDialog::DrawPhotoTab() {
   if (ImGui::Button("Choose folder...")) {
     // After this frame: the folder dialog is modal and must not run inside
     // the menu's drawing.
-    auto* win32 = dynamic_cast<rex::ui::Win32Window*>(host_.window);
-    void* hwnd = win32 ? win32->hwnd() : nullptr;
+    void* hwnd = host_.dialog_owner;
     host_.defer([this, hwnd, folder] {
       if (std::optional<std::filesystem::path> chosen = photo::PickFolder(hwnd, folder)) {
         const std::u8string text = chosen->u8string();
@@ -1418,6 +1586,17 @@ void MenuDialog::Restart(online_view::Control control) {
                           [](const std::string& line) { REXLOG_INFO("{}", line); })) {
     return;
   }
+#if !defined(_WIN32)
+  // np::restart::Relaunch without a handoff: the new instance waits for this one to exit
+  // (DeadOrAlive4App::OnPreSetup) before it opens the save data and the shader cache.
+  std::string error;
+  if (!doa4::np::restart::Relaunch(nullptr, false, &error)) {
+    status_ = "Restart failed (" + error + ").";
+    REXLOG_ERROR("[doa4][menu] restart: {}", error);
+    return;
+  }
+  REXLOG_INFO("[doa4][menu] restarting");
+#else
   wchar_t exe[MAX_PATH];
   DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
   if (length == 0 || length == MAX_PATH) {
@@ -1450,6 +1629,7 @@ void MenuDialog::Restart(online_view::Control control) {
   REXLOG_INFO("[doa4][menu] restarting: new process {}", process.dwProcessId);
   CloseHandle(process.hThread);
   CloseHandle(process.hProcess);
+#endif
   rex::ui::Window* window = host_.window;
   host_.defer([window] { window->RequestClose(); });
 }
@@ -1470,14 +1650,44 @@ bool MenuDialog::SaveThenSet(std::string_view name, std::string_view value, bool
   return true;
 }
 
+void MenuDialog::SetBustSetting(suits::bust::AgeSetting s) {
+  // Box first, then the age: the hook reads the age, then the box (doa4_suits_hooks.cpp AgeWanted), so no frame sees
+  // the new age with the old box. On this line the old full-bust setting is never read (ruling B1).
+  const char* box = s.on ? "true" : "false";
+  if (!rex::cvar::SetFlagByName("doa4_bust_age_on", box)) {
+    status_ = fmt::format("Could not set {} to {}.", "doa4_bust_age_on", box);
+    return;  // never the new age with the old box
+  }
+  const std::string age = std::to_string(s.age);
+  if (!rex::cvar::SetFlagByName("doa4_bust_age", age)) {
+    status_ = fmt::format("Could not set {} to {}.", "doa4_bust_age", age);
+  }
+}
+
+void MenuDialog::SaveBustSetting(suits::bust::AgeSetting s) {
+  // Both keys in one write, so the toml never holds one key without the other. Saved first: when the
+  // save fails nothing is set (a box click shows its old state next frame; a drag keeps its live age, ruling A6).
+  const std::string age_text = std::to_string(s.age);
+  const std::string error =
+      SaveTomlKeys(host_.config_path, {{"doa4_bust_age_on", s.on ? "true" : "false"}, {"doa4_bust_age", age_text}});
+  if (!error.empty()) {
+    status_ = "Could not save settings: " + error;
+    return;
+  }
+  status_.clear();
+  SetBustSetting(s);
+  REXLOG_INFO("[doa4][UI] doa4_bust_age_on = {}, doa4_bust_age = {} saved", s.on, s.age);
+}
+
 void MenuDialog::SetAndSave(std::string_view name, std::string_view value, bool quote) {
   if (!rex::cvar::SetFlagByName(name, value)) {
     status_ = fmt::format("Could not set {} to {}.", name, value);
     return;
   }
-  std::string error =
-      SaveTomlKey(host_.config_path, name, quote ? TomlString(value) : std::string(value));
+  const std::string literal = quote ? TomlString(value) : std::string(value);
+  std::string error = SaveTomlKey(host_.config_path, name, literal);
   status_ = error.empty() ? std::string() : "Could not save settings: " + error;
+  if (error.empty() && host_.note_saved) host_.note_saved(name, literal);  // Task 2b: kept past a session's restore
 }
 
 }  // namespace doa4

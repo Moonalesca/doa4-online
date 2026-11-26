@@ -16,12 +16,12 @@
 namespace doa4::np::handoff {
 namespace {
 
-constexpr uint16_t kVersion = 3;
+constexpr uint16_t kVersion = 4;  // 4: the worker order byte (lockstep port B3)
 constexpr char kMagic[4] = {'D', '4', 'H', 'O'};
 // Everything but the release text, the guest settings text and the files: magic 4, version 2, build 8, release
-// length 2, role 1, delay 1, local port 2, peer ip 4, peer port 2, token 4, seed 8, suit state 1, suit holders 1, guest
-// length 4, file count 4.
-constexpr size_t kFixedBytes = 48;
+// length 2, role 1, delay 1, local port 2, peer ip 4, peer port 2, token 4, seed 8, suit state 1, suit holders 1, worker
+// order 1, guest length 4, file count 4.
+constexpr size_t kFixedBytes = 49;
 constexpr uint8_t kMinDelay = 1;
 constexpr uint8_t kMaxDelay = 8;
 
@@ -43,21 +43,32 @@ constexpr const char* kSdkSettings[] = {
     "readback_resolve", "readback_resolve_half_pixel_offset", "readback_memexport", "readback_memexport_fast",
     "d3d12_readback_resolve", "d3d12_readback_memexport", "vulkan_readback_resolve", "vulkan_readback_memexport",
     "query_occlusion_fake_sample_count", "occlusion_query_enable", "clear_memory_page_state",
+    // decides which pages are re-uploaded at a frame's end, and which bytes a frame's uploads take (the VdSwap copy or
+    // live memory); a stale page reaches guest memory by the readbacks above
+    "gpu_upload_prefetch",
+    "gpu_submit_snapshot",
     // a draw whose pipeline is not created yet is skipped, which drops its memexport, resolve and occlusion work
     "async_shader_compilation",
     // guest audio callbacks
     "audio_maxqframes",
 };
 
-// The port's own carried settings beyond the tweaks. doa4_suits_full_bust: its rescale writes guest memory, so both players run
-// one value. Two things write the cvar on a player's PC: the Extras tab, locked in a session, and the SDK's F4 settings overlay,
-// which is not. So in a session the reader (FullBustWanted, doa4_suits_hooks.cpp) takes the hand-off's value once and never the
-// cvar again: a toggle cannot end a match.
-// doa4_language and doa4_subtitles (update G1): the saved text and subtitles language, written into guest memory at boot, so in a
-// session both PCs boot with the host's. The same rule: the reader (doa4::language::SavedForThisRun) takes the hand-off's
-// values once, never the cvars, and a joiner applies only a valid id (anything else is the game's own, logged). No value is
-// checked here: like every carried integer, a value the joiner's cvar cannot hold is refused when it is applied.
-constexpr const char* kPortSettings[] = {"doa4_suits_full_bust", "doa4_language", "doa4_subtitles"};
+// The port's own carried settings beyond the tweaks, five names in this order:
+// - doa4_suits_full_bust: the old full-bust setting, no longer read (the "Age:" box replaced it), kept carried so an old
+//   recording or hand-off, which holds its line, still applies (an unknown name fails ApplyGuestSettings).
+// - doa4_bust_age_on and doa4_bust_age: the Extras tab's "Age:" box and age. Their rescale writes guest memory, so both
+//   players run the host's box and age. Two things write the cvars on a player's PC: the Extras tab, locked in a session,
+//   and the SDK's F4 settings overlay, which is not. So in a session the reader (AgeWanted, doa4_suits_hooks.cpp, through
+//   np::SessionBust) takes the hand-off's values once and never the cvars again: a change cannot end a match. Any text
+//   reaches the joiner's setter (no value is checked here); the reader runs anything but a whole number and true/false
+//   as the box off at 18 (doa4::suits::bust::SettingFromText).
+// - doa4_language and doa4_subtitles (update G1), last: the saved text and subtitles language, written into guest memory
+//   at boot, so in a session both PCs boot with the host's. The same rule: the reader (doa4::language::SavedForThisRun)
+//   takes the hand-off's values once, never the cvars, and a joiner applies only a valid id (anything else is the game's
+//   own, logged). No value is checked here: like every carried integer, a value the joiner's cvar cannot hold is refused
+//   when it is applied.
+constexpr const char* kPortSettings[] = {"doa4_suits_full_bust", "doa4_bust_age_on", "doa4_bust_age", "doa4_language",
+                                         "doa4_subtitles"};
 
 // The TRUST class: carried settings whose NON-DEFAULT value weakens a boundary of the PC that applies it.
 // They are forced to their default on both sides of a session:
@@ -226,6 +237,8 @@ bool SuitHoldersOk(uint8_t state, uint8_t holders) {
   }
   return false;
 }
+// The worker order: 0 lanes, 1 serial (lockstep port B3).
+bool WorkerOrderOk(uint8_t v) { return v <= 1; }
 
 size_t PackedSize(const Handoff& h) {
   size_t n = kFixedBytes + h.release.size() + h.guest_settings.size();
@@ -314,7 +327,7 @@ std::string ParseSettings(std::string_view text, std::vector<std::optional<std::
 // True if Pack may write `h`: every limit and range Unpack enforces.
 bool Packable(const Handoff& h) {
   if (!RoleOk(uint8_t(h.role)) || !DelayOk(h.delay) || !SuitStateOk(uint8_t(h.suit_state)) ||
-      !SuitHoldersOk(uint8_t(h.suit_state), h.suit_holders) || h.session_token == 0) {
+      !SuitHoldersOk(uint8_t(h.suit_state), h.suit_holders) || !WorkerOrderOk(h.worker_order) || h.session_token == 0) {
     return false;
   }
   if (h.local_port == 0 || h.peer.port == 0 || !PeerAddressOk(h.peer.ip)) return false;
@@ -352,6 +365,11 @@ bool NameOk(std::string_view name) {
   return components <= kMaxNameComponents;
 }
 
+uint8_t WorkerOrderFromText(std::string_view text) {
+  if (text == "serial") return 1;
+  return 0;  // "lanes", and every other text
+}
+
 std::vector<uint8_t> Pack(const Handoff& h) {
   if (!Packable(h)) return {};
   std::vector<uint8_t> out;
@@ -371,6 +389,7 @@ std::vector<uint8_t> Pack(const Handoff& h) {
   w.U64(h.seed);
   w.U8(uint8_t(h.suit_state));
   w.U8(h.suit_holders);
+  w.U8(h.worker_order);
   w.U32(uint32_t(h.guest_settings.size()));
   w.Text(h.guest_settings);
   w.U32(uint32_t(h.files.size()));
@@ -429,6 +448,8 @@ std::string Unpack(std::span<const uint8_t> bytes, Handoff* out) {
   h.suit_state = rules::SuitSession(suit_state);
   if (!r.U8(&h.suit_holders)) return kCut;
   if (!SuitHoldersOk(suit_state, h.suit_holders)) return "swimsuit holders that do not match the swimsuit state";
+  if (!r.U8(&h.worker_order)) return kCut;
+  if (!WorkerOrderOk(h.worker_order)) return "an unknown worker order";
 
   uint32_t guest_len = 0;
   if (!r.U32(&guest_len)) return kCut;
@@ -471,6 +492,19 @@ std::string Unpack(std::span<const uint8_t> bytes, Handoff* out) {
 // ---- guest-visible settings ----
 
 const std::vector<std::string>& GuestSettingNames() { return Reg().names; }
+
+bool IsSessionLocalKey(std::string_view name) {
+  static constexpr std::array<std::string_view, 31> kKeys = {
+      "pad_remap_p1",          "pad_remap_p2",          "pad_remap_p3",         "pad_remap_p4",
+      "pad_vibration_p1",      "pad_vibration_p2",      "pad_vibration_p3",     "pad_vibration_p4",
+      "mnk_mode",              "mnk_user_index",        "keybind_a",            "keybind_b",
+      "keybind_x",             "keybind_y",             "keybind_left_shoulder", "keybind_right_shoulder",
+      "keybind_left_trigger",  "keybind_right_trigger", "keybind_back",         "keybind_start",
+      "keybind_guide",         "keybind_lstick_press",  "keybind_rstick_press", "keybind_lstick_up",
+      "keybind_lstick_down",   "keybind_lstick_left",   "keybind_lstick_right", "keybind_dpad_up",
+      "keybind_dpad_down",     "keybind_dpad_left",     "keybind_dpad_right"};
+  return std::find(kKeys.begin(), kKeys.end(), name) != kKeys.end();
+}
 
 const std::vector<TrustedSetting>& TrustedSettings() { return Reg().trusted_list; }
 

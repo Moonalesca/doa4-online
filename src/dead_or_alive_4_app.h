@@ -5,8 +5,10 @@
 #pragma once
 
 #include <atomic>
+#include <bit>
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -14,8 +16,11 @@
 #include <mutex>
 #include <optional>
 #include <regex>
+#include <set>
+#include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -32,7 +37,13 @@
 #include <rex/graphics/command_processor.h>
 #include <rex/graphics/graphics_system.h>
 #include <rex/ui/presenter.h>
+#if defined(_WIN32)
 #include <rex/ui/window_win.h>
+#else
+#include <rex/ui/window_sdl.h>
+
+#include "net/np_posix.h"  // GetCurrentProcessId
+#endif
 #include <rex/logging.h>
 #include <rex/memory.h>
 #include <rex/rex_app.h>
@@ -45,6 +56,7 @@
 #include <rex/system/xthread.h>
 
 #include "doa4_config.h"
+#include "doa4_cpu_info.h"
 #include "doa4_diag_overlay.h"
 #include "doa4_discord.h"
 #include "doa4_extras.h"
@@ -54,6 +66,7 @@
 #include "doa4_lagtrace.h"
 #include "doa4_language.h"
 #include "doa4_lowmem.h"
+#include "doa4_alpha_colours.h"
 #include "doa4_alpha_select.h"
 #include "doa4_move_guard.h"
 #include "doa4_net_overlay.h"
@@ -69,7 +82,11 @@
 #include "doa4_setup_win.h"
 #include "doa4_afs_overlay.h"
 #include "doa4_afs_vfs.h"
+#include "doa4_colour_costumes.h"
+#include "doa4_colour_make.h"
+#include "doa4_colourgen.h"
 #include "doa4_display.h"
+#include "doa4_extras_copies.h"
 #include "doa4_suitconv_job.h"
 #include "doa4_suits.h"
 #include "doa4_suits_hooks.h"
@@ -82,12 +99,14 @@
 #include "doa4_unlocks.h"
 #include "doa4_updater.h"
 #include "doa4_utf8.h"
+#include "doa4_vanilla.h"
 #include "net/np_files.h"
 #include "net/np_handoff.h"
 #include "net/np_online.h"
 #include "net/np_restart.h"
 #include "net/np_rules.h"
 #include "net/np_session.h"
+#include "net/np_start_rules.h"
 #include "net/np_transport.h"
 #include "net/np_upnp.h"
 #include "retail/rp_hash.h"
@@ -179,9 +198,16 @@ class DeadOrAlive4App : public rex::ReXApp {
   // The app owns the import flow and the one worker thread its run_async uses. Both die on the UI thread, in this order: the
   // flow (its destructor cancels a running import once), then the worker (joined; never from the worker itself). That happens
   // when the section ends (ResumeFromSetup) and at shutdown (OnShutdown), whichever comes first.
-  void* SetupHwnd() {
+  // The game window's handle for the dialogs it owns and the display it is on: the HWND on Windows, the SDL_Window
+  // elsewhere (what doa4_photo_win.h and doa4_setup_win.h take as their owner).
+  void* OwnerWindow() {
+#if defined(_WIN32)
     auto* win32 = dynamic_cast<rex::ui::Win32Window*>(window());
     return win32 ? win32->hwnd() : nullptr;
+#else
+    auto* sdl = dynamic_cast<rex::ui::WindowSDL*>(window());
+    return sdl ? sdl->sdl_window() : nullptr;
+#endif
   }
 
   void BeginStartupSuits(doa4::suits_import::Mode mode) {
@@ -191,11 +217,11 @@ class DeadOrAlive4App : public rex::ReXApp {
     doa4::suits_import::Effects fx;
     fx.pick_iso = [this, script](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       if (script.doax2) return script.doax2;
-      return doa4::setup::PickIsoFile(SetupHwnd(), start);
+      return doa4::setup::PickIsoFile(OwnerWindow(), start);
     };
     fx.pick_folder = [this, script](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       if (script.doax2) return script.doax2;
-      return doa4::photo::PickFolder(SetupHwnd(), start, L"Dead or Alive 4 - choose the extracted DOAX2 folder");
+      return doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the extracted DOAX2 folder");
     };
     fx.start = [](doa4::suitconv::ImportRequest request) {
       return doa4::suits_import::StartJobRunner(std::move(request));
@@ -233,11 +259,11 @@ class DeadOrAlive4App : public rex::ReXApp {
     doa4::suits_import::Effects fx;
     fx.pick_iso = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       if (const auto t = test_source()) return t;
-      return doa4::setup::PickIsoFile(SetupHwnd(), start);
+      return doa4::setup::PickIsoFile(OwnerWindow(), start);
     };
     fx.pick_folder = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       if (const auto t = test_source()) return t;
-      return doa4::photo::PickFolder(SetupHwnd(), start, L"Dead or Alive 4 - choose the extracted DOAX2 folder");
+      return doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the extracted DOAX2 folder");
     };
     fx.start = [](doa4::suitconv::ImportRequest request) {
       return doa4::suits_import::StartJobRunner(std::move(request));
@@ -346,6 +372,15 @@ class DeadOrAlive4App : public rex::ReXApp {
         fmt::format("[doa4][NET] session user data: {} (save from the host: {} files, {} bytes), cache {}",
                     doa4::Utf8Generic(session), session_->files.size(), bytes, doa4::Utf8Generic(paths->cache_root));
     doa4::np::EarlyLog(line);
+    // Starting rules (ruling S14 d): decided once, here, before any guest code, from the hand-off's files, which both
+    // sides hold byte-equal (the host packed them, the joiner unpacked the same bytes): a save that already holds the
+    // rules (the host's lobby edited its packed copy, np_start_rules.h ApplyToSaveFiles) gets no in-memory write.
+    const bool armed = !doa4::np::start_rules::RulesHeld(session_->files);
+    doa4::np::start_rules::ArmMemoryWrite(armed);
+    doa4::np::EarlyLog(armed ? "[doa4][NET] start rules: the session's save does not hold them (no profile record, one "
+                               "too short, or one whose option bytes are not at the targets): written in memory at the "
+                               "first match-rule load"
+                             : "[doa4][NET] start rules: the session's save holds them: no in-memory write");
   }
 
   const std::filesystem::path& UserData() const {
@@ -394,8 +429,7 @@ class DeadOrAlive4App : public rex::ReXApp {
                  std::function<std::string(const std::filesystem::path&)> done) {
     doa4::SetupHost host;
     host.mode = mode;
-    auto* win32 = dynamic_cast<rex::ui::Win32Window*>(window());
-    host.hwnd = win32 ? win32->hwnd() : nullptr;
+    host.hwnd = OwnerWindow();
     host.reason = std::move(reason);
     host.current = game_files_;
     host.defer = [this](std::function<void()> fn) {
@@ -473,6 +507,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     // The netplay release identity (CMakeLists.txt: DOA4_RELEASE_*; "dev" for local builds). A [LIFE] line, so an
     // offline run still has no [NET]/[NP] line (gate S9); plan 1b reads it.
     REXLOG_INFO("[doa4][LIFE] version {} ({} releases of {})", DOA4_RELEASE_TAG, DOA4_RELEASE_CHANNEL, DOA4_RELEASE_REPO);
+    // The machine's processor and memory (the GPU has its own "DXGI adapter" lines): a slowdown report needs both.
+    REXLOG_INFO("[doa4][LIFE] cpu: {}", doa4::cpu_info::LogLine(doa4::cpu_info::Read()));
     // Task 12 review A Minor 1 (spec G1, "the log names the value it ignored"): a doa4_language / doa4_subtitles value in the
     // settings file the SDK did not take as written ("fr", 2.5, true). The SDK loaded this file (ConfigPath() = its
     // config_path) before logging started, so its own WARN never reached the log.
@@ -485,6 +521,7 @@ class DeadOrAlive4App : public rex::ReXApp {
         }
       }
     }
+#if defined(_WIN32)
     // Task 10 review I4 (carry 2k): how this process was asked to show its window (a relaunch passes it on).
     {
       STARTUPINFOW si{};
@@ -492,6 +529,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       GetStartupInfoW(&si);
       REXLOG_INFO("[doa4][LIFE] started show_window={}", (si.dwFlags & STARTF_USESHOWWINDOW) ? int(si.wShowWindow) : -1);
     }
+#endif
     NetplayAtStart();
   }
 
@@ -516,7 +554,11 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
     if (const char* t = std::getenv("DOA4_NP_TEST_DIR"); t && *t) test_dir_ = doa4::PathFromUtf8(t);
     bool had_handoff = false;
+#if defined(_WIN32)
     if (const wchar_t* h = _wgetenv(L"DOA4_NP_HANDOFF"); h && *h) {
+#else
+    if (const char* h = std::getenv("DOA4_NP_HANDOFF"); h && *h) {
+#endif
       had_handoff = true;
       {  // carry 2b: the config file as it was before any host setting is applied
         std::error_code ec;
@@ -525,9 +567,14 @@ class DeadOrAlive4App : public rex::ReXApp {
         toml_had_ = bool(f) || std::filesystem::exists(ConfigPath(), ec);
       }
       const std::filesystem::path path(h);
+#if defined(_WIN32)
       SetEnvironmentVariableW(L"DOA4_NP_HANDOFF", nullptr);  // the offline relaunch at the end must not inherit it
       _wputenv(L"DOA4_NP_HANDOFF=");
+#else
+      unsetenv("DOA4_NP_HANDOFF");  // the offline relaunch at the end must not inherit it
+#endif
       ReadHandoff(path);
+      TestMenuSave();
     }
     doa4::np::SetSwitchContext(session_.has_value(), !test_dir_.empty());
     doa4::np::PrepareReplayRules();
@@ -542,8 +589,12 @@ class DeadOrAlive4App : public rex::ReXApp {
           << '\n';
     }
     // fix round M2: like DOA4_WAIT_PID, the marker is for this process only (its own relaunches start clean)
+#if defined(_WIN32)
     SetEnvironmentVariableW(L"DOA4_NP_AFTER_SESSION", nullptr);
     _wputenv(L"DOA4_NP_AFTER_SESSION=");
+#else
+    unsetenv("DOA4_NP_AFTER_SESSION");
+#endif
   }
 
   // Fix round I1/I2: a session start that fails once a host-imposed value was applied (or once the redirect is known
@@ -569,6 +620,7 @@ class DeadOrAlive4App : public rex::ReXApp {
   void ReadHandoff(const std::filesystem::path& path) {
     std::vector<uint8_t> bytes;
     {
+#if defined(_WIN32)
       HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
       if (h != INVALID_HANDLE_VALUE) {
@@ -578,6 +630,12 @@ class DeadOrAlive4App : public rex::ReXApp {
         CloseHandle(h);
       }
       DeleteFileW(path.c_str());
+#else
+      std::ifstream in(path, std::ios::binary);
+      bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+#endif
     }
     if (bytes.empty()) {
       doa4::np::EarlyLog(fmt::format("[doa4][NET] hand-off {} unreadable: starting offline", doa4::Utf8Generic(path)));
@@ -680,8 +738,28 @@ class DeadOrAlive4App : public rex::ReXApp {
     // Before any guest code allocates: keeps fighter data out of low addresses,
     // where the game's relocation test skips tables (Ryu Hayabusa / Brad Wong crash).
     doa4::ReserveLowGuestMemory(runtime() ? runtime()->memory() : nullptr);
+    // What this process is for the colour costumes (doa4_colour_make.h): a match process when it was started for a
+    // session (session_, read from the hand-off before the runtime existed) or DOA4_NP is set to anything; else a
+    // lobby process. Decided once, here, before SetUpExtras; SetUpSuits (OnPostSetup) reads it.
+    {
+      const char* np_mode = std::getenv("DOA4_NP");
+      kind_ = doa4::colour_costumes::KindOf(session_.has_value(), np_mode ? np_mode : "");
+    }
     SetUpExtras();  // before any guest code runs: the tweaks patch tables read at boot
     SetUpSnapshotWatcher();  // before the first guest swap, so the swap counts start together
+    // Kyoto in Bloom water (ou_runs/kyoto/REPORT.md): with asynchronous compilation the SDK skips a draw whose pipeline
+    // is not created yet but still carries out the resolve after it. The canal's ripple simulation feeds each frame from
+    // the last, so the one frame it meets its pipelines cold (the fall into the canal, fresh shader cache) copies
+    // leftover memory into it and the water stays flat and streaked for the rest of the fight. Compile before drawing
+    // instead: a short hitch the first time each new pipeline appears, until the shader cache holds it. Here, before
+    // StartNetplaySession and before any guest code runs: a session's host captures this value, and the value a joiner
+    // applies from the host's hand-off is the one that stays (OnPostSetup runs after this hook).
+    if (rex::cvar::SetFlagByName("async_shader_compilation", "false")) {
+      REXLOG_INFO("[doa4][GPU] async_shader_compilation=false (no skipped draws on a pipeline's first use)");
+    } else {
+      REXLOG_WARN("[doa4][GPU] failed to set async_shader_compilation cvar");
+    }
+    BuildExtrasCopies();     // before StartNetplaySession: its meta carries the copies' SHA-1
     StartNetplaySession();   // DOA4_NP only: record / replay / hash from the first frame
     // the retail online proof's switch (src/retail/rp_switch.h): before the game's XNetStartup. DOA4_RP=online (Task 12):
     // rpo.log under UserData()/online, or the base build in a session process (session_ is final here: the hand-off
@@ -731,10 +809,41 @@ class DeadOrAlive4App : public rex::ReXApp {
                 doa4::title_word::kSprLogoN, doa4::title_word::kSprLogoW, title_word_line_.substr(0, title_word_line_.size() - 1));
   }
 
+  // Extras copies (doa4_extras_copies.h; extras-copies plan D1, Task 9): with Helena's opera dress or Kokoro's kimonos
+  // switched on, the three retail costumes are read from this PC's chrtwo.afs and given their reflection and shadow
+  // copies, once, here: in every process kind (lobby, online match, record, replay; there is no hash mode), and in
+  // vanilla mode too (the copies come from retail files). A replay has applied the recording's guest settings, the two
+  // boxes among them, before this hook (PrepareReplayRules, from NetplayAtStart). SetUpSuits (OnPostSetup) installs the
+  // result as its own first overlay attempt; StartNetplaySession puts its SHA-1 in the session's meta.
+  void BuildExtrasCopies() {
+    const bool opera_on = rex::cvar::Query<bool>("doa4_helena_opera");
+    const bool kimonos_on = rex::cvar::Query<bool>("doa4_kokoro_kimonos");
+    std::filesystem::path archive;
+    if (rex::Runtime* rt = runtime()) {
+      std::error_code ec;
+      const std::filesystem::path root = std::filesystem::absolute(rt->game_data_root(), ec);
+      archive = (ec ? rt->game_data_root() : root) / "chrtwo.afs";
+    }
+    {
+      // The reader keeps chrtwo.afs open while it lives and is for this thread only: made, used and destroyed here
+      // (never stored). With both boxes off Build never calls it, so the file is not even opened.
+      const doa4::extras_copies::ReadEntry read_entry = doa4::extras_copies::ReadEntryFrom(archive);
+      extras_built_ = doa4::extras_copies::Build(opera_on, kimonos_on, read_entry);
+    }
+    for (const std::string& line : extras_built_.log) REXLOG_INFO("[doa4][EXTRAS] {}", line);
+    extras_copies_at_start_.store(static_cast<int>(extras_built_.boxes_at_start), std::memory_order_release);
+  }
+
   // Netplay phase 0 (src/net/np_session.h): inert unless DOA4_NP is set; phase 1 (Task 12): the online session of a
   // process started from a hand-off.
   void StartNetplaySession() {
     doa4::np::Host host;
+    // The extras copies' key (np::ExtrasCopiesMetaLine): their SHA-1 when copies were built, else none (the same as both
+    // boxes off). Built::sha1 is "" exactly when chrtwo is empty; the decision reads chrtwo all the same (ledger X80).
+    host.extras_copies_sha1 = extras_built_.chrtwo.empty() ? std::string() : extras_built_.sha1;
+    REXLOG_INFO("[doa4][EXTRAS] extras copies: sha1={} built={}",
+                host.extras_copies_sha1.empty() ? std::string("none") : host.extras_copies_sha1,
+                extras_built_.chrtwo.size() / 2);
     host.capture = [this](doa4::photo::Image* image) { return CaptureFrame(image); };
     host.quit = [this] {
       app_context().CallInUIThreadDeferred([this] { app_context().QuitFromUIThread(); });
@@ -809,6 +918,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     host.send_leave = [this](int32_t frame, doa4::np::wire::LeaveReason reason) {
       if (lobby_) lobby_->SendLeave(frame, reason);
     };
+    host.leave_kept = [this] { return lobby_ && lobby_->status().leave_kept; };  // the frame-0 Leave fix
     host.transport = [this]() -> doa4::np::net::Transport* { return lobby_ ? &lobby_->transport() : nullptr; };
     host.session_refused = [this] { return lobby_ && lobby_->status().session_refused; };
     host.quit_session = [this](int32_t frame) { return lobby_ ? lobby_->QuitSession(frame, 150) : 0; };
@@ -893,8 +1003,22 @@ class DeadOrAlive4App : public rex::ReXApp {
       return doa4::np::handoff::CaptureGuestSettings(
           [](const std::string& name) { return rex::cvar::Query<std::string>(name); });
     };
+    // Lockstep port B3: the host's worker order text, read by the lobby once where it builds the hand-off (the form of the text keys
+    // read elsewhere in this file, e.g. doa4_photo_dir); a session process never asks for it.
+    p.worker_order = [] { return rex::cvar::Query<std::string>("netplay_worker_order"); };
     const std::filesystem::path real = user_data_;
-    p.save_files = [real](std::string* error) { return SaveFilesOf(real, error); };
+    // Starting rules (np_start_rules.h): the hand-off carries the save with the three match options set, in this packed
+    // copy only (the files on disk are never written). A record too short to edit goes unedited (logged); the session
+    // then writes the rules in memory instead.
+    p.save_files = [real](std::string* error) {
+      std::vector<doa4::np::handoff::File> files = SaveFilesOf(real, error);
+      if (error->empty()) {
+        if (const std::string e = doa4::np::start_rules::ApplyToSaveFiles(&files); !e.empty()) {
+          REXLOG_WARN("[doa4][NET] start rules: {}; the session writes them in memory instead", e);
+        }
+      }
+      return files;
+    };
     p.suits = suits_checksum_;  // set in SetUpSuits, before any lobby of a process that is not a session (a session sends none)
     p.handoff_path = restart::HandoffPath(user_data_);
     p.restart_into_session = [this] {
@@ -1139,7 +1263,12 @@ class DeadOrAlive4App : public rex::ReXApp {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         f << text;
       }
+#if defined(_WIN32)
       MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
+#else
+      std::error_code ec;
+      std::filesystem::rename(tmp, dst, ec);  // rename(2) replaces in one step
+#endif
     }
     lobby_watch_ = std::thread([this] {
       using namespace std::chrono_literals;
@@ -1219,6 +1348,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     namespace ov = doa4::online_view;
     const ov::In in = OnlineViewIn(false);
     ov::Ending ending = ov::Ending::kNone;
+    std::string reason;  // of this PC's own internal end only (BannerText reads it for kInternal alone)
     if (in.in_session) {
       switch (doa4::np::LastResult().end) {
         case doa4::np::live::End::kLeft: ending = ov::Ending::kLeft; break;
@@ -1230,12 +1360,19 @@ class DeadOrAlive4App : public rex::ReXApp {
         case doa4::np::live::End::kLost: ending = ov::Ending::kLost; break;
         case doa4::np::live::End::kDesync: ending = ov::Ending::kDesync; break;
         case doa4::np::live::End::kFrame0Timeout: ending = ov::Ending::kFrame0Timeout; break;
-        case doa4::np::live::End::kInternal: ending = ov::Ending::kInternal; break;
+        case doa4::np::live::End::kInternal:
+          // An end np::Abort made (this PC cannot build the costume tables, or its port did not open) carries a reason
+          // written to be shown: it goes into this PC's banner. Every other internal end has none here (AbortReason
+          // is empty: their texts are for the log) and keeps the fixed text. Nothing sends it to the other PC.
+          ending = ov::Ending::kInternal;
+          reason = doa4::np::AbortReason();
+          break;
+        case doa4::np::live::End::kWorkerOrder: ending = ov::Ending::kWorkerOrder; break;  // lockstep port B3
         case doa4::np::live::End::kNone: break;
       }
     }
     doa4::NetOverlay::Content c;
-    c.banner = ov::BannerText(in.in_session && doa4::np::BannerWaiting(), ending);
+    c.banner = ov::BannerText(in.in_session && doa4::np::BannerWaiting(), ending, reason);
     c.stats = ov::Describe(in).stats_lines;
     if (rex::cvar::Query<bool>("doa4_show_fps")) c.fps = fps_meter_.Text();
     if (update_notice_shown_) c.notice = doa4::update_notice::DisplayText(update_notice_tag_);
@@ -1432,7 +1569,8 @@ class DeadOrAlive4App : public rex::ReXApp {
   // was on) comes down, and a character with a box on stays at her maximum, since the added costumes come last. Writes
   // guest memory off the game thread, so never near a session (UnlockStep does the same at a frame boundary there) nor
   // in a record or replay run, whose guest must not change at a wall-clock moment; DOA4_EXTRAS_REQUEST is the one
-  // exception, a record run standing in for an offline game because only it can take scripted pad input.
+  // exception, a record run standing in for an offline game because only it can take scripted pad input. Its two writes,
+  // the clamp and the raise, run alike in vanilla mode and with it off (vanilla mode leaves the tweaks to their boxes).
   void SyncCostumeCounts() {
     if (!guest_ready_ || SessionLocked()) return;
     static const bool offline_stand_in = doa4::np::TestSwitch("DOA4_EXTRAS_REQUEST") != nullptr;
@@ -1457,7 +1595,11 @@ class DeadOrAlive4App : public rex::ReXApp {
     if (launch_refused_) {  // fix round I2: the guest never runs on the wrong user data (the module is not launched)
       REXLOG_WARN("[doa4][NET] module launch refused: the session start was aborted; this process ends now");
       if (auto l = ::rex::GetLogger()) l->flush();
+#if defined(_WIN32)
       TerminateProcess(GetCurrentProcess(), 0);
+#else
+      _exit(0);
+#endif
     }
     REXLOG_INFO("[doa4][LIFE] OnPreLaunchModule: about to spawn main guest thread");
     // The latency trace (DOA4_LAG_TRACE=1, doa4_lagtrace.h): on before the guest's first VdSwap.
@@ -1630,14 +1772,17 @@ class DeadOrAlive4App : public rex::ReXApp {
     doa4::photo::Service::Hooks hooks;
     hooks.capture = [this](doa4::photo::Image* image) { return CaptureFrame(image); };
     hooks.monitor = [this] {
-      auto* win32 = dynamic_cast<rex::ui::Win32Window*>(window());
-      return doa4::photo::MonitorSize(win32 ? win32->hwnd() : nullptr);
+      return doa4::photo::MonitorSize(OwnerWindow());
     };
     hooks.settings = [this] { return PhotoSettings(); };
     hooks.now = [] {
       const std::time_t now = std::time(nullptr);
       std::tm local{};
+#if defined(_WIN32)
       localtime_s(&local, &now);
+#else
+      localtime_r(&now, &local);
+#endif
       return local;
     };
     hooks.on_result = [this](const doa4::photo::Result& result) {
@@ -1829,6 +1974,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     if (!drawer_ || !window()) return;
     doa4::MenuHost host;
     host.window = window();
+    host.dialog_owner = OwnerWindow();
     host.config_path = rex::filesystem::GetExecutableFolder() / (GetName() + ".toml");
     host.running_scale = running_scale_;
     host.saved_scale = &saved_scale_;
@@ -1837,6 +1983,9 @@ class DeadOrAlive4App : public rex::ReXApp {
     host.input = [this]() -> rex::input::InputSystem* {
       rex::Runtime* rt = runtime();
       return rt ? dynamic_cast<rex::input::InputSystem*>(rt->input_system()) : nullptr;
+    };
+    host.note_saved = [this](std::string_view key, std::string_view value_literal) {
+      NoteSessionLocalSave(key, value_literal);
     };
     host.defer = [this](std::function<void()> fn) {
       app_context().CallInUIThreadDeferred(std::move(fn));
@@ -1850,6 +1999,9 @@ class DeadOrAlive4App : public rex::ReXApp {
     host.running_alpha152 = [this]() -> std::optional<bool> {  // read when drawn: this menu may be built before the load
       const int running = running_alpha152_.load(std::memory_order_acquire);
       return running < 0 ? std::nullopt : std::optional<bool>(running != 0);
+    };
+    host.extras_copies_at_start = [this]() -> int {  // read when drawn, as running_alpha152: -1 until the build has run
+      return extras_copies_at_start_.load(std::memory_order_acquire);
     };
     host.patcher = &patcher_;
     host.protect = protect_;
@@ -1934,9 +2086,35 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
   }
 
+  // Task 2b (the user, 2026-11-22: controller settings changed online must save): the menu reports each save it wrote;
+  // only the player's own controller keys are kept. Recorded in every process (cheap); only a session process restores.
+  void NoteSessionLocalSave(std::string_view key, std::string_view value_literal) {
+    if (!doa4::np::handoff::IsSessionLocalKey(key)) return;
+    std::lock_guard<std::mutex> lock(session_saves_mutex_);
+    session_saves_.emplace_back(std::string(key), std::string(value_literal));
+  }
+
+  // DOA4_NP_TEST_MENU_SAVE=<name>=<value> (test dir only, a session process, after the host's settings are applied): the
+  // save the Esc menu's SetAndSave makes for an unquoted value (the cvar, the config line, NoteSessionLocalSave), standing
+  // in for a player's click during a session, so a two-copy run can show Task 2b's keep (or, for another key, the restore).
+  void TestMenuSave() {
+    if (test_dir_.empty() || !session_) return;
+    const char* t = std::getenv("DOA4_NP_TEST_MENU_SAVE");
+    if (!t || !*t) return;
+    const std::string text(t);
+    const size_t eq = text.find('=');
+    if (eq == std::string::npos || eq == 0) return;
+    const std::string name = text.substr(0, eq), value = text.substr(eq + 1);
+    std::string error = rex::cvar::SetFlagByName(name, value) ? std::string() : std::string("the cvar refused it");
+    if (error.empty()) error = doa4::SaveTomlKey(ConfigPath(), name, value);
+    if (error.empty()) NoteSessionLocalSave(name, value);
+    doa4::np::EarlyLog("[doa4][NET] test: menu save " + name + " = " + value + (error.empty() ? "" : ": " + error));
+  }
+
   // Carry 2b: a session applies the host's guest settings to the cvars; nothing may save them into the player's config
   // (the settings overlay's "Save to config", a menu save). The file must be byte-identical after the session: if it is
   // not, the snapshot taken at OnPostInitLogging is written back and a WARN line goes to np_log (the harness fails it).
+  // Task 2b: the exception is the player's own controller saves (NoteSessionLocalSave), replayed onto the snapshot.
   void CheckConfigUnchanged() {
     std::error_code ec;
     std::string now;
@@ -1948,16 +2126,42 @@ class DeadOrAlive4App : public rex::ReXApp {
         now.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
       }
     }
-    if (has == toml_had_ && now == toml_snapshot_) return;
-    if (toml_had_) {  // fix round M3: a temp file, then a rename over the config
+    // Task 2b: the player's own controller saves made with the Esc menu during the session (IsSessionLocalKey: never a
+    // carried or trusted key) are replayed onto the snapshot in save order; every other change is still undone.
+    std::vector<std::pair<std::string, std::string>> kept;
+    {
+      std::lock_guard<std::mutex> lock(session_saves_mutex_);
+      kept = session_saves_;
+    }
+    if (kept.empty()) {
+      if (has == toml_had_ && now == toml_snapshot_) return;
+      if (toml_had_) {  // fix round M3: a temp file, then a rename over the config
+        const std::filesystem::path tmp = ConfigPath().wstring() + L".np_restore";
+        {
+          std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+          out << toml_snapshot_;
+        }
+#if defined(_WIN32)
+        MoveFileExW(tmp.c_str(), ConfigPath().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+#else
+        std::filesystem::rename(tmp, ConfigPath(), ec);  // rename(2) replaces in one step
+#endif
+      } else {
+        std::filesystem::remove(ConfigPath(), ec);
+      }
+    } else {
+      const std::string expected = doa4::ConfigAfterSession(toml_had_ ? toml_snapshot_ : std::string(), kept);
+      if (has && now == expected) return;  // only the player's own controller saves changed: keep them, no WARN
       const std::filesystem::path tmp = ConfigPath().wstring() + L".np_restore";
       {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        out << toml_snapshot_;
+        out << expected;
       }
+#if defined(_WIN32)
       MoveFileExW(tmp.c_str(), ConfigPath().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-    } else {
-      std::filesystem::remove(ConfigPath(), ec);
+#else
+      std::filesystem::rename(tmp, ConfigPath(), ec);  // rename(2) replaces in one step
+#endif
     }
     doa4::np::LogLine("WARN session: the config file " + doa4::Utf8Generic(ConfigPath()) +
                       " changed during the session (host-imposed settings must never be saved): restored");
@@ -1986,6 +2190,10 @@ class DeadOrAlive4App : public rex::ReXApp {
   std::atomic<bool> lobby_watch_stop_{false};
   std::string toml_snapshot_;
   bool toml_had_ = false;
+  // Task 2b: (key, value literal) of each Esc-menu save of a session-local controller key, in save order (UI thread
+  // writes, CheckConfigUnchanged reads at relaunch or shutdown).
+  std::mutex session_saves_mutex_;
+  std::vector<std::pair<std::string, std::string>> session_saves_;
   bool guest_touched_ = false;   // a host-imposed setting was applied in this process (fix round I1)
   bool launch_refused_ = false;  // the session start was aborted: no runtime / no module launch (I1, I2)
   // The start-up update notice (Task 15). update_relaunch_*: set once in NetplayAtStart; the rest on the UI thread.
@@ -2047,8 +2255,21 @@ class DeadOrAlive4App : public rex::ReXApp {
   // Alpha-152's bytes are in guest memory since the load: 1 or 0, and -1 until the load is over (not known yet). The saved
   // setting is the cvar. Written once by the load, read by the menu's draw (another thread).
   std::atomic<int> running_alpha152_{-1};
+  // The extras copies (BuildExtrasCopies): written once in OnPostLoadXexImage before StartNetplaySession, and read later
+  // by StartNetplaySession (the meta key) and SetUpSuits (OnPostSetup: the overlay attempt and the refusals), in the
+  // hooks' order: the same hand-off kind_ and guest_ rely on (which thread runs each hook is the SDK's). Copies are
+  // installed only when chrtwo is not empty (its "built" log lines can stay when the hash failed and nothing is: ledger
+  // X80).
+  doa4::extras_copies::Built extras_built_;
+  // Built::boxes_at_start, or -1 until the build has run. Written once by the load, read by the menu's draw (another
+  // thread), like running_alpha152_.
+  std::atomic<int> extras_copies_at_start_{-1};
   doa4::tweaks::TweakPatcher patcher_;
   doa4::suits::ImportStatus suits_status_;  // DOAX2 swimsuits (SetUpSuits)
+  // What this process is for the colour costumes (colour_costumes::KindOf): set once in OnPostLoadXexImage, before
+  // SetUpExtras; read by SetUpSuits (OnPostSetup, later). A lobby process makes the missing colour files; a match
+  // process makes none and must not run without the colour entries installed. kMatch until it is set: nothing is made.
+  doa4::colour_costumes::ProcessKind kind_ = doa4::colour_costumes::ProcessKind::kMatch;
   // Set by the first-run setup screen (Task 5, OnFinalizePaths) before SetUpSuits runs.
   bool first_run_shown_ = false;
   // Why the finished import could not be put in place at this start ("" when it was, or there was none); Task 6 draws it in Extras.
@@ -2081,16 +2302,119 @@ class DeadOrAlive4App : public rex::ReXApp {
   // suits. Needs the mounts (OnPostSetup) and guest_ (SetUpExtras, OnPostLoadXexImage); runs
   // before any guest code. With no import, or any failure before the tables change, the game's
   // own archives and tables stay as they are.
-  // A session process (the suit state read from the hand-off, ReadHandoff): kNone reads and applies nothing, whatever this PC
-  // has: today's session. kSame and kMixed build the tables from the compiled picks, not from a manifest, so a PC with no files
+  // A session process (the suit state read from the hand-off, ReadHandoff): kNone reads and applies no SWIMSUIT, whatever
+  // this PC has. kSame and kMixed build the tables from the compiled picks, not from a manifest, so a PC with no files
   // builds the same bytes as a PC with all of them; overlays only for the picks' files this PC holds, and whatever it lacks stays
   // an empty slot the guard sends to COS. 1. An overlay that cannot be built costs this PC its suits, never the tables.
+  // The colour costumes are part of the build in EVERY process, a kNone session, a record run and a replay included:
+  // their seven entries are always overlaid (a slot's own file, or a stand-in of the same size) and their rows come from
+  // compiled-in numbers, so both PCs of a match build equal tables whatever files each holds. A match process that
+  // cannot install the entries would build other tables: it is refused, on the one exit of SetUpSuits.
+  struct ColourSetup {
+    doa4::colour_costumes::InstallOutcome outcome = doa4::colour_costumes::InstallOutcome::kNotUsable;
+    bool usable = false;                  // Load's Status::usable: the colour entries could go into the build
+    std::vector<std::string> load_notes;  // Load's notes (Status::notes); when not usable, the last one says why
+    std::string error, retry_error;       // the overlay install's, and the retry's without the colour entries
+    bool test_unusable = false;           // DOA4_COLOURS_TEST_UNUSABLE
+    bool test_unequal = false;            // DOA4_COLOURS_TEST_UNEQUAL
+    // The extras copies' attempt X (InstallSuitsAndColours): installed, or dropped with X's error (extras_error set).
+    // extras_installed stays false when X never ran (no copies built, or the install's early return).
+    bool extras_installed = false;
+    std::string extras_error;
+  };
   void SetUpSuits() {
+    ColourSetup colour;  // kNotUsable until InstallSuitsAndColours installs: also on its early return
+    InstallSuitsAndColours(&colour);
+    // The one exit. Every way out of the install passes here, so a match process that did not install the colour
+    // entries never runs its match: an online session ends through np::Abort, a record or replay run quits with a
+    // "refused: " line (np::RefuseRun). The test switch DOA4_COLOURS_TEST_UNEQUAL skips it on purpose.
+    // The extras copies: a match process (online, record, replay) is refused in two more cases. (1) Its copies were
+    // built but not installed (fix wave 1, the user's decision, ledger X84): its meta already carries their
+    // extras_copies key (written at session start, before the install). (2) A selected costume's copies were not built
+    // on this PC (Task 11 fix wave, the user's decision, ledger X99: a read error, a retail SHA-1 mismatch, a size
+    // limit, the hash failing twice): it would draw the stand-in where a PC that built draws the copy, and two live PCs
+    // compare no meta. A lobby process is never refused (it keeps the stand-in). One else-if chain, so RefuseRun is
+    // called at most once: the colour message wins, then (1), then (2); all after the test_unequal return, so that
+    // test switch skips the extras refusals too, as it skips the colour one.
+    if (colour.test_unequal) return;
+    const bool match_process = kind_ == doa4::colour_costumes::ProcessKind::kMatch;
+    if (doa4::colour_costumes::MustRefuse(kind_, colour.outcome)) {
+      doa4::np::RefuseRun(doa4::colour_costumes::RefusalMessage(colour.outcome, colour.usable, colour.load_notes,
+                                                                colour.error, colour.retry_error, colour.test_unusable));
+    } else if (doa4::extras_copies::MustRefuseExtras(match_process, !extras_built_.chrtwo.empty(),
+                                                     colour.extras_installed)) {
+      doa4::np::RefuseRun(doa4::extras_copies::ExtrasRefusalMessage(colour.extras_error));
+    } else if (doa4::extras_copies::MustRefuseNotBuilt(match_process, extras_built_.selected, extras_built_.built)) {
+      doa4::np::RefuseRun(doa4::extras_copies::ExtrasNotBuiltMessage(extras_built_.selected, extras_built_.built));
+    }
+  }
+
+  // The lobby step: makes the colour costume files this PC lacks, from its own game files, before Load reads the
+  // folder (no Status is alive on it yet: a loaded file is held open without write sharing). A match process, a
+  // process whose session start was refused, and a folder named by doa4_colour_costumes_dir make nothing. Runs in
+  // line on the thread that runs SetUpSuits (the UI thread, before or between its messages): about half a second for
+  // all seven files on four threads. Once they are made, every lobby start still checks the seven files here (a
+  // SHA-1 of each, about 86 MB in all) before Load hashes them again; nothing is written then.
+  void MakeColourFiles(const std::filesystem::path& colour_dir, const std::filesystem::path& game_root,
+                       bool folder_overridden) {
+    namespace cc = doa4::colour_costumes;
+    if (!cc::ShouldMake(kind_, launch_refused_, folder_overridden)) {
+      REXLOG_INFO("[doa4][COLOURS] making: off ({})",
+                  kind_ != cc::ProcessKind::kLobby ? "a match process"
+                  : launch_refused_               ? "the session start was refused"
+                                                  : "folder override set");
+      return;
+    }
+    cc::MakeOptions opt;
+    opt.generate = [](std::string_view slot, std::span<const uint8_t> source,
+                      std::string* why) -> std::optional<std::vector<uint8_t>> {
+      return doa4::colourgen::Make(slot, source, why);
+    };
+    // Called once a call, on this thread: so the line below is written at most once in a process.
+    opt.free_bytes = [](const std::filesystem::path& folder) -> uint64_t {
+      std::error_code ec;
+      const std::filesystem::space_info info = std::filesystem::space(folder, ec);
+      const uint64_t free_bytes = cc::FreeBytesFrom(info, ec);
+      if (free_bytes == UINT64_MAX) {
+        REXLOG_WARN("[doa4][COLOURS] making: free space unknown ({}); not checked",
+                    ec ? ec.message() : std::string("the system gave no number"));
+      }
+      return free_bytes;
+    };
+    opt.temp_tag = cc::MakeTempTag();
+    opt.threads = (std::min)(4u, (std::max)(1u, std::thread::hardware_concurrency()));
+    // The window says what the wait is while the files are made, and gets its own title back afterwards, also when
+    // MakeMissing returned early.
+    rex::ui::Window* w = window();
+    const std::string title = w ? w->GetTitle() : std::string();
+    bool titled = false;
+    opt.on_start = [w, &title, &titled](size_t to_make) {
+      REXLOG_INFO("[doa4][COLOURS] making: {} files to make", to_make);
+      if (!w) return;
+      titled = true;
+      w->SetTitle(title + " - Preparing colour costumes");
+    };
+    const cc::MakeReport report = cc::MakeMissing(cc::Slots(), cc::MakeDefs(), colour_dir, game_root, guest_, opt);
+    if (titled) w->SetTitle(title);
+    REXLOG_INFO("[doa4][COLOURS] making: {} already made, {} made in {:.2f} s, {} not made", report.good, report.made,
+                report.seconds, report.not_made);
+    // Every note goes out the same way, whatever its cause, except the one that can appear for a moment when two
+    // copies of the game start together.
+    for (const std::string& note : report.notes) {
+      if (cc::IsPassingNote(note)) {
+        REXLOG_INFO("[doa4][COLOURS] {} (another copy of the game may be writing it; the next lobby start writes it)", note);
+      } else {
+        REXLOG_WARN("[doa4][COLOURS] {}", note);
+      }
+    }
+  }
+
+  void InstallSuitsAndColours(ColourSetup* colour) {
     rex::Runtime* rt = runtime();
     rex::memory::Memory* memory = rt ? rt->memory() : nullptr;
     if (!memory || !rt->file_system() || !guest_ready_) {
       REXLOG_WARN("[doa4][SUITS] no guest memory or file system; swimsuits not loaded");
-      return;
+      return;  // nothing installed (colour->outcome stays kNotUsable): SetUpSuits refuses a match process
     }
     // The load-request guard's state: the image's record counts first; the FINAL state (Apply's
     // counts, plus the empty-slot marks) replaces it below, still before any guest code runs.
@@ -2099,6 +2423,32 @@ class DeadOrAlive4App : public rex::ReXApp {
     const std::filesystem::path game_root = std::filesystem::absolute(rt->game_data_root());
     using doa4::np::rules::SuitSession;
     const bool session = session_.has_value();
+    // The colour costumes (doa4_colour_costumes.h), first, in every process: a lobby process makes the files this PC
+    // lacks (MakeColourFiles), then every process loads the seven slots (a slot without a good file gets its stand-in).
+    // Their entries go into the swimsuits' overlays and their rows into the same Apply, before the suits. The line names
+    // the resolved folder, so a run can check the folder it really read (plan F17).
+    const std::string colour_override = rex::cvar::Query<std::string>("doa4_colour_costumes_dir");
+    const std::filesystem::path colour_dir = doa4::colour_costumes::ColourFolder(UserData(), colour_override);
+    MakeColourFiles(colour_dir, game_root, !colour_override.empty());
+    doa4::colour_costumes::Status colours = doa4::colour_costumes::Load(colour_dir, game_root, guest_);
+    REXLOG_INFO("[doa4][COLOURS] {}; folder {}", colours.Summary(), doa4::Utf8(colour_dir));
+    for (const std::string& note : colours.notes) REXLOG_WARN("[doa4][COLOURS] {}", note);
+    colour->load_notes = colours.notes;
+    // Two test switches (np::TestSwitch: never read in an online session without a test dir), each with its own line so
+    // a run can show it took effect. UNUSABLE: this process treats what Load returned as not usable (the refusal's
+    // control). UNEQUAL: this process leaves the colour rows out of its tables and is not refused (the sync check's
+    // control: its tables differ from the other PC's).
+    if (const char* v = doa4::np::TestSwitch("DOA4_COLOURS_TEST_UNUSABLE"); v && v[0] == '1') {
+      colour->test_unusable = true;
+      colours.usable = false;
+      REXLOG_WARN("[doa4][COLOURS] test switch DOA4_COLOURS_TEST_UNUSABLE: the colour slots count as not usable in this process");
+    }
+    if (const char* v = doa4::np::TestSwitch("DOA4_COLOURS_TEST_UNEQUAL"); v && v[0] == '1') {
+      colour->test_unequal = true;
+      REXLOG_WARN("[doa4][COLOURS] test switch DOA4_COLOURS_TEST_UNEQUAL: the colour rows stay out of this process's tables; "
+                  "it is not refused");
+    }
+    colour->usable = colours.usable;  // after the switch: what the build below is given
     // Review Focus 2: a session process never completes a swap (s.complete_swap is false there). The hand-off's checksum names
     // the import the lobby process loaded, and the session must load that same import, so nothing may replace it here. In a
     // process that is not a session the finished import is put in place BEFORE LoadImport opens the folder (LoadImport holds
@@ -2131,26 +2481,132 @@ class DeadOrAlive4App : public rex::ReXApp {
     // The combined archives that were really put in place (empty when there are none, or when
     // installing them failed): the empty-slot marks are read through exactly these.
     std::map<std::string, std::shared_ptr<const doa4::afs::Overlay>> installed;
-    bool any_applied = false;  // at least one suit is in the costume tables: the labels are needed
-    if (!suits_status_.suits.empty()) {
-      std::string error;
-      auto overlays = doa4::suits::BuildOverlays(suits_status_, game_root, guest_, &error);
-      if (overlays.empty()) {
-        suits_status_.Fail(error);
-      } else {
-        error = doa4::afs::InstallOverlays(*rt->file_system(), overlays,
-                                           doa4::suits::EntryLabels(suits_status_, guest_));
-        if (!error.empty()) {
-          suits_status_.Fail(error);
-        } else {
-          installed = std::move(overlays);
+    bool any_applied = false;  // at least one suit or colour costume is in the costume tables: the labels are needed
+    // The extras copies (BuildExtrasCopies; plan Amendment 2, extras_copies::InstallOrder is this order as a pure
+    // function): ATTEMPT X, ahead of the block below and never folded into it. It builds and installs the suits, the
+    // colour entries when usable, and the copies' chrtwo.afs entries. On success its outcome is what Decide gives a first
+    // attempt that worked (kInstalled with colours, else kNotUsable) and the block is skipped. On failure the copies are
+    // dropped (one line) and the block runs as it did before Task 9, with no extras in it: its colour retry, its Decide
+    // and its Fail never see an extras failure (Decide(false, false, ...) is kFailed: an extras-only PC would be failed).
+    // A match process whose X failed is refused on SetUpSuits' exit (MustRefuseExtras: its meta claims the copies).
+    bool extras_installed = false;
+    if (!extras_built_.chrtwo.empty()) {
+      std::map<std::string, std::vector<doa4::afs::Replacement>> x_entries =
+          doa4::colour_costumes::Replacements(colours, guest_);  // empty unless colours.usable
+      size_t x_colour_count = 0;
+      for (const auto& [archive, list] : x_entries) x_colour_count += list.size();
+      x_entries["chrtwo.afs"] = extras_built_.chrtwo;  // the colours' key is avt.afs only (doa4_colour_costumes.h)
+      // First-read labels: the suits', the colours' when their entries are in, and one per built copy's two entries.
+      auto x_labels = doa4::suits::EntryLabels(suits_status_, guest_);
+      if (colours.usable) {
+        for (const auto& [archive, entries] : doa4::colour_costumes::EntryLabels(colours, guest_)) {
+          x_labels[archive].insert(entries.begin(), entries.end());
         }
+      }
+      for (const doa4::extras_copies::Costume& c : doa4::extras_copies::Costumes()) {
+        for (const doa4::afs::Replacement& r : extras_built_.chrtwo) {
+          if (r.entry == c.tpr_entry || r.entry == c.cat_entry) x_labels["chrtwo.afs"][r.entry] = c.label;
+        }
+      }
+      std::string x_error;
+      auto x_overlays = doa4::suits::BuildOverlays(suits_status_, game_root, guest_, &x_error, x_entries);
+      if (!x_overlays.empty()) x_error = doa4::afs::InstallOverlays(*rt->file_system(), x_overlays, x_labels);
+      if (!x_overlays.empty() && x_error.empty()) {
+        extras_installed = true;
+        colour->extras_installed = true;
+        const doa4::colour_costumes::InstallOutcome outcome =
+            doa4::colour_costumes::Decide(colours.usable, true, true, false);
+        colour->outcome = outcome;  // kInstalled or kNotUsable: what the refusal on SetUpSuits' exit reads
+        installed = std::move(x_overlays);
+        REXLOG_INFO("[doa4][EXTRAS] installed: {} copies ({} chrtwo.afs entries overlaid)", extras_built_.chrtwo.size() / 2,
+                    extras_built_.chrtwo.size());
+        if (outcome == doa4::colour_costumes::InstallOutcome::kInstalled) {
+          REXLOG_INFO("[doa4][COLOURS] installed: {} colour entries overlaid, beside {} swimsuits", x_colour_count,
+                      suits_status_.suits.size());
+        } else {
+          REXLOG_INFO("[doa4][COLOURS] none installed (not usable); the swimsuits as without them");
+        }
+      } else {
+        colour->extras_error = x_error;  // a match process is refused on SetUpSuits' exit (MustRefuseExtras)
+        REXLOG_WARN("[doa4][EXTRAS] the attempt with the extras copies failed: {}; installing without them", x_error);
+      }
+    }
+    if (extras_installed) {
+      // attempt X installed everything: the block below (the attempts without the copies) is not run
+    } else  // the block as it was before Task 9, unchanged: no extras in it
+    if (!suits_status_.suits.empty() || colours.usable) {
+      // First-read labels: the suits' and, when their entries are in the build, the colours' (avt.afs).
+      const auto labels_with = [&](bool with_colours) {
+        auto labels = doa4::suits::EntryLabels(suits_status_, guest_);
+        if (with_colours) {
+          for (const auto& [archive, entries] : doa4::colour_costumes::EntryLabels(colours, guest_)) {
+            labels[archive].insert(entries.begin(), entries.end());
+          }
+        }
+        return labels;
+      };
+      const std::map<std::string, std::vector<doa4::afs::Replacement>> colour_entries =
+          doa4::colour_costumes::Replacements(colours, guest_);  // empty unless colours.usable
+      size_t colour_entry_count = 0;
+      for (const auto& [archive, list] : colour_entries) colour_entry_count += list.size();
+      std::string error;
+      auto overlays = doa4::suits::BuildOverlays(suits_status_, game_root, guest_, &error, colour_entries);
+      const bool build_ok = !overlays.empty();
+      if (build_ok) error = doa4::afs::InstallOverlays(*rt->file_system(), overlays, labels_with(colours.usable));
+      const bool install_ok = build_ok && error.empty();
+      // A failure while the colour entries were in it: they are dropped and the suits built and installed again without
+      // them (InstallOverlays checks every target before it replaces any, so a failed install left nothing behind).
+      bool retry_ok = false;
+      std::string retry_error;
+      std::map<std::string, std::shared_ptr<const doa4::afs::Overlay>> without_colours;
+      if (colours.usable && !install_ok) {
+        if (suits_status_.suits.empty()) {
+          retry_ok = true;  // nothing else to install
+        } else {
+          without_colours = doa4::suits::BuildOverlays(suits_status_, game_root, guest_, &retry_error);
+          if (!without_colours.empty()) {
+            retry_error = doa4::afs::InstallOverlays(*rt->file_system(), without_colours, labels_with(false));
+          }
+          retry_ok = !without_colours.empty() && retry_error.empty();
+        }
+      }
+      const doa4::colour_costumes::InstallOutcome outcome =
+          doa4::colour_costumes::Decide(colours.usable, build_ok, install_ok, retry_ok);
+      colour->outcome = outcome;  // with the two error texts, what the refusal on SetUpSuits' exit reads
+      colour->error = error;
+      colour->retry_error = retry_error;
+      switch (outcome) {
+        case doa4::colour_costumes::InstallOutcome::kInstalled:
+          installed = std::move(overlays);
+          REXLOG_INFO("[doa4][COLOURS] installed: {} colour entries overlaid, beside {} swimsuits", colour_entry_count,
+                      suits_status_.suits.size());
+          break;
+        case doa4::colour_costumes::InstallOutcome::kDropped:
+          installed = std::move(without_colours);
+          REXLOG_WARN("[doa4][COLOURS] dropped: the overlays with the colour entries failed ({}); built and installed "
+                      "again without them, {} swimsuits kept",
+                      error, suits_status_.suits.size());
+          break;
+        case doa4::colour_costumes::InstallOutcome::kNotUsable:
+          installed = std::move(overlays);
+          REXLOG_INFO("[doa4][COLOURS] none installed (not usable); the swimsuits as without them");
+          break;
+        case doa4::colour_costumes::InstallOutcome::kFailed:
+          suits_status_.Fail(colours.usable ? retry_error : error);
+          REXLOG_WARN("[doa4][COLOURS] none installed: the overlays failed ({}){}", error,
+                      colours.usable ? ", and again without the colour entries (" + retry_error + ")" : std::string());
+          break;
       }
     }
     // What the lobby tells the other player: what this PC can really serve, boxes aside (they are the host's in a session).
     suits_checksum_ = doa4::suits::ImportChecksum(suits_status_);
     // What the tables hold. Offline, the import. In a session, the picks, on both PCs: CheckSuit reads only the tables, which the
     // host's settings made equal, so a refusal is the same on both.
+    // Vanilla mode (doa4_vanilla.h) is read here, after every overlay input above was decided without it: the overlays,
+    // their install and suits_checksum_ are the same with it on and off; only the rows below are left out.
+    const bool vanilla = doa4::vanilla::Running();
+    const doa4::colour_costumes::TableRowsChoice rows =
+        doa4::colour_costumes::ChooseTableRows(kind_, vanilla, colour->outcome, colour->test_unequal);
     std::vector<doa4::suits::Suit> table_suits;
     if (session) {
       if (suit_state != SuitSession::kNone) {
@@ -2160,13 +2616,21 @@ class DeadOrAlive4App : public rex::ReXApp {
         REXLOG_INFO("[doa4][SUITS] session: {} picks go in the tables, this PC holds the files of {} (online checksum {})", table_suits.size(),
                     suits_status_.suits.size(), suits_checksum_.empty() ? std::string("none") : suits_checksum_);
       }
-    } else {
+    } else if (rows.offline_suit_rows) {
       table_suits = doa4::suits::SuitsOf(suits_status_);
+    } else {
+      REXLOG_INFO("[doa4][VANILLA] tables: no suit rows, no colour rows (the overlays are installed as without it)");
     }
-    if (!table_suits.empty()) {
+    // The colour costumes' rows (plan F10, step 4): only when their entries were installed, so no record ever names an entry
+    // that is not overlaid (Installed: the gate TestNotInstalledNoExtras pins, M5-1), and only where this process has the
+    // rows on (RowsOn: everywhere, except a lobby process in vanilla mode). ChooseTableRows above.
+    const bool colour_rows = rows.colour_rows;
+    std::vector<doa4::costumes::Extra> extras;
+    if (colour_rows) extras = doa4::colour_costumes::TableExtras(colours);
+    if (!table_suits.empty() || !extras.empty()) {
       const auto alloc = [memory](uint32_t size) { return memory->SystemHeapAlloc(size); };
-      // The tables as they stand: the Extras boxes (SetUpExtras) went first.
-      const doa4::costumes::ApplyResult applied = doa4::costumes::Apply(guest_, alloc, table_suits);
+      // The tables as they stand: the Extras boxes (SetUpExtras) went first. Per character her colour rows, then her suits.
+      const doa4::costumes::ApplyResult applied = doa4::costumes::Apply(guest_, alloc, extras, table_suits);
       std::vector<doa4::suits::LoadedSuit> kept;
       for (const doa4::suits::LoadedSuit& l : suits_status_.suits) {
         bool in = false;
@@ -2182,14 +2646,36 @@ class DeadOrAlive4App : public rex::ReXApp {
       }
       suits_status_.suits = std::move(kept);
       for (const std::string& e : applied.errors) REXLOG_ERROR("[doa4][SUITS] {}", e);
-      std::map<uint32_t, std::vector<uint8_t>> models;
-      for (const auto& a : applied.applied) {
-        REXLOG_INFO("[doa4][SUITS] {}: charId {:#x} costume #{} = model {}", a.label, a.character,
-                    a.costume, a.model);
-        models[a.character].push_back(uint8_t(a.model));
+      std::set<std::string> colour_labels;
+      for (const doa4::costumes::Extra& e : extras) {
+        colour_labels.insert(e.label);
+        const auto refused = applied.refused.find(e.label);
+        if (refused != applied.refused.end()) REXLOG_ERROR("[doa4][COLOURS] {} refused: {}", e.label, refused->second);
       }
-      // The boxes can be toggled from the menu later: each state of her box holds her suits too.
-      for (const auto& [character, list] : models) {
+      for (const auto& a : applied.applied) {
+        if (colour_labels.count(a.label)) {
+          REXLOG_INFO("[doa4][COLOURS] {}: charId {:#x} costume #{} = model {}{}", a.label, a.character, a.costume, a.model,
+                      a.replaced ? " (takes over that costume's list entry)" : "");
+        } else {
+          REXLOG_INFO("[doa4][SUITS] {}: charId {:#x} costume #{} = model {}", a.label, a.character,
+                      a.costume, a.model);
+        }
+      }
+      // Alpha's colour rows per model (doa4_alpha_colours.h): only her applied colour extras get one (ruling T7-R3), and
+      // only when the colour entries are installed and their rows are on; her draws then write each fighter's own row
+      // and put it back, in a session and a replay as offline (the row is chosen by the model the fighter loaded).
+      if (colour_rows) {
+        const doa4::alpha_colours::RowMap rows = doa4::alpha_colours::RowsByModel(applied.applied);
+        doa4::alpha_colours::Install(rows.by_model, rows.names);
+        std::string listed;
+        for (uint32_t model = 0; model < rows.by_model.size(); ++model) {
+          if (rows.by_model[model]) listed += (listed.empty() ? "" : ", ") + rows.names[model] + " = model " + std::to_string(model);
+        }
+        REXLOG_INFO("[doa4][COLOURS] Alpha-152's colour rows installed: {}", listed.empty() ? std::string("none") : listed);
+      }
+      // The boxes can be toggled from the menu later: each state of her box holds her suits too, and her appended colour
+      // costumes; a replacing one adds no costume, so it is not carried (plan F19: costumes::AppendedModels).
+      for (const auto& [character, list] : doa4::costumes::AppendedModels(applied.applied)) {
         const std::string error = patcher_.CarrySuits(guest_, alloc, character, list);
         if (!error.empty()) REXLOG_ERROR("[doa4][SUITS] {}", error);
       }
@@ -2204,7 +2690,9 @@ class DeadOrAlive4App : public rex::ReXApp {
     // The final guard state: Apply's counts (else the image's), and every model whose body files
     // are empty slots in the archives as the game reads them (through the installed overlays).
     const std::string guard_note = doa4::suits::MarkEmptySlots(&guard, guest_, game_root, installed);
-    if (session) {  // the two peers' logs can be compared: heap blocks included, which the frame-0 .data dump does not reach
+    // Every match process (a session, a record run, a replay): the two peers' logs can be compared, heap blocks
+    // included, which the frame-0 .data dump does not reach. The text stays "session:" (tools and pair judges read it).
+    if (kind_ == doa4::colour_costumes::ProcessKind::kMatch) {
       const std::vector<uint8_t> tables = doa4::costumes::TableBytes(guest_, guard);
       REXLOG_INFO("[doa4][SUITS] session: costume tables digest {} ({} bytes)", doa4::gamefiles::Sha1Hex(tables.data(), tables.size()),
                   tables.size());
@@ -2273,6 +2761,9 @@ class DeadOrAlive4App : public rex::ReXApp {
   }
 
   void SetUpExtras() {
+    // Vanilla mode (doa4_vanilla.h): latched once, first, before the early return below (a lobby with no guest memory still
+    // latches) and before any covered reader runs. A match process latches off whatever is saved.
+    doa4::vanilla::Latch(doa4::vanilla::LatchValue(kind_, rex::cvar::Query<bool>("doa4_vanilla_only")));
     rex::Runtime* rt = runtime();
     rex::memory::Memory* memory = rt ? rt->memory() : nullptr;
     if (!memory) {
@@ -2286,7 +2777,11 @@ class DeadOrAlive4App : public rex::ReXApp {
       *memory->TranslateVirtual<uint8_t*>(address) = value;
     };
     guest_.write_be32 = [memory](uint32_t address, uint32_t value) {
+#if defined(_WIN32)
       *memory->TranslateVirtual<uint32_t*>(address) = _byteswap_ulong(value);
+#else
+      *memory->TranslateVirtual<uint32_t*>(address) = std::byteswap(value);
+#endif
     };
     protect_ = [memory](uint32_t address, uint32_t size, bool writable) {
       rex::memory::BaseHeap* heap = memory->LookupHeap(address);
@@ -2303,6 +2798,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
     guest_ready_ = true;
     const auto& tweaks = doa4::tweaks::AllTweaks();
+    // Vanilla mode leaves out the colour and swimsuit rows only: the saved tweak boxes apply at load as with it off.
+    if (doa4::vanilla::Running()) REXLOG_INFO("[doa4][VANILLA] on: colour and swimsuit rows left out; tweaks and Age follow their own boxes");
     for (size_t i = 0; i < tweaks.size(); ++i) {
       if (!rex::cvar::Query<bool>(tweaks[i].cvar)) continue;
       std::string error = patcher_.Apply(guest_, i, true, protect_);

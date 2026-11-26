@@ -18,8 +18,9 @@
 
 namespace doa4::np::handoff {
 
-// Layout (little-endian): "D4HO", u16 version (3), u64 build, text release, u8 role, u8 delay, u16 local_port,
-// u8 peer ip[4], u16 peer port, u32 session_token, u64 seed, u8 suit_state, u8 suit_holders, text guest_settings (u32 length),
+// Layout (little-endian): "D4HO", u16 version (4), u64 build, text release, u8 role, u8 delay, u16 local_port,
+// u8 peer ip[4], u16 peer port, u32 session_token, u64 seed, u8 suit_state, u8 suit_holders, u8 worker_order,
+// text guest_settings (u32 length),
 // u32 file count,
 // then per file: text name (u16 length), u32 data length, data. Every length checked before use; the bytes must
 // end exactly where the last file does.
@@ -51,6 +52,10 @@ struct Handoff {
   // bit 1 the joiner (player 1); set by the host from both import checksums. Agrees with suit_state (SuitHoldersOk): none
   // 0, same 3, mixed 1, 2 or 3 (3: two different imports).
   uint8_t suit_holders = 0;
+  // The order of the game's job workers in the session (version 4, lockstep port B3; design section 4): 0 lanes (worker mode 4),
+  // 1 serial (mode 3, 0.3.4's order). Set by the host's lobby from its netplay_worker_order key (WorkerOrderFromText); both
+  // session processes give it to the determinism layer (np_session.cpp StartOnline), which never reads the key itself.
+  uint8_t worker_order = 0;
   std::string guest_settings;   // CaptureGuestSettings text
   std::vector<File> files;      // the host's save, names under kSavePrefix
 };
@@ -64,11 +69,16 @@ struct Handoff {
 // case-sensitive.)
 bool NameOk(std::string_view name);
 
+// The host's netplay_worker_order text as Handoff::worker_order: "lanes" 0, "serial" 1, compared exactly (case and spaces
+// count); any other text 0 (lanes). The lobby logs a text that is neither (np_online.cpp StartSessionNow).
+uint8_t WorkerOrderFromText(std::string_view text);
+
 // The bytes of `h`; empty if a limit is broken, the packed total included. What breaks one: more than kMaxFiles
 // files; a file over kMaxFileBytes or a name NameOk refuses; two names that are one file on Windows (equal but for
 // the case of a letter) or a name that is also a folder of another (a/b with a/b/c); a release over
 // kMaxReleaseBytes or guest settings over kMaxGuestBytes; a release that is not printable ASCII (0x20..0x7E); a role
-// that is neither; a delay outside 1..8; a suit state that is none of the three; a zero session token, local port or peer
+// that is neither; a delay outside 1..8; a suit state that is none of the three; a worker order other than 0 and 1; a zero
+// session token, local port or peer
 // port; the peer address 0.0.0.0;
 // guest settings text that ApplyGuestSettings would refuse (empty, a malformed line, a missing or unknown name, a
 // trust-class setting off its default: the host fails early); a packed total over kMaxPackedBytes.
@@ -79,11 +89,18 @@ std::vector<uint8_t> Pack(const Handoff& h);
 std::string Unpack(std::span<const uint8_t> bytes, Handoff* out);
 
 // Guest-visible settings (R7). The names, in a fixed order: the SDK cvars of Task 4's census, every tweaks::AllTweaks() cvar,
-// then doa4_suits_full_bust: its rescale writes guest memory, so the session runs the host's value on both PCs, like a box. It
-// is no trust matter, so it is carried, not forced. The Extras tab that changes it is locked in a session, but the SDK's F4
-// settings overlay also writes the cvar, so in a session the reader takes the hand-off's value once (GuestSettingValue,
-// FullBustWanted) and a player's own value comes back when the session ends.
+// then the port's five (np_handoff.cpp kPortSettings): doa4_suits_full_bust, doa4_bust_age_on, doa4_bust_age, doa4_language,
+// doa4_subtitles. The "Age:" box and age: their rescale writes guest memory, so the session runs the host's values on both
+// PCs, like a box. They are no trust matter, so they are carried, not forced. The Extras tab that changes them is locked in
+// a session, but the SDK's F4 settings overlay also writes the cvars, so in a session the reader takes the hand-off's values
+// once (GuestSettingValue, np::SessionBust, AgeWanted) and a player's own values come back when the session ends.
+// doa4_suits_full_bust is no longer read; it stays carried so old recordings and hand-offs, which hold its line, still apply.
 const std::vector<std::string>& GuestSettingNames();
+// The keys a session keeps in the player's config when the Esc menu saves them during the session (the Controls tab:
+// pad_remap_p1..p4, pad_vibration_p1..p4, the 21 keybind_* rows, mnk_mode, mnk_user_index). Every one is the player's
+// own (not carried; the host test pins them against the census), so keeping it cannot persist a host-imposed value.
+// Everything else is restored from the session-start snapshot (carry 2b).
+bool IsSessionLocalKey(std::string_view name);
 // The value of `name` in a guest settings text (the name ends at the first '='), or nothing when no line carries it.
 std::optional<std::string> GuestSettingValue(std::string_view text, std::string_view name);
 // The same for a guest settings text kept as one meta value (np_session GuestMeta: the lines joined by ';', "(none)" when
@@ -92,7 +109,8 @@ std::optional<std::string> GuestMetaValue(std::string_view meta, std::string_vie
 // Where a guest settings text comes from: a session's hand-off, or a replay's recording.
 enum class TextSource { kHandoff, kReplay };
 // R13 (the user's decision): a REPLAY of a recording made before one of the port's own carried settings existed (the
-// port names after the tweaks: doa4_suits_full_bust, doa4_language, doa4_subtitles) applies that setting at its default.
+// port names after the tweaks: doa4_suits_full_bust, doa4_bust_age_on, doa4_bust_age, doa4_language, doa4_subtitles)
+// applies that setting at its default (a 0.3.7 recording: the box off, the age never saved).
 // For kReplay the result is `text` with one "name=<default_of(name)>" line appended per port setting it lacks, in list
 // order, each named in *filled (cleared first); every other line is kept as it is. For kHandoff the result is `text`
 // itself and *filled is empty, so a hand-off without a name is refused exactly as before. Nothing else is filled: a

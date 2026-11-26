@@ -16,7 +16,9 @@ set(DEADORALIVE4_SOURCES
     src/doa4_app_hooks.cpp
     src/doa4_idle_waits.cpp
     src/doa4_move_guard_hooks.cpp
+    src/doa4_start_rules_hooks.cpp
     src/doa4_alpha_select_hooks.cpp
+    src/doa4_alpha_colours_hooks.cpp
     src/doa4_debug_hooks.cpp
     src/doa4_diag_overlay.cpp
     src/doa4_config.cpp
@@ -39,6 +41,8 @@ set(DEADORALIVE4_SOURCES
     src/doa4_update_notice.cpp
     src/doa4_suits_manifest.cpp
     src/doa4_costumes.cpp
+    src/doa4_colour_costumes.cpp
+    src/doa4_colour_make.cpp
     src/doa4_suits.cpp
     src/doa4_suits_hooks.cpp
     src/doa4_suits_labels.cpp
@@ -51,7 +55,6 @@ set(DEADORALIVE4_SOURCES
     src/doa4_lowmem.cpp
     src/doa4_speakers.cpp
     src/doa4_photo.cpp
-    src/doa4_photo_win.cpp
     src/doa4_photo_service.cpp
     src/doa4_photo_notice.cpp
     src/doa4_photo_watch.cpp
@@ -62,7 +65,6 @@ set(DEADORALIVE4_SOURCES
     src/doa4_suits_import_flow.cpp
     src/doa4_suits_import_runner.cpp
     src/doa4_suits_import_view.cpp
-    src/doa4_setup_win.cpp
     src/doa4_setup_dialog.cpp
     src/net/np_core.cpp
     src/net/np_exec.cpp
@@ -71,11 +73,15 @@ set(DEADORALIVE4_SOURCES
     src/net/np_det.cpp
     src/net/np_det_middleware.cpp
     src/net/np_det_workers.cpp
+    src/net/np_det_lanes.cpp
+    src/net/np_lanes_pure.cpp
+    src/net/np_vsm_pure.cpp
     src/net/np_det_trace.cpp
     src/net/np_det_online.cpp
     src/net/np_wire.cpp
     src/net/np_rules.cpp
     src/net/np_handoff.cpp
+    src/net/np_start_rules.cpp
     src/net/np_transport.cpp
     src/net/np_upnp.cpp
     src/net/np_files.cpp
@@ -110,6 +116,13 @@ set(DEADORALIVE4_SOURCES
     src/retail/rpo_stats.cpp
 )
 
+# The platform parts behind doa4_photo_win.h and doa4_setup_win.h: Windows' own, or SDL3's elsewhere.
+if(WIN32)
+    list(APPEND DEADORALIVE4_SOURCES src/doa4_photo_win.cpp src/doa4_setup_win.cpp)
+else()
+    list(APPEND DEADORALIVE4_SOURCES src/doa4_photo_posix.cpp src/doa4_setup_posix.cpp src/doa4_sdl_dialog.cpp)
+endif()
+
 if(WIN32)
     # The window, taskbar, Explorer and Task Manager icon (src/dead_or_alive_4.rc).
     enable_language(RC)
@@ -125,7 +138,7 @@ rexglue_setup_target(dead_or_alive_4)
 set(DOA4_RELEASE_TAG "dev" CACHE STRING "Release tag: alpha-v<major>.<minor>.<patch> in CI")
 set(DOA4_RELEASE_REPO "dwreckgg/doa4-online" CACHE STRING "GitHub repository of the releases")
 set(DOA4_RELEASE_CHANNEL "alpha" CACHE STRING "Release channel (the tag prefix)")
-set(DOA4_NETPLAY_VERSION "0.3.4" CACHE STRING "major.minor.patch of the next release, set by hand")
+set(DOA4_NETPLAY_VERSION "0.3.8" CACHE STRING "major.minor.patch of the next release, set by hand")
 target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_RELEASE_TAG="${DOA4_RELEASE_TAG}"
     DOA4_RELEASE_REPO="${DOA4_RELEASE_REPO}" DOA4_RELEASE_CHANNEL="${DOA4_RELEASE_CHANNEL}")
 
@@ -150,14 +163,18 @@ add_library(miniupnpc STATIC
     ${DOA4_UPNP}/src/receivedata.c ${DOA4_UPNP}/src/addr_is_reserved.c)
 target_include_directories(miniupnpc PUBLIC ${DOA4_UPNP}/include PRIVATE ${DOA4_UPNP} ${DOA4_UPNP}/src)
 target_compile_definitions(miniupnpc PUBLIC MINIUPNP_STATICLIB PRIVATE _WIN32_WINNT=0x0601 _CRT_SECURE_NO_WARNINGS)
-target_link_libraries(miniupnpc PUBLIC ws2_32 iphlpapi)
+target_link_libraries(dead_or_alive_4 PRIVATE gekkonet miniupnpc)
+if(WIN32)
+    target_link_libraries(miniupnpc PUBLIC ws2_32 iphlpapi)
+    target_link_libraries(dead_or_alive_4 PRIVATE ws2_32 iphlpapi winhttp bcrypt)
+endif()
 # Real online: Monocypher 4.0.2 (CC0 or BSD-2, from monocypher.org; third_party/monocypher/VERSION.txt) for the request
 # side's handshake and frame macs (src/retail/rpo_crypto.cpp): RFC 8032 Ed25519 and HMAC-SHA-512 from its optional
 # monocypher-ed25519.c, X25519 from monocypher.c.
 set(DOA4_MONO ${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher)
 add_library(monocypher STATIC ${DOA4_MONO}/monocypher.c ${DOA4_MONO}/monocypher-ed25519.c)
 target_include_directories(monocypher PUBLIC ${DOA4_MONO})
-target_link_libraries(dead_or_alive_4 PRIVATE gekkonet miniupnpc monocypher ws2_32 iphlpapi winhttp bcrypt)
+target_link_libraries(dead_or_alive_4 PRIVATE monocypher)
 
 # Local build fix: the ReXGlue SDK at v0.8.0 does not pass ImGui's headers on to the
 # game target (src/doa4_diag_overlay.cpp includes <imgui.h>); ImGui itself is
@@ -171,6 +188,11 @@ endif()
 if(REXSDK_DIR)
     target_include_directories(dead_or_alive_4 PRIVATE ${CMAKE_BINARY_DIR}/rexglue-sdk/include)
 endif()
+# Outside Windows the game-file SHA-1 (src/doa4_gamefiles.cpp) is the SDK's header-only TinySHA1
+# (thirdparty/crypto), which the SDK keeps to its own targets.
+if(REXSDK_DIR AND NOT WIN32)
+    target_include_directories(dead_or_alive_4 PRIVATE ${REXSDK_DIR}/thirdparty)
+endif()
 # Netplay hashing (src/net/np_session.cpp) uses rex/hash.h, whose xxhash.h the SDK
 # keeps to its own targets; header-only use (XXH_INLINE_ALL), nothing to link.
 if(TARGET xxhash)
@@ -181,7 +203,7 @@ endif()
 # contraction without it (phase0_facts.md 3); this keeps it that way.
 target_compile_options(dead_or_alive_4 PRIVATE -ffp-contract=off)
 # Suit converter (Plan 2, "Same bytes on every PC"): the converter's sources must give the same bytes on every PC,
-# so they are built with FMA switched off (these options come after -march=x86-64-v3 from CMAKE_CXX_FLAGS), no
+# so they are built with FMA switched off (these options come after -march=x86-64-v2 from CMAKE_CXX_FLAGS), no
 # contraction, no fast-math and no errno. Each includes src/doa4_suitconv_fp.h first, which refuses to compile
 # when FMA or fast-math is on. Later converter sources are appended to this list.
 set(DOA4_SUITCONV_SOURCES
@@ -200,8 +222,15 @@ set(DOA4_SUITCONV_SOURCES
     src/doa4_suitconv_cloth.cpp
     src/doa4_suitconv_gencloth.cpp
     src/doa4_suitconv_job.cpp
+    src/doa4_suitconv_slimread.cpp
+    src/doa4_suitconv_slimgrid.cpp
+    src/doa4_suitconv_slimscan.cpp
+    src/doa4_suitconv_slimwrite.cpp
 )
 target_sources(dead_or_alive_4 PRIVATE ${DOA4_SUITCONV_SOURCES})
+# Extras copies (the start-up builder that calls the slim core): not a converter file, so not in the list above; the
+# core runs under its own floating-point environment inside SlimCopies.
+target_sources(dead_or_alive_4 PRIVATE src/doa4_extras_copies.cpp)
 # -mno-fma exists only for x86 targets (clang refuses it for aarch64); arm64 has no implicit FMA once
 # contraction is off.
 set(DOA4_SUITCONV_COMPILE_OPTIONS -ffp-contract=off -fno-fast-math -fno-math-errno)
@@ -209,4 +238,14 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|x64)$")
     list(PREPEND DOA4_SUITCONV_COMPILE_OPTIONS -mno-fma)
 endif()
 set_source_files_properties(${DOA4_SUITCONV_SOURCES} PROPERTIES
+    COMPILE_OPTIONS "${DOA4_SUITCONV_COMPILE_OPTIONS}")
+# Colour generator: a made file is used only when its SHA-1 equals the one compiled into the slot table, so these
+# sources get the converter's floating-point options too (each includes src/doa4_suitconv_fp.h first).
+set(DOA4_COLOURGEN_SOURCES
+    src/doa4_colourgen_alpha.cpp
+    src/doa4_colourgen_spartan.cpp
+    src/doa4_colourgen_dxt.cpp
+)
+target_sources(dead_or_alive_4 PRIVATE ${DOA4_COLOURGEN_SOURCES})
+set_source_files_properties(${DOA4_COLOURGEN_SOURCES} PROPERTIES
     COMPILE_OPTIONS "${DOA4_SUITCONV_COMPILE_OPTIONS}")

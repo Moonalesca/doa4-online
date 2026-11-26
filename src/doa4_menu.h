@@ -1,8 +1,9 @@
 // In-game menu, opened and closed with Escape (bind_doa4_menu).
 //
 // Tabs: Game (display mode, picture, speakers, language, where the game files are), Controls (per-slot controller
-// remap, keyboard binds), Photo, Extras (unlocks, game tweaks) and Online (hosting and joining a friend). Every setting is
-// applied to its cvar and saved to dead_or_alive_4.toml with doa4::SaveTomlKey. The game keeps running while
+// remap, keyboard binds), Photo, Extras (unlocks, game tweaks, physics) and Online (hosting and joining a friend).
+// Every setting is applied to its cvar and saved to dead_or_alive_4.toml with doa4::SaveTomlKey; the Extras tab's
+// "Age:" box and slider are saved together with doa4::SaveTomlKeys (SaveBustSetting). The game keeps running while
 // the menu is open; its input is blocked (DeadOrAlive4App::OnBlocksGuestInput),
 // so the game sees an untouched controller and keyboard.
 //
@@ -30,6 +31,7 @@
 #include "doa4_online_view.h"
 #include "doa4_photo_service.h"
 #include "doa4_suits_import_flow.h"
+#include "doa4_suits_bust.h"
 #include "doa4_tweaks.h"
 
 namespace rex::input {
@@ -51,6 +53,7 @@ void AddMenuFont(ImFontAtlas* atlas);
 
 struct MenuHost {
   rex::ui::Window* window = nullptr;
+  void* dialog_owner = nullptr;  // the owner of the dialogs the menu opens: the HWND, or the SDL_Window outside Windows
   std::filesystem::path config_path;  // <exe dir>/dead_or_alive_4.toml
   int running_scale = 1;              // resolution_scale the game started with
   // resolution_scale saved for the next start; owned by the app so it survives
@@ -63,6 +66,9 @@ struct MenuHost {
   std::string* saved_speakers = nullptr;
   // The runtime's input system, or null (before the runtime exists).
   std::function<rex::input::InputSystem*()> input;
+  // Called by SetAndSave after it wrote `key = value_literal` to config_path (Task 2b): the app keeps the player's own
+  // controller saves so a netplay session's config restore (CheckConfigUnchanged) puts them back. May be empty.
+  std::function<void(std::string_view key, std::string_view value_literal)> note_saved;
   // Runs `fn` on the UI thread after the current frame: window changes and
   // closing the menu must not happen while the menu is drawing.
   std::function<void(std::function<void()> fn)> defer;
@@ -84,6 +90,10 @@ struct MenuHost {
   // stay wrong. The saved setting is the cvar doa4_alpha152, which her box changes; while the two differ the tab says
   // "Applies after a restart" (tweaks::RestartNoteFor). Unset reads as "not loaded yet".
   std::function<std::optional<bool>()> running_alpha152;
+  // The extras copies (doa4_extras_copies.h): the two extra-costume boxes as the start-up build read them (bit 0 Helena's
+  // opera dress, bit 1 Kokoro's kimonos: Built::boxes_at_start), or -1 until the build has run. A getter for the same
+  // reason as running_alpha152. Unset reads as -1. (Task 10 draws the restart note from it.)
+  std::function<int()> extras_copies_at_start;
   tweaks::ProtectFn protect;
   // DOAX2 swimsuits: the import's one-line status, and each suit not loaded with why.
   std::string suits_summary;
@@ -201,6 +211,13 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   // Saves `name` first; only on success sets the cvar. Failures go to
   // status_ and leave the running game as it was. Returns whether it saved.
   bool SaveThenSet(std::string_view name, std::string_view value, bool quote);
+  // The Extras tab's "Age:" box and slider, the menu's only writers of doa4_bust_age_on and doa4_bust_age.
+  // SetBustSetting sets doa4_bust_age_on, then doa4_bust_age, live (the hook reads the age, then the box, so no frame
+  // sees the new age with the old box). A refused set goes to status_.
+  void SetBustSetting(suits::bust::AgeSetting s);
+  // Saves both keys in one write (SaveTomlKeys); only on success calls SetBustSetting. A failed save goes to status_
+  // and sets nothing.
+  void SaveBustSetting(suits::bust::AgeSetting s);
   void StartPadListen(size_t row, const rex::input::X_INPUT_GAMEPAD* pad);
   void PollPadListen(const rex::input::X_INPUT_GAMEPAD& pad);
   void AssignPad(size_t target, size_t source);
@@ -222,6 +239,9 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   bool pad_connected_ = false;  // last non-busy GetRawState answer for slot_
   double next_save_poll_ = 0.0;  // ImGui time of the next "has the game saved?" check
   bool wipe_armed_ = false;      // the first press of "Wipe unlocks..." happened
+  // The Physics block's np::SessionBust(), asked once per opening (the dialog is per opening): the session's values
+  // are fixed once it starts, and SessionBust logs a malformed value at every call. Unset until the Extras tab draws.
+  std::optional<std::optional<suits::bust::AgeSetting>> session_bust_;
   display::ExclusiveModesCache own_exclusive_modes_;  // used only without host_.exclusive_modes
   bool exclusive_modes_first_frame_ = true;  // this opening's first drawn frame is still to come (the dialog is per opening)
   // A build was started in this opening (queued on host_.defer; whatever its outcome, the only one this opening: a failed

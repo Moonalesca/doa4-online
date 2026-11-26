@@ -293,7 +293,8 @@ static void TestEventLine() {
 
 static void TestLocks() {
   const Control all[] = {Control::kExtras,   Control::kVideoRestart, Control::kAudioRestart,
-                         Control::kLanguage, Control::kGameChange,   Control::kUpdateRestart};
+                         Control::kLanguage, Control::kGameChange,   Control::kUpdateRestart,
+                         Control::kGpuUploads};
   for (const Control c : all) {
     CHECK(LockedInSession(c, true));
     CHECK(!LockedInSession(c, false));
@@ -315,12 +316,13 @@ static void TestLocks() {
   }
   CHECK(Refuse(Control::kExtras, true, "a", nullptr, {}));  // null status and empty log are allowed
   CHECK_EQ(LockedLine(true),
-           "[doa4][NET] menu: locked in session: extras=1 video_restart=1 audio_restart=1 language=1 game_change=1");
+           "[doa4][NET] menu: locked in session: extras=1 video_restart=1 audio_restart=1 language=1 game_change=1 "
+           "gpu_uploads=1");
   CHECK_EQ(LockedLine(false), "");
 }
 
 // Fix round M2: one notion of "locked" - in a session, or the lobby is Starting / Restarting - and the input delay, the
-// six controls and the tab's session note all follow it.
+// seven controls and the tab's session note all follow it.
 static void TestSessionLocks() {
   const State all[] = {State::kOffline,    State::kHosting,    State::kConnecting, State::kConnected,
                        State::kStarting,   State::kRestarting, State::kInSession};
@@ -336,7 +338,7 @@ static void TestSessionLocks() {
         // the input delay and the controls read the same answer
         CHECK(Describe(in).delay_enabled == !SessionLocks(in));
         for (const Control c : {Control::kExtras, Control::kVideoRestart, Control::kAudioRestart, Control::kLanguage,
-                                Control::kGameChange, Control::kUpdateRestart}) {
+                                Control::kGameChange, Control::kUpdateRestart, Control::kGpuUploads}) {
           CHECK(LockedInSession(c, SessionLocks(in)) == want);
         }
         // the language dropdown is locked exactly when the video "Restart now" is, in every row of this table
@@ -356,7 +358,7 @@ static void TestSessionLocks() {
   In s;
   s.in_session = true;
   CHECK(SessionLocks(s));
-  // a Starting lobby locks the six controls
+  // a Starting lobby locks the seven controls
   CHECK(LockedInSession(Control::kExtras, SessionLocks(Open(State::kStarting, true))));
   CHECK(!LockedInSession(Control::kExtras, SessionLocks(Open(State::kHosting, true))));
 }
@@ -403,6 +405,71 @@ static void TestBanner() {
   // an ending wins over a hold that was still showing
   CHECK_EQ(BannerText(true, Ending::kLost), BannerText(false, Ending::kLost));
   CHECK(BannerText(true, Ending::kLeft) != "Waiting for the other player...");
+  // lockstep port B3 (design section 6, final texts): this PC could not keep worker mode 4's order, or the other PC could not
+  CHECK_EQ(BannerText(false, Ending::kWorkerOrder),
+           "This PC could not keep the session's timing. The session ended; both games restart.");
+  CHECK_EQ(BannerText(false, Ending::kPeerWorkerOrder),
+           "The other player's PC could not keep the session's timing. The session ended; both games restart.");
+  CHECK(BannerText(false, Ending::kWorkerOrder) != BannerText(false, Ending::kPeerWorkerOrder));
+  CHECK_EQ(BannerText(true, Ending::kWorkerOrder), BannerText(false, Ending::kWorkerOrder));  // wins over a hold
+  CHECK(PeerLeftEnding(4, -1, false) == Ending::kPeerWorkerOrder);   // wire::LeaveReason::kWorkerOrder, every frame
+  CHECK(PeerLeftEnding(4, 0, false) == Ending::kPeerWorkerOrder);
+  CHECK(PeerLeftEnding(4, 100, false) == Ending::kPeerWorkerOrder);
+  CHECK(PeerLeftEnding(4, 0, true) == Ending::kPeerNotStarted);      // refused still wins
+  CHECK(PeerLeftEnding(5, 100, false) == Ending::kPeerLeft);         // the next number is still "anything else"
+}
+
+// The reason of an internal end on THIS PC (the session was ended here, np::Abort: this PC cannot build the costume
+// tables, or its port did not open) is shown in this PC's banner. Every other ending keeps its text whatever reason is
+// handed in: the other PC's banner never has one. Each call is a statement of its own; each row names what it excludes.
+static void TestBannerReason() {
+  std::printf("-- TestBannerReason\n");
+  const std::string reason = "colour costumes: this PC cannot build the 0.3.8 costume tables: a cause; check the game "
+                             "files (chrthree.afs) and restart";
+  // The internal end with a reason. Excludes: the reason dropped (the text without one).
+  {
+    const std::string got = BannerText(false, Ending::kInternal, "could not open UDP port 7200");
+    CHECK_EQ(got, "The session ended: could not open UDP port 7200. Both games restart.");
+  }
+  {
+    const std::string got = BannerText(false, Ending::kInternal, reason);
+    CHECK_EQ(got, "The session ended: " + reason + ". Both games restart.");
+  }
+  // The internal end with an empty reason, and with none given, is the text it always was. Excludes: an empty
+  // reason printed ("The session ended: . Both games restart.").
+  {
+    const std::string got = BannerText(false, Ending::kInternal, "");
+    CHECK_EQ(got, "The session ended unexpectedly; both games restart.");
+  }
+  {
+    const std::string got = BannerText(false, Ending::kInternal);
+    CHECK_EQ(got, "The session ended unexpectedly; both games restart.");
+  }
+  // Other endings with a reason handed in keep their text. Excludes: the reason shown for every ending.
+  {
+    const std::string got = BannerText(false, Ending::kLost, reason);
+    CHECK_EQ(got, "The other player stopped responding. The session ended; both games restart.");
+  }
+  {
+    const std::string got = BannerText(false, Ending::kPeerLeft, reason);  // what the other PC shows
+    CHECK_EQ(got, "The other player left the session.");
+  }
+  {
+    const std::string got = BannerText(false, Ending::kDesync, reason);
+    CHECK_EQ(got, "The games went out of sync. The session ended; both games restart.");
+  }
+  // No ending: a reason alone shows nothing, and a hold stays a hold. Excludes: the reason shown without an end.
+  {
+    const std::string none = BannerText(false, Ending::kNone, reason);
+    const std::string hold = BannerText(true, Ending::kNone, reason);
+    CHECK_EQ(none, "");
+    CHECK_EQ(hold, "Waiting for the other player...");
+  }
+  // The ending wins over a hold with a reason as without one.
+  {
+    const std::string held = BannerText(true, Ending::kInternal, reason);
+    CHECK_EQ(held, "The session ended: " + reason + ". Both games restart.");
+  }
 }
 
 static void TestTabLogLine() {
@@ -744,6 +811,7 @@ int main() {
   TestNeedsBuildId();
   TestSessionNote();
   TestBanner();
+  TestBannerReason();
   TestTabLogLine();
   TestUpdateButton();
   TestUpdateLocksJoinHost();

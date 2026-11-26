@@ -1,5 +1,189 @@
 # Changelog
 
+## 0.3.8 (2026-11-24)
+
+### New
+- **No AVX2 needed any more (issue #18).** The game now runs on CPUs with SSE4.2 (Intel Core from 2008 / AMD FX from 2011). Tested by a player on an AMD FX-8350. About 1 % more CPU on newer CPUs.
+- **Heavy stages under Linux/Proton: less time in a memory call.** On Safari and the Experimental Playground the
+  game changes the protection of its animation buffers about 170 to 190 times a frame. Under Proton each of those
+  calls cost 37 to 39 microseconds on a tester's PC (about 2.4 on the developer's Windows PC). The game now skips
+  the host's part of the call where the host's protection would not change or would only become stricter. In the
+  tester's runs (on a test build with the same change) the main thread's
+  wait for the background jobs fell from 12.7 to 8.8 ms a frame on Safari and from 14.0 to 10.7 ms on the
+  Playground; the game's state was identical with the change off and on. On Windows the call was already cheap.
+  If anything misbehaves, `cheap_physical_protect = false` in `dead_or_alive_4.toml` goes back to 0.3.7's
+  behaviour.
+- **Turn controller vibration off** ([issue #25](https://github.com/dwreckgg/doa4-online/issues/25)). Esc menu >
+  Controls: under Player 1 to 4, a "Vibration" box for each controller slot (on by default). Off means that pad never
+  rumbles; unticking it during a rumble stops it at once. It is your own setting: online, the other player's game is
+  not affected.
+- **Colour costumes for Alpha-152 and Spartan-458** ([issue #13](https://github.com/dwreckgg/doa4-online/issues/13)).
+  Alpha-152: COS. 2 red (it was a copy of COS. 1), COS. 3 blue and COS. 4 lilac. Spartan-458: COS. 8 Halo 3 pink,
+  COS. 9 Halo 3 orchid, COS. 10 Halo 2 orange and COS. 11 Halo 2 cyan, after her seven own costumes. No game data is
+  in the release: at the first start the game makes them from your own DOA4 files (about a second, while the window
+  title says "Preparing colour costumes") into a `colour_costumes` folder in your saves folder, about 86 MB. They are
+  in every online session, for both players. A PC that could not make one shows a stand-in for it and still plays
+  the same match.
+  **These colours are not final, and feedback is welcome.** None of these costumes are meant to stay exactly as they
+  are in this release; they are open to change. Alpha-152's colours are based on her costume colours in DOA
+  Dimensions, but her costume there is less transparent than in this game, which changes how the colours look, so
+  they may not carry over as well as hoped.
+  Tell us what you think of the Alpha-152 and Spartan-458 colours on the subreddit
+  [r/doa4online](https://www.reddit.com/r/doa4online) or on
+  [issue #13](https://github.com/dwreckgg/doa4-online/issues/13), the request for more Alpha-152 colours.
+- **"Vanilla DoA4 content only"** (Esc menu > Extras, at the top). While it is on (it applies after a restart), the
+  costume select screen leaves out the colour costumes and the DOAX2 swimsuits, and the swimsuit import is off.
+  Nothing is deleted, and the game tweaks, the extra costumes and the "Age:" box follow their own boxes as before. It
+  only changes the game you start: an online session ignores it, and it is not sent to the other player.
+- **Extras costumes: proper reflections and shadows.** Helena's opera dress and Kokoro's pink and blue kimonos
+  (unlocked in the Esc menu's Extras tab) showed a plain stand-in body in stage reflections (the DOATEC Great Hall
+  glass, the Waterfall Valley water), and their shadows had no long skirt or sleeves. At start-up the game now builds
+  proper reflection and shadow copies of these three costumes from your own DOA4 files (no game data is in the
+  release). They are built only at start-up, so the Extras tab now says so under those boxes and shows a "Restart
+  now" button after you tick one. If a selected costume's copies could not be built or installed, a match with them
+  (online, record or replay) is refused with a message saying so, instead of starting with a picture that differs
+  between the players; untick the extra-costume boxes (online: on the host) or check the game files, then restart.
+- **"Age:" box and slider for breast movement** (Esc menu > Extras > Physics). Off (the default) is retail DOA4; on,
+  the slider sets the movement for every costume from 1 to 99, and 18 is retail. It takes effect at once. Online, the
+  host's box and age are used for both players. It replaces the "Full DOAX2 breast movement" box, whose old setting is
+  not carried over: the "Age:" box starts off.
+
+### Fixed
+- **Linux/Proton: no black screen at start-up** ([issue #12](https://github.com/dwreckgg/doa4-online/issues/12)).
+  Outside an online session the game opens UDP port 1000 at start. Linux refuses that port to a normal user, and the
+  game then waited on it forever. It now closes that port when the system refuses it, so the game starts under
+  Proton without the `net.ipv4.ip_unprivileged_port_start` workaround. A player confirmed it under GE-Proton11-6. On
+  Windows, where the port is free, nothing changes.
+- **Controller settings changed during an online session are kept.** Button remaps, the keyboard keys, "Use keyboard
+  as controller" and the new vibration boxes, changed in the Esc menu's Controls tab while playing online, were put
+  back to what they were when the session ended. They are your own settings and now stay. Everything the host's
+  game decides for the session is still never saved into your settings.
+- **Story mode fades: no half-second still picture** ([issue #23](https://github.com/dwreckgg/doa4-online/issues/23)).
+  The cross-fade after YOU LOSE / CONTINUE? (and other fades drawn the same way) now fades into the next round
+  instead of holding the old picture for about half a second and then cutting. If a picture looks wrong,
+  `d3d12_constant_alpha_blend_factor = false` in `dead_or_alive_4.toml` draws as 0.3.7 did.
+- **Online Tag matches: no false "desync" at the character select.** When the second fighters were picked, the
+  online check could end the session as a desync although both games were in step: a drawing pointer of the menus,
+  which can differ for a few frames with each PC's loading speed, was part of the check. It is left out now, like
+  the other drawing and timing values. Tested with four online Tag sessions that hit the old cause.
+- **Experimental Playground: no seam through the raptors.** The small raptors on the
+  Playground were cut by a vertical seam at the middle of the screen, and the left half could jump to another pose.
+  The game draws each frame in two halves, and the emulated GPU read the creatures' pose data while the game was
+  already writing the next frame's. It now reads a copy of that data taken when the frame was handed over. The
+  game's state is the same with the fix on and off; online, the host's setting is used for both players. If
+  anything looks wrong, `gpu_submit_snapshot = false` in `dead_or_alive_4.toml` draws as 0.3.7 did.
+- Native Linux: the 3D picture, the PRESS START bar and a missing-library start-up error fixed (rynoster,
+  Dwreckgg/rexglue-sdk#1).
+
+### Notes
+- Both players need 0.3.8: it does not connect to 0.3.7.
+- Linux: players report that the Windows build works under Proton, offline and online, including online with players
+  on Windows. Linux is still not officially supported.
+- The source now also builds as a native Linux program, for people who build it themselves (steps:
+  [docs/BUILDING.md, section 12](https://github.com/dwreckgg/doa4-online/blob/main/docs/BUILDING.md#12-native-linux-build));
+  there is no Linux download. Online, a self-built game only joins the same self-built game, so Proton stays the way
+  to play with everyone else.
+
+## 0.3.7 (2026-11-19)
+
+### New
+- **A faster build of the game (profile-guided optimisation).** The game is now compiled with a profile of how it
+  actually runs: four scripted fights were played on an instrumented build, and the compiler used what they recorded
+  to lay out and inline the code that runs most. On the developer's PC, over seven scripted fights on a development
+  build (four of them the training fights, three not), the main thread's work per frame took 1.8 to 5.7 % less CPU
+  time on all seven, and the game's background jobs 0.8 to 6.2 % less on six of seven (the seventh unchanged). This
+  release's own build, checked on two of those fights: 3.4 and 4.5 % less for the main thread, 1.0 and 3.8 % less
+  for the background jobs. It is CPU time saved each frame; how much of it shows as frame rate depends on the PC (most
+  where the processor is the slow part). Parts of the game no training fight plays (story, menus, other characters)
+  are compiled as before. How the profile is made: `docs/PGO.md`.
+- **One frame less input lag with a pad.** The game now reads the pads just before it uses them, instead of using
+  what was read up to one frame earlier. On the developer's PC with four different pads (Xbox One S, 8BitDo in
+  XInput mode, Switch Pro and a hitbox), the time from a press to the game's read fell from about 16.6 ms to under
+  0.1 ms. That frame counts online too, at any distance: it is the
+  same as one frame less input delay. The automatic input delay adds a frame for about every 33 ms of round-trip
+  ping, so a connection one step farther away now feels about as responsive as the nearer one did in 0.3.6. If
+  anything feels wrong with a pad, `pad_fresh_read = false` in `dead_or_alive_4.toml` goes back to 0.3.6's
+  behaviour. Thanks to [Project Slippi](https://github.com/project-slippi/Ishiiruka) and Arte
+  ([JulienBernard3383279](https://github.com/JulienBernard3383279)): this fix was found by checking Slippi 3.7.0's
+  "input suggestions" (Arte's "subframe rollback" idea) against this game. The change itself is a different one:
+  Slippi sends mid-frame inputs to the other player, this reads your own pad fresh. No code was taken.
+- **Intel graphics: playable menus** ([issue #21](https://github.com/dwreckgg/doa4-online/issues/21)). On Intel GPUs
+  the game now uses its faster drawing mode, with a fix for an Intel driver problem that left half the screen black
+  in that mode. If anything looks wrong on an Intel GPU, `d3d12_clear_depth_via_drawing_intel = false` in
+  `dead_or_alive_4.toml` goes back to 0.3.6's behaviour.
+
+### Fixed
+- Savanna Safari: slits could show through the buffaloes
+  ([issue #10](https://github.com/dwreckgg/doa4-online/issues/10)).
+
+### Notes
+- Both players need 0.3.7: it does not connect to 0.3.6.
+
+## 0.3.6 (2026-11-18)
+
+### New
+- **Online: the game's background jobs run side by side.** An online session used to run the game's 25 job workers
+  (the threads that do cloth and other per-frame work) one at a time, and the game waited for them every frame. They now run
+  in two lanes side by side, in one fixed order that both PCs follow, so both games still compute the same fight. On
+  the developer's PC, in tests on a development build of the same order, the game's wait for the workers fell from
+  1.8 to 7.7 ms a frame to 1.4 to 2.7 ms. It has not been measured on a slower PC yet: reports welcome. The host can
+  go back to 0.3.5's order for a session with `netplay_worker_order = "serial"` in `dead_or_alive_4.toml`.
+- **Batch GPU uploads.** The Esc menu's Game tab has a **Batch GPU uploads (for slower graphics cards)** checkbox
+  under **Performance**. It is off by default. It can raise the frame rate when the graphics card is the slow part;
+  as a side effect, hair and other moving parts can be drawn one frame late now and then. Online, the host's choice
+  is used for both players. On the developer's PC, in tests on a development build of the same change over four
+  scripted fights, the graphics card's work fell from 3.4 to 4.5 ms a frame to 1.7 to 2.2 ms (37 to 52 % less): the
+  same data goes up in 6 to 23 times fewer uploads, the main thread's cost did not get worse, and every fight came out
+  the same as without it. That PC's graphics card was far from its limit, so it shows no frame-rate change there;
+  the gain on a slower graphics card has not been measured yet. **If an earlier version ran slowly for you because
+  of the graphics card (high GPU usage, a low frame rate), please turn it on and tell us how it goes in
+  [issue #20](https://github.com/dwreckgg/doa4-online/issues/20)**: your graphics card, the frame rate with it off
+  and on, and anything that looks wrong.
+
+### Fixed
+- Kyoto in Bloom (day and night): after a fall into the canal, the water could stay flat and streaked for the rest of
+  the fight, mostly on the first starts while the shader cache was still empty. The game now prepares each effect
+  before drawing it; the cost is a short hitch the first time an effect is drawn, until the shader cache holds it.
+- Online: when a session ended right at its start, before the other player's game had connected, the other player's
+  game waited a minute and then said the other player did not connect. It is now told at once, and both games
+  restart.
+
+### Notes
+- Online: a new message, "This PC could not keep the session's timing. The session ended; both games restart." (and
+  "The other player's PC could not keep the session's timing. ..." on the other PC). It shows when one PC falls more
+  than 8 seconds behind in one frame, for example during a virus scan or another heavy program, and ends the session
+  cleanly before the games could go out of sync. A hitch longer than 10 seconds can show "The other player stopped
+  responding" on the other PC instead.
+- Both players need 0.3.6: it does not connect to 0.3.5.
+
+## 0.3.5 (2026-11-17)
+
+### New
+- **Volume slider.** The Esc menu's Game tab has a **Volume** slider (0 to 200 %, 100 % by default) with a Reset
+  button. It sets the game's overall loudness on your PC only and acts at once. A volume changed during an online
+  session is kept until the game closes. (issue #16)
+- **Online matches start on the same rules for everyone.** Every online session now starts with the life gauge at
+  its largest setting, Single matches at first to 3 rounds with a 60 second time limit, and Tag matches at 99 seconds.
+  These are starting values only: they can still be changed in the game's Settings during the session. Your own saved
+  settings are never changed.
+
+### Fixed
+- Game audio was too quiet. On stereo output (speakers or headphones) the game is now about 8 dB louder, 2.5 times
+  the old level. 5.1 surround output is unchanged. (issue #16)
+- The "Select a Device" pop-up on the first start showed "?" characters in place of its text, and the mouse pointer
+  was hidden. The text is readable now and the pointer shows while the pop-up is open. The pop-up is in English in
+  every game language.
+- Online: the joining player pressing START on the title screen at the start of a session froze both games. The
+  joining player's controller is now ignored on the title screen and before it; the host presses START.
+
+### Notes
+- There is now a subreddit, https://www.reddit.com/r/doa4online, for sharing feedback and finding other players to
+  play with online. Bugs still go to the GitHub Issues page: https://github.com/dwreckgg/doa4-online/issues
+- Online: when a session returns to the title screen later on, a press by the joining player in the instant the title
+  appears can still open the menu in the host's place. Nothing freezes.
+- The log now has a line at start-up with the processor's name, its cores and threads, and the PC's memory. It helps
+  with slowdown reports.
+
 ## 0.3.4 (2026-11-12)
 
 ### New

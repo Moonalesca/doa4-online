@@ -221,11 +221,11 @@ def my_build_id():
 
 
 def refusal_text(kind, group=""):
-    """The lobby's real texts. build: MismatchAdvice, np_rules.cpp:551-566 (the "self-built exe" variant; the others: "...they need
+    """The lobby's real texts. build: MismatchAdvice, np_rules.cpp:568-592 (the "self-built exe" variant; the others: "...they need
     the newest release...", "...the other player runs a self-built exe...", "You have an older release (...)", "The other
     player has an older release (...)", "Both games say the same version (...) but the builds differ: ..."); files: Judge,
-    np_rules.cpp:612-617; busy: Judge, np_rules.cpp:591."""
-    return {"build": "You run a self-built exe: both of you should use the latest release (press Check for Updates).",
+    np_rules.cpp:633-643; busy: Judge, np_rules.cpp:617."""
+    return {"build": "You run a self-built exe: both of you should use the latest release (press Check for Updates), or the same native Linux build.",
             "files": f"The game files differ ({group or 'disc'}): both players need the same game files.",
             "busy": "The host is already in an online session."}[kind]
 
@@ -391,7 +391,7 @@ def lobby(ctl):
         time.sleep(0.1)
 
 
-REAL_REGIONS = {"none": "game_obj,netmatch,pad_entries,pad_mgr,task_slots,mt_833F7600,mt_8357B5C0,mt_83420020,mt_8321B198,frame_ctr",
+REAL_REGIONS = {"none": "game_obj,netmatch,pad_entries,pad_mgr,task_slots,mt_833F7600,mt_8357B5C0,mt_83420020,mt_8321B198,frame_ctr,fight_state,side0,side1",
                 "mixed": "netmatch,pad_entries,pad_mgr,task_slots,mt_833F7600,mt_83420020,mt_8321B198,frame_ctr,cache_flag,fight_state,side0,side1"}
 REAL_REGIONS["same"] = REAL_REGIONS["none"]
 
@@ -610,6 +610,19 @@ def session(ctl):
             f.write(dump)
     elif end == "lost":
         reason = "left"  # nobody went away: an ordinary end
+    elif end == "worker-order":
+        # lockstep port B3: worker mode 4's end request ended this copy's session at the frame hook. np_session.cpp EndOnline's line
+        # "session end: " + EndText(r.end) + " (" + r.why + ")" with np_live.cpp EndText(kWorkerOrder), then the terminal line with
+        # TerminalReason(kWorkerOrder)
+        reason = "worker order"
+        cause = os.environ.get("FAKE_ONLINE_WORKER_CAUSE", "a worker was inside a section at the frame hook")
+        log.write("session end: " + "the worker order could not be kept" + " (" + cause + ")\n")
+    elif end == "peer-leave":
+        # the other copy's Leave ended this one: np_live.cpp's why "the other player left at frame %d (%s)" (ReasonText of the Leave's
+        # reason; PEER_REASON names it, default worker order), in np_session.cpp EndOnline's "session end: " + EndText + " (" + why + ")"
+        why = "the other player left at frame %d (%s)" % (frame, os.environ.get("FAKE_ONLINE_PEER_REASON", "worker order"))
+        log.write("session end: " + "peer left" + " (" + why + ")\n")
+        reason = "peer left"
     write_digest(os.path.join(sess, "digest.d4d"), frame, diverge)
     fake_game.write_sweep(os.path.join(sess, "sweep.d4s"), frame)
     fake_game.write_counters(os.path.join(sess, "counters.d4k"), frame, os.environ.get("FAKE_ONLINE_FALLBACK") == "1", False)

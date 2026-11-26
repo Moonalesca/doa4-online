@@ -37,10 +37,13 @@
 #include <vector>
 
 #include "../../src/doa4_language.h"
+#include "../../src/doa4_suits_bust.h"
 #include "../../src/doa4_tweaks.h"
+#include "../../src/doa4_vanilla.h"
 
 namespace ho = doa4::np::handoff;
 namespace lang = doa4::language;
+namespace bust = doa4::suits::bust;
 namespace rules = doa4::np::rules;
 using Bytes = std::vector<uint8_t>;
 
@@ -125,7 +128,7 @@ static const char* const kSdkNames[] = {
     "vsync", "readback_resolve", "readback_resolve_half_pixel_offset", "readback_memexport",
     "readback_memexport_fast", "d3d12_readback_resolve", "d3d12_readback_memexport", "vulkan_readback_resolve",
     "vulkan_readback_memexport", "query_occlusion_fake_sample_count", "occlusion_query_enable", "clear_memory_page_state",
-    "async_shader_compilation", "audio_maxqframes",
+    "gpu_upload_prefetch", "gpu_submit_snapshot", "async_shader_compilation", "audio_maxqframes",
 };
 struct NotCarried {
   const char* name;
@@ -135,16 +138,22 @@ static const NotCarried kSdkNotCarried[] = {
     {"anisotropic_override", "gpu-render"},
     {"audio_mute", "audio-out"},
     {"audio_speakers", "audio-out"},
+    {"audio_volume", "audio-out"},
     {"backward_scan_limit", "codegen"},
     {"cache_path", "path"},
+    {"cheap_physical_protect", "memory"},  // 0.3.8: host memory protection calls only (game state byte-identical off and on); first of its group
     {"d3d12_adapter", "gpu-backend"},
     {"d3d12_allow_variable_refresh_rate_and_tearing", "present"},
     {"d3d12_bindless", "gpu-budget"},
     {"d3d12_break_on_error", "gpu-backend"},
     {"d3d12_break_on_warning", "gpu-backend"},
+    {"d3d12_clear_depth_via_drawing", "gpu-backend"},
+    {"d3d12_clear_depth_via_drawing_intel", "gpu-backend"},
+    {"d3d12_constant_alpha_blend_factor", "gpu-render"},  // 0.3.8: picture only (blend factor of constant-alpha draws); resolved pixels can reach guest memory (readback_resolve=some), no game logic known to read them
     {"d3d12_debug", "gpu-backend"},
     {"d3d12_dxbc_disasm", "log"},
     {"d3d12_dxbc_disasm_dxilconv", "log"},
+    {"d3d12_gpu_timing", "log"},  // GPU transfer trial: only logs the per-frame GPU time line
     {"d3d12_pipeline_creation_threads", "gpu-budget"},
     {"d3d12_queue_priority", "gpu-backend"},
     {"d3d12_submit_on_primary_buffer_end", "gpu-budget"},
@@ -177,6 +186,8 @@ static const NotCarried kSdkNotCarried[] = {
     {"gpu_3d_to_2d_texture", "gpu-render"},
     {"gpu_allow_invalid_fetch_constants", "gpu-render"},
     {"gpu_debug_markers", "log"},
+    {"gpu_refresh_stretch_ms", "gpu-budget"},  // N2 probe: host-timing test switch, default 0; its run computed records equal to the run without it
+    {"gpu_submit_snapshot_check", "log"},  // submit snapshot diagnostic: counts and logs only
     {"guide_button", "input"},
     {"half_pixel_offset", "gpu-render"},
     {"headless", "excluded"},
@@ -231,11 +242,17 @@ static const NotCarried kSdkNotCarried[] = {
     {"native_stencil_value_output", "gpu-backend"},
     {"native_stencil_value_output_d3d12_intel", "gpu-backend"},
     {"non_seamless_cube_map", "gpu-render"},
+    {"pad_fresh_read", "input"},
     {"pad_remap_p1", "input"},
     {"pad_remap_p2", "input"},
     {"pad_remap_p3", "input"},
     {"pad_remap_p4", "input"},
+    {"pad_vibration_p1", "input"},
+    {"pad_vibration_p2", "input"},
+    {"pad_vibration_p3", "input"},
+    {"pad_vibration_p4", "input"},
     {"perf_log_csv", "log"},
+    {"physical_protect_timing", "log"},  // 0.3.8: only logs the physical protect stats line
     {"pre_mask_resolve_l2_block", "gpu-render"},
     {"present_allow_overscan_cutoff", "present"},
     {"present_before_vblank_wait", "present"},  // Task 8: host present timing only (the guest's order is unchanged)
@@ -268,6 +285,7 @@ static const NotCarried kSdkNotCarried[] = {
     {"update_data_root", "path"},
     {"use_fuzzy_alpha_epsilon", "gpu-render"},
     {"user_data_root", "path"},
+    {"video_driver", "window"},
     {"vulkan_allow_present_mode_fifo_relaxed", "present"},
     {"vulkan_allow_present_mode_immediate", "present"},
     {"vulkan_allow_present_mode_mailbox", "present"},
@@ -297,7 +315,9 @@ static const NotCarried kSdkNotCarried[] = {
 };
 // (Task 9 adds the Online tab's netplay_* settings: each player's own network preferences; the input delay a session
 // uses travels in the hand-off itself, not as a guest setting.)
-// doa4_suits_full_bust is carried (Task 5, kPortCarried): its rescale writes guest memory, so the two players must agree on it.
+// doa4_suits_full_bust is carried (Task 5, kPortCarried): no longer read since the "Age:" box (Part B), but kept so old
+// recordings and hand-offs, which hold its line, still apply. doa4_bust_age_on and doa4_bust_age are carried (Part B,
+// ruling A35): their rescale writes guest memory, so both PCs run the host's box and age.
 // doa4_suits_import_pending: a player's own start-up state; never carried into a session.
 // doa4_skip_intro (update G6, Task 14, ruling R50): not carried; a session skips every movie on both PCs (kMovie), and the
 // intro rule never applies in a session (doa4_intro_skip.h), so both sides are equal by construction.
@@ -308,9 +328,18 @@ static const NotCarried kSdkNotCarried[] = {
 // doa4_idle_waits (issue #4, CPU heat): not carried, host-only; it changes only the host time between the guest's own checks
 // (the loader and fence waits sleep instead of spinning), never a guest-visible value: a fight recorded with it off and with
 // it on is equal on every digest frame, sweep block and progress counter (ou_runs/cpu det_off / det_on, 2026-11-11).
+// doa4_colour_costumes_dir (colour costumes, plan D1): not carried, host-only; it names a folder on this PC, and what a
+// session reads from that folder changes texture bytes only (every colour entry is overlaid with its file or a stand-in
+// of the same size, and the table rows are compiled in), so the two PCs' tables are equal whatever each one's folder is.
 static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_import_pending", "doa4_show_fps", "doa4_skip_intro", "doa4_discord_status", "doa4_update_notice", "doa4_idle_waits", "doa4_photo_auto","doa4_photo_dir", "doa4_photo_format", "doa4_user_data",
+                                              "doa4_colour_costumes_dir",
+                                              // never sent: a lobby-only setting; a match process ignores it
+                                              "doa4_vanilla_only",
                                               "netplay_port", "netplay_delay_auto", "netplay_delay", "netplay_last_join",
-                                              "netplay_show_stats", "netplay_upnp"};
+                                              "netplay_show_stats", "netplay_upnp",
+                                              // lockstep port B3: the host's worker order; the hand-off carries its result as the
+                                              // typed byte worker_order, never the key's text
+                                              "netplay_worker_order"};
 // the trust class: carried settings whose non-default value weakens a boundary of the PC that applies it
 struct Trusted {
   const char* name;
@@ -333,12 +362,15 @@ static constexpr size_t kSdkCount = sizeof(kSdkNames) / sizeof(kSdkNames[0]);
 static constexpr size_t kSdkNotCarriedCount = sizeof(kSdkNotCarried) / sizeof(kSdkNotCarried[0]);
 static constexpr size_t kPortNotCarriedCount = sizeof(kPortNotCarried) / sizeof(kPortNotCarried[0]);
 static constexpr size_t kTrustedCount = sizeof(kTrusted) / sizeof(kTrusted[0]);
-static constexpr size_t kSdkTotal = 200;  // the distinct cvar names the SDK's src defines at that commit (+1 Task 8, +1 Task 9, +1 Task 9b, +2 Task 9c, +1 look-around Task 3 xma_trace)
+static constexpr size_t kSdkTotal = 217;  // the distinct cvar names the SDK's src defines at that commit (+1 Task 8, +1 Task 9, +1 Task 9b, +2 Task 9c, +1 audio_volume, +2 GPU trial diagnostics, +1 gpu_upload_prefetch, +1 pad_fresh_read, +2 Intel depth clear, +1 the SDL window's video_driver, +2 cheap physical protect, +1 constant-alpha blend, +4 pad vibration, +2 submit snapshot, +1 look-around Task 3 xma_trace)
 
 // The expected names: the carried list, then the Extras tweak cvars of the tweaks module.
 // The port's own carried settings beyond the tweaks: they change guest memory and are no trust matter (np_handoff.cpp
-// kPortSettings). doa4_language and doa4_subtitles (update G1): in a session both PCs boot with the host's language and subtitles.
-static const char* const kPortCarried[] = {"doa4_suits_full_bust", "doa4_language", "doa4_subtitles"};
+// kPortSettings). doa4_bust_age_on and doa4_bust_age (Part B): both PCs run the host's "Age:" box and age; the old
+// doa4_suits_full_bust stays carried so a recording that holds its line still applies. doa4_language and doa4_subtitles
+// (update G1): in a session both PCs boot with the host's language and subtitles; the pair stays last.
+static const char* const kPortCarried[] = {"doa4_suits_full_bust", "doa4_bust_age_on", "doa4_bust_age", "doa4_language",
+                                           "doa4_subtitles"};
 static constexpr size_t kPortCarriedCount = sizeof(kPortCarried) / sizeof(kPortCarried[0]);
 
 static std::vector<std::string> ExpectedNames() {
@@ -410,7 +442,7 @@ struct RawFile {
 };
 struct Raw {
   std::string magic = "D4HO";
-  uint16_t version = 3;
+  uint16_t version = 4;
   uint64_t build = 0x1122334455667788ull;
   std::string release = "netplay-v1.0.3";
   std::optional<uint16_t> release_len;
@@ -423,6 +455,7 @@ struct Raw {
   uint64_t seed = 0x0102030405060708ull;
   uint8_t suit_state = 2;
   uint8_t suit_holders = 1;  // kMixed, only the host
+  uint8_t worker_order = 1;  // serial (version 4): not the default 0, so a writer that drops the field is seen
   std::string guest = GoodText();
   std::optional<uint32_t> guest_len;
   std::optional<uint32_t> count;
@@ -448,6 +481,7 @@ static Bytes Encode(const Raw& r) {
   PutLe(&b, r.seed, 8);
   PutLe(&b, r.suit_state, 1);
   PutLe(&b, r.suit_holders, 1);
+  PutLe(&b, r.worker_order, 1);
   PutLe(&b, r.guest_len ? *r.guest_len : r.guest.size(), 4);
   PutText(&b, r.guest);
   PutLe(&b, r.count ? *r.count : r.files.size(), 4);
@@ -465,9 +499,9 @@ static Raw RawOf(std::vector<RawFile> files) {
   return r;
 }
 
-// The packed size by the documented layout: 48 fixed bytes + release + guest + per file (2 + name + 4 + data).
+// The packed size by the documented layout: 49 fixed bytes + release + guest + per file (2 + name + 4 + data).
 static size_t ExpectedSize(const ho::Handoff& h) {
-  size_t n = 48 + h.release.size() + h.guest_settings.size();
+  size_t n = 49 + h.release.size() + h.guest_settings.size();
   for (const ho::File& f : h.files) n += 2 + f.name.size() + 4 + f.data.size();
   return n;
 }
@@ -500,6 +534,7 @@ static void CheckSame(const ho::Handoff& a, const ho::Handoff& b) {
   CHECK(a.seed == b.seed);
   CHECK(a.suit_state == b.suit_state);
   CHECK(a.suit_holders == b.suit_holders);
+  CHECK(a.worker_order == b.worker_order);
   CHECK(a.guest_settings == b.guest_settings);
   CHECK(a.files.size() == b.files.size());
   for (size_t i = 0; i < a.files.size() && i < b.files.size(); ++i) {
@@ -510,7 +545,7 @@ static void CheckSame(const ho::Handoff& a, const ho::Handoff& b) {
 
 static bool IsEmpty(const ho::Handoff& h) {
   return h.build == 0 && h.release.empty() && h.role == ho::Role::kHost && h.delay == 2 && h.local_port == 0 &&
-         h.peer == rules::Endpoint{} && h.session_token == 0 && h.seed == 0 && h.guest_settings.empty() &&
+         h.peer == rules::Endpoint{} && h.session_token == 0 && h.seed == 0 && h.worker_order == 0 && h.guest_settings.empty() &&
          h.files.empty();
 }
 
@@ -535,14 +570,15 @@ static std::string UnpackRefusal(const Bytes& b) {
 // The layout, round trips, truncation
 // =====================================================================================================
 
-// Hand-derived from the documented layout (np_handoff.h), not by running Pack: "D4HO", u16 version 3, u64 build,
+// Hand-derived from the documented layout (np_handoff.h), not by running Pack: "D4HO", u16 version 4, u64 build,
 // text release "v1", u8 role 1, u8 delay 3, u16 local port 7201 (0x1C21), peer 203.0.113.7, u16 peer port 7200
-// (0x1C20), u32 token 0xCAFEF00D, u64 seed, u8 suit_state 2 (kMixed), u8 suit_holders 1 (the host), u32 guest length + the settings text (GoodText: every carried name once,
+// (0x1C20), u32 token 0xCAFEF00D, u64 seed, u8 suit_state 2 (kMixed), u8 suit_holders 1 (the host), u8 worker_order 1 (serial),
+// u32 guest length + the settings text (GoodText: every carried name once,
 // built from the pinned list), u32 file count 1, then the file: u16 name length 27 (26-byte prefix + "x"), the name,
-// u32 data length 3, 09 08 07. 86 bytes plus the text.
+// u32 data length 3, 09 08 07. 87 bytes plus the text.
 static Bytes Golden() {
   Bytes g = {0x44, 0x34, 0x48, 0x4F,                                                  // "D4HO"
-             0x03, 0x00,                                                              // version 3
+             0x04, 0x00,                                                              // version 4
              0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,                          // build
              0x02, 0x00, 0x76, 0x31,                                                  // "v1"
              0x01, 0x03,                                                              // role joiner, delay 3
@@ -553,6 +589,7 @@ static Bytes Golden() {
              0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,                          // seed
              0x02,                                                                    // suit_state kMixed
              0x01,                                                                    // suit_holders: the host
+             0x01,                                                                    // worker_order: serial
              };
   const std::string text = GoodText();  // u32 length, then the text
   for (int k = 0; k < 4; ++k) g.push_back(uint8_t(text.size() >> (8 * k)));
@@ -578,6 +615,7 @@ static ho::Handoff GoldenHandoff() {
   h.seed = 0x0102030405060708ull;
   h.suit_state = rules::SuitSession::kMixed;
   h.suit_holders = 1;
+  h.worker_order = 1;
   h.guest_settings = GoodText();
   h.files.push_back({kPre + "x", {9, 8, 7}});
   return h;
@@ -667,7 +705,7 @@ static void TestSuitState() {
 static void TestLayout() {
   Group("layout: Pack writes the documented bytes (little-endian, in the documented order)");
   const Bytes golden = Golden();
-  CHECK(golden.size() == 86 + GoodText().size());
+  CHECK(golden.size() == 87 + GoodText().size());
   CHECK(ho::Pack(GoldenHandoff()) == golden);
   CHECK(Encode([] {
           Raw r;
@@ -726,6 +764,29 @@ static void TestLayout() {
     h = base;
     h.seed ^= 0x0100000000000000ull;
     differs_only_at(h, 32, 40);
+    h = base;  // lockstep port B3: suit state 40, suit holders 41, worker order 42, then the guest length
+    h.worker_order = 0;
+    differs_only_at(h, 42, 43);
+  }
+
+  Group("layout (B3): version 4, 49 fixed bytes, the worker order byte right after the suit holders");
+  {
+    ho::Handoff h = GoldenHandoff();
+    h.suit_holders = 3;  // two different values in the two neighbouring bytes, so a swap of the two is seen
+    h.worker_order = 1;
+    const Bytes b = ho::Pack(h);
+    CHECK(b.size() > 44);
+    if (b.size() > 44) {
+      CHECK(b[4] == 0x04 && b[5] == 0x00);  // u16 version 4
+      CHECK(b[40] == 0x02);                 // suit state kMixed
+      CHECK(b[41] == 0x03);                 // suit holders 3
+      CHECK(b[42] == 0x01);                 // worker order 1 (serial)
+      const size_t guest = size_t(b[43]) | size_t(b[44]) << 8;  // the guest length follows at 43 (low 16 bits; GoodText < 64 KB)
+      CHECK(guest == h.guest_settings.size());
+    }
+    size_t variable = h.release.size() + h.guest_settings.size();
+    for (const ho::File& f : h.files) variable += 2 + f.name.size() + 4 + f.data.size();
+    CHECK(b.size() == 49 + variable);  // the fixed part: 4+2+8+2+1+1+2+4+2+4+8+1+1+1+4+4
   }
 }
 
@@ -741,6 +802,25 @@ static void TestRoundTrip() {
   CheckSame(back, h);
   CHECK(ho::Pack(back) == packed);  // canonical: packing the unpacked copy gives the same bytes
   CHECK(ho::Pack(h) == packed);     // deterministic
+
+  Group("round trip (B3): worker order 0 and 1 survive Pack, Unpack, Pack");
+  for (const uint8_t order : {uint8_t(0), uint8_t(1)}) {
+    ho::Handoff x = Full();
+    x.worker_order = order;
+    const Bytes first = ho::Pack(x);
+    ho::Handoff y = Dirty();
+    CHECK(!first.empty() && ho::Unpack(S(first), &y).empty());
+    g_ctx = "worker order " + std::to_string(order);
+    CHECK(y.worker_order == order);
+    CHECK(ho::Pack(y) == first);  // the second pack's bytes equal the first's
+  }
+  g_ctx.clear();
+  {
+    ho::Handoff zero = Full(), one = Full();
+    zero.worker_order = 0;
+    one.worker_order = 1;
+    CHECK(ho::Pack(zero) != ho::Pack(one));  // the byte is written at all
+  }
 
   Group("round trip: both roles, every delay, no files, a file with no bytes");
   for (ho::Role role : {ho::Role::kHost, ho::Role::kJoiner}) {
@@ -1051,6 +1131,60 @@ static void TestFieldLimits() {
       CHECK(UnpackRefusal(Encode(r)) == "an unknown role");
     }
   }
+
+  Group("limit (B3): worker order 0 and 1 accepted, 2 and 255 refused by Pack and by Unpack");
+  {
+    for (const int v : {0, 1, 2, 255}) {
+      g_ctx = "worker order " + std::to_string(v);
+      ho::Handoff h = Full();
+      h.worker_order = uint8_t(v);
+      CHECK(ho::Pack(h).empty() == (v > 1));  // Packable
+      Raw r;
+      r.worker_order = uint8_t(v);
+      ho::Handoff out = Dirty();
+      const std::string why = ho::Unpack(S(Encode(r)), &out);
+      if (v <= 1) {
+        CHECK(why.empty() && out.worker_order == v);
+      } else {
+        CHECK(why == "an unknown worker order");
+        CHECK(IsEmpty(out));
+      }
+    }
+    g_ctx.clear();
+  }
+  Group("limit (B3): a packed file with the worker order byte patched: to 2 refused, to 0 read as 0 (the patch's control)");
+  {
+    ho::Handoff h = GoldenHandoff();
+    h.suit_holders = 3;
+    h.worker_order = 1;
+    const Bytes packed = ho::Pack(h);
+    const size_t at = 4 + 2 + 8 + 2 + 2 + 1 + 1 + 2 + 4 + 2 + 4 + 8 + 1 + 1;  // the bytes before it, with the two-byte release text
+    CHECK(packed.size() > at);
+    if (packed.size() > at) {
+      CHECK(packed[at] == 1);
+      Bytes two = packed;
+      two[at] = 2;
+      CHECK(UnpackRefusal(two) == "an unknown worker order");
+      Bytes zero = packed;
+      zero[at] = 0;
+      ho::Handoff out = Dirty();
+      CHECK(ho::Unpack(S(zero), &out).empty());
+      CHECK(out.worker_order == 0 && out.suit_holders == 3);  // the patch reached the worker order byte and nothing else
+    }
+  }
+}
+
+// Lockstep port B3: the host's netplay_worker_order text as the hand-off's byte. Exact: the likeliest wrong versions are a
+// comparison without regard to case, one that trims spaces, and one that reads a digit.
+static void TestWorkerOrderText() {
+  Group("worker order text (B3): lanes 0, serial 1, every other text 0");
+  CHECK(ho::WorkerOrderFromText("lanes") == 0);
+  CHECK(ho::WorkerOrderFromText("serial") == 1);
+  for (const char* t : {"", "Serial", "serial ", " serial", "SERIAL", "1", "seria", "serial\n", "lanes "}) {
+    g_ctx = std::string("'") + t + "'";
+    CHECK(ho::WorkerOrderFromText(t) == 0);
+  }
+  g_ctx.clear();
 }
 
 static void TestHeaderRefusals() {
@@ -1071,7 +1205,7 @@ static void TestHeaderRefusals() {
       b[size_t(pos)] ^= 0xFF;
       CHECK(UnpackRefusal(b) == "not a session hand-off");
     }
-    for (unsigned v : {0u, 1u, 2u, 4u, 0x0100u, 0xFFFFu}) {
+    for (unsigned v : {0u, 1u, 2u, 3u, 5u, 0x0300u, 0x0400u, 0xFFFFu}) {  // B3: version 3 (before the worker order) is refused
       Raw m;
       m.version = uint16_t(v);
       g_ctx = "version " + std::to_string(v);
@@ -1538,7 +1672,7 @@ static void TestGuestNames() {
   Group("guest settings: the names are the census list, then every Extras tweak cvar, in that order");
   const std::vector<std::string>& names = ho::GuestSettingNames();
   const std::vector<std::string> want = ExpectedNames();
-  CHECK(kSdkCount == 38);
+  CHECK(kSdkCount == 40);
   CHECK(doa4::tweaks::AllTweaks().size() >= 2);
   CHECK(names.size() == want.size());
   CHECK(names == want);
@@ -1559,14 +1693,17 @@ static void TestGuestNames() {
   CHECK(uniq.count("async_shader_compilation"));  // fix round 1: a draw skipped while its pipeline is built drops readback work
   for (const doa4::tweaks::Tweak& t : doa4::tweaks::AllTweaks()) CHECK(uniq.count(t.cvar));
 
-  Group("guest settings: the list ends with the port's three, the language pair last; neither language name is in the trust class");
-  CHECK(names.size() >= 3);
-  if (names.size() >= 3) {
-    CHECK(names[names.size() - 3] == "doa4_suits_full_bust");
+  Group("guest settings: the list ends with the port's five (old full bust, the Age box, the age, the language pair last); none is in the trust class");
+  CHECK(kPortCarriedCount == 5);
+  CHECK(names.size() >= 5);
+  if (names.size() >= 5) {
+    CHECK(names[names.size() - 5] == "doa4_suits_full_bust");
+    CHECK(names[names.size() - 4] == "doa4_bust_age_on");
+    CHECK(names[names.size() - 3] == "doa4_bust_age");
     CHECK(names[names.size() - 2] == "doa4_language");
     CHECK(names[names.size() - 1] == "doa4_subtitles");
   }
-  for (const char* n : {"doa4_language", "doa4_subtitles"}) {
+  for (const char* n : {"doa4_bust_age_on", "doa4_bust_age", "doa4_language", "doa4_subtitles"}) {
     g_ctx = n;
     CHECK(!IsTrusted(n));
     bool in_module_class = false;
@@ -1590,7 +1727,9 @@ static void TestAlphaCarried() {
   CHECK(std::string(doa4::tweaks::AllTweaks()[doa4::tweaks::kAlpha152].cvar) == alpha);
   const size_t at = kSdkCount + doa4::tweaks::kAlpha152;
   CHECK(at < names.size() && names[at < names.size() ? at : 0] == alpha);
-  CHECK(names.size() >= 4 && names[names.size() >= 4 ? names.size() - 4 : 0] == alpha);  // the last tweak: right before the port's three
+  // the last tweak: right before the port's own names, located by name (the first port name), not by a count from the end
+  const size_t port_first = size_t(std::find(names.begin(), names.end(), std::string("doa4_suits_full_bust")) - names.begin());
+  CHECK(port_first >= 1 && port_first < names.size() && names[port_first >= 1 && port_first < names.size() ? port_first - 1 : 0] == alpha);
   CHECK(!IsTrusted(alpha));
   bool in_module_class = false;
   for (const ho::TrustedSetting& t : ho::TrustedSettings()) in_module_class = in_module_class || t.name == alpha;
@@ -1638,7 +1777,7 @@ static void TestAlphaCarried() {
   }
 }
 
-// The reader of a session's bust setting (np::SessionFullBust) takes it from the hand-off's text. T2.2: the likeliest wrong
+// The reader of a session's bust setting (np::SessionBust) takes it from the hand-off's text. T2.2: the likeliest wrong
 // versions are a prefix match, the first line whatever its name, and a value cut at the next '='.
 static void TestGuestSettingValue() {
   Group("guest setting value: the exact name's value, whole, from any line");
@@ -1692,7 +1831,8 @@ static void TestHostileLanguage() {
   for (const char* bad : {"42", "abc"}) {
     Group(std::string_view(bad) == "42" ? "hostile host: 42 passes the hand-off as in another carried integer, and resolves to the game's own"
                                         : "hostile host: abc passes the hand-off as in another carried integer, and resolves to the game's own");
-    for (const char* name : {"doa4_language", "doa4_subtitles", "video_mode_width"}) {
+    // Part B PB4: the Age box and age travel the same way (names and lines are checked, never values)
+    for (const char* name : {"doa4_language", "doa4_subtitles", "video_mode_width", "doa4_bust_age", "doa4_bust_age_on"}) {
       g_ctx = std::string(name) + "=" + bad;
       ho::Handoff h = Full();
       h.guest_settings = TextWith(name, bad);
@@ -1716,6 +1856,33 @@ static void TestHostileLanguage() {
     CHECK(note.find(std::string("subtitles ") + bad) != std::string::npos);
   }
   g_ctx.clear();
+  // Part B PB4: a hostile "maybe" box and "abc" age pass the hand-off unchanged too; the joiner's reader of the session
+  // value (np::SessionBust over doa4::suits::bust::SettingFromText) then runs the box off at 18 and names the value. The
+  // joiner's refusal (the SDK's bool and int parsers in SetFlagByName, ApplyGuestText's read-back, np_session.cpp) is
+  // not reachable here.
+  Group("hostile host: a maybe box and an abc age pass the hand-off unchanged; the session reader runs the box off at 18, naming them");
+  {
+    ho::Handoff h = Full();
+    std::map<std::string, std::string> m = Store();
+    m["doa4_bust_age_on"] = "maybe";
+    m["doa4_bust_age"] = "abc";
+    h.guest_settings = ExpectedText(m);
+    const Bytes b = ho::Pack(h);
+    ho::Handoff out;
+    CHECK(!b.empty());
+    CHECK(ho::Unpack(S(b), &out).empty());
+    std::map<std::string, std::string> given;
+    CHECK(ho::ApplyGuestSettings(out.guest_settings, [&](const std::string& n, const std::string& v) {
+            given[n] = v;
+            return true;
+          }).empty());
+    CHECK(Val(given, "doa4_bust_age_on") == "maybe" && Val(given, "doa4_bust_age") == "abc");
+    std::string note = "stale";
+    const bust::AgeSetting s = bust::SettingFromText(ho::GuestSettingValue(out.guest_settings, "doa4_bust_age"),
+                                                     ho::GuestSettingValue(out.guest_settings, "doa4_bust_age_on"), &note);
+    CHECK(s == (bust::AgeSetting{false, 18}));
+    CHECK(note.find("doa4_bust_age \"abc\"") != std::string::npos && note.find("doa4_bust_age_on \"maybe\"") != std::string::npos);
+  }
   Group("hostile host: a valid pair from a hand-off resolves to itself; a missing line is the game's own, silently");
   {
     std::string note = "stale";
@@ -1808,17 +1975,30 @@ static void TestReplayDefaults() {
     CHECK(filled == Filled({{"doa4_suits_full_bust", "<default of doa4_suits_full_bust>"}}));
     CHECK(ho::ApplyGuestSettings(done, record).empty());
   }
+  Group("replay defaults: a recording made before the Age box (0.3.7) gets doa4_bust_age_on and doa4_bust_age at their defaults, in list order, and applies");
+  {
+    Filled filled = {{"stale", "x"}};
+    const std::string before_age = Without(full, {"doa4_bust_age_on", "doa4_bust_age"});
+    CHECK(before_age.size() < full.size() && before_age.find("doa4_suits_full_bust=") != std::string::npos);
+    const std::string done = ho::CompleteGuestText(before_age, ho::TextSource::kReplay, default_of, &filled);
+    CHECK(filled == Filled({{"doa4_bust_age_on", "<default of doa4_bust_age_on>"}, {"doa4_bust_age", "<default of doa4_bust_age>"}}));
+    set.clear();
+    CHECK(ho::ApplyGuestSettings(done, record).empty());
+    CHECK(Val(set, "doa4_bust_age_on") == "<default of doa4_bust_age_on>" && Val(set, "doa4_bust_age") == "<default of doa4_bust_age>");
+    CHECK(Val(set, "doa4_suits_full_bust") == Val(Store(), "doa4_suits_full_bust"));  // the old line still applies as recorded
+  }
   Group("replay defaults: a replay text without a final newline is completed on new lines; its last line keeps its value");
   {
     std::string cut = old_text;
     CHECK(!cut.empty() && cut.back() == '\n');
-    cut.pop_back();  // the last recorded line (doa4_suits_full_bust) now has no newline
-    CHECK(cut.substr(cut.rfind('\n') + 1).rfind("doa4_suits_full_bust=", 0) == 0);
+    cut.pop_back();  // the last recorded line (doa4_bust_age, the last port name before the language pair) now has no newline
+    CHECK(cut.substr(cut.rfind('\n') + 1).rfind("doa4_bust_age=", 0) == 0);
     Filled filled;
     const std::string done = ho::CompleteGuestText(cut, ho::TextSource::kReplay, default_of, &filled);
     CHECK(filled.size() == 2);
     set.clear();
-    CHECK(ho::ApplyGuestSettings(done, record).empty());  // NOT "doa4_language: missing" (merged into the bust line)
+    CHECK(ho::ApplyGuestSettings(done, record).empty());  // NOT "doa4_language: missing" (merged into the age line)
+    CHECK(Val(set, "doa4_bust_age") == Val(Store(), "doa4_bust_age"));  // the unterminated last line keeps its value
     CHECK(Val(set, "doa4_suits_full_bust") == Val(Store(), "doa4_suits_full_bust"));
     CHECK(Val(set, "doa4_language") == "<default of doa4_language>");
     // nothing to fill: the text is left as it is, and its unterminated last line is refused as before
@@ -1867,6 +2047,61 @@ static void TestCapture() {
     const std::string t = ho::CaptureGuestSettings([&](const std::string&) { return std::string("1"); });
     CHECK(!t.empty());
   }
+
+  // Vanilla mode (colour generator plan Task 7, amendment r2-F9): a host whose lobby latched vanilla mode carries its OWN
+  // live values, the six boxes and the Age box on and the age 40 (vanilla mode leaves the tweaks and Age to their own
+  // boxes; it never changes the values sent).
+  // Excludes: a capture that consults vanilla::Running() and sends a vanilla view, every box off and age 18 (plan probe
+  // 4), and a vanilla mode that clears the live values (then the reader below would not return them).
+  std::printf("-- TestCapture (vanilla latched)\n");
+  Group("capture: in vanilla mode the host's live boxes and Age go out, not the vanilla view");
+  doa4::vanilla::ResetForTest();
+  doa4::vanilla::Latch(true);
+  {
+    std::map<std::string, std::string> live = Store();
+    for (const doa4::tweaks::Tweak& t : doa4::tweaks::AllTweaks()) live[t.cvar] = "true";
+    live["doa4_bust_age_on"] = "true";
+    live["doa4_bust_age"] = "40";
+    const std::string text = ho::CaptureGuestSettings([&](const std::string& n) { return Val(live, n); });
+    std::map<std::string, std::string> sent;  // the text's name=value lines, split at the first '='
+    for (size_t i = 0; i < text.size();) {
+      size_t end = text.find('\n', i);
+      if (end == std::string::npos) end = text.size();
+      const std::string line = text.substr(i, end - i);
+      const size_t eq = line.find('=');
+      if (eq != std::string::npos) sent[line.substr(0, eq)] = line.substr(eq + 1);
+      i = end + 1;
+    }
+    for (const doa4::tweaks::Tweak& t : doa4::tweaks::AllTweaks()) {
+      g_ctx = t.cvar;
+      CHECK(Val(sent, t.cvar) == "true");  // the live value; the vanilla view would be "false"
+    }
+    g_ctx.clear();
+    CHECK(Val(sent, "doa4_bust_age_on") == "true");  // not "false"
+    CHECK(Val(sent, "doa4_bust_age") == "40");       // not "18"
+    CHECK(text == ExpectedText(live));               // nothing else changed either
+  }
+  doa4::vanilla::ResetForTest();
+}
+
+// Vanilla mode's setting is never sent (design 6): it is not a carried name, and no Extras tweak is named so.
+// Excludes: the cvar added to kPortSettings or made a tweak (then a joiner would apply the host's vanilla mode to a match
+// process, which must ignore it).
+static void TestVanillaNotCarried() {
+  std::printf("-- TestVanillaNotCarried\n");
+  Group("vanilla: doa4_vanilla_only is not carried and not a tweak");
+  const std::vector<std::string>& names = ho::GuestSettingNames();
+  CHECK(!names.empty());  // the absence below is read in a list that holds names
+  CHECK(std::count(names.begin(), names.end(), std::string("doa4_vanilla_only")) == 0);
+  CHECK(std::count(names.begin(), names.end(), std::string("doa4_bust_age")) == 1);  // a positive control of the search
+  for (const doa4::tweaks::Tweak& t : doa4::tweaks::AllTweaks()) {
+    g_ctx = t.cvar;
+    CHECK(std::string(t.cvar) != "doa4_vanilla_only");
+  }
+  g_ctx.clear();
+  bool listed_not_carried = false;
+  for (const char* n : kPortNotCarried) listed_not_carried = listed_not_carried || std::string(n) == "doa4_vanilla_only";
+  CHECK(listed_not_carried);  // classified in the census as host-only (R-i)
 }
 
 static void TestApply() {
@@ -2387,6 +2622,57 @@ static std::map<std::string, CvarDef> ScanCvars(const std::filesystem::path& roo
   return defs;
 }
 
+// Task 2b: the controller keys a session keeps in the player's config (the Esc menu's Controls tab saves) are exactly
+// these 31, and every one is the player's own: not carried, family "input", never trusted. A carried or trusted key here
+// would let a host-imposed value persist after the session (carry 2b).
+static void TestSessionLocalKeys() {
+  Group("session-local keys: the Controls tab's saves, all not carried");
+  std::vector<std::string> want = {"pad_remap_p1", "pad_remap_p2", "pad_remap_p3", "pad_remap_p4",
+                                   "pad_vibration_p1", "pad_vibration_p2", "pad_vibration_p3", "pad_vibration_p4",
+                                   "mnk_mode", "mnk_user_index"};
+  for (const char* k : {"a", "b", "x", "y", "left_shoulder", "right_shoulder", "left_trigger", "right_trigger", "back",
+                        "start", "guide", "lstick_press", "rstick_press", "lstick_up", "lstick_down", "lstick_left",
+                        "lstick_right", "dpad_up", "dpad_down", "dpad_left", "dpad_right"}) {
+    want.push_back(std::string("keybind_") + k);
+  }
+  CHECK(want.size() == 31);
+  std::set<std::string> carried(kSdkNames, kSdkNames + kSdkCount);
+  for (const std::string& n : want) {
+    g_ctx = n;
+    CHECK(ho::IsSessionLocalKey(n));
+    const NotCarried* nc = nullptr;
+    for (const NotCarried& e : kSdkNotCarried) {
+      if (n == e.name) nc = &e;
+    }
+    CHECK(nc != nullptr && std::string(nc->family) == "input");
+    CHECK(!carried.count(n));
+    CHECK(!IsTrusted(n));
+  }
+  g_ctx.clear();
+  // every carried and every trusted name is refused (the whole lists, not a sample)
+  for (const std::string& n : carried) {
+    g_ctx = n;
+    CHECK(!ho::IsSessionLocalKey(n));
+  }
+  for (const Trusted& t : kTrusted) {
+    g_ctx = t.name;
+    CHECK(!ho::IsSessionLocalKey(t.name));
+  }
+  g_ctx.clear();
+  // near misses and other menu saves
+  for (const char* n : {"resolution_scale", "audio_volume", "doa4_bust_age", "mnk_sensitivity", "input_backend",
+                        "pad_fresh_read", "pad_remap_p5", "pad_vibration_p0", "keybind_", "keybind_a ", "PAD_REMAP_P1",
+                        "doa4_photo_dir", "swap_post_effect", ""}) {
+    g_ctx = n;
+    CHECK(!ho::IsSessionLocalKey(n));
+  }
+  g_ctx.clear();
+  // exactly 31 among every name the census knows
+  size_t accepted = 0;
+  for (const NotCarried& e : kSdkNotCarried) accepted += ho::IsSessionLocalKey(e.name) ? 1 : 0;
+  CHECK(accepted == 31);
+}
+
 static void TestSdkNames(const std::string& sdk_src, const std::string& port_src) {
   Group("census: every cvar the SDK and the port define is classified, every classified name is defined, the total is pinned");
   CHECK(!sdk_src.empty() && !port_src.empty());  // the runner passes --sdk-src and --port-src; a missing one is a failure, not a skip
@@ -2403,6 +2689,13 @@ static void TestSdkNames(const std::string& sdk_src, const std::string& port_src
   CHECK(sdk.count("headless"));          // defined, deliberately not carried (the session forces it)
   CHECK(port.count("doa4_tag_all_stages"));
   CHECK(!sdk.count("no_such_cvar_xyz") && !port.count("no_such_cvar_xyz"));
+  // the per-slot vibration switch (issue #25): on by default, as the game shipped; each player's own (not carried)
+  for (const char* n : {"pad_vibration_p1", "pad_vibration_p2", "pad_vibration_p3", "pad_vibration_p4"}) {
+    g_ctx = n;
+    const auto it = sdk.find(n);
+    CHECK(it != sdk.end() && it->second.default_token == "true");
+  }
+  g_ctx.clear();
 
   // the two lists: no repeats, no overlap, and together the pinned total
   std::set<std::string> carried(kSdkNames, kSdkNames + kSdkCount), not_carried;
@@ -2437,8 +2730,20 @@ static void TestSdkNames(const std::string& sdk_src, const std::string& port_src
   for (const doa4::tweaks::Tweak& t : doa4::tweaks::AllTweaks()) CHECK(port_expected.insert(t.cvar).second);
   for (const char* n : kPortCarried) CHECK(port_expected.insert(n).second);
   CHECK(port_expected.size() == kPortNotCarriedCount + doa4::tweaks::AllTweaks().size() + kPortCarriedCount);
-  CHECK(kPortCarriedCount == 3);
+  CHECK(kPortCarriedCount == 5);
   for (const char* n : kPortCarried) CHECK(!IsTrusted(n));  // carried at the host's value, not forced: no boundary of the PC
+  // Part B: a 0.3.7 recording (no Age lines) replays with the box and the age at their cvar defaults: the fill takes the
+  // default the registry prints, and the port defines them as false and 0 (box off, never saved: retail DOA4).
+  {
+    const auto def = [&](const std::string& n) { auto it = port.find(n); return it == port.end() ? std::string("<missing>") : it->second.default_token; };
+    CHECK(def("doa4_bust_age_on") == "false" && def("doa4_bust_age") == "0");
+    CHECK(def("doa4_language") == "-1");  // a positive control of the extraction on the port's integers
+    std::vector<std::pair<std::string, std::string>> filled;
+    const std::string done =
+        ho::CompleteGuestText(Without(GoodText(), {"doa4_bust_age_on", "doa4_bust_age"}), ho::TextSource::kReplay, def, &filled);
+    CHECK(done.find("\ndoa4_bust_age_on=false\n") != std::string::npos && done.find("\ndoa4_bust_age=0\n") != std::string::npos);
+    CHECK(filled.size() == 2);
+  }
   for (const auto& d : port) {
     g_ctx = d.first;
     CHECK(port_expected.count(d.first) == 1);
@@ -2450,12 +2755,13 @@ static void TestSdkNames(const std::string& sdk_src, const std::string& port_src
   g_ctx.clear();
   CHECK(port.size() == port_expected.size());
 
-  // Task 5: every test switch named DOA4_SUITS_* in the port is classified. One that changes guest state goes through
-  // np::TestSwitch, so in a session it counts only with DOA4_NP_TEST_DIR set: a player's environment cannot fork one peer. One read
-  // by a bare getenv must be on the list of switches that only log or take a picture.
+  // Task 5: every test switch named DOA4_SUITS_* or DOA4_BUST_* (Part B) in the port is classified. One that changes guest
+  // state goes through np::TestSwitch, so in a session it counts only with DOA4_NP_TEST_DIR set: a player's environment cannot
+  // fork one peer. One read by a bare getenv must be on the list of switches that only log or take a picture.
   {
     static const std::set<std::string> kGuarded = {"DOA4_SUITS_NATIVE_CLOTH_BUDGET", "DOA4_SUITS_NO_FUR_GUARD", "DOA4_SUITS_SCENE",
-                                                   "DOA4_SUITS_BUST_FLIP_S", "DOA4_SUITS_IMPORT_TEST"};
+                                                   "DOA4_SUITS_BUST_FLIP_S", "DOA4_SUITS_IMPORT_TEST",
+                                                   "DOA4_BUST_AGE_MAX"};  // the retail strongest ratio: the poses it writes are guest state
     static const std::set<std::string> kHarmless = {"DOA4_SUITS_COUNT_TRACE", "DOA4_SUITS_LABEL_TRACE", "DOA4_SUITS_TATAMI_TRACE",
                                                     "DOA4_SUITS_COMPLETE_TRACE", "DOA4_SUITS_PIN_TRACE", "DOA4_SUITS_CLOTH_TRACE",
                                                     "DOA4_SUITS_PHOTOS"};
@@ -2470,10 +2776,12 @@ static void TestSdkNames(const std::string& sdk_src, const std::string& port_src
       std::ifstream in(it->path(), std::ios::binary);
       const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
       const auto collect = [&](const std::string& call, std::set<std::string>* into) {
-        const std::string key = call + "(\"DOA4_SUITS_";
-        for (size_t at = text.find(key); at != std::string::npos; at = text.find(key, at + 1)) {
-          const size_t name = at + call.size() + 2;
-          into->insert(text.substr(name, text.find('"', name) - name));
+        for (const char* prefix : {"DOA4_SUITS_", "DOA4_BUST_"}) {
+          const std::string key = call + "(\"" + prefix;
+          for (size_t at = text.find(key); at != std::string::npos; at = text.find(key, at + 1)) {
+            const size_t name = at + call.size() + 2;
+            into->insert(text.substr(name, text.find('"', name) - name));
+          }
         }
       };
       collect("getenv", &bare);
@@ -2537,6 +2845,7 @@ int main(int argc, char** argv) {
   TestFileSizeLimit();
   TestTotalLimit();
   TestFieldLimits();
+  TestWorkerOrderText();
   TestHeaderRefusals();
   TestNameOk();
   TestNameSweeps();
@@ -2551,10 +2860,12 @@ int main(int argc, char** argv) {
   TestHostileLanguage();
   TestReplayDefaults();
   TestCapture();
+  TestVanillaNotCarried();
   TestApply();
   TestTrustClass();
   TestSettingsInHandoff();
   TestPeerAndRelease();
+  TestSessionLocalKeys();
   TestSdkNames(sdk_src, port_src);
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;

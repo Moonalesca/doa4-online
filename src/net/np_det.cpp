@@ -64,6 +64,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
@@ -76,19 +77,23 @@
 #include <rex/system/thread_state.h>
 #include <rex/system/util/object_table.h>
 #include <rex/system/xthread.h>
+#include <rex/thread.h>
 
 #include "generated/default/dead_or_alive_4_init.h"
 
 #include "../retail/rp_hash.h"
 #include "np_core.h"
 #include "np_det_internal.h"
+#include "np_det_lanes.h"
 #include "np_session.h"
 
+#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 
 extern "C" {
 REX_EXTERN(__imp__sub_82334C60);
@@ -100,10 +105,10 @@ REX_EXTERN(__imp__sub_8275AD70);
 REX_EXTERN(__imp__sub_82731790);
 // SDK netplay exports (sdk-np0 src/system/kernel_state.cpp, src/audio/audio_system.cpp,
 // src/system/xnotifylistener.cpp).
-__declspec(dllimport) void rex_overlapped_inline(int on);
-__declspec(dllimport) void rex_notify_lockstep(int on);
-__declspec(dllimport) void rex_audio_lockstep(int on);
-__declspec(dllimport) int rex_audio_worker_callback(uint64_t* index);
+REX_DLL_IMPORT void rex_overlapped_inline(int on);
+REX_DLL_IMPORT void rex_notify_lockstep(int on);
+REX_DLL_IMPORT void rex_audio_lockstep(int on);
+REX_DLL_IMPORT int rex_audio_worker_callback(uint64_t* index);
 }
 
 namespace doa4::np::det {
@@ -132,6 +137,7 @@ std::atomic<uint32_t> g_counters[kCounterCount];
 constexpr const char* kCounterNames[] = {
     "fb_worker_token", "fb_main_wait",  "fb_unranked",    "fb_loader_outside", "fb_loader_idle",
     "fb_audio_late",   "fb_spin_cap",   "fb_cri_ready",   "fb_audio_start",    "fb_reader",
+    "fb_lane_stall",   "fb_lane_end",   "fb_vsm_stand_down",
     "pr_cri_passes",   "pr_spin_steps", "pr_loader_jobs", "pr_cri_jobs",       "pr_reseeds",
     "pr_notify"};
 static_assert(std::size(kCounterNames) == kCounterCount, "one name per Counter, in enum order");
@@ -205,7 +211,8 @@ void ReaderStarted(int32_t ret, uint8_t* base) {
       auto thread = ks->object_table()->LookupObject<rex::system::XThread>(handle);
       if (thread && thread->thread()) {
         found = true;
-        ended = WaitForSingleObject(thread->thread()->native_handle(), DWORD(kReaderWaitMs)) == WAIT_OBJECT_0;
+        ended = rex::thread::Wait(thread->thread(), false, std::chrono::milliseconds(kReaderWaitMs)) ==
+                rex::thread::WaitResult::kSuccess;
       }
     }
   }
@@ -275,6 +282,19 @@ void AllowFileTimes(bool allow) { g_allow_file_times = allow; }
 
 std::string FixSetName() { return FixSetText(SessionFixes(ParseFixSet(TestSwitch("DOA4_NP_FIX")), g_allow_file_times)); }
 
+// As Start computes the fix set (below), so the decision made before Start reads what Start will store (Task 4b, finding 1).
+bool WorkersFixAtStart() {
+  return (SessionFixes(ParseFixSet(TestSwitch("DOA4_NP_FIX")), g_allow_file_times) & kWorkers) != 0;
+}
+
+void SetWorkerInputs(bool online, bool handoff_serial, bool replay, const std::string& meta_workers) {
+  WorkersSetInputs(WorkersFixAtStart(), online, handoff_serial, replay, meta_workers);
+}
+
+void PreFrame(uint32_t frame, uint8_t* base) { WorkersPreFrame(frame, base); }
+
+bool EndRequested(std::string* cause) { return eng::EndRequested(cause); }
+
 void Start(uint64_t seed, const std::filesystem::path& dir) {
   g_seed = seed;
   g_seeds.Reset();  // the series counts the seedings of this session
@@ -300,7 +320,7 @@ void Start(uint64_t seed, const std::filesystem::path& dir) {
 void OnFrame(uint32_t frame, PPCContext& ctx, uint8_t* base) {
   TraceFrame(frame);
   g_frame.store(frame, std::memory_order_release);
-  WorkersFrame();
+  WorkersFrame(base);
   MiddlewareFrame(frame, ctx, base);
 }
 
@@ -422,7 +442,11 @@ REX_HOOK_RAW(sub_82793B68) {
     if (const char* v = doa4::np::TestSwitch("DOA4_NP_FORCE_LOADER_RACE")) {
       const unsigned long ms = std::strtoul(v, nullptr, 10);
       REXLOG_INFO("[doa4][NET] forced loader race: the creator sleeps {} ms before the critical section init", ms);
+#if defined(_WIN32)
       Sleep(DWORD(ms));
+#else
+      std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+#endif
     }
   }
   if (!doa4::np::Active()) return;

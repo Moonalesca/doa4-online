@@ -1,7 +1,20 @@
 // src/net/np_digest.h - what the sync check hashes (no SDK, no Windows; host test: np_core_host_test.cpp TestMixedMasksOnlyWhenMixed).
 //
 // Every session frame the check folds two rows into one checksum: the digest (DigestRegions, hashed every frame) and the sweep (rolling
-// 64 KB blocks of .data, minus SweepRanges). A session with no suits, or with the same import on both PCs, hashes what v1.0.9 hashes.
+// 64 KB blocks of .data, minus SweepRanges). A session with no suits, or with the same import on both PCs, hashed what v1.0.9 hashes (10
+// regions) until lockstep port B4 (Ruling R57); since then it also hashes the fight state and the two fighter records behind its gate: 13
+// regions, the 10 first and in the old order. Every record and replay process takes this list too (np_session.cpp OpenHashFiles: kNone).
+// Three things follow:
+//  - a recording made by a build before this change hashed 10 regions, and np_compare.py refuses it against a new one ("the runs hashed
+//    different regions"): references are recorded again on the port build;
+//  - the online check of such a session hashes the same 13 (np_session.cpp HashRows), so its checksum is not an older build's. Two PCs on
+//    builds before and after this change never meet in one session: the build id hashes the exe and rexruntime.dll (np_session.cpp
+//    ComputeBuildId); the host refuses a joiner whose build id differs (np_rules.cpp:625, Judge: Refusal::kBuild), a joiner refuses a
+//    host's hand-off whose build differs (np_online.cpp:1201, OnBootMessage), and the session process starts offline on a hand-off of
+//    another build (dead_or_alive_4_app.h ReadHandoff);
+//  - a fighter's position, life and state are checked on every round frame in every session.
+// Why: the sweep reaches a fighter's record only one frame in 41 (block 83030000), so a divergence in it shorter than that passed. The
+// mixed list below is unchanged.
 //
 // A mixed session (one player has an import the other lacks or has differently, so each PC draws a fighter from its own files) runs no
 // sweep and hashes a positive list instead. Measured over 8 whole runs: what two such PCs differ in has no end, each new scenario added thousands of words, and Tag added 16 blocks inside its
@@ -24,9 +37,10 @@
 namespace doa4::np {
 
 // Host bookkeeping inside the .data sweep, hashed as zero: each range is touched only by middleware,
-// driver or lock code and never by the game's update (classified by what touches each range). One exception, by judgement: the vblank count is also read
+// driver or lock code and never by the game's update (classified by what touches each range). Two exceptions, by judgement: the vblank count is also read
 // by game code, but only as a wait's exit condition (nothing derived from it is stored); a frame-keyed
-// value would never advance inside that wait.
+// value would never advance inside that wait. And the 2D quad batch's vertex pointer is also read by game code (sub_823BB568), but only
+// to hand it to the batch's own flush as the destination of the vertex copy (nothing derived from it is stored).
 struct SweepMask {
   uint32_t address;
   uint32_t length;
@@ -56,6 +70,26 @@ inline constexpr SweepMask kSweepMasks[] = {
     {0x8357A560, 0x400, "GPU timestamp ring 2 of the graphics object 0x83579C28 (+1292): 64 start and 64 end "
                         "slots stored by the GPU-interrupt callback sub_82765540; read only by sub_82765EF8, "
                         "whose result HoldFrameTiming replaces"},
+    // debug 8357C190: Tag sessions ended in a false "desync at frame 3278" (colour generator ledger G63, G64). Run B3_r1
+    // (no check, every sweep block on every frame, a field log of 0x8357C188): of 164 blocks x 9360 frames only block
+    // 83570000 ever differed, on the 43 frames 3276-3318 (fight state 0, the select screen's second picks), and the
+    // B2_r1 dumps at 3278-3280 differ there only in this word; no digest region and no other .data word ever differed.
+    // The word is the vertex pointer of the guest graphics library's 2D quad batch 0x8357C188 (+0/+4 the floats 640.0
+    // and 360.0, +12 a 24-word vertex staging block, +240.. counts and state): sub_82770488 stores into it the address
+    // sub_82750AC8 allocates in the D3D command buffer (B3_r1: 0xBCD61200..0xBF553450, 5843 distinct values), so it
+    // moves with every command a frame issues, and the select screen's previews issue theirs on a frame that depends on
+    // each PC's loads (at frame 3276 the two PCs were 0x3C00 bytes apart). Readers: np_xref over 8357C180..8357C1A0
+    // lists 26 functions; a second census by constant propagation over every generated function found the same 26,
+    // one level into each callee, and no .data word in the B2_r1 dumps points into the object. Only sub_82770488,
+    // sub_8276F7F0 and sub_823BB568 read the word, each as the destination of the vertex copy (sub_82770990, or
+    // 82770488's own loop) into the command buffer, which the guest never reads back; its only store is the word
+    // itself. +12 (the staging block's first word, written only by the batch's init sub_8276E548) is 0 on every frame
+    // of B3_r1 on both sides and stays hashed. Its twin +108 (0x8357C1F4, with +112 its staging) holds a second
+    // command-buffer pointer, stored by sub_827706A0 and read by sub_8276F7F0 only in batch mode 2; it stays hashed
+    // because mode 2 is never selected (every call of the mode setter sub_8276F6E0 passes 1) and it is 0 in the B2_r1
+    // dumps: a false desync at 0x8357C1F4 would be this same class (review M1, ledger G66).
+    {0x8357C190, 4, "vertex pointer of the 2D quad batch 0x8357C188: the D3D command-buffer address that "
+                    "sub_82750AC8 returns, stored by sub_82770488; read only as the vertex copy's destination"},
     {0x8357D520, 4, "D3D resource id counter (atomic increment in sub_8275D658): ids for D3D state caching"},
 };
 
@@ -87,6 +121,11 @@ inline std::vector<Region> DigestRegions(rules::SuitSession state) {
     r.push_back({"mt_83420020", 0x83420020, 2504, {}});
     r.push_back({"mt_8321B198", 0x8321B198, 2504, {}});
     r.push_back({"frame_ctr", 0x831013E4, 4, {}});
+    // Lockstep port B4 (Ruling R57): the same three rows the mixed list ends with, in the same form (the gate byte is hashed by fight_state,
+    // its own region, as np_core.h RegionCopy requires; tools/np_pair.py REGIONS_TODAY lists these 13 names).
+    r.push_back({"fight_state", kFightState, 1, {}});
+    r.push_back({"side0", 0x83033B40, 0x78, {}, kFightState, kFightRound});
+    r.push_back({"side1", 0x83033BDC, 0x78, {}, kFightState, kFightRound});
     return r;
   }
   // Each slot's fiber pointer (+8, sub_824F3340 stores CreateFiber's result): a heap address, moved by what the loads before it took. The
@@ -148,12 +187,14 @@ inline void DeriveSceneGenerator(const uint8_t* main_state, uint32_t frame, uint
 }
 
 // The resync of one frame boundary: false, and nothing written, while any thread holds the generator's lock (the count at scene + 2520 is -1, four
-// 0xFF bytes, when it is free). np_det_workers mode 3 gives main a 2 s wait after which the workers run beside it, which on a slower PC can happen;
+// 0xFF bytes, when it is free). In the serial order (np_det_workers mode 3) main's wait gives up after 2 s and the workers then run beside it, which on a
+// slower PC can happen; in the lanes order (mode 4) no worker runs beside main (one found inside a section at the frame hook ends the session);
 // a write under a holder would hand it a state it is halfway through using. So a skip corrupts nothing, but it isn't free: the PC that skips holds the
 // last frame's stream and the other this frame's, so they differ from the frame's FIRST draw, the camera's included, and a skip on a tag-out frame could
 // move a fighter and end in a desync. The next boundary makes them equal again. np_pair fails a pair on any skip; none has been seen. The caller counts
 // the two answers apart. The test and the write aren't atomic: a worker running beside main can take the lock between them, so this narrows the window
-// and doesn't close it. The workers run beside main only after that wait times out or when a worker has no rank (kFbUnranked, np_det_workers.cpp).
+// and doesn't close it. In mode 3 the workers run beside main only after that wait times out or when a worker has no rank (kFbUnranked,
+// np_det_workers.cpp); in mode 4 never.
 inline bool ResyncSceneGenerator(const uint8_t* main_mt, uint32_t frame, uint8_t* scene) {
   const uint8_t* lock = scene + (kSceneMtLockCount - kSceneMt);
   if (lock[0] != 0xFF || lock[1] != 0xFF || lock[2] != 0xFF || lock[3] != 0xFF) return false;

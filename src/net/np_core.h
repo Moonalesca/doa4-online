@@ -115,7 +115,8 @@ class InputQueue {
 // ---- Recordings ----
 // Header (32 bytes): "D4NPREC1", u32 version (2; 1 = the proof's, still read), u32 frame bytes (52),
 // u64 session seed, u32 flags, u32 meta bytes (0 in version 1). Version 2 then holds the meta text
-// ("key=value" lines: build, data, fixes, serial, sweep, tweaks, guest, unlock) before the frames. Then one 52-byte record
+// ("key=value" lines: build, data, fixes, serial, workers, sweep, tweaks, guest, unlock, and in some sessions suits and
+// start_rules; np_session.cpp CurrentMeta) before the frames. Then one 52-byte record
 // per frame from frame 0: u8 connected mask, 3 zero bytes, 4 x 12 guest gamepad bytes.
 // A recording cut short by a crash is still readable (whole frames only).
 inline constexpr size_t kRecHeaderBytes = 32;
@@ -135,16 +136,23 @@ struct Recording {
 // dropped (reported in *note).
 bool DecodeRecording(std::string_view bytes, Recording* out, std::string* error,
                      std::string* note = nullptr);
-// "" when the keys build, data, fixes, serial, sweep, tweaks, guest and unlock of two meta texts agree (a key
-// missing from one text, as in a version-1 recording or a phase-0 one, reads "(none)", so two metas that both
-// lack guest and unlock agree on them); else "<key> <recorded> vs <current>; ..." in that key order. Other keys
-// are ignored. The value "unreadable" (the exe or the game data could not
+// "" when the ten keys build, data, fixes, serial, sweep, tweaks, guest, unlock, suits and extras_copies of two
+// meta texts agree (a key missing from one text, as in a version-1 recording or a phase-0 one, reads "(none)", so two
+// metas that both lack guest and unlock agree on them); else "<key> <recorded> vs <current>; ..." in that key order. Other keys
+// are ignored: a "colours" line too (the colour costumes are in every process of the build, so no recording says
+// whether it has them). The value "unreadable" (the exe or the game data could not
 // be hashed) agrees with nothing, itself included.
 std::string MetaMismatch(std::string_view recorded, std::string_view current);
 // The value of the line "<key>=<value>" in `meta`; "(none)" when no line is that key (a missing key, as in a
 // version-1 recording). A key is a whole name at the start of a line ("unlockx=1" is not "unlock"), the first
 // such line counts, and an empty value is a value ("unlock=" gives ""). MetaMismatch reads every key through it.
 std::string MetaValue(std::string_view meta, std::string_view key);
+// The extras_copies meta line (extras-copies plan Task 9): "" when `sha1` is empty (no copies installed: no key, the
+// same as both extra-costume boxes off), else "extras_copies=<sha1>\n". The online, record and replay starts add it
+// to their meta (np_session.cpp). A replay whose copies differ from the recording's is refused by MetaMismatch; a match
+// process refuses itself at start when a selected costume's copies were not built (doa4_extras_copies.h
+// MustRefuseNotBuilt) or built copies were not installed (MustRefuseExtras); two live PCs compare no meta.
+std::string ExtrasCopiesMetaLine(std::string_view sha1);
 
 // ---- Fix sets (DOA4_NP_FIX; the recording's meta key "fixes") ----
 // The determinism layer's fixes in bit order: fix i is bit 1u << i (np_det_internal.h Fix, pinned there).
@@ -167,6 +175,17 @@ uint32_t SessionFixes(uint32_t parsed, bool file_times);
 bool MetaFileTimes(std::string_view meta);
 // The one FILETIME a session's files report (2024-01-01 00:00 UTC: before the virtual clocks' kFileTimeBase).
 inline constexpr uint64_t kSessionFileTime = 0x01DA3C457689C000ull;
+
+// ---- The game's own port-1000 socket outside a session (np_det_online.cpp) ----
+// sub_82445178 returns 0 with the bound, non-blocking socket in the online manager's field, or an error. After a
+// failed socket() the field holds -1. After a failed bind or ioctlsocket the open, still blocking socket stays in the
+// field, and the recvfrom sub_82449EA8 makes on it every frame never returns on a host that refused the bind (Linux
+// refuses a normal user every port below 1024, so the Windows build under Proton froze at boot: issue #12).
+// True for that last case only: an error return with a handle left in the field.
+inline constexpr uint32_t kNoGuestSocket = 0xFFFFFFFFu;  // INVALID_SOCKET, what sub_82449EA8 tests before its loop
+constexpr bool Port1000LeftOpen(uint32_t result, uint32_t field_after) {
+  return result != 0 && field_after != kNoGuestSocket;
+}
 
 // ---- Digest regions ----
 // A guest region hashed every frame, minus masked byte ranges (host-timing
