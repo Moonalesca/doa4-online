@@ -3146,8 +3146,8 @@ class DeadOrAlive4App : public rex::ReXApp {
   // steered to 197-203 by the hooks. Without the extended table nothing is steered and the game draws
   // what it always did.
   // `lobby` (costume limit plan Task 12, ruling C100): a lobby process also gets the blank "COS." button and
-  // the digit cells 0-9 composed into the same two files (each part independently) and records 204-214 in
-  // a 215-record table. A match process (`lobby` false) composes, installs and logs exactly what it did
+  // the digit cells 0-9 composed into the same two files (each part independently) and records 204-253 in
+  // a 254-record table (Task 14 fix 1: 215-253 the row parts). A match process (`lobby` false) composes, installs and logs exactly what it did
   // before (ruling C1: BuildLabelArt / ExtendTableFor / DescribeInstalled give the BASE bytes and text there).
   void SetUpLabels(rex::memory::Memory* memory, const std::filesystem::path& game_root, bool lobby) {
     doa4::labels::LabelArt art = doa4::labels::BuildLabelArt(game_root, lobby, title_spr_);
@@ -3174,7 +3174,7 @@ class DeadOrAlive4App : public rex::ReXApp {
                     "(spChrW.xpr): the blank COS. button and the digits 0-9 (ink columns {})",
                     doa4::labels::DescribeInk(*art.ink));
       } else {
-        REXLOG_WARN("[doa4][SUITS] costume labels: digit cells not composed ({}); records 204-214 show the blank cell",
+        REXLOG_WARN("[doa4][SUITS] costume labels: digit cells not composed ({}); records 204-253 show the blank cell",
                     art.digits_error);
       }
     }

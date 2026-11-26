@@ -29,7 +29,7 @@ uint64_t FurPassesSkipped();
 // sheet-6 sprite table that labels::ExtendTable installed (records 197..203 = COS. 11..17). Non-zero,
 // the costume list drawer sub_82528190 runs inside a labels::ListingScope and the resolver hook
 // rewrites ids 133..139 to 197..203; 0, the default, leaves both untouched. Called from OnPostSetup
-// before any guest code runs. `records`: how many records the table has (204 in a match process, 215 in a lobby).
+// before any guest code runs. `records`: how many records the table has (204 in a match process, 254 in a lobby).
 void InstallLabelTable(uint32_t table, uint32_t records);
 // The installed table (0 = none), read back for the start-up log.
 uint32_t InstalledLabelTable();

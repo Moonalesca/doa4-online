@@ -1,7 +1,7 @@
 // Host test for src/doa4_suits_labels.cpp: the extended sheet-6 sprite table (records 197-203 for the
 // costume-select labels past COS. 10), the id rewrite while the costume list is drawn, and the labels
 // COS. 11-17 composed into image 0 of spChrN.xpr / spChrW.xpr, and (a lobby, Task 12) the blank "COS." button and
-// the digit cells 0-9 in records 204-214. Built and run by run_suits_labels_test.bat. The texture
+// the digit cells 0-9 in records 204-214, the row parts 215-253 (Task 14 fix 1). Built by run_suits_labels_test.bat. The texture
 // fixtures are synthetic (no game art). Optional real-data check: DOA4_SUITS_GAME_DIR=<the DOA4
 // folder holding spr.afs> (read-only); DOA4_SUITS_LABEL_DUMP=<a folder outside the repo> also writes
 // the composed image 0 there (row-major palette indices) for a preview. Prints
@@ -903,11 +903,11 @@ static constexpr int kDigY = 208;
 
 static Rec R(int x0, int y0, int x1, int y1) { return {int16_t(x0), int16_t(y0), int16_t(x1), int16_t(y1), 6, 0}; }
 
-// Task 13 (ruling C113): the ink extents ComposeDigits measures on the game's art (its start-up line "0:0-11 1:3-9 ...",
-// Task 12's run b3_a), and the glyph columns each digit record shows: the ink, digit 0's from column 2 (ruling C108).
-static const lb::DigitInk kArtInk = {{{0, 11}, {3, 9}, {1, 11}, {2, 10}, {2, 11}, {1, 10}, {1, 11}, {1, 10}, {2, 10}, {1, 11}}};
-static constexpr std::array<int, 10> kGlyphFirst = {2, 3, 1, 2, 2, 1, 1, 1, 2, 1};
-static constexpr std::array<int, 10> kGlyphLast = {11, 9, 11, 10, 11, 10, 11, 10, 10, 11};
+// The ink extents ComposeDigits measures on the game's art at the threshold 16 (Task 14 fix 1, ruling C121; re-measured
+// by np_runs/cl/fix1/q3q4_census.py on entries 8 and 9), and the glyph columns each digit record shows: the ink.
+static const lb::DigitInk kArtInk = {{{2, 10}, {4, 8}, {2, 10}, {2, 10}, {2, 10}, {2, 10}, {2, 10}, {2, 9}, {2, 10}, {2, 10}}};
+static constexpr std::array<int, 10> kGlyphFirst = {2, 4, 2, 2, 2, 2, 2, 2, 2, 2};
+static constexpr std::array<int, 10> kGlyphLast = {10, 8, 10, 10, 10, 10, 10, 9, 10, 10};
 static Rec DigitRec(int d) { return R(kDigX[d] + kGlyphFirst[d], 208, kDigX[d] + kGlyphLast[d] + 1, 223); }
 
 static void TestDigitsOf() {
@@ -971,8 +971,23 @@ static std::vector<uint8_t> ExpectedDigits(const std::vector<uint8_t>& a) {
     for (int y = 0; y < 15; ++y) {
       for (int x = 0; x < 13; ++x) e[(kDigY + y) * 512 + kDigX[d] + x] = a[(sy + y) * 512 + sx + x];
     }
+    // Task 14 fix 1 (ruling C122): the ring rows just above and below the cell, at its columns, padded with the
+    // button's plate (COS. 10's column 85) at rows 4 and 20.
+    for (int x = 0; x < 13; ++x) {
+      e[(kDigY - 1) * 512 + kDigX[d] + x] = a[(ten.y0 + 4) * 512 + ten.x0 + 85];
+      e[(kDigY + 15) * 512 + kDigX[d] + x] = a[(ten.y0 + 20) * 512 + ten.x0 + 85];
+    }
   }
   return e;
+}
+
+// The ring texels ComposeDigits pads (rows 207 and 223 at the digit cells' columns).
+static bool InRings(int x, int y) {
+  if (y != kDigY - 1 && y != kDigY + 15) return false;
+  for (int d = 0; d < 10; ++d) {
+    if (x >= kDigX[d] && x < kDigX[d] + 13) return true;
+  }
+  return false;
 }
 
 // Every texel of the eleven cells, for "only these changed" and "this colour is nowhere".
@@ -1029,12 +1044,18 @@ static void TestComposeDigitsSynthetic() {
   }
   CHECK(cells == 106 * 32 + 10 * 13 * 15 && g10 == 0);
   CHECK(got == ExpectedDigits(atlas));
-  // Only the eleven cells' texel bytes changed: the header, the palette and the rest are as they were.
+  // Only the eleven cells' texel bytes and the digit cells' rings (Task 14 fix 1: 10 x 13 x 2 texels, padded with the
+  // plate) changed: the header, the palette and the rest are as they were.
   CHECK(std::equal(in.begin(), in.begin() + kData, out.begin()));
   CHECK(std::equal(in.begin() + kData + 0x20000, in.end(), out.begin() + kData + 0x20000));
   size_t changed = 0;
   for (size_t i = 0; i < in.size(); ++i) changed += in[i] != out[i];
-  CHECK(changed == 106 * 32 + 10 * 13 * 15);
+  CHECK(changed == 106 * 32 + 10 * 13 * 15 + 10 * 13 * 2);
+  int rings = 0;
+  for (int y = 0; y < 256; ++y) {
+    for (int x = 0; x < 512; ++x) rings += InRings(x, y) && got[y * 512 + x] == kB;
+  }
+  CHECK(rings == 260);
   // Solid glyph blocks: each digit's ink is its whole block.
   int whole = 0;
   for (int d = 0; d < 10; ++d) whole += ink[d] == lb::InkExtent{0, 12};
@@ -1099,6 +1120,15 @@ static void TestDigitInk() {
   }
   CHECK(rows == 32);
   CHECK(got == ExpectedDigits(InkAtlas()));
+  // The rings take the plate of the button's rows 4 (above) and 20 (below), each its own row's (not 5 / 19, not 0).
+  int above = 0, below = 0;
+  for (int d = 0; d < 10; ++d) {
+    for (int x = 0; x < 13; ++x) {
+      above += got[(kDigY - 1) * 512 + kDigX[d] + x] == InkB(4);
+      below += got[(kDigY + 15) * 512 + kDigX[d] + x] == InkB(20);
+    }
+  }
+  CHECK(above == 130 && below == 130);
 }
 
 // Every refusal names its reason and leaves the file and the ink as they were; the texels just outside the
@@ -1119,7 +1149,22 @@ static void TestComposeDigitsRefusals() {
       {1, 240, ""},                                        // just below it
       {122, 210, ""},                                      // between digit cells 0 and 1
       {257, 222, ""},                                      // just right of the last digit cell
-      {244, 223, ""},                                      // just below it
+      // Task 14 fix 1 (ruling C130): the rows just above and below each digit cell, at its columns, are padded, so
+      // they must be free (Task 13 had "just below it" composing).
+      {244, 223, "digit cell 9's ring (244,223) is not empty"},  // just below the last cell, its first column
+      {109, 207, "digit cell 0's ring (109,207) is not empty"},  // just above the first, its first column
+      {121, 207, "digit cell 0's ring (121,207) is not empty"},  // its last column
+      {136, 223, "digit cell 1's ring (136,223) is not empty"},
+      {108, 207, ""},                                      // left of the ring's columns
+      {122, 207, ""},                                      // between two rings
+      {257, 223, ""},                                      // right of the last ring
+      {244, 224, ""},                                      // two below the cell
+      // ... and the texels of COS. 10's cell just outside the band (ruling C130) do not count: column 57 and 93 at a
+      // band row, columns 60 at rows 4 and 20.
+      {106 + 57, 103 + 10, ""},
+      {106 + 93, 103 + 10, ""},
+      {106 + 60, 103 + 4, ""},
+      {106 + 60, 103 + 20, ""},
   };
   const lb::DigitInk sentinel = [] {
     lb::DigitInk s;
@@ -1170,6 +1215,16 @@ static void TestComposeDigitsRefusals() {
          for (int y = 103 + 5; y <= 103 + 19; ++y) std::fill(a.begin() + y * 512 + 106 + 69, a.begin() + y * 512 + 106 + 82, kB);
        },
        "digit 0 shows no ink against the button background"},
+      // Task 14 fix 1 (ruling C130): the band the fillers are cut from (columns 58..92, rows 5..19 of the composed
+      // button) must be its plate (column 85) at every row; COS. 10's cell is at (106,103).
+      {[](std::vector<uint8_t>& a) { a[(103 + 10) * 512 + 106 + 60] = 7; },
+       "the button's column 60 differs from its column 85 at row 10"},
+      {[](std::vector<uint8_t>& a) { a[(103 + 5) * 512 + 106 + 58] = 7; },
+       "the button's column 58 differs from its column 85 at row 5"},  // the band's first column and row
+      {[](std::vector<uint8_t>& a) { a[(103 + 19) * 512 + 106 + 92] = 7; },
+       "the button's column 92 differs from its column 85 at row 19"},  // its last
+      {[](std::vector<uint8_t>& a) { a[(103 + 12) * 512 + 106 + 85] = 7; },  // column 85 itself: the band's others differ
+       "the button's column 58 differs from its column 85 at row 12"},
   };
   for (const Source& s : sources) {
     std::vector<uint8_t> atlas = DigitAtlas();
@@ -1203,30 +1258,56 @@ static void TestDigitRecords() {
     blanks += Same(none[1 + d], R(212, 174, 225, 189));  // the blank cell at a digit's size
   }
   CHECK(digits == 10);
-  CHECK(Same(art[1], R(111, 208, 121, 223)));  // digit 0: columns 2-11 of its cell (not its ink's 0-11)
-  CHECK(Same(art[2], R(127, 208, 134, 223)));  // digit 1: columns 3-9
+  CHECK(Same(art[1], R(111, 208, 120, 223)));  // digit 0: columns 2-10 of its cell (Task 14 fix 1: ink at threshold 16)
+  CHECK(Same(art[2], R(128, 208, 133, 223)));  // digit 1: columns 4-8
   lb::DigitInk wide = kArtInk;
   wide[5] = {0, 12};  // a glyph that fills its block gives the whole 13-wide cell
   CHECK(Same(lb::DigitRecords(&wide)[6], R(184, 208, 197, 223)));
   CHECK(Same(none[0], kBlank) && blanks == 10);
-  CHECK(lb::kButtonRecord == 204 && lb::kFirstDigitRecord == 205 && lb::kLobbyRecords == 215);
+  // Task 14 fix 1 (ruling C126): 204 the button, 205-214 the digits, 215-253 the row parts: 254 records.
+  CHECK(lb::kButtonRecord == 204 && lb::kFirstDigitRecord == 205 && lb::kLobbyRecords == 254);
 }
 
-// Task 13: the glyph columns a digit record shows.
+// Task 14 fix 1 (rulings C122, C126): records 215-253, the row parts, cut from the composed blank button at (1,208)
+// (label column c, row r = atlas (1 + c, 208 + r)). Written here from the ruling: LEFT columns 0-57, RIGHT 93-102 (all
+// 32 rows), TOP columns 58-92 rows 0-4, BOTTOM rows 20-31; filler width w (1-35) rows 5-19 from column 59 while it
+// ends by column 91, else from 58.
+static void TestPartRecords() {
+  const std::array<lb::Record, 39> art = lb::PartRecords(true), none = lb::PartRecords(false);
+  CHECK(Same(art[0], R(1, 208, 59, 240)));   // LEFT
+  CHECK(Same(art[1], R(94, 208, 104, 240)));  // RIGHT
+  CHECK(Same(art[2], R(59, 208, 94, 213)));   // TOP
+  CHECK(Same(art[3], R(59, 228, 94, 240)));   // BOTTOM
+  int fillers = 0, blanks = 0;
+  for (int w = 1; w <= 35; ++w) {
+    const int from = w <= 33 ? 59 : 58;
+    fillers += Same(art[size_t(3 + w)], R(1 + from, 213, 1 + from + w, 228));
+    blanks += Same(none[size_t(3 + w)], R(212, 174, 212 + w, 189));
+  }
+  CHECK(fillers == 35 && blanks == 35);
+  CHECK(Same(art[4], R(60, 213, 61, 228)) && Same(art[36], R(60, 213, 93, 228)));  // widths 1 and 33
+  CHECK(Same(art[37], R(59, 213, 93, 228)) && Same(art[38], R(59, 213, 94, 228)));  // widths 34 and 35
+  CHECK(Same(none[0], R(212, 174, 270, 206)) && Same(none[1], R(212, 174, 222, 206)) &&
+        Same(none[2], R(212, 174, 247, 179)) && Same(none[3], R(212, 174, 247, 186)));
+  CHECK(lb::FillerColumn(1) == 59 && lb::FillerColumn(33) == 59 && lb::FillerColumn(34) == 58 &&
+        lb::FillerColumn(35) == 58 && lb::FillerColumn(0) == 0 && lb::FillerColumn(36) == 0);
+  CHECK((lb::PartOf(215) == lb::Part{215, 0, 0, 58, 32}) && (lb::PartOf(216) == lb::Part{216, 93, 0, 10, 32}) &&
+        (lb::PartOf(217) == lb::Part{217, 58, 0, 35, 5}) && (lb::PartOf(218) == lb::Part{218, 58, 20, 35, 12}));
+  CHECK((lb::PartOf(219) == lb::Part{219, 59, 5, 1, 15}) && (lb::PartOf(253) == lb::Part{253, 58, 5, 35, 15}));
+  CHECK(!lb::PartOf(214) && !lb::PartOf(254) && !lb::PartOf(0));
+}
+
+// The glyph columns a digit record shows: its ink, for every digit (Task 14 fix 1 dropped Task 13's rule that digit
+// 0's glyph starts at column 2 at the earliest).
 static void TestGlyphOf() {
   int same = 0;
-  for (uint32_t d = 1; d < 10; ++d) same += lb::GlyphOf(kArtInk, d) == lb::Glyph{kArtInk[d].first, kArtInk[d].last};
-  CHECK(same == 9);                                       // 1-9: their ink
-  CHECK((lb::GlyphOf(kArtInk, 0) == lb::Glyph{2, 11}));      // 0: from column 2, past the 1's anti-alias texels
+  for (uint32_t d = 0; d < 10; ++d) same += lb::GlyphOf(kArtInk, d) == lb::Glyph{kArtInk[d].first, kArtInk[d].last};
+  CHECK(same == 10);
   lb::DigitInk ink = kArtInk;
-  ink[0] = {1, 11};
-  CHECK((lb::GlyphOf(ink, 0) == lb::Glyph{2, 11}));       // the last column moved in
-  ink[0] = {2, 11};
-  CHECK((lb::GlyphOf(ink, 0) == lb::Glyph{2, 11}));       // ink already from column 2
-  ink[0] = {3, 10};
-  CHECK((lb::GlyphOf(ink, 0) == lb::Glyph{3, 10}));       // a 0 whose ink starts later keeps it
+  ink[0] = {0, 11};
+  CHECK((lb::GlyphOf(ink, 0) == lb::Glyph{0, 11}));       // a 0 whose ink starts at column 0 keeps it
   ink[7] = {0, 9};
-  CHECK((lb::GlyphOf(ink, 7) == lb::Glyph{0, 9}));        // the column-2 rule is digit 0's alone
+  CHECK((lb::GlyphOf(ink, 7) == lb::Glyph{0, 9}));
   CHECK((lb::GlyphOf(kArtInk, 10) == lb::Glyph{0, 0}));      // no digit 10
 }
 
@@ -1267,13 +1348,16 @@ static void TestTableFor() {
     bool labels, digits;
     std::string text;
   };
-  const std::string head = "the sheet-6 sprite table pointer names 0x40001000 (215 records): records 0-196 equal the original; ";
+  // Task 14 fix 1 (ruling C126): 254 records, 215-253 the row parts.
+  const std::string head = "the sheet-6 sprite table pointer names 0x40001000 (254 records): records 0-196 equal the original; ";
+  const std::string parts = "; records 215-253 show the row parts", parts_blank = "; records 215-253 show the blank cell (212,174)";
   const Case cases[] = {
-      {true, true, head + "records 197-203 show the COS. 11-17 cells; records 204-214 show the digit cells"},
-      {true, false, head + "records 197-203 show the COS. 11-17 cells; records 204-214 show the blank cell (212,174)"},
-      {false, true, head + "records 197-203 show the blank cell (212,174); records 204-214 show the digit cells"},
+      {true, true, head + "records 197-203 show the COS. 11-17 cells; records 204-214 show the digit cells" + parts},
+      {true, false,
+       head + "records 197-203 show the COS. 11-17 cells; records 204-214 show the blank cell (212,174)" + parts_blank},
+      {false, true, head + "records 197-203 show the blank cell (212,174); records 204-214 show the digit cells" + parts},
       {false, false,
-       head + "records 197-203 show the blank cell (212,174); records 204-214 show the blank cell (212,174)"},
+       head + "records 197-203 show the blank cell (212,174); records 204-214 show the blank cell (212,174)" + parts_blank},
   };
   for (const Case& c : cases) {
     FakeGuest g;
@@ -1288,35 +1372,47 @@ static void TestTableFor() {
     for (const Rec& r : kLabels) add(c.labels ? r : kBlank);
     add(c.digits ? R(1, 208, 104, 240) : kBlank);
     for (int d = 0; d < 10; ++d) add(c.digits ? DigitRec(d) : R(212, 174, 225, 189));
+    // The row parts (TestPartRecords' rectangles), or the blank cell at each one's size.
+    add(c.digits ? R(1, 208, 59, 240) : R(212, 174, 270, 206));
+    add(c.digits ? R(94, 208, 104, 240) : R(212, 174, 222, 206));
+    add(c.digits ? R(59, 208, 94, 213) : R(212, 174, 247, 179));
+    add(c.digits ? R(59, 228, 94, 240) : R(212, 174, 247, 186));
+    for (int w = 1; w <= 35; ++w) {
+      const int from = 1 + (w <= 33 ? 59 : 58);
+      add(c.digits ? R(from, 213, from + w, 228) : R(212, 174, 212 + w, 189));
+    }
     ExactAlloc alloc;
     const lb::Extended e = lb::ExtendTableFor(g.guest, alloc.Fn(), true, ArtWith(c.labels, c.digits));
-    CHECK(alloc.blocks.size() == 1 && alloc.blocks[0].second == 215 * 12);
-    CHECK(e.table != 0 && e.records == 215 && g.Get32(kWord) == e.table);
-    CHECK(g.Range(e.table, 215 * 12) == want);
+    CHECK(alloc.blocks.size() == 1 && alloc.blocks[0].second == 254 * 12);
+    CHECK(e.table != 0 && e.records == 254 && g.Get32(kWord) == e.table);
+    CHECK(g.Range(e.table, 254 * 12) == want);
     std::set<uint32_t> in_block;
     size_t outside = 0;
     for (uint32_t a : g.writes) {
-      if (a >= e.table && a < e.table + 215 * 12) {
+      if (a >= e.table && a < e.table + 254 * 12) {
         in_block.insert(a);
       } else {
         outside += a < kWord || a >= kWord + 4;
       }
     }
-    CHECK(in_block.size() == 215 * 12 && outside == 0);
+    CHECK(in_block.size() == 254 * 12 && outside == 0);
     CHECK(lb::DescribeInstalled(g.guest, kTable, true, c.digits ? &kArtInk : nullptr) == c.text);
     if (c.digits) {
+      const std::string labels =
+          c.labels ? "records 197-203 show the COS. 11-17 cells" : "records 197-203 show the blank cell (212,174)";
       // Task 13: the digit records are judged against the glyphs of the ink they were made from.
       lb::DigitInk other = kArtInk;
-      other[9].last = 10;
-      const std::string something_else =
-          head + (c.labels ? "records 197-203 show the COS. 11-17 cells" : "records 197-203 show the blank cell (212,174)") +
-          "; records 204-214 hold something else";
-      CHECK(lb::DescribeInstalled(g.guest, kTable, true, &other) == something_else);
-      CHECK(lb::DescribeInstalled(g.guest, kTable, true) == something_else);  // no ink: not the digit cells
+      other[9].last = 9;
+      CHECK(lb::DescribeInstalled(g.guest, kTable, true, &other) == head + labels + "; records 204-214 hold something else" + parts);
+      // No ink: neither the digit cells nor the row parts.
+      CHECK(lb::DescribeInstalled(g.guest, kTable, true) ==
+            head + labels + "; records 204-214 hold something else; records 215-253 hold something else");
+      PutRec(g, e.table, 253, kCos[0]);  // the last part record changed
+      CHECK(lb::DescribeInstalled(g.guest, kTable, true, &kArtInk) ==
+            head + labels + "; records 204-214 show the digit cells; records 215-253 hold something else");
       PutRec(g, e.table, 214, kCos[0]);  // the last digit record changed
       CHECK(lb::DescribeInstalled(g.guest, kTable, true, &kArtInk) ==
-            head + (c.labels ? "records 197-203 show the COS. 11-17 cells" : "records 197-203 show the blank cell (212,174)") +
-                "; records 204-214 hold something else");
+            head + labels + "; records 204-214 hold something else; records 215-253 hold something else");
     }
   }
 }
@@ -1464,10 +1560,11 @@ static uint32_t Be32At(const std::vector<uint8_t>& b, size_t at) {
                             : 0;
 }
 
-// The ink extents model.py measures on the game's art (digits 0..9). Digit 0's first two columns hold three
-// anti-alias texels that lie between the "1" and the "0" of COS. 10's "10" (rows 8 and 17).
+// The ink extents np_runs/cl/fix1/model_f1.py measures on the game's art at the threshold 16 (digits 0..9; Task 14 fix
+// 1, ruling C121: Task 12's "any texel off the plate" gave 0:0-11 1:3-9 2:1-11 3:2-10 4:2-11 5:1-10 6:1-11 7:1-10 8:2-10
+// 9:1-11, the extra columns holding texels 2-3 levels off the plate).
 static constexpr std::array<lb::InkExtent, 10> kRealInk = {
-    {{0, 11}, {3, 9}, {1, 11}, {2, 10}, {2, 11}, {1, 10}, {1, 11}, {1, 10}, {2, 10}, {1, 11}}};
+    {{2, 10}, {4, 8}, {2, 10}, {2, 10}, {2, 10}, {2, 10}, {2, 10}, {2, 9}, {2, 10}, {2, 10}}};
 
 // Optional: the game's own spr.afs (DOA4_SUITS_GAME_DIR, read-only). The values pinned here come
 // from an independent Python model run over the same file (tex_png.py's tiled_offset and the rule
@@ -1488,7 +1585,9 @@ static void TestRealSprAfs() {
   CHECK(toc && toc->count == 53);
   if (!toc || toc->count < 10) return;
   const uint64_t fnv_files[2] = {0xcdfc4d1e3e3b3ca5ull, 0x7fe6f325751c71a5ull};
-  const uint64_t fnv_both[2] = {0xa231da840d93aef5ull, 0xaed57c9abae70b95ull};  // + the digit cells (model.py)
+  // + the digit cells and their padded rings (Task 14 fix 1: np_runs/cl/fix1/model_f1.py; Task 12's model.py gave
+  // 0xa231da840d93aef5 / 0xaed57c9abae70b95 without the rings)
+  const uint64_t fnv_both[2] = {0x83be57781242c065ull, 0x5fb8467e3d673ee5ull};
   std::vector<uint8_t> composed[2], both_files[2], before_image;
   size_t at_image = 0;
   for (int j = 0; j < 2; ++j) {
@@ -1560,7 +1659,7 @@ static void TestRealSprAfs() {
     // nothing outside the 7 + 11 cells changed.
     int digit_busy = 0;
     for (int y = 0; y < 256; ++y) {
-      for (int x = 0; x < 512; ++x) digit_busy += InDigitCells(x, y) && before[y * 512 + x] != 0;
+      for (int x = 0; x < 512; ++x) digit_busy += (InDigitCells(x, y) || InRings(x, y)) && before[y * 512 + x] != 0;
     }
     CHECK(digit_busy == 0);
     std::vector<uint8_t> both = out;
@@ -1568,7 +1667,7 @@ static void TestRealSprAfs() {
     CHECK(lb::ComposeDigits(&both, &ink) == "");
     const std::vector<uint8_t> both_image = OwnUntile(both, at);
     CHECK(both_image == ExpectedDigits(after));
-    CHECK(Fnv(both_image) == 0xabd00b0f1a5d40dcull);
+    CHECK(Fnv(both_image) == 0x9370c37eea9fa6b0ull);  // model_f1.py (Task 12's, without the rings: 0xabd00b0f1a5d40dc)
     CHECK(Fnv(both) == fnv_both[j]);
     size_t moved = 0, outside_cells = 0;
     for (int y = 0; y < 256; ++y) {
@@ -1577,7 +1676,7 @@ static void TestRealSprAfs() {
         ++moved;
         bool in_label = false;
         for (const Rec& t : kLabels) in_label = in_label || (x >= t.x0 && x < t.x0 + 106 && y >= t.y0 && y < t.y0 + 32);
-        outside_cells += !in_label && !InDigitCells(x, y);
+        outside_cells += !in_label && !InDigitCells(x, y) && !InRings(x, y);
       }
     }
     size_t file_changed = 0, file_outside = 0;
@@ -1586,12 +1685,13 @@ static void TestRealSprAfs() {
       ++file_changed;
       file_outside += i < at || i >= at + 512 * 256;
     }
-    CHECK(moved == 27702 && outside_cells == 0);
-    CHECK(both.size() == f.size() && file_changed == 27702 && file_outside == 0);
+    // 27702 (Task 12) + the 260 ring texels (model_f1.py: 27962).
+    CHECK(moved == 27962 && outside_cells == 0);
+    CHECK(both.size() == f.size() && file_changed == 27962 && file_outside == 0);
     int ink_ok = 0;
     for (int d = 0; d < 10; ++d) ink_ok += ink[d] == kRealInk[d];
     CHECK(ink_ok == 10);
-    std::printf("real spr.afs: entry %u: COS. 11-17 and the digit cells composed (27702 texels); ink %s\n", e,
+    std::printf("real spr.afs: entry %u: COS. 11-17 and the digit cells composed (27962 texels); ink %s\n", e,
                 lb::DescribeInk(ink).c_str());
     both_files[j] = both;
     if (j == 0) {
@@ -1658,7 +1758,7 @@ static void TestRealSprAfs() {
         }
       }
       CHECK(read);
-      CHECK(differ == 2 * 27702 && outside == 0 && match_differ == 2 * 22533);
+      CHECK(differ == 2 * 27962 && outside == 0 && match_differ == 2 * 22533);
       std::vector<uint8_t> e8(toc->sizes[8]), e9(toc->sizes[9]), m8(toc->sizes[8]);
       CHECK(lobby.overlay->Read(toc->offsets[8], e8.data(), e8.size()) && e8 == both_files[0]);
       CHECK(lobby.overlay->Read(toc->offsets[9], e9.data(), e9.size()) && e9 == both_files[1]);
@@ -1669,6 +1769,7 @@ static void TestRealSprAfs() {
   const DWORD dump_len = GetEnvironmentVariableW(L"DOA4_SUITS_LABEL_DUMP", dump, DWORD(std::size(dump)));
   if (dump_len > 0 && dump_len < std::size(dump)) {
     WriteFile(fs::path(dump) / "image0_composed_cpp.bin", OwnUntile(composed[0], at_image));
+    WriteFile(fs::path(dump) / "image0_digits_cpp.bin", OwnUntile(both_files[0], at_image));  // + the digit cells (fix 1)
     std::printf("real spr.afs: composed image 0 written to the dump folder\n");
   }
 }
@@ -1699,6 +1800,7 @@ int main() {
   TestComposeDigitsRefusals();
   TestGlyphOf();
   TestDigitRecords();
+  TestPartRecords();
   TestTableFor();
   TestOverlayParts();
   TestBuildLabelArt();

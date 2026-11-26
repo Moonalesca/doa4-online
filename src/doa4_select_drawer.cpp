@@ -15,8 +15,9 @@
 // test_code_copies.py compares the copy with the generated body; after a regeneration that changes the body, copy it
 // again and re-apply the three lines.
 //
-// DrawRow, per drawn row (ruling C112): with the lobby table (kButtonDigits, kBlankCell) it draws the button record 204
-// and, with the digit art, the digits of costume + 1 (select_window::PlaceRow) at the row's anchor and scale, one call
+// DrawRow, per drawn row (ruling C112): with the lobby table (kButtonDigits, kBlankCell) it draws the row's sprites
+// (select_window::PlaceRow: the button record 204 alone without the digit art; with it, Task 14 fix 1, the parts that
+// tile the label showing costume + 1, up to 11) at the row's anchor and scale, one call
 // each, writing the position block's x and y and the draw struct's id before each and putting x, y and the id back
 // after; the scale and alpha the copy stored stay. Without it (kGameIds) it draws the id the copy stored (0x6007B +
 // costume) while that record is inside sheet 6's own table (select_window::GameId), else nothing for that row.

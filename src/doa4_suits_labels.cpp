@@ -127,6 +127,17 @@ std::string DescribeInstalled(const GuestBytes& guest, uint32_t original, bool l
     text += are_digits        ? "; records 204-214 show the digit cells"
             : are_digit_blank ? "; records 204-214 " + blank_cell
                               : std::string("; records 204-214 hold something else");
+    // Task 14 fix 1: the row parts 215-253.
+    const std::array<Record, kPartRecords> parts = PartRecords(true), part_blanks = PartRecords(false);
+    bool are_parts = ink != nullptr, are_part_blank = true;
+    for (uint32_t k = 0; k < kPartRecords; ++k) {
+      const std::optional<Record> r = ReadRecord(guest, table, count, kLeftRecord + k);
+      are_parts = are_parts && r == parts[k];
+      are_part_blank = are_part_blank && r == part_blanks[k];
+    }
+    text += are_parts        ? "; records 215-253 show the row parts"
+            : are_part_blank ? "; records 215-253 " + blank_cell
+                             : std::string("; records 215-253 hold something else");
   }
   return text;
 }
@@ -430,6 +441,17 @@ std::string ComposeDigits(std::vector<uint8_t>* xpr, DigitInk* ink) {
       return "digit cell " + std::to_string(d) + " " + where(kDigitCells[d][0], kDigitCells[d][1]) + " is not empty";
     }
   }
+  // The rings padded below: the rows just above and just below each cell, at its columns (ruling C130).
+  const auto ring_rows = [](uint32_t d) { return std::array<int, 2>{kDigitCells[d][1] - 1, kDigitCells[d][1] + kDigitHeight}; };
+  for (uint32_t d = 0; d < kDigits; ++d) {
+    for (const int y : ring_rows(d)) {
+      for (int x = kDigitCells[d][0]; x < kDigitCells[d][0] + kDigitWidth; ++x) {
+        if (image[size_t(y) * kAtlasWidth + size_t(x)] != 0) {
+          return "digit cell " + std::to_string(d) + "'s ring " + where(x, y) + " is not empty";
+        }
+      }
+    }
+  }
   const Record& ten = kOldLabelRecords[kOldLabels - 1];
   if (AllZero(image, ten.x0, ten.y0, ten.x1 - ten.x0, ten.y1 - ten.y0)) return "the COS. 10 label is empty";
   // Where each digit's block is: 1..9 in COS. 1..9's cells, 0 over COS. 10's "0".
@@ -445,12 +467,24 @@ std::string ComposeDigits(std::vector<uint8_t>* xpr, DigitInk* ink) {
   const auto at_xy = [](int x, int y) { return size_t(y) * kAtlasWidth + size_t(x); };
   // The button background at each row of COS. 10's cell: its column kBackgroundX.
   const auto background = [&](int row) { return image[at_xy(ten.x0 + kBackgroundX, ten.y0 + row)]; };
+  // The fillers are cut from the composed button's band (ruling C130): its columns kBandFirst..kBandLast must be its
+  // plate at every band row. The number area (kNumberX..) is the plate by construction; the rest is COS. 10's own.
+  for (int y = kDigitY; y < kBottomRow; ++y) {
+    for (int x = kBandFirst; x <= kBandLast; ++x) {
+      const bool number = x >= kNumberX && x < kNumberX + kNumberWidth;
+      if (!number && image[at_xy(ten.x0 + x, ten.y0 + y)] != background(y)) {
+        return "the button's column " + std::to_string(x) + " differs from its column " + std::to_string(kBackgroundX) +
+               " at row " + std::to_string(y);
+      }
+    }
+  }
   DigitInk measured;
   for (uint32_t d = 0; d < kDigits; ++d) {
     InkExtent e;
     for (int x = 0; x < kDigitWidth; ++x) {
       for (int y = 0; y < kDigitHeight; ++y) {
-        if (image[at_xy(from[d][0] + x, from[d][1] + y)] == background(kDigitY + y)) continue;
+        const int off = int(image[at_xy(from[d][0] + x, from[d][1] + y)]) - int(background(kDigitY + y));
+        if (off < kInkThreshold && -off < kInkThreshold) continue;
         if (e.first < 0) e.first = x;
         e.last = x;
       }
@@ -473,6 +507,12 @@ std::string ComposeDigits(std::vector<uint8_t>* xpr, DigitInk* ink) {
         out[at_xy(kDigitCells[d][0] + x, kDigitCells[d][1] + y)] = image[at_xy(from[d][0] + x, from[d][1] + y)];
       }
     }
+    // The ring above / below: the plate of the button's row just above / below the band.
+    const std::array<int, 2> rows = ring_rows(d);
+    for (int x = 0; x < kDigitWidth; ++x) {
+      out[at_xy(kDigitCells[d][0] + x, rows[0])] = background(kDigitY - 1);
+      out[at_xy(kDigitCells[d][0] + x, rows[1])] = background(kBottomRow);
+    }
   }
   const auto write_back = [&](int x0, int y0, int width, int height) {
     for (int y = y0; y < y0 + height; ++y) {
@@ -482,15 +522,51 @@ std::string ComposeDigits(std::vector<uint8_t>* xpr, DigitInk* ink) {
     }
   };
   write_back(bx, by, kCellWidth, kCellHeight);
-  for (uint32_t d = 0; d < kDigits; ++d) write_back(kDigitCells[d][0], kDigitCells[d][1], kDigitWidth, kDigitHeight);
+  for (uint32_t d = 0; d < kDigits; ++d) {
+    write_back(kDigitCells[d][0], kDigitCells[d][1] - 1, kDigitWidth, kDigitHeight + 2);  // the cell and its ring rows
+  }
   if (ink) *ink = measured;
   return {};
 }
 
 Glyph GlyphOf(const DigitInk& ink, uint32_t digit) {
   if (digit >= kDigits) return {};
-  const InkExtent& e = ink[digit];
-  return {digit == 0 ? std::max(e.first, kZeroGlyphFirst) : e.first, e.last};
+  return {ink[digit].first, ink[digit].last};
+}
+
+int FillerColumn(int width) {
+  if (width < 1 || width > kBandWidth) return 0;
+  return kBandFirst + 1 + width - 1 <= kBandLast - 1 ? kBandFirst + 1 : kBandFirst;
+}
+
+std::optional<Part> PartOf(uint32_t record) {
+  const int band_rows = kBottomRow - kDigitY;
+  switch (record) {
+    case kLeftRecord:
+      return Part{record, 0, 0, kBandFirst, kLabelHeight};
+    case kRightRecord:
+      return Part{record, kBandLast + 1, 0, kLabelWidth - (kBandLast + 1), kLabelHeight};
+    case kTopRecord:
+      return Part{record, kBandFirst, 0, kBandWidth, kDigitY};
+    case kBottomRecord:
+      return Part{record, kBandFirst, kBottomRow, kBandWidth, kLabelHeight - kBottomRow};
+    default:
+      break;
+  }
+  if (record < kFirstFillerRecord || record >= kLobbyRecords) return std::nullopt;
+  const int width = int(record - kFirstFillerRecord) + 1;
+  return Part{record, FillerColumn(width), kDigitY, width, band_rows};
+}
+
+std::array<Record, kPartRecords> PartRecords(bool art) {
+  const Record& ten = kOldLabelRecords[kOldLabels - 1];
+  std::array<Record, kPartRecords> out;
+  for (uint32_t k = 0; k < kPartRecords; ++k) {
+    const Part p = *PartOf(kLeftRecord + k);
+    const int x = art ? kButtonCell[0] + p.column : kBlankX, y = art ? kButtonCell[1] + p.row : kBlankY;
+    out[k] = {int16_t(x), int16_t(y), int16_t(x + p.width), int16_t(y + p.height), ten.sheet, ten.image};
+  }
+  return out;
 }
 
 std::array<Record, kDigitRecords> DigitRecords(const DigitInk* ink) {
@@ -534,9 +610,11 @@ void NotInstalled(LabelArt* art, const std::string& why) {
 Extended ExtendTableFor(const GuestBytes& guest, const AllocFn& alloc, bool lobby, const LabelArt& art) {
   std::vector<Record> more;
   if (lobby) {
-    const std::array<Record, kDigitRecords> digits =
-        DigitRecords(art.digits_error.empty() && art.ink ? &*art.ink : nullptr);
+    const bool composed = art.digits_error.empty() && art.ink;
+    const std::array<Record, kDigitRecords> digits = DigitRecords(composed ? &*art.ink : nullptr);
+    const std::array<Record, kPartRecords> parts = PartRecords(composed);
     more.assign(digits.begin(), digits.end());
+    more.insert(more.end(), parts.begin(), parts.end());
   }
   return ExtendTable(guest, alloc, NewRecords(art.labels_error.empty()), more);
 }

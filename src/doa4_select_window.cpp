@@ -62,17 +62,46 @@ Columns DigitColumns(uint32_t number, const labels::DigitInk& ink) {
   return out;
 }
 
+Parts RowParts(uint32_t number, const labels::DigitInk& ink) {
+  Parts out;
+  const auto add = [&](const labels::Part& p) { out.part[out.count++] = p; };
+  const auto fixed = [](uint32_t record) { return *labels::PartOf(record); };
+  const int band_rows = labels::kBottomRow - labels::kDigitY;
+  // A plate filler over band columns [from, to): one record of that width, placed at `from`.
+  const auto filler = [&](int from, int to) {
+    if (to > from) add({labels::kFirstFillerRecord + uint32_t(to - from - 1), from, labels::kDigitY, to - from, band_rows});
+  };
+  add(fixed(labels::kLeftRecord));
+  add(fixed(labels::kTopRecord));
+  add(fixed(labels::kBottomRecord));
+  const Columns columns = DigitColumns(number, ink);
+  int pen = kPlainFirst;  // the first band column not yet covered
+  for (uint32_t k = 0; k < columns.count; ++k) {
+    const labels::Glyph g = labels::GlyphOf(ink, uint32_t(columns.digit[k]));
+    filler(pen, columns.x[k]);
+    const int width = g.last - g.first + 1;
+    add({labels::kFirstDigitRecord + uint32_t(columns.digit[k]), columns.x[k], labels::kDigitY, width, band_rows});
+    pen = columns.x[k] + width;
+  }
+  filler(pen, kPlainLast + 1);
+  add(fixed(labels::kRightRecord));
+  return out;
+}
+
 Row PlaceRow(uint32_t costume, float x, float y, float sx, float sy, const labels::DigitInk* ink) {
   Row row;
-  row.sprites[0] = {kSpriteSheet | labels::kButtonRecord, x, y};
-  row.count = 1;
-  if (!ink) return row;
-  // A digit's 15 rows start at the button's row kDigitY: its centre sits this far below the button's.
-  const float dy = float(labels::kDigitY) + float(labels::kDigitHeight) / 2.0f - float(kButtonHeight) / 2.0f;
-  const Columns columns = DigitColumns(costume + 1, *ink);
-  for (uint32_t k = 0; k < columns.count; ++k) {
-    row.sprites[row.count++] = {kSpriteSheet | (labels::kFirstDigitRecord + uint32_t(columns.digit[k])),
-                                x + sx * float(columns.x[k]), y + sy * dy};
+  if (!ink) {
+    row.sprites[0] = {kSpriteSheet | labels::kButtonRecord, x, y};
+    row.count = 1;
+    return row;
+  }
+  // Each part from the label's own column and rows: its left edge at x + sx * column, its vertical centre (the draw's
+  // anchor, Task 13 Q1) at y + sy * (row + height / 2 - the button's height / 2).
+  const Parts parts = RowParts(costume + 1, *ink);
+  for (uint32_t k = 0; k < parts.count; ++k) {
+    const labels::Part& p = parts.part[k];
+    const float dy = float(p.row) + float(p.height) / 2.0f - float(kButtonHeight) / 2.0f;
+    row.sprites[row.count++] = {kSpriteSheet | p.record, x + sx * float(p.column), y + sy * dy};
   }
   return row;
 }

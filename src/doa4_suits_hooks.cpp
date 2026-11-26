@@ -64,7 +64,7 @@
 //   leak onto other work on this thread.
 //   In a LOBBY process (InstallSelectWindow, costume limit plan Task 13) the hook never runs the original: our copy
 //   (doa4_select_drawer.cpp) draws a 15-row window of the list, each row the "COS." button and its digits (records
-//   204-214) or, without the lobby table, the game's own label ids up to COS. 74; the same pointer check, WARN and
+//   204-253, Task 14 fix 1: the row tiled by parts) or, without the lobby table, the game's own label ids up to COS. 74; the same pointer check, WARN and
 //   ListingScope apply. A match process keeps the path above unchanged.
 // - sub_823BF210(r3, draw struct r4, r5): the sprite resolver. It reads the id at r4 + 4 at entry
 //   (.7.cpp:52498/52508) and stores that same word into the queued 2D command (:52940/52942). While
@@ -269,7 +269,7 @@ void CheckRowsAtDrawer(uint8_t* base) {
 
 std::atomic<uint32_t> g_label_table{0};
 std::atomic<bool> g_label_table_lost{false};  // the pointer word stopped naming the table (WARN once)
-std::atomic<uint32_t> g_label_records{0};      // records in the installed table (Task 13: 215 in a lobby)
+std::atomic<uint32_t> g_label_records{0};      // records in the installed table (Task 14 fix 1: 254 in a lobby)
 // The windowed list (Task 13): switched on once in a lobby before guest code runs; the ink copied before the switch.
 std::atomic<bool> g_select_window{false};
 doa4::labels::DigitInk g_window_ink_storage{};

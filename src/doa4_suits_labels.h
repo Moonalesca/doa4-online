@@ -120,10 +120,12 @@ Extended ExtendTable(const GuestBytes& guest, const AllocFn& alloc, const std::a
 //  "the sheet-6 sprite table pointer names 0x...: records 0-196 equal the original" (or "N of records
 //  0-196 differ from the original"), then "; records 197-203 show the COS. 11-17 cells", "... show
 //  the blank cell (212,174)" or "... hold something else".
-// With `lobby` (the 215-record table of a lobby process): "names 0x... (215 records): ..." and, after the
+// With `lobby` (the 254-record table of a lobby process): "names 0x... (254 records): ..." and, after the
 // records 197-203 part, "; records 204-214 show the digit cells", "... show the blank cell (212,174)" or
+// "... hold something else", then "; records 215-253 show the row parts", "... show the blank cell (212,174)" or
 // "... hold something else". Without it the text is the match process's, unchanged. Records 204-214 are the digit cells
 // when they equal DigitRecords(ink) (Task 13: narrowed to the glyphs of that ink); without `ink` they never are.
+// Records 215-253 are the row parts when they equal PartRecords(true) and `ink` is given.
 struct InkExtent;
 std::string DescribeInstalled(const GuestBytes& guest, uint32_t original, bool lobby = false,
                               const std::array<InkExtent, 10>* ink = nullptr);
@@ -224,13 +226,51 @@ std::shared_ptr<const afs::Overlay> BuildLabelOverlay(const std::filesystem::pat
 //    digit 0: COS. 10's block over its "0" (kDigitToX..), the block ComposeLabels overwrites. On the game's
 //    art the blocks of 1-9 hold no texel of the "COS." text (it ends at column 59); the "0" block's first two
 //    columns hold three anti-alias texels that lie between the "1" and the "0" of "10" (rows 8 and 17).
-// The lobby's extended table has kLobbyRecords records: 204 the blank button, 205..214 the digits 0..9.
-// Without the digit art each of them shows the transparent blank cell (kBlankX, kBlankY) at its own size.
+// The lobby's extended table has kLobbyRecords records: 204 the blank button, 205..214 the digits 0..9, 215..253 the
+// row parts (Task 14 fix 1, below). Without the digit art each of them shows the transparent blank cell (kBlankX,
+// kBlankY) at its own size.
 inline constexpr uint32_t kButtonRecord = 204;
 inline constexpr uint32_t kFirstDigitRecord = 205;
 inline constexpr uint32_t kDigits = 10;
 inline constexpr uint32_t kDigitRecords = 1 + kDigits;
-inline constexpr uint32_t kLobbyRecords = kExtendedRecords + kDigitRecords;  // 215
+
+// ---- The row parts (Task 14 fix 1, rulings C122 / C126): a row TILES its 103x32 label, every texel drawn by exactly
+// one sprite. Drawn at alpha 127 a plate texel drawn twice (the button, then a digit block over it) read lighter than
+// the plate around it (the white box of the user's first look). Label columns / rows (the button's record = column 0):
+//  - LEFT  columns 0..57, rows 0..31 (the "COS." text ends at column 57);
+//  - RIGHT columns 93..102, rows 0..31 (the shadow starts at column 93);
+//  - TOP   columns 58..92, rows 0..4;  BOTTOM columns 58..92, rows 20..31;
+//  - the middle band, columns 58..92, rows 5..19, tiled left to right by plate fillers and the digits' glyph strips.
+// On the game's art columns 58..92 of the composed button equal its column 85 at every row 5..19 (C125 Q3, and
+// ComposeDigits refuses otherwise), so a filler of any width shows the plate wherever it is placed. Filler width w
+// (1..35) is record kFirstFillerRecord + w - 1, cut from the button's columns FillerColumn(w) .. + w - 1, rows 5..19.
+inline constexpr int kLabelWidth = 103;  // COS. 10's record, the button's
+inline constexpr int kLabelHeight = 32;
+inline constexpr int kBandFirst = 58;
+inline constexpr int kBandLast = 92;
+inline constexpr int kBandWidth = kBandLast - kBandFirst + 1;  // 35
+inline constexpr int kBottomRow = 20;                          // kDigitY + kDigitHeight: the band's rows are 5..19
+inline constexpr uint32_t kLeftRecord = 215;
+inline constexpr uint32_t kRightRecord = 216;
+inline constexpr uint32_t kTopRecord = 217;
+inline constexpr uint32_t kBottomRecord = 218;
+inline constexpr uint32_t kFirstFillerRecord = 219;  // width 1; width 35 = record 253
+inline constexpr uint32_t kPartRecords = 4 + uint32_t(kBandWidth);  // 39
+inline constexpr uint32_t kLobbyRecords = kExtendedRecords + kDigitRecords + kPartRecords;  // 254
+
+// Where a part lies in the label: its record, first column, first row, width and height (texels).
+struct Part {
+  uint32_t record = 0;
+  int column = 0, row = 0, width = 0, height = 0;
+  bool operator==(const Part&) const = default;
+};
+// The label rectangle of part record `record` (215..253); nothing for any other record (a digit strip's columns
+// depend on the ink: GlyphOf).
+std::optional<Part> PartOf(uint32_t record);
+// The button column a filler of `width` is cut from: 59 while the filler ends by column 91 (so both its neighbours in
+// the atlas are plate: column 58 on the left, <= 92 on the right, never the "." of "COS." at column 57 or the shadow
+// at 93, which a bilinear fetch at its edge would blend in), else 58 (widths 34, 35). 0 outside 1..35.
+int FillerColumn(int width);
 
 // Where the cells go. Found by the Task 12 census on the game's files (a scratch tool outside this
 // repository): texels that are palette index 0 in image 0 of both spChrN.xpr and spChrW.xpr, that none of
@@ -258,7 +298,10 @@ inline constexpr int kBackgroundX = 85;  // the column of COS. 10's cell that st
 std::array<int, 3> DigitsOf(uint32_t number);
 
 // A digit's ink inside its 13-wide block: the first and last column holding a texel that differs from the
-// button background (COS. 10's column kBackgroundX) at the same row. For Task 13's spacing.
+// button background (COS. 10's column kBackgroundX) at the same row by at least kInkThreshold (Task 14 fix 1, ruling
+// C121: the game's blocks hold texels 2-3 levels off the plate that are no ink; its faintest real ink column is 33
+// off). For the row's spacing and the glyph strips.
+inline constexpr int kInkThreshold = 16;
 struct InkExtent {
   int first = -1, last = -1;
   bool operator==(const InkExtent&) const = default;
@@ -270,25 +313,35 @@ using DigitInk = std::array<InkExtent, kDigits>;  // digits 0..9
 // stores each digit's ink extent there. Otherwise returns why, and `xpr` and `ink` are unchanged:
 //  - the reasons of ComposeLabels for the file and image 0;
 //  - "the button cell (1,208) is not empty" / "digit cell d (x,y) is not empty": a texel that is not 0;
+//  - "digit cell d's ring (x,y) is not empty": a texel of the row just above or just below the cell, at its
+//    columns, that is not 0 (those rows are padded, below);
 //  - "the COS. 10 label is empty", "the digit of COS. k is empty" (k = 1..9), "the 0 of COS. 10 is empty";
+//  - "the button's column c differs from its column 85 at row r": the composed button's columns kBandFirst..
+//    kBandLast are not its plate at a row of the band (5..19), so a filler would not show the plate (ruling C130);
 //  - "digit d shows no ink against the button background".
+// Task 14 fix 1 (ruling C122): the rows just above and just below each digit cell (its ring, at the cell's columns)
+// are padded with the button's plate at rows kDigitY - 1 and kDigitY + kDigitHeight, so a filtered fetch at a glyph
+// strip's top or bottom edge reads plate, as it would inside the button, not 0.
 // Independent of ComposeLabels: the cells do not overlap kNewCells and the sources are COS. 1..10.
 std::string ComposeDigits(std::vector<uint8_t>* xpr, DigitInk* ink = nullptr);
 
-// A digit's glyph: the block columns its record shows (Task 13, ruling C113). Its ink, except that digit 0's starts at
-// column kZeroGlyphFirst at the earliest: its block's first two columns hold anti-alias texels of the "1" of COS. 10,
-// not of the "0" (ruling C108). Narrowed this way, digits placed side by side never cover each other's ink.
+// A digit's glyph: the block columns its record shows (Task 13, ruling C113): its ink. (Task 13's rule that digit 0's
+// glyph starts at column 2 at the earliest is gone: at kInkThreshold its block's first two columns, the "1"'s faint
+// anti-alias texels, are no ink.) Digits placed side by side never cover each other's ink.
 struct Glyph {
   int first = 0, last = 0;
   bool operator==(const Glyph&) const = default;
 };
-inline constexpr int kZeroGlyphFirst = 2;
 Glyph GlyphOf(const DigitInk& ink, uint32_t digit);
 
 // Records 204..214: the blank button (COS. 10's record size at kButtonCell) and the digits 0..9 when the digit art was
 // composed (`ink`, its measured extents): digit d is the 15-row strip of its 13x15 cell at kDigitCells[d] that holds
 // its glyph (GlyphOf). Without `ink` the blank cell (kBlankX, kBlankY) at each one's size (13x15 for a digit).
 std::array<Record, kDigitRecords> DigitRecords(const DigitInk* ink);
+
+// Records 215..253 (the row parts, PartOf): with the digit art (`art`) each part's rectangle of the composed blank
+// button at kButtonCell; without it the blank cell at each one's size.
+std::array<Record, kPartRecords> PartRecords(bool art);
 
 // "0:0-11 1:3-9 ...": each digit's ink extent, for the start-up log.
 std::string DescribeInk(const DigitInk& ink);
@@ -317,7 +370,8 @@ std::string OverlayParts(const LabelArt& art);
 void NotInstalled(LabelArt* art, const std::string& why);
 
 // ExtendTable for a process: records 197-203 from whether COS. 11-17 composed, and in a lobby records
-// 204-214 from whether the digit cells composed. A match process gets no records past 203 (ruling C1).
+// 204-253 (DigitRecords, PartRecords) from whether the digit cells composed. A match process gets no records past
+// 203 (ruling C1).
 Extended ExtendTableFor(const GuestBytes& guest, const AllocFn& alloc, bool lobby, const LabelArt& art);
 
 }  // namespace doa4::labels
