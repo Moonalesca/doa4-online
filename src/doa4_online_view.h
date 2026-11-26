@@ -33,6 +33,10 @@ struct View {
   std::string status_line;
   std::string suits_line;                              // which swimsuit case the two players are in, or empty (Status::suits_text)
   std::string event_line;   // Status::event; the session_refused text when the lobby set only the flag
+  // Router advice: rules::RouterLine(Status::router, Status::port), only for the host while hosting (outside a session),
+  // else empty; router_warn for kBehindRouter, kOtherAddress and kNotOpened (drawn in the note colour)
+  std::string router_line;
+  bool router_warn = false;
   bool show_join = false, show_host = false, show_code = false, show_reach_out = false, show_start = false,
        show_leave = false, show_disconnect = false;
   bool start_enabled = false, delay_enabled = false;  // delay locked while starting / in a session
@@ -104,8 +108,9 @@ std::string BannerText(bool waiting, Ending ending, std::string_view reason = {}
 
 // The F9 box lines for a connection (empty when `connected` is false): "Ping 42 ms", "Delay 2 frames (33 ms)".
 std::vector<std::string> StatsLines(bool connected, float ping_ms, int delay_frames);
-// "Last line the tab logs once per change": "[doa4][NET] tab: <state> start=<0|1> leave=<0|1> join_host=<0|1>" and, when the Host/Join note is not
-// empty, " note=<join_host_note>".
+// "Last line the tab logs once per change": "[doa4][NET] tab: <state> start=<0|1> leave=<0|1> join_host=<0|1>", then,
+// when the view has a Router line, " router=<rules::RouterName of the lobby's router>" (a word, never an address), and,
+// when the Host/Join note is not empty, " note=<join_host_note>".
 std::string TabLogLine(const In& in, const View& view);
 
 // Codes in the join and Reach out fields (the user, 2026-11-11): whitespace never belongs in one, so a code that arrives

@@ -10,6 +10,7 @@
 using namespace doa4::online_view;
 using doa4::np::online::State;
 using doa4::np::online::Status;
+using doa4::np::rules::RouterOutcome;
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -482,7 +483,24 @@ static void TestTabLogLine() {
   s.in_session = true;
   CHECK_EQ(TabLogLine(s, Describe(s)), "[doa4][NET] tab: in_session start=0 leave=1 join_host=1");
   In h = Open(State::kHosting, true);
-  CHECK_EQ(TabLogLine(h, Describe(h)), "[doa4][NET] tab: hosting start=0 leave=0 join_host=1");
+  // router advice (Task 3): a host hosting has a Router line (Status::router defaults to kOff), so the line names the
+  // outcome by its word (re-pinned: before Task 3 this row ended at join_host=1)
+  CHECK_EQ(TabLogLine(h, Describe(h)), "[doa4][NET] tab: hosting start=0 leave=0 join_host=1 router=off");
+  h.lobby.router = RouterOutcome::kBehindRouter;
+  h.lobby.port = 7203;
+  CHECK_EQ(TabLogLine(h, Describe(h)), "[doa4][NET] tab: hosting start=0 leave=0 join_host=1 router=behind_router");
+  // with a Host/Join note, note= comes after router=
+  In hn = h;
+  hn.update_busy = true;
+  CHECK_EQ(TabLogLine(hn, Describe(hn)),
+           "[doa4][NET] tab: hosting start=0 leave=0 join_host=0 router=behind_router note=An update is downloading.");
+  // a joiner's line has no router= (no Router line), whatever its lobby's router says
+  In j = Open(State::kConnecting, false);
+  j.lobby.router = RouterOutcome::kBehindRouter;
+  CHECK_EQ(TabLogLine(j, Describe(j)), "[doa4][NET] tab: connecting start=0 leave=0 join_host=1");
+  In jh = Open(State::kHosting, false);  // a lobby state the joiner never has, but is_host false: no Router line
+  jh.lobby.router = RouterOutcome::kBehindRouter;
+  CHECK(!Has(TabLogLine(jh, Describe(jh)), " router="));
   CHECK_EQ(TabLogLine(In{}, Describe(In{})), "[doa4][NET] tab: offline start=0 leave=0 join_host=1");
   // an in_session process whose lobby still says connecting reports the session (the process-level flag wins)
   In e = Open(State::kConnecting, false);
@@ -497,6 +515,48 @@ static void TestTabLogLine() {
   u.update_busy = true;
   CHECK_EQ(TabLogLine(u, Describe(u)),
            "[doa4][NET] tab: offline start=0 leave=0 join_host=0 note=An update is downloading.");
+}
+
+// router advice (Task 3): router_line_only_host_hosting. The Router line (rules::RouterLine of Status::router and the
+// lobby's port) is shown only to the host while hosting, outside a session; router_warn for the three outcomes that tell
+// the host to change something (kBehindRouter, kOtherAddress, kNotOpened).
+static void TestRouterLineOnlyHostHosting() {
+  struct Row {
+    RouterOutcome o;
+    bool warn;
+  };
+  const Row rows[] = {{RouterOutcome::kBehindRouter, true}, {RouterOutcome::kNotOpened, true},
+                      {RouterOutcome::kOtherAddress, true}, {RouterOutcome::kOpened, false},
+                      {RouterOutcome::kWorking, false},     {RouterOutcome::kOff, false}};
+  for (const Row& r : rows) {
+    In in = Open(State::kHosting, true);
+    in.lobby.router = r.o;
+    in.lobby.port = 7203;
+    const View v = Describe(in);
+    CHECK_EQ(v.router_line, doa4::np::rules::RouterLine(r.o, 7203));
+    CHECK(!v.router_line.empty());
+    CHECK(v.router_warn == r.warn);
+  }
+  // the line names the port the lobby reports, never an address
+  In p = Open(State::kHosting, true);
+  p.lobby.router = RouterOutcome::kNotOpened;
+  p.lobby.port = 7210;
+  CHECK_EQ(Describe(p).router_line, "Router: did not open UDP 7210");
+  // nobody else sees it: a joiner connecting, a connected host, a session process whose lobby says hosting, and a lobby
+  // that is not open (its Status says hosting)
+  In a = Open(State::kConnecting, false);
+  In b = Open(State::kConnected, true);
+  In c = Open(State::kHosting, true);
+  c.in_session = true;
+  In d = Open(State::kHosting, true);
+  d.lobby_open = false;
+  for (In* x : {&a, &b, &c, &d}) {
+    x->lobby.router = RouterOutcome::kBehindRouter;
+    x->lobby.port = 7203;
+    const View v = Describe(*x);
+    CHECK_EQ(v.router_line, "");
+    CHECK(!v.router_warn);
+  }
 }
 
 // Plan 1b Task 4: Check for Updates is enabled only when the lobby is Offline (or was never opened) and no session runs
@@ -789,6 +849,7 @@ int main() {
   TestBanner();
   TestBannerReason();
   TestTabLogLine();
+  TestRouterLineOnlyHostHosting();
   TestUpdateButton();
   TestUpdateLocksJoinHost();
   TestJoinerCodeWhileConnecting();

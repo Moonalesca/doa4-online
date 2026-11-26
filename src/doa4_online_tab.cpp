@@ -57,10 +57,22 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
 
   ImGui::SeparatorText("Online play");
   ImGui::TextWrapped("%s", view.status_line.c_str());
+  // router advice: the host's Router line, wrapped (TextColored does not wrap), in the note colour when it asks for a change
+  if (!view.router_line.empty()) {
+    if (view.router_warn) {
+      ImGui::PushStyleColor(ImGuiCol_Text, kNoteColor);
+      ImGui::TextWrapped("%s", view.router_line.c_str());
+      ImGui::PopStyleColor();
+    } else {
+      ImGui::TextWrapped("%s", view.router_line.c_str());
+    }
+  }
   if (!view.suits_line.empty()) ImGui::TextWrapped("%s", view.suits_line.c_str());
   if (!view.event_line.empty()) {
     const bool refusal = in.lobby.refusal != "none" || in.lobby.session_refused;
-    ImGui::TextColored(refusal ? kErrorColor : kNoteColor, "%s", view.event_line.c_str());
+    ImGui::PushStyleColor(ImGuiCol_Text, refusal ? kErrorColor : kNoteColor);
+    ImGui::TextWrapped("%s", view.event_line.c_str());
+    ImGui::PopStyleColor();
   }
   if (!view.diagnostics_line.empty()) ImGui::TextDisabled("%s", view.diagnostics_line.c_str());
   if (!view.display_note.empty()) ImGui::TextColored(kNoteColor, "%s", view.display_note.c_str());

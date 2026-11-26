@@ -142,6 +142,13 @@ View Describe(const In& in) {
       !st.my_code.empty()) {
     v.show_code = true;
   }
+  // router advice: what the router did for the host's port, only while the host waits for a joiner
+  if (!session && state == State::kHosting && st.is_host) {
+    v.router_line = np::rules::RouterLine(st.router, st.port);
+    v.router_warn = st.router == np::rules::RouterOutcome::kBehindRouter ||
+                    st.router == np::rules::RouterOutcome::kOtherAddress ||
+                    st.router == np::rules::RouterOutcome::kNotOpened;
+  }
   v.code_note = joiner_waiting ? kJoinerCodeNote : st.code_note;
   v.hint = (state == State::kConnected && !st.is_host && !session) ? kJoinerHint : st.hint;
 
@@ -233,6 +240,7 @@ std::string TabLogLine(const In& in, const View& view) {
   return std::string("[doa4][NET] tab: ") + StateText(state) + " start=" + (view.start_enabled ? "1" : "0") +
          " leave=" + (view.show_leave ? "1" : "0") +
          " join_host=" + (view.join_host_enabled ? "1" : "0") +
+         (view.router_line.empty() ? std::string() : std::string(" router=") + np::rules::RouterName(in.lobby.router)) +
          (view.join_host_note.empty() ? std::string() : " note=" + view.join_host_note);
 }
 

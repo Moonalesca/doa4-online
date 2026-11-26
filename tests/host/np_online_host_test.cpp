@@ -2346,7 +2346,8 @@ static void TestTentativePeer() {
   host.Host(0);
   CHECK(WaitState(host, State::kHosting, 1000));
   const uint16_t hp = host.status().port;
-  CHECKF(host.status().hint == rules::HostWaitingHint(hp, rules::RouterOutcome::kOpened), "hosting hint '%s'", host.status().hint.c_str());
+  CHECKF(host.status().hint == rules::HostWaitingHint(hp, rules::RouterOutcome::kOff), "hosting hint '%s'", host.status().hint.c_str());
+  CHECK(host.status().router == rules::RouterOutcome::kOff);  // LoopCfg: UPnP off
   // the spoofed holder: a valid Hello from an address that never answers a Ping (pong_token stays 0)
   FakePeer spoof;
   spoof.Send(hp, wire::Type::kHello, 0, HelloBody(hs.build, "dev", kFilesText));
@@ -2659,6 +2660,11 @@ static void TestUpnpCalls() {
     CHECKF(l.StartInSession(s.P(), c, h, nullptr, &e), "StartInSession: %s", e.c_str());
     CHECKF(g_upnp_map.load() == m0 + 1 && g_upnp_port.load() == h.local_port, "session map calls %d, port %u (want %u)",
            g_upnp_map.load() - m0, g_upnp_port.load(), h.local_port);
+    // router advice (Task 3): the session process polls UPnP too (kUpnpPollMs), but writes no router line
+    const int g0 = g_upnp_get;
+    SleepMs(1200);
+    CHECKF(g_upnp_get.load() >= g0 + 1, "the session process did not poll UPnP (%d Get calls in 1200 ms)", g_upnp_get.load() - g0);
+    CHECKF(s.log.Count("[doa4][NET] router:") == 0, "a session process logged %d router lines", s.log.Count("[doa4][NET] router:"));
     l.Stop();
     CHECK(g_upnp_unmap.load() == u0 + 1);
   }
@@ -2682,6 +2688,116 @@ static void TestUpnpCalls() {
     SleepMs(1200);  // the same give-up is one event, not one per poll
     CHECK(s.log.Count("[doa4][NET] UPnP: The router's mapping") == 1 && s.log.Count("event: The router's mapping") == 1);
     l.Stop();
+    std::lock_guard<std::mutex> lock(g_upnp_mu);
+    g_upnp_result = {};
+  }
+  {
+    // router advice (Task 3), router_follows_upnp_result: Status::router is RouterOf over upnp::Get(), the hosting hint
+    // follows it, and each change of the outcome is one log line "[doa4][NET] router: <word> - <message>"
+    Side s("router_follows_upnp_result");
+    online::Lobby l;
+    if (!StartLobby(l, s, c)) return;
+    l.Host(0);
+    CHECK(WaitState(l, State::kHosting, 1000));
+    const uint16_t port = l.status().port;
+    CHECKF(l.status().router == rules::RouterOutcome::kWorking, "router %s (want working: the default result)",
+           rules::RouterName(l.status().router));
+    CHECK(l.status().hint == rules::HostWaitingHint(port, rules::RouterOutcome::kWorking));
+    {
+      std::lock_guard<std::mutex> lock(g_upnp_mu);
+      g_upnp_result.state = upnp::State::kOk;
+      g_upnp_result.behind_router = true;
+      g_upnp_result.message = "UDP 7200 opened on the router, but it sits behind another router (test).";
+    }
+    CHECKF(WaitFor([&] { return l.status().router == rules::RouterOutcome::kBehindRouter; }, 2500), "router %s",
+           rules::RouterName(l.status().router));
+    CHECKF(l.status().hint == rules::HostWaitingHint(port, rules::RouterOutcome::kBehindRouter), "hint '%s'",
+           l.status().hint.c_str());
+    // the poll has seen the change: wait for its line first, so the 1200 ms below hold at least one more poll (a lobby that
+    // logged every poll would log it again there; without this wait the window can hold only the first poll)
+    CHECK(WaitFor([&] { return s.log.Count("[doa4][NET] router: behind_router - UDP 7200 opened") >= 1; }, 2500));
+    SleepMs(1200);
+    CHECKF(s.log.Count("[doa4][NET] router: behind_router - UDP 7200 opened") == 1, "behind_router lines %d",
+           s.log.Count("[doa4][NET] router: behind_router - UDP 7200 opened"));
+    {
+      std::lock_guard<std::mutex> lock(g_upnp_mu);
+      g_upnp_result.state = upnp::State::kFailed;
+      g_upnp_result.lost = 1;
+      g_upnp_result.message = "The router's mapping of UDP 7200 ran out and could not be renewed (test).";
+      g_upnp_result.behind_router = false;
+    }
+    CHECKF(WaitFor([&] { return l.status().router == rules::RouterOutcome::kNotOpened; }, 2500), "router %s",
+           rules::RouterName(l.status().router));
+    CHECKF(l.status().hint == rules::HostWaitingHint(port, rules::RouterOutcome::kNotOpened), "hint '%s'",
+           l.status().hint.c_str());
+    CHECKF(WaitFor([&] { return l.status().event == "The router's mapping of UDP 7200 ran out and could not be renewed (test)."; }, 2500),
+           "event '%s'", l.status().event.c_str());
+    SleepMs(1200);
+    CHECKF(s.log.Count("[doa4][NET] router: not_opened - The router's mapping") == 1, "not_opened lines %d",
+           s.log.Count("[doa4][NET] router: not_opened - The router's mapping"));
+    l.Stop();
+    std::lock_guard<std::mutex> lock(g_upnp_mu);
+    g_upnp_result = {};
+  }
+  g_upnp_expected += UpnpCalls() - before;
+}
+
+// router advice (Task 3): the router opened the port, but STUN sees this socket at another public address (a VPN, a
+// second connection): kOtherAddress, logged once with both addresses; the same address again is kOpened.
+static int LinesWithBoth(LogSink& log, const std::string& a, const std::string& b) {
+  std::lock_guard<std::mutex> lock(log.mu);
+  int n = 0;
+  for (const auto& l : log.lines) n += (l.second.find(a) != std::string::npos && l.second.find(b) != std::string::npos) ? 1 : 0;
+  return n;
+}
+static void TestRouterOtherAddress() {
+  if (!Group("router advice: the router's outside address differs from STUN's -> other_address (fake STUN, stand-in UPnP)")) return;
+  const int before = UpnpCalls();
+  {
+    rules::Endpoint stun_ep;
+    stun_ep.ip = {1, 2, 3, 4};
+    stun_ep.port = 51234;
+    FakeStun f1, f2;
+    f1.answer = stun_ep;
+    f2.answer = stun_ep;  // the same answer from both: cone
+    f1.Begin();
+    f2.Begin();
+    Side s("router_other");
+    net::Config c = LoopCfg();
+    c.upnp = true;
+    c.stun = true;
+    c.stun_servers = {Addr(f1.sock.port), Addr(f2.sock.port)};
+    c.stun_refresh_ms = 300;
+    online::Lobby l;
+    if (StartLobby(l, s, c)) {
+      CHECKF(WaitFor([&] { return l.status().nat == rules::Nat::kCone; }, 2000), "nat %d", int(l.status().nat));
+      l.Host(0);  // `asked` needs the Host
+      CHECK(WaitState(l, State::kHosting, 1000));
+      const uint16_t port = l.status().port;
+      {
+        std::lock_guard<std::mutex> lock(g_upnp_mu);
+        g_upnp_result.state = upnp::State::kOk;
+        g_upnp_result.external_ip = "5.6.7.8";
+      }
+      CHECKF(WaitFor([&] { return l.status().router == rules::RouterOutcome::kOtherAddress; }, 2500), "router %s",
+             rules::RouterName(l.status().router));
+      CHECK(l.status().hint == rules::HostWaitingHint(port, rules::RouterOutcome::kOtherAddress));
+      CHECK(WaitFor([&] { return s.log.Count("router: other_address") >= 1; }, 2500));  // the poll's line, then one more poll
+      SleepMs(1200);
+      CHECKF(LinesWithBoth(s.log, "[doa4][NET] router: other_address", "(router 5.6.7.8, STUN 1.2.3.4:51234)") == 1 &&
+                 s.log.Count("router: other_address") == 1,
+             "other_address lines %d (with both addresses %d)", s.log.Count("router: other_address"),
+             LinesWithBoth(s.log, "[doa4][NET] router: other_address", "(router 5.6.7.8, STUN 1.2.3.4:51234)"));
+      {
+        std::lock_guard<std::mutex> lock(g_upnp_mu);
+        g_upnp_result.external_ip = "1.2.3.4";
+      }
+      CHECKF(WaitFor([&] { return l.status().router == rules::RouterOutcome::kOpened; }, 2500), "router %s",
+             rules::RouterName(l.status().router));
+      l.Stop();
+    }
+  }
+  {
     std::lock_guard<std::mutex> lock(g_upnp_mu);
     g_upnp_result = {};
   }
@@ -2883,6 +2999,7 @@ int main(int argc, char** argv) {
   TestStrangerEvents();
   TestJoinerCancel();
   TestUpnpCalls();
+  TestRouterOtherAddress();
   TestJunkFloodJoin();
   TestConcurrentStop();
   TestNoLogUnderLock();

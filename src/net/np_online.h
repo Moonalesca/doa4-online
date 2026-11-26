@@ -54,7 +54,8 @@
 // UPnP: with net::Config::upnp, Host maps the port and so does StartInSession (the session process maps it again);
 // Stop unmaps. Every kUpnpPollMs the lobby reads upnp::Get(): a
 // renewal that gave up (Result::lost moved) becomes the event line, once per give-up (R2-I1). The app leaves upnp off
-// with loopback.
+// with loopback. Router advice: Status::router is rules::RouterOf over that result and STUN's address; a lobby (never a
+// session process) logs "[doa4][NET] router: <word> - <message>" once per change of it.
 #pragma once
 #include <array>
 #include <cstdint>
@@ -86,6 +87,8 @@ struct Status {
   int delay = 2; bool delay_auto = true;   // what Start would use
   rules::Nat nat = rules::Nat::kNoAnswer;
   std::string upnp;                 // upnp::Result message ("UPnP off" when net::Config::upnp is off or loopback)
+  // what the router did (RouterOf over the UPnP result and STUN); the view shows it to the host while hosting
+  rules::RouterOutcome router = rules::RouterOutcome::kOff;
   uint16_t port = 0;
   uint32_t dropped = 0;             // all Drop reasons summed (the diagnostics line, spec 7): transport + lobby
   bool can_start = false;           // host, connected, >= 4 ping samples (R14)

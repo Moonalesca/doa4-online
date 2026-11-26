@@ -332,6 +332,7 @@ struct Lobby::Impl {
   bool upnp_started = false;
   uint32_t upnp_polled = 0;     // R2-I1: when upnp::Get() was last read
   uint32_t upnp_lost_seen = 0;  // the Result::lost already turned into an event
+  rules::RouterOutcome router_seen = rules::RouterOutcome::kOff;  // router advice: the outcome last logged (lobby only)
   // pings
   uint32_t ping_sent = 0;
   bool ping_ever = false;
@@ -434,6 +435,10 @@ struct Lobby::Impl {
   }
   void SetEvent(const std::string& text, const char* refusal_kind = "none");
   Status SnapshotLocked() const;
+  // Router advice: the facts rules::RouterOf reads, from one upnp::Get() result and one transport Stats snapshot. The
+  // only place they are built (SnapshotLocked and the UPnP poll both call it). `r` is a default Result when UPnP was not
+  // asked (upnp::Get() is called only under cfg.upnp && upnp_started).
+  rules::RouterFacts FactsLocked(const upnp::Result& r, const net::Stats& ts) const;
   void WriteStatus(uint32_t now);
   void ApplyRequests(const std::string& text, uint32_t now);
   void Apply(const Command& c, uint32_t now);
@@ -513,7 +518,10 @@ Status Lobby::Impl::SnapshotLocked() const {
     e.port = s.port;
     s.my_code = rules::MakeJoinCode(e);
   }
-  s.upnp = cfg.upnp ? (upnp_started ? upnp::Get().message : "UPnP: not asked yet") : "UPnP off";
+  // one upnp::Get() feeds both the message and the router outcome (called only when UPnP was asked, as before)
+  const upnp::Result ur = (cfg.upnp && upnp_started) ? upnp::Get() : upnp::Result{};
+  s.upnp = cfg.upnp ? (upnp_started ? ur.message : "UPnP: not asked yet") : "UPnP off";
+  s.router = rules::RouterOf(FactsLocked(ur, ts));
   s.session_refused = session_refused;
   s.refusal = refusal;
   s.leave_kept = leave_kept;
@@ -536,7 +544,7 @@ Status Lobby::Impl::SnapshotLocked() const {
   s.can_start = is_host && state == State::kConnected && rtt_n >= 4;
   switch (state) {
     case State::kOffline: s.hint = ""; break;
-    case State::kHosting: s.hint = rules::HostWaitingHint(s.port, rules::RouterOutcome::kOpened); break;  // R2-I2: the likely causes if nobody gets in
+    case State::kHosting: s.hint = rules::HostWaitingHint(s.port, s.router); break;  // R2-I2 + router advice: what to do if nobody gets in
     case State::kConnecting: s.hint = session ? "Waiting for the other player's game to come back." : "Waiting for the host to answer."; break;
     case State::kConnected:
       s.hint = is_host ? (s.can_start ? "Press Start online session (both games restart)." : "Measuring the ping...")
@@ -547,6 +555,18 @@ Status Lobby::Impl::SnapshotLocked() const {
     case State::kInSession: s.hint = ""; break;
   }
   return s;
+}
+
+rules::RouterFacts Lobby::Impl::FactsLocked(const upnp::Result& r, const net::Stats& ts) const {
+  rules::RouterFacts f;
+  f.upnp_on = cfg.upnp;
+  f.asked = upnp_started;
+  f.opened = r.state == upnp::State::kOk;
+  f.failed = r.state == upnp::State::kFailed;
+  f.behind_router = r.behind_router;
+  f.router_ip = r.external_ip;
+  f.stun = ts.mapped;
+  return f;
 }
 
 // status.txt's nat= value (Task 15 close-out (b), the harness's S11 rule): the NAT class the transport's STUN found.
@@ -1467,6 +1487,20 @@ void Lobby::Impl::Tick(uint32_t now) {
       upnp_lost_seen = r.lost;
       Log("[doa4][NET] UPnP: " + Sanitize(r.message, 1000));
       SetEvent(r.message);
+    }
+    if (!session) {  // router advice: one log line per change of the outcome (a session process shows no Router line)
+      const net::Stats ts = t.stats();
+      const rules::RouterOutcome o = rules::RouterOf(FactsLocked(r, ts));
+      if (o != router_seen) {
+        router_seen = o;
+        status_dirty = true;
+        std::string line = std::string("[doa4][NET] router: ") + rules::RouterName(o) + " - " + Sanitize(r.message, 1000);
+        // the addresses only where they are the finding (RA6c: kBehindRouter may carry an older map's external_ip)
+        if (o == rules::RouterOutcome::kOtherAddress && ts.mapped) {
+          line += " (router " + Sanitize(r.external_ip, 64) + ", STUN " + rules::EndpointText(*ts.mapped) + ")";
+        }
+        Log(line);
+      }
     }
   }
   if (session) {
