@@ -959,7 +959,35 @@ static void TestSplitRecordsFields() {
         r[2].parts[0].cat.name == "mp.cat" && r[2].retail_part && r[2].without_part && r[2].outfit_part);
 }
 
+// Fix round 1 (review I1): an outfit of U = 2 bodies with rows {none, part}, body 1 one byte over the split. Its part row's
+// records are v = 1 * U + u = 2 and 3 (not record 1, which is body 1 with the none row), and every body is checked against
+// the split, not only body 0. On a split character (3, through CheckSplits) and on Leon (8, through WriteSplitsAndCheck:
+// the write fires and body 1 is refused against his split).
+static lib::CheckedOutfit TwoBodiesNoneThenPart(int ch, uint64_t body1_tpr) {
+  lib::CheckedOutfit k = HoldOutfit(ch, "U2", "d", {Pair("u0", 1100), Pair("u1", 1110)}, {NoneRow(), PartRow("up", 1120)});
+  k.outfit.bodies[1].tpr.size = body1_tpr;  // sizes are not part of the identity
+  return k;
+}
+
+static void TestOutfitTwoBodiesSplit() {
+  std::printf("group: outfit_two_bodies_split\n");
+  {
+    const Layout l = lib::Order({}, {}, {TwoBodiesNoneThenPart(3, 0xA00001)});
+    const std::vector<co::SplitRecord> recs = l.SplitRecords(l.TableRows(TestHeads));
+    CHECK(RefusedText(co::CheckSplits(SynthSplits(), recs)) ==
+          "d/U2: body tpr u1.tpr is 0xA00001 bytes, over the split 0xA00000 (a head part takes the rest)");
+  }
+  {
+    SplitGuest g;
+    const Layout l = lib::Order({}, {}, {TwoBodiesNoneThenPart(8, 0x1000001)});
+    const auto refused = co::WriteSplitsAndCheck(g.guest, l.SplitRecords(l.TableRows(TestHeads)));
+    CHECK(g.written.size() == 8);
+    CHECK(RefusedText(refused) == "d/U2: body tpr u1.tpr is 0x1000001 bytes, over the split 0x1000000 (a head part takes the rest)");
+  }
+}
+
 int main() {
+  TestOutfitTwoBodiesSplit();
   TestOwnHeadOnUnsplitCharacterRefused();
   TestBodyOverSplitRefused();
   TestPartOverRemainderRefused();
