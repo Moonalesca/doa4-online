@@ -230,6 +230,8 @@ static void TestBehindRouterPrivateVerdict() {
   const upnp::Result res = upnp::Get();
   CHECK(res.behind_router);
   CHECKF(res.message.find("behind another router") != std::string::npos, "message '%s'", res.message.c_str());
+  upnp::Shutdown(2000);  // the leased mapping is torn down while this fake lives (never by the next group's Reset)
+  CHECK(r.DeleteCount() == 1);
 }
 
 static void TestBehindRouterNoOutsideAddress() {
@@ -244,6 +246,8 @@ static void TestBehindRouterNoOutsideAddress() {
   upnp::MapAsync(7200);
   CHECK(WaitFor([&] { return upnp::Get().state == upnp::State::kOk; }, 1000));
   CHECK(upnp::Get().behind_router);
+  upnp::Shutdown(2000);  // the leased mapping is torn down while this fake lives (never by the next group's Reset)
+  CHECK(r.DeleteCount() == 1);
 }
 
 static void TestPublicRouteNotBehind() {
@@ -255,6 +259,8 @@ static void TestPublicRouteNotBehind() {
   const upnp::Result res = upnp::Get();
   CHECK(!res.behind_router);
   CHECKF(res.external_ip == "203.0.113.9", "external_ip '%s'", res.external_ip.c_str());
+  upnp::Shutdown(2000);  // the leased mapping is torn down while this fake lives (never by the next group's Reset)
+  CHECK(r.DeleteCount() == 1);
 }
 
 static void TestFailureAndUnmapClearBehind() {
@@ -286,6 +292,8 @@ static void TestFailureAndUnmapClearBehind() {
   upnp::Unmap();
   CHECK(WaitFor([&] { return upnp::Get().state == upnp::State::kIdle; }, 1000));
   CHECK(!upnp::Get().behind_router);  // the reset path (s.res = Result{}), not SetResult
+  upnp::Shutdown(2000);  // the worker ends while this fake lives (it can still run just after kIdle; a Reset then
+                         // would queue another unmap, whose Forget would reach this fake after it is gone)
 }
 
 int main() {
