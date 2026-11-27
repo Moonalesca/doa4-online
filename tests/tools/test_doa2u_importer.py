@@ -27,7 +27,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from tools.doa2u_importer import ImportRefused, aes128, afs, sources, templates, xex  # noqa: E402
+from tools.doa2u_importer import ImportRefused, aes128, afs, census, heads, sources, templates, xex  # noqa: E402
 
 PACKAGE_DIR = os.path.join(ROOT, "tools", "doa2u_importer")
 SESSION = bytes(range(0x10, 0x20))
@@ -1198,6 +1198,309 @@ class ConvertTests(TempCase):
             self.run_convert([recipe("kas04", 5, "kas01")], doa4_pins={"0" * 64: {}})
         self.assertTrue(cm.exception.reason.startswith("this default.xex is not a supported DOA4 version"))
         self.assertEqual(self.recs(), [])
+
+
+# ------------------------------------------------------------------------------- Task 12a: head sets (heads, census)
+def build_cat(binds, rows, twist=True):
+    """A synthetic runtime .cat (Task 12a). binds: [(bone, object, section)] in stream order; section-4 binds follow one
+    0x04 op (the hidden copies). rows: ('chain', bone) | ('rigid', object, bone) | ('knock', object, bone) |
+    ('copy', source, destination) | ('grid',). Layout as heads.read_cat walks it: setup list at u32(+4) (0x200 with the
+    stream offset, 0x300 twist, 0x400), op stream ((op >> 6) + 1 bytes, 0 ends), directory at u32(+8) (8-byte rows,
+    record offset relative to the directory, tag 255 ends). Record bytes: chain [count, bone, 0, 0] + 0x48 pointer
+    words into its own span; rigid u16 object, mode 2, bone; knock mode 1, bone, u16 object at +50; copy >4HI."""
+    setup = struct.pack(">II", 0x01000200, 0) + (struct.pack(">II", 0x01000300, 0x0404) if twist else b"") \
+        + struct.pack(">I", 0x400) + bytes(4)
+    ops = bytearray()
+    for bone, obj, section in binds:
+        if section == 0:
+            ops += bytes((0x90, bone, obj))
+    hidden = [(b, o) for b, o, s in binds if s == 4]
+    if hidden:
+        ops.append(0x04)
+        for bone, obj in hidden:
+            ops += bytes((0x90, bone, obj))
+    ops.append(0)
+    while len(ops) % 4:
+        ops.append(0)
+    stream_at = 0x20 + len(setup)
+    setup = struct.pack(">II", 0x01000200, stream_at) + setup[8:]
+    dir_at = stream_at + len(ops)
+    records = bytearray()
+    table = bytearray()
+    rec_base = 8 * (len(rows) + 1)
+    for row in rows:
+        rel = rec_base + len(records)
+        kind = row[0]
+        if kind == "chain":
+            rec = bytearray(0x50)
+            rec[0], rec[1] = 4, row[1]
+            struct.pack_into(">f", rec, 4, 0.5)
+            struct.pack_into(">II", rec, 0x48, rel + 0x40, rel + 0x44)
+            tag = 1
+        elif kind == "rigid":
+            rec = bytearray(0x20)
+            struct.pack_into(">HBB", rec, 0, row[1], 2, row[2])
+            tag = 3
+        elif kind == "knock":
+            rec = bytearray(0x40)
+            rec[0], rec[1] = 1, row[2]
+            struct.pack_into(">H", rec, 50, row[1])
+            tag = 0
+        elif kind == "copy":
+            rec = bytearray(struct.pack(">4HI", 0xFFFF, row[1], row[2], 0, rel + 12))
+            tag = 250
+        else:
+            rec = bytearray(8)
+            tag = 2
+        table += bytes((tag, 0, 0, 0)) + struct.pack(">I", rel)
+        records += rec
+    table += bytes((255,)) + bytes(7)
+    head = bytearray(0x20)
+    struct.pack_into(">I", head, 4, 0x20)
+    struct.pack_into(">I", head, 8, dir_at)
+    return bytes(head) + setup + bytes(ops) + bytes(table) + bytes(records)
+
+
+# Detector fixture: every value carries one property (#0869). Bones 1/17/21 = the head bones; 0, 2, 16, 18, 20, 22 =
+# their neighbours (an off-by-one or range test on 17..21 takes 18/20, a bone-set test without 17/21 drops 1 and 2).
+# Rows: a bone-1 chain (head), a bone-0 chain (body), a rigid row on bone 1 drawing the unbound 31 (phase 1's hair
+# case), a rigid row on bone 2 drawing the unbound 36 (body piece), copy 0 -> 35 (head shadow, its source on bone 1),
+# copy 3 -> 34 (body shadow, source on bone 0), a grid. Object 35 is bound on bone 1 in the hidden section.
+HEAD_CAT_BINDS = [(1, 0, 0), (17, 1, 0), (21, 2, 0), (0, 3, 0), (2, 5, 0), (16, 6, 0), (18, 7, 0), (20, 8, 0),
+                  (22, 9, 0), (0, 34, 4), (1, 35, 4)]
+HEAD_CAT_ROWS = [("chain", 1), ("chain", 0), ("rigid", 31, 1), ("rigid", 36, 2), ("copy", 0, 35), ("copy", 3, 34),
+                 ("grid",)]
+
+
+def citem(n, tag, content, vals=(1.0, 2.0), follows=None, kind="obj"):
+    """A census item (decoded): tag = bind bone + section (or row kind), shape = the exact part of the content,
+    floats = the part compared within eps. Distinct content tokens never compare equal; equal tokens differ only by
+    the float jitter the fixture gives them."""
+    return {"id": (kind, n), "tag": tag, "shape": (content,), "floats": tuple(vals), "follows": follows}
+
+
+def crec(asset, outfit, internal, items):
+    return {"asset": asset, "outfit": outfit, "internal": internal, "slots": [internal // 20], "items": items}
+
+
+def head_items(base, hair, jitter=0.0):
+    """Face (bone 1), hair (bone 1) and two eyes (17, 21); object numbers start at base so equal content carries
+    different numbers in each recipe; jitter (below eps) makes no two copies byte-equal."""
+    return [citem(base, "b1s0", "face", (1.0 + jitter, 2.0)), citem(base + 1, "b1s0", hair, (3.0, 4.0 - jitter)),
+            citem(base + 2, "b17s0", "eye", (5.0 + jitter, 6.0)), citem(base + 3, "b21s0", "eye", (5.0, 6.0 + jitter))]
+
+
+def cls(res, asset, item_id):
+    return res["recipes"][asset]["classes"][item_id]["class"]
+
+
+class HeadDetectorTests(unittest.TestCase):
+    def test_detector_finds_head_set(self):
+        cat = heads.read_cat(build_cat(HEAD_CAT_BINDS, HEAD_CAT_ROWS))
+        found = heads.candidates(cat)
+        # NOT {0, 35} (bone 1 only), NOT with 31/36 both (every rigid row), NOT with 34 (every copy row).
+        self.assertEqual(sorted(found["objects"]), [0, 1, 2, 31, 35])
+        self.assertEqual(found["rows"], [0, 2, 4])
+        self.assertEqual(cat["binds"][-1], (1, 35, 4))
+        self.assertEqual([r["kind"] for r in cat["rows"]], ["chain", "chain", "rigid", "rigid", "copy", "copy", "tag2"])
+
+    def test_detector_ignores_other_bones(self):
+        binds = [b for b in HEAD_CAT_BINDS if b[0] not in (1, 17, 21)]
+        rows = [("chain", 0), ("chain", 2), ("rigid", 36, 2), ("knock", 40, 0), ("copy", 3, 34)]
+        found = heads.candidates(heads.read_cat(build_cat(binds, rows)))
+        self.assertEqual(found["objects"], {})
+        self.assertEqual(found["rows"], [])
+        self.assertEqual(len(heads.read_cat(build_cat(binds, rows))["binds"]), len(binds))  # the walk saw every bind
+
+
+class HeadApplyTests(unittest.TestCase):
+    def table_for(self, data):
+        c = heads.candidates(heads.read_cat(data))
+        return {"format": 1, "recipes": {"kas04": {
+            "cat_sha256": sha256(data), "hairstyle": 0, "verdict": "SHARED",
+            "candidates": {"objects": sorted(c["objects"]), "rows": c["rows"]},
+            "classes": {"HEAD SET": {"objects": [0, 1, 2, 31, 35], "rows": [0, 2, 4]}}}}}
+
+    def test_apply_table_matches_cat(self):
+        cat = build_cat(HEAD_CAT_BINDS, HEAD_CAT_ROWS)
+        table = self.table_for(cat)
+        r = heads.apply(table, "kas04", cat)
+        self.assertEqual((r["status"], r["how"]), ("table", "sha256"))
+        self.assertEqual(r["entry"]["classes"]["HEAD SET"]["objects"], [0, 1, 2, 31, 35])
+        # Other bytes differ (a body bind moves bone 2 -> 3), candidates equal: still the table's classes.
+        other = build_cat([(3, 5, 0) if b == (2, 5, 0) else b for b in HEAD_CAT_BINDS], HEAD_CAT_ROWS)
+        self.assertNotEqual(sha256(other), sha256(cat))
+        r = heads.apply(table, "kas04", other)
+        self.assertEqual((r["status"], r["how"], r["reason"]), ("table", "candidates", None))
+
+    def test_apply_table_mismatch_falls_back_own_head(self):
+        cat = build_cat(HEAD_CAT_BINDS, HEAD_CAT_ROWS)
+        table = self.table_for(cat)
+        extra_obj = build_cat(HEAD_CAT_BINDS + [(1, 40, 0)], HEAD_CAT_ROWS)        # one more bone-1 object
+        extra_row = build_cat(HEAD_CAT_BINDS, HEAD_CAT_ROWS + [("chain", 1)])      # same objects, one more chain
+        for data, word, other in ((extra_obj, "objects", "rows"), (extra_row, "rows", "objects")):
+            r = heads.apply(table, "kas04", data)
+            self.assertEqual((r["status"], r["entry"]), ("own-head", None))
+            self.assertIn(word, r["reason"])
+            self.assertNotIn(other, r["reason"])
+        r = heads.apply(table, "kas99", cat)
+        self.assertEqual(r["status"], "own-head")
+        self.assertIn("no table entry", r["reason"])
+        r = heads.apply(table, "kas04", b"\x00" * 8)
+        self.assertEqual(r["status"], "own-head")
+        self.assertIn("unreadable", r["reason"])
+
+
+class CensusTests(unittest.TestCase):
+    def test_tolerance_equal_within_eps_unequal_beyond(self):
+        self.assertEqual(census.EPS, 3e-5)
+        a = citem(0, "b1s0", "face", (1.0, 2.0))
+        inside = citem(1, "b1s0", "face", (1.0 + 2.9e-5, 2.0))    # NOT equal under a 1e-5 eps or exact bytes
+        beyond = citem(2, "b1s0", "face", (1.0 + 3.1e-5, 2.0))    # NOT equal under a 1e-4 eps
+        other_shape = citem(3, "b1s0", "hair", (1.0, 2.0))        # equal floats, other exact part
+        other_bone = citem(4, "b17s0", "face", (1.0, 2.0))
+        self.assertTrue(census.equal(a, inside))
+        self.assertFalse(census.equal(a, beyond))
+        self.assertFalse(census.equal(a, other_shape))
+        self.assertFalse(census.equal(a, other_bone))
+        far = citem(5, "b1s0", "face", (1.0 + 1e-3, 2.0))         # no chain through `inside` (beyond would chain)
+        stats = census.assign_keys([a, inside, far])
+        self.assertEqual(a["key"], inside["key"])
+        self.assertNotEqual(a["key"], far["key"])
+        self.assertAlmostEqual(stats["max_within"], 2.9e-5, delta=1e-9)
+        self.assertAlmostEqual(stats["min_between"], 1e-3 - 2.9e-5, delta=1e-9)   # over all pairs, not reps only
+
+    def test_census_keys_by_content_not_object_number(self):
+        recs = [crec("kas00", 1, 0, head_items(0, "hair0")), crec("kas01", 2, 1, head_items(7, "hair0", 1e-7)),
+                crec("kas02", 3, 2, head_items(12, "hair0", 2e-7))]
+        res = census.classify(recs)
+        self.assertEqual([c["h"] for c in res["clusters"] if c["shared"]], [0])
+        for r in recs:
+            self.assertEqual(res["recipes"][r["asset"]]["verdict"], "SHARED")
+            for it in r["items"]:
+                self.assertEqual(cls(res, r["asset"], it["id"]), "HEAD SET")
+
+    def test_census_outfit_owned_bone1_object(self):
+        recs = []
+        for o in (1, 2, 3):
+            for v, hair in ((0, "hair0"), (20, "hair1")):
+                base = 10 * o + v
+                recs.append(crec("kas%02d" % (o + v), o, o + v,
+                                 head_items(base, hair) + [citem(base + 5, "b1s0", "band%d" % o)]))
+        res = census.classify(recs)
+        shared = [c for c in res["clusters"] if c["shared"]]
+        self.assertEqual([(c["h"], len(c["outfits"])) for c in shared], [(0, 3), (1, 3)])
+        for r in recs:
+            band = r["items"][-1]["id"]
+            self.assertEqual(cls(res, r["asset"], band), "OUTFIT")       # NOT HEAD SET (object 4's case)
+            self.assertEqual(cls(res, r["asset"], r["items"][0]["id"]), "HEAD SET")
+            self.assertEqual(res["recipes"][r["asset"]]["cluster"], 0 if r["internal"] < 20 else 1)
+
+    def mismatch_fixture(self):
+        recs = []
+        for o in (1, 2, 3, 4):
+            recs.append(crec("a%d" % o, o, o, head_items(10 * o, "hair0")))
+            recs.append(crec("b%d" % o, o, o + 20, head_items(10 * o + 5, "hair9" if o == 4 else "hair1")))
+        return recs
+
+    def test_census_mismatch_makes_original_row(self):
+        res = census.classify(self.mismatch_fixture())
+        self.assertEqual(res["recipes"]["b4"]["verdict"], "MISMATCH")
+        self.assertIsNone(res["recipes"]["b4"]["cluster"])
+        for n in (45, 46, 47, 48):
+            self.assertEqual(cls(res, "b4", ("obj", n)), "OWN HEAD")    # the own hair too: NOT VARIANT ITEM
+        self.assertEqual(res["outfits"][4]["verdict"], "MISMATCH")
+        self.assertEqual(res["recipes"]["a4"]["verdict"], "SHARED")
+        for o in (1, 2, 3):
+            self.assertEqual(res["outfits"][o]["verdict"], "SHARED")
+
+    def test_census_shared_set_survives_one_mismatch_outfit(self):
+        res = census.classify(self.mismatch_fixture())
+        shared = {c["h"]: c for c in res["clusters"] if c["shared"]}
+        self.assertEqual(sorted(shared), [0, 1])
+        self.assertEqual(shared[0]["outfits"], [1, 2, 3, 4])
+        self.assertEqual(shared[1]["outfits"], [1, 2, 3])
+        self.assertEqual(cls(res, "b1", ("obj", 15)), "HEAD SET")
+
+    def test_census_variant_item_not_mismatch(self):
+        recs = [crec("a1", 1, 1, head_items(10, "hair0")),
+                crec("b1", 1, 21, head_items(20, "hair0") + [citem(29, "b1s0", "hat")]),
+                crec("a2", 2, 2, head_items(30, "hair0")), crec("a3", 3, 3, head_items(40, "hair0"))]
+        res = census.classify(recs)
+        self.assertEqual(cls(res, "b1", ("obj", 29)), "VARIANT ITEM")    # NOT OUTFIT (not in every recipe of COS 1)
+        self.assertEqual(res["recipes"]["b1"]["verdict"], "SHARED")
+        self.assertEqual(res["recipes"]["b1"]["cluster"], 0)
+        self.assertEqual(res["outfits"][1]["verdict"], "SHARED")
+
+    def test_census_outfit_own_head_is_mismatch(self):
+        recs = [crec("a%d" % o, o, o, [citem(10 * o, "b1s0", "face"), citem(10 * o + 1, "b17s0", "eye")])
+                for o in (1, 2, 3)]
+        recs += [crec("g%d" % v, 4, 4 + v, [citem(50 + v, "b1s0", "ownface"), citem(60 + v, "b17s0", "eye")])
+                 for v in (0, 20)]
+        res = census.classify(recs)
+        for a, n in (("g0", 50), ("g20", 70)):
+            self.assertEqual(cls(res, a, ("obj", n)), "OWN HEAD")          # NOT OUTFIT (rule 5)
+            self.assertEqual(res["recipes"][a]["verdict"], "MISMATCH")
+        self.assertEqual(res["outfits"][4]["verdict"], "MISMATCH")
+        self.assertTrue(any("rule 5" in s and "COS 4" in s for s in res["controller"]))
+        self.assertEqual(res["outfits"][1]["verdict"], "SHARED")
+
+    def test_copy_destination_takes_source_class(self):
+        recs = []
+        for o in range(1, 7):
+            items = head_items(10 * o, "hair0")
+            shadow = "shadowA" if o <= 3 else "shadowB"                  # varies by outfit, each kind in 3 outfits
+            items.append(citem(10 * o + 8, "b1s4", shadow, follows=("obj", 10 * o)))
+            items.append(citem(4, "copy", "copyrow", follows=("obj", 10 * o), kind="row"))
+            recs.append(crec("c%d" % o, o, o, items))
+        res = census.classify(recs)
+        shared = [c for c in res["clusters"] if c["shared"]]
+        self.assertEqual([(c["h"], len(c["outfits"])) for c in shared], [(0, 6)])   # NOT two clusters of 3
+        for o in range(1, 7):
+            self.assertEqual(cls(res, "c%d" % o, ("obj", 10 * o + 8)), "HEAD SET")
+            self.assertEqual(cls(res, "c%d" % o, ("row", 4)), "HEAD SET")
+            self.assertEqual(res["recipes"]["c%d" % o]["cluster"], 0)
+
+    def test_core_threshold_two_outfit_key_is_outfit(self):
+        recs = []
+        for o in range(1, 7):
+            items = [citem(10 * o, "b1s0", "face"), citem(10 * o + 1, "b17s0", "eye")]
+            if o in (1, 2):
+                items.append(citem(10 * o + 2, "b1s0", "k2"))
+            if o in (3, 4, 5):
+                items.append(citem(10 * o + 3, "b1s0", "k3"))
+            recs.append(crec("t%d" % o, o, o, items))
+        res = census.classify(recs)
+        self.assertEqual(cls(res, "t1", ("obj", 12)), "OUTFIT")             # 2 outfits: NOT core
+        self.assertIn("shared with COS 2", res["recipes"]["t1"]["classes"][("obj", 12)]["note"])
+        for o in (3, 4, 5):
+            self.assertEqual(cls(res, "t%d" % o, ("obj", 10 * o + 3)), "HEAD SET")   # 3 outfits: core
+        self.assertEqual(res["histogram"], {2: 1, 3: 1, 6: 2})
+        self.assertTrue(any("3 outfits" in s and "outside a cluster of at least 6" in s for s in res["controller"]))
+
+    def test_underwear_equal_bodies_merged(self):
+        a = [census.body_object(3, 0, 0, 10, "skin", (1.0, 2.0), ("T1",)), census.body_object(5, 2, 0, 20, "top", (3.0,), ("T2",))]
+        b = [census.body_object(7, 0, 0, 10, "skin", (1.0 + 1e-6, 2.0), ("T1",)), census.body_object(9, 2, 0, 20, "top", (3.0,), ("T2",))]
+        res = census.body_compare(a, b)
+        self.assertEqual(res["summary"], "merge")
+        self.assertEqual([(r["a"], r["b"], r["verdict"]) for r in res["rows"]], [(3, 7, "equal"), (5, 9, "equal")])
+
+    def test_underwear_texture_vs_geometry(self):
+        a = [census.body_object(3, 0, 0, 10, "skin", (1.0, 2.0), ("T1",)), census.body_object(5, 2, 0, 20, "top", (3.0,), ("T2",))]
+        b = [census.body_object(3, 0, 0, 10, "skin", (1.0, 2.0), ("T9",)), census.body_object(5, 2, 0, 20, "top", (3.01,), ("T2",))]
+        res = census.body_compare(a, b)
+        self.assertEqual(res["summary"], "differs")
+        self.assertEqual([r["verdict"] for r in res["rows"]], ["texture", "geometry"])   # NOT "both"
+
+    def test_leon_glasses_colours_by_texture(self):
+        rows = [{"asset": "leo03", "row": 0, "object": 34, "bone": 1, "vertices": 632, "texture": "A"},
+                {"asset": "leo04", "row": 0, "object": 31, "bone": 1, "vertices": 632, "texture": "A"},
+                {"asset": "leo06", "row": 1, "object": 30, "bone": 1, "vertices": 632, "texture": "B"},
+                {"asset": "leo05", "row": 0, "object": 12, "bone": 5, "vertices": 40, "texture": "C"}]
+        out = census.leon_glasses(rows, {"A": (20, 20, 20), "B": (200, 30, 30)}.get)
+        self.assertEqual([(g["group"], g["colour"], [m["asset"] for m in g["members"]]) for g in out["groups"]],
+                         [(1, (20, 20, 20), ["leo03", "leo04"]), (2, (200, 30, 30), ["leo06"])])
+        self.assertEqual([r["asset"] for r in out["other"]], ["leo05"])
 
 
 class StdlibOnlyTest(unittest.TestCase):
