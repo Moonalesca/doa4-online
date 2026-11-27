@@ -1507,6 +1507,15 @@ def test_bundle_refusals(root):
     for rel in ("dead_or_alive_4.exe", "rexruntime.dll", "TracyClient.dll"):
         refused(f"no_{rel.split('.')[0]}", rel, mutate=lambda i, rel=rel: os.remove(os.path.join(i["bin"], rel)))
     refused("empty_exe", "dead_or_alive_4.exe", mutate=lambda i: edit_file(i, "dead_or_alive_4.exe", lambda d: b""))
+    # real online Task 22 (review M5): the two-PC test build starts online by default, so it is never bundled here. The
+    # marker is src/retail/rpo_config.h's kTestBuildMarker (the text its exe holds); the message names the exe and the
+    # marker (a build-id refusal also fires for a changed exe, so the message is what tells the guards apart)
+    with open(os.path.join(os.path.dirname(TOOLS), "src", "retail", "rpo_config.h"), encoding="utf-8") as f:
+        m = re.search(r'kTestBuildMarker\[\]\s*=\s*"([^"\\]*)"\s*;', f.read())
+    check(m is not None, "np_bundle test-build row: rpo_config.h holds kTestBuildMarker")
+    marker = m.group(1).encode("ascii") if m else b"DOA4_RPO_TEST_BUILD (rpo_config.h holds no marker)"
+    refused("test_build_exe", "dead_or_alive_4.exe", "DOA4_RPO_TEST_BUILD", "test build",
+            mutate=lambda i: edit_file(i, "dead_or_alive_4.exe", lambda d: d[:100] + marker + d[100:]))
     refused("no_userdata", "--userdata", "is not a folder", userdata=os.path.join(root, "nope"))
     refused("no_dpps", "--dpps", "is not a file", dpps=os.path.join(root, "nope.exe"))
     # an existing --out (the folder or the zip) is never overwritten or merged into

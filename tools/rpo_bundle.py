@@ -14,7 +14,9 @@ refuses that marker); a dead_or_alive_4.toml anywhere under --build (any case); 
 release_stage.GAME_DATA (*.xex, *.afs, *.sfd, *.dat); an --out that is not empty, or that lies inside this worktree;
 docs/REAL_ONLINE_TEST.md missing.
 It prints each staged file with its size, then each one over 1 MB (1,000,000 bytes) on an "over 1 MB: " line, and last
-the "no game data" rule run again over the staged folder (staged_problems) with its verdict line.
+the "no game data" rule run again over the staged folder (staged_problems: exactly the five names, no folder, no game
+data, no toml, and the staged exe holds the marker) with its verdict line. A failed last check exits 1 and leaves
+--out as it is, for inspection (nothing is removed).
 """
 import argparse
 import os
@@ -24,7 +26,7 @@ import sys
 sys.dont_write_bytecode = True  # the import below must not leave tools/__pycache__ in the tree
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's folder off the path
 import release_stage  # noqa: E402
-from release_stage import GAME_DATA, GAME_FILES, SUMS, TEST_BUILD_MARKER  # noqa: E402,F401  (TEST_BUILD_MARKER: tests)
+from release_stage import GAME_DATA, GAME_FILES, SUMS, TEST_BUILD_MARKER  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOC_NAME = "REAL_ONLINE_TEST.md"
@@ -75,6 +77,10 @@ def staged_problems(out):
     for name in STAGED:
         if name not in names:
             problems.append(f"{name}: missing")
+    # review M4: the staged copy itself is the test build (check_args read --build's exe before the copy)
+    exe = os.path.join(out, GAME_FILES[0])
+    if os.path.isfile(exe) and not release_stage.holds_marker(exe, TEST_BUILD_MARKER):
+        problems.append(f"{GAME_FILES[0]}: the staged copy holds no DOA4_RPO_TEST_BUILD marker")
     return problems
 
 

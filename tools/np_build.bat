@@ -17,16 +17,21 @@ rem Real online Task 22 (rulings R282, R283): "configure-rpo-test" and "build-rp
 rem the two-PC test build (the DOA4_RPO_TEST_BUILD define) in its own folder out\build\win-amd64-rpo-test (preset
 rem win-amd64-rpo-test, configured with --fresh every time, so nothing of an earlier configure is kept; its snapshots go
 rem to that folder's np_bin\<tag>\). The define never reaches the shared win-amd64-release folder: a CMake option is
-rem kept in a folder's cache, and CMakeLists.txt refuses it ON in any other folder. NP_PRESET and NP_FRESH are set here
-rem from the verb only, never taken from the caller's environment.
+rem kept in a folder's cache, and CMakeLists.txt refuses it ON in any other folder (that refused configure still leaves
+rem it ON in the cache, so the shared configure passes -DDOA4_RPO_TEST_BUILD=OFF every time; the test configure passes
+rem no value, its preset sets ON). NP_PRESET, NP_FRESH and NP_RPO_OFF are set here from the verb only, never taken from
+rem the caller's environment. Any other verb (none included) is refused before anything runs.
 set "NP_PRESET=win-amd64-release"
 set "NP_FRESH="
+set "NP_RPO_OFF= -DDOA4_RPO_TEST_BUILD=OFF"
 set "NP_VERB=%~1"
 if "%NP_VERB%"=="configure-rpo-test" set "NP_PRESET=win-amd64-rpo-test"
 if "%NP_VERB%"=="configure-rpo-test" set "NP_FRESH= --fresh"
+if "%NP_VERB%"=="configure-rpo-test" set "NP_RPO_OFF="
 if "%NP_VERB%"=="configure-rpo-test" set "NP_VERB=configure"
 if "%NP_VERB%"=="build-rpo-test" set "NP_PRESET=win-amd64-rpo-test"
 if "%NP_VERB%"=="build-rpo-test" set "NP_VERB=build"
+if not "%NP_VERB%"=="configure" if not "%NP_VERB%"=="build" goto bad_verb
 set "PGO_GEN_DIR="
 if not defined DOA4_PGO goto pgo_dir_done
 if /i not "%DOA4_PGO:~0,4%"=="gen:" goto pgo_dir_done
@@ -74,7 +79,7 @@ findstr /b /l /c:"pgo: use " out\pgo_check.txt >nul && set "PGO_USE_LINE=1"
 if defined PGO_USE_LINE if not defined PGO_C echo pgo: use line read but no flag set
 if defined PGO_USE_LINE if not defined PGO_C exit /b 1
 :pgo_ready
-cmake --preset %NP_PRESET%%NP_FRESH% "-DREXSDK_DIR=%DOA4_SDK%" "-DCMAKE_C_FLAGS=-march=x86-64-v2%PGO_C%" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2%PGO_C%" "-DCMAKE_EXE_LINKER_FLAGS=" "-DCMAKE_SHARED_LINKER_FLAGS=%PGO_SHLINK%" "-DDOA4_RELEASE_CHANNEL=alpha"
+cmake --preset %NP_PRESET%%NP_FRESH%%NP_RPO_OFF% "-DREXSDK_DIR=%DOA4_SDK%" "-DCMAKE_C_FLAGS=-march=x86-64-v2%PGO_C%" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2%PGO_C%" "-DCMAKE_EXE_LINKER_FLAGS=" "-DCMAKE_SHARED_LINKER_FLAGS=%PGO_SHLINK%" "-DDOA4_RELEASE_CHANNEL=alpha"
 if errorlevel 1 exit /b 1
 exit /b 0
 :build
@@ -95,3 +100,6 @@ exit /b 0
 :exists
 echo snapshot %2 exists
 exit /b 1
+:bad_verb
+echo np_build: refused: unknown verb "%~1" (configure, build [snapshot-tag], configure-rpo-test, build-rpo-test [snapshot-tag])
+exit /b 2

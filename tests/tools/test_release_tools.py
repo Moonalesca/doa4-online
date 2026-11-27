@@ -272,7 +272,9 @@ def test_test_build_marker_text(root):
 def test_stage_refuses_a_test_build_exe(root):
     marker = header_marker() or b"DOA4_RPO_TEST_BUILD (rpo_config.h holds no marker)"
     size = 1_500_000
-    for i, where in enumerate((0, (1 << 20) - 10, size - len(marker))):  # the start, across 1 MiB, the very end
+    # the start, across 1 MiB, across 1 MiB with exactly one marker byte in the second block (the edge a scan that keeps
+    # fewer than len(marker) - 1 bytes of the first block misses: review M2), the very end
+    for i, where in enumerate((0, (1 << 20) - 10, (1 << 20) - (len(marker) - 1), size - len(marker))):
         sub = os.path.join(root, f"tb{i}")
         build = make_build(sub)
         write(os.path.join(build, EXE), exe_with(marker, where, size))
@@ -374,14 +376,25 @@ def test_bundle_refusals(root):
 def test_bundle_final_check(root):
     # the last step's own rule, on folders the staging cannot make (it picks by name): each problem is named
     rb = load("rpo_bundle")
+    marker = header_marker() or b"DOA4_RPO_TEST_BUILD (rpo_config.h holds no marker)"
+
+    def fill(d, exe=b"MZ" + marker + b"MZ"):  # the staged exe holds the marker unless told otherwise
+        for name in BUNDLE_SET:
+            write(os.path.join(d, name), exe if name == EXE else b"x")
+
     good = os.path.join(root, "good")
-    for name in BUNDLE_SET:
-        write(os.path.join(good, name), b"x")
+    fill(good)
     check(rb.staged_problems(good) == [], f"rpo_bundle.staged_problems: the exact set has none: {rb.staged_problems(good)}")
+    # review M4: the staged copy itself must be the test build (the check before the copy read --build's exe)
+    for i, exe in enumerate((b"MZ" + marker[:-1] + b"MZ", b"")):
+        d = os.path.join(root, f"nomark{i}")
+        fill(d, exe)
+        got = rb.staged_problems(d)
+        check(any(EXE in p and "DOA4_RPO_TEST_BUILD" in p for p in got),
+              f"rpo_bundle.staged_problems: a staged exe without the marker is named ({len(exe)} bytes): {got}")
     for i, rel in enumerate(("stg.afs", "DEAD_OR_ALIVE_4.toml", os.path.join("movie", "a.txt"), "notes.txt")):
         d = os.path.join(root, f"bad{i}")
-        for name in BUNDLE_SET:
-            write(os.path.join(d, name), b"x")
+        fill(d)
         write(os.path.join(d, rel), b"x")
         got = rb.staged_problems(d)
         first = rel.split(os.sep)[0]
@@ -482,7 +495,7 @@ def test_np_build_rpo_test_verbs(root):
         line = f'cmd /D /E:ON /V:OFF /S /C "CALL "{os.path.join(repo, "tools", "np_build.bat")}" {verb}"'
         p = subprocess.run(line, cwd=root, env=dict(env, DOA4_TEST_CMAKE_REC=rec, **(extra or {})), capture_output=True,
                            text=True, encoding="utf-8", errors="replace", timeout=120)
-        return recorded_calls(rec), p.stdout + p.stderr
+        return recorded_calls(rec), p.stdout + p.stderr + f"\nnp_build_rc={p.returncode}"
 
     plain, out1 = calls_of(1, "configure")
     test, out2 = calls_of(2, "configure-rpo-test")
@@ -490,8 +503,14 @@ def test_np_build_rpo_test_verbs(root):
           f"np_build.bat configure: the shared preset, no --fresh: {plain}\n{out1}")
     check(bool(test) and test[0][:3] == ["--preset", RPO_PRESET, "--fresh"],
           f"np_build.bat configure-rpo-test: --preset {RPO_PRESET} --fresh: {test}\n{out2}")
-    check(bool(plain) and bool(test) and test[0][3:] == plain[0][2:],
-          f"np_build.bat configure-rpo-test: the same -D values as configure: {test} vs {plain}")
+    # review M3: a configure the CMake guard refused leaves the option ON in the shared cache; the shared configure clears
+    # it every time, and the test configure never passes it (its preset sets ON, and a -D would override the preset)
+    check(bool(plain) and plain[0][2:3] == ["-DDOA4_RPO_TEST_BUILD=OFF"],
+          f"np_build.bat configure: passes -DDOA4_RPO_TEST_BUILD=OFF right after the preset: {plain}")
+    check(bool(test) and not any("DOA4_RPO_TEST_BUILD" in a for a in test[0]),
+          f"np_build.bat configure-rpo-test: passes no DOA4_RPO_TEST_BUILD value: {test}")
+    check(bool(plain) and bool(test) and test[0][3:] == plain[0][3:],
+          f"np_build.bat configure-rpo-test: the same other -D values as configure: {test} vs {plain}")
     inh, out3 = calls_of(3, "configure", {"NP_PRESET": RPO_PRESET, "NP_FRESH": " --fresh", "NP_VERB": "configure-rpo-test"})
     check(bool(inh) and inh[0][:2] == ["--preset", "win-amd64-release"] and "--fresh" not in inh[0],
           f"np_build.bat configure with NP_* inherited from the caller: still the shared preset: {inh}\n{out3}")
@@ -499,6 +518,14 @@ def test_np_build_rpo_test_verbs(root):
     b_test, out5 = calls_of(5, "build-rpo-test x1")
     check(bool(b_plain) and b_plain[0] == ["--build", "--preset", "win-amd64-release"], f"np_build.bat build: {b_plain}\n{out4}")
     check(bool(b_test) and b_test[0] == ["--build", "--preset", RPO_PRESET], f"np_build.bat build-rpo-test: {b_test}\n{out5}")
+    b_bare, out6 = calls_of(6, "build")  # the bare form (docs/BUILDING.md: no snapshot tag)
+    check(b_bare == [["--build", "--preset", "win-amd64-release"]], f"np_build.bat build (no tag): {b_bare}\n{out6}")
+    # review M6: any other verb (a typo of a known one, another case, none at all) is refused before cmake, never built
+    for n, verb in enumerate(("configure-rpo", "biuld", "Configure", "build-rpo", "configure-rpo-test-x", ""), 7):
+        got, out = calls_of(n, verb)
+        rc = re.search(r"np_build_rc=(-?\d+)", out)
+        check(got is None and "np_build: refused: unknown verb" in out and rc is not None and rc.group(1) != "0",
+              f"np_build.bat {verb!r}: refused before cmake, exit non-zero: calls {got}, rc {rc and rc.group(1)}\n{out}")
     # the snapshot (after cmake, which the stub ends) is read from the line: the preset's own folder
     lines = bat.decode("ascii").replace("\r\n", "\n").split("\n")
     check('set "BIN=%CD%\\out\\build\\%NP_PRESET%"' in lines, "np_build.bat: snapshots go to the preset's own folder")

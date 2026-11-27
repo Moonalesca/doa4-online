@@ -47,13 +47,14 @@ The save folder is where the game keeps your save and shader cache. Unless you c
 (or `C:\Users\<your Windows user name>\OneDrive\Documents\dead_or_alive_4` when OneDrive keeps your Documents). The
 game shows the exact folder: Esc menu, Game tab, under "Saves".
 
-After the test, each player sends these two files to the player who handed out this build:
+The test needs two files from each player, both in `<save folder>\online\`:
 
-- `<save folder>\online\rpo.log`
-- `<save folder>\online\rp_fight_hash.txt`
+- `rpo.log`
+- `rp_fight_hash.txt`
 
-`rp_fight_hash.txt` starts again, empty, at every start of the game. So copy both files to another folder before
-starting the game again. The list below says where.
+`rp_fight_hash.txt` starts again, empty, at every online start of the game (a start with `DOA4_RP=off` leaves it
+alone). So the list below has each player copy both files to another folder before starting the game again (steps 11 and
+13), and step 15 says what to send.
 
 ## The play test, in order
 
@@ -75,4 +76,7 @@ starting the game again. The list below says where.
 13. Player B, before restarting: copy `rpo.log` and `rp_fight_hash.txt` the same way. Player A: copy them again too
     (new folder, so the step 11 copy stays).
 14. Both restart the game and check that their grade is still there.
-15. Both send their copied files (Player A: both copies) to the player who handed out this build.
+15. Both close the game. Then each player sends to the player who handed out this build: the copies made at step 11
+    (Player A only) and at step 13 (both players), and the current `<save folder>\online\rpo.log` (it holds step 14's
+    sign-in). Do not send the current `rp_fight_hash.txt`: step 14's start emptied it. (The player who handed out the
+    build keeps their own files the same way.)
