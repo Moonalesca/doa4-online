@@ -33,11 +33,14 @@ class OnlineTab {
  public:
   // `save_then_set(name, value, quote)`: the menu's SaveThenSet (saves to the toml first, then sets the cvar; false =
   // failed, the menu's status line says why). `open_logs`: closes the menu and opens <user data>/netplay/sessions.
+  // `open_release_notes`: the "Read release notes" button's action (the menu closes itself and hands the releases page
+  // to the OS); empty = the button is drawn disabled (as it is in a session, view.release_notes_enabled), so the row
+  // WidestRow measures stays the one drawn.
   // `restart`: restarts the game, once an update waits for that; `restart_warning`: shown beside the button, or nullptr.
   void Draw(const OnlineHost& host, const online_view::In& in, const online_view::View& view,
             const std::function<bool(std::string_view, std::string_view, bool)>& save_then_set,
-            const std::function<void()>& open_logs, const std::function<void()>& restart,
-            const char* restart_warning);
+            const std::function<void()>& open_logs, const std::function<void()>& open_release_notes,
+            const std::function<void()>& restart, const char* restart_warning);
   // The widest row Draw draws without wrapping for this state (Task 12 fix round 2; the menu's minimum width), measured
   // with the font in use.
   static float WidestRow(const online_view::In& in, const online_view::View& view, const char* restart_warning);

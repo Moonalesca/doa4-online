@@ -9,6 +9,8 @@
 #include <cstring>
 #include <system_error>
 
+#include <rex/logging.h>
+
 #include "doa4_sdl_dialog.h"
 #include "doa4_utf8.h"
 
@@ -96,6 +98,11 @@ void OpenInExplorer(const std::filesystem::path& dir) {
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
   SDL_OpenURL(FileUrl(dir).c_str());
+}
+
+void OpenUrl(const std::string& url) {
+  if (url.empty()) return;
+  if (!SDL_OpenURL(url.c_str())) REXLOG_WARN("[doa4][menu] opening {} failed: {}", url, SDL_GetError());
 }
 
 Size MonitorSize(void* hwnd) {
