@@ -488,6 +488,28 @@ def plan_character(table, character, recipes, marks, pivots=None, *, out_dir):
     return _Planner(table, character, recipes, marks, pivots, out_dir).run()
 
 
+def editor_sources(table):
+    """The source assets the planner cuts parts from with route "editor" whatever the character's body route (Task 13c,
+    s5_check N3), by the planner's own selection: a character with an `outfits` entry takes its hairstyle sources
+    (_Planner.shared, :336); a character of the table's recipes without one takes each knock-off group's lowest
+    (cos, asset) recipe (_Planner.leon, :439-453: Leon's glasses). The import run converts them in its editor call
+    beside every recipe of an editor-route character (each asset once: convert refuses a repeat)."""
+    out = set()
+    recipes = table.get("recipes", {})
+    characters = {int(c) for c in table.get("outfits", {})} | {e.get("character") for e in recipes.values()}
+    for c in sorted(x for x in characters if x is not None):
+        if table.get("outfits", {}).get(str(c)) is not None:
+            out.update(e["source"] for e in table.get("hairstyles", {}).get(str(c), []))
+            continue
+        mine = sorted((a for a, e in recipes.items() if e.get("character") == c), key=lambda a: (recipes[a]["cos"], a))
+        groups = {}
+        for a in mine:
+            for k in recipes[a].get("knock_off") or []:
+                groups.setdefault(k["group"], []).append(a)
+        out.update(members[0] for members in groups.values())
+    return out
+
+
 def plan_whole(character, recipes, pivots=None, *, out_dir):
     """(plan, blobs) for a character without a split (Task 13b Q13b.8, ledger Q13.3; design 5.2 "one model as today
     (head included)"): one outfit per asset that has a conversion for the body route, ordered by (cos None last, cos,

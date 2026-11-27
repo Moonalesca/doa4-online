@@ -1,0 +1,1022 @@
+"""Tests for the DOA2U import run (DOA2U phase 2 plan, Task 13c; ledger Q13.12, Q13c.1-Q13c.9).
+
+tools/doa2u_importer/importer.py ties the conversion driver, the plans and the library writer together for a player:
+the refusals (inputs, a running DOA4, the import lock, a library folder that cannot be renamed), the leftover states of
+an earlier run (N = costumes_work/doa2u.new, M = costumes_work/doa2u.ready, C = costumes/doa2u), the two convert()
+calls, the plans, library.build and the swap; cli.py is its command line.
+
+Every fixture here is synthetic (small made-up bytes, no game file is read). convert() is replaced by FakeConvert
+(the run_import seam `convert_fn`) except in the end-to-end test, which runs the real driver over the suite's fake
+worker. Every swap test asserts a full listing of user data (folders, and files with size + SHA-1) before and after.
+Every refusal test asserts the refusal's own text.
+
+Run: py -3 -I tests/tools/test_doa2u_import_run.py   (writes only under per-test temporary folders)
+"""
+import contextlib
+import datetime
+import functools
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from tools.doa2u_importer import ImportRefused, cli, convert, importer, library, manifest2, sources, split  # noqa: E402
+
+
+def _load(name):
+    """A sibling test module loaded by path, no bytecode written (as test_doa2u_library.py loads its fixtures)."""
+    path = os.path.join(ROOT, "tests", "tools", name + ".py")
+    spec = importlib.util.spec_from_file_location(name + "_fixtures_13c", path)
+    module = importlib.util.module_from_spec(spec)
+    keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = keep
+    return module
+
+
+lt = _load("test_doa2u_library")   # Builder, kasumi_world, leon_world, blob, put
+ti = lt.ti                         # test_doa2u_importer: recipe(), FAKE_WORKER, fake, LEON_PIVOTS
+blob, put = lt.blob, lt.put
+
+T1 = datetime.datetime(2026, 11, 27, 18, 0, 1)
+T2 = datetime.datetime(2026, 11, 27, 18, 5, 2)
+S1, S2 = "20261127-180001", "20261127-180502"
+NO_WINDOW = 0x08000000   # CREATE_NO_WINDOW (WinBase.h); subprocess.CREATE_NO_WINDOW on Windows
+REPORT = re.compile(r"costumes_work/doa2u-import-\d{8}-\d{6}(-\d+)?\.json\Z")
+
+
+def sha1(data):
+    return hashlib.sha1(data).hexdigest()
+
+
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def tree(root):
+    """{relative path: "dir" | (size, sha1) | "report"} of every folder and file under root; an import report JSON
+    (its text holds timings) is listed as "report"."""
+    out = {}
+    if not os.path.isdir(root):
+        return out
+    for folder, dirs, files in os.walk(root):
+        dirs.sort()
+        rel = os.path.relpath(folder, root).replace(os.sep, "/")
+        if rel != ".":
+            out[rel] = "dir"
+        for name in sorted(files):
+            r = name if rel == "." else rel + "/" + name
+            if REPORT.match(r):
+                out[r] = "report"
+                continue
+            if r == "costumes_work/doa2u.lock":   # a held byte lock blocks reads on Windows: listed by size only
+                out[r] = (os.path.getsize(os.path.join(folder, name)), "lock")
+                continue
+            data = read(os.path.join(folder, name))
+            out[r] = (len(data), sha1(data))
+    return out
+
+
+def under(prefix, entries):
+    """entries (a tree() of some folder) placed at `prefix` inside user data, the folder itself included."""
+    out = {prefix: "dir"}
+    out.update({prefix + "/" + k: v for k, v in entries.items()})
+    return out
+
+
+def spec_of(data):
+    return (len(data), sha1(data))
+
+
+def pivot_xbe(rows):
+    """A one-section synthetic xbe holding eye pivot rows for `rows` = {character: (p17, p21)}: the layout of the
+    Task 12b fixture (test_doa2u_importer.py, test_eyes_file_bytes: base 0x10000, section va 0x690000 at file 0x1000,
+    pointer at 0x6978e0 + character * 4, rows at dim + bone * 16). A character without a pointer reads address 0x110:
+    xbe_pivots refuses it ("no section holds")."""
+    raw = bytearray(0x11000)
+    struct.pack_into("<I", raw, 0x104, 0x10000)
+    struct.pack_into("<II", raw, 0x11C, 1, 0x10200)
+    struct.pack_into("<5I", raw, 0x200, 0, 0x690000, 0x10000, 0x1000, 0x10000)
+    for i, (c, (p17, p21)) in enumerate(sorted(rows.items())):
+        dim = 0x696800 + 0x200 * i
+        struct.pack_into("<I", raw, 0x1000 + 0x78e0 + c * 4, dim)
+        struct.pack_into("<3f", raw, 0x1000 + dim - 0x690000 + 17 * 16, *p17)
+        struct.pack_into("<3f", raw, 0x1000 + dim - 0x690000 + 21 * 16, *p21)
+    return bytes(raw)
+
+
+class Stop(Exception):
+    """Raised by a FakeConvert built with stop=True: ends a run at its first conversion, so a test reads the state that
+    steps 1-4 left."""
+
+
+class FakeConvert:
+    """Stand-in for convert.convert (run_import's `convert_fn` seam). Contract, from convert.py: keyword arguments
+    engine_dir, cache_dir, game_dir, doa2u_dir, source_executable, expected, left_out, route (any other keyword is a
+    TypeError, as the real signature without the test-only ones); route must be 'editor' or 'pivot' (route_for
+    refuses others; run_import always forces one); an asset twice in one call is refused (convert.py:446-447); each
+    ok entry's `outputs` are files on disk under cache_dir (output_files: runtime/<target>.tpr, .cat, doa2u-*.bin);
+    the report is written to <cache_dir>/conversion-report.json (convert.py:477-482). Bytes: `cats` / `tprs`
+    {(asset, route): bytes}, else made-up bytes salted by `salt` (a second run's files differ from the first's)."""
+
+    def __init__(self, cats=None, tprs=None, fail=(), skip=(), salt="run1", stop=False, differs=()):
+        self.cats, self.tprs, self.fail, self.skip = cats or {}, tprs or {}, set(fail), set(skip)
+        self.differs = set(differs)   # converted, status "ok-differs" (a known copy disagreed; still written)
+        self.salt, self.stop, self.calls = salt, stop, []
+
+    def __call__(self, recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_executable, expected=None,
+                 left_out=None, route=None):
+        if self.stop:
+            raise Stop()
+        if route not in split.ROUTES:
+            raise ImportRefused("route=%r" % (route,), "is not 'editor' or 'pivot'")
+        assets = [s["source"]["asset"] for s in recipes]
+        self.calls.append(dict(route=route, assets=assets, cache=cache_dir, expected=expected,
+                               source_executable=source_executable, engine_dir=engine_dir, game_dir=game_dir,
+                               doa2u_dir=doa2u_dir, left_out=left_out))
+        cache = os.path.abspath(cache_dir)
+        entries, seen = [], set()
+        for s in recipes:
+            asset, c, target = s["source"]["asset"], s["source"]["character"], s["target"]["asset"]
+            if asset in seen:
+                raise ImportRefused(asset, "appears twice in the recipe list")
+            seen.add(asset)
+            e = dict(asset=asset, character=c, target=target, route=route, status="ok", outputs={}, reason=None)
+            if asset in self.fail or asset in self.skip:
+                e.update(status="failed" if asset in self.fail else "skipped", reason="fake %s" % asset)
+                entries.append(e)
+                continue
+            run = os.path.join(cache, "%s-1-fake" % asset, "build", "runtime")
+            tag = "%s %s %s" % (asset, route, self.salt)
+            e["outputs"] = {
+                "runtime/%s.tpr" % target: put(os.path.join(run, target + ".tpr"),
+                                               self.tprs.get((asset, route)) or blob("tpr " + tag)),
+                "runtime/%s.cat" % target: put(os.path.join(run, target + ".cat"),
+                                               self.cats.get((asset, route)) or blob("cat " + tag, 48)),
+                "runtime/doa2u-surface.bin": put(os.path.join(run, "doa2u-surface.bin"), blob("surface " + tag))}
+            if asset in self.differs:
+                e["status"] = "ok-differs"
+            entries.append(e)
+        statuses = [e["status"] for e in entries]
+        report = dict(format=1, cache=cache, recipes=entries, left_out=list(left_out or []),
+                      skips=[dict(asset=e["asset"], reason=e["reason"]) for e in entries if e["status"] == "skipped"],
+                      failures=[dict(asset=e["asset"], reason=e["reason"]) for e in entries if e["status"] == "failed"],
+                      totals=dict(attempted=len(entries), ok=statuses.count("ok"), ok_differs=statuses.count("ok-differs"),
+                                  failed=statuses.count("failed"), skipped=statuses.count("skipped")))
+        os.makedirs(cache, exist_ok=True)
+        with open(os.path.join(cache, "conversion-report.json"), "w", encoding="utf-8") as f:
+            json.dump(report, f)
+        return report
+
+    def converted(self):
+        return {(a, c["route"]) for c in self.calls for a in c["assets"]}
+
+
+def c_files(asset, salt):
+    """The library folder FakeConvert's made-up bytes give for one plan_whole editor recipe (names: ledger Q13.5),
+    manifest.txt left out (it is checked by parsing it)."""
+    tag = "%s editor %s" % (asset, salt)
+    return {"%s-ed.tpr" % asset: spec_of(blob("tpr " + tag)), "%s-whole.cat" % asset: spec_of(blob("cat " + tag, 48)),
+            "%s-ed-surface.bin" % asset: spec_of(blob("surface " + tag))}
+
+
+class RunCase(unittest.TestCase):
+    """One synthetic user data folder per test; sources' two checks and build_recipes patched (s5_check S1: the real
+    pin checks cannot pass a synthetic folder; `inputs_refused` keeps them real)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="t13c_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        t = self.tmp
+        self.ud = os.path.join(t, "ud")
+        os.makedirs(self.ud)
+        self.engine, self.game, self.doa2u = (os.path.join(t, n) for n in ("editor", "game", "doa2u"))
+        self.cache = os.path.join(t, "cache")
+        self.expected = os.path.join(t, "no-expected.json")
+        self.xbe = put(os.path.join(t, "xbe", "DOA2.xbe"), pivot_xbe({}))
+        self.recipes = [ti.recipe("tin01", 1, "tin00")]
+        self.inputs, self.patchers = [], []
+        self.patch((sources, "check_doa4"), (sources, "check_doa2u"), (convert, "build_recipes"))
+        self.addCleanup(self.unpatch)
+        self.out = io.StringIO()
+
+    def patch(self, *targets):
+        for target, value in targets:
+            p = mock.patch.object(target, value, side_effect=getattr(self, "_" + value))
+            p.start()
+            self.patchers.append(p)
+
+    def unpatch(self):
+        while self.patchers:
+            self.patchers.pop().stop()
+
+    def _check_doa4(self, game_dir, pins=None):
+        self.inputs.append(("check_doa4", game_dir, pins))
+        return dict(key="retail", label="DOA4 original")
+
+    def _check_doa2u(self, folder, work_dir, *a, **k):
+        self.inputs.append(("check_doa2u", folder, work_dir))
+        return self.xbe
+
+    def _build_recipes(self, data_dir):
+        self.inputs.append(("build_recipes", data_dir))
+        return [json.loads(json.dumps(r)) for r in self.recipes], []
+
+    def run_import(self, fake=None, clock=T1, running=False, **kw):
+        args = dict(engine_dir=self.engine, game_dir=self.game, doa2u_dir=self.doa2u, cache=self.cache,
+                    expected=self.expected, clock=lambda: clock, game_running=lambda: running,
+                    convert_fn=fake if fake is not None else FakeConvert())
+        args.update(kw)
+        with contextlib.redirect_stdout(self.out):
+            return importer.run_import(self.ud, **args)
+
+    def refused(self, *a, **kw):
+        with self.assertRaises(ImportRefused) as cm:
+            self.run_import(*a, **kw)
+        return str(cm.exception)
+
+    # paths
+    def p(self, *rel):
+        return os.path.join(self.ud, *rel)
+
+    @property
+    def C(self):
+        return self.p("costumes", "doa2u")
+
+    @property
+    def N(self):
+        return self.p("costumes_work", "doa2u.new")
+
+    @property
+    def M(self):
+        return self.p("costumes_work", "doa2u.ready")
+
+    def work(self, reports=0, lock=True):
+        out = {"costumes": "dir", "costumes_old": "dir", "costumes_work": "dir"}
+        if lock:
+            out["costumes_work/doa2u.lock"] = (0, "lock")
+        return out
+
+    def with_reports(self, entries, stamps):
+        for s in stamps:
+            entries["costumes_work/doa2u-import-%s.json" % s] = "report"
+        return entries
+
+    def new_c(self, after, salt, assets=("tin01",)):
+        """The listing entries of a fresh costumes/doa2u: the library files of `assets` with FakeConvert's bytes, and
+        manifest.txt as found (checked here: manifest2 accepts it and it holds exactly these outfits)."""
+        out = {}
+        for a in assets:
+            out.update(c_files(a, salt))
+        r = manifest2.parse(read(os.path.join(self.C, "manifest.txt")))
+        self.assertTrue(r.ok, r.error)
+        self.assertEqual(sorted(o.label for o in r.outfits), sorted(assets))
+        out["manifest.txt"] = after["costumes/doa2u/manifest.txt"]
+        return under("costumes/doa2u", out)
+
+    def first_run(self, salt="run1"):
+        """A clean first import (T1): returns (report, the listing of user data after it)."""
+        report = self.run_import(FakeConvert(salt=salt))
+        after = tree(self.ud)
+        want = self.with_reports(self.work(), [S1])
+        want.update(self.new_c(after, salt))
+        self.assertEqual(after, want)
+        return report, after
+
+    def plant(self, rel, files):
+        for name, data in files.items():
+            put(self.p(*rel.split("/"), name), data)
+
+
+# ------------------------------------------------------------------------------------------------- the plan's six
+class SwapTests(RunCase):
+    def test_rerun_moves_previous_out_of_costumes(self):
+        r1, before = self.first_run("run1")
+        self.assertEqual(r1["folder"], self.C)
+        self.assertIsNone(r1["archived_previous"])
+        old_c = tree(self.C)
+        r2 = self.run_import(FakeConvert(salt="run2"), clock=T2)
+        after = tree(self.ud)
+        want = self.with_reports(self.work(), [S1, S2])
+        want.update(self.new_c(after, "run2"))
+        want.update(under("costumes_old/doa2u-" + S2, old_c))     # outside costumes/: Load never reads it (Step 0 a)
+        self.assertEqual(after, want)
+        self.assertEqual(r2["archived_previous"], self.p("costumes_old", "doa2u-" + S2))
+        self.assertNotEqual(old_c, tree(self.C))                  # the new library is not the old one (salted bytes)
+
+    def test_failed_build_leaves_old_output(self):
+        self.first_run()
+        before = tree(self.ud)
+
+        def refuse(plans, out_dir, **kw):
+            os.makedirs(out_dir)
+            put(os.path.join(out_dir, "manifest.txt"), b"doa4-costumes 2\nbroken\n")
+            raise ImportRefused(out_dir, "check (a) parse: line 2: broken")
+        with mock.patch.object(library, "build", side_effect=refuse):
+            text = self.refused(FakeConvert(salt="run2"), clock=T2)
+        self.assertEqual(text, "%s: check (a) parse: line 2: broken" % self.N)
+        want = dict(before)
+        want.update(under("costumes_work/doa2u.new", {"manifest.txt": spec_of(b"doa4-costumes 2\nbroken\n")}))
+        self.assertEqual(tree(self.ud), want)                    # old C byte for byte, N kept, no M
+
+    def test_rerun_with_files_held_open_keeps_old(self):
+        if os.name != "nt":
+            print("skipped rerun_with_files_held_open_keeps_old: a held file never blocks a rename on %s (Step 0 b); "
+                  "round_trip_refused_any_os covers the refusal there" % os.name)
+            self.skipTest("Windows only (CreateFileW handle)")
+        self.first_run()
+        before = tree(self.ud)
+        close = hold_open(os.path.join(self.C, "tin01-ed.tpr"))   # as the game opens it (doa4_afs_overlay.cpp:44-45)
+        self.addCleanup(close)
+        fake = FakeConvert(salt="run2")
+        text = self.refused(fake, clock=T2)
+        close()
+        self.assertRegex(text, r"\Aclose DOA4 first: costumes/doa2u cannot be renamed \(\[WinError 5\] .*\); DOA4 or "
+                               r"another program has a file in it open\Z")
+        self.assertEqual(fake.calls, [])                         # refused before converting
+        self.assertEqual(tree(self.ud), before)                  # C unchanged, costumes_old still empty
+
+    def test_leftover_work_folder_handled(self):
+        self.plant("costumes_work/doa2u.new", {"manifest.txt": b"half", "x.bin": b"partial"})
+        left = tree(self.N)
+        report = self.run_import()
+        after = tree(self.ud)
+        want = self.with_reports(self.work(), [S1])
+        want.update(self.new_c(after, "run1"))
+        want.update(under("costumes_old/doa2u.new-" + S1, left))
+        self.assertEqual(after, want)
+        self.assertEqual(report["state_actions"], ["%s moved to %s (an unfinished import)"
+                                                   % (self.N, self.p("costumes_old", "doa2u.new-" + S1))])
+        self.assertIn(report["state_actions"][0], self.out.getvalue())
+
+    def test_interrupted_swap_completed_next_run(self):
+        """One case per Q13c.2 step 3 table row that has an action (s5_check S4); a Stop at the first conversion shows
+        the state steps 1-4 left. The last case runs on to show the completed swap is followed by a fresh import."""
+        new = {"manifest.txt": b"doa4-costumes 2\n", "a.bin": b"new library"}
+        good = sha1(new["manifest.txt"]) + "\n"
+        old = {"manifest.txt": b"doa4-costumes 2\n#old\n", "b.bin": b"old library"}
+        ar_n = "costumes_old/doa2u.new-" + S1
+        rows = [  # (name, N, M text, C, expected listing besides the work folders, actions)
+            ("M only", None, good, None, {}, ["%s removed (no unfinished import beside it)" % self.M]),
+            ("M only, C kept", None, good, old, {"C": old}, ["%s removed (no unfinished import beside it)" % self.M]),
+            ("N only", new, None, old, {"C": old, ar_n: new},
+             ["%s moved to %s (an unfinished import)" % (self.N, self.p(*ar_n.split("/")))]),
+            ("M not matching", new, "0" * 40 + "\n", None, {ar_n: new},
+             ["%s moved to %s (an unfinished import)" % (self.N, self.p(*ar_n.split("/"))),
+              "%s removed (it does not match %s)" % (self.M, self.N)]),
+            ("N + M + C", new, good, old, {"C": old, ar_n: new},
+             ["%s moved to %s (the swap had not started: %s was kept)" % (self.N, self.p(*ar_n.split("/")), self.C),
+              "%s removed" % self.M]),
+            ("N + M, no C", new, good, None, {"C": new},
+             ["%s renamed to %s (completing the swap of an interrupted import)" % (self.N, self.C),
+              "%s removed" % self.M]),
+        ]
+        for name, n, m, c, want_rest, actions in rows:
+            with self.subTest(name):
+                shutil.rmtree(self.ud)
+                os.makedirs(self.ud)
+                self.out = io.StringIO()
+                if n is not None:
+                    self.plant("costumes_work/doa2u.new", n)
+                if m is not None:
+                    put(self.M, m.encode("ascii"))
+                if c is not None:
+                    self.plant("costumes/doa2u", c)
+                put(self.p("costumes_work", "doa2u.ready.tmp1234"), b"x")    # our own temp file: removed
+                with self.assertRaises(Stop):
+                    self.run_import(FakeConvert(stop=True))
+                want = self.work()
+                for where, files in want_rest.items():
+                    want.update(under("costumes/doa2u" if where == "C" else where,
+                                      {k: spec_of(v) for k, v in files.items()}))
+                self.assertEqual(tree(self.ud), want)
+                text = self.out.getvalue()
+                for a in actions + ["%s removed (a temporary file of an earlier run)"
+                                    % self.p("costumes_work", "doa2u.ready.tmp1234")]:
+                    self.assertIn(a, text)
+        # the completed swap, then the fresh import the player asked for: the completed C is archived as usual
+        shutil.rmtree(self.ud)
+        os.makedirs(self.ud)
+        self.plant("costumes_work/doa2u.new", new)
+        put(self.M, good.encode("ascii"))
+        report = self.run_import()
+        self.assertEqual(report["state_actions"], [
+            "%s renamed to %s (completing the swap of an interrupted import)" % (self.N, self.C), "%s removed" % self.M])
+        after = tree(self.ud)
+        want = self.with_reports(self.work(), [S1])
+        want.update(self.new_c(after, "run1"))
+        want.update(under("costumes_old/doa2u-" + S1, {k: spec_of(v) for k, v in new.items()}))
+        self.assertEqual(after, want)
+
+    def test_leftover_state_refusals_move_nothing(self):
+        cases = [("N a file", lambda: put(self.N, b"x"), "%s: is not a folder; move it away and run again" % self.N),
+                 ("C a file", lambda: put(self.C, b"x"), "%s: is not a folder; move it away and run again" % self.C),
+                 ("M a folder", lambda: os.makedirs(self.M), "%s: is a folder, not the marker file; move it away and "
+                                                             "run again" % self.M)]
+        for name, make, why in cases:
+            with self.subTest(name):
+                shutil.rmtree(self.ud)
+                os.makedirs(self.ud)
+                if name != "N a file":
+                    self.plant("costumes_work/doa2u.new", {"manifest.txt": b"m"})
+                make()
+                before = tree(self.ud)
+                fake = FakeConvert()
+                self.assertEqual(self.refused(fake), why)
+                want = dict(before)
+                want["costumes_work/doa2u.lock"] = (0, "lock")   # the lock (step 2b) is taken before step 3
+                self.assertEqual(tree(self.ud), want)
+                self.assertEqual(fake.calls, [])
+
+    def test_old_name_taken_gets_suffix(self):
+        self.first_run()
+        self.plant("costumes_old/doa2u-" + S2, {"x": b"someone's"})
+        r = self.run_import(FakeConvert(salt="run2"), clock=T2)
+        self.assertEqual(r["archived_previous"], self.p("costumes_old", "doa2u-%s-1" % S2))
+        self.assertEqual(tree(self.p("costumes_old", "doa2u-" + S2)), {"x": spec_of(b"someone's")})
+        os.makedirs(self.p("costumes_old", "doa2u-%s-2" % S2))   # an empty folder is taken too
+        old = tree(self.C)
+        r = self.run_import(FakeConvert(salt="run3"), clock=T2)
+        self.assertEqual(r["archived_previous"], self.p("costumes_old", "doa2u-%s-3" % S2))
+        self.assertEqual(tree(self.p("costumes_old", "doa2u-%s-3" % S2)), old)
+        self.assertEqual(tree(self.p("costumes_old", "doa2u-%s-2" % S2)), {})
+        self.assertEqual(tree(self.p("costumes_old", "doa2u-%s-1" % S2))["tin01-ed.tpr"],
+                         c_files("tin01", "run1")["tin01-ed.tpr"])
+        # the report and the plans folder take the same rule (s5_check N7)
+        names = sorted(n for n in os.listdir(self.p("costumes_work")) if n.startswith("doa2u-import-"))
+        self.assertEqual(names, ["doa2u-import-%s.json" % S1, "doa2u-import-%s-1.json" % S2,
+                                 "doa2u-import-%s.json" % S2])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.cache, "plans"))), [S1, S2, S2 + "-1"])
+
+
+def hold_open(path):
+    """A CreateFileW(GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING) handle on `path`, as FileSource::Open makes it
+    (src/doa4_afs_overlay.cpp:44-45); returns a function that closes it (safe to call twice)."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype = wintypes.HANDLE
+    k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                              wintypes.DWORD, wintypes.HANDLE]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    h = k.CreateFileW(path, 0x80000000, 0x00000001, None, 3, 0x80, None)
+    if h is None or h == ctypes.c_void_p(-1).value:
+        raise OSError(ctypes.get_last_error(), "CreateFileW failed on " + path)
+    held = [h]
+
+    def close():
+        if held:
+            k.CloseHandle(held.pop())
+    return close
+
+
+def hold_lock(path):
+    """The import lock taken as another run would take it (msvcrt byte lock / flock): returns the fd."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT)
+    if os.name == "nt":
+        import msvcrt
+        os.lseek(fd, 0, 0)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fd
+
+
+# ----------------------------------------------------------------------------------------------------- refusals
+class RefusalTests(RunCase):
+    def test_refuses_when_doa4_running(self):
+        fake = FakeConvert()
+        self.assertEqual(self.refused(fake, running=True), "close DOA4 first: dead_or_alive_4.exe is running")
+        self.assertEqual(tree(self.ud), {})          # refused before the lock and the state steps: nothing made
+        self.assertEqual(fake.calls, [])
+
+        def cannot():
+            raise ImportRefused("cannot tell whether DOA4 is running", "exit 1")
+        self.assertEqual(self.refused(fake, game_running=cannot), "cannot tell whether DOA4 is running: exit 1")
+        self.assertEqual(tree(self.ud), {})
+        # the default check (no seam) is the one run_import calls: a running game seen through tasklist / ps
+        line = "dead_or_alive_4.exe   1234 Console   1   50,000 K\n" if os.name == "nt" else "dead_or_alive_4\n"
+        with mock.patch.object(importer.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, stdout=line, stderr="")) as run:
+            self.assertEqual(self.refused(fake, game_running=None), "close DOA4 first: dead_or_alive_4.exe is running")
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(tree(self.ud), {})
+        self.assertEqual(fake.calls, [])
+
+    def test_running_check_parses_real_output(self):
+        """s5_check S6: the default check over the outputs tasklist / ps give, and every way it cannot run."""
+        win = (["tasklist", "/FI", "IMAGENAME eq dead_or_alive_4.exe", "/NH"], "nt",
+               "dead_or_alive_4.exe            1234 Console                    1     50,000 K\n",
+               "INFO: No tasks are running which match the specified criteria.\n")
+        posix = (["ps", "-A", "-o", "comm="], "posix", "bash\ndead_or_alive_4\nps\n", "bash\nps\nsshd\n")
+        for argv, system, yes, no in (win, posix):
+            cases = [(subprocess.CompletedProcess(argv, 0, stdout=yes, stderr=""), True),
+                     (subprocess.CompletedProcess(argv, 0, stdout=no, stderr=""), False),
+                     (subprocess.CompletedProcess(argv, 1, stdout="", stderr="ERROR"),
+                      "cannot tell whether DOA4 is running: exit 1"),
+                     (OSError(2, "No such file or directory"),
+                      "cannot tell whether DOA4 is running: [Errno 2] No such file or directory"),
+                     (subprocess.TimeoutExpired(argv, 30),
+                      "cannot tell whether DOA4 is running: Command '%s' timed out after 30 seconds" % (argv,))]
+            for result, want in cases:
+                with self.subTest(system=system, want=want):
+                    kw = dict(side_effect=result) if isinstance(result, BaseException) else dict(return_value=result)
+                    with mock.patch.object(importer.subprocess, "run", **kw) as run:
+                        if isinstance(want, bool):
+                            self.assertIs(importer.default_game_running(system), want)
+                        else:
+                            with self.assertRaises(ImportRefused) as cm:
+                                importer.default_game_running(system)
+                            self.assertEqual(str(cm.exception), want)
+                    args, kwargs = run.call_args
+                    self.assertEqual(args[0], argv)
+                    self.assertEqual(kwargs.get("timeout"), 30)
+                    self.assertEqual(kwargs.get("creationflags", 0), NO_WINDOW if system == "nt" else 0)
+                    self.assertEqual((kwargs.get("capture_output"), kwargs.get("text")), (True, True))
+
+    def test_second_run_refused_while_locked(self):
+        self.first_run()
+        before = tree(self.ud)
+        fd = hold_lock(self.p("costumes_work", "doa2u.lock"))
+        try:
+            fake = FakeConvert(salt="run2")
+            self.assertEqual(self.refused(fake, clock=T2), "%s: another DOA2U import is running for this user data"
+                             % self.p("costumes_work", "doa2u.lock"))
+            self.assertEqual(tree(self.ud), before)
+            self.assertEqual(fake.calls, [])
+        finally:
+            os.close(fd)
+        self.run_import(FakeConvert(salt="run2"), clock=T2)   # the lock is free again: the run completes
+        self.assertTrue(os.path.isdir(self.p("costumes_old", "doa2u-" + S2)))
+
+    def test_zero_outfits_is_failure(self):
+        self.first_run()
+        before = tree(self.ud)
+        fake = FakeConvert(salt="run2", fail={"tin01"})
+        self.assertEqual(self.refused(fake, clock=T2), "%s: no outfit survived: the old costumes/doa2u is kept" % self.N)
+        after = tree(self.ud)
+        n = {k: v for k, v in after.items() if k.startswith("costumes_work/doa2u.new")}
+        self.assertEqual(sorted(n), ["costumes_work/doa2u.new", "costumes_work/doa2u.new/manifest.txt"])
+        self.assertEqual({k: v for k, v in after.items() if k not in n}, before)   # old C kept, no M
+
+    def test_inputs_refused(self):
+        """s5_check S1: sources' real checks on synthetic folders (no patch); nothing under user data changes."""
+        self.unpatch()
+        put(os.path.join(self.game, "default.xex"), b"not a pinned xex")
+        put(os.path.join(self.game, "chrtwo.afs"), b"afs")
+        fake = FakeConvert()
+        missing = os.path.join(self.tmp, "no-such-ud")
+        a_file = put(os.path.join(self.tmp, "ud-file"), b"x")
+        cases = [(dict(user_data=missing), "%s: not found (choose the DOA4 user data folder)" % missing),
+                 (dict(user_data=a_file), "%s: is not a folder (choose the DOA4 user data folder)" % a_file),
+                 (dict(), "%s: this default.xex is not a supported DOA4 version (the original DOA4 or Rev 1); SHA-256 %s"
+                  % (os.path.join(self.game, "default.xex"), hashlib.sha256(b"not a pinned xex").hexdigest())),
+                 (dict(pins=True), "%s: not found here or in its DOA2 subfolder (choose the DOA2U folder that holds "
+                                   "datadvd.afs)" % os.path.join(self.doa2u, "datadvd.afs"))]
+        for kw, why in cases:
+            with self.subTest(why=why[-40:]):
+                ud = kw.get("user_data", self.ud)
+                ctx = mock.patch.object(sources, "check_doa4", return_value={}) if kw.get("pins") else \
+                    contextlib.nullcontext()
+                with ctx, self.assertRaises(ImportRefused) as cm:
+                    with contextlib.redirect_stdout(self.out):
+                        importer.run_import(ud, engine_dir=self.engine, game_dir=self.game, doa2u_dir=self.doa2u,
+                                            cache=self.cache, expected=self.expected, clock=lambda: T1,
+                                            game_running=lambda: False, convert_fn=fake)
+                self.assertEqual(str(cm.exception), why)
+                self.assertEqual(tree(self.ud), {})
+                self.assertFalse(os.path.exists(missing))
+                self.assertEqual(fake.calls, [])
+
+
+# -------------------------------------------------------------------------------------- faults inside the swap
+class FaultTests(RunCase):
+    def seam(self, fail):
+        """Patch importer's rename / remove seams: `fail(kind, src, dst)` True raises OSError for that call."""
+        real_rename, real_remove = importer._rename, importer._remove
+        hits = []
+
+        def rename(src, dst):
+            if fail("rename", src, dst):
+                hits.append(("rename", src, dst))
+                raise OSError(13, "injected", dst)
+            return real_rename(src, dst)
+
+        def remove(path):
+            if fail("remove", path, None):
+                hits.append(("remove", path))
+                raise OSError(13, "injected", path)
+            return real_remove(path)
+        return mock.patch.multiple(importer, _rename=rename, _remove=remove), hits
+
+    def test_swap_fault_each_point(self):
+        archive = self.p("costumes_old", "doa2u-" + S2)
+        points = [
+            ("M temp -> M", lambda k, s, d: k == "rename" and d == self.M, "N only"),
+            ("C -> costumes_old", lambda k, s, d: k == "rename" and d == archive, "N + M + C"),
+            ("N -> C", lambda k, s, d: k == "rename" and s == self.N and d == self.C, "N + M, old C archived"),
+            ("remove M", lambda k, s, d: k == "remove" and s == self.M, "C + M"),
+        ]
+        for name, fail, state in points:
+            with self.subTest(name):
+                shutil.rmtree(self.ud)
+                shutil.rmtree(self.cache, True)
+                os.makedirs(self.ud)
+                _, first = self.first_run("run1")
+                old_c = tree(self.C)
+                patch, hits = self.seam(fail)
+                with patch:
+                    text = self.refused(FakeConvert(salt="run2"), clock=T2)
+                self.assertEqual(len(hits), 1, hits)
+                self.assertIn("the swap stopped", text)
+                self.assertIn("the next run completes it", text)
+                after = tree(self.ud)
+                lib = tree(self.C) if state == "C + M" else tree(self.N)   # where the new library is now
+                self.assertEqual({k: v for k, v in lib.items() if k != "manifest.txt"}, c_files("tin01", "run2"))
+                marker = spec_of((sha1(read(os.path.join(self.C if state == "C + M" else self.N, "manifest.txt")))
+                                  + "\n").encode("ascii"))
+                want = self.with_reports(self.work(), [S1])
+                if state == "N only":                    # M's temp file is gone too
+                    want.update(under("costumes_work/doa2u.new", lib))
+                    want.update(under("costumes/doa2u", old_c))
+                elif state == "N + M + C":
+                    want.update(under("costumes_work/doa2u.new", lib))
+                    want["costumes_work/doa2u.ready"] = marker
+                    want.update(under("costumes/doa2u", old_c))
+                elif state == "N + M, old C archived":
+                    want.update(under("costumes_work/doa2u.new", lib))
+                    want["costumes_work/doa2u.ready"] = marker
+                    want.update(under("costumes_old/doa2u-" + S2, old_c))
+                else:                                    # C + M: the new library is in, the marker stayed
+                    want.update(under("costumes/doa2u", lib))
+                    want["costumes_work/doa2u.ready"] = marker
+                    want.update(under("costumes_old/doa2u-" + S2, old_c))
+                self.assertEqual(after, want, state)
+                # the next run (fault off) completes it, then imports afresh
+                t3, s3 = datetime.datetime(2026, 11, 27, 18, 9, 3), "20261127-180903"
+                self.run_import(FakeConvert(salt="run3"), clock=t3)
+                after3 = tree(self.ud)
+                want3 = self.with_reports(self.work(), [S1, s3])
+                want3.update(self.new_c(after3, "run3"))
+                if state in ("N only", "N + M + C"):     # the unfinished N is archived, the old C moved out as usual
+                    want3.update(under("costumes_old/doa2u.new-" + s3, lib))
+                    want3.update(under("costumes_old/doa2u-" + s3, old_c))
+                else:                                    # the swap was completed: run2's library is the one moved out
+                    want3.update(under("costumes_old/doa2u-" + S2, old_c))
+                    want3.update(under("costumes_old/doa2u-" + s3, lib))
+                self.assertEqual(after3, want3, state)
+
+    def test_rename_retries_transient_denial(self):
+        """_rename on Windows: a PermissionError (a scanner's brief handle) is tried again, RENAME_TRIES times in all;
+        elsewhere it is raised at once. A destination that exists is never replaced."""
+        src, dst = put(self.p("a", "f"), b"x") and self.p("a"), self.p("b")
+        real = os.rename
+        for system, failures, moved, calls, sleeps in (("nt", 2, True, 3, 2), ("nt", 99, False, 20, 19),
+                                                       ("posix", 1, False, 1, 0)):
+            with self.subTest(system=system, failures=failures):
+                seen = []
+
+                def rename(a, b):
+                    seen.append((a, b))
+                    if len(seen) <= failures:
+                        raise PermissionError(13, "held", a)
+                    return real(a, b)
+                with mock.patch.object(importer.os, "rename", rename), \
+                        mock.patch.object(importer.os, "name", system), \
+                        mock.patch.object(importer.time, "sleep") as sleep:
+                    if moved:
+                        importer._rename(src, dst)
+                    else:
+                        with self.assertRaises(PermissionError):
+                            importer._rename(src, dst)
+                self.assertEqual((len(seen), sleep.call_count), (calls, sleeps))
+                self.assertEqual(os.path.isdir(dst), moved)
+                if moved:
+                    real(dst, src)
+        os.makedirs(dst)
+        with self.assertRaises(FileExistsError):
+            importer._rename(src, dst)
+        self.assertEqual((os.path.isdir(src), os.listdir(dst)), (True, []))
+
+    def test_round_trip_refused_any_os(self):
+        self.first_run()
+        before = tree(self.ud)
+        patch, hits = self.seam(lambda k, s, d: k == "rename" and s == self.C and
+                                os.path.basename(d).startswith("doa2u.rename-check-"))
+        fake = FakeConvert(salt="run2")
+        with patch:
+            text = self.refused(fake, clock=T2)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(text, "close DOA4 first: costumes/doa2u cannot be renamed ([Errno 13] injected: %r); DOA4 "
+                               "or another program has a file in it open" % hits[0][2])
+        self.assertEqual(os.path.dirname(hits[0][2]), self.p("costumes_old"))
+        self.assertEqual(tree(self.ud), before)
+        self.assertEqual(fake.calls, [])
+
+    def test_round_trip_way_back_fails_says_where(self):
+        self.first_run()
+        old_c = tree(self.C)
+        before = tree(self.ud)
+        probe = self.p("costumes_old", "doa2u.rename-check-" + S2)
+        patch, hits = self.seam(lambda k, s, d: k == "rename" and s == probe and d == self.C)
+        fake = FakeConvert(salt="run2")
+        with patch:
+            text = self.refused(fake, clock=T2)
+        self.assertEqual(text, "%s: was moved to %s by the rename check and could not be moved back ([Errno 13] "
+                               "injected: %r); move it back by hand; nothing else was moved" % (self.C, probe, self.C))
+        want = {k: v for k, v in before.items() if not k.startswith("costumes/doa2u")}
+        want.update(under("costumes_old/doa2u.rename-check-" + S2, old_c))
+        self.assertEqual(tree(self.ud), want)
+        self.assertEqual(fake.calls, [])
+
+
+def cli_exit(case, fake_run):
+    with mock.patch.object(importer, "run_import", side_effect=fake_run), \
+            contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        return cli.main(["import", "--user-data", case.ud, "--engine", case.engine, "--game", case.game,
+                         "--doa2u", case.doa2u])
+
+
+# --------------------------------------------------------------------------------------- routes, plans, cache
+class RouteTests(RunCase):
+    def worlds(self):
+        """Characters 5 (Kasumi-like) and 8 (Leon-like) as test_doa2u_library's worlds make them (real plan_character),
+        plus 1 (editor, plan_whole), 2 (pivot with eyes) and 6 (pivot whose pivots the xbe refuses: 'no eyes')."""
+        kw, lw = lt.kasumi_world(os.path.join(self.tmp, "k")), lt.leon_world(os.path.join(self.tmp, "l"))
+        table = {"format": 2, "recipes": dict(kw.table["recipes"], **lw.table["recipes"]),
+                 "outfits": kw.table["outfits"], "hairstyles": kw.table["hairstyles"]}
+        cats, tprs, specs = {}, {}, []
+        for world, c, target in ((kw, 5, "kas01"), (lw, 8, "leo00")):
+            for (asset, route), r in sorted(world.recipes.items()):
+                cats[(asset, route)] = r["cat"]
+                tprs[(asset, route)] = read(r["tpr"])
+                if asset not in [s["source"]["asset"] for s in specs]:
+                    specs.append(ti.recipe(asset, c, target, menu_costume=world.table["recipes"][asset]["cos"]))
+        specs += [ti.recipe("tin01", 1, "tin00"), ti.recipe("jan01", 2, "jan00"), ti.recipe("gen01", 6, "gen00"),
+                  ti.recipe("bas01", 9, "bas00")]
+        # 9: its xbe row reads, but eyes_file refuses it (0.75 > 0.5): 'no eyes' too, by the second check of step 5
+        put(self.xbe, pivot_xbe({2: ti.LEON_PIVOTS, 8: ti.LEON_PIVOTS, 9: ((0.75, 0.0, 0.0), (0.0, 0.0, 0.0))}))
+        self.recipes = specs
+        return table, FakeConvert(cats=cats, tprs=tprs)
+
+    def test_routes_cover_every_lookup(self):
+        table, fake = self.worlds()
+        looked = set()
+        real = split._Planner.recipe
+
+        def spy(planner, asset, route):
+            looked.add((asset, route))
+            return real(planner, asset, route)
+        with mock.patch.object(split, "load_table", return_value=table), \
+                mock.patch.object(split, "load_marks", return_value={}), \
+                mock.patch.object(split._Planner, "recipe", spy):
+            report = self.run_import(fake)
+        calls = {c["route"]: c["assets"] for c in fake.calls}
+        kas = sorted(a for a in table["recipes"] if a.startswith("kas"))
+        self.assertEqual(sorted(calls["editor"]), sorted(kas + ["leo01", "leo02", "tin01", "gen01", "bas01"]))
+        self.assertEqual(sorted(calls["pivot"]), ["jan01", "leo00", "leo01", "leo02", "leo03"])
+        self.assertEqual(fake.converted(), looked)                      # every lookup made, nothing converted unused
+        self.assertEqual(sorted(report["no_eyes"]), [6, 9])
+        self.assertIn("no section holds", report["no_eyes"][6])
+        self.assertIn("outside +-0.5", report["no_eyes"][9])
+        self.assertEqual(report["editor_sources_missing"], [])
+        per = report["library"]["per_character"]
+        self.assertEqual({c: per[c]["outfits"] for c in per}, {1: 1, 2: 1, 5: 3, 6: 1, 8: 4, 9: 1})
+        for c in fake.calls:
+            self.assertEqual(c["expected"], self.expected)
+            self.assertEqual(c["source_executable"], self.xbe)
+
+    def test_editor_sources_match_planner_lookups(self):
+        """split.editor_sources(table) = the sources the planner cuts hair and glasses parts from (route 'editor')."""
+        kw, lw = lt.kasumi_world(os.path.join(self.tmp, "k")), lt.leon_world(os.path.join(self.tmp, "l"))
+        table = {"format": 2, "recipes": dict(kw.table["recipes"], **lw.table["recipes"]),
+                 "outfits": kw.table["outfits"], "hairstyles": kw.table["hairstyles"]}
+        seen = []
+        real = split._Planner.add_part
+
+        def spy(planner, pid, h, variant, role, source, route, objects, rows):
+            if role != "original":
+                seen.append((source, route))
+            return real(planner, pid, h, variant, role, source, route, objects, rows)
+        with mock.patch.object(split._Planner, "add_part", spy):
+            split.plan_character(table, 5, kw.recipes, {}, out_dir=os.path.join(self.tmp, "p5"))
+            split.plan_character(table, 8, lw.recipes, {}, pivots=ti.LEON_PIVOTS, out_dir=os.path.join(self.tmp, "p8"))
+        self.assertEqual({r for _, r in seen}, {"editor"})
+        self.assertEqual(split.editor_sources(table), {s for s, _ in seen})
+        self.assertEqual(split.editor_sources(table), {"kas00", "kas20", "kas40", "kas60", "kas62", "leo01", "leo02"})
+
+    def test_short_xbe_means_no_eyes(self):
+        """A 16-byte xbe: xbe_pivots raises struct.error (split.py:152), read as 'no eyes' (s5_check S1)."""
+        put(self.xbe, b"\0" * 16)
+        with self.assertRaises(struct.error):
+            split.xbe_pivots(read(self.xbe), 2)
+        self.recipes = [ti.recipe("jan01", 2, "jan00")]
+        fake = FakeConvert()
+        report = self.run_import(fake)
+        self.assertEqual({c["route"]: c["assets"] for c in fake.calls}, {"editor": ["jan01"], "pivot": []})
+        self.assertEqual(sorted(report["no_eyes"]), [2])
+        self.assertEqual(report["library"]["outfits"], 1)
+
+    def test_cache_default_and_siblings(self):
+        fake = FakeConvert()
+        self.recipes = [ti.recipe("tin01", 1, "tin00"), ti.recipe("jan01", 2, "jan00")]
+        put(self.xbe, pivot_xbe({2: ti.LEON_PIVOTS}))
+        report = self.run_import(fake, cache=None, expected=None)
+        cache = self.p("costumes_work", "doa2u-cache")
+        self.assertEqual([(c["route"], c["cache"]) for c in fake.calls],
+                         [("editor", os.path.join(cache, "editor")), ("pivot", os.path.join(cache, "pivot"))])
+        default = os.path.join(ROOT, "tools", "doa2u_importer", "data", "expected_outputs.json")
+        self.assertEqual([c["expected"] for c in fake.calls], [default, default])
+        self.assertEqual(report["conversions"]["editor"]["report"], os.path.join(cache, "editor",
+                                                                                 "conversion-report.json"))
+        self.assertEqual(report["conversions"]["pivot"]["report"], os.path.join(cache, "pivot",
+                                                                                "conversion-report.json"))
+        for route in ("editor", "pivot"):
+            self.assertTrue(os.path.isfile(report["conversions"][route]["report"]))
+        self.assertEqual(sorted(os.listdir(os.path.join(cache, "plans", S1))), ["1", "2"])
+        self.assertTrue(os.path.isfile(os.path.join(cache, "plans", S1, "2", "plan.json")))
+        size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(cache) for f in fs)
+        self.assertEqual(report["cache_bytes"], size)
+        self.assertEqual(self.inputs[1], ("check_doa2u", self.doa2u, self.p("costumes_work", "doa2u-xbe")))
+        self.assertEqual(self.inputs[2], ("build_recipes", os.path.join(self.engine, "_internal", "data")))
+        with open(report["report_path"], encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["library"]["outfits"], 2)
+        self.assertEqual(report["report_path"], self.p("costumes_work", "doa2u-import-%s.json" % S1))
+        # the real table's part sources (Kasumi, Lei Fang, Leon) have no recipe here: named, never converted
+        missing = report["editor_sources_missing"]
+        self.assertEqual(missing, sorted(split.editor_sources(split.load_table())))
+        self.assertTrue(any(a.startswith("leo") for a in missing) and any(a.startswith("kas") for a in missing))
+
+    def test_failed_and_skipped_listed_by_name(self):
+        self.recipes = [ti.recipe("tin01", 1, "tin00"), ti.recipe("tin02", 1, "tin00", menu_costume=2),
+                        ti.recipe("tin03", 1, "tin00", menu_costume=3), ti.recipe("tin04", 1, "tin00", menu_costume=4)]
+        report = self.run_import(FakeConvert(fail={"tin02"}, skip={"tin03"}, differs={"tin04"}))
+        self.assertEqual(report["failed"], [{"asset": "tin02", "route": "editor", "reason": "fake tin02"}])
+        self.assertEqual(report["skipped"], [{"asset": "tin03", "route": "editor", "reason": "fake tin03"}])
+        self.assertEqual(report["library"]["outfits"], 2)            # tin01 ok, tin04 ok-differs (still written)
+        self.assertEqual(sorted(o.label for o in manifest2.parse(read(os.path.join(self.C, "manifest.txt"))).outfits),
+                         ["tin01", "tin04"])
+        text = self.out.getvalue()
+        self.assertIn("failed: tin02 (editor): fake tin02", text)
+        self.assertIn("skipped: tin03 (editor): fake tin03", text)
+
+    def test_plan_failure_listed_run_continues(self):
+        self.recipes = [ti.recipe("tin01", 1, "tin00"), ti.recipe("hel01", 7, "hel00")]
+        real = split.plan_whole
+
+        def plan_whole(c, *a, **k):
+            if c == 7:
+                raise ValueError("synthetic plan refusal")
+            return real(c, *a, **k)
+        with mock.patch.object(split, "plan_whole", plan_whole):
+            report = self.run_import()
+        self.assertEqual(report["plan_failures"], [{"character": 7, "reason": "synthetic plan refusal"}])
+        self.assertEqual(report["library"]["outfits"], 1)
+        self.assertIn("character 7: not planned (synthetic plan refusal)", self.out.getvalue())
+
+
+# ------------------------------------------------------------------------------------------- end to end, cli
+class EndToEndTests(RunCase):
+    def test_end_to_end_with_fake_worker(self):
+        """The real convert() over the suite's fake worker (both routes), the real build_recipes over a synthetic data
+        folder (Archive recipes tin11 / hel09 included), real plans and library: C's manifest is accepted by manifest2
+        and the report's counts equal it."""
+        self.unpatch()
+        self.patch((sources, "check_doa4"), (sources, "check_doa2u"))   # build_recipes stays real
+        data =os.path.join(self.engine, "_internal", "data")
+        specs = [ti.recipe("tin01", 1, "tin00"), ti.recipe("hel01", 7, "hel00"), ti.recipe("jan01", 2, "jan00")]
+        put(os.path.join(data, "doa2u-recipes.json"), json.dumps(specs).encode())
+        inventory = []
+        for i, name in enumerate(("tin11.xpr", "tin11.cat", "hel09.xpr", "hel09.cat", "tin12.xpr", "tin12.cat")):
+            inventory.append({"name": name, "archive": "X:/DOA2/datadvd.afs", "index": 10 + i})
+        put(os.path.join(data, "source-inventory.json"), json.dumps(inventory).encode())
+        for rel in ("DOA4CharacterEditor.exe", "_internal/python/python.exe", "_internal/worker.py"):
+            put(os.path.join(self.engine, *rel.split("/")), b"stand-in")
+        for name in ("datadvd.afs", "datahdd.afs", "datahdd2.afs"):
+            put(os.path.join(self.doa2u, name), b"afs")
+        put(self.xbe, pivot_xbe({2: ti.LEON_PIVOTS}))
+        records = os.path.join(self.tmp, "records")
+        os.makedirs(records)
+        plan = put(os.path.join(self.tmp, "fake-plan.json"), b"{}")
+        env = dict(os.environ, FAKE_D2U_RECORD=records, FAKE_D2U_PLAN=plan)
+
+        def command(python, worker_py):
+            return [sys.executable, "-B", ti.FAKE_WORKER]
+        fn = functools.partial(convert.convert, worker_command=command, pivot_command=command, doa4_pins={}, env=env,
+                               timeout=60)
+        report = self.run_import(fn, cache=None)
+        r = manifest2.parse(read(os.path.join(self.C, "manifest.txt")))
+        self.assertTrue(r.ok, r.error)
+        self.assertEqual(sorted(o.label for o in r.outfits), ["hel01", "hel09", "jan01", "tin01", "tin11"])
+        lib = report["library"]
+        self.assertEqual((lib["outfits"], lib["parts"]), (len(r.outfits), len(r.parts)))
+        self.assertEqual(lib["files"], int(manifest2.render(r)[1].split("=", 1)[1]))
+        self.assertEqual(lib["check"]["result"], "ok")
+        jan = [o for o in r.outfits if o.label == "jan01"][0]
+        self.assertIn("eyes", [role for role, _ in jan.packages[0].roles])     # pivot route, eyes file
+        tin = [o for o in r.outfits if o.label == "tin01"][0]
+        self.assertNotIn("eyes", [role for role, _ in tin.packages[0].roles])
+        routes = {}
+        for name in os.listdir(records):
+            if name.endswith(".json"):
+                with open(os.path.join(records, name), encoding="utf-8") as f:
+                    rec = json.load(f)
+                routes[rec["asset"]] = rec["output"]
+        cache = self.p("costumes_work", "doa2u-cache")
+        self.assertEqual({a: os.path.basename(os.path.dirname(os.path.dirname(o))) for a, o in routes.items()},
+                         {"tin01": "editor", "tin11": "editor", "hel01": "editor", "hel09": "editor", "jan01": "pivot"})
+        self.assertEqual(report["conversions"]["editor"]["totals"]["ok"], 4)
+        self.assertEqual(report["conversions"]["pivot"]["totals"]["ok"], 1)
+        self.assertEqual(report["left_out_recipes"], [
+            {"asset": "tin12", "character": 1, "archive": "datadvd", "reason": "left out (not a costume, P2.4 c)"}])
+        self.assertTrue(os.path.isfile(os.path.join(cache, "editor", "conversion-report.json")))
+        self.assertIn("costumes/doa2u: %s" % self.C, self.out.getvalue())
+
+
+class CliTests(RunCase):
+    def test_cli_usage_and_exit_codes(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main([]), 2)
+            self.assertEqual(cli.main(["import", "--user-data", self.ud]), 2)
+            self.assertEqual(cli.main(["nonsense"]), 2)
+        self.assertIn("usage:", err.getvalue())
+        seen = []
+
+        def ok(*a, **k):
+            seen.append((a, k))
+            return {"library": {"outfits": 1}}
+        self.assertEqual(cli_exit(self, ok), 0)
+        default = os.path.join(ROOT, "tools", "doa2u_importer", "data", "expected_outputs.json")
+        self.assertEqual(seen, [((self.ud,), dict(engine_dir=self.engine, game_dir=self.game, doa2u_dir=self.doa2u,
+                                                  cache=None, expected=default))])
+        err = io.StringIO()
+        with mock.patch.object(importer, "run_import", side_effect=ImportRefused("close DOA4 first", "x is running")), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["import", "--user-data", self.ud, "--engine", self.engine, "--game", self.game,
+                                       "--doa2u", self.doa2u, "--cache", self.cache, "--expected", self.expected]), 1)
+        self.assertIn("import refused: close DOA4 first: x is running", err.getvalue())
+        # a real refusal through main, no stand-in: the user data folder does not exist
+        missing = os.path.join(self.tmp, "none")
+        with contextlib.redirect_stderr(io.StringIO()) as e2, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["import", "--user-data", missing, "--engine", self.engine, "--game", self.game,
+                                       "--doa2u", self.doa2u]), 1)
+        self.assertIn("%s: not found (choose the DOA4 user data folder)" % missing, e2.getvalue())
+        # the launcher's form (s5_check B1): -E -s -B -m from tools/, never -I (it keeps the cwd off sys.path)
+        p = subprocess.run([sys.executable, "-E", "-s", "-B", "-m", "doa2u_importer", "--help"],
+                           cwd=os.path.join(ROOT, "tools"), capture_output=True, text=True, timeout=60,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("usage: python -m doa2u_importer", p.stdout)
+        self.assertIn("import", p.stdout)
+
+
+# ------------------------------------------------------------------------------------- Q13c.7 (m4 of Task 13b)
+class RolesEqualBody0Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="t13c_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_roles_equal_body0(self):
+        """packages_not_written_roles (s5_check B2): an orphan left by fallback (iii) whose tpr and role files equal
+        body 0's -> true; one whose surface file differs by one byte -> false. No path is shared between the two."""
+        surf = blob("surface shared")
+        flipped = bytearray(surf)
+        flipped[-1] ^= 1
+        d = lt.Builder(self.tmp, 5, "roles")
+        b1 = d.body("kas01", tpr=blob("tpr one"), roles={"surface": surf})
+        d.outfit(1, [b1, lt.Builder.default("kas02")])
+        b3 = d.body("kas03", tpr=blob("tpr three"), roles={"surface": surf})
+        d.outfit(3, [b3, lt.Builder.default("kas04")])
+        equal = d.conversion("kas02", "editor", tpr=blob("tpr one"), roles={"surface": surf})
+        differs = d.conversion("kas04", "editor", tpr=blob("tpr three"), roles={"surface": bytes(flipped)})
+        report = library.build([d.save()], os.path.join(self.tmp, "lib"))
+        self.assertEqual(report["packages_not_written"], [equal, differs])
+        self.assertEqual(report["packages_not_written_roles"], {
+            equal: {"body0_tpr": b1["tpr"], "roles_equal_body0": True},
+            differs: {"body0_tpr": b3["tpr"], "roles_equal_body0": False}})
+        paths = [p for pkg in d.plan["packages"] for p in [pkg["tpr"]] + list(pkg["roles"].values())]
+        self.assertEqual(len(paths), len(set(paths)))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

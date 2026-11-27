@@ -449,12 +449,39 @@ def _file_numbers(outfits):
     return n
 
 
+def _orphan_roles(plans, orphans):
+    """{tpr: {"body0_tpr", "roles_equal_body0"}} for each package no body or part names (Task 13c Q13c.7, the m4 carry of
+    the 13b review; s5_check B2). plan_character's fallback (iii) "equal to body 0" leaves such a package when an
+    underwear body's cut .cat and .tpr equal body 0's (split.py:412-414), so its body 0 is the first outfit body 0 of
+    the same plan, in plan order, with a `default` body and a tpr_sha1 equal to the orphan tpr's SHA-1 (None when none
+    is). roles_equal_body0: the role names are equal and every role's file is byte-equal to body 0's package's file of
+    the same role."""
+    wanted = {_norm(t) for t in orphans}
+    out = {}
+    for plan in plans:
+        packages = {_norm(p["tpr"]): p for p in plan["packages"]}
+        for pkg in plan["packages"]:
+            if _norm(pkg["tpr"]) not in wanted:
+                continue
+            sha = hashlib.sha1(_read(pkg["tpr"])).hexdigest()
+            body0 = next((o["bodies"][0] for o in plan["outfits"]
+                          if o["bodies"][0]["cut"] != "default" and o["bodies"][0].get("tpr_sha1") == sha
+                          and any(b["cut"] == "default" for b in o["bodies"][1:])), None)
+            equal = False
+            if body0 is not None:
+                mine, theirs = pkg["roles"], (packages.get(_norm(body0["tpr"])) or {"roles": {}})["roles"]
+                equal = sorted(mine) == sorted(theirs) and all(_read(mine[r]) == _read(theirs[r]) for r in mine)
+            out[pkg["tpr"]] = {"body0_tpr": None if body0 is None else body0["tpr"], "roles_equal_body0": equal}
+    return out
+
+
 def build(plans, out_dir, *, row_names=None, splits=None, limits=None) -> dict:
     """Write the library folder `out_dir` (it must not exist) from `plans` (plan dicts as plan.json holds them) and
     check it. row_names: {character: {key: ROW_NAME}} (default data/row_names.json); splits: {character: {"tpr",
     "cat"}} (default census.SPLITS); limits: {"whole_tpr", "whole_cat", "entry"} (default LIMITS). Returns the report:
     per_character, outfits, parts, files, packages, left_out [{character, label, cos, reason}], packages_not_written
-    (plan packages whose tpr no body or part names: never written, as Finish would refuse them), names {name: source},
+    (plan packages whose tpr no body or part names: never written, as Finish would refuse them),
+    packages_not_written_roles ({tpr: {body0_tpr, roles_equal_body0}}, _orphan_roles), names {name: source},
     manifest, manifest_bytes, file_numbers, check."""
     out_dir = os.path.abspath(out_dir)
     if os.path.lexists(out_dir):
@@ -500,5 +527,6 @@ def build(plans, out_dir, *, row_names=None, splits=None, limits=None) -> dict:
             "left_out": [{"character": o.character, "label": o.label, "cos": cos[(o.character, o.label)], "reason": w}
                          for o, w in refused],
             "packages_not_written": list(layout["orphans"]),
+            "packages_not_written_roles": _orphan_roles(plans, layout["orphans"]),
             "names": {name: layout["sources"][name] for name in sorted(names)}, "manifest": manifest,
             "manifest_bytes": len(data), "file_numbers": _file_numbers(kept), "check": check}
