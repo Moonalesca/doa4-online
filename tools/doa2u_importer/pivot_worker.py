@@ -67,7 +67,7 @@ def patch_source(source, filename=STEP + ".py"):
     if replaced != 1:
         raise PivotRefused("%s: the statement '%s += %s' (line %d) lies outside def %s"
                            % (filename, TARGET, VALUE, shift.lineno, FUNCTION))
-    return compile(ast.fix_missing_locations(tree), filename, "exec")
+    return compile(ast.fix_missing_locations(tree), filename, "exec", dont_inherit=True)
 
 
 def _bootstrap():

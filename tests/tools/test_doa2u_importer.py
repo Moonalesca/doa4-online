@@ -1033,13 +1033,38 @@ class ConvertTests(TempCase):
         self.assertEqual([b["eyes"] for o in plan["outfits"] for b in o["bodies"]],
                          [None] * sum(len(o["bodies"]) for o in plan["outfits"]))
         self.assertFalse([p for p in plan["packages"] if "eyes" in p["roles"]])
-        self.assertFalse([n for n in blobs if "eye" in n])
+        self.assertFalse([n for n in blobs if "eye" in os.path.basename(n)])
         lw = PlanWorld(os.path.join(self.tmp, "leon"), 8)
         lw.leon()
         plan, blobs = lw.plan(pivots=LEON_PIVOTS)
         eyes = {b["eyes"] for o in plan["outfits"] for b in o["bodies"]}
         self.assertEqual(len(eyes), 1)
         self.assertEqual(blobs[eyes.pop()], split.eyes_file(8, *LEON_PIVOTS))
+
+    def test_default_routes_and_true_route_labels(self):
+        """Fix round 1 (review I1): with neither command given, the production defaults route by character; the
+        report's route is the route of the command that ran, so a worker_command alone is the editor route."""
+        def marker(name):
+            return lambda python, worker_py: [sys.executable, "-B", "-X", "d2u_route=" + name, FAKE_WORKER]
+        recs = [recipe("kas04", 5, "kas01"), recipe("leo03", 8, "leo00"), recipe("hit00", 13, "hit00"),
+                recipe("gen04", 6, "gen00")]
+        with open(self.plan_path, "w", encoding="utf-8") as f:
+            json.dump({}, f)
+        args = dict(engine_dir=self.engine, game_dir=self.game, doa2u_dir=self.doa2u, source_executable=self.xbe,
+                    env=self.env, doa4_pins=self.pins, timeout=60)
+        with mock.patch.object(self.cv, "default_worker_command", marker("editor")), \
+                mock.patch.object(self.cv, "default_pivot_command", marker("pivot")):
+            rep = self.cv.convert(recs, cache_dir=self.cache, **args)       # neither command passed
+        ran = {r["asset"]: [a for a in r["orig_argv"] if a.startswith("d2u_route=")] for r in self.recs()}
+        self.assertEqual(ran, {"kas04": ["d2u_route=editor"], "leo03": ["d2u_route=pivot"],
+                               "hit00": ["d2u_route=editor"], "gen04": ["d2u_route=pivot"]})
+        self.assertEqual({e["asset"]: e["route"] for e in rep["recipes"]},
+                         {"kas04": "editor", "leo03": "pivot", "hit00": "editor", "gen04": "pivot"})
+        # a caller's worker_command alone: every job ran it, so every label is "editor" (never "pivot")
+        rep = self.run_convert([recipe("leo03", 8, "leo00")], cache_dir=os.path.join(self.tmp, "c_wc"))
+        self.assertEqual(self.entry(rep, "leo03")["route"], "editor")
+        with self.assertRaisesRegex(ImportRefused, "needs pivot_command when worker_command is given"):
+            self.run_convert([recipe("leo03", 8, "leo00")], cache_dir=os.path.join(self.tmp, "c_wc2"), route="pivot")
 
     def test_two_at_most(self):
         recs = [recipe("kas%02d" % i, 5, "kas01") for i in range(5)]
@@ -1687,16 +1712,21 @@ def rcat(body, hair, glasses=None):
     eyes 1/2 on bones 17/21 (the eye bones a part keeps), the hair object `hair` (60+) on bone 1 (it names the
     hairstyle), one body object `body` (11-59, a new number per recipe so every body cut has its own bytes) on bone 0.
     Row 0 = a bone-1 chain moving the hair (a head row), row 1 = a bone-0 chain moving the body object (a body row);
-    `glasses` adds object 34 on bone 1 and row 2 = its knock-off record (Leon's glasses)."""
+    `glasses` adds row 2 = the knock-off record drawing object 34 on bone 1 (Leon's glasses); "row" = drawn only
+    through that row, as the real leo03/04/06 cats do (review M5), "bound" = also a 0x90 bind of 34."""
     binds = [(1, 0, 0), (17, 1, 0), (21, 2, 0), (1, hair, 0), (0, body, 0)]
     rows = [("chain", 1, hair), ("chain", 0, body)]
     if glasses:
-        binds.append((1, 34, 0))
+        if glasses == "bound":
+            binds.append((1, 34, 0))
         rows.append(("knock", 34, 1))
     return build_cat(binds, rows)
 
 
-LEON_PIVOTS = ((0.0333, 0.1128, 0.0805), (-0.0333, 0.1128, 0.0805))
+# Synthetic pivot rows (review I3): binary fractions 1/16, 1/8, 3/32 (exact in float32, x negated for bone 21), chosen
+# to be no character's DOA2U xbe row and no rig.json dimension (checked against the 25 rows printed in the Task 12b
+# Step 0 probe, np_runs/d2u2/t12/b/step0/p0.out; no game value is written here).
+LEON_PIVOTS = ((0.0625, 0.125, 0.09375), (-0.0625, 0.125, 0.09375))
 
 
 class PlanWorld:
@@ -1768,21 +1798,24 @@ class PlanWorld:
         self.hair(2, "k40", [1, 3], 62)
         self.hair(1, "k22", [3], 63, variant=1)
 
-    def leon(self):
+    def leon(self, bound=False):
         """Leon: L0 (COS 1, no glasses), L1 (COS 2, glasses group 2), L2 (COS 3, group 1), L3 (COS 4, group 1): group
         order differs from COS order, and group 1 has two members (one part). Bodies: pivot route; L1-L3 also have an
-        editor-route conversion whose tpr bytes differ (the glasses parts' source)."""
+        editor-route conversion whose tpr bytes differ (the glasses parts' source). Glasses drawn only through their
+        knock-off row (the real shape), or also bound when `bound`."""
         self.table.pop("outfits")
         self.table.pop("hairstyles")
         for i, group in enumerate((None, 2, 1, 1)):
             asset = "L%d" % i
             knock = [] if group is None else [{"group": group, "object": 34, "row": 2}]
-            data = self.add(asset, 60, cos=i + 1, route="pivot", knock=knock, verdict="LEON", glasses=group is not None)
+            data = self.add(asset, 60, cos=i + 1, route="pivot", knock=knock, verdict="LEON",
+                            glasses=None if group is None else ("bound" if bound else "row"))
             if group is not None:
                 self.add(asset, 60, cos=i + 1, route="editor", cat=data, knock=knock, verdict="LEON")
 
     def plan(self, marks=None, pivots=None):
-        return split.plan_character(self.table, self.c, self.recipes, marks or {}, pivots=pivots)
+        return split.plan_character(self.table, self.c, self.recipes, marks or {}, pivots=pivots,
+                                    out_dir=os.path.join(self.tmp, "out"))
 
 
 def outfit_of(plan, cos):
@@ -1825,7 +1858,7 @@ class SplitPlanTests(TempCase):
         for bad in (1, "2", None):
             w.table["format"] = bad
             with self.assertRaisesRegex(ValueError, r"head table format %s: this importer reads format 2" % re.escape(repr(bad))):
-                split.plan_character(w.table, 5, w.recipes, {})
+                split.plan_character(w.table, 5, w.recipes, {}, out_dir=os.path.join(self.tmp, "out"))
         w.table["format"] = 2
         heads.check_table(w.table)
         with open(os.path.join(PACKAGE_DIR, "data", "head_sets.json"), encoding="utf-8") as f:
@@ -1904,6 +1937,86 @@ class SplitPlanTests(TempCase):
         self.assertEqual(blobs[o["bodies"][1]["cat"]], w.recipes[("b5", "editor")]["cat"])
         self.assertEqual(len(rows_of(plan, 1)), 3)                          # an unmarked outfit keeps its rows
         self.assertTrue(report_has(plan, 5, None, "no hairstyle choice"), plan["report"])
+        # Leon too (fix round 1, review I2): a marked COS keeps its own glasses: parts none, body whole
+        lw = PlanWorld(os.path.join(self.tmp, "leon"), 8)
+        lw.leon()
+        plan, blobs = lw.plan(marks={"8": [2], "5": [3]}, pivots=LEON_PIVOTS)
+        o = outfit_of(plan, 2)
+        self.assertEqual((o["U"], o["parts"], [(b["recipe"], b["cut"]) for b in o["bodies"]]),
+                         (1, ["none"], [("L1", "whole")]))
+        self.assertEqual(blobs[o["bodies"][0]["cat"]], lw.recipes[("L1", "pivot")]["cat"])
+        self.assertEqual(outfit_of(plan, 3)["parts"], ["none", "g1", "g2"])   # "5": [3] is Kasumi's, not Leon's
+        self.assertTrue(report_has(plan, 2, None, "no hairstyle choice"), plan["report"])
+
+    def test_body0_cut_failure_one_costume(self):
+        """Ruling 3 (review M1): body 0's cut fails -> the outfit is one costume, v0 whole (no default for body 0)."""
+        w = PlanWorld(self.tmp, 5)
+        w.standard()
+        junk = b"\x00" * 40
+        w.add("z0", 60, cos=8, cat=junk, classes={"HEAD SET": {"objects": [0, 1, 2, 60], "rows": [0]}})
+        w.add("z1", 60, cos=8)
+        w.outfit(8, {0: "z0", 1: "z1"}, [("z0", ["z0"]), ("z1", ["z1"])])
+        plan, blobs = w.plan()
+        o = outfit_of(plan, 8)
+        self.assertEqual((o["U"], o["parts"], [(b["recipe"], b["cut"]) for b in o["bodies"]]),
+                         (1, ["none"], [("z0", "whole")]))
+        self.assertTrue(report_has(plan, 8, "z0", "body 0 z0: cut failed"), plan["report"])
+
+    def test_own_head_uncuttable_one_costume(self):
+        """Q12b.4 last sentence (review M1): a MISMATCH v0 with no HEAD SET / OWN HEAD objects, or whose own-head cut
+        fails, makes the outfit one costume."""
+        w = PlanWorld(self.tmp, 5)
+        w.standard()
+        w.add("n0", 64, cos=13, verdict="MISMATCH", classes={"OUTFIT": {"objects": [0, 1, 2, 64], "rows": [0]}})
+        w.outfit(13, {0: "n0"}, [("n0", ["n0"])], verdict="MISMATCH")
+        w.add("j0", 65, cos=19, verdict="MISMATCH", cat=b"\x00" * 40,
+              classes={"OWN HEAD": {"objects": [0, 1, 2, 65], "rows": [0]}})
+        w.outfit(19, {0: "j0"}, [("j0", ["j0"])], verdict="MISMATCH")
+        plan, _ = w.plan()
+        for cos, asset, why in ((13, "n0", "no HEAD SET or OWN HEAD objects"), (19, "j0", "part cut failed")):
+            o = outfit_of(plan, cos)
+            self.assertEqual((o["U"], o["parts"], [(b["recipe"], b["cut"]) for b in o["bodies"]]),
+                             (1, ["none"], [(asset, "whole")]))
+            self.assertTrue(report_has(plan, cos, asset, why), plan["report"])
+        self.assertFalse([p for p in plan["parts"] if p["role"] == "original"])
+
+    def test_eyes_refused_editor_route_bodies(self):
+        """Ruling 7 (review M1): pivot rows refused -> bodies from the editor-route conversions, no eyes file; a body
+        with no editor-route conversion (L0 here) is left out with the reason named."""
+        for pivots, why in ((None, "no pivot rows"), (((0.6, 0.1, 0.1), (-0.6, 0.1, 0.1)), "outside")):
+            w = PlanWorld(os.path.join(self.tmp, str(why)), 8)
+            w.leon()
+            plan, blobs = w.plan(pivots=pivots)
+            self.assertTrue(any(r["grain"] == "eyes" and why in r["reason"] and "editor-route" in r["reason"]
+                                for r in plan["report"]), plan["report"])
+            self.assertEqual([o["cos"] for o in plan["outfits"]], [2, 3, 4])
+            for o in plan["outfits"]:
+                b = o["bodies"][0]
+                self.assertEqual((b["route"], b["eyes"], b["tpr"]),
+                                 ("editor", None, w.recipes[(b["recipe"], "editor")]["tpr"]))
+            self.assertFalse([p for p in plan["packages"] if "eyes" in p["roles"]])
+            self.assertFalse([n for n in blobs if "eye" in os.path.basename(n)])
+            self.assertTrue(report_has(plan, 1, "L0", "no editor-route conversion"), plan["report"])
+
+    def test_plan_paths_absolute(self):
+        """Review M2: every path the plan names is absolute; the written files lie in plan['folder']."""
+        for c, build in ((5, "underwear_world"), (8, "leon")):
+            if c == 5:
+                w = self.underwear_world()
+            else:
+                w = PlanWorld(os.path.join(self.tmp, "leon"), 8)
+                w.leon()
+            plan, blobs = w.plan(pivots=LEON_PIVOTS)
+            paths = [plan["folder"]] + [p[k] for p in plan["parts"] for k in ("tpr", "cat")]
+            paths += [b[k] for o in plan["outfits"] for b in o["bodies"] for k in ("tpr", "cat", "eyes") if b[k]]
+            paths += [p["tpr"] for p in plan["packages"]] + [v for p in plan["packages"] for v in p["roles"].values()]
+            self.assertTrue(len(paths) > 10, (build, len(paths)))
+            self.assertEqual([p for p in paths if not os.path.isabs(p)], [], build)
+            self.assertEqual(sorted(blobs), sorted(set(b[k] for o in plan["outfits"] for b in o["bodies"]
+                                                       for k in ("cat", "eyes") if b[k]) |
+                                                   {p["cat"] for p in plan["parts"]}))
+            path = split.write_plan(plan, blobs, plan["folder"])
+            self.assertTrue(all(os.path.isfile(p) for p in blobs) and os.path.isfile(path))
 
     def test_apply_fail_outfit_one_whole_costume(self):
         w = PlanWorld(self.tmp, 5)
@@ -1956,9 +2069,17 @@ class SplitPlanTests(TempCase):
                          [(0, None), (1, None), (1, 1), (2, None)])
 
     def test_leon_glasses_colours_by_texture(self):
-        w = PlanWorld(self.tmp, 8)
-        w.leon()
+        for bound in (False, True):   # the real shape (row only, review M5) and a bound variant
+            with self.subTest(bound=bound):
+                self.leon_glasses(bound)
+
+    def leon_glasses(self, bound):
+        w = PlanWorld(os.path.join(self.tmp, "b%d" % bound), 8)
+        w.leon(bound=bound)
         plan, blobs = w.plan(pivots=LEON_PIVOTS)
+        gcat = heads.read_cat(blobs[next(p for p in plan["parts"] if p["role"] == "glasses")["cat"]])
+        self.assertEqual([r["kind"] for r in gcat["rows"]], ["knock"])          # the part keeps the knock-off row
+        self.assertEqual([o for _, o, _ in gcat["binds"]], [34] if bound else [])
         glasses = [p for p in plan["parts"] if p["role"] == "glasses"]
         self.assertEqual([p["source"] for p in glasses], ["L2", "L1"])    # group 1, group 2 (NOT COS order L1, L2)
         for cos in (1, 2, 3, 4):
@@ -1997,6 +2118,7 @@ class SplitPlanTests(TempCase):
         for args, why in (((25, (0.0,) * 3, (0.0,) * 3), "character 25"), ((-1, (0.0,) * 3, (0.0,) * 3), "character -1"),
                           ((8, (float("nan"), 0.0, 0.0), (0.0,) * 3), "not finite"),
                           ((8, (0.0,) * 3, (0.0, 0.5000001, 0.0)), "outside"),
+                          ((8, (1e300, 0.0, 0.0), (0.0,) * 3), "outside"),   # past float32: ValueError (review M3)
                           ((8, (0.0, 0.0), (0.0,) * 3), "three")):
             with self.assertRaisesRegex(ValueError, why):
                 split.eyes_file(*args)

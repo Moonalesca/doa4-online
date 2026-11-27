@@ -351,7 +351,8 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
     """Convert each recipe on its own; return the report (also written to <cache>/conversion-report.json).
 
     source_executable is check_doa2u's return value. worker_command(python, worker_py) -> argv prefix (tests put the
-    fake in); it stands for both routes unless pivot_command(python, worker_py) is given too. Without either, a recipe
+    fake in); without pivot_command(python, worker_py) it is the only command, every job's route is "editor" and
+    route="pivot" is refused (fix round 1, review I1). Without either, a recipe
     of a character in split.PIVOT_CHARACTERS runs default_pivot_command, every other the Task 11 command; route
     ('editor' | 'pivot') forces one route for the whole call (Task 12b Q12b.8; a full import that needs both routes
     for one asset makes two calls into sibling caches). expected: a path or None. env: the base environment (default os.environ). doa4_pins: check_doa4's pins
@@ -375,14 +376,23 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
     known = load_expected(expected)
     run_env = worker_environment(os.environ if env is None else env, editor_exe=editor_exe, cache_dir=cache)
     command = list((worker_command or default_worker_command)(python, worker_py))
+    # Fix round 1 (review I1): a job's route is the route of the command that runs it. A caller's worker_command
+    # without a pivot_command is an editor-route command, so a pivot character run through it is recorded "editor"
+    # (its body keeps the editor's eye shift and must never get an eyes file); forcing route "pivot" there is refused.
     if pivot_command is not None:
         commands = {"editor": command, "pivot": list(pivot_command(python, worker_py))}
     elif worker_command is not None:
-        commands = {"editor": command, "pivot": command}
+        commands = {"editor": command}
     else:
-        commands = {"editor": command, "pivot": default_pivot_command(python, worker_py)}
+        commands = {"editor": command, "pivot": list(default_pivot_command(python, worker_py))}
     if route is not None:
         route_for(None, route)   # refuses an unknown route before any job starts
+        if route not in commands:
+            raise ImportRefused("route='pivot'", "needs pivot_command when worker_command is given")
+
+    def job_route(character):
+        r = route_for(character, route)
+        return r if r in commands else "editor"
     jobs, seen = [], set()
     for spec in recipes:
         asset = spec["source"]["asset"]
@@ -394,8 +404,8 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
                          spec=recipe_input(spec, source_directory=source_directory, game_dir=game_dir,
                                            source_executable=source_executable),
                          listed=known.get(asset), cache=cache, cwd=internal, env=run_env,
-                         route=route_for(spec["source"]["character"], route),
-                         command=commands[route_for(spec["source"]["character"], route)],
+                         route=job_route(spec["source"]["character"]),
+                         command=commands[job_route(spec["source"]["character"])],
                          timeout=timeout))
     os.makedirs(cache, exist_ok=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_parallel) as pool:

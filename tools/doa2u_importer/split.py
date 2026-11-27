@@ -132,9 +132,11 @@ def eyes_file(character, pivots17, pivots21):
         if len(row) != 3:
             raise ValueError("eyes: bone %d pivot needs three values, got %d" % (bone, len(row)))
         for axis, v in zip("xyz", row):
-            f = struct.unpack("<f", struct.pack("<f", float(v)))[0] if math.isfinite(float(v)) else float(v)
+            f = float(v)
             if not math.isfinite(f):
                 raise ValueError("eyes: bone %d %s = %r is not finite" % (bone, axis, v))
+            if abs(f) <= EYES_LIMIT:   # checked before packing: a value past float32's range would raise OverflowError
+                f = struct.unpack("<f", struct.pack("<f", f))[0]
             if abs(f) > EYES_LIMIT:
                 raise ValueError("eyes: bone %d %s = %r is outside +-%g" % (bone, axis, f, EYES_LIMIT))
             values.append(f)
@@ -194,11 +196,13 @@ def _head_set(entry):
 
 
 class _Planner:
-    def __init__(self, table, character, recipes, marks, pivots):
+    def __init__(self, table, character, recipes, marks, pivots, out_dir):
         heads.check_table(table)
         self.t, self.c, self.recipes = table, character, recipes
+        self.out = os.path.abspath(out_dir)
         self.marked = set(int(x) for x in (marks or {}).get(str(character), []))
-        self.plan = {"format": 1, "character": character, "parts": [], "outfits": [], "packages": [], "report": []}
+        self.plan = {"format": 1, "character": character, "folder": self.out, "parts": [], "outfits": [],
+                     "packages": [], "report": []}
         self.blobs, self.status, self.tpr_info = {}, {}, {}
         self.body_route = "editor"
         self.eyes = None
@@ -206,12 +210,17 @@ class _Planner:
             try:
                 if pivots is None:
                     raise ValueError("eyes: no pivot rows read from the player's xbe")
-                self.eyes = "eyes-%d.bin" % character
-                self.blobs[self.eyes] = eyes_file(character, *pivots)
+                data = eyes_file(character, *pivots)
+                self.eyes = self.path("eyes-%d.bin" % character)
+                self.blobs[self.eyes] = data
                 self.body_route = "pivot"
             except ValueError as e:
                 self.eyes = None
                 self.note(None, None, "eyes", "%s; bodies use the editor-route conversions, no eyes file" % e)
+
+    def path(self, name):
+        """Every file the plan names is an absolute path (review M2): the written files live in the plan's folder."""
+        return os.path.join(self.out, name)
 
     def note(self, outfit, recipe, grain, reason):
         self.plan["report"].append({"outfit": outfit, "recipe": recipe, "grain": grain, "reason": reason})
@@ -243,6 +252,7 @@ class _Planner:
     def entry(self, asset, route, name, cat):
         """Common fields of a body or part: the runtime tpr it points at and the cut .cat written under `name`."""
         r = self.recipe(asset, route)
+        name = self.path(name)
         self.blobs[name] = cat
         sha, size = self.tpr(r["tpr"])
         return {"tpr": r["tpr"], "tpr_sha1": sha, "tpr_size": size, "route": route, "cat": name,
@@ -428,6 +438,16 @@ class _Planner:
         for a in mine:
             cos = self.t["recipes"][a]["cos"]
             why = self.apply(a, self.body_route)
+            if why is None and cos in self.marked:   # (iv) for Leon too (review I2): own glasses kept, body whole
+                self.note(cos, None, "outfit", "no hairstyle choice (data/no_hair_choice.json): own head, body whole")
+                try:
+                    bodies = [self.whole(a)]
+                except ValueError as e:
+                    self.one_costume(cos, a, str(e))
+                    continue
+                self.plan["outfits"].append({"cos": cos, "U": 1, "parts": ["none"], "bodies": bodies,
+                                             "fallback": "no hairstyle choice"})
+                continue
             if why is not None or not parts:
                 self.one_costume(cos, a, why or "no glasses part survived", recipe=a if why else None)
                 continue
@@ -441,19 +461,24 @@ class _Planner:
                                          "fallback": None})
 
 
-def plan_character(table, character, recipes, marks, pivots=None):
+def plan_character(table, character, recipes, marks, pivots=None, *, out_dir):
     """(plan, blobs): the JSON-able plan of one character (ledger Q12b.6 + s5_check S4) and the bytes of every file it
-    names (cut .cat files, the eyes file) by name. recipes: {(asset, route): {'tpr': runtime .tpr path, 'cat': runtime
-    .cat bytes, 'files': convert.output_files()}}; marks: data/no_hair_choice.json; pivots: xbe_pivots() of this
-    character (pivot characters only)."""
-    return _Planner(table, character, recipes, marks, pivots).run()
+    names (cut .cat files, the eyes file) keyed by their absolute path in out_dir (plan['folder']); every path in the
+    plan is absolute (review M2). recipes: {(asset, route): {'tpr': runtime .tpr path, 'cat': runtime .cat bytes,
+    'files': convert.output_files()}}; marks: data/no_hair_choice.json; pivots: xbe_pivots() of this character
+    (pivot characters only)."""
+    return _Planner(table, character, recipes, marks, pivots, out_dir).run()
 
 
 def write_plan(plan, blobs, out_dir):
-    """Write every blob and plan.json into out_dir (temporary name, then rename)."""
+    """Write every blob (each must lie in out_dir) and plan.json into out_dir (temporary name, then rename)."""
+    out_dir = os.path.abspath(out_dir)
+    if os.path.normcase(plan.get("folder", "")) != os.path.normcase(out_dir):
+        raise ValueError("the plan's folder %r is not %r" % (plan.get("folder"), out_dir))
     os.makedirs(out_dir, exist_ok=True)
-    for name, data in sorted(blobs.items()):
-        path = os.path.join(out_dir, name)
+    for path, data in sorted(blobs.items()):
+        if os.path.normcase(os.path.dirname(path)) != os.path.normcase(out_dir):
+            raise ValueError("%s is not in %s" % (path, out_dir))
         with open(path + ".tmp", "wb") as f:
             f.write(data)
         os.replace(path + ".tmp", path)
