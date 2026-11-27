@@ -45,6 +45,17 @@
 // broadcast Hello) - DOA2U's behaviour; the lobby token travels in clear, so it authenticates the path, not the person.
 // The peer slot (final review R2-I3): the host's first valid Hello makes a TENTATIVE peer until its first authenticated
 // Pong; a newer valid Hello from another address replaces a tentative peer (logged), never a confirmed one (kBusy).
+// Connect-failure sentences (part 3.2). The joiner, while connecting, records what it heard in this attempt (reset by
+// every Join, Disconnect and Host): a lobby datagram from the code's address on another port that is not a LAN answer
+// (case B, shown at once), a Punch from exactly the code's address (case C, shown kReachNoAnswerMs after the first one),
+// and STUN's mapped address equal to the code's (case D, checked at each Hello). Each early sentence goes out once per
+// attempt with one log line ("connect: other_port: / reach_no_answer: / own_address:"); none changes the state, the
+// Hellos or the connect timeout. At connect_timeout_ms the end text is rules::ConnectFailText of the record (B, then C,
+// then D; the connect-timeout text when nothing was heard). The host's case E (rules::kUnansweredJoinerText): its
+// tentative peer still sends Hellos kUnansweredHelloMs or more after the Connected (our answers do not reach it), or
+// never answered a ping in kPeerTimeoutMs (the drop shows E instead of "Connection to the other player lost."). Either
+// holds that address: a Connected from it keeps E until its first Pong; a Connected from another address, and every
+// Host, Join or Disconnect, ends the hold. A confirmed peer's drop, and every joiner's, keeps the old text.
 // Input delay: the host decides it (auto from its ping, or its manual value) and carries it in the hand-off; the
 // joiner's Hello preference is only logged/displayed.
 // Swimsuits (Task 5): the joiner's Hello and the accepting Welcome carry each side's import checksum. A difference never
@@ -138,7 +149,7 @@ inline constexpr uint32_t kLeaveKeepMs = 10000;
 struct Providers {
   std::function<uint64_t()> build;  // np::BuildIdValue() (0 = unreadable: Judge refuses it); a function, so the
                                     // host test can change it after connecting
-  uint32_t connect_timeout_ms = 90000;  // the game's; the host test passes 2000
+  uint32_t connect_timeout_ms = 90000;  // the game's; the host test passes 2000 (the end text: part 3.2 in the header)
   uint32_t leave_keep_ms = kLeaveKeepMs;  // the game's (the app leaves it); the host test's bound group passes less
   std::string release;              // DOA4_RELEASE_TAG
   std::function<std::string()> files;           // np_files Text of the game folder (may block on first use)
@@ -170,6 +181,9 @@ struct Providers {
 
 // Timing constants (DOA2U netplay.c 57-64 where it has them).
 inline constexpr uint32_t kHelloMs = 400, kPingMs = 500, kPunchMs = 300, kPeerTimeoutMs = 20000;
+// Part 3.2 (connect-failure sentences): case C shows this long after the first Punch from the code's address while
+// connecting; a host's repeated Hello from its tentative peer this long after the Connected shows case E.
+inline constexpr uint32_t kReachNoAnswerMs = 3000, kUnansweredHelloMs = 1000;
 inline constexpr uint32_t kRetxMs = 150, kBootAnswerMs = 15000, kJoinerRestartMs = 700, kBootReplyRepeatMs = 100;
 inline constexpr uint32_t kRxIdleResetMs = 5000;       // carry 2a: a partial transfer with no chunk for 5 s is Reset
 inline constexpr uint32_t kCtlPollMs = 250, kStatusEveryMs = 1000;
