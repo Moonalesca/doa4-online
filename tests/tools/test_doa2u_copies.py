@@ -247,6 +247,8 @@ def lambda_brace(before):
         if not m:
             break
         s = s[: m.start()]
+    if s.endswith("]]"):
+        return False  # an attribute (`if (c) [[unlikely]] {`, `} else [[likely]] {`), never a capture (Task 6b fix 2)
     if s.endswith("]"):
         return True
     if not s.endswith(")"):
@@ -596,6 +598,15 @@ class StartupCallInTheLobbyGate(unittest.TestCase):
     def test_control_early_return_in_an_if_with_a_lambda_condition_fails(self):
         problems = self.early_return(["if (std::none_of(extras.begin(), extras.end(), [](const auto& e) { return e.character < 30; })) {",
                                       "  return;", "}"])
+        self.assertTrue(any("returns before the start-up call" in p for p in problems), problems)
+
+    # Task 6b fix 2 (re-review F1): an attribute's `]]` before the brace is not a lambda capture.
+    def test_control_early_return_in_an_if_with_an_attribute_fails(self):
+        problems = self.early_return(["if (vanilla) [[unlikely]] {", "  return;", "}"])
+        self.assertTrue(any("returns before the start-up call" in p for p in problems), problems)
+
+    def test_control_early_return_in_an_else_with_an_attribute_fails(self):
+        problems = self.early_return(["if (!vanilla) {", "} else [[likely]] {", "  return;", "}"])
         self.assertTrue(any("returns before the start-up call" in p for p in problems), problems)
 
     def test_control_early_return_in_an_if_with_an_indexed_call_fails(self):
