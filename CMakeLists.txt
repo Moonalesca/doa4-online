@@ -86,6 +86,8 @@ set(DEADORALIVE4_SOURCES
     src/net/np_start_rules.cpp
     src/net/np_transport.cpp
     src/net/np_upnp.cpp
+    src/net/np_gateway.cpp
+    src/net/np_portmap_pure.cpp
     src/net/np_files.cpp
     src/net/np_online.cpp
     src/net/np_live.cpp

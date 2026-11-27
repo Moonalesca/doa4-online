@@ -970,6 +970,11 @@ class DeadOrAlive4App : public rex::ReXApp {
       }
       if (env("DOA4_NP_STUN") == "off") cfg.stun = false;
       if (env("DOA4_NP_UPNP") == "off") cfg.upnp = false;
+      cfg.portmap = env("DOA4_NP_PORTMAP");  // PCP / NAT-PMP plan Task 2: "upnp", "pcp", "natpmp" or "" (design 4.9)
+      if (!doa4::np::portmap::KnownOnly(cfg.portmap)) {
+        REXLOG_WARN("[doa4][NET] DOA4_NP_PORTMAP '{}' ignored", cfg.portmap);
+        cfg.portmap.clear();
+      }
       cfg.sim = env("DOA4_NP_SIM");
       if (const std::string d = env("DOA4_NP_SIM_DROP"); !d.empty()) {
         if (!net::sim::ParseDrop(d, &cfg.sim_drop)) REXLOG_WARN("[doa4][NET] DOA4_NP_SIM_DROP '{}' ignored", d);

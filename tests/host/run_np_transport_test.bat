@@ -3,7 +3,8 @@ rem Builds and runs the transport host test with clang-cl (no CMake): np_transpo
 rem thread, np_spsc.h rings, STUN client, simulator), np_wire.cpp and np_rules.cpp, linked with ws2_32 and iphlpapi.
 rem Every socket of the test binds 127.0.0.1 and nothing reaches the internet (the STUN servers are fakes on loopback).
 rem np_upnp.cpp is compiled once (/c, same flags, the miniupnpc headers) so that it is known to build; nothing calls it
-rem here and it is not linked (the router is the user's).
+rem here and it is not linked (the router is the user's). np_gateway.cpp (np_upnp's real UDP 5351 gateway) is compiled
+rem the same way (/c, same flags); run_np_gateway_test.bat runs it on loopback.
 rem _MSVC_STL_HARDENING makes an out-of-range index fast-fail. Pass -v to print each check group before it runs.
 rem NP_TRANSPORT_OUT (optional) names the output folder; the mutation probes use it so that they never share one.
 setlocal
@@ -18,6 +19,7 @@ set "U=%~dp0..\..\third_party\miniupnpc"
 if not exist "%OUT%" mkdir "%OUT%"
 if exist "%OUT%\np_transport_host_test.exe" del "%OUT%\np_transport_host_test.exe"
 if exist "%OUT%\np_upnp.obj" del "%OUT%\np_upnp.obj"
+if exist "%OUT%\np_gateway.obj" del "%OUT%\np_gateway.obj"
 set "FLAGS=/nologo /std:c++20 /EHsc /O2 /D_MSVC_STL_HARDENING=1 /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DNOMINMAX"
 clang-cl %FLAGS% /DMINIUPNP_STATICLIB /I"%U%\include" /c "%N%\np_upnp.cpp" /Fo"%OUT%\np_upnp.obj"
 if errorlevel 1 (
@@ -25,6 +27,12 @@ if errorlevel 1 (
   exit /b 1
 )
 echo np_upnp.cpp compiled
+clang-cl %FLAGS% /c "%N%\np_gateway.cpp" /Fo"%OUT%\np_gateway.obj"
+if errorlevel 1 (
+  echo BUILD FAILED
+  exit /b 1
+)
+echo np_gateway.cpp compiled
 clang-cl %FLAGS% "%~dp0np_transport_host_test.cpp" "%N%\np_transport.cpp" "%N%\np_wire.cpp" "%N%\np_rules.cpp" /Fo"%OUT%\\" /Fe"%OUT%\np_transport_host_test.exe" ws2_32.lib iphlpapi.lib
 if errorlevel 1 (
   echo BUILD FAILED

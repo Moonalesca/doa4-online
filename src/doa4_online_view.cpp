@@ -151,7 +151,7 @@ View Describe(const In& in) {
   }
   // router advice: what the router did for the host's port, only while the host waits for a joiner
   if (!session && state == State::kHosting && st.is_host) {
-    v.router_line = np::rules::RouterLine(st.router, st.port);
+    v.router_line = np::rules::RouterLine(st.router, st.port, st.router_method, st.router_outside_port);
     v.router_warn = st.router == np::rules::RouterOutcome::kBehindRouter ||
                     st.router == np::rules::RouterOutcome::kOtherAddress ||
                     st.router == np::rules::RouterOutcome::kNotOpened;

@@ -809,7 +809,7 @@ static void TestNat() {
     // advice), then the relay sentence, then the symmetric-NAT note when it applies
     const std::string base =
         "Could not reach the host. Check that the host allows the game in Windows Firewall (Private AND Public networks)"
-        " and has UPnP on the router, or forward UDP 7200 to the host's PC. Also check the code you entered (capital "
+        " and has UPnP or NAT-PMP on the router, or forward UDP 7200 to the host's PC. Also check the code you entered (capital "
         "letters matter). If it still fails, swap: you host, and the other player joins with your code. If all of that "
         "is in place, a direct "
         "connection is not possible between your networks; relay arrives with lobbies.";
@@ -830,10 +830,11 @@ static void TestNat() {
     const size_t g_code = got.find("check the code"), g_swap = got.find("swap: you host"),
                  g_relay = got.find("relay arrives");
     CHECK(g_code != std::string::npos && g_code < g_swap && g_swap < g_relay && g_relay != std::string::npos);
-    // the host's waiting hint names the same causes, for this PC and its port (router outcome opened: today's text)
+    // the host's waiting hint names the same causes, for this PC and its port (router outcome opened; PCP / NAT-PMP plan
+    // Task 4, design 4.7: "UPnP or NAT-PMP")
     CHECK(rules::HostWaitingHint(7203, rules::RouterOutcome::kOpened) ==
           "Give the other player your code; they join with it. If they cannot connect: allow the game in Windows "
-          "Firewall (Private AND Public networks), and use UPnP on the router, or forward UDP 7203 to this PC.");
+          "Firewall (Private AND Public networks), and use UPnP or NAT-PMP on the router, or forward UDP 7203 to this PC.");
   }
 }
 
@@ -864,6 +865,7 @@ static bool HoldsDottedQuad(std::string_view s) {
 }
 
 static void TestRouterAdvice() {
+  using rules::RouterMethod;
   using rules::RouterOutcome;
   Group("router advice: public_address_edges (the 18 reserved blocks of miniupnpc addr_is_reserved.c, both ends, and the neighbours outside)");
   {
@@ -970,18 +972,21 @@ static void TestRouterAdvice() {
     CHECK(std::string(rules::RouterName(RouterOutcome::kOtherAddress)) == "other_address");
     CHECK(std::string(rules::RouterName(RouterOutcome::kNotOpened)) == "not_opened");
 
-    CHECK(rules::RouterLine(RouterOutcome::kOff, 7203) == "Router: UPnP is off (setting)");
-    CHECK(rules::RouterLine(RouterOutcome::kWorking, 7203) == "Router: asking it to open UDP 7203 (UPnP)...");
-    CHECK(rules::RouterLine(RouterOutcome::kOpened, 7203) == "Router: opened UDP 7203 (UPnP)");
-    CHECK(rules::RouterLine(RouterOutcome::kBehindRouter, 7203) ==
+    // PCP / NAT-PMP plan Task 4 (design 4.7): RouterLine takes the method and the outside port; kOff and kWorking name
+    // no single method, the other outcomes keep their texts (method kUpnp, no outside port here)
+    const RouterMethod up = RouterMethod::kUpnp;
+    CHECK(rules::RouterLine(RouterOutcome::kOff, 7203, up, 0) == "Router: UPnP / NAT-PMP is off (setting)");
+    CHECK(rules::RouterLine(RouterOutcome::kWorking, 7203, up, 0) == "Router: asking it to open UDP 7203...");
+    CHECK(rules::RouterLine(RouterOutcome::kOpened, 7203, up, 0) == "Router: opened UDP 7203 (UPnP)");
+    CHECK(rules::RouterLine(RouterOutcome::kBehindRouter, 7203, up, 0) ==
           "Router: opened UDP 7203, but another router or your internet provider sits in front of it");
-    CHECK(rules::RouterLine(RouterOutcome::kOtherAddress, 7203) ==
+    CHECK(rules::RouterLine(RouterOutcome::kOtherAddress, 7203, up, 0) ==
           "Router: opened UDP 7203, but the game's traffic may leave through another address");
-    CHECK(rules::RouterLine(RouterOutcome::kNotOpened, 7203) == "Router: did not open UDP 7203");
+    CHECK(rules::RouterLine(RouterOutcome::kNotOpened, 7203, up, 0) == "Router: did not open UDP 7203");
 
     const std::string today_7203 =
         "Give the other player your code; they join with it. If they cannot connect: allow the game in Windows "
-        "Firewall (Private AND Public networks), and use UPnP on the router, or forward UDP 7203 to this PC.";
+        "Firewall (Private AND Public networks), and use UPnP or NAT-PMP on the router, or forward UDP 7203 to this PC.";
     CHECK(rules::HostWaitingHint(7203, RouterOutcome::kOff) == today_7203);
     CHECK(rules::HostWaitingHint(7203, RouterOutcome::kWorking) == today_7203);
     CHECK(rules::HostWaitingHint(7203, RouterOutcome::kOpened) == today_7203);
@@ -992,14 +997,49 @@ static void TestRouterAdvice() {
           "Your game's traffic may leave through a different address than your router's (a VPN, or a second "
           "internet connection). Turn the VPN off for the game, or let the other player host.");
     CHECK(rules::HostWaitingHint(7203, RouterOutcome::kNotOpened) ==
-          "Your router did not open the port. Turn on UPnP, forward UDP 7203 to this PC, or let the other player "
-          "host / use Reach out.");
+          "Your router did not open the port. Turn on UPnP or NAT-PMP, forward UDP 7203 to this PC, or let the other "
+          "player host / use Reach out.");
 
     // the port is the argument, not a constant
-    CHECK(rules::RouterLine(RouterOutcome::kOpened, 40123) == "Router: opened UDP 40123 (UPnP)");
+    CHECK(rules::RouterLine(RouterOutcome::kOpened, 40123, up, 0) == "Router: opened UDP 40123 (UPnP)");
     CHECK(rules::HostWaitingHint(40123, RouterOutcome::kNotOpened) ==
-          "Your router did not open the port. Turn on UPnP, forward UDP 40123 to this PC, or let the other player "
-          "host / use Reach out.");
+          "Your router did not open the port. Turn on UPnP or NAT-PMP, forward UDP 40123 to this PC, or let the other "
+          "player host / use Reach out.");
+  }
+
+  Group("router advice: router_line_methods (the Router line names what opened the port; Q only for PCP / NAT-PMP)");
+  {
+    using M = RouterMethod;
+    const RouterOutcome op = RouterOutcome::kOpened;
+    // no outside port (0 = unknown): no "as outside port"
+    CHECK(rules::RouterLine(op, 7203, M::kUpnp, 0) == "Router: opened UDP 7203 (UPnP)");
+    CHECK(rules::RouterLine(op, 7203, M::kPcp, 0) == "Router: opened UDP 7203 (PCP)");
+    CHECK(rules::RouterLine(op, 7203, M::kNatPmp, 0) == "Router: opened UDP 7203 (NAT-PMP)");
+    CHECK(rules::RouterLine(op, 7203, M::kNone, 0) == "Router: opened UDP 7203");
+    // the outside port is the port itself: no "as outside port" either
+    CHECK(rules::RouterLine(op, 7203, M::kUpnp, 7203) == "Router: opened UDP 7203 (UPnP)");
+    CHECK(rules::RouterLine(op, 7203, M::kPcp, 7203) == "Router: opened UDP 7203 (PCP)");
+    CHECK(rules::RouterLine(op, 7203, M::kNatPmp, 7203) == "Router: opened UDP 7203 (NAT-PMP)");
+    CHECK(rules::RouterLine(op, 7203, M::kNone, 7203) == "Router: opened UDP 7203");
+    // another outside port: shown for PCP and NAT-PMP, never for UPnP (its outside port is the requested one)
+    CHECK(rules::RouterLine(op, 7203, M::kPcp, 7300) == "Router: opened UDP 7203 as outside port 7300 (PCP)");
+    CHECK(rules::RouterLine(op, 7203, M::kNatPmp, 7300) == "Router: opened UDP 7203 as outside port 7300 (NAT-PMP)");
+    CHECK(rules::RouterLine(op, 7203, M::kUpnp, 7300) == "Router: opened UDP 7203 (UPnP)");
+    CHECK(rules::RouterLine(op, 7203, M::kNone, 7300) == "Router: opened UDP 7203");
+    // kOff and kWorking are the same whatever the method; the other outcomes ignore the method and Q (a FAIL line here
+    // names the outcome by its line; the four methods run in the order kNone, kUpnp, kPcp, kNatPmp)
+    int rows = 0;
+    for (const M m : {M::kNone, M::kUpnp, M::kPcp, M::kNatPmp}) {
+      CHECK(rules::RouterLine(RouterOutcome::kOff, 7203, m, 7300) == "Router: UPnP / NAT-PMP is off (setting)");
+      CHECK(rules::RouterLine(RouterOutcome::kWorking, 7203, m, 7300) == "Router: asking it to open UDP 7203...");
+      CHECK(rules::RouterLine(RouterOutcome::kNotOpened, 7203, m, 7300) == "Router: did not open UDP 7203");
+      CHECK(rules::RouterLine(RouterOutcome::kBehindRouter, 7203, m, 7300) ==
+            "Router: opened UDP 7203, but another router or your internet provider sits in front of it");
+      CHECK(rules::RouterLine(RouterOutcome::kOtherAddress, 7203, m, 7300) ==
+            "Router: opened UDP 7203, but the game's traffic may leave through another address");
+      ++rows;
+    }
+    CHECK(rows == 4);
   }
 
   Group("router advice: texts_hold_no_address (no dotted address in any Router line or hint)");
@@ -1013,12 +1053,24 @@ static void TestRouterAdvice() {
     int texts = 0;
     for (const uint16_t port : {uint16_t(7200), uint16_t(40123)})
       for (const RouterOutcome o : all) {
-        const std::string line = rules::RouterLine(o, port), hint = rules::HostWaitingHint(port, o);
+        const std::string line = rules::RouterLine(o, port, RouterMethod::kUpnp, 0), hint = rules::HostWaitingHint(port, o);
         CHECK(!line.empty() && !HoldsDottedQuad(line));
         CHECK(!hint.empty() && !HoldsDottedQuad(hint));
         texts += 2;
       }
     CHECK(texts == 24);
+    // PCP / NAT-PMP plan Task 4: the lines that carry an outside port Q (every method, every outcome) hold no address
+    // either; the one known to carry Q is checked to carry it, so the rows are not all Q-free by accident
+    int q_texts = 0;
+    for (const RouterMethod m : {RouterMethod::kNone, RouterMethod::kUpnp, RouterMethod::kPcp, RouterMethod::kNatPmp})
+      for (const RouterOutcome o : all) {
+        const std::string line = rules::RouterLine(o, 7200, m, 40123);
+        CHECK(!line.empty() && !HoldsDottedQuad(line));
+        ++q_texts;
+      }
+    CHECK(q_texts == 24);
+    CHECK(rules::RouterLine(RouterOutcome::kOpened, 7200, RouterMethod::kNatPmp, 40123).find("outside port 40123") !=
+          std::string::npos);
   }
 }
 

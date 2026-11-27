@@ -6,7 +6,8 @@ results.zip; tools/np_crosscheck.py compares it with this PC's runs.
 
 --bin   a build snapshot (tools/np_build.bat: np_bin/<tag>) holding dead_or_alive_4.exe, rexruntime.dll, TracyClient.dll
 --recs  record run folders (np_run.py record: <run>/out/rec.d4r and run_result.txt); each folder's name is the recording's name
---out   a new folder; FOLDER.zip is made beside it. Built as FOLDER.partial and renamed when complete: a failure leaves nothing.
+--out   a new folder; FOLDER.zip is made beside it. Built as FOLDER.partial and renamed when complete: a failure leaves nothing (except when
+Windows keeps a handle on FOLDER.partial past every rename try: the cleanup cannot remove it either).
 The bundle holds bin/ (the three files), recs/<name>.d4r, ud_pristine/ (the save every replay starts from: a copy of
 --userdata), the DPPS exe, run_check.bat, get_game_files.bat (the game's own first-run setup: the friend gets the game files out
 of their own disc image), run_one.ps1, README.txt and recordings.txt (templates: tools/np_bundle/).
@@ -25,6 +26,7 @@ import re
 import shutil
 import struct
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATES = os.path.join(HERE, "np_bundle")
@@ -37,6 +39,24 @@ class BundleError(Exception):
 
 
 copy_file = shutil.copy2  # every file copy goes through here (a test makes it fail halfway)
+rename_dir = os.rename  # the finished folder's rename goes through here (a test makes it refuse)
+sleep = time.sleep  # the wait between rename tries (a test records it instead)
+RENAME_TRIES = 20  # renames in all, the first included
+RENAME_WAIT = 0.25  # seconds before each retry: up to about 5 s in all
+
+
+def rename_finished(tmp, out):
+    """Renames the finished folder tmp to out. On Windows another program (the search indexer, antivirus) can hold a handle
+    on a folder that was just written, and the rename is then refused for a moment with PermissionError (WinError 5, Access
+    is denied); suite rounds s3p and pms1 each lost a test to it. Retried on that error only, RENAME_TRIES renames in all;
+    any other error, and a refusal on the last try, is raised as it came."""
+    for n in range(1, RENAME_TRIES + 1):
+        try:
+            return rename_dir(tmp, out)
+        except PermissionError:
+            if n == RENAME_TRIES:
+                raise
+            sleep(RENAME_WAIT)
 
 # ---- XXH3-64 with a seed (xxHash 0.8, sdk-np0 thirdparty/xxHash/xxhash.h: XXH3_64bits_internal and what it calls) ----
 M64 = (1 << 64) - 1
@@ -379,7 +399,7 @@ def build_bundle(bin_dir, recs, userdata, dpps, out, minutes_each=3):
         for fname, data in files.items():
             with open(os.path.join(tmp, fname), "wb") as f:
                 f.write(data)
-        os.rename(tmp, out)
+        rename_finished(tmp, out)
         made_out = True
         shutil.make_archive(out, "zip", out)
     except BaseException:

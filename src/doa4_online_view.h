@@ -33,7 +33,8 @@ struct View {
   std::string status_line;
   std::string suits_line;                              // which swimsuit case the two players are in, or empty (Status::suits_text)
   std::string event_line;   // Status::event; the session_refused text when the lobby set only the flag
-  // Router advice: rules::RouterLine(Status::router, Status::port), only for the host while hosting (outside a session),
+  // Router advice: rules::RouterLine(Status::router, Status::port, Status::router_method, Status::router_outside_port),
+  // only for the host while hosting (outside a session),
   // else empty; router_warn for kBehindRouter, kOtherAddress and kNotOpened (drawn in the note colour)
   std::string router_line;
   bool router_warn = false;

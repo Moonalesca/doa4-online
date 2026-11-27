@@ -87,7 +87,7 @@ def readme_text(tag, port_commit, sdk_commit, changes):
         "Firewall: the first time you host or join, Windows asks whether to allow the game through the firewall. This",
         "happens on both players' PCs. Tick both Private and Public networks (Public is unticked by default, and a",
         "Public network then blocks the connection), then Allow. The prompt can hide behind the fullscreen game: press",
-        "Alt+Tab. If the other player still cannot connect, turn on UPnP in the host's router, or forward UDP 7200 to",
+        "Alt+Tab. If the other player still cannot connect, turn on UPnP or NAT-PMP in the host's router, or forward UDP 7200 to",
         "the host PC.",
     ]
     return "\r\n".join(lines) + "\r\n"

@@ -433,7 +433,7 @@ std::string ConnectTimeoutText(Nat nat, uint16_t port) {
   // or a router that does not forward) is far likelier than two symmetric NATs, so those causes come first
   std::string text =
       "Could not reach the host. Check that the host allows the game in Windows Firewall (Private AND Public networks) "
-      "and has UPnP on the router, or forward UDP " + std::to_string(port) + " to the host's PC.";
+      "and has UPnP or NAT-PMP on the router, or forward UDP " + std::to_string(port) + " to the host's PC.";
   text += " Also check the code you entered (capital letters matter).";  // a mistyped code can still be someone's code
   text += " If it still fails, swap: you host, and the other player joins with your code.";  // the joiner hosts instead
   text += " If all of that is in place, a direct connection is not possible between your networks; relay arrives with lobbies.";
@@ -511,12 +511,21 @@ const char* RouterName(RouterOutcome o) {
   return "";
 }
 
-std::string RouterLine(RouterOutcome o, uint16_t port) {
+std::string RouterLine(RouterOutcome o, uint16_t port, RouterMethod method, uint16_t outside_port) {
   const std::string p = std::to_string(port);
   switch (o) {
-    case RouterOutcome::kOff: return "Router: UPnP is off (setting)";
-    case RouterOutcome::kWorking: return "Router: asking it to open UDP " + p + " (UPnP)...";
-    case RouterOutcome::kOpened: return "Router: opened UDP " + p + " (UPnP)";
+    case RouterOutcome::kOff: return "Router: UPnP / NAT-PMP is off (setting)";
+    case RouterOutcome::kWorking: return "Router: asking it to open UDP " + p + "...";  // it may be either way
+    case RouterOutcome::kOpened: {
+      // design 4.7: the method that worked; the outside port only where the router reports one (PCP / NAT-PMP)
+      const bool pcp = method == RouterMethod::kPcp, natpmp = method == RouterMethod::kNatPmp;
+      std::string line = "Router: opened UDP " + p;
+      if ((pcp || natpmp) && outside_port != 0 && outside_port != port) line += " as outside port " + std::to_string(outside_port);
+      if (method == RouterMethod::kUpnp) line += " (UPnP)";
+      else if (pcp) line += " (PCP)";
+      else if (natpmp) line += " (NAT-PMP)";
+      return line;
+    }
     case RouterOutcome::kBehindRouter:
       return "Router: opened UDP " + p + ", but another router or your internet provider sits in front of it";
     case RouterOutcome::kOtherAddress:
@@ -535,7 +544,7 @@ std::string HostWaitingHint(uint16_t port, RouterOutcome o) {
       return "Your game's traffic may leave through a different address than your router's (a VPN, or a second internet "
              "connection). Turn the VPN off for the game, or let the other player host.";
     case RouterOutcome::kNotOpened:
-      return "Your router did not open the port. Turn on UPnP, forward UDP " + std::to_string(port) +
+      return "Your router did not open the port. Turn on UPnP or NAT-PMP, forward UDP " + std::to_string(port) +
              " to this PC, or let the other player host / use Reach out.";
     case RouterOutcome::kOff:
     case RouterOutcome::kWorking:
@@ -543,7 +552,8 @@ std::string HostWaitingHint(uint16_t port, RouterOutcome o) {
       break;
   }
   return "Give the other player your code; they join with it. If they cannot connect: allow the game in Windows Firewall "
-         "(Private AND Public networks), and use UPnP on the router, or forward UDP " + std::to_string(port) + " to this PC.";
+         "(Private AND Public networks), and use UPnP or NAT-PMP on the router, or forward UDP " + std::to_string(port) +
+         " to this PC.";
 }
 
 // =====================================================================================================

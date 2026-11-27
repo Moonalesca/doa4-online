@@ -63,7 +63,7 @@ const char* NatNote(Nat nat);
 // the ask to check the code (fix round 1), then the ask to swap roles (router advice), then the relay sentence
 // (port = the port of the code the joiner typed):
 //   "Could not reach the host. Check that the host allows the game in Windows Firewall (Private AND Public networks)
-//    and has UPnP on the router, or forward UDP <port> to the host's PC. Also check the code you entered (capital
+//    and has UPnP or NAT-PMP on the router, or forward UDP <port> to the host's PC. Also check the code you entered (capital
 //    letters matter). If it still fails, swap: you host, and the other player joins with your code. If all of that
 //    is in place, a direct connection is not possible between your networks; relay arrives with lobbies."
 // with " (Your network changes ports per destination.)" appended when this side is kSymmetric.
@@ -71,6 +71,9 @@ std::string ConnectTimeoutText(Nat nat, uint16_t port);
 
 // ---- Router advice: what the router did for the host's port ----
 enum class RouterOutcome : uint8_t { kOff, kWorking, kOpened, kBehindRouter, kOtherAddress, kNotOpened };
+// What opened the port (PCP / NAT-PMP plan Task 4): the same four values as upnp::Method, which the lobby maps to this
+// (np_rules stays free of np_upnp). kNone = nothing opened it, or not known.
+enum class RouterMethod : uint8_t { kNone, kUpnp, kPcp, kNatPmp };
 struct RouterFacts {
   bool upnp_on = false;          // net::Config::upnp (off: the setting, a loopback socket)
   bool asked = false;            // the lobby called upnp::MapAsync (Lobby::Impl::upnp_started)
@@ -79,6 +82,9 @@ struct RouterFacts {
   bool behind_router = false;    // upnp::Result::behind_router
   std::string router_ip;         // upnp::Result::external_ip ("" when unknown); a copy, never a view of a temporary
   std::optional<Endpoint> stun;  // net::Stats::mapped (fresh answers only)
+  // Carried for the Router line (RouterLine's method and outside_port); RouterOf does not read them
+  RouterMethod method = RouterMethod::kNone;  // upnp::Result::method
+  uint16_t outside_port = 0;                  // upnp::Result::external_port (0 = unknown)
 };
 // False inside any of the 18 reserved blocks of miniupnpc's third_party/miniupnpc/src/addr_is_reserved.c (0/8, 10/8,
 // 100.64/10, 127/8, 169.254/16, 172.16/12, 192.0.0/24, 192.0.2/24, 192.31.196/24, 192.52.193/24, 192.88.99/24,
@@ -93,18 +99,22 @@ bool DifferentPublicAddress(std::string_view router_ip, const std::optional<Endp
 RouterOutcome RouterOf(const RouterFacts& f);
 // The log word: "off", "working", "opened", "behind_router", "other_address", "not_opened".
 const char* RouterName(RouterOutcome o);
-// The Online tab's Router line, exactly (P = the port in decimal; no address ever):
-//   kOff          "Router: UPnP is off (setting)"
-//   kWorking      "Router: asking it to open UDP P (UPnP)..."
-//   kOpened       "Router: opened UDP P (UPnP)"
+// The Online tab's Router line, exactly (design 4.7; P = the port in decimal, Q = outside_port in decimal; no address
+// ever). Q is shown only for kPcp and kNatPmp, and only when outside_port != 0 && outside_port != port (UPnP's outside
+// port is the requested one, so UPnP never shows it):
+//   kOff          "Router: UPnP / NAT-PMP is off (setting)"
+//   kWorking      "Router: asking it to open UDP P..."
+//   kOpened       method kUpnp "Router: opened UDP P (UPnP)", kPcp "Router: opened UDP P (PCP)", kNatPmp
+//                 "Router: opened UDP P (NAT-PMP)", kNone "Router: opened UDP P"; with Q:
+//                 "Router: opened UDP P as outside port Q (PCP)" / "Router: opened UDP P as outside port Q (NAT-PMP)"
 //   kBehindRouter "Router: opened UDP P, but another router or your internet provider sits in front of it"
 //   kOtherAddress "Router: opened UDP P, but the game's traffic may leave through another address"
 //   kNotOpened    "Router: did not open UDP P"
-std::string RouterLine(RouterOutcome o, uint16_t port);
+std::string RouterLine(RouterOutcome o, uint16_t port, RouterMethod method, uint16_t outside_port);
 // The host's hint while it waits for a joiner (final review R2-I2; router advice), port = the lobby's own:
 //   kOff, kWorking, kOpened:
 //     "Give the other player your code; they join with it. If they cannot connect: allow the game in Windows Firewall
-//      (Private AND Public networks), and use UPnP on the router, or forward UDP <port> to this PC."
+//      (Private AND Public networks), and use UPnP or NAT-PMP on the router, or forward UDP <port> to this PC."
 //   kBehindRouter:
 //     "Your router opened the port, but another router or your internet provider sits in front of it, so players
 //      outside cannot reach you. Let the other player host, or ask for their code and press Reach out."
@@ -112,8 +122,8 @@ std::string RouterLine(RouterOutcome o, uint16_t port);
 //     "Your game's traffic may leave through a different address than your router's (a VPN, or a second internet
 //      connection). Turn the VPN off for the game, or let the other player host."
 //   kNotOpened:
-//     "Your router did not open the port. Turn on UPnP, forward UDP <port> to this PC, or let the other player host /
-//      use Reach out."
+//     "Your router did not open the port. Turn on UPnP or NAT-PMP, forward UDP <port> to this PC, or let the other
+//      player host / use Reach out."
 std::string HostWaitingHint(uint16_t port, RouterOutcome o);
 
 // ---- Input delay and pacing (spec 5) ----

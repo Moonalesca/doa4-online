@@ -58,6 +58,7 @@ struct Config {
   // app sets it from netplay_upnp and DOA4_NP_UPNP and leaves it off with loopback. Off by default: host tests call
   // np_upnp only through stand-ins.
   bool upnp = false;
+  std::string portmap;  // DOA4_NP_PORTMAP (test switch): "upnp", "pcp", "natpmp" or "" = UPnP, then PCP / NAT-PMP; read by the lobby only
 };
 
 struct Stats {

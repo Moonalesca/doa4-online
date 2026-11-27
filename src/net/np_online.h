@@ -52,10 +52,17 @@
 // Effects: log lines, file writes (events.txt, status.txt, the hand-off) and the callbacks run on the I/O thread with
 // the mutex released, in the order they were decided (M-1).
 // UPnP: with net::Config::upnp, Host maps the port and so does StartInSession (the session process maps it again);
-// Stop unmaps. Every kUpnpPollMs the lobby reads upnp::Get(): a
-// renewal that gave up (Result::lost moved) becomes the event line, once per give-up (R2-I1). The app leaves upnp off
-// with loopback. Router advice: Status::router is rules::RouterOf over that result and STUN's address; a lobby (never a
-// session process) logs "[doa4][NET] router: <word> - <message>" once per change of it.
+// Stop unmaps. MapAsync's methods (PCP / NAT-PMP plan, design 4.8): the host (Host, and the HOST's StartInSession) may
+// use UPnP, then PCP / NAT-PMP; a joiner's session maps with UPnP only. Every kUpnpPollMs the lobby reads upnp::Get(): a
+// renewal that gave up (Result::lost moved) becomes the event line, once per give-up (R2-I1; the log line keeps its
+// "UPnP: " prefix for a PCP / NAT-PMP give-up too, and its message names the method). The app leaves upnp off
+// with loopback. Router advice: Status::router is rules::RouterOf over that result and STUN's address, and
+// Status::router_method / router_outside_port say what opened the port and its outside port; a lobby (never a session
+// process) logs "[doa4][NET] router: <word> - <message>" once per change of it. A lobby also logs
+// "[doa4][NET] router: outside port Q differs from the code's port S" once per change when a PCP / NAT-PMP mapping's
+// outside port Q differs from STUN's port S (design 4.6, plan Deviation 13; never for UPnP, no screen text). The HOST's
+// session process logs "[doa4][NET] router (session): <message>" once per change of (state, method) once the state is
+// kOk or kFailed (plan Deviation 3); a joiner's session logs no router line.
 #pragma once
 #include <array>
 #include <cstdint>
@@ -94,6 +101,10 @@ struct Status {
   std::string upnp;                 // upnp::Result message ("UPnP off" when net::Config::upnp is off or loopback)
   // what the router did (RouterOf over the UPnP result and STUN); the view shows it to the host while hosting
   rules::RouterOutcome router = rules::RouterOutcome::kOff;
+  // what opened the port (upnp::Result::method) and the router's outside port (Result::external_port, 0 = unknown):
+  // the Router line's method and Q (rules::RouterLine)
+  rules::RouterMethod router_method = rules::RouterMethod::kNone;
+  uint16_t router_outside_port = 0;
   uint16_t port = 0;
   uint32_t dropped = 0;             // all Drop reasons summed (the diagnostics line, spec 7): transport + lobby
   bool can_start = false;           // host, connected, >= 4 ping samples (R14)
