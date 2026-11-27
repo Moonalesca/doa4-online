@@ -747,14 +747,16 @@ class ConvertTests(TempCase):
         self.assertEqual(len(found), 1, asset)
         return found[0]
 
-    def expected_list(self, asset, target, wrong=(), extra=None, drop=()):
+    def expected_list(self, asset, target, wrong=(), extra=None, drop=(), route="editor"):
+        """A format 2 expected-hash list (Task 13b Q13b.7) holding one (asset, route) list. Every run_convert caller
+        passes only worker_command, so every job's route is "editor" (fix round 1 of Task 11b, review I1)."""
         listed = {"runtime/" + n: sha256(fake.content(asset, n)) for n in fake.runtime_names(target) if n not in drop}
         for rel in wrong:
             listed[rel] = "f" * 64
         listed.update(extra or {})
         path = os.path.join(self.tmp, "expected.json")
         with open(path, "w", encoding="utf-8") as f:
-            json.dump({asset: listed}, f)
+            json.dump({"format": 2, "outputs": {asset: {route: listed}}}, f)
         return path
 
     def fail_reason(self, run):
@@ -1115,7 +1117,8 @@ class ConvertTests(TempCase):
         self.assertEqual(path, bad)
         self.assertTrue(reason.startswith("the expected-hash list does not parse ("), reason)
         listy = self.write("listy.json", b"[1, 2]")
-        self.assertEqual(refused(one, expected=listy), (listy, "the expected-hash list is not {asset: {path: sha256}}"))
+        self.assertEqual(refused(one, expected=listy), (listy, 'the expected-hash list is not {"format": 2, "outputs": '
+                                                              '{asset: {route: {path: sha256}}}}'))
         os.remove(self.worker_py)
         self.assertEqual(refused(one), (self.worker_py, "not found in the editor engine folder"))
         self.assertEqual(self.recs(), [])
@@ -1235,19 +1238,20 @@ class ConvertTests(TempCase):
         """M4: list values are 64 hex digits, compared without regard to case; a malformed value is refused before
         any run, naming the asset and the path."""
         listed = {"runtime/" + n: sha256(fake.content("kas04", n)).upper() for n in fake.runtime_names("kas01")}
-        upper = self.write("upper.json", json.dumps({"kas04": listed}).encode("utf-8"))
+        upper = self.write("upper.json", json.dumps({"format": 2, "outputs": {"kas04": {"editor": listed}}}).encode())
         rep = self.run_convert([recipe("kas04", 5, "kas01")], expected=upper)
         e = self.entry(rep, "kas04")
         self.assertEqual((e["status"], e["attempts"], e["comparison"]["result"]), ("ok", 1, SAME))
         n_runs = len(self.recs())
         for value in ("f" * 63, "g" * 64, 5, None):
-            bad = self.write("bad.json", json.dumps({"gen03": {"runtime/gen00.tpr": "a" * 64},
-                                                     "kas04": {"runtime/kas01.cat": value}}).encode("utf-8"))
+            bad = self.write("bad.json", json.dumps({"format": 2, "outputs": {
+                "gen03": {"editor": {"runtime/gen00.tpr": "a" * 64}},
+                "kas04": {"editor": {"runtime/kas01.cat": value}}}}).encode("utf-8"))
             with self.assertRaises(ImportRefused) as cm:
                 self.run_convert([recipe("kas04", 5, "kas01")], expected=bad, cache_dir=os.path.join(self.tmp, "c2"))
             self.assertEqual((cm.exception.path, cm.exception.reason),
-                             (bad, "kas04 runtime/kas01.cat: not a SHA-256 (64 hex digits) in the expected-hash list"),
-                             value)
+                             (bad, "kas04 editor runtime/kas01.cat: not a SHA-256 (64 hex digits) in the expected-hash "
+                                   "list"), value)
         self.assertEqual(len(self.recs()), n_runs)
 
     def test_differs_then_reconversion_fails_twice(self):
@@ -1264,6 +1268,101 @@ class ConvertTests(TempCase):
         with open(e["outputs"]["runtime/kas01.tpr"], "rb") as f:
             self.assertEqual(f.read(), fake.content("kas04", "kas01.tpr", "differ1"))
         self.assertEqual(rep["failures"], [])
+
+    # --- Task 13b (Q13b.7, ledger Q13.10): the expected-hash list format 2, keyed by (asset, route)
+    def pivot_fake(self, python, worker_py):
+        return [sys.executable, "-B", FAKE_WORKER]
+
+    def test_expected_list_format2(self):
+        """leo03's editor and pivot conversions differ (the pivot run's tpr is salted by the fake's "differ" action) and
+        each is compared with its own route's list; format 1, no format, another format and a bad route are refused
+        by name, with the texts of the S5 check (S4)."""
+        names = fake.runtime_names("leo00")
+        editor = {"runtime/" + n: sha256(fake.content("leo03", n)) for n in names}
+        pivot = {"runtime/" + n: sha256(fake.content("leo03", n, "differ1" if n.endswith(".tpr") else "")) for n in names}
+        self.assertNotEqual(editor, pivot)   # the fixture's precondition: the two routes' lists differ
+        path = self.write("expected2.json", json.dumps(
+            {"format": 2, "outputs": {"leo03": {"editor": editor, "pivot": pivot}}}).encode("utf-8"))
+        self.assertEqual(self.cv.load_expected(path), {("leo03", "editor"): editor, ("leo03", "pivot"): pivot})
+        # the pivot call first: the fake numbers attempts per asset over the test, and salts with "differ<attempt>"
+        rep = self.run_convert([recipe("leo03", 8, "leo00")], expected=path, route="pivot", plan={"leo03": ["differ"]},
+                               pivot_command=self.pivot_fake, cache_dir=os.path.join(self.tmp, "c_pv"))
+        e = self.entry(rep, "leo03")
+        self.assertEqual((e["route"], e["status"], e["attempts"], e["comparison"]["result"]), ("pivot", "ok", 1, SAME))
+        rep = self.run_convert([recipe("leo03", 8, "leo00")], expected=path, route="editor",
+                               pivot_command=self.pivot_fake, cache_dir=os.path.join(self.tmp, "c_ed"))
+        e = self.entry(rep, "leo03")
+        self.assertEqual((e["route"], e["status"], e["attempts"], e["comparison"]["result"]), ("editor", "ok", 1, SAME))
+
+        def refused(value):
+            p = self.write("bad2.json", json.dumps(value).encode("utf-8"))
+            with self.assertRaises(ImportRefused) as cm:
+                self.cv.load_expected(p)
+            self.assertEqual(cm.exception.path, p)
+            return cm.exception.reason
+        shape = 'the expected-hash list is not {"format": 2, "outputs": {asset: {route: {path: sha256}}}}'
+        self.assertEqual(refused({"leo03": {"runtime/leo00.tpr": "a" * 64}}), 'the expected-hash list has no "format": 2')
+        self.assertEqual(refused({"format": 1, "outputs": {}}), "the expected-hash list is format 1, not 2")
+        self.assertEqual(refused({"format": "2", "outputs": {}}), 'the expected-hash list is format "2", not 2')
+        self.assertEqual(refused({"format": True, "outputs": {}}), "the expected-hash list is format true, not 2")
+        self.assertEqual(refused({"format": 2.0, "outputs": {}}), "the expected-hash list is format 2.0, not 2")
+        self.assertEqual(refused([2]), shape)
+        self.assertEqual(refused({"format": 2}), shape)
+        self.assertEqual(refused({"format": 2, "outputs": {"leo03": ["editor"]}}), shape)
+        self.assertEqual(refused({"format": 2, "outputs": {"leo03": {"editor": ["runtime/leo00.tpr"]}}}), shape)
+        self.assertEqual(refused({"format": 2, "outputs": {"leo03": {"Pivot": {}}}}),
+                         "leo03: route 'Pivot' is not 'editor' or 'pivot'")
+        self.assertEqual(refused({"format": 2, "outputs": {"leo03": {"pivot": {"runtime/leo00.tpr": "g" * 64}}}}),
+                         "leo03 pivot runtime/leo00.tpr: not a SHA-256 (64 hex digits) in the expected-hash list")
+        self.assertEqual(self.cv.load_expected(self.write("empty2.json", b'{"format": 2, "outputs": {}}')), {})
+
+    def test_write_expected_round_trip(self):
+        """Q13b.7 + S5 check B4: write_expected writes `ok` entries only (an ok-differs or failed entry is returned,
+        named), keyed (asset, route), the SHA-256 of each output file read NOW, rel paths as output_files names them,
+        sorted keys, through a temporary name; load_expected reads the file back; an (asset, route) twice is refused."""
+        exp = self.expected_list("kas05", "kas01")
+        rep1 = self.run_convert([recipe("kas04", 5, "kas01"), recipe("kas05", 5, "kas01"), recipe("gen03", 6, "gen00")],
+                                expected=exp, plan={"kas05": ["differ", "differ"], "gen03": ["fail", "fail"]})
+        self.assertEqual([self.entry(rep1, a)["status"] for a in ("kas04", "kas05", "gen03")],
+                         ["ok", "ok-differs", "failed"])
+        rep2 = self.run_convert([recipe("leo03", 8, "leo00")], route="pivot", pivot_command=self.pivot_fake,
+                                cache_dir=os.path.join(self.tmp, "c_pv"))
+        e4, e3 = self.entry(rep1, "kas04"), self.entry(rep2, "leo03")
+        changed = e4["outputs"]["runtime/kas01.cat"]
+        with open(changed, "ab") as f:
+            f.write(b" changed after the conversion")    # the list holds the bytes as they are now
+        out = os.path.join(self.tmp, "written", "expected_outputs.json")
+        os.makedirs(os.path.dirname(out))
+        result = self.cv.write_expected([rep1, rep2], out)
+        self.assertEqual(result, {"written": [("kas04", "editor"), ("leo03", "pivot")],
+                                  "not_written": [{"asset": "kas05", "route": "editor", "status": "ok-differs"},
+                                                  {"asset": "gen03", "route": "editor", "status": "failed"}]})
+
+        def hashes(e):
+            out = {}
+            for rel, p in self.cv.output_files(e["build"], e["target"]).items():
+                with open(p, "rb") as f:
+                    out[rel] = sha256(f.read())
+            return out
+        want = {("kas04", "editor"): hashes(e4), ("leo03", "pivot"): hashes(e3)}
+        self.assertEqual(sorted(want[("kas04", "editor")]), sorted(e4["outputs"]))
+        with open(changed, "rb") as f:
+            self.assertEqual(want[("kas04", "editor")]["runtime/kas01.cat"], sha256(f.read()))
+        self.assertEqual(self.cv.load_expected(out), want)
+        with open(out, encoding="utf-8") as f:
+            text = f.read()
+        self.assertEqual(text, json.dumps(json.loads(text), indent=1, sort_keys=True) + "\n")
+        self.assertEqual(json.loads(text)["format"], 2)
+        self.assertEqual(os.listdir(os.path.dirname(out)), ["expected_outputs.json"])
+        dup = os.path.join(self.tmp, "written", "dup.json")
+        with self.assertRaises(ImportRefused) as cm:
+            self.cv.write_expected([rep1, rep1], dup)
+        self.assertEqual((cm.exception.path, cm.exception.reason), (dup, "kas04 editor is in the reports twice"))
+        self.assertEqual(os.listdir(os.path.dirname(out)), ["expected_outputs.json"])
+        with mock.patch.object(self.cv.os, "replace", side_effect=OSError("injected rename failure")):
+            with self.assertRaisesRegex(OSError, "injected rename failure"):
+                self.cv.write_expected([rep2], dup)
+        self.assertEqual(os.listdir(os.path.dirname(out)), ["expected_outputs.json"])   # no temporary file left
 
     def test_game_dir_refused(self):
         with self.assertRaises(ImportRefused) as cm:
@@ -2170,6 +2269,68 @@ class SplitPlanTests(TempCase):
         exec(pivot_worker.patch_source(self.SHIFT_MODULE), ns)
         ns["main"]()
         self.assertEqual(ns["RESULT"], {"value": 10, "before": 1, "after": 2, "delta": 5, "note": "verts[:, :3] += delta"})
+
+
+class PlanWholeTests(TempCase):
+    def recipes(self, specs, route, folder):
+        """plan_whole's recipes for [(asset, cos)]: made-up tpr and surface files, an uncut cat, the recipe's cos."""
+        out = {}
+        for asset, cos in specs:
+            tpr = self.write("%s/%s-%s.tpr" % (folder, asset, route), ("tpr %s %s" % (asset, route)).encode())
+            surface = self.write("%s/%s-%s-surface.bin" % (folder, asset, route), ("surface %s" % asset).encode())
+            out[(asset, route)] = {"tpr": tpr, "cat": ("cat %s %s" % (asset, route)).encode(),
+                                   "files": {"runtime/doa2u-surface.bin": surface}, "cos": cos}
+        return out
+
+    def test_plan_whole_routes_and_order(self):
+        """Task 13b Q13b.8 (ledger Q13.3): one whole outfit per asset that has a body-route conversion, ordered by (cos
+        None last, cos, asset); eyes on every body package of a pivot character; a conversion only for the other route
+        is left out and reported; a character of data/head_sets.json is refused; write_plan takes the result."""
+        o13 = os.path.join(self.tmp, "o13")
+        rec = self.recipes([("hit09", None), ("hit02", 2), ("hit01", 2), ("hit00", 1)], "editor", "c13")
+        plan, blobs = split.plan_whole(13, rec, out_dir=o13)        # 13: zero delta, editor route, no eyes
+        self.assertEqual([(o["cos"], o["bodies"][0]["recipe"]) for o in plan["outfits"]],
+                         [(1, "hit00"), (2, "hit01"), (2, "hit02"), (None, "hit09")])   # NOT cos None first
+        for o in plan["outfits"]:
+            b = o["bodies"][0]
+            r = rec[(b["recipe"], "editor")]
+            self.assertEqual(o, {"cos": r["cos"], "U": 1, "parts": ["none"], "bodies": [b], "fallback": None})
+            self.assertEqual((b["cut"], b["route"], b["eyes"], b["tpr"]), ("whole", "editor", None, r["tpr"]))
+            self.assertEqual(blobs[b["cat"]], r["cat"])               # whole: the conversion's .cat as it is
+            self.assertEqual((b["cat_sha1"], b["cat_size"]), (sha1(r["cat"]), len(r["cat"])))
+        self.assertEqual((plan["character"], plan["parts"], plan["report"]), (13, [], []))
+        self.assertEqual([sorted(p["roles"]) for p in plan["packages"]], [["surface"]] * 4)
+        self.assertEqual(sorted(os.path.basename(n) for n in blobs),
+                         ["hit00.whole.cat", "hit01.whole.cat", "hit02.whole.cat", "hit09.whole.cat"])
+        split.write_plan(plan, blobs, o13)
+        with open(os.path.join(o13, "plan.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), plan)
+        # 6: a pivot character with pivot rows; gen07 has only an editor-route conversion
+        o6 = os.path.join(self.tmp, "o6")
+        rec = self.recipes([("gen04", 5), ("gen00", 1)], "pivot", "c6")
+        rec.update(self.recipes([("gen07", 3)], "editor", "c6"))
+        plan, blobs = split.plan_whole(6, rec, LEON_PIVOTS, out_dir=o6)
+        eyes = os.path.join(o6, "eyes-6.bin")
+        self.assertEqual([o["bodies"][0]["recipe"] for o in plan["outfits"]], ["gen00", "gen04"])
+        self.assertEqual([o["bodies"][0]["eyes"] for o in plan["outfits"]], [eyes, eyes])
+        self.assertEqual([p["roles"].get("eyes") for p in plan["packages"]], [eyes, eyes])
+        self.assertEqual(blobs[eyes], split.eyes_file(6, *LEON_PIVOTS))
+        self.assertEqual(plan["report"], [{"outfit": 3, "recipe": "gen07", "grain": "outfit",
+                                           "reason": "outfit left out: gen07: no pivot-route conversion"}])
+        # the same character without pivot rows: its bodies take the editor route, so the pivot-only recipes leave
+        plan, blobs = split.plan_whole(6, rec, out_dir=os.path.join(self.tmp, "o6b"))
+        self.assertEqual([(o["bodies"][0]["recipe"], o["bodies"][0]["route"], o["bodies"][0]["eyes"])
+                          for o in plan["outfits"]], [("gen07", "editor", None)])
+        self.assertEqual([(r["recipe"], r["reason"]) for r in plan["report"]], [
+            (None, "eyes: no pivot rows read from the player's xbe; bodies use the editor-route conversions, no eyes "
+                   "file"),
+            ("gen00", "outfit left out: gen00: no editor-route conversion"),
+            ("gen04", "outfit left out: gen04: no editor-route conversion")])
+        self.assertFalse([n for n in blobs if "eye" in os.path.basename(n)])
+        for c in (5, 12, 8):   # plan_character owns the characters of the head table
+            with self.assertRaisesRegex(ValueError, r"\Acharacter %d is in data/head_sets.json: plan it with "
+                                                    r"plan_character\Z" % c):
+                split.plan_whole(c, rec, out_dir=os.path.join(self.tmp, "o%d" % c))
 
 
 class StdlibOnlyTest(unittest.TestCase):

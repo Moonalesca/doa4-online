@@ -418,6 +418,24 @@ class _Planner:
             self.plan["outfits"].append({"cos": cos, "U": len(bodies), "parts": parts, "bodies": bodies,
                                          "fallback": None})
 
+    def whole_outfits(self):
+        """plan_whole's outfits (added for Task 13b; the methods above are unchanged)."""
+        def cos_of(asset):
+            r = self.recipes.get((asset, self.body_route))
+            if r is None:   # converted only for the other route: that conversion's cos (for the order and the report)
+                r = next(v for (a, _), v in sorted(self.recipes.items(), key=lambda kv: kv[0]) if a == asset)
+            return r.get("cos")
+        assets = sorted({a for a, _ in self.recipes})
+        for asset in sorted(assets, key=lambda a: (cos_of(a) is None, cos_of(a) or 0, a)):
+            cos = cos_of(asset)
+            try:
+                body = self.whole(asset)
+            except ValueError as e:
+                self.note(cos, asset, "outfit", "outfit left out: %s" % e)
+                continue
+            self.plan["outfits"].append({"cos": cos, "U": 1, "parts": ["none"], "bodies": [body], "fallback": None})
+        return self.plan, self.blobs
+
     def leon(self):
         mine = sorted((a for a, e in self.t.get("recipes", {}).items() if e.get("character") == self.c),
                       key=lambda a: (self.t["recipes"][a]["cos"], a))
@@ -468,6 +486,20 @@ def plan_character(table, character, recipes, marks, pivots=None, *, out_dir):
     'files': convert.output_files()}}; marks: data/no_hair_choice.json; pivots: xbe_pivots() of this character
     (pivot characters only)."""
     return _Planner(table, character, recipes, marks, pivots, out_dir).run()
+
+
+def plan_whole(character, recipes, pivots=None, *, out_dir):
+    """(plan, blobs) for a character without a split (Task 13b Q13b.8, ledger Q13.3; design 5.2 "one model as today
+    (head included)"): one outfit per asset that has a conversion for the body route, ordered by (cos None last, cos,
+    asset), each {"cos", "U": 1, "parts": ["none"], "bodies": [the whole model], "fallback": None}; eyes, routes,
+    packages and the report as plan_character makes them (_Planner). recipes as plan_character's, each value with one
+    more key `cos` (the recipe's menu_costume; None for an Archive recipe). An asset converted only for the other route
+    is left out with a report line. A character of data/head_sets.json is refused: plan_character plans it."""
+    table = load_table()
+    if str(character) in table.get("outfits", {}) or any(
+            e.get("character") == character for e in table.get("recipes", {}).values()):
+        raise ValueError("character %d is in data/head_sets.json: plan it with plan_character" % character)
+    return _Planner(table, character, recipes, {}, pivots, out_dir).whole_outfits()
 
 
 def write_plan(plan, blobs, out_dir):

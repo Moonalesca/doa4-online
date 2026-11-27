@@ -239,8 +239,13 @@ def _run_attempt(job, folder):
 
 
 # ------------------------------------------------------------------------------------------------------- comparison
+EXPECTED_SHAPE = 'the expected-hash list is not {"format": 2, "outputs": {asset: {route: {path: sha256}}}}'
+
+
 def load_expected(expected):
-    """{asset: {relative path: sha256}} from `expected`, or {} when it is None or absent (Q0.5)."""
+    """{(asset, route): {relative path: sha256}} from a format 2 list `{"format": 2, "outputs": {asset: {route: {rel:
+    sha256}}}}` (Task 13b Q13b.7, ledger Q13.10), or {} when `expected` is None or absent (Q0.5). No format, format 1
+    or any other value, a route other than editor / pivot and a value that is not 64 hex digits are refused by name."""
     if expected is None or not os.path.isfile(expected):
         return {}
     try:
@@ -248,18 +253,60 @@ def load_expected(expected):
             value = json.load(f)
     except (OSError, ValueError) as e:
         raise ImportRefused(expected, "the expected-hash list does not parse (%s)" % e)
-    if not isinstance(value, dict) or not all(isinstance(v, dict) for v in value.values()):
-        raise ImportRefused(expected, "the expected-hash list is not {asset: {path: sha256}}")
+    if not isinstance(value, dict):
+        raise ImportRefused(expected, EXPECTED_SHAPE)
+    if "format" not in value:
+        raise ImportRefused(expected, 'the expected-hash list has no "format": 2')
+    if type(value["format"]) is not int or value["format"] != 2:
+        raise ImportRefused(expected, "the expected-hash list is format %s, not 2" % json.dumps(value["format"]))
+    outputs = value.get("outputs")
+    if not isinstance(outputs, dict) or not all(
+            isinstance(routes, dict) and all(isinstance(listed, dict) for listed in routes.values())
+            for routes in outputs.values()):
+        raise ImportRefused(expected, EXPECTED_SHAPE)
     out = {}
-    for asset in sorted(value):  # fix round 1 (M4): 64 hex digits, compared lower-case
-        out[asset] = {}
-        for rel in sorted(value[asset]):
-            digest = value[asset][rel]
-            if not isinstance(digest, str) or not _HEX64.match(digest):
-                raise ImportRefused(expected, "%s %s: not a SHA-256 (64 hex digits) in the expected-hash list"
-                                    % (asset, rel))
-            out[asset][rel] = digest.lower()
+    for asset in sorted(outputs):  # fix round 1 (M4): 64 hex digits, compared lower-case
+        for route in sorted(outputs[asset]):
+            if route not in ROUTES:
+                raise ImportRefused(expected, "%s: route '%s' is not 'editor' or 'pivot'" % (asset, route))
+            listed = out[(asset, route)] = {}
+            for rel in sorted(outputs[asset][route]):
+                digest = outputs[asset][route][rel]
+                if not isinstance(digest, str) or not _HEX64.match(digest):
+                    raise ImportRefused(expected, "%s %s %s: not a SHA-256 (64 hex digits) in the expected-hash list"
+                                        % (asset, route, rel))
+                listed[rel] = digest.lower()
     return out
+
+
+def write_expected(reports, path):
+    """Write the format 2 expected-hash list at `path` (temporary name, then rename; sorted keys) from convert()
+    reports: every entry with status `ok`, keyed (asset, entry route), the SHA-256 of each output file read now, rel
+    paths as output_files names them (the entry's `outputs`). An ok-differs, failed or skipped entry is not written
+    and is returned named; an (asset, route) in the reports twice is refused by name. Returns {"written": [(asset,
+    route)], "not_written": [{asset, route, status}]} (Q13b.7, s5_check B4)."""
+    outputs, seen, written, not_written = {}, set(), [], []
+    for report in reports:
+        for e in report["recipes"]:
+            key = (e["asset"], e["route"])
+            if key in seen:
+                raise ImportRefused(path, "%s %s is in the reports twice" % key)
+            seen.add(key)
+            if e["status"] != "ok":
+                not_written.append({"asset": e["asset"], "route": e["route"], "status": e["status"]})
+                continue
+            outputs.setdefault(e["asset"], {})[e["route"]] = {rel: _sha256(p) for rel, p in sorted(e["outputs"].items())}
+            written.append(key)
+    temp = path + ".tmp%d" % os.getpid()
+    try:
+        with open(temp, "w", encoding="utf-8") as f:
+            json.dump({"format": 2, "outputs": outputs}, f, indent=1, sort_keys=True)
+            f.write("\n")
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.remove(temp)
+    return {"written": sorted(written), "not_written": not_written}
 
 
 def _sha256(path):
@@ -403,7 +450,8 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
         jobs.append(dict(asset=asset, character=spec["source"]["character"], target=spec["target"]["asset"],
                          spec=recipe_input(spec, source_directory=source_directory, game_dir=game_dir,
                                            source_executable=source_executable),
-                         listed=known.get(asset), cache=cache, cwd=internal, env=run_env,
+                         listed=known.get((asset, job_route(spec["source"]["character"]))), cache=cache, cwd=internal,
+                         env=run_env,
                          route=job_route(spec["source"]["character"]),
                          command=commands[job_route(spec["source"]["character"])],
                          timeout=timeout))

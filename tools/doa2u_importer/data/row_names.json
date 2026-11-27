@@ -1,0 +1,5 @@
+{
+ "5": {"h0": "HAIR_DOWN", "h1": "HIGH_PONYTAIL", "h2": "LOW_PONYTAIL", "h3": "BRAIDED_PONYTAIL"},
+ "12": {"h0": "STYLE_1", "h1": "STYLE_2", "h2": "STYLE_3", "h3": "STYLE_4"},
+ "8": {"g1": "GLASSES_1", "g2": "GLASSES_2", "g3": "GLASSES_3"}
+}
