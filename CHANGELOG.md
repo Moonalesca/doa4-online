@@ -20,6 +20,10 @@
 - **The host's game also tries PCP / NAT-PMP.** When UPnP finds no router or the router refuses it, the hosting game
   now asks the router to open its port with PCP or NAT-PMP instead. The **Router:** line says which way worked:
   (UPnP), (PCP) or (NAT-PMP).
+- **The Online tab says why a join did not connect.** When a join does not connect, the Online tab says what the game
+  saw - the host answered from another port, the host's Reach out came but your joins got no answer, or the code holds
+  your own internet address - and what to try; the host is told when a player reached it but the host's answers do not
+  reach that player.
 
 ### Fixed
 - **Crash message when you close the game window (issue #22).** Since 0.3.4, closing the window often ended with
