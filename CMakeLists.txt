@@ -90,7 +90,8 @@ set(DEADORALIVE4_SOURCES
     src/doa2u_shader_recipe.cpp
     # Its game hooks: 14 REX_HOOK_RAW wrappers, 7 of them calling CopyOf_ copies (tests/tools/test_doa2u_copies.py), and
     # 6 more of DOA4 Online's own: the select screen's DOA2U outfit decode and resets (Tasks 7 and 8,
-    # doa4_doa2u_select.cpp) and the eye writer's exit (Task 9, doa4_doa2u_eyes.cpp).
+    # doa4_doa2u_select.cpp) and the eye writer's exit (Task 9, its hook in doa4_doa2u_hooks.cpp, its maths in
+    # doa4_doa2u_eyes.cpp).
     src/doa4_doa2u_hooks.cpp
     src/doa4_doa2u_copies.cpp
     src/doa4_doa2u_select.cpp

@@ -320,11 +320,12 @@ bool effect(PPCContext& ctx,uint8_t* base,uint32_t descriptor,uint32_t kind){
   d2::EvaluateSourceEffect(ctx,base,descriptor,kind);return true;
  }catch(const std::exception& e){std::lock_guard lock(registry_mutex);++accessory_failures;if(accessory_failures<=3)REXLOG_ERROR("DOA2U source effect rejected: {}",e.what());return true;}
 }
-// DOA4 Online (DOA2U phase 2 Task 9, rulings Q9.3-Q9.5): the exit of the eye writer sub_8241D7F0(p, mode, s). The
-// candidates are the owners (doa2u_eyes::kEyeOwners) whose byte +0x3873F is p and whose part 0 or 1 holder is a
-// registered, ready instance (as grid_instance). None: nothing (a retail model). More than one, or both parts with
-// eyes: nothing, one failure. One part with eyes: both eye slots of palette p get row 3 += (p2 - p4).H3x3, p4 read
-// live from slot s's pivot table rows 17 and 21. Writes only guest memory (no ctx register); never throws.
+// DOA4 Online (DOA2U phase 2 Task 9, rulings Q9.3-Q9.5, Q9.9): the exit of the eye writer sub_8241D7F0(p, mode, s).
+// s must be below doa2u_eyes::kEyeOwners (else one failure). The candidate is owner s only, when its byte +0x3873F is
+// p; its part 0 and 1 holders count when registered and ready with their resource word unchanged (as grid_instance).
+// No part with eyes: nothing (a retail model). Both parts with eyes: nothing, one failure. One part with eyes: both
+// eye slots of palette p get row 3 += (p2 - p4).H3x3, p4 read live from slot s's pivot table rows 17 and 21 (p < 4
+// and the table inside the image, else one failure). Writes only guest memory (no ctx register); never throws.
 void eye_failure(const std::string& reason) {
   std::lock_guard lock(registry_mutex);++eye_failures;
   if(eye_failures<=3)REXLOG_ERROR("DOA2U eyes rejected: {}",reason);
@@ -333,33 +334,28 @@ void eyes(PPCContext& ctx,uint8_t* base,uint32_t player,uint32_t slot) {
   (void)ctx;
   namespace e=doa2u_eyes;
   try {
-    struct Candidate { std::shared_ptr<const Package> part[2]; };
-    std::vector<Candidate> candidates;
-    for(uint32_t k=0;k<e::kEyeOwners;++k){
-      const uint32_t owner=e::kOwnerBase+k*e::kOwnerStride;
-      if(REX_LOAD_U8(owner+e::kOwnerPlayer)!=player)continue;
-      Candidate candidate;bool any=false;
-      for(uint32_t part=0;part<2;++part){
-        const auto holder=REX_LOAD_U32(owner+e::kOwnerHolders+part*4);
-        if(!holder)continue;
-        const auto model=REX_LOAD_U32(holder);
-        std::lock_guard lock(registry_mutex);const auto found=registry.find(model);
-        if(found==registry.end() || !found->second->ready || REX_LOAD_U32(model)!=found->second->resource)continue;
-        candidate.part[part]=found->second->package;any=true;
-      }
-      if(any)candidates.push_back(std::move(candidate));
+    // Fix round 1 (review M1/M2, ruling Q9.9): the only candidate owner is k = s (both callers pass the owner index
+    // in r5 for p <= 1 [H], tag partners [P]); its byte +0x3873F == p is a cross-check. A stale owner from an earlier
+    // fight is never read.
+    require(slot<e::kEyeOwners,"eye slot outside 0..3");
+    const uint32_t owner=e::kOwnerBase+slot*e::kOwnerStride;
+    if(REX_LOAD_U8(owner+e::kOwnerPlayer)!=player)return;
+    std::shared_ptr<const Package> part[2];
+    for(uint32_t k=0;k<2;++k){
+      const auto holder=REX_LOAD_U32(owner+e::kOwnerHolders+k*4);
+      if(!holder)continue;
+      const auto model=REX_LOAD_U32(holder);
+      std::lock_guard lock(registry_mutex);const auto found=registry.find(model);
+      if(found==registry.end() || !found->second->ready || REX_LOAD_U32(model)!=found->second->resource)continue;
+      part[k]=found->second->package;
     }
-    if(candidates.empty())return;
-    if(candidates.size()>1){eye_failure("player "+std::to_string(player)+" matches "+std::to_string(candidates.size())+" owners");return;}
-    const auto& c=candidates[0];
-    const bool eyes0=c.part[0] && c.part[0]->eyes, eyes1=c.part[1] && c.part[1]->eyes;
+    const bool eyes0=part[0] && part[0]->eyes, eyes1=part[1] && part[1]->eyes;
     if(!eyes0 && !eyes1)return;
     if(eyes0 && eyes1){eye_failure("both parts of player "+std::to_string(player)+" have eyes");return;}
-    const e::Pivots& pivots=*(eyes0?c.part[0]:c.part[1])->eyes;
+    const e::Pivots& pivots=*(eyes0?part[0]:part[1])->eyes;
     require(player<e::kPlayers,"eye player outside 0..3");
-    require(slot<=0xFF,"eye slot outside 0..255");
     const uint32_t table=REX_LOAD_U32(e::kPivotPointers+slot*4);
-    require(table>=0x82000000u && table<0x84000000u,"eye pivot table outside the game image");
+    require(table>=e::kImageBegin && table<=e::kImageEnd-e::kPivotTableBytes,"eye pivot table outside the game image");
     const uint32_t palette=e::kPalettes+player*e::kPaletteStride;
     auto load=[&](uint32_t address){e::Matrix m;for(uint32_t i=0;i<16;++i)m[i]=std::bit_cast<float>(REX_LOAD_U32(address+i*4));return m;};
     const e::Matrix head=load(palette+e::kHeadSlot);

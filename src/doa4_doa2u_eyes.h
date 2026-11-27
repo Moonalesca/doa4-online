@@ -47,7 +47,7 @@ void Correct(std::array<Matrix, 2>& eyes, const Matrix& head, const std::array<V
 // ---- the game's layout (Task 2 recon T2-eyes.md, Task 9 Step 0) ----
 constexpr uint32_t kOwnerBase = 0x8321FB80;    // owner k at kOwnerBase + k * kOwnerStride (sub_82337708)
 constexpr uint32_t kOwnerStride = 0x38760;
-constexpr uint32_t kEyeOwners = 4;             // owners searched (Step 0 (a): [P], one constant for runtime and test)
+constexpr uint32_t kEyeOwners = 4;             // owners = slots s 0..3; the eye hook reads owner s only (Q9.9)
 constexpr uint32_t kOwnerPlayer = 0x3873F;     // byte: the player p whose palette the owner's model uses
 constexpr uint32_t kOwnerHolders = 0x38708;    // holder of part 0, part 1 at +4; [holder] = the model object
 constexpr uint32_t kPalettes = 0x8302F090;     // player p's bone palette at kPalettes + p * kPaletteStride
@@ -57,5 +57,11 @@ constexpr std::array<uint32_t, 2> kEyeSlots = {1088, 1344};  // bones 17 and 21
 constexpr uint32_t kPivotPointers = 0x8302BB24;  // [kPivotPointers + s * 4] = slot s's pivot table (16-byte rows)
 constexpr std::array<uint32_t, 2> kPivotRows = {272, 336};   // rows 17 and 21
 constexpr uint32_t kPlayers = 4;               // p in 0..3 (Step 0 (a))
+// A slot's pivot table lies inside the game image: [kImageBegin, kImageEnd - kPivotTableBytes] (the image is
+// 0x82000000..0x83600000: doa4.bin is 0x1600000 bytes, Task 9 review; the real tables sit at 0x82C549F0 + char*0x190
+// and char 22's second one at 0x82C57808, T2-eyes.md).
+constexpr uint32_t kImageBegin = 0x82000000;
+constexpr uint32_t kImageEnd = 0x83600000;
+constexpr uint32_t kPivotTableBytes = 0x190;     // 25 rows of 16 bytes
 
 }  // namespace doa4::doa2u_eyes

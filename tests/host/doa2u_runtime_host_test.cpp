@@ -557,6 +557,7 @@ constexpr uint32_t kResource2 = 0x00110000;  // a second resource with its own b
 constexpr uint32_t kModelB = 0x00200200;     // a model object over kResource2
 constexpr uint32_t kHolder2 = 0x00300100;    // holder of kModelB
 bool g_eye_writer = false;
+uint32_t g_eye_writer_table_override = 0;  // non-zero: the stand-in reads its rows here (a refused pointer may be unmapped)
 std::array<eyes::Matrix, 2> g_eye_written{};
 
 float GetF(uint32_t address) {
@@ -610,7 +611,8 @@ uint32_t OwnerAt(uint32_t k) { return eyes::kOwnerBase + k * eyes::kOwnerStride;
 void EyeWriterStandIn(uint8_t* base, uint32_t p, uint32_t s) {
   if (!g_eye_writer) return;
   const uint32_t palette = Palette(p);
-  const uint32_t table = REX_LOAD_U32(eyes::kPivotPointers + s * 4);
+  const uint32_t table =
+      g_eye_writer_table_override ? g_eye_writer_table_override : REX_LOAD_U32(eyes::kPivotPointers + s * 4);
   const D4 look = Mul4(Rot({1, 0, 0}, -0.3), Rot({0, 1, 0}, 0.5));
   for (size_t b = 0; b < 2; ++b) {
     if (table == 0) {  // no table: the slot is left as it is (eyes_exception_caught)
@@ -1539,7 +1541,7 @@ void CaseModelWithoutEyesFileUnchanged() {
   CHECK(!threw && r.loaded == 1);
   Bind(kModel);
   SetEyeGuest();
-  SetOwner(1, kEyeP, kHolder);
+  SetOwner(kEyeS, kEyeP,kHolder);
   RunEyeWriter();
   CHECK(Is(g_events, {{"imp sub_8241D7F0", kEyeP}}));
   CHECK(EyesUnchanged());
@@ -1559,7 +1561,7 @@ void CaseEyesAppliedToRegisteredInstance() {
                    "source_accessories=0 source_materials=0") == 1);
   Bind(kModel);
   SetEyeGuest();
-  SetOwner(1, kEyeP, kHolder);
+  SetOwner(kEyeS, kEyeP,kHolder);
   // fixture: p != s, rows 17 and 21 differ in all three floats
   CHECK(kEyeP != kEyeS);
   CHECK(kRow17[0] != kRow21[0] && kRow17[1] != kRow21[1] && kRow17[2] != kRow21[2]);
@@ -1580,7 +1582,7 @@ void CaseEyesOnPart1Applied() {
   BindTo(kModelB, kResource2);
   CHECK(CountLines("DOA2U surface bound:") == 2);
   SetEyeGuest();
-  SetOwner(1, kEyeP, kHolder, kHolder2);
+  SetOwner(kEyeS, kEyeP,kHolder, kHolder2);
   RunEyeWriter();
   CHECK(EyesCorrected(kEyesB));
   CHECK(Rejected() == 0);
@@ -1595,7 +1597,7 @@ void CaseUnregisteredModelUnchanged() {
   CHECK(!threw && r.loaded == 1);
   Put32(kModel, kResource);  // the model object exists but was never bound
   SetEyeGuest();
-  SetOwner(1, kEyeP, kHolder);
+  SetOwner(kEyeS, kEyeP,kHolder);
   RunEyeWriter();
   CHECK(EyesUnchanged());
   CHECK(Rejected() == 0);
@@ -1611,40 +1613,174 @@ void CaseBothPartsWithEyesUnchangedAndCounted() {
   BindTo(kModel, kResource);
   BindTo(kModelB, kResource2);
   SetEyeGuest();
-  SetOwner(1, kEyeP, kHolder, kHolder2);
+  SetOwner(kEyeS, kEyeP,kHolder, kHolder2);
   RunEyeWriter();
   CHECK(EyesUnchanged());
   CHECK(Rejected() == 1);
   if (g_failures) DumpLog();
 }
 
-void CaseTwoOwnersMatchUnchangedAndCounted() {
-  Scratch s("eyes_two_owners");
+// Fix round 1 (review M1, ruling Q9.9): the only candidate is owner k = s. An idle owner from an earlier fight that
+// still has byte p and a registered eyes model is ignored while the live owner k = s holds a retail (unregistered)
+// model. (Replaces two_owners_match_unchanged_and_counted: with one candidate owner, two owners can no longer match.)
+void CaseStaleOwnerIgnored() {
+  Scratch s("eyes_stale_owner");
   const Hash h = BuildResource();
   bool threw;
   const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
   CHECK(!threw && r.loaded == 1);
   Bind(kModel);
   SetEyeGuest();
-  SetOwner(0, kEyeP, kHolder);
-  SetOwner(2, kEyeP, kHolder);
+  SetOwner(0, kEyeP, kHolder);  // idle: byte p, registered eyes model
+  constexpr uint32_t kHolder3 = 0x00300200;
+  uint8_t* base = Guest();
+  base[OwnerAt(kEyeS) + eyes::kOwnerPlayer] = uint8_t(kEyeP);  // live owner k = s: byte p, retail model
+  Put32(OwnerAt(kEyeS) + eyes::kOwnerHolders, kHolder3);
+  Put32(kHolder3, kModel2);
+  Put32(kModel2, kResource);  // never bound
+  CHECK(kEyeS != 0);
   RunEyeWriter();
+  CHECK(EyesUnchanged());
+  CHECK(Rejected() == 0);
+  if (g_failures) DumpLog();
+}
+
+// Owner k = s whose byte is not p (the cross-check): nothing, no failure (the retail case).
+void CaseOwnerByteMismatchUnchanged() {
+  Scratch s("eyes_byte_mismatch");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP + 1, kHolder);
+  RunEyeWriter();
+  CHECK(EyesUnchanged());
+  CHECK(Rejected() == 0);
+  if (g_failures) DumpLog();
+}
+
+// Review M2 edges of s (< kEyeOwners): s = 3 (owner 3, the last) applied; s = 4 refused and counted, even with a
+// registered eyes model on an owner whose byte is p. (Replaces match_on_last_owner_applied: s = 3 is the last owner.)
+void CaseSlotEdges() {
+  Scratch s("eyes_slot_edges");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  const uint32_t last = eyes::kEyeOwners - 1;
+  CHECK(last == 3);
+  SetEyeGuest(kEyeP, last);
+  SetOwner(last, kEyeP, kHolder);
+  RunEyeWriter(kEyeP, last);
+  CHECK(EyesCorrected(kEyesA));
+  CHECK(Rejected() == 0);
+  SetEyeGuest(kEyeP, last + 1);  // slot 4's pivot pointer set to the table: only the bound refuses it
+  RunEyeWriter(kEyeP, last + 1);
   CHECK(EyesUnchanged());
   CHECK(Rejected() == 1);
   if (g_failures) DumpLog();
 }
 
-void CaseMatchOnLastOwnerApplied() {
-  Scratch s("eyes_last_owner");
+// Review M2 edges of p (< 4): p = 3 applied, p = 4 refused and counted (owner s with byte p and an eyes model).
+void CasePlayerEdges() {
+  Scratch s("eyes_player_edges");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  SetEyeGuest(3);
+  SetOwner(kEyeS, 3, kHolder);
+  RunEyeWriter(3);
+  CHECK(EyesCorrected(kEyesA, 3));
+  CHECK(Rejected() == 0);
+  SetEyeGuest(4);
+  SetOwner(kEyeS, 4, kHolder);
+  RunEyeWriter(4);
+  CHECK(EyesUnchanged(4));
+  CHECK(Rejected() == 1);
+  if (g_failures) DumpLog();
+}
+
+// Review M2 edges of the pivot table pointer: inside the image [kImageBegin, kImageEnd - kPivotTableBytes] applied; one
+// below the lowest and one above the highest refused and counted.
+void CasePivotPointerEdges() {
+  Scratch s("eyes_pointer_edges");
   const Hash h = BuildResource();
   bool threw;
   const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
   CHECK(!threw && r.loaded == 1);
   Bind(kModel);
   SetEyeGuest();
-  SetOwner(eyes::kEyeOwners - 1, kEyeP, kHolder);
+  SetOwner(kEyeS, kEyeP, kHolder);
+  const uint32_t lowest = eyes::kImageBegin, highest = eyes::kImageEnd - eyes::kPivotTableBytes;
+  CHECK(lowest == 0x82000000u && highest == 0x835FFE70u);
+  auto run_with = [&](uint32_t table, bool write_rows) {
+    Put32(eyes::kPivotPointers + kEyeS * 4, table);
+    if (write_rows)
+      for (uint32_t j = 0; j < 3; ++j) {
+        PutF(table + eyes::kPivotRows[0] + 4 * j, kRow17[j]);
+        PutF(table + eyes::kPivotRows[1] + 4 * j, kRow21[j]);
+      }
+    if (!write_rows) g_eye_writer_table_override = kPivotTable;  // the stand-in reads committed rows
+    RunEyeWriter();
+    g_eye_writer_table_override = 0;
+  };
+  run_with(lowest, true);
+  CHECK(EyesCorrected(kEyesA));
+  run_with(highest, true);
+  CHECK(EyesCorrected(kEyesA));
+  CHECK(Rejected() == 0);
+  run_with(lowest - 1, false);
+  CHECK(EyesUnchanged());
+  CHECK(Rejected() == 1);
+  run_with(highest + 1, false);
+  CHECK(EyesUnchanged());
+  CHECK(Rejected() == 2);
+  if (g_failures) DumpLog();
+}
+
+// Review M3: the candidate's `ready` and resource conjuncts. Inside an open binding scope (registered, not ready):
+// unchanged; after the scope ends with r3 = 1: applied (positive control). A bound model whose resource word then
+// changes: unchanged.
+void CaseOpenBindingUnchanged() {
+  Scratch s("eyes_open_binding");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP, kHolder);
+  Put32(kModel, kResource);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, Guest(), kModel, kResource);
+    RunEyeWriter();
+    CHECK(EyesUnchanged());
+    ctx.r3.u64 = 1;
+  }
+  CHECK(CountLines("DOA2U surface bound: model=00200000") == 1);
   RunEyeWriter();
   CHECK(EyesCorrected(kEyesA));
+  CHECK(Rejected() == 0);
+  if (g_failures) DumpLog();
+}
+
+void CaseResourceWordChangedUnchanged() {
+  Scratch s("eyes_resource_changed");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP, kHolder);
+  Put32(kModel, kResource2);  // the model object now names another resource
+  RunEyeWriter();
+  CHECK(EyesUnchanged());
   CHECK(Rejected() == 0);
   if (g_failures) DumpLog();
 }
@@ -1657,7 +1793,7 @@ void CaseWrapperKeepsRegisters() {
   CHECK(!threw && r.loaded == 1);
   Bind(kModel);
   SetEyeGuest();
-  SetOwner(1, kEyeP, kHolder);
+  SetOwner(kEyeS, kEyeP,kHolder);
   const PPCContext after = RunEyeWriter();
   CHECK(EyesCorrected(kEyesA));  // positive control: the correction ran after the body
   CHECK(after.r3.u64 == kClobber + 3 && after.r4.u64 == kClobber + 4 && after.r5.u64 == kClobber + 5);
@@ -1724,7 +1860,7 @@ void CaseEyesExceptionCaught() {
   CHECK(!threw && r.loaded == 1);
   Bind(kModel);
   SetEyeGuest();
-  SetOwner(1, kEyeP, kHolder);
+  SetOwner(kEyeS, kEyeP,kHolder);
   Put32(eyes::kPivotPointers + kEyeS * 4, 0);  // the slot's pivot table pointer is null: the runtime's check throws
   bool escaped = false;
   try {
@@ -1773,8 +1909,13 @@ const Case kCases[] = {
     {"eyes_on_part_1_applied", CaseEyesOnPart1Applied},
     {"unregistered_model_unchanged", CaseUnregisteredModelUnchanged},
     {"both_parts_with_eyes_unchanged_and_counted", CaseBothPartsWithEyesUnchangedAndCounted},
-    {"two_owners_match_unchanged_and_counted", CaseTwoOwnersMatchUnchangedAndCounted},
-    {"match_on_last_owner_applied", CaseMatchOnLastOwnerApplied},
+    {"stale_owner_ignored", CaseStaleOwnerIgnored},
+    {"owner_byte_mismatch_unchanged", CaseOwnerByteMismatchUnchanged},
+    {"slot_edges", CaseSlotEdges},
+    {"player_edges", CasePlayerEdges},
+    {"pivot_pointer_edges", CasePivotPointerEdges},
+    {"open_binding_unchanged", CaseOpenBindingUnchanged},
+    {"resource_word_changed_unchanged", CaseResourceWordChangedUnchanged},
     {"wrapper_keeps_registers", CaseWrapperKeepsRegisters},
     {"bad_eyes_file_refuses_package", CaseBadEyesFileRefusesPackage},
     {"same_model_different_eyes_refused", CaseSameModelDifferentEyesRefused},
