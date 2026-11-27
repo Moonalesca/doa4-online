@@ -51,9 +51,10 @@ def cbc_encrypt(key, data):
     return bytes(out)
 
 
-def build_xex(parts, enc=1, comp=1, magic=b"XEX2", with_ffi=True, session=SESSION, base=BASE):
-    """parts: [(data bytes, zero_size)]. The data parts are concatenated and encrypted as ONE CBC stream."""
-    pe_off, sec_off, ffi = 0x1000, 0x200, 0x40
+def build_xex(parts, enc=1, comp=1, magic=b"XEX2", with_ffi=True, session=SESSION, base=BASE, sec_off=0x200):
+    """parts: [(data bytes, zero_size)]. The data parts are concatenated and encrypted as ONE CBC stream.
+    A sec_off whose +0x150..+0x160 runs past pe_off leaves the wrapped session key out (a short key)."""
+    pe_off, ffi = 0x1000, 0x40
     hdr = bytearray(pe_off)
     hdr[0:4] = magic
     opts = [(0x10201, base)]
@@ -66,7 +67,8 @@ def build_xex(parts, enc=1, comp=1, magic=b"XEX2", with_ffi=True, session=SESSIO
     for i, (d, z) in enumerate(parts):
         struct.pack_into(">II", hdr, ffi + 8 + 8 * i, len(d), z)
     struct.pack_into(">I", hdr, sec_off + 0x110, base)
-    hdr[sec_off + 0x150:sec_off + 0x160] = aes128.AES128(xex.RETAIL_KEY).encrypt_block(session)
+    if sec_off + 0x160 <= pe_off:
+        hdr[sec_off + 0x150:sec_off + 0x160] = aes128.AES128(xex.RETAIL_KEY).encrypt_block(session)
     body = b"".join(d for d, _ in parts)
     body += bytes(-len(body) % 16)
     if enc == 1:
@@ -180,7 +182,10 @@ SEC_DATA = [rng_bytes(70 + i, n) for i, n in enumerate((0x300, 0x200, 0x100))]
 SEC_OFF = [0x1000, 0x1400, 0x1800]
 
 
-def build_xbe(media=0x202, region=3, version=1, corrupt_section=None):
+def build_xbe(media=0x202, region=3, version=1, corrupt_section=None, cert_addr=None, section2_flags=0,
+              gap_flip=False):
+    """cert_addr overrides the certificate address field; section2_flags changes a section header field outside its
+    digest; gap_flip changes one byte between section 0's and section 1's raw data (outside every span and digest)."""
     raw = bytearray(rng_bytes(60, 0x2000))
     sec_tab = CERT_OFF + CERT_SIZE
     names_off = sec_tab + 56 * len(SEC_NAMES)
@@ -199,8 +204,14 @@ def build_xbe(media=0x202, region=3, version=1, corrupt_section=None):
         struct.pack_into("<9I", raw, h, 0, XBE_BASE + off, len(data), off, len(data), XBE_BASE + name_at, 0, 0, 0)
         raw[h + 36:h + 56] = hashlib.sha1(struct.pack("<I", len(data)) + data).digest()
         raw[off:off + len(data)] = data
+        if i == 2:
+            struct.pack_into("<I", raw, h, section2_flags)
     if corrupt_section is not None:
         raw[SEC_OFF[corrupt_section] + 5] ^= 0xFF
+    if gap_flip:
+        raw[0x1350] ^= 0xFF
+    if cert_addr is not None:
+        struct.pack_into("<I", raw, 0x118, cert_addr)
     return bytes(raw)
 
 
@@ -279,6 +290,13 @@ class XexTests(TempCase):
         path = self.write("ok/default.xex", build_xex(PARTS))
         self.assertEqual(xex.read_ranges(path, [(BASE + 0x100, 0x28)]), [IMAGE[0x100:0x128]])
 
+    def test_xex_malformed_headers_refused(self):
+        # fix round 1 (m2, m3): each malformed header raises ImportRefused with its own reason, never a raw error
+        self.refused(b"XEX2" + bytes(8), "too short for an XEX2 header")                     # a 12-byte file
+        self.refused(build_xex(PARTS)[:0x100], "XEX2 header truncated (PE offset 0x1000")  # pe_off past the end
+        self.refused(build_xex(PARTS, sec_off=0x1000 - 0x148), "session key truncated")    # +0x150 past pe_off
+        self.refused(build_xex(PARTS)[:-0x30], "body truncated", [(BASE + 0xA8, 0x50)])    # block 3 past the body
+
 
 class AfsTests(TempCase):
     def test_afs_entry_read(self):
@@ -293,6 +311,21 @@ class AfsTests(TempCase):
         with self.assertRaises(ImportRefused) as cm:
             afs.read_entry(bad, 1)
         self.assertIn("not an AFS archive", cm.exception.reason)
+
+    def test_afs_entry_bounds_refused(self):
+        # fix round 1 (m2, m5): an entry past the end of the file, and a size other than the caller's, are refused
+        # before the entry is read
+        entries = [rng_bytes(80 + i, n) for i, n in enumerate((0x10, 0x900, 0x31))]
+        whole = build_afs(entries, order=[0, 1, 2])
+        short = self.write("short.afs", whole[:-0x800 + 0x10])  # entry 2 (last in the file) loses its tail
+        with self.assertRaises(ImportRefused) as cm:
+            afs.read_entry(short, 2)
+        self.assertIn("entry 2 truncated", cm.exception.reason)
+        path = self.write("ok.afs", whole)
+        self.assertEqual(afs.read_entry(path, 1, max_size=0x900), entries[1])
+        with self.assertRaises(ImportRefused) as cm:
+            afs.read_entry(path, 1, max_size=0x8FF)
+        self.assertIn("entry 1 is 0x900 bytes, expected 0x8FF", cm.exception.reason)
 
 
 class TemplateTests(TempCase):
@@ -367,6 +400,29 @@ class TemplateTests(TempCase):
                 self.assertEqual(self.snapshot(data), before)
                 shutil.rmtree(game)
 
+    def test_templates_rename_failure_names_replaced(self):
+        # fix round 1 (m1, N8): a directory squatting on the fifth name stops the renames; the refusal names the four
+        # files already replaced and no temp file is left
+        game, pins, expected, _ = self.make_game()
+        data = os.path.join(self.tmp, "data")
+        self.write("data/native-82c2b2b0.bin/squat.txt", b"a folder in the way")
+        with self.assertRaises(ImportRefused) as cm:
+            templates.derive_templates(game, data, pins=pins, template_map=template_map(expected))
+        self.assertIn("native-82c2b2b0.bin", str(cm.exception))
+        self.assertIn("already replaced: model-template.tpr, native-8216f2a4.bin, native-822a9fbc.bin, "
+                      "native-822aab6c.bin (", cm.exception.reason)
+        self.assertEqual([n for n in os.listdir(data) if ".tmp" in n], [])
+
+    def test_templates_entry_size_checked_before_read(self):
+        # fix round 1 (m5): the tpr's size comes from the map, so a table size other than the map's is refused
+        game, pins, expected, _ = self.make_game()
+        tmap = template_map(expected)
+        tmap["files"][0]["size"] = len(TPR) - 1
+        with self.assertRaises(ImportRefused) as cm:
+            templates.derive_templates(game, os.path.join(self.tmp, "data"), pins=pins, template_map=tmap)
+        self.assertIn("entry 2 is 0x123 bytes, expected 0x122", cm.exception.reason)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "data")))
+
     def test_xex_not_pinned_refused(self):
         game, pins, expected, sha = self.make_game(pinned=False)
         with self.assertRaises(ImportRefused) as cm:
@@ -413,7 +469,7 @@ class Doa2uTests(TempCase):
         xbe = self.write("g/DOA2.xbe", PINNED_XBE)
         work = os.path.join(self.tmp, "work")
         self.same(self.check(folder, work), xbe)
-        self.assertFalse(os.path.exists(work) and os.listdir(work))
+        self.assertFalse(os.path.exists(work))
 
     def test_xbe_cert_region_restored(self):
         folder = self.disc("g")
@@ -445,7 +501,77 @@ class Doa2uTests(TempCase):
         self.assertIn("version", cm.exception.reason)
         self.assertNotIn("media", cm.exception.reason)
         self.assertNotIn("region", cm.exception.reason)
-        self.assertFalse(os.path.exists(work) and os.listdir(work))
+        self.assertFalse(os.path.exists(work))  # S5: the work_dir this call created is gone too
+
+    # ---- fix round 1 (m1-m4, m6)
+    def refused_xbe(self, xbe_bytes, reason, work=None):
+        folder = self.disc("f")
+        src = self.write("f/DOA2.xbe", xbe_bytes)
+        work = work or os.path.join(self.tmp, "work")
+        with self.assertRaises(ImportRefused) as cm:
+            self.check(folder, work)
+        self.assertIn(reason, cm.exception.reason)
+        self.assertEqual(self.read(src), xbe_bytes)
+        return cm.exception, folder, work
+
+    def test_xbe_refusal_keeps_older_copy(self):  # N5
+        work = os.path.join(self.tmp, "work")
+        self.write("work/DOA2.xbe", b"an older copy")
+        before = self.snapshot(work)
+        self.refused_xbe(build_xbe(USER_MEDIA, USER_REGION, version=2), "certificate version", work)
+        self.assertEqual(self.snapshot(work), before)
+
+    def test_xbe_outside_named_fields_refused(self):  # S4's text
+        _, _, work = self.refused_xbe(build_xbe(gap_flip=True), "differs from the supported DOA2U build outside the "
+                                                                 "named fields")
+        self.assertFalse(os.path.exists(work))
+
+    def test_xbe_section_header_named_from_player_file(self):  # Q10.9: the table holds 'section <i>' only
+        e, _, _ = self.refused_xbe(build_xbe(USER_MEDIA, USER_REGION, section2_flags=1), "in section 2 DOLBY")
+        self.assertTrue(e.reason.endswith("section 2 DOLBY"))
+
+    def test_xbe_unreadable_refused(self):
+        _, _, work = self.refused_xbe(PINNED_XBE[:0x200], "not a readable XBE")
+        self.assertFalse(os.path.exists(work))
+
+    def test_xbe_cert_outside_file_refused(self):
+        _, _, work = self.refused_xbe(build_xbe(USER_MEDIA, USER_REGION, cert_addr=XBE_BASE + 0x3000),
+                                      "certificate at 0x3000 lies outside the file")
+        self.assertFalse(os.path.exists(work))
+
+    def test_xbe_work_dir_is_search_folder_refused(self):  # m4 (Q10.8)
+        folder = self.disc("root/g")
+        user = build_xbe(USER_MEDIA, USER_REGION)
+        src = self.write("root/g/DOA2.xbe", user)
+        for work in (folder, os.path.join(folder, "."), os.path.join(self.tmp, "root"), self.tmp, folder.upper()):
+            with self.subTest(work=work):
+                with self.assertRaises(ImportRefused) as cm:
+                    self.check(folder, work)
+                self.assertIn("is a folder the DOA2U executable is searched in", cm.exception.reason)
+                self.assertEqual(self.read(src), user)
+                self.assertEqual(sorted(os.listdir(folder)), ["DOA2.xbe", "datadvd.afs", "datahdd.afs",
+                                                              "datahdd2.afs"])
+
+    @unittest.skipUnless(os.name == "nt", "a Windows directory junction")
+    def test_xbe_work_dir_junction_to_search_folder_refused(self):  # m4: the guard resolves links (realpath)
+        import _winapi
+        folder = self.disc("root/g")
+        user = build_xbe(USER_MEDIA, USER_REGION)
+        src = self.write("root/g/DOA2.xbe", user)
+        link = os.path.join(self.tmp, "link")
+        _winapi.CreateJunction(folder, link)
+        self.addCleanup(os.rmdir, link)  # removes the junction only (runs before the folder's rmtree)
+        with self.assertRaises(ImportRefused) as cm:
+            self.check(folder, link)
+        self.assertIn("is a folder the DOA2U executable is searched in", cm.exception.reason)
+        self.assertEqual(self.read(src), user)
+
+    def test_xbe_copy_write_failure_refused(self):  # m3: OSError around the copy write
+        work = os.path.join(self.tmp, "work")
+        self.write("work/DOA2.xbe/squat.txt", b"a folder in the way")
+        self.refused_xbe(build_xbe(USER_MEDIA, USER_REGION), "could not write the restored copy", work)
+        self.assertEqual(os.listdir(work), ["DOA2.xbe"])
+        self.assertEqual(os.listdir(os.path.join(work, "DOA2.xbe")), ["squat.txt"])
 
     def test_xbe_section_digest_bad_refused(self):
         folder = self.disc("g")

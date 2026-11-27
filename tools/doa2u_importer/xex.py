@@ -29,11 +29,17 @@ class XexImage:
             head = f.read(0x18)
             if head[:4] != b"XEX2":
                 raise ImportRefused(path, "not an XEX2 file (magic %r)" % head[:4])
+            if len(head) < 0x18:
+                raise ImportRefused(path, "too short for an XEX2 header (%d bytes)" % len(head))
             self.pe_off, sec_off, nopt = struct.unpack_from(">I4xII", head, 8)
+            f.seek(0, os.SEEK_END)
+            file_size = f.tell()
+            if self.pe_off > file_size:  # never read a length the file grants itself past its own end
+                raise ImportRefused(path, "XEX2 header truncated (PE offset 0x%X, file 0x%X bytes)"
+                                    % (self.pe_off, file_size))
             f.seek(0)
             hdr = f.read(self.pe_off)
-            f.seek(0, os.SEEK_END)
-            self.body_len = (f.tell() - self.pe_off) // 16 * 16
+            self.body_len = (file_size - self.pe_off) // 16 * 16
         try:
             ffi = None
             for i in range(nopt):
@@ -54,6 +60,8 @@ class XexImage:
             wrapped = hdr[sec_off + 0x150:sec_off + 0x160]
         except struct.error:
             raise ImportRefused(path, "XEX2 header truncated")
+        if self.encryption == 1 and len(wrapped) != 16:
+            raise ImportRefused(path, "session key truncated (security info +0x150 lies past the header)")
         self.session = AES128(AES128(retail_key).decrypt_block(wrapped)) if self.encryption == 1 else None
         # segments: (image offset, data size, zero size, body offset)
         self.segments = []

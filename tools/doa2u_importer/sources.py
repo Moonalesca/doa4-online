@@ -15,13 +15,16 @@ DOA2U (check_doa2u), in this order:
    work_dir (temp file); when its SHA-256 equals the pin it is renamed to <work_dir>/DOA2.xbe and returned;
 5. else the copy is removed and its header spans are compared with the span table (made from the pinned build): the
    first span that differs, in file order, is named.
-Every refusal leaves work_dir as it was.
+Every refusal leaves work_dir as it was. A work_dir that is (or resolves to) one of the three search folders is refused
+before anything else (Q10.8), so the restored copy can never replace the player's own executable. Every malformed
+header is refused with a named reason (ImportRefused), never a raw struct/OS error.
 
 XBE header layout source: the xboxdevwiki XBE page (Caustik's XBE notes); checked on the player's DOA2.xbe by media and
 region at cert+0x9C/0xA0 = (0x400001FF, 7) and the certificate ending at 0x1EC (its size field).
 """
 import hashlib
 import os
+import re
 import struct
 
 from . import ImportRefused, load_data
@@ -161,8 +164,8 @@ def xbe_spans(raw):
     if csize > end:
         spans.append(("certificate extension", cert + end, csize - end))
     secs = sections(raw)
-    for i, name, h, _, _, _ in secs:
-        spans.append(("section %d %s" % (i, name), h, 56))
+    for i, _, h, _, _, _ in secs:
+        spans.append(("section %d" % i, h, 56))  # the name is read from the player's file at refusal time (Q10.9)
     table_end = (secs[-1][2] + 56) if secs else _u32(raw, 0x120) - _u32(raw, 0x104)
     headers = _u32(raw, 0x108)
     if headers > table_end:
@@ -200,6 +203,14 @@ def check_doa2u(folder, work_dir, xbe_sha256=None, span_table=None, restore=None
         restore = (pin["media"], pin["region"]) if restore is None else restore
     afs_folder = resolve_doa2u_folder(folder)
     xbe = find_xbe(afs_folder)
+    # Q10.8 (m4): the restored copy never lands where the player's executable is searched for, nor on that file.
+    parent = os.path.dirname(afs_folder)
+    searched = {_norm(d) for d in (afs_folder, parent, os.path.dirname(parent))}
+    if _norm(work_dir) in searched:
+        raise ImportRefused(work_dir, "is a folder the DOA2U executable is searched in; choose another work folder")
+    target = os.path.join(work_dir, "DOA2.xbe")
+    if _norm(target) == _norm(xbe):
+        raise ImportRefused(target, "is the player's own DOA2U executable; choose another work folder")
     if _sha256_file(xbe) == xbe_sha256:
         return xbe
     with open(xbe, "rb") as f:
@@ -207,17 +218,27 @@ def check_doa2u(folder, work_dir, xbe_sha256=None, span_table=None, restore=None
     try:
         bad = bad_section(raw)
         cert = cert_offset(raw)
+        if cert < 0 or cert + CERT_REGION + 4 > len(raw):
+            raise ImportRefused(xbe, "certificate at 0x%X lies outside the file (0x%X bytes)" % (cert, len(raw)))
+        if bad is not None:
+            raise ImportRefused(xbe, "section %d %s: digest does not match its bytes (the executable was changed)"
+                                % bad)
+        struct.pack_into("<I", raw, cert + CERT_MEDIA, restore[0])
+        struct.pack_into("<I", raw, cert + CERT_REGION, restore[1])
     except (struct.error, IndexError, ValueError):
         raise ImportRefused(xbe, "not a readable XBE (headers truncated)")
-    if bad is not None:
-        raise ImportRefused(xbe, "section %d %s: digest does not match its bytes (the executable was changed)" % bad)
-    struct.pack_into("<I", raw, cert + CERT_MEDIA, restore[0])
-    struct.pack_into("<I", raw, cert + CERT_REGION, restore[1])
     created = not os.path.isdir(work_dir)
-    os.makedirs(work_dir, exist_ok=True)
-    target = os.path.join(work_dir, "DOA2.xbe")
     temp = target + ".tmp%d" % os.getpid()
+
+    def undo():
+        """Leave work_dir as it was: the temp file goes, and so does a work_dir this call created."""
+        if os.path.exists(temp):
+            os.remove(temp)
+        if created and os.path.isdir(work_dir):
+            os.rmdir(work_dir)
+
     try:
+        os.makedirs(work_dir, exist_ok=True)
         with open(temp, "wb") as f:
             f.write(raw)
         if _sha256_file(temp) == xbe_sha256:
@@ -225,14 +246,21 @@ def check_doa2u(folder, work_dir, xbe_sha256=None, span_table=None, restore=None
             return target
         with open(temp, "rb") as f:
             copy = f.read()
-    finally:
-        if os.path.exists(temp):
-            os.remove(temp)
-    if created:
-        os.rmdir(work_dir)
+    except OSError as e:
+        undo()
+        raise ImportRefused(target, "could not write the restored copy (%s)" % e)
+    undo()
     if span_table is None:
         span_table = load_data("xbe_spans.json")["spans"]
     name = first_differing_span(copy, span_table)
     if name is None:
         raise ImportRefused(xbe, "differs from the supported DOA2U build outside the named fields")
+    m = re.match(r"section (\d+)$", name)
+    if m:  # the table holds 'section <i>'; the name comes from the player's own file
+        names = {i: nm for i, nm, _, _, _, _ in sections(copy)}
+        name = "section %s %s" % (m.group(1), names.get(int(m.group(1)), "?"))
     raise ImportRefused(xbe, "differs from the supported DOA2U build in " + name)
+
+
+def _norm(path):
+    return os.path.normcase(os.path.realpath(os.path.abspath(path)))

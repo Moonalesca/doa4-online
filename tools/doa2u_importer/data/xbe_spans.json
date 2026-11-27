@@ -295,127 +295,127 @@
    "sha256": "a74b5b530edff5a831184f0ae96661190dd9d77955c50f81cb17c5573f584bb1"
   },
   {
-   "name": "section 0 .text",
+   "name": "section 0",
    "offset": 880,
    "size": 56,
    "sha256": "ba82fcfb327c8f48b3ab5a8bd595f0e298f27758bcc7ccb27a11beb825672b5e"
   },
   {
-   "name": "section 1 D3D",
+   "name": "section 1",
    "offset": 936,
    "size": 56,
    "sha256": "ebefdbce7fd25949aca97941743907cedb34b8de6f79aa4fd9e12a808975c6c3"
   },
   {
-   "name": "section 2 D3DX",
+   "name": "section 2",
    "offset": 992,
    "size": 56,
    "sha256": "29c87cf6774873b554b799252489860f74bb641fa81c7294ad9a4311f6a20112"
   },
   {
-   "name": "section 3 XGRPH",
+   "name": "section 3",
    "offset": 1048,
    "size": 56,
    "sha256": "ddd5e35f456942fb11a4313fdf7d47a4a2033b5521c651283d7f37e6aa562fba"
   },
   {
-   "name": "section 4 DSOUND",
+   "name": "section 4",
    "offset": 1104,
    "size": 56,
    "sha256": "e2265b446f82ec9723b6f146810a15f7a66b3887c9bd3cdf96a209bf75cc9692"
   },
   {
-   "name": "section 5 XNET",
+   "name": "section 5",
    "offset": 1160,
    "size": 56,
    "sha256": "abd940246549a9a6810b6cfb79f9e36fe228a350a3487c1c54bca47b9c4c1042"
   },
   {
-   "name": "section 6 XONLINE",
+   "name": "section 6",
    "offset": 1216,
    "size": 56,
    "sha256": "9ec033206991bc5630f50f55034d9f6432e2ff92c21b384e6a7908de560135f8"
   },
   {
-   "name": "section 7 PSFD_I",
+   "name": "section 7",
    "offset": 1272,
    "size": 56,
    "sha256": "1ab577120e95766134304628dabd2c7538be8f8a99467d87c97aaa1e622ef279"
   },
   {
-   "name": "section 8 PSFD_B",
+   "name": "section 8",
    "offset": 1328,
    "size": 56,
    "sha256": "86e57370b4ca72becd8b63e06d35e3551447fd24d8bebea5e4a939748b4dcbac"
   },
   {
-   "name": "section 9 PSFD_P",
+   "name": "section 9",
    "offset": 1384,
    "size": 56,
    "sha256": "fd6cac43d9f37e68c4ac41f7343de5f24b3235759410ffd79c62e56587cbef90"
   },
   {
-   "name": "section 10 PSFD00",
+   "name": "section 10",
    "offset": 1440,
    "size": 56,
    "sha256": "33d3e9915044d6453a5ae2f7bdfc0eaff139156c0001eea71c181929c3efba28"
   },
   {
-   "name": "section 11 XPP",
+   "name": "section 11",
    "offset": 1496,
    "size": 56,
    "sha256": "efa5bb6951f5c043bf16433df9a1ff8fada477f42cc9e338735db5cca49b99ae"
   },
   {
-   "name": "section 12 .rdata",
+   "name": "section 12",
    "offset": 1552,
    "size": 56,
    "sha256": "2c31b05a5678e5e406631ef11ccc9cb446d891253ed5065c961987e8e549fd6b"
   },
   {
-   "name": "section 13 .data",
+   "name": "section 13",
    "offset": 1608,
    "size": 56,
    "sha256": "7d92aa5f640131622453902cbabbaed76e81d37a300d49fa8dce50b2a0369984"
   },
   {
-   "name": "section 14 zressect",
+   "name": "section 14",
    "offset": 1664,
    "size": 56,
    "sha256": "ac4a93abc56848c450c3f7b2517bcbecdb78e6688cb9ba4b17c534ebd3efc7d2"
   },
   {
-   "name": "section 15 DOLBY",
+   "name": "section 15",
    "offset": 1720,
    "size": 56,
    "sha256": "2e08a24b215510d153a038ea411dbd6f17f471b730d8d1ec778e424479971769"
   },
   {
-   "name": "section 16 .data1",
+   "name": "section 16",
    "offset": 1776,
    "size": 56,
    "sha256": "e2894012b637a37bce1ff727534adb8a167cb6dbaa8a461c7af070eec5b3b0eb"
   },
   {
-   "name": "section 17 XON_RD",
+   "name": "section 17",
    "offset": 1832,
    "size": 56,
    "sha256": "b9235cee5640784947959fa4308ddd66fec880003e3c71710de27ccf4c4994d9"
   },
   {
-   "name": "section 18 $$XTIMAGE",
+   "name": "section 18",
    "offset": 1888,
    "size": 56,
    "sha256": "c6c5bad2a8bf887a496a799f1bef216e8f69aadc934edbfd24b8b129f5f8bea8"
   },
   {
-   "name": "section 19 $$XSIMAGE",
+   "name": "section 19",
    "offset": 1944,
    "size": 56,
    "sha256": "3e5c89c4b1d4971b8d648bbc349c6ef2a9300ca6fb2549b37ed1dde937336a18"
   },
   {
-   "name": "section 20 .XTLID",
+   "name": "section 20",
    "offset": 2000,
    "size": 56,
    "sha256": "b39cc6383fd69da1ed4084c072a5c53339539522cd312c0f83c023ed802094dc"

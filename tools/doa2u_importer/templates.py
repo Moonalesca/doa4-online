@@ -41,7 +41,7 @@ def build_templates(game, template_map):
         if "profiles" in f:
             data = rebase(native_bytes[f["name"]], f["profiles"][game["key"]]["relocations"])
         else:
-            data = afs_reader.read_entry(game["afs"], f["afs"]["entry"])
+            data = afs_reader.read_entry(game["afs"], f["afs"]["entry"], max_size=f["size"])
         out.append((f["name"], data))
     return out
 
