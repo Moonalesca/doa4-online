@@ -889,6 +889,8 @@ static void TestDefaultsUnchanged() {
               CHECK(v.show_restart == (restart_pending && !locks));
               CHECK(v.delay_enabled == !locks);
               CHECK_EQ(v.update_note, open ? "Disconnect from online play first." : "");
+              CHECK(v.release_notes_enabled == !open);  // the release notes button: offline only (covers lobby_open
+                                                         // false with a non-Offline lobby state, which Open() never builds)
               ++cases;
             }
           }
@@ -897,6 +899,74 @@ static void TestDefaultsUnchanged() {
     }
   }
   CHECK(cases == 2 * 7 * 2 * 2 * 2 * 2);
+}
+
+// "Read release notes" (menu-width and release-notes design): disabled during an online session, as Check for Updates is,
+// so a match never loses focus to a browser; enabled whenever the lobby is Offline (or was never opened) and no session
+// runs. Unlike Check for Updates, a running check does not disable it (the flag is not a copy of update_enabled).
+static void TestReleaseNotesButton() {
+  CHECK(Describe(In{}).release_notes_enabled);                          // no lobby yet
+  CHECK(Describe(Open(State::kOffline, false)).release_notes_enabled);  // a lobby that is Offline again
+  int disabled = 0;
+  for (State s : {State::kHosting, State::kConnecting, State::kConnected, State::kStarting, State::kRestarting,
+                  State::kInSession}) {
+    for (bool host : {false, true}) {
+      const View v = Describe(Open(s, host));
+      CHECK(!v.release_notes_enabled);
+      disabled += v.release_notes_enabled ? 0 : 1;
+    }
+  }
+  CHECK(disabled == 12);
+  In a;  // a session process with no lobby
+  a.in_session = true;
+  CHECK(!Describe(a).release_notes_enabled);
+  In u;  // a check is downloading: Check for Updates is disabled, the release notes are not
+  u.update_busy = true;
+  const View vu = Describe(u);
+  CHECK(vu.release_notes_enabled);
+  CHECK(!vu.update_enabled);
+}
+
+// The notes Draw shows unwrapped, each on its own line: the rows the menu's width must fit. event_line wraps within the
+// menu's width and is left out (the design's failure: the wrapped event sentence counted toward the width and pushed the
+// menu past the game window's right edge).
+static void TestUnwrappedNotes() {
+  View v;
+  v.status_line = "status";
+  v.suits_line = "suits";
+  v.event_line = "event";
+  v.router_line = "router";
+  v.delay_pick_line = "delay pick";
+  v.code_note = "code note";
+  v.hint = "hint";
+  v.version_line = "version";
+  v.diagnostics_line = "diagnostics";
+  v.display_note = "display note";
+  v.session_note = "session note";
+  v.update_note = "update note";
+  v.join_host_note = "join host note";
+  const std::vector<const std::string*> got = UnwrappedNotes(v);
+  const std::vector<const std::string*> want = {&v.diagnostics_line, &v.display_note,   &v.session_note,
+                                                &v.code_note,        &v.join_host_note, &v.delay_pick_line};
+  CHECK(got == want);  // the addresses, in this order
+  // the wrapped texts are never measured (R1.2: named one by one so the output says which one came back)
+  for (const std::string* wrapped : {&v.event_line, &v.status_line, &v.router_line, &v.suits_line, &v.hint,
+                                     &v.version_line}) {
+    bool found = false;
+    for (const std::string* t : got) found = found || t == wrapped;
+    if (found) std::printf("   wrapped text measured: [%s]\n", wrapped->c_str());
+    CHECK(!found);
+  }
+}
+
+// The release notes page: only an owner/name repo with [A-Za-z0-9._-] on both sides of its one '/' becomes a URL; anything
+// else gives "" (the button is then disabled), so nothing but a fixed https://github.com/<repo>/releases reaches the OS.
+static void TestReleasesPageUrl() {
+  CHECK_EQ(ReleasesPageUrl("dwreckgg/doa4-online"), "https://github.com/dwreckgg/doa4-online/releases");
+  CHECK_EQ(ReleasesPageUrl("a.b/c_d-1"), "https://github.com/a.b/c_d-1/releases");
+  for (const char* bad : {"", "dwreckgg", "/doa4", "dwreckgg/", "a/b/c", "a b/c", "a/b&calc", "a/b\"c", "https://x/y"}) {
+    CHECK_EQ(ReleasesPageUrl(bad), "");
+  }
 }
 
 // A code that arrives by the Paste buttons or Ctrl+V loses its whitespace (the user, 2026-11-11): spaces, tabs, line
@@ -946,6 +1016,9 @@ int main() {
   TestUpdaterRestartTextWins();
   TestSuitsImportEnabledOnlyOffline();
   TestDefaultsUnchanged();
+  TestReleaseNotesButton();
+  TestUnwrappedNotes();
+  TestReleasesPageUrl();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

@@ -295,7 +295,26 @@ static void TestMenuWidth() {
   CHECK(Near(MenuWindowWidth(600.0f, 8.0f, 14.0f, 2560.0f), 630.0f));  // a wide display changes nothing
 }
 
+// The menu's left edge after its minimum width grew past the game window's right edge (the menu-width design: "the
+// window is moved so its right edge stays inside the game window (left as needed), never past it"); nullopt leaves the
+// window where the player (or ImGui) put it. Every expected value is an exact float (controller ruling R1.3).
+static void TestMenuWindowXAfterWiden() {
+  // (x, last_w, last_min_w, new_min_w, display_w)
+  CHECK(!MenuWindowXAfterWiden(100, 600, 600, 600, 1280));      // a: no growth
+  CHECK(!MenuWindowXAfterWiden(100, 600, 600, 900, 1280));      // b: grew, still fits (1000 <= 1280)
+  CHECK(!MenuWindowXAfterWiden(380, 600, 600, 900, 1280));      // b2: grew to exactly the edge (1280)
+  CHECK(MenuWindowXAfterWiden(500, 600, 600, 900, 1280) == 380.0f);   // c: grew past the edge: right edge on it
+  CHECK(MenuWindowXAfterWiden(500, 600, 600, 1280, 1280) == 0.0f);    // d: as wide as the display: left edge 0
+  CHECK(!MenuWindowXAfterWiden(900, 600, 600, 600, 1280));      // e: the player put it past the edge, no growth
+  CHECK(!MenuWindowXAfterWiden(500, 1000, 600, 900, 1280));     // f: the player made it wider than the minimum
+  CHECK(MenuWindowXAfterWiden(500, 600, 600, 1300, 1280) == 0.0f);    // g: wider than the display (MenuWindowWidth
+                                                                      //    never returns that, a caller could)
+  CHECK(!MenuWindowXAfterWiden(900, 600, 600.7f, 600.7f, 1280));  // h: a fractional minimum ImGui kept as 600
+                                                                  //    (IM_TRUNC): no growth, no snap (F1)
+}
+
 int main() {
+  TestMenuWindowXAfterWiden();
   TestMenuWidth();
   TestNoticeLayout();
   TestRefreshText();
