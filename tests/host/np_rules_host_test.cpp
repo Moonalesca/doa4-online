@@ -1075,6 +1075,120 @@ static void TestRouterAdvice() {
 }
 
 // =====================================================================================================
+// Connect-failure cases: what the joiner's lobby heard in one attempt, and the host's unanswered-joiner text
+// (connect-failure sentences design, cases B, C, D and E; case A is ConnectTimeoutText, unchanged)
+// =====================================================================================================
+
+static void TestConnectCases() {
+  using rules::ConnectCase;
+  using rules::Nat;
+  Group("connect-failure cases: texts, the end choice, the address tests");
+  {
+    // the design's texts, exactly (the test's own copies; P = 7200)
+    const std::string other_port =
+        "The host's game answered from a different port than its code says: the host's router changes the port. The "
+        "host can turn on UPnP or NAT-PMP or forward UDP 7200 to their PC, or swap: you host, and the host joins with "
+        "your code.";
+    const std::string reach_no_answer =
+        "The host's game reaches you, but what your game sends does not reach the host: the host's router or firewall "
+        "drops it. The host can allow the game in Windows Firewall (Private AND Public networks), turn on UPnP or "
+        "NAT-PMP, or forward UDP 7200 to their PC.";
+    const std::string own_address =
+        "The code holds your own internet address: the host is on your network, or behind the same internet provider "
+        "address as you. On the same network the game finds the host by itself; if it does not, both players allow the "
+        "game in Windows Firewall (Private networks). On different networks behind one provider address, a direct "
+        "connection is not possible; relay arrives with lobbies.";
+    const std::string suffix = " (Your network changes ports per destination.)";
+    const std::string prefix = "Could not reach the host. ";
+    const Nat all_nat[] = {Nat::kNoAnswer, Nat::kOneAnswer, Nat::kCone, Nat::kSymmetric};
+    const ConnectCase all_cases[] = {ConnectCase::kNone, ConnectCase::kOtherPort, ConnectCase::kReachNoAnswer,
+                                     ConnectCase::kOwnAddress};
+
+    // ConnectCaseText: each case, exactly, for every NAT class that is not symmetric
+    for (const Nat n : {Nat::kNoAnswer, Nat::kOneAnswer, Nat::kCone}) {
+      CHECK(rules::ConnectCaseText(ConnectCase::kOtherPort, n, 7200) == other_port);
+      CHECK(rules::ConnectCaseText(ConnectCase::kReachNoAnswer, n, 7200) == reach_no_answer);
+      CHECK(rules::ConnectCaseText(ConnectCase::kOwnAddress, n, 7200) == own_address);
+    }
+    // the symmetric-NAT note goes on case C only (B and D never get it)
+    CHECK(rules::ConnectCaseText(ConnectCase::kReachNoAnswer, Nat::kSymmetric, 7200) == reach_no_answer + suffix);
+    CHECK(rules::ConnectCaseText(ConnectCase::kOtherPort, Nat::kSymmetric, 7200) == other_port);
+    CHECK(rules::ConnectCaseText(ConnectCase::kOwnAddress, Nat::kSymmetric, 7200) == own_address);
+    // kNone has no sentence, whatever the NAT
+    for (const Nat n : all_nat) CHECK(rules::ConnectCaseText(ConnectCase::kNone, n, 7200).empty());
+    // the port named is the one the code carries (a code outside 7200-7215 names its own)
+    for (const ConnectCase c : {ConnectCase::kOtherPort, ConnectCase::kReachNoAnswer}) {
+      const std::string t = rules::ConnectCaseText(c, Nat::kCone, 40123);
+      CHECK(Has(t, "forward UDP 40123 to their PC") && !Has(t, "7200"));
+    }
+
+    // FinalCase: all 8 combinations of the three flags, the expected case written out per row (B before C before D)
+    struct Row { bool other_port, reach_out, own_address; ConnectCase want; };
+    const Row rows[] = {
+        {false, false, false, ConnectCase::kNone},          {false, false, true, ConnectCase::kOwnAddress},
+        {false, true, false, ConnectCase::kReachNoAnswer},  {false, true, true, ConnectCase::kReachNoAnswer},
+        {true, false, false, ConnectCase::kOtherPort},      {true, false, true, ConnectCase::kOtherPort},
+        {true, true, false, ConnectCase::kOtherPort},       {true, true, true, ConnectCase::kOtherPort},
+    };
+    for (const Row& r : rows) {
+      rules::ConnectHeard h;
+      h.other_port = r.other_port;
+      h.reach_out = r.reach_out;
+      h.own_address = r.own_address;
+      CHECK(rules::FinalCase(h) == r.want);
+    }
+
+    // ConnectFailText: nothing heard -> case A, the connect-timeout text unchanged, for every NAT class
+    const rules::ConnectHeard none;
+    for (const Nat n : all_nat) CHECK(rules::ConnectFailText(none, n, 7200) == rules::ConnectTimeoutText(n, 7200));
+    rules::ConnectHeard all3;
+    all3.other_port = all3.reach_out = all3.own_address = true;
+    CHECK(rules::ConnectFailText(all3, Nat::kSymmetric, 7200) == prefix + other_port);  // B wins, and has no suffix
+    rules::ConnectHeard reach_only;
+    reach_only.reach_out = true;
+    CHECK(rules::ConnectFailText(reach_only, Nat::kSymmetric, 7200) == prefix + reach_no_answer + suffix);
+    rules::ConnectHeard own_only;
+    own_only.own_address = true;
+    CHECK(rules::ConnectFailText(own_only, Nat::kCone, 7200) == prefix + own_address);
+    // at a code's own port outside 7200-7215 (R1.8): the case text and case A both name that port
+    rules::ConnectHeard other_only;
+    other_only.other_port = true;
+    const std::string b_40123 = rules::ConnectFailText(other_only, Nat::kCone, 40123);
+    CHECK(Has(b_40123, "forward UDP 40123 to their PC") && !Has(b_40123, "7200"));
+    CHECK(rules::ConnectFailText(none, Nat::kCone, 40123) == rules::ConnectTimeoutText(Nat::kCone, 40123));
+
+    // HostOtherPort: the code's address on another port, and not a LAN answer
+    CHECK(rules::HostOtherPort(Ep(1, 2, 3, 4, 7201), Ep(1, 2, 3, 4, 7200), false));
+    CHECK(!rules::HostOtherPort(Ep(1, 2, 3, 4, 7200), Ep(1, 2, 3, 4, 7200), false));  // the same port: not case B
+    CHECK(!rules::HostOtherPort(Ep(1, 2, 3, 5, 7201), Ep(1, 2, 3, 4, 7200), false));  // another address
+    CHECK(!rules::HostOtherPort(Ep(1, 2, 3, 4, 7201), Ep(1, 2, 3, 4, 7200), true));   // a LAN answer
+    // OwnAddress: the joiner's mapped address equals the code's, ports ignored
+    CHECK(!rules::OwnAddress(std::nullopt, Ep(1, 2, 3, 4, 7200)));
+    CHECK(rules::OwnAddress(Ep(1, 2, 3, 4, 51234), Ep(1, 2, 3, 4, 7200)));
+    CHECK(!rules::OwnAddress(Ep(1, 2, 3, 5, 7200), Ep(1, 2, 3, 4, 7200)));
+
+    // the log words, and case E (the host's screen), exactly
+    CHECK(std::string(rules::ConnectCaseName(ConnectCase::kNone)) == "none");
+    CHECK(std::string(rules::ConnectCaseName(ConnectCase::kOtherPort)) == "other_port");
+    CHECK(std::string(rules::ConnectCaseName(ConnectCase::kReachNoAnswer)) == "reach_no_answer");
+    CHECK(std::string(rules::ConnectCaseName(ConnectCase::kOwnAddress)) == "own_address");
+    CHECK(std::string(rules::kUnansweredJoinerText) ==
+          "A player reached you, but your game's answers did not reach them: a router or firewall on the way drops them. "
+          "Ask them to allow the game in Windows Firewall (Private AND Public networks), turn off a VPN on your side, or "
+          "swap: they host, and you join with their code.");
+
+    // no address on screen: every case text at 7200 and 40123 (both NAT kinds), and case E
+    for (const uint16_t port : {uint16_t(7200), uint16_t(40123)})
+      for (const Nat n : {Nat::kCone, Nat::kSymmetric})
+        for (const ConnectCase c : all_cases) {
+          const std::string t = rules::ConnectCaseText(c, n, port);
+          CHECK((c == ConnectCase::kNone || !t.empty()) && !HoldsDottedQuad(t));
+        }
+    CHECK(!HoldsDottedQuad(rules::kUnansweredJoinerText));
+  }
+}
+
+// =====================================================================================================
 // Input delay and pacing
 // =====================================================================================================
 
@@ -1769,6 +1883,7 @@ int main(int argc, char** argv) {
   TestStun();
   TestNat();
   TestRouterAdvice();
+  TestConnectCases();
   TestDelayPacer();
   TestVersions();
   TestPickRelease();
