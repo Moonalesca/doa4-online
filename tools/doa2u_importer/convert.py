@@ -1,0 +1,369 @@
+"""The conversion driver (DOA2U phase 2, Part D, Task 11): runs the DOA4 Character Editor's own conversion
+(`_internal/worker.py --build`, third-party code, read-only here) once per DOA2U recipe and reports.
+
+Rules (plan Task 11, ledger Q11.1-Q11.6, s5_check B1-N5):
+- one `--build` per recipe, never a shared group run, at most 2 at once (catalog.py MAX_CONVERSIONS);
+- the command is build_import's (assets.py:115): `<engine>/_internal/python/python.exe -B <engine>/_internal/worker.py
+  --build <attempt>/recipe-input.json --output <attempt>/build`, with no -I; isolation comes from the environment as
+  runtime_environment() makes it (assets.py:15-26), plus DOA4_EDITOR_EXE and DOA4_EDITOR_CACHE; cwd = `_internal`,
+  no console window, stdout and stderr into `<attempt>/import.log` (assets.py:34-38);
+- recipe-input.json = the recipe record plus the four keys build_import adds (assets.py:108-111), with
+  source_executable = the path check_doa2u returned (ruled; build_import would pass the unrestored xbe);
+- every attempt gets a new folder `<cache>/<asset>-<n>-<uuid8>/`, refused unless it lies strictly under the cache and
+  does not exist yet (editor_paths.py:37-39; the worker makes `build` itself, worker.py:186);
+- ok = exit 0 AND build/runtime/package.json with upper_arm_frame "whole_arm" AND <target>.tpr, .cat and
+  doa2u-surface.bin (assets.py:119-121, catalog.py:172);
+- a failure is retried once in a fresh folder (P2.4 b, P3.3 c); a mismatch with the known copy is re-converted once and
+  then reported "differs from the known copy" and still written (design G8); at most 3 runs per recipe;
+- ein05 runs once: a failure is the named skip "ein05: skipped (known editor failure)" (Q11.3);
+- a timeout ends the whole process tree (taskkill /T /F) and counts as a failure.
+A worker crash is a recipe failure, never an exception out of the driver; refusals of the inputs are ImportRefused.
+"""
+import concurrent.futures
+import copy
+import hashlib
+import json
+import os
+import re
+import subprocess
+import time
+import uuid
+
+from . import ImportRefused, sources
+
+MAX_PARALLEL = 2
+EIN05 = "ein05"
+EIN05_SKIP = "ein05: skipped (known editor failure)"
+EIN05_PASSED = "ein05: converted (the known editor failure did not occur)"
+ARCHIVE_COSTUMES = ("hel09", "tin11")  # P2.4 c: real costumes outside the menu
+LEFT_OUT = "left out (not a costume, P2.4 c)"
+ARCHIVES = ("datadvd", "datahdd", "datahdd2")
+SAME = "same as the known copy"
+DIFFERS = "differs from the known copy"
+NO_KNOWN_COPY = "no known copy: comparison not made"
+LOG_TAIL = 15  # cli.py:28 prints the last 15 lines of a failing step's log
+DROP_ENV = ("PYTHONPATH", "PYTHONHOME", "DOA4_EDITOR_AFS_OWNER")
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_BIN = re.compile(r"runtime/doa2u-[^/]+\.bin\Z")
+
+
+# ---------------------------------------------------------------------------------------------------------- recipes
+def build_recipes(data_dir):
+    """(recipes, left_out): the 251 records of doa2u-recipes.json in file order, then the Archive recipes for hel09 and
+    tin11 built as catalog.source_models builds Archive groups (catalog.py:103-128); every other Archive pair is
+    listed in left_out."""
+    with open(os.path.join(data_dir, "doa2u-recipes.json"), encoding="utf-8") as f:
+        specs = json.load(f)
+    inventory_path = os.path.join(data_dir, "source-inventory.json")
+    with open(inventory_path, encoding="utf-8") as f:
+        inventory = json.load(f)
+    recipes = [copy.deepcopy(s) for s in specs]
+    left_out = []
+    built = set()
+    for character in sorted({s["source"]["character"] for s in specs}):
+        rows = sorted((s for s in specs if s["source"]["character"] == character),
+                      key=lambda s: (s["source"]["menu_costume"], s["source"].get("menu_variant", 1)))
+        prefixes = {s["source"]["asset"][:3] for s in rows}
+        used = {s["source"]["asset"] for s in rows}
+        pairs = {}
+        for item in inventory:
+            stem, _, suffix = item.get("name", "").rpartition(".")
+            if stem[:3] not in prefixes or suffix not in ("xpr", "cat") or stem in used:
+                continue
+            pairs.setdefault((item["archive"], stem), {})[suffix] = item
+        for (archive, asset), pair in sorted(pairs.items()):
+            if set(pair) != {"xpr", "cat"}:
+                continue
+            archive_name = os.path.splitext(os.path.basename(archive))[0]
+            if archive_name not in ARCHIVES:
+                continue
+            if asset not in ARCHIVE_COSTUMES:
+                left_out.append(dict(asset=asset, character=character, archive=archive_name, reason=LEFT_OUT))
+                continue
+            spec = copy.deepcopy(rows[0])
+            spec["source"] = dict(asset=asset, character=character, internal_index=None,
+                                  archive_entries=[dict(archive=ARCHIVES.index(archive_name),
+                                                        entry=pair[suffix]["index"]) for suffix in ("xpr", "cat")])
+            spec["visual_description"] = "%s from %s; not in the enabled costume menu." % (asset, archive_name)
+            recipes.append(spec)
+            built.add(asset)
+    missing = [a for a in ARCHIVE_COSTUMES if a not in built]
+    if missing:
+        raise ImportRefused(inventory_path, "has no archive pair for " + ", ".join(missing))
+    return recipes, left_out
+
+
+def recipe_input(spec, *, source_directory, game_dir, source_executable):
+    """The recipe record plus exactly the four keys build_import adds (assets.py:108-111), in its order."""
+    out = dict(copy.deepcopy(spec), source_directory=source_directory, upper_arm_frame="whole_arm")
+    out["game_directory"] = os.path.abspath(game_dir)
+    out["source_executable"] = os.path.abspath(source_executable)
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------- process
+def default_worker_command(python, worker_py):
+    """build_import's command prefix (assets.py:115); the driver appends --build and --output."""
+    return [python, "-B", worker_py]
+
+
+def worker_environment(base, *, editor_exe, cache_dir):
+    """runtime_environment() (assets.py:15-26) plus the editor's two keys. Names are matched case-insensitively,
+    as Windows reads them."""
+    env = {k: v for k, v in base.items()
+           if k.upper() not in DROP_ENV + ("DOA4_EDITOR_EXE", "DOA4_EDITOR_CACHE", "PYTHONNOUSERSITE", "PYTHONUTF8")}
+    env.update(DOA4_EDITOR_EXE=editor_exe, DOA4_EDITOR_CACHE=cache_dir, PYTHONNOUSERSITE="1", PYTHONUTF8="1")
+    return env
+
+
+def _attempt_dir(cache, asset, n):
+    return os.path.join(cache, "%s-%d-%s" % (asset, n, uuid.uuid4().hex[:8]))
+
+
+def check_attempt_dir(folder, cache):
+    """Refuse unless `folder` resolves strictly under `cache` and does not exist yet (editor_paths.py:37-39)."""
+    real, root = os.path.normcase(os.path.realpath(folder)), os.path.normcase(os.path.realpath(cache))
+    if real == root:
+        raise ImportRefused(folder, "is the cache folder itself")
+    try:
+        inside = os.path.commonpath([real, root]) == root
+    except ValueError:  # another drive
+        inside = False
+    if not inside:
+        raise ImportRefused(folder, "is not inside the cache folder " + cache)
+    if os.path.lexists(folder):
+        raise ImportRefused(folder, "already exists (each attempt needs a fresh folder)")
+
+
+def _end_tree(proc):
+    """End the worker and its native-probe grandchildren (killing python.exe alone leaves them running)."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    if proc.poll() is None:
+        proc.kill()
+    try:
+        proc.wait(30)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _log_tail(log):
+    try:
+        with open(log, "rb") as f:
+            text = f.read().decode("utf-8", "replace")
+    except OSError as e:
+        return "(import.log unreadable: %s)" % e
+    return "\n".join(text.splitlines()[-LOG_TAIL:])
+
+
+def _check_outputs(build, target):
+    runtime = os.path.join(build, "runtime")
+    package = os.path.join(runtime, "package.json")
+    if not os.path.isfile(package):
+        return "exit code 0 but %s is missing" % package
+    try:
+        with open(package, encoding="utf-8") as f:
+            frame = json.load(f).get("upper_arm_frame")
+    except (OSError, ValueError, AttributeError) as e:
+        return "%s does not parse (%s)" % (package, e)
+    if frame != "whole_arm":
+        return "package.json upper_arm_frame is %r, not 'whole_arm'" % (frame,)
+    for name in (target + ".tpr", target + ".cat", "doa2u-surface.bin"):
+        if not os.path.isfile(os.path.join(runtime, name)):
+            return "exit code 0 but %s is missing" % os.path.join(runtime, name)
+    return None
+
+
+def _run_attempt(job, n):
+    """One run in a fresh attempt folder: dict(folder, exit_code, seconds, reason) (reason None when ok)."""
+    started = time.monotonic()
+    folder = _attempt_dir(job["cache"], job["asset"], n)
+    run = dict(folder=folder, exit_code=None, seconds=0.0, reason=None, comparison=None)
+    try:
+        check_attempt_dir(folder, job["cache"])
+        os.makedirs(folder)
+        recipe_path = os.path.join(folder, "recipe-input.json")
+        with open(recipe_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(job["spec"], indent=2))
+    except (ImportRefused, OSError) as e:
+        run["reason"] = "could not prepare the attempt folder (%s)" % e
+        run["seconds"] = time.monotonic() - started
+        return run
+    build, log = os.path.join(folder, "build"), os.path.join(folder, "import.log")
+    argv = [*job["command"], "--build", recipe_path, "--output", build]
+    try:
+        with open(log, "wb") as out:
+            try:
+                proc = subprocess.Popen(argv, cwd=job["cwd"], env=job["env"], stdin=subprocess.DEVNULL, stdout=out,
+                                        stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
+            except OSError as e:
+                run["reason"] = "could not start the worker (%s)" % e
+            else:
+                try:
+                    run["exit_code"] = proc.wait(job["timeout"])
+                except subprocess.TimeoutExpired:
+                    _end_tree(proc)
+                    run["reason"] = "timeout after %g s" % job["timeout"]
+    except OSError as e:
+        run["reason"] = "could not write %s (%s)" % (log, e)
+    if run["reason"] is None:
+        if run["exit_code"] != 0:
+            run["reason"] = "worker exit code %d; last lines of %s:\n%s\n(step logs: %s)" % (
+                run["exit_code"], log, _log_tail(log), os.path.join(build, "logs"))
+        else:
+            run["reason"] = _check_outputs(build, job["target"])
+    run["seconds"] = time.monotonic() - started
+    return run
+
+
+# ------------------------------------------------------------------------------------------------------- comparison
+def load_expected(expected):
+    """{asset: {relative path: sha256}} from `expected`, or {} when it is None or absent (Q0.5)."""
+    if expected is None or not os.path.isfile(expected):
+        return {}
+    try:
+        with open(expected, encoding="utf-8") as f:
+            value = json.load(f)
+    except (OSError, ValueError) as e:
+        raise ImportRefused(expected, "the expected-hash list does not parse (%s)" % e)
+    if not isinstance(value, dict) or not all(isinstance(v, dict) for v in value.values()):
+        raise ImportRefused(expected, "the expected-hash list is not {asset: {path: sha256}}")
+    return value
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def output_files(build, target):
+    """{relative path: absolute path} of the files the library output uses: runtime/<target>.tpr, .cat and
+    runtime/doa2u-*.bin (Q11.4 as amended by S4). package.json and everything outside runtime/ are never in it."""
+    runtime = os.path.join(build, "runtime")
+    names = [n for n in (target + ".tpr", target + ".cat") if os.path.isfile(os.path.join(runtime, n))]
+    if os.path.isdir(runtime):
+        names += sorted(n for n in os.listdir(runtime)
+                        if _BIN.match("runtime/" + n) and os.path.isfile(os.path.join(runtime, n)))
+    return {"runtime/" + n: os.path.join(runtime, n) for n in names}
+
+
+def compare(build, target, listed):
+    """dict(result, differing, ignored) against one asset's list (None: no known copy)."""
+    if listed is None:
+        return dict(result=NO_KNOWN_COPY, differing=[], ignored=[])
+    keep = {"runtime/%s.tpr" % target, "runtime/%s.cat" % target}
+
+    def whitelisted(rel):
+        return rel in keep or bool(_BIN.match(rel))
+
+    actual = {rel: _sha256(path) for rel, path in output_files(build, target).items()}
+    ignored = sorted(rel for rel in listed if not whitelisted(rel))
+    paths = set(actual) | {rel for rel in listed if whitelisted(rel)}
+    differing = sorted(rel for rel in paths if actual.get(rel) != listed.get(rel))
+    return dict(result=DIFFERS if differing else SAME, differing=differing, ignored=ignored)
+
+
+# ----------------------------------------------------------------------------------------------------------- driver
+def _convert_one(job):
+    ein05 = job["asset"] == EIN05
+    failures_allowed, reconversions_allowed = (1, 0) if ein05 else (2, 1)
+    runs, failed, reconverted, chosen = [], 0, 0, None
+    while True:
+        run = _run_attempt(job, len(runs) + 1)
+        runs.append(run)
+        if run["reason"] is not None:
+            failed += 1
+            if failed < failures_allowed:
+                continue
+            break
+        build = os.path.join(run["folder"], "build")
+        run["comparison"] = compare(build, job["target"], job["listed"])
+        chosen = run
+        if run["comparison"]["result"] == DIFFERS and reconverted < reconversions_allowed:
+            reconverted += 1
+            continue
+        break
+    entry = dict(asset=job["asset"], character=job["character"], target=job["target"], status=None,
+                 attempts=len(runs), seconds=sum(r["seconds"] for r in runs), build=None, outputs={},
+                 comparison=None, reason=None, note=None, runs=runs)
+    if chosen is None:
+        if ein05:
+            entry.update(status="skipped", reason=EIN05_SKIP)
+        else:
+            entry.update(status="failed", reason="failed twice: " + "; ".join(
+                "attempt %d: %s" % (i, r["reason"]) for i, r in enumerate(runs, 1)))
+        return entry
+    build = os.path.join(chosen["folder"], "build")
+    entry.update(status="ok-differs" if chosen["comparison"]["result"] == DIFFERS else "ok", build=build,
+                 outputs=output_files(build, job["target"]), comparison=chosen["comparison"],
+                 note=EIN05_PASSED if ein05 else None)
+    return entry
+
+
+def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_executable, worker_command=None,
+            expected=None, max_parallel=MAX_PARALLEL, timeout=900, env=None, doa4_pins=None, left_out=None):
+    """Convert each recipe on its own; return the report (also written to <cache>/conversion-report.json).
+
+    source_executable is check_doa2u's return value. worker_command(python, worker_py) -> argv prefix (tests put the
+    fake in). expected: a path or None. env: the base environment (default os.environ). doa4_pins: check_doa4's pins
+    (default data/pins.json). left_out: build_recipes' second value, copied into the report."""
+    if not 1 <= max_parallel <= MAX_PARALLEL:
+        raise ImportRefused("max_parallel=%r" % (max_parallel,),
+                            "at most 2 conversions at once (the editor's MAX_CONVERSIONS)")
+    engine = os.path.abspath(engine_dir)
+    internal = os.path.join(engine, "_internal")
+    editor_exe = os.path.join(engine, "DOA4CharacterEditor.exe")
+    python = os.path.join(internal, "python", "python.exe")
+    worker_py = os.path.join(internal, "worker.py")
+    for path in (editor_exe, python, worker_py):
+        if not os.path.isfile(path):
+            raise ImportRefused(path, "not found in the editor engine folder")
+    sources.check_doa4(game_dir, doa4_pins)  # build_import identifies the game first (assets.py:106)
+    source_directory = sources.resolve_doa2u_folder(doa2u_dir)
+    if not os.path.isfile(source_executable):
+        raise ImportRefused(source_executable, "not found (pass the path check_doa2u returned)")
+    cache = os.path.abspath(cache_dir)
+    known = load_expected(expected)
+    run_env = worker_environment(os.environ if env is None else env, editor_exe=editor_exe, cache_dir=cache)
+    command = list((worker_command or default_worker_command)(python, worker_py))
+    jobs, seen = [], set()
+    for spec in recipes:
+        asset = spec["source"]["asset"]
+        if asset in seen:
+            raise ImportRefused(asset, "appears twice in the recipe list")
+        seen.add(asset)
+        check_attempt_dir(_attempt_dir(cache, asset, 1), cache)
+        jobs.append(dict(asset=asset, character=spec["source"]["character"], target=spec["target"]["asset"],
+                         spec=recipe_input(spec, source_directory=source_directory, game_dir=game_dir,
+                                           source_executable=source_executable),
+                         listed=known.get(asset), cache=cache, command=command, cwd=internal, env=run_env,
+                         timeout=timeout))
+    os.makedirs(cache, exist_ok=True)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_parallel) as pool:
+        entries = list(pool.map(_convert_one, jobs))
+    statuses = [e["status"] for e in entries]
+    per_character = {}
+    for e in entries:
+        if e["status"] in ("ok", "ok-differs"):
+            key = str(e["character"])
+            per_character[key] = per_character.get(key, 0) + 1
+    totals = dict(attempted=len(entries), ok=statuses.count("ok"), ok_differs=statuses.count("ok-differs"),
+                  failed=statuses.count("failed"), skipped=statuses.count("skipped"),
+                  costumes=statuses.count("ok") + statuses.count("ok-differs"), costumes_per_character=per_character,
+                  parts=None, underwear_bodies=None, knock_off_items=None, classified_by="Task 12")
+    report = dict(format=1, cache=cache, game_directory=os.path.abspath(game_dir), source_directory=source_directory,
+                  source_executable=os.path.abspath(source_executable), recipes=entries,
+                  left_out=list(left_out or []),
+                  skips=[dict(asset=e["asset"], reason=e["reason"]) for e in entries if e["status"] == "skipped"],
+                  failures=[dict(asset=e["asset"], reason=e["reason"]) for e in entries if e["status"] == "failed"],
+                  totals=totals)
+    path = os.path.join(cache, "conversion-report.json")
+    temp = path + ".tmp%d" % os.getpid()
+    with open(temp, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+    os.replace(temp, path)
+    return report

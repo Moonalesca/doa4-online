@@ -12,12 +12,14 @@ Run: py -3 -I tests/tools/test_doa2u_importer.py   (writes only under per-test t
 """
 import ast
 import hashlib
+import json
 import os
 import random
 import shutil
 import struct
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -650,6 +652,447 @@ class Doa2uTests(TempCase):
                     self.check(folder, os.path.join(self.tmp, "work"))
                 self.assertIn(name, str(cm.exception))
                 self.assertIn("not found", cm.exception.reason)
+
+
+# ------------------------------------------------------------------------------------------- conversion driver (Task 11)
+FAKE_WORKER = os.path.join(ROOT, "tests", "tools", "fake_doa2u_worker.py")
+EIN05_SKIP = "ein05: skipped (known editor failure)"
+SAME, DIFFERS, NO_COPY = "same as the known copy", "differs from the known copy", "no known copy: comparison not made"
+
+
+def _load_fake():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("fake_doa2u_worker", FAKE_WORKER)
+    module = importlib.util.module_from_spec(spec)
+    keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True  # no __pycache__ left in tests/tools
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = keep
+    return module
+
+
+fake = _load_fake()
+
+
+def recipe(asset, character, target, menu_costume=1, menu_variant=None, internal=0, twist=(5, 4), frame=None):
+    """A synthetic recipe record shaped like data/doa2u-recipes.json (keys from the Step 0 census)."""
+    source = dict(asset=asset, character=character, internal_index=internal, menu_costume=menu_costume,
+                  xpr_sha256="0" * 64, cat_sha256="1" * 64)
+    if menu_variant is not None:
+        source["menu_variant"] = menu_variant
+    spec = dict(source=source, target=dict(asset=target, character=character), target_twist_bytes=list(twist),
+                seams=False, visual_description="synthetic %s" % asset, diffuse_scale=0.5)
+    if frame is not None:
+        spec["upper_arm_frame"] = frame
+    return spec
+
+
+class ConvertTests(TempCase):
+    """The conversion driver over the fake worker; no test starts the editor."""
+
+    def setUp(self):
+        super().setUp()
+        import importlib
+        self.cv = importlib.import_module("tools.doa2u_importer.convert")
+        t = self.tmp
+        self.engine = os.path.join(t, "editor")
+        self.exe = self.write("editor/DOA4CharacterEditor.exe", b"exe")
+        self.python = self.write("editor/_internal/python/python.exe", b"python")
+        self.worker_py = self.write("editor/_internal/worker.py", b"worker")
+        self.game = os.path.join(t, "game")
+        xex_bytes = b"synthetic default.xex"
+        self.write("game/default.xex", xex_bytes)
+        self.write("game/chrtwo.afs", b"afs")
+        self.pins = {sha256(xex_bytes): dict(key="retail", label="DOA4 original", templates_verified=False)}
+        self.doa2u = os.path.join(t, "doa2u")
+        for name in ("datadvd.afs", "datahdd.afs", "datahdd2.afs"):
+            self.write("doa2u/DOA2/" + name, b"afs")
+        self.write("doa2u/DOA2/DOA2.xbe", b"unrestored xbe")
+        self.xbe = self.write("xbe/DOA2.xbe", b"restored xbe")
+        self.cache = os.path.join(t, "cache")
+        self.records = os.path.join(t, "records")
+        os.makedirs(self.records)
+        self.plan_path = os.path.join(t, "plan.json")
+        self.env = dict(os.environ, FAKE_D2U_RECORD=self.records, FAKE_D2U_PLAN=self.plan_path)
+        self.calls = []
+
+    def fake_command(self, python, worker_py):
+        self.calls.append((python, worker_py))
+        return [sys.executable, "-B", FAKE_WORKER]
+
+    def run_convert(self, recipes, plan=None, expected=None, **kw):
+        with open(self.plan_path, "w", encoding="utf-8") as f:
+            json.dump(plan or {}, f)
+        args = dict(engine_dir=self.engine, cache_dir=self.cache, game_dir=self.game, doa2u_dir=self.doa2u,
+                    source_executable=self.xbe, worker_command=self.fake_command, expected=expected, env=self.env,
+                    doa4_pins=self.pins, timeout=60)
+        args.update(kw)
+        return self.cv.convert(recipes, **args)
+
+    def recs(self, asset=None):
+        out = []
+        for name in sorted(os.listdir(self.records)):
+            if name.endswith(".json"):
+                with open(os.path.join(self.records, name), encoding="utf-8") as f:
+                    r = json.load(f)
+                if asset is None or r["asset"] == asset:
+                    out.append(r)
+        return sorted(out, key=lambda r: (r["asset"], r["attempt"]))
+
+    def entry(self, report, asset):
+        found = [e for e in report["recipes"] if e["asset"] == asset]
+        self.assertEqual(len(found), 1, asset)
+        return found[0]
+
+    def expected_list(self, asset, target, wrong=(), extra=None, drop=()):
+        listed = {"runtime/" + n: sha256(fake.content(asset, n)) for n in fake.runtime_names(target) if n not in drop}
+        for rel in wrong:
+            listed[rel] = "f" * 64
+        listed.update(extra or {})
+        path = os.path.join(self.tmp, "expected.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({asset: listed}, f)
+        return path
+
+    def fail_reason(self, run):
+        folder = run["folder"]
+        tail = "\n".join("fake step line %d" % i for i in range(6, 21))
+        return "worker exit code 1; last lines of %s:\n%s\n(step logs: %s)" % (
+            os.path.join(folder, "import.log"), tail, os.path.join(folder, "build", "logs"))
+
+    # --- the plan's four
+    def test_retry_once_then_report(self):
+        rep = self.run_convert([recipe("kas04", 5, "kas01"), recipe("gen03", 6, "gen00")],
+                               plan={"kas04": ["fail", "fail"]})
+        e = self.entry(rep, "kas04")
+        self.assertEqual((e["status"], e["attempts"]), ("failed", 2))
+        self.assertEqual(len(e["runs"]), 2)
+        self.assertNotEqual(e["runs"][0]["folder"], e["runs"][1]["folder"])
+        want = "failed twice: attempt 1: %s; attempt 2: %s" % (self.fail_reason(e["runs"][0]),
+                                                                 self.fail_reason(e["runs"][1]))
+        self.assertEqual(e["reason"], want)
+        self.assertEqual([r["exit_code"] for r in e["runs"]], [1, 1])
+        self.assertIn(dict(asset="kas04", reason=want), rep["failures"])
+        g = self.entry(rep, "gen03")
+        self.assertEqual((g["status"], g["attempts"]), ("ok", 1))
+        self.assertEqual(len(self.recs("kas04")), 2)
+
+    def test_hash_mismatch_reported_not_dropped(self):
+        exp = self.expected_list("kas04", "kas01", wrong=("runtime/kas01.tpr",))
+        rep = self.run_convert([recipe("kas04", 5, "kas01")], expected=exp)
+        e = self.entry(rep, "kas04")
+        self.assertEqual((e["status"], e["attempts"]), ("ok-differs", 2))
+        self.assertEqual(e["comparison"], dict(result=DIFFERS, differing=["runtime/kas01.tpr"], ignored=[]))
+        last = e["runs"][1]["folder"]
+        self.assertEqual(e["build"], os.path.join(last, "build"))
+        names = ["runtime/" + n for n in fake.runtime_names("kas01")]
+        self.assertEqual(sorted(e["outputs"]), sorted(names))
+        for rel, path in e["outputs"].items():
+            self.assertEqual(path, os.path.join(last, "build", *rel.split("/")))
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), fake.content("kas04", rel.split("/")[1]))
+        self.assertEqual(rep["totals"]["costumes"], 1)
+        self.assertEqual(rep["totals"]["ok_differs"], 1)
+
+    def test_hel09_tin11_included(self):
+        data = os.path.join(self.tmp, "data")
+        recs = [recipe("hel05", 7, "hel03", menu_costume=3, internal=5, twist=(3, 3)),
+                recipe("hel01", 7, "hel06", menu_costume=1, menu_variant=2, internal=1, twist=(4, 4)),
+                recipe("hel00", 7, "hel06", menu_costume=1, internal=0, twist=(5, 4)),
+                recipe("tin00", 1, "tin00", menu_costume=1, internal=0, twist=(6, 2))]
+        dvd, hdd = "original/DOA2/datadvd.afs", "original/DOA2/datahdd.afs"
+        inv = [dict(archive=dvd, index=176, name="hel09.xpr", size=1), dict(archive=dvd, index=177, name="hel09.cat", size=1),
+               dict(archive=hdd, index=10, name="helA0.xpr", size=1), dict(archive=hdd, index=11, name="helA0.cat", size=1),
+               dict(archive=dvd, index=1, name="hel00.xpr", size=1), dict(archive=dvd, index=2, name="hel00.cat", size=1),
+               dict(archive=dvd, index=3, name="helB0.xpr", size=1),
+               dict(archive="original/DOA2/other.afs", index=4, name="helC0.xpr", size=1),
+               dict(archive="original/DOA2/other.afs", index=5, name="helC0.cat", size=1),
+               dict(archive=dvd, index=174, name="tin11.xpr", size=1), dict(archive=dvd, index=175, name="tin11.cat", size=1),
+               dict(archive=dvd, index=9, name="zacA0.xpr", size=1), dict(archive=dvd, index=8, name="zacA0.cat", size=1)]
+        self.write("data/doa2u-recipes.json", json.dumps(recs).encode("utf-8"))
+        self.write("data/source-inventory.json", json.dumps(inv).encode("utf-8"))
+        got, left = self.cv.build_recipes(data)
+        self.assertEqual(got[:4], recs)
+        want_hel = json.loads(json.dumps(recs[2]))
+        want_hel["source"] = dict(asset="hel09", character=7, internal_index=None,
+                                  archive_entries=[dict(archive=0, entry=176), dict(archive=0, entry=177)])
+        want_hel["visual_description"] = "hel09 from datadvd; not in the enabled costume menu."
+        want_tin = json.loads(json.dumps(recs[3]))
+        want_tin["source"] = dict(asset="tin11", character=1, internal_index=None,
+                                  archive_entries=[dict(archive=0, entry=174), dict(archive=0, entry=175)])
+        want_tin["visual_description"] = "tin11 from datadvd; not in the enabled costume menu."
+        self.assertEqual(got[4:], [want_tin, want_hel])
+        self.assertEqual(left, [dict(asset="helA0", character=7, archive="datahdd",
+                                     reason="left out (not a costume, P2.4 c)")])
+        rep = self.run_convert(got, left_out=left)
+        self.assertEqual([(e["asset"], e["status"]) for e in rep["recipes"]],
+                         [(a, "ok") for a in ("hel05", "hel01", "hel00", "tin00", "tin11", "hel09")])
+        self.assertEqual(self.recs("hel09")[0]["recipe"]["target"], dict(asset="hel06", character=7))
+        self.assertEqual(rep["left_out"], left)
+
+    def test_ein05_skipped_named(self):
+        rep = self.run_convert([recipe("ein05", 3, "ein00"), recipe("kas04", 5, "kas01")],
+                               plan={"ein05": ["fail"]})
+        e = self.entry(rep, "ein05")
+        self.assertEqual((e["status"], e["attempts"], e["reason"]), ("skipped", 1, EIN05_SKIP))
+        self.assertEqual(rep["skips"], [dict(asset="ein05", reason=EIN05_SKIP)])
+        self.assertEqual(rep["failures"], [])
+        shutil.rmtree(self.records)
+        os.makedirs(self.records)
+        rep = self.run_convert([recipe("ein05", 3, "ein00")], cache_dir=os.path.join(self.tmp, "cache_b"))
+        e = self.entry(rep, "ein05")
+        self.assertEqual((e["status"], e["attempts"], e["reason"]), ("ok", 1, None))
+        self.assertEqual(e["note"], "ein05: converted (the known editor failure did not occur)")
+        self.assertEqual(rep["skips"], [])
+
+    # --- the brief's additions
+    def test_retry_succeeds_second_attempt(self):
+        rep = self.run_convert([recipe("kas04", 5, "kas01")], plan={"kas04": ["fail", "ok"]})
+        e = self.entry(rep, "kas04")
+        self.assertEqual((e["status"], e["attempts"], e["reason"]), ("ok", 2, None))
+        self.assertEqual(e["runs"][0]["reason"], self.fail_reason(e["runs"][0]))
+        self.assertIsNone(e["runs"][1]["reason"])
+        self.assertEqual(e["build"], os.path.join(e["runs"][1]["folder"], "build"))
+
+    def test_no_known_copy_said(self):
+        none = dict(result=NO_COPY, differing=[], ignored=[])
+        for i, exp in enumerate((None, os.path.join(self.tmp, "absent.json"),
+                                 self.expected_list("gen03", "gen00"))):
+            rep = self.run_convert([recipe("kas04", 5, "kas01")], expected=exp,
+                                   cache_dir=os.path.join(self.tmp, "c%d" % i))
+            e = self.entry(rep, "kas04")
+            self.assertEqual((e["status"], e["attempts"], e["comparison"]), ("ok", 1, none), exp)
+
+    def test_hash_compare_ignores_package_json(self):
+        exp = self.expected_list("kas04", "kas01", extra={"runtime/package.json": "e" * 64, "build.json": "d" * 64})
+        rep = self.run_convert([recipe("kas04", 5, "kas01")], expected=exp)
+        e = self.entry(rep, "kas04")
+        self.assertEqual((e["status"], e["attempts"]), ("ok", 1))
+        self.assertEqual(e["comparison"], dict(result=SAME, differing=[], ignored=["build.json", "runtime/package.json"]))
+
+    def test_hash_compare_extra_bin_differs(self):
+        exp = self.expected_list("kas04", "kas01")
+        rep = self.run_convert([recipe("kas04", 5, "kas01")], expected=exp, plan={"kas04": ["extra", "extra"]})
+        e = self.entry(rep, "kas04")
+        self.assertEqual((e["status"], e["attempts"]), ("ok-differs", 2))
+        self.assertEqual(e["comparison"]["differing"], ["runtime/doa2u-extra.bin"])
+        exp = self.expected_list("kas04", "kas01", extra={"runtime/doa2u-grids.bin": "c" * 64})
+        rep = self.run_convert([recipe("kas04", 5, "kas01")], expected=exp, cache_dir=os.path.join(self.tmp, "c2"))
+        e = self.entry(rep, "kas04")
+        self.assertEqual(e["status"], "ok-differs")
+        self.assertEqual(e["comparison"]["differing"], ["runtime/doa2u-grids.bin"])
+        exp = self.expected_list("kas04", "kas01", drop=("doa2u-chains.bin",))
+        rep = self.run_convert([recipe("kas04", 5, "kas01")], expected=exp, cache_dir=os.path.join(self.tmp, "c3"))
+        self.assertEqual(self.entry(rep, "kas04")["comparison"]["differing"], ["runtime/doa2u-chains.bin"])
+
+    def test_fail_then_differs_reconverted(self):
+        exp = self.expected_list("kas04", "kas01")
+        rep = self.run_convert([recipe("kas04", 5, "kas01")], expected=exp,
+                               plan={"kas04": ["fail", "differ", "differ", "ok"]})
+        e = self.entry(rep, "kas04")
+        self.assertEqual((e["status"], e["attempts"]), ("ok-differs", 3))
+        self.assertEqual(e["build"], os.path.join(e["runs"][2]["folder"], "build"))
+        self.assertEqual(len(self.recs("kas04")), 3)
+        with open(e["outputs"]["runtime/kas01.tpr"], "rb") as f:
+            self.assertEqual(f.read(), fake.content("kas04", "kas01.tpr", "differ3"))
+
+    def test_differs_then_matches(self):
+        exp = self.expected_list("kas04", "kas01")
+        rep = self.run_convert([recipe("kas04", 5, "kas01")], expected=exp, plan={"kas04": ["differ", "ok"]})
+        e = self.entry(rep, "kas04")
+        self.assertEqual((e["status"], e["attempts"]), ("ok", 2))
+        self.assertEqual(e["comparison"]["result"], SAME)
+        self.assertEqual(e["runs"][0]["comparison"]["differing"], ["runtime/kas01.tpr"])
+        self.assertEqual(e["build"], os.path.join(e["runs"][1]["folder"], "build"))
+
+    def test_env_and_command_line(self):
+        self.env["PYTHONPATH"] = os.path.join(self.tmp, "nopath")
+        self.env["PythonHome"] = os.path.join(self.tmp, "nohome")
+        self.env["pythonutf8"] = "0"
+        self.env["TEMP"] = self.env["TMP"] = os.path.join(self.tmp, "privtemp")
+        rep = self.run_convert([recipe("kas04", 5, "kas01")])
+        e = self.entry(rep, "kas04")
+        self.assertEqual(e["status"], "ok", e.get("reason"))
+        internal = os.path.join(self.engine, "_internal")
+        self.assertEqual(self.calls, [(self.python, self.worker_py)])
+        self.assertEqual(self.cv.default_worker_command(self.python, self.worker_py), [self.python, "-B", self.worker_py])
+        (r,) = self.recs("kas04")
+        folder = e["runs"][0]["folder"]
+        self.assertEqual(r["argv"], [FAKE_WORKER, "--build", os.path.join(folder, "recipe-input.json"),
+                                     "--output", os.path.join(folder, "build")])
+        self.assertEqual(os.path.normcase(r["cwd"]), os.path.normcase(internal))
+        self.assertEqual(r["env"], dict(DOA4_EDITOR_EXE=self.exe, DOA4_EDITOR_CACHE=os.path.abspath(self.cache),
+                                        PYTHONNOUSERSITE="1", PYTHONUTF8="1", PYTHONPATH=None, PYTHONHOME=None,
+                                        DOA4_EDITOR_AFS_OWNER=None, TEMP=self.env["TEMP"], TMP=self.env["TMP"]))
+        self.assertEqual((r["flags"]["utf8_mode"], r["flags"]["no_user_site"], r["flags"]["isolated"]), (1, 1, 0))
+
+    def test_recipe_input_keys(self):
+        rec = recipe("kas04", 5, "kas01", frame="raw")
+        before = json.loads(json.dumps(rec))
+        rep = self.run_convert([rec])
+        e = self.entry(rep, "kas04")
+        self.assertEqual(rec, before)
+        (r,) = self.recs("kas04")
+        want = dict(before, source_directory=os.path.join(self.doa2u, "DOA2"), upper_arm_frame="whole_arm")
+        want["game_directory"] = os.path.abspath(self.game)
+        want["source_executable"] = os.path.abspath(self.xbe)
+        self.assertEqual(r["recipe"], want)
+        self.assertNotEqual(want["source_executable"], sources.find_xbe(os.path.join(self.doa2u, "DOA2")))
+        # the bytes build_import writes: Path.write_text(json.dumps(spec, indent=2), encoding='utf-8') (assets.py:113)
+        import pathlib
+        ref = pathlib.Path(self.tmp, "ref-recipe-input.json")
+        ref.write_text(json.dumps(want, indent=2), encoding="utf-8")
+        with open(os.path.join(e["runs"][0]["folder"], "recipe-input.json"), "rb") as f:
+            self.assertEqual(f.read(), ref.read_bytes())
+
+    def test_output_under_cache(self):
+        cache = os.path.abspath(self.cache)
+        with self.assertRaises(ImportRefused) as cm:
+            self.run_convert([recipe("kas04", 5, "kas01"), recipe("../cache2/x", 5, "kas01")])
+        self.assertEqual(cm.exception.reason, "is not inside the cache folder " + cache)
+        self.assertTrue(os.path.abspath(cm.exception.path).startswith(os.path.join(self.tmp, "cache2", "x-1-")))
+        with self.assertRaises(ImportRefused) as cm:
+            self.run_convert([recipe("../x", 5, "kas01")])
+        self.assertEqual(cm.exception.reason, "is not inside the cache folder " + cache)
+        with mock.patch.object(self.cv, "_attempt_dir", lambda c, a, n: c):
+            with self.assertRaises(ImportRefused) as cm:
+                self.run_convert([recipe("kas04", 5, "kas01")])
+        self.assertEqual((cm.exception.path, cm.exception.reason), (cache, "is the cache folder itself"))
+        taken = os.path.join(cache, "taken")
+        os.makedirs(taken)
+        with mock.patch.object(self.cv, "_attempt_dir", lambda c, a, n: taken):
+            with self.assertRaises(ImportRefused) as cm:
+                self.run_convert([recipe("kas04", 5, "kas01")])
+        self.assertEqual((cm.exception.path, cm.exception.reason),
+                         (taken, "already exists (each attempt needs a fresh folder)"))
+        self.assertEqual(self.recs(), [])
+        self.assertEqual(os.listdir(taken), [])
+
+    def test_ein05_not_retried(self):
+        rep = self.run_convert([recipe("ein05", 3, "ein00")], plan={"ein05": ["fail", "fail", "fail"]})
+        e = self.entry(rep, "ein05")
+        self.assertEqual((e["status"], e["attempts"], e["reason"]), ("skipped", 1, EIN05_SKIP))
+        self.assertEqual(len(self.recs("ein05")), 1)
+        exp = self.expected_list("ein05", "ein00", wrong=("runtime/ein00.cat",))
+        rep = self.run_convert([recipe("ein05", 3, "ein00")], expected=exp, cache_dir=os.path.join(self.tmp, "c2"))
+        e = self.entry(rep, "ein05")
+        self.assertEqual((e["status"], e["attempts"]), ("ok-differs", 1))
+        self.assertEqual(len(self.recs("ein05")), 2)
+
+    def test_worker_crash_is_failure_not_exception(self):
+        rep = self.run_convert([recipe("kas04", 5, "kas01")], plan={"kas04": ["crash", "crash"]})
+        e = self.entry(rep, "kas04")
+        self.assertEqual((e["status"], e["attempts"]), ("failed", 2))
+        self.assertEqual([r["exit_code"] for r in e["runs"]], [0xC0000005, 0xC0000005])
+        self.assertTrue(e["reason"].startswith("failed twice: attempt 1: worker exit code 3221225477; "), e["reason"])
+        missing = os.path.join(self.tmp, "no such program.exe")
+        rep = self.run_convert([recipe("gen03", 6, "gen00")], worker_command=lambda p, w: [missing],
+                               cache_dir=os.path.join(self.tmp, "c2"))
+        e = self.entry(rep, "gen03")
+        self.assertEqual((e["status"], e["attempts"]), ("failed", 2))
+        self.assertTrue(e["runs"][0]["reason"].startswith("could not start the worker ("), e["runs"][0]["reason"])
+        self.assertIsNone(e["runs"][0]["exit_code"])
+
+    def test_two_at_most(self):
+        recs = [recipe("kas%02d" % i, 5, "kas01") for i in range(5)]
+        self.assertTrue(len(recs) == 5 > 2)
+        self.env["FAKE_D2U_HOLD"] = "0.5"
+        rep = self.run_convert(recs)
+        self.assertEqual([e["status"] for e in rep["recipes"]], ["ok"] * 5)
+        runs = self.recs()
+        self.assertEqual(len(runs), 5)
+        overlap = max(sum(1 for o in runs if o["start"] <= r["start"] < o["end"]) for r in runs)
+        self.assertEqual(overlap, 2)
+        with self.assertRaises(ImportRefused) as cm:
+            self.run_convert(recs, max_parallel=3, cache_dir=os.path.join(self.tmp, "c2"))
+        self.assertEqual(cm.exception.reason, "at most 2 conversions at once (the editor's MAX_CONVERSIONS)")
+        self.assertEqual(len(self.recs()), 5)
+
+    def test_exit0_without_outputs_is_failure(self):
+        rep = self.run_convert([recipe("kas04", 5, "kas01"), recipe("gen03", 6, "gen00")],
+                               plan={"kas04": ["nosurface", "nosurface"], "gen03": ["badframe", "badframe"]})
+        e = self.entry(rep, "kas04")
+        self.assertEqual((e["status"], e["attempts"]), ("failed", 2))
+        self.assertEqual(e["reason"], "failed twice: attempt 1: %s; attempt 2: %s" % tuple(
+            "exit code 0 but %s is missing" % os.path.join(r["folder"], "build", "runtime", "doa2u-surface.bin")
+            for r in e["runs"]))
+        g = self.entry(rep, "gen03")
+        self.assertEqual((g["status"], g["attempts"]), ("failed", 2))
+        self.assertEqual(g["runs"][0]["reason"], "package.json upper_arm_frame is 'raw', not 'whole_arm'")
+        rep = self.run_convert([recipe("leo03", 8, "leo00")], plan={"leo03": ["nopackage", "ok"]},
+                               cache_dir=os.path.join(self.tmp, "c2"))
+        e = self.entry(rep, "leo03")
+        self.assertEqual((e["status"], e["attempts"]), ("ok", 2))
+        self.assertEqual(e["runs"][0]["reason"], "exit code 0 but %s is missing" % os.path.join(
+            e["runs"][0]["folder"], "build", "runtime", "package.json"))
+
+    def test_input_refusals(self):
+        """Each refusal comes before any run and names its own reason."""
+        def refused(recs, **kw):
+            with self.assertRaises(ImportRefused) as cm:
+                self.run_convert(recs, **kw)
+            return cm.exception.path, cm.exception.reason
+        one = [recipe("kas04", 5, "kas01")]
+        self.assertEqual(refused(one + [recipe("kas04", 5, "kas01")]), ("kas04", "appears twice in the recipe list"))
+        absent = os.path.join(self.tmp, "absent.xbe")
+        self.assertEqual(refused(one, source_executable=absent),
+                         (absent, "not found (pass the path check_doa2u returned)"))
+        bad = self.write("bad.json", b"{not json")
+        path, reason = refused(one, expected=bad)
+        self.assertEqual(path, bad)
+        self.assertTrue(reason.startswith("the expected-hash list does not parse ("), reason)
+        listy = self.write("listy.json", b"[1, 2]")
+        self.assertEqual(refused(one, expected=listy), (listy, "the expected-hash list is not {asset: {path: sha256}}"))
+        os.remove(self.worker_py)
+        self.assertEqual(refused(one), (self.worker_py, "not found in the editor engine folder"))
+        self.assertEqual(self.recs(), [])
+        data = os.path.join(self.tmp, "data")
+        self.write("data/doa2u-recipes.json", json.dumps([recipe("hel00", 7, "hel06")]).encode("utf-8"))
+        self.write("data/source-inventory.json", json.dumps(
+            [dict(archive="original/DOA2/datadvd.afs", index=176, name="hel09.xpr", size=1),
+             dict(archive="original/DOA2/datadvd.afs", index=177, name="hel09.cat", size=1)]).encode("utf-8"))
+        with self.assertRaises(ImportRefused) as cm:
+            self.cv.build_recipes(data)
+        self.assertEqual((cm.exception.path, cm.exception.reason),
+                         (os.path.join(data, "source-inventory.json"), "has no archive pair for tin11"))
+
+    def test_timeout_is_failure(self):
+        rep = self.run_convert([recipe("kas04", 5, "kas01")], plan={"kas04": ["sleep", "sleep"]}, timeout=2)
+        e = self.entry(rep, "kas04")
+        self.assertEqual((e["status"], e["attempts"]), ("failed", 2))
+        self.assertEqual([r["reason"] for r in e["runs"]], ["timeout after 2 s"] * 2)
+        self.assertEqual(e["reason"], "failed twice: attempt 1: timeout after 2 s; attempt 2: timeout after 2 s")
+        beat = os.path.join(self.records, "heartbeat-kas04.txt")
+        self.assertTrue(os.path.isfile(beat))
+        with open(beat) as f:
+            first = f.read()
+        time.sleep(0.8)
+        with open(beat) as f:
+            self.assertEqual(f.read(), first, "the worker's child still runs: the tree was not ended")
+
+    def test_report_written_and_totals(self):
+        exp = self.expected_list("leo03", "leo00", wrong=("runtime/leo00.cat",))
+        recs = [recipe("kas04", 5, "kas01"), recipe("gen03", 6, "gen00"), recipe("ein05", 3, "ein00"),
+                recipe("leo03", 8, "leo00"), recipe("kas05", 5, "kas01")]
+        rep = self.run_convert(recs, expected=exp, plan={"gen03": ["fail", "fail"], "ein05": ["fail"]},
+                               left_out=[dict(asset="zacA0", character=0, archive="datadvd", reason="x")])
+        with open(os.path.join(self.cache, "conversion-report.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), rep)
+        self.assertEqual(rep["totals"], dict(attempted=5, ok=2, ok_differs=1, failed=1, skipped=1, costumes=3,
+                                             costumes_per_character={"5": 2, "8": 1}, parts=None,
+                                             underwear_bodies=None, knock_off_items=None,
+                                             classified_by="Task 12"))
+        self.assertEqual([f["asset"] for f in rep["failures"]], ["gen03"])
+        self.assertEqual(rep["left_out"], [dict(asset="zacA0", character=0, archive="datadvd", reason="x")])
+        e = self.entry(rep, "kas04")
+        self.assertEqual(e["seconds"], sum(r["seconds"] for r in e["runs"]))
+
+    def test_game_dir_refused(self):
+        with self.assertRaises(ImportRefused) as cm:
+            self.run_convert([recipe("kas04", 5, "kas01")], doa4_pins={"0" * 64: {}})
+        self.assertTrue(cm.exception.reason.startswith("this default.xex is not a supported DOA4 version"))
+        self.assertEqual(self.recs(), [])
 
 
 class StdlibOnlyTest(unittest.TestCase):
