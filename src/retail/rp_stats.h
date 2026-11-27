@@ -97,7 +97,10 @@
 // table's property for it, whatever the record holds: the property absent, 0, any other value or malformed. Today one:
 // view 0x0D column 1 (property 0x2000000D, type 2) = 1. Every other column, the row's rank and rating, every other view
 // and a read that did not ask for that column are as above; a record that gives no row gives none (no row is made up,
-// R159 (3)). Nothing is written to the store: the game's own later write of the property is stored as any other
+// R159 (3)), with ONE exception online (M1 session identity round, R298): on DOA4_RP=online's stats READ, the player's
+// own row of a view for which no record came back is read from MadeUpOwnRecord(view) (today view 0x0D only, the record
+// {rank=1}: column 1 answered, every other column unset; never a board page's row, never the stats enumerator's own
+// row). Nothing is written to the store: the game's own later write of the property is stored as any other
 // (summed, THE SUM). The
 // read's log line marks the column "(stand-in)" when its value replaced what the record holds, not when the record
 // already holds the value with the property's own length (16 hex digits for type 2). Why: with column 1 unset or 0 the
@@ -438,6 +441,12 @@ struct AnsweredColumn {
 inline constexpr std::array<AnsweredColumn, 1> kAnsweredColumns = {{{0x0000000D, 1, 1}}};
 // The entry for (view, column id), or null.
 const AnsweredColumn* FindAnsweredColumn(uint32_t view, uint16_t column);
+// M1 session identity round (R298, design D6): the record a player with NO stored row of `view` is read as on the
+// online stats READ (rp_live.cpp, the player's own row only), or no value. Today only view 0x0D: the record {rank=1}
+// (the hand key above), from which RowFromRecord gives rank 1, rating 0, column 1 answered (type 2, value 1) and every
+// other column unset. Why: a new player's game, holding no 0x0D row with the mark, offers the reset box at its next
+// entry into DOA ONLINE; the box is to come for nobody (the user's ruling, R297).
+std::optional<meet::Record> MadeUpOwnRecord(uint32_t view);
 
 // The row a view's record gives (the header's rule), or no value; `columns` the column ids asked for the view.
 // `answered` false (real online Task 16b fix round 1, R159: a board page's row, another player's server data): no

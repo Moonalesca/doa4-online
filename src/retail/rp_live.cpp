@@ -211,9 +211,14 @@ bool g_online_order_pending = false;
 inline void AssertNotOnline() { assert(!g_online.load(std::memory_order_relaxed)); }
 // Real online Task 16a (item 10(b), R128): under kOnline the stats reads' records come from rpo::live StatsRead (the
 // player's own rows; any other id "no row"), never from a store. Wiring, compiled by t16a, run first by Task 18.
-stats::ReadRecord OnlineReadRecord() {
-  return [](uint64_t id, uint32_t view, meet::StatsMiss* miss) {
+// M1 session identity round (R298, design D6): `made_up_own` (the stats READ only, never the stats enumerator's own-row
+// page): the player's own row of a view with no record is read from rp_stats.h MadeUpOwnRecord (today view 0x0D:
+// {rank=1}, column 1 answered), so a new player's game holds the reset mark and the reset box comes for nobody. Also
+// under an offline start of the online mode (no view ever seeded): intended.
+stats::ReadRecord OnlineReadRecord(bool made_up_own = false) {
+  return [made_up_own](uint64_t id, uint32_t view, meet::StatsMiss* miss) {
     std::optional<meet::Record> record = rpo::live::StatsRead(id, view);
+    if (!record && made_up_own && id == rpo::live::Xuid()) record = stats::MadeUpOwnRecord(view);
     if (miss) *miss = record ? meet::StatsMiss::kNone : meet::StatsMiss::kNoFile;
     return record;
   };
@@ -869,7 +874,7 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
         // Task 11: the store's rows (it is called here with neither State lock held, R92)
         stats::ReadRecord read;
         if (g_online.load(std::memory_order_relaxed)) {  // wiring, compiled by t16a, run first by Task 18
-          read = OnlineReadRecord();                      // wiring, compiled by t16a, run first by Task 18 (item 10(b))
+          read = OnlineReadRecord(true);  // wiring (t16a, item 10(b)); R298: a made-up own 0x0D row when none came
         } else if (store) {
           read = [store](uint64_t id, uint32_t view, meet::StatsMiss* miss) {
             AssertNotOnline();  // Task 14 (Task 16 replaces the stats sites under online)

@@ -269,6 +269,12 @@ const AnsweredColumn* FindAnsweredColumn(uint32_t view, uint16_t column) {
   return nullptr;
 }
 
+// M1 session identity round (R298): {rank=1} for the one view whose answered column is the reset box's mark
+std::optional<meet::Record> MadeUpOwnRecord(uint32_t view) {
+  if (view != 0x0000000D) return std::nullopt;
+  return meet::Record{{"rank", "1"}};
+}
+
 const TitleColumn* FindTitleProperty(uint32_t view, uint32_t property) {
   for (const TitleColumn& c : kTitleColumns) {
     if (c.view == view && c.property == property) return &c;

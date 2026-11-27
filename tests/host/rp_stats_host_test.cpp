@@ -1314,6 +1314,20 @@ int main() {
     CHECK(DescribeStored({StoredHit{0x0D, id1, StoredRow{1, 0, {{1, 2, 1, false, true}, {1, 2, 1}}, {}}}}, "") ==
           " from_store=[0x0000000D:0009000000000001 rank=1 rating=0 columns=[1:2=1(stand-in), 1:2=1]]");
   }
+  {  // G. M1 session identity round (R298, design D6): the record a player with no 0x0D row is read as online. Asked the
+     // game's columns 1..8 (proof ledger R158: columns=[1.., 8]) it gives rank 1, rating 0, column 1 answered (type 2,
+     // value 1, marked) and columns 2..8 unset (each is in the title table for 0x0D, so none is left out). Wrong
+     // versions excluded: no record (the base: no row is made up), a record for other views, a record that also sets
+     // another column (its value would show as set), a record with a rating.
+    const std::optional<meet::Record> rec = MadeUpOwnRecord(0x0D);
+    CHECK(rec.has_value());
+    const std::optional<StoredRow> r = rec ? RowFromRecord(0x0D, *rec, {1, 2, 3, 4, 5, 6, 7, 8}) : std::nullopt;
+    CHECK(r && r->rank == 1 && r->rating == 0);
+    CHECK(r && r->columns == (std::vector<Column>{{1, 2, 1, false, true}, {2, 0xFF, 0}, {3, 0xFF, 0}, {4, 0xFF, 0},
+                                                  {5, 0xFF, 0}, {6, 0xFF, 0}, {7, 0xFF, 0}, {8, 0xFF, 0}}));
+    CHECK(r && r->left_out.empty());
+    for (const uint32_t view : {0x0Cu, 0x0Fu, 0x10u, 0x11u, 0x1Au, 0x0u}) CHECK(!MadeUpOwnRecord(view).has_value());
+  }
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
