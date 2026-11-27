@@ -80,8 +80,8 @@ View Describe(const In& in);
 std::vector<const std::string*> UnwrappedNotes(const View& v);
 // The release notes page for the button: "https://github.com/" + repo + "/releases" when repo is "owner/name" (exactly one
 // '/', both sides non-empty, every other character in [A-Za-z0-9._-]); else "" (the button is then disabled). The string
-// goes to the OS (ShellExecuteW, xdg-open), so the character check is a guard: nothing but a fixed GitHub releases URL,
-// with no spaces, quotes, '&' or a scheme of its own, can reach it.
+// goes to the OS (ShellExecuteW on Windows, SDL_OpenURL on Linux), so the character check is a guard: nothing but a
+// fixed GitHub releases URL, with no spaces, quotes, '&' or a scheme of its own, can reach it.
 std::string ReleasesPageUrl(std::string_view repo);
 
 // The one notion of "locked": this process is in a session, or its lobby is Starting / Restarting into one (the

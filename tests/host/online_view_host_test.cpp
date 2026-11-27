@@ -964,6 +964,8 @@ static void TestUnwrappedNotes() {
 static void TestReleasesPageUrl() {
   CHECK_EQ(ReleasesPageUrl("dwreckgg/doa4-online"), "https://github.com/dwreckgg/doa4-online/releases");
   CHECK_EQ(ReleasesPageUrl("a.b/c_d-1"), "https://github.com/a.b/c_d-1/releases");
+  // every edge of the accepted ranges (A, Z, a, z, 0, 9) and . _ -, upper case included (fix round 1)
+  CHECK_EQ(ReleasesPageUrl("AZaz09/Zz9.0_-"), "https://github.com/AZaz09/Zz9.0_-/releases");
   for (const char* bad : {"", "dwreckgg", "/doa4", "dwreckgg/", "a/b/c", "a b/c", "a/b&calc", "a/b\"c", "https://x/y"}) {
     CHECK_EQ(ReleasesPageUrl(bad), "");
   }
