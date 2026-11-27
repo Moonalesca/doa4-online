@@ -1982,7 +1982,8 @@ static Bytes StunSuccess(const uint8_t* tid, const rules::Endpoint& e) {
 }
 struct FakeStun {
   Udp sock;
-  rules::Endpoint answer;
+  rules::Endpoint answer;  // set before Begin(); after it, only through Set()
+  std::mutex answer_mu;
   std::atomic<bool> stop{false};
   std::thread th;
   void Begin() {
@@ -1992,9 +1993,18 @@ struct FakeStun {
         uint16_t from = 0;
         if (!sock.Recv(5, &d, &from)) continue;
         if (d.size() != 20 || d[0] != 0 || d[1] != 1 || d[4] != 0x21) continue;
-        sock.SendTo(from, StunSuccess(d.data() + 8, answer));
+        rules::Endpoint a;
+        {
+          std::lock_guard<std::mutex> lock(answer_mu);
+          a = answer;
+        }
+        sock.SendTo(from, StunSuccess(d.data() + 8, a));
       }
     });
+  }
+  void Set(const rules::Endpoint& e) {  // a new answer while the server runs
+    std::lock_guard<std::mutex> lock(answer_mu);
+    answer = e;
   }
   ~FakeStun() {
     stop = true;
@@ -3010,17 +3020,28 @@ static void TestPortMismatchLine() {
       CHECK(WaitFor([&] { return s.log.Count(q7201) >= 1; }, 2500));
       SleepMs(1200);
       CHECKF(s.log.Count(q7201) == 1 && s.log.Count(any) == 2, "7201 lines %d, all %d", s.log.Count(q7201), s.log.Count(any));
-      // the outside port equals the code's port: no line (2200 ms hold at least two polls)
-      set(upnp::Method::kNatPmp, 51234);
+      // the code's port changes (both STUN servers now answer 51235, server 1 first, so the first server's answer never
+      // goes back), Q stays 7201: a change of the S half is a change too, one line for 7201 vs 51235 (fix round 1, M1)
+      const std::string q7201s = "[doa4][NET] router: outside port 7201 differs from the code's port 51235";
+      stun_ep.port = 51235;
+      f1.Set(stun_ep);
+      f2.Set(stun_ep);
+      CHECKF(WaitFor([&] { return s.log.Count(q7201s) >= 1; }, 2500), "7201 vs 51235 lines %d", s.log.Count(q7201s));
+      SleepMs(1200);
+      CHECKF(s.log.Count(q7201s) == 1 && s.log.Count(any) == 3, "7201 vs 51235 lines %d, all %d", s.log.Count(q7201s),
+             s.log.Count(any));
+      // the outside port equals the code's port (now 51235): no line (2200 ms hold at least two polls)
+      set(upnp::Method::kNatPmp, 51235);
       SleepMs(2200);
-      CHECKF(s.log.Count(any) == 2, "lines after the same port %d", s.log.Count(any));
+      CHECKF(s.log.Count(any) == 3, "lines after the same port %d", s.log.Count(any));
       // UPnP with another port: no line (Deviation 13: UPnP's external_port is the requested port, not a router report)
       set(upnp::Method::kUpnp, 7200);
       SleepMs(2200);
-      CHECKF(s.log.Count(any) == 2, "lines after a UPnP result %d", s.log.Count(any));
-      // the mismatch is gone, so the last one logged (7201) coming back is a change again: one more 7201 line
+      CHECKF(s.log.Count(any) == 3, "lines after a UPnP result %d", s.log.Count(any));
+      // the mismatch is gone, so the last one logged (7201 vs 51235) coming back is a change again: one more such line
       set(upnp::Method::kPcp, 7201);
-      CHECKF(WaitFor([&] { return s.log.Count(q7201) == 2; }, 2500), "7201 lines after it came back %d", s.log.Count(q7201));
+      CHECKF(WaitFor([&] { return s.log.Count(q7201s) == 2; }, 2500), "7201 vs 51235 lines after it came back %d",
+             s.log.Count(q7201s));
       l.Stop();
     }
   }
