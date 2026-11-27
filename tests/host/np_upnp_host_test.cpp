@@ -774,8 +774,10 @@ static void TestNatPmpCapSpansBothExchanges() {
   CHECK(WaitState(upnp::State::kFailed, 2000));
   int64_t t_fail = -1;  // the map exchange's Close, stamped on the worker (fix round 1: not the test thread's poll)
   {
+    // Closes: PCP, the address, the map, then the map's no-answer delete (final review F1): the map's is the third
     std::lock_guard<std::mutex> l(g.mu);
-    if (!g.close_t.empty()) t_fail = g.close_t.back();
+    CHECKF(g.close_t.size() == 4, "%zu Closes (PCP, address, map, no-answer delete)", g.close_t.size());
+    if (g.close_t.size() >= 2) t_fail = g.close_t[g.close_t.size() - 2];
   }
   const auto s = g.Sends();
   int64_t nat_first = -1, map_first = -1;
@@ -867,8 +869,9 @@ static void TestNoReplyEndsWithinCap() {
   CHECKF(upnp::Get().message == std::string(kNoDeviceText) + " PCP / NAT-PMP: no answer from the router.", "message '%s'",
          upnp::Get().message.c_str());
   const auto s = g.Sends();
-  CHECKF(s.size() == 3 && CountIf(s, IsPcpMap) == 3, "%zu sends", s.size());
-  if (s.size() == 3) {
+  // the three MAP sends, then the no-answer delete (final review F1)
+  CHECKF(s.size() == 4 && CountIf(s, IsPcpMap) == 3 && IsPcpDelete(s.back().bytes), "%zu sends", s.size());
+  if (s.size() == 4) {
     const int64_t a = s[1].t - s[0].t, b = s[2].t - s[0].t;
     CHECKF(a >= 250 && a < 400 && b >= 750 && b < 900, "resends at %lld / %lld ms", (long long)a, (long long)b);
     CHECKF(t_fail - s[0].t >= 1740 && t_fail - s[0].t < 2300, "failed %lld ms after the first send",
@@ -1251,12 +1254,14 @@ static void TestEarlyReceiveIsPaced() {
     const auto s = g.Sends();
     {
       std::lock_guard<std::mutex> l(g.mu);
-      const int64_t end = g.close_t.empty() || s.empty() ? -1 : g.close_t.back() - s[0].t;
+      // two Closes: the exchange's, then the no-answer delete's (final review F1; the delete waits 0 ms, no Receive)
+      CHECKF(g.close_t.size() == 2, "%zu Closes (the exchange and its no-answer delete)", g.close_t.size());
+      const int64_t end = g.close_t.size() < 2 || s.empty() ? -1 : g.close_t[g.close_t.size() - 2] - s[0].t;
       // Fast: sends at 0 / 20 / 60, give-up at 150 -> slices 0-20, 20-60, 60-150 (90 ms: one slice) = 3 calls
       CHECKF(end >= 145 && end < 300, "the exchange ended %lld ms after its first send (give-up 150)", (long long)end);
       CHECKF(g.receives >= 2 && g.receives <= 8, "%d Receive calls in one exchange (about give-up / 100 + 3)",
              g.receives);
-      CHECKF(s.size() == 3, "%zu sends", s.size());
+      CHECKF(s.size() == 4 && IsPcpDelete(s.back().bytes), "%zu sends (three MAP, then the no-answer delete)", s.size());
     }
     upnp::Shutdown(2000);  // while r and g live
   }
@@ -1422,8 +1427,10 @@ static void TestNatPmpShippedCapEndsMap() {
     if (map_first < 0 && IsNatMap(x.bytes)) map_first = x.t;
   }
   {
+    // Closes: PCP, the address, the map, then the map's no-answer delete (final review F1): the map's is the third
     std::lock_guard<std::mutex> l(g.mu);
-    if (!g.close_t.empty()) end = g.close_t.back();
+    CHECKF(g.close_t.size() == 4, "%zu Closes (PCP, address, map, no-answer delete)", g.close_t.size());
+    if (g.close_t.size() >= 2) end = g.close_t[g.close_t.size() - 2];
   }
   CHECKF(map_first >= 0 && nat_first >= 0, "no map sent");
   // 1,950: the cap starts before Open and the first Send stamp, so 1,990 left about 10 ms on a loaded PC (Task 2
@@ -1434,6 +1441,87 @@ static void TestNatPmpShippedCapEndsMap() {
   CHECKF(map_first >= 0 && end - map_first < 700, "the map exchange lasted %lld ms", (long long)(end - map_first));
   CHECKF(EndsWith(upnp::Get().message, " PCP / NAT-PMP: no answer from the router."), "message '%s'", upnp::Get().message.c_str());
   upnp::Shutdown(2000);
+}
+
+// ================= final review fix 1 =================
+
+// F1: a step that ends "no answer" after its map went out deletes what the router may have granted unseen (a reply after
+// the cap, from another source, or one that parsed as kIgnore), as the cancel branch does (plan Deviation 2); a NAT-PMP
+// address exchange that went unanswered sent no map, so nothing is deleted then.
+static void TestNoAnswerDeletesPossibleGrant() {
+  std::printf("group: no_answer_deletes_possible_grant (final review F1)\n");
+  const std::string no_answer = std::string(kNoDeviceText) + " PCP / NAT-PMP: no answer from the router.";
+  {
+    // PCP silent: the three MAP sends, then one PCP delete (lifetime 0, the map's nonce, suggested port and address 0)
+    FakeRouter r;
+    r.verdict = upnp::detail::Igd::kNoDevice;
+    FakeGateway g;
+    Reset(&r, &g);
+    upnp::MapAsync(7200, kAll);
+    CHECK(WaitState(upnp::State::kFailed, 2000));
+    CHECKF(upnp::Get().message == no_answer, "PCP silent: message '%s'", upnp::Get().message.c_str());
+    const auto s = g.Sends();
+    pm::Nonce n0{};
+    {
+      std::lock_guard<std::mutex> l(g.mu);
+      CHECKF(g.made.size() == 1, "%zu nonces made", g.made.size());
+      if (!g.made.empty()) n0 = g.made[0];
+    }
+    CHECKF(s.size() == 4 && CountIf(s, IsPcpMap) == 3 && CountIf(s, IsPcpDelete) == 1 && IsPcpDelete(s.back().bytes),
+           "PCP silent: %zu sends, %zu MAP, %zu delete, the last a delete: %d", s.size(), CountIf(s, IsPcpMap),
+           CountIf(s, IsPcpDelete), int(!s.empty() && IsPcpDelete(s.back().bytes)));
+    if (!s.empty() && IsPcpDelete(s.back().bytes)) {
+      const Bytes& d = s.back().bytes;
+      CHECK(Has(d, 4, {0, 0, 0, 0}));  // lifetime 0
+      CHECK(SameNonce(d, n0));         // the map's nonce
+      CHECK(Has(d, 40, {0x1C, 0x20}));  // internal port 7200
+      CHECK(Has(d, 42, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0}));  // port 0, ::ffff:0.0.0.0
+    }
+    upnp::Shutdown(2000);
+    CHECKF(g.SendCount() == s.size(), "PCP silent: %zu sends after Shutdown (nothing held: none more)", g.SendCount());
+  }
+  {
+    // NAT-PMP: the address answered, the map silent: the sends end with NatPmpMapRequest(7200, 0, 0)
+    FakeRouter r;
+    r.verdict = upnp::detail::Igd::kNoDevice;
+    FakeGateway g;
+    g.answer = [](const Bytes& req) -> std::vector<Datagram> {
+      if (IsPcp(req)) return {Datagram{kPcpUnsupported}};
+      if (IsNatAddr(req)) return {Datagram{NatAddrReply(0, {5, 6, 7, 8})}};
+      return {};  // the map: silent
+    };
+    Reset(&r, &g);
+    upnp::MapAsync(7200, kAll);
+    CHECK(WaitState(upnp::State::kFailed, 2000));
+    CHECKF(upnp::Get().message == no_answer, "NAT-PMP map silent: message '%s'", upnp::Get().message.c_str());
+    const auto s = g.Sends();
+    size_t maps = 0, dels = 0;
+    for (const auto& x : s) {
+      if (IsNatMap(x.bytes)) (Be32(x.bytes, 8) != 0 ? maps : dels) += 1;
+    }
+    CHECKF(maps >= 1 && dels == 1, "NAT-PMP map silent: %zu maps, %zu deletes", maps, dels);
+    CHECK(!s.empty() && s.back().bytes == (Bytes{0x00, 0x01, 0x00, 0x00, 0x1C, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
+    upnp::Shutdown(2000);
+  }
+  {
+    // NAT-PMP address silent: no map was sent, so no delete at all
+    FakeRouter r;
+    r.verdict = upnp::detail::Igd::kNoDevice;
+    FakeGateway g;
+    g.answer = [](const Bytes& req) -> std::vector<Datagram> {
+      if (IsPcp(req)) return {Datagram{kPcpUnsupported}};
+      return {};  // the address: silent
+    };
+    Reset(&r, &g);
+    upnp::MapAsync(7200, kAll);
+    CHECK(WaitState(upnp::State::kFailed, 2000));
+    CHECKF(upnp::Get().message == no_answer, "NAT-PMP address silent: message '%s'", upnp::Get().message.c_str());
+    const auto s = g.Sends();
+    CHECKF(CountIf(s, IsNatMap) == 0 && CountIf(s, IsPcpDelete) == 0 && CountIf(s, IsNatAddr) == 3 && s.size() == 4,
+           "NAT-PMP address silent: %zu sends, %zu NAT-PMP map or delete, %zu PCP deletes", s.size(), CountIf(s, IsNatMap),
+           CountIf(s, IsPcpDelete));
+    upnp::Shutdown(2000);
+  }
 }
 
 int main() {
@@ -1482,6 +1570,7 @@ int main() {
   TestUnmapDuringNatPmpMapDeletes();
   TestLanIpFromSelfWhenUpnpGaveNone();
   TestNatPmpShippedCapEndsMap();
+  TestNoAnswerDeletesPossibleGrant();
   FakeRouter last;
   Reset(&last);
   std::printf("info: run time %lld ms\n", (long long)Ms(t0));

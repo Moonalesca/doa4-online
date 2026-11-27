@@ -154,6 +154,9 @@ detail::Router& R(Shared& s) {
   return *s.router;
 }
 
+// Lock rule (final review F8): `gateway` and `timing` are set only by the test setters (SetGatewayForTest,
+// SetTimingForTest, under mu) while no worker runs, and are read without mu, as R() reads `router`. Plan line 66 says
+// they are read under mu; this records the practice.
 detail::Gateway& G(Shared& s) {
   if (s.gateway) return *s.gateway;
 #ifndef DOA4_UPNP_NO_MINIUPNPC
@@ -398,7 +401,16 @@ StepEnd Step(Shared& s, uint16_t want, const Methods& methods, Grant* grant) {
       }
       return {Outcome::kCancelled, {}};
     }
-    if (ex == Ex::kNone) return {Outcome::kNoAnswer, {}};
+    if (ex == Ex::kNone) {
+      // the no-answer twin of plan Deviation 2 (final review F1): the router may have granted the map while its reply
+      // never counted (after the cap, from another source, parsed as kIgnore); left there it holds the port for up to
+      // 3600 s and the next start meets PCP NOT_AUTHORIZED
+      if (sent) {
+        const auto d = PcpDeleteRequest(s, want, m.nonce);
+        SendDelete(s, d.data(), d.size(), 0);
+      }
+      return {Outcome::kNoAnswer, {}};
+    }
     if (p.kind == portmap::Reply::kOk) {
       if (p.lifetime_s == 0) return {Outcome::kRefused, "PCP granted no lifetime"};
       *grant = {Method::kPcp, p.external_port, p.lifetime_s, p.have_ip ? p.external_ip : portmap::Ipv4{}, m.nonce};
@@ -439,7 +451,15 @@ StepEnd Step(Shared& s, uint16_t want, const Methods& methods, Grant* grant) {
     }
     return {Outcome::kCancelled, {}};
   }
-  if (ex == Ex::kNone) return {Outcome::kNoAnswer, {}};
+  if (ex == Ex::kNone) {
+    // the no-answer twin of plan Deviation 2 (final review F1), as for PCP above. `sent` is the map exchange's own
+    // (Exchange resets it): after an unanswered address exchange no map went out, and that return above deletes nothing.
+    if (sent) {
+      const auto d = portmap::NatPmpMapRequest(want, 0, 0);
+      SendDelete(s, d.data(), d.size(), 0);
+    }
+    return {Outcome::kNoAnswer, {}};
+  }
   if (p.kind != portmap::Reply::kOk) return {Outcome::kRefused, portmap::ReasonText(portmap::Proto::kNatPmp, p.result)};
   if (p.lifetime_s == 0) return {Outcome::kRefused, "NAT-PMP granted no lifetime"};
   *grant = {Method::kNatPmp, p.external_port, p.lifetime_s, a.external_ip, {}};
@@ -520,6 +540,12 @@ void RenewPm(Shared& s) {
               /*lost=*/true);
     return;
   }
+  // A failed PCP / NAT-PMP renewal keeps asking the gateway found at map time (s.gw, s.self) until it gives up, unlike
+  // UPnP's Renew, which opens a new session: a network change also moves the LAN address, so re-finding the gateway
+  // would renew a stale internal address (final review F6).
+  // A refused renewal is retried every retry_ms (60 s), capped at the lease end, whatever lifetime the error carries
+  // (plan Deviation 14, final review F7). RFC 6887 8.3 / 11.4 say SHOULD NOT; the accepted cost is one datagram a
+  // minute to a refusing router until the lease ends.
   s.retrying = true;
   s.retry_due = (std::min)(now + std::chrono::milliseconds(s.timing.retry_ms), s.lease_end);
 }

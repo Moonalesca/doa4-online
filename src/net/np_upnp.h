@@ -87,6 +87,9 @@ struct Gateway {
   virtual void Close() = 0;
   virtual portmap::Nonce MakeNonce() = 0;
 };
+// Lock rule (final review F8): the shared `gateway` and `timing` are set only by the test setters (SetGatewayForTest,
+// SetTimingForTest) while no worker runs, and the worker reads them without mu, as it reads `router`. Plan line 66
+// says otherwise; this records the practice.
 struct Timing {
   uint32_t renew_ms = RenewDelayMs(kLeaseSeconds);  // UPnP: after a mapping is made or renewed
   uint32_t retry_ms = kRetryMs;
