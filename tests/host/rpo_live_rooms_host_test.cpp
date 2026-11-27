@@ -561,6 +561,61 @@ static void NonHostLeave() {
   live::ResetForTest();
 }
 
+// M1 session identity round (R298, design D3; plan Task 3 Step 2): the server refuses a ROOM_CREATE from a player still
+// in a room (rooms.go:216-220, status 5 in_room; the fake's opt-in in-room rule). So when the game begins a host create
+// while it is a joiner in another room, rp_live.cpp (OnlineBegin) posts that room's ROOM_LEAVE first, then calls
+// BeginGameCreate at once; the server sees the leave first because Client::Post and Client::Submit append to one FIFO
+// under one mutex (rpo_client.cpp:452, :466). CONTROL first: the same create with no leave is refused. The join is then
+// made again, so the second half starts as the real flow does (this room current, the joiner a member).
+static void LeaveBeforeHostCreate() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  fake.set_in_room_rule(true);
+  GateFresh();
+  CHECK(StartOnline(fake));
+  At(1000);
+  uint32_t t = live::BeginJoin(kRoomSid);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0 && live::CurrentSid() == kRoomSid);
+  // CONTROL: a host create with no leave first: the reply comes (Ready) and refuses it
+  const live::CreateCall refused =
+      live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x0011223344556601ull, 0x51);
+  CHECK(refused.ticket != 0);
+  CHECK(WaitUntil([&] { return live::Ready(refused.ticket); }, 500));
+  CHECK(live::FinishGameCreate(refused.ticket) == live::kRefusedResult);
+  // the join again (the refused create's Begin moved the current room to its own sid)
+  t = live::BeginJoin(kRoomSid);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0 && live::CurrentSid() == kRoomSid);
+  // the fix's order: the joined room's leave, and at once the host create
+  live::Report(wire::kTypeRoomLeave, kRoomSid);
+  CHECK(live::CurrentSid() == 0);  // the joiner's own leave ends the current room (R105 applies to a host only)
+  const live::CreateCall call =
+      live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x0011223344556602ull, 0x52);
+  CHECK(call.ticket != 0 && call.host && call.sid == 0x8011223344556602ull);
+  CHECK(WaitUntil([&] { return live::Ready(call.ticket); }, 500));
+  CHECK(live::FinishGameCreate(call.ticket) == 0);
+  CHECK(live::CurrentSid() == call.sid && live::Hosting());
+  {  // what the fake received, room requests only, in receive order: join, create (refused), join, LEAVE, create
+    std::vector<uint8_t> rooms;
+    for (uint8_t type : fake.received_types()) {
+      if (type == wire::kTypeRoomCreate || type == wire::kTypeRoomJoin || type == wire::kTypeRoomLeave ||
+          type == wire::kTypeRoomDelete) {
+        rooms.push_back(type);
+      }
+    }
+    CHECK(rooms == (std::vector<uint8_t>{wire::kTypeRoomJoin, wire::kTypeRoomCreate, wire::kTypeRoomJoin,
+                                         wire::kTypeRoomLeave, wire::kTypeRoomCreate}));
+    const auto leaves = fake.received_of(wire::kTypeRoomLeave);
+    const auto leave = leaves.size() == 1 ? wire::DecodeRoomLeave(leaves[0].body) : std::nullopt;
+    CHECK(leave && leave->sid == live::SidBytes(kRoomSid));
+    const auto creates = fake.received_of(wire::kTypeRoomCreate);
+    const auto create = creates.size() == 2 ? wire::DecodeRoomCreate(creates[1].body) : std::nullopt;
+    CHECK(create && create->sid == live::SidBytes(call.sid));
+  }
+  live::ResetForTest();
+}
+
 // R106: an end-of-room report posted while the link was down is posted once more after the re-sign-in; one older than
 // 30000 ms is not; once per report.
 static void Repost() {
@@ -1422,6 +1477,7 @@ int main() {
   HostNoRejoin();
   HostLeave();
   NonHostLeave();
+  LeaveBeforeHostCreate();
   Repost();
   RepostFutureStamp();
   RepostGuard();

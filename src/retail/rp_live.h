@@ -84,6 +84,17 @@
 //                                                                     R94: a failed put, again at a later frame step
 //                                                                     (the first step after it, then every 30 frames)
 //   stand-in session_create: flags=0x<f> public=<n> private=<n> user=0x<n> join: nothing written, nothing put -> 0x0
+//   stand-in session_create: online local obj=@<8 hex> flags=0x<f> -> 0x0
+//                                                                     M1 session identity round (R298, rpo_sessions.h;
+//                                                                     DOA4_RP=online): the stats-only create (neither
+//                                                                     the host nor the matchmaking bit), answered with
+//                                                                     no server request
+//   stand-in session: left <16 hex> before a host create              R298: a joined room's ROOM_LEAVE, posted right
+//                                                                     before a host create is begun (OnlineBegin)
+//   stand-in session: <delete|leave|start|end> obj=@<8 hex> not reported (<local|left before a create|unknown session>)
+//                                                                     R298: a session report that goes to no server
+//                                                                     room (XmsgHook); one that does goes to its own
+//                                                                     session's sid with no line
 //   stand-in session_search: results=<n> [<ids>] found=<n> own=<n> unreadable=<n>[ (<id>: <why>)] over=<n>
 //     no_room=<n> max=<n> size=0x<size> at=@<8 hex> -> 0x<code>[ (<why>)]
 //   stand-in meet: <line>                                             the meeting store's sink (a file it found

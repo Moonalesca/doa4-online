@@ -241,6 +241,25 @@ class FakeServer {
   void PushRoomGone(const wire::Sid& sid, uint8_t reason) {
     SendFrame(wire::kTypeRoomGone, wire::Encode(wire::RoomGone{sid, reason}));
   }
+  // M1 session identity round (R298, additive; default off, so every earlier test is unchanged): the server's in-room
+  // rule (server/internal/rooms/rooms.go:196, :216-220, cause "in_room"). When on, the default answer path remembers
+  // the sid of a room it answered ROOM_CREATED or ROOM_JOINED with status 0, forgets it on a ROOM_DELETE whose decoded
+  // sid matches and on a matching ROOM_LEAVE of a JOINED room (a host's ROOM_LEAVE changes nothing: Go Leave,
+  // rooms.go:345-365), and answers a ROOM_CREATE received while it remembers one with ROOM_CREATED status 5.
+  // DIFFERENT from Go: one room at most is remembered (the last success), a ROOM_JOIN is not refused for being in a
+  // room, and a room's other members (a host's delete returning them) are not modelled.
+  void set_in_room_rule(bool on) {
+    std::lock_guard<std::mutex> l(mu_);
+    in_room_rule_ = on;
+    if (!on) in_room_.reset();
+  }
+  // The type of every frame received() holds (the handshake's included), in receive order.
+  std::vector<uint8_t> received_types() const {
+    std::lock_guard<std::mutex> l(mu_);
+    std::vector<uint8_t> out;
+    for (const auto& r : got_) out.push_back(r.type);
+    return out;
+  }
   // Every request of one type the fake received, in order (decode the bodies with rpo::wire).
   std::vector<Received> received_of(uint8_t type) const {
     std::lock_guard<std::mutex> l(mu_);
@@ -571,8 +590,57 @@ class FakeServer {
     if (by_peer) ++peer_closes_;
   }
 
-  // Task 14: the default answer with the room script applied (no script: DefaultReply).
+  // Task 14: the default answer with the room script applied (no script: DefaultReply). M1 session identity round
+  // (R298, additive): with the in-room rule on, that answer goes through InRoomRuled first.
   std::vector<Reply> Scripted(const Received& r) {
+    bool rule = false;
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      rule = in_room_rule_;
+    }
+    return rule ? InRoomRuled(r) : ScriptedReply(r);
+  }
+  // The in-room rule (set_in_room_rule). A ROOM_CREATE while a room is remembered: ROOM_CREATED status 5, the script
+  // not consulted (Go checks in_room first, rooms.go:216-220). Otherwise the scripted answer; a ROOM_CREATED or
+  // ROOM_JOINED with status 0 in it makes the fake remember that request's sid (hosted or joined).
+  std::vector<Reply> InRoomRuled(const Received& r) {
+    if (r.type == wire::kTypeRoomLeave || r.type == wire::kTypeRoomDelete) {
+      std::optional<wire::Sid> sid;
+      if (r.type == wire::kTypeRoomLeave) {
+        if (auto m = wire::DecodeRoomLeave(r.body)) sid = m->sid;
+      } else if (auto m = wire::DecodeRoomDelete(r.body)) {
+        sid = m->sid;
+      }
+      std::lock_guard<std::mutex> l(mu_);
+      // a host's ROOM_LEAVE changes nothing (Go Leave, rooms.go:345-365); a delete by either takes it out
+      if (sid && in_room_ && *in_room_ == *sid && (r.type == wire::kTypeRoomDelete || !in_room_host_)) in_room_.reset();
+    }
+    if (r.type == wire::kTypeRoomCreate) {
+      std::lock_guard<std::mutex> l(mu_);
+      if (in_room_) return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 5, wire::Token{}})}};
+    }
+    std::vector<Reply> replies = ScriptedReply(r);
+    for (const auto& rep : replies) {
+      std::optional<wire::Sid> sid;
+      bool host = false;
+      if (rep.type == wire::kTypeRoomCreated && r.type == wire::kTypeRoomCreate) {
+        const auto c = wire::DecodeRoomCreated(rep.body);
+        const auto q = wire::DecodeRoomCreate(r.body);
+        if (c && c->status == 0 && q) sid = q->sid, host = true;
+      } else if (rep.type == wire::kTypeRoomJoined && r.type == wire::kTypeRoomJoin) {
+        const auto c = wire::DecodeRoomJoined(rep.body);
+        const auto q = wire::DecodeRoomJoin(r.body);
+        if (c && c->status == 0 && q) sid = q->sid;
+      }
+      if (sid) {
+        std::lock_guard<std::mutex> l(mu_);
+        in_room_ = *sid;
+        in_room_host_ = host;
+      }
+    }
+    return replies;
+  }
+  std::vector<Reply> ScriptedReply(const Received& r) {
     std::optional<ScriptStep> step;
     {
       std::lock_guard<std::mutex> l(mu_);
@@ -687,6 +755,10 @@ class FakeServer {
   std::deque<ScriptStep> script_;
   std::vector<uint8_t> hold_types_;
   std::deque<Pending> held_;
+  // M1 session identity round (R298): the in-room rule (under mu_)
+  bool in_room_rule_ = false;
+  std::optional<wire::Sid> in_room_;
+  bool in_room_host_ = false;
 };
 
 }  // namespace doa4::rpo::fake

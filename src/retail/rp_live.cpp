@@ -65,6 +65,7 @@
 #include "rp_storage.h"
 #include "rp_verify.h"
 #include "rpo_live.h"
+#include "rpo_sessions.h"
 
 namespace doa4::rp::live {
 namespace {
@@ -179,6 +180,14 @@ struct State {
   // The look-around fix round (R168, rp_enum.h BlockKeeper; under mu): the stats enumerator's results blocks kept per
   // handle pointer (the last two creates'), each freed by StatsEnum at that handle pointer's create after next (m4).
   stats_enum::BlockKeeper enum_blocks;
+  // M1 session identity round (R298, rpo_sessions.h; DOA4_RP=online only): the game's sessions by their session object,
+  // so each XSessionDelete / Leave / Start / End goes to its own session's sid (XmsgHook), a host create begun while a
+  // joined room lives leaves that room first (OnlineBegin), and the stats-only create is LOCAL. Read and written by
+  // LaterHook, XmsgHook and CancelHook on guest threads and by SessionCreateOnline and Complete on the frame step
+  // (SessionCreateOnline also on a guest thread, the inline route). Its lock is taken alone: never while mu,
+  // overlapped_mu or rpo_live's rooms mutex is held, and released before any rpo::live call (the Session* helpers).
+  std::mutex sessions_mu;
+  rpo::sessions::Table sessions;
 };
 State& St() {
   static State* s = new State;  // never destroyed: a guest thread may call a hook while the process exits
@@ -1330,6 +1339,37 @@ uint32_t SessionProperty(uint32_t buffer) {
   return code;
 }
 
+// M1 session identity round (R298): the session table's calls (State::sessions), each under State::sessions_mu alone.
+// No caller holds another lock of the stand-in or rpo_live's rooms mutex, and no rpo::live call is made under it.
+void SessionsPutLocal(uint32_t object) {
+  State& s = St();
+  std::lock_guard<std::mutex> lock(s.sessions_mu);
+  s.sessions.PutLocal(object);
+}
+void SessionsPutRoom(uint32_t object, uint64_t sid, bool host, uint32_t ticket) {
+  State& s = St();
+  std::lock_guard<std::mutex> lock(s.sessions_mu);
+  s.sessions.PutRoom(object, sid, host, ticket);
+}
+// A held create (or search) that ended without the game being told success: the entry its ticket made goes (a search
+// ticket made none). Ticket 0 (not held) or not online: nothing.
+void SessionsDropTicket(uint32_t ticket) {
+  if (ticket == 0 || !g_online.load(std::memory_order_relaxed)) return;
+  State& s = St();
+  std::lock_guard<std::mutex> lock(s.sessions_mu);
+  s.sessions.DropTicket(ticket);
+}
+std::vector<uint64_t> SessionsLeaveJoinedBefore(uint32_t object) {
+  State& s = St();
+  std::lock_guard<std::mutex> lock(s.sessions_mu);
+  return s.sessions.LeaveJoinedBefore(object);
+}
+rpo::sessions::Route SessionsReport(uint32_t object, rpo::sessions::Kind kind) {
+  State& s = St();
+  std::lock_guard<std::mutex> lock(s.sessions_mu);
+  return s.sessions.Report(object, kind);
+}
+
 // XSessionCreate (built-in answer session_create). The request's 0x1C bytes are read through a check. With the host
 // bit (rp_session.h Hosts): the 8-byte nonce and the 60-byte session info are written only when both targets are
 // writable guest memory (else X_E_INVALIDARG, nothing written), and the session is put into the store (I2: only the
@@ -1353,10 +1393,18 @@ uint32_t SessionProperty(uint32_t buffer) {
 // (R87: never success without the server). One line:
 //   stand-in session_create: online <host|join> id=<16 hex> -> 0x<code>[ (<why>)]
 //   stand-in session_create: online not held -> 0x80004005
+// M1 session identity round (R298, rpo_sessions.h): a create that was not held and whose request has neither the host
+// nor the matchmaking bit (the stats-only session, flags 0x4: the reset-box flow and Survival; design D5) is LOCAL:
+// answered 0 here with no request to the server (as the offline proof answered a non-host create), and put in the
+// session table again (the inline route, with no overlapped, never passed LaterHook). Any create that ends here with a
+// code other than 0 drops the table entry its ticket made (a refused reply, "info or nonce not writable", "ticket
+// unknown", an internal error). One line for a local create:
+//   stand-in session_create: online local obj=@<8 hex> flags=0x<f> -> 0x0
 uint32_t SessionCreateOnline(uint32_t buffer) {
   const uint32_t ticket = t_held;
   uint32_t code = rpo::live::kRefusedResult;
   std::string what = "not held", why;
+  std::optional<session::CreateRequest> local;  // R298: a local create's request
   try {
     const std::optional<rpo::live::CreateCall> call = ticket ? rpo::live::GameCreate(ticket) : std::nullopt;
     if (call) {
@@ -1385,12 +1433,28 @@ uint32_t SessionCreateOnline(uint32_t buffer) {
       }
     } else if (ticket != 0) {
       what = "ticket unknown";
+    } else if (buffer != 0 && Readable(buffer, session::kCreateRequestSize)) {  // R298: not held
+      const session::CreateRequest c = session::DecodeCreate(
+          std::span<const uint8_t, session::kCreateRequestSize>(Host(buffer), session::kCreateRequestSize));
+      if (rpo::sessions::ShapeOf(c.flags) == rpo::sessions::Shape::kLocal) {
+        SessionsPutLocal(c.object);
+        local = c;
+        code = session::kSuccess;
+      }
     }
   } catch (...) {  // an allocation failure never leaves through the hook (R52 m2)
     code = session::kFail;
     why = "internal error";
+    local.reset();
   }
-  rp::LogLine(fmt::format("stand-in session_create: online {} -> {:#x}{}", what, code, why.empty() ? "" : " (" + why + ")"));
+  if (local) {
+    rp::LogLine(fmt::format("stand-in session_create: online local obj=@{} flags={:#x} -> {:#x}", Hex8(local->object),
+                            local->flags, code));
+  } else {
+    rp::LogLine(
+        fmt::format("stand-in session_create: online {} -> {:#x}{}", what, code, why.empty() ? "" : " (" + why + ")"));
+  }
+  if (code != 0) SessionsDropTicket(ticket);  // R298: no success for the game, no session entry
   return code;
 }
 
@@ -1608,11 +1672,32 @@ uint32_t SessionSearch(uint32_t buffer) {
 std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer, uint32_t) {
   State& s = St();
   // Task 14, the kOnline branch (wiring, compiled by t14a, run first by Task 18): XSessionDelete, leave, start and end
-  // are reported to the server for the game's current room (rpo_live.h Report, fire and forget); the SDK answers them
-  // as before (no value here), on both XMsg routes (the SDK's dispatch asks this hook for either).
+  // are reported to the server (rpo_live.h Report, fire and forget); the SDK answers them as before (no value here), on
+  // both XMsg routes (the SDK's dispatch asks this hook for either). M1 session identity round (R298): each goes to the
+  // sid of ITS session, found by the session object in the buffer's first big-endian word (rpo_sessions.h Report; 0
+  // when the buffer is null or not readable: unknown), never to the current room as such. A LOCAL session, a room left
+  // before a host create, or an object the table does not hold is not reported; one line:
+  //   stand-in session: <delete|leave|start|end> obj=@<8 hex> not reported (<local|left before a create|unknown
+  //     session>)
   if (g_online.load(std::memory_order_relaxed) && app == session::kApp) {
     if (const std::optional<uint8_t> type = rpo::live::ReportTypeFor(message)) {
-      rpo::live::Report(*type, rpo::live::CurrentSid());
+      const uint32_t object = buffer != 0 ? Read32(buffer).value_or(0) : 0;
+      const rpo::sessions::Kind kind = *type == rpo::wire::kTypeRoomDelete  ? rpo::sessions::Kind::kDelete
+                                       : *type == rpo::wire::kTypeRoomLeave ? rpo::sessions::Kind::kLeave
+                                                                            : rpo::sessions::Kind::kOther;
+      const rpo::sessions::Route route = SessionsReport(object, kind);
+      if (route.what == rpo::sessions::What::kPost) {
+        rpo::live::Report(*type, route.sid);
+      } else {
+        const char* name = *type == rpo::wire::kTypeRoomDelete  ? "delete"
+                           : *type == rpo::wire::kTypeRoomLeave ? "leave"
+                           : *type == rpo::wire::kTypeRoomStart ? "start"
+                                                                : "end";
+        const char* why = route.what == rpo::sessions::What::kLocal  ? "local"
+                          : route.what == rpo::sessions::What::kLeft ? "left before a create"
+                                                                     : "unknown session";
+        rp::LogLine(fmt::format("stand-in session: {} obj=@{} not reported ({})", name, Hex8(object), why));
+      }
     }
   }
   if (app == session::kApp) {  // Task 7 round 3b
@@ -1652,7 +1737,12 @@ std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer
 // from the request's copy (`copy`, LaterHook): rpo_live.h BeginSearch, or BeginGameCreate with the create's 28 bytes,
 // the sid of the info a joiner's game filled in (its 8 bytes big-endian, read through a check) and this copy's
 // settings. A host's create whose info or nonce is not writable is not begun (no room is made that the game cannot be
-// told about). 0: nothing was begun.
+// told about). 0: nothing was begun. M1 session identity round (R298, design D3): a HOST create first posts the ROOM_LEAVE
+// of every room this player joined and has not left (rpo_sessions.h LeaveJoinedBefore, the table's lock released
+// before the posts), so the server sees each leave before the ROOM_CREATE (one FIFO: rpo_client.cpp Post and Submit)
+// and does not refuse it in_room; one line each:
+//   stand-in session: left <16 hex> before a host create
+// A create begun (ticket not 0) is put in the session table as a ROOM with its sid and ticket.
 uint32_t OnlineBegin(uint32_t message, uint32_t copy) {
   if (message == session::kSearch) return rpo::live::BeginSearch();
   if (copy == 0 || !Readable(copy, session::kCreateRequestSize)) return 0;
@@ -1671,7 +1761,16 @@ uint32_t OnlineBegin(uint32_t message, uint32_t copy) {
     std::lock_guard<std::mutex> lock(s.mu);
     settings = s.settings;
   }
-  return rpo::live::BeginGameCreate(c, joined, settings, Random64(), Random64()).ticket;
+  const bool host = rpo::sessions::ShapeOf(c.flags) == rpo::sessions::Shape::kHost;  // R298
+  if (host) {
+    for (const uint64_t sid : SessionsLeaveJoinedBefore(c.object)) {
+      rpo::live::Report(rpo::wire::kTypeRoomLeave, sid);
+      rp::LogLine(fmt::format("stand-in session: left {} before a host create", session::IdText(sid)));
+    }
+  }
+  const rpo::live::CreateCall call = rpo::live::BeginGameCreate(c, joined, settings, Random64(), Random64());
+  if (call.ticket != 0) SessionsPutRoom(c.object, call.sid, host, call.ticket);  // R298
+  return call.ticket;
 }
 
 // ---- round 4: answered asynchronous messages completed later (rp_async.h) ----
@@ -1799,6 +1898,7 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
     if (superseded == async::Superseded::kDropped && dropped) {
       FreeCopy(dropped->copy);
       if (dropped->held != 0) rpo::live::Abandon(dropped->held);  // Task 14 (wiring): its ticket is Taken until done
+      SessionsDropTicket(dropped->held);                           // R298: superseded, never told success
       rp::LogLine(fmt::format("stand-in async: {:X}:{:08X} @{} (not answered) started while {:X}:{:08X} was pending; "
                               "the earlier is dropped",
                               app, message, Hex8(overlapped), dropped->app, dropped->message));
@@ -1837,8 +1937,22 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
   // through the server (rpo_live.h), with no lock of the stand-in held, and completed by the frame step when its reply
   // is in or at HeldUntil (rp_async.h TakeDue with rpo::live::Ready). No ticket: refused now (R87, R91).
   //   stand-in async refused: FB:<message> @<overlapped> online: no request to the server -> 0x80004005
+  // M1 session identity round (R298): a create whose copy decodes to neither the host nor the matchmaking bit (the
+  // stats-only session) is LOCAL: put in the session table, NOT held and not begun (no request to the server), and
+  // queued like any unheld request (due by its frame, rp_async.h TakeDue), so SessionCreateOnline answers it 0 after the
+  // usual delay. A null or unreadable copy goes on to OnlineBegin as before, which refuses it.
+  bool local = false;
+  if (g_online.load(std::memory_order_relaxed) && app == session::kApp && message == session::kCreate && r.copy != 0 &&
+      Readable(r.copy, session::kCreateRequestSize)) {
+    const session::CreateRequest c = session::DecodeCreate(
+        std::span<const uint8_t, session::kCreateRequestSize>(Host(r.copy), session::kCreateRequestSize));
+    if (rpo::sessions::ShapeOf(c.flags) == rpo::sessions::Shape::kLocal) {
+      SessionsPutLocal(c.object);
+      local = true;
+    }
+  }
   if (g_online.load(std::memory_order_relaxed) && app == session::kApp &&
-      (message == session::kCreate || message == session::kSearch)) {
+      (message == session::kCreate || message == session::kSearch) && !local) {
     r.held = OnlineBegin(message, r.copy);
     if (r.held == 0) {
       FreeCopy(r.copy);
@@ -1863,6 +1977,7 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
   if (added == async::Added::kRefused) {
     FreeCopy(r.copy);
     if (r.held != 0) rpo::live::Abandon(r.held);  // Task 14 (wiring)
+    SessionsDropTicket(r.held);                   // R298: refused by the full queue
     rp::LogLine(fmt::format("stand-in async refused: {:X}:{:08X} @{} {} pending -> {:#x}", app, message,
                             Hex8(overlapped), size, async::kRefused));
     return async::kRefused;
@@ -1870,6 +1985,7 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
   if (added == async::Added::kReplaced && dropped) {
     FreeCopy(dropped->copy);
     if (dropped->held != 0) rpo::live::Abandon(dropped->held);  // Task 14 (wiring)
+    SessionsDropTicket(dropped->held);                           // R298: replaced, never told success
     rp::LogLine(fmt::format("stand-in async: {:X}:{:08X} @{} started again while pending; the earlier {:X}:{:08X} is "
                             "dropped",
                             app, message, Hex8(overlapped), dropped->app, dropped->message));
@@ -1969,6 +2085,7 @@ void Complete(const async::Request& r, uint32_t frame) {
   // NOT delivered (cancelled, superseded, overlapped not writable) leaves the room it made (rpo_live.h; a no-op unless
   // that ticket finished with success)
   if (r.held != 0 && !delivered) rpo::live::UndeliveredCreate(r.held);
+  if (!delivered) SessionsDropTicket(r.held);  // R298: the game never saw this create's success
   FreeCopy(r.copy);
   rp::LogLine(fmt::format("stand-in async done: {:X}:{:08X} @{} +{} frames -> {:#x}{}{}", r.app, r.message,
                           Hex8(r.overlapped), frame - r.call_frame, code, why, MachineDetail()));
@@ -2044,6 +2161,7 @@ bool CancelHook(uint32_t overlapped) {
   if (!r) return true;
   FreeCopy(r->copy);
   if (r->held != 0) rpo::live::Abandon(r->held);  // Task 14 (wiring): its ticket is Taken until done
+  SessionsDropTicket(r->held);                     // R298: cancelled before its answer, never told success
   rp::LogLine(fmt::format("stand-in async cancelled: {:X}:{:08X} @{} +{} frames -> {:#x}{}", r->app, r->message,
                           Hex8(overlapped), doa4::intro_skip::Frames() - r->call_frame, c.result, why));
   return true;
