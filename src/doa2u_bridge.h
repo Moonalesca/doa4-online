@@ -27,6 +27,10 @@ inline SourceGridCompleteHook source_grid_complete_hook = nullptr;
 inline SourceAccessoryDrawHook source_accessory_draw_hook = nullptr;
 inline SourceMaterialHook source_material_hook = nullptr;
 inline SourceEffectHook source_effect_hook = nullptr;
+// DOA4 Online's own (DOA2U phase 2 Task 9), not the patch's: the eye writer sub_8241D7F0's exit, with the player (r3)
+// and the slot (r5) read at its entry. Set by doa2u::InstallPackages with the others.
+using SourceEyesHook = void (*)(PPCContext&, uint8_t*, uint32_t, uint32_t);
+inline SourceEyesHook source_eyes_hook = nullptr;
 struct SourceMaterialScope {
   PPCContext& context;uint8_t* base;uint32_t submesh;
   int exception_depth=std::uncaught_exceptions();

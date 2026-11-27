@@ -29,6 +29,7 @@
 #include "../../src/doa2u_shader_recipe.h"
 #include "../../src/doa2u_shadow_shaders.h"
 #include "../../src/doa4_doa2u_copies.h"
+#include "../../src/doa4_doa2u_eyes.h"
 #include "../../src/doa4_sha256.h"
 #include "../../src/doa4_gamefiles.h"
 #include "../../src/doa4_library_layout.h"
@@ -36,6 +37,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -45,6 +47,7 @@
 #include <fstream>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <span>
 #include <map>
 #include <string>
@@ -322,7 +325,7 @@ doa4::doa2u::InstallResult InstallNoThrow(const std::vector<doa4::doa2u::Package
 }
 
 struct HookSet {
-  void* p[10];
+  void* p[11];
   bool operator==(const HookSet&) const = default;
 };
 HookSet Hooks() {
@@ -331,7 +334,7 @@ HookSet Hooks() {
            reinterpret_cast<void*>(doa4::source_chain_hook), reinterpret_cast<void*>(doa4::source_grid_select_hook),
            reinterpret_cast<void*>(doa4::source_grid_complete_hook),
            reinterpret_cast<void*>(doa4::source_accessory_draw_hook), reinterpret_cast<void*>(doa4::source_material_hook),
-           reinterpret_cast<void*>(doa4::source_effect_hook)}};
+           reinterpret_cast<void*>(doa4::source_effect_hook), reinterpret_cast<void*>(doa4::source_eyes_hook)}};
 }
 int NullHooks() {
   const auto h = Hooks();
@@ -493,7 +496,7 @@ void CaseNoPackagesInert() {
   CHECK(!threw);
   CHECK(r.loaded == 0);
   CHECK(r.refused.empty());
-  CHECK(NullHooks() == 10);
+  CHECK(NullHooks() == 11);
   CHECK(!doa4::doa2u::Active());
   CHECK(CountExact("INFO [doa4][DOA2U] no packages, native rendering active") == 1);
   CHECK(CountLines("import runtime enabled") == 0);
@@ -514,7 +517,7 @@ void CaseEveryEntryRefusedNoPackages() {
   CHECK(r.refused.size() == 2);
   CHECK(RefusedWith(r, "cut", "invalid live surface package"));
   CHECK(RefusedWith(r, "gone", "source surface package file missing"));
-  CHECK(NullHooks() == 10);
+  CHECK(NullHooks() == 11);
   CHECK(!doa4::doa2u::Active());
   CHECK(CountExact("INFO [doa4][DOA2U] no packages, native rendering active") == 1);
   CHECK(CountLines("DOA2U package loaded:") == 0);
@@ -540,6 +543,86 @@ void Note(std::string what, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0) {
 }
 
 constexpr uint64_t kClobber = 0xDDDD0000;
+
+// ---- Task 9 (DOA2U eyes): the eye writer's guest state and stand-in --------------------------------------------
+// The game's layout comes from src/doa4_doa2u_eyes.h (kOwnerBase, kPalettes, ...; Step 0's lines are in
+// np_runs/d2u2/t9/step0.md). The stand-in writes M = R.T(p4).H for both eyes (R a fixed non-identity look-at, the test's
+// own double multiply), every slot from scratch, so a correction made before the body would be lost.
+
+namespace eyes = doa4::doa2u_eyes;
+using D4 = std::array<std::array<double, 4>, 4>;
+
+constexpr uint32_t kPivotTable = 0x82C549F0 + 6 * 0x190;  // where Gen Fu's rows sit in the image (zeros here)
+constexpr uint32_t kResource2 = 0x00110000;  // a second resource with its own bytes and hash
+constexpr uint32_t kModelB = 0x00200200;     // a model object over kResource2
+constexpr uint32_t kHolder2 = 0x00300100;    // holder of kModelB
+bool g_eye_writer = false;
+std::array<eyes::Matrix, 2> g_eye_written{};
+
+float GetF(uint32_t address) {
+  uint8_t* base = Guest();
+  return std::bit_cast<float>(REX_LOAD_U32(address));
+}
+void PutF(uint32_t address, float f) { Put32(address, std::bit_cast<uint32_t>(f)); }
+eyes::Matrix GetM(uint32_t address) {
+  eyes::Matrix m{};
+  for (uint32_t k = 0; k < 16; ++k) m[k] = GetF(address + 4 * k);
+  return m;
+}
+void PutM(uint32_t address, const eyes::Matrix& m) {
+  for (uint32_t k = 0; k < 16; ++k) PutF(address + 4 * k, m[k]);
+}
+eyes::Vec3 GetV(uint32_t address) { return {GetF(address), GetF(address + 4), GetF(address + 8)}; }
+D4 D(const eyes::Matrix& m) {
+  D4 d{};
+  for (int i = 0; i < 4; ++i)
+    for (int j = 0; j < 4; ++j) d[i][j] = m[size_t(i * 4 + j)];
+  return d;
+}
+D4 Mul4(const D4& a, const D4& b) {
+  D4 m{};
+  for (int i = 0; i < 4; ++i)
+    for (int j = 0; j < 4; ++j)
+      for (int k = 0; k < 4; ++k) m[i][j] += a[i][k] * b[k][j];
+  return m;
+}
+D4 Rot(std::array<double, 3> axis, double angle, std::array<double, 3> move = {0, 0, 0}) {
+  const double n = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+  for (auto& a : axis) a /= n;
+  const double c = std::cos(angle), s = std::sin(angle), t = 1 - c, x = axis[0], y = axis[1], z = axis[2];
+  D4 m{};
+  m[0] = {t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0};
+  m[1] = {t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0};
+  m[2] = {t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0};
+  m[3] = {move[0], move[1], move[2], 1};
+  return m;
+}
+eyes::Matrix F(const D4& d) {
+  eyes::Matrix m{};
+  for (int i = 0; i < 4; ++i)
+    for (int j = 0; j < 4; ++j) m[size_t(i * 4 + j)] = float(d[i][j]);
+  return m;
+}
+uint32_t Palette(uint32_t p) { return eyes::kPalettes + p * eyes::kPaletteStride; }
+uint32_t OwnerAt(uint32_t k) { return eyes::kOwnerBase + k * eyes::kOwnerStride; }
+
+// The game's sub_8241D7F0 for both eyes: slot = R.T(p4).H with R = pitch -0.3 rad after yaw 0.5 rad.
+void EyeWriterStandIn(uint8_t* base, uint32_t p, uint32_t s) {
+  if (!g_eye_writer) return;
+  const uint32_t palette = Palette(p);
+  const uint32_t table = REX_LOAD_U32(eyes::kPivotPointers + s * 4);
+  const D4 look = Mul4(Rot({1, 0, 0}, -0.3), Rot({0, 1, 0}, 0.5));
+  for (size_t b = 0; b < 2; ++b) {
+    if (table == 0) {  // no table: the slot is left as it is (eyes_exception_caught)
+      g_eye_written[b] = GetM(palette + eyes::kEyeSlots[b]);
+      continue;
+    }
+    const eyes::Vec3 p4 = GetV(table + eyes::kPivotRows[b]);
+    const D4 t = Rot({1, 0, 0}, 0, {p4[0], p4[1], p4[2]});
+    g_eye_written[b] = F(Mul4(Mul4(look, t), D(GetM(palette + eyes::kHeadSlot))));
+    PutM(palette + eyes::kEyeSlots[b], g_eye_written[b]);
+  }
+}
 
 }  // namespace
 
@@ -572,6 +655,15 @@ DOA2U_TEST_IMP(sub_82525848)
 DOA2U_TEST_IMP(sub_82526B78)
 DOA2U_TEST_IMP(sub_825249A0)  // Task 8's reset hooks (no case drives them either)
 DOA2U_TEST_IMP(sub_82524D78)
+// Task 9: the eye writer's stand-in (one __imp__ symbol). It Notes and clobbers r3-r5 like the others; with
+// g_eye_writer set it first writes both eye slots from scratch as the game does (EyeWriterStandIn below).
+extern "C" REX_FUNC(__imp__sub_8241D7F0) {
+  Note("imp sub_8241D7F0", ctx.r3.u32);
+  EyeWriterStandIn(base, ctx.r3.u32, ctx.r5.u32);
+  ctx.r3.u64 = kClobber + 3;
+  ctx.r4.u64 = kClobber + 4;
+  ctx.r5.u64 = kClobber + 5;
+}
 extern "C" REX_FUNC(sub_82526CF0) { (void)base; Note("guest sub_82526CF0", ctx.r3.u32); }
 extern "C" REX_FUNC(sub_82537270) { (void)base; Note("guest sub_82537270", ctx.r3.u32); }
 extern "C" REX_FUNC(sub_82543010) { (void)base; Note("guest sub_82543010", ctx.r3.u32); }
@@ -607,6 +699,7 @@ bool RecordEffect(PPCContext&, uint8_t*, uint32_t descriptor, uint32_t kind) {
   Note("effect", descriptor, kind);
   return g_effect_answer;
 }
+void RecordEyes(PPCContext&, uint8_t*, uint32_t player, uint32_t slot) { Note("eyes", player, slot); }
 
 void SetRecorders() {
   doa4::surface_bind_hook = RecordBind;
@@ -619,6 +712,7 @@ void SetRecorders() {
   doa4::source_accessory_draw_hook = RecordAccessory;
   doa4::source_material_hook = RecordMaterial;
   doa4::source_effect_hook = RecordEffect;
+  doa4::source_eyes_hook = RecordEyes;
 }
 
 using GuestFn = void (*)(PPCContext&, uint8_t*);
@@ -635,6 +729,7 @@ const Target kTargets[] = {
     {"sub_82338668", sub_82338668, true},  {"sub_82338C30", sub_82338C30, true},
     {"sub_8233B8B8", sub_8233B8B8, true},  {"sub_82342408", sub_82342408, true},
     {"sub_82350598", sub_82350598, true},  {"sub_82783700", sub_82783700, true},
+    {"sub_8241D7F0", sub_8241D7F0, false},  // Task 9's eye writer exit (DOA4 Online's own)
 };
 
 // Calls one hook with r3/r4/r5 set to distinct values; returns the events it caused.
@@ -728,6 +823,9 @@ void CaseHooksRouteToRuntimeWithPackage() {
   // Material scope: after the body, the submesh from r3 at entry.
   check("sub_82783218", Drive(sub_82783218, 0x3603, 0x3604, 0x3605),
         {{"imp sub_82783218", 0x3603}, {"material", 0x3603}});
+  // Eyes (Task 9): after the body, with p (r3) and s (r5) read at entry (the stand-in clobbers both).
+  check("sub_8241D7F0", Drive(sub_8241D7F0, 0x3703, 0x3704, 0x3705),
+        {{"imp sub_8241D7F0", 0x3703}, {"eyes", 0x3703, 0x3705}});
 }
 
 void CaseSecondInstallRefused() {
@@ -1325,6 +1423,321 @@ void CaseRoleHashMismatchRefused() {
   if (g_failures) DumpLog();
 }
 
+// ---- Task 9: DOA2U eyes through the sub_8241D7F0 wrapper (ruling Q9.3-Q9.5) -----------------------------------------
+// Player p = 1 uses palette 1, slot s = 2 (p != s, so a p/s swap reads another palette and another table); the owner
+// whose byte +0x3873F is p holds the model in part 0 or 1; the stand-in writes the native eye slots; the runtime's
+// eyes hook (installed by InstallPackages) moves row 3 by (p2 - p4).H3x3.
+
+constexpr uint32_t kEyeP = 1, kEyeS = 2;
+const eyes::Vec3 kRow17 = {0.0302f, 0.1347f, 0.0772f}, kRow21 = {-0.0291f, 0.1352f, 0.0768f};
+const std::array<float, 6> kEyesA = {0.0331f, 0.1412f, 0.0805f, -0.0297f, 0.1438f, 0.0759f};
+const std::array<float, 6> kEyesB = {0.0402f, 0.1201f, 0.0905f, -0.0388f, 0.1199f, 0.0911f};
+
+Bytes EyesFile(int character, const std::array<float, 6>& v, const char* magic = "D2EYE1") {
+  Bytes b(magic, magic + 6);
+  b.push_back(uint8_t(character));
+  for (float f : v) F32(b, f);
+  return b;
+}
+Hash BuildResource2() {
+  uint8_t* base = Guest();
+  for (uint32_t i = 12; i < kModelBytes; ++i) base[kResource2 + i] = uint8_t(i * 11 + 5);
+  Put32(kResource2, 0x58505232);
+  Put32(kResource2 + 4, 2048);
+  Put32(kResource2 + 8, kModelBytes - 12 - 2048);
+  return doa4::Sha256(std::span<const uint8_t>(base + kResource2, kModelBytes));
+}
+void BindTo(uint32_t model, uint32_t resource) {
+  uint8_t* base = Guest();
+  Put32(model, resource);
+  PPCContext ctx{};
+  {
+    doa4::SurfaceBindingScope scope(ctx, base, model, resource);
+    ctx.r3.u64 = 1;
+  }
+}
+// The guest state the writer reads: player p's head (a 35-degree turn about a skew axis, moved), the slot's pivot
+// table pointer and its rows 17 and 21 (different in all three floats), and garbage in the eye slots.
+void SetEyeGuest(uint32_t p = kEyeP, uint32_t s = kEyeS) {
+  PutM(Palette(p) + eyes::kHeadSlot, F(Rot({1, 2, 3}, 35 * 3.14159265358979323846 / 180, {0.1, 1.5, -0.2})));
+  for (uint32_t b = 0; b < 2; ++b)
+    for (uint32_t k = 0; k < 16; ++k) PutF(Palette(p) + eyes::kEyeSlots[b] + 4 * k, 7.0f + float(k));
+  Put32(eyes::kPivotPointers + s * 4, kPivotTable);
+  for (uint32_t j = 0; j < 3; ++j) {
+    PutF(kPivotTable + eyes::kPivotRows[0] + 4 * j, kRow17[j]);
+    PutF(kPivotTable + eyes::kPivotRows[1] + 4 * j, kRow21[j]);
+  }
+}
+void SetOwner(uint32_t k, uint32_t p, uint32_t holder0, uint32_t holder1 = 0) {
+  uint8_t* base = Guest();
+  base[OwnerAt(k) + eyes::kOwnerPlayer] = uint8_t(p);
+  Put32(OwnerAt(k) + eyes::kOwnerHolders, holder0);
+  Put32(OwnerAt(k) + eyes::kOwnerHolders + 4, holder1);
+  if (holder0) Put32(holder0, kModel);
+  if (holder1) Put32(holder1, kModelB);
+}
+// Runs the wrapper as the game calls it (mode 2: a look-at mode); returns the context after it.
+PPCContext RunEyeWriter(uint32_t p = kEyeP, uint32_t s = kEyeS) {
+  g_events.clear();
+  g_eye_writer = true;
+  PPCContext ctx{};
+  ctx.r3.u64 = p;
+  ctx.r4.u64 = 2;
+  ctx.r5.u64 = s;
+  ctx.lr = 0x8241BBE4;
+  sub_8241D7F0(ctx, Guest());
+  return ctx;
+}
+bool SameBitsF(float a, float b) { return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b); }
+// Both eye slots exactly as the stand-in wrote them.
+bool EyesUnchanged(uint32_t p = kEyeP) {
+  for (size_t b = 0; b < 2; ++b)
+    if (std::memcmp(Guest() + Palette(p) + eyes::kEyeSlots[b], [&] {
+          static Bytes be(64);
+          for (uint32_t k = 0; k < 16; ++k) {
+            const uint32_t u = std::bit_cast<uint32_t>(g_eye_written[b][k]);
+            for (int i = 0; i < 4; ++i) be[4 * k + i] = uint8_t(u >> (24 - 8 * i));
+          }
+          return be.data();
+        }(), 64) != 0)
+      return false;
+  return true;
+}
+// Both eye slots corrected by Q9.5 with the given DOA2U pivots: rows 0-2 and row 3 [3] bit-equal to the stand-in's,
+// row 3 [0..2] = written + (p2 - p4).H3x3 (the test's own double sum) within 1e-5.
+bool EyesCorrected(const std::array<float, 6>& pivots, uint32_t p = kEyeP) {
+  const eyes::Matrix head = GetM(Palette(p) + eyes::kHeadSlot);
+  const eyes::Vec3 rows[2] = {kRow17, kRow21};
+  bool ok = true;
+  for (size_t b = 0; b < 2; ++b) {
+    const eyes::Matrix got = GetM(Palette(p) + eyes::kEyeSlots[b]);
+    for (size_t k = 0; k < 16; ++k)
+      if ((k < 12 || k == 15) && !SameBitsF(got[k], g_eye_written[b][k])) ok = false;
+    for (size_t j = 0; j < 3; ++j) {
+      double want = g_eye_written[b][12 + j];
+      for (size_t i = 0; i < 3; ++i) want += (double(pivots[3 * b + i]) - double(rows[b][i])) * double(head[i * 4 + j]);
+      if (!(std::fabs(double(got[12 + j]) - want) <= 1e-5)) ok = false;
+      if (got[12 + j] == g_eye_written[b][12 + j]) ok = false;  // it moved
+    }
+  }
+  if (!ok) std::printf("  eye slots not corrected as expected\n");
+  return ok;
+}
+doa4::doa2u::PackageFiles EyePackage(const Scratch& s, const std::string& name, const Hash& h,
+                                     const std::array<float, 6>* pivots, int character = 6) {
+  doa4::doa2u::PackageFiles p{.name = name, .surface = s.Write(name + "/s.bin", LiveSurface(h))};
+  if (pivots) p.eyes = s.Write(name + "/eyes.bin", EyesFile(character, *pivots));
+  return p;
+}
+int Rejected() { return CountLines("DOA2U eyes rejected:"); }
+
+void CaseModelWithoutEyesFileUnchanged() {
+  Scratch s("eyes_none");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "plain", h, nullptr)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  SetEyeGuest();
+  SetOwner(1, kEyeP, kHolder);
+  RunEyeWriter();
+  CHECK(Is(g_events, {{"imp sub_8241D7F0", kEyeP}}));
+  CHECK(EyesUnchanged());
+  CHECK(Rejected() == 0);
+  CHECK(CountLines("DOA2U eyes:") == 0);
+  if (g_failures) DumpLog();
+}
+
+void CaseEyesAppliedToRegisteredInstance() {
+  Scratch s("eyes_applied");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  CHECK(CountExact("INFO DOA2U eyes: eyesA character=6") == 1);
+  CHECK(CountExact("INFO DOA2U package loaded: eyesA objects=4 source_chains=0 source_grid_terminals=0 "
+                   "source_accessories=0 source_materials=0") == 1);
+  Bind(kModel);
+  SetEyeGuest();
+  SetOwner(1, kEyeP, kHolder);
+  // fixture: p != s, rows 17 and 21 differ in all three floats
+  CHECK(kEyeP != kEyeS);
+  CHECK(kRow17[0] != kRow21[0] && kRow17[1] != kRow21[1] && kRow17[2] != kRow21[2]);
+  RunEyeWriter();
+  CHECK(EyesCorrected(kEyesA));
+  CHECK(Rejected() == 0);
+  if (g_failures) DumpLog();
+}
+
+void CaseEyesOnPart1Applied() {
+  Scratch s("eyes_part1");
+  const Hash h = BuildResource(), h2 = BuildResource2();
+  CHECK(h != h2);
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "body", h, nullptr), EyePackage(s, "head", h2, &kEyesB)}, &threw);
+  CHECK(!threw && r.loaded == 2);
+  BindTo(kModel, kResource);
+  BindTo(kModelB, kResource2);
+  CHECK(CountLines("DOA2U surface bound:") == 2);
+  SetEyeGuest();
+  SetOwner(1, kEyeP, kHolder, kHolder2);
+  RunEyeWriter();
+  CHECK(EyesCorrected(kEyesB));
+  CHECK(Rejected() == 0);
+  if (g_failures) DumpLog();
+}
+
+void CaseUnregisteredModelUnchanged() {
+  Scratch s("eyes_unregistered");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Put32(kModel, kResource);  // the model object exists but was never bound
+  SetEyeGuest();
+  SetOwner(1, kEyeP, kHolder);
+  RunEyeWriter();
+  CHECK(EyesUnchanged());
+  CHECK(Rejected() == 0);
+  if (g_failures) DumpLog();
+}
+
+void CaseBothPartsWithEyesUnchangedAndCounted() {
+  Scratch s("eyes_both");
+  const Hash h = BuildResource(), h2 = BuildResource2();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "partA", h, &kEyesA), EyePackage(s, "partB", h2, &kEyesB)}, &threw);
+  CHECK(!threw && r.loaded == 2);
+  BindTo(kModel, kResource);
+  BindTo(kModelB, kResource2);
+  SetEyeGuest();
+  SetOwner(1, kEyeP, kHolder, kHolder2);
+  RunEyeWriter();
+  CHECK(EyesUnchanged());
+  CHECK(Rejected() == 1);
+  if (g_failures) DumpLog();
+}
+
+void CaseTwoOwnersMatchUnchangedAndCounted() {
+  Scratch s("eyes_two_owners");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  SetEyeGuest();
+  SetOwner(0, kEyeP, kHolder);
+  SetOwner(2, kEyeP, kHolder);
+  RunEyeWriter();
+  CHECK(EyesUnchanged());
+  CHECK(Rejected() == 1);
+  if (g_failures) DumpLog();
+}
+
+void CaseMatchOnLastOwnerApplied() {
+  Scratch s("eyes_last_owner");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  SetEyeGuest();
+  SetOwner(eyes::kEyeOwners - 1, kEyeP, kHolder);
+  RunEyeWriter();
+  CHECK(EyesCorrected(kEyesA));
+  CHECK(Rejected() == 0);
+  if (g_failures) DumpLog();
+}
+
+void CaseWrapperKeepsRegisters() {
+  Scratch s("eyes_registers");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  SetEyeGuest();
+  SetOwner(1, kEyeP, kHolder);
+  const PPCContext after = RunEyeWriter();
+  CHECK(EyesCorrected(kEyesA));  // positive control: the correction ran after the body
+  CHECK(after.r3.u64 == kClobber + 3 && after.r4.u64 == kClobber + 4 && after.r5.u64 == kClobber + 5);
+  CHECK(after.lr == 0x8241BBE4);
+  if (g_failures) DumpLog();
+}
+
+void CaseBadEyesFileRefusesPackage() {
+  Scratch s("eyes_bad");
+  auto entry = [&](const std::string& name, uint8_t seed, const Bytes& file) {
+    doa4::doa2u::PackageFiles p{.name = name, .surface = s.Write(name + "/s.bin", LiveSurface(FixedHash(seed)))};
+    p.eyes = s.Write(name + "/eyes.bin", file);
+    return p;
+  };
+  Bytes cut = EyesFile(6, kEyesA), longer = EyesFile(6, kEyesA);
+  cut.pop_back();
+  longer.push_back(0);
+  auto nan = kEyesA, wide = kEyesA;
+  nan[4] = std::numeric_limits<float>::quiet_NaN();
+  wide[2] = std::nextafter(0.5f, 1.0f);
+  auto missing = EyePackage(s, "missing", FixedHash(0x47), nullptr);
+  missing.eyes = s.root / "missing" / "no-such-eyes.bin";
+  bool threw;
+  const auto r = InstallNoThrow({entry("short", 0x41, cut), entry("long", 0x42, longer),
+                                 entry("magic", 0x43, EyesFile(6, kEyesA, "D2EYE2")), entry("char", 0x44, EyesFile(25, kEyesA)),
+                                 entry("nan", 0x45, EyesFile(6, nan)), entry("wide", 0x46, EyesFile(6, wide)), missing,
+                                 entry("good", 0x48, EyesFile(24, kEyesA))},
+                                &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(r.refused.size() == 7);
+  CHECK(RefusedWith(r, "short", "eyes file size is not 31 bytes"));
+  CHECK(RefusedWith(r, "long", "oversized eyes file"));
+  CHECK(RefusedWith(r, "magic", "eyes file magic is not D2EYE1"));
+  CHECK(RefusedWith(r, "char", "eyes file character outside 0..24"));
+  CHECK(RefusedWith(r, "nan", "eyes file value not finite"));
+  CHECK(RefusedWith(r, "wide", "eyes file value outside -0.5..0.5"));
+  CHECK(RefusedWith(r, "missing", "eyes file missing"));
+  CHECK(CountExact("INFO DOA2U eyes: good character=24") == 1);
+  CHECK(CountLines("DOA2U eyes:") == 1);
+  if (g_failures) DumpLog();
+}
+
+void CaseSameModelDifferentEyesRefused() {
+  Scratch s("eyes_conflict");
+  const Hash h = FixedHash(0x51), h2 = FixedHash(0x52);
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "e1", h, &kEyesA), EyePackage(s, "e2", h, &kEyesB),
+                                 EyePackage(s, "s1", h2, &kEyesA), EyePackage(s, "s2", h2, &kEyesA)},
+                                &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);  // s1 and s2: one model with equal eyes files is one package
+  CHECK(RefusedWith(r, "e1", "different role files"));
+  CHECK(RefusedWith(r, "e2", "different role files"));
+  CHECK(CountExact("INFO DOA2U eyes: s1, s2 character=6") == 1);
+  if (g_failures) DumpLog();
+}
+
+void CaseEyesExceptionCaught() {
+  Scratch s("eyes_throw");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  SetEyeGuest();
+  SetOwner(1, kEyeP, kHolder);
+  Put32(eyes::kPivotPointers + kEyeS * 4, 0);  // the slot's pivot table pointer is null: the runtime's check throws
+  bool escaped = false;
+  try {
+    RunEyeWriter();
+  } catch (...) {
+    escaped = true;
+  }
+  CHECK(!escaped);
+  CHECK(EyesUnchanged());
+  CHECK(Rejected() == 1);
+  if (g_failures) DumpLog();
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -1355,6 +1768,17 @@ const Case kCases[] = {
     {"missing_package_b_role_file_missing", CasePackageRoleFileMissing},
     {"missing_package_c_two_chain_roles", CasePackageTwoChainRoles},
     {"missing_package_d_shared_part_refuses_both", CasePackageSharedPartRefusesBoth},
+    {"model_without_eyes_file_unchanged", CaseModelWithoutEyesFileUnchanged},
+    {"eyes_applied_to_registered_instance", CaseEyesAppliedToRegisteredInstance},
+    {"eyes_on_part_1_applied", CaseEyesOnPart1Applied},
+    {"unregistered_model_unchanged", CaseUnregisteredModelUnchanged},
+    {"both_parts_with_eyes_unchanged_and_counted", CaseBothPartsWithEyesUnchangedAndCounted},
+    {"two_owners_match_unchanged_and_counted", CaseTwoOwnersMatchUnchangedAndCounted},
+    {"match_on_last_owner_applied", CaseMatchOnLastOwnerApplied},
+    {"wrapper_keeps_registers", CaseWrapperKeepsRegisters},
+    {"bad_eyes_file_refuses_package", CaseBadEyesFileRefusesPackage},
+    {"same_model_different_eyes_refused", CaseSameModelDifferentEyesRefused},
+    {"eyes_exception_caught", CaseEyesExceptionCaught},
 };
 
 int RunCase(const std::string& name) {

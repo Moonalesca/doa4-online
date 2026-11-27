@@ -10,6 +10,7 @@
 #include "doa2u_guest_material.h"
 #include "doa2u_grid.h"
 #include "doa4_sha256.h"
+#include "doa4_doa2u_eyes.h"
 #include <rex/logging.h>
 #if defined(_WIN32)
 #include <process.h>
@@ -69,6 +70,7 @@ struct Package {
   d2::GridRules grids;
   std::vector<AccessoryRule> accessories;
   std::vector<MaterialRule> materials;
+  std::optional<doa2u_eyes::Pivots> eyes;  // DOA4 Online, Task 9: the `eyes` role (D2EYE1), when the entry has one
 };
 std::vector<std::shared_ptr<Package>> packages;
 std::mutex registry_mutex;
@@ -92,6 +94,7 @@ uint64_t grid_writes=0,grid_failures=0;
 uint64_t accessory_draws=0,accessory_failures=0;
 uint64_t material_bindings=0,material_failures=0;
 uint64_t shadow_declaration_bindings=0;
+uint64_t eye_corrections=0,eye_failures=0;  // DOA4 Online, Task 9 (under registry_mutex)
 std::mutex material_mutex;
 std::array<uint32_t,5> material_shaders{};
 uint32_t shadow_vertex_shader=0;
@@ -316,6 +319,60 @@ bool effect(PPCContext& ctx,uint8_t* base,uint32_t descriptor,uint32_t kind){
   if(std::none_of(rules.begin(),rules.end(),[&](const auto& r){return r.kind==kind&&r.signature==signature;}))return false;
   d2::EvaluateSourceEffect(ctx,base,descriptor,kind);return true;
  }catch(const std::exception& e){std::lock_guard lock(registry_mutex);++accessory_failures;if(accessory_failures<=3)REXLOG_ERROR("DOA2U source effect rejected: {}",e.what());return true;}
+}
+// DOA4 Online (DOA2U phase 2 Task 9, rulings Q9.3-Q9.5): the exit of the eye writer sub_8241D7F0(p, mode, s). The
+// candidates are the owners (doa2u_eyes::kEyeOwners) whose byte +0x3873F is p and whose part 0 or 1 holder is a
+// registered, ready instance (as grid_instance). None: nothing (a retail model). More than one, or both parts with
+// eyes: nothing, one failure. One part with eyes: both eye slots of palette p get row 3 += (p2 - p4).H3x3, p4 read
+// live from slot s's pivot table rows 17 and 21. Writes only guest memory (no ctx register); never throws.
+void eye_failure(const std::string& reason) {
+  std::lock_guard lock(registry_mutex);++eye_failures;
+  if(eye_failures<=3)REXLOG_ERROR("DOA2U eyes rejected: {}",reason);
+}
+void eyes(PPCContext& ctx,uint8_t* base,uint32_t player,uint32_t slot) {
+  (void)ctx;
+  namespace e=doa2u_eyes;
+  try {
+    struct Candidate { std::shared_ptr<const Package> part[2]; };
+    std::vector<Candidate> candidates;
+    for(uint32_t k=0;k<e::kEyeOwners;++k){
+      const uint32_t owner=e::kOwnerBase+k*e::kOwnerStride;
+      if(REX_LOAD_U8(owner+e::kOwnerPlayer)!=player)continue;
+      Candidate candidate;bool any=false;
+      for(uint32_t part=0;part<2;++part){
+        const auto holder=REX_LOAD_U32(owner+e::kOwnerHolders+part*4);
+        if(!holder)continue;
+        const auto model=REX_LOAD_U32(holder);
+        std::lock_guard lock(registry_mutex);const auto found=registry.find(model);
+        if(found==registry.end() || !found->second->ready || REX_LOAD_U32(model)!=found->second->resource)continue;
+        candidate.part[part]=found->second->package;any=true;
+      }
+      if(any)candidates.push_back(std::move(candidate));
+    }
+    if(candidates.empty())return;
+    if(candidates.size()>1){eye_failure("player "+std::to_string(player)+" matches "+std::to_string(candidates.size())+" owners");return;}
+    const auto& c=candidates[0];
+    const bool eyes0=c.part[0] && c.part[0]->eyes, eyes1=c.part[1] && c.part[1]->eyes;
+    if(!eyes0 && !eyes1)return;
+    if(eyes0 && eyes1){eye_failure("both parts of player "+std::to_string(player)+" have eyes");return;}
+    const e::Pivots& pivots=*(eyes0?c.part[0]:c.part[1])->eyes;
+    require(player<e::kPlayers,"eye player outside 0..3");
+    require(slot<=0xFF,"eye slot outside 0..255");
+    const uint32_t table=REX_LOAD_U32(e::kPivotPointers+slot*4);
+    require(table>=0x82000000u && table<0x84000000u,"eye pivot table outside the game image");
+    const uint32_t palette=e::kPalettes+player*e::kPaletteStride;
+    auto load=[&](uint32_t address){e::Matrix m;for(uint32_t i=0;i<16;++i)m[i]=std::bit_cast<float>(REX_LOAD_U32(address+i*4));return m;};
+    const e::Matrix head=load(palette+e::kHeadSlot);
+    std::array<e::Matrix,2> slots;std::array<e::Vec3,2> native;
+    for(size_t b=0;b<2;++b){
+      slots[b]=load(palette+e::kEyeSlots[b]);
+      for(uint32_t j=0;j<3;++j)native[b][j]=std::bit_cast<float>(REX_LOAD_U32(table+e::kPivotRows[b]+j*4));
+    }
+    e::Correct(slots,head,native,pivots);
+    for(size_t b=0;b<2;++b)for(uint32_t j=0;j<3;++j)REX_STORE_U32(palette+e::kEyeSlots[b]+(12+j)*4,std::bit_cast<uint32_t>(slots[b][12+j]));
+    std::lock_guard lock(registry_mutex);++eye_corrections;
+  }catch(const std::exception& ex){eye_failure(ex.what());}
+  catch(...){eye_failure("unknown error");}
 }
 uint64_t grid_select(uint8_t* base,uint32_t descriptor) {
   try {
@@ -559,7 +616,7 @@ namespace {
 // entries naming one model can be compared role by role.
 struct RoleBytes {
   std::vector<uint8_t> surface;
-  std::optional<std::vector<uint8_t>> arm_roll,chains,head_chains,grids,accessories,materials;
+  std::optional<std::vector<uint8_t>> arm_roll,chains,head_chains,grids,accessories,materials,eyes;
   bool operator==(const RoleBytes&) const = default;
 };
 long long process_id() {
@@ -661,6 +718,12 @@ std::shared_ptr<Package> ReadPackage(const doa2u::PackageFiles& files,RoleBytes&
     const auto n=le32(rules,40);require(n>0 && n<=4096 && rules.size()==44+n*8,"invalid material rule extent");std::set<uint32_t> offsets;
     for(size_t p=44;p<rules.size();p+=8){MaterialRule rule{le32(rules,p),le32(rules,p+4)};require(rule.offset<package.bytes && package.bytes-rule.offset>=256 && rule.kind>0 && rule.kind<=4 && offsets.insert(rule.offset).second,"invalid material rule");package.materials.push_back(rule);}
   }
+  if(files.eyes){  // DOA4 Online, Task 9 (ruling Q9.1): D2EYE1, 31 bytes, no model hash
+    const auto& bytes=*(roles.eyes=read_role(*files.eyes,doa2u_eyes::kFileBytes,"eyes","oversized eyes file"));
+    std::string reason;
+    package.eyes=doa2u_eyes::ParseFile(bytes,&reason);
+    if(!package.eyes) throw std::runtime_error(reason);
+  }
   return result;
 }
 std::string joined(const std::vector<std::string>& names) {
@@ -725,9 +788,11 @@ InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
       REXLOG_INFO("[doa4][DOA2U] no packages, native rendering active");
       return result;
     }
-    for(const auto& package:accepted)
+    for(const auto& package:accepted) {
       REXLOG_INFO("DOA2U package loaded: {} objects={} source_chains={} source_grid_terminals={} source_accessories={} source_materials={}",
           joined(package->names),package->mapping.size(),package->head_chains.size(),package->grids.records.size(),package->accessories.size(),package->materials.size());
+      if(package->eyes) REXLOG_INFO("DOA2U eyes: {} character={}",joined(package->names),int(package->eyes->character));
+    }
     // Captures (diagnostic .bin files written during play) only on request: the file doa2u-capture.enabled in the
     // user data logs folder (the patch turned them on by default).
     bool captures=false;
@@ -749,6 +814,7 @@ InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
     source_accessory_draw_hook=accessory_draw;
     source_material_hook=material;
     source_effect_hook=effect;
+    source_eyes_hook=eyes;  // DOA4 Online, Task 9: set with the others, before `active`
     active.store(true,std::memory_order_release);  // after every hook: a wrapper that sees it sees them
     result.loaded=int(accepted.size());
   } catch(const std::exception& e) {

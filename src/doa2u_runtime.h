@@ -7,7 +7,8 @@
 #include <vector>
 namespace doa4::doa2u {
 // One costume's DOA2U package, its files named by role (the start-up check finds them; the runtime never scans a
-// folder). `chains` and `head_chains` are exclusive. `eyes` is Task 9's role and is not read yet.
+// folder). `chains` and `head_chains` are exclusive. `eyes` (DOA4 Online, Task 9) is read: the D2EYE1 format of
+// doa4_doa2u_eyes.h (31 bytes, both eyes' DOA2U pivots), used by the eye writer's exit hook.
 struct PackageFiles {
   std::string name;
   std::filesystem::path surface;
@@ -24,7 +25,8 @@ struct InstallResult {
 // Call before InstallPackages.
 void SetCaptureLogsFolder(const std::filesystem::path& logs);
 // Reads and checks every package, keyed by model hash (the SHA-256 and byte count of the converted .tpr, read from
-// the surface file; every role file carries the same hash). A package whose file is missing or fails a check is
+// the surface file; every role file but `eyes` carries the same hash; `eyes` is 31 bytes with no hash, compared byte
+// for byte like the others). A package whose file is missing or fails a check is
 // refused alone, with its name and the reason; an equal model hash with different role files refuses every entry of
 // that model. Never throws. Runs at most once per process: a later call refuses every entry "already installed" and
 // changes nothing. With nothing installed every hook stays null (native rendering).

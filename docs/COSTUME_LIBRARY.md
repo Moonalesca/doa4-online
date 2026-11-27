@@ -195,8 +195,9 @@ has one.
 **Packages.** Once the library is in place with its rows on, the DOA2U runtime is given the `package` lines of every
 listed outfit the split check kept: one entry per model with a package (a model named twice by one outfit, as
 `body default` does, once), named `<source>/<label> <model file>`, each role file read from the source folder. The roles
-map to the runtime's files of the same name; `eyes` is passed on but the runtime does not read it yet (it is neither
-checked nor compared). The runtime reads and checks each entry; a refused entry refuses every outfit that holds it (a
+map to the runtime's files of the same name; `eyes` (31 bytes: `D2EYE1`, the character, then both eyes' DOA2U pivots
+as six little-endian floats; no model hash) is checked and compared like the others, and turns that model's eyes about
+DOA2U's own pivots. The runtime reads and checks each entry; a refused entry refuses every outfit that holds it (a
 part's package shared by two outfits refuses both), with the runtime's reason:
 
 ```

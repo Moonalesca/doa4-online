@@ -15,9 +15,10 @@
 // tests/tools/test_doa2u_copies.py pins every wrapper's statements; tests/host/doa2u_runtime_host_test.cpp drives
 // them (cases hooks_inert_without_packages and hooks_route_to_runtime_with_package).
 //
-// After them, five more REX_HOOK_RAW wrappers that are not the patch's (DOA2U phase 2 Tasks 7 and 8): the select screen's
-// decode for library format 2 outfits (sub_82525200, sub_82525848, sub_82526B78) and the second list's resets
-// (sub_825249A0, sub_82524D78), gated on doa2u_select::AnyOutfits.
+// Six more REX_HOOK_RAW wrappers are not the patch's: the eye writer's exit (sub_8241D7F0, DOA2U phase 2 Task 9, after
+// the entry/exit wrappers, gated on doa2u::Active like them; tests/host/doa2u_runtime_host_test.cpp drives it), and
+// (Tasks 7 and 8) the select screen's decode for library format 2 outfits (sub_82525200, sub_82525848, sub_82526B78)
+// and the second list's resets (sub_825249A0, sub_82524D78), gated on doa2u_select::AnyOutfits.
 
 #include <cstdint>
 #include <cstring>
@@ -81,6 +82,16 @@ REX_HOOK_RAW(sub_82783218) {
   if (!doa4::doa2u::Active()) return __imp__sub_82783218(ctx, base);
   doa4::SourceMaterialScope doa2u_material{ctx, base, ctx.r3.u32};
   __imp__sub_82783218(ctx, base);
+}
+
+// DOA4 Online's own (DOA2U phase 2 Task 9, ruling Q9.3; not the patch's): the eye writer sub_8241D7F0(r3 = player,
+// r4 = mode, r5 = slot) writes eye bones 17 and 21 on every call; at its exit the runtime moves a DOA2U costume's eye
+// matrices onto DOA2U's pivots (doa4_doa2u_eyes.h). p and s are read at entry; no register is touched after the body.
+REX_HOOK_RAW(sub_8241D7F0) {
+  if (!doa4::doa2u::Active()) return __imp__sub_8241D7F0(ctx, base);
+  const uint32_t player = ctx.r3.u32, slot = ctx.r5.u32;
+  __imp__sub_8241D7F0(ctx, base);
+  if (doa4::source_eyes_hook) doa4::source_eyes_hook(ctx, base, player, slot);
 }
 
 // ---- the mid-body copies ----------------------------------------------------------------------------------------

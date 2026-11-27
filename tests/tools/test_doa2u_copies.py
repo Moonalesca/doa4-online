@@ -11,8 +11,9 @@ in all.
 src/doa4_doa2u_hooks.cpp holds the 14 REX_HOOK_RAW wrappers (7 entry/exit wrappers around the generated body, 7 that
 call the copies). Each one's statements are pinned; the first is the inert guard (no package loaded: the generated body
 runs and nothing else). Each target is hooked once in src/. The same file also holds Task 7's three select-screen hooks
-(sub_82525200, sub_82525848, sub_82526B78) and Task 8's two reset hooks (sub_825249A0, sub_82524D78); not the patch's,
-not pinned here: tests/host/doa2u_select_host_test.cpp tests their decisions.
+(sub_82525200, sub_82525848, sub_82526B78), Task 8's two reset hooks (sub_825249A0, sub_82524D78) and Task 9's eye
+writer exit (sub_8241D7F0); not the patch's, not pinned here: tests/host/doa2u_select_host_test.cpp tests the select
+decisions, tests/host/doa2u_runtime_host_test.cpp drives the eye wrapper.
 
 The start-up call (ruling Q6.4a, DOA2U Task 6; it replaced Q1.6): doa2u::InstallPackages is called in one place in src,
 doa2u::InstallAtStartUp in doa2u_runtime.cpp (which sets the capture folder first); that is called once in src, as a
