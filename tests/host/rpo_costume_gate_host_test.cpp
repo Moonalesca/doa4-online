@@ -89,6 +89,16 @@ static void Overlay() {
   gate::OnRoomEntered();
   CHECK(gate::TakeOverlay());
   CHECK(!gate::TakeOverlay());
+  // fix round 2 (review F7): a first entry undone before the take (an undelivered create or join) shows nothing with
+  // no room behind it; the overlay stays owed and shows at the next room actually entered, once
+  gate::ResetForTest();
+  gate::OnRoomEntered();
+  gate::OnRoomLeft();
+  CHECK(!gate::TakeOverlay());
+  CHECK(!gate::TakeOverlay());
+  gate::OnRoomEntered();
+  CHECK(gate::TakeOverlay());
+  CHECK(!gate::TakeOverlay());
   CHECK(gate::kOverlayMs == 8000);
   CHECK(std::string_view(gate::kOverlayText) == "DOA ONLINE: retail costumes only in this version");
   CHECK(std::string_view(gate::kNoTablesText) == "DOA ONLINE is offline: costume tables could not be read.");

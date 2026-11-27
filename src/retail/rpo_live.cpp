@@ -749,6 +749,23 @@ void EndRoomLocked(Rooms& r, uint64_t sid) {
   r.joined.reset();  // Task 15
 }
 
+// Task 21 (rpo_costume_gate.h): the gate's events, each under mu (fix round 2, review F3: so a leave or delete of the
+// sid cannot land between a success and its store) and each with one line (F4), said by the caller after mu:
+//   gate: retail only on (<create ok|join ok>, room <sid, 16 hex digits>)
+//   gate: retail only off (<leave|delete|undelivered create|undelivered join>, room <sid>)
+// with "; it was on" / "; it was off" before the ")" when the event did not change the flag.
+std::string SidHex(uint64_t sid) { return Hex32(uint32_t(sid >> 32)) + Hex32(uint32_t(sid)); }
+void GateOnLocked(const char* cause, uint64_t sid, std::vector<std::string>& lines) {
+  const bool was = gate::RetailOnly();
+  gate::OnRoomEntered();
+  lines.push_back(std::string("gate: retail only on (") + cause + ", room " + SidHex(sid) + (was ? "; it was on)" : ")"));
+}
+void GateOffLocked(const char* cause, uint64_t sid, std::vector<std::string>& lines) {
+  const bool was = gate::RetailOnly();
+  gate::OnRoomLeft();
+  lines.push_back(std::string("gate: retail only off (") + cause + ", room " + SidHex(sid) + (was ? ")" : "; it was off)"));
+}
+
 // The pushes (OnFrame steps 3 and 4, and FinishJoin, PR-14b). Under mu.
 void DrainPushesLocked(Rooms& r, Client& c, std::vector<std::string>& lines) {
   wire::Members m;
@@ -944,6 +961,7 @@ uint32_t FinishCreate(uint32_t ticket) {
         r.qos_sent = r.room.qos;  // Task 15: what the create carried
         r.joined.reset();
         result = 0;
+        GateOnLocked("create ok", r.sid, lines);  // Task 21: the game hosts a DOA ONLINE room from here
       } else {
         // a room made for a sid the game has since left (a delete reported while it was held): deleted again
         if (m && m->status == 0) c->Post(wire::kTypeRoomDelete, wire::Encode(wire::RoomDelete{SidBytes(h.sid)}));
@@ -952,7 +970,6 @@ uint32_t FinishCreate(uint32_t ticket) {
     }
   }
   Say(lines);
-  if (result == 0) gate::OnRoomEntered();  // Task 21: the game hosts a DOA ONLINE room from here
   return result;
 }
 
@@ -1048,6 +1065,7 @@ uint32_t FinishJoin(uint32_t ticket) {
           r.joined.reset();
         }
         result = 0;
+        GateOnLocked("join ok", h.sid, lines);  // Task 21: the game is a member of a DOA ONLINE room from here
       } else {
         // joined a room the game has since left (a leave or delete reported while it was held): left again
         if (m && m->status == 0) c->Post(wire::kTypeRoomLeave, wire::Encode(wire::RoomLeave{SidBytes(h.sid)}));
@@ -1056,7 +1074,6 @@ uint32_t FinishJoin(uint32_t ticket) {
     }
   }
   Say(lines);
-  if (result == 0) gate::OnRoomEntered();  // Task 21: the game is a member of a DOA ONLINE room from here
   return result;
 }
 
@@ -1133,17 +1150,21 @@ void Report(uint8_t type, uint64_t sid) {
   c->Post(type, std::move(body));
   if (type != wire::kTypeRoomLeave && type != wire::kTypeRoomDelete) return;
   Rooms& r = RM();
-  std::lock_guard<std::mutex> l(r.mu);
-  // R105: the game's leave (0x000B0013) is the HOST's when a member leaves; the host goes on hosting: nothing changes
-  // here (the server answers it 0 and changes nothing, R22a; its next MEMBERS updates the room), and it is not
-  // re-posted (R106)
-  if (type == wire::kTypeRoomLeave && r.hosting && r.sid == sid) return;
-  r.last_end = Rooms::EndReport{type, sid, now};  // R106: re-posted once at the next sign-in rise
-  if (r.sid != sid) return;
-  EndRoomLocked(r, sid);
-  // Task 21: the game left or deleted its room (a host's report of a member leaving returned above): retail-only ends
-  gate::OnRoomLeft();
-  if (Carrier* k = TheCarrier()) k->ClearRoom();
+  std::vector<std::string> lines;
+  {
+    std::lock_guard<std::mutex> l(r.mu);
+    // R105: the game's leave (0x000B0013) is the HOST's when a member leaves; the host goes on hosting: nothing
+    // changes here (the server answers it 0 and changes nothing, R22a; its next MEMBERS updates the room), and it is
+    // not re-posted (R106)
+    if (type == wire::kTypeRoomLeave && r.hosting && r.sid == sid) return;
+    r.last_end = Rooms::EndReport{type, sid, now};  // R106: re-posted once at the next sign-in rise
+    if (r.sid != sid) return;
+    EndRoomLocked(r, sid);
+    // Task 21: the game left or deleted its room (a host's report of a member leaving returned above): retail-only ends
+    GateOffLocked(type == wire::kTypeRoomLeave ? "leave" : "delete", sid, lines);
+    if (Carrier* k = TheCarrier()) k->ClearRoom();
+  }
+  Say(lines);
 }
 
 void UndeliveredCreate(uint32_t ticket) {
@@ -1168,7 +1189,7 @@ void UndeliveredCreate(uint32_t ticket) {
       if (Carrier* k = TheCarrier()) k->ClearRoom();
     }
     // Task 21 fix round 1 (R259): the latest success, which turned the gate on, never put the game in a room
-    gate::OnRoomLeft();
+    GateOffLocked(s.type == wire::kTypeRoomCreate ? "undelivered create" : "undelivered join", s.sid, lines);
   }
   Say(lines);
 }

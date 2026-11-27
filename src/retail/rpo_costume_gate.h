@@ -63,7 +63,8 @@ const RetailMax* CapturedRetailMax();
 void OnRoomEntered();
 void OnRoomLeft();
 bool RetailOnly();
-// True exactly once per program run, at the first OnRoomEntered.
+// True exactly once per program run, from the first OnRoomEntered on, and only while RetailOnly() (fix round 2, review
+// F7: an entry undone before the UI tick took it leaves the overlay owed to the next room actually entered).
 bool TakeOverlay();
 
 // min(count, by_character[character]); a locked 0 stays 0; a character at or past max.count gives 0 (the same on both

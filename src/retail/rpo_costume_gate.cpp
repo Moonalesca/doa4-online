@@ -51,7 +51,12 @@ void OnRoomLeft() { g_retail_only.store(false, std::memory_order_release); }
 
 bool RetailOnly() { return g_retail_only.load(std::memory_order_acquire); }
 
-bool TakeOverlay() { return g_overlay.exchange(false, std::memory_order_acq_rel); }
+// Fix round 2 (review F7): taken only while the game is in a room, so a first entry that was undone (an undelivered
+// create or join, R259) leaves it owed to the next room the game really enters.
+bool TakeOverlay() {
+  if (!g_retail_only.load(std::memory_order_acquire)) return false;
+  return g_overlay.exchange(false, std::memory_order_acq_rel);
+}
 
 uint8_t ClampCount(uint8_t character, uint8_t count, const RetailMax& max) {
   if (character >= max.count || character >= kMaxCharacters) return 0;
