@@ -21,7 +21,8 @@
 //   stays online). kNoAnswer: kOffline with kNoAnswerText; kBadServer: kOffline with kBadServerText (review L4).
 //   kRefused: kOffline with kRefusedPrefix + the
 //   client's sanitised REFUSE text (whatever its code: the start follows SignIn::Result, never the code). An empty host
-//   (the built-in kServerHost of this milestone) is kNoAnswer with no connection attempt (rpo_client.h).
+//   (the built-in kServerHost: empty in the default build; the two-PC test build (DOA4_RPO_TEST_BUILD) has the
+//   droplet's, rpo_config.h) is kNoAnswer with no connection attempt (rpo_client.h).
 // - logs one line through `log`: "start: online as <name> (player <number>)", "start: offline: <text>" or
 //   "start: refused: <text>".
 // - an online start only (Task 13, R91): starts the process's one room carrier (rpo_carrier.h) to the server's room

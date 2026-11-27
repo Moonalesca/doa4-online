@@ -54,6 +54,7 @@
 #include "rp_fold.h"
 #include "rp_hash.h"
 #include "rp_live.h"
+#include "rpo_config.h"
 #include "rpo_live.h"
 
 namespace doa4::rp {
@@ -236,6 +237,11 @@ void OnFrame(uint8_t* base) {
 }
 
 void AtStart(const std::filesystem::path& user_data, bool session_process) {
+#ifdef DOA4_RPO_TEST_BUILD
+  // Plan Task 22 (R282, R283): the two-PC test build says so itself, once, in every mode (DOA4_RP=off included); a run
+  // judges the variant by this line, never by the build command. The same text is what release_stage.py refuses.
+  REXLOG_INFO("[doa4][RP] {}", rpo::kTestBuildMarker);
+#endif
   // Every mode, the switch unset included: a run is judged only with audio_mute=true here.
   REXLOG_INFO("[doa4][RP] audio_mute={}", rex::cvar::Query<bool>("audio_mute") ? "true" : "false");
   const Switch& s = Get();
@@ -278,6 +284,9 @@ void AtStart(const std::filesystem::path& user_data, bool session_process) {
       log.file = f;
     }
     LogLine(OnlineStartLine());
+#ifdef DOA4_RPO_TEST_BUILD
+    LogLine(rpo::kTestBuildMarker);  // Task 22: the friend sends rpo.log, not game.log, so the variant is here too
+#endif
     rex::kernel::xam::live_hooks().log = WriteLine;
     REXLOG_INFO("[doa4][RP] DOA4_RP=online: rpo.log {}, server {}, key {}, udp port {}", shown,
                 s.rpo_server_given ? "DOA4_RPO_SERVER" : s.rpo_host.empty() ? "none (built-in empty)" : "built-in",

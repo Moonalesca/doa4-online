@@ -76,6 +76,17 @@ static bool Threw(const std::map<std::string, std::string>& env, Switch* out) {
 
 using Key = std::array<uint8_t, 32>;
 
+// 64 lower-case hex digits, byte 0 first.
+static std::string Hex(const Key& k) {
+  static const char kDigits[] = "0123456789abcdef";
+  std::string s;
+  for (uint8_t b : k) {
+    s += kDigits[b >> 4];
+    s += kDigits[b & 0xF];
+  }
+  return s;
+}
+
 // Task 12: the real-online settings at their defaults (nothing of a refused or another mode's value kept).
 static bool RpoDefaults(const Switch& s) {
   return s.rpo_host.empty() && s.rpo_port == 0 && !s.rpo_server_given && s.rpo_key == Key{} &&
@@ -127,13 +138,20 @@ static Env Online(std::initializer_list<std::pair<const std::string, std::string
 static void OnlineChecks(const std::string& missing) {
   std::printf("variant: %s\n", kVariant);
   std::fflush(stdout);  // a crash below still shows which exe ran
-  {  // online with nothing else: the built-ins of rpo_config.h (kServerHost "" at rpo_config.h:20, kServerPort 7400
-     // at :21, kServerKey all zero at :22: the key pin cannot tell "applied" from "left at the default" until Task 22
-     // fills it), DOA4_RPO_UDP_PORT's default 7240; needs neither DOA4_RP_INDEX nor DOA4_RP_DIR
+  {  // online with nothing else: the built-ins of rpo_config.h, DOA4_RPO_UDP_PORT's default 7240; needs neither
+     // DOA4_RP_INDEX nor DOA4_RP_DIR. Ruling R283: the default build keeps kServerHost "" and kServerKey all zero (the
+     // key pin there cannot tell "applied" from "left at the default"); the two-PC test build has the droplet's
+     // address and key, so its pin can: the key is hex-encoded and compared with the ledger's text (L22c), so a wrong
+     // byte in rpo_config.h is a FAIL.
     const Switch o = Run(Online());
     CHECK(o.mode == Mode::kOnline && o.problem.empty());
+#ifdef DOA4_RPO_TEST_BUILD
+    CHECK(o.rpo_host == "134.199.251.114" && o.rpo_port == 7400 && !o.rpo_server_given);
+    CHECK(Hex(o.rpo_key) == "981820baf3521feb9f1711fbd8329836d2160248a704028d4cd58913b582fc81" && !o.rpo_key_given);
+#else
     CHECK(o.rpo_host.empty() && o.rpo_port == 7400 && !o.rpo_server_given);
     CHECK(o.rpo_key == Key{} && !o.rpo_key_given);
+#endif
     CHECK(o.rpo_udp_port == 7240 && !o.rpo_allow_private && !o.rpo_block_direct && o.ignored.empty());
     CHECK(o.index == 0 && o.name.empty() && o.dir.empty() && o.ping_ms == 10 && !o.diag && o.answers_file.empty());
   }
@@ -210,12 +228,26 @@ static void OnlineChecks(const std::string& missing) {
      // only for a missing key (64 zeros pass), the check also without a server (the built-in empty host).
     const std::string zeros(64, '0');
     const char* need = "DOA4_RPO_KEY is missing or all zero";
+#ifdef DOA4_RPO_TEST_BUILD
+    {  // R283: the test build's built-in key is real, so a server with no DOA4_RPO_KEY takes it (rp_switch.h: "Unset:
+       // kServerKey"); no problem
+      const Switch b = Run(Online({{"DOA4_RPO_SERVER", "127.0.0.1:7400"}}));
+      CHECK(b.mode == Mode::kOnline && b.problem.empty() && b.rpo_server_given && b.rpo_host == "127.0.0.1" &&
+            !b.rpo_key_given && Hex(b.rpo_key) == "981820baf3521feb9f1711fbd8329836d2160248a704028d4cd58913b582fc81");
+    }
+#else
     CHECK(Refused(Run(Online({{"DOA4_RPO_SERVER", "127.0.0.1:7400"}})), need));
+#endif
     CHECK(Refused(Run(Online({{"DOA4_RPO_SERVER", "rpo.example.com:7400"}, {"DOA4_RPO_KEY", zeros}})), need));
     const Switch k = Run(Online({{"DOA4_RPO_SERVER", "127.0.0.1:7400"}, {"DOA4_RPO_KEY", some_key}}));
     CHECK(k.mode == Mode::kOnline && k.problem.empty() && k.rpo_server_given && k.rpo_key_given && k.rpo_key[0] == 0x11);
-    const Switch z = Run(Online({{"DOA4_RPO_KEY", zeros}}));  // no server (the built-in host is empty): no problem
+    const Switch z = Run(Online({{"DOA4_RPO_KEY", zeros}}));
+#ifdef DOA4_RPO_TEST_BUILD
+    CHECK(Refused(z, need));  // R283: the test build's built-in host is a server, so the zero key is refused (C1)
+#else
+    // no server (the default build's built-in host is empty): no problem
     CHECK(z.mode == Mode::kOnline && z.problem.empty() && z.rpo_host.empty() && z.rpo_key == Key{} && z.rpo_key_given);
+#endif
     // a malformed key beside a server: the key's own problem only
     const Switch m = Run(Online({{"DOA4_RPO_SERVER", "127.0.0.1:7400"}, {"DOA4_RPO_KEY", "x"}}));
     CHECK(Refused(m, "DOA4_RPO_KEY=x is not 64 hex digits") && !Names(m, need));

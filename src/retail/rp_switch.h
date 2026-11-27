@@ -30,8 +30,9 @@
 //   DOA4_RPO_SERVER       host:port. host: an IPv4 address (four decimal numbers 0 to 255, no leading zero; a value of
 //                         digits and dots only is read as one) or a name (letters, digits, '-' and '.', labels of 1 to
 //                         63, no label starting or ending with '-', at most 253 bytes); port 1 to 65535. Unset: the
-//                         built-in rpo_config.h kServerHost / kServerPort (an empty built-in host: no server, the start
-//                         is offline with no connection attempt).
+//                         built-in rpo_config.h kServerHost / kServerPort. The built-in host is empty in the default
+//                         build (no server: the start is offline with no connection attempt); the two-PC test build
+//                         (DOA4_RPO_TEST_BUILD) has the droplet's, with its key (ruling R283).
 //   DOA4_RPO_KEY          64 hex digits (either case): the server's Ed25519 public key. Unset: kServerKey. A server
 //                         (given or built in) whose key is missing or all zero is a problem (review C1: the zero
 //                         key means "no key").

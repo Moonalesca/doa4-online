@@ -143,6 +143,29 @@ set(DOA4_NETPLAY_VERSION "0.3.8" CACHE STRING "major.minor.patch of the next rel
 target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_RELEASE_TAG="${DOA4_RELEASE_TAG}"
     DOA4_RELEASE_REPO="${DOA4_RELEASE_REPO}" DOA4_RELEASE_CHANNEL="${DOA4_RELEASE_CHANNEL}")
 
+# ---- rpo test build (begin) ----
+# Real online Task 22 (plan D22, rulings R282 and R283): the two-PC test build compiles with DOA4_RPO_TEST_BUILD (an
+# unset DOA4_RP is then `online`, and rpo_config.h has the droplet's address and key). It is ON only through the
+# win-amd64-rpo-test preset (CMakePresets.json), whose build folder is its own: a cache option is kept in its folder,
+# so ON in the shared win-amd64-release folder would reach every later build there. Refused here: ON in a folder not
+# named win-amd64-rpo-test, and ON with a release tag (the release workflow sets DOA4_RELEASE_TAG). The test build
+# logs src/retail/rpo_config.h's kTestBuildMarker at start, and tools/release_stage.py refuses an exe holding it.
+option(DOA4_RPO_TEST_BUILD "Real online: the two-PC test build (preset win-amd64-rpo-test only)" OFF)
+if(DOA4_RPO_TEST_BUILD)
+    get_filename_component(DOA4_RPO_TEST_FOLDER "${CMAKE_BINARY_DIR}" NAME)
+    if(NOT DOA4_RPO_TEST_FOLDER STREQUAL "win-amd64-rpo-test")
+        message(FATAL_ERROR "DOA4_RPO_TEST_BUILD=ON only in a build folder named win-amd64-rpo-test (cmake --preset "
+            "win-amd64-rpo-test), never in ${CMAKE_BINARY_DIR}; to clear it here: -DDOA4_RPO_TEST_BUILD=OFF")
+    endif()
+    if(NOT DOA4_RELEASE_TAG STREQUAL "dev")
+        message(FATAL_ERROR "DOA4_RPO_TEST_BUILD=ON with DOA4_RELEASE_TAG=${DOA4_RELEASE_TAG}: a release never "
+            "carries the two-PC test build")
+    endif()
+    message(STATUS "DOA4_RPO_TEST_BUILD: the two-PC test build")
+    target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_RPO_TEST_BUILD)
+endif()
+# ---- rpo test build (end) ----
+
 # Netplay: GekkoNet (BSD-2) for the lockstep input exchange, without its ASIO adapter (the port's transport
 # carries its packets), and miniupnpc (BSD-3) to open the host's port on the router. Both from the DOA2U
 # netplay tree (third_party/README.md).

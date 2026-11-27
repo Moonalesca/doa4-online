@@ -1,7 +1,7 @@
 @echo off
 rem Builds the netplay worktree this script lives in (docs/BUILDING.md section 6), with the SDK from DOA4_SDK
 rem (default: sdk-np1 beside this worktree, in forward slashes as docs/BUILDING.md section 6 asks).
-rem Usage: np_build.bat configure | build [snapshot-tag]
+rem Usage: np_build.bat configure | build [snapshot-tag] | configure-rpo-test | build-rpo-test [snapshot-tag]
 rem With a tag, the exe and its two DLLs are copied to out\build\win-amd64-release\np_bin\<tag>\.
 rem No errorlevel variable is read inside a parenthesised block: cmd expands it when the block is read.
 rem PGO (docs/PGO.md), configure only. DOA4_PGO unset: tools\pgo_source_id.py check decides (pgo\doa4.profdata is
@@ -13,6 +13,20 @@ rem -mllvm -static-func-full-module-prefix=false: a file-local function's profil
 rem instead of <absolute path>;<function>, so a profile made here matches a build at any other path (CI). The two
 rem -fmacro-prefix-map flags (game root to /doa4, SDK root to /rexglue-sdk) do the same for anonymous-namespace names,
 rem whose ?A0x hash clang takes from the source file's name; they also make __FILE__ read /doa4/... in these builds.
+rem Real online Task 22 (rulings R282, R283): "configure-rpo-test" and "build-rpo-test [snapshot-tag]" do the same for
+rem the two-PC test build (the DOA4_RPO_TEST_BUILD define) in its own folder out\build\win-amd64-rpo-test (preset
+rem win-amd64-rpo-test, configured with --fresh every time, so nothing of an earlier configure is kept; its snapshots go
+rem to that folder's np_bin\<tag>\). The define never reaches the shared win-amd64-release folder: a CMake option is
+rem kept in a folder's cache, and CMakeLists.txt refuses it ON in any other folder. NP_PRESET and NP_FRESH are set here
+rem from the verb only, never taken from the caller's environment.
+set "NP_PRESET=win-amd64-release"
+set "NP_FRESH="
+set "NP_VERB=%~1"
+if "%NP_VERB%"=="configure-rpo-test" set "NP_PRESET=win-amd64-rpo-test"
+if "%NP_VERB%"=="configure-rpo-test" set "NP_FRESH= --fresh"
+if "%NP_VERB%"=="configure-rpo-test" set "NP_VERB=configure"
+if "%NP_VERB%"=="build-rpo-test" set "NP_PRESET=win-amd64-rpo-test"
+if "%NP_VERB%"=="build-rpo-test" set "NP_VERB=build"
 set "PGO_GEN_DIR="
 if not defined DOA4_PGO goto pgo_dir_done
 if /i not "%DOA4_PGO:~0,4%"=="gen:" goto pgo_dir_done
@@ -31,7 +45,7 @@ call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools
 set "PATH=C:\Program Files\LLVM\bin;%PATH%"
 cd /d "%~dp0.."
 set "PGO_ROOT=%CD:\=/%"
-if not "%1"=="configure" goto build
+if not "%NP_VERB%"=="configure" goto build
 set "PGO_C="
 set "PGO_SHLINK="
 if not defined DOA4_PGO goto pgo_check
@@ -60,14 +74,14 @@ findstr /b /l /c:"pgo: use " out\pgo_check.txt >nul && set "PGO_USE_LINE=1"
 if defined PGO_USE_LINE if not defined PGO_C echo pgo: use line read but no flag set
 if defined PGO_USE_LINE if not defined PGO_C exit /b 1
 :pgo_ready
-cmake --preset win-amd64-release "-DREXSDK_DIR=%DOA4_SDK%" "-DCMAKE_C_FLAGS=-march=x86-64-v2%PGO_C%" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2%PGO_C%" "-DCMAKE_EXE_LINKER_FLAGS=" "-DCMAKE_SHARED_LINKER_FLAGS=%PGO_SHLINK%" "-DDOA4_RELEASE_CHANNEL=alpha"
+cmake --preset %NP_PRESET%%NP_FRESH% "-DREXSDK_DIR=%DOA4_SDK%" "-DCMAKE_C_FLAGS=-march=x86-64-v2%PGO_C%" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2%PGO_C%" "-DCMAKE_EXE_LINKER_FLAGS=" "-DCMAKE_SHARED_LINKER_FLAGS=%PGO_SHLINK%" "-DDOA4_RELEASE_CHANNEL=alpha"
 if errorlevel 1 exit /b 1
 exit /b 0
 :build
-cmake --build --preset win-amd64-release
+cmake --build --preset %NP_PRESET%
 if errorlevel 1 exit /b 1
 if "%2"=="" exit /b 0
-set "BIN=%CD%\out\build\win-amd64-release"
+set "BIN=%CD%\out\build\%NP_PRESET%"
 if exist "%BIN%\np_bin\%2" goto exists
 mkdir "%BIN%\np_bin\%2"
 copy /y "%BIN%\dead_or_alive_4.exe" "%BIN%\np_bin\%2\" >nul
