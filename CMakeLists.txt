@@ -109,6 +109,7 @@ set(DEADORALIVE4_SOURCES
     src/retail/rpo_identity.cpp
     src/retail/rpo_client.cpp
     src/retail/rpo_live.cpp
+    src/retail/rpo_costume_gate.cpp
     src/retail/rpo_net.cpp
     src/retail/rpo_carrier.cpp
     src/retail/rpo_ping.cpp

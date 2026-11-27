@@ -1,0 +1,107 @@
+// Real online, milestone 1, Task 21: retail costumes only inside DOA ONLINE rooms (plan Phase 4, design 7.11 narrowed
+// by D24; rulings R252-R257). Custom costumes online are deferred; offline play is untouched.
+//
+// The gate's rule. RetailOnly() is true from the moment the game's room create or join completes with success
+// (rpo_live.cpp FinishCreate / FinishJoin returning 0 call OnRoomEntered) until the game leaves or deletes that room
+// (rpo_live.cpp Report of a delete, or of a leave that is not a host's report of a member leaving, for the current room:
+// OnRoomLeft). Nothing else touches it: a MEMBERS message whatever its verdict, a re-create after ACK status 3, a re-join,
+// a ROOM_GONE, a lost server link and the take-over of a silent host change nothing. Outside rooms it is false.
+//
+// It is read at two places (src/doa4_suits_hooks.cpp):
+// (a) where the choice is made: the hooks on the select screen's two count-copy writers sub_82525E80 and sub_82523C18
+//     call ApplyRow (under RetailOnly: no RaiseRow, each entry cut to the image's own maximum of that character; else
+//     RaiseRow as before and nothing else), and the RANDOM hook on sub_825211D0 draws from RandomPool under RetailOnly.
+// (b) where the costume is loaded: the hook on sub_823FE870 calls RedirectLoad under RetailOnly before
+//     costumes::DecideLoad.
+//
+// The retail maximum per character is the image's own kMax byte (costume_lists::kMax), captured by the app under
+// DOA4_RP=online only, in OnPostLoadXexImage before SetUpExtras() (the Extras boxes raise kMax there; Apply raises it
+// later in SetUpSuits), with kCharCount bytes (R252). Without the capture the mode cannot honour RetailOnly: rpo_live's
+// AtPostSetup then makes an offline start with kNoTablesText, and starts no client and no carrier (R256).
+//
+// Threads: SetRetailMax and SetLoadFacts run once each before any guest code and are never changed afterwards (the
+// stored value is published through an atomic pointer). OnRoomEntered runs on the frame step (FinishCreate /
+// FinishJoin); OnRoomLeft on the guest thread that reports the delete or leave; RetailOnly is read by hooks on any guest
+// thread: a std::atomic<bool> (R257). TakeOverlay is called by one thread only (the app's UI tick); it is an atomic
+// exchange, so it needs no lock against OnRoomEntered. Portable: standard library only, no OS call.
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <span>
+#include <vector>
+
+#include "../doa4_costumes.h"
+
+namespace doa4::rpo::gate {
+
+// The text of an offline start when the capture did not happen (rpo_live.cpp AtPostSetup, R256).
+inline constexpr const char* kNoTablesText = "DOA ONLINE is offline: costume tables could not be read.";
+// The overlay text at the first room entered (once per program run), shown for kOverlayMs.
+inline constexpr const char* kOverlayText = "DOA ONLINE: retail costumes only in this version";
+inline constexpr uint32_t kOverlayMs = 8000;
+inline constexpr size_t kMaxCharacters = 64;
+
+struct RetailMax {
+  std::array<uint8_t, kMaxCharacters> by_character{};
+  uint8_t count = 0;  // the number of characters in the image's kMax table (the app passes costumes::kCharCount, R252)
+};
+
+// Pure: copies the bytes. No value for an empty span or one longer than kMaxCharacters.
+std::optional<RetailMax> CaptureRetailMax(std::span<const uint8_t> kmax_bytes);
+// Called once from OnPostLoadXexImage under DOA4_RP=online, before any guest code; never changed afterwards.
+void SetRetailMax(std::optional<RetailMax> max);
+bool RetailMaxCaptured();
+// The hooks' read of the captured table (an addition to the plan's interface): nullptr when none was captured.
+const RetailMax* CapturedRetailMax();
+
+void OnRoomEntered();
+void OnRoomLeft();
+bool RetailOnly();
+// True exactly once per program run, at the first OnRoomEntered.
+bool TakeOverlay();
+
+// min(count, by_character[character]); a locked 0 stays 0; a character at or past max.count gives 0 (the same on both
+// PCs).
+uint8_t ClampCount(uint8_t character, uint8_t count, const RetailMax& max);
+
+// The count-copy rule, pure: retail_only false: raise(row) (today's RaiseRow) and nothing else; retail_only true: raise
+// is never called and each entry i becomes ClampCount(i, row[i], max).
+void ApplyRow(std::span<uint8_t> row, const RetailMax& max, bool retail_only,
+              const std::function<void(std::span<uint8_t>)>& raise);
+
+// R255 (an addition to the plan's interface): the RANDOM draw's pool under RetailOnly: ClampCount(character, count, max)
+// with count above 255 read as 255 (the count copy is a byte), and at least 1.
+uint32_t RandomPool(uint8_t character, uint32_t count, const RetailMax& max);
+
+// What rule (b) reads, set once by the app in SetUpSuits under DOA4_RP=online, before any guest code:
+// - image_records[c]: her model records in the image before Apply (costumes::ReadGuardState as SetUpSuits takes it
+//   before Apply; the Extras boxes move lists, never records). 0 = unknown: nothing of hers counts as custom (Apply also
+//   adds nothing to such a character: it cannot count her records).
+// - applied: Apply's records (costumes::Applied, with `before` for a replacing extra, R253).
+struct LoadFacts {
+  std::array<uint32_t, kMaxCharacters> image_records{};
+  std::vector<costumes::Applied> applied;
+};
+void SetLoadFacts(std::optional<LoadFacts> facts);
+const LoadFacts* CapturedLoadFacts();  // nullptr when none was set
+
+// A custom model (rule (b)): character c below kMaxCharacters, image_records[c] non-zero, model not 255 ("none" to the
+// loader) and model at or past image_records[c], i.e. a record Apply appended on this PC. The image's records are the
+// same on every PC, so a model the image's own list names is never custom on any PC.
+bool IsCustomModel(uint8_t character, uint32_t model, const LoadFacts& facts);
+
+// Rule (b): a model that is not custom is returned unchanged. A custom model with an Applied record of this character
+// and model whose `before` is set (a replacing extra) gives `before`: the model that list entry held before Apply. Any
+// other custom model (an appended costume's, or one with no record here) gives the character's first retail model:
+// `first_listed()` (her list entry 0 as it stands: the boxes keep it) unless that is itself a replacing extra's model,
+// which then gives its `before`. first_listed is called only on that branch (the hook reads guest memory in it).
+uint32_t RedirectLoad(uint8_t character, uint32_t requested_model, const LoadFacts& facts,
+                      const std::function<uint32_t()>& first_listed);
+
+// TEST SEAM (tests/host only; never called by game code): every value of this file back to its initial state.
+void ResetForTest();
+
+}  // namespace doa4::rpo::gate

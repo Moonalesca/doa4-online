@@ -20,6 +20,7 @@
 #include "../../src/retail/rp_rules.h"
 #include "../../src/retail/rp_session.h"
 #include "../../src/retail/rpo_addr.h"
+#include "../../src/retail/rpo_costume_gate.h"  // Task 21: the gate the rooms feed (and R256's made-up table)
 #include "../../src/retail/rpo_live.h"
 #include "../../src/retail/rpo_net.h"
 
@@ -140,6 +141,21 @@ static void Frame(uint32_t t) {
 static Lines g_log;
 static fs::path g_ud;
 
+namespace gate = doa4::rpo::gate;
+
+// Task 21 (R256): AtPostSetup refuses an online start without a captured costume table: a made-up one (6 each, never
+// game bytes). GateFresh also puts the gate's room flag and overlay back to their start (the test seam; the scenarios
+// that read the gate call it before their start).
+static void SetMadeUpRetailMax() {
+  std::array<uint8_t, 25> table{};
+  table.fill(6);
+  gate::SetRetailMax(gate::CaptureRetailMax(table));
+}
+static void GateFresh() {
+  gate::ResetForTest();
+  SetMadeUpRetailMax();
+}
+
 static bool StartOnline(FakeServer& fake) {
   live::ResetForTest();
   g_log.Take();
@@ -216,6 +232,7 @@ static void InitialValues() {
   CHECK(live::FinishCreate(1) == live::kRefusedResult && live::FinishJoin(1) == live::kRefusedResult);
   live::OnFrame(5);  // no start: nothing happens, nothing throws
   CHECK(live::Counters().heartbeats == 0);
+  CHECK(!gate::RetailOnly() && !gate::RetailMaxCaptured());  // Task 21: the gate's own initial values (no reset yet)
 }
 
 // ---- part 2: the pure pieces ----
@@ -314,6 +331,7 @@ static void CreateNeverAnswered(uint32_t base, uint32_t late_at, bool expect_del
   FakeServer fake({});
   CHECK(fake.Start());
   fake.HoldReplies(wire::kTypeRoomCreated);
+  GateFresh();
   CHECK(StartOnline(fake));
   At(base);
   const live::CreateCall call =
@@ -330,6 +348,7 @@ static void CreateNeverAnswered(uint32_t base, uint32_t late_at, bool expect_del
   CHECK(live::FinishGameCreate(call.ticket) == 0x80004005u);
   CHECK(!due.empty() && q.q.Finish(due[0]) == async::Finished::kComplete);
   CHECK(!live::Hosting() && live::CurrentSid() == 0);
+  CHECK(!gate::RetailOnly());  // Task 21: a refused create leaves the gate off
   CHECK(g_log.Holds("rooms: held create 5000 max gap 4999"));
   // the reply is still held by the fake: the clock moves to late_at first (the expiry is decided there)
   Frame(late_at);
@@ -350,6 +369,7 @@ static void CreateNeverAnswered(uint32_t base, uint32_t late_at, bool expect_del
   }
   Frame(late_at + 1);  // taken once: nothing more
   CHECK(live::Counters().late_deleted + live::Counters().expired == 1);
+  CHECK(!gate::RetailOnly() && !gate::TakeOverlay());  // Task 21: a late success (or an expired one) does not turn it on
   live::ResetForTest();
 }
 
@@ -504,12 +524,18 @@ static void HostLeave() {
 static void NonHostLeave() {
   FakeServer fake({});
   CHECK(fake.Start());
+  GateFresh();
   CHECK(StartOnline(fake));
   At(1000);
   const uint32_t t = live::BeginJoin(kRoomSid);
   CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(!gate::RetailOnly());  // Task 21: ready, not yet finished
   CHECK(live::FinishJoin(t) == 0 && live::CurrentSid() == kRoomSid);
+  CHECK(gate::RetailOnly());  // Task 21: a join that succeeds turns it on
+  live::Report(*live::ReportTypeFor(0x000B0011), 0x80AABBCCDDEEFF09ull);  // a delete of another sid: still on
+  CHECK(gate::RetailOnly() && live::CurrentSid() == kRoomSid);
   live::Report(*live::ReportTypeFor(0x000B0013), kRoomSid);
+  CHECK(!gate::RetailOnly());  // Task 21: the game's leave turns it off
   CHECK(live::CurrentSid() == 0 && !live::Hosting());
   CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomLeave).size() == 1; }, 500));
   live::ResetForTest();
@@ -639,12 +665,16 @@ static void HostLeaveNoRepost() {
 static void Undelivered() {
   FakeServer fake({});
   CHECK(fake.Start());
+  GateFresh();
   CHECK(StartOnline(fake));
   uint32_t ticket = 0;
   const uint64_t sid = HostWithJoiner(fake, 1000, &ticket);
   live::UndeliveredCreate(ticket + 1000);  // another ticket: nothing
   CHECK(live::Hosting() && live::Counters().undelivered == 0);
   live::UndeliveredCreate(ticket);
+  // Task 21: the plan's rule (only the game's leave or delete ends it): an undelivered success leaves the gate ON, the
+  // safe side (retail only until the game's next leave or delete); pinned so a change to it is a decision
+  CHECK(gate::RetailOnly());
   CHECK(!live::Hosting() && live::CurrentSid() == 0 && !live::CurrentMembers().has_value());
   CHECK(live::Counters().undelivered == 1);
   CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 1; }, 500));
@@ -834,12 +864,16 @@ static std::optional<uint32_t> InToXn(uint32_t in_addr, Bytes& mem) {
 static void JoinAndMembers() {
   FakeServer fake({});
   CHECK(fake.Start());
+  GateFresh();
   CHECK(StartOnline(fake));
   At(2000);
   const live::CreateCall j = live::BeginGameCreate(JoinCreate(), kRoomSid, SomeSettings(), 0, 0);
   CHECK(j.ticket != 0);
   CHECK(WaitUntil([&] { return live::Ready(j.ticket); }, 500));
+  CHECK(!gate::RetailOnly());
   CHECK(live::FinishGameCreate(j.ticket) == 0 && live::CurrentSid() == kRoomSid && !live::Hosting());
+  CHECK(gate::RetailOnly());  // Task 21: the game's join (through its create) completed with success
+  CHECK(gate::TakeOverlay() && !gate::TakeOverlay());  // the overlay once, at the first room entered
   {
     const auto got = fake.received_of(wire::kTypeRoomJoin);
     const auto m = got.empty() ? std::nullopt : wire::DecodeRoomJoin(got[0].body);
@@ -855,6 +889,7 @@ static void JoinAndMembers() {
   ms.members = {M(kHostNumber, "kas umi", 1), M(0x010203, "me", 0)};
   fake.PushMembers(ms);
   CHECK(WaitUntil([&] { Frame(2100); return live::CurrentMembers().has_value(); }, 500));
+  CHECK(gate::RetailOnly());  // Task 21: a MEMBERS with verdict 2 changes nothing
   CHECK(InToXn(0x0A0A0B0C, mem) == std::optional<uint32_t>(0));
   CHECK(Bytes(mem.begin() + 0x100, mem.begin() + 0x100 + 36) == Bytes(kHostXn, kHostXn + 36));
   const auto cached = live::CurrentMembers();
@@ -898,9 +933,11 @@ static void JoinAndMembers() {
   QuietMs(150);
   CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 2 && live::Counters().rejoins == 1);
   CHECK(live::CurrentSid() == kRoomSid && live::GamePort().IsMember(kHostNumber));
+  CHECK(gate::RetailOnly());  // Task 21: two ROOM_GONEs and a re-join change nothing
   // the joiner's end of the room is its DELETE (0x000B0011; the recorded shape, task-7-g2-evidence.md:100-112):
   // ROOM_DELETE for the sid, the room ends here
   live::Report(*live::ReportTypeFor(0x000B0011), live::CurrentSid());
+  CHECK(!gate::RetailOnly());  // Task 21: the game's delete turns it off
   CHECK(live::CurrentSid() == 0 && !live::CurrentMembers().has_value() && !live::GamePort().IsMember(kHostNumber));
   CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 1; }, 500));
   {
@@ -1012,6 +1049,76 @@ static void Heartbeat() {
   Frame(50000);
   CHECK(live::Counters().heartbeats == 4);
   CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 1; }, 500));
+  live::ResetForTest();
+}
+
+// Task 21: the gate across a hosted room's life. Off before a create and while it is held; on once the create completes
+// with success; still on after a MEMBERS with verdict 1 and one with verdict 2, after an ACK 3 and the re-create, after
+// the host's report of a member leaving (R105), after a lost server link and its re-sign-in, and after a ROOM_GONE; off
+// after the game's delete. A second room turns it on again without a second overlay.
+static void GateHost() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  fake.HoldReplies(wire::kTypeRoomCreated);
+  GateFresh();
+  CHECK(StartOnline(fake));
+  CHECK(!gate::RetailOnly());
+  At(10000);
+  const live::CreateCall call = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x4242, 0x43);
+  CHECK(call.ticket != 0);
+  CHECK(WaitUntil([&] { return fake.held_count(wire::kTypeRoomCreated) == 1; }, 500));
+  Frame(10100);
+  CHECK(!gate::RetailOnly());  // held: not yet
+  fake.ReleaseReplies(wire::kTypeRoomCreated);
+  CHECK(WaitUntil([&] { return live::Ready(call.ticket); }, 500));
+  At(10500);
+  CHECK(!gate::RetailOnly());  // ready, not yet finished
+  CHECK(live::FinishGameCreate(call.ticket) == 0 && live::Hosting());
+  CHECK(gate::RetailOnly());
+  CHECK(gate::TakeOverlay() && !gate::TakeOverlay());
+  wire::Members ms;
+  ms.sid = live::SidBytes(call.sid);
+  ms.token = Tok77();
+  ms.verdict = 1;
+  ms.members = {M(0x010203, "ME", 1)};
+  fake.PushMembers(ms);
+  CHECK(WaitUntil([&] { Frame(10600); return live::CurrentMembers().has_value(); }, 500));
+  CHECK(gate::RetailOnly());  // verdict 1
+  ms.verdict = 2;
+  ms.members = {M(0x010203, "ME", 1), M(kHostNumber, "JOINER", 0)};
+  fake.PushMembers(ms);
+  CHECK(WaitUntil([&] {
+    Frame(10700);
+    const auto m = live::CurrentMembers();
+    return m && m->members.size() == 2;
+  }, 500));
+  CHECK(gate::RetailOnly());  // verdict 2
+  fake.AckNext(wire::kTypeRoomHeartbeat, 3);
+  Frame(15500);  // +5000 from the create's finish: the heartbeat, answered ACK 3
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomHeartbeat).size() == 1; }, 500));
+  CHECK(WaitUntil([&] { Frame(15501); return live::Counters().recreates == 1; }, 500));
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomCreate).size() == 2; }, 500));
+  CHECK(gate::RetailOnly());  // the re-create
+  live::Report(*live::ReportTypeFor(0x000B0013), call.sid);  // R105: the host's report that a member left
+  CHECK(gate::RetailOnly() && live::Hosting());
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 2; }, 500));
+  Frame(15600);
+  CHECK(gate::RetailOnly());  // a lost link and the re-sign-in
+  fake.PushRoomGone(live::SidBytes(call.sid), 1);
+  CHECK(WaitUntil([&] { Frame(15700); return live::Counters().rooms_gone == 1; }, 500));
+  CHECK(gate::RetailOnly());  // a ROOM_GONE
+  live::Report(*live::ReportTypeFor(0x000B0011), call.sid);
+  CHECK(!gate::RetailOnly() && !live::Hosting());  // the game's delete
+  // a second room: on again, no second overlay; its delete: off
+  At(20000);
+  const live::CreateCall again = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x4244, 0x45);
+  CHECK(again.ticket != 0 && again.sid != call.sid);
+  CHECK(WaitUntil([&] { return live::Ready(again.ticket); }, 500));
+  CHECK(live::FinishGameCreate(again.ticket) == 0);
+  CHECK(gate::RetailOnly() && !gate::TakeOverlay());
+  live::Report(*live::ReportTypeFor(0x000B0011), again.sid);
+  CHECK(!gate::RetailOnly());
   live::ResetForTest();
 }
 
@@ -1164,6 +1271,7 @@ int main() {
   live::SetCarrierPortForTest(0);
   live::SetReconnectForTest(std::array<uint32_t, 4>{50, 50, 50, 50});
   live::SetClockForTest([] { return g_now.load(); });
+  SetMadeUpRetailMax();  // Task 21 (R256): before any start
 
   CreateAnsweredLater();
   CreateNeverAnswered(10000, 16000, true);   // late at +6000: a ROOM_DELETE
@@ -1177,6 +1285,7 @@ int main() {
   JoinAndMembers();
   JoinMembersFirst();
   Heartbeat();
+  GateHost();
   ReSignIn(0);
   ReSignIn(4);
   ReSignIn(5);

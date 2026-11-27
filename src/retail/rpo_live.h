@@ -3,6 +3,10 @@
 // Under DOA4_RP=online (rp_switch.h) the app calls rp::OnlineStart (rp_log.cpp) once from OnPostSetup right after
 // SetUpSuits(), before any guest code; it calls AtPostSetup here when RunsAtPostSetup says so (kOnline, not a session
 // process, rpo.log open). AtPostSetup:
+// - first (Task 21, R256): when rpo_costume_gate.h RetailMaxCaptured() is false (the image's costume maxima were not
+//   captured in OnPostLoadXexImage), kOffline with gate::kNoTablesText, before the identity is read: no client, no
+//   carrier, Number() 0. Task 21 also: FinishCreate / FinishJoin returning 0 call gate::OnRoomEntered, and Report of a
+//   delete, or of a non-host's leave, of the current sid calls gate::OnRoomLeft (rpo_costume_gate.h).
 // - loads or creates the identity file <user_data>/online/identity (rpo_identity.h). An error refuses the start
 //   (kRefusedToStart): kUnreadable and kMalformed give "DOA ONLINE cannot start: the identity file <full path> cannot
 //   be read. It was not changed.", kCannotCreate gives "DOA ONLINE cannot start: the identity file <full path> cannot

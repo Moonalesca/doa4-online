@@ -15,6 +15,7 @@
 
 #include "../../src/retail/rpo_addr.h"
 #include "../../src/retail/rpo_config.h"
+#include "../../src/retail/rpo_costume_gate.h"  // Task 21 (R256): a made-up captured table before the starts
 #include "../../src/retail/rpo_live.h"
 
 #include <chrono>
@@ -581,8 +582,51 @@ static void Starts(const fs::path& root) {
   fake.Stop();
 }
 
+// Task 21 (R256): a made-up captured costume table (25 entries of 6, never game bytes), so the starts above run as
+// before; the gate's state is not reset by live::ResetForTest.
+static void SetMadeUpRetailMax() {
+  std::array<uint8_t, 25> table{};
+  table.fill(6);
+  doa4::rpo::gate::SetRetailMax(doa4::rpo::gate::CaptureRetailMax(table));
+}
+
+// Task 21 (R256): with no captured table, AtPostSetup is kOffline with the exact text, the fake sees no connection, no
+// client and no carrier exist and the identity file is not made; with the table set again, the same switch and the
+// same fake give an online start (the control: the refusal is the capture's, not the fake's).
+static void NoTables(const fs::path& root) {
+  using doa4::rpo::fake::FakeServer;
+  FakeServer::Options o;
+  o.number = 0x010203;
+  FakeServer fake(o);
+  CHECK(fake.Start());
+  const fs::path ud = root / "ud_no_tables";
+  Lines log;
+  live::ResetForTest();
+  doa4::rpo::gate::SetRetailMax(std::nullopt);
+  CHECK(!doa4::rpo::gate::RetailMaxCaptured());
+  const Switch sw = Parsed(OnlineEnv(fake.port(), fake.server_public()));
+  const StartReport r = live::AtPostSetup(sw, ud, log.Sink());
+  const std::string text = "DOA ONLINE is offline: costume tables could not be read.";
+  CHECK(r == (StartReport{Start::kOffline, text}));
+  CHECK(live::Started() == std::optional<Start>(Start::kOffline) && !live::Online() && live::Report() == r);
+  CHECK(live::ProcessClient() == nullptr && !live::CarrierRunning());
+  CHECK(live::Number() == 0 && live::Xuid() == live::kNeverSignedInXuid && live::Name().empty());
+  CHECK(live::TabLine() == text);
+  CHECK(Has(log.Take(), "start: offline: " + text));
+  CHECK(!fs::exists(Idf(ud)));  // the identity was not read or made
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  CHECK(fake.connections() == 0 && fake.udp_received().empty());
+  live::ResetForTest();
+  SetMadeUpRetailMax();  // the control
+  CHECK(live::AtPostSetup(sw, ud, log.Sink()) == (StartReport{Start::kOnline, ""}));
+  CHECK(WaitUntil([&] { return fake.connections() == 1; }, 500));
+  live::ResetForTest();
+  fake.Stop();
+}
+
 int main() {
   InitialValues();  // first, before any reset (#0850)
+  SetMadeUpRetailMax();  // Task 21 (R256): before any start
   live::SetCarrierPortForTest(0);  // Task 13: online starts' carriers take any free port, never 7240
   std::error_code ec;
   const fs::path root = fs::temp_directory_path(ec) / ("doa4_rpo_live_start_test_" + std::to_string(_getpid()));
@@ -590,6 +634,7 @@ int main() {
   fs::create_directories(root, ec);
   Pure(root);
   Starts(root);
+  NoTables(root);
   live::ResetForTest();
   fs::remove_all(root, ec);
   if (g_failures == 0) {

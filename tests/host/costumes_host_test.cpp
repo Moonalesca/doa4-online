@@ -178,6 +178,8 @@ static void TestApplyKasumi() {
   const ApplyResult r = Apply(g.guest, g.alloc, suits);
   CHECK(r.errors.empty());
   CHECK(r.applied.size() == 4);
+  // R253: a suit, in her own record or an appended one, takes no list entry: no `before`
+  CHECK(r.applied.size() == 4 && r.applied[0].before == -1 && r.applied[3].before == -1);
   const uint32_t records = g.Be32(kModelTable + 8 * 5 + 4);
   CHECK(records != old_records && records >= 0x40000000);  // moved to a heap copy
   bool copied = true;
@@ -1482,6 +1484,8 @@ static void TestExtrasAlpha() {
   CHECK(AppliedIs(r, 0, 16, 2, 1, true, "alpha red"));
   CHECK(AppliedIs(r, 1, 16, 3, 2, false, "alpha blue"));
   CHECK(AppliedIs(r, 2, 16, 4, 3, false, "alpha lilac"));
+  // R253: red's `before` is the model COS. 2's list entry held before Apply (1); the appended ones have none
+  CHECK(r.applied.size() == 3 && r.applied[0].before == 1 && r.applied[1].before == -1 && r.applied[2].before == -1);
   CHECK(CountSuits(r.applied)[16] == 2);  // the save's own maximum stays retail: 4 - 2 = 2
   CHECK(GameLookup(g, 16, 0, 0) == 1 && GameLookup(g, 16, 1, 0) == 2 && GameLookup(g, 16, 3, 0) == 4);
   // The image's blocks are left alone, and nobody else's tables move.
@@ -1671,6 +1675,9 @@ static void TestReplaceAfterMultiVariant() {
   CHECK(g.Get(kMaxTable + 16) == 3 && g.Get(kLenTable + 16) == 4);  // precondition
   const ApplyResult r = Apply(g.guest, g.alloc, {MakeExtra(16, 901, 902, 1, "red")}, {});
   CHECK(r.errors.empty() && AppliedIs(r, 0, 16, 2, 1, true, "red"));
+  // R253: `before` is the entry at the index it took (2 = var[0]), as the list held it: 0x23; not list[replaces] (0x22),
+  // not list[0] (0x21), not the new model (2)
+  CHECK(!r.applied.empty() && r.applied[0].before == 0x23);
   const std::vector<uint8_t> list = ListOf(g, 16);
   CHECK(list == std::vector<uint8_t>({0x21, 0x22, 2, 0x24}));     // index 2 = var[0]
   CHECK(list != std::vector<uint8_t>({0x21, 2, 0x23, 0x24}));     // NOT index 1 = replaces

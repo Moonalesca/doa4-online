@@ -111,6 +111,7 @@
 #include "net/np_upnp.h"
 #include "retail/rp_hash.h"
 #include "retail/rp_switch.h"
+#include "retail/rpo_costume_gate.h"
 #include "retail/rpo_live.h"
 
 REXCVAR_DECLARE(bool, log_noisy);
@@ -734,6 +735,10 @@ class DeadOrAlive4App : public rex::ReXApp {
   }
   void OnPostLoadXexImage() override {
     REXLOG_INFO("[doa4][LIFE] OnPostLoadXexImage: XEX mapped into guest memory");
+    // Real online Task 21 (DOA4_RP=online only; R252): the image's own costume maxima, first, before anything in this
+    // process can raise them (SetUpExtras' boxes below, Apply in SetUpSuits); rpo_costume_gate.h. Nothing above writes
+    // guest memory.
+    if (doa4::rp::Get().mode == doa4::rp::Mode::kOnline) CaptureRetailCostumeMax();
     DumpGuestStrings();
     // Before any guest code allocates: keeps fighter data out of low addresses,
     // where the game's relocation test skips tables (Ryu Hayabusa / Brad Wong crash).
@@ -1466,17 +1471,26 @@ class DeadOrAlive4App : public rex::ReXApp {
   // NoteSigninUi; the game goes back to MODE SELECT) shows the start's text for kNoticeMs in the overlay; the overlay
   // goes when the text has ended and nothing else wants it. The text is logged when shown (a minimized window never
   // paints: the harness's evidence).
+  // Task 21: the first DOA ONLINE room entered in this program run (rpo_costume_gate.h TakeOverlay, taken only when no
+  // start notice is due on this tick) shows gate::kOverlayText for gate::kOverlayMs the same way.
   void PollOnlineNotice() {
     if (!drawer_) return;
     std::string text;
-    if (doa4::rpo::live::TakeNotice(&text) && !text.empty()) {
+    uint32_t ms = doa4::rpo::live::kNoticeMs;
+    bool show = doa4::rpo::live::TakeNotice(&text) && !text.empty();
+    if (!show && doa4::rpo::gate::TakeOverlay()) {
+      text = doa4::rpo::gate::kOverlayText;
+      ms = doa4::rpo::gate::kOverlayMs;
+      show = true;
+    }
+    if (show) {
       if (!net_overlay_) {
         net_overlay_ = std::make_unique<doa4::NetOverlay>(drawer_, [this] { return NetOverlayContent(); });
         REXLOG_INFO("[doa4][NET] overlay: shown");
       }
-      net_overlay_->ShowFor(text, doa4::rpo::live::kNoticeMs);
+      net_overlay_->ShowFor(text, ms);
       online_notice_up_ = true;
-      REXLOG_INFO("[doa4][RPO] notice shown for {} ms: {}", doa4::rpo::live::kNoticeMs, text);
+      REXLOG_INFO("[doa4][RPO] notice shown for {} ms: {}", ms, text);
     } else if (online_notice_up_ && !(net_overlay_ && net_overlay_->TimedUp())) {
       online_notice_up_ = false;
       UpdateNetOverlay();  // the text has ended: the overlay stays only if something else wants it
@@ -2420,6 +2434,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     // counts, plus the empty-slot marks) replaces it below, still before any guest code runs.
     doa4::costumes::GuardState guard = doa4::costumes::ReadGuardState(guest_);
     doa4::suits::InstallGuards(guard);
+    // Real online Task 21 (rule (b)): the image's record counts as read here, before Apply (the boxes move lists only),
+    // and below Apply's records; handed to the gate under DOA4_RP=online at the end of this function.
+    const auto image_records = guard.records;
+    std::vector<doa4::costumes::Applied> applied_records;
     const std::filesystem::path game_root = std::filesystem::absolute(rt->game_data_root());
     using doa4::np::rules::SuitSession;
     const bool session = session_.has_value();
@@ -2686,6 +2704,17 @@ class DeadOrAlive4App : public rex::ReXApp {
       doa4::unlocks::SetSuitCostumes(suit_counts);
       guard = applied.guard;
       any_applied = !applied.applied.empty();
+      applied_records = applied.applied;  // Task 21
+    }
+    if (doa4::rp::Get().mode == doa4::rp::Mode::kOnline) {  // Task 21: rule (b)'s facts, before any guest code
+      doa4::rpo::gate::LoadFacts facts;
+      for (uint32_t c = 0; c < doa4::costumes::kCharCount; ++c) facts.image_records[c] = image_records[c];
+      facts.applied = std::move(applied_records);
+      size_t replacing = 0;
+      for (const doa4::costumes::Applied& a : facts.applied) replacing += a.before >= 0 ? 1 : 0;
+      REXLOG_INFO("[doa4][RPO] retail-only load facts: {} Apply record(s), {} replacing a list entry",
+                  facts.applied.size(), replacing);
+      doa4::rpo::gate::SetLoadFacts(std::move(facts));
     }
     // The final guard state: Apply's counts (else the image's), and every model whose body files
     // are empty slots in the archives as the game reads them (through the installed overlays).
@@ -2758,6 +2787,25 @@ class DeadOrAlive4App : public rex::ReXApp {
                 doa4::suits::InstalledLabelTable() == guest_.ReadBe32(doa4::labels::kSheetPointer)
                     ? "are steered to 197-203"
                     : "are NOT steered (the hooks have no table)");
+  }
+
+  // Real online Task 21 (R252): kCharCount bytes from costume_lists::kMax, as the image holds them (OnPostLoadXexImage
+  // calls this under DOA4_RP=online only, before SetUpExtras), handed to the gate. Without guest memory nothing is
+  // captured, and rpo_live's AtPostSetup then makes an offline start (R256).
+  void CaptureRetailCostumeMax() {
+    rex::Runtime* rt = runtime();
+    rex::memory::Memory* memory = rt ? rt->memory() : nullptr;
+    std::optional<doa4::rpo::gate::RetailMax> max;
+    if (memory) {
+      const uint8_t* kmax = memory->TranslateVirtual<uint8_t*>(doa4::costume_lists::kMax);
+      if (kmax) max = doa4::rpo::gate::CaptureRetailMax(std::span<const uint8_t>(kmax, doa4::costumes::kCharCount));
+    }
+    doa4::rpo::gate::SetRetailMax(max);
+    if (max) {
+      REXLOG_INFO("[doa4][RPO] retail max captured: {} characters", max->count);
+    } else {
+      REXLOG_WARN("[doa4][RPO] retail max could not be read (no guest memory): DOA ONLINE will start offline");
+    }
   }
 
   void SetUpExtras() {

@@ -75,12 +75,14 @@
 #include "doa4_suits_hooks.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -98,6 +100,7 @@
 #include "doa4_suits_labels.h"
 #include "doa4_unlocks.h"
 #include "net/np_session.h"
+#include "retail/rpo_costume_gate.h"
 #include "generated/default/dead_or_alive_4_init.h"
 
 extern "C" {
@@ -238,6 +241,32 @@ void RaiseRow(uint8_t* base, uint32_t row, const char* writer, uint32_t player) 
   }
 }
 
+// Real online Task 21 (rpo_costume_gate.h): the table the rule clamps by. Empty before (or without) the capture; only a
+// DOA ONLINE room makes the rule read it (RetailOnly is false outside rooms, and an online start needs the capture).
+const doa4::rpo::gate::RetailMax& RetailMaxOrNone() {
+  static const doa4::rpo::gate::RetailMax kNone{};
+  const doa4::rpo::gate::RetailMax* m = doa4::rpo::gate::CapturedRetailMax();
+  return m ? *m : kNone;
+}
+
+// One count-copy row after its writer, by the gate's rule (ApplyRow): outside a DOA ONLINE room RaiseRow as before and
+// nothing else; in one, no raise and every entry cut to the image's own maximum of that character, so both PCs offer the
+// same retail costumes whatever each has installed. In a room, the first 32 rows written log one line each.
+void WriteCountRow(uint8_t* base, uint32_t row, const char* writer, uint32_t player) {
+  const bool retail_only = doa4::rpo::gate::RetailOnly();
+  std::array<uint8_t, doa4::costumes::kCountCopyRow> before{};
+  if (retail_only) std::copy_n(base + row, before.size(), before.begin());
+  doa4::rpo::gate::ApplyRow(std::span<uint8_t>(base + row, doa4::costumes::kCountCopyRow), RetailMaxOrNone(), retail_only,
+                            [&](std::span<uint8_t>) { RaiseRow(base, row, writer, player); });
+  if (!retail_only) return;
+  static std::atomic<int> logs{0};
+  if (logs.fetch_add(1, std::memory_order_relaxed) >= 32) return;
+  uint32_t lowered = 0;
+  for (uint32_t c = 0; c < doa4::costumes::kCountCopyRow; ++c) lowered += base[row + c] != before[c] ? 1 : 0;
+  REXLOG_INFO("[doa4][RPO] count copy: retail only: {} wrote player {} row {:#x}; {} entries lowered to the retail maximum (thread {})",
+              writer, player, row, lowered, rex::thread::current_thread_system_id());
+}
+
 // Trace only: at the list drawer, a girl with suits whose copy is set (non-zero) but below what the writers leave.
 void CheckRowsAtDrawer(uint8_t* base) {
   static std::atomic<int> reports{0};
@@ -348,17 +377,20 @@ REX_HOOK_RAW(sub_82525E80) {
   // OnPostLoadXexImage, before the game's first thread, so both peers say active (and neither raises its copy).
   static std::atomic<bool> first_fill{true};
   if (first_fill.exchange(false)) {
-    REXLOG_INFO("[doa4][SUITS] count copy: first fill, np::Active {}, stand-in {}, suits in the tables {}: {}", doa4::np::Active(),
-                CountCopyStandIn(), g_suit_counts_on.load(std::memory_order_acquire),
-                g_suit_counts_on.load(std::memory_order_acquire) && CountCopyOffline() ? "raises the copy" : "leaves the copy");
+    const bool retail_only = doa4::rpo::gate::RetailOnly();  // Task 21: a DOA ONLINE room cuts the copy instead
+    REXLOG_INFO("[doa4][SUITS] count copy: first fill, np::Active {}, stand-in {}, suits in the tables {}, retail only {}: {}",
+                doa4::np::Active(), CountCopyStandIn(), g_suit_counts_on.load(std::memory_order_acquire), retail_only,
+                retail_only ? "cuts the copy to the retail maxima"
+                : g_suit_counts_on.load(std::memory_order_acquire) && CountCopyOffline() ? "raises the copy"
+                                                                                    : "leaves the copy");
   }
-  RaiseRow(base, row, "sub_82525E80", (row - doa4::costumes::kCountCopy) / doa4::costumes::kCountCopyRow);
+  WriteCountRow(base, row, "sub_82525E80", (row - doa4::costumes::kCountCopy) / doa4::costumes::kCountCopyRow);
 }
 
 REX_HOOK_RAW(sub_82523C18) {
   __imp__sub_82523C18(ctx, base);
   for (uint32_t p = 0; p < doa4::costumes::kCountCopyPlayers; ++p) {
-    RaiseRow(base, doa4::costumes::kCountCopy + p * doa4::costumes::kCountCopyRow, "sub_82523C18", p);
+    WriteCountRow(base, doa4::costumes::kCountCopy + p * doa4::costumes::kCountCopyRow, "sub_82523C18", p);
   }
 }
 
@@ -432,7 +464,12 @@ REX_HOOK_RAW(sub_825211D0) {
     table_max = base[doa4::costumes::kMaxTable + character];
     if (g_suit_counts_on.load(std::memory_order_acquire)) suits = g_suit_counts[character];
   }
-  const uint32_t pool = doa4::random_costume::Pool(count, table_max, suits, suits_off);
+  // Real online Task 21 (R255): in a DOA ONLINE room the pool is the count cut to the image's own maximum, at least 1
+  // (never random_costume::Pool's suits_off branch: Extras boxes and colours raise the table maximum it starts from);
+  // elsewhere as before.
+  const bool retail_only = doa4::rpo::gate::RetailOnly();
+  const uint32_t pool = retail_only ? doa4::rpo::gate::RandomPool(uint8_t(character), count, RetailMaxOrNone())
+                                    : doa4::random_costume::Pool(count, table_max, suits, suits_off);
   const uint64_t saved_lr = ctx.lr;
   const uint32_t costume = doa4::random_costume::UniformBelow(pool, [&] {
     sub_824061A0(ctx, base);  // the gameplay Mersenne Twister 0x833F7600: 31 bits in r3
@@ -443,9 +480,10 @@ REX_HOOK_RAW(sub_825211D0) {
   ctx.r3.u64 = costume;
   static std::atomic<int> s_logged{0};
   if (s_logged.fetch_add(1) < 32)
-    REXLOG_INFO("[doa4][RANDOM] player row {} (loop player {}) charId {:#x}: costume #{} of a pool of {} (count {}, holders {}{})",
+    REXLOG_INFO("[doa4][RANDOM] player row {} (loop player {}) charId {:#x}: costume #{} of a pool of {} (count {}, holders {}{}{})",
                 row, ctx.r28.u32, character, costume + 1, pool, count,
-                holders ? std::to_string(*holders) : std::string("-"), suits_off ? ", mixed session: no swimsuits" : "");
+                holders ? std::to_string(*holders) : std::string("-"), suits_off ? ", mixed session: no swimsuits" : "",
+                retail_only ? ", DOA ONLINE: retail only" : "");
 }
 
 REX_HOOK_RAW(sub_82528190) {
@@ -495,6 +533,23 @@ REX_HOOK_RAW(sub_823C15E8) {
 REX_HOOK_RAW(sub_823FE870) {
   const doa4::costumes::GuardState* state = g_state.load(std::memory_order_acquire);
   const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; }, {}};
+  // Real online Task 21, rule (b) (rpo_costume_gate.h RedirectLoad): in a DOA ONLINE room a custom model (a record
+  // Apply appended here) becomes the retail model its list entry held before Apply, or her first retail model; before
+  // the guard below, which then sees a retail model. The first 32 requests in rooms log one line each.
+  if (doa4::rpo::gate::RetailOnly()) {
+    const uint8_t character = uint8_t(ctx.r4.u32 & 0xFF);
+    const uint32_t asked = ctx.r5.u32 & 0xFF;
+    const doa4::rpo::gate::LoadFacts* facts = doa4::rpo::gate::CapturedLoadFacts();
+    const uint32_t use = !facts ? asked : doa4::rpo::gate::RedirectLoad(character, asked, *facts, [&guest, character] {
+      return uint32_t(guest.Read(guest.ReadBe32(doa4::costumes::kListTable + 4 * uint32_t(character))));
+    });
+    if (use != asked) ctx.r5.u64 = use;
+    static std::atomic<int> logs{0};
+    if (logs.fetch_add(1, std::memory_order_relaxed) < 32) {
+      REXLOG_INFO("[doa4][RPO] load request: retail only: slot {} charId {:#x} model {}{}", ctx.r3.u32 & 0xFF, character,
+                  asked, use != asked ? " is custom; model " + std::to_string(use) + " instead" : std::string());
+    }
+  }
   const doa4::costumes::LoadDecision d = doa4::costumes::DecideLoad(state, guest, ctx.r4.u32, ctx.r5.u32);
   if (d.use != d.asked) {
     ctx.r5.u64 = doa4::costumes::RequestModel(d, doa4::np::SessionSuitsMixed());

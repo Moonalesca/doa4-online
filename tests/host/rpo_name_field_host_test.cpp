@@ -17,6 +17,7 @@
 #include "rpo_fake_server.h"
 
 #include "../../src/retail/rpo_identity.h"
+#include "../../src/retail/rpo_costume_gate.h"  // Task 21 (R256): a made-up captured table before the starts
 #include "../../src/retail/rpo_live.h"
 
 #include <cstdint>
@@ -305,6 +306,11 @@ static void AfterReset(const fs::path& root) {
 
 int main() {
   InitialValues();  // first, before any reset (#0850)
+  {  // Task 21 (R256): AtPostSetup refuses an online start without a captured costume table; a made-up one (6 each)
+    std::array<uint8_t, 25> table{};
+    table.fill(6);
+    doa4::rpo::gate::SetRetailMax(doa4::rpo::gate::CaptureRetailMax(table));
+  }
   live::SetCarrierPortForTest(0);  // the online start's carrier takes any free port, never 7240
   std::error_code ec;
   const fs::path root = fs::temp_directory_path(ec) / ("doa4_rpo_name_field_test_" + std::to_string(_getpid()));

@@ -13,6 +13,7 @@
 #include "rpo_fake_server.h"
 
 #include "../../src/retail/rp_switch.h"
+#include "../../src/retail/rpo_costume_gate.h"  // Task 21 (R256): a made-up captured table before the starts
 #include "../../src/retail/rpo_live.h"
 #include "../../src/retail/rpo_stats.h"
 #include "../../src/retail/rpo_unsent.h"
@@ -937,6 +938,11 @@ void BoardsOffline(const fs::path& root) {
 int main() {
   DefaultStops();
   BeforeStart();  // first, before any reset (#0850)
+  {  // Task 21 (R256): AtPostSetup refuses an online start without a captured costume table; a made-up one (6 each)
+    std::array<uint8_t, 25> table{};
+    table.fill(6);
+    doa4::rpo::gate::SetRetailMax(doa4::rpo::gate::CaptureRetailMax(table));
+  }
   live::SetCarrierPortForTest(0);  // online starts' carriers take any free port, never 7240
   std::error_code ec;
   const fs::path root = fs::temp_directory_path(ec) / ("doa4_rpo_live_stats_test_" + std::to_string(_getpid()));

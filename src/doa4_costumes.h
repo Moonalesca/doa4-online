@@ -114,6 +114,10 @@ struct Applied {
   uint32_t costume = 0;  // her costume number for the suit (the lookup's argument)
   std::string label;
   bool replaced = false;  // an Extra that took the list entry of costume `costume` (no costume was added)
+  // Real online Task 21 (R253): a replacing Extra's list entry as Apply read it before writing the new model there (her
+  // tables as they stood at the call: after the Extras boxes, which keep every entry they copy); -1 for every other
+  // record (an appended costume had no list entry before Apply). rpo_costume_gate.h RedirectLoad reads it.
+  int32_t before = -1;
 };
 // A colour costume put in by Apply before the suits (doa4_colour_costumes): its record is {body_tpr, body_cat, 0xFFFF, 0xFFFF}.
 struct Extra {

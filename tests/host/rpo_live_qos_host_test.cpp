@@ -24,6 +24,7 @@
 
 #include "../../src/retail/rp_session.h"
 #include "../../src/retail/rpo_addr.h"
+#include "../../src/retail/rpo_costume_gate.h"  // Task 21 (R256): a made-up captured table before the starts
 #include "../../src/retail/rpo_live.h"
 
 #include <array>
@@ -486,6 +487,11 @@ static void DefaultPath() {
 
 int main() {
   InitialValues();
+  {  // Task 21 (R256): AtPostSetup refuses an online start without a captured costume table; a made-up one (6 each)
+    std::array<uint8_t, 25> table{};
+    table.fill(6);
+    doa4::rpo::gate::SetRetailMax(doa4::rpo::gate::CaptureRetailMax(table));
+  }
   const fs::path root = fs::temp_directory_path() / ("doa4_rpo_live_qos_test_" + std::to_string(_getpid()));
   std::error_code ec;
   fs::create_directories(root, ec);

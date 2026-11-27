@@ -20,6 +20,7 @@
 #include "rpo_addr.h"
 #include "rpo_carrier.h"
 #include "rpo_config.h"
+#include "rpo_costume_gate.h"  // Task 21: the capture's check at the start, the rooms feed the gate
 #include "rpo_ping.h"    // Task 14: RttReportDue
 #include "rpo_stats.h"   // Task 16a: the player's own rows
 #include "rpo_unsent.h"  // Task 16a: the unsent stats writes
@@ -338,6 +339,23 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
   };
   const std::filesystem::path file = IdentityFile(user_data);
   p.identity_file = file;  // Task 17 (R169): every start, a refused one included
+  // Task 21 (R256): without the image's costume maxima (rpo_costume_gate.h, captured in OnPostLoadXexImage) the rooms
+  // cannot be held to retail costumes: an offline start with its text, before the identity is read; no client, no
+  // carrier, no unsent file. Number() 0 and the never-signed-in xuid, as a refused start.
+  if (!gate::RetailMaxCaptured()) {
+    p.report = StartReport{Start::kOffline, gate::kNoTablesText};
+    p.online = false;
+    p.number = 0;
+    p.xuid = kNeverSignedInXuid;
+    p.name.clear();
+    {
+      std::lock_guard<std::mutex> l(p.name_mu);
+      p.pending_name.clear();
+    }
+    say("start: offline: " + p.report.text);
+    p.start.store(int(Start::kOffline), std::memory_order_release);
+    return p.report;
+  }
   IdentityError error = IdentityError::kNone;
   Identity id = LoadOrCreateIdentity(file, &error);
   if (const std::optional<StartReport> refused = IdentityRefusal(error, file)) {
@@ -934,6 +952,7 @@ uint32_t FinishCreate(uint32_t ticket) {
     }
   }
   Say(lines);
+  if (result == 0) gate::OnRoomEntered();  // Task 21: the game hosts a DOA ONLINE room from here
   return result;
 }
 
@@ -1037,6 +1056,7 @@ uint32_t FinishJoin(uint32_t ticket) {
     }
   }
   Say(lines);
+  if (result == 0) gate::OnRoomEntered();  // Task 21: the game is a member of a DOA ONLINE room from here
   return result;
 }
 
@@ -1121,6 +1141,8 @@ void Report(uint8_t type, uint64_t sid) {
   r.last_end = Rooms::EndReport{type, sid, now};  // R106: re-posted once at the next sign-in rise
   if (r.sid != sid) return;
   EndRoomLocked(r, sid);
+  // Task 21: the game left or deleted its room (a host's report of a member leaving returned above): retail-only ends
+  gate::OnRoomLeft();
   if (Carrier* k = TheCarrier()) k->ClearRoom();
 }
 
