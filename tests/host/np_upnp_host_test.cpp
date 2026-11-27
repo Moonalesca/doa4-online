@@ -116,7 +116,8 @@ struct Datagram {
   uint16_t src_port = pm::kServerPort;
 };
 
-// Records each Find / Open / Send (bytes, ms since t0) / Receive / Close / MakeNonce under its mutex. Each Send asks
+// Records each Find / Open (its address, ms since t0) / Send (bytes, ms since t0) / Receive / Close / MakeNonce under
+// its mutex. Each Send asks
 // `answer` (called under the mutex, on the worker thread) which datagrams to deliver; nullptr = never answers. A
 // datagram is delivered by the first Receive whose wait reaches its time (the fake sleeps until then); Close drops what
 // was not delivered (a new exchange is a new socket). MakeNonce gives a different nonce on every call.
@@ -132,6 +133,8 @@ struct FakeGateway final : upnp::detail::Gateway {
   std::string hint;
   std::vector<SendRec> sends;
   std::vector<int64_t> close_t;  // when each Close ran (ms since t0): the worker's own end of an exchange
+  std::vector<pm::Ipv4> open_addr;  // the address each Open was given (final review F2)
+  std::vector<int64_t> open_t;      // when each Open ran (ms since t0; final review F4)
   std::vector<pm::Nonce> made;
   std::vector<Pending> pending;
   std::function<std::vector<Datagram>(const Bytes& req)> answer;
@@ -145,9 +148,11 @@ struct FakeGateway final : upnp::detail::Gateway {
     *s = self;
     return true;
   }
-  bool Open(const pm::Ipv4&) override {
+  bool Open(const pm::Ipv4& to) override {
     std::lock_guard<std::mutex> l(mu);
     ++opens;
+    open_addr.push_back(to);
+    open_t.push_back(Ms(t0));
     return open_ok;
   }
   bool Send(const uint8_t* p, size_t n) override {
@@ -1421,23 +1426,26 @@ static void TestNatPmpShippedCapEndsMap() {
   upnp::MapAsync(7200, kAll);
   CHECK(WaitState(upnp::State::kFailed, 5000));
   const auto s = g.Sends();
-  int64_t nat_first = -1, map_first = -1, end = -1;
+  int64_t nat_open = -1, map_first = -1, end = -1;
   for (const auto& x : s) {
-    if (nat_first < 0 && IsNat(x.bytes)) nat_first = x.t;
     if (map_first < 0 && IsNatMap(x.bytes)) map_first = x.t;
   }
   {
-    // Closes: PCP, the address, the map, then the map's no-answer delete (final review F1): the map's is the third
+    // Closes: PCP, the address, the map, then the map's no-answer delete (final review F1): the map's is the third.
+    // Opens in the same order: NAT-PMP's first is the second (the address exchange's).
     std::lock_guard<std::mutex> l(g.mu);
-    CHECKF(g.close_t.size() == 4, "%zu Closes (PCP, address, map, no-answer delete)", g.close_t.size());
+    CHECKF(g.close_t.size() == 4 && g.open_t.size() == 4, "%zu Closes, %zu Opens (PCP, address, map, no-answer delete)",
+           g.close_t.size(), g.open_t.size());
     if (g.close_t.size() >= 2) end = g.close_t[g.close_t.size() - 2];
+    if (g.open_t.size() >= 2) nat_open = g.open_t[1];
   }
-  CHECKF(map_first >= 0 && nat_first >= 0, "no map sent");
-  // 1,950: the cap starts before Open and the first Send stamp, so 1,990 left about 10 ms on a loaded PC (Task 2
-  // re-review N2); a smaller cap (1,900) still ends below it
-  CHECKF(end - nat_first >= 1950 && end - nat_first < 2150, "NAT-PMP ended %lld ms after its first send (cap 2000)",
-         (long long)(end - nat_first));
-  std::printf("info: NAT-PMP ended %lld ms after its first send (bounds 1950-2150)\n", (long long)(end - nat_first));
+  CHECKF(map_first >= 0 && nat_open >= 0, "no map sent");
+  // measured from NAT-PMP's first Open (final review F4): the cap starts just before it, so load between Open and the
+  // first Send no longer eats the room below 2,000. 1,975 leaves 25 ms for the cap-to-Open gap; a 1,900 ms cap ends
+  // about 75 ms below it.
+  CHECKF(end - nat_open >= 1975 && end - nat_open < 2150, "NAT-PMP ended %lld ms after its first Open (cap 2000)",
+         (long long)(end - nat_open));
+  std::printf("info: NAT-PMP ended %lld ms after its first Open (bounds 1975-2150)\n", (long long)(end - nat_open));
   CHECKF(map_first >= 0 && end - map_first < 700, "the map exchange lasted %lld ms", (long long)(end - map_first));
   CHECKF(EndsWith(upnp::Get().message, " PCP / NAT-PMP: no answer from the router."), "message '%s'", upnp::Get().message.c_str());
   upnp::Shutdown(2000);
@@ -1524,7 +1532,36 @@ static void TestNoAnswerDeletesPossibleGrant() {
   }
 }
 
+// F2: every Open of a step (each exchange) and of the held mapping's delete gets the gateway address Find gave, never
+// this PC's own address.
+static void TestOpenGetsGatewayAddress() {
+  std::printf("group: open_gets_gateway_address (final review F2)\n");
+  FakeRouter r;
+  r.verdict = upnp::detail::Igd::kNoDevice;
+  FakeGateway g;
+  const pm::Ipv4 gw{10, 1, 2, 254};
+  g.gw = gw;  // what Find gives; g.self stays 192.168.1.20
+  g.answer = [gw](const Bytes& req) -> std::vector<Datagram> {
+    if (IsPcp(req)) return {Datagram{kPcpUnsupported, 0, gw}};
+    if (IsNatAddr(req)) return {Datagram{NatAddrReply(0, {5, 6, 7, 8}), 0, gw}};
+    if (IsNatMap(req) && Be32(req, 8) != 0) return {Datagram{NatMapReply(req, 0, 7200, 3600), 0, gw}};
+    return {};
+  };
+  Reset(&r, &g);
+  upnp::MapAsync(7200, kAll);
+  CHECK(WaitState(upnp::State::kOk, 2000));
+  upnp::Shutdown(2000);  // the held mapping's delete (SendDelete's Open)
+  const auto s = g.Sends();
+  CHECK(!s.empty() && s.back().bytes == (Bytes{0x00, 0x01, 0x00, 0x00, 0x1C, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
+  std::lock_guard<std::mutex> l(g.mu);
+  size_t to_gw = 0;
+  for (const auto& a : g.open_addr) to_gw += a == gw ? 1 : 0;
+  CHECKF(g.open_addr.size() == 4 && to_gw == 4, "%zu Opens (PCP, address, map, delete), %zu of them to 10.1.2.254",
+         g.open_addr.size(), to_gw);
+}
+
 int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
   const auto t0 = Clock::now();
   TestRenewal();
   TestRenewalGivesUp();
@@ -1571,6 +1608,7 @@ int main() {
   TestLanIpFromSelfWhenUpnpGaveNone();
   TestNatPmpShippedCapEndsMap();
   TestNoAnswerDeletesPossibleGrant();
+  TestOpenGetsGatewayAddress();
   FakeRouter last;
   Reset(&last);
   std::printf("info: run time %lld ms\n", (long long)Ms(t0));

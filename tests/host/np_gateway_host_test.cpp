@@ -224,6 +224,7 @@ static void TestFindAnswersOrDeclines() {
 }
 
 int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
   const auto t0 = Clock::now();
   WSADATA w;
   CHECK(WSAStartup(MAKEWORD(2, 2), &w) == 0);

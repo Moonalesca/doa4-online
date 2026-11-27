@@ -1604,6 +1604,17 @@ def test_bundle_rename_retry(root):
         left = [os.path.basename(p) for p in (out, out + ".zip", out + ".partial") if os.path.exists(p)]
         return out, got, err, calls, sleeps, left
 
+    def left_after_wait(out, limit=5.0):
+        # an absence check after the cleanup: np_bundle's rmtree(ignore_errors=True) can meet the same foreign handle
+        # (antivirus, the indexer) on the just-written folder that the rename retry waits out, and the folder then goes
+        # a moment later. Poll up to `limit` s; the pass case returns at the first look.
+        deadline = time.monotonic() + limit
+        while True:
+            left = [os.path.basename(p) for p in (out, out + ".zip", out + ".partial") if os.path.exists(p)]
+            if not left or time.monotonic() >= deadline:
+                return left
+            time.sleep(0.05)
+
     # fixture precondition: the injected refusal is the class Windows raises for WinError 5
     probe, probe32 = refusal("a", "b"), refusal("a", "b", 32)
     check(isinstance(probe, PermissionError) and getattr(probe, "winerror", 5) == 5, f"bundle rename retry fixture: the refusal is a PermissionError: {probe!r}")
@@ -1631,12 +1642,14 @@ def test_bundle_rename_retry(root):
     check(len(calls) == tries and sleeps == [wait] * (tries - 1), f"bundle rename retry (refused until the last try): {len(calls)} renames, {len(sleeps)} waits")
     # refused on every try: the refusal comes through after exactly `tries` renames, no wait after the last, nothing left
     out, got, err, calls, sleeps, left = run("ra", 10**6)
+    left = left_after_wait(out)
     check(err is not None and err.startswith("PermissionError") and "injected" in err, f"bundle rename retry (always refused): the refusal comes through: {err or got}")
     check(len(calls) == tries and sleeps == [wait] * (tries - 1), f"bundle rename retry (always refused): {len(calls)} renames and {len(sleeps)} waits, not {tries} and {tries - 1}")
     check(left == [], f"bundle rename retry (always refused): nothing is left behind: {left}")
     # any other error is not retried: it comes through at once, and nothing is left
     for tag, error in (("rn", lambda s, d: FileNotFoundError(2, "gone (injected)", s)), ("ro", lambda s, d: OSError(28, "disk full (injected)"))):
         out, got, err, calls, sleeps, left = run(tag, 1, error)
+        left = left_after_wait(out)
         check(err is not None and "injected" in err and not err.startswith("PermissionError"), f"bundle rename retry ({tag}): the error comes through: {err or got}")
         check(len(calls) == 1 and sleeps == [] and left == [], f"bundle rename retry ({tag}): not retried, nothing left: {len(calls)} renames, {sleeps}, {left}")
 

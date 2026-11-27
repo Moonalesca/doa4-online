@@ -442,6 +442,7 @@ static void ipv4_text() {
 }
 
 int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
   pcp_map_request_bytes();
   pcp_delete_request_bytes();
   natpmp_requests_bytes();
