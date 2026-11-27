@@ -30,6 +30,7 @@ import time
 import uuid
 
 from . import ImportRefused, sources
+from .split import PIVOT_CHARACTERS, ROUTES
 
 MAX_PARALLEL = 2
 EIN05 = "ein05"
@@ -45,6 +46,7 @@ LOG_TAIL = 15  # cli.py:28 prints the last 15 lines of a failing step's log
 DROP_ENV = ("PYTHONPATH", "PYTHONHOME", "DOA4_EDITOR_AFS_OWNER")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _BIN = re.compile(r"runtime/doa2u-[^/]+\.bin\Z")
+PIVOT_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pivot_worker.py")
 _HEX64 = re.compile(r"[0-9a-fA-F]{64}\Z")
 
 
@@ -106,6 +108,22 @@ def recipe_input(spec, *, source_directory, game_dir, source_executable):
 def default_worker_command(python, worker_py):
     """build_import's command prefix (assets.py:115); the driver appends --build and --output."""
     return [python, "-B", worker_py]
+
+
+def default_pivot_command(python, worker_py):
+    """The eye pivot route's prefix (Task 12b Q12b.8): our wrapper in place of the editor's bootstrap, same python and
+    arguments; worker_py is unused (the wrapper finds _internal from the interpreter)."""
+    return [python, "-B", PIVOT_WORKER]
+
+
+def route_for(character, route=None):
+    """'pivot' for a character the editor moves the eyes of (split.PIVOT_CHARACTERS, plan :46), else 'editor' (the
+    Task 11 command, unchanged); `route` forces one route for a whole call (controls, sibling caches)."""
+    if route is None:
+        return "pivot" if character in PIVOT_CHARACTERS else "editor"
+    if route not in ROUTES:
+        raise ImportRefused("route=%r" % (route,), "is not 'editor' or 'pivot'")
+    return route
 
 
 def worker_environment(base, *, editor_exe, cache_dir):
@@ -310,7 +328,7 @@ def _convert_one(job):
             reconverted += 1
             continue
         break
-    entry = dict(asset=job["asset"], character=job["character"], target=job["target"], status=None,
+    entry = dict(asset=job["asset"], character=job["character"], target=job["target"], route=job["route"], status=None,
                  attempts=len(runs), seconds=sum(r["seconds"] for r in runs), build=None, outputs={},
                  comparison=None, reason=None, note=None, runs=runs)
     if chosen is None:
@@ -328,11 +346,15 @@ def _convert_one(job):
 
 
 def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_executable, worker_command=None,
-            expected=None, max_parallel=MAX_PARALLEL, timeout=900, env=None, doa4_pins=None, left_out=None):
+            expected=None, max_parallel=MAX_PARALLEL, timeout=900, env=None, doa4_pins=None, left_out=None,
+            pivot_command=None, route=None):
     """Convert each recipe on its own; return the report (also written to <cache>/conversion-report.json).
 
     source_executable is check_doa2u's return value. worker_command(python, worker_py) -> argv prefix (tests put the
-    fake in). expected: a path or None. env: the base environment (default os.environ). doa4_pins: check_doa4's pins
+    fake in); it stands for both routes unless pivot_command(python, worker_py) is given too. Without either, a recipe
+    of a character in split.PIVOT_CHARACTERS runs default_pivot_command, every other the Task 11 command; route
+    ('editor' | 'pivot') forces one route for the whole call (Task 12b Q12b.8; a full import that needs both routes
+    for one asset makes two calls into sibling caches). expected: a path or None. env: the base environment (default os.environ). doa4_pins: check_doa4's pins
     (default data/pins.json). left_out: build_recipes' second value, copied into the report."""
     if not 1 <= max_parallel <= MAX_PARALLEL:
         raise ImportRefused("max_parallel=%r" % (max_parallel,),
@@ -353,6 +375,14 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
     known = load_expected(expected)
     run_env = worker_environment(os.environ if env is None else env, editor_exe=editor_exe, cache_dir=cache)
     command = list((worker_command or default_worker_command)(python, worker_py))
+    if pivot_command is not None:
+        commands = {"editor": command, "pivot": list(pivot_command(python, worker_py))}
+    elif worker_command is not None:
+        commands = {"editor": command, "pivot": command}
+    else:
+        commands = {"editor": command, "pivot": default_pivot_command(python, worker_py)}
+    if route is not None:
+        route_for(None, route)   # refuses an unknown route before any job starts
     jobs, seen = [], set()
     for spec in recipes:
         asset = spec["source"]["asset"]
@@ -363,7 +393,9 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
         jobs.append(dict(asset=asset, character=spec["source"]["character"], target=spec["target"]["asset"],
                          spec=recipe_input(spec, source_directory=source_directory, game_dir=game_dir,
                                            source_executable=source_executable),
-                         listed=known.get(asset), cache=cache, command=command, cwd=internal, env=run_env,
+                         listed=known.get(asset), cache=cache, cwd=internal, env=run_env,
+                         route=route_for(spec["source"]["character"], route),
+                         command=commands[route_for(spec["source"]["character"], route)],
                          timeout=timeout))
     os.makedirs(cache, exist_ok=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_parallel) as pool:

@@ -37,13 +37,18 @@ import sys
 import time
 
 try:
-    from . import heads
+    from . import heads, split
 except ImportError:  # run as a script: load the sibling heads.py by its path (no package on sys.path)
     import importlib.util
     _spec = importlib.util.spec_from_file_location(
         "heads", os.path.join(os.path.dirname(os.path.abspath(__file__)), "heads.py"))
     heads = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(heads)
+    sys.modules["heads"] = heads  # split.py, loaded by path below, reuses this heads
+    _spec = importlib.util.spec_from_file_location(
+        "split", os.path.join(os.path.dirname(os.path.abspath(__file__)), "split.py"))
+    split = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(split)
 
 EPS = 3e-5
 CORE_OUTFITS = 3
@@ -471,51 +476,7 @@ def leon_glasses(rows, colour_of=None):
     return {"groups": groups, "other": other}
 
 
-def cut(src, keep_bind, keep_row, drop_twist):
-    """phase 1's cut (split_cats.rewrite) keyed by object number and row index; same size, changes only in the stream,
-    the directory and (parts) the setup list. Returns (bytes, kept binds, kept row indices)."""
-    cat = heads.read_cat(src)
-    d = bytearray(src)
-    p, s0 = struct.unpack_from(">I", d, 4)[0], None
-    while struct.unpack_from(">I", d, p)[0]:
-        if struct.unpack_from(">I", d, p)[0] & 0xFFFF == 0x200:
-            s0 = struct.unpack_from(">I", d, p + 4)[0]
-        p += 4 * ((d[p] & 3) + 1)
-    ops, q = [], s0
-    while d[q]:
-        n = (d[q] >> 6) + 1
-        ops.append(bytes(d[q:q + n]))
-        q += n
-    s1 = q + 1
-    new_ops = [op for op in ops if op[0] != 0x90 or keep_bind(op[2])]
-    # a section op left with no bind after it is kept as phase 1 kept it
-    blob = b"".join(new_ops) + b"\0"
-    d[s0:s1] = blob + bytes(s1 - s0 - len(blob))
-    ph = cat["directory"]
-    rows = [bytes(src[ph + 8 * r["index"]:ph + 8 * r["index"] + 8]) for r in cat["rows"]]
-    kept = [r["index"] for r in cat["rows"] if keep_row(r["index"])]
-    dirb = b"".join(rows[i] for i in kept) + bytes([255]) + bytes(7)
-    p1 = ph + 8 * (len(rows) + 1)
-    d[ph:p1] = dirb + bytes(p1 - ph - len(dirb))
-    spans = [(s0, s1), (ph, p1)]
-    if drop_twist:
-        t0 = struct.unpack_from(">I", d, 4)[0]
-        p, items = t0, []
-        while struct.unpack_from(">I", d, p)[0]:
-            n = (d[p] & 3) + 1
-            items.append(bytes(d[p:p + 4 * n]))
-            p += 4 * n
-        items2 = [it for it in items if struct.unpack_from(">I", it)[0] & 0xFFFF != 0x300]
-        sb = b"".join(items2) + bytes(4)
-        d[t0:p + 4] = sb + bytes(p + 4 - t0 - len(sb))
-        spans.append((t0, p + 4))
-    d = bytes(d)
-    if len(d) != len(src):
-        raise ValueError("cut changed the size")
-    for i in range(len(d)):
-        if d[i] != src[i] and not any(a <= i < b for a, b in spans):
-            raise ValueError("byte %#x changed outside the named spans" % i)
-    return d, [op[2] for op in new_ops if op[0] == 0x90], kept
+cut = split.cut  # moved to split.py (Task 12b); census.run's re-parse uses the same cut
 
 
 # ------------------------------------------------------------------------------------------- reading the cache (dev)
@@ -922,7 +883,7 @@ def report(args):
         p = os.path.join(args.out, "census_%d.json" % ch)
         with open(p, encoding="utf-8") as f:
             parts[ch] = json.load(f)
-    table = {"format": 1, "eps": EPS, "core_outfits": CORE_OUTFITS,
+    table = {"format": heads.TABLE_FORMAT, "eps": EPS, "core_outfits": CORE_OUTFITS,
              "note": "Task 12a census over the 131 converted runtime copies; object numbers and directory-row "
                      "indices per recipe; heads.apply() checks a player's .cat against cat_sha256 or candidates. "
                      "outfits: slot -> recipe and the underwear body groups; hairstyles: each row (variant = fitted "

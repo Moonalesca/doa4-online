@@ -30,6 +30,17 @@ import hashlib
 import struct
 
 HEAD_BONES = (1, 17, 21)
+TABLE_FORMAT = 2
+
+
+def check_table(table):
+    """The shipped table (data/head_sets.json) this code reads is format 2 (ledger Q12b.2: sections recipes, outfits,
+    hairstyles); any other format is refused with a named reason (ValueError)."""
+    fmt = table.get("format") if isinstance(table, dict) else None
+    if type(fmt) is not int or fmt != TABLE_FORMAT:
+        raise ValueError("head table format %r: this importer reads format %d (regenerate data/head_sets.json with "
+                         "census.py report)" % (fmt, TABLE_FORMAT))
+    return table
 TAG_KIND = {0: "knock", 1: "chain", 3: "rigid", 250: "copy"}
 
 
