@@ -1555,6 +1555,74 @@ def test_bundle_rollback(root):
     check(err is None and os.path.isdir(out) and os.path.exists(out + ".zip"), f"bundle rollback: a later build into the same --out works: {err}")
 
 
+def test_bundle_rename_retry(root):
+    # The finished bundle.partial is renamed to the bundle. On Windows another program (the search indexer, antivirus) can hold
+    # a handle on the folder just written and refuse that rename for a moment: PermissionError, WinError 5 "Access is denied"
+    # (suite rounds s3p and pms1 each lost a test to it). The rename is retried, a bounded number of times, on that refusal
+    # only; any other error, and a refusal that outlasts the tries, comes through as it came and leaves nothing behind.
+    bundle = load("np_bundle")
+    inp = make_bundle_inputs(root)
+    real_rename, real_sleep = getattr(bundle, "rename_dir", None), getattr(bundle, "sleep", None)
+    tries, wait = getattr(bundle, "RENAME_TRIES", None), getattr(bundle, "RENAME_WAIT", None)
+    check(isinstance(tries, int) and 3 <= tries <= 100 and isinstance(wait, float) and 0 < wait <= 1 and tries * wait <= 10,
+          f"bundle rename retry: a bounded number of tries ({tries}) and a short wait ({wait} s), at most 10 s in all")
+    if not (callable(real_rename) and callable(real_sleep) and isinstance(tries, int)):
+        check(False, "bundle rename retry: np_bundle has the rename_dir and sleep seams")
+        return
+
+    def refusal(src, dst):  # what Windows raises: errno EACCES from winerror 5, with both paths
+        return OSError(13, "Access is denied (injected)", src, 5, dst)
+
+    def run(tag, refusals, error=refusal):
+        out = os.path.join(root, "bundle_" + tag)
+        calls, sleeps = [], []
+
+        def rename(src, dst):
+            calls.append((src, dst))
+            if len(calls) <= refusals:
+                raise error(src, dst)
+            return real_rename(src, dst)
+
+        bundle.rename_dir, bundle.sleep = rename, sleeps.append
+        try:
+            got, err = attempt(bundle.build_bundle, inp["bin"], inp["recs"], inp["ud"], inp["dpps"], out)
+        finally:
+            bundle.rename_dir, bundle.sleep = real_rename, real_sleep
+        left = [os.path.basename(p) for p in (out, out + ".zip", out + ".partial") if os.path.exists(p)]
+        return out, got, err, calls, sleeps, left
+
+    # fixture precondition: the injected refusal is the class Windows raises for WinError 5
+    probe = refusal("a", "b")
+    check(isinstance(probe, PermissionError) and getattr(probe, "winerror", 5) == 5, f"bundle rename retry fixture: the refusal is a PermissionError: {probe!r}")
+
+    def built(tag, out, got, err, left):
+        check(err is None and got == ["ra", "rb"], f"bundle rename retry ({tag}): the bundle is built: {err or got}")
+        check(sorted(left) == sorted(["bundle_" + tag, "bundle_" + tag + ".zip"]), f"bundle rename retry ({tag}): the folder and the zip, no .partial: {left}")
+
+    # control: no refusal, one rename, no wait
+    out, got, err, calls, sleeps, left = run("r0", 0)
+    built("r0", out, got, err, left)
+    check(calls == [(out + ".partial", out)] and sleeps == [], f"bundle rename retry (no refusal): one rename, no wait: {calls} {sleeps}")
+    # two refusals, then the rename goes through: three renames of the same folder, a wait before each retry
+    out, got, err, calls, sleeps, left = run("r2", 2)
+    built("r2", out, got, err, left)
+    check(calls == [(out + ".partial", out)] * 3 and sleeps == [wait] * 2, f"bundle rename retry (2 refusals): 3 renames, 2 waits: {calls} {sleeps}")
+    # refused on every try but the last: the last try still happens and succeeds
+    out, got, err, calls, sleeps, left = run("rl", tries - 1)
+    built("rl", out, got, err, left)
+    check(len(calls) == tries and sleeps == [wait] * (tries - 1), f"bundle rename retry (refused until the last try): {len(calls)} renames, {len(sleeps)} waits")
+    # refused on every try: the refusal comes through after exactly `tries` renames, no wait after the last, nothing left
+    out, got, err, calls, sleeps, left = run("ra", 10**6)
+    check(err is not None and err.startswith("PermissionError") and "injected" in err, f"bundle rename retry (always refused): the refusal comes through: {err or got}")
+    check(len(calls) == tries and sleeps == [wait] * (tries - 1), f"bundle rename retry (always refused): {len(calls)} renames and {len(sleeps)} waits, not {tries} and {tries - 1}")
+    check(left == [], f"bundle rename retry (always refused): nothing is left behind: {left}")
+    # any other error is not retried: it comes through at once, and nothing is left
+    for tag, error in (("rn", lambda s, d: FileNotFoundError(2, "gone (injected)", s)), ("ro", lambda s, d: OSError(28, "disk full (injected)"))):
+        out, got, err, calls, sleeps, left = run(tag, 1, error)
+        check(err is not None and "injected" in err and not err.startswith("PermissionError"), f"bundle rename retry ({tag}): the error comes through: {err or got}")
+        check(len(calls) == 1 and sleeps == [] and left == [], f"bundle rename retry ({tag}): not retried, nothing left: {len(calls)} renames, {sleeps}, {left}")
+
+
 def snapshot(folder):
     """(relative path, size, mtime in ns) of every file and folder under `folder`: what a "was never written" check compares."""
     rows = []
