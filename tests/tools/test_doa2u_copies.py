@@ -21,6 +21,8 @@ statement is one of two allowed shapes (a declaration initialised by the call, o
 has no return of its own before the call (a lambda's return does not count); InstallPackages is matched by identifier
 (any qualification, comments cut), one call outside its definition and declaration; and the call sits after the
 WriteSplitsAndCheck call and before the ApplyExcept call, each named once in InstallLobbyCostumes' body.
+Not seen by the InstallPackages count (calls by name only): a call through a taken address (`auto* f =
+&d2::InstallPackages; f(...)`), and a call after a string literal holding `//` on its line (code() cuts there).
 
 Run: py -3 -I tests/tools/test_doa2u_copies.py   (binds nothing, writes nothing)
 """
@@ -233,11 +235,38 @@ def install_package_sites(src_texts):
     return calls, defs
 
 
+def lambda_brace(before):
+    """Whether a `{` opens a lambda body, from the code before it on its line: after stripping a trailing `-> T`,
+    `mutable`, `noexcept` or `constexpr`, that code ends with `]` (`[&] {`) or with the `)` that closes a `(` directly
+    after `]` (`[&](int x) {`). An `if (f([](..) {..})) {` or `if (checks[0](x)) {` brace is not one (Task 6b fix 1,
+    review Minor 1; it replaced s5 finding 8's "`](` anywhere earlier on the line"). A lambda whose `{` opens on a line of
+    its own is not recognised: its returns count as the function's own (fail-closed)."""
+    s = re.sub(r"\s*->\s*[\w:<>,*&\s]+$", "", before.rstrip())
+    while True:
+        m = re.search(r"\s*\b(mutable|noexcept|constexpr)$", s)
+        if not m:
+            break
+        s = s[: m.start()]
+    if s.endswith("]"):
+        return True
+    if not s.endswith(")"):
+        return False
+    depth = 0
+    for j in range(len(s) - 1, -1, -1):
+        if s[j] == ")":
+            depth += 1
+        elif s[j] == "(":
+            depth -= 1
+            if depth == 0:
+                return s[:j].rstrip().endswith("]")
+    return False
+
+
 def early_returns(app_lines, library_body, call):
     """(returns, in_lambdas): the 0-based lines of InstallLobbyCostumes' own `return` statements before the call, and the
-    lines of the returns there that sit inside a lambda: a brace block opened on a line whose code holds `](` before that
-    brace (a one-line `[..](..) { return ..; }` included). Any other brace block (an if, a loop, a bare block) counts as
-    the function's own."""
+    lines of the returns there that sit inside a lambda: a brace block whose `{` lambda_brace() accepts (a one-line
+    `[..](..) { return ..; }` included). Any other brace block (an if, a loop, a bare block) counts as the function's
+    own."""
     stack, returns, in_lambdas = [], [], []
     for i in library_body:
         if i >= call:
@@ -245,7 +274,7 @@ def early_returns(app_lines, library_body, call):
         c = code(app_lines[i])
         for m in re.finditer(r"[{}]|\breturn\b", c):
             if m.group() == "{":
-                stack.append("](" in c[: m.start()])
+                stack.append(lambda_brace(c[: m.start()]))
             elif m.group() == "}":
                 if stack:
                     stack.pop()
@@ -562,6 +591,17 @@ class StartupCallInTheLobbyGate(unittest.TestCase):
         problems = self.early_return(["if (vanilla) {", "  return;", "}"])
         self.assertTrue(any("returns before the start-up call" in p for p in problems), problems)
 
+    # Task 6b fix 1 (review Minor 1): an if whose condition holds a lambda, or a call through a subscript, is still the
+    # function's own block.
+    def test_control_early_return_in_an_if_with_a_lambda_condition_fails(self):
+        problems = self.early_return(["if (std::none_of(extras.begin(), extras.end(), [](const auto& e) { return e.character < 30; })) {",
+                                      "  return;", "}"])
+        self.assertTrue(any("returns before the start-up call" in p for p in problems), problems)
+
+    def test_control_early_return_in_an_if_with_an_indexed_call_fails(self):
+        problems = self.early_return(["if (checks[0](extras)) {", "  return;", "}"])
+        self.assertTrue(any("returns before the start-up call" in p for p in problems), problems)
+
     def runtime_call_added(self, statement):
         lines = self.src[RUNTIME].split("\n")
         i = next(i for i, line in enumerate(lines) if code(line) == "return doa4::doa2u::InstallPackages(packages);")
@@ -573,6 +613,14 @@ class StartupCallInTheLobbyGate(unittest.TestCase):
     def test_control_unqualified_second_install_call_fails(self):
         problems = self.runtime_call_added("InstallPackages(packages);")
         self.assertTrue(any("InstallPackages call sites in src (by identifier)" in p for p in problems), problems)
+
+    def test_control_third_definition_shaped_line_fails(self):
+        # Task 6b fix 1 (review Minor 2): the definition/declaration lines are taken out of the call count; only this
+        # check says there are exactly two of them.
+        src = dict(self.src)
+        src["elsewhere.cpp"] = "InstallResult InstallPackages(const std::vector<PackageFiles>& packages);\n"
+        problems = startup_problems(self.app_lines, src)
+        self.assertTrue(any("definition and declaration lines" in p for p in problems), problems)
 
     def test_control_alias_qualified_install_call_fails(self):
         problems = self.runtime_call_added("d2::InstallPackages(packages);")
