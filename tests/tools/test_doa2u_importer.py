@@ -1088,6 +1088,111 @@ class ConvertTests(TempCase):
         e = self.entry(rep, "kas04")
         self.assertEqual(e["seconds"], sum(r["seconds"] for r in e["runs"]))
 
+    # --- fix round 1 (review I1, M1, M2, M4, M5; ruling Q11.7)
+    def test_output_read_error_is_recipe_failure(self):
+        """I1: an error reading one recipe's outputs after the worker returned fails that recipe (through the retry
+        rule); the other recipe converts and the report is written."""
+        exp = self.expected_list("kas04", "kas01")  # with a known copy, compare hashes the outputs
+        real = self.cv._sha256
+
+        def flaky(path):
+            if os.sep + "kas04-" in path:
+                raise PermissionError("injected read error")
+            return real(path)
+        with mock.patch.object(self.cv, "_sha256", flaky):
+            rep = self.run_convert([recipe("kas04", 5, "kas01"), recipe("gen03", 6, "gen00")], expected=exp)
+        e = self.entry(rep, "kas04")
+        bad = "could not read the outputs (PermissionError: injected read error)"
+        self.assertEqual((e["status"], e["attempts"]), ("failed", 2))
+        self.assertEqual([r["reason"] for r in e["runs"]], [bad, bad])
+        self.assertEqual(e["reason"], "failed twice: attempt 1: %s; attempt 2: %s" % (bad, bad))
+        self.assertEqual(len(self.recs("kas04")), 2)
+        g = self.entry(rep, "gen03")
+        self.assertEqual((g["status"], g["attempts"]), ("ok", 1))
+        with open(os.path.join(self.cache, "conversion-report.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), rep)
+        # an unexpected driver error inside an attempt (here in the output check) is the same kind of failure
+        real_check = self.cv._check_outputs
+
+        def broken(build, target):
+            if target == "kas01":
+                raise RuntimeError("injected driver error")
+            return real_check(build, target)
+        with mock.patch.object(self.cv, "_check_outputs", broken):
+            rep = self.run_convert([recipe("kas04", 5, "kas01"), recipe("gen03", 6, "gen00")],
+                                   cache_dir=os.path.join(self.tmp, "c2"))
+        e = self.entry(rep, "kas04")
+        self.assertEqual([r["reason"] for r in e["runs"]], ["driver error (RuntimeError: injected driver error)"] * 2)
+        for r in e["runs"]:  # the attempt folder is still named, so its import.log can be read
+            self.assertTrue(os.path.isfile(os.path.join(r["folder"], "import.log")), r["folder"])
+        self.assertEqual((e["status"], self.entry(rep, "gen03")["status"]), ("failed", "ok"))
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "c2", "conversion-report.json")))
+
+    def test_report_write_failure_returns_report_and_cleans_temp(self):
+        """M1: a failed report write leaves no temp file, and the report is still returned, naming the failure."""
+        with mock.patch.object(self.cv.os, "replace", side_effect=OSError("injected rename failure")):
+            rep = self.run_convert([recipe("kas04", 5, "kas01")])
+        path = os.path.join(os.path.abspath(self.cache), "conversion-report.json")
+        self.assertEqual(rep["report_write_error"], "could not write %s (injected rename failure)" % path)
+        self.assertEqual(self.entry(rep, "kas04")["status"], "ok")
+        self.assertEqual([n for n in os.listdir(self.cache) if n.startswith("conversion-report")], [])
+        rep = self.run_convert([recipe("kas04", 5, "kas01")], cache_dir=os.path.join(self.tmp, "c2"))
+        self.assertIsNone(rep["report_write_error"])
+
+    def test_missing_model_files_and_bad_package_are_failures(self):
+        """M2: each success conjunct has its own row, the reason asserted by equality."""
+        rep = self.run_convert([recipe("kas04", 5, "kas01"), recipe("gen03", 6, "gen00"), recipe("leo03", 8, "leo00")],
+                               plan={"kas04": ["notpr", "notpr"], "gen03": ["nocat", "nocat"],
+                                     "leo03": ["badpackage", "badpackage"]})
+        try:
+            json.loads(fake.BAD_PACKAGE)
+        except ValueError as err:
+            parse_error = str(err)
+        for asset, name in (("kas04", "kas01.tpr"), ("gen03", "gen00.cat"), ("leo03", None)):
+            e = self.entry(rep, asset)
+            self.assertEqual((e["status"], e["attempts"]), ("failed", 2), asset)
+            for r in e["runs"]:
+                runtime = os.path.join(r["folder"], "build", "runtime")
+                if name:
+                    want = "exit code 0 but %s is missing" % os.path.join(runtime, name)
+                else:
+                    want = "%s does not parse (%s)" % (os.path.join(runtime, "package.json"), parse_error)
+                self.assertEqual(r["reason"], want, asset)
+
+    def test_expected_hash_values_checked_and_lowercased(self):
+        """M4: list values are 64 hex digits, compared without regard to case; a malformed value is refused before
+        any run, naming the asset and the path."""
+        listed = {"runtime/" + n: sha256(fake.content("kas04", n)).upper() for n in fake.runtime_names("kas01")}
+        upper = self.write("upper.json", json.dumps({"kas04": listed}).encode("utf-8"))
+        rep = self.run_convert([recipe("kas04", 5, "kas01")], expected=upper)
+        e = self.entry(rep, "kas04")
+        self.assertEqual((e["status"], e["attempts"], e["comparison"]["result"]), ("ok", 1, SAME))
+        n_runs = len(self.recs())
+        for value in ("f" * 63, "g" * 64, 5, None):
+            bad = self.write("bad.json", json.dumps({"gen03": {"runtime/gen00.tpr": "a" * 64},
+                                                     "kas04": {"runtime/kas01.cat": value}}).encode("utf-8"))
+            with self.assertRaises(ImportRefused) as cm:
+                self.run_convert([recipe("kas04", 5, "kas01")], expected=bad, cache_dir=os.path.join(self.tmp, "c2"))
+            self.assertEqual((cm.exception.path, cm.exception.reason),
+                             (bad, "kas04 runtime/kas01.cat: not a SHA-256 (64 hex digits) in the expected-hash list"),
+                             value)
+        self.assertEqual(len(self.recs()), n_runs)
+
+    def test_differs_then_reconversion_fails_twice(self):
+        """M5: ok-but-differs, then the re-conversion fails twice: the report says ok-differs at attempts 3 and keeps
+        run 1's output (design G8: a differing copy is still written)."""
+        exp = self.expected_list("kas04", "kas01")
+        rep = self.run_convert([recipe("kas04", 5, "kas01")], expected=exp,
+                               plan={"kas04": ["differ", "fail", "fail", "ok"]})
+        e = self.entry(rep, "kas04")
+        self.assertEqual((e["status"], e["attempts"], e["reason"]), ("ok-differs", 3, None))
+        self.assertEqual(e["build"], os.path.join(e["runs"][0]["folder"], "build"))
+        self.assertEqual(e["comparison"], dict(result=DIFFERS, differing=["runtime/kas01.tpr"], ignored=[]))
+        self.assertEqual([r["reason"] for r in e["runs"][1:]], [self.fail_reason(r) for r in e["runs"][1:]])
+        with open(e["outputs"]["runtime/kas01.tpr"], "rb") as f:
+            self.assertEqual(f.read(), fake.content("kas04", "kas01.tpr", "differ1"))
+        self.assertEqual(rep["failures"], [])
+
     def test_game_dir_refused(self):
         with self.assertRaises(ImportRefused) as cm:
             self.run_convert([recipe("kas04", 5, "kas01")], doa4_pins={"0" * 64: {}})

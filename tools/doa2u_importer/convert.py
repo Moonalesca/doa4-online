@@ -45,6 +45,7 @@ LOG_TAIL = 15  # cli.py:28 prints the last 15 lines of a failing step's log
 DROP_ENV = ("PYTHONPATH", "PYTHONHOME", "DOA4_EDITOR_AFS_OWNER")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _BIN = re.compile(r"runtime/doa2u-[^/]+\.bin\Z")
+_HEX64 = re.compile(r"[0-9a-fA-F]{64}\Z")
 
 
 # ---------------------------------------------------------------------------------------------------------- recipes
@@ -138,8 +139,11 @@ def check_attempt_dir(folder, cache):
 def _end_tree(proc):
     """End the worker and its native-probe grandchildren (killing python.exe alone leaves them running)."""
     if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        except OSError:
+            pass  # the kill below still ends the worker itself
     if proc.poll() is None:
         proc.kill()
     try:
@@ -175,10 +179,9 @@ def _check_outputs(build, target):
     return None
 
 
-def _run_attempt(job, n):
+def _run_attempt(job, folder):
     """One run in a fresh attempt folder: dict(folder, exit_code, seconds, reason) (reason None when ok)."""
     started = time.monotonic()
-    folder = _attempt_dir(job["cache"], job["asset"], n)
     run = dict(folder=folder, exit_code=None, seconds=0.0, reason=None, comparison=None)
     try:
         check_attempt_dir(folder, job["cache"])
@@ -229,7 +232,16 @@ def load_expected(expected):
         raise ImportRefused(expected, "the expected-hash list does not parse (%s)" % e)
     if not isinstance(value, dict) or not all(isinstance(v, dict) for v in value.values()):
         raise ImportRefused(expected, "the expected-hash list is not {asset: {path: sha256}}")
-    return value
+    out = {}
+    for asset in sorted(value):  # fix round 1 (M4): 64 hex digits, compared lower-case
+        out[asset] = {}
+        for rel in sorted(value[asset]):
+            digest = value[asset][rel]
+            if not isinstance(digest, str) or not _HEX64.match(digest):
+                raise ImportRefused(expected, "%s %s: not a SHA-256 (64 hex digits) in the expected-hash list"
+                                    % (asset, rel))
+            out[asset][rel] = digest.lower()
+    return out
 
 
 def _sha256(path):
@@ -273,15 +285,26 @@ def _convert_one(job):
     failures_allowed, reconversions_allowed = (1, 0) if ein05 else (2, 1)
     runs, failed, reconverted, chosen = [], 0, 0, None
     while True:
-        run = _run_attempt(job, len(runs) + 1)
+        folder = _attempt_dir(job["cache"], job["asset"], len(runs) + 1)
+        try:
+            run = _run_attempt(job, folder)
+        except Exception as e:  # fix round 1 (I1): a driver-side error is this recipe's failure, never the run's
+            run = dict(folder=folder, exit_code=None, seconds=0.0, reason="driver error (%s: %s)" % (type(e).__name__, e),
+                       comparison=None)
         runs.append(run)
+        if run["reason"] is None:
+            build = os.path.join(run["folder"], "build")
+            try:
+                run["comparison"] = compare(build, job["target"], job["listed"])
+                run["outputs"] = output_files(build, job["target"])
+            except Exception as e:  # I1: reading what the worker left (a sharing violation, a vanished file)
+                run["reason"] = "could not read the outputs (%s: %s)" % (type(e).__name__, e)
+                run["comparison"] = None
         if run["reason"] is not None:
             failed += 1
             if failed < failures_allowed:
                 continue
             break
-        build = os.path.join(run["folder"], "build")
-        run["comparison"] = compare(build, job["target"], job["listed"])
         chosen = run
         if run["comparison"]["result"] == DIFFERS and reconverted < reconversions_allowed:
             reconverted += 1
@@ -299,7 +322,7 @@ def _convert_one(job):
         return entry
     build = os.path.join(chosen["folder"], "build")
     entry.update(status="ok-differs" if chosen["comparison"]["result"] == DIFFERS else "ok", build=build,
-                 outputs=output_files(build, job["target"]), comparison=chosen["comparison"],
+                 outputs=chosen["outputs"], comparison=chosen["comparison"],
                  note=EIN05_PASSED if ein05 else None)
     return entry
 
@@ -360,10 +383,18 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
                   left_out=list(left_out or []),
                   skips=[dict(asset=e["asset"], reason=e["reason"]) for e in entries if e["status"] == "skipped"],
                   failures=[dict(asset=e["asset"], reason=e["reason"]) for e in entries if e["status"] == "failed"],
-                  totals=totals)
+                  totals=totals, report_write_error=None)
     path = os.path.join(cache, "conversion-report.json")
     temp = path + ".tmp%d" % os.getpid()
-    with open(temp, "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2)
-    os.replace(temp, path)
+    try:
+        with open(temp, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2)
+        os.replace(temp, path)
+    except OSError as e:  # fix round 1 (M1): no temp left behind, and the caller still gets every result
+        try:
+            if os.path.exists(temp):
+                os.remove(temp)
+        except OSError:
+            pass
+        report["report_write_error"] = "could not write %s (%s)" % (path, e)
     return report

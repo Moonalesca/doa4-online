@@ -14,7 +14,7 @@ Contract (mirrored from the engine copy's code, np_runs/d2u2/editor/_internal/en
 Test controls (environment): FAKE_D2U_RECORD = a folder that gets one JSON record per run (what the process was started
 with); FAKE_D2U_PLAN = a JSON file {asset: [action per attempt]} (default "ok"); FAKE_D2U_HOLD = seconds to hold
 before writing. Actions: ok, differ (tpr bytes salted by the attempt number), fail (20 stderr lines, exit 1), nosurface,
-nopackage,
+nopackage, notpr, nocat, badpackage (a package.json that does not parse),
 badframe (upper_arm_frame "raw"), extra (also doa2u-extra.bin), crash (exit code 0xC0000005), sleep (starts a
 heartbeat grandchild, then sleeps 60 s).
 """
@@ -25,6 +25,7 @@ import subprocess
 import sys
 import time
 
+BAD_PACKAGE = '{"upper_arm_frame": "whole_arm",'  # the "badpackage" action's package.json: truncated JSON
 ENV_KEYS = ("DOA4_EDITOR_EXE", "DOA4_EDITOR_CACHE", "PYTHONNOUSERSITE", "PYTHONUTF8", "PYTHONPATH", "PYTHONHOME",
             "DOA4_EDITOR_AFS_OWNER", "TEMP", "TMP")
 
@@ -138,12 +139,16 @@ def main():
             runtime = os.path.join(output, "runtime")
             os.makedirs(runtime)
             for name in runtime_names(target, extra=(action == "extra")):
-                if action == "nosurface" and name == "doa2u-surface.bin":
+                if ((action == "nosurface" and name == "doa2u-surface.bin") or (action == "notpr" and name.endswith(".tpr"))
+                        or (action == "nocat" and name.endswith(".cat"))):
                     continue
                 salt = "differ%d" % attempt if (action == "differ" and name.endswith(".tpr")) else ""
                 with open(os.path.join(runtime, name), "wb") as f:
                     f.write(content(asset, name, salt))
-            if action != "nopackage":
+            if action == "badpackage":
+                with open(os.path.join(runtime, "package.json"), "w", encoding="utf-8") as f:
+                    f.write(BAD_PACKAGE)
+            elif action != "nopackage":
                 _write_json(os.path.join(runtime, "package.json"),
                             dict(upper_arm_frame="raw" if action == "badframe" else "whole_arm", made=started))
             print("Built and verified: %s" % output)
