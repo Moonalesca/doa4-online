@@ -20,8 +20,13 @@
 - **The host's game also tries PCP / NAT-PMP.** When UPnP finds no router or the router refuses it, the hosting game
   now asks the router to open its port with PCP or NAT-PMP instead. The **Router:** line says which way worked:
   (UPnP), (PCP) or (NAT-PMP).
+- **Read release notes.** The Online tab has a **Read release notes** button next to **Check for Updates**. It opens
+  the releases page on GitHub in your browser (not during online play).
 
 ### Fixed
+- **The Esc menu stays inside the game window.** A long message on the Online tab made the menu wider than the game
+  window, so its right side was cut off. The message now wraps inside the menu, and if the menu still grows it moves
+  left to stay inside the window.
 - **Crash message when you close the game window (issue #22).** Since 0.3.4, closing the window often ended with
   "closed with code -1073741819 (access violation)". The game shuts its threads down when you close it, and some of
   them were napping while they waited for the graphics side; the next wake-up touched a thread that was already gone.

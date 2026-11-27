@@ -116,4 +116,12 @@ float MenuWindowWidth(float widest_row, float padding_x, float scrollbar, float 
   return std::min(want, display_w);
 }
 
+std::optional<float> MenuWindowXAfterWiden(float x, float last_w, float last_min_w, float new_min_w, float display_w) {
+  // Grew past both last frame's minimum and last frame's width: the minimum alone would also move a window the player
+  // made wider than it (the anti-goal); the width alone reads a fractional minimum ImGui truncated as growth every frame.
+  if (!(new_min_w > std::max(last_min_w, last_w))) return std::nullopt;
+  if (!(x + new_min_w > display_w)) return std::nullopt;  // still inside the game window: leave it
+  return std::max(0.0f, display_w - new_min_w);           // right edge on the game window's, left edge never below 0
+}
+
 }  // namespace doa4::display

@@ -343,7 +343,25 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
   const float width = display::MenuWindowWidth(WidestRow(), style.WindowPadding.x, style.ScrollbarSize, io.DisplaySize.x);
   ImGui::SetNextWindowSize(ImVec2(width, 0.0f), font_changed ? ImGuiCond_Always : ImGuiCond_Appearing);
   ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(FLT_MAX, FLT_MAX));
+  // Menu-width design: a minimum that grows while the menu is open (a longer row on another tab or state) would widen the
+  // window to the right, past the game window's edge; it moves left as needed instead. Only from a recorded frame
+  // (last_x_ set), never on a font change (that frame keeps its centring call above).
+  if (!font_changed && last_x_) {
+    if (auto x = display::MenuWindowXAfterWiden(*last_x_, *last_w_, *last_min_w_, width, io.DisplaySize.x)) {
+      ImGui::SetNextWindowPos(ImVec2(*x, *last_y_), ImGuiCond_Always, ImVec2(0, 0));
+    }
+  }
   if (ImGui::Begin("DOA4###doa4_menu", nullptr, ImGuiWindowFlags_NoCollapse)) {
+    // Record from this opening's second drawn frame on: ImGui hides a newly created window for its first frame and
+    // applies the centring pivot a frame later (imgui.cpp 1.92.5, HiddenFramesCannotSkipItems / SetWindowPosVal; no ini
+    // file, imgui_drawer.cpp:121), so frame 1's position is not the centred one, and recording it and clamping on frame 2
+    // would cancel the pending centring.
+    if (++frames_drawn_ >= 2) {
+      last_x_ = ImGui::GetWindowPos().x;
+      last_y_ = ImGui::GetWindowPos().y;
+      last_w_ = ImGui::GetWindowSize().x;
+      last_min_w_ = width;
+    }
     // Quit Game (the user, 2026-11-11): a red button at the top right that closes the game, the same way as closing its
     // window (the Restart buttons' path), in or out of an online session.
     const float quit_w = ImGui::CalcTextSize("Quit Game").x + ImGui::GetStyle().FramePadding.x * 2;
@@ -1116,6 +1134,20 @@ void MenuDialog::DrawOnlineTab() {
     in = host_.online.state(true);
     view = online_view::Describe(in);
   }
+  // Read release notes: after this frame, with the menu closed first, as Open session logs below (a window in front
+  // stalls the UI-thread repaint). An empty url (a repo name that fails the check) leaves the button disabled; enabled
+  // or not otherwise is the view's call (view.release_notes_enabled), not re-checked here.
+  const std::string url = online_view::ReleasesPageUrl(DOA4_RELEASE_REPO);
+  std::function<void()> open_notes;
+  if (!url.empty()) {
+    open_notes = [this, url] {
+      REXLOG_INFO("[doa4][menu] Read release notes: {}", url);
+      host_.defer([close = host_.close_menu, url] {
+        if (close) close();
+        photo::OpenUrl(url);
+      });
+    };
+  }
   online_tab_.Draw(
       host_.online, in, view,
       [this](std::string_view name, std::string_view value, bool quote) { return SaveThenSet(name, value, quote); },
@@ -1128,7 +1160,7 @@ void MenuDialog::DrawOnlineTab() {
           photo::OpenInExplorer(dir);
         });
       },
-      [this] { Restart(online_view::Control::kUpdateRestart); }, UnsavedUnlocksWarning(*host_.extras));
+      open_notes, [this] { Restart(online_view::Control::kUpdateRestart); }, UnsavedUnlocksWarning(*host_.extras));
 }
 
 // The Language dropdown: the game's text language. The selected row is the saved choice when it is a text id, else what the

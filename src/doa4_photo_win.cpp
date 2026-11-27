@@ -209,6 +209,14 @@ void OpenInExplorer(const std::filesystem::path& dir) {
   ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+void OpenUrl(const std::string& url) {
+  if (url.empty()) return;
+  std::wstring wide;
+  wide.reserve(url.size());
+  for (const char c : url) wide.push_back(wchar_t(static_cast<unsigned char>(c)));  // ASCII: one byte, one unit
+  ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 Size MonitorSize(void* hwnd) {
   HMONITOR monitor = hwnd ? MonitorFromWindow(static_cast<HWND>(hwnd), MONITOR_DEFAULTTOPRIMARY)
                           : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);

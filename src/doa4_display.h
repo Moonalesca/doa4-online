@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -132,5 +133,15 @@ float RowWidth(const std::vector<float>& items, float spacing);
 // The window: the widest row plus the window padding on both sides and room for a scrollbar, at least kMenuMinWidth,
 // at most the display's width.
 float MenuWindowWidth(float widest_row, float padding_x, float scrollbar, float display_w);
+// The menu's new left edge after its minimum width grew, or nullopt to leave the window where it is. The design's failure:
+// a minimum that grows while the menu is open (a longer row) widened the window to the right, past the game window's
+// right edge; so the window moves left as needed to keep its right edge inside, never past it (left edge at least 0).
+// x, last_w: the window's left edge and width as ImGui reported them last frame; last_min_w: the minimum width the menu
+// asked for last frame; new_min_w: this frame's; display_w: ImGui's display width.
+// A value only when the minimum grew past both last_min_w and last_w AND the grown window would run past the right edge.
+// Both, because ImGui truncates a constrained size (IM_TRUNC, imgui.cpp:6614 in 1.92.5): last_w alone sits below a
+// fractional minimum on every frame and would read as growth every frame. The anti-goal ("a window that jumps or shrinks
+// under the cursor"): a window the player put past the edge with no growth, or made wider than the minimum, stays put.
+std::optional<float> MenuWindowXAfterWiden(float x, float last_w, float last_min_w, float new_min_w, float display_w);
 
 }  // namespace doa4::display

@@ -35,6 +35,11 @@ std::optional<std::filesystem::path> PickFolder(void* owner_hwnd,
 // Opens `dir` in Explorer.
 void OpenInExplorer(const std::filesystem::path& dir);
 
+// Hands `url` (ASCII, e.g. online_view::ReleasesPageUrl's https://github.com/<repo>/releases) to the OS, which opens it
+// in the default browser: ShellExecuteW "open" on Windows, SDL_OpenURL elsewhere (a failure is logged there). Does
+// nothing for an empty url.
+void OpenUrl(const std::string& url);
+
 // A path as UTF-8 text, for logs and messages. (path::string() converts to
 // the ANSI code page and throws for characters it cannot hold.)
 std::string PathText(const std::filesystem::path& path);

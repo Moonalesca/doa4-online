@@ -26,6 +26,7 @@ constexpr const char* kNotAvailable = "Online play is not available in this buil
 constexpr float kCodeFieldWidth = 220.0f;  // the join and reach-out code fields and the delay slider
 constexpr const char* kStatsLabel = "Show ping and input delay over the game (F9)";
 constexpr const char* kNoticeLabel = "Tell me about new versions at start-up";
+constexpr const char* kReleaseNotesLabel = "Read release notes";
 
 // The code fields drop whitespace as it is typed or pasted with Ctrl+V (ImGui runs each pasted character through the
 // filter too); the user, 2026-11-11: a copied code often carries spaces or a line break.
@@ -42,8 +43,8 @@ void PasteButton(const char* label, char* field, size_t capacity) {
 
 void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const online_view::View& view,
                      const std::function<bool(std::string_view, std::string_view, bool)>& save_then_set,
-                     const std::function<void()>& open_logs, const std::function<void()>& restart,
-                     const char* restart_warning) {
+                     const std::function<void()>& open_logs, const std::function<void()>& open_release_notes,
+                     const std::function<void()>& restart, const char* restart_warning) {
   if (!host.state) {
     ImGui::TextDisabled("%s", kNotAvailable);
     return;
@@ -193,6 +194,12 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     ImGui::SameLine();
     if (ImGui::Button("Restart game")) restart();
   }
+  // Read release notes (menu-width and release-notes design): disabled during an online session, as Check for Updates
+  // is (the view decides), and drawn disabled without a callback, so the row WidestRow measures is always the one drawn.
+  ImGui::SameLine();
+  ImGui::BeginDisabled(!view.release_notes_enabled || !open_release_notes);
+  if (ImGui::Button(kReleaseNotesLabel) && open_release_notes) open_release_notes();
+  ImGui::EndDisabled();
   if (!view.update_note.empty()) {
     ImGui::SameLine();
     ImGui::TextDisabled("%s", view.update_note.c_str());
@@ -233,15 +240,14 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
       row({toggle("Auto"), toggle("Manual")}),
       display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()) + st.ItemInnerSpacing.x + text("frames"),
       toggle(kStatsLabel),
-      row({button("Check for Updates"), button("Restart game"), text(view.update_note.empty() ? updater::kOnlineText : view.update_note)}),
+      row({button("Check for Updates"), button("Restart game"), button(kReleaseNotesLabel),
+           text(view.update_note.empty() ? updater::kOnlineText : view.update_note)}),
       toggle(kNoticeLabel),
       button("Open session logs"),
   };
-  // the notes this state shows (each on its own line; event_line wraps but is still measured whole)
-  for (const std::string* t : {&view.event_line, &view.diagnostics_line, &view.display_note, &view.session_note,
-                               &view.code_note, &view.join_host_note, &view.delay_pick_line}) {
-    w.push_back(text(*t));
-  }
+  // the notes this state shows unwrapped, each on its own line (online_view::UnwrappedNotes); event_line wraps within
+  // the menu's width and is not measured (measured whole, it pushed the menu past the game window's right edge)
+  for (const std::string* t : online_view::UnwrappedNotes(view)) w.push_back(text(*t));
   if (restart_warning) w.push_back(text(restart_warning));
   return *std::max_element(w.begin(), w.end());
 }

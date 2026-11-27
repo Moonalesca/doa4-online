@@ -129,6 +129,9 @@ View Describe(const In& in) {
   // that path (DOA2U's reason, doa2u_ui.cpp 435-437); `open` is true in every lobby state but Offline and in a session.
   v.update_enabled = !open && !in.update_busy;
   if (open) v.update_note = updater::kOnlineText;
+  // Read release notes: a browser must never take the focus from a match, so offline only; a running check does not
+  // matter to it (it opens a page and changes nothing in this process).
+  v.release_notes_enabled = !open;
   v.show_restart = in.restart_pending && !SessionLocks(in);
   // Review fix round I-1: no online play while a check downloads or once it swapped files in this process (the
   // relaunch into a session would start the new exe, whose hand-off build check refuses the session).
@@ -296,6 +299,33 @@ std::string PastedCode(std::string_view clipboard, size_t capacity) {
   size_t cut = capacity - 1;
   while (cut > 0 && (uint8_t(s[cut]) & 0xC0) == 0x80) --cut;
   return s.substr(0, cut);
+}
+
+std::vector<const std::string*> UnwrappedNotes(const View& v) {
+  // event_line is not here: it wraps within the menu's normal width (measured whole, it widened the menu past the game
+  // window's right edge). Every text Draw shows unwrapped stays measured.
+  return {&v.diagnostics_line, &v.display_note, &v.session_note, &v.code_note, &v.join_host_note, &v.delay_pick_line};
+}
+
+std::string ReleasesPageUrl(std::string_view repo) {
+  // The ShellExecuteW guard: only owner/name with [A-Za-z0-9._-] on both sides of one '/' reaches the OS.
+  size_t slashes = 0;
+  for (const char c : repo) {
+    if (c == '/') {
+      ++slashes;
+      continue;
+    }
+    const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                    c == '-';
+    if (!ok) return "";
+  }
+  const size_t slash = repo.find('/');
+  if (slashes != 1 || slash == 0 || slash + 1 == repo.size()) return "";
+  // string + string_view is C++26 only (the product builds at C++23): append.
+  std::string s = "https://github.com/";
+  s.append(repo);
+  s.append("/releases");
+  return s;
 }
 
 }  // namespace doa4::online_view

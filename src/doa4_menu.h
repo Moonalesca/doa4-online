@@ -252,6 +252,10 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   std::string logged_tab_line_;  // the last "[doa4][NET] tab: ..." line written
   bool logged_locks_ = false;    // the "menu: locked in session" line was written
   std::optional<bool> drawn_large_;  // the font of the last frame drawn (true: the fullscreen one); none before the first
+  // The right-edge clamp (display::MenuWindowXAfterWiden): the window's position and width as ImGui reported them, and
+  // the width the menu asked for, on the last recorded frame; none until this opening's second drawn frame (OnDraw).
+  std::optional<float> last_x_, last_y_, last_w_, last_min_w_;
+  int frames_drawn_ = 0;  // frames drawn inside Begin in this opening (the dialog is per opening)
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);  // GuardedDefer's token; cleared by ~MenuDialog
 };
 

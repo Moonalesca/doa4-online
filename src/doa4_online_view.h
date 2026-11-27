@@ -54,6 +54,9 @@ struct View {
   // was never opened), no session runs and no check is running; update_note is updater::kOnlineText when online.
   bool update_enabled = false;
   std::string update_note;
+  // "Read release notes" (menu-width and release-notes design): disabled during an online session, as Check for Updates
+  // is, so a match never loses focus to a browser; the same lobby-and-session condition, without update_busy.
+  bool release_notes_enabled = false;
   // The Restart button beside it: a check swapped files in this process and no session is near.
   bool show_restart = false;
   // Join and Host (review fix round I-1): disabled while a check downloads (updater::kBusyText) and once a check swapped
@@ -69,6 +72,17 @@ inline constexpr const char* kSuitsRestartText = "Restart the game to use the ne
 inline constexpr const char* kSuitsBusyText = "The swimsuits are being imported.";
 
 View Describe(const In& in);
+
+// The notes Draw shows unwrapped, each on its own line (rows the menu's window must fit, so the menu measures them):
+// diagnostics_line, display_note, session_note, code_note, join_host_note, delay_pick_line, in that order. event_line
+// wraps within the menu's width and is left out: measured whole, the event sentence pushed the menu past the game
+// window's right edge (the menu-width design's failure).
+std::vector<const std::string*> UnwrappedNotes(const View& v);
+// The release notes page for the button: "https://github.com/" + repo + "/releases" when repo is "owner/name" (exactly one
+// '/', both sides non-empty, every other character in [A-Za-z0-9._-]); else "" (the button is then disabled). The string
+// goes to the OS (ShellExecuteW on Windows, SDL_OpenURL on Linux), so the character check is a guard: nothing but a
+// fixed GitHub releases URL, with no spaces, quotes, '&' or a scheme of its own, can reach it.
+std::string ReleasesPageUrl(std::string_view repo);
 
 // The one notion of "locked": this process is in a session, or its lobby is Starting / Restarting into one (the
 // host pressed Start, the joiner accepted: the games are about to restart). The seven controls below and the input delay
