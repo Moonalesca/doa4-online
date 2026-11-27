@@ -2712,13 +2712,27 @@ static void TestUpnpCalls() {
       CHECK(g_upnp_unmap.load() == u0 + 1);
       continue;
     }
-    // router advice (Task 3): the session process polls UPnP too (kUpnpPollMs), but writes no router line
+    // router advice (Task 3): the session process polls UPnP too (kUpnpPollMs), but writes no router line. PCP / NAT-PMP
+    // plan Task 4 (Deviation 3): a JOINER's session writes no "router (session)" line either, even for a result that the
+    // host's session logs (the result is set before g0, so every poll counted after g0 read it; 2200 ms hold two polls).
+    // The "router:" needle has the colon right after the word, so it does not count "router (session):" lines.
+    {
+      std::lock_guard<std::mutex> lock(g_upnp_mu);
+      g_upnp_result.state = upnp::State::kOk;
+      g_upnp_result.method = upnp::Method::kPcp;
+      g_upnp_result.external_port = 7200;
+      g_upnp_result.message = "UDP 7200 opened on the router via PCP.";
+    }
     const int g0 = g_upnp_get;
-    SleepMs(1200);
-    CHECKF(g_upnp_get.load() >= g0 + 1, "the session process did not poll UPnP (%d Get calls in 1200 ms)", g_upnp_get.load() - g0);
+    SleepMs(2200);
+    CHECKF(g_upnp_get.load() >= g0 + 1, "the session process did not poll UPnP (%d Get calls in 2200 ms)", g_upnp_get.load() - g0);
     CHECKF(s.log.Count("[doa4][NET] router:") == 0, "a session process logged %d router lines", s.log.Count("[doa4][NET] router:"));
+    CHECKF(s.log.Count("[doa4][NET] router (session):") == 0, "a joiner's session logged %d router (session) lines",
+           s.log.Count("[doa4][NET] router (session):"));
     l.Stop();
     CHECK(g_upnp_unmap.load() == u0 + 1);
+    std::lock_guard<std::mutex> lock(g_upnp_mu);
+    g_upnp_result = {};
   }
   {
     // PCP / NAT-PMP plan Task 2 (design 4.8): the HOST's session process may use the second step
@@ -2733,8 +2747,85 @@ static void TestUpnpCalls() {
     CHECKF(g_upnp_map.load() == m0 + 1 && g_upnp_port.load() == h.local_port, "host session map calls %d",
            g_upnp_map.load() - m0);
     CHECK(SameMethods(true, true, true));
+    // PCP / NAT-PMP plan Task 4 (design 4.8, Deviation 3): the HOST's session logs one "router (session)" line per change
+    // of (state, method) once the state is kOk or kFailed; the lobby's "router:" line stays the lobby's
+    const std::string pcp_line = "[doa4][NET] router (session): UDP 7200 opened on the router via PCP.";
+    {
+      // still working (no answer yet): no line (1200 ms hold at least one poll of it)
+      std::lock_guard<std::mutex> lock(g_upnp_mu);
+      g_upnp_result.state = upnp::State::kWorking;
+      g_upnp_result.message = "Asking the router to open the port...";
+    }
+    SleepMs(1200);
+    CHECKF(s.log.Count("[doa4][NET] router (session):") == 0, "router (session) lines before any result: %d",
+           s.log.Count("[doa4][NET] router (session):"));
+    {
+      std::lock_guard<std::mutex> lock(g_upnp_mu);
+      g_upnp_result.state = upnp::State::kOk;
+      g_upnp_result.method = upnp::Method::kPcp;
+      g_upnp_result.external_port = 7200;
+      g_upnp_result.message = "UDP 7200 opened on the router via PCP.";
+    }
+    CHECK(WaitFor([&] { return s.log.Count(pcp_line) >= 1; }, 2500));
+    SleepMs(1200);  // at least one more poll of the same result: no second line
+    CHECKF(s.log.Count(pcp_line) == 1 && s.log.Count("[doa4][NET] router (session):") == 1,
+           "router (session) lines %d (the PCP one %d)", s.log.Count("[doa4][NET] router (session):"), s.log.Count(pcp_line));
+    CHECKF(s.log.Count("[doa4][NET] router:") == 0, "a session process logged %d lobby router lines",
+           s.log.Count("[doa4][NET] router:"));
+    {
+      // a change of the method (the same state) is a change: one more line
+      std::lock_guard<std::mutex> lock(g_upnp_mu);
+      g_upnp_result.method = upnp::Method::kNatPmp;
+      g_upnp_result.message = "UDP 7200 opened on the router via NAT-PMP.";
+    }
+    CHECK(WaitFor([&] { return s.log.Count("[doa4][NET] router (session): UDP 7200 opened on the router via NAT-PMP.") == 1; },
+                  2500));
+    {
+      // a failed outcome is logged too (Deviation 3: kOk or kFailed)
+      std::lock_guard<std::mutex> lock(g_upnp_mu);
+      g_upnp_result.state = upnp::State::kFailed;
+      g_upnp_result.method = upnp::Method::kNone;
+      g_upnp_result.external_port = 0;
+      g_upnp_result.message = "No UPnP router answered (test). PCP / NAT-PMP: no answer from the router.";
+    }
+    CHECK(WaitFor([&] { return s.log.Count("[doa4][NET] router (session): No UPnP router answered (test).") == 1; }, 2500));
     l.Stop();
     CHECK(g_upnp_unmap.load() == u0 + 1);
+    std::lock_guard<std::mutex> lock(g_upnp_mu);
+    g_upnp_result = {};
+  }
+  {
+    // PCP / NAT-PMP plan Task 4, status_carries_method_and_port: Status carries what opened the port and its outside
+    // port (FactsLocked maps upnp::Method to rules::RouterMethod); the default result carries kNone and 0
+    Side s("status_method_port");
+    online::Lobby l;
+    if (!StartLobby(l, s, c)) return;
+    l.Host(0);
+    CHECK(WaitState(l, State::kHosting, 1000));
+    CHECK(l.status().router_method == rules::RouterMethod::kNone && l.status().router_outside_port == 0);
+    {
+      std::lock_guard<std::mutex> lock(g_upnp_mu);
+      g_upnp_result.state = upnp::State::kOk;
+      g_upnp_result.method = upnp::Method::kPcp;
+      g_upnp_result.external_port = 7300;
+      g_upnp_result.message = "UDP 7200 opened on the router via PCP as outside port 7300.";
+    }
+    CHECKF(l.status().router_method == rules::RouterMethod::kPcp && l.status().router_outside_port == 7300,
+           "router_method %d, outside port %u", int(l.status().router_method), unsigned(l.status().router_outside_port));
+    {
+      std::lock_guard<std::mutex> lock(g_upnp_mu);
+      g_upnp_result.method = upnp::Method::kNatPmp;
+      g_upnp_result.external_port = 7301;
+    }
+    CHECK(l.status().router_method == rules::RouterMethod::kNatPmp && l.status().router_outside_port == 7301);
+    {
+      std::lock_guard<std::mutex> lock(g_upnp_mu);
+      g_upnp_result.method = upnp::Method::kUpnp;
+    }
+    CHECK(l.status().router_method == rules::RouterMethod::kUpnp);
+    l.Stop();
+    std::lock_guard<std::mutex> lock(g_upnp_mu);
+    g_upnp_result = {};
   }
   {
     // final review R2-I1: a renewal that gave up (the lease ran out) is an event line of the lobby, once per give-up
@@ -2862,6 +2953,74 @@ static void TestRouterOtherAddress() {
       }
       CHECKF(WaitFor([&] { return l.status().router == rules::RouterOutcome::kOpened; }, 2500), "router %s",
              rules::RouterName(l.status().router));
+      l.Stop();
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_upnp_mu);
+    g_upnp_result = {};
+  }
+  g_upnp_expected += UpnpCalls() - before;
+}
+
+// PCP / NAT-PMP plan Task 4 (design 4.6, Deviation 13), port_mismatch_line_once_per_change: when a PCP / NAT-PMP mapping's
+// outside port differs from the port STUN sees (the code's), the lobby logs "router: outside port Q differs from the code's
+// port S" once per change; the same port, or a UPnP result (its external_port is the requested port), logs none.
+static void TestPortMismatchLine() {
+  if (!Group("port_mismatch_line_once_per_change: router outside port vs STUN's port (fake STUN, stand-in UPnP)")) return;
+  const int before = UpnpCalls();
+  {
+    rules::Endpoint stun_ep;
+    stun_ep.ip = {1, 2, 3, 4};
+    stun_ep.port = 51234;
+    FakeStun f1, f2;
+    f1.answer = stun_ep;
+    f2.answer = stun_ep;  // the same answer from both: cone
+    f1.Begin();
+    f2.Begin();
+    Side s("router_port_mismatch");
+    net::Config c = LoopCfg();
+    c.upnp = true;
+    c.stun = true;
+    c.stun_servers = {Addr(f1.sock.port), Addr(f2.sock.port)};
+    c.stun_refresh_ms = 300;
+    online::Lobby l;
+    if (StartLobby(l, s, c)) {
+      CHECKF(WaitFor([&] { return l.status().nat == rules::Nat::kCone; }, 2000), "nat %d", int(l.status().nat));
+      l.Host(0);
+      CHECK(WaitState(l, State::kHosting, 1000));
+      const std::string any = "[doa4][NET] router: outside port ";
+      const std::string q7200 = "[doa4][NET] router: outside port 7200 differs from the code's port 51234";
+      const std::string q7201 = "[doa4][NET] router: outside port 7201 differs from the code's port 51234";
+      CHECK(s.log.Count(any) == 0);
+      auto set = [](upnp::Method m, uint16_t q) {
+        std::lock_guard<std::mutex> lock(g_upnp_mu);
+        g_upnp_result.state = upnp::State::kOk;
+        g_upnp_result.method = m;
+        g_upnp_result.external_port = q;
+        g_upnp_result.message = "UDP 7200 opened on the router (test).";
+      };
+      // PCP, outside port 7200 vs the code's 51234: one line, and no second one on the next poll
+      set(upnp::Method::kPcp, 7200);
+      CHECK(WaitFor([&] { return s.log.Count(q7200) >= 1; }, 2500));
+      SleepMs(1200);
+      CHECKF(s.log.Count(q7200) == 1 && s.log.Count(any) == 1, "7200 lines %d, all %d", s.log.Count(q7200), s.log.Count(any));
+      // another outside port is a change: one line for 7201
+      set(upnp::Method::kPcp, 7201);
+      CHECK(WaitFor([&] { return s.log.Count(q7201) >= 1; }, 2500));
+      SleepMs(1200);
+      CHECKF(s.log.Count(q7201) == 1 && s.log.Count(any) == 2, "7201 lines %d, all %d", s.log.Count(q7201), s.log.Count(any));
+      // the outside port equals the code's port: no line (2200 ms hold at least two polls)
+      set(upnp::Method::kNatPmp, 51234);
+      SleepMs(2200);
+      CHECKF(s.log.Count(any) == 2, "lines after the same port %d", s.log.Count(any));
+      // UPnP with another port: no line (Deviation 13: UPnP's external_port is the requested port, not a router report)
+      set(upnp::Method::kUpnp, 7200);
+      SleepMs(2200);
+      CHECKF(s.log.Count(any) == 2, "lines after a UPnP result %d", s.log.Count(any));
+      // the mismatch is gone, so the last one logged (7201) coming back is a change again: one more 7201 line
+      set(upnp::Method::kPcp, 7201);
+      CHECKF(WaitFor([&] { return s.log.Count(q7201) == 2; }, 2500), "7201 lines after it came back %d", s.log.Count(q7201));
       l.Stop();
     }
   }
@@ -3068,6 +3227,7 @@ int main(int argc, char** argv) {
   TestJoinerCancel();
   TestUpnpCalls();
   TestRouterOtherAddress();
+  TestPortMismatchLine();
   TestJunkFloodJoin();
   TestConcurrentStop();
   TestNoLogUnderLock();

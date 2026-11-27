@@ -10,6 +10,7 @@
 using namespace doa4::online_view;
 using doa4::np::online::State;
 using doa4::np::online::Status;
+using doa4::np::rules::RouterMethod;
 using doa4::np::rules::RouterOutcome;
 
 static int g_checks = 0;
@@ -532,8 +533,10 @@ static void TestRouterLineOnlyHostHosting() {
     In in = Open(State::kHosting, true);
     in.lobby.router = r.o;
     in.lobby.port = 7203;
+    in.lobby.router_method = RouterMethod::kPcp;  // PCP / NAT-PMP plan Task 4: the view passes the method and Q through
+    in.lobby.router_outside_port = 7301;
     const View v = Describe(in);
-    CHECK_EQ(v.router_line, doa4::np::rules::RouterLine(r.o, 7203));
+    CHECK_EQ(v.router_line, doa4::np::rules::RouterLine(r.o, 7203, RouterMethod::kPcp, 7301));
     CHECK(!v.router_line.empty());
     CHECK(v.router_warn == r.warn);
   }
@@ -542,6 +545,20 @@ static void TestRouterLineOnlyHostHosting() {
   p.lobby.router = RouterOutcome::kNotOpened;
   p.lobby.port = 7210;
   CHECK_EQ(Describe(p).router_line, "Router: did not open UDP 7210");
+  // PCP / NAT-PMP plan Task 4: the method and the outside port the lobby reports reach the line, exactly
+  In q = Open(State::kHosting, true);
+  q.lobby.router = RouterOutcome::kOpened;
+  q.lobby.port = 7210;
+  q.lobby.router_method = RouterMethod::kNatPmp;
+  q.lobby.router_outside_port = 7301;
+  CHECK_EQ(Describe(q).router_line, "Router: opened UDP 7210 as outside port 7301 (NAT-PMP)");
+  q.lobby.router_outside_port = 0;
+  CHECK_EQ(Describe(q).router_line, "Router: opened UDP 7210 (NAT-PMP)");
+  q.lobby.router_method = RouterMethod::kUpnp;
+  CHECK_EQ(Describe(q).router_line, "Router: opened UDP 7210 (UPnP)");
+  q.lobby.router_method = RouterMethod::kPcp;
+  q.lobby.router_outside_port = 7302;
+  CHECK_EQ(Describe(q).router_line, "Router: opened UDP 7210 as outside port 7302 (PCP)");
   // nobody else sees it: a joiner connecting, a connected host, a session process whose lobby says hosting, and a lobby
   // that is not open (its Status says hosting)
   In a = Open(State::kConnecting, false);

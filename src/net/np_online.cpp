@@ -334,6 +334,10 @@ struct Lobby::Impl {
   uint32_t upnp_polled = 0;     // R2-I1: when upnp::Get() was last read
   uint32_t upnp_lost_seen = 0;  // the Result::lost already turned into an event
   rules::RouterOutcome router_seen = rules::RouterOutcome::kOff;  // router advice: the outcome last logged (lobby only)
+  // design 4.6 / Deviation 13 (lobby only): (Q << 16) | S of the outside-port mismatch last logged; 0 = none now
+  uint32_t port_mismatch_seen = 0;
+  // Deviation 3 (the host's session process only): the (state, method) of the last "router (session)" line
+  std::pair<upnp::State, upnp::Method> session_router_seen{upnp::State::kIdle, upnp::Method::kNone};
   // pings
   uint32_t ping_sent = 0;
   bool ping_ever = false;
@@ -525,7 +529,10 @@ Status Lobby::Impl::SnapshotLocked() const {
   // one upnp::Get() feeds both the message and the router outcome (called only when UPnP was asked, as before)
   const upnp::Result ur = (cfg.upnp && upnp_started) ? upnp::Get() : upnp::Result{};
   s.upnp = cfg.upnp ? (upnp_started ? ur.message : "UPnP: not asked yet") : "UPnP off";
-  s.router = rules::RouterOf(FactsLocked(ur, ts));
+  const rules::RouterFacts facts = FactsLocked(ur, ts);
+  s.router = rules::RouterOf(facts);
+  s.router_method = facts.method;  // the Router line's method and outside port (PCP / NAT-PMP plan Task 4)
+  s.router_outside_port = facts.outside_port;
   s.session_refused = session_refused;
   s.refusal = refusal;
   s.leave_kept = leave_kept;
@@ -570,6 +577,13 @@ rules::RouterFacts Lobby::Impl::FactsLocked(const upnp::Result& r, const net::St
   f.behind_router = r.behind_router;
   f.router_ip = r.external_ip;
   f.stun = ts.mapped;
+  switch (r.method) {  // Deviation 9: two enums with the same four values, mapped here (np_rules stays free of np_upnp)
+    case upnp::Method::kNone: f.method = rules::RouterMethod::kNone; break;
+    case upnp::Method::kUpnp: f.method = rules::RouterMethod::kUpnp; break;
+    case upnp::Method::kPcp: f.method = rules::RouterMethod::kPcp; break;
+    case upnp::Method::kNatPmp: f.method = rules::RouterMethod::kNatPmp; break;
+  }
+  f.outside_port = r.external_port;
   return f;
 }
 
@@ -1504,6 +1518,26 @@ void Lobby::Impl::Tick(uint32_t now) {
           line += " (router " + Sanitize(r.external_ip, 64) + ", STUN " + rules::EndpointText(*ts.mapped) + ")";
         }
         Log(line);
+      }
+      // design 4.6 (Deviation 13: PCP / NAT-PMP only; UPnP's external_port is the requested port, not a router report):
+      // the router's outside port Q differs from the port STUN sees (S, the code's port) - one line per change of (Q, S)
+      uint32_t mismatch = 0;
+      if (r.state == upnp::State::kOk && (r.method == upnp::Method::kPcp || r.method == upnp::Method::kNatPmp) &&
+          r.external_port && ts.mapped && ts.mapped->port != r.external_port) {
+        mismatch = (uint32_t(r.external_port) << 16) | ts.mapped->port;
+        if (mismatch != port_mismatch_seen) {
+          Log("[doa4][NET] router: outside port " + std::to_string(r.external_port) + " differs from the code's port " +
+              std::to_string(ts.mapped->port));
+        }
+      }
+      port_mismatch_seen = mismatch;  // no mismatch now: 0, so the same mismatch later is a change again
+    } else if (is_host && (r.state == upnp::State::kOk || r.state == upnp::State::kFailed)) {
+      // Deviation 3 (design 4.8): the HOST's session process logs one line per change of (state, method), UPnP outcomes
+      // included; a joiner's session never runs the second step and logs none
+      const std::pair<upnp::State, upnp::Method> now_seen{r.state, r.method};
+      if (now_seen != session_router_seen) {
+        session_router_seen = now_seen;
+        Log("[doa4][NET] router (session): " + Sanitize(r.message, 1000));
       }
     }
   }

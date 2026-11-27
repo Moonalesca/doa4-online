@@ -89,7 +89,7 @@ REXCVAR_DEFINE_STRING(netplay_worker_order, "lanes", "DOA4",
 REXCVAR_DEFINE_BOOL(netplay_show_stats, false, "DOA4",
                     "Online play: show the connection stats line");
 REXCVAR_DEFINE_BOOL(netplay_upnp, true, "DOA4",
-                    "Online play: open the port on the router (UPnP) when hosting");
+                    "Online play: open the port on the router (UPnP, then PCP / NAT-PMP) when hosting");
 // The game's text and subtitles language (doa4_language.h), saved when the player changes them on the game's own options
 // screen and applied at boot (doa4_language_hooks.cpp). -1: never saved, the game's own. Carried into a session (np_handoff
 // kPortSettings): both PCs boot with the host's, and nothing in a session saves them.

@@ -53,7 +53,7 @@ folder; and, only for the swimsuits, your own **USA** copy of *Dead or Alive Xtr
    fight. Everything is unlocked in a session and your own save is never changed.
 6. **Finish.** **Leave online session** in the Online tab; both games restart offline.
 
-**Can't connect?** On the host's router, turn on UPnP or forward **UDP port 7200** to the host's PC.
+**Can't connect?** On the host's router, turn on UPnP or NAT-PMP, or forward **UDP port 7200** to the host's PC.
 If the friend's game shows its own code while connecting, the host can type it under
 **Strict router?** and press **Reach out**. More detail, and what each message means:
 [Online play](#online-play-in-more-detail).
@@ -94,10 +94,10 @@ the three files.
 **Firewall (both players):** the first time you **Host or Join**, Windows asks whether to allow the game
 through the firewall. Tick **both Private and Public networks**: Public is unticked by default, and a
 Public network then blocks the connection. The prompt can hide behind the fullscreen game: press
-**Alt+Tab**. If the other player still cannot connect, turn on UPnP in the host's router, or forward
+**Alt+Tab**. If the other player still cannot connect, turn on UPnP or NAT-PMP in the host's router, or forward
 UDP 7200 to the host PC.
 
-**When the code does not connect:** the host's game asks the router to open its port (UPnP). If the
+**When the code does not connect:** the host's game asks the router to open its port (UPnP or NAT-PMP). If the
 router does not, the host's tab offers **Strict router?** ("If the other player cannot connect, type
 the code they show and press Reach out."); failing that, forward UDP port 7200 (DOA4 uses 7200-7215:
 7200 unless another program holds it) on the host's router to the host PC. Some routers refuse a

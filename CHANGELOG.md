@@ -17,6 +17,9 @@
   the two players to swap who hosts.
 - **The Online tab shows the delay Auto picks.** Once the other player has connected, the host sees the line "For this
   ping (42 ms), Auto picks 3 frames." under the input delay, so a host who prefers **Manual** can compare.
+- **The host's game also tries PCP / NAT-PMP.** When UPnP finds no router or the router refuses it, the hosting game
+  now asks the router to open its port with PCP or NAT-PMP instead. The **Router:** line says which way worked:
+  (UPnP), (PCP) or (NAT-PMP).
 
 ### Fixed
 - **Crash message when you close the game window (issue #22).** Since 0.3.4, closing the window often ended with
