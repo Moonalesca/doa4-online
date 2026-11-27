@@ -565,6 +565,14 @@ DOA2U_TEST_IMP(sub_8233B8B8)
 DOA2U_TEST_IMP(sub_82342408)
 DOA2U_TEST_IMP(sub_82350598)
 DOA2U_TEST_IMP(sub_82783700)
+// DOA2U Task 7's select-screen hooks (doa4_doa2u_hooks.cpp) link against these and the three guest functions below; no
+// case here drives them (tests/host/doa2u_select_host_test.cpp tests their decisions).
+DOA2U_TEST_IMP(sub_82525200)
+DOA2U_TEST_IMP(sub_82525848)
+DOA2U_TEST_IMP(sub_82526B78)
+extern "C" REX_FUNC(sub_82526CF0) { (void)base; Note("guest sub_82526CF0", ctx.r3.u32); }
+extern "C" REX_FUNC(sub_82537270) { (void)base; Note("guest sub_82537270", ctx.r3.u32); }
+extern "C" REX_FUNC(sub_82543010) { (void)base; Note("guest sub_82543010", ctx.r3.u32); }
 
 #define DOA2U_TEST_COPY(name) \
   void CopyOf_##name(PPCContext& __restrict ctx, uint8_t* base) { (void)base; Note("copy " #name, ctx.r3.u32); }

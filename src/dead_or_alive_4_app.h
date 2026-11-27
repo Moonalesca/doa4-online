@@ -85,6 +85,7 @@
 #include "doa4_archive_grow.h"
 #include "doa4_file_rows.h"
 #include "doa2u_runtime.h"
+#include "doa4_doa2u_select.h"
 #include "doa4_library.h"
 #include "doa4_library_layout.h"
 #include "doa4_colour_costumes.h"
@@ -3018,6 +3019,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     bool any_applied = false;
     std::array<uint8_t, kCharCount> force_models;
     force_models.fill(255);
+    doa4::doa2u_select::ClearOutfits();  // DOA2U Task 7: filled below from this call's Apply only
     if (!extras.empty()) {
       const doa4::costumes::ApplyResult applied = doa4::costumes::ApplyExcept(
           guest_, alloc, extras, split_refused, doa4::costumes::kMaxCostumesLimit, /*bounded_records=*/true,
@@ -3036,6 +3038,10 @@ class DeadOrAlive4App : public rex::ReXApp {
       }
       // Each Applied back to its row (cc::AppliedRows), so its line and counts follow its list entry.
       const std::vector<size_t> applied_rows = cc::AppliedRows(extras, applied.applied);
+      // The select screen's outfit sizes (DOA2U Task 7, ruling Q7.1): the accepted format 2 outfits of U > 1 or R > 1,
+      // keyed by their first model (doa4_doa2u_select.h). Compiled first by Task 7's build; no host test runs this line.
+      for (const auto& [character, dims] : doa4::doa2u_select::DimsFromApply(applied.applied, applied_rows, layout.list))
+        doa4::doa2u_select::SetOutfits(character, dims);
       for (size_t j = 0; j < applied.applied.size(); ++j) {
         const doa4::costumes::Applied& a = applied.applied[j];
         if (slot_row(applied_rows[j])) {

@@ -1,6 +1,7 @@
 @echo off
 rem Builds and runs the DOA2U runtime host test with clang-cl (no CMake).
-rem It compiles src/doa2u_*.cpp, src/doa4_sha256.cpp, src/doa4_doa2u_hooks.cpp and (DOA2U Task 6: the start-up cases load
+rem It compiles src/doa2u_*.cpp, src/doa4_sha256.cpp, src/doa4_doa2u_hooks.cpp with src/doa4_doa2u_select.cpp (Task 7's
+rem select hooks live in the hooks file) and (DOA2U Task 6: the start-up cases load
 rem a library, order it and map package refusals back) src/doa4_library_layout.cpp with the sources it links with (the
 rem list of run_library_layout_test.bat) with the SDK's headers (REXSDK_DIR, default sdk-np0 beside this
 rem worktree) and the repository's generated/default/dead_or_alive_4_init.h, the way the game build does. The folder
@@ -18,7 +19,7 @@ if "%OUT%"=="" set "OUT=%TEMP%\doa4_doa2u_runtime_test"
 if not exist "%OUT%" mkdir "%OUT%"
 set EXTRA=
 if not "%~1"=="" set EXTRA=/I"%~1"
-clang-cl /nologo /std:c++latest /EHsc /O2 /MT /D_MSVC_STL_HARDENING=1 -march=x86-64-v2 %EXTRA% /I"%~dp0doa2u_shim" /I"%~dp0..\.." /I"%REXSDK_DIR%\include" /I"%REXSDK_DIR%\thirdparty\simde" /I"%REXSDK_DIR%\thirdparty\fmt\include" /I"%REXSDK_DIR%\thirdparty\spdlog\include" "%~dp0doa2u_runtime_host_test.cpp" "%~dp0..\..\src\doa4_sha256.cpp" "%~dp0..\..\src\doa2u_runtime.cpp" "%~dp0..\..\src\doa2u_surface.cpp" "%~dp0..\..\src\doa2u_frames.cpp" "%~dp0..\..\src\doa2u_arm_roll.cpp" "%~dp0..\..\src\doa2u_chain.cpp" "%~dp0..\..\src\doa2u_grid.cpp" "%~dp0..\..\src\doa2u_guest_chain.cpp" "%~dp0..\..\src\doa2u_guest_accessory.cpp" "%~dp0..\..\src\doa2u_guest_effects.cpp" "%~dp0..\..\src\doa2u_guest_material.cpp" "%~dp0..\..\src\doa2u_shader_recipe.cpp" "%~dp0..\..\src\doa4_doa2u_hooks.cpp" "%~dp0..\..\src\doa4_library_layout.cpp" "%~dp0..\..\src\doa4_library.cpp" "%~dp0..\..\src\doa4_suits.cpp" "%~dp0..\..\src\doa4_afs_overlay.cpp" "%~dp0..\..\src\doa4_costumes.cpp" "%~dp0..\..\src\doa4_file_rows.cpp" "%~dp0..\..\src\doa4_suits_manifest.cpp" "%~dp0..\..\src\doa4_tweaks.cpp" "%~dp0..\..\src\doa4_gamefiles.cpp" "%~dp0..\..\src\doa4_xdvdfs.cpp" /Fo"%OUT%\\" /Fe"%OUT%\doa2u_runtime_host_test.exe" > "%OUT%\build.log" 2>&1
+clang-cl /nologo /std:c++latest /EHsc /O2 /MT /D_MSVC_STL_HARDENING=1 -march=x86-64-v2 %EXTRA% /I"%~dp0doa2u_shim" /I"%~dp0..\.." /I"%REXSDK_DIR%\include" /I"%REXSDK_DIR%\thirdparty\simde" /I"%REXSDK_DIR%\thirdparty\fmt\include" /I"%REXSDK_DIR%\thirdparty\spdlog\include" "%~dp0doa2u_runtime_host_test.cpp" "%~dp0..\..\src\doa4_sha256.cpp" "%~dp0..\..\src\doa2u_runtime.cpp" "%~dp0..\..\src\doa2u_surface.cpp" "%~dp0..\..\src\doa2u_frames.cpp" "%~dp0..\..\src\doa2u_arm_roll.cpp" "%~dp0..\..\src\doa2u_chain.cpp" "%~dp0..\..\src\doa2u_grid.cpp" "%~dp0..\..\src\doa2u_guest_chain.cpp" "%~dp0..\..\src\doa2u_guest_accessory.cpp" "%~dp0..\..\src\doa2u_guest_effects.cpp" "%~dp0..\..\src\doa2u_guest_material.cpp" "%~dp0..\..\src\doa2u_shader_recipe.cpp" "%~dp0..\..\src\doa4_doa2u_hooks.cpp" "%~dp0..\..\src\doa4_doa2u_select.cpp" "%~dp0..\..\src\doa4_library_layout.cpp" "%~dp0..\..\src\doa4_library.cpp" "%~dp0..\..\src\doa4_suits.cpp" "%~dp0..\..\src\doa4_afs_overlay.cpp" "%~dp0..\..\src\doa4_costumes.cpp" "%~dp0..\..\src\doa4_file_rows.cpp" "%~dp0..\..\src\doa4_suits_manifest.cpp" "%~dp0..\..\src\doa4_tweaks.cpp" "%~dp0..\..\src\doa4_gamefiles.cpp" "%~dp0..\..\src\doa4_xdvdfs.cpp" /Fo"%OUT%\\" /Fe"%OUT%\doa2u_runtime_host_test.exe" > "%OUT%\build.log" 2>&1
 if errorlevel 1 (
   type "%OUT%\build.log"
   echo BUILD FAILED

@@ -1,0 +1,138 @@
+// The DOA2U select-screen decode (DOA2U phase 2 plan, Task 7). See doa4_doa2u_select.h.
+#include "doa4_doa2u_select.h"
+
+#include <algorithm>
+
+#include "doa4_costume_lists.h"
+
+namespace doa4::doa2u_select {
+
+namespace {
+
+// Per character, (first model, Dims). Written by SetOutfits/ClearOutfits at start-up only, read by the hooks afterwards.
+std::array<std::vector<std::pair<int, Dims>>, costumes::kCharCount> g_outfits;
+bool g_any = false;
+Players g_players{};
+
+bool IsConfirmSite(uint32_t lr) {
+  return std::find(kConfirmSites.begin(), kConfirmSites.end(), lr) != kConfirmSites.end();
+}
+
+}  // namespace
+
+std::optional<int> ConfirmButton(uint32_t pressed) {
+  for (size_t i = 0; i < kButtonBit.size(); ++i) {
+    if (pressed & kButtonBit[i]) return int(i);
+  }
+  return std::nullopt;
+}
+
+int Underwear(uint32_t pressed, int U) {
+  const std::optional<int> button = ConfirmButton(pressed);
+  if (!button || *button >= U) return 0;
+  return *button;
+}
+
+int Fold(int row, int underwear, int U) { return row * U + underwear; }
+
+void SetOutfits(int character, std::vector<std::pair<int, Dims>> by_first_model) {
+  if (character < 0 || character >= int(costumes::kCharCount)) return;
+  g_outfits[size_t(character)] = std::move(by_first_model);
+  g_any = false;
+  for (const auto& v : g_outfits) g_any = g_any || !v.empty();
+}
+
+void ClearOutfits() {
+  for (auto& v : g_outfits) v.clear();
+  g_any = false;
+}
+
+bool AnyOutfits() { return g_any; }
+
+const Dims* DimsOf(int character, int first_model) {
+  if (character < 0 || character >= int(costumes::kCharCount)) return nullptr;
+  for (const auto& [model, dims] : g_outfits[size_t(character)]) {
+    if (model == first_model) return &dims;
+  }
+  return nullptr;
+}
+
+std::optional<int> Variant0Model(const GuestBytes& guest, int character, int costume) {
+  if (character < 0 || character >= int(costumes::kCharCount) || costume < 0) return std::nullopt;
+  const costume_lists::Tables t = costume_lists::Read(guest, uint32_t(character));
+  if (uint32_t(costume) >= t.maximum || t.list == 0 || t.variants == 0) return std::nullopt;
+  uint32_t index = 0;
+  for (uint32_t i = 0; i < uint32_t(costume); ++i) index += guest.Read(t.variants + i);
+  if (index >= t.length) return std::nullopt;
+  return int(guest.Read(t.list + index));
+}
+
+const Dims* DimsAt(const GuestBytes& guest, int character, int costume) {
+  if (!g_any) return nullptr;
+  const std::optional<int> model = Variant0Model(guest, character, costume);
+  return model ? DimsOf(character, *model) : nullptr;
+}
+
+DimsByCharacter DimsFromApply(const std::vector<costumes::Applied>& applied, const std::vector<size_t>& applied_rows,
+                              const std::vector<library::Entry>& list) {
+  DimsByCharacter out;
+  for (size_t j = 0; j < applied.size() && j < applied_rows.size(); ++j) {
+    const size_t k = applied_rows[j];
+    if (k >= list.size() || !list[k].outfit) continue;
+    const library::Outfit& o = *list[k].outfit;
+    const Dims dims{o.underwear, int(o.parts.size())};
+    if (dims.underwear <= 1 && dims.rows <= 1) continue;
+    out[applied[j].character].push_back({int(applied[j].model), dims});
+  }
+  return out;
+}
+
+Players& LivePlayers() { return g_players; }
+
+int PlayerIndex(uint32_t select_struct) {
+  if (select_struct < kStructBase) return -1;
+  const uint32_t offset = select_struct - kStructBase;
+  if (offset % kStructStride != 0 || offset / kStructStride >= uint32_t(kPlayers)) return -1;
+  return int(offset / kStructStride);
+}
+
+std::optional<int> ConfirmVariant(uint32_t lr, int r5, const Dims* dims) {
+  if (!IsConfirmSite(lr) || dims == nullptr || dims->rows != 1) return std::nullopt;
+  const int button = (r5 >= 0 && r5 <= 3) ? r5 : 2;  // r5 4-9: Lei's Y + held sites, Y
+  return Fold(0, Underwear(kButtonBit[size_t(button)], dims->underwear), dims->underwear);
+}
+
+std::optional<int> CommitDecision(Players& players, int player, uint32_t lr, int r5, const Dims* dims) {
+  if (player >= 0 && player < kPlayers) players[size_t(player)].open = false;
+  return ConfirmVariant(lr, r5, dims);
+}
+
+SelectStep OnSelect(Players& players, const SelectFrame& frame, const std::function<bool()>& direction_step,
+                    const std::function<void()>& original, const std::function<void()>& opened) {
+  if (frame.player < 0 || frame.player >= kPlayers) {
+    original();
+    return SelectStep::kOriginal;
+  }
+  Player& p = players[size_t(frame.player)];
+  if (p.open) return SelectStep::kConsumed;
+  if (frame.dims != nullptr && frame.dims->rows > 1 && ConfirmButton(frame.pressed) && !direction_step()) {
+    p = Player{true, 0, Underwear(frame.pressed, frame.dims->underwear), frame.costume};
+    opened();
+    return SelectStep::kOpened;
+  }
+  original();
+  return SelectStep::kOriginal;
+}
+
+int PreviewVariant(const Player& player, const Dims& dims) {
+  return player.open ? Fold(player.cursor, player.underwear, dims.underwear) : 0;
+}
+
+std::optional<int> PreviewSubstitute(uint32_t lr, const Player* player, int costume, const Dims* dims) {
+  if (lr != kPreviewLookup || player == nullptr || !player->open || player->costume != costume || dims == nullptr) {
+    return std::nullopt;
+  }
+  return PreviewVariant(*player, *dims);
+}
+
+}  // namespace doa4::doa2u_select

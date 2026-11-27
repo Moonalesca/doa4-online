@@ -1,0 +1,288 @@
+// Host test of the DOA2U select-screen decode (src/doa4_doa2u_select.h, DOA2U phase 2 plan Task 7): the underwear
+// buttons, the fold, the registry of outfit sizes, the open of the second list, the preview, and the pass-through of
+// every other costume and of the random, CPU and mirror commits. Synthetic fixtures only (no game data). Each group
+// prints "group <name>" (flushed) before its checks; a failed check prints "FAIL <file>:<line>: <expr>".
+// Prints "PASSED: N checks, 0 failures" (or FAILED) as its last line.
+
+#include "../../src/doa4_doa2u_select.h"
+
+#include <cstdio>
+#include <map>
+#include <optional>
+#include <vector>
+
+static int g_checks = 0;
+static int g_failures = 0;
+#define CHECK(cond)                                               \
+  do {                                                            \
+    ++g_checks;                                                   \
+    if (!(cond)) {                                                \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      ++g_failures;                                               \
+    }                                                             \
+  } while (0)
+
+namespace sel = doa4::doa2u_select;
+using sel::Dims;
+
+namespace {
+
+void Group(const char* name) {
+  std::printf("group %s\n", name);
+  std::fflush(stdout);
+}
+
+bool Same(const Dims* d, int U, int R) { return d != nullptr && d->underwear == U && d->rows == R; }
+
+// A fake guest: bytes by address, 0 elsewhere.
+struct FakeGuest {
+  std::map<uint32_t, uint8_t> mem;
+  void Be32(uint32_t a, uint32_t v) {
+    for (int i = 0; i < 4; ++i) mem[a + i] = uint8_t(v >> (24 - 8 * i));
+  }
+  doa4::GuestBytes Bytes() const {
+    return doa4::GuestBytes{[this](uint32_t a) {
+                              const auto it = mem.find(a);
+                              return it == mem.end() ? uint8_t(0) : it->second;
+                            },
+                            {}};
+  }
+  // Character c's tables: costume variant counts `var` and the list `list` (blocks at `at`).
+  void Tables(uint32_t c, const std::vector<uint8_t>& var, const std::vector<uint8_t>& list, uint32_t at) {
+    mem[doa4::costume_lists::kMax + c] = uint8_t(var.size());
+    mem[doa4::costume_lists::kLength + c] = uint8_t(list.size());
+    Be32(doa4::costume_lists::kList + 4 * c, at);
+    Be32(doa4::costume_lists::kVariants + 4 * c, at + 0x100);
+    for (uint32_t i = 0; i < 256; ++i) {
+      mem[at + i] = i < list.size() ? list[i] : 0;
+      mem[at + 0x100 + i] = i < var.size() ? var[i] : 0;
+    }
+  }
+};
+
+doa4::library::Entry OutfitEntry(int character, int U, int R) {
+  doa4::library::Entry e;
+  e.costume.character = uint8_t(character);
+  doa4::library::Outfit o;
+  o.character = character;
+  o.underwear = U;
+  o.parts.resize(size_t(R));
+  e.outfit = o;
+  return e;
+}
+doa4::library::Entry PlainEntry(int character) {  // a colour slot or a format 1 costume: no outfit
+  doa4::library::Entry e;
+  e.costume.character = uint8_t(character);
+  return e;
+}
+doa4::costumes::Applied AppliedRow(int character, int model, int costume, uint32_t variants) {
+  doa4::costumes::Applied a;
+  a.character = uint8_t(character);
+  a.model = uint32_t(model);
+  a.costume = uint32_t(costume);
+  a.variants = variants;
+  return a;
+}
+
+struct Counts {
+  int original = 0, opened = 0, direction = 0;
+};
+sel::SelectStep Frame(sel::Players& players, const sel::SelectFrame& f, Counts& n, bool step = false) {
+  return sel::OnSelect(
+      players, f, [&] { ++n.direction; return step; }, [&] { ++n.original; }, [&] { ++n.opened; });
+}
+
+}  // namespace
+
+int main() {
+  const Dims u4r1{4, 1}, u3r1{3, 1}, u2r1{2, 1}, u2r3{2, 3}, u4r2{4, 2}, u3r2{3, 2};
+  {
+    Group("underwear_buttons");  // A, X, Y, Start -> 0..3 (Start confirmed by the user, P4.4)
+    CHECK(sel::Underwear(sel::kA, 4) == 0);
+    CHECK(sel::Underwear(sel::kX, 4) == 1);
+    CHECK(sel::Underwear(sel::kY, 4) == 2);
+    CHECK(sel::Underwear(sel::kStart, 4) == 3);
+    CHECK(sel::ConfirmButton(sel::kStart) == std::optional<int>(3));
+    CHECK(!sel::ConfirmButton(0x220).has_value());  // B/Back is no confirm
+  }
+  {
+    Group("fold_out_of_range_button");  // a button index >= U gives 0, never U - 1
+    CHECK(sel::Underwear(sel::kStart, 2) == 0);
+    CHECK(sel::Underwear(sel::kY, 2) == 0);
+    CHECK(sel::Underwear(sel::kStart, 3) == 0);  // a clamp to U - 1 gives 2
+    CHECK(sel::Underwear(sel::kX, 1) == 0);
+    CHECK(sel::Underwear(sel::kX, 2) == 1);
+  }
+  {
+    Group("fold_order");  // row * U + underwear
+    CHECK(sel::Fold(2, 1, 3) == 7);  // transposed (underwear * U + row) gives 5
+    CHECK(sel::Fold(0, 1, 2) == 1);
+    CHECK(sel::Fold(1, 0, 2) == 2);
+    CHECK(sel::Fold(3, 3, 4) == 15);
+  }
+  {
+    Group("multi_bit_first_in_original_order");  // A, X, Y, Start: the first pressed wins
+    CHECK(sel::Underwear(sel::kA | sel::kStart, 4) == 0);  // reversed order gives 3
+    CHECK(sel::Underwear(sel::kX | sel::kY, 4) == 1);      // reversed gives 2
+    CHECK(sel::Underwear(sel::kY | sel::kStart, 4) == 2);
+    sel::Players players{};
+    Counts n;
+    CHECK(Frame(players, {1, 5, sel::kX | sel::kY, &u4r2}, n) == sel::SelectStep::kOpened);
+    CHECK(players[1].underwear == 1);
+  }
+  {
+    Group("lei_retail_decode_kept");  // char 12, a retail costume: no Dims, so every hook passes through
+    const int lei_r5[6] = {8, 9, 4, 5, 6, 7};  // kConfirmSites[2..7]
+    for (size_t i = 0; i < 6; ++i) CHECK(!sel::ConfirmVariant(sel::kConfirmSites[2 + i], lei_r5[i], nullptr).has_value());
+    CHECK(!sel::ConfirmVariant(0x8252550C, 2, nullptr).has_value());  // Lei's Y with none held
+    sel::Players players{};
+    Counts n;
+    CHECK(Frame(players, {0, 3, sel::kY, nullptr}, n) == sel::SelectStep::kOriginal);
+    CHECK(n.original == 1 && n.opened == 0 && !players[0].open);
+  }
+  {
+    Group("lei_library_decode_taken_over");  // char 12 outfit: Y + held -> u 2 when U >= 3, else 0; never variant 4..9
+    CHECK(sel::ConfirmVariant(0x82525440, 4, &u4r1) == std::optional<int>(2));  // held 0x1000 site; honoured gives 4
+    CHECK(sel::ConfirmVariant(0x82525440, 4, &u2r1) == std::optional<int>(0));
+    CHECK(sel::ConfirmVariant(0x825253D0, 8, &u3r1) == std::optional<int>(2));
+    CHECK(sel::ConfirmVariant(0x82525410, 9, &u3r1) == std::optional<int>(2));
+    CHECK(sel::ConfirmVariant(0x825254D8, 7, &u2r1) == std::optional<int>(0));
+    sel::Players players{};
+    Counts n;
+    CHECK(Frame(players, {0, 6, sel::kY, &u3r2}, n) == sel::SelectStep::kOpened);  // R > 1: from the pressed word only
+    CHECK(players[0].underwear == 2);
+  }
+  {
+    Group("r1_commit_variant");  // R = 1 at the nine sites: the original's r5 picks the button
+    CHECK(sel::ConfirmVariant(0x8252533C, 0, &u3r1) == std::optional<int>(0));
+    CHECK(sel::ConfirmVariant(0x82525370, 1, &u3r1) == std::optional<int>(1));
+    CHECK(sel::ConfirmVariant(0x8252550C, 2, &u3r1) == std::optional<int>(2));
+    CHECK(sel::ConfirmVariant(0x8252550C, 3, &u3r1) == std::optional<int>(0));  // Start on U 3
+    CHECK(sel::ConfirmVariant(0x8252550C, 3, &u4r1) == std::optional<int>(3));
+    CHECK(!sel::ConfirmVariant(0x8252533C, 0, &u2r3).has_value());  // R > 1 never commits here (the open does)
+  }
+  {
+    Group("retail_costume_pass_through");
+    for (uint32_t lr : sel::kConfirmSites) CHECK(!sel::ConfirmVariant(lr, 2, nullptr).has_value());
+    sel::Players players{};
+    Counts n;
+    CHECK(Frame(players, {3, 1, sel::kA, nullptr}, n) == sel::SelectStep::kOriginal);
+    CHECK(n.original == 1 && n.opened == 0 && n.direction == 0 && !players[3].open);
+    Counts m;  // an R = 1 outfit opens nothing: the commit hook substitutes
+    CHECK(Frame(players, {3, 1, sel::kA, &u2r1}, m) == sel::SelectStep::kOriginal);
+    CHECK(m.original == 1 && m.opened == 0 && !players[3].open);
+    Counts k;  // a player outside 0..3
+    CHECK(Frame(players, {-1, 1, sel::kA, &u2r3}, k) == sel::SelectStep::kOriginal);
+    CHECK(k.original == 1 && k.opened == 0);
+    CHECK(!sel::PreviewSubstitute(sel::kPreviewLookup, &players[3], 1, nullptr).has_value());
+  }
+  {
+    Group("random_cpu_mirror_untouched");  // their sites (r5 0) and the other lookups pass through
+    for (uint32_t lr : {0x82525120u, 0x82522CA0u, 0x82522CBCu}) CHECK(!sel::ConfirmVariant(lr, 0, &u2r1).has_value());
+    sel::Players players{};
+    players[0] = {true, 1, 1, 4};
+    CHECK(!sel::PreviewSubstitute(0x82523200, &players[0], 4, &u2r3).has_value());  // another caller of the lookup
+    CHECK(!sel::CommitDecision(players, 0, 0x82522CA0, 0, &u2r1).has_value());
+  }
+  {
+    Group("open_list_consumes_input");  // players 0 and 2: the open player's original is never called
+    sel::Players players{};
+    Counts p0, p2;
+    CHECK(Frame(players, {0, 4, sel::kA, &u2r3}, p0) == sel::SelectStep::kOpened);
+    CHECK(p0.original == 0 && p0.opened == 1);
+    CHECK(players[0].open && players[0].cursor == 0 && players[0].underwear == 0 && players[0].costume == 4);
+    CHECK(Frame(players, {0, 4, 0x220, &u2r3}, p0) == sel::SelectStep::kConsumed);  // B: the list's (Task 8)
+    CHECK(Frame(players, {0, 4, 0, &u2r3}, p0) == sel::SelectStep::kConsumed);
+    CHECK(p0.original == 0 && p0.opened == 1 && players[0].open);
+    CHECK(Frame(players, {2, 1, sel::kA, nullptr}, p2) == sel::SelectStep::kOriginal);
+    CHECK(Frame(players, {2, 1, 0, nullptr}, p2) == sel::SelectStep::kOriginal);
+    CHECK(p2.original == 2 && p2.opened == 0 && !players[2].open && !players[1].open && !players[3].open);
+  }
+  {
+    Group("direction_preempts_confirm");  // a step in the confirm frame: the original runs, no open
+    sel::Players players{};
+    Counts n;
+    CHECK(Frame(players, {1, 4, sel::kA, &u2r3}, n, true) == sel::SelectStep::kOriginal);
+    CHECK(n.original == 1 && n.opened == 0 && n.direction == 1 && !players[1].open);
+  }
+  {
+    Group("commit_clears_open");  // a commit by any route clears that player's list
+    sel::Players players{};
+    players[2] = {true, 1, 1, 4};
+    players[1] = {true, 0, 0, 2};
+    CHECK(!sel::CommitDecision(players, 2, 0x82522CBC, 0, &u2r3).has_value());
+    CHECK(!players[2].open && players[1].open);
+    players[3] = {true, 0, 0, 2};
+    CHECK(sel::CommitDecision(players, 3, 0x8252533C, 0, &u2r1) == std::optional<int>(0));
+    CHECK(!players[3].open);
+    CHECK(!sel::CommitDecision(players, -1, 0x8252533C, 0, nullptr).has_value());  // no player: nothing to clear
+  }
+  {
+    Group("preview_variant");  // open: Fold(cursor, u, U); closed: 0
+    const sel::Player open{true, 2, 1, 4}, closed{false, 2, 1, 4};
+    CHECK(sel::PreviewVariant(open, u2r3) == 5);
+    CHECK(sel::PreviewVariant(closed, u2r3) == 0);
+    CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &open, 4, &u2r3) == std::optional<int>(5));
+    CHECK(!sel::PreviewSubstitute(sel::kPreviewLookup, &closed, 4, &u2r3).has_value());  // substituting closed gives 5
+    CHECK(!sel::PreviewSubstitute(sel::kPreviewLookup, &open, 3, &u2r3).has_value());    // another costume
+    CHECK(!sel::PreviewSubstitute(sel::kPreviewLookup, nullptr, 4, &u2r3).has_value());
+  }
+  {
+    Group("player_index");
+    CHECK(sel::PlayerIndex(0x83103240) == 0);
+    CHECK(sel::PlayerIndex(0x83103240 + 140 * 3) == 3);
+    CHECK(sel::PlayerIndex(0x83103240 + 140 * 4) == -1);
+    CHECK(sel::PlayerIndex(0x83103240 + 141) == -1);
+    CHECK(sel::PlayerIndex(0x83103240 - 140) == -1);
+  }
+  {
+    Group("dims_registry_from_apply");  // Apply's accepted rows only, by its row map; 1 x 1 and non-outfits give none
+    const std::vector<doa4::library::Entry> list{PlainEntry(3),         OutfitEntry(3, 2, 1), OutfitEntry(3, 2, 2),
+                                                 OutfitEntry(3, 1, 1), OutfitEntry(3, 1, 3), PlainEntry(3),
+                                                 OutfitEntry(5, 4, 2)};
+    // Row 2 (2 x 2) was refused by Apply: no Applied row.
+    const std::vector<doa4::costumes::Applied> applied{AppliedRow(3, 30, 8, 1), AppliedRow(3, 31, 9, 2),
+                                                       AppliedRow(3, 33, 10, 1), AppliedRow(3, 34, 11, 3),
+                                                       AppliedRow(3, 37, 12, 1), AppliedRow(5, 50, 7, 8)};
+    const std::vector<size_t> rows{0, 1, 3, 4, 5, 6};
+    const sel::DimsByCharacter d = sel::DimsFromApply(applied, rows, list);
+    CHECK(d.size() == 2);
+    CHECK(d.count(3) == 1 && d.at(3).size() == 2);
+    CHECK(d.count(3) == 1 && d.at(3).size() == 2 && d.at(3)[0].first == 31 && Same(&d.at(3)[0].second, 2, 1));
+    CHECK(d.count(3) == 1 && d.at(3).size() == 2 && d.at(3)[1].first == 34 && Same(&d.at(3)[1].second, 1, 3));
+    CHECK(d.count(5) == 1 && d.at(5).size() == 1 && d.at(5)[0].first == 50 && Same(&d.at(5)[0].second, 4, 2));
+    sel::ClearOutfits();
+    for (const auto& [c, pairs] : d) sel::SetOutfits(c, pairs);
+    CHECK(sel::AnyOutfits());
+    CHECK(Same(sel::DimsOf(3, 31), 2, 1) && Same(sel::DimsOf(3, 34), 1, 3) && Same(sel::DimsOf(5, 50), 4, 2));
+    CHECK(sel::DimsOf(3, 33) == nullptr);  // the 1 x 1 outfit
+    CHECK(sel::DimsOf(3, 30) == nullptr && sel::DimsOf(3, 37) == nullptr);  // colour slot, format 1
+    CHECK(sel::DimsOf(5, 31) == nullptr);  // another character's model
+    sel::ClearOutfits();
+    CHECK(!sel::AnyOutfits() && sel::DimsOf(3, 31) == nullptr);
+  }
+  {
+    Group("dims_follow_box_toggle");  // keyed by the first model: found at costume n and at n + 1 after a toggle
+    sel::ClearOutfits();
+    sel::SetOutfits(7, {{40, Dims{2, 2}}});
+    FakeGuest g;
+    g.Tables(7, {1, 1, 1, 1, 4}, {10, 11, 12, 13, 40, 41, 42, 43}, 0x40000000);
+    const doa4::GuestBytes bytes = g.Bytes();
+    CHECK(sel::Variant0Model(bytes, 7, 4) == std::optional<int>(40));
+    CHECK(Same(sel::DimsAt(bytes, 7, 4), 2, 2));
+    CHECK(sel::DimsAt(bytes, 7, 3) == nullptr);
+    CHECK(sel::DimsAt(bytes, 7, 5) == nullptr);   // past her maximum
+    CHECK(!sel::Variant0Model(bytes, 7, 5).has_value());
+    g.Tables(7, {1, 1, 1, 1, 1, 4}, {10, 11, 12, 13, 14, 40, 41, 42, 43}, 0x40000000);  // a box's costume put before it
+    CHECK(Same(sel::DimsAt(bytes, 7, 5), 2, 2));
+    CHECK(sel::DimsAt(bytes, 7, 4) == nullptr);
+    CHECK(!sel::Variant0Model(bytes, 25, 0).has_value());
+    sel::ClearOutfits();
+  }
+  if (g_failures == 0) {
+    std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+    return 0;
+  }
+  std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+  return 1;
+}
