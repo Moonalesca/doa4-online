@@ -2662,7 +2662,8 @@ static void TestHostUnansweredJoiner() {
            (e4 < 0 && c4 >= 0 && a.us > c4 + 3000 * 1000);
       if (d4) r4.End();
     }
-    // (i-c): J5 stops after the early E (or after 3 s without it); after the drop K5 sends one valid Hello
+    // (i-c): J5 stops after the early E (or after 3 s without it); after the drop K5 sends one valid Hello. K5 lands with
+    // H5 kHosting (J5 stopped ~19 s before the drop), so there is no tentative peer and no "replaces" line
     if (!d5) {
       const Rec a = rec(h5);
       v5.push_back(a);
@@ -2810,17 +2811,16 @@ static void TestHostUnansweredJoiner() {
   // (i-b) a Pong after the early E brings "Connected to the other player." within 1 s
   CHECKF(e4 >= 0 && p4t >= 0, "(i-b) precondition: early E %lld ms after the Connected, Pongs set %d",
          e4 >= 0 && c4 >= 0 ? ms(e4, c4) : -1LL, p4t >= 0 ? 1 : 0);
-  if (e4 >= 0 && p4t >= 0) {
-    CHECKF(ok4 >= 0 && ok4 - p4t <= 1000 * 1000, "(i-b) Connected %lld ms after the Pongs began", ok4 >= 0 ? ms(ok4, p4t) : -1LL);
-    CHECKF(!v4.empty() && v4.back().pings >= 1, "(i-b) ping samples %d", v4.empty() ? -1 : v4.back().pings);
-  }
+  CHECKF(e4 >= 0 && p4t >= 0 && ok4 >= 0 && ok4 - p4t <= 1000 * 1000, "(i-b) Connected %lld ms after the Pongs began",
+         ok4 >= 0 ? ms(ok4, p4t) : -1LL);
+  CHECKF(e4 >= 0 && p4t >= 0 && !v4.empty() && v4.back().pings >= 1, "(i-b) ping samples %d", v4.empty() ? -1 : v4.back().pings);
 
   // (i-c) another player after the drop: Connected at once
   CHECKF(e5 >= 0, "(i-c) precondition: no early E (c5 %lld)", (long long)c5);
   CHECKF(k5t >= 0 && ok5 >= 0 && ok5 - k5t <= 500 * 1000, "(i-c) K5 Connected %lld ms after its Hello",
          k5t >= 0 && ok5 >= 0 ? ms(ok5, k5t) : -1LL);
   const int repl5 = s5.log.Count("replaces the tentative peer");
-  CHECKF(repl5 == 0 || repl5 == 1, "(i-c) replacement lines %d", repl5);
+  CHECKF(repl5 == 0, "(i-c) replacement lines %d", repl5);
 
   // (i-d) a stranger's refusal changed the event line after the drop; J6's knock sets E again
   CHECKF(drop6 >= 0 && drop6_event == e, "(i-d) the drop's event '%s'", drop6_event.c_str());

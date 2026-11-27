@@ -13,8 +13,8 @@
 - **The Online tab says what your router did.** While you host, a **Router:** line shows whether the router opened
   the game's port (UPnP, PCP or NAT-PMP), sits behind another router or your internet provider's equipment, or whether the game's
   traffic may leave through another address (a VPN). When the port cannot be reached from outside, the hint says to
-  let the other player host (or to use **Reach out** with their code), and a joiner's connect-timeout message now asks
-  the two players to swap who hosts.
+  let the other player host (or to use **Reach out** with their code), and a joiner's connect-timeout message, when
+  the game saw nothing more specific, now asks the two players to swap who hosts.
 - **The Online tab shows the delay Auto picks.** Once the other player has connected, the host sees the line "For this
   ping (42 ms), Auto picks 3 frames." under the input delay, so a host who prefers **Manual** can compare.
 - **The host's game also tries PCP / NAT-PMP.** When UPnP finds no router or the router refuses it, the hosting game

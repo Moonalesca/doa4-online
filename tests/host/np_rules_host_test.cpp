@@ -1162,10 +1162,12 @@ static void TestConnectCases() {
     CHECK(!rules::HostOtherPort(Ep(1, 2, 3, 4, 7200), Ep(1, 2, 3, 4, 7200), false));  // the same port: not case B
     CHECK(!rules::HostOtherPort(Ep(1, 2, 3, 5, 7201), Ep(1, 2, 3, 4, 7200), false));  // another address
     CHECK(!rules::HostOtherPort(Ep(1, 2, 3, 4, 7201), Ep(1, 2, 3, 4, 7200), true));   // a LAN answer
+    CHECK(!rules::HostOtherPort(Ep(5, 2, 3, 4, 7201), Ep(1, 2, 3, 4, 7200), false));  // another first byte
     // OwnAddress: the joiner's mapped address equals the code's, ports ignored
     CHECK(!rules::OwnAddress(std::nullopt, Ep(1, 2, 3, 4, 7200)));
     CHECK(rules::OwnAddress(Ep(1, 2, 3, 4, 51234), Ep(1, 2, 3, 4, 7200)));
     CHECK(!rules::OwnAddress(Ep(1, 2, 3, 5, 7200), Ep(1, 2, 3, 4, 7200)));
+    CHECK(!rules::OwnAddress(Ep(5, 2, 3, 4, 7200), Ep(1, 2, 3, 4, 7200)));  // another first byte
 
     // the log words, and case E (the host's screen), exactly
     CHECK(std::string(rules::ConnectCaseName(ConnectCase::kNone)) == "none");
