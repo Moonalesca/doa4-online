@@ -336,6 +336,29 @@ class RulesNoCaseReaches(unittest.TestCase):
         self.assertEqual(got, skipped(4, "line 4: outfit 'k1' needs 2 body lines, it has 1"))
         self.assertTrue(re.match(r"^skip_line=4$", got[1]))
 
+    def test_name_and_number_edges(self):  # accept-side edges beside the first refused value (review I1)
+        tail = "body k1-body.tpr k1-body.cat\n"
+        # LabelText, doa4_library.cpp:82-83: 1-32 characters; the refusal text is OutfitLine's :302 "bad label ".
+        label32, label33 = "k" * 32, "k" * 33
+        self.assertIn("outfit.0=3 %s 1 1" % label32, render_text(HEAD + "outfit 3 %s 1 none\n" % label32 + tail))
+        self.assertEqual(render_text(HEAD + "outfit 3 %s 1 none\n" % label33 + tail),
+                         skipped(4, "line 4: bad label '%s'" % label33))
+        # SafeFileName, doa4_suits_manifest.cpp:72-73: 1-64 characters, not starting with '.'; FileLine's text :260.
+        name64, name65 = "a" * 60 + ".tpr", "a" * 61 + ".tpr"
+        got = render_text("doa4-costumes 2\nfile %s 4096 %s\nfile k1-body.cat 2048 %s\n" % (name64, SHA_A, SHA_B)
+                          + "outfit 3 k1 1 none\nbody %s k1-body.cat\n" % name64)
+        self.assertIn("file.0=%s 4096 %s" % (name64, SHA_A), got)  # 'a...' sorts before 'k1-body.cat'
+        self.assertEqual(render_text("doa4-costumes 2\nfile %s 4096 %s\n" % (name65, SHA_A)),
+                         skipped(2, "line 2: bad file name '%s'" % name65))
+        self.assertEqual(render_text("doa4-costumes 2\nfile .x 4096 %s\n" % SHA_A),
+                         skipped(2, "line 2: bad file name '.x'"))
+        # kCharacters = 25 (doa4_library.cpp:46): Number(w[1], kCharacters - 1) at :275 (part) and :300 (outfit).
+        got = render_text(HEAD + "part 24 h k1-body.tpr k1-body.cat HAIR\noutfit 24 k1 1 h\n" + tail)
+        self.assertIn("part.0=24 h k1-body.tpr k1-body.cat HAIR", got)
+        self.assertIn("outfit.0=24 k1 1 1", got)
+        self.assertIn("outfit.0.row.0=part h k1-body.tpr k1-body.cat HAIR", got)
+        self.assertIn("outfit.0=24 k1 1 1", render_text(HEAD + "outfit 24 k1 1 none\n" + tail))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

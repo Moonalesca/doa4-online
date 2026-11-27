@@ -369,7 +369,7 @@ class _Format2:
         return ""
 
 
-def parse(data):
+def parse(data: bytes) -> Result:
     """ParseLibraryManifest :424-503 for format 2. `data` is the manifest's bytes. Returns a Result: skipped (error set,
     nothing else) or accepted (parts and outfits, packages filled)."""
     text = bytes(data).decode("latin-1")
@@ -411,14 +411,14 @@ def parse(data):
     return Result(parts=v2.parts, outfits=v2.outfits)
 
 
-def look_of(outfit, v):
+def look_of(outfit: Outfit, v: int) -> tuple[int, int]:
     """LookOf :117-120: record v of the outfit as (body, row); v = row * U + body."""
     if outfit.underwear <= 0:
         return 0, 0
     return v % outfit.underwear, v // outfit.underwear
 
 
-def identity(outfit):
+def identity(outfit: Outfit) -> str:
     """Identity(Outfit) :122-158 (doa4_library.h:124-134) as 40 lower-case hex digits; all zeros when a sha1 is not 40
     lower-case hex digits (outside the parser's contract)."""
     good = True
@@ -466,7 +466,7 @@ def _row_text(r):  # RowText :697-707
     return "retail %d" % r.retail + ("" if not r.row_name else " " + r.row_name)
 
 
-def render(result):
+def render(result: Result) -> list[str]:
     """Render, library_host_test.cpp:710-774: the verdict lines of the case folder's README for a Result."""
     if result.error:
         return ["result=skipped", "skip_line=%d" % result.line, "error=" + result.error]
@@ -521,7 +521,7 @@ def render(result):
     return out
 
 
-def verdict_lines(data):
+def verdict_lines(data: bytes) -> list[str]:
     """VerdictLines, library_host_test.cpp:675-688: a verdict file's bytes split on LF, one CR before the LF dropped,
     empty lines and lines whose first character is '#' dropped (a line of spaces is kept)."""
     out = []
@@ -534,7 +534,7 @@ def verdict_lines(data):
     return out
 
 
-def check_cap(size):
+def check_cap(size: int) -> str | None:
     """Load's cap (doa4_library.cpp:595-598, suits::kManifestLimit = 1 << 20): its text for a manifest of `size` bytes
     over the cap, else None."""
     if size > MANIFEST_LIMIT:
