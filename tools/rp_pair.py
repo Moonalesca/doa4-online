@@ -5,11 +5,12 @@ sessions, steps them through a scenario file by what each copy reports, ends eve
       [--poke-copy 1|2 --poke FRAME] [--stats-copy N=empty] [--userdata DIR] [--userdata-1 DIR] [--userdata-2 DIR]
       [--same-identity] [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME] [--cache DIR]
       [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE] [--quiet-pc]
-      [--xma-trace] [--server-run-dir D [--server-delay-ms N] [--server-counts-wait S]]
+      [--xma-trace] [--extras-request] [--server-run-dir D [--server-delay-ms N] [--server-counts-wait S]]
 
 Run folders <DIR>/NAME_1 and <DIR>/NAME_2 (only NAME_1 with --solo), each with ud (a copy of the save), out (the session's
 folder, DOA4_NP_DIR), game.log (and game.<N>.log if the game's log rolled over at its size limit; the verdict reads them all,
-oldest first), command.txt, start.txt, pid.txt, stdout.txt (and answers.txt with --answers); the meeting
+oldest first), command.txt, start.txt, pid.txt, stdout.txt (and answers.txt with --answers; with --extras-request each copy's
+DOA4_EXTRAS_REQUEST names extras_request_none.txt in its run folder, which is never created); the meeting
 folder <DIR>/NAME_meet (created
 empty, DOA4_RP_DIR of both copies); the verdict <DIR>/NAME_pair.txt, whose first line is the verdict (written as
 NAME_pair.txt.tmp and renamed when whole; it names the build, snapshot.txt beside the exe, and each copy's mode line). Exit 0 only for the
@@ -140,6 +141,12 @@ RANKS = ("refused", "not judged", "failed")
 # (REX_, SPDLOG_: sdk src/core/logging.cpp reads REX_LOG_LEVEL and SPDLOG_LEVEL, which can hide the info lines the verdict
 # needs, and REX_LOG_CS, REX_LOG_LAZY_OBJECTS, REX_PRESENT_CALL_LOG change what it logs).
 REMOVED_ENV = ("DOA4_", "REX_", "SPDLOG_")
+# Real online Task 21 (R264): with --extras-request each copy gets DOA4_EXTRAS_REQUEST=<its run folder>\EXTRAS_REQUEST_FILE,
+# a file the driver never creates. A record copy (np::Active()) with the switch set stands in for an offline game: the
+# costume-count raise and the save's count sync run (src/doa4_suits_hooks.cpp CountCopyOffline, src/dead_or_alive_4_app.h
+# SyncCostumeCounts) and the language dropdown takes its pick (src/doa4_language_hooks.cpp SessionActive); the game's
+# PollExtrasRequest finds no file there and makes no request.
+EXTRAS_REQUEST_FILE = "extras_request_none.txt"
 # The folder that holds this repository's worktree (tools/ is in the worktree): its userdata is the user's save whatever
 # DOA4_ROOT says (R12).
 REPO_PARENT = os.path.dirname(os.path.dirname(HERE))
@@ -1652,6 +1659,8 @@ class Run:
                 env["DOA4_RP_DIAG"] = "1"
             if getattr(a, "answers", None) is not None:
                 env["DOA4_RP_ANSWERS"] = c.answers
+        if getattr(a, "extras_request", False):  # Task 21 (R264): the offline costume path in a record copy; never created
+            env["DOA4_EXTRAS_REQUEST"] = os.path.join(c.run, EXTRAS_REQUEST_FILE)
         env[np_run.SDL_PADS[0]] = np_run.SDL_PADS[1]  # no real controller is opened, whatever the caller set
         return env
 
@@ -2339,6 +2348,9 @@ def build_parser():
                          "launch and ends it during the run (without it they are only named in the verdict file)")
     ap.add_argument("--xma-trace", action="store_true",
                     help=f"{XMA_TRACE_ARG} for every copy: the SDK's XMA trace lines ([xma_trace] ...) in game.log")
+    ap.add_argument("--extras-request", action="store_true",
+                    help=f"real online Task 21: every copy gets DOA4_EXTRAS_REQUEST=<its run folder>\\{EXTRAS_REQUEST_FILE} "
+                         "(never created), so a record copy takes the offline costume path; no request is made")
     ap.add_argument("--server-run-dir",
                     help="real online Task 18: start the local server from this folder (it needs a path element named "
                          "np_runs) through tools/rpo_server.py before the copies and stop it after them; with --rp online "

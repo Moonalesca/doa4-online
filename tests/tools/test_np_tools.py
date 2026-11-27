@@ -4591,7 +4591,7 @@ def rp_ns(root, **over):
               userdata_2=None, mask_1=None, mask_2=None, index_1="1", index_2="2", name_1="PLAYER1", name_2="PLAYER2",
               cache=os.path.join(root, "cache"), timeout=30.0, take_timeout=5.0, quit_grace=10.0, stall_timeout=60.0,
               diag=False, answers=None, quiet_pc=False, xma_trace=False, server_run_dir=None, server_delay_ms=None,
-              server_counts_wait=None)
+              server_counts_wait=None, extras_request=False)
     ns.update(over)
     return types.SimpleNamespace(**ns)
 
@@ -6958,6 +6958,50 @@ def test_rp_pair_lr2c_xma_trace(root):
             check(code == 0 and rp_first(v) == "verdict ok" and got == ((1, 1, True, True) if on else (0, 0, False, True)),
                   f"rp_pair --xma-trace {'given' if on else 'not given'}: copy {copy}'s command.txt and game arguments carry "
                   f"--xma_trace=true {'once, last' if on else 'not at all'}: exit {code} {got}\n{first}\n{args}\n{out}")
+
+
+def test_rp_pair_t21_extras_request(root):
+    # Real online Task 21 (ruling R264): --extras-request (no value) gives each copy DOA4_EXTRAS_REQUEST=<its run
+    # folder>\extras_request_none.txt, a file the driver never creates: the game then counts the record copy as standing in
+    # for an offline game (np::TestSwitch("DOA4_EXTRAS_REQUEST") != nullptr, src/doa4_suits_hooks.cpp CountCopyStandIn) and
+    # its PollExtrasRequest finds no file, so no request is made (src/dead_or_alive_4_app.h PollExtrasRequest). command.txt
+    # shows it. Without the option a copy gets none, also not the caller's own value (REMOVED_ENV), and the two runs' DOA4_
+    # variables and command.txt differ by that one line only. The caller's value is set in both runs.
+    caller = os.path.join(root, "caller_extras.txt")
+    seen = {}
+    for name, extra, on in (("xron", ("--extras-request",), True), ("xrof", (), False)):
+        code, out, runs = rp_run(root, name, "both quit\n", *extra, DOA4_EXTRAS_REQUEST=caller)
+        v = rp_verdict(runs, name)
+        check(code == 0 and rp_first(v) == "verdict ok",
+              f"rp_pair --extras-request {'given' if on else 'not given'}: the run is ok: exit {code}\n{v}\n{out}")
+        for copy in (1, 2):
+            run = os.path.join(runs, f"{name}_{copy}")
+            rep = rp_report(runs, name, copy)
+            cmd = rp_text(os.path.join(run, "command.txt")).splitlines()
+            got = rep.get("env DOA4_EXTRAS_REQUEST")
+            listed = [l for l in cmd if l.startswith("DOA4_EXTRAS_REQUEST=")]
+            if on:
+                ok = (got is not None and rp_same(os.path.dirname(got), run)
+                      and os.path.basename(got) == "extras_request_none.txt" and not rp_same(got, caller))
+                check(rep != {} and ok,
+                      f"rp_pair --extras-request: copy {copy} gets DOA4_EXTRAS_REQUEST=<its own run folder>\\extras_request_none.txt "
+                      f"(not the caller's value): {got!r} (run folder {run})")
+                check(listed == [f"DOA4_EXTRAS_REQUEST={got}"],
+                      f"rp_pair --extras-request: copy {copy}'s command.txt records the value the copy got, once: {listed} {got!r}")
+                check(got is not None and not os.path.lexists(got) and not os.path.lexists(caller),
+                      f"rp_pair --extras-request: copy {copy}'s request file does not exist (the driver never makes it): {got!r}")
+            else:
+                check(rep != {} and got is None and listed == [],
+                      f"rp_pair, no --extras-request: copy {copy} gets no DOA4_EXTRAS_REQUEST (the caller's is removed) and "
+                      f"command.txt lists none: {got!r} {listed}")
+            doa4 = {k: val.replace(f"{name}_", "NAME_") for k, val in rep.items()
+                    if k.startswith("env DOA4_") and k != "env DOA4_EXTRAS_REQUEST"}
+            seen[(on, copy)] = ([l.replace(f"{name}_", "NAME_") for l in cmd if l not in listed], doa4)
+    for copy in (1, 2):
+        on_side, off_side = seen.get((True, copy)), seen.get((False, copy))
+        check(on_side is not None and off_side is not None and on_side == off_side and on_side[1] != {},
+              f"rp_pair --extras-request: copy {copy}'s command.txt and DOA4_ variables differ from a run without it by the "
+              f"DOA4_EXTRAS_REQUEST line only:\n{on_side}\n{off_side}")
 
 
 def test_rp_pair_lr2c_help_images(root):
