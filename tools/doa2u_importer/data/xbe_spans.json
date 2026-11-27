@@ -1,0 +1,430 @@
+{
+ "spans": [
+  {
+   "name": "image header magic",
+   "offset": 0,
+   "size": 4,
+   "sha256": "8288759a6acec689f65a9822ad27b47f54d1de4474693916febf9a45810b28db"
+  },
+  {
+   "name": "image header signature",
+   "offset": 4,
+   "size": 256,
+   "sha256": "e3979a4566cfb7743666df454025ea8ad72ec9da048ed041806353eb50c93886"
+  },
+  {
+   "name": "image header base address",
+   "offset": 260,
+   "size": 4,
+   "sha256": "6b1e73a0094b7b812d3b9e22cffb4f8239319847522c4fa103753b6950020f93"
+  },
+  {
+   "name": "image header headers size",
+   "offset": 264,
+   "size": 4,
+   "sha256": "6127743cd66d03815ceaf356ea14169c29d6c9a72b9325ac109a97651f556206"
+  },
+  {
+   "name": "image header image size",
+   "offset": 268,
+   "size": 4,
+   "sha256": "2b8dc3bd19a73fd218d6ab56fe223af70e7700c4fc5f5192a5275a8e080c7cd6"
+  },
+  {
+   "name": "image header image header size",
+   "offset": 272,
+   "size": 4,
+   "sha256": "669d303e66fc663d56d998feebe697c878960438f5539c3419a59ba158515a9e"
+  },
+  {
+   "name": "image header timedate",
+   "offset": 276,
+   "size": 4,
+   "sha256": "fb753fcf97188f74d85f5a686705f3cccaacffbaeaabb914cc639ed51cfad6bd"
+  },
+  {
+   "name": "image header certificate address",
+   "offset": 280,
+   "size": 4,
+   "sha256": "126cecfd7ce344614e378a6a0a73925f028d6eb3b92f89549e371b39550b1fe0"
+  },
+  {
+   "name": "image header section count",
+   "offset": 284,
+   "size": 4,
+   "sha256": "44b34ba1e158565cd98b8b42da82ab3da3855b9828ef66847eed4a66a20c22b4"
+  },
+  {
+   "name": "image header section headers address",
+   "offset": 288,
+   "size": 4,
+   "sha256": "01672d31fe59db34b6dbb963c3231187d2ea1b4a4828e31701274507b8a47a4c"
+  },
+  {
+   "name": "image header init flags",
+   "offset": 292,
+   "size": 4,
+   "sha256": "2594b6a92ebfb1c3312deb7d01c015fb95e9fbe9bd7bc6b527af07813ec7b910"
+  },
+  {
+   "name": "image header entry point",
+   "offset": 296,
+   "size": 4,
+   "sha256": "795c2dbdf4941d076fb5aa7f9ab039cba1cecb5fb43c9861e04d9f56b945213e"
+  },
+  {
+   "name": "image header TLS address",
+   "offset": 300,
+   "size": 4,
+   "sha256": "c7dfc07e2ba655fe5cfc81184d8558f42c951d848a044914c6037f60320b7126"
+  },
+  {
+   "name": "image header PE stack commit",
+   "offset": 304,
+   "size": 4,
+   "sha256": "6b1e73a0094b7b812d3b9e22cffb4f8239319847522c4fa103753b6950020f93"
+  },
+  {
+   "name": "image header PE heap reserve",
+   "offset": 308,
+   "size": 4,
+   "sha256": "6e90b5d2b8ce7b775b3f74bafd0a28d18344b287eff41d0cf938f18344ea8fa2"
+  },
+  {
+   "name": "image header PE heap commit",
+   "offset": 312,
+   "size": 4,
+   "sha256": "2385b2772b668a99005ca6136ff00311e78c8c8a97b302c9548fe08fe808dd3d"
+  },
+  {
+   "name": "image header PE base address",
+   "offset": 316,
+   "size": 4,
+   "sha256": "efee3d15ce3a8eaa5766a8013ce066aa25cfd3155ea180da13d08458bf72820d"
+  },
+  {
+   "name": "image header PE size",
+   "offset": 320,
+   "size": 4,
+   "sha256": "4233e5928b69e53f25b9f675eac4149fc2612ba2ba29d8d35162fd07e82e1059"
+  },
+  {
+   "name": "image header PE checksum",
+   "offset": 324,
+   "size": 4,
+   "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"
+  },
+  {
+   "name": "image header PE timedate",
+   "offset": 328,
+   "size": 4,
+   "sha256": "db6cb702f3e95271db888c097fd4b07f66baa2eaff7db38fc998d3915b44d81b"
+  },
+  {
+   "name": "image header debug path address",
+   "offset": 332,
+   "size": 4,
+   "sha256": "2cec2958ac075c4fbd015380216d17f91c1356456443a25937f352b0dcf44711"
+  },
+  {
+   "name": "image header debug file address",
+   "offset": 336,
+   "size": 4,
+   "sha256": "a80062b0067fd302d4ea04445752d7212ae3702197476d735179f67e87c10a65"
+  },
+  {
+   "name": "image header debug unicode file address",
+   "offset": 340,
+   "size": 4,
+   "sha256": "f3fac781a4b2249aa95ae24cd768a8a5869ac2c1e21544184d221a62ae727c7f"
+  },
+  {
+   "name": "image header kernel thunk address",
+   "offset": 344,
+   "size": 4,
+   "sha256": "ed70c5d8070c104d882be9c047d1df6613830db7a9821ee3096b193434ba80b9"
+  },
+  {
+   "name": "image header non-kernel import directory address",
+   "offset": 348,
+   "size": 4,
+   "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"
+  },
+  {
+   "name": "image header library version count",
+   "offset": 352,
+   "size": 4,
+   "sha256": "cb30e91817239109ffd0a5870046e128f04619da80c7624d921162fdfe514f76"
+  },
+  {
+   "name": "image header library versions address",
+   "offset": 356,
+   "size": 4,
+   "sha256": "2c9fca1838d0a24b793b02f2b4915283e733a3dd985ac5ceb923317e8cad816d"
+  },
+  {
+   "name": "image header kernel library version address",
+   "offset": 360,
+   "size": 4,
+   "sha256": "3a7a3927dbc96e2f779a4facb76f85b40df8a00c475f23b8bbf79965af094f25"
+  },
+  {
+   "name": "image header XAPI library version address",
+   "offset": 364,
+   "size": 4,
+   "sha256": "2c9fca1838d0a24b793b02f2b4915283e733a3dd985ac5ceb923317e8cad816d"
+  },
+  {
+   "name": "image header logo address",
+   "offset": 368,
+   "size": 4,
+   "sha256": "26d0d36d6352e5ac2cd79f257b03dc7b6ac027f28305a84bf087f72d4f8bcbd3"
+  },
+  {
+   "name": "image header logo size",
+   "offset": 372,
+   "size": 4,
+   "sha256": "eeaaf18f22fbef76d1091060f0986cbc4e2353f087b9a6f15fde38c3391e5dd7"
+  },
+  {
+   "name": "image header extension",
+   "offset": 376,
+   "size": 12,
+   "sha256": "96150279a0613c0da82eb4a80951f2dfbb46861b9a8f7f4d2c4a5b5fac4beb1c"
+  },
+  {
+   "name": "certificate size",
+   "offset": 388,
+   "size": 4,
+   "sha256": "ca569906989c62e5859d91ed216676c76d85ec93d205b89e404d8eb96480d712"
+  },
+  {
+   "name": "certificate timedate",
+   "offset": 392,
+   "size": 4,
+   "sha256": "c8f0b58e32de38557ada487094017b5d24268df7396fffcf318d0bbf5a57eefc"
+  },
+  {
+   "name": "certificate title id",
+   "offset": 396,
+   "size": 4,
+   "sha256": "756820409319f2eedd2949909696672fe0710ddfd5538232820b4b7896a94573"
+  },
+  {
+   "name": "certificate title name",
+   "offset": 400,
+   "size": 80,
+   "sha256": "f8159265a16bb01ad0e1dbc542d4af2996a3148d2087abb3051acf9430ecafc6"
+  },
+  {
+   "name": "certificate alternate title ids",
+   "offset": 480,
+   "size": 64,
+   "sha256": "23d8b11dd94b1b1024ef4806afe9513419163cde41e673ec28fc7cefdfe5ad58"
+  },
+  {
+   "name": "certificate media",
+   "offset": 544,
+   "size": 4,
+   "sha256": "5a3e80a37915b1601c363acd1601df7ef257d5d32c664004a2ec0484a4f60628"
+  },
+  {
+   "name": "certificate region",
+   "offset": 548,
+   "size": 4,
+   "sha256": "9d9f290527a6be626a8f5985b26e19b237b44872b03631811df4416fc1713178"
+  },
+  {
+   "name": "certificate ratings",
+   "offset": 552,
+   "size": 4,
+   "sha256": "26b25d457597a7b0463f9620f666dd10aa2c4373a505967c7c8d70922a2d6ece"
+  },
+  {
+   "name": "certificate disc number",
+   "offset": 556,
+   "size": 4,
+   "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"
+  },
+  {
+   "name": "certificate version",
+   "offset": 560,
+   "size": 4,
+   "sha256": "7aa8ca4a02506da9133d8f889678b76f716ce45d02e22fdb7b70a15e56a0eff8"
+  },
+  {
+   "name": "certificate LAN key",
+   "offset": 564,
+   "size": 16,
+   "sha256": "26def94dff160cfab6e982c4cac50f8bdac3b8955ceaf0c72b7287ebd7386350"
+  },
+  {
+   "name": "certificate signature key",
+   "offset": 580,
+   "size": 16,
+   "sha256": "a17c5ea6596513af0255b7a4406b750c0db3a2ea18d144b65915706f0a1bb0d9"
+  },
+  {
+   "name": "certificate alternate signature keys",
+   "offset": 596,
+   "size": 256,
+   "sha256": "830a432fd3910d4cfdbba3e1d31305411572f11199948ad9f61d12a6b75f077a"
+  },
+  {
+   "name": "certificate original certificate size",
+   "offset": 852,
+   "size": 4,
+   "sha256": "ca569906989c62e5859d91ed216676c76d85ec93d205b89e404d8eb96480d712"
+  },
+  {
+   "name": "certificate online service id",
+   "offset": 856,
+   "size": 4,
+   "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"
+  },
+  {
+   "name": "certificate security flags",
+   "offset": 860,
+   "size": 4,
+   "sha256": "26b25d457597a7b0463f9620f666dd10aa2c4373a505967c7c8d70922a2d6ece"
+  },
+  {
+   "name": "certificate code encryption key",
+   "offset": 864,
+   "size": 16,
+   "sha256": "a74b5b530edff5a831184f0ae96661190dd9d77955c50f81cb17c5573f584bb1"
+  },
+  {
+   "name": "section 0 .text",
+   "offset": 880,
+   "size": 56,
+   "sha256": "ba82fcfb327c8f48b3ab5a8bd595f0e298f27758bcc7ccb27a11beb825672b5e"
+  },
+  {
+   "name": "section 1 D3D",
+   "offset": 936,
+   "size": 56,
+   "sha256": "ebefdbce7fd25949aca97941743907cedb34b8de6f79aa4fd9e12a808975c6c3"
+  },
+  {
+   "name": "section 2 D3DX",
+   "offset": 992,
+   "size": 56,
+   "sha256": "29c87cf6774873b554b799252489860f74bb641fa81c7294ad9a4311f6a20112"
+  },
+  {
+   "name": "section 3 XGRPH",
+   "offset": 1048,
+   "size": 56,
+   "sha256": "ddd5e35f456942fb11a4313fdf7d47a4a2033b5521c651283d7f37e6aa562fba"
+  },
+  {
+   "name": "section 4 DSOUND",
+   "offset": 1104,
+   "size": 56,
+   "sha256": "e2265b446f82ec9723b6f146810a15f7a66b3887c9bd3cdf96a209bf75cc9692"
+  },
+  {
+   "name": "section 5 XNET",
+   "offset": 1160,
+   "size": 56,
+   "sha256": "abd940246549a9a6810b6cfb79f9e36fe228a350a3487c1c54bca47b9c4c1042"
+  },
+  {
+   "name": "section 6 XONLINE",
+   "offset": 1216,
+   "size": 56,
+   "sha256": "9ec033206991bc5630f50f55034d9f6432e2ff92c21b384e6a7908de560135f8"
+  },
+  {
+   "name": "section 7 PSFD_I",
+   "offset": 1272,
+   "size": 56,
+   "sha256": "1ab577120e95766134304628dabd2c7538be8f8a99467d87c97aaa1e622ef279"
+  },
+  {
+   "name": "section 8 PSFD_B",
+   "offset": 1328,
+   "size": 56,
+   "sha256": "86e57370b4ca72becd8b63e06d35e3551447fd24d8bebea5e4a939748b4dcbac"
+  },
+  {
+   "name": "section 9 PSFD_P",
+   "offset": 1384,
+   "size": 56,
+   "sha256": "fd6cac43d9f37e68c4ac41f7343de5f24b3235759410ffd79c62e56587cbef90"
+  },
+  {
+   "name": "section 10 PSFD00",
+   "offset": 1440,
+   "size": 56,
+   "sha256": "33d3e9915044d6453a5ae2f7bdfc0eaff139156c0001eea71c181929c3efba28"
+  },
+  {
+   "name": "section 11 XPP",
+   "offset": 1496,
+   "size": 56,
+   "sha256": "efa5bb6951f5c043bf16433df9a1ff8fada477f42cc9e338735db5cca49b99ae"
+  },
+  {
+   "name": "section 12 .rdata",
+   "offset": 1552,
+   "size": 56,
+   "sha256": "2c31b05a5678e5e406631ef11ccc9cb446d891253ed5065c961987e8e549fd6b"
+  },
+  {
+   "name": "section 13 .data",
+   "offset": 1608,
+   "size": 56,
+   "sha256": "7d92aa5f640131622453902cbabbaed76e81d37a300d49fa8dce50b2a0369984"
+  },
+  {
+   "name": "section 14 zressect",
+   "offset": 1664,
+   "size": 56,
+   "sha256": "ac4a93abc56848c450c3f7b2517bcbecdb78e6688cb9ba4b17c534ebd3efc7d2"
+  },
+  {
+   "name": "section 15 DOLBY",
+   "offset": 1720,
+   "size": 56,
+   "sha256": "2e08a24b215510d153a038ea411dbd6f17f471b730d8d1ec778e424479971769"
+  },
+  {
+   "name": "section 16 .data1",
+   "offset": 1776,
+   "size": 56,
+   "sha256": "e2894012b637a37bce1ff727534adb8a167cb6dbaa8a461c7af070eec5b3b0eb"
+  },
+  {
+   "name": "section 17 XON_RD",
+   "offset": 1832,
+   "size": 56,
+   "sha256": "b9235cee5640784947959fa4308ddd66fec880003e3c71710de27ccf4c4994d9"
+  },
+  {
+   "name": "section 18 $$XTIMAGE",
+   "offset": 1888,
+   "size": 56,
+   "sha256": "c6c5bad2a8bf887a496a799f1bef216e8f69aadc934edbfd24b8b129f5f8bea8"
+  },
+  {
+   "name": "section 19 $$XSIMAGE",
+   "offset": 1944,
+   "size": 56,
+   "sha256": "3e5c89c4b1d4971b8d648bbc349c6ef2a9300ca6fb2549b37ed1dde937336a18"
+  },
+  {
+   "name": "section 20 .XTLID",
+   "offset": 2000,
+   "size": 56,
+   "sha256": "b39cc6383fd69da1ed4084c072a5c53339539522cd312c0f83c023ed802094dc"
+  },
+  {
+   "name": "header remainder",
+   "offset": 2056,
+   "size": 1120,
+   "sha256": "46ee9cdc1199440e50b73d9be44053946f96497cc2813a5aba052965cde50218"
+  }
+ ]
+}
