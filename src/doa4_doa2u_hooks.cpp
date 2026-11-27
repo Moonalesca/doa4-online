@@ -15,8 +15,9 @@
 // tests/tools/test_doa2u_copies.py pins every wrapper's statements; tests/host/doa2u_runtime_host_test.cpp drives
 // them (cases hooks_inert_without_packages and hooks_route_to_runtime_with_package).
 //
-// After them, three more REX_HOOK_RAW wrappers that are not the patch's (DOA2U phase 2 Task 7): the select screen's
-// decode for library format 2 outfits (sub_82525200, sub_82525848, sub_82526B78), gated on doa2u_select::AnyOutfits.
+// After them, five more REX_HOOK_RAW wrappers that are not the patch's (DOA2U phase 2 Tasks 7 and 8): the select screen's
+// decode for library format 2 outfits (sub_82525200, sub_82525848, sub_82526B78) and the second list's resets
+// (sub_825249A0, sub_82524D78), gated on doa2u_select::AnyOutfits.
 
 #include <cstdint>
 #include <cstring>
@@ -126,8 +127,8 @@ REX_HOOK_RAW(sub_82783700) {
   doa4::doa2u_copy::CopyOf_sub_82783700(ctx, base);
 }
 
-// ---- The select screen for DOA2U outfits (DOA2U phase 2 plan, Task 7; doa4_doa2u_select.h) ----------------------------
-// Three thin shells over doa4_doa2u_select's decisions. Inert without format 2 outfits of U > 1 or R > 1 in the tables
+// ---- The select screen for DOA2U outfits (DOA2U phase 2 plan, Tasks 7 and 8; doa4_doa2u_select.h) ---------------------
+// Five thin shells over doa4_doa2u_select's decisions. Inert without format 2 outfits of U > 1 or R > 1 in the tables
 // (doa2u_select::AnyOutfits false: the registry is empty in a match process and in a lobby without such outfits): the
 // first statement runs the generated body alone. Not covered by a host test beyond linking (the runtime runner's
 // stand-ins); the decisions are (tests/host/doa2u_select_host_test.cpp).
@@ -160,7 +161,7 @@ Cursor CursorOf(uint8_t* base, uint32_t s) {
 }  // namespace
 
 // sub_82525200(r4 = context, r5 = select struct): the costume grid's input, state 2 of each of the four structs. While that
-// player's second list is open the generated body is not called (Task 8 drives the list); a confirm on an outfit with
+// player's second list is open the generated body is not called (OnOpenList drives the list); a confirm on an outfit with
 // R > 1 (and no direction step in that frame, the original's order) opens the list, plays the confirm sound and redraws
 // the preview instead of committing (sub_82526CF0(struct, 0) as the cursor branch, .19:35794-35800).
 REX_HOOK_RAW(sub_82525200) {
@@ -178,7 +179,7 @@ REX_HOOK_RAW(sub_82525200) {
     }
   }
   const uint64_t r3 = ctx.r3.u64, r4 = ctx.r4.u64, r5 = ctx.r5.u64;
-  sel::OnSelect(
+  const sel::SelectStep result = sel::OnSelect(
       sel::LivePlayers(), frame,
       [&] {  // sub_82537270(word at struct+24): non-zero = a direction step (writes only its own stack frame)
         const uint64_t saved_lr = ctx.lr;
@@ -205,6 +206,60 @@ REX_HOOK_RAW(sub_82525200) {
         sub_82526CF0(ctx, base);
         ctx.lr = saved_lr;
       });
+  if (result != sel::SelectStep::kConsumed) return;
+  // The open list's frame (Task 8, OnOpenList): the pressed word, the cursor costume's Dims (unchanged while the list is
+  // open: it is Player.costume) and the direction step, read first as the original reads it.
+  const Cursor cursor = CursorOf(base, s);
+  const uint32_t pad = base[SelectBe32(base, s + sel::kPadPointerOffset)];
+  const uint32_t pressed = SelectBe32(base, sel::kPadRecords + sel::kPadStride * pad + sel::kPressedOffset);
+  const uint64_t saved_lr = ctx.lr;
+  ctx.r3.u64 = SelectBe32(base, s + sel::kPadPointerOffset);
+  sub_82537270(ctx, base);  // -1 up, +1 down, 0 none (recon item 1)
+  const int step = ctx.r3.s32;
+  ctx.r3.u64 = r3;
+  ctx.r4.u64 = r4;
+  ctx.r5.u64 = r5;
+  ctx.lr = saved_lr;
+  sel::OnOpenList(
+      sel::LivePlayers()[size_t(frame.player)], step, pressed, cursor.dims,
+      [&](uint32_t id) {  // sub_82543010(id, gain 1.0), as the original's sounds
+        const uint32_t gain_bits = SelectBe32(base, sel::kSoundGain);
+        float gain = 0;
+        std::memcpy(&gain, &gain_bits, sizeof gain);
+        ctx.r3.u64 = id;
+        ctx.f1.f64 = double(gain);
+        sub_82543010(ctx, base);
+        ctx.lr = saved_lr;
+      },
+      [&] {  // sub_82526CF0(struct, 0): the preview (the lookup hook shows Fold(cursor, u, U) while open, else 0)
+        ctx.r3.u64 = s;
+        ctx.r4.u64 = 0;
+        sub_82526CF0(ctx, base);
+        ctx.lr = saved_lr;
+      },
+      [&](int variant) {  // sub_82525848(context at entry, struct, variant); lr left as the hook's entry lr (no site)
+        ctx.r3.u64 = r4;
+        ctx.r4.u64 = s;
+        ctx.r5.u64 = uint64_t(int64_t(variant));
+        sub_82525848(ctx, base);
+        ctx.lr = saved_lr;
+      });
+}
+
+// sub_825249A0(r4 = select struct): the select screen's start, once per struct (Task 8, ruling Q8.3): that player's list
+// state is reset (a timeout, the fight's start or a lobby exit can leave the screen with a list open).
+REX_HOOK_RAW(sub_825249A0) {
+  if (!sel::AnyOutfits()) return __imp__sub_825249A0(ctx, base);
+  sel::ResetPlayer(sel::LivePlayers(), sel::PlayerIndex(ctx.r4.u32));
+  __imp__sub_825249A0(ctx, base);
+}
+
+// sub_82524D78(r4 = context, r5 = select struct): state 1, character select (Task 8, ruling Q8.3): B, un-ready and the
+// tag partner's pick come back here, so that player's list state is reset.
+REX_HOOK_RAW(sub_82524D78) {
+  if (!sel::AnyOutfits()) return __imp__sub_82524D78(ctx, base);
+  sel::ResetPlayer(sel::LivePlayers(), sel::PlayerIndex(ctx.r5.u32));
+  __imp__sub_82524D78(ctx, base);
 }
 
 // sub_82525848(r3 = context, r4 = select struct, r5 = variant): the commit. Clears that player's open list on every

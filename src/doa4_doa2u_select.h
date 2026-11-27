@@ -52,6 +52,10 @@ inline constexpr std::array<uint32_t, 9> kConfirmSites{0x8252533C, 0x82525370, 0
 inline constexpr uint32_t kPreviewLookup = 0x82526D90;  // return address of sub_82526CF0's call of sub_82526B78
 inline constexpr uint32_t kConfirmSound = 60;            // sub_82543010(r3 = 60, f1 = float at kSoundGain)
 inline constexpr uint32_t kSoundGain = 0x8204FE70;
+// Task 8: the second list's buttons and sounds. B / Back: the original's own test `andi. r10,r11,544` (.19:36169).
+inline constexpr uint32_t kBack = 0x220;
+inline constexpr uint32_t kMoveSound = 9;   // the cursor branch's sound (.19:35771-35801)
+inline constexpr uint32_t kCloseSound = 5;  // B / Back's sound (.19:36161-36196)
 
 // ---- The decode.
 // The first confirm button pressed, in the original's test order A, X, Y, Start: its underwear index 0..3; nullopt when
@@ -126,6 +130,26 @@ enum class SelectStep { kOriginal, kOpened, kConsumed };
 // direction_step is called only on that last test.
 SelectStep OnSelect(Players& players, const SelectFrame& frame, const std::function<bool()>& direction_step,
                     const std::function<void()>& original, const std::function<void()>& opened);
+
+// ---- The second list (DOA2U phase 2 Task 8, rulings Q8.2 / Q8.3).
+// One frame of an open list, called by the sub_82525200 hook when OnSelect returns kConsumed. `step` is
+// sub_82537270(word at struct+24) of this frame (-1 up, +1 down, 0 none: the game's own 20/5 repeat), `pressed` the pad
+// record's pressed word, `dims` the cursor costume's (it is Player.costume while the list is open). In the original's
+// order, one action per frame:
+// - dims null or dims->rows <= 1 (cannot happen while the registry is fixed): open = false, nothing called, kDropped;
+// - a non-zero step: cursor = (cursor + step) mod R (wraps both ways), then sound(kMoveSound), then preview() (the
+//   preview reads the new cursor through PreviewSubstitute): kMoved;
+// - else A: commit(Fold(cursor, underwear, U)), then sound(kConfirmSound): kCommitted. `open` stays as it is: the commit
+//   hook's CommitDecision clears it (the hook's call keeps the dispatcher's lr, no confirm site: r5 passes through);
+// - else B / Back (kBack): open = false, then sound(kCloseSound), then preview() (variant 0 again): kClosed;
+// - else (X, Y, Start or nothing): nothing, kNothing.
+// Player.costume, underwear and the costume list's cursor are never changed here.
+enum class ListStep { kNothing, kMoved, kCommitted, kClosed, kDropped };
+ListStep OnOpenList(Player& p, int step, uint32_t pressed, const Dims* dims, const std::function<void(uint32_t)>& sound,
+                    const std::function<void()>& preview, const std::function<void(int)>& commit);
+// Player `player` (0..3, else nothing) back to Player{} (closed, cursor 0, underwear 0). Called at the entry of
+// sub_825249A0 (the screen's start, per struct) and of sub_82524D78 (state 1, character select) for its struct.
+void ResetPlayer(Players& players, int player);
 
 // The preview's variant (ruling Q7.6): Fold(cursor, underwear, U) while the list is open, else 0.
 int PreviewVariant(const Player& player, const Dims& dims);

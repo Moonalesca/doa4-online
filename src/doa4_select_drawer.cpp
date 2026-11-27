@@ -27,6 +27,18 @@
 // call per player per frame, the four players one after another); each element is one relaxed atomic, read once and
 // written once per call: a stale value can only give another valid window (First pulls any previous_first back inside
 // the count), so no lock and no ordering are needed (task report, C115).
+//
+// The DOA2U second list (DOA2U phase 2 plan Task 8, rulings Q8.1 / Q8.5): while the player of this select struct has a
+// list open (doa2u_select::LivePlayers()[PlayerIndex(struct)].open, the cursor costume an outfit of R > 1 rows), Begin
+// takes the list's rows 0 .. R - 1 (select_window::ListWindow), so the loop's index is the list's row and each row is
+// drawn as costume r is (route 2: "COS. r+1", or the game's id r under kGameIds). The list keeps its own previous_first
+// (g_list_previous, same atomics rule), and g_previous is neither read nor written while it is open, so after B the
+// costume rows are where they were. The copy's highlight compares with the costume cursor (struct +44), so for list rows
+// DrawRow writes the scale (+24 / +28: 1.0 / 0.8, the floats at 0x8204FE70 / 0x82050424) and the alpha byte (+32: 255 /
+// 127) of the draw struct itself from ListWindow's highlight row, before any sub_823BB470 call. The copy's lines stay
+// as they were. Player is read here on the drawer's thread, which C115 argues is the guest main thread, the hooks'
+// ("main thread only", doa4_doa2u_select.h). Not covered by a host test (no runner builds this file): ListWindow and
+// RowSprites are (tests/host/select_window_host_test.cpp).
 
 #include <array>
 #include <atomic>
@@ -38,22 +50,44 @@
 #include <rex/ppc/context.h>
 
 #include "doa4_costumes.h"
+#include "doa4_doa2u_select.h"
+#include "doa4_guest.h"
 #include "doa4_select_window.h"
 #include "doa4_suits_labels.h"
 #include "generated/default/dead_or_alive_4_init.h"
 
 namespace {
 namespace sw = doa4::select_window;
+namespace sel = doa4::doa2u_select;
 
 constexpr uint32_t kPosition = 0x8309A2A8;  // the position block: +0 x, +4 y, +24 / +28 its scale (r30 of the body)
+constexpr uint32_t kScaleOn = 0x8204FE70;   // 1.0: the highlighted row's scale (f31 of the body)
+constexpr uint32_t kScaleOff = 0x82050424;  // 0.8: every other row's (f30 of the body)
 
 std::array<std::atomic<uint32_t>, doa4::costumes::kCountCopyPlayers> g_previous{};
+std::array<std::atomic<uint32_t>, doa4::costumes::kCountCopyPlayers> g_list_previous{};
 
 struct Window {
   sw::Mode mode = sw::Mode::kGameIds;
   const doa4::labels::DigitInk* ink = nullptr;
   uint32_t first = 0, end = 0;
+  bool list = false;       // the rows are the DOA2U second list's
+  uint32_t highlight = 0;  // with `list`: the row drawn at alpha 255 / scale 1.0
 };
+
+// The rows of the open DOA2U list of select struct `select` (R > 1), or 0 when none is open.
+uint32_t OpenListRows(uint8_t* base, uint32_t select, uint32_t& cursor) {
+  const int index = sel::PlayerIndex(select);
+  if (index < 0) return 0;
+  const sel::Player& p = sel::LivePlayers()[size_t(index)];
+  if (!p.open) return 0;
+  const uint32_t character = rex::memory::load<uint8_t>(base + select + sel::kCharacterOffset);
+  const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; }, {}};
+  const sel::Dims* dims = sel::DimsAt(guest, int(character), p.costume);
+  if (dims == nullptr || dims->rows <= 1) return 0;
+  cursor = uint32_t(p.cursor);
+  return uint32_t(dims->rows);
+}
 
 float LoadFloat(uint8_t* base, uint32_t address) {
   const uint32_t bits = rex::memory::load_and_swap<uint32_t>(base + address);
@@ -75,10 +109,19 @@ uint32_t Begin(PPCContext& __restrict ctx, uint8_t* base, Window& window) {
   const uint32_t cursor = rex::memory::load_and_swap<uint32_t>(base + select + 44);
   const uint32_t count = ctx.r25.u32;
   const bool known = player < g_previous.size();
-  const uint32_t previous = known ? g_previous[player].load(std::memory_order_relaxed) : 0;
-  window.first = sw::First(cursor, count, previous);
-  window.end = sw::End(window.first, count);
-  if (known) g_previous[player].store(window.first, std::memory_order_relaxed);
+  uint32_t list_cursor = 0;
+  const uint32_t rows = OpenListRows(base, select, list_cursor);
+  const bool open = rows > 0;
+  // Only the previous_first of the rows drawn is read and stored (ListWindow keeps the other one as it was).
+  const uint32_t previous = (known && !open) ? g_previous[player].load(std::memory_order_relaxed) : 0;
+  const uint32_t list_previous = (known && open) ? g_list_previous[player].load(std::memory_order_relaxed) : 0;
+  const sw::ListView view = sw::ListWindow(open, list_cursor, rows, list_previous, cursor, count, previous);
+  window.first = view.first;
+  window.end = view.end;
+  window.list = view.row_is_list;
+  window.highlight = view.highlight;
+  if (known && open) g_list_previous[player].store(view.list_previous, std::memory_order_relaxed);
+  if (known && !open) g_previous[player].store(view.costume_previous, std::memory_order_relaxed);
   return window.first;
 }
 
@@ -87,6 +130,13 @@ uint32_t Begin(PPCContext& __restrict ctx, uint8_t* base, Window& window) {
 void DrawRow(PPCContext& __restrict ctx, uint8_t* base, const Window& window) {
   const uint32_t costume = ctx.r31.u32;
   const uint32_t draw = ctx.r3.u32;
+  if (window.list) {  // the list's highlight in place of the copy's (struct +44) one
+    const bool on = costume == window.highlight;
+    const float scale = LoadFloat(base, on ? kScaleOn : kScaleOff);
+    StoreFloat(base, draw + 24, scale);
+    StoreFloat(base, draw + 28, scale);
+    rex::memory::store<uint8_t>(base + draw + 32, on ? 255 : 127);
+  }
   if (window.mode == sw::Mode::kGameIds) {
     if (sw::GameId(costume)) sub_823BB470(ctx, base);
     return;
@@ -95,7 +145,7 @@ void DrawRow(PPCContext& __restrict ctx, uint8_t* base, const Window& window) {
   const float sx = LoadFloat(base, draw + 24) * LoadFloat(base, kPosition + 24);
   const float sy = LoadFloat(base, draw + 28) * LoadFloat(base, kPosition + 28);
   const uint32_t id = rex::memory::load_and_swap<uint32_t>(base + draw + 4);
-  const sw::Row row = sw::PlaceRow(costume, x, y, sx, sy, window.mode == sw::Mode::kButtonDigits ? window.ink : nullptr);
+  const sw::Row row = sw::RowSprites(costume, window.mode, x, y, sx, sy, window.ink);
   const uint64_t lr = ctx.lr;
   for (uint32_t k = 0; k < row.count; ++k) {
     StoreFloat(base, kPosition + 0, row.sprites[k].x);

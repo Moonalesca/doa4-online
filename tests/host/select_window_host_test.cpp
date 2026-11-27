@@ -586,7 +586,72 @@ static void WriteTable(const char* path) {
   std::printf("sprite table written to %s\n", path);
 }
 
+// ---- The DOA2U second list (DOA2U phase 2 plan Task 8, rulings Q8.1 / Q8.5): ListWindow and RowSprites.
+
+static bool SameRow(const sw::Row& a, const sw::Row& b) {
+  if (a.count != b.count) return false;
+  for (uint32_t k = 0; k < a.count; ++k) {
+    if (!(a.sprites[k] == b.sprites[k])) return false;
+  }
+  return true;
+}
+
+static void TestSecondList() {
+  std::printf("group second_list_rows_count\n");  // open: R rows from 0, the highlight on the list's cursor
+  {
+    const sw::ListView v = sw::ListWindow(true, 2, 4, 0, 40, 60, 30);
+    CHECK(v.row_is_list && v.first == 0 && v.end == 4 && v.highlight == 2);  // the costume window gives 30 .. 45, 40
+    CHECK(v.costume_previous == 30 && v.list_previous == 0);
+    const sw::ListView c = sw::ListWindow(false, 2, 4, 0, 40, 60, 30);  // closed: the costume window as before
+    CHECK(!c.row_is_list && c.first == 30 && c.end == 45 && c.highlight == 40);
+    CHECK(c.costume_previous == 30 && c.list_previous == 0);
+    const sw::ListView r16 = sw::ListWindow(true, 0, 16, 0, 3, 5, 0);  // 16 rows: a window of 15 (kMaxRows 16 > kRows)
+    CHECK(r16.row_is_list && r16.first == 0 && r16.end == 15 && r16.highlight == 0);
+  }
+  std::printf("group second_list_wraps_window\n");  // R 16: the window follows a wrap both ways
+  {
+    const sw::ListView a = sw::ListWindow(true, 15, 16, 0, 3, 5, 0);  // up from 0 to R - 1
+    CHECK(a.first == 1 && a.end == 16 && a.highlight == 15 && a.list_previous == 1);
+    const sw::ListView b = sw::ListWindow(true, 0, 16, a.list_previous, 3, 5, 0);  // down from R - 1 to 0
+    CHECK(b.first == 0 && b.end == 15 && b.highlight == 0 && b.list_previous == 0);
+  }
+  std::printf("group b_returns_cursor_unchanged\n");  // S1: open, moves, B: the costume window where it was (30)
+  {
+    uint32_t cp = 30, lp = 0;
+    const sw::ListView before = sw::ListWindow(false, 0, 16, lp, 40, 60, cp);
+    CHECK(before.first == 30 && before.highlight == 40);
+    cp = before.costume_previous;
+    lp = before.list_previous;
+    for (uint32_t cursor : {0u, 15u, 14u}) {  // the list's window moves to first 1
+      const sw::ListView v = sw::ListWindow(true, cursor, 16, lp, 40, 60, cp);
+      CHECK(v.row_is_list && v.costume_previous == 30);
+      cp = v.costume_previous;
+      lp = v.list_previous;
+    }
+    CHECK(lp == 1);
+    const sw::ListView after = sw::ListWindow(false, 14, 16, lp, 40, 60, cp);  // B: a shared previous gives 26
+    CHECK(!after.row_is_list && after.first == 30 && after.end == 45 && after.highlight == 40);
+    CHECK(after.list_previous == 1);
+  }
+  std::printf("group second_list_row_is_place_row\n");  // Q8.1 route 2: row r is drawn as costume r (COS. r+1)
+  {
+    for (uint32_t r : {0u, 3u, 15u}) {
+      for (float s : {1.0f, 0.8f}) {
+        CHECK(SameRow(sw::RowSprites(r, sw::Mode::kButtonDigits, 75.0f, 156.0f, s, s, &kInk),
+                      sw::PlaceRow(r, 75.0f, 156.0f, s, s, &kInk)));
+        CHECK(SameRow(sw::RowSprites(r, sw::Mode::kBlankCell, 75.0f, 156.0f, s, s, &kInk),
+                      sw::PlaceRow(r, 75.0f, 156.0f, s, s, nullptr)));
+      }
+      const sw::Row g = sw::RowSprites(r, sw::Mode::kGameIds, 650.0f, 181.0f, 1.0f, 1.0f, &kInk);
+      CHECK(g.count == 1 && g.sprites[0] == (sw::Sprite{*sw::GameId(r), 650.0f, 181.0f}));
+    }
+    CHECK(sw::RowSprites(74, sw::Mode::kGameIds, 0.0f, 0.0f, 1.0f, 1.0f, nullptr).count == 0);  // past sheet 6's table
+    CHECK(!SameRow(sw::PlaceRow(3, 75.0f, 156.0f, 1.0f, 1.0f, &kInk), sw::PlaceRow(4, 75.0f, 156.0f, 1.0f, 1.0f, &kInk)));
+  }
+}
+
 int main() {
+  TestSecondList();
   TestWalks();
   TestFirstEdges();
   TestEnd();

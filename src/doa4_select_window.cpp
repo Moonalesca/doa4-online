@@ -106,4 +106,41 @@ Row PlaceRow(uint32_t costume, float x, float y, float sx, float sy, const label
   return row;
 }
 
+Row RowSprites(uint32_t row, Mode mode, float x, float y, float sx, float sy, const labels::DigitInk* ink) {
+  switch (mode) {
+    case Mode::kButtonDigits:
+      return PlaceRow(row, x, y, sx, sy, ink);
+    case Mode::kBlankCell:
+      return PlaceRow(row, x, y, sx, sy, nullptr);
+    case Mode::kGameIds:
+      break;
+  }
+  Row out;
+  if (const std::optional<uint32_t> id = GameId(row)) {
+    out.sprites[0] = {*id, x, y};
+    out.count = 1;
+  }
+  return out;
+}
+
+ListView ListWindow(bool open, uint32_t list_cursor, uint32_t R, uint32_t list_previous, uint32_t costume_cursor,
+                    uint32_t count, uint32_t costume_previous) {
+  ListView v;
+  if (open && R > 0) {
+    v.first = First(list_cursor, R, list_previous);
+    v.end = End(v.first, R);
+    v.highlight = list_cursor;
+    v.row_is_list = true;
+    v.costume_previous = costume_previous;
+    v.list_previous = v.first;
+    return v;
+  }
+  v.first = First(costume_cursor, count, costume_previous);
+  v.end = End(v.first, count);
+  v.highlight = costume_cursor;
+  v.costume_previous = v.first;
+  v.list_previous = list_previous;
+  return v;
+}
+
 }  // namespace doa4::select_window

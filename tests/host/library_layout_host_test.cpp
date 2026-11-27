@@ -1146,7 +1146,30 @@ static void TestStartUpLines() {
   CHECK(f1.Format2Line(0).empty() && f1.GrowRefusal(7) == "chrone.afs has 7 entries; 8 more would pass 65536");
 }
 
+// retail_row_on_empty_head_list_no_part (DOA2U phase 2 Task 8, carried Task 4 N2): TableRows' kRetail branch with
+// `retail:0` on a character with no heads (CheckOutfit accepts it, doa4_library.cpp ~:686): the record has no part
+// (0xFFFF, 0xFFFF), for retail 0 and 1 alike; the same rows on character 3 (two heads) take heads 0 and 1.
+static void TestRetailRowOnEmptyHeadListNoPart() {
+  std::printf("group: retail_row_on_empty_head_list_no_part\n");
+  const lib::CheckedOutfit r4 = HoldOutfit(4, "R4", "d", {Pair("q4", 920)}, {RetailRow(0), RetailRow(1)});
+  const lib::CheckedOutfit r3 = HoldOutfit(3, "R3", "d", {Pair("q3", 940)}, {RetailRow(0), RetailRow(1)});
+  const Layout l = lib::Order({}, {}, {r4, r3});
+  const std::vector<Extra> rows = l.TableRows(TestHeads);
+  const Extra* x4 = nullptr;
+  const Extra* x3 = nullptr;
+  for (const Extra& x : rows) {
+    if (x.character == 4) x4 = &x;
+    if (x.character == 3) x3 = &x;
+  }
+  CHECK(x4 != nullptr && x4->records.size() == 2);
+  CHECK(x4 != nullptr && x4->records.size() == 2 && x4->records[0].part_tpr == 0xFFFF && x4->records[0].part_cat == 0xFFFF);
+  CHECK(x4 != nullptr && x4->records.size() == 2 && x4->records[1].part_tpr == 0xFFFF && x4->records[1].part_cat == 0xFFFF);
+  CHECK(x3 != nullptr && x3->records.size() == 2 && x3->records[0].part_tpr == 100 && x3->records[0].part_cat == 101);
+  CHECK(x3 != nullptr && x3->records.size() == 2 && x3->records[1].part_tpr == 102 && x3->records[1].part_cat == 103);
+}
+
 int main() {
+  TestRetailRowOnEmptyHeadListNoPart();
   TestDoa2uSourceBeforeSuits();
   TestPackageList();
   TestPackageRefusals();

@@ -279,6 +279,137 @@ int main() {
     CHECK(!sel::Variant0Model(bytes, 25, 0).has_value());
     sel::ClearOutfits();
   }
+  // ---- Task 8: the second list (OnOpenList, ResetPlayer). Each call's callables record into one event list: the sound
+  // id, the preview with the player's cursor / open and the variant the preview's lookup hook would show at that moment
+  // (PreviewSubstitute, costume 4), the commit's variant.
+  struct Event {
+    char kind = 0;  // 's' sound, 'p' preview, 'c' commit
+    int value = 0;  // sound id, previewed variant (-1 = pass through), committed variant
+    int cursor = -1;
+    bool open = false;
+    bool operator==(const Event&) const = default;
+  };
+  using Events = std::vector<Event>;
+  const auto List = [](sel::Player& p, int step, uint32_t pressed, const Dims* d, Events& ev) {
+    return sel::OnOpenList(
+        p, step, pressed, d, [&](uint32_t id) { ev.push_back({'s', int(id), p.cursor, p.open}); },
+        [&] {
+          const std::optional<int> v = sel::PreviewSubstitute(sel::kPreviewLookup, &p, 4, d);
+          ev.push_back({'p', v ? *v : -1, p.cursor, p.open});
+        },
+        [&](int variant) { ev.push_back({'c', variant, p.cursor, p.open}); });
+  };
+  {
+    Group("list_up_down_moves_and_previews");  // Q8.2: sound 9 then the preview of the NEW row, once per move (S3)
+    sel::Player p{true, 0, 1, 4};
+    Events ev;
+    CHECK(List(p, +1, 0, &u2r3, ev) == sel::ListStep::kMoved);
+    CHECK(p.cursor == 1 && p.open && p.underwear == 1 && p.costume == 4);
+    CHECK(ev == (Events{{'s', 9, 1, true}, {'p', 3, 1, true}}));  // Fold(1, 1, 2); a preview before the move shows 1
+    CHECK(List(p, +1, 0, &u2r3, ev) == sel::ListStep::kMoved);
+    CHECK(List(p, -1, 0, &u2r3, ev) == sel::ListStep::kMoved);
+    CHECK(p.cursor == 1 && ev.size() == 6 && ev[3] == (Event{'p', 5, 2, true}) && ev[5] == (Event{'p', 3, 1, true}));
+    Events none;
+    CHECK(List(p, 0, 0, &u2r3, none) == sel::ListStep::kNothing);  // no step, nothing pressed: no call
+    CHECK(none.empty() && p.cursor == 1 && p.open);
+    Events first;  // N4: a step wins over A and B pressed in the same frame
+    CHECK(List(p, +1, sel::kA | sel::kBack, &u2r3, first) == sel::ListStep::kMoved);
+    CHECK(first == (Events{{'s', 9, 2, true}, {'p', 5, 2, true}}) && p.open);
+  }
+  {
+    Group("second_list_wraps");  // Q8.2: (cursor + step) mod R both ways, at R 3 and 16
+    sel::Player p{true, 2, 0, 4};
+    Events ev;
+    CHECK(List(p, +1, 0, &u2r3, ev) == sel::ListStep::kMoved && p.cursor == 0);  // a clamp keeps 2
+    CHECK(List(p, -1, 0, &u2r3, ev) == sel::ListStep::kMoved && p.cursor == 2);  // a clamp keeps 0
+    CHECK(ev.size() == 4 && ev[1] == (Event{'p', 0, 0, true}) && ev[3] == (Event{'p', 4, 2, true}));
+    const Dims u1r16{1, 16};
+    sel::Player q{true, 15, 0, 4};
+    CHECK(List(q, +1, 0, &u1r16, ev) == sel::ListStep::kMoved && q.cursor == 0);
+    CHECK(List(q, -1, 0, &u1r16, ev) == sel::ListStep::kMoved && q.cursor == 15);
+    CHECK(List(q, -1, 0, &u1r16, ev) == sel::ListStep::kMoved && q.cursor == 14);
+  }
+  {
+    Group("list_a_commits_fold");  // Q8.2: commit(Fold(cursor, u, U)) then sound 60; no preview; open left to the commit
+    sel::Players players{};
+    players[2] = {true, 2, 1, 4};
+    Events ev;
+    CHECK(List(players[2], 0, sel::kA, &u2r3, ev) == sel::ListStep::kCommitted);
+    CHECK(ev == (Events{{'c', 5, 2, true}, {'s', 60, 2, true}}));  // Fold(2, 1, 2) = 5; Fold(0, 1, 2) gives 1
+    CHECK(players[2].open && players[2].cursor == 2 && players[2].underwear == 1 && players[2].costume == 4);
+    Events both;  // N4: A wins over B
+    CHECK(List(players[2], 0, sel::kA | sel::kBack, &u2r3, both) == sel::ListStep::kCommitted);
+    CHECK(both.size() == 2 && both[0].kind == 'c' && both[1] == (Event{'s', 60, 2, true}));
+    // S4: the hook's own sub_82525848 call keeps the dispatcher's lr (no confirm site): r5 = Fold passes through, and
+    // the commit hook clears the list.
+    CHECK(!sel::CommitDecision(players, 2, 0x82524700, 5, &u2r3).has_value());
+    CHECK(!players[2].open);
+  }
+  {
+    Group("list_b_closes");  // Q8.2: open = false BEFORE sound 5 and the preview (variant 0: pass through) (S3)
+    for (uint32_t b : {0x20u, 0x200u, 0x220u}) {
+      sel::Player p{true, 2, 1, 4};
+      Events ev;
+      CHECK(List(p, 0, b, &u2r3, ev) == sel::ListStep::kClosed);
+      CHECK(ev == (Events{{'s', 5, 2, false}, {'p', -1, 2, false}}));  // a preview while open shows 5
+      CHECK(!p.open && p.costume == 4 && p.underwear == 1);
+    }
+  }
+  {
+    Group("list_xys_ignored");  // S5: X, Y, Start while open: nothing
+    for (uint32_t b : {sel::kX, sel::kY, sel::kStart, sel::kX | sel::kY | sel::kStart}) {
+      sel::Player p{true, 1, 2, 4};
+      Events ev;
+      CHECK(List(p, 0, b, &u4r2, ev) == sel::ListStep::kNothing);
+      CHECK(ev.empty() && p.open && p.cursor == 1 && p.underwear == 2 && p.costume == 4);
+    }
+  }
+  {
+    Group("list_dims_gone_drops");  // S2: no Dims or R <= 1 while open: closed, no call
+    sel::Player p{true, 1, 1, 4};
+    Events ev;
+    CHECK(List(p, +1, sel::kA, nullptr, ev) == sel::ListStep::kDropped);
+    CHECK(!p.open && ev.empty());
+    sel::Player q{true, 0, 1, 4};
+    CHECK(List(q, +1, 0, &u2r1, ev) == sel::ListStep::kDropped);
+    CHECK(!q.open && ev.empty() && q.cursor == 0);
+  }
+  {
+    Group("b_returns_cursor_unchanged");  // after B the costume list's input is the original's, the outfit unchanged
+    sel::Players players{};
+    Counts n;
+    CHECK(Frame(players, {1, 4, sel::kX, &u2r3}, n) == sel::SelectStep::kOpened);
+    Events ev;
+    CHECK(List(players[1], +1, 0, &u2r3, ev) == sel::ListStep::kMoved);
+    CHECK(List(players[1], 0, 0x20, &u2r3, ev) == sel::ListStep::kClosed);
+    CHECK(players[1].costume == 4 && !players[1].open);
+    CHECK(Frame(players, {1, 4, 0, &u2r3}, n) == sel::SelectStep::kOriginal);  // the costume list again
+    CHECK(n.original == 1 && n.opened == 1);
+    CHECK(Frame(players, {1, 4, sel::kA, &u2r3}, n) == sel::SelectStep::kOpened);  // reopened by A: underwear 0, row 0
+    CHECK(players[1].open && players[1].cursor == 0 && players[1].underwear == 0 && players[1].costume == 4);
+  }
+  {
+    Group("state_resets_on_leave");  // Q8.3: the opener never commits or presses B; the screen starts again
+    sel::Players players{};
+    Counts n0, n1;
+    CHECK(Frame(players, {0, 4, sel::kY, &u4r2}, n0) == sel::SelectStep::kOpened);
+    Events ev;
+    CHECK(List(players[0], +1, 0, &u4r2, ev) == sel::ListStep::kMoved);
+    CHECK(Frame(players, {1, 2, sel::kA, nullptr}, n1) == sel::SelectStep::kOriginal);  // the other player's route
+    CHECK(players[0].open && players[0].cursor == 1 && players[0].underwear == 2);
+    for (int s = 0; s < sel::kPlayers; ++s) sel::ResetPlayer(players, s);  // sub_825249A0, once per struct
+    CHECK(!players[0].open && players[0].cursor == 0 && players[0].underwear == 0);
+    CHECK(Frame(players, {0, 4, 0, &u4r2}, n0) == sel::SelectStep::kOriginal);  // pass-through
+    CHECK(n0.original == 1 && n0.opened == 1);
+    // sub_82524D78 (state 1) resets only its own struct's player; out-of-range players change nothing
+    players[2] = {true, 1, 1, 6};
+    players[3] = {true, 1, 3, 7};
+    sel::ResetPlayer(players, 3);
+    sel::ResetPlayer(players, -1);
+    sel::ResetPlayer(players, 4);
+    CHECK(!players[3].open && players[3].cursor == 0 && players[3].underwear == 0);
+    CHECK(players[2].open && players[2].cursor == 1 && players[2].underwear == 1 && players[2].costume == 6);
+  }
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

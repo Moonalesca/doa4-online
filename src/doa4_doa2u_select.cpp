@@ -124,6 +124,38 @@ SelectStep OnSelect(Players& players, const SelectFrame& frame, const std::funct
   return SelectStep::kOriginal;
 }
 
+ListStep OnOpenList(Player& p, int step, uint32_t pressed, const Dims* dims, const std::function<void(uint32_t)>& sound,
+                    const std::function<void()>& preview, const std::function<void(int)>& commit) {
+  if (!p.open) return ListStep::kNothing;
+  if (dims == nullptr || dims->rows <= 1) {
+    p.open = false;
+    return ListStep::kDropped;
+  }
+  const int R = dims->rows;
+  if (step != 0) {
+    p.cursor = ((p.cursor + step) % R + R) % R;
+    sound(kMoveSound);
+    preview();
+    return ListStep::kMoved;
+  }
+  if (pressed & kA) {
+    commit(Fold(p.cursor, p.underwear, dims->underwear));
+    sound(kConfirmSound);
+    return ListStep::kCommitted;
+  }
+  if (pressed & kBack) {
+    p.open = false;
+    sound(kCloseSound);
+    preview();
+    return ListStep::kClosed;
+  }
+  return ListStep::kNothing;
+}
+
+void ResetPlayer(Players& players, int player) {
+  if (player >= 0 && player < kPlayers) players[size_t(player)] = Player{};
+}
+
 int PreviewVariant(const Player& player, const Dims& dims) {
   return player.open ? Fold(player.cursor, player.underwear, dims.underwear) : 0;
 }

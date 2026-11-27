@@ -570,6 +570,8 @@ DOA2U_TEST_IMP(sub_82783700)
 DOA2U_TEST_IMP(sub_82525200)
 DOA2U_TEST_IMP(sub_82525848)
 DOA2U_TEST_IMP(sub_82526B78)
+DOA2U_TEST_IMP(sub_825249A0)  // Task 8's reset hooks (no case drives them either)
+DOA2U_TEST_IMP(sub_82524D78)
 extern "C" REX_FUNC(sub_82526CF0) { (void)base; Note("guest sub_82526CF0", ctx.r3.u32); }
 extern "C" REX_FUNC(sub_82537270) { (void)base; Note("guest sub_82537270", ctx.r3.u32); }
 extern "C" REX_FUNC(sub_82543010) { (void)base; Note("guest sub_82543010", ctx.r3.u32); }

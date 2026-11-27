@@ -104,4 +104,26 @@ struct Row {
 // widths. Without `ink` the button record 204 alone at (x, y) (it shows the blank cell).
 Row PlaceRow(uint32_t costume, float x, float y, float sx, float sy, const labels::DigitInk* ink);
 
+// ---- The DOA2U second list (DOA2U phase 2 plan Task 8, rulings Q8.1 / Q8.5): while a player's list of R parts rows is
+// open, the drawer draws the list's R rows in the costume list's window instead of the costume rows.
+//
+// The row of index r as the drawer draws it in `mode` (the list's rows are numbered like costumes, route 2: row r reads
+// "COS. r+1"): kButtonDigits: PlaceRow(r, ..., ink); kBlankCell: PlaceRow(r, ..., nullptr); kGameIds: GameId(r) alone at
+// (x, y), or no sprite past it.
+Row RowSprites(uint32_t row, Mode mode, float x, float y, float sx, float sy, const labels::DigitInk* ink);
+
+// What one drawer call draws. Open (a list of R > 0 rows): the rows first .. end - 1 of the list, the highlight (alpha
+// 255, scale 1.0) on list_cursor, the list's previous_first updated; the costume window's previous_first is neither read
+// nor changed (so after B the costume list shows the window it showed before the open). Closed: the costume window as
+// before Task 8 (First / End over count with costume_previous; highlight = costume_cursor) and the list's previous kept.
+struct ListView {
+  uint32_t first = 0, end = 0;
+  uint32_t highlight = 0;          // the row index drawn at alpha 255 / scale 1.0
+  bool row_is_list = false;        // the rows are the list's (the drawer then sets the highlight itself)
+  uint32_t costume_previous = 0;   // the next call's costume previous_first
+  uint32_t list_previous = 0;      // the next call's list previous_first
+};
+ListView ListWindow(bool open, uint32_t list_cursor, uint32_t R, uint32_t list_previous, uint32_t costume_cursor,
+                    uint32_t count, uint32_t costume_previous);
+
 }  // namespace doa4::select_window
