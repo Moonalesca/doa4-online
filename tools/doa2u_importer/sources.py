@@ -231,11 +231,20 @@ def check_doa2u(folder, work_dir, xbe_sha256=None, span_table=None, restore=None
     temp = target + ".tmp%d" % os.getpid()
 
     def undo():
-        """Leave work_dir as it was: the temp file goes, and so does a work_dir this call created."""
-        if os.path.exists(temp):
-            os.remove(temp)
-        if created and os.path.isdir(work_dir):
-            os.rmdir(work_dir)
+        """Leave work_dir as it was: the temp file goes, and so does a work_dir this call created. Never raises: a
+        cleanup failure comes back as text for the refusal (fix round 2, d2)."""
+        problems = []
+        try:
+            if os.path.exists(temp):
+                os.remove(temp)
+        except OSError as e:
+            problems.append("the temp file %s could not be removed (%s)" % (temp, e))
+        try:
+            if created and os.path.isdir(work_dir):
+                os.rmdir(work_dir)
+        except OSError as e:
+            problems.append("the work folder %s could not be removed (%s)" % (work_dir, e))
+        return "; also " + "; ".join(problems) if problems else ""
 
     try:
         os.makedirs(work_dir, exist_ok=True)
@@ -247,19 +256,19 @@ def check_doa2u(folder, work_dir, xbe_sha256=None, span_table=None, restore=None
         with open(temp, "rb") as f:
             copy = f.read()
     except OSError as e:
-        undo()
-        raise ImportRefused(target, "could not write the restored copy (%s)" % e)
-    undo()
+        left = undo()
+        raise ImportRefused(target, "could not write the restored copy (%s)%s" % (e, left))
+    left = undo()
     if span_table is None:
         span_table = load_data("xbe_spans.json")["spans"]
     name = first_differing_span(copy, span_table)
     if name is None:
-        raise ImportRefused(xbe, "differs from the supported DOA2U build outside the named fields")
+        raise ImportRefused(xbe, "differs from the supported DOA2U build outside the named fields" + left)
     m = re.match(r"section (\d+)$", name)
     if m:  # the table holds 'section <i>'; the name comes from the player's own file
         names = {i: nm for i, nm, _, _, _, _ in sections(copy)}
         name = "section %s %s" % (m.group(1), names.get(int(m.group(1)), "?"))
-    raise ImportRefused(xbe, "differs from the supported DOA2U build in " + name)
+    raise ImportRefused(xbe, "differs from the supported DOA2U build in " + name + left)
 
 
 def _norm(path):

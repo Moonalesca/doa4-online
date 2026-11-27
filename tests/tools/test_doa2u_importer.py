@@ -19,6 +19,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if ROOT not in sys.path:
@@ -297,6 +298,16 @@ class XexTests(TempCase):
         self.refused(build_xex(PARTS, sec_off=0x1000 - 0x148), "session key truncated")    # +0x150 past pe_off
         self.refused(build_xex(PARTS)[:-0x30], "body truncated", [(BASE + 0xA8, 0x50)])    # block 3 past the body
 
+    def test_xex_option_table_past_header_refused(self):
+        # fix round 2 (m2): nopt walks the optional-header table past pe_off inside the file; the struct.error catch
+        # answers, by its exact text (the PE-offset refusal shares the prefix)
+        data = bytearray(build_xex(PARTS))
+        struct.pack_into(">I", data, 0x14, 0x200)  # 0x18 + 8 * 0x200 = 0x1018 > pe_off 0x1000
+        path = self.write("r/default.xex", bytes(data))
+        with self.assertRaises(ImportRefused) as cm:
+            xex.read_ranges(path, [(BASE, 4)])
+        self.assertEqual(cm.exception.reason, "XEX2 header truncated")
+
 
 class AfsTests(TempCase):
     def test_afs_entry_read(self):
@@ -326,6 +337,12 @@ class AfsTests(TempCase):
         with self.assertRaises(ImportRefused) as cm:
             afs.read_entry(path, 1, max_size=0x8FF)
         self.assertIn("entry 1 is 0x900 bytes, expected 0x8FF", cm.exception.reason)
+
+    def test_afs_entry_table_truncated_refused(self):  # fix round 2 (d3): count larger than the table
+        path = self.write("table.afs", b"AFS\0" + struct.pack("<I", 5) + struct.pack("<II", 0x10, 4))
+        with self.assertRaises(ImportRefused) as cm:
+            afs.read_entry(path, 3)
+        self.assertIn("entry table truncated at entry 3", cm.exception.reason)
 
 
 class TemplateTests(TempCase):
@@ -565,6 +582,22 @@ class Doa2uTests(TempCase):
             self.check(folder, link)
         self.assertIn("is a folder the DOA2U executable is searched in", cm.exception.reason)
         self.assertEqual(self.read(src), user)
+
+    def test_xbe_write_failure_after_work_dir_created(self):  # fix round 2 (d1): injected rename failure
+        work = os.path.join(self.tmp, "work")
+        with mock.patch("os.replace", side_effect=OSError("injected replace failure")):
+            e, _, _ = self.refused_xbe(build_xbe(USER_MEDIA, USER_REGION), "could not write the restored copy", work)
+        self.assertIn("injected replace failure", e.reason)
+        self.assertIn("DOA2.xbe", e.path)
+        self.assertFalse(os.path.exists(work))
+
+    def test_xbe_double_fault_still_refused(self):  # fix round 2 (d2): the write fails AND the temp cannot be removed
+        work = os.path.join(self.tmp, "work")
+        with mock.patch("os.replace", side_effect=OSError("injected replace failure")), \
+                mock.patch("os.remove", side_effect=PermissionError("injected remove failure")):
+            e, _, _ = self.refused_xbe(build_xbe(USER_MEDIA, USER_REGION), "could not write the restored copy", work)
+        self.assertIn("injected replace failure", e.reason)
+        self.assertIn("injected remove failure", e.reason)
 
     def test_xbe_copy_write_failure_refused(self):  # m3: OSError around the copy write
         work = os.path.join(self.tmp, "work")
