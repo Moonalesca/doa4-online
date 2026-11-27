@@ -1174,8 +1174,8 @@ static void TestConnectCases() {
     CHECK(std::string(rules::ConnectCaseName(ConnectCase::kOwnAddress)) == "own_address");
     CHECK(std::string(rules::kUnansweredJoinerText) ==
           "A player reached you, but your game's answers did not reach them: a router or firewall on the way drops them. "
-          "Ask them to allow the game in Windows Firewall (Private AND Public networks), turn off a VPN on your side, or "
-          "swap: they host, and you join with their code.");
+          "Try turning off your VPN if it is running, ask them to allow the game in Windows Firewall (Private AND "
+          "Public networks); or swap who the host is and you join them with their code.");
 
     // no address on screen: every case text at 7200 and 40123 (both NAT kinds), and case E
     for (const uint16_t port : {uint16_t(7200), uint16_t(40123)})

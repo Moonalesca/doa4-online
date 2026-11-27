@@ -104,8 +104,8 @@ const char* ConnectCaseName(ConnectCase c);
 // Design case E (the host's screen: a joiner's Reach-out arrived but its answers never did), exactly.
 inline constexpr const char* kUnansweredJoinerText =
     "A player reached you, but your game's answers did not reach them: a router or firewall on the way drops them. "
-    "Ask them to allow the game in Windows Firewall (Private AND Public networks), turn off a VPN on your side, or "
-    "swap: they host, and you join with their code.";
+    "Try turning off your VPN if it is running, ask them to allow the game in Windows Firewall (Private AND "
+    "Public networks); or swap who the host is and you join them with their code.";
 
 // ---- Router advice: what the router did for the host's port ----
 enum class RouterOutcome : uint8_t { kOff, kWorking, kOpened, kBehindRouter, kOtherAddress, kNotOpened };
