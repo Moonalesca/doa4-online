@@ -1441,11 +1441,12 @@ static void TestNatPmpShippedCapEndsMap() {
   }
   CHECKF(map_first >= 0 && nat_open >= 0, "no map sent");
   // measured from NAT-PMP's first Open (final review F4): the cap starts just before it, so load between Open and the
-  // first Send no longer eats the room below 2,000. 1,975 leaves 25 ms for the cap-to-Open gap; a 1,900 ms cap ends
-  // about 75 ms below it.
-  CHECKF(end - nat_open >= 1975 && end - nat_open < 2150, "NAT-PMP ended %lld ms after its first Open (cap 2000)",
+  // first Send no longer eats the room below 2,000. Load still widens the cap-to-Open gap and moves the right build
+  // DOWN toward a smaller cap, so the floor sits midway: 1,950 leaves ~55 ms below the clean ~2,005 and ~50 ms above a
+  // 1,900 ms cap (measured 1,901) (final review re-review, F4).
+  CHECKF(end - nat_open >= 1950 && end - nat_open < 2150, "NAT-PMP ended %lld ms after its first Open (cap 2000)",
          (long long)(end - nat_open));
-  std::printf("info: NAT-PMP ended %lld ms after its first Open (bounds 1975-2150)\n", (long long)(end - nat_open));
+  std::printf("info: NAT-PMP ended %lld ms after its first Open (bounds 1950-2150)\n", (long long)(end - nat_open));
   CHECKF(map_first >= 0 && end - map_first < 700, "the map exchange lasted %lld ms", (long long)(end - map_first));
   CHECKF(EndsWith(upnp::Get().message, " PCP / NAT-PMP: no answer from the router."), "message '%s'", upnp::Get().message.c_str());
   upnp::Shutdown(2000);
