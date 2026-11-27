@@ -6,7 +6,8 @@ results.zip; tools/np_crosscheck.py compares it with this PC's runs.
 
 --bin   a build snapshot (tools/np_build.bat: np_bin/<tag>) holding dead_or_alive_4.exe, rexruntime.dll, TracyClient.dll
 --recs  record run folders (np_run.py record: <run>/out/rec.d4r and run_result.txt); each folder's name is the recording's name
---out   a new folder; FOLDER.zip is made beside it. Built as FOLDER.partial and renamed when complete: a failure leaves nothing.
+--out   a new folder; FOLDER.zip is made beside it. Built as FOLDER.partial and renamed when complete: a failure leaves nothing (except when
+Windows keeps a handle on FOLDER.partial past every rename try: the cleanup cannot remove it either).
 The bundle holds bin/ (the three files), recs/<name>.d4r, ud_pristine/ (the save every replay starts from: a copy of
 --userdata), the DPPS exe, run_check.bat, get_game_files.bat (the game's own first-run setup: the friend gets the game files out
 of their own disc image), run_one.ps1, README.txt and recordings.txt (templates: tools/np_bundle/).
