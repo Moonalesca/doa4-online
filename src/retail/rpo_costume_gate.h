@@ -4,15 +4,18 @@
 // The gate's rule. RetailOnly() is true from the moment the game's room create or join completes with success
 // (rpo_live.cpp FinishCreate / FinishJoin returning 0 call OnRoomEntered) until the game leaves or deletes that room
 // (rpo_live.cpp Report of a delete, or of a leave that is not a host's report of a member leaving, for the current room:
-// OnRoomLeft). Nothing else touches it: a MEMBERS message whatever its verdict, a re-create after ACK status 3, a re-join,
-// a ROOM_GONE, a lost server link and the take-over of a silent host change nothing. Outside rooms it is false.
+// OnRoomLeft), or until rpo_live's UndeliveredCreate undoes that success (fix round 1, R259: the game was never told,
+// so it never was in that room). Nothing else touches it: a MEMBERS message whatever its verdict, a re-create after ACK
+// status 3, a re-join, a ROOM_GONE, a lost server link and the take-over of a silent host change nothing. Outside rooms
+// it is false.
 //
 // It is read at two places (src/doa4_suits_hooks.cpp):
 // (a) where the choice is made: the hooks on the select screen's two count-copy writers sub_82525E80 and sub_82523C18
 //     call ApplyRow (under RetailOnly: no RaiseRow, each entry cut to the image's own maximum of that character; else
 //     RaiseRow as before and nothing else), and the RANDOM hook on sub_825211D0 draws from RandomPool under RetailOnly.
-// (b) where the costume is loaded: the hook on sub_823FE870 calls RedirectLoad under RetailOnly before
-//     costumes::DecideLoad.
+// (b) where the costume is resolved and loaded: the hook on the lookup sub_82526B78 calls RetailLookup (fix round 1,
+//     R258), so both PCs want the retail model; the hook on sub_823FE870 calls RedirectLoad under RetailOnly before
+//     costumes::DecideLoad, the backstop.
 //
 // The retail maximum per character is the image's own kMax byte (costume_lists::kMax), captured by the app under
 // DOA4_RP=online only, in OnPostLoadXexImage before SetUpExtras() (the Extras boxes raise kMax there; Apply raises it
@@ -100,6 +103,13 @@ bool IsCustomModel(uint8_t character, uint32_t model, const LoadFacts& facts);
 // which then gives its `before`. first_listed is called only on that branch (the hook reads guest memory in it).
 uint32_t RedirectLoad(uint8_t character, uint32_t requested_model, const LoadFacts& facts,
                       const std::function<uint32_t()>& first_listed);
+
+// Fix round 1 (R258): the costume lookup sub_82526B78(c, costume, variant) -> model, under RetailOnly. A model the
+// lookup resolved that is a replacing extra's (IsCustomModel, and an Applied record of this character and model with
+// `before` set) becomes `before`, the model that list entry held before Apply, so both PCs WANT the retail model and
+// the load slot holds what the game wants. Any other model (retail, an appended costume's, 255) and every model with
+// retail_only false are returned unchanged (outside rooms the hook is a pass-through). RedirectLoad stays the backstop.
+uint32_t RetailLookup(uint8_t character, uint32_t model, bool retail_only, const LoadFacts& facts);
 
 // TEST SEAM (tests/host only; never called by game code): every value of this file back to its initial state.
 void ResetForTest();

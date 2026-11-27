@@ -274,6 +274,43 @@ static void Redirect() {
   CHECK(gate::CapturedLoadFacts() == nullptr);
 }
 
+// ---- fix round 1 (R258): the costume lookup ----
+static void Lookup() {
+  // character 7: 10 image records; this PC: red replaced costume 1 (entry 4 before) with model 10, an appended costume
+  // got model 11; character 9 has a replacing record for model 12; character 5 a replacing record for model 10
+  gate::LoadFacts facts;
+  facts.image_records[7] = 10;
+  facts.image_records[9] = 10;
+  facts.image_records[5] = 10;
+  facts.applied = {Rec(5, 10, 1, true, 3), Rec(7, 10, 1, true, 4), Rec(7, 11, 5, false, -1), Rec(9, 12, 2, true, 6)};
+  CHECK(gate::RetailLookup(7, 10, true, facts) == 4);    // a replaced entry: the model it held before Apply
+  CHECK(gate::RetailLookup(5, 10, true, facts) == 3);    // its own character's record, not another's
+  CHECK(gate::RetailLookup(7, 11, true, facts) == 11);   // an appended costume's model: unchanged (rule (a) keeps it out)
+  CHECK(gate::RetailLookup(7, 4, true, facts) == 4);     // a retail entry: unchanged
+  CHECK(gate::RetailLookup(7, 0, true, facts) == 0);
+  CHECK(gate::RetailLookup(7, 12, true, facts) == 12);   // custom with no record of hers: unchanged (character 9's is not)
+  CHECK(gate::RetailLookup(7, 255, true, facts) == 255);
+  CHECK(gate::RetailLookup(8, 10, true, facts) == 10);   // no image records known for her: nothing is custom
+  CHECK(gate::RetailLookup(7, 10, false, facts) == 10);  // gate off: the lookup as today
+  CHECK(gate::RetailLookup(9, 12, false, facts) == 12);
+  CHECK(gate::RetailLookup(9, 12, true, facts) == 6);
+  {  // a replacing record whose model is below her image count (never made by Apply): not custom, unchanged
+    gate::LoadFacts odd;
+    odd.image_records[7] = 10;
+    odd.applied = {Rec(7, 3, 1, true, 4)};
+    CHECK(gate::RetailLookup(7, 3, true, odd) == 3);
+  }
+  {  // the two PCs of the R253 case: A (red) WANTS 4 for costume 1, B's lookup gives 4 already
+    gate::LoadFacts a;
+    a.image_records[7] = 10;
+    a.applied = {Rec(7, 10, 1, true, 4)};
+    gate::LoadFacts b;
+    b.image_records[7] = 10;
+    b.applied = {Rec(7, 10, 8, false, -1)};
+    CHECK(gate::RetailLookup(7, 10, true, a) == 4 && gate::RetailLookup(7, 4, true, b) == 4);
+  }
+}
+
 // ---- the test seam: every value back to its initial state ----
 static void Reset() {
   gate::OnRoomEntered();
@@ -295,6 +332,7 @@ int main() {
   Row();
   Pool();
   Redirect();
+  Lookup();
   Reset();
   gate::ResetForTest();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);

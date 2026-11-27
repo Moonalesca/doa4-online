@@ -119,6 +119,7 @@ REX_EXTERN(__imp__sub_823BF210);
 REX_EXTERN(__imp__sub_823C1280);
 REX_EXTERN(__imp__sub_823C15E8);
 REX_EXTERN(__imp__sub_825211D0);
+REX_EXTERN(__imp__sub_82526B78);
 }
 
 namespace {
@@ -528,6 +529,31 @@ REX_HOOK_RAW(sub_823C1280) {
 REX_HOOK_RAW(sub_823C15E8) {
   if (g_label_trace) TraceFlush(1, Be32(base, ctx.r5.u32 + 32));
   __imp__sub_823C15E8(ctx, base);
+}
+
+// The costume lookup sub_82526B78(character r3, costume r4, variant r5) -> model r3 (a leaf: list[c][sum(var[c][0..
+// costume)) + variant], 0 when outside her list). Real online Task 21 fix round 1 (R258, rpo_costume_gate.h
+// RetailLookup): in a DOA ONLINE room a model that is a replacing extra's (Alpha's red on COS. 2) becomes the model that
+// list entry held before Apply, so this PC WANTS the retail model, as the PC without the extra does, and the load slot
+// holds what the game wants (a tag to that fighter matches on both PCs). Outside rooms the original's answer is
+// returned untouched. The first 32 redirects log one line each.
+REX_HOOK_RAW(sub_82526B78) {
+  const uint8_t character = uint8_t(ctx.r3.u32 & 0xFF);
+  const uint32_t costume = ctx.r4.u32, variant = ctx.r5.u32;
+  __imp__sub_82526B78(ctx, base);
+  if (!doa4::rpo::gate::RetailOnly()) return;
+  const doa4::rpo::gate::LoadFacts* facts = doa4::rpo::gate::CapturedLoadFacts();
+  if (!facts) return;
+  const uint32_t model = ctx.r3.u32;
+  const uint32_t use = doa4::rpo::gate::RetailLookup(character, model, true, *facts);
+  if (use == model) return;
+  ctx.r3.u64 = use;
+  static std::atomic<int> logs{0};
+  if (logs.fetch_add(1, std::memory_order_relaxed) < 32) {
+    REXLOG_INFO("[doa4][RPO] costume lookup: retail only: charId {:#x} costume #{} variant {} gives model {}, a replaced "
+                "list entry; model {} instead (thread {})",
+                character, costume + 1, variant, model, use, rex::thread::current_thread_system_id());
+  }
 }
 
 REX_HOOK_RAW(sub_823FE870) {

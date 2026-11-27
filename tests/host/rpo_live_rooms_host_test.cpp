@@ -671,10 +671,10 @@ static void Undelivered() {
   const uint64_t sid = HostWithJoiner(fake, 1000, &ticket);
   live::UndeliveredCreate(ticket + 1000);  // another ticket: nothing
   CHECK(live::Hosting() && live::Counters().undelivered == 0);
+  CHECK(gate::RetailOnly());  // Task 21: the success turned it on
   live::UndeliveredCreate(ticket);
-  // Task 21: the plan's rule (only the game's leave or delete ends it): an undelivered success leaves the gate ON, the
-  // safe side (retail only until the game's next leave or delete); pinned so a change to it is a decision
-  CHECK(gate::RetailOnly());
+  // Task 21 fix round 1 (R259): an undelivered create never put the game in a room: the gate is off again
+  CHECK(!gate::RetailOnly());
   CHECK(!live::Hosting() && live::CurrentSid() == 0 && !live::CurrentMembers().has_value());
   CHECK(live::Counters().undelivered == 1);
   CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 1; }, 500));
@@ -692,7 +692,9 @@ static void Undelivered() {
   const live::CreateCall j = live::BeginGameCreate(JoinCreate(), kRoomSid, SomeSettings(), 0, 0);
   CHECK(WaitUntil([&] { return live::Ready(j.ticket); }, 500));
   CHECK(live::FinishGameCreate(j.ticket) == 0 && live::CurrentSid() == kRoomSid);
+  CHECK(gate::RetailOnly());  // R259: the join's success turned it on
   live::UndeliveredCreate(j.ticket);
+  CHECK(!gate::RetailOnly());  // R259: an undelivered join: off again
   CHECK(live::CurrentSid() == 0 && live::Counters().undelivered == 2);
   CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomLeave).size() == 1; }, 500));
   // a refused create: nothing to leave

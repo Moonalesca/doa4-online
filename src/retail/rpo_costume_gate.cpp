@@ -114,6 +114,12 @@ uint32_t RedirectLoad(uint8_t character, uint32_t requested_model, const LoadFac
   return first;
 }
 
+uint32_t RetailLookup(uint8_t character, uint32_t model, bool retail_only, const LoadFacts& facts) {
+  if (!retail_only || !IsCustomModel(character, model, facts)) return model;
+  const int32_t before = BeforeOf(character, model, facts);
+  return before >= 0 ? uint32_t(before) : model;
+}
+
 void ResetForTest() {
   g_max.store(nullptr, std::memory_order_release);
   g_max_storage = RetailMax{};

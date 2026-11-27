@@ -1167,6 +1167,8 @@ void UndeliveredCreate(uint32_t ticket) {
       EndRoomLocked(r, s.sid);
       if (Carrier* k = TheCarrier()) k->ClearRoom();
     }
+    // Task 21 fix round 1 (R259): the latest success, which turned the gate on, never put the game in a room
+    gate::OnRoomLeft();
   }
   Say(lines);
 }
