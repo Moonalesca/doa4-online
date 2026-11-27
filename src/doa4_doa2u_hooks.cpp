@@ -207,9 +207,14 @@ REX_HOOK_RAW(sub_82525200) {
         ctx.lr = saved_lr;
       });
   if (result != sel::SelectStep::kConsumed) return;
-  // The open list's frame (Task 8, OnOpenList): the pressed word, the cursor costume's Dims (unchanged while the list is
-  // open: it is Player.costume) and the direction step, read first as the original reads it.
-  const Cursor cursor = CursorOf(base, s);
+  // The open list's frame (Task 8, OnOpenList): the pressed word, the Dims of the costume the list was opened on
+  // (Player.costume, the field the drawer and the preview also read, so one field decides R in all three) and the
+  // direction step, read first as the original reads it.
+  const int opened_costume = sel::LivePlayers()[size_t(frame.player)].costume;
+  const uint32_t character = base[s + sel::kCharacterOffset];
+  const sel::Dims* opened_dims = character < doa4::costumes::kCharCount
+                                     ? sel::DimsAt(SelectGuest(base), int(character), opened_costume)
+                                     : nullptr;
   const uint32_t pad = base[SelectBe32(base, s + sel::kPadPointerOffset)];
   const uint32_t pressed = SelectBe32(base, sel::kPadRecords + sel::kPadStride * pad + sel::kPressedOffset);
   const uint64_t saved_lr = ctx.lr;
@@ -221,7 +226,7 @@ REX_HOOK_RAW(sub_82525200) {
   ctx.r5.u64 = r5;
   ctx.lr = saved_lr;
   sel::OnOpenList(
-      sel::LivePlayers()[size_t(frame.player)], step, pressed, cursor.dims,
+      sel::LivePlayers()[size_t(frame.player)], step, pressed, opened_dims,
       [&](uint32_t id) {  // sub_82543010(id, gain 1.0), as the original's sounds
         const uint32_t gain_bits = SelectBe32(base, sel::kSoundGain);
         float gain = 0;
@@ -246,8 +251,9 @@ REX_HOOK_RAW(sub_82525200) {
       });
 }
 
-// sub_825249A0(r4 = select struct): the select screen's start, once per struct (Task 8, ruling Q8.3): that player's list
-// state is reset (a timeout, the fight's start or a lobby exit can leave the screen with a list open).
+// sub_825249A0(r4 = select struct): the select screen's start (Task 8, ruling Q8.3): that player's list state is reset.
+// A second, partial reset only: sub_82521478 skips this loop on offline re-entries of other kinds (r15 = 0,
+// .19:~27040-27060). The guarantee is sub_82524D78's reset below (state 1 is the only way into state 2).
 REX_HOOK_RAW(sub_825249A0) {
   if (!sel::AnyOutfits()) return __imp__sub_825249A0(ctx, base);
   sel::ResetPlayer(sel::LivePlayers(), sel::PlayerIndex(ctx.r4.u32));
@@ -255,7 +261,8 @@ REX_HOOK_RAW(sub_825249A0) {
 }
 
 // sub_82524D78(r4 = context, r5 = select struct): state 1, character select (Task 8, ruling Q8.3): B, un-ready and the
-// tag partner's pick come back here, so that player's list state is reset.
+// tag partner's pick come back here, so that player's list state is reset. This is the guarantee: sub_82524D78 is the
+// only writer of state 2 (.19:35568), so no list opens without passing this reset; sub_825249A0's is a second, partial one.
 REX_HOOK_RAW(sub_82524D78) {
   if (!sel::AnyOutfits()) return __imp__sub_82524D78(ctx, base);
   sel::ResetPlayer(sel::LivePlayers(), sel::PlayerIndex(ctx.r5.u32));

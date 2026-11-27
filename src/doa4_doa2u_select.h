@@ -148,7 +148,8 @@ enum class ListStep { kNothing, kMoved, kCommitted, kClosed, kDropped };
 ListStep OnOpenList(Player& p, int step, uint32_t pressed, const Dims* dims, const std::function<void(uint32_t)>& sound,
                     const std::function<void()>& preview, const std::function<void(int)>& commit);
 // Player `player` (0..3, else nothing) back to Player{} (closed, cursor 0, underwear 0). Called at the entry of
-// sub_825249A0 (the screen's start, per struct) and of sub_82524D78 (state 1, character select) for its struct.
+// sub_82524D78 (state 1, character select; the only writer of state 2, .19:35568, so this is the guarantee) and of
+// sub_825249A0 (the screen's start: a second, partial reset, skipped on offline re-entries of other kinds) for its struct.
 void ResetPlayer(Players& players, int player);
 
 // The preview's variant (ruling Q7.6): Fold(cursor, underwear, U) while the list is open, else 0.

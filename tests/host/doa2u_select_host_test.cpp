@@ -341,8 +341,9 @@ int main() {
     CHECK(List(players[2], 0, sel::kA | sel::kBack, &u2r3, both) == sel::ListStep::kCommitted);
     CHECK(both.size() == 2 && both[0].kind == 'c' && both[1] == (Event{'s', 60, 2, true}));
     // S4: the hook's own sub_82525848 call keeps the dispatcher's lr (no confirm site): r5 = Fold passes through, and
-    // the commit hook clears the list.
-    CHECK(!sel::CommitDecision(players, 2, 0x82524700, 5, &u2r3).has_value());
+    // the commit hook clears the list. 0x825246D4 is the return address of the dispatcher's state call (.19:~34057);
+    // 0x82524700 is that of its later sub_825261B8 call.
+    CHECK(!sel::CommitDecision(players, 2, 0x825246D4, 5, &u2r3).has_value());
     CHECK(!players[2].open);
   }
   {
