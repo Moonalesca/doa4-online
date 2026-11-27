@@ -125,6 +125,7 @@ vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 !rpo_name_field | windows header: tests/host/rpo_fake_server.h:33 winsock2.h
 !rpo_net | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
 !rpo_ping | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
+!rpo_sessions | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
 !rpo_stats | other: multi-step build (2 compile lines)
 !rpo_unsent | windows header: tests/host/rpo_unsent_host_test.cpp:32 process.h
 !rpo_wire | other: multi-step build (2 compile lines)

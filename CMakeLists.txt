@@ -115,6 +115,7 @@ set(DEADORALIVE4_SOURCES
     src/retail/rpo_ping.cpp
     src/retail/rpo_unsent.cpp
     src/retail/rpo_stats.cpp
+    src/retail/rpo_sessions.cpp
 )
 
 # The platform parts behind doa4_photo_win.h and doa4_setup_win.h: Windows' own, or SDL3's elsewhere.
