@@ -2,7 +2,1439 @@
  "core_outfits": 3,
  "eps": 3e-05,
  "format": 1,
- "note": "Task 12a census over the 131 converted runtime copies; object numbers and directory-row indices per recipe; heads.apply() checks a player's .cat against cat_sha256 or candidates.",
+ "hairstyles": {
+  "12": [
+   {
+    "cat_size": 592708,
+    "h": 0,
+    "objects": [
+     28,
+     29,
+     30,
+     37,
+     39
+    ],
+    "outfits": [
+     1,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12,
+     13,
+     14,
+     15,
+     16,
+     17,
+     18,
+     19,
+     20
+    ],
+    "recipes": [
+     "lei00",
+     "lei02",
+     "lei23",
+     "lei04",
+     "lei25",
+     "lei17",
+     "lei26",
+     "lei07",
+     "lei08",
+     "lei18",
+     "lei11",
+     "lei30",
+     "lei12",
+     "lei09",
+     "lei19",
+     "lei14",
+     "lei16",
+     "lei13",
+     "lei15"
+    ],
+    "rows": [
+     0,
+     1,
+     4,
+     14
+    ],
+    "source": "lei00",
+    "tpr_size": 2625536,
+    "variant": null
+   },
+   {
+    "cat_size": 592612,
+    "h": 0,
+    "objects": [
+     28,
+     29,
+     30,
+     37,
+     39
+    ],
+    "outfits": [
+     2
+    ],
+    "recipes": [
+     "lei01"
+    ],
+    "rows": [
+     0,
+     1,
+     4
+    ],
+    "source": "lei01",
+    "tpr_size": 2560000,
+    "variant": 1
+   },
+   {
+    "cat_size": 565124,
+    "h": 1,
+    "objects": [
+     28,
+     29,
+     30,
+     37,
+     39
+    ],
+    "outfits": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12,
+     13,
+     14,
+     15,
+     16,
+     17,
+     18,
+     19,
+     20
+    ],
+    "recipes": [
+     "lei20",
+     "lei21",
+     "lei22",
+     "lei43",
+     "lei24",
+     "lei45",
+     "lei37",
+     "lei46",
+     "lei27",
+     "lei28",
+     "lei38",
+     "lei31",
+     "lei50",
+     "lei32",
+     "lei29",
+     "lei39",
+     "lei34",
+     "lei36",
+     "lei33",
+     "lei35"
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9
+    ],
+    "source": "lei20",
+    "tpr_size": 2375680,
+    "variant": null
+   },
+   {
+    "cat_size": 559620,
+    "h": 2,
+    "objects": [
+     28,
+     29,
+     30,
+     35,
+     37
+    ],
+    "outfits": [
+     4,
+     6,
+     8,
+     13
+    ],
+    "recipes": [
+     "lei03",
+     "lei65",
+     "lei66",
+     "lei70"
+    ],
+    "rows": [
+     0,
+     1,
+     2
+    ],
+    "source": "lei03",
+    "tpr_size": 2396160,
+    "variant": null
+   },
+   {
+    "cat_size": 572628,
+    "h": 3,
+    "objects": [
+     28,
+     29,
+     30,
+     33,
+     35
+    ],
+    "outfits": [
+     6,
+     8,
+     13
+    ],
+    "recipes": [
+     "lei05",
+     "lei06",
+     "lei10"
+    ],
+    "rows": [
+     0,
+     5,
+     6,
+     9
+    ],
+    "source": "lei05",
+    "tpr_size": 2695168,
+    "variant": null
+   }
+  ],
+  "5": [
+   {
+    "cat_size": 771316,
+    "h": 0,
+    "objects": [
+     0,
+     1,
+     2,
+     31,
+     40
+    ],
+    "outfits": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12,
+     14,
+     15,
+     16,
+     17,
+     18,
+     20
+    ],
+    "recipes": [
+     "kas00",
+     "kas01",
+     "kas02",
+     "kas03",
+     "kas04",
+     "kas05",
+     "kas06",
+     "kas07",
+     "kas08",
+     "kas09",
+     "kas11",
+     "kas16",
+     "kas15",
+     "kas10",
+     "kas14",
+     "kas17",
+     "kas13",
+     "kas19"
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12,
+     13,
+     29
+    ],
+    "source": "kas00",
+    "tpr_size": 2985984,
+    "variant": null
+   },
+   {
+    "cat_size": 771364,
+    "h": 1,
+    "objects": [
+     0,
+     1,
+     2,
+     31,
+     40
+    ],
+    "outfits": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12,
+     14,
+     15,
+     16,
+     17,
+     18,
+     20
+    ],
+    "recipes": [
+     "kas20",
+     "kas21",
+     "kas22",
+     "kas23",
+     "kas24",
+     "kas25",
+     "kas26",
+     "kas27",
+     "kas28",
+     "kas29",
+     "kas31",
+     "kas36",
+     "kas35",
+     "kas30",
+     "kas34",
+     "kas37",
+     "kas33",
+     "kas39"
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     24
+    ],
+    "source": "kas20",
+    "tpr_size": 2969600,
+    "variant": null
+   },
+   {
+    "cat_size": 768100,
+    "h": 2,
+    "objects": [
+     0,
+     1,
+     2,
+     31,
+     40
+    ],
+    "outfits": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12,
+     14,
+     15,
+     16,
+     17,
+     18,
+     20
+    ],
+    "recipes": [
+     "kas40",
+     "kas41",
+     "kas42",
+     "kas43",
+     "kas44",
+     "kas45",
+     "kas46",
+     "kas47",
+     "kas48",
+     "kas49",
+     "kas51",
+     "kas56",
+     "kas55",
+     "kas50",
+     "kas54",
+     "kas57",
+     "kas53",
+     "kas59"
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     22
+    ],
+    "source": "kas40",
+    "tpr_size": 2965504,
+    "variant": null
+   },
+   {
+    "cat_size": 775812,
+    "h": 3,
+    "objects": [
+     0,
+     1,
+     2,
+     31,
+     40
+    ],
+    "outfits": [
+     1,
+     2,
+     4,
+     7,
+     8,
+     9,
+     11,
+     12,
+     14,
+     15,
+     16,
+     17,
+     18,
+     20
+    ],
+    "recipes": [
+     "kas60",
+     "kas61",
+     "kas63",
+     "kas66",
+     "kas67",
+     "kas68",
+     "kas71",
+     "kas76",
+     "kas75",
+     "kas70",
+     "kas74",
+     "kas77",
+     "kas73",
+     "kas79"
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     22
+    ],
+    "source": "kas60",
+    "tpr_size": 3043328,
+    "variant": null
+   },
+   {
+    "cat_size": 767188,
+    "h": 3,
+    "objects": [
+     0,
+     1,
+     2,
+     31,
+     38
+    ],
+    "outfits": [
+     3,
+     5,
+     6,
+     10
+    ],
+    "recipes": [
+     "kas62",
+     "kas64",
+     "kas65",
+     "kas69"
+    ],
+    "rows": [
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     12
+    ],
+    "source": "kas62",
+    "tpr_size": 2846720,
+    "variant": 1
+   }
+  ]
+ },
+ "note": "Task 12a census over the 131 converted runtime copies; object numbers and directory-row indices per recipe; heads.apply() checks a player's .cat against cat_sha256 or candidates. outfits: slot -> recipe and the underwear body groups; hairstyles: each row (variant = fitted variant of row h) with its part source recipe, objects, rows and sizes. Fallbacks: heads.py.",
+ "outfits": {
+  "12": {
+   "1": {
+    "slots": {
+     "0": "lei00",
+     "1": "lei20"
+    },
+    "underwear": [
+     {
+      "body": "lei00",
+      "cat_size": 592708,
+      "recipes": [
+       "lei00",
+       "lei20"
+      ],
+      "tpr_size": 2625536
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "10": {
+    "slots": {
+     "0": "lei08",
+     "1": "lei28"
+    },
+    "underwear": [
+     {
+      "body": "lei08",
+      "cat_size": 718036,
+      "recipes": [
+       "lei08",
+       "lei28"
+      ],
+      "tpr_size": 3072000
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "11": {
+    "slots": {
+     "0": "lei18",
+     "1": "lei38"
+    },
+    "underwear": [
+     {
+      "body": "lei18",
+      "cat_size": 592708,
+      "recipes": [
+       "lei18",
+       "lei38"
+      ],
+      "tpr_size": 2576384
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "12": {
+    "slots": {
+     "0": "lei11",
+     "1": "lei31"
+    },
+    "underwear": [
+     {
+      "body": "lei11",
+      "cat_size": 604484,
+      "recipes": [
+       "lei11",
+       "lei31"
+      ],
+      "tpr_size": 3072000
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "13": {
+    "slots": {
+     "0": "lei10",
+     "1": "lei50",
+     "2": "lei70",
+     "3": "lei30"
+    },
+    "underwear": [
+     {
+      "body": "lei10",
+      "cat_size": 572628,
+      "recipes": [
+       "lei10",
+       "lei30",
+       "lei50",
+       "lei70"
+      ],
+      "tpr_size": 2686976
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "14": {
+    "slots": {
+     "0": "lei12",
+     "1": "lei32"
+    },
+    "underwear": [
+     {
+      "body": "lei12",
+      "cat_size": 718036,
+      "recipes": [
+       "lei12",
+       "lei32"
+      ],
+      "tpr_size": 3104768
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "15": {
+    "slots": {
+     "0": "lei09",
+     "1": "lei29"
+    },
+    "underwear": [
+     {
+      "body": "lei09",
+      "cat_size": 643044,
+      "recipes": [
+       "lei09"
+      ],
+      "tpr_size": 3088384
+     },
+     {
+      "body": "lei29",
+      "cat_size": 615508,
+      "recipes": [
+       "lei29"
+      ],
+      "tpr_size": 2859008
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "16": {
+    "slots": {
+     "0": "lei19",
+     "1": "lei39"
+    },
+    "underwear": [
+     {
+      "body": "lei19",
+      "cat_size": 592708,
+      "recipes": [
+       "lei19",
+       "lei39"
+      ],
+      "tpr_size": 2625536
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "17": {
+    "slots": {
+     "0": "lei14",
+     "1": "lei34"
+    },
+    "underwear": [
+     {
+      "body": "lei14",
+      "cat_size": 617284,
+      "recipes": [
+       "lei14",
+       "lei34"
+      ],
+      "tpr_size": 2928640
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "18": {
+    "slots": {
+     "0": "lei16",
+     "1": "lei36"
+    },
+    "underwear": [
+     {
+      "body": "lei16",
+      "cat_size": 604740,
+      "recipes": [
+       "lei16",
+       "lei36"
+      ],
+      "tpr_size": 2928640
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "19": {
+    "slots": {
+     "0": "lei13",
+     "1": "lei33"
+    },
+    "underwear": [
+     {
+      "body": "lei13",
+      "cat_size": 616452,
+      "recipes": [
+       "lei13",
+       "lei33"
+      ],
+      "tpr_size": 2953216
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "2": {
+    "slots": {
+     "0": "lei01",
+     "1": "lei21"
+    },
+    "underwear": [
+     {
+      "body": "lei01",
+      "cat_size": 592612,
+      "recipes": [
+       "lei01",
+       "lei21"
+      ],
+      "tpr_size": 2560000
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "20": {
+    "slots": {
+     "0": "lei15",
+     "1": "lei35"
+    },
+    "underwear": [
+     {
+      "body": "lei15",
+      "cat_size": 620164,
+      "recipes": [
+       "lei15"
+      ],
+      "tpr_size": 3194880
+     },
+     {
+      "body": "lei35",
+      "cat_size": 592628,
+      "recipes": [
+       "lei35"
+      ],
+      "tpr_size": 2961408
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "3": {
+    "slots": {
+     "0": "lei02",
+     "1": "lei22"
+    },
+    "underwear": [
+     {
+      "body": "lei02",
+      "cat_size": 604484,
+      "recipes": [
+       "lei02",
+       "lei22"
+      ],
+      "tpr_size": 3104768
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "4": {
+    "slots": {
+     "0": "lei03",
+     "1": "lei43",
+     "2": "lei23"
+    },
+    "underwear": [
+     {
+      "body": "lei03",
+      "cat_size": 559620,
+      "recipes": [
+       "lei03",
+       "lei23",
+       "lei43"
+      ],
+      "tpr_size": 2396160
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "5": {
+    "slots": {
+     "0": "lei04",
+     "1": "lei24"
+    },
+    "underwear": [
+     {
+      "body": "lei04",
+      "cat_size": 590260,
+      "recipes": [
+       "lei04",
+       "lei24"
+      ],
+      "tpr_size": 2568192
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "6": {
+    "slots": {
+     "0": "lei05",
+     "1": "lei45",
+     "2": "lei65",
+     "3": "lei25"
+    },
+    "underwear": [
+     {
+      "body": "lei05",
+      "cat_size": 572628,
+      "recipes": [
+       "lei05",
+       "lei25",
+       "lei45",
+       "lei65"
+      ],
+      "tpr_size": 2695168
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "7": {
+    "slots": {
+     "0": "lei17",
+     "1": "lei37"
+    },
+    "underwear": [
+     {
+      "body": "lei17",
+      "cat_size": 592708,
+      "recipes": [
+       "lei17",
+       "lei37"
+      ],
+      "tpr_size": 2576384
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "8": {
+    "slots": {
+     "0": "lei06",
+     "1": "lei46",
+     "2": "lei66",
+     "3": "lei26"
+    },
+    "underwear": [
+     {
+      "body": "lei06",
+      "cat_size": 572628,
+      "recipes": [
+       "lei06",
+       "lei26",
+       "lei46",
+       "lei66"
+      ],
+      "tpr_size": 2678784
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "9": {
+    "slots": {
+     "0": "lei07",
+     "1": "lei27"
+    },
+    "underwear": [
+     {
+      "body": "lei07",
+      "cat_size": 566916,
+      "recipes": [
+       "lei07",
+       "lei27"
+      ],
+      "tpr_size": 2969600
+     }
+    ],
+    "verdict": "SHARED"
+   }
+  },
+  "5": {
+   "1": {
+    "slots": {
+     "0": "kas00",
+     "1": "kas20",
+     "2": "kas40",
+     "3": "kas60"
+    },
+    "underwear": [
+     {
+      "body": "kas00",
+      "cat_size": 771316,
+      "recipes": [
+       "kas00",
+       "kas20",
+       "kas40",
+       "kas60"
+      ],
+      "tpr_size": 2985984
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "10": {
+    "slots": {
+     "0": "kas09",
+     "1": "kas29",
+     "2": "kas49",
+     "3": "kas69"
+    },
+    "underwear": [
+     {
+      "body": "kas09",
+      "cat_size": 702884,
+      "recipes": [
+       "kas09",
+       "kas29",
+       "kas49",
+       "kas69"
+      ],
+      "tpr_size": 2813952
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "11": {
+    "slots": {
+     "0": "kas11",
+     "1": "kas31",
+     "2": "kas51",
+     "3": "kas71"
+    },
+    "underwear": [
+     {
+      "body": "kas11",
+      "cat_size": 690580,
+      "recipes": [
+       "kas11"
+      ],
+      "tpr_size": 2793472
+     },
+     {
+      "body": "kas31",
+      "cat_size": 689268,
+      "recipes": [
+       "kas31"
+      ],
+      "tpr_size": 2756608
+     },
+     {
+      "body": "kas51",
+      "cat_size": 687364,
+      "recipes": [
+       "kas51"
+      ],
+      "tpr_size": 2797568
+     },
+     {
+      "body": "kas71",
+      "cat_size": 693716,
+      "recipes": [
+       "kas71"
+      ],
+      "tpr_size": 2834432
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "12": {
+    "slots": {
+     "0": "kas16",
+     "1": "kas36",
+     "2": "kas56",
+     "3": "kas76"
+    },
+    "underwear": [
+     {
+      "body": "kas16",
+      "cat_size": 731332,
+      "recipes": [
+       "kas16",
+       "kas36",
+       "kas56",
+       "kas76"
+      ],
+      "tpr_size": 2994176
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "13": {
+    "slots": {
+     "0": "kas12",
+     "1": "kas12",
+     "2": "kas52",
+     "3": "kas72"
+    },
+    "underwear": [
+     {
+      "body": "kas12",
+      "cat_size": 682980,
+      "recipes": [
+       "kas12",
+       "kas52",
+       "kas72"
+      ],
+      "tpr_size": 2990080
+     }
+    ],
+    "verdict": "MISMATCH"
+   },
+   "14": {
+    "slots": {
+     "0": "kas15",
+     "1": "kas35",
+     "2": "kas55",
+     "3": "kas75"
+    },
+    "underwear": [
+     {
+      "body": "kas15",
+      "cat_size": 705668,
+      "recipes": [
+       "kas15"
+      ],
+      "tpr_size": 5644288
+     },
+     {
+      "body": "kas35",
+      "cat_size": 705924,
+      "recipes": [
+       "kas35"
+      ],
+      "tpr_size": 5632000
+     },
+     {
+      "body": "kas55",
+      "cat_size": 702468,
+      "recipes": [
+       "kas55"
+      ],
+      "tpr_size": 5623808
+     },
+     {
+      "body": "kas75",
+      "cat_size": 710372,
+      "recipes": [
+       "kas75"
+      ],
+      "tpr_size": 5718016
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "15": {
+    "slots": {
+     "0": "kas10",
+     "1": "kas30",
+     "2": "kas50",
+     "3": "kas70"
+    },
+    "underwear": [
+     {
+      "body": "kas10",
+      "cat_size": 729060,
+      "recipes": [
+       "kas10",
+       "kas30",
+       "kas50",
+       "kas70"
+      ],
+      "tpr_size": 2793472
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "16": {
+    "slots": {
+     "0": "kas14",
+     "1": "kas34",
+     "2": "kas54",
+     "3": "kas74"
+    },
+    "underwear": [
+     {
+      "body": "kas14",
+      "cat_size": 670100,
+      "recipes": [
+       "kas14",
+       "kas34",
+       "kas54",
+       "kas74"
+      ],
+      "tpr_size": 2965504
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "17": {
+    "slots": {
+     "0": "kas17",
+     "1": "kas37",
+     "2": "kas57",
+     "3": "kas77"
+    },
+    "underwear": [
+     {
+      "body": "kas17",
+      "cat_size": 708372,
+      "recipes": [
+       "kas17",
+       "kas37",
+       "kas57",
+       "kas77"
+      ],
+      "tpr_size": 2904064
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "18": {
+    "slots": {
+     "0": "kas13",
+     "1": "kas33",
+     "2": "kas53",
+     "3": "kas73"
+    },
+    "underwear": [
+     {
+      "body": "kas13",
+      "cat_size": 707156,
+      "recipes": [
+       "kas13",
+       "kas33",
+       "kas53",
+       "kas73"
+      ],
+      "tpr_size": 3084288
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "19": {
+    "slots": {
+     "0": "kas18",
+     "1": "kas18",
+     "2": "kas38",
+     "3": "kas18"
+    },
+    "underwear": [
+     {
+      "body": "kas18",
+      "cat_size": 706228,
+      "recipes": [
+       "kas18",
+       "kas38"
+      ],
+      "tpr_size": 3457024
+     }
+    ],
+    "verdict": "MISMATCH"
+   },
+   "2": {
+    "slots": {
+     "0": "kas01",
+     "1": "kas21",
+     "2": "kas41",
+     "3": "kas61"
+    },
+    "underwear": [
+     {
+      "body": "kas01",
+      "cat_size": 776564,
+      "recipes": [
+       "kas01",
+       "kas21",
+       "kas41",
+       "kas61"
+      ],
+      "tpr_size": 3059712
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "20": {
+    "slots": {
+     "0": "kas19",
+     "1": "kas39",
+     "2": "kas59",
+     "3": "kas79"
+    },
+    "underwear": [
+     {
+      "body": "kas19",
+      "cat_size": 684612,
+      "recipes": [
+       "kas19",
+       "kas39",
+       "kas59",
+       "kas79"
+      ],
+      "tpr_size": 2711552
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "3": {
+    "slots": {
+     "0": "kas02",
+     "1": "kas22",
+     "2": "kas42",
+     "3": "kas62"
+    },
+    "underwear": [
+     {
+      "body": "kas02",
+      "cat_size": 762372,
+      "recipes": [
+       "kas02",
+       "kas22",
+       "kas42",
+       "kas62"
+      ],
+      "tpr_size": 2789376
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "4": {
+    "slots": {
+     "0": "kas03",
+     "1": "kas23",
+     "2": "kas43",
+     "3": "kas63"
+    },
+    "underwear": [
+     {
+      "body": "kas03",
+      "cat_size": 762788,
+      "recipes": [
+       "kas03",
+       "kas23",
+       "kas43",
+       "kas63"
+      ],
+      "tpr_size": 2789376
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "5": {
+    "slots": {
+     "0": "kas04",
+     "1": "kas24",
+     "2": "kas44",
+     "3": "kas64"
+    },
+    "underwear": [
+     {
+      "body": "kas04",
+      "cat_size": 710228,
+      "recipes": [
+       "kas04"
+      ],
+      "tpr_size": 3178496
+     },
+     {
+      "body": "kas24",
+      "cat_size": 710292,
+      "recipes": [
+       "kas24"
+      ],
+      "tpr_size": 3158016
+     },
+     {
+      "body": "kas44",
+      "cat_size": 707028,
+      "recipes": [
+       "kas44"
+      ],
+      "tpr_size": 3158016
+     },
+     {
+      "body": "kas64",
+      "cat_size": 714772,
+      "recipes": [
+       "kas64"
+      ],
+      "tpr_size": 3235840
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "6": {
+    "slots": {
+     "0": "kas05",
+     "1": "kas25",
+     "2": "kas45",
+     "3": "kas65"
+    },
+    "underwear": [
+     {
+      "body": "kas05",
+      "cat_size": 710036,
+      "recipes": [
+       "kas05"
+      ],
+      "tpr_size": 3047424
+     },
+     {
+      "body": "kas25",
+      "cat_size": 710100,
+      "recipes": [
+       "kas25"
+      ],
+      "tpr_size": 3026944
+     },
+     {
+      "body": "kas45",
+      "cat_size": 706836,
+      "recipes": [
+       "kas45"
+      ],
+      "tpr_size": 3026944
+     },
+     {
+      "body": "kas65",
+      "cat_size": 714580,
+      "recipes": [
+       "kas65"
+      ],
+      "tpr_size": 3108864
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "7": {
+    "slots": {
+     "0": "kas06",
+     "1": "kas26",
+     "2": "kas46",
+     "3": "kas66"
+    },
+    "underwear": [
+     {
+      "body": "kas06",
+      "cat_size": 731268,
+      "recipes": [
+       "kas06",
+       "kas26",
+       "kas46",
+       "kas66"
+      ],
+      "tpr_size": 2891776
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "8": {
+    "slots": {
+     "0": "kas07",
+     "1": "kas27",
+     "2": "kas47",
+     "3": "kas67"
+    },
+    "underwear": [
+     {
+      "body": "kas07",
+      "cat_size": 783460,
+      "recipes": [
+       "kas07",
+       "kas27",
+       "kas47",
+       "kas67"
+      ],
+      "tpr_size": 3268608
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "9": {
+    "slots": {
+     "0": "kas08",
+     "1": "kas28",
+     "2": "kas48",
+     "3": "kas68"
+    },
+    "underwear": [
+     {
+      "body": "kas08",
+      "cat_size": 681524,
+      "recipes": [
+       "kas08",
+       "kas28",
+       "kas48",
+       "kas68"
+      ],
+      "tpr_size": 2727936
+     }
+    ],
+    "verdict": "SHARED"
+   }
+  }
+ },
  "recipes": {
   "kas00": {
    "candidates": {
@@ -75,6 +1507,7 @@
     0
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas01": {
@@ -148,6 +1581,7 @@
     0
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas02": {
@@ -221,6 +1655,7 @@
     0
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas03": {
@@ -294,6 +1729,7 @@
     0
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas04": {
@@ -367,6 +1803,7 @@
     0
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas05": {
@@ -440,6 +1877,7 @@
     0
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas06": {
@@ -513,6 +1951,7 @@
     0
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas07": {
@@ -555,7 +1994,8 @@
       1,
       2,
       31,
-      37
+      37,
+      51
      ],
      "rows": [
       0,
@@ -578,8 +2018,7 @@
     "OUTFIT": {
      "objects": [
       20,
-      35,
-      51
+      35
      ],
      "rows": [
       18
@@ -593,6 +2032,7 @@
     0
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas08": {
@@ -629,7 +2069,6 @@
     "HEAD SET": {
      "objects": [
       0,
-      15,
       29,
       30,
       31,
@@ -652,15 +2091,22 @@
       13,
       14
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      15
+     ],
+     "rows": []
     }
    },
    "cos": 9,
-   "hairstyle": 5,
+   "hairstyle": 0,
    "internal": 8,
    "slots": [
     0
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas09": {
@@ -734,6 +2180,7 @@
     0
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas10": {
@@ -807,6 +2254,7 @@
     0
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas11": {
@@ -874,12 +2322,13 @@
     }
    },
    "cos": 11,
-   "hairstyle": 9,
+   "hairstyle": 0,
    "internal": 11,
    "slots": [
     0
    ],
    "target": "kas06",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas12": {
@@ -963,6 +2412,7 @@
     1
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "MISMATCH"
   },
   "kas13": {
@@ -1030,12 +2480,13 @@
     }
    },
    "cos": 18,
-   "hairstyle": 9,
+   "hairstyle": 0,
    "internal": 13,
    "slots": [
     0
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas14": {
@@ -1109,6 +2560,7 @@
     0
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas15": {
@@ -1182,6 +2634,7 @@
     0
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas16": {
@@ -1255,6 +2708,7 @@
     0
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas17": {
@@ -1293,7 +2747,6 @@
       0,
       1,
       2,
-      20,
       31,
       33
      ],
@@ -1314,15 +2767,22 @@
       13,
       30
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      20
+     ],
+     "rows": []
     }
    },
    "cos": 17,
-   "hairstyle": 5,
+   "hairstyle": 0,
    "internal": 17,
    "slots": [
     0
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas18": {
@@ -1346,15 +2806,15 @@
    "classes": {
     "OUTFIT": {
      "objects": [
-      6,
-      20
+      16
      ],
      "rows": []
     },
     "OWN HEAD": {
      "objects": [
       1,
-      16,
+      6,
+      20,
       32,
       36
      ],
@@ -1374,6 +2834,7 @@
     3
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "MISMATCH"
   },
   "kas19": {
@@ -1407,9 +2868,8 @@
    "cat_sha256": "1e5e9b63938f651ccb4ef334118edd44504b6b43d61e07eff4951db541562c54",
    "character": 5,
    "classes": {
-    "OWN HEAD": {
+    "HEAD SET": {
      "objects": [
-      14,
       28,
       29,
       30,
@@ -1433,16 +2893,23 @@
       13,
       18
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      14
+     ],
+     "rows": []
     }
    },
    "cos": 20,
-   "hairstyle": null,
+   "hairstyle": 0,
    "internal": 19,
    "slots": [
     0
    ],
    "target": "kas01",
-   "verdict": "MISMATCH"
+   "variant": null,
+   "verdict": "SHARED"
   },
   "kas20": {
    "candidates": {
@@ -1505,6 +2972,7 @@
     1
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas21": {
@@ -1568,6 +3036,7 @@
     1
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas22": {
@@ -1631,6 +3100,7 @@
     1
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas23": {
@@ -1694,6 +3164,7 @@
     1
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas24": {
@@ -1757,6 +3228,7 @@
     1
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas25": {
@@ -1820,6 +3292,7 @@
     1
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas26": {
@@ -1883,6 +3356,7 @@
     1
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas27": {
@@ -1920,7 +3394,8 @@
       1,
       2,
       31,
-      37
+      37,
+      51
      ],
      "rows": [
       0,
@@ -1938,8 +3413,7 @@
     "OUTFIT": {
      "objects": [
       20,
-      35,
-      51
+      35
      ],
      "rows": [
       13
@@ -1953,6 +3427,7 @@
     1
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas28": {
@@ -1986,7 +3461,6 @@
       0,
       1,
       2,
-      17,
       31,
       33
      ],
@@ -2002,15 +3476,22 @@
       8,
       9
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      17
+     ],
+     "rows": []
     }
    },
    "cos": 9,
-   "hairstyle": 6,
+   "hairstyle": 1,
    "internal": 28,
    "slots": [
     1
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas29": {
@@ -2074,6 +3555,7 @@
     1
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas30": {
@@ -2137,6 +3619,7 @@
     1
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas31": {
@@ -2200,6 +3683,7 @@
     1
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas33": {
@@ -2263,6 +3747,7 @@
     1
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas34": {
@@ -2326,6 +3811,7 @@
     1
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas35": {
@@ -2389,6 +3875,7 @@
     1
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas36": {
@@ -2452,6 +3939,7 @@
     1
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas37": {
@@ -2485,7 +3973,6 @@
       0,
       1,
       2,
-      20,
       31,
       33
      ],
@@ -2501,15 +3988,22 @@
       8,
       25
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      20
+     ],
+     "rows": []
     }
    },
    "cos": 17,
-   "hairstyle": 6,
+   "hairstyle": 1,
    "internal": 37,
    "slots": [
     1
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas38": {
@@ -2533,15 +4027,15 @@
    "classes": {
     "OUTFIT": {
      "objects": [
-      6,
-      20
+      16
      ],
      "rows": []
     },
     "OWN HEAD": {
      "objects": [
       1,
-      16,
+      6,
+      20,
       32,
       36
      ],
@@ -2559,6 +4053,7 @@
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "MISMATCH"
   },
   "kas39": {
@@ -2590,7 +4085,6 @@
     "HEAD SET": {
      "objects": [
       0,
-      15,
       29,
       30,
       31,
@@ -2608,15 +4102,22 @@
       8,
       13
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      15
+     ],
+     "rows": []
     }
    },
    "cos": 20,
-   "hairstyle": 6,
+   "hairstyle": 1,
    "internal": 39,
    "slots": [
     1
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas40": {
@@ -2676,6 +4177,7 @@
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas41": {
@@ -2735,6 +4237,7 @@
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas42": {
@@ -2794,6 +4297,7 @@
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas43": {
@@ -2853,6 +4357,7 @@
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas44": {
@@ -2912,6 +4417,7 @@
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas45": {
@@ -2971,6 +4477,7 @@
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas46": {
@@ -3030,6 +4537,7 @@
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas47": {
@@ -3065,7 +4573,8 @@
       1,
       2,
       31,
-      37
+      37,
+      51
      ],
      "rows": [
       0,
@@ -3081,8 +4590,7 @@
     "OUTFIT": {
      "objects": [
       20,
-      35,
-      51
+      35
      ],
      "rows": [
       12
@@ -3096,6 +4604,7 @@
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas48": {
@@ -3127,7 +4636,6 @@
       0,
       1,
       2,
-      17,
       31,
       33
      ],
@@ -3141,15 +4649,22 @@
       6,
       7
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      17
+     ],
+     "rows": []
     }
    },
    "cos": 9,
-   "hairstyle": 7,
+   "hairstyle": 2,
    "internal": 48,
    "slots": [
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas49": {
@@ -3209,6 +4724,7 @@
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas50": {
@@ -3268,6 +4784,7 @@
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas51": {
@@ -3327,6 +4844,7 @@
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas52": {
@@ -3395,6 +4913,7 @@
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "MISMATCH"
   },
   "kas53": {
@@ -3454,6 +4973,7 @@
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas54": {
@@ -3513,6 +5033,7 @@
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas55": {
@@ -3572,6 +5093,7 @@
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas56": {
@@ -3631,6 +5153,7 @@
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas57": {
@@ -3662,7 +5185,6 @@
       0,
       1,
       2,
-      20,
       31,
       33
      ],
@@ -3676,15 +5198,22 @@
       6,
       7
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      20
+     ],
+     "rows": []
     }
    },
    "cos": 17,
-   "hairstyle": 7,
+   "hairstyle": 2,
    "internal": 57,
    "slots": [
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas59": {
@@ -3714,7 +5243,6 @@
     "HEAD SET": {
      "objects": [
       0,
-      15,
       29,
       30,
       31,
@@ -3730,15 +5258,22 @@
       6,
       7
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      15
+     ],
+     "rows": []
     }
    },
    "cos": 20,
-   "hairstyle": 7,
+   "hairstyle": 2,
    "internal": 59,
    "slots": [
     2
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas60": {
@@ -3798,6 +5333,7 @@
     3
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas61": {
@@ -3857,6 +5393,7 @@
     3
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas62": {
@@ -3897,6 +5434,7 @@
       4,
       5,
       6,
+      7,
       8,
       12
      ]
@@ -3906,22 +5444,17 @@
       17
      ],
      "rows": []
-    },
-    "VARIANT ITEM": {
-     "objects": [],
-     "rows": [
-      7
-     ]
     }
    },
    "cos": 3,
-   "hairstyle": 4,
+   "hairstyle": 3,
    "internal": 62,
    "slots": [
     3
    ],
    "target": "kas01",
-   "verdict": "SHARED"
+   "variant": 1,
+   "verdict": "FITTED VARIANT"
   },
   "kas63": {
    "candidates": {
@@ -3980,6 +5513,7 @@
     3
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas64": {
@@ -4020,6 +5554,7 @@
       2,
       3,
       4,
+      5,
       6,
       13
      ]
@@ -4028,19 +5563,18 @@
      "objects": [
       4
      ],
-     "rows": [
-      5
-     ]
+     "rows": []
     }
    },
    "cos": 5,
-   "hairstyle": 4,
+   "hairstyle": 3,
    "internal": 64,
    "slots": [
     3
    ],
    "target": "kas01",
-   "verdict": "SHARED"
+   "variant": 1,
+   "verdict": "FITTED VARIANT"
   },
   "kas65": {
    "candidates": {
@@ -4080,6 +5614,7 @@
       2,
       3,
       4,
+      5,
       6,
       13
      ]
@@ -4088,19 +5623,18 @@
      "objects": [
       17
      ],
-     "rows": [
-      5
-     ]
+     "rows": []
     }
    },
    "cos": 6,
-   "hairstyle": 4,
+   "hairstyle": 3,
    "internal": 65,
    "slots": [
     3
    ],
    "target": "kas01",
-   "verdict": "SHARED"
+   "variant": 1,
+   "verdict": "FITTED VARIANT"
   },
   "kas66": {
    "candidates": {
@@ -4159,6 +5693,7 @@
     3
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas67": {
@@ -4194,7 +5729,8 @@
       1,
       2,
       31,
-      37
+      37,
+      51
      ],
      "rows": [
       0,
@@ -4210,8 +5746,7 @@
     "OUTFIT": {
      "objects": [
       20,
-      35,
-      51
+      35
      ],
      "rows": [
       11
@@ -4225,6 +5760,7 @@
     3
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas68": {
@@ -4256,7 +5792,6 @@
       0,
       1,
       2,
-      17,
       31,
       33
      ],
@@ -4270,15 +5805,22 @@
       6,
       7
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      17
+     ],
+     "rows": []
     }
    },
    "cos": 9,
-   "hairstyle": 8,
+   "hairstyle": 3,
    "internal": 68,
    "slots": [
     3
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas69": {
@@ -4319,6 +5861,7 @@
       2,
       3,
       4,
+      5,
       6,
       9
      ]
@@ -4328,22 +5871,17 @@
       20
      ],
      "rows": []
-    },
-    "VARIANT ITEM": {
-     "objects": [],
-     "rows": [
-      5
-     ]
     }
    },
    "cos": 10,
-   "hairstyle": 4,
+   "hairstyle": 3,
    "internal": 69,
    "slots": [
     3
    ],
    "target": "kas01",
-   "verdict": "SHARED"
+   "variant": 1,
+   "verdict": "FITTED VARIANT"
   },
   "kas70": {
    "candidates": {
@@ -4402,6 +5940,7 @@
     3
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas71": {
@@ -4461,6 +6000,7 @@
     3
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas72": {
@@ -4529,6 +6069,7 @@
     3
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "MISMATCH"
   },
   "kas73": {
@@ -4588,6 +6129,7 @@
     3
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas74": {
@@ -4647,6 +6189,7 @@
     3
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas75": {
@@ -4706,6 +6249,7 @@
     3
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas76": {
@@ -4765,6 +6309,7 @@
     3
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas77": {
@@ -4796,7 +6341,6 @@
       0,
       1,
       2,
-      20,
       31,
       33
      ],
@@ -4810,15 +6354,22 @@
       6,
       23
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      20
+     ],
+     "rows": []
     }
    },
    "cos": 17,
-   "hairstyle": 8,
+   "hairstyle": 3,
    "internal": 77,
    "slots": [
     3
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "kas79": {
@@ -4848,7 +6399,6 @@
     "HEAD SET": {
      "objects": [
       0,
-      15,
       29,
       30,
       31,
@@ -4864,15 +6414,22 @@
       6,
       11
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      15
+     ],
+     "rows": []
     }
    },
    "cos": 20,
-   "hairstyle": 8,
+   "hairstyle": 3,
    "internal": 79,
    "slots": [
     3
    ],
    "target": "kas01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei00": {
@@ -4924,6 +6481,7 @@
     0
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei01": {
@@ -4945,13 +6503,7 @@
    "cat_sha256": "895b39601a04f78ab1148cf2a25208bb436db706b0a4fddba67ebaef9ce2a0e9",
    "character": 12,
    "classes": {
-    "OUTFIT": {
-     "objects": [
-      14
-     ],
-     "rows": []
-    },
-    "OWN HEAD": {
+    "HEAD SET": {
      "objects": [
       28,
       29,
@@ -4964,16 +6516,23 @@
       1,
       4
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      14
+     ],
+     "rows": []
     }
    },
    "cos": 2,
-   "hairstyle": null,
+   "hairstyle": 0,
    "internal": 1,
    "slots": [
     0
    ],
    "target": "lei01",
-   "verdict": "MISMATCH"
+   "variant": 1,
+   "verdict": "FITTED VARIANT"
   },
   "lei02": {
    "candidates": {
@@ -5016,12 +6575,13 @@
     }
    },
    "cos": 3,
-   "hairstyle": 2,
+   "hairstyle": 0,
    "internal": 2,
    "slots": [
     0
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei03": {
@@ -5065,12 +6625,13 @@
     }
    },
    "cos": 4,
-   "hairstyle": 4,
+   "hairstyle": 2,
    "internal": 3,
    "slots": [
     0
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei04": {
@@ -5114,12 +6675,13 @@
     }
    },
    "cos": 5,
-   "hairstyle": 6,
+   "hairstyle": 0,
    "internal": 4,
    "slots": [
     0
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei05": {
@@ -5165,12 +6727,13 @@
     }
    },
    "cos": 6,
-   "hairstyle": 8,
+   "hairstyle": 3,
    "internal": 5,
    "slots": [
     0
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei06": {
@@ -5216,12 +6779,13 @@
     }
    },
    "cos": 8,
-   "hairstyle": 8,
+   "hairstyle": 3,
    "internal": 6,
    "slots": [
     0
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei07": {
@@ -5265,12 +6829,13 @@
     }
    },
    "cos": 9,
-   "hairstyle": 9,
+   "hairstyle": 0,
    "internal": 7,
    "slots": [
     0
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei08": {
@@ -5314,12 +6879,13 @@
     }
    },
    "cos": 10,
-   "hairstyle": 6,
+   "hairstyle": 0,
    "internal": 8,
    "slots": [
     0
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei09": {
@@ -5343,7 +6909,6 @@
    "classes": {
     "HEAD SET": {
      "objects": [
-      14,
       28,
       29,
       30,
@@ -5355,15 +6920,22 @@
       1,
       4
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      14
+     ],
+     "rows": []
     }
    },
    "cos": 15,
-   "hairstyle": 11,
+   "hairstyle": 0,
    "internal": 9,
    "slots": [
     0
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei10": {
@@ -5409,12 +6981,13 @@
     }
    },
    "cos": 13,
-   "hairstyle": 8,
+   "hairstyle": 3,
    "internal": 10,
    "slots": [
     0
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei11": {
@@ -5458,12 +7031,13 @@
     }
    },
    "cos": 12,
-   "hairstyle": 2,
+   "hairstyle": 0,
    "internal": 11,
    "slots": [
     0
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei12": {
@@ -5507,12 +7081,13 @@
     }
    },
    "cos": 14,
-   "hairstyle": 6,
+   "hairstyle": 0,
    "internal": 12,
    "slots": [
     0
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei13": {
@@ -5536,7 +7111,6 @@
    "classes": {
     "HEAD SET": {
      "objects": [
-      14,
       28,
       29,
       30,
@@ -5548,15 +7122,22 @@
       1,
       4
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      14
+     ],
+     "rows": []
     }
    },
    "cos": 19,
-   "hairstyle": 11,
+   "hairstyle": 0,
    "internal": 13,
    "slots": [
     0
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei14": {
@@ -5600,12 +7181,13 @@
     }
    },
    "cos": 17,
-   "hairstyle": 9,
+   "hairstyle": 0,
    "internal": 14,
    "slots": [
     0
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei15": {
@@ -5629,7 +7211,6 @@
    "classes": {
     "HEAD SET": {
      "objects": [
-      14,
       28,
       29,
       30,
@@ -5641,15 +7222,22 @@
       1,
       4
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      14
+     ],
+     "rows": []
     }
    },
    "cos": 20,
-   "hairstyle": 11,
+   "hairstyle": 0,
    "internal": 15,
    "slots": [
     0
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei16": {
@@ -5673,7 +7261,6 @@
    "classes": {
     "HEAD SET": {
      "objects": [
-      14,
       28,
       29,
       30,
@@ -5685,15 +7272,22 @@
       1,
       4
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      14
+     ],
+     "rows": []
     }
    },
    "cos": 18,
-   "hairstyle": 11,
+   "hairstyle": 0,
    "internal": 16,
    "slots": [
     0
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei17": {
@@ -5745,6 +7339,7 @@
     0
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei18": {
@@ -5796,6 +7391,7 @@
     0
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei19": {
@@ -5847,6 +7443,7 @@
     0
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei20": {
@@ -5910,6 +7507,7 @@
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei21": {
@@ -5973,6 +7571,7 @@
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei22": {
@@ -6030,12 +7629,13 @@
     }
    },
    "cos": 3,
-   "hairstyle": 3,
+   "hairstyle": 1,
    "internal": 22,
    "slots": [
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei23": {
@@ -6079,12 +7679,13 @@
     }
    },
    "cos": 4,
-   "hairstyle": 5,
+   "hairstyle": 0,
    "internal": 23,
    "slots": [
     2
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei24": {
@@ -6144,12 +7745,13 @@
     }
    },
    "cos": 5,
-   "hairstyle": 7,
+   "hairstyle": 1,
    "internal": 24,
    "slots": [
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei25": {
@@ -6193,12 +7795,13 @@
     }
    },
    "cos": 6,
-   "hairstyle": 5,
+   "hairstyle": 0,
    "internal": 25,
    "slots": [
     3
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei26": {
@@ -6242,12 +7845,13 @@
     }
    },
    "cos": 8,
-   "hairstyle": 5,
+   "hairstyle": 0,
    "internal": 26,
    "slots": [
     3
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei27": {
@@ -6305,12 +7909,13 @@
     }
    },
    "cos": 9,
-   "hairstyle": 10,
+   "hairstyle": 1,
    "internal": 27,
    "slots": [
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei28": {
@@ -6368,12 +7973,13 @@
     }
    },
    "cos": 10,
-   "hairstyle": 7,
+   "hairstyle": 1,
    "internal": 28,
    "slots": [
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei29": {
@@ -6404,20 +8010,12 @@
    "classes": {
     "HEAD SET": {
      "objects": [
-      13,
       27,
       28,
       29,
       31,
       33
      ],
-     "rows": [
-      8,
-      9
-     ]
-    },
-    "OUTFIT": {
-     "objects": [],
      "rows": [
       0,
       1,
@@ -6426,17 +8024,26 @@
       4,
       5,
       6,
-      7
+      7,
+      8,
+      9
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      13
+     ],
+     "rows": []
     }
    },
    "cos": 15,
-   "hairstyle": 12,
+   "hairstyle": 1,
    "internal": 29,
    "slots": [
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei30": {
@@ -6480,12 +8087,13 @@
     }
    },
    "cos": 13,
-   "hairstyle": 5,
+   "hairstyle": 0,
    "internal": 30,
    "slots": [
     3
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei31": {
@@ -6543,12 +8151,13 @@
     }
    },
    "cos": 12,
-   "hairstyle": 3,
+   "hairstyle": 1,
    "internal": 31,
    "slots": [
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei32": {
@@ -6606,12 +8215,13 @@
     }
    },
    "cos": 14,
-   "hairstyle": 7,
+   "hairstyle": 1,
    "internal": 32,
    "slots": [
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei33": {
@@ -6642,7 +8252,6 @@
    "classes": {
     "HEAD SET": {
      "objects": [
-      14,
       28,
       29,
       30,
@@ -6661,15 +8270,22 @@
       8,
       9
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      14
+     ],
+     "rows": []
     }
    },
    "cos": 19,
-   "hairstyle": 13,
+   "hairstyle": 1,
    "internal": 33,
    "slots": [
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei34": {
@@ -6727,12 +8343,13 @@
     }
    },
    "cos": 17,
-   "hairstyle": 10,
+   "hairstyle": 1,
    "internal": 34,
    "slots": [
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei35": {
@@ -6763,20 +8380,12 @@
    "classes": {
     "HEAD SET": {
      "objects": [
-      13,
       27,
       28,
       29,
       31,
       33
      ],
-     "rows": [
-      8,
-      9
-     ]
-    },
-    "OUTFIT": {
-     "objects": [],
      "rows": [
       0,
       1,
@@ -6785,17 +8394,26 @@
       4,
       5,
       6,
-      7
+      7,
+      8,
+      9
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      13
+     ],
+     "rows": []
     }
    },
    "cos": 20,
-   "hairstyle": 12,
+   "hairstyle": 1,
    "internal": 35,
    "slots": [
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei36": {
@@ -6826,7 +8444,6 @@
    "classes": {
     "HEAD SET": {
      "objects": [
-      14,
       28,
       29,
       30,
@@ -6845,15 +8462,22 @@
       8,
       9
      ]
+    },
+    "OUTFIT": {
+     "objects": [
+      14
+     ],
+     "rows": []
     }
    },
    "cos": 18,
-   "hairstyle": 13,
+   "hairstyle": 1,
    "internal": 36,
    "slots": [
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei37": {
@@ -6917,6 +8541,7 @@
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei38": {
@@ -6980,6 +8605,7 @@
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei39": {
@@ -7043,6 +8669,7 @@
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei43": {
@@ -7106,6 +8733,7 @@
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei45": {
@@ -7169,6 +8797,7 @@
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei46": {
@@ -7232,6 +8861,7 @@
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei50": {
@@ -7295,6 +8925,7 @@
     1
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei65": {
@@ -7338,12 +8969,13 @@
     }
    },
    "cos": 6,
-   "hairstyle": 4,
+   "hairstyle": 2,
    "internal": 44,
    "slots": [
     2
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei66": {
@@ -7387,12 +9019,13 @@
     }
    },
    "cos": 8,
-   "hairstyle": 4,
+   "hairstyle": 2,
    "internal": 45,
    "slots": [
     2
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "lei70": {
@@ -7436,12 +9069,13 @@
     }
    },
    "cos": 13,
-   "hairstyle": 4,
+   "hairstyle": 2,
    "internal": 46,
    "slots": [
     2
    ],
    "target": "lei01",
+   "variant": null,
    "verdict": "SHARED"
   },
   "leo00": {

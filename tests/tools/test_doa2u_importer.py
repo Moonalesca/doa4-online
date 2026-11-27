@@ -1232,10 +1232,15 @@ def build_cat(binds, rows, twist=True):
         rel = rec_base + len(records)
         kind = row[0]
         if kind == "chain":
+            # ('chain', bone[, moved object[, a float at +4]]): +0x4c points at a '>hH' (-2 = direct, object) pair at
+            # +0x44 when a moved object is given, else 0 (engine doa2u_chain_writer.py:76).
             rec = bytearray(0x50)
             rec[0], rec[1] = 4, row[1]
-            struct.pack_into(">f", rec, 4, 0.5)
-            struct.pack_into(">II", rec, 0x48, rel + 0x40, rel + 0x44)
+            struct.pack_into(">f", rec, 4, row[3] if len(row) > 3 else 0.5)
+            moved = row[2] if len(row) > 2 else None
+            if moved is not None:
+                struct.pack_into(">hH", rec, 0x44, -2, moved)
+            struct.pack_into(">II", rec, 0x48, rel + 0x40, rel + 0x44 if moved is not None else 0)
             tag = 1
         elif kind == "rigid":
             rec = bytearray(0x20)
@@ -1268,8 +1273,8 @@ def build_cat(binds, rows, twist=True):
 # copy 3 -> 34 (body shadow, source on bone 0), a grid. Object 35 is bound on bone 1 in the hidden section.
 HEAD_CAT_BINDS = [(1, 0, 0), (17, 1, 0), (21, 2, 0), (0, 3, 0), (2, 5, 0), (16, 6, 0), (18, 7, 0), (20, 8, 0),
                   (22, 9, 0), (0, 34, 4), (1, 35, 4)]
-HEAD_CAT_ROWS = [("chain", 1), ("chain", 0), ("rigid", 31, 1), ("rigid", 36, 2), ("copy", 0, 35), ("copy", 3, 34),
-                 ("grid",)]
+HEAD_CAT_ROWS = [("chain", 1, 0), ("chain", 0, 3), ("rigid", 31, 1), ("rigid", 36, 2), ("copy", 0, 35),
+                 ("copy", 3, 34), ("grid",)]   # the bone-1 chain moves the head 0, the bone-0 chain the body object 3
 
 
 def citem(n, tag, content, vals=(1.0, 2.0), follows=None, kind="obj"):
@@ -1501,6 +1506,128 @@ class CensusTests(unittest.TestCase):
         self.assertEqual([(g["group"], g["colour"], [m["asset"] for m in g["members"]]) for g in out["groups"]],
                          [(1, (20, 20, 20), ["leo03", "leo04"]), (2, (200, 30, 30), ["leo06"])])
         self.assertEqual([r["asset"] for r in out["other"]], ["leo05"])
+
+
+class HeadFixRound1Tests(unittest.TestCase):
+    """Task 12a fix round 1 (ledger Q12a.16): chains follow the object they move, the moved-object word out of the
+    chain key, normals out of the key, hidden bone-1 binds follow the hair, accessories by list, fitted variants, eyes
+    never OUTFIT."""
+
+    def test_detector_chain_moving_head_object(self):
+        # bone-2 chain moving the head 0 (a candidate by what it moves), bone-2 chain moving body 3 (not), bone-1 chain
+        # moving body 3 (a candidate by its bone; classed by what it moves, see test_chain_follows_moved_object_class)
+        data = build_cat([(1, 0, 0), (0, 3, 0)], [("chain", 2, 0), ("chain", 2, 3), ("chain", 1, 3)])
+        cat = heads.read_cat(data)
+        self.assertEqual([(r["object"], r.get("moves")) for r in cat["rows"]],
+                         [(0, "direct"), (3, "direct"), (3, "direct")])
+        self.assertEqual(heads.candidates(cat)["rows"], [0, 2])
+
+    def test_chain_item_masks_moved_object(self):
+        # equal records except the moved object (0 vs 28, kas00 vs kas11's head number) and one with another float
+        data = build_cat([(1, 0, 0), (1, 28, 0)], [("chain", 1, 0), ("chain", 1, 28), ("chain", 1, 0, 0.75)])
+        cat = heads.read_cat(data)
+        a, b, c = (census.chain_content(data, cat["directory"], r) for r in cat["rows"])
+        self.assertEqual(a, b)                                   # NOT split by the object number
+        self.assertIn(("moves", "direct"), a[0])
+        self.assertEqual(a[0], c[0])
+        self.assertNotEqual(a[1], c[1])                          # the float still counts
+        self.assertGreater(census._dist(a[1], c[1]), census.EPS)
+
+    def test_chain_follows_moved_object_class(self):
+        recs = [crec("a%d" % o, o, o, [citem(10 * o, "b1s0", "face"), citem(10 * o + 1, "b17s0", "eye")])
+                for o in (1, 2, 3)]
+        recs[0]["items"] += [dict(citem(5, "chain1", "c1", kind="row"), drives=("obj", 10)),     # 1 outfit: OUTFIT alone
+                             dict(citem(6, "chain1", "c2", kind="row"), drives=None)]            # moves a body object
+        res = census.classify(recs, accessories={})
+        self.assertEqual(cls(res, "a1", ("row", 5)), "HEAD SET")
+        self.assertEqual(res["recipes"]["a1"]["classes"][("row", 5)]["h"], 0)
+        self.assertEqual(cls(res, "a1", ("row", 6)), "OUTFIT")
+
+    def test_straddling_reads_chain_moved_object(self):
+        rows = [[5, "chain", 1, 27, None, None], [6, "chain", 1, None, None, None], [7, "copy", None, None, 0, 35]]
+        klass = {("obj", 27): "HEAD SET", ("row", 5): "OUTFIT", ("obj", 0): "HEAD SET", ("obj", 35): "HEAD SET",
+                 ("row", 7): "HEAD SET"}
+        self.assertEqual([(s["row"], s["classes"]) for s in census.straddling(rows, klass)], [(5, ["HEAD SET", "OUTFIT"])])
+        klass[("row", 5)] = "HEAD SET"
+        self.assertEqual(census.straddling(rows, klass), [])
+
+    def test_eyes_never_outfit(self):
+        recs = [crec("a%d" % o, o, o, [citem(10 * o, "b1s0", "face"), citem(10 * o + 1, "b17s0", "eye")])
+                for o in (1, 2, 3)]
+        recs += [crec("m%d" % v, 4, 4 + v, [citem(40 + v, "b1s0", "face"), citem(41 + v, "b17s0", "eye4")])
+                 for v in (0, 20)]                               # COS 19's case: own eyes in a MISMATCH outfit
+        recs.append(crec("s5", 5, 5, [citem(50, "b1s0", "face"), citem(51, "b17s0", "eye"),
+                                      citem(52, "b21s0", "eyeX")]))   # a 1-outfit eye in a SHARED recipe
+        res = census.classify(recs, accessories={})
+        self.assertEqual(res["recipes"]["m0"]["verdict"], "MISMATCH")
+        self.assertEqual(cls(res, "m0", ("obj", 41)), "OWN HEAD")    # NOT OUTFIT
+        self.assertEqual(cls(res, "m20", ("obj", 61)), "OWN HEAD")
+        self.assertEqual(res["recipes"]["s5"]["verdict"], "SHARED")
+        self.assertEqual(cls(res, "s5", ("obj", 52)), "VARIANT ITEM")  # NOT OUTFIT
+
+    def test_fitted_variant_differs_only_in_chains(self):
+        recs = []
+        for o in range(1, 9):
+            items = head_items(10 * o, "hair0")
+            chain = "chainA" if o <= 4 else "chainB" if o <= 7 else "chainC"   # 4 outfits, 3 outfits, 1 outfit
+            items.append(dict(citem(9, "chain1", chain, kind="row"), drives=("obj", 10 * o + 1)))
+            recs.append(crec("f%d" % o, o, o, items))
+        res = census.classify(recs, accessories={})
+        rows = [(c["h"], c.get("variant"), c["outfits"]) for c in res["clusters"] if c["h"] is not None]
+        self.assertEqual(rows, [(0, None, [1, 2, 3, 4]), (0, 1, [5, 6, 7]), (0, 2, [8])])   # NOT a second hairstyle
+        for o in (5, 8):
+            r = res["recipes"]["f%d" % o]
+            self.assertEqual((r["verdict"], r["cluster"], r.get("variant")), ("FITTED VARIANT", 0, 1 if o == 5 else 2))
+            self.assertEqual(cls(res, "f%d" % o, ("row", 9)), "HEAD SET")
+        self.assertEqual(res["outfits"][8]["verdict"], "SHARED")
+        # a cluster differing in a non-chain key is NOT a fitted variant
+        recs2 = [crec("g%d" % o, o, o, head_items(10 * o, "hair0" if o <= 4 else "hair1")) for o in range(1, 8)]
+        res2 = census.classify(recs2, accessories={})
+        self.assertEqual([(c["h"], c.get("variant")) for c in res2["clusters"]], [(0, None), (1, None)])
+
+    def test_accessory_list_outfit_out_of_key(self):
+        recs = []
+        for o in range(1, 7):
+            items = [citem(10 * o, "b1s0", "face"), citem(10 * o + 1, "b17s0", "eye")]
+            if o <= 3:
+                items.append(citem(10 * o + 2, "b1s0", "acc"))                    # 3 outfits: core without the list
+            recs.append(crec("x%d" % o, o, o, items))
+        listed = {("x%d" % o, 10 * o + 2): "test accessory" for o in (1, 2, 3)}
+        res = census.classify(recs, accessories=listed)
+        self.assertEqual([(c["h"], len(c["outfits"])) for c in res["clusters"]], [(0, 6)])
+        self.assertEqual(cls(res, "x1", ("obj", 12)), "OUTFIT")
+        self.assertIn("test accessory", res["recipes"]["x1"]["classes"][("obj", 12)]["note"])
+        res = census.classify(recs, accessories={})
+        self.assertEqual(len([c for c in res["clusters"] if c["h"] is not None]), 2)   # the list is what joins them
+        self.assertIn(("kas08", 15), census.ACCESSORIES)
+        self.assertIn(("lei29", 13), census.ACCESSORIES)
+
+    def test_normals_out_of_key(self):
+        # two vertices of (position 3, normal 3, uv 2): the normal columns 3-5 come out of the content
+        words = (1.0, 2.0, 3.0, 0.0, 1.0, 0.0, 0.25, 0.5, 4.0, 5.0, 6.0, 0.0, 0.0, 1.0, 0.75, 1.0)
+        keep, normals = census.stream_floats(words, 8, {3, 4, 5})
+        self.assertEqual(keep, [1.0, 2.0, 3.0, 0.25, 0.5, 4.0, 5.0, 6.0, 0.75, 1.0])
+        self.assertEqual(normals, [0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+        recs = []
+        for o in (1, 2, 3):
+            face = citem(10 * o, "b1s0", "face")
+            face["normals"] = (0.0, 1.0, 0.04 * (o - 1) / 2)                    # neck-seam shading differs by outfit
+            recs.append(crec("n%d" % o, o, o, [face, citem(10 * o + 1, "b17s0", "eye")]))
+        res = census.classify(recs, accessories={})
+        cl = [c for c in res["clusters"] if c["h"] is not None]
+        self.assertEqual(len(cl), 1)
+        self.assertAlmostEqual(cl[0].get("normal_max", -1), 0.04, delta=1e-12)
+
+    def test_hidden_section_bone1_follows_hair(self):
+        # head-and-hair 4 is the larger bone-1 object of section 0 (2760 v) and 0 the smaller (134 v): "largest", not
+        # "first"; 39 is a hidden bone-1 bind with no copy row (Lei Fang's K19); 35 a copy destination of 0.
+        data = build_cat([(1, 0, 0), (1, 4, 0), (17, 1, 0), (1, 39, 4), (1, 35, 4)], [("copy", 0, 35), ("chain", 1, 4)])
+        cat = heads.read_cat(data)
+        f = census.follows_of(cat, heads.candidates(cat), {0: 134, 4: 2760, 1: 242, 39: 304, 35: 315})
+        self.assertEqual(f["follows"].get(("obj", 39)), ("obj", 4))
+        self.assertEqual(f["follows"].get(("obj", 35)), ("obj", 0))  # the copy rule wins for a copy destination
+        self.assertEqual(f["follows"].get(("row", 0)), ("obj", 0))
+        self.assertEqual(f["drives"].get(("row", 1)), ("obj", 4))
 
 
 class StdlibOnlyTest(unittest.TestCase):

@@ -4,15 +4,27 @@ A converted runtime .cat (the copy the game loads, build/runtime/<target>.cat) i
 (np_runs/d2u/t7/split_cats.py): the setup list at u32(+4) (items of (first byte & 3) + 1 words; key = word & 0xFFFF;
 0x200 holds the model op stream's offset), the op stream ((op >> 6) + 1 bytes per op, a 0 byte ends it; ops 1-4 open a
 section, 0x04 the hidden copies; 0x90 = bind [0x90, bone, object]), and the physics directory at u32(+8) (8-byte rows:
-tag, 3 bytes, u32 record offset relative to the directory; tag 255 ends). Records read: chain (tag 1) bone at +1;
-rigid (tag 3) u16 object at +0, bone at +3; knock-off (tag 0) bone at +1, u16 object at +50; copy (tag 250) >4HI =
-(0xFFFF, source, destination, 0, pointer).
+tag, 3 bytes, u32 record offset relative to the directory; tag 255 ends). Records read:
+  - chain (tag 1): bone at +1; u32 at +0x4c = offset (directory-relative) of the record naming the mesh it moves. The
+    editor engine writes it (doa2u_chain_writer.py:73-76 and :88-92 in the character editor's engine.zip): a direct
+    (-2) or anchored (-1) chain as '>hH' (tag, object); a rigid binding as a '>H' list of (flag 0x8000 | object), the
+    first being the chain's object. 0 means no such record.
+  - rigid (tag 3): u16 object at +0, draw mode at +2, bone at +3 (engine doa2u_accessory_writer.py:6-9 reads
+    `mode,bone = data[offset+2:offset+4]` and accepts bones 0-31 and 128; append_accessory rewrites only the object).
+  - knock-off (tag 0): bone at +1, u16 object at +50.
+  - copy (tag 250): >4HI = (0xFFFF, source, destination, 0, pointer).
 
 The head set's candidates are the objects bound to bones 1, 17 or 21, the objects drawn by a rigid or knock-off row on
-bone 1, and the destinations of copy rows whose source is a candidate; rows: bone-1 chains, rigid / knock-off rows
-naming a candidate object, copy rows from a candidate source. Which candidates form a shared hairstyle is decided
-offline by census.py (the dev tool) and shipped in data/head_sets.json; apply() checks a player's converted .cat
-against that table and falls back to the costume's own head when they disagree.
+bone 1, and the destinations of copy rows whose source is a candidate; rows: rigid / knock-off rows naming a candidate
+object, copy rows from a candidate source, and chain rows on bone 1 or moving a candidate object. Which candidates form
+a shared hairstyle is decided offline by census.py (the dev tool) and shipped in data/head_sets.json; apply() checks a
+player's converted .cat against that table, per recipe.
+
+Fallback semantics for the library (ledger Q12a.17; implemented by Task 12b, not here):
+  - if any recipe of an outfit gets status 'own-head' from apply(), the whole outfit becomes ONE costume: its v0
+    recipe's whole model, no hairstyle rows, no underwear buttons, with the reason named;
+  - if a hairstyle row's part source recipe gets 'own-head', that row (and its fitted variants) is dropped from every
+    outfit of the character, named; the table's rows shrink accordingly.
 """
 import hashlib
 import struct
@@ -81,11 +93,17 @@ def read_cat(data):
         later = [s for s in starts if s > off]
         row = {"index": k, "tag": tag, "kind": TAG_KIND.get(tag, "tag%d" % tag), "offset": off,
                "end": later[0] if later else len(d) - ph, "bone": None, "object": None, "source": None,
-               "destination": None}
+               "destination": None, "moves": None, "ref": None}
         if at + 52 > len(d) and tag in (0,):
             raise ValueError("knock-off record past the end")
         if tag == 1:
             row["bone"] = d[at + 1]
+            ref = _u32(d, at + 0x4c)
+            if ref and ph + ref + 4 <= len(d):
+                kind16, obj = struct.unpack_from(">hH", d, ph + ref)
+                row["object"] = obj if kind16 in (-2, -1) else (kind16 & 0x7FFF if kind16 >= 0 else None)
+                row["moves"] = {-2: "direct", -1: "anchored"}.get(kind16, "rigid" if kind16 >= 0 else None)
+                row["ref"] = ref
         elif tag == 3:
             row["object"], row["bone"] = struct.unpack_from(">H", d, at)[0], d[at + 3]
         elif tag == 0:
@@ -104,15 +122,15 @@ def candidates(cat):
             objects.setdefault(obj, "bone%d" % bone)
     rows = []
     for row in cat["rows"]:
-        kind = row["kind"]
-        if kind == "chain" and row["bone"] == 1:
-            rows.append(row["index"])
-        elif kind in ("rigid", "knock") and (row["object"] in objects or row["bone"] == 1):
-            objects.setdefault(row["object"], kind)
+        if row["kind"] in ("rigid", "knock") and (row["object"] in objects or row["bone"] == 1):
+            objects.setdefault(row["object"], row["kind"])
             rows.append(row["index"])
     for row in cat["rows"]:
         if row["kind"] == "copy" and row["source"] in objects:
             objects.setdefault(row["destination"], "copy")
+            rows.append(row["index"])
+    for row in cat["rows"]:
+        if row["kind"] == "chain" and (row["bone"] == 1 or row["object"] in objects):
             rows.append(row["index"])
     return {"objects": objects, "rows": sorted(rows)}
 

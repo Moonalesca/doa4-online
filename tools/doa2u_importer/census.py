@@ -136,8 +136,30 @@ def _bone1(it):
     return it["id"][0] == "obj" and (it["tag"].startswith("b1s") or it["tag"] in ("rigid1", "knock1"))
 
 
-def classify(recipes, eps=EPS, core=CORE_OUTFITS):
-    """recipes: [{asset, outfit, internal, slots, items: [{id, tag, shape, floats, follows}]}] of ONE character."""
+def _eye(it):
+    return it["id"][0] == "obj" and it["tag"].startswith(("b17s", "b21s"))
+
+
+# Accessories ruled OUTFIT and out of the head-set key by name (ledger Q12a.16 (4)), reviewed in task-12a-review.md
+# 4(a): a bone-1 object whose geometry recurs in other outfits with other textures. {(asset, object): (vertices,
+# reason)}. Object numbers read from the census itself (np_runs/d2u2/t12/a/acc_lookup.log); run() refuses an entry
+# whose recipe lacks that object, or whose object is not a candidate of that vertex count.
+_K45 = (160, "review K45: 160 v bone-1 accessory of Kasumi COS 9, 17, 19, 20 (COS 7's object with other textures)")
+_K55 = (130, "review K55: 130 v bone-1 accessory of Lei Fang COS 15, 18, 19, 20")
+ACCESSORIES = {
+    ("kas08", 15): _K45, ("kas28", 17): _K45, ("kas48", 17): _K45, ("kas68", 17): _K45,
+    ("kas17", 20): _K45, ("kas37", 20): _K45, ("kas57", 20): _K45, ("kas77", 20): _K45,
+    ("kas18", 16): _K45, ("kas38", 16): _K45,
+    ("kas19", 14): _K45, ("kas39", 15): _K45, ("kas59", 15): _K45, ("kas79", 15): _K45,
+    ("lei09", 14): _K55, ("lei29", 13): _K55, ("lei16", 14): _K55, ("lei36", 14): _K55,
+    ("lei13", 14): _K55, ("lei33", 14): _K55, ("lei15", 14): _K55, ("lei35", 13): _K55,
+}
+
+
+def classify(recipes, eps=EPS, core=CORE_OUTFITS, accessories=None):
+    """recipes: [{asset, outfit, internal, slots, items: [{id, tag, shape, floats, follows, drives, normals}]}] of ONE
+    character. accessories: {(asset, object number): reason} forced OUTFIT and out of the key (default ACCESSORIES)."""
+    accessories = ACCESSORIES if accessories is None else accessories
     by_outfit = collections.defaultdict(list)
     for r in recipes:
         by_outfit[r["outfit"]].append(r)
@@ -158,6 +180,10 @@ def classify(recipes, eps=EPS, core=CORE_OUTFITS):
                 continue
             k, outs = it["key"], outfits_of[it["key"]]
             note = ""
+            if it["id"][0] == "obj" and (r["asset"], it["id"][1]) in accessories:
+                acc = accessories[(r["asset"], it["id"][1])]
+                tent[(r["asset"], it["id"])] = ("OUTFIT", "accessory, " + (acc[1] if isinstance(acc, tuple) else acc))
+                continue
             if len(outs) >= core:
                 t = "CORE"
             elif len(outs) == 1:
@@ -165,6 +191,8 @@ def classify(recipes, eps=EPS, core=CORE_OUTFITS):
             else:
                 t = "OUTFIT"
                 note = "shared with COS %s" % ", ".join(str(o) for o in sorted(outs - {r["outfit"]}))
+            if t == "OUTFIT" and _eye(it):  # Q12a.16 (6): an eye is never OUTFIT
+                t, note = "VARIANT?", "eye (never OUTFIT)" + ("; " + note if note else "")
             tent[(r["asset"], it["id"])] = (t, note)
         dup = [k for k, c in keys_of[r["asset"]].items() if c > 1]
         if dup:
@@ -198,15 +226,40 @@ def classify(recipes, eps=EPS, core=CORE_OUTFITS):
         clusters.append({"key": list(key), "recipes": [r["asset"] for r in rs], "outfits": outs,
                          "shared": bool(key) and len(outs) >= 2, "h": None,
                          "first": min((r["outfit"], r["internal"]) for r in rs)})
-    shared = sorted((c for c in clusters if c["shared"]), key=lambda c: c["first"])
+    # Q12a.16 (5): a cluster whose key differs from a larger shared cluster's only in chain keys is a FITTED VARIANT of
+    # it (its own part, the same row name).
+    chain_keys = {it["key"] for r in recipes for it in r["items"] if it.get("follows") is None
+                  and it["tag"].startswith("chain")}
+
+    def nonchain(c):
+        return collections.Counter(k for k in c["key"] if k not in chain_keys)
+    for c in clusters:
+        c["fitted_of"] = None
+        if not c["key"]:
+            continue
+        bases = [b for b in clusters if b is not c and b["shared"] and nonchain(b) == nonchain(c)
+                 and (len(b["outfits"]), [-x for x in b["first"]]) > (len(c["outfits"]), [-x for x in c["first"]])]
+        if bases:
+            c["fitted_of"] = max(bases, key=lambda b: (len(b["outfits"]), [-x for x in b["first"]]))
+    shared = sorted((c for c in clusters if c["shared"] and c["fitted_of"] is None), key=lambda c: c["first"])
     for h, c in enumerate(shared):
         c["h"] = h
-    clusters.sort(key=lambda c: (c["h"] is None, c["first"]))
+    for c in clusters:  # a variant of a variant takes its base's base
+        while c["fitted_of"] is not None and c["fitted_of"]["fitted_of"] is not None:
+            c["fitted_of"] = c["fitted_of"]["fitted_of"]
+    nvar = collections.Counter()
+    for c in sorted((c for c in clusters if c["fitted_of"] is not None), key=lambda c: c["first"]):
+        c["h"] = c["fitted_of"]["h"]
+        nvar[c["h"]] += 1
+        c["variant"] = nvar[c["h"]]
+    for c in clusters:
+        c.setdefault("variant", None)
+    clusters.sort(key=lambda c: (c["h"] is None, c["h"] if c["h"] is not None else 0, c["variant"] or 0, c["first"]))
     cluster_of = {a: c for c in clusters for a in c["recipes"]}
     out = {}
     for r in recipes:
         c = cluster_of.get(r["asset"])
-        ok = c is not None and c["shared"]
+        ok = c is not None and (c["shared"] or c["fitted_of"] is not None)
         classes = {}
         for it in r["items"]:
             if it.get("follows") is not None:
@@ -233,12 +286,24 @@ def classify(recipes, eps=EPS, core=CORE_OUTFITS):
                 f = nxt.get("follows")
             src = classes[f]
             classes[it["id"]] = {"class": src["class"], "h": src["h"], "key": None, "note": "follows %s %d" % f}
+        for it in r["items"]:  # Q12a.16 (1): a chain row takes the class of the object it moves; it keeps its key
+            if "drives" not in it or it.get("follows") is not None:
+                continue
+            d = it["drives"]
+            if d is None:
+                classes[it["id"]].update({"class": "OUTFIT", "h": None, "note": "moves a body object"})
+                continue
+            if d not in classes:
+                raise ValueError("%s: %s moves %s, which the recipe does not hold" % (r["asset"], it["id"], d))
+            classes[it["id"]].update({"class": classes[d]["class"], "h": classes[d]["h"], "note": "moves %s %d" % d})
         if not ok:
             for it in r["items"]:
-                if classes[it["id"]]["class"] == "OUTFIT" and _bone1(it) and it.get("follows") is None:
-                    controller.append("%s (MISMATCH) keeps bone-1 OUTFIT object %s in its body (two heads if a shared "
-                                      "hairstyle is worn)" % (r["asset"], it["id"][1]))
-        out[r["asset"]] = {"verdict": "SHARED" if ok else "MISMATCH", "cluster": c["h"] if ok else None,
+                if classes[it["id"]]["class"] == "OUTFIT" and (_bone1(it) or _eye(it)) and it.get("follows") is None:
+                    controller.append("%s (MISMATCH) keeps head-bone OUTFIT object %s (%s) in its body"
+                                      % (r["asset"], it["id"][1], classes[it["id"]]["note"] or it["tag"]))
+        fitted = ok and c["fitted_of"] is not None
+        out[r["asset"]] = {"verdict": "FITTED VARIANT" if fitted else "SHARED" if ok else "MISMATCH",
+                           "cluster": c["h"] if ok else None, "variant": c["variant"] if ok else None,
                            "classes": classes}
     outfits = {}
     for o, rs in sorted(by_outfit.items()):
@@ -261,6 +326,19 @@ def classify(recipes, eps=EPS, core=CORE_OUTFITS):
             controller.append("%s (COS %s) MISMATCH: nearest shared hairstyle %d; keys only here %s, only there %s"
                               % (r["asset"], r["outfit"], near["h"], sorted((mine - theirs).elements()),
                                  sorted((theirs - mine).elements())))
+    # Q12a.16 (2): per cluster, the largest normal difference between items of one key (normals are not in the key)
+    for c in clusters:
+        first, worst = {}, 0.0
+        for a in c["recipes"]:
+            for it in next(r for r in recipes if r["asset"] == a)["items"]:
+                if it.get("follows") is not None or not it.get("normals"):
+                    continue
+                ref = first.setdefault(it["key"], it["normals"])
+                if len(ref) == len(it["normals"]):
+                    worst = max(worst, _dist(ref, it["normals"]))
+        c["normal_max"] = worst
+    for c in clusters:
+        c["fitted_of"] = None if c["fitted_of"] is None else c["fitted_of"]["h"]
     key_info = {}
     for it in keyed:
         key_info.setdefault(it["key"], "%s %s" % (it["tag"], it["shape"][0] if it["shape"] and isinstance(
@@ -268,6 +346,77 @@ def classify(recipes, eps=EPS, core=CORE_OUTFITS):
     return {"recipes": out, "outfits": outfits, "clusters": clusters, "controller": controller,
             "histogram": histogram, "stats": stats, "outfits_of_key": {k: sorted(v) for k, v in outfits_of.items()},
             "key_info": key_info}
+
+
+# ----------------------------------------------------------------------------------------- record and stream content
+def chain_content(cat_bytes, ph, row):
+    """A chain row's content (shape, floats): its record bytes as big-endian words; pointers into its own span made
+    relative; the word naming the moved object (at the row's 'ref') masked to its kind, never the object number
+    (ledger Q12a.16 (1)); other words with exponent 0 or 255 (integers, flags, zero) exact; the rest floats."""
+    d = cat_bytes
+    rec = d[ph + row["offset"]:ph + row["end"]]
+    words = struct.unpack(">%dI" % (len(rec) // 4), rec[:len(rec) // 4 * 4])
+    masked = (row["ref"] - row["offset"]) // 4 if row.get("ref") and row["offset"] <= row["ref"] < row["end"] else None
+    shape, floats = [len(rec)], []
+    for i, w in enumerate(words):
+        if i == masked:
+            shape.append(("moves", row.get("moves")))
+        elif row["offset"] <= w < row["end"]:
+            shape.append(("p", w - row["offset"]))
+        elif ((w >> 23) & 0xFF) in (0, 255):
+            shape.append(("x", w))
+        else:
+            shape.append("f")
+            floats.append(struct.unpack(">f", struct.pack(">I", w))[0])
+    return tuple(shape), tuple(floats)
+
+
+def stream_floats(words, stride_words, normal_columns):
+    """Split one vertex stream's float words into (content floats, normals): the normal attribute's columns
+    (ledger Q12a.16 (2)) are left out of the content and returned apart."""
+    keep, normals = [], []
+    for i, w in enumerate(words):
+        (normals if i % stride_words in normal_columns else keep).append(w)
+    return keep, normals
+
+
+def follows_of(cat, cand, vertices):
+    """Which candidate follows which (by id): copy destinations and copy rows follow the copy source (R2); rigid and
+    knock-off rows follow their object; a bone-1 bind in the hidden section that is no copy destination follows the
+    recipe's largest bone-1 object of section 0 (the hair, Q12a.16 (3)). Chain rows are keyed and only 'drive' their
+    object: {'follows': {id: id}, 'drives': {row id: object id or None}}."""
+    rows = {r["index"]: r for r in cat["rows"]}
+    follows, drives = {}, {}
+    for i in cand["rows"]:
+        r = rows[i]
+        if r["kind"] == "copy":
+            follows[("obj", r["destination"])] = ("obj", r["source"])
+            follows[("row", i)] = ("obj", r["source"])
+        elif r["kind"] in ("rigid", "knock"):
+            follows[("row", i)] = ("obj", r["object"])
+        elif r["kind"] == "chain":
+            drives[("row", i)] = ("obj", r["object"]) if r["object"] in cand["objects"] else None
+    main = [(vertices.get(o, 0), -o) for b, o, s in cat["binds"] if b == 1 and s == 0]
+    hair = -max(main)[1] if main else None
+    for b, o, s in cat["binds"]:
+        if b == 1 and s == 4 and ("obj", o) not in follows and hair is not None:
+            follows[("obj", o)] = ("obj", hair)
+    return {"follows": follows, "drives": drives}
+
+
+def straddling(cat_rows, klass):
+    """Directory rows whose named objects (a chain's moved object, a rigid / knock-off object, a copy's source and
+    destination) and the row itself do not share one class. cat_rows: [index, kind, bone, object, source,
+    destination]; klass: {(kind, number): class}; anything absent is BODY."""
+    out = []
+    for idx, kind, bone, obj, src, dst in cat_rows:
+        named = [x for x in (obj, src, dst) if x is not None]
+        if not named:
+            continue
+        cs = {klass.get(("obj", x), "BODY") for x in named} | {klass.get(("row", idx), "BODY")}
+        if len(cs) > 1:
+            out.append({"row": idx, "kind": kind, "named": named, "classes": sorted(cs)})
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ bodies and glasses
@@ -438,14 +587,19 @@ class Decoded:
         d = self.native.data
         for oi, obj in enumerate(objs):
             ms = by_obj.get(oi, [])
-            layout, idx, floats = [], [], []
+            layout, idx, floats, normals = [], [], [], []
             for m in ms:
                 attrs = tuple((a.stream, a.offset, a.kind, a.usage, a.usage_index) for a in m.attributes)
                 self.kinds.update(a.kind for a in m.attributes)
                 layout.append((m.vertex_count, tuple(s for _, s in m.streams), attrs, len(m.indices)))
                 idx.append(hashlib.sha256(struct.pack(">%dH" % len(m.indices), *m.indices)).hexdigest())
-                for off, stride in m.streams:
-                    floats.extend(struct.unpack_from(">%df" % (stride * m.vertex_count // 4), d, off))
+                for si, (off, stride) in enumerate(m.streams):
+                    ncols = {a.offset // 4 + j for a in m.attributes if a.stream == si and a.usage == 3
+                             for j in range(F.FLOAT_FORMATS[a.kind][1])}
+                    keep, nrm = stream_floats(struct.unpack_from(">%df" % (stride * m.vertex_count // 4), d, off),
+                                              stride // 4, ncols)
+                    floats.extend(keep)
+                    normals.extend(nrm)
             subs = r.children(obj)
             texs, subrows, texidx = [], [], []
             for si, sub in enumerate(subs):
@@ -456,7 +610,7 @@ class Decoded:
             self.objects[oi] = {"vertices": sum(m.vertex_count for m in ms),
                                 "triangles": sum(len(m.faces) for m in ms),
                                 "geom": (tuple(layout), tuple(idx), tuple(subrows)), "floats": tuple(floats),
-                                "textures": tuple(texs), "texture_indices": tuple(texidx)}
+                                "normals": tuple(normals), "textures": tuple(texs), "texture_indices": tuple(texidx)}
 
     def texture_key(self, index):
         if index == 0xFFFFFFFF:
@@ -503,23 +657,11 @@ class Decoded:
         top = max(buckets.values(), key=len)
         return tuple(round(sum(p[c] for p in top) / len(top)) for c in range(3)), len(top), w * h
 
-    def chain_item(self, row):
-        """A bone-1 chain row's content: its record bytes as words; pointers into its own span made relative,
-        words with exponent 0 or 255 (integers, flags, zero) exact, other words floats."""
-        d, ph = self.cat_bytes, self.cat["directory"]
-        rec = d[ph + row["offset"]:ph + row["end"]]
-        words = struct.unpack(">%dI" % (len(rec) // 4), rec[:len(rec) // 4 * 4])
-        shape, floats = [len(rec)], []
-        for w in words:
-            if row["offset"] <= w < row["end"]:
-                shape.append(("p", w - row["offset"]))
-            elif ((w >> 23) & 0xFF) in (0, 255):
-                shape.append(("x", w))
-            else:
-                shape.append("f")
-                floats.append(struct.unpack(">f", struct.pack(">I", w))[0])
-        return {"id": ("row", row["index"]), "tag": "chain%d" % row["bone"], "shape": tuple(shape),
-                "floats": tuple(floats), "follows": None}
+    def chain_item(self, row, drives):
+        """A chain row's census item: chain_content (moved-object word masked); it drives its moved object."""
+        shape, floats = chain_content(self.cat_bytes, self.cat["directory"], row)
+        return {"id": ("row", row["index"]), "tag": "chain%d" % row["bone"], "shape": shape, "floats": floats,
+                "follows": None, "drives": drives}
 
     def bind_of(self):
         out = {}
@@ -531,14 +673,8 @@ class Decoded:
         """The census items of this recipe's head candidates."""
         binds = self.bind_of()
         rows = {r["index"]: r for r in self.cat["rows"]}
-        follows = {}
-        for i in self.cand["rows"]:
-            r = rows[i]
-            if r["kind"] == "copy":
-                follows[("obj", r["destination"])] = ("obj", r["source"])
-                follows[("row", i)] = ("obj", r["source"])
-            elif r["kind"] in ("rigid", "knock"):
-                follows[("row", i)] = ("obj", r["object"])
+        f = follows_of(self.cat, self.cand, {o: v["vertices"] for o, v in self.objects.items()})
+        follows, drives = f["follows"], f["drives"]
         out = []
         for oi in sorted(self.cand["objects"]):
             o = self.objects[oi]
@@ -548,11 +684,11 @@ class Decoded:
                 r = next(r for r in self.cat["rows"] if r["object"] == oi and r["kind"] in ("rigid", "knock"))
                 tag = "%s%d" % (r["kind"], r["bone"])
             out.append({"id": ("obj", oi), "tag": tag, "shape": (o["vertices"], o["geom"], o["textures"]),
-                        "floats": o["floats"], "follows": follows.get(("obj", oi))})
+                        "floats": o["floats"], "normals": o["normals"], "follows": follows.get(("obj", oi))})
         for i in self.cand["rows"]:
             r = rows[i]
             if r["kind"] == "chain":
-                out.append(self.chain_item(r))
+                out.append(self.chain_item(r, drives[("row", i)]))
             else:
                 out.append({"id": ("row", i), "tag": r["kind"], "shape": (), "floats": (), "follows": follows[("row", i)]})
         return out
@@ -645,6 +781,9 @@ def run(args):
                 e = menu[a]
                 recs.append({"asset": a, "outfit": e["cos"], "internal": e["internal"], "slots": e["slots"],
                              "items": dec[a].items()})
+            for (a, obj), (verts, reason) in ACCESSORIES.items():
+                if a in dec and not (obj in dec[a].cand["objects"] and dec[a].objects[obj]["vertices"] == verts):
+                    raise ValueError("ACCESSORIES entry %s object %d is not a %d-vertex candidate there" % (a, obj, verts))
             res = classify(recs)
             part["classify"] = {"clusters": res["clusters"], "controller": res["controller"],
                                 "histogram": res["histogram"], "stats": {k: v for k, v in res["stats"].items()},
@@ -662,9 +801,12 @@ def run(args):
                     b["objects"].sort()
                     b["rows"].sort()
                 binds = dd.bind_of()
+                cat_rows = [[x["index"], x["kind"], x["bone"], x["object"], x["source"], x["destination"]]
+                            for x in dd.cat["rows"]]
                 part["recipes"][a] = {
-                    "cat_rows": [[x["index"], x["kind"], x["bone"], x["object"], x["source"], x["destination"]]
-                                 for x in dd.cat["rows"]],
+                    "cat_rows": cat_rows, "variant": rr["variant"],
+                    "straddling": straddling(cat_rows, {iid: c["class"] for iid, c in rr["classes"].items()}),
+                    "rigid_flags": [x["index"] for x in dd.cat["rows"] if x["kind"] == "rigid" and x["bone"] >= 128],
                     "menu": menu[a], "folder": os.path.dirname(dd.cat_path), "cat_sha256": dd.cat_sha,
                     "cat_size": len(dd.cat_bytes), "tpr_size": len(dd.tpr_bytes),
                     "candidates": {"objects": sorted(dd.cand["objects"]), "rows": dd.cand["rows"]},
@@ -694,7 +836,14 @@ def run(args):
             for o, info in sorted(res["outfits"].items()):
                 rs = sorted(info["recipes"], key=lambda a: menu[a]["internal"])
                 base = rs[0]
-                under[str(o)] = {"base": base, "listed": o in UNDERWEAR.get(ch, ()), "pairs": []}
+                under[str(o)] = {"base": base, "listed": o in UNDERWEAR.get(ch, ()), "pairs": [], "groups": []}
+                for a in rs:  # underwear groups: recipes whose bodies merge share the group's first body
+                    g = next((g for g in under[str(o)]["groups"]
+                              if body_compare(bodies[g["body"]], bodies[a])["summary"] == "merge"), None)
+                    if g is None:
+                        under[str(o)]["groups"].append({"body": a, "recipes": [a]})
+                    else:
+                        g["recipes"].append(a)
                 for a in rs[1:]:
                     cmp_ = body_compare(bodies[base], bodies[a])
                     under[str(o)]["pairs"].append({"a": base, "b": a, "summary": cmp_["summary"],
@@ -775,8 +924,10 @@ def report(args):
             parts[ch] = json.load(f)
     table = {"format": 1, "eps": EPS, "core_outfits": CORE_OUTFITS,
              "note": "Task 12a census over the 131 converted runtime copies; object numbers and directory-row "
-                     "indices per recipe; heads.apply() checks a player's .cat against cat_sha256 or candidates.",
-             "recipes": {}}
+                     "indices per recipe; heads.apply() checks a player's .cat against cat_sha256 or candidates. "
+                     "outfits: slot -> recipe and the underwear body groups; hairstyles: each row (variant = fitted "
+                     "variant of row h) with its part source recipe, objects, rows and sizes. Fallbacks: heads.py.",
+             "recipes": {}, "outfits": {}, "hairstyles": {}}
     md, log, surprises = [], [], []
     md.append("# Task 12a census (DOA2U phase 2): head sets, Leon's knock-off items, underwear bodies\n")
     md.append("eps %g (ledger Q12a.11), core keys = keys in at least %d outfits (Q12a.14), copies and rows follow "
@@ -796,7 +947,31 @@ def report(args):
                 row["knock_off"] = e["knock_off"]
             else:
                 row["classes"] = e["classes"]
+                row["variant"] = e["variant"]
             table["recipes"][a] = row
+        if ch != 8:  # Q12a.17: per outfit its slots and underwear bodies; per hairstyle row its part source
+            outs = {}
+            for o, info in part["classify"]["outfits"].items():
+                slots = {}
+                for a in info["recipes"]:
+                    for s in part["recipes"][a]["menu"]["slots"]:
+                        slots[str(s)] = a
+                outs[o] = {"verdict": info["verdict"], "slots": dict(sorted(slots.items())), "underwear": [
+                    {"body": g["body"], "recipes": g["recipes"], "tpr_size": part["recipes"][g["body"]]["tpr_size"],
+                     "cat_size": part["recipes"][g["body"]]["cat_size"]} for g in part["underwear"][o]["groups"]]}
+            table["outfits"][str(ch)] = outs
+            hs = []
+            for cl in part["classify"]["clusters"]:
+                if cl["h"] is None:
+                    continue
+                src = min(cl["recipes"], key=lambda a: (part["recipes"][a]["menu"]["cos"],
+                                                        part["recipes"][a]["menu"]["internal"]))
+                e = part["recipes"][src]
+                hs.append({"h": cl["h"], "variant": cl["variant"], "source": src, "outfits": cl["outfits"],
+                           "recipes": cl["recipes"], "objects": e["classes"]["HEAD SET"]["objects"],
+                           "rows": e["classes"]["HEAD SET"]["rows"], "tpr_size": e["tpr_size"],
+                           "cat_size": e["cat_size"]})
+            table["hairstyles"][str(ch)] = hs
         for x in part["reparse"]:
             log.append("%-6s %-7s %s size %d binds %d rows %s settings %s | cat %d %s %#x, tpr %d %s %#x: %s%s" % (
                 x["asset"], x["cut"], "ok    " if x["ok"] else "FAILED", x["size"], x["binds"], x["rows"],
@@ -853,19 +1028,22 @@ def report(args):
                 for k, v in near.items())))
         md.append("Outfits per key (histogram, outfits: keys): %s\n" % c["histogram"])
         md.append("### Clusters (by head-set key; h = shared hairstyle)\n")
-        md.append("| h | shared | outfits | recipes (asset COS/internal, internal//20, slots) |")
-        md.append("|---|---|---|---|")
-        nshared = 0
+        md.append("| h | fitted variant | shared | outfits | largest normal difference | recipes (asset COS/internal, "
+                  "internal//20, slots) |")
+        md.append("|---|---|---|---|---|---|")
+        nshared = nfitted = 0
         for cl in c["clusters"]:
-            nshared += 1 if cl["shared"] else 0
+            nshared += 1 if cl["h"] is not None and cl["variant"] is None else 0
+            nfitted += 1 if cl["variant"] is not None else 0
             mem = []
             for a in cl["recipes"]:
                 m = part["recipes"][a]["menu"]
                 mem.append("%s %d/%d, %d, v%s" % (a, m["cos"], m["internal"], m["internal"] // 20,
                                                    ",".join(map(str, m["slots"]))))
-            md.append("| %s | %s | %s | %s |" % ("-" if cl["h"] is None else cl["h"], "yes" if cl["shared"] else "no",
-                                                 cl["outfits"], "; ".join(mem)))
-            if cl["shared"]:
+            md.append("| %s | %s | %s | %s | %.3g | %s |" % (
+                "-" if cl["h"] is None else cl["h"], "-" if cl["variant"] is None else "of h%d, #%d" % (cl["h"], cl["variant"]),
+                "yes" if cl["shared"] else "no", cl["outfits"], cl["normal_max"], "; ".join(mem)))
+            if cl["shared"] and cl["variant"] is None:
                 d20 = collections.Counter(part["recipes"][a]["menu"]["internal"] // 20 for a in cl["recipes"])
                 major = d20.most_common(1)[0][0]
                 odd = [a for a in cl["recipes"] if part["recipes"][a]["menu"]["internal"] // 20 != major]
@@ -873,15 +1051,20 @@ def report(args):
                     surprises.append("%s hairstyle %d (mostly internal//20 = %d): %s disagree with internal//20"
                                      % (part["name"], cl["h"], major, ", ".join(
                                          "%s (internal %d)" % (a, part["recipes"][a]["menu"]["internal"]) for a in odd)))
-        md.append("\n%s has %d shared hairstyles by this rule.\n" % (part["name"], nshared))
-        md.append("### Shared hairstyles: the part's source recipe\n")
+        mism = sorted(int(o) for o, info in c["outfits"].items() if info["verdict"] == "MISMATCH")
+        md.append("\n%s has %d shared hairstyles and %d fitted variants by these rules; MISMATCH outfits: %s.\n"
+                  % (part["name"], nshared, nfitted, mism or "none"))
+        surprises.append("%s: %d hairstyles + %d fitted variants; MISMATCH outfits %s" % (part["name"], nshared, nfitted,
+                                                                                         mism or "none"))
+        md.append("### Hairstyle rows: the part's source recipe (fitted variants included)\n")
         for cl in c["clusters"]:
-            if not cl["shared"]:
+            if cl["h"] is None:
                 continue
             src = min(cl["recipes"], key=lambda a: (part["recipes"][a]["menu"]["cos"], part["recipes"][a]["menu"]["internal"]))
             e = part["recipes"][src]
-            md.append("- h%d: %s (COS %d, internal %d): HEAD SET %s" % (cl["h"], src, e["menu"]["cos"], e["menu"]["internal"],
-                                                                     _objs(e["classes"]["HEAD SET"])))
+            md.append("- h%d%s: %s (COS %d, internal %d), outfits %s: HEAD SET %s" % (
+                cl["h"], "" if cl["variant"] is None else " fitted #%d" % cl["variant"], src, e["menu"]["cos"],
+                e["menu"]["internal"], cl["outfits"], _objs(e["classes"]["HEAD SET"])))
         md.append("\n### Outfits: slot -> recipe -> cluster, verdict, the body 12b would cut\n")
         md.append("| COS | verdict | slots | body recipe(s) | underwear |")
         md.append("|---|---|---|---|---|")
@@ -921,20 +1104,17 @@ def report(args):
             md.append("| %s | %d | %d | %s | %s | %s | %s | %s | %s |" % (
                 a, e["menu"]["cos"], e["menu"]["internal"], e["verdict"], "-" if e["hairstyle"] is None else e["hairstyle"],
                 *[(_objs(cl[k]) if k in cl else "") for k in ("HEAD SET", "OUTFIT", "VARIANT ITEM", "OWN HEAD")]))
-        strad = []
-        for a, e in part["recipes"].items():
-            klass = {(i["id"][0], i["id"][1]): i["class"] for i in e["items"]}
-            for r in e["cat_rows"]:
-                idx, kind, bone, obj, src, dst = r
-                named = [x for x in (obj, src, dst) if x is not None]
-                cs = {klass.get(("obj", x), "BODY") for x in named}
-                if kind != "chain" and named:
-                    cs.add(klass.get(("row", idx), "BODY"))
-                if len(cs) > 1:
-                    strad.append("%s row %d (%s) names %s: %s" % (a, idx, kind, named, sorted(cs)))
-        md.append("\n### Straddling rows (a row whose named objects fall in two classes)\n")
-        md.append("\n".join("- " + s for s in strad) if strad else "None: every directory row's named objects and the "
-                                                                    "row itself share one class.")
+        strad = ["%s row %d (%s) names %s: %s" % (a, s["row"], s["kind"], s["named"], s["classes"])
+                 for a, e in part["recipes"].items() for s in e["straddling"]]
+        md.append("\n### Straddling rows (a row whose named objects, a chain's moved object included, fall in two "
+                  "classes)\n")
+        md.append("\n".join("- " + s for s in strad) if strad else "None: every directory row's named objects (chains' "
+                                                                    "moved objects included) and the row share one class.")
+        if strad:
+            surprises.append("%s: %d straddling rows (see census.md)" % (part["name"], len(strad)))
+        flags = ["%s rows %s" % (a, e["rigid_flags"]) for a, e in part["recipes"].items() if e["rigid_flags"]]
+        if flags:
+            surprises.append("%s: rigid rows with a bone selector >= 128: %s" % (part["name"], "; ".join(flags)))
         for s in c["controller"]:
             surprises.append("%s: %s" % (part["name"], s))
         if ch == 5:
