@@ -33,6 +33,18 @@ std::string PartKey(const Outfit& o, const PartRef& p) {
   return o.source + "\n" + std::to_string(o.character) + "\n" + p.id;
 }
 
+// D2's mixed outfit (Task 11c): R >= 2 rows, one that can resolve to a part (part, or retail: Order cannot see the head
+// list) and one that can resolve to none (none, or retail on a list too short for it).
+bool Mixed(const Outfit& o) {
+  if (o.parts.size() < 2) return false;
+  bool part = false, none = false;
+  for (const PartRef& p : o.parts) {
+    part = part || p.kind != PartRef::Kind::kNone;
+    none = none || p.kind != PartRef::Kind::kPart;
+  }
+  return part && none;
+}
+
 // An outfit as a list entry's identity set: character, label, source, identity; body 0's pair as its body files (so it is
 // never read as a colour slot), no part files.
 Entry OutfitEntry(const CheckedOutfit& c) {
@@ -70,7 +82,8 @@ std::vector<uint8_t> Layout::SecondTable(uint8_t archive, uint32_t first_entry) 
 std::vector<afs::Appended> Layout::AppendedEntries(const std::vector<Checked>& held,
                                                    const std::vector<CheckedOutfit>& held_outfits) const {
   std::vector<afs::Appended> out(static_cast<size_t>(NumberCount()));
-  // Each use's list entry k, its file j (0 body tpr, 1 body cat, 2 part tpr, 3 part cat) and the body or row index.
+  // Each use's list entry k, its file j (0 body tpr, 1 body cat, 2 part tpr, 3 part cat; an outfit's 4-5 its no-part pair)
+  // and the body or row index.
   std::vector<Use> all = uses;
   if (all.empty()) {
     for (size_t k = 0; k < list.size(); ++k) {
@@ -86,7 +99,9 @@ std::vector<afs::Appended> Layout::AppendedEntries(const std::vector<Checked>& h
         return c.outfit.identity == e.costume.identity;
       });
       if (match == held_outfits.end()) continue;  // a placeholder
-      const std::vector<HeldPair>& pairs = u.file < 2 ? match->bodies : match->parts;
+      // Files 0-1 and a mixed outfit's no-part pair 4-5 (Task 11c: body u's own sources again) read the bodies.
+      const bool body = u.file < 2 || u.file == 4 || u.file == 5;
+      const std::vector<HeldPair>& pairs = body ? match->bodies : match->parts;
       if (size_t(u.index) >= pairs.size()) continue;
       out[i].data = (u.file % 2 == 0) ? pairs[size_t(u.index)].tpr : pairs[size_t(u.index)].cat;
       continue;
@@ -128,7 +143,11 @@ std::vector<costumes::Extra> Layout::TableRows(const std::function<std::vector<H
         } else if (o.parts[r].kind == PartRef::Kind::kRetail && o.parts[r].retail < pairs.size()) {
           part = pairs[o.parts[r].retail];
         }
-        x.records.push_back({e.body_numbers[u].first, e.body_numbers[u].second, part.first, part.second});
+        // Task 11c: in a mixed outfit a record with no part takes body u's no-part pair (the loader's flags-0 path,
+        // sub_823FE150 :51-88, would otherwise keep the previous record's part on).
+        const bool no_part = part.first == kNone && part.second == kNone;
+        const HeadPair body = no_part && u < e.no_part_numbers.size() ? e.no_part_numbers[u] : e.body_numbers[u];
+        x.records.push_back({body.first, body.second, part.first, part.second});
       }
       x.replaces = -1;
       if (!x.records.empty()) {
@@ -217,9 +236,10 @@ Layout Order(const std::vector<Entry>& builtin, const std::vector<Checked>& load
       continue;
     }
     // An outfit: 2 numbers per distinct body (`body default`, or any body with body u's bytes, reuses that body's), 2 per
-    // part at its first use by a listed outfit, none for a part already numbered; none for none and retail rows. A refused
-    // outfit takes none.
+    // part at its first use by a listed outfit, none for a part already numbered; none for none and retail rows. A mixed
+    // outfit (Task 11c) gives each distinct body 2 more, its no-part pair, right after its own. A refused outfit takes none.
     const Outfit& o = *e.outfit;
+    const bool mixed = Mixed(o);
     std::vector<int> body_from(o.bodies.size(), -1);  // the earlier body whose numbers body u reuses, or -1
     uint32_t needed = 0;
     for (size_t u = 0; u < o.bodies.size(); ++u) {
@@ -228,7 +248,7 @@ Layout Order(const std::vector<Entry>& builtin, const std::vector<Checked>& load
           body_from[u] = int(w);
         }
       }
-      if (body_from[u] < 0) needed += 2;
+      if (body_from[u] < 0) needed += mixed ? 4 : 2;
     }
     for (const PartRef& p : o.parts) {
       if (p.kind == PartRef::Kind::kPart && !part_numbers.count(PartKey(o, p))) needed += 2;
@@ -241,11 +261,16 @@ Layout Order(const std::vector<Entry>& builtin, const std::vector<Checked>& load
     for (size_t u = 0; u < o.bodies.size(); ++u) {
       if (body_from[u] >= 0) {
         e.body_numbers.push_back(e.body_numbers[size_t(body_from[u])]);
+        if (mixed) e.no_part_numbers.push_back(e.no_part_numbers[size_t(body_from[u])]);
         continue;
       }
       e.body_numbers.push_back({uint16_t(next()), uint16_t(next() + 1)});
       out.uses.push_back({k, 0, int(u)});
       out.uses.push_back({k, 1, int(u)});
+      if (!mixed) continue;
+      e.no_part_numbers.push_back({uint16_t(next()), uint16_t(next() + 1)});
+      out.uses.push_back({k, 4, int(u)});
+      out.uses.push_back({k, 5, int(u)});
     }
     for (size_t r = 0; r < o.parts.size(); ++r) {
       const PartRef& p = o.parts[r];
@@ -292,6 +317,7 @@ std::string Layout::UseLabel(size_t i) const {
   if (!e.outfit) return name + " " + kParts[u.file % 4];
   const char* half = u.file % 2 == 0 ? "tpr" : "cat";
   if (u.file < 2) return name + " body " + std::to_string(u.index) + " " + half;
+  if (u.file == 4 || u.file == 5) return name + " body " + std::to_string(u.index) + " no-part " + half;  // Task 11c
   const std::vector<PartRef>& parts = e.outfit->parts;
   const std::string id = size_t(u.index) < parts.size() ? parts[size_t(u.index)].id : std::string("?");
   return name + " part " + id + " " + half;

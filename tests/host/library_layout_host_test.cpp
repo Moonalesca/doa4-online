@@ -703,19 +703,23 @@ static void TestV2PartNumberedOnce() {
   const Layout l = lib::Order({}, loaded, {c, a, b});
   CHECK(Joined(Labels(l)) == "[o3][A][B][o5][C]");
   CHECK(l.refused.empty());
-  // First numbers: o3 4, A 2 bodies + pk1 + pk2 = 8, B 1 body + pk3 = 4 (pk1 already numbered), o5 4, C 2 distinct bodies.
+  // First numbers: o3 4, A 2 bodies + pk1 + pk2 = 8, B 1 body + its no-part pair + pk3 = 6 (pk1 already numbered), o5 4,
+  // C 2 distinct bodies.
+  // Task 11c: B (rows {pk1, none, pk3}) is mixed, so rule 2 gives body b0 own 1652-1653, its no-part pair 1654-1655, pk3
+  // 1656-1657; o5 and C move by 2 (1658, 1662); A (both rows part) and C (R = 1) are not mixed.
   CHECK(l.list.size() == 5 && l.FileNumber(0, 0) == 1640 && l.FileNumber(1, 0) == 1644 && l.FileNumber(2, 0) == 1652 &&
-        l.FileNumber(3, 0) == 1656 && l.FileNumber(4, 0) == 1660);
-  CHECK(l.SecondTable(3, 2000).size() == 4 * 24);  // 4 + 8 + 4 + 4 + 4 numbers
+        l.FileNumber(3, 0) == 1658 && l.FileNumber(4, 0) == 1662);
+  CHECK(l.SecondTable(3, 2000).size() == 4 * 26);  // 4 + 8 + 6 + 4 + 4 numbers
   const std::vector<Extra> rows = l.TableRows(TestHeads);
   CHECK(rows.size() == 5);
   if (rows.size() != 5) return;
   CHECK(RowText(rows[0]) == "3 1640 1641 1642 1643 -1 o3" && rows[0].records.empty());
   // v = r * U + u
   CHECK(Records(rows[1]) == "[1644 1645 1648 1649][1646 1647 1648 1649][1644 1645 1650 1651][1646 1647 1650 1651]");
-  CHECK(Records(rows[2]) == "[1652 1653 1648 1649][1652 1653 65535 65535][1652 1653 1654 1655]");
-  CHECK(RowText(rows[3]) == "5 1656 1657 1658 1659 -1 o5");
-  CHECK(Records(rows[4]) == "[1660 1661 112 113][1660 1661 112 113][1662 1663 112 113]");
+  // Task 11c: B's none row (record 1) takes b0's no-part pair 1654-1655; its part rows keep b0's own pair 1652-1653.
+  CHECK(Records(rows[2]) == "[1652 1653 1648 1649][1654 1655 65535 65535][1652 1653 1656 1657]");
+  CHECK(RowText(rows[3]) == "5 1658 1659 1660 1661 -1 o5");
+  CHECK(Records(rows[4]) == "[1662 1663 112 113][1662 1663 112 113][1664 1665 112 113]");
   // same_label_two_sources_distinct (layout half): a library row's key is "<source>/<label>", a colour slot's is empty.
   CHECK(rows[0].key == "s/o3" && rows[1].key == "d/A" && rows[4].key == "d/C");
   {
@@ -724,24 +728,25 @@ static void TestV2PartNumberedOnce() {
     CHECK(srows.size() == 2 && srows[0].key.empty() && srows[1].key == "s/colour");
   }
   // Record 0 is also the row's own fields; one list entry, replaces -1.
-  CHECK(RowText(rows[1]) == "3 1644 1645 1648 1649 -1 A" && RowText(rows[4]) == "5 1660 1661 112 113 -1 C");
+  CHECK(RowText(rows[1]) == "3 1644 1645 1648 1649 -1 A" && RowText(rows[4]) == "5 1662 1663 112 113 -1 C");
   // Appended entries: each number's held source, the part from the outfit that numbered it.
+  // Task 11c: 26 entries; B's no-part pair (entries 14-15) carries b0's own sources, pk3 moves to 16-17, C to 22-25.
   std::vector<Checked> held = loaded;
   const std::vector<afs::Appended> app = l.AppendedEntries(held, {a, b, c});
-  CHECK(app.size() == 24);
-  if (app.size() != 24) return;
+  CHECK(app.size() == 26);
+  if (app.size() != 26) return;
   const std::vector<const afs::Source*> p = Ptrs(app);
   CHECK(p[4] == a.bodies[0].tpr.get() && p[5] == a.bodies[0].cat.get() && p[6] == a.bodies[1].tpr.get() &&
         p[7] == a.bodies[1].cat.get());
   CHECK(p[8] == a.parts[0].tpr.get() && p[9] == a.parts[0].cat.get() && p[10] == a.parts[1].tpr.get() &&
         p[11] == a.parts[1].cat.get());
-  CHECK(p[12] == b.bodies[0].tpr.get() && p[13] == b.bodies[0].cat.get() && p[14] == b.parts[2].tpr.get() &&
-        p[15] == b.parts[2].cat.get());
-  CHECK(p[20] == c.bodies[0].tpr.get() && p[21] == c.bodies[0].cat.get() && p[22] == c.bodies[2].tpr.get() &&
-        p[23] == c.bodies[2].cat.get());
+  CHECK(p[12] == b.bodies[0].tpr.get() && p[13] == b.bodies[0].cat.get() && p[14] == b.bodies[0].tpr.get() &&
+        p[15] == b.bodies[0].cat.get() && p[16] == b.parts[2].tpr.get() && p[17] == b.parts[2].cat.get());
+  CHECK(p[22] == c.bodies[0].tpr.get() && p[23] == c.bodies[0].cat.get() && p[24] == c.bodies[2].tpr.get() &&
+        p[25] == c.bodies[2].cat.get());
   // Not held: placeholders, same count.
   const std::vector<afs::Appended> none = l.AppendedEntries({}, {});
-  bool all_null = none.size() == 24;
+  bool all_null = none.size() == 26;
   for (const afs::Appended& x : none) all_null = all_null && !x.data;
   CHECK(all_null);
 }
@@ -1122,14 +1127,17 @@ static void TestStartUpLines() {
   const std::vector<Checked> loaded = {Hold(Own(5, "o5", "s", 60)), Hold(Own(3, "o3", "s", 10))};
   const Layout l = lib::Order({Slot(Colour(3, "colour x", 90), -1, 700)}, loaded, {a, b});
   CHECK(Joined(Labels(l)) == "[colour x][o3][A][B][o5]");
-  CHECK(l.NumberCount() == 24);
+  // Task 11c: B (rows {pk1, none, pk3}) is mixed: rule 2 gives b0 own 1656-1657, its no-part pair 1658-1659, pk3
+  // 1660-1661, o5 1662-1665: 2 more numbers than before (24 -> 26), the label loop's bound 25 -> 27.
+  CHECK(l.NumberCount() == 26);
   std::vector<std::string> labels;
-  for (size_t i = 0; i < 25; ++i) labels.push_back(l.UseLabel(i));
+  for (size_t i = 0; i < 27; ++i) labels.push_back(l.UseLabel(i));
   CHECK(Joined(labels) ==
         "[colour x body tpr][colour x body cat][colour x part tpr][colour x part cat]"
         "[s/o3 body tpr][s/o3 body cat][s/o3 part tpr][s/o3 part cat]"
         "[d/A body 0 tpr][d/A body 0 cat][d/A body 1 tpr][d/A body 1 cat][d/A part pk1 tpr][d/A part pk1 cat]"
-        "[d/A part pk2 tpr][d/A part pk2 cat][d/B body 0 tpr][d/B body 0 cat][d/B part pk3 tpr][d/B part pk3 cat]"
+        "[d/A part pk2 tpr][d/A part pk2 cat][d/B body 0 tpr][d/B body 0 cat][d/B body 0 no-part tpr]"
+        "[d/B body 0 no-part cat][d/B part pk3 tpr][d/B part pk3 cat]"
         "[s/o5 body tpr][s/o5 body cat][s/o5 part tpr][s/o5 part cat][]");
   // A hand-built layout (no uses): entry i / 4, file i % 4.
   Layout h;
@@ -1138,8 +1146,8 @@ static void TestStartUpLines() {
   CHECK(h.UseLabel(5) == "s/o3 body cat" && h.UseLabel(8).empty());
   CHECK(l.OutfitLine(0).empty() && l.OutfitLine(1).empty() && l.OutfitLine(9).empty());
   CHECK(l.OutfitLine(2) == "k 2: d/A charId 0x3 outfit U2 R2 files 1648-1655");
-  CHECK(l.OutfitLine(3) == "k 3: d/B charId 0x3 outfit U1 R3 files 1656-1659");
-  CHECK(l.GrowRefusal(65520) == "chrone.afs has 65520 entries; 24 more would pass 65536");  // 4 per entry would say 20
+  CHECK(l.OutfitLine(3) == "k 3: d/B charId 0x3 outfit U1 R3 files 1656-1661");
+  CHECK(l.GrowRefusal(65520) == "chrone.afs has 65520 entries; 26 more would pass 65536");  // 4 per entry would say 20
   CHECK(l.Format2Line(0).empty());
   CHECK(l.Format2Line(3) == "format 2: 3 outfits loaded, 2 listed");
   const Layout f1 = lib::Order({}, loaded, {});
@@ -1168,7 +1176,249 @@ static void TestRetailRowOnEmptyHeadListNoPart() {
   CHECK(x3 != nullptr && x3->records.size() == 2 && x3->records[1].part_tpr == 102 && x3->records[1].part_cat == 103);
 }
 
+// ---- DOA2U phase 2 Task 11c: a mixed outfit's no-part records take their own body numbers ---------------------------------
+
+// One record as the loader reads it (record +0 body tpr, +2 body cat, +4 part tpr, +6 part cat), named "<key>#<record>".
+struct LoaderRecord {
+  std::string where;
+  uint16_t body_tpr, body_cat, part_tpr, part_cat;
+};
+
+// LoaderInvariant is a MODEL of sub_823FE150 :51-88 (np_runs/d2u/t7b/sub_823FE150.asm): a test of the rule we believe
+// the loader applies, not of the loader itself (the gate for the defect is the game run and the user's look). The loader
+// loads and frees nothing when the new record has the previous record's body pair (+0 tpr AND +2 cat equal, :56-63) and
+// no part (+4 == 0xFFFF AND +6 == 0xFFFF, :65-70, then :80-88): a part loaded for the previous record stays on. So over
+// every pair of records of ONE CHARACTER across the whole TableRows output (a format 1 row or a colour slot is one record,
+// its own fields), a record with a part and a record without one must never share a body pair. Returns the pairs that do,
+// "<with part> / <without>".
+static std::vector<std::string> LoaderInvariant(const std::vector<Extra>& rows) {
+  std::map<uint32_t, std::vector<LoaderRecord>> by_character;
+  for (const Extra& x : rows) {
+    const std::string key = x.key.empty() ? x.label : x.key;
+    std::vector<LoaderRecord>& mine = by_character[x.character];
+    if (x.records.empty()) mine.push_back({key + "#0", x.body_tpr, x.body_cat, x.part_tpr, x.part_cat});
+    for (size_t i = 0; i < x.records.size(); ++i) {
+      const doa4::costumes::ExtraRecord& r = x.records[i];
+      mine.push_back({key + "#" + std::to_string(i), r.body_tpr, r.body_cat, r.part_tpr, r.part_cat});
+    }
+  }
+  const auto no_part = [](const LoaderRecord& r) { return r.part_tpr == 0xFFFF && r.part_cat == 0xFFFF; };
+  std::vector<std::string> out;
+  for (const auto& [character, recs] : by_character) {
+    for (const LoaderRecord& a : recs) {
+      for (const LoaderRecord& b : recs) {
+        if (no_part(a) || !no_part(b)) continue;  // a with a part, b without
+        if (a.body_tpr == b.body_tpr && a.body_cat == b.body_cat) out.push_back(a.where + " / " + b.where);
+      }
+    }
+  }
+  return out;
+}
+
+// n format 1 entries of character 0 (the shape TestV2RefusedTakesNoNumbers builds): 4 numbers each, 1640 .. 1640 + 4n - 1.
+static std::vector<Checked> Filler(uint32_t n) {
+  std::vector<Checked> loaded;
+  loaded.reserve(n);
+  for (uint32_t i = 0; i < n; ++i) {
+    Checked k;
+    k.costume.character = 0;
+    k.costume.label = "n" + std::to_string(i);
+    k.costume.body_cat = File{};
+    k.costume.part_tpr = File{};
+    k.costume.part_cat = File{};
+    k.costume.identity.fill(0x5A);
+    k.costume.identity[0] = uint8_t(i >> 24);
+    k.costume.identity[1] = uint8_t(i >> 16);
+    k.costume.identity[2] = uint8_t(i >> 8);
+    k.costume.identity[3] = uint8_t(i);
+    loaded.push_back(std::move(k));
+  }
+  return loaded;
+}
+
+static std::string AllLabels(const Layout& l) {
+  std::vector<std::string> labels;
+  for (size_t i = 0; i <= l.NumberCount(); ++i) labels.push_back(l.UseLabel(i));  // the last one past the end: empty
+  return Joined(labels);
+}
+
+// no_part_rows_own_body_numbers (Task 11c, the loader's flags-0 path above): a mixed outfit (R >= 2, a row that can
+// resolve to a part (part or retail) and a row that can resolve to none (none or retail)) gives each distinct body a
+// second "no-part" pair right after its own pair; a record whose part resolves to (0xFFFF, 0xFFFF) takes it. Its two
+// appended entries carry the own pair's held sources. Every other outfit is numbered as before.
+static void TestNoPartRowsOwnBodyNumbers() {
+  std::printf("group: no_part_rows_own_body_numbers\n");
+  // (a) 1 body, rows {part np, none}. Rule 2: body 0 own 1640-1641, its no-part pair 1642-1643, part np 1644-1645.
+  const lib::CheckedOutfit oa = HoldOutfit(2, "NA", "d", {Pair("na0", 1200)}, {PartRow("np", 1210), NoneRow()});
+  {
+    const Layout l = lib::Order({}, {}, {oa});
+    CHECK(l.refused.empty());
+    CHECK(l.first == (std::vector<uint32_t>{1640}));
+    CHECK(l.NumberCount() == 6);
+    const std::vector<Extra> rows = l.TableRows(TestHeads);
+    CHECK(rows.size() == 1 && Records(rows[0]) == "[1640 1641 1644 1645][1642 1643 65535 65535]");
+    CHECK(rows.size() == 1 && RowText(rows[0]) == "2 1640 1641 1644 1645 -1 NA");  // record 0 mirrored
+    CHECK(AllLabels(l) ==
+          "[d/NA body 0 tpr][d/NA body 0 cat][d/NA body 0 no-part tpr][d/NA body 0 no-part cat][d/NA part np tpr]"
+          "[d/NA part np cat][]");
+    CHECK(l.OutfitLine(0) == "k 0: d/NA charId 0x2 outfit U1 R2 files 1640-1645");
+    const std::vector<afs::Appended> app = l.AppendedEntries({}, {oa});
+    CHECK(app.size() == 6);
+    if (app.size() == 6) {
+      const std::vector<const afs::Source*> p = Ptrs(app);
+      CHECK(p[0] == oa.bodies[0].tpr.get() && p[1] == oa.bodies[0].cat.get());
+      // The no-part pair: the own pair's sources, two entries on one source (no byte copy).
+      CHECK(p[2] == oa.bodies[0].tpr.get() && p[3] == oa.bodies[0].cat.get());
+      CHECK(p[4] == oa.parts[0].tpr.get() && p[5] == oa.parts[0].cat.get());
+    }
+    const std::vector<afs::Appended> none = l.AppendedEntries({}, {});
+    bool all_null = none.size() == 6;
+    for (const afs::Appended& x : none) all_null = all_null && !x.data;
+    CHECK(all_null);
+  }
+  // (b) 2 bodies of different bytes, rows {none, part nq}: 4 consecutive numbers per body (own, then no-part), then the
+  // part. Body 0 1640-1641 + 1642-1643, body 1 1644-1645 + 1646-1647, part nq 1648-1649.
+  const lib::CheckedOutfit ob =
+      HoldOutfit(2, "NB", "d", {Pair("nb0", 1220), Pair("nb1", 1230)}, {NoneRow(), PartRow("nq", 1240)});
+  {
+    const Layout l = lib::Order({}, {}, {ob});
+    CHECK(l.first == (std::vector<uint32_t>{1640}) && l.NumberCount() == 10);
+    const std::vector<Extra> rows = l.TableRows(TestHeads);
+    // v = r * U + u: row 0 (none) u 0, u 1; row 1 (nq) u 0, u 1.
+    CHECK(rows.size() == 1 &&
+          Records(rows[0]) == "[1642 1643 65535 65535][1646 1647 65535 65535][1640 1641 1648 1649][1644 1645 1648 1649]");
+    CHECK(rows.size() == 1 && RowText(rows[0]) == "2 1642 1643 65535 65535 -1 NB");
+    CHECK(AllLabels(l) ==
+          "[d/NB body 0 tpr][d/NB body 0 cat][d/NB body 0 no-part tpr][d/NB body 0 no-part cat][d/NB body 1 tpr]"
+          "[d/NB body 1 cat][d/NB body 1 no-part tpr][d/NB body 1 no-part cat][d/NB part nq tpr][d/NB part nq cat][]");
+    const std::vector<afs::Appended> app = l.AppendedEntries({}, {ob});
+    CHECK(app.size() == 10);
+    if (app.size() == 10) {
+      const std::vector<const afs::Source*> p = Ptrs(app);
+      CHECK(p[0] == ob.bodies[0].tpr.get() && p[1] == ob.bodies[0].cat.get() && p[2] == ob.bodies[0].tpr.get() &&
+            p[3] == ob.bodies[0].cat.get());
+      CHECK(p[4] == ob.bodies[1].tpr.get() && p[5] == ob.bodies[1].cat.get() && p[6] == ob.bodies[1].tpr.get() &&
+            p[7] == ob.bodies[1].cat.get());
+      CHECK(p[8] == ob.parts[1].tpr.get() && p[9] == ob.parts[1].cat.get());
+    }
+  }
+  // (c) 2 bodies of EQUAL bytes (body_from reuse), rows {none, part nr}: body 1 reuses body 0's own AND no-part pair.
+  // Body 0 1640-1641 + 1642-1643, part nr 1644-1645; nothing for body 1.
+  const lib::CheckedOutfit oc =
+      HoldOutfit(2, "NC", "d", {Pair("nc0", 1250), Pair("nc0", 1250)}, {NoneRow(), PartRow("nr", 1260)});
+  {
+    const Layout l = lib::Order({}, {}, {oc});
+    CHECK(l.first == (std::vector<uint32_t>{1640}) && l.NumberCount() == 6);
+    const std::vector<Extra> rows = l.TableRows(TestHeads);
+    CHECK(rows.size() == 1 &&
+          Records(rows[0]) == "[1642 1643 65535 65535][1642 1643 65535 65535][1640 1641 1644 1645][1640 1641 1644 1645]");
+    CHECK(AllLabels(l) ==
+          "[d/NC body 0 tpr][d/NC body 0 cat][d/NC body 0 no-part tpr][d/NC body 0 no-part cat][d/NC part nr tpr]"
+          "[d/NC part nr cat][]");
+    const std::vector<afs::Appended> app = l.AppendedEntries({}, {oc});
+    CHECK(app.size() == 6);
+    if (app.size() == 6) {
+      const std::vector<const afs::Source*> p = Ptrs(app);
+      CHECK(p[0] == oc.bodies[0].tpr.get() && p[1] == oc.bodies[0].cat.get() && p[2] == oc.bodies[0].tpr.get() &&
+            p[3] == oc.bodies[0].cat.get() && p[4] == oc.parts[1].tpr.get() && p[5] == oc.parts[1].cat.get());
+    }
+  }
+  // (g) character 3 (TestHeads: 2 heads), 1 body, rows {retail:0, retail:9}: record 0 has head 0 (100, 101), record 1
+  // resolves to none (9 is not below 2) and takes the no-part pair. Body 0 1640-1641 + 1642-1643; retail rows take none.
+  const lib::CheckedOutfit og = HoldOutfit(3, "NG", "d", {Pair("ng0", 1270)}, {RetailRow(0), RetailRow(9)});
+  {
+    const Layout l = lib::Order({}, {}, {og});
+    CHECK(l.first == (std::vector<uint32_t>{1640}) && l.NumberCount() == 4);
+    const std::vector<Extra> rows = l.TableRows(TestHeads);
+    CHECK(rows.size() == 1 && Records(rows[0]) == "[1640 1641 100 101][1642 1643 65535 65535]");
+    CHECK(AllLabels(l) == "[d/NG body 0 tpr][d/NG body 0 cat][d/NG body 0 no-part tpr][d/NG body 0 no-part cat][]");
+  }
+  // (e) controls, numbered as before: R = 2 {none, none} (not mixed: no row can resolve to a part), R = 2 {part, part}
+  // (not mixed: no row can resolve to none), R = 1 {none}, R = 1 {retail:0} with 2 bodies.
+  {
+    const Layout l = lib::Order({}, {}, {HoldOutfit(2, "E1", "d", {Pair("e1", 1300)}, {NoneRow(), NoneRow()})});
+    const std::vector<Extra> rows = l.TableRows(TestHeads);
+    CHECK(l.NumberCount() == 2 && rows.size() == 1 && Records(rows[0]) == "[1640 1641 65535 65535][1640 1641 65535 65535]");
+  }
+  {
+    const Layout l =
+        lib::Order({}, {}, {HoldOutfit(2, "E2", "d", {Pair("e2", 1310)}, {PartRow("ea", 1320), PartRow("eb", 1330)})});
+    const std::vector<Extra> rows = l.TableRows(TestHeads);
+    CHECK(l.NumberCount() == 6 && rows.size() == 1 && Records(rows[0]) == "[1640 1641 1642 1643][1640 1641 1644 1645]");
+  }
+  {
+    const Layout l = lib::Order({}, {}, {HoldOutfit(2, "E3", "d", {Pair("e3", 1340)}, {NoneRow()})});
+    const std::vector<Extra> rows = l.TableRows(TestHeads);
+    CHECK(l.NumberCount() == 2 && rows.size() == 1 && Records(rows[0]) == "[1640 1641 65535 65535]");
+  }
+  {
+    const Layout l = lib::Order({}, {}, {HoldOutfit(3, "E4", "d", {Pair("e4", 1350), Pair("e5", 1360)}, {RetailRow(0)})});
+    const std::vector<Extra> rows = l.TableRows(TestHeads);
+    CHECK(l.NumberCount() == 4 && rows.size() == 1 && Records(rows[0]) == "[1640 1641 100 101][1642 1643 100 101]");
+  }
+  // (f) the refusal: FX (1 body, rows {none, retail:0}: mixed) needs 4 numbers, 2 without its no-part pair. Numbers are
+  // even in count from an even 1640, so its last number is odd and 65533 is the highest that fits under 0xFFFE.
+  const lib::CheckedOutfit fx = HoldOutfit(0, "FX", "d", {Pair("fx", 1400)}, {NoneRow(), RetailRow(0)});
+  {
+    // 15973 format 1 entries end at 65531: FX would take 65532..65535 (65535 past 0xFFFE): refused, although without its
+    // no-part pair it would fit (65532..65533).
+    const Layout m = lib::Order({}, Filler(15973), {fx});
+    CHECK(Joined(m.refused) == "[d/FX: no file number left]");
+    CHECK(m.list.size() == 15973 && m.NumberCount() == 4 * 15973);
+  }
+  {
+    // 15972 entries end at 65527, PAD (1 body, {none}: 2 numbers) takes 65528..65529: FX fits, own 65530-65531, no-part
+    // 65532-65533 (both its records have no part).
+    const lib::CheckedOutfit pad = HoldOutfit(0, "PAD", "d", {Pair("pad", 1410)}, {NoneRow()});
+    const Layout m = lib::Order({}, Filler(15972), {pad, fx});
+    CHECK(m.refused.empty() && m.list.size() == 15974);
+    CHECK(m.NumberCount() == 4 * 15972 + 2 + 4 && !m.first.empty() && m.first.back() == 65530);
+    const std::vector<Extra> rows = m.TableRows(TestHeads);
+    CHECK(rows.size() == 15974 && Records(rows.back()) == "[65532 65533 65535 65535][65532 65533 65535 65535]");
+  }
+  // (d) the loader invariant over the file's fixtures, rebuilt here as their own tests build them (v2_part_numbered_once's
+  // A, B, C; leon_own_head_rows' glasses; split_records_fields' mix; outfit_two_bodies_split's U2 on 3 and 8;
+  // retail_row_on_empty_head_list_no_part's r4, r3), the new (a), (b), (c), (g), and all of these listed together.
+  std::vector<std::pair<std::string, std::vector<Extra>>> sets;
+  const lib::PartRef pk1 = PartRow("pk1", 500), pk2 = PartRow("pk2", 510), pk3 = PartRow("pk3", 520);
+  const lib::CheckedOutfit a = HoldOutfit(3, "A", "d", {Pair("a0", 600), Pair("a1", 610)}, {pk1, pk2});
+  const lib::CheckedOutfit b = HoldOutfit(3, "B", "d", {Pair("b0", 620)}, {pk1, NoneRow(), pk3});
+  const lib::CheckedOutfit c =
+      HoldOutfit(5, "C", "d", {Pair("c0", 630), Pair("c0", 630), Pair("c2", 640)}, {RetailRow(1)}, {false, true, false});
+  const std::vector<Checked> v2_loaded = {Hold(Own(5, "o5", "s", 60)), Hold(Own(3, "o3", "s", 10))};
+  sets.push_back({"v2", lib::Order({}, v2_loaded, {c, a, b}).TableRows(TestHeads)});
+  const lib::CheckedOutfit glasses = HoldOutfit(8, "G", "d", {Pair("lg", 970)}, {NoneRow(), PartRow("gl", 980)});
+  const std::vector<Checked> leon_loaded = {Hold(Own(8, "LA", "s", 950)), Hold(Own(8, "LB", "s", 960))};
+  sets.push_back({"glasses", lib::Order({}, leon_loaded, {glasses}).TableRows(TestHeads)});
+  const lib::CheckedOutfit mix = HoldOutfit(5, "M", "d", {Pair("m0", 990), Pair("m1", 1000)},
+                                            {PartRow("mp", 1010), NoneRow(), RetailRow(1)});
+  const std::vector<Entry> mix_slots = {Slot(Colour(5, "slot", 1020), -1, 300)};
+  const std::vector<Checked> mix_loaded = {Hold(Own(5, "O", "s", 1030)), Hold(HeadIdx(5, 1, "H", "s", 1040))};
+  sets.push_back({"mix", lib::Order(mix_slots, mix_loaded, {mix}).TableRows(TestHeads)});
+  sets.push_back({"U2 on 3", lib::Order({}, {}, {TwoBodiesNoneThenPart(3, 0xA00001)}).TableRows(TestHeads)});
+  sets.push_back({"U2 on 8", lib::Order({}, {}, {TwoBodiesNoneThenPart(8, 0x1000001)}).TableRows(TestHeads)});
+  const lib::CheckedOutfit r4 = HoldOutfit(4, "R4", "d", {Pair("q4", 920)}, {RetailRow(0), RetailRow(1)});
+  const lib::CheckedOutfit r3 = HoldOutfit(3, "R3", "d", {Pair("q3", 940)}, {RetailRow(0), RetailRow(1)});
+  sets.push_back({"r4 r3", lib::Order({}, {}, {r4, r3}).TableRows(TestHeads)});
+  for (const lib::CheckedOutfit& o : {oa, ob, oc, og}) {
+    sets.push_back({"new " + o.outfit.label, lib::Order({}, {}, {o}).TableRows(TestHeads)});
+  }
+  std::vector<Checked> together_loaded = v2_loaded;
+  together_loaded.insert(together_loaded.end(), leon_loaded.begin(), leon_loaded.end());
+  together_loaded.insert(together_loaded.end(), mix_loaded.begin(), mix_loaded.end());
+  const Layout together = lib::Order(mix_slots, together_loaded,
+                                     {c, a, b, glasses, mix, TwoBodiesNoneThenPart(3, 0xA00001), r4, r3, oa, ob, oc, og});
+  CHECK(together.refused.empty());
+  sets.push_back({"together", together.TableRows(TestHeads)});
+  for (const auto& [name, rows] : sets) {
+    const std::vector<std::string> bad = LoaderInvariant(rows);
+    if (!bad.empty()) PrintList(("loader invariant broken in " + name).c_str(), bad);
+    CHECK(!rows.empty() && bad.empty());
+  }
+}
+
 int main() {
+  TestNoPartRowsOwnBodyNumbers();
   TestRetailRowOnEmptyHeadListNoPart();
   TestDoa2uSourceBeforeSuits();
   TestPackageList();

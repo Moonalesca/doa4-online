@@ -10,8 +10,12 @@
 // {0 body tpr, 1 body cat, 2 part tpr, 3 part cat}, used or not, so a library of format 1 entries only numbers costume k
 // 1640 + 4k + {0..3} as before Task 4. A format 2 outfit takes 2 per distinct body (a body whose tpr and cat bytes equal
 // an earlier body's, as `body default`, reuses that body's pair) and 2 per part at its first use by a listed outfit (a
-// part is its source's `part` line: none after its first use); none and retail rows take none. Appended entry i is file
-// number 1640 + i; the appended range holds exactly one entry per number.
+// part is its source's `part` line: none after its first use); none and retail rows take none. A "mixed" outfit (DOA2U
+// phase 2 Task 11c: R >= 2 parts rows, one that can resolve to a part (part or retail) and one that can resolve to none
+// (none or retail)) gives each distinct body a second, "no-part" pair right after its own (4 consecutive numbers per
+// body): the game's loader (sub_823FE150 :51-88) loads and frees nothing when the new record has the previous record's
+// body pair and no part, so a part loaded for the previous record would stay on. Appended entry i is file number 1640 + i;
+// the appended range holds exactly one entry per number.
 //
 // The list, the numbers, the second table and the rows depend only on the list's identities, never on which costumes
 // this PC holds: two PCs with one list build equal tables, and differ only in which appended entries carry data.
@@ -49,15 +53,18 @@ struct Entry {                       // one costume of the list a process runs w
   // body 0's pair as its body files and no part files. Its numbers, also set by Order: one (tpr, cat) pair per body in
   // body order (a body equal to an earlier one, as `body default`, has that body's pair) and one per parts row in row order
   // (a kPart row its part's pair; none and retail rows (0xFFFF, 0xFFFF): TableRows resolves a retail row).
+  // no_part_numbers (Task 11c): a mixed outfit's (D2) no-part pair per body in body order (a reusing body has its body's),
+  // the pair of every record whose part resolves to none (the loader's flags-0 path, D2); empty for every other outfit.
   std::optional<Outfit> outfit;
-  std::vector<HeadPair> body_numbers, row_numbers;
+  std::vector<HeadPair> body_numbers, row_numbers, no_part_numbers;
 };
 
 struct Layout {
   std::vector<Entry> list;                        // D1's order
   std::vector<std::string> refused;               // Order's refusals, in D1 order (the lines and reasons: see Order)
   // One appended entry, file number 1640 + i for uses[i]: list entry k's file `file` (0 body tpr, 1 body cat, 2 part tpr,
-  // 3 part cat) of its body `index` (file 0-1) or parts row `index` (file 2-3) for an outfit; index 0 for a format 1 entry.
+  // 3 part cat, and for a mixed outfit 4 no-part body tpr, 5 no-part body cat) of its body `index` (file 0-1, 4-5) or
+  // parts row `index` (file 2-3) for an outfit; index 0 for a format 1 entry. Files 4-5 carry body `index`'s own sources.
   struct Use {
     size_t k = 0;
     uint8_t file = 0;
@@ -78,8 +85,8 @@ struct Layout {
   // Exactly NumberCount() entries, entry i for number 1640 + i. Its list entry not held, or held with no Checked (format 1)
   // or CheckedOutfit (an outfit) of an equal identity: null (the 16-byte placeholder). Otherwise the first such one's
   // sources: a format 1 entry's body tpr; its body cat for a library costume; its part tpr and part cat for a costume with
-  // its own head (every other of its 4 entries null); an outfit's body u pair (bodies[u]) and the parts row r pair
-  // (parts[r]) of the outfit that numbered the part.
+  // its own head (every other of its 4 entries null); an outfit's body u pair (bodies[u]), its no-part pair (bodies[u]
+  // again: two entries on one source, no copy) and the parts row r pair (parts[r]) of the outfit that numbered the part.
   std::vector<afs::Appended> AppendedEntries(const std::vector<Checked>& held,
                                              const std::vector<CheckedOutfit>& held_outfits = {}) const;
 
@@ -90,7 +97,9 @@ struct Layout {
   // that list's size, else (0xFFFF, 0xFFFF) (an empty head list, where index 0 is the only valid one; any other index).
   // An outfit (U bodies, R rows): replaces -1 and U x R `records`, record v = r * U + u holding body u's pair and row r's
   // (a part's numbers; a retail:n row heads(character)[n], (0xFFFF, 0xFFFF) when n is not below that list's size; a none
-  // row (0xFFFF, 0xFFFF)); its body and part fields hold record 0.
+  // row (0xFFFF, 0xFFFF)); its body and part fields hold record 0. In a mixed outfit (D2) a record whose part is (0xFFFF,
+  // 0xFFFF) holds body u's no-part pair instead, so no record with a part shares a body pair with one without (the
+  // loader, sub_823FE150 :51-88, would keep the old part on).
   std::vector<costumes::Extra> TableRows(const std::function<std::vector<HeadPair>(uint32_t)>& heads) const;
 
   // The split check's records (costumes::WriteSplitsAndCheck, DOA2U Task 5): one per library costume or outfit of the list,
@@ -109,7 +118,8 @@ struct Layout {
 
   // The archive overlay's label of appended entry i (file number 1640 + i), from uses[i]: "<name> body tpr", "body cat",
   // "part tpr" or "part cat" for a format 1 entry (name "<source>/<label>", or the label of a colour slot); for an outfit
-  // "<name> body <u> tpr|cat" (body u) or "<name> part <part-id> tpr|cat" (the parts row that numbered it). A hand-built
+  // "<name> body <u> tpr|cat" (body u), "<name> body <u> no-part tpr|cat" (its no-part pair) or "<name> part <part-id>
+  // tpr|cat" (the parts row that numbered it). A hand-built
   // layout (uses empty) reads entry i / 4, file i % 4. Empty past NumberCount().
   std::string UseLabel(size_t i) const;
 
