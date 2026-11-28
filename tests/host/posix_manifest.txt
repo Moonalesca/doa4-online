@@ -65,6 +65,7 @@ np_wire | tests/host/np_wire_host_test.cpp src/net/np_wire.cpp | -D_GLIBCXX_ASSE
 online_item_block | tests/host/online_item_block_host_test.cpp |
 online_view | tests/host/online_view_host_test.cpp src/doa4_online_view.cpp src/net/np_rules.cpp src/net/np_wire.cpp | -D_GLIBCXX_ASSERTIONS
 overlay_paint | tests/host/overlay_paint_host_test.cpp |
+pad_menu | tests/host/pad_menu_host_test.cpp src/doa4_pad_menu.cpp | -D_GLIBCXX_ASSERTIONS
 pause_reset | tests/host/pause_reset_host_test.cpp |
 photo | tests/host/photo_host_test.cpp src/doa4_photo.cpp |
 photo_watch | tests/host/photo_watch_host_test.cpp src/doa4_photo_watch.cpp src/doa4_photo.cpp |

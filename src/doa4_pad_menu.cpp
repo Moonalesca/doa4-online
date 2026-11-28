@@ -1,0 +1,72 @@
+// The pad's side of the Esc menu: see doa4_pad_menu.h. Host-tested (tests/host/pad_menu_host_test.cpp).
+#include "doa4_pad_menu.h"
+
+namespace doa4::pad_menu {
+
+// HK42. armed_ is true exactly when the previous Step had Guide up (it starts false: the first Step counts as
+// following a "down"). A down Step while armed is a press edge; it is used up whether or not it toggles, so a press
+// that began without focus stays spent while held, and only a release (with focus or without) re-arms.
+bool GuideWatch::Step(bool guide_down, bool has_focus) {
+  if (!guide_down) armed_ = true;  // a release re-arms, focus or not
+  if (!guide_down || !armed_) return false;
+  armed_ = false;
+  return has_focus;
+}
+
+namespace {
+
+constexpr int kNavCount = 6;  // Nav's keys, kActivate .. kRight
+
+constexpr uint8_t Bit(Nav k) { return static_cast<uint8_t>(1u << static_cast<int>(k)); }
+
+// HK43: the keys a sample holds down, one bit per Nav. Strict compares; the D-pad and the stick are OR-ed, and
+// opposite directions do not cancel.
+uint8_t Keys(const PadSample& s) {
+  uint8_t k = 0;
+  if (s.buttons & kA) k |= Bit(Nav::kActivate);
+  if (s.buttons & kB) k |= Bit(Nav::kCancel);
+  if ((s.buttons & kDpadUp) || s.ly > kStickThreshold) k |= Bit(Nav::kUp);
+  if ((s.buttons & kDpadDown) || s.ly < -kStickThreshold) k |= Bit(Nav::kDown);
+  if ((s.buttons & kDpadLeft) || s.lx < -kStickThreshold) k |= Bit(Nav::kLeft);
+  if ((s.buttons & kDpadRight) || s.lx > kStickThreshold) k |= Bit(Nav::kRight);
+  return k;
+}
+
+// One event per key whose bit differs, in Nav's order.
+std::vector<NavEvent> Diff(uint8_t was, uint8_t now) {
+  std::vector<NavEvent> out;
+  for (int i = 0; i < kNavCount; ++i) {
+    const bool down = (now >> i) & 1u;
+    const bool was_down = (was >> i) & 1u;
+    if (down != was_down) out.push_back(NavEvent{static_cast<Nav>(i), down});
+  }
+  return out;
+}
+
+}  // namespace
+
+std::vector<NavEvent> NavFeed::Step(const PadSample& now) {
+  std::vector<NavEvent> out = Diff(Keys(last_), Keys(now));
+  last_ = now;
+  return out;
+}
+
+std::vector<NavEvent> NavFeed::Stop() {
+  std::vector<NavEvent> out = Diff(Keys(last_), 0);
+  last_ = PadSample{};  // nothing fed: the next Step feeds a held key down again
+  return out;
+}
+
+// HK44.
+int TabStep(uint16_t prev_buttons, uint16_t now_buttons) {
+  const bool rb_edge = (now_buttons & kRB) && !(prev_buttons & kRB);
+  const bool lb_edge = (now_buttons & kLB) && !(prev_buttons & kLB);
+  return (rb_edge ? 1 : 0) + (lb_edge ? -1 : 0);
+}
+
+int NextTab(int current, int count, int delta) {
+  if (count <= 0) return 0;
+  return ((current + delta) % count + count) % count;
+}
+
+}  // namespace doa4::pad_menu

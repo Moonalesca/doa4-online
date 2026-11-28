@@ -1,0 +1,420 @@
+// Host test for src/doa4_pad_menu.cpp. Built and run by run_pad_menu_test.bat. Opens no file and no socket.
+
+#include "../../src/doa4_pad_menu.h"
+
+#include <cstdio>
+#include <initializer_list>
+#include <vector>
+
+static int g_checks = 0;
+static int g_failures = 0;
+#define CHECK(cond)                                               \
+  do {                                                            \
+    ++g_checks;                                                   \
+    if (!(cond)) {                                                \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      ++g_failures;                                               \
+    }                                                             \
+  } while (0)
+
+using namespace doa4::pad_menu;
+
+// The pad's button bits, as literals from XInput's XINPUT_GAMEPAD_* (the SDK's enum X_INPUT_GAMEPAD_BUTTON in
+// sdk-hk include/rex/input/input.h:35-50 has the same values), never from the header under test.
+constexpr uint16_t kUpBit = 0x0001, kDownBit = 0x0002, kLeftBit = 0x0004, kRightBit = 0x0008;
+constexpr uint16_t kStartBit = 0x0010, kBackBit = 0x0020, kLThumbBit = 0x0040, kRThumbBit = 0x0080;
+constexpr uint16_t kLBBit = 0x0100, kRBBit = 0x0200, kGuideBit = 0x0400;
+constexpr uint16_t kABit = 0x1000, kBBit = 0x2000, kXBit = 0x4000, kYBit = 0x8000;
+
+static PadSample P(uint16_t buttons, int16_t lx = 0, int16_t ly = 0) {
+  PadSample s{};
+  s.buttons = buttons;
+  s.lx = lx;
+  s.ly = ly;
+  return s;
+}
+static NavEvent D(Nav k) { return NavEvent{k, true}; }
+static NavEvent U(Nav k) { return NavEvent{k, false}; }
+
+static const char* Name(Nav k) {
+  switch (k) {
+    case Nav::kActivate: return "Activate";
+    case Nav::kCancel: return "Cancel";
+    case Nav::kUp: return "Up";
+    case Nav::kDown: return "Down";
+    case Nav::kLeft: return "Left";
+    case Nav::kRight: return "Right";
+  }
+  return "?";
+}
+
+static void PrintEvents(const std::vector<NavEvent>& v) {
+  std::printf("[");
+  for (const NavEvent& e : v) std::printf(" %s%s", Name(e.key), e.down ? "+" : "-");
+  std::printf(" ]");
+}
+
+// One check: the events equal the wanted list exactly (same keys, same directions, same order). On a failure it prints
+// both lists; it reads only the vector it was given, never the feed again.
+static void CheckEvents(int line, const std::vector<NavEvent>& got, std::initializer_list<NavEvent> want) {
+  ++g_checks;
+  bool same = got.size() == want.size();
+  size_t i = 0;
+  for (const NavEvent& w : want) {
+    if (!same) break;
+    same = got[i].key == w.key && got[i].down == w.down;
+    ++i;
+  }
+  if (same) return;
+  ++g_failures;
+  std::printf("FAIL %s:%d: events got ", __FILE__, line);
+  PrintEvents(got);
+  std::printf(" want ");
+  PrintEvents(std::vector<NavEvent>(want));
+  std::printf("\n");
+}
+#define EV(got, ...) CheckEvents(__LINE__, got, {__VA_ARGS__})
+
+static constexpr Nav kAct = Nav::kActivate, kCan = Nav::kCancel, kU = Nav::kUp, kD = Nav::kDown, kL = Nav::kLeft,
+                     kR = Nav::kRight;
+
+// ---- the header's constants ----------------------------------------------------------------------------------------
+
+static void button_constants_match_xinput() {
+  CHECK(kDpadUp == 0x0001);
+  CHECK(kDpadDown == 0x0002);
+  CHECK(kDpadLeft == 0x0004);
+  CHECK(kDpadRight == 0x0008);
+  CHECK(kLB == 0x0100);
+  CHECK(kRB == 0x0200);
+  CHECK(kGuide == 0x0400);
+  CHECK(kA == 0x1000);
+  CHECK(kB == 0x2000);
+  CHECK(kStickThreshold == 16384);
+}
+
+// ---- GuideWatch (HK42) ---------------------------------------------------------------------------------------------
+
+static void guide_edge_once_per_press() {
+  GuideWatch g;
+  CHECK(!g.Step(false, true));
+  CHECK(g.Step(true, true));   // a press with focus toggles
+  CHECK(!g.Step(true, true));  // held: once per press
+  CHECK(!g.Step(true, true));
+  CHECK(!g.Step(false, true));
+  CHECK(!g.Step(false, true));  // released and idle: nothing
+}
+
+static void guide_press_without_focus_never_toggles_later() {
+  GuideWatch g;
+  CHECK(!g.Step(false, false));
+  CHECK(!g.Step(true, false));  // pressed for the Game Bar, without focus: spent
+  CHECK(!g.Step(true, true));   // alt-tab back while still held: no toggle
+  CHECK(!g.Step(true, true));
+  CHECK(!g.Step(false, true));  // released
+  CHECK(g.Step(true, true));    // a fresh press with focus toggles
+}
+
+static void guide_release_with_focus_rearms() {
+  GuideWatch g;
+  CHECK(!g.Step(false, true));
+  CHECK(g.Step(true, true));
+  CHECK(!g.Step(false, true));
+  CHECK(g.Step(true, true));  // the second press toggles again
+}
+
+static void guide_release_without_focus_rearms() {
+  GuideWatch g;
+  CHECK(!g.Step(false, true));
+  CHECK(g.Step(true, true));
+  CHECK(!g.Step(false, false));  // released while the window is away
+  CHECK(g.Step(true, true));     // the next press with focus toggles
+  CHECK(!g.Step(false, true));
+  CHECK(!g.Step(true, false));   // a fresh press without focus: spent
+  CHECK(!g.Step(false, false));  // released without focus: armed again
+  CHECK(g.Step(true, true));
+}
+
+static void guide_held_at_creation_never_toggles_until_released() {
+  GuideWatch g;               // a pad whose Guide is held at start-up or at plug-in
+  CHECK(!g.Step(true, true));  // the first Step counts as following a "down"
+  CHECK(!g.Step(true, true));
+  CHECK(!g.Step(false, true));
+  CHECK(g.Step(true, true));
+}
+
+// ---- NavFeed (HK43) ------------------------------------------------------------------------------------------------
+
+static void nav_edges_from_buttons_and_stick() {
+  NavFeed f;
+  std::vector<NavEvent> e = f.Step(P(0));
+  EV(e);
+  e = f.Step(P(kABit));
+  EV(e, D(kAct));
+  e = f.Step(P(0));
+  EV(e, U(kAct));
+  e = f.Step(P(kBBit));
+  EV(e, D(kCan));
+  e = f.Step(P(0));
+  EV(e, U(kCan));
+  e = f.Step(P(kUpBit));
+  EV(e, D(kU));
+  e = f.Step(P(kDownBit));
+  EV(e, U(kU), D(kD));
+  e = f.Step(P(kLeftBit));
+  EV(e, U(kD), D(kL));
+  e = f.Step(P(kRightBit));
+  EV(e, U(kL), D(kR));
+  e = f.Step(P(0));
+  EV(e, U(kR));
+  e = f.Step(P(0, 0, 20000));  // XInput's ly is positive upwards
+  EV(e, D(kU));
+  e = f.Step(P(0, 0, 0));
+  EV(e, U(kU));
+  e = f.Step(P(0, 0, -20000));
+  EV(e, D(kD));
+  e = f.Step(P(0, -20000, 0));
+  EV(e, U(kD), D(kL));
+  e = f.Step(P(0, 20000, 0));
+  EV(e, U(kL), D(kR));
+  e = f.Step(P(0));
+  EV(e, U(kR));
+}
+
+static void nav_stick_threshold_boundaries() {
+  NavFeed f;
+  std::vector<NavEvent> e = f.Step(P(0, 0, 16384));  // 16384 is not past
+  EV(e);
+  e = f.Step(P(0, 0, 16385));  // 16385 is
+  EV(e, D(kU));
+  e = f.Step(P(0, 0, 32767));
+  EV(e);
+  e = f.Step(P(0, 0, 16384));
+  EV(e, U(kU));
+  e = f.Step(P(0, 0, -16384));
+  EV(e);
+  e = f.Step(P(0, 0, -16385));
+  EV(e, D(kD));
+  e = f.Step(P(0, 0, -32768));
+  EV(e);
+  e = f.Step(P(0, 0, -16384));
+  EV(e, U(kD));
+  e = f.Step(P(0, -16384, 0));
+  EV(e);
+  e = f.Step(P(0, -16385, 0));
+  EV(e, D(kL));
+  e = f.Step(P(0, -32768, 0));
+  EV(e);
+  e = f.Step(P(0, -16384, 0));
+  EV(e, U(kL));
+  e = f.Step(P(0, 16384, 0));
+  EV(e);
+  e = f.Step(P(0, 16385, 0));
+  EV(e, D(kR));
+  e = f.Step(P(0, 32767, 0));
+  EV(e);
+  e = f.Step(P(0, 16384, 0));
+  EV(e, U(kR));
+
+  NavFeed g;  // -32768, the axis's last value, from nothing held
+  e = g.Step(P(0, 0, -32768));
+  EV(e, D(kD));
+  e = g.Step(P(0, -32768, 0));
+  EV(e, U(kD), D(kL));
+}
+
+static void nav_dpad_and_stick_same_direction_one_down() {
+  NavFeed f;
+  std::vector<NavEvent> e = f.Step(P(kUpBit, 0, 20000));
+  EV(e, D(kU));
+  e = f.Step(P(0, 0, 20000));  // the D-pad lets go, the stick still holds it: the key stays down
+  EV(e);
+  e = f.Step(P(kUpBit, 0, 0));
+  EV(e);
+  e = f.Step(P(0));
+  EV(e, U(kU));
+  e = f.Step(P(kLeftBit, -20000, 0));
+  EV(e, D(kL));
+  e = f.Step(P(0, -20000, 0));
+  EV(e);
+  e = f.Step(P(0));
+  EV(e, U(kL));
+}
+
+static void nav_opposite_directions_both_down() {
+  NavFeed f;
+  std::vector<NavEvent> e = f.Step(P(kDownBit, 0, 20000));  // D-pad down, stick up: no cancelling
+  EV(e, D(kU), D(kD));
+  e = f.Step(P(kLeftBit, 20000, 0));
+  EV(e, U(kU), U(kD), D(kL), D(kR));
+  e = f.Step(P(kUpBit | kDownBit));
+  EV(e, D(kU), D(kD), U(kL), U(kR));
+}
+
+static void nav_held_direction_is_one_down() {
+  NavFeed f;  // ImGui repeats a held key itself (old design A3): the feed gives one down
+  std::vector<NavEvent> e = f.Step(P(kLeftBit));
+  EV(e, D(kL));
+  e = f.Step(P(kLeftBit));
+  EV(e);
+  e = f.Step(P(kLeftBit));
+  EV(e);
+  e = f.Step(P(0, 0, -30000));
+  EV(e, D(kD), U(kL));
+  e = f.Step(P(0, 0, -30000));
+  EV(e);
+  e = f.Step(P(0, 0, -31000));
+  EV(e);
+  e = f.Step(P(kABit, 0, -30000));
+  EV(e, D(kAct));
+  e = f.Step(P(kABit, 0, -30000));
+  EV(e);
+}
+
+static void nav_event_order_is_enum_order() {
+  NavFeed f;
+  std::vector<NavEvent> e = f.Step(P(kABit | kRightBit));
+  EV(e, D(kAct), D(kR));
+  e = f.Step(P(kBBit | kUpBit));
+  EV(e, U(kAct), D(kCan), D(kU), U(kR));
+  e = f.Step(P(0, -20000, -20000));
+  EV(e, U(kCan), U(kU), D(kD), D(kL));
+}
+
+static void nav_ignores_other_buttons() {
+  NavFeed f;  // LB / RB step tabs and are never menu keys (old C4); Guide, Start, Back, X, Y, thumbs neither
+  std::vector<NavEvent> e =
+      f.Step(P(kLBBit | kRBBit | kGuideBit | kStartBit | kBackBit | kLThumbBit | kRThumbBit | kXBit | kYBit));
+  EV(e);
+  e = f.Step(P(0xFFFF));
+  EV(e, D(kAct), D(kCan), D(kU), D(kD), D(kL), D(kR));
+}
+
+static void nav_releases_all_on_stop() {
+  NavFeed f;
+  std::vector<NavEvent> e = f.Step(P(kABit | kLeftBit, 0, 20000));
+  EV(e, D(kAct), D(kU), D(kL));
+  e = f.Step(P(kABit | kLeftBit, 20000, 20000));
+  EV(e, D(kR));
+  e = f.Stop();
+  EV(e, U(kAct), U(kU), U(kL), U(kR));
+  e = f.Stop();  // nothing is held while feeding is off
+  EV(e);
+
+  NavFeed g;  // a stick-only direction is fed up too (the pad unplugs while the stick is held)
+  e = g.Step(P(0, 0, -30000));
+  EV(e, D(kD));
+  e = g.Stop();
+  EV(e, U(kD));
+
+  NavFeed h;
+  e = h.Stop();  // never fed: nothing to release
+  EV(e);
+}
+
+static void nav_stop_then_step_with_held_key_feeds_down_again() {
+  NavFeed f;
+  std::vector<NavEvent> e = f.Step(P(kBBit));
+  EV(e, D(kCan));
+  e = f.Stop();
+  EV(e, U(kCan));
+  e = f.Step(P(kBBit));  // still held when feeding starts again: fed down again
+  EV(e, D(kCan));
+  e = f.Step(P(kBBit));
+  EV(e);
+  e = f.Step(P(0));
+  EV(e, U(kCan));
+
+  e = f.Step(P(0, 0, 30000));
+  EV(e, D(kU));
+  e = f.Stop();
+  EV(e, U(kU));
+  e = f.Step(P(0, 0, 30000));
+  EV(e, D(kU));
+  e = f.Stop();
+  EV(e, U(kU));
+  e = f.Step(P(0));  // nothing held after a Stop: no stray up
+  EV(e);
+}
+
+// ---- TabStep / NextTab (HK44) --------------------------------------------------------------------------------------
+
+static void tab_step_edges() {
+  CHECK(TabStep(0, kRBBit) == 1);
+  CHECK(TabStep(kRBBit, kRBBit) == 0);  // held
+  CHECK(TabStep(kRBBit, 0) == 0);       // released
+  CHECK(TabStep(0, kLBBit) == -1);
+  CHECK(TabStep(kLBBit, kLBBit) == 0);
+  CHECK(TabStep(kLBBit, 0) == 0);
+  int sum = 0;
+  uint16_t prev = 0;
+  for (uint16_t now : {kLBBit, kLBBit, kLBBit, kLBBit, uint16_t(0)}) {
+    sum += TabStep(prev, now);
+    prev = now;
+  }
+  CHECK(sum == -1);  // a held LB is one -1
+  CHECK(TabStep(0, kLBBit | kRBBit) == 0);       // both edges in one sample
+  CHECK(TabStep(kLBBit, kLBBit | kRBBit) == 1);  // RB pressed while LB is held
+  CHECK(TabStep(kRBBit, kLBBit | kRBBit) == -1);
+  CHECK(TabStep(kLBBit | kRBBit, 0) == 0);
+  CHECK(TabStep(0, kABit | kBBit | kGuideBit | kUpBit | kRightBit | kStartBit | kXBit | kYBit) == 0);
+}
+
+static void next_tab_wraps() {
+  CHECK(NextTab(0, 5, -1) == 4);
+  CHECK(NextTab(4, 5, 1) == 0);
+  CHECK(NextTab(2, 5, 1) == 3);
+  CHECK(NextTab(2, 5, -1) == 1);
+  CHECK(NextTab(1, 5, 0) == 1);
+  CHECK(NextTab(0, 5, -6) == 4);
+  CHECK(NextTab(3, 5, 7) == 0);
+  CHECK(NextTab(0, 3, -4) == 2);
+  CHECK(NextTab(0, 1, 1) == 0);
+  CHECK(NextTab(0, 1, -1) == 0);
+}
+
+static void next_tab_out_of_range_current() {
+  CHECK(NextTab(7, 3, 0) == 1);
+  CHECK(NextTab(-1, 3, 0) == 2);
+  CHECK(NextTab(-5, 3, 1) == 2);
+  CHECK(NextTab(5, 5, 0) == 0);
+  CHECK(NextTab(9, 4, -1) == 0);
+}
+
+// Last group: a guard mutant here divides by zero, and a crash must not hide any earlier check.
+static void next_tab_empty_count() {
+  CHECK(NextTab(0, 0, 1) == 0);
+  CHECK(NextTab(2, 0, -1) == 0);
+  CHECK(NextTab(1, -3, 1) == 0);
+  CHECK(NextTab(-2, -1, 0) == 0);
+}
+
+int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);  // every FAIL line is out before any crash
+  std::printf("pad_menu_host_test: start\n");
+  button_constants_match_xinput();
+  guide_edge_once_per_press();
+  guide_press_without_focus_never_toggles_later();
+  guide_release_with_focus_rearms();
+  guide_release_without_focus_rearms();
+  guide_held_at_creation_never_toggles_until_released();
+  nav_edges_from_buttons_and_stick();
+  nav_stick_threshold_boundaries();
+  nav_dpad_and_stick_same_direction_one_down();
+  nav_opposite_directions_both_down();
+  nav_held_direction_is_one_down();
+  nav_event_order_is_enum_order();
+  nav_ignores_other_buttons();
+  nav_releases_all_on_stop();
+  nav_stop_then_step_with_held_key_feeds_down_again();
+  tab_step_edges();
+  next_tab_wraps();
+  next_tab_out_of_range_current();
+  next_tab_empty_count();
+  if (g_failures) {
+    std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+    return 1;
+  }
+  std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+  return 0;
+}
