@@ -2357,6 +2357,10 @@ bool CancelHook(uint32_t overlapped) {
 
 // ---- M1 B3 (R314): the ranking boards' holds (rp_live.h; rpo_board_hold.h decides) ----
 
+// The sdk-ro xtypes.h macros below (X_ERROR_FUNCTION_FAILED, X_HRESULT_FROM_WIN32) name X_RESULT and X_HRESULT
+// unqualified; both live in rex:: (M1 B3 Task 6 build b3a: first compile of this file)
+using rex::X_HRESULT;
+using rex::X_RESULT;
 constexpr uint32_t kNoMoreFiles = 0x12;                       // X_ERROR_NO_MORE_FILES: a second enumerate, claimed handle
 // The failure (design 5.4; ruling L22cq 3): X_ERROR_FUNCTION_FAILED (0x65B, sdk-ro xtypes.h:101) and its HRESULT
 // (0x8007065B), length 0
