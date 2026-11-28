@@ -321,13 +321,19 @@ struct Lobby::Impl {
   std::string peer_suits;  // the other player's import checksum (its Hello or Welcome); compared, never shown
   uint32_t peer_last_rx = 0;
   // joiner
-  rules::Endpoint target;
+  rules::Endpoint target;  // where the Hellos go: the code's address, or the host's port after a move
+  rules::Endpoint code;    // the code's address (set with target by Join; never moved): the texts' port, B's test
   uint32_t connect_t0 = 0, hello_sent = 0;
   bool hello_ever = false;
   bool punch_logged = false;
+  // melee roadmap 5 part 4: the move happened in this attempt (cleared by GoOffline); the neighbour Punches' last send,
+  // whether one went out and whether its log line did (cleared by Join)
+  bool moved = false;
+  uint32_t nb_sent = 0;
+  bool nb_ever = false, nb_logged = false;
   // part 3.2: what the joiner heard in this attempt (cases B, C, D; reset by GoOffline). reach_t0 = the first Punch from
-  // exactly the code's address while connecting; heard_shown bit 1u << int(ConnectCase) = that case's early sentence and
-  // log line went out.
+  // the target while connecting (the code's address, or the moved one); heard_shown bit 1u << int(ConnectCase) = that
+  // case's early sentence and log line went out (a move records B and shows nothing, so its bit stays clear).
   rules::ConnectHeard heard;
   uint32_t reach_t0 = 0;
   uint8_t heard_shown = 0;
@@ -342,6 +348,8 @@ struct Lobby::Impl {
   rules::Endpoint punch_to;
   uint32_t punch_sent = 0;
   bool punch_ever = false;
+  uint32_t reach_pressed_at = 0;  // melee roadmap 5 part 4: the last Reach out press (neighbour Punches 1 s after it)
+  bool reach_nb_logged = false;   // its "reaching out: also" line went out
   bool upnp_started = false;
   uint32_t upnp_polled = 0;     // R2-I1: when upnp::Get() was last read
   uint32_t upnp_lost_seen = 0;  // the Result::lost already turned into an event
@@ -451,8 +459,41 @@ struct Lobby::Impl {
   void ShowCase(rules::ConnectCase c, rules::Nat nat, const std::string& log_line) {
     heard_shown = uint8_t(heard_shown | (1u << int(c)));
     Log(log_line);
-    SetEvent(rules::ConnectCaseText(c, nat, target.port));
+    SetEvent(rules::ConnectCaseText(c, nat, code.port));
   }
+  // Melee roadmap 5 part 4. A public address for neighbour Punches and the move (127.0.0.1 too under the host test's seam).
+  bool NeighbourAddress(const rules::Endpoint& e) const {
+    return rules::IsPublicIpv4(e.ip) || (p.neighbours_on_loopback && e.ip == std::array<uint8_t, 4>{127, 0, 0, 1});
+  }
+  // This lobby's own endpoint by the rule of Status::my_code (SnapshotLocked uses it): STUN's mapped address, else
+  // 127.0.0.1 on loopback, else the LAN address, on this socket's port; none without any (plan Deviation 8a).
+  std::optional<rules::Endpoint> SelfLocked(const net::Stats& ts) const {
+    if (ts.mapped) return *ts.mapped;
+    rules::Endpoint e;
+    if (cfg.loopback) {
+      e.ip = {127, 0, 0, 1};
+    } else if (lan) {
+      e = *lan;
+    } else {
+      return std::nullopt;
+    }
+    e.port = t.port();
+    return e;
+  }
+  // One Punch (token 0, empty body) to of.ip on each of NeighbourPorts(of.port), in order, skipping our own endpoint.
+  void SendNeighbours(const rules::Endpoint& of, const std::optional<rules::Endpoint>& self) {
+    std::array<uint16_t, 4> ports{};
+    const int n = rules::NeighbourPorts(of.port, &ports);
+    for (int i = 0; i < n; ++i) {
+      rules::Endpoint to = of;
+      to.port = ports[size_t(i)];
+      if (self && to == *self) continue;
+      SendTo(to, wire::Type::kPunch, 0, {});
+    }
+  }
+  // The host's answers (a Welcome, another protocol's datagram) are taken from the target and from the code's own address
+  // (plan Deviation 2: equal before a move).
+  bool FromHost(const rules::Endpoint& from) const { return from == target || from == code; }
   // Fix round I-1: Host and Join are refused while a check downloads and once one swapped files in this process (the
   // relaunch into a session would start the new exe, whose hand-off build check refuses the session). True = refused:
   // the event line says why, the lobby stays as it was.
@@ -539,18 +580,8 @@ Status Lobby::Impl::SnapshotLocked() const {
   const net::Stats ts = t.stats();
   s.nat = ts.nat;
   s.code_note = rules::NatNote(ts.nat);
-  if (ts.mapped) {
-    s.my_code = rules::MakeJoinCode(*ts.mapped);
-  } else if (cfg.loopback) {
-    rules::Endpoint e;
-    e.ip = {127, 0, 0, 1};
-    e.port = s.port;
-    s.my_code = rules::MakeJoinCode(e);
-  } else if (lan) {
-    rules::Endpoint e = *lan;
-    e.port = s.port;
-    s.my_code = rules::MakeJoinCode(e);
-  }
+  // the code is this lobby's own endpoint (SelfLocked: mapped, else loopback, else LAN; the neighbour rules' `self`)
+  if (const std::optional<rules::Endpoint> self = SelfLocked(ts)) s.my_code = rules::MakeJoinCode(*self);
   // one upnp::Get() feeds both the message and the router outcome (called only when UPnP was asked, as before)
   const upnp::Result ur = (cfg.upnp && upnp_started) ? upnp::Get() : upnp::Result{};
   s.upnp = cfg.upnp ? (upnp_started ? ur.message : "UPnP: not asked yet") : "UPnP off";
@@ -743,6 +774,7 @@ void Lobby::Impl::GoOffline() {
   rtt_n = 0;
   ping_ever = false;
   heard = {};  // part 3.2: nothing heard carries over to the next attempt
+  moved = false;  // melee roadmap 5 part 4: each attempt may move once
   reach_t0 = 0;
   heard_shown = 0;
   unanswered_held = false;  // Host again, Disconnect, a Join or a drop ends the hold (DropPeer sets it again for E)
@@ -869,21 +901,38 @@ void Lobby::Impl::ForeignLocked(const rules::Endpoint& from, uint8_t proto, uint
     if (state == State::kHosting && StrangerEvent(1000, now))
       SetEvent("Refused a player whose game speaks network protocol " + std::to_string(proto) + " (yours " + std::to_string(wire::kProto) + ").",
                "proto");
-  } else if (!is_host && state == State::kConnecting && from == target) {
+  } else if (!is_host && state == State::kConnecting && FromHost(from)) {
     GoOffline();
     SetEvent(ProtoAdvice(proto), "proto");
   }
 }
 
 void Lobby::Impl::HandlePacket(const rules::Endpoint& from, const wire::Packet& pk, uint32_t now) {
+  // melee roadmap 5 part 4, the move (once per attempt; before case B, so the moving Punch shows nothing): a Punch from
+  // the code's public address on another port (never our own endpoint, never while the code holds our own internet
+  // address) makes that port the target. B is recorded for the end text, no sentence; the next Hello goes at once. The
+  // Punch then falls through: case B is skipped (recorded) and the kPunch case sees from == target (case C as today).
+  if (!session && !is_host && state == State::kConnecting && !moved) {
+    const net::Stats ts = t.stats();
+    if (!rules::OwnAddress(ts.mapped, code) &&
+        rules::MoveOnPunch(pk.type == wire::Type::kPunch, from, code, SelfLocked(ts), LanAnswer(from), NeighbourAddress(code), moved)) {
+      moved = true;
+      target = from;
+      heard.other_port = true;  // for the end text only: no ShowCase, no heard_shown bit, no other_port line
+      Log("[doa4][NET] connect: moved: the host reached out from " + rules::EndpointText(from) + "; joining there (the code says " +
+          rules::EndpointText(code) + ")");
+      hello_ever = false;  // the next tick sends the Hello to the new target at once
+    }
+  }
   // part 3.2, case B: a lobby datagram from the code's address on another port (not a LAN answer) while connecting;
-  // recorded and shown together, once per attempt. The packet is then handled as before.
+  // recorded and shown together, once per attempt (a move records it first, so this does not run after one). The packet
+  // is then handled as before.
   if (pk.type != wire::Type::kGekko && !session && !is_host && state == State::kConnecting && !heard.other_port &&
       rules::HostOtherPort(from, target, LanAnswer(from))) {
     heard.other_port = true;
     ShowCase(rules::ConnectCase::kOtherPort, t.stats().nat,
              "[doa4][NET] connect: other_port: an answer from " + rules::EndpointText(from) + " (the code says " +
-                 rules::EndpointText(target) + ")");
+                 rules::EndpointText(code) + ")");
   }
   switch (pk.type) {
     case wire::Type::kHello:
@@ -1130,7 +1179,7 @@ void Lobby::Impl::HandleHello(const rules::Endpoint& from, const wire::Packet& p
 void Lobby::Impl::HandleWelcome(const rules::Endpoint& from, const wire::Packet& pk, uint32_t now) {
   if (is_host || state != State::kConnecting) return;
   const bool lan_answer = LanAnswer(from);  // the answer to our LAN call (DOA2U)
-  if (!(from == target) && !lan_answer) {
+  if (!FromHost(from) && !lan_answer) {
     Drop(wire::Drop::kSource);
     return;
   }
@@ -1465,9 +1514,11 @@ void Lobby::Impl::Apply(const Command& c, uint32_t now) {
         return;
       }
       target = ep;
+      code = ep;
       state = State::kConnecting;
       connect_t0 = now;
       hello_ever = false;
+      nb_ever = nb_logged = false;
       SetEvent("Connecting to the host...");
       return;
     }
@@ -1484,6 +1535,8 @@ void Lobby::Impl::Apply(const Command& c, uint32_t now) {
       punching = true;
       punch_to = ep;
       punch_ever = false;
+      reach_pressed_at = now;  // melee roadmap 5 part 4: the neighbour Punches start 1 s after each press
+      reach_nb_logged = false;
       Log("[doa4][NET] reaching out to " + rules::EndpointText(ep));
       return;
     }
@@ -1655,6 +1708,14 @@ void Lobby::Impl::Tick(uint32_t now) {
         punch_ever = true;
         punch_sent = now;
         SendTo(punch_to, wire::Type::kPunch, 0, {});
+        // melee roadmap 5 part 4: the code's neighbour ports too, from kNeighbourDelayMs after the press, on this tick
+        if (NeighbourAddress(punch_to) && now - reach_pressed_at >= kNeighbourDelayMs) {
+          SendNeighbours(punch_to, SelfLocked(t.stats()));
+          if (!reach_nb_logged) {
+            reach_nb_logged = true;
+            Log("[doa4][NET] reaching out: also the ports next to " + rules::EndpointText(punch_to) + " (+1 +2 +3 -1)");
+          }
+        }
       }
       break;
     case State::kConnecting:
@@ -1663,17 +1724,32 @@ void Lobby::Impl::Tick(uint32_t now) {
         hello_sent = now;
         const std::vector<uint8_t> body = wire::EncodeHello(OwnHello(0));
         SendTo(target, wire::Type::kHello, 0, body);
+        if (moved && !(code == target)) SendTo(code, wire::Type::kHello, 0, body);  // plan Deviation 9: the code's too
         // part 3.2, case D (Deviation 3): checked at each Hello, not each tick
         const net::Stats ts = t.stats();
         if (!session && !is_host && state == State::kConnecting && !heard.own_address && rules::OwnAddress(ts.mapped, target)) {
           heard.own_address = true;
           ShowCase(rules::ConnectCase::kOwnAddress, ts.nat,
                    "[doa4][NET] connect: own_address: the code holds this side's internet address (" + rules::EndpointText(*ts.mapped) +
-                       ", code " + rules::EndpointText(target) + ")");
+                       ", code " + rules::EndpointText(code) + ")");
         }
         if (cfg.lan_broadcast && !cfg.loopback) {  // also call out on the local network (DOA2U)
           const std::vector<uint8_t> d = wire::Encode(wire::Type::kHello, 0, body);
           for (uint16_t i = 0; i < rules::kPorts; ++i) t.Broadcast(uint16_t(rules::kPortBase + i), d);
+        }
+      }
+      // melee roadmap 5 part 4: the target's neighbour ports, from kNeighbourDelayMs after the Join, every kPunchMs (not
+      // while the code holds our own internet address: plan Deviation 8b)
+      if (NeighbourAddress(target) && now - connect_t0 >= kNeighbourDelayMs && (!nb_ever || now - nb_sent >= kPunchMs)) {
+        const net::Stats ts = t.stats();
+        if (!rules::OwnAddress(ts.mapped, code)) {
+          nb_ever = true;
+          nb_sent = now;
+          SendNeighbours(target, SelfLocked(ts));
+          if (!nb_logged) {
+            nb_logged = true;
+            Log("[doa4][NET] connect: also punching the ports next to " + rules::EndpointText(target) + " (+1 +2 +3 -1)");
+          }
         }
       }
       // part 3.2, case C: the host's Reach out came, our joins got no answer for kReachNoAnswerMs
@@ -1686,7 +1762,7 @@ void Lobby::Impl::Tick(uint32_t now) {
         // R2-I2: the port of the code typed; the text is chosen before GoOffline clears what was heard (case A as before
         // when nothing was)
         const rules::Nat nat = t.stats().nat;
-        const std::string text = rules::ConnectFailText(heard, nat, target.port);
+        const std::string text = rules::ConnectFailText(heard, nat, code.port);
         GoOffline();
         SetEvent(text);
       }

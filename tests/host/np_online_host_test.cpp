@@ -211,8 +211,13 @@ struct LogSink {
 struct Udp {
   SOCKET s = INVALID_SOCKET;
   uint16_t port = 0;
-  explicit Udp(uint16_t want = 0) {
+  // exclusive: SO_EXCLUSIVEADDRUSE before the bind (only PortRun's sockets ask for it; every other socket as before)
+  explicit Udp(uint16_t want = 0, bool exclusive = false) {
     s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s != INVALID_SOCKET && exclusive) {
+      BOOL on = TRUE;
+      setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&on), sizeof on);
+    }
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -285,6 +290,7 @@ struct FakePeer {
   std::atomic<uint32_t> pong_token{0};  // non-zero: every kPing is answered with a kPong carrying this token
   FakePeer() { Begin(); }
   explicit FakePeer(uint16_t port) : sock(port) { Begin(); }  // on a given port (round 2, F6: a stand-in for a lobby there)
+  FakePeer(uint16_t port, bool exclusive) : sock(port, exclusive) { Begin(); }  // PortRun's: bound exclusively
   ~FakePeer() { End(); }
   void Begin() {
     th = std::thread([this] {
@@ -368,6 +374,7 @@ struct Side {
   LogSink log;
   uint32_t timeout_ms = 2000;
   uint32_t leave_keep_ms = online::kLeaveKeepMs;  // Providers::leave_keep_ms (the bound group passes less)
+  bool neighbours_on_loopback = false;  // Providers::neighbours_on_loopback (the neighbour-port groups set it)
   fs::path test_dir;
   std::map<std::string, std::string> test;
   bool has_worker_order = false;  // B3: Providers::worker_order is set (to return worker_order) only when true
@@ -378,6 +385,7 @@ struct Side {
     p.build = [this] { return build.load(); };
     p.connect_timeout_ms = timeout_ms;
     p.leave_keep_ms = leave_keep_ms;
+    p.neighbours_on_loopback = neighbours_on_loopback;
     p.release = release;
     p.files = [this] {
       files_tid = GetCurrentThreadId();
@@ -2208,6 +2216,655 @@ static void TestOtherPortThenConnect() {
   CHECKF(js.log.Count("connect: other_port:") == 1, "other_port lines %d", js.log.Count("connect: other_port:"));
 }
 
+// =====================================================================================================
+// Neighbour ports (melee roadmap 5 part 4, Task 2): a joiner also punches the ports +1 +2 +3 -1 of its target from
+// 1000 ms (online::kNeighbourDelayMs) after the Join, every 300 ms (kPunchMs), only while connecting; a host does the
+// same to the reached code's ports from 1000 ms after each Reach out press, while hosting. A joiner moves (once per
+// attempt, no sentence) to the host's port when a Punch comes from the code's address on another port. 127.0.0.1 counts
+// as public only under Providers::neighbours_on_loopback (Side::neighbours_on_loopback), so every group above, with it
+// off, keeps its meaning. Fixture rule: every neighbour (-1..+3) of an address the joiner may target is a PortRun socket,
+// or the group's ports (the lobbies, P, Q, R) are more than 3 apart (PortAway, PeerAway, LobbyAway). The log texts are
+// the plan's (Deviation 6), copied: the lobby has no constant for them.
+// =====================================================================================================
+
+static const std::string kAlsoPunching = "connect: also punching the ports next to ";
+static const std::string kReachAlso = "reaching out: also the ports next to ";
+static const std::string kMovedPrefix = "connect: moved: ";
+static std::string AlsoLine(uint16_t port) { return "[doa4][NET] " + kAlsoPunching + Addr(port) + " (+1 +2 +3 -1)"; }
+static std::string ReachAlsoLine(uint16_t port) { return "[doa4][NET] " + kReachAlso + Addr(port) + " (+1 +2 +3 -1)"; }
+static std::string MovedLine(uint16_t from, uint16_t code) {
+  return "[doa4][NET] connect: moved: the host reached out from " + Addr(from) + "; joining there (the code says " + Addr(code) + ")";
+}
+
+// n FakePeers on the consecutive loopback ports lo .. lo+n-1 (lo from a bound-then-closed port; the ports are computed in
+// int and a base is refused unless lo >= 1 and lo+n-1 <= 65535), each bound with SO_EXCLUSIVEADDRUSE and checked to sit
+// on its own port (the Udp helper would bind 65536 as 0, an ephemeral port). A failed bind closes the run and tries
+// another base, up to 20. False = no run: the group reports a fixture failure, never a skip.
+static bool PortRun(int n, std::vector<std::unique_ptr<FakePeer>>* out) {
+  for (int attempt = 0; attempt < 20; ++attempt) {
+    out->clear();
+    int lo = 0;
+    {
+      Udp probe;
+      if (!probe.ok()) continue;
+      lo = int(probe.port);
+    }
+    const int hi = lo + n - 1;
+    if (lo < 1 || hi > 65535) continue;
+    bool ok = true;
+    for (int port = lo; port <= hi && ok; ++port) {
+      auto f = std::make_unique<FakePeer>(uint16_t(port), true);
+      ok = f->sock.ok() && int(f->sock.port) == port;
+      out->push_back(std::move(f));
+    }
+    if (ok) return true;
+  }
+  out->clear();
+  return false;
+}
+// True when port is within 3 of any of others (a neighbour Punch to one could reach the other).
+static bool Near(uint16_t port, const std::vector<uint16_t>& others) {
+  for (const uint16_t o : others)
+    if (std::abs(int(port) - int(o)) <= 3) return true;
+  return false;
+}
+// A free loopback port more than 3 away from every port in `away` (bound, then closed; a port too near is held while the
+// search goes on, so it is not handed out again); 0 when 20 tries found none.
+static uint16_t PortAway(const std::vector<uint16_t>& away) {
+  std::vector<std::unique_ptr<Udp>> held;
+  for (int i = 0; i < 20; ++i) {
+    auto u = std::make_unique<Udp>();
+    if (!u->ok()) continue;
+    if (!Near(u->port, away)) return u->port;
+    held.push_back(std::move(u));
+  }
+  return 0;
+}
+// A FakePeer on a port more than 3 away from each of *taken (added to it); null after 20 tries.
+static std::unique_ptr<FakePeer> PeerAway(std::vector<uint16_t>* taken) {
+  for (int i = 0; i < 20; ++i) {
+    const uint16_t port = PortAway(*taken);
+    if (port == 0) continue;
+    auto f = std::make_unique<FakePeer>(port, true);
+    if (f->sock.ok() && f->sock.port == port) {
+      taken->push_back(port);
+      return f;
+    }
+  }
+  return nullptr;
+}
+// A lobby started on exactly `port` (null when the bind fails).
+static std::unique_ptr<online::Lobby> LobbyOn(Side& s, uint16_t port) {
+  auto l = std::make_unique<online::Lobby>();
+  net::Config c = LoopCfg();
+  c.port = port;
+  c.exact_port = true;
+  std::string e;
+  if (!l->Start(s.P(), c, &e)) return nullptr;
+  return l;
+}
+// A lobby on a port more than 3 away from each of *taken (added to it); null after 20 tries.
+static std::unique_ptr<online::Lobby> LobbyAway(Side& s, std::vector<uint16_t>* taken) {
+  for (int i = 0; i < 20; ++i) {
+    const uint16_t port = PortAway(*taken);
+    if (port == 0) continue;
+    if (auto l = LobbyOn(s, port)) {
+      taken->push_back(port);
+      return l;
+    }
+  }
+  return nullptr;
+}
+// The arrival time of the first datagram of type t (this protocol) that f received at or after from_us; -1 for none.
+static int64_t FirstUsFrom(FakePeer& f, wire::Type t, int64_t from_us) {
+  for (const Rx& r : f.Of(t))
+    if (r.us >= from_us) return r.us;
+  return -1;
+}
+// The datagrams of type t (this protocol) f received in [from_us, to_us).
+static int CountIn(FakePeer& f, wire::Type t, int64_t from_us, int64_t to_us) {
+  int n = 0;
+  for (const Rx& r : f.Of(t)) n += (r.us >= from_us && r.us < to_us) ? 1 : 0;
+  return n;
+}
+// Every datagram (any type, any protocol) f received in [from_us, to_us).
+static int CountAllIn(FakePeer& f, int64_t from_us, int64_t to_us) {
+  int n = 0;
+  for (const Rx& r : f.All()) n += (r.us >= from_us && r.us < to_us) ? 1 : 0;
+  return n;
+}
+// Every kPunch f received has token 0 and an empty body (the existing Punch: nothing new on the wire).
+static bool BarePunches(FakePeer& f) {
+  for (const Rx& r : f.Of(wire::Type::kPunch))
+    if (r.token != 0 || !r.body.empty()) return false;
+  return true;
+}
+static long long MsAfter(int64_t us, int64_t t0_us) { return us < 0 ? -1LL : (long long)((us - t0_us) / 1000); }
+// The text of events.txt's last line ("<unix ms> <text>\n"); "" when there is none.
+static std::string LastEventText(const std::string& ev) {
+  std::string s = ev;
+  while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+  const size_t nl = s.rfind('\n');
+  const std::string line = nl == std::string::npos ? s : s.substr(nl + 1);
+  const size_t sp = line.find(' ');
+  return sp == std::string::npos ? "" : line.substr(sp + 1);
+}
+// The run's sockets in NeighbourPorts order (+1, +2, +3, -1) of the code run[1] (run = P-1 .. P+3 ...).
+static std::array<FakePeer*, 4> NeighboursOf1(std::vector<std::unique_ptr<FakePeer>>& run) {
+  return {run[2].get(), run[3].get(), run[4].get(), run[0].get()};
+}
+
+static void TestNeighboursJoiner() {
+  if (!Group("neighbours_joiner: from 1 s after the Join the joiner punches the code's ports +1 +2 +3 -1 every 300 ms, only while connecting")) return;
+  Side js("nb_j_join");
+  js.neighbours_on_loopback = true;
+  js.timeout_ms = 6000;  // the Welcome comes at 2.5 s (the default 2000 would end the attempt first)
+  online::Lobby joiner;
+  if (!StartLobby(joiner, js)) return;
+  const uint16_t jp = joiner.status().port;
+  std::vector<std::unique_ptr<FakePeer>> run;
+  CHECKF(PortRun(5, &run), "no run of 5 consecutive loopback ports in 20 bases");
+  if (run.size() != 5) return;
+  FakePeer& p = *run[1];  // the code: P (run = P-1 .. P+3)
+  const uint16_t P = p.sock.port;
+  const std::array<FakePeer*, 4> nb = NeighboursOf1(run);
+  const int64_t t0 = NowUs();
+  joiner.Join(Addr(P));
+  CHECK(WaitState(joiner, State::kConnecting, 200));
+  while (NowUs() < t0 + 2500 * 1000) SleepMs(5);
+  for (FakePeer* f : nb) {
+    const int64_t first = FirstUsFrom(*f, wire::Type::kPunch, t0);
+    const int n = CountIn(*f, wire::Type::kPunch, t0 + 1000 * 1000, t0 + 2500 * 1000);
+    const int d = int(f->sock.port) - int(P);
+    std::printf("info: neighbours_joiner: P%+d: first Punch at %lld ms, %d in [1000, 2500) ms\n", d, MsAfter(first, t0), n);
+    CHECKF(first >= t0 + 1000 * 1000 && first < t0 + 1500 * 1000, "P%+d: first Punch at %lld ms (1000 <= t < 1500)", d, MsAfter(first, t0));
+    CHECKF(n >= 3 && n <= 6, "P%+d: %d Punches in [1000, 2500) ms (3 to 6)", d, n);
+    CHECKF(BarePunches(*f), "P%+d: a Punch with a token or a body", d);
+  }
+  CHECKF(p.Count(wire::Type::kHello) >= 1 && p.Count(wire::Type::kPunch) == 0, "the code's port: %d Hellos, %d Punches",
+         p.Count(wire::Type::kHello), p.Count(wire::Type::kPunch));
+  CHECKF(WaitFor([&] { return js.log.Count(kAlsoPunching) == 1 && js.log.Count(AlsoLine(P)) == 1; }, 300),
+         "also punching lines %d (naming the code %d)", js.log.Count(kAlsoPunching), js.log.Count(AlsoLine(P)));
+  // phase 2: the host's Welcome: Connected; the neighbour Punches stop with the Connecting state
+  const int64_t tw = NowUs();
+  p.Send(jp, wire::Type::kWelcome, 0, WelcomeBody(wire::Refusal::kNone, js.build, "dev", "", 0x0E0E0E01u));
+  CHECKF(WaitState(joiner, State::kConnected, 1000), "state %s, event '%s'", online::StateName(joiner.status().state),
+         joiner.status().event.c_str());
+  while (NowUs() < tw + 800 * 1000) SleepMs(5);
+  int late = 0;
+  for (auto& f : run) late += CountIn(*f, wire::Type::kPunch, tw + 100 * 1000, tw + 800 * 1000);
+  CHECKF(late == 0, "%d Punches to the run in [100, 800) ms after the Welcome", late);
+  // phase 3: a new attempt starts them again 1 s after its Join; a Disconnect ends them
+  joiner.Disconnect();
+  CHECK(WaitState(joiner, State::kOffline, 500));
+  const int64_t t1 = NowUs();
+  joiner.Join(Addr(P));
+  CHECK(WaitState(joiner, State::kConnecting, 200));
+  CHECKF(WaitFor([&] {
+           for (FakePeer* f : nb)
+             if (FirstUsFrom(*f, wire::Type::kPunch, t1) < 0) return false;
+           return true;
+         }, 1500),
+         "attempt 2: a neighbour got no Punch within 1.5 s of the Join");
+  for (FakePeer* f : nb) {
+    const int64_t first = FirstUsFrom(*f, wire::Type::kPunch, t1);
+    CHECKF(first >= t1 + 1000 * 1000, "attempt 2: P%+d: first Punch at %lld ms (>= 1000)", int(f->sock.port) - int(P), MsAfter(first, t1));
+  }
+  CHECKF(WaitFor([&] { return js.log.Count(kAlsoPunching) == 2; }, 300), "also punching lines %d after attempt 2", js.log.Count(kAlsoPunching));
+  const int64_t td = NowUs();
+  joiner.Disconnect();
+  CHECK(WaitState(joiner, State::kOffline, 500));
+  while (NowUs() < td + 800 * 1000) SleepMs(5);
+  int after = 0;
+  for (FakePeer* f : nb) after += CountAllIn(*f, td + 100 * 1000, td + 800 * 1000);
+  CHECKF(after == 0, "%d datagrams to the neighbours in [100, 800) ms after the Disconnect", after);
+}
+
+static void TestNoSelfMove() {
+  if (!Group("no_self_move: a joiner on the code's port -1 punches P+1..P+3, never itself, and never moves to itself")) return;
+  Side js("nb_self_join");
+  js.neighbours_on_loopback = true;
+  std::vector<std::unique_ptr<FakePeer>> run;
+  std::unique_ptr<online::Lobby> joiner;
+  for (int i = 0; i < 20 && !joiner; ++i) {
+    if (!PortRun(5, &run)) break;
+    const uint16_t below = run[0]->sock.port;
+    run[0].reset();  // P-1 becomes the joiner's own port
+    joiner = LobbyOn(js, below);
+  }
+  CHECKF(joiner != nullptr, "no joiner lobby on a code's port -1 in 20 runs");
+  if (!joiner) return;
+  const uint16_t P = run[1]->sock.port;
+  CHECKF(joiner->status().port == uint16_t(P - 1), "the joiner is on %u, the code on %u", joiner->status().port, P);
+  const int64_t t0 = NowUs();
+  joiner->Join(Addr(P));
+  CHECK(WaitState(*joiner, State::kConnecting, 200));
+  while (NowUs() < t0 + 1600 * 1000) SleepMs(5);
+  for (int i = 2; i <= 4; ++i)
+    CHECKF(run[size_t(i)]->Count(wire::Type::kPunch) >= 1, "P+%d got %d Punches by 1.6 s", i - 1, run[size_t(i)]->Count(wire::Type::kPunch));
+  CHECKF(js.log.Count("punch received") == 0, "%d 'punch received' lines (the joiner punched itself)", js.log.Count("punch received"));
+  CHECKF(js.log.Count(kMovedPrefix) == 0, "%d moved lines", js.log.Count(kMovedPrefix));
+}
+
+static void TestNeighboursNeedPublic() {
+  if (!Group("neighbours_need_public: with the test seam off (127.0.0.1 is not public) a joiner sends no neighbour Punch")) return;
+  Side js("nb_np_join");  // neighbours_on_loopback stays false
+  online::Lobby joiner;
+  if (!StartLobby(joiner, js)) return;
+  std::vector<std::unique_ptr<FakePeer>> run;
+  CHECKF(PortRun(5, &run), "no run of 5 consecutive loopback ports in 20 bases");
+  if (run.size() != 5) return;
+  FakePeer& p = *run[1];
+  const uint16_t P = p.sock.port;
+  const std::array<FakePeer*, 4> nb = NeighboursOf1(run);
+  const int64_t t0 = NowUs();
+  joiner.Join(Addr(P));
+  CHECK(WaitState(joiner, State::kConnecting, 200));
+  while (NowUs() < t0 + 1600 * 1000) SleepMs(5);
+  for (FakePeer* f : nb)
+    CHECKF(f->All().empty(), "P%+d got %zu datagrams by 1.6 s", int(f->sock.port) - int(P), f->All().size());
+  CHECKF(js.log.Count(kAlsoPunching) == 0, "also punching lines %d", js.log.Count(kAlsoPunching));
+  CHECKF(p.Count(wire::Type::kHello) >= 1, "the code's port got %d Hellos", p.Count(wire::Type::kHello));
+}
+
+static void TestNeighboursHost() {
+  if (!Group("neighbours_host: a host punches the reached code's ports +1 +2 +3 -1 from 1 s after each Reach out press, while hosting")) return;
+  Side hs("nb_h_host");
+  hs.neighbours_on_loopback = true;
+  online::Lobby host;
+  if (!StartLobby(host, hs)) return;
+  const int64_t th = NowUs();
+  host.Host(0);
+  CHECK(WaitState(host, State::kHosting, 1000));
+  std::vector<std::unique_ptr<FakePeer>> jr, kr;
+  CHECKF(PortRun(5, &jr), "no run of 5 consecutive loopback ports (J) in 20 bases");
+  if (jr.size() != 5) return;
+  const uint16_t J = jr[1]->sock.port;
+  const std::array<FakePeer*, 4> jn = NeighboursOf1(jr);
+  while (NowUs() < th + 1500 * 1000) SleepMs(5);  // a delay counted from the Host would be over by now
+  const int64_t t0 = NowUs();
+  host.ReachOut(Addr(J));
+  const bool j_got = WaitFor([&] { return FirstUsFrom(*jr[1], wire::Type::kPunch, t0) >= 0; }, 400);
+  CHECKF(j_got && FirstUsFrom(*jr[1], wire::Type::kPunch, t0) < t0 + 400 * 1000, "J's first Punch at %lld ms (< 400)",
+         MsAfter(FirstUsFrom(*jr[1], wire::Type::kPunch, t0), t0));
+  CHECKF(WaitFor([&] {
+           for (FakePeer* f : jn)
+             if (FirstUsFrom(*f, wire::Type::kPunch, t0) < 0) return false;
+           return true;
+         }, 1500),
+         "a neighbour of J got no Punch within 1.5 s of the press");
+  for (FakePeer* f : jn) {
+    const int64_t first = FirstUsFrom(*f, wire::Type::kPunch, t0);
+    const int d = int(f->sock.port) - int(J);
+    std::printf("info: neighbours_host: J%+d: first Punch at %lld ms\n", d, MsAfter(first, t0));
+    CHECKF(first >= t0 + 1000 * 1000 && first < t0 + 1500 * 1000 && BarePunches(*f), "J%+d: first Punch at %lld ms (1000 <= t < 1500), bare %d", d,
+           MsAfter(first, t0), int(BarePunches(*f)));
+  }
+  CHECKF(WaitFor([&] { return hs.log.Count(kReachAlso) == 1 && hs.log.Count(ReachAlsoLine(J)) == 1; }, 300),
+         "reaching out lines %d (naming J %d)", hs.log.Count(kReachAlso), hs.log.Count(ReachAlsoLine(J)));
+  // phase 2: Reach out to another code K: K's neighbours from 1 s after that press, J's run no longer
+  CHECKF(PortRun(5, &kr), "no run of 5 consecutive loopback ports (K) in 20 bases");
+  if (kr.size() != 5) return;
+  const uint16_t K = kr[1]->sock.port;
+  const std::array<FakePeer*, 4> kn = NeighboursOf1(kr);
+  while (NowUs() < t0 + 1500 * 1000) SleepMs(5);
+  const int64_t t1 = NowUs();
+  host.ReachOut(Addr(K));
+  CHECKF(WaitFor([&] { return FirstUsFrom(*kr[1], wire::Type::kPunch, t1) >= 0; }, 400), "K got no Punch within 400 ms of the press");
+  CHECKF(WaitFor([&] {
+           for (FakePeer* f : kn)
+             if (FirstUsFrom(*f, wire::Type::kPunch, t1) < 0) return false;
+           return true;
+         }, 1600),
+         "a neighbour of K got no Punch within 1.6 s of the second press");
+  for (FakePeer* f : kn) {
+    const int64_t first = FirstUsFrom(*f, wire::Type::kPunch, t1);
+    const int d = int(f->sock.port) - int(K);
+    std::printf("info: neighbours_host: K%+d: first Punch at %lld ms\n", d, MsAfter(first, t1));
+    CHECKF(first >= t1 + 1000 * 1000 && first < t1 + 1500 * 1000, "K%+d: first Punch at %lld ms (1000 <= t < 1500)", d, MsAfter(first, t1));
+  }
+  CHECKF(WaitFor([&] { return hs.log.Count(kReachAlso) == 2 && hs.log.Count(ReachAlsoLine(K)) == 1; }, 300),
+         "reaching out lines %d (naming K %d)", hs.log.Count(kReachAlso), hs.log.Count(ReachAlsoLine(K)));
+  const int64_t t2 = NowUs();
+  int jlate = 0;
+  for (auto& f : jr) jlate += CountIn(*f, wire::Type::kPunch, t1 + 100 * 1000, t2 + 1);
+  CHECKF(jlate == 0, "%d Punches to J's run from 100 ms after the second press", jlate);
+  // phase 3: Host again ends the Punches
+  const int64_t t3 = NowUs();
+  host.Host(0);
+  while (NowUs() < t3 + 800 * 1000) SleepMs(5);
+  int after = 0;
+  for (auto* r : {&jr, &kr})
+    for (auto& f : *r) after += CountIn(*f, wire::Type::kPunch, t3 + 100 * 1000, t3 + 800 * 1000);
+  CHECKF(after == 0, "%d Punches to the runs in [100, 800) ms after Host", after);
+  CHECKF(hs.log.Count(kReachAlso) == 2, "reaching out lines %d at the end", hs.log.Count(kReachAlso));
+}
+
+static void TestNeighboursHostNeedPublic() {
+  if (!Group("neighbours_host_need_public: with the test seam off a host's Reach out punches the code only")) return;
+  Side hs("nb_hnp_host");  // neighbours_on_loopback stays false
+  online::Lobby host;
+  if (!StartLobby(host, hs)) return;
+  host.Host(0);
+  CHECK(WaitState(host, State::kHosting, 1000));
+  std::vector<std::unique_ptr<FakePeer>> jr;
+  CHECKF(PortRun(5, &jr), "no run of 5 consecutive loopback ports in 20 bases");
+  if (jr.size() != 5) return;
+  const uint16_t J = jr[1]->sock.port;
+  const std::array<FakePeer*, 4> jn = NeighboursOf1(jr);
+  const int64_t t0 = NowUs();
+  host.ReachOut(Addr(J));
+  CHECKF(WaitFor([&] { return FirstUsFrom(*jr[1], wire::Type::kPunch, t0) >= 0; }, 400), "J got no Punch within 400 ms");
+  while (NowUs() < t0 + 1600 * 1000) SleepMs(5);
+  for (FakePeer* f : jn) CHECKF(f->All().empty(), "J%+d got %zu datagrams by 1.6 s", int(f->sock.port) - int(J), f->All().size());
+  CHECKF(hs.log.Count(kReachAlso) == 0, "reaching out lines %d", hs.log.Count(kReachAlso));
+  CHECKF(jr[1]->Count(wire::Type::kPunch) >= 3, "J got %d Punches by 1.6 s", jr[1]->Count(wire::Type::kPunch));
+}
+
+static void TestMoveRealHost() {
+  if (!Group("move_real_host: a real host's Reach out from its own port moves the joiner there: Connected, no B")) return;
+  Side hs("nb_mr_host"), js("nb_mr_join");
+  hs.neighbours_on_loopback = true;
+  js.neighbours_on_loopback = true;
+  online::Lobby joiner;
+  if (!StartLobby(joiner, js)) return;
+  std::vector<uint16_t> taken{joiner.status().port};
+  std::unique_ptr<online::Lobby> host = LobbyAway(hs, &taken);
+  const uint16_t P = PortAway(taken);  // the code: nobody there
+  CHECKF(host && P != 0, "fixture: host lobby %d, dead code port %u", host ? 1 : 0, P);
+  if (!host || P == 0) return;
+  const uint16_t Q = host->status().port;
+  host->Host(0);
+  CHECK(WaitState(*host, State::kHosting, 1000));
+  joiner.Join(Addr(P));
+  CHECK(WaitState(joiner, State::kConnecting, 200));
+  const rules::Nat nat = joiner.status().nat;
+  host->ReachOut(joiner.status().my_code);
+  CHECKF(WaitFor([&] { return host->status().state == State::kConnected && joiner.status().state == State::kConnected; }, 3000),
+         "host %s, joiner %s (event '%s')", online::StateName(host->status().state), online::StateName(joiner.status().state),
+         joiner.status().event.c_str());
+  CHECKF(WaitFor([&] { return js.log.Count(MovedLine(Q, P)) == 1 && js.log.Count(kMovedPrefix) == 1; }, 300),
+         "moved lines %d (from Q, code P: %d)", js.log.Count(kMovedPrefix), js.log.Count(MovedLine(Q, P)));
+  CHECKF(js.log.Count("connect: other_port:") == 0, "other_port lines %d", js.log.Count("connect: other_port:"));
+  std::string ev;
+  CHECKF(WaitFor([&] {
+           ev = js.Events();
+           return Contains(ev, kConnectedText);
+         }, 1000),
+         "events.txt has no Connected line");
+  const std::string b = rules::ConnectCaseText(rules::ConnectCase::kOtherPort, nat, P);
+  CHECKF(!Contains(ev, b) && LastEventText(ev) == kConnectedText, "events.txt: B %d, last '%s'", int(Contains(ev, b)),
+         LastEventText(ev).c_str());
+}
+
+static void TestMoveFollowsTarget() {
+  if (!Group("move_follows_target: after a move the next Hello goes to the new port at once, neighbour Punches follow it, the code still gets Hellos")) return;
+  Side js("nb_mf_join");
+  js.neighbours_on_loopback = true;
+  js.timeout_ms = 6000;  // the group runs to about 2 s
+  online::Lobby joiner;
+  if (!StartLobby(joiner, js)) return;
+  const uint16_t jp = joiner.status().port;
+  std::vector<std::unique_ptr<FakePeer>> run;
+  CHECKF(PortRun(6, &run), "no run of 6 consecutive loopback ports in 20 bases");
+  if (run.size() != 6) return;
+  FakePeer& p = *run[1];   // the code P (silent); run = P-1 .. P+4
+  FakePeer& q = *run[2];   // Q = P+1: the host's other port
+  FakePeer& p4 = *run[5];  // P+4 = Q+3: a neighbour of Q, not of P
+  const uint16_t P = p.sock.port, Q = q.sock.port;
+  const int64_t t0 = NowUs();
+  joiner.Join(Addr(P));
+  CHECK(WaitState(joiner, State::kConnecting, 200));
+  // Q's Punch follows, within 20 ms, the first Hello P receives at or after t0 + 1000 ms (neighbour Punches have started;
+  // the next periodic Hello is about 380 ms away)
+  Rx hello;
+  bool got = false;
+  while (!got && NowUs() < t0 + 2500 * 1000) {
+    for (const Rx& r : p.Of(wire::Type::kHello))
+      if (r.us >= t0 + 1000 * 1000) {
+        hello = r;
+        got = true;
+        break;
+      }
+    if (!got) std::this_thread::yield();
+  }
+  const int64_t tp = NowUs();
+  q.Send(jp, wire::Type::kPunch, 0, {});
+  {
+    std::string times;
+    for (const Rx& r : p.Of(wire::Type::kHello)) times += " " + std::to_string(MsAfter(r.us, t0));
+    std::printf("info: move_follows_target: P's Hellos at (ms):%s; Q's Punch at %lld ms\n", times.c_str(), MsAfter(tp, t0));
+  }
+  CHECKF(got && tp - hello.us < 20 * 1000, "the Punch %lld us after P's Hello at %lld ms (got %d)", (long long)(tp - hello.us),
+         MsAfter(hello.us, t0), int(got));
+  CHECKF(CountAllIn(p4, t0, tp) == 0, "P+4 got %d datagrams before the Punch", CountAllIn(p4, t0, tp));
+  const bool q_hello = WaitFor([&] { return FirstUsFrom(q, wire::Type::kHello, tp) >= 0; }, 300);
+  CHECKF(q_hello && FirstUsFrom(q, wire::Type::kHello, tp) < tp + 150 * 1000, "Q's first Hello at %lld ms after the Punch (< 150)",
+         MsAfter(FirstUsFrom(q, wire::Type::kHello, tp), tp));
+  while (NowUs() < tp + 700 * 1000) SleepMs(5);
+  CHECKF(CountIn(p4, wire::Type::kPunch, tp, tp + 700 * 1000) >= 1, "P+4 (Q+3) got no Punch within 700 ms of the move");
+  CHECKF(CountIn(p, wire::Type::kPunch, tp, tp + 700 * 1000) >= 1, "P (Q-1) got no Punch within 700 ms of the move");
+  CHECKF(CountIn(q, wire::Type::kPunch, tp + 50 * 1000, tp + 700 * 1000) == 0, "Q got %d Punches from 50 ms after the move",
+         CountIn(q, wire::Type::kPunch, tp + 50 * 1000, tp + 700 * 1000));
+  CHECKF(CountIn(p, wire::Type::kHello, tp + 50 * 1000, tp + 700 * 1000) >= 1, "P (the code) got %d Hellos in [50, 700) ms after the move",
+         CountIn(p, wire::Type::kHello, tp + 50 * 1000, tp + 700 * 1000));
+  CHECKF(WaitFor([&] { return js.log.Count(MovedLine(Q, P)) == 1; }, 300), "moved lines %d (from Q, code P: %d)", js.log.Count(kMovedPrefix),
+         js.log.Count(MovedLine(Q, P)));
+}
+
+// The move groups' fixture: a seam-on joiner and n FakePeers (P, Q, R ...) on ports more than 3 apart from each other and
+// from the joiner's port.
+struct MoveFixture {
+  Side js;
+  online::Lobby joiner;
+  std::vector<std::unique_ptr<FakePeer>> peers;
+  uint16_t jp = 0;
+  bool ok = false;
+  MoveFixture(const char* tag, int n, uint32_t timeout_ms = 6000) : js(tag) {
+    js.neighbours_on_loopback = true;
+    js.timeout_ms = timeout_ms;
+    if (!StartLobby(joiner, js)) return;
+    jp = joiner.status().port;
+    std::vector<uint16_t> taken{jp};
+    for (int i = 0; i < n; ++i) {
+      peers.push_back(PeerAway(&taken));
+      if (!peers.back()) return;
+    }
+    ok = true;
+  }
+  FakePeer& operator[](size_t i) { return *peers[i]; }
+  uint16_t Port(size_t i) const { return peers[i]->sock.port; }
+};
+
+static void TestMoveOnlyByPunch() {
+  if (!Group("move_only_by_punch: a Welcome and a Hello from another port show B and move nothing; a Punch from there moves")) return;
+  MoveFixture fx("nb_mo_join", 2);
+  CHECKF(fx.ok, "fixture: no joiner or no ports apart");
+  if (!fx.ok) return;
+  FakePeer &p = fx[0], &q = fx[1];
+  const uint16_t P = fx.Port(0), Q = fx.Port(1);
+  fx.joiner.Join(Addr(P));
+  CHECK(WaitState(fx.joiner, State::kConnecting, 200));
+  const std::string b = rules::ConnectCaseText(rules::ConnectCase::kOtherPort, fx.joiner.status().nat, P);
+  const int64_t tq = NowUs();
+  q.Send(fx.jp, wire::Type::kWelcome, 0, WelcomeBody(wire::Refusal::kNone, fx.js.build, "dev", "", 0x0F0F0F01u));
+  q.Send(fx.jp, wire::Type::kHello, 0, HelloBody(fx.js.build, "dev", kFilesText));
+  online::Status st;
+  CHECKF(WaitFor([&] {
+           st = fx.joiner.status();
+           return st.event == b;
+         }, 500),
+         "no B at once: event '%s'", st.event.c_str());
+  CHECKF(WaitFor([&] { return fx.js.log.Count("connect: other_port:") == 1; }, 300), "other_port lines %d", fx.js.log.Count("connect: other_port:"));
+  while (NowUs() < tq + 900 * 1000) SleepMs(5);
+  CHECKF(fx.js.log.Count(kMovedPrefix) == 0, "moved lines %d after a Welcome and a Hello", fx.js.log.Count(kMovedPrefix));
+  CHECKF(CountIn(p, wire::Type::kHello, tq, tq + 900 * 1000) >= 1 && q.Count(wire::Type::kHello) == 0,
+         "in 900 ms: P got %d Hellos, Q %d", CountIn(p, wire::Type::kHello, tq, tq + 900 * 1000), q.Count(wire::Type::kHello));
+  const int64_t tp = NowUs();
+  q.Send(fx.jp, wire::Type::kPunch, 0, {});
+  CHECKF(WaitFor([&] { return fx.js.log.Count(MovedLine(Q, P)) == 1 && fx.js.log.Count(kMovedPrefix) == 1; }, 500),
+         "moved lines %d (from Q, code P: %d)", fx.js.log.Count(kMovedPrefix), fx.js.log.Count(MovedLine(Q, P)));
+  const bool q_hello = WaitFor([&] { return FirstUsFrom(q, wire::Type::kHello, tp) >= 0; }, 300);
+  CHECKF(q_hello && FirstUsFrom(q, wire::Type::kHello, tp) < tp + 150 * 1000, "Q's first Hello at %lld ms after the Punch (< 150)",
+         MsAfter(FirstUsFrom(q, wire::Type::kHello, tp), tp));
+  q.Send(fx.jp, wire::Type::kWelcome, 0, WelcomeBody(wire::Refusal::kNone, fx.js.build, "dev", "", 0x0F0F0F02u));
+  CHECKF(WaitState(fx.joiner, State::kConnected, 1000), "state %s, event '%s'", online::StateName(fx.joiner.status().state),
+         fx.joiner.status().event.c_str());
+  CHECKF(fx.joiner.status().event == kConnectedText, "event '%s'", fx.joiner.status().event.c_str());
+}
+
+static void TestMoveOnce() {
+  if (!Group("move_once: a second Punch from a third port moves nothing")) return;
+  MoveFixture fx("nb_m1_join", 3);
+  CHECKF(fx.ok, "fixture: no joiner or no ports apart");
+  if (!fx.ok) return;
+  FakePeer &q = fx[1], &r = fx[2];
+  const uint16_t P = fx.Port(0), Q = fx.Port(1);
+  fx.joiner.Join(Addr(P));
+  CHECK(WaitState(fx.joiner, State::kConnecting, 200));
+  q.Send(fx.jp, wire::Type::kPunch, 0, {});
+  CHECKF(WaitFor([&] { return fx.js.log.Count(MovedLine(Q, P)) == 1; }, 500), "no move to Q: moved lines %d", fx.js.log.Count(kMovedPrefix));
+  const int64_t tr = NowUs();
+  r.Send(fx.jp, wire::Type::kPunch, 0, {});
+  while (NowUs() < tr + 900 * 1000) SleepMs(5);
+  CHECKF(fx.js.log.Count(kMovedPrefix) == 1, "moved lines %d in all", fx.js.log.Count(kMovedPrefix));
+  CHECKF(CountIn(q, wire::Type::kHello, tr, tr + 900 * 1000) >= 2, "Q got %d Hellos in 900 ms after R's Punch",
+         CountIn(q, wire::Type::kHello, tr, tr + 900 * 1000));
+  CHECKF(r.Count(wire::Type::kHello) == 0, "R got %d Hellos", r.Count(wire::Type::kHello));
+}
+
+static void TestMoveThenFailText() {
+  if (!Group("move_then_fail_text: a move shows nothing; the end text is B's with the code's port")) return;
+  MoveFixture fx("nb_mft_join", 2, 2000);
+  CHECKF(fx.ok, "fixture: no joiner or no ports apart");
+  if (!fx.ok) return;
+  FakePeer& q = fx[1];
+  const uint16_t P = fx.Port(0), Q = fx.Port(1);
+  const int64_t t0 = NowUs();
+  fx.joiner.Join(Addr(P));
+  CHECK(WaitState(fx.joiner, State::kConnecting, 200));
+  const std::string b = rules::ConnectCaseText(rules::ConnectCase::kOtherPort, fx.joiner.status().nat, P);
+  while (NowUs() < t0 + 300 * 1000) SleepMs(1);
+  q.Send(fx.jp, wire::Type::kPunch, 0, {});
+  const std::vector<Snap> v = Watch(fx.joiner, t0 + 2600 * 1000, [](const online::Status& s) { return s.state != State::kConnecting; });
+  int b_connecting = 0;
+  for (const Snap& s : v) b_connecting += (s.st.state == State::kConnecting && s.st.event == b) ? 1 : 0;
+  CHECKF(b_connecting == 0, "B in %d of %zu samples while connecting", b_connecting, v.size());
+  const int64_t ms = (v.back().us - t0) / 1000;
+  CHECKF(v.back().st.state == State::kOffline && ms >= 2000 && ms < 2500, "state %s after %lld ms (2000 <= t < 2500)",
+         online::StateName(v.back().st.state), (long long)ms);
+  CHECKF(v.back().st.event == kFailPrefix + b, "end event '%s'", v.back().st.event.c_str());
+  CHECKF(WaitFor([&] { return fx.js.log.Count(MovedLine(Q, P)) == 1 && fx.js.log.Count(kMovedPrefix) == 1; }, 300),
+         "moved lines %d (from Q, code P: %d)", fx.js.log.Count(kMovedPrefix), fx.js.log.Count(MovedLine(Q, P)));
+  CHECKF(fx.js.log.Count("connect: other_port:") == 0, "other_port lines %d", fx.js.log.Count("connect: other_port:"));
+}
+
+static void TestMoveThenC() {
+  if (!Group("move_then_c: after a move with no answer C shows 3 s later naming the code's port; the end text is B's")) return;
+  MoveFixture fx("nb_mc_join", 2, 6000);
+  CHECKF(fx.ok, "fixture: no joiner or no ports apart");
+  if (!fx.ok) return;
+  FakePeer& q = fx[1];
+  const uint16_t P = fx.Port(0);
+  const int64_t t0 = NowUs();
+  fx.joiner.Join(Addr(P));
+  CHECK(WaitState(fx.joiner, State::kConnecting, 200));
+  const rules::Nat nat = fx.joiner.status().nat;
+  const std::string b = rules::ConnectCaseText(rules::ConnectCase::kOtherPort, nat, P);
+  const std::string c = rules::ConnectCaseText(rules::ConnectCase::kReachNoAnswer, nat, P);
+  while (NowUs() < t0 + 300 * 1000) SleepMs(1);
+  const int64_t m = NowUs();
+  q.Send(fx.jp, wire::Type::kPunch, 0, {});
+  online::Status st;
+  CHECKF(WaitFor([&] {
+           st = fx.joiner.status();
+           return st.event == c;
+         }, RemainingMs(m + 4000 * 1000)),
+         "no C (code's port) by 4.0 s after the Punch: event '%s'", st.event.c_str());
+  const int64_t ms_c = (NowUs() - m) / 1000;
+  CHECKF(ms_c >= 3000 && ms_c < 4000, "C after %lld ms (3000 <= t < 4000)", (long long)ms_c);
+  CHECKF(st.state == State::kConnecting, "state %s with the C event", online::StateName(st.state));
+  AttemptEnd(fx.joiner, t0, RemainingMs(t0 + 7000 * 1000));
+  st = fx.joiner.status();
+  CHECKF(st.state == State::kOffline && st.event == kFailPrefix + b, "end %s '%s'", online::StateName(st.state), st.event.c_str());
+}
+
+static void TestMoveWelcomeFromCode() {
+  if (!Group("move_welcome_from_code: after a move the host's Welcome from the code's own address still connects")) return;
+  MoveFixture fx("nb_mw_join", 2);
+  CHECKF(fx.ok, "fixture: no joiner or no ports apart");
+  if (!fx.ok) return;
+  FakePeer &p = fx[0], &q = fx[1];
+  const uint16_t P = fx.Port(0), Q = fx.Port(1);
+  fx.joiner.Join(Addr(P));
+  CHECK(WaitState(fx.joiner, State::kConnecting, 200));
+  const int64_t tp = NowUs();
+  q.Send(fx.jp, wire::Type::kPunch, 0, {});
+  CHECKF(WaitFor([&] { return fx.js.log.Count(MovedLine(Q, P)) == 1 && fx.js.log.Count(kMovedPrefix) == 1; }, 500),
+         "moved lines %d (from Q, code P: %d)", fx.js.log.Count(kMovedPrefix), fx.js.log.Count(MovedLine(Q, P)));
+  const bool q_hello = WaitFor([&] { return FirstUsFrom(q, wire::Type::kHello, tp) >= 0; }, 300);
+  CHECKF(q_hello && FirstUsFrom(q, wire::Type::kHello, tp) < tp + 150 * 1000, "Q's first Hello at %lld ms after the Punch (< 150)",
+         MsAfter(FirstUsFrom(q, wire::Type::kHello, tp), tp));
+  p.Send(fx.jp, wire::Type::kWelcome, 0, WelcomeBody(wire::Refusal::kNone, fx.js.build, "dev", "", 0x0F0F0F03u));
+  CHECKF(WaitState(fx.joiner, State::kConnected, 1000), "state %s, event '%s'", online::StateName(fx.joiner.status().state),
+         fx.joiner.status().event.c_str());
+}
+
+static void TestMoveResetPerAttempt() {
+  if (!Group("move_reset_per_attempt: a new attempt starts from its own code: Hellos there, neighbour Punches, one more move")) return;
+  Side js("nb_mr2_join");
+  js.neighbours_on_loopback = true;
+  js.timeout_ms = 6000;  // attempt 1 runs to about 1.6 s
+  online::Lobby joiner;
+  if (!StartLobby(joiner, js)) return;
+  const uint16_t jp = joiner.status().port;
+  std::vector<std::unique_ptr<FakePeer>> r1, r2;
+  const bool runs = PortRun(5, &r1) && PortRun(5, &r2);
+  std::vector<uint16_t> taken{jp};
+  for (auto* r : {&r1, &r2})
+    for (auto& f : *r) taken.push_back(f->sock.port);
+  std::unique_ptr<FakePeer> q = runs ? PeerAway(&taken) : nullptr;
+  std::unique_ptr<FakePeer> q2 = runs ? PeerAway(&taken) : nullptr;
+  CHECKF(runs && q && q2, "fixture: runs %d, Q %d, Q2 %d", int(runs), int(q != nullptr), int(q2 != nullptr));
+  if (!runs || !q || !q2) return;
+  const uint16_t P = r1[1]->sock.port, P2 = r2[1]->sock.port, Q = q->sock.port, Q2 = q2->sock.port;
+  const std::array<FakePeer*, 4> nb2 = NeighboursOf1(r2);
+  // attempt 1: code P, a Punch from Q moves; the neighbour Punches (of Q) start 1 s after the Join
+  const int64_t t0 = NowUs();
+  joiner.Join(Addr(P));
+  CHECK(WaitState(joiner, State::kConnecting, 200));
+  while (NowUs() < t0 + 300 * 1000) SleepMs(1);
+  q->Send(jp, wire::Type::kPunch, 0, {});
+  CHECKF(WaitFor([&] { return js.log.Count(MovedLine(Q, P)) == 1; }, 500), "attempt 1: moved lines %d (from Q, code P: %d)",
+         js.log.Count(kMovedPrefix), js.log.Count(MovedLine(Q, P)));
+  CHECKF(WaitFor([&] { return js.log.Count(kAlsoPunching) == 1; }, RemainingMs(t0 + 1600 * 1000)), "attempt 1: also punching lines %d",
+         js.log.Count(kAlsoPunching));
+  joiner.Disconnect();
+  CHECK(WaitState(joiner, State::kOffline, 500));
+  // attempt 2: code P2
+  const int64_t t2 = NowUs();
+  joiner.Join(Addr(P2));
+  CHECK(WaitState(joiner, State::kConnecting, 200));
+  CHECKF(WaitFor([&] { return FirstUsFrom(*r2[1], wire::Type::kHello, t2) >= 0; }, 500), "attempt 2: P2 got no Hello within 500 ms");
+  CHECKF(WaitFor([&] {
+           for (FakePeer* f : nb2)
+             if (FirstUsFrom(*f, wire::Type::kPunch, t2) < 0) return false;
+           return true;
+         }, 1600),
+         "attempt 2: a neighbour of P2 got no Punch within 1.6 s");
+  int early = 0;
+  for (FakePeer* f : nb2) {
+    const int64_t first = FirstUsFrom(*f, wire::Type::kPunch, t2);
+    early += (first < t2 + 1000 * 1000) ? 1 : 0;
+  }
+  CHECKF(early == 0, "attempt 2: %d neighbours of P2 punched before 1000 ms", early);
+  q2->Send(jp, wire::Type::kPunch, 0, {});
+  CHECKF(WaitFor([&] { return js.log.Count(MovedLine(Q2, P2)) == 1; }, 500), "attempt 2: moved lines %d (from Q2, code P2: %d)",
+         js.log.Count(kMovedPrefix), js.log.Count(MovedLine(Q2, P2)));
+  CHECKF(js.log.Count(kMovedPrefix) == 2 && js.log.Count(kAlsoPunching) == 2, "moved lines %d, also punching lines %d in all",
+         js.log.Count(kMovedPrefix), js.log.Count(kAlsoPunching));
+}
+
 static void TestReachOutNoAnswer() {
   if (!Group("reach_out_no_answer: Punches from the code's address and no answer show C 3 s after the first; the end text is C's")) return;
   Side js("cf_rna_join");
@@ -4027,6 +4684,19 @@ int main(int argc, char** argv) {
   TestConnectTimeout();
   TestOtherPortSeen();
   TestOtherPortThenConnect();
+  TestNeighboursJoiner();
+  TestNoSelfMove();
+  TestNeighboursNeedPublic();
+  TestNeighboursHost();
+  TestNeighboursHostNeedPublic();
+  TestMoveRealHost();
+  TestMoveFollowsTarget();
+  TestMoveOnlyByPunch();
+  TestMoveOnce();
+  TestMoveThenFailText();
+  TestMoveThenC();
+  TestMoveWelcomeFromCode();
+  TestMoveResetPerAttempt();
   TestReachOutNoAnswer();
   TestReachFromOtherPortIsB();
   TestBThenCSameAttempt();

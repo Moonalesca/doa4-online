@@ -47,11 +47,20 @@
 // Pong; a newer valid Hello from another address replaces a tentative peer (logged), never a confirmed one (kBusy).
 // Connect-failure sentences (part 3.2). The joiner, while connecting, records what it heard in this attempt (reset by
 // every Join, Disconnect and Host): a lobby datagram from the code's address on another port that is not a LAN answer
-// (case B, shown at once), a Punch from exactly the code's address (case C, shown kReachNoAnswerMs after the first one),
-// and STUN's mapped address equal to the code's (case D, checked at each Hello). Each early sentence goes out once per
-// attempt with one log line ("connect: other_port: / reach_no_answer: / own_address:"); none changes the state, the
-// Hellos or the connect timeout. At connect_timeout_ms the end text is rules::ConnectFailText of the record (B, then C,
-// then D; the connect-timeout text when nothing was heard). The host's case E (rules::kUnansweredJoinerText): its
+// (case B, shown at once - except a Punch that moves the attempt, below, which records B and shows nothing), a Punch from
+// the address the Hellos go to (case C, shown kReachNoAnswerMs after the first one), and STUN's mapped address equal to
+// the code's (case D, checked at each Hello). Each early sentence goes out once per attempt with one log line ("connect:
+// other_port: / reach_no_answer: / own_address:"); none changes the state or the connect timeout. Every sentence and the
+// end text name the code's port. At connect_timeout_ms the end text is rules::ConnectFailText of the record (B, then C,
+// then D; the connect-timeout text when nothing was heard).
+// Neighbour ports (melee roadmap 5 part 4): a joiner whose target is a public address (rules::IsPublicIpv4) also sends
+// the existing Punch to the target's ports +1 +2 +3 -1 (rules::NeighbourPorts, never to its own address) from
+// kNeighbourDelayMs after the Join, every kPunchMs, while connecting (not when the code holds its own internet address);
+// a host's Reach out does the same to the reached code's ports from kNeighbourDelayMs after each press, while hosting.
+// The move (once per attempt, rules::MoveOnPunch): a Punch from the code's public address on another port makes that
+// port the target - the Hellos go there at once and also still to the code's address, a Welcome is taken from either, no
+// sentence is shown (B is recorded for the end text). One log line per attempt or press for each ("connect: also
+// punching the ports next to", "reaching out: also the ports next to", "connect: moved:"). The host's case E (rules::kUnansweredJoinerText): its
 // tentative peer still sends Hellos kUnansweredHelloMs or more after the Connected (our answers do not reach it), or
 // never answered a ping in kPeerTimeoutMs (the drop shows E instead of "Connection to the other player lost."). Either
 // holds that address: a Connected from it keeps E until its first Pong; a Connected from another address, and every
@@ -151,6 +160,8 @@ struct Providers {
                                     // host test can change it after connecting
   uint32_t connect_timeout_ms = 90000;  // the game's; the host test passes 2000 (the end text: part 3.2 in the header)
   uint32_t leave_keep_ms = kLeaveKeepMs;  // the game's (the app leaves it); the host test's bound group passes less
+  // the host test sets it: 127.0.0.1 counts as a public address for neighbour Punches and the move (the game never sets it)
+  bool neighbours_on_loopback = false;
   std::string release;              // DOA4_RELEASE_TAG
   std::function<std::string()> files;           // np_files Text of the game folder (may block on first use)
   std::function<std::string()> guest_settings;  // handoff::CaptureGuestSettings over rex::cvar
@@ -181,6 +192,9 @@ struct Providers {
 
 // Timing constants (DOA2U netplay.c 57-64 where it has them).
 inline constexpr uint32_t kHelloMs = 400, kPingMs = 500, kPunchMs = 300, kPeerTimeoutMs = 20000;
+// neighbour Punches start this long after the Join (joiner) or each Reach out press (host), then every kPunchMs (melee
+// roadmap 5 part 4)
+inline constexpr uint32_t kNeighbourDelayMs = 1000;
 // Part 3.2 (connect-failure sentences): case C shows this long after the first Punch from the code's address while
 // connecting; a host's repeated Hello from its tentative peer this long after the Connected shows case E.
 inline constexpr uint32_t kReachNoAnswerMs = 3000, kUnansweredHelloMs = 1000;
