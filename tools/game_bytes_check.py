@@ -17,16 +17,21 @@ Two searches, per packaged file:
   rolled in base 256. Any copy of 127 bytes or more covers one whole aligned game chunk, so it is found at every
   offset on both sides. A window whose probes are all set is a candidate; a second pass over the game side compares
   each candidate's hash, then its SHA-256, with every game chunk, so a filter or hash coincidence never refuses.
-- Low-information chunks are never indexed or confirmed, on either side (OP-SDD13 deviation): a 64-byte chunk that
-  repeats with a period of 1, 2, 4 or 8 bytes (zero padding, a filled run), which carries no game content. An empty
-  packaged file has no bytes and is not compared.
+- Low-information chunks are never indexed, slid into candidates or confirmed, on either side (low_info(); OP-SDD13,
+  OP-SDD17 deviations): a 64-byte chunk that repeats with a period of 1, 2, 4 or 8 bytes, or whose most frequent byte
+  fills 48 or more of its bytes (zero padding, sparse fill), which carries no game content. The report counts the
+  skips per reason and side. An empty packaged file has no bytes and is not compared.
+- Each packaged file is read once: that read is hashed for the listing and the whole-file search, and slid.
 
 Adjacent confirmed windows merge into runs (packaged offset, length, game file, game offset). A packaged file at one
 of the eight ALLOW_LIST paths (the editor authors' own builds and data, OP-SDD12) is reported with its run count and
-matched byte total; a hit in any other file refuses. The report (--out, JSON, never overwritten) lists every tree file
-as (path, size, sha256), which release_stage.py --doa2u compares with the tree it stages.
+matched byte total; a hit in any other file refuses. run_count and matched_bytes are lower bounds: each confirmed
+window keeps its first MATCHES_KEPT game places, so a run can split where its continuation was not kept. The report
+(--out, JSON, never overwritten) lists every tree file as (path, size, sha256), which release_stage.py --doa2u
+compares with the tree it stages.
 
-Exit 0 = pass, 1 = refused (a hit outside the allow-list), 2 = a usage or read error (no report written).
+Exit 0 = pass, 1 = refused (a hit outside the allow-list), 2 = a usage or read error, or any other error with its
+traceback (no report written).
 --filter-bits-log2 and --prime are for tests only.
 """
 import argparse
@@ -38,6 +43,7 @@ import os
 import struct
 import sys
 import time
+import traceback
 
 sys.dont_write_bytecode = True  # the import below must not leave tools/__pycache__ in the tree
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's folder off the path
@@ -60,9 +66,24 @@ class UsageError(Exception):
     pass
 
 
+LOW_INFO_MAJORITY = 48  # OP-SDD17: a 64-byte chunk whose most frequent byte fills this many bytes is skipped
+# >= LOW_INFO_MAJORITY equal bytes leave at most 64 - LOW_INFO_MAJORITY others, each breaking at most 2 of the 63
+# neighbour pairs, so at least this many neighbour pairs are equal: a cheap necessary condition before the count
+_EQUAL_PAIRS_MIN = 63 - 2 * (CHUNK - LOW_INFO_MAJORITY)
+
+
 def low_info(c):
-    """A chunk with period 8 also covers periods 1, 2 and 4 (each divides 8)."""
-    return c == c[:8] * 8
+    """Why a 64-byte chunk is low-information, or None (OP-SDD13, OP-SDD17): "period" when it repeats with a period of
+    1, 2, 4 or 8 bytes (period 8 covers 1, 2 and 4, which divide it); "majority" when its most frequent byte value
+    fills at least LOW_INFO_MAJORITY bytes (then at most 16 bytes differ from the fill, under the 127-byte copy the
+    check is built to find). The one rule for the game index, the packaged candidates and the confirm pass."""
+    if c == c[:8] * 8:
+        return "period"
+    a = int.from_bytes(c, "big")
+    if (a ^ (a >> 8)).to_bytes(CHUNK, "big").count(0) >= _EQUAL_PAIRS_MIN:
+        if max(c.count(v) for v in set(c)) >= LOW_INFO_MAJORITY:
+            return "majority"
+    return None
 
 
 def chunk_hash(c, prime=PRIME):
@@ -81,10 +102,8 @@ def slide(data, bits, mask, probes, prime, on_hit):
         return
     w = pow(256, CHUNK, prime)
 
-    def rest(h):
-        step = (h >> 29) | 1
-        for i in range(1, probes):
-            j = (h + i * step) & mask
+    def rest(h):  # probes 2.. of probe_bits, the bits the game index set (the first is h & mask, tested inline)
+        for j in probe_bits(h, mask, probes)[1:]:
             if not bits[j >> 3] >> (j & 7) & 1:
                 return False
         return True
@@ -216,60 +235,46 @@ class Check:
             raise UsageError(f"{tree}: not a folder (or a link)")
         self.rels = walk(tree, None)
         self.games = game_files(games, self.links)
-        self.stats = {"filter_bits_log2": bits_log2, "probes": PROBES, "prime": prime, "game_files": len(self.games),
-                      "game_bytes": 0, "game_chunks_indexed": 0, "game_chunks_low_info": 0, "packaged_files":
-                      len(self.rels), "packaged_bytes": 0, "packaged_positions": 0, "candidates": 0,
-                      "candidates_low_info": 0, "confirmed_windows": 0}
+        self.stats = {"filter_bits_log2": bits_log2, "probes": PROBES, "prime": prime, "low_info_majority":
+                      LOW_INFO_MAJORITY, "game_files": len(self.games), "game_bytes": 0, "game_chunks_indexed": 0,
+                      "game_low_info_period": 0, "game_low_info_majority": 0, "packaged_files": len(self.rels),
+                      "packaged_bytes": 0, "packaged_positions": 0, "candidates": 0, "packaged_low_info_period": 0,
+                      "packaged_low_info_majority": 0, "confirmed_windows": 0}
 
     def say(self, what):
         print(f"{what}  {time.perf_counter() - self.t0:.1f}s  peak {peak_mb()} MB", flush=True)
 
     def run(self):
         st = self.stats
-        # the tree: (path, size, sha256) per file; whole-file hashes to look for
-        self.files = []
-        for rel in self.rels:
-            p = os.path.join(self.tree, *rel.split("/"))
-            with open(p, "rb") as f:
-                data = f.read()
-            self.files.append({"path": rel, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
-            st["packaged_bytes"] += len(data)
-            st["packaged_positions"] += max(0, len(data) - CHUNK + 1)
-        by_sha = {}
-        for i, e in enumerate(self.files):
-            if e["size"]:
-                by_sha.setdefault(e["sha256"], []).append(i)
-        sizes = {e["size"] for e in self.files if e["size"]}
-        self.whole = {}  # file index -> [game names]
-
-        def whole_hit(digest, name):
-            for i in by_sha.get(digest, []):
-                self.whole.setdefault(i, []).append(name)
+        # the tree's sizes now (the listed size and SHA-256 come later, from the one read that is also slid)
+        stat_sizes = [os.path.getsize(os.path.join(self.tree, *rel.split("/"))) for rel in self.rels]
+        sizes = {s for s in stat_sizes if s}
+        st["packaged_positions"] = sum(max(0, s - CHUNK + 1) for s in stat_sizes)
+        game_digests = {}  # sha256 hex -> [game file names and AFS entries "<file>#<index>"] of a packaged size
 
         # pass 1: index the game side, hash whole game files and the AFS entries of a packaged size
         self.game_report = []
-        bits, mask = self.bits, self.mask
+        bits, mask, prime = self.bits, self.mask, self.prime
         for gi, g in enumerate(self.games):
             gen, sha = game_chunks(g)
             for _off, c in gen:
-                if c == c[:8] * 8:
-                    st["game_chunks_low_info"] += 1
+                why = low_info(c)
+                if why:
+                    st["game_low_info_" + why] += 1
                     continue
-                h = int.from_bytes(c, "big") % self.prime
-                step = (h >> 29) | 1
-                for k in range(PROBES):
-                    j = (h + k * step) & mask
+                for j in probe_bits(chunk_hash(c, prime), mask, PROBES):
                     bits[j >> 3] |= 1 << (j & 7)
                 st["game_chunks_indexed"] += 1
             size = os.path.getsize(g)
             st["game_bytes"] += size
-            whole_hit(sha.hexdigest(), g)
+            game_digests.setdefault(sha.hexdigest(), []).append(g)
             self.game_report.append({"path": g, "size": size, "sha256": sha.hexdigest()})
             if g.lower().endswith(".afs"):
                 for idx, esize in afs_table(g):
                     if esize in sizes:
                         try:
-                            whole_hit(hashlib.sha256(afs.read_entry(g, idx)).hexdigest(), f"{g}#{idx}")
+                            digest = hashlib.sha256(afs.read_entry(g, idx)).hexdigest()
+                            game_digests.setdefault(digest, []).append(f"{g}#{idx}")
                         except afs.ImportRefused as e:
                             print(f"note: {e} (entry not compared)", flush=True)
             self.say(f"game {gi + 1}/{len(self.games)} indexed {g} {size} bytes")
@@ -280,25 +285,34 @@ class Check:
         self.say(f"filter: {n} chunks in 2^{self.bits_log2} bits, {PROBES} probes: expected false candidates "
                  f"{st['expected_false_candidates']} over {st['packaged_positions']} positions")
 
-        # pass 2: slide over the packaged files
+        # pass 2: read each packaged file once; that one read gives its listed size and SHA-256 and is what is slid
         cand = {}  # h -> [(file index, pos, sha256 digest)]
+        self.files = []
+        self.whole = {}  # file index -> [game names]
         for fi, rel in enumerate(self.rels):
-            if self.files[fi]["size"] < CHUNK:
-                continue
             with open(os.path.join(self.tree, *rel.split("/")), "rb") as f:
                 data = f.read()
+            if len(data) != stat_sizes[fi]:
+                raise UsageError(f"{rel}: changed size during the check ({stat_sizes[fi]} then {len(data)} bytes)")
+            digest = hashlib.sha256(data).hexdigest()
+            self.files.append({"path": rel, "size": len(data), "sha256": digest})
+            st["packaged_bytes"] += len(data)
+            if data and digest in game_digests:  # an empty file holds no bytes and is not compared
+                self.whole[fi] = list(game_digests[digest])
+            if len(data) < CHUNK:
+                continue
 
             def on_hit(pos, h, data=data, fi=fi):
-                w = data[pos:pos + CHUNK]
-                if w == w[:8] * 8:
-                    st["candidates_low_info"] += 1
-                    return
                 st["candidates"] += 1
+                w = data[pos:pos + CHUNK]
+                why = low_info(w)
+                if why:
+                    st["packaged_low_info_" + why] += 1
+                    return
                 cand.setdefault(h, []).append((fi, pos, hashlib.sha256(w).digest()))
 
-            slide(data, bits, mask, PROBES, self.prime, on_hit)
+            slide(data, bits, mask, PROBES, prime, on_hit)
             self.say(f"packaged {fi + 1}/{len(self.rels)} slid {rel} {len(data)} bytes, candidates {st['candidates']}")
-        st["candidates"] += st["candidates_low_info"]
         self.bits = bits = None  # 1 GiB back before the confirm pass
 
         # pass 3: confirm each candidate against the game side, by hash then SHA-256
@@ -307,8 +321,8 @@ class Check:
             for gi, g in enumerate(self.games):
                 gen, _sha = game_chunks(g)
                 for off, c in gen:
-                    h = int.from_bytes(c, "big") % self.prime
-                    if h in cand and c != c[:8] * 8:
+                    h = chunk_hash(c, prime)
+                    if h in cand and not low_info(c):
                         d = hashlib.sha256(c).digest()
                         for fi, pos, dg in cand[h]:
                             if dg == d:
@@ -356,7 +370,9 @@ class Check:
                 refused.append(entry)
         self.stats["seconds"] = round(time.perf_counter() - self.t0, 1)
         self.stats["peak_working_set_mb"] = peak_mb()
-        return {"verdict": "refused" if refused else "pass", "tree": self.tree, "files": self.files,
+        notes = ("run_count and matched_bytes are lower bounds: each confirmed window keeps its first "
+                 f"{MATCHES_KEPT} game places, so a run can split where its continuation was not kept")
+        return {"verdict": "refused" if refused else "pass", "notes": notes, "tree": self.tree, "files": self.files,
                 "refused": refused, "allow_listed": allowed, "game": self.game_report,
                 "game_links_skipped": self.links, "stats": self.stats}
 
@@ -377,6 +393,10 @@ def main(argv=None):
         rep = Check(a.tree, a.game, a.filter_bits_log2, a.prime).run()
     except (UsageError, OSError) as e:
         print(f"game_bytes_check: error: {e}", flush=True)
+        return 2
+    except Exception:  # never exit 1 (the refused code) on a fault of the check itself
+        traceback.print_exc(file=sys.stdout)
+        print("game_bytes_check: error: the check stopped on the exception above (no report written)", flush=True)
         return 2
     tmp = a.out + ".tmp"
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:

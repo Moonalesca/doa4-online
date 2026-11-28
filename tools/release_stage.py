@@ -22,7 +22,8 @@ relative to --build, so the refusal rules can be exercised.
 Optional, both or neither (DOA2U one-pick Task 6, OP-SDD14): --doa2u <tree> --doa2u-check <report.json> also stages
 the doa2u/ tree (tools/doa2u_stage.py's output) as <staging>/doa2u/ and, in the zip, under doa2u/; SHA256SUMS.txt then
 lists every tree file after the three, as "doa2u/<path>" in bytewise path order. Refused besides: a report
-(tools/game_bytes_check.py) whose verdict is not pass, whose (path, size, sha256) list is not the tree's as it is now
+(tools/game_bytes_check.py) whose verdict is not pass, whose game side is empty or under 1 GiB (--min-game-bytes,
+tests only), whose (path, size, sha256) list is not the tree's as it is now
 (a file changed, added, removed or renamed after the check), or that lies inside the tree; a tree file named *.xex,
 *.afs, *.sfd or *.dat, or under a __pycache__ folder; a tree without engine/_internal/python/python.exe; a link in
 the tree. The report itself is never staged. Without the two options the staged files are the same bytes as before.
@@ -51,6 +52,7 @@ TAG = re.compile(r"[a-z0-9]+-v(\d+\.\d+\.\d+)")
 COMMIT = re.compile(r"[0-9a-f]{7,40}")
 DOA2U = "doa2u"
 DOA2U_PYTHON = "engine/_internal/python/python.exe"  # the game starts the importer with it (doa4_doa2u_import_flow.cpp)
+MIN_GAME_BYTES = 1 << 30  # a check report's game side must hold at least this much (the real one is about 8.3 GB)
 
 
 class Refused(Exception):
@@ -98,12 +100,20 @@ def doa2u_listing(tree):
     return sorted(found, key=lambda x: x[0].encode("utf-8"))
 
 
-def check_doa2u(tree, report):
+def report_inside_tree(tree, report):
+    """True when report lies under tree. Paths on different drives are not inside (commonpath raises for them)."""
+    rtree, rrep = os.path.normcase(os.path.abspath(tree)), os.path.normcase(os.path.abspath(report))
+    try:
+        return os.path.commonpath([rtree, rrep]) == rtree
+    except ValueError:
+        return False
+
+
+def check_doa2u(tree, report, min_game_bytes=MIN_GAME_BYTES):
     """The tree's listing, once the tree and its game-bytes check report pass every rule (OP-SDD14)."""
     if is_link(tree) or not os.path.isdir(tree):
         raise Refused(f"--doa2u {tree}: not a folder")
-    rtree, rrep = os.path.normcase(os.path.abspath(tree)), os.path.normcase(os.path.abspath(report))
-    if os.path.commonpath([rtree, rrep]) == rtree:
+    if report_inside_tree(tree, report):
         raise Refused(f"--doa2u-check {report}: the check report is inside the doa2u tree (it is never staged)")
     listing = doa2u_listing(tree)
     for rel, _size, _sha in listing:
@@ -118,10 +128,22 @@ def check_doa2u(tree, report):
             rep = json.load(f)
         checked = [(e["path"], e["size"], e["sha256"]) for e in rep["files"]]
         verdict = rep["verdict"]
+        game = [(e["path"], int(e["size"])) for e in rep["game"]]
+        stats = rep.get("stats", {})
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise Refused(f"--doa2u-check {report}: not a readable game-bytes check report ({e})")
     if verdict != "pass":
         raise Refused(f"--doa2u-check {report}: the check's verdict is {verdict!r}, not 'pass'")
+    # the report is bound to a real game side (fix round 1, Minor 3): a check against a dummy --game proves nothing
+    game_bytes = sum(s for _p, s in game)
+    if not game:
+        raise Refused(f"--doa2u-check {report}: the check read no game file")
+    if game_bytes < min_game_bytes:
+        raise Refused(f"--doa2u-check {report}: the check's game side is {game_bytes} bytes, under {min_game_bytes} "
+                      f"(the player's DOA4 and DOA2U files)")
+    print(f"doa2u check: game side: {len(game)} files, {game_bytes} bytes; low-information skips: game period "
+          f"{stats.get('game_low_info_period')}, majority {stats.get('game_low_info_majority')}; packaged period "
+          f"{stats.get('packaged_low_info_period')}, majority {stats.get('packaged_low_info_majority')}")
     if checked != listing:
         have, saw = {x[0]: x for x in listing}, {x[0]: x for x in checked}
         diff = sorted(set(have) ^ set(saw)) + sorted(r for r in set(have) & set(saw) if have[r] != saw[r])
@@ -197,7 +219,7 @@ def check_args(a):
         raise Refused(f"{a.out}: the staging folder is not empty")
     if (a.doa2u is None) != (a.doa2u_check is None):
         raise Refused("--doa2u and --doa2u-check: give both or neither (the tree is staged only with its check's report)")
-    a.doa2u_files = check_doa2u(a.doa2u, a.doa2u_check) if a.doa2u is not None else None
+    a.doa2u_files = check_doa2u(a.doa2u, a.doa2u_check, a.min_game_bytes) if a.doa2u is not None else None
 
 
 def stage(a):
@@ -254,6 +276,8 @@ def main(argv=None):
     ap.add_argument("--extra", help="tests only: one more name, relative to --build, to exercise the refusal rules")
     ap.add_argument("--doa2u", help="the doa2u/ tree (tools/doa2u_stage.py's output); needs --doa2u-check")
     ap.add_argument("--doa2u-check", help="the tree's tools/game_bytes_check.py report; needs --doa2u")
+    ap.add_argument("--min-game-bytes", type=int, default=MIN_GAME_BYTES,
+                    help="tests only: the least game-side total a check report must name (default 1 GiB)")
     a = ap.parse_args(argv)
     try:
         check_args(a)

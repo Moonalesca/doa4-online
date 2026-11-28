@@ -85,7 +85,7 @@ def plan(editor, importer):
     for rel in walk(os.path.join(editor, "_internal")):
         rel = "_internal/" + rel
         folder, name = rel.rsplit("/", 1)
-        if rel.startswith(SKIPPED_DIR + "/"):
+        if rel.lower().startswith(SKIPPED_DIR + "/"):  # case-folded: _internal/Audio/ is the same folder on Windows
             continue
         if name.lower() in templates:
             if folder == TEMPLATE_DIR:

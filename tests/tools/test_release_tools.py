@@ -3,8 +3,10 @@ tests as CI runs them). Synthetic folders only (no build, no game).
 
   py -3 -I tests/tools/test_release_tools.py
 """
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -366,7 +368,7 @@ def want_stage(ed, imp):
     want = {}
     for rel, data in ed.items():
         if rel in ("DOA4CharacterEditor.exe", "README.txt") or (
-                rel.startswith("_internal/") and not rel.startswith("_internal/audio/") and "__pycache__" not in rel
+                rel.startswith("_internal/") and not rel.lower().startswith("_internal/audio/") and "__pycache__" not in rel
                 and not (rel.startswith("_internal/data/") and rel.rsplit("/", 1)[1] in TEMPLATES)):
             want["engine/" + rel] = data
     for rel, data in imp.items():
@@ -462,6 +464,18 @@ def test_doa2u_stage_refusals(root):
         os.rmdir(os.path.join(ed_dir, "_internal", "linked"))
     else:
         check(False, "doa2u_stage: could not make a junction for the link row")
+
+
+def test_doa2u_stage_audio_case(root):
+    # the audio/ rule compares case-folded: an _internal/Audio/ folder is skipped too (fix round 1, Minor 11)
+    ed = {r: d for r, d in editor_files().items() if not r.startswith("_internal/audio/")}
+    ed["_internal/Audio/LICENSE.txt"] = b"audio stand-in"
+    ed["_internal/Audio/sub/codec.dll"] = rnd("codec", 90)
+    code, text, out = dstage(root, ed=ed)
+    got = tree_files(out)
+    check(code == 0 and len(got) > 10, f"doa2u_stage with _internal/Audio/: staged ({code}, {len(got)} files)\n{text}")
+    check(not any(r.lower().startswith("engine/_internal/audio/") for r in got),
+          f"doa2u_stage: _internal/Audio/ is skipped like _internal/audio/: {[r for r in got if 'udio' in r]}")
 
 
 def test_doa2u_stage_default_importer(root):
@@ -663,8 +677,59 @@ def test_gbc_low_info(root):
         check(code == 1 and sorted(by_path(rep, "refused")) == ["engine/_internal/p16.dll"],
               f"check (filter 2^{bits}): padding and period-8 runs do not refuse, a period-16 copy does: exit {code} "
               f"{sorted(by_path(rep, 'refused'))}\n{text}")
-        check(st.get("game_chunks_low_info", 0) >= 192, f"check: the game side's low-information chunks are counted: {st}")
-    check(st.get("candidates_low_info", 0) >= 4096 - 63, f"check (filter 2^0): the packaged side's low-information windows are skipped and counted: {st}")
+        check(st.get("game_low_info_period", 0) >= 192, f"check: the game side's period chunks are counted: {st}")
+    check(st.get("packaged_low_info_period", 0) >= 4096 - 63, f"check (filter 2^0): the packaged side's period windows are skipped and counted: {st}")
+
+
+def sparse(n_fill, others, fill=0):
+    """A 64-byte chunk: n_fill bytes of `fill`, and `others` (distinct, not fill) spread over every 4th position, then
+    position 2, 6, ... (fix round 1, OP-SDD17)."""
+    c = bytearray([fill]) * 64
+    spots = list(range(0, 64, 4)) + list(range(2, 64, 4))
+    assert len(others) == 64 - n_fill and len(set(others)) == len(others) and fill not in others
+    for pos, v in zip(spots, others):
+        c[pos] = v
+    return bytes(c)
+
+
+X63 = sparse(63, [7])
+X48 = sparse(48, list(range(1, 17)))
+X47 = sparse(47, list(range(1, 18)))
+
+
+def test_gbc_low_info_helper(root):
+    m = load("game_bytes_check")
+    check(getattr(m, "LOW_INFO_MAJORITY", None) == 48, f"check: LOW_INFO_MAJORITY is 48 (OP-SDD17): {getattr(m, 'LOW_INFO_MAJORITY', None)}")
+    want = [(b"\0" * 64, "period"), (b"AB" * 32, "period"), (rnd("p8", 8) * 8, "period"), (X63, "majority"),
+            (X48, "majority"), (sparse(48, list(range(101, 117)), fill=0xCC), "majority"), (X47, None),
+            (rnd("p16", 16) * 4, None), (rnd("plain", 64), None)]
+    got = [(c, m.low_info(c)) for c, _w in want]
+    check(got == want, f"check: low_info gives the reason per chunk: {[r for _c, r in got]} want {[r for _c, r in want]}")
+    h = m.chunk_hash(rnd("ph", 64))
+    check(m.probe_bits(h, (1 << 33) - 1, 3) == [(h + i * ((h >> 29) | 1)) & ((1 << 33) - 1) for i in range(3)],
+          "check: probe_bits is the double-hashing formula the slide probes with")
+
+
+def test_gbc_low_info_majority(root):
+    # 63 equal bytes + 1 and exactly 48 equal bytes + 16 others are skipped on both sides; 47 + 17 is content
+    G = rnd("M0", 640) + X63 + rnd("M1", 64) + X48 + rnd("M2", 64) + X47 + rnd("M3", 640)
+    g = os.path.join(root, "game", "g.bin")
+    write(g, G)
+    tree = os.path.join(root, "tree")
+    put_tree(tree, {**base_tree(), "engine/_internal/m63.dll": rnd("a", 5) + X63 + rnd("b", 30),
+                    "engine/_internal/m48.dll": rnd("c", 9) + X48 + rnd("d", 30),
+                    "engine/_internal/m47.dll": rnd("e", 13) + X47 + rnd("f", 30)})
+    for bits in (20, 0):
+        code, text, rep = gbc(root, tree, [g], bits=bits, name=f"check{bits}.json")
+        ref = by_path(rep, "refused")
+        st = rep.get("stats", {})
+        check(code == 1 and sorted(ref) == ["engine/_internal/m47.dll"],
+              f"check (filter 2^{bits}): the 63+1 and 48+16 chunks do not refuse, the 47+17 chunk does: exit {code} {sorted(ref)}\n{text}")
+        check(runs_of(ref.get("engine/_internal/m47.dll")) == [(13, 64, os.path.normpath(g), 896)],
+              f"check (filter 2^{bits}): the 47+17 chunk is found where it was copied: {ref.get('engine/_internal/m47.dll')}")
+        check(st.get("game_low_info_majority") == 2 and st.get("game_low_info_period") == 0,
+              f"check (filter 2^{bits}): the game side counts 2 majority chunks, 0 period: {st}")
+    check(st.get("packaged_low_info_majority", 0) >= 2, f"check (filter 2^0): the packaged side counts its majority windows: {st}")
 
 
 def test_gbc_run_cap(root):
@@ -736,6 +801,31 @@ def test_gbc_report_files(root):
     check(rep.get("game") == [{"path": os.path.normpath(g), "size": 2000, "sha256": hashlib.sha256(read(g)).hexdigest()}],
           f"check: the report lists the game side read: {rep.get('game')}")
     check("peak" in text and "packaged" in text and "game" in text, f"check: progress lines name the side and the peak:\n{text}")
+    check("lower bound" in str(rep.get("notes", "")), f"check: the report says run_count and matched_bytes are lower bounds: {rep.get('notes')}")
+
+
+def test_gbc_internal_error_exit2(root):
+    # any exception is exit 2 with its traceback, never 1 (the refused code), and no report (fix round 1, Minor 4)
+    m = load("game_bytes_check")
+    tree = os.path.join(root, "tree")
+    put_tree(tree, base_tree())
+    g = os.path.join(root, "game", "g.bin")
+    write(g, rnd("ie", 500))
+    out = os.path.join(root, "check.json")
+
+    def boom(self):
+        raise RuntimeError("forced for the test")
+
+    m.Check.run = boom
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        try:
+            code = m.main(["--tree", tree, "--game", g, "--out", out, "--filter-bits-log2", "10"])
+        except Exception as e:  # the defect this row exists for: the check below still runs and fails
+            code = f"raised {e!r}"
+    text = buf.getvalue()
+    check(code == 2 and "Traceback" in text and "forced for the test" in text and not os.path.exists(out),
+          f"check: an unexpected exception exits 2 with its traceback and no report: exit {code}\n{text}")
 
 
 # ---- release_stage.py --doa2u -------------------------------------------------------------------------------------
@@ -761,9 +851,55 @@ def check_tree(root, tree, name="check.json"):
     return code, text, os.path.join(root, name)
 
 
-def stage_doa2u(root, build, tree, report, *extra, out_name="staging"):
+def stage_doa2u(root, build, tree, report, *extra, out_name="staging", min_game="1"):
+    """min_game: --min-game-bytes (the synthetic game sides are a few KB), or None to leave it at its 1 GiB default."""
     args = (["--doa2u", tree] if tree is not None else []) + (["--doa2u-check", report] if report is not None else [])
+    args += ["--min-game-bytes", min_game] if min_game is not None else []
     return stage(root, build, *args, *extra, launcher=False, out_name=out_name)
+
+
+def test_stage_doa2u_game_side_bound(root):
+    # a passing report is bound to a real-sized game side (fix round 1, Minor 3): 1 GiB by default
+    build = make_build(root, decoys=False)
+    tree, _files = doa2u_tree(root)
+    ccode, _t, rp = check_tree(root, tree)
+    code, text, out = stage_doa2u(root, build, tree, rp, min_game=None)
+    check(ccode == 0 and code == 1 and "1073741824" in text and "5000" in text,
+          f"stage --doa2u, a report over a 5000-byte game side, default bound: refused naming both sizes: exit {code}\n{text}")
+    check(staged_names(out) == [], "stage --doa2u, a small game side: nothing staged")
+    code, text, out = stage_doa2u(root, build, tree, rp, min_game="5001", out_name="out_5001")
+    check(code == 1 and "5001" in text, f"stage --doa2u --min-game-bytes 5001 over 5000 bytes: refused: exit {code}\n{text}")
+    code, text, out = stage_doa2u(root, build, tree, rp, min_game="5000", out_name="out_5000")
+    check(code == 0, f"stage --doa2u --min-game-bytes 5000 over 5000 bytes: staged (the bound is inclusive): exit {code}\n{text}")
+    check("game side: 1 files, 5000 bytes" in text and "low-information" in text,
+          f"stage --doa2u: the report's game side and skip counts are printed:\n{text}")
+    rep = json.loads(read(rp).decode("utf-8"))
+    rep["game"] = []
+    empty = os.path.join(root, "empty_game.json")
+    write(empty, json.dumps(rep).encode("utf-8"))
+    code, text, out = stage_doa2u(root, build, tree, empty, min_game="0", out_name="out_empty")
+    check(code == 1 and "no game file" in text, f"stage --doa2u, a report with no game file: refused: exit {code}\n{text}")
+    check(staged_names(out) == [], "stage --doa2u, a report with no game file: nothing staged")
+
+
+def test_stage_report_inside_tree_helper(root):
+    # a report on another drive is not inside the tree, and never a traceback (fix round 1, Minor 5)
+    rs = load("release_stage")
+    f = getattr(rs, "report_inside_tree", None)
+    check(callable(f), "release_stage.report_inside_tree exists")
+    if not callable(f):
+        return
+    cases = [(os.path.join(root, "tree"), os.path.join(root, "tree", "x", "r.json"), True),
+             (os.path.join(root, "tree"), os.path.join(root, "tree2", "r.json"), False),
+             (os.path.join(root, "tree"), os.path.join(root, "r.json"), False)]
+    if os.name == "nt":
+        cases += [("C:\\a\\tree", "D:\\a\\tree\\r.json", False), ("C:\\a\\tree", "c:\\A\\TREE\\r.json", True)]
+    for tree, report, want in cases:
+        try:
+            got = f(tree, report)
+        except Exception as e:
+            got = f"raised {e!r}"
+        check(got is want, f"report_inside_tree({tree!r}, {report!r}) is {want}: {got}")
 
 
 def test_stage_doa2u_accepted(root):
