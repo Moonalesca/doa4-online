@@ -313,7 +313,96 @@ static void TestMenuWindowXAfterWiden() {
                                                                   //    (IM_TRUNC): no growth, no snap (F1)
 }
 
+// ---- The fullscreen step (Part 2 goals 2-4 and 6; the radios' rule, doa4_menu.cpp DrawDisplayRows) ----
+// StepScreenMode(pick, fullscreen, exclusive_wish, live_exclusive, last, exclusive_supported). Every expected value is
+// from the spec's goal sentences and the radios' rule, not from the code: live mode = windowed if !fullscreen, exclusive
+// if live_exclusive, else borderless; leaving fullscreen remembers the mode left from the WISH; entering by the hotkey
+// remembers nothing (""); a pick of Borderless or Exclusive remembers it.
+static bool Is(const ScreenStep& s, ScreenMode target, const char* remember, bool change) {
+  return s.target == target && s.remember == remember && s.change == change;
+}
+static constexpr std::optional<ScreenMode> kHotkey = std::nullopt;
+static constexpr ScreenMode kW = ScreenMode::kWindowed;
+static constexpr ScreenMode kB = ScreenMode::kBorderless;
+static constexpr ScreenMode kX = ScreenMode::kExclusive;
+
+// Goal 2: nothing remembered -> borderless; entering picks nothing. A windowed config whose exclusive wish is set (the
+// player's fullscreen_exclusive=true with fullscreen=false) still goes by `last`, not by the wish.
+static void screen_step_hotkey_fresh_config_goes_borderless() {
+  CHECK(Is(StepScreenMode(kHotkey, false, false, false, "", true), kB, "", true));
+  CHECK(Is(StepScreenMode(kHotkey, false, true, false, "", true), kB, "", true));
+}
+
+// Goal 2: a remembered "exclusive" opens exclusive (on a platform with it); a remembered "borderless" opens borderless.
+// Entering remembers nothing either way (goal 4: the hotkey never makes a mode picked except by leaving it).
+static void screen_step_hotkey_after_exclusive_pick() {
+  CHECK(Is(StepScreenMode(kHotkey, false, false, false, "exclusive", true), kX, "", true));
+  CHECK(Is(StepScreenMode(kHotkey, false, false, false, "borderless", true), kB, "", true));
+}
+
+// Goal 3 and goal 4: fullscreen (either kind) -> windowed, remembering the mode left from the wish, whatever `last` says.
+static void screen_step_hotkey_leaves_and_remembers() {
+  CHECK(Is(StepScreenMode(kHotkey, true, false, false, "", true), kW, "borderless", true));          // borderless
+  CHECK(Is(StepScreenMode(kHotkey, true, true, true, "", true), kW, "exclusive", true));             // exclusive
+  CHECK(Is(StepScreenMode(kHotkey, true, true, true, "borderless", true), kW, "exclusive", true));   // not from `last`
+  CHECK(Is(StepScreenMode(kHotkey, true, false, false, "exclusive", true), kW, "borderless", true)); // not from `last`
+}
+
+// Goal 4: an exclusive mode Windows dropped to borderless (focus lost: wish true, live false) is remembered as exclusive,
+// by the hotkey and by the Windowed radio alike.
+static void screen_step_lost_exclusive_is_remembered_as_exclusive() {
+  CHECK(Is(StepScreenMode(kHotkey, true, true, false, "borderless", true), kW, "exclusive", true));
+  CHECK(Is(StepScreenMode(kW, true, true, false, "borderless", true), kW, "exclusive", true));
+}
+
+// Every radio x every state. States (fullscreen, wish, live): W windowed (F,F,F); Wx windowed with the exclusive wish set
+// (F,T,F); B borderless (T,F,F); L exclusive lost to borderless (T,T,F); X exclusive (T,T,T). change = pick != live mode,
+// or a Borderless pick while the wish is exclusive (doa4_menu.cpp:1273, which also clears the wish). Target = the pick.
+static void screen_step_radio_rows() {
+  // Windowed: remembers the mode left (from the wish) only when leaving fullscreen.
+  CHECK(Is(StepScreenMode(kW, false, false, false, "", true), kW, "", false));           // W
+  CHECK(Is(StepScreenMode(kW, false, true, false, "", true), kW, "", false));            // Wx
+  CHECK(Is(StepScreenMode(kW, true, false, false, "", true), kW, "borderless", true));   // B
+  CHECK(Is(StepScreenMode(kW, true, true, false, "", true), kW, "exclusive", true));     // L
+  CHECK(Is(StepScreenMode(kW, true, true, true, "", true), kW, "exclusive", true));      // X
+  // Borderless: always remembers "borderless".
+  CHECK(Is(StepScreenMode(kB, false, false, false, "", true), kB, "borderless", true));  // W
+  CHECK(Is(StepScreenMode(kB, false, true, false, "", true), kB, "borderless", true));   // Wx
+  CHECK(Is(StepScreenMode(kB, true, false, false, "", true), kB, "borderless", false));  // B: no change
+  CHECK(Is(StepScreenMode(kB, true, true, false, "", true), kB, "borderless", true));    // L: live borderless, wish set
+  CHECK(Is(StepScreenMode(kB, true, true, true, "", true), kB, "borderless", true));     // X
+  // Exclusive: always remembers "exclusive".
+  CHECK(Is(StepScreenMode(kX, false, false, false, "", true), kX, "exclusive", true));   // W
+  CHECK(Is(StepScreenMode(kX, false, true, false, "", true), kX, "exclusive", true));    // Wx
+  CHECK(Is(StepScreenMode(kX, true, false, false, "", true), kX, "exclusive", true));    // B
+  CHECK(Is(StepScreenMode(kX, true, true, false, "", true), kX, "exclusive", true));     // L: live is borderless
+  CHECK(Is(StepScreenMode(kX, true, true, true, "", true), kX, "exclusive", false));     // X: no change
+  // `last` and exclusive_supported never change a pick.
+  CHECK(Is(StepScreenMode(kB, true, false, false, "exclusive", false), kB, "borderless", false));
+  CHECK(Is(StepScreenMode(kW, true, true, true, "borderless", false), kW, "exclusive", true));
+}
+
+// Goal 6: a remembered "exclusive" on a platform without it opens borderless, and the remembered value is left as it is.
+static void screen_step_exclusive_unsupported() {
+  CHECK(Is(StepScreenMode(kHotkey, false, false, false, "exclusive", false), kB, "", true));
+  CHECK(Is(StepScreenMode(kHotkey, false, true, false, "exclusive", false), kB, "", true));
+}
+
+// Anything but exactly "exclusive" counts as never picked: borderless.
+static void screen_step_unknown_last_is_never() {
+  CHECK(Is(StepScreenMode(kHotkey, false, false, false, "garbage", true), kB, "", true));
+  CHECK(Is(StepScreenMode(kHotkey, false, false, false, "Exclusive", true), kB, "", true));
+  CHECK(Is(StepScreenMode(kHotkey, false, false, false, "exclusive ", true), kB, "", true));
+}
+
 int main() {
+  screen_step_hotkey_fresh_config_goes_borderless();
+  screen_step_hotkey_after_exclusive_pick();
+  screen_step_hotkey_leaves_and_remembers();
+  screen_step_lost_exclusive_is_remembered_as_exclusive();
+  screen_step_radio_rows();
+  screen_step_exclusive_unsupported();
+  screen_step_unknown_last_is_never();
   TestMenuWindowXAfterWiden();
   TestMenuWidth();
   TestNoticeLayout();

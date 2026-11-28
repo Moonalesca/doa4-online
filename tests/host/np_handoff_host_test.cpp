@@ -333,6 +333,8 @@ static const NotCarried kSdkNotCarried[] = {
 // of the same size, and the table rows are compiled in), so the two PCs' tables are equal whatever each one's folder is.
 static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_import_pending", "doa4_show_fps", "doa4_skip_intro", "doa4_discord_status", "doa4_update_notice", "doa4_idle_waits", "doa4_photo_auto","doa4_photo_dir", "doa4_photo_format", "doa4_user_data",
                                               "doa4_colour_costumes_dir",
+                                              // never carried: a window setting of this PC (the fullscreen hotkey's mode)
+                                              "doa4_fullscreen_last",
                                               // never sent: a lobby-only setting; a match process ignores it
                                               "doa4_vanilla_only",
                                               "netplay_port", "netplay_delay_auto", "netplay_delay", "netplay_last_join",

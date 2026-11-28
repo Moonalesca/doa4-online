@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -143,5 +144,26 @@ float MenuWindowWidth(float widest_row, float padding_x, float scrollbar, float 
 // fractional minimum on every frame and would read as growth every frame. The anti-goal ("a window that jumps or shrinks
 // under the cursor"): a window the player put past the edge with no growth, or made wider than the minimum, stays put.
 std::optional<float> MenuWindowXAfterWiden(float x, float last_w, float last_min_w, float new_min_w, float display_w);
+
+// The fullscreen step (spec 2026-11-28 hotkeys/fullscreen/pad menu, Part 2 goals 2-4 and 6): the Game tab's display radios
+// and the fullscreen hotkey both choose the next screen mode here, and what doa4_fullscreen_last saves.
+enum class ScreenMode { kWindowed, kBorderless, kExclusive };
+struct ScreenStep {
+  ScreenMode target = ScreenMode::kWindowed;
+  std::string remember;  // the value for doa4_fullscreen_last: "borderless" or "exclusive"; "" = leave it as it is
+  bool change = false;   // the window calls and the fullscreen / fullscreen_exclusive saves are owed
+};
+// pick: a Game tab radio, nullopt for the hotkey. fullscreen = Window::IsFullscreen(); exclusive_wish =
+// Window::IsFullscreenExclusive(); live_exclusive = IsFullscreenExclusiveActive(); last = doa4_fullscreen_last;
+// exclusive_supported: the platform has exclusive fullscreen (the caller's, never tested here).
+// The live mode is windowed if !fullscreen, exclusive if live_exclusive, else borderless.
+// A pick: target = the pick; change = the pick differs from the live mode, or it is Borderless while the wish is exclusive
+// (an entry refused or lost: the click also clears the wish). Borderless and Exclusive remember themselves; Windowed while
+// fullscreen remembers the mode left, from the wish (an exclusive mode Windows dropped to borderless is still exclusive).
+// The hotkey (change always true): fullscreen -> windowed, remembering the mode left from the wish; windowed -> exclusive
+// when last is exactly "exclusive" and exclusive_supported, else borderless, remembering nothing (entering picks nothing;
+// an unsupported "exclusive" is left as it is).
+ScreenStep StepScreenMode(std::optional<ScreenMode> pick, bool fullscreen, bool exclusive_wish, bool live_exclusive,
+                          std::string_view last, bool exclusive_supported);
 
 }  // namespace doa4::display
