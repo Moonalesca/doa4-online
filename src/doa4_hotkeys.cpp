@@ -257,6 +257,17 @@ bool IsFullscreenRepeat(std::string_view fullscreen_key, bool repeat,
   return repeat && !fullscreen_key.empty() && is_event_key && is_event_key(fullscreen_key);
 }
 
+bool GateSwallows(bool text_input_active, bool console_open, std::string_view console_key,
+                  std::string_view fullscreen_key, bool repeat,
+                  const std::function<bool(std::string_view)>& is_event_key) {
+  if (text_input_active) {
+    // 1. The console's own key closes the console even while its command field has the keyboard (HK35).
+    if (console_open && !console_key.empty() && is_event_key && is_event_key(console_key)) return false;
+    return true;  // 2. keys only type
+  }
+  return IsFullscreenRepeat(fullscreen_key, repeat, is_event_key);  // 3. HK28
+}
+
 bool StartTakesReturn(std::string_view menu_key, std::string_view start_key) {
   return menu_key == "Escape" && start_key == "Escape";
 }

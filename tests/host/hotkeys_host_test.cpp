@@ -50,7 +50,7 @@ enum : size_t {
   kA, kB, kX, kY, kLB, kRB, kLT, kRT, kBack, kStart, kGuide, kLsClick, kRsClick, kLsUp, kLsDown, kLsLeft, kLsRight,
   kDUp, kDDown, kDLeft, kDRight
 };
-constexpr size_t kAudioMark = 5, kDiag = 6, kDebug = 7, kSettings = 8, kConsole = 9;
+constexpr size_t kAudioMark = 5, kDiag = 6, kDebug = 7, kSettings = 8;  // kConsole is the header's (Task 6c)
 
 // A fake of the app's same_key (ParseVirtualKey(a) == ParseVirtualKey(b) for non-empty names). kKeyNames
 // (sdk src/ui/keybinds.cpp) maps two names to one VirtualKey only once: "NumpadEnter" and "Return" (kReturn).
@@ -448,6 +448,68 @@ static void fullscreen_repeat_hk28() {
   CHECK(!IsFullscreenRepeat("", false, event_is("")));
 }
 
+// HK35 (Task 6c): the typing gate's whole decision. 1. text input active, the SDK console open and the event's key the
+// console's bound key: passes (the binds close the console); 2. otherwise text input active: swallowed; 3. otherwise
+// HK28's fullscreen repeat rule. `sdk_is` fakes the app's matcher (ParseVirtualKey(name) not kNone and equal to the
+// event's key): names map to Windows VK codes, any other name and an event the SDK cannot name are kNone.
+static void gate_swallows_hk35() {
+  Group("gate_swallows_hk35");
+  const auto vk = [](std::string_view name) -> std::optional<int> {
+    if (name == "Backtick") return 0xC0;
+    if (name == "F2") return 0x71;
+    if (name == "F7") return 0x76;
+    if (name == "F11") return 0x7A;
+    if (name == "Escape") return 0x1B;
+    if (name == "M") return 0x4D;
+    return std::nullopt;
+  };
+  const auto sdk_is = [vk](std::string_view event) {
+    return [vk, event](std::string_view name) {
+      const std::optional<int> a = vk(name), b = vk(event);
+      return a.has_value() && b.has_value() && *a == *b;
+    };
+  };
+  const auto event_is = [](std::string_view key) {  // the naive match: "" equals an event with no name
+    return [key](std::string_view name) { return name == key; };
+  };
+  CHECK(kConsole == 9 && std::strcmp(kHotkeys[kConsole].cvar, "bind_console") == 0);
+  // Rule 1: the console's key, typing in the open console: passes, so the binds (z 0) close it.
+  CHECK(!GateSwallows(true, true, "Backtick", "F11", false, sdk_is("Backtick")));
+  CHECK(!GateSwallows(true, true, "Backtick", "F11", true, sdk_is("Backtick")));  // a held key: the binds eat repeats
+  CHECK(!GateSwallows(true, true, "F2", "F11", false, sdk_is("F2")));             // a rebind is followed
+  CHECK(GateSwallows(true, true, "F2", "F11", false, sdk_is("Backtick")));        // and the old key only types
+  // Rule 1 needs the console open: a Backtick typed in the Esc menu's field (console closed) only types.
+  CHECK(GateSwallows(true, false, "Backtick", "F11", false, sdk_is("Backtick")));
+  // Rule 1 is the console's key only: every other key typed in the open console is swallowed, bound or not.
+  CHECK(GateSwallows(true, true, "Backtick", "F11", false, sdk_is("M")));       // a letter
+  CHECK(GateSwallows(true, true, "Backtick", "F11", false, sdk_is("Escape")));  // the menu's key
+  CHECK(GateSwallows(true, true, "Backtick", "F11", false, sdk_is("F11")));     // the fullscreen key
+  CHECK(GateSwallows(true, true, "Backtick", "F11", true, sdk_is("F11")));      // and its repeat
+  CHECK(GateSwallows(true, true, "Backtick", "F11", false, sdk_is("F7")));      // another hotkey's key
+  // A cleared console bind never matches: "" against an event the SDK cannot name (a naive match calls them equal).
+  CHECK(GateSwallows(true, true, "", "F11", false, event_is("")));
+  CHECK(GateSwallows(true, true, "", "F11", true, event_is("")));
+  // An unknown name: refused by the app's matcher (its kNone test), as the fake models; a contract row, no mutant of
+  // GateSwallows reaches it.
+  CHECK(GateSwallows(true, true, "Foo", "F11", false, sdk_is("Foo")));
+  CHECK(GateSwallows(true, true, "Backtick", "F11", false, nullptr));  // no matcher: nothing matches, no throw
+  // The rules' order on a hand-edited file giving the console and fullscreen one key: typing in the open console, a
+  // repeat of that key passes by rule 1 (rule 3 is not reached while typing). The binds then eat the repeat (6b).
+  CHECK(!GateSwallows(true, true, "F11", "F11", true, sdk_is("F11")));
+  // No text input: rule 1 is not asked; the console's key passes to the binds, open or closed, as before 6c.
+  CHECK(!GateSwallows(false, true, "Backtick", "F11", false, sdk_is("Backtick")));
+  CHECK(!GateSwallows(false, false, "Backtick", "F11", false, sdk_is("Backtick")));
+  // The console open without a text field (focus clicked away): other keys reach the binds, the open console is no field.
+  CHECK(!GateSwallows(false, true, "Backtick", "F11", false, sdk_is("F11")));
+  // Rule 3 (HK28) unchanged, console open or closed.
+  CHECK(GateSwallows(false, false, "Backtick", "F11", true, sdk_is("F11")));
+  CHECK(GateSwallows(false, true, "Backtick", "F11", true, sdk_is("F11")));
+  CHECK(!GateSwallows(false, false, "Backtick", "F11", false, sdk_is("F11")));
+  CHECK(!GateSwallows(false, false, "Backtick", "F11", true, sdk_is("F7")));
+  CHECK(GateSwallows(false, false, "Backtick", "F5", true, event_is("F5")));
+  CHECK(!GateSwallows(false, false, "Backtick", "", true, event_is("")));
+}
+
 static void menu_needs_key_text() {
   Group("menu_needs_key_text");
   CHECK(MenuNeedsKeyText("Take a photo") == "The menu needs a key: pick another key for Take a photo.");
@@ -488,6 +550,7 @@ int main(int argc, char** argv) {
   key_texts();
   same_key_hk19();
   fullscreen_repeat_hk28();
+  gate_swallows_hk35();
   menu_needs_key_text();
   start_takes_return_hk31();
   if (g_failures) {

@@ -124,29 +124,40 @@ extern "C" void doa4_idle_waits_attach(rex::graphics::CommandProcessor* cp);  //
 // SDK's binds (ReXApp, 0) and the keyboard-as-controller driver (0). The window calls the highest z-order first and stops
 // at a listener that marks the event handled (sdk-hk src/ui/window.cpp PropagateEventThroughInputListeners); the drawer
 // never marks a key-down handled, so it still sees every key.
-// - While an ImGui text field has the keyboard, every key-down is marked handled: no hotkey fires (letters may be bound).
-//   Read from the window's text-input state, which the drawer keeps equal to ImGui's WantTextInput (PlatformSetImeData)
-//   and clears when its last dialog goes (so a menu closed with a field focused cannot leave every key swallowed).
-// - An auto-repeat of the fullscreen hotkey's key is marked handled (hotkeys::IsFullscreenRepeat), so a held key flips
-//   the screen mode once; the cvar is read at each event, so a rebind is followed.
+// The decision is hotkeys::GateSwallows (host-tested), in this order:
+// - HK35 (Task 6c): while a text field has the keyboard AND the SDK console is open, the key bound to bind_console
+//   (read at each event, so a rebind is followed; a cleared or unknown name never matches) is NOT marked handled, so the
+//   binds close the console even while its command field has the keyboard. The console state is the app's
+//   ReXApp::IsConsoleOpen (protected, so the app sets `console_open`); it changes only in the bind's callback and at
+//   shutdown, both on the UI thread, where this listener runs.
+// - Otherwise, while an ImGui text field has the keyboard, every key-down is marked handled: no hotkey fires (letters may
+//   be bound). Read from the window's text-input state, which the drawer keeps equal to ImGui's WantTextInput
+//   (PlatformSetImeData) and clears when its last dialog goes (so a menu closed with a field focused cannot leave every
+//   key swallowed).
+// - Otherwise an auto-repeat of the fullscreen hotkey's key is marked handled (HK28), so a held key flips the screen
+//   mode once; the cvar is read at each event, so a rebind is followed.
 class TypingGate : public rex::ui::WindowInputListener {
  public:
   static constexpr size_t kZOrder = 32;  // below the drawer's 64, above the binds' and the driver's 0
   rex::ui::Window* window = nullptr;
+  std::function<bool()> console_open;  // set and cleared with `window` by the app
 
   void OnKeyDown(rex::ui::KeyEvent& e) override {
-    if (window && window->IsTextInputActive()) {
-      e.set_handled(true);
-      return;
-    }
-    const std::string key =
-        rex::cvar::Query<std::string>(doa4::hotkeys::kHotkeys[doa4::hotkeys::kFullscreen].cvar);
+    namespace hk = doa4::hotkeys;
+    const bool typing = window && window->IsTextInputActive();
+    const bool console = typing && console_open && console_open();
+    const std::string console_key =
+        console ? rex::cvar::Query<std::string>(hk::kHotkeys[hk::kConsole].cvar) : std::string();
+    const std::string fullscreen_key =
+        typing ? std::string() : rex::cvar::Query<std::string>(hk::kHotkeys[hk::kFullscreen].cvar);
     // The SDK's own match (ProcessKeyEvent): a key name that parses, equal to the event's key.
-    const bool repeat_of_fullscreen = doa4::hotkeys::IsFullscreenRepeat(key, e.prev_state(), [&e](std::string_view name) {
+    const auto is_event_key = [&e](std::string_view name) {
       const rex::ui::VirtualKey vk = rex::ui::ParseVirtualKey(name);
       return vk != rex::ui::VirtualKey::kNone && vk == e.virtual_key();
-    });
-    if (repeat_of_fullscreen) e.set_handled(true);
+    };
+    if (hk::GateSwallows(typing, console, console_key, fullscreen_key, e.prev_state(), is_event_key)) {
+      e.set_handled(true);
+    }
   }
 };
 
@@ -1646,6 +1657,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       typing_gate_window_->RemoveInputListener(&typing_gate_);
       typing_gate_window_ = nullptr;
       typing_gate_.window = nullptr;
+      typing_gate_.console_open = nullptr;
     }
     net_closing_.store(true, std::memory_order_release);
     photo_closing_.store(true, std::memory_order_release);
@@ -1774,6 +1786,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
     if (rex::ui::Window* w = window()) {
       typing_gate_.window = w;
+      typing_gate_.console_open = [this] { return IsConsoleOpen(); };  // protected in ReXApp: made in this member
       w->AddInputListener(&typing_gate_, TypingGate::kZOrder);
       typing_gate_window_ = w;
     }

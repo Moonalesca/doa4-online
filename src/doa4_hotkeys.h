@@ -20,9 +20,9 @@ struct Hotkey {
   const char* default_key;
 };
 
-// The rows in the menu's order. kMenu, kFullscreen, kPhoto, kFps and kNetStats name the rows other code reads.
+// The rows in the menu's order. kMenu, kFullscreen, kPhoto, kFps, kNetStats and kConsole name the rows other code reads.
 extern const std::array<Hotkey, 10> kHotkeys;
-constexpr size_t kMenu = 0, kFullscreen = 1, kPhoto = 2, kFps = 3, kNetStats = 4;
+constexpr size_t kMenu = 0, kFullscreen = 1, kPhoto = 2, kFps = 3, kNetStats = 4, kConsole = 9;
 
 // The mouse names of the SDK's kKeyNames (src/ui/keybinds.cpp): "LMB", "RMB", "MMB". Binds fire on key events only.
 bool IsMouseKey(std::string_view key);
@@ -105,6 +105,18 @@ bool SameKey(std::string_view a, std::string_view b,
 // swallowed). `is_event_key(name)` answers whether the event's key is the key `name` names.
 bool IsFullscreenRepeat(std::string_view fullscreen_key, bool repeat,
                         const std::function<bool(std::string_view)>& is_event_key);
+
+// HK35, the typing gate's whole decision for a key-down: whether it is marked handled. In order:
+// 1. `text_input_active` (an ImGui text field has the keyboard) and `console_open` (the SDK console) and the event's
+//    key is `console_key` (bind_console's key, read at each event; "" = no key never matches): false, so the binds
+//    close the console even while its command field has the keyboard.
+// 2. Otherwise `text_input_active`: true (keys only type).
+// 3. Otherwise IsFullscreenRepeat(fullscreen_key, repeat, is_event_key).
+// `is_event_key(name)` answers whether the event's key is the key `name` names (the app: the SDK's own match, so an
+// unknown name is no key); empty: nothing matches.
+bool GateSwallows(bool text_input_active, bool console_open, std::string_view console_key,
+                  std::string_view fullscreen_key, bool repeat,
+                  const std::function<bool(std::string_view)>& is_event_key);
 
 // HK31, the app's start-up Start change: whether keybind_start (`start_key`, as saved) is set to "Return" in memory.
 // Only when it is "Escape" and the menu's key, as resolved after the saved hotkeys are applied (`menu_key`), is
