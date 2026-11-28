@@ -1,0 +1,577 @@
+"""Tests for the DOA2U conversion reuse store and the per-attempt cleanup (one-pick Task 2; spec 4.7b, 4.7c and 11.2;
+plan-check B1, S11, S12; controller rulings R1-R3).
+
+tools/doa2u_importer/reuse.py: key() over the build_recipes record, the route, conversion_version, the editor's
+package.json and engine.zip hashes, the input pins and the route's command hash; Store(root), at
+<ud>/costumes_work/doa2u-reuse/ in a run (put copies through a temp folder and a rename and records each output's
+SHA-256 and size; get verifies them); clean_attempt(). convert.convert(reuse=...) serves a verified entry without
+starting the worker, stores each converted recipe and cleans its attempt folder; importer passes reuse under
+--from-game only and removes the stored attempts once the library is written.
+
+Every fixture is synthetic. The convert-level and import-level tests run the real driver over the suite's fake worker
+(tests/tools/fake_doa2u_worker.py writes one record per worker start into FAKE_D2U_RECORD).
+
+Run: py -3 -I tests/tools/test_doa2u_reuse.py   (writes only under per-test temporary folders)
+"""
+import copy
+import datetime
+import functools
+import hashlib
+import importlib.util
+import inspect
+import json
+import os
+import sys
+import tempfile
+import shutil
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from tools.doa2u_importer import convert, importer, library, reuse  # noqa: E402
+
+
+def _load(name):
+    """A sibling test module loaded by path, no bytecode written (as test_doa2u_import_run.py loads its own)."""
+    path = os.path.join(ROOT, "tests", "tools", name + ".py")
+    spec = importlib.util.spec_from_file_location(name + "_fixtures_t2", path)
+    module = importlib.util.module_from_spec(spec)
+    keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = keep
+    return module
+
+
+ir = _load("test_doa2u_import_run")   # FromGameCase, pivot_xbe, tree, T1, T2
+ti = ir.ti                            # test_doa2u_importer: TempCase, recipe(), FAKE_WORKER, fake, LEON_PIVOTS
+put, blob, read, tree = ir.put, ir.blob, ir.read, ir.tree
+GIB = 1024 ** 3
+T3 = datetime.datetime(2026, 11, 27, 18, 10, 3)
+PIN_NAMES = ("xbe", "default.xex", "chrtwo.afs", "datadvd.afs", "datahdd.afs", "datahdd2.afs")
+ENGINE = {"package.json": "a" * 64, "engine.zip": "b" * 64}
+PINS = {name: {"size": 10 + i, "sha256": "0123456789abcdef"[i] * 64} for i, name in enumerate(PIN_NAMES)}
+KEY_PARAMS = ["recipe", "route", "conversion_version", "engine_hashes", "input_pins", "command_hash"]
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def key_args():
+    return dict(recipe=ti.recipe("tin01", 1, "tin00"), route="editor", conversion_version=1,
+                engine_hashes=dict(ENGINE), input_pins=copy.deepcopy(PINS), command_hash="c" * 64)
+
+
+def listing(folder):
+    """Every folder (with a trailing /) and file under `folder`, relative, sorted."""
+    out = []
+    for d, dirs, files in os.walk(folder):
+        rel = os.path.relpath(d, folder).replace(os.sep, "/")
+        if rel != ".":
+            out.append(rel + "/")
+        out += [(n if rel == "." else rel + "/" + n) for n in files]
+    return sorted(out)
+
+
+def flip_one_byte(path):
+    data = bytearray(read(path))
+    data[len(data) // 2] ^= 0x01
+    with open(path, "wb") as f:
+        f.write(bytes(data))
+
+
+def nc(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+KEEP_KAS01 = ["build/", "build/runtime/", "build/runtime/doa2u-chains.bin", "build/runtime/doa2u-surface.bin",
+              "build/runtime/kas01.cat", "build/runtime/kas01.tpr"]
+WORKER_LEFT_KAS01 = ["build/", "build/logs/", "build/logs/source.log", "build/recipe.json", "build/runtime/",
+                     "build/runtime/doa2u-chains.bin", "build/runtime/doa2u-surface.bin", "build/runtime/kas01.cat",
+                     "build/runtime/kas01.tpr", "build/runtime/package.json", "import.log", "recipe-input.json"]
+
+
+# ------------------------------------------------------------------------------------------------------------ the key
+class KeyTests(unittest.TestCase):
+    def test_key_changes_with_each_input(self):
+        """R1 / B1: each field of the key moves it; the serialisation is canonical (insertion order does not)."""
+        base = key_args()
+        k0 = reuse.key(**base)
+        self.assertRegex(k0, r"\A[0-9a-f]{64}\Z")
+        shuffled = {n: copy.deepcopy(base[n]) for n in reversed(KEY_PARAMS)}
+        shuffled["recipe"] = dict(reversed(list(base["recipe"].items())))
+        shuffled["input_pins"] = {k: dict(reversed(list(v.items()))) for k, v in reversed(list(PINS.items()))}
+        shuffled["engine_hashes"] = dict(reversed(list(ENGINE.items())))
+        self.assertEqual(reuse.key(**shuffled), k0)
+        variants = {}
+
+        def vary(name, change):
+            args = copy.deepcopy(base)
+            change(args)
+            variants[name] = reuse.key(**args)
+        vary("recipe field", lambda a: a["recipe"].update(diffuse_scale=0.75))
+        vary("recipe source field", lambda a: a["recipe"]["source"].update(menu_costume=2))
+        vary("route", lambda a: a.update(route="pivot"))
+        vary("conversion_version", lambda a: a.update(conversion_version=2))
+        for name in ENGINE:
+            vary("engine " + name, lambda a, n=name: a["engine_hashes"].update({n: "d" * 64}))
+        for name in PIN_NAMES:
+            vary("pin sha256 " + name, lambda a, n=name: a["input_pins"][n].update(sha256="e" * 64))
+            vary("pin size " + name, lambda a, n=name: a["input_pins"][n].update(size=999))
+        vary("command_hash (pivot_worker.py)",
+             lambda a: a.update(command_hash=reuse.command_hash([sys.executable, "-B", convert.PIVOT_WORKER])))
+        for name, k in variants.items():
+            with self.subTest(name):
+                self.assertNotEqual(k, k0)
+        self.assertEqual(len(set(variants.values())), len(variants))     # no two changes give one key
+        # command_hash is the SHA-256 of the script the command prefix runs (its last element)
+        with tempfile.TemporaryDirectory(prefix="t2_") as tmp:
+            script = put(os.path.join(tmp, "worker.py"), b"print('one')\n")
+            self.assertEqual(reuse.command_hash([sys.executable, "-B", script]), sha256(b"print('one')\n"))
+            with open(convert.PIVOT_WORKER, "rb") as f:
+                self.assertEqual(reuse.command_hash([sys.executable, "-B", convert.PIVOT_WORKER]), sha256(f.read()))
+
+
+# ---------------------------------------------------------------------------------------------------------- the store
+class StoreTests(ti.TempCase):
+    def setUp(self):
+        super().setUp()
+        self.root = os.path.join(self.tmp, "ud", "costumes_work", "doa2u-reuse")
+        self.store = reuse.Store(self.root)
+        self.src = {"runtime/tin00.tpr": self.write("att/build/runtime/tin00.tpr", blob("tpr one")),
+                    "runtime/tin00.cat": self.write("att/build/runtime/tin00.cat", blob("cat one", 48)),
+                    "runtime/doa2u-surface.bin": self.write("att/build/runtime/doa2u-surface.bin", blob("surface"))}
+        self.key = reuse.key(**key_args())
+        self.comparison = dict(result=convert.SAME, differing=[], ignored=[])
+
+    def test_put_then_get(self):
+        self.assertIsNone(self.store.get(self.key))                       # nothing stored yet
+        got = self.store.put(self.key, self.src, status="ok", comparison=self.comparison, listed=None, note=None)
+        folder = os.path.join(self.root, self.key)
+        self.assertEqual(got["outputs"], {rel: os.path.join(folder, *rel.split("/")) for rel in self.src})
+        for rel, path in got["outputs"].items():
+            self.assertEqual(read(path), read(self.src[rel]))
+        with open(os.path.join(folder, "entry.json"), encoding="utf-8") as f:
+            entry = json.load(f)
+        self.assertEqual(entry["outputs"], {rel: {"sha256": sha256(read(p)), "size": len(read(p))}
+                                            for rel, p in self.src.items()})
+        self.assertEqual((got["status"], got["comparison"]), ("ok", self.comparison))
+        self.assertEqual(self.store.get(self.key), got)
+        self.assertEqual(os.listdir(self.root), [self.key])               # no temp folder left
+
+    def test_put_is_temp_then_rename(self):
+        """S12: the entry appears whole or not at all: while put copies, neither the key folder nor a get sees it; a
+        put that fails part-way leaves no entry and no temp folder."""
+        real, seen = reuse._copy, []
+
+        def spy(src, dst):
+            seen.append((os.path.exists(os.path.join(self.root, self.key)), self.store.get(self.key)))
+            return real(src, dst)
+        with mock.patch.object(reuse, "_copy", spy):
+            self.store.put(self.key, self.src, status="ok", comparison=self.comparison, listed=None, note=None)
+        self.assertEqual(seen, [(False, None)] * 3)
+        self.assertIsNotNone(self.store.get(self.key))
+        other = reuse.key(**dict(key_args(), route="pivot"))
+        calls = []
+
+        def fail_second(src, dst):
+            calls.append(src)
+            if len(calls) == 2:
+                raise OSError(28, "No space left on device")
+            return real(src, dst)
+        with mock.patch.object(reuse, "_copy", fail_second), self.assertRaises(OSError):
+            self.store.put(other, self.src, status="ok", comparison=self.comparison, listed=None, note=None)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(os.listdir(self.root), [self.key])
+        self.assertIsNone(self.store.get(other))
+
+    def test_put_retries_transient_denial(self):
+        """The folder rename into place is retried on a PermissionError on Windows (a scanner holding a file just
+        written: seen in this suite's own runs, WinError 5 on 2 of about 100 puts; the importer's _rename retries the
+        same way); a denial that stays refuses after RENAME_TRIES tries and leaves no entry and no temp folder."""
+        real, tries = os.rename, []
+
+        def denied(times):
+            def rename(src, dst):
+                tries.append(dst)
+                if len(tries) <= times:
+                    raise PermissionError(13, "Access is denied", src)
+                return real(src, dst)
+            return rename
+        with mock.patch.object(reuse, "RENAME_WAIT", 0.0), mock.patch.object(reuse.os, "rename", denied(2)):
+            got = self.store.put(self.key, self.src, status="ok", comparison=self.comparison, listed=None, note=None)
+        self.assertEqual(tries, [os.path.join(self.root, self.key)] * 3)
+        self.assertEqual(self.store.get(self.key), got)
+        tries.clear()
+        other = reuse.key(**dict(key_args(), route="pivot"))
+        with mock.patch.object(reuse, "RENAME_WAIT", 0.0), mock.patch.object(reuse.os, "rename", denied(10 ** 6)), \
+                self.assertRaises(PermissionError):
+            self.store.put(other, self.src, status="ok", comparison=self.comparison, listed=None, note=None)
+        self.assertEqual(len(tries), reuse.RENAME_TRIES if os.name == "nt" else 1)
+        self.assertEqual(os.listdir(self.root), [self.key])
+
+
+# -------------------------------------------------------------------------------------------------------- the cleanup
+class CleanAttemptTests(ti.TempCase):
+    def test_clean_attempt_task0_layout(self):
+        """Task 0's list (np_runs/d2u2op/t0/RESULTS.md, "Disk"): KEEP build/runtime/<target>.tpr, .cat and
+        doa2u-*.bin; DELETE package.json, import.log, recipe-input.json and everything else under build/. The
+        fixture holds a second target's .tpr and a doa2u-*.txt beside the kept files, which a "keep runtime/" or a
+        "keep doa2u-*" rule would keep."""
+        keep = ["build/runtime/aya01.tpr", "build/runtime/aya01.cat", "build/runtime/doa2u-surface.bin",
+                "build/runtime/doa2u-arm-roll.bin", "build/runtime/doa2u-chains.bin"]
+        delete = ["recipe-input.json", "import.log", "build/runtime/package.json", "build/runtime/kas01.tpr",
+                  "build/runtime/doa2u-notes.txt", "build/source/aya00.xpr", "build/source/aya00.resolved.xpr",
+                  "build/skeleton/skeleton.json", "build/fit/fit.json", "build/body/binding/original.tpr",
+                  "build/native-state/state.bin", "build/logs/source.log", "build/settings.json",
+                  "build/inspection.json", "build/textures.png"]
+        att = os.path.join(self.tmp, "cache", "aya00-1-abcd1234")
+        for rel in keep + delete:
+            self.write("cache/aya00-1-abcd1234/" + rel, blob(rel[-30:]))
+        outputs = convert.output_files(os.path.join(att, "build"), "aya01")
+        self.assertEqual(sorted(outputs), sorted(k[len("build/"):] for k in keep))   # the KEEP list is output_files
+        removed = reuse.clean_attempt(att, outputs)
+        self.assertEqual(listing(att), sorted(["build/", "build/runtime/"] + keep))
+        self.assertEqual(removed, len(delete))
+
+
+# ---------------------------------------------------------------------------------------------- convert + the store
+class ConvertReuseTests(ti.TempCase):
+    """convert(reuse=...) over the fake worker (FromGameConvertTests' fixture, rebuilt here)."""
+
+    def setUp(self):
+        super().setUp()
+        t = self.tmp
+        self.engine = os.path.join(t, "editor")
+        for rel in ("editor/DOA4CharacterEditor.exe", "editor/_internal/python/python.exe", "editor/_internal/worker.py"):
+            self.write(rel, b"stand-in")
+        self.game = os.path.join(t, "game")
+        self.write("game/default.xex", b"synthetic default.xex")
+        self.write("game/chrtwo.afs", b"afs")
+        self.pins = {sha256(b"synthetic default.xex"): dict(key="retail", label="DOA4 original",
+                                                             templates_verified=False)}
+        self.doa2u = os.path.join(t, "doa2u")
+        for name in ("datadvd.afs", "datahdd.afs", "datahdd2.afs"):
+            self.write("doa2u/DOA2/" + name, b"afs")
+        self.xbe = self.write("xbe/DOA2.xbe", b"restored xbe")
+        self.records = os.path.join(t, "records")
+        os.makedirs(self.records)
+        self.plan_path = self.write("plan.json", b"{}")
+        self.env = dict(os.environ, FAKE_D2U_RECORD=self.records, FAKE_D2U_PLAN=self.plan_path)
+        self.store_root = os.path.join(t, "ud", "costumes_work", "doa2u-reuse")
+
+    def ctx(self, **over):
+        out = dict(store=reuse.Store(self.store_root), conversion_version=1, engine_hashes=dict(ENGINE),
+                   input_pins=copy.deepcopy(PINS))
+        out.update(over)
+        return out
+
+    def plan(self, value):
+        with open(self.plan_path, "w", encoding="utf-8") as f:
+            json.dump(value, f)
+
+    def run_convert(self, recipes, cache, **kw):
+        args = dict(engine_dir=self.engine, cache_dir=os.path.join(self.tmp, cache), game_dir=self.game,
+                    doa2u_dir=self.doa2u, source_executable=self.xbe,
+                    worker_command=lambda python, worker_py: [sys.executable, "-B", ti.FAKE_WORKER], env=self.env,
+                    doa4_pins=self.pins, timeout=60, reuse=self.ctx())
+        args.update(kw)
+        return convert.convert(recipes, **args)
+
+    def calls(self, asset):
+        """Worker starts for `asset` (the fake's records are <asset>-<attempt>-<pid>.json)."""
+        return len([n for n in os.listdir(self.records) if n.endswith(".json") and n.rsplit("-", 2)[0] == asset])
+
+    def entry(self, report, asset):
+        found = [e for e in report["recipes"] if e["asset"] == asset]
+        self.assertEqual(len(found), 1, asset)
+        return found[0]
+
+    def expected(self, assets, target):
+        listed = {a: {"editor": {"runtime/" + n: sha256(ti.fake.content(a, n)) for n in ti.fake.runtime_names(target)}}
+                  for a in assets}
+        return put(os.path.join(self.tmp, "expected.json"), json.dumps({"format": 2, "outputs": listed}).encode())
+
+    def test_cleanup_keeps_only_read_files(self):
+        """R3 / S11: right after a conversion is stored, its attempt folder holds only Task 0's KEEP files (the entry's
+        outputs, still at their paths); a failed attempt is kept whole. Control: without reuse the same worker leaves
+        its full listing (so the cleanup is what removed the rest)."""
+        recs = [ti.recipe("kas00", 5, "kas01"), ti.recipe("kas02", 5, "kas01"), ti.recipe("kas03", 5, "kas01")]
+        self.plan({"kas02": ["nosurface", "nosurface"], "kas03": ["nosurface", "ok"]})
+        rep = self.run_convert(recs, "c1")
+        ok, bad, retried = self.entry(rep, "kas00"), self.entry(rep, "kas02"), self.entry(rep, "kas03")
+        self.assertEqual((ok["status"], bad["status"], retried["status"]), ("ok", "failed", "ok"))
+        folder = ok["runs"][0]["folder"]
+        self.assertEqual(listing(folder), KEEP_KAS01)
+        for rel, path in ok["outputs"].items():
+            self.assertEqual(read(path), ti.fake.content("kas00", rel.split("/")[-1]))
+        failed_left = [n for n in WORKER_LEFT_KAS01 if "surface" not in n]
+        self.assertEqual(len(bad["runs"]), 2)
+        for run in bad["runs"]:
+            self.assertEqual(listing(run["folder"]), failed_left)
+        # a stored recipe's failed first attempt is kept whole too (the cleanup visits only its converted attempts)
+        self.assertEqual((retried["stored"], [r["reason"] is None for r in retried["runs"]]), (True, [False, True]))
+        self.assertEqual(listing(retried["runs"][0]["folder"]), failed_left)
+        self.assertEqual(listing(retried["runs"][1]["folder"]), KEEP_KAS01)
+        control = self.run_convert(recs[:1], "c0", reuse=None)
+        self.assertEqual(listing(self.entry(control, "kas00")["runs"][0]["folder"]), WORKER_LEFT_KAS01)
+
+    def test_store_failure_keeps_the_conversion(self):
+        """A put that fails (a full disk) never fails the recipe: it stays ok, says why it was not stored, and its
+        attempt folder is not cleaned (nothing holds a copy of its outputs)."""
+        recs = [ti.recipe("kas00", 5, "kas01")]
+        with mock.patch.object(reuse.Store, "put", side_effect=OSError(28, "No space left on device")):
+            rep = self.run_convert(recs, "c1")
+        e = self.entry(rep, "kas00")
+        self.assertEqual((e["status"], e["stored"], e["reused"]), ("ok", False, False))
+        self.assertEqual(e["reuse_note"], "not stored (OSError: [Errno 28] No space left on device)")
+        self.assertEqual(listing(e["runs"][0]["folder"]), WORKER_LEFT_KAS01)
+        self.assertFalse(os.path.exists(self.store_root))
+
+    def test_reused_entry_keeps_status_and_comparison(self):
+        """R2: a second call serves both recipes from the store (0 worker starts) with the first call's status and
+        comparison, ok-differs included; the report counts them under totals.reused."""
+        recs = [ti.recipe("kas00", 5, "kas01"), ti.recipe("kas02", 5, "kas01")]
+        exp = self.expected(["kas00", "kas02"], "kas01")
+        self.plan({"kas02": ["differ", "differ"]})
+        r1 = self.run_convert(recs, "c1", expected=exp)
+        e1 = {a: self.entry(r1, a) for a in ("kas00", "kas02")}
+        self.assertEqual([(e["status"], e["comparison"]["result"], e["reused"]) for e in e1.values()],
+                         [("ok", convert.SAME, False), ("ok-differs", convert.DIFFERS, False)])
+        self.assertEqual((self.calls("kas00"), self.calls("kas02")), (1, 2))
+        self.assertEqual(r1["totals"]["reused"], 0)
+        r2 = self.run_convert(recs, "c2", expected=exp)
+        self.assertEqual((self.calls("kas00"), self.calls("kas02")), (1, 2))       # 0 worker starts
+        for asset, first in e1.items():
+            e2 = self.entry(r2, asset)
+            self.assertEqual((e2["status"], e2["comparison"], e2["reused"], e2["attempts"], e2["runs"]),
+                             (first["status"], first["comparison"], True, 0, []))
+            self.assertEqual(sorted(e2["outputs"]), sorted(first["outputs"]))
+            for rel, path in e2["outputs"].items():
+                self.assertTrue(nc(path).startswith(nc(self.store_root) + os.sep), path)
+                self.assertEqual(read(path), read(first["outputs"][rel]))         # run 1's KEEP files stay
+        self.assertEqual(r2["totals"]["reused"], 2)
+        self.assertEqual(r2["totals"]["ok_differs"], 1)
+
+    def test_changed_recipe_reconverts_only_itself(self):
+        recs = [ti.recipe("kas00", 5, "kas01"), ti.recipe("kas02", 5, "kas01"), ti.recipe("kas03", 5, "kas01")]
+        self.run_convert(recs, "c1")
+        self.assertEqual([self.calls(a) for a in ("kas00", "kas02", "kas03")], [1, 1, 1])
+        changed = copy.deepcopy(recs)
+        changed[1]["diffuse_scale"] = 0.75
+        r2 = self.run_convert(changed, "c2")
+        self.assertEqual([self.calls(a) for a in ("kas00", "kas02", "kas03")], [1, 2, 1])
+        self.assertEqual([self.entry(r2, a)["reused"] for a in ("kas00", "kas02", "kas03")], [True, False, True])
+        self.assertEqual(r2["totals"]["reused"], 2)
+        r3 = self.run_convert(recs, "c3")                    # the earlier record's entry is still there
+        self.assertEqual([self.calls(a) for a in ("kas00", "kas02", "kas03")], [1, 2, 1])
+        self.assertEqual(r3["totals"]["reused"], 3)
+
+    def test_routes_never_share_an_entry(self):
+        """B1: one asset converted on both routes makes two worker starts and two entries. Both routes run the same
+        script here, so the command hash is equal and only the route field keeps the entries apart."""
+        rec = [ti.recipe("jan01", 2, "jan00")]
+
+        def command(python, worker_py):
+            return [sys.executable, "-B", ti.FAKE_WORKER]
+        for cache, route in (("ce", "editor"), ("cp", "pivot")):
+            r = self.run_convert(rec, cache, pivot_command=command, route=route)
+            self.assertEqual((self.entry(r, "jan01")["route"], self.entry(r, "jan01")["reused"]), (route, False))
+        self.assertEqual(self.calls("jan01"), 2)
+        self.assertEqual(len(os.listdir(self.store_root)), 2)
+        for cache, route in (("ce2", "editor"), ("cp2", "pivot")):
+            r = self.run_convert(rec, cache, pivot_command=command, route=route)
+            self.assertEqual((self.entry(r, "jan01")["route"], self.entry(r, "jan01")["reused"]), (route, True))
+        self.assertEqual(self.calls("jan01"), 2)
+
+    def test_damaged_entry_reconverts(self):
+        """Review Focus 4: one byte changed in a stored output (same size) gives get None, and that recipe converts
+        again (the entry is replaced); the other recipe is still served. A missing file or a garbled entry.json also
+        gives None."""
+        recs = [ti.recipe("kas00", 5, "kas01"), ti.recipe("kas02", 5, "kas01")]
+        r1 = self.run_convert(recs, "c1")
+        store = reuse.Store(self.store_root)
+        k0, k2 = self.entry(r1, "kas00")["key"], self.entry(r1, "kas02")["key"]
+        got = store.get(k0)
+        self.assertIsNotNone(got)                                         # control: intact, it is served
+        victim = got["outputs"]["runtime/kas01.tpr"]
+        good, size = read(victim), os.path.getsize(victim)
+        flip_one_byte(victim)
+        self.assertEqual(os.path.getsize(victim), size)
+        self.assertIsNone(store.get(k0))
+        r2 = self.run_convert(recs, "c2")
+        self.assertEqual((self.calls("kas00"), self.calls("kas02")), (2, 1))
+        self.assertEqual([(self.entry(r2, a)["status"], self.entry(r2, a)["reused"]) for a in ("kas00", "kas02")],
+                         [("ok", False), ("ok", True)])
+        self.assertEqual(read(store.get(k0)["outputs"]["runtime/kas01.tpr"]), good)   # replaced
+        os.remove(store.get(k2)["outputs"]["runtime/doa2u-chains.bin"])
+        self.assertIsNone(store.get(k2))
+        with open(os.path.join(self.store_root, k0, "entry.json"), "w", encoding="utf-8") as f:
+            f.write("{not json")
+        self.assertIsNone(store.get(k0))
+
+    def test_known_copy_change_reconverts(self):
+        """R2 keeps the comparison: an entry made against another known-copy list is not served."""
+        recs = [ti.recipe("kas00", 5, "kas01")]
+        r1 = self.run_convert(recs, "c1", expected=None)
+        self.assertEqual(self.entry(r1, "kas00")["comparison"]["result"], convert.NO_KNOWN_COPY)
+        exp = self.expected(["kas00"], "kas01")
+        r2 = self.run_convert(recs, "c2", expected=exp)
+        self.assertEqual((self.calls("kas00"), self.entry(r2, "kas00")["reused"]), (2, False))
+        self.assertEqual(self.entry(r2, "kas00")["comparison"]["result"], convert.SAME)
+        r3 = self.run_convert(recs, "c3", expected=exp)
+        self.assertEqual((self.calls("kas00"), self.entry(r3, "kas00")["reused"]), (2, True))
+
+
+# ------------------------------------------------------------------------------------------- the import (--from-game)
+class ImportReuseTests(ir.FromGameCase):
+    """run_import(from_game=True) with the real convert over the fake worker; the store is <ud>/costumes_work/
+    doa2u-reuse; every key input exists, so reuse is on."""
+
+    def setUp(self):
+        super().setUp()
+        for rel in ("DOA4CharacterEditor.exe", "_internal/python/python.exe", "_internal/worker.py"):
+            put(os.path.join(self.engine, *rel.split("/")), b"stand-in")
+        self.package = put(os.path.join(self.engine, "_internal", "package.json"), b'{"format": "stand-in"}')
+        self.engine_zip = put(os.path.join(self.engine, "_internal", "engine.zip"), b"stand-in zip")
+        self.afs = [put(os.path.join(self.doa2u, n), b"afs " + n.encode()) for n in ("datadvd.afs", "datahdd.afs",
+                                                                                    "datahdd2.afs")]
+        self.xex = put(os.path.join(self.game, "default.xex"), b"synthetic default.xex")
+        self.chrtwo = put(os.path.join(self.game, "chrtwo.afs"), b"synthetic chrtwo")
+        self.recipes = [ti.recipe("tin01", 1, "tin00"), ti.recipe("jan01", 2, "jan00")]
+        put(self.xbe, ir.pivot_xbe({2: ti.LEON_PIVOTS}))
+        self.records = os.path.join(self.tmp, "records")
+        os.makedirs(self.records)
+        self.plan_path = put(os.path.join(self.tmp, "fake-plan.json"), b"{}")
+        self.env = dict(os.environ, FAKE_D2U_RECORD=self.records, FAKE_D2U_PLAN=self.plan_path)
+        self.store_root = self.p("costumes_work", "doa2u-reuse")
+
+    def fn(self):
+        def command(python, worker_py):
+            return [sys.executable, "-B", ti.FAKE_WORKER]
+        return functools.partial(convert.convert, worker_command=command, pivot_command=command, doa4_pins={},
+                                 env=self.env, timeout=60)
+
+    def calls(self):
+        return len([n for n in os.listdir(self.records) if n.endswith(".json")])
+
+    def conversions(self, report):
+        return sum(report["conversions"][r]["totals"]["attempted"] for r in report["conversions"])
+
+    def test_reuse_skips_worker(self):
+        r1 = self.run_fg(self.fn())
+        n1 = self.calls()
+        self.assertEqual(n1, self.conversions(r1))
+        self.assertEqual(sorted(r1["conversions"]), ["editor", "pivot"])
+        self.assertTrue(all(r1["conversions"][r]["totals"]["ok"] >= 1 for r in ("editor", "pivot")))
+        self.assertEqual((r1["reuse"], r1["reused"]), (self.store_root, 0))
+        manifest1 = read(os.path.join(self.N, "manifest.txt"))
+        self.lines.clear()
+        r2 = self.run_fg(self.fn(), clock=ir.T2)
+        self.assertEqual(self.calls(), n1)                                         # 0 worker calls
+        self.assertEqual(r2["reused"], n1)
+        self.assertEqual(read(os.path.join(self.N, "manifest.txt")), manifest1)
+        self.assertEqual(tree(self.N), tree(self.p("costumes_old", "doa2u.new-" + ir.S2)))   # run 1's N, superseded
+        self.assertIn("@progress %d %d" % (n1, n1), self.lines)
+        with open(r2["report_path"], encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["reused"], n1)
+
+    def test_key_ignores_library_version(self):
+        self.assertEqual(list(inspect.signature(reuse.key).parameters), KEY_PARAMS)
+        real = importer.load_data
+
+        def versions(numbers):
+            def load(name):
+                return dict(numbers) if name == "version.json" else real(name)
+            return mock.patch.object(importer, "load_data", load)
+        self.run_fg(self.fn())
+        n1 = self.calls()
+        with versions({"conversion_version": 1, "library_version": 2}):
+            r2 = self.run_fg(self.fn(), clock=ir.T2)
+        self.assertEqual((self.calls(), r2["reused"]), (n1, n1))
+        self.assertEqual(r2["versions"], {"conversion_version": 1, "library_version": 2})
+        with versions({"conversion_version": 2, "library_version": 2}):          # control: this one is in the key
+            r3 = self.run_fg(self.fn(), clock=T3)
+        self.assertEqual((self.calls(), r3["reused"]), (2 * n1, 0))
+
+    def test_input_pins_hash_once_per_run(self):
+        real, seen = reuse._sha256, []
+
+        def counting(path):
+            seen.append(nc(path))
+            return real(path)
+        with mock.patch.object(reuse, "_sha256", counting):
+            r1 = self.run_fg(self.fn())
+        self.assertEqual(sorted(r1["conversions"]), ["editor", "pivot"])           # two convert calls in the run
+        pins = [nc(p) for p in [self.xbe, self.xex, self.chrtwo] + self.afs + [self.package, self.engine_zip]]
+        for p in pins:
+            with self.subTest(p):
+                self.assertEqual(seen.count(p), 1)
+        others = {p for p in seen if p not in pins and not p.startswith(nc(self.store_root) + os.sep)}
+        self.assertEqual(others, {nc(ti.FAKE_WORKER)})                             # the command hash, per call
+        # the pins reach the key: a changed chrtwo.afs reconverts everything
+        n1 = self.calls()
+        put(self.chrtwo, b"another chrtwo")
+        r2 = self.run_fg(self.fn(), clock=ir.T2)
+        self.assertEqual((self.calls(), r2["reused"]), (2 * n1, 0))
+
+    def test_import_removes_stored_attempts(self):
+        """R3 / spec 4.7c: during library.build the stored attempts still hold their KEEP files (and only those); after
+        a ready run they are gone, a failed attempt is kept whole, and the conversion reports stay."""
+        with open(self.plan_path, "w", encoding="utf-8") as f:   # tin01 fails twice; jan01 fails once, then converts
+            json.dump({"tin01": ["nosurface", "nosurface"], "jan01": ["nosurface", "ok"]}, f)
+        real, at_build = library.build, {}
+
+        def build(plans, out_dir):
+            for route in ("editor", "pivot"):
+                at_build[route] = {n: listing(os.path.join(self.cache, route, n))
+                                   for n in os.listdir(os.path.join(self.cache, route))
+                                   if os.path.isdir(os.path.join(self.cache, route, n))}
+            return real(plans, out_dir)
+        with mock.patch.object(library, "build", build):
+            r = self.run_fg(self.fn())
+        self.assertEqual(r["result"], "ready")
+        jan = sorted(at_build["pivot"])
+        self.assertEqual([n.split("-")[:2] for n in jan], [["jan01", "1"], ["jan01", "2"]])
+        self.assertIn("import.log", at_build["pivot"][jan[0]])                     # attempt 1 failed: whole
+        self.assertEqual(at_build["pivot"][jan[1]],
+                         ["build/", "build/runtime/", "build/runtime/doa2u-chains.bin", "build/runtime/doa2u-surface.bin",
+                          "build/runtime/jan00.cat", "build/runtime/jan00.tpr"])
+        failed = sorted(n for n in at_build["editor"] if n.startswith("tin01-"))
+        self.assertEqual(len(failed), 2)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.cache, "pivot"))), sorted(["conversion-report.json", jan[0]]))
+        self.assertEqual(listing(os.path.join(self.cache, "pivot", jan[0])), at_build["pivot"][jan[0]])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.cache, "editor"))), sorted(failed + ["conversion-report.json"]))
+        for n in failed:
+            self.assertEqual(listing(os.path.join(self.cache, "editor", n)), at_build["editor"][n])
+            self.assertIn("import.log", at_build["editor"][n])
+
+    def test_reuse_off_when_an_input_cannot_be_read(self):
+        """A key input that cannot be read turns reuse off for the run (one plain line; never a refusal): nothing is
+        stored and the run is still ready."""
+        os.remove(self.engine_zip)
+        r = self.run_fg(self.fn())
+        self.assertEqual(r["result"], "ready")
+        self.assertTrue(r["reuse"].startswith("off: "), r["reuse"])
+        self.assertIn(self.engine_zip, r["reuse"])
+        self.assertEqual(r["reused"], 0)
+        self.assertFalse(os.path.exists(self.store_root))
+        self.assertEqual(self.out.getvalue().count("conversion reuse: off for this run"), 1)
+
+    def test_no_reuse_without_flag(self):
+        """Spec 4.3: without --from-game convert gets no reuse keyword; two runs convert twice, no store is made."""
+        self.run_import(self.fn())
+        n1 = self.calls()
+        r2 = self.run_import(self.fn(), clock=ir.T2)
+        self.assertEqual(self.calls(), 2 * n1)
+        self.assertNotIn("reused", r2)
+        self.assertFalse(os.path.exists(self.store_root))
+
+
+if __name__ == "__main__":
+    unittest.main()

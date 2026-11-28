@@ -49,7 +49,12 @@ from_game (the --from-game mode, run by DOA4 itself; one-pick spec 4.3 and 11, p
     that is None or raises gives 1 slot and one plain line;
   - step 10 is replaced by: N/doa2u-import.json = data/version.json's two numbers, then M (SHA-1 hex of
     N/manifest.txt + LF), each temp + rename, in that order; then the plans folder of this run is removed; the report's
-    result is READY. Exit 0 then means "ready": N + M are in place.
+    result is READY. Exit 0 then means "ready": N + M are in place;
+  - conversion reuse (one-pick Task 2, reuse.py): the key inputs are read once (reuse_context; one unreadable input
+    turns reuse off for the run), both convert calls get reuse=, so a conversion whose key has a verified entry in
+    <ud>/costumes_work/doa2u-reuse is not run again, and each stored attempt is cleaned to its outputs; after the plans
+    folder, the stored attempt folders are removed. The report gains reuse (the store, or "off: <why>"), reused (the
+    count served from the store) and attempts_removed.
 progress (the --progress flag passes emit): a callable given one `@` line at a time (UTF-8, one line each):
   @phase <checking|templates|converting|planning|writing|ready>
   @progress <done> <total>         total = the jobs of both convert calls (editor + pivot); done rises 0..total
@@ -70,8 +75,8 @@ import sys
 import threading
 import time
 
-from . import (DATA_DIR, LOCKED, NO_SPACE, NO_WRITE, OTHER, READ_ERROR, ImportRefused, convert, library, load_data, sources,
-               split, templates)
+from . import (DATA_DIR, LOCKED, NO_SPACE, NO_WRITE, OTHER, READ_ERROR, ImportRefused, convert, library, load_data, reuse,
+               sources, split, templates)
 
 GAME_IMAGE = "dead_or_alive_4.exe"          # release_stage.py:34; tasklist's image name
 POSIX_NAME = "dead_or_alive_4"              # CMakeLists.txt:133-135 (native Linux); Wine's comm cuts the .exe too
@@ -90,6 +95,7 @@ GUARDS = {"nt": "the DOA4 process check (tasklist) and the rename round trip of 
                        "puts the new library in place)"}
 READY = "ready"
 VERSION_FILE = "doa2u-import.json"    # inside N: the two version numbers (plan-check B2); the library walk ignores it
+REUSE_DIR = "doa2u-reuse"             # <ud>/costumes_work/doa2u-reuse: the conversion reuse store (one-pick Task 2)
 _EMIT_LOCK = threading.Lock()
 
 
@@ -245,6 +251,7 @@ class _Run:
         self.from_game, self.progress = from_game, progress
         self.machine = machine or convert.machine
         self.fail_path, self.versions, self.plans_removed = None, None, None
+        self.reuse_state, self.attempts_removed = None, None
         self.ud = os.path.abspath(user_data)
         self.engine, self.game, self.doa2u = engine_dir, game_dir, doa2u_dir
         self.work = os.path.join(self.ud, "costumes_work")
@@ -434,12 +441,34 @@ class _Run:
             extra["progress"] = one_done
         if self.from_game:
             extra.update(max_parallel=self.slots(), slot_cap=convert.MAX_SLOTS)
+            context = self.reuse_context()
+            if context is not None:
+                extra["reuse"] = context
         for route, chosen in (("editor", editor), ("pivot", pivot)):
             self.say("converting %d recipes (%s route) into %s" % (len(chosen), route, os.path.join(self.cache, route)))
             self.reports[route] = self.convert_fn(
                 chosen, engine_dir=self.engine, cache_dir=os.path.join(self.cache, route), game_dir=self.game,
                 doa2u_dir=self.doa2u, source_executable=self.xbe, expected=self.expected, left_out=left_out,
                 route=route, **extra)
+
+    def reuse_context(self):
+        """One-pick Task 2 (R1, R2), --from-game only: the key inputs, read once for the run and shared by both convert
+        calls (so each pinned file is hashed once per run), and the store at <ud>/costumes_work/doa2u-reuse. An input
+        that cannot be read turns reuse off for this run, with one plain line (cost: a slower import, never a wrong
+        one); None then."""
+        root = os.path.join(self.work, REUSE_DIR)
+        try:
+            version = int(load_data("version.json")["conversion_version"])
+            engine = reuse.engine_hashes(self.engine)
+            pins = reuse.input_pins(self.xbe, self.game, sources.resolve_doa2u_folder(self.doa2u))
+        except (OSError, ValueError, KeyError, TypeError, ImportRefused) as e:
+            why = "%s: %s" % (e.filename, e.strerror) if isinstance(e, OSError) and e.filename else str(e)
+            self.reuse_state = "off: " + _one_line(why)
+            self.say("conversion reuse: off for this run (%s)" % _one_line(why))
+            return None
+        self.reuse_state = root
+        self.say("conversion reuse: %s" % root)
+        return dict(store=reuse.Store(root), conversion_version=version, engine_hashes=engine, input_pins=pins)
 
     def slots(self):
         """convert.slot_count over the machine's readings; a reading that is None or raises gives 1 slot (cost: a
@@ -620,6 +649,8 @@ class _Run:
             self.write_ready()
             self.step = "removing the plans folder"
             self.remove_plans()
+            self.step = "removing the stored attempt folders"
+            self.remove_attempts()
         else:
             self.step = "swapping the library in"
             self.swap()
@@ -644,6 +675,32 @@ class _Run:
         except OSError as e:
             self.plans_removed = False
             self.say("warning: the plans folder %s could not be removed (%s)" % (self.plans_folder, e))
+
+    def remove_attempts(self):
+        """R3 / spec 4.7c: once the library is written, every converted attempt folder of a stored conversion goes (it
+        holds only Task 0's KEEP files, whose copies are in the store). Failed attempts, conversions that were not
+        stored and the conversion reports stay. A failure is a warning."""
+        removed = 0
+        for route in sorted(self.reports):
+            for e in self.reports[route]["recipes"]:
+                if not e.get("stored") or e.get("reused"):
+                    continue
+                for run in e.get("runs", []):
+                    folder = run.get("folder")
+                    if run.get("reason") is not None or not folder or not os.path.isdir(folder):
+                        continue
+                    if not _inside(folder, self.cache) or os.path.normcase(os.path.abspath(folder)) == \
+                            os.path.normcase(os.path.abspath(self.cache)):
+                        continue
+                    try:
+                        shutil.rmtree(folder)
+                        removed += 1
+                    except OSError as x:
+                        self.say("warning: the attempt folder %s could not be removed (%s)" % (folder, x))
+        self.attempts_removed = removed
+
+    def reused_count(self):
+        return sum(1 for r in self.reports.values() for e in r["recipes"] if e.get("reused"))
 
     def common(self):
         return {"format": 1, "stamp": self.stamp,
@@ -698,7 +755,8 @@ class _Run:
                       cache_bytes=self.cache_bytes())
         if self.from_game:
             report.update(result=READY, from_game=True, folder=self.N, ready_marker=self.M, versions=self.versions,
-                          plans_removed=self.plans_removed)
+                          plans_removed=self.plans_removed, reuse=self.reuse_state, reused=self.reused_count(),
+                          attempts_removed=self.attempts_removed)
         report["seconds"] = round(time.monotonic() - self.started, 1)
         path, error = self.write_report(report)
         report["report_write_error"] = error

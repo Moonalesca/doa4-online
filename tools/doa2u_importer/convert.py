@@ -31,6 +31,7 @@ import time
 import uuid
 
 from . import ImportRefused, sources
+from . import reuse as _reuse
 from .split import PIVOT_CHARACTERS, ROUTES
 
 MAX_PARALLEL = 2      # the default and the cap without --from-game (the editor's MAX_CONVERSIONS; plan-check B3)
@@ -379,7 +380,44 @@ def compare(build, target, listed):
 
 
 # ----------------------------------------------------------------------------------------------------------- driver
+def _reused_entry(job):
+    """The entry served from the store (one-pick Task 2, R2), or None: the store's entry for the job's key must verify,
+    hold an ok or ok-differs conversion and have been compared against the same known-copy list as this job's (so its
+    comparison still holds). No attempt folder is made and no worker starts."""
+    hit = job["store"].get(job["key"])
+    if hit is None or hit["status"] not in ("ok", "ok-differs") or hit["listed"] != job["listed"]:
+        return None
+    return dict(asset=job["asset"], character=job["character"], target=job["target"], route=job["route"],
+                status=hit["status"], attempts=0, seconds=0.0, build=job["store"].folder(job["key"]),
+                outputs=hit["outputs"], comparison=hit["comparison"], reason=None, note=hit["note"], runs=[],
+                key=job["key"], reused=True, stored=True, reuse_note=None)
+
+
+def _store_and_clean(job, entry, runs):
+    """R2 + R3 (S11, S12): put the chosen conversion's outputs into the store, then clean every converted attempt of the
+    job down to its outputs (Task 0's KEEP files stay until library.build ends; the importer removes them after). A
+    store failure never fails the recipe: the entry says so and its attempt folders stay whole. Failed attempts are
+    never cleaned."""
+    try:
+        job["store"].put(job["key"], entry["outputs"], status=entry["status"], comparison=entry["comparison"],
+                         listed=job["listed"], note=entry["note"])
+    except (OSError, ValueError) as e:
+        entry["reuse_note"] = "not stored (%s: %s)" % (type(e).__name__, e)
+        return
+    entry["stored"] = True
+    for run in runs:
+        if run["reason"] is None:
+            try:
+                _reuse.clean_attempt(run["folder"], run["outputs"])
+            except OSError as e:
+                entry["reuse_note"] = "stored; %s not cleaned (%s)" % (run["folder"], e)
+
+
 def _convert_one(job):
+    if job.get("store") is not None:
+        served = _reused_entry(job)
+        if served is not None:
+            return served
     ein05 = job["asset"] == EIN05
     failures_allowed, reconversions_allowed = (1, 0) if ein05 else (2, 1)
     runs, failed, reconverted, chosen = [], 0, 0, None
@@ -412,6 +450,8 @@ def _convert_one(job):
     entry = dict(asset=job["asset"], character=job["character"], target=job["target"], route=job["route"], status=None,
                  attempts=len(runs), seconds=sum(r["seconds"] for r in runs), build=None, outputs={},
                  comparison=None, reason=None, note=None, runs=runs)
+    if job.get("store") is not None:
+        entry.update(key=job["key"], reused=False, stored=False, reuse_note=None)
     if chosen is None:
         if ein05:
             entry.update(status="skipped", reason=EIN05_SKIP)
@@ -423,12 +463,14 @@ def _convert_one(job):
     entry.update(status="ok-differs" if chosen["comparison"]["result"] == DIFFERS else "ok", build=build,
                  outputs=chosen["outputs"], comparison=chosen["comparison"],
                  note=EIN05_PASSED if ein05 else None)
+    if job.get("store") is not None:
+        _store_and_clean(job, entry, runs)
     return entry
 
 
 def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_executable, worker_command=None,
             expected=None, max_parallel=MAX_PARALLEL, timeout=900, env=None, doa4_pins=None, left_out=None,
-            pivot_command=None, route=None, slot_cap=MAX_PARALLEL, progress=None):
+            pivot_command=None, route=None, slot_cap=MAX_PARALLEL, progress=None, reuse=None):
     """Convert each recipe on its own; return the report (also written to <cache>/conversion-report.json).
 
     source_executable is check_doa2u's return value. worker_command(python, worker_py) -> argv prefix (tests put the
@@ -439,7 +481,12 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
     for one asset makes two calls into sibling caches). expected: a path or None. env: the base environment (default os.environ). doa4_pins: check_doa4's pins
     (default data/pins.json). left_out: build_recipes' second value, copied into the report. slot_cap: the highest
     max_parallel allowed (MAX_PARALLEL; --from-game passes MAX_SLOTS, plan-check B3). progress(entry): called on the
-    worker thread after each job with its finished entry (one-pick S5)."""
+    worker thread after each job with its finished entry (one-pick S5). reuse (one-pick Task 2; the importer passes it
+    under --from-game only): None (every recipe converts, and the report is as before), or dict(store=reuse.Store,
+    conversion_version, engine_hashes, input_pins): each job's key is reuse.key over its build_recipes record, its
+    route and the SHA-256 of its route's command script; a verified entry is served without starting the worker
+    (entry reused=True, attempts 0), every other ok conversion is stored and its attempt folder cleaned; entries then
+    carry key, reused, stored and reuse_note, and totals carry reused."""
     if not 1 <= slot_cap <= MAX_SLOTS:
         raise ImportRefused("slot_cap=%r" % (slot_cap,), "is not 1 to %d (MAX_SLOTS)" % MAX_SLOTS)
     if not 1 <= max_parallel <= slot_cap:
@@ -479,6 +526,13 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
     def job_route(character):
         r = route_for(character, route)
         return r if r in commands else "editor"
+    command_hashes = {}
+
+    def job_key(spec, r):
+        if r not in command_hashes:   # once per route per call: the script the route's command runs
+            command_hashes[r] = _reuse.command_hash(commands[r])
+        return _reuse.key(spec, r, reuse["conversion_version"], reuse["engine_hashes"], reuse["input_pins"],
+                          command_hashes[r])
     jobs, seen = [], set()
     for spec in recipes:
         asset = spec["source"]["asset"]
@@ -494,6 +548,8 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
                          route=job_route(spec["source"]["character"]),
                          command=commands[job_route(spec["source"]["character"])],
                          timeout=timeout))
+        if reuse is not None:
+            jobs[-1].update(store=reuse["store"], key=job_key(spec, jobs[-1]["route"]))
     os.makedirs(cache, exist_ok=True)
 
     def run_job(job):
@@ -513,6 +569,8 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
                   failed=statuses.count("failed"), skipped=statuses.count("skipped"),
                   costumes=statuses.count("ok") + statuses.count("ok-differs"), costumes_per_character=per_character,
                   parts=None, underwear_bodies=None, knock_off_items=None, classified_by="Task 12")
+    if reuse is not None:
+        totals["reused"] = sum(1 for e in entries if e["reused"])
     report = dict(format=1, cache=cache, game_directory=os.path.abspath(game_dir), source_directory=source_directory,
                   source_executable=os.path.abspath(source_executable), recipes=entries,
                   left_out=list(left_out or []),
