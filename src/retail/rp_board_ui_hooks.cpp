@@ -81,6 +81,10 @@ std::optional<uint32_t> Read32(uint32_t address) {
   if (!Mapped(address, 4, rex::memory::PageAccess::kReadOnly)) return std::nullopt;
   return rex::memory::load_and_swap<uint32_t>(Mem()->TranslateVirtual<uint8_t*>(address));
 }
+std::optional<uint16_t> Read16(uint32_t address) {
+  if (!Mapped(address, 2, rex::memory::PageAccess::kReadOnly)) return std::nullopt;
+  return rex::memory::load_and_swap<uint16_t>(Mem()->TranslateVirtual<uint8_t*>(address));
+}
 std::optional<uint8_t> Read8(uint32_t address) {
   if (!Mapped(address, 1, rex::memory::PageAccess::kReadOnly)) return std::nullopt;
   return *Mem()->TranslateVirtual<uint8_t*>(address);
@@ -145,17 +149,30 @@ void Pop(PPCContext& ctx, uint8_t* base) {
 // The failure text (R339): one system-heap block (Memory::SystemHeapAlloc, sdk-ro include/rex/system/xmemory.h:547, the
 // call rp_live.cpp:581 / :739 / :2086 use), UTF-16BE with its zero terminator, built once at the first take (so before
 // the first push), never freed. 0 when no block could be had: then no failure action is taken.
+constexpr uint32_t kTextUnits = uint32_t(sizeof(ui::kFailureText) / sizeof(char16_t));  // the terminator included
 uint32_t FailureText() {
   static const uint32_t block = [] {
     rex::memory::Memory* memory = Mem();
-    constexpr uint32_t kUnits = uint32_t(sizeof(ui::kFailureText) / sizeof(char16_t));  // the terminator included
-    const uint32_t b = memory ? memory->SystemHeapAlloc(kUnits * 2) : 0;
+    const uint32_t b = memory ? memory->SystemHeapAlloc(kTextUnits * 2) : 0;
     if (b == 0) return uint32_t(0);
     uint8_t* host = memory->TranslateVirtual<uint8_t*>(b);
-    for (uint32_t i = 0; i < kUnits; ++i) rex::memory::store_and_swap<uint16_t>(host + 2 * i, uint16_t(ui::kFailureText[i]));
+    for (uint32_t i = 0; i < kTextUnits; ++i) {
+      rex::memory::store_and_swap<uint16_t>(host + 2 * i, uint16_t(ui::kFailureText[i]));
+    }
     return b;
   }();
   return block;
+}
+
+// Fix 1 (F4): the push was accepted iff the game's message text (ui::kMessageText, rp_board_ui.h) now equals our block,
+// unit by unit with the terminator, both read through Read16. An unreadable unit counts as not equal (refused).
+bool TextShown(uint32_t text) {
+  for (uint32_t i = 0; i < kTextUnits; ++i) {
+    const std::optional<uint16_t> got = Read16(ui::kMessageText + 2 * i);
+    const std::optional<uint16_t> want = Read16(text + 2 * i);
+    if (!got || !want || *got != *want) return false;
+  }
+  return true;
 }
 
 void ThreadLine(std::atomic<bool>& once, const char* hook) {
@@ -205,40 +222,39 @@ REX_HOOK_RAW(sub_824BF090) {
     __imp__sub_824BF090(ctx, base);
     return;
   }
+  const uint32_t arg = ctx.r3.u32;  // the step's argument (fix 1, F3: P1's gate), read before any guest call
   const std::optional<uint32_t> state = Read32(ui::kS + ui::kSState);
+  if (state && (g_fail.pushed() || *state == ui::kSError || *state == ui::kSCountdown)) {
+    // P2 before the original: state 4 takes the mark (the original frees O in this same call); state 5 pops on its
+    // leaving frame; our text still up in any other state pops at once (fix 1, F1), and then this frame may take.
+    // Outside states 4 and 5 with nothing pushed Before is always kNone, so those frames skip the two reads.
+    const std::optional<uint32_t> request = Read32(ui::kS + ui::kSRequest);
+    const std::optional<uint32_t> count = Read32(ui::kS + ui::kSCount);
+    if (request && count) {
+      ui::FailText::Act act = g_fail.Before(*state, *request, *count);
+      if (act == ui::FailText::Act::kPop) {
+        Pop(ctx, base);
+        g_fail.Popped();
+        act = g_fail.Before(*state, *request, *count);  // never kPop again: nothing is pushed now
+      }
+      if (act == ui::FailText::Act::kTake && FailureText() != 0) {
+        ThreadLine(g_thread_s, "sub_824BF090");
+        g_fail.Took(live::BoardFailedTake(*request + ui::kOverlapped));
+        g_fail_overlapped = *request + ui::kOverlapped;  // the evidence line's object (O is freed by the original)
+      }
+    }
+  }
   if (state && *state == ui::kSWaiting) {
     // P1: before the original, so this frame's own compare (sub_824BF230 :14105-14110) sees the moved start
     const std::optional<uint32_t> inner = Read32(ui::kS + ui::kSInner);
     const std::optional<uint32_t> text_up = Read32(ui::kS + ui::kSTextUp);
     const std::optional<uint32_t> start = Read32(ui::kS + ui::kSStart);
-    if (inner && text_up && start && ui::SEarlyGate(ui::SView{*state, *inner, *text_up})) {
+    if (inner && text_up && start && ui::SEarlyGate(ui::SView{*state, *inner, *text_up, arg})) {
       const uint32_t tick = Tick(ctx, base, kLrS);
-      if (ui::P1Adjust(ui::SView{*state, *inner, *text_up}, tick, *start) &&
+      if (ui::P1Adjust(ui::SView{*state, *inner, *text_up, arg}, tick, *start) &&
           Write32(ui::kS + ui::kSStart, ui::AdjustedStart(tick))) {
         ThreadLine(g_thread_s, "sub_824BF090");
         Evidence("loading early", OverlappedIn(ui::kS + ui::kSRequest));
-      }
-    }
-  } else if (state) {
-    // P2 before the original: state 4 takes the mark (the original frees O in this same call); state 5 pops on its
-    // leaving frame
-    const std::optional<uint32_t> request = Read32(ui::kS + ui::kSRequest);
-    const std::optional<uint32_t> count = Read32(ui::kS + ui::kSCount);
-    if (request && count) {
-      switch (g_fail.Before(*state, *request, *count)) {
-        case ui::FailText::Act::kTake:
-          if (FailureText() != 0) {
-            ThreadLine(g_thread_s, "sub_824BF090");
-            g_fail.Took(live::BoardFailedTake(*request + ui::kOverlapped));
-            g_fail_overlapped = *request + ui::kOverlapped;  // the evidence line's object (O is freed by the original)
-          }
-          break;
-        case ui::FailText::Act::kPop:
-          Pop(ctx, base);
-          g_fail.Popped();
-          break;
-        case ui::FailText::Act::kNone:
-          break;
       }
     }
   }
@@ -251,9 +267,13 @@ REX_HOOK_RAW(sub_824BF090) {
     const ui::FailText::After after = after_state ? g_fail.AfterOriginal(*after_state) : ui::FailText::After{};
     if (after.push && text != 0) {
       Push(ctx, base, text);
-      if (after.raise) Write32(ui::kS + ui::kSCount, ui::kFailFrames);
-      g_fail.Pushed();
-      Evidence("failure text", g_fail_overlapped);
+      // fix 1 (F4): a push the game dropped (a higher-priority message is up) is not ours to raise or pop
+      if (g_fail.Pushed(TextShown(text))) {
+        if (after.raise) Write32(ui::kS + ui::kSCount, ui::kFailFrames);
+        Evidence("failure text", g_fail_overlapped);
+      } else {
+        Evidence("failure text refused", g_fail_overlapped);
+      }
     }
   }
 }

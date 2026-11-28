@@ -68,15 +68,23 @@ inline constexpr uint32_t kOverlapped = 4;
 // The failure text (R339), UTF-16 code units written big-endian into one system-heap block with a zero terminator.
 inline constexpr char16_t kFailureText[] = u"Failed to connect to the leaderboards. Please try again.";
 
+// The game's message text buffer (fix 1, F4): sub_823B26D8 (recomp.7.cpp) keeps the current message's text at
+// lis r11,-31974 + 22936 = 0x831A5998 (:22378-22384, r30) and copies the pushed text (r5, kept in r24 :22212) into it
+// with sub_82A00AB0 only when it accepts the push (:22474-22501); a refused push (a kind 1/3 push while a kind 1/3
+// message of higher priority is up, :22240-22268) returns at :22526 without writing it.
+inline constexpr uint32_t kMessageText = 0x831A5998;
+
 // ---- P1 (R319): S's early loading text ----
 struct SView {
   uint32_t state = 0;    // S+0
   uint32_t inner = 0;    // S+56
   uint32_t text_up = 0;  // S+12
+  uint32_t arg = 0;      // sub_824BF090's r3 (fix 1, F3): passed on as sub_824BF230's r30 (recomp.16.cpp :13649,
+                         // :13728, :13897); the game's text needs r30 != 0 (:14113-14116)
 };
 // The cheap filter, before the tick is read.
 constexpr bool SEarlyGate(const SView& s) {
-  return s.state == kSWaiting && s.inner == kSPending && s.text_up == 0;
+  return s.arg != 0 && s.state == kSWaiting && s.inner == kSPending && s.text_up == 0;
 }
 constexpr bool P1Adjust(const SView& s, uint32_t tick, uint32_t start) {
   return SEarlyGate(s) && EarlyText(tick, start);
@@ -102,6 +110,10 @@ constexpr bool P3Adjust(const WView& w, uint32_t tick, uint32_t start) {
 // original, on S+0 == 5 with a mark taken and nothing pushed: push the text and raise S+92 to 120, once. Before the
 // original, on S+0 == 5 with our text pushed and the frame state 5 leaves (signed S+92 - 1 <= 0, the game's own test):
 // pop it (kPop). A forced close takes states 4 and 5 too: no mark, nothing happens.
+// Fix 1 (F1): our text still up on a frame whose state is not 5 (S abandoned or re-initialised during the countdown)
+// pops at once (kPop; the hook then asks Before again, so a state-4 frame still takes). Fix 1 (F4): after the push the
+// hook reads the game's message text back (kMessageText); Pushed(accepted) records it: a refused push is never popped
+// and spends the take.
 class FailText {
  public:
   enum class Act { kNone, kTake, kPop };
@@ -112,6 +124,7 @@ class FailText {
 
   // `request` = *(S+28) (0: no request object, nothing to take).
   constexpr Act Before(uint32_t state, uint32_t request, uint32_t count) const {
+    if (pushed_ && state != kSCountdown) return Act::kPop;
     if (state == kSError && request != 0 && !taken_ && !pushed_) return Act::kTake;
     if (state == kSCountdown && pushed_ && int32_t(count - 1u) <= 0) return Act::kPop;
     return Act::kNone;
@@ -121,7 +134,13 @@ class FailText {
     const bool now = state == kSCountdown && taken_ && !pushed_;
     return After{now, now};
   }
-  constexpr void Pushed() { pushed_ = true; }
+  // `accepted` = the game's message text equals our block after the push. Returns it: true -> raise S+92 and write
+  // "failure text"; false -> no raise, no later pop, the take is spent ("failure text refused").
+  constexpr bool Pushed(bool accepted) {
+    pushed_ = accepted;
+    if (!accepted) taken_ = false;
+    return accepted;
+  }
   constexpr void Popped() { taken_ = pushed_ = false; }
   constexpr bool taken() const { return taken_; }
   constexpr bool pushed() const { return pushed_; }

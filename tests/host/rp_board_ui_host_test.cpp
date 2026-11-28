@@ -60,23 +60,28 @@ void AdjustedStartRows() {
 }
 
 // P1's gate: S+0 == 3, S+56 == 1, S+12 == 0, age in range. Each conjunct false ALONE (age 1000) gives no adjust; the
-// one-sided versions of each == gate (>=, <=) are excluded by a value on each side.
+// one-sided versions of each == gate (>=, <=) are excluded by a value on each side. Fix 1 (F3): the step's argument
+// (sub_824BF230's r30, `cmpwi r30,0; beq` recomp.16.cpp:14113-14116) must be non-zero: 0 alone gives no adjust; a
+// value with the sign bit set adjusts (excludes a signed `> 0` test).
 void P1Gate() {
   g_test = "P1Gate";
-  const ui::SView on{3, 1, 0};
+  const ui::SView on{3, 1, 0, 1};
   CHECK(ui::SEarlyGate(on));
   CHECK(ui::P1Adjust(on, kTick, kTick - 1000));
-  CHECK(!ui::P1Adjust(ui::SView{2, 1, 0}, kTick, kTick - 1000));
-  CHECK(!ui::P1Adjust(ui::SView{4, 1, 0}, kTick, kTick - 1000));
-  CHECK(!ui::P1Adjust(ui::SView{0, 1, 0}, kTick, kTick - 1000));
-  CHECK(!ui::P1Adjust(ui::SView{3, 0, 0}, kTick, kTick - 1000));
-  CHECK(!ui::P1Adjust(ui::SView{3, 2, 0}, kTick, kTick - 1000));
-  CHECK(!ui::P1Adjust(ui::SView{3, 1, 1}, kTick, kTick - 1000));
+  CHECK(!ui::P1Adjust(ui::SView{2, 1, 0, 1}, kTick, kTick - 1000));
+  CHECK(!ui::P1Adjust(ui::SView{4, 1, 0, 1}, kTick, kTick - 1000));
+  CHECK(!ui::P1Adjust(ui::SView{0, 1, 0, 1}, kTick, kTick - 1000));
+  CHECK(!ui::P1Adjust(ui::SView{3, 0, 0, 1}, kTick, kTick - 1000));
+  CHECK(!ui::P1Adjust(ui::SView{3, 2, 0, 1}, kTick, kTick - 1000));
+  CHECK(!ui::P1Adjust(ui::SView{3, 1, 1, 1}, kTick, kTick - 1000));
   CHECK(!ui::P1Adjust(on, kTick, kTick - 400));
   CHECK(!ui::P1Adjust(on, kTick, kTick - 5000));
   CHECK(!ui::P1Adjust(on, kTick, kTick + 3));
-  CHECK(!ui::SEarlyGate(ui::SView{3, 1, 1}));
-  CHECK(!ui::SEarlyGate(ui::SView{4, 1, 0}));
+  CHECK(!ui::SEarlyGate(ui::SView{3, 1, 1, 1}));
+  CHECK(!ui::SEarlyGate(ui::SView{4, 1, 0, 1}));
+  CHECK(!ui::P1Adjust(ui::SView{3, 1, 0, 0}, kTick, kTick - 1000));  // F3: argument 0
+  CHECK(!ui::SEarlyGate(ui::SView{3, 1, 0, 0}));
+  CHECK(ui::P1Adjust(ui::SView{3, 1, 0, 0x80000000u}, kTick, kTick - 1000));
 }
 
 // P3's gate: board wait screen, u8 WB+48 == 0, u8 WB+49 == 0, WB+44 in [0, 1063), age in range. Each conjunct false
@@ -118,11 +123,61 @@ void P2TakeThenPushOnce() {
   CHECK(f.taken() && !f.pushed());
   ui::FailText::After a = f.AfterOriginal(5);
   CHECK(a.push && a.raise);
-  f.Pushed();
+  CHECK(f.Pushed(true));
   CHECK(f.Before(5, 0, 120) == Act::kNone);  // frame 2: nothing before
   a = f.AfterOriginal(5);
   CHECK(!a.push && !a.raise);                // frame 2: no second push, no second raise
-  CHECK(f.Before(4, kO, 0) == Act::kNone);   // no second take while pushed
+  CHECK(f.Before(4, kO, 0) == Act::kPop);    // no second take while pushed: fix 1 (F1) pops the stale text first
+}
+
+// Fix 1 (F2): no second take while a mark is held and nothing is pushed (the `!taken_` arm; equivalent on reachable
+// inputs, since state 4 stores 5 in the same call: a documenting row).
+void P2NoSecondTakeWhileTaken() {
+  g_test = "P2NoSecondTakeWhileTaken";
+  ui::FailText f;
+  f.Took(true);
+  CHECK(f.Before(4, kO, 0) == Act::kNone);
+}
+
+// Fix 1 (F4): a push the game refused (the message text read back differs from ours) is never popped, raises nothing
+// and spends the take. Excludes "pushed on a refused push" (the pops at the leaving frame and after state 5) and "the
+// take kept" (a push every frame, no next take).
+void P2RefusedPush() {
+  g_test = "P2RefusedPush";
+  ui::FailText f;
+  CHECK(f.Before(4, kO, 0) == Act::kTake);
+  f.Took(true);
+  CHECK(f.AfterOriginal(5).push);
+  CHECK(!f.Pushed(false));                  // refused: no raise, the "refused" line
+  CHECK(!f.pushed() && !f.taken());         // the take is spent
+  CHECK(!f.AfterOriginal(5).push);          // frame 2: no second push
+  CHECK(f.Before(5, 0, 1) == Act::kNone);   // the leaving frame: no pop
+  CHECK(f.Before(5, 0, 0) == Act::kNone);
+  CHECK(f.Before(6, 0, 0) == Act::kNone);   // after state 5: no stale-text pop either
+  CHECK(f.Before(4, kO, 0) == Act::kTake);  // the next failure takes again
+  ui::FailText g;
+  g.Took(true);
+  CHECK(g.Pushed(true));  // accepted: raise and the "failure text" line
+  CHECK(g.pushed() && g.taken());
+}
+
+// Fix 1 (F1): our text still up on a frame whose state is not 5 (S abandoned or re-initialised in the countdown) pops at
+// once; after that pop a state-4 frame takes (the hook asks Before again), and nothing pops twice. Excludes "no reset
+// when not 5".
+void P2StalePushPops() {
+  g_test = "P2StalePushPops";
+  ui::FailText f;
+  f.Took(true);
+  CHECK(f.Pushed(true));
+  CHECK(f.Before(5, 0, 50) == Act::kNone);  // the countdown: nothing
+  CHECK(f.Before(3, kO, 50) == Act::kPop);  // waiting again (re-initialised): our text pops
+  CHECK(f.Before(0, 0, 0) == Act::kPop);    // S init's state 0 (sub_824BEE48 stores 0 at S+0, recomp.16.cpp:13333)
+  CHECK(f.Before(6, 0, 0) == Act::kPop);    // past state 5 without our pop
+  CHECK(f.Before(4, kO, 0) == Act::kPop);   // the next failure's state 4: the pop first ...
+  f.Popped();
+  CHECK(!f.taken() && !f.pushed());
+  CHECK(f.Before(4, kO, 0) == Act::kTake);  // ... then this frame's take
+  CHECK(f.Before(3, kO, 0) == Act::kNone);  // reset: no second pop
 }
 
 // State 5 with O already null and no take: nothing (a "read O in state 5" version never takes, so the row above kills
@@ -167,13 +222,13 @@ void P2PopBoundary() {
   g_test = "P2PopBoundary";
   ui::FailText f;
   f.Took(true);
-  f.Pushed();
+  CHECK(f.Pushed(true));
   CHECK(f.Before(5, 0, 2) == Act::kNone);
   CHECK(f.Before(5, 0, 120) == Act::kNone);
   CHECK(f.Before(5, 0, 1) == Act::kPop);
   CHECK(f.Before(5, 0, 0) == Act::kPop);
   CHECK(f.Before(5, 0, 0x80000000u) == Act::kNone);  // the game's signed r11 = 0x7FFFFFFF > 0
-  CHECK(f.Before(4, 0, 1) == Act::kNone);            // only in state 5
+  CHECK(f.Before(4, 0, 1) == Act::kPop);             // the countdown pop is state 5's; outside 5 fix 1 (F1) pops at once
   f.Popped();
   CHECK(!f.taken() && !f.pushed());
   CHECK(f.Before(5, 0, 1) == Act::kNone);  // popped once
@@ -205,6 +260,7 @@ void Constants() {
   CHECK(ui::kWbStart == 40 && ui::kWbTextId == 44 && ui::kWbTextUp == 48 && ui::kWbErrorUp == 49);
   CHECK(ui::kWDialogReturn == 0x824AAC20u && ui::kOverlapped == 4 && ui::kFailFrames == 120);
   CHECK(ui::kEarlyMs == 500 && ui::kGameMs == 5000);
+  CHECK(ui::kMessageText == 0x831A5998u);  // fix 1 (F4): lis r11,-31974 + addi 22936 (recomp.7.cpp:22378-22384)
   const std::u16string_view want = u"Failed to connect to the leaderboards. Please try again.";
   const std::u16string_view got(ui::kFailureText, sizeof(ui::kFailureText) / sizeof(char16_t) - 1);
   CHECK(got == want && got.size() == 56);
@@ -220,6 +276,9 @@ int main() {
   P3Gate();
   BoardWaitFilter();
   P2TakeThenPushOnce();
+  P2NoSecondTakeWhileTaken();
+  P2RefusedPush();
+  P2StalePushPops();
   P2NothingInStateFive();
   P2NoTakeNothing();
   P2PopOnlyAfterPush();
