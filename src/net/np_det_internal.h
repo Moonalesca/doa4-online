@@ -59,8 +59,13 @@ struct BoundaryTimes {
   uint32_t spin_steps = 0;
   double spin_ms = 0;    // time in those spin steps' CRI passes
   uint32_t spin_lr = 0;  // the tick-read site of the first spin step
+  // Test switch DOA4_NP_TEST_SLOW_FPS (np_slow_fps.h): the boundary's sleep, which ends it. The session's readers of the
+  // boundary's time (det wait, hook, adiag, the trace row) leave it out and show it on its own (fix round 1, F1).
+  double slow_fps_ms = 0;
+  bool slow_fps_late = false;  // the frame arrived after its schedule point (np_slow_fps.h Step::late_us > 0)
 };
 BoundaryTimes LastBoundaryTimes();
+bool SlowFpsOn();  // DOA4_NP_TEST_SLOW_FPS is on in this session
 uint32_t Frame();              // the frame being run (set at the frame hook)
 uint32_t ThreadStart();        // the calling thread's guest entry point (0: none)
 bool IsMainThread();

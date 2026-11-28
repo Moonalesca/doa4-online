@@ -136,6 +136,7 @@ struct NotCarried {
 };
 static const NotCarried kSdkNotCarried[] = {
     {"anisotropic_override", "gpu-render"},
+    {"audio_follow_speed", "audio-out"},
     {"audio_mute", "audio-out"},
     {"audio_speakers", "audio-out"},
     {"audio_volume", "audio-out"},
@@ -361,7 +362,7 @@ static constexpr size_t kSdkCount = sizeof(kSdkNames) / sizeof(kSdkNames[0]);
 static constexpr size_t kSdkNotCarriedCount = sizeof(kSdkNotCarried) / sizeof(kSdkNotCarried[0]);
 static constexpr size_t kPortNotCarriedCount = sizeof(kPortNotCarried) / sizeof(kPortNotCarried[0]);
 static constexpr size_t kTrustedCount = sizeof(kTrusted) / sizeof(kTrusted[0]);
-static constexpr size_t kSdkTotal = 216;  // the distinct cvar names the SDK's src defines at that commit (+1 Task 8, +1 Task 9, +1 Task 9b, +2 Task 9c, +1 audio_volume, +2 GPU trial diagnostics, +1 gpu_upload_prefetch, +1 pad_fresh_read, +2 Intel depth clear, +1 the SDL window's video_driver, +2 cheap physical protect, +1 constant-alpha blend, +4 pad vibration, +2 submit snapshot)
+static constexpr size_t kSdkTotal = 217;  // the distinct cvar names the SDK's src defines at that commit (+1 Task 8, +1 Task 9, +1 Task 9b, +2 Task 9c, +1 audio_volume, +2 GPU trial diagnostics, +1 gpu_upload_prefetch, +1 pad_fresh_read, +2 Intel depth clear, +1 the SDL window's video_driver, +2 cheap physical protect, +1 constant-alpha blend, +4 pad vibration, +2 submit snapshot, +1 audio_follow_speed)
 
 // The expected names: the carried list, then the Extras tweak cvars of the tweaks module.
 // The port's own carried settings beyond the tweaks: they change guest memory and are no trust matter (np_handoff.cpp
@@ -2659,7 +2660,7 @@ static void TestSessionLocalKeys() {
   }
   g_ctx.clear();
   // near misses and other menu saves
-  for (const char* n : {"resolution_scale", "audio_volume", "doa4_bust_age", "mnk_sensitivity", "input_backend",
+  for (const char* n : {"resolution_scale", "audio_volume", "audio_follow_speed", "doa4_bust_age", "mnk_sensitivity", "input_backend",
                         "pad_fresh_read", "pad_remap_p5", "pad_vibration_p0", "keybind_", "keybind_a ", "PAD_REMAP_P1",
                         "doa4_photo_dir", "swap_post_effect", ""}) {
     g_ctx = n;
@@ -2692,6 +2693,12 @@ static void TestSdkNames(const std::string& sdk_src, const std::string& port_src
   for (const char* n : {"pad_vibration_p1", "pad_vibration_p2", "pad_vibration_p3", "pad_vibration_p4"}) {
     g_ctx = n;
     const auto it = sdk.find(n);
+    CHECK(it != sdk.end() && it->second.default_token == "true");
+  }
+  // the output speed follower's switch (audio_follow_speed): on by default; this PC's own output (not carried)
+  {
+    g_ctx = "audio_follow_speed";
+    const auto it = sdk.find("audio_follow_speed");
     CHECK(it != sdk.end() && it->second.default_token == "true");
   }
   g_ctx.clear();

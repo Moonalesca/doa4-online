@@ -26,6 +26,10 @@
   saw - the host answered from another port, the host's Reach out came but your joins got no answer, or the code holds
   your own internet address - and what to try; the host is told when a player reached it but the host's answers do not
   reach that player.
+- **Online, the sound no longer crackles in a slow match.** When an online match runs below full speed, the sound
+  now slows with it instead of breaking into short gaps and pops; in a slow match it plays a little lower in pitch.
+  At full speed nothing changes. Each player chooses for their own PC: Esc menu > Game, under Volume, **Slow the
+  sound with the game (online)** (on by default).
 
 ### Fixed
 - **The Esc menu stays inside the game window.** A long message on the Online tab made the menu wider than the game

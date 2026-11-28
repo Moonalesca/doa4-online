@@ -186,6 +186,10 @@ constexpr std::array<const char*, 2> kSpeakersNote = {
     "stereo otherwise. 5.1 surround always sends six channels."};
 constexpr float kVolumeSliderWidth = 260.0f;
 constexpr const char* kVolumeSessionNote = "In an online session the volume is kept until the game closes.";
+constexpr const char* kFollowSpeedLabel = "Slow the sound with the game (online)";
+constexpr const char* kFollowSpeedNote =
+    "Online, when a match runs below full speed, the sound plays slower and lower instead of crackling.";
+constexpr const char* kFollowSpeedSessionNote = "In an online match a change here lasts until it ends.";
 constexpr float kLanguageComboWidth = 220.0f;
 constexpr const char* kSkipIntroLabel = "Skip the intro at start-up";
 constexpr const char* kSkipIntroNote = "Starts at the title screen. Applies at the next start.";
@@ -461,6 +465,9 @@ float MenuDialog::WidestRow() {
   for (const char* t : kGpuUploadsNote) w.push_back(text(t));
   for (const char* t : kSpeakersNote) w.push_back(text(t));
   w.push_back(text(kVolumeSessionNote));
+  w.push_back(toggle(kFollowSpeedLabel));
+  w.push_back(text(kFollowSpeedNote));
+  w.push_back(text(kFollowSpeedSessionNote));
   w.push_back(row({display::MenuPx(kVolumeSliderWidth, ImGui::GetFontSize()), text("Reset")}));
   w.push_back(text(fmt::format("Custom ({}) set in dead_or_alive_4.toml.", rex::cvar::Query<int32_t>("anisotropic_override"))));
   {
@@ -644,6 +651,19 @@ void MenuDialog::DrawSpeakerSettings() {
   }
   ImGui::PopID();
   if (SessionLocked()) ImGui::TextColored(kNoteColor, "%s", kVolumeSessionNote);
+  // The output speed follower (audio_follow_speed, read by the audio driver for every chunk it plays): this PC's own
+  // output, so not locked in a session; near one it is set in memory only (SetPresentationSetting).
+  bool follow_speed = rex::cvar::Query<bool>("audio_follow_speed");
+  if (ImGui::Checkbox(kFollowSpeedLabel, &follow_speed)) {
+    // Near a session SetPresentationSetting writes no saved line: this one records the flip (the session's own
+    // "aspeed switch:" line has the value it started with).
+    const bool locked = SessionLocked();
+    if (SetPresentationSetting("audio_follow_speed", follow_speed ? "true" : "false", false) && locked) {
+      REXLOG_INFO("[doa4][UI] audio_follow_speed = {} (this session only, not saved)", follow_speed);
+    }
+  }
+  ImGui::TextDisabled("%s", kFollowSpeedNote);
+  if (SessionLocked()) ImGui::TextColored(kNoteColor, "%s", kFollowSpeedSessionNote);
 
   ImGui::SeparatorText("Speakers");
   if (!host_.saved_speakers) return;

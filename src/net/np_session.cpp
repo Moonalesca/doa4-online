@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +33,7 @@
 
 #include <xmmintrin.h>
 
+#include <rex/audio/output_speed.h>
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
@@ -68,6 +70,7 @@
 #include "np_gekko.h"
 #include "np_rules.h"
 #include "np_selftest.h"
+#include "np_slow_fps.h"
 #include "np_trace.h"
 #include "np_transport.h"
 
@@ -106,6 +109,9 @@ REX_EXTERN(__imp__sub_82792040);
 REX_EXTERN(__imp__sub_82792038);
 // SDK netplay diagnostics export (sdk-np1 src/audio/sdl/sdl_audio_driver.cpp)
 REX_DLL_IMPORT void rex_audio_out_stats(uint64_t* silence_fills, uint32_t* queue_depth);
+// SDK output speed follower diagnostics (sdk src/audio/sdl/sdl_audio_driver.cpp, src/audio/audio_system.cpp)
+REX_DLL_IMPORT void rex_audio_speed_stats(rex::audio::AudioSpeedStats* out);
+REX_DLL_IMPORT float rex_audio_production_rate();
 }
 
 namespace doa4::np {
@@ -198,8 +204,18 @@ struct State {
   uint64_t adiag_fills = 0;          // rex_audio_out_stats silence chunks at the last frame hook
   uint64_t adiag_window_fills = 0;   // in the current 600-frame window
   uint32_t adiag_window_min_depth = UINT32_MAX;
-  double adiag_prev_hook_us = 0;     // the previous frame hook's own duration (t1 - t0)
+  double adiag_prev_hook_us = 0;     // the previous frame hook's own duration (t1 - t0, less the slow-fps sleep)
+  double adiag_prev_slow_us = 0;     // the previous frame hook's slow-fps sleep (DOA4_NP_TEST_SLOW_FPS; 0 when off)
+  slow_fps::Window slow_window;      // DOA4_NP_TEST_SLOW_FPS: the 600-frame window's sleeps (its line beside the window line)
   uint32_t adiag_lines = 0;
+  // output speed diagnostics (read-only telemetry, rex_audio_speed_stats): the 600-frame window's "aspeed:" line and
+  // the session's "aspeed total:" line at the session's end (every end route: Quit, EndOnline, Shutdown's online
+  // branch; AspeedTotal), from deltas of the SDK's cumulative counters
+  // aspeed_init: set (release) by the game thread once aspeed_base is filled; the end routes may run on another thread
+  std::atomic<bool> aspeed_init{false};
+  std::atomic<bool> aspeed_total_logged{false};  // AspeedTotal: once per session, whichever end route comes first
+  rex::audio::AudioSpeedStats aspeed_base{};  // at the session's first frame hook
+  rex::audio::AudioSpeedStats aspeed_prev{};  // at the last window line
 
   // writer thread
   std::thread writer;
@@ -681,6 +697,109 @@ void WriterLoop() {
   }
 }
 
+// Output speed diagnostics (rex_audio_speed_stats; read-only: nothing sent, hashed or written to guest memory). The
+// baseline is taken at the session's first frame hook, like adiag_init. The switch's value at that hook is logged
+// once per session ("aspeed switch:"; a flip during the session is the menu's "[doa4][UI]" line).
+void AspeedInit(State& s) {
+  if (s.aspeed_init.load(std::memory_order_relaxed)) return;
+  Log(std::string("aspeed switch: audio_follow_speed ") +
+      (rex::cvar::Query<bool>("audio_follow_speed") ? "true" : "false"));
+  rex_audio_speed_stats(&s.aspeed_base);
+  s.aspeed_prev = s.aspeed_base;
+  s.aspeed_init.store(true, std::memory_order_release);
+}
+
+// The text after "aspeed: frames A-B: " / "aspeed total: ", from the counters' change between `prev` and `now`:
+//   pops N silence S follow F, depth p5 X p50 Y min Z (of Q), ratio min R avg V below-1 K, rate avg P now P2,
+//   fades out O in I
+// depth p5 / p50: the smallest depth whose cumulative count reaches 5 % / 50 % of the pops (64 = 64 or more); min: the
+// lowest depth with a count; Q: the queue size. ratio min: the lowest ratio bin with a count, as 0.xx (1.00 = bin 51);
+// avg: the pops' mean ratio from the bins (a bin below 1 counts as its middle, 0.xx5); below-1: pops in bins 0-50.
+// rate avg: the production rate's mean over the follow pops ("-" without one); now: rex_audio_production_rate() read
+// here, so the rate shows with the switch off too. "-" for a value with no pops.
+std::string AspeedText(const rex::audio::AudioSpeedStats& now, const rex::audio::AudioSpeedStats& prev) {
+  const uint64_t pops = now.pops - prev.pops;
+  const uint64_t follow = now.follow_pops - prev.follow_pops;
+  uint64_t depth[65], ratio[52];
+  for (int i = 0; i < 65; ++i) depth[i] = now.depth_hist[i] - prev.depth_hist[i];
+  for (int i = 0; i < 52; ++i) ratio[i] = now.ratio_hist[i] - prev.ratio_hist[i];
+  const auto percentile = [&](double q) -> std::string {
+    uint64_t total = 0;
+    for (uint64_t c : depth) total += c;
+    if (!total) return "-";
+    const uint64_t need = std::max<uint64_t>(1, uint64_t(std::ceil(double(total) * q)));
+    uint64_t cum = 0;
+    for (int i = 0; i < 65; ++i) {
+      cum += depth[i];
+      if (cum >= need) return std::to_string(i);
+    }
+    return "64";
+  };
+  std::string depth_min = "-";
+  for (int i = 0; i < 65; ++i) {
+    if (depth[i]) {
+      depth_min = std::to_string(i);
+      break;
+    }
+  }
+  std::string ratio_min = "-";
+  uint64_t below = 0, counted = 0;
+  double ratio_sum = 0;
+  char buf[32];
+  for (int b = 0; b < 52; ++b) {
+    if (!ratio[b]) continue;
+    const double lo = b >= 51 ? 1.0 : 0.5 + b / 100.0;
+    if (ratio_min == "-") {
+      std::snprintf(buf, sizeof buf, "%.2f", lo);
+      ratio_min = buf;
+    }
+    if (b < 51) below += ratio[b];
+    counted += ratio[b];
+    ratio_sum += double(ratio[b]) * (b >= 51 ? 1.0 : lo + 0.005);
+  }
+  std::string ratio_avg = "-";
+  if (counted) {
+    std::snprintf(buf, sizeof buf, "%.3f", ratio_sum / double(counted));
+    ratio_avg = buf;
+  }
+  std::string rate_avg = "-";
+  if (follow) {
+    std::snprintf(buf, sizeof buf, "%.3f", (now.rate_sum - prev.rate_sum) / double(follow));
+    rate_avg = buf;
+  }
+  char line[400];
+  std::snprintf(line, sizeof line,
+                "pops %llu silence %llu follow %llu, depth p5 %s p50 %s min %s (of %u), ratio min %s avg %s below-1 %llu, "
+                "rate avg %s now %.3f, fades out %llu in %llu",
+                static_cast<unsigned long long>(pops), static_cast<unsigned long long>(now.silence - prev.silence),
+                static_cast<unsigned long long>(follow), percentile(0.05).c_str(), percentile(0.50).c_str(),
+                depth_min.c_str(), now.queue_frames, ratio_min.c_str(), ratio_avg.c_str(),
+                static_cast<unsigned long long>(below), rate_avg.c_str(), double(rex_audio_production_rate()),
+                static_cast<unsigned long long>(now.fades_out - prev.fades_out),
+                static_cast<unsigned long long>(now.fades_in - prev.fades_in));
+  return line;
+}
+
+// The 600-frame window's line (frames f - 599 to f), beside the window's timing line; then the window moves on.
+void AspeedWindowLine(State& s, uint32_t f) {
+  if (!s.aspeed_init.load(std::memory_order_relaxed)) return;
+  rex::audio::AudioSpeedStats now{};
+  rex_audio_speed_stats(&now);
+  Log("aspeed: frames " + std::to_string(f - 599) + "-" + std::to_string(f) + ": " + AspeedText(now, s.aspeed_prev));
+  s.aspeed_prev = now;
+}
+
+// The session's "aspeed total:" line (now - the first hook's baseline), once per session, from every end route: Quit
+// (record and replay, and Shutdown's non-online branch), EndOnline, and Shutdown's online branch when the game is
+// closed during a session. Nothing when no frame hook ran.
+void AspeedTotal(State& s) {
+  if (!s.aspeed_init.load(std::memory_order_acquire)) return;
+  if (s.aspeed_total_logged.exchange(true)) return;
+  rex::audio::AudioSpeedStats now{};
+  rex_audio_speed_stats(&now);
+  Log("aspeed total: " + AspeedText(now, s.aspeed_base));
+}
+
 void CloseFiles(State& s) {
   if (s.rec) std::fclose(s.rec), s.rec = nullptr;
   if (s.digest) std::fclose(s.digest), s.digest = nullptr;
@@ -697,6 +816,7 @@ void Quit(State& s, const std::string& why, bool ask_host = true) {
   s.quitting = true;
   Log(std::string("quit at frame ") + std::to_string(s.frame ? s.frame - 1 : 0) + ": " + why);
   LogDraws();  // the session's end (a record or replay run)
+  AspeedTotal(s);  // the output speed follower over the whole session (read-only telemetry)
   CloseFiles(s);
   det::Stop();
   g_active.store(false, std::memory_order_release);  // the hooks pass through from here on
@@ -1027,6 +1147,7 @@ void EndOnline(State& s, const live::FrameResult& r, bool at_hook, bool by_abort
   if (!r.why.empty()) Log("session end: " + std::string(live::EndText(r.end)) + " (" + r.why + ")");
   const uint32_t handed = s.ex ? s.ex->saves_filled() : 0;
   if (at_hook) LogNetStats(s, "at the end");
+  AspeedTotal(s);  // the output speed follower over the whole session (read-only telemetry; every end, hook or not)
   Log("session ended at frame " + std::to_string(f) + ": " + reason);
   Log("checksums handed to GekkoNet: " + std::to_string(handed));
   LogGeneratorSync(s);
@@ -1430,7 +1551,12 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
   // (4) the determinism boundary (R1: before any wait for the other side)
   const double d0 = Now(s);
   det::OnFrame(f, ctx, base);
-  const double det_us = Now(s) - d0;
+  // DOA4_NP_TEST_SLOW_FPS: the boundary ends with the switch's sleep; every reader below keeps it apart from the det
+  // time and the hook (fix round 1, F1), so a cost added elsewhere shows as a shorter sleep, not as a hidden one.
+  const det::BoundaryTimes boundary = det::LastBoundaryTimes();
+  const double slow_us = boundary.slow_fps_ms * 1000;
+  const double det_us = std::max(0.0, Now(s) - d0 - slow_us);
+  if (det::SlowFpsOn()) s.slow_window.Add(boundary.slow_fps_ms, boundary.slow_fps_late);
   // The third read (a guard; design section 6): a request found after det::OnFrame ends the session before step 5 (so a script's
   // quit of this frame is not acted on) and before step 6 hands this frame's checksum and input to the other PC.
   if (EndOnWorkerRequest(s, f)) return;
@@ -1485,10 +1611,11 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
   if (s.shot_every && f % s.shot_every == 0) shot = true;
   if (shot) Enqueue({Job::kShot, f, {}});
 
-  // (8) timing: online hook = the frame hook's time minus det, wait and pacer (net included; ruling F19)
+  // (8) timing: online hook = the frame hook's time minus det, wait and pacer (net included; ruling F19), and minus the
+  // slow-fps sleep
   const double t1 = Now(s);
   const double net = double(r.timing.net_us), wait = double(r.timing.wait_us), pacer = double(r.timing.pacer_us);
-  const double hook = std::max(0.0, t1 - t0 - det_us - wait - pacer), hash = h1 - h0;
+  const double hook = std::max(0.0, t1 - t0 - det_us - slow_us - wait - pacer), hash = h1 - h0;
   s.sum_det_us += det_us;
   s.max_det_us = std::max(s.max_det_us, det_us);
   s.sum_hook_us += hook;
@@ -1517,6 +1644,7 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
       s.adiag_init = true;
       s.adiag_fills = fills;
     }
+    AspeedInit(s);
     new_fills = fills - s.adiag_fills;
     s.adiag_fills = fills;
     s.adiag_window_fills += new_fills;
@@ -1524,19 +1652,28 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
     const double period_ms = s.last_frame_qpc ? (t0 - double(s.last_frame_qpc)) / 1000 : 0;
     if ((period_ms > 30 || new_fills) && s.adiag_lines < 4000) {
       ++s.adiag_lines;
-      const det::BoundaryTimes bt = det::LastBoundaryTimes();
-      char line[440];
+      const det::BoundaryTimes& bt = boundary;
+      // DOA4_NP_TEST_SLOW_FPS on: the sleeps on their own (the previous hook's, and this hook's at the end); off: the
+      // line is as before
+      char prev_slow[48] = "", this_slow[32] = "";
+      if (det::SlowFpsOn()) {
+        std::snprintf(prev_slow, sizeof prev_slow, ", previous slow %.1f", s.adiag_prev_slow_us / 1000);
+        std::snprintf(this_slow, sizeof this_slow, " | slow %.1f", slow_us / 1000);
+      }
+      char line[520];
       std::snprintf(line, sizeof(line),
-                    "adiag: frame %u period %.1f ms (game between hooks %.1f, previous hook %.1f) | this hook %.1f ms: "
+                    "adiag: frame %u period %.1f ms (game between hooks %.1f, previous hook %.1f%s) | this hook %.1f ms: "
                     "det %.1f (loader %.1f cri %.1f audio %.1f) wait %.1f net %.1f pacer %.1f | spin %u (%.1f ms, "
-                    "lr %08X) | out silence +%llu depth %u | vblank counter %08X",
-                    f, period_ms, std::max(0.0, period_ms - s.adiag_prev_hook_us / 1000), s.adiag_prev_hook_us / 1000,
-                    (t1 - t0) / 1000, det_us / 1000, bt.loader_ms, bt.cri_ms, bt.audio_ms, wait / 1000, net / 1000,
-                    pacer / 1000, bt.spin_steps, bt.spin_ms, bt.spin_lr, static_cast<unsigned long long>(new_fills),
-                    depth, rex::memory::load_and_swap<uint32_t>(base + 0x831A7AC0));
+                    "lr %08X) | out silence +%llu depth %u | vblank counter %08X%s",
+                    f, period_ms, std::max(0.0, period_ms - (s.adiag_prev_hook_us + s.adiag_prev_slow_us) / 1000),
+                    s.adiag_prev_hook_us / 1000, prev_slow, (t1 - t0 - slow_us) / 1000, det_us / 1000, bt.loader_ms,
+                    bt.cri_ms, bt.audio_ms, wait / 1000, net / 1000, pacer / 1000, bt.spin_steps, bt.spin_ms, bt.spin_lr,
+                    static_cast<unsigned long long>(new_fills), depth,
+                    rex::memory::load_and_swap<uint32_t>(base + 0x831A7AC0), this_slow);
       Log(line);
     }
-    s.adiag_prev_hook_us = t1 - t0;
+    s.adiag_prev_hook_us = t1 - t0 - slow_us;
+    s.adiag_prev_slow_us = slow_us;
   }
   // The trace row (np_trace.h): this frame's times and pads into the ring, an F8 request taken, and a file queued when
   // one is due. Guest memory is read only at base[kFightState]; nothing here is sent, hashed or written back.
@@ -1609,6 +1746,10 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
                   s.max_period_us / 1000, s.sum_net_us / 600, s.max_net_us, s.sum_wait_us / 600, s.max_wait_us,
                   s.sum_pacer_us / 600, unsigned(r.holds), s.sum_ahead / 600);
     Log(line);
+    if (det::SlowFpsOn()) {  // DOA4_NP_TEST_SLOW_FPS: the window's sleeps, which the line above leaves out
+      Log(s.slow_window.Line(f - 599, f));
+      s.slow_window.Reset();
+    }
     {
       char a[260];
       std::snprintf(a, sizeof a,
@@ -1621,6 +1762,7 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
       s.adiag_window_fills = 0;
       s.adiag_window_min_depth = UINT32_MAX;
     }
+    AspeedWindowLine(s, f);
     LogNetStats(s, "at frame " + std::to_string(f));
     // R10: the MXCSR control bits against the value at the session's start, logged once per change
     const uint32_t now_csr = _mm_getcsr() & 0xFFC0;
@@ -1709,7 +1851,11 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
   }
   const double d0 = Now(s);
   det::OnFrame(f, ctx, base);
-  const double det_us = Now(s) - d0;
+  // DOA4_NP_TEST_SLOW_FPS: the boundary's sleep stays out of the det time and the hook (fix round 1, F1)
+  const det::BoundaryTimes boundary = det::LastBoundaryTimes();
+  const double slow_us = boundary.slow_fps_ms * 1000;
+  const double det_us = std::max(0.0, Now(s) - d0 - slow_us);
+  if (det::SlowFpsOn()) s.slow_window.Add(boundary.slow_fps_ms, boundary.slow_fps_late);
   if (std::string cause; det::EndRequested(&cause)) {  // the second read (design 6): a request raised since the first ends the run here
     Quit(s, "lanes end request: " + cause);
     return;
@@ -1745,7 +1891,8 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
   // 4. Timing: hook cost (without the determinism layer's waits), hash cost,
   // the determinism layer (audio wait), frame period; 600-frame averages.
   const double t1 = Now(s);
-  const double hook = t1 - t0 - det_us, hash = h1 - h0;
+  const double hook = t1 - t0 - det_us - slow_us, hash = h1 - h0;
+  AspeedInit(s);  // the output speed diagnostics' baseline at the session's first frame hook
   s.sum_det_us += det_us;
   s.max_det_us = std::max(s.max_det_us, det_us);
   s.sum_hook_us += hook;
@@ -1767,6 +1914,11 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
                   s.sum_det_us / 600, s.max_det_us, s.sum_period_us / 600 / 1000,
                   600e6 / std::max(1.0, s.sum_period_us), s.max_period_us / 1000);
     Log(line);
+    if (det::SlowFpsOn()) {  // DOA4_NP_TEST_SLOW_FPS: the window's sleeps, which the line above leaves out
+      Log(s.slow_window.Line(f - 599, f));
+      s.slow_window.Reset();
+    }
+    AspeedWindowLine(s, f);
     s.window = 0;
     s.sum_hook_us = s.max_hook_us = s.sum_hash_us = s.max_hash_us = 0;
     s.sum_det_us = s.max_det_us = 0;
@@ -2340,6 +2492,7 @@ void Shutdown() {
       Event(s, UnixMs(), "session ended at frame " + std::to_string(f) + ": left");
       EndTrace(s);  // the end's trace file, before the writer stops below
       if (s.live) s.live->Close();
+      AspeedTotal(s);  // the output speed follower over the whole session (read-only telemetry)
       CloseFiles(s);
       det::Stop();
       g_active.store(false, std::memory_order_release);
