@@ -55,12 +55,14 @@ SetupDialog::SetupDialog(rex::ui::ImGuiDrawer* drawer, SetupHost host)
       host_(std::move(host)),
       flow_(MakeEffects()),
       test_(setup::ParseTestScript(std::getenv("DOA4_SETUP_TEST"))) {
-  if ((test_.active() || test_.doax2_active()) && host_.log) host_.log("test script active (DOA4_SETUP_TEST)");
+  if ((test_.active() || test_.doax2_active() || test_.doa2u_active()) && host_.log) {
+    host_.log("test script active (DOA4_SETUP_TEST)");
+  }
   if (host_.mode == SetupHost::Mode::kSuitsOffer && test_.active() && host_.log) {
     host_.log("test script: the DOA4 part is ignored in the suits offer");
   }
   if (host_.mode == SetupHost::Mode::kDoa2uOffer && (test_.active() || test_.doax2_active()) && host_.log) {
-    host_.log("test script: ignored in the DOA2U offer (it has no scripted steps)");
+    host_.log("test script: the DOA4 and DOAX2 parts are ignored in the DOA2U offer");
   }
   game_folder_ = host_.current;
 }
@@ -205,6 +207,25 @@ void SetupDialog::FinishDoa2uOffer(bool skip) {
 // The scripted run: choose, (for an image) change the target, extract. Stops
 // at the first refusal; the log says why.
 void SetupDialog::RunTestScript() {
+  // The DOA2U offer (5b fix 1): its doa2u= step presses one of the two buttons, through the buttons' own FinishDoa2uOffer.
+  // Without the step the offer waits, as for a player, and that is logged once.
+  if (host_.mode == SetupHost::Mode::kDoa2uOffer && host_.doa2u && (test_.active() || test_.doax2_active() ||
+                                                                     test_.doa2u_active())) {
+    if (test_doa2u_done_) return;
+    test_doa2u_done_ = true;
+    const std::optional<bool> skip = setup::Doa2uOfferPress(test_);
+    if (!skip) {
+      if (host_.log) host_.log("test: no doa2u= step: the DOA2U offer waits");
+    } else if (!*skip && host_.doa2u->source().empty()) {
+      if (host_.log) host_.log("test: doa2u=again: no saved source (the button is disabled): the DOA2U offer waits");
+    } else {
+      if (host_.log) {
+        host_.log(*skip ? "test: doa2u=skip: Start without DOA2U costumes" : "test: doa2u=again: Import the DOA2U costumes again");
+      }
+      FinishDoa2uOffer(*skip);
+    }
+    return;
+  }
   // The DOAX2 part first: in the first-run screen the source must be chosen before the DOA4 part ends (its done callback
   // starts the import when a source is chosen).
   if (host_.suits && test_.doax2_active()) {

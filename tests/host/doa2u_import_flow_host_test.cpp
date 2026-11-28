@@ -376,14 +376,20 @@ static void TestTexts() {
   CHECK(kDiscExtractBytes == 4387241984ull);
 }
 
+// 5b fix 1 (M6): the first input is `lobby` (KindOf == kLobby: no session and no DOA4_NP run), no longer `session`.
 static void TestDecideStartup() {
   g_row = "decide_startup";
-  for (int s = 0; s < 2; ++s) {
+  for (int l = 0; l < 2; ++l) {
     for (int p = 0; p < 2; ++p) {
-      for (int f = 0; f < 2; ++f) CHECK(DecideStartup(s, p, f).offer == (!s && p && !f));
+      for (int f = 0; f < 2; ++f) CHECK(DecideStartup(l, p, f).offer == (l && p && !f));
     }
   }
-  CHECK(DecideStartup(false, true, false).offer);
+  CHECK(DecideStartup(true, true, false).offer);
+  g_row = "decide_startup_match_process";  // a session, record or replay process with pending set: no offer
+  CHECK(!DecideStartup(false, true, false).offer);
+  g_row = "start_allowed_lobby_only";
+  CHECK(StartAllowed(true));
+  CHECK(!StartAllowed(false));
 }
 
 static void TestFormatMB() {

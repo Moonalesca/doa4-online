@@ -194,8 +194,12 @@ class DeadOrAlive4App : public rex::ReXApp {
                 // The DOA2U import never holds the start (one-pick N12): Start queues it until the swap at start has
                 // run (S3), and that runs after the resume below, which X2's import holds until it ends (OP6).
                 if (doa2u_flow_ && !doa2u_flow_->source().empty()) {
-                  REXLOG_INFO("[doa4][SETUP] DOA2U import: starting (it waits for the swap at start)");
-                  doa2u_flow_->Start(folder, UserData(), ExeFolder());
+                  if (doa4::doa2u_import::StartAllowed(Doa2uLobby())) {
+                    REXLOG_INFO("[doa4][SETUP] DOA2U import: starting (it waits for the swap at start)");
+                    doa2u_flow_->Start(folder, UserData(), ExeFolder());
+                  } else {
+                    REXLOG_INFO("[doa4][SETUP] DOA2U import: not started (not a lobby process)");
+                  }
                 }
                 if (suits_flow_ && !suits_flow_->source().empty()) {
                   // The dialog now shows the progress and, at the end, the result; its buttons (or an automatic start)
@@ -369,9 +373,17 @@ class DeadOrAlive4App : public rex::ReXApp {
 
   static std::filesystem::path ExeFolder() { return rex::filesystem::GetExecutableFolder(); }
 
-  // The start-up offer (one-pick spec 4.6; DecideStartup: no session, pending set, not the first run), after X2's (OP6).
+  // A lobby process (5b fix 1, M6): no session and no DOA4_NP record or replay run, by the rule kind_ uses. Computed here
+  // because OnFinalizePaths runs before kind_ is set (OnPostLoadXexImage). Every DOA2U Start and the offer read it.
+  bool Doa2uLobby() const {
+    const char* np_mode = std::getenv("DOA4_NP");
+    return doa4::colour_costumes::KindOf(session_.has_value(), np_mode ? np_mode : "") ==
+           doa4::colour_costumes::ProcessKind::kLobby;
+  }
+
+  // The start-up offer (one-pick spec 4.6; DecideStartup: a lobby process, pending set, not the first run), after X2's (OP6).
   bool Doa2uOfferDue() {
-    return drawer_ && doa4::doa2u_import::DecideStartup(session_.has_value(),
+    return drawer_ && doa4::doa2u_import::DecideStartup(Doa2uLobby(),
                                                         rex::cvar::Query<bool>("doa4_doa2u_import_pending"),
                                                         first_run_shown_)
                           .offer;
@@ -581,7 +593,9 @@ class DeadOrAlive4App : public rex::ReXApp {
     if (mode == doa4::SetupHost::Mode::kFirstRun || mode == doa4::SetupHost::Mode::kDoa2uOffer) {
       host.doa2u = EnsureDoa2uFlow();  // the DOA2U section or offer (the app's one flow, borrowed)
       host.doa2u_again = [this] {  // "Import the DOA2U costumes again": the saved source, in the background
-        if (doa2u_flow_) doa2u_flow_->Start(game_files_, UserData(), ExeFolder());
+        if (doa2u_flow_ && doa4::doa2u_import::StartAllowed(Doa2uLobby())) {
+          doa2u_flow_->Start(game_files_, UserData(), ExeFolder());
+        }
         ResumeFromSetup();
       };
       host.doa2u_skip = [this] {  // "Start without DOA2U costumes": pending cleared, not offered again
@@ -1248,7 +1262,7 @@ class DeadOrAlive4App : public rex::ReXApp {
   void StartDoa2uImportTestSeam() {
     const char* source = doa4::np::TestSwitch("DOA4_TEST_DOA2U_IMPORT");
     if (!source || !*source) return;
-    if (kind_ != doa4::colour_costumes::ProcessKind::kLobby) {
+    if (!doa4::doa2u_import::StartAllowed(Doa2uLobby())) {  // the rule kind_ uses, as every DOA2U Start (M6)
       REXLOG_INFO("[doa4][DOA2U-IMPORT] TEST SEAM: DOA4_TEST_DOA2U_IMPORT={} refused: not a lobby process", source);
       return;
     }
@@ -2154,6 +2168,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       return info;
     };
     host.doa2u_import = EnsureDoa2uFlow();  // the DOA2U section, after X2's (one-pick spec 4.6)
+    host.doa2u_lobby = Doa2uLobby();        // its Start only in a lobby process (5b fix 1, M6)
     host.doa2u_import_info = [this] { return Doa2uMenuInfo(); };  // read when used; the notes are computed once
     host.save_dir = SaveFolder();
     host.backup_root = BackupFolder();

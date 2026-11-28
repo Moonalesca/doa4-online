@@ -782,7 +782,19 @@ static void TestDoa2uExtrasGate() {
   Doa2uImportGate ok;
   ok.flow = true;
   ok.windows = true;
+  ok.lobby = true;
   CHECK_EQ(Doa2uImportDisabledWhy(ok), "");
+  // 5b fix 1 (M6): only in a lobby process; the default fails closed; a session's own text comes first
+  Doa2uImportGate match = ok;
+  match.lobby = false;
+  CHECK_EQ(Doa2uImportDisabledWhy(match), "Not in a record or replay run");
+  CHECK_EQ(Doa2uImportDisabledWhy(Doa2uImportGate{}), "no import in this build");
+  Doa2uImportGate dflt;
+  dflt.flow = true;
+  CHECK_EQ(Doa2uImportDisabledWhy(dflt), "Not in a record or replay run");
+  Doa2uImportGate in_session = match;
+  in_session.session_locked = true;
+  CHECK_EQ(Doa2uImportDisabledWhy(in_session), "Not during an online session");
   const In offline;  // no lobby: online play off
   Doa2uImportGate with_online = ok;
   with_online.online = &offline;

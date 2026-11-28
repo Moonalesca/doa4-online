@@ -11,6 +11,8 @@
 //                               in the start-up offer the import starts at once
 //   doax2=skip                  no swimsuits: the first-run section is left alone, the offer's
 //                               "Start without swimsuits" is pressed
+//   doa2u=again|skip            the DOA2U start-up offer: "Import the DOA2U costumes again" (with a saved source) or
+//                               "Start without DOA2U costumes" is pressed; without it the offer waits (logged)
 // A scripted import's result screen is left with "Start the game". Each step is logged with [doa4][SETUP].
 
 #pragma once
@@ -100,6 +102,7 @@ class SetupDialog : public rex::ui::ImGuiDialog {
   setup::TestScript test_;
   bool test_started_ = false, test_extract_started_ = false;
   bool test_doax2_chosen_ = false, test_doax2_done_ = false;
+  bool test_doa2u_done_ = false;  // the DOA2U offer's doa2u= step was taken (or its absence logged), once
   std::filesystem::path game_folder_;  // the folder the DOA4 part ended with (kFirstRun), or host_.current (kSuitsOffer)
   bool suits_seen_ = false;            // the import has left kChoose after the DOA4 part: the section stays on screen (not "Starting...")
   bool suits_result_logged_ = false, finish_requested_ = false;

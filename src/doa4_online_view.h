@@ -79,13 +79,16 @@ struct Doa2uImportGate {
   bool vanilla = false;         // vanilla::Running()
   bool session_locked = false;  // LockedInSession(Control::kExtras, SessionLocked())
   const In* online = nullptr;   // the Online tab's In (MenuHost::online.state); null: no online state
+  bool lobby = false;           // a lobby process (doa2u_import::StartAllowed; 5b fix 1, M6); false fails closed
 };
+inline constexpr const char* kDoa2uNotLobbyText = "Not in a record or replay run";
 // vanilla::kOffText, which doa4_menu.cpp static_asserts equal (doa4_vanilla.h is not for this pure file).
 inline constexpr const char* kDoa2uVanillaText = "off: vanilla mode";
 // "" = enabled; else the text under the disabled buttons. The first that holds, in this order: no flow ("no import in this
 // build"), not Windows (doa2u_import::kUnsupportedLine), busy (doa2u_import::kBusyText), vanilla (kDoa2uVanillaText),
 // session_locked (kLockedText), online play on (!Describe(*online).suits_import_enabled: "online play is on: disconnect
-// first"). SuitsImportEnabled's texts and order, with non-Windows second: on Linux no other answer could change it.
+// first"), then not a lobby process (kDoa2uNotLobbyText: a record or replay run; a session already gave kLockedText).
+// SuitsImportEnabled's texts and order, with non-Windows second: on Linux no other answer could change it.
 std::string Doa2uImportDisabledWhy(const Doa2uImportGate& gate);
 
 // The one notion of "locked": this process is in a session, or its lobby is Starting / Restarting into one (the

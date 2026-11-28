@@ -11,6 +11,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -105,14 +106,21 @@ class Flow {
 // swimsuit source: a folder or an image) or "doax2=skip" (no swimsuits). Unset or
 // malformed: nothing set. active() means the DOA4 part is scripted; doax2_active() the
 // DOAX2 part, so "doax2=skip" alone is a valid script for the start-up offer.
+// "doa2u=again" or "doa2u=skip" (one-pick Task 5b fix 1) presses one of the DOA2U start-up offer's two buttons; any other
+// doa2u= value is malformed.
 struct TestScript {
   std::optional<std::filesystem::path> folder, iso, target;
   std::optional<std::filesystem::path> doax2;  // "doax2=<path>"
   bool doax2_skip = false;                     // "doax2=skip"
+  enum class Doa2u : uint8_t { kNone, kAgain, kSkip } doa2u = Doa2u::kNone;  // "doa2u=again|skip"
   bool active() const { return folder.has_value() || (iso.has_value() && target.has_value()); }
   bool doax2_active() const { return doax2.has_value() || doax2_skip; }
+  bool doa2u_active() const { return doa2u != Doa2u::kNone; }
 };
 TestScript ParseTestScript(const char* value);
+// The DOA2U offer's scripted press, as SetupDialog::FinishDoa2uOffer(skip) takes it: nullopt = no doa2u= step (the offer
+// waits); false = "Import the DOA2U costumes again"; true = "Start without DOA2U costumes".
+std::optional<bool> Doa2uOfferPress(const TestScript& script);
 
 // "7.5 GB" (GiB, one decimal).
 std::string FormatGB(uint64_t bytes);

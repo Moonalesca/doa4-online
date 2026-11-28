@@ -197,6 +197,7 @@ std::string Doa2uImportDisabledWhy(const Doa2uImportGate& g) {
   if (g.vanilla) return kDoa2uVanillaText;
   if (g.session_locked) return kLockedText;
   if (g.online && !Describe(*g.online).suits_import_enabled) return "online play is on: disconnect first";
+  if (!g.lobby) return kDoa2uNotLobbyText;  // StartAllowed's rule (the view links no flow code)
   return {};
 }
 

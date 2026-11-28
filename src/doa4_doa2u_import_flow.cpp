@@ -43,8 +43,11 @@ struct Run {
   bool abandoned = false;    // under m: Shutdown gave up waiting; the worker calls post no more (the app may be gone)
   std::shared_ptr<Job> job;  // under m: the running child (Shutdown kills it)
   // Every site that takes m: FlowBridge::Post (the post enqueue), Work (finished), Body (job set and reset) on the
-  // worker, and Shutdown on the UI thread, which releases m while it waits on cv. None waits for the UI thread while
-  // holding m, and post is a non-blocking enqueue.
+  // worker, and Shutdown on the UI thread, which releases m while it waits on cv. None waits for the UI thread to run
+  // anything while holding m: post only queues (on Win32 CallInUIThread retries PostMessage while the queue is full, a
+  // wait for room in the queue, not for the UI thread).
+  // Residual: Shutdown's own wait to take m sits outside its bound; it waits only while a post holds m, which is long
+  // only when the UI message queue is full.
 };
 
 namespace {
@@ -532,9 +535,11 @@ std::string ReimportNote(const fs::path& user_data, const fs::path& exe_folder) 
   return {};
 }
 
-StartupDoa2u DecideStartup(bool session, bool pending, bool first_run_shown) {
-  return {!session && pending && !first_run_shown};
+StartupDoa2u DecideStartup(bool lobby, bool pending, bool first_run_shown) {
+  return {lobby && pending && !first_run_shown};
 }
+
+bool StartAllowed(bool lobby) { return lobby; }
 
 // ---- Flow --------------------------------------------------------------------------------------------------------------
 Flow::Flow(Effects effects) : fx_(std::move(effects)), token_(std::make_shared<Token>()) { token_->flow = this; }

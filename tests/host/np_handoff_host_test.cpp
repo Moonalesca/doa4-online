@@ -2758,13 +2758,15 @@ static void TestSdkNames(const std::string& sdk_src, const std::string& port_src
   g_ctx.clear();
   CHECK(port.size() == port_expected.size());
 
-  // Task 5: every test switch named DOA4_SUITS_* or DOA4_BUST_* (Part B) in the port is classified. One that changes guest
+  // Task 5: every test switch named DOA4_SUITS_*, DOA4_BUST_* (Part B) or DOA4_TEST_DOA2U_* (one-pick 5b) in the port is
+  // classified. One that changes guest
   // state goes through np::TestSwitch, so in a session it counts only with DOA4_NP_TEST_DIR set: a player's environment cannot
   // fork one peer. One read by a bare getenv must be on the list of switches that only log or take a picture.
   {
     static const std::set<std::string> kGuarded = {"DOA4_SUITS_NATIVE_CLOTH_BUDGET", "DOA4_SUITS_NO_FUR_GUARD", "DOA4_SUITS_SCENE",
                                                    "DOA4_SUITS_BUST_FLIP_S", "DOA4_SUITS_IMPORT_TEST",
-                                                   "DOA4_BUST_AGE_MAX"};  // the retail strongest ratio: the poses it writes are guest state
+                                                   "DOA4_BUST_AGE_MAX",  // the retail strongest ratio: the poses it writes are guest state
+                                                   "DOA4_TEST_DOA2U_IMPORT"};  // one-pick Task 5b: starts an import (writes N and M)
     static const std::set<std::string> kHarmless = {"DOA4_SUITS_COUNT_TRACE", "DOA4_SUITS_LABEL_TRACE", "DOA4_SUITS_TATAMI_TRACE",
                                                     "DOA4_SUITS_COMPLETE_TRACE", "DOA4_SUITS_PIN_TRACE", "DOA4_SUITS_CLOTH_TRACE",
                                                     "DOA4_SUITS_PHOTOS"};
@@ -2779,7 +2781,7 @@ static void TestSdkNames(const std::string& sdk_src, const std::string& port_src
       std::ifstream in(it->path(), std::ios::binary);
       const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
       const auto collect = [&](const std::string& call, std::set<std::string>* into) {
-        for (const char* prefix : {"DOA4_SUITS_", "DOA4_BUST_"}) {
+        for (const char* prefix : {"DOA4_SUITS_", "DOA4_BUST_", "DOA4_TEST_DOA2U_"}) {
           const std::string key = call + "(\"" + prefix;
           for (size_t at = text.find(key); at != std::string::npos; at = text.find(key, at + 1)) {
             const size_t name = at + call.size() + 2;

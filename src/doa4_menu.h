@@ -114,6 +114,7 @@ struct MenuHost {
   // The DOA2U one-pick import (one-pick plan Task 5b): the app's one flow, shared with the start-up screens; borrowed as
   // suits_import is (the app shuts it down after this menu). Null: no DOA2U section.
   doa2u_import::Flow* doa2u_import = nullptr;
+  bool doa2u_lobby = false;  // a lobby process (the app's Doa2uLobby): the section's Start is made only there (M6)
   // Answered by the app when asked: the folders Flow::Start takes, and the two notes, computed once after the swap at start
   // (why the finished import could not be put in place; the older-importer note, doa2u_import::ReimportNote). "" for none.
   struct Doa2uImportInfo {

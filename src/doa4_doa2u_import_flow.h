@@ -284,7 +284,12 @@ std::string ReimportNote(const std::filesystem::path& user_data, const std::file
 struct StartupDoa2u {
   bool offer;
 };
-// offer = !session && pending && !first_run_shown (suits_import::DecideStartup's twin).
-StartupDoa2u DecideStartup(bool session, bool pending, bool first_run_shown);
+// offer = lobby && pending && !first_run_shown: suits_import::DecideStartup's twin, with `lobby` in place of !session
+// (5b fix 1, M6): colour_costumes::KindOf(session, DOA4_NP) == kLobby, so neither a session process nor a DOA4_NP record
+// or replay run gets the offer.
+StartupDoa2u DecideStartup(bool lobby, bool pending, bool first_run_shown);
+// Every DOA2U Start (the offer's, the first-run screen's, Extras' and the test seam's) is made only in a lobby process
+// (5b fix 1, M6): the swap flag is set in every process, so a Start in a match process would run there.
+bool StartAllowed(bool lobby);
 
 }  // namespace doa4::doa2u_import

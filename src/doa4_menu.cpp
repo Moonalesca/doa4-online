@@ -1063,6 +1063,7 @@ bool MenuDialog::Doa2uImportEnabled(std::string* why) const {
   std::optional<online_view::In> in;
   if (host_.online.state) in = host_.online.state(false);
   gate.online = in ? &*in : nullptr;
+  gate.lobby = host_.doa2u_lobby;
   const std::string reason = online_view::Doa2uImportDisabledWhy(gate);
   if (why) *why = reason;
   return reason.empty();

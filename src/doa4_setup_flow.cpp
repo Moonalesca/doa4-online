@@ -50,11 +50,25 @@ TestScript ParseTestScript(const char* value) {
       } else {
         script.doax2 = path;
       }
+    } else if (key == "doa2u") {
+      const std::string_view v = item.substr(eq + 1);
+      if (v == "again") {
+        script.doa2u = TestScript::Doa2u::kAgain;
+      } else if (v == "skip") {
+        script.doa2u = TestScript::Doa2u::kSkip;
+      } else {
+        return {};
+      }
     } else {
       return {};
     }
   }
   return script;
+}
+
+std::optional<bool> Doa2uOfferPress(const TestScript& script) {
+  if (script.doa2u == TestScript::Doa2u::kNone) return std::nullopt;
+  return script.doa2u == TestScript::Doa2u::kSkip;
 }
 
 std::string VerdictMessage(Verdict verdict, bool image) {
