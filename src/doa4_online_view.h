@@ -27,6 +27,7 @@ struct In {
   bool restart_pending = false;  // updater::RestartPending(): this process swapped a release in
   bool suits_import_busy = false;       // the Esc menu's swimsuit import runs
   bool suits_restart_pending = false;   // an Esc import changed the swimsuit folder: latched until the next start
+  bool doa2u_import_busy = false;       // the app's DOA2U import runs or waits for the swap (doa2u_import::Flow::busy)
 };
 
 struct View {
@@ -55,11 +56,37 @@ struct View {
   bool suits_import_enabled = false;
 };
 
-// join_host_note texts for the swimsuit import (the note order is kRestartText, kSuitsRestartText, kBusyText, kSuitsBusyText).
+// join_host_note texts for the swimsuit import (the note order is kRestartText, kSuitsRestartText, kBusyText, kSuitsBusyText,
+// then the DOA2U import's doa2u_import::kBusyText).
 inline constexpr const char* kSuitsRestartText = "Restart the game to use the new swimsuits online.";
 inline constexpr const char* kSuitsBusyText = "The swimsuits are being imported.";
 
 View Describe(const In& in);
+
+// The relaunch lock (one-pick spec 11.1, plan-check S9 and N11): a route that ends this lobby process to start its
+// replacement is refused while the DOA2U import is busy, so a relaunch never kills it. MenuDialog::Restart (every
+// "Restart now" button, the update's Restart, the test action "restart") reads it; the relaunch into a session is locked
+// by join_host_enabled (Describe). True = refused: *status (may be null) gets doa2u_import::kBusyText and `log` (may be
+// empty) gets "[doa4][DOA2U-IMPORT] refused <action>: the import is busy".
+bool RefuseRelaunch(bool doa2u_import_busy, std::string_view action, std::string* status,
+                    const std::function<void(const std::string&)>& log);
+
+// The Esc menu's DOA2U section (plan-check N11, spec 4.6): MenuDialog::SuitsImportEnabled's rules, plus non-Windows.
+struct Doa2uImportGate {
+  bool flow = false;            // the app's DOA2U Flow exists (MenuHost::doa2u_import)
+  bool windows = true;          // doa2u_import::kWindows
+  bool busy = false;            // that Flow is busy
+  bool vanilla = false;         // vanilla::Running()
+  bool session_locked = false;  // LockedInSession(Control::kExtras, SessionLocked())
+  const In* online = nullptr;   // the Online tab's In (MenuHost::online.state); null: no online state
+};
+// vanilla::kOffText, which doa4_menu.cpp static_asserts equal (doa4_vanilla.h is not for this pure file).
+inline constexpr const char* kDoa2uVanillaText = "off: vanilla mode";
+// "" = enabled; else the text under the disabled buttons. The first that holds, in this order: no flow ("no import in this
+// build"), not Windows (doa2u_import::kUnsupportedLine), busy (doa2u_import::kBusyText), vanilla (kDoa2uVanillaText),
+// session_locked (kLockedText), online play on (!Describe(*online).suits_import_enabled: "online play is on: disconnect
+// first"). SuitsImportEnabled's texts and order, with non-Windows second: on Linux no other answer could change it.
+std::string Doa2uImportDisabledWhy(const Doa2uImportGate& gate);
 
 // The one notion of "locked": this process is in a session, or its lobby is Starting / Restarting into one (the
 // host pressed Start, the joiner accepted: the games are about to restart). The seven controls below and the input delay

@@ -146,13 +146,17 @@ struct Effects {
   std::function<std::optional<std::filesystem::path>(const std::filesystem::path&)> pick_iso, pick_folder;
   // The worker calls start_job, extract_disc (and the two callbacks it gives it) and post. After a Shutdown that
   // returned false it calls post no more (Run::abandoned); start_job and extract_disc may still be inside a call or
-  // reach one call more, so neither may capture the app (StartChildJob and a lambda calling ExtractDoa2uFiles capture
-  // nothing).
+  // reach one call more, and the Job that start_job returned is still used (running, exit_code, Kill, log_path) until
+  // the worker ends. So neither function nor the Job may capture or point into the app or anything it owns
+  // (StartChildJob, whose ChildJob holds only its own handles, and a lambda calling ExtractDoa2uFiles capture nothing).
   StartJobFn start_job;                                   // empty: kFailed
   ExtractFn extract_disc;                                 // empty: an image source is kFailed
   std::function<void(std::function<void()>)> run_async;   // runs the worker on another thread; empty: kFailed
-  // Back to the UI thread: a non-blocking enqueue, called with the Run's mutex held (it must never wait for the UI
-  // thread, and a callable it runs inline must not call Shutdown).
+  // Back to the UI thread. Called with the Run's mutex held, so it must never wait for the UI thread to run anything
+  // (CallInUIThread queues; on Win32 it retries PostMessage while the queue is full, a wait for room in the queue, not
+  // for the UI thread), and a callable it runs inline must not call Shutdown. The callable it queues may run after
+  // Shutdown: it may hold what the Flow gave it (its token), never the app (the X2 menu flow's [this, fn] wrapper is not
+  // a model here).
   std::function<void(std::function<void()>)> post;
   // Each returns an error text, "" when saved.
   std::function<std::string(bool)> save_pending;                        // doa4_doa2u_import_pending

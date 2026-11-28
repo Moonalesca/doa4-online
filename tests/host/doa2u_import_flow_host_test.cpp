@@ -5,6 +5,8 @@
 // extract (doa4_doa2u_import_disc.cpp) is not linked: only its DiscResult type is used.
 // Every FAIL line names its row. Last line: "PASSED: N checks, 0 failures" or "FAILED: N checks, M failures".
 
+#define _CRT_SECURE_NO_WARNINGS  // getenv without the MSVC deprecation note
+
 #include "../../src/doa4_doa2u_import_flow.h"
 
 #include <atomic>

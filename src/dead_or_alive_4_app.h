@@ -85,6 +85,7 @@
 #include "doa4_archive_grow.h"
 #include "doa4_file_rows.h"
 #include "doa2u_runtime.h"
+#include "doa4_doa2u_import_flow.h"
 #include "doa4_doa2u_import_swap.h"
 #include "doa4_doa2u_select.h"
 #include "doa4_library.h"
@@ -166,8 +167,12 @@ class DeadOrAlive4App : public rex::ReXApp {
                          .offer) {
         REXLOG_INFO("[doa4][SETUP] setup screen: suits offer");
         BeginStartupSuits(doa4::suits_import::Mode::kStartOffer);
-        setup_resume_ = [this, paths, resume] { resume(paths); };
+        setup_resume_ = [this, paths, resume] { OfferDoa2uOrResume(paths, resume); };  // OP6: the DOA2U offer after X2's
         OpenSetup(doa4::SetupHost::Mode::kSuitsOffer, "", nullptr);
+        return std::nullopt;
+      }
+      if (Doa2uOfferDue()) {  // a DOA2U import that did not finish last time (one-pick spec 4.6)
+        OpenDoa2uOffer(paths, resume);
         return std::nullopt;
       }
       return paths;
@@ -186,6 +191,12 @@ class DeadOrAlive4App : public rex::ReXApp {
                 rex::PathConfig paths = defaults;
                 paths.game_data_root = folder;
                 setup_resume_ = [this, paths, resume] { resume(paths); };
+                // The DOA2U import never holds the start (one-pick N12): Start queues it until the swap at start has
+                // run (S3), and that runs after the resume below, which X2's import holds until it ends (OP6).
+                if (doa2u_flow_ && !doa2u_flow_->source().empty()) {
+                  REXLOG_INFO("[doa4][SETUP] DOA2U import: starting (it waits for the swap at start)");
+                  doa2u_flow_->Start(folder, UserData(), ExeFolder());
+                }
                 if (suits_flow_ && !suits_flow_->source().empty()) {
                   // The dialog now shows the progress and, at the end, the result; its buttons (or an automatic start)
                   // call ResumeFromSetup.
@@ -313,6 +324,112 @@ class DeadOrAlive4App : public rex::ReXApp {
     if (!game_files_.empty()) return game_files_;
     rex::Runtime* rt = runtime();
     return rt ? std::filesystem::absolute(rt->game_data_root()) : std::filesystem::path();
+  }
+
+  // ---- The DOA2U one-pick import (one-pick plan Task 5; doa4_doa2u_import_flow.h) ------------------------------------
+  // One Flow, owned by the app and shared by the first-run screen, the start-up offer and the Esc menu's Extras tab (spec
+  // 11c: closing a screen never touches it), and its one worker thread. Created at the first use by any of them. It ends
+  // on the UI thread at shutdown, after the menu (EndDoa2uImport, beside EndMenuSuits): Shutdown, then the worker joined or
+  // detached, then the Flow destroyed. UiTick calls Tick, which launches a Start queued until the swap at start (S3).
+  doa4::doa2u_import::Flow* EnsureDoa2uFlow() {
+    if (doa2u_flow_) return doa2u_flow_.get();
+    doa4::doa2u_import::Effects fx;
+    fx.pick_iso = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
+      return doa4::setup::PickIsoFile(OwnerWindow(), start);
+    };
+    fx.pick_folder = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
+      return doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the DOA2U folder");
+    };
+    // A worker left running by a Shutdown that timed out may still call these two (5a fix round 1): they capture nothing.
+    fx.start_job = doa4::doa2u_import::StartChildJob;
+    fx.extract_disc = [](const std::filesystem::path& image, const std::filesystem::path& target,
+                         std::function<bool()> cancelled, std::function<void(uint64_t, uint64_t)> progress) {
+      return doa4::doa2u_import::ExtractDoa2uFiles(image, target, std::move(cancelled), std::move(progress));
+    };
+    fx.run_async = [this](std::function<void()> work) {
+      // Never over a joinable thread: a Start runs only from kChoose or kResult, so the previous worker has posted its
+      // result and is ending; the join waits for that.
+      if (doa2u_worker_.joinable()) doa2u_worker_.join();
+      doa2u_worker_ = std::thread(std::move(work));
+    };
+    // The callable queued is the Flow's own (it holds only the Flow's token): nothing of the app is added to it, since a
+    // callable queued before Shutdown may run after the Flow is gone (5a re-review N2; not the X2 menu's [this, fn] wrapper).
+    fx.post = [this](std::function<void()> fn) { app_context().CallInUIThread(std::move(fn)); };
+    fx.save_pending = [this](bool pending) { return SaveDoa2uImportPending(pending); };
+    fx.save_source = [this](const std::filesystem::path& source) { return SaveDoa2uSource(source); };
+    fx.swap_done = [this] { return doa2u_swap_done_.load(); };
+    fx.log = [](const std::string& line) { REXLOG_INFO("[doa4][DOA2U-IMPORT] {}", line); };
+    doa2u_flow_ = std::make_unique<doa4::doa2u_import::Flow>(std::move(fx));
+    return doa2u_flow_.get();
+  }
+
+  // What every relaunch lock reads (In::doa2u_import_busy; MenuHost::doa2u_import through online_view::RefuseRelaunch).
+  // kQueued counts: a queued Start launches later in this process.
+  bool Doa2uImportBusy() const { return doa2u_flow_ && doa2u_flow_->busy(); }
+
+  static std::filesystem::path ExeFolder() { return rex::filesystem::GetExecutableFolder(); }
+
+  // The start-up offer (one-pick spec 4.6; DecideStartup: no session, pending set, not the first run), after X2's (OP6).
+  bool Doa2uOfferDue() {
+    return drawer_ && doa4::doa2u_import::DecideStartup(session_.has_value(),
+                                                        rex::cvar::Query<bool>("doa4_doa2u_import_pending"),
+                                                        first_run_shown_)
+                          .offer;
+  }
+  void OpenDoa2uOffer(const rex::PathConfig& paths, const std::function<void(rex::PathConfig)>& resume) {
+    REXLOG_INFO("[doa4][SETUP] setup screen: DOA2U offer");
+    // "Import the DOA2U costumes again" uses the saved source (doa4_doa2u_source); the screen shows it.
+    EnsureDoa2uFlow()->SetSource(doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_doa2u_source")));
+    setup_resume_ = [this, paths, resume] { resume(paths); };
+    OpenSetup(doa4::SetupHost::Mode::kDoa2uOffer, "", nullptr);
+  }
+  // X2's offer ended (ResumeFromSetup has closed its screen): the DOA2U offer when it is due, else the start goes on.
+  void OfferDoa2uOrResume(const rex::PathConfig& paths, const std::function<void(rex::PathConfig)>& resume) {
+    if (Doa2uOfferDue()) {
+      OpenDoa2uOffer(paths, resume);
+    } else {
+      resume(paths);
+    }
+  }
+
+  // Game exit (plan-check S10; OnShutdown, after EndMenuSuits). The shutdown watchdog (doa4_app_hooks.cpp, armed at the top
+  // of OnShutdown) ends the process 5 s after it was armed. This bound, plus the one X2 join that can be busy with it
+  // (EndStartupSuits or EndMenuSuits: the start-up flow is gone before the menu's exists), stays well under that: 1.5 s
+  // here + about 1.05 s for X2 (its cancel is looked at between 4 MiB reads, with CancelSynchronousIo every 10 ms, its rename
+  // retries take about a second, and its waiter polls every 50 ms) = about 2.55 s. A Shutdown that ends the child returns
+  // within one poll (250 ms); only a disc extract blocked in a read uses the whole bound, and its worker is then detached.
+  static constexpr std::chrono::milliseconds kDoa2uShutdownBound{1500};
+  void EndDoa2uImport() {
+    if (!doa2u_flow_) return;
+    const bool busy = doa2u_flow_->busy();
+    if (busy) REXLOG_INFO("[doa4][DOA2U-IMPORT] import busy at shutdown: cancelling");
+    const bool ended = doa2u_flow_->Shutdown(kDoa2uShutdownBound);
+    if (doa2u_worker_.joinable()) {
+      if (ended) {
+        doa2u_worker_.join();
+      } else {  // blocked in a read: it posts nothing more (Shutdown marked its run abandoned); the Job Object ends the child
+        doa2u_worker_.detach();
+        REXLOG_WARN("[doa4][DOA2U-IMPORT] the import's worker did not end within {} ms: detached",
+                    kDoa2uShutdownBound.count());
+      }
+    }
+    doa2u_flow_.reset();
+    if (busy) REXLOG_INFO("[doa4][DOA2U-IMPORT] import stopped at shutdown (pending stays set: the next start offers it)");
+  }
+
+  // The Extras notes (5a M8): computed once, at the first ask after the swap at start has run (ReimportNote reads two
+  // files), never per frame. Before the swap has run, none: doa2u_swap_problem_ is read only after doa2u_swap_done_.
+  doa4::MenuHost::Doa2uImportInfo Doa2uMenuInfo() {
+    if (!doa2u_notes_ready_ && doa2u_swap_done_.load()) {
+      doa2u_notes_ready_ = true;
+      doa2u_info_.swap_problem = doa2u_swap_problem_;
+      doa2u_info_.reimport_note = doa4::doa2u_import::ReimportNote(user_data_, ExeFolder());
+    }
+    doa4::MenuHost::Doa2uImportInfo info = doa2u_info_;
+    info.game_root = SuitsGameRoot();
+    info.user_data = user_data_;  // the resolved folder (OnFinalizePaths); empty until then, as the X2 section's
+    info.exe_folder = ExeFolder();
+    return info;
   }
 
   // The start-up section is over (UI thread, after a frame): close the screen, end the import flow, resume the start.
@@ -461,6 +578,17 @@ class DeadOrAlive4App : public rex::ReXApp {
         ResumeFromSetup();
       };
     }
+    if (mode == doa4::SetupHost::Mode::kFirstRun || mode == doa4::SetupHost::Mode::kDoa2uOffer) {
+      host.doa2u = EnsureDoa2uFlow();  // the DOA2U section or offer (the app's one flow, borrowed)
+      host.doa2u_again = [this] {  // "Import the DOA2U costumes again": the saved source, in the background
+        if (doa2u_flow_) doa2u_flow_->Start(game_files_, UserData(), ExeFolder());
+        ResumeFromSetup();
+      };
+      host.doa2u_skip = [this] {  // "Start without DOA2U costumes": pending cleared, not offered again
+        SaveDoa2uImportPending(false);
+        ResumeFromSetup();
+      };
+    }
     setup_open_.store(true, std::memory_order_release);
     setup_ = std::make_unique<doa4::SetupDialog>(drawer_, std::move(host));
     StartSetupTestTick();
@@ -496,6 +624,32 @@ class DeadOrAlive4App : public rex::ReXApp {
       REXLOG_INFO("[doa4][SUITS] saved doa4_suits_import_pending = {}", pending ? "true" : "false");
     } else {
       REXLOG_WARN("[doa4][SUITS] could not save doa4_suits_import_pending ({})", error);
+    }
+    return error;
+  }
+
+  // The DOA2U import's two settings (one-pick spec 4.6), saved like doa4_suits_import_pending: the Flow's save_pending and
+  // save_source effects, and the offer's "Start without DOA2U costumes". The source is saved with forward slashes, as
+  // doa4_game_files is (SaveGameFiles says why).
+  std::string SaveDoa2uImportPending(bool pending) {
+    const std::string error =
+        doa4::SaveTomlKey(ConfigPath(), "doa4_doa2u_import_pending", pending ? "true" : "false");
+    if (error.empty()) {
+      rex::cvar::SetFlagByName("doa4_doa2u_import_pending", pending ? "true" : "false");
+      REXLOG_INFO("[doa4][DOA2U-IMPORT] saved doa4_doa2u_import_pending = {}", pending ? "true" : "false");
+    } else {
+      REXLOG_WARN("[doa4][DOA2U-IMPORT] could not save doa4_doa2u_import_pending ({})", error);
+    }
+    return error;
+  }
+  std::string SaveDoa2uSource(const std::filesystem::path& source) {
+    const std::string text = doa4::Utf8Generic(source);
+    const std::string error = doa4::SaveTomlKey(ConfigPath(), "doa4_doa2u_source", doa4::TomlString(text));
+    if (error.empty()) {
+      rex::cvar::SetFlagByName("doa4_doa2u_source", text);
+      REXLOG_INFO("[doa4][DOA2U-IMPORT] saved doa4_doa2u_source = {}", text);
+    } else {
+      REXLOG_WARN("[doa4][DOA2U-IMPORT] could not save doa4_doa2u_source ({})", error);
     }
     return error;
   }
@@ -702,6 +856,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     MountDiscRoot();
     MountCacheDevice();
     SetUpTitleWord();  // after the mounts, before any guest code runs: the game reads spr.afs and sheet 3's sprite records
+    StartDoa2uImportTestSeam();  // before SetUpSuits: its Start waits for the DOA2U swap there (DOA4_TEST_DOA2U_IMPORT only)
     SetUpSuits();      // after the mounts and SetUpExtras (OnPostLoadXexImage), before any guest code runs
     doa4_file_readers_log("start-up");  // the readers' counts (0 before guest code) and the installed second table
     StartThreadSnapshotter();
@@ -1084,6 +1239,28 @@ class DeadOrAlive4App : public rex::ReXApp {
     return r;
   }
 
+  // ---- the DOA2U import's test seam (one-pick plan Task 5b; inert unless set, one log line when used) ----
+  //   DOA4_TEST_DOA2U_IMPORT=<source>  in a lobby process, at start: the Extras import from that folder or disc image (an
+  //                                    ASCII path, as DOA4_SUITS_IMPORT_TEST), as choosing it and pressing Import would.
+  // Read through np::TestSwitch, as DOA4_SUITS_IMPORT_TEST is: nothing in an online session without DOA4_NP_TEST_DIR, and
+  // refused in a record or replay run. OnPostSetup calls it before SetUpSuits, so the Start is queued and the first UiTick
+  // after the swap at start launches it (S3 in the game).
+  void StartDoa2uImportTestSeam() {
+    const char* source = doa4::np::TestSwitch("DOA4_TEST_DOA2U_IMPORT");
+    if (!source || !*source) return;
+    if (kind_ != doa4::colour_costumes::ProcessKind::kLobby) {
+      REXLOG_INFO("[doa4][DOA2U-IMPORT] TEST SEAM: DOA4_TEST_DOA2U_IMPORT={} refused: not a lobby process", source);
+      return;
+    }
+    doa4::doa2u_import::Flow* flow = EnsureDoa2uFlow();
+    flow->SetSource(std::filesystem::path(source));
+    const bool started = flow->Start(SuitsGameRoot(), UserData(), ExeFolder());
+    REXLOG_INFO("[doa4][DOA2U-IMPORT] TEST SEAM: DOA4_TEST_DOA2U_IMPORT={}: {}", source,
+                !started ? "refused: " + flow->refusal()
+                : flow->stage() == doa4::doa2u_import::Stage::kQueued ? std::string("queued until the swap at start")
+                                                                      : std::string("ended at once (see the result)"));
+  }
+
   // ---- the start-up update notice (update G7, Task 15; doa4_update_notice.h) ----
   // Test seam (inert unless set; one log line each when used; never set by the game or its launcher):
   //   DOA4_TEST_UPDATE_TAG=<tag>    the running tag for the notice and its check, instead of DOA4_RELEASE_TAG
@@ -1333,6 +1510,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     in.restart_pending = doa4::updater::RestartPending();
     in.suits_import_busy = menu_suits_flow_ && menu_suits_flow_->busy();  // the Esc import runs (UI thread)
     in.suits_restart_pending = suits_restart_pending_;                    // the latch, not restart_needed()
+    in.doa2u_import_busy = Doa2uImportBusy();  // the relaunch into a session would end it (one-pick S6); no latch after
     return in;
   }
 
@@ -1436,6 +1614,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     UpdateCursor();
     SyncCostumeCounts();
     LatchSuitsRestart();  // the Esc import ended (a timer, not a painted frame)
+    if (doa2u_flow_) doa2u_flow_->Tick();  // a DOA2U Start queued until the swap at start launches here (S3)
     PollExtrasRequest();
     SaveLanguageChoice();
     PollUpdateNotice();  // Task 15: arrived answers, the title watch (a timer: a minimized window never paints)
@@ -1633,6 +1812,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     net_overlay_.reset();   // likewise
     menu_.reset();  // before the base app destroys the ImGui drawer
     EndMenuSuits();  // after the menu (its deferred calls are guarded by it), before the runtime: cancel once, destroy, join
+    EndDoa2uImport();  // after the menu and the setup screen (they borrow it): Shutdown under its bound, join or detach, destroy
     rex::ui::UnregisterBind("bind_doa4_diag");
     diag_overlay_.reset();  // before the base app destroys the ImGui drawer
     snap_stop_.store(true, std::memory_order_release);
@@ -1973,6 +2153,8 @@ class DeadOrAlive4App : public rex::ReXApp {
                                                : doa4::suits_import::ReimportNote(suits_status_.converter);
       return info;
     };
+    host.doa2u_import = EnsureDoa2uFlow();  // the DOA2U section, after X2's (one-pick spec 4.6)
+    host.doa2u_import_info = [this] { return Doa2uMenuInfo(); };  // read when used; the notes are computed once
     host.save_dir = SaveFolder();
     host.backup_root = BackupFolder();
     host.extras = &extras_;
@@ -2174,6 +2356,12 @@ class DeadOrAlive4App : public rex::ReXApp {
   std::unique_ptr<doa4::suits_import::Flow> menu_suits_flow_;
   std::thread menu_suits_worker_;
   bool suits_restart_pending_ = false;  // UI thread; set once a menu import changed the folder, never cleared
+  // The DOA2U one-pick import (EnsureDoa2uFlow..EndDoa2uImport): the one flow of all three places, its worker thread, and
+  // the Extras notes computed once after the swap at start (Doa2uMenuInfo). UI thread.
+  std::unique_ptr<doa4::doa2u_import::Flow> doa2u_flow_;
+  std::thread doa2u_worker_;
+  bool doa2u_notes_ready_ = false;
+  doa4::MenuHost::Doa2uImportInfo doa2u_info_;
   std::function<void()> setup_resume_;
   std::thread setup_test_tick_;  // DOA4_SETUP_TEST only (StartSetupTestTick)
   std::atomic<bool> setup_test_tick_stop_{false};
@@ -2381,6 +2569,9 @@ class DeadOrAlive4App : public rex::ReXApp {
     rex::memory::Memory* memory = rt ? rt->memory() : nullptr;
     if (!memory || !rt->file_system() || !guest_ready_) {
       REXLOG_WARN("[doa4][SUITS] no guest memory or file system; swimsuits not loaded");
+      // OP-SDD8: no DOA2U swap can run in this process (SetUpSuits, called once from OnPostSetup, is this function's only
+      // caller), so a queued DOA2U Start need not wait for one; the import writes only N and M.
+      doa2u_swap_done_ = true;
       return;  // nothing installed (colour->outcome stays kNotUsable): SetUpSuits refuses a match process
     }
     // The load-request guard's state: the image's record counts first; the FINAL state (Apply's

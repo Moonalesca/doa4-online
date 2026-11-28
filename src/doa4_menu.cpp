@@ -46,6 +46,7 @@
 #include "doa4_config.h"
 #include "doa4_discord.h"
 #include "doa4_display.h"
+#include "doa4_doa2u_import_view.h"
 #include "doa4_extras_copies.h"
 #include "doa4_gamefiles.h"
 #include "doa4_graphics.h"
@@ -1001,6 +1002,7 @@ void MenuDialog::DrawExtrasTab() {
   for (const std::string& note : host_.suits_notes) ImGui::TextColored(kErrorColor, "%s", note.c_str());
   ImGui::TextWrapped("Imported suits come after each character's own and extra costumes.");
   DrawSuitsImport();
+  DrawDoa2uImport();
 }
 
 // The import (Plan 3, Task 6): choose, import with progress and cancel, the result, and "Restart now" after one that
@@ -1025,6 +1027,61 @@ void MenuDialog::DrawSuitsImport() {
   suits_import::DrawSuitImport(flow, hooks);
   ImGui::EndDisabled();
   if (choosing && !enabled && !why.empty()) ImGui::TextDisabled("%s", why.c_str());
+}
+
+// The DOA2U one-pick import (one-pick plan Task 5b), after the X2 section: the app's one flow (it keeps running with the
+// menu closed, and the start-up screens share it); this only draws it.
+void MenuDialog::DrawDoa2uImport() {
+  if (!host_.doa2u_import) return;
+  doa2u_import::Flow& flow = *host_.doa2u_import;
+  const MenuHost::Doa2uImportInfo info = host_.doa2u_import_info ? host_.doa2u_import_info() : MenuHost::Doa2uImportInfo{};
+  doa2u_import::DrawHooks hooks;
+  hooks.defer = GuardedDefer();
+  hooks.start_import = [this] { StartDoa2uImport(); };
+  hooks.import_label = "Import DOA2U costumes...";
+  hooks.restart = [this] { Restart(online_view::Control::kUpdateRestart); };  // the session lock applies as for the update's
+  hooks.enabled = Doa2uImportEnabled(&hooks.disabled_text);
+  if (!info.swap_problem.empty()) hooks.notes.push_back(info.swap_problem);
+  // A ready import in this process supersedes the older-importer note (it replaces what that note is about).
+  const bool ready = flow.stage() == doa2u_import::Stage::kResult && flow.result() &&
+                     flow.result()->outcome == doa2u_import::Outcome::kReady;
+  if (!info.reimport_note.empty() && !ready) hooks.notes.push_back(info.reimport_note);
+  ImGui::Spacing();
+  doa2u_import::DrawDoa2uImport(flow, hooks);
+}
+
+// online_view keeps its own copy of the vanilla text (it does not include doa4_vanilla.h): the two must agree.
+static_assert(std::string_view(online_view::kDoa2uVanillaText) == std::string_view(vanilla::kOffText));
+
+bool MenuDialog::Doa2uImportEnabled(std::string* why) const {
+  online_view::Doa2uImportGate gate;
+  gate.flow = host_.doa2u_import != nullptr;
+  gate.windows = doa2u_import::kWindows;
+  gate.busy = gate.flow && host_.doa2u_import->busy();
+  gate.vanilla = vanilla::Running();
+  gate.session_locked = Locked(online_view::Control::kExtras);
+  std::optional<online_view::In> in;
+  if (host_.online.state) in = host_.online.state(false);
+  gate.online = in ? &*in : nullptr;
+  const std::string reason = online_view::Doa2uImportDisabledWhy(gate);
+  if (why) *why = reason;
+  return reason.empty();
+}
+
+void MenuDialog::StartDoa2uImport() {
+  if (!host_.doa2u_import) return;
+  std::string why;
+  if (!Doa2uImportEnabled(&why)) {
+    REXLOG_INFO("[doa4][DOA2U-IMPORT] import: start refused: {}", why);
+    return;
+  }
+  const MenuHost::Doa2uImportInfo info = host_.doa2u_import_info ? host_.doa2u_import_info() : MenuHost::Doa2uImportInfo{};
+  if (info.game_root.empty() || info.user_data.empty()) {
+    REXLOG_INFO("[doa4][DOA2U-IMPORT] import: start refused: the game files or the user data folder is not known yet");
+    return;
+  }
+  REXLOG_INFO("[doa4][DOA2U-IMPORT] import: game files {}, user data {}", Utf8(info.game_root), Utf8(info.user_data));
+  host_.doa2u_import->Start(info.game_root, info.user_data, info.exe_folder);
 }
 
 void MenuDialog::DrawWipeUnlocks(const std::optional<uint32_t>& profile, bool locked) {
@@ -1584,6 +1641,11 @@ void MenuDialog::OnMouseDown(rex::ui::MouseEvent& e) {
 void MenuDialog::Restart(online_view::Control control) {
   if (online_view::Refuse(control, SessionLocked(), "restart", &status_,
                           [](const std::string& line) { REXLOG_INFO("{}", line); })) {
+    return;
+  }
+  // The relaunch lock (one-pick spec 11.1, plan-check S9): this process ends below, which would end the DOA2U import.
+  if (online_view::RefuseRelaunch(host_.doa2u_import && host_.doa2u_import->busy(), "restart", &status_,
+                                  [](const std::string& line) { REXLOG_INFO("{}", line); })) {
     return;
   }
 #if !defined(_WIN32)

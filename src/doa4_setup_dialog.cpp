@@ -9,6 +9,7 @@
 #include <system_error>
 #include <utility>
 
+#include "doa4_doa2u_import_view.h"
 #include "doa4_photo_win.h"
 #include "doa4_setup_win.h"
 #include "doa4_suits_import_view.h"
@@ -57,6 +58,9 @@ SetupDialog::SetupDialog(rex::ui::ImGuiDrawer* drawer, SetupHost host)
   if ((test_.active() || test_.doax2_active()) && host_.log) host_.log("test script active (DOA4_SETUP_TEST)");
   if (host_.mode == SetupHost::Mode::kSuitsOffer && test_.active() && host_.log) {
     host_.log("test script: the DOA4 part is ignored in the suits offer");
+  }
+  if (host_.mode == SetupHost::Mode::kDoa2uOffer && (test_.active() || test_.doax2_active()) && host_.log) {
+    host_.log("test script: ignored in the DOA2U offer (it has no scripted steps)");
   }
   game_folder_ = host_.current;
 }
@@ -169,6 +173,35 @@ void SetupDialog::DrawSuitsScreen(bool offer_title) {
   }
 }
 
+// kFirstRun: the DOA2U section under the DOAX2 one. No Import button: the app starts the import once the DOA4 files are
+// saved, and it never holds the start (one-pick N12).
+void SetupDialog::DrawDoa2uSection() {
+  ImGui::Separator();
+  doa2u_import::DrawHooks hooks;
+  hooks.defer = GuardedDefer();
+  doa2u_import::DrawDoa2uImport(*host_.doa2u, hooks);
+}
+
+// kDoa2uOffer (one-pick spec 4.6): the last DOA2U import did not finish. Both buttons go on into the game; the import
+// runs in the background (it never holds the start, N12).
+void SetupDialog::DrawDoa2uOffer() {
+  Wrapped(nullptr, std::string(doa2u_import::kSectionTitle));
+  doa2u_import::DrawDoa2uChosenLine(*host_.doa2u);
+  ImGui::Spacing();
+  ImGui::BeginDisabled(host_.doa2u->source().empty());  // no saved source: only the second button
+  if (ImGui::Button(std::string(doa2u_import::kOfferAgainButton).c_str())) FinishDoa2uOffer(false);
+  ImGui::EndDisabled();
+  ImGui::SameLine();
+  if (ImGui::Button(std::string(doa2u_import::kOfferSkipButton).c_str())) FinishDoa2uOffer(true);
+}
+
+void SetupDialog::FinishDoa2uOffer(bool skip) {
+  if (finish_requested_) return;
+  finish_requested_ = true;
+  if (host_.log) host_.log(skip ? "DOA2U offer: start without DOA2U costumes" : "DOA2U offer: import again");
+  host_.defer(skip ? host_.doa2u_skip : host_.doa2u_again);
+}
+
 // The scripted run: choose, (for an image) change the target, extract. Stops
 // at the first refusal; the log says why.
 void SetupDialog::RunTestScript() {
@@ -206,7 +239,9 @@ void SetupDialog::RunTestScript() {
       }
     }
   }
-  if (!test_.active() || host_.mode == SetupHost::Mode::kSuitsOffer) return;  // the offer has no DOA4 part (no done callback)
+  if (!test_.active() || host_.mode == SetupHost::Mode::kSuitsOffer || host_.mode == SetupHost::Mode::kDoa2uOffer) {
+    return;  // the offers have no DOA4 part (no done callback)
+  }
   if (flow_.stage() == Stage::kChoose && !test_started_) {
     test_started_ = true;
     host_.defer([this] {
@@ -258,6 +293,11 @@ void SetupDialog::OnDraw(ImGuiIO& io) {
   const ImGuiWindowFlags flags = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize |
                                  ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                                  ImGuiWindowFlags_AlwaysAutoResize;
+  if (host_.mode == SetupHost::Mode::kDoa2uOffer && host_.doa2u) {
+    if (ImGui::Begin("Dead or Alive 4 - DOA2U costumes##doa4_setup", nullptr, flags)) DrawDoa2uOffer();
+    ImGui::End();
+    return;
+  }
   const bool offer = host_.mode == SetupHost::Mode::kSuitsOffer && host_.suits;
   const char* title = offer ? "Dead or Alive 4 - swimsuits##doa4_setup" : "Dead or Alive 4 - game files##doa4_setup";
   if (offer) {
@@ -267,6 +307,8 @@ void SetupDialog::OnDraw(ImGuiIO& io) {
   }
   // The DOAX2 section under the DOA4 buttons (kFirstRun only; the import itself starts after the DOA4 part).
   const bool section = host_.mode == SetupHost::Mode::kFirstRun && host_.suits;
+  // The DOA2U section under the DOAX2 one (kFirstRun only; the app starts it after the DOA4 part, OP6).
+  const bool doa2u_section = host_.mode == SetupHost::Mode::kFirstRun && host_.doa2u;
   if (ImGui::Begin(title, nullptr, flags)) {
     Wrapped(nullptr,
             "Choose your own " + std::string(gamefiles::kSupportedDisc) +
@@ -289,6 +331,7 @@ void SetupDialog::OnDraw(ImGuiIO& io) {
           hooks.defer = GuardedDefer();
           suits_import::DrawSuitImport(*host_.suits, hooks);
         }
+        if (doa2u_section) DrawDoa2uSection();
         ImGui::Spacing();
         if (ImGui::Button(host_.mode == SetupHost::Mode::kFirstRun ? "Quit" : "Cancel")) {
           host_.defer(host_.close);
@@ -297,6 +340,7 @@ void SetupDialog::OnDraw(ImGuiIO& io) {
       case Stage::kChecking:
         ImGui::TextUnformatted("Checking...");
         if (section) suits_import::DrawSuitChosenLine(*host_.suits);
+        if (doa2u_section) doa2u_import::DrawDoa2uChosenLine(*host_.doa2u);
         break;
       case Stage::kTarget: {
         Wrapped(nullptr, "Disc image: " + Utf8(flow_.image()));
@@ -318,6 +362,7 @@ void SetupDialog::OnDraw(ImGuiIO& io) {
           hooks.defer = GuardedDefer();
           suits_import::DrawSuitImport(*host_.suits, hooks);
         }
+        if (doa2u_section) DrawDoa2uSection();
         break;
       }
       case Stage::kExtracting: {
@@ -328,6 +373,7 @@ void SetupDialog::OnDraw(ImGuiIO& io) {
         ImGui::TextUnformatted(p.file.c_str());
         if (ImGui::Button("Cancel")) flow_.Cancel();
         if (section) suits_import::DrawSuitChosenLine(*host_.suits);
+        if (doa2u_section) doa2u_import::DrawDoa2uChosenLine(*host_.doa2u);
         break;
       }
       case Stage::kFinished:
@@ -335,6 +381,8 @@ void SetupDialog::OnDraw(ImGuiIO& io) {
           // With a source chosen the import runs now (progress, then the result); otherwise the app resumes at once.
           if (section && suits_seen_) {
             DrawSuitsScreen(false);
+            // The DOA2U import waits for the swap at start, after this one (it never holds the start).
+            if (doa2u_section) DrawDoa2uSection();
           } else {
             ImGui::TextUnformatted("Starting...");
           }

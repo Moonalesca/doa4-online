@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 
+#include "doa4_doa2u_import_flow.h"  // kBusyText and kUnsupportedLine only (the view links no flow code)
 #include "doa4_updater.h"  // kOnlineText only (the view links no updater code)
 #include "net/np_rules.h"
 
@@ -127,12 +128,16 @@ View Describe(const In& in) {
   // relaunch into a session would start the new exe, whose hand-off build check refuses the session).
   // Task 6: and while an Esc swimsuit import runs, and after one changed the swimsuit folder until the next start (the lobby's
   // swimsuit checksum is fixed at start). Note order: kRestartText, kSuitsRestartText, kBusyText, kSuitsBusyText.
+  // One-pick Task 5b (spec 11.1, plan-check S6): and while the DOA2U import is busy (the relaunch into a session would end
+  // it), with its kBusyText last in the order. No latch after it ends (spec 11.1: the lobby's library is unchanged).
   v.suits_import_enabled = !open;
-  v.join_host_enabled = !in.update_busy && !in.restart_pending && !in.suits_import_busy && !in.suits_restart_pending;
+  v.join_host_enabled = !in.update_busy && !in.restart_pending && !in.suits_import_busy && !in.suits_restart_pending &&
+                        !in.doa2u_import_busy;
   v.join_host_note = in.restart_pending            ? updater::kRestartText
                      : in.suits_restart_pending    ? kSuitsRestartText
                      : in.update_busy              ? updater::kBusyText
                      : in.suits_import_busy        ? kSuitsBusyText
+                     : in.doa2u_import_busy        ? doa2u_import::kBusyText.data()
                                                    : "";
 
   // the code: shown while hosting or connected as the host, when the lobby has one; and (review fix round G-R) to a
@@ -176,6 +181,24 @@ bool SessionLocks(const In& in) {
 }
 
 bool NeedsBuildId(bool tab_shown, bool lobby_open, bool in_session) { return tab_shown || lobby_open || in_session; }
+
+bool RefuseRelaunch(bool doa2u_import_busy, std::string_view action, std::string* status,
+                    const std::function<void(const std::string&)>& log) {
+  if (!doa2u_import_busy) return false;
+  if (status) *status = std::string(doa2u_import::kBusyText);
+  if (log) log("[doa4][DOA2U-IMPORT] refused " + std::string(action) + ": the import is busy");
+  return true;
+}
+
+std::string Doa2uImportDisabledWhy(const Doa2uImportGate& g) {
+  if (!g.flow) return "no import in this build";
+  if (!g.windows) return std::string(doa2u_import::kUnsupportedLine);
+  if (g.busy) return std::string(doa2u_import::kBusyText);
+  if (g.vanilla) return kDoa2uVanillaText;
+  if (g.session_locked) return kLockedText;
+  if (g.online && !Describe(*g.online).suits_import_enabled) return "online play is on: disconnect first";
+  return {};
+}
 
 bool LockedInSession(Control, bool in_session) { return in_session; }
 
