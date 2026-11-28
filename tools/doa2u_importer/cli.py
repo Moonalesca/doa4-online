@@ -6,6 +6,10 @@ only; our code (MIT).
 run with the folder that holds the doa2u_importer package (wt-d2u2/tools) on sys.path: the launcher's form is
 `cd /d <tools> && python.exe -E -s -B -m doa2u_importer import ...` (s5_check B1: not -I, which keeps the cwd off
 sys.path). Exit codes: 0 done; 1 refused or failed (the refusal printed, nothing swapped); 2 usage (argparse's own).
+
+--from-game (run by DOA4 itself, one-pick spec 4.3): no DOA4 process check, no rename round trip, the templates derived
+first, and the run stops once N and M are written: exit 0 then means ready (the game's next start puts the library in
+place). --progress prints the `@` lines of importer's docstring on stdout, UTF-8, one whole line each.
 """
 import argparse
 import os
@@ -32,6 +36,9 @@ def parser():
     imp.add_argument("--expected", default=DEFAULT_EXPECTED,
                      help="the expected-hash list (default: the package's data/expected_outputs.json; absent = no "
                           "known copy)")
+    imp.add_argument("--from-game", action="store_true",
+                     help="run from DOA4 itself: stop once the new library and its ready marker are written")
+    imp.add_argument("--progress", action="store_true", help="print the machine-readable @ lines on stdout")
     return p
 
 
@@ -41,9 +48,14 @@ def main(argv=None) -> int:
         args = parser().parse_args(sys.argv[1:] if argv is None else argv)
     except SystemExit as e:
         return e.code if isinstance(e.code, int) else 2
+    modes = {}   # without the flags run_import gets exactly today's keywords (spec 4.3)
+    if args.from_game:
+        modes["from_game"] = True
+    if args.progress:
+        modes["progress"] = importer.emit
     try:
         importer.run_import(args.user_data, engine_dir=args.engine, game_dir=args.game, doa2u_dir=args.doa2u,
-                            cache=args.cache, expected=args.expected)
+                            cache=args.cache, expected=args.expected, **modes)
     except ImportRefused as e:
         print("import refused: %s" % e, file=sys.stderr)
         return 1

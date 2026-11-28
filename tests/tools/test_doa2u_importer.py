@@ -2594,5 +2594,213 @@ class StdlibOnlyTest(unittest.TestCase):
                     self.assertIn(mod, sys.stdlib_module_names, "%s imports %s" % (name, mod))
 
 
+# ------------------------------------------------------------- one-pick import Task 1: slots, refusal codes (S4, S14)
+GIB = 1024 ** 3
+
+
+class SlotRuleTests(unittest.TestCase):
+    """The slot rule (spec 4.7a, plan-check S14, controller ruling R1): slots = max(1, min(cores - 2, floor(free RAM x
+    0.5 / worker peak), MAX_SLOTS)), worker peak 660 MiB (Task 0). Expected values derived by hand from the formula:
+    floor(free x 0.5 / 692060160) = 3 at 4 GiB, 6 at 8 GiB, 24 at 32 GiB; cores - 2 = 0, 2, 6, 14."""
+
+    def setUp(self):
+        import importlib
+        self.cv = importlib.import_module("tools.doa2u_importer.convert")
+
+    def test_slot_count_rule(self):
+        cv = self.cv
+        self.assertEqual((cv.MAX_PARALLEL, cv.MAX_SLOTS, cv.WORKER_PEAK, cv.CORE_RESERVE, cv.RAM_SHARE),
+                         (2, 8, 660 * 1024 * 1024, 2, 0.5))
+        table = {4: (1, 2, 3, 3), 8: (1, 2, 6, 6), 32: (1, 2, 6, 8)}   # free RAM (GiB) -> cores 2, 4, 8, 16
+        for ram, row in table.items():
+            for cores, want in zip((2, 4, 8, 16), row):
+                with self.subTest(cores=cores, ram_gib=ram):
+                    self.assertEqual(cv.slot_count(cores, ram * GIB, cv.WORKER_PEAK), want)
+        # the four named cells, one assertion each (R1): a mutant that drops one term fails its own cell
+        self.assertEqual(cv.slot_count(8, 4 * GIB, cv.WORKER_PEAK), 3, "RAM limits (cores alone would give 6)")
+        self.assertEqual(cv.slot_count(8, 32 * GIB, cv.WORKER_PEAK), 6, "cores limit (RAM alone would give 24)")
+        self.assertEqual(cv.slot_count(16, 32 * GIB, cv.WORKER_PEAK), 8, "the cap (cores 14, RAM 24)")
+        self.assertEqual(cv.slot_count(2, 32 * GIB, cv.WORKER_PEAK), 1, "the floor of 1 (cores - 2 = 0)")
+        self.assertEqual(cv.slot_count(1, 0, cv.WORKER_PEAK), 1)               # below the floor on both terms
+
+    @unittest.skipUnless(os.name == "nt", "GlobalMemoryStatusEx is Windows only")
+    def test_machine_reads_cores_and_free_ram(self):
+        cores, free = self.cv.machine()
+        self.assertEqual(cores, os.cpu_count())
+        self.assertIsInstance(free, int)
+        self.assertGreater(free, 64 * 1024 * 1024)                             # this PC has more than 64 MiB free
+
+
+class FromGameConvertTests(TempCase):
+    """convert() under the --from-game cap (plan-check B3) and its per-job callback (S5), over the suite's fake
+    worker (ConvertTests' fixture, rebuilt here so ConvertTests' own tests do not run twice)."""
+
+    def setUp(self):
+        super().setUp()
+        import importlib
+        self.cv = importlib.import_module("tools.doa2u_importer.convert")
+        t = self.tmp
+        self.engine = os.path.join(t, "editor")
+        for rel in ("editor/DOA4CharacterEditor.exe", "editor/_internal/python/python.exe", "editor/_internal/worker.py"):
+            self.write(rel, b"stand-in")
+        self.game = os.path.join(t, "game")
+        self.write("game/default.xex", b"synthetic default.xex")
+        self.write("game/chrtwo.afs", b"afs")
+        self.pins = {sha256(b"synthetic default.xex"): dict(key="retail", label="DOA4 original",
+                                                             templates_verified=False)}
+        self.doa2u = os.path.join(t, "doa2u")
+        for name in ("datadvd.afs", "datahdd.afs", "datahdd2.afs"):
+            self.write("doa2u/DOA2/" + name, b"afs")
+        self.xbe = self.write("xbe/DOA2.xbe", b"restored xbe")
+        self.records = os.path.join(t, "records")
+        os.makedirs(self.records)
+        self.plan_path = self.write("plan.json", b"{}")
+        self.env = dict(os.environ, FAKE_D2U_RECORD=self.records, FAKE_D2U_PLAN=self.plan_path)
+
+    def run_convert(self, recipes, cache, **kw):
+        args = dict(engine_dir=self.engine, cache_dir=os.path.join(self.tmp, cache), game_dir=self.game,
+                    doa2u_dir=self.doa2u, source_executable=self.xbe,
+                    worker_command=lambda python, worker_py: [sys.executable, "-B", FAKE_WORKER], env=self.env,
+                    doa4_pins=self.pins, timeout=60)
+        args.update(kw)
+        return self.cv.convert(recipes, **args)
+
+    def runs(self):
+        out = []
+        for name in os.listdir(self.records):
+            if name.endswith(".json"):
+                with open(os.path.join(self.records, name), encoding="utf-8") as f:
+                    out.append(json.load(f))
+        return out
+
+    def test_from_game_slot_cap(self):
+        cv = self.cv
+        recs = [recipe("kas%02d" % i, 5, "kas01") for i in range(5)]
+        self.env["FAKE_D2U_HOLD"] = "1.0"
+        slots = cv.slot_count(6, 32 * GIB, cv.WORKER_PEAK)
+        self.assertEqual(slots, 4)                                    # above MAX_PARALLEL, so the cap must be lifted
+        rep = self.run_convert(recs, "c1", max_parallel=slots, slot_cap=cv.MAX_SLOTS)
+        self.assertEqual([e["status"] for e in rep["recipes"]], ["ok"] * 5)
+        runs = self.runs()
+        overlap = max(sum(1 for o in runs if o["start"] <= r["start"] < o["end"]) for r in runs)
+        self.assertEqual(overlap, slots)
+        with self.assertRaises(ImportRefused) as cm:
+            self.run_convert(recs, "c2", max_parallel=cv.MAX_SLOTS + 1, slot_cap=cv.MAX_SLOTS)
+        self.assertEqual((cm.exception.path, cm.exception.reason),
+                         ("max_parallel=9", "at most 8 conversions at once (the slot cap)"))
+        with self.assertRaises(ImportRefused) as cm:
+            self.run_convert(recs, "c3", max_parallel=2, slot_cap=cv.MAX_SLOTS + 1)
+        self.assertEqual((cm.exception.path, cm.exception.reason), ("slot_cap=9", "is not 1 to 8 (MAX_SLOTS)"))
+        with self.assertRaises(ImportRefused) as cm:                  # without the flag the cap is still 2
+            self.run_convert(recs, "c4", max_parallel=3)
+        self.assertEqual(cm.exception.reason, "at most 2 conversions at once (the editor's MAX_CONVERSIONS)")
+        self.assertEqual(len(self.runs()), 5)                         # no refused call started a worker
+
+    def test_progress_called_after_each_job(self):
+        recs = [recipe("kas%02d" % i, 5, "kas01") for i in range(3)]
+        seen = []
+        rep = self.run_convert(recs, "c1", progress=seen.append)
+        self.assertEqual(sorted(e["asset"] for e in seen), ["kas00", "kas01", "kas02"])
+        self.assertEqual([e["status"] for e in seen], ["ok"] * 3)    # called with the finished entry
+        self.assertEqual(sorted(id(e) for e in seen), sorted(id(e) for e in rep["recipes"]))
+
+
+class RefusalCodeTests(TempCase):
+    """ImportRefused.code at each raise site that maps to a game outcome (plan-check S4, N7): one fixture per site,
+    where only that site's guard refuses; each asserts the code AND the reason that names the guard (#0810)."""
+    AFS = Doa2uTests.AFS
+    disc = Doa2uTests.disc
+    check = Doa2uTests.check
+    make_game = TemplateTests.make_game
+
+    def code_of(self, fn, *a, **kw):
+        with self.assertRaises(ImportRefused) as cm:
+            fn(*a, **kw)
+        return cm.exception.code, cm.exception.reason
+
+    def test_default_code_and_unknown_code(self):
+        self.assertEqual(ImportRefused("p", "why").code, "other")
+        self.assertEqual(ImportRefused("p", "why", code="locked").code, "locked")
+        with self.assertRaises(ValueError):
+            ImportRefused("p", "why", code="no-such-code")
+
+    def test_wrong_doa2u_sites(self):
+        work = os.path.join(self.tmp, "work")
+        cases = [
+            ("no datadvd", lambda: self.disc("a", missing=("datadvd.afs",)), "not found here or in its DOA2 subfolder"),
+            ("no datahdd", lambda: self.disc("b", missing=("datahdd.afs",)), "not found beside datadvd.afs"),
+            ("no xbe", lambda: self.disc("c/d/e"), "DOA2.xbe (or default.xbe) not found"),
+        ]
+        for name, make, reason in cases:
+            with self.subTest(name):
+                folder = make()
+                code, why = self.code_of(self.check, folder, work)
+                self.assertIn(reason, why)
+                self.assertEqual(code, "wrong-doa2u")
+        xbes = [("cert outside", build_xbe(USER_MEDIA, USER_REGION, cert_addr=XBE_BASE + 0x3000),
+                 "certificate at 0x3000 lies outside the file"),
+                ("section digest", build_xbe(USER_MEDIA, USER_REGION, corrupt_section=1), "section 1 .data: digest"),
+                ("unreadable", PINNED_XBE[:0x200], "not a readable XBE"),
+                ("outside named fields", build_xbe(gap_flip=True), "outside the named fields"),
+                ("span differs", build_xbe(USER_MEDIA, USER_REGION, version=2), "in certificate version")]
+        for i, (name, data, reason) in enumerate(xbes):
+            with self.subTest(name):
+                folder = self.disc("x%d" % i)
+                self.write("x%d/DOA2.xbe" % i, data)
+                code, why = self.code_of(self.check, folder, os.path.join(self.tmp, "w%d" % i))
+                self.assertIn(reason, why)
+                self.assertEqual(code, "wrong-doa2u")
+
+    def test_doa2u_read_error_site(self):
+        folder = self.disc("r")
+        xbe = self.write("r/DOA2.xbe", PINNED_XBE)
+        with mock.patch.object(sources, "_sha256_file", side_effect=OSError(5, "Input/output error")):
+            with self.assertRaises(ImportRefused) as cm:
+                self.check(folder, os.path.join(self.tmp, "work"))
+        self.assertEqual((cm.exception.code, cm.exception.path, cm.exception.reason),
+                         ("read-error", xbe, "could not be read ([Errno 5] Input/output error)"))
+
+    def test_restored_copy_write_is_no_write(self):
+        folder = self.disc("f")
+        self.write("f/DOA2.xbe", build_xbe(USER_MEDIA, USER_REGION))
+        self.write("work/DOA2.xbe/squat.txt", b"a folder in the way")
+        code, why = self.code_of(self.check, folder, os.path.join(self.tmp, "work"))
+        self.assertIn("could not write the restored copy", why)
+        self.assertEqual(code, "no-write")
+
+    def test_doa4_sites(self):
+        for name, kw, reason in (("xex missing", dict(with_xex=False), "not found (choose the DOA4 folder"),
+                                 ("not pinned", dict(pinned=False), "is not a supported DOA4 version"),
+                                 ("afs missing", dict(with_afs=False), "not found beside default.xex")):
+            with self.subTest(name):
+                shutil.rmtree(os.path.join(self.tmp, "game"), True)    # each row starts from no game folder
+                game, pins, _, _ = self.make_game(**kw)
+                code, why = self.code_of(sources.check_doa4, game, pins=pins)
+                self.assertIn(reason, why)
+                self.assertEqual(code, "doa4-files-differ")
+
+    def test_template_mismatch_codes(self):
+        """N7: a mismatch on the unverified 'retail' profile is doa4-files-differ; on the verified 'rev1' profile (the
+        xex pin already proved the game bytes) it is other."""
+        game, pins, expected, sha = self.make_game()
+        retail = {sha: {"key": "retail", "label": "DOA4 original", "templates_verified": False}}
+        code, why = self.code_of(templates.derive_templates, game, os.path.join(self.tmp, "d1"), pins=retail,
+                                 template_map=template_map(expected))
+        self.assertIn("unverified", why)
+        self.assertEqual(code, "doa4-files-differ")
+        code, why = self.code_of(templates.derive_templates, game, os.path.join(self.tmp, "d2"), pins=pins,
+                                 template_map=template_map(expected, wrong=("native-82c434b0.bin",)))
+        self.assertIn("differ from the editor's for profile rev1", why)
+        self.assertEqual(code, "other")
+
+    def test_template_write_is_no_write(self):
+        game, pins, expected, _ = self.make_game()
+        self.write("data/native-82c2b2b0.bin/squat.txt", b"a folder in the way")
+        code, why = self.code_of(templates.derive_templates, game, os.path.join(self.tmp, "data"), pins=pins,
+                                 template_map=template_map(expected))
+        self.assertIn("could not be written", why)
+        self.assertEqual(code, "no-write")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

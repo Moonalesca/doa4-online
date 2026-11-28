@@ -16,7 +16,7 @@ import hashlib
 import os
 import struct
 
-from . import ImportRefused, load_data
+from . import DOA4_DIFFER, NO_WRITE, OTHER, ImportRefused, load_data
 from . import afs as afs_reader
 from . import sources
 from . import xex as xex_reader
@@ -59,7 +59,9 @@ def derive_templates(doa4_dir, data_dir, pins=None, template_map=None):
                   % (game["key"], game["label"], ", ".join(differ)))
         if not game["templates_verified"]:
             reason += " (this profile's addresses are unverified: no %s image was available to check them)" % game["label"]
-        raise ImportRefused(game["xex"], reason)
+        # N7: on an unverified profile the player's DOA4 files are the likeliest cause; on a verified one the xex pin
+        # already proved the game bytes, so the mismatch is ours (the map or the editor's files): other
+        raise ImportRefused(game["xex"], reason, code=OTHER if game["templates_verified"] else DOA4_DIFFER)
     os.makedirs(data_dir, exist_ok=True)
     written = []
     for name, data in built:
@@ -73,6 +75,6 @@ def derive_templates(doa4_dir, data_dir, pins=None, template_map=None):
             if os.path.exists(temp):
                 os.remove(temp)
             raise ImportRefused(target, "could not be written (%s); already replaced: %s (the next run rewrites them)"
-                                % (e, ", ".join(written) or "none"))
+                                % (e, ", ".join(written) or "none"), code=NO_WRITE)
         written.append(name)
     return written

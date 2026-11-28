@@ -23,6 +23,7 @@ import concurrent.futures
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -32,7 +33,13 @@ import uuid
 from . import ImportRefused, sources
 from .split import PIVOT_CHARACTERS, ROUTES
 
-MAX_PARALLEL = 2
+MAX_PARALLEL = 2      # the default and the cap without --from-game (the editor's MAX_CONVERSIONS; plan-check B3)
+# The --from-game slot rule (one-pick spec 4.7a, plan-check S14, Task 0's measurement, ruling R1): slots =
+# max(1, min(cores - CORE_RESERVE, floor(free RAM x RAM_SHARE / WORKER_PEAK), MAX_SLOTS)); free RAM in bytes.
+MAX_SLOTS = 8
+WORKER_PEAK = 660 * 1024 * 1024
+CORE_RESERVE = 2
+RAM_SHARE = 0.5
 EIN05 = "ein05"
 EIN05_SKIP = "ein05: skipped (known editor failure)"
 EIN05_PASSED = "ein05: converted (the known editor failure did not occur)"
@@ -48,6 +55,33 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _BIN = re.compile(r"runtime/doa2u-[^/]+\.bin\Z")
 PIVOT_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pivot_worker.py")
 _HEX64 = re.compile(r"[0-9a-fA-F]{64}\Z")
+
+
+# ------------------------------------------------------------------------------------------------------------ slots
+def slot_count(cores: int, free_ram: int, worker_peak: int) -> int:
+    """The number of conversions run at once under --from-game (module constants above)."""
+    return max(1, min(cores - CORE_RESERVE, math.floor(free_ram * RAM_SHARE / worker_peak), MAX_SLOTS))
+
+
+def free_ram() -> int:
+    """GlobalMemoryStatusEx().ullAvailPhys in bytes (Windows; elsewhere ctypes has no windll and this raises)."""
+    import ctypes
+
+    class MemoryStatusEx(ctypes.Structure):   # MEMORYSTATUSEX (sysinfoapi.h): two DWORDs, seven DWORDLONGs
+        _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32)] + [
+            (name, ctypes.c_uint64) for name in ("ullTotalPhys", "ullAvailPhys", "ullTotalPageFile", "ullAvailPageFile",
+                                                 "ullTotalVirtual", "ullAvailVirtual", "ullAvailExtendedVirtual")]
+    status = MemoryStatusEx()
+    status.dwLength = ctypes.sizeof(MemoryStatusEx)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        raise OSError("GlobalMemoryStatusEx failed")
+    return int(status.ullAvailPhys)
+
+
+def machine():
+    """(os.cpu_count(), free_ram()): the slot rule's two readings; either may be None or raise (the caller then uses
+    one slot)."""
+    return os.cpu_count(), free_ram()
 
 
 # ---------------------------------------------------------------------------------------------------------- recipes
@@ -394,7 +428,7 @@ def _convert_one(job):
 
 def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_executable, worker_command=None,
             expected=None, max_parallel=MAX_PARALLEL, timeout=900, env=None, doa4_pins=None, left_out=None,
-            pivot_command=None, route=None):
+            pivot_command=None, route=None, slot_cap=MAX_PARALLEL, progress=None):
     """Convert each recipe on its own; return the report (also written to <cache>/conversion-report.json).
 
     source_executable is check_doa2u's return value. worker_command(python, worker_py) -> argv prefix (tests put the
@@ -403,10 +437,15 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
     of a character in split.PIVOT_CHARACTERS runs default_pivot_command, every other the Task 11 command; route
     ('editor' | 'pivot') forces one route for the whole call (Task 12b Q12b.8; a full import that needs both routes
     for one asset makes two calls into sibling caches). expected: a path or None. env: the base environment (default os.environ). doa4_pins: check_doa4's pins
-    (default data/pins.json). left_out: build_recipes' second value, copied into the report."""
-    if not 1 <= max_parallel <= MAX_PARALLEL:
+    (default data/pins.json). left_out: build_recipes' second value, copied into the report. slot_cap: the highest
+    max_parallel allowed (MAX_PARALLEL; --from-game passes MAX_SLOTS, plan-check B3). progress(entry): called on the
+    worker thread after each job with its finished entry (one-pick S5)."""
+    if not 1 <= slot_cap <= MAX_SLOTS:
+        raise ImportRefused("slot_cap=%r" % (slot_cap,), "is not 1 to %d (MAX_SLOTS)" % MAX_SLOTS)
+    if not 1 <= max_parallel <= slot_cap:
         raise ImportRefused("max_parallel=%r" % (max_parallel,),
-                            "at most 2 conversions at once (the editor's MAX_CONVERSIONS)")
+                            "at most 2 conversions at once (the editor's MAX_CONVERSIONS)" if slot_cap == MAX_PARALLEL
+                            else "at most %d conversions at once (the slot cap)" % slot_cap)
     engine = os.path.abspath(engine_dir)
     internal = os.path.join(engine, "_internal")
     editor_exe = os.path.join(engine, "DOA4CharacterEditor.exe")
@@ -456,8 +495,14 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
                          command=commands[job_route(spec["source"]["character"])],
                          timeout=timeout))
     os.makedirs(cache, exist_ok=True)
+
+    def run_job(job):
+        entry = _convert_one(job)
+        if progress is not None:
+            progress(entry)
+        return entry
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_parallel) as pool:
-        entries = list(pool.map(_convert_one, jobs))
+        entries = list(pool.map(run_job, jobs))
     statuses = [e["status"] for e in entries]
     per_character = {}
     for e in entries:

@@ -38,17 +38,39 @@ for one player, in this order; every refusal is an ImportRefused and nothing is 
 Failed or skipped conversions and left-out outfits never stop the run; they are listed by name. costumes_old/ and
 costumes_work/ lie beside costumes/, outside the game's library walk (doa4_library.cpp:767-801); nothing under
 costumes_old/ is ever deleted.
+
+from_game (the --from-game mode, run by DOA4 itself; one-pick spec 4.3 and 11, plan-check B2-B3, S4-S5, S13, N7-N8):
+  - step 2 is skipped (the game is this run's parent, so the check would always refuse) and so is step 4's round trip;
+  - step 3's row "N + matching M, no C" is superseded like the others (N to costumes_old/doa2u.new-<stamp>, M removed):
+    this mode never renames anything into or out of C except a rename-check folder put back, since the running game
+    holds C open (doa4_library.h:63-67); the game's next start puts N in place;
+  - after step 3 the nine templates are derived into <engine>/_internal/data (templates.derive_templates);
+  - convert runs convert.slot_count(cores, free RAM, WORKER_PEAK) jobs at once (cap convert.MAX_SLOTS); a reading
+    that is None or raises gives 1 slot and one plain line;
+  - step 10 is replaced by: N/doa2u-import.json = data/version.json's two numbers, then M (SHA-1 hex of
+    N/manifest.txt + LF), each temp + rename, in that order; then the plans folder of this run is removed; the report's
+    result is READY. Exit 0 then means "ready": N + M are in place.
+progress (the --progress flag passes emit): a callable given one `@` line at a time (UTF-8, one line each):
+  @phase <checking|templates|converting|planning|writing|ready>
+  @progress <done> <total>         total = the jobs of both convert calls (editor + pivot); done rises 0..total
+  @result <ready|failed> <report path, or - when no report was written>
+  @refused <code> <text>           code = ImportRefused.code (REFUSAL_CODES); always followed by @result failed
+Fields are separated by one space; the text runs to the end of the line. Every other stdout line is plain text.
 """
 import datetime
 import hashlib
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
+import sys
+import threading
 import time
 
-from . import DATA_DIR, ImportRefused, convert, library, sources, split
+from . import (DATA_DIR, LOCKED, NO_WRITE, OTHER, READ_ERROR, ImportRefused, convert, library, load_data, sources,
+               split, templates)
 
 GAME_IMAGE = "dead_or_alive_4.exe"          # release_stage.py:34; tasklist's image name
 POSIX_NAME = "dead_or_alive_4"              # CMakeLists.txt:133-135 (native Linux); Wine's comm cuts the .exe too
@@ -62,7 +84,40 @@ XBE_ERRORS = (ValueError, struct.error, IndexError)
 RENAME_CHECK = re.compile(r"doa2u\.rename-check-(\d{8}-\d{6})(?:-(\d+))?\Z")
 GUARDS = {"nt": "the DOA4 process check (tasklist) and the rename round trip of costumes/doa2u (any open handle "
                 "inside it blocks a folder rename on Windows)",
-          "posix": "the DOA4 process check (ps) only: a held file never blocks a rename on POSIX"}
+          "posix": "the DOA4 process check (ps) only: a held file never blocks a rename on POSIX",
+          "from_game": "none needed: run by DOA4 itself, this mode never renames costumes/doa2u (the game's next start "
+                       "puts the new library in place)"}
+READY = "ready"
+VERSION_FILE = "doa2u-import.json"    # inside N: the two version numbers (plan-check B2); the library walk ignores it
+_EMIT_LOCK = threading.Lock()
+
+
+def emit(line):
+    """Write one whole stdout line and flush it, under one lock (plan-check S5: print() writes the text and the newline
+    separately, and the progress callback runs on convert's worker threads). The bytes are UTF-8 whatever the stream's
+    own encoding (the game reads the log as UTF-8, Review Focus 2); a stream without a byte layer gets the text."""
+    data = line + "\n"
+    with _EMIT_LOCK:
+        out = sys.stdout
+        raw = getattr(out, "buffer", None)
+        if raw is None:
+            out.write(data)
+            out.flush()
+        else:
+            out.flush()
+            raw.write(data.encode("utf-8"))
+            raw.flush()
+
+
+def _one_line(text):
+    return " ".join(str(text).splitlines())
+
+
+def _inside(path, root):
+    if not path:
+        return False
+    path, root = os.path.normcase(os.path.abspath(path)), os.path.normcase(os.path.abspath(root))
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
 # --------------------------------------------------------------------------------------------- the process check
@@ -126,6 +181,22 @@ def _sha1_file(path):
         return hashlib.sha1(f.read()).hexdigest()
 
 
+def _write_new(path, data):
+    """Write a file that must not exist yet: <path>.tmp<pid>, then _rename. Any OSError refuses no-write naming the
+    path; the temp file never stays behind."""
+    temp = path + ".tmp%d" % os.getpid()
+    try:
+        try:
+            with open(temp, "wb") as f:
+                f.write(data)
+            _rename(temp, path)
+        finally:
+            if os.path.lexists(temp):
+                _remove(temp)
+    except OSError as e:
+        raise ImportRefused(path, "could not be written (%s)" % e, code=NO_WRITE)
+
+
 class _Lock:
     """The import lock (s5_check S5): one byte of <ud>/costumes_work/doa2u.lock locked without waiting."""
 
@@ -145,7 +216,7 @@ class _Lock:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             os.close(fd)
-            raise ImportRefused(self.path, "another DOA2U import is running for this user data")
+            raise ImportRefused(self.path, "another DOA2U import is running for this user data", code=LOCKED)
         self.fd = fd
         return self
 
@@ -163,7 +234,11 @@ class _Lock:
 
 # ----------------------------------------------------------------------------------------------------- the run
 class _Run:
-    def __init__(self, user_data, engine_dir, game_dir, doa2u_dir, cache, expected, clock, game_running, convert_fn):
+    def __init__(self, user_data, engine_dir, game_dir, doa2u_dir, cache, expected, clock, game_running, convert_fn,
+                 from_game=False, progress=None, machine=None):
+        self.from_game, self.progress = from_game, progress
+        self.machine = machine or convert.machine
+        self.fail_path, self.versions, self.plans_removed = None, None, None
         self.ud = os.path.abspath(user_data)
         self.engine, self.game, self.doa2u = engine_dir, game_dir, doa2u_dir
         self.work = os.path.join(self.ud, "costumes_work")
@@ -185,7 +260,18 @@ class _Run:
         self.sources_missing, self.plan_failures, self.rename_check_left = [], [], []
 
     def say(self, text):
-        print(text, flush=True)
+        emit(text)
+
+    def at(self, kind, *fields):
+        """One `@` line to the progress callable (none without one)."""
+        if self.progress is not None:
+            self.progress("@%s %s" % (kind, " ".join(_one_line(f) for f in fields)))
+
+    def code_of(self, e):
+        """The refusal code of an OSError the run turns into a refusal: no-write when it names a path inside N (the
+        library.build write, plan-check S4), else other. The text stays the step's text."""
+        names = (getattr(e, "filename", None), getattr(e, "filename2", None))
+        return NO_WRITE if any(_inside(n, self.N) for n in names if isinstance(n, str)) else OTHER
 
     def act(self, text):
         self.actions.append(text)
@@ -234,7 +320,7 @@ class _Run:
             with open(self.M, "rb") as f:
                 first = f.read(200).split(b"\n")[0].decode("ascii", "replace")
             matches = os.path.isfile(manifest) and first == _sha1_file(manifest)
-        if m and matches and not c:
+        if m and matches and not c and not self.from_game:
             _rename(self.N, self.C)
             self.act("%s renamed to %s (completing the swap of an interrupted import)" % (self.N, self.C))
             _remove(self.M)
@@ -242,7 +328,12 @@ class _Run:
             return
         dest = free_name(self.old, "doa2u.new-" + self.stamp)
         _rename(self.N, dest)
-        if m and matches:
+        if m and matches and self.from_game:   # S13: a ready state the game has not put in place yet, C or no C
+            self.act("%s moved to %s (an earlier import's library that was not put in place yet; this import replaces "
+                     "it)" % (self.N, dest))
+            _remove(self.M)
+            self.act("%s removed" % self.M)
+        elif m and matches:
             self.act("%s moved to %s (the swap had not started: %s was kept)" % (self.N, dest, self.C))
             _remove(self.M)
             self.act("%s removed" % self.M)
@@ -288,8 +379,11 @@ class _Run:
 
     # 5
     def pivots(self, recipes):
-        with open(self.xbe, "rb") as f:
-            raw = f.read()
+        try:
+            with open(self.xbe, "rb") as f:
+                raw = f.read()
+        except OSError as e:
+            raise ImportRefused(self.xbe, "could not be read (%s)" % e, code=READ_ERROR)
         self.pivot_rows, self.no_eyes = {}, {}
         for c in sorted({s["source"]["character"] for s in recipes} & set(split.PIVOT_CHARACTERS)):
             try:
@@ -319,12 +413,38 @@ class _Run:
         for a in self.sources_missing:
             self.say("editor source %s: no recipe (its part is left out by the planner)" % a)
         self.reports = {}
+        extra = {}   # only the keywords today's callers already pass when neither mode is on (spec 4.3)
+        if self.progress is not None:
+            total, done, lock = len(editor) + len(pivot), [0], threading.Lock()
+            self.at("progress", 0, total)
+
+            def one_done(entry):
+                with lock:     # convert's worker threads: the count and its line go out in order
+                    done[0] += 1
+                    self.at("progress", done[0], total)
+            extra["progress"] = one_done
+        if self.from_game:
+            extra.update(max_parallel=self.slots(), slot_cap=convert.MAX_SLOTS)
         for route, chosen in (("editor", editor), ("pivot", pivot)):
             self.say("converting %d recipes (%s route) into %s" % (len(chosen), route, os.path.join(self.cache, route)))
             self.reports[route] = self.convert_fn(
                 chosen, engine_dir=self.engine, cache_dir=os.path.join(self.cache, route), game_dir=self.game,
                 doa2u_dir=self.doa2u, source_executable=self.xbe, expected=self.expected, left_out=left_out,
-                route=route)
+                route=route, **extra)
+
+    def slots(self):
+        """convert.slot_count over the machine's readings; a reading that is None or raises gives 1 slot (cost: a
+        slower import, never a wrong one; ruling R1)."""
+        try:
+            cores, free = self.machine()
+            if cores is None or free is None:
+                raise ValueError("cores %r, free RAM %r" % (cores, free))
+            n = convert.slot_count(cores, free, convert.WORKER_PEAK)
+        except Exception as e:   # any failure of the two readings (ctypes missing, no windll, a failed call)
+            self.say("conversion slots: 1 (the core count or the free RAM could not be read: %s)" % e)
+            return 1
+        self.say("conversion slots: %d (%d cores, %d MB free RAM)" % (n, cores, free // (1024 * 1024)))
+        return n
 
     # 7
     def converted(self, recipes):
@@ -424,20 +544,32 @@ class _Run:
         return total
 
     def run(self):
-        """The steps; an OSError outside the swap becomes an ImportRefused naming the step (fix round 1, m1), and a
-        refusal once the lock is held leaves a failure report (m4)."""
+        """The steps, then the end lines: a refusal is `@refused <code> <text>` and `@result failed <report or ->`."""
         try:
+            return self.steps()
+        except ImportRefused as e:
+            self.at("refused", e.code, e)
+            self.at("result", "failed", self.fail_path or "-")
+            raise
+
+    def steps(self):
+        """An OSError outside the swap becomes an ImportRefused naming the step (fix round 1, m1), and a refusal once
+        the lock is held leaves a failure report (m4)."""
+        try:
+            self.at("phase", "checking")
             self.step = "checking the inputs"
             self.inputs()
-            self.step = "checking whether DOA4 is running"
-            self.process_check()
+            if not self.from_game:
+                self.step = "checking whether DOA4 is running"
+                self.process_check()
             self.step = "taking the import lock"
             with _Lock(os.path.join(self.work, "doa2u.lock")):
                 self.locked = True
                 try:
                     return self.locked_steps()
                 except OSError as e:
-                    refusal = ImportRefused(self.ud, "the import stopped while %s (%s)" % (self.step, e))
+                    refusal = ImportRefused(self.ud, "the import stopped while %s (%s)" % (self.step, e),
+                                            code=self.code_of(e))
                     self.fail_report(refusal)
                     raise refusal from e
                 except ImportRefused as e:
@@ -449,34 +581,67 @@ class _Run:
     def locked_steps(self):
         self.step = "handling the leftover states"
         self.leftovers()
-        self.step = "checking that costumes/doa2u can be renamed"
-        self.round_trip()
+        if self.from_game:
+            self.at("phase", "templates")
+            self.step = "deriving the template files"
+            templates.derive_templates(self.game, os.path.join(self.engine, "_internal", "data"))
+        else:
+            self.step = "checking that costumes/doa2u can be renamed"
+            self.round_trip()
         self.step = "reading the recipes"
         recipes, left_out = convert.build_recipes(os.path.join(self.engine, "_internal", "data"))
         table = split.load_table()
         self.step = "reading the eye pivots"
         self.pivots(recipes)
         self.step = "converting"
+        self.at("phase", "converting")
         self.conversions(recipes, left_out, table)
         self.step = "reading the conversions"
         by_character = self.converted(recipes)
         self.step = "planning"
+        self.at("phase", "planning")
         plans = self.plans(recipes, by_character, table)
         self.step = "writing the library"
+        self.at("phase", "writing")
         lib = library.build(plans, self.N)
         if lib["outfits"] == 0:
             raise ImportRefused(self.N, "no outfit survived: the old costumes/doa2u is kept")
-        self.step = "swapping the library in"
-        self.swap()
+        if self.from_game:
+            self.step = "writing the ready marker"
+            self.write_ready()
+            self.step = "removing the plans folder"
+            self.remove_plans()
+        else:
+            self.step = "swapping the library in"
+            self.swap()
         self.step = "writing the report"
         return self.finish(recipes, left_out, lib)
+
+    # 10, --from-game
+    def write_ready(self):
+        """B2: N/doa2u-import.json with both version numbers first, then M; a failure before M leaves N only, which the
+        next run supersedes and the game's start leaves alone."""
+        numbers = load_data("version.json")
+        self.versions = {k: int(numbers[k]) for k in ("conversion_version", "library_version")}
+        _write_new(os.path.join(self.N, VERSION_FILE), (json.dumps(self.versions) + "\n").encode("ascii"))
+        _write_new(self.M, (_sha1_file(os.path.join(self.N, "manifest.txt")) + "\n").encode("ascii"))
+        self.act("%s written (the new library in %s is put in place when the game next starts)" % (self.M, self.N))
+
+    def remove_plans(self):
+        """N8: this run's plans folder; library.build copied every file it names into N. A failure is a warning."""
+        try:
+            shutil.rmtree(self.plans_folder)
+            self.plans_removed = True
+        except OSError as e:
+            self.plans_removed = False
+            self.say("warning: the plans folder %s could not be removed (%s)" % (self.plans_folder, e))
 
     def common(self):
         return {"format": 1, "stamp": self.stamp,
                 "inputs": {"user_data": self.ud, "engine": os.path.abspath(self.engine),
                            "game": os.path.abspath(self.game), "doa2u": os.path.abspath(self.doa2u), "xbe": self.xbe,
                            "cache": self.cache, "expected": self.expected},
-                "guards": GUARDS["nt" if os.name == "nt" else "posix"],
+                "guards": GUARDS["from_game" if self.from_game else "nt" if os.name == "nt" else "posix"],
                 "state_actions": [a for a in self.actions if not a.startswith(self.C + " moved to")
                                   and a != "%s renamed to %s" % (self.N, self.C)],
                 "swap_actions": [a for a in self.actions if a.startswith(self.C + " moved to")
@@ -512,19 +677,30 @@ class _Run:
     def fail_report(self, refusal):
         """m4: a short report of a refused or failed run (after the lock), at the same path pattern."""
         report = dict(self.common(), result="refused", refusal=str(refusal), step=self.step)
+        if self.from_game:
+            report.update(from_game=True, refusal_code=refusal.code)
         path, error = self.write_report(report)
+        self.fail_path = path
         self.say("report: %s" % path if path else "warning: %s" % error)
 
     def finish(self, recipes, left_out, lib):
         report = dict(self.common(), result="done", recipes=len(recipes), left_out_recipes=list(left_out),
                       plans_folder=self.plans_folder, plans=self.plan_reports, library=lib, folder=self.C,
                       cache_bytes=self.cache_bytes())
+        if self.from_game:
+            report.update(result=READY, from_game=True, folder=self.N, ready_marker=self.M, versions=self.versions,
+                          plans_removed=self.plans_removed)
         report["seconds"] = round(time.monotonic() - self.started, 1)
         path, error = self.write_report(report)
         report["report_write_error"] = error
         self.summary(report)
-        if error:   # m1: the swap is done, so this is a warning and the run still succeeds
+        if error and self.from_game:   # N + M are in place: a warning, and the run is still ready
+            self.say("warning: the new library IS ready in %s; the report %s" % (self.N, error))
+        elif error:   # m1: the swap is done, so this is a warning and the run still succeeds
             self.say("warning: the new library IS installed in %s; the report %s" % (self.C, error))
+        if self.from_game:
+            self.at("phase", READY)
+            self.at("result", READY, path or "-")
         return report
 
     def summary(self, report):
@@ -539,15 +715,21 @@ class _Run:
         if report["archived_previous"]:
             self.say("previous library: %s" % report["archived_previous"])
         self.say("cache: %s (%d bytes)" % (self.cache, report["cache_bytes"]))
-        self.say("costumes/doa2u: %s" % self.C)
+        if self.from_game:
+            self.say("new library: %s (put in place when the game next starts)" % self.N)
+        else:
+            self.say("costumes/doa2u: %s" % self.C)
         self.say("report: %s" % report["report_path"])
 
 
 def run_import(user_data, *, engine_dir, game_dir, doa2u_dir, cache=None, expected=None, clock=None,
-               game_running=None, convert_fn=None) -> dict:
+               game_running=None, convert_fn=None, from_game=False, progress=None, machine=None) -> dict:
     """Import every DOA2U costume into <user_data>/costumes/doa2u (the steps in the module docstring) and return the
     report (also written to <ud>/costumes_work/doa2u-import-<stamp>.json). cache: default <ud>/costumes_work/
     doa2u-cache; expected: the expected-hash list (default the package's data/expected_outputs.json; absent = no
     known copy). Test seams: clock() -> datetime (default local time), game_running() -> bool (default the tasklist /
-    ps check), convert_fn (default convert.convert). Raises ImportRefused on every refusal or failure."""
-    return _Run(user_data, engine_dir, game_dir, doa2u_dir, cache, expected, clock, game_running, convert_fn).run()
+    ps check), convert_fn (default convert.convert). Raises ImportRefused on every refusal or failure.
+    from_game: the --from-game mode (module docstring); progress: a callable taking one `@` line str (emit prints
+    them); machine() -> (cores, free RAM bytes), the slot rule's readings (default convert.machine)."""
+    return _Run(user_data, engine_dir, game_dir, doa2u_dir, cache, expected, clock, game_running, convert_fn,
+                from_game=from_game, progress=progress, machine=machine).run()

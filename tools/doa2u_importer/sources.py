@@ -27,7 +27,7 @@ import os
 import re
 import struct
 
-from . import ImportRefused, load_data
+from . import DOA4_DIFFER, NO_WRITE, READ_ERROR, WRONG_DOA2U, ImportRefused, load_data
 
 AFS_FILES = ("datadvd.afs", "datahdd.afs", "datahdd2.afs")
 XBE_NAMES = ("DOA2.xbe", "default.xbe")
@@ -77,14 +77,15 @@ def check_doa4(doa4_dir, pins=None):
         pins = load_data("pins.json")["doa4_xex"]
     xex = os.path.join(doa4_dir, "default.xex")
     if not os.path.isfile(xex):
-        raise ImportRefused(xex, "not found (choose the DOA4 folder that holds default.xex and chrtwo.afs)")
+        raise ImportRefused(xex, "not found (choose the DOA4 folder that holds default.xex and chrtwo.afs)",
+                            code=DOA4_DIFFER)
     sha = _sha256_file(xex)
     if sha not in pins:
         raise ImportRefused(xex, "this default.xex is not a supported DOA4 version (the original DOA4 or Rev 1); "
-                                 "SHA-256 " + sha)
+                                 "SHA-256 " + sha, code=DOA4_DIFFER)
     afs = os.path.join(doa4_dir, "chrtwo.afs")
     if not os.path.isfile(afs):
-        raise ImportRefused(afs, "not found beside default.xex")
+        raise ImportRefused(afs, "not found beside default.xex", code=DOA4_DIFFER)
     pin = pins[sha]
     return dict(key=pin["key"], label=pin["label"], sha256=sha, templates_verified=bool(pin["templates_verified"]),
                 xex=xex, afs=afs)
@@ -99,10 +100,11 @@ def resolve_doa2u_folder(folder):
             break
     else:
         raise ImportRefused(os.path.join(folder, AFS_FILES[0]),
-                            "not found here or in its DOA2 subfolder (choose the DOA2U folder that holds datadvd.afs)")
+                            "not found here or in its DOA2 subfolder (choose the DOA2U folder that holds datadvd.afs)",
+                            code=WRONG_DOA2U)
     for name in AFS_FILES[1:]:
         if not os.path.isfile(os.path.join(cand, name)):
-            raise ImportRefused(os.path.join(cand, name), "not found beside datadvd.afs")
+            raise ImportRefused(os.path.join(cand, name), "not found beside datadvd.afs", code=WRONG_DOA2U)
     return cand
 
 
@@ -114,7 +116,8 @@ def find_xbe(afs_folder):
             path = os.path.join(d, name)
             if os.path.isfile(path):
                 return path
-    raise ImportRefused(afs_folder, "DOA2.xbe (or default.xbe) not found in this folder, its parent or its grandparent")
+    raise ImportRefused(afs_folder, "DOA2.xbe (or default.xbe) not found in this folder, its parent or its grandparent",
+                        code=WRONG_DOA2U)
 
 
 def cert_offset(raw):
@@ -211,22 +214,26 @@ def check_doa2u(folder, work_dir, xbe_sha256=None, span_table=None, restore=None
     target = os.path.join(work_dir, "DOA2.xbe")
     if _norm(target) == _norm(xbe):
         raise ImportRefused(target, "is the player's own DOA2U executable; choose another work folder")
-    if _sha256_file(xbe) == xbe_sha256:
-        return xbe
-    with open(xbe, "rb") as f:
-        raw = bytearray(f.read())
+    try:   # the player's own file (an OneDrive online-only file can fail here): read-error names it (spec 5)
+        if _sha256_file(xbe) == xbe_sha256:
+            return xbe
+        with open(xbe, "rb") as f:
+            raw = bytearray(f.read())
+    except OSError as e:
+        raise ImportRefused(xbe, "could not be read (%s)" % e, code=READ_ERROR)
     try:
         bad = bad_section(raw)
         cert = cert_offset(raw)
         if cert < 0 or cert + CERT_REGION + 4 > len(raw):
-            raise ImportRefused(xbe, "certificate at 0x%X lies outside the file (0x%X bytes)" % (cert, len(raw)))
+            raise ImportRefused(xbe, "certificate at 0x%X lies outside the file (0x%X bytes)" % (cert, len(raw)),
+                                code=WRONG_DOA2U)
         if bad is not None:
             raise ImportRefused(xbe, "section %d %s: digest does not match its bytes (the executable was changed)"
-                                % bad)
+                                % bad, code=WRONG_DOA2U)
         struct.pack_into("<I", raw, cert + CERT_MEDIA, restore[0])
         struct.pack_into("<I", raw, cert + CERT_REGION, restore[1])
     except (struct.error, IndexError, ValueError):
-        raise ImportRefused(xbe, "not a readable XBE (headers truncated)")
+        raise ImportRefused(xbe, "not a readable XBE (headers truncated)", code=WRONG_DOA2U)
     created = not os.path.isdir(work_dir)
     temp = target + ".tmp%d" % os.getpid()
 
@@ -257,18 +264,19 @@ def check_doa2u(folder, work_dir, xbe_sha256=None, span_table=None, restore=None
             copy = f.read()
     except OSError as e:
         left = undo()
-        raise ImportRefused(target, "could not write the restored copy (%s)%s" % (e, left))
+        raise ImportRefused(target, "could not write the restored copy (%s)%s" % (e, left), code=NO_WRITE)
     left = undo()
     if span_table is None:
         span_table = load_data("xbe_spans.json")["spans"]
     name = first_differing_span(copy, span_table)
     if name is None:
-        raise ImportRefused(xbe, "differs from the supported DOA2U build outside the named fields" + left)
+        raise ImportRefused(xbe, "differs from the supported DOA2U build outside the named fields" + left,
+                            code=WRONG_DOA2U)
     m = re.match(r"section (\d+)$", name)
     if m:  # the table holds 'section <i>'; the name comes from the player's own file
         names = {i: nm for i, nm, _, _, _, _ in sections(copy)}
         name = "section %s %s" % (m.group(1), names.get(int(m.group(1)), "?"))
-    raise ImportRefused(xbe, "differs from the supported DOA2U build in " + name + left)
+    raise ImportRefused(xbe, "differs from the supported DOA2U build in " + name + left, code=WRONG_DOA2U)
 
 
 def _norm(path):

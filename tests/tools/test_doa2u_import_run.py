@@ -1147,5 +1147,431 @@ class RolesEqualBody0Tests(unittest.TestCase):
         self.assertEqual(len(paths), len(set(paths)))
 
 
+# ------------------------------------------------------------- one-pick import Task 1: --from-game, @ lines (spec 4.3)
+from tools.doa2u_importer import templates  # noqa: E402
+
+GIB = 1024 ** 3
+CODES = r"(wrong-doa2u|doa4-files-differ|no-space|no-write|read-error|locked|other)"
+GRAMMAR = [re.compile(p) for p in (r"@phase (checking|templates|converting|planning|writing|ready)\Z",
+                                    r"@progress (\d+) (\d+)\Z", r"@result (ready|failed) (\S.*)\Z",
+                                    r"@refused " + CODES + r" (\S.*)\Z")]
+VERSIONS = b'{"conversion_version": 1, "library_version": 1}\n'
+
+
+def at_lines(text):
+    """The @ lines of a stdout text; every line that starts with @ must match the grammar (spec 4.3, plan-check S4)."""
+    out = []
+    for line in text.splitlines():
+        if line.startswith("@"):
+            if not any(g.match(line) for g in GRAMMAR):
+                raise AssertionError("not a grammar line: %r" % line)
+            out.append(line)
+    return out
+
+
+class FakeConvertFG(FakeConvert):
+    """FakeConvert plus the keywords importer passes under --from-game / --progress: max_parallel and slot_cap
+    (required: the real convert takes both, and --from-game always passes them), progress (optional, called once per
+    finished job with its entry, as convert does). Records each call's (route, max_parallel, slot_cap) and, when given
+    an `events` list, appends ("convert", route) to it."""
+
+    def __init__(self, events=None, **kw):
+        super().__init__(**kw)
+        self.events, self.slots = events, []
+
+    def __call__(self, recipes, *, max_parallel, slot_cap, progress=None, **kw):
+        if self.events is not None:
+            self.events.append(("convert", kw.get("route")))
+        self.slots.append((kw.get("route"), max_parallel, slot_cap))
+        report = super().__call__(recipes, **kw)
+        for e in report["recipes"]:
+            if progress is not None:
+                progress(e)
+        return report
+
+
+class FromGameCase(RunCase):
+    """RunCase with templates.derive_templates recorded (its real checks need a pinned DOA4) and the from-game run."""
+
+    def setUp(self):
+        super().setUp()
+        self.derive_error = None
+        p = mock.patch.object(templates, "derive_templates", side_effect=self._derive)
+        p.start()
+        self.addCleanup(p.stop)
+        self.lines, self.running_calls = [], []
+
+    def _derive(self, game_dir, data_dir, *a, **k):
+        self.inputs.append(("derive_templates", game_dir, data_dir))
+        if self.derive_error is not None:
+            raise self.derive_error
+        return []
+
+    def running(self):
+        self.running_calls.append(1)
+        return True                       # the game itself is the parent of a --from-game run: always "running"
+
+    def run_fg(self, fake=None, clock=T1, machine=(16, 32 * GIB), **kw):
+        """machine: a (cores, free RAM) reading, or a callable standing in for convert.machine."""
+        args = dict(from_game=True, progress=self.lines.append,
+                    machine=machine if callable(machine) else (lambda: machine), game_running=self.running)
+        args.update(kw)
+        return self.run_import(fake if fake is not None else FakeConvertFG(events=self.inputs), clock=clock, **args)
+
+    def refused_fg(self, *a, **kw):
+        with self.assertRaises(ImportRefused) as cm:
+            self.run_fg(*a, **kw)
+        return cm.exception
+
+    def lib_files(self, salt):
+        out = dict(c_files("tin01", salt))
+        out["doa2u-import.json"] = spec_of(VERSIONS)
+        return out
+
+
+class FromGameTests(FromGameCase):
+    def test_from_game_skips_process_check(self):
+        report = self.run_fg()
+        self.assertEqual(self.running_calls, [])                  # never asked: the check would always refuse
+        self.assertEqual(report["result"], importer.READY)
+        self.assertTrue(os.path.isfile(self.M))
+        # control: the same seam refuses a run without the flag
+        self.assertEqual(self.refused(FakeConvert(), clock=T2, game_running=self.running),
+                         "close DOA4 first: dead_or_alive_4.exe is running")
+        self.assertEqual(len(self.running_calls), 1)
+
+    def test_from_game_stops_at_n_and_m(self):
+        self.first_run("run1")
+        before = tree(self.ud)
+        report = self.run_fg(FakeConvertFG(salt="run2"), clock=T2)
+        after = tree(self.ud)
+        manifest = read(os.path.join(self.N, "manifest.txt"))
+        self.assertEqual(read(self.M), (sha1(manifest) + "\n").encode("ascii"))
+        want = dict(before)                                       # C byte for byte as before, nothing archived
+        want.update(under("costumes_work/doa2u.new", dict(self.lib_files("run2"), **{"manifest.txt": spec_of(manifest)})))
+        want["costumes_work/doa2u.ready"] = spec_of(read(self.M))
+        want["costumes_work/doa2u-import-%s.json" % S2] = "report"
+        self.assertEqual(after, want)
+        self.assertTrue(manifest2.parse(manifest).ok)
+        path = self.p("costumes_work", "doa2u-import-%s.json" % S2)
+        self.assertEqual((report["result"], report["folder"], report["report_path"]), ("ready", self.N, path))
+        self.assertEqual(self.lines[-2:], ["@phase ready", "@result ready %s" % path])
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["result"], "ready")
+
+    def test_from_game_writes_versions(self):
+        with open(os.path.join(ROOT, "tools", "doa2u_importer", "data", "version.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"conversion_version": 1, "library_version": 1})
+        report = self.run_fg()
+        self.assertEqual(read(os.path.join(self.N, "doa2u-import.json")), VERSIONS)
+        self.assertEqual(report["versions"], {"conversion_version": 1, "library_version": 1})
+        # B2: the versions file is written BEFORE M: a failed versions write leaves no M (the next start installs
+        # nothing), and refuses no-write
+        shutil.rmtree(self.ud)
+        os.makedirs(self.ud)
+        self.lines.clear()
+        target = os.path.join(self.N, "doa2u-import.json")
+        real = importer._rename
+        hits = []
+
+        def rename(src, dst):
+            if dst == target:
+                hits.append(dst)
+                raise PermissionError(13, "denied", dst)
+            return real(src, dst)
+        with mock.patch.object(importer, "_rename", rename):
+            e = self.refused_fg(clock=T2)
+        self.assertEqual(hits, [target])
+        self.assertEqual((e.code, e.path), ("no-write", target))
+        self.assertFalse(os.path.exists(self.M))
+        self.assertEqual([n for n in os.listdir(self.N) if ".tmp" in n], [])
+        self.assertEqual(self.lines[-2:], ["@refused no-write %s" % e,
+                                           "@result failed %s" % self.p("costumes_work", "doa2u-import-%s.json" % S2)])
+
+    def test_from_game_supersedes_ready_state(self):
+        """S13: row 1 is N + M with no C (the old code renames N to C there: the predicted RED); row 2 is N + M + C.
+        In both, N moves to costumes_old/doa2u.new-<stamp>, M is removed, and C is never renamed."""
+        old_n = {"manifest.txt": b"doa4-costumes 2\n", "a.bin": b"an earlier ready library"}
+        old_c = {"manifest.txt": b"doa4-costumes 2\n#old\n", "b.bin": b"installed library"}
+        for name, with_c in (("N + M, no C", False), ("N + M + C", True)):
+            with self.subTest(name):
+                shutil.rmtree(self.ud)
+                shutil.rmtree(self.cache, True)
+                os.makedirs(self.ud)
+                self.out = io.StringIO()
+                self.plant("costumes_work/doa2u.new", old_n)
+                put(self.M, (sha1(old_n["manifest.txt"]) + "\n").encode("ascii"))
+                if with_c:
+                    self.plant("costumes/doa2u", old_c)
+                report = self.run_fg()
+                after = tree(self.ud)
+                dest = self.p("costumes_old", "doa2u.new-" + S1)
+                manifest = read(os.path.join(self.N, "manifest.txt"))
+                want = self.with_reports(self.work(), [S1])
+                want.update(under("costumes_old/doa2u.new-" + S1, {k: spec_of(v) for k, v in old_n.items()}))
+                want.update(under("costumes_work/doa2u.new", dict(self.lib_files("run1"),
+                                                                  **{"manifest.txt": spec_of(manifest)})))
+                want["costumes_work/doa2u.ready"] = spec_of((sha1(manifest) + "\n").encode("ascii"))
+                if with_c:
+                    want.update(under("costumes/doa2u", {k: spec_of(v) for k, v in old_c.items()}))
+                self.assertEqual(after, want)
+                self.assertEqual(os.path.isdir(self.C), with_c)
+                self.assertEqual(report["state_actions"][0], "%s moved to %s (an earlier import's library that was "
+                                                             "not put in place yet; this import replaces it)"
+                                 % (self.N, dest))
+
+    def test_from_game_derives_templates_first(self):
+        self.run_fg()
+        names = [e[0] for e in self.inputs]
+        self.assertEqual(self.inputs[names.index("derive_templates")],
+                         ("derive_templates", self.game, os.path.join(self.engine, "_internal", "data")))
+        self.assertLess(names.index("derive_templates"), names.index("build_recipes"))
+        self.assertLess(names.index("derive_templates"), names.index("convert"))
+        self.assertEqual(names.count("derive_templates"), 1)
+        # a refusal there: nothing converted, @refused other, then the failure report's path
+        shutil.rmtree(self.ud)
+        os.makedirs(self.ud)
+        self.inputs.clear()
+        self.lines.clear()
+        self.derive_error = ImportRefused("x.xex", "boom")
+        fake = FakeConvertFG()
+        e = self.refused_fg(fake, clock=T2)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(self.lines[-2:], ["@refused other x.xex: boom",
+                                           "@result failed %s" % self.p("costumes_work", "doa2u-import-%s.json" % S2)])
+        self.assertEqual(e.code, "other")
+
+    def test_from_game_slots_from_machine(self):
+        cases = [((16, 32 * GIB), 8, "conversion slots: 8 (16 cores, 32768 MB free RAM)"),
+                 ((4, 8 * GIB), 2, "conversion slots: 2 (4 cores, 8192 MB free RAM)"),
+                 ((None, 8 * GIB), 1, "conversion slots: 1 (the core count or the free RAM could not be read: "
+                                      "cores None, free RAM 8589934592)"),
+                 (OSError("no reading"), 1, "conversion slots: 1 (the core count or the free RAM could not be read: "
+                                            "no reading)")]
+        for machine, slots, line in cases:
+            with self.subTest(slots=slots, line=line[-30:]):
+                shutil.rmtree(self.ud)
+                shutil.rmtree(self.cache, True)
+                os.makedirs(self.ud)
+                self.out = io.StringIO()
+                fake = FakeConvertFG()
+
+                def reading(machine=machine):
+                    if isinstance(machine, BaseException):
+                        raise machine
+                    return machine
+                self.run_fg(fake, machine=reading)
+                self.assertEqual(fake.slots, [("editor", slots, convert.MAX_SLOTS), ("pivot", slots, convert.MAX_SLOTS)])
+                self.assertEqual(self.out.getvalue().count(line), 1)
+
+    def test_without_flag_unchanged(self):
+        """Spec 4.3: no --from-game, no progress: the process check and the round trip run, no @ line, no versions
+        file, the plans folder stays, and convert gets exactly today's keywords (FakeConvert refuses any other)."""
+        self.first_run()
+        report = self.run_import(FakeConvert(salt="run2"), clock=T2)
+        self.assertEqual(at_lines(self.out.getvalue()), [])
+        self.assertNotIn("@", "".join(line[:1] for line in self.out.getvalue().splitlines()))
+        self.assertFalse(os.path.exists(os.path.join(self.C, "doa2u-import.json")))
+        self.assertTrue(os.path.isdir(os.path.join(self.cache, "plans", S2)))
+        self.assertEqual(report["result"], "done")
+        self.assertNotIn("derive_templates", [e[0] for e in self.inputs])
+
+    @unittest.skipUnless(os.name == "nt", "a held file blocks a folder rename on Windows only")
+    def test_from_game_with_c_held_open(self):
+        """Spec 4.3: the rename round trip is skipped, so a C the running game holds open (as FileSource::Open holds
+        it) does not stop the run; without the flag the same state refuses (test_rerun_with_files_held_open_keeps_old)."""
+        self.first_run()
+        old_c = tree(self.C)
+        close = hold_open(os.path.join(self.C, "tin01-ed.tpr"))
+        self.addCleanup(close)
+        report = self.run_fg(FakeConvertFG(salt="run2"), clock=T2)
+        close()
+        self.assertEqual(report["result"], "ready")
+        self.assertEqual(tree(self.C), old_c)
+        self.assertEqual([n for n in os.listdir(self.p("costumes_old"))], [])
+
+    def test_from_game_removes_plans_folder(self):
+        """N8: the plans folder of a ready run is removed (library.build copied every file it names into N)."""
+        report = self.run_fg()
+        self.assertEqual(report["plans_folder"], os.path.join(self.cache, "plans", S1))
+        self.assertFalse(os.path.exists(report["plans_folder"]))
+        self.assertTrue(os.path.isdir(os.path.join(self.cache, "editor")))       # the conversions stay
+
+
+class AtLineTests(FromGameCase):
+    def cli(self, *extra, ud=None):
+        out, err = io.StringIO(), io.StringIO()
+        self.cli_fake = FakeConvertFG(events=self.inputs)
+        with mock.patch.object(convert, "convert", self.cli_fake), \
+                mock.patch.object(convert, "machine", return_value=(16, 32 * GIB)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["import", "--user-data", ud or self.ud, "--engine", self.engine, "--game", self.game,
+                             "--doa2u", self.doa2u, "--cache", self.cache, "--expected", self.expected] + list(extra))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_at_lines_grammar(self):
+        self.recipes = [ti.recipe("tin01", 1, "tin00"), ti.recipe("jan01", 2, "jan00"), ti.recipe("tin02", 1, "tin00",
+                                                                                                    menu_costume=2)]
+        put(self.xbe, pivot_xbe({2: ti.LEON_PIVOTS}))
+        with mock.patch.object(importer, "default_game_running", return_value=True):
+            code, out, err = self.cli("--from-game", "--progress")
+        self.assertEqual((code, err), (0, ""))
+        lines = at_lines(out)
+        self.assertTrue(any(not line.startswith("@") for line in out.splitlines()))   # plain text is there too
+        phases = [line.split(" ")[1] for line in lines if line.startswith("@phase ")]
+        self.assertEqual(phases, ["checking", "templates", "converting", "planning", "writing", "ready"])
+        progress = [tuple(int(x) for x in line.split(" ")[1:]) for line in lines if line.startswith("@progress ")]
+        total = 3                                     # editor call: tin01, tin02; pivot call: jan01 (S5)
+        self.assertEqual(sum(len(c["assets"]) for c in self.cli_fake.calls), total)
+        self.assertEqual(progress, [(0, total), (1, total), (2, total), (3, total)])
+        self.assertEqual(out.splitlines()[-1], "@result ready %s" % self.p("costumes_work", self.newest_report()))
+        # without --progress: no @ line; a refusal ends @refused, then @result failed - (no report before the lock)
+        code, out, err = self.cli("--from-game", ud=os.path.join(self.tmp, "none"))
+        self.assertEqual((code, at_lines(out)), (1, []))
+        missing = os.path.join(self.tmp, "none")
+        code, out, err = self.cli("--from-game", "--progress", ud=missing)
+        self.assertEqual(code, 1)
+        self.assertEqual(out.splitlines()[-2:], ["@refused other %s: not found (choose the DOA4 user data folder)"
+                                                 % missing, "@result failed -"])
+        self.assertIn("import refused: %s: not found" % missing, err)
+
+    def newest_report(self):
+        work = self.p("costumes_work")
+        return sorted(n for n in os.listdir(work) if REPORT.match("costumes_work/" + n))[-1]
+
+    def test_at_line_non_ascii_path(self):
+        """Review Focus 2, T2.21: a user data path with a letter in the code page (Ü) and two outside it (Жд); the
+        game reads the log as UTF-8, so the bytes are decoded that way whatever the console's code page is."""
+        self.ud = os.path.join(self.tmp, "ud Ü Жд")
+        os.makedirs(self.ud)
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="cp1252", errors="strict", newline="\n")
+        with contextlib.redirect_stdout(stream):
+            report = importer.run_import(self.ud, engine_dir=self.engine, game_dir=self.game, doa2u_dir=self.doa2u,
+                                         cache=self.cache, expected=self.expected, clock=lambda: T1,
+                                         game_running=self.running, convert_fn=FakeConvertFG(),
+                                         from_game=True, progress=importer.emit, machine=lambda: (4, 8 * GIB))
+            stream.flush()
+        data = raw.getvalue()
+        path = os.path.join(self.ud, "costumes_work", "doa2u-import-%s.json" % S1)
+        self.assertEqual(report["report_path"], path)
+        self.assertIn(("@result ready " + path + "\n").encode("utf-8"), data)
+        self.assertIn("Ü".encode("utf-8"), data)
+        self.assertNotIn(b"\xdc", data)                                   # never the code page's byte for Ü
+        self.assertEqual(data.decode("utf-8").splitlines()[-1], "@result ready " + path)
+
+    def test_emit_lines_whole_under_threads(self):
+        """S5: 8 threads x 200 lines through emit(); the stream writes one character at a time and yields between them
+        (a stream that is not atomic per call), so only emit's own lock keeps lines whole (T1.10)."""
+        import threading
+        import time as time_
+
+        class SlowStream:
+            def __init__(self):
+                self.parts = []
+
+            def write(self, s):
+                for ch in s:
+                    self.parts.append(ch)
+                    time_.sleep(0)
+                return len(s)
+
+            def flush(self):
+                pass
+        stream = SlowStream()
+
+        def worker(t):
+            for i in range(200):
+                importer.emit("@progress %d %d" % (t, i))
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(8)]
+        with contextlib.redirect_stdout(stream):
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+        lines = "".join(stream.parts).split("\n")
+        self.assertEqual(lines[-1], "")
+        self.assertEqual(sorted(lines[:-1]), sorted("@progress %d %d" % (t, i) for t in range(8) for i in range(200)))
+        self.assertEqual(len(at_lines("\n".join(lines))), 1600)
+
+    def test_refusal_codes(self):
+        """Each refusal kind through a run (S4): its @refused code, then @result failed with the report or -."""
+        def fresh():
+            shutil.rmtree(self.ud, True)
+            os.makedirs(self.ud)
+            self.lines.clear()
+        report = self.p("costumes_work", "doa2u-import-%s.json" % S1)
+        # wrong DOA2U xbe: the real check over a folder whose xbe is not an XBE
+        fresh()
+        for name in ("datadvd.afs", "datahdd.afs", "datahdd2.afs"):
+            put(os.path.join(self.doa2u, name), b"afs")
+        bad = put(os.path.join(self.doa2u, "DOA2.xbe"), b"not an xbe")
+        self.unpatch()
+        self.patch((sources, "check_doa4"), (convert, "build_recipes"))
+        e = self.refused_fg()
+        self.assertEqual(self.lines[-2:], ["@refused wrong-doa2u %s: not a readable XBE (headers truncated)" % bad,
+                                           "@result failed -"])
+        # check_doa4's pins: the real check over a default.xex that is no pinned DOA4
+        fresh()
+        self.unpatch()
+        self.patch((sources, "check_doa2u"), (convert, "build_recipes"))
+        put(os.path.join(self.game, "default.xex"), b"not a pinned xex")
+        e = self.refused_fg()
+        self.assertEqual(e.code, "doa4-files-differ")
+        self.assertEqual(self.lines[-2:], ["@refused doa4-files-differ %s" % e, "@result failed -"])
+        self.unpatch()
+        self.patch((sources, "check_doa4"), (sources, "check_doa2u"), (convert, "build_recipes"))
+        # the import lock
+        fresh()
+        fd = hold_lock(self.p("costumes_work", "doa2u.lock"))
+        try:
+            e = self.refused_fg()
+        finally:
+            os.close(fd)
+        self.assertEqual(self.lines[-2:], ["@refused locked %s: another DOA2U import is running for this user data"
+                                           % self.p("costumes_work", "doa2u.lock"), "@result failed -"])
+        # the N write (library.build into costumes_work/doa2u.new)
+        fresh()
+        target = []
+
+        def write_copy(path, data):
+            target.append(path)
+            raise PermissionError(13, "denied", path)
+        with mock.patch.object(library, "_write_copy", write_copy):
+            e = self.refused_fg()
+        self.assertTrue(target and target[0].startswith(self.N + os.sep), target)
+        self.assertEqual((e.code, str(e)), ("no-write", "%s: the import stopped while writing the library (%s)"
+                                            % (self.ud, PermissionError(13, "denied", target[0]))))
+        self.assertEqual(self.lines[-2:], ["@refused no-write %s" % e, "@result failed %s" % report])
+        # the M write
+        fresh()
+        real = importer._rename
+
+        def rename(src, dst):
+            if dst == self.M:
+                raise PermissionError(13, "denied", dst)
+            return real(src, dst)
+        with mock.patch.object(importer, "_rename", rename):
+            e = self.refused_fg()
+        self.assertEqual((e.code, e.path), ("no-write", self.M))
+        self.assertTrue(os.path.isdir(self.N) and not os.path.exists(self.M))
+        self.assertEqual(self.lines[-2:], ["@refused no-write %s" % e, "@result failed %s" % report])
+        # a read error of the DOA2U executable while reading the eye pivots (the xbe path is a folder here)
+        fresh()
+        self.recipes = [ti.recipe("jan01", 2, "jan00")]
+        self.xbe = os.path.join(self.tmp, "xbe-folder")
+        os.makedirs(self.xbe, exist_ok=True)
+        e = self.refused_fg()
+        self.assertEqual((e.code, e.path), ("read-error", self.xbe))
+        self.assertTrue(e.reason.startswith("could not be read ("), e.reason)
+        self.assertEqual(self.lines[-2:], ["@refused read-error %s" % e, "@result failed %s" % report])
+        # anything else: other (a leftover N that is a file)
+        fresh()
+        put(self.N, b"x")
+        e = self.refused_fg()
+        self.assertEqual(self.lines[-2:], ["@refused other %s: is not a folder; move it away and run again" % self.N,
+                                           "@result failed %s" % report])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
