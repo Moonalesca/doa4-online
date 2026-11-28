@@ -257,6 +257,10 @@ bool IsFullscreenRepeat(std::string_view fullscreen_key, bool repeat,
   return repeat && !fullscreen_key.empty() && is_event_key && is_event_key(fullscreen_key);
 }
 
+bool StartTakesReturn(std::string_view menu_key, std::string_view start_key) {
+  return menu_key == "Escape" && start_key == "Escape";
+}
+
 std::string MenuNeedsKeyText(std::string_view label) {
   return "The menu needs a key: pick another key for " + std::string(label) + ".";
 }

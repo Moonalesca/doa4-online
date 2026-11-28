@@ -454,6 +454,16 @@ static void menu_needs_key_text() {
   CHECK(MenuNeedsKeyText("LT") == "The menu needs a key: pick another key for LT.");
 }
 
+// HK31: Start's Escape becomes Return at start only while the menu's resolved key is Escape.
+static void start_takes_return_hk31() {
+  Group("start_takes_return_hk31");
+  CHECK(StartTakesReturn("Escape", "Escape"));   // the menu is on Escape: Start moves to Return
+  CHECK(!StartTakesReturn("Return", "Escape"));  // the menu moved to Return (a swap gave Start Escape): kept as saved
+  CHECK(!StartTakesReturn("Escape", "Return"));  // Start is already elsewhere: kept
+  CHECK(!StartTakesReturn("", "Escape"));        // no menu key (impossible by K2): kept
+  CHECK(!StartTakesReturn("F1", "Space"));
+}
+
 int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "-v") == 0) g_verbose = true;
@@ -479,6 +489,7 @@ int main(int argc, char** argv) {
   same_key_hk19();
   fullscreen_repeat_hk28();
   menu_needs_key_text();
+  start_takes_return_hk31();
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

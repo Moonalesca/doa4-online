@@ -106,6 +106,11 @@ bool SameKey(std::string_view a, std::string_view b,
 bool IsFullscreenRepeat(std::string_view fullscreen_key, bool repeat,
                         const std::function<bool(std::string_view)>& is_event_key);
 
+// HK31, the app's start-up Start change: whether keybind_start (`start_key`, as saved) is set to "Return" in memory.
+// Only when it is "Escape" and the menu's key, as resolved after the saved hotkeys are applied (`menu_key`), is
+// "Escape" too; otherwise Start stays as saved (a swap may have given Start the menu's old Escape).
+bool StartTakesReturn(std::string_view menu_key, std::string_view start_key);
+
 // K1, Assign's refusal: "The menu needs a key: pick another key for <label>."
 std::string MenuNeedsKeyText(std::string_view label);
 

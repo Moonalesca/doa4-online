@@ -1708,13 +1708,6 @@ class DeadOrAlive4App : public rex::ReXApp {
       }
     });
 
-    // Escape opens the menu, so it cannot also be the keyboard's Start (the
-    // SDK default for keyboard-as-controller); applies whether or not
-    // mnk_mode is on, so turning keyboard play on later cannot clash.
-    if (rex::cvar::Query<std::string>("keybind_start") == "Escape" &&
-        rex::cvar::SetFlagByName("keybind_start", "Return")) {
-      REXLOG_INFO("[doa4][UI] keybind_start Escape -> Return (Escape opens the menu)");
-    }
     drawer_ = drawer;
     running_scale_ = rex::cvar::Query<int32_t>("resolution_scale");
     saved_scale_ = running_scale_;
@@ -1769,6 +1762,16 @@ class DeadOrAlive4App : public rex::ReXApp {
     // Hotkeys Task 5: every bind is registered now (the SDK's three before this call, the port's seven above and in
     // SetUpPhotos), so the saved keys go on them; then the typing gate.
     ReapplySavedHotkeys();
+    // Escape opening the menu cannot also be the keyboard's Start (the SDK default for keyboard-as-controller): Start's
+    // Escape becomes Return in memory, never saved, whether or not mnk_mode is on, so turning keyboard play on later
+    // cannot clash. HK31: decided after the re-apply and only while the menu's key is Escape; a menu moved to another
+    // key (a swap may have given Start the old Escape) leaves Start as saved.
+    if (doa4::hotkeys::StartTakesReturn(
+            rex::cvar::Query<std::string>(doa4::hotkeys::kHotkeys[doa4::hotkeys::kMenu].cvar),
+            rex::cvar::Query<std::string>("keybind_start")) &&
+        rex::cvar::SetFlagByName("keybind_start", "Return")) {
+      REXLOG_INFO("[doa4][UI] keybind_start Escape -> Return (Escape opens the menu)");
+    }
     if (rex::ui::Window* w = window()) {
       typing_gate_.window = w;
       w->AddInputListener(&typing_gate_, TypingGate::kZOrder);
