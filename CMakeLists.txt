@@ -101,6 +101,9 @@ set(DEADORALIVE4_SOURCES
     # Its disc extract and the swap at start (one-pick plan Task 4, doa4_doa2u_import_disc.cpp, doa4_doa2u_import_swap.cpp).
     src/doa4_doa2u_import_disc.cpp
     src/doa4_doa2u_import_swap.cpp
+    # Its screen logic and ImGui view (one-pick plan Task 5a, doa4_doa2u_import_flow.cpp, doa4_doa2u_import_view.cpp).
+    src/doa4_doa2u_import_flow.cpp
+    src/doa4_doa2u_import_view.cpp
     src/net/np_core.cpp
     src/net/np_exec.cpp
     src/net/np_gekko.cpp
