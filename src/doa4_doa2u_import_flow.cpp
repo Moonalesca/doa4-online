@@ -40,7 +40,11 @@ struct Run {
   std::mutex m;
   std::condition_variable cv;
   bool finished = false;     // under m: the worker has posted its result and touches nothing more
+  bool abandoned = false;    // under m: Shutdown gave up waiting; the worker calls post no more (the app may be gone)
   std::shared_ptr<Job> job;  // under m: the running child (Shutdown kills it)
+  // Every site that takes m: FlowBridge::Post (the post enqueue), Work (finished), Body (job set and reset) on the
+  // worker, and Shutdown on the UI thread, which releases m while it waits on cv. None waits for the UI thread while
+  // holding m, and post is a non-blocking enqueue.
 };
 
 namespace {
@@ -136,6 +140,8 @@ std::unique_ptr<Job> StartChildJob(const JobRequest& request, std::string* error
 struct FlowBridge {
   static void Post(const std::shared_ptr<Run>& run, std::function<void(Flow&, const Run*)> fn) {
     if (!run->post) return;
+    std::lock_guard<std::mutex> lock(run->m);
+    if (run->abandoned) return;  // Shutdown returned false: the post effect may point into a destroyed app
     run->post([weak = run->token, keep = run, fn = std::move(fn)] {
       const std::shared_ptr<Token> token = weak.lock();
       if (!token || !token->flow) return;  // the Flow is gone
@@ -305,6 +311,16 @@ Result JudgeChild(const ChildLines& lines, int exit_code, bool cancel_requested)
   } else if (lines.refused) {
     r.outcome = OutcomeForRefusal(lines.refused_code);
     r.detail = lines.refused_text;
+  } else if (lines.result_seen) {  // "@result failed" (or a "ready" whose exit is not 0)
+    r.outcome = Outcome::kFailed;
+    if (lines.result_word != "ready") {
+      r.detail = "the importer reported a failed run";
+      if (!lines.report.empty()) r.detail += " (report " + lines.report + ")";
+      if (exit_code != 0) r.detail += ", exit code " + ExitText(exit_code);
+    } else {
+      r.detail = "the importer ended with exit code " + ExitText(exit_code);
+      if (!lines.last_plain.empty()) r.detail += ": " + lines.last_plain;
+    }
   } else {
     r.outcome = Outcome::kFailed;
     if (exit_code == 0) {
@@ -614,24 +630,7 @@ bool Flow::Start(const fs::path& game_root, const fs::path& user_data, const fs:
     Finish(Make(Outcome::kNoWriteAccess, Utf8(work) + (ec_make ? ": " + ec_make.message() : std::string())));
     return true;
   }
-  const uint64_t need = kImportPeakBytes + (image_ ? kDiscExtractBytes : 0);
-  std::optional<uint64_t> free;
-  if (fx_.free_bytes) {
-    free = fx_.free_bytes(user_data);
-  } else {
-    std::error_code ec_space;
-    const fs::space_info info = fs::space(user_data, ec_space);
-    if (!ec_space) free = info.available;
-  }
-  if (!free) {
-    Log("free space unknown: the check is skipped");
-  } else if (*free < need) {
-    Result r = Make(Outcome::kNoSpace);
-    r.bytes_needed = need;
-    r.bytes_free = *free;
-    Finish(std::move(r));
-    return true;
-  }
+  if (!SpaceOk()) return true;
 
   if (fx_.save_pending) {
     const std::string err = fx_.save_pending(true);
@@ -653,7 +652,30 @@ bool Flow::Start(const fs::path& game_root, const fs::path& user_data, const fs:
 void Flow::Tick() {
   if (stage_ != Stage::kQueued || shut_down_) return;
   if (fx_.swap_done && !fx_.swap_done()) return;
+  if (!SpaceOk()) return;  // checked again: the queue may have waited while X2 wrote (OP6); pending stays set
   Launch();
+}
+
+bool Flow::SpaceOk() {
+  const uint64_t need = kImportPeakBytes + (image_ ? kDiscExtractBytes : 0);
+  std::optional<uint64_t> free;
+  if (fx_.free_bytes) {
+    free = fx_.free_bytes(user_data_);
+  } else {
+    std::error_code ec_space;
+    const fs::space_info info = fs::space(user_data_, ec_space);
+    if (!ec_space) free = info.available;
+  }
+  if (!free) {
+    Log("free space unknown: the check is skipped");
+    return true;
+  }
+  if (*free >= need) return true;
+  Result r = Make(Outcome::kNoSpace);
+  r.bytes_needed = need;
+  r.bytes_free = *free;
+  Finish(std::move(r));
+  return false;
 }
 
 void Flow::Launch() {
@@ -708,6 +730,7 @@ bool Flow::Shutdown(std::chrono::milliseconds bound) {
       run->cv.wait_until(lock, std::min(deadline, now + kShutdownKillEvery));
     }
     done = run->finished;
+    if (!done) run->abandoned = true;  // under m: no post can be in flight past this point
   }
   Log(done ? "shutdown: the import has stopped" : "shutdown: the import's worker is still running");
   return done;
@@ -727,6 +750,10 @@ void Flow::OnResult(const Run* run, Result r) {
 std::vector<std::string> Flow::ResultLines() const {
   if (stage_ != Stage::kResult || !result_) return {};
   return ResultLinesFor(*result_, user_data_);
+}
+
+bool Flow::back_offered() const {
+  return stage_ == Stage::kResult && result_ && result_->outcome != Outcome::kReady;
 }
 
 bool Flow::can_retry() const {

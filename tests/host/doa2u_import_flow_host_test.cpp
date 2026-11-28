@@ -168,6 +168,10 @@ struct Fake {
   fs::path extract_image, extract_target;
   DiscResult disc;
   bool extract_saw_cancel_fn = false;
+  bool extract_wait_cancel = false;  // the fake polls cancelled() until true (3 s safety), then kCancelled
+  std::atomic<bool> extract_started{false}, extract_saw_cancel{false};
+  std::atomic<int> post_count{0};
+  std::vector<fs::path> free_paths;  // free_bytes' arguments (UI thread)
   // the rest
   bool swap = true;
   std::optional<uint64_t> free;  // nullopt: plenty
@@ -224,13 +228,29 @@ struct Fake {
     };
     e.extract_disc = [this](const fs::path& image, const fs::path& target, std::function<bool()> cancelled,
                             std::function<void(uint64_t, uint64_t)> progress) {
-      std::lock_guard<std::mutex> lock(m);
-      ++extracts;
-      order.push_back("extract");
-      extract_image = image;
-      extract_target = target;
-      extract_saw_cancel_fn = bool(cancelled);
+      {
+        std::lock_guard<std::mutex> lock(m);
+        ++extracts;
+        order.push_back("extract");
+        extract_image = image;
+        extract_target = target;
+        extract_saw_cancel_fn = bool(cancelled);
+      }
       if (progress) progress(50, 100);
+      if (extract_wait_cancel) {
+        // the real extract asks cancelled() before each chunk (disc.h): poll it, with a 3 s safety end
+        extract_started = true;
+        const auto end = Clock::now() + std::chrono::seconds(3);
+        while (Clock::now() < end) {
+          if (cancelled && cancelled()) {
+            extract_saw_cancel = true;
+            DiscResult r;
+            r.outcome = DiscResult::kCancelled;
+            return r;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      }
       return disc;
     };
     e.run_async = [this](std::function<void()> work) {
@@ -245,6 +265,7 @@ struct Fake {
       }
     };
     e.post = [this](std::function<void()> fn) {
+      ++post_count;
       if (defer_posts || real_thread) {
         std::lock_guard<std::mutex> lock(posts_mutex);
         posts.push_back(std::move(fn));
@@ -261,7 +282,8 @@ struct Fake {
       return std::string();
     };
     e.swap_done = [this] { return swap; };
-    e.free_bytes = [this](const fs::path&) -> std::optional<uint64_t> {
+    e.free_bytes = [this](const fs::path& p) -> std::optional<uint64_t> {
+      free_paths.push_back(p);
       return free ? *free : uint64_t(1) << 40;
     };
     e.stamp = [] { return std::string("20261128-150000"); };
@@ -445,6 +467,13 @@ static void TestJudgeChild() {
   // a cancel: killed, or anything but ready + 0
   CHECK(JudgeChild(LinesOf({"@phase converting"}), int(kKilledExitCode), true).outcome == Outcome::kCancelled);
   CHECK(JudgeChild(LinesOf({"@refused other x", "@result failed -"}), 1, true).outcome == Outcome::kCancelled);
+  // M6: a @result failed line is named, with its report and the exit code
+  r = JudgeChild(LinesOf({"@phase checking", "@result failed C:/ud/f.json"}), 0, false);
+  CHECK(r.outcome == Outcome::kFailed);
+  CHECK(r.detail == "the importer reported a failed run (report C:/ud/f.json)");
+  CHECK(r.report == fs::path("C:/ud/f.json"));
+  r = JudgeChild(LinesOf({"@result failed -", "plain"}), 1, false);
+  CHECK(r.detail == "the importer reported a failed run, exit code 1");
   // a big exit code is written in hex
   r = JudgeChild(LinesOf({}), int(kKilledExitCode), false);
   CHECK(r.outcome == Outcome::kFailed);
@@ -655,9 +684,11 @@ static void TestReadyFromFolder() {
   CHECK(AnyHas(f.logs, "result kReady"));
   CHECK(fs::is_directory(e.ud / "costumes_work"));
   CHECK(f.job->destroyed.load());
+  CHECK(f.free_paths == std::vector<fs::path>{e.ud});  // M3: the space of the user data drive
   // the source survives Back; a second import can start from the result
   flow.Back();
   CHECK(flow.stage() == Stage::kChoose && flow.source() == e.src);
+  CHECK(flow.Shutdown(std::chrono::milliseconds(0)));  // M2: a finished run: true at once
 }
 
 // The job's log is named <stem>-2.log (the requested one already exists, holding an earlier run's @result ready): the
@@ -1230,8 +1261,16 @@ static void TestShutdown() {
     CHECK(!ended);
     CHECK(ms >= 150 && ms < 1000);
     CHECK(f.job->kills.load() >= 2);  // kept killing while it waited
+    // I1: an abandoned worker calls post no more (the app may be gone): no result, no log after this point
+    f.Pump();  // what was posted before Shutdown returned
+    const int posts_at = f.post_count.load();
+    const size_t logs_at = f.logs.size();
     releaser.join();
     if (f.thread.joinable()) f.thread.join();
+    CHECK(f.job->destroyed.load());  // the worker did end
+    CHECK(f.post_count.load() == posts_at);
+    f.Pump();
+    CHECK(f.logs.size() == logs_at);
   }
   g_row = "flow_shutdown_idle";
   {
@@ -1316,6 +1355,115 @@ static void TestProgressPosts() {
   CHECK(flow.result() && flow.result()->outcome == Outcome::kFailed);
 }
 
+// Fix round 1, M1: the extract's cancel predicate, read by a fake that polls it like the real extract.
+static void TestExtractCancel() {
+  for (int shutdown = 0; shutdown < 2; ++shutdown) {
+    g_row = shutdown ? "flow_extract_shutdown" : "flow_extract_cancel";
+    Env e = MakeEnv(shutdown ? "xshutdown" : "xcancel");
+    const fs::path iso = e.root / "d.iso";
+    WriteFile(iso, "x");
+    const fs::path kept = DiscFolder(e.ud) / "DOA2" / "datadvd.afs";
+    WriteFile(kept, "afs");
+    Fake f;
+    f.real_thread = true;
+    f.extract_wait_cancel = true;
+    f.chunks = kReadyChunks;
+    Flow flow(f.Make());
+    flow.SetSource(iso);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    const auto end = Clock::now() + std::chrono::seconds(3);
+    while (!f.extract_started.load() && Clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(f.extract_started.load());
+    if (shutdown) {
+      const auto t0 = Clock::now();
+      const bool ended = flow.Shutdown(std::chrono::milliseconds(1000));
+      const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+      CHECK(ended);
+      CHECK(ms < 800);
+      if (f.thread.joinable()) f.thread.join();
+      f.Pump();
+    } else {
+      flow.Cancel();
+      CHECK(f.PumpUntilResult(flow));
+      if (f.thread.joinable()) f.thread.join();
+    }
+    CHECK(f.extract_saw_cancel.load());
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kCancelled);
+    CHECK(f.requests.empty());  // no child after a cancelled extract
+    CHECK(fs::exists(kept));    // kCancelled keeps the disc folder
+    CHECK(f.pending_calls == std::vector<bool>{true});
+  }
+}
+
+// Fix round 1, M2: Shutdown while queued; M4: a queued Start checks the free space again when it launches.
+static void TestQueuedEdges() {
+  g_row = "flow_shutdown_queued";
+  {
+    Env e = MakeEnv("shut_queued");
+    Fake f;
+    f.swap = false;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.Shutdown(std::chrono::milliseconds(10)));
+    CHECK(flow.stage() == Stage::kQueued && flow.busy());  // stays busy: the game is closing
+    CHECK(f.pending_calls == std::vector<bool>{true});
+    f.swap = true;
+    flow.Tick();
+    CHECK(f.run_asyncs == 0);
+    CHECK(!flow.Start(e.game, e.ud, e.exe));
+  }
+  g_row = "flow_queue_space";
+  {
+    Env e = MakeEnv("queue_space");
+    Fake f;
+    f.swap = false;
+    f.chunks = kReadyChunks;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.stage() == Stage::kQueued);
+    f.free = kImportPeakBytes - 1;  // the X2 import (OP6) used the space meanwhile
+    f.swap = true;
+    flow.Tick();
+    CHECK(f.run_asyncs == 0 && f.requests.empty());
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kNoSpace);
+    CHECK_LINES(flow.ResultLines(),
+                Lines{"Needs 3072 MB free in " + doa4::Utf8(e.ud) + "; 3072 MB free. Nothing was changed."});
+    CHECK(f.pending_calls == std::vector<bool>{true});  // kept set
+    CHECK(f.free_paths == (std::vector<fs::path>{e.ud, e.ud}));
+  }
+}
+
+// Fix round 1, M5: the view's "Choose another..." gate.
+static void TestBackOffered() {
+  g_row = "flow_back_offered";
+  Env e = MakeEnv("back");
+  Fake f;
+  f.defer = true;
+  f.chunks = kReadyChunks;
+  Flow flow(f.Make());
+  CHECK(!flow.back_offered());  // kChoose
+  flow.SetSource(e.src);
+  CHECK(flow.Start(e.game, e.ud, e.exe));
+  CHECK(!flow.back_offered());  // kRunning
+  f.RunQueued();
+  CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
+  CHECK(!flow.back_offered());  // kReady: the restart line is the way on
+  flow.Back();
+  f.chunks = {"@phase checking\n"};
+  f.exit = 1;
+  CHECK(flow.Start(e.game, e.ud, e.exe));
+  f.RunQueued();
+  CHECK(flow.result() && flow.result()->outcome == Outcome::kFailed);
+  CHECK(flow.back_offered());
+  flow.Back();
+  fs::remove(PythonExe(e.exe));
+  CHECK(flow.Start(e.game, e.ud, e.exe));
+  CHECK(flow.result() && flow.result()->outcome == Outcome::kMissingImporter);
+  CHECK(!flow.can_retry() && flow.back_offered());  // never a dead end
+}
+
 int main() {
   TestTexts();
   TestDecideStartup();
@@ -1344,6 +1492,9 @@ int main() {
   TestShutdown();
   TestOldBytes();
   TestProgressPosts();
+  TestExtractCancel();
+  TestQueuedEdges();
+  TestBackOffered();
   std::error_code ec;
   fs::remove_all(TempRoot(), ec);
   if (g_failures == 0) {

@@ -78,11 +78,8 @@ void DrawDoa2uImport(Flow& flow, const DrawHooks& hooks) {
       const bool ready = flow.result() && flow.result()->outcome == Outcome::kReady;
       for (const std::string& line : flow.ResultLines()) Wrapped(line, ready ? &green : &red);
       Notes(hooks);
-      if (ready && hooks.restart) {
-        if (ImGui::Button("Restart now##doa2u")) hooks.restart();
-        ImGui::SameLine();
-      }
-      if (ImGui::Button("Choose another...##doa2u")) flow.Back();
+      if (ready && hooks.restart && ImGui::Button("Restart now##doa2u")) hooks.restart();
+      if (flow.back_offered() && ImGui::Button("Choose another...##doa2u")) flow.Back();  // X2's gate
       break;
     }
   }

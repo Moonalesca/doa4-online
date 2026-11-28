@@ -144,10 +144,16 @@ inline constexpr bool kWindows = false;
 struct Effects {
   // File dialogs (UI thread); the argument is the folder to start in (empty: the dialog's default); nullopt = cancelled.
   std::function<std::optional<std::filesystem::path>(const std::filesystem::path&)> pick_iso, pick_folder;
+  // The worker calls start_job, extract_disc (and the two callbacks it gives it) and post. After a Shutdown that
+  // returned false it calls post no more (Run::abandoned); start_job and extract_disc may still be inside a call or
+  // reach one call more, so neither may capture the app (StartChildJob and a lambda calling ExtractDoa2uFiles capture
+  // nothing).
   StartJobFn start_job;                                   // empty: kFailed
   ExtractFn extract_disc;                                 // empty: an image source is kFailed
   std::function<void(std::function<void()>)> run_async;   // runs the worker on another thread; empty: kFailed
-  std::function<void(std::function<void()>)> post;        // back to the UI thread
+  // Back to the UI thread: a non-blocking enqueue, called with the Run's mutex held (it must never wait for the UI
+  // thread, and a callable it runs inline must not call Shutdown).
+  std::function<void(std::function<void()>)> post;
   // Each returns an error text, "" when saved.
   std::function<std::string(bool)> save_pending;                        // doa4_doa2u_import_pending
   std::function<std::string(const std::filesystem::path&)> save_source;  // doa4_doa2u_source
@@ -183,13 +189,17 @@ class Flow {
   // -> kNoSpace. A source that is a folder is a folder; anything else is a disc image.
   bool Start(const std::filesystem::path& game_root, const std::filesystem::path& user_data,
              const std::filesystem::path& exe_folder);
-  void Tick();    // UI thread, every frame / UiTick: launches a queued Start once swap_done() reads true
+  // UI thread, every frame / UiTick: launches a queued Start once swap_done() reads true, after checking the free
+  // space again (X2 may have written GBs meanwhile, OP6): a shortage then ends in kNoSpace, pending kept set.
+  void Tick();
   void Cancel();  // kQueued: kCancelled at once; kRunning: asks the worker to stop (it kills the job once)
   void Back();    // kResult -> kChoose (the source stays)
   // Game exit (5b calls it beside EndMenuSuits, under the 5 s watchdog): sets cancel, kills the job (again every
   // 20 ms while it runs), and waits for the worker's end up to `bound`. True when no worker runs any more: the app may
-  // join its thread at once. False: the worker still runs (blocked in a read); the app detaches it, which is safe,
-  // since the worker holds only its Run block. Later Starts are refused.
+  // join its thread at once. False: the worker still runs (blocked in a read); Shutdown marks its Run abandoned under
+  // the Run's mutex, so from then on it calls post no more (no progress, log or result reaches the app), and the app
+  // may detach it. Later Starts are refused. In kQueued there is no worker: true at once, pending stays set, the
+  // queue never launches, and busy() stays true for the rest of the process (the game is closing).
   bool Shutdown(std::chrono::milliseconds bound);
 
   Stage stage() const { return stage_; }
@@ -200,11 +210,15 @@ class Flow {
   const std::string& refusal() const { return refusal_; }  // the last refused Start's text, "" after an accepted one
   std::vector<std::string> ResultLines() const;           // kResult only
   bool can_retry() const;                                  // kResult, and not kReady / kUnsupported / kMissingImporter
+  // The view's "Choose another..." (X2's rule, suits_import_view.cpp: can_retry() or nothing to restart): kResult and
+  // not kReady. After kReady the restart line is the way on.
+  bool back_offered() const;
 
  private:
   friend struct FlowBridge;
   void Log(const std::string& line) const;
   void Launch();
+  bool SpaceOk();  // the G8 check on user_data_; false after Finish(kNoSpace)
   void Finish(Result r);
   void OnProgress(const Run* run, const Progress& p);
   void OnResult(const Run* run, Result r);
@@ -233,8 +247,10 @@ struct ChildLines {
   void Add(std::string_view line);
 };
 // kReady only for `@result ready` AND exit 0 (the line is written while the importer still holds its lock). Then a
-// cancel asked -> kCancelled; then a @refused code -> OutcomeForRefusal (detail = its text); else kFailed, detail
-// "the importer ended without a result" for exit 0, "the importer ended with exit code <n>[: <last plain line>]".
+// cancel asked -> kCancelled; then a @refused code -> OutcomeForRefusal (detail = its text); else kFailed, detail:
+// after a @result that is not ready, "the importer reported a failed run[ (report <path>)][, exit code <n>]";
+// with no @result, "the importer ended without a result" for exit 0, "the importer ended with exit code <n>[: <last
+// plain line>]" otherwise. (A "ready" line with an exit other than 0 is the exit-code text.)
 Result JudgeChild(const ChildLines& lines, int exit_code, bool cancel_requested);
 // wrong-doa2u, doa4-files-differ, no-space, no-write, read-error -> their outcome; every other code -> kFailed.
 Outcome OutcomeForRefusal(std::string_view code);
