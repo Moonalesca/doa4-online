@@ -113,6 +113,8 @@ void TestParse() {
   const std::string spaced = "C:" + NBs(1) + "a  b" + NBs(1) + "r.json ";
   CHECK(Is(P("@result ready " + spaced), Kind::kResult, "ready", spaced));
   CHECK(Is(P("@refused other two  spaces "), Kind::kRefused, "other", "two  spaces "));
+  // A refusal code is a word (a-z, 0-9, '-'); any other code makes the line kOther.
+  CHECK(Is(P("@refused Bad-Code text"), Kind::kOther, "refused", "Bad-Code text"));
   CHECK(!P(" @phase checking").has_value());
 
   Group("parse_cr");
@@ -146,6 +148,9 @@ std::vector<QuoteCase> QuoteCases() {
       {L"a\tb", L"\"a\tb\""},
       {L"abc", L"abc"},
       {L"C:" + Bs(1) + L"x" + Bs(1), L"C:" + Bs(1) + L"x" + Bs(1)},
+      // Backslash runs before an ordinary letter inside a quoted argument stay as they are (spec 4.2's paths).
+      {L"C:" + Bs(1) + L"ud " + kWUni + Bs(1) + L"a.afs", L"\"C:" + Bs(1) + L"ud " + kWUni + Bs(1) + L"a.afs\""},
+      {L"C:" + Bs(2) + L"x y" + Bs(2) + L"z", L"\"C:" + Bs(2) + L"x y" + Bs(2) + L"z\""},
   };
 }
 
@@ -456,6 +461,8 @@ void TestChildKill() {
   const Tree t = FindTree(before);
   CHECK(t.cmd != 0 && t.ping != 0);
   CHECK(j->running());
+  // The started process runs below normal priority (spec 4.2), read through the PID the test found.
+  CHECK(t.cmd_h != nullptr && GetPriorityClass(t.cmd_h) == BELOW_NORMAL_PRIORITY_CLASS);
   CHECK(j->exit_code() == -1);
   CHECK(j->active_processes() >= 2);
   j->Kill();

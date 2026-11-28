@@ -287,8 +287,14 @@ std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, cons
     CloseHandle(pi.hProcess);
     return nullptr;
   }
+  if (ResumeThread(pi.hThread) == static_cast<DWORD>(-1)) {
+    err = WinError("cannot resume the child", GetLastError());
+    TerminateJobObject(job_h, kKilledExitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return nullptr;  // the destructor closes the job
+  }
   job->process_ = pi.hProcess;
-  ResumeThread(pi.hThread);
   CloseHandle(pi.hThread);
   return job;
 }
