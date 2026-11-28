@@ -80,6 +80,7 @@ void Handles() {
   CHECK(xam::IsSessionObject(0xDEADF00Du));
   CHECK(!xam::IsSessionObject(0xDEAD0000u));
   CHECK(!xam::IsSessionObject(0xDEAD0004u));
+  CHECK(!xam::IsSessionObject(0xDEAD0003u));  // odd but bit 1 set: no SessionObject gives it (0xDEAD0001 | n << 2)
   CHECK(!xam::IsSessionObject(0x82000001u));
   CHECK(!xam::IsSessionObject(0xDEAE0001u));
   CHECK(!xam::IsSessionObject(0u));
