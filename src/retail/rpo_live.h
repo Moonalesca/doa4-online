@@ -503,6 +503,7 @@ StatsCounters StatsCount();
 //   boards: create view 0x<8 hex> type <n> rows <n> -> own row (<reason>)
 // (view 0 when no spec was given). Since the game reads the results at the create (rp_enum.h), a page fetched after a
 // missing or stale answer reaches only the game's next create of that key (plan :403 "the next ask gets the real one").
+// M1 B3: under online a create BoardFor gives no page for may instead wait on rp_live.cpp's hold list (BoardWait below).
 //
 // The fetch (OnFrame step 9, on the frame step, after step 8 and outside the rooms mutex: it needs no room state and
 // must not hold that lock across the client's calls more than the rooms need): (a) Take on EVERY live board ticket
@@ -537,8 +538,31 @@ std::optional<wire::BoardPage> BoardFor(uint32_t type, uint64_t pivot, uint32_t 
                                         const std::vector<rp::stats::View>& views);
 struct BoardCounters {
   uint32_t sent = 0, pages = 0, dropped = 0, prefetches = 0;
+  uint32_t test_delayed = 0;  // M1 B3 (R328): pages held back by the test switch's delay (step 9 (a))
 };
 BoardCounters BoardCount();
 stats::BoardsCounters BoardsCacheCount();
+
+// ======== The board holds' reads (M1 B3, R314; rp_live.cpp keeps the hold list, rpo_board_hold.h decides) ========
+//
+// BoardWait(key): what Decide reads for one hold, from the process's Boards (a leaf mutex) at Now(): fresh = Get(key,
+// Now()) AS IS (a fresh page of no row is kept, unlike BoardFor, which answers it as the own row: Decide's rows 5 and 6
+// need it), fate = Fate(key), sent_ms = SentAt(key), client_up = BoardFor's "a client" test (P().client, "own row (no
+// client)"). No log line, no Want, no counter: rp_live.cpp calls it every frame for each claimed hold, with no lock of
+// its own held. BoardWantFirst(key): Boards::WantFirst (no line). BoardNow(): the rooms' clock (SetClockForTest) that
+// BoardWait reads; ONE CLOCK: every began_ms and every now the hold code hands to Decide comes from it.
+board_hold::BoardState BoardWait(const stats::BoardKey& key);
+stats::WantResult BoardWantFirst(const stats::BoardKey& key);
+uint32_t BoardNow();
+// The test switch DOA4_RPO_BOARD_TEST (R328), read by rp_live.cpp's Install under online (np_session.h TestSwitch;
+// empty when not allowed) and handed here; this file never calls TestSwitch (no host runner links np_session.cpp):
+//   delay:<ms> (decimal 1-60000): each BOARD page that step 9 (a) takes is kept and Put (and Done(key, false)) at the
+//                                 first step 9 at or after its arrival + ms (counted test_delayed at the arrival)
+//   fail                          each BOARD reply becomes a drop: Done(key, true), the drop line with "test fail"
+//   anything else, or empty       off (pages held by an earlier delay are Put at the next step 9)
+// One line per call: "boards: test switch delay <ms> ms", "boards: test switch fail", or, for a value that is set but
+// not understood, "boards: test switch \"<value>\" not understood (off)"; none for an empty value. A line made before
+// the log exists (Install runs before AtPostSetup) is written by the next step 9. ResetForTest turns it off.
+void SetBoardTest(std::string_view value);
 
 }  // namespace doa4::rpo::live

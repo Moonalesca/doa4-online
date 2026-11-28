@@ -147,8 +147,9 @@ class LiveConnection {
 //   storage_enum, the four session answers, from Task 11 stats_write or stats_flush, or, from the look-around fix
 //   round, string_verify not skipped), so that skipping
 //   all of them with no answering xmsg line leaves the member empty and the SDK's dispatch exactly as before.
-//   Round 4: `later` (the SDK's xmsg_later and xmsg_cancel members together) only with xmsg and `defer` (async_later not
-//   skipped): skipping async_later leaves both empty, so the SDK completes inside the call as build rp5d did.
+//   Round 4: `later` (the SDK's xmsg_later and xmsg_cancel members together, and, under online, enumerate_later (M1 B3))
+//   only with xmsg and `defer` (async_later not skipped): skipping async_later leaves them empty, so the SDK completes
+//   inside the call as build rp5d did.
 struct Members {
   bool signin_state = false, xuid = false, name = false, privilege = false, net = false, ui = false, xmsg = false,
        address = false, after = false, later = false;

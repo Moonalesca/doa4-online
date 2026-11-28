@@ -251,7 +251,8 @@ int main() {
     on_xmsg.xmsg = true;
     // round 3: xmsg is set under on when the file gave an xmsg line or the stats read is answered (stats_read not
     // skipped); with neither (skip stats_read and no xmsg line) it stays empty: the old path
-    // round 4: later (xmsg_later and xmsg_cancel) only under on, with xmsg set, and with defer (async_later given)
+    // round 4: later (xmsg_later and xmsg_cancel, and, under online, enumerate_later (M1 B3)) only under on, with xmsg
+    // set, and with defer (async_later given)
     Members on_later = on_xmsg;
     on_later.later = true;
     // round 3a (review M3 of round 5): the file's xmsg lines as Answers::xmsg holds them; only a line of application

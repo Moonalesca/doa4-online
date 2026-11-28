@@ -1617,15 +1617,50 @@ namespace {
 
 // OnFrame step 9's state: the live board tickets and their keys, the sign-ins seen, the counters. `mu` is held across
 // step 9 (the client's short-locked Submit/Take and Boards' leaf calls only; neither calls back) and by BoardCount.
+// M1 B3 (R328): the test switch (SetBoardTest; rpo_live.h) and the pages its delay holds back, under Fetch::mu.
+struct BoardTest {
+  enum class Kind { kOff, kDelay, kFail } kind = Kind::kOff;
+  uint32_t delay_ms = 0;
+};
+struct Delayed {
+  stats::BoardKey key;
+  wire::BoardPage page;
+  uint32_t arrived = 0;  // step 9's now when (a) took it
+};
 struct Fetch {
   std::mutex mu;
   std::map<uint32_t, stats::BoardKey> tickets;
   uint32_t signins_seen = 0;
   BoardCounters counters;
+  BoardTest test;                       // M1 B3 (R328)
+  std::vector<Delayed> delayed;         // M1 B3 (R328): oldest first
+  std::vector<std::string> test_lines;  // M1 B3: SetBoardTest's line made before the log existed, said by step 9
 };
 Fetch& FX() {
   static Fetch* f = new Fetch;  // never destroyed, like Process
   return *f;
+}
+
+// R328's values: "delay:<ms>" (decimal digits only, 1-60000), "fail"; no value for anything else.
+std::optional<BoardTest> ParseBoardTest(std::string_view v) {
+  BoardTest t;
+  if (v == "fail") {
+    t.kind = BoardTest::Kind::kFail;
+    return t;
+  }
+  constexpr std::string_view kDelay = "delay:";
+  if (!v.starts_with(kDelay)) return std::nullopt;
+  const std::string_view digits = v.substr(kDelay.size());
+  if (digits.empty() || digits.size() > 5) return std::nullopt;  // 60000 has 5 digits
+  uint32_t ms = 0;
+  for (const char c : digits) {
+    if (c < '0' || c > '9') return std::nullopt;
+    ms = ms * 10 + uint32_t(c - '0');
+  }
+  if (ms < 1 || ms > 60000) return std::nullopt;
+  t.kind = BoardTest::Kind::kDelay;
+  t.delay_ms = ms;
+  return t;
 }
 
 }  // namespace
@@ -1637,7 +1672,48 @@ void ResetBoardsForTest() {
   f.tickets.clear();
   f.signins_seen = 0;
   f.counters = {};
+  f.test = {};  // M1 B3: the test switch off, nothing held back, no line waiting
+  f.delayed.clear();
+  f.test_lines.clear();
 }
+
+void SetBoardTest(std::string_view value) {
+  const std::optional<BoardTest> t = ParseBoardTest(value);
+  std::string line;
+  if (t && t->kind == BoardTest::Kind::kDelay) {
+    line = "boards: test switch delay " + std::to_string(t->delay_ms) + " ms";
+  } else if (t) {
+    line = "boards: test switch fail";
+  } else if (!value.empty()) {
+    line = "boards: test switch \"" + std::string(value) + "\" not understood (off)";
+  }
+  const bool now = static_cast<bool>(P().log);  // Install calls this before AtPostSetup gives the log
+  {
+    Fetch& f = FX();
+    std::lock_guard<std::mutex> l(f.mu);
+    f.test = t.value_or(BoardTest{});
+    if (!line.empty() && !now) f.test_lines.push_back(line);
+  }
+  if (!line.empty() && now) StatsSay(line);
+}
+
+// M1 B3 (R314): the board holds' reads (rpo_live.h). BoardWait's fresh is Get's answer as is: a fresh page of no row
+// is NOT turned into "missing" as BoardFor does (:"never answered as 0 rows" below), since Decide's rows 5 and 6 read
+// it (re-key to the top page, or the own row). client_up is BoardFor's "a client" test (P().client, its "own row (no
+// client)"), nothing more. No line, no Want, no counter.
+board_hold::BoardState BoardWait(const stats::BoardKey& key) {
+  const stats::Boards& b = P().boards;
+  board_hold::BoardState s;
+  s.fresh = b.Get(key, Now());
+  s.fate = b.Fate(key);
+  s.sent_ms = b.SentAt(key);
+  s.client_up = P().client != nullptr;
+  return s;
+}
+
+stats::WantResult BoardWantFirst(const stats::BoardKey& key) { return P().boards.WantFirst(key); }
+
+uint32_t BoardNow() { return Now(); }
 
 std::optional<wire::BoardPage> BoardFor(uint32_t type, uint64_t pivot, uint32_t rows,
                                         const std::vector<rp::stats::View>& views) {
@@ -1676,6 +1752,7 @@ void BoardsFrame(Client& c, uint32_t now) {
   std::vector<std::string> lines;
   {
     std::lock_guard<std::mutex> l(f.mu);
+    lines.swap(f.test_lines);  // M1 B3: SetBoardTest's line made before the log existed
     const auto drop = [&](const stats::BoardKey& key, const std::string& why) {
       p.boards.Done(key, true);  // M1 B3: a drop (kFailed for the board holds)
       ++f.counters.dropped;
@@ -1683,6 +1760,24 @@ void BoardsFrame(Client& c, uint32_t now) {
       std::snprintf(t, sizeof t, "boards: fetch of view 0x%08X dropped (", key.view);
       lines.push_back(t + why + ")");
     };
+    const auto put = [&](const stats::BoardKey& key, wire::BoardPage page) {
+      if (std::string why; !p.boards.Put(key, std::move(page), now, &why)) {
+        drop(key, why);  // "mismatch" or "rank 0" (fix round 1)
+      } else {
+        p.boards.Done(key, false);  // M1 B3: Put (fresh or stored stale)
+        ++f.counters.pages;
+      }
+    };
+    // M1 B3 (R328): the pages the test switch's delay held back, each Put at the first step at or after its arrival +
+    // delay (board_hold::AgeMs, R324: a negative age is 0); all of them once the switch is no longer a delay
+    for (auto it = f.delayed.begin(); it != f.delayed.end();) {
+      if (f.test.kind == BoardTest::Kind::kDelay && board_hold::AgeMs(now, it->arrived) < f.test.delay_ms) {
+        ++it;
+        continue;
+      }
+      put(it->key, std::move(it->page));
+      it = f.delayed.erase(it);
+    }
     // (a) every live ticket is Taken (any reply may be ACK 7)
     for (auto it = f.tickets.begin(); it != f.tickets.end();) {
       uint8_t type = 0;
@@ -1701,13 +1796,15 @@ void BoardsFrame(Client& c, uint32_t now) {
         drop(key, a ? "ack " + std::to_string(a->status) : std::string("malformed"));
       } else if (type != wire::kTypeBoard) {
         drop(key, "type " + std::to_string(type));
-      } else if (const std::optional<wire::Board> b = wire::DecodeBoard(body); !b) {
+      } else if (f.test.kind == BoardTest::Kind::kFail) {
+        drop(key, "test fail");  // M1 B3 (R328): a BOARD reply made a drop
+      } else if (std::optional<wire::Board> b = wire::DecodeBoard(body); !b) {
         drop(key, "malformed");
-      } else if (std::string why; !p.boards.Put(key, b->page, now, &why)) {
-        drop(key, why);  // "mismatch" or "rank 0" (fix round 1)
+      } else if (f.test.kind == BoardTest::Kind::kDelay) {
+        f.delayed.push_back(Delayed{key, std::move(b->page), now});  // M1 B3 (R328): Put by a later step
+        ++f.counters.test_delayed;
       } else {
-        p.boards.Done(key, false);  // M1 B3: Put (fresh or stored stale)
-        ++f.counters.pages;
+        put(key, std::move(b->page));
       }
     }
     // (b) a sign-in (the first one this step sees, then each re-sign-in): the own pages of kPrefetchViews (D11)

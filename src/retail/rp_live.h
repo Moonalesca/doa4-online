@@ -201,4 +201,21 @@ void GapCounts();
 bool DiagOn();
 void Entry(const char* function, uint32_t r3, uint32_t r4, uint32_t lr);
 
+// ---- M1 B3 (R314): the ranking boards' holds (rp_live.cpp owns the hold list, rpo_board_hold.h decides) ----
+// Under online, a board create (StatsEnum) that BoardFor gives no page for is MARKED on a hold list (rpo_board_hold.h
+// HoldList, under State::overlapped_mu); its XamEnumerate is CLAIMED by the SDK's enumerate_later member (the overlapped
+// marked 997, nothing queued); the frame step (OnFrame, right after rpo::live::OnFrame) completes it when the page lands
+// (built into the create's block and copied into the game's buffer: result 0, length 1), fails it
+// (X_ERROR_FUNCTION_FAILED 0x65B, extended 0x8007065B, length 0) or serves the create's own-row block (a served hold
+// consumes the SDK enumerator's item, R330); XCancelOverlapped (CancelHook) completes it as cancelled
+// and leaves the download running. Every such step writes one "boards: hold @<overlapped> ..." line to live_calls.log.
+// THE GATE: g_online, the stand-in's async answers on (Members::later at Install), and rpo::live::Answers(Started()).
+bool BoardHoldsOn();
+// True ONCE for a board request on `overlapped` that the frame step completed as failed (the failure text's mark; the
+// game hook of a later task reads it); cleared when taken and at the next successful claim on that overlapped.
+bool BoardFailedTake(uint32_t overlapped);
+// A reset of the claimed hold on `overlapped` (a later task's game hook): removed with NO completion and nothing
+// written into guest memory; one line "boards: hold @<overlapped> dropped (reset) after <ms> ms" when one was found.
+void BoardDropHold(uint32_t overlapped);
+
 }  // namespace doa4::rp::live

@@ -132,6 +132,10 @@ struct Lines {
     for (const auto& l : lines) n += l.find(part) != std::string::npos;
     return n;
   }
+  size_t Size() {  // M1 B3 Task 3: every line, for "no line added"
+    std::lock_guard<std::mutex> lock(mu);
+    return lines.size();
+  }
 };
 
 FakeServer::Options Opts() {
@@ -949,6 +953,279 @@ void BoardsOffline(const fs::path& root) {
   live::ResetForTest();
 }
 
+// ---- M1 B3 Task 3: what the board holds read (BoardWait, BoardWantFirst, BoardNow) and the test switch (R328) ----
+// Behaviour 6 (the 21 kPrefetchViews keys wanted at a sign-in, at the back): pinned by BoardsOnline step 2 above (21
+// reads in want order, the create's earlier 0x0F want first, then kBoardViewsLit's order), so no duplicate here.
+
+rs::BoardKey KeyOf(uint32_t type, uint64_t pivot, uint32_t view) {
+  const std::optional<rs::BoardKey> k = rs::AskFor(type, pivot, 10, Spec(view)).key;
+  CHECK(k.has_value());
+  return k.value_or(rs::BoardKey{});
+}
+
+// An online start against GoLikeBoards at g_now = now, its sign-in prefetch's 21 pages Put.
+bool StartBoards(const fs::path& ud, FakeServer& fake, GoLikeBoards& go, Lines& log, uint32_t now) {
+  fake.set_handler(go.Handler());
+  if (!fake.Start()) return false;
+  g_now = now;
+  live::SetClockForTest([] { return g_now; });
+  if (live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink()).start !=
+      live::Start::kOnline) {
+    return false;
+  }
+  return Frames([] { return live::BoardCount().pages == 21; }, 3000);
+}
+void EndBoards() {
+  live::ResetForTest();
+  live::SetClockForTest({});
+}
+
+// A fresh page with no row is kept AS IS in BoardState.fresh (rows empty, total as the server sent it), unlike BoardFor,
+// which answers it as the own row (missing). The page: around a player not on 0x0F's board (3 players). Wrong: BoardWait
+// dropping an empty page as BoardFor does (fresh empty: Decide would then wait for nothing until "max wait").
+void BoardWaitKeepsEmpty(const fs::path& root) {
+  FakeServer fake(Opts());
+  GoLikeBoards go;
+  Lines log;
+  CHECK(StartBoards(root / "bw_empty", fake, go, log, 20000));
+  const uint64_t stranger = kOwn + 100;
+  const rs::BoardKey key = KeyOf(0, stranger, 0x0F);
+  CHECK(key.mode == rs::kModeAround && key.xuid == stranger);  // the precondition: an around-me key
+  CHECK(live::BoardWantFirst(key) == rs::WantResult::kQueued);
+  const uint32_t pages = live::BoardCount().pages;
+  CHECK(Frames([&] { return live::BoardCount().pages == pages + 1; }, 3000));
+  const doa4::rpo::board_hold::BoardState s = live::BoardWait(key);
+  CHECK(s.fresh.has_value());
+  CHECK(s.fresh && s.fresh->rows.empty() && s.fresh->total == 3 && s.fresh->view_id == 0x0F);
+  CHECK(s.fate == rs::FetchFate::kNone && s.client_up);
+  CHECK(s.sent_ms.has_value() && s.sent_ms.value_or(0) == 20000);  // SentAt after its Done
+  CHECK(!live::BoardFor(0, stranger, 10, Spec(0x0F)).has_value());  // the contrast: BoardFor drops it
+  CHECK(log.Count("boards: create view 0x0000000F type 0 rows 10 -> own row (missing)") == 1);
+  EndBoards();
+}
+
+// A dropped fetch (a fake ACK 7 to the board read) reads kFailed, its send time kept; a key never wanted reads kNone,
+// no page, no send time. Wrong: the drop read as kNone (the hold would want again for ever), a missing key read as failed.
+void BoardWaitDropIsFailed(const fs::path& root) {
+  FakeServer fake(Opts());
+  GoLikeBoards go;
+  Lines log;
+  CHECK(StartBoards(root / "bw_drop", fake, go, log, 30000));
+  {
+    std::lock_guard<std::mutex> l(go.mu);
+    go.ack7_next = true;
+  }
+  const rs::BoardKey key = KeyOf(1, 2, 0x0F);
+  const uint32_t dropped0 = live::BoardCount().dropped;
+  CHECK(live::BoardWantFirst(key) == rs::WantResult::kQueued);
+  CHECK(Frames([&] { return live::BoardCount().dropped == dropped0 + 1; }, 3000));
+  CHECK(log.Count("boards: fetch of view 0x0000000F dropped (ack 7)") == 1);
+  const doa4::rpo::board_hold::BoardState s = live::BoardWait(key);
+  CHECK(s.fate == rs::FetchFate::kFailed);
+  CHECK(!s.fresh.has_value() && s.sent_ms.has_value() && s.client_up);
+  const doa4::rpo::board_hold::BoardState m = live::BoardWait(KeyOf(1, 7, 0x0F));
+  CHECK(m.fate == rs::FetchFate::kNone);
+  CHECK(!m.fresh.has_value() && !m.sent_ms.has_value() && m.client_up);
+  EndBoards();
+}
+
+// BoardWait writes no rpo.log line and wants nothing; BoardNow is the rooms' clock (SetClockForTest). The before
+// snapshot (#0946): the log's size, the reads the fake saw, the counters. Wrong: BoardWait calling Want (the key then
+// reads kWanted and is sent), a line per call, BoardNow reading another clock.
+void BoardWaitNoLog(const fs::path& root) {
+  FakeServer fake(Opts());
+  GoLikeBoards go;
+  Lines log;
+  CHECK(StartBoards(root / "bw_nolog", fake, go, log, 50000));
+  CHECK(live::BoardNow() == 50000);
+  g_now = 50007;
+  CHECK(live::BoardNow() == 50007);
+  const size_t lines0 = log.Size(), reads0 = go.Reads().size(), boards0 = log.Count("boards:");
+  const live::BoardCounters b0 = live::BoardCount();
+  const rs::BoardsCounters c0 = live::BoardsCacheCount();
+  const rs::BoardKey missing = KeyOf(1, 5, 0x0F);
+  const doa4::rpo::board_hold::BoardState first = live::BoardWait(missing);
+  const doa4::rpo::board_hold::BoardState own = live::BoardWait(KeyOf(0, kOwn, 0x0F));  // the prefetched page
+  CHECK(own.fresh && own.fresh->rows.size() == 3);  // the precondition: it reads the cache
+  const doa4::rpo::board_hold::BoardState again = live::BoardWait(missing);
+  CHECK(first.fate == rs::FetchFate::kNone && again.fate == rs::FetchFate::kNone);
+  CHECK(log.Size() == lines0);
+  Frames([] { return false; }, 200);
+  CHECK(go.Reads().size() == reads0);
+  const live::BoardCounters b1 = live::BoardCount();
+  const rs::BoardsCounters c1 = live::BoardsCacheCount();
+  CHECK(b1.sent == b0.sent && b1.pages == b0.pages && b1.dropped == b0.dropped);
+  CHECK(c1.wants_refused == c0.wants_refused && c1.puts == c0.puts);
+  CHECK(log.Count("boards:") == boards0);  // after the frames: other threads may log, boards lines are the step's
+  EndBoards();
+}
+
+// BoardWantFirst puts a key ahead of earlier wants: two creates want A and B at the back (before any frame), then
+// WantFirst(C): the first frame sends C, then A. No line. A second WantFirst while C flies: kInFlight. Wrong: WantFirst
+// as a plain Want (A first), a line per call.
+void BoardWantFirstFront(const fs::path& root) {
+  FakeServer fake(Opts());
+  GoLikeBoards go;
+  fake.set_handler(go.Handler());
+  CHECK(fake.Start());
+  Lines log;
+  g_now = 60000;
+  live::SetClockForTest([] { return g_now; });
+  CHECK(live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), root / "bw_first", log.Sink()).start ==
+        live::Start::kOnline);
+  CHECK(!live::BoardFor(1, 2, 10, Spec(0x0F)).has_value());  // A, wanted at the back
+  CHECK(!live::BoardFor(1, 3, 10, Spec(0x0F)).has_value());  // B
+  const size_t lines0 = log.Size();
+  const rs::BoardKey c = KeyOf(1, 4, 0x0F);
+  CHECK(live::BoardWantFirst(c) == rs::WantResult::kQueued);
+  CHECK(log.Size() == lines0);
+  {
+    std::lock_guard<std::mutex> l(go.mu);
+    go.delay_ms = 800;  // C stays in flight while it is wanted first again
+  }
+  CHECK(Frames([&] { return go.Reads().size() >= 2; }, 3000));
+  const std::vector<wire::BoardRead> reads = go.Reads();
+  CHECK(reads.size() >= 2);
+  if (reads.size() >= 2) {
+    CHECK(ReadIs(reads[0], 0x0F, 0x2018, 0, 4, 0, 10));  // C
+    CHECK(ReadIs(reads[1], 0x0F, 0x2018, 0, 2, 0, 10));  // A
+  }
+  CHECK(live::BoardWantFirst(c) == rs::WantResult::kInFlight);
+  {
+    std::lock_guard<std::mutex> l(go.mu);
+    go.delay_ms = 0;
+  }
+  EndBoards();
+}
+
+// The test switch unset (no SetBoardTest since the reset): a page is Put at the step that takes it. Wrong: pages held.
+void TestSwitchUnset(const fs::path& root) {
+  FakeServer fake(Opts());
+  GoLikeBoards go;
+  Lines log;
+  CHECK(StartBoards(root / "ts_unset", fake, go, log, 70000));
+  const rs::BoardKey key = KeyOf(1, 2, 0x0F);
+  const uint32_t pages0 = live::BoardCount().pages;
+  CHECK(live::BoardWantFirst(key) == rs::WantResult::kQueued);
+  CHECK(Frames([&] { return live::BoardCount().pages == pages0 + 1; }, 3000));  // g_now unchanged: Put at arrival
+  CHECK(live::BoardWait(key).fresh.has_value());
+  CHECK(live::BoardCount().test_delayed == 0);
+  CHECK(log.Count("boards: test switch") == 0);
+  EndBoards();
+}
+
+// delay:3000 (R328): the page that arrives at T is kept, not fresh at T + 2999, Put (fresh, Done) at the first step at
+// or after T + 3000. The arrival is seen by test_delayed with g_now held at T. Wrong: `>` for `>=` (not fresh at
+// T + 3000), the lower edge (fresh at T + 2999), Done at the arrival (kNone while the page is held).
+void TestSwitchDelay(const fs::path& root) {
+  FakeServer fake(Opts());
+  GoLikeBoards go;
+  Lines log;
+  const uint32_t t = 80000;
+  CHECK(StartBoards(root / "ts_delay", fake, go, log, t));
+  live::SetBoardTest("delay:3000");
+  CHECK(log.Count("boards: test switch delay 3000 ms") == 1);
+  const rs::BoardKey key = KeyOf(1, 2, 0x0F);
+  const uint32_t pages0 = live::BoardCount().pages;
+  CHECK(live::BoardWantFirst(key) == rs::WantResult::kQueued);
+  CHECK(Frames([] { return live::BoardCount().test_delayed == 1; }, 3000));
+  CHECK(!live::BoardWait(key).fresh.has_value());
+  CHECK(live::BoardWait(key).fate == rs::FetchFate::kInFlight);  // its Done moves with the Put
+  CHECK(live::BoardCount().pages == pages0);
+  g_now = t + 2999;
+  live::OnFrame(g_now);
+  CHECK(!live::BoardWait(key).fresh.has_value());
+  CHECK(live::BoardCount().pages == pages0);
+  g_now = t + 3000;
+  live::OnFrame(g_now);
+  const doa4::rpo::board_hold::BoardState s = live::BoardWait(key);
+  CHECK(s.fresh.has_value() && s.fresh->rows.size() == 2);
+  CHECK(s.fate == rs::FetchFate::kNone);
+  CHECK(live::BoardCount().pages == pages0 + 1);
+  EndBoards();
+}
+
+// fail (R328): each BOARD reply becomes a drop (Done(key, true): kFailed; the drop line with "test fail"); an ACK reply
+// stays its own drop ("ack 7"). Wrong: fail applied to ACK replies only (the BOARD reply Put), or to nothing.
+void TestSwitchFail(const fs::path& root) {
+  FakeServer fake(Opts());
+  GoLikeBoards go;
+  Lines log;
+  CHECK(StartBoards(root / "ts_fail", fake, go, log, 90000));
+  live::SetBoardTest("fail");
+  CHECK(log.Count("boards: test switch fail") == 1);
+  const rs::BoardKey key = KeyOf(1, 2, 0x0F);
+  const uint32_t dropped0 = live::BoardCount().dropped, pages0 = live::BoardCount().pages;
+  CHECK(live::BoardWantFirst(key) == rs::WantResult::kQueued);
+  CHECK(Frames([&] { return live::BoardCount().dropped == dropped0 + 1; }, 3000));
+  CHECK(live::BoardWait(key).fate == rs::FetchFate::kFailed);
+  CHECK(!live::BoardWait(key).fresh.has_value());
+  CHECK(live::BoardCount().pages == pages0);
+  CHECK(log.Count("boards: fetch of view 0x0000000F dropped (test fail)") == 1);
+  {
+    std::lock_guard<std::mutex> l(go.mu);
+    go.ack7_next = true;
+  }
+  CHECK(live::BoardWantFirst(KeyOf(1, 3, 0x0F)) == rs::WantResult::kQueued);
+  CHECK(Frames([&] { return live::BoardCount().dropped == dropped0 + 2; }, 3000));
+  CHECK(log.Count("boards: fetch of view 0x0000000F dropped (ack 7)") == 1);
+  CHECK(log.Count("boards: fetch of view 0x0000000F dropped (test fail)") == 1);
+  EndBoards();
+}
+
+// The game's order (rp_live.cpp Install runs before AtPostSetup gives the log): SetBoardTest with no log keeps its line,
+// and the first step 9 after the start writes it, once. Wrong: the line lost (said to no sink), said at every step.
+void TestSwitchBeforeLog(const fs::path& root) {
+  live::ResetForTest();  // no log
+  live::SetBoardTest("delay:5");
+  FakeServer fake(Opts());
+  GoLikeBoards go;
+  fake.set_handler(go.Handler());
+  CHECK(fake.Start());
+  Lines log;
+  g_now = 110000;
+  live::SetClockForTest([] { return g_now; });
+  CHECK(live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), root / "ts_before", log.Sink()).start ==
+        live::Start::kOnline);
+  CHECK(log.Count("boards: test switch") == 0);
+  CHECK(Frames([&] { return log.Count("boards: test switch delay 5 ms") == 1; }, 3000));
+  Frames([] { return false; }, 100);
+  CHECK(log.Count("boards: test switch") == 1);
+  EndBoards();
+}
+
+// Values not understood (R328): each logs one line `boards: test switch "<value>" not understood (off)` and leaves the
+// switch off (a page Put at arrival); the bounds 1 and 60000 are understood, 0 and 60001 are not; an empty value is
+// off with no line. Wrong: delay:0 accepted, a partial number accepted, no line, the switch left on.
+void TestSwitchJunk(const fs::path& root) {
+  FakeServer fake(Opts());
+  GoLikeBoards go;
+  Lines log;
+  CHECK(StartBoards(root / "ts_junk", fake, go, log, 100000));
+  for (const char* v : {"delay:x", "on", "delay:0", "delay:60001", "delay:", "delay:-5", "delay:30x", "FAIL"}) {
+    const size_t n = log.Count("boards: test switch");
+    live::SetBoardTest(v);
+    CHECK(log.Count(std::string("boards: test switch \"") + v + "\" not understood (off)") == 1);
+    CHECK(log.Count("boards: test switch") == n + 1);
+  }
+  CHECK(log.Count("boards: test switch delay") == 0 && log.Count("boards: test switch fail") == 0);
+  const uint32_t pages0 = live::BoardCount().pages;
+  CHECK(live::BoardWantFirst(KeyOf(1, 2, 0x0F)) == rs::WantResult::kQueued);
+  CHECK(Frames([&] { return live::BoardCount().pages == pages0 + 1; }, 3000));  // off: Put at arrival
+  CHECK(live::BoardCount().test_delayed == 0);
+  live::SetBoardTest("delay:1");
+  CHECK(log.Count("boards: test switch delay 1 ms") == 1);
+  live::SetBoardTest("delay:60000");
+  CHECK(log.Count("boards: test switch delay 60000 ms") == 1);
+  const size_t n = log.Count("boards: test switch");
+  live::SetBoardTest("");
+  CHECK(log.Count("boards: test switch") == n);  // empty: off, no line
+  CHECK(live::BoardWantFirst(KeyOf(1, 3, 0x0F)) == rs::WantResult::kQueued);
+  CHECK(Frames([&] { return live::BoardCount().pages == pages0 + 2; }, 3000));  // off again: Put at arrival
+  CHECK(live::BoardCount().test_delayed == 0);
+  EndBoards();
+}
+
 }  // namespace
 
 int main() {
@@ -976,6 +1253,15 @@ int main() {
   BoardsOutboxFull(root);
   BoardsAdoptionDrops(root);
   BoardsOffline(root);
+  BoardWaitKeepsEmpty(root);  // M1 B3 Task 3
+  BoardWaitDropIsFailed(root);
+  BoardWaitNoLog(root);
+  BoardWantFirstFront(root);
+  TestSwitchUnset(root);
+  TestSwitchDelay(root);
+  TestSwitchFail(root);
+  TestSwitchBeforeLog(root);
+  TestSwitchJunk(root);
   live::ResetForTest();
   CHECK(g_unexpected_stops == 0);
   fs::remove_all(root, ec);
