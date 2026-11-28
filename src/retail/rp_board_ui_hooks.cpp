@@ -11,7 +11,7 @@
 // it calls BoardHoldsOn, BoardFailedTake and BoardDropHold (each locks inside), rp::LogLine (rp_switch.h:138, the log
 // the other rp_live hooks write) and the guest functions named below (R339).
 //
-// Guest calls from a hook (the tick, the message push and pop) keep r3..r10 and lr: each is set for the call and put
+// Guest calls from a hook (tick, message push, pop, close) keep r3..r10 and lr: each is set for the call and put
 // back after it, so the original (before) or the hooked function's caller (after) sees the registers it had. The tick is
 // read through sub_82790138, the entry the game's own calls reach (np_det.cpp:387 hooks it under np's clock, so that
 // clock is seen alike), only after the cheap filters pass, with lr set to the hooked function's own entry address (P1:
@@ -52,6 +52,7 @@ REX_EXTERN(__imp__sub_823B2578);  // the game's dialog (called by sub_824AAB58 a
 REX_EXTERN(sub_82790138);  // GetTickCount: r3 = ms (np_det.cpp:387's hook when linked; the generated weak one if not)
 REX_EXTERN(sub_823B26D8);  // the message push (r3 1, r4 10, r5 text, r6 0, r7 0: recomp.16.cpp:14163-14177)
 REX_EXTERN(sub_823B29B8);  // the message pop (r3 0: recomp.16.cpp:13793-13797)
+REX_EXTERN(sub_823B3570);  // fix 3: the message close (no argument, returns r3 = 1: recomp.7.cpp:24335-24358)
 }
 
 namespace {
@@ -146,6 +147,13 @@ void Pop(PPCContext& ctx, uint8_t* base) {
   sub_823B29B8(ctx, base);
 }
 
+// Fix 3 (R345): the close takes no argument and returns r3 = 1; called as Pop is (r3 and lr come back through Kept).
+void Close(PPCContext& ctx, uint8_t* base) {
+  Kept kept(ctx);
+  ctx.lr = kLrS;
+  sub_823B3570(ctx, base);
+}
+
 // The failure text (R339): one system-heap block (Memory::SystemHeapAlloc, sdk-ro include/rex/system/xmemory.h:547, the
 // call rp_live.cpp:581 / :739 / :2086 use), UTF-16BE with its zero terminator, built once at the first take (so before
 // the first push), never freed. 0 when no block could be had: then no failure action is taken.
@@ -175,6 +183,40 @@ bool TextShown(uint32_t text) {
   return true;
 }
 
+// Fix 3 (R345): the current message as it stood immediately before our push (kind word, text units through the
+// terminator, at most ui::kTextBufferUnits), for the leave frame's "the history slot still holds what our push saved".
+struct Snapshot {
+  uint32_t kind = 0;
+  uint32_t units = 0;  // units held, the terminator included (== kTextBufferUnits when none was found)
+  uint16_t text[ui::kTextBufferUnits] = {};
+};
+// Reads the snapshot; returns SnapshotValid(present, kind) with every read done (an unreadable word or unit: invalid).
+bool TakeSnapshot(Snapshot& s) {
+  const std::optional<uint32_t> present = Read32(ui::kMessagePresent);
+  const std::optional<uint32_t> kind = Read32(ui::kMessageKind);
+  if (!present || !kind || !ui::SnapshotValid(*present, *kind)) return false;
+  s.kind = *kind;
+  s.units = 0;
+  while (s.units < ui::kTextBufferUnits) {
+    const std::optional<uint16_t> unit = Read16(ui::kMessageText + 2 * s.units);
+    if (!unit) return false;
+    s.text[s.units++] = *unit;
+    if (*unit == 0) break;
+  }
+  return true;
+}
+// The history slot equals the snapshot: its kind word and its text unit by unit through the snapshot's units (an
+// unreadable unit counts as not equal).
+bool HistoryMatches(const Snapshot& s) {
+  const std::optional<uint32_t> kind = Read32(ui::kHistoryKind);
+  if (!kind || *kind != s.kind) return false;
+  for (uint32_t i = 0; i < s.units; ++i) {
+    const std::optional<uint16_t> unit = Read16(ui::kHistoryText + 2 * i);
+    if (!unit || *unit != s.text[i]) return false;
+  }
+  return true;
+}
+
 void ThreadLine(std::atomic<bool>& once, const char* hook) {
   if (!once.exchange(true, std::memory_order_relaxed)) {
     doa4::rp::LogLine(fmt::format("board ui: {} thread {:#x}", hook, live::CurrentThreadNumber()));
@@ -198,6 +240,7 @@ bool BoardWait(uint32_t wb) {
 std::atomic<bool> g_thread_reset{false}, g_thread_s{false}, g_thread_w{false}, g_thread_we{false}, g_thread_wd{false};
 ui::FailText g_fail;             // P2's state for the one static S
 uint32_t g_fail_overlapped = 0;  // the overlapped of P2's last take
+Snapshot g_snapshot;             // fix 3: taken before our push; read only while g_fail.saved()
 
 // W's failure text (R340): armed by the error method's hook on its own thread, read by the dialog hook.
 thread_local uint32_t t_w_text = 0;
@@ -235,11 +278,22 @@ REX_HOOK_RAW(sub_824BF090) {
       if (act == ui::FailText::Act::kPop) {
         // R342 (F6): pop only while the game's message text still shows ours (the state-5 pop and F1's stale pop alike)
         // R343 (fix 2): and only while the kind word is our push's kind (the game's close leaves the text, not the kind)
+        // fix 3 (R345): ours current is popped only when the older message our push saved is still in the history
+        // slot; otherwise closed (the pop would leave ours up, or bring back a stale message)
         const std::optional<uint32_t> kind = Read32(ui::kMessageKind);
-        if (g_fail.Release(TextShown(FailureText()), kind ? *kind : 0)) {
-          Pop(ctx, base);
-        } else {
-          Evidence("failure text gone", g_fail_overlapped);
+        const bool saved_matches = g_fail.saved() && HistoryMatches(g_snapshot);
+        switch (g_fail.Release(TextShown(FailureText()), kind ? *kind : 0, saved_matches)) {
+          case ui::FailText::Leave::kPop:
+            Pop(ctx, base);
+            Evidence("failure text popped", g_fail_overlapped);
+            break;
+          case ui::FailText::Leave::kClose:
+            Close(ctx, base);
+            Evidence("failure text closed", g_fail_overlapped);
+            break;
+          case ui::FailText::Leave::kNone:
+            Evidence("failure text gone", g_fail_overlapped);
+            break;
         }
         act = g_fail.Before(*state, *request, *count);  // never kPop again: nothing is pushed now
       }
@@ -272,6 +326,7 @@ REX_HOOK_RAW(sub_824BF090) {
     const uint32_t text = FailureText();
     const ui::FailText::After after = after_state ? g_fail.AfterOriginal(*after_state) : ui::FailText::After{};
     if (after.push && text != 0) {
+      g_fail.Saved(TakeSnapshot(g_snapshot));  // fix 3 (R345): immediately before our push, same frame and thread
       Push(ctx, base, text);
       // fix 1 (F4): a push the game dropped (a higher-priority message is up) is not ours to raise or pop
       if (g_fail.Pushed(TextShown(text))) {

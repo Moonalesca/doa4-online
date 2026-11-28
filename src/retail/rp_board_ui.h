@@ -78,6 +78,24 @@ inline constexpr uint32_t kMessageText = 0x831A5998;
 // r3 = 1, as S's own push, recomp.16.cpp:14163-14177). The close stores 0x7FFFFFFF (:24297-24301).
 inline constexpr uint32_t kMessageKind = 0x82C79B1C;
 inline constexpr uint32_t kPushKind = 1;
+// Fix 3 (R344, R345): the pop sub_823B29B8 never reads r3; it only re-shows the history slot through sub_823B2578, which
+// returns at once when the history kind is 0x7FFFFFFF (nothing saved). So with nothing older saved our pop leaves our
+// text up; the close sub_823B3570 (recomp.7.cpp:24335-24358: step -1/7 into 0x831A598C, 1 into 0x831A5994) fades the
+// current message out, and the draw code sub_823B2EF0 (:24274-24305) then stores 0 into the present word and
+// 0x7FFFFFFF into the kind word.
+// The present word: r26 = lis -31974 (recomp.7.cpp:22341) + 22928 = 0x831A5990 (the push's save test :22427; the draw
+// code clears it :24294).
+inline constexpr uint32_t kMessagePresent = 0x831A5990;
+// The history slot the push saves the current message into (lis -31996 + 144 = 0x83040090, recomp.7.cpp:22433-22437):
+// +0 the kind (stw r10 = the kind word :22443), +8 the text (r3 = +8 :22441, sub_82A00AB0 from the current text :22451).
+inline constexpr uint32_t kHistoryKind = 0x83040090;
+inline constexpr uint32_t kHistoryText = 0x83040098;
+inline constexpr uint32_t kTextBufferUnits = 256;  // the snapshot reads at most this many units, the terminator included
+// The push saves the current message only when its text differs from the pushed one (sub_82A00EF8 :22410), its kind is
+// neither 0 nor 2 (:22417-22425) and the present word is non-zero (:22427-22431). A snapshot taken just before our push
+// is worth comparing at our leave only on the last two terms (the hook cannot run the compare; a text equal to ours
+// saves nothing, so the history then differs and the rule closes).
+constexpr bool SnapshotValid(uint32_t present, uint32_t kind) { return present != 0 && kind != 0 && kind != 2; }
 
 // ---- P1 (R319): S's early loading text ----
 struct SView {
@@ -143,10 +161,13 @@ class FailText {
   // "failure text"; false -> no raise, no later pop, the take is spent ("failure text refused").
   constexpr bool Pushed(bool accepted) {
     pushed_ = accepted;
-    if (!accepted) taken_ = false;
+    if (!accepted) taken_ = saved_ = false;  // fix 3: a refused push discards its snapshot
     return accepted;
   }
-  constexpr void Popped() { taken_ = pushed_ = false; }
+  // Fix 3 (R345): the hook's snapshot of the current message, taken immediately before our push (same frame, same
+  // thread): `valid` = SnapshotValid(present, kind) and its text was readable. Kept until Release, Popped or a refusal.
+  constexpr void Saved(bool valid) { saved_ = valid; }
+  constexpr void Popped() { taken_ = pushed_ = saved_ = false; }
   // R342 (fix 1, F6): on kPop the hook reads the game's message text back (kMessageText) first. `still_shown` = it still
   // equals our block. Returns whether to call the pop: only while our text is still up (the game's own pop, e.g.
   // sub_823E70E0 state 8's button pop, recomp.9.cpp:753-760, or a later push may have removed or replaced it; then the
@@ -154,16 +175,25 @@ class FailText {
   // R343 (fix 2): the buffer alone is not enough: the draw code's close (sub_823B2EF0, recomp.7.cpp:24281-24305, after
   // sub_823B3570 sets 22932 = 1, :24335-24358) stores 0x7FFFFFFF into the kind word (kMessageKind) and leaves the
   // buffer as it was. Ours is current only when the text matches AND the kind word is our push's kind.
-  constexpr bool Release(bool text_matches, uint32_t kind) {
+  // Fix 3 (R345): ours current is taken down by the pop only when our push saved an older message that is still in the
+  // history slot (`saved_matches` = the history kind and text equal the snapshot, read at this frame); otherwise by the
+  // close (nothing older to re-show, or a stale message the pop would bring back). Both routes into kPop (state 5's
+  // leaving frame, fix 1's stale pop outside 5) come here.
+  enum class Leave { kNone, kPop, kClose };
+  constexpr Leave Release(bool text_matches, uint32_t kind, bool saved_matches) {
+    const bool saved = saved_;
     Popped();
-    return text_matches && kind == kPushKind;
+    if (!text_matches || kind != kPushKind) return Leave::kNone;  // "failure text gone"
+    return saved && saved_matches ? Leave::kPop : Leave::kClose;
   }
   constexpr bool taken() const { return taken_; }
   constexpr bool pushed() const { return pushed_; }
+  constexpr bool saved() const { return saved_; }
 
  private:
   bool taken_ = false;
   bool pushed_ = false;
+  bool saved_ = false;
 };
 
 // ---- W's failure text (R340) ----

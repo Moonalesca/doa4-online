@@ -27,6 +27,7 @@ static const char* g_test = "";
 
 namespace ui = doa4::rp::board_ui;
 using Act = ui::FailText::Act;
+using Leave = ui::FailText::Leave;
 
 namespace {
 
@@ -180,51 +181,134 @@ void P2StalePushPops() {
   CHECK(f.Before(3, kO, 0) == Act::kNone);  // reset: no second pop
 }
 
-// R342 (fix 1, F6): the pop is called only while the game's message text still shows ours; the latch clears either way.
-// Excludes "pop without the check" and "latch kept when the text is gone" (a pop on a later frame).
+// R342 (fix 1, F6): our text is taken down only while the game's message text still shows ours; the latch clears either
+// way. Excludes "take down without the check" and "latch kept when the text is gone" (a pop on a later frame). Fix 3:
+// Release returns Leave; "ours still up" with no snapshot is now kClose (R345), and the "gone" rows carry a matching
+// snapshot so a version that ignores the text match would answer kPop.
 void P2PopOnlyWhileShown() {
   g_test = "P2PopOnlyWhileShown";
-  ui::FailText f;  // ours still up at the leaving frame: pop
+  ui::FailText f;  // ours still up at the leaving frame, nothing saved: taken down (closed)
   f.Took(true);
   CHECK(f.Pushed(true));
   CHECK(f.Before(5, 0, 1) == Act::kPop);
-  CHECK(f.Release(true, 1));
+  CHECK(f.Release(true, 1, false) == Leave::kClose);
   CHECK(!f.pushed() && !f.taken());
-  ui::FailText g;  // replaced or removed by the game: no pop, latch cleared, no pop later
+  ui::FailText g;  // replaced or removed by the game: nothing called, latch cleared, nothing later
   g.Took(true);
+  g.Saved(true);
   CHECK(g.Pushed(true));
   CHECK(g.Before(5, 0, 1) == Act::kPop);
-  CHECK(!g.Release(false, 1));
-  CHECK(!g.pushed() && !g.taken());
+  CHECK(g.Release(false, 1, true) == Leave::kNone);
+  CHECK(!g.pushed() && !g.taken() && !g.saved());
   CHECK(g.Before(5, 0, 0) == Act::kNone);
   CHECK(g.Before(6, 0, 0) == Act::kNone);
-  ui::FailText h;  // F1's stale case with the text replaced: no pop, then this frame's take
+  ui::FailText h;  // F1's stale case with the text replaced: nothing called, then this frame's take
   h.Took(true);
   CHECK(h.Pushed(true));
   CHECK(h.Before(4, kO, 0) == Act::kPop);
-  CHECK(!h.Release(false, 1));
+  CHECK(h.Release(false, 1, false) == Leave::kNone);
   CHECK(h.Before(4, kO, 0) == Act::kTake);
   CHECK(h.Before(3, kO, 0) == Act::kNone);
 }
 
 // R343 (fix 2): the game's close (sub_823B2EF0, recomp.7.cpp:24297-24301) sets the kind word to 0x7FFFFFFF and leaves
-// the text: text match + kind 0x7FFFFFFF -> no pop, latch cleared (the "gone" line). Another kind (3, the other kind the
-// push's priority rule groups with 1) does not count either. Excludes "kind ignored".
+// the text: text match + kind 0x7FFFFFFF -> nothing called, latch cleared (the "gone" line). Another kind (3, the other
+// kind the push's priority rule groups with 1) does not count either. Excludes "kind ignored" (a matching snapshot is
+// given, so that version answers kPop).
 void P2PopOnlyWhileCurrent() {
   g_test = "P2PopOnlyWhileCurrent";
   ui::FailText f;
   f.Took(true);
+  f.Saved(true);
   CHECK(f.Pushed(true));
   CHECK(f.Before(5, 0, 1) == Act::kPop);
-  CHECK(!f.Release(true, 0x7FFFFFFFu));
+  CHECK(f.Release(true, 0x7FFFFFFFu, true) == Leave::kNone);
   CHECK(!f.pushed() && !f.taken());
   CHECK(f.Before(5, 0, 0) == Act::kNone);
   ui::FailText g;
   g.Took(true);
+  g.Saved(true);
   CHECK(g.Pushed(true));
-  CHECK(!g.Release(true, 3));
-  CHECK(!g.Release(false, 0x7FFFFFFFu));
+  CHECK(g.Release(true, 3, true) == Leave::kNone);
+  CHECK(g.Release(false, 0x7FFFFFFFu, true) == Leave::kNone);
   CHECK(!g.pushed() && !g.taken());
+}
+
+// Fix 3 (R344, R345): ours current at the leave frame is popped only when our push's snapshot is valid AND the history
+// slot still equals it; otherwise closed. Each row names the wrong version it excludes.
+void P2LeaveRule() {
+  g_test = "P2LeaveRule";
+  ui::FailText a;  // row 1 (R344): no snapshot -> close, even if the caller says "matches" (excludes close_never and
+  a.Took(true);    // a rule on saved_matches alone; at a845222 Release said pop)
+  CHECK(a.Pushed(true));
+  CHECK(!a.saved());
+  CHECK(a.Before(5, 0, 1) == Act::kPop);
+  CHECK(a.Release(true, 1, true) == Leave::kClose);
+  ui::FailText a2;  // row 1 with Saved(false) said explicitly
+  a2.Took(true);
+  a2.Saved(false);
+  CHECK(a2.Pushed(true));
+  CHECK(a2.Release(true, 1, false) == Leave::kClose);
+  ui::FailText b;  // row 2: snapshot valid, history equals it -> pop (excludes pop_never)
+  b.Took(true);
+  b.Saved(true);
+  CHECK(b.Pushed(true));
+  CHECK(b.saved());
+  CHECK(b.Before(5, 0, 1) == Act::kPop);
+  CHECK(b.Release(true, 1, true) == Leave::kPop);
+  CHECK(!b.saved() && !b.pushed() && !b.taken());
+  b.Took(true);  // the next failure without a snapshot: the old one is spent (excludes Popped keeping saved_)
+  CHECK(b.Pushed(true));
+  CHECK(b.Release(true, 1, true) == Leave::kClose);
+  ui::FailText c;  // row 3 (stale A): snapshot valid, history differs -> close (excludes saved_ignored)
+  c.Took(true);
+  c.Saved(true);
+  CHECK(c.Pushed(true));
+  CHECK(c.Release(true, 1, false) == Leave::kClose);
+  ui::FailText d;  // row 4: text gone -> nothing; kind 0x7FFFFFFF with the text matching -> nothing
+  d.Took(true);
+  d.Saved(true);
+  CHECK(d.Pushed(true));
+  CHECK(d.Release(false, 1, true) == Leave::kNone);
+  d.Took(true);
+  d.Saved(true);
+  CHECK(d.Pushed(true));
+  CHECK(d.Release(true, 0x7FFFFFFFu, true) == Leave::kNone);
+  CHECK(d.Release(true, 0x7FFFFFFFu, false) == Leave::kNone);
+  ui::FailText e;  // row 6: fix 1's stale pop outside state 5 reaches the same rule (state 3, no snapshot -> close)
+  e.Took(true);
+  CHECK(e.Pushed(true));
+  CHECK(e.Before(3, kO, 50) == Act::kPop);
+  CHECK(e.Release(true, 1, false) == Leave::kClose);
+  CHECK(e.Before(3, kO, 50) == Act::kNone);
+  ui::FailText e2;  // ... and with a snapshot still in the history slot, the same route pops
+  e2.Took(true);
+  e2.Saved(true);
+  CHECK(e2.Pushed(true));
+  CHECK(e2.Before(3, kO, 50) == Act::kPop);
+  CHECK(e2.Release(true, 1, true) == Leave::kPop);
+  ui::FailText r;  // row 7: a refused push discards its snapshot; the next accepted push without one closes
+  r.Took(true);
+  r.Saved(true);
+  CHECK(!r.Pushed(false));
+  CHECK(!r.saved());
+  r.Took(true);
+  CHECK(r.Pushed(true));
+  CHECK(r.Release(true, 1, true) == Leave::kClose);
+}
+
+// Fix 3 (R345, row 5): the snapshot counts only on the push's own save terms (present != 0, kind neither 0 nor 2,
+// recomp.7.cpp:22417-22431). Excludes kind2_valid, kind 0 accepted, present ignored; kind 3 and 0x7FFFFFFF pass (the
+// push's test names only 0 and 2).
+void SnapshotValidRows() {
+  g_test = "SnapshotValidRows";
+  CHECK(!ui::SnapshotValid(0, 1));
+  CHECK(!ui::SnapshotValid(1, 0));
+  CHECK(!ui::SnapshotValid(1, 2));
+  CHECK(ui::SnapshotValid(1, 1));
+  CHECK(ui::SnapshotValid(1, 3));
+  CHECK(ui::SnapshotValid(0x80000000u, 1));
+  CHECK(ui::SnapshotValid(1, 0x7FFFFFFFu));
 }
 
 // State 5 with O already null and no take: nothing (a "read O in state 5" version never takes, so the row above kills
@@ -309,6 +393,9 @@ void Constants() {
   CHECK(ui::kEarlyMs == 500 && ui::kGameMs == 5000);
   CHECK(ui::kMessageText == 0x831A5998u);  // fix 1 (F4): lis r11,-31974 + addi 22936 (recomp.7.cpp:22378-22384)
   CHECK(ui::kMessageKind == 0x82C79B1Cu && ui::kPushKind == 1);  // fix 2: lis r22,-32056 - 25828 (recomp.7.cpp:22472)
+  // fix 3: present word lis -31974 + 22928; history slot lis -31996 + 144, text +8; the text buffer's 256 units
+  CHECK(ui::kMessagePresent == 0x831A5990u && ui::kHistoryKind == 0x83040090u && ui::kHistoryText == 0x83040098u);
+  CHECK(ui::kTextBufferUnits == 256);
   const std::u16string_view want = u"Failed to connect to the leaderboards. Please try again.";
   const std::u16string_view got(ui::kFailureText, sizeof(ui::kFailureText) / sizeof(char16_t) - 1);
   CHECK(got == want && got.size() == 56);
@@ -329,6 +416,8 @@ int main() {
   P2StalePushPops();
   P2PopOnlyWhileShown();
   P2PopOnlyWhileCurrent();
+  P2LeaveRule();
+  SnapshotValidRows();
   P2NothingInStateFive();
   P2NoTakeNothing();
   P2PopOnlyAfterPush();
