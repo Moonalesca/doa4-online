@@ -43,6 +43,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import struct
 import subprocess
 import time
@@ -58,6 +59,7 @@ CANNOT_TELL = "cannot tell whether DOA4 is running"
 CLOSE_FIRST = "close DOA4 first"
 HELD = "DOA4 or another program has a file in it open"
 XBE_ERRORS = (ValueError, struct.error, IndexError)
+RENAME_CHECK = re.compile(r"doa2u\.rename-check-(\d{8}-\d{6})(?:-(\d+))?\Z")
 GUARDS = {"nt": "the DOA4 process check (tasklist) and the rename round trip of costumes/doa2u (any open handle "
                 "inside it blocks a folder rename on Windows)",
           "posix": "the DOA4 process check (ps) only: a held file never blocks a rename on POSIX"}
@@ -177,6 +179,10 @@ class _Run:
         self.convert_fn = convert_fn or convert.convert
         self.actions = []
         self.started = time.monotonic()
+        # what a failure report can name at any step (fix round 1, m4)
+        self.step, self.locked, self.xbe, self.archived = "starting", False, None, None
+        self.reports, self.failed, self.skipped, self.no_eyes = {}, [], [], {}
+        self.sources_missing, self.plan_failures, self.rename_check_left = [], [], []
 
     def say(self, text):
         print(text, flush=True)
@@ -211,9 +217,11 @@ class _Run:
         for d in (self.costumes, self.old):
             os.makedirs(d, exist_ok=True)
         for name in sorted(os.listdir(self.work)):
-            if name.startswith("doa2u.ready.tmp") and os.path.isfile(os.path.join(self.work, name)):
+            ours = name.startswith("doa2u.ready.tmp") or (name.startswith("doa2u-import-") and ".json.tmp" in name)
+            if ours and os.path.isfile(os.path.join(self.work, name)):
                 _remove(os.path.join(self.work, name))
                 self.act("%s removed (a temporary file of an earlier run)" % os.path.join(self.work, name))
+        self.rename_checks()
         n, m, c = os.path.isdir(self.N), os.path.isfile(self.M), os.path.isdir(self.C)
         if not n:
             if m:
@@ -244,6 +252,24 @@ class _Run:
                 _remove(self.M)
                 self.act("%s removed (it does not match %s)" % (self.M, self.N))
 
+    def rename_checks(self):
+        """Fix round 1 (m2): a run killed inside the round trip leaves C in costumes_old/doa2u.rename-check-<stamp>[-n].
+        With no C the newest such folder is renamed back to C; every other one (all of them when C exists) is left
+        where it is and named (printed and in the report's rename_check_left)."""
+        found = []
+        for name in os.listdir(self.old):
+            m = RENAME_CHECK.match(name)
+            if m and os.path.isdir(os.path.join(self.old, name)):
+                found.append(((m.group(1), int(m.group(2) or 0)), os.path.join(self.old, name)))
+        found.sort()
+        if found and not os.path.lexists(self.C):
+            _, newest = found.pop()
+            _rename(newest, self.C)
+            self.act("%s renamed back to %s (an interrupted rename check)" % (newest, self.C))
+        self.rename_check_left = [path for _, path in found]
+        for path in self.rename_check_left:
+            self.say("left alone: %s (an interrupted rename check)" % path)
+
     # 4
     def round_trip(self):
         if not os.path.isdir(self.C):
@@ -256,8 +282,9 @@ class _Run:
         try:
             _rename(probe, self.C)
         except OSError as e:
-            raise ImportRefused(self.C, "was moved to %s by the rename check and could not be moved back (%s); move "
-                                        "it back by hand; nothing else was moved" % (probe, e))
+            raise ImportRefused(self.C, "was moved to %s by the rename check and could not be moved back (%s); the "
+                                        "next run moves it back (or move it back by hand); nothing else was moved"
+                                % (probe, e))
 
     # 5
     def pivots(self, recipes):
@@ -347,8 +374,9 @@ class _Run:
 
     # 10
     def swap(self):
-        """M, C out, N in, M removed; a failure leaves a state step 3 completes (s5_check S3)."""
-        step = "writing %s" % self.M
+        """M, C out, N in, M removed; a failure leaves a state step 3 completes (s5_check S3), and its text says what the
+        next run does there (fix round 1, m3; a failed rename says "close DOA4 first": DOA4 may have been started during
+        the run, after the round trip passed)."""
         temp = self.M + ".tmp%d" % os.getpid()
         try:
             with open(temp, "wb") as f:
@@ -358,20 +386,32 @@ class _Run:
             finally:
                 if os.path.lexists(temp):
                     _remove(temp)
-            self.archived = None
-            if os.path.isdir(self.C):
-                dest = free_name(self.old, "doa2u-" + self.stamp)
-                step = "moving %s to %s" % (self.C, dest)
+        except OSError as e:          # state: N only
+            raise ImportRefused(CLOSE_FIRST, "%s could not be written (%s); the new library was not installed and stays "
+                                             "in %s; the next run moves it to costumes_old and imports again"
+                                % (self.M, e, self.N))
+        if os.path.isdir(self.C):
+            dest = free_name(self.old, "doa2u-" + self.stamp)
+            try:
                 _rename(self.C, dest)
-                self.archived = dest
-                self.act("%s moved to %s (the previous library)" % (self.C, dest))
-            step = "renaming %s to %s" % (self.N, self.C)
+            except OSError as e:      # state: N + M + C
+                raise ImportRefused(CLOSE_FIRST, "costumes/doa2u could not be moved to %s (%s); the old library stays "
+                                                 "in costumes/doa2u and the new one in %s; the next run moves the new "
+                                                 "one to costumes_old and imports again" % (dest, e, self.N))
+            self.archived = dest
+            self.act("%s moved to %s (the previous library)" % (self.C, dest))
+        try:
             _rename(self.N, self.C)
-            self.act("%s renamed to %s" % (self.N, self.C))
-            step = "removing %s" % self.M
+        except OSError as e:          # state: N + M, C archived
+            raise ImportRefused(CLOSE_FIRST, "%s could not be renamed to costumes/doa2u (%s); the previous library is "
+                                             "in %s; the next run renames the new one in first, then imports again"
+                                % (self.N, e, self.archived))
+        self.act("%s renamed to %s" % (self.N, self.C))
+        try:
             _remove(self.M)
-        except OSError as e:
-            raise ImportRefused(self.ud, "the swap stopped while %s (%s); the next run completes it" % (step, e))
+        except OSError as e:          # state: C + M
+            raise ImportRefused(self.M, "could not be removed (%s); the new library IS installed in costumes/doa2u; "
+                                        "the next run removes the marker, then imports again" % e)
 
     def cache_bytes(self):
         total = 0
@@ -384,50 +424,107 @@ class _Run:
         return total
 
     def run(self):
-        self.inputs()
-        self.process_check()
-        with _Lock(os.path.join(self.work, "doa2u.lock")):
-            self.leftovers()
-            self.round_trip()
-            recipes, left_out = convert.build_recipes(os.path.join(self.engine, "_internal", "data"))
-            table = split.load_table()
-            self.pivots(recipes)
-            self.conversions(recipes, left_out, table)
-            by_character = self.converted(recipes)
-            plans = self.plans(recipes, by_character, table)
-            lib = library.build(plans, self.N)
-            if lib["outfits"] == 0:
-                raise ImportRefused(self.N, "no outfit survived: the old costumes/doa2u is kept")
-            self.swap()
-            return self.finish(recipes, left_out, lib)
+        """The steps; an OSError outside the swap becomes an ImportRefused naming the step (fix round 1, m1), and a
+        refusal once the lock is held leaves a failure report (m4)."""
+        try:
+            self.step = "checking the inputs"
+            self.inputs()
+            self.step = "checking whether DOA4 is running"
+            self.process_check()
+            self.step = "taking the import lock"
+            with _Lock(os.path.join(self.work, "doa2u.lock")):
+                self.locked = True
+                try:
+                    return self.locked_steps()
+                except OSError as e:
+                    refusal = ImportRefused(self.ud, "the import stopped while %s (%s)" % (self.step, e))
+                    self.fail_report(refusal)
+                    raise refusal from e
+                except ImportRefused as e:
+                    self.fail_report(e)
+                    raise
+        except OSError as e:
+            raise ImportRefused(self.ud, "the import stopped while %s (%s)" % (self.step, e)) from e
+
+    def locked_steps(self):
+        self.step = "handling the leftover states"
+        self.leftovers()
+        self.step = "checking that costumes/doa2u can be renamed"
+        self.round_trip()
+        self.step = "reading the recipes"
+        recipes, left_out = convert.build_recipes(os.path.join(self.engine, "_internal", "data"))
+        table = split.load_table()
+        self.step = "reading the eye pivots"
+        self.pivots(recipes)
+        self.step = "converting"
+        self.conversions(recipes, left_out, table)
+        self.step = "reading the conversions"
+        by_character = self.converted(recipes)
+        self.step = "planning"
+        plans = self.plans(recipes, by_character, table)
+        self.step = "writing the library"
+        lib = library.build(plans, self.N)
+        if lib["outfits"] == 0:
+            raise ImportRefused(self.N, "no outfit survived: the old costumes/doa2u is kept")
+        self.step = "swapping the library in"
+        self.swap()
+        self.step = "writing the report"
+        return self.finish(recipes, left_out, lib)
+
+    def common(self):
+        return {"format": 1, "stamp": self.stamp,
+                "inputs": {"user_data": self.ud, "engine": os.path.abspath(self.engine),
+                           "game": os.path.abspath(self.game), "doa2u": os.path.abspath(self.doa2u), "xbe": self.xbe,
+                           "cache": self.cache, "expected": self.expected},
+                "guards": GUARDS["nt" if os.name == "nt" else "posix"],
+                "state_actions": [a for a in self.actions if not a.startswith(self.C + " moved to")
+                                  and a != "%s renamed to %s" % (self.N, self.C)],
+                "swap_actions": [a for a in self.actions if a.startswith(self.C + " moved to")
+                                 or a == "%s renamed to %s" % (self.N, self.C)],
+                "rename_check_left": self.rename_check_left,
+                "no_eyes": self.no_eyes, "editor_sources_missing": self.sources_missing,
+                "conversions": {route: {"report": os.path.join(self.cache, route, "conversion-report.json"),
+                                        "totals": self.reports[route]["totals"]} for route in sorted(self.reports)},
+                "failed": self.failed, "skipped": self.skipped, "plan_failures": self.plan_failures,
+                "archived_previous": self.archived, "seconds": round(time.monotonic() - self.started, 1)}
+
+    def write_report(self, report):
+        """Write the report to <ud>/costumes_work/doa2u-import-<stamp>[-n].json (temp + rename); (path, None) or
+        (None, error text). The temp file never stays behind; a later run's step 3 also sweeps one a kill left."""
+        path = free_name(self.work, "doa2u-import-" + self.stamp, ".json")
+        temp = path + ".tmp%d" % os.getpid()
+        report["report_path"] = path
+        try:
+            with open(temp, "w", encoding="utf-8") as f:
+                json.dump(report, f, indent=1, sort_keys=True, default=str)
+                f.write("\n")
+            os.replace(temp, path)
+            return path, None
+        except OSError as e:
+            report["report_path"] = None
+            try:
+                if os.path.lexists(temp):
+                    os.remove(temp)
+            except OSError:
+                pass
+            return None, "%s could not be written (%s)" % (path, e)
+
+    def fail_report(self, refusal):
+        """m4: a short report of a refused or failed run (after the lock), at the same path pattern."""
+        report = dict(self.common(), result="refused", refusal=str(refusal), step=self.step)
+        path, error = self.write_report(report)
+        self.say("report: %s" % path if path else "warning: %s" % error)
 
     def finish(self, recipes, left_out, lib):
-        report = {
-            "format": 1, "stamp": self.stamp,
-            "inputs": {"user_data": self.ud, "engine": os.path.abspath(self.engine),
-                       "game": os.path.abspath(self.game), "doa2u": os.path.abspath(self.doa2u), "xbe": self.xbe,
-                       "cache": self.cache, "expected": self.expected},
-            "guards": GUARDS["nt" if os.name == "nt" else "posix"],
-            "state_actions": [a for a in self.actions if not a.startswith(self.C + " moved to")
-                              and a != "%s renamed to %s" % (self.N, self.C)],
-            "swap_actions": [a for a in self.actions if a.startswith(self.C + " moved to")
-                             or a == "%s renamed to %s" % (self.N, self.C)],
-            "recipes": len(recipes), "left_out_recipes": list(left_out),
-            "no_eyes": self.no_eyes, "editor_sources_missing": self.sources_missing,
-            "conversions": {route: {"report": os.path.join(self.cache, route, "conversion-report.json"),
-                                    "totals": self.reports[route]["totals"]} for route in ("editor", "pivot")},
-            "failed": self.failed, "skipped": self.skipped,
-            "plans_folder": self.plans_folder, "plans": self.plan_reports, "plan_failures": self.plan_failures,
-            "library": lib, "folder": self.C, "archived_previous": self.archived,
-            "cache_bytes": self.cache_bytes(), "seconds": round(time.monotonic() - self.started, 1)}
-        path = free_name(self.work, "doa2u-import-" + self.stamp, ".json")
-        report["report_path"] = path
-        temp = path + ".tmp%d" % os.getpid()
-        with open(temp, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=1, sort_keys=True, default=str)
-            f.write("\n")
-        os.replace(temp, path)
+        report = dict(self.common(), result="done", recipes=len(recipes), left_out_recipes=list(left_out),
+                      plans_folder=self.plans_folder, plans=self.plan_reports, library=lib, folder=self.C,
+                      cache_bytes=self.cache_bytes())
+        report["seconds"] = round(time.monotonic() - self.started, 1)
+        path, error = self.write_report(report)
+        report["report_write_error"] = error
         self.summary(report)
+        if error:   # m1: the swap is done, so this is a warning and the run still succeeds
+            self.say("warning: the new library IS installed in %s; the report %s" % (self.C, error))
         return report
 
     def summary(self, report):

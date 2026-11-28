@@ -299,6 +299,16 @@ class RunCase(unittest.TestCase):
         self.assertEqual(after, want)
         return report, after
 
+    def fail_report(self, stamp):
+        """The import report JSON of `stamp` (None: the only one there is)."""
+        work = self.p("costumes_work")
+        names = sorted(n for n in os.listdir(work) if REPORT.match("costumes_work/" + n))
+        name = "doa2u-import-%s.json" % stamp if stamp else names[0]
+        if not stamp:
+            self.assertEqual(len(names), 1, names)
+        with open(os.path.join(work, name), encoding="utf-8") as f:
+            return json.load(f)
+
     def plant(self, rel, files):
         for name, data in files.items():
             put(self.p(*rel.split("/"), name), data)
@@ -333,7 +343,11 @@ class SwapTests(RunCase):
         self.assertEqual(text, "%s: check (a) parse: line 2: broken" % self.N)
         want = dict(before)
         want.update(under("costumes_work/doa2u.new", {"manifest.txt": spec_of(b"doa4-costumes 2\nbroken\n")}))
+        want["costumes_work/doa2u-import-%s.json" % S2] = "report"   # the failure report (fix round 1, m4)
         self.assertEqual(tree(self.ud), want)                    # old C byte for byte, N kept, no M
+        rep = self.fail_report(S2)
+        self.assertEqual((rep["result"], rep["refusal"]), ("refused", text))
+        self.assertEqual(sorted(rep["conversions"]), ["editor", "pivot"])
 
     def test_rerun_with_files_held_open_keeps_old(self):
         if os.name != "nt":
@@ -350,7 +364,9 @@ class SwapTests(RunCase):
         self.assertRegex(text, r"\Aclose DOA4 first: costumes/doa2u cannot be renamed \(\[WinError 5\] .*\); DOA4 or "
                                r"another program has a file in it open\Z")
         self.assertEqual(fake.calls, [])                         # refused before converting
+        before["costumes_work/doa2u-import-%s.json" % S2] = "report"
         self.assertEqual(tree(self.ud), before)                  # C unchanged, costumes_old still empty
+        self.assertEqual(self.fail_report(S2)["refusal"], text)
 
     def test_leftover_work_folder_handled(self):
         self.plant("costumes_work/doa2u.new", {"manifest.txt": b"half", "x.bin": b"partial"})
@@ -398,7 +414,8 @@ class SwapTests(RunCase):
                     put(self.M, m.encode("ascii"))
                 if c is not None:
                     self.plant("costumes/doa2u", c)
-                put(self.p("costumes_work", "doa2u.ready.tmp1234"), b"x")    # our own temp file: removed
+                put(self.p("costumes_work", "doa2u.ready.tmp1234"), b"x")    # our own temp files: removed
+                put(self.p("costumes_work", "doa2u-import-20261127-170000.json.tmp55"), b"{")
                 with self.assertRaises(Stop):
                     self.run_import(FakeConvert(stop=True))
                 want = self.work()
@@ -407,8 +424,8 @@ class SwapTests(RunCase):
                                       {k: spec_of(v) for k, v in files.items()}))
                 self.assertEqual(tree(self.ud), want)
                 text = self.out.getvalue()
-                for a in actions + ["%s removed (a temporary file of an earlier run)"
-                                    % self.p("costumes_work", "doa2u.ready.tmp1234")]:
+                for a in actions + ["%s removed (a temporary file of an earlier run)" % self.p("costumes_work", t)
+                                    for t in ("doa2u.ready.tmp1234", "doa2u-import-20261127-170000.json.tmp55")]:
                     self.assertIn(a, text)
         # the completed swap, then the fresh import the player asked for: the completed C is archived as usual
         shutil.rmtree(self.ud)
@@ -441,6 +458,7 @@ class SwapTests(RunCase):
                 self.assertEqual(self.refused(fake), why)
                 want = dict(before)
                 want["costumes_work/doa2u.lock"] = (0, "lock")   # the lock (step 2b) is taken before step 3
+                want["costumes_work/doa2u-import-%s.json" % S1] = "report"   # and the failure report (m4)
                 self.assertEqual(tree(self.ud), want)
                 self.assertEqual(fake.calls, [])
 
@@ -575,7 +593,95 @@ class RefusalTests(RunCase):
         after = tree(self.ud)
         n = {k: v for k, v in after.items() if k.startswith("costumes_work/doa2u.new")}
         self.assertEqual(sorted(n), ["costumes_work/doa2u.new", "costumes_work/doa2u.new/manifest.txt"])
+        before["costumes_work/doa2u-import-%s.json" % S2] = "report"
         self.assertEqual({k: v for k, v in after.items() if k not in n}, before)   # old C kept, no M
+        rep = self.fail_report(S2)   # fix round 1 (m4): a failed run's facts are in a file too
+        self.assertEqual((rep["result"], rep["refusal"], rep["stamp"]),
+                         ("refused", "%s: no outfit survived: the old costumes/doa2u is kept" % self.N, S2))
+        self.assertEqual(rep["failed"], [{"asset": "tin01", "route": "editor", "reason": "fake tin01"}])
+        self.assertEqual(rep["conversions"]["editor"]["report"],
+                         os.path.join(self.cache, "editor", "conversion-report.json"))
+
+    def test_os_error_becomes_refusal(self):
+        """Fix round 1 (m1): an OSError outside the swap is an "import refused" line and exit 1, never a traceback."""
+        self.plant("costumes_work/doa2u.new", {"manifest.txt": b"half"})
+        real = importer._rename
+
+        def rename(src, dst):
+            if src == self.N:
+                raise PermissionError(13, "held", src)
+            return real(src, dst)
+        err = io.StringIO()
+        with mock.patch.object(importer, "_rename", rename), mock.patch.object(importer, "default_game_running",
+                                                                                return_value=False), \
+                mock.patch.object(convert, "convert", FakeConvert()), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(self.out):
+            code = cli.main(["import", "--user-data", self.ud, "--engine", self.engine, "--game", self.game,
+                             "--doa2u", self.doa2u, "--cache", self.cache, "--expected", self.expected])
+        self.assertEqual(code, 1)
+        want = "%s: the import stopped while handling the leftover states (%s)" % (
+            self.ud, PermissionError(13, "held", self.N))
+        self.assertEqual(err.getvalue(), "import refused: %s\n" % want)
+        self.assertEqual(self.fail_report(stamp=None)["refusal"], want)
+        self.assertTrue(os.path.isdir(self.N))                 # nothing moved
+        # before the lock: the lock path is a folder, so its open fails; refused by step, no report (no lock held)
+        shutil.rmtree(self.ud)
+        os.makedirs(self.p("costumes_work", "doa2u.lock"))
+        before = tree(self.ud)
+        text = self.refused()
+        self.assertTrue(text.startswith("%s: the import stopped while taking the import lock ([Errno 13] "
+                                        % self.ud), text)
+        self.assertEqual(tree(self.ud), before)
+
+    def test_report_write_failure_after_swap_is_warning(self):
+        """Fix round 1 (m1): the library is installed; a report that cannot be written is a warning, exit 0, and its
+        temporary file is removed."""
+        real = os.replace
+
+        def replace(src, dst):
+            if REPORT.search(dst.replace(os.sep, "/")):
+                raise PermissionError(13, "denied", dst)
+            return real(src, dst)
+        with mock.patch.object(importer.os, "replace", replace):
+            report = self.run_import()
+        self.assertIsNone(report["report_path"])
+        path = self.p("costumes_work", "doa2u-import-%s.json" % S1)
+        self.assertEqual(report["report_write_error"], "%s could not be written (%s)" % (
+            path, PermissionError(13, "denied", path)))
+        self.assertIn("warning: the new library IS installed in %s; the report %s could not be written" % (self.C, path),
+                      self.out.getvalue())
+        after = tree(self.ud)
+        want = self.work()
+        want.update(self.new_c(after, "run1"))
+        self.assertEqual(after, want)                          # no report, no temp file left
+        self.assertEqual(cli_exit(self, lambda *a, **k: report), 0)
+
+    def test_rename_check_folder_restored(self):
+        """Fix round 1 (m2): a kill inside the round trip leaves C in costumes_old/doa2u.rename-check-*. With no C the
+        newest such folder is renamed back (printed, in the report); the others, and any with C present, are left and
+        named."""
+        old_a = {"manifest.txt": b"doa4-costumes 2\n#a\n", "a.bin": b"older check"}
+        old_b = {"manifest.txt": b"doa4-costumes 2\n#b\n", "b.bin": b"newer check"}
+        older = self.p("costumes_old", "doa2u.rename-check-20261127-170000-1")
+        newer = self.p("costumes_old", "doa2u.rename-check-20261127-170000-2")
+        self.plant("costumes_old/doa2u.rename-check-20261127-170000-1", old_a)
+        self.plant("costumes_old/doa2u.rename-check-20261127-170000-2", old_b)
+        report = self.run_import()
+        restored = "%s renamed back to %s (an interrupted rename check)" % (newer, self.C)
+        self.assertEqual(report["state_actions"], [restored])
+        self.assertEqual(report["rename_check_left"], [older])
+        self.assertIn("left alone: %s (an interrupted rename check)" % older, self.out.getvalue())
+        after = tree(self.ud)
+        want = self.with_reports(self.work(), [S1])
+        want.update(self.new_c(after, "run1"))
+        want.update(under("costumes_old/doa2u-" + S1, {k: spec_of(v) for k, v in old_b.items()}))   # restored, archived
+        want.update(under("costumes_old/doa2u.rename-check-20261127-170000-1", {k: spec_of(v) for k, v in old_a.items()}))
+        self.assertEqual(after, want)
+        # C present: every rename-check folder is left alone and named
+        report = self.run_import(FakeConvert(salt="run2"), clock=T2)
+        self.assertEqual(report["state_actions"], [])
+        self.assertEqual(report["rename_check_left"], [older])
+        self.assertTrue(os.path.isdir(older))
 
     def test_inputs_refused(self):
         """s5_check S1: sources' real checks on synthetic folders (no patch); nothing under user data changes."""
@@ -646,14 +752,26 @@ class FaultTests(RunCase):
                 with patch:
                     text = self.refused(FakeConvert(salt="run2"), clock=T2)
                 self.assertEqual(len(hits), 1, hits)
-                self.assertIn("the swap stopped", text)
-                self.assertIn("the next run completes it", text)
+                # fix round 1 (m3): each point says exactly what the next run does; a rename says "close DOA4 first"
+                err = str(OSError(13, "injected", hits[0][-1] if hits[0][0] == "rename" else hits[0][1]))
+                self.assertEqual(text, {
+                    "N only": "close DOA4 first: %s could not be written (%s); the new library was not installed and "
+                              "stays in %s; the next run moves it to costumes_old and imports again"
+                              % (self.M, err, self.N),
+                    "N + M + C": "close DOA4 first: costumes/doa2u could not be moved to %s (%s); the old library "
+                                 "stays in costumes/doa2u and the new one in %s; the next run moves the new one to "
+                                 "costumes_old and imports again" % (archive, err, self.N),
+                    "N + M, old C archived": "close DOA4 first: %s could not be renamed to costumes/doa2u (%s); the "
+                                             "previous library is in %s; the next run renames the new one in first, "
+                                             "then imports again" % (self.N, err, archive),
+                    "C + M": "%s: could not be removed (%s); the new library IS installed in costumes/doa2u; the next "
+                             "run removes the marker, then imports again" % (self.M, err)}[state])
                 after = tree(self.ud)
                 lib = tree(self.C) if state == "C + M" else tree(self.N)   # where the new library is now
                 self.assertEqual({k: v for k, v in lib.items() if k != "manifest.txt"}, c_files("tin01", "run2"))
                 marker = spec_of((sha1(read(os.path.join(self.C if state == "C + M" else self.N, "manifest.txt")))
                                   + "\n").encode("ascii"))
-                want = self.with_reports(self.work(), [S1])
+                want = self.with_reports(self.work(), [S1, S2])          # S2: the failure report (m4)
                 if state == "N only":                    # M's temp file is gone too
                     want.update(under("costumes_work/doa2u.new", lib))
                     want.update(under("costumes/doa2u", old_c))
@@ -674,7 +792,7 @@ class FaultTests(RunCase):
                 t3, s3 = datetime.datetime(2026, 11, 27, 18, 9, 3), "20261127-180903"
                 self.run_import(FakeConvert(salt="run3"), clock=t3)
                 after3 = tree(self.ud)
-                want3 = self.with_reports(self.work(), [S1, s3])
+                want3 = self.with_reports(self.work(), [S1, S2, s3])
                 want3.update(self.new_c(after3, "run3"))
                 if state in ("N only", "N + M + C"):     # the unfinished N is archived, the old C moved out as usual
                     want3.update(under("costumes_old/doa2u.new-" + s3, lib))
@@ -728,6 +846,7 @@ class FaultTests(RunCase):
         self.assertEqual(text, "close DOA4 first: costumes/doa2u cannot be renamed ([Errno 13] injected: %r); DOA4 "
                                "or another program has a file in it open" % hits[0][2])
         self.assertEqual(os.path.dirname(hits[0][2]), self.p("costumes_old"))
+        before["costumes_work/doa2u-import-%s.json" % S2] = "report"
         self.assertEqual(tree(self.ud), before)
         self.assertEqual(fake.calls, [])
 
@@ -741,11 +860,21 @@ class FaultTests(RunCase):
         with patch:
             text = self.refused(fake, clock=T2)
         self.assertEqual(text, "%s: was moved to %s by the rename check and could not be moved back ([Errno 13] "
-                               "injected: %r); move it back by hand; nothing else was moved" % (self.C, probe, self.C))
+                               "injected: %r); the next run moves it back (or move it back by hand); nothing else was "
+                               "moved" % (self.C, probe, self.C))
         want = {k: v for k, v in before.items() if not k.startswith("costumes/doa2u")}
         want.update(under("costumes_old/doa2u.rename-check-" + S2, old_c))
+        want["costumes_work/doa2u-import-%s.json" % S2] = "report"
         self.assertEqual(tree(self.ud), want)
         self.assertEqual(fake.calls, [])
+        # fix round 1 (m2): the next run (fault off) renames it back first, then imports and archives it as usual
+        t3, s3 = datetime.datetime(2026, 11, 27, 18, 9, 3), "20261127-180903"
+        report = self.run_import(FakeConvert(salt="run3"), clock=t3)
+        self.assertEqual(report["state_actions"], ["%s renamed back to %s (an interrupted rename check)"
+                                                   % (probe, self.C)])
+        self.assertEqual(report["archived_previous"], self.p("costumes_old", "doa2u-" + s3))
+        self.assertEqual(tree(report["archived_previous"]), old_c)
+        self.assertFalse(os.path.exists(probe))
 
 
 def cli_exit(case, fake_run):
