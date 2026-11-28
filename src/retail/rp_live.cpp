@@ -2456,6 +2456,12 @@ std::optional<uint32_t> EnumerateLater(uint32_t handle, uint32_t buffer, uint32_
 //   boards: block @<8 hex> kept for the process (its hold completed)  /  boards: block @<8 hex> freed (no hold left)
 void BoardStep() {
   namespace bh = rpo::board_hold;
+  // M1 B3 Task 5 (R323, R341): the frame step's thread, once, beside the board hooks' "board ui: <hook> thread" lines
+  // (written before any lock is taken; not diag-gated)
+  static std::atomic<bool> thread_logged{false};
+  if (!thread_logged.exchange(true, std::memory_order_relaxed)) {
+    rp::LogLine(fmt::format("boards: frame step thread {:#x}", ThreadNumber()));
+  }
   State& s = St();
   auto* ks = rex::system::kernel_state();
   if (!ks) return;
@@ -2808,7 +2814,7 @@ bool BoardFailedTake(uint32_t overlapped) {
   return true;
 }
 
-void BoardDropHold(uint32_t overlapped) {
+bool BoardDropHold(uint32_t overlapped) {
   State& s = St();
   std::optional<rpo::board_hold::Hold> gone;
   // fix 1 (R332), Task 3b (R336e): the removed hold's reference lands here (BoardRefsAtEnd); declared before the lock,
@@ -2819,10 +2825,14 @@ void BoardDropHold(uint32_t overlapped) {
     BoardRefsAtEnd at_end{s, released};
     gone = s.board_holds.Remove(overlapped);  // no completion, nothing written into guest memory
   }
-  if (!gone) return;
+  if (!gone) return false;
   rp::LogLine(fmt::format("boards: hold @{} dropped (reset) after {} ms", Hex8(overlapped),
                           rpo::board_hold::AgeMs(rpo::live::BoardNow(), gone->began_ms)));
+  return true;  // M1 B3 Task 5 (R341): a hold was found
 }
+
+// M1 B3 Task 5 (R323, R341; rp_live.h): ThreadNumber for the board hooks' thread lines.
+uint32_t CurrentThreadNumber() { return ThreadNumber(); }
 
 // Task 12 (PR-12e): a hook installed under `online` answers as the base build (`none`, the SDK's own) unless the start
 // answers (rpo_live.h Answers: an online or offline start; not before the start, not after a refused one).

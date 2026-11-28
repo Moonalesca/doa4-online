@@ -1,0 +1,235 @@
+// Host test for the ranking board screens' pure rules (src/retail/rp_board_ui.h; real online M1 B3, Task 5, rulings
+// R317-R320, R337, R340). Built and run by run_rp_board_ui_test.bat (the header alone: no .cpp of the project is
+// linked). Writes no file, opens no socket.
+//
+// Oracles: the task brief's rows (EarlyText ages 499/500/4999/5000, a start 3 ms in the future, the wrap start
+// 0xFFFFFC18 at tick 0; P1's and P3's gates with each conjunct false alone; P2's frame sequences) and the addresses read
+// from the generated code (written out here as literals, never taken from the header). Each FAIL line names its test.
+// Wrong versions each test excludes are named at the test.
+#include "../../src/retail/rp_board_ui.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <string_view>
+
+static int g_checks = 0;
+static int g_failures = 0;
+static const char* g_test = "";
+#define CHECK(cond)                                                          \
+  do {                                                                       \
+    ++g_checks;                                                              \
+    if (!(cond)) {                                                           \
+      std::printf("FAIL %s %s:%d: %s\n", g_test, __FILE__, __LINE__, #cond); \
+      std::fflush(stdout);                                                   \
+      ++g_failures;                                                          \
+    }                                                                        \
+  } while (0)
+
+namespace ui = doa4::rp::board_ui;
+using Act = ui::FailText::Act;
+
+namespace {
+
+constexpr uint32_t kTick = 100000;
+constexpr uint32_t kO = 0x40001230;  // a request object's address (any non-zero)
+
+// Excludes: 500 exclusive (age 500 false), `<= 5000` (age 5000 true), a signed age (the future start), a lower bound
+// only (5000 true), an upper bound only (499 true).
+void EarlyTextAges() {
+  g_test = "EarlyTextAges";
+  CHECK(!ui::EarlyText(kTick, kTick - 499));
+  CHECK(ui::EarlyText(kTick, kTick - 500));
+  CHECK(ui::EarlyText(kTick, kTick - 4999));
+  CHECK(!ui::EarlyText(kTick, kTick - 5000));
+  CHECK(!ui::EarlyText(kTick, kTick - 6000));
+  CHECK(!ui::EarlyText(kTick, kTick + 3));      // a start 3 ms in the future: age ~4.29e9
+  CHECK(ui::EarlyText(0, 0xFFFFFC18u));          // the wrap: age 1000
+  CHECK(!ui::EarlyText(0, 0xFFFFFE0Du));         // the wrap at age 499
+}
+
+// Excludes: tick + 5000, tick - 500 (the early time), a saturating subtraction (the wrap row).
+void AdjustedStartRows() {
+  g_test = "AdjustedStartRows";
+  CHECK(ui::AdjustedStart(kTick) == kTick - 5000);
+  CHECK(ui::AdjustedStart(1000) == 0xFFFFF060u);  // the wrap: 1000 - 5000
+  CHECK(ui::AdjustedStart(5000) == 0);
+  // the game's own compare (unsigned age >= 5000) fires at the adjusted start, and the rule does not adjust again
+  CHECK(uint32_t(kTick - ui::AdjustedStart(kTick)) >= 5000u);
+  CHECK(!ui::EarlyText(kTick, ui::AdjustedStart(kTick)));
+  CHECK(!ui::EarlyText(1000, ui::AdjustedStart(1000)));
+}
+
+// P1's gate: S+0 == 3, S+56 == 1, S+12 == 0, age in range. Each conjunct false ALONE (age 1000) gives no adjust; the
+// one-sided versions of each == gate (>=, <=) are excluded by a value on each side.
+void P1Gate() {
+  g_test = "P1Gate";
+  const ui::SView on{3, 1, 0};
+  CHECK(ui::SEarlyGate(on));
+  CHECK(ui::P1Adjust(on, kTick, kTick - 1000));
+  CHECK(!ui::P1Adjust(ui::SView{2, 1, 0}, kTick, kTick - 1000));
+  CHECK(!ui::P1Adjust(ui::SView{4, 1, 0}, kTick, kTick - 1000));
+  CHECK(!ui::P1Adjust(ui::SView{0, 1, 0}, kTick, kTick - 1000));
+  CHECK(!ui::P1Adjust(ui::SView{3, 0, 0}, kTick, kTick - 1000));
+  CHECK(!ui::P1Adjust(ui::SView{3, 2, 0}, kTick, kTick - 1000));
+  CHECK(!ui::P1Adjust(ui::SView{3, 1, 1}, kTick, kTick - 1000));
+  CHECK(!ui::P1Adjust(on, kTick, kTick - 400));
+  CHECK(!ui::P1Adjust(on, kTick, kTick - 5000));
+  CHECK(!ui::P1Adjust(on, kTick, kTick + 3));
+  CHECK(!ui::SEarlyGate(ui::SView{3, 1, 1}));
+  CHECK(!ui::SEarlyGate(ui::SView{4, 1, 0}));
+}
+
+// P3's gate: board wait screen, u8 WB+48 == 0, u8 WB+49 == 0, WB+44 in [0, 1063), age in range. Each conjunct false
+// alone; the text id's bounds on both sides (0 and 1062 adjust, -1 and 1063 do not).
+void P3Gate() {
+  g_test = "P3Gate";
+  const ui::WView on{true, 0, 0, 5};
+  CHECK(ui::WEarlyGate(on));
+  CHECK(ui::P3Adjust(on, kTick, kTick - 1000));
+  CHECK(!ui::P3Adjust(ui::WView{false, 0, 0, 5}, kTick, kTick - 1000));
+  CHECK(!ui::P3Adjust(ui::WView{true, 1, 0, 5}, kTick, kTick - 1000));
+  CHECK(!ui::P3Adjust(ui::WView{true, 0, 1, 5}, kTick, kTick - 1000));
+  CHECK(!ui::P3Adjust(ui::WView{true, 0, 0, -1}, kTick, kTick - 1000));
+  CHECK(!ui::P3Adjust(ui::WView{true, 0, 0, 1063}, kTick, kTick - 1000));
+  CHECK(ui::P3Adjust(ui::WView{true, 0, 0, 0}, kTick, kTick - 1000));
+  CHECK(ui::P3Adjust(ui::WView{true, 0, 0, 1062}, kTick, kTick - 1000));
+  CHECK(!ui::P3Adjust(on, kTick, kTick - 499));
+  CHECK(!ui::P3Adjust(on, kTick, kTick - 5000));
+  CHECK(ui::P3Adjust(on, 0, 0xFFFFFC18u));  // the wrap adjusts
+}
+
+// The filter: only the board wait screen's poll (vtable 0x822993A8 +44 = 0x824AAAE0). Excludes a check of the Live
+// session wait's poll 0x824AB200 (vtable 0x8229945C +44) or of a nearby address.
+void BoardWaitFilter() {
+  g_test = "BoardWaitFilter";
+  CHECK(ui::IsBoardWait(0x824AAAE0u));
+  CHECK(!ui::IsBoardWait(0x824AB200u));
+  CHECK(!ui::IsBoardWait(0x824AAAE4u));
+  CHECK(!ui::IsBoardWait(0));
+}
+
+// Take in state 4, push in state 5 once over two frames; the raise happens once (excludes raise-every-frame and
+// push-every-frame); no second take while a mark is held.
+void P2TakeThenPushOnce() {
+  g_test = "P2TakeThenPushOnce";
+  ui::FailText f;
+  CHECK(f.Before(4, kO, 0) == Act::kTake);
+  f.Took(true);
+  CHECK(f.taken() && !f.pushed());
+  ui::FailText::After a = f.AfterOriginal(5);
+  CHECK(a.push && a.raise);
+  f.Pushed();
+  CHECK(f.Before(5, 0, 120) == Act::kNone);  // frame 2: nothing before
+  a = f.AfterOriginal(5);
+  CHECK(!a.push && !a.raise);                // frame 2: no second push, no second raise
+  CHECK(f.Before(4, kO, 0) == Act::kNone);   // no second take while pushed
+}
+
+// State 5 with O already null and no take: nothing (a "read O in state 5" version never takes, so the row above kills
+// it; this one kills a version that takes in state 5 with a request still there).
+void P2NothingInStateFive() {
+  g_test = "P2NothingInStateFive";
+  ui::FailText f;
+  CHECK(f.Before(5, 0, 30) == Act::kNone);
+  CHECK(f.Before(5, kO, 30) == Act::kNone);
+  CHECK(f.Before(3, kO, 30) == Act::kNone);
+  CHECK(f.Before(6, kO, 30) == Act::kNone);
+  const ui::FailText::After a = f.AfterOriginal(5);
+  CHECK(!a.push && !a.raise);
+  CHECK(f.Before(4, 0, 0) == Act::kNone);  // state 4 with no request object: nothing to take
+}
+
+// No take (a forced close, or a failure that was not the stand-in's): nothing is pushed and nothing is popped.
+void P2NoTakeNothing() {
+  g_test = "P2NoTakeNothing";
+  ui::FailText f;
+  CHECK(f.Before(4, kO, 0) == Act::kTake);
+  f.Took(false);
+  const ui::FailText::After a = f.AfterOriginal(5);
+  CHECK(!a.push && !a.raise);
+  CHECK(f.Before(5, 0, 1) == Act::kNone);  // the leaving frame: no pop without a push
+  CHECK(f.Before(5, 0, 0) == Act::kNone);
+}
+
+// A pop only after a push (excludes pop-without-push): taken but not pushed (state after 4 was not 5) pops nothing.
+void P2PopOnlyAfterPush() {
+  g_test = "P2PopOnlyAfterPush";
+  ui::FailText f;
+  f.Took(true);
+  CHECK(!f.AfterOriginal(4).push);  // the state after must be 5
+  CHECK(!f.AfterOriginal(6).push);
+  CHECK(f.Before(5, 0, 1) == Act::kNone);
+}
+
+// The pop boundary: S+92 == 1 (the game's r11 = 0, signed <= 0: state 5 leaves) pops; == 2 does not; 0 pops (the game
+// leaves at once too). Excludes `count <= 0`, `count - 1 < 0` and an unsigned test.
+void P2PopBoundary() {
+  g_test = "P2PopBoundary";
+  ui::FailText f;
+  f.Took(true);
+  f.Pushed();
+  CHECK(f.Before(5, 0, 2) == Act::kNone);
+  CHECK(f.Before(5, 0, 120) == Act::kNone);
+  CHECK(f.Before(5, 0, 1) == Act::kPop);
+  CHECK(f.Before(5, 0, 0) == Act::kPop);
+  CHECK(f.Before(5, 0, 0x80000000u) == Act::kNone);  // the game's signed r11 = 0x7FFFFFFF > 0
+  CHECK(f.Before(4, 0, 1) == Act::kNone);            // only in state 5
+  f.Popped();
+  CHECK(!f.taken() && !f.pushed());
+  CHECK(f.Before(5, 0, 1) == Act::kNone);  // popped once
+  CHECK(f.Before(4, kO, 0) == Act::kTake); // the next wait takes again
+}
+
+// W's take and swap (R340): only the board wait screen, only before its dialog is up, only with O; the swap only while
+// armed and only at the error method's own call (lr 0x824AAC20).
+void WFailure() {
+  g_test = "WFailure";
+  CHECK(ui::WTakeGate(true, 0, kO));
+  CHECK(!ui::WTakeGate(false, 0, kO));
+  CHECK(!ui::WTakeGate(true, 1, kO));
+  CHECK(!ui::WTakeGate(true, 0, 0));
+  CHECK(ui::SwapText(true, 0x824AAC20u));
+  CHECK(!ui::SwapText(false, 0x824AAC20u));
+  CHECK(!ui::SwapText(true, 0x824AAC24u));
+  CHECK(!ui::SwapText(true, 0x824BF42Cu));  // S's own push site
+}
+
+// The addresses and the text, written out from the generated code and the brief (an edit of a constant goes red here).
+void Constants() {
+  g_test = "Constants";
+  CHECK(ui::kS == 0x8341F3E8u);
+  CHECK(ui::kSState == 0 && ui::kSStart == 8 && ui::kSTextUp == 12 && ui::kSRequest == 28 && ui::kSInner == 56 &&
+        ui::kSCount == 92);
+  CHECK(ui::kBoardW == 0x83405144u && ui::kBoardWRequest == 0x83405148u);
+  CHECK(ui::kVtablePoll == 44 && ui::kBoardPoll == 0x824AAAE0u);
+  CHECK(ui::kWbStart == 40 && ui::kWbTextId == 44 && ui::kWbTextUp == 48 && ui::kWbErrorUp == 49);
+  CHECK(ui::kWDialogReturn == 0x824AAC20u && ui::kOverlapped == 4 && ui::kFailFrames == 120);
+  CHECK(ui::kEarlyMs == 500 && ui::kGameMs == 5000);
+  const std::u16string_view want = u"Failed to connect to the leaderboards. Please try again.";
+  const std::u16string_view got(ui::kFailureText, sizeof(ui::kFailureText) / sizeof(char16_t) - 1);
+  CHECK(got == want && got.size() == 56);
+  CHECK(ui::kFailureText[sizeof(ui::kFailureText) / sizeof(char16_t) - 1] == 0);
+}
+
+}  // namespace
+
+int main() {
+  EarlyTextAges();
+  AdjustedStartRows();
+  P1Gate();
+  P3Gate();
+  BoardWaitFilter();
+  P2TakeThenPushOnce();
+  P2NothingInStateFive();
+  P2NoTakeNothing();
+  P2PopOnlyAfterPush();
+  P2PopBoundary();
+  WFailure();
+  Constants();
+  if (g_failures == 0) {
+    std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+    return 0;
+  }
+  std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+  return 1;
+}

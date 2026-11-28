@@ -68,6 +68,7 @@ photo_watch | tests/host/photo_watch_host_test.cpp src/doa4_photo_watch.cpp src/
 random_costume | tests/host/random_costume_host_test.cpp |
 rp_answers | tests/host/rp_answers_host_test.cpp src/retail/rp_answers.cpp | -D_GLIBCXX_ASSERTIONS
 rp_async | tests/host/rp_async_host_test.cpp src/retail/rp_async.cpp | -D_GLIBCXX_ASSERTIONS
+rp_board_ui | tests/host/rp_board_ui_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 rp_enum | tests/host/rp_enum_host_test.cpp src/retail/rp_stats.cpp src/retail/rp_answers.cpp | -D_GLIBCXX_ASSERTIONS
 rp_fold | tests/host/rp_fold_host_test.cpp src/retail/rp_fold.cpp | -D_GLIBCXX_ASSERTIONS
 rp_gap | tests/host/rp_gap_host_test.cpp | -D_GLIBCXX_ASSERTIONS

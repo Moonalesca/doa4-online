@@ -219,6 +219,10 @@ bool BoardHoldsOn();
 bool BoardFailedTake(uint32_t overlapped);
 // A reset of the claimed hold on `overlapped` (a later task's game hook): removed with NO completion and nothing
 // written into guest memory; one line "boards: hold @<overlapped> dropped (reset) after <ms> ms" when one was found.
-void BoardDropHold(uint32_t overlapped);
+// M1 B3 Task 5 (R341): true when a hold was found (the reset hook's "board ui: reset drop" line is written only then).
+bool BoardDropHold(uint32_t overlapped);
+// M1 B3 Task 5 (R323, R341): the calling thread's number as the stand-in's thread lines print it (rp_live.cpp
+// ThreadNumber: the OS thread id on Windows); the board hooks' "board ui: <hook> thread 0x<n>" lines.
+uint32_t CurrentThreadNumber();
 
 }  // namespace doa4::rp::live

@@ -101,6 +101,7 @@ set(DEADORALIVE4_SOURCES
     src/retail/rp_session.cpp
     src/retail/rp_net.cpp
     src/retail/rp_live.cpp
+    src/retail/rp_board_ui_hooks.cpp
     src/retail/rp_gap.cpp
     src/retail/rp_hash.cpp
     src/retail/rpo_crypto.cpp
