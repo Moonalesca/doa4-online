@@ -2365,15 +2365,33 @@ class SplitPlanTests(TempCase):
         o2 = u32(c, m + 36 + 8)
         self.assertEqual(c[m + o2:m + o2 + 4], b"MPP\0")
         split.part_cat(c, [0, 1, 2, 60], [0])                                     # control: the unchanged cat cuts
-        cases = [("MPV magic", m, b"MPX\0"), ("record 2's MPP magic", m + o2, b"MPQ\0"),
-                 ("count", m + 32, struct.pack(">I", 0x10000)), ("record 2's offset", m + 44, struct.pack(">I", n - m)),
-                 ("container offset", 0xC, struct.pack(">I", n - 8))]
-        for name, at, new in cases:
+        # each case names its own guard (review I1): with that guard removed the next one would refuse the same poke
+        # with the same "morph container" prefix, so the prefix alone pins nothing
+        rec2 = r"record 2 at \+0x[0-9a-f]+ is not an MPP record"
+        cases = [("MPV magic", m, b"MPX\0", r"magic"), ("record 2's MPP magic", m + o2, b"MPQ\0", rec2),
+                 ("count", m + 32, struct.pack(">I", 0x10000), r"the offset table of 65536 records runs past the end"),
+                 ("record 2's offset", m + 44, struct.pack(">I", n - m), rec2),
+                 ("container offset", 0xC, struct.pack(">I", n - 8), r"its header runs past the end")]
+        for name, at, new, guard in cases:
             with self.subTest(case=name):
                 bad = poke(c, at, new)
                 self.assertNotEqual(bad, c)
-                with self.assertRaisesRegex(ValueError, r"\Amorph container"):
+                with self.assertRaisesRegex(ValueError, r"\Amorph container at 0x[0-9a-f]+: " + guard):
                     split.part_cat(bad, [0, 1, 2, 60], [0])
+        # cuts that keep the magic intact, so only the bound itself can refuse them
+        o4 = u32(c, m + 36 + 16)
+        self.assertEqual((c[m:m + 4], c[m + o4:m + o4 + 4]), (b"MPV\0", b"MPP\0"))
+        short = [("header cut short", c[:m + 32], r"its header runs past the end"),     # count word not in the data
+                 ("record 4 cut short", c[:m + o4 + 12], r"record 4 at \+0x[0-9a-f]+ is not an MPP record")]
+        e = build_cat(HEAD_CAT_BINDS, HEAD_CAT_ROWS, mpv=[None] * 5)
+        me = u32(e, 0xC)
+        self.assertEqual(len(e), me + 0x40)                       # no records: the words past the table are zero
+        short.append(("count, zeros to the end", poke(e, me + 32, struct.pack(">I", 0x10000)),
+                      r"the offset table of 65536 records runs past the end"))
+        for name, bad, guard in short:
+            with self.subTest(case=name):
+                with self.assertRaisesRegex(ValueError, r"\Amorph container at 0x[0-9a-f]+: " + guard):
+                    split.part_cat(bad, [0, 1, 2, 31, 35, 60], [0])
 
     def test_plan_morph_layout(self):
         w = PlanWorld(self.tmp, 5)
