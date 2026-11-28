@@ -78,6 +78,17 @@ struct ConnectHeard {
 };
 // !lan_answer && from.ip == target.ip && from.port != target.port
 bool HostOtherPort(const Endpoint& from, const Endpoint& target, bool lan_answer);
+// ---- Neighbour ports (melee roadmap 5 part 4). The idea is from Melee Unlocked (Hero88go), mu-net-protocol
+// section 3 step 3: a router that rewrites the host's port usually picks one next to it, so the joiner also punches
+// the code's address on the ports beside the code's port. ----
+// Writes port+1, port+2, port+3, port-1 in that order into (*out)[0..n), skipping any outside 1..65535 (the sums are
+// taken in int, so 65535+1 and 0-1 are refused, never wrapped), and returns n (0..4). (*out)[n..4) is not written.
+int NeighbourPorts(uint16_t port, std::array<uint16_t, 4>* out);
+// The joiner moves to the port a punch answer came from (once):
+// is_punch && !moved && code_public && !(self && from == *self) && HostOtherPort(from, code, lan_answer).
+// self = the joiner's own mapped endpoint when it has one (an answer from it is our own datagram, never the host).
+bool MoveOnPunch(bool is_punch, const Endpoint& from, const Endpoint& code, const std::optional<Endpoint>& self,
+                 bool lan_answer, bool code_public, bool moved);
 // mapped holds a value && mapped->ip == target.ip (ports ignored)
 bool OwnAddress(const std::optional<Endpoint>& mapped, const Endpoint& target);
 // The early sentence of a case, exactly (port = the port of the code typed); "" for kNone:

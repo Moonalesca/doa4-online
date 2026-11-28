@@ -1190,6 +1190,76 @@ static void TestConnectCases() {
   }
 }
 
+// Neighbour ports (melee roadmap 5 part 4): the extra ports a joiner punches beside the code's port, and the rule that
+// moves it to the host's port when a punch answer comes from another port of the host. Expected values are the
+// brief's rows, worked by hand from "+1, +2, +3, -1 in that order, each kept only inside 1..65535"; every row names
+// each written element, and out starts as 4242 in every slot so a slot the code never wrote cannot pass by luck.
+static void TestNeighbours() {
+  Group("NeighbourPorts: +1, +2, +3, -1 in that order, each kept only inside 1..65535");
+  std::array<uint16_t, 4> o{};
+  int n = -1;
+  o.fill(4242);
+  n = rules::NeighbourPorts(7200, &o);
+  CHECK(n == 4);
+  CHECK(o[0] == 7201);
+  CHECK(o[1] == 7202);
+  CHECK(o[2] == 7203);
+  CHECK(o[3] == 7199);
+  o.fill(4242);
+  n = rules::NeighbourPorts(1, &o);  // -1 would be 0: dropped (a lower bound >= 0 keeps it)
+  CHECK(n == 3);
+  CHECK(o[0] == 2);
+  CHECK(o[1] == 3);
+  CHECK(o[2] == 4);
+  o.fill(4242);
+  n = rules::NeighbourPorts(2, &o);  // -1 is 1, the lowest port kept
+  CHECK(n == 4);
+  CHECK(o[0] == 3);
+  CHECK(o[1] == 4);
+  CHECK(o[2] == 5);
+  CHECK(o[3] == 1);
+  o.fill(4242);
+  n = rules::NeighbourPorts(65535, &o);  // +1..+3 past the top (16-bit arithmetic would wrap them to 0, 1, 2)
+  CHECK(n == 1);
+  CHECK(o[0] == 65534);
+  o.fill(4242);
+  n = rules::NeighbourPorts(65533, &o);  // +2 is 65535, the highest port kept (an upper bound < 65535 drops it)
+  CHECK(n == 3);
+  CHECK(o[0] == 65534);
+  CHECK(o[1] == 65535);
+  CHECK(o[2] == 65532);
+  o.fill(4242);
+  n = rules::NeighbourPorts(65532, &o);  // +3 is 65535
+  CHECK(n == 4);
+  CHECK(o[0] == 65533);
+  CHECK(o[1] == 65534);
+  CHECK(o[2] == 65535);
+  CHECK(o[3] == 65531);
+  o.fill(4242);
+  n = rules::NeighbourPorts(0, &o);  // no -1 (16-bit arithmetic would wrap it to 65535)
+  CHECK(n == 3);
+  CHECK(o[0] == 1);
+  CHECK(o[1] == 2);
+  CHECK(o[2] == 3);
+
+  Group("MoveOnPunch: is_punch && !moved && code_public && !(self && from == *self) && HostOtherPort(from, code, lan)");
+  const rules::Endpoint from = Ep(1, 2, 3, 4, 7201), code = Ep(1, 2, 3, 4, 7200);
+  const std::optional<rules::Endpoint> self = Ep(9, 9, 9, 9, 7200);
+  // args: is_punch, from, code, self, lan_answer, code_public, moved
+  CHECK(rules::MoveOnPunch(true, from, code, self, false, true, false));          // every condition holds
+  CHECK(rules::MoveOnPunch(true, from, code, std::nullopt, false, true, false));  // no mapped address of our own
+  CHECK(!rules::MoveOnPunch(false, from, code, self, false, true, false));        // not a punch
+  CHECK(!rules::MoveOnPunch(true, from, code, self, false, true, true));          // already moved once
+  CHECK(!rules::MoveOnPunch(true, from, code, self, false, false, false));        // the code's address is not public
+  CHECK(!rules::MoveOnPunch(true, from, code, self, true, true, false));          // a LAN answer
+  CHECK(!rules::MoveOnPunch(true, Ep(1, 2, 3, 4, 7200), code, self, false, true, false));  // the code's own port
+  CHECK(!rules::MoveOnPunch(true, Ep(1, 2, 3, 5, 7201), code, self, false, true, false));  // another address
+  CHECK(!rules::MoveOnPunch(true, from, code, Ep(1, 2, 3, 4, 7201), false, true, false));  // from is our own endpoint
+  // only the whole endpoint excuses: our own address on another port is not "from is us" (an address-only compare
+  // of self would refuse this row)
+  CHECK(rules::MoveOnPunch(true, from, code, Ep(1, 2, 3, 4, 7202), false, true, false));
+}
+
 // =====================================================================================================
 // Input delay and pacing
 // =====================================================================================================
@@ -1886,6 +1956,7 @@ int main(int argc, char** argv) {
   TestNat();
   TestRouterAdvice();
   TestConnectCases();
+  TestNeighbours();
   TestDelayPacer();
   TestVersions();
   TestPickRelease();

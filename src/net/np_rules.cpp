@@ -447,6 +447,21 @@ bool HostOtherPort(const Endpoint& from, const Endpoint& target, bool lan_answer
   return !lan_answer && from.ip == target.ip && from.port != target.port;
 }
 
+int NeighbourPorts(uint16_t port, std::array<uint16_t, 4>* out) {
+  static constexpr int kOffsets[4] = {+1, +2, +3, -1};  // this order: the likeliest rewrites first
+  int n = 0;
+  for (const int d : kOffsets) {
+    const int p = int(port) + d;  // in int, so the range test sees 65536 and -1 rather than a wrapped value
+    if (p >= 1 && p <= 65535) (*out)[size_t(n++)] = uint16_t(p);
+  }
+  return n;
+}
+
+bool MoveOnPunch(bool is_punch, const Endpoint& from, const Endpoint& code, const std::optional<Endpoint>& self,
+                 bool lan_answer, bool code_public, bool moved) {
+  return is_punch && !moved && code_public && !(self && from == *self) && HostOtherPort(from, code, lan_answer);
+}
+
 bool OwnAddress(const std::optional<Endpoint>& mapped, const Endpoint& target) {
   return mapped.has_value() && mapped->ip == target.ip;  // ports ignored
 }
