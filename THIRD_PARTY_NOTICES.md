@@ -396,6 +396,90 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 ```
 
+## Shipped in the release's `doa2u/` folder (the optional DOA2U costume import)
+
+### DOA4 Character Editor v5 and its bundled parts (used with its author's permission)
+
+The DOA2U costume import runs, on the player's PC, the conversion engine of the DOA4 Character Editor v5 by
+cambion0685 (Discord), the author of the DOA2U import patch above. A release that carries `doa2u/` ships the editor's
+`DOA4CharacterEditor.exe` and README.txt as `doa2u/engine/` (the README states no author and no licence terms) and its
+`_internal/` folder as `doa2u/engine/_internal/`: the engine archive `engine.zip`, `worker.py`, `package.json`, the
+data tables under `data/` and the native helpers under `native/`, with the private runtime listed below. The nine
+template files the editor derives from a DOA4 copy are not shipped: the importer derives them on the player's PC from
+the player's own DOA4 files, and `tools/game_bytes_check.py` checks every shipped file for game bytes before the
+folder is staged. The editor states no licence terms; its author gave permission to use it in DOA4 Online builds
+(2026-11-25), and it ships with that permission, not under this repository's MIT licence. `doa2u/importer/` is this
+repository's own `tools/doa2u_importer` (MIT).
+
+The parts under `doa2u/engine/_internal/`, with the licence each ships with:
+
+- `native/doa4_costume_probe.exe`, `native/doa4_costume_probe_rev1.exe`, `native/doa4_resource_binding_probe.exe`,
+  `native/doa4_resource_binding_probe_rev1.exe`: the editor author's own helpers (recompiled DOA4 code, for the
+  original and the Rev 1 game image), under the permission above. No licence file shipped.
+- `native/rexruntime.dll`, `native/rexgpu-xenos.dll`: by their names, builds of the ReXGlue SDK runtime
+  (https://github.com/rexglue/rexglue-sdk) that the probes load. No licence file shipped; the SDK's licence (BSD
+  3-Clause, its `LICENSE`):
+
+  ```
+  Copyright (c) 2026, Tom Clay <tomc@tctechstuff.com>
+
+  Portions of this software are derived from the Xenia project:
+  Copyright (c) 2022, Ben Vanik and Xenia project contributors
+  https://xenia.jp
+
+  All rights reserved.
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions are met:
+
+  1. Redistributions of source code must retain the above copyright notice, this
+     list of conditions and the following disclaimer.
+
+  2. Redistributions in binary form must reproduce the above copyright notice,
+     this list of conditions and the following disclaimer in the documentation
+     and/or other materials provided with the distribution.
+
+  3. Neither the name of the copyright holder nor the names of its
+     contributors may be used to endorse or promote products derived from
+     this software without specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+  AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+  DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+  FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+  DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+  SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+  CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+  OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+  ```
+- `native/concrt140.dll`, `native/msvcp140.dll`, `native/msvcp140_1.dll`, `native/msvcp140_2.dll`,
+  `native/vcruntime140.dll`, `native/vcruntime140_1.dll`, and `python/vcruntime140.dll`, `python/vcruntime140_1.dll`:
+  the Microsoft Visual C++ runtime, redistributable files under Microsoft's terms for its Visual C++ redistributable
+  package. No licence file shipped.
+- `python/`: CPython 3.12.1 for Windows (`python.exe`, `python3.dll`, `python312.dll`, `python312.zip`, `DLLs/`,
+  `Lib/`), Copyright (c) 2001 Python Software Foundation. Its licence ships as `python/LICENSE.txt`: the PSF License
+  Version 2 quoted in the CPython entry above, Python's earlier licences, the conditions for the Microsoft
+  Distributable Code in its Windows build, and the texts of bzip2, libffi and the Tcl/Tk-derived parts. That file
+  has no text for three libraries the folder also carries: OpenSSL 3 (`DLLs/libcrypto-3.dll`, `DLLs/libssl-3.dll`;
+  Apache License 2.0 upstream), SQLite (`DLLs/sqlite3.dll`; public domain upstream) and zlib (`DLLs/zlib1.dll`; the
+  zlib licence upstream, the same terms as the SDL3 entry above).
+- `python/Lib/site-packages/`, each with its own licence file shipped beside it:
+  - numpy 1.26.3: `numpy-1.26.3.dist-info/LICENSE.txt`, the BSD 3-Clause text quoted in the numpy entry above,
+    followed by the licences of the parts its Windows wheel carries (`numpy.libs/`: OpenBLAS, LAPACK and the GCC
+    runtime library, the last under the GPL with the GCC Runtime Library Exception); also `numpy/ma/LICENSE` and
+    `numpy/random/LICENSE.md`.
+  - Pillow 10.2.0: `pillow-10.2.0.dist-info/LICENSE` (HPND: "Copyright © 1997-2011 by Secret Labs AB, Copyright ©
+    1995-2011 by Fredrik Lundh, Copyright © 2010-2024 by Jeffrey A. Clark (Alex) and contributors").
+  - networkx 3.2.1: `networkx-3.2.1.dist-info/LICENSE.txt` (BSD 3-Clause, "Copyright (C) 2004-2023, NetworkX
+    Developers").
+  - packaging 24.0: `packaging-24.0.dist-info/LICENSE`, `LICENSE.APACHE`, `LICENSE.BSD` (Apache License 2.0 or BSD
+    2-Clause, at the user's choice).
+  - unicorn 2.1.4 (`unicorn/`, with `unicorn/lib/unicorn.dll`): no licence file shipped. Its
+    `unicorn-2.1.4.dist-info/METADATA` says "License: BSD License" and, in its description, "Distributed under free
+    software license GPLv2" (the Unicorn engine, https://www.unicorn-engine.org, by Nguyen Anh Quynh and others).
+
 ## Credits
 
 The same names are in the README's Credits section.
