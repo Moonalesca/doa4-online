@@ -325,6 +325,18 @@ struct Lobby::Impl {
   uint32_t connect_t0 = 0, hello_sent = 0;
   bool hello_ever = false;
   bool punch_logged = false;
+  // part 3.2: what the joiner heard in this attempt (cases B, C, D; reset by GoOffline). reach_t0 = the first Punch from
+  // exactly the code's address while connecting; heard_shown bit 1u << int(ConnectCase) = that case's early sentence and
+  // log line went out.
+  rules::ConnectHeard heard;
+  uint32_t reach_t0 = 0;
+  uint8_t heard_shown = 0;
+  // part 3.2, the host's case E (Deviation 1): the address whose Hellos say our answers do not reach it, held after the
+  // early E and after a tentative peer's 20 s drop (a Connected from there keeps E until its first Pong); every GoOffline
+  // ends the hold. connected_at = when the current peer was Connected.
+  rules::Endpoint unanswered_from{};
+  bool unanswered_held = false;
+  uint32_t connected_at = 0;
   // host
   bool punching = false;
   rules::Endpoint punch_to;
@@ -428,6 +440,19 @@ struct Lobby::Impl {
   // What Auto picks for the measured ping (8 before the first Pong); Status::delay_auto_pick, whatever delay_auto says.
   int AutoDelay() const { return rules::DelayFromRtt(rtt_n ? int(std::lround(rtt)) : -1); }
   void Drop(wire::Drop why) { ++drops[size_t(why)]; }
+  // The answer to our LAN call (DOA2U): a private address on a 7200-7215 port, with the LAN broadcast on.
+  bool LanAnswer(const rules::Endpoint& from) const {
+    return cfg.lan_broadcast && !cfg.loopback && IsPrivate(from.ip) && from.port >= rules::kPortBase &&
+           from.port < rules::kPortBase + rules::kPorts;
+  }
+  // Part 3.2: a connect-failure case's early sentence went out in this attempt (callers test it before building the log
+  // line); ShowCase marks it, logs the line and shows the case's text (the port of the code typed).
+  bool CaseShown(rules::ConnectCase c) const { return (heard_shown & (1u << int(c))) != 0; }
+  void ShowCase(rules::ConnectCase c, rules::Nat nat, const std::string& log_line) {
+    heard_shown = uint8_t(heard_shown | (1u << int(c)));
+    Log(log_line);
+    SetEvent(rules::ConnectCaseText(c, nat, target.port));
+  }
   // Fix round I-1: Host and Join are refused while a check downloads and once one swapped files in this process (the
   // relaunch into a session would start the new exe, whose hand-off build check refuses the session). True = refused:
   // the event line says why, the lobby stays as it was.
@@ -717,6 +742,10 @@ void Lobby::Impl::GoOffline() {
   rtt = 0;
   rtt_n = 0;
   ping_ever = false;
+  heard = {};  // part 3.2: nothing heard carries over to the next attempt
+  reach_t0 = 0;
+  heard_shown = 0;
+  unanswered_held = false;  // Host again, Disconnect, a Join or a drop ends the hold (DropPeer sets it again for E)
   status_dirty = true;
   ++epoch;
   boot_late = false;
@@ -794,7 +823,14 @@ void Lobby::Impl::Connected(const rules::Endpoint& from, uint32_t tok, const std
   boot_late = false;
   ++epoch;
   state = State::kConnected;
-  SetEvent("Connected to the other player.");
+  connected_at = now;
+  if (is_host && unanswered_held && from == unanswered_from) {  // part 3.2 (Deviation 1): E waits for its first Pong
+    Log("[doa4][NET] connect: the player at " + rules::EndpointText(from) + " knocks again; the event waits for its first ping answer");
+    SetEvent(rules::kUnansweredJoinerText);
+  } else {
+    unanswered_held = false;
+    SetEvent("Connected to the other player.");
+  }
 }
 
 // =====================================================================================================
@@ -840,6 +876,15 @@ void Lobby::Impl::ForeignLocked(const rules::Endpoint& from, uint8_t proto, uint
 }
 
 void Lobby::Impl::HandlePacket(const rules::Endpoint& from, const wire::Packet& pk, uint32_t now) {
+  // part 3.2, case B: a lobby datagram from the code's address on another port (not a LAN answer) while connecting;
+  // recorded and shown together, once per attempt. The packet is then handled as before.
+  if (pk.type != wire::Type::kGekko && !session && !is_host && state == State::kConnecting && !heard.other_port &&
+      rules::HostOtherPort(from, target, LanAnswer(from))) {
+    heard.other_port = true;
+    ShowCase(rules::ConnectCase::kOtherPort, t.stats().nat,
+             "[doa4][NET] connect: other_port: an answer from " + rules::EndpointText(from) + " (the code says " +
+                 rules::EndpointText(target) + ")");
+  }
   switch (pk.type) {
     case wire::Type::kHello:
       if (session) HandleSessionHello(from, pk, now);
@@ -856,6 +901,10 @@ void Lobby::Impl::HandlePacket(const rules::Endpoint& from, const wire::Packet& 
       }
       if (!session && !is_host && state == State::kConnecting && from == target && hello_ever && now - hello_sent >= 100)
         hello_ever = false;  // the next tick sends the Hello at once
+      if (!session && !is_host && state == State::kConnecting && from == target && !heard.reach_out) {
+        heard.reach_out = true;  // part 3.2, case C: the host's Reach out reaches us (C shows kReachNoAnswerMs later)
+        reach_t0 = now;
+      }
       return;
     case wire::Type::kGekko:
       return;  // the transport's
@@ -892,6 +941,10 @@ void Lobby::Impl::HandlePacket(const rules::Endpoint& from, const wire::Packet& 
       if (r > 60000) return;  // not one of ours
       rtt = rtt_n ? rtt * 0.8f + float(r) * 0.2f : float(r);
       ++rtt_n;
+      if (!peer_confirmed && unanswered_held && is_host) {  // part 3.2: the held player's answers do reach us now
+        unanswered_held = false;
+        SetEvent("Connected to the other player.");
+      }
       peer_confirmed = true;  // R2-I3: the peer answers from the address it holds, with its token
       status_dirty = true;
       return;
@@ -1022,6 +1075,15 @@ void Lobby::Impl::HandleHello(const rules::Endpoint& from, const wire::Packet& p
   w.build = Build();
   w.release = p.release;
   if (has_peer && from == peer) {  // the joiner did not get the Welcome: the same one again
+    // part 3.2, case E early (Deviation 1): a repeat at least kUnansweredHelloMs after the Connected means our Welcome
+    // does not reach it (one lost Welcome repeats sooner and shows nothing)
+    if (state == State::kConnected && !peer_confirmed && now - connected_at >= kUnansweredHelloMs &&
+        !(unanswered_held && unanswered_from == peer)) {
+      Log("[doa4][NET] connect: the player at " + rules::EndpointText(peer) + " still sends joins: our answers do not reach it");
+      SetEvent(rules::kUnansweredJoinerText);
+      unanswered_from = peer;
+      unanswered_held = true;
+    }
     if (state != State::kConnected) return;
     w.session_token = token;
     w.suits = p.suits;
@@ -1067,8 +1129,7 @@ void Lobby::Impl::HandleHello(const rules::Endpoint& from, const wire::Packet& p
 
 void Lobby::Impl::HandleWelcome(const rules::Endpoint& from, const wire::Packet& pk, uint32_t now) {
   if (is_host || state != State::kConnecting) return;
-  const bool lan_answer = cfg.lan_broadcast && !cfg.loopback && IsPrivate(from.ip) && from.port >= rules::kPortBase &&
-                          from.port < rules::kPortBase + rules::kPorts;  // the answer to our LAN call (DOA2U)
+  const bool lan_answer = LanAnswer(from);  // the answer to our LAN call (DOA2U)
   if (!(from == target) && !lan_answer) {
     Drop(wire::Drop::kSource);
     return;
@@ -1602,15 +1663,32 @@ void Lobby::Impl::Tick(uint32_t now) {
         hello_sent = now;
         const std::vector<uint8_t> body = wire::EncodeHello(OwnHello(0));
         SendTo(target, wire::Type::kHello, 0, body);
+        // part 3.2, case D (Deviation 3): checked at each Hello, not each tick
+        const net::Stats ts = t.stats();
+        if (!session && !is_host && state == State::kConnecting && !heard.own_address && rules::OwnAddress(ts.mapped, target)) {
+          heard.own_address = true;
+          ShowCase(rules::ConnectCase::kOwnAddress, ts.nat,
+                   "[doa4][NET] connect: own_address: the code holds this side's internet address (" + rules::EndpointText(*ts.mapped) +
+                       ", code " + rules::EndpointText(target) + ")");
+        }
         if (cfg.lan_broadcast && !cfg.loopback) {  // also call out on the local network (DOA2U)
           const std::vector<uint8_t> d = wire::Encode(wire::Type::kHello, 0, body);
           for (uint16_t i = 0; i < rules::kPorts; ++i) t.Broadcast(uint16_t(rules::kPortBase + i), d);
         }
       }
+      // part 3.2, case C: the host's Reach out came, our joins got no answer for kReachNoAnswerMs
+      if (!session && !is_host && state == State::kConnecting && heard.reach_out && !CaseShown(rules::ConnectCase::kReachNoAnswer) &&
+          now - reach_t0 >= kReachNoAnswerMs)
+        ShowCase(rules::ConnectCase::kReachNoAnswer, t.stats().nat,
+                 "[doa4][NET] connect: reach_no_answer: the host's Reach out came from " + rules::EndpointText(target) +
+                     ", no answer to our joins in 3 s");
       if (now - connect_t0 >= p.connect_timeout_ms) {
+        // R2-I2: the port of the code typed; the text is chosen before GoOffline clears what was heard (case A as before
+        // when nothing was)
         const rules::Nat nat = t.stats().nat;
+        const std::string text = rules::ConnectFailText(heard, nat, target.port);
         GoOffline();
-        SetEvent(rules::ConnectTimeoutText(nat, target.port));  // R2-I2: the port of the code typed
+        SetEvent(text);
       }
       break;
     case State::kConnected:
@@ -1630,7 +1708,17 @@ void Lobby::Impl::Tick(uint32_t now) {
           SetEvent("The other player's game did not answer the session start.");
         }
       }
-      if (now - peer_last_rx > kPeerTimeoutMs) DropPeer("Connection to the other player lost.");
+      if (now - peer_last_rx > kPeerTimeoutMs) {
+        if (is_host && !peer_confirmed) {  // part 3.2 (Deviation 1): a tentative peer never answered: E, and the hold
+          Log("[doa4][NET] connect: the player at " + rules::EndpointText(peer) + " never answered a ping in 20 s: dropped");
+          const rules::Endpoint gone = peer;
+          DropPeer(rules::kUnansweredJoinerText);
+          unanswered_from = gone;
+          unanswered_held = true;
+        } else {
+          DropPeer("Connection to the other player lost.");
+        }
+      }
       break;
     default:
       break;

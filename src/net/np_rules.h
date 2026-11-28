@@ -69,6 +69,44 @@ const char* NatNote(Nat nat);
 // with " (Your network changes ports per destination.)" appended when this side is kSymmetric.
 std::string ConnectTimeoutText(Nat nat, uint16_t port);
 
+// ---- Connect-failure cases (connect-failure sentences design): what the joiner's lobby heard in one attempt ----
+enum class ConnectCase : uint8_t { kNone, kOtherPort, kReachNoAnswer, kOwnAddress };  // design A, B, C, D
+struct ConnectHeard {
+  bool other_port = false;   // B: a lobby datagram from the code's address on another port (not a LAN answer)
+  bool reach_out = false;    // C: a Reach-out datagram (kPunch) from exactly the code's address
+  bool own_address = false;  // D: the joiner's mapped address equals the code's (ports ignored)
+};
+// !lan_answer && from.ip == target.ip && from.port != target.port
+bool HostOtherPort(const Endpoint& from, const Endpoint& target, bool lan_answer);
+// mapped holds a value && mapped->ip == target.ip (ports ignored)
+bool OwnAddress(const std::optional<Endpoint>& mapped, const Endpoint& target);
+// The early sentence of a case, exactly (port = the port of the code typed); "" for kNone:
+//   kOtherPort     "The host's game answered from a different port than its code says: the host's router changes the
+//                   port. The host can turn on UPnP or NAT-PMP or forward UDP <port> to their PC, or swap: you host,
+//                   and the host joins with your code."
+//   kReachNoAnswer "The host's game reaches you, but what your game sends does not reach the host: the host's router
+//                   or firewall drops it. The host can allow the game in Windows Firewall (Private AND Public
+//                   networks), turn on UPnP or NAT-PMP, or forward UDP <port> to their PC."
+//                  with " (Your network changes ports per destination.)" appended when nat is kSymmetric (kOtherPort
+//                  and kOwnAddress never get it)
+//   kOwnAddress    "The code holds your own internet address: the host is on your network, or behind the same internet
+//                   provider address as you. On the same network the game finds the host by itself; if it does not,
+//                   both players allow the game in Windows Firewall (Private networks). On different networks behind
+//                   one provider address, a direct connection is not possible; relay arrives with lobbies."
+std::string ConnectCaseText(ConnectCase c, Nat nat, uint16_t port);
+// First of B (other_port), C (reach_out), D (own_address) that is set; kNone when none.
+ConnectCase FinalCase(const ConnectHeard& h);
+// The 90 s end text: FinalCase kNone -> ConnectTimeoutText(nat, port) (case A, unchanged); otherwise
+// "Could not reach the host. " + ConnectCaseText(FinalCase(h), nat, port).
+std::string ConnectFailText(const ConnectHeard& h, Nat nat, uint16_t port);
+// The log word: "none", "other_port", "reach_no_answer", "own_address".
+const char* ConnectCaseName(ConnectCase c);
+// Design case E (the host's screen: a joiner's Reach-out arrived but its answers never did), exactly.
+inline constexpr const char* kUnansweredJoinerText =
+    "A player reached you, but your game's answers did not reach them: a router or firewall on the way drops them. "
+    "Try turning off your VPN if it is running, ask them to allow the game in Windows Firewall (Private AND "
+    "Public networks); or swap who the host is and you join them with their code.";
+
 // ---- Router advice: what the router did for the host's port ----
 enum class RouterOutcome : uint8_t { kOff, kWorking, kOpened, kBehindRouter, kOtherAddress, kNotOpened };
 // What opened the port (PCP / NAT-PMP plan Task 4): the same four values as upnp::Method, which the lobby maps to this

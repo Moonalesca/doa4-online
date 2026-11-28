@@ -13,8 +13,8 @@
 - **The Online tab says what your router did.** While you host, a **Router:** line shows whether the router opened
   the game's port (UPnP, PCP or NAT-PMP), sits behind another router or your internet provider's equipment, or whether the game's
   traffic may leave through another address (a VPN). When the port cannot be reached from outside, the hint says to
-  let the other player host (or to use **Reach out** with their code), and a joiner's connect-timeout message now asks
-  the two players to swap who hosts.
+  let the other player host (or to use **Reach out** with their code), and a joiner's connect-timeout message, when
+  the game saw nothing more specific, now asks the two players to swap who hosts.
 - **The Online tab shows the delay Auto picks.** Once the other player has connected, the host sees the line "For this
   ping (42 ms), Auto picks 3 frames." under the input delay, so a host who prefers **Manual** can compare.
 - **The host's game also tries PCP / NAT-PMP.** When UPnP finds no router or the router refuses it, the hosting game
@@ -22,6 +22,10 @@
   (UPnP), (PCP) or (NAT-PMP).
 - **Read release notes.** The Online tab has a **Read release notes** button next to **Check for Updates**. It opens
   the releases page on GitHub in your browser (not during online play).
+- **The Online tab says why a join did not connect.** When a join does not connect, the Online tab says what the game
+  saw - the host answered from another port, the host's Reach out came but your joins got no answer, or the code holds
+  your own internet address - and what to try; the host is told when a player reached it but the host's answers do not
+  reach that player.
 
 ### Fixed
 - **The Esc menu stays inside the game window.** A long message on the Online tab made the menu wider than the game

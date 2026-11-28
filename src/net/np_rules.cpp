@@ -441,6 +441,64 @@ std::string ConnectTimeoutText(Nat nat, uint16_t port) {
   return text;
 }
 
+// ---- Connect-failure cases ----
+
+bool HostOtherPort(const Endpoint& from, const Endpoint& target, bool lan_answer) {
+  return !lan_answer && from.ip == target.ip && from.port != target.port;
+}
+
+bool OwnAddress(const std::optional<Endpoint>& mapped, const Endpoint& target) {
+  return mapped.has_value() && mapped->ip == target.ip;  // ports ignored
+}
+
+std::string ConnectCaseText(ConnectCase c, Nat nat, uint16_t port) {
+  const std::string p = std::to_string(port);
+  switch (c) {
+    case ConnectCase::kNone: return "";
+    case ConnectCase::kOtherPort:
+      return "The host's game answered from a different port than its code says: the host's router changes the port. "
+             "The host can turn on UPnP or NAT-PMP or forward UDP " + p +
+             " to their PC, or swap: you host, and the host joins with your code.";
+    case ConnectCase::kReachNoAnswer: {
+      std::string text =
+          "The host's game reaches you, but what your game sends does not reach the host: the host's router or firewall "
+          "drops it. The host can allow the game in Windows Firewall (Private AND Public networks), turn on UPnP or "
+          "NAT-PMP, or forward UDP " + p + " to their PC.";
+      if (nat == Nat::kSymmetric) text += " (Your network changes ports per destination.)";  // case C only
+      return text;
+    }
+    case ConnectCase::kOwnAddress:
+      return "The code holds your own internet address: the host is on your network, or behind the same internet "
+             "provider address as you. On the same network the game finds the host by itself; if it does not, both "
+             "players allow the game in Windows Firewall (Private networks). On different networks behind one provider "
+             "address, a direct connection is not possible; relay arrives with lobbies.";
+  }
+  return "";
+}
+
+ConnectCase FinalCase(const ConnectHeard& h) {
+  if (h.other_port) return ConnectCase::kOtherPort;
+  if (h.reach_out) return ConnectCase::kReachNoAnswer;
+  if (h.own_address) return ConnectCase::kOwnAddress;
+  return ConnectCase::kNone;
+}
+
+std::string ConnectFailText(const ConnectHeard& h, Nat nat, uint16_t port) {
+  const ConnectCase c = FinalCase(h);
+  if (c == ConnectCase::kNone) return ConnectTimeoutText(nat, port);  // case A, unchanged
+  return "Could not reach the host. " + ConnectCaseText(c, nat, port);
+}
+
+const char* ConnectCaseName(ConnectCase c) {
+  switch (c) {
+    case ConnectCase::kNone: return "none";
+    case ConnectCase::kOtherPort: return "other_port";
+    case ConnectCase::kReachNoAnswer: return "reach_no_answer";
+    case ConnectCase::kOwnAddress: return "own_address";
+  }
+  return "";
+}
+
 // ---- Router advice ----
 
 namespace {

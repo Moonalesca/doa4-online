@@ -3,7 +3,7 @@
 // each with its own Transport on 127.0.0.1 port 0 (STUN off unless a group runs fake STUN servers on loopback; UPnP
 // off: np_upnp is never called). Scripted peers (FakePeer: a plain UDP socket speaking the wire format) stand in for
 // one side wherever a test must send what a real lobby never sends (a wrong token, a third address, another protocol).
-// Real time, bounded waits. A watchdog thread ends the run with a FAIL line after 240 s or above 1 GiB of private
+// Real time, bounded waits. A watchdog thread ends the run with a FAIL line after 420 s or above 1 GiB of private
 // memory. Files go under %TEMP%\doa4_np_online_<pid>\ and only that folder is removed at the end.
 // "np_online_host_test.exe -v" prints each group before it runs; "-only <substring>" runs only the matching groups.
 
@@ -2053,6 +2053,797 @@ static void TestConnectTimeout() {
 }
 
 // =====================================================================================================
+// Connect-failure sentences (part 3.2): what the joiner heard in one attempt (cases B, C, D) and the host's case E.
+// Every text is taken by name (rules::ConnectCaseText, rules::kUnansweredJoinerText), never copied. The windows are
+// numbers here: 3000 ms = online::kReachNoAnswerMs, 1000 ms = online::kUnansweredHelloMs.
+// =====================================================================================================
+
+static const char kConnectingText[] = "Connecting to the host...";
+static const char kConnectedText[] = "Connected to the other player.";
+static const char kLostText[] = "Connection to the other player lost.";
+static const std::string kFailPrefix = "Could not reach the host. ";
+
+struct Snap {
+  int64_t us = 0;
+  online::Status st;
+};
+// l.status() every ~20 ms until NowUs() reaches until_us, or until done(status) holds (that sample is the last).
+static std::vector<Snap> Watch(online::Lobby& l, int64_t until_us, const std::function<bool(const online::Status&)>& done = nullptr) {
+  std::vector<Snap> v;
+  for (;;) {
+    Snap s;
+    s.us = NowUs();
+    s.st = l.status();
+    v.push_back(s);
+    if ((done && done(v.back().st)) || s.us >= until_us) return v;
+    SleepMs(20);
+  }
+}
+static int SnapsWithEvent(const std::vector<Snap>& v, const std::string& text) {
+  int n = 0;
+  for (const Snap& s : v) n += s.st.event == text ? 1 : 0;
+  return n;
+}
+static int SnapsNotConnecting(const std::vector<Snap>& v) {
+  int n = 0;
+  for (const Snap& s : v) n += s.st.state != State::kConnecting ? 1 : 0;
+  return n;
+}
+static int Occurrences(const std::string& hay, const std::string& needle) {
+  int n = 0;
+  for (size_t at = hay.find(needle); at != std::string::npos; at = hay.find(needle, at + needle.size())) ++n;
+  return n;
+}
+static int RemainingMs(int64_t until_us) { return int(std::max<int64_t>(0, (until_us - NowUs()) / 1000)); }
+// The attempt's end: waits (at most ms) for the joiner to leave kConnecting; ms since t0_us.
+static int64_t AttemptEnd(online::Lobby& l, int64_t t0_us, int ms) {
+  WaitFor([&] { return l.status().state != State::kConnecting; }, ms);
+  return (NowUs() - t0_us) / 1000;
+}
+
+// A datagram sent from a FakePeer to `to` every period_ms (the first after delay_ms) until End(); `paused` holds it.
+struct Repeater {
+  FakePeer& f;
+  const uint16_t to;
+  const wire::Type type;
+  const Bytes body;
+  const int period_ms, delay_ms;
+  std::atomic<bool> stop{false}, paused{false};
+  std::atomic<int> sent{0};
+  std::atomic<int64_t> first_us{0};
+  std::thread th;
+  Repeater(FakePeer& peer, uint16_t to_port, wire::Type t, Bytes b, int period, int delay = 0)
+      : f(peer), to(to_port), type(t), body(std::move(b)), period_ms(period), delay_ms(delay) {
+    th = std::thread([this] {
+      int64_t next = NowUs() + int64_t(delay_ms) * 1000;
+      while (!stop.load()) {
+        if (NowUs() < next) {
+          SleepMs(2);
+          continue;
+        }
+        next += int64_t(period_ms) * 1000;
+        if (paused.load()) continue;
+        if (sent.load() == 0) first_us = NowUs();
+        f.Send(to, type, 0, body);
+        ++sent;
+      }
+    });
+  }
+  ~Repeater() { End(); }
+  void End() {
+    stop = true;
+    if (th.joinable()) th.join();
+  }
+  Repeater(const Repeater&) = delete;
+  Repeater& operator=(const Repeater&) = delete;
+};
+
+static void TestOtherPortSeen() {
+  if (!Group("other_port_seen: a Welcome and a Punch from the code's address on another port show B; the end text is B's")) return;
+  Side js("cf_op_join");
+  online::Lobby joiner;
+  if (!StartLobby(joiner, js)) return;
+  const uint16_t dead = DeadPort();
+  const int64_t t0 = NowUs();
+  joiner.Join(Addr(dead));
+  CHECK(WaitState(joiner, State::kConnecting, 200));
+  const online::Status s0 = joiner.status();
+  const std::string b = rules::ConnectCaseText(rules::ConnectCase::kOtherPort, s0.nat, dead);
+  FakePeer other;  // 127.0.0.1 (the code's address) on another port
+  other.Send(s0.port, wire::Type::kWelcome, 0, WelcomeBody(wire::Refusal::kNone, js.build, "dev", "", 0x0B0B0B0Bu));
+  other.Send(s0.port, wire::Type::kPunch, 0, {});
+  online::Status st;
+  CHECKF(WaitFor([&] {
+           st = joiner.status();
+           return st.event == b;
+         }, 500),
+         "event '%s'", st.event.c_str());
+  CHECKF(st.state == State::kConnecting, "state %s with the B event", online::StateName(st.state));
+  const uint32_t src0 = Drops(s0, wire::Drop::kSource);
+  CHECKF(WaitFor([&] { return Drops(joiner.status(), wire::Drop::kSource) == src0 + 1; }, 500), "kSource %u, before %u",
+         Drops(joiner.status(), wire::Drop::kSource), src0);  // the Welcome from there is still dropped
+  CHECKF(WaitFor([&] { return js.log.Count("connect: other_port:") == 1; }, 500), "other_port lines %d",
+         js.log.Count("connect: other_port:"));
+  const int64_t ms = AttemptEnd(joiner, t0, 3000);
+  CHECKF(ms >= 2000 && ms < 2500, "Offline after %lld ms (2000 <= t < 2500)", (long long)ms);
+  st = joiner.status();
+  CHECK(st.state == State::kOffline);
+  CHECKF(st.event == kFailPrefix + b, "end event '%s'", st.event.c_str());
+  CHECKF(js.log.Count("connect: other_port:") == 1, "other_port lines %d at the end", js.log.Count("connect: other_port:"));
+}
+
+static void TestOtherPortThenConnect() {
+  if (!Group("other_port_then_connect: a stray Punch from another port shows B; the host's Welcome still connects")) return;
+  Side js("cf_opc_join");
+  online::Lobby joiner;
+  if (!StartLobby(joiner, js)) return;
+  FakePeer h;  // the host
+  joiner.Join(Addr(h.sock.port));
+  CHECK(WaitState(joiner, State::kConnecting, 200));
+  const online::Status s0 = joiner.status();
+  const std::string b = rules::ConnectCaseText(rules::ConnectCase::kOtherPort, s0.nat, h.sock.port);
+  FakePeer stray;
+  stray.Send(s0.port, wire::Type::kPunch, 0, {});
+  online::Status st;
+  CHECKF(WaitFor([&] {
+           st = joiner.status();
+           return st.event == b;
+         }, 500),
+         "event '%s'", st.event.c_str());
+  CHECKF(st.state == State::kConnecting, "state %s with the B event", online::StateName(st.state));
+  Rx hello;
+  CHECK(h.Wait(wire::Type::kHello, 1000, &hello));
+  while (NowUs() < hello.us + 500000) SleepMs(2);  // the host answers the first Hello 500 ms after it came
+  h.Send(s0.port, wire::Type::kWelcome, 0, WelcomeBody(wire::Refusal::kNone, js.build, "dev", "", 0x0C0C0C0Cu));
+  CHECKF(WaitState(joiner, State::kConnected, 1000), "state %s, event '%s'", online::StateName(joiner.status().state),
+         joiner.status().event.c_str());
+  CHECKF(joiner.status().event == kConnectedText, "event '%s'", joiner.status().event.c_str());
+  std::string ev;
+  CHECK(WaitFor([&] {
+    ev = js.Events();
+    return Contains(ev, kConnectedText);
+  }, 1000));
+  const size_t pb = ev.find(b), pc = ev.find(kConnectedText);
+  CHECKF(pb != std::string::npos && pb < pc, "events.txt: B at %zu, Connected at %zu", pb, pc);
+  CHECKF(js.log.Count("connect: other_port:") == 1, "other_port lines %d", js.log.Count("connect: other_port:"));
+}
+
+static void TestReachOutNoAnswer() {
+  if (!Group("reach_out_no_answer: Punches from the code's address and no answer show C 3 s after the first; the end text is C's")) return;
+  Side js("cf_rna_join");
+  js.timeout_ms = 6000;
+  online::Lobby joiner;
+  if (!StartLobby(joiner, js)) return;
+  FakePeer h;  // the host: reaches out every 300 ms, never answers a Hello
+  Repeater punches(h, joiner.status().port, wire::Type::kPunch, {}, 300);
+  SleepMs(1000);  // Punches before the Join count for nothing
+  const int64_t t0 = NowUs();
+  joiner.Join(Addr(h.sock.port));
+  CHECK(WaitState(joiner, State::kConnecting, 200));
+  const int64_t tc = NowUs();
+  const rules::Nat nat = joiner.status().nat;
+  const std::string c = rules::ConnectCaseText(rules::ConnectCase::kReachNoAnswer, nat, h.sock.port);
+  // 3000 ms (kReachNoAnswerMs) from the first Punch received while connecting: nothing yet at 2.5 s
+  const std::vector<Snap> early = Watch(joiner, tc + 2500 * 1000);
+  int not_connecting_text = 0;
+  for (const Snap& s : early) not_connecting_text += s.st.event != kConnectingText ? 1 : 0;
+  CHECKF(not_connecting_text == 0 && SnapsNotConnecting(early) == 0, "%d of %zu samples to 2.5 s off the Connecting text (last '%s')",
+         not_connecting_text, early.size(), early.back().st.event.c_str());
+  online::Status st;
+  CHECKF(WaitFor([&] {
+           st = joiner.status();
+           return st.event == c;
+         }, RemainingMs(tc + 4000 * 1000)),
+         "no C by 4.0 s: event '%s'", st.event.c_str());
+  CHECKF(st.state == State::kConnecting, "state %s with the C event", online::StateName(st.state));
+  CHECKF(WaitFor([&] { return js.log.Count("connect: reach_no_answer:") == 1; }, 500), "reach_no_answer lines %d",
+         js.log.Count("connect: reach_no_answer:"));
+  const int64_t ms = AttemptEnd(joiner, t0, RemainingMs(t0 + 7000 * 1000));
+  CHECKF(ms >= 6000 && ms < 6500, "Offline after %lld ms (6000 <= t < 6500)", (long long)ms);
+  st = joiner.status();
+  CHECK(st.state == State::kOffline);
+  CHECKF(st.event == kFailPrefix + c, "end event '%s'", st.event.c_str());
+  CHECKF(js.log.Count("connect: reach_no_answer:") == 1, "reach_no_answer lines %d at the end", js.log.Count("connect: reach_no_answer:"));
+  punches.End();
+  CHECKF(h.Count(wire::Type::kHello) >= 12, "the host got %d Hellos (the joiner keeps trying)", h.Count(wire::Type::kHello));
+}
+
+static void TestReachFromOtherPortIsB() {
+  if (!Group("reach_from_other_port_is_b: a Ping, then Punches, from another port: B, never C")) return;
+  Side js("cf_rob_join");
+  js.timeout_ms = 4000;
+  online::Lobby joiner;
+  if (!StartLobby(joiner, js)) return;
+  const uint16_t dead = DeadPort();
+  const int64_t t0 = NowUs();
+  joiner.Join(Addr(dead));
+  CHECK(WaitState(joiner, State::kConnecting, 200));
+  const online::Status s0 = joiner.status();
+  const std::string b = rules::ConnectCaseText(rules::ConnectCase::kOtherPort, s0.nat, dead);
+  const std::string c = rules::ConnectCaseText(rules::ConnectCase::kReachNoAnswer, s0.nat, dead);
+  FakePeer other;
+  other.Send(s0.port, wire::Type::kPing, 0, wire::EncodePing(wire::Ping{1}));  // first and alone: the kPing path
+  online::Status st;
+  CHECKF(WaitFor([&] {
+           st = joiner.status();
+           return st.event == b;
+         }, 500),
+         "no B within 500 ms of the Ping: event '%s'", st.event.c_str());
+  CHECKF(st.state == State::kConnecting, "state %s with the B event", online::StateName(st.state));
+  Repeater punches(other, s0.port, wire::Type::kPunch, {}, 300);
+  const std::vector<Snap> v =
+      Watch(joiner, t0 + 4600 * 1000, [](const online::Status& s) { return s.state != State::kConnecting; });
+  punches.End();
+  const int64_t ms = (v.back().us - t0) / 1000;
+  CHECKF(v.back().st.state == State::kOffline && ms >= 4000 && ms < 4500, "state %s after %lld ms (4000 <= t < 4500)",
+         online::StateName(v.back().st.state), (long long)ms);
+  CHECKF(punches.sent.load() >= 5, "%d Punches sent", punches.sent.load());
+  CHECKF(SnapsWithEvent(v, c) == 0 && SnapsWithEvent(v, kFailPrefix + c) == 0, "C in %d samples", SnapsWithEvent(v, c));
+  CHECKF(v.back().st.event == kFailPrefix + b, "end event '%s'", v.back().st.event.c_str());
+  CHECKF(js.log.Count("connect: reach_no_answer:") == 0, "reach_no_answer lines %d", js.log.Count("connect: reach_no_answer:"));
+  CHECKF(js.log.Count("connect: other_port:") == 1, "other_port lines %d", js.log.Count("connect: other_port:"));
+}
+
+static void TestBThenCSameAttempt() {
+  if (!Group("b_then_c_same_attempt: a stray Punch shows B at once, the host's Punches C after 3 s; the end text is B's")) return;
+  Side js("cf_bc_join");
+  js.timeout_ms = 6000;
+  online::Lobby joiner;
+  if (!StartLobby(joiner, js)) return;
+  FakePeer h, stray;  // h = the code's address and port; stray = another port
+  const int64_t t0 = NowUs();
+  joiner.Join(Addr(h.sock.port));
+  CHECK(WaitState(joiner, State::kConnecting, 200));
+  const int64_t tc = NowUs();
+  const online::Status s0 = joiner.status();
+  const std::string b = rules::ConnectCaseText(rules::ConnectCase::kOtherPort, s0.nat, h.sock.port);
+  const std::string c = rules::ConnectCaseText(rules::ConnectCase::kReachNoAnswer, s0.nat, h.sock.port);
+  stray.Send(s0.port, wire::Type::kPunch, 0, {});
+  online::Status st;
+  CHECKF(WaitFor([&] {
+           st = joiner.status();
+           return st.event == b;
+         }, 500),
+         "no B at once: event '%s'", st.event.c_str());
+  CHECKF(st.state == State::kConnecting, "state %s with the B event", online::StateName(st.state));
+  Repeater punches(h, s0.port, wire::Type::kPunch, {}, 300, 10);
+  CHECKF(WaitFor([&] {
+           st = joiner.status();
+           return st.event == c;
+         }, RemainingMs(tc + 4500 * 1000)),
+         "no C: event '%s'", st.event.c_str());
+  const int64_t ms_c = (NowUs() - tc) / 1000;
+  CHECKF(ms_c >= 3000 && ms_c < 4000, "C after %lld ms (3000 <= t < 4000)", (long long)ms_c);
+  CHECKF(st.state == State::kConnecting, "state %s with the C event", online::StateName(st.state));
+  const int64_t ms = AttemptEnd(joiner, t0, RemainingMs(t0 + 7000 * 1000));
+  punches.End();
+  CHECKF(ms >= 6000 && ms < 6500, "Offline after %lld ms (6000 <= t < 6500)", (long long)ms);
+  st = joiner.status();
+  CHECK(st.state == State::kOffline);
+  CHECKF(st.event == kFailPrefix + b, "end event '%s'", st.event.c_str());
+  CHECKF(js.log.Count("connect: other_port:") == 1 && js.log.Count("connect: reach_no_answer:") == 1,
+         "other_port lines %d, reach_no_answer lines %d", js.log.Count("connect: other_port:"), js.log.Count("connect: reach_no_answer:"));
+}
+
+static void TestReachLateEndIsC() {
+  if (!Group("reach_late_end_is_c: Punches from 1.5 s on: no C sentence before the end; the end text is C's")) return;
+  Side js("cf_rl_join");
+  js.timeout_ms = 3000;
+  online::Lobby joiner;
+  if (!StartLobby(joiner, js)) return;
+  FakePeer h;
+  const int64_t t0 = NowUs();
+  joiner.Join(Addr(h.sock.port));
+  CHECK(WaitState(joiner, State::kConnecting, 200));
+  const online::Status s0 = joiner.status();
+  const std::string c = rules::ConnectCaseText(rules::ConnectCase::kReachNoAnswer, s0.nat, h.sock.port);
+  Repeater punches(h, s0.port, wire::Type::kPunch, {}, 300, 1500);
+  const std::vector<Snap> v =
+      Watch(joiner, t0 + 3600 * 1000, [](const online::Status& s) { return s.state != State::kConnecting; });
+  punches.End();
+  const int64_t ms = (v.back().us - t0) / 1000;
+  CHECKF(v.back().st.state == State::kOffline && ms >= 3000 && ms < 3500, "state %s after %lld ms (3000 <= t < 3500)",
+         online::StateName(v.back().st.state), (long long)ms);
+  CHECKF(punches.sent.load() >= 2, "%d Punches sent before the end", punches.sent.load());
+  CHECKF(SnapsWithEvent(v, c) == 0, "C in %d samples", SnapsWithEvent(v, c));
+  CHECKF(js.log.Count("connect: reach_no_answer:") == 0, "reach_no_answer lines %d", js.log.Count("connect: reach_no_answer:"));
+  CHECKF(v.back().st.event == kFailPrefix + c, "end event '%s'", v.back().st.event.c_str());
+}
+
+static net::Config StunCfg(const FakeStun& f1, const FakeStun& f2) {
+  net::Config c = LoopCfg();
+  c.stun = true;
+  c.stun_servers = {Addr(f1.sock.port), Addr(f2.sock.port)};
+  c.stun_refresh_ms = 300;
+  return c;
+}
+
+static void TestOwnAddressSeen() {
+  if (!Group("own_address_seen: STUN maps this side to the code's address: D at the first Hello; the end text is D's")) return;
+  FakeStun f1, f2;
+  f1.answer = Loop(51234);
+  f2.answer = Loop(51234);
+  f1.Begin();
+  f2.Begin();
+  Side js("cf_oa_join");
+  online::Lobby joiner;
+  if (!StartLobby(joiner, js, StunCfg(f1, f2))) return;
+  CHECKF(WaitFor([&] { return joiner.status().nat == rules::Nat::kCone; }, 2000), "nat %d", int(joiner.status().nat));
+  const uint16_t dead = DeadPort();
+  const int64_t t0 = NowUs();
+  joiner.Join(Addr(dead));
+  CHECK(WaitState(joiner, State::kConnecting, 200));
+  const std::string d = rules::ConnectCaseText(rules::ConnectCase::kOwnAddress, joiner.status().nat, dead);
+  online::Status st;
+  CHECKF(WaitFor([&] {
+           st = joiner.status();
+           return st.event == d;
+         }, 500),
+         "no D within 500 ms: event '%s'", st.event.c_str());
+  CHECKF(st.state == State::kConnecting, "state %s with the D event", online::StateName(st.state));
+  CHECKF(WaitFor([&] { return js.log.Count("connect: own_address:") == 1; }, 500), "own_address lines %d",
+         js.log.Count("connect: own_address:"));
+  const int64_t ms = AttemptEnd(joiner, t0, 3000);
+  CHECKF(ms >= 2000 && ms < 2500, "Offline after %lld ms (2000 <= t < 2500)", (long long)ms);
+  st = joiner.status();
+  CHECK(st.state == State::kOffline);
+  CHECKF(st.event == kFailPrefix + d, "end event '%s'", st.event.c_str());
+  CHECKF(js.log.Count("connect: own_address:") == 1, "own_address lines %d at the end", js.log.Count("connect: own_address:"));
+}
+
+static void TestOwnAddressLate() {
+  if (!Group("own_address_late: D shows once STUN's answer changes to the code's address")) return;
+  FakeStun f1, f2;
+  f1.answer = Pub(51234);
+  f2.answer = Pub(51234);
+  f1.Begin();
+  f2.Begin();
+  Side js("cf_oal_join");
+  js.timeout_ms = 4000;
+  online::Lobby joiner;
+  if (!StartLobby(joiner, js, StunCfg(f1, f2))) return;
+  CHECKF(WaitFor([&] { return joiner.status().nat == rules::Nat::kCone; }, 2000), "nat %d", int(joiner.status().nat));
+  const uint16_t dead = DeadPort();
+  const int64_t t0 = NowUs();
+  joiner.Join(Addr(dead));
+  CHECK(WaitState(joiner, State::kConnecting, 200));
+  const int64_t tc = NowUs();
+  const std::string d = rules::ConnectCaseText(rules::ConnectCase::kOwnAddress, joiner.status().nat, dead);
+  const std::vector<Snap> early = Watch(joiner, tc + 500 * 1000);
+  CHECKF(SnapsWithEvent(early, d) == 0 && SnapsNotConnecting(early) == 0, "D in %d of %zu samples in the first 500 ms",
+         SnapsWithEvent(early, d), early.size());
+  f1.Set(Loop(51234));
+  f2.Set(Loop(51234));
+  online::Status st;
+  CHECKF(WaitFor([&] {
+           st = joiner.status();
+           return st.event == d;
+         }, 1500),
+         "no D within 1500 ms of the change: event '%s'", st.event.c_str());
+  CHECKF(st.state == State::kConnecting, "state %s with the D event", online::StateName(st.state));
+  const int64_t ms = AttemptEnd(joiner, t0, RemainingMs(t0 + 5000 * 1000));
+  CHECKF(ms >= 4000 && ms < 4500, "Offline after %lld ms (4000 <= t < 4500)", (long long)ms);
+  st = joiner.status();
+  CHECKF(st.state == State::kOffline && st.event == kFailPrefix + d, "end: %s '%s'", online::StateName(st.state), st.event.c_str());
+  CHECKF(js.log.Count("connect: own_address:") == 1, "own_address lines %d", js.log.Count("connect: own_address:"));
+}
+
+static void TestOwnAddressThenConnect() {
+  if (!Group("own_address_then_connect: D shows, then a real host on loopback is found and the event is Connected")) return;
+  FakeStun f1, f2;
+  f1.answer = Loop(51234);
+  f2.answer = Loop(51234);
+  f1.Begin();
+  f2.Begin();
+  Side hs("cf_oac_host"), js("cf_oac_join");
+  online::Lobby host, joiner;
+  if (!StartLobby(host, hs) || !StartLobby(joiner, js, StunCfg(f1, f2))) return;
+  host.Host(0);
+  CHECK(WaitState(host, State::kHosting, 1000));
+  const uint16_t hp = host.status().port;
+  CHECKF(WaitFor([&] { return joiner.status().nat == rules::Nat::kCone; }, 2000), "nat %d", int(joiner.status().nat));
+  const rules::Nat nat = joiner.status().nat;
+  joiner.Join(Addr(hp));
+  // no test socket sends here, and over loopback the join may complete before a 5 ms poll sees kConnecting
+  CHECK(WaitFor([&] {
+    const State s = joiner.status().state;
+    return s == State::kConnecting || s == State::kConnected;
+  }, 200));
+  CHECKF(WaitState(joiner, State::kConnected, 3000), "state %s, event '%s'", online::StateName(joiner.status().state),
+         joiner.status().event.c_str());
+  const std::string d = rules::ConnectCaseText(rules::ConnectCase::kOwnAddress, nat, hp);
+  std::string ev;
+  CHECK(WaitFor([&] {
+    ev = js.Events();
+    return Contains(ev, kConnectedText);
+  }, 1000));
+  const size_t pd = ev.find(d), pc = ev.find(kConnectedText);
+  CHECKF(pd != std::string::npos && pd < pc, "events.txt: D at %zu, Connected at %zu", pd, pc);
+  CHECKF(joiner.status().event == kConnectedText, "final event '%s'", joiner.status().event.c_str());
+}
+
+static void TestRecordResetPerAttempt() {
+  if (!Group("record_reset_per_attempt: nothing heard carries over to the next attempt, a Disconnect or a Host")) return;
+  Side js("cf_rr_join");
+  online::Lobby joiner;
+  if (!StartLobby(joiner, js)) return;
+  const uint16_t jp = joiner.status().port;
+  const rules::Nat nat = joiner.status().nat;
+  // an attempt as other_port_seen: B, then B's end text; returns the code's port
+  auto attempt_b = [&](int n) -> uint16_t {
+    const uint16_t dead = DeadPort();
+    const int64_t t0 = NowUs();
+    joiner.Join(Addr(dead));
+    CHECKF(WaitState(joiner, State::kConnecting, 200), "attempt %d: not connecting", n);
+    const std::string b = rules::ConnectCaseText(rules::ConnectCase::kOtherPort, nat, dead);
+    FakePeer other;
+    other.Send(jp, wire::Type::kWelcome, 0, WelcomeBody(wire::Refusal::kNone, js.build, "dev", "", 0x0D0D0D0Du));
+    other.Send(jp, wire::Type::kPunch, 0, {});
+    online::Status st;
+    CHECKF(WaitFor([&] {
+             st = joiner.status();
+             return st.event == b;
+           }, 500),
+           "attempt %d: no B, event '%s'", n, st.event.c_str());
+    CHECKF(st.state == State::kConnecting, "attempt %d: state %s with the B event", n, online::StateName(st.state));
+    const int64_t ms = AttemptEnd(joiner, t0, 3000);
+    CHECKF(ms >= 2000 && ms < 2500, "attempt %d: Offline after %lld ms (2000 <= t < 2500)", n, (long long)ms);
+    st = joiner.status();
+    CHECKF(st.state == State::kOffline && st.event == kFailPrefix + b, "attempt %d: end %s '%s'", n, online::StateName(st.state),
+           st.event.c_str());
+    return dead;
+  };
+  auto attempt_a = [&](int n) {  // nothing heard: case A's text
+    const uint16_t dead = DeadPort();
+    const int64_t t0 = NowUs();
+    joiner.Join(Addr(dead));
+    CHECKF(WaitState(joiner, State::kConnecting, 200), "attempt %d: not connecting", n);
+    const int64_t ms = AttemptEnd(joiner, t0, 3000);
+    CHECKF(ms >= 2000 && ms < 2500, "attempt %d: Offline after %lld ms (2000 <= t < 2500)", n, (long long)ms);
+    const online::Status st = joiner.status();
+    CHECKF(st.state == State::kOffline && st.event == rules::ConnectTimeoutText(nat, dead), "attempt %d: end %s '%s'", n,
+           online::StateName(st.state), st.event.c_str());
+  };
+  attempt_b(1);
+  CHECKF(WaitFor([&] { return js.log.Count("connect: other_port:") == 1; }, 300), "other_port lines %d after attempt 1",
+         js.log.Count("connect: other_port:"));
+  attempt_a(2);
+  const uint16_t stale = attempt_b(3);
+  CHECKF(WaitFor([&] { return js.log.Count("connect: other_port:") == 2; }, 300), "other_port lines %d after attempt 3",
+         js.log.Count("connect: other_port:"));
+  // R2.16: the same lobby hosts; its target still holds attempt 3's code. A joiner from 127.0.0.1 on another port is
+  // not B (the joiner's record is kept only while connecting, never on a host).
+  joiner.Host(0);
+  CHECK(WaitState(joiner, State::kHosting, 1000));
+  FakePeer fj;
+  CHECKF(fj.sock.port != stale, "the fake joiner got the stale target's port %u", stale);
+  CHECK(FakeJoin(fj, joiner, js.build) != 0);
+  CHECK(WaitFor([&] { return joiner.status().ping_samples >= 1; }, 2000));  // its Pongs came too
+  SleepMs(200);                                                              // a deferred log line lands
+  CHECKF(js.log.Count("connect: other_port:") == 2, "other_port lines %d after the Host", js.log.Count("connect: other_port:"));
+  const std::string ev = js.Events();
+  const size_t ph = ev.rfind("Hosting: give the other player your code.");
+  const std::string b_stale = rules::ConnectCaseText(rules::ConnectCase::kOtherPort, nat, stale);
+  CHECKF(ph != std::string::npos && ev.find(b_stale, ph) == std::string::npos, "events.txt: Hosting at %zu, a B line after it", ph);
+  // a Disconnect during an attempt that saw B, then a Join with nothing heard: case A
+  {
+    const uint16_t dead = DeadPort();
+    joiner.Join(Addr(dead));
+    CHECK(WaitState(joiner, State::kConnecting, 200));
+    FakePeer other;
+    other.Send(jp, wire::Type::kPunch, 0, {});
+    const std::string b = rules::ConnectCaseText(rules::ConnectCase::kOtherPort, nat, dead);
+    CHECKF(WaitFor([&] { return joiner.status().event == b; }, 500), "attempt 4: no B, event '%s'", joiner.status().event.c_str());
+    joiner.Disconnect();
+    CHECK(WaitState(joiner, State::kOffline, 500));
+  }
+  attempt_a(5);
+}
+
+static void TestOneLostWelcomeNoE() {
+  if (!Group("one_lost_welcome_no_e: a second Hello 400 ms after the first, then Pongs: no E")) return;
+  Side hs("cf_olw_host");
+  online::Lobby host;
+  if (!StartLobby(host, hs)) return;
+  host.Host(0);
+  CHECK(WaitState(host, State::kHosting, 1000));
+  const uint16_t hp = host.status().port;
+  FakePeer j;
+  const Bytes hello = HelloBody(hs.build, "dev", kFilesText);
+  const int64_t t1 = NowUs();
+  j.Send(hp, wire::Type::kHello, 0, hello);
+  Rx w;
+  CHECK(j.Wait(wire::Type::kWelcome, 1000, &w));
+  wire::Welcome m;
+  CHECK(wire::DecodeWelcome(w.body, &m) && m.refusal == wire::Refusal::kNone && m.session_token != 0);
+  CHECK(WaitState(host, State::kConnected, 1000));
+  while (NowUs() < t1 + 400 * 1000) SleepMs(2);
+  j.Send(hp, wire::Type::kHello, 0, hello);  // our first Welcome was "lost": inside 1000 ms (kUnansweredHelloMs)
+  CHECK(j.Wait(wire::Type::kWelcome, 1000, nullptr, 1));  // the same Welcome again
+  j.pong_token = m.session_token;                         // R2.18: Pongs only after the second Hello
+  CHECKF(WaitFor([&] { return host.status().ping_samples >= 1; }, 2000), "ping samples %d", host.status().ping_samples);
+  SleepMs(300);  // deferred log and events.txt lines land
+  CHECKF(host.status().event == kConnectedText, "event '%s'", host.status().event.c_str());
+  CHECKF(hs.log.Count("still sends joins") == 0, "still-sends-joins lines %d", hs.log.Count("still sends joins"));
+  CHECK(!Contains(hs.Events(), rules::kUnansweredJoinerText));
+}
+
+// Review Focus 4: seven fixtures run side by side, so their 20 s waits overlap; one timeline loop drives them and records
+// samples; every check runs after the loop.
+static void TestHostUnansweredJoiner() {
+  if (!Group("host_unanswered_joiner: E about 1 s after the Connected, kept through the 20 s drop and the reconnect; a Pong, "
+             "another player or Host again ends it; a confirmed peer and the joiner keep the old text"))
+    return;
+  const std::string e = rules::kUnansweredJoinerText;
+  const std::string hosting_text = "Hosting: give the other player your code.";
+  Side s1("cf_hu_h1"), s4("cf_hu_h4"), s5("cf_hu_h5"), s6("cf_hu_h6"), s7("cf_hu_h7"), s2("cf_hu_h2"), sj2("cf_hu_j2"),
+      sj3("cf_hu_j3");
+  online::Lobby h1, h4, h5, h6, h7, h2, j2, j3;
+  if (!StartLobby(h1, s1) || !StartLobby(h4, s4) || !StartLobby(h5, s5) || !StartLobby(h6, s6) || !StartLobby(h7, s7) ||
+      !StartLobby(h2, s2) || !StartLobby(j2, sj2) || !StartLobby(j3, sj3))
+    return;
+  online::Lobby* hosts[] = {&h1, &h4, &h5, &h6, &h7, &h2};
+  for (online::Lobby* h : hosts) h->Host(0);
+  bool all_hosting = true;
+  for (online::Lobby* h : hosts) all_hosting = WaitState(*h, State::kHosting, 1000) && all_hosting;
+  CHECK(all_hosting);
+  const uint16_t p1 = h1.status().port, p4 = h4.status().port, p5 = h5.status().port, p6 = h6.status().port,
+                 p7 = h7.status().port, p2 = h2.status().port;
+  FakePeer f1, f4, f5, f6, f7, k5, stranger, f3;
+  const uint64_t build = s1.build;
+  const Bytes hello = HelloBody(build, "dev", kFilesText);
+  // the joiners whose answers never come back: a valid Hello every 400 ms, never a Pong
+  Repeater r1(f1, p1, wire::Type::kHello, hello, 400), r4(f4, p4, wire::Type::kHello, hello, 400),
+      r5(f5, p5, wire::Type::kHello, hello, 400), r6(f6, p6, wire::Type::kHello, hello, 400),
+      r7(f7, p7, wire::Type::kHello, hello, 400);
+  j2.Join(Addr(p2));  // (ii) a real joiner
+  j3.Join(Addr(f3.sock.port));  // (iii) a real joiner to a host that never answers a Ping
+
+  struct Rec {
+    int64_t us;
+    State state;
+    std::string event;
+    uint16_t peer_port;
+    int pings;
+  };
+  auto rec = [](online::Lobby& l) {
+    const online::Status s = l.status();
+    return Rec{NowUs(), s.state, s.event, s.peer_port, s.ping_samples};
+  };
+  std::vector<Rec> v1, v4, v5, v6, v7, v2, v3;
+  // (i)
+  int64_t c1 = -1, r1t = -1, stop1 = -1, h1t = -1;
+  // (i-b)
+  int64_t c4 = -1, e4 = -1, p4t = -1, ok4 = -1;
+  // (i-c)
+  int64_t c5 = -1, e5 = -1, stop5 = -1, k5t = -1, ok5 = -1;
+  // (i-d)
+  int64_t c6 = -1, e6 = -1, pause6 = -1, drop6 = -1, u6 = -1, ref6 = -1, kn6 = -1, ok6 = -1;
+  std::string drop6_event, ok6_event;
+  // (i-e)
+  int64_t c7 = -1, pause7 = -1, drop7 = -1, host7 = -1, kn7 = -1, ok7 = -1;
+  std::string ok7_event;
+  // (ii), (iii)
+  int64_t stop2 = -1, drop2 = -1, w3 = -1, c3 = -1, off3 = -1;
+  std::string drop2_event, off3_event;
+  bool d1 = false, d4 = false, d5 = false, d6 = false, d7 = false, d2 = false, d3 = false;
+  const int64_t loop0 = NowUs();
+  while (!(d1 && d4 && d5 && d6 && d7 && d2 && d3) && NowUs() - loop0 < 50 * 1000000LL) {
+    // (i): the log count is read before the sample, so a Connected sample after a drop line is the reconnect
+    if (!d1) {
+      const int dropped = s1.log.Count("never answered a ping");
+      const Rec a = rec(h1);
+      v1.push_back(a);
+      if (c1 < 0 && a.state == State::kConnected) c1 = a.us;
+      if (c1 >= 0 && r1t < 0 && dropped >= 1 && a.state == State::kConnected) r1t = a.us;
+      if (r1t >= 0 && stop1 < 0 && a.us >= r1t + 500 * 1000) {
+        r1.End();  // J1 stops knocking
+        stop1 = NowUs();
+      }
+      if (stop1 >= 0 && h1t < 0 && a.us > stop1 && a.state == State::kHosting) h1t = a.us;
+      d1 = h1t >= 0 && a.us >= h1t + 1100 * 1000;
+    }
+    // (i-b): after the early E, J4 answers Pings with the token of the host's newest Welcome
+    if (!d4) {
+      const Rec a = rec(h4);
+      v4.push_back(a);
+      if (c4 < 0 && a.state == State::kConnected) c4 = a.us;
+      if (e4 < 0 && a.event == e) {
+        e4 = a.us;
+        const std::vector<Rx> ws = f4.Of(wire::Type::kWelcome);
+        wire::Welcome m;
+        if (!ws.empty() && wire::DecodeWelcome(ws.back().body, &m) && m.session_token != 0) {
+          f4.pong_token = m.session_token;
+          p4t = NowUs();
+        }
+      }
+      if (p4t >= 0 && ok4 < 0 && a.us > p4t && a.event == kConnectedText) ok4 = a.us;
+      d4 = (ok4 >= 0 && a.us >= ok4 + 300 * 1000) || (p4t >= 0 && a.us > p4t + 1500 * 1000) ||
+           (e4 < 0 && c4 >= 0 && a.us > c4 + 3000 * 1000);
+      if (d4) r4.End();
+    }
+    // (i-c): J5 stops after the early E (or after 3 s without it); after the drop K5 sends one valid Hello. K5 lands with
+    // H5 kHosting (J5 stopped ~19 s before the drop), so there is no tentative peer and no "replaces" line
+    if (!d5) {
+      const Rec a = rec(h5);
+      v5.push_back(a);
+      if (c5 < 0 && a.state == State::kConnected) c5 = a.us;
+      if (e5 < 0 && a.event == e) e5 = a.us;
+      if (stop5 < 0 && c5 >= 0 && (e5 >= 0 || a.us > c5 + 3000 * 1000)) {
+        r5.End();
+        stop5 = NowUs();
+      }
+      if (stop5 >= 0 && k5t < 0 && a.us > stop5 && a.state == State::kHosting) {
+        k5.Send(p5, wire::Type::kHello, 0, hello);
+        k5t = NowUs();
+      } else if (k5t >= 0 && ok5 < 0 && a.us > k5t && a.state == State::kConnected && a.peer_port == k5.sock.port &&
+                 a.event == kConnectedText) {
+        ok5 = a.us;
+      }
+      d5 = (ok5 >= 0) || (k5t >= 0 && a.us > k5t + 1500 * 1000) || (stop5 >= 0 && k5t < 0 && a.us > stop5 + 22000 * 1000);
+    }
+    // (i-d): J6 pauses 2 s after the Connected; after the drop a stranger with another build is refused; then J6 knocks
+    if (!d6) {
+      const Rec a = rec(h6);
+      v6.push_back(a);
+      if (c6 < 0 && a.state == State::kConnected) c6 = a.us;
+      if (c6 >= 0 && e6 < 0 && a.event == e) e6 = a.us;
+      if (c6 >= 0 && pause6 < 0 && a.us > c6 + 2000 * 1000) {
+        r6.paused = true;
+        pause6 = NowUs();
+      }
+      if (pause6 >= 0 && drop6 < 0 && a.us > pause6 && a.state == State::kHosting) {
+        drop6 = a.us;
+        drop6_event = a.event;
+        stranger.Send(p6, wire::Type::kHello, 0, HelloBody(build + 1, "dev", kFilesText));
+        u6 = NowUs();
+      } else if (u6 >= 0 && ref6 < 0 && a.us > u6 && a.event.rfind("Refused a player with a different build.", 0) == 0) {
+        ref6 = a.us;
+        f6.Send(p6, wire::Type::kHello, 0, hello);  // J6 knocks again
+        kn6 = NowUs();
+      } else if (kn6 >= 0 && ok6 < 0 && a.us > kn6 && a.state == State::kConnected && a.peer_port == f6.sock.port) {
+        ok6 = a.us;
+        ok6_event = a.event;
+      }
+      d6 = ok6 >= 0 || (u6 >= 0 && a.us > u6 + 2000 * 1000) || (pause6 >= 0 && drop6 < 0 && a.us > pause6 + 22000 * 1000);
+    }
+    // (i-e): J7 pauses 2 s after the Connected; after the drop Disconnect + Host; then J7 sends one valid Hello
+    if (!d7) {
+      const Rec a = rec(h7);
+      v7.push_back(a);
+      if (c7 < 0 && a.state == State::kConnected) c7 = a.us;
+      if (c7 >= 0 && pause7 < 0 && a.us > c7 + 2000 * 1000) {
+        r7.paused = true;
+        pause7 = NowUs();
+      }
+      if (pause7 >= 0 && drop7 < 0 && a.us > pause7 && a.state == State::kHosting) {
+        drop7 = a.us;
+        h7.Disconnect();
+        h7.Host(0);
+      } else if (drop7 >= 0 && host7 < 0 && a.us > drop7 && a.state == State::kHosting && a.event == hosting_text) {
+        host7 = a.us;
+        f7.Send(p7, wire::Type::kHello, 0, hello);
+        kn7 = NowUs();
+      } else if (kn7 >= 0 && ok7 < 0 && a.us > kn7 && a.state == State::kConnected) {
+        ok7 = a.us;
+        ok7_event = a.event;
+      }
+      d7 = ok7 >= 0 || (drop7 >= 0 && a.us > drop7 + 2000 * 1000) || (pause7 >= 0 && drop7 < 0 && a.us > pause7 + 22000 * 1000);
+    }
+    // (ii): once J2 is connected and confirmed, its transport stops
+    if (!d2) {
+      const Rec a = rec(h2);
+      v2.push_back(a);
+      if (stop2 < 0 && a.state == State::kConnected && a.pings >= 1 && j2.status().state == State::kConnected) {
+        j2.transport().Stop();
+        stop2 = NowUs();
+      } else if (stop2 >= 0 && drop2 < 0 && a.us > stop2 && a.state == State::kHosting) {
+        drop2 = a.us;
+        drop2_event = a.event;
+      }
+      d2 = drop2 >= 0 || (stop2 < 0 && a.us > loop0 + 5000 * 1000) || (stop2 >= 0 && a.us > stop2 + 22000 * 1000);
+    }
+    // (iii): the fake host answers J3's first Hello with a valid Welcome and never answers a Ping
+    if (!d3) {
+      if (w3 < 0 && f3.Count(wire::Type::kHello) >= 1) {
+        const Rx hl = f3.Of(wire::Type::kHello)[0];
+        f3.Send(hl.from, wire::Type::kWelcome, 0, WelcomeBody(wire::Refusal::kNone, build, "dev", "", 0x33333333u));
+        w3 = NowUs();
+      }
+      const Rec a = rec(j3);
+      v3.push_back(a);
+      if (c3 < 0 && a.state == State::kConnected) c3 = a.us;
+      if (c3 >= 0 && off3 < 0 && a.state == State::kOffline) {
+        off3 = a.us;
+        off3_event = a.event;
+      }
+      d3 = off3 >= 0 || (c3 < 0 && a.us > loop0 + 5000 * 1000) || (c3 >= 0 && a.us > c3 + 22000 * 1000);
+    }
+    SleepMs(10);
+  }
+  r1.End();
+  r4.End();
+  r5.End();
+  r6.End();
+  r7.End();
+  SleepMs(300);  // deferred log and events.txt lines land
+  std::printf("info: host_unanswered_joiner timeline %lld ms\n", (long long)((NowUs() - loop0) / 1000));
+  auto ms = [](int64_t a, int64_t b) { return (long long)((a - b) / 1000); };
+  auto first_event = [](const std::vector<Rec>& v, const std::string& text, int64_t from) -> const Rec* {
+    for (const Rec& r : v)
+      if (r.us >= from && r.event == text) return &r;
+    return nullptr;
+  };
+
+  // (i) early E at 1.0-2.0 s, the drop at about 20 s, the reconnect keeps E, the second drop keeps E
+  CHECK(c1 >= 0);
+  const int64_t conn1 = s1.log.FirstUs("joiner connected");
+  const Rec* e1 = first_event(v1, e, 0);
+  CHECKF(e1 && conn1 >= 0 && e1->us - conn1 >= 1000 * 1000 && e1->us - conn1 <= 2000 * 1000 && e1->state == State::kConnected,
+         "(i) early E %lld ms after the Connected, state %s", e1 ? ms(e1->us, conn1) : -1LL,
+         e1 ? online::StateName(e1->state) : "-");
+  CHECKF(s1.log.Count("still sends joins") == 1, "(i) still-sends-joins lines %d", s1.log.Count("still sends joins"));
+  const int64_t drop1 = s1.log.FirstUs("never answered a ping");
+  CHECKF(drop1 >= 0 && conn1 >= 0 && drop1 - conn1 >= 19500 * 1000 && drop1 - conn1 <= 21500 * 1000,
+         "(i) the drop line %lld ms after the Connected", drop1 >= 0 ? ms(drop1, conn1) : -1LL);
+  const Rec* rr1 = nullptr;
+  for (const Rec& r : v1)
+    if (r.us == r1t) rr1 = &r;
+  CHECKF(rr1 && drop1 >= 0 && r1t - drop1 <= 1000 * 1000 && rr1->peer_port == f1.sock.port, "(i) the reconnect %lld ms after the drop, peer %u",
+         rr1 && drop1 >= 0 ? ms(r1t, drop1) : -1LL, rr1 ? rr1->peer_port : 0);
+  CHECKF(s1.log.Count("knocks again") == 1, "(i) knocks-again lines %d", s1.log.Count("knocks again"));
+  int not_e1 = 0, after1 = 0;
+  for (const Rec& r : v1)
+    if (drop1 >= 0 && r.us >= drop1) {
+      ++after1;
+      not_e1 += r.event != e ? 1 : 0;
+    }
+  CHECKF(after1 > 0 && not_e1 == 0, "(i) %d of %d samples after the drop without E", not_e1, after1);
+  CHECKF(Occurrences(s1.Events(), kConnectedText) == 1, "(i) events.txt holds the Connected line %d times",
+         Occurrences(s1.Events(), kConnectedText));
+  CHECKF(h1t >= 0 && r1t >= 0 && h1t - r1t <= 20500 * 1000, "(i) Hosting again %lld ms after the reconnect",
+         h1t >= 0 && r1t >= 0 ? ms(h1t, r1t) : -1LL);
+  CHECKF(h1t >= 0 && !v1.empty() && v1.back().us >= h1t + 1000 * 1000 && v1.back().state == State::kHosting && v1.back().event == e,
+         "(i) 1 s after the second drop: %s '%s'", v1.empty() ? "-" : online::StateName(v1.back().state),
+         v1.empty() ? "" : v1.back().event.c_str());
+  CHECKF(s1.log.Count("never answered a ping") == 2, "(i) never-answered lines %d", s1.log.Count("never answered a ping"));
+
+  // (i-b) a Pong after the early E brings "Connected to the other player." within 1 s
+  CHECKF(e4 >= 0 && p4t >= 0, "(i-b) precondition: early E %lld ms after the Connected, Pongs set %d",
+         e4 >= 0 && c4 >= 0 ? ms(e4, c4) : -1LL, p4t >= 0 ? 1 : 0);
+  CHECKF(e4 >= 0 && p4t >= 0 && ok4 >= 0 && ok4 - p4t <= 1000 * 1000, "(i-b) Connected %lld ms after the Pongs began",
+         ok4 >= 0 ? ms(ok4, p4t) : -1LL);
+  CHECKF(e4 >= 0 && p4t >= 0 && !v4.empty() && v4.back().pings >= 1, "(i-b) ping samples %d", v4.empty() ? -1 : v4.back().pings);
+
+  // (i-c) another player after the drop: Connected at once
+  CHECKF(e5 >= 0, "(i-c) precondition: no early E (c5 %lld)", (long long)c5);
+  CHECKF(k5t >= 0 && ok5 >= 0 && ok5 - k5t <= 500 * 1000, "(i-c) K5 Connected %lld ms after its Hello",
+         k5t >= 0 && ok5 >= 0 ? ms(ok5, k5t) : -1LL);
+  const int repl5 = s5.log.Count("replaces the tentative peer");
+  CHECKF(repl5 == 0, "(i-c) replacement lines %d", repl5);
+
+  // (i-d) a stranger's refusal changed the event line after the drop; J6's knock sets E again
+  CHECKF(drop6 >= 0 && drop6_event == e, "(i-d) the drop's event '%s'", drop6_event.c_str());
+  CHECKF(ref6 >= 0, "(i-d) the stranger's refusal never showed");
+  CHECKF(ok6 >= 0 && ok6_event == e, "(i-d) J6 knocks again: connected %d, event '%s'", ok6 >= 0 ? 1 : 0, ok6_event.c_str());
+
+  // (i-e) Host again ends the hold
+  CHECKF(drop7 >= 0 && host7 >= 0, "(i-e) drop %d, hosting again %d", drop7 >= 0 ? 1 : 0, host7 >= 0 ? 1 : 0);
+  CHECKF(ok7 >= 0 && ok7_event == kConnectedText && ok7 - kn7 <= 500 * 1000, "(i-e) J7's Hello: connected %d after %lld ms, event '%s'",
+         ok7 >= 0 ? 1 : 0, ok7 >= 0 ? ms(ok7, kn7) : -1LL, ok7_event.c_str());
+
+  // (ii) a confirmed peer that goes silent: the old text
+  CHECKF(stop2 >= 0, "(ii) J2 never connected and confirmed");
+  CHECKF(drop2 >= 0 && drop2_event == kLostText && drop2 - stop2 >= 19000 * 1000 && drop2 - stop2 <= 21500 * 1000,
+         "(ii) Hosting %lld ms after J2 stopped, event '%s'", drop2 >= 0 && stop2 >= 0 ? ms(drop2, stop2) : -1LL, drop2_event.c_str());
+
+  // (iii) the joiner's own 20 s drop: the old text (E is the host's only)
+  CHECKF(w3 >= 0 && c3 >= 0, "(iii) J3 never connected (Welcome sent %d)", w3 >= 0 ? 1 : 0);
+  CHECKF(off3 >= 0 && off3_event == kLostText && off3 - c3 >= 19500 * 1000 && off3 - c3 <= 21500 * 1000,
+         "(iii) Offline %lld ms after the Connected, event '%s'", off3 >= 0 && c3 >= 0 ? ms(off3, c3) : -1LL, off3_event.c_str());
+}
+
+// =====================================================================================================
 // carry 2d: replies to unauthenticated sources - at most 10 per 1,000 ms, never larger than the trigger
 // =====================================================================================================
 
@@ -3188,7 +3979,7 @@ int main(int argc, char** argv) {
       std::this_thread::sleep_for(std::chrono::seconds(1));
       PROCESS_MEMORY_COUNTERS_EX pm{};
       K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm), sizeof pm);
-      if (s >= 240 || pm.PrivateUsage > (size_t(1) << 30)) {
+      if (s >= 420 || pm.PrivateUsage > (size_t(1) << 30)) {
         std::printf("FAIL watchdog: %d s, %zu MB private (%d checks, %d failures so far)\n", s, size_t(pm.PrivateUsage >> 20), g_checks,
                     g_failures);
         std::fflush(stdout);
@@ -3234,6 +4025,18 @@ int main(int argc, char** argv) {
   TestQuitKeepsKeptLeave();
   TestRequestFiles();
   TestConnectTimeout();
+  TestOtherPortSeen();
+  TestOtherPortThenConnect();
+  TestReachOutNoAnswer();
+  TestReachFromOtherPortIsB();
+  TestBThenCSameAttempt();
+  TestReachLateEndIsC();
+  TestOwnAddressSeen();
+  TestOwnAddressLate();
+  TestOwnAddressThenConnect();
+  TestRecordResetPerAttempt();
+  TestOneLostWelcomeNoE();
+  TestHostUnansweredJoiner();
   TestReplyBounds();
   TestProto();
   TestLateBootReply();
