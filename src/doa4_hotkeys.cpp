@@ -55,9 +55,7 @@ std::string Label(const Tables& t, RowRef r) {
 
 bool IsMenu(RowRef r) { return r.table == Table::kHotkeys && r.row == kMenu; }
 
-std::string MenuRefusal(const Tables& t, RowRef r) {
-  return "The menu needs a key: pick another key for " + Label(t, r) + ".";
-}
+std::string MenuRefusal(const Tables& t, RowRef r) { return MenuNeedsKeyText(Label(t, r)); }
 
 // Keyboard rows first, then hotkey rows, each in table order.
 bool Before(const RowRef& a, const RowRef& b) {
@@ -243,6 +241,24 @@ std::string MenuKeyAtStart(std::string_view saved, const std::function<bool(std:
   }
   if (why) *why = reason;
   return reason.empty() ? std::string(saved) : std::string("Escape");
+}
+
+bool SameKey(std::string_view a, std::string_view b,
+             const std::function<std::optional<int>(std::string_view)>& key_code) {
+  if (key_code) {
+    const std::optional<int> ka = key_code(a), kb = key_code(b);
+    if (ka && kb) return *ka == *kb;
+  }
+  return a == b;  // either is no key: two unknown names are one key only when they are one text
+}
+
+bool IsFullscreenRepeat(std::string_view fullscreen_key, bool repeat,
+                        const std::function<bool(std::string_view)>& is_event_key) {
+  return repeat && !fullscreen_key.empty() && is_event_key && is_event_key(fullscreen_key);
+}
+
+std::string MenuNeedsKeyText(std::string_view label) {
+  return "The menu needs a key: pick another key for " + std::string(label) + ".";
 }
 
 std::string KeyText(std::string_view key) { return key == "Escape" ? std::string("Esc") : std::string(key); }

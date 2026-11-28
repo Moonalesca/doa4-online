@@ -48,6 +48,8 @@
 #include <rex/memory.h>
 #include <rex/rex_app.h>
 #include <rex/ui/keybinds.h>
+#include <rex/ui/window.h>
+#include <rex/ui/window_listener.h>
 #include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/thread_state.h>
@@ -62,6 +64,7 @@
 #include "doa4_extras.h"
 #include "doa4_gamefiles.h"
 #include "doa4_graphics.h"
+#include "doa4_hotkeys.h"
 #include "doa4_intro_skip.h"
 #include "doa4_lagtrace.h"
 #include "doa4_language.h"
@@ -116,6 +119,36 @@ REXCVAR_DECLARE(bool, log_noisy);
 extern "C" void doa4_arm_shutdown_watchdog();       // doa4_app_hooks.cpp
 extern "C" void doa4_wait_for_previous_instance();  // doa4_app_hooks.cpp
 extern "C" void doa4_idle_waits_attach(rex::graphics::CommandProcessor* cp);  // doa4_idle_waits.cpp
+
+// Hotkeys Task 5, the typing gate (spec K3, HK6, HK28): an input listener between the ImGui drawer (z-order 64) and the
+// SDK's binds (ReXApp, 0) and the keyboard-as-controller driver (0). The window calls the highest z-order first and stops
+// at a listener that marks the event handled (sdk-hk src/ui/window.cpp PropagateEventThroughInputListeners); the drawer
+// never marks a key-down handled, so it still sees every key.
+// - While an ImGui text field has the keyboard, every key-down is marked handled: no hotkey fires (letters may be bound).
+//   Read from the window's text-input state, which the drawer keeps equal to ImGui's WantTextInput (PlatformSetImeData)
+//   and clears when its last dialog goes (so a menu closed with a field focused cannot leave every key swallowed).
+// - An auto-repeat of the fullscreen hotkey's key is marked handled (hotkeys::IsFullscreenRepeat), so a held key flips
+//   the screen mode once; the cvar is read at each event, so a rebind is followed.
+class TypingGate : public rex::ui::WindowInputListener {
+ public:
+  static constexpr size_t kZOrder = 32;  // below the drawer's 64, above the binds' and the driver's 0
+  rex::ui::Window* window = nullptr;
+
+  void OnKeyDown(rex::ui::KeyEvent& e) override {
+    if (window && window->IsTextInputActive()) {
+      e.set_handled(true);
+      return;
+    }
+    const std::string key =
+        rex::cvar::Query<std::string>(doa4::hotkeys::kHotkeys[doa4::hotkeys::kFullscreen].cvar);
+    // The SDK's own match (ProcessKeyEvent): a key name that parses, equal to the event's key.
+    const bool repeat_of_fullscreen = doa4::hotkeys::IsFullscreenRepeat(key, e.prev_state(), [&e](std::string_view name) {
+      const rex::ui::VirtualKey vk = rex::ui::ParseVirtualKey(name);
+      return vk != rex::ui::VirtualKey::kNone && vk == e.virtual_key();
+    });
+    if (repeat_of_fullscreen) e.set_handled(true);
+  }
+};
 
 class DeadOrAlive4App : public rex::ReXApp {
  public:
@@ -1609,6 +1642,11 @@ class DeadOrAlive4App : public rex::ReXApp {
     rex::ui::UnregisterBind("bind_doa4_netstats");
     rex::ui::UnregisterBind("bind_doa4_fps");
     rex::ui::UnregisterBind("bind_doa4_fullscreen");
+    if (typing_gate_window_) {  // Hotkeys Task 5: before the base app destroys the ImGui drawer and the window
+      typing_gate_window_->RemoveInputListener(&typing_gate_);
+      typing_gate_window_ = nullptr;
+      typing_gate_.window = nullptr;
+    }
     net_closing_.store(true, std::memory_order_release);
     photo_closing_.store(true, std::memory_order_release);
     doa4::photo::InstallSnapshotWatcher(nullptr);  // the watcher itself lives until exit
@@ -1692,7 +1730,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     // Hotkeys Task 4 (spec Part 2): fullscreen <-> windowed, through the function the Game tab's display radios call.
     // Bind callbacks run on the UI thread (the SDK's ReXApp::OnKeyDown -> ProcessKeyEvent); the window calls are deferred.
     rex::ui::RegisterBind("bind_doa4_fullscreen", "F11", "Toggle fullscreen / windowed", [this] {
-      if (setup_ || !window()) return;  // the first-run setup screen is up: ignored, as the menu's Escape is
+      // a setup screen is up (first run, Change game files, or the suits offer): ignored, as the menu's Escape is
+      if (setup_ || !window()) return;
       const std::string error = ApplyScreenMode(std::nullopt);
       if (!error.empty()) REXLOG_WARN("[doa4][UI] fullscreen hotkey: {}", error);
     });
@@ -1727,6 +1766,56 @@ class DeadOrAlive4App : public rex::ReXApp {
     });
     StartGfxTest();
     SetUpPhotos();
+    // Hotkeys Task 5: every bind is registered now (the SDK's three before this call, the port's seven above and in
+    // SetUpPhotos), so the saved keys go on them; then the typing gate.
+    ReapplySavedHotkeys();
+    if (rex::ui::Window* w = window()) {
+      typing_gate_.window = w;
+      w->AddInputListener(&typing_gate_, TypingGate::kZOrder);
+      typing_gate_window_ = w;
+    }
+  }
+
+  // Hotkeys Task 5 (spec P1.C1, HK16): the SDK applies dead_or_alive_4.toml before the binds exist, so a bind registered
+  // later starts at its default. The file is read once here (missing = nothing to apply) and each of the ten hotkeys'
+  // saved values is set as the text the SDK would have applied (hotkeys::SavedValues; the later of two values for one
+  // name wins, as in the SDK). The menu row keeps Escape unless its value is a key name and not a mouse button
+  // (hotkeys::MenuKeyAtStart). Then HK2: guide_button on, unless the file sets it (set, never saved). UI thread; nothing
+  // else writes the file at start in parallel (every start-up writer runs on this thread, before this call).
+  void ReapplySavedHotkeys() {
+    std::string text;
+    {
+      std::ifstream f(ConfigPath(), std::ios::binary);
+      if (f) text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    }
+    std::vector<std::string> names;
+    for (const doa4::hotkeys::Hotkey& h : doa4::hotkeys::kHotkeys) names.emplace_back(h.cvar);
+    std::vector<std::string> notes;
+    const std::vector<doa4::hotkeys::SavedValue> values = doa4::hotkeys::SavedValues(text, names, &notes);
+    for (const std::string& note : notes) REXLOG_INFO("[doa4][UI] {}", note);
+    const std::string_view menu_cvar = doa4::hotkeys::kHotkeys[doa4::hotkeys::kMenu].cvar;
+    for (const doa4::hotkeys::SavedValue& v : values) {
+      std::string value = v.text;
+      std::string why;
+      if (v.name == menu_cvar) {
+        value = doa4::hotkeys::MenuKeyAtStart(
+            v.text, [](std::string_view n) { return rex::ui::ParseVirtualKey(n) != rex::ui::VirtualKey::kNone; }, &why);
+      }
+      if (!rex::cvar::SetFlagByName(v.name, value)) {
+        REXLOG_WARN("[doa4][UI] hotkey {}: could not set {}", v.name, value);
+      } else if (!why.empty()) {
+        REXLOG_INFO("[doa4][UI] hotkeys: {}", why);  // the menu keeps Escape (set again: a later value replaces an earlier)
+      } else {
+        REXLOG_INFO("[doa4][UI] hotkey {} = {} (saved)", v.name, value);
+      }
+    }
+    if (!doa4::hotkeys::TomlSetsKey(text, "guide_button")) {
+      if (rex::cvar::SetFlagByName("guide_button", "true")) {
+        REXLOG_INFO("[doa4][UI] guide_button = true (the settings file does not set it; not saved)");
+      } else {
+        REXLOG_WARN("[doa4][UI] guide_button: could not set true");
+      }
+    }
   }
 
   // Full-quality photos: the service, F12, the notice.
@@ -1938,7 +2027,11 @@ class DeadOrAlive4App : public rex::ReXApp {
       if (!error.empty()) return "Could not save settings: " + error;
     }
     if (!rex::cvar::SetFlagByName(name, value)) return fmt::format("Could not set {} to {}.", name, value);
-    if (!locked) REXLOG_INFO("[doa4][UI] {} = {} saved", name, value);
+    if (!locked) {
+      REXLOG_INFO("[doa4][UI] {} = {} saved", name, value);
+    } else {
+      REXLOG_INFO("[doa4][UI] {} = {} (this session only, not saved)", name, value);  // HK29
+    }
     return {};
   }
 
@@ -2264,6 +2357,9 @@ class DeadOrAlive4App : public rex::ReXApp {
   std::unique_ptr<doa4::MenuDialog> menu_;
   std::atomic<bool> menu_open_{false};
   rex::ui::ImGuiDrawer* drawer_ = nullptr;
+  // Hotkeys Task 5: the typing gate (TypingGate) and the window it listens on (null until OnCreateDialogs added it).
+  TypingGate typing_gate_;
+  rex::ui::Window* typing_gate_window_ = nullptr;
   int running_scale_ = 1;
   std::string running_speakers_ = "auto";  // audio_speakers at start (read once by the driver)
   std::string saved_speakers_ = "auto";     // what the menu last saved for the next start

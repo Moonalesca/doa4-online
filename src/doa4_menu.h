@@ -27,6 +27,7 @@
 #include "doa4_display.h"
 #include "doa4_extras.h"
 #include "doa4_guest.h"
+#include "doa4_hotkeys.h"
 #include "doa4_online_tab.h"
 #include "doa4_online_view.h"
 #include "doa4_photo_service.h"
@@ -176,7 +177,8 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   void OnMouseDown(rex::ui::MouseEvent& e) override;
 
  private:
-  enum class Listen { kNone, kPad, kKey };
+  // kKey: a Keyboard row listens; kHotkey: a Hotkeys row (listen_row_ is its hotkeys::kHotkeys index).
+  enum class Listen { kNone, kPad, kKey, kHotkey };
 
   void DrawVideoSettings();
   // The widest row any tab draws without wrapping (the window's minimum width; display::MenuWindowWidth).
@@ -205,6 +207,9 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   void DrawControlsTab();
   void DrawPadSection();
   void DrawKeyboardSection();
+  // The Controls tab's last section (Hotkeys Task 5, spec Part 1): one row per hotkeys::kHotkeys entry, its key button
+  // (a click listens), Clear (not on the menu row), then Reset hotkeys.
+  void DrawHotkeysSection();
   void DrawExtrasTab();
   void DrawPhotoTab();
   void DrawOnlineTab();
@@ -237,7 +242,10 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   void StartPadListen(size_t row, const rex::input::X_INPUT_GAMEPAD* pad);
   void PollPadListen(const rex::input::X_INPUT_GAMEPAD& pad);
   void AssignPad(size_t target, size_t source);
-  void AssignKey(size_t row, const std::string& key_name);
+  // Applies an outcome of hotkeys::Assign / ResetHotkeys / ResetKeyboard (the Keyboard and Hotkeys rows' one route): a
+  // refusal goes to status_; else each change through SetAndSave in the order given, then a non-empty
+  // hotkeys::ResetNote goes to status_ (a failed save's text instead, when one failed).
+  void ApplyOutcome(const hotkeys::Outcome& outcome);
   // `control` is the button's own (kVideoRestart / kAudioRestart / kUpdateRestart): refused in an online session.
   void Restart(online_view::Control control);
   // The Extras tab's wipe: a button, then a confirmation with the second press.

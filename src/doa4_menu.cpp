@@ -171,7 +171,15 @@ constexpr const char* kVsyncNote =
 constexpr const char* kOutputSizeLabel = "Output size";
 constexpr float kOutputSizeComboWidth = 260.0f;
 constexpr const char* kOutputSizeNote = "The size the picture is shown at. Render scale sets how sharp the game draws.";
-constexpr const char* kShowFpsLabel = "Show FPS over the game (F7)";
+// The Show FPS box, with the FPS hotkey's current key (K4: no bracket when it is (none)).
+std::string ShowFpsLabel() {
+  return hotkeys::WithKey("Show FPS over the game",
+                          rex::cvar::Query<std::string>(hotkeys::kHotkeys[hotkeys::kFps].cvar));
+}
+// The menu's Close button, with the menu hotkey's current key ("Close (Esc)" at the default).
+std::string CloseLabel() {
+  return hotkeys::WithKey("Close", rex::cvar::Query<std::string>(hotkeys::kHotkeys[hotkeys::kMenu].cvar));
+}
 constexpr std::array<const char*, 2> kAntiAliasingNote = {
     "The game uses 2x MSAA; FXAA Extreme suits it best. FXAA also softens", "text a little."};
 constexpr std::array<const char*, 2> kTextureFilteringNote = {
@@ -203,6 +211,10 @@ constexpr const char* kNoControllerNote = "No controller in this slot.";
 constexpr const char* kKeyboardLabel = "Use keyboard as controller";
 constexpr const char* kPadListenText = "Press a button... (Esc cancels)";
 constexpr const char* kKeyListenText = "Press a key or mouse button... (Esc cancels)";
+// A Hotkeys row listens for a key only (a mouse button is refused there: binds fire on key events), HK25.
+constexpr const char* kHotkeyListenText = "Press a key... (Esc cancels)";
+constexpr const char* kHotkeysClear = "Clear";
+constexpr const char* kResetHotkeys = "Reset hotkeys";
 constexpr float kTableFirstColumnWidth = 140.0f;
 constexpr float kExtrasButtonWidth = 220.0f;
 constexpr const char* kLoadProfileNote = "Load a profile first (reach the main menu).";
@@ -229,6 +241,78 @@ PadRemap CurrentRemap(int slot) {
   PadRemap remap;
   rex::input::ParsePadRemap(rex::cvar::Query<std::string>(kPadRemapCvars[slot]), &remap);
   return remap;
+}
+
+// A Hotkeys row's current key: its bind's cvar ("" = (none)).
+std::string HotkeyKey(size_t row) { return rex::cvar::Query<std::string>(hotkeys::kHotkeys[row].cvar); }
+
+// The cvar an outcome's row names, or null for a row outside both tables.
+const char* RowCvar(const hotkeys::RowRef& r) {
+  if (r.table == hotkeys::Table::kKeyboard) return r.row < kKeyRows.size() ? kKeyRows[r.row].cvar : nullptr;
+  return r.row < hotkeys::kHotkeys.size() ? hotkeys::kHotkeys[r.row].cvar : nullptr;
+}
+
+// HK19, the Tables' same_key: one key when both names parse to one key (the SDK's "NumpadEnter" is "Return"); when
+// either is no key name, only the same text.
+bool SameKeyName(std::string_view a, std::string_view b) {
+  return hotkeys::SameKey(a, b, [](std::string_view name) -> std::optional<int> {
+    const rex::ui::VirtualKey vk = rex::ui::ParseVirtualKey(name);
+    if (vk == rex::ui::VirtualKey::kNone) return std::nullopt;
+    return static_cast<int>(vk);
+  });
+}
+
+// The Keyboard and Hotkeys tables as their cvars hold them now.
+hotkeys::Tables CurrentTables() {
+  hotkeys::Tables t;
+  for (const KeyRow& row : kKeyRows) {
+    t.keyboard_keys.push_back(rex::cvar::Query<std::string>(row.cvar));
+    t.keyboard_labels.emplace_back(row.label);
+  }
+  for (size_t i = 0; i < hotkeys::kHotkeys.size(); ++i) t.hotkey_keys.push_back(HotkeyKey(i));
+  t.same_key = SameKeyName;
+  return t;
+}
+
+// The Keyboard rows' defaults for hotkeys::ResetKeyboard, in kKeyRows order: the SDK's keybind_* defaults with Escape
+// as Return (Escape opens this menu: the app's start-up change of keybind_start). A row without flag info keeps its key.
+std::vector<std::string> KeyboardDefaults() {
+  std::vector<std::string> defaults;
+  for (const KeyRow& row : kKeyRows) {
+    const rex::cvar::FlagEntry* info = rex::cvar::GetFlagInfo(row.cvar);
+    std::string value = info ? info->default_value : rex::cvar::Query<std::string>(row.cvar);
+    if (value == "Escape") value = "Return";
+    defaults.push_back(std::move(value));
+  }
+  return defaults;
+}
+
+// The Hotkeys table's first column: as wide as its widest label (they are longer than the other tables' 140 px).
+float HotkeyLabelWidth() {
+  float w = 0;
+  for (const hotkeys::Hotkey& h : hotkeys::kHotkeys) w = std::max(w, ImGui::CalcTextSize(h.label).x);
+  return w;
+}
+
+// The row of either table with the widest label: the one the K1 refusal and the K5 reset note are measured with.
+hotkeys::RowRef WidestLabelRow() {
+  hotkeys::RowRef widest{hotkeys::Table::kHotkeys, 0};
+  float w = -1;
+  for (size_t i = 0; i < hotkeys::kHotkeys.size(); ++i) {
+    const float x = ImGui::CalcTextSize(hotkeys::kHotkeys[i].label).x;
+    if (x > w) {
+      w = x;
+      widest = {hotkeys::Table::kHotkeys, i};
+    }
+  }
+  for (size_t i = 0; i < kKeyRows.size(); ++i) {
+    const float x = ImGui::CalcTextSize(kKeyRows[i].label).x;
+    if (x > w) {
+      w = x;
+      widest = {hotkeys::Table::kKeyboard, i};
+    }
+  }
+  return widest;
 }
 
 }  // namespace
@@ -410,7 +494,8 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
       ImGui::TextColored(kErrorColor, "%s", status_.c_str());
     }
     ImGui::Separator();
-    if (ImGui::Button("Close (Esc)")) {
+    // The menu hotkey's current key (K4); "###close" keeps one ImGui id whatever the key.
+    if (ImGui::Button((CloseLabel() + "###close").c_str())) {
       host_.defer(host_.close_menu);
     }
   }
@@ -443,7 +528,7 @@ float MenuDialog::WidestRow() {
   for (const char* t : {kDisplayModeNote, kVsyncNote, kOutputSizeNote, kSkipIntroNote, kGameFilesNote}) w.push_back(text(t));
   w.push_back(toggle("VSync"));
   w.push_back(row({text(kOutputSizeLabel), display::MenuPx(kOutputSizeComboWidth, ImGui::GetFontSize())}));
-  w.push_back(toggle(kShowFpsLabel));
+  w.push_back(toggle(ShowFpsLabel()));
   for (const char* s : graphics::kRenderScales) w.push_back(toggle(s));
   w.push_back(text(fmt::format("Applies after a restart (running at x{}).", graphics::kRenderScales.size())));
   w.push_back(button("Restart now"));
@@ -494,6 +579,26 @@ float MenuDialog::WidestRow() {
   w.push_back(toggle(kKeyboardLabel));
   w.push_back(row({text("Keyboard is"), toggle("P1##kbd"), toggle("P2##kbd"), toggle("P3##kbd"), toggle("P4##kbd")}));
   w.push_back(button("Reset keyboard"));
+  // Hotkeys (P1.C3): each row as drawn (its label column, its key button with today's key or the listen text, Clear),
+  // Reset hotkeys, and the red status line's K1 refusal and K5 reset note for the widest label of either table.
+  {
+    const float label_w = HotkeyLabelWidth();  // the table's first column, as DrawHotkeysSection sets it
+    const auto hotkey_row = [&](const std::string& key_text) {
+      return label_w + row({button(key_text), button(kHotkeysClear)}) + st.CellPadding.x * 4 + 1.0f;
+    };
+    w.push_back(hotkey_row(kHotkeyListenText));
+    for (size_t i = 0; i < hotkeys::kHotkeys.size(); ++i) {
+      const std::string key = HotkeyKey(i);
+      w.push_back(hotkey_row(key.empty() ? "(none)" : key));
+    }
+    w.push_back(button(kResetHotkeys));
+    const hotkeys::Tables tables = CurrentTables();
+    const hotkeys::RowRef widest = WidestLabelRow();
+    const std::string label = widest.table == hotkeys::Table::kHotkeys ? hotkeys::kHotkeys[widest.row].label
+                                                                       : kKeyRows[widest.row].label;
+    w.push_back(text(hotkeys::MenuNeedsKeyText(label)));
+    w.push_back(text(hotkeys::ResetNote(tables, {widest})));
+  }
   // Photo
   for (const auto& f : photo::kFormats) w.push_back(toggle(f.label));
   w.push_back(text(kPhotoMonitorNote));
@@ -521,6 +626,7 @@ float MenuDialog::WidestRow() {
   if (host_.online.state) in = host_.online.state(false);
   w.push_back(OnlineTab::WidestRow(in, online_view::Describe(in),
                                    host_.extras ? UnsavedUnlocksWarning(*host_.extras) : nullptr));
+  w.push_back(button(CloseLabel()));  // under every tab
   float widest = 0;
   for (float x : w) widest = std::max(widest, x);
   return widest;
@@ -532,7 +638,7 @@ void MenuDialog::DrawVideoSettings() {
   DrawDisplayRows();
 
   bool show_fps = rex::cvar::Query<bool>("doa4_show_fps");
-  if (ImGui::Checkbox(kShowFpsLabel, &show_fps)) {
+  if (ImGui::Checkbox((ShowFpsLabel() + "###show_fps").c_str(), &show_fps)) {
     if (SetPresentationSetting("doa4_show_fps", show_fps ? "true" : "false", false) && host_.online.shown_changed) {
       host_.online.shown_changed();
     }
@@ -731,6 +837,8 @@ void MenuDialog::DrawControlsTab() {
   ImGui::TextDisabled("%s", kButtonNotesNote);
   ImGui::Spacing();
   DrawKeyboardSection();
+  ImGui::Spacing();
+  DrawHotkeysSection();
 }
 
 void MenuDialog::DrawPadSection() {
@@ -846,13 +954,48 @@ void MenuDialog::DrawKeyboardSection() {
   }
   if (ImGui::Button("Reset keyboard")) {
     listen_ = Listen::kNone;
-    for (size_t row = 0; row < kKeyRows.size(); ++row) {
-      const rex::cvar::FlagEntry* info = rex::cvar::GetFlagInfo(kKeyRows[row].cvar);
-      if (!info) continue;
-      std::string value = info->default_value;
-      if (value == "Escape") value = "Return";  // Escape opens this menu
-      SetAndSave(kKeyRows[row].cvar, value, true);
+    // A hotkey holding a restored key gets (none), except the menu's: that Keyboard row gets (none) instead (K5).
+    ApplyOutcome(hotkeys::ResetKeyboard(CurrentTables(), KeyboardDefaults()));
+  }
+}
+
+void MenuDialog::DrawHotkeysSection() {
+  ImGui::SeparatorText("Hotkeys");
+  if (ImGui::BeginTable("hotkeys", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+    ImGui::TableSetupColumn("Hotkey", ImGuiTableColumnFlags_WidthFixed, HotkeyLabelWidth());
+    ImGui::TableSetupColumn("Key");
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float clear_w = ImGui::CalcTextSize(kHotkeysClear).x + style.FramePadding.x * 2;
+    for (size_t row = 0; row < hotkeys::kHotkeys.size(); ++row) {
+      ImGui::TableNextRow();
+      ImGui::TableNextColumn();
+      ImGui::TextUnformatted(hotkeys::kHotkeys[row].label);
+      ImGui::TableNextColumn();
+      ImGui::PushID(static_cast<int>(200 + row));
+      const bool listening = listen_ == Listen::kHotkey && listen_row_ == row;
+      const std::string key = HotkeyKey(row);
+      const std::string text = listening ? kHotkeyListenText : (key.empty() ? "(none)" : key);
+      // Every key button leaves room for Clear, so the column lines up (the menu row draws none: it cannot be cleared).
+      const float key_w = std::max(1.0f, ImGui::GetContentRegionAvail().x - clear_w - style.ItemSpacing.x);
+      if (ImGui::Button(text.c_str(), ImVec2(key_w, 0.0f)) && !listening) {
+        listen_ = Listen::kHotkey;
+        listen_row_ = row;
+      }
+      if (row != hotkeys::kMenu) {
+        ImGui::SameLine();
+        if (ImGui::Button(kHotkeysClear)) {
+          listen_ = Listen::kNone;
+          ApplyOutcome(hotkeys::Assign(CurrentTables(), {hotkeys::Table::kHotkeys, row}, ""));
+        }
+      }
+      ImGui::PopID();
     }
+    ImGui::EndTable();
+  }
+  if (ImGui::Button(kResetHotkeys)) {
+    listen_ = Listen::kNone;
+    // A Keyboard row holding a restored key gets (none) (K5).
+    ApplyOutcome(hotkeys::ResetHotkeys(CurrentTables()));
   }
 }
 
@@ -1479,9 +1622,8 @@ void MenuDialog::DrawGameTab() {
 
 void MenuDialog::DrawPhotoTab() {
   ImGui::SeparatorText("Save a photo");
-  ImGui::TextWrapped(
-      "Press F12 anywhere in the game. The photo is the game's own frame at the render scale, "
-      "without this menu or any other overlay.");
+  // The photo hotkey's current key, or how to set one when it is (none) (K4; wrapped, so WidestRow does not measure it).
+  ImGui::TextWrapped("%s", hotkeys::PhotoNote(HotkeyKey(hotkeys::kPhoto)).c_str());
 
   ImGui::SeparatorText("Format");
   ImGui::PushID("photo_format");
@@ -1611,17 +1753,26 @@ void MenuDialog::AssignPad(size_t target, size_t source) {
   SetAndSave(kPadRemapCvars[slot_], rex::input::FormatPadRemap(remap), true);
 }
 
-void MenuDialog::AssignKey(size_t row, const std::string& key_name) {
-  const char* cvar = kKeyRows[row].cvar;
-  const std::string previous = rex::cvar::Query<std::string>(cvar);
-  if (previous == key_name) return;
-  // A key already bound elsewhere swaps, so no key drives two controls.
-  for (size_t other = 0; other < kKeyRows.size(); ++other) {
-    if (other != row && rex::cvar::Query<std::string>(kKeyRows[other].cvar) == key_name) {
-      SetAndSave(kKeyRows[other].cvar, previous, true);
-    }
+void MenuDialog::ApplyOutcome(const hotkeys::Outcome& outcome) {
+  if (!outcome.refusal.empty()) {
+    status_ = outcome.refusal;  // K1, in red; nothing changed
+    return;
   }
-  SetAndSave(cvar, key_name, true);
+  // In the order given (the assigned row last), so no moment has one key on two rows. SetAndSave clears status_ on a
+  // success, so the first failure's text is kept and shown.
+  std::string failure;
+  for (const hotkeys::Change& change : outcome.changes) {
+    const char* cvar = RowCvar(change.row);
+    if (!cvar) continue;
+    SetAndSave(cvar, change.key, true);
+    if (failure.empty()) failure = status_;
+  }
+  if (!failure.empty()) {
+    status_ = failure;
+    return;
+  }
+  const std::string note = hotkeys::ResetNote(CurrentTables(), outcome.cleared);  // K5
+  if (!note.empty()) status_ = note;
 }
 
 void MenuDialog::OnKeyDown(rex::ui::KeyEvent& e) {
@@ -1631,17 +1782,19 @@ void MenuDialog::OnKeyDown(rex::ui::KeyEvent& e) {
     e.set_handled(true);
     return;
   }
-  if (listen_ != Listen::kKey) return;
+  if (listen_ != Listen::kKey && listen_ != Listen::kHotkey) return;
   std::string name = rex::ui::VirtualKeyToString(e.virtual_key());
   e.set_handled(true);
   if (name.empty()) return;  // a key the SDK cannot name: keep listening
+  const hotkeys::Table table = listen_ == Listen::kKey ? hotkeys::Table::kKeyboard : hotkeys::Table::kHotkeys;
   listen_ = Listen::kNone;
-  AssignKey(listen_row_, name);
+  ApplyOutcome(hotkeys::Assign(CurrentTables(), {table, listen_row_}, name));
 }
 
 void MenuDialog::OnMouseDown(rex::ui::MouseEvent& e) {
-  if (listen_ == Listen::kPad) {
-    listen_ = Listen::kNone;  // a click elsewhere cancels; the click itself goes on to ImGui
+  if (listen_ == Listen::kPad || listen_ == Listen::kHotkey) {
+    // A click elsewhere cancels; the click itself goes on to ImGui. A Hotkeys row never takes a mouse button (goal 6).
+    listen_ = Listen::kNone;
     return;
   }
   if (listen_ != Listen::kKey) return;
@@ -1661,7 +1814,7 @@ void MenuDialog::OnMouseDown(rex::ui::MouseEvent& e) {
   }
   e.set_handled(true);
   listen_ = Listen::kNone;
-  AssignKey(listen_row_, name);
+  ApplyOutcome(hotkeys::Assign(CurrentTables(), {hotkeys::Table::kKeyboard, listen_row_}, name));
 }
 
 void MenuDialog::Restart(online_view::Control control) {

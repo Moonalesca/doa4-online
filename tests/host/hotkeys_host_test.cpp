@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -403,6 +404,56 @@ static void key_texts() {
             kPhotoRest);
 }
 
+// A fake of the app's key code (ParseVirtualKey, nothing for kNone) for SameKey: kKeyNames maps "NumpadEnter" and
+// "Return" to one key (kReturn, sdk-hk src/ui/keybinds.cpp); the codes are the Windows VK values. Any other name is no key.
+std::optional<int> FakeKeyCode(std::string_view name) {
+  if (name == "Return" || name == "NumpadEnter") return 0x0D;
+  if (name == "F7") return 0x76;
+  if (name == "F11") return 0x7A;
+  return std::nullopt;
+}
+
+// HK19: two names are one key only when both are keys with one code; otherwise only the same text is the same key.
+static void same_key_hk19() {
+  Group("same_key_hk19");
+  CHECK(SameKey("NumpadEnter", "Return", FakeKeyCode));  // one key, two names: NOT string equality
+  CHECK(SameKey("F11", "F11", FakeKeyCode));
+  CHECK(!SameKey("F11", "F7", FakeKeyCode));
+  CHECK(!SameKey("Foo", "Bar", FakeKeyCode));  // two unknown names are two keys: NOT key_code(a) == key_code(b)
+  CHECK(SameKey("Foo", "Foo", FakeKeyCode));
+  CHECK(!SameKey("Foo", "", FakeKeyCode));
+  CHECK(!SameKey("", "F11", FakeKeyCode));
+  CHECK(SameKey("", "", FakeKeyCode));
+  // Through Assign: a hand-edited unknown name on one row is not swapped by an assignment of another unknown name.
+  Tables t = Defaults();
+  t.same_key = [](std::string_view a, std::string_view b) { return SameKey(a, b, FakeKeyCode); };
+  t.hotkey_keys[kDiag] = "Foo";
+  Expect("unknown names", Assign(t, H(kDebug), "Bar"), {{H(kDebug), "Bar"}}, "", {});
+}
+
+// HK28: the typing gate swallows an auto-repeat of the fullscreen hotkey's key, and nothing else.
+static void fullscreen_repeat_hk28() {
+  Group("fullscreen_repeat_hk28");
+  const auto event_is = [](std::string_view key) {
+    return [key](std::string_view name) { return name == key; };
+  };
+  CHECK(IsFullscreenRepeat("F11", true, event_is("F11")));    // a repeat of the bound key: swallowed
+  CHECK(!IsFullscreenRepeat("F11", false, event_is("F11")));  // the first press: passes (the bind fires once)
+  CHECK(!IsFullscreenRepeat("F11", true, event_is("F7")));    // a repeat of another key: passes
+  CHECK(IsFullscreenRepeat("F5", true, event_is("F5")));      // a rebind is followed
+  CHECK(!IsFullscreenRepeat("F5", true, event_is("F11")));
+  // Bind "" = (none): nothing swallowed, even for an event whose key a naive match calls "" (a key the SDK cannot name:
+  // ParseVirtualKey("") is kNone, so ParseVirtualKey(bind) == e.virtual_key() holds for an event with no key).
+  CHECK(!IsFullscreenRepeat("", true, event_is("")));
+  CHECK(!IsFullscreenRepeat("", false, event_is("")));
+}
+
+static void menu_needs_key_text() {
+  Group("menu_needs_key_text");
+  CHECK(MenuNeedsKeyText("Take a photo") == "The menu needs a key: pick another key for Take a photo.");
+  CHECK(MenuNeedsKeyText("LT") == "The menu needs a key: pick another key for LT.");
+}
+
 int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "-v") == 0) g_verbose = true;
@@ -425,6 +476,9 @@ int main(int argc, char** argv) {
   toml_sets_key_any_type();
   menu_key_at_start();
   key_texts();
+  same_key_hk19();
+  fullscreen_repeat_hk28();
+  menu_needs_key_text();
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

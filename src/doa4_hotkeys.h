@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -92,6 +93,21 @@ bool TomlSetsKey(std::string_view toml_text, std::string_view name);
 // says which test failed (*why is "" when `saved` is kept).
 std::string MenuKeyAtStart(std::string_view saved, const std::function<bool(std::string_view)>& is_key_name,
                            std::string* why);
+
+// HK19, the app's Tables::same_key: `key_code(name)` is a key name's key (the app: ParseVirtualKey), or nothing for a
+// name that is no key (unknown, or ""). Two names are one key when both are keys with one code; when either is no key,
+// only when they are the same text, so two different unknown names from a hand-edited file are two keys.
+bool SameKey(std::string_view a, std::string_view b,
+             const std::function<std::optional<int>(std::string_view)>& key_code);
+
+// HK28, the typing gate's second rule: whether a key-down is an auto-repeat (`repeat`: the event's prev_state) of the
+// key bind_doa4_fullscreen holds (`fullscreen_key`, read at each event so a rebind is followed; "" = no key: nothing is
+// swallowed). `is_event_key(name)` answers whether the event's key is the key `name` names.
+bool IsFullscreenRepeat(std::string_view fullscreen_key, bool repeat,
+                        const std::function<bool(std::string_view)>& is_event_key);
+
+// K1, Assign's refusal: "The menu needs a key: pick another key for <label>."
+std::string MenuNeedsKeyText(std::string_view label);
 
 std::string KeyText(std::string_view key);                         // "Escape" -> "Esc", else key
 std::string WithKey(std::string_view base, std::string_view key);  // "base (Esc)", or "base" when key is ""

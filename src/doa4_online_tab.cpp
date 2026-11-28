@@ -12,6 +12,7 @@
 #include <rex/cvar.h>
 
 #include "doa4_display.h"
+#include "doa4_hotkeys.h"
 #include "doa4_updater.h"  // Message() only (the app starts checks)
 #include "net/np_rules.h"
 
@@ -24,7 +25,11 @@ constexpr ImVec4 kDoneColor(0.45f, 0.9f, 0.5f, 1.0f);
 // Texts drawn without wrapping, named so WidestRow measures what Draw draws.
 constexpr const char* kNotAvailable = "Online play is not available in this build.";
 constexpr float kCodeFieldWidth = 220.0f;  // the join and reach-out code fields and the delay slider
-constexpr const char* kStatsLabel = "Show ping and input delay over the game (F9)";
+// The stats box, with the net stats hotkey's current key (Hotkeys K4: no bracket when it is (none)).
+std::string StatsLabel() {
+  return hotkeys::WithKey("Show ping and input delay over the game",
+                          rex::cvar::Query<std::string>(hotkeys::kHotkeys[hotkeys::kNetStats].cvar));
+}
 constexpr const char* kNoticeLabel = "Tell me about new versions at start-up";
 constexpr const char* kReleaseNotesLabel = "Read release notes";
 
@@ -174,7 +179,7 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
   if (!view.delay_pick_line.empty()) ImGui::TextUnformatted(view.delay_pick_line.c_str());
 
   bool show = rex::cvar::Query<bool>("netplay_show_stats");
-  if (ImGui::Checkbox(kStatsLabel, &show)) {
+  if (ImGui::Checkbox((StatsLabel() + "###net_stats").c_str(), &show)) {
     // In a session nothing is written to the config (it is restored at the session's end): the setting only changes in
     // memory, as F9 does.
     const char* value = show ? "true" : "false";
@@ -239,7 +244,7 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
       row({button("Start online session"), button("Leave online session"), button("Disconnect")}),
       row({toggle("Auto"), toggle("Manual")}),
       display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()) + st.ItemInnerSpacing.x + text("frames"),
-      toggle(kStatsLabel),
+      toggle(StatsLabel()),
       row({button("Check for Updates"), button("Restart game"), button(kReleaseNotesLabel),
            text(view.update_note.empty() ? updater::kOnlineText : view.update_note)}),
       toggle(kNoticeLabel),
