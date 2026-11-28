@@ -85,6 +85,7 @@
 #include "doa4_archive_grow.h"
 #include "doa4_file_rows.h"
 #include "doa2u_runtime.h"
+#include "doa4_doa2u_import_swap.h"
 #include "doa4_doa2u_select.h"
 #include "doa4_library.h"
 #include "doa4_library_layout.h"
@@ -2228,6 +2229,9 @@ class DeadOrAlive4App : public rex::ReXApp {
   bool first_run_shown_ = false;
   // Why the finished import could not be put in place at this start ("" when it was, or there was none); Task 6 draws it in Extras.
   std::string suits_swap_problem_;
+  // The same for the DOA2U import's swap at start (doa2u_import::CompleteSwapAtStart); Task 5 shows it in the Extras note.
+  std::string doa2u_swap_problem_;
+  bool doa2u_swap_done_ = false;  // set once InstallSuitsAndColours has run the DOA2U swap step (or decided it has none)
   std::string suits_checksum_;              // suits::ImportChecksum, what this PC tells the other player; "" without an import
   std::shared_ptr<const doa4::afs::Overlay> title_spr_;  // spr.afs as the title word serves it (SetUpLabels goes on top)
   doa4::tweaks::ProtectFn protect_;
@@ -2432,6 +2436,17 @@ class DeadOrAlive4App : public rex::ReXApp {
         suits_swap_problem_ = why;
       }
     }
+    // The DOA2U one-pick import (one-pick spec 4.5): a finished import (N + its marker M) is put in place as
+    // costumes/doa2u here, in the lobby process outside a session, before InstallLobbyCostumes opens that folder.
+    if (!session && kind_ == doa4::colour_costumes::ProcessKind::kLobby) {
+      const std::string why = doa4::doa2u_import::CompleteSwapAtStart(
+          UserData(), [](const std::string& line) { REXLOG_INFO("[doa4][DOA2U] {}", line); });
+      if (!why.empty()) {
+        REXLOG_WARN("[doa4][DOA2U] the finished import could not be put in place: {}", why);
+        doa2u_swap_problem_ = why;  // Task 5 shows it in the Extras note
+      }
+    }
+    doa2u_swap_done_ = true;  // whatever the outcome (plan-check S3: a DOA2U Start waits for this)
     const SuitSession suit_state = session ? session_->suit_state : SuitSession::kNone;
     if (session) {
       REXLOG_INFO("[doa4][SUITS] session: the hand-off says swimsuits {}", doa4::np::rules::SuitSessionName(suit_state));

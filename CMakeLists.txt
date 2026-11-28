@@ -98,6 +98,9 @@ set(DEADORALIVE4_SOURCES
     src/doa4_doa2u_eyes.cpp
     # The DOA2U one-pick import's child-process runner (one-pick plan Task 3, doa4_doa2u_import_runner.cpp).
     src/doa4_doa2u_import_runner.cpp
+    # Its disc extract and the swap at start (one-pick plan Task 4, doa4_doa2u_import_disc.cpp, doa4_doa2u_import_swap.cpp).
+    src/doa4_doa2u_import_disc.cpp
+    src/doa4_doa2u_import_swap.cpp
     src/net/np_core.cpp
     src/net/np_exec.cpp
     src/net/np_gekko.cpp
