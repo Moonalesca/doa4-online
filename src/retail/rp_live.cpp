@@ -208,19 +208,21 @@ struct State {
   rpo::board_hold::HoldList board_holds;
   std::vector<uint32_t> board_failed;
   std::vector<uint32_t> board_kept;
-  // M1 B3 fix 1 (R332): one reference per CLAIMED hold of board_holds to its enumerator, keyed by the hold's overlapped
-  // (a claimed hold's overlapped is unique in the list: HoldList::Claim drops another hold on it), under overlapped_mu.
-  // Taken at the claim (EnumerateLater), moved out wherever the hold leaves the list (TakeBoardRef) and released only
-  // after overlapped_mu is released (a last release runs ~XObject, which frees the object's guest memory). While it
-  // lives the object's guest memory cannot be handed to another object, so the frame step's R327 check (handle and
-  // guest_object) cannot be fooled by a closed handle's slot and memory reused for a new enumerator. An unclaimed mark
-  // has none (a mark eviction or replace drops only unclaimed marks). At most kMaxHolds entries; reserved to that at
-  // the first claim, so adding one never allocates.
-  struct BoardRef {
-    uint32_t overlapped = 0;
-    rex::system::object_ref<rex::system::XEnumerator> enumerator;
-  };
-  std::vector<BoardRef> board_refs;
+  // M1 B3 Task 3b, R335/R336 (extends fix 1's R332): one reference per ENTRY of board_holds, mark or claim, to its
+  // enumerator, keyed by the entry's (handle, enumerator) pair (rpo_board_hold.h KeptRef; never by handle alone, never
+  // by overlapped: R336c), under overlapped_mu. Taken at the Mark (StatsEnum, from the enumerator it has just made); a
+  // claim PROMOTES the mark's reference (EnumerateLater takes none). Every lock section that changes the list runs
+  // rpo_board_hold.h ReleaseOrphans at its end (BoardRefsAtEnd, on every exit), which moves each reference whose entry
+  // has left (a replace, an eviction, a claim's replaced hold, Remove, DropMark) into that section's BoardOutRefs,
+  // released only after overlapped_mu is released (a last release runs ~XObject, which frees the object's guest
+  // memory). While it lives the object's guest memory cannot be handed to another object, so HoldList::Claim's match
+  // (handle and guest address) and the frame step's R327 check cannot be fooled by a closed handle's slot and memory
+  // reused for a new enumerator (R335: an unclaimed mark of a closed create claimed by another request). No
+  // handle-close hook drops a mark (R336f): an unclaimed mark of a closed create keeps its enumerator object (and its
+  // one item) alive until it is replaced, evicted or claimed and completed; the cost, at most kMaxHolds small objects
+  // for the process, is accepted. Reserved once to kMaxHolds + 1 (StatsEnum, before its first add); at every section end it holds at
+  // most kMaxHolds (one per entry).
+  std::vector<rpo::board_hold::KeptRef<rex::system::object_ref<rex::system::XEnumerator>>> board_refs;
 };
 constexpr size_t kMaxFailedMarks = 16;  // M1 B3: a few game objects' overlapped values
 State& St() {
@@ -674,23 +676,21 @@ bool HoldsBlock(const State& s, uint32_t block) {
   return false;
 }
 
-// M1 B3 fix 1 (R332): a claimed hold's enumerator reference (State::board_refs).
+// M1 B3 fix 1 (R332), Task 3b (R335/R336): an entry's enumerator reference (State::board_refs) and the fixed holder
+// (kMaxHolds, no allocation) of the references one lock section takes out of State.
 using EnumeratorRef = rex::system::object_ref<rex::system::XEnumerator>;
+using BoardOutRefs = rpo::board_hold::OutRefs<EnumeratorRef>;
 
-// The reference of the claimed hold on `overlapped`, moved out of State::board_refs (an empty one when there is none).
-// Under overlapped_mu, called where that hold leaves the list. Nothing here allocates or throws (a noexcept move and an
-// erase of noexcept-movable entries) and nothing is released here: the caller keeps the result in a local declared
-// BEFORE its lock_guard, so a last release (~XObject) runs after overlapped_mu is released.
-EnumeratorRef TakeBoardRef(State& s, uint32_t overlapped) {
-  for (auto it = s.board_refs.begin(); it != s.board_refs.end(); ++it) {
-    if (it->overlapped == overlapped) {
-      EnumeratorRef ref = std::move(it->enumerator);
-      s.board_refs.erase(it);
-      return ref;
-    }
-  }
-  return EnumeratorRef();
-}
+// Task 3b (R336e): declared right AFTER a section's overlapped_mu lock_guard, its destructor runs ReleaseOrphans at the
+// section's end on every exit (a return, the throw path) while the lock is still held, moving each reference whose
+// entry left the list into `out`; `out` is declared BEFORE the lock_guard, so its releases (a last one runs ~XObject)
+// come after overlapped_mu is released. ReleaseOrphans never allocates and never throws (noexcept moves of object_ref,
+// sdk-ro xobject.h:277-286; an in-place erase), so the destructor cannot throw.
+struct BoardRefsAtEnd {
+  State& s;
+  BoardOutRefs& out;
+  ~BoardRefsAtEnd() { rpo::board_hold::ReleaseOrphans(s.board_holds, s.board_refs, out); }
+};
 
 std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
   State& s = St();
@@ -719,7 +719,11 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
   std::optional<uint32_t> freed;  // R168, m4: the block of this handle pointer's create before last
   std::optional<rpo::board_hold::Hold> hold;  // M1 B3 (R314): this create's board hold, under BoardHoldsOn only
   bool freed_kept = false, mark_refused = false;  // M1 B3: for the lines after the locks
-  uint32_t mark_handle = 0;
+  uint32_t mark_handle = 0, mark_enumerator = 0;
+  // M1 B3 Task 3b (R336b): the hold's enumerator reference, copied from the enumerator made below and carried out of
+  // its block; declared before the overlapped_mu lock below, so a Mark that keeps nothing (refused, or not made) lets
+  // it go after that lock
+  EnumeratorRef hold_ref;
   if (check.code == stats_enum::kSuccess) {
     auto* ks = rex::system::kernel_state();
     uint32_t block = 0;
@@ -804,6 +808,7 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
                 if (ask.key) hold->key = *ask.key;
                 hold->began_ms = rpo::live::BoardNow();  // ONE CLOCK (rpo_live.h BoardNow)
                 hold->ready = !(rpo::board_hold::InAllowList(r, *rep.views) && ask.key && !page);
+                hold_ref = e;  // Task 3b (R336b): object_ref<XEnumerator> from e (xobject.h:269-275, noexcept)
               }
               std::memcpy(Host(block), reply.bytes.data(), reply.bytes.size());  // == size bytes
               std::memcpy(e->AppendItem(), reply.bytes.data(), reply.bytes.size());
@@ -826,6 +831,7 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
       rep.why = "internal error";
       rep.made.reset();
       hold.reset();  // M1 B3: nothing made, nothing held
+      hold_ref.reset();  // Task 3b (R336b): no hold, no reference (no lock is held here)
     }
     if (block != 0) ks->memory()->SystemHeapFree(block);  // not kept: nothing points into it
     // M1 B3 (R314): a create that waits wants its key FIRST, before the hold's first Decide (WantFirst clears an old
@@ -837,18 +843,37 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
         hold->want_refused = true;
       }
     }
-    if (hold) mark_handle = hold->handle;
+    if (hold) {
+      mark_handle = hold->handle;
+      mark_enumerator = hold->enumerator;
+    }
     // M1 B3: then, outside s.mu, under overlapped_mu, the mark (refused: the handle stays on the SDK's path), and the
     // create-before-last's block kept (not freed) while a hold still points at it (rp_enum.h BlockKeeper frees it at the
     // second create on the same handle pointer, which can come while a hold waits; the frame step frees it later)
     if (hold || (freed && BoardHoldsOn())) {
+      BoardOutRefs out;  // Task 3b (R336e): declared before the lock, so its releases come after it
       std::lock_guard<std::mutex> olock(s.overlapped_mu);
+      BoardRefsAtEnd at_end{s, out};
       if (hold) {
+        bool marked = false;
         try {
-          mark_refused = !s.board_holds.Mark(std::move(*hold));
+          s.board_refs.reserve(rpo::board_hold::kMaxHolds + 1);  // Task 3b: once; then the add below never allocates
+          marked = s.board_holds.Mark(std::move(*hold));
         } catch (...) {  // an allocation failure: not marked, today's path
-          mark_refused = true;
+          marked = false;
         }
+        // Task 3b (R336e): a replaced or evicted mark's reference (or one whose entry a throwing Mark erased) leaves
+        // first; then the kept set holds one reference per OTHER entry, at most kMaxHolds - 1, below the capacity
+        rpo::board_hold::ReleaseOrphans(s.board_holds, s.board_refs, out);
+        if (marked && s.board_refs.size() >= s.board_refs.capacity()) {  // never (see above): then not marked (R336a)
+          s.board_holds.DropMark(mark_handle);  // the new mark: Mark left no other unclaimed mark of this handle
+          marked = false;
+        }
+        if (marked) {  // R336b: the new mark's reference, within the capacity (a noexcept move: no allocation)
+          s.board_refs.push_back(
+              rpo::board_hold::KeptRef<EnumeratorRef>{mark_handle, mark_enumerator, std::move(hold_ref)});
+        }
+        mark_refused = !marked;
       }
       if (freed && HoldsBlock(s, *freed)) {
         freed_kept = true;  // set first: a push_back that throws leaves the block allocated, never freed under a hold
@@ -2251,12 +2276,14 @@ bool CancelHook(uint32_t overlapped) {
   //   boards: hold @<overlapped> cancelled after <ms> ms (download goes on)[ (overlapped not writable: not completed)]
   {
     std::optional<rpo::board_hold::Hold> held;
-    EnumeratorRef released;  // fix 1 (R332): declared before the lock, so its last release runs after it
+    // fix 1 (R332), Task 3b (R336e): the removed hold's reference lands here (BoardRefsAtEnd); declared before the
+    // lock, so its last release runs after it
+    BoardOutRefs released;
     {
       std::lock_guard<std::mutex> olock(s.overlapped_mu);
+      BoardRefsAtEnd at_end{s, released};
       held = s.board_holds.Remove(overlapped);  // fix 1 (F4): out of the list BEFORE the completion below
       if (held) {
-        released = TakeBoardRef(s, overlapped);
         auto* ks = rex::system::kernel_state();
         if (!ks || !Mapped(overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) {
           why = " (overlapped not writable: not completed)";
@@ -2362,32 +2389,23 @@ std::optional<uint32_t> EnumerateLater(uint32_t handle, uint32_t buffer, uint32_
   // fix 1 (R331): no hold is ever marked outside THE GATE (an offline start's creates), so such a call is the SDK's at
   // once, with no lock and no lookup (the gate does not change after the start: no claimed hold is left behind by this)
   if (!BoardHoldsOn()) return std::nullopt;
-  // fix 1 (R332): every reference this call looks up or takes out lives in these locals, declared before the lock, so a
-  // last release (~XObject) runs after overlapped_mu is released
-  EnumeratorRef e, released;
+  // fix 1 (R332), Task 3b (R336e): every reference this call looks up (e) or takes out of State (released, filled by
+  // BoardRefsAtEnd) lives in these locals, declared before the lock, so a last release (~XObject) runs after
+  // overlapped_mu is released. No allocation here any more: a claim takes no reference (below).
+  EnumeratorRef e;
+  BoardOutRefs released;
   std::lock_guard<std::mutex> olock(s.overlapped_mu);
+  BoardRefsAtEnd at_end{s, released};
+  // the lookup gives the guest address Claim matches on (the mark's own reference keeps that address the object's)
   e = ks->object_table()->LookupObject<rex::system::XEnumerator>(handle);
   if (!e) return std::nullopt;
-  try {
-    s.board_refs.reserve(rpo::board_hold::kMaxHolds);  // once; then the push_back below never allocates
-  } catch (...) {
-    return std::nullopt;  // an allocation failure never leaves through the hook: nothing claimed, the SDK's path
-  }
   switch (s.board_holds.Claim(handle, e->guest_object(), buffer, length, overlapped)) {
     case rpo::board_hold::ClaimResult::kClaimed: {
-      // R332: a claim on an overlapped another claimed hold had dropped that hold (HoldList::Claim, counted replaced):
-      // its reference leaves with it. Then this hold's own reference, taken here (no reference is kept for a hold
-      // that is removed at once because its overlapped is not writable).
-      released = TakeBoardRef(s, overlapped);
-      bool kept = Mapped(overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite);
-      if (kept) {
-        try {
-          s.board_refs.push_back(State::BoardRef{overlapped, EnumeratorRef(e)});  // within the reserved kMaxHolds
-        } catch (...) {
-          kept = false;  // not expected (at most kMaxHolds claimed holds); then as not writable: nothing held
-        }
-      }
-      if (!kept) {
+      // Task 3b (R336b): the claim PROMOTES the mark's reference (State::board_refs, taken at the Mark and keyed by
+      // handle and enumerator, which Claim leaves alone): none is taken here. A claim on an overlapped another claimed
+      // hold had dropped that hold (HoldList::Claim, counted replaced): its reference leaves through BoardRefsAtEnd,
+      // as does this hold's when it is removed at once because its overlapped is not writable.
+      if (!Mapped(overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) {
         s.board_holds.Remove(overlapped);
         return std::nullopt;
       }
@@ -2423,11 +2441,12 @@ std::optional<uint32_t> EnumerateLater(uint32_t handle, uint32_t buffer, uint32_
 //   that handle then gets 0x12, as on the SDK's path
 // each completion removes the hold in the same step under the lock (design 5.4: a cancel sees it pending or done). Fix 1
 // (F4): on every completion path every line is built and pushed, every scratch buffer allocated and the failed mark set
-// BEFORE the first guest write, and the hold's Remove and its reference's take (R332) follow the completion at once, with
-// nothing that can throw after the first guest write: a throw can never leave a completed hold listed, to be written
-// again by the next frame after the game saw its completion. Fix 1 (R332): every enumerator reference this step looks up
-// or takes out goes into `released` (reserved before the lock, so a push never allocates), released after the lock. Then
-// the kept blocks no hold points at any more are freed (with the lock released). Lines, written after the lock:
+// BEFORE the first guest write, and the hold's Remove follows the completion at once, with nothing that can throw after
+// the first guest write: a throw can never leave a completed hold listed, to be written again by the next frame after
+// the game saw its completion. Fix 1 (R332), Task 3b (R336e): every enumerator reference this step looks up goes into
+// `released` (reserved before the lock, so a push never allocates); every removed hold's own reference is moved by
+// BoardRefsAtEnd at phase B's end (the throw path included) into `out`; both are released after the lock. Then the kept
+// blocks no hold points at any more are freed (with the lock released). Lines, written after the lock:
 //   boards: hold @<overlapped> view 0x<8 hex> -> <ready|page <n> rows|own row|failed (<why>)>[ (top for around)] after
 //     <ms> ms
 //   boards: hold @<overlapped> view 0x<8 hex> -> <buffer 0 (0x57)|buffer short (length 0x<n> < size 0x<n>: 0x7a)|
@@ -2442,9 +2461,11 @@ void BoardStep() {
   if (!ks) return;
   std::vector<std::string> lines;
   std::vector<uint32_t> to_free;
-  // fix 1 (R332): the enumerator references phase B looks up or takes out, released when this function returns (after
-  // overlapped_mu, also on the catch's path: it lives outside the try)
+  // fix 1 (R332), Task 3b (R336e): the enumerator references phase B looks up (released, one per claimed hold) and the
+  // ones it takes out of State (out, filled by BoardRefsAtEnd), released when this function returns (after
+  // overlapped_mu, also on the catch's path: both live outside the try)
   std::vector<EnumeratorRef> released;
+  BoardOutRefs out;
   try {
     struct Seen {
       uint32_t overlapped = 0, handle = 0, results = 0, size = 0;
@@ -2480,9 +2501,10 @@ void BoardStep() {
                                                v.state.fresh->total, guest.rows);
       }
     }
-    released.reserve(2 * bh::kMaxHolds);  // R332: per claimed hold (at most kMaxHolds) its lookup and its reference
+    released.reserve(bh::kMaxHolds);  // R332, Task 3b: per claimed hold (at most kMaxHolds) its lookup only
     {  // Phase B: the decisions and the completions, each one step under the lock
       std::lock_guard<std::mutex> olock(s.overlapped_mu);
+      BoardRefsAtEnd at_end{s, out};  // Task 3b (R336e): each removed hold's reference into `out`, on every exit
       s.board_failed.reserve(kMaxFailedMarks);  // F4: MarkBoardFailed below then never allocates
       std::vector<uint32_t> claimed;
       for (const bh::Hold& h : s.board_holds.All()) {
@@ -2494,23 +2516,23 @@ void BoardStep() {
           if (x.enumerated && x.overlapped == ov) h = &x;
         }
         if (!h) continue;  // removed meanwhile
-        // R332: room for this hold's two pushes to `released` without an allocation (never short: at most kMaxHolds
-        // claimed holds); were it short, this hold and the rest wait for the next frame
-        if (released.size() + 2 > released.capacity()) break;
+        // R332, Task 3b: room for this hold's lookup in `released` without an allocation (never short: at most
+        // kMaxHolds claimed holds); were it short, this hold and the rest wait for the next frame
+        if (released.size() + 1 > released.capacity()) break;
         const uint32_t age = bh::AgeMs(now, h->began_ms);
         const std::string head = fmt::format("boards: hold @{} view 0x{:08X}", Hex8(ov), h->key.view);
         // R327: the handle closed (or its value reissued) since the claim: the game no longer polls this overlapped.
-        // Fix 1 (R332): the hold's own reference (State::board_refs) keeps its enumerator alive, so that object's guest
-        // memory (CreateNative's) cannot be freed and given to a new object: a closed handle whose slot and value were
+        // Fix 1 (R332), Task 3b (R336): the hold's own reference (State::board_refs, taken at its Mark and promoted by
+        // its claim, so it has lived since the create) keeps its enumerator alive, so that object's guest memory
+        // (CreateNative's) cannot be freed and given to a new object: a closed handle whose slot and value were
         // reissued to a new enumerator resolves here to a different guest_object, and handle plus guest_object is a
         // sound identity of the claimed enumerator (without the reference, a close and a new create of the same size
-        // could give back the same handle AND the same guest address: review F2).
+        // could give back the same handle AND the same guest address: review F2, R335).
         released.push_back(ks->object_table()->LookupObject<rex::system::XEnumerator>(h->handle));
         const EnumeratorRef& e = released.back();
         if (!e || e->guest_object() != h->enumerator) {
           lines.push_back(fmt::format("{} -> dropped (handle closed) after {} ms", head, age));
-          s.board_holds.Remove(ov);
-          released.push_back(TakeBoardRef(s, ov));
+          s.board_holds.Remove(ov);  // its reference leaves through BoardRefsAtEnd (Task 3b)
           continue;
         }
         const Seen* v = nullptr;
@@ -2554,7 +2576,8 @@ void BoardStep() {
         if (failed) what = "failed (" + why + ")";
         // Fix 1 (F4): first the path, from reads only (nothing written yet); then everything that allocates (the
         // lines, the scratch buffer, the failed mark); then the guest writes and the completion, and at once the hold's
-        // Remove and its reference's take (R332). Nothing after the first guest write allocates or throws.
+        // Remove (its reference leaves at the section's end: BoardRefsAtEnd, Task 3b). Nothing after the first guest
+        // write allocates or throws.
         enum class Path { kNoWrite /* removed, nothing written */, kFail, kNullBuffer, kShort, kServe };
         Path path = Path::kNoWrite;
         if (!Mapped(ov, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) {
@@ -2610,8 +2633,7 @@ void BoardStep() {
             break;
           }
         }
-        s.board_holds.Remove(ov);                 // at once (h points at a removed entry from here)
-        released.push_back(TakeBoardRef(s, ov));  // within the reserve checked above: no allocation
+        s.board_holds.Remove(ov);  // at once (h points at a removed entry from here); its reference: BoardRefsAtEnd
         if (block_kept) {
           if (const auto it = std::find(s.board_kept.begin(), s.board_kept.end(), results); it != s.board_kept.end()) {
             s.board_kept.erase(it);
@@ -2789,11 +2811,13 @@ bool BoardFailedTake(uint32_t overlapped) {
 void BoardDropHold(uint32_t overlapped) {
   State& s = St();
   std::optional<rpo::board_hold::Hold> gone;
-  EnumeratorRef released;  // fix 1 (R332): declared before the lock, so its last release runs after it
+  // fix 1 (R332), Task 3b (R336e): the removed hold's reference lands here (BoardRefsAtEnd); declared before the lock,
+  // so its last release runs after it
+  BoardOutRefs released;
   {
     std::lock_guard<std::mutex> olock(s.overlapped_mu);
+    BoardRefsAtEnd at_end{s, released};
     gone = s.board_holds.Remove(overlapped);  // no completion, nothing written into guest memory
-    if (gone) released = TakeBoardRef(s, overlapped);
   }
   if (!gone) return;
   rp::LogLine(fmt::format("boards: hold @{} dropped (reset) after {} ms", Hex8(overlapped),

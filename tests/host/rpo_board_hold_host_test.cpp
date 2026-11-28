@@ -11,6 +11,7 @@
 // Wrong versions each test excludes are named at the test.
 #include "../../src/retail/rpo_board_hold.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -426,6 +427,245 @@ void MarkOverClaimed() {
   CHECK(m.Claim(1, 0x50000000, 0x7000, 0x200, 0x9002) == bh::ClaimResult::kAgain);  // its new mark was dropped
 }
 
+// ---- M1 B3 Task 3b (R335/R336): ReleaseOrphans, the entries' enumerator references ----
+// The fake is a hypothesis about rp_live.cpp's object_ref<XEnumerator> (sdk-ro xobject.h:251-328): default-constructed
+// empty, move-only here (the real one copies only explicitly), a move leaves the source empty (release()), and a value
+// is RELEASED when its holder is destroyed or overwritten (the real ~object_ref / operator= Release). Every release of
+// a live id is recorded in g_released, so a run that destroys a reference instead of moving it out is seen.
+std::vector<int> g_released;
+struct FakeRef {
+  int id = 0;
+  FakeRef() = default;
+  explicit FakeRef(int i) : id(i) {}
+  FakeRef(FakeRef&& o) noexcept : id(o.id) { o.id = 0; }
+  FakeRef& operator=(FakeRef&& o) noexcept {
+    if (this != &o) {
+      if (id != 0) g_released.push_back(id);
+      id = o.id;
+      o.id = 0;
+    }
+    return *this;
+  }
+  FakeRef(const FakeRef&) = delete;
+  FakeRef& operator=(const FakeRef&) = delete;
+  ~FakeRef() {
+    if (id != 0) g_released.push_back(id);
+  }
+};
+using Kept = std::vector<bh::KeptRef<FakeRef>>;
+using Out = bh::OutRefs<FakeRef>;
+
+// As rp_live.cpp's State reserves it (kMaxHolds + 1, R336e).
+Kept NewKept() {
+  Kept k;
+  k.reserve(bh::kMaxHolds + 1);
+  return k;
+}
+void Keep(Kept& k, uint32_t handle, uint32_t enumerator, int id) {
+  bh::KeptRef<FakeRef> r;
+  r.handle = handle;
+  r.enumerator = enumerator;
+  r.ref = FakeRef(id);
+  k.push_back(std::move(r));
+}
+std::vector<int> Ids(const Kept& k) {
+  std::vector<int> v;
+  for (const auto& r : k) v.push_back(r.ref.id);
+  return v;
+}
+std::vector<int> OutIds(const Out& o) {
+  std::vector<int> v;
+  for (size_t i = 0; i < o.count && i < o.refs.size(); ++i) v.push_back(o.refs[i].id);
+  return v;
+}
+// One run of the template, with the checks every run owes: nothing released inside it (a reference leaves only into
+// `out`), `out` never full (R336d: orphans <= kept.size() <= kMaxHolds), nothing allocated (kept's buffer unchanged).
+void Run(const bh::HoldList& l, Kept& k, Out& o) {
+  const size_t before = k.size(), out_before = o.count;
+  const auto* data = k.data();
+  const size_t cap = k.capacity();
+  const size_t released = g_released.size();
+  CHECK(before <= bh::kMaxHolds);
+  bh::ReleaseOrphans(l, k, o);
+  CHECK(g_released.size() == released);
+  CHECK(o.count - out_before <= before && o.count < bh::kMaxHolds);
+  CHECK(k.size() + (o.count - out_before) == before);
+  CHECK(k.data() == data && k.capacity() == cap);
+}
+uint32_t Claimed(bh::HoldList& l, uint32_t handle, uint32_t enumerator, uint32_t overlapped) {
+  return l.Claim(handle, enumerator, 0x7000, 0x200, overlapped) == bh::ClaimResult::kClaimed ? 1u : 0u;
+}
+
+// Row 1: a Mark replace on the same handle with a NEW enumerator (4/A, then 4/B): A's reference out, B's kept, in
+// StatsEnum's order (the run after the Mark, then the new mark's add). Wrong: keyed by handle alone (A kept for B).
+void OrphanMarkReplace() {
+  g_test = "OrphanMarkReplace";
+  g_released.clear();
+  {
+    bh::HoldList l;
+    Kept k = NewKept();
+    Out o;
+    CHECK(l.Mark(Marked(4, 0xA000)));
+    Keep(k, 4, 0xA000, 1);
+    CHECK(l.Mark(Marked(4, 0xB000)) && l.All().size() == 1);
+    Run(l, k, o);
+    Keep(k, 4, 0xB000, 2);
+    CHECK(OutIds(o) == std::vector<int>{1} && o.count == 1);
+    CHECK(Ids(k) == std::vector<int>{2});
+  }
+  std::sort(g_released.begin(), g_released.end());
+  CHECK(g_released == (std::vector<int>{1, 2}));  // each released exactly once, at the scope's end (never twice)
+}
+
+// Row 2: eviction when full. The OLDEST entry is claimed, the oldest UNCLAIMED mark is second: the second's reference
+// out, the claimed oldest's and every other claim's kept. Wrong: every claimed entry's reference out (m4), or none.
+void OrphanEviction() {
+  g_test = "OrphanEviction";
+  g_released.clear();
+  bh::HoldList l;
+  Kept k = NewKept();
+  Out o;
+  for (uint32_t i = 1; i <= 8; ++i) {
+    CHECK(l.Mark(Marked(i, 0x100 * i)));
+    Keep(k, i, 0x100 * i, int(i));
+  }
+  CHECK(Claimed(l, 1, 0x100, 0x9001) + Claimed(l, 3, 0x300, 0x9003) + Claimed(l, 4, 0x400, 0x9004) == 3);
+  CHECK(l.All().size() == bh::kMaxHolds);
+  CHECK(l.Mark(Marked(9, 0x900)) && l.counters().marks_dropped == 1);
+  Run(l, k, o);
+  Keep(k, 9, 0x900, 9);
+  CHECK(OutIds(o) == std::vector<int>{2});
+  CHECK(Ids(k) == (std::vector<int>{1, 3, 4, 5, 6, 7, 8, 9}));
+  CHECK(k.size() <= bh::kMaxHolds && l.All().size() == bh::kMaxHolds);
+}
+
+// Row 3: a claim PROMOTES the mark's reference: nothing out, the reference still kept. Wrong: a claimed entry's
+// reference treated as an orphan (m4).
+void OrphanClaimPromotes() {
+  g_test = "OrphanClaimPromotes";
+  g_released.clear();
+  bh::HoldList l;
+  Kept k = NewKept();
+  Out o;
+  CHECK(l.Mark(Marked(5, 0xC000)));
+  Keep(k, 5, 0xC000, 1);
+  CHECK(Claimed(l, 5, 0xC000, 0x9100) == 1);
+  Run(l, k, o);
+  CHECK(o.count == 0 && Ids(k) == std::vector<int>{1});
+}
+
+// Row 4: a claim on an overlapped another claimed hold has drops that hold (counted replaced): its reference out, the
+// new claim's kept. Wrong: never moved out (m3), or the new claim's moved out too (m4).
+void OrphanClaimReplaces() {
+  g_test = "OrphanClaimReplaces";
+  g_released.clear();
+  bh::HoldList l;
+  Kept k = NewKept();
+  Out o;
+  CHECK(l.Mark(Marked(1, 0xA000)) && Claimed(l, 1, 0xA000, 0x9000) == 1);
+  Keep(k, 1, 0xA000, 1);
+  CHECK(l.Mark(Marked(2, 0xB000)));
+  Keep(k, 2, 0xB000, 2);
+  CHECK(Claimed(l, 2, 0xB000, 0x9000) == 1 && l.counters().replaced == 1 && l.All().size() == 1);
+  Run(l, k, o);
+  CHECK(OutIds(o) == std::vector<int>{1});
+  CHECK(Ids(k) == std::vector<int>{2});
+}
+
+// Row 5: Remove(overlapped) on the R326 shape, a claimed (H, A) beside an unclaimed (H, B): A's reference out, B's
+// kept. Wrong: keyed by handle alone (A matches B's entry and stays: m1).
+void OrphanRemoveBesideMark() {
+  g_test = "OrphanRemoveBesideMark";
+  g_released.clear();
+  bh::HoldList l;
+  Kept k = NewKept();
+  Out o;
+  CHECK(l.Mark(Marked(7, 0xA000)) && Claimed(l, 7, 0xA000, 0x9200) == 1);
+  Keep(k, 7, 0xA000, 1);
+  CHECK(l.Mark(Marked(7, 0xB000)) && l.All().size() == 2);  // R326: beside the claimed hold
+  Keep(k, 7, 0xB000, 2);
+  const std::optional<bh::Hold> got = l.Remove(0x9200);
+  CHECK(got && got->enumerator == 0xA000 && l.All().size() == 1);
+  Run(l, k, o);
+  CHECK(OutIds(o) == std::vector<int>{1});
+  CHECK(Ids(k) == std::vector<int>{2});
+}
+
+// Row 6: DropMark(handle): its reference out, another mark's kept. Wrong: never moved out (m3).
+void OrphanDropMark() {
+  g_test = "OrphanDropMark";
+  g_released.clear();
+  bh::HoldList l;
+  Kept k = NewKept();
+  Out o;
+  CHECK(l.Mark(Marked(3, 0xD000)) && l.Mark(Marked(6, 0xE000)));
+  Keep(k, 3, 0xD000, 1);
+  Keep(k, 6, 0xE000, 2);
+  l.DropMark(3);
+  CHECK(l.All().size() == 1);
+  Run(l, k, o);
+  CHECK(OutIds(o) == std::vector<int>{1});
+  CHECK(Ids(k) == std::vector<int>{2});
+}
+
+// Row 7: a Mark refused (every entry claimed): nothing out, the kept set unchanged (StatsEnum keeps no reference for a
+// refused Mark). Wrong: claimed entries' references out (m4).
+void OrphanMarkRefused() {
+  g_test = "OrphanMarkRefused";
+  g_released.clear();
+  bh::HoldList l;
+  Kept k = NewKept();
+  Out o;
+  uint32_t claimed = 0;
+  for (uint32_t i = 1; i <= 8; ++i) {
+    CHECK(l.Mark(Marked(i, 0x100 * i)));
+    Keep(k, i, 0x100 * i, int(i));
+    claimed += Claimed(l, i, 0x100 * i, 0x9000 + i);
+  }
+  CHECK(claimed == 8);
+  CHECK(!l.Mark(Marked(9, 0x900)) && l.counters().marks_refused == 1);
+  Run(l, k, o);
+  CHECK(o.count == 0);
+  CHECK(Ids(k) == (std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8}));
+}
+
+// Row 8: order and the in-place erase. P, Q, R kept and Q orphaned: P and R stay in order in the same buffer (Run
+// checks kept.data(): a version that builds a new vector and assigns it fails), `out` holds exactly Q, count 1.
+void OrphanOrderInPlace() {
+  g_test = "OrphanOrderInPlace";
+  g_released.clear();
+  bh::HoldList l;
+  Kept k = NewKept();
+  Out o;
+  CHECK(l.Mark(Marked(1, 0xA000)) && l.Mark(Marked(2, 0xB000)) && l.Mark(Marked(3, 0xC000)));
+  Keep(k, 1, 0xA000, 11);  // P
+  Keep(k, 2, 0xB000, 12);  // Q
+  Keep(k, 3, 0xC000, 13);  // R
+  l.DropMark(2);
+  Run(l, k, o);
+  CHECK(Ids(k) == (std::vector<int>{11, 13}));
+  CHECK(o.count == 1 && o.refs[0].id == 12 && o.refs[1].id == 0);
+}
+
+// Row 9 (the out-full arm, a state the wiring cannot reach: R336d): with `out` already full, an orphan stays in `kept`
+// and nothing is released or overwritten. Wrong: the orphan written past the array, or released in place.
+void OrphanOutFull() {
+  g_test = "OrphanOutFull";
+  g_released.clear();
+  bh::HoldList l;
+  Kept k = NewKept();
+  Out o;
+  for (size_t i = 0; i < o.refs.size(); ++i) o.refs[i] = FakeRef(100 + int(i));
+  o.count = o.refs.size();
+  CHECK(l.Mark(Marked(1, 0xA000)));
+  Keep(k, 1, 0xA000, 1);
+  Keep(k, 2, 0xB000, 2);  // no entry: an orphan
+  const size_t released = g_released.size();
+  bh::ReleaseOrphans(l, k, o);
+  CHECK(g_released.size() == released && o.count == bh::kMaxHolds && o.refs[0].id == 100 && o.refs[7].id == 107);
+  CHECK(Ids(k) == (std::vector<int>{1, 2}));
+}
+
 }  // namespace
 
 int main() {
@@ -454,6 +694,15 @@ int main() {
   MarkNeverClaimed();
   FullOfClaims();
   MarkOverClaimed();
+  OrphanMarkReplace();
+  OrphanEviction();
+  OrphanClaimPromotes();
+  OrphanClaimReplaces();
+  OrphanRemoveBesideMark();
+  OrphanDropMark();
+  OrphanMarkRefused();
+  OrphanOrderInPlace();
+  OrphanOutFull();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

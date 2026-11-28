@@ -225,4 +225,49 @@ class HoldList {
   HoldCounters counters_;
 };
 
+// M1 B3 Task 3b (R335/R336): THE ENUMERATOR REFERENCES of the list's entries, kept by the owner beside its HoldList
+// under the same lock. Every entry, mark or claim, has exactly one, keyed by the entry's pair (handle, enumerator):
+// while a reference lives its object's guest address cannot be given to another object, so the pair names one entry (a
+// handle key alone confuses a replace on the same handle and a claimed (H, A) beside a new mark (H, B), R326; R336c).
+// Ref is the owner's reference type (rp_live.cpp: an SDK object_ref; the host test: a fake); no SDK type is named here.
+template <class Ref>
+struct KeptRef {
+  uint32_t handle = 0, enumerator = 0;  // the entry's Hold::handle and Hold::enumerator
+  Ref ref;
+};
+
+// The references a lock section took out of the kept set: a FIXED capacity of kMaxHolds (no allocation), released when
+// the holder is destroyed, which the owner declares BEFORE its lock_guard so a last release runs after the lock.
+template <class Ref>
+struct OutRefs {
+  std::array<Ref, kMaxHolds> refs{};
+  size_t count = 0;
+};
+
+// Moves into `out` every kept reference whose (handle, enumerator) matches no entry of `list` (its entry left by a
+// replace, an eviction, a Claim's replaced hold, Remove or DropMark), keeping the rest in their order, erased in place.
+// It never allocates and never throws for a noexcept-movable Ref, and has no capacity precondition: run at a section's
+// end, the orphans are at most kept.size() <= kMaxHolds. Were `out` full, an orphan would stay in `kept` (moved out by
+// a later run), never released here.
+template <class Ref>
+void ReleaseOrphans(const HoldList& list, std::vector<KeptRef<Ref>>& kept, OutRefs<Ref>& out) {
+  size_t w = 0;  // the next kept slot: entries [0, w) are the references kept so far, in their order
+  for (size_t r = 0; r < kept.size(); ++r) {
+    bool listed = false;
+    for (const Hold& h : list.All()) {
+      if (h.handle == kept[r].handle && h.enumerator == kept[r].enumerator) {
+        listed = true;
+        break;
+      }
+    }
+    if (!listed && out.count < out.refs.size()) {
+      out.refs[out.count++] = std::move(kept[r].ref);
+      continue;
+    }
+    if (w != r) kept[w] = std::move(kept[r]);
+    ++w;
+  }
+  kept.erase(kept.begin() + std::ptrdiff_t(w), kept.end());  // moved-from (empty) tails only: nothing released
+}
+
 }  // namespace doa4::rpo::board_hold
