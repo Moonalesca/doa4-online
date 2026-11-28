@@ -180,6 +180,33 @@ void P2StalePushPops() {
   CHECK(f.Before(3, kO, 0) == Act::kNone);  // reset: no second pop
 }
 
+// R342 (fix 1, F6): the pop is called only while the game's message text still shows ours; the latch clears either way.
+// Excludes "pop without the check" and "latch kept when the text is gone" (a pop on a later frame).
+void P2PopOnlyWhileShown() {
+  g_test = "P2PopOnlyWhileShown";
+  ui::FailText f;  // ours still up at the leaving frame: pop
+  f.Took(true);
+  CHECK(f.Pushed(true));
+  CHECK(f.Before(5, 0, 1) == Act::kPop);
+  CHECK(f.Release(true));
+  CHECK(!f.pushed() && !f.taken());
+  ui::FailText g;  // replaced or removed by the game: no pop, latch cleared, no pop later
+  g.Took(true);
+  CHECK(g.Pushed(true));
+  CHECK(g.Before(5, 0, 1) == Act::kPop);
+  CHECK(!g.Release(false));
+  CHECK(!g.pushed() && !g.taken());
+  CHECK(g.Before(5, 0, 0) == Act::kNone);
+  CHECK(g.Before(6, 0, 0) == Act::kNone);
+  ui::FailText h;  // F1's stale case with the text replaced: no pop, then this frame's take
+  h.Took(true);
+  CHECK(h.Pushed(true));
+  CHECK(h.Before(4, kO, 0) == Act::kPop);
+  CHECK(!h.Release(false));
+  CHECK(h.Before(4, kO, 0) == Act::kTake);
+  CHECK(h.Before(3, kO, 0) == Act::kNone);
+}
+
 // State 5 with O already null and no take: nothing (a "read O in state 5" version never takes, so the row above kills
 // it; this one kills a version that takes in state 5 with a request still there).
 void P2NothingInStateFive() {
@@ -279,6 +306,7 @@ int main() {
   P2NoSecondTakeWhileTaken();
   P2RefusedPush();
   P2StalePushPops();
+  P2PopOnlyWhileShown();
   P2NothingInStateFive();
   P2NoTakeNothing();
   P2PopOnlyAfterPush();

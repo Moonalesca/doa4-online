@@ -233,8 +233,12 @@ REX_HOOK_RAW(sub_824BF090) {
     if (request && count) {
       ui::FailText::Act act = g_fail.Before(*state, *request, *count);
       if (act == ui::FailText::Act::kPop) {
-        Pop(ctx, base);
-        g_fail.Popped();
+        // R342 (F6): pop only while the game's message text still shows ours (the state-5 pop and F1's stale pop alike)
+        if (g_fail.Release(TextShown(FailureText()))) {
+          Pop(ctx, base);
+        } else {
+          Evidence("failure text gone", g_fail_overlapped);
+        }
         act = g_fail.Before(*state, *request, *count);  // never kPop again: nothing is pushed now
       }
       if (act == ui::FailText::Act::kTake && FailureText() != 0) {

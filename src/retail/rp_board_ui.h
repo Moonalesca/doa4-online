@@ -142,6 +142,14 @@ class FailText {
     return accepted;
   }
   constexpr void Popped() { taken_ = pushed_ = false; }
+  // R342 (fix 1, F6): on kPop the hook reads the game's message text back (kMessageText) first. `still_shown` = it still
+  // equals our block. Returns whether to call the pop: only while our text is still up (the game's own pop, e.g.
+  // sub_823E70E0 state 8's button pop, recomp.9.cpp:753-760, or a later push may have removed or replaced it; then the
+  // hook writes "failure text gone"). Our latch clears either way.
+  constexpr bool Release(bool still_shown) {
+    Popped();
+    return still_shown;
+  }
   constexpr bool taken() const { return taken_; }
   constexpr bool pushed() const { return pushed_; }
 
