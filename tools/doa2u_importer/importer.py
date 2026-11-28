@@ -678,35 +678,51 @@ class _Run:
             self.say("warning: the plans folder %s could not be removed (%s)" % (self.plans_folder, e))
 
     def sweep(self):
-        """Spec 4.7c, fix round 1's I3 ruling (amends R3); run only at the end of a ready --from-game run (after M):
-        - the conversion cache (the default <ud>/costumes_work/doa2u-cache, and this run's cache when it lies inside
-          costumes_work): everything except each route folder's conversion-report.json, this run's failed attempts
-          and earlier runs' leftovers included (the import report keeps each failure's reason);
+        """Spec 4.7c, fix round 1's I3 ruling (amends R3) and fix round 2's rulings; run only at the end of a ready
+        --from-game run (after M):
+        - the conversion cache: the only root is <ud>/costumes_work/doa2u-cache (round 2, Open 1). Everything in it
+          goes except each route folder's conversion-report.json, this run's failed attempts and earlier runs'
+          leftovers included (the import report keeps each failure's reason). A --cache that resolves to that folder
+          or lies strictly under it is swept as part of it; any other --cache is not swept (one plain line);
         - the reuse store: every .tmp-* folder, and, when reuse was on this run, every entry whose key this run neither
           used nor created (the store holds only the current set; with reuse off nothing there is judged stale);
-        - each removal retries a brief hold (reuse.remove_path); one that still fails is one plain warning line and
-          never fails the run. A --cache outside costumes_work is not swept (one plain line): it is not ours alone."""
-        roots = []
-        for root in (os.path.join(self.work, "doa2u-cache"), self.cache):
-            if _inside(root, self.work) and os.path.isdir(root) and \
-                    os.path.normcase(os.path.abspath(root)) not in [os.path.normcase(os.path.abspath(r)) for r in roots]:
-                roots.append(root)
-        if not _inside(self.cache, self.work):
-            self.say("the conversion cache %s lies outside %s: not swept" % (self.cache, self.work))
+        - no junction or symbolic link is followed (round 2, Minor 6): a root, route folder or store that is one is not
+          entered; a child that is one is left in place; one plain line each. Deeper down, shutil.rmtree does not
+          follow junctions on Windows either (Python 3.8+);
+        - a listing that fails (round 2, Minor 3) or a removal that still fails after reuse.remove_path's retries is
+          one plain warning line and never fails the run."""
+        default = os.path.join(self.work, "doa2u-cache")
+        real_default = os.path.normcase(os.path.realpath(default))
+        real_cache = os.path.normcase(os.path.realpath(self.cache))
+        if real_cache != real_default and not real_cache.startswith(real_default.rstrip(os.sep) + os.sep):
+            self.say("the conversion cache %s is not swept (the sweep's only root is %s)" % (self.cache, default))
         targets = []
-        for root in roots:
-            for name in sorted(os.listdir(root)):
-                path = os.path.join(root, name)
-                if name in split.ROUTES and os.path.isdir(path) and not os.path.islink(path):
-                    targets += [os.path.join(path, n) for n in sorted(os.listdir(path)) if n != "conversion-report.json"]
+
+        def children(folder, keep=()):
+            for name in self._sweep_list(folder):
+                path = os.path.join(folder, name)
+                if name in keep:
+                    continue
+                if reuse.is_link_or_junction(path):
+                    self.say("left in place: %s is a junction or link (never followed)" % path)
+                    continue
+                yield name, path
+        if reuse.is_link_or_junction(default):
+            self.say("the conversion cache %s is a junction or link: not entered or emptied" % default)
+        elif os.path.isdir(default):
+            for name, path in children(default):
+                if name in split.ROUTES and os.path.isdir(path):
+                    targets += [child for _, child in children(path, keep=("conversion-report.json",))]
                 else:
                     targets.append(path)
         store = os.path.join(self.work, REUSE_DIR)
-        if os.path.isdir(store):
+        if reuse.is_link_or_junction(store):
+            self.say("the reuse store %s is a junction or link: not entered or emptied" % store)
+        elif os.path.isdir(store):
             used = {e["key"] for r in self.reports.values() for e in r["recipes"] if e.get("reused") or e.get("stored")}
             reuse_on = self.reuse_state == store
-            targets += [os.path.join(store, n) for n in sorted(os.listdir(store))
-                        if n.startswith(".tmp-") or (reuse_on and n not in used)]
+            targets += [path for name, path in children(store)
+                        if name.startswith(".tmp-") or (reuse_on and name not in used)]
         removed = failed = 0
         for path in targets:
             try:
@@ -716,6 +732,14 @@ class _Run:
                 failed += 1
                 self.say("warning: %s could not be removed (%s)" % (path, x))
         self.swept = {"removed": removed, "failed": failed}
+
+    def _sweep_list(self, folder):
+        """The sorted names in `folder`, or none with one warning line when it cannot be listed (never a refusal)."""
+        try:
+            return sorted(os.listdir(folder))
+        except OSError as e:
+            self.say("warning: %s could not be listed (%s)" % (folder, e))
+            return []
 
     def reused_count(self):
         return sum(1 for r in self.reports.values() for e in r["recipes"] if e.get("reused"))

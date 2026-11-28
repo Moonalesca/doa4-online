@@ -19,6 +19,7 @@ import functools
 import hashlib
 import importlib.util
 import inspect
+import io
 import json
 import os
 import sys
@@ -720,6 +721,90 @@ class ImportReuseTests(ir.FromGameCase):
         n1 = self.calls()
         r2 = self.run_fg(self.fn(), clock=ir.T2)
         self.assertEqual((self.calls(), r2["reused"]), (n1, n1))
+        # fix round 2 (Open 2): a fully reused ready run keeps every entry it used, and the next run reuses them all
+        self.assertEqual(sorted(os.listdir(self.store_root)), sorted(keys))
+        r3 = self.run_fg(self.fn(), clock=T3)
+        self.assertEqual((self.calls(), r3["reused"]), (n1, n1))
+        self.assertEqual(sorted(os.listdir(self.store_root)), sorted(keys))
+
+    def ud_state(self):
+        """N, M, the store and a sentinel folder beside them, as (path, listing or bytes)."""
+        out = {}
+        for rel in ("costumes_work/doa2u.new", "costumes_work/doa2u-reuse", "costumes_work/other-tool"):
+            out[rel] = listing(self.p(*rel.split("/")))
+        out["costumes_work/doa2u.ready"] = read(self.M)
+        return out
+
+    def test_cache_beside_the_default_not_swept(self):
+        """Fix round 2 (Open 1 ruling): the sweep's only root is <ud>/costumes_work/doa2u-cache. A --cache of
+        costumes_work itself, or of another folder inside it, is not swept (one plain line): N, M, the store and a
+        sentinel folder beside them stay (the store exactly as it was: every entry was used). The default cache is
+        still swept on the same run (the root is always the default)."""
+        for name, rel in (("costumes_work itself", "costumes_work"), ("another folder", "costumes_work/elsewhere")):
+            with self.subTest(name):
+                shutil.rmtree(self.ud)                     # each row starts from its own ground (#1023)
+                os.makedirs(self.ud)
+                self.out = io.StringIO()
+                cache = self.p(*rel.split("/"))
+                self.run_fg(self.fn())                     # a ready run first: N, M and the store exist
+                put(self.p("costumes_work", "other-tool", "keep.txt"), b"another tool's file")
+                for x in self.LEFTOVERS:
+                    if "doa2u-cache" in x:
+                        put(self.p(*x.split("/")), b"left by an earlier run")
+                before = self.ud_state()
+                self.out = io.StringIO()
+                r = self.run_fg(self.fn(), clock=ir.T2, cache=cache)
+                self.assertEqual((r["result"], r["reused"]), ("ready", self.conversions(r)))
+                after = self.ud_state()
+                self.assertEqual(after["costumes_work/other-tool"], ["keep.txt"])
+                self.assertTrue(os.path.isfile(os.path.join(self.N, "manifest.txt")))
+                self.assertTrue(os.path.isfile(self.M))
+                self.assertEqual(after["costumes_work/doa2u-reuse"], before["costumes_work/doa2u-reuse"])
+                self.assertEqual(self.out.getvalue().count("the conversion cache %s is not swept" % cache), 1)
+                self.assertEqual([x for x in self.present() if "doa2u-cache" in x], [])     # the default: swept
+
+    def test_sweep_listdir_error_is_a_warning(self):
+        """Fix round 2 (Minor 3): a listing that fails (the store here) is one warning line; the run ends ready and the
+        cache is still swept."""
+        self.plant_leftovers()
+        real, store = os.listdir, nc(self.store_root)
+
+        def listdir(path="."):
+            if nc(path) == store:
+                raise PermissionError(13, "Access is denied", path)
+            return real(path)
+        with mock.patch.object(importer.os, "listdir", listdir):
+            r = self.run_fg(self.fn())
+        self.assertEqual(r["result"], "ready")
+        self.assertEqual(self.out.getvalue().count("warning: %s could not be listed" % self.store_root), 1)
+        self.assertEqual([x for x in self.present() if "doa2u-cache" in x], [])
+        self.assertTrue(os.path.isdir(self.p("costumes_work", "doa2u-reuse", self.STALE)))
+
+    @unittest.skipUnless(os.name == "nt", "directory junctions are Windows only")
+    def test_sweep_never_follows_a_junction(self):
+        """Fix round 2 (Minor 6 ruling): a junction as the cache root is not entered or emptied; a junction as a child
+        of a route folder is left in place; their targets' sentinel files survive; one plain line each."""
+        import _winapi
+        target = os.path.join(self.tmp, "elsewhere")
+        sentinel = put(os.path.join(target, "editor", "old-1-0badf00d", "sentinel.txt"), b"another tree")
+        os.makedirs(self.p("costumes_work"))
+        _winapi.CreateJunction(target, self.cache)                  # the default cache is a junction
+        r = self.run_fg(self.fn())
+        self.assertEqual(r["result"], "ready")
+        self.assertTrue(os.path.isfile(sentinel))
+        self.assertEqual(self.out.getvalue().count("the conversion cache %s is a junction or link" % self.cache), 1)
+        os.rmdir(self.cache)                                       # removes the junction only
+        self.assertTrue(os.path.isfile(sentinel))
+        self.out = io.StringIO()
+        self.plant_leftovers()
+        child = self.p("costumes_work", "doa2u-cache", "editor", "linked-1-abcdef01")
+        _winapi.CreateJunction(target, child)
+        r = self.run_fg(self.fn(), clock=ir.T2)
+        self.assertEqual(r["result"], "ready")
+        self.assertTrue(os.path.isfile(sentinel))
+        self.assertTrue(os.path.lexists(child))
+        self.assertEqual(self.out.getvalue().count("left in place: %s is a junction or link" % child), 1)
+        self.assertEqual([x for x in self.present() if "doa2u-cache" in x], [])
 
     def test_non_ready_run_sweeps_nothing(self):
         """Fix round 1 (I3 ruling): a run that does not end ready (refused before converting, no outfit survived, the
@@ -766,7 +851,7 @@ class ImportReuseTests(ir.FromGameCase):
         self.assertEqual(r["result"], "ready")
         self.assertTrue(os.path.isfile(old))
         self.assertTrue(any(n.startswith("tin01-") for n in os.listdir(os.path.join(outside, "editor"))))
-        self.assertEqual(self.out.getvalue().count("the conversion cache %s lies outside" % outside), 1)
+        self.assertEqual(self.out.getvalue().count("the conversion cache %s is not swept" % outside), 1)
         self.assertEqual([rel for rel in self.present() if "doa2u-cache" in rel], [])
 
     def test_sweep_tolerates_a_held_file(self):

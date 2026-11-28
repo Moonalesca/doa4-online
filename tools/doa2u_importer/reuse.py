@@ -67,6 +67,24 @@ def _rename_folder(src, dst):
             time.sleep(RENAME_WAIT)
 
 
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400    # winnt.h: junctions, symbolic links and other reparse points
+
+
+def is_link_or_junction(path):
+    """True for a symbolic link, a directory junction or any other Windows reparse point (fix round 2, Minor 6): the
+    sweep never enters or follows one. os.path.isjunction exists from Python 3.12; the lstat attribute covers older."""
+    if os.path.islink(path):
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None and isjunction(path):
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def remove_path(path):
     """Remove a file or a folder tree (fix round 1: the sweep's and put's removals). On Windows a PermissionError is
     tried again for about 5 s (RENAME_TRIES x RENAME_WAIT), the policy of _rename_folder and importer._rename: a scanner
@@ -115,8 +133,9 @@ def engine_fingerprint(engine_dir):
 
 
 def input_pins(xbe, game_dir, afs_folder):
-    """{name: {size, sha256}} of the xbe, default.xex, chrtwo.afs and the three DOA2U AFS files; names, not paths, so a
-    moved folder keeps its entries. OSError when one cannot be read."""
+    """{name: {size, sha256}} of the restored DOA2U xbe, the DOA4 folder's default.xex, chrone.afs, chrtwo.afs and
+    chrthree.afs (GAME_FILES), and the DOA2U datadvd.afs, datahdd.afs and datahdd2.afs (sources.AFS_FILES); names, not
+    paths, so a moved folder keeps its entries. OSError when one cannot be read."""
     out = {"xbe": _pin(xbe)}
     for name in GAME_FILES:
         out[name] = _pin(os.path.join(game_dir, name))
