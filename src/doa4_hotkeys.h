@@ -1,0 +1,100 @@
+// The Esc menu's Hotkeys table, apart from the app: which key each hotkey row holds, how an assignment swaps keys
+// across the Hotkeys and Keyboard (keyboard-as-controller) tables, the two resets, the saved values the app applies
+// again after the SDK's binds load, and the texts that show a hotkey's key. No SDK, no ImGui; host-tested
+// (tests/host/hotkeys_host_test.cpp).
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace doa4::hotkeys {
+
+struct Hotkey {
+  const char* cvar;
+  const char* label;
+  const char* default_key;
+};
+
+// The rows in the menu's order. kMenu, kFullscreen, kPhoto, kFps and kNetStats name the rows other code reads.
+extern const std::array<Hotkey, 10> kHotkeys;
+constexpr size_t kMenu = 0, kFullscreen = 1, kPhoto = 2, kFps = 3, kNetStats = 4;
+
+// The mouse names of the SDK's kKeyNames (src/ui/keybinds.cpp): "LMB", "RMB", "MMB". Binds fire on key events only.
+bool IsMouseKey(std::string_view key);
+
+enum class Table { kKeyboard, kHotkeys };
+struct RowRef {
+  Table table;
+  size_t row;
+  friend bool operator==(const RowRef&, const RowRef&) = default;
+};
+
+struct Tables {
+  std::vector<std::string> keyboard_keys, keyboard_labels;  // the menu's kKeyRows order
+  std::vector<std::string> hotkey_keys;                     // kHotkeys order
+  // Whether two key names are one key (the SDK's "NumpadEnter" is "Return"). The app passes ParseVirtualKey(a) ==
+  // ParseVirtualKey(b) for non-empty names and string equality otherwise. Empty: string equality.
+  std::function<bool(std::string_view, std::string_view)> same_key;
+};
+
+struct Change {
+  RowRef row;
+  std::string key;  // "" = (none)
+  friend bool operator==(const Change&, const Change&) = default;
+};
+
+// changes: in the order to apply (Keyboard rows first, then hotkey rows, each in table order; an assignment's own row
+// last). refusal: the red status line, or "" (a refused mouse button for a hotkey row has no text: the listen already
+// cancelled). cleared: the rows set to (none) because of the rules below, in table order, Keyboard rows first.
+struct Outcome {
+  std::vector<Change> changes;
+  std::string refusal;
+  std::vector<RowRef> cleared;
+};
+
+// Gives `target` the key `key` ("" = Clear). Checked in this order:
+// 1. A hotkey row and a mouse key: refused, no changes, no text.
+// 2. The menu row and "": refused with the menu text naming the menu row.
+// 3. `key` is the target's current key: no changes.
+// 4. If `key` is "", no other row changes. Otherwise every other row (either table) holding `key` gets the target's
+//    previous key; a hotkey row that would get a mouse key gets "" instead (listed in `cleared`); if the menu row
+//    would get "" or a mouse key, the whole assignment is refused with the menu text naming the target row.
+// 5. The target gets `key`.
+Outcome Assign(const Tables& t, RowRef target, std::string_view key);
+// Every hotkey row to its default; each Keyboard row holding a restored key gets "" (cleared).
+Outcome ResetHotkeys(const Tables& t);
+// Every Keyboard row to its default (`keyboard_defaults` in kKeyRows order, with the app's Start change: Escape is
+// already Return); each hotkey row holding a restored key gets "" (cleared), except the menu row: then that Keyboard
+// row gets "" instead (cleared).
+Outcome ResetKeyboard(const Tables& t, const std::vector<std::string>& keyboard_defaults);
+// "Set to (none), its key is used by the reset: <label>, <label>." in table order, Keyboard rows first; "" when none.
+std::string ResetNote(const Tables& t, const std::vector<RowRef>& cleared);
+
+struct SavedValue {
+  std::string name, text;
+};
+// The values of `names` in a settings file, flattened like the SDK's ApplyTomlTable (src/core/cvar.cpp: a top-level
+// key is its own name, a key inside [table] is table_key) and as the text the SDK would apply: a string as written,
+// a boolean "true" / "false", an integer and a float by std::to_string. Returned in the order ApplyTomlTable visits
+// them (toml++'s tables are sorted maps: per level by key, a sub-table where its key sorts), so the later of two
+// values for one name is the one the SDK kept. A wanted name of another type (array, date, time) is skipped with one
+// line in *log; a file that does not parse gives nothing and one line in *log.
+std::vector<SavedValue> SavedValues(std::string_view toml_text, const std::vector<std::string>& names,
+                                    std::vector<std::string>* log);
+// Whether the file sets `name` (any type, the same flattening). False for a file that does not parse.
+bool TomlSetsKey(std::string_view toml_text, std::string_view name);
+
+// The menu's key at start: `saved` if it is non-empty, a key name and not a mouse button; else "Escape" and *why
+// says which test failed (*why is "" when `saved` is kept).
+std::string MenuKeyAtStart(std::string_view saved, const std::function<bool(std::string_view)>& is_key_name,
+                           std::string* why);
+
+std::string KeyText(std::string_view key);                         // "Escape" -> "Esc", else key
+std::string WithKey(std::string_view base, std::string_view key);  // "base (Esc)", or "base" when key is ""
+std::string PhotoNote(std::string_view key);                       // the Photo tab's first sentence and the rest
+
+}  // namespace doa4::hotkeys
