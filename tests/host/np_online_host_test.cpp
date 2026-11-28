@@ -3048,6 +3048,82 @@ static void TestOwnAddressSeen() {
   CHECKF(js.log.Count("connect: own_address:") == 1, "own_address lines %d at the end", js.log.Count("connect: own_address:"));
 }
 
+// Melee roadmap 5 part 4, Task 2 fix 1 (registered after the Task 2 groups): plan Deviation 8b's two gates. STUN maps
+// this side to 127.0.0.1 (FakeStun answering Loop(kMapped), as own_address_seen), so with the seam on the code 127.0.0.1:P
+// holds this side's own internet address (rules::OwnAddress, ports ignored): no neighbour Punch (the joiner's neighbour
+// block in Tick) and no move on a Punch from the code's IP on another port (the move block in HandlePacket); that Punch
+// (a hairpinned echo whose source port is not `mapped`) is case B, as before the move existed. kMapped is a port no
+// ephemeral bind hands out and is checked to lie outside the run, so the self rule (Deviation 8a: `self` = mapped) never
+// skips a run port and cannot stand in for 8b. Fixture rule: P-1 .. P+3 is a PortRun; the joiner targets only P.
+static void TestNeighboursOwnAddress() {
+  if (!Group("neighbours_own_address: the code holds this side's own internet address: no neighbour Punch and no move; the code's port +1 punching is B")) return;
+  constexpr uint16_t kMapped = 1023;
+  FakeStun f1, f2;
+  f1.answer = Loop(kMapped);
+  f2.answer = Loop(kMapped);
+  f1.Begin();
+  f2.Begin();
+  Side js("nb_oa_join");
+  js.neighbours_on_loopback = true;
+  js.timeout_ms = 4000;  // room for the Punch at 1.6 s and its 500 ms window (the default 2000 would end the attempt)
+  online::Lobby joiner;
+  if (!StartLobby(joiner, js, StunCfg(f1, f2))) return;
+  CHECKF(WaitFor([&] { return joiner.status().nat == rules::Nat::kCone; }, 2000), "nat %d", int(joiner.status().nat));
+  rules::Endpoint me;
+  CHECKF(rules::ParseJoinCode(joiner.status().my_code, &me) && me == Loop(kMapped), "my code '%s' (want the mapped 127.0.0.1:%u)",
+         joiner.status().my_code.c_str(), kMapped);
+  const uint16_t jp = joiner.status().port;
+  std::vector<std::unique_ptr<FakePeer>> run;
+  CHECKF(PortRun(5, &run), "no run of 5 consecutive loopback ports in 20 bases");
+  if (run.size() != 5) return;
+  FakePeer& p = *run[1];  // the code: P (run = P-1 .. P+3)
+  const uint16_t P = p.sock.port;
+  FakePeer& p1 = *run[2];  // P+1: the code's IP on another port, not `mapped`
+  const std::array<FakePeer*, 4> nb = NeighboursOf1(run);
+  CHECKF(std::abs(int(kMapped) - int(P)) > 4, "the mapped port %u lies in the run around %u", kMapped, P);
+  const int64_t t0 = NowUs();
+  joiner.Join(Addr(P));
+  CHECK(WaitState(joiner, State::kConnecting, 200));
+  const rules::Nat nat = joiner.status().nat;
+  const std::string d = rules::ConnectCaseText(rules::ConnectCase::kOwnAddress, nat, P);
+  const std::string b = rules::ConnectCaseText(rules::ConnectCase::kOtherPort, nat, P);
+  online::Status st;
+  // the gates' condition is in force: D shows at the first Hello (own_address_seen's rule)
+  CHECKF(WaitFor([&] {
+           st = joiner.status();
+           return st.event == d;
+         }, 500),
+         "no D within 500 ms (OwnAddress not in force): event '%s'", st.event.c_str());
+  // 8b, the neighbour block: nothing to P-1, P+1, P+2, P+3 by 1.6 s (unguarded, the first Punch goes at 1000 ms)
+  while (NowUs() < t0 + 1600 * 1000) SleepMs(5);
+  for (FakePeer* f : nb)
+    CHECKF(f->All().empty(), "P%+d got %zu datagrams by 1.6 s (a neighbour Punch while the code holds our own address)",
+           int(f->sock.port) - int(P), f->All().size());
+  CHECKF(js.log.Count(kAlsoPunching) == 0, "also punching lines %d", js.log.Count(kAlsoPunching));
+  CHECKF(p.Count(wire::Type::kHello) >= 1 && p.Count(wire::Type::kPunch) == 0, "the code's port: %d Hellos, %d Punches",
+         p.Count(wire::Type::kHello), p.Count(wire::Type::kPunch));
+  // 8b, the move block: P+1 punches the joiner; no move (the Hellos stay on P), B at once as before the move existed
+  const int64_t tp = NowUs();
+  p1.Send(jp, wire::Type::kPunch, 0, {});
+  CHECKF(WaitFor([&] {
+           st = joiner.status();
+           return st.event == b;
+         }, 500),
+         "no B at once after P+1's Punch: event '%s'", st.event.c_str());
+  CHECKF(WaitFor([&] { return js.log.Count("connect: other_port:") == 1; }, 300), "other_port lines %d", js.log.Count("connect: other_port:"));
+  while (NowUs() < tp + 500 * 1000) SleepMs(5);
+  CHECKF(js.log.Count(kMovedPrefix) == 0, "moved lines %d (moved to its own address)", js.log.Count(kMovedPrefix));
+  CHECKF(CountIn(p1, wire::Type::kHello, tp, tp + 500 * 1000) == 0 && CountIn(p, wire::Type::kHello, tp, tp + 500 * 1000) >= 1,
+         "in 500 ms after the Punch: P+1 got %d Hellos, P %d", CountIn(p1, wire::Type::kHello, tp, tp + 500 * 1000),
+         CountIn(p, wire::Type::kHello, tp, tp + 500 * 1000));
+  // the end: B comes before D in ConnectFailText (FinalCase); D's line stays the one logged at the first Hello
+  const int64_t ms = AttemptEnd(joiner, t0, RemainingMs(t0 + 5000 * 1000));
+  CHECKF(ms >= 4000 && ms < 4500, "Offline after %lld ms (4000 <= t < 4500)", (long long)ms);
+  st = joiner.status();
+  CHECKF(st.state == State::kOffline && st.event == kFailPrefix + b, "end: %s '%s'", online::StateName(st.state), st.event.c_str());
+  CHECKF(js.log.Count("connect: own_address:") == 1, "own_address lines %d", js.log.Count("connect: own_address:"));
+}
+
 static void TestOwnAddressLate() {
   if (!Group("own_address_late: D shows once STUN's answer changes to the code's address")) return;
   FakeStun f1, f2;
@@ -4697,6 +4773,7 @@ int main(int argc, char** argv) {
   TestMoveThenC();
   TestMoveWelcomeFromCode();
   TestMoveResetPerAttempt();
+  TestNeighboursOwnAddress();
   TestReachOutNoAnswer();
   TestReachFromOtherPortIsB();
   TestBThenCSameAttempt();
