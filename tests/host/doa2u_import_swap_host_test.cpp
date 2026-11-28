@@ -17,6 +17,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -484,6 +485,126 @@ void TestRestore() {
   }
 }
 
+// A single move that refuses with `code` the first `refusals` times it is asked to move `who`, then moves for real.
+struct Refuser {
+  fs::path who;
+  int code = 0;
+  int refusals = 0;
+  int asked = 0;  // moves of `who` asked for
+  imp::RawMoveFn Fn() {
+    return [this](const fs::path& from, const fs::path& to, int* os_error) {
+      if (from == who && asked++ < refusals) {
+        *os_error = code;
+        return false;
+      }
+      return imp::RawMove(from, to, os_error);
+    };
+  }
+};
+
+imp::SwapSeams Through(const imp::RawMoveFn& raw) {
+  imp::SwapSeams s = Fixed();
+  s.rename = [raw](const fs::path& from, const fs::path& to, std::string* why) {
+    return imp::RenameNoReplaceWith(raw, from, to, why);
+  };
+  return s;
+}
+
+void TestRetry() {
+  Group("a briefly blocked rename is tried again (X2's numbers); other errors fail at once");
+  CHECK(imp::kRenameTries == 10);
+  CHECK(imp::kRenameBackoffMs == 22);
+  {
+    // An error that is not "blocked" (2, file not found, on Windows; ENOENT elsewhere): one try, no wait.
+    const Paths p(Row("retry_other"));
+    MakeN(p);
+    MakeGoodM(p);
+    Refuser r{p.N, 2, 100};
+    const std::string why = imp::CompleteSwapAtStart(p.ud, nullptr, Through(r.Fn()));
+    CHECK(!why.empty());
+    CHECK(r.asked == 1);
+    CHECK(ReadAll(p.N / "new.txt") == "the new library");
+  }
+#if defined(_WIN32)
+  {
+    // Refused as access-denied 3 times, then it moves: the swap completes on the 4th try.
+    const Paths p(Row("retry_3"));
+    MakeN(p);
+    MakeGoodM(p);
+    MakeC(p);
+    Refuser r{p.N, ERROR_ACCESS_DENIED, 3};
+    const std::string why = imp::CompleteSwapAtStart(p.ud, nullptr, Through(r.Fn()));
+    CHECK(why.empty());
+    CHECK(r.asked == 4);
+    CHECK(ReadAll(p.C / "new.txt") == "the new library");
+    CHECK(ReadAll(p.old / ("doa2u-" + kStamp) / "old.txt") == "the old library");
+    CHECK(!fs::exists(p.N));
+    CHECK(!fs::exists(p.M));
+  }
+  {
+    // Refused as a sharing violation every time: 10 tries over 990 ms, then the archive moves back; state unchanged.
+    const Paths p(Row("retry_always"));
+    MakeN(p);
+    MakeGoodM(p);
+    MakeC(p);
+    const auto before = Snap(p.ud);
+    Refuser r{p.N, ERROR_SHARING_VIOLATION, 1000};
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string why = imp::CompleteSwapAtStart(p.ud, nullptr, Through(r.Fn()));
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(Has(why, p.N.string()));
+    CHECK(Has(why, "tried 10 times"));
+    CHECK(r.asked == 10);
+    CHECK(ms >= 900);
+    auto after = Snap(p.ud);
+    after.erase("costumes_old");  // made before the renames
+    CHECK(after == before);
+  }
+  {
+    // The move back goes through the same retry: N to C always refused, the move back refused twice, then it moves.
+    const Paths p(Row("retry_back"));
+    MakeN(p);
+    MakeGoodM(p);
+    MakeC(p);
+    Refuser rn{p.N, ERROR_ACCESS_DENIED, 1000};
+    Refuser rb{p.old / ("doa2u-" + kStamp), ERROR_ACCESS_DENIED, 2};
+    const imp::RawMoveFn n_fn = rn.Fn(), b_fn = rb.Fn();
+    const imp::RawMoveFn both = [&](const fs::path& from, const fs::path& to, int* e) {
+      return from == rn.who ? n_fn(from, to, e) : b_fn(from, to, e);
+    };
+    const std::string why = imp::CompleteSwapAtStart(p.ud, nullptr, Through(both));
+    CHECK(Has(why, "stay in use"));
+    CHECK(rb.asked == 3);
+    CHECK(ReadAll(p.C / "old.txt") == "the old library");
+    CHECK(!fs::exists(p.old / ("doa2u-" + kStamp)));
+  }
+#endif
+}
+
+void TestThrowingLogger() {
+  Group("a logger that throws never leaves the swap half done");
+  const Paths p(Row("throwlog"));
+  MakeN(p);
+  MakeGoodM(p);
+  MakeC(p);
+  int calls = 0;
+  const auto thrower = [&calls](const std::string&) {
+    ++calls;
+    throw std::runtime_error("logger failed");
+  };
+  std::string why = "<threw>";
+  try {
+    why = imp::CompleteSwapAtStart(p.ud, thrower, Fixed());
+  } catch (...) {
+  }
+  CHECK(why.empty());
+  CHECK(calls >= 3);
+  CHECK(ReadAll(p.C / "new.txt") == "the new library");
+  CHECK(ReadAll(p.old / ("doa2u-" + kStamp) / "old.txt") == "the old library");
+  CHECK(!fs::exists(p.N));
+  CHECK(!fs::exists(p.M));
+}
+
 void TestRenameNeverReplaces() {
   Group("RenameNoReplace never replaces");
   const fs::path row = Row("noreplace");
@@ -595,6 +716,8 @@ int main() {
   TestStamp();
   TestRefusals();
   TestRestore();
+  TestRetry();
+  TestThrowingLogger();
   TestRenameNeverReplaces();
   TestUntouched();
 #if defined(_WIN32)

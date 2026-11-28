@@ -2,11 +2,23 @@
 
 #include "doa4_doa2u_import_swap.h"
 
+#include <cerrno>
 #include <chrono>
 #include <fstream>
 #include <optional>
 #include <system_error>
+#include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "doa4_gamefiles.h"  // gamefiles::Sha1 (Windows CNG; the SDK's TinySHA1 elsewhere)
 #include "doa4_utf8.h"
@@ -16,6 +28,14 @@ namespace doa4::doa2u_import {
 namespace fs = std::filesystem;
 
 namespace {
+
+#if defined(_WIN32)
+bool IsBlocked(int code) { return code == ERROR_ACCESS_DENIED || code == ERROR_SHARING_VIOLATION; }
+std::string OsErrorText(int code) { return std::system_category().message(code); }
+#else
+bool IsBlocked(int) { return false; }  // an open file never blocks a rename on POSIX
+std::string OsErrorText(int code) { return std::generic_category().message(code); }
+#endif
 
 // importer.py's os.path.lexists: the path itself is there (a link counts, followed or not).
 bool LExists(const fs::path& p) {
@@ -84,19 +104,43 @@ std::string LocalStamp() {
   return FormatStamp(t);
 }
 
+bool RawMove(const fs::path& from, const fs::path& to, int* os_error) {
+#if defined(_WIN32)
+  if (MoveFileExW(from.c_str(), to.c_str(), 0)) return true;  // no flags: never replaces
+  *os_error = int(GetLastError());
+  return false;
+#else
+  std::error_code ec;
+  fs::rename(from, to, ec);  // RenameNoReplaceWith checked that `to` does not exist
+  if (!ec) return true;
+  *os_error = ec.value();
+  return false;
+#endif
+}
+
 bool RenameNoReplace(const fs::path& from, const fs::path& to, std::string* why) {
-  // importer.py's _rename: the destination must not exist (FileExistsError).
+  return RenameNoReplaceWith(RawMove, from, to, why);
+}
+
+bool RenameNoReplaceWith(const RawMoveFn& raw, const fs::path& from, const fs::path& to, std::string* why) {
+  // importer.py's _rename: the destination must not exist (FileExistsError); a refusal while something holds a file for
+  // a moment is tried again (X2's RenameRetrying: kRenameTries tries, k * kRenameBackoffMs ms after try k).
   if (LExists(to)) {
     if (why) *why = Utf8(to) + " already exists";
     return false;
   }
-  std::error_code ec;
-  fs::rename(from, to, ec);
-  if (ec) {
-    if (why) *why = ec.message();
-    return false;
+  for (int attempt = 1;; ++attempt) {
+    int code = 0;
+    if (raw(from, to, &code)) return true;
+    if (!IsBlocked(code) || attempt >= kRenameTries) {
+      if (why) {
+        *why = OsErrorText(code);
+        if (attempt > 1) *why += " (tried " + std::to_string(attempt) + " times)";
+      }
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(kRenameBackoffMs * attempt));
   }
-  return true;
 }
 
 std::string CompleteSwapAtStart(const fs::path& user_data, std::function<void(const std::string&)> log) {
@@ -106,7 +150,10 @@ std::string CompleteSwapAtStart(const fs::path& user_data, std::function<void(co
 std::string CompleteSwapAtStart(const fs::path& user_data, std::function<void(const std::string&)> log,
                                 const SwapSeams& seams) {
   const auto say = [&](const std::string& line) {
-    if (log) log(line);
+    try {
+      if (log) log(line);
+    } catch (...) {  // the caller's callback must not leave a swap half done (as X2's logger)
+    }
   };
   const RenameFn rename = seams.rename ? seams.rename : RenameFn(RenameNoReplace);
   const fs::path work = user_data / "costumes_work";

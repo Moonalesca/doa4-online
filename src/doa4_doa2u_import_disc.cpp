@@ -74,18 +74,56 @@ DiscResult Result(DiscResult::Outcome outcome, std::string detail) { return {out
 
 std::string ErrorText(const std::error_code& ec) { return ec ? " (" + ec.message() + ")" : std::string(); }
 
+// The whole of a small file ("" when it cannot be read).
+std::string ReadSmall(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return std::string();
+  std::string text(4096, '\0');
+  in.read(text.data(), std::streamsize(text.size()));
+  text.resize(size_t(in.gcount()));
+  return text;
+}
+
+// A file of ours in the target (a regular file or a link): removed; a folder there is left for the write to refuse.
+bool RemoveOurs(const fs::path& path, std::error_code* ec) {
+  const fs::file_status st = fs::symlink_status(path, *ec);
+  if (!fs::is_regular_file(st) && !fs::is_symlink(st)) {
+    ec->clear();
+    return true;
+  }
+  return fs::remove(path, *ec) && !*ec;
+}
+
+DiscResult Extract(xdvdfs::Source& source, const std::string& image_name, const std::string& stamp_line,
+                   const fs::path& target_dir, const std::function<bool()>& cancelled,
+                   const std::function<void(uint64_t, uint64_t)>& progress, uint64_t chunk);
+
 }  // namespace
 
 DiscResult ExtractDoa2uFiles(const fs::path& image, const fs::path& target_dir, std::function<bool()> cancelled,
                              std::function<void(uint64_t, uint64_t)> progress, uint64_t chunk) {
   xdvdfs::FileSource source;
   if (!source.Open(image)) return Result(DiscResult::kReadError, Utf8(image) + ": the disc image cannot be opened");
-  return ExtractDoa2uFilesFrom(source, Utf8(image), target_dir, std::move(cancelled), std::move(progress), chunk);
+  std::error_code ec;
+  const fs::path absolute = fs::absolute(image, ec);
+  const auto ticks = fs::last_write_time(image, ec).time_since_epoch().count();
+  const std::string stamp = Utf8(absolute.empty() ? image : absolute) + "\t" + std::to_string(source.size()) + "\t" +
+                            std::to_string(ec ? 0 : static_cast<long long>(ticks)) + "\n";
+  return Extract(source, Utf8(image), stamp, target_dir, cancelled, progress, chunk);
 }
 
 DiscResult ExtractDoa2uFilesFrom(xdvdfs::Source& source, const std::string& image_name, const fs::path& target_dir,
                                  std::function<bool()> cancelled, std::function<void(uint64_t, uint64_t)> progress,
                                  uint64_t chunk) {
+  const std::string stamp = image_name + "\t" + std::to_string(source.size()) + "\t0\n";
+  return Extract(source, image_name, stamp, target_dir, cancelled, progress, chunk);
+}
+
+namespace {
+
+DiscResult Extract(xdvdfs::Source& source, const std::string& image_name, const std::string& stamp_line,
+                   const fs::path& target_dir, const std::function<bool()>& cancelled,
+                   const std::function<void(uint64_t, uint64_t)>& progress, uint64_t chunk) {
   if (chunk == 0) chunk = kDiscChunk;
   xdvdfs::Error error = xdvdfs::Error::kNone;
   const std::optional<xdvdfs::Volume> volume = xdvdfs::ReadVolume(source, &error);
@@ -130,14 +168,44 @@ DiscResult ExtractDoa2uFilesFrom(xdvdfs::Source& source, const std::string& imag
     return Result(DiscResult::kNoWriteAccess, Utf8(out) + ": the folder cannot be made" + ErrorText(ec));
   }
 
+  // The source stamp: files are kept only from this same image. A stamp that is missing or names another image (or
+  // this image changed) removes every name the extract writes, and this image's stamp is written before any copy, so a
+  // retry after a cancel or a failure keeps the files that were finished.
+  const fs::path stamp_path = out / "source.txt";
+  const bool same_source = ReadSmall(stamp_path) == stamp_line;
+  if (!same_source) {
+    for (const char* name : {"datadvd.afs", "datahdd.afs", "datahdd2.afs", "DOA2.xbe", "default.xbe"}) {
+      for (const fs::path& p : {out / name, out / (std::string(name) + ".part")}) {
+        if (!RemoveOurs(p, &ec)) {
+          return Result(DiscResult::kNoWriteAccess, Utf8(p) + ": left by another disc image; cannot be removed" +
+                                                        ErrorText(ec));
+        }
+      }
+    }
+    const fs::path temp = out / "source.txt.tmp";
+    {
+      std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+      file.write(stamp_line.data(), std::streamsize(stamp_line.size()));
+      file.close();
+      if (!file) ec = std::make_error_code(std::errc::io_error);
+    }
+    if (!ec) fs::rename(temp, stamp_path, ec);
+    if (ec) {
+      std::error_code ignored;
+      fs::remove(temp, ignored);
+      return Result(DiscResult::kNoWriteAccess, Utf8(stamp_path) + ": cannot be written" + ErrorText(ec));
+    }
+  }
+
   uint64_t total = 0, done = 0;
   for (const Planned& p : plan) total += p.entry->size;
   std::vector<char> buffer(size_t(std::min<uint64_t>(chunk, std::max<uint64_t>(total, 1))));  // no more than needed
   for (const Planned& p : plan) {
     const fs::path final_path = out / p.name;
     std::error_code size_ec;
-    if (fs::is_regular_file(final_path, size_ec) && fs::file_size(final_path, size_ec) == p.entry->size && !size_ec) {
-      done += p.entry->size;  // kept: a file already there at the disc file's size
+    if (same_source && fs::is_regular_file(final_path, size_ec) && fs::file_size(final_path, size_ec) == p.entry->size &&
+        !size_ec) {
+      done += p.entry->size;  // kept: a file this image's extract already finished, at the disc file's size
       if (progress) progress(done, total);
       continue;
     }
@@ -168,5 +236,7 @@ DiscResult ExtractDoa2uFilesFrom(xdvdfs::Source& source, const std::string& imag
   }
   return Result(DiscResult::kOk, Utf8(out));
 }
+
+}  // namespace
 
 }  // namespace doa4::doa2u_import

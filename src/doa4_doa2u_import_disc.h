@@ -9,9 +9,15 @@
 //   for in that folder first, then in the root (sources.find_xbe looks in the afs folder first). Each lands under its
 //   own name as the importer spells it (sources.AFS_FILES, XBE_NAMES), whatever the disc's letter case.
 // - Each file is copied in chunks (kDiscChunk, 8 MiB) into <name>.part, then renamed to <name>. cancelled() is asked
-//   before each chunk: a cancel leaves no final name for that file (its .part file may stay). A file already present
-//   under its final name at the disc file's size is kept as it is (so a retry is fast). progress(done, total) is called
-//   at least once per chunk and once per kept file; total is the bytes of the four files.
+//   before each chunk: a cancel leaves no final name for that file (its .part file may stay). progress(done, total) is
+//   called at least once per chunk and once per kept file; total is the bytes of the four files.
+// - The source stamp <target_dir>/DOA2/source.txt is one line: the image's absolute path, its size in bytes and its
+//   last-write time (file_time ticks), tab separated, then LF (ExtractDoa2uFilesFrom: image_name, the source's size,
+//   0). When the stamp there is missing or differs, every name the extract writes (the three afs files, DOA2.xbe,
+//   default.xbe and their .part files) is removed first, and the stamp is written (temp + rename) before any copy.
+//   A file already present under its final name at the disc file's size is kept only when the stamp matched: a retry of
+//   the same image (after a cancel or a failure) keeps the files it finished; another image never keeps a file. The
+//   importer reads only the four names (sources.resolve_doa2u_folder, find_xbe), so source.txt changes nothing there.
 // - Nothing is created in the target before the disc is known to hold all four files.
 //
 // Outcomes; `detail` names the file (or folder) concerned in every one:

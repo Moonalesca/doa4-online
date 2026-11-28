@@ -2231,7 +2231,8 @@ class DeadOrAlive4App : public rex::ReXApp {
   std::string suits_swap_problem_;
   // The same for the DOA2U import's swap at start (doa2u_import::CompleteSwapAtStart); Task 5 shows it in the Extras note.
   std::string doa2u_swap_problem_;
-  bool doa2u_swap_done_ = false;  // set once InstallSuitsAndColours has run the DOA2U swap step (or decided it has none)
+  // Set once InstallSuitsAndColours has run the DOA2U swap step (or decided it has none); Task 5 may read it from another thread.
+  std::atomic<bool> doa2u_swap_done_{false};
   std::string suits_checksum_;              // suits::ImportChecksum, what this PC tells the other player; "" without an import
   std::shared_ptr<const doa4::afs::Overlay> title_spr_;  // spr.afs as the title word serves it (SetUpLabels goes on top)
   doa4::tweaks::ProtectFn protect_;

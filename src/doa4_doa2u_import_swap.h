@@ -55,6 +55,18 @@ std::filesystem::path FreeName(const std::filesystem::path& folder, const std::s
 std::string FormatStamp(const std::tm& t);
 std::string LocalStamp();
 
+// The retry matches X2's RenameRetrying (doa4_suitconv_job.cpp): a move refused as blocked (Windows ERROR_ACCESS_DENIED
+// or ERROR_SHARING_VIOLATION: a scanner or indexer holding a file for a moment) is tried again, 10 tries in all, the wait
+// after try k being k * 22 ms (990 ms in all). Any other error, the last blocked one, and every POSIX error fail at once.
+inline constexpr int kRenameTries = 10;
+inline constexpr int kRenameBackoffMs = 22;
 bool RenameNoReplace(const std::filesystem::path& from, const std::filesystem::path& to, std::string* why);
+
+// One move that never replaces: true, or false with *os_error (GetLastError on Windows, errno elsewhere).
+using RawMoveFn = std::function<bool(const std::filesystem::path& from, const std::filesystem::path& to, int* os_error)>;
+bool RawMove(const std::filesystem::path& from, const std::filesystem::path& to, int* os_error);
+// RenameNoReplace with the single move given (the retry's test seam); RenameNoReplace is this with RawMove.
+bool RenameNoReplaceWith(const RawMoveFn& raw, const std::filesystem::path& from, const std::filesystem::path& to,
+                         std::string* why);
 
 }  // namespace doa4::doa2u_import

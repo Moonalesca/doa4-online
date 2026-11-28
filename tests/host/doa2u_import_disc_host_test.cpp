@@ -151,13 +151,13 @@ void TestMixedCase() {
   CHECK(ReadAll(out / "DOA2.xbe") == kXbe);  // the folder's xbe, not the root's
   CHECK(!fs::exists(out / "default.xbe"));
   CHECK(!fs::exists(out / "other.bin"));
-  CHECK(Count(out) == 4);  // no .part file stays
+  CHECK(Count(out) == 5);  // the four and source.txt; no .part file stays
   // Each name as the importer spells it (the directory lists the real case).
   std::vector<std::string> names;
   std::error_code ec;
   for (const auto& e : fs::directory_iterator(out, ec)) names.push_back(e.path().filename().string());
   std::sort(names.begin(), names.end());
-  CHECK(names == (std::vector<std::string>{"DOA2.xbe", "datadvd.afs", "datahdd.afs", "datahdd2.afs"}));
+  CHECK(names == (std::vector<std::string>{"DOA2.xbe", "datadvd.afs", "datahdd.afs", "datahdd2.afs", "source.txt"}));
   // Progress: total = the four files; at least one call per chunk (3 + 2 + 1 + 1); ends at total.
   const uint64_t total = kDvd.size() + kHdd.size() + kHdd2.size() + kXbe.size();
   CHECK(pr.calls.size() >= 7);
@@ -177,7 +177,7 @@ void TestXbePlaces() {
     const R r = imp::ExtractDoa2uFiles(image, row / "t", nullptr, nullptr);
     CHECK(r.outcome == R::kOk);
     CHECK(ReadAll(row / "t" / "DOA2" / "default.xbe") == kRootXbe);
-    CHECK(Count(row / "t" / "DOA2") == 4);
+    CHECK(Count(row / "t" / "DOA2") == 5);
   }
   {
     const fs::path row = Row("folderfirst");
@@ -335,6 +335,7 @@ void TestReadErrors() {
       CHECK(r.outcome == R::kReadError);
       CHECK(Has(r.detail, "datahdd.afs"));
       CHECK(!fs::exists(row / "t" / "DOA2" / "datahdd.afs"));
+      CHECK(ReadAll(row / "t" / "DOA2" / "datadvd.afs") == kDvd);  // the first file was copied (M5)
     }
   }
 }
@@ -363,15 +364,14 @@ void TestCancel() {
 }
 
 void TestKeepSameSize() {
-  Group("a file already there at the same size is kept; another size is replaced");
+  Group("the same image again: a file already there at the same size is kept; another size is replaced");
   const fs::path row = Row("keep");
   const fs::path image = WriteImage(row, {{"DOA2/datadvd.afs", kDvd},
                                           {"DOA2/datahdd.afs", kHdd},
                                           {"DOA2/datahdd2.afs", kHdd2},
                                           {"DOA2/DOA2.xbe", kXbe}});
   const fs::path out = row / "t" / "DOA2";
-  std::error_code ec;
-  fs::create_directories(out, ec);
+  CHECK(imp::ExtractDoa2uFiles(image, row / "t", nullptr, nullptr, kSmallChunk).outcome == R::kOk);  // writes the stamp
   const std::string same(kDvd.size(), 'Z');      // same size, other bytes: kept
   const std::string shorter(kHdd.size() - 1, 'Y');  // another size: replaced
   CHECK(WriteAll(out / "datadvd.afs", same));
@@ -388,6 +388,86 @@ void TestKeepSameSize() {
   // The kept file counts at once: one call for it, then 2 + 1 + 1 chunks.
   CHECK(!pr.calls.empty() && pr.calls.front().first == kDvd.size());
   CHECK(pr.calls.size() == 5);
+}
+
+void TestSourceStamp() {
+  Group("the source stamp: another image or no stamp keeps nothing; a retry of the same image keeps what it finished");
+  const std::vector<fx::FakeFile> a = {{"DOA2/datadvd.afs", kDvd},
+                                       {"DOA2/datahdd.afs", kHdd},
+                                       {"DOA2/datahdd2.afs", kHdd2},
+                                       {"DOA2/DOA2.xbe", kXbe}};
+  {
+    // The stamp's form: the absolute path, the size, the ticks; tab separated; LF.
+    const fs::path row = Row("stampform");
+    const fs::path image = WriteImage(row, a);
+    CHECK(imp::ExtractDoa2uFiles(image, row / "t", nullptr, nullptr, kSmallChunk).outcome == R::kOk);
+    const std::string stamp = ReadAll(row / "t" / "DOA2" / "source.txt");
+    const std::string prefix = fs::absolute(image).string() + "\t" + std::to_string(fs::file_size(image)) + "\t";
+    CHECK(stamp.compare(0, prefix.size(), prefix) == 0);
+    CHECK(stamp.size() > prefix.size() + 1 && stamp.back() == '\n' && stamp.find('\n') == stamp.size() - 1);
+    CHECK(!fs::exists(row / "t" / "DOA2" / "source.txt.tmp"));
+  }
+  {
+    // Another image whose files have the same sizes (and default.xbe where the first had DOA2.xbe): nothing kept.
+    const fs::path row = Row("otherimage");
+    const fs::path image_a = WriteImage(row, a);
+    CHECK(imp::ExtractDoa2uFiles(image_a, row / "t", nullptr, nullptr, kSmallChunk).outcome == R::kOk);
+    const std::string dvd_b = Bytes(kDvd.size(), 41), hdd_b = Bytes(kHdd.size(), 42), hdd2_b = Bytes(kHdd2.size(), 43),
+                      xbe_b = Bytes(kXbe.size(), 44);
+    const fx::BuiltImage img_b = fx::BuildImage({{"DOA2/datadvd.afs", dvd_b},
+                                                 {"DOA2/datahdd.afs", hdd_b},
+                                                 {"DOA2/datahdd2.afs", hdd2_b},
+                                                 {"DOA2/default.xbe", xbe_b}});
+    const fs::path image_b = row / "other.iso";
+    CHECK(WriteAll(image_b, std::string(img_b.bytes.begin(), img_b.bytes.end())));
+    Progress pr;
+    const R r = imp::ExtractDoa2uFiles(image_b, row / "t", nullptr, pr.Fn(), kSmallChunk);
+    const fs::path out = row / "t" / "DOA2";
+    CHECK(r.outcome == R::kOk);
+    CHECK(ReadAll(out / "datadvd.afs") == dvd_b);
+    CHECK(ReadAll(out / "datahdd.afs") == hdd_b);
+    CHECK(ReadAll(out / "datahdd2.afs") == hdd2_b);
+    CHECK(ReadAll(out / "default.xbe") == xbe_b);
+    CHECK(!fs::exists(out / "DOA2.xbe"));  // the first image's xbe is gone (find_xbe would prefer it)
+    CHECK(pr.calls.size() == 7);           // every chunk copied: 3 + 2 + 1 + 1
+    CHECK(Has(ReadAll(out / "source.txt"), "other.iso"));
+  }
+  {
+    // No stamp beside same-size files: nothing kept.
+    const fs::path row = Row("nostamp");
+    const fs::path image = WriteImage(row, a);
+    const fs::path out = row / "t" / "DOA2";
+    CHECK(imp::ExtractDoa2uFiles(image, row / "t", nullptr, nullptr, kSmallChunk).outcome == R::kOk);
+    std::error_code ec;
+    CHECK(fs::remove(out / "source.txt", ec));
+    CHECK(WriteAll(out / "datadvd.afs", std::string(kDvd.size(), 'Z')));
+    const R r = imp::ExtractDoa2uFiles(image, row / "t", nullptr, nullptr, kSmallChunk);
+    CHECK(r.outcome == R::kOk);
+    CHECK(ReadAll(out / "datadvd.afs") == kDvd);
+    CHECK(fs::exists(out / "source.txt"));
+  }
+  {
+    // A cancel in the second file, then the same image: the finished first file is kept, the rest is copied.
+    const fs::path row = Row("cancelretry");
+    const fs::path image = WriteImage(row, a);
+    const fs::path out = row / "t" / "DOA2";
+    int asked = 0;
+    const R r1 = imp::ExtractDoa2uFiles(image, row / "t", [&] { return ++asked >= 5; }, nullptr, kSmallChunk);
+    CHECK(r1.outcome == R::kCancelled);
+    CHECK(Has(r1.detail, "datahdd.afs"));
+    CHECK(ReadAll(out / "datadvd.afs") == kDvd);
+    CHECK(!fs::exists(out / "datahdd.afs"));
+    const std::string marked(kDvd.size(), 'Z');  // same size, other bytes: shows the file is kept, not copied again
+    CHECK(WriteAll(out / "datadvd.afs", marked));
+    Progress pr;
+    const R r2 = imp::ExtractDoa2uFiles(image, row / "t", nullptr, pr.Fn(), kSmallChunk);
+    CHECK(r2.outcome == R::kOk);
+    CHECK(ReadAll(out / "datadvd.afs") == marked);
+    CHECK(ReadAll(out / "datahdd.afs") == kHdd);
+    CHECK(ReadAll(out / "datahdd2.afs") == kHdd2);
+    CHECK(ReadAll(out / "DOA2.xbe") == kXbe);
+    CHECK(!pr.calls.empty() && pr.calls.front().first == kDvd.size());
+  }
 }
 
 void TestNoWriteAccess() {
@@ -459,6 +539,7 @@ int main() {
   TestReadErrors();
   TestCancel();
   TestKeepSameSize();
+  TestSourceStamp();
   TestNoWriteAccess();
   if (g_failures == 0) {
     fs::remove_all(g_data, ec);
