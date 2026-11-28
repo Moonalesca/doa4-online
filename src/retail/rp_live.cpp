@@ -208,6 +208,19 @@ struct State {
   rpo::board_hold::HoldList board_holds;
   std::vector<uint32_t> board_failed;
   std::vector<uint32_t> board_kept;
+  // M1 B3 fix 1 (R332): one reference per CLAIMED hold of board_holds to its enumerator, keyed by the hold's overlapped
+  // (a claimed hold's overlapped is unique in the list: HoldList::Claim drops another hold on it), under overlapped_mu.
+  // Taken at the claim (EnumerateLater), moved out wherever the hold leaves the list (TakeBoardRef) and released only
+  // after overlapped_mu is released (a last release runs ~XObject, which frees the object's guest memory). While it
+  // lives the object's guest memory cannot be handed to another object, so the frame step's R327 check (handle and
+  // guest_object) cannot be fooled by a closed handle's slot and memory reused for a new enumerator. An unclaimed mark
+  // has none (a mark eviction or replace drops only unclaimed marks). At most kMaxHolds entries; reserved to that at
+  // the first claim, so adding one never allocates.
+  struct BoardRef {
+    uint32_t overlapped = 0;
+    rex::system::object_ref<rex::system::XEnumerator> enumerator;
+  };
+  std::vector<BoardRef> board_refs;
 };
 constexpr size_t kMaxFailedMarks = 16;  // M1 B3: a few game objects' overlapped values
 State& St() {
@@ -661,6 +674,24 @@ bool HoldsBlock(const State& s, uint32_t block) {
   return false;
 }
 
+// M1 B3 fix 1 (R332): a claimed hold's enumerator reference (State::board_refs).
+using EnumeratorRef = rex::system::object_ref<rex::system::XEnumerator>;
+
+// The reference of the claimed hold on `overlapped`, moved out of State::board_refs (an empty one when there is none).
+// Under overlapped_mu, called where that hold leaves the list. Nothing here allocates or throws (a noexcept move and an
+// erase of noexcept-movable entries) and nothing is released here: the caller keeps the result in a local declared
+// BEFORE its lock_guard, so a last release (~XObject) runs after overlapped_mu is released.
+EnumeratorRef TakeBoardRef(State& s, uint32_t overlapped) {
+  for (auto it = s.board_refs.begin(); it != s.board_refs.end(); ++it) {
+    if (it->overlapped == overlapped) {
+      EnumeratorRef ref = std::move(it->enumerator);
+      s.board_refs.erase(it);
+      return ref;
+    }
+  }
+  return EnumeratorRef();
+}
+
 std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
   State& s = St();
   const std::optional<stats_enum::Request> decoded = stats_enum::DecodeArgs(args);
@@ -755,8 +786,11 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
               // kept (copying the views can throw: the catch then frees the block and keeps nothing). It WAITS when it
               // is on the allow-list (rpo_board_hold.h InAllowList), has a key (rpo_stats.h AskFor, the call BoardFor
               // makes) and BoardFor gave no page (the block is the own-row page: no page held, or a fresh one of no
-              // row, which BoardFor drops), under an online start (an offline start's boards are answered as today);
-              // any other create is ready (its block is final) and is served by the next frame step.
+              // row, which BoardFor drops); any other create is ready (its block is final) and is served by the next
+              // frame step. Only under an online start (THE GATE, fix 1 R331: an offline start's boards take the
+              // SDK's path as today); the wait's former rpo::live::Online() term was dropped as redundant: Online()
+              // is Started() == kOnline AND P().online, and P().online is written only by AtPostSetup before the start
+              // is stored (rpo_live.cpp:398/:429 before :432), so under the gate it is always true.
               if (BoardHoldsOn()) {
                 const rpo::stats::BoardAsk ask = rpo::stats::AskFor(r.type, r.pivot, r.rows, *rep.views);
                 hold.emplace();
@@ -769,8 +803,7 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
                 hold->views = *rep.views;
                 if (ask.key) hold->key = *ask.key;
                 hold->began_ms = rpo::live::BoardNow();  // ONE CLOCK (rpo_live.h BoardNow)
-                hold->ready = !(rpo::board_hold::InAllowList(r, *rep.views) && ask.key && !page &&
-                                rpo::live::Online());
+                hold->ready = !(rpo::board_hold::InAllowList(r, *rep.views) && ask.key && !page);
               }
               std::memcpy(Host(block), reply.bytes.data(), reply.bytes.size());  // == size bytes
               std::memcpy(e->AppendItem(), reply.bytes.data(), reply.bytes.size());
@@ -2218,10 +2251,12 @@ bool CancelHook(uint32_t overlapped) {
   //   boards: hold @<overlapped> cancelled after <ms> ms (download goes on)[ (overlapped not writable: not completed)]
   {
     std::optional<rpo::board_hold::Hold> held;
+    EnumeratorRef released;  // fix 1 (R332): declared before the lock, so its last release runs after it
     {
       std::lock_guard<std::mutex> olock(s.overlapped_mu);
-      held = s.board_holds.Remove(overlapped);
+      held = s.board_holds.Remove(overlapped);  // fix 1 (F4): out of the list BEFORE the completion below
       if (held) {
+        released = TakeBoardRef(s, overlapped);
         auto* ks = rex::system::kernel_state();
         if (!ks || !Mapped(overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) {
           why = " (overlapped not writable: not completed)";
@@ -2324,12 +2359,35 @@ std::optional<uint32_t> EnumerateLater(uint32_t handle, uint32_t buffer, uint32_
   State& s = St();
   auto* ks = rex::system::kernel_state();
   if (!ks) return std::nullopt;
+  // fix 1 (R331): no hold is ever marked outside THE GATE (an offline start's creates), so such a call is the SDK's at
+  // once, with no lock and no lookup (the gate does not change after the start: no claimed hold is left behind by this)
+  if (!BoardHoldsOn()) return std::nullopt;
+  // fix 1 (R332): every reference this call looks up or takes out lives in these locals, declared before the lock, so a
+  // last release (~XObject) runs after overlapped_mu is released
+  EnumeratorRef e, released;
   std::lock_guard<std::mutex> olock(s.overlapped_mu);
-  const auto e = ks->object_table()->LookupObject<rex::system::XEnumerator>(handle);
+  e = ks->object_table()->LookupObject<rex::system::XEnumerator>(handle);
   if (!e) return std::nullopt;
+  try {
+    s.board_refs.reserve(rpo::board_hold::kMaxHolds);  // once; then the push_back below never allocates
+  } catch (...) {
+    return std::nullopt;  // an allocation failure never leaves through the hook: nothing claimed, the SDK's path
+  }
   switch (s.board_holds.Claim(handle, e->guest_object(), buffer, length, overlapped)) {
     case rpo::board_hold::ClaimResult::kClaimed: {
-      if (!Mapped(overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) {
+      // R332: a claim on an overlapped another claimed hold had dropped that hold (HoldList::Claim, counted replaced):
+      // its reference leaves with it. Then this hold's own reference, taken here (no reference is kept for a hold
+      // that is removed at once because its overlapped is not writable).
+      released = TakeBoardRef(s, overlapped);
+      bool kept = Mapped(overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite);
+      if (kept) {
+        try {
+          s.board_refs.push_back(State::BoardRef{overlapped, EnumeratorRef(e)});  // within the reserved kMaxHolds
+        } catch (...) {
+          kept = false;  // not expected (at most kMaxHolds claimed holds); then as not writable: nothing held
+        }
+      }
+      if (!kept) {
         s.board_holds.Remove(overlapped);
         return std::nullopt;
       }
@@ -2363,7 +2421,12 @@ std::optional<uint32_t> EnumerateLater(uint32_t handle, uint32_t buffer, uint32_
 //   kFail  CompleteOverlappedEx(X_ERROR_FUNCTION_FAILED 0x65B, 0x8007065B, 0) and the failed mark (BoardFailedTake)
 //   a served hold (ready, own row, page) first consumes the SDK enumerator's one item (R330): a later XamEnumerate on
 //   that handle then gets 0x12, as on the SDK's path
-// each completion removes the hold in the same step under the lock (design 5.4: a cancel sees it pending or done). Then
+// each completion removes the hold in the same step under the lock (design 5.4: a cancel sees it pending or done). Fix 1
+// (F4): on every completion path every line is built and pushed, every scratch buffer allocated and the failed mark set
+// BEFORE the first guest write, and the hold's Remove and its reference's take (R332) follow the completion at once, with
+// nothing that can throw after the first guest write: a throw can never leave a completed hold listed, to be written
+// again by the next frame after the game saw its completion. Fix 1 (R332): every enumerator reference this step looks up
+// or takes out goes into `released` (reserved before the lock, so a push never allocates), released after the lock. Then
 // the kept blocks no hold points at any more are freed (with the lock released). Lines, written after the lock:
 //   boards: hold @<overlapped> view 0x<8 hex> -> <ready|page <n> rows|own row|failed (<why>)>[ (top for around)] after
 //     <ms> ms
@@ -2379,6 +2442,9 @@ void BoardStep() {
   if (!ks) return;
   std::vector<std::string> lines;
   std::vector<uint32_t> to_free;
+  // fix 1 (R332): the enumerator references phase B looks up or takes out, released when this function returns (after
+  // overlapped_mu, also on the catch's path: it lives outside the try)
+  std::vector<EnumeratorRef> released;
   try {
     struct Seen {
       uint32_t overlapped = 0, handle = 0, results = 0, size = 0;
@@ -2414,8 +2480,10 @@ void BoardStep() {
                                                v.state.fresh->total, guest.rows);
       }
     }
+    released.reserve(2 * bh::kMaxHolds);  // R332: per claimed hold (at most kMaxHolds) its lookup and its reference
     {  // Phase B: the decisions and the completions, each one step under the lock
       std::lock_guard<std::mutex> olock(s.overlapped_mu);
+      s.board_failed.reserve(kMaxFailedMarks);  // F4: MarkBoardFailed below then never allocates
       std::vector<uint32_t> claimed;
       for (const bh::Hold& h : s.board_holds.All()) {
         if (h.enumerated) claimed.push_back(h.overlapped);
@@ -2426,13 +2494,23 @@ void BoardStep() {
           if (x.enumerated && x.overlapped == ov) h = &x;
         }
         if (!h) continue;  // removed meanwhile
+        // R332: room for this hold's two pushes to `released` without an allocation (never short: at most kMaxHolds
+        // claimed holds); were it short, this hold and the rest wait for the next frame
+        if (released.size() + 2 > released.capacity()) break;
         const uint32_t age = bh::AgeMs(now, h->began_ms);
         const std::string head = fmt::format("boards: hold @{} view 0x{:08X}", Hex8(ov), h->key.view);
-        // R327: the handle closed (or its value reissued) since the claim: the game no longer polls this overlapped
-        auto e = ks->object_table()->LookupObject<rex::system::XEnumerator>(h->handle);
+        // R327: the handle closed (or its value reissued) since the claim: the game no longer polls this overlapped.
+        // Fix 1 (R332): the hold's own reference (State::board_refs) keeps its enumerator alive, so that object's guest
+        // memory (CreateNative's) cannot be freed and given to a new object: a closed handle whose slot and value were
+        // reissued to a new enumerator resolves here to a different guest_object, and handle plus guest_object is a
+        // sound identity of the claimed enumerator (without the reference, a close and a new create of the same size
+        // could give back the same handle AND the same guest address: review F2).
+        released.push_back(ks->object_table()->LookupObject<rex::system::XEnumerator>(h->handle));
+        const EnumeratorRef& e = released.back();
         if (!e || e->guest_object() != h->enumerator) {
           lines.push_back(fmt::format("{} -> dropped (handle closed) after {} ms", head, age));
           s.board_holds.Remove(ov);
+          released.push_back(TakeBoardRef(s, ov));
           continue;
         }
         const Seen* v = nullptr;
@@ -2474,45 +2552,69 @@ void BoardStep() {
           what = d.verdict == bh::Verdict::kServeBuilt ? "ready" : "own row";
         }
         if (failed) what = "failed (" + why + ")";
-        bool completed = false;
+        // Fix 1 (F4): first the path, from reads only (nothing written yet); then everything that allocates (the
+        // lines, the scratch buffer, the failed mark); then the guest writes and the completion, and at once the hold's
+        // Remove and its reference's take (R332). Nothing after the first guest write allocates or throws.
+        enum class Path { kNoWrite /* removed, nothing written */, kFail, kNullBuffer, kShort, kServe };
+        Path path = Path::kNoWrite;
         if (!Mapped(ov, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) {
           what = "not completed (overlapped not writable)";
         } else if (failed) {
-          ks->CompleteOverlappedEx(ov, kBoardFailResult, kBoardFailExtended, 0);
-          MarkBoardFailed(s, ov);
-          completed = true;
+          path = Path::kFail;
         } else if (h->buffer == 0) {  // R329: as the SDK's run answers a null buffer
-          ks->CompleteOverlappedEx(ov, kBadParameter, X_HRESULT_FROM_WIN32(kBadParameter), 0);
+          path = Path::kNullBuffer;
           what = fmt::format("buffer 0 ({:#x})", kBadParameter);
-          completed = true;
         } else if (h->length < h->size) {  // R329: the game allocates the size the create wrote: never expected
-          ks->CompleteOverlappedEx(ov, kShortBuffer, X_HRESULT_FROM_WIN32(kShortBuffer), 0);
+          path = Path::kShort;
           what = fmt::format("buffer short (length {:#x} < size {:#x}: {:#x})", h->length, h->size, kShortBuffer);
-          completed = true;
         } else if (!Mapped(h->buffer, h->size, rex::memory::PageAccess::kReadWrite)) {
           what = "not completed (buffer not writable)";
         } else {
-          // R330 (L22cq 6): the SDK enumerator's one item is consumed first, through its own WriteItems (sdk-ro
-          // xenumerator.h:63; XStaticUntypedEnumerator's advances current_item_, xenumerator.cpp:55-73) into a host
-          // scratch buffer of item_size (xenumerator.h:66), so a later XamEnumerate on this handle gets 0x12 as on the
-          // SDK's own path after its item. An allocation that throws leaves the hold as it is (the catch below).
-          std::vector<uint8_t> scratch(e->item_size());
-          uint32_t consumed = 0;
-          e->WriteItems(0, scratch.data(), &consumed);
-          if (bytes) std::memcpy(Host(h->results), bytes->data(), h->size);  // kServe: the page's results
-          std::memcpy(Host(h->buffer), Host(h->results), h->size);           // one item, as XamEnumerate copies it
-          ks->CompleteOverlappedEx(ov, 0, 0, 1);
-          completed = true;
+          path = Path::kServe;
           if (top) what += " (top for around)";
         }
+        const uint32_t results = h->results, size = h->size, buffer = h->buffer;
+        // R330 (L22cq 6): a served hold consumes the SDK enumerator's one item first, through its own WriteItems
+        // (sdk-ro xenumerator.h:63; XStaticUntypedEnumerator's advances current_item_, xenumerator.cpp:55-73) into a
+        // host scratch buffer of item_size (xenumerator.h:66), so a later XamEnumerate on this handle gets 0x12 as on
+        // the SDK's own path after its item. The scratch is allocated here, before any guest write.
+        std::vector<uint8_t> scratch;
+        if (path == Path::kServe) scratch.resize(e->item_size());
         lines.push_back(fmt::format("{} -> {} after {} ms", head, what, age));
-        const std::optional<bh::Hold> gone = s.board_holds.Remove(ov);
-        if (completed && gone) {  // the game may read the block after this completion: a kept one is never freed
-          if (const auto it = std::find(s.board_kept.begin(), s.board_kept.end(), gone->results);
-              it != s.board_kept.end()) {
+        const bool completes = path != Path::kNoWrite;
+        // the game may read the block after this completion: a kept one is never freed (its line built here, before)
+        const bool block_kept =
+            completes && std::find(s.board_kept.begin(), s.board_kept.end(), results) != s.board_kept.end();
+        if (block_kept) {
+          lines.push_back(fmt::format("boards: block @{} kept for the process (its hold completed)", Hex8(results)));
+        }
+        if (path == Path::kFail) MarkBoardFailed(s, ov);  // for BoardFailedTake; within the reserve: no allocation
+        switch (path) {  // the guest writes and the completion
+          case Path::kNoWrite:
+            break;
+          case Path::kFail:
+            ks->CompleteOverlappedEx(ov, kBoardFailResult, kBoardFailExtended, 0);
+            break;
+          case Path::kNullBuffer:
+            ks->CompleteOverlappedEx(ov, kBadParameter, X_HRESULT_FROM_WIN32(kBadParameter), 0);
+            break;
+          case Path::kShort:
+            ks->CompleteOverlappedEx(ov, kShortBuffer, X_HRESULT_FROM_WIN32(kShortBuffer), 0);
+            break;
+          case Path::kServe: {
+            uint32_t consumed = 0;
+            e->WriteItems(0, scratch.data(), &consumed);
+            if (bytes) std::memcpy(Host(results), bytes->data(), size);  // kServe: the page's results
+            std::memcpy(Host(buffer), Host(results), size);              // one item, as XamEnumerate copies it
+            ks->CompleteOverlappedEx(ov, 0, 0, 1);
+            break;
+          }
+        }
+        s.board_holds.Remove(ov);                 // at once (h points at a removed entry from here)
+        released.push_back(TakeBoardRef(s, ov));  // within the reserve checked above: no allocation
+        if (block_kept) {
+          if (const auto it = std::find(s.board_kept.begin(), s.board_kept.end(), results); it != s.board_kept.end()) {
             s.board_kept.erase(it);
-            lines.push_back(fmt::format("boards: block @{} kept for the process (its hold completed)",
-                                        Hex8(gone->results)));
           }
         }
       }
@@ -2665,10 +2767,14 @@ void SampleRoom(State& s, std::optional<uint32_t> mgr16, std::vector<std::string
 
 }  // namespace
 
-// M1 B3 (R314; rp_live.h): THE GATE, the failed mark and the reset's drop.
+// M1 B3 (R314; rp_live.h): THE GATE, the failed mark and the reset's drop. Fix 1 (R331, review F1): the start's term is
+// an ONLINE start only (rpo_live.h Started() == Start::kOnline; GateOnline's Answers is true for kOffline too, which
+// held an offline start's boards that today take the SDK's CompleteOverlappedDeferredEx). Started() is stored once by
+// AtPostSetup and never changes after it in the game (rpo_live.cpp Started; only the host tests' ResetForTest clears
+// it), so the gate cannot turn off under a claimed hold: never rpo::live::Online() here.
 bool BoardHoldsOn() {
   return g_online.load(std::memory_order_relaxed) && g_board_holds.load(std::memory_order_acquire) &&
-         rpo::live::Answers(rpo::live::Started());  // the test GateOnline uses
+         rpo::live::Started() == rpo::live::Start::kOnline;
 }
 
 bool BoardFailedTake(uint32_t overlapped) {
@@ -2683,9 +2789,11 @@ bool BoardFailedTake(uint32_t overlapped) {
 void BoardDropHold(uint32_t overlapped) {
   State& s = St();
   std::optional<rpo::board_hold::Hold> gone;
+  EnumeratorRef released;  // fix 1 (R332): declared before the lock, so its last release runs after it
   {
     std::lock_guard<std::mutex> olock(s.overlapped_mu);
     gone = s.board_holds.Remove(overlapped);  // no completion, nothing written into guest memory
+    if (gone) released = TakeBoardRef(s, overlapped);
   }
   if (!gone) return;
   rp::LogLine(fmt::format("boards: hold @{} dropped (reset) after {} ms", Hex8(overlapped),
@@ -2798,8 +2906,13 @@ void Install(const Switch& sw) {
     GateOnline(h.enumerate_later, std::optional<uint32_t>());  // M1 B3 (review L22ch m1)
   }
   if (mode != InstallMode::kOn) return;
-  // M1 B3 (R328): the board test switch, online only, through np_session.h TestSwitch (nullptr unless the switches are
-  // allowed: a test folder under online), handed to rpo_live.h SetBoardTest (empty when not given)
+  // M1 B3 (R328): the board test switch, online only, through np_session.h TestSwitch, handed to rpo_live.h SetBoardTest
+  // (empty when not given). Fix 1 (F5): Install runs after np::SetSwitchContext on every launch path (the app's
+  // OnPostInitLogging -> NetplayAtStart sets it, dead_or_alive_4_app.h:580; Install is reached from OnPostLoadXexImage ->
+  // rp::AtStart, dead_or_alive_4_app.h:772, rp_log.cpp:294; the SDK calls the first before the second, rex_app.cpp:145
+  // and :251). TestSwitch's "online" there is a netplay session (session_), which DOA4_RP=online refuses, so this switch
+  // is read from the environment whether or not a test folder is set (np_core.cpp:695 SwitchesAllowed). Ruling R334:
+  // it keeps the project's test-switch rule as it is (no test-folder gate outside a netplay session).
   if (online) {
     const char* board_test = doa4::np::TestSwitch("DOA4_RPO_BOARD_TEST");
     rpo::live::SetBoardTest(board_test ? std::string_view(board_test) : std::string_view());

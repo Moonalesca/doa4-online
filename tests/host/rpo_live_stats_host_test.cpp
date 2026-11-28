@@ -1060,6 +1060,18 @@ void BoardWaitNoLog(const fs::path& root) {
   EndBoards();
 }
 
+// M1 B3 fix 1 (R333, review F3): client_up is BoardFor's "a client" test (P().client) and nothing more. Read BEFORE any
+// start and before any ResetForTest (#0850: the production initialiser's state, not the seam's): no client -> false,
+// so a hold Decide reads then fails "no client". The online start's true is pinned by BoardWaitKeepsEmpty and the two
+// tests after it. Wrong: client_up written as true (the review's surviving mutant). Not pinned: after the client's
+// thread ends (ClientEnded's fake.Replace) P().client stays made (never destroyed in the game), so under this rule
+// client_up stays true then; fix round 1's report raises that with the controller.
+void BoardWaitClientUpBeforeStart() {
+  const doa4::rpo::board_hold::BoardState s = live::BoardWait(KeyOf(0, kOwn, 0x0F));
+  CHECK(!s.client_up);
+  CHECK(!s.fresh.has_value() && s.fate == rs::FetchFate::kNone && !s.sent_ms.has_value());
+}
+
 // BoardWantFirst puts a key ahead of earlier wants: two creates want A and B at the back (before any frame), then
 // WantFirst(C): the first frame sends C, then A. No line. A second WantFirst while C flies: kInFlight. Wrong: WantFirst
 // as a plain Want (A first), a line per call.
@@ -1231,6 +1243,7 @@ void TestSwitchJunk(const fs::path& root) {
 int main() {
   DefaultStops();
   BeforeStart();  // first, before any reset (#0850)
+  BoardWaitClientUpBeforeStart();  // M1 B3 fix 1 (R333): also before any start and any reset
   {  // Task 21 (R256): AtPostSetup refuses an online start without a captured costume table; a made-up one (6 each)
     std::array<uint8_t, 25> table{};
     table.fill(6);

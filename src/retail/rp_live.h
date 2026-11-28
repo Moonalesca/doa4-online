@@ -209,7 +209,10 @@ void Entry(const char* function, uint32_t r3, uint32_t r4, uint32_t lr);
 // (X_ERROR_FUNCTION_FAILED 0x65B, extended 0x8007065B, length 0) or serves the create's own-row block (a served hold
 // consumes the SDK enumerator's item, R330); XCancelOverlapped (CancelHook) completes it as cancelled
 // and leaves the download running. Every such step writes one "boards: hold @<overlapped> ..." line to live_calls.log.
-// THE GATE: g_online, the stand-in's async answers on (Members::later at Install), and rpo::live::Answers(Started()).
+// THE GATE: g_online, the stand-in's async answers on (Members::later at Install), and an ONLINE start
+// (rpo::live::Started() == Start::kOnline: fixed for the process once the start returns; an offline start's boards take
+// the SDK's path as today, M1 B3 fix 1, R331). Each claimed hold keeps a reference to its enumerator until it leaves the
+// list (fix 1, R332).
 bool BoardHoldsOn();
 // True ONCE for a board request on `overlapped` that the frame step completed as failed (the failure text's mark; the
 // game hook of a later task reads it); cleared when taken and at the next successful claim on that overlapped.
