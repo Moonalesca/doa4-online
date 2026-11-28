@@ -96,6 +96,8 @@ set(DEADORALIVE4_SOURCES
     src/doa4_doa2u_copies.cpp
     src/doa4_doa2u_select.cpp
     src/doa4_doa2u_eyes.cpp
+    # The DOA2U one-pick import's child-process runner (one-pick plan Task 3, doa4_doa2u_import_runner.cpp).
+    src/doa4_doa2u_import_runner.cpp
     src/net/np_core.cpp
     src/net/np_exec.cpp
     src/net/np_gekko.cpp

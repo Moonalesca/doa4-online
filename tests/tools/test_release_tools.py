@@ -1575,7 +1575,7 @@ PICOSHA2 = ("src/doa4_updater.cpp", 16, "picosha2/picosha2.h")
 # The runner's WINDOWS_HEADERS, written out here: a name dropped from or added to the constant fails a check below.
 WINDOWS_HEADERS_PIN = ("windows.h", "winsock2.h", "ws2tcpip.h", "winhttp.h", "bcrypt.h", "iphlpapi.h", "intrin.h", "process.h",
                        "psapi.h", "shlobj.h", "shellapi.h", "shobjidl.h", "knownfolders.h", "objbase.h", "wincodec.h",
-                       "winioctl.h", "wrl/client.h", "mstcpip.h", "wlanapi.h", "io.h", "direct.h", "conio.h")
+                       "winioctl.h", "wrl/client.h", "mstcpip.h", "wlanapi.h", "tlhelp32.h", "io.h", "direct.h", "conio.h")
 # C and C++ standard headers that the sources include inside a Windows-only block (they are no Windows headers).
 STANDARD_IN_WINDOWS_BLOCKS = ("cwchar",)
 
