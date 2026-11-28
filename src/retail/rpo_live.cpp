@@ -1677,7 +1677,7 @@ void BoardsFrame(Client& c, uint32_t now) {
   {
     std::lock_guard<std::mutex> l(f.mu);
     const auto drop = [&](const stats::BoardKey& key, const std::string& why) {
-      p.boards.Done(key);
+      p.boards.Done(key, true);  // M1 B3: a drop (kFailed for the board holds)
       ++f.counters.dropped;
       char t[64];
       std::snprintf(t, sizeof t, "boards: fetch of view 0x%08X dropped (", key.view);
@@ -1706,7 +1706,7 @@ void BoardsFrame(Client& c, uint32_t now) {
       } else if (std::string why; !p.boards.Put(key, b->page, now, &why)) {
         drop(key, why);  // "mismatch" or "rank 0" (fix round 1)
       } else {
-        p.boards.Done(key);
+        p.boards.Done(key, false);  // M1 B3: Put (fresh or stored stale)
         ++f.counters.pages;
       }
     }
@@ -1723,7 +1723,7 @@ void BoardsFrame(Client& c, uint32_t now) {
     }
     // (c) the wants, while fewer than kMaxBoardFetches tickets are live
     while (f.tickets.size() < kMaxBoardFetches) {
-      const std::optional<stats::BoardKey> key = p.boards.NextWant();
+      const std::optional<stats::BoardKey> key = p.boards.NextWant(Now());  // M1 B3: the send time (G3)
       if (!key) break;
       wire::BoardRead q;
       q.view_id = key->view;

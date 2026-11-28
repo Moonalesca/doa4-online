@@ -66,6 +66,7 @@
 #include "rpo_client.h"
 #include "rpo_identity.h"
 #include "rpo_net.h"
+#include "rpo_board_hold.h"  // M1 B3: kBoardViews (kPrefetchViews)
 #include "rpo_stats.h"  // Task 16b: the boards cache's types
 #include "rpo_wire.h"
 
@@ -511,9 +512,11 @@ StatsCounters StatsCount();
 // rank 0>)", the last two Put's own reasons, fix round 1);
 // nothing is resent by itself (the game's next create of the key wants it again); (b) a rise of Client::signins() over
 // the last value this step saw (the first OnFrame after an online start sees the start's sign-in; then every
-// re-sign-in): Want the player's own mode-1 pages, rows 10, of views 0x04 and 0x0F (kPrefetchViews; D11); (c) while
-// fewer than kMaxBoardFetches tickets are live, NextWant() goes out as BOARD_READ through Submit (a Submit of 0 drops
-// that want: Done, counted, one line "... dropped (no ticket)"). Taking first frees a slot for this frame's send; the
+// re-sign-in): Want the player's own mode-1 pages, rows 10, of every board view the two board screens use
+// (kPrefetchViews = board_hold::kBoardViews, 21 views; D11, widened by M1 B3, R314, G5); (c) while fewer than
+// kMaxBoardFetches tickets are live, NextWant(Now()) goes out as BOARD_READ through Submit (a Submit of 0 drops that
+// want: Done, counted, one line "... dropped (no ticket)"). A drop is Done(key, true) (Boards' kFailed, read by the
+// board holds), a Put Done(key, false) (M1 B3). Taking first frees a slot for this frame's send; the
 // prefetch before the sends lets the first frame after a sign-in send at once. The fetch's own mutex is held across
 // these steps; it calls the client (short-locked) and Boards (a leaf), and neither calls back.
 // StatsWrite (above): an own write (any fate but kOtherXuid) marks the pages of each view it names stale
@@ -529,7 +532,7 @@ StatsCounters StatsCount();
 // count reaches 0, so OnFrame step 9 (c) sends it at the first frame after the write's ACK.
 uint32_t BoardsPendingWrites(uint32_t view);
 inline constexpr size_t kMaxBoardFetches = 2;
-inline constexpr std::array<uint32_t, 2> kPrefetchViews = {0x04, 0x0F};
+inline constexpr std::array<uint32_t, 21> kPrefetchViews = board_hold::kBoardViews;  // M1 B3, R314
 std::optional<wire::BoardPage> BoardFor(uint32_t type, uint64_t pivot, uint32_t rows,
                                         const std::vector<rp::stats::View>& views);
 struct BoardCounters {

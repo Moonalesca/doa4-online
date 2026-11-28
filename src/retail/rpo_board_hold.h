@@ -1,0 +1,215 @@
+// Real online, milestone 1, bug B3 (ruling R314; R318): the ranking boards' HOLDS, pure logic. Header-only; no SDK, no
+// file, no socket, no lock (the later owner, rp_live.cpp's wiring, keeps a HoldList under its own lock).
+//
+// THE BUG AND THE FIX (design notes/plans/2026-11-24-doa4-real-online-m1/2026-11-27-b3-board-loading-design.md, sections
+// 5.7 and 6). A board create used to answer at once from the cache (rpo_stats.h Boards), so a board opened with no fresh
+// page showed the own row and the page reached only the next create. Now the game's board request is kept pending on a
+// hold list until the server's page lands, a failure, or a deadline (G1, G3). This header decides, for one hold, what
+// to do now (Decide); the wiring calls it every frame and acts on the verdict.
+//
+// DECIDE (rows checked in this order; every difference unsigned 32-bit, the clock wraps):
+//   1. ready (the results block is final)                        -> kServeBuilt
+//   2. want_refused                                              -> kFail "want refused"
+//   3. no client                                                 -> kFail "no client"
+//   4. a fresh page with rows                                    -> kServe
+//   5. a fresh page, no row, total > 0, an around-me key (mode 1) -> kWantTop (R318: re-key to TopKeyOf, want it)
+//   6. a fresh page, no row, otherwise                           -> kServeOwnRow
+//   7. the fetch dropped (FetchFate kFailed)                     -> kFail "dropped"
+//   8. now - began >= kHoldMaxMs                                 -> kFail "max wait"
+//   9. sent, not kWaitingWrite, now - sent >= kHoldSendMs        -> kFail "no answer"
+//  10. FetchFate kNone (not wanted, not in flight, no fresh page: a page stored stale) -> kWantAgain
+//  11. otherwise                                                 -> kWait
+// G3: the 10 s count from the moment the fetch is SENT (Boards::SentAt); a want held back by an own write's ACK
+// (kWaitingWrite, R164) does not count it and is bounded by the 30 s cap instead. G7 and R318: an around-me page with
+// no row of a board that has players is never answered empty (the game re-asks at rank max(1, T-8), forever on an empty
+// by-rank page); the hold switches to the top page's key (TopKeyOf: mode 0, so row 5 cannot fire again) and serves it.
+//
+// THE ALLOW LIST (G5): a create is held only for types 0, 1 and 2 (never 3, by rating: no wire mode), rows <= 10, one
+// spec, and a view of kBoardViews (every board view the two board screens use; the sign-in prefetch, rpo_live.h
+// kPrefetchViews, wants the own page of each).
+//
+// THE HOLD LIST: at most kMaxHolds entries, marks (a create that may be held) and claims (its enumerate, with the
+// game's overlapped) counted together. Mark keys by handle and replaces an unclaimed mark of the same handle; when full
+// it drops the oldest unclaimed mark (counted marks_dropped), and refuses (false, counted marks_refused) when every entry
+// is claimed. Claim: kClaimed for a marked handle and its enumerator; kAgain for a second enumerate on a claimed handle
+// (answer 0x12); kNotMine for an unmarked handle or another enumerator. A claim on an overlapped another hold has
+// replaces that hold, which is dropped, never completed (counted replaced). Remove(overlapped) gives the claimed hold
+// back (its completion or its cancel); DropMark(handle) forgets an unclaimed mark.
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "rp_enum.h"    // rp::stats_enum::Request
+#include "rp_stats.h"   // rp::stats::View
+#include "rpo_stats.h"  // stats::BoardKey, stats::FetchFate
+#include "rpo_wire.h"   // wire::BoardPage
+
+namespace doa4::rpo::board_hold {
+
+// The board views (M1 B3, R314, G5): views 0x01-0x0A, 0x0C, 0x0D, 0x0F-0x11, 0x1B-0x1D, 0x20-0x22.
+inline constexpr std::array<uint32_t, 21> kBoardViews = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0C,
+                                                         0x0D, 0x0F, 0x10, 0x11, 0x1B, 0x1C, 0x1D, 0x20, 0x21, 0x22};
+inline constexpr uint32_t kHoldSendMs = 10000;  // G3: from the send
+inline constexpr uint32_t kHoldMaxMs = 30000;   // the cap from the create, whatever the send waits for
+inline constexpr size_t kMaxHolds = 8;
+
+struct Hold {
+  uint32_t overlapped = 0, handle = 0, enumerator = 0 /* the SDK object's guest address */, buffer = 0, length = 0,
+           results = 0, size = 0;  // results/size: the block made at the create
+  uint64_t own_row = 0;
+  stats::BoardKey key;
+  rp::stats_enum::Request request;
+  std::vector<rp::stats::View> views;
+  uint32_t began_ms = 0;
+  bool ready = false /* the results block is final */, want_refused = false, enumerated = false /* claimed */;
+};
+
+enum class Verdict { kWait, kWantAgain, kServeBuilt, kServe, kWantTop, kServeOwnRow, kFail };
+
+// R318: the key AskFor gives a by-rank create at pivot 1 (the board's top page), the rows kept.
+inline stats::BoardKey TopKeyOf(const stats::BoardKey& key) {
+  stats::BoardKey top;
+  top.view = key.view;
+  top.mode = stats::kModeFromRank;
+  top.start_rank = 1;
+  top.xuid = 0;
+  top.rows = key.rows;
+  return top;
+}
+
+struct Decision {
+  Verdict verdict;
+  std::string why;  // kFail only: "no client", "dropped", "no answer", "max wait" or "want refused"
+};
+
+struct BoardState {
+  std::optional<wire::BoardPage> fresh;  // Boards::Get at now
+  stats::FetchFate fate = stats::FetchFate::kNone;
+  std::optional<uint32_t> sent_ms;  // Boards::SentAt
+  bool client_up = false;
+};
+
+inline Decision Decide(const Hold& hold, uint32_t now_ms, const BoardState& s) {
+  if (hold.ready) return {Verdict::kServeBuilt, ""};
+  if (hold.want_refused) return {Verdict::kFail, "want refused"};
+  if (!s.client_up) return {Verdict::kFail, "no client"};
+  if (s.fresh) {
+    if (!s.fresh->rows.empty()) return {Verdict::kServe, ""};
+    if (s.fresh->total > 0 && hold.key.mode == stats::kModeAround) return {Verdict::kWantTop, ""};
+    return {Verdict::kServeOwnRow, ""};
+  }
+  if (s.fate == stats::FetchFate::kFailed) return {Verdict::kFail, "dropped"};
+  if (uint32_t(now_ms - hold.began_ms) >= kHoldMaxMs) return {Verdict::kFail, "max wait"};
+  if (s.sent_ms && s.fate != stats::FetchFate::kWaitingWrite && uint32_t(now_ms - *s.sent_ms) >= kHoldSendMs) {
+    return {Verdict::kFail, "no answer"};
+  }
+  if (s.fate == stats::FetchFate::kNone) return {Verdict::kWantAgain, ""};
+  return {Verdict::kWait, ""};
+}
+
+inline bool InAllowList(const rp::stats_enum::Request& request, const std::vector<rp::stats::View>& views) {
+  if (request.type > 2 || request.rows > 10 || request.specs_count != 1 || views.size() != 1) return false;
+  for (const uint32_t v : kBoardViews) {
+    if (v == views[0].id) return true;
+  }
+  return false;
+}
+
+enum class ClaimResult { kClaimed, kAgain /* second enumerate on a claimed handle: answer 0x12 */, kNotMine };
+
+struct HoldCounters {
+  uint32_t marks_dropped = 0;  // the oldest unclaimed mark dropped for a new one (full)
+  uint32_t marks_refused = 0;  // a Mark refused: every entry claimed
+  uint32_t replaced = 0;       // a claimed hold dropped by a claim on its overlapped
+};
+
+// Not thread-safe: its owner keeps it under a lock.
+class HoldList {
+ public:
+  bool Mark(Hold hold) {
+    hold.enumerated = false;
+    for (auto it = holds_.begin(); it != holds_.end(); ++it) {
+      if (!it->enumerated && it->handle == hold.handle) {  // a new create on the same handle: the newest mark
+        holds_.erase(it);
+        holds_.push_back(std::move(hold));
+        return true;
+      }
+    }
+    if (holds_.size() >= kMaxHolds) {
+      auto oldest = holds_.begin();
+      while (oldest != holds_.end() && oldest->enumerated) ++oldest;
+      if (oldest == holds_.end()) {
+        ++counters_.marks_refused;
+        return false;
+      }
+      holds_.erase(oldest);
+      ++counters_.marks_dropped;
+    }
+    holds_.push_back(std::move(hold));
+    return true;
+  }
+
+  ClaimResult Claim(uint32_t handle, uint32_t enumerator, uint32_t buffer, uint32_t length, uint32_t overlapped) {
+    size_t mine = holds_.size();
+    bool again = false;
+    for (size_t i = 0; i < holds_.size(); ++i) {
+      if (holds_[i].handle != handle || holds_[i].enumerator != enumerator) continue;
+      if (!holds_[i].enumerated) {
+        mine = i;
+        break;
+      }
+      again = true;
+    }
+    if (mine == holds_.size()) return again ? ClaimResult::kAgain : ClaimResult::kNotMine;
+    holds_[mine].buffer = buffer;
+    holds_[mine].length = length;
+    holds_[mine].overlapped = overlapped;
+    holds_[mine].enumerated = true;
+    for (size_t i = 0; i < holds_.size();) {  // another hold's overlapped: that hold is dropped, never completed
+      if (i != mine && holds_[i].enumerated && holds_[i].overlapped == overlapped) {
+        holds_.erase(holds_.begin() + std::ptrdiff_t(i));
+        if (i < mine) --mine;
+        ++counters_.replaced;
+      } else {
+        ++i;
+      }
+    }
+    return ClaimResult::kClaimed;
+  }
+
+  std::optional<Hold> Remove(uint32_t overlapped) {
+    for (auto it = holds_.begin(); it != holds_.end(); ++it) {
+      if (it->enumerated && it->overlapped == overlapped) {
+        Hold h = std::move(*it);
+        holds_.erase(it);
+        return h;
+      }
+    }
+    return std::nullopt;
+  }
+
+  void DropMark(uint32_t handle) {
+    for (auto it = holds_.begin(); it != holds_.end(); ++it) {
+      if (!it->enumerated && it->handle == handle) {
+        holds_.erase(it);
+        return;
+      }
+    }
+  }
+
+  std::vector<Hold>& All() { return holds_; }
+  const std::vector<Hold>& All() const { return holds_; }
+  HoldCounters counters() const { return counters_; }
+
+ private:
+  std::vector<Hold> holds_;  // oldest first
+  HoldCounters counters_;
+};
+
+}  // namespace doa4::rpo::board_hold

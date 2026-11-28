@@ -18,6 +18,7 @@
 #include "../../src/retail/rpo_stats.h"
 #include "../../src/retail/rpo_unsent.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -205,6 +206,9 @@ std::string Get(const std::optional<Record>& r, const std::string& key) {
 // Go: the boards are fixed (Go: from the store's stats), no rate limit (ack7_next scripts ACK 7 for the next BOARD_READ,
 // as Go's dispatch answers ANY request over the rate), stats_next answers a STATS instead (a reply of another type).
 constexpr uint64_t kThird = kOwn + 7;
+// M1 B3 (R314, G5): the sign-in prefetch's views, the brief's literals (every board view the two board screens use)
+constexpr std::array<uint32_t, 21> kBoardViewsLit = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0C,
+                                                     0x0D, 0x0F, 0x10, 0x11, 0x1B, 0x1C, 0x1D, 0x20, 0x21, 0x22};
 struct Entry16 {
   uint64_t xuid;
   const char* name;
@@ -527,7 +531,7 @@ void ClientEnded(const fs::path& root) {
 
 // Task 16b (items 3-6, R147-R149, design 7.3 / section 9): the create answers from the cache only (the own row and a
 // want when missing or stale), OnFrame fetches (at most 2 in flight, every ticket Taken, ACK 7 / another type dropped
-// and not resent), the sign-in prefetch (views 0x04 and 0x0F, own, mode 1, rows 10) at the first sign-in and at a
+// and not resent), the sign-in prefetch (the 21 board views since M1 B3, own, mode 1, rows 10) at the first sign-in and at a
 // re-sign-in, an own write making its view's pages stale, a fresh page of no row answered as the own row and not
 // fetched again. Wrong versions are named at each step.
 void BoardsOnline(const fs::path& root) {
@@ -550,20 +554,31 @@ void BoardsOnline(const fs::path& root) {
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
   CHECK(fake.count_type(wire::kTypeBoardRead) == 0);
 
-  // 2. the first frame: the sign-in prefetch; the create's key (the same as 0x0F's prefetch) is not wanted twice; two
-  // reads in want order. Wrong: no prefetch, the prefetch of other views/modes/rows, the create's want sent twice
-  CHECK(Frames([&] { return go.Reads().size() >= 2; }, 3000));
+  // 2. the first frame: the sign-in prefetch of the 21 board views (M1 B3, R314, G5; kBoardViewsLit, the brief's
+  // literals); the create's key (the same as 0x0F's prefetch) is not wanted twice; 21 reads in want order: the create's
+  // 0x0F first, then the list's order without 0x0F. Wrong: no prefetch, the prefetch of other views/modes/rows, the old
+  // two views only, the create's want sent twice
+  CHECK(live::kPrefetchViews == kBoardViewsLit);
+  CHECK(Frames([&] { return go.Reads().size() >= 21; }, 3000));
   std::vector<wire::BoardRead> reads = go.Reads();
-  CHECK(reads.size() == 2);
-  if (reads.size() == 2) {
+  CHECK(reads.size() == 21);
+  if (reads.size() == 21) {
     CHECK(ReadIs(reads[0], 0x0F, 0x2018, 1, 0, kOwn, 10));
-    CHECK(ReadIs(reads[1], 0x04, 0x2007, 1, 0, kOwn, 10));
+    size_t i = 1;
+    for (const uint32_t v : kBoardViewsLit) {
+      if (v == 0x0F) continue;
+      // the rating prop by RatingPropOf (pinned by rpo_stats_host_test.cpp AskMap); 0x04's as a literal
+      CHECK(ReadIs(reads[i], v, doa4::rpo::stats::RatingPropOf(v).value_or(0), 1, 0, kOwn, 10));
+      ++i;
+    }
+    CHECK(ReadIs(reads[4], 0x04, 0x2007, 1, 0, kOwn, 10));
   }
   CHECK(live::BoardCount().prefetches == 1);
   CHECK(live::BoardsCacheCount().wants_refused == 1);  // the prefetch's 0x0F: wanted already
 
-  // 3. the replies are Put; the next create gets the page (names sanitised: "ab-c" -> "ABC")
-  CHECK(Frames([&] { return live::BoardCount().pages == 2; }, 3000));
+  // 3. the replies are Put (the 19 boards the fake holds empty are pages of no row); the next create gets the page
+  // (names sanitised: "ab-c" -> "ABC")
+  CHECK(Frames([&] { return live::BoardCount().pages == 21; }, 3000));
   std::optional<wire::BoardPage> page = live::BoardFor(0, kOwn, 10, Spec(0x0F));
   CHECK(page && page->total == 3 && page->rows.size() == 3);
   if (page && page->rows.size() == 3) {
@@ -571,7 +586,7 @@ void BoardsOnline(const fs::path& root) {
     CHECK(page->rows[1].name == "ME" && page->rows[1].xuid == kOwn && page->rows[1].rank == 2);
   }
   CHECK(log.Count(head0F + "page (3 rows, total 3)") == 1);
-  CHECK(live::BoardCount().sent == 2);
+  CHECK(live::BoardCount().sent == 21);
 
   // 4. freshness (D17): fresh at +59,999, stale at +60,000: the own row, one more read at the next frame, then the page.
   // Wrong: a timer refetch, a stale page answered
@@ -580,18 +595,18 @@ void BoardsOnline(const fs::path& root) {
   g_now = 1000 + 60000;
   CHECK(!live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
   CHECK(log.Count(head0F + "own row (stale)") == 1);
-  CHECK(Frames([&] { return go.Reads().size() >= 3; }, 3000));
-  CHECK(Frames([&] { return live::BoardCount().pages == 3; }, 3000));
+  CHECK(Frames([&] { return go.Reads().size() >= 22; }, 3000));
+  CHECK(Frames([&] { return live::BoardCount().pages == 22; }, 3000));
   reads = go.Reads();
-  CHECK(reads.size() == 3 && ReadIs(reads[2], 0x0F, 0x2018, 1, 0, kOwn, 10));
+  CHECK(reads.size() == 22 && ReadIs(reads[21], 0x0F, 0x2018, 1, 0, kOwn, 10));
   CHECK(live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
 
   // 5. a by-rank create (type 1, pivot 1; the WORLD RANKING form on a player board): mode 0 from rank 1, xuid 0
   const auto spec04 = std::vector<doa4::rp::stats::View>{doa4::rp::stats::View{0x04, {1, 2, 3}}};
   CHECK(!live::BoardFor(1, 1, 10, spec04).has_value());
-  CHECK(Frames([&] { return live::BoardCount().pages == 4; }, 3000));
+  CHECK(Frames([&] { return live::BoardCount().pages == 23; }, 3000));
   reads = go.Reads();
-  CHECK(reads.size() == 4 && ReadIs(reads[3], 0x04, 0x2007, 0, 1, 0, 10));
+  CHECK(reads.size() == 23 && ReadIs(reads[22], 0x04, 0x2007, 0, 1, 0, 10));
   page = live::BoardFor(1, 1, 10, spec04);
   CHECK(page && page->rows.size() == 1 && page->rows[0].xuid == kOwn && page->rows[0].rank == 1);
 
@@ -603,7 +618,7 @@ void BoardsOnline(const fs::path& root) {
   // fix round 1 (F1): the refetch counts only once the write's ACK is in (no frame runs until then, so the want goes
   // out after it); a page fetched before the ACK would be stored stale (BoardsOwnWriteOrder)
   CHECK(WaitUntil([] { return live::BoardsPendingWrites(0x0F) == 0; }, 3000));
-  CHECK(Frames([&] { return live::BoardCount().pages == 5; }, 3000));
+  CHECK(Frames([&] { return live::BoardCount().pages == 24; }, 3000));
   CHECK(live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
 
   // 7. no fetch, each with its reason (R147, R145): by rating, specs not 1, vote totals, no rating column
@@ -625,7 +640,7 @@ void BoardsOnline(const fs::path& root) {
   // stale (R156). Wrong: 0 rows answered, a refetch every create
   const auto spec0E = Spec(0x0E);
   CHECK(!live::BoardFor(0, kOwn, 10, spec0E).has_value());
-  CHECK(Frames([&] { return live::BoardCount().pages == 6; }, 3000));
+  CHECK(Frames([&] { return live::BoardCount().pages == 25; }, 3000));
   CHECK(!live::BoardFor(0, kOwn, 10, spec0E).has_value());
   CHECK(log.Count("boards: create view 0x0000000E type 0 rows 10 -> own row (missing)") == 2);
   Frames([] { return false; }, 150);
@@ -643,7 +658,7 @@ void BoardsOnline(const fs::path& root) {
   Frames([] { return false; }, 150);
   CHECK(go.Reads().size() == before + 2);  // not resent
   CHECK(!live::BoardFor(0, kOther, 10, Spec(0x0F)).has_value());
-  CHECK(Frames([&] { return live::BoardCount().pages == 7; }, 3000));
+  CHECK(Frames([&] { return live::BoardCount().pages == 26; }, 3000));
   page = live::BoardFor(0, kOther, 10, Spec(0x0F));
   CHECK(page && page->rows.size() == 3);
 
@@ -682,16 +697,17 @@ void BoardsOnline(const fs::path& root) {
   CHECK(Frames([&] {
     size_t n = 0;
     for (const Received& r : fake.received_of(wire::kTypeBoardRead)) n += r.conn == 2;
-    return n >= 2;
+    return n >= 21;
   }, 3000));
   size_t on2 = 0;
   for (const Received& r : fake.received_of(wire::kTypeBoardRead)) {
     if (r.conn != 2) continue;
     const std::optional<wire::BoardRead> q = wire::DecodeBoardRead(r.body);
-    CHECK(q && q->mode == 1 && q->xuid == kOwn && q->rows == 10 && (q->view_id == 0x04 || q->view_id == 0x0F));
+    CHECK(q && q->mode == 1 && q->xuid == kOwn && q->rows == 10 &&
+          std::find(kBoardViewsLit.begin(), kBoardViewsLit.end(), q->view_id) != kBoardViewsLit.end());
     ++on2;
   }
-  CHECK(on2 == 2);
+  CHECK(on2 == 21);
   live::ResetForTest();
   live::SetClockForTest({});
   live::SetReconnectForTest(std::nullopt);
@@ -718,7 +734,7 @@ void BoardsOwnWriteOrder(const fs::path& root) {
   live::SetClockForTest([] { return g_now; });
   CHECK(live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink()).start ==
         live::Start::kOnline);
-  CHECK(Frames([&] { return live::BoardCount().pages == 2; }, 3000));  // the prefetch
+  CHECK(Frames([&] { return live::BoardCount().pages == 21; }, 3000));  // the prefetch
   CHECK(live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
   // a fetch IN FLIGHT when the write is handed over (the page around kOther: sent by one frame, Put by a later one)
   CHECK(!live::BoardFor(0, kOther, 10, Spec(0x0F)).has_value());
@@ -730,7 +746,7 @@ void BoardsOwnWriteOrder(const fs::path& root) {
   CHECK(live::BoardsPendingWrites(0x0F) == 1);
   CHECK(!live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
   // the in-flight read is answered before the ACK (700 ms): Put, but stored stale (F1's generation)
-  CHECK(Frames([&] { return live::BoardCount().pages == 3; }, 3000));
+  CHECK(Frames([&] { return live::BoardCount().pages == 22; }, 3000));
   CHECK(live::BoardsPendingWrites(0x0F) == 1);  // the precondition: the page arrived before the ACK
   CHECK(live::BoardsCacheCount().stale_puts == 1);
   CHECK(!live::BoardFor(0, kOther, 10, Spec(0x0F)).has_value());
@@ -744,7 +760,7 @@ void BoardsOwnWriteOrder(const fs::path& root) {
   // the ACK reaches the outbox: nothing pending; the next frames send the held keys, and their pages are fresh
   CHECK(WaitUntil([] { return live::BoardsPendingWrites(0x0F) == 0; }, 3000));
   CHECK(live::BoardsCacheCount().writes_acked == 1);
-  CHECK(Frames([&] { return live::BoardCount().pages == 5; }, 3000));
+  CHECK(Frames([&] { return live::BoardCount().pages == 24; }, 3000));
   CHECK(go.Reads().size() == sent0 + 3);
   CHECK(live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
   CHECK(live::BoardFor(0, kOther, 10, Spec(0x0F)).has_value());
@@ -767,7 +783,7 @@ void BoardsSurvivalTiming(const fs::path& root) {
   live::SetClockForTest([] { return g_now; });
   CHECK(live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink()).start ==
         live::Start::kOnline);
-  CHECK(Frames([&] { return live::BoardCount().pages == 2; }, 3000));  // the prefetch (0x04 and 0x0F)
+  CHECK(Frames([&] { return live::BoardCount().pages == 21; }, 3000));  // the prefetch (the 21 board views)
   // the run's end: the write of view 0x04 (its rating p20000007), the first create at once
   CHECK(live::StatsWrite(kOwn, {{0x04, {{"p20000007", "0000000000000064"}}}}).fate == live::WriteFate::kQueued);
   CHECK(!live::BoardFor(0, kOwn, 10, Spec(0x04)).has_value());
@@ -842,7 +858,7 @@ void BoardsAdoptedRecord(const fs::path& root) {
         live::Start::kOnline);
   CHECK(log.Holds("stats: 0 unsent write(s) from an earlier run"));  // the precondition: Load could not read it
   if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-  CHECK(Frames([&] { return live::BoardCount().pages == 2; }, 3000));  // the prefetch
+  CHECK(Frames([&] { return live::BoardCount().pages == 21; }, 3000));  // the prefetch
   CHECK(live::StatsWrite(kOwn, {{0x0F, {{"p20000018", "00000000000026ac"}}}}).fate == live::WriteFate::kQueued);
   // the old record is adopted at W's Append (counted), sent first and acked at once: W stays pending
   CHECK(WaitUntil([&] { return live::BoardsCacheCount().writes_acked >= 1; }, 3000));

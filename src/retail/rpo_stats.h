@@ -99,9 +99,9 @@ class Views {
 // drops it, counted, when its view_id is not the key's view or its rating_prop is not RatingPropOf(key.view); a Put of a
 // key not held while kMaxBoardPages pages are held first evicts the page with the oldest stamp (the largest unsigned age
 // at `now`), counted. Want(key) queues a fetch; false, counted, for a key already wanted or in flight, or while
-// kMaxBoardWants keys wait to be sent (keys in flight are not counted there: OnFrame keeps at most two). NextWant() moves
-// the oldest wanted key to in flight; Done(key) ends its flight (after its Put or its drop). One leaf mutex, held for each
-// whole call, never across a call out.
+// kMaxBoardWants keys wait to be sent (keys in flight are not counted there: OnFrame keeps at most two). NextWant(now)
+// moves the first wanted key to in flight; Done(key, dropped) ends its flight (after its Put: false; after its drop:
+// true; M1 B3, THE FATES below). One leaf mutex, held for each whole call, never across a call out.
 // Fix round 1 (R158, F1): OWN WRITES AND THE SERVER'S ORDER. A board read leaves on a ticket from OnFrame, an own stats
 // write from the client thread's one-at-a-time outbox: nothing orders them on the wire, so a page may be answered
 // before the server applied a write the player already made. Each view has a generation and a count of own writes
@@ -129,13 +129,26 @@ class Views {
 // another player's server data, so the stand-in's answered column, kAnsweredColumns, never replaces it) (rank 1, rating
 // 0, no column when the record gives no row), then rank = the page row's rank and name = its name.
 //
+// THE FATES (M1 B3, R314: the board holds of rpo_board_hold.h read them). Fate(key): kInFlight between NextWant and Done;
+// kWaitingWrite for a wanted key held back by an own write of its view pending (R164); kWanted while queued otherwise;
+// kFailed from a Done(key, true) (a drop: an ACK, a failed or malformed reply, a Put refused) until the next accepted
+// Want or WantFirst of the key, which clears it (a refused one leaves it: the key is not wanted); kNone otherwise (never
+// wanted, or Done(key, false): the reply was Put, fresh or stale). NextWant(now) records the send time; SentAt(key)
+// gives it while the key is in flight and after its Done, until the next accepted Want or WantFirst of the key.
+// WantFirst(key) queues a key not wanted at the FRONT (kQueued; kRefusedFull, counted in wants_refused, at
+// kMaxBoardWants), moves an already wanted key to the front (kPromoted; never refused, it already counts), and leaves
+// a key in flight alone (kInFlight). NextWant gives the FIRST wanted key whose view has no own write pending (the oldest
+// Want, unless a WantFirst put one ahead).
+//
 // What one hostile BOARD can make the game keep (R153, #0884): a page is at most 10 rows (the codec) of a 15-byte name
-// and 64 props of 12 bytes each, so about 8 KB; the cache keeps at most 32 pages (about 250 KB) until they are evicted or
-// the process ends, and answers each for at most 60 s after its Put; the wants at most 8 keys. Each create's results
-// block is the size the game's own request gives (rp_enum.h BufferSize), page or not.
+// and 64 props of 12 bytes each, so about 8 KB; the cache keeps at most 64 pages (about 500 KB; M1 B3 raised it from
+// 32 for the 21 prefetched views) until they are evicted or the process ends, and answers each for at most 60 s after
+// its Put; the wants at most 32 keys (from 8, M1 B3); the fates and send times at most kMaxBoardPages keys each (the
+// oldest entry forgotten first; keys of the game's own creates, not of a BOARD). Each create's results block is the size
+// the game's own request gives (rp_enum.h BufferSize), page or not.
 inline constexpr uint32_t kBoardFreshMs = 60000;
-inline constexpr size_t kMaxBoardPages = 32;
-inline constexpr size_t kMaxBoardWants = 8;
+inline constexpr size_t kMaxBoardPages = 64;
+inline constexpr size_t kMaxBoardWants = 32;
 inline constexpr uint8_t kModeFromRank = 0, kModeAround = 1;  // BOARD_READ mode (WIRE.md:58)
 // vote totals: no player board, R145
 inline constexpr std::array<uint32_t, 4> kVoteTotalViews = {0x12, 0x13, 0x14, 0x15};
@@ -166,6 +179,10 @@ struct BoardsCounters {
   uint32_t writes_queued = 0, writes_acked = 0;  // fix round 1 (F1): WriteQueued and WriteAcked calls
 };
 
+// M1 B3 (R314): a key's fetch as the board holds see it (THE FATES above)
+enum class FetchFate { kNone, kWanted, kInFlight, kWaitingWrite, kFailed };
+enum class WantResult { kQueued, kPromoted, kInFlight, kRefusedFull };
+
 class Boards {
  public:
   std::optional<wire::BoardPage> Get(const BoardKey& key, uint32_t now_ms) const;
@@ -174,8 +191,11 @@ class Boards {
   // false: dropped ("mismatch" or "rank 0" in *why when given)
   bool Put(const BoardKey& key, wire::BoardPage page, uint32_t now_ms, std::string* why = nullptr);
   bool Want(const BoardKey& key);
-  std::optional<BoardKey> NextWant();
-  void Done(const BoardKey& key);
+  WantResult WantFirst(const BoardKey& key);            // M1 B3: to the front (THE FATES)
+  std::optional<BoardKey> NextWant(uint32_t now_ms);    // M1 B3: records the send time
+  void Done(const BoardKey& key, bool dropped);         // M1 B3: dropped -> kFailed
+  FetchFate Fate(const BoardKey& key) const;            // M1 B3
+  std::optional<uint32_t> SentAt(const BoardKey& key) const;  // M1 B3
   void MarkStale(uint32_t view);
   void WriteQueued(uint32_t view);   // fix round 1 (F1): MarkStale + one pending own write
   void WriteAcked(uint32_t view);    // fix round 1 (F1): one pending write ends; the generation bumps
@@ -183,9 +203,10 @@ class Boards {
   size_t InFlight() const;
   size_t Pages() const;
   BoardsCounters counters() const;
-  void Clear();  // every page, want and counter (the process's test reset)
+  void Clear();  // every page, want, fate, send time and counter (the process's test reset)
 
  private:
+  void ClearFateLocked(const BoardKey& key);  // an accepted Want or WantFirst: the drop and the send time forgotten
   struct Page {
     BoardKey key;
     wire::BoardPage page;
@@ -201,6 +222,12 @@ class Boards {
   std::vector<BoardKey> wants_;
   std::vector<Flight> flying_;
   std::map<uint32_t, uint32_t> gen_, pending_;  // per view (F1)
+  struct SentTime {
+    BoardKey key;
+    uint32_t at = 0;
+  };
+  std::vector<BoardKey> failed_;  // M1 B3: Done(key, true) keys, oldest first, at most kMaxBoardPages
+  std::vector<SentTime> sent_;    // M1 B3: NextWant's send times, oldest first, at most kMaxBoardPages
   BoardsCounters counters_;
 };
 

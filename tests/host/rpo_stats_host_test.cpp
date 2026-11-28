@@ -10,6 +10,7 @@
 // Wrong implementations each group excludes are named at the group.
 
 #include "../../src/retail/rp_stats.h"
+#include "../../src/retail/rpo_board_hold.h"  // M1 B3: kBoardViews and TopKeyOf (header-only)
 #include "../../src/retail/rpo_stats.h"
 #include "../../src/retail/rpo_wire.h"
 
@@ -480,53 +481,181 @@ void BoardsFresh() {
   CHECK(m.Put(k, page, 200) && !m.Stale(k, 200));  // a new Put clears the mark
 }
 
-// Item 4 (R148): at most 32 pages, the oldest STAMP evicted (the stamps are not in insertion order, so evicting the first
-// inserted differs); at most 8 wants; a key wanted or in flight refused. Wrong versions: 31 or 33, the first inserted
-// evicted, a replace counted as an eviction, a 9th want taken, a duplicate want or an in-flight key queued again.
-void BoardsBounds() {
+// Item 4 (R148), "Limits" (M1 B3, R314: the bounds raised from 32 pages and 8 wants for the 21 prefetched views): at most
+// 64 pages, the oldest STAMP evicted (the stamps are not in insertion order, so evicting the first inserted differs); at
+// most 32 wants; a key wanted or in flight refused. Wrong versions: 63 or 65 pages, the first inserted evicted, a replace
+// counted as an eviction, a 31-want cap (the 32nd refused), a 33rd want taken, a duplicate want or an in-flight key
+// queued again. (This was BoardsBounds at 32 pages and 8 wants; the same steps at the new bounds.)
+void Limits() {
   rs::Boards b;
-  // 32 keys (start ranks 1..32), stamps 5000 + i except key 7 stamped 10 (the oldest), key 1 stamped 9000 (the newest)
-  for (uint32_t i = 1; i <= 32; ++i) {
+  // 64 keys (start ranks 1..64), stamps 5000 + i except key 7 stamped 10 (the oldest), key 1 stamped 9000 (the newest)
+  for (uint32_t i = 1; i <= 64; ++i) {
     const uint32_t stamp = i == 7 ? 10u : i == 1 ? 9000u : 5000u + i;
     CHECK(b.Put(Key(0x0F, 0, i, 0, 10), PageOf(0x0F, 0x2018, 1, {Row(i, i, "A")}), stamp));
   }
-  CHECK(b.Pages() == 32 && b.counters().evicted == 0);  // the 32nd evicts nothing
+  CHECK(b.Pages() == 64 && b.counters().evicted == 0);  // the 64th evicts nothing
   CHECK(b.Put(Key(0x0F, 0, 7, 0, 10), PageOf(0x0F, 0x2018, 1, {Row(7, 7, "A")}), 9100));  // a replace: no eviction
-  CHECK(b.Pages() == 32 && b.counters().evicted == 0);
-  // now key 2 (stamp 5002) is the oldest
-  CHECK(b.Put(Key(0x0F, 0, 33, 0, 10), PageOf(0x0F, 0x2018, 1, {Row(33, 33, "A")}), 9200));
-  CHECK(b.Pages() == 32 && b.counters().evicted == 1);
+  CHECK(b.Pages() == 64 && b.counters().evicted == 0);
+  // now key 2 (stamp 5002) is the oldest; the 65th evicts it
+  CHECK(b.Put(Key(0x0F, 0, 65, 0, 10), PageOf(0x0F, 0x2018, 1, {Row(65, 65, "A")}), 9200));
+  CHECK(b.Pages() == 64 && b.counters().evicted == 1);
   CHECK(!b.Held(Key(0x0F, 0, 2, 0, 10)));
   CHECK(b.Held(Key(0x0F, 0, 1, 0, 10)) && b.Held(Key(0x0F, 0, 7, 0, 10)) && b.Held(Key(0x0F, 0, 3, 0, 10)) &&
-        b.Held(Key(0x0F, 0, 33, 0, 10)));
+        b.Held(Key(0x0F, 0, 65, 0, 10)));
   // across the wrap: a stamp just before the wrap is older than one just after it
   rs::Boards w;
-  for (uint32_t i = 1; i <= 32; ++i) w.Put(Key(0x0F, 0, i, 0, 10), PageOf(0x0F, 0x2018, 1, {}), 10u + i);
-  w.Put(Key(0x0F, 0, 5, 0, 10), PageOf(0x0F, 0x2018, 1, {}), 0xFFFFFFF0u);  // key 5: before the wrap, oldest at now 50
-  for (uint32_t i = 1; i <= 32; ++i)
+  for (uint32_t i = 1; i <= 64; ++i) w.Put(Key(0x0F, 0, i, 0, 10), PageOf(0x0F, 0x2018, 1, {}), 10u + i);
+  w.Put(Key(0x0F, 0, 5, 0, 10), PageOf(0x0F, 0x2018, 1, {}), 0xFFFFFFF0u);  // key 5: before the wrap, oldest at now 90
+  for (uint32_t i = 1; i <= 64; ++i)
     if (i != 5) w.Put(Key(0x0F, 0, i, 0, 10), PageOf(0x0F, 0x2018, 1, {}), 20u + i);
-  w.Put(Key(0x0F, 0, 40, 0, 10), PageOf(0x0F, 0x2018, 1, {}), 60);
-  CHECK(!w.Held(Key(0x0F, 0, 5, 0, 10)) && w.Held(Key(0x0F, 0, 1, 0, 10)) && w.Pages() == 32);
+  w.Put(Key(0x0F, 0, 80, 0, 10), PageOf(0x0F, 0x2018, 1, {}), 90);
+  CHECK(!w.Held(Key(0x0F, 0, 5, 0, 10)) && w.Held(Key(0x0F, 0, 1, 0, 10)) && w.Pages() == 64);
 
   // wants
   rs::Boards q;
-  for (uint32_t i = 1; i <= 8; ++i) CHECK(q.Want(Key(0x0F, 0, i, 0, 10)));
-  CHECK(!q.Want(Key(0x0F, 0, 9, 0, 10)));   // a 9th waits: refused
+  for (uint32_t i = 1; i <= 32; ++i) CHECK(q.Want(Key(0x0F, 0, i, 0, 10)));  // the 32nd taken
+  CHECK(!q.Want(Key(0x0F, 0, 33, 0, 10)));  // a 33rd waits: refused
   CHECK(!q.Want(Key(0x0F, 0, 3, 0, 10)));   // already wanted
   CHECK(q.counters().wants_refused == 2);
-  CHECK(SameKey(q.NextWant(), Key(0x0F, 0, 1, 0, 10)));  // the oldest want first
+  CHECK(SameKey(q.NextWant(100), Key(0x0F, 0, 1, 0, 10)));  // the oldest want first
   CHECK(q.InFlight() == 1);
   CHECK(!q.Want(Key(0x0F, 0, 1, 0, 10)));   // in flight: refused
-  CHECK(q.Want(Key(0x0F, 0, 9, 0, 10)));    // 7 wait now: the 8th is taken (in flight is not counted)
-  CHECK(!q.Want(Key(0x0F, 0, 10, 0, 10)));
-  q.Done(Key(0x0F, 0, 1, 0, 10));
+  CHECK(q.Want(Key(0x0F, 0, 33, 0, 10)));   // 31 wait now: the 32nd is taken (in flight is not counted)
+  CHECK(!q.Want(Key(0x0F, 0, 34, 0, 10)));
+  q.Done(Key(0x0F, 0, 1, 0, 10), false);
   CHECK(q.InFlight() == 0);
-  CHECK(!q.Want(Key(0x0F, 0, 11, 0, 10)));  // still 8 waiting
-  CHECK(SameKey(q.NextWant(), Key(0x0F, 0, 2, 0, 10)));
+  CHECK(!q.Want(Key(0x0F, 0, 35, 0, 10)));  // still 32 waiting
+  CHECK(SameKey(q.NextWant(200), Key(0x0F, 0, 2, 0, 10)));
   CHECK(q.Want(Key(0x0F, 0, 1, 0, 10)));    // done: wanted again
   CHECK(q.counters().wants_refused == 5);
   rs::Boards e;
-  CHECK(!e.NextWant().has_value() && e.InFlight() == 0);
+  CHECK(!e.NextWant(100).has_value() && e.InFlight() == 0);
+}
+
+// M1 B3 (R314): each fetch fate from its producer. kWanted after Want, kInFlight after NextWant, kNone after Done(false),
+// kFailed after Done(true) until the next Want (which clears it), kWaitingWrite for a wanted key of a view with an own
+// write pending (R164), a fate per key, Clear clearing it. Wrong versions: Done(true) not kept (kNone), kFailed kept
+// after a Want, kWaitingWrite read from the view's pending count without the want (a key never wanted), a fate per view.
+void FateProducers() {
+  rs::Boards b;
+  const rs::BoardKey k = Key(0x0F, 1, 0, 7, 10);
+  const rs::BoardKey k2 = Key(0x0F, 0, 1, 0, 10);
+  CHECK(b.Fate(k) == rs::FetchFate::kNone);
+  CHECK(b.Want(k) && b.Fate(k) == rs::FetchFate::kWanted);
+  CHECK(SameKey(b.NextWant(10), k) && b.Fate(k) == rs::FetchFate::kInFlight);
+  b.Done(k, false);
+  CHECK(b.Fate(k) == rs::FetchFate::kNone);
+  CHECK(b.Want(k) && SameKey(b.NextWant(20), k));
+  b.Done(k, true);
+  CHECK(b.Fate(k) == rs::FetchFate::kFailed && b.Fate(k2) == rs::FetchFate::kNone);
+  CHECK(b.Want(k) && b.Fate(k) == rs::FetchFate::kWanted);  // the Want clears the drop
+  CHECK(SameKey(b.NextWant(30), k) && b.Fate(k) == rs::FetchFate::kInFlight);
+  b.Done(k, false);
+  CHECK(b.Fate(k) == rs::FetchFate::kNone);
+  // an own write pending: a wanted key of the view is held (kWaitingWrite); another view's want is kWanted; a key of
+  // the view that is not wanted stays kNone
+  b.WriteQueued(0x0F);
+  CHECK(b.Fate(k) == rs::FetchFate::kNone);
+  CHECK(b.Want(k) && b.Fate(k) == rs::FetchFate::kWaitingWrite);
+  const rs::BoardKey k4 = Key(0x04, 1, 0, 7, 10);
+  CHECK(b.Want(k4) && b.Fate(k4) == rs::FetchFate::kWanted);
+  b.WriteAcked(0x0F);
+  CHECK(b.Fate(k) == rs::FetchFate::kWanted);
+  // Clear clears the fates
+  CHECK(SameKey(b.NextWant(40), k));
+  b.Done(k, true);
+  CHECK(b.Fate(k) == rs::FetchFate::kFailed);
+  b.Clear();
+  CHECK(b.Fate(k) == rs::FetchFate::kNone && b.Fate(k4) == rs::FetchFate::kNone && !b.SentAt(k));
+}
+
+// M1 B3 (R314): WantFirst puts a key at the FRONT (kQueued), moves an already wanted key to the front (kPromoted), leaves
+// a key in flight alone (kInFlight), and refuses at kMaxBoardWants (kRefusedFull, counted). Wrong versions: queued at
+// the back, a wanted key queued twice, an in-flight key queued again, the cap not applied (33 waiting), a promoted key
+// refused at the cap, kFailed not cleared by WantFirst.
+void WantFirstOrder() {
+  rs::Boards b;
+  const rs::BoardKey a = Key(0x0F, 0, 1, 0, 10), c = Key(0x0F, 0, 2, 0, 10), d = Key(0x0F, 0, 3, 0, 10);
+  const rs::BoardKey e = Key(0x0F, 0, 4, 0, 10);
+  CHECK(b.Want(a) && b.Want(c));
+  CHECK(b.WantFirst(d) == rs::WantResult::kQueued);
+  CHECK(SameKey(b.NextWant(1), d));  // the front
+  CHECK(b.WantFirst(c) == rs::WantResult::kPromoted);  // c was at the back (after a)
+  CHECK(SameKey(b.NextWant(2), c) && SameKey(b.NextWant(3), a));
+  CHECK(b.WantFirst(a) == rs::WantResult::kInFlight);
+  CHECK(!b.NextWant(4).has_value() && b.InFlight() == 3);  // a was not queued again
+  // a dropped key: WantFirst clears kFailed
+  b.Done(a, true);
+  CHECK(b.Fate(a) == rs::FetchFate::kFailed);
+  CHECK(b.WantFirst(a) == rs::WantResult::kQueued && b.Fate(a) == rs::FetchFate::kWanted);
+  // the cap: 32 waiting (a and 31 more), then a new key refused (counted), a waiting one still promoted
+  for (uint32_t i = 10; i < 41; ++i) CHECK(b.Want(Key(0x0F, 0, i, 0, 10)));
+  const uint32_t refused0 = b.counters().wants_refused;
+  CHECK(b.WantFirst(e) == rs::WantResult::kRefusedFull && b.counters().wants_refused == refused0 + 1);
+  CHECK(b.WantFirst(Key(0x0F, 0, 40, 0, 10)) == rs::WantResult::kPromoted);
+  CHECK(SameKey(b.NextWant(5), Key(0x0F, 0, 40, 0, 10)) && SameKey(b.NextWant(6), a));
+  CHECK(b.Fate(e) == rs::FetchFate::kNone);
+}
+
+// M1 B3 (R314): NextWant(now) records the send time; SentAt gives it in flight and after Done (dropped or not) until the
+// next Want; none for a key never sent. Wrong versions: the time cleared at Done (a stale arrival's send lost), kept
+// across a Want (the new hold's 10 s counted from the old send), one time for every key.
+void SentAtKept() {
+  rs::Boards b;
+  const rs::BoardKey k = Key(0x0F, 1, 0, 7, 10), k2 = Key(0x04, 1, 0, 7, 10);
+  CHECK(!b.SentAt(k));
+  CHECK(b.Want(k) && b.Want(k2) && !b.SentAt(k));
+  CHECK(SameKey(b.NextWant(1234), k) && b.SentAt(k) == std::optional<uint32_t>(1234u) && !b.SentAt(k2));
+  CHECK(SameKey(b.NextWant(1300), k2) && b.SentAt(k2) == std::optional<uint32_t>(1300u));
+  b.Done(k, false);
+  CHECK(b.SentAt(k) == std::optional<uint32_t>(1234u));
+  CHECK(b.Want(k) && !b.SentAt(k));
+  CHECK(SameKey(b.NextWant(0xFFFFFFF0u), k) && b.SentAt(k) == std::optional<uint32_t>(0xFFFFFFF0u));
+  b.Done(k, true);
+  CHECK(b.SentAt(k) == std::optional<uint32_t>(0xFFFFFFF0u) && b.Fate(k) == rs::FetchFate::kFailed);
+  CHECK(b.SentAt(k2) == std::optional<uint32_t>(1300u));
+  // the bound (#0884): at most kMaxBoardPages (64) send times and drops, the oldest forgotten first. 65 keys sent and
+  // dropped: the first forgotten (none, kNone), the second and the 65th kept. Wrong versions: unbounded (the first
+  // kept), the newest forgotten, 63 kept.
+  rs::Boards c;
+  for (uint32_t i = 1; i <= 65; ++i) {
+    const rs::BoardKey ki = Key(0x0F, 0, i, 0, 10);
+    CHECK(c.Want(ki) && SameKey(c.NextWant(i), ki));
+    c.Done(ki, true);
+  }
+  CHECK(!c.SentAt(Key(0x0F, 0, 1, 0, 10)) && c.Fate(Key(0x0F, 0, 1, 0, 10)) == rs::FetchFate::kNone);
+  CHECK(c.SentAt(Key(0x0F, 0, 2, 0, 10)) == std::optional<uint32_t>(2u));
+  CHECK(c.Fate(Key(0x0F, 0, 2, 0, 10)) == rs::FetchFate::kFailed);
+  CHECK(c.SentAt(Key(0x0F, 0, 65, 0, 10)) == std::optional<uint32_t>(65u));
+  CHECK(c.Fate(Key(0x0F, 0, 65, 0, 10)) == rs::FetchFate::kFailed);
+}
+
+// M1 B3 (R314, G5): the sign-in prefetch's keys: AskFor(0, own, 10, {view}) gives a key for each of the 21 board views
+// (each view has a 65534 entry in the title table, rp_stats.h:237-), mode 1 around the own xuid. The views are the
+// brief's literals, checked equal to board_hold::kBoardViews. Wrong versions: a view with no rating column in the list
+// (no key: never prefetched), the list shorter.
+void PrefetchKeys() {
+  constexpr std::array<uint32_t, 21> kViews = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0C,
+                                               0x0D, 0x0F, 0x10, 0x11, 0x1B, 0x1C, 0x1D, 0x20, 0x21, 0x22};
+  CHECK(doa4::rpo::board_hold::kBoardViews == kViews);
+  for (const uint32_t v : kViews) {
+    const rs::BoardAsk a = rs::AskFor(0, kOwn, 10, One(v));
+    if (!a.key) std::printf("  view 0x%X: no key (%s)\n", v, a.reason.c_str());
+    CHECK(SameKey(a.key, Key(v, 1, 0, kOwn, 10)));
+    size_t ratings = 0;  // the view's 65534 (kRatingColumn) entries in the title table
+    for (const ps16::TitleColumn& c : ps16::kTitleColumns) ratings += c.view == v && c.column == 65534;
+    CHECK(ratings == 1);
+  }
+}
+
+// M1 B3 (R318): TopKeyOf(key) is the key AskFor gives a by-rank create at pivot 1: view and rows kept, mode 0,
+// start_rank 1, xuid 0. Wrong versions: the xuid kept, mode 1 kept, start_rank 0, the rows reset to 10.
+void TopKeyShape() {
+  const uint64_t x = 0x0009000000ABCDEFull;
+  const rs::BoardKey t = doa4::rpo::board_hold::TopKeyOf(Key(0x0F, 1, 0, x, 7));
+  CHECK(t.view == 0x0F && t.rows == 7 && t.mode == 0 && t.start_rank == 1 && t.xuid == 0);
+  CHECK(SameKey(rs::AskFor(1, 1, 7, One(0x0F)).key, t));
+  CHECK(SameKey(rs::AskFor(1, 1, 10, One(0x04)).key, doa4::rpo::board_hold::TopKeyOf(Key(0x04, 1, 0, x, 10))));
 }
 
 // Item 7 (R150): the guest rows of a page. Oracles: FromWireProp's map (0x2018 type 2 raw 0x80 0x25 -> p20000018 =
@@ -579,62 +708,62 @@ void BoardsOwnWrites() {
   const wire::BoardPage p04 = PageOf(0x04, 0x2007, 1, {Row(1, 7, "A")});
   // (1) Want, NextWant, MarkStale, Put -> nothing served (the fetch was sent before the mark: an older generation)
   rs::Boards a;
-  CHECK(a.Want(k) && SameKey(a.NextWant(), k));
+  CHECK(a.Want(k) && SameKey(a.NextWant(0), k));
   a.MarkStale(0x0F);
   CHECK(a.Put(k, p0F, 100));
-  a.Done(k);
+  a.Done(k, false);
   CHECK(!a.Get(k, 100) && a.Stale(k, 100) && a.Held(k) && a.counters().stale_puts == 1);
   // the control: a fetch sent after the mark (no write pending: MarkStale alone, e.g. an offline start) is fresh
-  CHECK(a.Want(k) && SameKey(a.NextWant(), k));
+  CHECK(a.Want(k) && SameKey(a.NextWant(0), k));
   CHECK(a.Put(k, p0F, 200));
-  a.Done(k);
+  a.Done(k, false);
   CHECK(a.Get(k, 200).has_value() && a.counters().stale_puts == 1);
   // (2) fetches in flight at the hand-over (WriteQueued): one answered before the write's ACK -> nothing; one Put after
   // the ACK -> nothing (an older generation); a fetch sent after the ACK -> fresh; another view unaffected.
   // Fix round 2 (D1, R164): a key of a view with a write pending is HELD by NextWant (not sent; it keeps its place).
   rs::Boards b;
   CHECK(b.Put(k, p0F, 100) && b.Get(k, 100).has_value());
-  CHECK(b.Want(k) && SameKey(b.NextWant(), k));    // in flight before the hand-over
-  CHECK(b.Want(k2) && SameKey(b.NextWant(), k2));  // in flight before the hand-over
+  CHECK(b.Want(k) && SameKey(b.NextWant(0), k));    // in flight before the hand-over
+  CHECK(b.Want(k2) && SameKey(b.NextWant(0), k2));  // in flight before the hand-over
   b.WriteQueued(0x0F);
   CHECK(b.PendingWrites(0x0F) == 1 && !b.Get(k, 100));  // marked at the hand-over
   CHECK(b.Put(k, p0F, 150));  // answered before the ACK
-  b.Done(k);
+  b.Done(k, false);
   CHECK(!b.Get(k, 150));
   CHECK(b.Want(k) && b.Want(k4));
-  CHECK(SameKey(b.NextWant(), k4));  // view 0x04: no write of its own; 0x0F's key k (wanted first) is held
-  CHECK(!b.NextWant().has_value());  // only the held key waits
+  CHECK(SameKey(b.NextWant(0), k4));  // view 0x04: no write of its own; 0x0F's key k (wanted first) is held
+  CHECK(!b.NextWant(0).has_value());  // only the held key waits
   b.WriteAcked(0x0F);
   CHECK(b.PendingWrites(0x0F) == 0);
   CHECK(b.Put(k2, p0F, 160));  // Put after the ACK, sent before it: an older generation
-  b.Done(k2);
+  b.Done(k2, false);
   CHECK(!b.Get(k2, 160));
   CHECK(b.Put(k4, p04, 160) && b.Get(k4, 160).has_value());
-  b.Done(k4);
-  CHECK(SameKey(b.NextWant(), k));  // released at pending 0: sent after the ACK
+  b.Done(k4, false);
+  CHECK(SameKey(b.NextWant(0), k));  // released at pending 0: sent after the ACK
   CHECK(b.Put(k, p0F, 170));
-  b.Done(k);
+  b.Done(k, false);
   CHECK(b.Get(k, 170).has_value());
   CHECK(b.counters().stale_puts == 2 && b.counters().writes_queued == 1 && b.counters().writes_acked == 1);
   // two writes pending: the first ACK leaves one pending, so the key stays held; a fetch in flight from before stays
   // not fresh
-  CHECK(b.Want(k2) && SameKey(b.NextWant(), k2));
+  CHECK(b.Want(k2) && SameKey(b.NextWant(0), k2));
   b.WriteQueued(0x0F);
   b.WriteQueued(0x0F);
   b.WriteAcked(0x0F);
   CHECK(b.PendingWrites(0x0F) == 1);
-  CHECK(b.Want(k) && !b.NextWant().has_value());
+  CHECK(b.Want(k) && !b.NextWant(0).has_value());
   CHECK(b.Put(k2, p0F, 180));
-  b.Done(k2);
+  b.Done(k2, false);
   CHECK(!b.Get(k2, 180));
-  // a held key is never dropped: the wants cap still counts it (8 waiting, the 9th refused)
-  for (uint32_t i = 10; i < 17; ++i) CHECK(b.Want(Key(0x0F, 0, i, 0, 10)));
-  CHECK(!b.Want(Key(0x0F, 0, 17, 0, 10)));
+  // a held key is never dropped: the wants cap still counts it (32 waiting, the 33rd refused; M1 B3 raised 8 to 32)
+  for (uint32_t i = 10; i < 41; ++i) CHECK(b.Want(Key(0x0F, 0, i, 0, 10)));
+  CHECK(!b.Want(Key(0x0F, 0, 41, 0, 10)));
   b.WriteAcked(0x0F);
-  CHECK(SameKey(b.NextWant(), k));  // the held key first (its place kept)
-  for (uint32_t i = 10; i < 17; ++i) CHECK(SameKey(b.NextWant(), Key(0x0F, 0, i, 0, 10)));
-  for (uint32_t i = 10; i < 17; ++i) b.Done(Key(0x0F, 0, i, 0, 10));
-  b.Done(k);
+  CHECK(SameKey(b.NextWant(190), k));  // the held key first (its place kept)
+  for (uint32_t i = 10; i < 41; ++i) CHECK(SameKey(b.NextWant(190), Key(0x0F, 0, i, 0, 10)));
+  for (uint32_t i = 10; i < 41; ++i) b.Done(Key(0x0F, 0, i, 0, 10), false);
+  b.Done(k, false);
   b.WriteAcked(0x0F);
   b.WriteAcked(0x0F);  // one more than queued: never below 0
   CHECK(b.PendingWrites(0x0F) == 0);
@@ -645,9 +774,9 @@ void BoardsOwnWrites() {
   rs::Boards c;
   c.WriteQueued(0x0F);
   c.WriteAcked(0x0F);
-  CHECK(c.Want(k) && SameKey(c.NextWant(), k));
+  CHECK(c.Want(k) && SameKey(c.NextWant(0), k));
   CHECK(c.Put(k, p0F, 10));
-  c.Done(k);
+  c.Done(k, false);
   CHECK(c.Get(k, 10).has_value());
   // a direct Put (no flight) counts as sent at the current generation: fresh with nothing pending
   rs::Boards d;
@@ -701,7 +830,12 @@ int main() {
   GuestRowsKeepServerValues();
   AskMap();
   BoardsFresh();
-  BoardsBounds();
+  Limits();
+  FateProducers();
+  WantFirstOrder();
+  SentAtKept();
+  PrefetchKeys();
+  TopKeyShape();
   GuestRowsOfPage();
   StandInLine();
   IdMap();

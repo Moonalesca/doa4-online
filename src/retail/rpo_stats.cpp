@@ -349,6 +349,12 @@ bool Boards::Put(const BoardKey& key, wire::BoardPage page, uint32_t now_ms, std
   return true;
 }
 
+// M1 B3 (R314): called with mu_ held
+void Boards::ClearFateLocked(const BoardKey& key) {
+  failed_.erase(std::remove(failed_.begin(), failed_.end(), key), failed_.end());
+  sent_.erase(std::remove_if(sent_.begin(), sent_.end(), [&](const SentTime& s) { return s.key == key; }), sent_.end());
+}
+
 bool Boards::Want(const BoardKey& key) {
   std::lock_guard<std::mutex> l(mu_);
   const bool known = std::find(wants_.begin(), wants_.end(), key) != wants_.end() ||
@@ -358,12 +364,32 @@ bool Boards::Want(const BoardKey& key) {
     return false;
   }
   wants_.push_back(key);
+  ClearFateLocked(key);  // M1 B3: a new fetch: the last drop and send time no longer describe it
   return true;
 }
 
-std::optional<BoardKey> Boards::NextWant() {
+WantResult Boards::WantFirst(const BoardKey& key) {
   std::lock_guard<std::mutex> l(mu_);
-  // fix round 2 (D1, R164): the oldest wanted key whose view has no own write pending; a held key keeps its place
+  if (std::any_of(flying_.begin(), flying_.end(), [&](const Flight& f) { return f.key == key; })) {
+    return WantResult::kInFlight;
+  }
+  const auto it = std::find(wants_.begin(), wants_.end(), key);
+  if (it != wants_.end()) {  // already wanted (and counted): to the front
+    std::rotate(wants_.begin(), it, it + 1);
+    return WantResult::kPromoted;
+  }
+  if (wants_.size() >= kMaxBoardWants) {
+    ++counters_.wants_refused;
+    return WantResult::kRefusedFull;
+  }
+  wants_.insert(wants_.begin(), key);
+  ClearFateLocked(key);
+  return WantResult::kQueued;
+}
+
+std::optional<BoardKey> Boards::NextWant(uint32_t now_ms) {
+  std::lock_guard<std::mutex> l(mu_);
+  // fix round 2 (D1, R164): the first wanted key whose view has no own write pending; a held key keeps its place
   const auto it = std::find_if(wants_.begin(), wants_.end(), [&](const BoardKey& w) {
     const auto p = pending_.find(w.view);
     return p == pending_.end() || p->second == 0;
@@ -372,13 +398,43 @@ std::optional<BoardKey> Boards::NextWant() {
   const BoardKey k = *it;
   wants_.erase(it);
   flying_.push_back(Flight{k, gen_[k.view]});  // F1: the view's generation at send
+  // M1 B3: the send time (a want cleared the key's old one; bounded: the oldest forgotten first)
+  sent_.erase(std::remove_if(sent_.begin(), sent_.end(), [&](const SentTime& s) { return s.key == k; }), sent_.end());
+  if (sent_.size() >= kMaxBoardPages) sent_.erase(sent_.begin());
+  sent_.push_back(SentTime{k, now_ms});
   return k;
 }
 
-void Boards::Done(const BoardKey& key) {
+void Boards::Done(const BoardKey& key, bool dropped) {
   std::lock_guard<std::mutex> l(mu_);
   flying_.erase(std::remove_if(flying_.begin(), flying_.end(), [&](const Flight& f) { return f.key == key; }),
                 flying_.end());
+  // M1 B3: a drop is kFailed until the next accepted Want or WantFirst (bounded: the oldest forgotten first)
+  if (dropped && std::find(failed_.begin(), failed_.end(), key) == failed_.end()) {
+    if (failed_.size() >= kMaxBoardPages) failed_.erase(failed_.begin());
+    failed_.push_back(key);
+  }
+}
+
+FetchFate Boards::Fate(const BoardKey& key) const {
+  std::lock_guard<std::mutex> l(mu_);
+  if (std::any_of(flying_.begin(), flying_.end(), [&](const Flight& f) { return f.key == key; })) {
+    return FetchFate::kInFlight;
+  }
+  if (std::find(wants_.begin(), wants_.end(), key) != wants_.end()) {
+    const auto p = pending_.find(key.view);
+    return p != pending_.end() && p->second != 0 ? FetchFate::kWaitingWrite : FetchFate::kWanted;  // R164's hold
+  }
+  if (std::find(failed_.begin(), failed_.end(), key) != failed_.end()) return FetchFate::kFailed;
+  return FetchFate::kNone;
+}
+
+std::optional<uint32_t> Boards::SentAt(const BoardKey& key) const {
+  std::lock_guard<std::mutex> l(mu_);
+  for (const SentTime& s : sent_) {
+    if (s.key == key) return s.at;
+  }
+  return std::nullopt;
 }
 
 void Boards::MarkStale(uint32_t view) {
@@ -435,6 +491,8 @@ void Boards::Clear() {
   flying_.clear();
   gen_.clear();
   pending_.clear();
+  failed_.clear();  // M1 B3
+  sent_.clear();
   counters_ = {};
 }
 

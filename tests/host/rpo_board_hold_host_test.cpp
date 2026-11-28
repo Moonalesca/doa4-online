@@ -1,0 +1,401 @@
+// Host test for the board holds' pure logic (src/retail/rpo_board_hold.h; real online M1 B3, rulings R314, R318; design
+// 2026-11-27-b3-board-loading-design.md sections 5.7 and 6). Built and run by run_rpo_board_hold_test.bat (the header
+// alone: no .cpp of the project is linked). Writes no file, opens no socket.
+//
+// Oracles: the task brief's Decide rows 1-11 in their order, its constants (kHoldSendMs 10000, kHoldMaxMs 30000,
+// kMaxHolds 8), its 21 board views (written out here as literals, never read from the header), the HoldList rules
+// (keyed by handle; full drops the oldest UNCLAIMED mark; refused when every entry is claimed; kAgain for a second
+// enumerate; kNotMine for an unmarked handle or another enumerator; a claim on an overlapped another hold has drops that
+// hold). Each FAIL line names its test, so a mutant's verdict is read by the named test.
+//
+// Wrong versions each test excludes are named at the test.
+#include "../../src/retail/rpo_board_hold.h"
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <optional>
+#include <string>
+#include <vector>
+
+static int g_checks = 0;
+static int g_failures = 0;
+static const char* g_test = "";
+#define CHECK(cond)                                                          \
+  do {                                                                       \
+    ++g_checks;                                                              \
+    if (!(cond)) {                                                           \
+      std::printf("FAIL %s %s:%d: %s\n", g_test, __FILE__, __LINE__, #cond); \
+      std::fflush(stdout);                                                   \
+      ++g_failures;                                                          \
+    }                                                                        \
+  } while (0)
+
+namespace bh = doa4::rpo::board_hold;
+namespace rs = doa4::rpo::stats;
+namespace wire = doa4::rpo::wire;
+namespace se = doa4::rp::stats_enum;
+using View = doa4::rp::stats::View;
+using Vd = bh::Verdict;
+using Fate = rs::FetchFate;
+
+namespace {
+
+constexpr uint32_t kBegan = 1000;
+constexpr uint64_t kOwn = 0x0009000000010203ull;
+
+rs::BoardKey Key(uint32_t view, uint8_t mode, uint32_t start, uint64_t xuid, uint8_t rows) {
+  rs::BoardKey k;
+  k.view = view;
+  k.mode = mode;
+  k.start_rank = start;
+  k.xuid = xuid;
+  k.rows = rows;
+  return k;
+}
+rs::BoardKey Around() { return Key(0x0F, 1, 0, kOwn, 10); }  // the game's own-position create (type 0, pivot own)
+
+bh::Hold HoldOf(const rs::BoardKey& key, uint32_t began = kBegan) {
+  bh::Hold h;
+  h.handle = 0x40001000;
+  h.enumerator = 0x40002000;
+  h.key = key;
+  h.began_ms = began;
+  return h;
+}
+
+// A page of `rows` rows (ranks 1..rows) out of `total`.
+wire::BoardPage PageOf(uint32_t total, uint32_t rows) {
+  wire::BoardPage p;
+  p.view_id = 0x0F;
+  p.rating_prop = 0x2018;
+  p.total = total;
+  for (uint32_t i = 0; i < rows; ++i) {
+    wire::BoardRow r;
+    r.rank = i + 1;
+    r.xuid = kOwn + i;
+    r.name = "A";
+    p.rows.push_back(r);
+  }
+  return p;
+}
+
+bh::BoardState State(Fate fate, std::optional<uint32_t> sent = std::nullopt,
+                     std::optional<wire::BoardPage> fresh = std::nullopt, bool up = true) {
+  bh::BoardState s;
+  s.fresh = std::move(fresh);
+  s.fate = fate;
+  s.sent_ms = sent;
+  s.client_up = up;
+  return s;
+}
+
+bool Is(const bh::Decision& d, Vd v, const char* why = "") {
+  const bool ok = d.verdict == v && d.why == why;
+  if (!ok) std::printf("  got verdict %d why \"%s\"\n", int(d.verdict), d.why.c_str());
+  return ok;
+}
+
+// Row 1 first: a ready block is served whatever else holds (refused want, client down, dropped, past the cap). Wrong:
+// row 1 checked after rows 2 or 3 (a built answer failed). The controls show rows 2 and 3 fire on the same state.
+void ReadyServedFirstStep() {
+  g_test = "ReadyServedFirstStep";
+  bh::Hold h = HoldOf(Around());
+  h.ready = true;
+  h.want_refused = true;
+  const bh::BoardState s = State(Fate::kFailed, kBegan, std::nullopt, false);
+  CHECK(Is(bh::Decide(h, kBegan + 40000, s), Vd::kServeBuilt));
+  h.ready = false;
+  CHECK(Is(bh::Decide(h, kBegan + 40000, s), Vd::kFail, "want refused"));  // row 2 before row 3
+  h.want_refused = false;
+  CHECK(Is(bh::Decide(h, kBegan + 40000, s), Vd::kFail, "no client"));  // row 3 before rows 7-9
+}
+
+// Row 4: a fresh page with rows is served before any failure row (kFailed, past the cap, sent long ago). Wrong: rows
+// 7-9 before row 4.
+void ServeFresh() {
+  g_test = "ServeFresh";
+  const bh::Hold h = HoldOf(Around());
+  CHECK(Is(bh::Decide(h, kBegan + 100, State(Fate::kNone, std::nullopt, PageOf(3, 3))), Vd::kServe));
+  CHECK(Is(bh::Decide(h, kBegan + 40000, State(Fate::kFailed, kBegan, PageOf(3, 3))), Vd::kServe));
+}
+
+// Row 5 (R318): an around-me page with no row of a non-empty board -> kWantTop (no empty page answered). Wrong: the
+// own row (the design's G7 empty answer route), or kServe of an empty page.
+void EmptyAroundMe() {
+  g_test = "EmptyAroundMe";
+  const bh::Hold h = HoldOf(Around());
+  CHECK(Is(bh::Decide(h, kBegan + 100, State(Fate::kNone, std::nullopt, PageOf(5, 0))), Vd::kWantTop));
+  CHECK(Is(bh::Decide(h, kBegan + 100, State(Fate::kNone, std::nullopt, PageOf(1, 0))), Vd::kWantTop));  // total 1
+}
+
+// TopKeyOf's shape (its equality with AskFor(1, 1, rows, {view}) is in rpo_stats_host_test.cpp TopKeyShape: AskFor is
+// not linked here). Wrong: the xuid kept, the start rank 0, the mode kept, the rows reset to 10.
+void TopKeyLocal() {
+  g_test = "TopKeyLocal";
+  const rs::BoardKey t = bh::TopKeyOf(Key(0x0F, 1, 0, kOwn, 7));
+  CHECK(t.view == 0x0F && t.mode == 0 && t.start_rank == 1 && t.xuid == 0 && t.rows == 7);
+}
+
+// A hold re-keyed to the top key: its fresh page with rows is served; an empty top page (mode 0) is the own row, never
+// kWantTop again (no loop). Wrong: row 5 without the mode test (kWantTop forever).
+void ToppedServed() {
+  g_test = "ToppedServed";
+  const bh::Hold h = HoldOf(bh::TopKeyOf(Around()));
+  CHECK(Is(bh::Decide(h, kBegan + 100, State(Fate::kNone, std::nullopt, PageOf(5, 5))), Vd::kServe));
+  CHECK(Is(bh::Decide(h, kBegan + 100, State(Fate::kNone, std::nullopt, PageOf(5, 0))), Vd::kServeOwnRow));
+}
+
+// Row 6: a by-rank page with no row (a start past the board's end) is the own row. Wrong: row 5 without the mode test.
+void EmptyByRankIsOwnRow() {
+  g_test = "EmptyByRankIsOwnRow";
+  const bh::Hold h = HoldOf(Key(0x0F, 0, 21, 0, 10));
+  CHECK(Is(bh::Decide(h, kBegan + 100, State(Fate::kNone, std::nullopt, PageOf(5, 0))), Vd::kServeOwnRow));
+}
+
+// Row 6: nobody on the board (total 0) is the own row, around-me included. Wrong: row 5 without the total test.
+void NobodyOnBoard() {
+  g_test = "NobodyOnBoard";
+  const bh::Hold h = HoldOf(Around());
+  CHECK(Is(bh::Decide(h, kBegan + 100, State(Fate::kNone, std::nullopt, PageOf(0, 0))), Vd::kServeOwnRow));
+}
+
+// Row 7: a drop fails at once (100 ms in, sent 50 ms in). Wrong: kFailed read as kNone (kWantAgain), or waited out.
+void DropFailsNow() {
+  g_test = "DropFailsNow";
+  const bh::Hold h = HoldOf(Around());
+  CHECK(Is(bh::Decide(h, kBegan + 100, State(Fate::kFailed, kBegan + 50)), Vd::kFail, "dropped"));
+  CHECK(Is(bh::Decide(h, kBegan + 100, State(Fate::kFailed)), Vd::kFail, "dropped"));
+}
+
+// Row 2: a hold whose want was refused fails at once. Wrong: row 2 missing (kWantAgain on kNone).
+void WantRefusedFails() {
+  g_test = "WantRefusedFails";
+  bh::Hold h = HoldOf(Around());
+  h.want_refused = true;
+  CHECK(Is(bh::Decide(h, kBegan + 1, State(Fate::kNone)), Vd::kFail, "want refused"));
+}
+
+// Row 9: the 10 s count from the SEND: sent 1000 ms in, waiting at 10,999 after it, failed at 11,000 (G3). Wrong: > for
+// >=, counted from began (failed at 10,000), no send row (waited to the cap).
+void NoAnswerFromSend() {
+  g_test = "NoAnswerFromSend";
+  const bh::Hold h = HoldOf(Around());
+  CHECK(Is(bh::Decide(h, kBegan + 10000, State(Fate::kInFlight, kBegan + 1000)), Vd::kWait));  // not from began
+  CHECK(Is(bh::Decide(h, kBegan + 10999, State(Fate::kInFlight, kBegan + 1000)), Vd::kWait));
+  CHECK(Is(bh::Decide(h, kBegan + 11000, State(Fate::kInFlight, kBegan + 1000)), Vd::kFail, "no answer"));
+}
+
+// Row 9's exception: a want held back by an own write (kWaitingWrite) does not count the send clock; the cap bounds it.
+// Wrong: the kWaitingWrite clause dropped (a send time from before the write fails the hold).
+void OwnWriteWait() {
+  g_test = "OwnWriteWait";
+  const bh::Hold h = HoldOf(Around());
+  CHECK(Is(bh::Decide(h, kBegan + 29999, State(Fate::kWaitingWrite)), Vd::kWait));
+  CHECK(Is(bh::Decide(h, kBegan + 20000, State(Fate::kWaitingWrite, kBegan + 1)), Vd::kWait));
+}
+
+// Row 8: the 30 s cap, ahead of row 9. Wrong: > for >= (waiting at 30,000), rows 8 and 9 swapped ("no answer" where both
+// fire: sent 1000 ms in, now 30,000 in).
+void MaxCap() {
+  g_test = "MaxCap";
+  const bh::Hold h = HoldOf(Around());
+  CHECK(Is(bh::Decide(h, kBegan + 30000, State(Fate::kWaitingWrite)), Vd::kFail, "max wait"));
+  CHECK(Is(bh::Decide(h, kBegan + 30000, State(Fate::kInFlight, kBegan + 1000)), Vd::kFail, "max wait"));
+  CHECK(Is(bh::Decide(h, kBegan + 30000, State(Fate::kWanted)), Vd::kFail, "max wait"));
+}
+
+// Row 10: a stale-stored arrival (kNone, no fresh page) wants again; the resend restarts the send clock. Wrong: row 10
+// missing (kWait until the cap), the send clock not restarted (failed at 11,000 after the first send).
+void StaleArrivalRewants() {
+  g_test = "StaleArrivalRewants";
+  const bh::Hold h = HoldOf(Around());
+  CHECK(Is(bh::Decide(h, kBegan + 3000, State(Fate::kNone, kBegan + 2000)), Vd::kWantAgain));
+  CHECK(Is(bh::Decide(h, kBegan + 3000, State(Fate::kNone)), Vd::kWantAgain));
+  CHECK(Is(bh::Decide(h, kBegan + 3001, State(Fate::kWanted)), Vd::kWait));  // wanted again: waiting
+  CHECK(Is(bh::Decide(h, kBegan + 24999, State(Fate::kInFlight, kBegan + 15000)), Vd::kWait));
+  CHECK(Is(bh::Decide(h, kBegan + 25000, State(Fate::kInFlight, kBegan + 15000)), Vd::kFail, "no answer"));
+  // the cap first: a resend at 25,000 in, so the send count would end at 35,000
+  CHECK(Is(bh::Decide(h, kBegan + 30000, State(Fate::kInFlight, kBegan + 25000)), Vd::kFail, "max wait"));
+}
+
+// Both clocks across the uint32 wrap (began 0xFFFFF000), and an age of 2^31. Wrong: a difference in a wider signed type
+// (negative across the wrap: never fails), an int32 difference (an age of 2^31 reads negative).
+void Wraps() {
+  g_test = "Wraps";
+  const uint32_t b = 0xFFFFF000u;
+  const bh::Hold h = HoldOf(Around(), b);
+  CHECK(Is(bh::Decide(h, b + 10999u, State(Fate::kInFlight, b + 1000u)), Vd::kWait));
+  CHECK(Is(bh::Decide(h, b + 11000u, State(Fate::kInFlight, b + 1000u)), Vd::kFail, "no answer"));
+  CHECK(Is(bh::Decide(h, b + 29999u, State(Fate::kWanted)), Vd::kWait));
+  CHECK(Is(bh::Decide(h, b + 30000u, State(Fate::kWanted)), Vd::kFail, "max wait"));
+  CHECK(Is(bh::Decide(h, b + 0x80000000u, State(Fate::kWanted)), Vd::kFail, "max wait"));
+  CHECK(Is(bh::Decide(HoldOf(Around(), 5), 5u + 0x80000000u, State(Fate::kWanted)), Vd::kFail, "max wait"));
+}
+
+// Row 3: no client fails, before a fresh page (row 4). Wrong: row 3 missing or after row 4.
+void NoClient() {
+  g_test = "NoClient";
+  const bh::Hold h = HoldOf(Around());
+  CHECK(Is(bh::Decide(h, kBegan + 1, State(Fate::kInFlight, kBegan, std::nullopt, false)), Vd::kFail, "no client"));
+  CHECK(Is(bh::Decide(h, kBegan + 1, State(Fate::kNone, std::nullopt, PageOf(3, 3), false)), Vd::kFail, "no client"));
+  CHECK(Is(bh::Decide(h, kBegan + 1, State(Fate::kInFlight, kBegan)), Vd::kWait));  // the control: client up
+}
+
+se::Request Req(uint32_t type, uint32_t rows, uint32_t specs) {
+  se::Request r;
+  r.type = type;
+  r.pivot = 1;
+  r.rows = rows;
+  r.specs_count = specs;
+  return r;
+}
+std::vector<View> One(uint32_t view) { return {View{view, {1, 2}}}; }
+
+// The allow list: the brief's 21 views (literals), types 0-2, rows <= 10, one spec. Wrong: the list read from the code
+// under test, 0x12 (vote totals) or 0x16 (no board screen) let in, rows < 10, type 3 let in, two specs let in.
+void AllowList() {
+  g_test = "AllowList";
+  constexpr std::array<uint32_t, 21> kViews = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0C,
+                                               0x0D, 0x0F, 0x10, 0x11, 0x1B, 0x1C, 0x1D, 0x20, 0x21, 0x22};
+  CHECK(bh::kBoardViews == kViews);
+  for (const uint32_t v : kViews) {
+    if (!bh::InAllowList(Req(1, 10, 1), One(v))) std::printf("  view 0x%X refused\n", v);
+    CHECK(bh::InAllowList(Req(1, 10, 1), One(v)));
+  }
+  CHECK(bh::InAllowList(Req(0, 10, 1), One(0x0F)) && bh::InAllowList(Req(2, 10, 1), One(0x0F)));
+  CHECK(bh::InAllowList(Req(0, 1, 1), One(0x0F)));
+  for (const uint32_t v : {0x0Bu, 0x0Eu, 0x12u, 0x16u, 0x1Au, 0x1Eu, 0x23u}) CHECK(!bh::InAllowList(Req(1, 10, 1), One(v)));
+  CHECK(!bh::InAllowList(Req(1, 11, 1), One(0x0F)));
+  CHECK(!bh::InAllowList(Req(3, 10, 1), One(0x0F)));
+  CHECK(!bh::InAllowList(Req(1, 10, 2), {View{0x0F, {1}}, View{0x04, {1}}}));
+  CHECK(!bh::InAllowList(Req(1, 10, 2), One(0x0F)));
+  CHECK(!bh::InAllowList(Req(1, 10, 1), {}));
+  CHECK(bh::kHoldSendMs == 10000 && bh::kHoldMaxMs == 30000 && bh::kMaxHolds == 8);
+}
+
+bh::Hold Marked(uint32_t handle, uint32_t enumerator = 0x50000000) {
+  bh::Hold h = HoldOf(Around());
+  h.handle = handle;
+  h.enumerator = enumerator;
+  return h;
+}
+
+// Claim then Remove gives the hold with the claim's values; a later Remove gives none. Wrong: Remove keyed by handle,
+// the claim's buffer not kept, a removed hold still listed.
+void CancelThenPage() {
+  g_test = "CancelThenPage";
+  bh::HoldList l;
+  CHECK(l.Mark(Marked(0x100, 0x500)));
+  CHECK(l.Claim(0x100, 0x500, 0x7000, 0x200, 0x9000) == bh::ClaimResult::kClaimed);
+  CHECK(!l.Remove(0x100).has_value());  // a handle is not an overlapped
+  const std::optional<bh::Hold> got = l.Remove(0x9000);
+  CHECK(got && got->handle == 0x100 && got->enumerator == 0x500 && got->buffer == 0x7000 && got->length == 0x200 &&
+        got->overlapped == 0x9000 && got->enumerated);
+  CHECK(!l.Remove(0x9000).has_value() && l.All().empty());
+}
+
+// A second enumerate on a claimed handle: kAgain (answer 0x12), the hold unchanged. Wrong: claimed twice (the buffer
+// replaced), kNotMine.
+void ClaimAgain() {
+  g_test = "ClaimAgain";
+  bh::HoldList l;
+  CHECK(l.Mark(Marked(0x100, 0x500)));
+  CHECK(l.Claim(0x100, 0x500, 0x7000, 0x200, 0x9000) == bh::ClaimResult::kClaimed);
+  CHECK(l.Claim(0x100, 0x500, 0x7100, 0x300, 0x9100) == bh::ClaimResult::kAgain);
+  CHECK(l.All().size() == 1 && l.All()[0].buffer == 0x7000 && l.All()[0].overlapped == 0x9000);
+}
+
+// Another enumerator or an unmarked handle: kNotMine, the mark untouched. Wrong: the enumerator not compared.
+void ClaimOtherEnumerator() {
+  g_test = "ClaimOtherEnumerator";
+  bh::HoldList l;
+  CHECK(l.Mark(Marked(0x100, 0x500)));
+  CHECK(l.Claim(0x100, 0x504, 0x7000, 0x200, 0x9000) == bh::ClaimResult::kNotMine);
+  CHECK(l.Claim(0x104, 0x500, 0x7000, 0x200, 0x9000) == bh::ClaimResult::kNotMine);
+  CHECK(l.All().size() == 1 && !l.All()[0].enumerated);
+  CHECK(l.Claim(0x100, 0x500, 0x7000, 0x200, 0x9000) == bh::ClaimResult::kClaimed);
+}
+
+// A claim on an overlapped another hold has replaces that hold (dropped, counted); Remove gives the new one only.
+// Wrong: two holds of one overlapped (Remove gives the old), the old one not counted.
+void ReplaceSameOverlapped() {
+  g_test = "ReplaceSameOverlapped";
+  bh::HoldList l;
+  CHECK(l.Mark(Marked(0x100)) && l.Mark(Marked(0x200)));
+  CHECK(l.Claim(0x100, 0x50000000, 0x7000, 0x200, 0x9000) == bh::ClaimResult::kClaimed);
+  CHECK(l.Claim(0x200, 0x50000000, 0x7400, 0x200, 0x9000) == bh::ClaimResult::kClaimed);
+  CHECK(l.counters().replaced == 1 && l.All().size() == 1);
+  const std::optional<bh::Hold> got = l.Remove(0x9000);
+  CHECK(got && got->handle == 0x200 && got->buffer == 0x7400);
+  CHECK(!l.Remove(0x9000).has_value());
+}
+
+// Marks never claimed: a full list drops the oldest UNCLAIMED mark (counted), never a claimed one; a Mark of a handle
+// already marked replaces it (no drop); DropMark removes a mark. Wrong: the oldest entry dropped (a claim lost), a
+// re-Mark added twice, the 9th refused.
+void MarkNeverClaimed() {
+  g_test = "MarkNeverClaimed";
+  bh::HoldList l;
+  for (uint32_t i = 1; i <= 8; ++i) CHECK(l.Mark(Marked(i)));
+  CHECK(l.Claim(1, 0x50000000, 0x7000, 0x200, 0x9001) == bh::ClaimResult::kClaimed);  // the oldest is claimed
+  bh::Hold again = Marked(3);
+  again.key = Key(0x04, 0, 1, 0, 10);
+  CHECK(l.Mark(again) && l.All().size() == 8 && l.counters().marks_dropped == 0);  // a replace
+  CHECK(l.Mark(Marked(9)) && l.All().size() == 8 && l.counters().marks_dropped == 1);
+  CHECK(l.Claim(2, 0x50000000, 0x7000, 0x200, 0x9002) == bh::ClaimResult::kNotMine);  // 2 was the oldest unclaimed
+  CHECK(l.Remove(0x9001).has_value());  // the claimed 1 kept
+  size_t threes = 0;
+  for (const bh::Hold& h : l.All()) threes += h.handle == 3 && h.key == Key(0x04, 0, 1, 0, 10);
+  CHECK(threes == 1);
+  l.DropMark(4);
+  CHECK(l.All().size() == 6 && l.Claim(4, 0x50000000, 0x7000, 0x200, 0x9004) == bh::ClaimResult::kNotMine);
+}
+
+// Every entry claimed: Mark refused (false, counted); a Remove makes room. Wrong: a claimed hold dropped for a mark, 9
+// entries held.
+void FullOfClaims() {
+  g_test = "FullOfClaims";
+  bh::HoldList l;
+  for (uint32_t i = 1; i <= 8; ++i) {
+    CHECK(l.Mark(Marked(i)));
+    CHECK(l.Claim(i, 0x50000000, 0x7000, 0x200, 0x9000 + i) == bh::ClaimResult::kClaimed);
+  }
+  CHECK(!l.Mark(Marked(9)) && l.All().size() == 8 && l.counters().marks_refused == 1);
+  CHECK(l.counters().marks_dropped == 0);
+  CHECK(l.Remove(0x9005).has_value());
+  CHECK(l.Mark(Marked(9)) && l.All().size() == 8);
+}
+
+}  // namespace
+
+int main() {
+  ReadyServedFirstStep();
+  ServeFresh();
+  EmptyAroundMe();
+  TopKeyLocal();
+  ToppedServed();
+  EmptyByRankIsOwnRow();
+  NobodyOnBoard();
+  DropFailsNow();
+  WantRefusedFails();
+  NoAnswerFromSend();
+  OwnWriteWait();
+  MaxCap();
+  StaleArrivalRewants();
+  Wraps();
+  NoClient();
+  AllowList();
+  CancelThenPage();
+  ClaimAgain();
+  ClaimOtherEnumerator();
+  ReplaceSameOverlapped();
+  MarkNeverClaimed();
+  FullOfClaims();
+  if (g_failures == 0) {
+    std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+    return 0;
+  }
+  std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+  return 1;
+}

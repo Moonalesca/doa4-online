@@ -76,6 +76,7 @@ rp_session | tests/host/rp_session_host_test.cpp src/retail/rp_session.cpp src/r
 rp_stats | tests/host/rp_stats_host_test.cpp src/retail/rp_stats.cpp | -D_GLIBCXX_ASSERTIONS
 rp_storage | tests/host/rp_storage_host_test.cpp src/retail/rp_storage.cpp | -D_GLIBCXX_ASSERTIONS
 rp_verify | tests/host/rp_verify_host_test.cpp src/retail/rp_verify.cpp | -D_GLIBCXX_ASSERTIONS
+rpo_board_hold | tests/host/rpo_board_hold_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 rpo_costume_gate | tests/host/rpo_costume_gate_host_test.cpp src/retail/rpo_costume_gate.cpp | -D_GLIBCXX_ASSERTIONS
 suits_bust | tests/host/suits_bust_test.cpp | -I src
 suits_import_flow | tests/host/suits_import_flow_host_test.cpp src/doa4_suits_import_flow.cpp |
