@@ -2230,6 +2230,11 @@ static void TestOtherPortThenConnect() {
 static const std::string kAlsoPunching = "connect: also punching the ports next to ";
 static const std::string kReachAlso = "reaching out: also the ports next to ";
 static const std::string kMovedPrefix = "connect: moved: ";
+// Slack on the neighbour first-send LOWER bounds (a FakePeer receive time against a test time taken before Join or
+// ReachOut; upper bounds keep the file's +200 ms rule). Two terms: the lobby's millisecond floor (Impl::Now(), < 1 ms),
+// plus the stale `now` OnTick reads before it takes `mu` and applies the queued Join/ReachOut with (connect_t0,
+// reach_pressed_at), bounded here by one Windows scheduler slice (~15.6 ms): the busy-PC class of the +200 ms slack.
+static constexpr int64_t kFirstSendSlackUs = 20 * 1000;
 static std::string AlsoLine(uint16_t port) { return "[doa4][NET] " + kAlsoPunching + Addr(port) + " (+1 +2 +3 -1)"; }
 static std::string ReachAlsoLine(uint16_t port) { return "[doa4][NET] " + kReachAlso + Addr(port) + " (+1 +2 +3 -1)"; }
 static std::string MovedLine(uint16_t from, uint16_t code) {
@@ -2374,11 +2379,12 @@ static void TestNeighboursJoiner() {
   while (NowUs() < t0 + 2500 * 1000) SleepMs(5);
   for (FakePeer* f : nb) {
     const int64_t first = FirstUsFrom(*f, wire::Type::kPunch, t0);
-    const int n = CountIn(*f, wire::Type::kPunch, t0 + 1000 * 1000, t0 + 2500 * 1000);
+    const int n = CountIn(*f, wire::Type::kPunch, t0 + 1000 * 1000 - kFirstSendSlackUs, t0 + 2500 * 1000);
     const int d = int(f->sock.port) - int(P);
-    std::printf("info: neighbours_joiner: P%+d: first Punch at %lld ms, %d in [1000, 2500) ms\n", d, MsAfter(first, t0), n);
-    CHECKF(first >= t0 + 1000 * 1000 && first < t0 + 1500 * 1000, "P%+d: first Punch at %lld ms (1000 <= t < 1500)", d, MsAfter(first, t0));
-    CHECKF(n >= 3 && n <= 6, "P%+d: %d Punches in [1000, 2500) ms (3 to 6)", d, n);
+    std::printf("info: neighbours_joiner: P%+d: first Punch at %lld ms, %d in [1000 - slack, 2500) ms\n", d, MsAfter(first, t0), n);
+    CHECKF(first >= t0 + 1000 * 1000 - kFirstSendSlackUs && first < t0 + 1500 * 1000, "P%+d: first Punch at %lld ms (1000 - slack <= t < 1500)", d,
+           MsAfter(first, t0));
+    CHECKF(n >= 3 && n <= 6, "P%+d: %d Punches in [1000 - slack, 2500) ms (3 to 6)", d, n);
     CHECKF(BarePunches(*f), "P%+d: a Punch with a token or a body", d);
   }
   CHECKF(p.Count(wire::Type::kHello) >= 1 && p.Count(wire::Type::kPunch) == 0, "the code's port: %d Hellos, %d Punches",
@@ -2408,7 +2414,8 @@ static void TestNeighboursJoiner() {
          "attempt 2: a neighbour got no Punch within 1.5 s of the Join");
   for (FakePeer* f : nb) {
     const int64_t first = FirstUsFrom(*f, wire::Type::kPunch, t1);
-    CHECKF(first >= t1 + 1000 * 1000, "attempt 2: P%+d: first Punch at %lld ms (>= 1000)", int(f->sock.port) - int(P), MsAfter(first, t1));
+    CHECKF(first >= t1 + 1000 * 1000 - kFirstSendSlackUs, "attempt 2: P%+d: first Punch at %lld ms (>= 1000 - slack)", int(f->sock.port) - int(P),
+           MsAfter(first, t1));
   }
   CHECKF(WaitFor([&] { return js.log.Count(kAlsoPunching) == 2; }, 300), "also punching lines %d after attempt 2", js.log.Count(kAlsoPunching));
   const int64_t td = NowUs();
@@ -2497,7 +2504,8 @@ static void TestNeighboursHost() {
     const int64_t first = FirstUsFrom(*f, wire::Type::kPunch, t0);
     const int d = int(f->sock.port) - int(J);
     std::printf("info: neighbours_host: J%+d: first Punch at %lld ms\n", d, MsAfter(first, t0));
-    CHECKF(first >= t0 + 1000 * 1000 && first < t0 + 1500 * 1000 && BarePunches(*f), "J%+d: first Punch at %lld ms (1000 <= t < 1500), bare %d", d,
+    CHECKF(first >= t0 + 1000 * 1000 - kFirstSendSlackUs && first < t0 + 1500 * 1000 && BarePunches(*f),
+           "J%+d: first Punch at %lld ms (1000 - slack <= t < 1500), bare %d", d,
            MsAfter(first, t0), int(BarePunches(*f)));
   }
   CHECKF(WaitFor([&] { return hs.log.Count(kReachAlso) == 1 && hs.log.Count(ReachAlsoLine(J)) == 1; }, 300),
@@ -2521,7 +2529,8 @@ static void TestNeighboursHost() {
     const int64_t first = FirstUsFrom(*f, wire::Type::kPunch, t1);
     const int d = int(f->sock.port) - int(K);
     std::printf("info: neighbours_host: K%+d: first Punch at %lld ms\n", d, MsAfter(first, t1));
-    CHECKF(first >= t1 + 1000 * 1000 && first < t1 + 1500 * 1000, "K%+d: first Punch at %lld ms (1000 <= t < 1500)", d, MsAfter(first, t1));
+    CHECKF(first >= t1 + 1000 * 1000 - kFirstSendSlackUs && first < t1 + 1500 * 1000, "K%+d: first Punch at %lld ms (1000 - slack <= t < 1500)", d,
+           MsAfter(first, t1));
   }
   CHECKF(WaitFor([&] { return hs.log.Count(kReachAlso) == 2 && hs.log.Count(ReachAlsoLine(K)) == 1; }, 300),
          "reaching out lines %d (naming K %d)", hs.log.Count(kReachAlso), hs.log.Count(ReachAlsoLine(K)));
@@ -2855,9 +2864,9 @@ static void TestMoveResetPerAttempt() {
   int early = 0;
   for (FakePeer* f : nb2) {
     const int64_t first = FirstUsFrom(*f, wire::Type::kPunch, t2);
-    early += (first < t2 + 1000 * 1000) ? 1 : 0;
+    early += (first < t2 + 1000 * 1000 - kFirstSendSlackUs) ? 1 : 0;
   }
-  CHECKF(early == 0, "attempt 2: %d neighbours of P2 punched before 1000 ms", early);
+  CHECKF(early == 0, "attempt 2: %d neighbours of P2 punched before 1000 ms - slack", early);
   q2->Send(jp, wire::Type::kPunch, 0, {});
   CHECKF(WaitFor([&] { return js.log.Count(MovedLine(Q2, P2)) == 1; }, 500), "attempt 2: moved lines %d (from Q2, code P2: %d)",
          js.log.Count(kMovedPrefix), js.log.Count(MovedLine(Q2, P2)));
