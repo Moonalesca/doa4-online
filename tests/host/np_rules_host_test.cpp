@@ -1211,6 +1211,7 @@ static void TestNeighbours() {
   CHECK(o[0] == 2);
   CHECK(o[1] == 3);
   CHECK(o[2] == 4);
+  CHECK(o[3] == 4242);  // (*out)[n..4) is not written
   o.fill(4242);
   n = rules::NeighbourPorts(2, &o);  // -1 is 1, the lowest port kept
   CHECK(n == 4);
@@ -1222,12 +1223,16 @@ static void TestNeighbours() {
   n = rules::NeighbourPorts(65535, &o);  // +1..+3 past the top (16-bit arithmetic would wrap them to 0, 1, 2)
   CHECK(n == 1);
   CHECK(o[0] == 65534);
+  CHECK(o[1] == 4242);  // (*out)[n..4) is not written
+  CHECK(o[2] == 4242);
+  CHECK(o[3] == 4242);
   o.fill(4242);
   n = rules::NeighbourPorts(65533, &o);  // +2 is 65535, the highest port kept (an upper bound < 65535 drops it)
   CHECK(n == 3);
   CHECK(o[0] == 65534);
   CHECK(o[1] == 65535);
   CHECK(o[2] == 65532);
+  CHECK(o[3] == 4242);  // (*out)[n..4) is not written
   o.fill(4242);
   n = rules::NeighbourPorts(65532, &o);  // +3 is 65535
   CHECK(n == 4);
@@ -1241,6 +1246,7 @@ static void TestNeighbours() {
   CHECK(o[0] == 1);
   CHECK(o[1] == 2);
   CHECK(o[2] == 3);
+  CHECK(o[3] == 4242);  // (*out)[n..4) is not written
 
   Group("MoveOnPunch: is_punch && !moved && code_public && !(self && from == *self) && HostOtherPort(from, code, lan)");
   const rules::Endpoint from = Ep(1, 2, 3, 4, 7201), code = Ep(1, 2, 3, 4, 7200);
@@ -1258,6 +1264,8 @@ static void TestNeighbours() {
   // only the whole endpoint excuses: our own address on another port is not "from is us" (an address-only compare
   // of self would refuse this row)
   CHECK(rules::MoveOnPunch(true, from, code, Ep(1, 2, 3, 4, 7202), false, true, false));
+  // and the other half: another address on from's own port is not "from is us" (a port-only compare refuses this row)
+  CHECK(rules::MoveOnPunch(true, from, code, Ep(9, 9, 9, 9, 7201), false, true, false));
 }
 
 // =====================================================================================================
