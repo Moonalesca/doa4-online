@@ -7,7 +7,7 @@
 // hold list until the server's page lands, a failure, or a deadline (G1, G3). This header decides, for one hold, what
 // to do now (Decide); the wiring calls it every frame and acts on the verdict.
 //
-// DECIDE (rows checked in this order; every difference unsigned 32-bit, the clock wraps):
+// DECIDE (rows checked in this order; the two ages, now - began and now - sent, by AgeMs below):
 //   1. ready (the results block is final)                        -> kServeBuilt
 //   2. want_refused                                              -> kFail "want refused"
 //   3. no client                                                 -> kFail "no client"
@@ -34,7 +34,10 @@
 // is claimed. Claim: kClaimed for a marked handle and its enumerator; kAgain for a second enumerate on a claimed handle
 // (answer 0x12); kNotMine for an unmarked handle or another enumerator. A claim on an overlapped another hold has
 // replaces that hold, which is dropped, never completed (counted replaced). Remove(overlapped) gives the claimed hold
-// back (its completion or its cancel); DropMark(handle) forgets an unclaimed mark.
+// back (its completion or its cancel); DropMark(handle) forgets an unclaimed mark. A Mark of a handle whose hold is
+// already CLAIMED (fix 1, R326) adds a second, unclaimed entry beside it; both count toward kMaxHolds, and the next
+// Claim of that handle and enumerator takes the new mark (what a handle close or reset does to the claimed hold is the
+// wiring's).
 #pragma once
 
 #include <array>
@@ -95,6 +98,16 @@ struct BoardState {
   bool client_up = false;
 };
 
+// The age of a stamp at now (M1 B3 fix 1, R324): uint32_t(now - stamp) read as int32_t, a NEGATIVE value (a stamp up to
+// 2^31 ms in the future) counted as 0. Why: the wiring reads the frame's now before a stamp can be taken later in the
+// same frame (NextWant(Now()) inside the Boards step) or on another thread (began_ms), so a stamp a few ms newer than
+// now is normal; the plain unsigned difference read it as about 4.29e9 and failed the hold at once. Ages 0 to 2^31 - 1
+// are unchanged, so the clock's wrap still works (began 0xFFFFF000, now past 0).
+inline uint32_t AgeMs(uint32_t now_ms, uint32_t stamp_ms) {
+  const int32_t age = int32_t(now_ms - stamp_ms);
+  return age < 0 ? 0u : uint32_t(age);
+}
+
 inline Decision Decide(const Hold& hold, uint32_t now_ms, const BoardState& s) {
   if (hold.ready) return {Verdict::kServeBuilt, ""};
   if (hold.want_refused) return {Verdict::kFail, "want refused"};
@@ -105,8 +118,8 @@ inline Decision Decide(const Hold& hold, uint32_t now_ms, const BoardState& s) {
     return {Verdict::kServeOwnRow, ""};
   }
   if (s.fate == stats::FetchFate::kFailed) return {Verdict::kFail, "dropped"};
-  if (uint32_t(now_ms - hold.began_ms) >= kHoldMaxMs) return {Verdict::kFail, "max wait"};
-  if (s.sent_ms && s.fate != stats::FetchFate::kWaitingWrite && uint32_t(now_ms - *s.sent_ms) >= kHoldSendMs) {
+  if (AgeMs(now_ms, hold.began_ms) >= kHoldMaxMs) return {Verdict::kFail, "max wait"};
+  if (s.sent_ms && s.fate != stats::FetchFate::kWaitingWrite && AgeMs(now_ms, *s.sent_ms) >= kHoldSendMs) {
     return {Verdict::kFail, "no answer"};
   }
   if (s.fate == stats::FetchFate::kNone) return {Verdict::kWantAgain, ""};

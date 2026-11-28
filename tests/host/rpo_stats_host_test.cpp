@@ -563,6 +563,11 @@ void FateProducers() {
   CHECK(b.Fate(k) == rs::FetchFate::kWanted);
   // Clear clears the fates
   CHECK(SameKey(b.NextWant(40), k));
+  // fix 1 (R325, F3 c): a key IN FLIGHT whose view gets an own write pending is kInFlight (in flight is checked first).
+  // Wrong: the pending write read first (kWaitingWrite: the hold's send clock stops while the fetch is out).
+  b.WriteQueued(0x0F);
+  CHECK(b.Fate(k) == rs::FetchFate::kInFlight);
+  b.WriteAcked(0x0F);
   b.Done(k, true);
   CHECK(b.Fate(k) == rs::FetchFate::kFailed);
   b.Clear();
@@ -586,8 +591,9 @@ void WantFirstOrder() {
   CHECK(!b.NextWant(4).has_value() && b.InFlight() == 3);  // a was not queued again
   // a dropped key: WantFirst clears kFailed
   b.Done(a, true);
-  CHECK(b.Fate(a) == rs::FetchFate::kFailed);
+  CHECK(b.Fate(a) == rs::FetchFate::kFailed && b.SentAt(a) == std::optional<uint32_t>(3u));  // the precondition
   CHECK(b.WantFirst(a) == rs::WantResult::kQueued && b.Fate(a) == rs::FetchFate::kWanted);
+  CHECK(!b.SentAt(a));  // fix 1 (R325, F2): WantFirst clears the send time too (wrong: only the fate cleared)
   // the cap: 32 waiting (a and 31 more), then a new key refused (counted), a waiting one still promoted
   for (uint32_t i = 10; i < 41; ++i) CHECK(b.Want(Key(0x0F, 0, i, 0, 10)));
   const uint32_t refused0 = b.counters().wants_refused;

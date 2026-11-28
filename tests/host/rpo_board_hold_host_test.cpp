@@ -219,8 +219,10 @@ void StaleArrivalRewants() {
   CHECK(Is(bh::Decide(h, kBegan + 30000, State(Fate::kInFlight, kBegan + 25000)), Vd::kFail, "max wait"));
 }
 
-// Both clocks across the uint32 wrap (began 0xFFFFF000), and an age of 2^31. Wrong: a difference in a wider signed type
-// (negative across the wrap: never fails), an int32 difference (an age of 2^31 reads negative).
+// Both clocks across the uint32 wrap (began 0xFFFFF000), the longest age (2^31 - 1), and stamps from the future across
+// the wrap (fix 1, R324: an age is uint32_t(now - stamp) read as int32_t, a negative one counts as 0). Wrong: a
+// difference in a wider signed type (negative across the wrap: never fails), the old unsigned age (a stamp a few ms
+// after now reads about 4.29e9: failed at once).
 void Wraps() {
   g_test = "Wraps";
   const uint32_t b = 0xFFFFF000u;
@@ -229,8 +231,34 @@ void Wraps() {
   CHECK(Is(bh::Decide(h, b + 11000u, State(Fate::kInFlight, b + 1000u)), Vd::kFail, "no answer"));
   CHECK(Is(bh::Decide(h, b + 29999u, State(Fate::kWanted)), Vd::kWait));
   CHECK(Is(bh::Decide(h, b + 30000u, State(Fate::kWanted)), Vd::kFail, "max wait"));
-  CHECK(Is(bh::Decide(h, b + 0x80000000u, State(Fate::kWanted)), Vd::kFail, "max wait"));
-  CHECK(Is(bh::Decide(HoldOf(Around(), 5), 5u + 0x80000000u, State(Fate::kWanted)), Vd::kFail, "max wait"));
+  CHECK(Is(bh::Decide(HoldOf(Around(), 5), 5u + 0x7FFFFFFFu, State(Fate::kWanted)), Vd::kFail, "max wait"));
+  // from the future across the wrap: began = now + 5 (now 0xFFFFFFFE, began 3), kWanted; sent = now + 3 (sent 1, began
+  // 4094 ms before now), kInFlight
+  CHECK(Is(bh::Decide(HoldOf(Around(), 0xFFFFFFFEu + 5u), 0xFFFFFFFEu, State(Fate::kWanted)), Vd::kWait));
+  CHECK(Is(bh::Decide(h, 0xFFFFFFFEu, State(Fate::kInFlight, 0xFFFFFFFEu + 3u)), Vd::kWait));
+}
+
+// Fix 1 (R324, the review's probe rows): a stamp a few ms NEWER than now (the frame read its clock before the create
+// stamped began_ms, or before NextWant(Now()) stamped the send) is age 0: waiting, not failed. Wrong: the old unsigned
+// age ("max wait" for row 1, "no answer" for row 2). Row 3 is the control (both stamps at or before now).
+void FutureStamp() {
+  g_test = "FutureStamp";
+  const uint32_t now = 100000;
+  CHECK(Is(bh::Decide(HoldOf(Around(), now + 5), now, State(Fate::kWanted)), Vd::kWait));  // probe row 1
+  CHECK(Is(bh::Decide(HoldOf(Around(), now - 50), now, State(Fate::kInFlight, now + 3)), Vd::kWait));  // probe row 2
+  CHECK(Is(bh::Decide(HoldOf(Around(), now - 50), now, State(Fate::kInFlight, now)), Vd::kWait));  // probe row 3
+}
+
+// Fix 1 (R325, F3 a and b): row precedence no other test separates. (a) A dropped fetch that is also past the cap, or
+// 10 s after its send, is "dropped" (row 7 before rows 8 and 9). (b) Fate kNone with a send 10 s or more old gives "no
+// answer" (row 9 before row 10). Wrong: row 8 or row 9 moved before row 7, row 10 moved before row 9 (kWantAgain).
+void RowPrecedence() {
+  g_test = "RowPrecedence";
+  const bh::Hold h = HoldOf(Around());
+  CHECK(Is(bh::Decide(h, kBegan + 30000, State(Fate::kFailed)), Vd::kFail, "dropped"));                // (a) row 8
+  CHECK(Is(bh::Decide(h, kBegan + 11000, State(Fate::kFailed, kBegan + 1000)), Vd::kFail, "dropped"));  // (a) row 9
+  CHECK(Is(bh::Decide(h, kBegan + 11000, State(Fate::kNone, kBegan + 1000)), Vd::kFail, "no answer"));  // (b)
+  CHECK(Is(bh::Decide(h, kBegan + 10999, State(Fate::kNone, kBegan + 1000)), Vd::kWantAgain));  // (b) the control
 }
 
 // Row 3: no client fails, before a fresh page (row 4). Wrong: row 3 missing or after row 4.
@@ -367,6 +395,37 @@ void FullOfClaims() {
   CHECK(l.Mark(Marked(9)) && l.All().size() == 8);
 }
 
+// Fix 1 (R326, F4): a Mark of a handle whose hold is already CLAIMED adds a second, unclaimed entry (the claimed one
+// kept); both count toward kMaxHolds; the next Claim of that handle and enumerator takes the new mark, and one more
+// gives kAgain. Wrong: the claimed hold replaced by the mark (a claim lost), the mark refused, the second entry not
+// counted toward the bound, the next Claim answered kAgain while an unclaimed mark of the handle waits.
+void MarkOverClaimed() {
+  g_test = "MarkOverClaimed";
+  bh::HoldList l;
+  bh::Hold first = Marked(1);
+  first.began_ms = 11;
+  CHECK(l.Mark(first));
+  CHECK(l.Claim(1, 0x50000000, 0x7000, 0x200, 0x9001) == bh::ClaimResult::kClaimed);
+  bh::Hold second = Marked(1);
+  second.began_ms = 22;
+  CHECK(l.Mark(second) && l.All().size() == 2 && l.counters().marks_dropped == 0);
+  CHECK(l.All()[0].enumerated && l.All()[0].began_ms == 11 && !l.All()[1].enumerated && l.All()[1].began_ms == 22);
+  CHECK(l.Claim(1, 0x50000000, 0x7100, 0x200, 0x9002) == bh::ClaimResult::kClaimed);
+  CHECK(l.Claim(1, 0x50000000, 0x7200, 0x200, 0x9003) == bh::ClaimResult::kAgain);
+  const std::optional<bh::Hold> got2 = l.Remove(0x9002);
+  CHECK(got2 && got2->began_ms == 22 && got2->buffer == 0x7100);
+  const std::optional<bh::Hold> got1 = l.Remove(0x9001);
+  CHECK(got1 && got1->began_ms == 11 && got1->buffer == 0x7000 && l.All().empty());
+  // the bound: the claimed hold and its new mark are two of the 8; a 9th entry drops the oldest unclaimed (the new mark)
+  bh::HoldList m;
+  CHECK(m.Mark(Marked(1)) && m.Claim(1, 0x50000000, 0x7000, 0x200, 0x9001) == bh::ClaimResult::kClaimed);
+  CHECK(m.Mark(Marked(1)));
+  for (uint32_t i = 2; i <= 7; ++i) CHECK(m.Mark(Marked(i)));
+  CHECK(m.All().size() == 8 && m.counters().marks_dropped == 0);
+  CHECK(m.Mark(Marked(8)) && m.All().size() == 8 && m.counters().marks_dropped == 1);
+  CHECK(m.Claim(1, 0x50000000, 0x7000, 0x200, 0x9002) == bh::ClaimResult::kAgain);  // its new mark was dropped
+}
+
 }  // namespace
 
 int main() {
@@ -384,6 +443,8 @@ int main() {
   MaxCap();
   StaleArrivalRewants();
   Wraps();
+  FutureStamp();
+  RowPrecedence();
   NoClient();
   AllowList();
   CancelThenPage();
@@ -392,6 +453,7 @@ int main() {
   ReplaceSameOverlapped();
   MarkNeverClaimed();
   FullOfClaims();
+  MarkOverClaimed();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;
