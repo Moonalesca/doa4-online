@@ -1315,6 +1315,111 @@ static void TestDecideLoad() {
   CHECK(d.use == 9 && list_reads > 0);
 }
 
+// ForceFullReload: slot 2 holds Kasumi (5); her previous record is model 1, the new one model 3 with the same body and another part.
+// Every other case is that fixture with one change, and nothing but row + 32 may ever be written. Needs no image (its own guest).
+// Ids: body (0x0110, 0x0211), previous part (0x0320, 0x0421), new part (0x0530, 0x0631): both bytes of every id carry meaning.
+static void TestForceFullReload() {
+  CHECK(kLoadSlotBodies == 0x830B5340 && kLoadSlotPrevious == 32 && kModelTable + 4 == 0x82C5E73C);
+  const uint32_t block = 0x40002000;
+  struct Fixture {
+    uint32_t slot = 2;
+    uint8_t status = 0, character = 5, model = 3;
+    uint32_t previous = block + 8 * 1, table = block, body = 0x4019FFD0;
+    uint16_t new_record[4] = {0x0110, 0x0211, 0x0530, 0x0631};
+  };
+  struct PlainGuest {
+    std::map<uint32_t, uint8_t> bytes;
+    std::set<uint32_t> written;
+    doa4::GuestBytes guest{[this](uint32_t a) { return Get(a); },
+                           [this](uint32_t a, uint8_t v) {
+                             bytes[a] = v;
+                             written.insert(a);
+                           }};
+    uint8_t Get(uint32_t a) const {
+      auto it = bytes.find(a);
+      return it == bytes.end() ? 0 : it->second;
+    }
+    uint32_t Be32(uint32_t a) const { return guest.ReadBe32(a); }
+  };
+  const auto run = [&](const Fixture& f, bool expect, int line) {
+    PlainGuest g;
+    const auto set16 = [&](uint32_t a, uint16_t v) {
+      g.guest.Write(a, uint8_t(v >> 8));
+      g.guest.Write(a + 1, uint8_t(v));
+    };
+    const auto SetBe32 = [](const PlainGuest& p, uint32_t a, uint32_t v) {
+      for (int i = 0; i < 4; ++i) p.guest.Write(a + uint32_t(i), uint8_t(v >> (24 - 8 * i)));
+    };
+    const auto set_record = [&](uint32_t model, uint16_t a, uint16_t b, uint16_t c, uint16_t d) {
+      const uint16_t v[4] = {a, b, c, d};
+      for (uint32_t i = 0; i < 4; ++i) set16(block + 8 * model + 2 * i, v[i]);
+    };
+    // Rows 0 to 4 all hold the same request, so only the slot argument tells them apart; the body word is bound for slot 0 and
+    // for f.slot alone (a read of another slot's word shows in the "unbound" case).
+    for (uint32_t s = 0; s < 5; ++s) {
+      const uint32_t row = kLoadSlots + s * kLoadSlotBytes;
+      g.guest.Write(row, f.status);
+      g.guest.Write(row + 3, f.character);
+      g.guest.Write(row + 4, f.model);
+      SetBe32(g, row + kLoadSlotPrevious, f.previous);
+      SetBe32(g, kLoadSlotBodies + 4 * s, s == 0 ? 0x40111110 : 0);
+    }
+    SetBe32(g, kLoadSlotBodies + 4 * f.slot, f.body);
+    // Her neighbours' record blocks are absent, and the models beside hers equal the previous record: a wrong index reads "no".
+    for (uint32_t c = 0; c < kCharCount; ++c) SetBe32(g, kModelTable + 4 + 8 * c, 0);
+    SetBe32(g, kModelTable + 4 + 8 * 5, f.table);
+    for (uint32_t m = 0; m < 6; ++m) set_record(m, 0x0110, 0x0211, 0x0320, 0x0421);
+    set_record(3, f.new_record[0], f.new_record[1], f.new_record[2], f.new_record[3]);
+    // What a read through a 0 pointer would find: a previous record at address 0 and model 3's record at 0 + 8 * 3, both shaped
+    // to say "force", so the two null tests decide those cases and not the bytes that happen to lie there.
+    const uint16_t at_zero[4] = {0x0110, 0x0211, 0x0320, 0x0421}, at_24[4] = {0x0110, 0x0211, 0x0530, 0x0631};
+    for (uint32_t i = 0; i < 4; ++i) {
+      set16(2 * i, at_zero[i]);
+      set16(24 + 2 * i, at_24[i]);
+    }
+    g.written.clear();
+    const std::map<uint32_t, uint8_t> before = g.bytes;
+    const bool forced = ForceFullReload(g.guest, f.slot);
+    const uint32_t field = kLoadSlots + f.slot * kLoadSlotBytes + kLoadSlotPrevious;
+    std::map<uint32_t, uint8_t> after = before;
+    if (expect) {
+      for (uint32_t i = 0; i < 4; ++i) after[field + i] = 0;
+    }
+    const bool ok = forced == expect && g.bytes == after && (expect ? g.Be32(field) == 0 : g.written.empty());
+    ++g_checks;
+    if (!ok) {
+      std::printf("FAIL %s:%d: ForceFullReload case (forced %d, expected %d, %zu address(es) written)\n", __FILE__, line, int(forced),
+                  int(expect), g.written.size());
+      ++g_failures;
+    }
+  };
+  Fixture f;
+  run(f, true, __LINE__);  // same body, another part, body bound, state 0: forced
+  f = {}; f.new_record[2] = 0x0320; run(f, true, __LINE__);   // only the part's second id differs
+  f = {}; f.new_record[3] = 0x0421; run(f, true, __LINE__);   // only the part's first id differs
+  f = {}; f.new_record[2] = 0x0920; f.new_record[3] = 0x0421; run(f, true, __LINE__);  // a part id differs in its high byte only
+  f = {}; f.new_record[2] = 0x0329; f.new_record[3] = 0x0421; run(f, true, __LINE__);  // ... in its low byte only
+  f = {}; f.new_record[2] = 0xFFFF; run(f, true, __LINE__);   // one id 0xFFFF is still a part (the game tests both)
+  f = {}; f.new_record[3] = 0xFFFF; run(f, true, __LINE__);
+  f = {}; f.slot = 0; run(f, true, __LINE__);                 // each slot reads its own row and body word
+  f = {}; f.slot = 3; run(f, true, __LINE__);
+  f = {}; f.status = 1; run(f, false, __LINE__);              // not state 0: the tick does not compare
+  f = {}; f.status = 11; run(f, false, __LINE__);
+  f = {}; f.status = 255; run(f, false, __LINE__);            // idle
+  f = {}; f.previous = 0; run(f, false, __LINE__);            // nothing loaded before: the tick loads all already
+  f = {}; f.table = 0; run(f, false, __LINE__);               // no record block: the game's own business
+  f = {}; f.new_record[0] = 0x0910; run(f, false, __LINE__);  // another body (first id, high byte only): a full reload already
+  f = {}; f.new_record[0] = 0x0119; run(f, false, __LINE__);  // ... low byte only
+  f = {}; f.new_record[1] = 0x0911; run(f, false, __LINE__);  // another body (second id, high byte only)
+  f = {}; f.new_record[1] = 0x0219; run(f, false, __LINE__);  // ... low byte only
+  f = {}; f.new_record[2] = 0xFFFF; f.new_record[3] = 0xFFFF; run(f, false, __LINE__);  // no part: the tick reloads nothing
+  f = {}; f.new_record[2] = 0x0320; f.new_record[3] = 0x0421; run(f, false, __LINE__);  // the same part: nothing reloads
+  f = {}; f.body = 0; run(f, false, __LINE__);                // body not bound: the owner setup is already off
+  f = {}; f.slot = 4; f.body = 0x4019FFD0; run(f, false, __LINE__);  // past the four slots: other data
+  f = {}; f.model = 2; run(f, false, __LINE__);               // the model picks the record (model 2 equals the previous one)
+  f = {}; f.character = 4; run(f, false, __LINE__);           // the character picks the block (4 has none here)
+}
+
 // A mixed session: the game's load slots keep the model it asked for, on both PCs; only the loader's tick reads the files' model.
 static void TestMixedSlotKey() {
   FakeGuest g;
@@ -2613,6 +2718,7 @@ int main() {
   TestGuardEmptySlot();
   TestVisibleCount();
   TestFileLocationSecondTable();
+  TestForceFullReload();
   if (image && max_costumes) {
     g_image = &*image;
     g_max_costumes = *max_costumes;

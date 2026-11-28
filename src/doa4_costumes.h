@@ -366,4 +366,22 @@ struct LoaderTick {
 LoaderTick BeginLoaderTick(const GuardState* state, const GuestBytes& guest, uint32_t slot, bool mixed);
 void EndLoaderTick(const LoaderTick& tick, const GuestBytes& guest, uint32_t slot);
 
+// The bound body model of each slot (be32, 0 while unloaded): the per-frame owner setup sub_8234F030 returns early while it is 0 (loc_8234F110).
+inline constexpr uint32_t kLoadSlotBodies = 0x830B5340;
+// row + 32: the record the slot loaded last. Read by state 0 of sub_823FE150 alone; written by that state and, as 0, by the slot
+// release sub_823FEC28 and the row reset sub_823FEB30.
+inline constexpr uint32_t kLoadSlotPrevious = 32;
+
+// Before one call of sub_823FE150(slot), after BeginLoaderTick: makes a part-only reload of a bound slot a full reload. The tick's state 0
+// (loc_823FE240) reloads only the part when the new record's two body ids equal the previous record's (row + 32) and its part ids differ.
+// It then frees the part and clears its model word while the body stays bound, so the owner setup keeps running and copies 0 into the
+// part-1 holder under live chain records (the DOA2U hair-row crash, 2026-11-27: sub_8233B068 and others read it with no test). A full
+// reload clears the body word too, which stops the owner setup until the load's end binds both again: the path every costume move takes.
+// The load's end is then told "body and part" (row + 24 = 3) where it would have been told "part" (2), as on a costume move.
+// True, and row + 32 written 0 (what the slot release writes; state 0 reads it once and then stores the new record there), only when ALL
+// hold: slot < kLoadSlotCount; status row + 0 is 0; row + 32 is not 0; the new record (kModelTable + 4 + 8 * character, + 8 * model, as
+// state 0 computes it) is not 0; the body ids are equal; the new record has a part (not both 0xFFFF); the part ids differ; the slot's
+// body is bound. Otherwise nothing is written. Not gated on a session or on installed outfits: the condition is the cause itself.
+bool ForceFullReload(const GuestBytes& guest, uint32_t slot);
+
 }  // namespace doa4::costumes

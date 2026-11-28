@@ -595,7 +595,8 @@ REX_HOOK_RAW(sub_823FE870) {
 
 // sub_823FE150(slot r3): the loader's tick, once per slot per frame, from sub_823FBE18 on the update thread. In a mixed session this is the one
 // place that turns a slot's model into a record of files, so it alone sees the model this PC has (costumes::BeginLoaderTick). The session test is
-// BeginLoaderTick's argument and the slot bound is inside it, so outside a mixed session the call touches nothing and reads nothing.
+// BeginLoaderTick's argument and the slot bound is inside it, so outside a mixed session the swap touches nothing and reads nothing.
+// In every session, costumes::ForceFullReload then reads the row and may write its previous-record word (row + 32) before the tick.
 REX_HOOK_RAW(sub_823FE150) {
   const uint32_t slot = ctx.r3.u32 & 0xFF;
   const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; },
@@ -607,6 +608,16 @@ REX_HOOK_RAW(sub_823FE150) {
     const auto* thread = rex::system::XThread::IsInThread() ? rex::system::XThread::GetCurrentThread() : nullptr;
     if ((!thread || !thread->main_thread()) && !off_main.exchange(true)) {
       REXLOG_WARN("[doa4][SUITS] load slot {}: the loader's tick ran off the main thread, so another thread can see its model swapped", slot);
+    }
+  }
+  // After the swap, so it compares the record the tick will load: a part-only reload of a bound slot becomes a full one
+  // (costumes::ForceFullReload; the DOA2U hair rows are the first thing to ask for one on a fighter on screen).
+  if (doa4::costumes::ForceFullReload(guest, slot)) {
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 50) {
+      REXLOG_INFO("[doa4][SUITS] load slot {}: part-only reload of a bound body made a full reload (character {}, model {})", slot,
+                  base[doa4::costumes::kLoadSlots + slot * doa4::costumes::kLoadSlotBytes + 3],
+                  base[doa4::costumes::kLoadSlots + slot * doa4::costumes::kLoadSlotBytes + 4]);
     }
   }
   __imp__sub_823FE150(ctx, base);

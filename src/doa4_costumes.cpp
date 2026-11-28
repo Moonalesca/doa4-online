@@ -509,6 +509,24 @@ void EndLoaderTick(const LoaderTick& tick, const GuestBytes& guest, uint32_t slo
   if (guest.Read(row + 5) == tick.character && guest.Read(row + 6) == tick.file) guest.Write(row + 6, tick.asked);
 }
 
+bool ForceFullReload(const GuestBytes& guest, uint32_t slot) {
+  if (slot >= kLoadSlotCount) return false;
+  const uint32_t row = kLoadSlots + slot * kLoadSlotBytes;
+  if (guest.Read(row) != 0) return false;  // only state 0 compares the records
+  const uint32_t previous = guest.ReadBe32(row + kLoadSlotPrevious);
+  if (previous == 0) return false;  // the tick loads body and part already
+  uint32_t record = guest.ReadBe32(kModelTable + 4 + 8 * uint32_t(guest.Read(row + 3)));
+  if (record == 0) return false;
+  record += 8 * uint32_t(guest.Read(row + 4));
+  if (guest.ReadBe32(kLoadSlotBodies + 4 * slot) == 0) return false;  // not bound: the owner setup is off already
+  const auto id = [&guest](uint32_t at) { return uint32_t(guest.Read(at)) << 8 | guest.Read(at + 1); };
+  if (id(record) != id(previous) || id(record + 2) != id(previous + 2)) return false;  // another body: a full reload already
+  if (id(record + 4) == 0xFFFF && id(record + 6) == 0xFFFF) return false;              // no part: the tick reloads nothing
+  if (id(record + 4) == id(previous + 4) && id(record + 6) == id(previous + 6)) return false;  // the same part
+  for (uint32_t i = 0; i < 4; ++i) guest.Write(row + kLoadSlotPrevious + i, 0);
+  return true;
+}
+
 // ---- Head-part splits (DOA2U Task 5)
 
 Splits ReadSplits(const GuestBytes& g) {
