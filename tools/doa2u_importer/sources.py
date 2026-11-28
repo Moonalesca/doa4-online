@@ -28,6 +28,7 @@ import re
 import struct
 
 from . import DOA4_DIFFER, NO_WRITE, READ_ERROR, WRONG_DOA2U, ImportRefused, load_data
+from . import afs as afs_reader
 
 AFS_FILES = ("datadvd.afs", "datahdd.afs", "datahdd2.afs")
 XBE_NAMES = ("DOA2.xbe", "default.xbe")
@@ -205,6 +206,12 @@ def check_doa2u(folder, work_dir, xbe_sha256=None, span_table=None, restore=None
         xbe_sha256 = pin["sha256"] if xbe_sha256 is None else xbe_sha256
         restore = (pin["media"], pin["region"]) if restore is None else restore
     afs_folder = resolve_doa2u_folder(folder)
+    for name in AFS_FILES:   # fix round 1 (Important 2): the worker subprocesses read them; fail here, by name
+        path = os.path.join(afs_folder, name)
+        try:
+            afs_reader.read_table(path)
+        except OSError as e:
+            raise ImportRefused(path, "could not be read (%s)" % e, code=READ_ERROR)
     xbe = find_xbe(afs_folder)
     # Q10.8 (m4): the restored copy never lands where the player's executable is searched for, nor on that file.
     parent = os.path.dirname(afs_folder)

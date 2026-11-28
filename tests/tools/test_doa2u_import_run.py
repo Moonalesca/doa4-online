@@ -1149,6 +1149,7 @@ class RolesEqualBody0Tests(unittest.TestCase):
 
 # ------------------------------------------------------------- one-pick import Task 1: --from-game, @ lines (spec 4.3)
 from tools.doa2u_importer import templates  # noqa: E402
+import errno  # noqa: E402  (fix round 1)
 
 GIB = 1024 ** 3
 CODES = r"(wrong-doa2u|doa4-files-differ|no-space|no-write|read-error|locked|other)"
@@ -1571,6 +1572,88 @@ class AtLineTests(FromGameCase):
         e = self.refused_fg()
         self.assertEqual(self.lines[-2:], ["@refused other %s: is not a folder; move it away and run again" % self.N,
                                            "@result failed %s" % report])
+
+
+class FixRound1Tests(FromGameCase):
+    """Task 1 fix round 1: read-error for the three DOA2U AFS (Important 2, the controller's ruling) and no-space for
+    a full disk while writing N (the R6 amendment)."""
+
+    def afs_fault(self, name):
+        """afs.open raising OSError(5) for the AFS file `name` only (the read check opens it through afs.read_table);
+        every other open is the real one."""
+        from tools.doa2u_importer import afs
+        real = open
+
+        def fake_open(path, *a, **k):
+            if os.path.basename(str(path)) == name:
+                raise OSError(5, "Input/output error", path)
+            return real(path, *a, **k)
+        return mock.patch.object(afs, "open", fake_open, create=True)
+
+    def test_doa2u_afs_read_error_refused(self):
+        self.unpatch()
+        self.patch((sources, "check_doa4"), (convert, "build_recipes"))    # check_doa2u stays real
+        for name in sources.AFS_FILES:
+            put(os.path.join(self.doa2u, name), b"afs")
+        # control: files that read fine pass the read and go on to today's next refusal (no xbe here)
+        self.assertEqual(self.refused_fg().code, "wrong-doa2u")
+        for name in sources.AFS_FILES:
+            path = os.path.join(self.doa2u, name)
+            for mode in ("from-game", "no flag"):
+                with self.subTest(name=name, mode=mode):
+                    shutil.rmtree(self.ud)
+                    os.makedirs(self.ud)
+                    self.lines.clear()
+                    fake = FakeConvertFG() if mode == "from-game" else FakeConvert()
+                    with self.afs_fault(name), self.assertRaises(ImportRefused) as cm:
+                        if mode == "from-game":
+                            self.run_fg(fake)
+                        else:
+                            self.run_import(fake)
+                    e = cm.exception
+                    self.assertEqual((e.code, e.path), ("read-error", path))
+                    self.assertEqual(str(e), "%s: could not be read (%s)" % (path, OSError(5, "Input/output error",
+                                                                                          path)))
+                    self.assertEqual(fake.calls, [])                          # no conversion started
+                    self.assertEqual(tree(self.ud), {})                       # refused in the check phase
+                    if mode == "from-game":
+                        self.assertEqual(self.lines[-2:], ["@refused read-error %s" % e, "@result failed -"])
+
+    def test_full_disk_is_no_space(self):
+        report = self.p("costumes_work", "doa2u-import-%s.json" % S1)
+        cases = [("ENOSPC at the N write", lambda path: OSError(errno.ENOSPC, "No space left on device", path)),
+                 ("ENOSPC with no file name", lambda path: OSError(errno.ENOSPC, "No space left on device"))]
+        if os.name == "nt":
+            cases.append(("winerror 112", lambda path: OSError(0, "There is not enough space on the disk", path, 112)))
+        for name, make in cases:
+            with self.subTest(name):
+                shutil.rmtree(self.ud)
+                shutil.rmtree(self.cache, True)
+                os.makedirs(self.ud)
+                self.lines.clear()
+                if name == "winerror 112":
+                    self.assertEqual(make("x").winerror, 112)
+
+                def write_copy(path, data, make=make):
+                    raise make(path)
+                with mock.patch.object(library, "_write_copy", write_copy):
+                    e = self.refused_fg()
+                self.assertEqual(e.code, "no-space")
+                self.assertTrue(str(e).startswith("%s: the import stopped while writing the library (" % self.ud))
+                self.assertEqual(self.lines[-2:], ["@refused no-space %s" % e, "@result failed %s" % report])
+        # the M write (temp + rename): a full disk there is no-space too
+        shutil.rmtree(self.ud)
+        os.makedirs(self.ud)
+        real = importer._rename
+
+        def rename(src, dst):
+            if dst == self.M:
+                raise OSError(errno.ENOSPC, "No space left on device", dst)
+            return real(src, dst)
+        with mock.patch.object(importer, "_rename", rename):
+            e = self.refused_fg()
+        self.assertEqual((e.code, e.path), ("no-space", self.M))
+        # control: a permission error at the same N write stays no-write (test_refusal_codes)
 
 
 if __name__ == "__main__":

@@ -58,6 +58,7 @@ progress (the --progress flag passes emit): a callable given one `@` line at a t
 Fields are separated by one space; the text runs to the end of the line. Every other stdout line is plain text.
 """
 import datetime
+import errno
 import hashlib
 import json
 import os
@@ -69,7 +70,7 @@ import sys
 import threading
 import time
 
-from . import (DATA_DIR, LOCKED, NO_WRITE, OTHER, READ_ERROR, ImportRefused, convert, library, load_data, sources,
+from . import (DATA_DIR, LOCKED, NO_SPACE, NO_WRITE, OTHER, READ_ERROR, ImportRefused, convert, library, load_data, sources,
                split, templates)
 
 GAME_IMAGE = "dead_or_alive_4.exe"          # release_stage.py:34; tasklist's image name
@@ -111,6 +112,11 @@ def emit(line):
 
 def _one_line(text):
     return " ".join(str(text).splitlines())
+
+
+def _disk_full(e):
+    """R6 amendment (fix round 1): ENOSPC, or Windows ERROR_DISK_FULL (winerror 112; CPython also maps it to ENOSPC)."""
+    return getattr(e, "errno", None) == errno.ENOSPC or getattr(e, "winerror", None) == 112
 
 
 def _inside(path, root):
@@ -194,7 +200,7 @@ def _write_new(path, data):
             if os.path.lexists(temp):
                 _remove(temp)
     except OSError as e:
-        raise ImportRefused(path, "could not be written (%s)" % e, code=NO_WRITE)
+        raise ImportRefused(path, "could not be written (%s)" % e, code=NO_SPACE if _disk_full(e) else NO_WRITE)
 
 
 class _Lock:
@@ -269,7 +275,10 @@ class _Run:
 
     def code_of(self, e):
         """The refusal code of an OSError the run turns into a refusal: no-write when it names a path inside N (the
-        library.build write, plan-check S4), else other. The text stays the step's text."""
+        library.build write, plan-check S4), else other; a full disk is no-space whatever the path names (R6
+        amendment: a buffered write's ENOSPC carries no filename). The text stays the step's text."""
+        if _disk_full(e):
+            return NO_SPACE
         names = (getattr(e, "filename", None), getattr(e, "filename2", None))
         return NO_WRITE if any(_inside(n, self.N) for n in names if isinstance(n, str)) else OTHER
 

@@ -2793,6 +2793,25 @@ class RefusalCodeTests(TempCase):
         self.assertIn("differ from the editor's for profile rev1", why)
         self.assertEqual(code, "other")
 
+    def test_template_afs_mismatch_on_rev1_is_differ(self):
+        """Fix round 1, Important 1: model-template.tpr comes from chrtwo.afs, which no pin covers, so on rev1 a
+        mismatch of that file alone says the DOA4 files differ (the natives-only rev1 row above stays other)."""
+        game, pins, expected, _ = self.make_game()
+        code, why = self.code_of(templates.derive_templates, game, os.path.join(self.tmp, "d1"), pins=pins,
+                                 template_map=template_map(expected, wrong=("model-template.tpr",)))
+        self.assertIn("for profile rev1", why)
+        self.assertIn("model-template.tpr", why)
+        self.assertEqual(code, "doa4-files-differ")
+
+    def test_template_afs_refusal_is_differ(self):
+        """Fix round 1, Important 1: afs.read_entry's refusals reached through build_templates carry DOA4_DIFFER."""
+        game, pins, expected, _ = self.make_game()
+        self.write("game/chrtwo.afs", b"not an AFS archive at all")
+        code, why = self.code_of(templates.derive_templates, game, os.path.join(self.tmp, "d1"), pins=pins,
+                                 template_map=template_map(expected))
+        self.assertIn("not an AFS archive", why)
+        self.assertEqual(code, "doa4-files-differ")
+
     def test_template_write_is_no_write(self):
         game, pins, expected, _ = self.make_game()
         self.write("data/native-82c2b2b0.bin/squat.txt", b"a folder in the way")

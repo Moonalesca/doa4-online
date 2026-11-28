@@ -11,7 +11,8 @@ DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 
 # The refusal codes of the `@refused <code> <text>` line (one-pick spec 4.3, plan-check S4): the game maps each to its
 # outcome (kWrongDoa2u, kGameFilesDiffer, kNoSpace, kNoWriteAccess, kReadError; locked and other are kFailed).
-# no-space has no producer in Python: the game checks free space before Start (one-pick plan Task 5).
+# no-space: the game checks free space before Start (one-pick plan Task 5); Python gives it only for a disk that fills
+# while the run writes (ENOSPC / winerror 112; the R6 amendment of Task 1 fix round 1).
 WRONG_DOA2U, DOA4_DIFFER, NO_SPACE, NO_WRITE, READ_ERROR, LOCKED, OTHER = (
     "wrong-doa2u", "doa4-files-differ", "no-space", "no-write", "read-error", "locked", "other")
 REFUSAL_CODES = (WRONG_DOA2U, DOA4_DIFFER, NO_SPACE, NO_WRITE, READ_ERROR, LOCKED, OTHER)

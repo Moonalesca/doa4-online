@@ -40,8 +40,11 @@ def build_templates(game, template_map):
     for f in files:
         if "profiles" in f:
             data = rebase(native_bytes[f["name"]], f["profiles"][game["key"]]["relocations"])
-        else:
-            data = afs_reader.read_entry(game["afs"], f["afs"]["entry"], max_size=f["size"])
+        else:   # fix round 1 (Important 1): chrtwo.afs is not pinned, so its refusals say the DOA4 files differ
+            try:
+                data = afs_reader.read_entry(game["afs"], f["afs"]["entry"], max_size=f["size"])
+            except ImportRefused as e:
+                raise ImportRefused(e.path, e.reason, code=DOA4_DIFFER) from e
         out.append((f["name"], data))
     return out
 
@@ -59,9 +62,12 @@ def derive_templates(doa4_dir, data_dir, pins=None, template_map=None):
                   % (game["key"], game["label"], ", ".join(differ)))
         if not game["templates_verified"]:
             reason += " (this profile's addresses are unverified: no %s image was available to check them)" % game["label"]
-        # N7: on an unverified profile the player's DOA4 files are the likeliest cause; on a verified one the xex pin
-        # already proved the game bytes, so the mismatch is ours (the map or the editor's files): other
-        raise ImportRefused(game["xex"], reason, code=OTHER if game["templates_verified"] else DOA4_DIFFER)
+        # N7: on an unverified profile the player's DOA4 files are the likeliest cause. On a verified one the xex pin
+        # proved the natives' bytes, but not chrtwo.afs (check_doa4 only tests that it exists; fix round 1, Important
+        # 1): a differing AFS-sourced file is the player's DOA4 files too. Only natives alone differing are ours.
+        from_afs = {g["name"] for g in template_map["files"] if "profiles" not in g}
+        ours = game["templates_verified"] and not from_afs & set(differ)
+        raise ImportRefused(game["xex"], reason, code=OTHER if ours else DOA4_DIFFER)
     os.makedirs(data_dir, exist_ok=True)
     written = []
     for name, data in built:

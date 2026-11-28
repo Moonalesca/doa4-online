@@ -4,6 +4,18 @@ import struct
 
 from . import ImportRefused
 
+TABLE_CAP = 65536   # entries read by read_table at most (512 KiB of table); the real DOA2U archives hold far fewer
+
+
+def read_table(afs_path):
+    """Read the header and the entry table (never an entry body), so a file that cannot be read fails here with an
+    OSError (one-pick fix round 1, Important 2: an online-only file that fails to fetch). Content is not judged: a
+    file without the AFS magic stops after its first 8 bytes and is left to the later steps, as before."""
+    with open(afs_path, "rb") as f:
+        head = f.read(8)
+        if len(head) == 8 and head[:4] == b"AFS\0":
+            f.read(8 * min(struct.unpack_from("<I", head, 4)[0], TABLE_CAP))
+
 
 def read_entry(afs_path, index, max_size=None):
     """The entry's bytes. With max_size, an entry whose table size is not exactly max_size is refused before it is
