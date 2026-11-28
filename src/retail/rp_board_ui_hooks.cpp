@@ -190,11 +190,10 @@ struct Snapshot {
   uint32_t units = 0;  // units held, the terminator included (== kTextBufferUnits when none was found)
   uint16_t text[ui::kTextBufferUnits] = {};
 };
-// Reads the snapshot; returns SnapshotValid(present, kind) with every read done (an unreadable word or unit: invalid).
-bool TakeSnapshot(Snapshot& s) {
-  const std::optional<uint32_t> present = Read32(ui::kMessagePresent);
+// The current message (kind word, text units through the terminator): false when a word or unit is unreadable.
+bool ReadMessage(Snapshot& s) {
   const std::optional<uint32_t> kind = Read32(ui::kMessageKind);
-  if (!present || !kind || !ui::SnapshotValid(*present, *kind)) return false;
+  if (!kind) return false;
   s.kind = *kind;
   s.units = 0;
   while (s.units < ui::kTextBufferUnits) {
@@ -204,6 +203,24 @@ bool TakeSnapshot(Snapshot& s) {
     if (*unit == 0) break;
   }
   return true;
+}
+// Fix 4 (R346, L22dp): the current message read in S's state-4 call before the original, only when S+12 != 0 (S will
+// pop its own loading text in that call). A local of the S hook's body: it lives for that one call, so a `pre` from an
+// earlier call can never reach a later push.
+struct Pre {
+  bool taken = false;  // S+0 == 4 and S+12 != 0 (or S+12 unreadable) before the original
+  bool read = false;   // the message was readable (taken but unreadable: the snapshot counts as the same, invalid)
+  Snapshot message;
+};
+// Reads the snapshot; returns SnapshotValid(present, kind, closing, same_as_pre) with every read done (an unreadable
+// word or unit: invalid).
+bool TakeSnapshot(Snapshot& s, const Pre& pre) {
+  const std::optional<uint32_t> present = Read32(ui::kMessagePresent);
+  const std::optional<uint32_t> closing = Read32(ui::kMessageClosing);
+  if (!present || !closing || !ReadMessage(s)) return false;
+  const bool same_as_pre = pre.taken && (!pre.read || ui::SameMessage(s.kind, s.text, s.units, pre.message.kind,
+                                                                      pre.message.text, pre.message.units));
+  return ui::SnapshotValid(*present, s.kind, *closing, same_as_pre);
 }
 // The history slot equals the snapshot: its kind word and its text unit by unit through the snapshot's units (an
 // unreadable unit counts as not equal).
@@ -304,6 +321,16 @@ REX_HOOK_RAW(sub_824BF090) {
       }
     }
   }
+  // fix 4 (R346): this call's state-4 frame pops S's own loading text (S+12 != 0, recomp.16.cpp:13787-13800) before our
+  // push; the message current now is `pre`, compared at TakeSnapshot below (equal = that pop changed nothing)
+  Pre pre;
+  if (state && *state == ui::kSError && g_fail.taken() && !g_fail.pushed()) {
+    const std::optional<uint32_t> text_up = Read32(ui::kS + ui::kSTextUp);
+    if (!text_up || *text_up != 0) {
+      pre.taken = true;
+      pre.read = ReadMessage(pre.message);
+    }
+  }
   if (state && *state == ui::kSWaiting) {
     // P1: before the original, so this frame's own compare (sub_824BF230 :14105-14110) sees the moved start
     const std::optional<uint32_t> inner = Read32(ui::kS + ui::kSInner);
@@ -326,7 +353,8 @@ REX_HOOK_RAW(sub_824BF090) {
     const uint32_t text = FailureText();
     const ui::FailText::After after = after_state ? g_fail.AfterOriginal(*after_state) : ui::FailText::After{};
     if (after.push && text != 0) {
-      g_fail.Saved(TakeSnapshot(g_snapshot));  // fix 3 (R345): immediately before our push, same frame and thread
+      // fix 3 (R345): immediately before our push, same frame and thread; fix 4 (R346): against this call's `pre`
+      g_fail.Saved(TakeSnapshot(g_snapshot, pre));
       Push(ctx, base, text);
       // fix 1 (F4): a push the game dropped (a higher-priority message is up) is not ours to raise or pop
       if (g_fail.Pushed(TextShown(text))) {

@@ -95,7 +95,32 @@ inline constexpr uint32_t kTextBufferUnits = 256;  // the snapshot reads at most
 // neither 0 nor 2 (:22417-22425) and the present word is non-zero (:22427-22431). A snapshot taken just before our push
 // is worth comparing at our leave only on the last two terms (the hook cannot run the compare; a text equal to ours
 // saves nothing, so the history then differs and the rule closes).
-constexpr bool SnapshotValid(uint32_t present, uint32_t kind) { return present != 0 && kind != 0 && kind != 2; }
+// Fix 4 (R346) adds three terms, each a message our leave's pop would bring back to stay:
+// - the close word (lis -31974 + 22932 = 0x831A5994; the close sub_823B3570 stores 1, recomp.7.cpp:24335-24358, the draw
+//   code clears it when the fade ends, :24274-24305) non-zero: a message in its own close fade (Q2, L22do);
+// - the kind 0x7FFFFFFF (the draw code's "empty" kind, :24297-24301) (Q6);
+// - `same_as_pre`: S's state-4 call (recomp.16.cpp:13761-13814, loc_824BF170) pops its own loading text with
+//   sub_823B29B8 when S+12 != 0 (:13787-13800) and goes to state 5 in the same call, before our push. With nothing saved
+//   under the loading text that pop changes nothing (it only re-shows the history slot), so the current message at our
+//   push still equals the one the hook read before the original (`pre`): the text S meant to remove (L22dp).
+inline constexpr uint32_t kMessageClosing = 0x831A5994;
+inline constexpr uint32_t kEmptyKind = 0x7FFFFFFF;
+constexpr bool SnapshotValid(uint32_t present, uint32_t kind, uint32_t closing, bool same_as_pre) {
+  return present != 0 && kind != 0 && kind != 2
+      && kind != kEmptyKind
+      && closing == 0
+      && !same_as_pre;
+}
+// Two messages read as (kind, units held with the terminator) are the same: kinds equal, unit counts equal, every unit
+// equal (fix 4: `same_as_pre` = the snapshot equals `pre`; the hook reads both through Read32 / Read16).
+constexpr bool SameMessage(uint32_t kind_a, const uint16_t* a, uint32_t units_a, uint32_t kind_b, const uint16_t* b,
+                           uint32_t units_b) {
+  if (kind_a != kind_b || units_a != units_b) return false;
+  for (uint32_t i = 0; i < units_a; ++i) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
 
 // ---- P1 (R319): S's early loading text ----
 struct SView {
@@ -165,7 +190,8 @@ class FailText {
     return accepted;
   }
   // Fix 3 (R345): the hook's snapshot of the current message, taken immediately before our push (same frame, same
-  // thread): `valid` = SnapshotValid(present, kind) and its text was readable. Kept until Release, Popped or a refusal.
+  // thread): `valid` = SnapshotValid(present, kind, closing, same_as_pre) (fix 4, R346) and every word and unit was
+  // readable. Kept until Release, Popped or a refusal.
   constexpr void Saved(bool valid) { saved_ = valid; }
   constexpr void Popped() { taken_ = pushed_ = saved_ = false; }
   // R342 (fix 1, F6): on kPop the hook reads the game's message text back (kMessageText) first. `still_shown` = it still

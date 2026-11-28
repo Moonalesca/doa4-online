@@ -298,17 +298,65 @@ void P2LeaveRule() {
 }
 
 // Fix 3 (R345, row 5): the snapshot counts only on the push's own save terms (present != 0, kind neither 0 nor 2,
-// recomp.7.cpp:22417-22431). Excludes kind2_valid, kind 0 accepted, present ignored; kind 3 and 0x7FFFFFFF pass (the
-// push's test names only 0 and 2).
+// recomp.7.cpp:22417-22431). Excludes kind2_valid, kind 0 accepted, present ignored. Fix 4 (R346, rows 1, 3, 4 and 5
+// re-pinned to (present, kind, closing, same_as_pre)): the close word non-zero (excludes closing_ignored), the empty
+// kind 0x7FFFFFFF (the pin flipped; excludes empty_kind_valid) and same_as_pre (excludes pre_ignored) each make it
+// invalid ALONE (the other terms at their valid values); kind 3 and 0x80000000 stay valid (excludes a signed or a
+// "kind >= 0x7FFFFFFF" version of the empty test).
 void SnapshotValidRows() {
   g_test = "SnapshotValidRows";
-  CHECK(!ui::SnapshotValid(0, 1));
-  CHECK(!ui::SnapshotValid(1, 0));
-  CHECK(!ui::SnapshotValid(1, 2));
-  CHECK(ui::SnapshotValid(1, 1));
-  CHECK(ui::SnapshotValid(1, 3));
-  CHECK(ui::SnapshotValid(0x80000000u, 1));
-  CHECK(ui::SnapshotValid(1, 0x7FFFFFFFu));
+  CHECK(!ui::SnapshotValid(0, 1, 0, false));
+  CHECK(!ui::SnapshotValid(1, 0, 0, false));
+  CHECK(!ui::SnapshotValid(1, 2, 0, false));
+  CHECK(ui::SnapshotValid(1, 1, 0, false));
+  CHECK(ui::SnapshotValid(1, 3, 0, false));
+  CHECK(ui::SnapshotValid(0x80000000u, 1, 0, false));
+  CHECK(!ui::SnapshotValid(1, 0x7FFFFFFFu, 0, false));  // fix 4 row 4: the flipped pin
+  CHECK(ui::SnapshotValid(1, 0x80000000u, 0, false));
+  CHECK(!ui::SnapshotValid(1, 1, 1, false));            // fix 4 row 3: a message in its own close fade
+  CHECK(!ui::SnapshotValid(1, 1, 0x80000000u, false));
+  CHECK(!ui::SnapshotValid(1, 1, 0, true));             // fix 4 row 1: S's pop of its loading text changed nothing
+}
+
+// Fix 4 (R346): `same_as_pre` = SameMessage(snapshot, pre). Excludes a kind-only, a text-only and a "units ignored"
+// compare (a shorter text that is a prefix, the terminators not compared), and a compare that stops at the first unit.
+void SameMessageRows() {
+  g_test = "SameMessageRows";
+  const uint16_t loading[] = {u'D', u'o', u'w', u'n', 0};
+  const uint16_t loading2[] = {u'D', u'o', u'w', u'n', 0};
+  const uint16_t older[] = {u'D', u'o', u'w', u'x', 0};
+  const uint16_t prefix[] = {u'D', u'o', u'w', 0};
+  CHECK(ui::SameMessage(1, loading, 5, 1, loading2, 5));
+  CHECK(!ui::SameMessage(1, loading, 5, 3, loading2, 5));  // the kind differs
+  CHECK(!ui::SameMessage(1, loading, 5, 1, older, 5));     // the last unit before the terminator differs
+  CHECK(!ui::SameMessage(1, loading, 3, 1, prefix, 4));    // the unit counts differ (equal over the first 3)
+}
+
+// Fix 4 (R346) row 1 through the leave: S's state-4 pop left its loading text current (same_as_pre), our push saved it,
+// so at our leave the history equals the snapshot; the snapshot is invalid, so ours closes (at 647b196: valid, kPop,
+// "loading" re-shown for good). Row 2: S's pop re-showed an older message (current differs from pre): valid, and with
+// the history still equal our leave pops it back.
+void P2LeaveAfterLoadingText() {
+  g_test = "P2LeaveAfterLoadingText";
+  ui::FailText f;
+  f.Took(true);
+  f.Saved(ui::SnapshotValid(1, 1, 0, true));
+  CHECK(!f.saved());
+  CHECK(f.Pushed(true));
+  CHECK(f.Before(5, 0, 1) == Act::kPop);
+  CHECK(f.Release(true, 1, true) == Leave::kClose);
+  ui::FailText g;
+  g.Took(true);
+  g.Saved(ui::SnapshotValid(1, 1, 0, false));
+  CHECK(g.saved());
+  CHECK(g.Pushed(true));
+  CHECK(g.Before(5, 0, 1) == Act::kPop);
+  CHECK(g.Release(true, 1, true) == Leave::kPop);
+  ui::FailText h;  // row 3 through the leave: a message closing at our push
+  h.Took(true);
+  h.Saved(ui::SnapshotValid(1, 1, 1, false));
+  CHECK(h.Pushed(true));
+  CHECK(h.Release(true, 1, true) == Leave::kClose);
 }
 
 // State 5 with O already null and no take: nothing (a "read O in state 5" version never takes, so the row above kills
@@ -396,6 +444,8 @@ void Constants() {
   // fix 3: present word lis -31974 + 22928; history slot lis -31996 + 144, text +8; the text buffer's 256 units
   CHECK(ui::kMessagePresent == 0x831A5990u && ui::kHistoryKind == 0x83040090u && ui::kHistoryText == 0x83040098u);
   CHECK(ui::kTextBufferUnits == 256);
+  // fix 4: the close word lis -31974 + 22932 (sub_823B3570 stores 1, recomp.7.cpp:24335-24358); the empty kind
+  CHECK(ui::kMessageClosing == 0x831A5994u && ui::kEmptyKind == 0x7FFFFFFFu);
   const std::u16string_view want = u"Failed to connect to the leaderboards. Please try again.";
   const std::u16string_view got(ui::kFailureText, sizeof(ui::kFailureText) / sizeof(char16_t) - 1);
   CHECK(got == want && got.size() == 56);
@@ -418,6 +468,8 @@ int main() {
   P2PopOnlyWhileCurrent();
   P2LeaveRule();
   SnapshotValidRows();
+  SameMessageRows();
+  P2LeaveAfterLoadingText();
   P2NothingInStateFive();
   P2NoTakeNothing();
   P2PopOnlyAfterPush();
