@@ -1688,6 +1688,8 @@ class DeadOrAlive4App : public rex::ReXApp {
                 rex::cvar::Query<int32_t>("anisotropic_override"));
     rex::ui::RegisterBind("bind_doa4_menu", "Escape", "Toggle DOA4 menu",
                           [this] { ToggleMenu(); });
+    // Hotkeys Task 3 placeholder (the bind and its cvar exist): Hotkeys Task 4 gives it the fullscreen toggle.
+    rex::ui::RegisterBind("bind_doa4_fullscreen", "F11", "Toggle fullscreen / windowed", [] {});
     const char* menu_env = std::getenv("DOA4_MENU_OPEN");  // for tests
     if (menu_env && menu_env[0] == '1') {
       ToggleMenu();
