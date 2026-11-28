@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <string_view>
 
 static int g_checks = 0;
@@ -359,6 +360,89 @@ void P2LeaveAfterLoadingText() {
   CHECK(h.Release(true, 1, true) == Leave::kClose);
 }
 
+// Fix 5 (R347): never restore a text S itself showed and meant to remove. Row 1 (L22dq): S+16's message M was pushed
+// over S's loading text L; S's first pop re-showed L, the second changed nothing, so pre = M and the message at our push
+// is L = the loading record. Only the record matches -> same_as_s_own -> invalid -> ours closes (at 569e385 the rule was
+// same_as_pre alone: valid, kPop, L back for good; excludes record_ignored). Row 4: the record unknown (the rise's read
+// failed) -> invalid whatever the texts (excludes unknown_valid). Row 5: S's pop re-showed an older message O that
+// differs from pre and from the record -> valid, history equal -> kPop (a guard row: it passes at 569e385 too, which had
+// no record; it excludes a version that makes every snapshot after a rise invalid). Each SameAsSOwn term alone counts.
+void SOwnRows() {
+  g_test = "SOwnRows";
+  const uint16_t m[] = {u'M', u's', u'g', 0};
+  const uint16_t loading[] = {u'D', u'o', u'w', u'n', 0};
+  const uint16_t at_push[] = {u'D', u'o', u'w', u'n', 0};
+  const uint16_t older[] = {u'O', u'l', u'd', 0};
+  // row 1: the precondition first (only the record matches the message at our push)
+  const bool pre1 = ui::SameMessage(1, at_push, 5, 1, m, 4);
+  const bool rec1 = ui::SameMessage(1, at_push, 5, 1, loading, 5);
+  CHECK(!pre1 && rec1);
+  const bool own1 = ui::SameAsSOwn(pre1, false, rec1);
+  CHECK(own1);
+  CHECK(!ui::SnapshotValid(1, 1, 0, own1));
+  ui::FailText f;
+  f.Took(true);
+  f.Saved(ui::SnapshotValid(1, 1, 0, own1));
+  CHECK(!f.saved());
+  CHECK(f.Pushed(true));
+  CHECK(f.Before(5, 0, 1) == Act::kPop);
+  CHECK(f.Release(true, 1, true) == Leave::kClose);
+  // row 4: the record unknown -> invalid, even with neither text matching
+  CHECK(ui::SameAsSOwn(false, true, false));
+  ui::FailText g;
+  g.Took(true);
+  g.Saved(ui::SnapshotValid(1, 1, 0, ui::SameAsSOwn(false, true, false)));
+  CHECK(!g.saved());
+  CHECK(g.Pushed(true));
+  CHECK(g.Release(true, 1, true) == Leave::kClose);
+  // row 5: the re-show case still pops
+  const bool pre5 = ui::SameMessage(1, older, 4, 1, m, 4);
+  const bool rec5 = ui::SameMessage(1, older, 4, 1, loading, 5);
+  CHECK(!pre5 && !rec5);
+  const bool own5 = ui::SameAsSOwn(pre5, false, rec5);
+  CHECK(!own5);
+  ui::FailText h;
+  h.Took(true);
+  h.Saved(ui::SnapshotValid(1, 1, 0, own5));
+  CHECK(h.saved());
+  CHECK(h.Pushed(true));
+  CHECK(h.Before(5, 0, 1) == Act::kPop);
+  CHECK(h.Release(true, 1, true) == Leave::kPop);
+  // each term alone (excludes a term dropped: fix 4's pre among them)
+  CHECK(ui::SameAsSOwn(true, false, false));
+  CHECK(ui::SameAsSOwn(false, false, true));
+  CHECK(!ui::SameAsSOwn(false, false, false));
+}
+
+// Fix 5 (R347 (i)), row 2: `pre` is taken when S+16 != 0 OR S+12 != 0; an unreadable word counts as non-zero. At
+// 569e385 the gate read S+12 alone: (0, 5) and (0, unreadable) were not taken (excludes s16_gate_dropped). 0x80000000
+// excludes a signed `> 0` test.
+void PreTakenRows() {
+  g_test = "PreTakenRows";
+  CHECK(ui::PreTaken(0u, 5u));           // row 2: only S+16 set
+  CHECK(ui::PreTaken(0u, 0x80000000u));
+  CHECK(ui::PreTaken(0u, std::nullopt));  // S+16 unreadable
+  CHECK(ui::PreTaken(1u, 0u));           // fix 4's case: S+12 set alone
+  CHECK(ui::PreTaken(std::nullopt, 0u));  // S+12 unreadable
+  CHECK(ui::PreTaken(1u, 5u));
+  CHECK(!ui::PreTaken(0u, 0u));           // nothing for S to pop: no pre
+}
+
+// Fix 5 (R347 (ii)), row 3: the loading record is written only at a rise of S+12 from a readable 0 (before the
+// original) to a readable 1 (after it). Chosen and pinned: unreadable on either side is no rise (the record keeps what
+// it held). (1, 1) excludes rose_any (a record on every state-3 frame with S+12 == 1); (0, 2) excludes `after != 0`.
+void LoadingRoseRows() {
+  g_test = "LoadingRoseRows";
+  CHECK(ui::LoadingRose(0u, 1u));
+  CHECK(!ui::LoadingRose(1u, 1u));
+  CHECK(!ui::LoadingRose(0u, 0u));
+  CHECK(!ui::LoadingRose(1u, 0u));
+  CHECK(!ui::LoadingRose(0u, 2u));
+  CHECK(!ui::LoadingRose(std::nullopt, 1u));
+  CHECK(!ui::LoadingRose(0u, std::nullopt));
+  CHECK(!ui::LoadingRose(std::nullopt, std::nullopt));
+}
+
 // State 5 with O already null and no take: nothing (a "read O in state 5" version never takes, so the row above kills
 // it; this one kills a version that takes in state 5 with a request still there).
 void P2NothingInStateFive() {
@@ -446,6 +530,7 @@ void Constants() {
   CHECK(ui::kTextBufferUnits == 256);
   // fix 4: the close word lis -31974 + 22932 (sub_823B3570 stores 1, recomp.7.cpp:24335-24358); the empty kind
   CHECK(ui::kMessageClosing == 0x831A5994u && ui::kEmptyKind == 0x7FFFFFFFu);
+  CHECK(ui::kSOther == 16);  // fix 5: lwz r11,16(r31), recomp.16.cpp:13767 (S's state-4 call) and :14123
   const std::u16string_view want = u"Failed to connect to the leaderboards. Please try again.";
   const std::u16string_view got(ui::kFailureText, sizeof(ui::kFailureText) / sizeof(char16_t) - 1);
   CHECK(got == want && got.size() == 56);
@@ -470,6 +555,9 @@ int main() {
   SnapshotValidRows();
   SameMessageRows();
   P2LeaveAfterLoadingText();
+  SOwnRows();
+  PreTakenRows();
+  LoadingRoseRows();
   P2NothingInStateFive();
   P2NoTakeNothing();
   P2PopOnlyAfterPush();

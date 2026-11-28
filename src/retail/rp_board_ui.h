@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 namespace doa4::rp::board_ui {
 
@@ -105,11 +106,33 @@ inline constexpr uint32_t kTextBufferUnits = 256;  // the snapshot reads at most
 //   push still equals the one the hook read before the original (`pre`): the text S meant to remove (L22dp).
 inline constexpr uint32_t kMessageClosing = 0x831A5994;
 inline constexpr uint32_t kEmptyKind = 0x7FFFFFFF;
-constexpr bool SnapshotValid(uint32_t present, uint32_t kind, uint32_t closing, bool same_as_pre) {
+// Fix 5 (R347, L22dq, L22dr): never restore a text S itself showed and meant to remove. `same_as_s_own` = the snapshot
+// equals `pre` OR equals the loading record OR the record is unknown (SameAsSOwn below).
+constexpr bool SnapshotValid(uint32_t present, uint32_t kind, uint32_t closing, bool same_as_s_own) {
   return present != 0 && kind != 0 && kind != 2
       && kind != kEmptyKind
       && closing == 0
-      && !same_as_pre;
+      && !same_as_s_own;
+}
+// S+16: a message set into S from outside S's three functions (L22dr: S's own stores at recomp.16.cpp:13780 and :14137
+// are clears). S's state-4 call pops it first when non-zero (loc_824BF170, :13765-13780) and then its loading text when
+// S+12 != 0 (:13787-13800). With S+16's message pushed over the loading text, the first pop re-shows "loading" and the
+// second changes nothing (L22dq): the message current before the call is S+16's, the one at our push is "loading".
+inline constexpr uint32_t kSOther = 16;
+// Fix 5 (R347 (i)): in S's state-4 call (with a mark taken and nothing pushed) `pre` is read before the original when
+// S+16 != 0 OR S+12 != 0; an unreadable word counts as non-zero.
+constexpr bool PreTaken(std::optional<uint32_t> text_up, std::optional<uint32_t> other) {
+  return !text_up || *text_up != 0 || !other || *other != 0;
+}
+// Fix 5 (R347 (ii)), the loading record: S's state-3 step sub_824BF230 pushes the loading text and then stores S+12 = 1
+// (recomp.16.cpp:14167-14181, the only store of 1 into S+12 in sub_824BF090 / sub_824BF230). In an S hook call whose
+// state was 3, S+12 read 0 before the original and 1 after it is that push: the hook reads the current message into the
+// record. Unreadable on either side: no rise (the record keeps what it held).
+constexpr bool LoadingRose(std::optional<uint32_t> before, std::optional<uint32_t> after) {
+  return before && *before == 0 && after && *after == 1;
+}
+constexpr bool SameAsSOwn(bool same_as_pre, bool record_unknown, bool same_as_record) {
+  return same_as_pre || record_unknown || same_as_record;
 }
 // Two messages read as (kind, units held with the terminator) are the same: kinds equal, unit counts equal, every unit
 // equal (fix 4: `same_as_pre` = the snapshot equals `pre`; the hook reads both through Read32 / Read16).

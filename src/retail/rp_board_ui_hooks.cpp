@@ -204,23 +204,35 @@ bool ReadMessage(Snapshot& s) {
   }
   return true;
 }
-// Fix 4 (R346, L22dp): the current message read in S's state-4 call before the original, only when S+12 != 0 (S will
-// pop its own loading text in that call). A local of the S hook's body: it lives for that one call, so a `pre` from an
-// earlier call can never reach a later push.
+// Fix 4 (R346, L22dp): the current message read in S's state-4 call before the original, only when S will pop in that
+// call (fix 5, R347 (i): ui::PreTaken, S+12 != 0 or S+16 != 0). A local of the S hook's body: it lives for that one
+// call, so a `pre` from an earlier call can never reach a later push.
 struct Pre {
-  bool taken = false;  // S+0 == 4 and S+12 != 0 (or S+12 unreadable) before the original
+  bool taken = false;  // S+0 == 4 and ui::PreTaken(S+12, S+16) before the original
   bool read = false;   // the message was readable (taken but unreadable: the snapshot counts as the same, invalid)
   Snapshot message;
 };
-// Reads the snapshot; returns SnapshotValid(present, kind, closing, same_as_pre) with every read done (an unreadable
-// word or unit: invalid).
-bool TakeSnapshot(Snapshot& s, const Pre& pre) {
+// Fix 5 (R347 (ii)): the loading record, the message current right after S's state-3 step pushed its loading text
+// (ui::LoadingRose). Static: each rise overwrites it, nothing else clears it; `unknown` = the last rise's read failed
+// (every snapshot is then invalid until the next readable rise). `held` = a rise was seen since start-up.
+struct LoadingRecord {
+  bool held = false;
+  bool unknown = false;
+  Snapshot message;
+};
+// Reads the snapshot; returns SnapshotValid(present, kind, closing, same_as_s_own) with every read done (an unreadable
+// word or unit: invalid). same_as_s_own (fix 5, R347) = SameAsSOwn(same as `pre`, the record unknown, same as the record).
+bool TakeSnapshot(Snapshot& s, const Pre& pre, const LoadingRecord& record) {
   const std::optional<uint32_t> present = Read32(ui::kMessagePresent);
   const std::optional<uint32_t> closing = Read32(ui::kMessageClosing);
   if (!present || !closing || !ReadMessage(s)) return false;
   const bool same_as_pre = pre.taken && (!pre.read || ui::SameMessage(s.kind, s.text, s.units, pre.message.kind,
                                                                       pre.message.text, pre.message.units));
-  return ui::SnapshotValid(*present, s.kind, *closing, same_as_pre);
+  const bool same_as_record =
+      record.held && !record.unknown &&
+      ui::SameMessage(s.kind, s.text, s.units, record.message.kind, record.message.text, record.message.units);
+  return ui::SnapshotValid(*present, s.kind, *closing,
+                           ui::SameAsSOwn(same_as_pre, record.held && record.unknown, same_as_record));
 }
 // The history slot equals the snapshot: its kind word and its text unit by unit through the snapshot's units (an
 // unreadable unit counts as not equal).
@@ -258,6 +270,7 @@ std::atomic<bool> g_thread_reset{false}, g_thread_s{false}, g_thread_w{false}, g
 ui::FailText g_fail;             // P2's state for the one static S
 uint32_t g_fail_overlapped = 0;  // the overlapped of P2's last take
 Snapshot g_snapshot;             // fix 3: taken before our push; read only while g_fail.saved()
+LoadingRecord g_loading;         // fix 5 (R347 (ii)): S's own loading text, written at each rise of S+12 in state 3
 
 // W's failure text (R340): armed by the error method's hook on its own thread, read by the dialog hook.
 thread_local uint32_t t_w_text = 0;
@@ -322,15 +335,18 @@ REX_HOOK_RAW(sub_824BF090) {
     }
   }
   // fix 4 (R346): this call's state-4 frame pops S's own loading text (S+12 != 0, recomp.16.cpp:13787-13800) before our
-  // push; the message current now is `pre`, compared at TakeSnapshot below (equal = that pop changed nothing)
+  // push; the message current now is `pre`, compared at TakeSnapshot below (equal = that pop changed nothing). Fix 5
+  // (R347 (i)): also when S+16 != 0 (S pops S+16's message first, :13765-13780).
   Pre pre;
   if (state && *state == ui::kSError && g_fail.taken() && !g_fail.pushed()) {
-    const std::optional<uint32_t> text_up = Read32(ui::kS + ui::kSTextUp);
-    if (!text_up || *text_up != 0) {
+    if (ui::PreTaken(Read32(ui::kS + ui::kSTextUp), Read32(ui::kS + ui::kSOther))) {
       pre.taken = true;
       pre.read = ReadMessage(pre.message);
     }
   }
+  // fix 5 (R347 (ii)): S+12 before a state-3 call's original, for the loading record after it
+  const std::optional<uint32_t> loading_before =
+      state && *state == ui::kSWaiting ? Read32(ui::kS + ui::kSTextUp) : std::nullopt;
   if (state && *state == ui::kSWaiting) {
     // P1: before the original, so this frame's own compare (sub_824BF230 :14105-14110) sees the moved start
     const std::optional<uint32_t> inner = Read32(ui::kS + ui::kSInner);
@@ -346,6 +362,11 @@ REX_HOOK_RAW(sub_824BF090) {
     }
   }
   __imp__sub_824BF090(ctx, base);
+  // fix 5 (R347 (ii)): S's state-3 step pushed its loading text in this call (S+12 0 -> 1, recomp.16.cpp:14167-14181)
+  if (state && *state == ui::kSWaiting && ui::LoadingRose(loading_before, Read32(ui::kS + ui::kSTextUp))) {
+    g_loading.held = true;
+    g_loading.unknown = !ReadMessage(g_loading.message);
+  }
   // P2 after the original: the frame state 4 became 5 pushes the text once and raises the countdown (the r3 the
   // original returns is kept by Push)
   if (g_fail.taken() && !g_fail.pushed()) {
@@ -353,8 +374,9 @@ REX_HOOK_RAW(sub_824BF090) {
     const uint32_t text = FailureText();
     const ui::FailText::After after = after_state ? g_fail.AfterOriginal(*after_state) : ui::FailText::After{};
     if (after.push && text != 0) {
-      // fix 3 (R345): immediately before our push, same frame and thread; fix 4 (R346): against this call's `pre`
-      g_fail.Saved(TakeSnapshot(g_snapshot, pre));
+      // fix 3 (R345): immediately before our push, same frame and thread; fix 4 (R346): against this call's `pre`;
+      // fix 5 (R347): and against the loading record
+      g_fail.Saved(TakeSnapshot(g_snapshot, pre, g_loading));
       Push(ctx, base, text);
       // fix 1 (F4): a push the game dropped (a higher-priority message is up) is not ours to raise or pop
       if (g_fail.Pushed(TextShown(text))) {
