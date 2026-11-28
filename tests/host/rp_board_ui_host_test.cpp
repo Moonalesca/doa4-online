@@ -188,13 +188,13 @@ void P2PopOnlyWhileShown() {
   f.Took(true);
   CHECK(f.Pushed(true));
   CHECK(f.Before(5, 0, 1) == Act::kPop);
-  CHECK(f.Release(true));
+  CHECK(f.Release(true, 1));
   CHECK(!f.pushed() && !f.taken());
   ui::FailText g;  // replaced or removed by the game: no pop, latch cleared, no pop later
   g.Took(true);
   CHECK(g.Pushed(true));
   CHECK(g.Before(5, 0, 1) == Act::kPop);
-  CHECK(!g.Release(false));
+  CHECK(!g.Release(false, 1));
   CHECK(!g.pushed() && !g.taken());
   CHECK(g.Before(5, 0, 0) == Act::kNone);
   CHECK(g.Before(6, 0, 0) == Act::kNone);
@@ -202,9 +202,29 @@ void P2PopOnlyWhileShown() {
   h.Took(true);
   CHECK(h.Pushed(true));
   CHECK(h.Before(4, kO, 0) == Act::kPop);
-  CHECK(!h.Release(false));
+  CHECK(!h.Release(false, 1));
   CHECK(h.Before(4, kO, 0) == Act::kTake);
   CHECK(h.Before(3, kO, 0) == Act::kNone);
+}
+
+// R343 (fix 2): the game's close (sub_823B2EF0, recomp.7.cpp:24297-24301) sets the kind word to 0x7FFFFFFF and leaves
+// the text: text match + kind 0x7FFFFFFF -> no pop, latch cleared (the "gone" line). Another kind (3, the other kind the
+// push's priority rule groups with 1) does not count either. Excludes "kind ignored".
+void P2PopOnlyWhileCurrent() {
+  g_test = "P2PopOnlyWhileCurrent";
+  ui::FailText f;
+  f.Took(true);
+  CHECK(f.Pushed(true));
+  CHECK(f.Before(5, 0, 1) == Act::kPop);
+  CHECK(!f.Release(true, 0x7FFFFFFFu));
+  CHECK(!f.pushed() && !f.taken());
+  CHECK(f.Before(5, 0, 0) == Act::kNone);
+  ui::FailText g;
+  g.Took(true);
+  CHECK(g.Pushed(true));
+  CHECK(!g.Release(true, 3));
+  CHECK(!g.Release(false, 0x7FFFFFFFu));
+  CHECK(!g.pushed() && !g.taken());
 }
 
 // State 5 with O already null and no take: nothing (a "read O in state 5" version never takes, so the row above kills
@@ -288,6 +308,7 @@ void Constants() {
   CHECK(ui::kWDialogReturn == 0x824AAC20u && ui::kOverlapped == 4 && ui::kFailFrames == 120);
   CHECK(ui::kEarlyMs == 500 && ui::kGameMs == 5000);
   CHECK(ui::kMessageText == 0x831A5998u);  // fix 1 (F4): lis r11,-31974 + addi 22936 (recomp.7.cpp:22378-22384)
+  CHECK(ui::kMessageKind == 0x82C79B1Cu && ui::kPushKind == 1);  // fix 2: lis r22,-32056 - 25828 (recomp.7.cpp:22472)
   const std::u16string_view want = u"Failed to connect to the leaderboards. Please try again.";
   const std::u16string_view got(ui::kFailureText, sizeof(ui::kFailureText) / sizeof(char16_t) - 1);
   CHECK(got == want && got.size() == 56);
@@ -307,6 +328,7 @@ int main() {
   P2RefusedPush();
   P2StalePushPops();
   P2PopOnlyWhileShown();
+  P2PopOnlyWhileCurrent();
   P2NothingInStateFive();
   P2NoTakeNothing();
   P2PopOnlyAfterPush();

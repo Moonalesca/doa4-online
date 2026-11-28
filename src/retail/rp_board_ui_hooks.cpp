@@ -234,7 +234,9 @@ REX_HOOK_RAW(sub_824BF090) {
       ui::FailText::Act act = g_fail.Before(*state, *request, *count);
       if (act == ui::FailText::Act::kPop) {
         // R342 (F6): pop only while the game's message text still shows ours (the state-5 pop and F1's stale pop alike)
-        if (g_fail.Release(TextShown(FailureText()))) {
+        // R343 (fix 2): and only while the kind word is our push's kind (the game's close leaves the text, not the kind)
+        const std::optional<uint32_t> kind = Read32(ui::kMessageKind);
+        if (g_fail.Release(TextShown(FailureText()), kind ? *kind : 0)) {
           Pop(ctx, base);
         } else {
           Evidence("failure text gone", g_fail_overlapped);

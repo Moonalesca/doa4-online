@@ -73,6 +73,11 @@ inline constexpr char16_t kFailureText[] = u"Failed to connect to the leaderboar
 // with sub_82A00AB0 only when it accepts the push (:22474-22501); a refused push (a kind 1/3 push while a kind 1/3
 // message of higher priority is up, :22240-22268) returns at :22526 without writing it.
 inline constexpr uint32_t kMessageText = 0x831A5998;
+// The current message's kind word (fix 2, R343): lis r22,-32056 (0x82C80000, recomp.7.cpp:22210) - 25828 = 0x82C79B1C.
+// An accepted push stores its kind r25 = r3 there (:22212, loc_823B28B4 :22472); our push's kind is 1 (the hook's
+// r3 = 1, as S's own push, recomp.16.cpp:14163-14177). The close stores 0x7FFFFFFF (:24297-24301).
+inline constexpr uint32_t kMessageKind = 0x82C79B1C;
+inline constexpr uint32_t kPushKind = 1;
 
 // ---- P1 (R319): S's early loading text ----
 struct SView {
@@ -146,9 +151,12 @@ class FailText {
   // equals our block. Returns whether to call the pop: only while our text is still up (the game's own pop, e.g.
   // sub_823E70E0 state 8's button pop, recomp.9.cpp:753-760, or a later push may have removed or replaced it; then the
   // hook writes "failure text gone"). Our latch clears either way.
-  constexpr bool Release(bool still_shown) {
+  // R343 (fix 2): the buffer alone is not enough: the draw code's close (sub_823B2EF0, recomp.7.cpp:24281-24305, after
+  // sub_823B3570 sets 22932 = 1, :24335-24358) stores 0x7FFFFFFF into the kind word (kMessageKind) and leaves the
+  // buffer as it was. Ours is current only when the text matches AND the kind word is our push's kind.
+  constexpr bool Release(bool text_matches, uint32_t kind) {
     Popped();
-    return still_shown;
+    return text_matches && kind == kPushKind;
   }
   constexpr bool taken() const { return taken_; }
   constexpr bool pushed() const { return pushed_; }
