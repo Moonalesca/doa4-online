@@ -60,9 +60,10 @@
 // The move (once per attempt, rules::MoveOnPunch): a Punch from the code's public address on another port makes that
 // port the target - the Hellos go there at once and also still to the code's address, a Welcome is taken from either, no
 // sentence is shown (B is recorded for the end text). One log line per attempt or press for each ("connect: also
-// punching the ports next to", "reaching out: also the ports next to", "connect: moved:"). The host's case E (rules::kUnansweredJoinerText): its
-// tentative peer still sends Hellos kUnansweredHelloMs or more after the Connected (our answers do not reach it), or
-// never answered a ping in kPeerTimeoutMs (the drop shows E instead of "Connection to the other player lost."). Either
+// punching the ports next to", "reaching out: also the ports next to", "connect: moved:").
+// The host's case E (rules::kUnansweredJoinerText): its tentative peer still sends Hellos kUnansweredHelloMs or more
+// after the Connected (our answers do not reach it), or never answered a ping in kPeerTimeoutMs (the drop shows E
+// instead of "Connection to the other player lost."). Either
 // holds that address: a Connected from it keeps E until its first Pong; a Connected from another address, and every
 // Host, Join or Disconnect, ends the hold. A confirmed peer's drop, and every joiner's, keeps the old text.
 // Input delay: the host decides it (auto from its ping, or its manual value) and carries it in the hand-off; the

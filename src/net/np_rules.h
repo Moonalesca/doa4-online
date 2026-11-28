@@ -73,7 +73,7 @@ std::string ConnectTimeoutText(Nat nat, uint16_t port);
 enum class ConnectCase : uint8_t { kNone, kOtherPort, kReachNoAnswer, kOwnAddress };  // design A, B, C, D
 struct ConnectHeard {
   bool other_port = false;   // B: a lobby datagram from the code's address on another port (not a LAN answer)
-  bool reach_out = false;    // C: a Reach-out datagram (kPunch) from exactly the code's address
+  bool reach_out = false;    // C: a Reach-out datagram (kPunch) from exactly `target` (the code's, or a move's port)
   bool own_address = false;  // D: the joiner's mapped address equals the code's (ports ignored)
 };
 // !lan_answer && from.ip == target.ip && from.port != target.port
@@ -86,7 +86,8 @@ bool HostOtherPort(const Endpoint& from, const Endpoint& target, bool lan_answer
 int NeighbourPorts(uint16_t port, std::array<uint16_t, 4>* out);
 // The joiner moves to the port a punch answer came from (once):
 // is_punch && !moved && code_public && !(self && from == *self) && HostOtherPort(from, code, lan_answer).
-// self = the joiner's own mapped endpoint when it has one (an answer from it is our own datagram, never the host).
+// self = the lobby's own endpoint: the STUN mapping, else 127.0.0.1 under loopback, else the LAN address (an answer
+// from it is our own datagram, never the host).
 bool MoveOnPunch(bool is_punch, const Endpoint& from, const Endpoint& code, const std::optional<Endpoint>& self,
                  bool lan_answer, bool code_public, bool moved);
 // mapped holds a value && mapped->ip == target.ip (ports ignored)

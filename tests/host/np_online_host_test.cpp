@@ -47,7 +47,7 @@ using online::State;
 static int g_checks = 0;
 static int g_failures = 0;
 static bool g_verbose = false;
-static std::string g_only;
+static std::vector<std::string> g_only;  // -only <text>, repeatable: a group runs when its name holds any of them
 static std::mutex g_print_mu;
 
 #define CHECK(cond)                                               \
@@ -71,7 +71,8 @@ static std::mutex g_print_mu;
   } while (0)
 
 static bool Group(const char* name) {
-  if (!g_only.empty() && std::string(name).find(g_only) == std::string::npos) return false;
+  if (!g_only.empty() && std::none_of(g_only.begin(), g_only.end(), [&](const std::string& o) { return std::string(name).find(o) != std::string::npos; }))
+    return false;
   if (g_verbose) std::printf("group: %s\n", name);
   return true;
 }
@@ -370,6 +371,7 @@ struct Side {
   std::atomic<int> restarts{0};
   std::atomic<int64_t> restart_us{0};
   std::atomic<DWORD> files_tid{0};  // the thread Providers::files ran on
+  std::atomic<bool> files_hold{false};  // true: Providers::files waits until it is cleared (a slow first fingerprint)
   std::function<void()> on_restart;
   LogSink log;
   uint32_t timeout_ms = 2000;
@@ -389,6 +391,7 @@ struct Side {
     p.release = release;
     p.files = [this] {
       files_tid = GetCurrentThreadId();
+      while (files_hold.load()) SleepMs(2);
       return files;
     };
     p.guest_settings = [this] { return guest; };
@@ -2427,6 +2430,54 @@ static void TestNeighboursJoiner() {
   CHECKF(after == 0, "%d datagrams to the neighbours in [100, 800) ms after the Disconnect", after);
 }
 
+// final review Minor 2 (plan Deviation 4): the neighbour Punches do not wait for the files fingerprint the Hello waits
+// for. Providers::files is held for the whole window, so no Hello goes; the neighbour schedule is neighbours_joiner's.
+static void TestNeighboursFilesHeld() {
+  if (!Group("neighbours_files_held: with the files fingerprint not ready (no Hello yet) the neighbour Punches still start 1 s after the Join")) return;
+  Side js("nb_fh_join");
+  js.neighbours_on_loopback = true;
+  js.timeout_ms = 6000;  // the window runs to 2.5 s (the default 2000 would end the attempt first)
+  js.files_hold = true;
+  online::Lobby joiner;
+  struct Release {  // after the lobby: destroyed first, so the lobby's files thread can end on every return
+    std::atomic<bool>& hold;
+    ~Release() { hold = false; }
+  } release{js.files_hold};
+  if (!StartLobby(joiner, js)) return;
+  std::vector<std::unique_ptr<FakePeer>> run;
+  CHECKF(PortRun(5, &run), "no run of 5 consecutive loopback ports in 20 bases");
+  if (run.size() != 5) return;
+  FakePeer& p = *run[1];  // the code: P (run = P-1 .. P+3)
+  const uint16_t P = p.sock.port;
+  const std::array<FakePeer*, 4> nb = NeighboursOf1(run);
+  const int64_t t0 = NowUs();
+  joiner.Join(Addr(P));
+  CHECK(WaitState(joiner, State::kConnecting, 200));
+  while (NowUs() < t0 + 2500 * 1000) SleepMs(5);
+  // the precondition: the files provider runs and is still held (no fingerprint line), so files_ready is false
+  CHECKF(js.files_tid.load() != 0 && js.log.Count("game files fingerprinted") == 0, "files provider ran %d, fingerprint lines %d",
+         int(js.files_tid.load() != 0), js.log.Count("game files fingerprinted"));
+  for (FakePeer* f : nb) {
+    const int64_t first = FirstUsFrom(*f, wire::Type::kPunch, t0);
+    const int n = CountIn(*f, wire::Type::kPunch, t0 + 1000 * 1000 - kFirstSendSlackUs, t0 + 2500 * 1000);
+    const int d = int(f->sock.port) - int(P);
+    std::printf("info: neighbours_files_held: P%+d: first Punch at %lld ms, %d in [1000 - slack, 2500) ms\n", d, MsAfter(first, t0), n);
+    CHECKF(first >= t0 + 1000 * 1000 - kFirstSendSlackUs && first < t0 + 1500 * 1000, "P%+d: first Punch at %lld ms (1000 - slack <= t < 1500)", d,
+           MsAfter(first, t0));
+    CHECKF(n >= 3 && n <= 6, "P%+d: %d Punches in [1000 - slack, 2500) ms (3 to 6)", d, n);
+  }
+  CHECKF(CountAllIn(p, t0, t0 + 2500 * 1000) == 0, "the code's port got %d datagrams in [0, 2500) ms (no Hello without the files)",
+         CountAllIn(p, t0, t0 + 2500 * 1000));
+  CHECKF(js.log.Count(kAlsoPunching) == 1 && js.log.Count(AlsoLine(P)) == 1, "also punching lines %d (naming the code %d)",
+         js.log.Count(kAlsoPunching), js.log.Count(AlsoLine(P)));
+  // the control: releasing the files lets the Hello go, so the hold is what kept it back
+  const int64_t tr = NowUs();
+  js.files_hold = false;
+  CHECKF(WaitFor([&] { return FirstUsFrom(p, wire::Type::kHello, tr) >= 0; }, 500), "no Hello at the code's port within 500 ms of the files");
+  CHECKF(WaitFor([&] { return js.log.Count("game files fingerprinted") == 1; }, 300), "fingerprint lines %d after the release",
+         js.log.Count("game files fingerprinted"));
+}
+
 static void TestNoSelfMove() {
   if (!Group("no_self_move: a joiner on the code's port -1 punches P+1..P+3, never itself, and never moves to itself")) return;
   Side js("nb_self_join");
@@ -2575,6 +2626,7 @@ static void TestMoveRealHost() {
   Side hs("nb_mr_host"), js("nb_mr_join");
   hs.neighbours_on_loopback = true;
   js.neighbours_on_loopback = true;
+  js.timeout_ms = 6000;  // as the other move groups (final review M5): the 3000 ms wait never meets the timeout
   online::Lobby joiner;
   if (!StartLobby(joiner, js)) return;
   std::vector<uint16_t> taken{joiner.status().port};
@@ -2659,6 +2711,10 @@ static void TestMoveFollowsTarget() {
          CountIn(p, wire::Type::kHello, tp + 50 * 1000, tp + 700 * 1000));
   CHECKF(WaitFor([&] { return js.log.Count(MovedLine(Q, P)) == 1; }, 300), "moved lines %d (from Q, code P: %d)", js.log.Count(kMovedPrefix),
          js.log.Count(MovedLine(Q, P)));
+  // final review M2: the move does not log a second also-punching line (nb_logged is reset only by Join); the neighbour
+  // sends to Q's ports ran above (P+4 got a Punch), so a reset line would be in the log by now
+  CHECKF(js.log.Count(kAlsoPunching) == 1 && js.log.Count(AlsoLine(P)) == 1, "also punching lines %d (naming the code %d, Q %d)",
+         js.log.Count(kAlsoPunching), js.log.Count(AlsoLine(P)), js.log.Count(AlsoLine(Q)));
 }
 
 // The move groups' fixture: a seam-on joiner and n FakePeers (P, Q, R ...) on ports more than 3 apart from each other and
@@ -2796,6 +2852,39 @@ static void TestMoveThenC() {
   AttemptEnd(fx.joiner, t0, RemainingMs(t0 + 7000 * 1000));
   st = fx.joiner.status();
   CHECKF(st.state == State::kOffline && st.event == kFailPrefix + b, "end %s '%s'", online::StateName(st.state), st.event.c_str());
+}
+
+// final review Minor 3: after a move, an answer in another protocol from the code's own address (ForeignLocked's
+// FromHost) still ends the attempt at once with the protocol advice, not with B at the timeout.
+static void TestMoveProtoFromCode() {
+  if (!Group("move_proto_from_code: after a move another protocol's answer from the code's address ends the attempt with the protocol advice, not B")) return;
+  MoveFixture fx("nb_mp_join", 2, 2000);
+  CHECKF(fx.ok, "fixture: no joiner or no ports apart");
+  if (!fx.ok) return;
+  FakePeer &p = fx[0], &q = fx[1];
+  const uint16_t P = fx.Port(0), Q = fx.Port(1);
+  const int64_t t0 = NowUs();
+  fx.joiner.Join(Addr(P));
+  CHECK(WaitState(fx.joiner, State::kConnecting, 200));
+  const std::string b = rules::ConnectCaseText(rules::ConnectCase::kOtherPort, fx.joiner.status().nat, P);
+  q.Send(fx.jp, wire::Type::kPunch, 0, {});
+  CHECKF(WaitFor([&] { return fx.js.log.Count(MovedLine(Q, P)) == 1 && fx.js.log.Count(kMovedPrefix) == 1; }, 500),
+         "moved lines %d (from Q, code P: %d)", fx.js.log.Count(kMovedPrefix), fx.js.log.Count(MovedLine(Q, P)));
+  CHECKF(fx.joiner.status().state == State::kConnecting, "state %s before the foreign answer", online::StateName(fx.joiner.status().state));
+  Bytes back = wire::Encode(wire::Type::kWelcome, 0, Bytes(30, 0));
+  back[4] = uint8_t(wire::kProto + 1);
+  const int64_t tf = NowUs();
+  p.sock.SendTo(fx.jp, back);  // from the code P, no longer the target (Q)
+  const std::vector<Snap> v = Watch(fx.joiner, t0 + 2600 * 1000, [](const online::Status& s) { return s.state != State::kConnecting; });
+  const long long ms = (long long)((v.back().us - tf) / 1000);
+  std::printf("info: move_proto_from_code: the foreign answer at %lld ms, the attempt ended %lld ms after it\n", MsAfter(tf, t0), ms);
+  CHECKF(v.back().st.state == State::kOffline && ms < 500, "state %s %lld ms after the foreign answer (Offline, < 500)",
+         online::StateName(v.back().st.state), ms);
+  const std::string ev = v.back().st.event;
+  CHECKF(Contains(ev, "network protocol " + std::to_string(wire::kProto + 1)) && Contains(ev, "yours " + std::to_string(wire::kProto)) &&
+             Contains(ev, "Check for Updates") && v.back().st.refusal == "proto",
+         "end event '%s' (refusal '%s')", ev.c_str(), v.back().st.refusal.c_str());
+  CHECKF(!Contains(ev, b), "the end event holds B: '%s'", ev.c_str());
 }
 
 static void TestMoveWelcomeFromCode() {
@@ -4714,7 +4803,7 @@ int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "-v") == 0) g_verbose = true;
-    if (std::strcmp(argv[i], "-only") == 0 && i + 1 < argc) g_only = argv[++i];
+    if (std::strcmp(argv[i], "-only") == 0 && i + 1 < argc) g_only.push_back(argv[++i]);
   }
   std::thread([] {  // time and memory limits (from the first run)
     for (int s = 0;; ++s) {
@@ -4770,6 +4859,7 @@ int main(int argc, char** argv) {
   TestOtherPortSeen();
   TestOtherPortThenConnect();
   TestNeighboursJoiner();
+  TestNeighboursFilesHeld();
   TestNoSelfMove();
   TestNeighboursNeedPublic();
   TestNeighboursHost();
@@ -4780,6 +4870,7 @@ int main(int argc, char** argv) {
   TestMoveOnce();
   TestMoveThenFailText();
   TestMoveThenC();
+  TestMoveProtoFromCode();
   TestMoveWelcomeFromCode();
   TestMoveResetPerAttempt();
   TestNeighboursOwnAddress();
