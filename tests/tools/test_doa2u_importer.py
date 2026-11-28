@@ -1372,13 +1372,14 @@ class ConvertTests(TempCase):
 
 
 # ------------------------------------------------------------------------------- Task 12a: head sets (heads, census)
-def build_cat(binds, rows, twist=True):
+def build_cat(binds, rows, twist=True, mpv=None):
     """A synthetic runtime .cat (Task 12a). binds: [(bone, object, section)] in stream order; section-4 binds follow one
     0x04 op (the hidden copies). rows: ('chain', bone) | ('rigid', object, bone) | ('knock', object, bone) |
     ('copy', source, destination) | ('grid',). Layout as heads.read_cat walks it: setup list at u32(+4) (0x200 with the
     stream offset, 0x300 twist, 0x400), op stream ((op >> 6) + 1 bytes, 0 ends), directory at u32(+8) (8-byte rows,
     record offset relative to the directory, tag 255 ends). Record bytes: chain [count, bone, 0, 0] + 0x48 pointer
-    words into its own span; rigid u16 object, mode 2, bone; knock mode 1, bone, u16 object at +50; copy >4HI."""
+    words into its own span; rigid u16 object, mode 2, bone; knock mode 1, bone, u16 object at +50; copy >4HI.
+    mpv: None = no morph container (header +0xC = 0), else one object per morph record (None = an absent record)."""
     setup = struct.pack(">II", 0x01000200, 0) + (struct.pack(">II", 0x01000300, 0x0404) if twist else b"") \
         + struct.pack(">I", 0x400) + bytes(4)
     ops = bytearray()
@@ -1434,7 +1435,32 @@ def build_cat(binds, rows, twist=True):
     head = bytearray(0x20)
     struct.pack_into(">I", head, 4, 0x20)
     struct.pack_into(">I", head, 8, dir_at)
-    return bytes(head) + setup + bytes(ops) + bytes(table) + bytes(records)
+    data = head + setup + bytes(ops) + bytes(table) + bytes(records)
+    if mpv is not None:
+        # The morph container in the real shape (probe of kas00-body / lei00-body / leo03-part-g1): 16-aligned after
+        # the records, header +0xC = its offset m; m+0 b"MPV\0", +4 = 1, +8..+31 zero (so +28 != count), +32 count,
+        # +36 the offset table (offsets relative to m, 0 = absent), the first record at m + 0x40 (the table never
+        # overlaps a record). A record: 0x20 bytes, b"MPP\0", +12 its object, +16.. a pattern unique to (index, object).
+        assert len(mpv) <= 7, "the offset table must end before m + 0x40"
+        while len(data) % 16:
+            data.append(0)
+        m = len(data)
+        struct.pack_into(">I", data, 0xC, m)
+        blk, recs = bytearray(0x40), bytearray()
+        blk[0:4] = b"MPV\0"
+        struct.pack_into(">II", blk, 4, 1, 0)
+        struct.pack_into(">I", blk, 32, len(mpv))
+        for i, obj in enumerate(mpv):
+            if obj is None:
+                continue
+            struct.pack_into(">I", blk, 36 + 4 * i, 0x40 + len(recs))
+            rec = bytearray(0x20)
+            rec[0:4] = b"MPP\0"
+            struct.pack_into(">I", rec, 12, obj)
+            rec[16:32] = bytes((0xA0 + i, obj)) * 8
+            recs += rec
+        data += blk + recs
+    return bytes(data)
 
 
 # Detector fixture: every value carries one property (#0869). Bones 1/17/21 = the head bones; 0, 2, 16, 18, 20, 22 =
@@ -1806,20 +1832,36 @@ def sha1(data):
     return hashlib.sha1(data).hexdigest()
 
 
-def rcat(body, hair, glasses=None):
+def u32(data, at):
+    return struct.unpack_from(">I", data, at)[0]
+
+
+def poke(data, at, new):
+    """data with len(new) bytes at `at` replaced (one in-place change; the size never changes)."""
+    out = bytes(data[:at]) + bytes(new) + bytes(data[at + len(new):])
+    assert len(out) == len(data)
+    return out
+
+
+def rcat(body, hair, glasses=None, mpv="default"):
     """A converted recipe's runtime .cat (Task 12b fixtures). Each value carries one property (#0869): face 0 on bone 1,
     eyes 1/2 on bones 17/21 (the eye bones a part keeps), the hair object `hair` (60+) on bone 1 (it names the
     hairstyle), one body object `body` (11-59, a new number per recipe so every body cut has its own bytes) on bone 0.
     Row 0 = a bone-1 chain moving the hair (a head row), row 1 = a bone-0 chain moving the body object (a body row);
     `glasses` adds row 2 = the knock-off record drawing object 34 on bone 1 (Leon's glasses); "row" = drawn only
-    through that row, as the real leo03/04/06 cats do (review M5), "bound" = also a 0x90 bind of 34."""
+    through that row, as the real leo03/04/06 cats do (review M5), "bound" = also a 0x90 bind of 34.
+    mpv (build_cat's): default = the five morph records, each value one property: hands (0, 1) and bust (4) on the
+    recipe's own body object, the face records 2 on object 0 (the face) and 3 on 1 (the eyes); with glasses record 4
+    is absent ("XXXX.")."""
     binds = [(1, 0, 0), (17, 1, 0), (21, 2, 0), (1, hair, 0), (0, body, 0)]
     rows = [("chain", 1, hair), ("chain", 0, body)]
     if glasses:
         if glasses == "bound":
             binds.append((1, 34, 0))
         rows.append(("knock", 34, 1))
-    return build_cat(binds, rows)
+    if mpv == "default":
+        mpv = [body, body, 0, 1, None if glasses else body]
+    return build_cat(binds, rows, mpv=mpv)
 
 
 # Synthetic pivot rows (review I3): binary fractions 1/16, 1/8, 3/32 (exact in float32, x negated for bone 21), chosen
@@ -1983,8 +2025,11 @@ class SplitPlanTests(TempCase):
         self.assertEqual(own["cat_sha1"], sha1(split.part_cat(m0, [0, 1, 2, 64], [0])))
         o = outfit_of(plan, 13)
         self.assertEqual((o["U"], [b["cut"] for b in o["bodies"]]), (1, ["body"]))
-        self.assertEqual(o["bodies"][0]["cat_sha1"], sha1(split.body_cat(m0, [0, 1, 2, 64], [0])))
+        self.assertEqual(o["bodies"][0]["cat_sha1"],
+                         sha1(split.body_cat(m0, [0, 1, 2, 64], [0], keep_records=split.BODY_RECORDS)))
         self.assertTrue(report_has(plan, 13, "m2", "own head not offered: v0 only"), plan["report"])
+        self.assertEqual(split.morph_pattern(blobs[own["cat"]]), "..XX.")              # the own head: face records
+        self.assertEqual(split.morph_pattern(blobs[o["bodies"][0]["cat"]]), "XX..X")   # the body: hands + bust
 
     def underwear_world(self):
         w = PlanWorld(self.tmp, 5)
@@ -2269,6 +2314,170 @@ class SplitPlanTests(TempCase):
         exec(pivot_worker.patch_source(self.SHIFT_MODULE), ns)
         ns["main"]()
         self.assertEqual(ns["RESULT"], {"value": 10, "before": 1, "after": 2, "delta": 5, "note": "verts[:, :3] += delta"})
+
+    # ---- morph records (split fix Task 1): parts keep the face records (2, 3), Kasumi/Lei bodies hands + bust (0, 1, 4)
+    def test_morph_pattern(self):
+        self.assertIsNone(split.morph_pattern(build_cat(HEAD_CAT_BINDS, HEAD_CAT_ROWS)))
+        self.assertEqual(split.morph_pattern(rcat(11, 60)), "XXXXX")
+        self.assertEqual(split.morph_pattern(build_cat(HEAD_CAT_BINDS, HEAD_CAT_ROWS, mpv=[3, 3, None, None])), "XX..")
+
+    def test_keep_records_zeroes_only_dropped_offsets(self):
+        c = rcat(11, 60)
+        m = u32(c, 0xC)
+        words = {i: range(m + 36 + 4 * i, m + 40 + 4 * i) for i in range(5)}
+        self.assertTrue(all(u32(c, words[i][0]) for i in range(5)))               # precondition: all five present
+        out = split.cut(c, lambda o: True, lambda i: True, False, keep_records={2, 3})[0]
+        self.assertEqual(split.morph_pattern(out), "..XX.")                       # NOT "XX..X" (kept zeroed instead)
+        self.assertEqual(len(out), len(c))
+        changed = [i for i in range(len(c)) if out[i] != c[i]]
+        dropped = set(words[0]) | set(words[1]) | set(words[4])
+        self.assertTrue(changed)
+        self.assertLessEqual(set(changed), dropped)                               # nothing else moved (N1)
+        self.assertEqual([u32(out, words[i][0]) for i in (0, 1, 4)], [0, 0, 0])
+        for i in (2, 3):
+            self.assertEqual(out[words[i][0]:words[i][-1] + 1], c[words[i][0]:words[i][-1] + 1])
+        self.assertEqual(out[:m + 36], c[:m + 36])
+        self.assertEqual(out[m + 56:], c[m + 56:])                                # the records themselves stay
+
+    def test_cut_default_leaves_container(self):
+        c = rcat(11, 60)
+        self.assertNotEqual(u32(c, 0xC), 0)                                       # precondition: a container
+        self.assertEqual(split.cut(c, lambda o: True, lambda i: True, False)[0], c)
+        self.assertEqual(split.cut(c, lambda o: True, lambda i: True, False, keep_records=None)[0], c)
+
+    def test_keep_records_no_container(self):
+        c = build_cat(HEAD_CAT_BINDS, HEAD_CAT_ROWS)
+        self.assertEqual(u32(c, 0xC), 0)
+        head, hrows = {0, 1, 2, 31, 35}, {0, 2, 4}
+        keep_b, keep_r = (lambda o: o in head), (lambda i: i in hrows)
+        self.assertEqual(split.cut(c, keep_b, keep_r, True, keep_records={2, 3}), split.cut(c, keep_b, keep_r, True))
+        self.assertNotEqual(split.cut(c, keep_b, keep_r, True)[0], c)             # the cut did cut something
+
+    def test_keep_records_short_container(self):
+        c = build_cat(HEAD_CAT_BINDS, HEAD_CAT_ROWS, mpv=[3, 3, 0, 1])
+        self.assertEqual(split.morph_pattern(c), "XXXX")
+        out = split.cut(c, lambda o: True, lambda i: True, False, keep_records={0, 1, 4})[0]
+        self.assertEqual(split.morph_pattern(out), "XX..")
+
+    def test_keep_records_refusals(self):
+        c = rcat(11, 60)
+        m, n = u32(c, 0xC), len(c)
+        o2 = u32(c, m + 36 + 8)
+        self.assertEqual(c[m + o2:m + o2 + 4], b"MPP\0")
+        split.part_cat(c, [0, 1, 2, 60], [0])                                     # control: the unchanged cat cuts
+        cases = [("MPV magic", m, b"MPX\0"), ("record 2's MPP magic", m + o2, b"MPQ\0"),
+                 ("count", m + 32, struct.pack(">I", 0x10000)), ("record 2's offset", m + 44, struct.pack(">I", n - m)),
+                 ("container offset", 0xC, struct.pack(">I", n - 8))]
+        for name, at, new in cases:
+            with self.subTest(case=name):
+                bad = poke(c, at, new)
+                self.assertNotEqual(bad, c)
+                with self.assertRaisesRegex(ValueError, r"\Amorph container"):
+                    split.part_cat(bad, [0, 1, 2, 60], [0])
+
+    def test_plan_morph_layout(self):
+        w = PlanWorld(self.tmp, 5)
+        w.standard()
+        plan, blobs = w.plan()
+        self.assertEqual(sorted(p["id"] for p in plan["parts"]), ["h0", "h1", "h1v1", "h2"])
+        for p in plan["parts"]:
+            self.assertEqual(split.morph_pattern(blobs[p["cat"]]), "..XX.", p["id"])
+            src = w.recipes[(p["source"], p["route"])]["cat"]
+            self.assertEqual(blobs[p["cat"]], split.part_cat(src, p["objects"], p["rows"]), p["id"])
+        self.assertEqual(next(p for p in plan["parts"] if p["id"] == "h1v1")["source"], "k22")
+        bodies = [b for o in plan["outfits"] for b in o["bodies"] if b["cut"] == "body"]
+        self.assertEqual(sorted(b["recipe"] for b in bodies), ["k00", "k02"])
+        for b in bodies:
+            self.assertEqual(split.morph_pattern(blobs[b["cat"]]), "XX..X", b["recipe"])
+        uw = self.underwear_world()
+        plan, blobs = uw.plan()
+        o = outfit_of(plan, 5)
+        self.assertEqual([b["cut"] for b in o["bodies"]], ["body", "body", "body"])
+        for b in o["bodies"]:
+            self.assertEqual(split.morph_pattern(blobs[b["cat"]]), "XX..X", b["recipe"])   # u > 0 too (N6)
+
+    def test_broken_container_body_one_costume(self):
+        w = PlanWorld(self.tmp, 5)
+        w.standard()
+        good = rcat(w.n + 1, 64)
+        bad = poke(good, u32(good, 0xC), b"MPX\0")
+        w.add("kb", 64, cos=7, cat=bad)
+        w.outfit(7, {0: "kb"}, [("kb", ["kb"])])
+        plan, blobs = w.plan()
+        o = outfit_of(plan, 7)
+        self.assertEqual((o["U"], o["parts"], [(b["recipe"], b["cut"]) for b in o["bodies"]]),
+                         (1, ["none"], [("kb", "whole")]))
+        self.assertTrue(report_has(plan, 7, "kb", "body 0 kb: cut failed (morph container"), plan["report"])
+
+    def face_less_world(self, mpv_of):
+        """The standard world plus hair row h3 = k60 (outfits 1 and 3), its cat's morph records mpv_of(body)."""
+        w = PlanWorld(self.tmp, 5)
+        w.standard()
+        b = w.n + 1
+        w.add("k60", 64, cat=rcat(b, 64, mpv=mpv_of(b)))
+        w.hair(3, "k60", [1, 3], 64)
+        return w
+
+    def test_part_without_face_records_count2(self):
+        plan, blobs = self.face_less_world(lambda b: [b, b]).plan()
+        part = [p for p in plan["parts"] if p["source"] == "k60"]
+        self.assertEqual(len(part), 1)                                            # kept
+        self.assertEqual(split.morph_pattern(blobs[part[0]["cat"]]), "..")
+        self.assertIn(("hair", "k60", None), rows_of(plan, 1))
+        self.assertTrue(report_has(plan, None, "k60", "k60: part has no face morph records (2, 3)"), plan["report"])
+
+    def test_plan_leon_morph_layout(self):
+        w = PlanWorld(self.tmp, 8)
+        w.leon()
+        plan, blobs = w.plan(pivots=LEON_PIVOTS)
+        self.assertEqual(sorted(o["cos"] for o in plan["outfits"]), [1, 2, 3, 4])
+        seen = []
+        for o in plan["outfits"]:
+            b = o["bodies"][0]
+            src = w.recipes[(b["recipe"], b["route"])]["cat"]
+            knock = w.table["recipes"][b["recipe"]]["knock_off"]
+            self.assertEqual(b["cut"], "body")
+            self.assertEqual(blobs[b["cat"]], split.body_cat(src, [k["object"] for k in knock],
+                                                             [k["row"] for k in knock]), b["recipe"])
+            seen.append((b["recipe"], split.morph_pattern(blobs[b["cat"]]), split.morph_pattern(src)))
+        self.assertEqual(sorted(seen), [("L0", "XXXXX", "XXXXX"), ("L1", "XXXX.", "XXXX."), ("L2", "XXXX.", "XXXX."),
+                                        ("L3", "XXXX.", "XXXX.")])
+        glasses = [p for p in plan["parts"] if p["role"] == "glasses"]
+        self.assertEqual(len(glasses), 2)
+        for p in glasses:
+            self.assertEqual(split.morph_pattern(blobs[p["cat"]]), "..XX.", p["id"])
+
+    def test_plan_whole_bodies_untouched(self):
+        w = PlanWorld(self.tmp, 5)
+        w.standard()
+        w.table["recipes"]["k21"]["candidates"]["objects"].append(99)   # outfit 1: k21 fails apply -> one costume
+        w.table["recipes"]["k21"]["cat_sha256"] = "0" * 64
+        plan, blobs = w.plan(marks={"5": [3]})                              # outfit 3: no hairstyle choice
+        for cos, asset, fallback in ((1, "k00", "one costume"), (3, "k02", "no hairstyle choice")):
+            o = outfit_of(plan, cos)
+            self.assertEqual((o["fallback"], [(b["recipe"], b["cut"]) for b in o["bodies"]]),
+                             (fallback, [(asset, "whole")]))
+            self.assertEqual(blobs[o["bodies"][0]["cat"]], w.recipes[(asset, "editor")]["cat"], cos)
+
+    def test_part_without_face_records_reported(self):
+        plan, blobs = self.face_less_world(lambda b: [b, b, None, None, b]).plan()
+        part = [p for p in plan["parts"] if p["source"] == "k60"]
+        self.assertEqual(len(part), 1)                                            # kept (in plan["parts"])
+        self.assertEqual(split.morph_pattern(blobs[part[0]["cat"]]), ".....")
+        self.assertTrue(report_has(plan, None, "k60", "part has no face morph records (2, 3)"), plan["report"])
+        # the standard world's own parts carry face records: no such line for them
+        self.assertFalse([r for r in plan["report"] if "face morph" in r["reason"] and r["recipe"] != "k60"])
+
+    def test_broken_container_part_row_leaves(self):
+        w = PlanWorld(self.tmp, 5)
+        w.standard()
+        good = rcat(w.n + 1, 64)
+        w.add("k61", 64, cat=poke(good, u32(good, 0xC), b"MPX\0"))
+        w.hair(3, "k61", [1, 3], 64)
+        plan, _ = w.plan()
+        self.assertFalse([p for p in plan["parts"] if p["source"] == "k61"])
+        self.assertTrue(report_has(plan, None, "k61", "part cut failed (morph container"), plan["report"])
+        self.assertEqual(rows_of(plan, 1), [("hair", "k00", None), ("hair", "k20", None), ("hair", "k40", None)])
 
 
 class PlanWholeTests(TempCase):

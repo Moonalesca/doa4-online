@@ -6,6 +6,14 @@ stream keeps some binds, the physics directory keeps some rows, a part also drop
 never changes and no byte outside those spans moves. The .tpr is never copied or edited: a body or part points at the
 conversion's runtime/<target>.tpr, the copy the package binds by SHA-256 + size (ledger Q12.4).
 
+Morph records (split fix, ledger Q15.12; notes/plans/2026-11-26-doa4-doa2u-phase2/2026-11-28-split-morph-records-
+design.md): a cat's morph container (header +0xC, b"MPV\0", count at +32, offset table at +36) holds records 0, 1 =
+hands, 2, 3 = face, 4 = bust. The game's part rebind re-attaches every non-zero record a part carries and puts 0, 1, 4
+onto the BODY model with the donor's object numbers (the 0x2A20 crash, Leon COS. 5's exploded vertices). Retail head
+parts carry 2, 3 only and bodies that take a part 0, 1 and maybe 4. So a part keeps FACE_RECORDS (2, 3) and a SHARED
+body BODY_RECORDS (0, 1, 4); a dropped record's offset word becomes 0 and nothing else in the container moves. Leon's
+bodies and every whole body keep their container untouched. A part source without face records is kept and reported.
+
 plan_character() turns the shipped head table (data/head_sets.json, format 2) and the converted recipes of one
 character into the plan Task 13 writes the library manifest from (ledger Q12b.3-Q12b.9, s5_check B1, S4, S6):
   - SHARED outfit: one body per underwear group, in the order of each group's lowest menu slot; each body = the group's
@@ -52,12 +60,52 @@ EYES_LIMIT = 0.5          # game ParseFile (src/doa4_doa2u_eyes.cpp:17-33): |v| 
 PIVOT_TABLE = 0x6978e0    # engine doa2u_body_writer.py:107 (pointer per character), :125 (rows at dim + bone * 16)
 EYE_BONES = (17, 21)
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+FACE_RECORDS = (2, 3)       # morph records a part keeps (the face); ledger Q15.12
+BODY_RECORDS = (0, 1, 4)    # morph records a SHARED body keeps (hands 0, 1 and bust 4)
 _ROLE = re.compile(r"runtime/doa2u-([a-z0-9-]+)\.bin\Z")
 
 
-def cut(src, keep_bind, keep_row, drop_twist):
+def morph_pattern(cat):
+    """None when the cat has no morph container (header +0xC is 0); else one character per record of its count: 'X'
+    the record's offset is non-zero, '.' zero (an absent or dropped record)."""
+    m = struct.unpack_from(">I", cat, 0xC)[0]
+    if not m:
+        return None
+    count = struct.unpack_from(">I", cat, m + 32)[0]
+    return "".join("X" if struct.unpack_from(">I", cat, m + 36 + 4 * i)[0] else "." for i in range(count))
+
+
+def _keep_records(src, d, keep_records):
+    """Zero the offset word of every morph record not in keep_records (into d); returns the offset table's span, or
+    None when the cat has no container. Every refusal is a ValueError starting "morph container"."""
+    n = len(src)
+    m = struct.unpack_from(">I", src, 0xC)[0]
+    if not m:
+        return None
+    if m + 36 > n:      # before the count is read: a container past the end is not "cut ran off the data"
+        raise ValueError("morph container at %#x: its header runs past the end (%d bytes)" % (m, n))
+    if bytes(src[m:m + 4]) != b"MPV\0":
+        raise ValueError("morph container at %#x: magic %r, not b'MPV\\x00'" % (m, bytes(src[m:m + 4])))
+    count = struct.unpack_from(">I", src, m + 32)[0]
+    if m + 36 + 4 * count > n:
+        raise ValueError("morph container at %#x: the offset table of %d records runs past the end (%d bytes)"
+                         % (m, count, n))
+    for i in range(count):
+        o = struct.unpack_from(">I", src, m + 36 + 4 * i)[0]
+        if o and (m + o + 16 > n or bytes(src[m + o:m + o + 4]) != b"MPP\0"):
+            raise ValueError("morph container at %#x: record %d at +%#x is not an MPP record inside the data"
+                             % (m, i, o))
+    for i in range(count):
+        if i not in keep_records:
+            struct.pack_into(">I", d, m + 36 + 4 * i, 0)
+    return (m + 36, m + 36 + 4 * count)
+
+
+def cut(src, keep_bind, keep_row, drop_twist, keep_records=None):
     """phase 1's cut (split_cats.rewrite) keyed by object number and row index; same size, changes only in the stream,
-    the directory and (parts) the setup list. Returns (bytes, kept binds, kept row indices)."""
+    the directory, (parts) the setup list and (keep_records given) the morph container's offset table: each record not
+    in keep_records gets offset 0; None leaves the container's bytes untouched. Returns (bytes, kept binds, kept row
+    indices)."""
     cat = heads.read_cat(src)
     d = bytearray(src)
     p, s0 = struct.unpack_from(">I", d, 4)[0], None
@@ -93,6 +141,10 @@ def cut(src, keep_bind, keep_row, drop_twist):
         sb = b"".join(items2) + bytes(4)
         d[t0:p + 4] = sb + bytes(p + 4 - t0 - len(sb))
         spans.append((t0, p + 4))
+    if keep_records is not None:
+        span = _keep_records(src, d, keep_records)
+        if span is not None:
+            spans.append(span)
     d = bytes(d)
     if len(d) != len(src):
         raise ValueError("cut changed the size")
@@ -102,22 +154,25 @@ def cut(src, keep_bind, keep_row, drop_twist):
     return d, [op[2] for op in new_ops if op[0] == 0x90], kept
 
 
-def _cut(cat, objects, rows, keep, drop_twist):
+def _cut(cat, objects, rows, keep, drop_twist, keep_records):
     objs, rws = set(objects), set(rows)
     try:
-        return cut(bytes(cat), lambda o: (o in objs) == keep, lambda i: (i in rws) == keep, drop_twist)[0]
+        return cut(bytes(cat), lambda o: (o in objs) == keep, lambda i: (i in rws) == keep, drop_twist,
+                   keep_records)[0]
     except (struct.error, IndexError) as e:   # a walk that runs off the data is a failed cut, named
         raise ValueError("cut ran off the data (%s)" % e)
 
 
-def body_cat(cat, head_objects, head_rows):
-    """The body: every bind and row except the head set's; the twist setting stays."""
-    return _cut(cat, head_objects, head_rows, False, False)
+def body_cat(cat, head_objects, head_rows, keep_records=None):
+    """The body: every bind and row except the head set's; the twist setting stays. keep_records: the morph records
+    kept (None = the container untouched; the planner passes BODY_RECORDS for SHARED bodies)."""
+    return _cut(cat, head_objects, head_rows, False, False, keep_records)
 
 
-def part_cat(cat, objects, rows):
-    """A part: only these objects' binds and these rows; the twist setting is dropped (census's part cut)."""
-    return _cut(cat, objects, rows, True, True)
+def part_cat(cat, objects, rows, keep_records=FACE_RECORDS):
+    """A part: only these objects' binds and these rows; the twist setting is dropped (census's part cut); only the
+    face morph records are kept."""
+    return _cut(cat, objects, rows, True, True, keep_records)
 
 
 # ------------------------------------------------------------------------------------------------------------- eyes
@@ -278,12 +333,16 @@ class _Planner:
         """The part dict, or None (reason reported) when its source fails apply() or its cut fails."""
         why = self.apply(source, route)
         if why is None:
+            src = self.recipe(source, route)["cat"]
             try:
-                cat = part_cat(self.recipe(source, route)["cat"], objects, rows)
+                cat = part_cat(src, objects, rows)
             except ValueError as e:
                 why = "%s: part cut failed (%s)" % (source, e)
         if why is not None:
             return None, why
+        pattern = morph_pattern(src)   # the container was validated by part_cat
+        if pattern is None or len(pattern) < 4 or "." in pattern[2:4]:
+            self.note(None, source, "row", "%s: part has no face morph records (2, 3)" % source)
         part = dict(id=pid, h=h, variant=variant, role=role, source=source, objects=list(objects), rows=list(rows))
         part.update(self.entry(source, route, "%s.part-%s.cat" % (source, pid), cat))
         self.plan["parts"].append(part)
@@ -298,8 +357,8 @@ class _Planner:
         self.package(asset, self.body_route, self.eyes)
         return body
 
-    def cut_body(self, asset, objects, rows):
-        cat = body_cat(self.recipe(asset, self.body_route)["cat"], objects, rows)
+    def cut_body(self, asset, objects, rows, keep_records=None):
+        cat = body_cat(self.recipe(asset, self.body_route)["cat"], objects, rows, keep_records)
         body = dict(recipe=asset, cut="body", eyes=self.eyes)
         body.update(self.entry(asset, self.body_route, "%s.body.cat" % asset, cat))
         self.package(asset, self.body_route, self.eyes)
@@ -400,7 +459,7 @@ class _Planner:
             for u, g in enumerate(groups):
                 objs, rws = _head_set(self.t["recipes"].get(g["body"]))
                 try:
-                    body = self.cut_body(g["body"], objs, rws)
+                    body = self.cut_body(g["body"], objs, rws, keep_records=BODY_RECORDS)
                 except ValueError as e:
                     if u == 0:
                         bodies = None
