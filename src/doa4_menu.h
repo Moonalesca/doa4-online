@@ -51,6 +51,14 @@ namespace doa4 {
 // would draw soft glyphs (review 1, I2). Without this font the menu falls back to the scaled default.
 void AddMenuFont(ImFontAtlas* atlas);
 
+// Whether this platform has exclusive fullscreen (DXGI, Win32 only: the Game tab's Exclusive radio exists only there). The
+// exclusive_supported of display::StepScreenMode, for the menu and the app alike (Hotkeys Task 4).
+#if defined(_WIN32)
+inline constexpr bool kExclusiveFullscreenSupported = true;
+#else
+inline constexpr bool kExclusiveFullscreenSupported = false;
+#endif
+
 struct MenuHost {
   rex::ui::Window* window = nullptr;
   void* dialog_owner = nullptr;  // the owner of the dialogs the menu opens: the HWND, or the SDL_Window outside Windows
@@ -77,6 +85,14 @@ struct MenuHost {
   // Switches the running game's anti-aliasing to graphics::kAntiAliasing[index]
   // (the SDK reads swap_post_effect only at start).
   std::function<void(int index)> set_post_effect;
+  // Hotkeys Task 4 (spec Part 2 P2.C1): the app's one screen-mode change (the window calls, deferred, and the fullscreen,
+  // fullscreen_exclusive and doa4_fullscreen_last saves), called by the display radios with the clicked mode; the
+  // fullscreen hotkey calls the same function. Returns the first failed save's text, "" on success.
+  std::function<std::string(std::optional<display::ScreenMode> pick)> set_screen_mode;
+  // The app's presentation save (R60: save then set; in memory only while the session lock holds). Returns the failure's
+  // text, "" on success. Every MenuDialog::SetPresentationSetting goes through it.
+  // Both empty (no host test builds the menu; kept for safety): the menu keeps its own versions.
+  std::function<std::string(std::string_view name, std::string_view value, bool quote)> set_presentation;
   // Photo tab: the photo service's last result, and the folder photos go to
   // when doa4_photo_dir is empty.
   std::function<photo::Result()> photo_result;

@@ -1608,6 +1608,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     rex::ui::UnregisterBind("bind_doa4_photo");
     rex::ui::UnregisterBind("bind_doa4_netstats");
     rex::ui::UnregisterBind("bind_doa4_fps");
+    rex::ui::UnregisterBind("bind_doa4_fullscreen");
     net_closing_.store(true, std::memory_order_release);
     photo_closing_.store(true, std::memory_order_release);
     doa4::photo::InstallSnapshotWatcher(nullptr);  // the watcher itself lives until exit
@@ -1688,8 +1689,13 @@ class DeadOrAlive4App : public rex::ReXApp {
                 rex::cvar::Query<int32_t>("anisotropic_override"));
     rex::ui::RegisterBind("bind_doa4_menu", "Escape", "Toggle DOA4 menu",
                           [this] { ToggleMenu(); });
-    // Hotkeys Task 3 placeholder (the bind and its cvar exist): Hotkeys Task 4 gives it the fullscreen toggle.
-    rex::ui::RegisterBind("bind_doa4_fullscreen", "F11", "Toggle fullscreen / windowed", [] {});
+    // Hotkeys Task 4 (spec Part 2): fullscreen <-> windowed, through the function the Game tab's display radios call.
+    // Bind callbacks run on the UI thread (the SDK's ReXApp::OnKeyDown -> ProcessKeyEvent); the window calls are deferred.
+    rex::ui::RegisterBind("bind_doa4_fullscreen", "F11", "Toggle fullscreen / windowed", [this] {
+      if (setup_ || !window()) return;  // the first-run setup screen is up: ignored, as the menu's Escape is
+      const std::string error = ApplyScreenMode(std::nullopt);
+      if (!error.empty()) REXLOG_WARN("[doa4][UI] fullscreen hotkey: {}", error);
+    });
     const char* menu_env = std::getenv("DOA4_MENU_OPEN");  // for tests
     if (menu_env && menu_env[0] == '1') {
       ToggleMenu();
@@ -1921,6 +1927,61 @@ class DeadOrAlive4App : public rex::ReXApp {
     });
   }
 
+  // R60, shared by the Esc menu (MenuHost::set_presentation) and ApplyScreenMode: save then set; while the session lock
+  // holds (SessionLocked) in memory only, nothing written to the config (the session restores it at its end). Returns
+  // the failure's text ("" on success), the menu's own texts (MenuDialog::SaveThenSet).
+  std::string SetPresentationSetting(std::string_view name, std::string_view value, bool quote) {
+    const bool locked = SessionLocked();
+    if (!locked) {
+      const std::string error =
+          doa4::SaveTomlKey(ConfigPath(), name, quote ? doa4::TomlString(value) : std::string(value));
+      if (!error.empty()) return "Could not save settings: " + error;
+    }
+    if (!rex::cvar::SetFlagByName(name, value)) return fmt::format("Could not set {} to {}.", name, value);
+    if (!locked) REXLOG_INFO("[doa4][UI] {} = {} saved", name, value);
+    return {};
+  }
+
+  // Hotkeys Task 4 (spec Part 2 P2.C1): the one screen-mode change, for the Game tab's display radios (pick: the clicked
+  // mode, through MenuHost::set_screen_mode) and the fullscreen hotkey (pick nullopt). UI thread (a bind callback, or the
+  // menu's draw). The rule is doa4::display::StepScreenMode's; the window calls go through CallInUIThreadDeferred, after
+  // the frame, in the radios' order; then fullscreen, fullscreen_exclusive and (when the step remembers a mode)
+  // doa4_fullscreen_last are saved through SetPresentationSetting, all three tried. Returns the first failure's text.
+  std::string ApplyScreenMode(std::optional<doa4::display::ScreenMode> pick) {
+    using doa4::display::ScreenMode;
+    rex::ui::Window* w = window();
+    if (!w) return "Could not change the screen mode: no window.";
+    const doa4::display::ScreenStep step = doa4::display::StepScreenMode(
+        pick, w->IsFullscreen(), w->IsFullscreenExclusive(), w->IsFullscreenExclusiveActive(),
+        rex::cvar::Query<std::string>("doa4_fullscreen_last"), doa4::kExclusiveFullscreenSupported);
+    if (!step.change) return {};
+    const bool fs = step.target != ScreenMode::kWindowed;
+    const bool exclusive = step.target == ScreenMode::kExclusive;
+    if (exclusive) {
+      // Fullscreen first, then the wish: the window is in fullscreen when the exclusive entry is posted.
+      app_context().CallInUIThreadDeferred([w] {
+        w->SetFullscreen(true);
+        w->SetFullscreenExclusive(true);
+      });
+    } else {
+      // The wish first, so leaving exclusive (SetFullscreen(false) leaves it itself) or entering fullscreen is as asked.
+      app_context().CallInUIThreadDeferred([w, fs] {
+        w->SetFullscreenExclusive(false);
+        w->SetFullscreen(fs);
+      });
+    }
+    REXLOG_INFO("[doa4][UI] screen mode -> {} ({})",
+                exclusive ? "exclusive" : fs ? "borderless" : "windowed", pick ? "menu" : "hotkey");
+    std::string error = SetPresentationSetting("fullscreen", fs ? "true" : "false", false);
+    std::string next = SetPresentationSetting("fullscreen_exclusive", exclusive ? "true" : "false", false);
+    if (error.empty()) error = std::move(next);
+    if (!step.remember.empty()) {
+      next = SetPresentationSetting("doa4_fullscreen_last", step.remember, true);
+      if (error.empty()) error = std::move(next);
+    }
+    return error;
+  }
+
   void ToggleMenu() {
     if (setup_) return;  // the setup screen is up: nothing else to show yet
     if (menu_) {
@@ -1948,6 +2009,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     };
     host.close_menu = [this] { CloseMenu(); };
     host.set_post_effect = [this](int index) { SetPostEffect(index); };
+    host.set_screen_mode = [this](std::optional<doa4::display::ScreenMode> pick) { return ApplyScreenMode(pick); };
+    host.set_presentation = [this](std::string_view name, std::string_view value, bool quote) {
+      return SetPresentationSetting(name, value, quote);
+    };
     host.photo_result = [this] { return photo_ ? photo_->last_result() : doa4::photo::Result{}; };
     host.photo_default_dir = doa4::photo::DefaultPhotoDir();
     if (host.photo_default_dir.empty()) host.photo_default_dir = UserData() / "photos";

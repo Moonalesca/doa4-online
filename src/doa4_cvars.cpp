@@ -33,7 +33,8 @@ REXCVAR_DEFINE_BOOL(doa4_idle_waits, true, "DOA4", "Let the game's loader and GP
 REXCVAR_DEFINE_BOOL(doa4_skip_intro, false, "DOA4", "Skip the intro at start-up: start at the title screen");
 
 // Game tab and the fullscreen hotkey: the fullscreen mode last picked or left (doa4_display.h StepScreenMode). Host-only:
-// not carried to the other player (a window setting of this PC); saved like the display rows, memory only near a session.
+// not carried to the other player (a window setting of this PC); saved through SetPresentationSetting, quoted (memory only
+// near a session).
 REXCVAR_DEFINE_STRING(doa4_fullscreen_last, "", "DOA4",
                       "The fullscreen mode the fullscreen hotkey goes to: borderless or exclusive (empty: never picked)");
 

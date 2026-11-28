@@ -1246,7 +1246,19 @@ void MenuDialog::SetSkipIntro(bool on) {
 }
 
 // R60. Near a session nothing is written to the config (the session restores it at its end): only in memory, as F7 does.
+// Hotkeys Task 4: through the app's version (host_.set_presentation, the same rule, shared with the fullscreen hotkey); a
+// failure's text goes to status_, a save clears it as SaveThenSet does. The menu's own version only without the host's.
 bool MenuDialog::SetPresentationSetting(std::string_view name, std::string_view value, bool quote) {
+  if (host_.set_presentation) {
+    const bool locked = SessionLocked();
+    std::string error = host_.set_presentation(name, value, quote);
+    if (!error.empty()) {
+      status_ = std::move(error);
+      return false;
+    }
+    if (!locked) status_.clear();
+    return true;
+  }
   if (!SessionLocked()) return SaveThenSet(name, value, quote);
   if (rex::cvar::SetFlagByName(name, value)) return true;
   status_ = fmt::format("Could not set {} to {}.", name, value);
@@ -1263,16 +1275,35 @@ void MenuDialog::DrawDisplayRows() {
   const Mode mode = !fullscreen ? kWindowed : window->IsFullscreenExclusiveActive() ? kExclusive : kBorderless;
 
   ImGui::PushID("display_mode");
-  Mode want = mode;
-  if (ImGui::RadioButton(kDisplayModes[0], mode == kWindowed)) want = kWindowed;
-  if (ImGui::RadioButton(kDisplayModes[1], mode == kBorderless)) want = kBorderless;
+  // Hotkeys Task 4: a pick only on a frame where a radio was clicked (HK21: never the live mode as a pick, so drawing the
+  // tab never clears a lost exclusive wish); the change rule is display::StepScreenMode's, which the fullscreen hotkey
+  // shares (a click on Borderless while the wish is still exclusive, entry refused or lost, also clears the wish).
+  std::optional<display::ScreenMode> pick;
+  if (ImGui::RadioButton(kDisplayModes[0], mode == kWindowed)) pick = display::ScreenMode::kWindowed;
+  if (ImGui::RadioButton(kDisplayModes[1], mode == kBorderless)) pick = display::ScreenMode::kBorderless;
 #if defined(_WIN32)
-  if (ImGui::RadioButton(kDisplayModes[2], mode == kExclusive)) want = kExclusive;  // DXGI exclusive: Windows only
+  if (ImGui::RadioButton(kDisplayModes[2], mode == kExclusive)) pick = display::ScreenMode::kExclusive;  // Windows only
 #endif
-  // A click on Borderless while the wish is still exclusive (entry refused or lost) also clears the wish.
-  if (want != mode || (want == kBorderless && window->IsFullscreenExclusive())) {
-    const bool fs = want != kWindowed;
-    const bool exclusive = want == kExclusive;
+  const bool change =
+      pick && display::StepScreenMode(pick, fullscreen, window->IsFullscreenExclusive(),
+                                      window->IsFullscreenExclusiveActive(),
+                                      rex::cvar::Query<std::string>("doa4_fullscreen_last"),
+                                      kExclusiveFullscreenSupported)
+                  .change;
+  if (change && host_.set_screen_mode) {
+    // The app's function (HK20: only for a change): the window calls, deferred, and the three saves. A failure's text to
+    // status_; saved ones clear it, as SaveThenSet did for each save.
+    const bool locked = SessionLocked();
+    std::string error = host_.set_screen_mode(pick);
+    if (!error.empty()) {
+      status_ = std::move(error);
+    } else if (!locked) {
+      status_.clear();
+    }
+  } else if (change) {
+    // Without the host's function (kept for safety): the radios' own change, as before Task 4 (no doa4_fullscreen_last).
+    const bool fs = *pick != display::ScreenMode::kWindowed;
+    const bool exclusive = *pick == display::ScreenMode::kExclusive;
     if (exclusive) {
       // Fullscreen first, then the wish: the window is in fullscreen when the exclusive entry is posted.
       host_.defer([window] {

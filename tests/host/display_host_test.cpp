@@ -377,7 +377,8 @@ static void screen_step_radio_rows() {
   CHECK(Is(StepScreenMode(kX, true, false, false, "", true), kX, "exclusive", true));    // B
   CHECK(Is(StepScreenMode(kX, true, true, false, "", true), kX, "exclusive", true));     // L: live is borderless
   CHECK(Is(StepScreenMode(kX, true, true, true, "", true), kX, "exclusive", false));     // X: no change
-  // `last` and exclusive_supported never change a pick.
+  // `last` and exclusive_supported never change a pick's target or change; the remember of a Windowed leave is HK22's
+  // (screen_step_exclusive_unsupported_leave).
   CHECK(Is(StepScreenMode(kB, true, false, false, "exclusive", false), kB, "borderless", false));
   CHECK(Is(StepScreenMode(kW, true, true, true, "borderless", false), kW, "exclusive", true));
 }
@@ -386,6 +387,26 @@ static void screen_step_radio_rows() {
 static void screen_step_exclusive_unsupported() {
   CHECK(Is(StepScreenMode(kHotkey, false, false, false, "exclusive", false), kB, "", true));
   CHECK(Is(StepScreenMode(kHotkey, false, true, false, "exclusive", false), kB, "", true));
+}
+
+// HK22 (goal 6, "the remembered value is left as it is"): on a platform without exclusive, leaving fullscreen never
+// overwrites a remembered "exclusive" with "borderless" (the borderless it opened was the stand-in). Both leaves: the
+// hotkey from fullscreen and a Windowed pick while fullscreen (state B: wish false, live false).
+static void screen_step_exclusive_unsupported_leave() {
+  CHECK(Is(StepScreenMode(kHotkey, true, false, false, "exclusive", false), kW, "", true));
+  CHECK(Is(StepScreenMode(kW, true, false, false, "exclusive", false), kW, "", true));
+  // Guards: each separates one wrong version of the new rule (its BASE result is already the expected one).
+  // A Borderless pick is a pick: it still remembers "borderless" (a rule keyed on !supported alone would give "").
+  CHECK(Is(StepScreenMode(kB, false, false, false, "exclusive", false), kB, "borderless", true));
+  // Supported: the leave remembers the mode left (a rule without the !supported test would give "").
+  CHECK(Is(StepScreenMode(kW, true, false, false, "exclusive", true), kW, "borderless", true));
+  // Unsupported, last not "exclusive": the leave remembers "borderless" (a rule without the last test would give "").
+  CHECK(Is(StepScreenMode(kHotkey, true, false, false, "borderless", false), kW, "borderless", true));
+  CHECK(Is(StepScreenMode(kHotkey, true, false, false, "", false), kW, "borderless", true));
+  // Unsupported with the wish set (a config's fullscreen_exclusive=true): the mode left is exclusive and is remembered
+  // (a rule without the wish test would give "").
+  CHECK(Is(StepScreenMode(kHotkey, true, true, false, "exclusive", false), kW, "exclusive", true));
+  CHECK(Is(StepScreenMode(kW, true, true, false, "exclusive", false), kW, "exclusive", true));
 }
 
 // Anything but exactly "exclusive" counts as never picked: borderless.
@@ -402,6 +423,7 @@ int main() {
   screen_step_lost_exclusive_is_remembered_as_exclusive();
   screen_step_radio_rows();
   screen_step_exclusive_unsupported();
+  screen_step_exclusive_unsupported_leave();
   screen_step_unknown_last_is_never();
   TestMenuWindowXAfterWiden();
   TestMenuWidth();

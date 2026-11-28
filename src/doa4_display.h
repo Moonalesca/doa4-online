@@ -163,6 +163,10 @@ struct ScreenStep {
 // The hotkey (change always true): fullscreen -> windowed, remembering the mode left from the wish; windowed -> exclusive
 // when last is exactly "exclusive" and exclusive_supported, else borderless, remembering nothing (entering picks nothing;
 // an unsupported "exclusive" is left as it is).
+// A leave (the hotkey from fullscreen, or a Windowed pick while fullscreen) on a platform without exclusive, with last
+// exactly "exclusive" and the wish not exclusive, remembers nothing ("") instead of "borderless": the borderless it left
+// was the stand-in for the remembered "exclusive", which is left as it is (goal 6, ruling HK22). A Borderless pick still
+// remembers "borderless".
 ScreenStep StepScreenMode(std::optional<ScreenMode> pick, bool fullscreen, bool exclusive_wish, bool live_exclusive,
                           std::string_view last, bool exclusive_supported);
 

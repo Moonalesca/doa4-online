@@ -131,6 +131,10 @@ ScreenStep StepScreenMode(std::optional<ScreenMode> pick, bool fullscreen, bool 
                                            : ScreenMode::kBorderless;
   // The mode being left, from the wish, not the live state: an exclusive mode Windows dropped is still exclusive (goal 4).
   const char* const left = exclusive_wish ? "exclusive" : "borderless";
+  // HK22 (goal 6): without exclusive on this platform, a remembered "exclusive" opened borderless as its stand-in, so a
+  // leave that is not from an exclusive wish keeps it: remember nothing rather than "borderless".
+  const char* const leave_remember =
+      (!exclusive_supported && last == "exclusive" && !exclusive_wish) ? "" : left;
   if (pick) {
     ScreenStep step;
     step.target = *pick;
@@ -141,12 +145,12 @@ ScreenStep StepScreenMode(std::optional<ScreenMode> pick, bool fullscreen, bool 
     } else if (*pick == ScreenMode::kExclusive) {
       step.remember = "exclusive";
     } else if (fullscreen) {
-      step.remember = left;  // Windowed while fullscreen: leaving it
+      step.remember = leave_remember;  // Windowed while fullscreen: leaving it
     }
     return step;
   }
   // The hotkey.
-  if (fullscreen) return {ScreenMode::kWindowed, left, true};
+  if (fullscreen) return {ScreenMode::kWindowed, leave_remember, true};
   // Entering remembers nothing; an "exclusive" this platform cannot open is left as it is and opens borderless (goal 6).
   const bool exclusive = last == "exclusive" && exclusive_supported;
   return {exclusive ? ScreenMode::kExclusive : ScreenMode::kBorderless, "", true};
