@@ -953,7 +953,7 @@ class RouteTests(RunCase):
         self.assertEqual(split.editor_sources(table), {"kas00", "kas20", "kas40", "kas60", "kas62", "leo01", "leo02"})
 
     def test_short_xbe_means_no_eyes(self):
-        """A 16-byte xbe: xbe_pivots raises struct.error (split.py:152), read as 'no eyes' (s5_check S1)."""
+        """A 16-byte xbe: xbe_pivots raises struct.error (its struct read of the pivot rows), read as 'no eyes' (s5_check S1)."""
         put(self.xbe, b"\0" * 16)
         with self.assertRaises(struct.error):
             split.xbe_pivots(read(self.xbe), 2)

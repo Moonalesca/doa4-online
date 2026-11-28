@@ -2436,6 +2436,19 @@ class SplitPlanTests(TempCase):
         w.hair(3, "k60", [1, 3], 64)
         return w
 
+    def test_part_without_face_records_each_arm(self):
+        """Each arm of add_part's report rule (final review F1): no container, record 2 absent, record 3 absent."""
+        for name, mpv_of, pattern in (("no container", lambda b: None, None),
+                                      ("record 3 absent", lambda b: [b, b, 0, None], "..X."),
+                                      ("record 2 absent", lambda b: [b, b, None, 1], "...X")):
+            with self.subTest(case=name):
+                plan, blobs = self.face_less_world(mpv_of).plan()
+                part = [p for p in plan["parts"] if p["source"] == "k60"]
+                self.assertEqual(len(part), 1)                                    # kept
+                self.assertEqual(split.morph_pattern(blobs[part[0]["cat"]]), pattern)
+                self.assertTrue(report_has(plan, None, "k60", "k60: part has no face morph records (2, 3)"),
+                                plan["report"])
+
     def test_part_without_face_records_count2(self):
         plan, blobs = self.face_less_world(lambda b: [b, b]).plan()
         part = [p for p in plan["parts"] if p["source"] == "k60"]

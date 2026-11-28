@@ -67,7 +67,8 @@ _ROLE = re.compile(r"runtime/doa2u-([a-z0-9-]+)\.bin\Z")
 
 def morph_pattern(cat):
     """None when the cat has no morph container (header +0xC is 0); else one character per record of its count: 'X'
-    the record's offset is non-zero, '.' zero (an absent or dropped record)."""
+    the record's offset is non-zero, '.' zero (an absent or dropped record). It does no validation: call it only on a
+    cat the cut accepted."""
     m = struct.unpack_from(">I", cat, 0xC)[0]
     if not m:
         return None

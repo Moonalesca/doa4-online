@@ -452,7 +452,7 @@ def _file_numbers(outfits):
 def _orphan_roles(plans, orphans):
     """{tpr: {"body0_tpr", "roles_equal_body0"}} for each package no body or part names (Task 13c Q13c.7, the m4 carry of
     the 13b review; s5_check B2). plan_character's fallback (iii) "equal to body 0" leaves such a package when an
-    underwear body's cut .cat and .tpr equal body 0's (split.py:412-414), so its body 0 is the first outfit body 0 of
+    underwear body's cut .cat and .tpr equal body 0's (split.py, _Planner.shared's "equal to body 0" check), so its body 0 is the first outfit body 0 of
     the same plan, in plan order, with a `default` body and a tpr_sha1 equal to the orphan tpr's SHA-1 (None when none
     is). roles_equal_body0: the role names are equal and every role's file is byte-equal to body 0's package's file of
     the same role."""
