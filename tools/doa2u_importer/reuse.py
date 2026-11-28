@@ -6,9 +6,9 @@ inputs:
   - recipe: the build_recipes record before recipe_input (no absolute path in it);
   - route: "editor" or "pivot" (B1: the two routes of one asset never share an entry);
   - conversion_version: data/version.json's (library_version is never in the key, spec 11.2);
-  - engine_hashes: {"package.json", "engine.zip"} SHA-256 of the editor's _internal files;
-  - input_pins: {"xbe", "default.xex", "chrtwo.afs", "datadvd.afs", "datahdd.afs", "datahdd2.afs"}: {"size", "sha256"},
-    each file hashed once per run (input_pins(), called once by the importer);
+  - engine_hashes: {"_internal": engine_fingerprint()}, every file under the editor's _internal (fix round 1, I1);
+  - input_pins: {"xbe", "default.xex", "chrone.afs", "chrtwo.afs", "chrthree.afs", "datadvd.afs", "datahdd.afs",
+    "datahdd2.afs"}: {"size", "sha256"}, each file hashed once per run (input_pins(), called once by the importer);
   - command_hash: the SHA-256 of the script the route's command runs (the editor route's _internal/worker.py is a
     bootstrap into engine.zip, which engine_hashes covers; the pivot route's is our pivot_worker.py).
 Store(root) keeps one folder per key, <root>/<key>/ (the import's root is <ud>/costumes_work/doa2u-reuse/), holding
@@ -31,8 +31,10 @@ from .sources import AFS_FILES
 
 ENTRY = "entry.json"
 FORMAT = 1
-ENGINE_FILES = ("package.json", "engine.zip")          # in <engine>/_internal
-GAME_FILES = ("default.xex", "chrtwo.afs")             # in the DOA4 folder
+ENGINE_FILES = ("package.json", "engine.zip")          # in <engine>/_internal: must exist before it is fingerprinted
+# In the DOA4 folder. Fix round 1 (I1 ruling): chrone.afs and chrthree.afs too, as the editor's own conversion cache
+# keys on all three (engine.zip tools/character_editor_app/catalog.py:162-169); an extra pin can cost only misses.
+GAME_FILES = ("default.xex", "chrone.afs", "chrtwo.afs", "chrthree.afs")
 _KEY = re.compile(r"[0-9a-f]{64}\Z")
 RENAME_TRIES, RENAME_WAIT = 20, 0.25    # as importer._rename: about 5 s for a scanner's brief hold (Windows only)
 
@@ -65,14 +67,51 @@ def _rename_folder(src, dst):
             time.sleep(RENAME_WAIT)
 
 
+def remove_path(path):
+    """Remove a file or a folder tree (fix round 1: the sweep's and put's removals). On Windows a PermissionError is
+    tried again for about 5 s (RENAME_TRIES x RENAME_WAIT), the policy of _rename_folder and importer._rename: a scanner
+    briefly holds a file it has just seen. A path already gone counts as removed; a denial that stays raises."""
+    for attempt in range(RENAME_TRIES):
+        try:
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path)
+            elif os.path.lexists(path):
+                os.remove(path)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == RENAME_TRIES - 1:
+                raise
+            time.sleep(RENAME_WAIT)
+
+
 def _pin(path):
     return {"size": os.path.getsize(path), "sha256": _sha256(path)}
 
 
 # ------------------------------------------------------------------------------------------------------------ the key
-def engine_hashes(engine_dir):
-    """{name: SHA-256} of the editor's _internal/package.json and _internal/engine.zip (OSError when one is missing)."""
-    return {name: _sha256(os.path.join(engine_dir, "_internal", name)) for name in ENGINE_FILES}
+def engine_fingerprint(engine_dir):
+    """Fix round 1 (I1 ruling, over R1's two-file engine_hashes): the SHA-256 of the canonical JSON (no whitespace,
+    ASCII) of the sorted list [relative path with /, size, SHA-256] of every file under <engine>/_internal, leaving out
+    __pycache__ folders and *.pyc files. It covers engine.zip, the data files the worker reads (the derived templates
+    included), native/ (the probes and their DLLs) and python/ (numpy, PIL). FileNotFoundError when package.json or
+    engine.zip is missing (not an editor folder)."""
+    internal = os.path.join(engine_dir, "_internal")
+    for name in ENGINE_FILES:
+        path = os.path.join(internal, name)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(2, "not found in the editor engine folder", path)
+    rows = []
+    for folder, dirs, files in os.walk(internal):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for name in files:
+            if name.endswith(".pyc"):
+                continue
+            path = os.path.join(folder, name)
+            rows.append([os.path.relpath(path, internal).replace(os.sep, "/"), os.path.getsize(path), _sha256(path)])
+    text = json.dumps(sorted(rows), separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
 def input_pins(xbe, game_dir, afs_folder):
@@ -160,7 +199,7 @@ class Store:
                 json.dump(dict(info, format=FORMAT, key=key, outputs=recorded), f, indent=1, sort_keys=True)
                 f.write("\n")
             if os.path.lexists(dest):
-                shutil.rmtree(dest)
+                remove_path(dest)       # a damaged entry; fix round 1 (Minor 3): with the rename's retry
             _rename_folder(temp, dest)
         finally:
             if os.path.lexists(temp):
@@ -181,7 +220,7 @@ def clean_attempt(folder, outputs):
         for name in files:
             path = os.path.join(d, name)
             if os.path.normcase(os.path.abspath(path)) not in keep:
-                os.remove(path)
+                remove_path(path)
                 removed += 1
         for name in dirs:
             try:

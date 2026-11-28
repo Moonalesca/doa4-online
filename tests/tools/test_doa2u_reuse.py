@@ -31,7 +31,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from tools.doa2u_importer import convert, importer, library, reuse  # noqa: E402
+from tools.doa2u_importer import ImportRefused, convert, importer, library, reuse  # noqa: E402
 
 
 def _load(name):
@@ -52,8 +52,9 @@ ti = ir.ti                            # test_doa2u_importer: TempCase, recipe(),
 put, blob, read, tree = ir.put, ir.blob, ir.read, ir.tree
 GIB = 1024 ** 3
 T3 = datetime.datetime(2026, 11, 27, 18, 10, 3)
-PIN_NAMES = ("xbe", "default.xex", "chrtwo.afs", "datadvd.afs", "datahdd.afs", "datahdd2.afs")
-ENGINE = {"package.json": "a" * 64, "engine.zip": "b" * 64}
+PIN_NAMES = ("xbe", "default.xex", "chrone.afs", "chrtwo.afs", "chrthree.afs", "datadvd.afs", "datahdd.afs",
+             "datahdd2.afs")    # fix round 1 (I1): chrone.afs and chrthree.afs joined the pins
+ENGINE = {"_internal": "a" * 64}    # fix round 1 (I1): one fingerprint over every file under _internal
 PINS = {name: {"size": 10 + i, "sha256": "0123456789abcdef"[i] * 64} for i, name in enumerate(PIN_NAMES)}
 KEY_PARAMS = ["recipe", "route", "conversion_version", "engine_hashes", "input_pins", "command_hash"]
 
@@ -137,6 +138,49 @@ class KeyTests(unittest.TestCase):
                 self.assertEqual(reuse.command_hash([sys.executable, "-B", convert.PIVOT_WORKER]), sha256(f.read()))
 
 
+class FingerprintTests(ti.TempCase):
+    def test_engine_fingerprint_covers_internal(self):
+        """Fix round 1 (I1 ruling): the SHA-256 of the sorted list [relative path with /, size, SHA-256] of every file
+        under _internal, __pycache__ folders and *.pyc left out. A changed data, native or python file changes it; a
+        changed __pycache__ file does not; a file outside _internal is not in it."""
+        files = {"package.json": b'{"format": 1}', "engine.zip": b"zip", "worker.py": b"bootstrap",
+                 "data/calibration.json": b"{}", "data/inventory.json": b"[]", "native/doa4_costume_probe.exe": b"probe",
+                 "native/rexruntime.dll": b"dll", "python/Lib/site-packages/numpy/core.py": b"numpy"}
+        caches = {"python/Lib/__pycache__/x.cpython-312.pyc": b"pyc", "data/__pycache__/y.txt": b"in a cache folder",
+                  "stray.pyc": b"pyc too"}
+        for rel, data in list(files.items()) + list(caches.items()):
+            self.write("editor/_internal/" + rel, data)
+        self.write("editor/DOA4CharacterEditor.exe", b"outside _internal")
+        engine = os.path.join(self.tmp, "editor")
+        fp = reuse.engine_fingerprint(engine)
+        rows = sorted([rel, len(data), sha256(data)] for rel, data in files.items())
+        self.assertEqual(fp, sha256(json.dumps(rows, separators=(",", ":")).encode("ascii")))
+
+        def path(rel):
+            return os.path.join(engine, "_internal", *rel.split("/"))
+        for rel in ("data/calibration.json", "native/doa4_costume_probe.exe", "python/Lib/site-packages/numpy/core.py",
+                    "package.json"):
+            old = read(path(rel))
+            try:
+                with self.subTest(changed=rel):
+                    put(path(rel), old[:-1] + bytes([old[-1] ^ 1]))       # same size, one byte changed
+                    self.assertNotEqual(reuse.engine_fingerprint(engine), fp)
+            finally:
+                put(path(rel), old)
+        for rel in list(caches) + ["../DOA4CharacterEditor.exe"]:
+            with self.subTest(unchanged=rel):
+                put(path(rel), read(path(rel)) + b"!")
+                self.assertEqual(reuse.engine_fingerprint(engine), fp)
+        self.write("editor/_internal/data/added.json", b"{}")
+        self.assertNotEqual(reuse.engine_fingerprint(engine), fp)
+        os.remove(path("data/added.json"))
+        self.assertEqual(reuse.engine_fingerprint(engine), fp)
+        os.remove(path("engine.zip"))      # an engine without package.json or engine.zip is not hashed at all
+        with self.assertRaises(FileNotFoundError) as cm:
+            reuse.engine_fingerprint(engine)
+        self.assertEqual(cm.exception.filename, path("engine.zip"))
+
+
 # ---------------------------------------------------------------------------------------------------------- the store
 class StoreTests(ti.TempCase):
     def setUp(self):
@@ -214,6 +258,27 @@ class StoreTests(ti.TempCase):
             self.store.put(other, self.src, status="ok", comparison=self.comparison, listed=None, note=None)
         self.assertEqual(len(tries), reuse.RENAME_TRIES if os.name == "nt" else 1)
         self.assertEqual(os.listdir(self.root), [self.key])
+
+    @unittest.skipUnless(os.name == "nt", "the brief-hold retry is Windows only")
+    def test_put_replaces_damaged_entry_through_a_brief_hold(self):
+        """Fix round 1 (Minor 3): the removal of a damaged entry under the same key gets the rename's retry: two
+        denials, then it goes, and the new entry is in place."""
+        self.store.put(self.key, self.src, status="ok", comparison=self.comparison, listed=None, note=None)
+        flip_one_byte(os.path.join(self.root, self.key, "runtime", "tin00.tpr"))
+        self.assertIsNone(self.store.get(self.key))
+        real, denied = shutil.rmtree, []
+        dest = os.path.join(self.root, self.key)
+
+        def rmtree(path, *a, **k):
+            if nc(path) == nc(dest) and len(denied) < 2:
+                denied.append(path)
+                raise PermissionError(13, "Access is denied", path)
+            return real(path, *a, **k)
+        with mock.patch.object(reuse, "RENAME_WAIT", 0.0), mock.patch.object(reuse.shutil, "rmtree", rmtree):
+            got = self.store.put(self.key, self.src, status="ok", comparison=self.comparison, listed=None, note=None)
+        self.assertEqual(len(denied), 2)
+        self.assertEqual(self.store.get(self.key), got)
+        self.assertEqual(sorted(os.listdir(self.root)), [self.key])
 
 
 # -------------------------------------------------------------------------------------------------------- the cleanup
@@ -389,6 +454,22 @@ class ConvertReuseTests(ti.TempCase):
             self.assertEqual((self.entry(r, "jan01")["route"], self.entry(r, "jan01")["reused"]), (route, True))
         self.assertEqual(self.calls("jan01"), 2)
 
+    def test_command_script_change_reconverts(self):
+        """Fix round 1 (I2): the command hash reaches the key. The pivot route run through a byte-changed copy of the
+        fake worker converts again; that copy's own entry then serves it."""
+        rec = [ti.recipe("jan01", 2, "jan00")]
+        changed = put(os.path.join(self.tmp, "worker-copy", "fake_doa2u_worker.py"),
+                      read(ti.FAKE_WORKER) + b"\n# one changed line\n")
+
+        def command(script):
+            return lambda python, worker_py: [sys.executable, "-B", script]
+        r1 = self.run_convert(rec, "c1", pivot_command=command(ti.FAKE_WORKER), route="pivot")
+        r2 = self.run_convert(rec, "c2", pivot_command=command(changed), route="pivot")
+        self.assertEqual((self.calls("jan01"), self.entry(r1, "jan01")["reused"], self.entry(r2, "jan01")["reused"]),
+                         (2, False, False))
+        r3 = self.run_convert(rec, "c3", pivot_command=command(changed), route="pivot")
+        self.assertEqual((self.calls("jan01"), self.entry(r3, "jan01")["reused"]), (2, True))
+
     def test_damaged_entry_reconverts(self):
         """Review Focus 4: one byte changed in a stored output (same size) gives get None, and that recipe converts
         again (the entry is replaced); the other recipe is still served. A missing file or a garbled entry.json also
@@ -443,6 +524,10 @@ class ImportReuseTests(ir.FromGameCase):
                                                                                     "datahdd2.afs")]
         self.xex = put(os.path.join(self.game, "default.xex"), b"synthetic default.xex")
         self.chrtwo = put(os.path.join(self.game, "chrtwo.afs"), b"synthetic chrtwo")
+        self.chrone = put(os.path.join(self.game, "chrone.afs"), b"synthetic chrone")       # fix round 1 (I1)
+        self.chrthree = put(os.path.join(self.game, "chrthree.afs"), b"synthetic chrthree")
+        self.calibration = put(os.path.join(self.engine, "_internal", "data", "calibration.json"), b"{}")
+        self.cache = self.p("costumes_work", "doa2u-cache")     # fix round 1 (I3): the default cache, which is swept
         self.recipes = [ti.recipe("tin01", 1, "tin00"), ti.recipe("jan01", 2, "jan00")]
         put(self.xbe, ir.pivot_xbe({2: ti.LEON_PIVOTS}))
         self.records = os.path.join(self.tmp, "records")
@@ -508,7 +593,10 @@ class ImportReuseTests(ir.FromGameCase):
         with mock.patch.object(reuse, "_sha256", counting):
             r1 = self.run_fg(self.fn())
         self.assertEqual(sorted(r1["conversions"]), ["editor", "pivot"])           # two convert calls in the run
-        pins = [nc(p) for p in [self.xbe, self.xex, self.chrtwo] + self.afs + [self.package, self.engine_zip]]
+        engine_files = [os.path.join(d, n) for d, _, names in os.walk(os.path.join(self.engine, "_internal"))
+                        for n in names]       # fix round 1 (I1): the fingerprint hashes every file under _internal
+        self.assertEqual(len(engine_files), 5)
+        pins = [nc(p) for p in [self.xbe, self.xex, self.chrone, self.chrtwo, self.chrthree] + self.afs + engine_files]
         for p in pins:
             with self.subTest(p):
                 self.assertEqual(seen.count(p), 1)
@@ -521,8 +609,9 @@ class ImportReuseTests(ir.FromGameCase):
         self.assertEqual((self.calls(), r2["reused"]), (2 * n1, 0))
 
     def test_import_removes_stored_attempts(self):
-        """R3 / spec 4.7c: during library.build the stored attempts still hold their KEEP files (and only those); after
-        a ready run they are gone, a failed attempt is kept whole, and the conversion reports stay."""
+        """R3 / spec 4.7c, as amended by fix round 1's I3 ruling: during library.build the stored attempts hold only
+        their KEEP files and the failed attempts are whole; after a ready run every attempt is gone (failed ones too),
+        each route keeps its conversion-report.json, and the import report keeps each failure's reason."""
         with open(self.plan_path, "w", encoding="utf-8") as f:   # tin01 fails twice; jan01 fails once, then converts
             json.dump({"tin01": ["nosurface", "nosurface"], "jan01": ["nosurface", "ok"]}, f)
         real, at_build = library.build, {}
@@ -544,12 +633,18 @@ class ImportReuseTests(ir.FromGameCase):
                           "build/runtime/jan00.cat", "build/runtime/jan00.tpr"])
         failed = sorted(n for n in at_build["editor"] if n.startswith("tin01-"))
         self.assertEqual(len(failed), 2)
-        self.assertEqual(sorted(os.listdir(os.path.join(self.cache, "pivot"))), sorted(["conversion-report.json", jan[0]]))
-        self.assertEqual(listing(os.path.join(self.cache, "pivot", jan[0])), at_build["pivot"][jan[0]])
-        self.assertEqual(sorted(os.listdir(os.path.join(self.cache, "editor"))), sorted(failed + ["conversion-report.json"]))
         for n in failed:
-            self.assertEqual(listing(os.path.join(self.cache, "editor", n)), at_build["editor"][n])
-            self.assertIn("import.log", at_build["editor"][n])
+            self.assertIn("import.log", at_build["editor"][n])                       # whole during the build
+        self.assertEqual(listing(self.cache), ["editor/", "editor/conversion-report.json", "pivot/",
+                                               "pivot/conversion-report.json"])
+        reasons = {(e["asset"], e["route"]): e["reason"] for e in r["failed"]}
+        self.assertEqual(sorted(reasons), [("tin01", "editor")])
+        self.assertRegex(reasons[("tin01", "editor")], r"\Afailed twice: attempt 1: exit code 0 but .*doa2u-surface\.bin "
+                                                      r"is missing; attempt 2: exit code 0 but .*doa2u-surface\.bin is "
+                                                      r"missing\Z")
+        with open(os.path.join(self.cache, "editor", "conversion-report.json"), encoding="utf-8") as f:
+            kept = {e["asset"]: e for e in json.load(f)["recipes"]}
+        self.assertEqual([run["reason"] is None for run in kept["tin01"]["runs"]], [False, False])
 
     def test_reuse_off_when_an_input_cannot_be_read(self):
         """A key input that cannot be read turns reuse off for the run (one plain line; never a refusal): nothing is
@@ -571,6 +666,132 @@ class ImportReuseTests(ir.FromGameCase):
         self.assertEqual(self.calls(), 2 * n1)
         self.assertNotIn("reused", r2)
         self.assertFalse(os.path.exists(self.store_root))
+
+    def test_engine_file_change_reconverts(self):
+        """Fix round 1 (I2): the engine fingerprint reaches every key: one changed byte in a data file under _internal
+        (one the worker reads, calibration.json) between two runs gives 0 reused."""
+        self.run_fg(self.fn())
+        n1 = self.calls()
+        put(self.calibration, b"{ }")
+        r2 = self.run_fg(self.fn(), clock=ir.T2)
+        self.assertEqual((self.calls(), r2["reused"]), (2 * n1, 0))
+        r3 = self.run_fg(self.fn(), clock=T3)                                     # control: unchanged since run 2
+        self.assertEqual((self.calls(), r3["reused"]), (2 * n1, n1))
+
+    STALE = "f" * 64
+    LEFTOVERS = ["costumes_work/doa2u-cache/editor/aya00-1-deadbeef/import.log",
+                 "costumes_work/doa2u-cache/editor/aya00-1-deadbeef/build/runtime/package.json",
+                 "costumes_work/doa2u-cache/pivot/jan09-2-cafebabe/recipe-input.json",
+                 "costumes_work/doa2u-cache/plans/20261101-000000/2/plan.json",
+                 "costumes_work/doa2u-cache/stray.txt",
+                 "costumes_work/doa2u-reuse/.tmp-0123456789abcdef-01234567/runtime/x.tpr",
+                 "costumes_work/doa2u-reuse/%s/entry.json" % STALE,
+                 "costumes_work/doa2u-reuse/%s/runtime/x.tpr" % STALE]
+
+    def plant_leftovers(self):
+        """What earlier runs leave: old attempts on both routes, an old plans folder, a stray file, a store temp folder
+        and a stale store entry."""
+        for rel in self.LEFTOVERS:
+            put(self.p(*rel.split("/")), b"left by an earlier run")
+
+    def present(self):
+        return [rel for rel in self.LEFTOVERS if os.path.lexists(self.p(*rel.split("/")))]
+
+    def test_ready_run_sweeps_leftovers(self):
+        """Fix round 1 (I3 ruling): after a ready run the cache holds only each route's conversion-report.json, the
+        store holds only the keys this run used or created, and no .tmp-* folder; the next run reuses them all."""
+        self.plant_leftovers()
+        self.assertEqual(self.present(), self.LEFTOVERS)
+        r = self.run_fg(self.fn())
+        self.assertEqual(r["result"], "ready")
+        self.assertEqual(self.present(), [])
+        self.assertEqual(listing(self.cache), ["editor/", "editor/conversion-report.json", "pivot/",
+                                               "pivot/conversion-report.json"])
+        keys, attempts = set(), 0
+        for route in ("editor", "pivot"):
+            with open(os.path.join(self.cache, route, "conversion-report.json"), encoding="utf-8") as f:
+                entries = json.load(f)["recipes"]
+            keys |= {e["key"] for e in entries}
+            attempts += sum(len(e["runs"]) for e in entries)
+        self.assertEqual(sorted(os.listdir(self.store_root)), sorted(keys))
+        self.assertGreaterEqual(attempts, 2)
+        # the cache's 4 top-level leftovers (2 old attempts, plans/, stray.txt), the store's 2, and this run's attempts
+        self.assertEqual(r["swept"], {"removed": 4 + 2 + attempts, "failed": 0})
+        n1 = self.calls()
+        r2 = self.run_fg(self.fn(), clock=ir.T2)
+        self.assertEqual((self.calls(), r2["reused"]), (n1, n1))
+
+    def test_non_ready_run_sweeps_nothing(self):
+        """Fix round 1 (I3 ruling): a run that does not end ready (refused before converting, no outfit survived, the
+        ready marker not written) leaves every earlier leftover where it was."""
+        real = importer._rename
+
+        def deny_m(src, dst):
+            if dst == self.M:
+                raise PermissionError(13, "denied", dst)
+            return real(src, dst)
+        rows = [("refused before converting", {}, None, ImportRefused("x.xex", "boom")),
+                ("no outfit survived", {"tin01": ["nosurface"] * 2, "jan01": ["nosurface"] * 2}, None, None),
+                ("ready marker not written", {}, deny_m, None)]
+        for name, plan, rename, derive_error in rows:
+            with self.subTest(name):
+                shutil.rmtree(self.ud)                     # each row starts from its own ground (#1023)
+                os.makedirs(self.ud)
+                with open(self.plan_path, "w", encoding="utf-8") as f:
+                    json.dump(plan, f)
+                self.derive_error = derive_error
+                self.plant_leftovers()
+                with mock.patch.object(importer, "_rename", rename or real):
+                    e = self.refused_fg(self.fn())
+                self.assertEqual(self.present(), self.LEFTOVERS, str(e))
+        self.derive_error = None
+
+    def test_reuse_off_run_removes_store_temps_only(self):
+        """With reuse off for the run (an unreadable input), a ready run still removes the store's .tmp-* folders, but
+        judges no entry stale: the stale-looking entry stays for the next run that can read its inputs."""
+        self.plant_leftovers()
+        os.remove(self.engine_zip)
+        r = self.run_fg(self.fn())
+        self.assertEqual((r["result"], r["reuse"][:5]), ("ready", "off: "))
+        left = self.present()
+        self.assertEqual(left, [rel for rel in self.LEFTOVERS if self.STALE in rel])
+
+    def test_cache_outside_costumes_work_not_swept(self):
+        """A --cache outside costumes_work is not swept (one plain line); the default cache under costumes_work still
+        is."""
+        self.plant_leftovers()
+        outside = os.path.join(self.tmp, "outside-cache")
+        old = put(os.path.join(outside, "editor", "old-1-0badf00d", "import.log"), b"not ours alone")
+        r = self.run_fg(self.fn(), cache=outside)
+        self.assertEqual(r["result"], "ready")
+        self.assertTrue(os.path.isfile(old))
+        self.assertTrue(any(n.startswith("tin01-") for n in os.listdir(os.path.join(outside, "editor"))))
+        self.assertEqual(self.out.getvalue().count("the conversion cache %s lies outside" % outside), 1)
+        self.assertEqual([rel for rel in self.present() if "doa2u-cache" in rel], [])
+
+    def test_sweep_tolerates_a_held_file(self):
+        """Fix round 1 (I3 ruling): a leftover held briefly (two denials) is removed on a retry; one that stays held is
+        one plain warning line, and the run still ends ready with everything else swept."""
+        self.plant_leftovers()
+        brief = self.p("costumes_work", "doa2u-cache", "editor", "aya00-1-deadbeef")
+        held = self.p("costumes_work", "doa2u-cache", "pivot", "jan09-2-cafebabe")
+        real, denied = shutil.rmtree, []
+
+        def rmtree(path, *a, **k):
+            if nc(path) == nc(held) or (nc(path) == nc(brief) and denied.count(brief) < 2):
+                denied.append(brief if nc(path) == nc(brief) else held)
+                raise PermissionError(13, "Access is denied", path)
+            return real(path, *a, **k)
+        with mock.patch.object(reuse, "RENAME_WAIT", 0.0), mock.patch.object(reuse.shutil, "rmtree", rmtree):
+            r = self.run_fg(self.fn())
+        self.assertEqual(r["result"], "ready")
+        self.assertEqual(denied.count(brief), 2 if os.name == "nt" else 1)
+        if os.name == "nt":
+            self.assertFalse(os.path.exists(brief))
+        self.assertTrue(os.path.isdir(held))
+        self.assertEqual(self.present(), [rel for rel in self.LEFTOVERS if "jan09-2-cafebabe" in rel])
+        self.assertEqual(self.out.getvalue().count("warning: %s could not be removed" % held), 1)
+        self.assertEqual(r["swept"]["failed"], 1)
 
 
 if __name__ == "__main__":

@@ -53,8 +53,9 @@ from_game (the --from-game mode, run by DOA4 itself; one-pick spec 4.3 and 11, p
   - conversion reuse (one-pick Task 2, reuse.py): the key inputs are read once (reuse_context; one unreadable input
     turns reuse off for the run), both convert calls get reuse=, so a conversion whose key has a verified entry in
     <ud>/costumes_work/doa2u-reuse is not run again, and each stored attempt is cleaned to its outputs; after the plans
-    folder, the stored attempt folders are removed. The report gains reuse (the store, or "off: <why>"), reused (the
-    count served from the store) and attempts_removed.
+    folder, sweep() empties the conversion cache but for each route's conversion-report.json and prunes the store to
+    this run's keys (fix round 1, I3). The report gains reuse (the store, or "off: <why>"), reused (the count served
+    from the store) and swept ({removed, failed}).
 progress (the --progress flag passes emit): a callable given one `@` line at a time (UTF-8, one line each):
   @phase <checking|templates|converting|planning|writing|ready>
   @progress <done> <total>         total = the jobs of both convert calls (editor + pivot); done rises 0..total
@@ -251,7 +252,7 @@ class _Run:
         self.from_game, self.progress = from_game, progress
         self.machine = machine or convert.machine
         self.fail_path, self.versions, self.plans_removed = None, None, None
-        self.reuse_state, self.attempts_removed = None, None
+        self.reuse_state, self.swept = None, None
         self.ud = os.path.abspath(user_data)
         self.engine, self.game, self.doa2u = engine_dir, game_dir, doa2u_dir
         self.work = os.path.join(self.ud, "costumes_work")
@@ -459,7 +460,7 @@ class _Run:
         root = os.path.join(self.work, REUSE_DIR)
         try:
             version = int(load_data("version.json")["conversion_version"])
-            engine = reuse.engine_hashes(self.engine)
+            engine = {"_internal": reuse.engine_fingerprint(self.engine)}   # after the templates are derived
             pins = reuse.input_pins(self.xbe, self.game, sources.resolve_doa2u_folder(self.doa2u))
         except (OSError, ValueError, KeyError, TypeError, ImportRefused) as e:
             why = "%s: %s" % (e.filename, e.strerror) if isinstance(e, OSError) and e.filename else str(e)
@@ -649,8 +650,8 @@ class _Run:
             self.write_ready()
             self.step = "removing the plans folder"
             self.remove_plans()
-            self.step = "removing the stored attempt folders"
-            self.remove_attempts()
+            self.step = "sweeping the conversion cache and the reuse store"
+            self.sweep()
         else:
             self.step = "swapping the library in"
             self.swap()
@@ -676,28 +677,45 @@ class _Run:
             self.plans_removed = False
             self.say("warning: the plans folder %s could not be removed (%s)" % (self.plans_folder, e))
 
-    def remove_attempts(self):
-        """R3 / spec 4.7c: once the library is written, every converted attempt folder of a stored conversion goes (it
-        holds only Task 0's KEEP files, whose copies are in the store). Failed attempts, conversions that were not
-        stored and the conversion reports stay. A failure is a warning."""
-        removed = 0
-        for route in sorted(self.reports):
-            for e in self.reports[route]["recipes"]:
-                if not e.get("stored") or e.get("reused"):
-                    continue
-                for run in e.get("runs", []):
-                    folder = run.get("folder")
-                    if run.get("reason") is not None or not folder or not os.path.isdir(folder):
-                        continue
-                    if not _inside(folder, self.cache) or os.path.normcase(os.path.abspath(folder)) == \
-                            os.path.normcase(os.path.abspath(self.cache)):
-                        continue
-                    try:
-                        shutil.rmtree(folder)
-                        removed += 1
-                    except OSError as x:
-                        self.say("warning: the attempt folder %s could not be removed (%s)" % (folder, x))
-        self.attempts_removed = removed
+    def sweep(self):
+        """Spec 4.7c, fix round 1's I3 ruling (amends R3); run only at the end of a ready --from-game run (after M):
+        - the conversion cache (the default <ud>/costumes_work/doa2u-cache, and this run's cache when it lies inside
+          costumes_work): everything except each route folder's conversion-report.json, this run's failed attempts
+          and earlier runs' leftovers included (the import report keeps each failure's reason);
+        - the reuse store: every .tmp-* folder, and, when reuse was on this run, every entry whose key this run neither
+          used nor created (the store holds only the current set; with reuse off nothing there is judged stale);
+        - each removal retries a brief hold (reuse.remove_path); one that still fails is one plain warning line and
+          never fails the run. A --cache outside costumes_work is not swept (one plain line): it is not ours alone."""
+        roots = []
+        for root in (os.path.join(self.work, "doa2u-cache"), self.cache):
+            if _inside(root, self.work) and os.path.isdir(root) and \
+                    os.path.normcase(os.path.abspath(root)) not in [os.path.normcase(os.path.abspath(r)) for r in roots]:
+                roots.append(root)
+        if not _inside(self.cache, self.work):
+            self.say("the conversion cache %s lies outside %s: not swept" % (self.cache, self.work))
+        targets = []
+        for root in roots:
+            for name in sorted(os.listdir(root)):
+                path = os.path.join(root, name)
+                if name in split.ROUTES and os.path.isdir(path) and not os.path.islink(path):
+                    targets += [os.path.join(path, n) for n in sorted(os.listdir(path)) if n != "conversion-report.json"]
+                else:
+                    targets.append(path)
+        store = os.path.join(self.work, REUSE_DIR)
+        if os.path.isdir(store):
+            used = {e["key"] for r in self.reports.values() for e in r["recipes"] if e.get("reused") or e.get("stored")}
+            reuse_on = self.reuse_state == store
+            targets += [os.path.join(store, n) for n in sorted(os.listdir(store))
+                        if n.startswith(".tmp-") or (reuse_on and n not in used)]
+        removed = failed = 0
+        for path in targets:
+            try:
+                reuse.remove_path(path)
+                removed += 1
+            except OSError as x:
+                failed += 1
+                self.say("warning: %s could not be removed (%s)" % (path, x))
+        self.swept = {"removed": removed, "failed": failed}
 
     def reused_count(self):
         return sum(1 for r in self.reports.values() for e in r["recipes"] if e.get("reused"))
@@ -756,7 +774,7 @@ class _Run:
         if self.from_game:
             report.update(result=READY, from_game=True, folder=self.N, ready_marker=self.M, versions=self.versions,
                           plans_removed=self.plans_removed, reuse=self.reuse_state, reused=self.reused_count(),
-                          attempts_removed=self.attempts_removed)
+                          swept=self.swept)
         report["seconds"] = round(time.monotonic() - self.started, 1)
         path, error = self.write_report(report)
         report["report_write_error"] = error
