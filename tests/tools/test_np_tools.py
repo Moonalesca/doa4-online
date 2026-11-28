@@ -7132,6 +7132,31 @@ def test_rp_pair_online(root):
           f"rp_pair online --diag: refused before anything: exit {code}\n{out}")
 
 
+def test_rp_pair_online_board_test(root):
+    # M1 B3 Task 7 (R349): the board test switch DOA4_RPO_BOARD_TEST (src/retail/rp_live.cpp Install, read from the
+    # environment under DOA4_RP=online, R334) is one of the caller's settings --rp online passes to the copy (RPO_PASS), its
+    # value byte for byte (the colon of "delay:3000" kept), recorded in command.txt; under --server-run-dir none of the
+    # caller's RPO_PASS values reaches the copy, this one included (the local server's settings only).
+    code, out, runs = rp_run(root, "bt", "1 quit\n", "--solo", "--rp", "online", DOA4_RPO_BOARD_TEST="delay:3000")
+    v = rp_verdict(runs, "bt")
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair board test: the run is ok: exit {code}\n{v}\n{out}")
+    got = {k[4:]: val for k, val in rp_report(runs, "bt", 1).items() if k.startswith("env DOA4_RP")}
+    check(got == {"DOA4_RP": "online", "DOA4_RPO_BOARD_TEST": "delay:3000"},
+          f"rp_pair board test: the copy got DOA4_RP=online and DOA4_RPO_BOARD_TEST=delay:3000 only: {got}")
+    cmdtxt = rp_text(os.path.join(runs, "bt_1", "command.txt"))
+    check("DOA4_RPO_BOARD_TEST=delay:3000\n" in cmdtxt, f"rp_pair board test: command.txt records it: {cmdtxt!r}")
+    (code, out, runs), d = rp_srv_run(root, "bs", "1 quit\n", "--solo", "--rp", "online", "--server-counts-wait", "5",
+                                      DOA4_RPO_BOARD_TEST="fail")
+    v = rp_verdict(runs, "bs")
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair board test, local server: the run is ok: exit {code}\n{v}\n{out}")
+    rep = rp_report(runs, "bs", 1)
+    check(bool(rep) and "env DOA4_RPO_SERVER" in rep and "env DOA4_RPO_BOARD_TEST" not in rep,
+          f"rp_pair board test, local server: the copy reported its settings, DOA4_RPO_BOARD_TEST not among them: {sorted(rep)}")
+    cmdtxt = rp_text(os.path.join(runs, "bs_1", "command.txt"))
+    check(cmdtxt != "" and "DOA4_RPO_BOARD_TEST" not in cmdtxt,
+          f"rp_pair board test, local server: command.txt holds no DOA4_RPO_BOARD_TEST: {cmdtxt!r}")
+
+
 # Real online Task 18 (R177-R192): the local server mode. The driver runs its SERVER_TOOL (tools/rpo_server.py) as
 # `<python> -I SERVER_TOOL start|stop --run-dir D ...`; these checks replace it with the stand-in fake_rpo_server.py
 # (which binds no port and starts no server) through RP_SERVER_SEAM, the way RP_SEAM replaces the driver's attributes.
@@ -7188,7 +7213,7 @@ def rp_srv_gone(pids, wait=5.0):
 
 def test_rp_pair_server_env(root):
     # R177, R185 (item 2): --rp online with D: each copy gets DOA4_RP=online, DOA4_RPO_SERVER=127.0.0.1:7400, DOA4_RPO_KEY =
-    # D/server.pub's text after the start, DOA4_RPO_ALLOW_PRIVATE=1, and none of the caller's five DOA4_RPO_* values; the
+    # D/server.pub's text after the start, DOA4_RPO_ALLOW_PRIVATE=1, and none of the caller's RPO_PASS values; the
     # server is started once (--build m1-dev, no delay) and stopped once, its output in NAME_server.txt, its log copied
     caller_key = "ab" * 32
     (code, out, runs), d = rp_srv_run(root, "se", "both quit\n", "--rp", "online", "--server-counts-wait", "10",

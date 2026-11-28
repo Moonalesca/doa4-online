@@ -52,7 +52,8 @@ exe, minimized without activation; the run has no session quit frame, so a copy 
 ends it.
 Under --rp online (real online Task 12) a copy gets DOA4_RP=online and no DOA4_RP_INDEX, _NAME or _DIR (the game ignores
 them under online); without --server-run-dir the caller's DOA4_RPO_SERVER, DOA4_RPO_KEY, DOA4_RPO_UDP_PORT,
-DOA4_RPO_ALLOW_PRIVATE and DOA4_RPO_BLOCK_DIRECT are handed on when set (they are DOA4_ variables, removed otherwise).
+DOA4_RPO_ALLOW_PRIVATE, DOA4_RPO_BLOCK_DIRECT and DOA4_RPO_BOARD_TEST (the board test switch, M1 B3) are handed on
+when set (they are DOA4_ variables, removed otherwise).
 Its rpo.log is <run>/ud/online/rpo.log (its own user data root). Its online identity is <run>/ud/online/identity: a save
 without one makes its own at the first start, but a save copied from an earlier online run carries it, and two copies
 started from such saves sign in as one player (the server replaces the older sign-in). So under --rp online a pair whose
@@ -78,7 +79,7 @@ after the copies:
     private key server.key is written into D; the driver refuses such a D before anything too, review T5). The go
     binary that builds the server is D4RO_GO when set, else go on PATH.
   - under --rp online each copy then gets DOA4_RPO_SERVER=127.0.0.1:7400, DOA4_RPO_KEY=<D/server.pub's text> and
-    DOA4_RPO_ALLOW_PRIVATE=1, and none of the caller's five DOA4_RPO_* values (command.txt records what it got); without
+    DOA4_RPO_ALLOW_PRIVATE=1, and none of the caller's DOA4_RPO_* values (command.txt records what it got); without
     --rp the copies get no DOA4_RP* value at all (a plain run beside a running server).
   - the server is a member of the driver's job (a driver that is killed takes it with it). At the end the copies are
     ended first, leaving the server alone; then the driver waits up to --server-counts-wait seconds (default 75; the

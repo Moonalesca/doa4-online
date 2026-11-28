@@ -121,7 +121,10 @@ SWITCH_PROBLEMS = ("[doa4][RP] switch refused: ", "[doa4][RP] live_calls.log not
                    "[doa4][RP] rpo.log not opened: ", "[doa4][RP] DOA4_RP=online refused in a session process")
 # Real online Task 12: under --rp online a copy gets DOA4_RP=online and, from the caller's environment (which REMOVED_ENV
 # otherwise keeps from the copies), these settings when set (src/retail/rp_switch.h); no DOA4_RP_INDEX, _NAME or _DIR.
-RPO_PASS = ("DOA4_RPO_SERVER", "DOA4_RPO_KEY", "DOA4_RPO_UDP_PORT", "DOA4_RPO_ALLOW_PRIVATE", "DOA4_RPO_BLOCK_DIRECT")
+# M1 B3 Task 7 (R349): also the board test switch DOA4_RPO_BOARD_TEST (src/retail/rp_live.cpp Install reads it from the
+# environment under DOA4_RP=online, R334; rpo_live.h SetBoardTest). Under --server-run-dir none of these is passed.
+RPO_PASS = ("DOA4_RPO_SERVER", "DOA4_RPO_KEY", "DOA4_RPO_UDP_PORT", "DOA4_RPO_ALLOW_PRIVATE", "DOA4_RPO_BLOCK_DIRECT",
+            "DOA4_RPO_BOARD_TEST")
 # The mode line, printed once live_calls.log is open: "[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered" or
 # "[doa4][RP] DOA4_RP=on: copy <i> name <NAME> dir <dir> ping <ms> poke <frame|none> stats <keep|empty> answers <file|none>".
 MODE_PREFIX = "[doa4][RP] DOA4_RP="
