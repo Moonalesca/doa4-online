@@ -582,6 +582,116 @@ static void listen_guard_pad_route() {
   }
 }
 
+// Fix 1 (I2): the slot whose press closed the menu stays neutral to the guest until its buttons are all up (bounded).
+static bool HoldsOnly(const CloseHold& h, int slot) {
+  bool ok = true;
+  for (int s = -1; s <= 4; ++s) ok = ok && (h.Holds(s) == (s == slot));
+  return ok;
+}
+static bool HoldsNone(const CloseHold& h) { return HoldsOnly(h, 99); }
+
+static void close_hold_i2() {
+  CHECK(kCloseHoldTicks == 120);  // 120 polls of 16 ms: about 2 s
+  {  // A on Close: held at the close -> neutral; still held -> neutral; released -> live
+    CloseHold h;
+    CHECK(HoldsNone(h));
+    h.Start(CloseBy::kPad, 0, kABit);
+    CHECK(HoldsOnly(h, 0));
+    h.Step(0, PadRead::kOk, kABit);
+    CHECK(HoldsOnly(h, 0));
+    h.Step(0, PadRead::kOk, kABit | kUpBit);  // another button joins: still held
+    CHECK(HoldsOnly(h, 0));
+    h.Step(0, PadRead::kOk, kUpBit);  // A up, the D-pad still down: not ALL up yet
+    CHECK(HoldsOnly(h, 0));
+    h.Step(0, PadRead::kOk, 0);  // all up
+    CHECK(HoldsNone(h));
+    h.Step(0, PadRead::kOk, kABit);  // a later press is the player's own: live
+    CHECK(HoldsNone(h));
+  }
+  {  // the press already released when the close runs: live at once
+    CloseHold h;
+    h.Start(CloseBy::kPad, 2, 0);
+    CHECK(HoldsNone(h));
+  }
+  {  // a close by the keyboard or the mouse holds nothing, whatever a pad holds
+    CloseHold h;
+    h.Start(CloseBy::kKeyboardOrMouse, 0, kABit);
+    CHECK(HoldsNone(h));
+    h.Start(CloseBy::kKeyboardOrMouse, std::nullopt, kABit);
+    CHECK(HoldsNone(h));
+  }
+  {  // no slot, or one out of 0-3: nothing held
+    CloseHold h;
+    h.Start(CloseBy::kPad, std::nullopt, kABit);
+    CHECK(HoldsNone(h));
+    h.Start(CloseBy::kPad, -1, kABit);
+    CHECK(HoldsNone(h));
+    h.Start(CloseBy::kPad, 4, kABit);
+    CHECK(HoldsNone(h));
+    h.Start(CloseBy::kPad, 3, kBBit);  // the last slot is a slot
+    CHECK(HoldsOnly(h, 3));
+  }
+  {  // the bound: still neutral after kCloseHoldTicks - 1 polls with the button held, live at the kCloseHoldTicks-th
+    CloseHold h;
+    h.Start(CloseBy::kPad, 1, kABit);
+    for (int i = 0; i < kCloseHoldTicks - 1; ++i) h.Step(1, PadRead::kOk, kABit);
+    CHECK(HoldsOnly(h, 1));
+    h.Step(1, PadRead::kOk, kABit);
+    CHECK(HoldsNone(h));
+  }
+  {  // busy reads keep the hold and count toward the bound
+    CloseHold h;
+    h.Start(CloseBy::kPad, 1, kABit);
+    h.Step(1, PadRead::kBusy, 0);
+    CHECK(HoldsOnly(h, 1));
+    for (int i = 0; i < kCloseHoldTicks - 2; ++i) h.Step(1, PadRead::kBusy, 0);
+    CHECK(HoldsOnly(h, 1));
+    h.Step(1, PadRead::kBusy, 0);
+    CHECK(HoldsNone(h));
+  }
+  {  // the pad unplugged: live (nothing of it reaches the guest anyway)
+    CloseHold h;
+    h.Start(CloseBy::kPad, 0, kABit);
+    h.Step(0, PadRead::kGone, kABit);
+    CHECK(HoldsNone(h));
+  }
+  {  // another slot's polls neither end nor count toward the hold
+    CloseHold h;
+    h.Start(CloseBy::kPad, 0, kABit);
+    for (int i = 0; i < kCloseHoldTicks + 5; ++i) h.Step(1, PadRead::kOk, 0);
+    CHECK(HoldsOnly(h, 0));
+    h.Step(2, PadRead::kGone, 0);
+    CHECK(HoldsOnly(h, 0));
+  }
+  {  // the Guide button counts as a button (a Guide close holds until Guide is up too)
+    CloseHold h;
+    h.Start(CloseBy::kPad, 0, kGuideBit);
+    CHECK(HoldsOnly(h, 0));
+    h.Step(0, PadRead::kOk, kGuideBit);
+    CHECK(HoldsOnly(h, 0));
+    h.Step(0, PadRead::kOk, 0);
+    CHECK(HoldsNone(h));
+  }
+  {  // a new close replaces the hold, and its bound counts from the new close
+    CloseHold h;
+    h.Start(CloseBy::kPad, 0, kABit);
+    for (int i = 0; i < 100; ++i) h.Step(0, PadRead::kOk, kABit);
+    h.Start(CloseBy::kPad, 0, kABit);
+    for (int i = 0; i < kCloseHoldTicks - 1; ++i) h.Step(0, PadRead::kOk, kABit);
+    CHECK(HoldsOnly(h, 0));
+    h.Start(CloseBy::kPad, 2, kXBit);
+    CHECK(HoldsOnly(h, 2));
+    h.Start(CloseBy::kKeyboardOrMouse, 2, kXBit);
+    CHECK(HoldsNone(h));
+  }
+  {  // Clear (the menu opens again)
+    CloseHold h;
+    h.Start(CloseBy::kPad, 0, kABit);
+    h.Clear();
+    CHECK(HoldsNone(h));
+  }
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);  // every FAIL line is out before any crash
   std::printf("pad_menu_host_test: start\n");
@@ -610,6 +720,7 @@ int main() {
   schedule_jumps();
   listen_guard_escape_route();
   listen_guard_pad_route();
+  close_hold_i2();
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

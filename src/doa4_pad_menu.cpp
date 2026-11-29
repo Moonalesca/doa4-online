@@ -154,4 +154,16 @@ TestGuideStep TestGuideSchedule::Step(int32_t frame) {
   return out;
 }
 
+void CloseHold::Start(CloseBy by, std::optional<int> slot, uint16_t buttons) {
+  on_ = by == CloseBy::kPad && slot && *slot >= 0 && *slot < 4 && buttons != 0;
+  slot_ = on_ ? *slot : -1;
+  ticks_ = 0;
+}
+
+void CloseHold::Step(int slot, PadRead read, uint16_t buttons) {
+  if (!on_ || slot != slot_) return;
+  ++ticks_;
+  if (read == PadRead::kGone || (read == PadRead::kOk && buttons == 0) || ticks_ >= kCloseHoldTicks) on_ = false;
+}
+
 }  // namespace doa4::pad_menu

@@ -139,4 +139,29 @@ class TestGuideSchedule {
   int toggles_ = 0;  // toggles given so far (0, 1 or 2)
 };
 
+// Fix 1 (I2): a pad press that closes the menu (A on Close or on any control that closes it, the Guide button) is
+// still down when the menu goes, and the guest would see it as a fresh press. The slot whose press closed the menu
+// stays neutral to the guest (every button, trigger and stick zero) until all of that slot's buttons are up, at most
+// kCloseHoldTicks pad polls (the app's 16 ms PadTick: about 2 s). A close by the keyboard or the mouse holds nothing.
+// One hold at a time: a new close replaces it. UI thread; the app publishes Holds(slot) to the guest's input reads.
+constexpr int kCloseHoldTicks = 120;
+enum class CloseBy { kKeyboardOrMouse, kPad };
+enum class PadRead { kOk, kBusy, kGone };  // GetRawState: X_ERROR_SUCCESS, X_ERROR_BUSY, anything else (unplugged)
+class CloseHold {
+ public:
+  // At the close. `slot`: the pad whose press closed the menu (0-3; else nothing is held); `buttons`: its raw buttons
+  // then (0: nothing held, the guest sees the pad live at once).
+  void Start(CloseBy by, std::optional<int> slot, uint16_t buttons);
+  // One pad poll of `slot`: a read of the held slot with no button down, a lost pad, or the bound ends the hold; a busy
+  // read keeps it (and counts toward the bound). Other slots are ignored.
+  void Step(int slot, PadRead read, uint16_t buttons);
+  bool Holds(int slot) const { return on_ && slot == slot_; }
+  void Clear() { on_ = false; }
+
+ private:
+  bool on_ = false;
+  int slot_ = -1;
+  int ticks_ = 0;
+};
+
 }  // namespace doa4::pad_menu
