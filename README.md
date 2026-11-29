@@ -88,7 +88,7 @@ Both players need the **same** release: the online handshake compares the compil
 different builds refuse each other. The releases are built by GitHub Actions and published as
 pre-releases named `alpha-v<x.y.z>` on
 [the Releases page](https://github.com/Dwreckgg/doa4-online/releases). A release holds the game's exe
-and its two DLLs, never game data. `SHA256SUMS.txt` (in the zip and on the page) holds the SHA-256 of
+and its two DLLs (the zip also RecompLauncher's `recomplauncher.json`), never game data. `SHA256SUMS.txt` (in the zip and on the page) holds the SHA-256 of
 the three files.
 
 **Firewall (both players):** the first time you **Host or Join**, Windows asks whether to allow the game

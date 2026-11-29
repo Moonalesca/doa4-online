@@ -311,6 +311,11 @@ def test_stage_recomplauncher_json(root):
         check(doc.get("format") == 1 and type(doc.get("format")) is int, f"stage: {RL_JSON} has format 1: {doc.get('format')!r}")
         extra = sorted(set(doc) - RL_SCHEMA_KEYS)
         check(extra == [], f"stage: {RL_JSON} has only the schema's top-level keys; unknown: {extra}")
+        # issue #27 (RL39 I1): the launcher backs up exactly the player's saves, the backups and the settings; never
+        # the colour costumes (made from the player's game files, remade at the next start)
+        want_saves = ["{documents}/dead_or_alive_4/B13EBABEBABEBABE", "{documents}/dead_or_alive_4/doa4_save_backups",
+                      "{install}/dead_or_alive_4.toml"]
+        check(doc.get("saves") == want_saves, f"stage: {RL_JSON} saves is exactly {want_saves}: {doc.get('saves')!r}")
         program = (doc.get("start") or {}).get("program") or [None]
         check(program[0] in GAME_FILES, f"stage: {RL_JSON} start.program[0] {program[0]!r} is one of {GAME_FILES}")
     # every name our own updater fetches (updater::kFiles) and SHA256SUMS.txt stay loose staged files
