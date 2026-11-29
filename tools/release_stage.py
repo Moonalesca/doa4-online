@@ -24,7 +24,8 @@ the doa2u/ tree (tools/doa2u_stage.py's output) as <staging>/doa2u/ and, in the 
 lists every tree file after the three, as "doa2u/<path>" in bytewise path order. Refused besides: a report
 (tools/game_bytes_check.py) whose verdict is not pass, whose game side is empty or under 1 GiB (--min-game-bytes,
 tests only) or lacks one of default.xex, chrtwo.afs, datadvd.afs (base names, any case), whose third-party list is not tools/doa2u_third_party.json or whose third_party files are not pinned
-there by (path, size, sha256), whose (path, size, sha256) list is not the tree's as it is now
+there by (path, size, sha256) (a container member <file>!<member>: its tree file, or the member itself by the
+report's members entry, OP-SDD41), whose (path, size, sha256) list is not the tree's as it is now
 (a file changed, added, removed or renamed after the check), or that lies inside the tree; a tree file named *.xex,
 *.afs, *.sfd or *.dat, or one of the nine derived template names (doa2u_stage.template_names(), any case), or under a
 __pycache__ folder; a tree without engine/_internal/python/python.exe; a link in
@@ -146,6 +147,7 @@ def check_doa2u(tree, report, min_game_bytes=MIN_GAME_BYTES):
         stats = rep.get("stats", {})
         third = [e["path"] for e in rep.get("third_party", [])]
         third_list = rep.get("third_party_list")
+        members = {e["path"]: (e["path"], int(e["size"]), str(e["sha256"])) for e in rep.get("members", [])}
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise Refused(f"--doa2u-check {report}: not a readable game-bytes check report ({e})")
     if verdict != "pass":
@@ -161,8 +163,10 @@ def check_doa2u(tree, report, min_game_bytes=MIN_GAME_BYTES):
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise Refused(f"{THIRD_PARTY_LIST}: not a readable third-party list ({e})")
     by_path = {p: (p, s, h) for p, s, h in checked}  # JSON sizes are ints; anything else is simply not pinned
-    # a container member (<file>!<member>, OP-SDD39) is third-party through its tree file's pin
-    unpinned = sorted(p for p in third if by_path.get(p.split("!", 1)[0]) not in pinned)
+    # a container member (<file>!<member>, OP-SDD39) is third-party through its tree file's pin, or through its own
+    # member pin (OP-SDD41): its (path, size, sha256) as the report's members list gives them
+    unpinned = sorted(p for p in third if by_path.get(p.split("!", 1)[0]) not in pinned
+                      and ("!" not in p or members.get(p) not in pinned))
     if unpinned:
         raise Refused(f"--doa2u-check {report}: third_party files not pinned as checked in {THIRD_PARTY_LIST}: "
                       f"{unpinned[:10]}")

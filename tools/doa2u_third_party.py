@@ -10,6 +10,18 @@ fixed text. A native binary no row matches is not proposed (it stays checked) an
 sizes, SHA-256 hashes and source names only, never bytes of any file. game_bytes_check.py skips a listed file only
 while its size and hash equal the entry, and the pin never proves that the file came from upstream.
 
+Member pins (OP-SDD41): every packaged file that is a .NET single-file bundle (found by game_bytes_check's own bundle
+reader, whatever its name) has its own *.deps.json member read; in its RID-specific target(s) (a target name with a
+'/', such as ".NETCoreApp,Version=v8.0/win-x64"), every "runtime" and "native" asset of a package whose key starts
+with one of RUNTIME_PACKS (the NETCore and WindowsDesktop runtime packs) is proposed as <file>!<member> with the
+member's own (inflated) size and SHA-256, source "Microsoft .NET runtime pack <package key> (MIT)", when an entry of
+the bundle has exactly that name (the deps.json's '\\' read as '/'). Never any other package (the app's own project
+package, reference packages, NuGet packages), never a "resources" asset, never a member the deps.json does not list
+(satellite resources, the json files): those stay checked. A bundle that cannot be read, with no deps.json member
+(or more than one), or whose deps.json does not parse gives no member pins, and says why (the members stay checked:
+fail closed). A listed asset absent from the bundle, listed by two packages, or named by two bundle entries is
+printed, not proposed. Member pins follow the file pins in the list.
+
 Exit 0 = written, 2 = a usage or read error (--out must not exist).
 """
 import argparse
@@ -21,8 +33,11 @@ import sys
 
 sys.dont_write_bytecode = True  # the import below must not leave tools/__pycache__ in the tree
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's folder off the path
-from game_bytes_check import ALLOW_LIST, walk  # noqa: E402
+from game_bytes_check import (ALLOW_LIST, ContainerError, container_kind, may_be_container,  # noqa: E402
+                              net_bundle_members, walk)
 
+# OP-SDD41: the package key prefixes of the Microsoft runtime packs a self-contained .NET bundle carries
+RUNTIME_PACKS = ("runtimepack.Microsoft.NETCore.App.Runtime.", "runtimepack.Microsoft.WindowsDesktop.App.Runtime.")
 NATIVE = (".dll", ".pyd", ".exe", ".lib")
 ROOTS = ("engine/_internal/python/", "engine/_internal/native/")
 SP = "engine/_internal/python/Lib/site-packages/"
@@ -102,6 +117,70 @@ def version_of(tree, rels, row):
     return fixed
 
 
+def bundle_member_pins(rel, data):
+    """(entries, notes) for one packaged file (OP-SDD41): when it is a .NET single-file bundle (the gate's own reader
+    decides, never the name), the member pins of the runtime and native assets its own deps.json lists, in its
+    RID-specific target(s), under a package whose key starts with one of RUNTIME_PACKS, matched to the bundle's entry
+    names exactly; notes: [line] of what was not proposed and why. Not a bundle: ([], [])."""
+    if container_kind(rel, data) != ".NET bundle":
+        return [], []
+    try:
+        members = list(net_bundle_members(data))
+    except ContainerError as e:
+        return [], [f"no member pins for {rel}: the bundle cannot be read ({e})"]
+    count = {}
+    for name, _b in members:
+        count[name] = count.get(name, 0) + 1
+    deps = [(name, b) for name, b in members if "/" not in name and name.endswith(".deps.json")]
+    if len(deps) != 1:
+        return [], [f"no member pins for {rel}: " + ("no deps.json member" if not deps else
+                                                       f"{len(deps)} deps.json members {[n for n, _ in deps]}")]
+    try:
+        targets = json.loads(deps[0][1].decode("utf-8-sig"))["targets"]
+        listed = {}  # asset name -> package key, in the deps.json's order
+        for tname, target in targets.items():
+            if "/" not in tname:  # the RID-specific targets only (".NETCoreApp,Version=v8.0/win-x64")
+                continue
+            for pkg, info in target.items():
+                if not pkg.startswith(RUNTIME_PACKS):
+                    continue
+                for kind in ("runtime", "native"):
+                    for asset in (info.get(kind) or {}):
+                        listed.setdefault(asset.replace(chr(92), "/"), set()).add(pkg)
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        return [], [f"no member pins for {rel}: its deps.json member {deps[0][0]} does not parse ({e!r})"]
+    body = dict(members)
+    entries, notes = [], []
+    for asset, pkgs in listed.items():
+        if len(pkgs) != 1:
+            notes.append(f"not proposed {rel}!{asset}: listed by {len(pkgs)} packages {sorted(pkgs)}")
+        elif asset not in body:
+            notes.append(f"not proposed {rel}!{asset}: listed by {next(iter(pkgs))} but not in the bundle")
+        elif count[asset] != 1:
+            notes.append(f"not proposed {rel}!{asset}: {count[asset]} bundle entries of that name")
+        else:
+            b = body[asset]
+            entries.append({"path": f"{rel}!{asset}", "size": len(b), "sha256": hashlib.sha256(b).hexdigest(),
+                            "source": f"Microsoft .NET runtime pack {next(iter(pkgs))} (MIT)"})
+    return entries, notes
+
+
+def propose_members(tree, rels):
+    """(entries, notes) of bundle_member_pins over every packaged file whose first bytes may make it a container."""
+    entries, notes = [], []
+    for rel in rels:
+        path = os.path.join(tree, *rel.split("/"))
+        with open(path, "rb") as f:
+            head = f.read(4)
+            if not may_be_container(rel, head):
+                continue
+            data = head + f.read()
+        e, n = bundle_member_pins(rel, data)
+        entries += e
+        notes += n
+    return entries, notes
+
+
 def propose(tree):
     """(entries, not_proposed): the proposed list, and [(path, reason)] of every native binary not proposed."""
     rels = walk(tree, None)
@@ -137,11 +216,13 @@ def main(argv=None):
         if not os.path.isdir(a.tree):
             raise UsageError(f"{a.tree}: not a folder")
         entries, skipped = propose(a.tree)
-        doc = {"comment": ("Pinned third-party native binaries of the doa2u/ tree (tools/doa2u_third_party.py). "
-                           "Paths, sizes, SHA-256 and source names only. A pin skips the game-bytes check of a file "
-                           "by its hash; it does not prove the file came from upstream (the user checks that "
-                           "before publication)."),
-               "files": entries}
+        members, member_notes = propose_members(a.tree, walk(a.tree, None))
+        doc = {"comment": ("Pinned third-party native binaries of the doa2u/ tree (tools/doa2u_third_party.py), and "
+                           "the Microsoft .NET runtime-pack members of its .NET single-file bundle as "
+                           "<file>!<member>. Paths, sizes, SHA-256 and source names only. A pin skips the "
+                           "game-bytes check of a file or member by its hash; it does not prove the file came from "
+                           "upstream (the user checks that before publication)."),
+               "files": entries + members}
         tmp = a.out + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             json.dump(doc, f, indent=1)
@@ -154,7 +235,12 @@ def main(argv=None):
         print(f"proposed {e['path']}: {e['source']}", flush=True)
     for rel, why in skipped:
         print(f"not proposed {rel}: {why}", flush=True)
-    print(f"doa2u_third_party: {len(entries)} proposed, {len(skipped)} native binaries not proposed", flush=True)
+    for e in members:
+        print(f"proposed member {e['path']}: {e['source']}", flush=True)
+    for line in member_notes:
+        print(line, flush=True)
+    print(f"doa2u_third_party: {len(entries)} proposed, {len(members)} member pins proposed, {len(skipped)} native "
+          f"binaries not proposed", flush=True)
     return 0
 
 

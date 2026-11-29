@@ -38,17 +38,26 @@ Two searches, per packaged file:
   header offset: every entry, compressed or stored, by the manifest of format 1, 2 or 6). A container of one of these
   kinds that cannot be read (truncated, malformed, a bundle format or zip method this check does not read, a member
   that does not inflate) refuses by name, its reason in "container_error": it fails closed. Members are listed under
-  "members" (path, size, sha256), never under "files". A member takes its tree file's class: a member of an
-  allow-listed file or of a file pinned as third-party is reported there (with the pin's source), not refused; a
-  container that cannot be read refuses whatever its class. Other compressed forms (bzip2, xz, 7z, cab, PNG's zlib
-  streams, a zip appended to another file) are slid as stored bytes only.
+  "members" (path, size, sha256: of the member's own inflated bytes), never under "files". A member takes its tree
+  file's class: a member of an allow-listed file or of a file pinned as third-party is reported there (with the pin's
+  source), not refused; a container that cannot be read refuses whatever its class. Other compressed forms (bzip2,
+  xz, 7z, cab, PNG's zlib streams, a zip appended to another file) are slid as stored bytes only.
+- Member pins (OP-SDD41): a third-party list entry whose path is <tree path>!<member> (the member's name exactly as
+  listed under "members") pins that member alone. When the member's own size and SHA-256 equal the entry, the member
+  is third-party with the entry's source whatever its tree file's class, and is listed under "third_party" as a
+  pinned file is; but a member of an ALLOW_LIST file stays allow-listed (the allow-list wins). A member pin whose size
+  or hash differs is named in the notes ("pin mismatch: <path>!<member>") and the member keeps its tree file's class
+  (checked like any member). A member pin covers neither its bundle's other members nor members nested inside it
+  (each of those is classed by its own member pin or its tree file). The editor exe's bundled Microsoft .NET runtime
+  is pinned this way (tools/doa2u_third_party.py proposes the members its own deps.json lists), while the exe itself
+  and its other members (the editor authors' code) stay checked.
 
 Adjacent confirmed windows merge into runs (packaged offset, length, game file, game offset). A packaged file at one
 of the eight ALLOW_LIST paths (the editor authors' own builds and data, OP-SDD12) is reported with its run count and
 matched byte total. A packaged file whose path, size and SHA-256 equal an entry of the pinned third-party list
 (tools/doa2u_third_party.json, OP-SDD18 (b)) is reported under "third_party" with its source the same way; a listed
 path whose size or hash differs is checked like any file and named in the notes ("pin mismatch: <path>"); a listed
-path absent from the tree is named too ("pin unused: <path>"). A hit in
+path that is neither a tree file nor a member present is named too ("pin unused: <path>"). A hit in
 any other file refuses. A refused file lists every run; allow-listed and third-party files list the first RUN_CAP
 runs (all are counted). run_count and matched_bytes are lower bounds: each confirmed window keeps its first
 MATCHES_KEPT game places, so a run can split where its continuation was not kept. The report (--out, JSON, never
@@ -208,12 +217,13 @@ ACCEPTED_NAMES = tuple(sorted(set(ACCEPTED_WINDOWS.values()) | {CRC32_NAME, ZLIB
                                                                  KANA_NAME}))
 # OP-SDD18 (b): the pinned third-party list (tools/doa2u_third_party.py proposes it); --third-party is for tests only
 THIRD_PARTY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "doa2u_third_party.json")
-PIN_NOTE = ("a third-party pin skips a file by its size and SHA-256; it does not prove the file came from upstream "
-            "(that check is the user's, before publication)")
+PIN_NOTE = ("a third-party pin skips a file, or a container member pinned as <file>!<member>, by its size and "
+            "SHA-256; it does not prove the file came from upstream (that check is the user's, before publication)")
 CONTAINER_NOTE = ("zip members, gzip content and .NET single-file bundle entries are inflated and checked as files, "
-                  "named <container>!<member> and listed under members; a member takes its tree file's class "
-                  "(allow-listed or pinned: reported there when it holds a hit); a container that cannot be read "
-                  "refuses (container_error)")
+                  "named <container>!<member> and listed under members with their own size and sha256; a member "
+                  "takes its tree file's class (allow-listed or pinned: reported there when it holds a hit) unless a "
+                  "member pin <file>!<member> matches it (third-party with the pin's source; the allow-list still "
+                  "wins); a container that cannot be read refuses (container_error)")
 
 
 class UsageError(Exception):
@@ -707,7 +717,7 @@ class Check:
         cand = {}  # h -> [(item index, pos, sha256 digest)]
         self.files = []    # the tree's files: the listing release_stage.py compares
         self.members = []  # container members, as <container>!<member>
-        self.items = []    # (name, tree file index) of every unit slid: a tree file, then its members
+        self.items = []    # (name, tree file index, size, sha256) of every unit slid: a tree file, then its members
         self.container_errors = []  # (tree file index, container name, reason)
         self.whole = {}  # item index -> [game names]
         for fi, rel in enumerate(self.rels):
@@ -733,7 +743,7 @@ class Check:
                     st["container_members"] += 1
                     st["container_member_bytes"] += len(unit)
                 ii = len(self.items)
-                self.items.append((name, fi))
+                self.items.append((name, fi, len(unit), digest))
                 if unit and digest in game_digests:  # an empty file holds no bytes and is not compared
                     self.whole[ii] = list(game_digests[digest])
                 if len(unit) < CHUNK:
@@ -790,7 +800,7 @@ class Check:
                 mismatched.append(e["path"])
                 pin = None
             klass.append(("allow", None) if e["path"] in ALLOW_LIST else ("pin", pin) if pin is not None else (None, None))
-        for fi, (name, tree_index) in enumerate(self.items):
+        for fi, (name, tree_index, size, digest) in enumerate(self.items):
             runs = []
             covered = 0
             last_end = -1
@@ -816,12 +826,19 @@ class Check:
             entry = {"path": name, "whole_file": whole, "run_count": len(runs), "matched_bytes": covered,
                      "runs": runs}
             how, pin = klass[tree_index]
+            listed = name == self.files[tree_index]["path"]  # a tree file is always listed; a member when it holds a hit
+            mpin = None if listed else self.pins.get(name)
+            if mpin is not None:  # OP-SDD41: a member pin, by the member's own (inflated) size and SHA-256
+                if (mpin["size"], mpin["sha256"]) != (size, digest):
+                    mismatched.append(name)  # the member keeps its tree file's class
+                elif how != "allow":  # the allow-list wins over a member pin
+                    how, pin, listed = "pin", mpin, True  # whatever its tree file's class; listed as a pinned file is
             if how == "allow":
-                if name == self.files[tree_index]["path"] or whole or runs:  # a member is listed when it holds a hit
+                if listed or whole or runs:
                     entry["runs"] = runs[:RUN_CAP]
                     allowed.append(entry)
             elif how == "pin":
-                if name == self.files[tree_index]["path"] or whole or runs:
+                if listed or whole or runs:
                     entry["runs"] = runs[:RUN_CAP]
                     third.append({"path": name, "source": pin["source"], **{k: v for k, v in entry.items()
                                                                              if k != "path"}})
@@ -836,9 +853,10 @@ class Check:
                   f"{MATCHES_KEPT} game places, so a run can split where its continuation was not kept"),
                  ("packaged_low_info_<reason> count filter candidates dropped as low-information, not the tree's "
                   "low-information windows (a window the filter never raised is not counted)"),
-                 PIN_NOTE, CONTAINER_NOTE] + [f"pin mismatch: {p}" for p in mismatched]
-        in_tree = {e["path"] for e in self.files}
-        notes += [f"pin unused: {p}" for p in sorted(self.pins) if p not in in_tree]  # R2-3
+                 PIN_NOTE, CONTAINER_NOTE] + [f"pin mismatch: {p}" for p in dict.fromkeys(mismatched)]
+        # R2-3, OP-SDD41: a pin naming neither a tree file nor a member present is unused
+        present = {e["path"] for e in self.files} | {e["path"] for e in self.members}
+        notes += [f"pin unused: {p}" for p in sorted(self.pins) if p not in present]
         return {"verdict": "refused" if refused else "pass", "notes": notes, "tree": self.tree, "files": self.files,
                 "members": self.members, "refused": refused, "allow_listed": allowed, "third_party": third,
                 "third_party_list": self.pins_path, "game": self.game_report,

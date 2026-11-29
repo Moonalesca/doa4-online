@@ -1448,6 +1448,107 @@ def test_gbc_containers_pinned(root):
           f"check: a container whose pin mismatches has its members checked: exit {code}\n{text}")
 
 
+def pin_file(root, name, entries):
+    """A third-party list at root/name holding entries [(path, size, sha256 hex, source)] as given (a size or hash
+    that is not the bytes' own can be written); returns its path."""
+    p = os.path.join(root, name)
+    write(p, json.dumps({"files": [{"path": a, "size": s, "sha256": h, "source": src} for a, s, h, src in entries]})
+          .encode("utf-8"))
+    return p
+
+
+def test_gbc_member_pins(root):
+    # OP-SDD41: a list entry <tree path>!<member> pins that member by its own (inflated) size and SHA-256: a matching
+    # member pin classes the member third-party with the entry's source whatever its tree file's class (the allow-list
+    # still wins); a member pin whose size or hash differs is a "pin mismatch" and the member is checked; a member pin
+    # naming no member present is "pin unused"; file pins keep their meaning
+    G = rnd("MPG", 8192)
+    g = os.path.join(root, "game", "g.bin")
+    write(g, G)
+    ng = os.path.normpath(g)
+    rt = b"runtime text " * 100 + rnd("mr0", 21) + G[1024:1280] + rnd("mr1", 30)  # 256 game bytes at member 1321
+    own = b"editor code " * 50 + rnd("mo", 40)
+    xp = "engine/DOA4CharacterEditor.exe"
+    mp, op = xp + "!System.Rt.dll", xp + "!Own.dll"
+    exe = net_bundle([("System.Rt.dll", rt, True), ("Own.dll", own, True)])
+    check(G[1024:1088] not in exe and G[1216:1280] not in exe,
+          "check, member pins: precondition: the planted window is not stored as raw bytes in the bundle")
+    tree = os.path.join(root, "tree")
+    put_tree(tree, {**base_tree(), xp: exe})
+    ms = "Microsoft .NET runtime pack runtimepack.Microsoft.NETCore.App.Runtime.win-x64/8.0.27 (MIT)"
+    # row 1: no pin: the member holding game bytes refuses by name
+    code, text, rep = gbc(root, tree, [g], pins=[], name="r1.json")
+    check(code == 1 and sorted(by_path(rep, "refused")) == [mp] and runs_of(by_path(rep, "refused").get(mp))
+          == [(1321, 256, ng, 1024)], f"check, member pins: row 1, no pin: the member refuses: exit {code} "
+          f"{sorted(by_path(rep, 'refused'))}\n{text}")
+    mem = {e.get("path"): e for e in rep.get("members", [])}
+    check(mem.get(mp, {}).get("size") == len(rt) and mem.get(mp, {}).get("sha256") == hashlib.sha256(rt).hexdigest()
+          and set(mem.get(mp, {})) == {"path", "size", "sha256"},
+          f"check, member pins: the report's members carry each member's inflated size and SHA-256: {mem.get(mp)}")
+    # row 2: a matching member pin: third-party with the entry's source, its runs reported; the tree passes
+    code, text, rep = gbc(root, tree, [g], pins=[(mp, rt, ms)], name="r2.json")
+    tp = by_path(rep, "third_party")
+    e = tp.get(mp) or {}
+    notes = rep.get("notes", [])
+    check(code == 0 and rep.get("verdict") == "pass" and rep.get("refused") == [] and sorted(tp) == [mp]
+          and e.get("source") == ms and runs_of(e) == [(1321, 256, ng, 1024)] and e.get("matched_bytes") == 256,
+          f"check, member pins: row 2, a matching member pin: third-party with its source, pass: exit {code} {tp}\n{text}")
+    check(not any(n.startswith(("pin mismatch: ", "pin unused: ")) for n in notes),
+          f"check, member pins: row 2, a used matching member pin is neither a mismatch nor unused: {notes}")
+    # row 2b: a matching member pin on a member with no hit is listed under third_party all the same, as a pinned
+    # file is (an unpinned member is listed only when it holds a hit)
+    code, text, rep = gbc(root, tree, [g], pins=[(mp, rt, ms), (op, own, "Editor 1.0")], name="r2b.json")
+    tp = by_path(rep, "third_party")
+    check(code == 0 and sorted(tp) == sorted([mp, op]) and tp.get(op, {}).get("run_count") == 0
+          and tp.get(op, {}).get("source") == "Editor 1.0",
+          f"check, member pins: row 2b, a member pin on a clean member is listed under third_party: exit {code} {tp}\n{text}")
+    # row 3: a member pin of another hash (same size), and one of another size (same hash): pin mismatch, refused
+    for i, (size, digest) in enumerate(((len(rt), hashlib.sha256(rt + b"x").hexdigest()),
+                                        (len(rt) + 1, hashlib.sha256(rt).hexdigest()))):
+        lp = pin_file(root, f"r3_{i}.pins.json", [(mp, size, digest, ms)])
+        code, text, rep = gbc(root, tree, [g], "--third-party", lp, name=f"r3_{i}.json")
+        notes = rep.get("notes", [])
+        check(code == 1 and sorted(by_path(rep, "refused")) == [mp] and by_path(rep, "third_party") == {}
+              and notes.count(f"pin mismatch: {mp}") == 1 and not any(n.startswith("pin unused: ") for n in notes)
+              and f"pin mismatch: {mp}" in text,
+              f"check, member pins: row 3.{i}, a member pin whose {('hash', 'size')[i]} differs: refused, noted as a "
+              f"mismatch once (not unused): exit {code} {sorted(by_path(rep, 'refused'))} {notes}\n{text}")
+    # row 4: member pins naming no member present (an absent member of a present file, a member of an absent file)
+    gone, absent = xp + "!Gone.dll", "engine/absent.exe!A.dll"
+    code, text, rep = gbc(root, tree, [g], pins=[(mp, rt, ms), (gone, b"g" * 9, ms), (absent, b"a" * 9, ms)],
+                          name="r4.json")
+    unused = sorted(n for n in rep.get("notes", []) if n.startswith("pin unused: "))
+    check(code == 0 and unused == sorted([f"pin unused: {gone}", f"pin unused: {absent}"]),
+          f"check, member pins: row 4, a member pin naming no member present is unused (and only those): exit {code} "
+          f"{unused}\n{text}")
+    # row 5: a file pin on the bundle keeps its meaning (its members take its class and source); a member pin beside
+    # it takes precedence for its member
+    code, text, rep = gbc(root, tree, [g], pins=[(xp, exe, "Editor 1.0")], name="r5a.json")
+    tp = by_path(rep, "third_party")
+    check(code == 0 and sorted(tp) == [xp, mp] and tp.get(mp, {}).get("source") == "Editor 1.0"
+          and tp.get(xp, {}).get("source") == "Editor 1.0",
+          f"check, member pins: row 5a, a file pin alone: the member is third-party through the file: exit {code} {tp}\n{text}")
+    code, text, rep = gbc(root, tree, [g], pins=[(xp, exe, "Editor 1.0"), (mp, rt, ms)], name="r5b.json")
+    tp = by_path(rep, "third_party")
+    check(code == 0 and sorted(tp) == [xp, mp] and tp.get(mp, {}).get("source") == ms,
+          f"check, member pins: row 5b, a member pin beside a file pin: the member's own source: exit {code} {tp}\n{text}")
+    # row 6: under an allow-listed file the allow-list wins: the member is reported allow-listed, not third-party
+    al = "engine/_internal/native/rexruntime.dll"
+    put_tree(os.path.join(root, "tree6"), {**base_tree(), al: exe})
+    code, text, rep = gbc(root, os.path.join(root, "tree6"), [g], pins=[(al + "!System.Rt.dll", rt, ms)], name="r6.json")
+    check(code == 0 and sorted(by_path(rep, "allow_listed")) == [al, al + "!System.Rt.dll"]
+          and by_path(rep, "third_party") == {} and not any(n.startswith("pin ") for n in rep.get("notes", [])),
+          f"check, member pins: row 6, a member pin under an allow-listed file: the allow-list wins: exit {code} "
+          f"{sorted(by_path(rep, 'allow_listed'))} {sorted(by_path(rep, 'third_party'))}\n{text}")
+    # row 7: a member pin covers its member only: another member of the same bundle holding game bytes still refuses
+    exe7 = net_bundle([("System.Rt.dll", rt, True), ("Own.dll", own + G[4096:4352] + b"end", True)])
+    put_tree(os.path.join(root, "tree7"), {**base_tree(), xp: exe7})
+    code, text, rep = gbc(root, os.path.join(root, "tree7"), [g], pins=[(mp, rt, ms)], name="r7.json")
+    check(code == 1 and sorted(by_path(rep, "refused")) == [op] and sorted(by_path(rep, "third_party")) == [mp],
+          f"check, member pins: row 7, a member pin does not cover its bundle's other members: exit {code} "
+          f"{sorted(by_path(rep, 'refused'))}\n{text}")
+
+
 def test_doa2u_third_party_helper(root):
     sp = "engine/_internal/python/Lib/site-packages/"
     files = {"engine/DOA4CharacterEditor.exe": rnd("ex", 90), "engine/_internal/python/python.exe": rnd("py", 80),
@@ -1489,10 +1590,82 @@ def test_doa2u_third_party_helper(root):
     # R2-4: every path of the committed list is matched by exactly one source rule, so the helper still proposes them
     h = load("doa2u_third_party")
     listed = json.loads(read(os.path.join(TOOLS, "doa2u_third_party.json")).decode("utf-8"))["files"]
-    unmatched = [e["path"] for e in listed if len([r for r in h.SOURCES if re.fullmatch(r[1], e["path"])]) != 1]
-    check(len(listed) == 75 and unmatched == [], f"third-party helper: each of the 75 committed paths matches one rule: {unmatched}")
+    file_pins = [e for e in listed if "!" not in e["path"]]
+    unmatched = [e["path"] for e in file_pins if len([r for r in h.SOURCES if re.fullmatch(r[1], e["path"])]) != 1]
+    check(len(file_pins) == 75 and unmatched == [], f"third-party helper: each of the 75 committed paths matches one rule: {unmatched}")
+    # OP-SDD41: the committed member pins are the editor bundle's 224 runtime-pack assets (165 NETCore, 59
+    # WindowsDesktop), each sourced by its pack
+    member_pins = [e for e in listed if "!" in e["path"]]
+    packs = {}
+    for e in member_pins:
+        packs[e["source"]] = packs.get(e["source"], 0) + 1
+    want_packs = {f"Microsoft .NET runtime pack runtimepack.Microsoft.{p}.App.Runtime.win-x64/8.0.27 (MIT)": n
+                  for p, n in (("NETCore", 165), ("WindowsDesktop", 59))}
+    check(len(member_pins) == 224 and packs == want_packs
+          and all(e["path"].startswith("engine/DOA4CharacterEditor.exe!") for e in member_pins),
+          f"third-party helper: the committed list's member pins are the editor's 224 runtime-pack assets: "
+          f"{len(member_pins)} {packs}")
     code, text = run(THIRD_PARTY_HELPER, "--tree", tree, "--out", out)
     check(code == 2, f"third-party helper: an existing --out is exit 2: exit {code}\n{text}")
+
+
+def deps_json(targets):
+    return json.dumps({"runtimeTarget": {"name": ".NETCoreApp,Version=v8.0/win-x64", "signature": ""},
+                       "targets": targets, "libraries": {}}).encode("utf-8")
+
+
+def test_doa2u_third_party_member_pins(root):
+    # OP-SDD41: for a .NET single-file bundle (found by the gate's reader, never by name) the helper proposes exactly
+    # the runtime and native assets its own deps.json lists, in its RID-specific target, under the NETCore and
+    # WindowsDesktop runtime packs and present in the bundle: <file>!<member> with the member's own size and SHA-256
+    nc, wd = ("runtimepack.Microsoft.NETCore.App.Runtime.win-x64/8.0.27",
+              "runtimepack.Microsoft.WindowsDesktop.App.Runtime.win-x64/8.0.27")
+    rt, nat = b"netcore runtime " * 40 + rnd("prt", 30), rnd("pnat", 700)
+    rid = {"App/1.0.0": {"dependencies": {"Ref.Core": "1.0.0"}, "runtime": {"App.dll": {}}},
+           nc: {"runtime": {"System.Rt.dll": {"assemblyVersion": "8.0.0.0"}, "System.Absent.dll": {}}},
+           wd: {"runtime": {}, "native": {"D3DNative_cor3.dll": {"fileVersion": "10.0"}},
+                "resources": {"cs/Win.resources.dll": {"locale": "cs"}}},
+           "runtimepack.Microsoft.AspNetCore.App.Runtime.win-x64/8.0.27": {"runtime": {"Asp.dll": {}}},
+           "Microsoft.Extensions.Thing/8.0.0": {"runtime": {"Microsoft.Extensions.Thing.dll": {}}},
+           "Ref.Core/1.0.0": {"runtime": {"Ref.Core.dll": {}}}}
+    deps = deps_json({".NETCoreApp,Version=v8.0": {nc: {"runtime": {"NonRid.dll": {}}}},
+                      ".NETCoreApp,Version=v8.0/win-x64": rid})
+    entries = [("App.deps.json", deps, True), ("App.runtimeconfig.json", b'{"runtimeOptions": {}}', False),
+               ("App.dll", rnd("papp", 300), True), ("System.Rt.dll", rt, True), ("D3DNative_cor3.dll", nat, False),
+               ("cs/Win.resources.dll", rnd("psat", 90), True), ("Ref.Core.dll", rnd("pref", 80), True),
+               ("Unlisted.dll", rnd("punl", 70), True), ("NonRid.dll", rnd("pnr", 60), True),
+               ("Microsoft.Extensions.Thing.dll", rnd("pmx", 50), True), ("Asp.dll", rnd("pasp", 40), True)]
+    xp, hp, bp = "engine/DOA4CharacterEditor.exe", "engine/tools/helper.dat", "engine/tools/bad.bin"
+    tp2 = "engine/tools/two.exe"  # two deps.json members: which one is the bundle's own is not decided, so none
+    files = {xp: net_bundle(entries), "engine/_internal/python/python.exe": rnd("pp", 80),
+             hp: net_bundle([("System.Rt.dll", rt, True)]),  # a bundle with no deps.json, named like no exe
+             bp: net_bundle([("Bad.deps.json", b"{not json", False), ("System.Rt.dll", rt, True)]),
+             tp2: net_bundle([("A.deps.json", deps, True), ("B.deps.json", deps, True), ("System.Rt.dll", rt, True)]),
+             "engine/plain.exe": b"MZ" + rnd("plain", 400)}
+    tree = os.path.join(root, "doa2u")
+    put_tree(tree, files)
+    out = os.path.join(root, "list.json")
+    code, text = run(THIRD_PARTY_HELPER, "--tree", tree, "--out", out)
+    got = json.loads(read(out).decode("utf-8")).get("files", []) if os.path.isfile(out) else []
+    members = {e.get("path"): e for e in got if "!" in e.get("path", "")}
+    want = {xp + "!System.Rt.dll": (rt, f"Microsoft .NET runtime pack {nc} (MIT)"),
+            xp + "!D3DNative_cor3.dll": (nat, f"Microsoft .NET runtime pack {wd} (MIT)")}
+    check(code == 0 and sorted(members) == sorted(want),
+          f"third-party helper, member pins: exactly the two runtime-pack assets are proposed: exit {code} "
+          f"{sorted(members)}\n{text}")
+    check(all(members.get(p, {}).get("source") == s and members.get(p, {}).get("size") == len(b)
+              and members.get(p, {}).get("sha256") == hashlib.sha256(b).hexdigest()
+              and set(members.get(p, {})) == {"path", "size", "sha256", "source"} for p, (b, s) in want.items()),
+          f"third-party helper, member pins: each is the member's own (inflated) size and SHA-256 with its pack: {members}")
+    check(sorted(e.get("path") for e in got if "!" not in e.get("path", "")) == ["engine/_internal/python/python.exe"],
+          f"third-party helper, member pins: the file pins are unchanged beside them: {[e.get('path') for e in got]}")
+    for line in (f"not proposed {xp}!System.Absent.dll: listed by {nc} but not in the bundle",
+                 f"no member pins for {hp}: no deps.json member",
+                 f"no member pins for {bp}: its deps.json member Bad.deps.json does not parse",
+                 f"no member pins for {tp2}: 2 deps.json members"):
+        check(line in text, f"third-party helper, member pins: printed: {line!r}\n{text}")
+    check("doa2u_third_party: 1 proposed, 2 member pins proposed" in text,
+          f"third-party helper, member pins: the summary counts the member pins:\n{text}")
 
 
 # ---- release_stage.py --doa2u -------------------------------------------------------------------------------------
@@ -1643,6 +1816,42 @@ def test_stage_doa2u_third_party_print(root):
           f"{sorted(by_path(rep, 'third_party'))}, stage {code}\n{ctext}\n{text}")
     check(code2 == 1 and "not pinned" in text2 and "zeta.bin!x" in text2 and staged_names(out2) == [],
           f"stage --doa2u: a member of an unpinned file listed as third-party refuses: exit {code2}\n{text2}")
+
+
+def test_stage_doa2u_member_pin(root):
+    # OP-SDD41: a third_party member <file>!<member> stages through its own member pin, matched on the report's
+    # members list (path, size, sha256), when its tree file is not pinned; without that pin, or with a pin of other
+    # bytes, it refuses naming the member
+    build = make_build(root, decoys=False)
+    gs = rnd("gameside", 5000)  # check_tree's game side (game_side(): its default.xex)
+    xp = "engine/DOA4CharacterEditor.exe"
+    mp = xp + "!System.Rt.dll"
+    rt = b"runtime text " * 100 + gs[1000:1200] + b"tail"
+    exe = net_bundle([("System.Rt.dll", rt, True), ("Own.dll", b"editor code " * 40, True)])
+    tree, _files = doa2u_tree(root, extra={xp: exe})
+    ms = "Microsoft .NET runtime pack runtimepack.Microsoft.NETCore.App.Runtime.win-x64/8.0.27 (MIT)"
+    stage_copy, lp = repo_copy(root, [(mp, rt, ms)])
+    ccode, ctext, rep = gbc(root, tree, game_side(root), "--third-party", lp)
+    rp = os.path.join(root, "check.json")
+    global STAGE
+    saved, STAGE = STAGE, stage_copy
+    try:
+        code, text, out = stage_doa2u(root, build, tree, rp)
+        # the same report, the repository's list without the member pin (path unchanged, so the report's list binds)
+        write(lp, json.dumps({"files": []}).encode("utf-8"))
+        code2, text2, out2 = stage_doa2u(root, build, tree, rp, out_name="out_nopin")
+        # the member pin's path listed with other bytes: not the member as checked
+        write(lp, json.dumps({"files": [{"path": mp, "size": len(rt), "sha256": hashlib.sha256(rt + b"x").hexdigest(),
+                                         "source": ms}]}).encode("utf-8"))
+        code3, text3, out3 = stage_doa2u(root, build, tree, rp, out_name="out_otherpin")
+    finally:
+        STAGE = saved
+    check(ccode == 0 and sorted(by_path(rep, "third_party")) == [mp] and code == 0 and staged_names(out) != [],
+          f"stage --doa2u: a member third-party through its own member pin stages: check {ccode} "
+          f"{sorted(by_path(rep, 'third_party'))}, stage {code}\n{ctext}\n{text}")
+    for c, t, o, what in ((code2, text2, out2, "removed"), (code3, text3, out3, "of other bytes")):
+        check(c == 1 and "not pinned" in t and mp in t and staged_names(o) == [],
+              f"stage --doa2u: the member pin {what}: refused naming the member: exit {c}\n{t}")
 
 
 def test_stage_report_inside_tree_helper(root):
