@@ -442,19 +442,49 @@ REX_HOOK_RAW(sub_82408398) {
   ctx.r3.u64 = mine;
 }
 
-// The character select's RANDOM costume (doa4_random_costume.h): sub_825211D0(r3 = a shuffle bag) deals the bag's next card.
-// At the one call site that draws a RANDOM costume (sub_82523120, return address kDrawReturn, r3 = the costume bag) the card
-// is replaced by a costume drawn evenly from the pool with the game's gameplay generator sub_824061A0; the bag still deals
-// (its state moves as before). There the caller keeps the player's struct in r29 (its count copy row at +8), the character
-// in r30 and the count it read in r31 (all callee-saved, so as they were before the call); after the call it takes
-// r3 % r31, and r3 + 1 % r31 when the other player has the same character and costume. A pool below the count (both
-// players of a mixed session: no swimsuits) is written to r31 as well, so that step stays inside it. Offline, in a session and
-// in a recording or replay alike: main-thread guest work, the same draws on both PCs of a session.
+// The character select's RANDOM picks (doa4_random_costume.h): sub_825211D0(r3 = a shuffle bag) deals the bag's next card.
+// The hook acts at two sites of the resolver sub_82523120 (random_costume::SiteOf: return address AND bag); the bag
+// always still deals (its state moves as before), and every other deal is left alone.
+// - The costume draw (return kDrawReturn, r3 = the costume bag): the card is replaced by a costume drawn evenly from the
+//   pool. There the caller keeps the player's struct in r29 (its count copy row at +8), the character in r30 and the count
+//   it read in r31 (all callee-saved, so as they were before the call); after the call it takes r3 % r31, and
+//   r3 + 1 % r31 when the other player has the same character and costume. A pool below the count (both players of a
+//   mixed session: no swimsuits) is written to r31 as well, so that step stays inside it.
+// - The fighter deal (B2; return kCharacterDrawReturn, r3 = the 24-card character deck): the caller has counted the
+//   pickable roster rows in r31 (zeroed at 0x82523418, counted at 0x82523434-0x82523450, callee-saved) and takes
+//   r3 % r31, which is uneven. In a DOA ONLINE room the card is replaced by an even index in [0, r31); elsewhere it is
+//   kept.
+// Where the draws come from (random_costume::ActionFor): outside DOA ONLINE rooms (offline, DOA4 Online's own netplay, a
+// recording and its replay) the costume takes the game's own draws, the gameplay generator sub_824061A0, which are the
+// same on both PCs of our netplay and in a recording and its replay; the fighter deal is the game's own. In a DOA ONLINE
+// room (rpo::gate::RetailOnly) only the resolving PC runs the resolver and the pick reaches the other PC (pairs b2_pc,
+// b2_pe, the user's log, ledger L22ft), so both the fair fighter and the costume take their draws from the host
+// generator rpo::gate::HostDraw31.
 REX_HOOK_RAW(sub_825211D0) {
+  using doa4::random_costume::DealAction;
+  using doa4::random_costume::DealSite;
   const uint32_t lr = uint32_t(ctx.lr);
   const uint32_t bag = ctx.r3.u32;
   __imp__sub_825211D0(ctx, base);
-  if (lr != doa4::random_costume::kDrawReturn || bag != doa4::random_costume::kCostumeBag) return;
+  const DealSite site = doa4::random_costume::SiteOf(lr, bag);
+  if (site == DealSite::kNone) return;
+  const bool retail_only = doa4::rpo::gate::RetailOnly();  // read once: both branches use this value
+  const DealAction action = doa4::random_costume::ActionFor(site, retail_only);
+  if (action == DealAction::kKeep) return;
+  if (action == DealAction::kFairCharacter) {
+    const uint32_t pickable = ctx.r31.u32;
+    const uint32_t card = ctx.r3.u32;
+    const uint32_t index = doa4::random_costume::FairCharacterIndex(pickable, doa4::rpo::gate::HostDraw31);
+    ctx.r3.u64 = index;
+    static std::atomic<int> s_fair_logged{0};
+    if (s_fair_logged.fetch_add(1) < 32)
+      REXLOG_INFO("[doa4][RANDOM] fair fighter: player row {} (loop player {}) deck card {} -> pickable index {} of {}, "
+                  "card % pickable would be {} (DOA ONLINE: host roll, thread {})",
+                  uint32_t(base[ctx.r29.u32 + 8]), ctx.r28.u32, card, index, pickable,
+                  pickable != 0 ? card % pickable : 0u, rex::thread::current_thread_system_id());
+    return;
+  }
+  const bool host_draws = action == DealAction::kCostumeHostDraws;
   const uint32_t count = ctx.r31.u32;
   const uint32_t character = ctx.r30.u32 & 0xFF;
   const uint32_t row = base[ctx.r29.u32 + 8];
@@ -468,15 +498,20 @@ REX_HOOK_RAW(sub_825211D0) {
   // Real online Task 21 (R255): in a DOA ONLINE room the pool is the count cut to the image's own maximum, at least 1
   // (never random_costume::Pool's suits_off branch: Extras boxes and colours raise the table maximum it starts from);
   // elsewhere as before.
-  const bool retail_only = doa4::rpo::gate::RetailOnly();
   const uint32_t pool = retail_only ? doa4::rpo::gate::RandomPool(uint8_t(character), count, RetailMaxOrNone())
                                     : doa4::random_costume::Pool(count, table_max, suits, suits_off);
-  const uint64_t saved_lr = ctx.lr;
-  const uint32_t costume = doa4::random_costume::UniformBelow(pool, [&] {
-    sub_824061A0(ctx, base);  // the gameplay Mersenne Twister 0x833F7600: 31 bits in r3
-    return ctx.r3.u32;
-  });
-  ctx.lr = saved_lr;
+  uint32_t costume = 0;
+  if (host_draws) {
+    // B2: a DOA ONLINE room: the host generator (only this PC resolves the pick)
+    costume = doa4::random_costume::UniformBelow(pool, doa4::rpo::gate::HostDraw31);
+  } else {
+    const uint64_t saved_lr = ctx.lr;
+    costume = doa4::random_costume::UniformBelow(pool, [&] {
+      sub_824061A0(ctx, base);  // the gameplay Mersenne Twister 0x833F7600: 31 bits in r3
+      return ctx.r3.u32;
+    });
+    ctx.lr = saved_lr;
+  }
   if (pool != count) ctx.r31.u64 = pool;
   ctx.r3.u64 = costume;
   static std::atomic<int> s_logged{0};
@@ -484,7 +519,7 @@ REX_HOOK_RAW(sub_825211D0) {
     REXLOG_INFO("[doa4][RANDOM] player row {} (loop player {}) charId {:#x}: costume #{} of a pool of {} (count {}, holders {}{}{})",
                 row, ctx.r28.u32, character, costume + 1, pool, count,
                 holders ? std::to_string(*holders) : std::string("-"), suits_off ? ", mixed session: no swimsuits" : "",
-                retail_only ? ", DOA ONLINE: retail only" : "");
+                host_draws ? ", DOA ONLINE: retail only, host roll" : "");
 }
 
 REX_HOOK_RAW(sub_82528190) {
