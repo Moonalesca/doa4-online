@@ -15,6 +15,7 @@
 #include <array>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -354,5 +355,14 @@ bool MxcsrControlDiffers(uint32_t a, uint32_t b);
 // (record / replay) and, in an online session, only when DOA4_NP_TEST_DIR is set: a player's environment cannot
 // change a session's determinism layer.
 bool SwitchesAllowed(bool online, bool test_dir);
+
+// ---- Task 9b: DOA4_NP_TEST_LOCAL_PAD_FROM=<F> (test dir only; Ruling HK54) ----
+// The switch's raw text as a frame: decimal digits only (no sign, no space, no other character) whose value fits in
+// uint32 (leading zeros allowed). Anything else, the empty text included, is nullopt: the switch is off.
+std::optional<uint32_t> ParseLocalPadFrom(std::string_view text);
+// True when frame f's local pad comes from the device (read_local_pad) by this switch: the session plays a local script,
+// the switch holds a frame and f is at or after it. The script's events still fire on such frames (the caller keeps
+// calling InputQueue::Next); without a local script the switch decides nothing (that session reads the device anyway).
+bool LocalPadFromDevice(bool has_local_script, const std::optional<uint32_t>& from, uint32_t f);
 
 }  // namespace doa4::np

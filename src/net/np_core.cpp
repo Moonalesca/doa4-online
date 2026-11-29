@@ -694,4 +694,19 @@ bool MxcsrControlDiffers(uint32_t a, uint32_t b) { return ((a ^ b) & 0xFFC0) != 
 
 bool SwitchesAllowed(bool online, bool test_dir) { return !online || test_dir; }
 
+std::optional<uint32_t> ParseLocalPadFrom(std::string_view text) {
+  if (text.empty()) return std::nullopt;
+  uint64_t value = 0;
+  for (const char c : text) {
+    if (c < '0' || c > '9') return std::nullopt;  // no sign, no space (strtoul takes both), no other character
+    value = value * 10 + uint64_t(c - '0');
+    if (value > 0xFFFFFFFFull) return std::nullopt;  // checked every digit, so value never passes uint64 either
+  }
+  return uint32_t(value);
+}
+
+bool LocalPadFromDevice(bool has_local_script, const std::optional<uint32_t>& from, uint32_t f) {
+  return has_local_script && from.has_value() && f >= *from;
+}
+
 }  // namespace doa4::np

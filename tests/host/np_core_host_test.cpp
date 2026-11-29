@@ -1356,7 +1356,45 @@ static void TestFightGateEverySession() {
   }
 }
 
+// Task 9b (Ruling HK54): DOA4_NP_TEST_LOCAL_PAD_FROM=<F>. The parse takes decimal digits only, fitting uint32; the
+// decision is "local script AND switch on AND f >= F".
+static void TestLocalPadFrom() {
+  std::printf("-- TestLocalPadFrom\n");
+  // the parse: off
+  CHECK(!ParseLocalPadFrom("").has_value());                      // unset / empty
+  CHECK(!ParseLocalPadFrom("-1").has_value());                    // a sign (strtoul would wrap it to 4294967295)
+  CHECK(!ParseLocalPadFrom("+5").has_value());                    // a plus sign (strtoul would take it)
+  CHECK(!ParseLocalPadFrom("12a").has_value());                   // trailing letters (strtoul would give 12)
+  CHECK(!ParseLocalPadFrom(" 5").has_value());                    // leading space (strtoul would skip it)
+  CHECK(!ParseLocalPadFrom("5 ").has_value());                    // trailing space
+  CHECK(!ParseLocalPadFrom("0x10").has_value());                  // hex
+  CHECK(!ParseLocalPadFrom("4294967296").has_value());            // UINT32_MAX + 1
+  CHECK(!ParseLocalPadFrom("99999999999999999999").has_value());  // past uint64 too
+  // the parse: a frame
+  CHECK(ParseLocalPadFrom("3394") == std::optional<uint32_t>(3394u));
+  CHECK(ParseLocalPadFrom("0") == std::optional<uint32_t>(0u));  // valid: the device from the first frame
+  CHECK(ParseLocalPadFrom("00003394") == std::optional<uint32_t>(3394u));
+  CHECK(ParseLocalPadFrom("4294967295") == std::optional<uint32_t>(4294967295u));  // UINT32_MAX itself fits
+  // the decision at F - 1, F, F + 1
+  const std::optional<uint32_t> from = 3394u;
+  CHECK(!LocalPadFromDevice(true, from, 3393));  // F - 1: the script's pad
+  CHECK(LocalPadFromDevice(true, from, 3394));   // F: the device
+  CHECK(LocalPadFromDevice(true, from, 3395));   // F + 1: the device
+  CHECK(LocalPadFromDevice(true, from, 6994));   // the script's quit frame: still the device
+  CHECK(!LocalPadFromDevice(true, from, 0));
+  CHECK(LocalPadFromDevice(true, std::optional<uint32_t>(0u), 0));  // F = 0: from the first frame
+  // no local script: never "device" by this switch
+  CHECK(!LocalPadFromDevice(false, from, 3394));
+  CHECK(!LocalPadFromDevice(false, from, 3395));
+  CHECK(!LocalPadFromDevice(false, std::optional<uint32_t>(0u), 0));
+  // switch off: never "device"
+  CHECK(!LocalPadFromDevice(true, std::nullopt, 0));
+  CHECK(!LocalPadFromDevice(true, std::nullopt, 3394));
+  CHECK(!LocalPadFromDevice(true, std::nullopt, 4294967295u));
+}
+
 int main() {
+  TestLocalPadFrom();
   TestMixedMasksOnlyWhenMixed();
   TestSceneResync();
   TestSceneResyncLock();

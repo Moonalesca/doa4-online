@@ -238,6 +238,10 @@ struct State {
   // mixed into every checksum handed to the other PC (exec::WithWorkerMode).
   int workers_mode = 0;
   bool local_script = false;
+  // Task 9b (Ruling HK54): DOA4_NP_TEST_LOCAL_PAD_FROM (test dir only), read once in StartOnline; nullopt = off. Set only
+  // when a local script is loaded (np_core.h LocalPadFromDevice).
+  std::optional<uint32_t> local_pad_from;
+  bool local_pad_device_logged = false;  // the "local pad from the device at frame" line is written once
   std::unique_ptr<gekko::Session> gk;
   std::unique_ptr<exec::Executor> ex;
   std::unique_ptr<live::Session> live;
@@ -1567,6 +1571,19 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
   if (s.local_script) {
     const FrameInput in = s.queue.Next(f, &fired);
     local = in.pad[s.slot];
+    // Task 9b (HK54, test dir only): from frame F the pad comes from the device as in the scriptless branch below
+    // (neutral when there is no reader or it returns false); the script's events fired above still act below.
+    if (LocalPadFromDevice(s.local_script, s.local_pad_from, f)) {
+      local = Pad{};
+      if (s.host.read_local_pad) {
+        Pad p;
+        if (s.host.read_local_pad(&p)) local = p;
+      }
+      if (!s.local_pad_device_logged) {
+        s.local_pad_device_logged = true;
+        Log("test: local pad from the device at frame " + std::to_string(f));
+      }
+    }
   } else if (s.host.read_local_pad) {
     Pad p;
     if (s.host.read_local_pad(&p)) local = p;
@@ -2046,6 +2063,22 @@ void StartOnline(Host host) {
       s.local_script = true;
       Log("local script " + path + ": " + std::to_string(script.frames.size()) + " frames, column " +
           std::to_string(s.slot));
+    }
+  }
+  // Task 9b (Ruling HK54): DOA4_NP_TEST_LOCAL_PAD_FROM=<F> (test dir only). Set but empty counts as a refused value.
+  constexpr const char* kLocalPadFrom = "DOA4_NP_TEST_LOCAL_PAD_FROM";
+  if (g_switch_test_dir.load() && std::getenv(kLocalPadFrom) != nullptr) {
+    const std::string raw = TestDirEnv(kLocalPadFrom);
+    const std::optional<uint32_t> from = ParseLocalPadFrom(raw);
+    if (!from) {
+      Log("test: DOA4_NP_TEST_LOCAL_PAD_FROM value \"" + raw +
+          "\" refused (decimal digits that fit in uint32 only): the switch is off");
+    } else if (!s.local_script) {
+      Log("test: DOA4_NP_TEST_LOCAL_PAD_FROM=" + raw +
+          " has no effect: no local script (the local pad comes from the device on every frame)");
+    } else {
+      s.local_pad_from = from;
+      Log("test: local pad from frame " + std::to_string(*from) + " (local script events still fire)");
     }
   }
   s.shot_frames = FrameList(TestDirEnv("DOA4_NP_SHOTS"));
