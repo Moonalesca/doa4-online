@@ -77,6 +77,7 @@
 #include "doa4_photo_service.h"
 #include "doa4_photo_watch.h"
 #include "doa4_update_notice.h"
+#include "doa4_launcher.h"
 #include "doa4_photo_win.h"
 #include "doa4_menu.h"
 #include "doa4_setup_dialog.h"
@@ -729,6 +730,10 @@ class DeadOrAlive4App : public rex::ReXApp {
   }
   void OnPostLoadXexImage() override {
     REXLOG_INFO("[doa4][LIFE] OnPostLoadXexImage: XEX mapped into guest memory");
+    // Issue #27: RecompLauncher (RECOMPLAUNCHER=1) keeps the game up to date itself; the updater reads the same variable
+    // through GameEnv() and refuses every check, and StartUpdateNotice stays off. Read once, before StartNetplaySession.
+    launcher_ = doa4::launcher::Detected(std::getenv("RECOMPLAUNCHER"));
+    if (launcher_) REXLOG_INFO("[doa4][UPDATE] started by RecompLauncher: the game's own update check is off");
     DumpGuestStrings();
     // Before any guest code allocates: keeps fighter data out of low addresses,
     // where the game's relocation test skips tables (Ryu Hayabusa / Brad Wong crash).
@@ -1088,6 +1093,10 @@ class DeadOrAlive4App : public rex::ReXApp {
   // The decision is made here, once (OnPostSetup); the check (updater::CheckOnly: the list only, never a download) runs
   // on its own thread; its answer reaches PollUpdateNotice through update_notice::Post.
   void StartUpdateNotice() {
+    if (launcher_) {  // issue #27: no notice and no check (the cvar's own "off" text is not used here)
+      REXLOG_INFO("[doa4][UPDATE] start-up notice: off (started by RecompLauncher)");
+      return;
+    }
     namespace un = doa4::update_notice;
     std::string running = DOA4_RELEASE_TAG;
     if (const char* t = std::getenv("DOA4_TEST_UPDATE_TAG"); t && *t) {
@@ -2152,6 +2161,7 @@ class DeadOrAlive4App : public rex::ReXApp {
   bool launch_refused_ = false;  // the session start was aborted: no runtime / no module launch (I1, I2)
   // The start-up update notice (Task 15). update_relaunch_*: set once in NetplayAtStart; the rest on the UI thread.
   bool update_relaunch_ = false;        // DOA4_NP_HANDOFF / DOA4_NP_AFTER_SESSION at start-up (R106)
+  bool launcher_ = false;               // RECOMPLAUNCHER=1 at start-up (issue #27): set once in OnPostLoadXexImage
   std::string update_relaunch_env_;     // which of them, for the log line
   std::string update_remembered_;       // the memory file's tag as last read or written ("" = none)
   std::string update_notice_tag_;       // the tag the notice shows ("" = none)

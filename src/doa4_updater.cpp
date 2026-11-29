@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -29,12 +30,13 @@
 #include <utility>
 #include <vector>
 
+#include "doa4_launcher.h"
 #include "net/np_rules.h"
 
 #ifdef DOA4_UPDATER_HOST_TEST
 // tests/host/run_updater_test.bat and run_updater_refusal_test.bat: the release identity CMake gives the game target, as
 // a stand-in (updater_host_test never calls GameEnv; updater_refusal_host_test calls GameEnv() and reads only its
-// may_install, so neither uses them)
+// may_install and launcher, so neither uses them)
 #define DOA4_RELEASE_TAG "dev"
 #define DOA4_RELEASE_REPO "none/none"
 #define DOA4_RELEASE_CHANNEL "alpha"
@@ -543,6 +545,7 @@ Env GameEnv() {
   e.repo = DOA4_RELEASE_REPO;
   e.channel = DOA4_RELEASE_CHANNEL;
   e.current = DOA4_RELEASE_TAG;
+  e.launcher = launcher::Detected(std::getenv("RECOMPLAUNCHER"));  // issue #27: only "1" counts
   return e;
 }
 
@@ -599,6 +602,7 @@ static bool ListAndChoose(const Env& env, Choice* c, Result* r) {
 
 Result CheckAndUpdate(const Request& request, const Env& env) {
   Result r;
+  if (env.launcher) { r.message = launcher::kUpdatesText; return r; }  // issue #27: RecompLauncher updates the game
   if (!env.may_install) { r.message = kNoInstallText; return r; }
   {
     std::lock_guard<std::mutex> lock(g_mu);
@@ -688,6 +692,7 @@ Result CheckAndUpdate(const Request& request, const Env& env) {
 
 Result CheckOnly(const Env& env) {
   Result r;
+  if (env.launcher) { r.message = launcher::kUpdatesText; return r; }  // issue #27: nothing asked, found stays kFailed
   if (g_cancel.load()) {
     r.message = "The update check was stopped: the game is closing";
     return r;

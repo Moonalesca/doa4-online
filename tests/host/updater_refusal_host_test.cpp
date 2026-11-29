@@ -4,7 +4,9 @@
 // (run_updater_refusal_test.bat) and on Linux (the Linux job). The rule's value comes in through Env::may_install and
 // CleanUpAtStart's second argument; each refusal is checked by what it leaves (nothing asked, the folder unchanged, no
 // offer, no latch), and a control with may_install = true installs through the same fake, so the test tells the two
-// rules apart. No network: the HTTP source is a fake; GameEnv() is called only to read its may_install.
+// rules apart. No network: the HTTP source is a fake; GameEnv() is called only to read its may_install and launcher.
+// Issue #27: a game started by RecompLauncher (Env::launcher, from RECOMPLAUNCHER=1) refuses every check before anything
+// else, answering doa4::launcher::kUpdatesText; checks 10L-15. Check 15 sets RECOMPLAUNCHER and puts it back.
 // Files go under <temp>/doa4_updater_refusal_<time stamp>/ and only that folder is removed at the end.
 
 #include <algorithm>
@@ -12,6 +14,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -23,10 +26,12 @@
 #include <thread>
 #include <vector>
 
+#include "../../src/doa4_launcher.h"
 #include "../../src/doa4_updater.h"
 
 namespace fs = std::filesystem;
 namespace up = doa4::updater;
+namespace la = doa4::launcher;
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -312,7 +317,136 @@ static void TestControlThenLatch() {
     CHECK(r.tag.empty());
     CHECK(h.asked.empty());
   }
+  {  // 10L: the same latch; a game started by RecompLauncher (may_install = true) is refused first as well
+    CHECK(up::RestartPending());
+    FakeHttp h;
+    Serve(h);
+    const fs::path d = GameDir("latch_launcher");
+    up::Env env = MakeEnv(h, d, "netplay-v1.0.5");
+    env.may_install = true;
+    env.launcher = true;
+    const up::Result r = up::CheckAndUpdate(up::Request{}, env);
+    CHECK_EQ(r.message, la::kUpdatesText);  // not UpdatedText
+    CHECK(r.tag.empty());
+    CHECK(h.asked.empty());
+  }
   up::ResetForTest();
+}
+
+// ---- 11-14: started by RecompLauncher (issue #27): every check is refused, whatever may_install says ----
+static void TestLauncherRefusal() {
+  CHECK(up::Env{}.launcher == false);  // every construction that does not set it keeps today's behaviour
+  for (const char* current : {"netplay-v1.0.5", "dev"}) {  // 11: a release build, and a self-built game (no offer)
+    up::ResetForTest();
+    FakeHttp h;
+    Serve(h);
+    const fs::path d = GameDir(std::string("launcher_") + (current[0] == 'd' ? "dev" : "release"));
+    const auto d0 = Snapshot(d);
+    up::Env env = MakeEnv(h, d, current);
+    env.may_install = true;
+    env.launcher = true;
+    const up::Result r = up::CheckAndUpdate(up::Request{}, env);
+    CHECK(!r.ok);
+    CHECK_EQ(r.message, la::kUpdatesText);
+    CHECK(r.tag.empty());
+    CHECK_FOUND(r, up::Found::kFailed);
+    CHECK(h.asked.empty());
+    CHECK(!up::OfferPending());
+    up::Request c;  // the confirming press is refused the same way
+    c.confirm = true;
+    CHECK_EQ(up::CheckAndUpdate(c, env).message, la::kUpdatesText);
+    CHECK(h.asked.empty());
+    CHECK(!up::OfferPending());
+    ExpectUnchanged("refused: started by RecompLauncher", d, d0);
+    CHECK(!Exists(d / up::kStagingName));
+    for (int i = 0; i < 3; ++i) CHECK(!Exists(WithSuffix(d, i, ".dev")) && !Exists(WithSuffix(d, i, ".old")));
+  }
+  {  // 12: the launcher refusal answers before the platform refusal
+    up::ResetForTest();
+    FakeHttp h;
+    Serve(h);
+    const fs::path d = GameDir("launcher_no_install");
+    up::Env env = MakeEnv(h, d, "netplay-v1.0.5");
+    env.may_install = false;
+    env.launcher = true;
+    CHECK_EQ(up::CheckAndUpdate(up::Request{}, env).message, la::kUpdatesText);  // not kNoInstallText
+    CHECK(h.asked.empty());
+  }
+  {  // 13: CheckOnly (the start-up notice's check) asks nothing either
+    up::ResetForTest();
+    FakeHttp h;
+    Serve(h);
+    const fs::path d = GameDir("launcher_check_only");
+    const auto d0 = Snapshot(d);
+    up::Env env = MakeEnv(h, d, "netplay-v1.0.5");
+    env.may_install = true;
+    env.launcher = true;
+    const up::Result r = up::CheckOnly(env);
+    CHECK(!r.ok);
+    CHECK_FOUND(r, up::Found::kFailed);
+    CHECK_EQ(r.message, la::kUpdatesText);
+    CHECK(r.tag.empty());
+    CHECK(h.asked.empty());
+    ExpectUnchanged("check only: started by RecompLauncher", d, d0);
+  }
+  {  // 14: through Start, as the Online tab and np_ctl reach it
+    up::ResetForTest();
+    static FakeHttp h;  // static: see TestRefuseThroughStart
+    static std::atomic<bool> done_called{false};
+    static up::Result done_r;
+    static std::mutex mu;
+    Serve(h);
+    const fs::path d = GameDir("launcher_start");
+    const auto d0 = Snapshot(d);
+    up::Env env = MakeEnv(h, d, "netplay-v1.0.5");
+    env.may_install = true;
+    env.launcher = true;
+    up::Request q;
+    q.done = [](const up::Result& r) {
+      std::lock_guard<std::mutex> g(mu);
+      done_r = r;
+      done_called = true;
+    };
+    CHECK(up::Start(q, [env](const up::Request& r) { return up::CheckAndUpdate(r, env); }));
+    CHECK(WaitFor([] { return !up::Busy(); }, 10000));
+    CHECK_EQ(up::Message(), la::kUpdatesText);
+    std::lock_guard<std::mutex> g(mu);
+    CHECK(done_called.load());
+    CHECK_FOUND(done_r, up::Found::kFailed);
+    CHECK(h.asked.empty());
+    ExpectUnchanged("refused through Start: started by RecompLauncher", d, d0);
+    CHECK(!up::RestartPending() && !up::OfferPending());
+  }
+  up::ResetForTest();
+}
+
+// ---- 15: the wiring: GameEnv reads RECOMPLAUNCHER (only "1" counts); the variable is put back as it was ----
+static void SetVar(const char* value) {  // nullptr: remove it
+#if defined(_WIN32)
+  _putenv_s("RECOMPLAUNCHER", value ? value : "");  // an empty value removes a variable on Windows
+#else
+  if (value)
+    setenv("RECOMPLAUNCHER", value, 1);
+  else
+    unsetenv("RECOMPLAUNCHER");
+#endif
+}
+static void TestLauncherWiring() {
+  const char* was = std::getenv("RECOMPLAUNCHER");
+  const bool had = was != nullptr;
+  const std::string before = had ? was : "";
+  SetVar(nullptr);
+  CHECK(up::GameEnv().launcher == false);
+  SetVar("");
+  CHECK(up::GameEnv().launcher == false);
+  SetVar("0");
+  CHECK(up::GameEnv().launcher == false);
+  SetVar("1");
+  CHECK(up::GameEnv().launcher == true);
+  CHECK(up::GameEnv().may_install == up::kIsWindows);  // the platform rule is left as it was
+  SetVar(had ? before.c_str() : nullptr);
+  const char* now = std::getenv("RECOMPLAUNCHER");
+  CHECK((now != nullptr) == had && (!had || before == now));
 }
 
 // ---- 8: CheckOnly still says that a newer release exists ----
@@ -386,6 +520,8 @@ int main() {
   TestControlThenLatch();
   TestCheckOnlyAllowed();
   TestCleanUp();
+  TestLauncherRefusal();
+  TestLauncherWiring();
   fs::remove_all(g_root, ec);
   CHECK(!ec && !Exists(g_root));
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
