@@ -8,6 +8,7 @@
 // to do now (Decide); the wiring calls it every frame and acts on the verdict.
 //
 // DECIDE (rows checked in this order; the two ages, now - began and now - sent, by AgeMs below):
+//   0. no_world (a vote-totals board, M1 U16b-1, R358)           -> kFail "no world rankings" (never served)
 //   1. ready (the results block is final)                        -> kServeBuilt
 //   2. want_refused                                              -> kFail "want refused"
 //   3. no client                                                 -> kFail "no client"
@@ -23,6 +24,10 @@
 // (kWaitingWrite, R164) does not count it and is bounded by the 30 s cap instead. G7 and R318: an around-me page with
 // no row of a board that has players is never answered empty (the game re-asks at rank max(1, T-8), forever on an empty
 // by-rank page); the hold switches to the top page's key (TopKeyOf: mode 0, so row 5 cannot fire again) and serves it.
+// Row 0 (M1 U16b-1, R358; design 2026-11-28-world-ranking-message-design.md G1, D4): a create whose views include a
+// vote-totals view (HasVoteTotalView: rpo_stats.h kVoteTotalViews 0x12-0x15, which have no server tally) is failed at
+// the first step with its own mark kind (FailKindOf: rp_board_fail.h kNoWorld, not the download failure's kDownload).
+// Such views are never on the allow list, so the hold is `ready`: row 0 comes first or it would be served.
 //
 // THE ALLOW LIST (G5): a create is held only for types 0, 1 and 2 (never 3, by rating: no wire mode), rows <= 10, one
 // spec, and a view of kBoardViews (every board view the two board screens use; the sign-in prefetch, rpo_live.h
@@ -48,6 +53,7 @@
 #include <utility>
 #include <vector>
 
+#include "rp_board_fail.h"  // rp::board_fail::FailKind (M1 U16b-1)
 #include "rp_enum.h"    // rp::stats_enum::Request
 #include "rp_stats.h"   // rp::stats::View
 #include "rpo_stats.h"  // stats::BoardKey, stats::FetchFate
@@ -71,6 +77,7 @@ struct Hold {
   std::vector<rp::stats::View> views;
   uint32_t began_ms = 0;
   bool ready = false /* the results block is final */, want_refused = false, enumerated = false /* claimed */;
+  bool no_world = false;  // M1 U16b-1 (R358): a vote-totals board (HasVoteTotalView), failed by Decide's row 0
 };
 
 enum class Verdict { kWait, kWantAgain, kServeBuilt, kServe, kWantTop, kServeOwnRow, kFail };
@@ -88,7 +95,8 @@ inline stats::BoardKey TopKeyOf(const stats::BoardKey& key) {
 
 struct Decision {
   Verdict verdict;
-  std::string why;  // kFail only: "no client", "dropped", "no answer", "max wait" or "want refused"
+  // kFail only: "no world rankings", "no client", "dropped", "no answer", "max wait" or "want refused"
+  std::string why;
 };
 
 struct BoardState {
@@ -109,6 +117,7 @@ inline uint32_t AgeMs(uint32_t now_ms, uint32_t stamp_ms) {
 }
 
 inline Decision Decide(const Hold& hold, uint32_t now_ms, const BoardState& s) {
+  if (hold.no_world) return {Verdict::kFail, "no world rankings"};  // row 0 (M1 U16b-1, R358)
   if (hold.ready) return {Verdict::kServeBuilt, ""};
   if (hold.want_refused) return {Verdict::kFail, "want refused"};
   if (!s.client_up) return {Verdict::kFail, "no client"};
@@ -124,6 +133,21 @@ inline Decision Decide(const Hold& hold, uint32_t now_ms, const BoardState& s) {
   }
   if (s.fate == stats::FetchFate::kNone) return {Verdict::kWantAgain, ""};
   return {Verdict::kWait, ""};
+}
+
+// M1 U16b-1 (R358, G1): true iff any of the create's views is a vote-totals view (stats::kVoteTotalViews, one list).
+inline bool HasVoteTotalView(const std::vector<rp::stats::View>& views) {
+  for (const rp::stats::View& view : views) {
+    for (const uint32_t v : stats::kVoteTotalViews) {
+      if (v == view.id) return true;
+    }
+  }
+  return false;
+}
+
+// The mark kind a failed hold's completion carries (rp_board_fail.h): kNoWorld for a no_world hold, else kDownload.
+inline rp::board_fail::FailKind FailKindOf(const Hold& hold) {
+  return hold.no_world ? rp::board_fail::FailKind::kNoWorld : rp::board_fail::FailKind::kDownload;
 }
 
 inline bool InAllowList(const rp::stats_enum::Request& request, const std::vector<rp::stats::View>& views) {

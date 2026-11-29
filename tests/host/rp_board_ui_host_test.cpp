@@ -4,7 +4,9 @@
 //
 // Oracles: the task brief's rows (EarlyText ages 499/500/4999/5000, a start 3 ms in the future, the wrap start
 // 0xFFFFFC18 at tick 0; P1's and P3's gates with each conjunct false alone; P2's frame sequences) and the addresses read
-// from the generated code (written out here as literals, never taken from the header). Each FAIL line names its test.
+// from the generated code (written out here as literals, never taken from the header). M1 U16b-1 (R358): the mark
+// kinds' text and S rules, the no-world text, and rp_board_fail.h's mark list (reached through rp_board_ui.h's include;
+// this runner links nothing). Each FAIL line names its test.
 // Wrong versions each test excludes are named at the test.
 #include "../../src/retail/rp_board_ui.h"
 
@@ -537,6 +539,97 @@ void Constants() {
   CHECK(ui::kFailureText[sizeof(ui::kFailureText) / sizeof(char16_t) - 1] == 0);
 }
 
+// ---- M1 U16b-1 (R358; design 2026-11-28-world-ranking-message-design.md G2): the no-world text ----
+namespace bf = doa4::rp::board_fail;
+using Kind = bf::FailKind;
+
+// W's dialog text by the mark's kind. Wrong: kNoWorld given the failure text, kNone given any text.
+void KindPicksText() {
+  g_test = "KindPicksText";
+  CHECK(ui::WTextFor(Kind::kDownload) == ui::WText::kFailure);
+  CHECK(ui::WTextFor(Kind::kNoWorld) == ui::WText::kNoWorld);
+  CHECK(ui::WTextFor(Kind::kNone) == ui::WText::kNone);
+}
+
+// Screen S (grade) takes only a download failure's mark; a no-world mark is never S's. Wrong: any mark taken (kNoWorld
+// true), kNone taken.
+void SRefusesNoWorld() {
+  g_test = "SRefusesNoWorld";
+  CHECK(ui::STakes(Kind::kDownload));
+  CHECK(!ui::STakes(Kind::kNoWorld));
+  CHECK(!ui::STakes(Kind::kNone));
+}
+
+// The text, exact (the plan's Global constraints, D 2 G2), unit by unit with its terminator: 37 units and the zero.
+// The B3 failure text is unchanged.
+void NoWorldTextExact() {
+  g_test = "NoWorldTextExact";
+  constexpr char16_t kWant[] = u"World rankings are not available yet.";
+  constexpr size_t kUnits = sizeof(kWant) / sizeof(char16_t);
+  CHECK(kUnits == 38);
+  CHECK(sizeof(ui::kNoWorldText) / sizeof(char16_t) == kUnits);
+  if (sizeof(ui::kNoWorldText) / sizeof(char16_t) == kUnits) {
+    size_t differ = 0;
+    for (size_t i = 0; i < kUnits; ++i) differ += ui::kNoWorldText[i] != kWant[i];
+    CHECK(differ == 0);
+  }
+  CHECK(ui::kNoWorldText[sizeof(ui::kNoWorldText) / sizeof(char16_t) - 1] == 0);
+  const std::u16string_view failure(ui::kFailureText, sizeof(ui::kFailureText) / sizeof(char16_t) - 1);
+  CHECK(failure == u"Failed to connect to the leaderboards. Please try again." && failure.size() == 56);
+}
+
+// The failed-mark list (rp_board_fail.h FailMarks, at most 16 = rp_live.cpp:227 kMaxFailedMarks): each mark keeps its
+// kind until taken; Take removes it; Clear forgets it; a re-mark takes the new kind in place (one entry, no drop at
+// full); a full list drops the OLDEST. Wrong: Take not removing, Clear doing nothing, a re-mark added twice or keeping
+// the old kind, the newest (or the new mark) dropped when full, a bound of 15 or 17.
+void MarkListKinds() {
+  g_test = "MarkListKinds";
+  constexpr uint32_t kA = 0x40001234, kB = 0x40005678;
+  CHECK(bf::FailMarks::kMax == 16);
+  {
+    bf::FailMarks m;
+    CHECK(m.size() == 0 && m.Take(kA) == Kind::kNone);
+    m.Mark(kA, Kind::kNoWorld);
+    m.Mark(kB, Kind::kDownload);
+    CHECK(m.size() == 2);
+    CHECK(m.Take(kA) == Kind::kNoWorld);
+    CHECK(m.Take(kB) == Kind::kDownload);
+    CHECK(m.Take(kA) == Kind::kNone);
+    CHECK(m.size() == 0);
+  }
+  {
+    bf::FailMarks m;
+    m.Mark(kA, Kind::kDownload);
+    m.Mark(kB, Kind::kDownload);
+    m.Clear(kA);
+    CHECK(m.size() == 1 && m.Take(kA) == Kind::kNone);
+    CHECK(m.Take(kB) == Kind::kDownload);  // Clear forgets only its own
+  }
+  {
+    bf::FailMarks m;
+    m.Mark(kA, Kind::kDownload);
+    m.Mark(kA, Kind::kNoWorld);
+    CHECK(m.size() == 1);
+    CHECK(m.Take(kA) == Kind::kNoWorld);
+    CHECK(m.size() == 0);
+  }
+  {
+    bf::FailMarks m;
+    for (uint32_t i = 1; i <= 16; ++i) m.Mark(0x9000 + i, i % 2 ? Kind::kDownload : Kind::kNoWorld);
+    CHECK(m.size() == 16);
+    m.Mark(0x9000 + 5, Kind::kNoWorld);  // a re-mark at full (5 held kDownload): in place, nothing dropped
+    CHECK(m.size() == 16);
+    m.Mark(0x9000 + 17, Kind::kDownload);  // the 17th distinct mark: the oldest (1) dropped
+    CHECK(m.size() == 16);
+    CHECK(m.Take(0x9001) == Kind::kNone);
+    CHECK(m.Take(0x9000 + 17) == Kind::kDownload);
+    CHECK(m.Take(0x9002) == Kind::kNoWorld);  // the second oldest kept
+    CHECK(m.Take(0x9000 + 5) == Kind::kNoWorld);  // the re-mark's kind
+    CHECK(m.Take(0x9000 + 16) == Kind::kNoWorld);
+    CHECK(m.size() == 12);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -564,6 +657,10 @@ int main() {
   P2PopBoundary();
   WFailure();
   Constants();
+  KindPicksText();
+  SRefusesNoWorld();
+  NoWorldTextExact();
+  MarkListKinds();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

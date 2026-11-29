@@ -1,7 +1,8 @@
 // The ranking board screens' loading and failure text (real online M1 B3, Task 5; rulings R317-R323, R337-R341): the
 // addresses the hooks read (each proven from the generated code, cited at its constant) and the PURE rules the hooks
 // apply (rp_board_ui_hooks.cpp reads the guest values, asks these functions, and acts). Header-only: no SDK, no guest
-// memory, nothing of the project; host-tested by tests/host/rp_board_ui_host_test.cpp (run_rp_board_ui_test.bat).
+// memory, nothing of the project but rp_board_fail.h (the mark kinds, itself the standard library only; M1 U16b-1,
+// R358); host-tested by tests/host/rp_board_ui_host_test.cpp (run_rp_board_ui_test.bat).
 //
 // Screen S (world ranking > grade) is a static object; its per-frame step sub_824BF090 (recomp.16.cpp:13634) runs an
 // outer state (S+0): 3 = waiting on the board request (sub_824BF230, inner state S+56: 1 = pending), 4 = the error or
@@ -20,6 +21,8 @@
 
 #include <cstdint>
 #include <optional>
+
+#include "rp_board_fail.h"  // board_fail::FailKind (M1 U16b-1)
 
 namespace doa4::rp::board_ui {
 
@@ -68,6 +71,9 @@ inline constexpr uint32_t kOverlapped = 4;
 
 // The failure text (R339), UTF-16 code units written big-endian into one system-heap block with a zero terminator.
 inline constexpr char16_t kFailureText[] = u"Failed to connect to the leaderboards. Please try again.";
+// M1 U16b-1 (R358, design G2): W's dialog text for a vote-totals board (WORLD RANKING > Popularity / Strength, mark
+// kind kNoWorld), every language, written as kFailureText is. kFailureText stays for every download failure.
+inline constexpr char16_t kNoWorldText[] = u"World rankings are not available yet.";
 
 // The game's message text buffer (fix 1, F4): sub_823B26D8 (recomp.7.cpp) keeps the current message's text at
 // lis r11,-31974 + 22936 = 0x831A5998 (:22378-22384, r30) and copies the pushed text (r5, kept in r24 :22212) into it
@@ -253,5 +259,20 @@ constexpr bool WTakeGate(bool board_wait, uint8_t error_up, uint32_t request) {
 }
 // In sub_823B2578: our text replaces r6 only while armed by that take and only at the error method's own call site.
 constexpr bool SwapText(bool armed, uint32_t lr) { return armed && lr == kWDialogReturn; }
+
+// ---- the mark's kind (M1 U16b-1, R358; design G1, G2) ----
+// W's take gives the mark's kind; the text it swaps in: kFailure (kFailureText) for a download failure, kNoWorld
+// (kNoWorldText) for a vote-totals board, kNone (nothing armed) for no mark.
+enum class WText : uint8_t { kNone, kFailure, kNoWorld };
+constexpr WText WTextFor(board_fail::FailKind kind) {
+  switch (kind) {
+    case board_fail::FailKind::kDownload: return WText::kFailure;
+    case board_fail::FailKind::kNoWorld: return WText::kNoWorld;
+    case board_fail::FailKind::kNone: break;
+  }
+  return WText::kNone;
+}
+// Screen S (grade) takes only a download failure's mark (its one text is kFailureText); a kNoWorld mark is W's.
+constexpr bool STakes(board_fail::FailKind kind) { return kind == board_fail::FailKind::kDownload; }
 
 }  // namespace doa4::rp::board_ui

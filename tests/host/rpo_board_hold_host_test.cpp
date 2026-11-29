@@ -6,7 +6,8 @@
 // kMaxHolds 8), its 21 board views (written out here as literals, never read from the header), the HoldList rules
 // (keyed by handle; full drops the oldest UNCLAIMED mark; refused when every entry is claimed; kAgain for a second
 // enumerate; kNotMine for an unmarked handle or another enumerator; a claim on an overlapped another hold has drops that
-// hold). Each FAIL line names its test, so a mutant's verdict is read by the named test.
+// hold). M1 U16b-1 (R358): Decide's no_world row before row 1, the vote-totals views 0x12-0x15 (literals) and a hold's
+// mark kind. Each FAIL line names its test, so a mutant's verdict is read by the named test.
 //
 // Wrong versions each test excludes are named at the test.
 #include "../../src/retail/rpo_board_hold.h"
@@ -666,6 +667,82 @@ void OrphanOutFull() {
   CHECK(Ids(k) == (std::vector<int>{1, 2}));
 }
 
+// ---- M1 U16b-1 (R358; design 2026-11-28-world-ranking-message-design.md G1, D4): vote-totals boards ----
+// Decide's row 0: a no_world hold fails "no world rankings" before every other row, `ready` included, so it never
+// serves. Each state below is a row the hold would otherwise take (the controls without no_world name it). Wrong: the
+// row after `ready` (kServeBuilt), after row 2 ("want refused"), row 3 ("no client"), rows 4-6 (kServe, kWantTop) or
+// row 7 ("dropped"); a row that fails with another why.
+void NoWorldFailsFirst() {
+  g_test = "NoWorldFailsFirst";
+  const uint32_t now = kBegan + 100;
+  struct Case {
+    bool want_refused;
+    bh::BoardState s;
+    Vd control;  // the verdict without no_world, ready false
+    const char* control_why;
+  };
+  const Case cases[] = {
+      {false, bh::BoardState{}, Vd::kFail, "no client"},                                // a default state: client down
+      {false, State(Fate::kNone, std::nullopt, PageOf(3, 3)), Vd::kServe, ""},          // a fresh page with rows
+      {false, State(Fate::kNone, std::nullopt, PageOf(5, 0)), Vd::kWantTop, ""},        // empty, total 5, around key
+      {true, State(Fate::kNone), Vd::kFail, "want refused"},                            // want refused
+      {false, State(Fate::kFailed, kBegan + 50), Vd::kFail, "dropped"},                 // the fetch dropped
+  };
+  for (const Case& c : cases) {
+    for (const bool ready : {true, false}) {
+      bh::Hold h = HoldOf(Around());
+      h.ready = ready;
+      h.want_refused = c.want_refused;
+      h.no_world = true;
+      CHECK(Is(bh::Decide(h, now, c.s), Vd::kFail, "no world rankings"));
+      h.no_world = false;  // the controls: the same hold and state without no_world
+      if (ready) {
+        CHECK(Is(bh::Decide(h, now, c.s), Vd::kServeBuilt));
+      } else {
+        CHECK(Is(bh::Decide(h, now, c.s), c.control, c.control_why));
+      }
+    }
+  }
+}
+
+// Rows 1-11 are the Decide tests above, unedited; they build their holds by HoldOf, so the field's default decides
+// them. Wrong: no_world defaulting to true (every hold failed).
+void DecideRowsUnchanged() {
+  g_test = "DecideRowsUnchanged";
+  const bh::Hold h;
+  CHECK(!h.no_world);
+  CHECK(!HoldOf(Around()).no_world);
+}
+
+// The vote-totals views 0x12-0x15 (rpo_stats.h:154 kVoteTotalViews, written out here as literals), and their two
+// neighbours. Wrong: the list without one of them (0x15 dropped), a range test one past either end (0x11, 0x16).
+void HasVoteTotalViewSet() {
+  g_test = "HasVoteTotalViewSet";
+  for (const uint32_t v : {0x12u, 0x13u, 0x14u, 0x15u}) {
+    if (!bh::HasVoteTotalView(One(v))) std::printf("  view 0x%X not vote totals\n", v);
+    CHECK(bh::HasVoteTotalView(One(v)));
+  }
+  for (const uint32_t v : {0x11u, 0x16u, 0x0Fu}) CHECK(!bh::HasVoteTotalView(One(v)));
+  CHECK(!bh::HasVoteTotalView({}));
+}
+
+// Any view of the list, not only the first. Wrong: views[0] only, every view required.
+void MixedViewsNoWorld() {
+  g_test = "MixedViewsNoWorld";
+  CHECK(bh::HasVoteTotalView({View{0x0F, {1}}, View{0x12, {1}}}));
+}
+
+// The mark kind a hold's failure carries. Wrong: always kDownload, always kNoWorld.
+void FailKindOfHold() {
+  g_test = "FailKindOfHold";
+  namespace bf = doa4::rp::board_fail;
+  bh::Hold h = HoldOf(Around());
+  h.no_world = true;
+  CHECK(bh::FailKindOf(h) == bf::FailKind::kNoWorld);
+  h.no_world = false;
+  CHECK(bh::FailKindOf(h) == bf::FailKind::kDownload);
+}
+
 }  // namespace
 
 int main() {
@@ -703,6 +780,11 @@ int main() {
   OrphanMarkRefused();
   OrphanOrderInPlace();
   OrphanOutFull();
+  NoWorldFailsFirst();
+  DecideRowsUnchanged();
+  HasVoteTotalViewSet();
+  MixedViewsNoWorld();
+  FailKindOfHold();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;
