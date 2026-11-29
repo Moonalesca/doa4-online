@@ -1,0 +1,72 @@
+{
+  "format": 1,
+  "name": "Dead or Alive 4 Online",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Dead or Alive 4 (USA, Europe) (Rev 1)",
+      "formats": [
+        { "type": "file", "extensions": ["iso"] },
+        { "type": "folder" }
+      ],
+      "check": { "ids": ["544307D1"] },
+      "extract": "xdvdfs",
+      "into": "game-files"
+    }
+  ],
+  "start": {
+    "program": ["dead_or_alive_4.exe"],
+    "args": ["--game_data_root", "{install}/game-files"]
+  },
+  "config": [
+    { "format": "toml", "file": [{ "path": "{install}/dead_or_alive_4.toml" }] }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen", "label": "Start in fullscreen",
+      "choices": [
+        { "label": "On", "set": { "fullscreen": "true" } },
+        { "label": "Off", "set": { "fullscreen": "false" } }
+      ],
+      "defaults": { "fullscreen": "false" }
+    },
+    {
+      "id": "present_vsync", "label": "Vertical sync",
+      "choices": [
+        { "label": "On", "set": { "present_vsync": "true" } },
+        { "label": "Off", "set": { "present_vsync": "false" } }
+      ],
+      "defaults": { "present_vsync": "false" }
+    },
+    {
+      "id": "doa4_skip_intro", "label": "Skip the intro (start at the title screen)",
+      "choices": [
+        { "label": "On", "set": { "doa4_skip_intro": "true" } },
+        { "label": "Off", "set": { "doa4_skip_intro": "false" } }
+      ],
+      "defaults": { "doa4_skip_intro": "false" }
+    },
+    {
+      "id": "doa4_show_fps", "label": "Show frames per second",
+      "choices": [
+        { "label": "On", "set": { "doa4_show_fps": "true" } },
+        { "label": "Off", "set": { "doa4_show_fps": "false" } }
+      ],
+      "defaults": { "doa4_show_fps": "false" }
+    },
+    {
+      "id": "doa4_discord_status", "label": "Discord status",
+      "help": "Show 'Playing Dead or Alive 4 Online' as my Discord status.",
+      "choices": [
+        { "label": "On", "set": { "doa4_discord_status": "true" } },
+        { "label": "Off", "set": { "doa4_discord_status": "false" } }
+      ],
+      "defaults": { "doa4_discord_status": "true" }
+    }
+  ],
+  "saves": [
+    "{documents}/dead_or_alive_4/B13EBABEBABEBABE",
+    "{documents}/dead_or_alive_4/doa4_save_backups",
+    "{install}/dead_or_alive_4.toml"
+  ]
+}

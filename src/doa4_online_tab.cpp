@@ -187,9 +187,15 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
   ImGui::TextWrapped("%s", view.version_line.c_str());
   // Check for Updates (plan 1b Task 4; DOA2U DrawUpdateButton, doa2u_ui.cpp 433-454): disabled while online and while a
   // check runs (the view decides); the app starts the check on its own thread and its message shows below.
-  ImGui::BeginDisabled(!view.update_enabled || !host.check_updates);
-  if (ImGui::Button("Check for Updates") && host.check_updates) host.check_updates();
-  ImGui::EndDisabled();
+  // RecompLauncher (issue #27): the launcher's line, unwrapped, in the button's place (the view decides).
+  if (view.show_update_button) {
+    ImGui::BeginDisabled(!view.update_enabled || !host.check_updates);
+    if (ImGui::Button("Check for Updates") && host.check_updates) host.check_updates();
+    ImGui::EndDisabled();
+  } else {
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(view.update_line.c_str());
+  }
   if (view.show_restart && restart) {
     ImGui::SameLine();
     if (ImGui::Button("Restart game")) restart();
@@ -204,21 +210,27 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     ImGui::SameLine();
     ImGui::TextDisabled("%s", view.update_note.c_str());
   }
-  if (const std::string msg = updater::Message(); !msg.empty()) ImGui::TextWrapped("%s", msg.c_str());
+  // Under RecompLauncher the button's place already shows the launcher line: the updater's line would say it twice.
+  if (view.show_update_button) {
+    if (const std::string msg = updater::Message(); !msg.empty()) ImGui::TextWrapped("%s", msg.c_str());
+  }
   if (view.show_restart && restart_warning) ImGui::TextColored(kErrorColor, "%s", restart_warning);
   // The start-up update notice (Task 15, doa4_update_notice.h): read at the next start. Its own ID scope. In a session
   // only in memory, as the F9 box above.
-  ImGui::PushID("update_notice");
-  bool notice = rex::cvar::Query<bool>("doa4_update_notice");
-  if (ImGui::Checkbox(kNoticeLabel, &notice)) {
-    const char* value = notice ? "true" : "false";
-    if (in.in_session) {
-      rex::cvar::SetFlagByName("doa4_update_notice", value);
-    } else {
-      save_then_set("doa4_update_notice", value, false);
+  // Not drawn under RecompLauncher (issue #27): no notice is ever shown there, so the toggle would do nothing.
+  if (view.show_notice_toggle) {
+    ImGui::PushID("update_notice");
+    bool notice = rex::cvar::Query<bool>("doa4_update_notice");
+    if (ImGui::Checkbox(kNoticeLabel, &notice)) {
+      const char* value = notice ? "true" : "false";
+      if (in.in_session) {
+        rex::cvar::SetFlagByName("doa4_update_notice", value);
+      } else {
+        save_then_set("doa4_update_notice", value, false);
+      }
     }
+    ImGui::PopID();
   }
-  ImGui::PopID();
   if (open_logs && ImGui::Button("Open session logs")) open_logs();
 }
 
@@ -240,9 +252,10 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
       row({toggle("Auto"), toggle("Manual")}),
       display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()) + st.ItemInnerSpacing.x + text("frames"),
       toggle(kStatsLabel),
-      row({button("Check for Updates"), button("Restart game"), button(kReleaseNotesLabel),
-           text(view.update_note.empty() ? updater::kOnlineText : view.update_note)}),
-      toggle(kNoticeLabel),
+      view.show_update_button ? row({button("Check for Updates"), button("Restart game"), button(kReleaseNotesLabel),
+                                     text(view.update_note.empty() ? updater::kOnlineText : view.update_note)})
+                              : row({text(view.update_line), button("Restart game"), button(kReleaseNotesLabel)}),
+      view.show_notice_toggle ? toggle(kNoticeLabel) : 0.f,
       button("Open session logs"),
   };
   // the notes this state shows unwrapped, each on its own line (online_view::UnwrappedNotes); event_line wraps within

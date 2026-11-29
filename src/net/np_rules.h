@@ -203,7 +203,11 @@ bool PickRelease(std::string_view json, std::string_view channel, std::span<cons
 // the retired "netplay" channel is the older game whatever its numbers, and both full tags are shown. The self-built and
 // the same-version texts also name the Windows / native Linux pair, which never shares a build id (text only; neither
 // side knows the other's platform).
-std::string MismatchAdvice(std::string_view mine, std::string_view theirs);
+// by_launcher (RecompLauncher, issue #27): the text is shown to THIS player and RecompLauncher updates their game, so the
+// two remedies that tell this player to press Check for Updates (a self-built exe on this side; this side has the older
+// release) name the launcher instead: "(update in RecompLauncher)" and "close the game and update it in RecompLauncher.".
+// Every other text is the same either way. A text SENT to the other player (Judge's, for Welcome.text) passes false.
+std::string MismatchAdvice(std::string_view mine, std::string_view theirs, bool by_launcher = false);
 
 // ---- Handshake verdict (host side) ----
 struct Identity { uint64_t build = 0; std::string release; std::string files; };  // build 0 = unreadable

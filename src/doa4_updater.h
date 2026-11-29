@@ -86,6 +86,9 @@ struct Env {
   std::string repo, channel, current;  // DOA4_RELEASE_REPO, DOA4_RELEASE_CHANNEL, DOA4_RELEASE_TAG
   uint64_t max_file_bytes = kMaxFileBytes;
   bool may_install = rules::MayInstall(kIsWindows);  // false: CheckAndUpdate refuses before anything is asked or written
+  // true: started by RecompLauncher (RECOMPLAUNCHER=1, doa4_launcher.h), which updates the game itself. CheckAndUpdate
+  // and CheckOnly then refuse first of all (before may_install, the latches and any Env call): launcher::kUpdatesText.
+  bool launcher = false;
 };
 // WinHTTP (system proxy; redirects followed only from HTTPS to HTTPS; the asked-for and the final host must pass
 // HostAllowed; only a 200 answer; Content-Length, when sent, must equal the bytes received), ExeDir(), the build's
@@ -99,7 +102,8 @@ Env GameEnv();
 // (each game file at most max_file_bytes); deletes stale .old files; asks may_swap (a no leaves everything as it was);
 // VerifyAndSwap; removes update_new in every case. After one successful swap, later checks in the same process download
 // nothing and say so (RestartPending). After Shutdown, nothing more is downloaded or swapped.
-// First of all: when !env.may_install (a non-Windows build) it asks nothing, writes nothing and answers kNoInstallText.
+// First of all: when env.launcher (started by RecompLauncher) it asks nothing, writes nothing and answers
+// launcher::kUpdatesText; next, when !env.may_install (a non-Windows build), the same with kNoInstallText.
 Result CheckAndUpdate(const Request& request, const Env& env);
 
 // Task 15, the start-up notice: only the release list and Choose (blocks; call it from StartCheckOnly's thread). It never
@@ -107,6 +111,7 @@ Result CheckAndUpdate(const Request& request, const Env& env);
 // reaches Download or VerifyAndSwap. ok stays false; found and tag say what the list holds; message: "Release <tag> is
 // available", Choose's "Already on the latest ..." / "No ... release found yet", or "Could not reach GitHub (...)".
 // Independent of Start: no Busy, no Message, no offer to a self-built game. After Shutdown: kFailed, nothing asked.
+// env.launcher (started by RecompLauncher): kFailed, nothing asked, message launcher::kUpdatesText.
 Result CheckOnly(const Env& env);
 // CheckOnly on its own (detached) thread; `done` gets the result there (an exception in the check: kFailed). Returns false
 // when the thread could not start or after Shutdown (done is then never called).

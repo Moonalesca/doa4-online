@@ -3,6 +3,9 @@
 ## 0.3.9 (not released yet)
 
 ### New
+- **RecompLauncher can install the game.** The download is now `DOA4-<tag>-Windows-x64.zip` and carries a
+  `recomplauncher.json`, so [RecompLauncher](https://github.com/elripalda/RecompLauncher) can set the game up from
+  your own copy and back up its saves (issue #27).
 - **Alpha-152's teleport light takes her colour costume's colour.** In one of her colour costumes, the light of her
   teleport is drawn in that costume's colour instead of the retail teal, for each fighter on its own (also in Tag,
   online and in replays).

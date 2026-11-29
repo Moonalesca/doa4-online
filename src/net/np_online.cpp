@@ -270,9 +270,11 @@ const char* KindName(wire::Refusal r) {
   return "other";
 }
 
-std::string ProtoAdvice(uint8_t theirs) {
+// by_launcher (issue #27): for the text shown to THIS player under RecompLauncher; the copy sent in Welcome.text passes false.
+std::string ProtoAdvice(uint8_t theirs, bool by_launcher = false) {
   return "The other player's game speaks network protocol " + std::to_string(theirs) + ", yours " + std::to_string(wire::kProto) + ": " +
-         (theirs > wire::kProto ? "you have the older game - press Check for Updates, then restart the game."
+         (theirs > wire::kProto ? (by_launcher ? "you have the older game - close the game and update it in RecompLauncher."
+                                               : "you have the older game - press Check for Updates, then restart the game.")
                                 : "the other player has the older game - they need to press Check for Updates.");
 }
 
@@ -894,7 +896,7 @@ void Lobby::Impl::ForeignLocked(const rules::Endpoint& from, uint8_t proto, uint
     w.refusal = wire::Refusal::kProto;
     w.build = Build();
     w.release = p.release;
-    w.text = ProtoAdvice(proto);
+    w.text = ProtoAdvice(proto, false);  // SENT: today's wording whatever this side's mode (issue #27)
     ReplyWelcome(from, w, bytes, now, true);
     refusal = "proto";  // the kind is kept even when the event line is not changed (I-3)
     status_dirty = true;
@@ -903,7 +905,7 @@ void Lobby::Impl::ForeignLocked(const rules::Endpoint& from, uint8_t proto, uint
                "proto");
   } else if (!is_host && state == State::kConnecting && FromHost(from)) {
     GoOffline();
-    SetEvent(ProtoAdvice(proto), "proto");
+    SetEvent(ProtoAdvice(proto, p.updates_by_launcher), "proto");
   }
 }
 
@@ -1166,7 +1168,15 @@ void Lobby::Impl::HandleHello(const rules::Endpoint& from, const wire::Packet& p
   if (!StrangerEvent(int(v.refusal), now)) return;  // I-3: a stranger cannot flood the event line, game.log or events.txt
   switch (v.refusal) {
     case wire::Refusal::kBusy: break;  // the pair's own event stays
-    case wire::Refusal::kBuild: SetEvent("Refused a player with a different build. " + Sanitize(v.text), kind); break;
+    case wire::Refusal::kBuild: {
+      // issue #27: w.text (sent) is Judge's, today's wording; this host's own line is built for this player's mode.
+      // Judge's kBuild text is MismatchAdvice(host, joiner) unless a build is unreadable (0): then it is kept as sent.
+      const bool advice = host_id.build != 0 && joiner_id.build != 0;
+      const std::string own =
+          advice ? rules::MismatchAdvice(host_id.release, joiner_id.release, p.updates_by_launcher) : v.text;
+      SetEvent("Refused a player with a different build. " + Sanitize(own), kind);
+      break;
+    }
     case wire::Refusal::kFiles: {
       const std::string local = LocalFilesProblem(files_text);
       SetEvent("Refused a player: " + (local.empty() ? Sanitize(v.text) : local + "."), kind);
@@ -1202,7 +1212,7 @@ void Lobby::Impl::HandleWelcome(const rules::Endpoint& from, const wire::Packet&
       const uint64_t own = Build();
       if (own == 0) text = "Your game could not read its own build - reinstall it from the newest release.";
       else if (w.build == 0) text = "The host's game could not read its own build - they need to reinstall it from the newest release.";
-      else text = rules::MismatchAdvice(Sanitize(p.release), Sanitize(w.release));
+      else text = rules::MismatchAdvice(Sanitize(p.release), Sanitize(w.release), p.updates_by_launcher);  // shown here only
       break;
     }
     case wire::Refusal::kFiles: {  // carry 2g: this side's own unreadable or missing files are named as such
@@ -1400,10 +1410,13 @@ void Lobby::Impl::OnBootMessage(const std::vector<uint8_t>& msg, uint8_t type) {
   }
   const uint64_t own = Build();
   if (own == 0 || h.build != own) {
+    // issue #27: the Answer is SENT and keeps today's text; this player's own line names RecompLauncher in launcher mode
     const std::string text =
         "The host runs a different build of the game: both players need the same release (Check for Updates in the Online tab).";
     Answer(h.session_token, false, text);
-    SetEvent(text);
+    SetEvent(p.updates_by_launcher
+                 ? "The host runs a different build of the game: both players need the same release (update in RecompLauncher)."
+                 : text);
     return;
   }
   h.role = handoff::Role::kJoiner;

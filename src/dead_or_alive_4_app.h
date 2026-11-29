@@ -77,6 +77,7 @@
 #include "doa4_photo_service.h"
 #include "doa4_photo_watch.h"
 #include "doa4_update_notice.h"
+#include "doa4_launcher.h"
 #include "doa4_photo_win.h"
 #include "doa4_menu.h"
 #include "doa4_setup_dialog.h"
@@ -729,6 +730,10 @@ class DeadOrAlive4App : public rex::ReXApp {
   }
   void OnPostLoadXexImage() override {
     REXLOG_INFO("[doa4][LIFE] OnPostLoadXexImage: XEX mapped into guest memory");
+    // Issue #27: RecompLauncher (RECOMPLAUNCHER=1) keeps the game up to date itself; the updater reads the same variable
+    // through GameEnv() and refuses every check, and StartUpdateNotice stays off. Read once, before StartNetplaySession.
+    launcher_ = doa4::launcher::Detected(std::getenv("RECOMPLAUNCHER"));
+    if (launcher_) REXLOG_INFO("[doa4][UPDATE] started by RecompLauncher: the game's own update check is off");
     DumpGuestStrings();
     // Before any guest code allocates: keeps fighter data out of low addresses,
     // where the game's relocation test skips tables (Ryu Hayabusa / Brad Wong crash).
@@ -992,6 +997,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     online::Providers p;
     p.build = [] { return doa4::np::BuildIdValue(); };
     p.release = DOA4_RELEASE_TAG;
+    p.updates_by_launcher = launcher_;  // issue #27: local update texts name RecompLauncher
     const std::filesystem::path files_dir = game_files_;
     // title_word_line_ is set once, in OnPostSetup, before any lobby exists. The word sits in guest memory: compared here.
     p.files = [files_dir, word = title_word_line_] { return doa4::np::files::Text(doa4::np::files::Fingerprint(files_dir)) + word; };
@@ -1088,6 +1094,10 @@ class DeadOrAlive4App : public rex::ReXApp {
   // The decision is made here, once (OnPostSetup); the check (updater::CheckOnly: the list only, never a download) runs
   // on its own thread; its answer reaches PollUpdateNotice through update_notice::Post.
   void StartUpdateNotice() {
+    if (launcher_) {  // issue #27: no notice and no check (the cvar's own "off" text is not used here)
+      REXLOG_INFO("[doa4][UPDATE] start-up notice: off (started by RecompLauncher)");
+      return;
+    }
     namespace un = doa4::update_notice;
     std::string running = DOA4_RELEASE_TAG;
     if (const char* t = std::getenv("DOA4_TEST_UPDATE_TAG"); t && *t) {
@@ -1165,7 +1175,14 @@ class DeadOrAlive4App : public rex::ReXApp {
     for (const un::Arrival& a : un::TakeArrivals()) {
       const un::MemoryPlan p = a.from_button ? un::RefreshFromButton(a.found, a.tag, update_remembered_)
                                              : un::AfterCheck(a.found, a.tag, update_remembered_);
-      REXLOG_INFO("[doa4][UPDATE] {}: {}", a.from_button ? "Check for Updates" : "start-up check", p.why);
+      // issue #27: under RecompLauncher every check asks nothing and answers kUpdatesText (found stays kFailed,
+      // doa4_updater.cpp CheckAndUpdate / CheckOnly); say so rather than "no answer". launcher_ is read, not
+      // updater::Message(): the arrival carries no message and the shared one may already hold a later answer.
+      if (launcher_ && a.found == doa4::updater::Found::kFailed)
+        REXLOG_INFO("[doa4][UPDATE] {}: refused (started by RecompLauncher)",
+                    a.from_button ? "Check for Updates" : "start-up check");
+      else
+        REXLOG_INFO("[doa4][UPDATE] {}: {}", a.from_button ? "Check for Updates" : "start-up check", p.why);
       if (p.write) SetUpdateMemory(p.memory);
       if (!p.show.empty()) {
         if (update_title_ended_) {
@@ -1330,6 +1347,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     in.restart_pending = doa4::updater::RestartPending();
     in.suits_import_busy = menu_suits_flow_ && menu_suits_flow_->busy();  // the Esc import runs (UI thread)
     in.suits_restart_pending = suits_restart_pending_;                    // the latch, not restart_needed()
+    in.launcher = launcher_;  // issue #27: the launcher line in the button's place
     return in;
   }
 
@@ -2152,6 +2170,7 @@ class DeadOrAlive4App : public rex::ReXApp {
   bool launch_refused_ = false;  // the session start was aborted: no runtime / no module launch (I1, I2)
   // The start-up update notice (Task 15). update_relaunch_*: set once in NetplayAtStart; the rest on the UI thread.
   bool update_relaunch_ = false;        // DOA4_NP_HANDOFF / DOA4_NP_AFTER_SESSION at start-up (R106)
+  bool launcher_ = false;               // RECOMPLAUNCHER=1 at start-up (issue #27): set once in OnPostLoadXexImage
   std::string update_relaunch_env_;     // which of them, for the log line
   std::string update_remembered_;       // the memory file's tag as last read or written ("" = none)
   std::string update_notice_tag_;       // the tag the notice shows ("" = none)

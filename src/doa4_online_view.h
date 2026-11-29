@@ -27,6 +27,7 @@ struct In {
   bool restart_pending = false;  // updater::RestartPending(): this process swapped a release in
   bool suits_import_busy = false;       // the Esc menu's swimsuit import runs
   bool suits_restart_pending = false;   // an Esc import changed the swimsuit folder: latched until the next start
+  bool launcher = false;  // RecompLauncher started the game (issue #27; the app's launcher_)
 };
 
 struct View {
@@ -54,6 +55,12 @@ struct View {
   // was never opened), no session runs and no check is running; update_note is updater::kOnlineText when online.
   bool update_enabled = false;
   std::string update_note;
+  // RecompLauncher (issue #27): with In::launcher the button and the start-up notice toggle are not drawn, update_line
+  // (launcher::kUpdatesText) is drawn in the button's place, update_enabled is false and update_note is empty. Without
+  // it: both drawn, update_line empty.
+  bool show_update_button = true;
+  bool show_notice_toggle = true;
+  std::string update_line;
   // "Read release notes" (menu-width and release-notes design): disabled during an online session, as Check for Updates
   // is, so a match never loses focus to a browser; the same lobby-and-session condition, without update_busy.
   bool release_notes_enabled = false;

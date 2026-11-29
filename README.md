@@ -28,7 +28,7 @@ folder; and, only for the swimsuits, your own **USA** copy of *Dead or Alive Xtr
 
 1. **Download the game program.** Open the
    [Releases page](https://github.com/Dwreckgg/doa4-online/releases), pick the newest `alpha-v...`
-   release and download `DOA4-alpha-v...-win64.zip`. Both players must use the **same** release. If you
+   release and download `DOA4-alpha-v...-Windows-x64.zip`. Both players must use the **same** release. If you
    already have an older copy, update it in the game instead: see [Updating](#updating).
 2. **Unzip it** into a folder of its own, for example `C:\Games\Dead or Alive 4 Online` (plain letters,
    digits and spaces only in the path).
@@ -88,7 +88,7 @@ Both players need the **same** release: the online handshake compares the compil
 different builds refuse each other. The releases are built by GitHub Actions and published as
 pre-releases named `alpha-v<x.y.z>` on
 [the Releases page](https://github.com/Dwreckgg/doa4-online/releases). A release holds the game's exe
-and its two DLLs, never game data. `SHA256SUMS.txt` (in the zip and on the page) holds the SHA-256 of
+and its two DLLs (the zip also holds RecompLauncher's `recomplauncher.json`), never game data. `SHA256SUMS.txt` (in the zip and on the page) holds the SHA-256 of
 the three files.
 
 **Firewall (both players):** the first time you **Host or Join**, Windows asks whether to allow the game
@@ -197,6 +197,13 @@ about new versions at start-up**.
 - **Copies from the old `netplay-v1.0.x` releases** (v1.0.7, v1.0.9 and so on): press **Check for
   Updates** once. A last bridge release on the old channel carries the alpha build, and from then on the
   game follows the `alpha-v...` releases.
+
+### RecompLauncher
+
+You can also install and update the game with [RecompLauncher](https://github.com/elripalda/RecompLauncher). It sets
+the game up from your own copy (disc image or extracted folder) and backs up the saves the game keeps in
+`Documents\dead_or_alive_4` (not a moved `doa4_user_data` folder). While the releases are pre-releases, the launcher
+only shows them with its beta button. Online, both players still need the same release.
 
 ## The Esc menu and hotkeys
 

@@ -48,6 +48,7 @@ graphics | tests/host/graphics_host_test.cpp src/doa4_graphics.cpp |
 idle_wait | tests/host/idle_wait_host_test.cpp |
 intro_skip | tests/host/intro_skip_host_test.cpp src/doa4_intro_skip.cpp |
 lagtrace | tests/host/lagtrace_host_test.cpp src/doa4_lagtrace.cpp |
+launcher | tests/host/launcher_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 move_guard | tests/host/move_guard_host_test.cpp |
 np_core | tests/host/np_core_host_test.cpp src/net/np_core.cpp |
 np_lanes | tests/host/np_lanes_host_test.cpp src/net/np_lanes_pure.cpp | -D_GLIBCXX_ASSERTIONS
@@ -76,7 +77,7 @@ title_word | tests/host/title_word_host_test.cpp src/doa4_title_word.cpp src/doa
 tweaks | tests/host/tweaks_host_test.cpp src/doa4_tweaks.cpp src/doa4_costumes.cpp src/doa4_suits_manifest.cpp |
 unlocks | tests/host/unlocks_host_test.cpp src/doa4_unlocks.cpp |
 update_notice | tests/host/update_notice_host_test.cpp src/doa4_update_notice.cpp src/net/np_rules.cpp src/net/np_wire.cpp | -D_GLIBCXX_ASSERTIONS
-updater_refusal | tests/host/updater_refusal_host_test.cpp src/doa4_updater.cpp src/net/np_rules.cpp src/net/np_wire.cpp | -D_GLIBCXX_ASSERTIONS -DDOA4_UPDATER_HOST_TEST -pthread -I {SDK}/thirdparty
+updater_refusal | tests/host/updater_refusal_host_test.cpp src/doa4_updater.cpp src/net/np_rules.cpp src/net/np_wire.cpp | -D_GLIBCXX_ASSERTIONS -D_CRT_SECURE_NO_WARNINGS -DDOA4_UPDATER_HOST_TEST -pthread -I {SDK}/thirdparty
 vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 
 !alpha_colours | other: an include that is in no repo folder (src/doa4_gamefiles.cpp:9 crypto/TinySHA1.hpp)

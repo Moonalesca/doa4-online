@@ -381,6 +381,7 @@ struct Side {
   std::map<std::string, std::string> test;
   bool has_worker_order = false;  // B3: Providers::worker_order is set (to return worker_order) only when true
   std::string worker_order;
+  bool updates_by_launcher = false;  // Providers::updates_by_launcher (RecompLauncher, issue #27)
   explicit Side(const char* tag) : dir(NewDir(tag)) {}
   online::Providers P() {
     online::Providers p;
@@ -389,6 +390,7 @@ struct Side {
     p.leave_keep_ms = leave_keep_ms;
     p.neighbours_on_loopback = neighbours_on_loopback;
     p.release = release;
+    p.updates_by_launcher = updates_by_launcher;
     p.files = [this] {
       files_tid = GetCurrentThreadId();
       while (files_hold.load()) SleepMs(2);
@@ -692,6 +694,9 @@ static void TestBuildDiffers() {
            online::StateName(joiner.status().state), joiner.status().event.c_str());
     CHECKF(Contains(joiner.status().event, "could not read its own build"), "joiner event '%s'", joiner.status().event.c_str());
     CHECK(joiner.status().refusal == "build");
+    // RL39 M1: the host's own line keeps Judge's text when a build is unreadable (never MismatchAdvice)
+    const std::string kept = "Refused a player with a different build. One game could not read its own build - reinstall it from the newest release.";
+    CHECKF(WaitFor([&] { return host.status().event == kept; }, 2000), "host event '%s'", host.status().event.c_str());
     CHECK(host.status().state == State::kHosting);
   }
   {  // DOA4_NP_TEST_BUILD_SALT=1 on the joiner (with a test dir): refused; the same map without a test dir: ignored
@@ -3773,6 +3778,109 @@ static void TestProto() {
          "joiner event '%s'", ev.c_str());
 }
 
+// RecompLauncher (issue #27 Task 2): Providers::updates_by_launcher changes only what THIS player is shown; every text the
+// lobby SENDS (Welcome.text for a build or protocol refusal, the joiner's BootReply refusal) keeps today's bytes.
+static void TestLauncherTexts() {
+  if (!Group("RecompLauncher: the local update texts name the launcher; the texts sent to the other player do not")) return;
+  const std::string proto_sent = "The other player's game speaks network protocol " + std::to_string(wire::kProto + 1) + ", yours " +
+                                 std::to_string(wire::kProto) + ": you have the older game - press Check for Updates, then restart the game.";
+  {  // the host in launcher mode refuses an older-build joiner: its own line uses the launcher wording, Welcome.text is today's
+    Side hs("rl_host");
+    hs.release = "alpha-v0.3.0";
+    hs.updates_by_launcher = true;
+    online::Lobby host;
+    if (!StartLobby(host, hs)) return;
+    host.Host(0);
+    CHECK(WaitState(host, State::kHosting, 1000));
+    FakePeer bad;
+    bad.Send(host.status().port, wire::Type::kHello, 0, HelloBody(hs.build.load() + 1, "alpha-v0.3.1", kFilesText));
+    Rx r;
+    CHECK(bad.Wait(wire::Type::kWelcome, 1000, &r));
+    wire::Welcome w;
+    CHECK(wire::DecodeWelcome(r.body, &w) && w.refusal == wire::Refusal::kBuild);
+    // The reply is never larger than the Hello (anti-amplification), so the text arrives cut to fit: it must be a prefix of
+    // today's text that reaches past the point where today's and the launcher text part ("...v0.3.1): ").
+    const std::string today = "You have an older release (v0.3.0, the other player v0.3.1): press Check for Updates, then restart the game.";
+    CHECK(today == rules::MismatchAdvice("alpha-v0.3.0", "alpha-v0.3.1", false));
+    const size_t parts = std::string("You have an older release (v0.3.0, the other player v0.3.1): ").size();
+    CHECKF(w.text.size() > parts + 2 && today.rfind(w.text, 0) == 0, "sent '%s'", w.text.c_str());
+    CHECK(WaitFor([&] { return !host.status().event.empty(); }, 1000));
+    const std::string ev = host.status().event;
+    CHECKF(ev == "Refused a player with a different build. " + rules::MismatchAdvice("alpha-v0.3.0", "alpha-v0.3.1", true),
+           "host event '%s'", ev.c_str());
+    // a protocol refusal from the same host: the Welcome carries today's text
+    Udp a;
+    Bytes foreign = wire::Encode(wire::Type::kHello, 0, Bytes(400, 1));  // room for the whole text (no reply is larger)
+    foreign[4] = uint8_t(wire::kProto + 1);
+    a.SendTo(host.status().port, foreign);
+    Bytes d;
+    CHECK(a.Recv(500, &d));
+    wire::Packet pk;
+    wire::Welcome pw;
+    CHECK(wire::Decode(d, &pk) == wire::Drop::kNone && wire::DecodeWelcome(pk.body, &pw) && pw.refusal == wire::Refusal::kProto);
+    CHECKF(pw.text == proto_sent, "proto sent '%s'", pw.text.c_str());
+  }
+  {  // the joiner in launcher mode, refused for its build: its own advice uses the launcher wording
+    Side hs("rl_bhost"), js("rl_bjoin");
+    hs.release = "alpha-v0.3.1";
+    js.release = "alpha-v0.3.0";
+    js.build = hs.build + 1;
+    js.updates_by_launcher = true;
+    online::Lobby host, joiner;
+    if (!StartLobby(host, hs) || !StartLobby(joiner, js)) return;
+    host.Host(0);
+    CHECK(WaitState(host, State::kHosting, 1000));
+    joiner.Join(Addr(host.status().port));
+    CHECK(WaitFor([&] { return joiner.status().state == State::kOffline && !joiner.status().event.empty(); }, 2000));
+    CHECK(WaitFor([&] { return Contains(host.status().event, "Refused"); }, 1000));
+    const std::string ev = joiner.status().event;
+    CHECKF(ev == "You have an older release (v0.3.0, the other player v0.3.1): close the game and update it in RecompLauncher.",
+           "joiner event '%s'", ev.c_str());
+    // the host (no launcher) shows today's host-seat line
+    CHECKF(host.status().event == "Refused a player with a different build. " + rules::MismatchAdvice("alpha-v0.3.1", "alpha-v0.3.0"),
+           "host event '%s'", host.status().event.c_str());
+  }
+  {  // the joiner in launcher mode, answered in another protocol
+    Side js("rl_pjoin");
+    js.updates_by_launcher = true;
+    online::Lobby joiner;
+    if (!StartLobby(joiner, js)) return;
+    FakePeer fake;
+    joiner.Join(Addr(fake.sock.port));
+    Rx hello;
+    CHECK(fake.Wait(wire::Type::kHello, 1000, &hello));
+    Bytes back = wire::Encode(wire::Type::kWelcome, 0, Bytes(30, 0));
+    back[4] = uint8_t(wire::kProto + 1);
+    fake.sock.SendTo(hello.from, back);
+    CHECK(WaitState(joiner, State::kOffline, 1000));
+    const std::string ev = joiner.status().event;
+    CHECKF(ev == "The other player's game speaks network protocol " + std::to_string(wire::kProto + 1) + ", yours " +
+                     std::to_string(wire::kProto) + ": you have the older game - close the game and update it in RecompLauncher.",
+           "joiner event '%s'", ev.c_str());
+  }
+  {  // the hand-off names another build: the joiner (launcher) shows the bracket form, the host gets today's text
+    Side hs("rl_hhost"), js("rl_hjoin");
+    js.updates_by_launcher = true;
+    online::Lobby host, joiner;
+    if (!StartLobby(host, hs) || !StartLobby(joiner, js)) return;
+    CHECK(ConnectPair(host, joiner));
+    CHECK(WaitCanStart(host));
+    hs.build = hs.build.load() + 1;  // the host's build changes after the handshake: its hand-off names the new one
+    host.StartSession();
+    CHECK(WaitFor([&] { return Contains(host.status().event, "could not take the session"); }, 4000));
+    const char* kSent =
+        "The host runs a different build of the game: both players need the same release (Check for Updates in the Online tab).";
+    CHECKF(host.status().event == std::string("The other player's game could not take the session: ") + kSent, "host event '%s'",
+           host.status().event.c_str());
+    CHECKF(joiner.status().event ==
+               "The host runs a different build of the game: both players need the same release (update in RecompLauncher).",
+           "joiner event '%s'", joiner.status().event.c_str());
+    CHECK(hs.restarts == 0 && js.restarts == 0);
+    host.Stop();
+    joiner.Stop();
+  }
+}
+
 // =====================================================================================================
 
 // =====================================================================================================
@@ -4886,6 +4994,7 @@ int main(int argc, char** argv) {
   TestHostUnansweredJoiner();
   TestReplyBounds();
   TestProto();
+  TestLauncherTexts();
   TestLateBootReply();
   TestLateYesBySessionHello();
   TestSessionRefused();
