@@ -29,6 +29,19 @@ Two searches, per packaged file:
   u16 and u32 tables in both byte orders), is not a hit in any file; the report's stats count them per name
   (OP-SDD18 (c), OP-SDD20, OP-SDD21).
 - Each packaged file is read once: that read is hashed for the listing and the whole-file search, and slid.
+- Containers (OP-SDD39, final review B I1): compressed bytes hide a copy from the slide, so every packaged file that is
+  a container is also opened, and each member's inflated bytes are checked with the same two searches as a file,
+  named <container>!<member> (nested containers too, <a>!<b>!<c>, at most CONTAINER_DEPTH deep). The kinds, by
+  content or by name: a zip (it starts with a zip local header or end record, or is named *.zip: every member,
+  stored or compressed), a gzip stream (it starts with 1F 8B, or is named *.gz: its content, named after the file
+  less .gz), and a .NET single-file bundle (it starts with MZ and holds the bundle signature after a non-zero
+  header offset: every entry, compressed or stored, by the manifest of format 1, 2 or 6). A container of one of these
+  kinds that cannot be read (truncated, malformed, a bundle format or zip method this check does not read, a member
+  that does not inflate) refuses by name, its reason in "container_error": it fails closed. Members are listed under
+  "members" (path, size, sha256), never under "files". A member takes its tree file's class: a member of an
+  allow-listed file or of a file pinned as third-party is reported there (with the pin's source), not refused; a
+  container that cannot be read refuses whatever its class. Other compressed forms (bzip2, xz, 7z, cab, PNG's zlib
+  streams, a zip appended to another file) are slid as stored bytes only.
 
 Adjacent confirmed windows merge into runs (packaged offset, length, game file, game offset). A packaged file at one
 of the eight ALLOW_LIST paths (the editor authors' own builds and data, OP-SDD12) is reported with its run count and
@@ -42,13 +55,15 @@ MATCHES_KEPT game places, so a run can split where its continuation was not kept
 overwritten, its folder must exist) lists every tree file as (path, size, sha256), which release_stage.py --doa2u
 compares with the tree it stages.
 
-Exit 0 = pass, 1 = refused (a hit outside the allow-list and the pins), 2 = a usage or read error (a report that
+Exit 0 = pass, 1 = refused (a hit outside the allow-list and the pins, or a container that cannot be read), 2 = a usage or read error (a report that
 cannot be written included), or any other error with its traceback (no report written).
 --filter-bits-log2, --prime and --third-party are for tests only.
 """
 import argparse
 import ctypes
+import gzip
 import hashlib
+import io
 import json
 import math
 import os
@@ -57,6 +72,8 @@ import sys
 import time
 import traceback
 import unicodedata
+import zipfile
+import zlib
 
 sys.dont_write_bytecode = True  # the import below must not leave tools/__pycache__ in the tree
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's folder off the path
@@ -193,6 +210,10 @@ ACCEPTED_NAMES = tuple(sorted(set(ACCEPTED_WINDOWS.values()) | {CRC32_NAME, ZLIB
 THIRD_PARTY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "doa2u_third_party.json")
 PIN_NOTE = ("a third-party pin skips a file by its size and SHA-256; it does not prove the file came from upstream "
             "(that check is the user's, before publication)")
+CONTAINER_NOTE = ("zip members, gzip content and .NET single-file bundle entries are inflated and checked as files, "
+                  "named <container>!<member> and listed under members; a member takes its tree file's class "
+                  "(allow-listed or pinned: reported there when it holds a hit); a container that cannot be read "
+                  "refuses (container_error)")
 
 
 class UsageError(Exception):
@@ -216,6 +237,159 @@ def load_pins(path):
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise UsageError(f"{path}: not a readable third-party list ({e})")
     return pins
+
+
+# ---- containers (OP-SDD39, final review B I1) ----------------------------------------------------------------------
+CONTAINER_DEPTH = 4  # a container nested inside this many others fails closed
+# the .NET single-file bundle signature: the 32 bytes the .NET host's bundler places after the 8-byte header offset in
+# an apphost (the SHA-256 of ".net core bundle"); a header offset of 0 is an apphost that was not bundled
+NET_BUNDLE_SIG = bytes([0x8b, 0x12, 0x02, 0xb9, 0x6a, 0x61, 0x20, 0x38, 0x72, 0x7b, 0x93, 0x02, 0x14, 0xd7, 0xa0, 0x32,
+                        0x13, 0xf5, 0xb9, 0xe6, 0xef, 0xae, 0x33, 0x18, 0xee, 0x3b, 0x2d, 0xce, 0x24, 0xb3, 0x6a, 0xae])
+NET_BUNDLE_VERSIONS = (1, 2, 6)  # the manifest formats read (6: per-entry compressed size)
+ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06")
+GZIP_MAGIC = b"\x1f\x8b"
+
+
+class ContainerError(Exception):
+    pass
+
+
+def container_kind(name, data):
+    """'zip', 'gzip', '.NET bundle' or None for data (name: its path, or <container>!<member>)."""
+    low = name.lower()
+    if data[:4] in ZIP_MAGICS or low.endswith(".zip"):
+        return "zip"
+    if data[:2] == GZIP_MAGIC or low.endswith(".gz"):
+        return "gzip"
+    if data[:2] == b"MZ":
+        p = data.find(NET_BUNDLE_SIG)
+        if p >= 8 and struct.unpack_from("<q", data, p - 8)[0] != 0:
+            return ".NET bundle"
+    return None
+
+
+def zip_members(data):
+    """(name, bytes) of every member of a zip but a folder entry; ContainerError when it cannot be read."""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+        infos = zf.infolist()
+    except Exception as e:  # any failure of the reader fails closed
+        raise ContainerError(f"not a readable zip ({e!r})")
+    for info in infos:
+        if info.filename.endswith("/") and info.file_size == 0:
+            continue
+        try:
+            b = zf.read(info)
+        except Exception as e:
+            raise ContainerError(f"member {info.filename!r} cannot be read ({e!r})")
+        yield info.filename, b
+
+
+def gzip_members(name, data):
+    """The one member of a gzip file (every gzip member concatenated), named after the file less .gz."""
+    try:
+        b = gzip.decompress(data)
+    except Exception as e:
+        raise ContainerError(f"not a readable gzip stream ({e!r})")
+    base = name.rsplit("!", 1)[-1].rsplit("/", 1)[-1]
+    yield (base[:-3] if base.lower().endswith(".gz") and len(base) > 3 else base + ".content"), b
+
+
+def net_bundle_members(data):
+    """(name, bytes) of every entry of a .NET single-file bundle: the manifest at the header offset (major, minor,
+    count, bundle id; from format 2 the deps.json and runtimeconfig.json locations and flags, 40 bytes; per entry
+    offset, size, from format 6 the compressed size (0 = stored), type, name), each entry raw deflate when compressed.
+    ContainerError on any read past the end, a format not in NET_BUNDLE_VERSIONS, or an entry that does not inflate to
+    its size."""
+    n = len(data)
+    pos = [struct.unpack_from("<q", data, data.find(NET_BUNDLE_SIG) - 8)[0]]
+
+    def take(fmt):
+        k = struct.calcsize(fmt)
+        if pos[0] < 0 or pos[0] + k > n:
+            raise ContainerError(f"the manifest runs past the end of the file (offset {pos[0]}, file {n} bytes)")
+        v = struct.unpack_from(fmt, data, pos[0])
+        pos[0] += k
+        return v
+
+    def text():
+        length, shift = 0, 0
+        while True:
+            (b,) = take("<B")
+            length |= (b & 0x7F) << shift
+            if not b & 0x80:
+                break
+            shift += 7
+            if shift > 28:
+                raise ContainerError("a malformed string length in the manifest")
+        if pos[0] + length > n:
+            raise ContainerError("the manifest runs past the end of the file (a name)")
+        try:
+            s = data[pos[0]:pos[0] + length].decode("utf-8")
+        except UnicodeDecodeError:
+            raise ContainerError("a manifest name that is not UTF-8")
+        pos[0] += length
+        return s
+
+    major, minor, count = take("<IIi")
+    if major not in NET_BUNDLE_VERSIONS:
+        raise ContainerError(f"bundle format {major}.{minor} is not one this check reads {NET_BUNDLE_VERSIONS}")
+    if not 0 <= count <= 1 << 16:
+        raise ContainerError(f"a manifest of {count} entries")
+    text()  # the bundle id
+    if major >= 2:
+        take("<qqqqq")
+    entries = []
+    for _ in range(count):
+        off, size = take("<qq")
+        csize = take("<q")[0] if major >= 6 else 0
+        take("<B")  # the entry type
+        name = text()
+        if off < 0 or size < 0 or csize < 0 or off + (csize or size) > n:
+            raise ContainerError(f"entry {name!r} lies outside the file")
+        entries.append((name, off, size, csize))
+    for name, off, size, csize in entries:
+        raw = data[off:off + (csize or size)]
+        if csize:
+            d = zlib.decompressobj(-15)
+            try:
+                b = d.decompress(raw) + d.flush()
+            except zlib.error as e:
+                raise ContainerError(f"entry {name!r} does not inflate ({e})")
+            if not d.eof or len(b) != size:
+                raise ContainerError(f"entry {name!r} inflates to {len(b)} bytes, not {size}")
+        else:
+            b = raw
+        yield name.replace(chr(92), "/"), b
+
+
+def units(name, data, depth=0):
+    """(name, bytes, None, kind) for data itself (kind: container_kind, or None), then the same for each member of a
+    container, recursively, named name!member; a container that cannot be read gives (name, None, reason, kind) after
+    the members read before the failure."""
+    kind = container_kind(name, data)
+    yield name, data, None, kind
+    if kind is None:
+        return
+    if depth >= CONTAINER_DEPTH:
+        yield name, None, f"{kind}: nested inside {CONTAINER_DEPTH} containers (not opened)", kind
+        return
+    it = (zip_members(data) if kind == "zip" else gzip_members(name, data) if kind == "gzip"
+          else net_bundle_members(data))
+    while True:
+        try:
+            member, b = next(it)
+        except StopIteration:
+            return
+        except ContainerError as e:
+            yield name, None, f"{kind}: {e}", kind
+            return
+        yield from units(f"{name}!{member}", b, depth + 1)
+
+
+def may_be_container(rel, head):
+    """A cheap test on a file's first bytes and name: False only when container_kind is None for it."""
+    return head[:2] in (b"PK", GZIP_MAGIC, b"MZ") or rel.lower().endswith((".zip", ".gz"))
 
 
 LOW_INFO_MAJORITY = 48  # OP-SDD17: a 64-byte chunk whose most frequent byte fills this many bytes is skipped
@@ -466,7 +640,8 @@ class Check:
                       "packaged_low_info_majority": 0, "packaged_low_info_progression": 0,
                       "packaged_low_info_runs": 0, "confirmed_windows": 0,
                       "accepted_windows": {name: 0 for name in ACCEPTED_NAMES},
-                      "third_party_pins": len(self.pins)}
+                      "third_party_pins": len(self.pins), "containers": 0, "container_members": 0,
+                      "container_member_bytes": 0, "container_errors": 0}
 
     def say(self, what):
         print(f"{what}  {time.perf_counter() - self.t0:.1f}s  peak {peak_mb()} MB", flush=True)
@@ -477,6 +652,21 @@ class Check:
         stat_sizes = [os.path.getsize(os.path.join(self.tree, *rel.split("/"))) for rel in self.rels]
         sizes = {s for s in stat_sizes if s}
         st["packaged_positions"] = sum(max(0, s - CHUNK + 1) for s in stat_sizes)
+        # containers (OP-SDD39): their members' sizes join `sizes` before pass 1, so an AFS entry a member copies is
+        # hashed; pass 2 refuses a member size not seen here (the file changed between the two reads)
+        for fi, rel in enumerate(self.rels):
+            path = os.path.join(self.tree, *rel.split("/"))
+            with open(path, "rb") as f:
+                head = f.read(4)
+                if not may_be_container(rel, head):
+                    continue
+                data = head + f.read()
+            for name, b, _err, _kind in units(rel, data):
+                if b is not None and name != rel:
+                    if b:
+                        sizes.add(len(b))
+                    st["packaged_positions"] += max(0, len(b) - CHUNK + 1)
+            data = None
         game_digests = {}  # sha256 hex -> [game file names and AFS entries "<file>#<index>"] of a packaged size
 
         # pass 1: index the game side, hash whole game files and the AFS entries of a packaged size
@@ -512,33 +702,53 @@ class Check:
         self.say(f"filter: {n} chunks in 2^{self.bits_log2} bits, {PROBES} probes: expected false candidates "
                  f"{st['expected_false_candidates']} over {st['packaged_positions']} positions")
 
-        # pass 2: read each packaged file once; that one read gives its listed size and SHA-256 and is what is slid
-        cand = {}  # h -> [(file index, pos, sha256 digest)]
-        self.files = []
-        self.whole = {}  # file index -> [game names]
+        # pass 2: read each packaged file once; that one read gives its listed size and SHA-256 and is what is slid,
+        # with every member of a container it is (OP-SDD39): each slid unit is an item (name, tree file index)
+        cand = {}  # h -> [(item index, pos, sha256 digest)]
+        self.files = []    # the tree's files: the listing release_stage.py compares
+        self.members = []  # container members, as <container>!<member>
+        self.items = []    # (name, tree file index) of every unit slid: a tree file, then its members
+        self.container_errors = []  # (tree file index, container name, reason)
+        self.whole = {}  # item index -> [game names]
         for fi, rel in enumerate(self.rels):
             with open(os.path.join(self.tree, *rel.split("/")), "rb") as f:
                 data = f.read()
             if len(data) != stat_sizes[fi]:
                 raise UsageError(f"{rel}: changed size during the check ({stat_sizes[fi]} then {len(data)} bytes)")
-            digest = hashlib.sha256(data).hexdigest()
-            self.files.append({"path": rel, "size": len(data), "sha256": digest})
-            st["packaged_bytes"] += len(data)
-            if data and digest in game_digests:  # an empty file holds no bytes and is not compared
-                self.whole[fi] = list(game_digests[digest])
-            if len(data) < CHUNK:
-                continue
+            for name, unit, err, kind in units(rel, data):
+                if err is not None:
+                    st["container_errors"] += 1
+                    self.container_errors.append((fi, name, err))
+                    continue
+                if kind is not None:
+                    st["containers"] += 1
+                digest = hashlib.sha256(unit).hexdigest()
+                if name == rel:
+                    self.files.append({"path": rel, "size": len(unit), "sha256": digest})
+                    st["packaged_bytes"] += len(unit)
+                else:
+                    if unit and len(unit) not in sizes:
+                        raise UsageError(f"{rel}: changed during the check (member {name}, {len(unit)} bytes)")
+                    self.members.append({"path": name, "size": len(unit), "sha256": digest})
+                    st["container_members"] += 1
+                    st["container_member_bytes"] += len(unit)
+                ii = len(self.items)
+                self.items.append((name, fi))
+                if unit and digest in game_digests:  # an empty file holds no bytes and is not compared
+                    self.whole[ii] = list(game_digests[digest])
+                if len(unit) < CHUNK:
+                    continue
 
-            def on_hit(pos, h, data=data, fi=fi):
-                st["candidates"] += 1
-                w = data[pos:pos + CHUNK]
-                why = low_info(w)
-                if why:
-                    st["packaged_low_info_" + why] += 1
-                    return
-                cand.setdefault(h, []).append((fi, pos, hashlib.sha256(w).digest()))
+                def on_hit(pos, h, data=unit, ii=ii):
+                    st["candidates"] += 1
+                    w = data[pos:pos + CHUNK]
+                    why = low_info(w)
+                    if why:
+                        st["packaged_low_info_" + why] += 1
+                        return
+                    cand.setdefault(h, []).append((ii, pos, hashlib.sha256(w).digest()))
 
-            slide(data, bits, mask, PROBES, prime, on_hit)
+                slide(unit, bits, mask, PROBES, prime, on_hit)
             self.say(f"packaged {fi + 1}/{len(self.rels)} slid {rel} {len(data)} bytes, candidates {st['candidates']}")
         self.bits = bits = None  # 1 GiB back before the confirm pass
 
@@ -568,12 +778,19 @@ class Check:
         return self.report()
 
     def report(self):
-        per_file = {}
+        per_file = {}  # item index -> [(pos, places)]
         for (fi, pos), (_count, places) in sorted(self.matches.items()):
             per_file.setdefault(fi, []).append((pos, places))
         refused, allowed, third = [], [], []
         mismatched = []
-        for fi, e in enumerate(self.files):
+        klass = []  # per tree file: ("allow", None), ("pin", its pin) or (None, None); a member takes its file's
+        for e in self.files:
+            pin = self.pins.get(e["path"])
+            if pin is not None and (pin["size"], pin["sha256"]) != (e["size"], e["sha256"]):
+                mismatched.append(e["path"])
+                pin = None
+            klass.append(("allow", None) if e["path"] in ALLOW_LIST else ("pin", pin) if pin is not None else (None, None))
+        for fi, (name, tree_index) in enumerate(self.items):
             runs = []
             covered = 0
             last_end = -1
@@ -596,32 +813,34 @@ class Check:
             for r in runs:
                 del r["_g"]
             whole = self.whole.get(fi, [])
-            entry = {"path": e["path"], "whole_file": whole, "run_count": len(runs), "matched_bytes": covered,
+            entry = {"path": name, "whole_file": whole, "run_count": len(runs), "matched_bytes": covered,
                      "runs": runs}
-            pin = self.pins.get(e["path"])
-            if pin is not None and (pin["size"], pin["sha256"]) != (e["size"], e["sha256"]):
-                mismatched.append(e["path"])
-                pin = None
-            if e["path"] in ALLOW_LIST:
-                entry["runs"] = runs[:RUN_CAP]
-                allowed.append(entry)
-            elif pin is not None:
-                entry["runs"] = runs[:RUN_CAP]
-                third.append({"path": e["path"], "source": pin["source"], **{k: v for k, v in entry.items()
-                                                                              if k != "path"}})
+            how, pin = klass[tree_index]
+            if how == "allow":
+                if name == self.files[tree_index]["path"] or whole or runs:  # a member is listed when it holds a hit
+                    entry["runs"] = runs[:RUN_CAP]
+                    allowed.append(entry)
+            elif how == "pin":
+                if name == self.files[tree_index]["path"] or whole or runs:
+                    entry["runs"] = runs[:RUN_CAP]
+                    third.append({"path": name, "source": pin["source"], **{k: v for k, v in entry.items()
+                                                                             if k != "path"}})
             elif whole or runs:
                 refused.append(entry)  # a refused file lists every run (OP-SDD18 (d))
+        for _fi, name, err in self.container_errors:  # fails closed whatever the file's class (OP-SDD39)
+            refused.append({"path": name, "container_error": err, "whole_file": [], "run_count": 0,
+                            "matched_bytes": 0, "runs": []})
         self.stats["seconds"] = round(time.perf_counter() - self.t0, 1)
         self.stats["peak_working_set_mb"] = peak_mb()
         notes = [("run_count and matched_bytes are lower bounds: each confirmed window keeps its first "
                   f"{MATCHES_KEPT} game places, so a run can split where its continuation was not kept"),
                  ("packaged_low_info_<reason> count filter candidates dropped as low-information, not the tree's "
                   "low-information windows (a window the filter never raised is not counted)"),
-                 PIN_NOTE] + [f"pin mismatch: {p}" for p in mismatched]
+                 PIN_NOTE, CONTAINER_NOTE] + [f"pin mismatch: {p}" for p in mismatched]
         in_tree = {e["path"] for e in self.files}
         notes += [f"pin unused: {p}" for p in sorted(self.pins) if p not in in_tree]  # R2-3
         return {"verdict": "refused" if refused else "pass", "notes": notes, "tree": self.tree, "files": self.files,
-                "refused": refused, "allow_listed": allowed, "third_party": third,
+                "members": self.members, "refused": refused, "allow_listed": allowed, "third_party": third,
                 "third_party_list": self.pins_path, "game": self.game_report,
                 "game_links_skipped": self.links, "stats": self.stats}
 
@@ -674,6 +893,9 @@ def main(argv=None):
         if n.startswith("pin mismatch: "):
             print(n, flush=True)
     for e in rep["refused"]:
+        if e.get("container_error"):
+            print(f"REFUSED {e['path']}: a container this check cannot read ({e['container_error']})", flush=True)
+            continue
         print(f"REFUSED {e['path']}: {e['run_count']} runs, {e['matched_bytes']} bytes matched, "
               f"whole-file {e['whole_file'][:3]}", flush=True)
     for p in rep["game_links_skipped"]:

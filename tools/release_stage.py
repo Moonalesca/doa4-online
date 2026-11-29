@@ -23,10 +23,11 @@ Optional, both or neither (DOA2U one-pick Task 6, OP-SDD14): --doa2u <tree> --do
 the doa2u/ tree (tools/doa2u_stage.py's output) as <staging>/doa2u/ and, in the zip, under doa2u/; SHA256SUMS.txt then
 lists every tree file after the three, as "doa2u/<path>" in bytewise path order. Refused besides: a report
 (tools/game_bytes_check.py) whose verdict is not pass, whose game side is empty or under 1 GiB (--min-game-bytes,
-tests only), whose third-party list is not tools/doa2u_third_party.json or whose third_party files are not pinned
+tests only) or lacks one of default.xex, chrtwo.afs, datadvd.afs (base names, any case), whose third-party list is not tools/doa2u_third_party.json or whose third_party files are not pinned
 there by (path, size, sha256), whose (path, size, sha256) list is not the tree's as it is now
 (a file changed, added, removed or renamed after the check), or that lies inside the tree; a tree file named *.xex,
-*.afs, *.sfd or *.dat, or under a __pycache__ folder; a tree without engine/_internal/python/python.exe; a link in
+*.afs, *.sfd or *.dat, or one of the nine derived template names (doa2u_stage.template_names(), any case), or under a
+__pycache__ folder; a tree without engine/_internal/python/python.exe; a link in
 the tree. The report itself is never staged. Without the two options the staged files are the same bytes as before.
 """
 import argparse
@@ -41,6 +42,7 @@ import zipfile
 sys.dont_write_bytecode = True  # the import below must not leave tools/__pycache__ in the tree
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's folder off the path
 import changelog_section  # noqa: E402
+import doa2u_stage  # noqa: E402  (template_names(): OP-SDD39 B m1)
 
 GAME_FILES = ("dead_or_alive_4.exe", "rexruntime.dll", "TracyClient.dll")
 SUMS = "SHA256SUMS.txt"
@@ -54,6 +56,7 @@ COMMIT = re.compile(r"[0-9a-f]{7,40}")
 DOA2U = "doa2u"
 DOA2U_PYTHON = "engine/_internal/python/python.exe"  # the game starts the importer with it (doa4_doa2u_import_flow.cpp)
 MIN_GAME_BYTES = 1 << 30  # a check report's game side must hold at least this much (the real one is about 8.3 GB)
+GAME_SIDE_NAMES = ("default.xex", "chrtwo.afs", "datadvd.afs")  # a check report's game files must include these
 # the pinned third-party list a check report must have used (R2-2): the repository's, beside this script
 THIRD_PARTY_LIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "doa2u_third_party.json")
 
@@ -119,11 +122,19 @@ def check_doa2u(tree, report, min_game_bytes=MIN_GAME_BYTES):
     if report_inside_tree(tree, report):
         raise Refused(f"--doa2u-check {report}: the check report is inside the doa2u tree (it is never staged)")
     listing = doa2u_listing(tree)
+    try:
+        templates = doa2u_stage.template_names()  # the nine derived template names, lower case (templates.json)
+    except (OSError, ValueError, KeyError, TypeError, doa2u_stage.Refused) as e:
+        raise Refused(f"the derived template names cannot be read ({e})")
     for rel, _size, _sha in listing:
         if "__pycache__" in rel.split("/"):
             raise Refused(f"{DOA2U}/{rel}: a __pycache__ file is never staged")
         if GAME_DATA.fullmatch(rel.rsplit("/", 1)[-1]):
             raise Refused(f"{DOA2U}/{rel}: game data (*.xex, *.afs, *.sfd, *.dat) is never staged")
+        # OP-SDD39 (B m1): an installed doa2u/ holds the nine templates the importer derives from the player's DOA4
+        if rel.rsplit("/", 1)[-1].lower() in templates:
+            raise Refused(f"{DOA2U}/{rel}: a derived template name (game data the importer writes on the player's PC) "
+                          f"is never staged")
     if not any(rel == DOA2U_PYTHON for rel, _s, _h in listing):
         raise Refused(f"{DOA2U}/{DOA2U_PYTHON}: missing (the game starts the DOA2U importer with it)")
     try:
@@ -150,7 +161,8 @@ def check_doa2u(tree, report, min_game_bytes=MIN_GAME_BYTES):
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise Refused(f"{THIRD_PARTY_LIST}: not a readable third-party list ({e})")
     by_path = {p: (p, s, h) for p, s, h in checked}  # JSON sizes are ints; anything else is simply not pinned
-    unpinned = sorted(p for p in third if by_path.get(p) not in pinned)
+    # a container member (<file>!<member>, OP-SDD39) is third-party through its tree file's pin
+    unpinned = sorted(p for p in third if by_path.get(p.split("!", 1)[0]) not in pinned)
     if unpinned:
         raise Refused(f"--doa2u-check {report}: third_party files not pinned as checked in {THIRD_PARTY_LIST}: "
                       f"{unpinned[:10]}")
@@ -158,6 +170,13 @@ def check_doa2u(tree, report, min_game_bytes=MIN_GAME_BYTES):
     game_bytes = sum(s for _p, s in game)
     if not game:
         raise Refused(f"--doa2u-check {report}: the check read no game file")
+    # OP-SDD39 (B m2): bound by name too, not only by size: DOA4's two files the templates come from and DOA2U's main
+    # archive must be among the game files read (base names, any case)
+    have = {str(p).replace(chr(92), "/").rsplit("/", 1)[-1].lower() for p, _s in game}
+    lack = [n for n in GAME_SIDE_NAMES if n not in have]
+    if lack:
+        raise Refused(f"--doa2u-check {report}: the check's game files lack {', '.join(lack)} (the check must read "
+                      f"DOA4's default.xex and chrtwo.afs and DOA2U's datadvd.afs)")
     if game_bytes < min_game_bytes:
         raise Refused(f"--doa2u-check {report}: the check's game side is {game_bytes} bytes, under {min_game_bytes} "
                       f"(the player's DOA4 and DOA2U files)")

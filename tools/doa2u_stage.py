@@ -10,10 +10,13 @@ this repository's importer package:
                                                        them there at run time from the player's own DOA4 copy;
                                                        tools/doa2u_importer/data/templates.json names them), minus
                                                        every __pycache__ folder
-  importer/doa2u_importer/...                          tools/doa2u_importer/ (or --importer), minus every __pycache__
+  importer/doa2u_importer/...                          the files git tracks under tools/doa2u_importer/ (or
+                                                       --importer), minus every __pycache__ (OP-SDD39: an untracked or
+                                                       ignored file never ships; the stage names those it left out)
 Nothing else of the editor folder is taken. Refused (exit 1, nothing written): the exe, README.txt or
 _internal/python/python.exe missing; one of the nine template names anywhere but _internal/data/ (it would ship game
-data); a symbolic link or junction anywhere in either source (never followed); an output folder that is not empty.
+data); a symbolic link or junction anywhere in either source (never followed); an output folder that is not empty;
+an importer folder git cannot list or tracks nothing in.
 The game-bytes check (tools/game_bytes_check.py) then runs over <out>, and release_stage.py --doa2u stages <out> only
 with that check's passing report.
 """
@@ -21,6 +24,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -93,11 +97,36 @@ def plan(editor, importer):
             raise Refused(f"{rel}: a template name outside {TEMPLATE_DIR}/ (game data; the importer writes the nine "
                           f"templates there itself)")
         copies.append((os.path.join(editor, *rel.split("/")), "engine/" + rel))
-    for rel in walk(importer):
+    present = walk(importer)  # also refuses a link anywhere in the importer folder
+    tracked = tracked_files(importer)
+    for rel in tracked:
         if rel.rsplit("/", 1)[-1].lower() in templates:
             raise Refused(f"importer {rel}: a template name in the importer (game data)")
-        copies.append((os.path.join(importer, *rel.split("/")), "importer/doa2u_importer/" + rel))
-    return copies
+        path = os.path.join(importer, *rel.split("/"))
+        if is_link(path) or not os.path.isfile(path):
+            raise Refused(f"importer {rel}: tracked by git but not a plain file in {importer}")
+        copies.append((path, "importer/doa2u_importer/" + rel))
+    left_out = sorted(set(present) - set(tracked))
+    return copies, left_out
+
+
+def tracked_files(importer):
+    """OP-SDD39 (final review B m3): the files git tracks under the importer folder ('/' paths relative to it, sorted,
+    __pycache__ left out), so an untracked or ignored file there never ships. Chosen over refusing such files: the
+    release is what the repository holds, and a stray local file (a log, a probe output) then neither ships nor blocks
+    the stage; the stage names what it left out. Refused when git cannot list the folder or lists nothing (not in a
+    work tree, no git): it fails closed."""
+    try:
+        r = subprocess.run(["git", "-C", importer, "ls-files", "-z", "--", "."], capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Refused(f"{importer}: git cannot list the tracked importer files ({e})")
+    if r.returncode != 0:
+        raise Refused(f"{importer}: git cannot list the tracked importer files (exit {r.returncode}: "
+                      f"{r.stderr.decode('utf-8', 'replace').strip()[:200]})")
+    rels = [p for p in r.stdout.decode("utf-8").split("\0") if p and PYCACHE not in p.split("/")]
+    if not rels:
+        raise Refused(f"{importer}: git tracks no file there")
+    return sorted(rels)
 
 
 def main(argv=None):
@@ -109,10 +138,13 @@ def main(argv=None):
     try:
         if os.path.exists(a.out) and (not os.path.isdir(a.out) or os.listdir(a.out)):
             raise Refused(f"{a.out}: the output folder is not empty")
-        copies = plan(a.editor, a.importer)
+        copies, left_out = plan(a.editor, a.importer)
     except Refused as e:
         print(f"doa2u_stage: refused: {e}")
         return 1
+    if left_out:
+        print(f"doa2u_stage: {len(left_out)} files under the importer that git does not track were left out: "
+              f"{', '.join(left_out[:20])}")
     total = 0
     for src, rel in copies:
         dst = os.path.join(a.out, *rel.split("/"))
