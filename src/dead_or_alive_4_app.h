@@ -2870,7 +2870,7 @@ class DeadOrAlive4App : public rex::ReXApp {
                                      SaveFolder(), BackupFolder(), doa4::BackupStamp(),
                                      &state, &error)) {
             REXLOG_INFO("[doa4][EXTRAS] test unlock: {} backup: {}", state.last_change,
-                        state.backup.empty() ? state.backup_note : state.backup.string());
+                        state.backup.empty() ? state.backup_note : doa4::Utf8(state.backup));
             REXLOG_INFO("[doa4][EXTRAS] after  {}", DumpProfile(*profile));
           } else {
             REXLOG_ERROR("[doa4][EXTRAS] test unlock: {}", error);
@@ -2905,13 +2905,13 @@ class DeadOrAlive4App : public rex::ReXApp {
     const char* disc_mount = "\\Device\\Cdrom0";
     auto disc = std::make_unique<rex::filesystem::HostPathDevice>(disc_mount, game_root, true);
     if (!disc->Initialize() || !rt->file_system()->RegisterDevice(std::move(disc))) {
-      REXLOG_WARN("[doa4][DISC] failed to mount {} at {}", game_root.string(), disc_mount);
+      REXLOG_WARN("[doa4][DISC] failed to mount {} at {}", doa4::Utf8(game_root), disc_mount);
       return;
     }
     rt->file_system()->UnregisterSymbolicLink("d:");
     rt->file_system()->RegisterSymbolicLink("d:", disc_mount);
     REXLOG_INFO("[doa4][DISC] mounted {} at {}; d: -> {} (d:\\foo == game:\\foo)",
-                game_root.string(), disc_mount, disc_mount);
+                doa4::Utf8(game_root), disc_mount, disc_mount);
   }
 
   // DOA4 opens cache:\chrone.afs, cmn.afs, mot.afs, etc. and treats failure
