@@ -694,6 +694,9 @@ static void TestBuildDiffers() {
            online::StateName(joiner.status().state), joiner.status().event.c_str());
     CHECKF(Contains(joiner.status().event, "could not read its own build"), "joiner event '%s'", joiner.status().event.c_str());
     CHECK(joiner.status().refusal == "build");
+    // RL39 M1: the host's own line keeps Judge's text when a build is unreadable (never MismatchAdvice)
+    const std::string kept = "Refused a player with a different build. One game could not read its own build - reinstall it from the newest release.";
+    CHECKF(WaitFor([&] { return host.status().event == kept; }, 2000), "host event '%s'", host.status().event.c_str());
     CHECK(host.status().state == State::kHosting);
   }
   {  // DOA4_NP_TEST_BUILD_SALT=1 on the joiner (with a test dir): refused; the same map without a test dir: ignored
