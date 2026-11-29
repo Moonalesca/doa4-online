@@ -5,6 +5,7 @@
 
 #include "../../src/doa4_hotkeys.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <optional>
@@ -516,14 +517,184 @@ static void menu_needs_key_text() {
   CHECK(MenuNeedsKeyText("LT") == "The menu needs a key: pick another key for LT.");
 }
 
-// HK31: Start's Escape becomes Return at start only while the menu's resolved key is Escape.
+// HK31, re-derived for fix 1 (I1): the rows of the old group with a saved Start (the file sets keybind_start), whose
+// answers the new rule keeps, plus the same rows unsaved where rule 4 or 2 decides.
 static void start_takes_return_hk31() {
   Group("start_takes_return_hk31");
-  CHECK(StartTakesReturn("Escape", "Escape"));   // the menu is on Escape: Start moves to Return
-  CHECK(!StartTakesReturn("Return", "Escape"));  // the menu moved to Return (a swap gave Start Escape): kept as saved
-  CHECK(!StartTakesReturn("Escape", "Return"));  // Start is already elsewhere: kept
-  CHECK(!StartTakesReturn("", "Escape"));        // no menu key (impossible by K2): kept
-  CHECK(!StartTakesReturn("F1", "Space"));
+  const std::string saved_escape = "keybind_start = \"Escape\"\n", saved_return = "keybind_start = \"Return\"\n";
+  const std::string saved_space = "keybind_start = \"Space\"\n";
+  CHECK(StartTakesReturn(saved_escape, "Escape", "Escape"));   // the menu is on Escape: Start moves to Return
+  CHECK(!StartTakesReturn(saved_escape, "Return", "Escape"));  // the menu moved to Return (a swap gave Start Escape)
+  CHECK(!StartTakesReturn(saved_return, "Escape", "Return"));  // Start is already elsewhere: kept
+  CHECK(!StartTakesReturn(saved_escape, "", "Escape"));        // no menu key (impossible by K2), Start saved: kept
+  CHECK(StartTakesReturn("", "", "Escape"));                   // ... Start unsaved: rule 4 moves it
+  CHECK(!StartTakesReturn(saved_space, "F1", "Space"));
+  CHECK(!StartTakesReturn("", "F1", "Space"));  // rule 1 before rule 4: a Start that is not Escape never moves
+}
+
+// Fix 1 (I1): the app's flow at start. keybind_start's value is what the SDK applied from the file (its default
+// "Escape" when the file does not set it), and the rule gets the file's text: per provenance (absent, saved "Escape",
+// saved another key), each with the menu on Escape and on F1, then the menu on Return (L248, K5).
+static bool StartMoves(const std::string& toml, std::string_view menu) {
+  std::vector<std::string> log;
+  const std::vector<SavedValue> v = SavedValues(toml, {"keybind_start"}, &log);
+  const std::string start = v.empty() ? "Escape" : v.back().text;
+  return StartTakesReturn(toml, menu, start, FakeSameKey);
+}
+
+static void start_takes_return_i1() {
+  Group("start_takes_return_i1");
+  // Start absent from the file: the SDK default Escape is no player's choice; Return whatever the menu key is.
+  CHECK(StartMoves("", "Escape"));                           // no file
+  CHECK(StartMoves("", "F1"));                               // I1's case: no file, menu moved to F1 (hand edit)
+  CHECK(StartMoves("bind_doa4_menu = \"F1\"\n", "F1"));      // I1's case: the menu saved on F1, Start never saved
+  CHECK(StartMoves("bind_doa4_menu = \"F1\"\n", "Escape"));  // (the menu fell back to Escape, K2)
+  CHECK(StartMoves("keybind_a = \"Space\"\n", "Escape"));    // another keybind_* saved: Start still absent
+  CHECK(StartMoves("keybind_a = \"Space\"\n", "F1"));
+  CHECK(StartMoves("bind_doa4_menu = \"F1\"\nkeybind_start = \"x\n", "F1"));  // does not parse: nothing set (SDK)
+  // Start saved as "Escape".
+  CHECK(StartMoves("keybind_start = \"Escape\"\n", "Escape"));  // today's case: the menu holds Escape
+  CHECK(!StartMoves("bind_doa4_menu = \"F1\"\nkeybind_start = \"Escape\"\n", "F1"));  // a swap gave Start Escape
+  CHECK(!StartMoves("[keybind]\nstart = \"Escape\"\n", "F1"));  // saved inside a table (ApplyTomlTable's keybind_start)
+  // Start saved as another key: never moved.
+  CHECK(!StartMoves("keybind_start = \"Space\"\n", "Escape"));
+  CHECK(!StartMoves("keybind_start = \"Space\"\n", "F1"));
+  CHECK(!StartMoves("keybind_start = \"Return\"\n", "F1"));
+  CHECK(!StartMoves("keybind_start = \"\"\n", "Escape"));  // (none), as Reset keyboard saves it beside a menu on Return
+  CHECK(!StartMoves("keybind_start = \"\"\n", "F1"));
+  // The menu on Return (L248): K5, the menu keeps its key; Start keeps Escape, which the menu no longer holds.
+  CHECK(!StartMoves("", "Return"));
+  CHECK(!StartMoves("bind_doa4_menu = \"Return\"\n", "Return"));
+  CHECK(!StartMoves("bind_doa4_menu = \"NumpadEnter\"\n", "NumpadEnter"));  // one key with Return (same_key)
+  CHECK(!StartMoves("keybind_start = \"Escape\"\n", "Return"));
+  // Without same_key the rule compares text: NumpadEnter is then another key (the app always passes same_key).
+  CHECK(StartTakesReturn("", "NumpadEnter", "Escape"));
+}
+
+// Fix 1 (M1): a hand-edited menu key that another bind holds falls back to Escape, with one log line naming it.
+static void menu_key_at_start_m1() {
+  Group("menu_key_at_start_m1");
+  std::vector<std::pair<std::string, std::string>> others;
+  for (size_t i = 1; i < kHotkeys.size(); ++i) others.emplace_back(kHotkeys[i].cvar, kHotkeys[i].default_key);
+  std::string why = "stale";
+  CHECK(MenuKeyAtStart("F7", FakeIsKeyName, &why, others, FakeSameKey) == "Escape");  // fps holds F7 (M1's case)
+  CHECK(why == "bind_doa4_menu \"F7\" is also bind_doa4_fps's key: the menu keeps Escape");
+  CHECK(MenuKeyAtStart("Backtick", FakeIsKeyName, &why, others, FakeSameKey) == "Escape");  // the last row: console
+  CHECK(why == "bind_doa4_menu \"Backtick\" is also bind_console's key: the menu keeps Escape");
+  CHECK(MenuKeyAtStart("F11", FakeIsKeyName, &why, others, FakeSameKey) == "Escape");  // the second row: fullscreen
+  CHECK(why == "bind_doa4_menu \"F11\" is also bind_doa4_fullscreen's key: the menu keeps Escape");
+  why = "stale";
+  CHECK(MenuKeyAtStart("F1", FakeIsKeyName, &why, others, FakeSameKey) == "F1");  // a free key is kept
+  CHECK(why.empty());
+  // the fps row moved off F7 (its own saved value, applied before the menu's): F7 is free
+  std::vector<std::pair<std::string, std::string>> moved = others;
+  moved[kFps - 1].second = "F2";
+  CHECK(MenuKeyAtStart("F7", FakeIsKeyName, &why, moved, FakeSameKey) == "F7");
+  CHECK(why.empty());
+  CHECK(MenuKeyAtStart("F2", FakeIsKeyName, &why, moved, FakeSameKey) == "Escape");
+  CHECK(why == "bind_doa4_menu \"F2\" is also bind_doa4_fps's key: the menu keeps Escape");
+  // one key under two names (same_key): NumpadEnter is Return
+  moved[kFps - 1].second = "Return";
+  CHECK(MenuKeyAtStart("NumpadEnter", FakeIsKeyName, &why, moved, FakeSameKey) == "Escape");
+  CHECK(why == "bind_doa4_menu \"NumpadEnter\" is also bind_doa4_fps's key: the menu keeps Escape");
+  // a cleared row ("") holds no key
+  moved[kFps - 1].second = "";
+  CHECK(MenuKeyAtStart("F7", FakeIsKeyName, &why, moved, FakeSameKey) == "F7");
+  // the earlier tests come first: an empty or mouse value keeps its own reason
+  CHECK(MenuKeyAtStart("LMB", FakeIsKeyName, &why, {{"bind_doa4_fps", "LMB"}}, FakeSameKey) == "Escape");
+  CHECK(why == "bind_doa4_menu \"LMB\" is a mouse button: the menu keeps Escape");
+  // no others given: as before
+  CHECK(MenuKeyAtStart("F7", FakeIsKeyName, &why) == "F7");
+}
+
+// Fix 1 (M4): a multi-change apply whose save fails part way undoes what it applied, so no row holds another's key.
+namespace m4 {
+struct Store {
+  Tables t;      // the rows' keys in force (the cvars), from `before`
+  int calls = 0;
+  std::vector<int> fail_on;  // 1-based calls whose save fails (the set has already held, as SetAndSave)
+  std::vector<std::string> log;
+  bool Apply(const Change& c) {
+    ++calls;
+    (c.row.table == Table::kKeyboard ? t.keyboard_keys[c.row.row] : t.hotkey_keys[c.row.row]) = c.key;
+    log.push_back(Spell(c.row) + "=" + c.key);
+    return std::find(fail_on.begin(), fail_on.end(), calls) == fail_on.end();
+  }
+};
+// Whether any two rows (both tables) hold one non-empty key.
+bool AnyDuplicate(const Tables& t) {
+  std::vector<std::string> keys = t.keyboard_keys;
+  keys.insert(keys.end(), t.hotkey_keys.begin(), t.hotkey_keys.end());
+  for (size_t i = 0; i < keys.size(); ++i) {
+    for (size_t j = i + 1; j < keys.size(); ++j) {
+      if (!keys[i].empty() && FakeSameKey(keys[i], keys[j])) return true;
+    }
+  }
+  return false;
+}
+void PrintLog(const Store& s) {
+  std::printf("  calls:");
+  for (const std::string& l : s.log) std::printf(" %s", l.c_str());
+  std::printf("\n");
+}
+}  // namespace m4
+
+static void apply_all_or_undo_m4() {
+  Group("apply_all_or_undo_m4");
+  using m4::Store;
+  const Tables before = Defaults();
+  CHECK(!m4::AnyDuplicate(before));  // precondition: the defaults hold no key twice
+  // Take a photo gets F7: Show frames per second gets F12 first, the assigned row last (a swap of two changes).
+  const Outcome swap = Assign(before, H(kFps), "F12");
+  CHECK(swap.changes == (std::vector<Change>{{H(kPhoto), "F7"}, {H(kFps), "F12"}}));
+  {  // all saved: both in force
+    Store s{before};
+    const ApplyResult r = ApplyAllOrUndo(before, swap.changes, [&](const Change& c) { return s.Apply(c); });
+    CHECK(!r.failed && !r.undo_failed);
+    CHECK(s.t.hotkey_keys[kPhoto] == "F7" && s.t.hotkey_keys[kFps] == "F12");
+    CHECK(s.calls == 2 && !m4::AnyDuplicate(s.t));
+  }
+  {  // the 2nd save fails: the 2nd (its set held) and the 1st are undone, last first
+    Store s{before, 0, {2}};
+    const ApplyResult r = ApplyAllOrUndo(before, swap.changes, [&](const Change& c) { return s.Apply(c); });
+    CHECK(r.failed == std::optional<size_t>(1) && !r.undo_failed);
+    CHECK(s.t.hotkey_keys == before.hotkey_keys && s.t.keyboard_keys == before.keyboard_keys);
+    CHECK(!m4::AnyDuplicate(s.t));
+    CHECK(s.log == (std::vector<std::string>{"H2=F7", "H3=F12", "H3=F7", "H2=F12"}));
+    if (s.log.size() != 4) m4::PrintLog(s);
+  }
+  {  // the 1st save fails: only it is undone; the 2nd is never applied
+    Store s{before, 0, {1}};
+    const ApplyResult r = ApplyAllOrUndo(before, swap.changes, [&](const Change& c) { return s.Apply(c); });
+    CHECK(r.failed == std::optional<size_t>(0) && !r.undo_failed);
+    CHECK(s.log == (std::vector<std::string>{"H2=F7", "H2=F12"}));
+    CHECK(!m4::AnyDuplicate(s.t));
+  }
+  // A reset with three changes: three hotkeys moved off their defaults and back; the 2nd save fails, the 3rd never runs.
+  Tables moved = before;
+  moved.hotkey_keys[kFullscreen] = "F1";
+  moved.hotkey_keys[kPhoto] = "F2";
+  moved.hotkey_keys[kFps] = "F5";
+  const Outcome reset = ResetHotkeys(moved);
+  CHECK(reset.changes == (std::vector<Change>{{H(kFullscreen), "F11"}, {H(kPhoto), "F12"}, {H(kFps), "F7"}}));
+  {
+    Store s{moved, 0, {2}};
+    const ApplyResult r = ApplyAllOrUndo(moved, reset.changes, [&](const Change& c) { return s.Apply(c); });
+    CHECK(r.failed == std::optional<size_t>(1) && !r.undo_failed);
+    CHECK(s.t.hotkey_keys == moved.hotkey_keys);
+    CHECK(s.log == (std::vector<std::string>{"H1=F11", "H2=F12", "H2=F2", "H1=F1"}));
+  }
+  {  // an undo fails too: reported, and the undo goes on to the first change
+    Store s{before, 0, {2, 3}};
+    const ApplyResult r = ApplyAllOrUndo(before, swap.changes, [&](const Change& c) { return s.Apply(c); });
+    CHECK(r.failed == std::optional<size_t>(1) && r.undo_failed);
+    CHECK(s.log == (std::vector<std::string>{"H2=F7", "H3=F12", "H3=F7", "H2=F12"}));
+  }
+  {  // no changes: nothing applied
+    Store s{before};
+    const ApplyResult r = ApplyAllOrUndo(before, {}, [&](const Change& c) { return s.Apply(c); });
+    CHECK(!r.failed && !r.undo_failed && s.calls == 0);
+  }
 }
 
 // HK49: `<bind name>@<frame>` items, comma-separated (plan run P2 / amendment S10 press one bind twice).
@@ -592,6 +763,9 @@ int main(int argc, char** argv) {
   gate_swallows_hk35();
   menu_needs_key_text();
   start_takes_return_hk31();
+  start_takes_return_i1();
+  menu_key_at_start_m1();
+  apply_all_or_undo_m4();
   parse_test_hotkey_hk49();
   parse_test_menu_save_b2();
   if (g_failures) {

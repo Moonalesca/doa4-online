@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace doa4::hotkeys {
@@ -90,10 +91,26 @@ std::vector<SavedValue> SavedValues(std::string_view toml_text, const std::vecto
 // Whether the file sets `name` (any type, the same flattening). False for a file that does not parse.
 bool TomlSetsKey(std::string_view toml_text, std::string_view name);
 
-// The menu's key at start: `saved` if it is non-empty, a key name and not a mouse button; else "Escape" and *why
-// says which test failed (*why is "" when `saved` is kept).
+// The menu's key at start: `saved` if it is non-empty, a key name, not a mouse button and (fix 1, M1) not the key of
+// any bind in `others` (name, key: the other hotkey rows as the re-apply left them; `same_key` as Tables::same_key,
+// empty: text equality); else "Escape" and *why says which test failed (*why is "" when `saved` is kept). A key two
+// binds hold fires the one registered first (the SDK's ProcessKeyEvent), so a hand-edited duplicate could leave the
+// keyboard no way into the menu.
 std::string MenuKeyAtStart(std::string_view saved, const std::function<bool(std::string_view)>& is_key_name,
-                           std::string* why);
+                           std::string* why, const std::vector<std::pair<std::string, std::string>>& others = {},
+                           const std::function<bool(std::string_view, std::string_view)>& same_key = {});
+
+// Fix 1, M4: applies `changes` in order through `apply` (true: the change is in force, set and saved). On the first
+// false, the changes from that one back to the first are applied again with their rows' keys in `before` (the
+// failed one too: its set may have held while its save failed), last first, so no row is left holding a key another
+// row holds. `failed`: the index of the change that failed (nullopt: all applied); `undo_failed`: some undo returned
+// false too.
+struct ApplyResult {
+  std::optional<size_t> failed;
+  bool undo_failed = false;
+};
+ApplyResult ApplyAllOrUndo(const Tables& before, const std::vector<Change>& changes,
+                           const std::function<bool(const Change&)>& apply);
 
 // HK19, the app's Tables::same_key: `key_code(name)` is a key name's key (the app: ParseVirtualKey), or nothing for a
 // name that is no key (unknown, or ""). Two names are one key when both are keys with one code; when either is no key,
@@ -119,10 +136,18 @@ bool GateSwallows(bool text_input_active, bool console_open, std::string_view co
                   std::string_view fullscreen_key, bool repeat,
                   const std::function<bool(std::string_view)>& is_event_key);
 
-// HK31, the app's start-up Start change: whether keybind_start (`start_key`, as saved) is set to "Return" in memory.
-// Only when it is "Escape" and the menu's key, as resolved after the saved hotkeys are applied (`menu_key`), is
-// "Escape" too; otherwise Start stays as saved (a swap may have given Start the menu's old Escape).
-bool StartTakesReturn(std::string_view menu_key, std::string_view start_key);
+// HK31 and fix 1 (I1), the app's start-up Start change: whether keybind_start is set to "Return" in memory (never
+// saved). `toml_text`: the settings file as the re-apply read it ("" when missing); `menu_key`: the menu's key as
+// resolved after the re-apply; `start_key`: keybind_start's value now (the SDK default "Escape" when the file does
+// not set it). `same_key` as Tables::same_key (empty: text equality). In order:
+// 1. Start is not "Escape": false (nothing to move; a saved key stays).
+// 2. The menu holds "Return": false (K5, one key one job: the menu keeps its key, Start keeps Escape, which the menu
+//    no longer holds).
+// 3. The menu holds "Escape": true (Start cannot share the menu's key, saved or not).
+// 4. Otherwise: true only when the file does not set keybind_start (the unsaved SDK default is no choice the player
+//    made; a saved "Escape" came from a swap that moved the menu off Escape, and stays).
+bool StartTakesReturn(std::string_view toml_text, std::string_view menu_key, std::string_view start_key,
+                      const std::function<bool(std::string_view, std::string_view)>& same_key = {});
 
 // The test switch DOA4_TEST_HOTKEY (HK13, HK49): a comma-separated list of `<bind name>@<session frame>` items, each a
 // non-empty name without '@' or ',' and a frame of decimal digits within int32_t. Anything else (an empty text or item,

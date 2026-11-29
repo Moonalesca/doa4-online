@@ -230,7 +230,8 @@ bool TomlSetsKey(std::string_view toml_text, std::string_view name) {
 }
 
 std::string MenuKeyAtStart(std::string_view saved, const std::function<bool(std::string_view)>& is_key_name,
-                           std::string* why) {
+                           std::string* why, const std::vector<std::pair<std::string, std::string>>& others,
+                           const std::function<bool(std::string_view, std::string_view)>& same_key) {
   std::string reason;
   if (saved.empty()) {
     reason = "bind_doa4_menu is empty: the menu keeps Escape";
@@ -238,6 +239,12 @@ std::string MenuKeyAtStart(std::string_view saved, const std::function<bool(std:
     reason = "bind_doa4_menu \"" + std::string(saved) + "\" is not a key name: the menu keeps Escape";
   } else if (IsMouseKey(saved)) {
     reason = "bind_doa4_menu \"" + std::string(saved) + "\" is a mouse button: the menu keeps Escape";
+  } else {
+    for (const auto& [name, key] : others) {  // M1: a key another bind holds (an empty row holds none)
+      if (key.empty() || !(same_key ? same_key(key, saved) : key == saved)) continue;
+      reason = "bind_doa4_menu \"" + std::string(saved) + "\" is also " + name + "'s key: the menu keeps Escape";
+      break;
+    }
   }
   if (why) *why = reason;
   return reason.empty() ? std::string(saved) : std::string("Escape");
@@ -268,8 +275,31 @@ bool GateSwallows(bool text_input_active, bool console_open, std::string_view co
   return IsFullscreenRepeat(fullscreen_key, repeat, is_event_key);  // 3. HK28
 }
 
-bool StartTakesReturn(std::string_view menu_key, std::string_view start_key) {
-  return menu_key == "Escape" && start_key == "Escape";
+bool StartTakesReturn(std::string_view toml_text, std::string_view menu_key, std::string_view start_key,
+                      const std::function<bool(std::string_view, std::string_view)>& same_key) {
+  const auto same = [&](std::string_view a, std::string_view b) { return same_key ? same_key(a, b) : a == b; };
+  if (!same(start_key, "Escape")) return false;  // 1. nothing to move; a saved key stays
+  if (same(menu_key, "Return")) return false;    // 2. K5: Return is the menu's
+  if (same(menu_key, "Escape")) return true;     // 3. Start cannot share the menu's key
+  return !TomlSetsKey(toml_text, "keybind_start");  // 4. only the unsaved SDK default moves
+}
+
+ApplyResult ApplyAllOrUndo(const Tables& before, const std::vector<Change>& changes,
+                           const std::function<bool(const Change&)>& apply) {
+  ApplyResult r;
+  if (!apply) return r;
+  for (size_t i = 0; i < changes.size(); ++i) {
+    if (apply(changes[i])) continue;
+    r.failed = i;
+    // Undo from the failed change back to the first, with each row's key from before anything changed.
+    for (size_t j = i + 1; j-- > 0;) {
+      const RowRef row = changes[j].row;
+      if (!Valid(before, row)) continue;
+      if (!apply(Change{row, KeyOf(before, row)})) r.undo_failed = true;
+    }
+    break;
+  }
+  return r;
 }
 
 std::optional<std::vector<HotkeyPress>> ParseTestHotkey(std::string_view text) {
