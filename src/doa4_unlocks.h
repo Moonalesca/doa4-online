@@ -104,6 +104,19 @@ bool IsWiped(const GuestBytes& guest, uint32_t profile);
 // count is the table's maximum. That save is the session's own copy (<user data>/netplay/session), not the player's.
 enum class CostumeMax { kOwn, kTable };
 
+// The costume threshold table the game's sub_8249A710 and sub_824C5BD0 read (census Q3, ruling C11): 15 words of 500 at
+// 0x82C42540 (`lis -32060` + `addi 9536`), each times the word before the table (0x82C4253C, 10000) over 1000. Both read
+// it at count - bias: bias 2, or 3 when her costumes are complete (sub_82408398, or r5 != 0 in sub_8249A710). Past 14 the
+// next words are pointers (0x821B....), so with up to 255 costumes the index is clamped (doa4_threshold_readers.cpp).
+inline constexpr uint32_t kThresholdTable = 0x82C42540;
+inline constexpr uint32_t kThresholdWords = 15;
+// count - bias, clamped to 0..14.
+uint32_t ThresholdIndex(uint32_t count, uint32_t bias);
+// The index the two hooks read: the game's own count - bias wherever that is at most 14 (below 0 included: a girl of two
+// costumes at her maximum reads the word before the table in the retail game, Alpha-152 and charId 17), else
+// ThresholdIndex. So every count a match process holds (max <= 17) reads the word the game reads (ruling C61).
+int32_t ThresholdRead(uint32_t count, uint32_t bias);
+
 // Whether the unlock is in place; the costume part compares each count with `max`.
 bool IsUnlocked(const GuestBytes& guest, uint32_t profile, Unlock what, CostumeMax max = CostumeMax::kOwn);
 

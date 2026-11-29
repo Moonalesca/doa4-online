@@ -1,0 +1,4 @@
+# A parts list naming one entry twice skips the source (Task 4 ruling Q4.2).
+result=skipped
+skip_line=5
+error=line 5: parts list entry 'none' is named twice

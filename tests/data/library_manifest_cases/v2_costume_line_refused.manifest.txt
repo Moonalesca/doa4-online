@@ -1,0 +1,2 @@
+doa4-costumes 2
+costume 5 0 a b.tpr 100 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa b.cat 200 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb

@@ -25,11 +25,15 @@ inline constexpr uint32_t kLength = 0x82C348A4;    // u8[25]
 inline constexpr uint32_t kList = 0x82C348C0;      // be32[25]
 inline constexpr uint32_t kVariants = 0x82C34928;  // be32[25]
 
-// sub_8249A710 indexes a 15-entry threshold table by the unlock count, so a character keeps at most 17 costumes.
-inline constexpr uint32_t kCostumeLimit = 17;
+// At most 255 costumes per character (a costume count is a u8). Up to 0.3.8 it was 17: sub_8249A710 and sub_824C5BD0 index
+// a 15-word threshold table by the unlock count; their hooks clamp that index now (doa4_threshold_readers.cpp,
+// unlocks::ThresholdRead). Raising it changes nothing for a match process: its largest input keeps every maximum at 13
+// (costumes_host_test.cpp TestMatchInputSameAt17And255, ruling C60).
+inline constexpr uint32_t kCostumeLimit = 255;
 // A costume number at or above max makes the lookup read variant bytes past the array, and a costume number is a u8: a
 // block this size with zeros after the data cannot be read past. The boxes' own blocks stay at their v1.0.9 size (32
-// bytes, doa4_tweaks.cpp), so a session with no suits has v1.0.9's heap.
+// bytes, doa4_tweaks.cpp) while their girl has no carried costumes, so a session with no suits has v1.0.9's heap; with
+// carried costumes both of the box's states are blocks of this size (TweakPatcher::CarrySuits).
 inline constexpr uint32_t kFullBlock = 256;
 
 struct Tables {
@@ -43,15 +47,21 @@ inline Tables Read(const GuestBytes& guest, uint32_t character) {
 }
 
 // Fills the two blocks: `from`, then `added`, then zeros. Nothing the game reads changes.
+// `added` is the list entries appended (models, in list order). `added_variants` is each appended costume's variant byte,
+// in order: empty means one costume of one variant per entry of `added` (every caller before DOA2U Task 4); otherwise its
+// sum must equal added.size() (a format 2 outfit of N records is N list entries and one variant byte N).
 inline void FillMoved(const GuestBytes& guest, const Tables& from, const std::vector<uint8_t>& added, uint32_t list_block,
-                      uint32_t variants_block, uint32_t block_size) {
+                      uint32_t variants_block, uint32_t block_size, const std::vector<uint8_t>& added_variants = {}) {
   const uint32_t n = uint32_t(added.size());
+  const uint32_t costumes = added_variants.empty() ? n : uint32_t(added_variants.size());
   for (uint32_t i = 0; i < block_size; ++i) {
     const uint8_t entry = i < from.length ? guest.Read(from.list + i)
                           : i < from.length + n ? added[i - from.length]
                                                 : uint8_t(0);
     guest.Write(list_block + i, entry);
-    const uint8_t count = i < from.maximum ? guest.Read(from.variants + i) : i < from.maximum + n ? uint8_t(1) : uint8_t(0);
+    const uint8_t count = i < from.maximum           ? guest.Read(from.variants + i)
+                          : i < from.maximum + costumes ? (added_variants.empty() ? uint8_t(1) : added_variants[i - from.maximum])
+                                                        : uint8_t(0);
     guest.Write(variants_block + i, count);
   }
 }

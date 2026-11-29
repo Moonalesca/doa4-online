@@ -38,6 +38,29 @@ inline constexpr uint64_t kPlaceholderSize = 16;
 inline constexpr uint8_t kPlaceholderByte = 0x77;
 inline constexpr uint64_t kManifestLimit = 1 << 20;
 
+// The file checks LoadImport uses, shared with the costume library's loader (doa4_library.cpp).
+// ReadSmallFile: the whole file into *out; false when it cannot be read or is over `limit` bytes.
+bool ReadSmallFile(const std::filesystem::path& path, uint64_t limit, std::string* out);
+// HashSource: the SHA-1 of every byte of `source`, as 40 lower-case hex digits; "" when a read fails.
+std::string HashSource(const afs::Source& source);
+// OpenChecked: folder / f.name opened with afs::FileSource::Open (on Windows: shared for reading only), then its size
+// and SHA-1 compared with f's. Null and *why set on the first failure: "<name> is missing or in use",
+// "<name> is N bytes, the manifest says M", "<name> does not match its checksum".
+std::shared_ptr<const afs::Source> OpenChecked(const std::filesystem::path& folder, const SuitFile& f,
+                                               std::string* why);
+
+// What an entry of a game archive is, for a suit that wants to replace it.
+enum class Slot {
+  kEmpty,      // 16 bytes, every one kPlaceholderByte: an empty costume slot
+  kWrongSize,  // not 16 bytes
+  kHoldsData,  // 16 bytes that are not all kPlaceholderByte (or cannot be read: not provably empty)
+};
+
+// `entry` must be below toc.count. Reads the entry's bytes at its TOC offset, the offset the
+// combined archive copies the original entries from. Also the costume library's "is a placeholder" test on the retail
+// archives as on disk (ruling C36).
+Slot ClassifySlot(const afs::Source& archive, const afs::Toc& toc, uint32_t entry);
+
 struct LoadedSuit {
   Suit suit;
   std::shared_ptr<const afs::Source> tpr;

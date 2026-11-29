@@ -2,6 +2,7 @@
 
 #include "doa4_suits_labels.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -55,7 +56,8 @@ bool WriteRecord(const GuestBytes& guest, uint32_t table, uint32_t count, uint32
   return true;
 }
 
-Extended ExtendTable(const GuestBytes& guest, const AllocFn& alloc, const std::array<Record, kNewLabels>& extra) {
+Extended ExtendTable(const GuestBytes& guest, const AllocFn& alloc, const std::array<Record, kNewLabels>& extra,
+                     const std::vector<Record>& more) {
   Extended out;
   out.original = guest.ReadBe32(kSheetPointer);
   // 64-bit end: a pointer near 4 GiB must not wrap back into range.
@@ -71,43 +73,72 @@ Extended ExtendTable(const GuestBytes& guest, const AllocFn& alloc, const std::a
       return out;
     }
   }
-  const uint32_t table = alloc(kExtendedBytes);
+  const uint32_t records = kExtendedRecords + uint32_t(more.size());
+  const uint32_t bytes = records * kRecordSize;
+  const uint32_t table = alloc(bytes);
   if (table == 0) {
-    out.note = "no guest memory for the extended sheet-6 sprite table (" + std::to_string(kExtendedBytes) + " bytes)";
+    out.note = "no guest memory for the extended sheet-6 sprite table (" + std::to_string(bytes) + " bytes)";
     return out;
   }
   for (uint32_t i = 0; i < kTableBytes; ++i) guest.Write(table + i, guest.Read(out.original + i));
-  for (uint32_t k = 0; k < kNewLabels; ++k) WriteRecord(guest, table, kExtendedRecords, kFirstNewLabel + k, extra[k]);
+  for (uint32_t k = 0; k < kNewLabels; ++k) WriteRecord(guest, table, records, kFirstNewLabel + k, extra[k]);
+  for (uint32_t k = 0; k < more.size(); ++k) WriteRecord(guest, table, records, kExtendedRecords + k, more[k]);
   // The one write outside the block: from here on every lookup of a sheet-6 id goes through the
   // extended table (records 0..196 the same bytes as before).
   Write32(guest, kSheetPointer, table);
   out.table = table;
+  out.records = records;
   return out;
 }
 
-std::string DescribeInstalled(const GuestBytes& guest, uint32_t original) {
+std::string DescribeInstalled(const GuestBytes& guest, uint32_t original, bool lobby, const DigitInk* ink) {
   const uint32_t table = guest.ReadBe32(kSheetPointer);
   if (table == original) {
     return "the sheet-6 sprite table pointer still names the original table (" + Hex(original) + ")";
   }
+  const uint32_t count = lobby ? kLobbyRecords : kExtendedRecords;
   uint32_t differ = 0;
   for (uint32_t i = 0; i < kRecords; ++i) {
-    differ += ReadRecord(guest, table, kExtendedRecords, i) != ReadRecord(guest, original, kRecords, i);
+    differ += ReadRecord(guest, table, count, i) != ReadRecord(guest, original, kRecords, i);
   }
+  const std::string blank_cell = "show the blank cell (" + std::to_string(kBlankX) + "," + std::to_string(kBlankY) + ")";
   const std::array<Record, kNewLabels> labels = NewRecords(true), blanks = NewRecords(false);
   bool are_labels = true, are_blank = true;
   for (uint32_t k = 0; k < kNewLabels; ++k) {
-    const std::optional<Record> r = ReadRecord(guest, table, kExtendedRecords, kFirstNewLabel + k);
+    const std::optional<Record> r = ReadRecord(guest, table, count, kFirstNewLabel + k);
     are_labels = are_labels && r == labels[k];
     are_blank = are_blank && r == blanks[k];
   }
-  std::string text = "the sheet-6 sprite table pointer names " + Hex(table) + ": ";
+  std::string text = "the sheet-6 sprite table pointer names " + Hex(table) +
+                     (lobby ? " (" + std::to_string(kLobbyRecords) + " records)" : std::string()) + ": ";
   text += differ == 0 ? std::string("records 0-196 equal the original")
                       : std::to_string(differ) + " of records 0-196 differ from the original";
   text += are_labels  ? "; records 197-203 show the COS. 11-17 cells"
-          : are_blank ? "; records 197-203 show the blank cell (" + std::to_string(kBlankX) + "," +
-                            std::to_string(kBlankY) + ")"
+          : are_blank ? "; records 197-203 " + blank_cell
                       : std::string("; records 197-203 hold something else");
+  if (lobby) {
+    const std::array<Record, kDigitRecords> digits = DigitRecords(ink), digit_blanks = DigitRecords(nullptr);
+    bool are_digits = ink != nullptr, are_digit_blank = true;
+    for (uint32_t k = 0; k < kDigitRecords; ++k) {
+      const std::optional<Record> r = ReadRecord(guest, table, count, kButtonRecord + k);
+      are_digits = are_digits && r == digits[k];
+      are_digit_blank = are_digit_blank && r == digit_blanks[k];
+    }
+    text += are_digits        ? "; records 204-214 show the digit cells"
+            : are_digit_blank ? "; records 204-214 " + blank_cell
+                              : std::string("; records 204-214 hold something else");
+    // Task 14 fix 1: the row parts 215-253.
+    const std::array<Record, kPartRecords> parts = PartRecords(true), part_blanks = PartRecords(false);
+    bool are_parts = ink != nullptr, are_part_blank = true;
+    for (uint32_t k = 0; k < kPartRecords; ++k) {
+      const std::optional<Record> r = ReadRecord(guest, table, count, kLeftRecord + k);
+      are_parts = are_parts && r == parts[k];
+      are_part_blank = are_part_blank && r == part_blanks[k];
+    }
+    text += are_parts        ? "; records 215-253 show the row parts"
+            : are_part_blank ? "; records 215-253 " + blank_cell
+                             : std::string("; records 215-253 hold something else");
+  }
   return text;
 }
 
@@ -304,8 +335,17 @@ class OverlayAsSource final : public afs::Source {
 
 }  // namespace
 
-std::shared_ptr<const afs::Overlay> BuildLabelOverlay(const std::filesystem::path& game_root, std::string* error,
-                                                      std::shared_ptr<const afs::Overlay> over) {
+LabelArt BuildLabelArt(const std::filesystem::path& game_root, bool lobby, std::shared_ptr<const afs::Overlay> over) {
+  LabelArt art;
+  if (!lobby) art.digits_error = kNotInMatch;
+  // The archive itself fails: every part this process composes is refused with that reason.
+  const auto refuse = [&](const std::string& why) {
+    art.overlay = nullptr;
+    art.ink.reset();
+    art.labels_error = why;
+    if (lobby) art.digits_error = why;
+    return art;
+  };
   const std::string archive = kSprArchive;
   std::shared_ptr<const afs::Source> original;
   if (over) {
@@ -313,49 +353,270 @@ std::shared_ptr<const afs::Overlay> BuildLabelOverlay(const std::filesystem::pat
   } else {
     original = afs::FileSource::Open(game_root / archive);
   }
-  if (!original) {
-    *error = "cannot open " + archive + " in the game folder";
-    return nullptr;
-  }
+  if (!original) return refuse("cannot open " + archive + " in the game folder");
   std::string why;
   const std::optional<afs::Toc> toc = afs::ReadToc(*original, &why);
-  if (!toc) {
-    *error = archive + ": " + why;
-    return nullptr;
-  }
+  if (!toc) return refuse(archive + ": " + why);
   if (toc->count <= kSprChrW) {
-    *error = archive + " has " + std::to_string(toc->count) + " entries; spChrN.xpr and spChrW.xpr are entries 8 and 9";
-    return nullptr;
+    return refuse(archive + " has " + std::to_string(toc->count) +
+                  " entries; spChrN.xpr and spChrW.xpr are entries 8 and 9");
   }
+  const uint32_t entries[2] = {kSprChrN, kSprChrW};
+  const auto name = [&](int j) {
+    return archive + " entry " + std::to_string(entries[j]) + (j == 0 ? " (spChrN.xpr)" : " (spChrW.xpr)");
+  };
+  // Each entry is read once, when a part first needs it (entry 9 is not read when entry 8 already refused
+  // the only part a match process composes, as before).
+  std::vector<uint8_t> bytes[2];
+  bool loaded[2] = {false, false};
+  bool unreadable = false;
+  // One part into both entries or into neither: composed on copies, which replace the entries only when
+  // both composed. Returns "" or why (the entry named).
+  const auto part = [&](const std::function<std::string(std::vector<uint8_t>*, int)>& compose) -> std::string {
+    std::vector<uint8_t> copy[2];
+    for (int j = 0; j < 2; ++j) {
+      if (!loaded[j]) {
+        bytes[j].resize(toc->sizes[entries[j]]);
+        if (!original->Read(toc->offsets[entries[j]], bytes[j].data(), bytes[j].size())) {
+          unreadable = true;
+          return name(j) + ": cannot be read";
+        }
+        loaded[j] = true;
+      }
+      copy[j] = bytes[j];
+      const std::string refused = compose(&copy[j], j);
+      if (!refused.empty()) return name(j) + ": " + refused;
+    }
+    bytes[0] = std::move(copy[0]);
+    bytes[1] = std::move(copy[1]);
+    return {};
+  };
+  art.labels_error = part([](std::vector<uint8_t>* xpr, int) { return ComposeLabels(xpr); });
+  if (unreadable) return refuse(art.labels_error);
+  if (lobby) {
+    DigitInk ink;
+    art.digits_error = part([&](std::vector<uint8_t>* xpr, int j) { return ComposeDigits(xpr, j == 0 ? &ink : nullptr); });
+    if (unreadable) return refuse(art.digits_error);
+    if (art.digits_error.empty()) art.ink = ink;
+  }
+  if (!art.labels_error.empty() && !art.digits_error.empty()) return art;  // nothing composed: no overlay
   std::vector<afs::Replacement> replacements;
-  for (const uint32_t entry : {kSprChrN, kSprChrW}) {
-    const std::string name = archive + " entry " + std::to_string(entry) + (entry == kSprChrN ? " (spChrN.xpr)" : " (spChrW.xpr)");
-    std::vector<uint8_t> bytes(toc->sizes[entry]);
-    if (!original->Read(toc->offsets[entry], bytes.data(), bytes.size())) {
-      *error = name + ": cannot be read";
-      return nullptr;
-    }
-    why = ComposeLabels(&bytes);
-    if (!why.empty()) {
-      *error = name + ": " + why;
-      return nullptr;
-    }
-    replacements.push_back({entry, std::make_shared<afs::MemorySource>(std::move(bytes))});
-  }
+  for (int j = 0; j < 2; ++j) replacements.push_back({entries[j], std::make_shared<afs::MemorySource>(std::move(bytes[j]))});
   std::shared_ptr<const afs::Overlay> overlay = afs::Overlay::Build(original, std::move(replacements), &why);
-  if (!overlay) {
-    *error = archive + ": " + why;
-    return nullptr;
-  }
+  if (!overlay) return refuse(archive + ": " + why);
   // Same-size entries in the layout the game derives from the sizes: the combined archive is the
   // original apart from the composed texels. An archive laid out otherwise would move.
   bool same = overlay->size() == original->size();
   for (uint32_t i = 0; same && i < toc->count; ++i) same = overlay->entry_offset(i) == toc->offsets[i];
-  if (!same) {
-    *error = archive + ": the combined archive would not keep the original layout";
-    return nullptr;
+  if (!same) return refuse(archive + ": the combined archive would not keep the original layout");
+  art.overlay = std::move(overlay);
+  return art;
+}
+
+std::shared_ptr<const afs::Overlay> BuildLabelOverlay(const std::filesystem::path& game_root, std::string* error,
+                                                      std::shared_ptr<const afs::Overlay> over) {
+  LabelArt art = BuildLabelArt(game_root, false, std::move(over));
+  if (!art.overlay) *error = art.labels_error;
+  return art.overlay;
+}
+
+// ---- The digit cells.
+
+std::array<int, 3> DigitsOf(uint32_t number) {
+  if (number > 999) return {-1, -1, -1};
+  return {number >= 100 ? int(number / 100) : -1, number >= 10 ? int(number / 10 % 10) : -1, int(number % 10)};
+}
+
+std::string ComposeDigits(std::vector<uint8_t>* xpr, DigitInk* ink) {
+  std::string why;
+  const std::optional<size_t> at = FindImage0(*xpr, &why);
+  if (!at) return why;
+  const std::vector<uint8_t> image = Untile8(xpr->data() + *at, kAtlasWidth, kAtlasHeight);
+  const auto where = [](int x, int y) { return "(" + std::to_string(x) + "," + std::to_string(y) + ")"; };
+  if (!AllZero(image, kButtonCell[0], kButtonCell[1], kCellWidth, kCellHeight)) {
+    return "the button cell " + where(kButtonCell[0], kButtonCell[1]) + " is not empty";
   }
-  return overlay;
+  for (uint32_t d = 0; d < kDigits; ++d) {
+    if (!AllZero(image, kDigitCells[d][0], kDigitCells[d][1], kDigitWidth, kDigitHeight)) {
+      return "digit cell " + std::to_string(d) + " " + where(kDigitCells[d][0], kDigitCells[d][1]) + " is not empty";
+    }
+  }
+  // The rings padded below: the rows just above and just below each cell, at its columns (ruling C130).
+  const auto ring_rows = [](uint32_t d) { return std::array<int, 2>{kDigitCells[d][1] - 1, kDigitCells[d][1] + kDigitHeight}; };
+  for (uint32_t d = 0; d < kDigits; ++d) {
+    for (const int y : ring_rows(d)) {
+      for (int x = kDigitCells[d][0]; x < kDigitCells[d][0] + kDigitWidth; ++x) {
+        if (image[size_t(y) * kAtlasWidth + size_t(x)] != 0) {
+          return "digit cell " + std::to_string(d) + "'s ring " + where(x, y) + " is not empty";
+        }
+      }
+    }
+  }
+  const Record& ten = kOldLabelRecords[kOldLabels - 1];
+  if (AllZero(image, ten.x0, ten.y0, ten.x1 - ten.x0, ten.y1 - ten.y0)) return "the COS. 10 label is empty";
+  // Where each digit's block is: 1..9 in COS. 1..9's cells, 0 over COS. 10's "0".
+  std::array<std::array<int, 2>, kDigits> from;
+  from[0] = {ten.x0 + kDigitToX, ten.y0 + kDigitY};
+  for (uint32_t d = 1; d < kDigits; ++d) {
+    from[d] = {kOldLabelRecords[d - 1].x0 + kDigitFromX, kOldLabelRecords[d - 1].y0 + kDigitY};
+    if (AllZero(image, from[d][0], from[d][1], kDigitWidth, kDigitHeight)) {
+      return "the digit of COS. " + std::to_string(d) + " is empty";
+    }
+  }
+  if (AllZero(image, from[0][0], from[0][1], kDigitWidth, kDigitHeight)) return "the 0 of COS. 10 is empty";
+  const auto at_xy = [](int x, int y) { return size_t(y) * kAtlasWidth + size_t(x); };
+  // The button background at each row of COS. 10's cell: its column kBackgroundX.
+  const auto background = [&](int row) { return image[at_xy(ten.x0 + kBackgroundX, ten.y0 + row)]; };
+  // The fillers are cut from the composed button's band (ruling C130): its columns kBandFirst..kBandLast must be its
+  // plate at every band row. The number area (kNumberX..) is the plate by construction; the rest is COS. 10's own.
+  for (int y = kDigitY; y < kBottomRow; ++y) {
+    for (int x = kBandFirst; x <= kBandLast; ++x) {
+      const bool number = x >= kNumberX && x < kNumberX + kNumberWidth;
+      if (!number && image[at_xy(ten.x0 + x, ten.y0 + y)] != background(y)) {
+        return "the button's column " + std::to_string(x) + " differs from its column " + std::to_string(kBackgroundX) +
+               " at row " + std::to_string(y);
+      }
+    }
+  }
+  DigitInk measured;
+  for (uint32_t d = 0; d < kDigits; ++d) {
+    InkExtent e;
+    for (int x = 0; x < kDigitWidth; ++x) {
+      for (int y = 0; y < kDigitHeight; ++y) {
+        const int off = int(image[at_xy(from[d][0] + x, from[d][1] + y)]) - int(background(kDigitY + y));
+        if (off < kInkThreshold && -off < kInkThreshold) continue;
+        if (e.first < 0) e.first = x;
+        e.last = x;
+      }
+    }
+    if (e.first < 0) return "digit " + std::to_string(d) + " shows no ink against the button background";
+    measured[d] = e;
+  }
+  // Compose on the untiled copy, then write back only the texels of the eleven cells.
+  std::vector<uint8_t> out = image;
+  const int bx = kButtonCell[0], by = kButtonCell[1];
+  for (int y = 0; y < kCellHeight; ++y) {
+    for (int x = 0; x < kCellWidth; ++x) {
+      const bool number = x >= kNumberX && x < kNumberX + kNumberWidth;
+      out[at_xy(bx + x, by + y)] = image[at_xy(ten.x0 + (number ? kBackgroundX : x), ten.y0 + y)];
+    }
+  }
+  for (uint32_t d = 0; d < kDigits; ++d) {
+    for (int y = 0; y < kDigitHeight; ++y) {
+      for (int x = 0; x < kDigitWidth; ++x) {
+        out[at_xy(kDigitCells[d][0] + x, kDigitCells[d][1] + y)] = image[at_xy(from[d][0] + x, from[d][1] + y)];
+      }
+    }
+    // The ring above / below: the plate of the button's row just above / below the band.
+    const std::array<int, 2> rows = ring_rows(d);
+    for (int x = 0; x < kDigitWidth; ++x) {
+      out[at_xy(kDigitCells[d][0] + x, rows[0])] = background(kDigitY - 1);
+      out[at_xy(kDigitCells[d][0] + x, rows[1])] = background(kBottomRow);
+    }
+  }
+  const auto write_back = [&](int x0, int y0, int width, int height) {
+    for (int y = y0; y < y0 + height; ++y) {
+      for (int x = x0; x < x0 + width; ++x) {
+        (*xpr)[*at + TiledOffset8(uint32_t(x), uint32_t(y), kAtlasWidth)] = out[at_xy(x, y)];
+      }
+    }
+  };
+  write_back(bx, by, kCellWidth, kCellHeight);
+  for (uint32_t d = 0; d < kDigits; ++d) {
+    write_back(kDigitCells[d][0], kDigitCells[d][1] - 1, kDigitWidth, kDigitHeight + 2);  // the cell and its ring rows
+  }
+  if (ink) *ink = measured;
+  return {};
+}
+
+Glyph GlyphOf(const DigitInk& ink, uint32_t digit) {
+  if (digit >= kDigits) return {};
+  return {ink[digit].first, ink[digit].last};
+}
+
+int FillerColumn(int width) {
+  if (width < 1 || width > kBandWidth) return 0;
+  return kBandFirst + 1 + width - 1 <= kBandLast - 1 ? kBandFirst + 1 : kBandFirst;
+}
+
+std::optional<Part> PartOf(uint32_t record) {
+  const int band_rows = kBottomRow - kDigitY;
+  switch (record) {
+    case kLeftRecord:
+      return Part{record, 0, 0, kBandFirst, kLabelHeight};
+    case kRightRecord:
+      return Part{record, kBandLast + 1, 0, kLabelWidth - (kBandLast + 1), kLabelHeight};
+    case kTopRecord:
+      return Part{record, kBandFirst, 0, kBandWidth, kDigitY};
+    case kBottomRecord:
+      return Part{record, kBandFirst, kBottomRow, kBandWidth, kLabelHeight - kBottomRow};
+    default:
+      break;
+  }
+  if (record < kFirstFillerRecord || record >= kLobbyRecords) return std::nullopt;
+  const int width = int(record - kFirstFillerRecord) + 1;
+  return Part{record, FillerColumn(width), kDigitY, width, band_rows};
+}
+
+std::array<Record, kPartRecords> PartRecords(bool art) {
+  const Record& ten = kOldLabelRecords[kOldLabels - 1];
+  std::array<Record, kPartRecords> out;
+  for (uint32_t k = 0; k < kPartRecords; ++k) {
+    const Part p = *PartOf(kLeftRecord + k);
+    const int x = art ? kButtonCell[0] + p.column : kBlankX, y = art ? kButtonCell[1] + p.row : kBlankY;
+    out[k] = {int16_t(x), int16_t(y), int16_t(x + p.width), int16_t(y + p.height), ten.sheet, ten.image};
+  }
+  return out;
+}
+
+std::array<Record, kDigitRecords> DigitRecords(const DigitInk* ink) {
+  const Record& ten = kOldLabelRecords[kOldLabels - 1];
+  const auto cell = [&](int x, int y, int width, int height) {
+    return Record{int16_t(x), int16_t(y), int16_t(x + width), int16_t(y + height), ten.sheet, ten.image};
+  };
+  std::array<Record, kDigitRecords> out;
+  out[0] = ink ? cell(kButtonCell[0], kButtonCell[1], ten.x1 - ten.x0, ten.y1 - ten.y0) : BlankRecord();
+  for (uint32_t d = 0; d < kDigits; ++d) {
+    if (ink) {
+      const Glyph g = GlyphOf(*ink, d);
+      out[1 + d] = cell(kDigitCells[d][0] + g.first, kDigitCells[d][1], g.last - g.first + 1, kDigitHeight);
+    } else {
+      out[1 + d] = cell(kBlankX, kBlankY, kDigitWidth, kDigitHeight);
+    }
+  }
+  return out;
+}
+
+std::string DescribeInk(const DigitInk& ink) {
+  std::string text;
+  for (uint32_t d = 0; d < kDigits; ++d) {
+    text += (d ? " " : "") + std::to_string(d) + ":" + std::to_string(ink[d].first) + "-" + std::to_string(ink[d].last);
+  }
+  return text;
+}
+
+std::string OverlayParts(const LabelArt& art) {
+  const bool labels = art.labels_error.empty(), digits = art.digits_error.empty();
+  return labels && digits ? "(COS. 11-17, digit cells)" : labels ? "(COS. 11-17)" : digits ? "(digit cells)" : "";
+}
+
+void NotInstalled(LabelArt* art, const std::string& why) {
+  if (art->labels_error.empty()) art->labels_error = why;
+  if (art->digits_error.empty()) art->digits_error = why;
+  art->ink.reset();
+  art->overlay = nullptr;
+}
+
+Extended ExtendTableFor(const GuestBytes& guest, const AllocFn& alloc, bool lobby, const LabelArt& art) {
+  std::vector<Record> more;
+  if (lobby) {
+    const bool composed = art.digits_error.empty() && art.ink;
+    const std::array<Record, kDigitRecords> digits = DigitRecords(composed ? &*art.ink : nullptr);
+    const std::array<Record, kPartRecords> parts = PartRecords(composed);
+    more.assign(digits.begin(), digits.end());
+    more.insert(more.end(), parts.begin(), parts.end());
+  }
+  return ExtendTable(guest, alloc, NewRecords(art.labels_error.empty()), more);
 }
 
 }  // namespace doa4::labels

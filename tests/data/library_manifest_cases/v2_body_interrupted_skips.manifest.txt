@@ -1,0 +1,10 @@
+doa4-costumes 2
+file k1-body.tpr 4096 a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+file k1-body.cat 2048 b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
+file k1u2-body.tpr 4100 6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c
+file k1u2-body.cat 2050 7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d
+file k1-surface.bin 100 3939393939393939393939393939393939393939
+outfit 3 k1 2 none
+body k1-body.tpr k1-body.cat
+package k1-body.tpr surface=k1-surface.bin
+body k1u2-body.tpr k1u2-body.cat

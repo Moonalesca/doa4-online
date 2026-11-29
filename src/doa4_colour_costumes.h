@@ -1,7 +1,8 @@
 // The colour costumes, in every process of the build (lobby, online session, record, replay; which process makes the
 // files, puts the rows in its tables or must refuse to run is decided in doa4_colour_make.h): seven compiled-in slots
 // (Alpha-152: red takes over COS. 2's list entry, blue and lilac appended; Spartan-458: four appended), each a body
-// .tpr served in an avt.afs creature-placeholder entry.
+// .tpr served in an avt.afs creature-placeholder entry in a match process; a lobby process lists them in the costume
+// library instead (LibraryEntries, Held: appended chrone.afs entries, costume limit plan Task 11).
 // This module is the one place that knows the slots: the slot table, loading the seven texture files from a private
 // folder (a stand-in per slot that fails), the overlay replacements, the costume-table rows for costumes::Apply, the
 // first-read labels and Alpha's colour rows. "Bytes for slot X, or a stand-in": the upstream step later swaps only the
@@ -39,6 +40,8 @@
 #include "doa4_afs_overlay.h"
 #include "doa4_costumes.h"
 #include "doa4_guest.h"
+#include "doa4_library.h"
+#include "doa4_library_layout.h"
 
 namespace doa4::colour_costumes {
 
@@ -110,6 +113,27 @@ std::map<std::string, std::vector<afs::Replacement>> Replacements(const Status& 
 std::vector<costumes::Extra> TableExtras(const Status& s);
 // Per archive, per entry: "colour <name>" (a shared entry: its first slot's name). Empty unless s.usable.
 std::map<std::string, std::map<uint32_t, std::string>> EntryLabels(const Status& s, const GuestBytes& guest);
+
+// A LOBBY process (costume limit plan Task 11, design 5.2): the slots are built-in entries of the costume library
+// (library::Order's `builtin`), served from appended chrone.afs entries; avt.afs is not replaced. A match process keeps
+// Replacements, TableExtras and EntryLabels above (ruling C1).
+// LibraryEntries: one Entry per slot, in the table's order; none unless s.usable. Every entry is held (ruling C90: a slot
+// whose file is missing or wrong stays listed and serves its stand-in); replaces and retail_cat (= cat_file) from its
+// SlotDef. Its costume: the slot's character, head 0, label "colour <name>", source empty, body_tpr {"<name>.tpr", size,
+// sha1} from the SlotDef, no other file, and library::Identity of that (the compiled-in SHA-1, also for a slot served by
+// its stand-in).
+std::vector<library::Entry> LibraryEntries(const Status& s);
+// The sources Layout::AppendedEntries reads: one Checked per entry of LibraryEntries(s) (the same costume, so the two pair
+// by identity), body_tpr = LoadedSlot::tpr (the slot's file, or its stand-in), no other source. None unless s.usable.
+std::vector<library::Checked> Held(const Status& s);
+// The colour outcome of a lobby process (ruling C92): kNotUsable when no slot was given to Order (not usable, vanilla, or
+// the test switch DOA4_COLOURS_TEST_UNEQUAL); kInstalled when the library is installed with at least one slot in its list;
+// else kDropped (the slots went with the library). MustRefuse never refuses a lobby.
+InstallOutcome LobbyOutcome(size_t slots_given, size_t slots_listed, bool library_installed);
+// For each Applied of costumes::Apply over `rows`, the index of the row it came from (rows.size() when none). Apply goes
+// through the characters in ascending order and through each one's rows in their order, leaving out the refused ones, so
+// the match walks each character's rows from after her last match (labels may repeat).
+std::vector<size_t> AppliedRows(const std::vector<costumes::Extra>& rows, const std::vector<costumes::Applied>& applied);
 
 // Alpha's body RefractColor and outline tint per slot.
 struct AlphaRow {

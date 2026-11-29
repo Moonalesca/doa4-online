@@ -209,7 +209,20 @@ std::string TweakPatcher::Apply(const GuestBytes& guest, size_t tweak, bool on,
 
 std::string TweakPatcher::CarrySuits(const GuestBytes& guest, const AllocFn& alloc, uint32_t character,
                                      const std::vector<uint8_t>& models) {
+  return CarrySuits(guest, alloc, character, models, std::vector<uint8_t>(models.size(), uint8_t(1)));
+}
+
+std::string TweakPatcher::CarrySuits(const GuestBytes& guest, const AllocFn& alloc, uint32_t character,
+                                     const std::vector<uint8_t>& models, const std::vector<uint8_t>& variants) {
   if (!captured()) return "the original bytes were never recorded";
+  if (variants.size() != models.size()) {
+    return std::format("charId {}: {} variant counts for {} costumes", character, variants.size(), models.size());
+  }
+  // Costume i is the list entries models[i] .. models[i] + variants[i] - 1 (its records are consecutive models).
+  std::vector<uint8_t> entries;
+  for (size_t i = 0; i < models.size(); ++i) {
+    for (uint32_t v = 0; v < variants[i]; ++v) entries.push_back(uint8_t(models[i] + v));
+  }
   for (size_t t = 0; t < patches_.size(); ++t) {
     std::vector<Patch>& patches = patches_[t];
     size_t at = patches.size();
@@ -239,8 +252,9 @@ std::string TweakPatcher::CarrySuits(const GuestBytes& guest, const AllocFn& all
       return std::format("charId {}: no guest memory for her box to keep her suits; the box cannot be changed", character);
     }
     const costume_lists::Tables& other_from = is_on ? box_off : box_on;
-    costume_lists::FillMoved(guest, other_from, models, list_block, variants_block, costume_lists::kFullBlock);
-    const costume_lists::Tables other{list_block, variants_block, other_from.length + k, other_from.maximum + k};
+    costume_lists::FillMoved(guest, other_from, entries, list_block, variants_block, costume_lists::kFullBlock, variants);
+    const costume_lists::Tables other{list_block, variants_block, other_from.length + uint32_t(entries.size()),
+                                      other_from.maximum + k};
     const costume_lists::Tables with_on = is_on ? now : other;
     const costume_lists::Tables with_off = is_on ? other : now;
     if (with_on.maximum > costume_lists::kCostumeLimit) {

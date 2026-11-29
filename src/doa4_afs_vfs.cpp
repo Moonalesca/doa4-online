@@ -47,18 +47,16 @@ class OverlayEntry final : public Entry {
   void Keep(std::unique_ptr<Entry> original) { original_ = std::move(original); }
   const Overlay& overlay() const { return *overlay_; }
 
-  // Logs the first read of each replaced entry: evidence the game loaded the replaced bytes. There
-  // is one OverlayEntry per device and archive, so this is once per (device, archive, entry), and
+  // Logs the first read of each replaced or appended entry: evidence the game loaded those bytes
+  // (an appended one by its archive entry number, "read: appended ..."; FirstReadText). There is
+  // one OverlayEntry per device and archive, so this is once per (device, archive, entry), and
   // the line ends with the device the VFS opened (" via \Device\Cdrom0"), so a read through each
   // device tree shows.
   void NoteRead(uint64_t offset) {
-    const int entry = overlay_->ReplacedEntryAt(offset);
-    if (entry < 0) return;
-    std::lock_guard<std::mutex> lock(seen_mutex_);
-    if (!seen_.insert(entry).second) return;
-    const auto it = labels_.find(uint32_t(entry));
-    REXLOG_INFO("[doa4][AFS] {} entry {} read: {} via {}", archive_, entry,
-                it == labels_.end() ? std::string("?") : it->second, via_);
+    const std::optional<FirstRead> read = first_reads_.Note(*overlay_, offset);
+    if (!read) return;
+    REXLOG_INFO("[doa4][AFS] {} entry {} read: {} via {}", archive_, read->entry,
+                FirstReadText(*read, labels_), via_);
   }
 
  private:
@@ -67,8 +65,7 @@ class OverlayEntry final : public Entry {
   std::string via_;  // the device's mount path, e.g. \Device\Cdrom0
   std::map<uint32_t, std::string> labels_;
   std::unique_ptr<Entry> original_;
-  std::mutex seen_mutex_;
-  std::set<int> seen_;
+  FirstReads first_reads_;
 };
 
 class OverlayFile final : public File {

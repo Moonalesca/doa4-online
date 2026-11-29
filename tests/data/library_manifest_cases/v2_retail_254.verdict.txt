@@ -1,0 +1,12 @@
+result=ok
+files=2
+file.0=k1-body.cat 2048 b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
+file.1=k1-body.tpr 4096 a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+parts=0
+outfits=1
+outfit.0=3 k1 1 1
+outfit.0.body.0=k1-body.tpr k1-body.cat
+outfit.0.row.0=retail 254
+outfit.0.record.0=body 0 row 0
+outfit.0.package.0=k1-body.tpr -
+outfit.0.identity=f57dfcc1a3c9f1dcacd03be5335dc6bd8b367192

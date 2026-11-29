@@ -1,0 +1,593 @@
+"""The conversion driver (DOA2U phase 2, Part D, Task 11): runs the DOA4 Character Editor's own conversion
+(`_internal/worker.py --build`, third-party code, read-only here) once per DOA2U recipe and reports.
+
+Rules (plan Task 11, ledger Q11.1-Q11.6, s5_check B1-N5):
+- one `--build` per recipe, never a shared group run, at most 2 at once (catalog.py MAX_CONVERSIONS);
+- the command is build_import's (assets.py:115): `<engine>/_internal/python/python.exe -B <engine>/_internal/worker.py
+  --build <attempt>/recipe-input.json --output <attempt>/build`, with no -I; isolation comes from the environment as
+  runtime_environment() makes it (assets.py:15-26), plus DOA4_EDITOR_EXE and DOA4_EDITOR_CACHE; cwd = `_internal`,
+  no console window, stdout and stderr into `<attempt>/import.log` (assets.py:34-38);
+- recipe-input.json = the recipe record plus the four keys build_import adds (assets.py:108-111), with
+  source_executable = the path check_doa2u returned (ruled; build_import would pass the unrestored xbe);
+- every attempt gets a new folder `<cache>/<asset>-<n>-<uuid8>/`, refused unless it lies strictly under the cache and
+  does not exist yet (editor_paths.py:37-39; the worker makes `build` itself, worker.py:186);
+- ok = exit 0 AND build/runtime/package.json with upper_arm_frame "whole_arm" AND <target>.tpr, .cat and
+  doa2u-surface.bin (assets.py:119-121, catalog.py:172);
+- a failure is retried once in a fresh folder (P2.4 b, P3.3 c); a mismatch with the known copy is re-converted once and
+  then reported "differs from the known copy" and still written (design G8); at most 3 runs per recipe;
+- ein05 runs once: a failure is the named skip "ein05: skipped (known editor failure)" (Q11.3);
+- a timeout ends the whole process tree (taskkill /T /F) and counts as a failure.
+A worker crash is a recipe failure, never an exception out of the driver; refusals of the inputs are ImportRefused.
+"""
+import concurrent.futures
+import copy
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import time
+import uuid
+
+from . import ImportRefused, sources
+from . import reuse as _reuse
+from .split import PIVOT_CHARACTERS, ROUTES
+
+MAX_PARALLEL = 2      # the default and the cap without --from-game (the editor's MAX_CONVERSIONS; plan-check B3)
+# The --from-game slot rule (one-pick spec 4.7a, plan-check S14, Task 0's measurement, ruling R1): slots =
+# max(1, min(cores - CORE_RESERVE, floor(free RAM x RAM_SHARE / WORKER_PEAK), MAX_SLOTS)); free RAM in bytes.
+MAX_SLOTS = 8
+WORKER_PEAK = 660 * 1024 * 1024
+CORE_RESERVE = 2
+RAM_SHARE = 0.5
+EIN05 = "ein05"
+EIN05_SKIP = "ein05: skipped (known editor failure)"
+EIN05_PASSED = "ein05: converted (the known editor failure did not occur)"
+ARCHIVE_COSTUMES = ("hel09", "tin11")  # P2.4 c: real costumes outside the menu
+LEFT_OUT = "left out (not a costume, P2.4 c)"
+ARCHIVES = ("datadvd", "datahdd", "datahdd2")
+SAME = "same as the known copy"
+DIFFERS = "differs from the known copy"
+NO_KNOWN_COPY = "no known copy: comparison not made"
+LOG_TAIL = 15  # cli.py:28 prints the last 15 lines of a failing step's log
+DROP_ENV = ("PYTHONPATH", "PYTHONHOME", "DOA4_EDITOR_AFS_OWNER")
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_BIN = re.compile(r"runtime/doa2u-[^/]+\.bin\Z")
+PIVOT_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pivot_worker.py")
+_HEX64 = re.compile(r"[0-9a-fA-F]{64}\Z")
+
+
+# ------------------------------------------------------------------------------------------------------------ slots
+def slot_count(cores: int, free_ram: int, worker_peak: int) -> int:
+    """The number of conversions run at once under --from-game (module constants above)."""
+    return max(1, min(cores - CORE_RESERVE, math.floor(free_ram * RAM_SHARE / worker_peak), MAX_SLOTS))
+
+
+def free_ram() -> int:
+    """GlobalMemoryStatusEx().ullAvailPhys in bytes (Windows; elsewhere ctypes has no windll and this raises)."""
+    import ctypes
+
+    class MemoryStatusEx(ctypes.Structure):   # MEMORYSTATUSEX (sysinfoapi.h): two DWORDs, seven DWORDLONGs
+        _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32)] + [
+            (name, ctypes.c_uint64) for name in ("ullTotalPhys", "ullAvailPhys", "ullTotalPageFile", "ullAvailPageFile",
+                                                 "ullTotalVirtual", "ullAvailVirtual", "ullAvailExtendedVirtual")]
+    status = MemoryStatusEx()
+    status.dwLength = ctypes.sizeof(MemoryStatusEx)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        raise OSError("GlobalMemoryStatusEx failed")
+    return int(status.ullAvailPhys)
+
+
+def machine():
+    """(os.cpu_count(), free_ram()): the slot rule's two readings; either may be None or raise (the caller then uses
+    one slot)."""
+    return os.cpu_count(), free_ram()
+
+
+# ---------------------------------------------------------------------------------------------------------- recipes
+def build_recipes(data_dir):
+    """(recipes, left_out): the 251 records of doa2u-recipes.json in file order, then the Archive recipes for hel09 and
+    tin11 built as catalog.source_models builds Archive groups (catalog.py:103-128); every other Archive pair is
+    listed in left_out."""
+    with open(os.path.join(data_dir, "doa2u-recipes.json"), encoding="utf-8") as f:
+        specs = json.load(f)
+    inventory_path = os.path.join(data_dir, "source-inventory.json")
+    with open(inventory_path, encoding="utf-8") as f:
+        inventory = json.load(f)
+    recipes = [copy.deepcopy(s) for s in specs]
+    left_out = []
+    built = set()
+    for character in sorted({s["source"]["character"] for s in specs}):
+        rows = sorted((s for s in specs if s["source"]["character"] == character),
+                      key=lambda s: (s["source"]["menu_costume"], s["source"].get("menu_variant", 1)))
+        prefixes = {s["source"]["asset"][:3] for s in rows}
+        used = {s["source"]["asset"] for s in rows}
+        pairs = {}
+        for item in inventory:
+            stem, _, suffix = item.get("name", "").rpartition(".")
+            if stem[:3] not in prefixes or suffix not in ("xpr", "cat") or stem in used:
+                continue
+            pairs.setdefault((item["archive"], stem), {})[suffix] = item
+        for (archive, asset), pair in sorted(pairs.items()):
+            if set(pair) != {"xpr", "cat"}:
+                continue
+            archive_name = os.path.splitext(os.path.basename(archive))[0]
+            if archive_name not in ARCHIVES:
+                continue
+            if asset not in ARCHIVE_COSTUMES:
+                left_out.append(dict(asset=asset, character=character, archive=archive_name, reason=LEFT_OUT))
+                continue
+            spec = copy.deepcopy(rows[0])
+            spec["source"] = dict(asset=asset, character=character, internal_index=None,
+                                  archive_entries=[dict(archive=ARCHIVES.index(archive_name),
+                                                        entry=pair[suffix]["index"]) for suffix in ("xpr", "cat")])
+            spec["visual_description"] = "%s from %s; not in the enabled costume menu." % (asset, archive_name)
+            recipes.append(spec)
+            built.add(asset)
+    missing = [a for a in ARCHIVE_COSTUMES if a not in built]
+    if missing:
+        raise ImportRefused(inventory_path, "has no archive pair for " + ", ".join(missing))
+    return recipes, left_out
+
+
+def recipe_input(spec, *, source_directory, game_dir, source_executable):
+    """The recipe record plus exactly the four keys build_import adds (assets.py:108-111), in its order."""
+    out = dict(copy.deepcopy(spec), source_directory=source_directory, upper_arm_frame="whole_arm")
+    out["game_directory"] = os.path.abspath(game_dir)
+    out["source_executable"] = os.path.abspath(source_executable)
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------- process
+def default_worker_command(python, worker_py):
+    """build_import's command prefix (assets.py:115); the driver appends --build and --output."""
+    return [python, "-B", worker_py]
+
+
+def default_pivot_command(python, worker_py):
+    """The eye pivot route's prefix (Task 12b Q12b.8): our wrapper in place of the editor's bootstrap, same python and
+    arguments; worker_py is unused (the wrapper finds _internal from the interpreter)."""
+    return [python, "-B", PIVOT_WORKER]
+
+
+def route_for(character, route=None):
+    """'pivot' for a character the editor moves the eyes of (split.PIVOT_CHARACTERS, plan :46), else 'editor' (the
+    Task 11 command, unchanged); `route` forces one route for a whole call (controls, sibling caches)."""
+    if route is None:
+        return "pivot" if character in PIVOT_CHARACTERS else "editor"
+    if route not in ROUTES:
+        raise ImportRefused("route=%r" % (route,), "is not 'editor' or 'pivot'")
+    return route
+
+
+def worker_environment(base, *, editor_exe, cache_dir):
+    """runtime_environment() (assets.py:15-26) plus the editor's two keys. Names are matched case-insensitively,
+    as Windows reads them."""
+    env = {k: v for k, v in base.items()
+           if k.upper() not in DROP_ENV + ("DOA4_EDITOR_EXE", "DOA4_EDITOR_CACHE", "PYTHONNOUSERSITE", "PYTHONUTF8")}
+    env.update(DOA4_EDITOR_EXE=editor_exe, DOA4_EDITOR_CACHE=cache_dir, PYTHONNOUSERSITE="1", PYTHONUTF8="1")
+    return env
+
+
+def _attempt_dir(cache, asset, n):
+    return os.path.join(cache, "%s-%d-%s" % (asset, n, uuid.uuid4().hex[:8]))
+
+
+def check_attempt_dir(folder, cache):
+    """Refuse unless `folder` resolves strictly under `cache` and does not exist yet (editor_paths.py:37-39)."""
+    real, root = os.path.normcase(os.path.realpath(folder)), os.path.normcase(os.path.realpath(cache))
+    if real == root:
+        raise ImportRefused(folder, "is the cache folder itself")
+    try:
+        inside = os.path.commonpath([real, root]) == root
+    except ValueError:  # another drive
+        inside = False
+    if not inside:
+        raise ImportRefused(folder, "is not inside the cache folder " + cache)
+    if os.path.lexists(folder):
+        raise ImportRefused(folder, "already exists (each attempt needs a fresh folder)")
+
+
+def _end_tree(proc):
+    """End the worker and its native-probe grandchildren (killing python.exe alone leaves them running)."""
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        except OSError:
+            pass  # the kill below still ends the worker itself
+    if proc.poll() is None:
+        proc.kill()
+    try:
+        proc.wait(30)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _log_tail(log):
+    try:
+        with open(log, "rb") as f:
+            text = f.read().decode("utf-8", "replace")
+    except OSError as e:
+        return "(import.log unreadable: %s)" % e
+    return "\n".join(text.splitlines()[-LOG_TAIL:])
+
+
+def _check_outputs(build, target):
+    runtime = os.path.join(build, "runtime")
+    package = os.path.join(runtime, "package.json")
+    if not os.path.isfile(package):
+        return "exit code 0 but %s is missing" % package
+    try:
+        with open(package, encoding="utf-8") as f:
+            frame = json.load(f).get("upper_arm_frame")
+    except (OSError, ValueError, AttributeError) as e:
+        return "%s does not parse (%s)" % (package, e)
+    if frame != "whole_arm":
+        return "package.json upper_arm_frame is %r, not 'whole_arm'" % (frame,)
+    for name in (target + ".tpr", target + ".cat", "doa2u-surface.bin"):
+        if not os.path.isfile(os.path.join(runtime, name)):
+            return "exit code 0 but %s is missing" % os.path.join(runtime, name)
+    return None
+
+
+def _run_attempt(job, folder):
+    """One run in a fresh attempt folder: dict(folder, exit_code, seconds, reason) (reason None when ok)."""
+    started = time.monotonic()
+    run = dict(folder=folder, exit_code=None, seconds=0.0, reason=None, comparison=None)
+    try:
+        check_attempt_dir(folder, job["cache"])
+        os.makedirs(folder)
+        recipe_path = os.path.join(folder, "recipe-input.json")
+        with open(recipe_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(job["spec"], indent=2))
+    except (ImportRefused, OSError) as e:
+        run["reason"] = "could not prepare the attempt folder (%s)" % e
+        run["seconds"] = time.monotonic() - started
+        return run
+    build, log = os.path.join(folder, "build"), os.path.join(folder, "import.log")
+    argv = [*job["command"], "--build", recipe_path, "--output", build]
+    try:
+        with open(log, "wb") as out:
+            try:
+                proc = subprocess.Popen(argv, cwd=job["cwd"], env=job["env"], stdin=subprocess.DEVNULL, stdout=out,
+                                        stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
+            except OSError as e:
+                run["reason"] = "could not start the worker (%s)" % e
+            else:
+                try:
+                    run["exit_code"] = proc.wait(job["timeout"])
+                except subprocess.TimeoutExpired:
+                    _end_tree(proc)
+                    run["reason"] = "timeout after %g s" % job["timeout"]
+    except OSError as e:
+        run["reason"] = "could not write %s (%s)" % (log, e)
+    if run["reason"] is None:
+        if run["exit_code"] != 0:
+            run["reason"] = "worker exit code %d; last lines of %s:\n%s\n(step logs: %s)" % (
+                run["exit_code"], log, _log_tail(log), os.path.join(build, "logs"))
+        else:
+            run["reason"] = _check_outputs(build, job["target"])
+    run["seconds"] = time.monotonic() - started
+    return run
+
+
+# ------------------------------------------------------------------------------------------------------- comparison
+EXPECTED_SHAPE = 'the expected-hash list is not {"format": 2, "outputs": {asset: {route: {path: sha256}}}}'
+
+
+def load_expected(expected):
+    """{(asset, route): {relative path: sha256}} from a format 2 list `{"format": 2, "outputs": {asset: {route: {rel:
+    sha256}}}}` (Task 13b Q13b.7, ledger Q13.10), or {} when `expected` is None or absent (Q0.5). No format, format 1
+    or any other value, a route other than editor / pivot and a value that is not 64 hex digits are refused by name."""
+    if expected is None or not os.path.isfile(expected):
+        return {}
+    try:
+        with open(expected, encoding="utf-8") as f:
+            value = json.load(f)
+    except (OSError, ValueError) as e:
+        raise ImportRefused(expected, "the expected-hash list does not parse (%s)" % e)
+    if not isinstance(value, dict):
+        raise ImportRefused(expected, EXPECTED_SHAPE)
+    if "format" not in value:
+        raise ImportRefused(expected, 'the expected-hash list has no "format": 2')
+    if type(value["format"]) is not int or value["format"] != 2:
+        raise ImportRefused(expected, "the expected-hash list is format %s, not 2" % json.dumps(value["format"]))
+    outputs = value.get("outputs")
+    if not isinstance(outputs, dict) or not all(
+            isinstance(routes, dict) and all(isinstance(listed, dict) for listed in routes.values())
+            for routes in outputs.values()):
+        raise ImportRefused(expected, EXPECTED_SHAPE)
+    out = {}
+    for asset in sorted(outputs):  # fix round 1 (M4): 64 hex digits, compared lower-case
+        for route in sorted(outputs[asset]):
+            if route not in ROUTES:
+                raise ImportRefused(expected, "%s: route '%s' is not 'editor' or 'pivot'" % (asset, route))
+            listed = out[(asset, route)] = {}
+            for rel in sorted(outputs[asset][route]):
+                digest = outputs[asset][route][rel]
+                if not isinstance(digest, str) or not _HEX64.match(digest):
+                    raise ImportRefused(expected, "%s %s %s: not a SHA-256 (64 hex digits) in the expected-hash list"
+                                        % (asset, route, rel))
+                listed[rel] = digest.lower()
+    return out
+
+
+def write_expected(reports, path):
+    """Write the format 2 expected-hash list at `path` (temporary name, then rename; sorted keys) from convert()
+    reports: every entry with status `ok`, keyed (asset, entry route), the SHA-256 of each output file read now, rel
+    paths as output_files names them (the entry's `outputs`). An ok-differs, failed or skipped entry is not written
+    and is returned named; an (asset, route) in the reports twice is refused by name. Returns {"written": [(asset,
+    route)], "not_written": [{asset, route, status}]} (Q13b.7, s5_check B4)."""
+    outputs, seen, written, not_written = {}, set(), [], []
+    for report in reports:
+        for e in report["recipes"]:
+            key = (e["asset"], e["route"])
+            if key in seen:
+                raise ImportRefused(path, "%s %s is in the reports twice" % key)
+            seen.add(key)
+            if e["status"] != "ok":
+                not_written.append({"asset": e["asset"], "route": e["route"], "status": e["status"]})
+                continue
+            outputs.setdefault(e["asset"], {})[e["route"]] = {rel: _sha256(p) for rel, p in sorted(e["outputs"].items())}
+            written.append(key)
+    temp = path + ".tmp%d" % os.getpid()
+    try:
+        with open(temp, "w", encoding="utf-8") as f:
+            json.dump({"format": 2, "outputs": outputs}, f, indent=1, sort_keys=True)
+            f.write("\n")
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.remove(temp)
+    return {"written": sorted(written), "not_written": not_written}
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def output_files(build, target):
+    """{relative path: absolute path} of the files the library output uses: runtime/<target>.tpr, .cat and
+    runtime/doa2u-*.bin (Q11.4 as amended by S4). package.json and everything outside runtime/ are never in it."""
+    runtime = os.path.join(build, "runtime")
+    names = [n for n in (target + ".tpr", target + ".cat") if os.path.isfile(os.path.join(runtime, n))]
+    if os.path.isdir(runtime):
+        names += sorted(n for n in os.listdir(runtime)
+                        if _BIN.match("runtime/" + n) and os.path.isfile(os.path.join(runtime, n)))
+    return {"runtime/" + n: os.path.join(runtime, n) for n in names}
+
+
+def compare(build, target, listed):
+    """dict(result, differing, ignored) against one asset's list (None: no known copy)."""
+    if listed is None:
+        return dict(result=NO_KNOWN_COPY, differing=[], ignored=[])
+    keep = {"runtime/%s.tpr" % target, "runtime/%s.cat" % target}
+
+    def whitelisted(rel):
+        return rel in keep or bool(_BIN.match(rel))
+
+    actual = {rel: _sha256(path) for rel, path in output_files(build, target).items()}
+    ignored = sorted(rel for rel in listed if not whitelisted(rel))
+    paths = set(actual) | {rel for rel in listed if whitelisted(rel)}
+    differing = sorted(rel for rel in paths if actual.get(rel) != listed.get(rel))
+    return dict(result=DIFFERS if differing else SAME, differing=differing, ignored=ignored)
+
+
+# ----------------------------------------------------------------------------------------------------------- driver
+def _reused_entry(job):
+    """The entry served from the store (one-pick Task 2, R2), or None: the store's entry for the job's key must verify,
+    hold an ok or ok-differs conversion and have been compared against the same known-copy list as this job's (so its
+    comparison still holds). No attempt folder is made and no worker starts."""
+    hit = job["store"].get(job["key"])
+    if hit is None or hit["status"] not in ("ok", "ok-differs") or hit["listed"] != job["listed"]:
+        return None
+    return dict(asset=job["asset"], character=job["character"], target=job["target"], route=job["route"],
+                status=hit["status"], attempts=0, seconds=0.0, build=job["store"].folder(job["key"]),
+                outputs=hit["outputs"], comparison=hit["comparison"], reason=None, note=hit["note"], runs=[],
+                key=job["key"], reused=True, stored=True, reuse_note=None)
+
+
+def _store_and_clean(job, entry, runs):
+    """R2 + R3 (S11, S12): put the chosen conversion's outputs into the store, then clean every converted attempt of the
+    job down to its outputs (Task 0's KEEP files stay until library.build ends; the importer removes them after). A
+    store failure never fails the recipe: the entry says so and its attempt folders stay whole. Failed attempts are
+    never cleaned."""
+    try:
+        job["store"].put(job["key"], entry["outputs"], status=entry["status"], comparison=entry["comparison"],
+                         listed=job["listed"], note=entry["note"])
+    except (OSError, ValueError) as e:
+        entry["reuse_note"] = "not stored (%s: %s)" % (type(e).__name__, e)
+        return
+    entry["stored"] = True
+    for run in runs:
+        if run["reason"] is None:
+            try:
+                _reuse.clean_attempt(run["folder"], run["outputs"])
+            except OSError as e:
+                entry["reuse_note"] = "stored; %s not cleaned (%s)" % (run["folder"], e)
+
+
+def _convert_one(job):
+    if job.get("store") is not None:
+        served = _reused_entry(job)
+        if served is not None:
+            return served
+    ein05 = job["asset"] == EIN05
+    failures_allowed, reconversions_allowed = (1, 0) if ein05 else (2, 1)
+    runs, failed, reconverted, chosen = [], 0, 0, None
+    while True:
+        folder = _attempt_dir(job["cache"], job["asset"], len(runs) + 1)
+        try:
+            run = _run_attempt(job, folder)
+        except Exception as e:  # fix round 1 (I1): a driver-side error is this recipe's failure, never the run's
+            run = dict(folder=folder, exit_code=None, seconds=0.0, reason="driver error (%s: %s)" % (type(e).__name__, e),
+                       comparison=None)
+        runs.append(run)
+        if run["reason"] is None:
+            build = os.path.join(run["folder"], "build")
+            try:
+                run["comparison"] = compare(build, job["target"], job["listed"])
+                run["outputs"] = output_files(build, job["target"])
+            except Exception as e:  # I1: reading what the worker left (a sharing violation, a vanished file)
+                run["reason"] = "could not read the outputs (%s: %s)" % (type(e).__name__, e)
+                run["comparison"] = None
+        if run["reason"] is not None:
+            failed += 1
+            if failed < failures_allowed:
+                continue
+            break
+        chosen = run
+        if run["comparison"]["result"] == DIFFERS and reconverted < reconversions_allowed:
+            reconverted += 1
+            continue
+        break
+    entry = dict(asset=job["asset"], character=job["character"], target=job["target"], route=job["route"], status=None,
+                 attempts=len(runs), seconds=sum(r["seconds"] for r in runs), build=None, outputs={},
+                 comparison=None, reason=None, note=None, runs=runs)
+    if job.get("store") is not None:
+        entry.update(key=job["key"], reused=False, stored=False, reuse_note=None)
+    if chosen is None:
+        if ein05:
+            entry.update(status="skipped", reason=EIN05_SKIP)
+        else:
+            entry.update(status="failed", reason="failed twice: " + "; ".join(
+                "attempt %d: %s" % (i, r["reason"]) for i, r in enumerate(runs, 1)))
+        return entry
+    build = os.path.join(chosen["folder"], "build")
+    entry.update(status="ok-differs" if chosen["comparison"]["result"] == DIFFERS else "ok", build=build,
+                 outputs=chosen["outputs"], comparison=chosen["comparison"],
+                 note=EIN05_PASSED if ein05 else None)
+    if job.get("store") is not None:
+        _store_and_clean(job, entry, runs)
+    return entry
+
+
+def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_executable, worker_command=None,
+            expected=None, max_parallel=MAX_PARALLEL, timeout=900, env=None, doa4_pins=None, left_out=None,
+            pivot_command=None, route=None, slot_cap=MAX_PARALLEL, progress=None, reuse=None):
+    """Convert each recipe on its own; return the report (also written to <cache>/conversion-report.json).
+
+    source_executable is check_doa2u's return value. worker_command(python, worker_py) -> argv prefix (tests put the
+    fake in); without pivot_command(python, worker_py) it is the only command, every job's route is "editor" and
+    route="pivot" is refused (fix round 1, review I1). Without either, a recipe
+    of a character in split.PIVOT_CHARACTERS runs default_pivot_command, every other the Task 11 command; route
+    ('editor' | 'pivot') forces one route for the whole call (Task 12b Q12b.8; a full import that needs both routes
+    for one asset makes two calls into sibling caches). expected: a path or None. env: the base environment (default os.environ). doa4_pins: check_doa4's pins
+    (default data/pins.json). left_out: build_recipes' second value, copied into the report. slot_cap: the highest
+    max_parallel allowed (MAX_PARALLEL; --from-game passes MAX_SLOTS, plan-check B3). progress(entry): called on the
+    worker thread after each job with its finished entry (one-pick S5). reuse (one-pick Task 2; the importer passes it
+    under --from-game only): None (every recipe converts, and the report is as before), or dict(store=reuse.Store,
+    conversion_version, engine_hashes, input_pins): each job's key is reuse.key over its build_recipes record, its
+    route and the SHA-256 of its route's command script; a verified entry is served without starting the worker
+    (entry reused=True, attempts 0), every other ok conversion is stored and its attempt folder cleaned; entries then
+    carry key, reused, stored and reuse_note, and totals carry reused."""
+    if not 1 <= slot_cap <= MAX_SLOTS:
+        raise ImportRefused("slot_cap=%r" % (slot_cap,), "is not 1 to %d (MAX_SLOTS)" % MAX_SLOTS)
+    if not 1 <= max_parallel <= slot_cap:
+        raise ImportRefused("max_parallel=%r" % (max_parallel,),
+                            "at most 2 conversions at once (the editor's MAX_CONVERSIONS)" if slot_cap == MAX_PARALLEL
+                            else "at most %d conversions at once (the slot cap)" % slot_cap)
+    engine = os.path.abspath(engine_dir)
+    internal = os.path.join(engine, "_internal")
+    editor_exe = os.path.join(engine, "DOA4CharacterEditor.exe")
+    python = os.path.join(internal, "python", "python.exe")
+    worker_py = os.path.join(internal, "worker.py")
+    for path in (editor_exe, python, worker_py):
+        if not os.path.isfile(path):
+            raise ImportRefused(path, "not found in the editor engine folder")
+    sources.check_doa4(game_dir, doa4_pins)  # build_import identifies the game first (assets.py:106)
+    source_directory = sources.resolve_doa2u_folder(doa2u_dir)
+    if not os.path.isfile(source_executable):
+        raise ImportRefused(source_executable, "not found (pass the path check_doa2u returned)")
+    cache = os.path.abspath(cache_dir)
+    known = load_expected(expected)
+    run_env = worker_environment(os.environ if env is None else env, editor_exe=editor_exe, cache_dir=cache)
+    command = list((worker_command or default_worker_command)(python, worker_py))
+    # Fix round 1 (review I1): a job's route is the route of the command that runs it. A caller's worker_command
+    # without a pivot_command is an editor-route command, so a pivot character run through it is recorded "editor"
+    # (its body keeps the editor's eye shift and must never get an eyes file); forcing route "pivot" there is refused.
+    if pivot_command is not None:
+        commands = {"editor": command, "pivot": list(pivot_command(python, worker_py))}
+    elif worker_command is not None:
+        commands = {"editor": command}
+    else:
+        commands = {"editor": command, "pivot": list(default_pivot_command(python, worker_py))}
+    if route is not None:
+        route_for(None, route)   # refuses an unknown route before any job starts
+        if route not in commands:
+            raise ImportRefused("route='pivot'", "needs pivot_command when worker_command is given")
+
+    def job_route(character):
+        r = route_for(character, route)
+        return r if r in commands else "editor"
+    command_hashes = {}
+
+    def job_key(spec, r):
+        if r not in command_hashes:   # once per route per call: the script the route's command runs
+            command_hashes[r] = _reuse.command_hash(commands[r])
+        return _reuse.key(spec, r, reuse["conversion_version"], reuse["engine_hashes"], reuse["input_pins"],
+                          command_hashes[r])
+    jobs, seen = [], set()
+    for spec in recipes:
+        asset = spec["source"]["asset"]
+        if asset in seen:
+            raise ImportRefused(asset, "appears twice in the recipe list")
+        seen.add(asset)
+        check_attempt_dir(_attempt_dir(cache, asset, 1), cache)
+        jobs.append(dict(asset=asset, character=spec["source"]["character"], target=spec["target"]["asset"],
+                         spec=recipe_input(spec, source_directory=source_directory, game_dir=game_dir,
+                                           source_executable=source_executable),
+                         listed=known.get((asset, job_route(spec["source"]["character"]))), cache=cache, cwd=internal,
+                         env=run_env,
+                         route=job_route(spec["source"]["character"]),
+                         command=commands[job_route(spec["source"]["character"])],
+                         timeout=timeout))
+        if reuse is not None:
+            jobs[-1].update(store=reuse["store"], key=job_key(spec, jobs[-1]["route"]))
+    os.makedirs(cache, exist_ok=True)
+
+    def run_job(job):
+        entry = _convert_one(job)
+        if progress is not None:
+            progress(entry)
+        return entry
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_parallel) as pool:
+        entries = list(pool.map(run_job, jobs))
+    statuses = [e["status"] for e in entries]
+    per_character = {}
+    for e in entries:
+        if e["status"] in ("ok", "ok-differs"):
+            key = str(e["character"])
+            per_character[key] = per_character.get(key, 0) + 1
+    totals = dict(attempted=len(entries), ok=statuses.count("ok"), ok_differs=statuses.count("ok-differs"),
+                  failed=statuses.count("failed"), skipped=statuses.count("skipped"),
+                  costumes=statuses.count("ok") + statuses.count("ok-differs"), costumes_per_character=per_character,
+                  parts=None, underwear_bodies=None, knock_off_items=None, classified_by="Task 12")
+    if reuse is not None:
+        totals["reused"] = sum(1 for e in entries if e["reused"])
+    report = dict(format=1, cache=cache, game_directory=os.path.abspath(game_dir), source_directory=source_directory,
+                  source_executable=os.path.abspath(source_executable), recipes=entries,
+                  left_out=list(left_out or []),
+                  skips=[dict(asset=e["asset"], reason=e["reason"]) for e in entries if e["status"] == "skipped"],
+                  failures=[dict(asset=e["asset"], reason=e["reason"]) for e in entries if e["status"] == "failed"],
+                  totals=totals, report_write_error=None)
+    path = os.path.join(cache, "conversion-report.json")
+    temp = path + ".tmp%d" % os.getpid()
+    try:
+        with open(temp, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2)
+        os.replace(temp, path)
+    except OSError as e:  # fix round 1 (M1): no temp left behind, and the caller still gets every result
+        try:
+            if os.path.exists(temp):
+                os.remove(temp)
+        except OSError:
+            pass
+        report["report_write_error"] = "could not write %s (%s)" % (path, e)
+    return report

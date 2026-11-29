@@ -1,0 +1,4 @@
+# The same name declared again (here with another size).
+result=skipped
+skip_line=4
+error=line 4: file 'k1-body.tpr' is declared twice (first on line 2)

@@ -1,0 +1,4 @@
+# U 1 with two body lines: the second one is refused.
+result=skipped
+skip_line=8
+error=line 8: a body line that no outfit asked for

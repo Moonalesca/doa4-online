@@ -1,0 +1,849 @@
+// Third-party code: DOA2U import patch (2026-11-04), used in DOA4 Online with its authors' permission; see THIRD_PARTY_NOTICES.md.
+#include "generated/default/dead_or_alive_4_init.h"
+#include "doa2u_runtime.h"
+#include "doa2u_bridge.h"
+#include "doa2u_surface.h"
+#include "doa2u_arm_roll.h"
+#include "doa2u_guest_chain.h"
+#include "doa2u_guest_accessory.h"
+#include "doa2u_guest_effects.h"
+#include "doa2u_guest_material.h"
+#include "doa2u_grid.h"
+#include "doa4_sha256.h"
+#include "doa4_doa2u_eyes.h"
+#include <rex/logging.h>
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace doa4 {
+namespace {
+namespace d2=doa2u;
+struct Mapping { uint32_t source, target, draw_bone, vertices; std::vector<uint32_t> neighbors; };
+struct HeadChainRule {uint32_t source;std::vector<uint8_t> signature;};
+struct AccessoryRule {uint32_t source,kind;std::vector<uint8_t> signature;};
+struct MaterialRule {uint32_t offset,kind;};
+struct Package;
+struct Instance {
+  std::shared_ptr<const Package> package;
+  uint32_t resource=0, generation=0;
+  bool ready=false;
+  uint64_t writes=0, failures=0;
+  std::map<uint32_t,uint64_t> object_calls;
+  std::map<uint32_t,uint64_t> chain_calls;
+  std::map<uint32_t,uint32_t> chain_frames;
+  std::map<uint32_t,uint64_t> grid_calls;
+  std::array<d2::Matrix,6> wing_frames{};
+  bool wings_ready=false;
+  d2::ArmRollFrame arm_roll_frame;
+  uint32_t arm_roll_frame_number=UINT32_MAX;
+};
+struct Package {
+  std::vector<std::string> names;  // every PackageFiles entry that named this model with these role files
+  uint32_t bytes=0;
+  std::array<uint8_t,32> hash{};
+  std::vector<Mapping> mapping;
+  d2::Surface surface;
+  d2::ArmRollRules arm_roll;
+  std::vector<HeadChainRule> head_chains;
+  bool hashed_body_lists=false;
+  d2::GridRules grids;
+  std::vector<AccessoryRule> accessories;
+  std::vector<MaterialRule> materials;
+  std::optional<doa2u_eyes::Pivots> eyes;  // DOA4 Online, Task 9: the `eyes` role (D2EYE1), when the entry has one
+};
+std::vector<std::shared_ptr<Package>> packages;
+std::mutex registry_mutex;
+std::map<uint32_t,std::shared_ptr<Instance>> registry;
+uint32_t next_generation=0;
+uint64_t total_writes=0,total_failures=0,total_bindings=0,total_retirements=0;
+std::filesystem::path capture_root;
+bool capture_enabled=false;
+std::filesystem::path capture_logs;      // SetCaptureLogsFolder; empty: captures off
+bool installed=false;                    // InstallPackages has run (at most once per process)
+std::atomic<bool> active{false};         // doa2u::Active(): a package loaded; set last in InstallPackages, never cleared
+std::set<const Package*> bound_logged;   // packages whose "bound" line was written (under registry_mutex)
+struct SubmissionSample {
+  uint32_t model,resource,generation,target,frame,calls,vertices,stride,pointer;
+  d2::Matrix draw;
+};
+std::map<uint32_t,SubmissionSample> submission_samples;
+std::set<std::filesystem::path> submission_files;
+uint64_t head_resets=0,head_steps=0,head_failures=0,head_same_frame_steps=0;
+uint64_t grid_writes=0,grid_failures=0;
+uint64_t accessory_draws=0,accessory_failures=0;
+uint64_t material_bindings=0,material_failures=0;
+uint64_t shadow_declaration_bindings=0;
+uint64_t eye_corrections=0,eye_failures=0;  // DOA4 Online, Task 9 (under registry_mutex)
+std::mutex material_mutex;
+std::array<uint32_t,5> material_shaders{};
+uint32_t shadow_vertex_shader=0;
+
+void require(bool ok,const char* message) { if(!ok) throw std::runtime_error(message); }
+uint32_t le32(std::span<const uint8_t> data,size_t at) {
+  require(at<=data.size() && data.size()-at>=4,"truncated DOA2U live package");
+  return uint32_t(data[at])|uint32_t(data[at+1])<<8|uint32_t(data[at+2])<<16|uint32_t(data[at+3])<<24;
+}
+d2::Matrix matrix(uint8_t* base,uint32_t address) {
+  d2::Matrix result;
+  for(size_t i=0;i<16;++i) result[i]=std::bit_cast<float>(REX_LOAD_U32(address+i*4));
+  return result;
+}
+struct ContextGuard {
+  PPCContext& context;
+  PPCContext saved;
+  uint32_t host;
+  explicit ContextGuard(PPCContext& c):context(c),saved(c),host(c.fpscr.getcsr()) {}
+  ~ContextGuard() { context=saved; context.fpscr.setcsr(host); }
+};
+void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,bool begin) {
+  try {
+    if(begin) {
+      { std::lock_guard lock(registry_mutex); registry.erase(object); }
+      if(!resource || REX_LOAD_U32(resource)!=0x58505232) return;
+      const uint64_t size=uint64_t(REX_LOAD_U32(resource+4))+12+REX_LOAD_U32(resource+8);
+      if(std::none_of(packages.begin(),packages.end(),[&](const auto& p){return size==p->bytes;})) return;
+      const auto actual=Sha256(std::span<const uint8_t>(REX_RAW_ADDR(resource),size_t(size)));
+      const auto selected=std::find_if(packages.begin(),packages.end(),[&](const auto& p){return size==p->bytes && actual==p->hash;});
+      if(selected==packages.end()) return;
+      auto instance=std::make_shared<Instance>(); instance->resource=resource;
+      instance->package=*selected;
+      std::lock_guard lock(registry_mutex);
+      instance->generation=++next_generation; registry[object]=instance;
+    } else {
+      std::lock_guard lock(registry_mutex);
+      const auto found=registry.find(object); if(found==registry.end()) return;
+      if(ctx.r3.u32!=1 || REX_LOAD_U32(object)!=resource) { registry.erase(found); return; }
+      found->second->ready=true; ++total_bindings;
+      REXLOG_INFO("DOA2U surface bound: model={:08X} resource={:08X} generation={} objects={}",
+                  object,resource,found->second->generation,found->second->package->mapping.size());
+      const auto& package=*found->second->package;
+      if(bound_logged.insert(&package).second) {
+        std::string names;
+        for(const auto& name:package.names) names+=(names.empty()?"":", ")+name;
+        REXLOG_INFO("[doa4][DOA2U] bound {}",names);
+      }
+    }
+  } catch(const std::exception& e) {
+    std::lock_guard lock(registry_mutex); registry.erase(object); ++total_failures;
+    REXLOG_ERROR("DOA2U surface binding rejected: {}",e.what());
+  }
+}
+void destroy(uint32_t object) {
+  std::lock_guard lock(registry_mutex);
+  const auto found=registry.find(object);if(found==registry.end()) return;
+  const auto& instance=*found->second;
+  REXLOG_INFO("DOA2U surface retired: model={:08X} generation={} writes={} failures={}",
+              object,instance.generation,instance.writes,instance.failures);
+  registry.erase(found);++total_retirements;
+  std::erase_if(submission_samples,[&](const auto& entry){ return entry.second.model==object; });
+}
+void write_u32(std::ofstream& f,uint32_t value) {
+  std::array<uint8_t,4> bytes{uint8_t(value),uint8_t(value>>8),uint8_t(value>>16),uint8_t(value>>24)};
+  f.write(reinterpret_cast<const char*>(bytes.data()),4);
+}
+void write_matrix(std::ofstream& f,const d2::Matrix& m) {
+  for(auto v:m) write_u32(f,std::bit_cast<uint32_t>(float(v)));
+}
+uint32_t declaration(uint8_t* base,uint32_t model,uint32_t object) {
+  const auto resource=REX_LOAD_U32(model);
+  const auto user=resource+REX_LOAD_U32(resource+36);
+  require(object<REX_LOAD_U32(user+32),"diagnostic object outside resource");
+  const auto geo=REX_LOAD_U32(REX_LOAD_U32(user+44)+object*4);
+  const auto declarations=REX_LOAD_U32(geo+40);
+  require(REX_LOAD_U32(declarations+20)==1,"diagnostic object has multiple declarations");
+  return REX_LOAD_U32(REX_LOAD_U32(declarations+32));
+}
+// Read-only observation after final stream binding, immediately before the
+// original indexed draw. This checks the consumer side of sampled CPU writes.
+void submit(PPCContext& ctx,uint8_t* base,uint32_t submesh,uint32_t device) {
+  ContextGuard context_guard(ctx);
+  try {
+    const auto decl=REX_LOAD_U32(submesh+12);
+    SubmissionSample sample;
+    {
+      std::lock_guard lock(registry_mutex);
+      const auto found=submission_samples.find(decl);
+      if(found==submission_samples.end() || found->second.frame!=REX_LOAD_U32(0x831013E4)) return;
+      sample=found->second;
+    }
+    const auto shader=REX_LOAD_U32(device+0x3294);
+    const auto file=capture_root/("submit-"+std::to_string(sample.generation)+"-"+
+        std::to_string(sample.target)+"-"+std::to_string(sample.calls)+"-"+
+        std::to_string(submesh)+"-"+std::to_string(shader)+".bin");
+    {
+      std::lock_guard lock(registry_mutex);
+      if(!submission_files.insert(file).second) return;
+    }
+    const bool alternate=REX_LOAD_U32(device+0x2c90)==0;
+    const auto stream=REX_LOAD_U32(decl);
+    const auto buffer=alternate ? REX_LOAD_U32(stream+8) : REX_LOAD_U32(device+0x3110);
+    require(buffer && (alternate || REX_LOAD_U32(device+0x310c)==0),"sampled submission has no stream");
+    const auto pointer=REX_LOAD_U32(buffer+12)&~3u;
+    const uint32_t stride=alternate ? REX_LOAD_U32(stream+4) : REX_LOAD_U8(device+0x3190)*4;
+    require(pointer && stride==sample.stride,"sampled submission stride differs");
+    std::ofstream f(file,std::ios::binary);require(bool(f),"cannot open submission capture");
+    f.write("D2DRAW2\0",8);
+    for(auto v:{sample.model,sample.resource,sample.generation,sample.target,sample.frame,sample.calls,
+                sample.vertices,stride,sample.pointer,pointer,decl,shader,device,
+                REX_LOAD_U32(0x8357A970+0x908),REX_LOAD_U32(device+0x2780),submesh,
+                REX_LOAD_U32(submesh+16),REX_LOAD_U32(submesh+20),uint32_t(alternate),
+                REX_LOAD_U32(device+0x778),REX_LOAD_U32(device+0x77c)}) write_u32(f,v);
+    write_matrix(f,sample.draw);
+    for(auto offset:{0u,21u,29u}) write_matrix(f,matrix(base,device+0x780+offset*16));
+    f.write(reinterpret_cast<const char*>(REX_RAW_ADDR(pointer)),sample.vertices*stride);
+    require(bool(f),"cannot write submission capture");
+  } catch(const std::exception& e) {
+    REXLOG_ERROR("DOA2U submission observation rejected: {}",e.what());
+  }
+}
+void capture_neighbor(std::ofstream& f,PPCContext& ctx,uint8_t* base,uint32_t model,uint32_t object) {
+  const auto resource=REX_LOAD_U32(model);
+  const auto user=resource+REX_LOAD_U32(resource+36);
+  require(object<REX_LOAD_U32(user+32),"diagnostic neighbor outside resource");
+  const auto geo=REX_LOAD_U32(REX_LOAD_U32(user+44)+object*4);
+  const auto declarations=REX_LOAD_U32(geo+40);
+  require(REX_LOAD_U32(declarations+20)==1,"diagnostic neighbor has multiple declarations");
+  const auto decl=REX_LOAD_U32(REX_LOAD_U32(declarations+32));
+  const auto stream=REX_LOAD_U32(decl),count=REX_LOAD_U32(decl+20);
+  const auto stride=REX_LOAD_U32(stream+4),buffer=REX_LOAD_U32(stream+8);
+  require(stride==32 && count<20000 && buffer,"diagnostic neighbor is not an ordinary float stream");
+  const auto pointer=REX_LOAD_U32(buffer+12)&~3u;
+  require(pointer && (REX_LOAD_U32(buffer+16)&0x3fffffcu)>=count*stride,"diagnostic neighbor stream extent");
+  ctx.r3.u64=model;ctx.r4.u64=object;ctx.r5.u64=0;sub_8277EA38(ctx,base);
+  write_u32(f,object);write_u32(f,count);write_u32(f,stride);
+  write_matrix(f,matrix(base,ctx.r3.u32));
+  f.write(reinterpret_cast<const char*>(REX_RAW_ADDR(pointer)),count*stride);
+}
+std::shared_ptr<Instance> grid_instance(uint8_t* base,uint32_t descriptor) {
+  if(!descriptor)return {};
+  const auto owner=REX_LOAD_U32(descriptor+124),part=REX_LOAD_U32(descriptor+128);
+  if(!owner || part>1)return {};
+  const auto holder=REX_LOAD_U32(owner+0x38708+part*4);
+  if(!holder)return {};
+  const auto model=REX_LOAD_U32(holder);
+  std::lock_guard lock(registry_mutex);const auto found=registry.find(model);
+  if(found==registry.end() || !found->second->ready || REX_LOAD_U32(model)!=found->second->resource)return {};
+  return found->second;
+}
+void accessory_draw(PPCContext& ctx,uint8_t* base,uint32_t descriptor,uint32_t kind,uint32_t stage) {
+  try {
+    if(!descriptor || (kind!=0 && kind!=7 && kind!=8) || (kind==8 && (REX_LOAD_U8(descriptor)!=8 || stage>=3)))return;
+    const auto owner=REX_LOAD_U32(descriptor+(kind==0?128:72)),part=REX_LOAD_U32(descriptor+(kind==0?132:76));
+    if(!owner || part>1)return;
+    const auto holder=REX_LOAD_U32(owner+0x38708+part*4);if(!holder)return;
+    const auto model=REX_LOAD_U32(holder);std::shared_ptr<Instance> instance;
+    {std::lock_guard lock(registry_mutex);const auto found=registry.find(model);
+      if(found==registry.end() || !found->second->ready || REX_LOAD_U32(model)!=found->second->resource)return;instance=found->second;}
+    const auto& rules=instance->package->accessories;
+    const auto signature=d2::AccessorySignature(base,descriptor,kind);
+    const auto rule=std::find_if(rules.begin(),rules.end(),[&](const auto& r){return r.kind==kind && r.signature==signature;});
+    if(rule==rules.end())return;
+    if(kind==7){const auto bank=REX_LOAD_U32(owner+0x38700);require(bank,"wing physical bank");std::lock_guard lock(registry_mutex);for(unsigned k=0;k<6;++k)instance->wing_frames[k]=matrix(base,bank+(k+26)*64);instance->wings_ready=true;return;}
+    d2::EmitAccessoryDraw(ctx,base,descriptor,kind,stage);
+    {std::lock_guard lock(registry_mutex);++accessory_draws;}
+  }catch(const std::exception& e){std::lock_guard lock(registry_mutex);++accessory_failures;if(accessory_failures<=3)REXLOG_ERROR("DOA2U accessory draw rejected: {}",e.what());}
+}
+void material(PPCContext& ctx,uint8_t* base,uint32_t submesh){
+  ContextGuard guard(ctx);
+  try{
+    constexpr uint32_t shaders=0x8357A970;
+    uint32_t kind=0;std::shared_ptr<Instance> selected_instance;
+    {std::lock_guard lock(registry_mutex);for(const auto& [model,instance]:registry){
+      if(!instance->ready || REX_LOAD_U32(model)!=instance->resource || submesh<instance->resource || submesh-instance->resource>=instance->package->bytes)continue;
+      selected_instance=instance;
+      for(const auto& rule:instance->package->materials)if(rule.offset==submesh-instance->resource){kind=rule.kind;break;}
+      break;
+    }}
+    // The ordinary caster has a fixed 12-byte fetch and no declaration recipe.
+    // Use identical arithmetic with a POSITION recipe for imported 32-byte
+    // proxies; restore the native shader before unrelated raw caster draws.
+    if(REX_LOAD_U32(shaders+0x940) && !REX_LOAD_U32(shaders+0x9d4) && !REX_LOAD_U32(shaders+0x9d8)){
+      const auto current=REX_LOAD_U32(shaders+0x90c),original=REX_LOAD_U32(0x82E6EE90+0x30);
+      std::lock_guard shader_lock(material_mutex);
+      if(original && (current==original || (shadow_vertex_shader && current==shadow_vertex_shader))){
+        uint32_t decl=0;
+        if(selected_instance){
+          const auto candidate=REX_LOAD_U32(submesh+12),resource=selected_instance->resource,bytes=selected_instance->package->bytes;
+          if(candidate>=resource && uint64_t(candidate)-resource+96<=bytes && REX_LOAD_U32(candidate+4)==1 && REX_LOAD_U32(candidate+52)==0x2a23b9 && REX_LOAD_U16(candidate+50)==0 && REX_LOAD_U8(candidate+57)==0){
+            const auto stream=REX_LOAD_U32(candidate);if(stream>=resource && uint64_t(stream)-resource+16<=bytes && REX_LOAD_U32(stream+4)==32)decl=candidate;
+          }
+        }
+        if(decl && !shadow_vertex_shader)shadow_vertex_shader=d2::CreateShadowVertexShader(ctx,base);
+        // DOA4 Online: a refused shadow shader (not derivable from this image) keeps the native caster shader.
+        if(decl && shadow_vertex_shader!=d2::kShaderRefused){
+          ctx.r3.u64=shaders;ctx.r4.u64=shadow_vertex_shader;sub_82768738(ctx,base);REX_STORE_U32(decl+28,0);
+          std::lock_guard lock(registry_mutex);if(++shadow_declaration_bindings==1)REXLOG_INFO("DOA2U caster uses native arithmetic with declared 32-byte position fetch");
+        }else if(current==shadow_vertex_shader){ctx.r3.u64=shaders;ctx.r4.u64=original;sub_82768738(ctx,base);}
+      }
+      return;
+    }
+    if(!selected_instance)return;
+    if(REX_LOAD_U32(shaders+0x940) || !REX_LOAD_U32(shaders+0x9d8))return;
+    if(!kind)return;
+    require(REX_LOAD_U32(submesh+48)==2 && REX_LOAD_U32(submesh+24)==(kind==3?2u:kind==4?3u:1u),"source material resource layout differs");
+    uint32_t shader;
+    {std::lock_guard lock(material_mutex);auto& selected=material_shaders[kind];if(!selected)selected=d2::CreateMaterialPixelShader(ctx,base,kind);shader=selected;}
+    if(shader==d2::kShaderRefused)return;  // DOA4 Online: refused (logged once by name); the native shader stays
+    ctx.r3.u64=shaders;ctx.r4.u64=shader;sub_827687A8(ctx,base);
+    {std::lock_guard lock(registry_mutex);++material_bindings;}
+  }catch(const std::exception& e){std::lock_guard lock(registry_mutex);++material_failures;if(material_failures<=3)REXLOG_ERROR("DOA2U material rejected: {}",e.what());}
+}
+bool effect(PPCContext& ctx,uint8_t* base,uint32_t descriptor,uint32_t kind){
+ try{
+  if(!descriptor || (kind!=9&&kind!=12) || REX_LOAD_U8(descriptor)!=kind)return false;
+  const auto owner=REX_LOAD_U32(descriptor+72),part=REX_LOAD_U32(descriptor+76);if(!owner||part>1)return false;
+  const auto holder=REX_LOAD_U32(owner+0x38708+part*4);if(!holder)return false;const auto model=REX_LOAD_U32(holder);std::shared_ptr<Instance> instance;
+  {std::lock_guard lock(registry_mutex);auto found=registry.find(model);if(found==registry.end()||!found->second->ready||REX_LOAD_U32(model)!=found->second->resource)return false;instance=found->second;}
+  auto signature=d2::AccessorySignature(base,descriptor,kind);const auto& rules=instance->package->accessories;
+  if(std::none_of(rules.begin(),rules.end(),[&](const auto& r){return r.kind==kind&&r.signature==signature;}))return false;
+  d2::EvaluateSourceEffect(ctx,base,descriptor,kind);return true;
+ }catch(const std::exception& e){std::lock_guard lock(registry_mutex);++accessory_failures;if(accessory_failures<=3)REXLOG_ERROR("DOA2U source effect rejected: {}",e.what());return true;}
+}
+// DOA4 Online (DOA2U phase 2 Task 9, rulings Q9.3-Q9.5, Q9.9): the exit of the eye writer sub_8241D7F0(p, mode, s).
+// s must be below doa2u_eyes::kEyeOwners (else one failure). The candidate is owner s only, when its byte +0x3873F is
+// p; its part 0 and 1 holders count when registered and ready with their resource word unchanged (as grid_instance).
+// No part with eyes: nothing (a retail model). Both parts with eyes: nothing, one failure. One part with eyes: both
+// eye slots of palette p get row 3 += (p2 - p4).H3x3, p4 read live from slot s's pivot table rows 17 and 21 (p < 4
+// and the table inside the image, else one failure). Writes only guest memory (no ctx register); never throws.
+void eye_failure(const std::string& reason) {
+  std::lock_guard lock(registry_mutex);++eye_failures;
+  if(eye_failures<=3)REXLOG_ERROR("DOA2U eyes rejected: {}",reason);
+}
+void eyes(PPCContext& ctx,uint8_t* base,uint32_t player,uint32_t slot) {
+  (void)ctx;
+  namespace e=doa2u_eyes;
+  try {
+    // Fix round 1 (review M1/M2, ruling Q9.9): the only candidate owner is k = s (both callers pass the owner index
+    // in r5 for p <= 1 [H], tag partners [P]); its byte +0x3873F == p is a cross-check. A stale owner from an earlier
+    // fight is never read.
+    require(slot<e::kEyeOwners,"eye slot outside 0..3");
+    const uint32_t owner=e::kOwnerBase+slot*e::kOwnerStride;
+    if(REX_LOAD_U8(owner+e::kOwnerPlayer)!=player)return;
+    std::shared_ptr<const Package> part[2];
+    for(uint32_t k=0;k<2;++k){
+      const auto holder=REX_LOAD_U32(owner+e::kOwnerHolders+k*4);
+      if(!holder)continue;
+      const auto model=REX_LOAD_U32(holder);
+      std::lock_guard lock(registry_mutex);const auto found=registry.find(model);
+      if(found==registry.end() || !found->second->ready || REX_LOAD_U32(model)!=found->second->resource)continue;
+      part[k]=found->second->package;
+    }
+    const bool eyes0=part[0] && part[0]->eyes, eyes1=part[1] && part[1]->eyes;
+    if(!eyes0 && !eyes1)return;
+    if(eyes0 && eyes1){eye_failure("both parts of player "+std::to_string(player)+" have eyes");return;}
+    const e::Pivots& pivots=*(eyes0?part[0]:part[1])->eyes;
+    require(player<e::kPlayers,"eye player outside 0..3");
+    const uint32_t table=REX_LOAD_U32(e::kPivotPointers+slot*4);
+    require(table>=e::kImageBegin && table<=e::kImageEnd-e::kPivotTableBytes,"eye pivot table outside the game image");
+    const uint32_t palette=e::kPalettes+player*e::kPaletteStride;
+    auto load=[&](uint32_t address){e::Matrix m;for(uint32_t i=0;i<16;++i)m[i]=std::bit_cast<float>(REX_LOAD_U32(address+i*4));return m;};
+    const e::Matrix head=load(palette+e::kHeadSlot);
+    std::array<e::Matrix,2> slots;std::array<e::Vec3,2> native;
+    for(size_t b=0;b<2;++b){
+      slots[b]=load(palette+e::kEyeSlots[b]);
+      for(uint32_t j=0;j<3;++j)native[b][j]=std::bit_cast<float>(REX_LOAD_U32(table+e::kPivotRows[b]+j*4));
+    }
+    e::Correct(slots,head,native,pivots);
+    for(size_t b=0;b<2;++b)for(uint32_t j=0;j<3;++j)REX_STORE_U32(palette+e::kEyeSlots[b]+(12+j)*4,std::bit_cast<uint32_t>(slots[b][12+j]));
+    std::lock_guard lock(registry_mutex);++eye_corrections;
+  }catch(const std::exception& ex){eye_failure(ex.what());}
+  catch(...){eye_failure("unknown error");}
+}
+uint64_t grid_select(uint8_t* base,uint32_t descriptor) {
+  try {
+    const auto instance=grid_instance(base,descriptor);
+    if(!instance || instance->package->grids.records.empty())return 0;
+    if(REX_LOAD_U32(descriptor+100) && (REX_LOAD_U8(descriptor+9) || REX_LOAD_U8(descriptor+10)))return 0;
+    const auto* rule=d2::MatchGrid(instance->package->grids,{REX_RAW_ADDR(descriptor),56},REX_RAW_ADDR(REX_LOAD_U32(descriptor+84)),REX_RAW_ADDR(REX_LOAD_U32(descriptor+104)));
+    return rule?(uint64_t(instance->generation)<<32)|rule->source:0;
+  } catch(const std::exception& e) {
+    std::lock_guard lock(registry_mutex);++grid_failures;
+    if(grid_failures<=3)REXLOG_ERROR("DOA2U grid selection rejected: {}",e.what());return 0;
+  }
+}
+void grid_complete(PPCContext& ctx,uint8_t* base,uint32_t descriptor,uint32_t selector,uint64_t ticket) {
+  ContextGuard guard(ctx);
+  try {
+    const auto instance=grid_instance(base,descriptor);
+    require(instance && instance->generation==uint32_t(ticket>>32),"grid instance changed during emission");
+    const auto* rule=d2::MatchGrid(instance->package->grids,{REX_RAW_ADDR(descriptor),56},REX_RAW_ADDR(REX_LOAD_U32(descriptor+84)),REX_RAW_ADDR(REX_LOAD_U32(descriptor+104)));
+    require(rule && rule->source==uint32_t(ticket),"grid descriptor changed during emission");
+    uint64_t calls;
+    {std::lock_guard lock(registry_mutex);calls=++instance->grid_calls[descriptor];++grid_writes;
+      if(calls==1 || grid_writes%600==0)REXLOG_INFO("DOA2U grid terminal progress: generation={} source={:X} columns={} rows={} writes={} failures={}",
+        instance->generation,rule->source,REX_LOAD_U8(descriptor+6),REX_LOAD_U8(descriptor+7),grid_writes,grid_failures);}
+    if(!capture_enabled || (calls!=1 && calls!=120 && calls!=360 && calls!=1200))return;
+    const auto owner=REX_LOAD_U32(descriptor+124),part=REX_LOAD_U32(descriptor+128);
+    const auto model=REX_LOAD_U32(REX_LOAD_U32(owner+0x38708+part*4));
+    const uint32_t target=REX_LOAD_U16(descriptor+4),columns=REX_LOAD_U8(descriptor+6),rows=REX_LOAD_U8(descriptor+7),bone=REX_LOAD_U8(descriptor+2);
+    const auto decl=declaration(base,model,target),stream=REX_LOAD_U32(decl),count=REX_LOAD_U32(decl+20);
+    const auto stride=REX_LOAD_U32(stream+4),buffer=REX_LOAD_U32(stream+8);
+    require(buffer && count>0 && count<20000 && stride==32,"grid diagnostic stream layout");
+    const auto pointer=REX_LOAD_U32(buffer+12)&~3u,extent=count*stride;
+    require(pointer && (REX_LOAD_U32(buffer+16)&0x3fffffcu)>=extent,"grid diagnostic stream extent");
+    const auto bank=REX_LOAD_U32(owner+0x38704),table=REX_LOAD_U32(descriptor+72);
+    require(bank && table && (bone<32 || bone==128),"grid diagnostic physical banks");
+    const auto file=capture_root/("grid-"+std::to_string(instance->generation)+"-"+std::to_string(rule->source)+"-"+std::to_string(calls)+".bin");
+    std::ofstream f(file,std::ios::binary);require(bool(f),"cannot open grid capture");
+    f.write("D2GCAP1\0",8);
+    for(uint32_t v:{instance->generation,rule->source,uint32_t(target),REX_LOAD_U32(0x831013E4),selector,
+        uint32_t(columns),uint32_t(rows),uint32_t(bone),count,stride,model,instance->resource,descriptor,owner,pointer,extent})write_u32(f,v);
+    f.write(reinterpret_cast<const char*>(instance->package->hash.data()),32);write_matrix(f,matrix(base,bone==128?owner+0x38430:bank+bone*64));
+    for(unsigned col=0;col<columns;++col){
+      const auto nodes=REX_LOAD_U32(table+col*32+20);require(nodes,"grid node array missing");
+      for(unsigned row=0;row<=rows;++row)for(unsigned axis=0;axis<3;++axis)write_u32(f,REX_LOAD_U32(nodes+row*64+axis*4));
+    }
+    f.write(reinterpret_cast<const char*>(REX_RAW_ADDR(pointer)),extent);require(bool(f),"cannot write grid capture");
+  } catch(const std::exception& e) {
+    std::lock_guard lock(registry_mutex);++grid_failures;
+    if(grid_failures<=3)REXLOG_ERROR("DOA2U grid completion rejected: {}",e.what());
+  }
+}
+bool head_chain(PPCContext& ctx,uint8_t* base,uint32_t descriptor,bool reset) {
+  const auto bone=REX_LOAD_U8(descriptor+1);
+  if(bone>1 || REX_LOAD_U8(descriptor+2)!=1) return false;
+  const auto owner=REX_LOAD_U32(descriptor+0x68),index=REX_LOAD_U32(descriptor+0x6c);
+  if(!owner || index>1) return false;
+  const auto holder=REX_LOAD_U32(owner+0x38708+index*4);
+  if(!holder) return false;
+  const auto model=REX_LOAD_U32(holder);
+  std::shared_ptr<Instance> instance;
+  {
+    std::lock_guard lock(registry_mutex);const auto found=registry.find(model);
+    if(found==registry.end() || !found->second->ready || REX_LOAD_U32(model)!=found->second->resource) return false;
+    instance=found->second;
+  }
+  const auto& head_chains=instance->package->head_chains;
+  const bool hashed_body_lists=instance->package->hashed_body_lists;
+  if(head_chains.empty() || (!hashed_body_lists && bone!=1)) return false;
+  ContextGuard guard(ctx);
+  try {
+    const auto body=REX_LOAD_U32(descriptor+0x4c);if(!body)return false;
+    std::vector<uint8_t> signature(hashed_body_lists?104:100);
+    std::memcpy(signature.data(),REX_RAW_ADDR(descriptor),72);
+    std::fill_n(signature.begin()+32,4,0);std::fill_n(signature.begin()+48,4,0);
+    if(hashed_body_lists) {
+      unsigned count=0;while(count<32 && REX_LOAD_U8(body+count*28+1)!=255)++count;
+      if(count==0 || count>=32)return false;
+      const auto body_hash=Sha256(std::span<const uint8_t>(REX_RAW_ADDR(body),size_t(count)*28+4));
+      std::copy(body_hash.begin(),body_hash.end(),signature.begin()+72);
+    } else std::memcpy(signature.data()+72,REX_RAW_ADDR(body),28);
+    const auto found=std::find_if(head_chains.begin(),head_chains.end(),[&](const auto& rule){return signature==rule.signature;});
+    if(found==head_chains.end()) return false; // Declared native fallback for unsupported variants.
+    auto sample=d2::EvaluateNativeHeadChain(ctx,base,descriptor,reset);
+    const auto frame=REX_LOAD_U32(0x831013E4);
+    uint64_t calls;
+    {
+      std::lock_guard lock(registry_mutex);calls=++instance->chain_calls[descriptor];
+      if(reset)++head_resets;
+      else {
+        ++head_steps;
+        const auto last=instance->chain_frames.find(descriptor);
+        if(last!=instance->chain_frames.end() && last->second==frame)++head_same_frame_steps;
+        instance->chain_frames[descriptor]=frame;
+      }
+    }
+    if(capture_enabled && (reset || calls==2 || calls==120 || calls==360 || calls==1200)) {
+      const auto name="chain-"+std::to_string(found->source)+"-"+std::to_string(instance->generation)+"-"+
+          std::to_string(descriptor)+"-"+std::to_string(calls)+".bin";
+      d2::WriteNativeHeadChainSample(capture_root/name,sample,frame,uint32_t(calls));
+    }
+    d2::CommitNativeHeadChain(base,sample);
+    {
+      std::lock_guard lock(registry_mutex);
+      if(reset || head_steps%600==0)REXLOG_INFO("DOA2U source-chain progress: resets={} steps={} failures={} same_frame_steps={} dt={:.6g}",
+          head_resets,head_steps,head_failures,head_same_frame_steps,sample.timestep);
+    }
+    return true;
+  } catch(const std::exception& e) {
+    std::lock_guard lock(registry_mutex);++head_failures;
+    if(head_failures<=3)REXLOG_ERROR("DOA2U source-chain rejected: {}",e.what());
+    return false;
+  }
+}
+void draw(PPCContext& ctx,uint8_t* base,uint32_t target,uint32_t composed) {
+  const uint32_t holder=REX_LOAD_U32(0x8302B908);
+  if(!holder) return;
+  const uint32_t model=REX_LOAD_U32(holder);
+  std::shared_ptr<Instance> instance;
+  {
+    std::lock_guard lock(registry_mutex);
+    const auto entry=registry.find(model);
+    if(entry==registry.end() || !entry->second->ready || REX_LOAD_U32(model)!=entry->second->resource) return;
+    instance=entry->second;
+  }
+  const auto& package=*instance->package;
+  const auto found=std::find_if(package.mapping.begin(),package.mapping.end(),[&](const auto& row){return row.target==target;});
+  if(found==package.mapping.end()) return;
+  ContextGuard context_guard(ctx);
+  uint32_t table=0; bool acquired=false;
+  try {
+    const uint32_t actor=REX_LOAD_U32(0x8302B8E8), slot=REX_LOAD_U32(0x8302B8DC);
+    const uint32_t bank_address=REX_LOAD_U32(0x8302B8D4), root_address=REX_LOAD_U32(0x8302B8D0);
+    const uint32_t selected=REX_LOAD_U32(0x83301930), frame=REX_LOAD_U32(0x831013E4);
+    require(actor<4 && slot<4 && selected<2 && bank_address && root_address && composed,"invalid live draw context");
+    const auto root=matrix(base,root_address), actual_draw=matrix(base,composed);
+    d2::BoneBank local,physical;
+    for(size_t i=0;i<32;++i) {
+      local[i]=matrix(base,bank_address+uint32_t(i)*64);
+      physical[i]=d2::Multiply(root,local[i]);
+    }
+    double difference=0;
+    for(size_t i=0;i<16;++i) difference=std::max(difference,std::abs(actual_draw[i]-physical[found->draw_bone][i]));
+    require(difference<3e-5,"actual object attachment differs from declared source draw frame");
+    // Source frame construction belongs to the model bank before actor/world
+    // placement. Native physical forearms already contain their first blend.
+    const auto source_local=d2::AdaptPhysicalFrames(package.surface,local);
+    for(size_t i=0;i<32;++i) physical[i]=d2::Multiply(root,source_local[i]);
+    const auto index=size_t(found-package.mapping.begin());
+    const auto& object=package.surface.objects[index];
+    const auto arm_physical=physical; // Wing helpers occupy a separate source namespace.
+    if(object.bone1>=26 && object.bone2>=26 && std::any_of(package.accessories.begin(),package.accessories.end(),[](const auto& r){return r.kind==7;})){
+      std::lock_guard lock(registry_mutex);require(instance->wings_ready,"wing controller has not published its frames");for(unsigned k=0;k<6;++k)physical[k+26]=instance->wing_frames[k];
+    }
+    std::vector<d2::Vertex> native_arm_input;
+    std::vector<d2::Vertex> values;
+    if(package.arm_roll.arms.empty())values=d2::Evaluate(object,physical,actual_draw);
+    else {
+      for(const auto& rule:package.arm_roll.arms)if(rule.native_inputs.contains(object.source_object)){
+        const auto native_target=rule.native_inputs.at(object.source_object);
+        require(native_target!=target,"Arm render output overlaps physics input");
+        const auto decl=declaration(base,model,native_target),stream=REX_LOAD_U32(decl),buffer=REX_LOAD_U32(stream+8);
+        require(buffer&&REX_LOAD_U32(stream+4)==32&&REX_LOAD_U32(decl+20)==found->vertices,"Native arm input layout differs");
+        const auto pointer=REX_LOAD_U32(buffer+12)&~3u;
+        require(pointer&&(REX_LOAD_U32(buffer+16)&0x3fffffcu)>=found->vertices*32,"Native arm input extent");
+        for(uint32_t k=0;k<found->vertices;++k){d2::Vertex v;for(unsigned j=0;j<3;++j){v.position[j]=std::bit_cast<float>(REX_LOAD_U32(pointer+k*32+j*4));v.normal[j]=std::bit_cast<float>(REX_LOAD_U32(pointer+k*32+12+j*4));}native_arm_input.push_back(v);}
+      }
+      std::lock_guard lock(registry_mutex);
+      if(instance->arm_roll_frame_number!=frame){instance->arm_roll_frame=d2::PrepareArmRoll(package.arm_roll,package.surface,arm_physical);instance->arm_roll_frame_number=frame;}
+      values=d2::EvaluateArmRoll(package.arm_roll,instance->arm_roll_frame,object,physical,actual_draw,native_arm_input);
+    }
+    // Weighted output and source approximate forearm rotations can change
+    // normal length. The rigid shader assumes unit inputs. Keep raw arithmetic
+    // in the source evaluator and normalize only at the render boundary.
+    if(object.kind==2 || package.surface.forearm_frames || !package.arm_roll.arms.empty()) for(auto& value:values) {
+      double length=0;for(auto component:value.normal) length+=component*component;
+      require(std::isfinite(length) && length>1e-24,"degenerate source draw normal");
+      length=std::sqrt(length);for(auto& component:value.normal) component/=length;
+    }
+    // This private guest stack frame survives all nested acquire/complete calls.
+    ctx.r1.u64-=0x800; table=ctx.r1.u32+0x100;
+    std::memset(REX_RAW_ADDR(table),0,0x100);
+    ctx.r3.u64=table; ctx.r4.u64=holder; ctx.r5.u64=target;ctx.r6.u64=0x83301930;ctx.r7.u64=1;
+    sub_82377B18(ctx,base); acquired=ctx.r3.u32>0;
+    require(ctx.r3.u32==1,"source object requires exactly one dynamic stream");
+    const auto pointer=REX_LOAD_U32(table+4),extent=REX_LOAD_U32(table+8),stride=REX_LOAD_U32(table+12);
+    require(pointer && stride==32 && extent==found->vertices*32 && REX_LOAD_U32(table+16)==0,
+            "live stream violates source output contract");
+    d2::WriteVertices({REX_RAW_ADDR(pointer),extent},stride,0,12,values);
+    uint64_t calls;
+    {
+      std::lock_guard lock(registry_mutex);
+      calls=++instance->object_calls[target]; ++instance->writes; ++total_writes;
+      if(total_writes%600==0)
+        REXLOG_INFO("DOA2U surface progress: bindings={} writes={} failures={}",total_bindings,total_writes,total_failures);
+    }
+    if(capture_enabled && (calls==1 || calls==120 || calls==360 || calls==1200 || calls==2400 || calls==3000 || calls==3600)) {
+      const auto file=capture_root/("surface-"+std::to_string(instance->generation)+"-"+
+          std::to_string(actor)+"-"+std::to_string(target)+"-"+std::to_string(calls)+".bin");
+      std::ofstream f(file,std::ios::binary);
+      require(bool(f),"cannot open live surface capture");
+      f.write("D2CAP4\0",8);
+      for(auto v:{found->vertices,found->source,target,actor,slot,frame,selected,stride,uint32_t(calls)}) write_u32(f,v);
+      for(const auto& m:physical) write_matrix(f,m);
+      write_matrix(f,actual_draw);
+      f.write(reinterpret_cast<const char*>(REX_RAW_ADDR(pointer)),extent);
+      const auto& neighbors=found->neighbors;
+      write_u32(f,uint32_t(neighbors.size()));
+      for(auto neighbor:neighbors) capture_neighbor(f,ctx,base,model,neighbor);
+      for(auto address:{model,instance->resource,pointer,extent,root_address,bank_address,composed}) write_u32(f,address);
+      write_matrix(f,root);
+      for(const auto& m:local) write_matrix(f,m);
+      f.write(reinterpret_cast<const char*>(package.hash.data()),package.hash.size());
+      require(bool(f),"cannot write live surface capture");
+      if(!package.arm_roll.arms.empty()){
+        const auto roll_file=capture_root/("roll-"+std::to_string(instance->generation)+"-"+std::to_string(actor)+"-"+std::to_string(target)+"-"+std::to_string(calls)+".bin");
+        std::ofstream rf(roll_file,std::ios::binary);require(bool(rf),"cannot open roll capture");rf.write("D2RCAP1\0",8);
+        for(auto angle:instance->arm_roll_frame.angles)write_u32(rf,std::bit_cast<uint32_t>(float(angle)));
+        write_u32(rf,uint32_t(native_arm_input.size()));for(const auto& v:native_arm_input)for(const auto& vec:{v.position,v.normal})for(auto x:vec)write_u32(rf,std::bit_cast<uint32_t>(float(x)));
+        require(bool(rf),"cannot write roll capture");
+      }
+      {
+        std::lock_guard lock(registry_mutex);
+        submission_samples.insert_or_assign(declaration(base,model,target),SubmissionSample{
+            model,instance->resource,instance->generation,target,frame,uint32_t(calls),found->vertices,stride,pointer,actual_draw});
+      }
+      REXLOG_INFO("DOA2U surface write: actor={} slot={} object={} generation={} calls={} buffer={} frame={} attachment_error={:.8g} capture={}",
+                  actor,slot,target,instance->generation,calls,selected,frame,difference,file.string());
+    }
+    ctx.r3.u64=table;ctx.r4.u64=1;sub_82377EE0(ctx,base);acquired=false;
+  } catch(const std::exception& e) {
+    if(acquired) { ctx.r3.u64=table;ctx.r4.u64=1;sub_82377EE0(ctx,base); }
+    std::lock_guard lock(registry_mutex); ++instance->failures; ++total_failures;
+    if(instance->failures<=3) REXLOG_ERROR("DOA2U surface draw rejected: model={:08X} object={} {}",model,target,e.what());
+  }
+}
+}  // namespace
+
+namespace {
+// DOA4 Online: the package files come by role from the start-up check (doa2u::PackageFiles); the patch's folder scan
+// (<root>/doa2u-surface.bin, <root>/doa2u-packages/*) is gone. Each file's bytes are kept beside the package so
+// entries naming one model can be compared role by role.
+struct RoleBytes {
+  std::vector<uint8_t> surface;
+  std::optional<std::vector<uint8_t>> arm_roll,chains,head_chains,grids,accessories,materials,eyes;
+  bool operator==(const RoleBytes&) const = default;
+};
+long long process_id() {
+#if defined(_WIN32)
+  return _getpid();
+#else
+  return getpid();
+#endif
+}
+std::vector<uint8_t> read_role(const std::filesystem::path& path,uint64_t limit,const char* role,const char* oversized) {
+  if(!std::filesystem::is_regular_file(path)) throw std::runtime_error(std::string(role)+" file missing");
+  require(std::filesystem::file_size(path)<=limit,oversized);
+  std::ifstream f(path,std::ios::binary);require(bool(f),"cannot open DOA2U package file");
+  return std::vector<uint8_t>{std::istreambuf_iterator<char>(f),{}};
+}
+std::shared_ptr<Package> ReadPackage(const doa2u::PackageFiles& files,RoleBytes& roles) {
+  require(!files.chains || !files.head_chains,"choose one source-chain allowlist");
+  auto result=std::make_shared<Package>();auto& package=*result;
+  auto& head_chains=package.head_chains;auto& hashed_body_lists=package.hashed_body_lists;
+  const auto& data=roles.surface=read_role(files.surface,64*1024*1024,"source surface package","oversized live surface package");
+  require(data.size()>=52 && (std::memcmp(data.data(),"D2LIVE1\0",8)==0 || std::memcmp(data.data(),"D2LIVE2\0",8)==0),"invalid live surface package");
+  const bool version2=data[6]=='2';
+  package.bytes=le32(data,8);std::copy_n(data.begin()+12,32,package.hash.begin());
+  const auto count=le32(data,44),size=le32(data,48);
+  require(package.bytes>=4096 && package.bytes<64*1024*1024 && count>0 && count<=256 &&
+          size<=data.size()-52 && data.size()>=52+count*16+size,"invalid live surface extent");
+  std::set<uint32_t> targets;
+  size_t cursor=52;
+  for(size_t i=0;i<count;++i) {
+    const size_t at=cursor;cursor+=16; Mapping row{le32(data,at),le32(data,at+4),le32(data,at+8),le32(data,at+12),{}};
+    require(row.target<256 && row.draw_bone<32 && row.vertices>0 && row.vertices<=100000 &&
+            targets.insert(row.target).second,"invalid live object map");
+    if(version2) {
+      const auto neighbors=le32(data,cursor);cursor+=4;require(neighbors<=32,"too many live neighbors");
+      std::set<uint32_t> unique;
+      for(size_t j=0;j<neighbors;++j) {
+        const auto neighbor=le32(data,cursor);cursor+=4;
+        require(neighbor<256 && neighbor!=row.target && unique.insert(neighbor).second,"invalid native neighbor");
+        row.neighbors.push_back(neighbor);
+      }
+    } else {
+      if(row.source==3 || row.source==17) row.neighbors={0};
+      if(row.source==15) row.neighbors={0,30};
+      if(row.source==4) row.neighbors={6};
+      if(row.source==18) row.neighbors={20};
+    }
+    package.mapping.push_back(std::move(row));
+  }
+  require(cursor<=data.size() && size==data.size()-cursor,"invalid live source payload extent");
+  for(const auto& row:package.mapping) for(auto neighbor:row.neighbors)
+    require(!targets.contains(neighbor),"native neighbor is owned by source writer");
+  package.surface=d2::ReadSurface(std::span(data).subspan(cursor));
+  require(package.surface.objects.size()==count,"source/live object count differs");
+  for(size_t i=0;i<count;++i) require(package.surface.objects[i].source_object==package.mapping[i].source &&
+      package.surface.objects[i].rest.size()==package.mapping[i].vertices,"source/live mapping differs");
+  if(files.arm_roll){
+    const auto& rules=*(roles.arm_roll=read_role(*files.arm_roll,4095,"arm roll","oversized arm roll package"));
+    package.arm_roll=d2::ReadArmRoll(rules,package.hash,package.surface);
+    for(const auto& r:package.arm_roll.arms)for(const auto& [source,target]:r.native_inputs)require(!targets.contains(target),"Physics input also owned by source writer");
+  }
+  if(files.chains || files.head_chains) {
+    auto& slot=files.chains?roles.chains:roles.head_chains;
+    const auto& rules=*(slot=read_role(files.chains?*files.chains:*files.head_chains,44+32*108,"source chain allowlist","oversized source chain allowlist"));
+    require(rules.size()>=44 && (std::memcmp(rules.data(),"D2HEAD1\0",8)==0 || std::memcmp(rules.data(),"D2PHYS1\0",8)==0) &&
+        std::equal(package.hash.begin(),package.hash.end(),rules.begin()+8),"head-chain package/resource mismatch");
+    hashed_body_lists=std::memcmp(rules.data(),"D2PHYS1\0",8)==0;
+    const unsigned stride=hashed_body_lists?108:104;
+    const auto n=le32(rules,40);require(n>0 && n<=32 && rules.size()==44+n*stride,"chain allowlist extent");
+    std::set<uint32_t> identifiers;
+    for(unsigned i=0;i<n;++i) {
+      HeadChainRule rule;rule.source=le32(rules,44+i*stride);
+      rule.signature.assign(rules.begin()+48+i*stride,rules.begin()+44+(i+1)*stride);
+      require(identifiers.insert(rule.source).second,"duplicate source head-chain identifier");head_chains.push_back(rule);
+    }
+  }
+  if(files.grids) {
+    const auto& rules=*(roles.grids=read_role(*files.grids,4*1024*1024,"source grid rules","oversized source grid rules"));
+    package.grids=d2::ReadGridRules(rules);
+    require(package.grids.resource_hash==package.hash,"grid package/resource mismatch");
+  }
+  if(files.accessories) {
+    const auto& rules=*(roles.accessories=read_role(*files.accessories,44+32*8192,"source accessory rules","oversized source accessory rules"));
+    require(rules.size()>=44 && std::memcmp(rules.data(),"D2ACC1\0\0",8)==0 && std::equal(package.hash.begin(),package.hash.end(),rules.begin()+8),"accessory package/resource mismatch");
+    const auto n=le32(rules,40);require(n>0 && n<=32,"invalid accessory rule count");size_t p=44;
+    for(size_t i=0;i<n;++i){
+      auto kind=le32(rules,p),source=le32(rules,p+4),size=le32(rules,p+8);p+=12;
+      require(((kind==7&&size>=1172&&size<=4682)||(kind==8 && size==64)||(kind==0 && size==52)||(kind==9 && size==8)||(kind==12&&size>=94&&size<=602&&size%2==0)) && p<=rules.size() && rules.size()-p>=size,"unsupported source accessory rule extent");
+      AccessoryRule rule{source,kind,{rules.begin()+p,rules.begin()+p+size}};p+=size;
+      require(rule.source && (kind==0 || rule.signature[0]<32) && (kind!=12||size==92+2*rule.signature[2]),"unsupported source accessory rule");
+      if(kind==7)require(size==74+18*(unsigned(rule.signature[0])*256+rule.signature[1]),"wing rule extent differs");
+      require(std::none_of(package.accessories.begin(),package.accessories.end(),[&](const auto& old){return old.source==rule.source || old.signature==rule.signature;}),"duplicate source accessory rule");
+      package.accessories.push_back(std::move(rule));
+    }
+    require(p==rules.size(),"unexpected accessory rule tail");
+  }
+  if(files.materials){
+    const auto& rules=*(roles.materials=read_role(*files.materials,44+4096*8,"source material rules","oversized source material rules"));
+    require(rules.size()>=44 && std::memcmp(rules.data(),"D2MAT1\0\0",8)==0 && std::equal(package.hash.begin(),package.hash.end(),rules.begin()+8),"material package/resource mismatch");
+    const auto n=le32(rules,40);require(n>0 && n<=4096 && rules.size()==44+n*8,"invalid material rule extent");std::set<uint32_t> offsets;
+    for(size_t p=44;p<rules.size();p+=8){MaterialRule rule{le32(rules,p),le32(rules,p+4)};require(rule.offset<package.bytes && package.bytes-rule.offset>=256 && rule.kind>0 && rule.kind<=4 && offsets.insert(rule.offset).second,"invalid material rule");package.materials.push_back(rule);}
+  }
+  if(files.eyes){  // DOA4 Online, Task 9 (ruling Q9.1): D2EYE1, 31 bytes, no model hash
+    const auto& bytes=*(roles.eyes=read_role(*files.eyes,doa2u_eyes::kFileBytes,"eyes","oversized eyes file"));
+    std::string reason;
+    package.eyes=doa2u_eyes::ParseFile(bytes,&reason);
+    if(!package.eyes) throw std::runtime_error(reason);
+  }
+  return result;
+}
+std::string joined(const std::vector<std::string>& names) {
+  std::string out;
+  for(const auto& name:names) out+=(out.empty()?"":", ")+name;
+  return out;
+}
+}  // namespace
+
+namespace doa2u {
+void SetCaptureLogsFolder(const std::filesystem::path& logs) { capture_logs=logs; }
+bool Active() { return active.load(std::memory_order_acquire); }
+
+InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
+  InstallResult result;
+  if(installed) {
+    for(const auto& entry:entries) result.refused.emplace_back(entry.name,"already installed");
+    return result;
+  }
+  installed=true;
+  try {
+    // Read and check each entry alone: a file that fails a check refuses that entry (the patch let `require` throws
+    // abort start-up).
+    struct Entry { const PackageFiles* files; std::shared_ptr<Package> package; RoleBytes roles; };
+    std::vector<Entry> read;
+    for(const auto& files:entries) {
+      Entry entry{&files,{},{}};
+      try {
+        entry.package=ReadPackage(files,entry.roles);
+        read.push_back(std::move(entry));
+      } catch(const std::exception& e) {
+        result.refused.emplace_back(files.name,e.what());
+      } catch(...) {
+        result.refused.emplace_back(files.name,"unknown error");
+      }
+    }
+    // Key by model hash (byte count + SHA-256 of the converted .tpr). One model named by several entries with equal
+    // role-file bytes is one package under every name; with different role files, every entry of it is refused.
+    std::vector<std::shared_ptr<Package>> accepted;
+    std::vector<bool> grouped(read.size(),false);
+    for(size_t i=0;i<read.size();++i) {
+      if(grouped[i]) continue;
+      std::vector<size_t> same;
+      for(size_t j=i;j<read.size();++j)
+        if(!grouped[j] && read[j].package->bytes==read[i].package->bytes && read[j].package->hash==read[i].package->hash) {
+          same.push_back(j);grouped[j]=true;
+        }
+      std::vector<std::string> names;
+      for(auto j:same) names.push_back(read[j].files->name);
+      if(!std::all_of(same.begin(),same.end(),[&](size_t j){return read[j].roles==read[i].roles;})) {
+        for(auto j:same) result.refused.emplace_back(read[j].files->name,"same model as "+joined(names)+" with different role files");
+        continue;
+      }
+      if(accepted.size()>=512) {
+        for(auto j:same) result.refused.emplace_back(read[j].files->name,"too many source packages");
+        continue;
+      }
+      read[i].package->names=names;
+      accepted.push_back(read[i].package);
+    }
+    if(accepted.empty()) {
+      REXLOG_INFO("[doa4][DOA2U] no packages, native rendering active");
+      return result;
+    }
+    for(const auto& package:accepted) {
+      REXLOG_INFO("DOA2U package loaded: {} objects={} source_chains={} source_grid_terminals={} source_accessories={} source_materials={}",
+          joined(package->names),package->mapping.size(),package->head_chains.size(),package->grids.records.size(),package->accessories.size(),package->materials.size());
+      if(package->eyes) REXLOG_INFO("DOA2U eyes: {} character={}",joined(package->names),int(package->eyes->character));
+    }
+    // Captures (diagnostic .bin files written during play) only on request: the file doa2u-capture.enabled in the
+    // user data logs folder (the patch turned them on by default).
+    bool captures=false;
+    std::filesystem::path root;
+    if(!capture_logs.empty()) {
+      std::error_code ec;
+      root=capture_logs/("doa2u-surface-"+std::to_string(process_id()));
+      captures=std::filesystem::exists(capture_logs/"doa2u-capture.enabled",ec) && !ec;
+      if(captures) { std::filesystem::create_directories(root,ec); captures=!ec; }
+    }
+    REXLOG_INFO("DOA2U import runtime enabled: packages={} captures={}",accepted.size(),captures);
+    // Nothing below throws: the hooks are set only once every package is in place.
+    capture_enabled=captures;capture_root=std::move(root);
+    packages.assign(accepted.begin(),accepted.end());
+    surface_bind_hook=binding;surface_draw_hook=draw;surface_destroy_hook=destroy;
+    surface_submit_hook=capture_enabled?submit:nullptr;
+    source_chain_hook=head_chain;
+    source_grid_select_hook=grid_select;source_grid_complete_hook=grid_complete;
+    source_accessory_draw_hook=accessory_draw;
+    source_material_hook=material;
+    source_effect_hook=effect;
+    source_eyes_hook=eyes;  // DOA4 Online, Task 9: set with the others, before `active`
+    active.store(true,std::memory_order_release);  // after every hook: a wrapper that sees it sees them
+    result.loaded=int(accepted.size());
+  } catch(const std::exception& e) {
+    // Only before any hook was set (see above): nothing is installed; every entry not refused yet is refused.
+    REXLOG_ERROR("[doa4][DOA2U] install failed: {}",e.what());
+    for(const auto& files:entries)
+      if(std::none_of(result.refused.begin(),result.refused.end(),[&](const auto& r){return r.first==files.name;}))
+        result.refused.emplace_back(files.name,std::string("install failed: ")+e.what());
+    result.loaded=0;
+  } catch(...) {
+    for(const auto& files:entries)
+      if(std::none_of(result.refused.begin(),result.refused.end(),[&](const auto& r){return r.first==files.name;}))
+        result.refused.emplace_back(files.name,"install failed");
+    result.loaded=0;
+  }
+  return result;
+}
+
+// The app's one start-up call (DOA2U Task 6, ruling Q6.4; 1b Minor 5): the capture folder first, since InstallPackages
+// decides captures from it. tests/tools/test_doa2u_copies.py pins this as InstallPackages' one call site in src/.
+InstallResult InstallAtStartUp(const std::filesystem::path& logs, const std::vector<PackageFiles>& packages) {
+  SetCaptureLogsFolder(logs);
+  return doa4::doa2u::InstallPackages(packages);
+}
+}  // namespace doa2u
+
+void ReportDoa2uSurface() {
+  std::lock_guard lock(registry_mutex);
+  REXLOG_INFO("DOA2U surface summary: bindings={} retirements={} writes={} failures={}",total_bindings,total_retirements,total_writes,total_failures);
+  REXLOG_INFO("DOA2U source-chain summary: resets={} steps={} failures={} same_frame_steps={}",head_resets,head_steps,head_failures,head_same_frame_steps);
+  REXLOG_INFO("DOA2U grid terminal summary: writes={} failures={}",grid_writes,grid_failures);
+  REXLOG_INFO("DOA2U accessory summary: draws={} failures={}",accessory_draws,accessory_failures);
+  REXLOG_INFO("DOA2U material summary: bindings={} failures={}",material_bindings,material_failures);
+  REXLOG_INFO("DOA2U shadow declaration summary: bindings={}",shadow_declaration_bindings);
+}
+}  // namespace doa4

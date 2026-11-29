@@ -1,0 +1,3 @@
+result=skipped
+skip_line=7
+error=line 7: package model 'k1-body.cat' is not the tpr of a body or part line

@@ -12,7 +12,8 @@
 //   split    {be32 tpr, be32 cat} 0x82C5E800 + 8c: the body's share of the per-player 20 MiB /
 //            4 MiB; 0/0 = the whole budget (no head part)
 //   files    {u8 archive, u8 0, be16 entry} 0x82C3B2E8 + 4 * file (1640 files);
-//            archive 3 = chrone.afs, 4 = chrtwo.afs, 5 = chrthree.afs
+//            archive 3 = chrone.afs, 4 = chrtwo.afs, 5 = chrthree.afs; files 1640 and up: the second table,
+//            doa4_file_rows.h
 // The lookup sub_82526B78(c, costume, variant) = list[c][sum(var[c][0..costume)) + variant].
 
 #pragma once
@@ -22,10 +23,12 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "doa4_costume_lists.h"
+#include "doa4_file_rows.h"
 #include "doa4_guest.h"
 #include "doa4_suits_manifest.h"
 
@@ -46,12 +49,13 @@ inline constexpr uint64_t kWholeCat = 0x400000;
 // list pointer is a table when inside them, or outside the XEX heap (a box's or Apply's block): IsCostumeTable.
 inline constexpr uint32_t kImageStart = 0x82000000;
 inline constexpr uint32_t kImageEnd = 0x83000000;
-// Found by reading the game's table readers: sub_8249A710 indexes a 15-entry
-// threshold table by the unlock count, so a character keeps at most 17 costumes; a costume
-// number at or above max makes the lookup read variant bytes past the array, so the list and
+// At most 255 costumes per character (doa4_costume_lists.h; 17 up to 0.3.8, the threshold readers' table, now clamped by
+// their hooks). A costume number at or above max makes the lookup read variant bytes past the array, so the list and
 // variant copies are 256 bytes with zeros after the data (a u8 costume number cannot reach past).
 inline constexpr uint32_t kMaxCostumesLimit = costume_lists::kCostumeLimit;
 inline constexpr uint32_t kTableBlock = costume_lists::kFullBlock;
+// The file table these comments name is the retail one file_rows reads (ruling C25).
+static_assert(kFileTable == file_rows::kRetailTable && kFileCount == file_rows::kRetailCount);
 
 // A set of model indexes 0..255 (a model index is one byte). Words of 4 bytes, so GuardState has
 // no tail padding: the host test's "one past her last record" read still lands on the neighbour
@@ -87,6 +91,10 @@ struct GuardState {
 // Records in character c's block: the distance to the next character's block (pointers inside
 // the image only); 0 for the last block and for c >= 25.
 uint32_t RecordCount(const GuestBytes& guest, uint32_t character);
+// The same, with the last block (Bayman's, charId 24: 3 records end at the model table, census C16) ended at the model
+// table's start kModelTable when no other block lies above it. For the library path only (Task 10); the match path, the
+// guard and Apply keep RecordCount (ruling C1).
+uint32_t RecordCountBounded(const GuestBytes& guest, uint32_t character);
 GuardState ReadGuardState(const GuestBytes& guest);
 
 struct FileLoc {
@@ -95,7 +103,8 @@ struct FileLoc {
 };
 // Where a global file number lives, for the three character archives and avt.afs (archive 0: files 914-1613 are its entries
 // 0-699, file = 914 + entry; the colour costumes' files live there); nullopt for every other archive. CheckSuit still takes
-// only the character archives for a suit's files.
+// only the character archives for a suit's files. The row is file_rows::RowAddress's for the installed second table: files
+// 1640 and up have a place only when that table has their row (never kSafeFile's), and a number above 0xFFFF has none.
 std::optional<FileLoc> FileLocation(const GuestBytes& guest, uint32_t file);
 
 // Whether a suit fits this game's tables as they stand: after the Extras boxes, before Apply (a box has already moved her list
@@ -114,21 +123,49 @@ struct Applied {
   uint32_t costume = 0;  // her costume number for the suit (the lookup's argument)
   std::string label;
   bool replaced = false;  // an Extra that took the list entry of costume `costume` (no costume was added)
+  // Its variant count: one list entry of `variants` models, `model` .. model + variants - 1 (a format 2 outfit's U x R
+  // records, doa4_library_layout.h TableRows); 1 for a suit, a colour slot and a format 1 library costume.
+  uint32_t variants = 1;
+  // The key its refusal would be filed under (KeyOf of its Extra; a suit's Label()). Empty in an Applied made by hand: the
+  // readers (colour_costumes::AppliedRows) then use the label.
+  std::string key;
 };
-// A colour costume put in by Apply before the suits (doa4_colour_costumes): its record is {body_tpr, body_cat, 0xFFFF, 0xFFFF}.
+// One model record of an Extra: {body tpr, body cat, part tpr, part cat} file numbers.
+struct ExtraRecord {
+  uint16_t body_tpr = 0, body_cat = 0, part_tpr = 0xFFFF, part_cat = 0xFFFF;
+};
+// A costume put in by Apply before the suits: a colour costume (doa4_colour_costumes) or a library costume's row
+// (doa4_library_layout.h TableRows). Its record is {body_tpr, body_cat, part_tpr, part_cat}.
 struct Extra {
   uint8_t character = 0;
-  uint16_t body_tpr = 0, body_cat = 0;  // the record is {body_tpr, body_cat, 0xFFFF, 0xFFFF}
+  uint16_t body_tpr = 0, body_cat = 0;  // the record's body pair; its part pair is the two fields below
   int replaces = -1;                    // costume number whose list entry becomes the new model, or -1 to append
   std::string label;
+  // A library costume's head part (doa4_library_layout.h TableRows); 0xFFFF, 0xFFFF = no part (a colour slot's record).
+  uint16_t part_tpr = 0xFFFF, part_cat = 0xFFFF;
+  // "<source>/<label>" for a library row (doa4_library_layout.h TableRows), empty for a colour slot. Apply files a refusal
+  // under KeyOf (this, or the label when empty); `label` stays the printed text.
+  std::string key;
+  // A format 2 outfit's U x R records in variant order (v = row * U + body; record 0 is also the fields above). Empty for
+  // every other row: one record from the fields. An appending row only (replaces -1).
+  std::vector<ExtraRecord> records;
 };
+// The key Apply files an Extra's refusal under, and its Applied carries: `key`, or `label` when the key is empty.
+std::string KeyOf(const Extra& e);
+// Its variant count: records.size(), or 1 when it has none.
+uint32_t VariantsOf(const Extra& e);
 struct ApplyResult {
   std::vector<Applied> applied;
   // One per character left unpatched, and one per suit refused while her others went in; each names what it refused.
   std::vector<std::string> errors;
-  std::map<std::string, std::string> refused;  // suit label -> why, for a suit refused while her others went in
+  // key -> why, for a suit or extra refused while her others went in: a suit's Label(), an extra's KeyOf.
+  std::map<std::string, std::string> refused;
   GuardState guard;
 };
+// The reason of the first row of `rows` labelled `label` whose key Apply refused, or null when none was: how a reader that
+// knows only a label (the app's swimsuit status) asks, so an accepted row with the same label from another source is
+// never read as refused.
+const std::string* RefusedLabel(const ApplyResult& r, const std::vector<Extra>& rows, const std::string& label);
 // Guest memory for the moved tables: a block of `size` bytes, or 0.
 using AllocFn = std::function<uint32_t(uint32_t size)>;
 
@@ -146,16 +183,87 @@ using AllocFn = std::function<uint32_t(uint32_t size)>;
 //
 // With `extras` (the colour costumes): per character her extras go first, in input order, then her suits, in ONE record-block
 // copy and one list copy (after a block moved, RecordCount gives 0, so a second Apply cannot append to her: everything for
-// her goes in this one call). Every extra appends a record {body_tpr, body_cat, 0xFFFF, 0xFFFF}. An appending extra
+// her goes in this one call). Every extra appends a record {body_tpr, body_cat, part_tpr, part_cat}. An appending extra
 // (replaces -1) adds a costume like a suit. A replacing extra writes its model into her list at index sum(var[0..replaces)),
 // with max and len unchanged (it adds no costume); it needs 0 <= replaces < max as her tables stand before this call,
 // var[replaces] == 1, that index inside her list, and no earlier extra replacing the same costume; else it is refused by name
-// (`refused[label]`, adding no record) and the others go in. The 17-costume and 255-record limits count extras and suits
-// together: one past a limit is refused by name and the ones before it stay. `Applied::replaced` marks a replacing extra.
+// (`refused[KeyOf(extra)]`, adding no record) and the others go in. The three limits (list length 255, costumes
+// kMaxCostumesLimit, 255 records) count extras and suits together: one past a limit is refused by name ("too many costumes
+// (at most N)" for all three) and the ones before it stay. `Applied::replaced` marks a replacing extra.
+// An appending extra with `records` (a format 2 outfit, DOA2U Task 4) is ONE costume of V = records.size() variants: V
+// records (consecutive models, in variant order), V list entries and one variant byte V. It goes in only if her list length
+// + V <= 255, her costumes + 1 <= costume_limit and her records + V <= 255 (each counting what went in before it for her),
+// else it is refused whole. Its Applied has the first model and variants V. The errors line names an extra by its label.
+// `costume_limit` is the costume maximum's limit; every product call leaves it at kMaxCostumesLimit (host tests pass 17 to
+// show the raise changes nothing for a match process's input, ruling C60).
+// `bounded_records` (the costume library's lobby path, ruling C64): each character's record count is RecordCountBounded
+// instead of RecordCount, so the last block (Bayman's) can take rows. The match path leaves it false.
+// `yielding` (DOA2U Task 6, ruling Q6.2; the keys of Layout::YieldingKeys, empty everywhere else): when a character's limit
+// binds, her yielding extras give way to her others. Per character, her acceptance first runs over her other extras (list
+// order, the rule above), then admits her yielding extras in list order while each still fits beside what it accepted; the
+// first that does not fit and every yielding extra of hers after it are refused ("too many costumes (at most N); not added",
+// an errors line and a refused entry, as any limit refusal), then the pass above runs over the rest in list order. With no
+// yielding extra of hers, her pass is the one above unchanged. Suits never yield (the library's Apply passes none).
 ApplyResult Apply(const GuestBytes& guest, const AllocFn& alloc, const std::vector<Extra>& extras,
-                  const std::vector<suits::Suit>& suits);
+                  const std::vector<suits::Suit>& suits, uint32_t costume_limit = kMaxCostumesLimit,
+                  bool bounded_records = false, const std::set<std::string>& yielding = {});
 // The same with no extras (every caller before the colour costumes).
 ApplyResult Apply(const GuestBytes& guest, const AllocFn& alloc, const std::vector<suits::Suit>& suits);
+
+// ---- Head-part splits (DOA2U Task 5; R2 Q3). The loader sub_823FE150 loads a record WITH a head part (a part to load now)
+// with the body's limits {tpr, cat} = kSplitTable[c] and the part at buffer + split with the rest of the per-player budget
+// (kWholeTpr - tpr, kWholeCat - cat); a record without a part gets the whole budget. {0, 0} gives no part any room.
+struct Split {
+  uint32_t tpr = 0, cat = 0;
+};
+using Splits = std::array<Split, kCharCount>;
+inline constexpr uint32_t kLeonCharacter = 8;
+// Leon's split, written at start-up when the library lists a Leon outfit with a `part` row (R2 Q3 [P]: retail Leon's largest
+// body tpr 0xFA2800 and cat 0xE8D10 fit; his retail records have no part and keep the whole budget).
+inline constexpr Split kLeonSplit{0x1000000, 0x200000};
+// The 25 pairs as the table holds them now.
+Splits ReadSplits(const GuestBytes& guest);
+
+// One library costume or outfit as the split check reads it: every record it puts in the tables is one of its bodies with,
+// or without, one of its head parts.
+struct SplitFile {
+  std::string name;
+  uint64_t size = 0;
+};
+struct SplitFiles {
+  SplitFile tpr, cat;
+};
+struct SplitRecord {
+  std::string key;  // "<source>/<label>" (Extra::key): the refused map's key
+  uint8_t character = 0;
+  std::vector<SplitFiles> bodies;
+  std::vector<SplitFiles> parts;  // its own head parts (format 1 `own`, format 2 `part` rows), with their sizes
+  bool retail_part = false;       // a record carries a retail head part: it has no sizes here, only the body is checked
+  bool without_part = false;      // a record carries no head part (`none`, retail on an empty list, format 1 head 0 there)
+  bool outfit_part = false;       // a format 2 outfit with a `part` row: asks for Leon's split (kLeonSplit) when he is 8
+};
+// key -> why for each record that would overrun the loader's buffers with `splits` (checked in this order, the first
+// failure naming it; a record with a part is one with `parts` or `retail_part`):
+//   with a part on a character whose split is {0, 0}:  "character <c> has no room for a head part"
+//   with a part, a body over the split:                "body tpr <name> is <size> bytes, over the split <tpr> (a head
+//                                                       part takes the rest)", the same with "body cat"
+//   an own part over the rest of the budget:           "head part tpr <name> is <size> bytes, over the room left <rest>",
+//                                                       the same with "head part cat" (rest = kWhole* - split)
+//   without a part, a body over the whole budget:      "body tpr <name> is <size> bytes, over the whole budget 0x1400000",
+//                                                       the same with "body cat" and 0x400000
+// Sizes as 0x and upper-case hex digits (0xA00001). A record whose character is 25 or more is skipped (Load refuses it
+// first). No guest: the caller reads the splits after its writes.
+std::map<std::string, std::string> CheckSplits(const Splits& splits, const std::vector<SplitRecord>& records);
+// The start-up step before the library's Apply, in its process gate: writes kLeonSplit at kSplitTable + 8 * 8 (byte writes,
+// as Apply's) when some record of character 8 has `outfit_part`, then reads the 25 pairs back and returns CheckSplits.
+// Nothing is written otherwise.
+std::map<std::string, std::string> WriteSplitsAndCheck(const GuestBytes& guest, const std::vector<SplitRecord>& records);
+// Apply over the extras whose KeyOf is not in `refused`, with `refused` added to the result's refused map (an extra refused
+// before Apply, by WriteSplitsAndCheck, prints through the same refusal lines; its key wins over none of Apply's own).
+// `yielding` as Apply's.
+ApplyResult ApplyExcept(const GuestBytes& guest, const AllocFn& alloc, const std::vector<Extra>& extras,
+                        const std::map<std::string, std::string>& refused, uint32_t costume_limit = kMaxCostumesLimit,
+                        bool bounded_records = false, const std::set<std::string>& yielding = {});
 
 // Every byte of the costume tables as the game reads them, in a fixed order: per character her maximum, length, the list and
 // variant pointers and what they point at, her record pointer and her `state.records[c]` records. The session logs its digest,
@@ -187,6 +295,9 @@ SuitCounts CountSuits(const std::vector<Applied>& applied);
 // (CarrySuits requires her costume count = her box's state + the models it is given). A character with none has no entry.
 // The same rule as CountSuits: each list's size is her count there.
 std::map<uint32_t, std::vector<uint8_t>> AppendedModels(const std::vector<Applied>& applied);
+// The variant count of each of AppendedModels' costumes, in the same order (Applied::variants): with AppendedModels, the
+// (first model, variant count) pairs CarrySuits takes.
+std::map<uint32_t, std::vector<uint8_t>> AppendedVariants(const std::vector<Applied>& applied);
 
 // One girl's copy raised to what VisibleCount offers.
 struct Raised {
@@ -254,5 +365,23 @@ struct LoaderTick {
 };
 LoaderTick BeginLoaderTick(const GuardState* state, const GuestBytes& guest, uint32_t slot, bool mixed);
 void EndLoaderTick(const LoaderTick& tick, const GuestBytes& guest, uint32_t slot);
+
+// The bound body model of each slot (be32, 0 while unloaded): the per-frame owner setup sub_8234F030 returns early while it is 0 (loc_8234F110).
+inline constexpr uint32_t kLoadSlotBodies = 0x830B5340;
+// row + 32: the record the slot loaded last. Read by state 0 of sub_823FE150 alone; written by that state and, as 0, by the slot
+// release sub_823FEC28 and the row reset sub_823FEB30.
+inline constexpr uint32_t kLoadSlotPrevious = 32;
+
+// Before one call of sub_823FE150(slot), after BeginLoaderTick: makes a part-only reload of a bound slot a full reload. The tick's state 0
+// (loc_823FE240) reloads only the part when the new record's two body ids equal the previous record's (row + 32) and its part ids differ.
+// It then frees the part and clears its model word while the body stays bound, so the owner setup keeps running and copies 0 into the
+// part-1 holder under live chain records (the DOA2U hair-row crash, 2026-11-27: sub_8233B068 and others read it with no test). A full
+// reload clears the body word too, which stops the owner setup until the load's end binds both again: the path every costume move takes.
+// The load's end is then told "body and part" (row + 24 = 3) where it would have been told "part" (2), as on a costume move.
+// True, and row + 32 written 0 (what the slot release writes; state 0 reads it once and then stores the new record there), only when ALL
+// hold: slot < kLoadSlotCount; status row + 0 is 0; row + 32 is not 0; the new record (kModelTable + 4 + 8 * character, + 8 * model, as
+// state 0 computes it) is not 0; the body ids are equal; the new record has a part (not both 0xFFFF); the part ids differ; the slot's
+// body is bound. Otherwise nothing is written. Not gated on a session or on installed outfits: the condition is the cause itself.
+bool ForceFullReload(const GuestBytes& guest, uint32_t slot);
 
 }  // namespace doa4::costumes

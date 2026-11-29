@@ -11,6 +11,8 @@
 //                               in the start-up offer the import starts at once
 //   doax2=skip                  no swimsuits: the first-run section is left alone, the offer's
 //                               "Start without swimsuits" is pressed
+//   doa2u=again|skip            the DOA2U start-up offer: "Import the DOA2U costumes again" (with a saved source) or
+//                               "Start without DOA2U costumes" is pressed; without it the offer waits (logged)
 // A scripted import's result screen is left with "Start the game". Each step is logged with [doa4][SETUP].
 
 #pragma once
@@ -24,6 +26,7 @@
 
 #include <rex/ui/imgui_dialog.h>
 
+#include "doa4_doa2u_import_flow.h"
 #include "doa4_setup_flow.h"
 #include "doa4_suits_import_flow.h"
 
@@ -31,7 +34,8 @@ namespace doa4 {
 
 struct SetupHost {
   // kSuitsOffer: the game files are known; draws only the DOAX2 swimsuit section (start-up offer after an unfinished import).
-  enum class Mode { kFirstRun, kChange, kSuitsOffer };
+  // kDoa2uOffer: the same for an unfinished DOA2U import (one-pick spec 4.6), after the X2 offer (OP6).
+  enum class Mode { kFirstRun, kChange, kSuitsOffer, kDoa2uOffer };
   Mode mode = Mode::kFirstRun;
   // The swimsuit import's flow, owned by the app (never deleted here; the app destroys it, then joins its worker, when the
   // start-up section ends). Null: no swimsuit section (kChange).
@@ -41,6 +45,13 @@ struct SetupHost {
   std::function<void()> suits_finish;
   // "Start without swimsuits": clear the pending flag, then as suits_finish. UI thread, deferred.
   std::function<void()> suits_skip;
+  // The DOA2U import's one flow, owned by the app and shared with the Esc menu (never deleted here, and closing this screen
+  // does nothing to it: one-pick spec 11c). kFirstRun draws its section under the DOAX2 one; the app starts it once the
+  // DOA4 files are saved, and it never holds the start (N12). Null: no DOA2U section (kChange, kSuitsOffer).
+  doa2u_import::Flow* doa2u = nullptr;
+  // kDoa2uOffer's two buttons, UI thread, deferred: "Import the DOA2U costumes again" (Start from the saved source, then
+  // resume the start) and "Start without DOA2U costumes" (clear the pending flag, then resume the start).
+  std::function<void()> doa2u_again, doa2u_skip;
   void* hwnd = nullptr;   // owner of the file dialogs
   std::string reason;     // UTF-8; shown above the buttons when not empty
   std::filesystem::path current;  // kChange: the folder in use now
@@ -76,6 +87,9 @@ class SetupDialog : public rex::ui::ImGuiDialog {
   std::function<void(std::function<void()>)> GuardedDefer();  // host_.defer that skips a call queued before ~SetupDialog
   void StartImport();                     // Flow::Start over the known game folder
   void FinishSuits(bool skip);             // once: end the section and resume the start
+  void DrawDoa2uSection();                 // kFirstRun: the DOA2U section under the DOAX2 one (no Import button of its own)
+  void DrawDoa2uOffer();                   // kDoa2uOffer
+  void FinishDoa2uOffer(bool skip);        // once: one of the offer's two buttons
 
   SetupHost host_;
   // Guards posts: the destructor resets alive_ on the UI thread while the
@@ -88,6 +102,7 @@ class SetupDialog : public rex::ui::ImGuiDialog {
   setup::TestScript test_;
   bool test_started_ = false, test_extract_started_ = false;
   bool test_doax2_chosen_ = false, test_doax2_done_ = false;
+  bool test_doa2u_done_ = false;  // the DOA2U offer's doa2u= step was taken (or its absence logged), once
   std::filesystem::path game_folder_;  // the folder the DOA4 part ended with (kFirstRun), or host_.current (kSuitsOffer)
   bool suits_seen_ = false;            // the import has left kChoose after the DOA4 part: the section stays on screen (not "Starting...")
   bool suits_result_logged_ = false, finish_requested_ = false;

@@ -383,6 +383,35 @@ static void TestScriptDoax2() {
   CHECK(!t.doax2_skip && t.doax2 == fs::path("Skip"));
 }
 
+// One-pick Task 5b fix 1 (I1): "doa2u=again|skip" presses one of the DOA2U start-up offer's buttons; Doa2uOfferPress
+// gives FinishDoa2uOffer's argument (false = again, true = skip), nullopt without the step.
+static void TestScriptDoa2u() {
+  using D = TestScript::Doa2u;
+  TestScript t = ParseTestScript("doa2u=again");
+  CHECK(t.doa2u == D::kAgain && t.doa2u_active() && !t.active() && !t.doax2_active());
+  CHECK(Doa2uOfferPress(t) == std::optional<bool>(false));
+  t = ParseTestScript("doa2u=skip");
+  CHECK(t.doa2u == D::kSkip && t.doa2u_active() && !t.active() && !t.doax2_active());
+  CHECK(Doa2uOfferPress(t) == std::optional<bool>(true));
+  // beside the other parts, in any order
+  t = ParseTestScript("folder=C:/a|doax2=skip|doa2u=again");
+  CHECK(t.active() && t.doax2_skip && t.doa2u == D::kAgain);
+  CHECK(Doa2uOfferPress(t) == std::optional<bool>(false));
+  t = ParseTestScript("doa2u=skip|doax2=C:/b");
+  CHECK(t.doa2u == D::kSkip && t.doax2 == fs::path("C:/b"));
+  // no step: the offer waits
+  t = ParseTestScript("doax2=skip");
+  CHECK(t.doa2u == D::kNone && !t.doa2u_active());
+  CHECK(!Doa2uOfferPress(t).has_value());
+  CHECK(!Doa2uOfferPress(ParseTestScript(nullptr)).has_value());
+  // only the two exact words: anything else is malformed (nothing set at all)
+  for (const char* bad : {"doa2u=Again", "doa2u=yes", "doa2u=C:/doa2u", "doa2u=", "folder=C:/a|doa2u=no"}) {
+    t = ParseTestScript(bad);
+    CHECK(t.doa2u == D::kNone && !t.active() && !t.doax2_active());
+    CHECK(!Doa2uOfferPress(t).has_value());
+  }
+}
+
 int main() {
   TestImageHappyPath();
   TestImageRefusals();
@@ -397,6 +426,7 @@ int main() {
   TestTargetNotes();
   TestParseTestScript();
   TestScriptDoax2();
+  TestScriptDoa2u();
   if (g_failures) {
     std::printf("%d check(s) failed\n", g_failures);
     return 1;

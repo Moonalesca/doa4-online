@@ -1,0 +1,28 @@
+# U 4 (the most): body 2 is `body default`, so it is body 0's pair (not body 1's, the one before it, and not
+# body 3's, the last); its model's package is body 0's package.
+result=ok
+files=7
+file.0=k1-body.cat 2048 b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
+file.1=k1-body.tpr 4096 a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+file.2=k1-surface.bin 100 3939393939393939393939393939393939393939
+file.3=k1u2-body.cat 2050 7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d
+file.4=k1u2-body.tpr 4100 6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c
+file.5=k1u4-body.cat 2100 9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f
+file.6=k1u4-body.tpr 4200 8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e
+parts=0
+outfits=1
+outfit.0=3 under 4 1
+outfit.0.body.0=k1-body.tpr k1-body.cat
+outfit.0.body.1=k1u2-body.tpr k1u2-body.cat
+outfit.0.body.2=k1-body.tpr k1-body.cat
+outfit.0.body.3=k1u4-body.tpr k1u4-body.cat
+outfit.0.row.0=none ORIGINAL
+outfit.0.record.0=body 0 row 0
+outfit.0.record.1=body 1 row 0
+outfit.0.record.2=body 2 row 0
+outfit.0.record.3=body 3 row 0
+outfit.0.package.0=k1-body.tpr surface=k1-surface.bin
+outfit.0.package.1=k1u2-body.tpr -
+outfit.0.package.2=k1-body.tpr surface=k1-surface.bin
+outfit.0.package.3=k1u4-body.tpr -
+outfit.0.identity=f1b51ad9c60355a9e457b8695f48b0236d291f84

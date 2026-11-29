@@ -319,6 +319,8 @@ static const NotCarried kSdkNotCarried[] = {
 // recordings and hand-offs, which hold its line, still apply. doa4_bust_age_on and doa4_bust_age are carried (Part B,
 // ruling A35): their rescale writes guest memory, so both PCs run the host's box and age.
 // doa4_suits_import_pending: a player's own start-up state; never carried into a session.
+// doa4_doa2u_import_pending and doa4_doa2u_source (DOA2U one-pick, Task 5): the same for the DOA2U import, a player's
+// own start-up state and a path on this PC; never carried. What a session loads is the library's checksum, not these.
 // doa4_skip_intro (update G6, Task 14, ruling R50): not carried; a session skips every movie on both PCs (kMovie), and the
 // intro rule never applies in a session (doa4_intro_skip.h), so both sides are equal by construction.
 // doa4_discord_status (2026-11-11): not carried, host-only; the Discord status talks to the Discord app on this PC and
@@ -333,6 +335,8 @@ static const NotCarried kSdkNotCarried[] = {
 // of the same size, and the table rows are compiled in), so the two PCs' tables are equal whatever each one's folder is.
 static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_import_pending", "doa4_show_fps", "doa4_skip_intro", "doa4_discord_status", "doa4_update_notice", "doa4_idle_waits", "doa4_photo_auto","doa4_photo_dir", "doa4_photo_format", "doa4_user_data",
                                               "doa4_colour_costumes_dir",
+                                              // DOA2U one-pick (Task 5): the import's own start-up state, never sent
+                                              "doa4_doa2u_import_pending", "doa4_doa2u_source",
                                               // never sent: a lobby-only setting; a match process ignores it
                                               "doa4_vanilla_only",
                                               "netplay_port", "netplay_delay_auto", "netplay_delay", "netplay_last_join",
@@ -2761,13 +2765,15 @@ static void TestSdkNames(const std::string& sdk_src, const std::string& port_src
   g_ctx.clear();
   CHECK(port.size() == port_expected.size());
 
-  // Task 5: every test switch named DOA4_SUITS_* or DOA4_BUST_* (Part B) in the port is classified. One that changes guest
+  // Task 5: every test switch named DOA4_SUITS_*, DOA4_BUST_* (Part B) or DOA4_TEST_DOA2U_* (one-pick 5b) in the port is
+  // classified. One that changes guest
   // state goes through np::TestSwitch, so in a session it counts only with DOA4_NP_TEST_DIR set: a player's environment cannot
   // fork one peer. One read by a bare getenv must be on the list of switches that only log or take a picture.
   {
     static const std::set<std::string> kGuarded = {"DOA4_SUITS_NATIVE_CLOTH_BUDGET", "DOA4_SUITS_NO_FUR_GUARD", "DOA4_SUITS_SCENE",
                                                    "DOA4_SUITS_BUST_FLIP_S", "DOA4_SUITS_IMPORT_TEST",
-                                                   "DOA4_BUST_AGE_MAX"};  // the retail strongest ratio: the poses it writes are guest state
+                                                   "DOA4_BUST_AGE_MAX",  // the retail strongest ratio: the poses it writes are guest state
+                                                   "DOA4_TEST_DOA2U_IMPORT"};  // one-pick Task 5b: starts an import (writes N and M)
     static const std::set<std::string> kHarmless = {"DOA4_SUITS_COUNT_TRACE", "DOA4_SUITS_LABEL_TRACE", "DOA4_SUITS_TATAMI_TRACE",
                                                     "DOA4_SUITS_COMPLETE_TRACE", "DOA4_SUITS_PIN_TRACE", "DOA4_SUITS_CLOTH_TRACE",
                                                     "DOA4_SUITS_PHOTOS"};
@@ -2782,7 +2788,7 @@ static void TestSdkNames(const std::string& sdk_src, const std::string& port_src
       std::ifstream in(it->path(), std::ios::binary);
       const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
       const auto collect = [&](const std::string& call, std::set<std::string>* into) {
-        for (const char* prefix : {"DOA4_SUITS_", "DOA4_BUST_"}) {
+        for (const char* prefix : {"DOA4_SUITS_", "DOA4_BUST_", "DOA4_TEST_DOA2U_"}) {
           const std::string key = call + "(\"" + prefix;
           for (size_t at = text.find(key); at != std::string::npos; at = text.find(key, at + 1)) {
             const size_t name = at + call.size() + 2;

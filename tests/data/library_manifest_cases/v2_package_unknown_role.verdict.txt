@@ -1,0 +1,3 @@
+result=skipped
+skip_line=7
+error=line 7: unknown package role 'hair'

@@ -4,6 +4,7 @@
 // failing a pin, they FAIL. Built and run by run_costumes_test.bat.
 
 #include "../../src/doa4_costumes.h"
+#include "../../src/doa4_file_rows.h"
 #include "../../src/doa4_suits_picks.h"
 #include "../../src/doa4_tweaks.h"
 
@@ -140,7 +141,67 @@ static void TestFileLocation() {
   loc = FileLocation(g.guest, 481);
   CHECK(loc && std::string(loc->archive) == "chrthree.afs" && loc->entry == 76);
   CHECK(!FileLocation(g.guest, 23));    // mot.afs (archive 7)
-  CHECK(!FileLocation(g.guest, 1640));  // past the table
+  // Past the retail table with no second table installed (file_rows::Installed() is Second{} here): no row, so no place.
+  // The meaning holds from before the second table (Task 2): FileLocation must not report kSafeFile's place (avt.afs 38,
+  // the row RowAddress reads for 1640) as file 1640's own.
+  CHECK(doa4::file_rows::Installed().count == 0);  // precondition
+  CHECK(!FileLocation(g.guest, 1640));
+  // kSafeFile (ruling C13, census Q6) on the image: avt.afs entry 38, retail row 0x82C3C1C8, the row RowAddress gives for a
+  // file number past both tables.
+  loc = FileLocation(g.guest, doa4::file_rows::kSafeFile);
+  CHECK(loc && std::string(loc->archive) == "avt.afs" && loc->entry == 38);
+  CHECK(doa4::file_rows::kSafeFile == 952);
+  CHECK(doa4::file_rows::RowAddress({}, 1640) == 0x82C3C1C8u);
+  CHECK(g.Get(0x82C3C1C8u) == 0 && g.Get(0x82C3C1C9u) == 0 && g.Be16(0x82C3C1CAu) == 38);  // the image's row bytes
+}
+
+// FileLocation with a second file table installed (Task 2), on a map guest: no image needed. Every test that installs a
+// table puts back Second{} before it returns (ruling C21).
+static void TestFileLocationSecondTable() {
+  namespace fr = doa4::file_rows;
+  std::map<uint32_t, uint8_t> mem;
+  const doa4::GuestBytes g{[&mem](uint32_t a) {
+                             const auto it = mem.find(a);
+                             return it == mem.end() ? uint8_t(0) : it->second;
+                           },
+                           [&mem](uint32_t a, uint8_t v) { mem[a] = v; }};
+  const auto put = [&mem](uint32_t at, uint8_t archive, uint16_t entry) {
+    const std::vector<uint8_t> row = fr::RowBytes(archive, entry);
+    for (size_t i = 0; i < row.size(); ++i) mem[at + uint32_t(i)] = row[i];
+  };
+  const auto is = [](const std::optional<FileLoc>& l, const char* archive, uint32_t entry) {
+    return l && std::string(l->archive) == archive && l->entry == entry;
+  };
+  constexpr uint32_t kT = 0x40002000;
+  // kSafeFile's retail row holds its real place, so a FileLocation that read RowAddress's answer past the tables would
+  // report avt.afs 38: every "no place" below excludes that.
+  put(fr::kRetailTable + 4 * fr::kSafeFile, 0, 38);
+  put(fr::kRetailTable + 4 * 269, 3, 65);
+  CHECK(fr::Installed().count == 0);                                    // precondition: none installed
+  CHECK(is(FileLocation(g, fr::kSafeFile), "avt.afs", 38));            // precondition: the safe row reads as a place
+  // None installed: 1640 and up have no row (TestFileEdges checks file 1640 the same way, with Second{}).
+  CHECK(!FileLocation(g, 1640));
+  CHECK(!FileLocation(g, fr::kNoFile));
+  // A table of two rows: file 1640 = row 0 (archive 3 entry 80), 1641 = row 1.
+  put(kT, 3, 80);
+  put(kT + 4, 4, 81);
+  fr::Install(fr::Second{kT, 2});
+  CHECK(is(FileLocation(g, 1640), "chrone.afs", 80));
+  CHECK(is(FileLocation(g, 1641), "chrtwo.afs", 81));  // excludes reading row 0 for every file
+  CHECK(!FileLocation(g, 1642));                        // past its rows: no place, not the safe row's avt.afs 38
+  CHECK(!FileLocation(g, fr::kNoFile));
+  // A number from our own code is not masked (ruling C21): 65536 + 1641 is no file, though row 1 is set.
+  CHECK(!FileLocation(g, 65536 + 1641));
+  CHECK(!FileLocation(g, 65536 + 269));
+  // Retail rows still read retail with a table installed.
+  CHECK(is(FileLocation(g, 269), "chrone.afs", 65));
+  CHECK(is(FileLocation(g, fr::kSafeFile), "avt.afs", 38));
+  // A second-table row in an archive FileLocation does not name: no place, as for a retail row.
+  put(kT + 4, 7, 81);
+  CHECK(!FileLocation(g, 1641));
+  // Back to none: 1640 has no place again, though row 0 is still in memory.
+  fr::Install(fr::Second{});
+  CHECK(!FileLocation(g, 1640));
 }
 
 static void ExpectCheck(const Suit& s, const std::string& want) {
@@ -246,20 +307,32 @@ static void TestAllOrNothing() {
   CHECK(r.applied.size() == 1 && r.applied[0].character == 13);  // Ayane still applied
 }
 
-// Task 1 limit 2: at most 17 costumes per character (Hitomi has 8).
+// Task 1 limit 2, raised to 255 by the costume library's Task 9: at most 255 costumes per character. Apply has three limits
+// (list length <= 255, max <= kMaxCostumesLimit, records <= 255) and one refusal text for them, so the input lets ONLY the
+// costume maximum fire: Hitomi's tables poked to two costumes over one list entry (a costume with no variant, as the image's
+// charIds 22 and 23 have: max 2, len 1), and suits on her own model 0 (no record appended). n suits: max 2 + n, len 1 + n,
+// records unchanged. n = 253: max 255, len 254 (accepted, the maximum reached exactly); n = 254: max 256 refused, while
+// len 255 and the records would still fit.
+static void PokeTables(FakeGuest& g, uint32_t c, const std::vector<uint8_t>& var, const std::vector<uint8_t>& list);
 static void TestMaxLimit() {
+  const auto poked = [](FakeGuest& g) { PokeTables(g, 21, {1, 0}, {0}); };
   std::vector<Suit> suits;
-  for (int j = 0; j < 10; ++j) {
-    suits.push_back(MakeSuit(21, -1, uint16_t(345 + 2 * j), uint16_t(346 + 2 * j), 559, 560, "vht_x"));
+  for (int j = 0; j < 254; ++j) {
+    suits.push_back(MakeSuit(21, 0, 345, 346, 559, 560, ("vht_" + std::to_string(j)).c_str()));
   }
   FakeGuest g;
-  const ApplyResult r = Apply(g.guest, g.alloc, suits);  // 8 + 10 = 18: the tenth suit is past the limit
-  CHECK(r.applied.size() == 9 && r.errors.size() == 1 && r.errors[0].find("at most 17") != std::string::npos);
-  CHECK(g.Get(kMaxTable + 21) == 17);
-  suits.pop_back();  // 8 + 9 = 17: allowed
+  poked(g);
+  CHECK(g.Get(kMaxTable + 21) == 2 && g.Get(kLenTable + 21) == 1);  // precondition: her list is shorter than her maximum
+  const ApplyResult r = Apply(g.guest, g.alloc, suits);  // 2 + 254 = 256: the last suit is past the limit
+  CHECK(r.applied.size() == 253 && r.errors.size() == 1 && r.errors[0].find("at most 255") != std::string::npos);
+  CHECK(r.refused.size() == 1 && r.refused.count("vht_253 c0") == 1);  // the last one, by name
+  CHECK(g.Get(kMaxTable + 21) == 255 && g.Get(kLenTable + 21) == 254);  // NOT left at 2, NOT wrapped to 0
+  suits.pop_back();  // 2 + 253 = 255: allowed
   FakeGuest g2;
-  CHECK(Apply(g2.guest, g2.alloc, suits).applied.size() == 9);
-  CHECK(g2.Get(kMaxTable + 21) == 17);
+  poked(g2);
+  const ApplyResult r2 = Apply(g2.guest, g2.alloc, suits);
+  CHECK(r2.applied.size() == 253 && r2.refused.empty());
+  CHECK(g2.Get(kMaxTable + 21) == 255);
 }
 
 // ---- The Extras boxes and the suits on the same tables (v1.0.9's doa4_tweaks, applied first) ----
@@ -333,45 +406,48 @@ static void TweaksThenSuitsStayWithinLimit() {
     CHECK(GameLookup(g, 7, 5, 0) == 3);   // Helena's opera dress
     CHECK(GameLookup(g, 20, 4, 0) == 5);  // Christie's cutscene costume
   }
-  // Exactly at the limit: 7 + 2 + 8 = 17, nothing refused.
+  // The limit at 255 (Task 9). Kokoro's list length equals her maximum, so for her the RECORD limit is the one a row can fire
+  // alone: her 20 records + vco_sk_c + k appended extras <= 255 gives k <= 234, while her costumes are 9 (box on) + 4 + k.
+  // Exactly at it: k = 234 makes 255 records and 247 costumes, nothing refused. One past it: k = 235 would make record 256
+  // (model 255 means "none") while max and len 248 still fit, so only the record limit fires.
   std::vector<Suit> many = KokoroSuits();
-  for (int j = 0; j < 5; ++j) {
-    many.push_back(MakeSuit(10, -1, uint16_t(211 + 2 * j), uint16_t(212 + 2 * j), 569, 570,
-                            ("extra" + std::to_string(j + 1)).c_str()));
+  for (int j = 0; j < 235; ++j) {
+    many.push_back(MakeSuit(10, -1, uint16_t(211 + j), uint16_t(212 + j), 569, 570, ("extra" + std::to_string(j + 1)).c_str()));
   }
   {
     FakeGuest g;
     tw::TweakPatcher patcher;
     AllBoxesOn(g, patcher);
     std::vector<Suit> fits(many.begin(), many.end() - 1);
-    CHECK(9 + fits.size() == kMaxCostumesLimit);  // precondition: exactly at the limit
+    CHECK(20 + 1 + (fits.size() - 4) == 255 && 9 + fits.size() == 247);  // precondition: exactly at the record limit
     const ApplyResult r = Apply(g.guest, g.alloc, fits);
-    CHECK(r.errors.empty() && AppliedCount(r, 10) == 8);
-    CHECK(g.Get(kMaxTable + 10) == 17 && g.Get(kLenTable + 10) == 17);
+    CHECK(r.errors.empty() && AppliedCount(r, 10) == 238);
+    CHECK(g.Get(kMaxTable + 10) == 247 && g.Get(kLenTable + 10) == 247 && r.guard.records[10] == 255);
   }
-  // One past it: 7 + 2 + 9 = 18. The ninth suit is refused by name, her first 17 stand, and another girl is not affected.
+  // One past it. The last extra is refused by name, her first 247 stand, and another girl is not affected.
   {
     FakeGuest g;
     tw::TweakPatcher patcher;
     AllBoxesOn(g, patcher);
     std::vector<Suit> suits = many;
-    CHECK(9 + suits.size() == kMaxCostumesLimit + 1);  // precondition: past the limit by one
+    CHECK(20 + 1 + (suits.size() - 4) == 256 && 9 + suits.size() == 248);  // precondition: past the record limit by one only
     for (const Suit& s : KasumiSuits()) suits.push_back(s);
     const ApplyResult r = Apply(g.guest, g.alloc, suits);
-    CHECK(AppliedCount(r, 10) == 8);
+    CHECK(AppliedCount(r, 10) == 238);
     CHECK(AppliedCount(r, 5) == 4);
     CHECK(r.errors.size() == 1);
     const std::string error = r.errors.empty() ? std::string() : r.errors[0];
-    CHECK(error.find("extra5 c0") != std::string::npos);  // the suit, by the label the import's list shows
-    CHECK(error.find("at most 17") != std::string::npos);  // and why
-    CHECK(error.find("extra4") == std::string::npos);      // only that one
-    CHECK(g.Get(kMaxTable + 10) == 17 && g.Get(kLenTable + 10) == 17);  // NOT 18, NOT left at the tweaks' 9
+    CHECK(error.find("extra235 c0") != std::string::npos);  // the suit, by the label the import's list shows
+    CHECK(error.find("at most 255") != std::string::npos);  // and why
+    CHECK(error.find("extra234") == std::string::npos);     // only that one
+    CHECK(g.Get(kMaxTable + 10) == 247 && g.Get(kLenTable + 10) == 247);  // NOT 248, NOT left at the tweaks' 9
     static const int first17[17] = {0, 4, 6, 5, 7, 10, 11, 8, 3, 2, 20, 9, 13, 21, 22, 23, 24};
     for (uint32_t i = 0; i < 17; ++i) CHECK(GameLookup(g, 10, i, 0) == uint32_t(first17[i]));
+    CHECK(GameLookup(g, 10, 246, 0) == 254);  // extra234 = model 254, her last
     const uint32_t list = g.Be32(kListTable + 4 * 10), var = g.Be32(kVarTable + 4 * 10);
-    CHECK(g.Get(var + 16) == 1 && g.Get(var + 17) == 0);  // no eighteenth costume
-    CHECK(g.Get(list + 17) == 0);
-    CHECK(r.guard.records[10] == 25);  // 20 + vco_sk_c + extra1..4: the refused append made no record
+    CHECK(g.Get(var + 246) == 1 && g.Get(var + 247) == 0);  // no 248th costume
+    CHECK(g.Get(list + 247) == 0);
+    CHECK(r.guard.records[10] == 255);  // 20 + vco_sk_c + extra1..234: the refused append made no record
     CHECK(g.Get(kMaxTable + 5) == 11);
   }
 }
@@ -442,32 +518,36 @@ static void TestBoxToggledAfterSuits() {
     ExpectKokoro(g, off);
     CHECK(!patcher.IsOn(g.guest, box));
   }
-  {  // Off at start, suits up to 16: the box would make 18, so it is refused by name and nothing moves; 15 + 2 fits.
+  {  // Off at start, suits up to 254: the box would make 256, so it is refused by name and nothing moves; 253 + 2 fits.
+     // The suits past KokoroSuits sit on her own models (no record appended), so Apply's record limit (20 + 1 <= 255) and its
+     // other two (7 + 247 = 254 <= 255) cannot refuse any of them: only CarrySuits' "at most 255" for the box's on state can.
     std::vector<Suit> suits = KokoroSuits();
-    for (int j = 0; j < 5; ++j) {
-      suits.push_back(MakeSuit(10, -1, uint16_t(211 + 2 * j), uint16_t(212 + 2 * j), 569, 570,
-                               ("extra" + std::to_string(j + 1)).c_str()));
+    for (int j = 0; j < 243; ++j) {
+      suits.push_back(MakeSuit(10, 1 + j % 19, 321, 322, 569, 570, ("extra" + std::to_string(j + 1)).c_str()));
     }
     FakeGuest g;
     tw::TweakPatcher patcher;
     patcher.CaptureOriginals(g.guest, g.alloc);
-    CHECK(7 + suits.size() == 16);  // precondition
-    CarrySuits(g, patcher, Apply(g.guest, g.alloc, suits));
+    CHECK(7 + suits.size() == 254);  // precondition
+    const ApplyResult applied = Apply(g.guest, g.alloc, suits);
+    CHECK(applied.refused.empty() && applied.guard.records[10] == 21);  // precondition: Apply took all 247
+    CarrySuits(g, patcher, applied);
     const uint32_t list = g.Be32(kListTable + 4 * 10);
     const std::string refused = patcher.Apply(g.guest, box, true, AnyAddress);
-    CHECK(refused.find("at most 17") != std::string::npos);
-    CHECK(g.Get(kMaxTable + 10) == 16 && g.Get(kLenTable + 10) == 16);
+    CHECK(refused.find("at most 255") != std::string::npos);
+    CHECK(g.Get(kMaxTable + 10) == 254 && g.Get(kLenTable + 10) == 254);
     CHECK(g.Be32(kListTable + 4 * 10) == list);
     CHECK(patcher.Apply(g.guest, box, false, AnyAddress).empty());  // off is always there
-    CHECK(g.Get(kMaxTable + 10) == 16);
-    suits.pop_back();  // 15 + 2 = 17: allowed
+    CHECK(g.Get(kMaxTable + 10) == 254);
+    suits.pop_back();  // 253 + 2 = 255: allowed
     FakeGuest h;
     tw::TweakPatcher fits;
     fits.CaptureOriginals(h.guest, h.alloc);
     CarrySuits(h, fits, Apply(h.guest, h.alloc, suits));
     CHECK(fits.Apply(h.guest, box, true, AnyAddress).empty());
-    CHECK(h.Get(kMaxTable + 10) == 17 && h.Get(kLenTable + 10) == 17);
-    CHECK(GameLookup(h, 10, 7, 0) == 8 && GameLookup(h, 10, 16, 0) == 24);  // m20 vco_sk_c, then extra1..4 = m21..m24
+    CHECK(h.Get(kMaxTable + 10) == 255 && h.Get(kLenTable + 10) == 255);
+    // m20 vco_sk_c at #10 (after the kimonos), then extra1..242 on models 1 + j % 19: extra242 (j = 241) = model 14, at #254.
+    CHECK(GameLookup(h, 10, 7, 0) == 8 && GameLookup(h, 10, 10, 0) == 20 && GameLookup(h, 10, 254, 0) == 14);
   }
   {  // A girl with no box: nothing to carry, no memory taken. A box with no suits on its girl: as it was.
     FakeGuest g;
@@ -563,6 +643,99 @@ static std::map<uint32_t, uint8_t> SessionTables(bool boxes, ApplyResult* out) {
 }
 
 static constexpr uint32_t g_table_bytes_list_at = 30;  // inside Kasumi's list of 28 + 4 models
+
+// Ruling C60 (Task 9): the limit is shared by Apply and TweakPatcher::CarrySuits in a match process too, so raising it must
+// change nothing for 0.3.8's largest match input: every Extras box on (as SetUpExtras), every pick (the 34 PickSuits through
+// Fitting, as SetUpSuits in a session) and every colour slot (the 7 rows of src/doa4_colour_costumes.cpp:21-27, as
+// TableExtras builds them: character, tpr_file, cat_file, replaces, "colour <name>"), then CarrySuits with AppendedModels.
+static Extra MakeExtra(uint8_t c, uint16_t tpr, uint16_t cat, int replaces, const char* label);
+static std::vector<Extra> ColourSlotExtras() {
+  return {MakeExtra(16, 1287, 428, 1, "colour alpha_red"),         MakeExtra(16, 1288, 428, -1, "colour alpha_blue"),
+          MakeExtra(16, 1289, 428, -1, "colour alpha_lilac"),      MakeExtra(18, 1290, 440, -1, "colour spartan_h3_pink"),
+          MakeExtra(18, 1291, 446, -1, "colour spartan_h3_orchid"), MakeExtra(18, 1292, 438, -1, "colour spartan_h2_orange"),
+          MakeExtra(18, 1293, 448, -1, "colour spartan_h2_cyan")};
+}
+
+struct MatchRun {
+  ApplyResult result;
+  std::vector<uint8_t> tables;           // TableBytes after Apply
+  std::map<uint32_t, uint8_t> bytes;     // every guest byte at the end
+  std::string carried;                   // CarrySuits' errors, concatenated
+  std::vector<std::string> box_on;       // each costume box switched on again afterwards: its refusal, or empty
+};
+
+static MatchRun RunMatchInput(uint32_t costume_limit) {
+  namespace tw = doa4::tweaks;
+  FakeGuest g;
+  tw::TweakPatcher patcher;
+  AllBoxesOn(g, patcher);
+  std::vector<std::string> refused;
+  const std::vector<Suit> fit = doa4::costumes::Fitting(g.guest, doa4::suits::PickSuits(), &refused);
+  CHECK(refused.empty() && fit.size() == 34);  // precondition: every pick goes to Apply
+  MatchRun m;
+  m.result = Apply(g.guest, g.alloc, ColourSlotExtras(), fit, costume_limit);
+  m.tables = TableBytes(g.guest, m.result.guard);
+  for (const auto& [character, list] : AppendedModels(m.result.applied)) {
+    m.carried += patcher.CarrySuits(g.guest, g.alloc, character, list);
+  }
+  for (const size_t box : {tw::kHelenaOpera, tw::kKokoroKimonos, tw::kChristieCostume}) {
+    m.box_on.push_back(patcher.Apply(g.guest, box, true, AnyAddress));
+  }
+  m.bytes = g.bytes;
+  return m;
+}
+
+static bool SameApplied(const std::vector<Applied>& a, const std::vector<Applied>& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (a[i].character != b[i].character || a[i].model != b[i].model || a[i].costume != b[i].costume ||
+        a[i].label != b[i].label || a[i].replaced != b[i].replaced) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static uint64_t Fnv1a(const std::vector<uint8_t>& bytes) {
+  uint64_t h = 1469598103934665603ull;
+  for (uint8_t b : bytes) h = (h ^ b) * 1099511628211ull;
+  return h;
+}
+
+static void TestMatchInputSameAt17And255() {
+  CHECK(kMaxCostumesLimit == 255);
+  const MatchRun at17 = RunMatchInput(17);
+  const MatchRun at255 = RunMatchInput(kMaxCostumesLimit);
+  // Under 17 nothing reaches the old limit: no refusal, no box refused, every character's maximum below 17.
+  CHECK(at17.result.refused.empty() && at17.result.errors.empty() && at17.carried.empty());
+  for (const std::string& why : at17.box_on) CHECK(why.empty());
+  for (const std::string& why : at255.box_on) CHECK(why.empty());
+  uint32_t top = 0, top_char = 0;
+  std::string maxima;
+  for (uint32_t c = 0; c < kCharCount; ++c) {
+    const uint32_t max = at255.bytes.count(kMaxTable + c) ? at255.bytes.at(kMaxTable + c) : 0;
+    maxima += (c ? " " : "") + std::to_string(max);
+    if (max > top) top = max, top_char = c;
+  }
+  std::printf("  C60: maxima by charId after the largest match input: %s (highest %u, charId %u)\n", maxima.c_str(), top, top_char);
+  CHECK(top <= 17);
+  // The non-vacuity of the comparison: something went in (34 picks + 7 colour rows) and the tables moved.
+  CHECK(at255.result.applied.size() == 41);
+  CHECK(at255.tables.size() > 25 * 14);
+  // EQUAL at 17 and at 255: Apply's result, the table bytes, and every guest byte after CarrySuits and the boxes.
+  CHECK(SameApplied(at17.result.applied, at255.result.applied));
+  CHECK(at17.result.refused == at255.result.refused && at17.result.errors == at255.result.errors);
+  CHECK(at17.result.guard.records == at255.result.guard.records);
+  CHECK(at17.tables == at255.tables);
+  CHECK(at17.carried == at255.carried);
+  CHECK(at17.bytes == at255.bytes);
+  // The control: the call's limit reaches Apply. One below the highest maximum, that character's last costume is refused, so
+  // "equal at 17 and 255" is not two calls that ignore the argument.
+  const MatchRun below = RunMatchInput(top - 1);
+  CHECK(!below.result.refused.empty() && !SameApplied(below.result.applied, at255.result.applied));
+  std::printf("  C60: table bytes %zu, digest %016llx at 17, %016llx at 255\n", at255.tables.size(),
+              static_cast<unsigned long long>(Fnv1a(at17.tables)), static_cast<unsigned long long>(Fnv1a(at255.tables)));
+}
 
 static void TestFitting() {
   FakeGuest g;
@@ -741,7 +914,9 @@ static void TestFileEdges() {
   ExpectNoFile(g, 6);     // archive 6
   ExpectNoFile(g, 1614);  // archive 2 (next to 3)
   ExpectNoFile(g, 1639);  // the last file
-  // The table ends at 1640, even when the bytes after it look like an entry of archive 3.
+  // With no second table installed (Second{}), file 1640 has no place even when the 4 bytes after the retail table read as an
+  // archive-3 row.
+  CHECK(doa4::file_rows::Installed().count == 0);  // precondition
   g.bytes[kFileTable + 4 * 1640] = 3;
   g.bytes[kFileTable + 4 * 1640 + 3] = 5;
   ExpectNoFile(g, 1640);
@@ -774,6 +949,7 @@ static void TestCheckSuitEdges() {
   // Each of the two body files must be a character archive file.
   ExpectCheck(MakeSuit(0, -1, 211, 23, kNoPart, kNoPart, "bcat"), "not character archive files");
   ExpectCheck(MakeSuit(0, -1, 23, 212, kNoPart, kNoPart, "btpr"), "not character archive files");
+  // 1640 with no second table installed: no row, so not a character archive file (meaning kept from before Task 2).
   ExpectCheck(MakeSuit(0, -1, 211, 1640, kNoPart, kNoPart, "bend"), "not character archive files");
   // Budgets, Kasumi (0xA00000 / 0x200000): the exact budget fits, one byte more does not.
   ExpectCheck(WithSizes(MakeSuit(5, 7, 269, 270, 509, 510, "kt0"), 0xA00000, 0x200000), "");
@@ -1137,6 +1313,111 @@ static void TestDecideLoad() {
   CHECK(d.use == 7 && list_reads == 0);
   d = DecideLoad(&s, counting, 5, 7);
   CHECK(d.use == 9 && list_reads > 0);
+}
+
+// ForceFullReload: slot 2 holds Kasumi (5); her previous record is model 1, the new one model 3 with the same body and another part.
+// Every other case is that fixture with one change, and nothing but row + 32 may ever be written. Needs no image (its own guest).
+// Ids: body (0x0110, 0x0211), previous part (0x0320, 0x0421), new part (0x0530, 0x0631): both bytes of every id carry meaning.
+static void TestForceFullReload() {
+  CHECK(kLoadSlotBodies == 0x830B5340 && kLoadSlotPrevious == 32 && kModelTable + 4 == 0x82C5E73C);
+  const uint32_t block = 0x40002000;
+  struct Fixture {
+    uint32_t slot = 2;
+    uint8_t status = 0, character = 5, model = 3;
+    uint32_t previous = block + 8 * 1, table = block, body = 0x4019FFD0;
+    uint16_t new_record[4] = {0x0110, 0x0211, 0x0530, 0x0631};
+  };
+  struct PlainGuest {
+    std::map<uint32_t, uint8_t> bytes;
+    std::set<uint32_t> written;
+    doa4::GuestBytes guest{[this](uint32_t a) { return Get(a); },
+                           [this](uint32_t a, uint8_t v) {
+                             bytes[a] = v;
+                             written.insert(a);
+                           }};
+    uint8_t Get(uint32_t a) const {
+      auto it = bytes.find(a);
+      return it == bytes.end() ? 0 : it->second;
+    }
+    uint32_t Be32(uint32_t a) const { return guest.ReadBe32(a); }
+  };
+  const auto run = [&](const Fixture& f, bool expect, int line) {
+    PlainGuest g;
+    const auto set16 = [&](uint32_t a, uint16_t v) {
+      g.guest.Write(a, uint8_t(v >> 8));
+      g.guest.Write(a + 1, uint8_t(v));
+    };
+    const auto SetBe32 = [](const PlainGuest& p, uint32_t a, uint32_t v) {
+      for (int i = 0; i < 4; ++i) p.guest.Write(a + uint32_t(i), uint8_t(v >> (24 - 8 * i)));
+    };
+    const auto set_record = [&](uint32_t model, uint16_t a, uint16_t b, uint16_t c, uint16_t d) {
+      const uint16_t v[4] = {a, b, c, d};
+      for (uint32_t i = 0; i < 4; ++i) set16(block + 8 * model + 2 * i, v[i]);
+    };
+    // Rows 0 to 4 all hold the same request, so only the slot argument tells them apart; the body word is bound for slot 0 and
+    // for f.slot alone (a read of another slot's word shows in the "unbound" case).
+    for (uint32_t s = 0; s < 5; ++s) {
+      const uint32_t row = kLoadSlots + s * kLoadSlotBytes;
+      g.guest.Write(row, f.status);
+      g.guest.Write(row + 3, f.character);
+      g.guest.Write(row + 4, f.model);
+      SetBe32(g, row + kLoadSlotPrevious, f.previous);
+      SetBe32(g, kLoadSlotBodies + 4 * s, s == 0 ? 0x40111110 : 0);
+    }
+    SetBe32(g, kLoadSlotBodies + 4 * f.slot, f.body);
+    // Her neighbours' record blocks are absent, and the models beside hers equal the previous record: a wrong index reads "no".
+    for (uint32_t c = 0; c < kCharCount; ++c) SetBe32(g, kModelTable + 4 + 8 * c, 0);
+    SetBe32(g, kModelTable + 4 + 8 * 5, f.table);
+    for (uint32_t m = 0; m < 6; ++m) set_record(m, 0x0110, 0x0211, 0x0320, 0x0421);
+    set_record(3, f.new_record[0], f.new_record[1], f.new_record[2], f.new_record[3]);
+    // What a read through a 0 pointer would find: a previous record at address 0 and model 3's record at 0 + 8 * 3, both shaped
+    // to say "force", so the two null tests decide those cases and not the bytes that happen to lie there.
+    const uint16_t at_zero[4] = {0x0110, 0x0211, 0x0320, 0x0421}, at_24[4] = {0x0110, 0x0211, 0x0530, 0x0631};
+    for (uint32_t i = 0; i < 4; ++i) {
+      set16(2 * i, at_zero[i]);
+      set16(24 + 2 * i, at_24[i]);
+    }
+    g.written.clear();
+    const std::map<uint32_t, uint8_t> before = g.bytes;
+    const bool forced = ForceFullReload(g.guest, f.slot);
+    const uint32_t field = kLoadSlots + f.slot * kLoadSlotBytes + kLoadSlotPrevious;
+    std::map<uint32_t, uint8_t> after = before;
+    if (expect) {
+      for (uint32_t i = 0; i < 4; ++i) after[field + i] = 0;
+    }
+    const bool ok = forced == expect && g.bytes == after && (expect ? g.Be32(field) == 0 : g.written.empty());
+    ++g_checks;
+    if (!ok) {
+      std::printf("FAIL %s:%d: ForceFullReload case (forced %d, expected %d, %zu address(es) written)\n", __FILE__, line, int(forced),
+                  int(expect), g.written.size());
+      ++g_failures;
+    }
+  };
+  Fixture f;
+  run(f, true, __LINE__);  // same body, another part, body bound, state 0: forced
+  f = {}; f.new_record[2] = 0x0320; run(f, true, __LINE__);   // only the part's second id differs
+  f = {}; f.new_record[3] = 0x0421; run(f, true, __LINE__);   // only the part's first id differs
+  f = {}; f.new_record[2] = 0x0920; f.new_record[3] = 0x0421; run(f, true, __LINE__);  // a part id differs in its high byte only
+  f = {}; f.new_record[2] = 0x0329; f.new_record[3] = 0x0421; run(f, true, __LINE__);  // ... in its low byte only
+  f = {}; f.new_record[2] = 0xFFFF; run(f, true, __LINE__);   // one id 0xFFFF is still a part (the game tests both)
+  f = {}; f.new_record[3] = 0xFFFF; run(f, true, __LINE__);
+  f = {}; f.slot = 0; run(f, true, __LINE__);                 // each slot reads its own row and body word
+  f = {}; f.slot = 3; run(f, true, __LINE__);
+  f = {}; f.status = 1; run(f, false, __LINE__);              // not state 0: the tick does not compare
+  f = {}; f.status = 11; run(f, false, __LINE__);
+  f = {}; f.status = 255; run(f, false, __LINE__);            // idle
+  f = {}; f.previous = 0; run(f, false, __LINE__);            // nothing loaded before: the tick loads all already
+  f = {}; f.table = 0; run(f, false, __LINE__);               // no record block: the game's own business
+  f = {}; f.new_record[0] = 0x0910; run(f, false, __LINE__);  // another body (first id, high byte only): a full reload already
+  f = {}; f.new_record[0] = 0x0119; run(f, false, __LINE__);  // ... low byte only
+  f = {}; f.new_record[1] = 0x0911; run(f, false, __LINE__);  // another body (second id, high byte only)
+  f = {}; f.new_record[1] = 0x0219; run(f, false, __LINE__);  // ... low byte only
+  f = {}; f.new_record[2] = 0xFFFF; f.new_record[3] = 0xFFFF; run(f, false, __LINE__);  // no part: the tick reloads nothing
+  f = {}; f.new_record[2] = 0x0320; f.new_record[3] = 0x0421; run(f, false, __LINE__);  // the same part: nothing reloads
+  f = {}; f.body = 0; run(f, false, __LINE__);                // body not bound: the owner setup is already off
+  f = {}; f.slot = 4; f.body = 0x4019FFD0; run(f, false, __LINE__);  // past the four slots: other data
+  f = {}; f.model = 2; run(f, false, __LINE__);               // the model picks the record (model 2 equals the previous one)
+  f = {}; f.character = 4; run(f, false, __LINE__);           // the character picks the block (4 has none here)
 }
 
 // A mixed session: the game's load slots keep the model it asked for, on both PCs; only the loader's tick reads the files' model.
@@ -1550,22 +1831,25 @@ static void TestExtrasThenSuits() {
 
 // The limits count extras and suits together; a suit past one is refused by name and the extras stay.
 static void TestExtrasLimit() {
-  {  // 17 costumes: Spartan 7 + 4 extras + 7 suits = 18.
+  {  // At 255 (Task 9) Spartan's RECORD limit fires first: her 8 records + 4 extras + n appended suits <= 255 gives n <= 243,
+     // while max 7 + 4 + n and len (= max) reach 255 only at n = 244. So 244 suits: the 244th would be record 256, and its
+     // costume number 254 (max 255) would still fit: only the record limit refuses it.
     FakeGuest g;
-    const std::vector<Suit> suits = SpartanSuits(7);
-    CHECK(g.Get(kMaxTable + 18) + SpartanExtras().size() + suits.size() == 18);  // the fixture is past the limit by one
+    const std::vector<Suit> suits = SpartanSuits(244);
+    CHECK(RecordCount(g.guest, 18) + SpartanExtras().size() + suits.size() == 256);  // past the record limit by one
+    CHECK(g.Get(kMaxTable + 18) + SpartanExtras().size() + suits.size() == 255);      // not past the costume limit
     const ApplyResult r = Apply(g.guest, g.alloc, SpartanExtras(), suits);
-    CHECK(r.applied.size() == 10);
-    CHECK(r.refused.size() == 1 && r.refused.count("vsp_6 c0") == 1);  // the 7th suit
-    CHECK(r.errors.size() == 1 && r.errors[0].find("vsp_6 c0") != std::string::npos);
-    CHECK(g.Get(kMaxTable + 18) == 17 && g.Get(kLenTable + 18) == 17);
+    CHECK(r.applied.size() == 247);
+    CHECK(r.refused.size() == 1 && r.refused.count("vsp_243 c0") == 1);  // the 244th suit
+    CHECK(r.errors.size() == 1 && r.errors[0].find("vsp_243 c0") != std::string::npos);
+    CHECK(g.Get(kMaxTable + 18) == 254 && g.Get(kLenTable + 18) == 254 && r.guard.records[18] == 255);
     uint32_t extras_in = 0;
     for (const Applied& a : r.applied) extras_in += a.label.rfind("spartan ", 0) == 0 ? 1u : 0u;
     CHECK(extras_in == 4);  // every extra in
-    // The accept edge: 6 suits make exactly 17.
+    // The accept edge: 243 suits make exactly 255 records.
     FakeGuest h;
-    const ApplyResult r6 = Apply(h.guest, h.alloc, SpartanExtras(), SpartanSuits(6));
-    CHECK(r6.applied.size() == 10 && r6.refused.empty() && h.Get(kMaxTable + 18) == 17);
+    const ApplyResult r6 = Apply(h.guest, h.alloc, SpartanExtras(), SpartanSuits(243));
+    CHECK(r6.applied.size() == 247 && r6.refused.empty() && h.Get(kMaxTable + 18) == 254 && r6.guard.records[18] == 255);
   }
   {  // A replacement adds no costume, so it does not count toward 17: Alpha 2 + red (replaces) + 15 appended suits = 17.
     FakeGuest g;
@@ -1605,16 +1889,284 @@ static void TestExtrasLimit() {
     CHECK(r.applied.size() == 1 && AppliedIs(r, 0, 24, 254, 3, false, "c24 one"));
     CHECK(r.refused.size() == 1 && r.refused.count("c24 two") == 1);
   }
-  {  // 17 costumes with extras only: Spartan 7 + 10 appending extras fit, the 11th is refused by name.
+  {  // Extras only, at 255: Spartan's 8 records + 247 appending extras = 255 fit, the 248th is refused by name by the record
+     // limit alone (its costume would be her 255th: max 7 + 248 = 255 still fits).
     FakeGuest g;
     std::vector<Extra> extras;
-    for (int j = 0; j < 11; ++j) {
+    for (int j = 0; j < 248; ++j) {
       extras.push_back(MakeExtra(18, uint16_t(961 + 2 * j), uint16_t(962 + 2 * j), -1, ("x" + std::to_string(j)).c_str()));
     }
+    CHECK(g.Get(kMaxTable + 18) + extras.size() == 255 && RecordCount(g.guest, 18) + extras.size() == 256);  // precondition
     const ApplyResult r = Apply(g.guest, g.alloc, extras, {});
-    CHECK(r.applied.size() == 10 && r.refused.size() == 1 && r.refused.count("x10") == 1);
-    CHECK(g.Get(kMaxTable + 18) == 17 && g.Get(kLenTable + 18) == 17 && r.guard.records[18] == 18);
+    CHECK(r.applied.size() == 247 && r.refused.size() == 1 && r.refused.count("x247") == 1);
+    CHECK(g.Get(kMaxTable + 18) == 254 && g.Get(kLenTable + 18) == 254 && r.guard.records[18] == 255);
   }
+}
+
+// Lei Fang's list holds 70 entries for her 7 costumes (Task 1 Q3), so the LIST LENGTH is her limit: 255 - 70 = 185
+// appended costumes fit, the 186th is refused by name. The other two limits cannot fire there: max 7 + 186 = 193 <= 255,
+// records 48 + 186 = 234 <= 255. La Mariposa (len 20 for 5, records 10; census C12) the same way: 235 fit (records
+// 10 + 236 = 246, max 5 + 236 = 241). Both read live from the image and asserted first.
+static void TestListLengthLimit() {
+  struct Row {
+    uint8_t c;
+    uint32_t len, max, records;
+    const char* design;
+  };
+  for (const Row& row : {Row{12, 70, 7, 48, "vlf_"}, Row{15, 20, 5, 10, "vlm_"}}) {
+    FakeGuest g;
+    CHECK(g.Get(kLenTable + row.c) == row.len && g.Get(kMaxTable + row.c) == row.max);  // Task 1 Q3's figures, live
+    CHECK(RecordCount(g.guest, row.c) == row.records);
+    const uint32_t fit = 255 - row.len;
+    std::vector<Suit> suits;
+    for (uint32_t j = 0; j <= fit; ++j) {
+      suits.push_back(MakeSuit(row.c, -1, uint16_t(300 + j), uint16_t(301 + j), kNoPart, kNoPart,
+                               (row.design + std::to_string(j)).c_str()));
+    }
+    CHECK(row.max + suits.size() <= 255 && row.records + suits.size() <= 255);  // only the list length can fire
+    const ApplyResult r = Apply(g.guest, g.alloc, suits);
+    CHECK(g.Get(kLenTable + row.c) == 255);  // the fixture is at the limit
+    CHECK(r.applied.size() == fit);
+    const std::string last = row.design + std::to_string(fit) + " c0";
+    CHECK(r.refused.size() == 1 && r.refused.count(last) == 1);
+    CHECK(r.errors.size() == 1 && r.errors[0].find("too many costumes (at most 255)") != std::string::npos);
+    CHECK(g.Get(kMaxTable + row.c) == row.max + fit && r.guard.records[row.c] == row.records + fit);
+    CHECK(GameLookup(g, row.c, row.max + fit - 1, 0) == row.records + fit - 1);  // her last costume is the last append
+  }
+}
+
+// The record limit alone: char 24's block poked to 250 records (char 0's block above it, as TestExtrasLimit). Six appended
+// suits: records 250 + 5 = 255 fit (model 254 is the last index; 255 means "none"), the 6th would be record 256. Her max
+// 3 + 6 = 9 and len 3 + 6 = 9 cannot fire.
+static void TestRecordLimit250() {
+  FakeGuest g;
+  PokeBe32(g, kModelTable + 4, 0x82C5E720 + 8 * 250);
+  CHECK(RecordCount(g.guest, 24) == 250);                             // precondition
+  CHECK(g.Get(kMaxTable + 24) == 3 && g.Get(kLenTable + 24) == 3);  // precondition
+  std::vector<Suit> suits;
+  for (int j = 0; j < 6; ++j) suits.push_back(MakeSuit(24, -1, uint16_t(503 + j), 504, kNoPart, kNoPart, ("c24_" + std::to_string(j)).c_str()));
+  const ApplyResult r = Apply(g.guest, g.alloc, suits);
+  CHECK(r.applied.size() == 5 && r.refused.size() == 1 && r.refused.count("c24_5 c0") == 1);
+  CHECK(r.guard.records[24] == 255 && g.Get(kMaxTable + 24) == 8);
+  CHECK(AppliedIs(r, 4, 24, 254, 7, false, "c24_4 c0"));
+}
+
+// Format 1 duplicate labels in one source (Task 4 ruling Q4.2; pinned at BASE c157714, np_runs/d2u2/t4/logs/pin_base.log):
+// two library rows of one source with one label, the first accepted and the second refused by the record limit. The app
+// (dead_or_alive_4_app.h, the "[doa4][LIBRARY] {}/{} refused" loop) looks each row up in `refused`: at BASE by label, so
+// BOTH rows read as refused. Keyed by source/label the two rows share the key, so the result must stay the same.
+// After Task 4 the app looks each row up by KeyOf(row) (the row's key, "s/dup" for both here); the pinned result is BASE's.
+static std::string FlaggedRows(const ApplyResult& r, const std::vector<Extra>& rows) {
+  std::string out;
+  for (const Extra& e : rows) out += r.refused.count(KeyOf(e)) ? '1' : '0';
+  return out;
+}
+
+static void TestFormat1DuplicateLabels() {
+  FakeGuest g;
+  PokeBe32(g, kModelTable + 4, 0x82C5E720 + 8 * 254);
+  CHECK(RecordCount(g.guest, 24) == 254);  // precondition: one record left
+  std::vector<Extra> rows = {MakeExtra(24, 901, 902, -1, "dup"), MakeExtra(24, 903, 904, -1, "dup")};
+  rows[0].key = rows[1].key = "s/dup";
+  const ApplyResult r = Apply(g.guest, g.alloc, rows, {});
+  std::printf("PIN format1 dup: flagged=%s applied=%zu refused=%zu errors=%zu\n", FlaggedRows(r, rows).c_str(),
+              r.applied.size(), r.refused.size(), r.errors.size());
+  CHECK(FlaggedRows(r, rows) == "11");
+  CHECK(r.applied.size() == 1 && AppliedIs(r, 0, 24, 254, 3, false, "dup"));
+  CHECK(r.refused.size() == 1 && r.errors.size() == 1 &&
+        r.errors[0] == "charId 24: dup: too many costumes (at most 255); not added");
+}
+
+// ---- format 2 outfits (Task 4): U x R records per list entry -----------------------------------------------------------
+
+// An outfit row of `n` records: record v = {base + 2v, base + 2v + 1, 0x4000 + v, 0x5000 + v}; record 0 also in the fields.
+static Extra OutfitExtra(uint8_t c, const std::string& label, const std::string& key, uint32_t n, uint16_t base) {
+  Extra e = MakeExtra(c, base, uint16_t(base + 1), -1, label.c_str());
+  e.key = key;
+  for (uint32_t v = 0; v < n; ++v) {
+    e.records.push_back({uint16_t(base + 2 * v), uint16_t(base + 2 * v + 1), uint16_t(0x4000 + v), uint16_t(0x5000 + v)});
+  }
+  e.part_tpr = 0x4000;
+  e.part_cat = 0x5000;
+  return e;
+}
+
+// v2_records_fold: an outfit of U x R = 4 (U 2, R 2) is one list entry with 4 variants: records count..count+3 in variant
+// order, list bytes the same models, var byte 4, len += 4, max += 1; the lookup gives record count + v for variant v; one
+// Applied (first model, variants 4); the guard and TableBytes cover all 4 records.
+static void TestV2RecordsFold() {
+  FakeGuest g;
+  const uint32_t c = 18;  // Spartan: 8 records, max 7, len 7
+  CHECK(RecordCount(g.guest, c) == 8 && g.Get(kMaxTable + c) == 7 && g.Get(kLenTable + c) == 7);  // precondition
+  const Extra o = OutfitExtra(uint8_t(c), "fold", "d/fold", 4, 0x6100);
+  const Extra after = OutfitExtra(uint8_t(c), "after", "d/after", 1, 0x6200);
+  const ApplyResult r = Apply(g.guest, g.alloc, {o, after}, {});
+  CHECK(r.errors.empty() && r.refused.empty());
+  CHECK(r.applied.size() == 2);
+  if (r.applied.size() != 2) return;
+  CHECK(AppliedIs(r, 0, uint8_t(c), 8, 7, false, "fold") && r.applied[0].variants == 4);
+  CHECK(AppliedIs(r, 1, uint8_t(c), 12, 8, false, "after") && r.applied[1].variants == 1);
+  for (uint32_t v = 0; v < 4; ++v) {
+    CHECK(RecordIs(g, c, 8 + v, uint16_t(0x6100 + 2 * v), uint16_t(0x6101 + 2 * v), uint16_t(0x4000 + v), uint16_t(0x5000 + v)));
+    CHECK(GameLookup(g, c, 7, v) == 8 + v);
+  }
+  CHECK(RecordIs(g, c, 12, 0x6200, 0x6201, 0x4000, 0x5000) && GameLookup(g, c, 8, 0) == 12);
+  CHECK(g.Get(kLenTable + c) == 12 && g.Get(kMaxTable + c) == 9);
+  const std::vector<uint8_t> var = VariantsOf(g, c), list = ListOf(g, c);
+  CHECK(var.size() == 9 && var[7] == 4 && var[8] == 1);
+  CHECK(list.size() == 12 && list[7] == 8 && list[8] == 9 && list[9] == 10 && list[10] == 11 && list[11] == 12);
+  CHECK(r.guard.records[c] == 13);
+  // TableBytes reads state.records[c] records: the last outfit record's 8 bytes are in it, and a guard one short leaves
+  // exactly 8 bytes out.
+  GuardState shorter = r.guard;
+  shorter.records[c] = 12;
+  CHECK(TableBytes(g.guest, r.guard).size() == TableBytes(g.guest, shorter).size() + 8);
+  // The counts: one costume per outfit (CountSuits), and its (first model, variant count) for CarrySuits.
+  CHECK(CountSuits(r.applied)[c] == 2);
+  const auto models = AppendedModels(r.applied);
+  const auto variants = AppendedVariants(r.applied);
+  CHECK(models.count(c) == 1 && models.at(c) == (std::vector<uint8_t>{8, 12}));
+  CHECK(variants.count(c) == 1 && variants.at(c) == (std::vector<uint8_t>{4, 1}));
+}
+
+// v2_len_limit_counts_variants: Lei Fang (len 70, max 7, records 48) brought to len 250 by 180 one-record extras; then an
+// outfit of 8 or 6 records is refused by the LIST LENGTH (250 + 6 > 255) and one of 5 accepted (250 + 5 = 255). Only the
+// len limit can fire: max 187 + 1 <= 255, records 228 + 8 <= 255 (asserted). Then three outfits of 64: the third would
+// make len 70 + 192 = 262 (counting list entries instead of records would accept it: 70 + 2 + 64 = 136).
+static void TestV2LenLimitCountsVariants() {
+  const uint8_t c = 12;
+  for (const uint32_t n : {8u, 6u, 5u}) {
+    FakeGuest g;
+    CHECK(g.Get(kLenTable + c) == 70 && g.Get(kMaxTable + c) == 7 && RecordCount(g.guest, c) == 48);  // precondition
+    std::vector<Extra> extras;
+    for (int j = 0; j < 180; ++j) extras.push_back(MakeExtra(c, uint16_t(2000 + 2 * j), uint16_t(2001 + 2 * j), -1, ("one" + std::to_string(j)).c_str()));
+    extras.push_back(OutfitExtra(c, "lf", "d/lf", n, 0x6300));
+    CHECK(7 + 180 + 1 <= 255 && 48 + 180 + n <= 255);  // precondition: only the len limit can fire
+    const ApplyResult r = Apply(g.guest, g.alloc, extras, {});
+    if (n > 5) {
+      CHECK(r.applied.size() == 180 && r.refused.size() == 1 && r.refused.count("d/lf") == 1 && r.refused.count("lf") == 0);
+      CHECK(r.errors.size() == 1 && r.errors[0] == "charId 12: lf: too many costumes (at most 255); not added");
+      CHECK(g.Get(kLenTable + c) == 250 && g.Get(kMaxTable + c) == 187 && r.guard.records[c] == 228);
+    } else {
+      CHECK(r.applied.size() == 181 && r.refused.empty());
+      CHECK(g.Get(kLenTable + c) == 255 && g.Get(kMaxTable + c) == 188 && r.guard.records[c] == 233);
+    }
+  }
+  {
+    FakeGuest g;
+    const std::vector<Extra> extras = {OutfitExtra(c, "w1", "d/w1", 64, 0x7000), OutfitExtra(c, "w2", "d/w2", 64, 0x7100),
+                                       OutfitExtra(c, "w3", "d/w3", 64, 0x7200)};
+    CHECK(48 + 3 * 64 <= 255 && 7 + 3 <= 255);  // precondition: records and costumes fit all three
+    const ApplyResult r = Apply(g.guest, g.alloc, extras, {});
+    CHECK(r.applied.size() == 2 && r.refused.size() == 1 && r.refused.count("d/w3") == 1);
+    CHECK(g.Get(kLenTable + c) == 198 && g.Get(kMaxTable + c) == 9 && r.guard.records[c] == 176);
+  }
+}
+
+// v2_records_limit: Bayman (char 24) poked to 251 records, max 3 and len 3 far from theirs: an outfit of 4 lands exactly
+// on 255 records (models 251..254) and is accepted; one of 5 is refused by the record limit, taking nothing.
+static void TestV2RecordsLimit() {
+  for (const uint32_t n : {4u, 5u}) {
+    FakeGuest g;
+    PokeBe32(g, kModelTable + 4, 0x82C5E720 + 8 * 251);
+    CHECK(RecordCount(g.guest, 24) == 251 && g.Get(kMaxTable + 24) == 3 && g.Get(kLenTable + 24) == 3);  // precondition
+    const ApplyResult r = Apply(g.guest, g.alloc, {OutfitExtra(24, "by", "d/by", n, 0x6400)}, {});
+    if (n == 4) {
+      CHECK(r.refused.empty() && r.applied.size() == 1 && AppliedIs(r, 0, 24, 251, 3, false, "by") && r.applied[0].variants == 4);
+      CHECK(r.guard.records[24] == 255 && g.Get(kLenTable + 24) == 7 && g.Get(kMaxTable + 24) == 4);
+      CHECK(RecordIs(g, 24, 254, 0x6406, 0x6407, 0x4003, 0x5003));
+    } else {
+      CHECK(r.applied.empty() && r.refused.size() == 1 && r.refused.count("d/by") == 1);
+      CHECK(r.errors.size() == 1 && r.errors[0] == "charId 24: by: too many costumes (at most 255); not added");
+      CHECK(g.written.empty());
+    }
+  }
+}
+
+// same_label_two_sources_distinct (Apply half): two rows labelled "same" from sources a and b; at 254 records the first
+// takes the last record and the second is refused: refused holds "b/same" only, and each Applied carries its row's key.
+static void TestSameLabelTwoSourcesDistinct() {
+  FakeGuest g;
+  PokeBe32(g, kModelTable + 4, 0x82C5E720 + 8 * 254);
+  CHECK(RecordCount(g.guest, 24) == 254);  // precondition
+  std::vector<Extra> rows = {MakeExtra(24, 901, 902, -1, "same"), MakeExtra(24, 903, 904, -1, "same")};
+  rows[0].key = "a/same";
+  rows[1].key = "b/same";
+  const ApplyResult r = Apply(g.guest, g.alloc, rows, {});
+  CHECK(r.refused.size() == 1 && r.refused.count("b/same") == 1 && r.refused.count("a/same") == 0 &&
+        r.refused.count("same") == 0);
+  CHECK(r.applied.size() == 1 && r.applied[0].key == "a/same" && r.applied[0].label == "same");
+  CHECK(r.errors.size() == 1 && r.errors[0] == "charId 24: same: too many costumes (at most 255); not added");
+  CHECK(FlaggedRows(r, rows) == "01");
+  // A colour slot (key empty) keys by its label, as before.
+  Extra slot = MakeExtra(24, 905, 906, -1, "colour x");
+  CHECK(KeyOf(slot) == "colour x" && KeyOf(rows[1]) == "b/same");
+  // The app's swimsuit status asks by label: the refused row's reason, never an accepted row's.
+  const std::string* why = RefusedLabel(r, rows, "same");
+  CHECK(why && *why == "too many costumes (at most 255); not added");
+  CHECK(RefusedLabel(r, rows, "other") == nullptr);
+}
+
+// Bayman's block (char 24) is the last: RecordCount gives 0. The bounded count ends it at the model table's start
+// (0x82C5E738): 3 records (census C16). Every other character's equals RecordCount.
+static void TestRecordCountBounded() {
+  FakeGuest g;
+  CHECK(RecordCount(g.guest, 24) == 0);  // the unbounded count does not know
+  CHECK(RecordCountBounded(g.guest, 24) == 3);
+  bool same = true;
+  for (uint32_t c = 0; c < 24; ++c) same = same && RecordCountBounded(g.guest, c) == RecordCount(g.guest, c);
+  CHECK(same);
+  CHECK(RecordCountBounded(g.guest, 25) == 0);
+  FakeGuest h;  // a block moved to the heap: no count, as RecordCount
+  Apply(h.guest, h.alloc, {MakeSuit(5, -1, 349, 350, 509, 510, "vks_hn_i")});
+  CHECK(RecordCountBounded(h.guest, 5) == 0);
+}
+
+// Task 10, ruling C64: the library path counts a character's records with RecordCountBounded (Apply's
+// `bounded_records`). Bayman's block (charId 24) is the last: RecordCount gives 0, so the match path's Apply cannot
+// count his records and adds nothing for him; the bounded count ends his block at the model table (3 records), so a
+// library row for him appends model 3 after his three. Another character is the same either way.
+static void TestApplyBoundedRecords() {
+  const Extra lib{24, 1640, 1641, -1, "lib24", 0xFFFF, 0xFFFF};
+  {
+    FakeGuest g;
+    CHECK(RecordCount(g.guest, 24) == 0 && RecordCountBounded(g.guest, 24) == 3);  // precondition
+    CHECK(g.Get(kMaxTable + 24) == 3);                                              // precondition
+    const ApplyResult r = Apply(g.guest, g.alloc, {lib}, {}, kMaxCostumesLimit, true);
+    CHECK(r.errors.empty() && r.refused.empty());
+    CHECK(r.applied.size() == 1 && AppliedIs(r, 0, 24, 3, 3, false, "lib24"));
+    CHECK(r.guard.records[24] == 4 && g.Get(kMaxTable + 24) == 4);
+    const uint32_t block = g.guest.ReadBe32(kModelTable + 8 * 24 + 4);
+    CHECK(block != 0x82C5E720 && g.Be16(block + 8 * 3) == 1640 && g.Be16(block + 8 * 3 + 2) == 1641);
+    CHECK(g.Be16(block) == 503 && g.Be16(block + 8 * 2 + 2) == 508);  // his three records copied
+  }
+  {
+    FakeGuest g;  // the default (the match path): RecordCount, which gives 0 for him
+    const ApplyResult r = Apply(g.guest, g.alloc, {lib}, {});
+    CHECK(r.applied.empty() && r.errors.size() == 1 &&
+          r.errors[0].find("her model records cannot be counted") != std::string::npos);
+    CHECK(g.guest.ReadBe32(kModelTable + 8 * 24 + 4) == 0x82C5E720 && g.Get(kMaxTable + 24) == 3);
+  }
+  {
+    const Extra kasumi{5, 1640, 1641, -1, "lib5", 1642, 1643};
+    FakeGuest a, b;
+    const ApplyResult ra = Apply(a.guest, a.alloc, {kasumi}, {}, kMaxCostumesLimit, true);
+    const ApplyResult rb = Apply(b.guest, b.alloc, {kasumi}, {});
+    CHECK(ra.applied.size() == 1 && SameApplied(ra.applied, rb.applied) && ra.guard.records == rb.guard.records);
+    CHECK(a.bytes == b.bytes);
+  }
+}
+
+// A library costume's record carries its head part (Extra::part_tpr/part_cat); a colour slot's keeps 0xFFFF, 0xFFFF.
+static void TestExtraPartWords() {
+  FakeGuest g;
+  Extra lib = MakeExtra(5, 269, 270, -1, "lib kasumi");
+  lib.part_tpr = 509;
+  lib.part_cat = 510;
+  const ApplyResult r = Apply(g.guest, g.alloc, {lib, MakeExtra(5, 271, 272, -1, "colour kasumi")}, {});
+  CHECK(r.applied.size() == 2 && r.refused.empty());
+  CHECK(RecordIs(g, 5, 31, 269, 270, 509, 510));
+  CHECK(RecordIs(g, 5, 32, 271, 272, 0xFFFF, 0xFFFF));
 }
 
 static void TestReplaceRefusals() {
@@ -1826,6 +2378,331 @@ static void TestImageReader() {
   std::filesystem::remove(path, ec);
 }
 
+// ---- Head-part splits (DOA2U Task 5) on the image's table --------------------------------------------------------------
+
+static std::vector<uint8_t> SplitBytes(const FakeGuest& g) {
+  std::vector<uint8_t> out;
+  for (uint32_t i = 0; i < 8 * kCharCount; ++i) out.push_back(g.Get(kSplitTable + i));
+  return out;
+}
+
+static SplitRecord LeonOutfitWithPart() {
+  SplitRecord r;
+  r.key = "d/glasses";
+  r.character = kLeonCharacter;
+  r.bodies.push_back({{"b.tpr", 0xFA2800}, {"b.cat", 0xE8D10}});
+  r.parts.push_back({{"p.tpr", 0x100000}, {"p.cat", 0x10000}});
+  r.without_part = true;  // its `none` row
+  r.outfit_part = true;
+  return r;
+}
+
+// Ruling Q5.1's pin: the characters whose split is {0, 0} in the image (the list the plan names; 22 and 23 take no
+// costumes), and ReadSplits equal to the table's be32 pairs for all 25.
+static void TestSplitTablePin() {
+  std::printf("group: split_table_pin\n");
+  FakeGuest g;
+  const Splits s = ReadSplits(g.guest);
+  std::string zero;
+  bool equal = true;
+  for (uint32_t c = 0; c < kCharCount; ++c) {
+    if (s[c].tpr == 0 && s[c].cat == 0) zero += (zero.empty() ? "" : " ") + std::to_string(c);
+    equal = equal && s[c].tpr == g.Be32(kSplitTable + 8 * c) && s[c].cat == g.Be32(kSplitTable + 8 * c + 4);
+  }
+  CHECK(zero == "0 1 4 6 8 9 11 16 17 18 19 22 23 24");
+  CHECK(equal);
+  CHECK(s[3].tpr != 0 || s[3].cat != 0);  // a split character, so the list above is not an all-zero read
+  std::printf("  split {0, 0}: %s\n", zero.c_str());
+}
+
+// leon_split_written_only_with_leon_part: a Leon outfit with a `part` row writes {0x1000000, 0x200000} at 8 * 8 (8 bytes,
+// nothing else), and its part is then checked against that split (accepted: the write comes before the check). A part
+// outfit of another character, a Leon outfit without a part and a format 1 Leon own head write nothing.
+static void TestLeonSplitWrittenOnlyWithLeonPart() {
+  std::printf("group: leon_split_written_only_with_leon_part\n");
+  {
+    FakeGuest g;
+    const auto refused = WriteSplitsAndCheck(g.guest, {LeonOutfitWithPart()});
+    CHECK(refused.empty());
+    CHECK(g.written.size() == 8);
+    const std::vector<uint8_t> want = {0x01, 0, 0, 0, 0, 0x20, 0, 0};
+    std::vector<uint8_t> got;
+    for (uint32_t i = 0; i < 8; ++i) got.push_back(g.Get(kSplitTable + 64 + i));
+    CHECK(got == want);
+  }
+  {
+    FakeGuest g;
+    SplitRecord other = LeonOutfitWithPart();
+    other.character = 3;
+    other.key = "d/other";
+    WriteSplitsAndCheck(g.guest, {other});
+    CHECK(g.written.empty());
+  }
+  {
+    FakeGuest g;
+    SplitRecord no_part = LeonOutfitWithPart();
+    no_part.parts.clear();
+    no_part.outfit_part = false;
+    CHECK(WriteSplitsAndCheck(g.guest, {no_part}).empty());
+    CHECK(g.written.empty());
+  }
+  {
+    FakeGuest g;
+    SplitRecord own = LeonOutfitWithPart();
+    own.outfit_part = false;  // a format 1 `own` head
+    own.without_part = false;
+    own.key = "s/own";
+    const auto refused = WriteSplitsAndCheck(g.guest, {own});
+    CHECK(refused.size() == 1 && refused.count("s/own") && refused.at("s/own") == "character 8 has no room for a head part");
+    CHECK(g.written.empty());
+  }
+}
+
+// leon_split_not_written_without_library: no records, nothing written, nothing refused.
+static void TestLeonSplitNotWrittenWithoutLibrary() {
+  std::printf("group: leon_split_not_written_without_library\n");
+  FakeGuest g;
+  CHECK(WriteSplitsAndCheck(g.guest, {}).empty());
+  CHECK(g.written.empty());
+}
+
+// retail_leon_unaffected: the table's bytes for every character but 8 are equal before and after the Leon write; 8's are
+// {0, 0} before (retail Leon has no part, so his records take the whole budget at :160-167 of the loader either way).
+static void TestRetailLeonUnaffected() {
+  std::printf("group: retail_leon_unaffected\n");
+  FakeGuest g;
+  const std::vector<uint8_t> before = SplitBytes(g);
+  WriteSplitsAndCheck(g.guest, {LeonOutfitWithPart()});
+  const std::vector<uint8_t> after = SplitBytes(g);
+  bool others_equal = before.size() == after.size();
+  for (size_t i = 0; others_equal && i < before.size(); ++i) others_equal = (i / 8 == 8) || before[i] == after[i];
+  CHECK(others_equal);
+  CHECK(before.size() == 200 && std::vector<uint8_t>(before.begin() + 64, before.begin() + 72) == std::vector<uint8_t>(8, 0));
+  CHECK(after.size() == 200 && after[64] == 0x01 && after[69] == 0x20);
+}
+
+// ApplyExcept: an extra whose key is refused before Apply takes no record (the next one gets the model it would have had)
+// and is in the result's refused map with its reason.
+static void TestApplyExcept() {
+  std::printf("group: apply_except\n");
+  FakeGuest g0, g1;
+  Extra a;
+  a.character = 3;
+  a.body_tpr = 2000;
+  a.body_cat = 2001;
+  a.label = "A";
+  a.key = "s/A";
+  Extra b = a;
+  b.label = "B";
+  b.key = "s/B";
+  const ApplyResult plain = Apply(g0.guest, g0.alloc, {b}, {});
+  const ApplyResult r = ApplyExcept(g1.guest, g1.alloc, {a, b}, {{"s/A", "why"}});
+  CHECK(r.applied.size() == 1 && plain.applied.size() == 1 && r.applied[0].key == "s/B" &&
+        r.applied[0].model == plain.applied[0].model);
+  CHECK(r.refused.size() == 1 && r.refused.count("s/A") && r.refused.at("s/A") == "why");
+}
+
+// ---- DOA2U Task 6: the limit counted by priority (ruling Q6.2) --------------------------------------------------------
+
+// "k1:why|k2:why" over a refused map (key order), and every applied key joined, for exact comparisons.
+static std::string RefusedKeys(const ApplyResult& r) {
+  std::string out;
+  for (const auto& [k, why] : r.refused) out += (out.empty() ? "" : "|") + k + ":" + why;
+  return out;
+}
+
+static bool SameResult(const ApplyResult& a, const ApplyResult& b) {
+  if (a.applied.size() != b.applied.size() || a.refused != b.refused || a.errors != b.errors ||
+      a.guard.records != b.guard.records) {
+    return false;
+  }
+  for (size_t i = 0; i < a.applied.size(); ++i) {
+    const Applied &x = a.applied[i], &y = b.applied[i];
+    if (x.character != y.character || x.model != y.model || x.costume != y.costume || x.label != y.label ||
+        x.replaced != y.replaced || x.variants != y.variants || x.key != y.key) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// `n` one-record extras of character c, keys "x/f<j>" (non-yielding: format 1 rows, as the swimsuits).
+static void AddFillers(std::vector<Extra>* out, uint8_t c, int n, uint16_t base) {
+  for (int j = 0; j < n; ++j) {
+    Extra e = MakeExtra(c, uint16_t(base + 2 * j), uint16_t(base + 2 * j + 1), -1, ("f" + std::to_string(j)).c_str());
+    e.key = "x/f" + std::to_string(j);
+    out->push_back(e);
+  }
+}
+
+static Extra Swim(uint8_t c, uint16_t base) {
+  Extra e = MakeExtra(c, base, uint16_t(base + 1), -1, "S");
+  e.key = "doax2_suits/S";
+  return e;
+}
+
+static bool HasApplied(const ApplyResult& r, const std::string& key) {
+  for (const Applied& a : r.applied)
+    if (a.key == key) return true;
+  return false;
+}
+
+// limit_drops_doa2u_first: per character her doa2u outfits (listed first, D1) give way to her other costumes when a limit
+// binds: the longest prefix of her doa2u run that fits beside the others is kept, the rest refused with the limit's own
+// text; costumes of other sources keep their places. Every row holds two or more doa2u outfits of different variant counts
+// and asserts the refused keys and the exact reason. Without the rule (today's list-order pass) each row but the last
+// refuses the swimsuit S instead.
+static void TestLimitDropsDoa2uFirst() {
+  std::printf("group: limit_drops_doa2u_first\n");
+  const std::string at255 = "too many costumes (at most 255); not added";
+  {  // List length 255. Lei Fang (12): len 70, max 7, records 48. D1 (4) D2 (6), 175 fillers, S: the others take 176 of
+     // 185, so 9 are left: D1 fits (4), D2 (6 more) does not. Only the list length binds (asserted).
+    FakeGuest g;
+    const uint8_t c = 12;
+    CHECK(g.Get(kLenTable + c) == 70 && g.Get(kMaxTable + c) == 7 && RecordCount(g.guest, c) == 48);  // precondition
+    std::vector<Extra> x = {OutfitExtra(c, "D1", "doa2u/D1", 4, 0x6000), OutfitExtra(c, "D2", "doa2u/D2", 6, 0x6100)};
+    AddFillers(&x, c, 175, 0x2000);
+    x.push_back(Swim(c, 0x3000));
+    CHECK(7 + 2 + 176 <= 255 && 48 + 10 + 176 <= 255);  // precondition: neither the costume nor the record limit binds
+    const ApplyResult r = ApplyExcept(g.guest, g.alloc, x, {}, kMaxCostumesLimit, false, {"doa2u/D1", "doa2u/D2"});
+    CHECK(RefusedKeys(r) == "doa2u/D2:" + at255);
+    CHECK(r.errors == std::vector<std::string>{"charId 12: D2: " + at255});
+    CHECK(r.applied.size() == 177 && HasApplied(r, "doa2u/D1") && HasApplied(r, "doax2_suits/S"));
+    CHECK(g.Get(kLenTable + c) == 250 && g.Get(kMaxTable + c) == 184);
+  }
+  {  // Two must drop (list length). 178 fillers and S leave 6: D1 (4) fits; D2 (3) and D3 (2) do not both fit beside it
+     // (dropping only D3 still leaves 7 > 6), so D2 and D3 go. Dropping from the front would refuse D1 alone (3 + 2 <= 6).
+    FakeGuest g;
+    const uint8_t c = 12;
+    std::vector<Extra> x = {OutfitExtra(c, "D1", "doa2u/D1", 4, 0x6000), OutfitExtra(c, "D2", "doa2u/D2", 3, 0x6100),
+                            OutfitExtra(c, "D3", "doa2u/D3", 2, 0x6200)};
+    AddFillers(&x, c, 178, 0x2000);
+    x.push_back(Swim(c, 0x3000));
+    CHECK(7 + 3 + 179 <= 255 && 48 + 9 + 179 <= 255);  // precondition: only the list length binds
+    const ApplyResult r =
+        ApplyExcept(g.guest, g.alloc, x, {}, kMaxCostumesLimit, false, {"doa2u/D1", "doa2u/D2", "doa2u/D3"});
+    CHECK(RefusedKeys(r) == "doa2u/D2:" + at255 + "|doa2u/D3:" + at255);
+    CHECK(r.errors == (std::vector<std::string>{"charId 12: D2: " + at255, "charId 12: D3: " + at255}));
+    CHECK(r.applied.size() == 180 && HasApplied(r, "doa2u/D1") && HasApplied(r, "doax2_suits/S"));
+    CHECK(g.Get(kLenTable + c) == 253);
+  }
+  {  // Costume limit 17 (Task 4 review N1). Spartan (18): max 7, len 7, 8 records. D1 (3) D2 (2), 8 fillers, S: the others
+     // make 16 costumes, D1 the 17th, D2 one past. Counting list entries (max + listed + 1) would refuse filler 7 and S
+     // too; counting variants (max + added + v) would refuse D1 too.
+    FakeGuest g;
+    const uint8_t c = 18;
+    CHECK(g.Get(kMaxTable + c) == 7 && g.Get(kLenTable + c) == 7 && RecordCount(g.guest, c) == 8);  // precondition
+    std::vector<Extra> x = {OutfitExtra(c, "D1", "doa2u/D1", 3, 0x6000), OutfitExtra(c, "D2", "doa2u/D2", 2, 0x6100)};
+    AddFillers(&x, c, 8, 0x2000);
+    x.push_back(Swim(c, 0x3000));
+    const ApplyResult r = ApplyExcept(g.guest, g.alloc, x, {}, 17, false, {"doa2u/D1", "doa2u/D2"});
+    const std::string at17 = "too many costumes (at most 17); not added";
+    CHECK(RefusedKeys(r) == "doa2u/D2:" + at17);
+    CHECK(r.errors == std::vector<std::string>{"charId 18: D2: " + at17});
+    CHECK(r.applied.size() == 10 && HasApplied(r, "doa2u/D1") && HasApplied(r, "x/f7") && HasApplied(r, "doax2_suits/S"));
+    CHECK(g.Get(kMaxTable + c) == 17 && g.Get(kLenTable + c) == 19);
+  }
+  {  // 255 records. Bayman (24) poked to 240 records, len 3, max 3. D1 (4) D2 (5), 6 fillers, S: the others take 7 of 15,
+     // D1 4 more (251), D2 5 more would be 256.
+    FakeGuest g;
+    PokeBe32(g, kModelTable + 4, 0x82C5E720 + 8 * 240);
+    CHECK(RecordCount(g.guest, 24) == 240 && g.Get(kMaxTable + 24) == 3 && g.Get(kLenTable + 24) == 3);  // precondition
+    std::vector<Extra> x = {OutfitExtra(24, "D1", "doa2u/D1", 4, 0x6000), OutfitExtra(24, "D2", "doa2u/D2", 5, 0x6100)};
+    AddFillers(&x, 24, 6, 0x2000);
+    x.push_back(Swim(24, 0x3000));
+    const ApplyResult r = ApplyExcept(g.guest, g.alloc, x, {}, kMaxCostumesLimit, false, {"doa2u/D1", "doa2u/D2"});
+    CHECK(RefusedKeys(r) == "doa2u/D2:" + at255);
+    CHECK(r.errors == std::vector<std::string>{"charId 24: D2: " + at255});
+    CHECK(r.applied.size() == 8 && HasApplied(r, "doa2u/D1") && HasApplied(r, "doax2_suits/S"));
+    CHECK(r.guard.records[24] == 251);
+  }
+  {  // A non-doa2u extra too large to fit even alone: Bayman at 250 records, D1 (2) D2 (3) and Z (zzz, 6). Z is refused by
+     // today's rule (256 > 255 with nothing else in); the doa2u outfits fit beside the others (255) and stay.
+    FakeGuest g;
+    PokeBe32(g, kModelTable + 4, 0x82C5E720 + 8 * 250);
+    CHECK(RecordCount(g.guest, 24) == 250);  // precondition
+    const std::vector<Extra> x = {OutfitExtra(24, "D1", "doa2u/D1", 2, 0x6000), OutfitExtra(24, "D2", "doa2u/D2", 3, 0x6100),
+                                  OutfitExtra(24, "Z", "zzz/Z", 6, 0x6200)};
+    const ApplyResult r = ApplyExcept(g.guest, g.alloc, x, {}, kMaxCostumesLimit, false, {"doa2u/D1", "doa2u/D2"});
+    CHECK(RefusedKeys(r) == "zzz/Z:" + at255);
+    CHECK(r.errors == std::vector<std::string>{"charId 24: Z: " + at255});
+    CHECK(r.applied.size() == 2 && HasApplied(r, "doa2u/D1") && HasApplied(r, "doa2u/D2") && r.guard.records[24] == 255);
+  }
+  {  // A replacing extra's record counts (Task 6a review M6). Bayman at 247 records, max 3, len 3: D1 (4) D2 (4) and the
+     // colour slot C replacing her costume 0 (one record, no costume), listed after them. The others take C's record
+     // (248), D1 4 more (252), D2 4 more would be 256: D2 goes, C stays. A trial that left the replacing extra out would
+     // keep D2 (247 + 8 = 255), and the pass would then refuse C by the record limit instead.
+    FakeGuest g;
+    PokeBe32(g, kModelTable + 4, 0x82C5E720 + 8 * 247);
+    CHECK(RecordCount(g.guest, 24) == 247 && g.Get(kMaxTable + 24) == 3 && g.Get(kLenTable + 24) == 3);  // precondition
+    const std::vector<Extra> x = {OutfitExtra(24, "D1", "doa2u/D1", 4, 0x6000), OutfitExtra(24, "D2", "doa2u/D2", 4, 0x6100),
+                                  MakeExtra(24, 0x6200, 0x6201, 0, "C")};
+    const ApplyResult r = ApplyExcept(g.guest, g.alloc, x, {}, kMaxCostumesLimit, false, {"doa2u/D1", "doa2u/D2"});
+    CHECK(RefusedKeys(r) == "doa2u/D2:" + at255);
+    CHECK(r.errors == std::vector<std::string>{"charId 24: D2: " + at255});
+    CHECK(r.applied.size() == 2 && HasApplied(r, "doa2u/D1") && HasApplied(r, "C") && r.guard.records[24] == 252);
+  }
+  {  // A split refusal (ApplyExcept's `refused`) keeps its reason and takes no room: D2 pre-refused, D1 and S fit.
+    FakeGuest g;
+    const uint8_t c = 12;
+    std::vector<Extra> x = {OutfitExtra(c, "D1", "doa2u/D1", 4, 0x6000), OutfitExtra(c, "D2", "doa2u/D2", 6, 0x6100)};
+    AddFillers(&x, c, 175, 0x2000);
+    x.push_back(Swim(c, 0x3000));
+    const ApplyResult r =
+        ApplyExcept(g.guest, g.alloc, x, {{"doa2u/D2", "split"}}, kMaxCostumesLimit, false, {"doa2u/D1", "doa2u/D2"});
+    CHECK(RefusedKeys(r) == "doa2u/D2:split" && r.errors.empty() && r.applied.size() == 177);
+  }
+}
+
+// yielding_none_same_as_before: a `yielding` set naming none of her extras gives the result and the guest bytes of the call
+// without it (the list-order pass), on the limit row above where the two rules differ. A guard, not a RED: the parameter's
+// default is that call.
+static void TestYieldingNoneSameAsBefore() {
+  std::printf("group: yielding_none_same_as_before\n");
+  const uint8_t c = 12;
+  std::vector<Extra> x = {OutfitExtra(c, "D1", "doa2u/D1", 4, 0x6000), OutfitExtra(c, "D2", "doa2u/D2", 6, 0x6100)};
+  AddFillers(&x, c, 175, 0x2000);
+  x.push_back(Swim(c, 0x3000));
+  FakeGuest a, b, d;
+  const ApplyResult ra = ApplyExcept(a.guest, a.alloc, x, {}, kMaxCostumesLimit, true);
+  const ApplyResult rb = ApplyExcept(b.guest, b.alloc, x, {}, kMaxCostumesLimit, true, {"doa2u/other", "doa2u/D1x"});
+  CHECK(SameResult(ra, rb) && a.bytes == b.bytes && a.written == b.written);
+  CHECK(RefusedKeys(ra) == "doax2_suits/S:too many costumes (at most 255); not added");  // the list-order pass
+  // Yielding keys of another character's extras leave hers alone.
+  std::vector<Extra> y = x;
+  y.push_back(OutfitExtra(18, "E", "doa2u/E", 2, 0x6300));
+  const ApplyResult rd = ApplyExcept(d.guest, d.alloc, y, {}, kMaxCostumesLimit, true, {"doa2u/E"});
+  CHECK(RefusedKeys(rd) == RefusedKeys(ra) && HasApplied(rd, "doa2u/E"));
+}
+
+// apply_to_carrysuits_variants (Task 4's carrysuits_variant_counts, carried): a real ApplyExcept result for Kokoro with a
+// doa2u outfit of 3 variants and a costume of 1, handed to CarrySuits the way the app does (AppendedModels and
+// AppendedVariants); the box switched on and off keeps her variant bytes 3 and 1 at the end of her list.
+static void TestApplyToCarrySuitsVariants() {
+  std::printf("group: apply_to_carrysuits_variants\n");
+  namespace tw = doa4::tweaks;
+  FakeGuest g;
+  tw::TweakPatcher patcher;
+  patcher.CaptureOriginals(g.guest, g.alloc);
+  Extra one = MakeExtra(10, 0x6600, 0x6601, -1, "one");
+  one.key = "x/one";
+  const ApplyResult r = ApplyExcept(g.guest, g.alloc, {OutfitExtra(10, "o", "doa2u/o", 3, 0x6500), one}, {},
+                                    kMaxCostumesLimit, true, {"doa2u/o"});
+  CHECK(r.refused.empty() && r.applied.size() == 2);
+  // The app's lines (dead_or_alive_4_app.h, InstallLobbyCostumes): CarrySuits per character with the variant counts.
+  auto carried = AppendedVariants(r.applied);
+  for (const auto& [character, list] : AppendedModels(r.applied)) {
+    CHECK(patcher.CarrySuits(g.guest, g.alloc, character, list, carried[character]).empty());
+  }
+  CHECK(carried[10] == (std::vector<uint8_t>{3, 1}));
+  for (const bool on : {true, false, true}) {
+    CHECK(patcher.Apply(g.guest, tw::kKokoroKimonos, on, AnyAddress).empty());
+    const std::vector<uint8_t> var = VariantsOf(g, 10);
+    CHECK(var.size() >= 2 && var[var.size() - 2] == 3 && var.back() == 1);
+    CHECK(g.Get(kLenTable + 10) == g.Get(kMaxTable + 10) + 2);  // her own costumes have one entry each; the outfit 3
+  }
+}
+
 int main() {
   // The image first (before TestImageReader touches the variable and puts it back).
   std::string why;
@@ -1840,6 +2717,8 @@ int main() {
   TestModelSet();
   TestGuardEmptySlot();
   TestVisibleCount();
+  TestFileLocationSecondTable();
+  TestForceFullReload();
   if (image && max_costumes) {
     g_image = &*image;
     g_max_costumes = *max_costumes;
@@ -1875,12 +2754,31 @@ int main() {
     TestExtrasSpartan();
     TestExtrasThenSuits();
     TestExtrasLimit();
+    TestListLengthLimit();
+    TestRecordLimit250();
+    TestFormat1DuplicateLabels();
+    TestV2RecordsFold();
+    TestV2LenLimitCountsVariants();
+    TestV2RecordsLimit();
+    TestSameLabelTwoSourcesDistinct();
+    TestRecordCountBounded();
+    TestApplyBoundedRecords();
+    TestExtraPartWords();
+    TestMatchInputSameAt17And255();
     TestReplaceRefusals();
     TestReplaceAfterMultiVariant();
     TestExtrasInputOrder();
     TestOneApplyPass();
     TestExtrasAllocFailure();
     TestOldOverloadNoExtras();
+    TestSplitTablePin();
+    TestLeonSplitWrittenOnlyWithLeonPart();
+    TestLeonSplitNotWrittenWithoutLibrary();
+    TestRetailLeonUnaffected();
+    TestApplyExcept();
+    TestLimitDropsDoa2uFirst();
+    TestYieldingNoneSameAsBefore();
+    TestApplyToCarrySuitsVariants();
   } else if (doa4_test::ReportNoImage("costumes: the checks on the image's costume tables", image ? why_max : why)) {
     ++g_checks;
     ++g_failures;

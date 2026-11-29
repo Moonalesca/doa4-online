@@ -1,0 +1,5 @@
+doa4-costumes 2
+file k1-body.tpr 4096 a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+file k1-body.cat 2048 b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
+outfit 3 many 1 none,none,none,none,none,none,none,none,none,none,none,none,none,none,none,none,none
+body k1-body.tpr k1-body.cat

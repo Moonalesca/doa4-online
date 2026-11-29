@@ -130,6 +130,12 @@ class TweakPatcher {
   // name. "" or what went wrong (no guest memory: the box then refuses to change, and her suits stay).
   std::string CarrySuits(const GuestBytes& guest, const AllocFn& alloc, uint32_t character,
                          const std::vector<uint8_t>& models);
+  // The same with each costume's variant count (`variants[i]` for `models[i]`, costumes::AppendedVariants): costume i is
+  // the list entries models[i] .. models[i] + variants[i] - 1 (a format 2 outfit's records are consecutive models) and
+  // the variant byte variants[i]. Her costume count still counts costumes (models.size()); her list length grows by the
+  // sum of the counts. A variants list of another size than models: an error, nothing changed.
+  std::string CarrySuits(const GuestBytes& guest, const AllocFn& alloc, uint32_t character,
+                         const std::vector<uint8_t>& models, const std::vector<uint8_t>& variants);
 
  private:
   // patches_[tweak]: AllTweaks()'s patches, or for a costume tweak the words CaptureOriginals worked out.
