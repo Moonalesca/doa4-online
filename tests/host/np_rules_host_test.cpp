@@ -1740,6 +1740,31 @@ static void TestAdvice() {
   CHECK(rules::MismatchAdvice("dev", "alpha-v0.3.0") == "You run a self-built exe: both of you should use the latest release (press Check for Updates), or the same native Linux build.");
   CHECK(rules::MismatchAdvice("alpha-v0.3.0", "dev") == "The other player runs a self-built exe: both of you should use the latest release (Check for Updates), or the same native Linux build.");
 
+  Group("MismatchAdvice: RecompLauncher (issue #27): only the two texts that tell THIS player to press the button change");
+  {
+    const char* kSelf = "You run a self-built exe: both of you should use the latest release (update in RecompLauncher), or the same native Linux build.";
+    const char* kOlder = "You have an older release (v0.3.0, the other player v0.3.1): close the game and update it in RecompLauncher.";
+    CHECK(rules::MismatchAdvice("dev", "alpha-v0.3.0", true) == kSelf);
+    CHECK(rules::MismatchAdvice("alpha-v0.3.0", "alpha-v0.3.1", true) == kOlder);
+    // the same pairs without the flag, and with false spelled out: today's texts, byte for byte
+    CHECK(rules::MismatchAdvice("dev", "alpha-v0.3.0") == "You run a self-built exe: both of you should use the latest release (press Check for Updates), or the same native Linux build.");
+    CHECK(rules::MismatchAdvice("alpha-v0.3.0", "alpha-v0.3.1") == "You have an older release (v0.3.0, the other player v0.3.1): press Check for Updates, then restart the game.");
+    // every other case reads the same with the flag (it names the other player's remedy, or no button at all)
+    const std::vector<std::pair<const char*, const char*>> others = {
+        {"alpha-v0.3.0", ""}, {"alpha-v0.3.0", "dev"}, {"alpha-v0.3.1", "alpha-v0.3.0"}, {"alpha-v0.3.0", "alpha-v0.3.0"},
+        {"alpha-v0.3.0", "netplay-v1.0.9"}};
+    for (const auto& [m, t] : others) {
+      CHECK(rules::MismatchAdvice(m, t, true) == rules::MismatchAdvice(m, t, false));
+      CHECK(rules::MismatchAdvice(m, t, false) == rules::MismatchAdvice(m, t));
+    }
+    // across channels, the retired one is the older game: the launcher form on that side too
+    CHECK(rules::MismatchAdvice("netplay-v1.0.9", "alpha-v0.3.0", true) ==
+          "You have an older release (netplay-v1.0.9, the other player alpha-v0.3.0): close the game and update it in RecompLauncher.");
+    // Judge's text is SENT to the joiner (Welcome.text): it has no launcher input and stays today's
+    rules::Identity h{1, "alpha-v0.3.0", "x"}, j{2, "alpha-v0.3.1", "x"};
+    CHECK(rules::Judge(h, j, false).text == rules::MismatchAdvice("alpha-v0.3.0", "alpha-v0.3.1", false));
+  }
+
   Group("MismatchAdvice: a local build is \"dev\" (DOA4_RELEASE_TAG), which is not a version");
   CHECK(Has(rules::MismatchAdvice("dev", "netplay-v1.0.5"), "You run a self-built exe"));
   CHECK(Has(rules::MismatchAdvice("netplay-v1.0.5", "dev"), "The other player runs a self-built exe"));

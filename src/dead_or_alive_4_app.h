@@ -997,6 +997,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     online::Providers p;
     p.build = [] { return doa4::np::BuildIdValue(); };
     p.release = DOA4_RELEASE_TAG;
+    p.updates_by_launcher = launcher_;  // issue #27: local update texts name RecompLauncher
     const std::filesystem::path files_dir = game_files_;
     // title_word_line_ is set once, in OnPostSetup, before any lobby exists. The word sits in guest memory: compared here.
     p.files = [files_dir, word = title_word_line_] { return doa4::np::files::Text(doa4::np::files::Fingerprint(files_dir)) + word; };
@@ -1174,7 +1175,14 @@ class DeadOrAlive4App : public rex::ReXApp {
     for (const un::Arrival& a : un::TakeArrivals()) {
       const un::MemoryPlan p = a.from_button ? un::RefreshFromButton(a.found, a.tag, update_remembered_)
                                              : un::AfterCheck(a.found, a.tag, update_remembered_);
-      REXLOG_INFO("[doa4][UPDATE] {}: {}", a.from_button ? "Check for Updates" : "start-up check", p.why);
+      // issue #27: under RecompLauncher every check asks nothing and answers kUpdatesText (found stays kFailed,
+      // doa4_updater.cpp CheckAndUpdate / CheckOnly); say so rather than "no answer". launcher_ is read, not
+      // updater::Message(): the arrival carries no message and the shared one may already hold a later answer.
+      if (launcher_ && a.found == doa4::updater::Found::kFailed)
+        REXLOG_INFO("[doa4][UPDATE] {}: refused (started by RecompLauncher)",
+                    a.from_button ? "Check for Updates" : "start-up check");
+      else
+        REXLOG_INFO("[doa4][UPDATE] {}: {}", a.from_button ? "Check for Updates" : "start-up check", p.why);
       if (p.write) SetUpdateMemory(p.memory);
       if (!p.show.empty()) {
         if (update_title_ended_) {
@@ -1339,6 +1347,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     in.restart_pending = doa4::updater::RestartPending();
     in.suits_import_busy = menu_suits_flow_ && menu_suits_flow_->busy();  // the Esc import runs (UI thread)
     in.suits_restart_pending = suits_restart_pending_;                    // the latch, not restart_needed()
+    in.launcher = launcher_;  // issue #27: the launcher line in the button's place
     return in;
   }
 

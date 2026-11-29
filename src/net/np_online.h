@@ -163,6 +163,9 @@ struct Providers {
   uint32_t leave_keep_ms = kLeaveKeepMs;  // the game's (the app leaves it); the host test's bound group passes less
   // the host test sets it: 127.0.0.1 counts as a public address for neighbour Punches and the move (the game never sets it)
   bool neighbours_on_loopback = false;
+  // RecompLauncher started this game (issue #27; the app's launcher_): the texts shown to THIS player that tell them to
+  // press Check for Updates name RecompLauncher instead. Every text the lobby SENDS keeps today's wording.
+  bool updates_by_launcher = false;
   std::string release;              // DOA4_RELEASE_TAG
   std::function<std::string()> files;           // np_files Text of the game folder (may block on first use)
   std::function<std::string()> guest_settings;  // handoff::CaptureGuestSettings over rex::cvar

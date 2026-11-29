@@ -705,6 +705,38 @@ static void TestUpdateButton() {
   CHECK(!Describe(c).update_enabled);
 }
 
+// RecompLauncher (issue #27 Task 2): a game the launcher started shows the launcher line in the button's place and no
+// start-up notice toggle; the button is never enabled. Without the launcher, every output is today's (both drawn).
+static void TestLauncherLine() {
+  int launcher_cases = 0;
+  for (bool session : {false, true}) {
+    for (State s : {State::kOffline, State::kHosting, State::kConnected, State::kInSession}) {
+      for (bool busy : {false, true}) {
+        In in = Open(s, false);
+        in.in_session = session;
+        in.update_busy = busy;
+        In plain = in;
+        in.launcher = true;
+        const View v = Describe(in), p = Describe(plain);
+        CHECK(!v.show_update_button);
+        CHECK(!v.show_notice_toggle);
+        CHECK(!v.update_enabled);
+        CHECK_EQ(v.update_line, "Updates come through RecompLauncher.");
+        CHECK_EQ(v.update_note, "");  // the note speaks of the button, which is not drawn
+        CHECK(v.release_notes_enabled == p.release_notes_enabled);  // "Read release notes" stays as it is
+        CHECK(v.join_host_enabled == p.join_host_enabled && v.join_host_note == p.join_host_note);
+        CHECK(p.show_update_button);
+        CHECK(p.show_notice_toggle);
+        CHECK_EQ(p.update_line, "");
+        ++launcher_cases;
+      }
+    }
+  }
+  CHECK(launcher_cases == 16);
+  const View none = Describe(In{});  // the default In: no launcher
+  CHECK(none.show_update_button && none.show_notice_toggle && none.update_enabled && none.update_line.empty());
+}
+
 // Review fix round I-1: while a check downloads, and after it swapped files in this process, Host and Join are disabled
 // with the reason beside them; a download also disables the button itself (one check at a time).
 static void TestUpdateLocksJoinHost() {
@@ -1011,6 +1043,7 @@ int main() {
   TestRouterLineOnlyHostHosting();
   TestDelayPickLine();
   TestUpdateButton();
+  TestLauncherLine();
   TestUpdateLocksJoinHost();
   TestJoinerCodeWhileConnecting();
   TestSuitsBusyDisablesJoinHost();

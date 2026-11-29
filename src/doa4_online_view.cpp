@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 
+#include "doa4_launcher.h"  // kUpdatesText (header only)
 #include "doa4_updater.h"  // kOnlineText only (the view links no updater code)
 #include "net/np_rules.h"
 
@@ -129,6 +130,15 @@ View Describe(const In& in) {
   // that path (DOA2U's reason, doa2u_ui.cpp 435-437); `open` is true in every lobby state but Offline and in a session.
   v.update_enabled = !open && !in.update_busy;
   if (open) v.update_note = updater::kOnlineText;
+  // RecompLauncher (issue #27): the launcher keeps the files up to date, so no button, no note about it and no start-up
+  // notice toggle; its line takes the button's place.
+  if (in.launcher) {
+    v.update_enabled = false;
+    v.update_note.clear();
+    v.show_update_button = false;
+    v.show_notice_toggle = false;
+    v.update_line = launcher::kUpdatesText;
+  }
   // Read release notes: a browser must never take the focus from a match, so offline only; a running check does not
   // matter to it (it opens a page and changes nothing in this process).
   v.release_notes_enabled = !open;
