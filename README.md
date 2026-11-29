@@ -362,7 +362,8 @@ menu drives it:
 **F11** switches the window between fullscreen and windowed. From windowed it goes to borderless
 fullscreen; it goes to exclusive fullscreen if the last fullscreen mode you picked under **Display
 mode** was **Exclusive** (Windows only). From fullscreen it goes to windowed. The change is saved like a
-pick in the Game tab, except during an online session: then it is kept in memory only and not saved.
+pick in the Game tab, except during an online session: then the window changes but nothing is saved, and
+when the session ends the game goes back to your saved display mode.
 
 **Hotkeys**
 
