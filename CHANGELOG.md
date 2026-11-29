@@ -3,6 +3,17 @@
 ## 0.3.9 (not released yet)
 
 ### New
+- **The hotkeys can be rebound.** The Controls tab of the Esc menu has a **Hotkeys** table: the menu, fullscreen,
+  photo, frames per second, online ping, audio-glitch mark, diagnostics, debug, settings and console keys. Click a
+  key and press the one you want, **Clear** a row, or use **Reset hotkeys**. A key another row already uses is
+  swapped, the menu always keeps a key, and your keys are kept for the next start, also after an online session.
+- **F11 switches between fullscreen and windowed.** From windowed it goes to borderless fullscreen, or to exclusive
+  fullscreen when exclusive was your last fullscreen pick. During an online session the change is not saved.
+- **The controller opens the Esc menu.** The Xbox / PS button (also Share on a Series controller and the PS
+  touchpad) opens and closes the menu, and the controller then drives it: D-pad or left stick to move, A to press,
+  B to go back, LB and RB for the tabs. The game does not see that button. It needs the SDL input backend (the
+  default); Windows' Xbox Game Bar and Steam's overlay may also react to that button, and the README says how to
+  turn them off.
 - **Alpha-152's teleport light takes her colour costume's colour.** In one of her colour costumes, the light of her
   teleport is drawn in that costume's colour instead of the retail teal, for each fighter on its own (also in Tag,
   online and in replays).
