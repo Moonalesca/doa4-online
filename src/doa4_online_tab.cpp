@@ -210,7 +210,10 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     ImGui::SameLine();
     ImGui::TextDisabled("%s", view.update_note.c_str());
   }
-  if (const std::string msg = updater::Message(); !msg.empty()) ImGui::TextWrapped("%s", msg.c_str());
+  // Under RecompLauncher the button's place already shows the launcher line: the updater's line would say it twice.
+  if (view.show_update_button) {
+    if (const std::string msg = updater::Message(); !msg.empty()) ImGui::TextWrapped("%s", msg.c_str());
+  }
   if (view.show_restart && restart_warning) ImGui::TextColored(kErrorColor, "%s", restart_warning);
   // The start-up update notice (Task 15, doa4_update_notice.h): read at the next start. Its own ID scope. In a session
   // only in memory, as the F9 box above.
@@ -252,7 +255,7 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
       view.show_update_button ? row({button("Check for Updates"), button("Restart game"), button(kReleaseNotesLabel),
                                      text(view.update_note.empty() ? updater::kOnlineText : view.update_note)})
                               : row({text(view.update_line), button("Restart game"), button(kReleaseNotesLabel)}),
-      toggle(kNoticeLabel),
+      view.show_notice_toggle ? toggle(kNoticeLabel) : 0.f,
       button("Open session logs"),
   };
   // the notes this state shows unwrapped, each on its own line (online_view::UnwrappedNotes); event_line wraps within
