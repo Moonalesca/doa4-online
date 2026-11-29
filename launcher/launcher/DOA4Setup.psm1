@@ -886,8 +886,9 @@ function Test-DOA4PathFitsCodePage {
     try { [void]$enc.GetBytes($Path); return $true } catch { return $false }
 }
 
-# The same checks, in the same order and with the same messages, as the game's CheckFolder
-# (src/doa4_gamefiles.cpp, src/doa4_setup_flow.cpp VerdictMessage).
+# The game's CheckFolder (src/doa4_gamefiles.cpp) dropped its code-page check once the SDK
+# read its roots as UTF-8 (sdk-u8); this launcher keeps its own, because it builds the
+# upstream SDK, which may not have that fix.
 # Printable ASCII only (space to tilde).
 function Test-DOA4AsciiPath {
     param([string]$Path)
@@ -895,8 +896,9 @@ function Test-DOA4AsciiPath {
 }
 
 # Why the DOA4 folder cannot be used, or $null. The game gets --user_data_root (and, for
-# builds without the first-run setup, --game_data_root) on its command line, and the SDK
-# reads command-line paths in the ANSI code page (rexglue-sdk src/ui/rex_app.cpp): any
+# builds without the first-run setup, --game_data_root) on its command line, and an SDK
+# without the sdk-u8 fix reads command-line paths in the ANSI code page (rexglue-sdk
+# src/ui/rex_app.cpp): any
 # non-ASCII letter in the DOA4 path sends saves to another folder or stops the game.
 function Get-DOA4RootProblem {
     param([Parameter(Mandatory = $true)][string]$Root)

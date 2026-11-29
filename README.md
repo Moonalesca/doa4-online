@@ -30,8 +30,8 @@ folder; and, only for the swimsuits, your own **USA** copy of *Dead or Alive Xtr
    [Releases page](https://github.com/Dwreckgg/doa4-online/releases), pick the newest `alpha-v...`
    release and download `DOA4-alpha-v...-Windows-x64.zip`. Both players must use the **same** release. If you
    already have an older copy, update it in the game instead: see [Updating](#updating).
-2. **Unzip it** into a folder of its own, for example `C:\Games\Dead or Alive 4 Online` (plain letters,
-   digits and spaces only in the path).
+2. **Unzip it** into a folder of its own, for example `C:\Games\Dead or Alive 4 Online` (any
+   characters work in the path, Japanese folder names included).
 3. **Start `dead_or_alive_4.exe`.** The first time, the game shows its setup screen:
 
    ![The setup screen: choose the disc image or the extracted folder](docs/images/setup-screen.png)
@@ -367,7 +367,6 @@ join the same self-built game, never the release, so for playing online with eve
 | The game does not start | Check the newest log in `logs\` (lines tagged `[doa4][SETUP]` say which game folder was used and why). |
 | The game does not start after Check for Updates | Rename `dead_or_alive_4.exe.old` back to `dead_or_alive_4.exe` (and the same for a `.dll.old`), or unzip the newest release over the folder. |
 | The setup screen keeps coming back | The saved location could not be written to `dead_or_alive_4.toml` (the log says why), or the folder has moved. |
-| "This path has characters that this build cannot use" | The game folder's path has characters outside the Windows code page (for example Japanese on an English Windows); the runtime cannot start from it. Use a folder whose path has plain letters and digits. |
 | "This folder holds an unfinished extraction" | An earlier extraction was interrupted (the game was killed or the PC lost power). Delete that folder and extract again. |
 | "Needs your own USA copy of DOAX2: this disc's files are not the ones the swimsuits are built from. Nothing was changed." | The disc is not the USA pressing of Dead or Alive Xtreme 2 (another region or another game). Pick your USA disc image or its extracted folder. |
 | "Your DOA4 game files are not the Rev 1 files the swimsuits are built from. Nothing was changed." | The *Dead or Alive 4* files the game runs from are not the USA, Europe Rev 1 ones. Point the Game tab at Rev 1 files. |

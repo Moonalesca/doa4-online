@@ -14,7 +14,7 @@
 #               and its name is plain ASCII: it is written to game_path.txt (a line run_check.bat reads with `set /p`, which
 #               only reads ASCII correctly: a folder with any other letter is never written there). Exit 1: nothing usable
 #               saved (-Quiet: say nothing; -Prefix words the first line of an exit 0). Exit 2: the saved folder is fine but its name has an accent or another letter that
-#               is not plain ASCII (the setup accepts any ANSI-code-page path, this test does not): the folder is named in the
+#               is not plain ASCII (the setup accepts any path, this test does not): the folder is named in the
 #               message (printed by PowerShell itself, so the letters come out right) and nothing is written.
 #               -Toml and -Result name other files (the tests).
 #   -ForgetGame removes the doa4_game_files line (the top-level one only) from the toml, so that the game's first-run setup
@@ -187,8 +187,8 @@ if ($FindGame) {
         exit 1
     }
     if ($folder -cmatch $notPlain) {
-        # The setup accepts any folder the ANSI code page can write; this test does not (the batch file would read the name in the
-        # wrong code page, and the game decodes its arguments in the ANSI code page). Nothing is written to $Result.
+        # The setup accepts any folder; this test does not (the batch file would read the name in the
+        # wrong code page). Nothing is written to $Result.
         Write-Host "Your game files are in this folder: $folder"
         Write-Host 'Its name has a letter that is not plain English (an accent or another special letter), so the test cannot use it.'
         exit 2

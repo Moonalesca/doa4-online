@@ -145,33 +145,13 @@ bool HasXex(const fs::path& dir) {
 
 UserDataChoice ChooseUserData(const fs::path& sdk_value, bool from_command_line,
                               const fs::path& saved) {
-  if (from_command_line) return {sdk_value, UserDataSource::kCommandLine, ""};
-  if (!saved.empty()) {
-    if (PathFitsCodePage(saved)) return {saved, UserDataSource::kSaved, ""};
-    return {sdk_value, UserDataSource::kDefault,
-            "The saved data folder " + Utf8(saved) +
-                " has characters in its path that this build cannot use; using the default. Choose a "
-                "folder whose path uses plain letters and digits."};
-  }
-  return {sdk_value, UserDataSource::kDefault, ""};
+  if (from_command_line) return {sdk_value, UserDataSource::kCommandLine};
+  if (!saved.empty()) return {saved, UserDataSource::kSaved};
+  return {sdk_value, UserDataSource::kDefault};
 }
-
-#if !defined(_WIN32)
-bool PathFitsCodePage(const fs::path&) { return true; }  // a POSIX path is bytes (UTF-8): every path fits
-#else
-bool PathFitsCodePage(const fs::path& path) {
-  const std::wstring& text = path.native();
-  if (text.empty() || GetACP() == CP_UTF8) return true;  // UTF-8 code page: everything fits
-  BOOL lossy = FALSE;
-  const int n = WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, text.data(), int(text.size()),
-                                    nullptr, 0, nullptr, &lossy);
-  return n > 0 && !lossy;
-}
-#endif
 
 StartChoice ChooseStartPath(const fs::path& command_line, const fs::path& saved,
-                            const std::function<bool(const fs::path&)>& has_xex,
-                            const std::function<bool(const fs::path&)>& fits) {
+                            const std::function<bool(const fs::path&)>& has_xex) {
   StartChoice choice;
   if (!command_line.empty()) {
     if (has_xex(command_line)) {
@@ -184,11 +164,7 @@ StartChoice ChooseStartPath(const fs::path& command_line, const fs::path& saved,
     return choice;
   }
   if (!saved.empty()) {
-    if (fits && !fits(saved)) {
-      choice.reason = "The saved game folder " + Utf8(saved) +
-                      " has characters in its path that this build cannot use. Choose a folder "
-                      "whose path uses plain letters and digits.";
-    } else if (has_xex(saved)) {
+    if (has_xex(saved)) {
       choice.path = saved;
     } else {
       choice.reason = "The game files were not found at " + Utf8(saved) + ".";
@@ -244,7 +220,6 @@ ImageCheck CheckImage(const fs::path& iso, std::string_view expected_sha1) {
 }
 
 Verdict CheckFolder(const fs::path& dir, std::string_view expected_sha1) {
-  if (!PathFitsCodePage(dir)) return Verdict::kPathUnsupported;
   if (!HasXex(dir)) return Verdict::kNoXex;
   // An extraction that was killed (a crash, power loss) leaves .part files.
   std::error_code ec;
