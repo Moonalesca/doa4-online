@@ -282,8 +282,7 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   pad_menu::NavFeed nav_feed_;
   uint16_t drive_last_buttons_ = 0;  // the driving pad's last sample's buttons (TabStep's prev)
   bool drive_has_last_ = false;      // false until the first sample and after an unplug: no tab step from a held LB/RB
-  bool pad_listen_was_on_ = false;   // listen_ was kPad at the last DrivePad
-  bool nav_hold_ = false;            // HK45: a pad listen ended; no Step until a sample with no nav key down
+  pad_menu::ListenGuard listen_guard_;  // HK45 on every route: a pad listen's last press is never fed (fix round 1)
   int current_tab_ = 0;              // the tab the tab bar showed on the last drawn frame
   std::optional<int> select_tab_;    // the tab an LB / RB edge asked for, selected at the next tab bar
   int slot_ = 0;  // controller slot shown in the Controls tab

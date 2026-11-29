@@ -376,8 +376,18 @@ void MenuDialog::DrivePad(ImGuiIO& io) {
   const auto menu_key_down = [](const pm::PadSample& s) {
     return pm::AnyNavKeyDown(s) || (s.buttons & (pm::kLB | pm::kRB)) != 0;
   };
-  if (!drive_slot_) {  // opened by Escape: the first pad pressed in this opening drives it (A2)
-    for (int slot = 0; slot < 4 && !drive_slot_; ++slot) {
+  // HK45 on every route (fix round 1): pad_menu::ListenGuard decides, once per frame and before any claim, from the
+  // listen state after this frame's PollPadListen.
+  pm::PadFrameIn in;
+  in.listening = listen_ == Listen::kPad;
+  in.driving = drive_slot_.has_value();
+  pm::PadSample s{};
+  std::optional<int> claimer;
+  uint16_t claim_prev_buttons = 0;
+  if (!drive_slot_) {
+    // Opened by Escape (or the keyboard): the first pad pressed in this opening drives it (A2). Every slot is read on
+    // every frame, a listen running or not, so a button held from a listen stays "held" and cannot claim later.
+    for (int slot = 0; slot < 4; ++slot) {
       rex::input::X_INPUT_STATE raw{};
       const X_RESULT r = input->GetRawState(uint32_t(slot), &raw);
       if (r == X_ERROR_BUSY) continue;
@@ -385,42 +395,47 @@ void MenuDialog::DrivePad(ImGuiIO& io) {
         claim_seen_[slot] = false;
         continue;
       }
-      const pm::PadSample s = sample(raw.gamepad);
-      if (claim_seen_[slot] && menu_key_down(s) && !menu_key_down(claim_last_[slot])) {
-        drive_slot_ = slot;
-        // TabStep's prev is the sample before the press (no LB / RB in it), so an LB / RB that claimed steps a tab
-        drive_last_buttons_ = claim_last_[slot].buttons;
-        drive_has_last_ = true;
+      const pm::PadSample now = sample(raw.gamepad);
+      if (!claimer && claim_seen_[slot] && menu_key_down(now) && !menu_key_down(claim_last_[slot])) {
+        claimer = slot;
+        claim_prev_buttons = claim_last_[slot].buttons;  // TabStep's prev: the sample before the press
+        s = now;
       }
-      claim_last_[slot] = s;
+      claim_last_[slot] = now;
       claim_seen_[slot] = true;
     }
-    if (!drive_slot_) return;  // the claiming press is read again below and fed like any other
+    in.claim_press = claimer.has_value();
+    in.has_sample = true;
+  } else {
+    rex::input::X_INPUT_STATE raw{};
+    const X_RESULT r = input->GetRawState(uint32_t(*drive_slot_), &raw);
+    if (r == X_ERROR_SUCCESS) {
+      s = sample(raw.gamepad);
+      in.has_sample = true;
+    } else if (r != X_ERROR_BUSY) {  // HK46: the driving pad is gone: its keys go up (busy: keep the last state)
+      FeedNav(io, nav_feed_.Stop());
+      drive_has_last_ = false;
+    }
   }
-  rex::input::X_INPUT_STATE raw{};
-  const X_RESULT r = input->GetRawState(uint32_t(*drive_slot_), &raw);
-  if (r == X_ERROR_BUSY) return;  // keep the last state
-  if (r != X_ERROR_SUCCESS) {     // HK46: the driving pad is gone: its keys go up
-    FeedNav(io, nav_feed_.Stop());
-    drive_has_last_ = false;
-    return;
+  in.any_nav_down = pm::AnyNavKeyDown(s);
+  const pm::PadFrameOut out = listen_guard_.Step(in);
+  if (out.claim) {  // never while a listen runs (ListenGuard)
+    drive_slot_ = *claimer;
+    drive_last_buttons_ = claim_prev_buttons;
+    drive_has_last_ = true;
   }
-  const pm::PadSample s = sample(raw.gamepad);
-  const bool listening = listen_ == Listen::kPad;
-  const bool listen_ended = pad_listen_was_on_ && !listening;  // assigned or cancelled since the last frame
-  pad_listen_was_on_ = listening;
+  if (!drive_slot_ || !in.has_sample) return;
   const uint16_t prev = drive_has_last_ ? drive_last_buttons_ : s.buttons;
   drive_last_buttons_ = s.buttons;
   drive_has_last_ = true;
-  if (listening) {  // the next press is the binding: nothing reaches the menu
+  if (out.stop) {  // a row listens on a pad: the next press is the binding, nothing reaches the menu
     FeedNav(io, nav_feed_.Stop());
     return;
   }
-  if (listen_ended) nav_hold_ = true;  // HK45: the assigned button may still be held
-  if (nav_hold_ && !pm::AnyNavKeyDown(s)) nav_hold_ = false;
-  if (!nav_hold_) FeedNav(io, nav_feed_.Step(s));  // NavFeed was stopped by the listen: it starts from nothing
-  // LB / RB (never fed to ImGui, old C4); not on the frame a listen ended (an LB / RB just assigned is still down)
-  if (listen_ended) return;
+  // after a listen: not fed until a sample with no nav key down (NavFeed was stopped by the listen, or never fed)
+  if (out.step) FeedNav(io, nav_feed_.Step(s));
+  // LB / RB (never fed to ImGui, old C4); never on a listen's last press
+  if (!out.tab_step) return;
   if (const int step = pm::TabStep(prev, s.buttons)) select_tab_ = pm::NextTab(current_tab_, kTabCount, step);
 }
 

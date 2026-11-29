@@ -71,6 +71,36 @@ class NavFeed {
 // where this is false, so the button just assigned is not also fed to the menu.
 bool AnyNavKeyDown(const PadSample& s);
 
+// HK45 on every route (Task 8 fix round 1): the menu's per-frame decision around a pad remap listen. A listen's last
+// press (the button just assigned) is never fed to the menu and never steps a tab, whether a pad drove the menu
+// before (opened by pad) or the press itself would make a pad drive it (opened by Escape or the keyboard's Guide key).
+struct PadFrameIn {
+  bool listening = false;    // a Controls row listens on a pad this frame (after the frame's PollPadListen)
+  bool driving = false;      // a pad drove the menu before this frame
+  bool claim_press = false;  // no pad drives yet and one pressed a menu key from none this frame
+  bool has_sample = false;   // a sample of the pad that drives (or would drive) this frame; false: busy or unplugged
+  bool any_nav_down = false;  // AnyNavKeyDown of that sample
+};
+struct PadFrameOut {
+  bool claim = false;     // the pressing pad drives the menu from now on (never while a listen runs)
+  bool stop = false;      // NavFeed::Stop (a listen runs on the driving pad's menu)
+  bool step = false;      // NavFeed::Step with the sample
+  bool tab_step = false;  // TabStep may select a tab
+};
+class ListenGuard {
+ public:
+  // Once per drawn frame, whether or not a pad drives. The listen's end is tracked on every frame. After it, feeding
+  // stays off until a driving sample with no nav key down, and the first driving sample after it steps no tab. A frame
+  // with no driving pad and no listen ending lifts the hold: a later claim needs a press from no menu key, which the
+  // assigned button (still held, or released) cannot give.
+  PadFrameOut Step(const PadFrameIn& in);
+
+ private:
+  bool was_listening_ = false;
+  bool hold_ = false;      // no Step until a sample with no nav key down
+  bool skip_tab_ = false;  // the next driving sample steps no tab
+};
+
 // LB / RB edges -> -1 / +1 (the caller selects that tab); never fed to ImGui (old C4). Both edges in one sample give 0;
 // a held button gives one step.
 int TabStep(uint16_t prev_buttons, uint16_t now_buttons);

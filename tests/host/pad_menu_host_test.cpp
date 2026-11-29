@@ -512,6 +512,76 @@ static void schedule_jumps() {
   }
 }
 
+// ListenGuard: one frame's input.
+static PadFrameIn F(bool listening, bool driving, bool claim_press, bool any_nav_down, bool has_sample = true) {
+  PadFrameIn in;
+  in.listening = listening;
+  in.driving = driving;
+  in.claim_press = claim_press;
+  in.has_sample = has_sample;
+  in.any_nav_down = any_nav_down;
+  return in;
+}
+static bool O(PadFrameOut o, bool claim, bool stop, bool step, bool tab_step) {
+  return o.claim == claim && o.stop == stop && o.step == step && o.tab_step == tab_step;
+}
+
+// HK45 on every route (fix round 1): a listen's last press is never fed and never steps a tab.
+static void listen_guard_escape_route() {
+  {  // opened by Escape, a row clicked with the mouse, A pressed on a pad: PollPadListen assigns it, the press claims
+    ListenGuard g;
+    CHECK(O(g.Step(F(false, false, false, false)), false, false, false, false));
+    CHECK(O(g.Step(F(true, false, false, false)), false, false, false, false));  // listening, no pad drives
+    CHECK(O(g.Step(F(false, false, true, true)), true, false, false, false));    // ended + claim: A not fed, no tab
+    CHECK(O(g.Step(F(false, true, false, true)), false, false, false, true));    // A still held: not fed
+    CHECK(O(g.Step(F(false, true, false, false)), false, false, true, true));    // released: feeding resumes
+  }
+  {  // the same with LB assigned: no nav key, so fed at once, but no tab step on the ending frame
+    ListenGuard g;
+    CHECK(O(g.Step(F(true, false, false, false)), false, false, false, false));
+    CHECK(O(g.Step(F(false, false, true, false)), true, false, true, false));
+    CHECK(O(g.Step(F(false, true, false, false)), false, false, true, true));
+  }
+  {  // never a claim while a listen runs
+    ListenGuard g;
+    CHECK(O(g.Step(F(true, false, true, true)), false, false, false, false));
+  }
+  {  // a listen that ended with no claim: a later claim is a fresh press (from no menu key) and is fed
+    ListenGuard g;
+    CHECK(O(g.Step(F(true, false, false, false)), false, false, false, false));
+    CHECK(O(g.Step(F(false, false, false, false)), false, false, false, false));  // ended, nobody pressed
+    CHECK(O(g.Step(F(false, false, false, false)), false, false, false, false));
+    CHECK(O(g.Step(F(false, false, true, true)), true, false, true, true));
+  }
+}
+
+static void listen_guard_pad_route() {
+  {  // opened by pad: the driving pad listens, assigns A, holds it
+    ListenGuard g;
+    CHECK(O(g.Step(F(false, true, false, false)), false, false, true, true));
+    CHECK(O(g.Step(F(true, true, false, true)), false, true, false, false));   // listening: stopped
+    CHECK(O(g.Step(F(true, true, false, false)), false, true, false, false));
+    CHECK(O(g.Step(F(false, true, false, true)), false, false, false, false));  // ended: A held, not fed, no tab
+    CHECK(O(g.Step(F(false, true, false, true)), false, false, false, true));
+    CHECK(O(g.Step(F(false, true, false, false)), false, false, true, true));
+    CHECK(O(g.Step(F(false, true, false, true)), false, false, true, true));    // a new press is fed
+  }
+  {  // the driving pad's read is busy on the ending frame: the next sample still steps no tab and holds
+    ListenGuard g;
+    CHECK(O(g.Step(F(true, true, false, false)), false, true, false, false));
+    CHECK(O(g.Step(F(false, true, false, true, false)), false, false, false, false));
+    CHECK(O(g.Step(F(false, true, false, true)), false, false, false, false));
+    CHECK(O(g.Step(F(false, true, false, false)), false, false, true, true));
+  }
+  {  // no listen: every sample fed, every sample may step a tab; no pad drives and none presses: nothing
+    ListenGuard g;
+    CHECK(O(g.Step(F(false, true, false, true)), false, false, true, true));
+    CHECK(O(g.Step(F(false, true, false, false)), false, false, true, true));
+    ListenGuard h;
+    CHECK(O(h.Step(F(false, false, false, true)), false, false, false, false));
+  }
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);  // every FAIL line is out before any crash
   std::printf("pad_menu_host_test: start\n");
@@ -538,6 +608,8 @@ int main() {
   parse_test_guide_hk48();
   schedule_every_frame();
   schedule_jumps();
+  listen_guard_escape_route();
+  listen_guard_pad_route();
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

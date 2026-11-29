@@ -72,6 +72,33 @@ int NextTab(int current, int count, int delta) {
 // HK45: the same key rules as NavFeed (Keys).
 bool AnyNavKeyDown(const PadSample& s) { return Keys(s) != 0; }
 
+PadFrameOut ListenGuard::Step(const PadFrameIn& in) {
+  PadFrameOut out;
+  // first, on every frame, a pad driving or not (the fix: tracked before any claim)
+  const bool ended = was_listening_ && !in.listening;
+  was_listening_ = in.listening;
+  if (ended) {
+    hold_ = true;
+    skip_tab_ = true;
+  }
+  out.claim = !in.driving && in.claim_press && !in.listening;
+  if (!in.has_sample) return out;  // the driving pad's read was busy or it is gone: decided at its next sample
+  if (!in.driving && !out.claim) {  // no pad drives: nothing is fed
+    if (!ended) hold_ = false;
+    skip_tab_ = false;
+    return out;
+  }
+  if (in.listening) {
+    out.stop = true;
+    return out;
+  }
+  if (hold_ && !in.any_nav_down) hold_ = false;
+  out.step = !hold_;
+  out.tab_step = !skip_tab_;
+  skip_tab_ = false;
+  return out;
+}
+
 namespace {
 
 // A field of decimal digits only (no sign, no space), within int32_t.
