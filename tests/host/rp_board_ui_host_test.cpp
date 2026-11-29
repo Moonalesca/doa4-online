@@ -578,7 +578,7 @@ void NoWorldTextExact() {
   CHECK(failure == u"Failed to connect to the leaderboards. Please try again." && failure.size() == 56);
 }
 
-// The failed-mark list (rp_board_fail.h FailMarks, at most 16 = rp_live.cpp:227 kMaxFailedMarks): each mark keeps its
+// The failed-mark list (rp_board_fail.h FailMarks, at most 16 = rp_live.cpp:228 kMaxFailedMarks): each mark keeps its
 // kind until taken; Take removes it; Clear forgets it; a re-mark takes the new kind in place (one entry, no drop at
 // full); a full list drops the OLDEST. Wrong: Take not removing, Clear doing nothing, a re-mark added twice or keeping
 // the old kind, the newest (or the new mark) dropped when full, a bound of 15 or 17.

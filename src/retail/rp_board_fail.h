@@ -24,7 +24,7 @@ enum class FailKind : uint8_t { kNone, kDownload, kNoWorld };
 
 class FailMarks {
  public:
-  static constexpr size_t kMax = 16;  // = rp_live.cpp:227 kMaxFailedMarks (a few game objects' overlapped values)
+  static constexpr size_t kMax = 16;  // = rp_live.cpp:228 kMaxFailedMarks (a few game objects' overlapped values)
 
   void Mark(uint32_t overlapped, FailKind kind) {
     for (size_t i = 0; i < count_; ++i) {

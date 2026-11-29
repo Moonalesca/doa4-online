@@ -70,7 +70,7 @@ rex::memory::Memory* Mem() {
   return ks ? ks->memory() : nullptr;
 }
 
-// rp_live.cpp Mapped (:302-312): `size` bytes at `address` are guest memory with at least `access`.
+// rp_live.cpp Mapped (:304-314): `size` bytes at `address` are guest memory with at least `access`.
 bool Mapped(uint32_t address, uint32_t size, rex::memory::PageAccess access) {
   rex::memory::Memory* memory = Mem();
   if (!memory || size == 0 || uint64_t(address) + size - 1 > 0xFFFFFFFFull) return false;
@@ -158,7 +158,7 @@ void Close(PPCContext& ctx, uint8_t* base) {
 }
 
 // The failure text (R339): one system-heap block (Memory::SystemHeapAlloc, sdk-ro include/rex/system/xmemory.h:547, the
-// call rp_live.cpp:581 / :739 / :2086 use), UTF-16BE with its zero terminator, built once at the first take (so before
+// call rp_live.cpp:583 / :741 / :2091 use), UTF-16BE with its zero terminator, built once at the first take (so before
 // the first push), never freed. 0 when no block could be had: then no failure action is taken.
 constexpr uint32_t kTextUnits = uint32_t(sizeof(ui::kFailureText) / sizeof(char16_t));  // the terminator included
 uint32_t FailureText() {
