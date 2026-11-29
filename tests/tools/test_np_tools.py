@@ -1901,7 +1901,7 @@ def test_run_check_bat_preflight(root):
     shutil.copy(ps1, os.path.join(accent_bundle, "run_one.ps1"))
     code, text = ps_check(os.path.join(accent_bundle, "run_one.ps1"), game, exe)
     check(code == 1 and "plain" in text, f"run_one.ps1 -Check, a non-ASCII bundle folder: exit {code}\n{text}")
-    # the setup start refuses a bundle folder with such a letter too (the game decodes --user_data_root in the ANSI code page)
+    # the setup start refuses a bundle folder with such a letter too (its batch files read names in the console code page)
     p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", os.path.join(accent_bundle, "run_one.ps1"), "-Setup",
                         "-Exe", exe, "-UserData", os.path.join(accent_bundle, "setup_ud")], capture_output=True, timeout=120)
     setup_text = (p.stdout + p.stderr).decode("oem", errors="replace")
@@ -2129,7 +2129,7 @@ def test_find_game(root):
     check(code == 1 and res is None and "has no default.xex" in text, f"find_game, the saved folder has no default.xex: exit {code}\n{text}")
     code, text, res = find("stale", f"x = 1\n", stale="C:\\stale\\folder\r\n")
     check(code == 1 and res is None, f"find_game, a failed search removes an older result: exit {code}, result {res!r}")
-    # Fix round 2, N1: a saved folder with a letter that is not plain ASCII (the setup accepts any ANSI-code-page path; "e with
+    # Fix round 2, N1: a saved folder with a letter that is not plain ASCII (the setup accepts any path; "e with
     # diaeresis" is one): exit 2, the folder named correctly in the message, and NOTHING written to the result file that
     # run_check.bat reads with `set /p` (which would read it in the wrong code page). A folder without default.xex is exit 1.
     accent = os.path.join(root, "g \u00eb folder")
@@ -2194,7 +2194,7 @@ def test_get_game_files_second_run(root):
 
 
 def test_get_game_files_special_letters(root):
-    # Fix round 2, N1: the setup accepts any folder the ANSI code page can write ("e with diaeresis" is one), this test does not.
+    # Fix round 2, N1: the setup accepts any folder ("e with diaeresis" in one), this test does not.
     # The saved folder is named correctly (no garbled letters), nothing reads it in the wrong code page (game_path.txt is never
     # written), the setup is made to appear again (the line is removed from the toml), and run_check.bat says the same.
     b = setup_bundle(root)

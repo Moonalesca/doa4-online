@@ -355,7 +355,9 @@ static void TestGameTab() {
 // Names no ANSI code page holds. Until sdk-u8 the SDK turned the game folder
 // into ANSI text while it started and threw on these (final review I2), so the
 // game refused them; the SDK now reads its roots as UTF-8 and the refusal is
-// gone (ledger U20). The wrong version these rows exclude is the old gate.
+// gone (ledger U20). The CheckFolder and ChooseUserData rows fail on the old
+// gate; the ChooseStartPath rows only guard against a gate inside that function
+// (the old one was passed in by its caller, a parameter that no longer exists).
 static const fs::path kEmoji = fs::path(u8"DOA4 \U0001F600");  // in no ANSI code page
 static const fs::path kNihon = fs::path(u8"\u65e5\u672c");    // not in 1252
 
