@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <ctime>
@@ -462,12 +463,42 @@ std::string ProgressText(const Progress& p) {
   if (p.phase == "templates") return "Preparing the DOA4 template files";
   if (p.phase == "converting") {
     if (p.total <= 0) return "Converting";
-    return "Converting: " + std::to_string(p.done) + " of " + std::to_string(p.total) + " jobs done";
+    std::string text = "Converting: " + std::to_string(p.done) + " of " + std::to_string(p.total) + " jobs done";
+    if (p.eta_s >= 0) text += " (" + EtaText(p.eta_s) + ")";
+    return text;
   }
   if (p.phase == "planning") return "Planning the outfits";
   if (p.phase == "writing") return "Writing the costumes";
   if (p.phase == "ready") return "Finishing";
   return "Working";
+}
+
+int EtaSeconds(int jobs, double elapsed_s, int left) {
+  if (left <= 0 || jobs < kEtaMinJobs || !(elapsed_s >= kEtaMinS)) return -1;  // also NaN and negative elapsed
+  const double s = std::ceil(elapsed_s / double(jobs) * double(left) - 1e-9);  // 1e-9: an exact product stays put
+  return s >= double(kEtaMaxS) ? kEtaMaxS : int(s);
+}
+
+int EtaFromSamples(const std::vector<EtaSample>& samples, int total) {
+  if (samples.empty()) return -1;
+  const EtaSample& now = samples.back();
+  for (size_t i = samples.size() - 1; i-- > 0;) {  // newest earlier first
+    const EtaSample& ref = samples[i];
+    if (now.t - ref.t >= kEtaWindowS && now.done - ref.done >= kEtaMinJobs)
+      return EtaSeconds(now.done - ref.done, now.t - ref.t, total - now.done);
+  }
+  return -1;
+}
+
+double SteadySeconds() {
+  return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+}
+
+std::string EtaText(int seconds) {
+  if (seconds < 60) return "less than a minute left";
+  if (seconds >= kEtaMaxS) return "more than 90 minutes left";  // EtaSeconds' cap: the true time may be far longer
+  const int minutes = (seconds + 30) / 60;
+  return "about " + std::to_string(minutes) + (minutes == 1 ? " minute left" : " minutes left");
 }
 
 double ProgressFraction(const Progress& p) {
@@ -632,6 +663,7 @@ void Flow::Back() {
   stage_ = Stage::kChoose;
   result_.reset();
   progress_ = {};
+  convert_samples_.clear();  // the time-left estimate starts again with the next converting step
 }
 
 void Flow::Finish(Result r) {
@@ -656,6 +688,7 @@ bool Flow::Start(const fs::path& game_root, const fs::path& user_data, const fs:
   refusal_.clear();
   result_.reset();
   progress_ = {};
+  convert_samples_.clear();  // the time-left estimate starts again with the next converting step
   cancel_sent_ = false;
   run_.reset();
   game_root_ = game_root;
@@ -750,6 +783,7 @@ void Flow::Launch() {
   run_ = run;
   stage_ = Stage::kRunning;  // before run_async: an inline run_async finishes the whole import in there
   progress_ = {};
+  convert_samples_.clear();  // the time-left estimate starts again with the next converting step
   fx_.run_async([run] { FlowBridge::Work(run); });
 }
 
@@ -789,8 +823,13 @@ bool Flow::Shutdown(std::chrono::milliseconds bound) {
 
 void Flow::OnProgress(const Run* run, const Progress& p) {
   if (stage_ != Stage::kRunning || run != run_.get()) return;
-  if (p.step != progress_.step || p.phase != progress_.phase) Log("phase " + ProgressText(p));
+  if (p.step != progress_.step || p.phase != progress_.phase) Log("phase " + ProgressText(p));  // p: no estimate
   progress_ = p;
+  progress_.eta_s = -1;
+  if (p.step == Progress::Step::kImporter && p.phase == "converting" && p.total > 0) {
+    convert_samples_.push_back({fx_.now_s ? fx_.now_s() : SteadySeconds(), p.done});
+    progress_.eta_s = EtaFromSamples(convert_samples_, p.total);
+  }
 }
 
 void Flow::OnResult(const Run* run, Result r) {

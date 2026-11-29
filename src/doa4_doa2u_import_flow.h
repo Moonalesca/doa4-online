@@ -108,6 +108,14 @@ struct Progress {
   std::string phase;
   int done = 0, total = 0;
   uint64_t disc_done = 0, disc_total = 0;
+  // Converting only: the Flow's estimate of the seconds left (EtaFromSamples); -1 = none shown. The worker never sets
+  // it, and SameProgress ignores it.
+  int eta_s = -1;
+};
+// One converting snapshot as the Flow saw it, for the time-left estimate: when (now_s) and how many jobs were done.
+struct EtaSample {
+  double t = 0.0;
+  int done = 0;
 };
 
 // ---- The child process, as the flow sees it -------------------------------------------------------------------------
@@ -167,6 +175,7 @@ struct Effects {
   std::function<std::optional<uint64_t>(const std::filesystem::path&)> free_bytes;
   std::function<std::string()> stamp;          // the log name's stamp; empty: local "%Y%m%d-%H%M%S"
   std::function<void(const std::string&)> log;  // UI thread only
+  std::function<double()> now_s;  // seconds on a steady clock, for the time-left estimate (UI thread); empty: SteadySeconds
   bool windows = kWindows;  // false: Start ends in kUnsupported (a test seam on Windows)
   int poll_ms = 250;        // the worker's log read interval (spec 4.2)
 };
@@ -233,6 +242,7 @@ class Flow {
   std::filesystem::path source_, last_dir_, game_root_, user_data_, exe_folder_;
   bool image_ = false;
   Progress progress_;
+  std::vector<EtaSample> convert_samples_;  // this run's converting snapshots with a total (cleared with progress_)
   std::optional<Result> result_;
   std::string refusal_;
   std::shared_ptr<Run> run_;
@@ -262,7 +272,26 @@ Outcome OutcomeForRefusal(std::string_view code);
 // The result screen's lines for `r`, `user_data` naming the folder in kNoSpace / kReady. kReady ends with kRestartLine
 // in every place (plan-check N12: no restart latch, spec 11.1); kFailed ends with "Log: <path>" when a log exists.
 std::vector<std::string> ResultLinesFor(const Result& r, const std::filesystem::path& user_data);
-std::string ProgressText(const Progress& p);   // "Converting: 37 of 512 jobs done" and the others (flow.cpp)
+std::string ProgressText(const Progress& p);   // "Converting: 37 of 512 jobs done" and the others (flow.cpp);
+                                               // with eta_s >= 0: "Converting: 37 of 512 jobs done (about 8 minutes left)"
+// The time-left estimate for the converting step: `jobs` jobs finished in `elapsed_s` seconds, `left` jobs to go. The
+// average over those jobs times `left`, rounded up, at most kEtaMaxS. -1 (none) below kEtaMinJobs jobs or kEtaMinS
+// seconds, when left <= 0, or when elapsed_s is negative.
+inline constexpr int kEtaMinJobs = 5;
+inline constexpr double kEtaMinS = 5.0;
+inline constexpr double kEtaWindowS = 60.0;
+inline constexpr int kEtaMaxS = 99 * 60;
+int EtaSeconds(int jobs, double elapsed_s, int left);
+// The estimate from a run's snapshots, oldest first; the last one is now. The rate comes from the newest earlier
+// snapshot that is at least kEtaWindowS older than now with at least kEtaMinJobs jobs done since (EtaSeconds over that
+// span). So a burst of jobs reused from an earlier import (a resumed or repeated import finishes those in moments)
+// drops out of the estimate a minute after it, instead of shortening it for the rest of the run. -1 while no snapshot
+// qualifies (the first minute of the step).
+int EtaFromSamples(const std::vector<EtaSample>& samples, int total);
+double SteadySeconds();  // std::chrono::steady_clock now, in seconds (> 0): now_s when Effects leaves it empty
+// "less than a minute left" below 60 s; "more than 90 minutes left" at kEtaMaxS (the cap); else "about N minute(s)
+// left", N = seconds / 60 rounded to the nearest (>= 1).
+std::string EtaText(int seconds);
 double ProgressFraction(const Progress& p);    // 0..1 for the bar
 std::string FormatMB(uint64_t bytes);          // suits_import::FormatMB's rule: ceil(bytes / 2^20), "<n> MB"
 std::string_view OutcomeName(Outcome outcome);  // "kReady"

@@ -189,6 +189,12 @@ struct Fake {
   std::mutex posts_mutex;
   std::deque<std::function<void()>> posts;
   int run_asyncs = 0;
+  // the clock (now_s): each read takes the front of times while it has any, else returns t and moves t on by step;
+  // reads counts them
+  std::deque<double> times;
+  double t = 1000.0, step = 60.0;
+  int reads = 0;
+  std::function<void()> after_post;  // inline posts only: called after each one ran
 
   ~Fake() {
     job->release = true;
@@ -276,7 +282,19 @@ struct Fake {
         posts.push_back(std::move(fn));
       } else {
         fn();
+        if (after_post) after_post();
       }
+    };
+    e.now_s = [this] {
+      ++reads;
+      if (!times.empty()) {
+        const double x = times.front();
+        times.pop_front();
+        return x;
+      }
+      const double r = t;
+      t += step;
+      return r;
     };
     e.save_pending = [this](bool p) {
       pending_calls.push_back(p);
@@ -586,6 +604,17 @@ static void TestProgressText() {
   CHECK(ProgressText(p) == "Converting: 37 of 512 jobs done");
   CHECK(!Has(ProgressText(p), "costume"));  // total counts jobs (Task 1 concern 5)
   CHECK(ProgressFraction(p) == 37.0 / 512.0);
+  p.eta_s = 475;
+  CHECK(ProgressText(p) == "Converting: 37 of 512 jobs done (about 8 minutes left)");
+  p.eta_s = 0;
+  CHECK(ProgressText(p) == "Converting: 37 of 512 jobs done (less than a minute left)");
+  p.eta_s = -1;
+  CHECK(ProgressText(p) == "Converting: 37 of 512 jobs done");
+  p.eta_s = 475;
+  p.phase = "writing";
+  CHECK(ProgressText(p) == "Writing the costumes");  // the estimate belongs to converting only
+  p.phase = "converting";
+  p.eta_s = -1;
   p.total = 0;
   p.done = 0;
   CHECK(ProgressText(p) == "Converting");
@@ -594,6 +623,144 @@ static void TestProgressText() {
   CHECK(ProgressFraction(p) == 1.0);
   p.phase = "checking";
   CHECK(ProgressFraction(p) == 0.0);
+}
+
+static void TestEta() {
+  g_row = "eta";
+  // EtaText: below 60 s, then whole minutes rounded to the nearest, singular at 1
+  CHECK(EtaText(0) == "less than a minute left");
+  CHECK(EtaText(59) == "less than a minute left");
+  CHECK(EtaText(60) == "about 1 minute left");
+  CHECK(EtaText(89) == "about 1 minute left");
+  CHECK(EtaText(90) == "about 2 minutes left");
+  CHECK(EtaText(149) == "about 2 minutes left");
+  CHECK(EtaText(kEtaMaxS - 1) == "about 99 minutes left");
+  CHECK(EtaText(kEtaMaxS) == "more than 90 minutes left");  // the cap: the true time may be far longer
+  // EtaSeconds: the average so far times the jobs left, rounded up
+  CHECK(EtaSeconds(5, 60.0, 15) == 180);    // 12 s a job
+  CHECK(EtaSeconds(10, 25.0, 246) == 615);  // 2.5 s a job (the measured full import: 635 s for 256)
+  CHECK(EtaSeconds(6, 10.0, 1) == 2);       // 1.67 s rounds up, never down to 1
+  CHECK(EtaSeconds(7, 10.0, 7) == 10);      // exact: no extra second from the round-up
+  CHECK(EtaSeconds(5, 11.0, 25) == 55);     // 11 / 5 * 25 is 55.00000000000001 in doubles: still 55
+  // the bars: kEtaMinJobs jobs and kEtaMinS seconds, each on its own edge
+  CHECK(EtaSeconds(kEtaMinJobs - 1, 40.0, 10) == -1);
+  CHECK(EtaSeconds(kEtaMinJobs, 50.0, 10) == 100);
+  CHECK(EtaSeconds(100, kEtaMinS - 0.01, 100) == -1);
+  CHECK(EtaSeconds(100, kEtaMinS, 100) == 5);
+  // nothing left, a clock that went back, the cap
+  CHECK(EtaSeconds(10, 30.0, 0) == -1);
+  CHECK(EtaSeconds(10, 30.0, -3) == -1);
+  CHECK(EtaSeconds(10, -30.0, 5) == -1);
+  CHECK(EtaSeconds(5, 3000.0, 1000) == kEtaMaxS);  // 600000 s
+  CHECK(EtaSeconds(5, 1e300, 1000000) == kEtaMaxS);  // no int overflow
+  // EtaFromSamples: the newest earlier snapshot at least kEtaWindowS older with at least kEtaMinJobs jobs since
+  using V = std::vector<EtaSample>;
+  CHECK(EtaFromSamples(V{}, 20) == -1);
+  CHECK(EtaFromSamples(V{{100.0, 3}}, 20) == -1);
+  CHECK(EtaFromSamples(V{{100.0, 0}, {160.0, 5}}, 20) == 180);                // 12 s a job, 15 left
+  CHECK(EtaFromSamples(V{{100.0, 0}, {159.99, 5}}, 20) == -1);               // under the window
+  CHECK(EtaFromSamples(V{{100.0, 1}, {160.0, 5}}, 20) == -1);                // 4 jobs
+  CHECK(EtaFromSamples(V{{0.0, 0}, {100.0, 10}, {160.0, 15}}, 20) == 60);    // the newest that qualifies (not 0.0)
+  CHECK(EtaFromSamples(V{{0.0, 0}, {100.0, 12}, {160.0, 15}}, 20) == 54);    // 100.0 has 3 jobs since: 0.0 (32/3 s)
+  CHECK(EtaFromSamples(V{{0.0, 0}, {200.0, 10}, {160.0, 15}}, 20) == 54);    // a later stamp than now is skipped
+  CHECK(EtaFromSamples(V{{100.0, 0}, {160.0, 20}}, 20) == -1);               // nothing left
+  // SteadySeconds: the game's clock (Effects::now_s is empty there)
+  const double a = SteadySeconds(), b = SteadySeconds();
+  CHECK(a > 0.0 && b >= a);
+}
+
+// The converting step over 20 jobs, one @progress a poll (so each is its own post). The fake clock moves 60 s at each
+// read, and the flow reads it once per converting snapshot with a total.
+static const std::vector<std::string> kEtaChunks = {
+    "@phase checking\n", "@phase converting\n", "@progress 0 20\n", "@progress 3 20\n", "@progress 5 20\n",
+    "@progress 10 20\n", "@progress 20 20\n",
+    "@phase planning\n@phase writing\n@phase ready\n@result ready C:/ud/r.json\n"};
+
+// What the flow showed after each post, as (done, eta_s, text), progress changes only.
+struct Shown {
+  int done, eta;
+  std::string text;
+};
+static std::vector<Shown> RunEta(Fake& f, Flow& flow, const Env& e) {
+  std::vector<Shown> seen;
+  f.after_post = [&] {
+    const Progress& p = flow.progress();
+    if (p.phase != "converting" || p.total == 0) return;
+    if (!seen.empty() && seen.back().done == p.done) return;
+    seen.push_back({p.done, p.eta_s, ProgressText(p)});
+  };
+  // each run's log starts empty: the stamp is fixed, so a later run would otherwise tail the earlier run's lines too
+  std::error_code ec;
+  fs::remove(LogOf(e), ec);
+  CHECK(!fs::exists(LogOf(e)));
+  CHECK(flow.Start(e.game, e.ud, e.exe));
+  CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
+  f.after_post = nullptr;
+  return seen;
+}
+
+static void TestEtaFlow() {
+  g_row = "eta_flow";
+  Env e = MakeEnv("eta");
+  Fake f;
+  f.chunks = kEtaChunks;
+  f.folders.push_back(e.src);
+  Flow flow(f.Make());
+  flow.ChooseFolder();
+  // run 1 (the clock reads 1000, 1060, ...): 0 of 20 at 1000; 3 at 1060 (3 jobs since 1000); 5 at 1120 (from 1000:
+  // 24 s a job, 15 left = 360 s); 10 at 1180 (from 1120: 12 s a job, 10 left = 120 s); 20 at 1240 (nothing left)
+  std::vector<Shown> s = RunEta(f, flow, e);
+  CHECK(s.size() == 5);
+  if (s.size() == 5) {
+    CHECK(s[0].done == 0 && s[0].eta == -1);
+    CHECK(s[1].done == 3 && s[1].eta == -1);
+    CHECK(s[2].done == 5 && s[2].eta == 360);
+    CHECK(s[2].text == "Converting: 5 of 20 jobs done (about 6 minutes left)");
+    CHECK(s[3].done == 10 && s[3].eta == 120);
+    CHECK(s[3].text == "Converting: 10 of 20 jobs done (about 2 minutes left)");
+    CHECK(s[4].done == 20 && s[4].eta == -1);
+    CHECK(s[4].text == "Converting: 20 of 20 jobs done");
+  }
+  CHECK(f.reads == 5);  // one read per converting snapshot with a total, none elsewhere
+  // run 2 after Back (the clock runs on: 1300, 1360, ...): the same estimates
+  flow.Back();
+  s = RunEta(f, flow, e);
+  CHECK(s.size() == 5);
+  if (s.size() == 5) {
+    CHECK(s[2].done == 5 && s[2].eta == 360);
+    CHECK(s[3].done == 10 && s[3].eta == 120);
+  }
+  // run 3: the step's first snapshot already has 8 jobs done. 13 at 2030 is under a minute after this run's first
+  // snapshot: no estimate, although run 2's snapshots (5 jobs at 1420) are older (they must be gone); 18 at 2090:
+  // from 2030, 12 s a job, 2 left
+  flow.Back();
+  f.chunks = {"@phase converting\n@progress 8 20\n", "@progress 13 20\n", "@progress 18 20\n",
+              "@result ready C:/ud/r.json\n"};
+  f.times = {2000.0, 2030.0, 2090.0};
+  s = RunEta(f, flow, e);
+  CHECK(s.size() == 3);
+  if (s.size() == 3) {
+    CHECK(s[0].done == 8 && s[0].eta == -1);
+    CHECK(s[1].done == 13 && s[1].eta == -1);
+    CHECK(s[2].done == 18 && s[2].eta == 24);
+  }
+  // run 4, a resumed import: 20 of 40 jobs are reused and finish within a second, then real jobs at about 5-12 s
+  // each. 25 at 5061: from 5001 (the end of the burst), 12 s a job, 15 left = 180 s (from the step's start it would
+  // be 37 s); 30 at 5075: from 5001, 7.4 s a job, 10 left = 74 s; 35 at 5100: from 5030, 70 s for 13 jobs, 5 left
+  // = 27 s
+  flow.Back();
+  f.chunks = {"@phase converting\n@progress 0 40\n", "@progress 10 40\n", "@progress 20 40\n", "@progress 22 40\n",
+              "@progress 25 40\n", "@progress 30 40\n", "@progress 35 40\n", "@result ready C:/ud/r.json\n"};
+  f.times = {5000.0, 5000.5, 5001.0, 5030.0, 5061.0, 5075.0, 5100.0};
+  s = RunEta(f, flow, e);
+  CHECK(s.size() == 7);
+  if (s.size() == 7) {
+    for (int i = 0; i < 4; ++i) CHECK(s[i].eta == -1);
+    CHECK(s[4].done == 25 && s[4].eta == 180);
+    CHECK(s[5].done == 30 && s[5].eta == 74);
+    CHECK(s[6].done == 35 && s[6].eta == 27);
+  }
+  CHECK(f.times.empty());
 }
 
 static void TestLibraryVersion() {
@@ -1640,7 +1807,9 @@ int main() {
   TestJudgeChild();
   TestResultLines();
   TestProgressText();
+  TestEta();
   TestLibraryVersion();
+  TestEtaFlow();
   TestBuildRequest();
   TestReadyFromFolder();
   TestTailsLogPath();
