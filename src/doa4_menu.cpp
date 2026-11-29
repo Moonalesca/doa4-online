@@ -320,11 +320,108 @@ hotkeys::RowRef WidestLabelRow() {
 MenuDialog::MenuDialog(rex::ui::ImGuiDrawer* drawer, MenuHost host)
     : rex::ui::ImGuiDialog(drawer), host_(std::move(host)) {
   host_.window->AddInputListener(this, kInputZOrder);
+  // HK12: ImGui's gamepad navigation while a menu exists (the menu feeds the events itself, DrivePad).
+  ImGuiIO& io = GetIO();
+  io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+  io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+  if (host_.opened_by_pad && *host_.opened_by_pad >= 0 && *host_.opened_by_pad < 4) {
+    drive_slot_ = *host_.opened_by_pad;  // A2
+    slot_ = *host_.opened_by_pad;        // A5: the remap table listens on the pad in the player's hand
+  }
 }
 
 MenuDialog::~MenuDialog() {
   *alive_ = false;
+  ImGuiIO& io = GetIO();
+  FeedNav(io, nav_feed_.Stop());  // no key left down in ImGui (applied at its next frame)
+  io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
+  io.BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
   host_.window->RemoveInputListener(this);
+}
+
+void MenuDialog::FeedNav(ImGuiIO& io, const std::vector<pad_menu::NavEvent>& events) {
+  for (const pad_menu::NavEvent& e : events) {
+    ImGuiKey key = ImGuiKey_None;
+    switch (e.key) {
+      case pad_menu::Nav::kActivate: key = ImGuiKey_GamepadFaceDown; break;  // A (Cross on PlayStation pads, SDL)
+      case pad_menu::Nav::kCancel: key = ImGuiKey_GamepadFaceRight; break;   // B (Circle)
+      case pad_menu::Nav::kUp: key = ImGuiKey_GamepadDpadUp; break;
+      case pad_menu::Nav::kDown: key = ImGuiKey_GamepadDpadDown; break;
+      case pad_menu::Nav::kLeft: key = ImGuiKey_GamepadDpadLeft; break;
+      case pad_menu::Nav::kRight: key = ImGuiKey_GamepadDpadRight; break;
+    }
+    io.AddKeyEvent(key, e.down);
+  }
+}
+
+bool MenuDialog::TabItem(const char* label, int index, bool steer_focus) {
+  const ImGuiTabItemFlags flags = select_tab_ == index ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+  // A4: the window's first-frame highlight goes to the first item that is a default-focus candidate; the tab buttons
+  // (and Quit Game) are taken out for that frame so it lands on the first control of the tab shown.
+  if (steer_focus) ImGui::PushItemFlag(ImGuiItemFlags_NoNavDefaultFocus, true);
+  const bool open = ImGui::BeginTabItem(label, nullptr, flags);
+  if (steer_focus) ImGui::PopItemFlag();
+  if (open) current_tab_ = index;
+  return open;
+}
+
+void MenuDialog::DrivePad(ImGuiIO& io) {
+  namespace pm = doa4::pad_menu;
+  rex::input::InputSystem* input = host_.input ? host_.input() : nullptr;
+  if (!input) return;
+  const auto sample = [](const rex::input::X_INPUT_GAMEPAD& g) {
+    return pm::PadSample{uint16_t(g.buttons), int16_t(g.thumb_lx), int16_t(g.thumb_ly)};
+  };
+  // A press on a pad that begins from no menu key down (A, B, a direction, LB, RB).
+  const auto menu_key_down = [](const pm::PadSample& s) {
+    return pm::AnyNavKeyDown(s) || (s.buttons & (pm::kLB | pm::kRB)) != 0;
+  };
+  if (!drive_slot_) {  // opened by Escape: the first pad pressed in this opening drives it (A2)
+    for (int slot = 0; slot < 4 && !drive_slot_; ++slot) {
+      rex::input::X_INPUT_STATE raw{};
+      const X_RESULT r = input->GetRawState(uint32_t(slot), &raw);
+      if (r == X_ERROR_BUSY) continue;
+      if (r != X_ERROR_SUCCESS) {
+        claim_seen_[slot] = false;
+        continue;
+      }
+      const pm::PadSample s = sample(raw.gamepad);
+      if (claim_seen_[slot] && menu_key_down(s) && !menu_key_down(claim_last_[slot])) {
+        drive_slot_ = slot;
+        // TabStep's prev is the sample before the press (no LB / RB in it), so an LB / RB that claimed steps a tab
+        drive_last_buttons_ = claim_last_[slot].buttons;
+        drive_has_last_ = true;
+      }
+      claim_last_[slot] = s;
+      claim_seen_[slot] = true;
+    }
+    if (!drive_slot_) return;  // the claiming press is read again below and fed like any other
+  }
+  rex::input::X_INPUT_STATE raw{};
+  const X_RESULT r = input->GetRawState(uint32_t(*drive_slot_), &raw);
+  if (r == X_ERROR_BUSY) return;  // keep the last state
+  if (r != X_ERROR_SUCCESS) {     // HK46: the driving pad is gone: its keys go up
+    FeedNav(io, nav_feed_.Stop());
+    drive_has_last_ = false;
+    return;
+  }
+  const pm::PadSample s = sample(raw.gamepad);
+  const bool listening = listen_ == Listen::kPad;
+  const bool listen_ended = pad_listen_was_on_ && !listening;  // assigned or cancelled since the last frame
+  pad_listen_was_on_ = listening;
+  const uint16_t prev = drive_has_last_ ? drive_last_buttons_ : s.buttons;
+  drive_last_buttons_ = s.buttons;
+  drive_has_last_ = true;
+  if (listening) {  // the next press is the binding: nothing reaches the menu
+    FeedNav(io, nav_feed_.Stop());
+    return;
+  }
+  if (listen_ended) nav_hold_ = true;  // HK45: the assigned button may still be held
+  if (nav_hold_ && !pm::AnyNavKeyDown(s)) nav_hold_ = false;
+  if (!nav_hold_) FeedNav(io, nav_feed_.Step(s));  // NavFeed was stopped by the listen: it starts from nothing
+  // LB / RB (never fed to ImGui, old C4); not on the frame a listen ended (an LB / RB just assigned is still down)
+  if (listen_ended) return;
+  if (const int step = pm::TabStep(prev, s.buttons)) select_tab_ = pm::NextTab(current_tab_, kTabCount, step);
 }
 
 std::function<void(std::function<void()>)> MenuDialog::GuardedDefer() {
@@ -450,6 +547,12 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
       last_w_ = ImGui::GetWindowSize().x;
       last_min_w_ = width;
     }
+    // A4 (Hotkeys Task 8): an opening by pad highlights the first control of the tab shown. The window's first frame
+    // asks ImGui for its default highlight (it takes the first default-focus candidate); Quit Game and the tab buttons are
+    // no candidates on that frame. The highlight is shown for the first frames (ImGui shows it only after a nav input).
+    const bool by_pad = host_.opened_by_pad.has_value();
+    const bool steer_focus = by_pad && frames_drawn_ == 1;
+    if (by_pad && frames_drawn_ <= 2) ImGui::SetNavCursorVisible(true);
     // Quit Game (the user, 2026-11-11): a red button at the top right that closes the game, the same way as closing its
     // window (the Restart buttons' path), in or out of an online session.
     const float quit_w = ImGui::CalcTextSize("Quit Game").x + ImGui::GetStyle().FramePadding.x * 2;
@@ -458,37 +561,41 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.15f, 0.15f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.55f, 0.05f, 0.05f, 1.00f));
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.00f, 1.00f, 1.00f, 1.00f));
+    if (steer_focus) ImGui::PushItemFlag(ImGuiItemFlags_NoNavDefaultFocus, true);
     if (ImGui::Button("Quit Game")) {
       REXLOG_INFO("[doa4][menu] Quit Game pressed: closing the game");
       rex::ui::Window* window = host_.window;
       host_.defer([window] { window->RequestClose(); });
     }
+    if (steer_focus) ImGui::PopItemFlag();
     ImGui::PopStyleColor(4);
     if (ImGui::BeginTabBar("tabs")) {
-      if (ImGui::BeginTabItem("Game")) {
+      // TabItem: an LB / RB step's tab gets ImGuiTabItemFlags_SetSelected (old C4); the indexes are kTabCount's order.
+      if (TabItem("Game", 0, steer_focus)) {
         DrawGameTab();
         ImGui::EndTabItem();
       }
-      if (ImGui::BeginTabItem("Controls")) {
+      if (TabItem("Controls", 1, steer_focus)) {
         DrawControlsTab();
         ImGui::EndTabItem();
       } else if (listen_ != Listen::kNone) {
         listen_ = Listen::kNone;  // left the tab while a row was listening
       }
-      if (ImGui::BeginTabItem("Photo")) {
+      if (TabItem("Photo", 2, steer_focus)) {
         DrawPhotoTab();
         ImGui::EndTabItem();
       }
-      if (ImGui::BeginTabItem("Extras")) {
+      if (TabItem("Extras", 3, steer_focus)) {
         DrawExtrasTab();
         ImGui::EndTabItem();
       }
-      if (ImGui::BeginTabItem("Online")) {
+      if (TabItem("Online", 4, steer_focus)) {
         DrawOnlineTab();
         ImGui::EndTabItem();
       }
       ImGui::EndTabBar();
     }
+    select_tab_.reset();  // given to its tab this frame (ImGui shows it from the next)
     if (!status_.empty()) {
       ImGui::Separator();
       ImGui::TextColored(kErrorColor, "%s", status_.c_str());
@@ -501,6 +608,7 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
   }
   ImGui::End();
   ImGui::PopFont();
+  DrivePad(io);  // after the tab bar: the tab shown this frame is known; its events apply at the next frame (HK12)
 }
 
 // Task 12 fix round 2: the widest row any tab draws without wrapping, measured with the font in use (ImGui sizes a
@@ -944,7 +1052,11 @@ void MenuDialog::DrawKeyboardSection() {
       std::string key = rex::cvar::Query<std::string>(kKeyRows[row].cvar);
       std::string text = listening ? kKeyListenText
                                    : (key.empty() ? "(none)" : key);
-      if (ImGui::Button(text.c_str(), ImVec2(-FLT_MIN, 0.0f)) && !listening) {
+      // P1.C4: the pad's navigation skips the key buttons (a key is pressed on the keyboard); the mouse still clicks
+      ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+      const bool clicked = ImGui::Button(text.c_str(), ImVec2(-FLT_MIN, 0.0f));
+      ImGui::PopItemFlag();
+      if (clicked && !listening) {
         listen_ = Listen::kKey;
         listen_row_ = row;
       }
@@ -977,7 +1089,10 @@ void MenuDialog::DrawHotkeysSection() {
       const std::string text = listening ? kHotkeyListenText : (key.empty() ? "(none)" : key);
       // Every key button leaves room for Clear, so the column lines up (the menu row draws none: it cannot be cleared).
       const float key_w = std::max(1.0f, ImGui::GetContentRegionAvail().x - clear_w - style.ItemSpacing.x);
-      if (ImGui::Button(text.c_str(), ImVec2(key_w, 0.0f)) && !listening) {
+      ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);  // P1.C4, as the Keyboard table's; Clear stays reachable
+      const bool clicked = ImGui::Button(text.c_str(), ImVec2(key_w, 0.0f));
+      ImGui::PopItemFlag();
+      if (clicked && !listening) {
         listen_ = Listen::kHotkey;
         listen_row_ = row;
       }

@@ -69,4 +69,62 @@ int NextTab(int current, int count, int delta) {
   return ((current + delta) % count + count) % count;
 }
 
+// HK45: the same key rules as NavFeed (Keys).
+bool AnyNavKeyDown(const PadSample& s) { return Keys(s) != 0; }
+
+namespace {
+
+// A field of decimal digits only (no sign, no space), within int32_t.
+std::optional<int32_t> Digits(std::string_view t) {
+  if (t.empty()) return std::nullopt;
+  int64_t v = 0;
+  for (const char c : t) {
+    if (c < '0' || c > '9') return std::nullopt;
+    v = v * 10 + (c - '0');
+    if (v > INT32_MAX) return std::nullopt;
+  }
+  return static_cast<int32_t>(v);
+}
+
+}  // namespace
+
+std::optional<TestGuide> ParseTestGuide(std::string_view text) {
+  int32_t v[4] = {};
+  for (int i = 0; i < 4; ++i) {
+    const size_t comma = text.find(',');
+    if ((i < 3) == (comma == std::string_view::npos)) return std::nullopt;  // three commas, no fourth
+    const std::optional<int32_t> d = Digits(text.substr(0, comma));
+    if (!d) return std::nullopt;
+    v[i] = *d;
+    text = i < 3 ? text.substr(comma + 1) : std::string_view();
+  }
+  if (v[1] <= 0 || v[3] <= 0) return std::nullopt;
+  return TestGuide{v[0], v[1], v[2], v[3]};
+}
+
+TestGuideStep TestGuideSchedule::Step(int32_t frame) {
+  TestGuideStep out;
+  const int64_t f = frame, a = g_.inject_at, end = a + int64_t(g_.inject_for);
+  if (phase_ == Phase::kBefore) {
+    if (f >= end) {
+      phase_ = Phase::kDone;  // jumped from below a past the whole window: neither
+    } else if (f >= a) {
+      phase_ = Phase::kOn;
+      out.inject = Inject::kOn;
+    }
+  } else if (phase_ == Phase::kOn && f >= end) {
+    phase_ = Phase::kDone;
+    out.inject = Inject::kOff;
+  }
+  const int64_t o = g_.toggle_at, o2 = o + int64_t(g_.toggle_after);
+  if (toggles_ == 0 && f >= o) {
+    toggles_ = 1;
+    out.toggle = true;
+  } else if (toggles_ == 1 && f >= o2) {
+    toggles_ = 2;
+    out.toggle = true;
+  }
+  return out;
+}
+
 }  // namespace doa4::pad_menu

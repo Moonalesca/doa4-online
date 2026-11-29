@@ -526,6 +526,45 @@ static void start_takes_return_hk31() {
   CHECK(!StartTakesReturn("F1", "Space"));
 }
 
+// HK49: `<bind name>@<frame>` items, comma-separated (plan run P2 / amendment S10 press one bind twice).
+static void parse_test_hotkey_hk49() {
+  Group("parse_test_hotkey_hk49");
+  using V = std::vector<HotkeyPress>;
+  CHECK(ParseTestHotkey("bind_doa4_fullscreen@1200") == std::optional<V>(V{{"bind_doa4_fullscreen", 1200}}));
+  CHECK(ParseTestHotkey("bind_doa4_fullscreen@1200,bind_doa4_fullscreen@1260") ==
+        std::optional<V>(V{{"bind_doa4_fullscreen", 1200}, {"bind_doa4_fullscreen", 1260}}));
+  CHECK(ParseTestHotkey("bind_doa4_fps@0,bind_doa4_menu@7") ==
+        std::optional<V>(V{{"bind_doa4_fps", 0}, {"bind_doa4_menu", 7}}));
+  CHECK(ParseTestHotkey("x@2147483647") == std::optional<V>(V{{"x", 2147483647}}));
+  // an unknown name parses: the app refuses it by name
+  CHECK(ParseTestHotkey("bind_settings@5") == std::optional<V>(V{{"bind_settings", 5}}));
+  for (const char* bad : {"", "bind_doa4_fps", "@5", "bind_doa4_fps@", "bind_doa4_fps@-1", "bind_doa4_fps@+1",
+                          "bind_doa4_fps@ 1", "bind_doa4_fps @1", "bind_doa4_fps@1 ", "bind_doa4_fps@1.5",
+                          "a@b@1", "bind_doa4_fps@1,", ",bind_doa4_fps@1", "bind_doa4_fps@1,,x@2",
+                          "bind_doa4_fps@2147483648", "bind_doa4_fps@0x10"}) {
+    if (ParseTestHotkey(bad)) std::printf("  accepted: \"%s\"\n", bad);
+    CHECK(!ParseTestHotkey(bad));
+  }
+}
+
+// Amendment B2: the quoted form writes a TOML string and sets the cvar without the quotes.
+static void parse_test_menu_save_b2() {
+  Group("parse_test_menu_save_b2");
+  using M = std::optional<MenuSaveSwitch>;
+  CHECK(ParseTestMenuSave("keybind_a=\"F2\"") == M(MenuSaveSwitch{"keybind_a", "F2", "\"F2\""}));
+  CHECK(ParseTestMenuSave("keybind_a=F2") == M(MenuSaveSwitch{"keybind_a", "F2", "F2"}));
+  CHECK(ParseTestMenuSave("mnk_mode=true") == M(MenuSaveSwitch{"mnk_mode", "true", "true"}));
+  CHECK(ParseTestMenuSave("pad_remap_p1=\"\"") == M(MenuSaveSwitch{"pad_remap_p1", "", "\"\""}));
+  CHECK(ParseTestMenuSave("x=") == M(MenuSaveSwitch{"x", "", ""}));  // unquoted, as before
+  CHECK(ParseTestMenuSave("x=a=b") == M(MenuSaveSwitch{"x", "a=b", "a=b"}));  // split at the first '='
+  CHECK(ParseTestMenuSave("x=\"a=b\"") == M(MenuSaveSwitch{"x", "a=b", "\"a=b\""}));
+  CHECK(ParseTestMenuSave("x=F2\"") == M(MenuSaveSwitch{"x", "F2\"", "F2\""}));  // not starting with '"': as given
+  for (const char* bad : {"", "keybind_a", "=F2", "=\"F2\"", "keybind_a=\"F2", "keybind_a=\"", "keybind_a=\"F2\" "}) {
+    if (ParseTestMenuSave(bad)) std::printf("  accepted: \"%s\"\n", bad);
+    CHECK(!ParseTestMenuSave(bad));
+  }
+}
+
 int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "-v") == 0) g_verbose = true;
@@ -553,6 +592,8 @@ int main(int argc, char** argv) {
   gate_swallows_hk35();
   menu_needs_key_text();
   start_takes_return_hk31();
+  parse_test_hotkey_hk49();
+  parse_test_menu_save_b2();
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

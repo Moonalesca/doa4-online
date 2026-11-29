@@ -4,6 +4,8 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
+#include <string_view>
 #include <vector>
 
 namespace doa4::pad_menu {
@@ -64,10 +66,47 @@ class NavFeed {
   PadSample last_{};  // the sample fed last; all zero (nothing down) before the first Step and after Stop
 };
 
+// HK45: whether `s` holds any key NavFeed feeds, by NavFeed's rules (A, B, the D-pad, the left stick strictly past
+// +-16384). LB, RB and Guide are not among them. After a pad listen ends, the menu keeps feeding stopped until a sample
+// where this is false, so the button just assigned is not also fed to the menu.
+bool AnyNavKeyDown(const PadSample& s);
+
 // LB / RB edges -> -1 / +1 (the caller selects that tab); never fed to ImGui (old C4). Both edges in one sample give 0;
 // a held button gives one step.
 int TabStep(uint16_t prev_buttons, uint16_t now_buttons);
 // HK10: wraps, for any delta and any current; count <= 0 gives 0.
 int NextTab(int current, int count, int delta);
+
+// The test switch DOA4_TEST_GUIDE=a,n,o,m (HK13, HK48): the Guide inject is on for session frames [a, a+n), and a
+// synthetic Guide edge on slot 0 comes at frames o and o+m.
+struct TestGuide {
+  int32_t inject_at = 0, inject_for = 0, toggle_at = 0, toggle_after = 0;
+};
+// Four decimal integers >= 0 separated by commas (digits only: no sign, no space), each within int32_t, with n > 0 and
+// m > 0, and nothing else; anything else is nullopt.
+std::optional<TestGuide> ParseTestGuide(std::string_view text);
+
+enum class Inject { kUnchanged, kOn, kOff };
+struct TestGuideStep {
+  Inject inject = Inject::kUnchanged;
+  bool toggle = false;
+};
+// HK47's crossing rule: the app steps it from a 16 ms poll, so frames jump or repeat between Steps, and an event fires
+// at the FIRST Step whose frame is >= its frame, once (equality is never needed).
+// - The inject goes on at the first Step with a <= frame < a+n, and off at the first Step with frame >= a+n after it was
+//   on. A Step that jumps from below a to >= a+n gives neither, and the inject never goes on afterwards.
+// - A toggle at the first Step with frame >= o and one at the first with frame >= o+m; at most one per Step (a jump
+//   past both gives the second at the next Step).
+class TestGuideSchedule {
+ public:
+  explicit TestGuideSchedule(const TestGuide& g) : g_(g) {}
+  TestGuideStep Step(int32_t frame);
+
+ private:
+  enum class Phase { kBefore, kOn, kDone };
+  TestGuide g_;
+  Phase phase_ = Phase::kBefore;
+  int toggles_ = 0;  // toggles given so far (0, 1 or 2)
+};
 
 }  // namespace doa4::pad_menu

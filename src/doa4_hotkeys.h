@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -122,6 +123,26 @@ bool GateSwallows(bool text_input_active, bool console_open, std::string_view co
 // Only when it is "Escape" and the menu's key, as resolved after the saved hotkeys are applied (`menu_key`), is
 // "Escape" too; otherwise Start stays as saved (a swap may have given Start the menu's old Escape).
 bool StartTakesReturn(std::string_view menu_key, std::string_view start_key);
+
+// The test switch DOA4_TEST_HOTKEY (HK13, HK49): a comma-separated list of `<bind name>@<session frame>` items, each a
+// non-empty name without '@' or ',' and a frame of decimal digits within int32_t. Anything else (an empty text or item,
+// no '@', two '@', a sign, a space) is nullopt. Whether a name is a bind the switch may press is the app's question.
+struct HotkeyPress {
+  std::string name;
+  int32_t frame = 0;
+  friend bool operator==(const HotkeyPress&, const HotkeyPress&) = default;
+};
+std::optional<std::vector<HotkeyPress>> ParseTestHotkey(std::string_view text);
+
+// The test switch DOA4_NP_TEST_MENU_SAVE=<name>=<value> (amendment B2): split at the first '='. A value starting with
+// '"' is a TOML string: it must end with a second '"' (at least two characters), goes to the toml as given and to the
+// cvar without the two quotes. Any other value goes to both as given (the unquoted form, unchanged for its callers).
+// No '=', an empty name, or a '"' value without its closing '"' is nullopt.
+struct MenuSaveSwitch {
+  std::string name, flag_value, toml_value;
+  friend bool operator==(const MenuSaveSwitch&, const MenuSaveSwitch&) = default;
+};
+std::optional<MenuSaveSwitch> ParseTestMenuSave(std::string_view text);
 
 // K1, Assign's refusal: "The menu needs a key: pick another key for <label>."
 std::string MenuNeedsKeyText(std::string_view label);

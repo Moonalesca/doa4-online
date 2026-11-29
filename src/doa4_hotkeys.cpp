@@ -272,6 +272,42 @@ bool StartTakesReturn(std::string_view menu_key, std::string_view start_key) {
   return menu_key == "Escape" && start_key == "Escape";
 }
 
+std::optional<std::vector<HotkeyPress>> ParseTestHotkey(std::string_view text) {
+  std::vector<HotkeyPress> out;
+  while (true) {
+    const size_t comma = text.find(',');
+    const std::string_view item = text.substr(0, comma);
+    const size_t at = item.find('@');
+    if (at == std::string_view::npos || at == 0 || item.find('@', at + 1) != std::string_view::npos) return std::nullopt;
+    const std::string_view digits = item.substr(at + 1);
+    if (digits.empty()) return std::nullopt;
+    int64_t frame = 0;
+    for (const char c : digits) {
+      if (c < '0' || c > '9') return std::nullopt;
+      frame = frame * 10 + (c - '0');
+      if (frame > INT32_MAX) return std::nullopt;
+    }
+    for (const char c : item.substr(0, at)) {
+      if (c == ' ') return std::nullopt;
+    }
+    out.push_back(HotkeyPress{std::string(item.substr(0, at)), static_cast<int32_t>(frame)});
+    if (comma == std::string_view::npos) return out;
+    text = text.substr(comma + 1);
+  }
+}
+
+std::optional<MenuSaveSwitch> ParseTestMenuSave(std::string_view text) {
+  const size_t eq = text.find('=');
+  if (eq == std::string_view::npos || eq == 0) return std::nullopt;
+  const std::string name(text.substr(0, eq));
+  const std::string_view value = text.substr(eq + 1);
+  if (!value.empty() && value.front() == '"') {
+    if (value.size() < 2 || value.back() != '"') return std::nullopt;  // a TOML string without its closing quote
+    return MenuSaveSwitch{name, std::string(value.substr(1, value.size() - 2)), std::string(value)};
+  }
+  return MenuSaveSwitch{name, std::string(value), std::string(value)};
+}
+
 std::string MenuNeedsKeyText(std::string_view label) {
   return "The menu needs a key: pick another key for " + std::string(label) + ".";
 }

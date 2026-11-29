@@ -12,8 +12,10 @@
 
 #pragma once
 
+#include <array>
 #include <optional>
 #include <cstdint>
+#include <vector>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -30,6 +32,7 @@
 #include "doa4_hotkeys.h"
 #include "doa4_online_tab.h"
 #include "doa4_online_view.h"
+#include "doa4_pad_menu.h"
 #include "doa4_photo_service.h"
 #include "doa4_suits_import_flow.h"
 #include "doa4_suits_bust.h"
@@ -151,6 +154,10 @@ struct MenuHost {
   bool game_files_from_command_line = false;
   std::filesystem::path user_data;  // saves and the shader cache (shown only)
   std::function<void()> change_game_files;
+  // Hotkeys Task 8 (Refs #6): the pad slot (0-3) whose Guide button opened the menu (the keyboard's Guide key gives
+  // mnk_user_index), or nothing when Escape or a test hook opened it. That pad drives the menu (A2), the first control
+  // of the current tab gets the highlight (A4) and the Controls tab's "Player" starts on it (A5).
+  std::optional<int> opened_by_pad;
 };
 
 class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListener {
@@ -254,8 +261,31 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   // Sets the cvar and saves it; `quote` writes the value as a TOML string.
   // Failures go to status_.
   void SetAndSave(std::string_view name, std::string_view value, bool quote);
+  // Hotkeys Task 8: the pad's side of the menu, called once per drawn frame after the window (UI thread, the one
+  // NavFeed writer, HK50). Reads the driving pad (host_.opened_by_pad, else the first pad pressed in this opening),
+  // feeds its NavFeed events to ImGui (they apply at the next frame, HK12) and turns its LB / RB edges into the tab to
+  // select at the next frame's tab bar. Feeding stops while a row listens on a pad, stays stopped after the listen until
+  // a sample with no nav key down (HK45), and stops when the driving pad is unplugged (HK46).
+  void DrivePad(ImGuiIO& io);
+  // Adds NavFeed's events to ImGui: A = FaceDown (activate), B = FaceRight (cancel), the directions = the D-pad.
+  static void FeedNav(ImGuiIO& io, const std::vector<pad_menu::NavEvent>& events);
+  // BeginTabItem for tab `index`: selected when an LB / RB step asked for it; on the frame that steers the first
+  // highlight (A4), the tab button is no default-focus candidate. Records the tab shown.
+  bool TabItem(const char* label, int index, bool steer_focus);
 
   MenuHost host_;
+  // Hotkeys Task 8 (pad driving; UI thread). The menu's tabs: Game, Controls, Photo, Extras, Online.
+  static constexpr int kTabCount = 5;
+  std::optional<int> drive_slot_;                  // the pad that drives this opening (A2), once known
+  std::array<pad_menu::PadSample, 4> claim_last_{};  // before a pad drives: each slot's last sample
+  std::array<bool, 4> claim_seen_{};                 // ... and whether it has one (the first sample counts as held)
+  pad_menu::NavFeed nav_feed_;
+  uint16_t drive_last_buttons_ = 0;  // the driving pad's last sample's buttons (TabStep's prev)
+  bool drive_has_last_ = false;      // false until the first sample and after an unplug: no tab step from a held LB/RB
+  bool pad_listen_was_on_ = false;   // listen_ was kPad at the last DrivePad
+  bool nav_hold_ = false;            // HK45: a pad listen ended; no Step until a sample with no nav key down
+  int current_tab_ = 0;              // the tab the tab bar showed on the last drawn frame
+  std::optional<int> select_tab_;    // the tab an LB / RB edge asked for, selected at the next tab bar
   int slot_ = 0;  // controller slot shown in the Controls tab
   Listen listen_ = Listen::kNone;
   size_t listen_row_ = 0;

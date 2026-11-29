@@ -389,6 +389,129 @@ static void next_tab_empty_count() {
   CHECK(NextTab(-2, -1, 0) == 0);
 }
 
+// HK45: NavFeed's keys exactly (HK43): A, B, the D-pad, the left stick strictly past +-16384.
+static void any_nav_key_down_hk45() {
+  for (uint16_t b : {kABit, kBBit, kUpBit, kDownBit, kLeftBit, kRightBit}) CHECK(AnyNavKeyDown(P(b)));
+  CHECK(AnyNavKeyDown(P(0, 0, 16385)));    // stick up
+  CHECK(AnyNavKeyDown(P(0, 0, -16385)));   // stick down
+  CHECK(AnyNavKeyDown(P(0, -16385, 0)));   // stick left
+  CHECK(AnyNavKeyDown(P(0, 16385, 0)));    // stick right
+  CHECK(!AnyNavKeyDown(P(0, 0, 16384)));
+  CHECK(!AnyNavKeyDown(P(0, 0, -16384)));
+  CHECK(!AnyNavKeyDown(P(0, 16384, 0)));
+  CHECK(!AnyNavKeyDown(P(0, -16384, 0)));
+  CHECK(!AnyNavKeyDown(P(0, 16384, -16384)));
+  for (uint16_t b : {kLBBit, kRBBit, kGuideBit, kStartBit, kBackBit, kLThumbBit, kRThumbBit, kXBit, kYBit}) {
+    CHECK(!AnyNavKeyDown(P(b)));
+  }
+  CHECK(!AnyNavKeyDown(P(kLBBit | kRBBit | kGuideBit)));
+  CHECK(!AnyNavKeyDown(P(0)));  // all neutral
+}
+
+static bool G(const std::optional<TestGuide>& g, int32_t a, int32_t n, int32_t o, int32_t m) {
+  return g && g->inject_at == a && g->inject_for == n && g->toggle_at == o && g->toggle_after == m;
+}
+
+// HK48: a,n,o,m: four decimal integers >= 0 (digits only), n > 0, m > 0, nothing else.
+static void parse_test_guide_hk48() {
+  CHECK(G(ParseTestGuide("10,5,20,30"), 10, 5, 20, 30));
+  CHECK(G(ParseTestGuide("0,1,0,1"), 0, 1, 0, 1));
+  CHECK(G(ParseTestGuide("007,1,2,3"), 7, 1, 2, 3));
+  CHECK(G(ParseTestGuide("2147483647,2147483647,2147483647,2147483647"), 2147483647, 2147483647, 2147483647,
+          2147483647));
+  for (const char* bad : {"", "1,2,3", "1,2,3,4,5", "1,0,3,4", "1,2,3,0", "-1,2,3,4", "1,-2,3,4", "+1,2,3,4",
+                          " 1,2,3,4", "1,2,3,4 ", "1, 2,3,4", "1,,3,4", "1,2,3,", ",1,2,3", "1,2,3,4,", "a,2,3,4",
+                          "1.5,2,3,4", "1;2;3;4", "2147483648,1,1,1", "1,1,1,99999999999", "0x10,1,1,1"}) {
+    if (ParseTestGuide(bad)) std::printf("  accepted: \"%s\"\n", bad);
+    CHECK(!ParseTestGuide(bad));
+  }
+}
+
+static bool S(TestGuideStep s, Inject inject, bool toggle) { return s.inject == inject && s.toggle == toggle; }
+constexpr Inject kNo = Inject::kUnchanged, kOn = Inject::kOn, kOff = Inject::kOff;
+
+// Every frame once, in order: the readable case (equality and >= agree here).
+static void schedule_every_frame() {
+  TestGuideSchedule s({10, 5, 20, 30});  // inject [10, 15), toggles at 20 and 50
+  int ons = 0, offs = 0, toggles = 0, wrong = 0;  // the same check count whatever the code does
+  for (int32_t f = -1; f <= 60; ++f) {
+    const TestGuideStep st = s.Step(f);
+    if (st.inject == kOn && ++ons && f != 10) ++wrong, std::printf("  on at %d\n", f);
+    if (st.inject == kOff && ++offs && f != 15) ++wrong, std::printf("  off at %d\n", f);
+    if (st.toggle && ++toggles && f != 20 && f != 50) ++wrong, std::printf("  toggle at %d\n", f);
+  }
+  CHECK(wrong == 0);
+  CHECK(ons == 1);
+  CHECK(offs == 1);
+  CHECK(toggles == 2);
+}
+
+// HK47: the poll sees frames jump: the first Step at or past a frame fires, equality is never needed.
+static void schedule_jumps() {
+  {
+    TestGuideSchedule s({10, 5, 20, 30});
+    CHECK(S(s.Step(5), kNo, false));
+    CHECK(S(s.Step(12), kOn, false));   // jumped into the window
+    CHECK(S(s.Step(12), kNo, false));   // a repeated frame: once
+    CHECK(S(s.Step(14), kNo, false));
+    CHECK(S(s.Step(17), kOff, false));  // jumped past its end
+    CHECK(S(s.Step(18), kNo, false));
+    CHECK(S(s.Step(19), kNo, false));
+    CHECK(S(s.Step(25), kNo, true));    // jumped past o
+    CHECK(S(s.Step(26), kNo, false));
+    CHECK(S(s.Step(49), kNo, false));
+    CHECK(S(s.Step(51), kNo, true));    // jumped past o+m
+    CHECK(S(s.Step(52), kNo, false));
+    CHECK(S(s.Step(1000), kNo, false));
+  }
+  {  // a Step from below a to >= a+n gives neither, and nothing later
+    TestGuideSchedule s({10, 5, 1000, 1});
+    CHECK(S(s.Step(5), kNo, false));
+    CHECK(S(s.Step(16), kNo, false));
+    CHECK(S(s.Step(17), kNo, false));
+    CHECK(S(s.Step(100), kNo, false));
+  }
+  {  // the first Step ever at exactly a+n: neither
+    TestGuideSchedule s({10, 5, 1000, 1});
+    CHECK(S(s.Step(15), kNo, false));
+    CHECK(S(s.Step(16), kNo, false));
+  }
+  {  // the window's last frame: on there, off at a+n
+    TestGuideSchedule s({10, 5, 1000, 1});
+    CHECK(S(s.Step(14), kOn, false));
+    CHECK(S(s.Step(14), kNo, false));
+    CHECK(S(s.Step(15), kOff, false));
+    CHECK(S(s.Step(15), kNo, false));
+  }
+  {  // a jump past both toggle frames: one toggle per Step, the second at the next Step
+    TestGuideSchedule s({1000, 1, 20, 30});
+    CHECK(S(s.Step(60), kNo, true));
+    CHECK(S(s.Step(60), kNo, true));
+    CHECK(S(s.Step(61), kNo, false));
+    CHECK(S(s.Step(62), kNo, false));
+  }
+  {  // latched: the toggle frame seen twice toggles once
+    TestGuideSchedule s({1000, 1, 20, 30});
+    CHECK(S(s.Step(20), kNo, true));
+    CHECK(S(s.Step(20), kNo, false));
+    CHECK(S(s.Step(21), kNo, false));
+  }
+  {  // the inject and a toggle in one Step; frame -1 (no frame hook yet) is before everything
+    TestGuideSchedule s({0, 3, 0, 1});
+    CHECK(S(s.Step(-1), kNo, false));
+    CHECK(S(s.Step(0), kOn, true));
+    CHECK(S(s.Step(1), kNo, true));
+    CHECK(S(s.Step(2), kNo, false));
+    CHECK(S(s.Step(3), kOff, false));
+  }
+  {  // a+n and o+m past int32_t: compared without overflow
+    TestGuideSchedule s({2147483647, 2147483647, 2147483646, 2147483647});
+    CHECK(S(s.Step(2147483646), kNo, true));
+    CHECK(S(s.Step(2147483647), kOn, false));
+    CHECK(S(s.Step(2147483647), kNo, false));
+  }
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);  // every FAIL line is out before any crash
   std::printf("pad_menu_host_test: start\n");
@@ -411,6 +534,10 @@ int main() {
   next_tab_wraps();
   next_tab_out_of_range_current();
   next_tab_empty_count();
+  any_nav_key_down_hk45();
+  parse_test_guide_hk48();
+  schedule_every_frame();
+  schedule_jumps();
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

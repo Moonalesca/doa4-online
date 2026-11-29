@@ -7,11 +7,13 @@
 #include <atomic>
 #include <bit>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -75,6 +77,7 @@
 #include "doa4_teleport_light.h"
 #include "doa4_net_overlay.h"
 #include "doa4_online_view.h"
+#include "doa4_pad_menu.h"
 #include "doa4_photo_hook.h"
 #include "doa4_photo_notice.h"
 #include "doa4_photo_service.h"
@@ -141,6 +144,11 @@ class TypingGate : public rex::ui::WindowInputListener {
   static constexpr size_t kZOrder = 32;  // below the drawer's 64, above the binds' and the driver's 0
   rex::ui::Window* window = nullptr;
   std::function<bool()> console_open;  // set and cleared with `window` by the app
+  // Hotkeys Task 8 (HK8, P3.C3): the keyboard's Guide key. While mnk_mode is on and the gate lets the key through, a
+  // key-down of keybind_guide's key (read at each event) is marked handled, so neither the binds nor the
+  // keyboard-as-controller driver see it, and its first down (not an auto-repeat, 6b) calls this: the app's menu toggle
+  // with the keyboard's slot. Set and cleared with `window`.
+  std::function<void()> guide_key;
 
   void OnKeyDown(rex::ui::KeyEvent& e) override {
     namespace hk = doa4::hotkeys;
@@ -157,6 +165,12 @@ class TypingGate : public rex::ui::WindowInputListener {
     };
     if (hk::GateSwallows(typing, console, console_key, fullscreen_key, e.prev_state(), is_event_key)) {
       e.set_handled(true);
+      return;
+    }
+    // the gate is open for this key-down (6c: the same GateSwallows answer, not a second derivation)
+    if (guide_key && rex::cvar::Query<bool>("mnk_mode") && is_event_key(rex::cvar::Query<std::string>("keybind_guide"))) {
+      e.set_handled(true);
+      if (!e.prev_state()) guide_key();  // an auto-repeat of the held key toggles nothing
     }
   }
 };
@@ -985,6 +999,18 @@ class DeadOrAlive4App : public rex::ReXApp {
     if (!input) return false;
     rex::input::X_INPUT_STATE state{};
     if (input->GetState(0, &state) != 0) return false;
+    if (!test_dir_.empty()) {  // Hotkeys Task 8 (P3.C2, amendment S9): what GetState returned, before PadFromGuest
+      const uint16_t buttons = uint16_t(state.gamepad.buttons);
+      const int32_t frame = doa4::np::SessionFrame();
+      if (test_inject_on_.load(std::memory_order_acquire) && test_inject_reads_logged_ < 10) {
+        ++test_inject_reads_logged_;
+        TestLine(fmt::format("[doa4][TEST] local pad read at frame {} while inject on: buttons 0x{:04X}", frame, buttons));
+      }
+      if ((buttons & doa4::pad_menu::kGuide) && test_guide_bits_logged_ < 10) {
+        ++test_guide_bits_logged_;
+        TestLine(fmt::format("WARN [doa4][TEST] guide bit in local pad at frame {}", frame));
+      }
+    }
     *pad = doa4::np::PadFromGuest(reinterpret_cast<const uint8_t*>(&state.gamepad));
     return true;
   }
@@ -1635,6 +1661,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     menu_tick_stop_.store(true, std::memory_order_release);
     if (menu_tick_.joinable()) menu_tick_.join();
     if (ui_tick_.joinable()) ui_tick_.join();  // the same flag; it sleeps 25 ms at a time
+    if (pad_tick_.joinable()) pad_tick_.join();  // the same flag; it sleeps 8 ms at a time (HK9)
+    ClearTestInject("shutdown");  // seam writer (#0868): the runtime still exists here
     doa4::discord::Stop();  // the Discord status worker: <= 250 ms to join
     if (session_ || guest_touched_) CheckConfigUnchanged();  // carry 2b, while np_log is still open
     // first: the session's writer captures frames through the presenter; np::Shutdown stops the session's transport
@@ -1658,6 +1686,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       typing_gate_window_ = nullptr;
       typing_gate_.window = nullptr;
       typing_gate_.console_open = nullptr;
+      typing_gate_.guide_key = nullptr;
     }
     net_closing_.store(true, std::memory_order_release);
     photo_closing_.store(true, std::memory_order_release);
@@ -1700,17 +1729,20 @@ class DeadOrAlive4App : public rex::ReXApp {
   void OnConfigureFonts(ImFontAtlas* atlas) override { doa4::AddMenuFont(atlas); }
   void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
     if (!drawer) return;
+    // PortBind (Hotkeys Task 8, HK49): each port bind's callback is also kept by name for DOA4_TEST_HOTKEY.
     rex::ui::RegisterBind("bind_doa4_diag", "F6", "Toggle DOA4 diagnostics overlay",
-                          [this, drawer] { ToggleDiagOverlay(drawer); });
+                          PortBind("bind_doa4_diag", [this, drawer] { ToggleDiagOverlay(drawer); }));
     const char* env = std::getenv("DOA4_DIAG_OVERLAY");
     if (env && env[0] == '1') ToggleDiagOverlay(drawer);
     rex::ui::RegisterBind("bind_doa4_netstats", "F9", "Show the online ping and input delay",
-                          [this] { ToggleNetStats(); });
-    rex::ui::RegisterBind("bind_doa4_fps", "F7", "Show frames per second", [this] { ToggleFps(); });
+                          PortBind("bind_doa4_netstats", [this] { ToggleNetStats(); }));
+    rex::ui::RegisterBind("bind_doa4_fps", "F7", "Show frames per second",
+                          PortBind("bind_doa4_fps", [this] { ToggleFps(); }));
     // Audio diagnostics: the player presses F8 when they hear the glitch; the line carries the session frame,
     // so it lines up with the 'adiag:' lines in np_log.txt.
     // In an online session it also asks for the trace file (np_trace.h): the last 12 s, frame by frame.
-    rex::ui::RegisterBind("bind_doa4_audiomark", "F8", "Mark a glitch in the online session log", [] {
+    rex::ui::RegisterBind("bind_doa4_audiomark", "F8", "Mark a glitch in the online session log",
+                          PortBind("bind_doa4_audiomark", [] {
       const int32_t f = doa4::np::SessionFrame();
       if (f >= 0) {
         doa4::np::LogLine("adiag: MARK - the player pressed F8 at frame " + std::to_string(f));
@@ -1718,7 +1750,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       } else {
         REXLOG_INFO("[doa4][NP] adiag: MARK - F8 pressed outside an online session");
       }
-    });
+    }));
 
     drawer_ = drawer;
     running_scale_ = rex::cvar::Query<int32_t>("resolution_scale");
@@ -1731,15 +1763,16 @@ class DeadOrAlive4App : public rex::ReXApp {
                 rex::cvar::Query<std::string>("swap_post_effect"),
                 rex::cvar::Query<int32_t>("anisotropic_override"));
     rex::ui::RegisterBind("bind_doa4_menu", "Escape", "Toggle DOA4 menu",
-                          [this] { ToggleMenu(); });
+                          PortBind("bind_doa4_menu", [this] { ToggleMenu(); }));
     // Hotkeys Task 4 (spec Part 2): fullscreen <-> windowed, through the function the Game tab's display radios call.
     // Bind callbacks run on the UI thread (the SDK's ReXApp::OnKeyDown -> ProcessKeyEvent); the window calls are deferred.
-    rex::ui::RegisterBind("bind_doa4_fullscreen", "F11", "Toggle fullscreen / windowed", [this] {
+    rex::ui::RegisterBind("bind_doa4_fullscreen", "F11", "Toggle fullscreen / windowed",
+                          PortBind("bind_doa4_fullscreen", [this] {
       // a setup screen is up (first run, Change game files, or the suits offer): ignored, as the menu's Escape is
       if (setup_ || !window()) return;
       const std::string error = ApplyScreenMode(std::nullopt);
       if (!error.empty()) REXLOG_WARN("[doa4][UI] fullscreen hotkey: {}", error);
-    });
+    }));
     const char* menu_env = std::getenv("DOA4_MENU_OPEN");  // for tests
     if (menu_env && menu_env[0] == '1') {
       ToggleMenu();
@@ -1787,9 +1820,143 @@ class DeadOrAlive4App : public rex::ReXApp {
     if (rex::ui::Window* w = window()) {
       typing_gate_.window = w;
       typing_gate_.console_open = [this] { return IsConsoleOpen(); };  // protected in ReXApp: made in this member
+      // HK8: the keyboard's Guide key, with the keyboard's slot as the driving slot (UI thread, as the gate)
+      typing_gate_.guide_key = [this] { ToggleMenu(rex::cvar::Query<int32_t>("mnk_user_index")); };
       w->AddInputListener(&typing_gate_, TypingGate::kZOrder);
       typing_gate_window_ = w;
     }
+    // Hotkeys Task 8: the test switches (every port bind is registered now), then the 16 ms pad poll (HK9): it posts
+    // PadTick to the UI thread every 16 ms in two 8 ms slices, stops on menu_tick_stop_ and is joined in OnShutdown.
+    SetUpTestSwitches();
+    pad_tick_ = std::thread([this] {
+      using namespace std::chrono_literals;
+      while (!menu_tick_stop_.load(std::memory_order_acquire)) {
+        app_context().CallInUIThreadDeferred([this] { PadTick(); });
+        for (int i = 0; i < 2 && !menu_tick_stop_.load(std::memory_order_acquire); ++i) {
+          std::this_thread::sleep_for(8ms);
+        }
+      }
+    });
+  }
+
+  // Hotkeys Task 8 (HK49): keeps a port bind's callback under its name (the RegisterBind call's own literal, which the
+  // np_handoff host test's bind census reads) and returns it for RegisterBind, so DOA4_TEST_HOTKEY presses a bind
+  // through the very function a key press runs.
+  std::function<void()> PortBind(std::string_view name, std::function<void()> callback) {
+    port_binds_[std::string(name)] = callback;
+    return callback;
+  }
+
+  // The InputSystem, or null before the runtime exists.
+  rex::input::InputSystem* Input() {
+    rex::Runtime* rt = runtime();
+    return rt ? dynamic_cast<rex::input::InputSystem*>(rt->input_system()) : nullptr;
+  }
+
+  // HK9 (UI thread, every 16 ms): the Guide button of every pad slot, and the test switches. Reads no ImGui state (#1032):
+  // the menu draws no frame while it is closed. While the menu is open, its own draw reads the driving pad (HK50).
+  void PadTick() {
+    using rex::X_RESULT;  // the X_ERROR_* macros name it unqualified (rex/system/xtypes.h)
+    if (menu_tick_stop_.load(std::memory_order_acquire)) return;  // OnShutdown has begun: a call posted before the join
+    rex::input::InputSystem* input = Input();
+    if (input) {
+      rex::ui::Window* w = window();
+      const bool focus = w && w->HasFocus();  // K7, P3.C4: Guide acts only while the game window has focus
+      for (int slot = 0; slot < 4; ++slot) {
+        rex::input::X_INPUT_STATE raw{};
+        const X_RESULT r = input->GetRawState(uint32_t(slot), &raw);
+        if (r == X_ERROR_BUSY) continue;  // keep the last state (the watch is not stepped)
+        if (r != X_ERROR_SUCCESS) {       // HK46: unplugged: a re-plug with Guide held never toggles (HK42)
+          guide_watch_[slot] = doa4::pad_menu::GuideWatch{};
+          continue;
+        }
+        const bool guide = (uint16_t(raw.gamepad.buttons) & doa4::pad_menu::kGuide) != 0;
+        if (guide_watch_[slot].Step(guide, focus)) GuideToggle(slot);
+      }
+    }
+    TestSwitchTick(input);
+  }
+
+  // A Guide press edge on `slot` (A2): opens the menu driven by that pad, or closes it (a pad listen in progress is
+  // cancelled with it, HK11). The test switch's synthetic edge comes here too.
+  void GuideToggle(int slot) { ToggleMenu(slot); }
+
+  // DOA4_TEST_GUIDE and DOA4_TEST_HOTKEY (HK13, test dir only; evaluated in PadTick while an online session runs, HK47).
+  // Read once here, on the UI thread.
+  void SetUpTestSwitches() {
+    if (test_dir_.empty()) return;
+    if (const char* t = std::getenv("DOA4_TEST_GUIDE"); t && *t) {
+      if (const std::optional<doa4::pad_menu::TestGuide> g = doa4::pad_menu::ParseTestGuide(t)) {
+        test_guide_.emplace(*g);
+        REXLOG_INFO("[doa4][TEST] DOA4_TEST_GUIDE: inject frames [{}, {}), toggles at {} and {}", g->inject_at,
+                    int64_t(g->inject_at) + g->inject_for, g->toggle_at, int64_t(g->toggle_at) + g->toggle_after);
+      } else {
+        REXLOG_INFO("[doa4][TEST] DOA4_TEST_GUIDE ignored: {}", t);
+      }
+    }
+    if (const char* t = std::getenv("DOA4_TEST_HOTKEY"); t && *t) {
+      const std::optional<std::vector<doa4::hotkeys::HotkeyPress>> presses = doa4::hotkeys::ParseTestHotkey(t);
+      if (!presses) {
+        REXLOG_INFO("[doa4][TEST] DOA4_TEST_HOTKEY ignored: {}", t);
+      } else {
+        for (const doa4::hotkeys::HotkeyPress& p : *presses) {
+          if (port_binds_.count(p.name)) {
+            test_hotkeys_.push_back(TestHotkeyPress{p, false});
+          } else {  // HK49: the port's own binds only
+            REXLOG_INFO("[doa4][TEST] DOA4_TEST_HOTKEY ignored: {}@{}", p.name, p.frame);
+          }
+        }
+      }
+    }
+  }
+
+  // HK47: each switch event fires at the first tick whose session frame is >= its frame, once. UI thread.
+  void TestSwitchTick(rex::input::InputSystem* input) {
+    if (!test_guide_ && test_hotkeys_.empty()) return;
+    // the session ended (Leave, abort, the end of the fight's session): the inject goes off with it (#0868)
+    if (test_inject_on_.load(std::memory_order_acquire) && !doa4::np::Active()) ClearTestInject("the session ended");
+    if (test_dir_.empty() || !InOnlineSession()) return;
+    const int32_t frame = doa4::np::LastTiming().frame;
+    if (test_guide_) {
+      const doa4::pad_menu::TestGuideStep step = test_guide_->Step(frame);
+      if (step.inject == doa4::pad_menu::Inject::kOn && input && doa4::np::Active()) {
+        input->SetTestButtons(kTestGuideBits);  // HK39: Guide plus 0x0800 (no Xbox 360 pad control uses it)
+        test_inject_on_.store(true, std::memory_order_release);
+        TestLine("[doa4][TEST] guide inject on at frame " + std::to_string(frame));
+      } else if (step.inject == doa4::pad_menu::Inject::kOff && ClearTestInject("")) {
+        TestLine("[doa4][TEST] guide inject off at frame " + std::to_string(frame));
+      }
+      if (step.toggle) {
+        GuideToggle(0);  // the same toggle as a pad's Guide edge
+        TestLine("[doa4][TEST] guide toggle at frame " + std::to_string(frame) + " -> " + (menu_ ? "open" : "closed"));
+      }
+    }
+    for (TestHotkeyPress& h : test_hotkeys_) {
+      if (h.done || frame < h.press.frame) continue;
+      h.done = true;
+      TestLine("[doa4][TEST] hotkey " + h.press.name + " at frame " + std::to_string(frame));
+      if (auto it = port_binds_.find(h.press.name); it != port_binds_.end() && it->second) it->second();
+    }
+  }
+
+  // Seam writer (#0868): the inject's bits back to 0. Called at the inject's end, when the session ends, at every relaunch
+  // and in OnShutdown; `why` non-empty logs the forced end. Does nothing without DOA4_TEST_GUIDE. Returns whether the
+  // inject was on.
+  bool ClearTestInject(const char* why) {
+    if (!test_guide_) return false;
+    const bool was_on = test_inject_on_.exchange(false, std::memory_order_acq_rel);
+    if (rex::input::InputSystem* input = Input()) input->SetTestButtons(0);
+    if (was_on && why && *why) {
+      TestLine(std::string("[doa4][TEST] guide inject off at frame ") + std::to_string(doa4::np::SessionFrame()) +
+               " (" + why + ")");
+    }
+    return was_on;
+  }
+
+  // A [doa4][TEST] line: the game log, and np_log while a session runs (the pair harness reads both).
+  static void TestLine(const std::string& line) {
+    REXLOG_INFO("{}", line);
+    if (doa4::np::Active()) doa4::np::LogLine(line);
   }
 
   // Hotkeys Task 5 (spec P1.C1, HK16): the SDK applies dead_or_alive_4.toml before the binds exist, so a bind registered
@@ -1863,7 +2030,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     };
     photo_ = std::make_unique<doa4::photo::Service>(std::move(hooks));
     rex::ui::RegisterBind("bind_doa4_photo", "F12", "Save a full-quality photo",
-                          [this] { TakePhoto(); });
+                          PortBind("bind_doa4_photo", [this] { TakePhoto(); }));
     StartPhotoTest();
   }
 
@@ -2091,14 +2258,17 @@ class DeadOrAlive4App : public rex::ReXApp {
     return error;
   }
 
-  void ToggleMenu() {
+  // `pad_slot`: the pad slot whose Guide button asked (the keyboard's Guide key gives mnk_user_index); that pad drives
+  // the menu it opens (MenuHost::opened_by_pad). Escape, the test hooks and the toggles that close pass nothing.
+  void ToggleMenu(std::optional<int> pad_slot = std::nullopt) {
     if (setup_) return;  // the setup screen is up: nothing else to show yet
     if (menu_) {
-      CloseMenu();
+      CloseMenu();  // a pad listen in progress ends with the menu (HK11): nothing was assigned
       return;
     }
     if (!drawer_ || !window()) return;
     doa4::MenuHost host;
+    host.opened_by_pad = pad_slot;
     host.window = window();
     host.dialog_owner = OwnerWindow();
     host.config_path = rex::filesystem::GetExecutableFolder() / (GetName() + ".toml");
@@ -2188,7 +2358,11 @@ class DeadOrAlive4App : public rex::ReXApp {
     host.change_game_files = [this] { ChangeGameFiles(); };
     menu_ = std::make_unique<doa4::MenuDialog>(drawer_, std::move(host));
     menu_open_.store(true, std::memory_order_release);
-    REXLOG_INFO("[doa4][UI] menu opened");
+    if (pad_slot) {
+      REXLOG_INFO("[doa4][UI] menu opened (Guide, pad slot {})", *pad_slot);
+    } else {
+      REXLOG_INFO("[doa4][UI] menu opened");
+    }
   }
 
   void CloseMenu() {
@@ -2225,20 +2399,21 @@ class DeadOrAlive4App : public rex::ReXApp {
   }
 
   // DOA4_NP_TEST_MENU_SAVE=<name>=<value> (test dir only, a session process, after the host's settings are applied): the
-  // save the Esc menu's SetAndSave makes for an unquoted value (the cvar, the config line, NoteSessionLocalSave), standing
-  // in for a player's click during a session, so a two-copy run can show Task 2b's keep (or, for another key, the restore).
+  // save the Esc menu's SetAndSave makes (the cvar, the config line, NoteSessionLocalSave), standing in for a player's
+  // click during a session, so a two-copy run can show Task 2b's keep (or, for another key, the restore). Amendment B2:
+  // a value written "..." is a TOML string (the cvar gets it without the quotes); hotkeys::ParseTestMenuSave splits it.
   void TestMenuSave() {
     if (test_dir_.empty() || !session_) return;
     const char* t = std::getenv("DOA4_NP_TEST_MENU_SAVE");
     if (!t || !*t) return;
-    const std::string text(t);
-    const size_t eq = text.find('=');
-    if (eq == std::string::npos || eq == 0) return;
-    const std::string name = text.substr(0, eq), value = text.substr(eq + 1);
-    std::string error = rex::cvar::SetFlagByName(name, value) ? std::string() : std::string("the cvar refused it");
-    if (error.empty()) error = doa4::SaveTomlKey(ConfigPath(), name, value);
-    if (error.empty()) NoteSessionLocalSave(name, value);
-    doa4::np::EarlyLog("[doa4][NET] test: menu save " + name + " = " + value + (error.empty() ? "" : ": " + error));
+    const std::optional<doa4::hotkeys::MenuSaveSwitch> s = doa4::hotkeys::ParseTestMenuSave(t);
+    if (!s) return;
+    std::string error =
+        rex::cvar::SetFlagByName(s->name, s->flag_value) ? std::string() : std::string("the cvar refused it");
+    if (error.empty()) error = doa4::SaveTomlKey(ConfigPath(), s->name, s->toml_value);
+    if (error.empty()) NoteSessionLocalSave(s->name, s->toml_value);
+    doa4::np::EarlyLog("[doa4][NET] test: menu save " + s->name + " = " + s->toml_value +
+                       (error.empty() ? "" : ": " + error));
   }
 
   // Carry 2b: a session applies the host's guest settings to the cvars; nothing may save them into the player's config
@@ -2305,6 +2480,7 @@ class DeadOrAlive4App : public rex::ReXApp {
   // its own call (a quit with no relaunch, and anything written after this point); with the file already restored it
   // finds it unchanged and does nothing. A killed or crashed session process still never restores (known limit).
   bool RelaunchGame(const std::filesystem::path* handoff, bool after_session, std::string* error) {
+    ClearTestInject("relaunch");  // seam writer (#0868): every relaunch from this process
     if (session_ || guest_touched_) CheckConfigUnchanged();
     return doa4::np::restart::Relaunch(handoff, after_session, error);
   }
@@ -2376,6 +2552,23 @@ class DeadOrAlive4App : public rex::ReXApp {
   // Hotkeys Task 5: the typing gate (TypingGate) and the window it listens on (null until OnCreateDialogs added it).
   TypingGate typing_gate_;
   rex::ui::Window* typing_gate_window_ = nullptr;
+  // Hotkeys Task 8 (Refs #6). pad_tick_ posts PadTick (HK9); guide_watch_ is one GuideWatch per pad slot (UI thread).
+  std::thread pad_tick_;
+  std::array<doa4::pad_menu::GuideWatch, 4> guide_watch_{};
+  // The port's binds by name (PortBind; UI thread): DOA4_TEST_HOTKEY presses them.
+  std::map<std::string, std::function<void()>, std::less<>> port_binds_;
+  // The test switches (SetUpTestSwitches; test dir only). UI thread, except test_inject_on_, which ReadLocalPad reads on
+  // the session thread, and the two line counts, which only ReadLocalPad (the session thread) touches.
+  static constexpr uint16_t kTestGuideBits = 0x0C00;  // HK39
+  std::optional<doa4::pad_menu::TestGuideSchedule> test_guide_;
+  struct TestHotkeyPress {
+    doa4::hotkeys::HotkeyPress press;
+    bool done = false;
+  };
+  std::vector<TestHotkeyPress> test_hotkeys_;
+  std::atomic<bool> test_inject_on_{false};
+  int test_inject_reads_logged_ = 0;  // "local pad read ... while inject on" lines (at most 10)
+  int test_guide_bits_logged_ = 0;    // "guide bit in local pad" lines (at most 10)
   int running_scale_ = 1;
   std::string running_speakers_ = "auto";  // audio_speakers at start (read once by the driver)
   std::string saved_speakers_ = "auto";     // what the menu last saved for the next start
