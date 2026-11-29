@@ -7,7 +7,7 @@
 // (costume + 1) % count. So COS 1 came out far more often than the rest (a barely shuffled bag, and 20 cards that do
 // not divide by most counts).
 //
-// The change (doa4_suits_hooks.cpp, the hook on sub_825211D0 at this one call site, return address kDrawReturn): the bag
+// The change (doa4_suits_hooks.cpp, the hook on sub_825211D0 at its costume call site, return address kDrawReturn): the bag
 // still deals its card (the game's state moves as before), then the card is replaced by a costume drawn evenly from the
 // pool with the game's own gameplay generator (sub_824061A0, the Mersenne Twister at 0x833F7600, 31 bits a draw). In
 // DOA4 Online's own netplay (and a recording and its replay) both PCs make the same draws on the same frame. In a DOA

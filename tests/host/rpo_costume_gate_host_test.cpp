@@ -15,7 +15,8 @@
 // - RedirectLoad (rule (b), R253): a custom model with an Applied record gives the recorded retail model; without one
 //   (or a record without `before`) the character's first retail model; a retail model unchanged; and the same model on
 //   two PCs whose installs differ for the same costume index.
-// - B2 HostDraw31: 10,000 draws below 2^31 (the first draws of the process: the OS seed); SeedHostDrawForTest(7) twice
+// - B2 HostDraw31: 10,000 draws below 2^31 (the first draws of the process: the OS seed), the first 16 of them not a
+//   default-seeded std::mt19937's (fix round 1, I1); SeedHostDrawForTest(7) twice
 //   gives the same 16 draws, seed 8 other ones; seed 7 then one draw then 15 more is the seed-7 sequence (no reseed on a
 //   later call); ResetForTest between them changes nothing.
 
@@ -25,6 +26,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <optional>
+#include <random>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -64,9 +66,20 @@ static std::array<uint32_t, 16> Draws16() {
 }
 
 static void HostDraws() {
+  // The production first-use seed: the first draws a process takes (no SeedHostDrawForTest before them) are NOT those
+  // of a default-seeded std::mt19937 (masked to 31 bits as HostDraw31 masks), i.e. the first call did seed the engine.
+  // This cannot catch a FIXED non-default seed (the same draws in every process would pass): that needs a second
+  // process to compare with.
+  std::mt19937 default_engine;
   bool below = true;
-  for (int k = 0; k < 10000; ++k) below = below && gate::HostDraw31() < 0x80000000u;
-  CHECK(below);  // 31 bits: the top bit always 0
+  bool first16_default = true;
+  for (int k = 0; k < 10000; ++k) {
+    const uint32_t v = gate::HostDraw31();
+    below = below && v < 0x80000000u;
+    if (k < 16) first16_default = first16_default && v == (uint32_t(default_engine()) & 0x7FFFFFFFu);
+  }
+  CHECK(below);              // 31 bits: the top bit always 0
+  CHECK(!first16_default);   // seeded at first use, not the engine's default seed
   gate::SeedHostDrawForTest(7);
   const std::array<uint32_t, 16> seven = Draws16();
   gate::SeedHostDrawForTest(7);

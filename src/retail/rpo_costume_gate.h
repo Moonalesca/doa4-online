@@ -12,7 +12,9 @@
 // It is read at two places (src/doa4_suits_hooks.cpp):
 // (a) where the choice is made: the hooks on the select screen's two count-copy writers sub_82525E80 and sub_82523C18
 //     call ApplyRow (under RetailOnly: no RaiseRow, each entry cut to the image's own maximum of that character; else
-//     RaiseRow as before and nothing else), and the RANDOM hook on sub_825211D0 draws from RandomPool under RetailOnly.
+//     RaiseRow as before and nothing else), and the RANDOM hook on sub_825211D0 under RetailOnly draws the costume from
+//     RandomPool, replaces the dealt fighter card with the fair fighter (B2) and takes both rolls' draws from the host
+//     generator HostDraw31.
 // (b) where the costume is resolved and loaded: the hook on the lookup sub_82526B78 calls RetailLookup (fix round 1,
 //     R258), so both PCs want the retail model; the hook on sub_823FE870 calls RedirectLoad under RetailOnly before
 //     costumes::DecideLoad, the backstop.
@@ -26,7 +28,9 @@
 // stored value is published through an atomic pointer). OnRoomEntered runs on the frame step (FinishCreate /
 // FinishJoin); OnRoomLeft on the guest thread that reports the delete or leave; RetailOnly is read by hooks on any guest
 // thread: a std::atomic<bool> (R257). TakeOverlay is called by one thread only (the app's UI tick); it is an atomic
-// exchange, so it needs no lock against OnRoomEntered. Portable: standard library only, no OS call.
+// exchange, so it needs no lock against OnRoomEntered. HostDraw31 may be called from any guest thread: a mutex.
+// Portable: standard library only; no OS call except through it: HostDraw31's first call reads std::random_device and
+// steady_clock.
 #pragma once
 
 #include <array>
