@@ -617,9 +617,13 @@ void MarkListKinds() {
     bf::FailMarks m;
     for (uint32_t i = 1; i <= 16; ++i) m.Mark(0x9000 + i, i % 2 ? Kind::kDownload : Kind::kNoWorld);
     CHECK(m.size() == 16);
-    m.Mark(0x9000 + 5, Kind::kNoWorld);  // a re-mark at full (5 held kDownload): in place, nothing dropped
+    // Re-marks at full (1 and 5 held kDownload): in place, nothing dropped. Task 1 review Minor 1 (R363 (1)): the OLDEST
+    // is re-marked, so its age is pinned: kept, 1 is still the oldest and the 17th drops it. Wrong: a re-mark moved to
+    // the newest end (1 kept with kNoWorld, 2 dropped).
+    m.Mark(0x9001, Kind::kNoWorld);
+    m.Mark(0x9000 + 5, Kind::kNoWorld);
     CHECK(m.size() == 16);
-    m.Mark(0x9000 + 17, Kind::kDownload);  // the 17th distinct mark: the oldest (1) dropped
+    m.Mark(0x9000 + 17, Kind::kDownload);  // the 17th distinct mark: the oldest (1, re-marked in place) dropped
     CHECK(m.size() == 16);
     CHECK(m.Take(0x9001) == Kind::kNone);
     CHECK(m.Take(0x9000 + 17) == Kind::kDownload);
