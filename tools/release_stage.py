@@ -141,9 +141,15 @@ def check_doa2u(tree, report, min_game_bytes=MIN_GAME_BYTES):
     if game_bytes < min_game_bytes:
         raise Refused(f"--doa2u-check {report}: the check's game side is {game_bytes} bytes, under {min_game_bytes} "
                       f"(the player's DOA4 and DOA2U files)")
-    print(f"doa2u check: game side: {len(game)} files, {game_bytes} bytes; low-information skips: game period "
-          f"{stats.get('game_low_info_period')}, majority {stats.get('game_low_info_majority')}; packaged period "
-          f"{stats.get('packaged_low_info_period')}, majority {stats.get('packaged_low_info_majority')}")
+    reasons = ("period", "majority", "progression", "runs")
+    print(f"doa2u check: game side: {len(game)} files, {game_bytes} bytes; low-information skips: game "
+          + ", ".join(f"{r} {stats.get('game_low_info_' + r)}" for r in reasons)
+          + "; packaged candidates dropped: " + ", ".join(f"{r} {stats.get('packaged_low_info_' + r)}" for r in reasons)
+          + f"; accepted windows {stats.get('accepted_windows')}")
+    for key, what in (("allow_listed", "allow-listed"), ("third_party", "third-party (pinned)")):
+        entries = [e for e in rep.get(key, []) if isinstance(e, dict)]
+        print(f"doa2u check: {what}: {len(entries)} files, {sum(e.get('matched_bytes', 0) for e in entries)} bytes "
+              f"matched, {sum(e.get('run_count', 0) for e in entries)} runs")
     if checked != listing:
         have, saw = {x[0]: x for x in listing}, {x[0]: x for x in checked}
         diff = sorted(set(have) ^ set(saw)) + sorted(r for r in set(have) & set(saw) if have[r] != saw[r])

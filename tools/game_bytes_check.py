@@ -18,21 +18,30 @@ Two searches, per packaged file:
   offset on both sides. A window whose probes are all set is a candidate; a second pass over the game side compares
   each candidate's hash, then its SHA-256, with every game chunk, so a filter or hash coincidence never refuses.
 - Low-information chunks are never indexed, slid into candidates or confirmed, on either side (low_info(); OP-SDD13,
-  OP-SDD17 deviations): a 64-byte chunk that repeats with a period of 1, 2, 4 or 8 bytes, or whose most frequent byte
-  fills 48 or more of its bytes (zero padding, sparse fill), which carries no game content. The report counts the
-  skips per reason and side. An empty packaged file has no bytes and is not compared.
+  OP-SDD17, OP-SDD18 deviations): a 64-byte chunk that repeats with a period of 1, 2, 4 or 8 bytes ("period"), whose
+  most frequent byte fills 48 or more of its bytes ("majority": zero padding, sparse fill), that is a constant-step
+  sequence of 1-, 2- or 4-byte words in either byte order at any phase ("progression": counting ramps), or that is at
+  most 3 runs of equal bytes ("runs"), which carries no game content. The report counts the skips per reason and side
+  (on the packaged side: filter candidates dropped). An empty packaged file has no bytes and is not compared.
+- A confirmed window whose SHA-256 is in ACCEPTED_WINDOWS (named public windows, such as the linker's MS-DOS stub), or
+  is any 64-byte window of a table computed at load (the CRC-32 table of polynomial 0xEDB88320, little- and
+  big-endian), is not a hit in any file; the report's stats count them per name (OP-SDD18 (c), OP-SDD20).
 - Each packaged file is read once: that read is hashed for the listing and the whole-file search, and slid.
 
 Adjacent confirmed windows merge into runs (packaged offset, length, game file, game offset). A packaged file at one
 of the eight ALLOW_LIST paths (the editor authors' own builds and data, OP-SDD12) is reported with its run count and
-matched byte total; a hit in any other file refuses. run_count and matched_bytes are lower bounds: each confirmed
-window keeps its first MATCHES_KEPT game places, so a run can split where its continuation was not kept. The report
-(--out, JSON, never overwritten) lists every tree file as (path, size, sha256), which release_stage.py --doa2u
+matched byte total. A packaged file whose path, size and SHA-256 equal an entry of the pinned third-party list
+(tools/doa2u_third_party.json, OP-SDD18 (b)) is reported under "third_party" with its source the same way; a listed
+path whose size or hash differs is checked like any file and named in the notes ("pin mismatch: <path>"). A hit in
+any other file refuses. A refused file lists every run; allow-listed and third-party files list the first RUN_CAP
+runs (all are counted). run_count and matched_bytes are lower bounds: each confirmed window keeps its first
+MATCHES_KEPT game places, so a run can split where its continuation was not kept. The report (--out, JSON, never
+overwritten, its folder must exist) lists every tree file as (path, size, sha256), which release_stage.py --doa2u
 compares with the tree it stages.
 
-Exit 0 = pass, 1 = refused (a hit outside the allow-list), 2 = a usage or read error, or any other error with its
-traceback (no report written).
---filter-bits-log2 and --prime are for tests only.
+Exit 0 = pass, 1 = refused (a hit outside the allow-list and the pins), 2 = a usage or read error (a report that
+cannot be written included), or any other error with its traceback (no report written).
+--filter-bits-log2, --prime and --third-party are for tests only.
 """
 import argparse
 import ctypes
@@ -60,29 +69,156 @@ ALLOW_LIST = tuple("engine/_internal/" + p for p in (
     "native/doa4_costume_probe.exe", "native/doa4_costume_probe_rev1.exe",
     "native/doa4_resource_binding_probe.exe", "native/doa4_resource_binding_probe_rev1.exe",
     "native/rexruntime.dll", "native/rexgpu-xenos.dll", "data/rig.json", "data/source-inventory.json"))
+# OP-SDD18 (c): 64-byte windows accepted in any file, by the SHA-256 of the window (hashes only, no bytes here). A
+# confirmed window listed here is not a hit; the report's stats count them per name.
+ACCEPTED_WINDOWS = {
+    # the 64 bytes at offset 0x40 of the staged engine/DOA4CharacterEditor.exe, the same in every PE file the
+    # Microsoft linker writes (the "This program cannot be run in DOS mode." stub and its padding)
+    "7764e7022dcac1b5779d1f96fc05af5c1fee394aaff8a3a7e9a881e1a1b163a3": "MS-DOS stub (linker standard)",
+}
+CRC32_NAME = "CRC-32 table (poly 0xEDB88320)"
+
+
+def crc32_tables():
+    """The CRC-32 lookup table of polynomial 0xEDB88320 (256 u32 entries, as zlib builds it), little- and
+    big-endian: 1 KiB each (OP-SDD20)."""
+    t = []
+    for n in range(256):
+        c = n
+        for _ in range(8):
+            c = (c >> 1) ^ 0xEDB88320 if c & 1 else c >> 1
+        t.append(c)
+    return [b"".join(x.to_bytes(4, order) for x in t) for order in ("little", "big")]
+
+
+def computed_windows():
+    """SHA-256 digest -> name of every 64-byte window at any offset inside a computed public table (OP-SDD20):
+    computed here at load, never stored."""
+    out = {}
+    for table in crc32_tables():
+        for i in range(len(table) - CHUNK + 1):
+            out[hashlib.sha256(table[i:i + CHUNK]).digest()] = CRC32_NAME
+    return out
+
+
+_ACCEPTED = {bytes.fromhex(k): v for k, v in ACCEPTED_WINDOWS.items()}
+_ACCEPTED.update(computed_windows())
+ACCEPTED_NAMES = tuple(sorted(set(ACCEPTED_WINDOWS.values()) | {CRC32_NAME}))
+# OP-SDD18 (b): the pinned third-party list (tools/doa2u_third_party.py proposes it); --third-party is for tests only
+THIRD_PARTY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "doa2u_third_party.json")
+PIN_NOTE = ("a third-party pin skips a file by its size and SHA-256; it does not prove the file came from upstream "
+            "(that check is the user's, before publication)")
 
 
 class UsageError(Exception):
     pass
 
 
+def load_pins(path):
+    """{path: entry} of the third-party list at path (a JSON object whose "files" is a list of
+    {"path", "size", "sha256", "source"}); a missing or malformed list is a usage error."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            files = json.load(f)["files"]
+        pins = {}
+        for e in files:
+            entry = {"path": e["path"], "size": int(e["size"]), "sha256": e["sha256"], "source": e["source"]}
+            if not all(isinstance(entry[k], str) and entry[k] for k in ("path", "sha256", "source")):
+                raise ValueError(f"an empty or non-text field in {e}")
+            if entry["path"] in pins:
+                raise ValueError(f"{entry['path']} is listed twice")
+            pins[entry["path"]] = entry
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise UsageError(f"{path}: not a readable third-party list ({e})")
+    return pins
+
+
 LOW_INFO_MAJORITY = 48  # OP-SDD17: a 64-byte chunk whose most frequent byte fills this many bytes is skipped
-# >= LOW_INFO_MAJORITY equal bytes leave at most 64 - LOW_INFO_MAJORITY others, each breaking at most 2 of the 63
-# neighbour pairs, so at least this many neighbour pairs are equal: a cheap necessary condition before the count
+LOW_INFO_RUNS = 3       # OP-SDD18: a 64-byte chunk of at most this many runs of equal bytes is skipped
+PROGRESSION_WIDTHS = (1, 2, 4)  # OP-SDD18: word widths of the constant-step rule
+# The pre-checks below count zero bytes of z = (a ^ (a >> 8)).to_bytes(64, "big"), a = the chunk as a big-endian
+# integer: z[0] = c[0] and z[i] = c[i] ^ c[i-1] for i = 1..63, so the count is the number of equal neighbour pairs, plus
+# 1 when c[0] == 0; a count of at least N is therefore necessary for N equal pairs.
+# "majority": >= LOW_INFO_MAJORITY equal bytes leave at most 64 - LOW_INFO_MAJORITY others, each breaking at most 2 of
+# the 63 neighbour pairs, so at least this many neighbour pairs are equal: a cheap necessary condition before the count
 _EQUAL_PAIRS_MIN = 63 - 2 * (CHUNK - LOW_INFO_MAJORITY)
+# "runs": at most LOW_INFO_RUNS runs have at most LOW_INFO_RUNS - 1 unequal neighbour pairs, so at least this many
+# equal ones
+_RUN_PAIRS_MIN = 63 - (LOW_INFO_RUNS - 1)
+# "progression" pre-check, _maybe_progression(): for one class r in 0..3, the bytes c[r::4] less their first and last
+# (positions r+4 .. r+56) step by one constant mod 256. Proof that it is necessary for _progression(): let the n words
+# of width w (1, 2 or 4) start at phase p (0 <= p <= w-1), x_k = x_0 + k*d mod 2^(8w). The low byte of word k (offset
+# o = 0 little-endian, w-1 big-endian) is x_k mod 256 = x_0 + k*d mod 256, at position q_k = q_0 + k*w, q_0 = p + o.
+# Take r = q_0 mod 4. Since w divides 4, every position of class r between q_0 and q_{n-1} is some q_k, and those step
+# by (4/w)*d mod 256. Lower end: q_0 <= 2w - 2 <= 6, so q_0 is r or r + 4, and r + 4 >= q_0. Upper end: at most w-1
+# free bytes follow the words, so p + n*w >= 65 - w and q_{n-1} >= p + (n-1)*w >= 65 - 2w >= 57; r + 56 is the one
+# value of class r in 56..59, and q_{n-1} (of class r, >= 57 > 55) is at least it. So c[r::4][1:-1] lies inside the
+# low bytes and steps by a constant. Checked equal to the full rule on 200,000 random chunks and every row's chunk
+# (np_runs/d2u2op/t6/probe_f2.py).
+
+
+def _step_table(d):
+    return bytes((i + d) & 255 for i in range(256))
+
+
+_ADD = [_step_table(d) for d in range(256)]  # _ADD[d]: bytes.translate table adding d mod 256 to every byte
+
+
+def _u8_constant_step(s):
+    """True when the bytes s (2 or more) step by one constant mod 256."""
+    return s[1:] == s[:-1].translate(_ADD[(s[1] - s[0]) & 255])
+
+
+def _maybe_progression(c):
+    """A cheap necessary condition for _progression(c) (proof in the comment above _step_table)."""
+    return (_u8_constant_step(c[0::4][1:-1]) or _u8_constant_step(c[1::4][1:-1])
+            or _u8_constant_step(c[2::4][1:-1]) or _u8_constant_step(c[3::4][1:-1]))
+
+
+def _progression(c):
+    """The full "progression" rule (OP-SDD18): for some width w in PROGRESSION_WIDTHS, byte order and phase p in
+    0..w-1, the whole words read from c[p:] (at least 3) step by one constant mod 2^(8w). Step 0 is allowed."""
+    for w in PROGRESSION_WIDTHS:
+        mod = 1 << (8 * w)
+        for order in (("little",) if w == 1 else ("little", "big")):
+            for p in range(w):
+                n = (len(c) - p) // w
+                if n < 3:
+                    continue
+                words = [int.from_bytes(c[p + k * w:p + k * w + w], order) for k in range(n)]
+                d = (words[1] - words[0]) % mod
+                if all((words[k + 1] - words[k]) % mod == d for k in range(1, n - 1)):
+                    return True
+    return False
+
+
+def _runs(c):
+    """The full "runs" rule (OP-SDD18): c is at most LOW_INFO_RUNS runs of equal bytes."""
+    return sum(1 for i in range(1, len(c)) if c[i] != c[i - 1]) <= LOW_INFO_RUNS - 1
 
 
 def low_info(c):
-    """Why a 64-byte chunk is low-information, or None (OP-SDD13, OP-SDD17): "period" when it repeats with a period of
-    1, 2, 4 or 8 bytes (period 8 covers 1, 2 and 4, which divide it); "majority" when its most frequent byte value
-    fills at least LOW_INFO_MAJORITY bytes (then at most 16 bytes differ from the fill, under the 127-byte copy the
-    check is built to find). The one rule for the game index, the packaged candidates and the confirm pass."""
+    """Why a 64-byte chunk is low-information, or None (OP-SDD13, OP-SDD17, OP-SDD18). The reasons, tested in this
+    fixed order and the first that holds returned:
+    1. "period": it repeats with a period of 1, 2, 4 or 8 bytes (period 8 covers 1, 2 and 4, which divide it);
+    2. "majority": its most frequent byte value fills at least LOW_INFO_MAJORITY bytes (then at most 16 bytes differ
+       from the fill, under the 127-byte copy the check is built to find);
+    3. "progression": a constant-step sequence of 1-, 2- or 4-byte words, little- or big-endian, at any phase, step 0
+       allowed (counting ramps and index tables; a step-0 chunk is already "period");
+    4. "runs": at most LOW_INFO_RUNS runs of equal bytes (for example 32 x FF then 32 x 00).
+    Each of 2-4 runs a cheap necessary pre-check first (proofs above). The one rule for the game index, the packaged
+    candidates and the confirm pass."""
     if c == c[:8] * 8:
         return "period"
     a = int.from_bytes(c, "big")
-    if (a ^ (a >> 8)).to_bytes(CHUNK, "big").count(0) >= _EQUAL_PAIRS_MIN:
+    zeros = (a ^ (a >> 8)).to_bytes(CHUNK, "big").count(0)
+    if zeros >= _EQUAL_PAIRS_MIN:
         if max(c.count(v) for v in set(c)) >= LOW_INFO_MAJORITY:
             return "majority"
+    if _maybe_progression(c) and _progression(c):
+        return "progression"
+    if zeros >= _RUN_PAIRS_MIN and _runs(c):
+        return "runs"
     return None
 
 
@@ -223,8 +359,10 @@ def afs_table(path):
 
 
 class Check:
-    def __init__(self, tree, games, bits_log2, prime):
+    def __init__(self, tree, games, bits_log2, prime, pins=None, pins_path=None):
         self.t0 = time.perf_counter()
+        self.pins = pins or {}
+        self.pins_path = pins_path
         self.tree = os.path.normpath(tree)
         self.prime = prime
         self.mask = (1 << bits_log2) - 1
@@ -237,9 +375,13 @@ class Check:
         self.games = game_files(games, self.links)
         self.stats = {"filter_bits_log2": bits_log2, "probes": PROBES, "prime": prime, "low_info_majority":
                       LOW_INFO_MAJORITY, "game_files": len(self.games), "game_bytes": 0, "game_chunks_indexed": 0,
-                      "game_low_info_period": 0, "game_low_info_majority": 0, "packaged_files": len(self.rels),
-                      "packaged_bytes": 0, "packaged_positions": 0, "candidates": 0, "packaged_low_info_period": 0,
-                      "packaged_low_info_majority": 0, "confirmed_windows": 0}
+                      "game_low_info_period": 0, "game_low_info_majority": 0, "game_low_info_progression": 0,
+                      "game_low_info_runs": 0, "packaged_files": len(self.rels), "packaged_bytes": 0,
+                      "packaged_positions": 0, "candidates": 0, "packaged_low_info_period": 0,
+                      "packaged_low_info_majority": 0, "packaged_low_info_progression": 0,
+                      "packaged_low_info_runs": 0, "confirmed_windows": 0,
+                      "accepted_windows": {name: 0 for name in ACCEPTED_NAMES},
+                      "third_party_pins": len(self.pins)}
 
     def say(self, what):
         print(f"{what}  {time.perf_counter() - self.t0:.1f}s  peak {peak_mb()} MB", flush=True)
@@ -317,6 +459,7 @@ class Check:
 
         # pass 3: confirm each candidate against the game side, by hash then SHA-256
         self.matches = {}  # (file index, pos) -> [count, [(game index, offset)]]
+        accepted = set()  # (file index, pos, name) of confirmed accepted windows, each counted once
         if cand:
             for gi, g in enumerate(self.games):
                 gen, _sha = game_chunks(g)
@@ -326,19 +469,25 @@ class Check:
                         d = hashlib.sha256(c).digest()
                         for fi, pos, dg in cand[h]:
                             if dg == d:
+                                if d in _ACCEPTED:  # an accepted window (OP-SDD18 (c)) is not a hit
+                                    accepted.add((fi, pos, _ACCEPTED[d]))
+                                    continue
                                 rec = self.matches.setdefault((fi, pos), [0, []])
                                 rec[0] += 1
                                 if len(rec[1]) < MATCHES_KEPT:
                                     rec[1].append((gi, off))
                 self.say(f"confirm {gi + 1}/{len(self.games)} {g}, confirmed windows {len(self.matches)}")
         st["confirmed_windows"] = len(self.matches)
+        for _fi, _pos, name in accepted:
+            st["accepted_windows"][name] += 1
         return self.report()
 
     def report(self):
         per_file = {}
         for (fi, pos), (_count, places) in sorted(self.matches.items()):
             per_file.setdefault(fi, []).append((pos, places))
-        refused, allowed = [], []
+        refused, allowed, third = [], [], []
+        mismatched = []
         for fi, e in enumerate(self.files):
             runs = []
             covered = 0
@@ -363,17 +512,30 @@ class Check:
                 del r["_g"]
             whole = self.whole.get(fi, [])
             entry = {"path": e["path"], "whole_file": whole, "run_count": len(runs), "matched_bytes": covered,
-                     "runs": runs[:RUN_CAP]}
+                     "runs": runs}
+            pin = self.pins.get(e["path"])
+            if pin is not None and (pin["size"], pin["sha256"]) != (e["size"], e["sha256"]):
+                mismatched.append(e["path"])
+                pin = None
             if e["path"] in ALLOW_LIST:
+                entry["runs"] = runs[:RUN_CAP]
                 allowed.append(entry)
+            elif pin is not None:
+                entry["runs"] = runs[:RUN_CAP]
+                third.append({"path": e["path"], "source": pin["source"], **{k: v for k, v in entry.items()
+                                                                              if k != "path"}})
             elif whole or runs:
-                refused.append(entry)
+                refused.append(entry)  # a refused file lists every run (OP-SDD18 (d))
         self.stats["seconds"] = round(time.perf_counter() - self.t0, 1)
         self.stats["peak_working_set_mb"] = peak_mb()
-        notes = ("run_count and matched_bytes are lower bounds: each confirmed window keeps its first "
-                 f"{MATCHES_KEPT} game places, so a run can split where its continuation was not kept")
+        notes = [("run_count and matched_bytes are lower bounds: each confirmed window keeps its first "
+                  f"{MATCHES_KEPT} game places, so a run can split where its continuation was not kept"),
+                 ("packaged_low_info_<reason> count filter candidates dropped as low-information, not the tree's "
+                  "low-information windows (a window the filter never raised is not counted)"),
+                 PIN_NOTE] + [f"pin mismatch: {p}" for p in mismatched]
         return {"verdict": "refused" if refused else "pass", "notes": notes, "tree": self.tree, "files": self.files,
-                "refused": refused, "allow_listed": allowed, "game": self.game_report,
+                "refused": refused, "allow_listed": allowed, "third_party": third,
+                "third_party_list": self.pins_path, "game": self.game_report,
                 "game_links_skipped": self.links, "stats": self.stats}
 
 
@@ -384,13 +546,17 @@ def main(argv=None):
     ap.add_argument("--out", required=True, help="the JSON report (must not exist)")
     ap.add_argument("--filter-bits-log2", type=int, default=FILTER_BITS_LOG2, help="tests only")
     ap.add_argument("--prime", type=int, default=PRIME, help="tests only")
+    ap.add_argument("--third-party", default=THIRD_PARTY, help="the pinned third-party list (tests only)")
     a = ap.parse_args(argv)
     try:
         if os.path.exists(a.out):
             raise UsageError(f"{a.out}: the report already exists (a fresh path each run)")
+        if not os.path.isdir(os.path.dirname(os.path.abspath(a.out))):
+            raise UsageError(f"{a.out}: the report's folder does not exist")
         if not 0 <= a.filter_bits_log2 <= 36 or a.prime < 2:
             raise UsageError("--filter-bits-log2 must be 0..36 and --prime at least 2")
-        rep = Check(a.tree, a.game, a.filter_bits_log2, a.prime).run()
+        pins = load_pins(a.third_party)
+        rep = Check(a.tree, a.game, a.filter_bits_log2, a.prime, pins, os.path.normpath(a.third_party)).run()
     except (UsageError, OSError) as e:
         print(f"game_bytes_check: error: {e}", flush=True)
         return 2
@@ -399,13 +565,23 @@ def main(argv=None):
         print("game_bytes_check: error: the check stopped on the exception above (no report written)", flush=True)
         return 2
     tmp = a.out + ".tmp"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(rep, f, indent=1, ensure_ascii=False)
-        f.write("\n")
-    os.replace(tmp, a.out)
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(rep, f, indent=1, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, a.out)
+    except OSError as e:
+        print(f"game_bytes_check: error: cannot write the report: {e}", flush=True)
+        return 2
     for e in rep["allow_listed"]:
         print(f"allow-listed {e['path']}: {e['run_count']} runs, {e['matched_bytes']} bytes matched, "
               f"{len(e['whole_file'])} whole-file", flush=True)
+    for e in rep["third_party"]:
+        print(f"third-party {e['path']} ({e['source']}): {e['run_count']} runs, {e['matched_bytes']} bytes matched, "
+              f"{len(e['whole_file'])} whole-file", flush=True)
+    for n in rep["notes"]:
+        if n.startswith("pin mismatch: "):
+            print(n, flush=True)
     for e in rep["refused"]:
         print(f"REFUSED {e['path']}: {e['run_count']} runs, {e['matched_bytes']} bytes matched, "
               f"whole-file {e['whole_file'][:3]}", flush=True)

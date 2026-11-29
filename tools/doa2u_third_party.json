@@ -1,0 +1,455 @@
+{
+ "comment": "Pinned third-party native binaries of the doa2u/ tree (tools/doa2u_third_party.py). Paths, sizes, SHA-256 and source names only. A pin skips the game-bytes check of a file by its hash; it does not prove the file came from upstream (the user checks that before publication).",
+ "files": [
+  {
+   "path": "engine/_internal/native/concrt140.dll",
+   "size": 374200,
+   "sha256": "54716f0738af891f283d213b5c8d11b25896bb8ee3097d301eae718560cf974e",
+   "source": "Microsoft Visual C++ Redistributable 14.x"
+  },
+  {
+   "path": "engine/_internal/native/msvcp140.dll",
+   "size": 643512,
+   "sha256": "7c26614e1d733892c2deac7e245ce115504b1d80592dd0a01b08e3e5a55f89ca",
+   "source": "Microsoft Visual C++ Redistributable 14.x"
+  },
+  {
+   "path": "engine/_internal/native/msvcp140_1.dll",
+   "size": 35768,
+   "sha256": "206c931bf90fdad8816de3b5e2ef80b2bcaa9406c89ecc05fe6fddffe251e982",
+   "source": "Microsoft Visual C++ Redistributable 14.x"
+  },
+  {
+   "path": "engine/_internal/native/msvcp140_2.dll",
+   "size": 274872,
+   "sha256": "d50d7883f20d1dc6191768d3746f52dd9cac89c346ffaed5be1f110c2f34a838",
+   "source": "Microsoft Visual C++ Redistributable 14.x"
+  },
+  {
+   "path": "engine/_internal/native/vcruntime140.dll",
+   "size": 178616,
+   "sha256": "d1f4225df2cd877dbf130d5668a021dce3f94118455ff5ec952061c30afc9ce7",
+   "source": "Microsoft Visual C++ Redistributable 14.x"
+  },
+  {
+   "path": "engine/_internal/native/vcruntime140_1.dll",
+   "size": 50112,
+   "sha256": "a7146c08f89fe5b04541ab507cdb59ff7b44534d4ba3c668a426c6450a03434e",
+   "source": "Microsoft Visual C++ Redistributable 14.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_asyncio.pyd",
+   "size": 71448,
+   "sha256": "f8305023f6ad81ddc7124b311e500a58914b05a9b072bf9a6d079ea0f6257793",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_bz2.pyd",
+   "size": 84760,
+   "sha256": "bd8621fcc901fa1de3961d93184f61ea71068c436794af2a4449738ccf949946",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_ctypes.pyd",
+   "size": 125208,
+   "sha256": "543ce9d6dc3693362271a2c6e7d7fc07ad75327e0b0322301dd29886467b0b0e",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_ctypes_test.pyd",
+   "size": 36120,
+   "sha256": "1917ba85e49a9f41bee262cd5c2b08f32d9845aedf9ca41b49c7c8731e804587",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_decimal.pyd",
+   "size": 253208,
+   "sha256": "d4ae192bbd4627fc9487a2c1cd9869d1b461c20cfd338194e87f5cf882bbed12",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_elementtree.pyd",
+   "size": 132888,
+   "sha256": "d010cc7519332a8eb4e5125ad57227192de7737db63ec72ffebe0c0737b87d69",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_hashlib.pyd",
+   "size": 65816,
+   "sha256": "6c50c9801a5caf0bb52b384f9a0d5a4aa182ca835f293a39e8999cf6edf2f087",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_lzma.pyd",
+   "size": 159512,
+   "sha256": "22d10e2d6ad3e3ed3c49eb79ab69a81aaa9d16aeca7f948da2fe80877f106c16",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_msi.pyd",
+   "size": 45336,
+   "sha256": "23cc256b559c263581391a50b734a13b021a8b88cea52905559bc77373df0331",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_multiprocessing.pyd",
+   "size": 35096,
+   "sha256": "5673b594e70d1fdaad3895fc8c3676252b7b675656fb88ef3410bc93bb0e7687",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_overlapped.pyd",
+   "size": 55576,
+   "sha256": "2e53cc1bfa6e10a4de7e1f4081c5b952746e2d4fa7f8b9929ad818ce20b2cc9f",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_queue.pyd",
+   "size": 32536,
+   "sha256": "d43dca0e00c3c11329b68177e967cf5240495c4786f5afa76ac4f267c3a5cdb9",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_socket.pyd",
+   "size": 83224,
+   "sha256": "24017d664af20ee3b89514539345caac83eca34825fcf066a23e8a4c99f73e6d",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_sqlite3.pyd",
+   "size": 124696,
+   "sha256": "f3ca1d6b1ab8bb8d6f35a24fc602165e6995e371226e98ffeeed2eeec253c9df",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_ssl.pyd",
+   "size": 177432,
+   "sha256": "2b6f1b1ac47cb7878b62e8d6bb587052f86ca8145b05a261e855305b9ca3d36c",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_testbuffer.pyd",
+   "size": 55064,
+   "sha256": "8ff865046d8ef031cdab53115a86946b92e080fbf72a25322bab9b71ab6c35ec",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_testcapi.pyd",
+   "size": 284440,
+   "sha256": "5b3ae09792fdec55e33931217eebf1b0742c6375beeff0de49f431822fddaf58",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_testclinic.pyd",
+   "size": 64280,
+   "sha256": "f2a67158f9d9f018cfc2ae0e914ee82408fd099ec0f55acf8163a4120449f195",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_testconsole.pyd",
+   "size": 26904,
+   "sha256": "4aba41d0541c6af2a35055e9f1da42a42be85efe4a5dfc0fde7365ae3c1b2d57",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_testimportmultiple.pyd",
+   "size": 25368,
+   "sha256": "e2585ed0fe887fbe5edb1cedda49504559b1ad35c789cfa4c8d29a17c9c4466e",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_testinternalcapi.pyd",
+   "size": 49944,
+   "sha256": "916e80196b3b284a01848fdeb124c7b347268eac2c33f8c39f13191d17866d05",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_testmultiphase.pyd",
+   "size": 38680,
+   "sha256": "8d4d0f2813900183d7a45e24beafa29c1fadc7f56adfd93f54272d181ad41e0c",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_testsinglephase.pyd",
+   "size": 29464,
+   "sha256": "7298008898b2596356afc75da79b1327e05c6a6d7a463a448920d0d6c4063ddd",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_uuid.pyd",
+   "size": 25368,
+   "sha256": "d462f34aca50d1f37b9ea03036c881ee4452e1fd37e1b303cd6daaecc53e260e",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_wmi.pyd",
+   "size": 36632,
+   "sha256": "0342916a60a7b39bbd5753d85e1c12a4d6f990499753d467018b21cefa49cf32",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/_zoneinfo.pyd",
+   "size": 47896,
+   "sha256": "210b90e2a4e2f737144f565c94edf0281ad762c7e1524d291e2f9f6ec7509e27",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/libcrypto-3.dll",
+   "size": 5162776,
+   "sha256": "2a234b5aa20c3faecf725bbb54fb33f3d94543f78fa7045408e905593e49960a",
+   "source": "OpenSSL 3.x (the CPython Windows build)"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/libffi-8.dll",
+   "size": 39696,
+   "sha256": "eff52743773eb550fcc6ce3efc37c85724502233b6b002a35496d828bd7b280a",
+   "source": "libffi 3.4.x (the CPython Windows build)"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/libssl-3.dll",
+   "size": 790296,
+   "sha256": "41ad1a04ca27a7959579e87fbbda87c93099616a64a0e66260c983381c5570d1",
+   "source": "OpenSSL 3.x (the CPython Windows build)"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/pyexpat.pyd",
+   "size": 199448,
+   "sha256": "cdc09fbae2f103196215facd50d108be3eff60c8ee5795dcc80bf57a0f120cdf",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/select.pyd",
+   "size": 30488,
+   "sha256": "74cca85600e7c17ea6532b54842e26d3cae9181287cdf5a4a3c50af4dab785e5",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/sqlite3.dll",
+   "size": 1500440,
+   "sha256": "17d547994008f1626be2877497912687cb3ebd9a407396804310fd12c85aead4",
+   "source": "SQLite 3.x (the CPython Windows build)"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/unicodedata.pyd",
+   "size": 1137944,
+   "sha256": "2a50d629895a05b10a262acf333e7a4a31db5cb035b70d14d1a4be1c3e27d309",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/winsound.pyd",
+   "size": 30488,
+   "sha256": "3a9e2556aa431563a64582549fa273b4b10c4f83ec0f0afdfa6973f2eebbd988",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/DLLs/zlib1.dll",
+   "size": 145240,
+   "sha256": "c89c8a2fcf11d8191c7690027055431906aae827fc7f443f0908ad062e7e653e",
+   "source": "zlib 1.x"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/PIL/_imaging.cp312-win_amd64.pyd",
+   "size": 2582528,
+   "sha256": "a7ddf4d7cab08676bb88a42059353c5374600901b3ab880e17ee1a0d0150c380",
+   "source": "Pillow 10.2.0"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/PIL/_imagingcms.cp312-win_amd64.pyd",
+   "size": 262144,
+   "sha256": "3c2cedebabb5748f78fba56634fd49cdaad02c18d808d7e2b4f50e2800c7930f",
+   "source": "Pillow 10.2.0"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/PIL/_imagingft.cp312-win_amd64.pyd",
+   "size": 1800704,
+   "sha256": "2b8f7affc03193e72394d2aa7ba29d3fff06ae853e09b1aa744b24ac1d5d15e4",
+   "source": "Pillow 10.2.0"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/PIL/_imagingmath.cp312-win_amd64.pyd",
+   "size": 24576,
+   "sha256": "8287a2a551bd99b5d55e18e461fedb3704b74b0fb60f1e0881c792f90a18ce46",
+   "source": "Pillow 10.2.0"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/PIL/_imagingmorph.cp312-win_amd64.pyd",
+   "size": 13312,
+   "sha256": "334109a29aa91a23010ec33e665cdd149f51ee7f1553c1abde10710f8d08afec",
+   "source": "Pillow 10.2.0"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/PIL/_imagingtk.cp312-win_amd64.pyd",
+   "size": 14848,
+   "sha256": "d1e5d023821a9c38967ffaa9bdbf4dde998a3a6bc37942ca334a13e55a1fc711",
+   "source": "Pillow 10.2.0"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/PIL/_webp.cp312-win_amd64.pyd",
+   "size": 534528,
+   "sha256": "d96b196126a033f1d7832e29cee44928683fab00242e812815ff95fffed1af54",
+   "source": "Pillow 10.2.0"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy.libs/libopenblas64__v0.3.23-293-gc2f4bdbb-gcc_10_3_0-2bde3a66a51006b2b53eb373ff767a3f.dll",
+   "size": 38168576,
+   "sha256": "57b87772bf676b5c2d718c79dddc9f039d79ec3319fee1398cc305adff7b69e5",
+   "source": "numpy 1.26.3 (OpenBLAS)"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy/core/_multiarray_tests.cp312-win_amd64.pyd",
+   "size": 66048,
+   "sha256": "95bc29ed6dc02bf8aa3aadd078b9812aae5e4e8a663778114d20827e9f9c3d8e",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy/core/_multiarray_umath.cp312-win_amd64.pyd",
+   "size": 2842624,
+   "sha256": "5ef0804be17e6accf19332dfacb88a89ab24953a14a42d289b2983c55cce7009",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy/core/_operand_flag_tests.cp312-win_amd64.pyd",
+   "size": 11264,
+   "sha256": "bf60c65c35c70129399713e71d1daad8f47d2bd2a44f21a8e62bf742764caa96",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy/core/_rational_tests.cp312-win_amd64.pyd",
+   "size": 40448,
+   "sha256": "90dedd669f02a2650c8d06bd1b406e66c402c882abb200141f187ad5bbc0c582",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy/core/_simd.cp312-win_amd64.pyd",
+   "size": 2236928,
+   "sha256": "f2da35df33b07f250a5f14789a0b5aa42d6aa1b352b7a93321fa3216cee0d177",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy/core/_struct_ufunc_tests.cp312-win_amd64.pyd",
+   "size": 13824,
+   "sha256": "c079fcdd4c0ff62a43850bbfee2b8b74282e5728a17fc071a6a64803c7d10402",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy/core/_umath_tests.cp312-win_amd64.pyd",
+   "size": 32768,
+   "sha256": "258951ea342a203c60db35b02456729aa63eed68769e7a592660c9940d092c2b",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy/fft/_pocketfft_internal.cp312-win_amd64.pyd",
+   "size": 110080,
+   "sha256": "1b68264914063e2df22ed04668f937bc43ec58d756091e9d061fde3d4915cf23",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy/linalg/_umath_linalg.cp312-win_amd64.pyd",
+   "size": 106496,
+   "sha256": "8f21b754c44b6cd04184e955654243cf05c011de25e83578c1014b566baa9d9b",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy/linalg/lapack_lite.cp312-win_amd64.pyd",
+   "size": 17920,
+   "sha256": "a9ee084b7d78fd165306c23392bec6c18f8dd8ec478a566febe70a432ad6fec8",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy/random/_bounded_integers.cp312-win_amd64.pyd",
+   "size": 231936,
+   "sha256": "176b0735f50bf071d9b007fd8b0e3e763663d8b02e3efd1ae07becb68a629ec4",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy/random/_common.cp312-win_amd64.pyd",
+   "size": 166400,
+   "sha256": "185f6666ed6854977b6439b00814b4a56247a309789dcee29ca17e88dc4f5b87",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy/random/_generator.cp312-win_amd64.pyd",
+   "size": 689152,
+   "sha256": "bb1aef8c19b81b5b044b5d47d683601eed2c60412d68c075f7aa9eac55ccbdb0",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy/random/_mt19937.cp312-win_amd64.pyd",
+   "size": 75776,
+   "sha256": "e0856fdab0d2b1fb64ba24e05b83abdc31212c5c983e32c6b49d3911d97b2d78",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy/random/_pcg64.cp312-win_amd64.pyd",
+   "size": 81920,
+   "sha256": "f56adc692a97e4a6a3d391e04a1cb5a59343652407e2520c5cf79cb6173f0163",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy/random/_philox.cp312-win_amd64.pyd",
+   "size": 68608,
+   "sha256": "0810150ccead60d2b3084333492019ae90a0f28fd82664c96966d9bdc83686f2",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy/random/_sfc64.cp312-win_amd64.pyd",
+   "size": 50688,
+   "sha256": "eec06c70418e3d410e55d47c2fa84f880480cbfb9a4abf073f188ad2b483c1cb",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy/random/bit_generator.cp312-win_amd64.pyd",
+   "size": 160768,
+   "sha256": "d746972e355dce6131b67d8121ae3bf20191c4fffe555fe994deba8c12fc8591",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/numpy/random/mtrand.cp312-win_amd64.pyd",
+   "size": 582656,
+   "sha256": "8893e35f6545de8718d435fc4ffe3583db0d4eabb2eb087d951ff58a3bbaa7dd",
+   "source": "numpy 1.26.3"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/unicorn/lib/unicorn.dll",
+   "size": 9598976,
+   "sha256": "010d85dce84b8f6ffaec3d5420f1b5f7768f859eb831be574c7da23e656ee8f1",
+   "source": "unicorn 2.1.4"
+  },
+  {
+   "path": "engine/_internal/python/Lib/site-packages/unicorn/lib/unicorn.lib",
+   "size": 49894000,
+   "sha256": "60a95ffb6572942b7db1f57901d23e664ed22a54a7d92dfcad15fc3e3ef1f724",
+   "source": "unicorn 2.1.4"
+  },
+  {
+   "path": "engine/_internal/python/python.exe",
+   "size": 103192,
+   "sha256": "cfd05f0ad320310c4891a5fd297ec96e25f4a23fe64f3fb06df67004198c4ab5",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/python3.dll",
+   "size": 68376,
+   "sha256": "a5bb3eb6fdfd23e0d8b2e4bccd6016290c013389e06daae6cb83964fa69e2a4f",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/python312.dll",
+   "size": 7003928,
+   "sha256": "0cc4e557972488eb99ea4aeb3d29f3ade974ef3bcd47c211911489a189a0b6f2",
+   "source": "CPython 3.12.x"
+  },
+  {
+   "path": "engine/_internal/python/vcruntime140.dll",
+   "size": 119192,
+   "sha256": "4d292623516f65c80482081e62d5dadb759dc16e851de5db24c3cbb57b87db83",
+   "source": "Microsoft Visual C++ Redistributable 14.x"
+  },
+  {
+   "path": "engine/_internal/python/vcruntime140_1.dll",
+   "size": 49528,
+   "sha256": "a113f192195f245f17389e6ecbed8005990bcb2476ddad33f7c4c6c86327afe5",
+   "source": "Microsoft Visual C++ Redistributable 14.x"
+  }
+ ]
+}

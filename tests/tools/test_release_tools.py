@@ -18,6 +18,7 @@ import tempfile
 import time
 import traceback
 import zipfile
+import zlib
 
 sys.dont_write_bytecode = True  # load() must not leave tools/__pycache__ in the tree
 
@@ -492,9 +493,16 @@ def test_doa2u_stage_default_importer(root):
 
 # ---- tools/game_bytes_check.py ------------------------------------------------------------------------------------
 
-def gbc(root, tree, games, *extra, bits=20, name="check.json"):
+def gbc(root, tree, games, *extra, bits=20, name="check.json", pins=None):
+    """pins: None = the repository's third-party list (the default), or [(path, bytes pinned, source)] written to a
+    list file beside the report and passed with --third-party (fix round 2, OP-SDD18 (b))."""
     out = os.path.join(root, name)
     args = ["--tree", tree, "--out", out, "--filter-bits-log2", str(bits)]
+    if pins is not None:
+        lp = os.path.join(root, name + ".pins.json")
+        write(lp, json.dumps({"files": [{"path": p, "size": len(b), "sha256": hashlib.sha256(b).hexdigest(),
+                                         "source": s} for p, b, s in pins]}).encode("utf-8"))
+        args += ["--third-party", lp]
     for g in games:
         args += ["--game", g]
     code, text = run(GBC, *args, *extra)
@@ -694,7 +702,9 @@ def sparse(n_fill, others, fill=0):
 
 X63 = sparse(63, [7])
 X48 = sparse(48, list(range(1, 17)))
-X47 = sparse(47, list(range(1, 18)))
+# OP-SDD19: X47's 17 other bytes are not arithmetic (1..17 at stride 4 read as a u32 ramp at phase 3, "progression"),
+# so no low-information reason catches it and the 47/48 majority edge stays a separating row
+X47 = sparse(47, [1, 2, 4, 7, 11, 16, 22, 29, 37, 46, 56, 67, 79, 92, 106, 121, 137])
 
 
 def test_gbc_low_info_helper(root):
@@ -738,13 +748,21 @@ def test_gbc_run_cap(root):
     write(g, G)
     body = b"".join(rnd(f"gap{k}", 64) + G[k * 128:k * 128 + 64] for k in range(60))
     tree = os.path.join(root, "tree")
-    put_tree(tree, {**base_tree(), "engine/_internal/c.bin": body})
-    code, text, rep = gbc(root, tree, [g])
+    pinned = "engine/_internal/python/DLLs/cap.pyd"
+    put_tree(tree, {**base_tree(), "engine/_internal/c.bin": body, "engine/_internal/data/rig.json": body,
+                    pinned: body})
+    code, text, rep = gbc(root, tree, [g], pins=[(pinned, body, "test source")])
+    # fix round 2, OP-SDD18 (d): a refused file lists every run; allow-listed and pinned files keep RUN_CAP = 50
     e = by_path(rep, "refused").get("engine/_internal/c.bin") or {}
-    check(code == 1 and e.get("run_count") == 60 and len(e.get("runs", [])) == 50 and e.get("matched_bytes") == 3840,
-          f"check: 60 runs are counted, 50 listed, 3840 bytes matched: exit {code} {e.get('run_count')} {len(e.get('runs', []))} {e.get('matched_bytes')}")
-    check(runs_of(e)[:2] == [(64, 64, os.path.normpath(g), 0), (192, 64, os.path.normpath(g), 128)],
-          f"check: runs are listed in packaged order: {runs_of(e)[:2]}")
+    check(code == 1 and e.get("run_count") == 60 and len(e.get("runs", [])) == 60 and e.get("matched_bytes") == 3840,
+          f"check: a refused file: 60 runs counted, all 60 listed, 3840 bytes matched: exit {code} {e.get('run_count')} {len(e.get('runs', []))} {e.get('matched_bytes')}")
+    check(runs_of(e)[:2] == [(64, 64, os.path.normpath(g), 0), (192, 64, os.path.normpath(g), 128)]
+          and runs_of(e)[-1] == (64 + 59 * 128, 64, os.path.normpath(g), 59 * 128),
+          f"check: runs are listed in packaged order, the last one included: {runs_of(e)[:2]} {runs_of(e)[-1:]}")
+    for key, rel in (("allow_listed", "engine/_internal/data/rig.json"), ("third_party", pinned)):
+        a = by_path(rep, key).get(rel) or {}
+        check(a.get("run_count") == 60 and len(a.get("runs", [])) == 50 and a.get("matched_bytes") == 3840,
+              f"check: {key} {rel}: 60 runs counted, 50 listed: {a.get('run_count')} {len(a.get('runs', []))} {a.get('matched_bytes')}")
 
 
 def test_gbc_links_and_usage(root):
@@ -828,6 +846,285 @@ def test_gbc_internal_error_exit2(root):
           f"check: an unexpected exception exits 2 with its traceback and no report: exit {code}\n{text}")
 
 
+# ---- fix round 2 (OP-SDD18): progression and runs, accepted windows, the third-party pins -------------------------
+
+def prog_model(c):
+    """{(width, order, phase)} at which the 64-byte chunk c is a constant-step word sequence, read from the ruling's
+    text (OP-SDD18 (a)): words of 1, 2 or 4 bytes read from c[p:], whole words only, at least 3, every neighbour
+    difference equal mod 2^(8w)."""
+    out = set()
+    for w in (1, 2, 4):
+        for order in ("little", "big"):
+            if w == 1 and order == "big":
+                continue
+            for p in range(w):
+                ws = [int.from_bytes(c[i:i + w], order) for i in range(p, len(c) - w + 1, w)]
+                if len(ws) >= 3 and len({(b - a) % (1 << (8 * w)) for a, b in zip(ws, ws[1:])}) == 1:
+                    out.add((w, order, p))
+    return out
+
+
+def words(values, width, order):
+    return b"".join((v % (1 << (8 * width))).to_bytes(width, order) for v in values)
+
+
+# row 3: each chunk with the properties its model set must have ("phase>0": no phase-0 reading; "big only": no
+# little-endian reading). The free bytes 5a/a5 and 11 22 33/44 break phase 0, and the carries break the other byte
+# order, so the rows that only a phase-1/3 reading or only the BE order skips exist (the mutants' separating inputs)
+PROG = {
+    "u8 step 3": (bytes((7 + 3 * i) & 255 for i in range(64)), ()),
+    "u16 LE step 1 at phase 0": (words(range(0x01F8, 0x01F8 + 32), 2, "little"), ()),
+    "u16 BE step 1 at phase 1 (the editor's 01 03 01 04 shape)":
+        (b"\x5a" + words(range(0x0103, 0x0103 + 31), 2, "big") + b"\xa5", ("phase>0",)),
+    "u16 BE step 1 at phase 1 across a carry":
+        (b"\x5a" + words(range(0x01F8, 0x01F8 + 31), 2, "big") + b"\xa5", ("phase>0", "big only")),
+    "u16 wrapping through 0xFFFF to 0x0000": (words(range(0xFFF0, 0xFFF0 + 32), 2, "little"), ()),
+    "u16 step 0xFFFF (negative)": (words(range(0x0110, 0x0110 - 32, -1), 2, "little"), ()),
+    "u32 BE at phase 3": (b"\x11\x22\x33" + words(range(0xFFF8, 0xFFF8 + 15), 4, "big") + b"\x44",
+                          ("phase>0", "big only")),
+    "u32 LE step 0x01010101": (words(range(0x04030201, 0x04030201 + 16 * 0x01010101, 0x01010101), 4, "little"), ()),
+    # every byte of these words moves, so the pre-check sees it only through its low bytes (class 2, after the free
+    # byte at 2): the separating row for a pre-check that keeps the first element of a class (mutant F2PRES)
+    "u32 BE at phase 3, step 0x0F1E2D3B": (b"\x11\x22\x33" + words(range(0x12345678, 0x12345678 + 15 * 0x0F1E2D3B,
+                                                                          0x0F1E2D3B), 4, "big") + b"\x44",
+                                          ("phase>0", "big only", "low bytes only")),
+}
+P4X = bytearray(PROG["u16 LE step 1 at phase 0"][0])
+P4X[31] ^= 0x40          # row 4: one byte changed in the middle
+P4X = bytes(P4X)
+R3 = b"\xff" * 24 + b"\0" * 32 + b"\xff" * 8   # row 5: 3 runs (the editor's 0x6199a8 shape)
+R2 = b"\xff" * 32 + b"\0" * 32                 # 2 runs (the editor's 0x6199a0 shape)
+R4 = (b"\xff" * 16 + b"\0" * 16) * 2           # 4 runs: content
+STUB = bytes.fromhex("0e1fba0e00b409cd21b8014ccd21") + b"This program cannot be run in DOS mode.\r\r\n$" + bytes(7)
+STUB_NAME = "MS-DOS stub (linker standard)"
+TIGHT = bytes(1 + (p - 1) // 2 if p % 2 and p < 32 else 0xCC for p in range(64))  # 48 x CC, 16 others at 1, 3, .. 31
+
+
+def test_gbc_low_info_reasons(root):
+    m = load("game_bytes_check")
+    for name, (c, want) in PROG.items():
+        got = prog_model(c)
+        ok = bool(got) and ("phase>0" not in want or all(p > 0 for _w, _o, p in got))
+        ok = ok and ("big only" not in want or all(o == "big" for _w, o, _p in got))
+        ok = ok and ("low bytes only" not in want or [m._u8_constant_step(c[r::4][1:-1]) for r in range(4)]
+                     == [False, False, True, False] and not m._u8_constant_step(c[2::4]))
+        check(len(c) == 64 and ok, f"check: row 3 fixture {name}: the model's (width, order, phase) set {sorted(got)} "
+                                   f"is non-empty and {want}")
+        check(m.low_info(c) == "progression", f"check: {name} is skipped as progression: {m.low_info(c)!r}")
+    check(prog_model(P4X) == set() and m.low_info(P4X) is None,
+          f"check: a progression with one byte changed is content: model {prog_model(P4X)}, low_info {m.low_info(P4X)!r}")
+    want = [(R3, "runs"), (R2, "runs"), (R4, None), (TIGHT, "majority"), (STUB, None),
+            # the fixed order: period before progression (step 0), majority before progression (X48 is a u32 ramp)
+            (b"\x05" * 64, "period"), (X48, "majority")]
+    got = [m.low_info(c) for c, _w in want]
+    check(got == [w for _c, w in want], f"check: runs, the tight majority chunk, the stub and the order: {got}")
+    check(prog_model(b"\x05" * 64) and prog_model(X48) and not prog_model(R3) and not prog_model(R4),
+          f"check: the order rows are progressions to the model, the runs rows are not")
+    a = int.from_bytes(TIGHT, "big")
+    check(TIGHT.count(0xCC) == 48 and (a ^ (a >> 8)).to_bytes(64, "big").count(0) == m._EQUAL_PAIRS_MIN,
+          "check: the tight majority chunk sits exactly at the neighbour-pair bound")
+    for c in [c for c, _w in PROG.values()] + [P4X, R3, R2, R4, TIGHT, STUB, X48, X47, X63, rnd("lr", 64)]:
+        full = m._progression(c)
+        check(full == bool(prog_model(c)) and (m._maybe_progression(c) or not full),
+              f"check: _progression equals the model and the pre-check never drops one: {c.hex()}")
+    check((m.LOW_INFO_RUNS, m.PROGRESSION_WIDTHS) == (3, (1, 2, 4)), f"check: OP-SDD18 constants: {m.LOW_INFO_RUNS}")
+
+
+def test_gbc_progression_runs(root):
+    # rows 3-5 through the whole check: the skipped chunks on both sides, the near-misses indexed and found
+    skipped = [c for c, _w in PROG.values()] + [R3, R2]
+    G = rnd("PR", 640)
+    at = {}
+    for k, c in enumerate(skipped + [P4X, R4]):
+        at[c] = len(G)
+        G += c + rnd(f"sp{k}", 64)
+    g = os.path.join(root, "game", "g.bin")
+    write(g, G)
+    files = {**base_tree()}
+    for k, c in enumerate(skipped):
+        files[f"engine/_internal/low{k}.dll"] = rnd(f"pre{k}", 5 + k) + c + rnd(f"post{k}", 30)
+    files["engine/_internal/p4x.dll"] = rnd("p4x", 9) + G[at[P4X] - 30:at[P4X] + 97]   # a 127-byte copy around it
+    files["engine/_internal/r4.dll"] = rnd("r4", 11) + R4 + rnd("r4b", 30)
+    tree = os.path.join(root, "tree")
+    put_tree(tree, files)
+    for bits in (20, 0):
+        code, text, rep = gbc(root, tree, [g], bits=bits, name=f"check{bits}.json")
+        ref = by_path(rep, "refused")
+        st = rep.get("stats", {})
+        check(code == 1 and sorted(ref) == ["engine/_internal/p4x.dll", "engine/_internal/r4.dll"],
+              f"check (filter 2^{bits}): progressions and 2-3 runs do not refuse; the changed ramp and 4 runs do: "
+              f"exit {code} {sorted(ref)}\n{text}")
+        check(runs_of(ref.get("engine/_internal/p4x.dll")) == [(39, 64, os.path.normpath(g), at[P4X])]
+              and runs_of(ref.get("engine/_internal/r4.dll")) == [(11, 64, os.path.normpath(g), at[R4])],
+              f"check (filter 2^{bits}): found where copied: {ref}")
+        check((st.get("game_low_info_progression"), st.get("game_low_info_runs"), st.get("game_low_info_period"),
+               st.get("game_low_info_majority")) == (len(PROG), 2, 0, 0),
+              f"check (filter 2^{bits}): the game side counts {len(PROG)} progression, 2 runs, 0 period, 0 majority: {st}")
+    check(st.get("packaged_low_info_progression", 0) >= len(PROG) and st.get("packaged_low_info_runs", 0) >= 2,
+          f"check (filter 2^0): the packaged side drops its progression and runs candidates: {st}")
+
+
+def test_gbc_accepted_windows(root):
+    m = load("game_bytes_check")
+    check(getattr(m, "ACCEPTED_WINDOWS", None) == {hashlib.sha256(STUB).hexdigest(): STUB_NAME},
+          f"check: ACCEPTED_WINDOWS holds the stub's hash only: {getattr(m, 'ACCEPTED_WINDOWS', None)}")
+    STUBX = STUB[:20] + bytes([STUB[20] ^ 1]) + STUB[21:]
+    G = rnd("S0", 640) + STUB + rnd("S1", 64) + STUBX + rnd("S2", 64)
+    g = os.path.join(root, "game", "g.bin")
+    write(g, G)
+    tree = os.path.join(root, "tree")
+    put_tree(tree, {**base_tree(), "engine/_internal/python/DLLs/a.pyd": rnd("sa", 13) + STUB + rnd("sb", 40),
+                    "engine/_internal/b.dll": rnd("sc", 7) + STUBX + rnd("sd", 40)})
+    code, text, rep = gbc(root, tree, [g])
+    ref = by_path(rep, "refused")
+    check(code == 1 and sorted(ref) == ["engine/_internal/b.dll"]
+          and runs_of(ref.get("engine/_internal/b.dll")) == [(7, 64, os.path.normpath(g), 640 + 128)],
+          f"check: the stub is accepted, the stub with one byte changed refuses: exit {code} {ref}\n{text}")
+    check(rep.get("stats", {}).get("accepted_windows") == {STUB_NAME: 1, CRC_NAME: 0},
+          f"check: accepted windows are counted per name: {rep.get('stats', {}).get('accepted_windows')}")
+
+
+CRC_NAME = "CRC-32 table (poly 0xEDB88320)"
+
+
+def test_gbc_accepted_crc_table(root):
+    # OP-SDD20: every window of the computed CRC-32 table (both byte orders) is accepted; a changed entry is not.
+    # The table comes from zlib itself: with value 0xFFFFFFFF, crc32 of one byte n is ~T[n]
+    t = [zlib.crc32(bytes([n]), 0xFFFFFFFF) ^ 0xFFFFFFFF for n in range(256)]
+    le, be = struct.pack("<256I", *t), struct.pack(">256I", *t)
+    check(t[1] == 0x77073096 and t[255] == 0x2D02EF8D, f"check: the CRC-32 table oracle: {t[1]:08x} {t[255]:08x}")
+    m = load("game_bytes_check")
+    check(getattr(m, "crc32_tables", lambda: None)() == [le, be], "check: the check computes the same two tables")
+    lex = bytearray(le)
+    lex[400:404] = struct.pack("<I", t[100] ^ 0x00010000)   # entry 100 changed: in the aligned chunk at 384
+    lex = bytes(lex)
+    G = rnd("C0", 640) + le + rnd("C1", 64) + be + rnd("C2", 64) + lex + rnd("C3", 64)
+    at_x = 640 + 1024 + 64 + 1024 + 64
+    g = os.path.join(root, "game", "g.bin")
+    write(g, G)
+    tree = os.path.join(root, "tree")
+    put_tree(tree, {**base_tree(), "engine/_internal/crc_le.bin": rnd("cl", 13) + le + rnd("cl2", 40),
+                    "engine/_internal/crc_be.bin": rnd("cb", 5) + be + rnd("cb2", 40),
+                    "engine/_internal/crc_x.bin": rnd("cx", 7) + lex + rnd("cx2", 40)})
+    code, text, rep = gbc(root, tree, [g])
+    ref = by_path(rep, "refused")
+    check(code == 1 and sorted(ref) == ["engine/_internal/crc_x.bin"]
+          and runs_of(ref.get("engine/_internal/crc_x.bin")) == [(7 + 384, 64, os.path.normpath(g), at_x + 384)],
+          f"check: the CRC-32 table is accepted in both orders; one changed entry refuses on its window only: exit {code} "
+          f"{ref}\n{text}")
+    acc = rep.get("stats", {}).get("accepted_windows", {})
+    check(acc.get(CRC_NAME) == 16 + 16 + 15 and acc.get(STUB_NAME) == 0,
+          f"check: 47 CRC-32 windows accepted by name (16 + 16 + the changed table's other 15): {acc}")
+
+
+def test_gbc_third_party(root):
+    G = rnd("T", 8192)
+    g = os.path.join(root, "game", "g.bin")
+    write(g, G)
+    pinned, drift = "engine/_internal/python/DLLs/pinned.dll", "engine/_internal/python/DLLs/drift.dll"
+    new, first = "engine/_internal/python/DLLs/new.dll", "engine/_internal/first.bin"
+    body = {pinned: rnd("tp0", 17) + G[640:840] + rnd("tp1", 50),
+            drift: rnd("td0", 17) + G[1640:1840] + rnd("td1", 50),
+            new: rnd("tn0", 17) + G[2640:2840] + rnd("tn1", 50),
+            first: rnd("tf0", 17) + G[3640:3840] + rnd("tf1", 50)}
+    tree = os.path.join(root, "tree")
+    put_tree(tree, {**base_tree(), **body})
+    # drift.dll's pin is the same size, other bytes: the file changed after it was pinned
+    pins = [(pinned, body[pinned], "Upstream 1.2"), (drift, rnd("td-was", len(body[drift])), "Upstream 1.2")]
+    code, text, rep = gbc(root, tree, [g], pins=pins)
+    ref, tp = by_path(rep, "refused"), by_path(rep, "third_party")
+    check(code == 1 and sorted(ref) == sorted([drift, new, first]),
+          f"check: row 1, a copy in an unpinned file, a drifted pin and an unlisted new .dll each refuse: exit {code} "
+          f"{sorted(ref)}\n{text}")
+    e = tp.get(pinned) or {}
+    check(sorted(tp) == [pinned] and e.get("source") == "Upstream 1.2" and e.get("run_count") == 1
+          and runs_of(e) == [(17, 192, os.path.normpath(g), 640)] and e.get("matched_bytes") == 192,
+          f"check: row 2, a matching pin holding a copy is reported under third_party with its runs: {tp}")
+    notes = rep.get("notes", [])
+    check(f"pin mismatch: {drift}" in notes and not any(pinned in n for n in notes)
+          and sum("does not prove" in n for n in notes) == 1,
+          f"check: the notes name the drifted pin, and say once that a pin does not prove upstream origin: {notes}")
+    put_tree(os.path.join(root, "tree2"), {**base_tree(), pinned: body[pinned]})
+    code, text, rep = gbc(root, os.path.join(root, "tree2"), [g], pins=pins, name="check2.json")
+    check(code == 0 and rep.get("verdict") == "pass" and sorted(by_path(rep, "third_party")) == [pinned]
+          and "third-party" in text, f"check: a tree whose only hit is pinned passes: exit {code}\n{text}")
+    write(os.path.join(root, "bad.json"), b'{"files": [{"path": "x", "size": 1}]}')
+    code, text, rep = gbc(root, tree, [g], "--third-party", os.path.join(root, "bad.json"), name="check3.json")
+    check(code == 2 and rep == {}, f"check: a malformed third-party list is exit 2, no report: exit {code}\n{text}")
+
+
+def test_gbc_third_party_default(root):
+    # without --third-party the check loads tools/doa2u_third_party.json; base_tree's python.exe is a listed path with
+    # other bytes, so the default list's pin is named as a mismatch and the file is checked
+    listed = json.loads(read(os.path.join(TOOLS, "doa2u_third_party.json")).decode("utf-8"))["files"]
+    tree = os.path.join(root, "tree")
+    put_tree(tree, base_tree())
+    g = os.path.join(root, "game", "g.bin")
+    write(g, rnd("td", 3000))
+    code, text, rep = gbc(root, tree, [g])
+    check(code == 0 and rep.get("stats", {}).get("third_party_pins") == len(listed) > 0
+          and rep.get("third_party_list") == os.path.normpath(os.path.join(TOOLS, "doa2u_third_party.json")),
+          f"check: the repository's list is the default: {len(listed)} pins, report {rep.get('stats', {}).get('third_party_pins')} "
+          f"{rep.get('third_party_list')}\n{text}")
+    check("pin mismatch: engine/_internal/python/python.exe" in rep.get("notes", []),
+          f"check: a listed path with other bytes is a pin mismatch: {rep.get('notes')}")
+    check(all(set(e) == {"path", "size", "sha256", "source"} and re.fullmatch("[0-9a-f]{64}", e["sha256"])
+              for e in listed), "check: the committed list holds path, size, sha256 and source only")
+
+
+def test_gbc_out_folder(root):
+    # fix round 2, Minor A: a missing report folder is exit 2 before the check starts; a failed write is exit 2
+    tree = os.path.join(root, "tree")
+    put_tree(tree, base_tree())
+    g = os.path.join(root, "game", "g.bin")
+    write(g, rnd("of", 3000))
+    code, text, rep = gbc(root, tree, [g], name=os.path.join("no such folder", "c.json"))
+    check(code == 2 and "folder" in text and "indexed" not in text,
+          f"check: a report in a missing folder is exit 2 before the check: exit {code}\n{text}")
+    os.makedirs(os.path.join(root, "c8.json.tmp"))
+    code, text, rep = gbc(root, tree, [g], name="c8.json")
+    check(code == 2 and "cannot write the report" in text and not os.path.exists(os.path.join(root, "c8.json")),
+          f"check: a report that cannot be written is exit 2: exit {code}\n{text}")
+
+
+THIRD_PARTY_HELPER = os.path.join(TOOLS, "doa2u_third_party.py")
+
+
+def test_doa2u_third_party_helper(root):
+    sp = "engine/_internal/python/Lib/site-packages/"
+    files = {"engine/DOA4CharacterEditor.exe": rnd("ex", 90), "engine/_internal/python/python.exe": rnd("py", 80),
+             "engine/_internal/python/DLLs/_x.pyd": rnd("x", 70), "engine/_internal/python/DLLs/libssl-3.dll": rnd("s", 60),
+             "engine/_internal/native/msvcp140_2.dll": rnd("m", 50), "engine/_internal/native/rexruntime.dll": rnd("r", 40),
+             "engine/_internal/native/mystery.dll": rnd("q", 30), "engine/_internal/python/Lib/os.py": b"# os\n",
+             sp + "PIL/_imaging.cp312-win_amd64.pyd": rnd("pil", 20),
+             sp + "pillow-10.2.0.dist-info/METADATA": b"Metadata-Version: 2.1\nName: pillow\nVersion: 10.2.0\n",
+             sp + "PIL/_version.py": b'__version__ = "9.9.9"\n',
+             sp + "numpy/core/_m.cp312-win_amd64.pyd": rnd("np", 10), sp + "numpy/version.py": b'version = "1.26.3"\n',
+             sp + "unicorn/lib/unicorn.dll": rnd("uc", 15)}
+    tree = os.path.join(root, "doa2u")
+    put_tree(tree, files)
+    out = os.path.join(root, "list.json")
+    code, text = run(THIRD_PARTY_HELPER, "--tree", tree, "--out", out)
+    got = json.loads(read(out).decode("utf-8")).get("files", []) if os.path.isfile(out) else []
+    want = {"engine/_internal/python/python.exe": "CPython 3.12.x", "engine/_internal/python/DLLs/_x.pyd": "CPython 3.12.x",
+            "engine/_internal/python/DLLs/libssl-3.dll": "OpenSSL 3.x (the CPython Windows build)",
+            "engine/_internal/native/msvcp140_2.dll": "Microsoft Visual C++ Redistributable 14.x",
+            sp + "PIL/_imaging.cp312-win_amd64.pyd": "Pillow 10.2.0",       # METADATA before the version file
+            sp + "numpy/core/_m.cp312-win_amd64.pyd": "numpy 1.26.3",       # no dist-info: the version file
+            sp + "unicorn/lib/unicorn.dll": "unicorn 2.x"}                  # neither: the rule's fixed text
+    check(code == 0 and {e.get("path"): e.get("source") for e in got} == want,
+          f"third-party helper: proposes the native binaries of python/ and native/ by source rule: exit {code} "
+          f"{[(e.get('path'), e.get('source')) for e in got]}\n{text}")
+    check(all(e.get("size") == len(files[e["path"]]) and e.get("sha256") == hashlib.sha256(files[e["path"]]).hexdigest()
+              and set(e) == {"path", "size", "sha256", "source"} for e in got),
+          "third-party helper: each entry is path, size, sha256 and source, of the file's bytes")
+    for rel, why in (("engine/DOA4CharacterEditor.exe", "outside"), ("engine/_internal/native/rexruntime.dll", "allow-listed"),
+                     ("engine/_internal/native/mystery.dll", "no source rule matches")):
+        check(f"not proposed {rel}: {why}" in text, f"third-party helper: {rel} is printed as not proposed ({why}):\n{text}")
+    code, text = run(THIRD_PARTY_HELPER, "--tree", tree, "--out", out)
+    check(code == 2, f"third-party helper: an existing --out is exit 2: exit {code}\n{text}")
+
+
 # ---- release_stage.py --doa2u -------------------------------------------------------------------------------------
 
 def doa2u_tree(root, extra=None, drop=()):
@@ -843,11 +1140,11 @@ def doa2u_tree(root, extra=None, drop=()):
     return t, files
 
 
-def check_tree(root, tree, name="check.json"):
+def check_tree(root, tree, name="check.json", pins=None):
     g = os.path.join(root, "gameside", "g.bin")
     if not os.path.isfile(g):
         write(g, rnd("gameside", 5000))
-    code, text, _rep = gbc(root, tree, [g], name=name)
+    code, text, _rep = gbc(root, tree, [g], name=name, pins=pins)
     return code, text, os.path.join(root, name)
 
 
@@ -873,6 +1170,9 @@ def test_stage_doa2u_game_side_bound(root):
     check(code == 0, f"stage --doa2u --min-game-bytes 5000 over 5000 bytes: staged (the bound is inclusive): exit {code}\n{text}")
     check("game side: 1 files, 5000 bytes" in text and "low-information" in text,
           f"stage --doa2u: the report's game side and skip counts are printed:\n{text}")
+    check("packaged candidates dropped: period 0, majority 0, progression 0, runs 0" in text
+          and "game period 0, majority 0, progression 0, runs 0" in text,
+          f"stage --doa2u: the skip counts name every reason, the packaged ones as candidates dropped:\n{text}")
     rep = json.loads(read(rp).decode("utf-8"))
     rep["game"] = []
     empty = os.path.join(root, "empty_game.json")
@@ -880,6 +1180,22 @@ def test_stage_doa2u_game_side_bound(root):
     code, text, out = stage_doa2u(root, build, tree, empty, min_game="0", out_name="out_empty")
     check(code == 1 and "no game file" in text, f"stage --doa2u, a report with no game file: refused: exit {code}\n{text}")
     check(staged_names(out) == [], "stage --doa2u, a report with no game file: nothing staged")
+
+
+def test_stage_doa2u_third_party_print(root):
+    # fix round 2, OP-SDD18 (b): staging prints the allow-listed and third-party counts and matched byte totals
+    build = make_build(root, decoys=False)
+    gs = rnd("gameside", 5000)  # check_tree's game side
+    write(os.path.join(root, "gameside", "g.bin"), gs)
+    pinned = "engine/_internal/python/DLLs/libz.dll"
+    lib = rnd("lz0", 9) + gs[1000:1200] + rnd("lz1", 20)          # covers the aligned chunks at 1024 and 1088
+    rig = rnd("rg0", 3) + gs[2000:2300] + rnd("rg1", 20)          # the chunks at 2048, 2112, 2176: 192 bytes
+    tree, _files = doa2u_tree(root, extra={pinned: lib, "engine/_internal/data/rig.json": rig})
+    ccode, ctext, rp = check_tree(root, tree, pins=[(pinned, lib, "zlib 1.x")])
+    code, text, out = stage_doa2u(root, build, tree, rp)
+    check(ccode == 0 and code == 0 and "doa2u check: third-party (pinned): 1 files, 128 bytes matched, 1 runs" in text
+          and "doa2u check: allow-listed: 1 files, 192 bytes matched, 1 runs" in text,
+          f"stage --doa2u: the allow-listed and third-party totals are printed: check {ccode}, stage {code}\n{ctext}\n{text}")
 
 
 def test_stage_report_inside_tree_helper(root):
