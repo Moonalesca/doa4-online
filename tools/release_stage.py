@@ -191,8 +191,10 @@ def check_doa2u(tree, report, min_game_bytes=MIN_GAME_BYTES):
           + f"; accepted windows {stats.get('accepted_windows')}")
     for key, what in (("allow_listed", "allow-listed"), ("third_party", "third-party (pinned)")):
         entries = [e for e in rep.get(key, []) if isinstance(e, dict)]
-        print(f"doa2u check: {what}: {len(entries)} files, {sum(e.get('matched_bytes', 0) for e in entries)} bytes "
-              f"matched, {sum(e.get('run_count', 0) for e in entries)} runs")
+        n_members = sum(1 for e in entries if "!" in str(e.get("path", "")))  # <file>!<member> (OP-SDD42)
+        print(f"doa2u check: {what}: {len(entries) - n_members} files, {n_members} members, "
+              f"{sum(e.get('matched_bytes', 0) for e in entries)} bytes matched, "
+              f"{sum(e.get('run_count', 0) for e in entries)} runs")
     if checked != listing:
         have, saw = {x[0]: x for x in listing}, {x[0]: x for x in checked}
         diff = sorted(set(have) ^ set(saw)) + sorted(r for r in set(have) & set(saw) if have[r] != saw[r])

@@ -50,7 +50,8 @@ Two searches, per packaged file:
   (checked like any member). A member pin covers neither its bundle's other members nor members nested inside it
   (each of those is classed by its own member pin or its tree file). The editor exe's bundled Microsoft .NET runtime
   is pinned this way (tools/doa2u_third_party.py proposes the members its own deps.json lists), while the exe itself
-  and its other members (the editor authors' code) stay checked.
+  and its other members (the editor authors' code) stay checked. The stats key "third_party_pins" counts every entry
+  of the list, file pins and member pins together (its name is kept for its readers).
 
 Adjacent confirmed windows merge into runs (packaged offset, length, game file, game offset). A packaged file at one
 of the eight ALLOW_LIST paths (the editor authors' own builds and data, OP-SDD12) is reported with its run count and

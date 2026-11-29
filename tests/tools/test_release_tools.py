@@ -1547,6 +1547,34 @@ def test_gbc_member_pins(root):
     check(code == 1 and sorted(by_path(rep, "refused")) == [op] and sorted(by_path(rep, "third_party")) == [mp],
           f"check, member pins: row 7, a member pin does not cover its bundle's other members: exit {code} "
           f"{sorted(by_path(rep, 'refused'))}\n{text}")
+    # row 8 (OP-SDD42, review 2b): a member pin does not cover members nested inside it: a pinned member that is
+    # itself a zip holding game bytes has its own member refused
+    inner = zip_bytes([("x.bin", b"inner text " * 100 + rnd("mi0", 9) + G[2048:2304] + rnd("mi1", 9))])
+    exe8 = net_bundle([("Inner.zip", inner, True), ("Own.dll", own, True)])
+    check(G[2048:2112] not in inner and G[2048:2112] not in exe8,
+          "check, member pins: row 8 precondition: the nested window is not stored as raw bytes")
+    put_tree(os.path.join(root, "tree8"), {**base_tree(), xp: exe8})
+    code, text, rep = gbc(root, os.path.join(root, "tree8"), [g], pins=[(xp + "!Inner.zip", inner, ms)], name="r8.json")
+    check(code == 1 and sorted(by_path(rep, "refused")) == [xp + "!Inner.zip!x.bin"]
+          and sorted(by_path(rep, "third_party")) == [xp + "!Inner.zip"],
+          f"check, member pins: row 8, a member nested inside a pinned member is still checked: exit {code} "
+          f"refused {sorted(by_path(rep, 'refused'))} third_party {sorted(by_path(rep, 'third_party'))}\n{text}")
+    # row 9 (OP-SDD42, minor 3): a member pin that mismatches under a file-pinned tree file: the member keeps the file
+    # pin's class and source, and the mismatch is noted; under an allow-listed file it stays allow-listed, noted too
+    other = rt[:-1] + bytes([rt[-1] ^ 1])  # the same size, another hash
+    code, text, rep = gbc(root, tree, [g], pins=[(xp, exe, "Editor 1.0"), (mp, other, ms)], name="r9a.json")
+    tp = by_path(rep, "third_party")
+    check(code == 0 and sorted(tp) == [xp, mp] and tp.get(mp, {}).get("source") == "Editor 1.0"
+          and rep.get("notes", []).count(f"pin mismatch: {mp}") == 1,
+          f"check, member pins: row 9a, a mismatched member pin under a file pin: the file pin's class, noted: exit {code} "
+          f"{tp} {rep.get('notes')}\n{text}")
+    code, text, rep = gbc(root, os.path.join(root, "tree6"), [g], pins=[(al + "!System.Rt.dll", other, ms)],
+                          name="r9b.json")
+    check(code == 0 and sorted(by_path(rep, "allow_listed")) == [al, al + "!System.Rt.dll"]
+          and by_path(rep, "third_party") == {}
+          and rep.get("notes", []).count(f"pin mismatch: {al}!System.Rt.dll") == 1,
+          f"check, member pins: row 9b, a mismatched member pin under an allow-listed file: allow-listed, noted: exit "
+          f"{code} {sorted(by_path(rep, 'allow_listed'))} {rep.get('notes')}\n{text}")
 
 
 def test_doa2u_third_party_helper(root):
@@ -1605,6 +1633,12 @@ def test_doa2u_third_party_helper(root):
           and all(e["path"].startswith("engine/DOA4CharacterEditor.exe!") for e in member_pins),
           f"third-party helper: the committed list's member pins are the editor's 224 runtime-pack assets: "
           f"{len(member_pins)} {packs}")
+    # OP-SDD42 (minor 5): the SET of member paths too, so a same-count swap fails: the SHA-256 of the sorted paths
+    # joined by LF, computed from the real bundle's deps.json by a reading independent of the helper
+    # (np_runs/d2u2op/member_pin/name_set_digest.py, name_set_digest.log)
+    names_digest = hashlib.sha256("\n".join(sorted(e["path"] for e in member_pins)).encode("utf-8")).hexdigest()
+    check(names_digest == "1e287940d1a7e39eaffe4b2325f5ed86b7e0dded198d1057e9fe90fc8a85af7f",
+          f"third-party helper: the committed member pins are the deps.json's runtime-pack asset names: {names_digest}")
     code, text = run(THIRD_PARTY_HELPER, "--tree", tree, "--out", out)
     check(code == 2, f"third-party helper: an existing --out is exit 2: exit {code}\n{text}")
 
@@ -1637,10 +1671,24 @@ def test_doa2u_third_party_member_pins(root):
                ("Microsoft.Extensions.Thing.dll", rnd("pmx", 50), True), ("Asp.dll", rnd("pasp", 40), True)]
     xp, hp, bp = "engine/DOA4CharacterEditor.exe", "engine/tools/helper.dat", "engine/tools/bad.bin"
     tp2 = "engine/tools/two.exe"  # two deps.json members: which one is the bundle's own is not decided, so none
+    dp, da, db = "engine/tools/dual.exe", "engine/tools/dupA.exe", "engine/tools/dupB.exe"
+    dup_deps = deps_json({".NETCoreApp,Version=v8.0/win-x64": {nc: {"runtime": {"System.Rt.dll": {}}}}})
     files = {xp: net_bundle(entries), "engine/_internal/python/python.exe": rnd("pp", 80),
              hp: net_bundle([("System.Rt.dll", rt, True)]),  # a bundle with no deps.json, named like no exe
              bp: net_bundle([("Bad.deps.json", b"{not json", False), ("System.Rt.dll", rt, True)]),
              tp2: net_bundle([("A.deps.json", deps, True), ("B.deps.json", deps, True), ("System.Rt.dll", rt, True)]),
+             # OP-SDD42 (review 1): a name a runtime pack lists that another package also lists (as runtime, or as
+             # resources) has another owner: one bundle entry, perhaps the authors' bytes: not proposed
+             dp: net_bundle([("Dual.deps.json", deps_json({".NETCoreApp,Version=v8.0/win-x64": {
+                 "App/1.0.0": {"runtime": {"System.Rt.dll": {}}}, nc: {"runtime": {"System.Rt.dll": {}}},
+                 wd: {"native": {"D3DNative_cor3.dll": {}}},
+                 "Ref.Core/1.0.0": {"resources": {"D3DNative_cor3.dll": {"locale": "xx"}}}}}), True),
+                 ("System.Rt.dll", rt, True), ("D3DNative_cor3.dll", nat, False)]),
+             # OP-SDD42 (review 2a): two bundle entries of one listed name, the twin of other bytes first or last
+             da: net_bundle([("Dup.deps.json", dup_deps, True), ("System.Rt.dll", rt, True),
+                             ("System.Rt.dll", rnd("twin", len(rt)), True)]),
+             db: net_bundle([("Dup.deps.json", dup_deps, True), ("System.Rt.dll", rnd("twin", len(rt)), True),
+                             ("System.Rt.dll", rt, True)]),
              "engine/plain.exe": b"MZ" + rnd("plain", 400)}
     tree = os.path.join(root, "doa2u")
     put_tree(tree, files)
@@ -1662,7 +1710,11 @@ def test_doa2u_third_party_member_pins(root):
     for line in (f"not proposed {xp}!System.Absent.dll: listed by {nc} but not in the bundle",
                  f"no member pins for {hp}: no deps.json member",
                  f"no member pins for {bp}: its deps.json member Bad.deps.json does not parse",
-                 f"no member pins for {tp2}: 2 deps.json members"):
+                 f"no member pins for {tp2}: 2 deps.json members",
+                 f"not proposed {dp}!System.Rt.dll: listed by 2 packages ['App/1.0.0', '{nc}']",
+                 f"not proposed {dp}!D3DNative_cor3.dll: listed by 2 packages ['Ref.Core/1.0.0', '{wd}']",
+                 f"not proposed {da}!System.Rt.dll: 2 bundle entries of that name",
+                 f"not proposed {db}!System.Rt.dll: 2 bundle entries of that name"):
         check(line in text, f"third-party helper, member pins: printed: {line!r}\n{text}")
     check("doa2u_third_party: 1 proposed, 2 member pins proposed" in text,
           f"third-party helper, member pins: the summary counts the member pins:\n{text}")
@@ -1790,8 +1842,10 @@ def test_stage_doa2u_third_party_print(root):
         code, text, out = stage_doa2u(root, build, tree, rp)
     finally:
         STAGE = saved
-    check(ccode == 0 and code == 0 and "doa2u check: third-party (pinned): 1 files, 128 bytes matched, 1 runs" in text
-          and "doa2u check: allow-listed: 1 files, 192 bytes matched, 1 runs" in text,
+    # OP-SDD42 (minor 6): files and container members are counted apart
+    check(ccode == 0 and code == 0
+          and "doa2u check: third-party (pinned): 1 files, 0 members, 128 bytes matched, 1 runs" in text
+          and "doa2u check: allow-listed: 1 files, 0 members, 192 bytes matched, 1 runs" in text,
           f"stage --doa2u: the allow-listed and third-party totals are printed: check {ccode}, stage {code}\n{ctext}\n{text}")
     # OP-SDD39: a pinned container's member that holds game bytes is listed under third_party as <zip>!<member>; the
     # stage accepts it through the zip's pin, and refuses it when the report names a member of an unpinned file
@@ -1849,6 +1903,10 @@ def test_stage_doa2u_member_pin(root):
     check(ccode == 0 and sorted(by_path(rep, "third_party")) == [mp] and code == 0 and staged_names(out) != [],
           f"stage --doa2u: a member third-party through its own member pin stages: check {ccode} "
           f"{sorted(by_path(rep, 'third_party'))}, stage {code}\n{ctext}\n{text}")
+    # OP-SDD42 (minor 6): the member is counted as a member, not as a file (game bytes 1000-1199 cover the aligned
+    # chunks at 1024 and 1088: 128 bytes, one run)
+    check("doa2u check: third-party (pinned): 0 files, 1 members, 128 bytes matched, 1 runs" in text,
+          f"stage --doa2u: the third-party print counts the pinned member as a member:\n{text}")
     for c, t, o, what in ((code2, text2, out2, "removed"), (code3, text3, out3, "of other bytes")):
         check(c == 1 and "not pinned" in t and mp in t and staged_names(o) == [],
               f"stage --doa2u: the member pin {what}: refused naming the member: exit {c}\n{t}")

@@ -19,8 +19,10 @@ the bundle has exactly that name (the deps.json's '\\' read as '/'). Never any o
 package, reference packages, NuGet packages), never a "resources" asset, never a member the deps.json does not list
 (satellite resources, the json files): those stay checked. A bundle that cannot be read, with no deps.json member
 (or more than one), or whose deps.json does not parse gives no member pins, and says why (the members stay checked:
-fail closed). A listed asset absent from the bundle, listed by two packages, or named by two bundle entries is
-printed, not proposed. Member pins follow the file pins in the list.
+fail closed). A runtime-pack asset name that any other package of the RID targets also lists (as a runtime, native
+or resources asset: the project, a reference package, the other pack; OP-SDD42) is printed, not proposed, since the
+one bundle entry of that name may hold either package's bytes; so is a listed asset absent from the bundle, or one
+named by two bundle entries. Member pins follow the file pins in the list.
 
 Exit 0 = written, 2 = a usage or read error (--out must not exist).
 """
@@ -137,16 +139,21 @@ def bundle_member_pins(rel, data):
                                                        f"{len(deps)} deps.json members {[n for n, _ in deps]}")]
     try:
         targets = json.loads(deps[0][1].decode("utf-8-sig"))["targets"]
-        listed = {}  # asset name -> package key, in the deps.json's order
+        # OP-SDD42: the owners of every asset name, over every package and asset kind of the RID targets, so a name a
+        # runtime pack lists that the project, a reference or any other package also lists is never proposed
+        owners = {}  # asset name -> {package key}
+        candidates = []  # names a runtime pack lists as a runtime or native asset, in the deps.json's order
         for tname, target in targets.items():
             if "/" not in tname:  # the RID-specific targets only (".NETCoreApp,Version=v8.0/win-x64")
                 continue
             for pkg, info in target.items():
-                if not pkg.startswith(RUNTIME_PACKS):
-                    continue
-                for kind in ("runtime", "native"):
+                for kind in ("runtime", "native", "resources"):
                     for asset in (info.get(kind) or {}):
-                        listed.setdefault(asset.replace(chr(92), "/"), set()).add(pkg)
+                        name = asset.replace(chr(92), "/")
+                        owners.setdefault(name, set()).add(pkg)
+                        if kind != "resources" and pkg.startswith(RUNTIME_PACKS):
+                            candidates.append(name)
+        listed = {name: owners[name] for name in candidates}  # asset name -> every package that lists it
     except (ValueError, KeyError, TypeError, AttributeError) as e:
         return [], [f"no member pins for {rel}: its deps.json member {deps[0][0]} does not parse ({e!r})"]
     body = dict(members)
