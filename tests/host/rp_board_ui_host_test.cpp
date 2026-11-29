@@ -632,6 +632,21 @@ void MarkListKinds() {
     CHECK(m.Take(0x9000 + 16) == Kind::kNoWorld);
     CHECK(m.size() == 12);
   }
+  // A Take keeps the rest in age order, so the drop at full takes the oldest (M1 U16b-1, final review Minor 1).
+  {
+    bf::FailMarks m;
+    for (uint32_t i = 1; i <= 16; ++i) m.Mark(0x9000 + i, Kind::kDownload);
+    CHECK(m.Take(0x9008) == Kind::kDownload);
+    m.Mark(0x9011, Kind::kNoWorld);
+    m.Mark(0x9012, Kind::kNoWorld);
+    m.Mark(0x9013, Kind::kNoWorld);
+    CHECK(m.size() == 16);
+    CHECK(m.Take(0x9001) == Kind::kNone);
+    CHECK(m.Take(0x9002) == Kind::kNone);
+    CHECK(m.Take(0x9003) == Kind::kDownload);
+    CHECK(m.Take(0x9010) == Kind::kDownload);
+    CHECK(m.Take(0x9011) == Kind::kNoWorld);
+  }
 }
 
 }  // namespace
