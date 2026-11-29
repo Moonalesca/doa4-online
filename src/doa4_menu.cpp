@@ -439,6 +439,11 @@ void MenuDialog::DrivePad(ImGuiIO& io) {
   if (const int step = pm::TabStep(prev, s.buttons)) select_tab_ = pm::NextTab(current_tab_, kTabCount, step);
 }
 
+std::optional<MenuDialog::PadPress> MenuDialog::PadPressNow() const {
+  if (!drive_slot_ || !drive_has_last_ || (drive_last_buttons_ & pad_menu::kA) == 0) return std::nullopt;
+  return PadPress{*drive_slot_, drive_last_buttons_};
+}
+
 std::function<void(std::function<void()>)> MenuDialog::GuardedDefer() {
   return [this, alive = std::weak_ptr<bool>(alive_)](std::function<void()> fn) {
     host_.defer([alive, fn = std::move(fn)] {
@@ -613,7 +618,10 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
     select_tab_.reset();  // given to its tab this frame (ImGui shows it from the next)
     if (!status_.empty()) {
       ImGui::Separator();
-      ImGui::TextColored(kErrorColor, "%s", status_.c_str());
+      // Fix 1 (L220/L233): wrapped like the menu's other notes, so a reset note naming several rows is never cut
+      ImGui::PushStyleColor(ImGuiCol_Text, kErrorColor);
+      ImGui::TextWrapped("%s", status_.c_str());
+      ImGui::PopStyleColor();
     }
     ImGui::Separator();
     // The menu hotkey's current key (K4); "###close" keeps one ImGui id whatever the key.
@@ -1888,17 +1896,24 @@ void MenuDialog::ApplyOutcome(const hotkeys::Outcome& outcome) {
     status_ = outcome.refusal;  // K1, in red; nothing changed
     return;
   }
-  // In the order given (the assigned row last), so no moment has one key on two rows. SetAndSave clears status_ on a
-  // success, so the first failure's text is kept and shown.
+  // In the order given (the assigned row last), so no moment has one key on two rows. Fix 1 (M4): all or nothing; a
+  // change that fails (SetAndSave sets status_; it clears it on a success) undoes the ones applied before it and
+  // itself (hotkeys::ApplyAllOrUndo), so a half swap never leaves one key on two rows. The first failure's text is kept.
+  const hotkeys::Tables before = CurrentTables();
   std::string failure;
-  for (const hotkeys::Change& change : outcome.changes) {
-    const char* cvar = RowCvar(change.row);
-    if (!cvar) continue;
-    SetAndSave(cvar, change.key, true);
-    if (failure.empty()) failure = status_;
-  }
-  if (!failure.empty()) {
-    status_ = failure;
+  const hotkeys::ApplyResult result =
+      hotkeys::ApplyAllOrUndo(before, outcome.changes, [this, &failure](const hotkeys::Change& change) {
+        const char* cvar = RowCvar(change.row);
+        if (!cvar) return true;
+        SetAndSave(cvar, change.key, true);
+        if (status_.empty()) return true;
+        if (failure.empty()) failure = status_;
+        return false;
+      });
+  if (result.failed) {
+    status_ = failure + (result.undo_failed ? " Some keys could not be put back." : " Nothing was changed.");
+    REXLOG_WARN("[doa4][menu] hotkeys: change {} of {} failed ({}){}", *result.failed + 1, outcome.changes.size(),
+                failure, result.undo_failed ? "; an undo failed too" : "; undone");
     return;
   }
   const std::string note = hotkeys::ResetNote(CurrentTables(), outcome.cleared);  // K5

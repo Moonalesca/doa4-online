@@ -178,6 +178,15 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   // "skip_intro B" (B = 0 or 1): the Game tab's "Skip the intro at start-up" box set to B.
   void TestAction(std::string_view action);
 
+  // Fix 1 (I2): the pad whose press is closing the menu now (the app asks at close_menu): the driving pad when its last
+  // sample (DrivePad, every frame after the draw) has A down. A pad's A activates a control on its press frame, so A is
+  // still down when the deferred close runs; a click or a key leaves A up. `buttons`: that sample's buttons.
+  struct PadPress {
+    int slot;
+    uint16_t buttons;
+  };
+  std::optional<PadPress> PadPressNow() const;
+
  protected:
   void OnDraw(ImGuiIO& io) override;
   void OnKeyDown(rex::ui::KeyEvent& e) override;

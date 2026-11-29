@@ -630,7 +630,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       unsetenv("DOA4_NP_HANDOFF");  // the offline relaunch at the end must not inherit it
 #endif
       ReadHandoff(path);
-      TestMenuSave();
+      // DOA4_NP_TEST_MENU_SAVE: TestMenuSave runs in OnCreateDialogs, after the binds are registered (fix 1, M7)
     }
     doa4::np::SetSwitchContext(session_.has_value(), !test_dir_.empty());
     doa4::np::PrepareReplayRules();
@@ -992,6 +992,8 @@ class DeadOrAlive4App : public rex::ReXApp {
   }
 
   // InputSystem::GetState(0): what XamInputGetState returns for user 0 (the session's local pad without a test script).
+  // Fix 1 (I2): GetState applies the menu-close hold (OnHoldsGuestUser(0)), so a held slot 0 is sent as a neutral pad:
+  // the hold is part of this player's own input, which both games then simulate alike.
   bool ReadLocalPad(doa4::np::Pad* pad) {
     if (menu_open_.load(std::memory_order_acquire) || setup_open_.load(std::memory_order_acquire)) return false;
     rex::Runtime* rt = runtime();
@@ -1806,22 +1808,27 @@ class DeadOrAlive4App : public rex::ReXApp {
     SetUpPhotos();
     // Hotkeys Task 5: every bind is registered now (the SDK's three before this call, the port's seven above and in
     // SetUpPhotos), so the saved keys go on them; then the typing gate.
-    ReapplySavedHotkeys();
+    const std::string config_text = ReapplySavedHotkeys();
     // Escape opening the menu cannot also be the keyboard's Start (the SDK default for keyboard-as-controller): Start's
     // Escape becomes Return in memory, never saved, whether or not mnk_mode is on, so turning keyboard play on later
-    // cannot clash. HK31: decided after the re-apply and only while the menu's key is Escape; a menu moved to another
-    // key (a swap may have given Start the old Escape) leaves Start as saved.
+    // cannot clash. HK31 + fix 1 (I1), decided after the re-apply (hotkeys::StartTakesReturn): while the menu is on
+    // Escape, and whatever the menu's key when the file does not set keybind_start (the unsaved SDK default is no
+    // choice; the Keyboard table showed Return before the restart). A saved Start stays; a menu on Return keeps it (K5).
     if (doa4::hotkeys::StartTakesReturn(
-            rex::cvar::Query<std::string>(doa4::hotkeys::kHotkeys[doa4::hotkeys::kMenu].cvar),
-            rex::cvar::Query<std::string>("keybind_start")) &&
+            config_text, rex::cvar::Query<std::string>(doa4::hotkeys::kHotkeys[doa4::hotkeys::kMenu].cvar),
+            rex::cvar::Query<std::string>("keybind_start"), SameKeyName) &&
         rex::cvar::SetFlagByName("keybind_start", "Return")) {
-      REXLOG_INFO("[doa4][UI] keybind_start Escape -> Return (Escape opens the menu)");
+      REXLOG_INFO("[doa4][UI] keybind_start Escape -> Return (not saved; the menu's key is {})",
+                  rex::cvar::Query<std::string>(doa4::hotkeys::kHotkeys[doa4::hotkeys::kMenu].cvar));
     }
+    // Fix 1 (M7): the test save runs once every bind is registered (SetUpPhotos above), so a bind name can be saved.
+    TestMenuSave();
     if (rex::ui::Window* w = window()) {
       typing_gate_.window = w;
       typing_gate_.console_open = [this] { return IsConsoleOpen(); };  // protected in ReXApp: made in this member
-      // HK8: the keyboard's Guide key, with the keyboard's slot as the driving slot (UI thread, as the gate)
-      typing_gate_.guide_key = [this] { ToggleMenu(rex::cvar::Query<int32_t>("mnk_user_index")); };
+      // HK8: the keyboard's Guide key (UI thread, as the gate). Fix 1 (M2): no driving slot, as Escape: the keyboard has
+      // no raw pad state (only the SDL driver answers GetRawState), so the first pad pressed takes the menu over (A2).
+      typing_gate_.guide_key = [this] { ToggleMenu(); };
       w->AddInputListener(&typing_gate_, TypingGate::kZOrder);
       typing_gate_window_ = w;
     }
@@ -1865,6 +1872,16 @@ class DeadOrAlive4App : public rex::ReXApp {
       for (int slot = 0; slot < 4; ++slot) {
         rex::input::X_INPUT_STATE raw{};
         const X_RESULT r = input->GetRawState(uint32_t(slot), &raw);
+        if (close_hold_.Holds(slot)) {  // fix 1 (I2): the close hold ends when this slot's buttons are all up (bounded)
+          namespace pm = doa4::pad_menu;
+          close_hold_.Step(slot, r == X_ERROR_SUCCESS ? pm::PadRead::kOk : r == X_ERROR_BUSY ? pm::PadRead::kBusy
+                                                                                               : pm::PadRead::kGone,
+                           uint16_t(raw.gamepad.buttons));
+          if (!close_hold_.Holds(slot)) {
+            PublishCloseHold();
+            REXLOG_INFO("[doa4][UI] pad slot {} live again after the menu closed", slot);
+          }
+        }
         if (r == X_ERROR_BUSY) continue;  // keep the last state (the watch is not stepped)
         if (r != X_ERROR_SUCCESS) {       // HK46: unplugged: a re-plug with Guide held never toggles (HK42)
           guide_watch_[slot] = doa4::pad_menu::GuideWatch{};
@@ -1965,7 +1982,17 @@ class DeadOrAlive4App : public rex::ReXApp {
   // name wins, as in the SDK). The menu row keeps Escape unless its value is a key name and not a mouse button
   // (hotkeys::MenuKeyAtStart). Then HK2: guide_button on, unless the file sets it (set, never saved). UI thread; nothing
   // else writes the file at start in parallel (every start-up writer runs on this thread, before this call).
-  void ReapplySavedHotkeys() {
+  // HK19's same_key, as the menu's Tables use it (doa4_menu.cpp SameKeyName): one key when both names parse to one key.
+  static bool SameKeyName(std::string_view a, std::string_view b) {
+    return doa4::hotkeys::SameKey(a, b, [](std::string_view name) -> std::optional<int> {
+      const rex::ui::VirtualKey vk = rex::ui::ParseVirtualKey(name);
+      if (vk == rex::ui::VirtualKey::kNone) return std::nullopt;
+      return static_cast<int>(vk);
+    });
+  }
+
+  // Returns the file's text as read ("" when missing), for the Start rule after it (fix 1, I1).
+  std::string ReapplySavedHotkeys() {
     std::string text;
     {
       std::ifstream f(ConfigPath(), std::ios::binary);
@@ -1977,12 +2004,31 @@ class DeadOrAlive4App : public rex::ReXApp {
     const std::vector<doa4::hotkeys::SavedValue> values = doa4::hotkeys::SavedValues(text, names, &notes);
     for (const std::string& note : notes) REXLOG_INFO("[doa4][UI] {}", note);
     const std::string_view menu_cvar = doa4::hotkeys::kHotkeys[doa4::hotkeys::kMenu].cvar;
+    // Fix 1 (M1): the menu's value goes last (its last value, the one the SDK kept), so MenuKeyAtStart sees the other
+    // rows as the re-apply left them: a key another bind holds would fire that bind (registered first), not the menu.
+    std::vector<doa4::hotkeys::SavedValue> ordered;
+    std::optional<doa4::hotkeys::SavedValue> menu_value;
     for (const doa4::hotkeys::SavedValue& v : values) {
+      if (v.name == menu_cvar) {
+        menu_value = v;
+      } else {
+        ordered.push_back(v);
+      }
+    }
+    if (menu_value) ordered.push_back(*menu_value);
+    for (const doa4::hotkeys::SavedValue& v : ordered) {
       std::string value = v.text;
       std::string why;
       if (v.name == menu_cvar) {
+        std::vector<std::pair<std::string, std::string>> others;
+        for (size_t i = 0; i < doa4::hotkeys::kHotkeys.size(); ++i) {
+          if (i == doa4::hotkeys::kMenu) continue;
+          others.emplace_back(doa4::hotkeys::kHotkeys[i].cvar,
+                              rex::cvar::Query<std::string>(doa4::hotkeys::kHotkeys[i].cvar));
+        }
         value = doa4::hotkeys::MenuKeyAtStart(
-            v.text, [](std::string_view n) { return rex::ui::ParseVirtualKey(n) != rex::ui::VirtualKey::kNone; }, &why);
+            v.text, [](std::string_view n) { return rex::ui::ParseVirtualKey(n) != rex::ui::VirtualKey::kNone; }, &why,
+            others, SameKeyName);
       }
       if (!rex::cvar::SetFlagByName(v.name, value)) {
         REXLOG_WARN("[doa4][UI] hotkey {}: could not set {}", v.name, value);
@@ -1999,6 +2045,7 @@ class DeadOrAlive4App : public rex::ReXApp {
         REXLOG_WARN("[doa4][UI] guide_button: could not set true");
       }
     }
+    return text;
   }
 
   // Full-quality photos: the service, F12, the notice.
@@ -2258,15 +2305,19 @@ class DeadOrAlive4App : public rex::ReXApp {
     return error;
   }
 
-  // `pad_slot`: the pad slot whose Guide button asked (the keyboard's Guide key gives mnk_user_index); that pad drives
-  // the menu it opens (MenuHost::opened_by_pad). Escape, the test hooks and the toggles that close pass nothing.
+  // `pad_slot`: the pad slot whose Guide button asked; that pad drives the menu it opens (MenuHost::opened_by_pad), and
+  // a close by it holds that pad neutral until released (I2). Escape, the keyboard's Guide key (fix 1, M2) and the
+  // test hooks pass nothing.
   void ToggleMenu(std::optional<int> pad_slot = std::nullopt) {
     if (setup_) return;  // the setup screen is up: nothing else to show yet
     if (menu_) {
-      CloseMenu();  // a pad listen in progress ends with the menu (HK11): nothing was assigned
+      // a pad listen in progress ends with the menu (HK11): nothing was assigned. A Guide press holds its pad (I2).
+      CloseMenu(pad_slot ? CloseRoute::kGuide : CloseRoute::kKeyOrMouse, pad_slot);
       return;
     }
     if (!drawer_ || !window()) return;
+    close_hold_.Clear();  // fix 1 (I2): an opening blocks the guest's input anyway; the next close decides again
+    PublishCloseHold();
     doa4::MenuHost host;
     host.opened_by_pad = pad_slot;
     host.window = window();
@@ -2286,7 +2337,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     host.defer = [this](std::function<void()> fn) {
       app_context().CallInUIThreadDeferred(std::move(fn));
     };
-    host.close_menu = [this] { CloseMenu(); };
+    host.close_menu = [this] { CloseMenu(CloseRoute::kMenuControl); };  // Close and the controls that close the menu
     host.set_post_effect = [this](int index) { SetPostEffect(index); };
     host.set_screen_mode = [this](std::optional<doa4::display::ScreenMode> pick) { return ApplyScreenMode(pick); };
     host.set_presentation = [this](std::string_view name, std::string_view value, bool quote) {
@@ -2365,11 +2416,45 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
   }
 
-  void CloseMenu() {
+  // Fix 1 (I2): how the menu is being closed. kKeyOrMouse: Escape, the keyboard's Guide key, the test hooks;
+  // kGuide: a pad's Guide press (`guide_slot`); kMenuControl: a control in the menu (Close, Change game files, ...),
+  // which a pad's A, a key or a click can press: MenuDialog::PadPressNow tells.
+  enum class CloseRoute { kKeyOrMouse, kGuide, kMenuControl };
+
+  void CloseMenu(CloseRoute route = CloseRoute::kKeyOrMouse, std::optional<int> guide_slot = std::nullopt) {
     if (!menu_) return;
+    // I2: the pad whose press closes the menu still holds it down; that slot stays neutral to the guest until all its
+    // buttons are up (pad_menu::CloseHold, stepped in PadTick, read by OnHoldsGuestUser).
+    std::optional<int> slot;
+    uint16_t buttons = 0;
+    if (route == CloseRoute::kGuide && guide_slot) {
+      using rex::X_RESULT;  // the X_ERROR_* macros name it unqualified (rex/system/xtypes.h)
+      slot = guide_slot;
+      rex::input::X_INPUT_STATE raw{};
+      rex::input::InputSystem* input = Input();
+      if (input && input->GetRawState(uint32_t(*slot), &raw) == X_ERROR_SUCCESS) {
+        buttons = uint16_t(raw.gamepad.buttons);
+      }
+    } else if (route == CloseRoute::kMenuControl) {
+      if (const std::optional<doa4::MenuDialog::PadPress> p = menu_->PadPressNow()) {
+        slot = p->slot;
+        buttons = p->buttons;
+      }
+    }
+    close_hold_.Start(slot ? doa4::pad_menu::CloseBy::kPad : doa4::pad_menu::CloseBy::kKeyboardOrMouse, slot, buttons);
+    PublishCloseHold();
     menu_open_.store(false, std::memory_order_release);
     menu_.reset();
-    REXLOG_INFO("[doa4][UI] menu closed");
+    if (slot && close_hold_.Holds(*slot)) {
+      REXLOG_INFO("[doa4][UI] menu closed (pad slot {} held neutral until its buttons 0x{:04X} are up)", *slot, buttons);
+    } else {
+      REXLOG_INFO("[doa4][UI] menu closed");
+    }
+  }
+
+  // I2: close_hold_ (UI thread) to the flags the guest's input reads use.
+  void PublishCloseHold() {
+    for (int s = 0; s < 4; ++s) close_hold_flags_[s].store(close_hold_.Holds(s), std::memory_order_release);
   }
 
   // The game sees an untouched controller and keyboard while the menu is open
@@ -2378,6 +2463,13 @@ class DeadOrAlive4App : public rex::ReXApp {
   bool OnBlocksGuestInput() override {
     return menu_open_.load(std::memory_order_acquire) ||
            setup_open_.load(std::memory_order_acquire);
+  }
+
+  // Fix 1 (I2): the slot whose pad press closed the menu, until its buttons are up (bounded, pad_menu::CloseHold).
+  // InputSystem::GetState asks it for every user, offline (the guest's XamInputGetState) and online (ReadLocalPad's
+  // GetState(0), what this player sends as its own input). Any thread: reads only the atomics.
+  bool OnHoldsGuestUser(uint32_t user_index) override {
+    return user_index < 4 && close_hold_flags_[user_index].load(std::memory_order_acquire);
   }
 
   void ToggleDiagOverlay(rex::ui::ImGuiDrawer* drawer) {
@@ -2555,6 +2647,10 @@ class DeadOrAlive4App : public rex::ReXApp {
   // Hotkeys Task 8 (Refs #6). pad_tick_ posts PadTick (HK9); guide_watch_ is one GuideWatch per pad slot (UI thread).
   std::thread pad_tick_;
   std::array<doa4::pad_menu::GuideWatch, 4> guide_watch_{};
+  // Fix 1 (I2): the hold of the pad whose press closed the menu (UI thread: CloseMenu, ToggleMenu, PadTick) and its
+  // published copy per slot (PublishCloseHold), which OnHoldsGuestUser reads on the guest's input threads.
+  doa4::pad_menu::CloseHold close_hold_;
+  std::array<std::atomic<bool>, 4> close_hold_flags_{};
   // The port's binds by name (PortBind; UI thread): DOA4_TEST_HOTKEY presses them.
   std::map<std::string, std::function<void()>, std::less<>> port_binds_;
   // The test switches (SetUpTestSwitches; test dir only). UI thread, except test_inject_on_, which ReadLocalPad reads on
