@@ -2,21 +2,26 @@
 download and, when given, the launcher zip (the release workflow does not give one while the launcher is retired). The release workflow publishes every file of the staging folder.
 
   py -3 -I tools/release_stage.py --build <out/build/win-amd64-release> --out <staging> --tag <alpha-vX.Y.Z>
-      --port-commit <sha> --sdk-commit <sha> [--launcher-zip <path>] [--changelog <path>] [--extra <name>]
+      --port-commit <sha> --sdk-commit <sha> [--launcher-zip <path>] [--changelog <path>] [--recomplauncher <path>]
+      [--extra <name>]
 
 <staging> then holds exactly:
   dead_or_alive_4.exe, rexruntime.dll, TracyClient.dll   byte copies from --build (picked by name: nothing else there
-                                                          is ever staged)
+                                                          is ever staged; loose, because the in-game updater fetches them)
   SHA256SUMS.txt                                          "<sha256 lower hex>  <name>" per game file, LF, in that order
   THIRD_PARTY_NOTICES.md                                  a byte copy of the repository's file (the BSD notice duty)
-  DOA4-<tag>-win64.zip                                    the three, SHA256SUMS.txt, THIRD_PARTY_NOTICES.md and README-netplay.txt
+  DOA4-<tag>-Windows-x64.zip                              the three, SHA256SUMS.txt, THIRD_PARTY_NOTICES.md, README-netplay.txt
+                                                          and recomplauncher.json (a byte copy of the repository's file,
+                                                          at the top level, for RecompLauncher, issue #27; the launcher
+                                                          picks the release file by "Windows" and "x64" in its name)
                                                           (README-netplay.txt carries the tag's CHANGELOG.md section)
   DOA4-launcher.zip                                       a copy of --launcher-zip (only when given)
 Never game data. Refused (exit 1, the message names the file; nothing is staged): a missing game file; a name under
 a folder or matching *.xex, *.afs, *.sfd, *.dat (game data); a name that is not one of the three; a name given
 twice; a staging folder that is not empty; a tag that is not <channel>-v<major>.<minor>.<patch>; a commit that is not
 hex; a CHANGELOG.md without a section for the tag's <major>.<minor>.<patch> (tools/changelog_section.py).
---changelog PATH (tests only) replaces the repository's CHANGELOG.md. --extra NAME (tests only) adds one more name,
+--changelog PATH (tests only) replaces the repository's CHANGELOG.md; --recomplauncher PATH (tests only) replaces the
+repository's recomplauncher.json (a missing file is refused). --extra NAME (tests only) adds one more name,
 relative to --build, so the refusal rules can be exercised.
 """
 import argparse
@@ -37,6 +42,7 @@ README = "README-netplay.txt"
 NOTICES = "THIRD_PARTY_NOTICES.md"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAUNCHER = "DOA4-launcher.zip"
+RL_JSON = "recomplauncher.json"
 GAME_DATA = re.compile(r".*\.(xex|afs|sfd|dat)", re.IGNORECASE)
 TAG = re.compile(r"[a-z0-9]+-v(\d+\.\d+\.\d+)")
 COMMIT = re.compile(r"[0-9a-f]{7,40}")
@@ -125,6 +131,8 @@ def check_args(a):
             raise Refused(f"{name}: missing in {a.build}")
     if not os.path.isfile(os.path.join(REPO, NOTICES)):
         raise Refused(f"{NOTICES}: missing in {REPO}")
+    if not os.path.isfile(a.recomplauncher):
+        raise Refused(f"{a.recomplauncher}: the RecompLauncher file is missing")
     if a.launcher_zip is not None and not os.path.isfile(a.launcher_zip):
         raise Refused(f"{a.launcher_zip}: the launcher zip is missing")
     if os.path.exists(a.out) and (not os.path.isdir(a.out) or os.listdir(a.out)):
@@ -140,12 +148,13 @@ def stage(a):
     sums = "".join(f"{sha256(os.path.join(a.out, name))}  {name}\n" for name in GAME_FILES)
     with open(os.path.join(a.out, SUMS), "w", encoding="ascii", newline="\n") as f:
         f.write(sums)
-    zip_name = f"DOA4-{a.tag}-win64.zip"
+    zip_name = f"DOA4-{a.tag}-Windows-x64.zip"
     with zipfile.ZipFile(os.path.join(a.out, zip_name), "w", zipfile.ZIP_DEFLATED) as z:
         for name in GAME_FILES + (SUMS,):
             z.write(os.path.join(a.out, name), arcname=name)
         z.write(os.path.join(a.out, NOTICES), arcname=NOTICES)
         z.writestr(README, readme_text(a.tag, a.port_commit, a.sdk_commit, a.changes))
+        z.write(a.recomplauncher, arcname=RL_JSON)  # in the zip only: never a loose staged file
     expected = set(GAME_FILES) | {SUMS, NOTICES, zip_name}
     if a.launcher_zip is not None:
         shutil.copyfile(a.launcher_zip, os.path.join(a.out, LAUNCHER))
@@ -166,6 +175,8 @@ def main(argv=None):
     ap.add_argument("--sdk-commit", required=True)
     ap.add_argument("--launcher-zip")
     ap.add_argument("--changelog", default=changelog_section.DEFAULT, help="tests only: replaces the repository's CHANGELOG.md")
+    ap.add_argument("--recomplauncher", default=os.path.join(REPO, RL_JSON),
+                    help="tests only: replaces the repository's recomplauncher.json")
     ap.add_argument("--extra", help="tests only: one more name, relative to --build, to exercise the refusal rules")
     a = ap.parse_args(argv)
     try:

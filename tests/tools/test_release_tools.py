@@ -39,8 +39,13 @@ GAME_FILES = ["dead_or_alive_4.exe", "rexruntime.dll", "TracyClient.dll"]
 PORT = "0123456789abcdef0123456789abcdef01234567"
 SDK = "b643ea14b38f8475382840a5eb360b0d4090ae5e"
 TAG = "alpha-v0.3.0"
-ZIP = "DOA4-alpha-v0.3.0-win64.zip"
+ZIP = "DOA4-alpha-v0.3.0-Windows-x64.zip"  # issue #27: RecompLauncher picks the release file by "Windows" + "x64"
 NOTICES = "THIRD_PARTY_NOTICES.md"
+RL_JSON = "recomplauncher.json"
+# The top-level `properties` of RecompLauncher's schema (docs/recomplauncher.schema.json at elripalda/RecompLauncher
+# ba3954c, saved in notes/plans/2026-11-28-doa4-recomplauncher/), copied by hand: the schema has additionalProperties false.
+RL_SCHEMA_KEYS = frozenset(("inputs", "$schema", "format", "name", "repo", "game", "start", "prepare", "config", "folders",
+                            "exit_codes", "settings", "groups", "saves", "games", "looks", "mods", "actions", "system"))
 checks = 0
 failures = 0
 
@@ -145,13 +150,14 @@ def test_stage_exact_set(root):
     sums = read(os.path.join(out, "SHA256SUMS.txt")) if os.path.isfile(os.path.join(out, "SHA256SUMS.txt")) else b""
     check(sums == want_sums.encode("ascii"), f"stage: SHA256SUMS.txt is hashlib's three lines\n{sums!r}\nwant\n{want_sums!r}")
     check(sums.count(b"\n") == 3 and b"\r" not in sums, f"stage: SHA256SUMS.txt has exactly three LF lines (no line for the zips): {sums!r}")
-    # the zip: the three, SHA256SUMS.txt and README-netplay.txt, nothing else; each member equal to the staged file
+    # the zip: the three, SHA256SUMS.txt, the notices, README-netplay.txt and recomplauncher.json, nothing else; each
+    # member equal to the staged file
     zp = os.path.join(out, ZIP)
     members = {}
     if os.path.isfile(zp):
         with zipfile.ZipFile(zp) as z:
             members = {i.filename: z.read(i) for i in z.infolist()}
-    want_members = sorted(GAME_FILES + ["SHA256SUMS.txt", NOTICES, "README-netplay.txt"])
+    want_members = sorted(GAME_FILES + ["SHA256SUMS.txt", NOTICES, "README-netplay.txt", RL_JSON])
     check(sorted(members) == want_members, f"stage: zip members exactly {want_members}: {sorted(members)}")
     for name in GAME_FILES + ["SHA256SUMS.txt"]:
         p = os.path.join(out, name)
@@ -266,7 +272,7 @@ def test_stage_default_changelog(root):
     build = make_build(root, decoys=False)
     code, text, out = stage(root, build, launcher=False, tag="alpha-v0.3.1", changelog=None)
     check(code == 0, f"stage alpha-v0.3.1 with the repository's CHANGELOG.md: exit {code}\n{text}")
-    zp = os.path.join(out, "DOA4-alpha-v0.3.1-win64.zip")
+    zp = os.path.join(out, "DOA4-alpha-v0.3.1-Windows-x64.zip")
     raw = b""
     if os.path.isfile(zp):
         with zipfile.ZipFile(zp) as z:
@@ -274,6 +280,67 @@ def test_stage_default_changelog(root):
     for needle in (b"What's new in 0.3.1:\r\n\r\n### New\r\n- Language and subtitles are saved",
                    b"### Notes\r\n- The first start after updating rebuilds the shader cache, so it is slower once.\r\n"):
         check(needle in raw, f"stage alpha-v0.3.1: README-netplay.txt carries {needle!r}\n{raw!r}")
+
+
+def zip_members(out, zip_name=ZIP):
+    zp = os.path.join(out, zip_name)
+    if not os.path.isfile(zp):
+        return {}
+    with zipfile.ZipFile(zp) as z:
+        return {i.filename: z.read(i) for i in z.infolist()}
+
+
+def test_stage_recomplauncher_json(root):
+    # issue #27: the repository's recomplauncher.json is a top-level member of the zip, byte for byte, and is the
+    # launcher's format 1 with only keys its schema knows; the program it starts is one of the staged game files
+    import json
+    build = make_build(root, decoys=False)
+    code, text, out = stage(root, build, launcher=False)
+    check(code == 0, f"stage (recomplauncher.json): exit {code}\n{text}")
+    given = read(os.path.join(REPO, RL_JSON)) if os.path.isfile(os.path.join(REPO, RL_JSON)) else None
+    check(given is not None and len(given) > 100, f"stage: the repository has a real {RL_JSON}")
+    members = zip_members(out)
+    check(RL_JSON in members, f"stage: {RL_JSON} is a top-level zip member: {sorted(members)}")
+    check(given is not None and members.get(RL_JSON) == given, f"stage: zip member {RL_JSON} is the repository's file, byte for byte")
+    try:
+        doc = json.loads(members.get(RL_JSON, b"").decode("utf-8"))
+    except ValueError as e:
+        doc = None
+        check(False, f"stage: zip member {RL_JSON} parses as JSON: {e}")
+    if isinstance(doc, dict):
+        check(doc.get("format") == 1 and type(doc.get("format")) is int, f"stage: {RL_JSON} has format 1: {doc.get('format')!r}")
+        extra = sorted(set(doc) - RL_SCHEMA_KEYS)
+        check(extra == [], f"stage: {RL_JSON} has only the schema's top-level keys; unknown: {extra}")
+        program = (doc.get("start") or {}).get("program") or [None]
+        check(program[0] in GAME_FILES, f"stage: {RL_JSON} start.program[0] {program[0]!r} is one of {GAME_FILES}")
+    # every name our own updater fetches (updater::kFiles) and SHA256SUMS.txt stay loose staged files
+    header = read(os.path.join(REPO, "src", "doa4_updater.h")).decode("utf-8")
+    m = re.search(r"kFiles\[\]\s*=\s*\{([^}]*)\}", header)
+    kfiles = re.findall(r'"([^"]+)"', m.group(1)) if m else []
+    check(sorted(kfiles) == sorted(GAME_FILES), f"stage: updater::kFiles is the three game files: {kfiles}")
+    for name in kfiles + ["SHA256SUMS.txt"]:
+        check(os.path.isfile(os.path.join(out, name)), f"stage: {name} is a loose staged file: {staged_names(out)}")
+
+
+def test_stage_never_ships_the_toml(root):
+    # a player's dead_or_alive_4.toml left in the build folder is staged nowhere (loose or in the zip)
+    build = make_build(root)
+    write(os.path.join(build, "dead_or_alive_4.toml"), b"fullscreen = true\n")
+    code, text, out = stage(root, build)
+    check(code == 0, f"stage with a toml in the build folder: exit {code}\n{text}")
+    members = zip_members(out)
+    check(len(members) == 7, f"stage with a toml: the zip was read ({len(members)} members)")
+    for name in list(members) + staged_names(out):
+        check(name.lower() != "dead_or_alive_4.toml", f"stage: {name} is not the build folder's toml")
+
+
+def test_stage_missing_recomplauncher_refused(root):
+    build = make_build(root, decoys=False)
+    missing = os.path.join(root, "no such recomplauncher.json")
+    code, text, out = stage(root, build, "--recomplauncher", missing)
+    check(code == 1 and missing in text and "Traceback" not in text,
+          f"stage --recomplauncher <missing>: refused, the message names it: exit {code}\n{text}")
+    check(staged_names(out) == [], f"stage --recomplauncher <missing>: nothing staged: {staged_names(out)}")
 
 
 def refusal(fn, *args):
