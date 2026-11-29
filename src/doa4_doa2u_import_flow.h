@@ -68,9 +68,10 @@ inline constexpr std::string_view kOfferSkipButton = "Start without DOA2U costum
 inline constexpr std::string_view kChosenPrefix = "DOA2U costumes from: ";
 
 // ---- Free space (G8) ------------------------------------------------------------------------------------------------
-// PROVISIONAL until Task 7 Run 1 measures the full-import peak (S11; Task 0 did not measure it): Task 2's measured peak
-// of costumes_work for 24 recipes, 250,117,457 bytes, scaled to the 255 recipes of a full import is 2.66e9 bytes,
-// rounded up to 3 GiB. An image source adds the extract (constraints "Space check": the folder total is 4,184 MB).
+// Measured (Task 7 Run 1, ledger 2026-11-29 06:09; final review A m-1, OP-SDD39), sampling costumes_work and the new
+// library N every 5 s over a full import: the largest sum seen was 2,409.5 MB, and the bound max(costumes_work) +
+// max(N) = 2,177.4 + 671.0 = 2,848 MB is under 3 GiB with about 370 MB of room (a 5 s sample can miss a shorter peak).
+// An image source adds the extract (constraints "Space check": the folder total is 4,184 MB).
 inline constexpr uint64_t kImportPeakBytes = uint64_t(3) << 30;
 inline constexpr uint64_t kDiscExtractBytes = uint64_t(4184) << 20;
 

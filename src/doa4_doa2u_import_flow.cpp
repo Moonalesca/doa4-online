@@ -9,6 +9,7 @@
 #include <ctime>
 #include <exception>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <system_error>
 #include <thread>
@@ -119,6 +120,25 @@ void SumOld(const fs::path& user_data, Result& r) {
   }
 }
 
+// The ready marker M = <ud>/costumes_work/doa2u.ready (swap.h) as one Seen: its bytes and write time; nullopt when it
+// is absent or cannot be read.
+struct Seen {
+  std::string bytes;
+  fs::file_time_type time;
+  bool operator==(const Seen&) const = default;
+};
+fs::path ReadyMarker(const fs::path& user_data) { return user_data / "costumes_work" / "doa2u.ready"; }
+std::optional<Seen> SeeMarker(const fs::path& m) {
+  std::error_code ec;
+  Seen s;
+  s.time = fs::last_write_time(m, ec);
+  if (ec) return std::nullopt;
+  std::ifstream in(m, std::ios::binary);
+  if (!in) return std::nullopt;
+  s.bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  return s;
+}
+
 // ChildJob behind Job.
 struct ChildJobAdapter : Job {
   std::unique_ptr<ChildJob> child;
@@ -223,6 +243,8 @@ struct FlowBridge {
     PostProgress(run, starting);
     std::shared_ptr<Job> job;
     std::string error;
+    const fs::path marker = ReadyMarker(R.user_data);
+    const std::optional<Seen> marker_before = SeeMarker(marker);  // DropMarker's "not this run's" reference
     if (R.start_job) {
       try {  // ChildJob::Start can throw on a path that is not valid UTF-16 (Task 3 review M5)
         job = R.start_job(BuildRequest(R.exe_folder, R.user_data, R.game_root, doa2u, R.log), &error);
@@ -264,11 +286,35 @@ struct FlowBridge {
     }
     Result r = JudgeChild(lines, job->exit_code(), R.cancel.load());
     r.log = job->log_path();
+    if (r.outcome != Outcome::kReady) DropMarker(run, marker, marker_before);
     {
       std::lock_guard<std::mutex> lock(R.m);
       R.job.reset();
     }
     return r;
+  }
+
+  // OP-SDD39 (final review A, I-1). importer.py writes M (version file, then M) before its sweep and its "@result
+  // ready"; a cancel, a game exit (Shutdown's cancel) or a failure after that point is judged kCancelled / kFailed
+  // with "Nothing was changed", yet CompleteSwapAtStart would put N in place at the next start. So once a started
+  // child has ended (running() false: the importer process, the only writer of M, is gone and its lock with it) and the
+  // outcome is not kReady, the worker removes M, and the swap takes its "N without M" row: N is left alone and the next
+  // import moves it to costumes_old. An M equal to the one seen before the child started (bytes and write time) is not
+  // this run's (no import rewrote it) and stays. Runs before the result is posted, so in this process no later Start
+  // (refused until kResult, and for good after Shutdown) can overlap it. A worker Shutdown abandoned (detached) still
+  // removes M when it gets here, inside this process's life only: it dies with the process. Not covered: the process
+  // ending before the worker gets here (the detach case); then M stays and the next start installs the N it names.
+  static void DropMarker(const std::shared_ptr<Run>& run, const fs::path& marker, const std::optional<Seen>& before) {
+    std::error_code ec;
+    if (!fs::exists(marker, ec)) return;
+    const std::optional<Seen> now = SeeMarker(marker);
+    if (before && now && *before == *now) return;
+    if (!fs::remove(marker, ec) || ec) {
+      PostLog(run, "could not remove " + Utf8(marker) + " (" + (ec ? ec.message() : std::string("not removed")) +
+                       "): the next start may put the unfinished import's costumes in place");
+      return;
+    }
+    PostLog(run, Utf8(marker) + " removed (the import did not end ready; its doa2u.new is left alone at the next start)");
   }
 };
 

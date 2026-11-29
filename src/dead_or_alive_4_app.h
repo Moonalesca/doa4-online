@@ -406,10 +406,16 @@ class DeadOrAlive4App : public rex::ReXApp {
 
   // Game exit (plan-check S10; OnShutdown, after EndMenuSuits). The shutdown watchdog (doa4_app_hooks.cpp, armed at the top
   // of OnShutdown) ends the process 5 s after it was armed. This bound, plus the one X2 join that can be busy with it
-  // (EndStartupSuits or EndMenuSuits: the start-up flow is gone before the menu's exists), stays well under that: 1.5 s
-  // here + about 1.05 s for X2 (its cancel is looked at between 4 MiB reads, with CancelSynchronousIo every 10 ms, its rename
-  // retries take about a second, and its waiter polls every 50 ms) = about 2.55 s. A Shutdown that ends the child returns
-  // within one poll (250 ms); only a disc extract blocked in a read uses the whole bound, and its worker is then detached.
+  // (EndStartupSuits or EndMenuSuits: the start-up flow is gone before the menu's exists), is about 2.55 s: 1.5 s here +
+  // about 1.05 s for X2 (its cancel is looked at between 4 MiB reads, with CancelSynchronousIo every 10 ms, its rename
+  // retries take about a second, and its waiter polls every 50 ms). That is NOT the whole budget: OnShutdown's earlier
+  // steps share the same 5 s (the updater up to 1 s mid-swap, Discord up to 0.25 s, the lobby's UPnP removal up to 2 s,
+  // the photo drain up to 1.9 s), so in the worst case the watchdog ends the process before or during this step (final
+  // review A m-2, OP-SDD39). The outcome is still safe: the process exit closes the ChildJob's job handle, and
+  // KILL_ON_JOB_CLOSE (doa4_doa2u_import_runner.cpp) ends the importer's whole process tree; only the flow's clean-up
+  // after the child (the ready marker's removal, flow.cpp DropMarker) is then skipped. A Shutdown that ends the child
+  // returns within one poll (250 ms); only a disc extract blocked in a read uses the whole bound, and its worker is then
+  // detached.
   static constexpr std::chrono::milliseconds kDoa2uShutdownBound{1500};
   void EndDoa2uImport() {
     if (!doa2u_flow_) return;

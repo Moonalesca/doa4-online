@@ -126,10 +126,11 @@ struct FakeJob : Job {
   bool until_kill = false;
   int kills_needed = 1;
   mutable size_t next = 0;
+  fs::path marker;  // OP-SDD39 (A I-1): non-empty: the first running() call writes it, as importer.py's write_ready
   Clock::time_point safety = Clock::now() + std::chrono::seconds(4);
   ~FakeJob() override { st->destroyed = true; }
   bool running() const override {
-    ++st->running_calls;
+    if (++st->running_calls == 1 && !marker.empty()) WriteFile(marker, "0123456789abcdef0123456789abcdef01234567\n");
     if (next < chunks.size()) {
       std::ofstream f(log, std::ios::binary | std::ios::app);
       f << chunks[next++];
@@ -163,6 +164,7 @@ struct Fake {
   bool until_kill = false;
   int kills_needed = 1;
   std::string log_suffix;  // the job creates <stem><suffix>.log instead of the requested name
+  fs::path marker;         // the job writes it at its first running() call (FakeJob::marker)
   bool start_throw = false, start_null = false;
   std::shared_ptr<JobState> job = std::make_shared<JobState>();
   // the disc
@@ -226,6 +228,7 @@ struct Fake {
       j->exit = exit;
       j->until_kill = until_kill;
       j->kills_needed = kills_needed;
+      j->marker = marker;
       return j;
     };
     e.extract_disc = [this](const fs::path& image, const fs::path& target, std::function<bool()> cancelled,
@@ -1472,6 +1475,162 @@ static void TestBackOffered() {
   CHECK(!flow.can_retry() && flow.back_offered());  // never a dead end
 }
 
+// OP-SDD39 (final review A, I-1): importer.py writes the ready marker M (<ud>/costumes_work/doa2u.ready) before its
+// sweep and its "@result ready". A child that wrote M and then did not end ready (cancel, failure, game exit) must leave
+// no M, so the next start's CompleteSwapAtStart takes its "N without M" row (N left alone) and the result screen's
+// "Nothing was changed" is true. kReady keeps M. An M that was there before the child started, byte for byte and with
+// its write time, is not this run's and stays (no child started, or the child never reached write_ready).
+static fs::path MarkerOf(const Env& e) { return e.ud / "costumes_work" / "doa2u.ready"; }
+static fs::path NewManifestOf(const Env& e) { return e.ud / "costumes_work" / "doa2u.new" / "manifest.txt"; }
+static std::string ReadAll(const fs::path& p) {
+  std::ifstream f(p, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+static const std::string kFakeMarker = "0123456789abcdef0123456789abcdef01234567\n";  // FakeJob's M bytes
+
+static void TestReadyMarker() {
+  g_row = "flow_marker_cancel";
+  {
+    Env e = MakeEnv("marker_cancel");
+    WriteFile(NewManifestOf(e), "manifest\n");
+    Fake f;
+    f.real_thread = true;
+    f.until_kill = true;
+    f.chunks = {"@phase converting\n@progress 9 9\n@phase writing\n"};
+    f.marker = MarkerOf(e);
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    const auto end = Clock::now() + std::chrono::seconds(3);
+    while (f.job->running_calls.load() < 3 && Clock::now() < end)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(ReadAll(MarkerOf(e)) == kFakeMarker);  // precondition: the child wrote M before the cancel
+    flow.Cancel();
+    CHECK(f.PumpUntilResult(flow));
+    if (f.thread.joinable()) f.thread.join();
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kCancelled);
+    CHECK_LINES(flow.ResultLines(), Lines{S(kCancelledLine)});
+    CHECK(!fs::exists(MarkerOf(e)));
+    CHECK(ReadAll(NewManifestOf(e)) == "manifest\n");  // N is the swap's to leave alone, never the flow's to remove
+    CHECK(AnyHas(f.logs, "doa2u.ready removed"));
+  }
+  g_row = "flow_marker_failed";
+  {
+    Env e = MakeEnv("marker_failed");
+    Fake f;
+    f.chunks = {"@phase writing\n"};
+    f.exit = 1;
+    f.marker = MarkerOf(e);
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kFailed);
+    CHECK(flow.result() && flow.result()->detail == "the importer ended with exit code 1");
+    CHECK(!fs::exists(MarkerOf(e)));
+  }
+  g_row = "flow_marker_ready_exit_not_0";  // "@result ready" with exit 3 is kFailed (JudgeChild): no M either
+  {
+    Env e = MakeEnv("marker_ready_exit");
+    Fake f;
+    f.chunks = kReadyChunks;
+    f.exit = 3;
+    f.marker = MarkerOf(e);
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kFailed);
+    CHECK(!fs::exists(MarkerOf(e)));
+  }
+  g_row = "flow_marker_ready";
+  {
+    Env e = MakeEnv("marker_ready");
+    Fake f;
+    f.chunks = kReadyChunks;
+    f.marker = MarkerOf(e);
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
+    CHECK(ReadAll(MarkerOf(e)) == kFakeMarker);
+  }
+  g_row = "flow_marker_before_kept";  // M before the start, the child never rewrote it: not this run's, kept
+  {
+    Env e = MakeEnv("marker_before");
+    WriteFile(MarkerOf(e), "earlier\n");
+    Fake f;
+    f.chunks = {"@phase checking\n"};
+    f.exit = 1;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(f.requests.size() == 1);  // a child was started
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kFailed);
+    CHECK(ReadAll(MarkerOf(e)) == "earlier\n");
+  }
+  g_row = "flow_marker_no_child_kept";  // no child started (start_null): M untouched
+  {
+    Env e = MakeEnv("marker_nochild");
+    WriteFile(MarkerOf(e), "earlier\n");
+    Fake f;
+    f.start_null = true;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kFailed);
+    CHECK(ReadAll(MarkerOf(e)) == "earlier\n");
+  }
+  g_row = "flow_marker_rewritten";  // M before the start, rewritten by the child, then a failure: this run's, removed
+  {
+    Env e = MakeEnv("marker_rewritten");
+    WriteFile(MarkerOf(e), "earlier\n");
+    Fake f;
+    f.chunks = {"@phase writing\n"};
+    f.exit = 1;
+    f.marker = MarkerOf(e);
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kFailed);
+    CHECK(!fs::exists(MarkerOf(e)));
+  }
+  g_row = "flow_marker_same_bytes_rewritten";  // the child rewrote M with the same bytes (the same library): a new write
+  {                                            // time makes it this run's, removed
+    Env e = MakeEnv("marker_same_bytes");
+    WriteFile(MarkerOf(e), kFakeMarker);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));  // a write time the child's rewrite cannot share
+    Fake f;
+    f.chunks = {"@phase writing\n"};
+    f.exit = 1;
+    f.marker = MarkerOf(e);
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kFailed);
+    CHECK(!fs::exists(MarkerOf(e)));
+  }
+  g_row = "flow_marker_shutdown";  // game exit mid-run (Shutdown's cancel path): no M once the worker ended
+  {
+    Env e = MakeEnv("marker_shutdown");
+    Fake f;
+    f.real_thread = true;
+    f.until_kill = true;
+    f.kills_needed = 2;
+    f.chunks = {"@phase writing\n"};
+    f.marker = MarkerOf(e);
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    const auto end = Clock::now() + std::chrono::seconds(3);
+    while (f.job->running_calls.load() < 3 && Clock::now() < end)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(ReadAll(MarkerOf(e)) == kFakeMarker);
+    CHECK(flow.Shutdown(std::chrono::milliseconds(2000)));
+    CHECK(!fs::exists(MarkerOf(e)));  // gone when Shutdown returned true (the worker had finished), before any join
+    if (f.thread.joinable()) f.thread.join();
+    CHECK(f.pending_calls == std::vector<bool>{true});
+  }
+}
+
 int main() {
   TestTexts();
   TestDecideStartup();
@@ -1503,6 +1662,7 @@ int main() {
   TestExtractCancel();
   TestQueuedEdges();
   TestBackOffered();
+  TestReadyMarker();
   std::error_code ec;
   fs::remove_all(TempRoot(), ec);
   if (g_failures == 0) {
