@@ -19,8 +19,10 @@
 // keep their own counts).
 //
 // Evidence (R341, R323): "board ui: <reset drop|loading early|failure text|W loading|W failure> @<overlapped 8 hex>"
-// when a hook acts; each is bounded by its mechanism to once per request per wait (a hold is dropped once; an adjusted
-// start is >= 5000 ms old, so the gate is false until the game stores a new start; a failed mark is taken once). Each
+// when a hook acts (M1 U16b-1, R358: also "W no world", W's dialog given the no-world text for a vote-totals board's
+// mark, and "no world on S refused", such a mark taken by S, which shows no text for it); each is bounded by its
+// mechanism to once per request per wait (a hold is dropped once; an adjusted start is >= 5000 ms old, so the gate is
+// false until the game stores a new start; a failed mark is taken once). Each
 // hook's first action writes once "board ui: <hook> thread 0x<n>" (rp_live.h CurrentThreadNumber), beside the frame
 // step's "boards: frame step thread 0x<n>" (rp_live.cpp BoardStep).
 //
@@ -58,6 +60,7 @@ REX_EXTERN(sub_823B3570);  // fix 3: the message close (no argument, returns r3 
 namespace {
 namespace ui = doa4::rp::board_ui;
 namespace live = doa4::rp::live;
+namespace fail = doa4::rp::board_fail;  // M1 U16b-1 (R358): the failed mark's kind
 
 constexpr uint32_t kLrS = 0x824BF090;  // the lr our guest calls from the S hook carry (sub_824BF090's entry)
 constexpr uint32_t kLrW = 0x824AAA18;  // ... from the W wait hook (sub_824AAA18's entry)
@@ -166,6 +169,24 @@ uint32_t FailureText() {
     uint8_t* host = memory->TranslateVirtual<uint8_t*>(b);
     for (uint32_t i = 0; i < kTextUnits; ++i) {
       rex::memory::store_and_swap<uint16_t>(host + 2 * i, uint16_t(ui::kFailureText[i]));
+    }
+    return b;
+  }();
+  return block;
+}
+
+// M1 U16b-1 (R358, G2): W's text for a vote-totals board's mark (kNoWorld), built once like FailureText (at W's first
+// no-world take), never freed, with its OWN unit count (kTextUnits sizes the failure text only; TextShown, the S
+// path's, keeps it). 0 when no block could be had: then W is not armed and the game's dialog keeps its own words.
+constexpr uint32_t kNoWorldUnits = uint32_t(sizeof(ui::kNoWorldText) / sizeof(char16_t));  // the terminator included
+uint32_t NoWorldText() {
+  static const uint32_t block = [] {
+    rex::memory::Memory* memory = Mem();
+    const uint32_t b = memory ? memory->SystemHeapAlloc(kNoWorldUnits * 2) : 0;
+    if (b == 0) return uint32_t(0);
+    uint8_t* host = memory->TranslateVirtual<uint8_t*>(b);
+    for (uint32_t i = 0; i < kNoWorldUnits; ++i) {
+      rex::memory::store_and_swap<uint16_t>(host + 2 * i, uint16_t(ui::kNoWorldText[i]));
     }
     return b;
   }();
@@ -329,8 +350,11 @@ REX_HOOK_RAW(sub_824BF090) {
       }
       if (act == ui::FailText::Act::kTake && FailureText() != 0) {
         ThreadLine(g_thread_s, "sub_824BF090");
-        g_fail.Took(live::BoardFailedTake(*request + ui::kOverlapped));
+        // M1 U16b-1 (R358): S takes only a download failure's mark; a no-world mark (W's) is spent here and refused
+        const fail::FailKind kind = live::BoardFailedTake(*request + ui::kOverlapped);
+        g_fail.Took(ui::STakes(kind));
         g_fail_overlapped = *request + ui::kOverlapped;  // the evidence line's object (O is freed by the original)
+        if (kind == fail::FailKind::kNoWorld) Evidence("no world on S refused", g_fail_overlapped);  // once per take
       }
     }
   }
@@ -418,21 +442,38 @@ REX_HOOK_RAW(sub_824AAA18) {
 REX_HOOK_RAW(sub_824AAB58) {
   const uint32_t wb = ctx.r3.u32;
   uint32_t overlapped = 0;
+  const char* evidence = "W failure";
   if (live::BoardHoldsOn()) {
     const std::optional<uint8_t> error_up = Read8(wb + ui::kWbErrorUp);
     const std::optional<uint32_t> request = Read32(ui::kBoardWRequest);
-    if (error_up && request && ui::WTakeGate(BoardWait(wb), *error_up, *request) && FailureText() != 0) {
+    if (error_up && request && ui::WTakeGate(BoardWait(wb), *error_up, *request)) {
       ThreadLine(g_thread_we, "sub_824AAB58");
-      if (live::BoardFailedTake(*request + ui::kOverlapped)) {
+      // M1 U16b-1 (R358, G2): the mark's kind picks the text (rp_board_ui.h WTextFor): the failure text for a download
+      // failure, "World rankings are not available yet." for a vote-totals board, none without a mark. Armed only when
+      // that text's block exists (else the game's dialog keeps its own words).
+      const fail::FailKind kind = live::BoardFailedTake(*request + ui::kOverlapped);
+      uint32_t text = 0;
+      switch (ui::WTextFor(kind)) {
+        case ui::WText::kFailure:
+          text = FailureText();
+          break;
+        case ui::WText::kNoWorld:
+          text = NoWorldText();
+          evidence = "W no world";
+          break;
+        case ui::WText::kNone:
+          break;
+      }
+      if (text != 0) {
         overlapped = *request + ui::kOverlapped;
-        t_w_text = FailureText();
+        t_w_text = text;
       }
     }
   }
   t_w_swapped = false;
   __imp__sub_824AAB58(ctx, base);
   t_w_text = 0;
-  if (t_w_swapped) Evidence("W failure", overlapped);
+  if (t_w_swapped) Evidence(evidence, overlapped);
   t_w_swapped = false;
 }
 

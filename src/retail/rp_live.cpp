@@ -202,11 +202,12 @@ struct State {
   rpo::sessions::Table sessions;
   // M1 B3 (R314; rp_live.h "the ranking boards' holds"), all under overlapped_mu: the hold list (StatsEnum marks,
   // EnumerateLater claims, the frame step BoardStep completes, CancelHook and BoardDropHold remove); the overlapped
-  // values the frame step completed as failed (BoardFailedTake; at most kMaxFailedMarks, the oldest forgotten); and the
+  // values the frame step completed as failed, each with its mark kind (BoardFailedTake; rp_board_fail.h FailMarks, a
+  // fixed list of kMaxFailedMarks, the oldest forgotten, never allocates; M1 U16b-1, R358); and the
   // results blocks whose free BlockKeeper asked while a hold still pointed at them (freed by the frame step once no
   // hold does; a block whose hold was COMPLETED is kept for the process, as the reference never frees its blocks).
   rpo::board_hold::HoldList board_holds;
-  std::vector<uint32_t> board_failed;
+  board_fail::FailMarks board_failed;
   std::vector<uint32_t> board_kept;
   // M1 B3 Task 3b, R335/R336 (extends fix 1's R332): one reference per ENTRY of board_holds, mark or claim, to its
   // enumerator, keyed by the entry's (handle, enumerator) pair (rpo_board_hold.h KeptRef; never by handle alone, never
@@ -225,6 +226,7 @@ struct State {
   std::vector<rpo::board_hold::KeptRef<rex::system::object_ref<rex::system::XEnumerator>>> board_refs;
 };
 constexpr size_t kMaxFailedMarks = 16;  // M1 B3: a few game objects' overlapped values
+static_assert(kMaxFailedMarks == board_fail::FailMarks::kMax);  // M1 U16b-1 (R358): the list's own bound
 State& St() {
   static State* s = new State;  // never destroyed: a guest thread may call a hook while the process exits
   return *s;
@@ -808,6 +810,9 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
                 if (ask.key) hold->key = *ask.key;
                 hold->began_ms = rpo::live::BoardNow();  // ONE CLOCK (rpo_live.h BoardNow)
                 hold->ready = !(rpo::board_hold::InAllowList(r, *rep.views) && ask.key && !page);
+                // M1 U16b-1 (R358, G1): a vote-totals board (no server tally) fails at the first frame step with its
+                // own mark kind (Decide's row 0); the block stays the own-row block (never 0 rows, rp_enum.h).
+                hold->no_world = rpo::board_hold::HasVoteTotalView(*rep.views);
                 hold_ref = e;  // Task 3b (R336b): object_ref<XEnumerator> from e (xobject.h:269-275, noexcept)
               }
               std::memcpy(Host(block), reply.bytes.data(), reply.bytes.size());  // == size bytes
@@ -2370,11 +2375,11 @@ static_assert(kBoardFailResult == 0x65B && kBoardFailExtended == 0x8007065B);
 constexpr uint32_t kBadParameter = 0x57;                      // X_ERROR_INVALID_PARAMETER (the SDK's run, buffer 0)
 constexpr uint32_t kShortBuffer = 0x7A;                       // X_ERROR_INSUFFICIENT_BUFFER (R329)
 
-// The failed mark of `overlapped` (BoardFailedTake), once. Under overlapped_mu.
-void MarkBoardFailed(State& s, uint32_t overlapped) {
-  if (std::find(s.board_failed.begin(), s.board_failed.end(), overlapped) != s.board_failed.end()) return;
-  if (s.board_failed.size() >= kMaxFailedMarks) s.board_failed.erase(s.board_failed.begin());
-  s.board_failed.push_back(overlapped);
+// The failed mark of `overlapped` (BoardFailedTake) with its kind, once per overlapped (a re-mark takes the new kind
+// in place; full: the oldest forgotten). `kind` is kDownload or kNoWorld (rpo_board_hold.h FailKindOf; M1 U16b-1,
+// R358). Under overlapped_mu. Never allocates (FailMarks is a fixed array).
+void MarkBoardFailed(State& s, uint32_t overlapped, board_fail::FailKind kind) {
+  s.board_failed.Mark(overlapped, kind);
 }
 
 // enumerate_later (sdk-ro live_hooks.h:80-93: the SDK marks NOTHING before it asks; 997 queues nothing, any other value
@@ -2416,7 +2421,7 @@ std::optional<uint32_t> EnumerateLater(uint32_t handle, uint32_t buffer, uint32_
       uint8_t* p = Host(overlapped);
       rex::system::XOverlappedSetResult(p, async::kPending);
       rex::system::XOverlappedSetContext(p, rex::system::XThread::GetCurrentThreadHandle());
-      std::erase(s.board_failed, overlapped);
+      s.board_failed.Clear(overlapped);
       return async::kPending;
     }
     case rpo::board_hold::ClaimResult::kAgain:
@@ -2515,7 +2520,6 @@ void BoardStep() {
     {  // Phase B: the decisions and the completions, each one step under the lock
       std::lock_guard<std::mutex> olock(s.overlapped_mu);
       BoardRefsAtEnd at_end{s, out};  // Task 3b (R336e): each removed hold's reference into `out`, on every exit
-      s.board_failed.reserve(kMaxFailedMarks);  // F4: MarkBoardFailed below then never allocates
       std::vector<uint32_t> claimed;
       for (const bh::Hold& h : s.board_holds.All()) {
         if (h.enumerated) claimed.push_back(h.overlapped);
@@ -2585,9 +2589,9 @@ void BoardStep() {
         }
         if (failed) what = "failed (" + why + ")";
         // Fix 1 (F4): first the path, from reads only (nothing written yet); then everything that allocates (the
-        // lines, the scratch buffer, the failed mark); then the guest writes and the completion, and at once the hold's
-        // Remove (its reference leaves at the section's end: BoardRefsAtEnd, Task 3b). Nothing after the first guest
-        // write allocates or throws.
+        // lines, the scratch buffer) and the failed mark (a fixed list since M1 U16b-1); then the guest writes and the
+        // completion, and at once the hold's Remove (its reference leaves at the section's end: BoardRefsAtEnd, Task
+        // 3b). Nothing after the first guest write allocates or throws.
         enum class Path { kNoWrite /* removed, nothing written */, kFail, kNullBuffer, kShort, kServe };
         Path path = Path::kNoWrite;
         if (!Mapped(ov, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) {
@@ -2621,7 +2625,8 @@ void BoardStep() {
         if (block_kept) {
           lines.push_back(fmt::format("boards: block @{} kept for the process (its hold completed)", Hex8(results)));
         }
-        if (path == Path::kFail) MarkBoardFailed(s, ov);  // for BoardFailedTake; within the reserve: no allocation
+        // for BoardFailedTake, with the hold's kind (M1 U16b-1, R358): a fixed list, no allocation
+        if (path == Path::kFail) MarkBoardFailed(s, ov, rpo::board_hold::FailKindOf(*h));
         switch (path) {  // the guest writes and the completion
           case Path::kNoWrite:
             break;
@@ -2809,13 +2814,10 @@ bool BoardHoldsOn() {
          rpo::live::Started() == rpo::live::Start::kOnline;
 }
 
-bool BoardFailedTake(uint32_t overlapped) {
+board_fail::FailKind BoardFailedTake(uint32_t overlapped) {
   State& s = St();
   std::lock_guard<std::mutex> olock(s.overlapped_mu);
-  const auto it = std::find(s.board_failed.begin(), s.board_failed.end(), overlapped);
-  if (it == s.board_failed.end()) return false;
-  s.board_failed.erase(it);
-  return true;
+  return s.board_failed.Take(overlapped);  // M1 U16b-1 (R358): the mark's kind, kNone when none; removed when taken
 }
 
 bool BoardDropHold(uint32_t overlapped) {

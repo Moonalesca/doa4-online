@@ -179,6 +179,7 @@
 
 #include <cstdint>
 
+#include "rp_board_fail.h"  // board_fail::FailKind (M1 U16b-1)
 #include "rp_switch.h"
 
 namespace doa4::rp::live {
@@ -214,9 +215,11 @@ void Entry(const char* function, uint32_t r3, uint32_t r4, uint32_t lr);
 // the SDK's path as today, M1 B3 fix 1, R331). Every hold, an unclaimed mark included, keeps a reference to its
 // enumerator from its Mark until it leaves the list (a claim keeps the mark's; fix 1, R332; M1 B3 Task 3b, R335/R336).
 bool BoardHoldsOn();
-// True ONCE for a board request on `overlapped` that the frame step completed as failed (the failure text's mark; the
-// game hook of a later task reads it); cleared when taken and at the next successful claim on that overlapped.
-bool BoardFailedTake(uint32_t overlapped);
+// The mark's kind ONCE for a board request on `overlapped` that the frame step completed as failed (the failure text's
+// mark, read by rp_board_ui_hooks.cpp's S and W hooks): kDownload for a download failure, kNoWorld for a vote-totals
+// board (M1 U16b-1, R358), kNone when there is no mark; removed when taken and at the next successful claim on that
+// overlapped.
+board_fail::FailKind BoardFailedTake(uint32_t overlapped);
 // A reset of the claimed hold on `overlapped` (a later task's game hook): removed with NO completion and nothing
 // written into guest memory; one line "boards: hold @<overlapped> dropped (reset) after <ms> ms" when one was found.
 // M1 B3 Task 5 (R341): true when a hold was found (the reset hook's "board ui: reset drop" line is written only then).
