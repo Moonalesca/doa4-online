@@ -69,6 +69,16 @@ def derive_templates(doa4_dir, data_dir, pins=None, template_map=None):
         ours = game["templates_verified"] and not from_afs & set(differ)
         raise ImportRefused(game["xex"], reason, code=OTHER if ours else DOA4_DIFFER)
     os.makedirs(data_dir, exist_ok=True)
+    # OP-SDD39 (final review B m4): a run killed between a temp write and its rename leaves <name>.tmp<its pid>
+    # (game-derived bytes) beside the templates; no later run has its pid, so every <template name>.tmp* is removed here,
+    # before this run writes. A removal that fails is left (reuse.engine_fingerprint ignores *.tmp* files).
+    prefixes = tuple(name.lower() + ".tmp" for name, _data in built)
+    for entry in os.listdir(data_dir):
+        if entry.lower().startswith(prefixes) and os.path.isfile(os.path.join(data_dir, entry)):
+            try:
+                os.remove(os.path.join(data_dir, entry))
+            except OSError:
+                pass
     written = []
     for name, data in built:
         target = os.path.join(data_dir, name)

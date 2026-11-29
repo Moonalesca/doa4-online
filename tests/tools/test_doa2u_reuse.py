@@ -176,6 +176,24 @@ class FingerprintTests(ti.TempCase):
         self.assertNotEqual(reuse.engine_fingerprint(engine), fp)
         os.remove(path("data/added.json"))
         self.assertEqual(reuse.engine_fingerprint(engine), fp)
+        # OP-SDD39 (final review B m4): a killed templates phase leaves <template>.tmp<pid> in data/; *.tmp* files are
+        # not in the fingerprint, so such a leftover does not make every reuse store entry miss. A name holding "tmp"
+        # without ".tmp" still counts.
+        for rel in ("data/model-template.tpr.tmp4242", "data/native-82c2b2b0.bin.tmp7", "native/x.tmp"):
+            self.write("editor/_internal/" + rel, b"a killed run's temp file")
+            try:
+                with self.subTest(temp=rel):
+                    self.assertEqual(reuse.engine_fingerprint(engine), fp)
+            finally:
+                os.remove(path(rel))
+        for rel in ("data/tmpl.json", "data/model-template.tpr.bak", "data/atmp.json"):
+            self.write("editor/_internal/" + rel, b"{}")
+            try:
+                with self.subTest(counted=rel):
+                    self.assertNotEqual(reuse.engine_fingerprint(engine), fp)
+            finally:
+                os.remove(path(rel))
+        self.assertEqual(reuse.engine_fingerprint(engine), fp)
         os.remove(path("engine.zip"))      # an engine without package.json or engine.zip is not hashed at all
         with self.assertRaises(FileNotFoundError) as cm:
             reuse.engine_fingerprint(engine)

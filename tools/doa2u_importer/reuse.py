@@ -19,6 +19,7 @@ folder and renames it into place; get() verifies every recorded file and returns
 clean_attempt(folder, outputs) removes everything in a converted attempt folder except its outputs (Task 0's KEEP
 list, np_runs/d2u2op/t0/RESULTS.md "Disk"; those are what output_files() names).
 """
+import fnmatch
 import hashlib
 import json
 import os
@@ -112,7 +113,8 @@ def _pin(path):
 def engine_fingerprint(engine_dir):
     """Fix round 1 (I1 ruling, over R1's two-file engine_hashes): the SHA-256 of the canonical JSON (no whitespace,
     ASCII) of the sorted list [relative path with /, size, SHA-256] of every file under <engine>/_internal, leaving out
-    __pycache__ folders and *.pyc files. It covers engine.zip, the data files the worker reads (the derived templates
+    __pycache__ folders, *.pyc files and *.tmp* files (any case; OP-SDD39: a killed run's temp file). It covers
+    engine.zip, the data files the worker reads (the derived templates
     included), native/ (the probes and their DLLs) and python/ (numpy, PIL). FileNotFoundError when package.json or
     engine.zip is missing (not an editor folder)."""
     internal = os.path.join(engine_dir, "_internal")
@@ -124,7 +126,9 @@ def engine_fingerprint(engine_dir):
     for folder, dirs, files in os.walk(internal):
         dirs[:] = [d for d in dirs if d != "__pycache__"]
         for name in files:
-            if name.endswith(".pyc"):
+            # OP-SDD39 (final review B m4): *.tmp* is a writer's temp file (templates.py's <name>.tmp<pid>, left by a
+            # killed run): never part of the engine, so a leftover cannot make every store entry miss
+            if name.endswith(".pyc") or fnmatch.fnmatchcase(name.lower(), "*.tmp*"):
                 continue
             path = os.path.join(folder, name)
             rows.append([os.path.relpath(path, internal).replace(os.sep, "/"), os.path.getsize(path), _sha256(path)])

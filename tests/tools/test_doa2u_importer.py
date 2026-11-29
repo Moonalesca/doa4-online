@@ -383,6 +383,20 @@ class TemplateTests(TempCase):
         self.assertEqual(struct.unpack_from(">I", got, 0x0C)[0], 0x8200D748)
         self.assertEqual(sorted(os.listdir(data)), sorted(NAMES))
 
+    def test_templates_stale_temp_removed(self):
+        # OP-SDD39 (final review B m4): a run killed in the templates phase leaves <name>.tmp<its pid> (game-derived);
+        # the next run removes every <template name>.tmp* sibling before it writes, whatever pid made it. Other files,
+        # temp or not, are not its to remove.
+        game, pins, expected, _ = self.make_game()
+        data = os.path.join(self.tmp, "data")
+        stale = ["model-template.tpr.tmp%d" % (os.getpid() + 1), "native-82c2b2b0.bin.tmp7", "native-82c4d000.bin.tmp"]
+        kept = ["rig.json.tmp5", "model-template.tpr.bak", "notes.txt"]
+        for name in stale + kept:
+            self.write("data/" + name, b"left by an earlier run")
+        names = templates.derive_templates(game, data, pins=pins, template_map=template_map(expected))
+        self.assertEqual(sorted(names), sorted(NAMES))
+        self.assertEqual(sorted(os.listdir(data)), sorted(NAMES + kept))
+
     def test_template_hash_mismatch_refuses(self):
         game, pins, expected, _ = self.make_game()
         data = os.path.join(self.tmp, "data")
