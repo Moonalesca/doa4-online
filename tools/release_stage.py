@@ -5,7 +5,7 @@ download and, when given, the launcher zip (the release workflow does not give o
       --port-commit <sha> --sdk-commit <sha> [--launcher-zip <path>] [--changelog <path>] [--recomplauncher <path>]
       [--extra <name>]
 
-<staging> then holds exactly:
+<staging> then holds exactly (with --doa2u, also the doa2u/ tree: see "Optional" below):
   dead_or_alive_4.exe, rexruntime.dll, TracyClient.dll   byte copies from --build (picked by name: nothing else there
                                                           is ever staged; loose, because the in-game updater fetches them)
   SHA256SUMS.txt                                          "<sha256 lower hex>  <name>" per game file, LF, in that order
