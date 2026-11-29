@@ -2504,8 +2504,15 @@ class DeadOrAlive4App : public rex::ReXApp {
         rex::cvar::SetFlagByName(s->name, s->flag_value) ? std::string() : std::string("the cvar refused it");
     if (error.empty()) error = doa4::SaveTomlKey(ConfigPath(), s->name, s->toml_value);
     if (error.empty()) NoteSessionLocalSave(s->name, s->toml_value);
-    doa4::np::EarlyLog("[doa4][NET] test: menu save " + s->name + " = " + s->toml_value +
-                       (error.empty() ? "" : ": " + error));
+    // Fix 1 (M7): this runs in OnCreateDialogs, after np::Start opened np_log (OnPostLoadXexImage), so a running
+    // session gets the line directly; EarlyLog's lines are only written when np_log opens.
+    const std::string line =
+        "[doa4][NET] test: menu save " + s->name + " = " + s->toml_value + (error.empty() ? "" : ": " + error);
+    if (doa4::np::Active()) {
+      TestLine(line);
+    } else {
+      doa4::np::EarlyLog(line);
+    }
   }
 
   // Carry 2b: a session applies the host's guest settings to the cvars; nothing may save them into the player's config
