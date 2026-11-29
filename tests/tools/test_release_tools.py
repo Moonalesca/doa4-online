@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import traceback
+import unicodedata
 import zipfile
 import zlib
 
@@ -980,7 +981,9 @@ def test_gbc_accepted_windows(root):
     check(code == 1 and sorted(ref) == ["engine/_internal/b.dll"]
           and runs_of(ref.get("engine/_internal/b.dll")) == [(7, 64, os.path.normpath(g), 640 + 128)],
           f"check: the stub is accepted, the stub with one byte changed refuses: exit {code} {ref}\n{text}")
-    check(rep.get("stats", {}).get("accepted_windows") == {STUB_NAME: 1, CRC_NAME: 0},
+    # every accepted name has a counter; only the stub's is non-zero (fix round 3 added three zero-count names)
+    acc = rep.get("stats", {}).get("accepted_windows") or {}
+    check({k: v for k, v in acc.items() if v} == {STUB_NAME: 1} and {STUB_NAME, CRC_NAME} <= set(acc),
           f"check: accepted windows are counted per name: {rep.get('stats', {}).get('accepted_windows')}")
 
 
@@ -1017,6 +1020,132 @@ def test_gbc_accepted_crc_table(root):
           f"check: 47 CRC-32 windows accepted by name (16 + 16 + the changed table's other 15): {acc}")
 
 
+TREES_NAME = "zlib static Huffman trees (RFC 1951)"
+CODES_NAME = "zlib _dist_code / _length_code (RFC 1951)"
+KANA_NAME = "half-width to full-width katakana (Unicode NFKC U+FF61-U+FF9F)"
+
+
+def test_gbc_public_tables_oracles(root):
+    # OP-SDD21: the generated tables against values from outside the generator (#0777): hand-typed from RFC 1951 and
+    # zlib's trees.h, and from the Unicode NFKC mapping
+    m = load("game_bytes_check")
+    ltree, dtree = m.zlib_static_trees()
+    check(len(ltree) == 288 and [ltree[i] for i in (0, 143, 144, 255, 256, 279, 280, 287)]
+          == [(0x0C, 8), (0xFD, 8), (0x13, 9), (0x1FF, 9), (0x00, 7), (0x74, 7), (0x03, 8), (0xE3, 8)],
+          f"check: static_ltree's known entries: {[ltree[i] for i in (0, 143, 144, 255, 256, 279, 280, 287)]}")
+    check(len(dtree) == 30 and dtree[0] == (0, 5) and dtree[1] == (0x10, 5) and dtree[29] == (0x17, 5),
+          f"check: static_dtree's known entries: {dtree[:2]} {dtree[29:]}")
+    dist, length = m.zlib_code_tables()
+    check(len(dist) == 512 and dist[:24] == bytes([0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7] + [8] * 8)
+          and dist[256:259] == bytes([0, 0, 16]) and dist[511] == 29 and dist[255] == 15,
+          f"check: _dist_code's known values (RFC 1951: distance 257 is code 16, 32768 is code 29): {dist[:24].hex()}")
+    check(len(length) == 256 and length[:20] == bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 12, 12])
+          and length[254] == 27 and length[255] == 28,
+          f"check: _length_code's known values (RFC 1951: length 257 is code 284, 258 is 285): {length[:20].hex()}")
+    kana = m.kana_table()
+    known = {0xFF61: 0x3002, 0xFF62: 0x300C, 0xFF65: 0x30FB, 0xFF66: 0x30F2, 0xFF71: 0x30A2, 0xFF76: 0x30AB,
+             0xFF9D: 0x30F3, 0xFF9E: 0x3099, 0xFF9F: 0x309A}
+    check(len(kana) == 63 and all(kana[c - 0xFF61] == v for c, v in known.items()),
+          f"check: the katakana map's known values (U+FF71 -> U+30A2, U+FF9F -> U+309A, ...): {len(kana)}")
+    names = sorted({n for n, _t in m.computed_tables()})
+    check(names == sorted([CRC_NAME, TREES_NAME, CODES_NAME, KANA_NAME]) and len(m.computed_tables()) == 10,
+          f"check: ten computed forms under four names: {names}")
+
+
+def _public_forms(m):
+    ltree, dtree = m.zlib_static_trees()
+    dist, length = m.zlib_code_tables()
+    u16 = lambda vals, order: b"".join(v.to_bytes(2, order) for v in vals)  # noqa: E731
+    tree = lambda t, order: u16([x for e in t for x in e], order)  # noqa: E731
+    return {"ltree_le": (TREES_NAME, tree(ltree, "little")), "ltree_be": (TREES_NAME, tree(ltree, "big")),
+            "dtree_be": (TREES_NAME, tree(dtree, "big")), "dist": (CODES_NAME, dist), "length": (CODES_NAME, length),
+            "kana_le": (KANA_NAME, u16(KANA, "little")), "kana_be": (KANA_NAME, u16(KANA, "big"))}
+
+
+# the katakana map built here, not by the module under test (#0777): a generator one entry short still plants a
+# table the check must accept
+KANA = [ord(unicodedata.normalize("NFKC", chr(c))) for c in range(0xFF61, 0xFF9F + 1)]
+
+
+def test_gbc_public_tables(root):
+    # OP-SDD21 rows: each table planted in an unpinned file against a game side holding it is accepted by name; each
+    # with one entry changed refuses on the window over the change. The game holds every form twice: aligned, and
+    # placed so its last 64 bytes are an aligned chunk (the separating input for a table built one entry short)
+    m = load("game_bytes_check")
+    if not callable(getattr(m, "zlib_static_trees", None)):
+        check(False, "check: game_bytes_check has the OP-SDD21 table builders")
+        return
+    forms = _public_forms(m)
+    changed = {"ltree_be": 40, "dist": 1, "kana_be": 10}  # the byte changed (entry 10, entry 1, entry 5)
+    G = bytearray(rnd("pt0", 640))
+    at = {}
+
+    def put(key, data):
+        nonlocal G
+        G += rnd("a" + key, (-len(G)) % 64)
+        at.setdefault(key, len(G))
+        G += data
+        G += rnd("b" + key, (-(len(G) + len(data))) % 64)
+        G += data + rnd("c" + key, 64)
+
+    for key, (_name, t) in forms.items():
+        put(key, t)
+    bad = {}
+    for key, pos in changed.items():
+        t = bytearray(forms[key][1])
+        t[pos] ^= 0x20
+        bad[key] = bytes(t)
+        put(key + "_x", bad[key])
+        check(m.low_info(bad[key][:64]) is None, f"check: the changed {key} window is content: {bad[key][:64].hex()}")
+    g = os.path.join(root, "game", "g.bin")
+    write(g, bytes(G))
+    files = {**base_tree()}
+    for key, (_name, t) in forms.items():
+        files[f"engine/_internal/{key}.bin"] = rnd("p" + key, 11) + t + rnd("q" + key, 40)
+    for key, t in bad.items():
+        files[f"engine/_internal/{key}_x.bin"] = rnd("px" + key, 7) + t + rnd("qx" + key, 40)
+    tree = os.path.join(root, "tree")
+    put_tree(tree, files)
+    code, text, rep = gbc(root, tree, [g])
+    ref = by_path(rep, "refused")
+    ng = os.path.normpath(g)
+    want = {f"engine/_internal/{k}_x.bin": [(7, 64, ng, at[k + "_x"])] for k in changed}
+    check(code == 1 and {p: runs_of(e) for p, e in ref.items()} == want,
+          f"check: the tables are accepted in every form; a changed entry refuses on its window only: exit {code} "
+          f"{ {p: runs_of(e) for p, e in ref.items()} }\nwant {want}\n{text}")
+    acc = rep.get("stats", {}).get("accepted_windows", {})
+    check(all(acc.get(n, 0) > 0 for n in (TREES_NAME, CODES_NAME, KANA_NAME)),
+          f"check: accepted windows are counted under each table's name: {acc}")
+
+
+def test_gbc_write_any_error(root):
+    # R2-5: any exception while the report is written is exit 2, and the temp file is removed
+    m = load("game_bytes_check")
+    tree = os.path.join(root, "tree")
+    put_tree(tree, base_tree())
+    g = os.path.join(root, "game", "g.bin")
+    write(g, rnd("we", 500))
+    out = os.path.join(root, "check.json")
+
+    class Json:
+        load = staticmethod(json.load)
+
+        @staticmethod
+        def dump(*_a, **_k):
+            raise ValueError("forced at the write")
+
+    m.json = Json
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        try:
+            code = m.main(["--tree", tree, "--game", g, "--out", out, "--filter-bits-log2", "10"])
+        except Exception as e:
+            code = f"raised {e!r}"
+    text = buf.getvalue()
+    check(code == 2 and "forced at the write" in text and not os.path.exists(out) and not os.path.exists(out + ".tmp"),
+          f"check: a ValueError at the write exits 2 and leaves no report and no .tmp: exit {code}\n{text}")
+
+
 def test_gbc_third_party(root):
     G = rnd("T", 8192)
     g = os.path.join(root, "game", "g.bin")
@@ -1030,12 +1159,21 @@ def test_gbc_third_party(root):
     tree = os.path.join(root, "tree")
     put_tree(tree, {**base_tree(), **body})
     # drift.dll's pin is the same size, other bytes: the file changed after it was pinned
-    pins = [(pinned, body[pinned], "Upstream 1.2"), (drift, rnd("td-was", len(body[drift])), "Upstream 1.2")]
+    gone = "engine/_internal/python/DLLs/gone.dll"  # R2-3: listed, absent from the tree
+    pins = [(pinned, body[pinned], "Upstream 1.2"), (drift, rnd("td-was", len(body[drift])), "Upstream 1.2"),
+            (gone, rnd("gone", 99), "Upstream 1.2")]
     code, text, rep = gbc(root, tree, [g], pins=pins)
     ref, tp = by_path(rep, "refused"), by_path(rep, "third_party")
     check(code == 1 and sorted(ref) == sorted([drift, new, first]),
           f"check: row 1, a copy in an unpinned file, a drifted pin and an unlisted new .dll each refuse: exit {code} "
           f"{sorted(ref)}\n{text}")
+    ng = os.path.normpath(g)  # R2-1: each refuses on its planted copy, at its place (aligned chunks inside the copy)
+    want_runs = {drift: [(41, 128, ng, 1664)], new: [(65, 128, ng, 2688)], first: [(25, 192, ng, 3648)]}
+    check({p: runs_of(ref.get(p)) for p in want_runs} == want_runs,
+          f"check: row 1, the refused runs are the planted copies: {[(p, runs_of(ref.get(p))) for p in want_runs]}")
+    check(f"pin unused: {gone}" in rep.get("notes", [])
+          and sum(n.startswith("pin unused: ") for n in rep.get("notes", [])) == 1,
+          f"check: R2-3, a listed path absent from the tree is noted once as unused: {rep.get('notes')}")
     e = tp.get(pinned) or {}
     check(sorted(tp) == [pinned] and e.get("source") == "Upstream 1.2" and e.get("run_count") == 1
           and runs_of(e) == [(17, 192, os.path.normpath(g), 640)] and e.get("matched_bytes") == 192,
@@ -1093,24 +1231,28 @@ THIRD_PARTY_HELPER = os.path.join(TOOLS, "doa2u_third_party.py")
 def test_doa2u_third_party_helper(root):
     sp = "engine/_internal/python/Lib/site-packages/"
     files = {"engine/DOA4CharacterEditor.exe": rnd("ex", 90), "engine/_internal/python/python.exe": rnd("py", 80),
-             "engine/_internal/python/DLLs/_x.pyd": rnd("x", 70), "engine/_internal/python/DLLs/libssl-3.dll": rnd("s", 60),
+             "engine/_internal/python/DLLs/_ssl.pyd": rnd("x", 70), "engine/_internal/python/DLLs/libssl-3.dll": rnd("s", 60),
+             # R2-4: a .pyd that is not one of the bundle's named modules is not proposed, in each of the three folders
+             "engine/_internal/python/DLLs/_new.pyd": rnd("n1", 21), sp + "PIL/_newimg.cp312-win_amd64.pyd": rnd("n2", 22),
+             sp + "numpy/core/_new.cp312-win_amd64.pyd": rnd("n3", 23),
              "engine/_internal/native/msvcp140_2.dll": rnd("m", 50), "engine/_internal/native/rexruntime.dll": rnd("r", 40),
              "engine/_internal/native/mystery.dll": rnd("q", 30), "engine/_internal/python/Lib/os.py": b"# os\n",
              sp + "PIL/_imaging.cp312-win_amd64.pyd": rnd("pil", 20),
              sp + "pillow-10.2.0.dist-info/METADATA": b"Metadata-Version: 2.1\nName: pillow\nVersion: 10.2.0\n",
              sp + "PIL/_version.py": b'__version__ = "9.9.9"\n',
-             sp + "numpy/core/_m.cp312-win_amd64.pyd": rnd("np", 10), sp + "numpy/version.py": b'version = "1.26.3"\n',
+             sp + "numpy/core/_multiarray_umath.cp312-win_amd64.pyd": rnd("np", 10),
+             sp + "numpy/version.py": b'version = "1.26.3"\n',
              sp + "unicorn/lib/unicorn.dll": rnd("uc", 15)}
     tree = os.path.join(root, "doa2u")
     put_tree(tree, files)
     out = os.path.join(root, "list.json")
     code, text = run(THIRD_PARTY_HELPER, "--tree", tree, "--out", out)
     got = json.loads(read(out).decode("utf-8")).get("files", []) if os.path.isfile(out) else []
-    want = {"engine/_internal/python/python.exe": "CPython 3.12.x", "engine/_internal/python/DLLs/_x.pyd": "CPython 3.12.x",
+    want = {"engine/_internal/python/python.exe": "CPython 3.12.x", "engine/_internal/python/DLLs/_ssl.pyd": "CPython 3.12.x",
             "engine/_internal/python/DLLs/libssl-3.dll": "OpenSSL 3.x (the CPython Windows build)",
             "engine/_internal/native/msvcp140_2.dll": "Microsoft Visual C++ Redistributable 14.x",
             sp + "PIL/_imaging.cp312-win_amd64.pyd": "Pillow 10.2.0",       # METADATA before the version file
-            sp + "numpy/core/_m.cp312-win_amd64.pyd": "numpy 1.26.3",       # no dist-info: the version file
+            sp + "numpy/core/_multiarray_umath.cp312-win_amd64.pyd": "numpy 1.26.3",  # no dist-info: the version file
             sp + "unicorn/lib/unicorn.dll": "unicorn 2.x"}                  # neither: the rule's fixed text
     check(code == 0 and {e.get("path"): e.get("source") for e in got} == want,
           f"third-party helper: proposes the native binaries of python/ and native/ by source rule: exit {code} "
@@ -1119,8 +1261,16 @@ def test_doa2u_third_party_helper(root):
               and set(e) == {"path", "size", "sha256", "source"} for e in got),
           "third-party helper: each entry is path, size, sha256 and source, of the file's bytes")
     for rel, why in (("engine/DOA4CharacterEditor.exe", "outside"), ("engine/_internal/native/rexruntime.dll", "allow-listed"),
-                     ("engine/_internal/native/mystery.dll", "no source rule matches")):
+                     ("engine/_internal/native/mystery.dll", "no source rule matches"),
+                     ("engine/_internal/python/DLLs/_new.pyd", "no source rule matches"),
+                     (sp + "PIL/_newimg.cp312-win_amd64.pyd", "no source rule matches"),
+                     (sp + "numpy/core/_new.cp312-win_amd64.pyd", "no source rule matches")):
         check(f"not proposed {rel}: {why}" in text, f"third-party helper: {rel} is printed as not proposed ({why}):\n{text}")
+    # R2-4: every path of the committed list is matched by exactly one source rule, so the helper still proposes them
+    h = load("doa2u_third_party")
+    listed = json.loads(read(os.path.join(TOOLS, "doa2u_third_party.json")).decode("utf-8"))["files"]
+    unmatched = [e["path"] for e in listed if len([r for r in h.SOURCES if re.fullmatch(r[1], e["path"])]) != 1]
+    check(len(listed) == 75 and unmatched == [], f"third-party helper: each of the 75 committed paths matches one rule: {unmatched}")
     code, text = run(THIRD_PARTY_HELPER, "--tree", tree, "--out", out)
     check(code == 2, f"third-party helper: an existing --out is exit 2: exit {code}\n{text}")
 
@@ -1182,6 +1332,42 @@ def test_stage_doa2u_game_side_bound(root):
     check(staged_names(out) == [], "stage --doa2u, a report with no game file: nothing staged")
 
 
+def repo_copy(root, pins):
+    """A copy of tools/ (and the two repository files release_stage reads) under root/repo whose
+    doa2u_third_party.json holds pins [(path, bytes, source)]; returns (its release_stage.py, its list)."""
+    repo = os.path.join(root, "repo")
+    shutil.copytree(TOOLS, os.path.join(repo, "tools"), ignore=shutil.ignore_patterns("__pycache__"))
+    for name in (NOTICES, "CHANGELOG.md"):
+        shutil.copyfile(os.path.join(REPO, name), os.path.join(repo, name))
+    lp = os.path.join(repo, "tools", "doa2u_third_party.json")
+    with open(lp, "w", encoding="utf-8") as f:
+        json.dump({"files": [{"path": p, "size": len(b), "sha256": hashlib.sha256(b).hexdigest(), "source": s}
+                             for p, b, s in pins]}, f)
+    return os.path.join(repo, "tools", "release_stage.py"), lp
+
+
+def test_stage_doa2u_third_party_bound(root):
+    # R2-2: a report made with another third-party list, or one whose third_party file is not pinned in the
+    # repository's list as checked, refuses at staging
+    build = make_build(root, decoys=False)
+    tree, _files = doa2u_tree(root)
+    ccode, _t, rp = check_tree(root, tree)
+    code, text, _out = stage_doa2u(root, build, tree, rp, out_name="out_ok")
+    check(ccode == 0 and code == 0, f"stage --doa2u: a report made with the repository's list stages: exit {code}\n{text}")
+    ccode, _t, rp2 = check_tree(root, tree, name="check_test_list.json", pins=[("engine/_internal/zeta.bin", b"z", "x")])
+    code, text, out = stage_doa2u(root, build, tree, rp2, out_name="out_list")
+    check(ccode == 0 and code == 1 and "third-party list" in text and staged_names(out) == [],
+          f"stage --doa2u: a report made with a test --third-party list refuses: exit {code}\n{text}")
+    rep = json.loads(read(rp).decode("utf-8"))
+    rep["third_party"] = [{"path": "engine/_internal/zeta.bin", "source": "x", "whole_file": [], "run_count": 0,
+                           "matched_bytes": 0, "runs": []}]
+    rp3 = os.path.join(root, "check_unpinned.json")
+    write(rp3, json.dumps(rep).encode("utf-8"))
+    code, text, out = stage_doa2u(root, build, tree, rp3, out_name="out_unpinned")
+    check(code == 1 and "not pinned" in text and "engine/_internal/zeta.bin" in text and staged_names(out) == [],
+          f"stage --doa2u: a report whose third_party file is not in the committed list refuses: exit {code}\n{text}")
+
+
 def test_stage_doa2u_third_party_print(root):
     # fix round 2, OP-SDD18 (b): staging prints the allow-listed and third-party counts and matched byte totals
     build = make_build(root, decoys=False)
@@ -1191,8 +1377,17 @@ def test_stage_doa2u_third_party_print(root):
     lib = rnd("lz0", 9) + gs[1000:1200] + rnd("lz1", 20)          # covers the aligned chunks at 1024 and 1088
     rig = rnd("rg0", 3) + gs[2000:2300] + rnd("rg1", 20)          # the chunks at 2048, 2112, 2176: 192 bytes
     tree, _files = doa2u_tree(root, extra={pinned: lib, "engine/_internal/data/rig.json": rig})
-    ccode, ctext, rp = check_tree(root, tree, pins=[(pinned, lib, "zlib 1.x")])
-    code, text, out = stage_doa2u(root, build, tree, rp)
+    # R2-2: staging accepts only reports made with the repository's list, so this row runs a copy of the tools whose
+    # list pins libz.dll, and checks with that list
+    stage_copy, lp = repo_copy(root, [(pinned, lib, "zlib 1.x")])
+    ccode, ctext, _rep = gbc(root, tree, [os.path.join(root, "gameside", "g.bin")], "--third-party", lp)
+    rp = os.path.join(root, "check.json")
+    global STAGE
+    saved, STAGE = STAGE, stage_copy
+    try:
+        code, text, out = stage_doa2u(root, build, tree, rp)
+    finally:
+        STAGE = saved
     check(ccode == 0 and code == 0 and "doa2u check: third-party (pinned): 1 files, 128 bytes matched, 1 runs" in text
           and "doa2u check: allow-listed: 1 files, 192 bytes matched, 1 runs" in text,
           f"stage --doa2u: the allow-listed and third-party totals are printed: check {ccode}, stage {code}\n{ctext}\n{text}")

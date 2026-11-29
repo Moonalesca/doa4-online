@@ -23,7 +23,8 @@ Optional, both or neither (DOA2U one-pick Task 6, OP-SDD14): --doa2u <tree> --do
 the doa2u/ tree (tools/doa2u_stage.py's output) as <staging>/doa2u/ and, in the zip, under doa2u/; SHA256SUMS.txt then
 lists every tree file after the three, as "doa2u/<path>" in bytewise path order. Refused besides: a report
 (tools/game_bytes_check.py) whose verdict is not pass, whose game side is empty or under 1 GiB (--min-game-bytes,
-tests only), whose (path, size, sha256) list is not the tree's as it is now
+tests only), whose third-party list is not tools/doa2u_third_party.json or whose third_party files are not pinned
+there by (path, size, sha256), whose (path, size, sha256) list is not the tree's as it is now
 (a file changed, added, removed or renamed after the check), or that lies inside the tree; a tree file named *.xex,
 *.afs, *.sfd or *.dat, or under a __pycache__ folder; a tree without engine/_internal/python/python.exe; a link in
 the tree. The report itself is never staged. Without the two options the staged files are the same bytes as before.
@@ -53,6 +54,8 @@ COMMIT = re.compile(r"[0-9a-f]{7,40}")
 DOA2U = "doa2u"
 DOA2U_PYTHON = "engine/_internal/python/python.exe"  # the game starts the importer with it (doa4_doa2u_import_flow.cpp)
 MIN_GAME_BYTES = 1 << 30  # a check report's game side must hold at least this much (the real one is about 8.3 GB)
+# the pinned third-party list a check report must have used (R2-2): the repository's, beside this script
+THIRD_PARTY_LIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "doa2u_third_party.json")
 
 
 class Refused(Exception):
@@ -130,10 +133,27 @@ def check_doa2u(tree, report, min_game_bytes=MIN_GAME_BYTES):
         verdict = rep["verdict"]
         game = [(e["path"], int(e["size"])) for e in rep["game"]]
         stats = rep.get("stats", {})
+        third = [e["path"] for e in rep.get("third_party", [])]
+        third_list = rep.get("third_party_list")
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise Refused(f"--doa2u-check {report}: not a readable game-bytes check report ({e})")
     if verdict != "pass":
         raise Refused(f"--doa2u-check {report}: the check's verdict is {verdict!r}, not 'pass'")
+    # R2-2: the pins that let a file pass are the repository's, and each skipped file is pinned there as it was checked
+    if not isinstance(third_list, str) or (os.path.normcase(os.path.realpath(third_list))
+                                           != os.path.normcase(os.path.realpath(THIRD_PARTY_LIST))):
+        raise Refused(f"--doa2u-check {report}: the check used the third-party list {third_list!r}, not "
+                      f"{THIRD_PARTY_LIST}")
+    try:
+        with open(THIRD_PARTY_LIST, encoding="utf-8") as f:
+            pinned = {(e["path"], int(e["size"]), e["sha256"]) for e in json.load(f)["files"]}
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise Refused(f"{THIRD_PARTY_LIST}: not a readable third-party list ({e})")
+    by_path = {p: (p, s, h) for p, s, h in checked}  # JSON sizes are ints; anything else is simply not pinned
+    unpinned = sorted(p for p in third if by_path.get(p) not in pinned)
+    if unpinned:
+        raise Refused(f"--doa2u-check {report}: third_party files not pinned as checked in {THIRD_PARTY_LIST}: "
+                      f"{unpinned[:10]}")
     # the report is bound to a real game side (fix round 1, Minor 3): a check against a dummy --game proves nothing
     game_bytes = sum(s for _p, s in game)
     if not game:

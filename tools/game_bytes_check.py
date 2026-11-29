@@ -24,15 +24,18 @@ Two searches, per packaged file:
   most 3 runs of equal bytes ("runs"), which carries no game content. The report counts the skips per reason and side
   (on the packaged side: filter candidates dropped). An empty packaged file has no bytes and is not compared.
 - A confirmed window whose SHA-256 is in ACCEPTED_WINDOWS (named public windows, such as the linker's MS-DOS stub), or
-  is any 64-byte window of a table computed at load (the CRC-32 table of polynomial 0xEDB88320, little- and
-  big-endian), is not a hit in any file; the report's stats count them per name (OP-SDD18 (c), OP-SDD20).
+  is any 64-byte window of a public table computed at load (computed_tables(): the CRC-32 table of polynomial
+  0xEDB88320, zlib's static Huffman trees and its _dist_code / _length_code, the NFKC half-width katakana map; the
+  u16 and u32 tables in both byte orders), is not a hit in any file; the report's stats count them per name
+  (OP-SDD18 (c), OP-SDD20, OP-SDD21).
 - Each packaged file is read once: that read is hashed for the listing and the whole-file search, and slid.
 
 Adjacent confirmed windows merge into runs (packaged offset, length, game file, game offset). A packaged file at one
 of the eight ALLOW_LIST paths (the editor authors' own builds and data, OP-SDD12) is reported with its run count and
 matched byte total. A packaged file whose path, size and SHA-256 equal an entry of the pinned third-party list
 (tools/doa2u_third_party.json, OP-SDD18 (b)) is reported under "third_party" with its source the same way; a listed
-path whose size or hash differs is checked like any file and named in the notes ("pin mismatch: <path>"). A hit in
+path whose size or hash differs is checked like any file and named in the notes ("pin mismatch: <path>"); a listed
+path absent from the tree is named too ("pin unused: <path>"). A hit in
 any other file refuses. A refused file lists every run; allow-listed and third-party files list the first RUN_CAP
 runs (all are counted). run_count and matched_bytes are lower bounds: each confirmed window keeps its first
 MATCHES_KEPT game places, so a run can split where its continuation was not kept. The report (--out, JSON, never
@@ -53,6 +56,7 @@ import struct
 import sys
 import time
 import traceback
+import unicodedata
 
 sys.dont_write_bytecode = True  # the import below must not leave tools/__pycache__ in the tree
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's folder off the path
@@ -91,19 +95,100 @@ def crc32_tables():
     return [b"".join(x.to_bytes(4, order) for x in t) for order in ("little", "big")]
 
 
+ZLIB_TREES_NAME = "zlib static Huffman trees (RFC 1951)"
+ZLIB_CODES_NAME = "zlib _dist_code / _length_code (RFC 1951)"
+KANA_NAME = "half-width to full-width katakana (Unicode NFKC U+FF61-U+FF9F)"
+_EXTRA_LBITS = (0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0)
+_EXTRA_DBITS = (0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13)
+
+
+def _bi_reverse(code, n):
+    return int(format(code, f"0{n}b")[::-1], 2)
+
+
+def zlib_static_trees():
+    """(static_ltree, static_dtree) as lists of (code, len), the way zlib's tr_static_init() (trees.c) builds them
+    (OP-SDD21): literal/length lengths 8 for 0-143, 9 for 144-255, 7 for 256-279, 8 for 280-287, each code the
+    canonical Huffman code (gen_codes) bit-reversed over its length; distance codes bi_reverse(n, 5), length 5."""
+    lens = [8] * 144 + [9] * 112 + [7] * 24 + [8] * 8
+    bl_count = [0] * 16
+    for n in lens:
+        bl_count[n] += 1
+    next_code, code = [0] * 16, 0
+    for bits in range(1, 16):
+        code = (code + bl_count[bits - 1]) << 1
+        next_code[bits] = code
+    ltree = []
+    for n in lens:
+        ltree.append((_bi_reverse(next_code[n], n), n))
+        next_code[n] += 1
+    return ltree, [(_bi_reverse(n, 5), 5) for n in range(30)]
+
+
+def zlib_code_tables():
+    """(_dist_code, _length_code), 512 and 256 bytes, the way zlib's tr_static_init() builds them (OP-SDD21)."""
+    length_code = bytearray(256)
+    length = 0
+    for code in range(28):
+        for _ in range(1 << _EXTRA_LBITS[code]):
+            length_code[length] = code
+            length += 1
+    length_code[length - 1] = 28  # length 258 has code 28 (285), overwriting the last slot of code 27
+    dist_code = bytearray(512)
+    dist = 0
+    for code in range(16):
+        for _ in range(1 << _EXTRA_DBITS[code]):
+            dist_code[dist] = code
+            dist += 1
+    dist >>= 7
+    for code in range(16, 30):
+        for _ in range(1 << (_EXTRA_DBITS[code] - 7)):
+            dist_code[256 + dist] = code
+            dist += 1
+    return bytes(dist_code), bytes(length_code)
+
+
+def kana_table():
+    """The 63 code points NFKC gives U+FF61..U+FF9F (half-width katakana and its punctuation), each exactly one
+    character (checked here, at load; OP-SDD21)."""
+    out = []
+    for c in range(0xFF61, 0xFFA0):
+        s = unicodedata.normalize("NFKC", chr(c))
+        if len(s) != 1:
+            raise RuntimeError(f"NFKC of U+{c:04X} is {len(s)} characters, not 1: the katakana table is not defined")
+        out.append(ord(s))
+    return out
+
+
+def computed_tables():
+    """[(name, bytes)] of every computed public table form whose 64-byte windows are accepted (OP-SDD20, OP-SDD21):
+    the u32 and u16 tables in both byte orders, the u8 tables as they are."""
+    ltree, dtree = zlib_static_trees()
+    dist_code, length_code = zlib_code_tables()
+    kana = kana_table()
+    out = [(CRC32_NAME, t) for t in crc32_tables()]
+    for order in ("little", "big"):
+        for tree in (ltree, dtree):
+            out.append((ZLIB_TREES_NAME, b"".join(c.to_bytes(2, order) + n.to_bytes(2, order) for c, n in tree)))
+    out += [(ZLIB_CODES_NAME, dist_code), (ZLIB_CODES_NAME, length_code)]
+    out += [(KANA_NAME, b"".join(v.to_bytes(2, order) for v in kana)) for order in ("little", "big")]
+    return out
+
+
 def computed_windows():
-    """SHA-256 digest -> name of every 64-byte window at any offset inside a computed public table (OP-SDD20):
-    computed here at load, never stored."""
+    """SHA-256 digest -> name of every 64-byte window at any offset inside a computed public table (OP-SDD20,
+    OP-SDD21): computed here at load, never stored."""
     out = {}
-    for table in crc32_tables():
+    for name, table in computed_tables():
         for i in range(len(table) - CHUNK + 1):
-            out[hashlib.sha256(table[i:i + CHUNK]).digest()] = CRC32_NAME
+            out[hashlib.sha256(table[i:i + CHUNK]).digest()] = name
     return out
 
 
 _ACCEPTED = {bytes.fromhex(k): v for k, v in ACCEPTED_WINDOWS.items()}
 _ACCEPTED.update(computed_windows())
-ACCEPTED_NAMES = tuple(sorted(set(ACCEPTED_WINDOWS.values()) | {CRC32_NAME}))
+ACCEPTED_NAMES = tuple(sorted(set(ACCEPTED_WINDOWS.values()) | {CRC32_NAME, ZLIB_TREES_NAME, ZLIB_CODES_NAME,
+                                                                 KANA_NAME}))
 # OP-SDD18 (b): the pinned third-party list (tools/doa2u_third_party.py proposes it); --third-party is for tests only
 THIRD_PARTY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "doa2u_third_party.json")
 PIN_NOTE = ("a third-party pin skips a file by its size and SHA-256; it does not prove the file came from upstream "
@@ -533,6 +618,8 @@ class Check:
                  ("packaged_low_info_<reason> count filter candidates dropped as low-information, not the tree's "
                   "low-information windows (a window the filter never raised is not counted)"),
                  PIN_NOTE] + [f"pin mismatch: {p}" for p in mismatched]
+        in_tree = {e["path"] for e in self.files}
+        notes += [f"pin unused: {p}" for p in sorted(self.pins) if p not in in_tree]  # R2-3
         return {"verdict": "refused" if refused else "pass", "notes": notes, "tree": self.tree, "files": self.files,
                 "refused": refused, "allow_listed": allowed, "third_party": third,
                 "third_party_list": self.pins_path, "game": self.game_report,
@@ -570,8 +657,12 @@ def main(argv=None):
             json.dump(rep, f, indent=1, ensure_ascii=False)
             f.write("\n")
         os.replace(tmp, a.out)
-    except OSError as e:
-        print(f"game_bytes_check: error: cannot write the report: {e}", flush=True)
+    except Exception as e:  # R2-5: any failure of the write is exit 2, and the temp file is removed
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        print(f"game_bytes_check: error: cannot write the report: {e!r}", flush=True)
         return 2
     for e in rep["allow_listed"]:
         print(f"allow-listed {e['path']}: {e['run_count']} runs, {e['matched_bytes']} bytes matched, "

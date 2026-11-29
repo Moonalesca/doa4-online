@@ -26,10 +26,26 @@ from game_bytes_check import ALLOW_LIST, walk  # noqa: E402
 NATIVE = (".dll", ".pyd", ".exe", ".lib")
 ROOTS = ("engine/_internal/python/", "engine/_internal/native/")
 SP = "engine/_internal/python/Lib/site-packages/"
+# R2-4: the extension modules by name (the bundle's own today), never a folder pattern: a new .pyd is not proposed
+_CPYTHON_PYD = ("_asyncio", "_bz2", "_ctypes", "_ctypes_test", "_decimal", "_elementtree", "_hashlib", "_lzma", "_msi",
+                "_multiprocessing", "_overlapped", "_queue", "_socket", "_sqlite3", "_ssl", "_testbuffer", "_testcapi",
+                "_testclinic", "_testconsole", "_testimportmultiple", "_testinternalcapi", "_testmultiphase",
+                "_testsinglephase", "_uuid", "_wmi", "_zoneinfo", "pyexpat", "select", "unicodedata", "winsound")
+_PIL_PYD = ("_imaging", "_imagingcms", "_imagingft", "_imagingmath", "_imagingmorph", "_imagingtk", "_webp")
+_NUMPY_PYD = ("core/_multiarray_tests", "core/_multiarray_umath", "core/_operand_flag_tests", "core/_rational_tests",
+              "core/_simd", "core/_struct_ufunc_tests", "core/_umath_tests", "fft/_pocketfft_internal",
+              "linalg/_umath_linalg", "linalg/lapack_lite", "random/_bounded_integers", "random/_common",
+              "random/_generator", "random/_mt19937", "random/_pcg64", "random/_philox", "random/_sfc64",
+              "random/bit_generator", "random/mtrand")
+
+
+def _names(names):
+    return "(" + "|".join(re.escape(n) for n in names) + ")"
 # (name, path pattern (full match, '/' separators, relative to the doa2u folder), METADATA distribution or None,
 #  (version file, regex with the version as group 1) or None, text with {version}, fixed version text)
 SOURCES = (
-    ("cpython", r"engine/_internal/python/(python\.exe|python3\.dll|python3\d+\.dll|DLLs/[^/]+\.pyd)",
+    ("cpython", r"engine/_internal/python/(python\.exe|python3\.dll|python3\d+\.dll|DLLs/" + _names(_CPYTHON_PYD)
+     + r"\.pyd)",
      None, None, "CPython {version}", "3.12.x"),
     ("openssl", r"engine/_internal/python/DLLs/lib(crypto|ssl)-3\.dll", None, None,
      "OpenSSL {version} (the CPython Windows build)", "3.x"),
@@ -40,9 +56,9 @@ SOURCES = (
     ("zlib", r"engine/_internal/python/DLLs/zlib1\.dll", None, None, "zlib {version}", "1.x"),
     ("msvc", r"engine/_internal/(python/vcruntime140(_1)?\.dll|native/(vcruntime140(_1)?|msvcp140(_1|_2)?|concrt140)\.dll)",
      None, None, "Microsoft Visual C++ Redistributable {version}", "14.x"),
-    ("pillow", SP + r"PIL/[^/]+\.pyd", "pillow", (SP + "PIL/_version.py", r"__version__\s*=\s*['\"]([^'\"]+)['\"]"),
+    ("pillow", SP + r"PIL/" + _names(_PIL_PYD) + r"\.cp312-win_amd64\.pyd", "pillow", (SP + "PIL/_version.py", r"__version__\s*=\s*['\"]([^'\"]+)['\"]"),
      "Pillow {version}", "10.x"),
-    ("numpy", SP + r"numpy/.+\.pyd", "numpy", (SP + "numpy/version.py", r"\bversion\s*=\s*['\"]([^'\"]+)['\"]"),
+    ("numpy", SP + r"numpy/" + _names(_NUMPY_PYD) + r"\.cp312-win_amd64\.pyd", "numpy", (SP + "numpy/version.py", r"\bversion\s*=\s*['\"]([^'\"]+)['\"]"),
      "numpy {version}", "1.26.x"),
     ("openblas", SP + r"numpy\.libs/libopenblas[^/]*\.dll", "numpy",
      (SP + "numpy/version.py", r"\bversion\s*=\s*['\"]([^'\"]+)['\"]"), "numpy {version} (OpenBLAS)", "1.26.x"),
