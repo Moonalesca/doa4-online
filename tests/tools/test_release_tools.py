@@ -46,6 +46,16 @@ RL_JSON = "recomplauncher.json"
 # ba3954c, saved in notes/plans/2026-11-28-doa4-recomplauncher/), copied by hand: the schema has additionalProperties false.
 RL_SCHEMA_KEYS = frozenset(("inputs", "$schema", "format", "name", "repo", "game", "start", "prepare", "config", "folders",
                             "exit_codes", "settings", "groups", "saves", "games", "looks", "mods", "actions", "system"))
+# RL39 M4b: one level down, the `properties` of `start` and of the items of `inputs`, `config` and `settings` (each has
+# additionalProperties false in the same saved schema), copied by hand.
+RL_SCHEMA_NESTED = {
+    "start": frozenset(("program", "args", "env")),
+    "inputs": frozenset(("id", "label", "name", "role", "formats", "check", "contains", "destination", "dumps", "extract",
+                         "into", "optional", "sha256", "shared")),
+    "config": frozenset(("id", "format", "file", "always", "ensure", "game_path", "new")),
+    "settings": frozenset(("id", "label", "help", "group", "advanced", "args", "bindings", "choices", "defaults", "in",
+                           "slider", "when")),
+}
 checks = 0
 failures = 0
 
@@ -311,6 +321,13 @@ def test_stage_recomplauncher_json(root):
         check(doc.get("format") == 1 and type(doc.get("format")) is int, f"stage: {RL_JSON} has format 1: {doc.get('format')!r}")
         extra = sorted(set(doc) - RL_SCHEMA_KEYS)
         check(extra == [], f"stage: {RL_JSON} has only the schema's top-level keys; unknown: {extra}")
+        for key, known in RL_SCHEMA_NESTED.items():
+            value = doc.get(key)
+            entries = [value] if key == "start" else (value or [])
+            check(key != "start" or isinstance(value, dict), f"stage: {RL_JSON} start is an object: {value!r}")
+            for i, entry in enumerate(entries):
+                bad = sorted(set(entry) - known) if isinstance(entry, dict) else ["<not an object>"]
+                check(bad == [], f"stage: {RL_JSON} {key}[{i}] has only the schema's keys; unknown: {bad}")
         # issue #27 (RL39 I1): the launcher backs up exactly the player's saves, the backups and the settings; never
         # the colour costumes (made from the player's game files, remade at the next start)
         want_saves = ["{documents}/dead_or_alive_4/B13EBABEBABEBABE", "{documents}/dead_or_alive_4/doa4_save_backups",
@@ -331,12 +348,16 @@ def test_stage_never_ships_the_toml(root):
     # a player's dead_or_alive_4.toml left in the build folder is staged nowhere (loose or in the zip)
     build = make_build(root)
     write(os.path.join(build, "dead_or_alive_4.toml"), b"fullscreen = true\n")
+    # RL39 M4a: one in a subfolder too, which a whole-name comparison misses ("cfg/dead_or_alive_4.toml")
+    write(os.path.join(build, "cfg", "dead_or_alive_4.toml"), b"fullscreen = false\n")
     code, text, out = stage(root, build)
     check(code == 0, f"stage with a toml in the build folder: exit {code}\n{text}")
     members = zip_members(out)
     check(len(members) == 7, f"stage with a toml: the zip was read ({len(members)} members)")
-    for name in list(members) + staged_names(out):
-        check(name.lower() != "dead_or_alive_4.toml", f"stage: {name} is not the build folder's toml")
+    staged = [os.path.join(d, f) for d, _, fs in os.walk(out) for f in fs] if os.path.isdir(out) else []
+    for name in list(members) + staged:
+        base = name.replace("\\", "/").rsplit("/", 1)[-1]
+        check(base.lower() != "dead_or_alive_4.toml", f"stage: {name} is not the build folder's toml")
 
 
 def test_stage_missing_recomplauncher_refused(root):
