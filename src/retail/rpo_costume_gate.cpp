@@ -3,6 +3,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <mutex>
+#include <random>
 #include <utility>
 
 namespace doa4::rpo::gate {
@@ -19,7 +22,40 @@ std::atomic<bool> g_retail_only{false};  // R257: written by OnRoomEntered / OnR
 std::atomic<bool> g_entered_once{false};  // a room was entered in this program run
 std::atomic<bool> g_overlay{false};       // the overlay is owed (set at the first entry, taken once)
 
+// B2: the host generator (HostDraw31). Both fields only under g_host_mutex; ResetForTest never touches them.
+std::mutex g_host_mutex;
+std::mt19937 g_host_engine;
+bool g_host_seeded = false;
+
+// The first-use seed: std::random_device mixed with the steady clock; the clock value alone if random_device throws.
+void SeedHostFromOsLocked() {
+  const uint64_t clock = uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+  const uint32_t clock_lo = uint32_t(clock);
+  const uint32_t clock_hi = uint32_t(clock >> 32);
+  try {
+    std::random_device device;
+    std::seed_seq seq{device(), device(), clock_lo, clock_hi};
+    g_host_engine.seed(seq);
+  } catch (...) {
+    std::seed_seq seq{clock_lo, clock_hi};
+    g_host_engine.seed(seq);
+  }
+  g_host_seeded = true;
+}
+
 }  // namespace
+
+uint32_t HostDraw31() {
+  const std::lock_guard<std::mutex> lock(g_host_mutex);
+  if (!g_host_seeded) SeedHostFromOsLocked();
+  return uint32_t(g_host_engine()) & 0x7FFFFFFFu;
+}
+
+void SeedHostDrawForTest(uint32_t seed) {
+  const std::lock_guard<std::mutex> lock(g_host_mutex);
+  g_host_engine.seed(seed);
+  g_host_seeded = true;
+}
 
 std::optional<RetailMax> CaptureRetailMax(std::span<const uint8_t> kmax_bytes) {
   if (kmax_bytes.empty() || kmax_bytes.size() > kMaxCharacters) return std::nullopt;

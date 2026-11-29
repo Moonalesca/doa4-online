@@ -15,6 +15,9 @@
 // - RedirectLoad (rule (b), R253): a custom model with an Applied record gives the recorded retail model; without one
 //   (or a record without `before`) the character's first retail model; a retail model unchanged; and the same model on
 //   two PCs whose installs differ for the same costume index.
+// - B2 HostDraw31: 10,000 draws below 2^31 (the first draws of the process: the OS seed); SeedHostDrawForTest(7) twice
+//   gives the same 16 draws, seed 8 other ones; seed 7 then one draw then 15 more is the seed-7 sequence (no reseed on a
+//   later call); ResetForTest between them changes nothing.
 
 #include "../../src/retail/rpo_costume_gate.h"
 
@@ -49,6 +52,42 @@ static void InitialValues() {
   CHECK(gate::CapturedLoadFacts() == nullptr);
   gate::OnRoomLeft();  // a leave with no room: still off
   CHECK(!gate::RetailOnly());
+}
+
+// ---- B2: the host generator (HostDraw31; SeedHostDrawForTest is the seam) ----
+// Order matters: the range check is the process's first HostDraw31 (it may take the OS seed); the seed-7 / seed-8
+// checks come after it; the generator is never touched by ResetForTest.
+static std::array<uint32_t, 16> Draws16() {
+  std::array<uint32_t, 16> d{};
+  for (uint32_t& v : d) v = gate::HostDraw31();
+  return d;
+}
+
+static void HostDraws() {
+  bool below = true;
+  for (int k = 0; k < 10000; ++k) below = below && gate::HostDraw31() < 0x80000000u;
+  CHECK(below);  // 31 bits: the top bit always 0
+  gate::SeedHostDrawForTest(7);
+  const std::array<uint32_t, 16> seven = Draws16();
+  gate::SeedHostDrawForTest(7);
+  CHECK(Draws16() == seven);  // the same seed, the same 16 draws
+  gate::SeedHostDrawForTest(8);
+  CHECK(Draws16() != seven);  // another seed, other draws
+  {  // seed 7, one draw, then 15 more: the seed-7 sequence (a later call never reseeds)
+    gate::SeedHostDrawForTest(7);
+    std::array<uint32_t, 16> d{};
+    d[0] = gate::HostDraw31();
+    for (size_t k = 1; k < d.size(); ++k) d[k] = gate::HostDraw31();
+    CHECK(d == seven);
+  }
+  {  // ResetForTest leaves the generator alone: seed 7, one draw, a reset, then 15 more: still the seed-7 sequence
+    gate::SeedHostDrawForTest(7);
+    std::array<uint32_t, 16> d{};
+    d[0] = gate::HostDraw31();
+    gate::ResetForTest();
+    for (size_t k = 1; k < d.size(); ++k) d[k] = gate::HostDraw31();
+    CHECK(d == seven);
+  }
 }
 
 // ---- the room flag and the overlay ----
@@ -335,6 +374,7 @@ static void Reset() {
 
 int main() {
   InitialValues();  // first: before any reset
+  HostDraws();      // B2: its range check is the process's first HostDraw31
   RoomFlag();
   Overlay();
   Capture();

@@ -112,7 +112,19 @@ uint32_t RedirectLoad(uint8_t character, uint32_t requested_model, const LoadFac
 // retail_only false are returned unchanged (outside rooms the hook is a pass-through). RedirectLoad stays the backstop.
 uint32_t RetailLookup(uint8_t character, uint32_t model, bool retail_only, const LoadFacts& facts);
 
-// TEST SEAM (tests/host only; never called by game code): every value of this file back to its initial state.
+// B2: the host generator for the RANDOM rolls in a DOA ONLINE room (doa4_suits_hooks.cpp, the hook on sub_825211D0: the
+// fair fighter and, under RetailOnly, the costume's draws). In a room only the resolving PC runs the resolver and the
+// pick reaches the other PC, so the rolls need not match the other PC's and come from this process, not the game.
+// 31 bits (top bit 0) from one per-process std::mt19937, behind a mutex (any guest thread may call it); the first call
+// with the generator unseeded seeds it from std::random_device mixed with steady_clock::now().time_since_epoch()
+// .count() (random_device throwing -> the clock value alone).
+uint32_t HostDraw31();
+// TEST SEAM (tests/host only; never called by game code): seeds the host generator under the same mutex and marks it
+// seeded, so a later HostDraw31 never overwrites a test seed.
+void SeedHostDrawForTest(uint32_t seed);
+
+// TEST SEAM (tests/host only; never called by game code): every value of this file back to its initial state, except the
+// host generator (HostDraw31), which it leaves alone: tests that need a sequence call SeedHostDrawForTest.
 void ResetForTest();
 
 }  // namespace doa4::rpo::gate
