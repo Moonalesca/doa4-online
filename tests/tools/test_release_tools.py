@@ -1490,7 +1490,8 @@ POSIX_MANIFEST = os.path.join(HOST, "posix_manifest.txt")
 LINUX_WORKFLOW = os.path.join(REPO, ".github", "workflows", "linux-build.yml")
 BACKSLASH = chr(92)
 LEFT_OUT_STARTS = ("windows header: ", "needs the SDK: ", "needs game files: ", "other: ")
-UPDATER_REFUSAL_FLAGS = ["-D_GLIBCXX_ASSERTIONS", "-DDOA4_UPDATER_HOST_TEST", "-pthread", "-I", "{SDK}/thirdparty"]
+UPDATER_REFUSAL_FLAGS = ["-D_GLIBCXX_ASSERTIONS", "-D_CRT_SECURE_NO_WARNINGS", "-DDOA4_UPDATER_HOST_TEST", "-pthread", "-I",
+                         "{SDK}/thirdparty"]  # the first 3 are the .bat's translated defines; the rest the POSIX-only flags
 
 
 def rel_repo(path):
@@ -1880,7 +1881,7 @@ def test_posix_manifest_windows_reach(root):
         for s in sources:
             unresolved.update(rp.unresolved_includes(os.path.join(REPO, s), REPO, dirs))
         bat = read_runner_bat(os.path.join(HOST, f"run_{name}_test.bat"))
-        want = posix_flags(bat["options"])["flags"] + (UPDATER_REFUSAL_FLAGS[2:] if name == "updater_refusal" else [])
+        want = posix_flags(bat["options"])["flags"] + (UPDATER_REFUSAL_FLAGS[3:] if name == "updater_refusal" else [])
         check(bat["shape"] in ("a", "b") and sources == bat["sources"] and flags == want and not bat["outside"],
               f"reach: run line {name} names its .bat's sources and translated flags: shape {bat['shape']}, "
               f"{sources} / {bat['sources']}, {flags} / {want}, outside {bat['outside']}")
