@@ -104,7 +104,6 @@ setup::Effects SetupDialog::MakeEffects() {
   fx.check_folder = [](const fs::path& dir) { return gamefiles::CheckFolder(dir); };
   fx.inspect_target = [](const fs::path& t) { return gamefiles::InspectTarget(t); };
   fx.free_bytes = [](const fs::path& t) { return setup::FreeBytes(t); };
-  fx.path_fits = [](const fs::path& t) { return gamefiles::PathFitsCodePage(t); };
   fx.extract = [](const fs::path& iso, const xdvdfs::Volume& volume, const fs::path& target,
                   const std::atomic<bool>& cancel,
                   const std::function<void(const gamefiles::Progress&)>& progress) {

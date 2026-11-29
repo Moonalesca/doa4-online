@@ -145,8 +145,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     const std::filesystem::path saved =
         doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_game_files"));
     const doa4::gamefiles::StartChoice choice =
-        doa4::gamefiles::ChooseStartPath(defaults.game_data_root, saved, doa4::gamefiles::HasXex,
-                                         doa4::gamefiles::PathFitsCodePage);
+        doa4::gamefiles::ChooseStartPath(defaults.game_data_root, saved, doa4::gamefiles::HasXex);
     if (!choice.path.empty()) {
       game_files_ = choice.path;
       game_files_from_command_line_ = choice.from_command_line;
@@ -332,7 +331,6 @@ class DeadOrAlive4App : public rex::ReXApp {
     const doa4::gamefiles::UserDataChoice choice = doa4::gamefiles::ChooseUserData(
         sdk.user_data_root, !rex::cvar::Query<std::string>("user_data_root").empty(),
         doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_user_data")));
-    if (!choice.note.empty()) REXLOG_WARN("[doa4][SETUP] {}", choice.note);
     if (choice.source == doa4::gamefiles::UserDataSource::kSaved) {
       paths.user_data_root = choice.path;
       if (rex::cvar::Query<std::string>("cache_path").empty()) {

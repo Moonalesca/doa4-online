@@ -322,10 +322,9 @@ static void TestNonAnsiTarget(const fs::path& dir) {
     ++g_failures;
   }
   CHECK(run.result.outcome == ExtractOutcome::kDone);
-  // The copy itself works under any name (Extract is path-agnostic); whether
-  // the game may use the folder depends on the code page (final review I2).
-  CHECK(CheckFolder(target, expected) ==
-        (PathFitsCodePage(target) ? Verdict::kOk : Verdict::kPathUnsupported));
+  // The copy works under any name, and the game may use the folder: the SDK
+  // reads its roots as UTF-8 since sdk-u8 (ledger U20 lifted the code-page gate).
+  CHECK(CheckFolder(target, expected) == Verdict::kOk);
   // Reasons naming such a path are UTF-8 and do not throw.
   StartChoice c = ChooseStartPath("", target / "gone", [](const fs::path&) { return false; });
   CHECK(c.reason.find("\xE3\x82\xB2") != std::string::npos);
@@ -353,43 +352,34 @@ static void TestGameTab() {
   CHECK(t.can_change && t.note.empty());
 }
 
-// The SDK's runtime turns the game folder into ANSI text (path::string())
-// while it starts; a name the Windows code page cannot represent throws there
-// and ends the game at every start (final review I2). Such paths are refused.
+// Names no ANSI code page holds. Until sdk-u8 the SDK turned the game folder
+// into ANSI text while it started and threw on these (final review I2), so the
+// game refused them; the SDK now reads its roots as UTF-8 and the refusal is
+// gone (ledger U20). The wrong version these rows exclude is the old gate.
 static const fs::path kEmoji = fs::path(u8"DOA4 \U0001F600");  // in no ANSI code page
+static const fs::path kNihon = fs::path(u8"\u65e5\u672c");    // not in 1252
 
-static void TestPathFitsCodePage() {
-  CHECK(PathFitsCodePage(fs::path("C:/Games/DOA4")));
-  CHECK(PathFitsCodePage(fs::path()));
-  CHECK(!PathFitsCodePage(fs::path("C:/Games") / kEmoji));
-  if (GetACP() == 1252) {
-    CHECK(!PathFitsCodePage(fs::path(u8"C:/\u30b2\u30fc\u30e0/DOA4")));
-    CHECK(PathFitsCodePage(fs::path(u8"C:/Caf\u00e9/DOA4")));  // e-acute is in 1252
-  }
-}
-
-// A saved folder that cannot be used opens the setup screen with the reason
-// instead of starting the runtime (which would throw at every start).
-static void TestChooseStartPathRefusesUnrepresentable() {
-  const fs::path saved = fs::path("D:/") / kEmoji;
+// A saved game folder is used whatever characters its path holds.
+static void TestChooseStartPathUsesAnyName() {
+  std::printf("ANSI code page %u\n", GetACP());  // 65001 would make the old gate a no-op
   auto has = [](const fs::path&) { return true; };
-  StartChoice c = ChooseStartPath("", saved, has, PathFitsCodePage);
-  CHECK(c.path.empty());
-  CHECK(c.reason.find("plain") != std::string::npos);
-  // Control: a representable saved folder is used.
-  c = ChooseStartPath("", "D:/DOA4", has, PathFitsCodePage);
-  CHECK(c.path == fs::path("D:/DOA4"));
-  // Without the predicate (callers that do not care) nothing changes.
-  c = ChooseStartPath("", saved, has);
-  CHECK(c.path == saved);
+  for (const fs::path& saved : {fs::path("D:/") / kEmoji, fs::path("D:/") / kNihon / "DOA4"}) {
+    StartChoice c = ChooseStartPath("", saved, has);
+    CHECK(c.path == saved && !c.from_command_line && c.reason.empty());
+  }
+  // Control: a plain saved folder without the game still opens the setup screen.
+  StartChoice c = ChooseStartPath("", "D:/DOA4", [](const fs::path&) { return false; });
+  CHECK(c.path.empty() && c.reason.find("not found") != std::string::npos);
 }
 
-// An extracted folder whose path cannot be used, or that still holds a .part
-// file from an interrupted extraction, is not accepted (final review I3).
+// An extracted folder is accepted under any name; one that still holds a
+// .part file from an interrupted extraction is not (final review I3).
 static void TestCheckFolderRefusesUnusable(const fs::path& dir) {
   const std::string expected = Sha1Hex(kXex.data(), kXex.size());
   WriteAll(dir / kEmoji / "default.xex", kXex);
-  CHECK(CheckFolder(dir / kEmoji, expected) == Verdict::kPathUnsupported);
+  CHECK(CheckFolder(dir / kEmoji, expected) == Verdict::kOk);
+  WriteAll(dir / kNihon / "default.xex", kXex);
+  CHECK(CheckFolder(dir / kNihon, expected) == Verdict::kOk);
   WriteAll(dir / "half" / "default.xex", kXex);
   WriteAll(dir / "half" / "movie" / "ayane.sfd.part", "partial");
   CHECK(CheckFolder(dir / "half", expected) == Verdict::kIncomplete);
@@ -430,16 +420,16 @@ static void TestChooseUserData() {
   const fs::path sdk_default = "C:/Users/me/Documents/dead_or_alive_4";
   const fs::path saved = "C:/doa4/userdata", cli = "D:/cli_userdata";
   UserDataChoice c = ChooseUserData(cli, true, saved);
-  CHECK(c.path == cli && c.source == UserDataSource::kCommandLine && c.note.empty());
+  CHECK(c.path == cli && c.source == UserDataSource::kCommandLine);
   c = ChooseUserData(sdk_default, false, saved);
   CHECK(c.path == saved && c.source == UserDataSource::kSaved);
   c = ChooseUserData(sdk_default, false, "");
   CHECK(c.path == sdk_default && c.source == UserDataSource::kDefault);
-  // A saved folder the runtime could not use falls back to the default, with
-  // a note for the log (the game must not fail to start over a save folder).
-  c = ChooseUserData(sdk_default, false, fs::path("D:/") / kEmoji);
-  CHECK(c.path == sdk_default && c.source == UserDataSource::kDefault);
-  CHECK(c.note.find("plain") != std::string::npos);
+  // A saved folder outside the code page is used too (ledger U20).
+  for (const fs::path& ud : {fs::path("D:/") / kEmoji, fs::path("D:/") / kNihon / "ud"}) {
+    c = ChooseUserData(sdk_default, false, ud);
+    CHECK(c.path == ud && c.source == UserDataSource::kSaved);
+  }
 }
 
 int main() {
@@ -450,9 +440,8 @@ int main() {
     TestSha1();
     TestChooseStartPath();
     TestGameTab();
-    TestPathFitsCodePage();
     TestChooseUserData();
-    TestChooseStartPathRefusesUnrepresentable();
+    TestChooseStartPathUsesAnyName();
     TestCheckFolderRefusesUnusable(dir);
     TestXexIsWrittenLast(dir);
     TestHasXex(dir);

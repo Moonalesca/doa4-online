@@ -36,7 +36,6 @@ struct Fake {
   uint64_t image_bytes = 7 * kGB;
   std::map<fs::path, TargetState> targets;  // default kNew
   std::map<fs::path, uint64_t> free;        // default 100 GB
-  std::set<fs::path> unusable;              // paths PathFitsCodePage would reject
   ExtractResult extract_result{ExtractOutcome::kDone, ""};
   bool saw_cancel = false;
   int extracts = 0;
@@ -82,7 +81,6 @@ struct Fake {
     e.free_bytes = [this](const fs::path& t) -> std::optional<uint64_t> {
       return free.count(t) ? free[t] : 100 * kGB;
     };
-    e.path_fits = [this](const fs::path& t) { return !unusable.count(t); };
     e.extract = [this](const fs::path&, const doa4::xdvdfs::Volume& v, const fs::path&,
                        const std::atomic<bool>& cancel,
                        const std::function<void(const Progress&)>& progress) {
@@ -310,26 +308,21 @@ static void TestBack() {
   CHECK(flow.stage() == Stage::kChoose && f.done.empty());
 }
 
-// A target the game could not start from (final review I2) is refused before
-// anything is extracted; the refusals for unusable folders say what to do.
-static void TestUnusablePaths() {
+// A target outside the Windows code page is extracted to like any other (the
+// code-page refusal was lifted, ledger U20); the refusals for unusable folders
+// say what to do.
+static void TestTargetNotes() {
   Fake f;
-  const fs::path iso = "D:/isos/doa4.iso", target = "D:/isos/DOA4", plain = "E:/games";
+  const fs::path iso = fs::path(u8"D:/\u65e5\u672c/doa4.iso");
+  const fs::path target = fs::path(u8"D:/\u65e5\u672c/DOA4");
   f.isos = {iso};
-  f.unusable.insert(target);
-  f.targets[plain] = TargetState::kEmpty;
-  f.folders = {plain};
   Flow flow(f.Make());
   flow.ChooseImage();
-  CHECK(!flow.CanExtract() && flow.target_note().find("plain") != std::string::npos);
+  CHECK(flow.target() == target && flow.CanExtract() && flow.target_note().empty());
   flow.Extract();
-  CHECK(f.extracts == 0);
-  flow.ChangeTarget();  // an empty, usable folder
-  CHECK(flow.target() == plain && flow.CanExtract());
-  CHECK(VerdictMessage(Verdict::kPathUnsupported, false).find("plain") != std::string::npos);
+  CHECK(f.extracts == 1);
   CHECK(VerdictMessage(Verdict::kIncomplete, false).find("unfinished") != std::string::npos);
   // The not-empty note says what to do with an unfinished earlier attempt.
-  CHECK(flow.target_note().empty());
   Fake g;
   g.isos = {iso};
   g.targets[target] = TargetState::kNotEmpty;
@@ -401,7 +394,7 @@ int main() {
   TestExtractEndings();
   TestBack();
   TestFormatGB();
-  TestUnusablePaths();
+  TestTargetNotes();
   TestParseTestScript();
   TestScriptDoax2();
   if (g_failures) {
