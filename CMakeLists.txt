@@ -90,10 +90,12 @@ set(DEADORALIVE4_SOURCES
     src/doa2u_guest_material.cpp
     src/doa2u_shader_recipe.cpp
     # Its game hooks: 14 REX_HOOK_RAW wrappers, 7 of them calling CopyOf_ copies (tests/tools/test_doa2u_copies.py), and
-    # 6 more of DOA4 Online's own: the select screen's DOA2U outfit decode and resets (Tasks 7 and 8,
-    # doa4_doa2u_select.cpp) and the eye writer's exit (Task 9, its hook in doa4_doa2u_hooks.cpp, its maths in
-    # doa4_doa2u_eyes.cpp).
+    # 7 more of DOA4 Online's own: the select screen's DOA2U outfit decode and resets (Tasks 7 and 8,
+    # doa4_doa2u_select.cpp), the eye writer's exit (Task 9, its hook in doa4_doa2u_hooks.cpp, its maths in
+    # doa4_doa2u_eyes.cpp) and the swap lock around sub_823391D0 (fix 2b flicker, doa4_doa2u_swap_lock.cpp).
     src/doa4_doa2u_hooks.cpp
+    # The per-model lock around DOA4's alternate-binding swap, held by the hooks of sub_823391D0 and sub_82338668 (fix 2b flicker).
+    src/doa4_doa2u_swap_lock.cpp
     src/doa4_doa2u_copies.cpp
     src/doa4_doa2u_select.cpp
     src/doa4_doa2u_eyes.cpp
