@@ -161,12 +161,13 @@ doa4::GuestBytes SelectGuest(uint8_t* base) {
 struct Cursor {
   int costume = 0;
   const sel::Dims* dims = nullptr;
+  int character = -1;
 };
 Cursor CursorOf(uint8_t* base, uint32_t s) {
   const uint32_t character = base[s + sel::kCharacterOffset];
   if (character >= doa4::costumes::kCharCount) return {};
   const int costume = base[s + sel::kCursorCostumeOffset + character];
-  return {costume, sel::DimsAt(SelectGuest(base), int(character), costume)};
+  return {costume, sel::DimsAt(SelectGuest(base), int(character), costume), int(character)};
 }
 
 }  // namespace
@@ -282,6 +283,8 @@ REX_HOOK_RAW(sub_82524D78) {
 
 // sub_82525848(r3 = context, r4 = select struct, r5 = variant): the commit. Clears that player's open list on every
 // call; at the nine confirm sites of sub_82525200, an outfit with R = 1 gets Fold(0, u, U) for r5 (ConfirmVariant).
+// It also records the cursor costume and the variant committed, which the box shows afterwards (looks ruling LK9: the
+// body's own sub_82526CF0(struct, 1) call, the fight pose, comes after `open` is cleared).
 REX_HOOK_RAW(sub_82525848) {
   if (!sel::AnyOutfits()) return __imp__sub_82525848(ctx, base);
   const uint32_t s = ctx.r4.u32;
@@ -289,14 +292,16 @@ REX_HOOK_RAW(sub_82525848) {
   if (player < 0) return __imp__sub_82525848(ctx, base);
   const Cursor cursor = CursorOf(base, s);
   const std::optional<int> variant =
-      sel::CommitDecision(sel::LivePlayers(), player, uint32_t(ctx.lr), int(ctx.r5.s32), cursor.dims);
+      sel::CommitDecision(sel::LivePlayers(), player, uint32_t(ctx.lr), int(ctx.r5.s32), cursor.dims, cursor.character,
+                          cursor.costume);
   if (variant) ctx.r5.u64 = uint64_t(*variant);
   __imp__sub_82525848(ctx, base);
 }
 
 // sub_82526B78(r3 = charId, r4 = costume, r5 = variant): the costume lookup. Only at sub_82526CF0's call (lr
 // kPreviewLookup; that function keeps the struct in r30): while that player's list is open the preview shows
-// Fold(cursor, u, U) (PreviewSubstitute). Every other caller passes through.
+// Fold(cursor, u, U); once closed after a commit of that costume, the committed variant (PreviewSubstitute). Every other
+// caller passes through.
 REX_HOOK_RAW(sub_82526B78) {
   if (!sel::AnyOutfits() || uint32_t(ctx.lr) != sel::kPreviewLookup) return __imp__sub_82526B78(ctx, base);
   const int player = sel::PlayerIndex(ctx.r30.u32);
@@ -304,7 +309,7 @@ REX_HOOK_RAW(sub_82526B78) {
   const int character = int(ctx.r3.u32 & 0xFF), costume = int(ctx.r4.u32 & 0xFF);
   const sel::Dims* dims = sel::DimsAt(SelectGuest(base), character, costume);
   const std::optional<int> variant =
-      sel::PreviewSubstitute(uint32_t(ctx.lr), &sel::LivePlayers()[size_t(player)], costume, dims);
+      sel::PreviewSubstitute(uint32_t(ctx.lr), &sel::LivePlayers()[size_t(player)], character, costume, dims);
   if (variant) ctx.r5.u64 = uint64_t(*variant);
   __imp__sub_82526B78(ctx, base);
 }

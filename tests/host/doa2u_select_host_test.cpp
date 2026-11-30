@@ -24,6 +24,7 @@ static int g_failures = 0;
 
 namespace sel = doa4::doa2u_select;
 using sel::Dims;
+constexpr int kCh = 3;  // the character of every commit and lookup below unless named
 
 namespace {
 
@@ -174,15 +175,15 @@ int main() {
     Counts k;  // a player outside 0..3
     CHECK(Frame(players, {-1, 1, sel::kA, &u2r3}, k) == sel::SelectStep::kOriginal);
     CHECK(k.original == 1 && k.opened == 0);
-    CHECK(!sel::PreviewSubstitute(sel::kPreviewLookup, &players[3], 1, nullptr).has_value());
+    CHECK(!sel::PreviewSubstitute(sel::kPreviewLookup, &players[3], kCh, 1, nullptr).has_value());
   }
   {
     Group("random_cpu_mirror_untouched");  // their sites (r5 0) and the other lookups pass through
     for (uint32_t lr : {0x82525120u, 0x82522CA0u, 0x82522CBCu}) CHECK(!sel::ConfirmVariant(lr, 0, &u2r1).has_value());
     sel::Players players{};
     players[0] = {true, 1, 1, 4};
-    CHECK(!sel::PreviewSubstitute(0x82523200, &players[0], 4, &u2r3).has_value());  // another caller of the lookup
-    CHECK(!sel::CommitDecision(players, 0, 0x82522CA0, 0, &u2r1).has_value());
+    CHECK(!sel::PreviewSubstitute(0x82523200, &players[0], kCh, 4, &u2r3).has_value());  // another caller of the lookup
+    CHECK(!sel::CommitDecision(players, 0, 0x82522CA0, 0, &u2r1, kCh, 4).has_value());
   }
   {
     Group("open_list_consumes_input");  // players 0 and 2: the open player's original is never called
@@ -210,22 +211,22 @@ int main() {
     sel::Players players{};
     players[2] = {true, 1, 1, 4};
     players[1] = {true, 0, 0, 2};
-    CHECK(!sel::CommitDecision(players, 2, 0x82522CBC, 0, &u2r3).has_value());
+    CHECK(!sel::CommitDecision(players, 2, 0x82522CBC, 0, &u2r3, kCh, 4).has_value());
     CHECK(!players[2].open && players[1].open);
     players[3] = {true, 0, 0, 2};
-    CHECK(sel::CommitDecision(players, 3, 0x8252533C, 0, &u2r1) == std::optional<int>(0));
+    CHECK(sel::CommitDecision(players, 3, 0x8252533C, 0, &u2r1, kCh, 2) == std::optional<int>(0));
     CHECK(!players[3].open);
-    CHECK(!sel::CommitDecision(players, -1, 0x8252533C, 0, nullptr).has_value());  // no player: nothing to clear
+    CHECK(!sel::CommitDecision(players, -1, 0x8252533C, 0, nullptr, kCh, 2).has_value());  // no player: nothing to clear
   }
   {
     Group("preview_variant");  // open: Fold(cursor, u, U); closed: 0
     const sel::Player open{true, 2, 1, 4}, closed{false, 2, 1, 4};
     CHECK(sel::PreviewVariant(open, u2r3) == 5);
     CHECK(sel::PreviewVariant(closed, u2r3) == 0);
-    CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &open, 4, &u2r3) == std::optional<int>(5));
-    CHECK(!sel::PreviewSubstitute(sel::kPreviewLookup, &closed, 4, &u2r3).has_value());  // substituting closed gives 5
-    CHECK(!sel::PreviewSubstitute(sel::kPreviewLookup, &open, 3, &u2r3).has_value());    // another costume
-    CHECK(!sel::PreviewSubstitute(sel::kPreviewLookup, nullptr, 4, &u2r3).has_value());
+    CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &open, kCh, 4, &u2r3) == std::optional<int>(5));
+    CHECK(!sel::PreviewSubstitute(sel::kPreviewLookup, &closed, kCh, 4, &u2r3).has_value());  // substituting closed gives 5
+    CHECK(!sel::PreviewSubstitute(sel::kPreviewLookup, &open, kCh, 3, &u2r3).has_value());    // another costume
+    CHECK(!sel::PreviewSubstitute(sel::kPreviewLookup, nullptr, kCh, 4, &u2r3).has_value());
   }
   {
     Group("player_index");
@@ -294,7 +295,7 @@ int main() {
     return sel::OnOpenList(
         p, step, pressed, d, [&](uint32_t id) { ev.push_back({'s', int(id), p.cursor, p.open}); },
         [&] {
-          const std::optional<int> v = sel::PreviewSubstitute(sel::kPreviewLookup, &p, 4, d);
+          const std::optional<int> v = sel::PreviewSubstitute(sel::kPreviewLookup, &p, kCh, 4, d);
           ev.push_back({'p', v ? *v : -1, p.cursor, p.open});
         },
         [&](int variant) { ev.push_back({'c', variant, p.cursor, p.open}); });
@@ -343,8 +344,52 @@ int main() {
     // S4: the hook's own sub_82525848 call keeps the dispatcher's lr (no confirm site): r5 = Fold passes through, and
     // the commit hook clears the list. 0x825246D4 is the return address of the dispatcher's state call (.19:~34057);
     // 0x82524700 is that of its later sub_825261B8 call.
-    CHECK(!sel::CommitDecision(players, 2, 0x825246D4, 5, &u2r3).has_value());
+    CHECK(!sel::CommitDecision(players, 2, 0x825246D4, 5, &u2r3, kCh, 4).has_value());
     CHECK(!players[2].open);
+  }
+  {
+    // Looks ruling LK9: the box after a confirm shows the committed variant (the user's play4/play5 report: the
+    // fight-pose box showed the first row). sub_82525848's body calls sub_82526CF0(struct, 1) AFTER the commit hook has
+    // cleared `open`, so the lookup at kPreviewLookup must find the commit, not the cursor.
+    Group("box_keeps_committed_row");
+    sel::Players players{};
+    players[2] = {true, 2, 1, 4};
+    Events ev;
+    CHECK(List(players[2], 0, sel::kA, &u2r3, ev) == sel::ListStep::kCommitted);
+    CHECK(!sel::CommitDecision(players, 2, 0x825246D4, 5, &u2r3, kCh, 4).has_value());  // the list's commit: r5 = Fold = 5
+    CHECK(!players[2].open);
+    CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &players[2], kCh, 4, &u2r3) == std::optional<int>(5));  // was: none
+    CHECK(!sel::PreviewSubstitute(sel::kPreviewLookup, &players[2], kCh, 3, &u2r3).has_value());  // another costume
+    CHECK(!sel::PreviewSubstitute(0x82523200, &players[2], kCh, 4, &u2r3).has_value());          // another lookup caller
+    CHECK(!sel::PreviewSubstitute(sel::kPreviewLookup, &players[2], kCh, 4, nullptr).has_value());  // no Dims
+    // Another character's costume of the same number (review Minor 1: sub_82525848 draws a tag partner's box before the
+    // state-1 reset): pass through, not the first fighter's 5.
+    CHECK(!sel::PreviewSubstitute(sel::kPreviewLookup, &players[2], kCh + 4, 4, &u2r3).has_value());
+    // The variant is r5, not Fold(cursor, u, U): a commit by another route with the list never opened (cursor 0,
+    // underwear 0, so Fold gives 0) and r5 3.
+    players[0] = {false, 0, 0, 4};
+    CHECK(!sel::CommitDecision(players, 0, 0x825246D4, 3, &u2r3, kCh, 4).has_value());
+    CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &players[0], kCh, 4, &u2r3) == std::optional<int>(3));
+    // An R = 1 confirm site: the substituted variant (Start r5 3 with U 2 folds to underwear 0), not the raw r5 3.
+    CHECK(sel::CommitDecision(players, 1, 0x8252550C, 3, &u2r1, kCh, 6) == std::optional<int>(0));
+    CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &players[1], kCh, 6, &u2r1) == std::optional<int>(0));
+    // The last commit decides: a commit with no Dims (a retail costume) leaves nothing to show.
+    CHECK(!sel::CommitDecision(players, 0, 0x825246D4, 1, nullptr, kCh, 4).has_value());
+    CHECK(!sel::PreviewSubstitute(sel::kPreviewLookup, &players[0], kCh, 4, &u2r3).has_value());
+    // ResetPlayer (state 1, the screen's start) forgets the commit.
+    sel::ResetPlayer(players, 2);
+    CHECK(!sel::PreviewSubstitute(sel::kPreviewLookup, &players[2], kCh, 4, &u2r3).has_value());
+    // A reopen forgets it too: commit, reopen (cursor 0), B closes -> the preview passes through (variant 0).
+    players[3] = {true, 1, 1, 4};
+    CHECK(!sel::CommitDecision(players, 3, 0x825246D4, 3, &u2r3, kCh, 4).has_value());
+    CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &players[3], kCh, 4, &u2r3) == std::optional<int>(3));
+    Counts n;
+    CHECK(Frame(players, {3, 4, sel::kA, &u2r3}, n) == sel::SelectStep::kOpened);
+    CHECK(sel::PreviewSubstitute(sel::kPreviewLookup, &players[3], kCh, 4, &u2r3) == std::optional<int>(0));  // open, row 0
+    Events b;
+    CHECK(List(players[3], 0, 0x20, &u2r3, b) == sel::ListStep::kClosed);
+    CHECK(b == (Events{{'s', 5, 0, false}, {'p', -1, 0, false}}));
+    CHECK(!sel::PreviewSubstitute(sel::kPreviewLookup, &players[3], kCh, 4, &u2r3).has_value());  // review Minor 3
   }
   {
     Group("list_b_closes");  // Q8.2: open = false BEFORE sound 5 and the preview (variant 0: pass through) (S3)

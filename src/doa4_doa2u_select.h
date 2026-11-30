@@ -100,6 +100,11 @@ struct Player {
   int cursor = 0;     // its row
   int underwear = 0;  // u, from the confirm button
   int costume = 0;    // the outfit's costume number
+  // The last commit of this player while its costume had Dims (CommitDecision): the character, the costume and the
+  // variant sub_82525848 received. -1 = none. The box (PreviewSubstitute) shows it while the list is closed.
+  int committed_character = -1;
+  int committed_costume = -1;
+  int committed_variant = -1;
 };
 using Players = std::array<Player, kPlayers>;
 Players& LivePlayers();  // the hooks' state (main thread only)
@@ -112,8 +117,12 @@ int PlayerIndex(uint32_t select_struct);
 // occur only at Lei's sites and are Y); nullopt (pass through) otherwise.
 std::optional<int> ConfirmVariant(uint32_t lr, int r5, const Dims* dims);
 // The whole sub_82525848 hook decision: clears `open` of `player` (when 0..3) on every call, whatever the return address
-// (finding 9), then ConfirmVariant.
-std::optional<int> CommitDecision(Players& players, int player, uint32_t lr, int r5, const Dims* dims);
+// (finding 9), then ConfirmVariant. It also records the commit for the box (looks ruling LK9): with dims non-null,
+// committed_character = character (struct+29) and committed_costume = costume (the cursor costume), and
+// committed_variant = ConfirmVariant's value, or r5 when it passes through (every route's real variant); with dims
+// null, none (-1, -1, -1).
+std::optional<int> CommitDecision(Players& players, int player, uint32_t lr, int r5, const Dims* dims, int character,
+                                  int costume);
 
 // One sub_82525200 call (ruling Q7.5, findings 4 and 5). `dims` is the cursor costume's (DimsAt).
 struct SelectFrame {
@@ -154,8 +163,10 @@ void ResetPlayer(Players& players, int player);
 
 // The preview's variant (ruling Q7.6): Fold(cursor, underwear, U) while the list is open, else 0.
 int PreviewVariant(const Player& player, const Dims& dims);
-// The sub_82526B78 hook decision: when lr is kPreviewLookup, player is non-null and open with costume == `costume`, and
-// dims is non-null: PreviewVariant; else nullopt (pass through).
-std::optional<int> PreviewSubstitute(uint32_t lr, const Player* player, int costume, const Dims* dims);
+// The sub_82526B78 hook decision, when lr is kPreviewLookup, player is non-null and dims is non-null: open with costume
+// == `costume`: PreviewVariant; closed with committed_character == `character` and committed_costume == `costume`:
+// committed_variant (the box after a confirm, looks ruling LK9; the character too, since a tag partner's box is drawn
+// by sub_82525848 before the state-1 reset, review fix 1 Minor 1); else nullopt (pass through).
+std::optional<int> PreviewSubstitute(uint32_t lr, const Player* player, int character, int costume, const Dims* dims);
 
 }  // namespace doa4::doa2u_select
