@@ -102,9 +102,17 @@ std::optional<int> ConfirmVariant(uint32_t lr, int r5, const Dims* dims) {
   return Fold(0, Underwear(kButtonBit[size_t(button)], dims->underwear), dims->underwear);
 }
 
-std::optional<int> CommitDecision(Players& players, int player, uint32_t lr, int r5, const Dims* dims) {
-  if (player >= 0 && player < kPlayers) players[size_t(player)].open = false;
-  return ConfirmVariant(lr, r5, dims);
+std::optional<int> CommitDecision(Players& players, int player, uint32_t lr, int r5, const Dims* dims, int character,
+                                  int costume) {
+  const std::optional<int> variant = ConfirmVariant(lr, r5, dims);
+  if (player >= 0 && player < kPlayers) {
+    Player& p = players[size_t(player)];
+    p.open = false;
+    p.committed_character = dims != nullptr ? character : -1;
+    p.committed_costume = dims != nullptr ? costume : -1;
+    p.committed_variant = dims != nullptr ? variant.value_or(r5) : -1;
+  }
+  return variant;
 }
 
 SelectStep OnSelect(Players& players, const SelectFrame& frame, const std::function<bool()>& direction_step,
@@ -160,11 +168,17 @@ int PreviewVariant(const Player& player, const Dims& dims) {
   return player.open ? Fold(player.cursor, player.underwear, dims.underwear) : 0;
 }
 
-std::optional<int> PreviewSubstitute(uint32_t lr, const Player* player, int costume, const Dims* dims) {
-  if (lr != kPreviewLookup || player == nullptr || !player->open || player->costume != costume || dims == nullptr) {
-    return std::nullopt;
+std::optional<int> PreviewSubstitute(uint32_t lr, const Player* player, int character, int costume, const Dims* dims) {
+  if (lr != kPreviewLookup || player == nullptr || dims == nullptr) return std::nullopt;
+  if (player->open) {
+    if (player->costume != costume) return std::nullopt;
+    return PreviewVariant(*player, *dims);
   }
-  return PreviewVariant(*player, *dims);
+  if (player->committed_costume >= 0 && player->committed_character == character &&
+      player->committed_costume == costume && player->committed_variant >= 0) {
+    return player->committed_variant;
+  }
+  return std::nullopt;
 }
 
 }  // namespace doa4::doa2u_select

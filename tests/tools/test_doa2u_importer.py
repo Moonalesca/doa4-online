@@ -1392,7 +1392,8 @@ def build_cat(binds, rows, twist=True, mpv=None):
     ('copy', source, destination) | ('grid',). Layout as heads.read_cat walks it: setup list at u32(+4) (0x200 with the
     stream offset, 0x300 twist, 0x400), op stream ((op >> 6) + 1 bytes, 0 ends), directory at u32(+8) (8-byte rows,
     record offset relative to the directory, tag 255 ends). Record bytes: chain [count, bone, 0, 0] + 0x48 pointer
-    words into its own span; rigid u16 object, mode 2, bone; knock mode 1, bone, u16 object at +50; copy >4HI.
+    words into its own span; rigid u16 object, mode (2, or the row's 4th element), bone; knock mode 1, bone, u16 object
+    at +50; copy >4HI.
     mpv: None = no morph container (header +0xC = 0), else one object per morph record (None = an absent record)."""
     setup = struct.pack(">II", 0x01000200, 0) + (struct.pack(">II", 0x01000300, 0x0404) if twist else b"") \
         + struct.pack(">I", 0x400) + bytes(4)
@@ -1429,8 +1430,9 @@ def build_cat(binds, rows, twist=True, mpv=None):
             struct.pack_into(">II", rec, 0x48, rel + 0x40, rel + 0x44 if moved is not None else 0)
             tag = 1
         elif kind == "rigid":
+            # ('rigid', object, bone[, draw mode]): mode 2 unless given (fix 2 Task 1: the layer census pairs per mode)
             rec = bytearray(0x20)
-            struct.pack_into(">HBB", rec, 0, row[1], 2, row[2])
+            struct.pack_into(">HBB", rec, 0, row[1], row[3] if len(row) > 3 else 2, row[2])
             tag = 3
         elif kind == "knock":
             rec = bytearray(0x40)
@@ -1440,6 +1442,11 @@ def build_cat(binds, rows, twist=True, mpv=None):
         elif kind == "copy":
             rec = bytearray(struct.pack(">4HI", 0xFFFF, row[1], row[2], 0, rel + 12))
             tag = 250
+        elif kind == "raw":
+            # ('raw', tag, record): the record's bytes, or a function of its directory-relative offset that returns them
+            # (fix 2 Task 1 round 1: the layer census's other writer fields)
+            rec = bytearray(row[2](rel) if callable(row[2]) else row[2])
+            tag = row[1]
         else:
             rec = bytearray(8)
             tag = 2
@@ -1857,7 +1864,7 @@ def poke(data, at, new):
     return out
 
 
-def rcat(body, hair, glasses=None, mpv="default"):
+def rcat(body, hair, glasses=None, mpv="default", layer=None):
     """A converted recipe's runtime .cat (Task 12b fixtures). Each value carries one property (#0869): face 0 on bone 1,
     eyes 1/2 on bones 17/21 (the eye bones a part keeps), the hair object `hair` (60+) on bone 1 (it names the
     hairstyle), one body object `body` (11-59, a new number per recipe so every body cut has its own bytes) on bone 0.
@@ -1866,9 +1873,14 @@ def rcat(body, hair, glasses=None, mpv="default"):
     through that row, as the real leo03/04/06 cats do (review M5), "bound" = also a 0x90 bind of 34.
     mpv (build_cat's): default = the five morph records, each value one property: hands (0, 1) and bust (4) on the
     recipe's own body object, the face records 2 on object 0 (the face) and 3 on 1 (the eyes); with glasses record 4
-    is absent ("XXXX.")."""
+    is absent ("XXXX.").
+    layer (fix 2 Task 3): an object number (90+) drawn only by a tag-3 row on bone 1 (the hair layer), inserted as row
+    1, BEFORE the body chain (now row 2), as the real cats hold it mid-directory: a directory truncated at the layer row
+    differs from the layer row removed. None (the default) keeps today's bytes."""
     binds = [(1, 0, 0), (17, 1, 0), (21, 2, 0), (1, hair, 0), (0, body, 0)]
     rows = [("chain", 1, hair), ("chain", 0, body)]
+    if layer is not None:
+        rows.insert(1, ("rigid", layer, 1))
     if glasses:
         if glasses == "bound":
             binds.append((1, 34, 0))
@@ -1894,12 +1906,12 @@ class PlanWorld:
         self.recipes = {}
 
     def add(self, asset, hair=60, cos=1, route=None, cat=None, tpr=None, classes=None, verdict="SHARED", knock=None,
-            table_cat=None, glasses=False):
+            table_cat=None, glasses=False, layer=None):
         """One converted recipe; the table entry is made from `table_cat` (default: the cat itself), so a different
-        table_cat makes heads.apply() answer 'own-head'."""
+        table_cat makes heads.apply() answer 'own-head'. layer: rcat's (a hair layer row at index 1)."""
         route = route or ("pivot" if self.c in split.PIVOT_CHARACTERS else "editor")
         self.n += 1
-        data = cat if cat is not None else rcat(self.n, hair, glasses)
+        data = cat if cat is not None else rcat(self.n, hair, glasses, layer=layer)
         tpr_path = os.path.join(self.tmp, "%s-%s.tpr" % (asset, route))
         with open(tpr_path, "wb") as f:
             f.write(tpr if tpr is not None else ("tpr %s %s" % (asset, route)).encode())
@@ -1928,10 +1940,11 @@ class PlanWorld:
             "verdict": verdict, "slots": {str(s): a for s, a in slots.items()},
             "underwear": [{"body": g[0], "recipes": list(g[1])} for g in groups]}
 
-    def hair(self, h, source, outfits, hair, variant=None):
+    def hair(self, h, source, outfits, hair, variant=None, rows=None):
+        """rows: the part's head-set rows (default [0]; fix 2 Task 3 passes [0, 1] so the part keeps a layer row)."""
         self.table["hairstyles"][str(self.c)].append({"h": h, "variant": variant, "source": source, "outfits": outfits,
                                                       "recipes": [source], "objects": sorted([0, 1, 2, hair]),
-                                                      "rows": [0]})
+                                                      "rows": [0] if rows is None else list(rows)})
 
     def standard(self, broken=()):
         """Hairstyles h0 = k00 (also outfit 1's body: one package), h1 = k20, h2 = k40, h1 fitted variant 1 = k22 for
@@ -1968,9 +1981,11 @@ class PlanWorld:
             if group is not None:
                 self.add(asset, 60, cos=i + 1, route="editor", cat=data, knock=knock, verdict="LEON")
 
-    def plan(self, marks=None, pivots=None):
+    def plan(self, marks=None, pivots=None, layer_cuts=None):
+        """layer_cuts: passed only when given, so every older call is the call it always was."""
+        kw = {} if layer_cuts is None else {"layer_cuts": layer_cuts}
         return split.plan_character(self.table, self.c, self.recipes, marks or {}, pivots=pivots,
-                                    out_dir=os.path.join(self.tmp, "out"))
+                                    out_dir=os.path.join(self.tmp, "out"), **kw)
 
 
 def outfit_of(plan, cos):
@@ -2587,6 +2602,305 @@ class PlanWholeTests(TempCase):
                 split.plan_whole(c, rec, out_dir=os.path.join(self.tmp, "o%d" % c))
 
 
+# ------------------------------------------------------------------------------------------ fix 2 Task 3: layer cuts
+LAYER_OBJ = 90   # the hair layer object rcat(layer=) draws by a tag-3 row on bone 1 (row 1); no other value uses 90
+
+
+def layer_table(*entries):
+    """A format-1 layer table from (asset, route, cat, rows[, sha256]): the cat's own sha unless one is given."""
+    t = {"format": 1, "entries": {}, "kept": []}
+    for e in entries:
+        asset, route, cat, rows = e[:4]
+        t["entries"].setdefault(asset, {})[route] = {"cat_sha256": e[4] if len(e) > 4 else sha256(cat),
+                                                     "rows": list(rows), "objects": [LAYER_OBJ] * len(rows)}
+    return t
+
+
+def dir_span(cat):
+    """[start, end) of the cat's directory (its rows and the terminator): the only span a layer cut may change."""
+    c = heads.read_cat(cat)
+    return c["directory"], c["directory"] + 8 * (len(c["rows"]) + 1)
+
+
+def layer_lines(plan):
+    return [r for r in plan["report"] if r["grain"] == "layer"]
+
+
+def without_layer_lines(plan):
+    return dict(plan, report=[r for r in plan["report"] if r["grain"] != "layer"])
+
+
+class LayerCutPlanTests(TempCase):
+    """fix 2 Task 3 (P5): the planner cuts the hair layer rows data/layer_cuts.json lists, per (asset, route) of the
+    recipe each cat comes from."""
+
+    def test_layer_cut_part(self):
+        w = PlanWorld(self.tmp, 5)
+        k00 = w.add("k00", 60, layer=LAYER_OBJ)
+        k20 = w.add("k20", 61, layer=LAYER_OBJ)
+        w.outfit(1, {0: "k00"}, [("k00", ["k00"])])
+        w.hair(0, "k00", [1], 60, rows=[0, 1])
+        w.hair(1, "k20", [1], 61, rows=[0, 1])
+        today, today_blobs = w.plan()
+        plan, blobs = w.plan(layer_cuts=layer_table(("k20", "editor", k20, [1])))
+        parts, tparts = {p["id"]: p for p in plan["parts"]}, {p["id"]: p for p in today["parts"]}
+        objs = [0, 1, 2, 61]
+        before = split.part_cat(k20, objs, [0, 1])
+        self.assertIn(LAYER_OBJ, [r["object"] for r in heads.read_cat(before)["rows"]])   # control: today keeps it
+        self.assertEqual(today_blobs[tparts["h1"]["cat"]], before)
+        after = blobs[parts["h1"]["cat"]]
+        self.assertNotIn(LAYER_OBJ, [r["object"] for r in heads.read_cat(after)["rows"]])
+        self.assertEqual(parts["h1"]["rows"], [0])
+        self.assertEqual(after, split.part_cat(k20, objs, [0]))
+        self.assertEqual(after, split.part_cat(k20, objs, [0, 1], drop_rows=[1]))
+        a, b = dir_span(k20)
+        self.assertNotEqual(after, before)
+        self.assertEqual((after[:a], after[b:]), (before[:a], before[b:]))   # only the directory span differs
+        self.assertEqual((parts["h1"]["cat_sha1"], parts["h1"]["cat_size"]), (sha1(after), len(after)))
+        # k00 (no entry): its part and body are today's
+        self.assertEqual(parts["h0"]["rows"], [0, 1])
+        self.assertEqual(blobs[parts["h0"]["cat"]], today_blobs[tparts["h0"]["cat"]])
+        self.assertEqual(outfit_of(plan, 1), outfit_of(today, 1))
+        self.assertEqual(layer_lines(plan), [])
+        self.assertEqual(plan["report"], today["report"])
+
+    def test_layer_cut_body_and_own_part(self):
+        w = PlanWorld(self.tmp, 5)
+        w.add("k00", 60)
+        w.hair(0, "k00", [1, 13], 60)
+        b1 = w.add("b1", 60, layer=LAYER_OBJ)
+        w.outfit(1, {0: "b1"}, [("b1", ["b1"])])
+        own = [0, 1, 2, 64]
+        m0 = w.add("m0", 64, cos=13, verdict="MISMATCH", layer=LAYER_OBJ,
+                   classes={"OWN HEAD": {"objects": own, "rows": [0, 1]}, "OUTFIT": {"objects": [w.n + 1], "rows": [2]}})
+        w.outfit(13, {0: "m0"}, [("m0", ["m0"])], verdict="MISMATCH")
+        today, _ = w.plan()
+        plan, blobs = w.plan(layer_cuts=layer_table(("b1", "editor", b1, [1]), ("m0", "editor", m0, [1])))
+        part = next(p for p in plan["parts"] if p["role"] == "original")
+        tpart = next(p for p in today["parts"] if p["role"] == "original")
+        self.assertEqual((tpart["rows"], part["rows"]), ([0, 1], [0]))
+        self.assertEqual(blobs[part["cat"]], split.part_cat(m0, own, [0]))
+        self.assertNotEqual(part["cat_sha1"], tpart["cat_sha1"])
+        body, tbody = outfit_of(plan, 1)["bodies"][0], outfit_of(today, 1)["bodies"][0]
+        want = split.body_cat(b1, [0, 1, 2, 60], [0, 1], keep_records=split.BODY_RECORDS)
+        self.assertEqual([r["tag"] for r in heads.read_cat(want)["rows"]], [1])   # only the body chain is left
+        self.assertEqual(blobs[body["cat"]], want)
+        self.assertEqual(blobs[body["cat"]],
+                         split.body_cat(b1, [0, 1, 2, 60], [0], keep_records=split.BODY_RECORDS, drop_rows=[1]))
+        self.assertEqual(body["cat_sha1"], sha1(want))
+        self.assertNotEqual(body["cat_sha1"], tbody["cat_sha1"])
+        # m0's body drops its own head rows [0, 1] already: the entry changes nothing there
+        self.assertEqual(outfit_of(plan, 13)["bodies"], outfit_of(today, 13)["bodies"])
+        self.assertEqual(rows_of(plan, 13), rows_of(today, 13))
+        self.assertEqual(plan["report"], today["report"])
+
+    def test_layer_cut_fallback_whole(self):
+        w = PlanWorld(self.tmp, 5)
+        w.add("k00", 60)
+        w.hair(0, "k00", [1], 60)
+        w.outfit(1, {0: "k00"}, [("k00", ["k00"])])
+        o0 = w.add("o0", 66, cos=2, layer=LAYER_OBJ, table_cat=rcat(99, 66))   # apply() 'own-head': one costume
+        w.outfit(2, {0: "o0"}, [("o0", ["o0"])])
+        today, today_blobs = w.plan()
+        plan, blobs = w.plan(layer_cuts=layer_table(("o0", "editor", o0, [1])))
+        o, to = outfit_of(plan, 2), outfit_of(today, 2)
+        self.assertEqual((o["fallback"], to["fallback"]), ("one costume", "one costume"))
+        self.assertEqual(today_blobs[to["bodies"][0]["cat"]], o0)              # today: the recipe cat as it is
+        got = blobs[o["bodies"][0]["cat"]]
+        self.assertEqual(got, split.whole_cat(o0, [1]))
+        src_rows = heads.read_cat(o0)["rows"]
+        self.assertEqual([(r["tag"], r["offset"]) for r in heads.read_cat(got)["rows"]],
+                         [(r["tag"], r["offset"]) for r in src_rows if r["index"] != 1])
+        self.assertEqual(len(src_rows), 3)              # the body chain after the layer row is kept (not truncated)
+        a, b = dir_span(o0)
+        self.assertEqual((got[:a], got[b:]), (o0[:a], o0[b:]))   # twist setting and morph container untouched
+        self.assertEqual((o["bodies"][0]["cat_sha1"], o["bodies"][0]["cat_size"]), (sha1(got), len(got)))
+        self.assertEqual(plan["report"], today["report"])
+        # plan_whole: the whole cat is cut; no entry -> byte-equal to the recipe cat (today)
+        cat = rcat(11, 60, layer=LAYER_OBJ)
+        tpr = self.write("c13/hit01-editor.tpr", b"tpr hit01 editor")
+        rec = {("hit01", "editor"): {"tpr": tpr, "cat": cat, "files": {}, "cos": 1}}
+        p1, b1 = split.plan_whole(13, rec, out_dir=os.path.join(self.tmp, "w1"),
+                                  layer_cuts=layer_table(("hit01", "editor", cat, [1])))
+        self.assertEqual(b1[p1["outfits"][0]["bodies"][0]["cat"]], split.whole_cat(cat, [1]))
+        self.assertNotEqual(split.whole_cat(cat, [1]), cat)
+        for kw in ({}, {"layer_cuts": layer_table(("hit02", "editor", cat, [1]))}, {"layer_cuts": None}):
+            p2, b2 = split.plan_whole(13, rec, out_dir=os.path.join(self.tmp, "w2"), **kw)
+            self.assertEqual(b2[p2["outfits"][0]["bodies"][0]["cat"]], cat)
+            self.assertEqual(p2["report"], [])
+
+    def test_layer_sha_mismatch_uncut_named(self):
+        w = PlanWorld(self.tmp, 5)
+        k00 = w.add("k00", 60, layer=LAYER_OBJ)
+        w.hair(0, "k00", [1], 60, rows=[0, 1])               # k00 feeds a part (h0) and a body (outfit 1)
+        w.outfit(1, {0: "k00"}, [("k00", ["k00"])])
+        today, today_blobs = w.plan()
+        self.assertIn(LAYER_OBJ, [r["object"] for r in heads.read_cat(
+            today_blobs[outfit_of(today, 1)["bodies"][0]["cat"]])["rows"]])   # control: today's body keeps it
+        plan, blobs = w.plan(layer_cuts=layer_table(("k00", "editor", k00, [1], "0" * 64)))
+        self.assertEqual(blobs, today_blobs)
+        self.assertEqual(without_layer_lines(plan), today)
+        self.assertEqual(layer_lines(plan), [{
+            "outfit": None, "recipe": "k00", "grain": "layer",
+            "reason": "k00 (editor route): the converted .cat is not the one data/layer_cuts.json was made from: "
+                      "hair layer rows [1] left in"}])
+
+    def test_layer_route_specific(self):
+        w = PlanWorld(self.tmp, 2)                              # a pivot character: bodies take the pivot route
+        k00 = w.add("k00", 60, layer=LAYER_OBJ)
+        w.add("k00", 60, route="editor", cat=k00)               # the hair part's editor-route conversion (same bytes)
+        w.hair(0, "k00", [1, 13], 60, rows=[0, 1])
+        w.outfit(1, {0: "k00"}, [("k00", ["k00"])])
+        own = [0, 1, 2, 64]
+        m0 = w.add("m0", 64, cos=13, verdict="MISMATCH", layer=LAYER_OBJ,
+                   classes={"OWN HEAD": {"objects": own, "rows": [0, 1]}, "OUTFIT": {"objects": [w.n + 1], "rows": [2]}})
+        w.outfit(13, {0: "m0"}, [("m0", ["m0"])], verdict="MISMATCH")
+        today, today_blobs = w.plan(pivots=LEON_PIVOTS)
+        tpart = next(p for p in today["parts"] if p["role"] == "hair")
+        tbody = outfit_of(today, 1)["bodies"][0]
+        self.assertEqual((tpart["route"], tbody["route"]), ("editor", "pivot"))
+        for route in ("editor", "pivot"):
+            with self.subTest(route=route):
+                plan, blobs = w.plan(pivots=LEON_PIVOTS, layer_cuts=layer_table(("k00", route, k00, [1]),
+                                                                                ("m0", "pivot", m0, [1])))
+                part = next(p for p in plan["parts"] if p["role"] == "hair")
+                body = outfit_of(plan, 1)["bodies"][0]
+                if route == "editor":
+                    self.assertEqual(part["rows"], [0])
+                    self.assertEqual(blobs[part["cat"]], split.part_cat(k00, [0, 1, 2, 60], [0]))
+                    self.assertEqual(body, tbody)
+                else:
+                    self.assertEqual(part, tpart)
+                    self.assertEqual(blobs[body["cat"]], split.body_cat(k00, [0, 1, 2, 60], [0, 1],
+                                                                        keep_records=split.BODY_RECORDS))
+                    self.assertNotEqual(body["cat_sha1"], tbody["cat_sha1"])
+                # the own-head part is cut from the body (pivot) route: it takes m0's pivot entry
+                own_part = next(p for p in plan["parts"] if p["role"] == "original")
+                self.assertEqual((own_part["route"], own_part["rows"]), ("pivot", [0]))
+                self.assertEqual(blobs[own_part["cat"]], split.part_cat(m0, own, [0]))
+                self.assertEqual(layer_lines(plan), [])
+
+    def test_check_layer_cuts_refuses(self):
+        def good():
+            return {"format": 1, "note": "extra key", "kept": [
+                        {"asset": "a00", "route": "pivot", "row": 3, "object": 4, "reason": "not an overlay"}],
+                    "entries": {"a00": {"editor": {"cat_sha256": "ab" * 32, "rows": [6, 9], "objects": [33, 33]}}}}
+        self.assertEqual(split.check_layer_cuts(good()), good())   # two rows on one object (lei24), a `note` key
+        self.assertEqual(split.check_layer_cuts(split.EMPTY_LAYER_CUTS), {"format": 1, "entries": {}, "kept": []})
+
+        def entry(t):
+            return t["entries"]["a00"]["editor"]
+        E = r"\Alayer table entry a00 \(editor\): "
+        K = r"\Alayer table kept item 0: "
+        cases = [
+            (lambda t: t.update(format=2), r"\Alayer table format 2: this importer reads format 1\Z"),
+            (lambda t: t.update(format=True), r"\Alayer table format True: this importer reads format 1\Z"),
+            (lambda t: t.pop("format"), r"\Alayer table format None: this importer reads format 1\Z"),
+            (lambda t: t.update(entries=[]), r"\Alayer table: entries is not an object\Z"),
+            (lambda t: t.update(kept={}), r"\Alayer table: kept is not a list\Z"),
+            (lambda t: t["entries"]["a00"].update(x=entry(t)), r"\Alayer table entry a00: route 'x' is not editor "
+                                                                r"or pivot\Z"),
+            (lambda t: t["entries"].update(a01=[]), r"\Alayer table entry a01: not an object of routes\Z"),
+            (lambda t: t["entries"]["a00"].update(editor=[]), E + r"not an object\Z"),
+            (lambda t: entry(t).update(objects=[33]), E + r"2 rows but 1 objects\Z"),
+            (lambda t: entry(t).update(rows=[6, "9"]), E + r"rows \[6, '9'\]: not a list of non-negative ints\Z"),
+            (lambda t: entry(t).update(rows=[6, 9.0]), E + r"rows \[6, 9\.0\]: not a list of non-negative ints\Z"),
+            (lambda t: entry(t).update(rows=[True, 9]), E + r"rows \[True, 9\]: not a list of non-negative ints\Z"),
+            (lambda t: entry(t).update(rows=[-1, 9]), E + r"rows \[-1, 9\]: not a list of non-negative ints\Z"),
+            (lambda t: entry(t).update(rows=(6, 9)), E + r"rows \(6, 9\): not a list of non-negative ints\Z"),
+            (lambda t: entry(t).update(rows=[9, 9]), E + r"rows \[9, 9\]: not ascending and unique\Z"),
+            (lambda t: entry(t).update(rows=[9, 6]), E + r"rows \[9, 6\]: not ascending and unique\Z"),
+            (lambda t: entry(t).update(objects=[33, -1]), E + r"objects \[33, -1\]: not a list of non-negative "
+                                                              r"ints\Z"),
+            (lambda t: entry(t).update(objects=[33, "33"]), E + r"objects \[33, '33'\]: not a list of non-negative "
+                                                                r"ints\Z"),
+            (lambda t: entry(t).update(cat_sha256="ab" * 31), E + r"cat_sha256 '(ab){31}' is not 64 lower-case hex "
+                                                                  r"digits\Z"),
+            (lambda t: entry(t).update(cat_sha256="AB" * 32), E + r"cat_sha256 '(AB){32}' is not 64 lower-case hex "
+                                                                  r"digits\Z"),
+            (lambda t: entry(t).update(cat_sha256="ab" * 31 + "ag"), E + r"cat_sha256 '(ab){31}ag' is not 64 "
+                                                                         r"lower-case hex digits\Z"),
+            (lambda t: entry(t).pop("cat_sha256"), E + r"cat_sha256 None is not 64 lower-case hex digits\Z"),
+            (lambda t: t["kept"].append("x"), r"\Alayer table kept item 1: not an object\Z"),
+            (lambda t: t["kept"][0].update(row=-1), K + r"row -1 is not a non-negative int\Z"),
+            (lambda t: t["kept"][0].update(object="4"), K + r"object '4' is not a non-negative int\Z"),
+            (lambda t: t["kept"][0].update(row=False), K + r"row False is not a non-negative int\Z"),
+            (lambda t: t["kept"][0].pop("reason"), K + r"reason None is not a string\Z"),
+            (lambda t: t["kept"][0].update(asset=3), K + r"asset 3 is not a string\Z"),
+            (lambda t: t["kept"][0].update(route=None), K + r"route None is not a string\Z"),
+        ]
+        for change, msg in cases:
+            t = good()
+            change(t)
+            with self.subTest(msg=msg):
+                with self.assertRaisesRegex(ValueError, msg):
+                    split.check_layer_cuts(t)
+        with self.assertRaisesRegex(ValueError, r"\Alayer table is not an object\Z"):
+            split.check_layer_cuts([])
+
+    def test_shipped_layer_table_loads(self):
+        """R12: the loader reads the real data/layer_cuts.json and the check accepts it."""
+        with open(os.path.join(PACKAGE_DIR, "data", "layer_cuts.json"), encoding="utf-8") as f:
+            raw = json.load(f)
+        t = split.load_layer_cuts()
+        self.assertEqual(t, raw)
+        self.assertIs(split.check_layer_cuts(t), t)
+        self.assertEqual(t["entries"]["kas40"]["editor"]["objects"], [31])
+        self.assertEqual(t["entries"]["kas40"]["editor"]["rows"], [6])
+        lei = t["entries"]["lei24"]["editor"]
+        self.assertEqual((len(lei["rows"]), len(set(lei["objects"]))), (2, 1))   # two rows on one object
+        self.assertIn("note", t)
+        self.assertTrue(t["kept"])
+
+    def test_whole_cat_cuts_listed_rigid_rows_only(self):
+        """R14: whole_cat drops exactly the listed rows (no twist drop, container untouched); a listed row outside the
+        directory or not a tag-3 row on bone 1 is refused, by whole_cat and by the part and body cuts alike."""
+        cat = build_cat(HEAD_CAT_BINDS, HEAD_CAT_ROWS, mpv=[3, 3, 0, 1, 3])
+        self.assertEqual(split.whole_cat(cat, []), cat)
+        self.assertIs(type(split.whole_cat(bytearray(cat), [])), bytes)
+        got = split.whole_cat(cat, [2])
+        self.assertEqual(got, split.cut(cat, lambda o: True, lambda i: i != 2, False)[0])
+        src_rows = heads.read_cat(cat)["rows"]
+        self.assertEqual([(r["tag"], r["offset"]) for r in heads.read_cat(got)["rows"]],
+                         [(r["tag"], r["offset"]) for r in src_rows if r["index"] != 2])
+        self.assertEqual(len(heads.read_cat(got)["rows"]), 6)
+        a, b = dir_span(cat)
+        self.assertEqual((got[:a], got[b:]), (cat[:a], cat[b:]))
+        self.assertEqual(split.morph_pattern(got), "XXXXX")
+        self.assertIn(0x300, heads.read_cat(got)["settings"])
+        head, hrows = [0, 1, 2, 31, 35], [0, 4]
+        self.assertEqual(split.part_cat(cat, head, hrows + [2], drop_rows=[2]), split.part_cat(cat, head, hrows))
+        self.assertEqual(split.body_cat(cat, head, hrows, drop_rows=[2]), split.body_cat(cat, head, hrows + [2]))
+        for bad, msg in (([3], r"\Ahair layer row 3 is a tag-3 row on bone 2, not a tag-3 row on bone 1\Z"),
+                         ([0], r"\Ahair layer row 0 is a tag-1 row on bone 1, not a tag-3 row on bone 1\Z"),
+                         ([2, 7], r"\Ahair layer row 7 is outside the directory \(7 rows\)\Z"),
+                         ([-1], r"\Ahair layer row -1 is outside the directory \(7 rows\)\Z")):
+            with self.subTest(bad=bad):
+                for fn in (lambda: split.whole_cat(cat, bad), lambda: split.part_cat(cat, head, hrows, drop_rows=bad),
+                           lambda: split.body_cat(cat, head, hrows, drop_rows=bad)):
+                    with self.assertRaisesRegex(ValueError, msg):
+                        fn()
+
+    def test_layer_cut_failure_keeps_costume(self):
+        w = PlanWorld(self.tmp, 5)
+        k00 = w.add("k00", 60, layer=LAYER_OBJ)
+        w.hair(0, "k00", [1], 60, rows=[0, 1])               # k00 feeds a part (h0) and a body (outfit 1)
+        w.outfit(1, {0: "k00"}, [("k00", ["k00"])])
+        o0 = w.add("o0", 66, cos=2, layer=LAYER_OBJ, table_cat=rcat(99, 66))   # one costume: a whole body
+        w.outfit(2, {0: "o0"}, [("o0", ["o0"])])
+        today, today_blobs = w.plan()
+        for bad, why in (([0], "hair layer row 0 is a tag-1 row on bone 1, not a tag-3 row on bone 1"),
+                         ([1, 9], "hair layer row 9 is outside the directory (3 rows)")):
+            with self.subTest(bad=bad):
+                plan, blobs = w.plan(layer_cuts=layer_table(("k00", "editor", k00, bad), ("o0", "editor", o0, bad)))
+                self.assertEqual(blobs, today_blobs)                  # every cat uncut: today's bytes
+                self.assertEqual(without_layer_lines(plan), today)    # every outfit and row still offered
+                self.assertEqual(layer_lines(plan), [
+                    {"outfit": None, "recipe": a, "grain": "layer",
+                     "reason": "%s (editor route): hair layer cut failed (%s): hair layer rows %s left in"
+                               % (a, why, bad)} for a in ("k00", "o0")])
+
+
 class StdlibOnlyTest(unittest.TestCase):
     def test_importer_stdlib_only(self):
         files = sorted(f for f in os.listdir(PACKAGE_DIR) if f.endswith(".py"))
@@ -2833,6 +3147,476 @@ class RefusalCodeTests(TempCase):
                                  template_map=template_map(expected))
         self.assertIn("could not be written", why)
         self.assertEqual(code, "no-write")
+
+
+# ---------------------------------------------------- fix 2 (hair layer) Task 1: the layer census (layer_census.py)
+def _sha256_of(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class LayerCensusTests(TempCase):
+    """layer_census.classify / build_table / write_table on synthetic cats. The CUT fixture: converted rows [0 = chain
+    on bone 1 moving object 60, 1 = rigid object 31 on bone 1, mode 2]; source facts: tag-3 row 14 = object 28, mode 2,
+    bone 1; chain row 7 bound first to [-2, 0] (object 0 is in the draw bank) and second (the alternate) to [-2, 28];
+    120 vertices on both sides. Every other fixture differs from it in ONE property, so each condition has the input
+    that turns it off (T2)."""
+
+    ROWS = [("chain", 1, 60), ("rigid", 31, 1)]
+    BINDS = [(1, 0, 0)]
+    NONE = {"cut": [], "kept": []}
+    CUT = {"cut": [(1, 31, 28)], "kept": []}
+
+    def setUp(self):
+        super().setUp()
+        from tools.doa2u_importer import layer_census   # here, not at module level: a missing module errors this class
+        self.lc = layer_census
+
+    @staticmethod
+    def facts(tag3=None, chains=None, bank=None, vertices=None):
+        return {"tag3": [[14, 28, 2, 1]] if tag3 is None else tag3,
+                "chains": [[7, 1, 1, 6, [-2, 0], [-2, 28], 2]] if chains is None else chains,
+                "bank_objects": [0] if bank is None else bank,
+                "vertices": {"28": 120} if vertices is None else vertices}
+
+    def classify(self, rows=None, binds=None, conv=None, **facts):
+        cat = build_cat(self.BINDS if binds is None else binds, self.ROWS if rows is None else rows)
+        return self.lc.classify(cat, self.facts(**facts), {31: 120} if conv is None else conv)
+
+    def unmapped(self, **kw):
+        with self.assertRaises(ValueError) as cm:
+            self.classify(**kw)
+        return str(cm.exception)
+
+    def test_layer_cut_overlay(self):
+        self.assertEqual(self.classify(), self.CUT)
+        # an anchored (-1) alternate is an alternate too (C2 names kinds -2 and -1) ...
+        self.assertEqual(self.classify(chains=[[7, 1, 1, 6, [-2, 0], [-1, 28], 2]]), self.CUT)
+        # ... and an anchored first binding an overlay's first binding (D3 names kinds -2 and -1)
+        self.assertEqual(self.classify(chains=[[7, 1, 1, 6, [-1, 0], [-2, 28], 2]]), self.CUT)
+
+    def test_layer_not_tag3(self):
+        # C1 off: the bone-1 row is a knock-off row. The source's tag-3 row sits in group (bone 1, mode 0), the mode
+        # byte a knock-off record holds at +2, so a classifier that paired knock-off rows like tag-3 rows would cut it.
+        # A source group with no converted row is not a refusal (the kas12 shape below has one).
+        self.assertEqual(self.classify(rows=[("chain", 1, 60), ("knock", 31, 1)], tag3=[[14, 28, 0, 1]]), self.NONE)
+
+    def test_layer_not_alternate(self):
+        # C2 off: no second binding; a second binding of another kind (a rigid list, kind >= 0); one on another object
+        self.assertEqual(self.classify(chains=[[7, 1, 1, 6, [-2, 0], None, 1]]), self.NONE)
+        self.assertEqual(self.classify(chains=[[7, 1, 1, 6, [-2, 0], [3, 28], 2]]), self.NONE)
+        self.assertEqual(self.classify(chains=[[7, 1, 1, 6, [-2, 0], [-2, 29], 2]]), self.NONE)
+
+    def test_layer_bone0(self):
+        # C3 off: the rigid row (and its source row) on bone 0
+        rows, tag3 = [("chain", 1, 60), ("rigid", 31, 0)], [[14, 28, 2, 0]]
+        self.assertEqual(self.classify(rows=rows, tag3=tag3), self.NONE)
+        # off bone 1 the vertex counts are not read (R1: only rows C1 + C3 let through need them)
+        self.assertEqual(self.classify(rows=rows, tag3=tag3, conv={}, vertices={}), self.NONE)
+
+    def test_layer_not_overlay(self):
+        def kept(reason):
+            return {"cut": [], "kept": [(1, 31, 28, "not an overlay: " + reason)]}
+        # the zac shape: the first binding is the layer itself
+        self.assertEqual(self.classify(chains=[[7, 1, 1, 6, [-2, 28], [-2, 28], 2]]),
+                         kept("chain row 7 (first binding [-2, 28])"))
+        # ... with the layer in the draw bank too, so only "a DIFFERENT object" decides
+        self.assertEqual(self.classify(chains=[[7, 1, 1, 6, [-2, 28], [-2, 28], 2]], bank=[0, 28]),
+                         kept("chain row 7 (first binding [-2, 28])"))
+        # the first binding's object is not in the draw bank
+        self.assertEqual(self.classify(chains=[[7, 1, 1, 6, [-2, 5], [-2, 28], 2]]),
+                         kept("chain row 7 (first binding [-2, 5])"))
+        # the first binding is not a direct or anchored one; there is none
+        self.assertEqual(self.classify(chains=[[7, 1, 1, 6, [3, 0], [-2, 28], 2]]),
+                         kept("chain row 7 (first binding [3, 0])"))
+        self.assertEqual(self.classify(chains=[[7, 1, 1, 6, None, [-2, 28], 2]]),
+                         kept("chain row 7 (first binding None)"))
+        # EVERY chain whose alternate targets the layer must be an overlay: chain 7 is, chain 9 is not
+        two = [[7, 1, 1, 6, [-2, 0], [-2, 28], 2], [9, 1, 1, 6, [-2, 28], [-2, 28], 2]]
+        self.assertEqual(self.classify(chains=two), kept("chain row 9 (first binding [-2, 28])"))
+
+    def test_layer_unmapped(self):
+        self.assertEqual(self.unmapped(rows=self.ROWS + [("rigid", 32, 1)], conv={31: 120, 32: 120}),
+                         "unmapped: group (bone 1, mode 2) has 2 converted and 1 source rows")
+        # a count difference in a group off bone 1 is no refusal: no row there can be cut
+        self.assertEqual(self.classify(rows=self.ROWS + [("rigid", 40, 5), ("rigid", 41, 5)],
+                                       tag3=[[14, 28, 2, 1], [15, 50, 2, 5]]), self.CUT)
+
+    def test_layer_pairs_within_mode(self):
+        # the kas12 shape: source bone-1 rows [object 27 mode 4, object 28 mode 2], converted only the mode-2 one
+        tag3 = [[14, 27, 4, 1], [15, 28, 2, 1]]
+        self.assertEqual(self.classify(tag3=tag3, vertices={"27": 120, "28": 120}), self.CUT)
+        # both converted, the mode-2 row first: pairing in order on the bone alone would give 31 the mode-4 row (27)
+        # and 30 the layer (28), so it would cut row 2 instead of row 1
+        rows = [("chain", 1, 60), ("rigid", 31, 1, 2), ("rigid", 30, 1, 4)]
+        self.assertEqual(self.classify(rows=rows, tag3=tag3, vertices={"27": 120, "28": 120}, conv={31: 120, 30: 120}),
+                         self.CUT)
+
+    def test_layer_vertex_count_disagrees(self):
+        base = "unmapped: row 1 object 31 (source object 28): vertex counts "
+        self.assertEqual(self.unmapped(conv={31: 119}), base + "120 (source), 119 (converted)")
+        self.assertEqual(self.unmapped(conv={31: None}), base + "120 (source), None (converted)")
+        self.assertEqual(self.unmapped(conv={}), base + "120 (source), None (converted)")
+        self.assertEqual(self.unmapped(vertices={}), base + "None (source), 120 (converted)")
+        # every paired bone-1 tag-3 row is checked (R1), an alternate target or not
+        self.assertEqual(self.unmapped(chains=[[7, 1, 1, 6, [-2, 0], None, 1]], conv={31: 119}),
+                         base + "120 (source), 119 (converted)")
+
+    def test_layer_referenced_kept(self):
+        def kept(reason):
+            return {"cut": [], "kept": [(1, 31, 28, "referenced by " + reason)]}
+        self.assertEqual(self.classify(binds=[(1, 0, 0), (7, 31, 0)]), kept("a 0x90 bind on bone 7"))
+        self.assertEqual(self.classify(rows=self.ROWS + [("copy", 31, 70)]), kept("copy row 2 (source)"))
+        self.assertEqual(self.classify(rows=self.ROWS + [("copy", 70, 31)]), kept("copy row 2 (destination)"))
+        self.assertEqual(self.classify(rows=self.ROWS + [("chain", 1, 31)]), kept("chain row 2 (moved object)"))
+        self.assertEqual(self.classify(rows=self.ROWS + [("knock", 31, 5)]), kept("knock-off row 2"))
+        # R4: the source group holds as many rows as the converted one, so the mapping pairs 31 -> 28 and 31 -> 29 and
+        # the reference census is what keeps row 1 (row 2's source 29 is no alternate target)
+        self.assertEqual(self.classify(rows=self.ROWS + [("rigid", 31, 1)], tag3=[[14, 28, 2, 1], [15, 29, 2, 1]],
+                                       vertices={"28": 120, "29": 120}), kept("tag-3 row 2"))
+        # a chain's rigid draw list (engine doa2u_chain_bindings.rigid_objects: per node, words with bit 0x8000 = more
+        # follow; doa2u_chain_writer writes (flag | object)): one node [0x8000 | 61, 31], the layer as the SECOND word
+        cat = bytearray(build_cat(self.BINDS, self.ROWS + [("chain", 1, 61)]))
+        ph = struct.unpack_from(">I", cat, 8)[0]
+        at = ph + struct.unpack_from(">I", cat, ph + 2 * 8 + 4)[0]
+        self.assertEqual(ph + struct.unpack_from(">I", cat, at + 0x4c)[0], at + 0x44)   # the poke's precondition
+        cat[at] = 1
+        struct.pack_into(">HH", cat, at + 0x44, 0x8000 | 61, 31)
+        self.assertEqual(self.lc.classify(bytes(cat), self.facts(), {31: 120}), kept("chain row 2 (rigid list)"))
+
+    def test_layer_drawn_twice_cut(self):
+        # Task 2 ruling 3 (lei24): the source draws the layer 28 by two tag-3 rows (bone 1, mode 2), the conversion by
+        # two rows on 31; each row is a candidate, so the other is not a reference and both are cut
+        rows, twice = self.ROWS + [("rigid", 31, 1)], [[8, 28, 2, 1], [13, 28, 2, 1]]
+        self.assertEqual(self.classify(rows=rows, tag3=twice), {"cut": [(1, 31, 28), (2, 31, 28)], "kept": []})
+        # control: the second row's source (29) is no alternate target, so it is not a candidate and still keeps row 1
+        self.assertEqual(self.classify(rows=rows, tag3=[[8, 28, 2, 1], [13, 29, 2, 1]],
+                                       vertices={"28": 120, "29": 120}),
+                         {"cut": [], "kept": [(1, 31, 28, "referenced by tag-3 row 2")]})
+        # every other reference still keeps both candidates
+        self.assertEqual(self.classify(rows=rows, tag3=twice, binds=[(1, 0, 0), (7, 31, 0)]),
+                         {"cut": [], "kept": [(1, 31, 28, "referenced by a 0x90 bind on bone 7"),
+                                              (2, 31, 28, "referenced by a 0x90 bind on bone 7")]})
+
+    @staticmethod
+    def rec(size, *fields):
+        """A raw record of `size` zero bytes with (offset, struct format, value) fields packed in."""
+        b = bytearray(size)
+        for off, fmt, value in fields:
+            struct.pack_into(fmt, b, off, value)
+        return bytes(b)
+
+    def test_layer_writer_fields_kept(self):
+        # fix round 1 (I1): every object field the converter writes into a directory row of the other tags (engine
+        # writers, cited beside each field in layer_census._named). Each fixture adds ONE row (row 2) to the CUT
+        # fixture naming the layer object 31 in that field; the same row naming 32 instead leaves the cut alone.
+        def kept(reason):
+            return {"cut": [], "kept": [(1, 31, 28, "referenced by " + reason)]}
+        rec = self.rec
+        makers = [
+            (2, lambda o: rec(0x60, (4, ">H", o)), "grid row 2"),
+            (5, lambda o: rec(0x34, (2, ">H", o)), "soft row 2"),
+            # pointer at +20 to six objects, the first three twice; the layer is the SECOND
+            (7, lambda o: lambda rel: rec(0x20, (20, ">I", rel + 0x20)) + struct.pack(">6H", 5, o, 6, 5, o, 6),
+             "tag-7 row 2 (+20 list)"),
+            (8, lambda o: rec(0x40, (2, ">H", o), (26, ">H", 5), (50, ">H", 5)), "tag-8 row 2 (+2)"),
+            (8, lambda o: rec(0x40, (2, ">H", 5), (26, ">H", o), (50, ">H", 5)), "tag-8 row 2 (+26)"),
+            (8, lambda o: rec(0x40, (2, ">H", 5), (26, ">H", 5), (50, ">H", o)), "tag-8 row 2 (+50)"),
+            (9, lambda o: rec(8, (0, ">I", o)), "tag-9 row 2"),
+            # life 3 at byte +2, pointer at +64 to the frames; the layer is the LAST frame
+            (12, lambda o: lambda rel: rec(0x60, (2, ">B", 3), (64, ">I", rel + 0x60)) + struct.pack(">3H", 5, 6, o),
+             "tag-12 row 2 (+64 frame list)"),
+            (14, lambda o: rec(0x38, (4, ">I", o)), "tag-14 row 2"),
+            (251, lambda o: rec(8, (0, ">H", o)), "tag-251 row 2"),
+        ]
+        for tag, make, reason in makers:
+            self.assertEqual(self.classify(rows=self.ROWS + [("raw", tag, make(31))]), kept(reason), reason)
+            self.assertEqual(self.classify(rows=self.ROWS + [("raw", tag, make(32))]), self.CUT, reason)
+
+    def test_layer_chain_anchor_kept(self):
+        # a chain's byte +2 is its vertex-anchor object when the u32 at +0x44 (the anchor offset) is set
+        # (doa2u_chain_writer.py:69-72); without that mark the byte is the source's own and names no object
+        def cat(anchor_offset):
+            c = bytearray(build_cat(self.BINDS, self.ROWS + [("chain", 1)]))
+            ph = struct.unpack_from(">I", c, 8)[0]
+            at = ph + struct.unpack_from(">I", c, ph + 2 * 8 + 4)[0]
+            self.assertEqual(struct.unpack_from(">2I", c, at + 0x48)[1], 0)   # precondition: no binding record
+            c[at + 2] = 31
+            struct.pack_into(">I", c, at + 0x44, anchor_offset)
+            return bytes(c)
+        self.assertEqual(self.lc.classify(cat(0x40), self.facts(), {31: 120}),
+                         {"cut": [], "kept": [(1, 31, 28, "referenced by chain row 2 (anchor object)")]})
+        self.assertEqual(self.lc.classify(cat(0), self.facts(), {31: 120}), self.CUT)
+
+    def test_layer_unread_tag_kept(self):
+        # fail closed: a row of a tag the census does not read keeps EVERY candidate row of the cat
+        why = "referenced by an unread tag-6 row (directory row %d)"
+        self.assertEqual(self.classify(rows=self.ROWS + [("raw", 6, bytes(8))]),
+                         {"cut": [], "kept": [(1, 31, 28, why % 2)]})
+        cat = build_cat(self.BINDS, self.THREE_ROWS + [("raw", 6, bytes(8))])
+        self.assertEqual(self.lc.classify(cat, self.THREE_FACTS, {31: 120, 33: 120, 35: 120}),
+                         {"cut": [], "kept": [(1, 31, 28, why % 4), (2, 33, 29, why % 4), (3, 35, 30, why % 4)]})
+
+    def test_layer_unreadable_field_kept(self):
+        # fail closed: a field the census cannot read (past the end of the data, a list without its end) keeps the
+        # row. Chain cases: row 2 = the chain whose +0x4c pointer is poked; row 3 = a grid row ending the data.
+        def kept(cat, what):
+            self.assertEqual(self.lc.classify(cat, self.facts(), {31: 120}),
+                             {"cut": [], "kept": [(1, 31, 28, "referenced by an unreadable " + what)]})
+
+        def poked(ref, tail=b"", end=b""):
+            cat = bytearray(build_cat(self.BINDS, self.ROWS + [("chain", 1, 61), ("grid",)]) + tail)
+            ph = struct.unpack_from(">I", cat, 8)[0]
+            at = ph + struct.unpack_from(">I", cat, ph + 2 * 8 + 4)[0]
+            cat[len(cat) - len(end):] = end
+            struct.pack_into(">I", cat, at + 0x4c, ref(len(cat) - ph))
+            return bytes(cat)
+        kept(poked(lambda n: n - 2), "chain row 2 (binding record) past the end")   # '>hH' needs 4 bytes, 2 are left
+        # a rigid list (first word not -2 / -1) whose words all say "more follow" up to the end of the data
+        kept(poked(lambda n: n - 4, end=struct.pack(">HH", 0x8000 | 61, 0x8000 | 62)),
+             "chain row 2 (rigid draw list) past the end")
+        # ... and one longer than the reader's bound (4096 words for a node)
+        kept(poked(lambda n: n - 2 * 4100, tail=struct.pack(">H", 0x8001) * 4100),
+             "chain row 2 (rigid draw list) not terminated")
+        rec = self.rec
+        # a pointed list past the end; a list longer than the data; a direct field of a short record (the last row)
+        kept(build_cat(self.BINDS, self.ROWS + [("raw", 7, lambda rel: rec(0x20, (20, ">I", rel + 0x1000)))]),
+             "tag-7 row 2 (+20 list) past the end")
+        def frames(rel):   # life 200, three frames
+            return rec(0x60, (2, ">B", 200), (64, ">I", rel + 0x60)) + struct.pack(">3H", 5, 6, 7)
+        kept(build_cat(self.BINDS, self.ROWS + [("raw", 12, frames)]), "tag-12 row 2 (+64 frame list) past the end")
+        kept(build_cat(self.BINDS, self.ROWS + [("raw", 8, rec(8, (2, ">H", 5)))]), "tag-8 row 2 (+26) past the end")
+
+    # ---- build_table / write_table
+    THREE_ROWS = [("chain", 1, 60), ("rigid", 31, 1, 2), ("rigid", 33, 1, 4), ("rigid", 35, 1, 2)]
+    THREE_FACTS = {"tag3": [[14, 28, 2, 1], [15, 29, 4, 1], [16, 30, 2, 1]],
+                   "chains": [[7, 1, 1, 6, [-2, 0], [-2, 28], 2], [8, 1, 1, 6, [-2, 0], [-2, 29], 2],
+                              [9, 1, 1, 6, [-2, 0], [-2, 30], 2]],
+                   "bank_objects": [0], "vertices": {"28": 120, "29": 120, "30": 120}}
+
+    @staticmethod
+    def expected_of(conversions):
+        out = {}
+        for (asset, route), c in conversions.items():
+            out.setdefault(asset, {})[route] = {"runtime/x%s.cat" % asset: _sha256_of(c["cat"]),
+                                                "runtime/x%s.tpr" % asset: "0" * 64}
+        return {"format": 2, "outputs": out}
+
+    def test_build_table_pins_and_refusals(self):
+        three = {"cat": build_cat(self.BINDS, self.THREE_ROWS), "vertices": {31: 120, 33: 120, 35: 120}}
+        one = {"cat": build_cat(self.BINDS, self.ROWS), "vertices": {31: 120}}
+        not_overlay = self.facts(chains=[[7, 1, 1, 6, [-2, 28], [-2, 28], 2]])
+        # groups (1, 2) = rows 1, 3 and (1, 4) = row 2: classify's order of discovery is 1, 3, 2
+        self.assertEqual(self.lc.classify(three["cat"], self.THREE_FACTS, three["vertices"]),
+                         {"cut": [(1, 31, 28), (2, 33, 29), (3, 35, 30)], "kept": []})
+        conversions = {("kas03", "pivot"): one, ("kas02", "editor"): one, ("kas01", "editor"): one,
+                       ("kas00", "editor"): three}
+        facts = {"kas00": self.THREE_FACTS, "kas01": self.facts(chains=[[7, 1, 1, 6, [-2, 0], None, 1]]),
+                 "kas02": not_overlay, "kas03": not_overlay}
+        expected = self.expected_of(conversions)
+        table = self.lc.build_table(expected, conversions, facts, "the note")
+        reason = "not an overlay: chain row 7 (first binding [-2, 28])"
+        self.assertEqual(table, {
+            "format": 1, "note": "the note",
+            "entries": {"kas00": {"editor": {"cat_sha256": _sha256_of(three["cat"]), "rows": [1, 2, 3],
+                                             "objects": [31, 33, 35]}}},
+            "kept": [{"asset": "kas02", "route": "editor", "row": 1, "object": 31, "reason": reason},
+                     {"asset": "kas03", "route": "pivot", "row": 1, "object": 31, "reason": reason}]})
+
+        def refused(conversions, facts, expected=None):
+            with self.assertRaises(ValueError) as cm:
+                self.lc.build_table(self.expected_of(conversions) if expected is None else expected, conversions,
+                                    facts, "n")
+            return str(cm.exception)
+        cut = {("kas00", "editor"): one}
+        sha = _sha256_of(one["cat"])
+        wrong = self.expected_of(cut)
+        wrong["outputs"]["kas00"]["editor"]["runtime/xkas00.cat"] = "0" * 64
+        self.assertEqual(refused(cut, {"kas00": self.facts()}, wrong),
+                         "kas00 editor: cat_sha256 %s differs from the expected %s" % (sha, "0" * 64))
+        self.assertEqual(refused(cut, {"kas00": self.facts()}, {"format": 2, "outputs": {}}),
+                         "kas00 editor: the expected outputs hold no single .cat sha256 (0 found)")
+        self.assertEqual(refused(cut, {}), "kas00 editor: no source facts")
+        self.assertEqual(refused(cut, {"kas00": {"error": "decode: x"}}), "kas00 editor: no source facts (decode: x)")
+        two = {("kas00", "editor"): {"cat": build_cat(self.BINDS, self.ROWS + [("rigid", 32, 1)]),
+                                     "vertices": {31: 120, 32: 120}}}
+        self.assertEqual(refused(two, {"kas00": self.facts()}),
+                         "kas00 editor: unmapped: group (bone 1, mode 2) has 2 converted and 1 source rows")
+        # P4's cut-check: split.cut cannot fail on a cat heads.read_cat accepts when every bind is kept and no twist is
+        # dropped, so its failures are injected (a guard, not a reachable path)
+        cat = one["cat"]
+        for result, why in ((ValueError("injected"), "injected"),
+                            ((cat, [0], [0, 1]), "kept rows [0, 1], want [0]"),
+                            ((cat + b"\0", [0], [0]), "size %d -> %d" % (len(cat), len(cat) + 1)),
+                            ((cat, [0], [0]), "the cut cat's directory is not the listed rows removed")):
+            kw = {"side_effect": result} if isinstance(result, Exception) else {"return_value": result}
+            with mock.patch.object(self.lc.split, "cut", **kw):
+                self.assertEqual(refused(cut, {"kas00": self.facts()}), "kas00 editor: cut-check failed: " + why)
+
+    def test_write_table(self):
+        table = {"note": "n", "format": 1, "kept": [],
+                 "entries": {"b": {"editor": {"rows": [1], "cat_sha256": "a" * 64, "objects": [31]}}}}
+        folder = os.path.join(self.tmp, "out")
+        os.makedirs(folder)
+        path = os.path.join(folder, "layer_cuts.json")
+        self.lc.write_table(table, path)
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertEqual(text, json.dumps(table, indent=1, sort_keys=True) + "\n")
+        self.assertTrue(text.startswith('{\n "entries"'))   # sorted keys, indent 1
+        self.assertEqual(os.listdir(folder), ["layer_cuts.json"])
+        with mock.patch.object(self.lc.os, "replace", side_effect=OSError("injected rename failure")):
+            with self.assertRaisesRegex(OSError, "injected rename failure"):
+                self.lc.write_table(dict(table, note="second"), path)
+        self.assertEqual(os.listdir(folder), ["layer_cuts.json"])   # no temporary file left
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), text)
+
+    def test_write_table_lf(self):
+        # Task 2 R9: LF on disk on every system (text mode would write CRLF on Windows)
+        path = os.path.join(self.tmp, "layer_cuts.json")
+        self.lc.write_table({"format": 1, "note": "n", "entries": {}, "kept": []}, path)
+        with open(path, "rb") as f:
+            data = f.read()
+        self.assertIn(b"\n", data)
+        self.assertNotIn(b"\r", data)
+
+    UNMAPPED = "unmapped: group (bone 1, mode 2) has 2 converted and 1 source rows"
+
+    def test_collect_refusals_and_unmapped_modes(self):
+        # Task 2 R8: every refusal is collected (not the first only), each naming its kind; --unmapped-to-kept turns
+        # only the unmapped refusal into kept rows, each C1 + C3 row with classify's message as its reason
+        # rows: 0 = chain on bone 1 (not tag 3: never kept), 1 and 2 = rigid on bone 1 (the unmapped group), 3 = rigid
+        # on bone 0 (not C3: never kept)
+        two = {"cat": build_cat(self.BINDS, self.ROWS + [("rigid", 32, 1), ("rigid", 40, 0)]),
+               "vertices": {31: 120, 32: 120}}
+        one = {"cat": build_cat(self.BINDS, self.ROWS), "vertices": {31: 120}}
+        conversions = {("kas00", "editor"): two, ("kas01", "editor"): one,
+                       ("kas02", "editor"): {"error": "no conversion in the store with cat sha256 x"}}
+        expected = self.expected_of({k: v for k, v in conversions.items() if "error" not in v})
+        facts = {"kas00": self.facts()}
+        others = [("no facts", "kas01 editor: no source facts"),
+                  ("conversion", "kas02 editor: no conversion in the store with cat sha256 x")]
+        table, refusals = self.lc.collect_table(expected, conversions, facts, "n")
+        self.assertEqual(refusals, [("unmapped", "kas00 editor: " + self.UNMAPPED)] + others)
+        self.assertEqual((table["entries"], table["kept"]), ({}, []))
+        table, refusals = self.lc.collect_table(expected, conversions, facts, "n", unmapped_to_kept=True)
+        self.assertEqual(refusals, others)
+        self.assertEqual(table["entries"], {})
+        self.assertEqual(table["kept"], [
+            {"asset": "kas00", "route": "editor", "row": 1, "object": 31, "reason": self.UNMAPPED},
+            {"asset": "kas00", "route": "editor", "row": 2, "object": 32, "reason": self.UNMAPPED}])
+        # a vertex-count refusal is unmapped too, and kept under the flag with its own message
+        diff = {("kas00", "editor"): {"cat": one["cat"], "vertices": {31: 119}}}
+        table, refusals = self.lc.collect_table(self.expected_of(diff), diff, facts, "n", unmapped_to_kept=True)
+        self.assertEqual((refusals, [k["reason"] for k in table["kept"]]), ([], [
+            "unmapped: row 1 object 31 (source object 28): vertex counts 120 (source), 119 (converted)"]))
+
+    def report_world(self, conversions, sources):
+        """A reuse store, expected outputs and facts file for `layer_census.py report` (main)."""
+        import contextlib
+        import io
+        store = os.path.join(self.tmp, "store")
+        converted, outputs = {}, {}
+        for (asset, route), (cat, vertices) in conversions.items():
+            rel = "%s%s/runtime/x%s.cat" % (asset, route, asset)
+            self.write("store/" + rel, cat)
+            converted["%s|%s" % (asset, route)] = {"store_cat": rel, "vertices": vertices}
+            outputs.setdefault(asset, {})[route] = {"runtime/x%s.cat" % asset: _sha256_of(cat)}
+        facts = self.write("facts.json", json.dumps({"format": 1, "sources": sources,
+                                                     "converted": converted}).encode())
+        expected = self.write("expected.json", json.dumps({"format": 2, "outputs": outputs}).encode())
+
+        def run(name):
+            out, text = os.path.join(self.tmp, name + ".json"), os.path.join(self.tmp, name + ".txt")
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = self.lc.main(["report", "--facts", facts, "--store", store, "--expected", expected,
+                                     "--out", out, "--text", text])
+            with open(text, encoding="utf-8") as f:
+                return code, out, f.read()
+        return run
+
+    def test_report_cli(self):
+        # R10: a 0x91 (weighted) bind on the cut object is invisible to heads.read_cat (0x90 only), so the row is CUT
+        # and the report must list it; R11: a kept row behind an unread tag-6 row is counted per tag
+        cat = bytearray(build_cat(self.BINDS + [(1, 31, 0)], self.ROWS))
+        at = bytes(cat).index(bytes((0x90, 1, 31)))
+        cat[at] = 0x91
+        unread = build_cat(self.BINDS, self.ROWS + [("raw", 6, bytes(8))])
+        good = {("kas00", "editor"): (bytes(cat), {"31": 120}), ("kas02", "editor"): (unread, {"31": 120})}
+        sources = {"kas00": self.facts(), "kas02": self.facts()}
+        code, out, text = self.report_world(good, sources)("ok")
+        self.assertEqual(code, 0)
+        with open(out, encoding="utf-8") as f:
+            table = json.load(f)
+        self.assertEqual(table["entries"], {"kas00": {"editor": {"cat_sha256": _sha256_of(bytes(cat)), "rows": [1],
+                                                                 "objects": [31]}}})
+        self.assertIn("R10 cut rows with a bind op (0x90/0x91) on their object: 1\n"
+                      "  kas00 editor row 1 object 31: 0x91 bone 1\n", text)
+        self.assertIn("R11 kept rows referenced by an unread tag-N row, per tag: tag 6: 1\n", text)
+        self.assertIn("  KEPT    kas02 editor row 1 object 31: referenced by an unread tag-6 row (directory row 2)",
+                      text)
+        # R8: any refusal -> exit 2, the table NOT written, every refusal in the text with its kind
+        bad = dict(good)
+        bad[("kas01", "editor")] = (unread, {"31": 120})
+        code, out, text = self.report_world(bad, sources)("refused")
+        self.assertEqual(code, 2)
+        self.assertFalse(os.path.exists(out))
+        self.assertIn("REFUSED: 1 (layer_cuts.json not written)\n  [no facts] kas01 editor: no source facts\n", text)
+
+    def test_shipped_table(self):
+        # Task 2: data/layer_cuts.json as shipped, against data/expected_outputs.json and the known cases
+        with open(os.path.join(PACKAGE_DIR, "data", "layer_cuts.json"), encoding="utf-8") as f:
+            table = json.load(f)
+        with open(os.path.join(PACKAGE_DIR, "data", "expected_outputs.json"), encoding="utf-8") as f:
+            expected = json.load(f)["outputs"]
+        self.assertEqual(table["format"], 1)
+        self.assertEqual(sorted(table), ["entries", "format", "kept", "note"])
+        entries = table["entries"]
+        for asset, routes in entries.items():
+            for route, e in routes.items():
+                rows, objects = e["rows"], e["objects"]
+                self.assertTrue(rows and len(rows) == len(objects), (asset, route))
+                self.assertTrue(all(type(v) is int for v in rows + objects), (asset, route))
+                self.assertEqual(rows, sorted(set(rows)), (asset, route))
+                self.assertRegex(e["cat_sha256"], r"^[0-9a-f]{64}$")
+                cats = [v for k, v in expected[asset][route].items() if k.endswith(".cat")]
+                self.assertEqual(cats, [e["cat_sha256"]], (asset, route))
+        for k in table["kept"]:
+            self.assertIn(k["route"], expected[k["asset"]])
+        # the known cases (design D2's 9: 6 bad here, lei00 clean here, the H1 parts in Task 5; lei05 extra clean)
+        for asset in ("kas00", "kas20", "kas40", "kas60", "lei20", "lei03"):
+            self.assertIn("editor", entries.get(asset, {}), asset)
+        self.assertTrue(entries.get("ein00"))   # ein00 converts by the pivot route only
+        # lei24: one layer drawn by two tag-3 rows, both cut (Task 2 ruling 3)
+        lei24 = entries["lei24"]["editor"]
+        self.assertEqual((lei24["rows"], lei24["objects"]), ([8, 13], [33, 33]))
+        self.assertEqual(entries["kas40"]["editor"]["objects"], [31])
+        self.assertEqual(entries["kas60"]["editor"]["objects"], [31])
+        for asset in ("lei00", "lei05", "zac01", "zac05"):
+            self.assertNotIn(asset, entries)
+        self.assertEqual([a for a in entries if a[:3] in ("bas", "leo", "tng")], [])
+        self.assertTrue(entries.get("kas12"))
+        for route, e in entries["kas12"].items():
+            self.assertIn(35, e["objects"], route)
+            self.assertNotIn(32, e["objects"], route)
+        for route, e in entries.get("kas07", {}).items():
+            self.assertNotIn(35, e["objects"], route)
+        for asset in ("zac01", "zac05"):
+            self.assertTrue([k for k in table["kept"] if k["asset"] == asset], asset)
+
+    # final review F2: the shipped table is tied to the library_version it shipped with. An installed library is
+    # re-made only when library_version moves, so a regenerated table without a bump would leave old libraries with
+    # the old cuts. The sha256 is over the file's bytes with CR bytes removed (an autocrlf checkout = the LF blob).
+    LAYER_CUTS_PIN = ("fcb01ffd52a9da08cd491bebfd1385c23db39679a51723fb80f313a91f00b85e", 2)
+
+    def test_shipped_table_pinned_to_library_version(self):
+        with open(os.path.join(PACKAGE_DIR, "data", "layer_cuts.json"), "rb") as f:
+            data = f.read().replace(bytes([13]), b"")
+        with open(os.path.join(PACKAGE_DIR, "data", "version.json"), encoding="utf-8") as f:
+            library_version = json.load(f)["library_version"]
+        self.assertEqual((_sha256_of(data), library_version), self.LAYER_CUTS_PIN,
+                         "data/layer_cuts.json changed: bump library_version in data/version.json and update this "
+                         "pin (players must re-import to get the new cuts)")
 
 
 if __name__ == "__main__":
