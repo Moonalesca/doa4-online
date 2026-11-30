@@ -813,6 +813,8 @@ static void quit_nav_withholds_until_release() {
   QuitNav l;  // Left, by the stick
   o = l.Step(Spot::kQuitGame, false, P(0, -20000));
   CHECK(o.jump == Jump::kToOnlineTab);
+  o = l.Step(Spot::kOther, false, P(kLeftBit, -16384));  // held by the D-pad; a stick not past the threshold stays
+  CHECK(Same(o.feed, P(0, -16384)));
   o = l.Step(Spot::kOther, false, P(0, -20000, 20000));  // held: lx withheld, ly (Up) fed
   CHECK(o.jump == Jump::kNone);
   CHECK(Same(o.feed, P(0, 0, 20000)));
@@ -920,6 +922,15 @@ static void quit_nav_reset_clears_withholds() {
   o = q.Step(Spot::kOther, false, P(kRightBit));  // a version that keeps the withhold drops Right here
   CHECK(o.jump == Jump::kNone);
   CHECK(Same(o.feed, P(kRightBit)));
+
+  QuitNav l;
+  o = l.Step(Spot::kQuitGame, false, P(kLeftBit));  // set-up: the jump back, Left withheld
+  CHECK(o.jump == Jump::kToOnlineTab);
+  CHECK(!(o.feed.buttons & kLeftBit));
+  l.Reset();
+  o = l.Step(Spot::kOther, false, P(kLeftBit));
+  CHECK(o.jump == Jump::kNone);
+  CHECK(Same(o.feed, P(kLeftBit)));
 
   QuitNav b;
   o = b.Step(Spot::kOther, true, P(kBBit));  // set-up: the cancel, B withheld (HK90)
