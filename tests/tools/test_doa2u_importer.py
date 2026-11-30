@@ -1442,6 +1442,11 @@ def build_cat(binds, rows, twist=True, mpv=None):
         elif kind == "copy":
             rec = bytearray(struct.pack(">4HI", 0xFFFF, row[1], row[2], 0, rel + 12))
             tag = 250
+        elif kind == "raw":
+            # ('raw', tag, record): the record's bytes, or a function of its directory-relative offset that returns them
+            # (fix 2 Task 1 round 1: the layer census's other writer fields)
+            rec = bytearray(row[2](rel) if callable(row[2]) else row[2])
+            tag = row[1]
         else:
             rec = bytearray(8)
             tag = 2
@@ -2971,9 +2976,72 @@ class LayerCensusTests(TempCase):
         struct.pack_into(">HH", cat, at + 0x44, 0x8000 | 61, 31)
         self.assertEqual(self.lc.classify(bytes(cat), self.facts(), {31: 120}), kept("chain row 2 (rigid list)"))
 
-    def test_layer_chain_record_refusals(self):
-        # the reference census reads every chain row's binding record; one it cannot follow refuses (never "no
-        # reference"). Row 2 = the chain whose +0x4c pointer is poked; row 3 = a grid row whose record ends the data.
+    @staticmethod
+    def rec(size, *fields):
+        """A raw record of `size` zero bytes with (offset, struct format, value) fields packed in."""
+        b = bytearray(size)
+        for off, fmt, value in fields:
+            struct.pack_into(fmt, b, off, value)
+        return bytes(b)
+
+    def test_layer_writer_fields_kept(self):
+        # fix round 1 (I1): every object field the converter writes into a directory row of the other tags (engine
+        # writers, cited beside each field in layer_census._named). Each fixture adds ONE row (row 2) to the CUT
+        # fixture naming the layer object 31 in that field; the same row naming 32 instead leaves the cut alone.
+        def kept(reason):
+            return {"cut": [], "kept": [(1, 31, 28, "referenced by " + reason)]}
+        rec = self.rec
+        makers = [
+            (2, lambda o: rec(0x60, (4, ">H", o)), "grid row 2"),
+            (5, lambda o: rec(0x34, (2, ">H", o)), "soft row 2"),
+            # pointer at +20 to six objects, the first three twice; the layer is the SECOND
+            (7, lambda o: lambda rel: rec(0x20, (20, ">I", rel + 0x20)) + struct.pack(">6H", 5, o, 6, 5, o, 6),
+             "tag-7 row 2 (+20 list)"),
+            (8, lambda o: rec(0x40, (2, ">H", o), (26, ">H", 5), (50, ">H", 5)), "tag-8 row 2 (+2)"),
+            (8, lambda o: rec(0x40, (2, ">H", 5), (26, ">H", o), (50, ">H", 5)), "tag-8 row 2 (+26)"),
+            (8, lambda o: rec(0x40, (2, ">H", 5), (26, ">H", 5), (50, ">H", o)), "tag-8 row 2 (+50)"),
+            (9, lambda o: rec(8, (0, ">I", o)), "tag-9 row 2"),
+            # life 3 at byte +2, pointer at +64 to the frames; the layer is the LAST frame
+            (12, lambda o: lambda rel: rec(0x60, (2, ">B", 3), (64, ">I", rel + 0x60)) + struct.pack(">3H", 5, 6, o),
+             "tag-12 row 2 (+64 frame list)"),
+            (14, lambda o: rec(0x38, (4, ">I", o)), "tag-14 row 2"),
+            (251, lambda o: rec(8, (0, ">H", o)), "tag-251 row 2"),
+        ]
+        for tag, make, reason in makers:
+            self.assertEqual(self.classify(rows=self.ROWS + [("raw", tag, make(31))]), kept(reason), reason)
+            self.assertEqual(self.classify(rows=self.ROWS + [("raw", tag, make(32))]), self.CUT, reason)
+
+    def test_layer_chain_anchor_kept(self):
+        # a chain's byte +2 is its vertex-anchor object when the u32 at +0x44 (the anchor offset) is set
+        # (doa2u_chain_writer.py:69-72); without that mark the byte is the source's own and names no object
+        def cat(anchor_offset):
+            c = bytearray(build_cat(self.BINDS, self.ROWS + [("chain", 1)]))
+            ph = struct.unpack_from(">I", c, 8)[0]
+            at = ph + struct.unpack_from(">I", c, ph + 2 * 8 + 4)[0]
+            self.assertEqual(struct.unpack_from(">2I", c, at + 0x48)[1], 0)   # precondition: no binding record
+            c[at + 2] = 31
+            struct.pack_into(">I", c, at + 0x44, anchor_offset)
+            return bytes(c)
+        self.assertEqual(self.lc.classify(cat(0x40), self.facts(), {31: 120}),
+                         {"cut": [], "kept": [(1, 31, 28, "referenced by chain row 2 (anchor object)")]})
+        self.assertEqual(self.lc.classify(cat(0), self.facts(), {31: 120}), self.CUT)
+
+    def test_layer_unread_tag_kept(self):
+        # fail closed: a row of a tag the census does not read keeps EVERY candidate row of the cat
+        why = "referenced by an unread tag-6 row (directory row %d)"
+        self.assertEqual(self.classify(rows=self.ROWS + [("raw", 6, bytes(8))]),
+                         {"cut": [], "kept": [(1, 31, 28, why % 2)]})
+        cat = build_cat(self.BINDS, self.THREE_ROWS + [("raw", 6, bytes(8))])
+        self.assertEqual(self.lc.classify(cat, self.THREE_FACTS, {31: 120, 33: 120, 35: 120}),
+                         {"cut": [], "kept": [(1, 31, 28, why % 4), (2, 33, 29, why % 4), (3, 35, 30, why % 4)]})
+
+    def test_layer_unreadable_field_kept(self):
+        # fail closed: a field the census cannot read (past the end of the data, a list without its end) keeps the
+        # row. Chain cases: row 2 = the chain whose +0x4c pointer is poked; row 3 = a grid row ending the data.
+        def kept(cat, what):
+            self.assertEqual(self.lc.classify(cat, self.facts(), {31: 120}),
+                             {"cut": [], "kept": [(1, 31, 28, "referenced by an unreadable " + what)]})
+
         def poked(ref, tail=b"", end=b""):
             cat = bytearray(build_cat(self.BINDS, self.ROWS + [("chain", 1, 61), ("grid",)]) + tail)
             ph = struct.unpack_from(">I", cat, 8)[0]
@@ -2981,20 +3049,21 @@ class LayerCensusTests(TempCase):
             cat[len(cat) - len(end):] = end
             struct.pack_into(">I", cat, at + 0x4c, ref(len(cat) - ph))
             return bytes(cat)
-
-        def refusal(cat):
-            with self.assertRaises(ValueError) as cm:
-                self.lc.classify(cat, self.facts(), {31: 120})
-            return str(cm.exception)
-        cat = poked(lambda n: n - 2)   # the '>hH' pair would need 4 bytes, 2 are left
-        self.assertEqual(refusal(cat), "chain row 2: its binding record at +%#x runs past the end"
-                         % (len(cat) - struct.unpack_from(">I", cat, 8)[0] - 2))
+        kept(poked(lambda n: n - 2), "chain row 2 (binding record) past the end")   # '>hH' needs 4 bytes, 2 are left
         # a rigid list (first word not -2 / -1) whose words all say "more follow" up to the end of the data
-        self.assertEqual(refusal(poked(lambda n: n - 4, end=struct.pack(">HH", 0x8000 | 61, 0x8000 | 62))),
-                         "chain row 2: its rigid draw list runs past the end")
+        kept(poked(lambda n: n - 4, end=struct.pack(">HH", 0x8000 | 61, 0x8000 | 62)),
+             "chain row 2 (rigid draw list) past the end")
         # ... and one longer than the reader's bound (4096 words for a node)
-        self.assertEqual(refusal(poked(lambda n: n - 2 * 4100, tail=struct.pack(">H", 0x8001) * 4100)),
-                         "chain row 2: its rigid draw list is not terminated")
+        kept(poked(lambda n: n - 2 * 4100, tail=struct.pack(">H", 0x8001) * 4100),
+             "chain row 2 (rigid draw list) not terminated")
+        rec = self.rec
+        # a pointed list past the end; a list longer than the data; a direct field of a short record (the last row)
+        kept(build_cat(self.BINDS, self.ROWS + [("raw", 7, lambda rel: rec(0x20, (20, ">I", rel + 0x1000)))]),
+             "tag-7 row 2 (+20 list) past the end")
+        def frames(rel):   # life 200, three frames
+            return rec(0x60, (2, ">B", 200), (64, ">I", rel + 0x60)) + struct.pack(">3H", 5, 6, 7)
+        kept(build_cat(self.BINDS, self.ROWS + [("raw", 12, frames)]), "tag-12 row 2 (+64 frame list) past the end")
+        kept(build_cat(self.BINDS, self.ROWS + [("raw", 8, rec(8, (2, ">H", 5)))]), "tag-8 row 2 (+26) past the end")
 
     # ---- build_table / write_table
     THREE_ROWS = [("chain", 1, 60), ("rigid", 31, 1, 2), ("rigid", 33, 1, 4), ("rigid", 35, 1, 2)]

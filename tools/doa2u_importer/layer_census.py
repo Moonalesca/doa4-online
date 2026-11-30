@@ -11,8 +11,10 @@ classify(cat, facts, conv_vertices): a converted directory row is CUT when
   least one chain's alternate binding (second binding, kind -2 or -1), and (D3, overlay) every chain whose alternate
   targets that object has a first binding of kind -2 or -1 on a DIFFERENT object that is in the source's draw bank.
   C1-C3 true and D3 false -> kept, the reason naming the chain rows. C1-C3 and D3 true but the converted cat names the
-  row's object anywhere else (a 0x90 bind, a copy row's source or destination, a chain's moved object or rigid draw
-  list, a knock-off row, another tag-3 row) -> kept, "referenced by ...".
+  row's object anywhere else -> kept, "referenced by ...": a 0x90 bind, or any object field the converter writes into a
+  directory row (tags 0, 1 (moved object, rigid draw list, vertex-anchor object), 2, 3, 5, 7, 8, 9, 12, 14, 250, 251;
+  _named cites the writer line of each). Fail closed: a row of any other tag ("an unread tag-N row") or a field that
+  cannot be read ("an unreadable ...": past the end, a list without its end) counts as a reference.
 Mapping (B2 census.py:178-188): converted and source tag-3 rows are paired in order within the same (bone, mode),
 bone = record +3, mode = record +2. Only the converted cat's groups are paired: a source group with no converted row
 has nothing to classify (the kas12 shape: a source mode-4 row the conversion does not carry). A converted group on
@@ -59,38 +61,92 @@ LAYER_BONE = 1
 DRIVING_KINDS = (-2, -1)   # a direct (-2) or anchored (-1) mesh binding
 
 
-def _chain_objects(d, ph, row):
-    """(how, [objects]) a converted chain row names through its +0x4c record: ("moved object", [object]) for a direct
-    or anchored pair '>hH'; ("rigid list", [objects]) for a rigid draw list ('>H' words (0x8000 = more follow) | object,
-    one run per node, node count at record +0; engine doa2u_chain_writer.py:88-92, doa2u_chain_bindings.rigid_objects);
-    (None, []) when the pointer is 0."""
-    at = ph + row["offset"]
-    ref = struct.unpack_from(">I", d, at + 0x4c)[0]
+class _Unreadable(Exception):
+    """A field the reference census must read lies past the data (or a list never ends): fail closed."""
+
+
+def _field(d, at, fmt, what):
+    if at < 0 or at + struct.calcsize(fmt) > len(d):
+        raise _Unreadable(what + " past the end")
+    return struct.unpack_from(fmt, d, at)
+
+
+def _pointed(d, ph, at, what, count):
+    """`count` '>H' objects at the directory-relative u32 pointer at `at` (the writer's put(block, at, append(...)),
+    doa3_resource_writer.py:23-26); [] when the pointer is 0."""
+    ref = _field(d, at, ">I", what)[0]
+    return list(_field(d, ph + ref, ">%dH" % count, what)) if ref else []
+
+
+def _chain_named(d, ph, row, at, i):
+    """[(how, [objects])] of a converted chain row (engine doa2u_chain_writer.py:64-92)."""
+    out = []
+    # the vertex-anchor object: the converter writes record[2] = ids[mesh] only when the source's anchor offset (u32 at
+    # +0x44, physics.py:47-50) is set (doa2u_chain_writer.py:69-71); words 4..0x64 are kept byte-swapped (:68) and only
+    # +0x48 on is cleared (:72), so a non-zero u32 at +0x44 marks the anchor
+    if _field(d, at + 0x44, ">I", "chain row %d (+0x44)" % i)[0]:
+        out.append(("chain row %d (anchor object)" % i, [d[at + 2]]))
+    ref = _field(d, at + 0x4c, ">I", "chain row %d (+0x4c)" % i)[0]
     if not ref:
-        return None, []
+        return out
     q = ph + ref
-    if q + 4 > len(d):
-        raise ValueError("chain row %d: its binding record at +%#x runs past the end" % (row["index"], ref))
-    kind, obj = struct.unpack_from(">hH", d, q)
-    if kind in DRIVING_KINDS:
-        return "moved object", [obj]
+    kind, obj = _field(d, q, ">hH", "chain row %d (binding record)" % i)
+    if kind in DRIVING_KINDS:   # a direct or anchored pair '>hH' (doa2u_chain_writer.py:76)
+        return out + [("chain row %d (moved object)" % i, [obj])]
+    # a rigid draw list (doa2u_chain_writer.py:89-92, doa2u_chain_bindings.rigid_objects): per node (count at record
+    # +0) '>H' words (0x8000 = more follow) | object
     objects = []
     for _ in range(d[at]):
         for _ in range(4096):
-            if q + 2 > len(d):
-                raise ValueError("chain row %d: its rigid draw list runs past the end" % row["index"])
-            word = struct.unpack_from(">H", d, q)[0]
+            word = _field(d, q, ">H", "chain row %d (rigid draw list)" % i)[0]
             q += 2
             objects.append(word & 0x7FFF)
             if not word & 0x8000:
                 break
         else:
-            raise ValueError("chain row %d: its rigid draw list is not terminated" % row["index"])
-    return "rigid list", objects
+            raise _Unreadable("chain row %d (rigid draw list) not terminated" % i)
+    return out + [("chain row %d (rigid list)" % i, objects)]
+
+
+def _named(d, ph, r):
+    """[(how, [objects])] every object field the editor's converter writes into a directory row of this tag (engine
+    writers under np_runs/d2u2lk/M/engine_src); None for a tag this census does not read. Raises _Unreadable."""
+    at, tag, i = ph + r["offset"], r["tag"], r["index"]
+    if tag == 0:     # knock-off: '>H' at +50 (doa2u_accessory_writer.py:72)
+        return [("knock-off row %d" % i, [r["object"]])]
+    if tag == 1:
+        return _chain_named(d, ph, r, at, i)
+    if tag == 2:     # grid: '>H' at +4 (doa2u_grid_writer.py:33)
+        return [("grid row %d" % i, list(_field(d, at + 4, ">H", "grid row %d (+4)" % i)))]
+    if tag == 3:     # rigid: '>H' at +0 (doa2u_accessory_writer.py:37)
+        return [("tag-3 row %d" % i, [r["object"]])]
+    if tag == 5:     # soft points: '>BBH6f' bone, 0, object at +2 (doa3_soft_writer.py:12)
+        return [("soft row %d" % i, list(_field(d, at + 2, ">H", "soft row %d (+2)" % i)))]
+    if tag == 7:     # wing: pointer at +20 to six '>H', the first three objects twice (doa2u_accessory_writer.py:45-50)
+        return [("tag-7 row %d (+20 list)" % i, _pointed(d, ph, at + 20, "tag-7 row %d (+20 list)" % i, 6))]
+    if tag == 8:     # three objects, '>H' at +2, +26, +50 (doa2u_accessory_writer.py:77)
+        return [("tag-8 row %d (+%d)" % (i, p), list(_field(d, at + p, ">H", "tag-8 row %d (+%d)" % (i, p))))
+                for p in (2, 26, 50)]
+    if tag == 9:     # '>2I' (object, 0): u32 at +0 (doa2u_accessory_writer.py:52)
+        return [("tag-9 row %d" % i, list(_field(d, at, ">I", "tag-9 row %d (+0)" % i)))]
+    if tag == 12:    # particle frames: life = byte +2 (doa2u_accessory_writer.py:15; bytes 0-3 copied as they are,
+        # :54-55), pointer at +64 to `life` '>H' objects (:57-59)
+        life = _field(d, at + 2, ">B", "tag-12 row %d (+2)" % i)[0]
+        return [("tag-12 row %d (+64 frame list)" % i, _pointed(d, ph, at + 64, "tag-12 row %d (+64 frame list)" % i,
+                                                               life))]
+    if tag == 14:    # aim: u32 at +4 (doa2u_accessory_writer.py:63)
+        return [("tag-14 row %d" % i, list(_field(d, at + 4, ">I", "tag-14 row %d (+4)" % i)))]
+    if tag == 250:   # copy: '>4HI' (0xFFFF, source, destination, 0, pointer) (doa2u_chain_writer.py:51)
+        return [("copy row %d (source)" % i, [r["source"]]), ("copy row %d (destination)" % i, [r["destination"]])]
+    if tag == 251:   # normal program: '>2HI' (object, 0, pointer): '>H' at +0 (doa2u_chain_writer.py:57)
+        return [("tag-251 row %d" % i, list(_field(d, at, ">H", "tag-251 row %d (+0)" % i)))]
+    return None
 
 
 def _references(d, cat, row):
-    """What else in the converted cat names this tag-3 row's object (design D4's "nothing else draws it")."""
+    """What else in the converted cat names this tag-3 row's object (design D4's "nothing else draws it"): every object
+    field the converter writes. Fail closed: a row of a tag this census does not read, or a field it cannot read, counts
+    as a reference."""
     obj, found = row["object"], []
     for bone, o, _section in cat["binds"]:
         if o == obj:
@@ -98,19 +154,15 @@ def _references(d, cat, row):
     for r in cat["rows"]:
         if r["index"] == row["index"]:
             continue
-        if r["kind"] == "copy":
-            if r["source"] == obj:
-                found.append("copy row %d (source)" % r["index"])
-            if r["destination"] == obj:
-                found.append("copy row %d (destination)" % r["index"])
-        elif r["kind"] == "chain":
-            how, objects = _chain_objects(d, cat["directory"], r)
-            if obj in objects:
-                found.append("chain row %d (%s)" % (r["index"], how))
-        elif r["kind"] == "knock" and r["object"] == obj:
-            found.append("knock-off row %d" % r["index"])
-        elif r["kind"] == "rigid" and r["object"] == obj:
-            found.append("tag-3 row %d" % r["index"])
+        try:
+            named = _named(d, cat["directory"], r)
+        except _Unreadable as e:
+            found.append("an unreadable %s" % e)
+            continue
+        if named is None:
+            found.append("an unread tag-%d row (directory row %d)" % (r["tag"], r["index"]))
+            continue
+        found.extend(how for how, objects in named if obj in objects)
     return found
 
 
