@@ -1,0 +1,21 @@
+{
+ "last_number": 2,
+ "keys": {
+  "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf": 1,
+  "b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecf": 2
+ },
+ "players": {
+  "1": {
+   "number": 1,
+   "xuid": 2533274790395905,
+   "name": "KASUMI",
+   "created": "2026-11-24T12:00:00Z"
+  },
+  "2": {
+   "number": 2,
+   "xuid": 2533274790395906,
+   "name": "HAYATE",
+   "created": "2026-11-24T12:00:00Z"
+  }
+ }
+}

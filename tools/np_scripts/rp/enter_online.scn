@@ -1,0 +1,13 @@
+# enter_online.scn: Task 4 of the retail DOA ONLINE proof, 2026-11-13. Solo, --rp log.
+# Mirrors ou_runs/sf/scripts/sf2.txt (the 2026-11-11 record): idle past the title, START, LEFT onto the DOA ONLINE
+# item, a shot, A, shots 100, 300 and 600 frames after the A release (sf2's spacing), then B and START with a shot
+# 100 frames after each. Holds as in sf2: the first START 6 frames, every other press 4.
+# The whole path is one pad step with its shots inside it, so every press and shot lands at an exact frame counted
+# from the frame F at which the session takes the request (out/np_log.txt "np_pad.on: 2532 frames from frame F"):
+# START F+1500..1505, LEFT F+1656..1659, shot F+1720, A F+1720..1723, shots F+1824, F+2024, F+2324,
+# B F+2324..2327, shot F+2428, START F+2428..2431, shot F+2532.
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 100 -; shot; 200 -; shot; 300 -; shot; 4 B; 100 -; shot; 4 START; 100 -; shot
+# The quit only has to come after the last shot: `frames` is approximate (it ends at least 2700 frames after the
+# frame digest.d4d showed when it began, up to about 80 later), so the session quits near frame 2700 to 2800.
+1 frames 2700
+1 quit

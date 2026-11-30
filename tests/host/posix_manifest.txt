@@ -79,6 +79,20 @@ pause_reset | tests/host/pause_reset_host_test.cpp |
 photo | tests/host/photo_host_test.cpp src/doa4_photo.cpp |
 photo_watch | tests/host/photo_watch_host_test.cpp src/doa4_photo_watch.cpp src/doa4_photo.cpp |
 random_costume | tests/host/random_costume_host_test.cpp |
+rp_answers | tests/host/rp_answers_host_test.cpp src/retail/rp_answers.cpp | -D_GLIBCXX_ASSERTIONS
+rp_async | tests/host/rp_async_host_test.cpp src/retail/rp_async.cpp | -D_GLIBCXX_ASSERTIONS
+rp_board_ui | tests/host/rp_board_ui_host_test.cpp | -D_GLIBCXX_ASSERTIONS
+rp_enum | tests/host/rp_enum_host_test.cpp src/retail/rp_stats.cpp src/retail/rp_answers.cpp | -D_GLIBCXX_ASSERTIONS
+rp_fold | tests/host/rp_fold_host_test.cpp src/retail/rp_fold.cpp | -D_GLIBCXX_ASSERTIONS
+rp_gap | tests/host/rp_gap_host_test.cpp | -D_GLIBCXX_ASSERTIONS
+rp_net | tests/host/rp_net_host_test.cpp src/retail/rp_net.cpp src/retail/rp_session.cpp src/retail/rp_rules.cpp src/retail/rpo_addr.cpp | -D_GLIBCXX_ASSERTIONS
+rp_session | tests/host/rp_session_host_test.cpp src/retail/rp_session.cpp src/retail/rp_rules.cpp src/retail/rpo_addr.cpp | -D_GLIBCXX_ASSERTIONS
+rp_stats | tests/host/rp_stats_host_test.cpp src/retail/rp_stats.cpp | -D_GLIBCXX_ASSERTIONS
+rp_storage | tests/host/rp_storage_host_test.cpp src/retail/rp_storage.cpp | -D_GLIBCXX_ASSERTIONS
+rp_verify | tests/host/rp_verify_host_test.cpp src/retail/rp_verify.cpp | -D_GLIBCXX_ASSERTIONS
+rpo_board_hold | tests/host/rpo_board_hold_host_test.cpp | -D_GLIBCXX_ASSERTIONS
+rpo_costume_gate | tests/host/rpo_costume_gate_host_test.cpp src/retail/rpo_costume_gate.cpp | -D_GLIBCXX_ASSERTIONS
+rpo_delay | tests/host/rpo_delay_host_test.cpp src/retail/rpo_delay.cpp | -D_GLIBCXX_ASSERTIONS
 select_window | tests/host/select_window_host_test.cpp src/doa4_select_window.cpp src/doa4_suits_labels.cpp src/doa4_afs_overlay.cpp | -D_GLIBCXX_ASSERTIONS
 suits_bust | tests/host/suits_bust_test.cpp | -I src
 suits_import_flow | tests/host/suits_import_flow_host_test.cpp src/doa4_suits_import_flow.cpp |
@@ -118,6 +132,26 @@ vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 !photo_service | windows header: src/doa4_photo_win.cpp:11 windows.h
 !photo_win | windows header: src/doa4_photo_win.cpp:11 windows.h
 !present_choice | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
+!rp_hash | windows header: tests/host/rp_hash_host_test.cpp:21 windows.h
+!rp_meet | windows header: tests/host/rp_meet_host_test.cpp:43 share.h
+!rp_rules | windows header: tests/host/rp_rules_host_test.cpp:19 winsock2.h
+!rp_switch | other: multi-step build (1 compile lines)
+!rpo_addr | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
+!rpo_carrier | windows header: tests/host/rpo_carrier_host_test.cpp:29 winsock2.h
+!rpo_client | windows header: tests/host/rpo_fake_server.h:33 winsock2.h
+!rpo_crypto | other: multi-step build (2 compile lines)
+!rpo_identity | other: multi-step build (2 compile lines)
+!rpo_live_qos | windows header: tests/host/rpo_fake_server.h:33 winsock2.h
+!rpo_live_rooms | windows header: tests/host/rpo_fake_server.h:33 winsock2.h
+!rpo_live_start | windows header: tests/host/rpo_fake_server.h:33 winsock2.h
+!rpo_live_stats | windows header: tests/host/rpo_fake_server.h:33 winsock2.h
+!rpo_name_field | windows header: tests/host/rpo_fake_server.h:33 winsock2.h
+!rpo_net | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
+!rpo_ping | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
+!rpo_sessions | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
+!rpo_stats | other: multi-step build (2 compile lines)
+!rpo_unsent | windows header: tests/host/rpo_unsent_host_test.cpp:32 process.h
+!rpo_wire | other: multi-step build (2 compile lines)
 !setup_flow | other: an include that is in no repo folder (src/doa4_gamefiles.cpp:9 crypto/TinySHA1.hpp)
 !setup_win | windows header: tests/host/setup_win_host_test.cpp:7 windows.h
 !speakers | needs the SDK: ../rexglue-sdk/thirdparty/tomlplusplus/include

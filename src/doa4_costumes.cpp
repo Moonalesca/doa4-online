@@ -342,6 +342,8 @@ ApplyResult Apply(const GuestBytes& g, const AllocFn& alloc, const std::vector<E
         result.applied.push_back({uint8_t(c), m,
                                   replacing ? uint32_t(e.replaces) : max + uint32_t(appended_variants.size()) - 1, e.label,
                                   replacing, v, KeyOf(e)});
+        // R253: the entry it takes, as her list held it before this call (the old list block is never written here)
+        if (replacing) result.applied.back().before = g.Read(now.list + item.list_index);
         continue;
       }
       const suits::Suit* s = item.suit;

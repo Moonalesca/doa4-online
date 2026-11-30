@@ -63,6 +63,13 @@
             "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
         },
         {
+            "name": "win-amd64-rpo-test",
+            "displayName": "Windows AMD64 Release, the two-PC real-online test build (own folder)",
+            "inherits": "win-amd64-release",
+            "binaryDir": "${sourceDir}/out/build/win-amd64-rpo-test",
+            "cacheVariables": { "DOA4_RPO_TEST_BUILD": "ON" }
+        },
+        {
             "name": "linux-amd64-debug",
             "displayName": "Linux AMD64 Debug",
             "inherits": "linux-base",
@@ -126,6 +133,7 @@
     "buildPresets": [
         { "name": "win-amd64-debug", "configurePreset": "win-amd64-debug" },
         { "name": "win-amd64-release", "configurePreset": "win-amd64-release" },
+        { "name": "win-amd64-rpo-test", "configurePreset": "win-amd64-rpo-test" },
         { "name": "win-amd64-relwithdebinfo", "configurePreset": "win-amd64-relwithdebinfo" },
         { "name": "linux-amd64-debug", "configurePreset": "linux-amd64-debug" },
         { "name": "linux-amd64-release", "configurePreset": "linux-amd64-release" },

@@ -126,6 +126,10 @@
 #include "net/np_start_rules.h"
 #include "net/np_transport.h"
 #include "net/np_upnp.h"
+#include "retail/rp_hash.h"
+#include "retail/rp_switch.h"
+#include "retail/rpo_costume_gate.h"
+#include "retail/rpo_live.h"
 
 REXCVAR_DECLARE(bool, log_noisy);
 
@@ -938,6 +942,9 @@ class DeadOrAlive4App : public rex::ReXApp {
     StartDoa2uImportTestSeam();  // before SetUpSuits: its Start waits for the DOA2U swap there (DOA4_TEST_DOA2U_IMPORT only)
     SetUpSuits();      // after the mounts and SetUpExtras (OnPostLoadXexImage), before any guest code runs
     doa4_file_readers_log("start-up");  // the readers' counts (0 before guest code) and the installed second table
+    // Real online Task 12 (DOA4_RP=online only; rp_switch.h OnlineStart): the identity and the bounded sign-in, after
+    // the last install of a start (SetUpSuits) and before any guest code; never in a session process
+    doa4::rp::OnlineStart(UserData(), session_.has_value());
     StartThreadSnapshotter();
     StartTestLobbyWatch();  // netplay: DOA4_NP_TEST_DIR only (np_ctl.on creates the lobby)
     {
@@ -971,6 +978,10 @@ class DeadOrAlive4App : public rex::ReXApp {
   }
   void OnPostLoadXexImage() override {
     REXLOG_INFO("[doa4][LIFE] OnPostLoadXexImage: XEX mapped into guest memory");
+    // Real online Task 21 (DOA4_RP=online only; R252): the image's own costume maxima, first, before anything in this
+    // process can raise them (SetUpExtras' boxes below, Apply in SetUpSuits); rpo_costume_gate.h. Nothing above writes
+    // guest memory.
+    if (doa4::rp::Get().mode == doa4::rp::Mode::kOnline) CaptureRetailCostumeMax();
     // Issue #27: RecompLauncher (RECOMPLAUNCHER=1) keeps the game up to date itself; the updater reads the same variable
     // through GameEnv() and refuses every check, and StartUpdateNotice stays off. Read once, before StartNetplaySession.
     launcher_ = doa4::launcher::Detected(std::getenv("RECOMPLAUNCHER"));
@@ -1002,6 +1013,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
     BuildExtrasCopies();     // before StartNetplaySession: its meta carries the copies' SHA-1
     StartNetplaySession();   // DOA4_NP only: record / replay / hash from the first frame
+    // the retail online proof's switch (src/retail/rp_switch.h): before the game's XNetStartup. DOA4_RP=online (Task 12):
+    // rpo.log under UserData()/online, or the base build in a session process (session_ is final here: the hand-off
+    // was read in NetplayAtStart and a failed redirect cleared it in OnFinalizePaths)
+    doa4::rp::AtStart(UserData(), session_.has_value());
     // Skip the boot intro (doa4_intro_skip.h): the start-up value, before any guest code runs; a later change in the menu applies
     // at the next start. In a session the session's movie gate decides alone.
     const bool skip_intro = rex::cvar::Query<bool>("doa4_skip_intro");
@@ -1576,6 +1591,12 @@ class DeadOrAlive4App : public rex::ReXApp {
   // The Online tab (Task 14) or the first np_ctl.on: the lobby, created once.
   void EnsureLobby() {
     if (lobby_ || session_) return;
+    // Real online Task 12 (DOA4_RP=online): the mode started here owns the process's network; no released-netplay
+    // lobby (and no UDP 7200-7215). The Online tab shows the mode's line instead of Host and Join (OnlineViewIn).
+    if (doa4::rpo::live::BlocksLobby(doa4::rpo::live::Started())) {
+      REXLOG_INFO("[doa4][NET] the lobby is not started: DOA4_RP=online");
+      return;
+    }
     lobby_ = std::make_unique<doa4::np::online::Lobby>();
     lobby_live_.store(lobby_.get(), std::memory_order_release);  // the updater's may_swap question reads it
     std::string error;
@@ -1626,6 +1647,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     in.suits_restart_pending = suits_restart_pending_;                    // the latch, not restart_needed()
     in.doa2u_import_busy = Doa2uImportBusy();  // the relaunch into a session would end it (one-pick S6); no latch after
     in.launcher = launcher_;  // issue #27: the launcher line in the button's place
+    in.rpo_line = doa4::rpo::live::TabLine();  // Task 12: DOA4_RP=online's line in place of Host and Join, or ""
     return in;
   }
 
@@ -1670,7 +1692,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     if (net_closing_.load(std::memory_order_acquire) || !drawer_) return;
     const doa4::online_view::In in = OnlineViewIn(false);
     bool want = (in.show_stats && (in.in_session || in.lobby_open)) || rex::cvar::Query<bool>("doa4_show_fps") ||
-                update_notice_shown_;  // Task 15: the start-up update notice on the title
+                update_notice_shown_ ||  // Task 15: the start-up update notice on the title
+                (net_overlay_ && net_overlay_->TimedUp());  // real online Task 12: a timed text is up
     if (!want && in.in_session) {
       want = !NetOverlayContent().banner.empty();
     }
@@ -1733,6 +1756,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     PollExtrasRequest();
     SaveLanguageChoice();
     PollUpdateNotice();  // Task 15: arrived answers, the title watch (a timer: a minimized window never paints)
+    PollOnlineNotice();  // real online Task 12: an offline start's text after the game's sign-in screen
     if (rex::cvar::Query<bool>("doa4_show_fps")) {
       const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
       fps_meter_.Sample(GpuSwaps(), now);
@@ -1744,6 +1768,36 @@ class DeadOrAlive4App : public rex::ReXApp {
       fps_meter_ = {};  // on again later: a new window, not an average over the time it was off
     }
     PaintOverlayDuringHold();
+  }
+
+  // Real online Task 12 (UI thread, every UI tick): each sign-in screen of an offline DOA4_RP=online start (rpo_live.h
+  // NoteSigninUi; the game goes back to MODE SELECT) shows the start's text for kNoticeMs in the overlay; the overlay
+  // goes when the text has ended and nothing else wants it. The text is logged when shown (a minimized window never
+  // paints: the harness's evidence).
+  // Task 21: the first DOA ONLINE room entered in this program run (rpo_costume_gate.h TakeOverlay, taken only when no
+  // start notice is due on this tick) shows gate::kOverlayText for gate::kOverlayMs the same way.
+  void PollOnlineNotice() {
+    if (!drawer_) return;
+    std::string text;
+    uint32_t ms = doa4::rpo::live::kNoticeMs;
+    bool show = doa4::rpo::live::TakeNotice(&text) && !text.empty();
+    if (!show && doa4::rpo::gate::TakeOverlay()) {
+      text = doa4::rpo::gate::kOverlayText;
+      ms = doa4::rpo::gate::kOverlayMs;
+      show = true;
+    }
+    if (show) {
+      if (!net_overlay_) {
+        net_overlay_ = std::make_unique<doa4::NetOverlay>(drawer_, [this] { return NetOverlayContent(); });
+        REXLOG_INFO("[doa4][NET] overlay: shown");
+      }
+      net_overlay_->ShowFor(text, ms);
+      online_notice_up_ = true;
+      REXLOG_INFO("[doa4][RPO] notice shown for {} ms: {}", ms, text);
+    } else if (online_notice_up_ && !(net_overlay_ && net_overlay_->TimedUp())) {
+      online_notice_up_ = false;
+      UpdateNetOverlay();  // the text has ended: the overlay stays only if something else wants it
+    }
   }
 
   // Issue #4: the overlay is display-only (doa4_net_overlay.h), so the guest output's frames repaint it. During a hold
@@ -1890,6 +1944,13 @@ class DeadOrAlive4App : public rex::ReXApp {
   }
   void OnShutdown() override {
     doa4_arm_shutdown_watchdog();
+    // the retail proof's logs, flushed first (final review m2, LR36): the window-close path can end in the pre-existing
+    // shutdown crash before the flushes after np::Shutdown below are reached, so the Live-call log's pending repeat counts
+    // and the between record's held lines are written here too. The later pair then writes nothing new (the fold's rule
+    // 5c: a flushed count is zero and a count of zero writes nothing; FlushBetween returns with nothing held). No log
+    // open, no Writer: both return at once.
+    doa4::rp::FlushLog();
+    doa4::rp::hash::FlushBetween();
     doa4::lagtrace::Stop();  // the latency trace's last rows (<= 50 ms; nothing without DOA4_LAG_TRACE)
     doa4_file_readers_log("exit");  // one line: the file-table readers' counts
     // the very first step (plan 1b Task 4, fix round M-1): no further download or swap; a swap in progress (milliseconds
@@ -1908,6 +1969,13 @@ class DeadOrAlive4App : public rex::ReXApp {
     // first: the session's writer captures frames through the presenter; np::Shutdown stops the session's transport
     // before anything else (Stop is bounded by 200 ms, Task 7)
     doa4::np::Shutdown();
+    // the retail proof's Live-call log (look-around fix round, LR8): its pending repeat counts reach the file at exit
+    // outside a session too (a session's own Quit flushed it inside np::Shutdown above; this second flush then writes
+    // nothing new; under DOA4_RP=online the log is rpo.log). No log open (DOA4_RP unset or refused): returns at once. The
+    // between record (rp_between.txt, --diag)
+    // beside it, in np_session.cpp Quit's order (final review m1): since B6 this is its only exit route outside a session.
+    doa4::rp::FlushLog();
+    doa4::rp::hash::FlushBetween();
     // np::Shutdown returns at once without a session (a lobby process): the lobby is stopped here, whenever one exists.
     // Budget under the 5 s watchdog (#0321): shot drain (1.9 s for 36 shots) + transport 200 ms + lobby 200 ms + UPnP 2 s.
     lobby_watch_stop_.store(true, std::memory_order_release);
@@ -2888,6 +2956,7 @@ class DeadOrAlive4App : public rex::ReXApp {
   bool update_title_pending_ = false;   // a press on the title was pending at the last tick (for its log lines)
   int update_title_lines_ = 0;          // how many of those lines were logged (capped at 32)
   bool update_notice_shown_ = false;    // the overlay shows the notice now
+  bool online_notice_up_ = false;       // real online Task 12: the overlay shows an offline start's text (UI thread)
 
   // First-run setup (doa4_setup_dialog.h): the screen while it is open, and
   // the folder the game started from.
@@ -3149,6 +3218,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     // counts, plus the empty-slot marks) replaces it below, still before any guest code runs.
     doa4::costumes::GuardState guard = doa4::costumes::ReadGuardState(guest_);
     doa4::suits::InstallGuards(guard);
+    // Real online Task 21 (rule (b)): the image's record counts as read here, before Apply (the boxes move lists only),
+    // and below Apply's records; handed to the gate under DOA4_RP=online at the end of this function.
+    const auto image_records = guard.records;
+    std::vector<doa4::costumes::Applied> applied_records;
     const std::filesystem::path game_root = std::filesystem::absolute(rt->game_data_root());
     using doa4::np::rules::SuitSession;
     const bool session = session_.has_value();
@@ -3433,7 +3506,9 @@ class DeadOrAlive4App : public rex::ReXApp {
       doa4::unlocks::SetSuitCostumes(suit_counts);
       guard = applied.guard;
       any_applied = !applied.applied.empty();
+      applied_records = applied.applied;  // Task 21
     }
+    PublishRpoLoadFacts(image_records, std::move(applied_records));  // Task 21: rule (b)'s facts, before any guest code
     // The final guard state: Apply's counts (else the image's), and every model whose body files
     // are empty slots in the archives as the game reads them (through the installed overlays).
     const std::string guard_note = doa4::suits::MarkEmptySlots(&guard, guest_, game_root, installed);
@@ -3481,11 +3556,32 @@ class DeadOrAlive4App : public rex::ReXApp {
   // either (design 8, "the archive cannot be grown": plays retail; ruling C92); one log line names the step, and the
   // Extras tab's swimsuit status says so. Grown ptinfo blocks left behind by a failure after Grow stay allocated and
   // unused (accepted, ruling C72).
+  // Real online Task 21 (rule (b)): under DOA4_RP=online, hands the costume gate the image's model record counts (read
+  // before Apply) and this start's Apply records, before any guest code; nothing in any other mode. Both set-up routes
+  // call it once: InstallLobbyCostumes (every DOA4_RP=online process is a lobby process) and the match route of
+  // InstallSuitsAndColours (merge review r1 I1: 0.3.9's lobby return had left the second the only caller).
+  static void PublishRpoLoadFacts(const std::array<uint32_t, doa4::costumes::kCharCount>& image_records,
+                                  std::vector<doa4::costumes::Applied> applied) {
+    if (doa4::rp::Get().mode != doa4::rp::Mode::kOnline) return;
+    doa4::rpo::gate::LoadFacts facts;
+    for (uint32_t c = 0; c < doa4::costumes::kCharCount; ++c) facts.image_records[c] = image_records[c];
+    facts.applied = std::move(applied);
+    size_t replacing = 0;
+    for (const doa4::costumes::Applied& a : facts.applied) replacing += a.before >= 0 ? 1 : 0;
+    REXLOG_INFO("[doa4][RPO] retail-only load facts: {} Apply record(s), {} replacing a list entry",
+                facts.applied.size(), replacing);
+    doa4::rpo::gate::SetLoadFacts(std::move(facts));
+  }
+
   void InstallLobbyCostumes(ColourSetup* colour, const doa4::colour_costumes::Status& colours,
                             const std::filesystem::path& game_root, doa4::costumes::GuardState guard) {
     namespace lib = doa4::library;
     namespace cc = doa4::colour_costumes;
     using doa4::costumes::kCharCount;
+    // Real online Task 21 (rule (b)), on this route too: a DOA4_RP=online process is always a lobby process, so the
+    // facts are handed over here (merge review r1 I1). `guard` holds the image's record counts until Apply below.
+    const auto image_records = guard.records;
+    std::vector<doa4::costumes::Applied> applied_records;
     rex::Runtime* rt = runtime();
     rex::memory::Memory* memory = rt->memory();
     const auto alloc = [memory](uint32_t size) { return memory->SystemHeapAlloc(size); };
@@ -3866,6 +3962,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       doa4::unlocks::SetSuitCostumes(suit_counts);
       guard = applied.guard;
       any_applied = !applied.applied.empty();
+      applied_records = applied.applied;  // Task 21
       // Ruling C15: every library costume in the tables is counted in the suit counts (g_suit_costumes gets the same
       // array), read back from the installed counts. Ruling C77: per character the retail maximum, the colour slots and
       // library costumes listed, each one's count in the tables (a slot taking over a list entry adds none) and the new
@@ -3901,6 +3998,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     } else if (force) {
       REXLOG_WARN("[doa4][LIBRARY] test: nothing forced (no library in place)");
     }
+    PublishRpoLoadFacts(image_records, std::move(applied_records));  // Task 21: rule (b)'s facts, before any guest code
     // The final guard state: Apply's counts (else the image's), and every model whose body files are empty slots in the
     // archives as the game reads them (the installed overlays, the second table's rows).
     const std::string guard_note = doa4::suits::MarkEmptySlots(&guard, guest_, game_root, installed);
@@ -4024,6 +4122,25 @@ class DeadOrAlive4App : public rex::ReXApp {
                 doa4::suits::InstalledLabelTable() == guest_.ReadBe32(doa4::labels::kSheetPointer)
                     ? "are steered to 197-203"
                     : "are NOT steered (the hooks have no table)");
+  }
+
+  // Real online Task 21 (R252): kCharCount bytes from costume_lists::kMax, as the image holds them (OnPostLoadXexImage
+  // calls this under DOA4_RP=online only, before SetUpExtras), handed to the gate. Without guest memory nothing is
+  // captured, and rpo_live's AtPostSetup then makes an offline start (R256).
+  void CaptureRetailCostumeMax() {
+    rex::Runtime* rt = runtime();
+    rex::memory::Memory* memory = rt ? rt->memory() : nullptr;
+    std::optional<doa4::rpo::gate::RetailMax> max;
+    if (memory) {
+      const uint8_t* kmax = memory->TranslateVirtual<uint8_t*>(doa4::costume_lists::kMax);
+      if (kmax) max = doa4::rpo::gate::CaptureRetailMax(std::span<const uint8_t>(kmax, doa4::costumes::kCharCount));
+    }
+    doa4::rpo::gate::SetRetailMax(max);
+    if (max) {
+      REXLOG_INFO("[doa4][RPO] retail max captured: {} characters", max->count);
+    } else {
+      REXLOG_WARN("[doa4][RPO] retail max could not be read (no guest memory): DOA ONLINE will start offline");
+    }
   }
 
   void SetUpExtras() {

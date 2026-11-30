@@ -1,0 +1,506 @@
+// Package store keeps the real-online server's players in one JSON file,
+// <dir>/players.json (design 7.4, G5). The file holds two tables: "keys",
+// a public key as 64 lower-case hex characters to a player number, and
+// "players", a number (decimal string) to the player's record. A record holds
+// no key, so a later password account can add a second way to the same number.
+// A record also holds the player's stats ("stats": view id to prop id to
+// value) and the last 512 applied STATS_WRITE ids ("applied"), both saved in
+// the same file write (Task 5; the rules are in package stats).
+//
+// Every save writes the whole file to players.json.tmp, fsyncs it and renames
+// it over players.json; a leftover players.json.tmp is never read.
+package store
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"sync"
+	"time"
+
+	"d4ro/internal/stats"
+	"d4ro/internal/wire"
+)
+
+const (
+	fileName = "players.json"
+	tmpName  = "players.json.tmp"
+
+	// XuidBase + number is the player's xuid (WIRE.md W3).
+	XuidBase uint64 = 0x0009000000000000
+	// MaxNumber is the highest number ever issued (WIRE.md W3: 1 to 16,777,214).
+	MaxNumber uint32 = 16777214
+	// DefaultMaxPlayers is WIRE.md W4's "Players stored".
+	DefaultMaxPlayers = 100000
+	// maxNameLen is WIRE.md's str15.
+	maxNameLen = 15
+)
+
+var (
+	ErrClosed  = errors.New("store: closed")
+	ErrCorrupt = errors.New("store: players.json cannot be used")
+	ErrFull    = errors.New("store: player limit reached")
+	ErrName    = errors.New("store: name empty or longer than 15 bytes")
+)
+
+// Player is what a sign-in returns.
+type Player struct {
+	Number uint32
+	Xuid   uint64
+	Name   string
+}
+
+// MaxApplied is how many applied write_ids a player's record remembers
+// (WIRE.md W4: the last 512).
+const MaxApplied = 512
+
+// WriteId is a STATS_WRITE write_id. In players.json it is 32 lower-case hex
+// characters.
+type WriteId [16]byte
+
+func (w WriteId) MarshalText() ([]byte, error) { return []byte(hex.EncodeToString(w[:])), nil }
+
+func (w *WriteId) UnmarshalText(b []byte) error {
+	r, err := hex.DecodeString(string(b))
+	if err != nil || len(r) != 16 || hex.EncodeToString(r) != string(b) {
+		return fmt.Errorf("applied: %q is not 32 lower-case hex characters", b)
+	}
+	copy(w[:], r)
+	return nil
+}
+
+// record is one entry of the "players" table. It never holds a key. Stats
+// and Applied (Task 5) are left out of the file while empty, so a record
+// written by Task 3's code and one without stats look the same.
+type record struct {
+	Number  uint32      `json:"number"`
+	Xuid    uint64      `json:"xuid"`
+	Name    string      `json:"name"`
+	Created string      `json:"created,omitempty"`
+	Stats   stats.Views `json:"stats,omitempty"`   // view id -> prop id -> value
+	Applied []WriteId   `json:"applied,omitempty"` // the last 512 applied write_ids, oldest first
+}
+
+// fileData is players.json.
+type fileData struct {
+	LastNumber uint32             `json:"last_number"`
+	Keys       map[string]uint32  `json:"keys"`
+	Players    map[string]*record `json:"players"`
+}
+
+// Store is the player store. Every exported method takes mu for its whole body.
+type Store struct {
+	mu         sync.Mutex
+	dir        string
+	now        func() time.Time
+	data       fileData
+	maxPlayers int
+	closed     bool
+
+	syncDir     func(dir string) error // the step after the rename (tests replace it)
+	syncErrs    int
+	lastSyncErr error
+}
+
+// Open reads <dir>/players.json (creating dir when missing). A missing file is
+// an empty store; a file that cannot be parsed or breaks a rule is an error
+// and is left as it is.
+func Open(dir string, now func() time.Time) (*Store, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	s := &Store{
+		dir:        dir,
+		now:        now,
+		maxPlayers: DefaultMaxPlayers,
+		syncDir:    syncDir,
+		data:       fileData{Keys: map[string]uint32{}, Players: map[string]*record{}},
+	}
+	b, err := os.ReadFile(filepath.Join(dir, fileName))
+	if errors.Is(err, os.ErrNotExist) {
+		return s, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var d fileData
+	dec := json.NewDecoder(bytes.NewReader(b))
+	if err := dec.Decode(&d); err != nil {
+		return nil, fmt.Errorf("%w: %s: %v", ErrCorrupt, fileName, err)
+	}
+	if dec.More() {
+		return nil, fmt.Errorf("%w: %s: more than one JSON value", ErrCorrupt, fileName)
+	}
+	if err := validate(&d); err != nil {
+		return nil, err
+	}
+	s.data = d
+	return s, nil
+}
+
+func validNumber(n uint32) bool {
+	return n >= 1 && n <= MaxNumber && n&0xFF != 0 && n&0xFF != 0xFF
+}
+
+func validate(d *fileData) error {
+	if d.Keys == nil {
+		d.Keys = map[string]uint32{}
+	}
+	if d.Players == nil {
+		d.Players = map[string]*record{}
+	}
+	for k, r := range d.Players {
+		if r == nil {
+			return fmt.Errorf("%w: players[%s]: null", ErrCorrupt, k)
+		}
+		if !validNumber(r.Number) {
+			return fmt.Errorf("%w: players[%s]: number %d is not one the server issues", ErrCorrupt, k, r.Number)
+		}
+		if k != strconv.FormatUint(uint64(r.Number), 10) {
+			return fmt.Errorf("%w: players[%s]: holds number %d", ErrCorrupt, k, r.Number)
+		}
+		if r.Xuid != XuidBase+uint64(r.Number) {
+			return fmt.Errorf("%w: players[%s]: xuid %#x, want %#x", ErrCorrupt, k, r.Xuid, XuidBase+uint64(r.Number))
+		}
+		if len(r.Name) == 0 || len(r.Name) > maxNameLen {
+			return fmt.Errorf("%w: players[%s]: name of %d bytes", ErrCorrupt, k, len(r.Name))
+		}
+		if r.Number > d.LastNumber {
+			return fmt.Errorf("%w: last_number %d is below players[%s]", ErrCorrupt, d.LastNumber, k)
+		}
+		if err := stats.Check(r.Stats); err != nil {
+			return fmt.Errorf("%w: players[%s]: stats: %v", ErrCorrupt, k, err)
+		}
+		if len(r.Applied) > MaxApplied {
+			return fmt.Errorf("%w: players[%s]: applied holds %d ids, at most %d", ErrCorrupt, k, len(r.Applied), MaxApplied)
+		}
+		seen := make(map[WriteId]bool, len(r.Applied))
+		for _, a := range r.Applied {
+			if seen[a] {
+				return fmt.Errorf("%w: players[%s]: applied holds %x twice", ErrCorrupt, k, a[:])
+			}
+			seen[a] = true
+		}
+	}
+	if d.LastNumber > MaxNumber {
+		return fmt.Errorf("%w: last_number %d above %d", ErrCorrupt, d.LastNumber, MaxNumber)
+	}
+	for k, n := range d.Keys {
+		if b, err := hex.DecodeString(k); err != nil || len(b) != 32 || hex.EncodeToString(b) != k {
+			return fmt.Errorf("%w: keys: %q is not 64 lower-case hex characters", ErrCorrupt, k)
+		}
+		if _, ok := d.Players[strconv.FormatUint(uint64(n), 10)]; !ok {
+			return fmt.Errorf("%w: keys: a key names player %d, which has no record", ErrCorrupt, n)
+		}
+	}
+	return nil
+}
+
+// Close ends the store; later calls return ErrClosed. Every save was already
+// complete when its call returned, so Close writes nothing.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	return nil
+}
+
+// MaxPlayers returns the player limit.
+func (s *Store) MaxPlayers() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxPlayers
+}
+
+// SetMaxPlayers sets the player limit (WIRE.md W4 "Players stored").
+func (s *Store) SetMaxPlayers(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.maxPlayers = n
+}
+
+// nextNumber returns the number after last that the server may issue.
+func nextNumber(last uint32) (uint32, bool) {
+	for n := last + 1; n <= MaxNumber; n++ {
+		if validNumber(n) {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// SignIn returns the record of a known key, with its name set to name, or
+// makes a new record for a new key. The change is saved before SignIn returns;
+// a failed save leaves the store as it was.
+func (s *Store) SignIn(pub [32]byte, name string) (Player, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Player{}, ErrClosed
+	}
+	if len(name) == 0 || len(name) > maxNameLen {
+		return Player{}, ErrName
+	}
+	hk := hex.EncodeToString(pub[:])
+	if n, ok := s.data.Keys[hk]; ok {
+		r := s.data.Players[strconv.FormatUint(uint64(n), 10)]
+		if r.Name != name {
+			old := r.Name
+			r.Name = name
+			if err := s.save(); err != nil {
+				r.Name = old
+				return Player{}, err
+			}
+		}
+		return Player{Number: r.Number, Xuid: r.Xuid, Name: r.Name}, nil
+	}
+	if len(s.data.Players) >= s.maxPlayers {
+		return Player{}, ErrFull
+	}
+	n, ok := nextNumber(s.data.LastNumber)
+	if !ok {
+		return Player{}, ErrFull
+	}
+	ns := strconv.FormatUint(uint64(n), 10)
+	r := &record{Number: n, Xuid: XuidBase + uint64(n), Name: name, Created: s.now().UTC().Format(time.RFC3339)}
+	oldLast := s.data.LastNumber
+	s.data.LastNumber = n
+	s.data.Keys[hk] = n
+	s.data.Players[ns] = r
+	if err := s.save(); err != nil {
+		s.data.LastNumber = oldLast
+		delete(s.data.Keys, hk)
+		delete(s.data.Players, ns)
+		return Player{}, err
+	}
+	return Player{Number: r.Number, Xuid: r.Xuid, Name: r.Name}, nil
+}
+
+// save writes the whole file to players.json.tmp, fsyncs it and renames it
+// over players.json (os.Rename replaces an existing file on Windows too).
+// It returns an error only when players.json was not changed, so a caller
+// that rolls back on an error never disagrees with the file. The caller
+// holds mu.
+func (s *Store) save() error {
+	b, err := json.MarshalIndent(&s.data, "", " ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	tmp := filepath.Join(s.dir, tmpName)
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(s.dir, fileName)); err != nil {
+		return err
+	}
+	// The rename is the commit: players.json now holds the change, so a
+	// failure after it is not rolled back. It is counted for the server's
+	// log (SyncErrors) instead of failing the call.
+	if err := s.syncDir(s.dir); err != nil {
+		s.syncErrs++
+		s.lastSyncErr = err
+	}
+	return nil
+}
+
+// SyncErrors returns how many saves were committed (renamed) but could not
+// be made durable afterwards, and the last such error.
+func (s *Store) SyncErrors() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.syncErrs, s.lastSyncErr
+}
+
+// recordOf returns the record of a xuid, or nil. The caller holds mu.
+func (s *Store) recordOf(xuid uint64) *record {
+	if xuid <= XuidBase || xuid-XuidBase > uint64(MaxNumber) {
+		return nil
+	}
+	return s.data.Players[strconv.FormatUint(xuid-XuidBase, 10)]
+}
+
+// ApplyWrite applies a STATS_WRITE from the signed-in player numbered writer.
+// A decided outcome returns its ACK status (WIRE.md W1) and a nil error:
+// 0 applied and saved; 1 the write_id is one of the writer's last 512
+// (nothing changes); 2 refused, with nothing changed and the write_id not
+// remembered: the xuid is not the writer's own (plan D8), the writer has no
+// record, or a PROP breaks a rule of stats.Apply (bad op or type,
+// wrap-around, a sum of another type, more than 64 props in a view, 255 views
+// or MaxPlayerProps). The values and the write_id are saved in one file write.
+//
+// A non-nil error means nothing was decided (ledger R27): the save failed
+// before the rename, or the store is closed (ErrClosed). The status is then
+// stats.StatusNone (255), never a WIRE.md status (R30). Memory and file are as
+// they were and the write_id is not remembered, so the caller sends no ACK and
+// the game's resend applies it.
+func (s *Store) ApplyWrite(writer uint32, w wire.StatsWrite) (uint8, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return stats.StatusNone, ErrClosed
+	}
+	r := s.data.Players[strconv.FormatUint(uint64(writer), 10)]
+	if r == nil || w.Xuid != r.Xuid {
+		return stats.StatusRefused, nil
+	}
+	for _, a := range r.Applied {
+		if a == WriteId(w.WriteId) {
+			return stats.StatusAlready, nil
+		}
+	}
+	ns, err := stats.Apply(r.Stats, w.Views)
+	if err != nil {
+		return stats.StatusRefused, nil
+	}
+	keep := r.Applied
+	if len(keep) >= MaxApplied {
+		keep = keep[len(keep)-(MaxApplied-1):]
+	}
+	na := make([]WriteId, 0, len(keep)+1)
+	na = append(append(na, keep...), WriteId(w.WriteId))
+	oldStats, oldApplied := r.Stats, r.Applied
+	r.Stats, r.Applied = ns, na
+	if err := s.save(); err != nil {
+		r.Stats, r.Applied = oldStats, oldApplied
+		return stats.StatusNone, err
+	}
+	return stats.StatusDone, nil
+}
+
+// statsReplyFixed is the size of a STATS body without its views.
+var statsReplyFixed = len(wire.Stats{}.Marshal())
+
+// ReadViews answers a STATS_READ: one VIEW per asked view id, in the asked
+// order (at most 255), with 0 props where the player has no row; an unknown
+// xuid gets every view empty. Reads are not limited to the reader's own
+// player. A list that names the same view so often that the STATS reply would
+// not fit one frame is cut at the last view that fits (255 distinct ids always
+// fit: stats.MaxPlayerProps). A closed store answers ErrClosed, never empty
+// views a game would take for real data (ledger R31).
+func (s *Store) ReadViews(xuid uint64, views []uint32) ([]wire.View, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
+	if len(views) > stats.MaxViews {
+		views = views[:stats.MaxViews]
+	}
+	var st stats.Views
+	if r := s.recordOf(xuid); r != nil {
+		st = r.Stats
+	}
+	out := make([]wire.View, 0, len(views))
+	size := statsReplyFixed
+	for _, v := range views {
+		size += 5 + 12*len(st[v])
+		if size > wire.MaxFrameBody {
+			break
+		}
+		out = append(out, stats.WireView(v, st[v]))
+	}
+	return out, nil
+}
+
+// AllViews returns every stored view of a player, sorted by view id (at most
+// 255): the views WELCOME carries (plan D11, ledger R23). A closed store
+// answers ErrClosed (ledger R31).
+func (s *Store) AllViews(xuid uint64) ([]wire.View, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
+	r := s.recordOf(xuid)
+	if r == nil || len(r.Stats) == 0 {
+		return nil, nil
+	}
+	ids := make([]uint32, 0, len(r.Stats))
+	for v := range r.Stats {
+		ids = append(ids, v)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	if len(ids) > stats.MaxViews {
+		ids = ids[:stats.MaxViews]
+	}
+	out := make([]wire.View, len(ids))
+	for i, v := range ids {
+		out[i] = stats.WireView(v, r.Stats[v])
+	}
+	return out, nil
+}
+
+// Board answers a BOARD_READ. The board of (view, rating) holds every player
+// whose view holds the rating prop, ordered by stats.SortBoard (rating
+// descending, ties by the lower number); rank starts at 1 and total counts
+// the whole board. Mode 0 gives rows from startRank, mode 1 the page of rows
+// rows holding xuid's rank (stats.PageStart); each row carries the player's
+// whole view. rows outside 1 to 10, another mode, a start past the end or a
+// player not on the board give a page with no rows. A closed store answers
+// ErrClosed, never a page a game would cache (ledger R31).
+func (s *Store) Board(view uint32, rating uint16, mode uint8, startRank uint32, xuid uint64, rows int) (wire.BoardPage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return wire.BoardPage{}, ErrClosed
+	}
+	page := wire.BoardPage{ViewId: view, RatingProp: rating}
+	var es []stats.Entry
+	for _, r := range s.data.Players {
+		if p, ok := r.Stats[view][rating]; ok {
+			es = append(es, stats.Entry{Number: r.Number, Rating: p})
+		}
+	}
+	stats.SortBoard(es)
+	page.Total = uint32(len(es))
+	var own uint32
+	for i, e := range es {
+		if XuidBase+uint64(e.Number) == xuid {
+			own = uint32(i + 1)
+		}
+	}
+	start := stats.PageStart(mode, startRank, own, rows, page.Total)
+	if start == 0 {
+		return page, nil
+	}
+	for rank := start; rank <= page.Total && len(page.Rows) < rows; rank++ {
+		r := s.data.Players[strconv.FormatUint(uint64(es[rank-1].Number), 10)]
+		v := stats.WireView(view, r.Stats[view])
+		page.Rows = append(page.Rows, wire.BoardRow{Rank: rank, Xuid: r.Xuid, Name: r.Name, Props: v.Props})
+	}
+	return page, nil
+}
+
+// syncDir makes the rename durable where the system allows it (a directory
+// cannot be fsynced on Windows).
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}

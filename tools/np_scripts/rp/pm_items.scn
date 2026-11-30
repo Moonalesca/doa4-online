@@ -1,0 +1,17 @@
+# pm_items.scn: Task 7 round 2 of the retail DOA ONLINE proof, run 2 rp7_items, 2026-11-14. Pair, --rp on.
+# Derived from pm_enter.scn: each copy's path to the A on DOA ONLINE unchanged (START F+1500..1505, LEFT F+1656..1659,
+# shot F+1720, A F+1720..1723). Changed: copy 1 (towards hosting) rests 640 frames on the online menu (shot and A on
+# PLAYER MATCH at F+2364), 300 frames on the submenu's first item QUICK MATCH (shot F+2668), RIGHT F+2668..2671, 620
+# frames on the second item (shot F+3292), RIGHT F+3292..3295, 620 frames on the third item (shot F+3916), then B
+# F+3916..3919 with shots F+4020 and F+4320, and B F+4320..4323 with shots F+4424 and F+4624; it selects nothing in
+# the submenu. Copy 2 (towards searching) rests 900 frames on the online menu (shot and A on PLAYER MATCH at F+2624),
+# 400 frames on QUICK MATCH (shot and A on QUICK MATCH at F+3028; its help text says it searches for a session), shots
+# 104, 304, 604, 904 and 1204 frames after that A (F+3132 to F+4232), then B F+4232..4235 with shots F+4336, F+4636,
+# and B F+4636..4639 with shots F+4740, F+5040. Every press and shot lands at an exact frame counted from the frame F
+# at which each copy's session takes its request (out/np_log.txt "np_pad.on: 4624 frames from frame F", copy 2 5040).
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 640 -; shot; 4 A; 300 -; shot; 4 RIGHT; 620 -; shot; 4 RIGHT; 620 -; shot; 4 B; 100 -; shot; 300 -; shot; 4 B; 100 -; shot; 200 -; shot
+2 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 900 -; shot; 4 A; 400 -; shot; 4 A; 100 -; shot; 200 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 4 B; 100 -; shot; 300 -; shot; 4 B; 100 -; shot; 300 -; shot
+# The quits only have to come after each copy's last shot (frames is approximate: up to about 80 frames late).
+1 frames 4800
+2 frames 700
+both quit

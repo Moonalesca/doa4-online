@@ -1,0 +1,24 @@
+# pm_lookup_join.scn: Task 7 round 3c of the retail DOA ONLINE proof, rung 4 run again as rp7a_lookup_join (R100),
+# 2026-11-14. Pair, --rp on --diag. Copy 1 hosts, copy 2 searches with QUICK MATCH while copy 1's session exists and
+# then presses A (Join) once on the QUICK MATCH result page.
+# Copy 1 derived from pm_create.scn (through pm_lookup.scn): its path to the A on DOA ONLINE kept (START F+1500..1505,
+# LEFT F+1656..1659, shot F+1720, A F+1720..1723) and its path to the X "Create session" kept in order (A on PLAYER
+# MATCH, RIGHT, RIGHT, A on CREATE MATCH, X on the conditions screen). Changed against pm_lookup.scn: it rests 650
+# frames on the online menu (A on PLAYER MATCH F+2374), 380 on QUICK MATCH (RIGHT F+2758), 320 on the second item
+# (RIGHT F+3082), 480 on CREATE MATCH (shot and A at F+3566), shot 100 after it (F+3670), 450 on the conditions screen
+# (shot and X at F+4120), then no input to the end of the run (no B), shots 100, 400, 1576, 2176 and 2726 frames
+# after that X (F+4224, F+4524, F+5700, F+6300, F+6850).
+# Copy 2 derived from pm_host.scn (through pm_lookup.scn): its path to the A on DOA ONLINE kept (as copy 1's) and its
+# path to the A on QUICK MATCH kept in order (A on PLAYER MATCH, A on QUICK MATCH). Changed against pm_lookup.scn: it
+# rests 1500 frames on the online menu (A on PLAYER MATCH F+3224) and 2022 on QUICK MATCH (shot and A at F+5250), so
+# that this A lands about 1145 frames after copy 1's X (copy 2's F has been 15 against copy 1's 0 in every pair run so
+# far); then 300 frames on the QUICK MATCH result page with shots 100 and 300 after that A (F+5354, F+5554), then one
+# A (Join) F+5554..5557 (new in this file), then no input for 900 frames with shots 100, 450 and 900 after it (F+5658,
+# F+6008, F+6458), then B F+6458..6461 with shots F+6562 and F+6762; no Y, no X. Every press and shot lands at an
+# exact frame counted from the frame F at which each copy's session takes its request (out/np_log.txt "np_pad.on: 6850
+# frames from frame F", copy 2 6762).
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 650 -; 4 A; 380 -; 4 RIGHT; 320 -; 4 RIGHT; 480 -; shot; 4 A; 100 -; shot; 450 -; shot; 4 X; 100 -; shot; 300 -; shot; 1176 -; shot; 600 -; shot; 550 -; shot
+2 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 1500 -; 4 A; 2022 -; shot; 4 A; 100 -; shot; 200 -; shot; 4 A; 100 -; shot; 350 -; shot; 450 -; shot; 4 B; 100 -; shot; 200 -; shot
+# The quits only have to come after each copy's last shot (frames is approximate: up to about 80 frames late).
+1 frames 6920
+both quit

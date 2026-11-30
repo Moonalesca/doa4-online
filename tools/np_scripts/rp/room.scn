@@ -1,0 +1,31 @@
+# room.scn: Task 7 round 3c of the retail DOA ONLINE proof, rung 6 rp7a_leave (R101), 2026-11-14.
+# Pair, --rp on --diag, no answers file. Copy 1 hosts and stays in its room to the end; copy 2 searches with QUICK
+# MATCH, presses A (Join) once on the result page, rests about 620 frames in the room, then tries to leave without
+# playing: START, then BACK, then B, one at a time, 600 frames apart, a shot right before each and about 100 and 300
+# frames after each. A scenario cannot see the screen, so all three presses are written in advance with long rests
+# between them; which press did what is judged afterwards from the shots and the log (the rung's "stop at the first
+# input that opens a menu or a question" is applied when reading, and a run 2 answers a menu if one is opened). No A
+# and no other confirm is pressed after the Join.
+# Copy 1 derived from pm_create.scn (through pm_join.scn): its path to the A on DOA ONLINE kept (START F+1500..1505,
+# LEFT F+1656..1659, shot F+1720, A F+1720..1723) and its path to the X "Create session" kept in order (A on PLAYER
+# MATCH, RIGHT, RIGHT, A on CREATE MATCH, X on the conditions screen). Changed against pm_join.scn: it rests 700 frames
+# on the online menu (A on PLAYER MATCH F+2424), 350 on QUICK MATCH (RIGHT F+2778), 330 on the second item (RIGHT
+# F+3112), 470 on CREATE MATCH (shot and A at F+3586), shot 100 after it (F+3690), 490 on the conditions screen (shot
+# and X at F+4180), then no input to the end of the run (no B), shots 100 frames after that X (F+4284) and then at copy
+# 2's room and leave shots in copy 1's count (copy 2's F has been 15 against copy 1's 0 in every pair run so far):
+# F+5761 (copy 2's 120 after Join), F+6261 (before START), F+6365 and F+6565 (about 100 and 300 after START), F+6969 and
+# F+7169 (after BACK), F+7573 and F+7773 (after B), F+8073 (the end).
+# Copy 2 derived from pm_host.scn (through pm_join.scn): its path to the A on DOA ONLINE kept (as copy 1's), its path to
+# the A on QUICK MATCH kept in order (A on PLAYER MATCH, A on QUICK MATCH) and pm_join.scn's one A (Join) on the result
+# page kept. Changed against pm_join.scn: it rests 1580 frames on the online menu (A on PLAYER MATCH F+3304) and 2000 on
+# QUICK MATCH (shot and A at F+5308, about 5323 in its own count: about 1143 frames after copy 1's X), 100 and then 210
+# on the result page (shots F+5412, F+5622), one A (Join) F+5622..5625, then in the room a shot 120 after the Join
+# (F+5746) and a shot right before START (F+6246, about 615 frames into the room); START F+6246..6249, shots F+6350,
+# F+6550, F+6850 (the last right before BACK); BACK F+6850..6853, shots F+6954, F+7154, F+7454 (right before B); B
+# F+7454..7457, shots F+7558, F+7758, F+8058. Every press and shot lands at an exact frame counted from the frame F at
+# which each copy's session takes its request (out/np_log.txt "np_pad.on: <n> frames from frame F").
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 700 -; 4 A; 350 -; 4 RIGHT; 330 -; 4 RIGHT; 470 -; shot; 4 A; 100 -; shot; 490 -; shot; 4 X; 100 -; shot; 1477 -; shot; 500 -; shot; 104 -; shot; 200 -; shot; 404 -; shot; 200 -; shot; 404 -; shot; 200 -; shot; 300 -; shot
+2 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 1580 -; 4 A; 2000 -; shot; 4 A; 100 -; shot; 210 -; shot; 4 A; 120 -; shot; 500 -; shot; 4 START; 100 -; shot; 200 -; shot; 300 -; shot; 4 BACK; 100 -; shot; 200 -; shot; 300 -; shot; 4 B; 100 -; shot; 200 -; shot; 300 -; shot
+# The quits only have to come after each copy's last shot (frames is approximate: up to about 80 frames late).
+1 frames 8200
+both quit

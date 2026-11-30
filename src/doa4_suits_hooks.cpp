@@ -79,12 +79,14 @@
 #include "doa4_suits_hooks.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -102,6 +104,7 @@
 #include "doa4_suits_labels.h"
 #include "doa4_unlocks.h"
 #include "net/np_session.h"
+#include "retail/rpo_costume_gate.h"
 #include "generated/default/dead_or_alive_4_init.h"
 
 extern "C" {
@@ -120,6 +123,10 @@ REX_EXTERN(__imp__sub_823BF210);
 REX_EXTERN(__imp__sub_823C1280);
 REX_EXTERN(__imp__sub_823C15E8);
 REX_EXTERN(__imp__sub_825211D0);
+REX_EXTERN(__imp__sub_82526B78);
+// doa4_doa2u_hooks.cpp: the DOA2U half of the costume lookup's one hook (sub_82526B78 below); it may set ctx.r5.
+// C linkage (this block), defined extern "C" there.
+void doa4_doa2u_preview_lookup_args(PPCContext& ctx, uint8_t* base);
 }
 
 namespace doa4::select_drawer {
@@ -249,6 +256,32 @@ void RaiseRow(uint8_t* base, uint32_t row, const char* writer, uint32_t player) 
                   r.shows, r.of, r.save, writer, player, rex::thread::current_thread_system_id());
     }
   }
+}
+
+// Real online Task 21 (rpo_costume_gate.h): the table the rule clamps by. Empty before (or without) the capture; only a
+// DOA ONLINE room makes the rule read it (RetailOnly is false outside rooms, and an online start needs the capture).
+const doa4::rpo::gate::RetailMax& RetailMaxOrNone() {
+  static const doa4::rpo::gate::RetailMax kNone{};
+  const doa4::rpo::gate::RetailMax* m = doa4::rpo::gate::CapturedRetailMax();
+  return m ? *m : kNone;
+}
+
+// One count-copy row after its writer, by the gate's rule (ApplyRow): outside a DOA ONLINE room RaiseRow as before and
+// nothing else; in one, no raise and every entry cut to the image's own maximum of that character, so both PCs offer the
+// same retail costumes whatever each has installed. In a room, the first 32 rows written log one line each.
+void WriteCountRow(uint8_t* base, uint32_t row, const char* writer, uint32_t player) {
+  const bool retail_only = doa4::rpo::gate::RetailOnly();
+  std::array<uint8_t, doa4::costumes::kCountCopyRow> before{};
+  if (retail_only) std::copy_n(base + row, before.size(), before.begin());
+  doa4::rpo::gate::ApplyRow(std::span<uint8_t>(base + row, doa4::costumes::kCountCopyRow), RetailMaxOrNone(), retail_only,
+                            [&](std::span<uint8_t>) { RaiseRow(base, row, writer, player); });
+  if (!retail_only) return;
+  static std::atomic<int> logs{0};
+  if (logs.fetch_add(1, std::memory_order_relaxed) >= 32) return;
+  uint32_t lowered = 0;
+  for (uint32_t c = 0; c < doa4::costumes::kCountCopyRow; ++c) lowered += base[row + c] != before[c] ? 1 : 0;
+  REXLOG_INFO("[doa4][RPO] count copy: retail only: {} wrote player {} row {:#x}; {} entries lowered to the retail maximum (thread {})",
+              writer, player, row, lowered, rex::thread::current_thread_system_id());
 }
 
 // Trace only: at the list drawer, a girl with suits whose copy is set (non-zero) but below what the writers leave.
@@ -389,17 +422,20 @@ REX_HOOK_RAW(sub_82525E80) {
   // OnPostLoadXexImage, before the game's first thread, so both peers say active (and neither raises its copy).
   static std::atomic<bool> first_fill{true};
   if (first_fill.exchange(false)) {
-    REXLOG_INFO("[doa4][SUITS] count copy: first fill, np::Active {}, stand-in {}, suits in the tables {}: {}", doa4::np::Active(),
-                CountCopyStandIn(), g_suit_counts_on.load(std::memory_order_acquire),
-                g_suit_counts_on.load(std::memory_order_acquire) && CountCopyOffline() ? "raises the copy" : "leaves the copy");
+    const bool retail_only = doa4::rpo::gate::RetailOnly();  // Task 21: a DOA ONLINE room cuts the copy instead
+    REXLOG_INFO("[doa4][SUITS] count copy: first fill, np::Active {}, stand-in {}, suits in the tables {}, retail only {}: {}",
+                doa4::np::Active(), CountCopyStandIn(), g_suit_counts_on.load(std::memory_order_acquire), retail_only,
+                retail_only ? "cuts the copy to the retail maxima"
+                : g_suit_counts_on.load(std::memory_order_acquire) && CountCopyOffline() ? "raises the copy"
+                                                                                    : "leaves the copy");
   }
-  RaiseRow(base, row, "sub_82525E80", (row - doa4::costumes::kCountCopy) / doa4::costumes::kCountCopyRow);
+  WriteCountRow(base, row, "sub_82525E80", (row - doa4::costumes::kCountCopy) / doa4::costumes::kCountCopyRow);
 }
 
 REX_HOOK_RAW(sub_82523C18) {
   __imp__sub_82523C18(ctx, base);
   for (uint32_t p = 0; p < doa4::costumes::kCountCopyPlayers; ++p) {
-    RaiseRow(base, doa4::costumes::kCountCopy + p * doa4::costumes::kCountCopyRow, "sub_82523C18", p);
+    WriteCountRow(base, doa4::costumes::kCountCopy + p * doa4::costumes::kCountCopyRow, "sub_82523C18", p);
   }
 }
 
@@ -450,19 +486,49 @@ REX_HOOK_RAW(sub_82408398) {
   ctx.r3.u64 = mine;
 }
 
-// The character select's RANDOM costume (doa4_random_costume.h): sub_825211D0(r3 = a shuffle bag) deals the bag's next card.
-// At the one call site that draws a RANDOM costume (sub_82523120, return address kDrawReturn, r3 = the costume bag) the card
-// is replaced by a costume drawn evenly from the pool with the game's gameplay generator sub_824061A0; the bag still deals
-// (its state moves as before). There the caller keeps the player's struct in r29 (its count copy row at +8), the character
-// in r30 and the count it read in r31 (all callee-saved, so as they were before the call); after the call it takes
-// r3 % r31, and r3 + 1 % r31 when the other player has the same character and costume. A pool below the count (both
-// players of a mixed session: no swimsuits) is written to r31 as well, so that step stays inside it. Offline, in a session and
-// in a recording or replay alike: main-thread guest work, the same draws on both PCs of a session.
+// The character select's RANDOM picks (doa4_random_costume.h): sub_825211D0(r3 = a shuffle bag) deals the bag's next card.
+// The hook acts at two sites of the resolver sub_82523120 (random_costume::SiteOf: return address AND bag); the bag
+// always still deals (its state moves as before), and every other deal is left alone.
+// - The costume draw (return kDrawReturn, r3 = the costume bag): the card is replaced by a costume drawn evenly from the
+//   pool. There the caller keeps the player's struct in r29 (its count copy row at +8), the character in r30 and the count
+//   it read in r31 (all callee-saved, so as they were before the call); after the call it takes r3 % r31, and
+//   r3 + 1 % r31 when the other player has the same character and costume. A pool below the count (both players of a
+//   mixed session: no swimsuits) is written to r31 as well, so that step stays inside it.
+// - The fighter deal (B2; return kCharacterDrawReturn, r3 = the 24-card character deck): the caller has counted the
+//   pickable roster rows in r31 (zeroed at 0x82523418, counted at 0x82523434-0x82523450, callee-saved) and takes
+//   r3 % r31, which is uneven. In a DOA ONLINE room the card is replaced by an even index in [0, r31); elsewhere it is
+//   kept.
+// Where the draws come from (random_costume::ActionFor): outside DOA ONLINE rooms (offline, DOA4 Online's own netplay, a
+// recording and its replay) the costume takes the game's own draws, the gameplay generator sub_824061A0, which are the
+// same on both PCs of our netplay and in a recording and its replay; the fighter deal is the game's own. In a DOA ONLINE
+// room (rpo::gate::RetailOnly) only the resolving PC runs the resolver and the pick reaches the other PC (pairs b2_pc,
+// b2_pe, the user's log, ledger L22ft), so both the fair fighter and the costume take their draws from the host
+// generator rpo::gate::HostDraw31.
 REX_HOOK_RAW(sub_825211D0) {
+  using doa4::random_costume::DealAction;
+  using doa4::random_costume::DealSite;
   const uint32_t lr = uint32_t(ctx.lr);
   const uint32_t bag = ctx.r3.u32;
   __imp__sub_825211D0(ctx, base);
-  if (lr != doa4::random_costume::kDrawReturn || bag != doa4::random_costume::kCostumeBag) return;
+  const DealSite site = doa4::random_costume::SiteOf(lr, bag);
+  if (site == DealSite::kNone) return;
+  const bool retail_only = doa4::rpo::gate::RetailOnly();  // read once: both branches use this value
+  const DealAction action = doa4::random_costume::ActionFor(site, retail_only);
+  if (action == DealAction::kKeep) return;
+  if (action == DealAction::kFairCharacter) {
+    const uint32_t pickable = ctx.r31.u32;
+    const uint32_t card = ctx.r3.u32;
+    const uint32_t index = doa4::random_costume::FairCharacterIndex(pickable, doa4::rpo::gate::HostDraw31);
+    ctx.r3.u64 = index;
+    static std::atomic<int> s_fair_logged{0};
+    if (s_fair_logged.fetch_add(1) < 32)
+      REXLOG_INFO("[doa4][RANDOM] fair fighter: player row {} (loop player {}) deck card {} -> pickable index {} of {}, "
+                  "card % pickable would be {} (DOA ONLINE: host roll, thread {})",
+                  uint32_t(base[ctx.r29.u32 + 8]), ctx.r28.u32, card, index, pickable,
+                  pickable != 0 ? card % pickable : 0u, rex::thread::current_thread_system_id());
+    return;
+  }
+  const bool host_draws = action == DealAction::kCostumeHostDraws;
   const uint32_t count = ctx.r31.u32;
   const uint32_t character = ctx.r30.u32 & 0xFF;
   const uint32_t row = base[ctx.r29.u32 + 8];
@@ -473,20 +539,31 @@ REX_HOOK_RAW(sub_825211D0) {
     table_max = base[doa4::costumes::kMaxTable + character];
     if (g_suit_counts_on.load(std::memory_order_acquire)) suits = g_suit_counts[character];
   }
-  const uint32_t pool = doa4::random_costume::Pool(count, table_max, suits, suits_off);
-  const uint64_t saved_lr = ctx.lr;
-  const uint32_t costume = doa4::random_costume::UniformBelow(pool, [&] {
-    sub_824061A0(ctx, base);  // the gameplay Mersenne Twister 0x833F7600: 31 bits in r3
-    return ctx.r3.u32;
-  });
-  ctx.lr = saved_lr;
+  // Real online Task 21 (R255): in a DOA ONLINE room the pool is the count cut to the image's own maximum, at least 1
+  // (never random_costume::Pool's suits_off branch: Extras boxes and colours raise the table maximum it starts from);
+  // elsewhere as before.
+  const uint32_t pool = retail_only ? doa4::rpo::gate::RandomPool(uint8_t(character), count, RetailMaxOrNone())
+                                    : doa4::random_costume::Pool(count, table_max, suits, suits_off);
+  uint32_t costume = 0;
+  if (host_draws) {
+    // B2: a DOA ONLINE room: the host generator (only this PC resolves the pick)
+    costume = doa4::random_costume::UniformBelow(pool, doa4::rpo::gate::HostDraw31);
+  } else {
+    const uint64_t saved_lr = ctx.lr;
+    costume = doa4::random_costume::UniformBelow(pool, [&] {
+      sub_824061A0(ctx, base);  // the gameplay Mersenne Twister 0x833F7600: 31 bits in r3
+      return ctx.r3.u32;
+    });
+    ctx.lr = saved_lr;
+  }
   if (pool != count) ctx.r31.u64 = pool;
   ctx.r3.u64 = costume;
   static std::atomic<int> s_logged{0};
   if (s_logged.fetch_add(1) < 32)
-    REXLOG_INFO("[doa4][RANDOM] player row {} (loop player {}) charId {:#x}: costume #{} of a pool of {} (count {}, holders {}{})",
+    REXLOG_INFO("[doa4][RANDOM] player row {} (loop player {}) charId {:#x}: costume #{} of a pool of {} (count {}, holders {}{}{})",
                 row, ctx.r28.u32, character, costume + 1, pool, count,
-                holders ? std::to_string(*holders) : std::string("-"), suits_off ? ", mixed session: no swimsuits" : "");
+                holders ? std::to_string(*holders) : std::string("-"), suits_off ? ", mixed session: no swimsuits" : "",
+                host_draws ? ", DOA ONLINE: retail only, host roll" : "");
 }
 
 // A lobby's costume list (Task 13, ruling C112): our copy of the drawer draws a 15-row window, every frame, whatever the
@@ -561,6 +638,35 @@ REX_HOOK_RAW(sub_823C15E8) {
   __imp__sub_823C15E8(ctx, base);
 }
 
+// The costume lookup sub_82526B78(character r3, costume r4, variant r5) -> model r3 (a leaf: list[c][sum(var[c][0..
+// costume)) + variant], 0 when outside her list). Real online Task 21 fix round 1 (R258, rpo_costume_gate.h
+// RetailLookup): in a DOA ONLINE room a model that is a replacing extra's (Alpha's red on COS. 2) becomes the model that
+// list entry held before Apply, so this PC WANTS the retail model, as the PC without the extra does, and the load slot
+// holds what the game wants (a tag to that fighter matches on both PCs). Outside rooms the original's answer is
+// returned untouched. The first 32 redirects log one line each.
+// The one hook on this function (0.3.9 + real online merge): first the DOA2U select screen's half
+// (doa4_doa2u_hooks.cpp doa4_doa2u_preview_lookup_args: at the preview's call only, it may set r5, the variant), then
+// the original, then the costume gate on the answer. `variant` below is the one the original was asked for.
+REX_HOOK_RAW(sub_82526B78) {
+  doa4_doa2u_preview_lookup_args(ctx, base);
+  const uint8_t character = uint8_t(ctx.r3.u32 & 0xFF);
+  const uint32_t costume = ctx.r4.u32, variant = ctx.r5.u32;
+  __imp__sub_82526B78(ctx, base);
+  if (!doa4::rpo::gate::RetailOnly()) return;
+  const doa4::rpo::gate::LoadFacts* facts = doa4::rpo::gate::CapturedLoadFacts();
+  if (!facts) return;
+  const uint32_t model = ctx.r3.u32;
+  const uint32_t use = doa4::rpo::gate::RetailLookup(character, model, true, *facts);
+  if (use == model) return;
+  ctx.r3.u64 = use;
+  static std::atomic<int> logs{0};
+  if (logs.fetch_add(1, std::memory_order_relaxed) < 32) {
+    REXLOG_INFO("[doa4][RPO] costume lookup: retail only: charId {:#x} costume #{} variant {} gives model {}, a replaced "
+                "list entry; model {} instead (thread {})",
+                character, costume + 1, variant, model, use, rex::thread::current_thread_system_id());
+  }
+}
+
 REX_HOOK_RAW(sub_823FE870) {
   if (g_force_on.load(std::memory_order_acquire)) {  // DOA4_LIBRARY_TEST_FORCE, a lobby process only
     const uint32_t character = ctx.r4.u32 & 0xFF, asked = ctx.r5.u32 & 0xFF;
@@ -575,6 +681,23 @@ REX_HOOK_RAW(sub_823FE870) {
   }
   const doa4::costumes::GuardState* state = g_state.load(std::memory_order_acquire);
   const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; }, {}};
+  // Real online Task 21, rule (b) (rpo_costume_gate.h RedirectLoad): in a DOA ONLINE room a custom model (a record
+  // Apply appended here) becomes the retail model its list entry held before Apply, or her first retail model; before
+  // the guard below, which then sees a retail model. The first 32 requests in rooms log one line each.
+  if (doa4::rpo::gate::RetailOnly()) {
+    const uint8_t character = uint8_t(ctx.r4.u32 & 0xFF);
+    const uint32_t asked = ctx.r5.u32 & 0xFF;
+    const doa4::rpo::gate::LoadFacts* facts = doa4::rpo::gate::CapturedLoadFacts();
+    const uint32_t use = !facts ? asked : doa4::rpo::gate::RedirectLoad(character, asked, *facts, [&guest, character] {
+      return uint32_t(guest.Read(guest.ReadBe32(doa4::costumes::kListTable + 4 * uint32_t(character))));
+    });
+    if (use != asked) ctx.r5.u64 = use;
+    static std::atomic<int> logs{0};
+    if (logs.fetch_add(1, std::memory_order_relaxed) < 32) {
+      REXLOG_INFO("[doa4][RPO] load request: retail only: slot {} charId {:#x} model {}{}", ctx.r3.u32 & 0xFF, character,
+                  asked, use != asked ? " is custom; model " + std::to_string(use) + " instead" : std::string());
+    }
+  }
   const doa4::costumes::LoadDecision d = doa4::costumes::DecideLoad(state, guest, ctx.r4.u32, ctx.r5.u32);
   if (d.use != d.asked) {
     ctx.r5.u64 = doa4::costumes::RequestModel(d, doa4::np::SessionSuitsMixed());

@@ -1,0 +1,27 @@
+# Names the server refuses (design 7.4: the short built-in list the lobby
+# design planned, section 7.3 there: slurs refused with "pick another name").
+# One name per line, A-Z and 0-9 only, matched against the whole name.
+# Lines starting with # are comments.
+NIGGER
+NIGGA
+NIGGERS
+FAGGOT
+FAGGOTS
+FAG
+RETARD
+RETARDED
+TRANNY
+KIKE
+SPIC
+CHINK
+GOOK
+WETBACK
+COON
+DYKE
+PAKI
+RAGHEAD
+TOWELHEAD
+SANDNIGGER
+NAZI
+HITLER
+KKK

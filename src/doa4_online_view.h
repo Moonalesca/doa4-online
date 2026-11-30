@@ -29,6 +29,10 @@ struct In {
   bool suits_restart_pending = false;   // an Esc import changed the swimsuit folder: latched until the next start
   bool doa2u_import_busy = false;       // the app's DOA2U import runs or waits for the swap (doa2u_import::Flow::busy)
   bool launcher = false;  // RecompLauncher started the game (issue #27; the app's launcher_)
+  // Real online Task 12: DOA4_RP=online's one line (rpo_live.h TabLine), or "" (the tab as before). Non-empty: the tab's
+  // status line is this line and Host, Join, the code, Reach out, Start and Disconnect are not shown (no lobby exists
+  // under the mode: EnsureLobby returns at once).
+  std::string rpo_line;
 };
 
 struct View {

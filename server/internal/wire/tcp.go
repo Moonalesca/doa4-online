@@ -1,0 +1,806 @@
+package wire
+
+import "fmt"
+
+// TCP frame types (WIRE.md W1).
+const (
+	TypeHello         uint8 = 1
+	TypeChallenge     uint8 = 2
+	TypeRefuse        uint8 = 3
+	TypeSignin        uint8 = 4
+	TypeWelcome       uint8 = 5
+	TypeAck           uint8 = 9
+	TypeRoomCreate    uint8 = 10
+	TypeRoomCreated   uint8 = 11
+	TypeRoomSearch    uint8 = 12
+	TypeRoomList      uint8 = 13
+	TypeRoomJoin      uint8 = 14
+	TypeRoomJoined    uint8 = 15
+	TypeRoomLeave     uint8 = 16
+	TypeRoomDelete    uint8 = 17
+	TypeRoomStart     uint8 = 18
+	TypeRoomEnd       uint8 = 19
+	TypeRoomHeartbeat uint8 = 20
+	TypeStatsWrite    uint8 = 30
+	TypeStatsRead     uint8 = 31
+	TypeStats         uint8 = 32
+	TypeBoardRead     uint8 = 33
+	TypeBoard         uint8 = 34
+	TypeRttReport     uint8 = 40
+	TypePing          uint8 = 41
+	TypePong          uint8 = 42
+	TypeMembers       uint8 = 50
+	TypeRoomGone      uint8 = 51
+	TypeReplaced      uint8 = 52
+)
+
+// Bounds from WIRE.md W1.
+const (
+	MaxBuildId     = 32   // str32 build_id
+	MaxRefuseText  = 120  // str120 text
+	MaxName        = 15   // str15 name
+	MaxRecord      = 8192 // blob16(8192) record
+	MaxQos         = 4096 // blob16(4096) qos
+	MaxProps       = 64   // n_props
+	MaxBoardRows   = 10   // rows
+	MaxMembers     = 16   // MEMBERS count
+	MaxSearchRooms = 25   // ROOM_SEARCH max
+	maxU8Count     = 255  // a u8 count WIRE.md bounds by its width only
+)
+
+// decodeWith runs f over b and refuses the whole message on any failure.
+func decodeWith[T any](b []byte, f func(r *rd) T) (T, error) {
+	r := &rd{b: b}
+	v := f(r)
+	if err := r.done(); err != nil {
+		var zero T
+		return zero, err
+	}
+	return v, nil
+}
+
+// ---- shared pieces ------------------------------------------------------------
+
+// Prop is PROP: u16 prop_id, u8 op, u8 type, u8 raw[8].
+type Prop struct {
+	PropId uint16  `wire:"prop_id"`
+	Op     uint8   `wire:"op"`
+	Type   uint8   `wire:"type"`
+	Raw    [8]byte `wire:"raw"`
+}
+
+func writeProps(w *wr, ps []Prop) {
+	w.count("n_props", len(ps), 0, MaxProps)
+	for _, p := range ps {
+		w.u16(p.PropId)
+		w.u8(p.Op)
+		w.u8(p.Type)
+		w.raw(p.Raw[:])
+	}
+}
+
+func readProps(r *rd) []Prop {
+	n := r.count("n_props", 0, MaxProps)
+	if n == 0 {
+		return nil
+	}
+	ps := make([]Prop, n)
+	for i := range ps {
+		ps[i].PropId = r.u16()
+		ps[i].Op = r.u8()
+		ps[i].Type = r.u8()
+		r.fixed(ps[i].Raw[:])
+	}
+	return ps
+}
+
+// View is VIEW: u32 view_id, u8 n_props, n_props x PROP.
+type View struct {
+	ViewId uint32 `wire:"view_id"`
+	Props  []Prop `wire:"props"`
+}
+
+func writeViews(w *wr, vs []View) {
+	w.count("n_views", len(vs), 0, maxU8Count)
+	for _, v := range vs {
+		w.u32(v.ViewId)
+		writeProps(w, v.Props)
+	}
+}
+
+func readViews(r *rd) []View {
+	n := r.count("n_views", 0, maxU8Count)
+	if n == 0 {
+		return nil
+	}
+	vs := make([]View, n)
+	for i := range vs {
+		vs[i].ViewId = r.u32()
+		vs[i].Props = readProps(r)
+	}
+	return vs
+}
+
+// BoardRow is one row of a BOARDPAGE: u32 rank, u64 xuid, str15 name, u8 n_props, n_props x PROP.
+type BoardRow struct {
+	Rank  uint32 `wire:"rank"`
+	Xuid  uint64 `wire:"xuid"`
+	Name  string `wire:"name"`
+	Props []Prop `wire:"props"`
+}
+
+// BoardPage is BOARDPAGE: u32 view_id, u16 rating_prop, u32 total, u8 rows (0 to 10), rows x BoardRow.
+type BoardPage struct {
+	ViewId     uint32     `wire:"view_id"`
+	RatingProp uint16     `wire:"rating_prop"`
+	Total      uint32     `wire:"total"`
+	Rows       []BoardRow `wire:"rows"`
+}
+
+func writeBoardPage(w *wr, p BoardPage) {
+	w.u32(p.ViewId)
+	w.u16(p.RatingProp)
+	w.u32(p.Total)
+	w.count("rows", len(p.Rows), 0, MaxBoardRows)
+	for _, row := range p.Rows {
+		w.u32(row.Rank)
+		w.u64(row.Xuid)
+		w.str("name", row.Name, MaxName)
+		writeProps(w, row.Props)
+	}
+}
+
+func readBoardPage(r *rd) BoardPage {
+	var p BoardPage
+	p.ViewId = r.u32()
+	p.RatingProp = r.u16()
+	p.Total = r.u32()
+	n := r.count("rows", 0, MaxBoardRows)
+	if n == 0 {
+		return p
+	}
+	p.Rows = make([]BoardRow, n)
+	for i := range p.Rows {
+		p.Rows[i].Rank = r.u32()
+		p.Rows[i].Xuid = r.u64()
+		p.Rows[i].Name = r.str("name", MaxName)
+		p.Rows[i].Props = readProps(r)
+	}
+	return p
+}
+
+// Member is MEMBER: u32 number, u64 xuid, str15 name, u8 flags, u8 ip[4], u16 port.
+type Member struct {
+	Number uint32  `wire:"number"`
+	Xuid   uint64  `wire:"xuid"`
+	Name   string  `wire:"name"`
+	Flags  uint8   `wire:"flags"`
+	Ip     [4]byte `wire:"ip"`
+	Port   uint16  `wire:"port"`
+}
+
+// ---- handshake ------------------------------------------------------------------
+
+// Hello is HELLO (type 1). The magic is written and checked by the codec;
+// Proto is the sender's value (a receiver refuses a wrong one with REFUSE code 5).
+type Hello struct {
+	Proto       uint16   `wire:"proto"`
+	BuildId     string   `wire:"build_id"`
+	ClientEph   [32]byte `wire:"client_eph"`
+	ClientNonce [16]byte `wire:"client_nonce"`
+}
+
+func (m Hello) encode(w *wr) {
+	w.u32(MagicTCP)
+	w.u16(m.Proto)
+	w.str("build_id", m.BuildId, MaxBuildId)
+	w.raw(m.ClientEph[:])
+	w.raw(m.ClientNonce[:])
+}
+
+func (m Hello) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalHello(b []byte) (Hello, error) {
+	return decodeWith(b, func(r *rd) (m Hello) {
+		if magic := r.u32(); r.err == nil && magic != MagicTCP {
+			r.fail(ErrMagic, "magic", "%#08x", magic)
+		}
+		m.Proto = r.u16()
+		m.BuildId = r.str("build_id", MaxBuildId)
+		r.fixed(m.ClientEph[:])
+		r.fixed(m.ClientNonce[:])
+		return
+	})
+}
+
+// Challenge is CHALLENGE (type 2).
+type Challenge struct {
+	ServerEph   [32]byte `wire:"server_eph"`
+	ServerNonce [16]byte `wire:"server_nonce"`
+	Sig         [64]byte `wire:"sig"`
+}
+
+func (m Challenge) encode(w *wr) {
+	w.raw(m.ServerEph[:])
+	w.raw(m.ServerNonce[:])
+	w.raw(m.Sig[:])
+}
+
+func (m Challenge) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalChallenge(b []byte) (Challenge, error) {
+	return decodeWith(b, func(r *rd) (m Challenge) {
+		r.fixed(m.ServerEph[:])
+		r.fixed(m.ServerNonce[:])
+		r.fixed(m.Sig[:])
+		return
+	})
+}
+
+// Refuse is REFUSE (type 3). Codes: 1 build not served, 2 name refused,
+// 3 server full, 4 bad proof, 5 proto.
+type Refuse struct {
+	Code uint8  `wire:"code"`
+	Text string `wire:"text"`
+}
+
+func (m Refuse) encode(w *wr) {
+	w.u8(m.Code)
+	w.str("text", m.Text, MaxRefuseText)
+}
+
+// Marshal refuses a text over 120 bytes or holding a byte outside 0x20-0x7E
+// (the sender's rule of WIRE.md W1).
+func (m Refuse) Marshal() ([]byte, error) {
+	if len(m.Text) > MaxRefuseText {
+		return nil, fmt.Errorf("%w: text: %d bytes, at most %d", ErrBound, len(m.Text), MaxRefuseText)
+	}
+	for i := 0; i < len(m.Text); i++ {
+		if c := m.Text[i]; c < 0x20 || c > 0x7E {
+			return nil, fmt.Errorf("%w: text byte %d is %#02x", ErrText, i, c)
+		}
+	}
+	return encodeStrict(m), nil
+}
+
+// UnmarshalRefuse accepts any text byte; the client replaces bytes outside
+// 0x20-0x7E before showing the text.
+func UnmarshalRefuse(b []byte) (Refuse, error) {
+	return decodeWith(b, func(r *rd) (m Refuse) {
+		m.Code = r.u8()
+		m.Text = r.str("text", MaxRefuseText)
+		return
+	})
+}
+
+// Signin is SIGNIN (type 4).
+type Signin struct {
+	Pubkey [32]byte `wire:"pubkey"`
+	Name   string   `wire:"name"`
+	HasFp  uint8    `wire:"has_fp"`
+	Fp     [32]byte `wire:"fp"`
+	Sig    [64]byte `wire:"sig"`
+}
+
+func (m Signin) encode(w *wr) {
+	w.raw(m.Pubkey[:])
+	w.str("name", m.Name, MaxName)
+	w.u8(m.HasFp)
+	w.raw(m.Fp[:])
+	w.raw(m.Sig[:])
+}
+
+func (m Signin) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalSignin(b []byte) (Signin, error) {
+	return decodeWith(b, func(r *rd) (m Signin) {
+		r.fixed(m.Pubkey[:])
+		m.Name = r.str("name", MaxName)
+		m.HasFp = r.u8()
+		r.fixed(m.Fp[:])
+		r.fixed(m.Sig[:])
+		return
+	})
+}
+
+// Welcome is WELCOME (type 5).
+type Welcome struct {
+	Number     uint32      `wire:"number"`
+	Xuid       uint64      `wire:"xuid"`
+	UdpTicket  [16]byte    `wire:"udp_ticket"`
+	UdpPort    uint16      `wire:"udp_port"`
+	HeartbeatS uint8       `wire:"heartbeat_s"`
+	Views      []View      `wire:"views"`
+	Boards     []BoardPage `wire:"boards"`
+}
+
+func (m Welcome) encode(w *wr) {
+	w.u32(m.Number)
+	w.u64(m.Xuid)
+	w.raw(m.UdpTicket[:])
+	w.u16(m.UdpPort)
+	w.u8(m.HeartbeatS)
+	writeViews(w, m.Views)
+	w.count("n_boards", len(m.Boards), 0, maxU8Count)
+	for _, p := range m.Boards {
+		writeBoardPage(w, p)
+	}
+}
+
+func (m Welcome) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalWelcome(b []byte) (Welcome, error) {
+	return decodeWith(b, func(r *rd) (m Welcome) {
+		m.Number = r.u32()
+		m.Xuid = r.u64()
+		r.fixed(m.UdpTicket[:])
+		m.UdpPort = r.u16()
+		m.HeartbeatS = r.u8()
+		m.Views = readViews(r)
+		if n := r.count("n_boards", 0, maxU8Count); n > 0 {
+			m.Boards = make([]BoardPage, n)
+			for i := range m.Boards {
+				m.Boards[i] = readBoardPage(r)
+			}
+		}
+		return
+	})
+}
+
+// ---- requests and replies ---------------------------------------------------------
+
+// Ack is ACK (type 9).
+type Ack struct {
+	Req    uint32 `wire:"req"`
+	Status uint8  `wire:"status"`
+}
+
+func (m Ack) encode(w *wr)    { w.u32(m.Req); w.u8(m.Status) }
+func (m Ack) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalAck(b []byte) (Ack, error) {
+	return decodeWith(b, func(r *rd) (m Ack) { m.Req = r.u32(); m.Status = r.u8(); return })
+}
+
+// RoomCreate is ROOM_CREATE (type 10). HasToken is 0 or 1; Token is zero when HasToken is 0.
+type RoomCreate struct {
+	Sid          [8]byte  `wire:"sid"`
+	PublicSlots  uint8    `wire:"public_slots"`
+	PrivateSlots uint8    `wire:"private_slots"`
+	HasToken     uint8    `wire:"has_token"`
+	Token        [16]byte `wire:"token"`
+	Record       []byte   `wire:"record"`
+	Qos          []byte   `wire:"qos"`
+}
+
+func (m RoomCreate) encode(w *wr) {
+	if m.HasToken > 1 {
+		w.boundPanic("has_token", "%d, allowed 0 or 1", m.HasToken)
+	}
+	if m.HasToken == 0 && m.Token != ([16]byte{}) {
+		w.boundPanic("token", "must be zero when has_token is 0")
+	}
+	w.raw(m.Sid[:])
+	w.u8(m.PublicSlots)
+	w.u8(m.PrivateSlots)
+	w.u8(m.HasToken)
+	w.raw(m.Token[:])
+	w.blob16("record", m.Record, MaxRecord)
+	w.blob16("qos", m.Qos, MaxQos)
+}
+
+func (m RoomCreate) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalRoomCreate(b []byte) (RoomCreate, error) {
+	return decodeWith(b, func(r *rd) (m RoomCreate) {
+		r.fixed(m.Sid[:])
+		m.PublicSlots = r.u8()
+		m.PrivateSlots = r.u8()
+		m.HasToken = r.u8()
+		r.fixed(m.Token[:])
+		if r.err == nil && m.HasToken > 1 {
+			r.fail(ErrValue, "has_token", "%d, allowed 0 or 1", m.HasToken)
+		}
+		if r.err == nil && m.HasToken == 0 && m.Token != ([16]byte{}) {
+			r.fail(ErrValue, "token", "must be zero when has_token is 0")
+		}
+		m.Record = r.blob16("record", MaxRecord)
+		m.Qos = r.blob16("qos", MaxQos)
+		return
+	})
+}
+
+// RoomCreated is ROOM_CREATED (type 11).
+type RoomCreated struct {
+	Req    uint32   `wire:"req"`
+	Status uint8    `wire:"status"`
+	Token  [16]byte `wire:"token"`
+}
+
+func (m RoomCreated) encode(w *wr)    { w.u32(m.Req); w.u8(m.Status); w.raw(m.Token[:]) }
+func (m RoomCreated) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalRoomCreated(b []byte) (RoomCreated, error) {
+	return decodeWith(b, func(r *rd) (m RoomCreated) {
+		m.Req = r.u32()
+		m.Status = r.u8()
+		r.fixed(m.Token[:])
+		return
+	})
+}
+
+// RoomSearch is ROOM_SEARCH (type 12): u8 max, 1 to 25.
+type RoomSearch struct {
+	Max uint8 `wire:"max"`
+}
+
+func (m RoomSearch) encode(w *wr)    { w.count("max", int(m.Max), 1, MaxSearchRooms) }
+func (m RoomSearch) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalRoomSearch(b []byte) (RoomSearch, error) {
+	return decodeWith(b, func(r *rd) (m RoomSearch) { m.Max = uint8(r.count("max", 1, MaxSearchRooms)); return })
+}
+
+// RoomEntry is one room of a ROOM_LIST.
+type RoomEntry struct {
+	Sid        [8]byte `wire:"sid"`
+	HostNumber uint32  `wire:"host_number"`
+	Filled     uint8   `wire:"filled"`
+	Total      uint8   `wire:"total"`
+	HostRttMs  uint16  `wire:"host_rtt_ms"`
+	Verdict    uint8   `wire:"verdict"`
+	Record     []byte  `wire:"record"`
+	Qos        []byte  `wire:"qos"`
+}
+
+// RoomList is ROOM_LIST (type 13).
+type RoomList struct {
+	Req   uint32      `wire:"req"`
+	Rooms []RoomEntry `wire:"rooms"`
+}
+
+func (m RoomList) encode(w *wr) {
+	w.u32(m.Req)
+	w.count("count", len(m.Rooms), 0, maxU8Count)
+	for _, e := range m.Rooms {
+		w.raw(e.Sid[:])
+		w.u32(e.HostNumber)
+		w.u8(e.Filled)
+		w.u8(e.Total)
+		w.u16(e.HostRttMs)
+		w.u8(e.Verdict)
+		w.blob16("record", e.Record, MaxRecord)
+		w.blob16("qos", e.Qos, MaxQos)
+	}
+}
+
+func (m RoomList) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalRoomList(b []byte) (RoomList, error) {
+	return decodeWith(b, func(r *rd) (m RoomList) {
+		m.Req = r.u32()
+		n := r.count("count", 0, maxU8Count)
+		if n == 0 {
+			return
+		}
+		m.Rooms = make([]RoomEntry, n)
+		for i := range m.Rooms {
+			e := &m.Rooms[i]
+			r.fixed(e.Sid[:])
+			e.HostNumber = r.u32()
+			e.Filled = r.u8()
+			e.Total = r.u8()
+			e.HostRttMs = r.u16()
+			e.Verdict = r.u8()
+			e.Record = r.blob16("record", MaxRecord)
+			e.Qos = r.blob16("qos", MaxQos)
+		}
+		return
+	})
+}
+
+// The five requests whose body is one sid[8].
+type (
+	RoomJoin struct {
+		Sid [8]byte `wire:"sid"`
+	} // ROOM_JOIN (type 14)
+	RoomLeave struct {
+		Sid [8]byte `wire:"sid"`
+	} // ROOM_LEAVE (type 16)
+	RoomDelete struct {
+		Sid [8]byte `wire:"sid"`
+	} // ROOM_DELETE (type 17)
+	RoomStart struct {
+		Sid [8]byte `wire:"sid"`
+	} // ROOM_START (type 18)
+	RoomEnd struct {
+		Sid [8]byte `wire:"sid"`
+	} // ROOM_END (type 19)
+)
+
+func readSid(b []byte) ([8]byte, error) {
+	return decodeWith(b, func(r *rd) (s [8]byte) { r.fixed(s[:]); return })
+}
+
+func (m RoomJoin) encode(w *wr)   { w.raw(m.Sid[:]) }
+func (m RoomLeave) encode(w *wr)  { w.raw(m.Sid[:]) }
+func (m RoomDelete) encode(w *wr) { w.raw(m.Sid[:]) }
+func (m RoomStart) encode(w *wr)  { w.raw(m.Sid[:]) }
+func (m RoomEnd) encode(w *wr)    { w.raw(m.Sid[:]) }
+
+func (m RoomJoin) Marshal() []byte   { return encodeStrict(m) }
+func (m RoomLeave) Marshal() []byte  { return encodeStrict(m) }
+func (m RoomDelete) Marshal() []byte { return encodeStrict(m) }
+func (m RoomStart) Marshal() []byte  { return encodeStrict(m) }
+func (m RoomEnd) Marshal() []byte    { return encodeStrict(m) }
+
+func UnmarshalRoomJoin(b []byte) (RoomJoin, error) {
+	s, err := readSid(b)
+	return RoomJoin{Sid: s}, err
+}
+func UnmarshalRoomLeave(b []byte) (RoomLeave, error) {
+	s, err := readSid(b)
+	return RoomLeave{Sid: s}, err
+}
+func UnmarshalRoomDelete(b []byte) (RoomDelete, error) {
+	s, err := readSid(b)
+	return RoomDelete{Sid: s}, err
+}
+func UnmarshalRoomStart(b []byte) (RoomStart, error) {
+	s, err := readSid(b)
+	return RoomStart{Sid: s}, err
+}
+func UnmarshalRoomEnd(b []byte) (RoomEnd, error) {
+	s, err := readSid(b)
+	return RoomEnd{Sid: s}, err
+}
+
+// RoomJoined is ROOM_JOINED (type 15).
+type RoomJoined struct {
+	Req    uint32   `wire:"req"`
+	Status uint8    `wire:"status"`
+	Token  [16]byte `wire:"token"`
+}
+
+func (m RoomJoined) encode(w *wr)    { w.u32(m.Req); w.u8(m.Status); w.raw(m.Token[:]) }
+func (m RoomJoined) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalRoomJoined(b []byte) (RoomJoined, error) {
+	return decodeWith(b, func(r *rd) (m RoomJoined) {
+		m.Req = r.u32()
+		m.Status = r.u8()
+		r.fixed(m.Token[:])
+		return
+	})
+}
+
+// RoomHeartbeat is ROOM_HEARTBEAT (type 20); a qos of length 0 means unchanged.
+type RoomHeartbeat struct {
+	Sid    [8]byte `wire:"sid"`
+	Filled uint8   `wire:"filled"`
+	Qos    []byte  `wire:"qos"`
+}
+
+func (m RoomHeartbeat) encode(w *wr) {
+	w.raw(m.Sid[:])
+	w.u8(m.Filled)
+	w.blob16("qos", m.Qos, MaxQos)
+}
+
+func (m RoomHeartbeat) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalRoomHeartbeat(b []byte) (RoomHeartbeat, error) {
+	return decodeWith(b, func(r *rd) (m RoomHeartbeat) {
+		r.fixed(m.Sid[:])
+		m.Filled = r.u8()
+		m.Qos = r.blob16("qos", MaxQos)
+		return
+	})
+}
+
+// StatsWrite is STATS_WRITE (type 30).
+type StatsWrite struct {
+	WriteId [16]byte `wire:"write_id"`
+	Xuid    uint64   `wire:"xuid"`
+	Views   []View   `wire:"views"`
+}
+
+func (m StatsWrite) encode(w *wr) {
+	w.raw(m.WriteId[:])
+	w.u64(m.Xuid)
+	writeViews(w, m.Views)
+}
+
+func (m StatsWrite) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalStatsWrite(b []byte) (StatsWrite, error) {
+	return decodeWith(b, func(r *rd) (m StatsWrite) {
+		r.fixed(m.WriteId[:])
+		m.Xuid = r.u64()
+		m.Views = readViews(r)
+		return
+	})
+}
+
+// StatsRead is STATS_READ (type 31).
+type StatsRead struct {
+	Xuid    uint64   `wire:"xuid"`
+	ViewIds []uint32 `wire:"view_ids"`
+}
+
+func (m StatsRead) encode(w *wr) {
+	w.u64(m.Xuid)
+	w.count("n", len(m.ViewIds), 0, maxU8Count)
+	for _, v := range m.ViewIds {
+		w.u32(v)
+	}
+}
+
+func (m StatsRead) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalStatsRead(b []byte) (StatsRead, error) {
+	return decodeWith(b, func(r *rd) (m StatsRead) {
+		m.Xuid = r.u64()
+		if n := r.count("n", 0, maxU8Count); n > 0 {
+			m.ViewIds = make([]uint32, n)
+			for i := range m.ViewIds {
+				m.ViewIds[i] = r.u32()
+			}
+		}
+		return
+	})
+}
+
+// Stats is STATS (type 32).
+type Stats struct {
+	Req   uint32 `wire:"req"`
+	Views []View `wire:"views"`
+}
+
+func (m Stats) encode(w *wr)    { w.u32(m.Req); writeViews(w, m.Views) }
+func (m Stats) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalStats(b []byte) (Stats, error) {
+	return decodeWith(b, func(r *rd) (m Stats) { m.Req = r.u32(); m.Views = readViews(r); return })
+}
+
+// BoardRead is BOARD_READ (type 33). Mode: 0 = from rank, 1 = around xuid
+// (any value decodes; the receiver judges it). Rows: 1 to 10.
+type BoardRead struct {
+	ViewId     uint32 `wire:"view_id"`
+	RatingProp uint16 `wire:"rating_prop"`
+	Mode       uint8  `wire:"mode"`
+	StartRank  uint32 `wire:"start_rank"`
+	Xuid       uint64 `wire:"xuid"`
+	Rows       uint8  `wire:"rows"`
+}
+
+func (m BoardRead) encode(w *wr) {
+	w.u32(m.ViewId)
+	w.u16(m.RatingProp)
+	w.u8(m.Mode)
+	w.u32(m.StartRank)
+	w.u64(m.Xuid)
+	w.count("rows", int(m.Rows), 1, MaxBoardRows)
+}
+
+func (m BoardRead) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalBoardRead(b []byte) (BoardRead, error) {
+	return decodeWith(b, func(r *rd) (m BoardRead) {
+		m.ViewId = r.u32()
+		m.RatingProp = r.u16()
+		m.Mode = r.u8()
+		m.StartRank = r.u32()
+		m.Xuid = r.u64()
+		m.Rows = uint8(r.count("rows", 1, MaxBoardRows))
+		return
+	})
+}
+
+// Board is BOARD (type 34).
+type Board struct {
+	Req  uint32    `wire:"req"`
+	Page BoardPage `wire:"page"`
+}
+
+func (m Board) encode(w *wr)    { w.u32(m.Req); writeBoardPage(w, m.Page) }
+func (m Board) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalBoard(b []byte) (Board, error) {
+	return decodeWith(b, func(r *rd) (m Board) { m.Req = r.u32(); m.Page = readBoardPage(r); return })
+}
+
+// RttReport is RTT_REPORT (type 40).
+type RttReport struct {
+	ServerRttMs uint16 `wire:"server_rtt_ms"`
+}
+
+func (m RttReport) encode(w *wr)    { w.u16(m.ServerRttMs) }
+func (m RttReport) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalRttReport(b []byte) (RttReport, error) {
+	return decodeWith(b, func(r *rd) (m RttReport) { m.ServerRttMs = r.u16(); return })
+}
+
+// Ping is PING (type 41): empty.
+type Ping struct{}
+
+func (m Ping) encode(w *wr)    {}
+func (m Ping) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalPing(b []byte) (Ping, error) {
+	return decodeWith(b, func(r *rd) (m Ping) { return })
+}
+
+// Pong is PONG (type 42).
+type Pong struct {
+	Req uint32 `wire:"req"`
+}
+
+func (m Pong) encode(w *wr)    { w.u32(m.Req) }
+func (m Pong) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalPong(b []byte) (Pong, error) {
+	return decodeWith(b, func(r *rd) (m Pong) { m.Req = r.u32(); return })
+}
+
+// Members is MEMBERS (type 50): count 1 to 16.
+type Members struct {
+	Sid     [8]byte  `wire:"sid"`
+	Token   [16]byte `wire:"token"`
+	Verdict uint8    `wire:"verdict"`
+	Members []Member `wire:"members"`
+}
+
+func (m Members) encode(w *wr) {
+	w.raw(m.Sid[:])
+	w.raw(m.Token[:])
+	w.u8(m.Verdict)
+	w.count("count", len(m.Members), 1, MaxMembers)
+	for _, e := range m.Members {
+		w.u32(e.Number)
+		w.u64(e.Xuid)
+		w.str("name", e.Name, MaxName)
+		w.u8(e.Flags)
+		w.raw(e.Ip[:])
+		w.u16(e.Port)
+	}
+}
+
+func (m Members) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalMembers(b []byte) (Members, error) {
+	return decodeWith(b, func(r *rd) (m Members) {
+		r.fixed(m.Sid[:])
+		r.fixed(m.Token[:])
+		m.Verdict = r.u8()
+		n := r.count("count", 1, MaxMembers)
+		if n == 0 {
+			return
+		}
+		m.Members = make([]Member, n)
+		for i := range m.Members {
+			e := &m.Members[i]
+			e.Number = r.u32()
+			e.Xuid = r.u64()
+			e.Name = r.str("name", MaxName)
+			e.Flags = r.u8()
+			r.fixed(e.Ip[:])
+			e.Port = r.u16()
+		}
+		return
+	})
+}
+
+// RoomGone is ROOM_GONE (type 51). Reason: 1 expired, 2 deleted by host.
+type RoomGone struct {
+	Sid    [8]byte `wire:"sid"`
+	Reason uint8   `wire:"reason"`
+}
+
+func (m RoomGone) encode(w *wr)    { w.raw(m.Sid[:]); w.u8(m.Reason) }
+func (m RoomGone) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalRoomGone(b []byte) (RoomGone, error) {
+	return decodeWith(b, func(r *rd) (m RoomGone) { r.fixed(m.Sid[:]); m.Reason = r.u8(); return })
+}
+
+// Replaced is REPLACED (type 52): empty.
+type Replaced struct{}
+
+func (m Replaced) encode(w *wr)    {}
+func (m Replaced) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalReplaced(b []byte) (Replaced, error) {
+	return decodeWith(b, func(r *rd) (m Replaced) { return })
+}

@@ -301,15 +301,17 @@ REX_HOOK_RAW(sub_82525848) {
 // sub_82526B78(r3 = charId, r4 = costume, r5 = variant): the costume lookup. Only at sub_82526CF0's call (lr
 // kPreviewLookup; that function keeps the struct in r30): while that player's list is open the preview shows
 // Fold(cursor, u, U); once closed after a commit of that costume, the committed variant (PreviewSubstitute). Every other
-// caller passes through.
-REX_HOOK_RAW(sub_82526B78) {
-  if (!sel::AnyOutfits() || uint32_t(ctx.lr) != sel::kPreviewLookup) return __imp__sub_82526B78(ctx, base);
+// caller passes through. This is the DOA2U half of the ONE hook on the lookup, which lives in doa4_suits_hooks.cpp
+// (a guest function takes one hook; the real online costume gate's half acts on the answer there): it only sets the
+// call's r5 before that hook runs the original, and never calls the original itself.
+// C linkage: doa4_suits_hooks.cpp declares it inside its extern "C" block.
+extern "C" void doa4_doa2u_preview_lookup_args(PPCContext& ctx, uint8_t* base) {
+  if (!sel::AnyOutfits() || uint32_t(ctx.lr) != sel::kPreviewLookup) return;
   const int player = sel::PlayerIndex(ctx.r30.u32);
-  if (player < 0) return __imp__sub_82526B78(ctx, base);
+  if (player < 0) return;
   const int character = int(ctx.r3.u32 & 0xFF), costume = int(ctx.r4.u32 & 0xFF);
   const sel::Dims* dims = sel::DimsAt(SelectGuest(base), character, costume);
   const std::optional<int> variant =
       sel::PreviewSubstitute(uint32_t(ctx.lr), &sel::LivePlayers()[size_t(player)], character, costume, dims);
   if (variant) ctx.r5.u64 = uint64_t(*variant);
-  __imp__sub_82526B78(ctx, base);
 }

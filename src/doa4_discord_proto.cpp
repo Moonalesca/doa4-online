@@ -90,4 +90,16 @@ bool HasEvent(std::string_view payload, std::string_view evt) {
   return false;
 }
 
+bool HarnessRun(const std::function<const char*(const char*)>& env) {
+  for (const char* name : {"DOA4_NP", "DOA4_NP_TEST_DIR"}) {
+    const char* v = env(name);
+    if (v && *v) return true;
+  }
+  // final review m8: DOA4_RP only as the switch accepts it (src/retail/rp_switch.cpp Parse: exactly "log" or "on",
+  // compared case-sensitively); a refused value runs the copy as the base build, which keeps its Discord status.
+  // Real online Task 12 (PR-12b): "online" as "on" (the mode's test runs show no status); "off" is the base build.
+  const char* rp = env("DOA4_RP");
+  return rp && (std::string_view(rp) == "log" || std::string_view(rp) == "on" || std::string_view(rp) == "online");
+}
+
 }  // namespace doa4::discord

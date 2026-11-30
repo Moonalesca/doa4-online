@@ -1,0 +1,1307 @@
+package reqside
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"d4ro/internal/rooms"
+	"d4ro/internal/store"
+	"d4ro/internal/wire"
+)
+
+// ---- the serve loop's test environment -------------------------------------------
+//
+// Connections are net.Pipe pairs handed to Serve through a listener of our own:
+// a pipe write blocks until the other end reads, so "a client that never
+// reads" stalls the server's write at once, and every server-side write can be
+// recorded and held (recConn). The clock is the handshake tests' fakeClock:
+// Advance runs due timers in the calling goroutine, so every client reads in
+// its own goroutine (sclient) and a timer that queues frames never waits on
+// the test.
+
+type pipeListener struct {
+	ch   chan net.Conn
+	done chan struct{}
+	once sync.Once
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+func (l *pipeListener) Close() error   { l.once.Do(func() { close(l.done) }); return nil }
+func (l *pipeListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 7400} }
+
+// event is one server-side write, recorded when it starts and when it returns.
+type event struct {
+	conn string
+	typ  uint8
+	end  bool
+}
+
+type recorder struct {
+	mu  sync.Mutex
+	evs []event
+}
+
+func (r *recorder) add(e event) { r.mu.Lock(); r.evs = append(r.evs, e); r.mu.Unlock() }
+
+func (r *recorder) mark() int { r.mu.Lock(); defer r.mu.Unlock(); return len(r.evs) }
+
+// index of the first event at or after from matching, or -1.
+func (r *recorder) index(from int, conn string, typ uint8, end bool) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := from; i < len(r.evs); i++ {
+		if e := r.evs[i]; e.conn == conn && e.typ == typ && e.end == end {
+			return i
+		}
+	}
+	return -1
+}
+
+// recConn is the server's end of a pipe: it records each frame write, can
+// hold one before it starts, and records Close.
+type recConn struct {
+	net.Conn
+	name    string
+	rec     *recorder
+	remote  net.Addr
+	hold    atomic.Pointer[func(typ uint8)] // called before a write starts
+	closed  chan struct{}
+	closeMu sync.Once
+}
+
+func (c *recConn) RemoteAddr() net.Addr { return c.remote }
+func (c *recConn) Write(b []byte) (int, error) {
+	typ := uint8(0)
+	if len(b) > 4 {
+		typ = b[4]
+	}
+	if h := c.hold.Load(); h != nil {
+		(*h)(typ)
+	}
+	c.rec.add(event{c.name, typ, false})
+	n, err := c.Conn.Write(b)
+	c.rec.add(event{c.name, typ, true})
+	return n, err
+}
+func (c *recConn) Close() error {
+	c.closeMu.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+func (c *recConn) isClosed() bool {
+	select {
+	case <-c.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+// countLog is a Logger that keeps what it was given.
+type countLog struct {
+	mu     sync.Mutex
+	counts map[string]int
+	errs   []string
+}
+
+func (l *countLog) Count(name string, n int) { l.mu.Lock(); l.counts[name] += n; l.mu.Unlock() }
+func (l *countLog) Error(where string, err error) {
+	l.mu.Lock()
+	l.errs = append(l.errs, where+": "+err.Error())
+	l.mu.Unlock()
+}
+func (l *countLog) get(name string) int { l.mu.Lock(); defer l.mu.Unlock(); return l.counts[name] }
+
+type senv struct {
+	*env
+	dir   string
+	srv   *Server
+	ln    *pipeListener
+	rec   *recorder
+	log   *countLog
+	eps   sync.Map // number -> netip.AddrPort (the fake UDP side's endpoints)
+	ended chan uint32
+	port  int
+}
+
+// newServeEnv starts a Server over the pipe listener. Rooms never expire and
+// the idle limits are a day unless mod changes them.
+func newServeEnv(t *testing.T, mod func(*ServeConfig)) *senv {
+	t.Helper()
+	e := newEnv(t)
+	dir := t.TempDir()
+	st, err := store.Open(dir, e.clk.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	e.st = st
+	se := &senv{env: e, dir: dir, rec: &recorder{}, log: &countLog{counts: map[string]int{}}, ended: make(chan uint32, 64)}
+	cfg := ServeConfig{
+		Handshake: e.cfg,
+		Store:     st,
+		Rooms:     rooms.Config{Expiry: 24 * time.Hour},
+		Tcp:       TcpLimits{Idle: 48 * time.Hour, PingAfter: 24 * time.Hour, WriteStall: 7 * time.Second},
+		Log:       se.log,
+	}
+	if mod != nil {
+		mod(&cfg)
+	}
+	srv, err := NewServer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.hookEnded = func(n uint32) { se.ended <- n }
+	srv.SetEndpoint(func(n uint32) (netip.AddrPort, bool) {
+		v, ok := se.eps.Load(n)
+		if !ok {
+			return netip.AddrPort{}, false
+		}
+		return v.(netip.AddrPort), true
+	})
+	se.srv = srv
+	se.ln = &pipeListener{ch: make(chan net.Conn), done: make(chan struct{})}
+	go srv.Serve(se.ln)
+	t.Cleanup(func() { se.ln.Close(); srv.Close() })
+	return se
+}
+
+// dial hands the server a new pipe and returns the client end and the server end.
+func (se *senv) dial(name string) (net.Conn, *recConn) {
+	se.port++
+	return se.dialFrom(name, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 40000 + se.port})
+}
+
+func (se *senv) dialFrom(name string, remote net.Addr) (net.Conn, *recConn) {
+	cEnd, sEnd := net.Pipe()
+	rc := &recConn{Conn: sEnd, name: name, rec: se.rec, closed: make(chan struct{}), remote: remote}
+	se.ln.ch <- rc
+	se.t.Cleanup(func() { cEnd.Close() })
+	return cEnd, rc
+}
+
+// sclient is a signed-in test client whose frames are read by a goroutine.
+type sclient struct {
+	*client
+	w      wire.Welcome
+	srvEnd *recConn
+	frames chan wire.Frame
+	rerr   chan error
+}
+
+type signOpt struct {
+	player  ed25519.PrivateKey // nil: the seed's own key
+	hasFp   uint8
+	fp      [32]byte
+	noReads bool     // do not start the reader goroutine
+	remote  net.Addr // nil: 127.0.0.1 with a new port (se.dial)
+	build   string   // "": buildServed
+}
+
+func (se *senv) signIn(name string, seed byte, o signOpt) *sclient {
+	se.t.Helper()
+	var conn net.Conn
+	var rc *recConn
+	if o.remote != nil {
+		conn, rc = se.dialFrom(name, o.remote)
+	} else {
+		conn, rc = se.dial(name)
+	}
+	c := newClient(se.t, conn, seed)
+	if o.player != nil {
+		c.player = o.player
+	}
+	build := buildServed
+	if o.build != "" {
+		build = o.build
+	}
+	c.sendHello(1, build)
+	c.readChallenge(se.srvPub)
+	c.sendSignin(signinOpt{name: name, hasFp: o.hasFp, fp: o.fp})
+	sc := &sclient{client: c, w: c.readWelcome(), srvEnd: rc, frames: make(chan wire.Frame, 512), rerr: make(chan error, 1)}
+	// The client holds WELCOME before the server's goroutine has stopped the
+	// handshake timer and registered the session: wait for the registration
+	// (the ticket is set after both), or a clock move could fire that timer.
+	se.waitFor("the session's registration", func() bool {
+		tk, ok := se.srv.Ticket(sc.w.Number)
+		return ok && tk == sc.w.UdpTicket
+	})
+	if !o.noReads {
+		sc.startReading()
+	}
+	return sc
+}
+
+// waitFor polls cond (a sync point with the server's goroutines, not a clock).
+func (se *senv) waitFor(what string, cond func() bool) {
+	se.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			se.t.Fatalf("not reached within 5 s: %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// settle waits until exactly n frame writes are in progress: a write the
+// client has read may not yet have stopped its stall timer.
+func (se *senv) settle(n int64) {
+	se.t.Helper()
+	se.waitFor("writes settled", func() bool { return se.srv.writing.Load() == n })
+}
+
+// advance moves the clock once no write is in progress.
+func (se *senv) advance(d time.Duration) {
+	se.t.Helper()
+	se.settle(0)
+	se.clk.Advance(d)
+}
+
+func (c *sclient) startReading() {
+	go func() {
+		for {
+			f, err := wire.ReadFrame(c.conn, c.key[:], wire.DirServer, c.recvSeq+1)
+			if err != nil {
+				c.rerr <- err
+				close(c.frames)
+				return
+			}
+			c.recvSeq++
+			c.frames <- f
+		}
+	}()
+}
+
+// send writes one request and returns its seq.
+func (c *sclient) send(typ uint8, body []byte) uint32 {
+	c.t.Helper()
+	c.sendSeq++
+	if err := wire.WriteFrame(c.conn, c.key[:], wire.DirClient, wire.Frame{Type: typ, Seq: c.sendSeq, Body: body}); err != nil {
+		c.t.Fatalf("write type %d: %v", typ, err)
+	}
+	return c.sendSeq
+}
+
+// next returns the next frame (the 5 s real-time bound only stops a hung test).
+func (c *sclient) next() wire.Frame {
+	c.t.Helper()
+	select {
+	case f, ok := <-c.frames:
+		if !ok {
+			c.t.Fatalf("connection closed (%v), want a frame", <-c.rerr)
+		}
+		return f
+	case <-time.After(5 * time.Second):
+		c.t.Fatalf("no frame within 5 s")
+	}
+	return wire.Frame{}
+}
+
+func (c *sclient) expect(typ uint8) wire.Frame {
+	c.t.Helper()
+	f := c.next()
+	if f.Type != typ {
+		c.t.Fatalf("got frame type %d, want %d", f.Type, typ)
+	}
+	return f
+}
+
+// sentinel sends a PING and requires the very next frame to be its PONG:
+// nothing else was queued for this client before it.
+func (c *sclient) sentinel(what string) {
+	c.t.Helper()
+	seq := c.send(wire.TypePing, nil)
+	f := c.next()
+	if f.Type != wire.TypePong {
+		c.t.Fatalf("%s: got frame type %d before the sentinel PONG", what, f.Type)
+	}
+	if p, _ := wire.UnmarshalPong(f.Body); p.Req != seq {
+		c.t.Fatalf("%s: PONG req %d, want %d", what, p.Req, seq)
+	}
+}
+
+// wantClosedNoFrame requires the connection to end with no further frame.
+func (c *sclient) wantClosedNoFrame(what string) {
+	c.t.Helper()
+	select {
+	case f, ok := <-c.frames:
+		if ok {
+			c.t.Fatalf("%s: got frame type %d, want the connection closed with nothing sent", what, f.Type)
+		}
+	case <-time.After(5 * time.Second):
+		c.t.Fatalf("%s: connection still open after 5 s", what)
+	}
+}
+
+func ack(t *testing.T, f wire.Frame, req uint32) uint8 {
+	t.Helper()
+	if f.Type != wire.TypeAck {
+		t.Fatalf("got frame type %d, want ACK", f.Type)
+	}
+	a, err := wire.UnmarshalAck(f.Body)
+	if err != nil || a.Req != req {
+		t.Fatalf("ACK %+v %v, want req %d", a, err, req)
+	}
+	return a.Status
+}
+
+func members(t *testing.T, f wire.Frame) wire.Members {
+	t.Helper()
+	if f.Type != wire.TypeMembers {
+		t.Fatalf("got frame type %d, want MEMBERS", f.Type)
+	}
+	m, err := wire.UnmarshalMembers(f.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+var sidA = [8]byte{'S', 'I', 'D', 'A', 1, 2, 3, 4}
+
+// create makes a room hosted by c and returns its token (after MEMBERS and ROOM_CREATED).
+func (c *sclient) create(sid [8]byte) [16]byte {
+	c.t.Helper()
+	seq := c.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 2, Record: []byte("rec"), Qos: []byte("qos")}.Marshal())
+	members(c.t, c.next())
+	f := c.expect(wire.TypeRoomCreated)
+	rc, _ := wire.UnmarshalRoomCreated(f.Body)
+	if rc.Req != seq || rc.Status != 0 {
+		c.t.Fatalf("ROOM_CREATED %+v, want req %d status 0", rc, seq)
+	}
+	return rc.Token
+}
+
+// join joins sid and returns ROOM_JOINED (MEMBERS read first when status 0).
+func (c *sclient) join(sid [8]byte) wire.RoomJoined {
+	c.t.Helper()
+	seq := c.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+	f := c.next()
+	if f.Type == wire.TypeMembers {
+		f = c.next()
+	}
+	if f.Type != wire.TypeRoomJoined {
+		c.t.Fatalf("got frame type %d, want ROOM_JOINED", f.Type)
+	}
+	rj, _ := wire.UnmarshalRoomJoined(f.Body)
+	if rj.Req != seq {
+		c.t.Fatalf("ROOM_JOINED req %d, want %d", rj.Req, seq)
+	}
+	return rj
+}
+
+func i32prop(id uint16, op uint8, v int32) wire.Prop {
+	p := wire.Prop{PropId: id, Op: op, Type: 1}
+	binary.LittleEndian.PutUint32(p.Raw[:4], uint32(v))
+	return p
+}
+
+func statsWrite(id byte, xuid uint64, v int32) []byte {
+	return wire.StatsWrite{WriteId: [16]byte{id}, Xuid: xuid,
+		Views: []wire.View{{ViewId: 7, Props: []wire.Prop{i32prop(3, 0, v)}}}}.Marshal()
+}
+
+// ---- the tests ------------------------------------------------------------------
+
+// Every WIRE.md W1 request through a signed-in session returns the reply type
+// the table names, carrying the request's seq.
+func TestServeEveryRequestType(t *testing.T) {
+	se := newServeEnv(t, nil)
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+
+	// 40 RTT_REPORT: no reply (the next frame is the sentinel's PONG); 41 PING -> 42 PONG.
+	a.send(wire.TypeRttReport, wire.RttReport{ServerRttMs: 33}.Marshal())
+	a.sentinel("RTT_REPORT")
+
+	// 10 -> 11 (after MEMBERS).
+	tok := a.create(sidA)
+	if tok == ([16]byte{}) {
+		t.Fatalf("ROOM_CREATED token is zero")
+	}
+	// 12 -> 13: host_rtt_ms is A's report, filled the server's count, total public + private.
+	seq := b.send(wire.TypeRoomSearch, wire.RoomSearch{Max: 25}.Marshal())
+	f := b.expect(wire.TypeRoomList)
+	rl, _ := wire.UnmarshalRoomList(f.Body)
+	if rl.Req != seq || len(rl.Rooms) != 1 {
+		t.Fatalf("ROOM_LIST %+v, want req %d and one room", rl, seq)
+	}
+	if r := rl.Rooms[0]; r.Sid != sidA || r.HostNumber != a.w.Number || r.Filled != 1 || r.Total != 2 || r.HostRttMs != 33 ||
+		r.Verdict != rooms.VerdictDiffer || string(r.Record) != "rec" || string(r.Qos) != "qos" {
+		t.Fatalf("ROOM_LIST entry %+v", r)
+	}
+	// 14 -> 15 (MEMBERS first).
+	if rj := b.join(sidA); rj.Status != 0 || rj.Token != tok {
+		t.Fatalf("ROOM_JOINED %+v, want status 0 and the room's token", rj)
+	}
+	if m := members(t, a.next()); len(m.Members) != 2 {
+		t.Fatalf("host MEMBERS after the join holds %d members", len(m.Members))
+	}
+	// 20, 18, 19 -> 9.
+	seq = a.send(wire.TypeRoomHeartbeat, wire.RoomHeartbeat{Sid: sidA, Filled: 2}.Marshal())
+	if st := ack(t, a.next(), seq); st != 0 {
+		t.Fatalf("HEARTBEAT status %d", st)
+	}
+	seq = a.send(wire.TypeRoomStart, wire.RoomStart{Sid: sidA}.Marshal())
+	if st := ack(t, a.next(), seq); st != 0 {
+		t.Fatalf("START status %d", st)
+	}
+	seq = b.send(wire.TypeRoomEnd, wire.RoomEnd{Sid: sidA}.Marshal())
+	if st := ack(t, b.next(), seq); st != rooms.StatusNotHost {
+		t.Fatalf("END by the joiner: status %d, want 6", st)
+	}
+	seq = a.send(wire.TypeRoomEnd, wire.RoomEnd{Sid: sidA}.Marshal())
+	if st := ack(t, a.next(), seq); st != 0 {
+		t.Fatalf("END status %d", st)
+	}
+	// 30 -> 9, 31 -> 32, 33 -> 34.
+	seq = b.send(wire.TypeStatsWrite, statsWrite(1, b.w.Xuid, 1234))
+	if st := ack(t, b.next(), seq); st != 0 {
+		t.Fatalf("STATS_WRITE own xuid: status %d", st)
+	}
+	seq = a.send(wire.TypeStatsRead, wire.StatsRead{Xuid: b.w.Xuid, ViewIds: []uint32{7}}.Marshal())
+	f = a.expect(wire.TypeStats)
+	sv, _ := wire.UnmarshalStats(f.Body)
+	if sv.Req != seq || len(sv.Views) != 1 || len(sv.Views[0].Props) != 1 || sv.Views[0].Props[0] != i32prop(3, 0, 1234) {
+		t.Fatalf("STATS %+v", sv)
+	}
+	seq = a.send(wire.TypeBoardRead, wire.BoardRead{ViewId: 7, RatingProp: 3, Rows: 10}.Marshal())
+	f = a.expect(wire.TypeBoard)
+	bd, _ := wire.UnmarshalBoard(f.Body)
+	if bd.Req != seq || bd.Page.Total != 1 || len(bd.Page.Rows) != 1 || bd.Page.Rows[0].Xuid != b.w.Xuid {
+		t.Fatalf("BOARD %+v", bd)
+	}
+	// 16 -> 9 (the joiner leaves; the host gets MEMBERS of one), 17 -> 9.
+	seq = b.send(wire.TypeRoomLeave, wire.RoomLeave{Sid: sidA}.Marshal())
+	if st := ack(t, b.next(), seq); st != 0 {
+		t.Fatalf("LEAVE status %d", st)
+	}
+	if m := members(t, a.next()); len(m.Members) != 1 {
+		t.Fatalf("host MEMBERS after the leave holds %d members", len(m.Members))
+	}
+	seq = a.send(wire.TypeRoomDelete, wire.RoomDelete{Sid: sidA}.Marshal())
+	if st := ack(t, a.next(), seq); st != 0 {
+		t.Fatalf("DELETE status %d", st)
+	}
+	a.sentinel("after DELETE")
+	b.sentinel("after DELETE")
+}
+
+// ROOM_DELETE by the host sends ROOM_GONE (reason 2) to the other members.
+func TestDeleteSendsRoomGone(t *testing.T) {
+	se := newServeEnv(t, nil)
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	a.create(sidA)
+	b.join(sidA)
+	members(t, a.next())
+	seq := a.send(wire.TypeRoomDelete, wire.RoomDelete{Sid: sidA}.Marshal())
+	if st := ack(t, a.next(), seq); st != 0 {
+		t.Fatalf("DELETE status %d", st)
+	}
+	g, err := wire.UnmarshalRoomGone(b.expect(wire.TypeRoomGone).Body)
+	if err != nil || g.Sid != sidA || g.Reason != rooms.ReasonDeleted {
+		t.Fatalf("ROOM_GONE %+v %v", g, err)
+	}
+}
+
+// A STATS_WRITE naming the opponent's xuid is refused whole (status 2) even
+// while both are in one room; the same write with the writer's own xuid is
+// applied (the two differ only in xuid, so only the xuid rule can refuse).
+func TestStatsWriteOpponentXuidRefused(t *testing.T) {
+	se := newServeEnv(t, nil)
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	a.create(sidA)
+	b.join(sidA)
+	members(t, a.next())
+	seq := b.send(wire.TypeStatsWrite, statsWrite(1, a.w.Xuid, 99))
+	if st := ack(t, b.next(), seq); st != 2 {
+		t.Fatalf("STATS_WRITE naming the opponent: status %d, want 2", st)
+	}
+	views, err := se.st.ReadViews(a.w.Xuid, []uint32{7})
+	if err != nil || len(views) != 1 || len(views[0].Props) != 0 {
+		t.Fatalf("the opponent's view after the refused write: %+v %v, want no row", views, err)
+	}
+	seq = b.send(wire.TypeStatsWrite, statsWrite(2, b.w.Xuid, 99))
+	if st := ack(t, b.next(), seq); st != 0 {
+		t.Fatalf("the same write with the own xuid: status %d, want 0", st)
+	}
+}
+
+// Requests over the connection's rate (50/s, burst 100) get ACK 7 carrying
+// the request's seq; a token refills at the rate.
+func TestRequestRateAck7(t *testing.T) {
+	se := newServeEnv(t, nil)
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	for i := 1; i <= 100; i++ { // the burst: the 100th is still answered
+		seq := a.send(wire.TypePing, nil)
+		f := a.next()
+		if f.Type != wire.TypePong {
+			t.Fatalf("request %d of the burst: got type %d, want PONG", i, f.Type)
+		}
+		if p, _ := wire.UnmarshalPong(f.Body); p.Req != seq {
+			t.Fatalf("PONG req %d, want %d", p.Req, seq)
+		}
+	}
+	seq := a.send(wire.TypePing, nil) // the 101st within the same instant
+	if st := ack(t, a.next(), seq); st != StatusRate {
+		t.Fatalf("101st request: ACK status %d, want 7", st)
+	}
+	seq = a.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sidA}.Marshal())
+	if st := ack(t, a.next(), seq); st != StatusRate {
+		t.Fatalf("a ROOM_JOIN over the rate: ACK status %d, want 7 (an ACK, not ROOM_JOINED)", st)
+	}
+	se.advance(20 * time.Millisecond) // one token at 50 a second
+	a.sentinel("after one refill")
+	seq = a.send(wire.TypePing, nil)
+	if st := ack(t, a.next(), seq); st != StatusRate {
+		t.Fatalf("second request after one refill: ACK status %d, want 7", st)
+	}
+	if n := se.log.get("tcp_rate_limited"); n != 3 {
+		t.Errorf("tcp_rate_limited = %d, want 3", n)
+	}
+}
+
+// A successful ROOM_JOIN: on the joiner's connection MEMBERS comes before
+// ROOM_JOINED, and the host's MEMBERS write has returned before the joiner's
+// ROOM_JOINED write starts. The host's MEMBERS write is held until either the
+// joiner's ROOM_JOINED write starts (only wrong code gets there) or 300 ms of
+// real time pass (right code always waits that long, then goes on).
+func TestJoinMembersBeforeJoined(t *testing.T) {
+	se := newServeEnv(t, nil)
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	a.create(sidA)
+
+	release := make(chan struct{})
+	var once sync.Once
+	var byJoined atomic.Bool
+	hostHold := func(typ uint8) {
+		if typ == wire.TypeMembers {
+			select {
+			case <-release:
+			case <-time.After(300 * time.Millisecond):
+				once.Do(func() { close(release) })
+			}
+		}
+	}
+	joinerHold := func(typ uint8) {
+		if typ == wire.TypeRoomJoined {
+			once.Do(func() { byJoined.Store(true); close(release) })
+		}
+	}
+	a.srvEnd.hold.Store(&hostHold)
+	b.srvEnd.hold.Store(&joinerHold)
+	mark := se.rec.mark()
+
+	b.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sidA}.Marshal())
+	if m := members(t, b.next()); len(m.Members) != 2 {
+		t.Fatalf("joiner's MEMBERS holds %d", len(m.Members))
+	}
+	b.expect(wire.TypeRoomJoined)
+	if m := members(t, a.next()); len(m.Members) != 2 {
+		t.Fatalf("host's MEMBERS holds %d", len(m.Members))
+	}
+	hostEnd := se.rec.index(mark, "KASUMI", wire.TypeMembers, true)
+	joinerMembers := se.rec.index(mark, "HAYATE", wire.TypeMembers, false)
+	joinedStart := se.rec.index(mark, "HAYATE", wire.TypeRoomJoined, false)
+	if hostEnd < 0 || joinerMembers < 0 || joinedStart < 0 {
+		t.Fatalf("events missing: host MEMBERS end %d, joiner MEMBERS %d, ROOM_JOINED %d", hostEnd, joinerMembers, joinedStart)
+	}
+	if !(joinerMembers < joinedStart) {
+		t.Errorf("joiner: ROOM_JOINED (event %d) before MEMBERS (event %d)", joinedStart, joinerMembers)
+	}
+	if !(hostEnd < joinedStart) || byJoined.Load() {
+		t.Errorf("the joiner's ROOM_JOINED write started (event %d) before the host's MEMBERS write returned (event %d)", joinedStart, hostEnd)
+	}
+}
+
+// debug_delay_ms 3000 with a data_dir under np_runs: ROOM_CREATED and ROOM_LIST
+// leave no earlier than 3000 ms of the injected clock; ROOM_JOIN is not held.
+func TestDebugDelay(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "np_runs", "ro", "run1")
+	se := newServeEnv(t, func(c *ServeConfig) { c.DebugDelay = 3000 * time.Millisecond; c.DataDir = dataDir })
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+
+	seq := a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sidA, PublicSlots: 2}.Marshal())
+	members(t, a.next()) // the room's MEMBERS is not held
+	a.sentinel("create at +0 ms")
+	se.advance(2999 * time.Millisecond)
+	a.sentinel("create at +2999 ms")
+	se.advance(time.Millisecond)
+	f := a.expect(wire.TypeRoomCreated)
+	if rc, _ := wire.UnmarshalRoomCreated(f.Body); rc.Req != seq || rc.Status != 0 {
+		t.Fatalf("held ROOM_CREATED %+v", rc)
+	}
+
+	seq = b.send(wire.TypeRoomSearch, wire.RoomSearch{Max: 5}.Marshal())
+	b.sentinel("search at +0 ms")
+	se.advance(2999 * time.Millisecond)
+	b.sentinel("search at +2999 ms")
+	se.advance(time.Millisecond)
+	f = b.expect(wire.TypeRoomList)
+	if rl, _ := wire.UnmarshalRoomList(f.Body); rl.Req != seq || len(rl.Rooms) != 1 {
+		t.Fatalf("held ROOM_LIST %+v", rl)
+	}
+
+	if rj := b.join(sidA); rj.Status != 0 { // no clock moved: not held
+		t.Fatalf("ROOM_JOINED %+v", rj)
+	}
+}
+
+// The same delay with a data_dir elsewhere, or under np_runs_old, stops the start.
+func TestDebugDelayRefusedOutsideNpRuns(t *testing.T) {
+	base := t.TempDir()
+	for _, dir := range []string{filepath.Join(base, "elsewhere", "data"), filepath.Join(base, "np_runs_old", "data"),
+		filepath.Join(base, "xnp_runs", "data")} {
+		e := newEnv(t)
+		_, err := NewServer(ServeConfig{Handshake: e.cfg, Store: e.st, DebugDelay: 3 * time.Second, DataDir: dir})
+		if err == nil || !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "debug_delay_ms") || !strings.Contains(err.Error(), "np_runs") {
+			t.Errorf("data_dir %s: NewServer error %v, want a debug_delay_ms refusal", dir, err)
+		}
+	}
+	e := newEnv(t)
+	if _, err := NewServer(ServeConfig{Handshake: e.cfg, Store: e.st, DebugDelay: 3 * time.Second, DataDir: filepath.Join(base, "np_runs", "d")}); err != nil {
+		t.Errorf("data_dir under np_runs: %v", err)
+	}
+	if _, err := NewServer(ServeConfig{Handshake: e.cfg, Store: e.st, DataDir: filepath.Join(base, "elsewhere")}); err != nil {
+		t.Errorf("no delay, data_dir elsewhere: %v", err)
+	}
+}
+
+// A bug in a request handler (an injected panic) closes that connection and
+// counts an error; the server and the other connections go on (ledger R7).
+func TestHandlerPanicClosesOnlyItsConnection(t *testing.T) {
+	se := newServeEnv(t, nil)
+	se.srv.hookDispatch = func(typ uint8) {
+		if typ == wire.TypeRoomStart {
+			panic("injected handler bug")
+		}
+	}
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	a.send(wire.TypeRoomStart, wire.RoomStart{Sid: sidA}.Marshal())
+	a.wantClosedNoFrame("after the panic")
+	if n := <-se.ended; n != a.w.Number {
+		t.Fatalf("ended number %d, want A's %d", n, a.w.Number)
+	}
+	if se.log.get("panics") != 1 {
+		t.Errorf("panics counted %d, want 1", se.log.get("panics"))
+	}
+	se.log.mu.Lock()
+	errs := strings.Join(se.log.errs, "\n")
+	se.log.mu.Unlock()
+	if !strings.Contains(errs, "injected handler bug") {
+		t.Errorf("logged errors %q do not name the panic", errs)
+	}
+	b.sentinel("B after A's panic")
+	c := se.signIn("HITOMI", 0x30, signOpt{})
+	c.sentinel("a new sign-in after the panic")
+}
+
+// waitTimer waits until the fake clock holds a live timer due at at.
+func (c *fakeClock) waitTimer(t *testing.T, at time.Time) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		for _, ft := range c.timers {
+			if !ft.stopped && !ft.fired && ft.at.Equal(at) {
+				c.mu.Unlock()
+				return
+			}
+		}
+		c.mu.Unlock()
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("no timer due at %v within 5 s", at)
+}
+
+// A client that never reads: the server's write stalls and the connection is
+// closed when the write has taken WriteStall (7 s here) of the server's clock,
+// not before (ledger R16). An older session's REPLACED write, stuck behind the
+// stalled write, ends with the same close, and the newer session works.
+func TestStalledWriteClosesConnection(t *testing.T) {
+	se := newServeEnv(t, nil)
+	a := se.signIn("KASUMI", 0x10, signOpt{noReads: true})
+	a.send(wire.TypePing, nil) // its PONG write blocks: nobody reads the pipe
+	se.clk.waitTimer(t, se.clk.Now().Add(7*time.Second))
+
+	// The same key signs in again; Handshake's REPLACED for A waits behind the stalled write.
+	a2 := se.signIn("KASUMI", 0x11, signOpt{player: a.player})
+	if a2.w.Number != a.w.Number {
+		t.Fatalf("re-sign-in got number %d, want %d", a2.w.Number, a.w.Number)
+	}
+	a2.sentinel("the newer session while the older one stalls")
+
+	se.settle(1) // only A's stalled write is in progress
+	se.clk.Advance(7*time.Second - time.Nanosecond)
+	if a.srvEnd.isClosed() {
+		t.Fatalf("closed before the write had stalled for 7 s")
+	}
+	se.clk.Advance(time.Nanosecond)
+	if !a.srvEnd.isClosed() {
+		t.Fatalf("not closed when the write had stalled for 7 s")
+	}
+	if n := <-se.ended; n != a.w.Number {
+		t.Fatalf("ended number %d", n)
+	}
+	if se.log.get("tcp_write_stalls") != 1 {
+		t.Errorf("tcp_write_stalls = %d, want 1", se.log.get("tcp_write_stalls"))
+	}
+	a2.sentinel("the newer session after the older one closed")
+}
+
+// R25: a joiner whose connection drops and who signs in again within 30 s
+// keeps its room; one who does not is dropped at 30 s; a REPLACED joiner is
+// dropped at once. The host sees each drop as a MEMBERS of one.
+func TestJoinerGrace(t *testing.T) {
+	se := newServeEnv(t, nil)
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	a.create(sidA)
+	b.join(sidA)
+	members(t, a.next())
+
+	// Lost, back within 30 s: still in the room (a ROOM_JOIN answers 5), and
+	// the first loss's timer, firing after the return, drops nobody.
+	b.conn.Close()
+	<-se.ended
+	se.advance(29 * time.Second)
+	b2 := se.signIn("HAYATE", 0x21, signOpt{player: b.player})
+	if rj := b2.join(sidA); rj.Status != rooms.StatusInRoom {
+		t.Fatalf("back within 30 s: ROOM_JOIN status %d, want 5 (still in the room)", rj.Status)
+	}
+	se.advance(2 * time.Second)
+	a.sentinel("host after the first loss's timer")
+	if rj := b2.join(sidA); rj.Status != rooms.StatusInRoom {
+		t.Fatalf("after the first timer: ROOM_JOIN status %d, want 5", rj.Status)
+	}
+
+	// Lost, back after 10 s, lost again 5 s later: the first loss's timer (at
+	// 30 s) finds the player gone again but must not drop it; the grace runs
+	// from the second loss, so the drop comes 30 s after it, not before.
+	b2.conn.Close()
+	<-se.ended
+	se.advance(10 * time.Second)
+	bx := se.signIn("HAYATE", 0x24, signOpt{player: b.player})
+	se.advance(5 * time.Second)
+	bx.conn.Close()
+	<-se.ended
+	se.advance(15 * time.Second)
+	a.sentinel("host when the first loss's timer fires during the second loss")
+	se.advance(15*time.Second - time.Millisecond)
+	a.sentinel("host at 30 s minus 1 ms after the second loss")
+	se.advance(time.Millisecond)
+	if m := members(t, a.next()); len(m.Members) != 1 {
+		t.Fatalf("host MEMBERS after the drop holds %d, want 1", len(m.Members))
+	}
+	b3 := se.signIn("HAYATE", 0x22, signOpt{player: b.player})
+	if rj := b3.join(sidA); rj.Status != 0 {
+		t.Fatalf("re-join after the drop: status %d, want 0", rj.Status)
+	}
+	members(t, a.next())
+
+	// REPLACED: dropped at once, no clock moved.
+	b4 := se.signIn("HAYATE", 0x23, signOpt{player: b.player})
+	if f := b3.next(); f.Type != wire.TypeReplaced {
+		t.Fatalf("older session got type %d, want REPLACED", f.Type)
+	}
+	if m := members(t, a.next()); len(m.Members) != 1 {
+		t.Fatalf("host MEMBERS after the replacement holds %d, want 1", len(m.Members))
+	}
+	if rj := b4.join(sidA); rj.Status != 0 {
+		t.Fatalf("the newer session's ROOM_JOIN: status %d, want 0", rj.Status)
+	}
+}
+
+// R27, R30, R31: a STATS_WRITE whose save fails gets no ACK and the
+// connection closes; a decided refusal still gets status 2 while the store
+// cannot save; a closed store's STATS_READ and BOARD_READ close with no reply.
+func TestStoreErrorsCloseWithoutReply(t *testing.T) {
+	se := newServeEnv(t, nil)
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	c := se.signIn("HITOMI", 0x30, signOpt{})
+	seq := a.send(wire.TypeStatsWrite, statsWrite(1, a.w.Xuid, 5))
+	if st := ack(t, a.next(), seq); st != 0 {
+		t.Fatalf("control write: status %d", st)
+	}
+	// A directory where the save's temporary file goes: every save now fails.
+	if err := os.Mkdir(filepath.Join(se.dir, "players.json.tmp"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	seq = a.send(wire.TypeStatsWrite, statsWrite(2, b.w.Xuid, 5))
+	if st := ack(t, a.next(), seq); st != 2 {
+		t.Fatalf("refused write while saves fail: status %d, want 2", st)
+	}
+	a.send(wire.TypeStatsWrite, statsWrite(3, a.w.Xuid, 6))
+	a.wantClosedNoFrame("write whose save failed")
+	if se.log.get("stats_write_errors") != 1 {
+		t.Errorf("stats_write_errors = %d, want 1", se.log.get("stats_write_errors"))
+	}
+	if v, _ := se.st.ReadViews(a.w.Xuid, []uint32{7}); len(v) != 1 || len(v[0].Props) != 1 || v[0].Props[0] != i32prop(3, 0, 5) {
+		t.Errorf("after the failed save the stored view is %+v, want the control's value 5", v)
+	}
+
+	se.st.Close()
+	b.send(wire.TypeStatsRead, wire.StatsRead{Xuid: a.w.Xuid, ViewIds: []uint32{7}}.Marshal())
+	b.wantClosedNoFrame("STATS_READ on a closed store")
+	c.send(wire.TypeBoardRead, wire.BoardRead{ViewId: 7, RatingProp: 3, Rows: 1}.Marshal())
+	c.wantClosedNoFrame("BOARD_READ on a closed store")
+}
+
+// R21/R26: a snapshot not above the last Version sent for its sid is dropped;
+// a removal shares its Version among the room's members; a ROOM_JOIN whose
+// Version is below a removal already sent answers 3. R49: EndpointChanged
+// re-sends the last snapshot with the endpoints read now, at the same Version.
+func TestVersionRulesAndEndpointResend(t *testing.T) {
+	se := newServeEnv(t, nil)
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	sid := [8]byte{'V', 'E', 'R'}
+	mk := func(v uint64, n int) rooms.Snapshot {
+		s := rooms.Snapshot{Sid: sid, Token: [16]byte{9}, Verdict: 2, Version: v}
+		for i, c := range []*sclient{a, b}[:n] {
+			s.Members = append(s.Members, rooms.RoomMember{Member: rooms.Member{Number: c.w.Number, Xuid: c.w.Xuid, Name: "N"}, Host: i == 0})
+		}
+		return s
+	}
+	// A real room under that sid (table Versions 1 and 2), so EndpointChanged,
+	// which asks the table for the number's room, finds it; the snapshots
+	// below are fed with Versions above the table's.
+	a.create(sid)
+	b.join(sid)
+	members(t, a.next())
+	se.srv.onSnapshot(mk(10, 2))
+	members(t, a.next())
+	members(t, b.next())
+	se.srv.onSnapshot(mk(9, 1))  // older
+	se.srv.onSnapshot(mk(10, 1)) // not above
+	a.sentinel("stale snapshots")
+	b.sentinel("stale snapshots")
+
+	// EndpointChanged: the same list again, A's endpoint read now, Version unchanged.
+	se.eps.Store(a.w.Number, netip.MustParseAddrPort("10.1.2.3:4567"))
+	se.srv.EndpointChanged(a.w.Number)
+	for _, c := range []*sclient{a, b} {
+		m := members(t, c.next())
+		if len(m.Members) != 2 || m.Members[0].Ip != [4]byte{10, 1, 2, 3} || m.Members[0].Port != 4567 ||
+			m.Members[1].Ip != [4]byte{} || m.Members[1].Port != 0 {
+			t.Fatalf("re-sent MEMBERS %+v", m.Members)
+		}
+	}
+	se.srv.mu.Lock()
+	ver := se.srv.sent[sid].ver
+	se.srv.mu.Unlock()
+	if ver != 10 {
+		t.Fatalf("EndpointChanged moved the sid's Version to %d", ver)
+	}
+	se.srv.onSnapshot(mk(10, 2)) // still not above
+	a.sentinel("same Version after the re-send")
+
+	// A removal at 12 for both members; a snapshot at 11 is then older.
+	se.srv.onGone([]rooms.Gone{{Number: a.w.Number, Sid: sid, Reason: 1, Version: 12}, {Number: b.w.Number, Sid: sid, Reason: 1, Version: 12}})
+	a.expect(wire.TypeRoomGone)
+	b.expect(wire.TypeRoomGone)
+	se.srv.onSnapshot(mk(11, 2))
+	a.sentinel("snapshot older than the removal")
+	se.srv.EndpointChanged(a.w.Number) // the room's removal was sent: nothing to re-send
+	a.sentinel("EndpointChanged after the removal")
+	b.sentinel("EndpointChanged after the removal")
+
+	// The host deletes the table's room: its removal (table Version 3) is older
+	// than the 12 already sent, so B is not told again.
+	seq := a.send(wire.TypeRoomDelete, wire.RoomDelete{Sid: sid}.Marshal())
+	if st := ack(t, a.next(), seq); st != 0 {
+		t.Fatalf("delete: status %d", st)
+	}
+	b.sentinel("a removal older than the one sent")
+
+	// R26 through a real join: A's new room is at table Version 4; a removal at
+	// Version 100 already sent for that sid makes B's Join (Version 5) a 3.
+	tok := a.create(sidA)
+	se.srv.onGone([]rooms.Gone{{Number: 0, Sid: sidA, Reason: 1, Version: 100}})
+	rj := b.join(sidA)
+	if rj.Status != rooms.StatusNoRoom || rj.Token != ([16]byte{}) {
+		t.Fatalf("join overtaken by a removal: %+v, want status 3 and a zero token (token was %x)", rj, tok)
+	}
+}
+
+// The UDP side's Ticket is the current session's udp_ticket: a newer session
+// of the key replaces it, and a session's end removes it.
+func TestTicketBinding(t *testing.T) {
+	se := newServeEnv(t, nil)
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	if tk, ok := se.srv.Ticket(a.w.Number); !ok || tk != a.w.UdpTicket {
+		t.Fatalf("Ticket = %x %v, want WELCOME's %x", tk, ok, a.w.UdpTicket)
+	}
+	a2 := se.signIn("KASUMI", 0x11, signOpt{player: a.player})
+	if a2.w.UdpTicket == a.w.UdpTicket {
+		t.Fatalf("the newer session has the same ticket")
+	}
+	<-se.ended // the replaced session's end
+	if tk, ok := se.srv.Ticket(a.w.Number); !ok || tk != a2.w.UdpTicket {
+		t.Fatalf("after REPLACED Ticket = %x %v, want the newer %x", tk, ok, a2.w.UdpTicket)
+	}
+	a2.conn.Close()
+	<-se.ended
+	if _, ok := se.srv.Ticket(a.w.Number); ok {
+		t.Fatalf("Ticket answers after the session ended")
+	}
+}
+
+// 20 s without a client frame: the server sends PING; 60 s: it closes, not before.
+func TestIdlePingThenClose(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) { c.Tcp.Idle = 60 * time.Second; c.Tcp.PingAfter = 20 * time.Second })
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	se.advance(20 * time.Second)
+	a.expect(wire.TypePing)
+	se.advance(40*time.Second - time.Millisecond)
+	if a.srvEnd.isClosed() {
+		t.Fatalf("closed before 60 s of silence")
+	}
+	se.advance(time.Millisecond)
+	a.wantClosedNoFrame("after 60 s of silence")
+	if se.log.get("tcp_idle_closed") != 1 {
+		t.Errorf("tcp_idle_closed = %d", se.log.get("tcp_idle_closed"))
+	}
+}
+
+// W4: 4 TCP connections per address; the 5th is closed before any byte.
+func TestConnectionsPerAddress(t *testing.T) {
+	se := newServeEnv(t, nil)
+	var ends []*recConn
+	for i := 0; i < 5; i++ {
+		_, rc := se.dialFrom("c", &net.TCPAddr{IP: net.IPv4(10, 0, 0, 9), Port: 1000 + i})
+		ends = append(ends, rc)
+	}
+	select {
+	case <-ends[4].closed:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the 5th connection from one address was not closed")
+	}
+	for i := 0; i < 4; i++ {
+		if ends[i].isClosed() {
+			t.Fatalf("connection %d of 4 closed", i+1)
+		}
+	}
+	if se.log.get("tcp_refused") != 1 {
+		t.Errorf("tcp_refused = %d", se.log.get("tcp_refused"))
+	}
+}
+
+// A room without a heartbeat for 15 s is removed by the server's expiry tick
+// and every member gets ROOM_GONE reason 1; at 14 s nothing happens.
+func TestExpirySendsRoomGone(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) { c.Rooms.Expiry = 15 * time.Second })
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	a.create(sidA)
+	b.join(sidA)
+	members(t, a.next())
+	se.advance(14 * time.Second)
+	a.sentinel("at 14 s")
+	se.advance(time.Second)
+	for _, c := range []*sclient{a, b} {
+		g, err := wire.UnmarshalRoomGone(c.expect(wire.TypeRoomGone).Body)
+		if err != nil || g.Sid != sidA || g.Reason != rooms.ReasonExpired {
+			t.Fatalf("ROOM_GONE %+v %v", g, err)
+		}
+	}
+}
+
+// ROOM_LIST is cut at the last room that fits one frame (ledger R7: checked
+// before Marshal): an entry with the largest record and qos is
+// 8+4+1+1+2+1+2+8192+2+4096 = 12309 bytes, so 5 + 5*12309 = 61550 fits the
+// 65514-byte body and a 6th (73859) does not.
+func TestRoomListCutToOneFrame(t *testing.T) {
+	se := newServeEnv(t, nil)
+	var big, small []rooms.Listing
+	for i := 0; i < 25; i++ {
+		big = append(big, rooms.Listing{Sid: [8]byte{byte(i)}, HostNumber: uint32(i + 1), Record: make([]byte, 8192), Qos: make([]byte, 4096)})
+		small = append(small, rooms.Listing{Sid: [8]byte{byte(i)}, HostNumber: uint32(i + 1), Record: []byte("r")})
+	}
+	rl := se.srv.roomList(1, big)
+	b, err := marshal(rl)
+	if len(rl.Rooms) != 5 || err != nil || len(b) != 61550 {
+		t.Fatalf("big rooms: %d kept, body %d bytes, %v; want 5 and 61550", len(rl.Rooms), len(b), err)
+	}
+	if rl := se.srv.roomList(1, small); len(rl.Rooms) != 25 {
+		t.Fatalf("small rooms: %d kept, want all 25", len(rl.Rooms))
+	}
+}
+
+// failRand reads crypto/rand until fail is set; then every read fails, so
+// rooms draws no token.
+type failRand struct{ fail atomic.Bool }
+
+func (f *failRand) Read(b []byte) (int, error) {
+	if f.fail.Load() {
+		return 0, errors.New("no randomness")
+	}
+	return rand.Read(b)
+}
+
+const buildTwo = "m1-two" // a second served build
+
+// Review S4 (deferred item R205 (2)): each refused ROOM_CREATE is counted as
+// room_create_refused_<cause> and each refused ROOM_JOIN as
+// room_join_refused_<status name>; successes count nothing. Every step
+// triggers one cause (the last create row three at once: the order is total,
+// per_addr, sid) and compares the whole set of room refusal counters, so a
+// refusal counted under another name shows. Counters carry no address.
+func TestRoomRefusalCounters(t *testing.T) {
+	fr := &failRand{}
+	se := newServeEnv(t, func(c *ServeConfig) {
+		c.Rooms.MaxRooms, c.Rooms.MaxPerAddr, c.Rooms.Rand = 3, 2, fr
+		c.Handshake.Builds = append(append([]Build(nil), c.Handshake.Builds...), Build{Id: buildTwo})
+	})
+	names := []string{
+		"room_create_refused_in_room", "room_create_refused_total", "room_create_refused_per_addr",
+		"room_create_refused_sid", "room_create_refused_token", "room_create_refused_draw",
+		"room_join_refused_in_room", "room_join_refused_build", "room_join_refused_no_room", "room_join_refused_full",
+	}
+	want := map[string]int{}
+	check := func(step string) {
+		t.Helper()
+		for _, n := range names {
+			if got := se.log.get(n); got != want[n] {
+				t.Fatalf("%s: %s = %d, want %d", step, n, got, want[n])
+			}
+		}
+		se.log.mu.Lock()
+		defer se.log.mu.Unlock()
+		for k := range se.log.counts {
+			if strings.HasPrefix(k, "room_") && strings.Contains(k, "_refused_") {
+				if _, known := want[k]; !known {
+					t.Fatalf("%s: unexpected counter %s = %d", step, k, se.log.counts[k])
+				}
+			}
+		}
+	}
+	for _, n := range names {
+		want[n] = 0
+	}
+	from := func(ip byte) signOpt { return signOpt{remote: &net.TCPAddr{IP: net.IPv4(10, 0, 0, ip), Port: 1000}} }
+	a := se.signIn("KASUMI", 0x10, signOpt{}) // a, b, c: 127.0.0.1
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	c := se.signIn("AYANE", 0x30, signOpt{})
+	d := se.signIn("RYU", 0x40, from(4))
+	e := se.signIn("LEI", 0x50, from(5))
+	f := se.signIn("TINA", 0x60, signOpt{remote: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 6), Port: 1000}, build: buildTwo})
+	check("signed in")
+
+	sidB := [8]byte{'S', 'I', 'D', 'B'}
+	sidC := [8]byte{'S', 'I', 'D', 'C'}
+	sidD := [8]byte{'S', 'I', 'D', 'D'}
+	sidE := [8]byte{'S', 'I', 'D', 'E'}
+	sidZ := [8]byte{'S', 'I', 'D', 'Z'} // never created
+	refuseCreate := func(cl *sclient, sid [8]byte, given *[16]byte, wantSt uint8, cause string) {
+		t.Helper()
+		m := wire.RoomCreate{Sid: sid, PublicSlots: 2, Record: []byte("rec"), Qos: []byte("qos")}
+		if given != nil {
+			m.HasToken, m.Token = 1, *given
+		}
+		seq := cl.send(wire.TypeRoomCreate, m.Marshal())
+		rc, err := wire.UnmarshalRoomCreated(cl.expect(wire.TypeRoomCreated).Body)
+		if err != nil || rc.Req != seq || rc.Status != wantSt {
+			t.Fatalf("create %s: ROOM_CREATED %+v %v, want req %d status %d", cause, rc, err, seq, wantSt)
+		}
+		want["room_create_refused_"+cause]++
+		check("create refused: " + cause)
+	}
+	refuseJoin := func(cl *sclient, sid [8]byte, wantSt uint8, name string) {
+		t.Helper()
+		if rj := cl.join(sid); rj.Status != wantSt {
+			t.Fatalf("join %s: status %d, want %d", name, rj.Status, wantSt)
+		}
+		want["room_join_refused_"+name]++
+		check("join refused: " + name)
+	}
+
+	tokA := a.create(sidA)
+	check("a creates A")
+	refuseCreate(a, sidB, nil, rooms.StatusInRoom, "in_room")
+	refuseCreate(b, sidA, nil, rooms.StatusRefused, "sid")
+	refuseCreate(b, sidB, &tokA, rooms.StatusRefused, "token")
+	fr.fail.Store(true)
+	refuseCreate(b, sidB, nil, rooms.StatusRefused, "draw")
+	fr.fail.Store(false)
+	b.create(sidB) // 127.0.0.1 now hosts 2
+	check("b creates B")
+	refuseCreate(c, sidC, nil, rooms.StatusRefused, "per_addr")
+	d.create(sidD) // 3 rooms
+	check("d creates D")
+	refuseCreate(e, sidE, nil, rooms.StatusRefused, "total")
+	refuseCreate(c, sidA, nil, rooms.StatusRefused, "total") // total, per_addr and sid all hold
+
+	refuseJoin(a, sidD, rooms.StatusInRoom, "in_room")
+	refuseJoin(f, sidD, rooms.StatusRefused, "build")
+	refuseJoin(c, sidZ, rooms.StatusNoRoom, "no_room")
+	if rj := c.join(sidD); rj.Status != rooms.StatusDone {
+		t.Fatalf("c joins D: status %d", rj.Status)
+	}
+	check("c joins D")
+	refuseJoin(e, sidD, rooms.StatusFull, "full")
+}
+
+// R25 with both orders forced (R56 M2): a REPLACED joiner leaves its room
+// exactly once, whether the older session's end is handled before the newer
+// session's register (ended drops it) or after (register drops it).
+func TestReplacedJoinerDroppedOnceInBothOrders(t *testing.T) {
+	se := newServeEnv(t, nil)
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	a.create(sidA)
+	b.join(sidA)
+	members(t, a.next())
+	bn := b.w.Number
+
+	var endedFirst, registerFirst atomic.Bool
+	oldEnded := make(chan struct{})
+	registered := make(chan struct{})
+	var onceEnded sync.Once
+	se.srv.hookEnded = func(n uint32) {
+		se.ended <- n
+		if n == bn && endedFirst.Load() {
+			onceEnded.Do(func() { close(oldEnded) })
+		}
+	}
+	se.srv.hookBeforeRegister = func(n uint32) {
+		if n == bn && endedFirst.Load() {
+			<-oldEnded // the older session's end is handled first
+		}
+	}
+	se.srv.hookBeforeEnded = func(n uint32) {
+		if n == bn && registerFirst.Load() {
+			<-registered // the newer session registers first
+		}
+	}
+	wantOneDrop := func(order string, want int) {
+		t.Helper()
+		if m := members(t, a.next()); len(m.Members) != 1 {
+			t.Fatalf("%s: host MEMBERS holds %d, want 1", order, len(m.Members))
+		}
+		a.sentinel(order + ": no second MEMBERS")
+		if n := se.log.get("player_drops"); n != want {
+			t.Fatalf("%s: player_drops = %d, want %d", order, n, want)
+		}
+	}
+
+	// Order 1: ended before register.
+	endedFirst.Store(true)
+	b2 := se.signIn("HAYATE", 0x21, signOpt{player: b.player})
+	endedFirst.Store(false)
+	for n := <-se.ended; n != bn; n = <-se.ended { // the older session's end (already handled)
+	}
+	if f := b.next(); f.Type != wire.TypeReplaced {
+		t.Fatalf("older session got type %d, want REPLACED", f.Type)
+	}
+	wantOneDrop("ended first", 1)
+	if rj := b2.join(sidA); rj.Status != 0 {
+		t.Fatalf("re-join after order 1: status %d", rj.Status)
+	}
+	members(t, a.next())
+
+	// Order 2: register before ended.
+	registerFirst.Store(true)
+	b3 := se.signIn("HAYATE", 0x22, signOpt{player: b.player})
+	close(registered)
+	if f := b2.next(); f.Type != wire.TypeReplaced {
+		t.Fatalf("older session got type %d, want REPLACED", f.Type)
+	}
+	for n := <-se.ended; n != bn; n = <-se.ended {
+	}
+	registerFirst.Store(false)
+	wantOneDrop("register first", 2)
+	if rj := b3.join(sidA); rj.Status != 0 {
+		t.Fatalf("re-join after order 2: status %d", rj.Status)
+	}
+}
+
+// R56 M3: frames are parsed before the rate check: over the rate, a malformed
+// request or a type a client never sends closes the connection with nothing
+// sent, while a well-formed one gets ACK 7.
+func TestOverRateMalformedCloses(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) { c.Tcp.ReqRate = 1; c.Tcp.ReqBurst = 1 })
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	c := se.signIn("HITOMI", 0x30, signOpt{})
+	for _, x := range []*sclient{a, b, c} {
+		x.sentinel("takes the only token")
+	}
+	seq := c.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sidA}.Marshal())
+	if st := ack(t, c.next(), seq); st != StatusRate {
+		t.Fatalf("well-formed request over the rate: status %d, want 7", st)
+	}
+	a.send(wire.TypeRoomJoin, []byte{1, 2, 3})
+	a.wantClosedNoFrame("malformed ROOM_JOIN over the rate")
+	b.send(wire.TypeMembers, nil)
+	b.wantClosedNoFrame("client-sent MEMBERS over the rate")
+	if n := se.log.get("tcp_bad_frames"); n != 2 {
+		t.Errorf("tcp_bad_frames = %d, want 2", n)
+	}
+}
+
+// R56 M4: a panic in a timer callback is counted and closes what that callback
+// owns (the idle timer: its connection; the expiry tick: nothing, the next tick
+// is armed); the process and the other connections go on.
+func TestTimerPanicIsContained(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) {
+		c.Tcp.Idle, c.Tcp.PingAfter = 60*time.Second, 20*time.Second
+		c.Rooms.Expiry = 15 * time.Second
+	})
+	var idlePanic, expiryPanic atomic.Bool
+	se.srv.hookTimer = func(where string) {
+		if where == "idle" && idlePanic.Load() {
+			panic("injected idle bug")
+		}
+		if where == "expiry" && expiryPanic.CompareAndSwap(true, false) {
+			panic("injected expiry bug")
+		}
+	}
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	idlePanic.Store(true)
+	se.advance(20 * time.Second)
+	a.wantClosedNoFrame("A after its idle timer panicked")
+	b.wantClosedNoFrame("B after its idle timer panicked")
+	idlePanic.Store(false)
+	if n := se.log.get("panics"); n != 2 {
+		t.Fatalf("panics = %d, want 2", n)
+	}
+
+	c := se.signIn("HITOMI", 0x30, signOpt{})
+	c.create(sidA)
+	expiryPanic.Store(true)
+	se.advance(time.Second)
+	if n := se.log.get("panics"); n != 3 {
+		t.Fatalf("panics after the expiry tick = %d, want 3", n)
+	}
+	c.sentinel("C after the expiry tick panicked")
+	se.advance(14 * time.Second) // the room is 15 s without a heartbeat
+	if g, err := wire.UnmarshalRoomGone(c.expect(wire.TypeRoomGone).Body); err != nil || g.Sid != sidA {
+		t.Fatalf("expiry after the panicked tick: %+v %v", g, err)
+	}
+}

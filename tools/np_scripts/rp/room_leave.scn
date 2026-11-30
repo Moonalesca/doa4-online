@@ -1,0 +1,28 @@
+# room_leave.scn: Task 7 round 3c of the retail DOA ONLINE proof, rung 6's completion, run rp7a_leave_yes (R102), 2026-11-15.
+# Pair, --rp on --diag, no answers file. Derived from room_quit.scn: as it to the room, the lobby menu (START), the 29
+# DOWN presses to "Quit Session" and the one A on it (run rp7a_leave_quit showed what that A opens: the question "Are
+# you sure you want to quit this game session?" with legend A Yes, B No). Added: about 300 frames on that question
+# (shots about 100 and 300 after the A on "Quit Session"), then **one A (Yes)**, by the question's own words, then both
+# copies rest about 1500 frames with no input, shots of both about 100, 450, 900 and 1500 frames after the Yes.
+# Copy 1 derived from pm_create.scn (through room.scn and room_quit.scn): its path to the A on DOA ONLINE kept (START
+# F+1500..1505, LEFT F+1656..1659, shot F+1720, A F+1720..1723) and its path to the X "Create session" kept in order.
+# Changed against room_quit.scn: it rests 695 frames on the online menu (A on PLAYER MATCH F+2419), 360 on QUICK MATCH
+# (RIGHT F+2783), 330 on the second item (RIGHT F+3117), 470 on CREATE MATCH (shot and A F+3591), shot 100 after it
+# (F+3695), 480 on the conditions screen (shot and X F+4175), then no input to the end (no B); shot F+4279, then at
+# copy 2's moments in copy 1's count (copy 2's F has been 15 against copy 1's 0 in every pair run): F+5791 (in the
+# room), F+6311 (before START), F+6615 (the menu open), F+7545 (before the A on Quit Session), F+7649 and F+7849 (the
+# question, about 100 and 300 after it; the second is right before the Yes), F+7953, F+8303, F+8753, F+9353 (about
+# 100, 450, 900 and 1500 after the Yes).
+# Copy 2 derived from pm_host.scn (through room.scn and room_quit.scn): its path to the A on DOA ONLINE, the A on PLAYER
+# MATCH, the A on QUICK MATCH, the one A (Join), START, the 29 DOWN presses 30 frames apart and the A on "Quit Session"
+# kept. Changed against room_quit.scn: it rests 1605 frames on the online menu (A on PLAYER MATCH F+3329) and 2015 on
+# QUICK MATCH (shot and A F+5348, about 5363 in its own count: about 1188 after copy 1's X), 100 and 200 on the result
+# page (shots F+5452, F+5652), A (Join) F+5652..5655, shots F+5776 and F+6296 in the room, START F+6296..6299 (about
+# 640 frames into the room), shot F+6400, from F+6600 29 DOWN presses 30 frames apart (shots F+6630 after the first,
+# F+6750 after the fifth), shot F+7530 right before the A, A on "Quit Session" F+7530..7533, shots F+7634 and F+7834
+# on the question, **A (Yes) F+7834..7837**, shots F+7938, F+8288, F+8738, F+9338. No BACK and no B in this run.
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 695 -; 4 A; 360 -; 4 RIGHT; 330 -; 4 RIGHT; 470 -; shot; 4 A; 100 -; shot; 480 -; shot; 4 X; 100 -; shot; 1512 -; shot; 520 -; shot; 304 -; shot; 930 -; shot; 104 -; shot; 200 -; shot; 104 -; shot; 350 -; shot; 450 -; shot; 600 -; shot
+2 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 1605 -; 4 A; 2015 -; shot; 4 A; 100 -; shot; 200 -; shot; 4 A; 120 -; shot; 520 -; shot; 4 START; 100 -; shot; 200 -; 4 DOWN; 26 -; shot; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; shot; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 60 -; shot; 4 A; 100 -; shot; 200 -; shot; 4 A; 100 -; shot; 350 -; shot; 450 -; shot; 600 -; shot
+# The quits only have to come after each copy's last shot (frames is approximate: up to about 80 frames late).
+1 frames 9480
+both quit

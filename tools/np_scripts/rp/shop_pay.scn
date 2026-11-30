@@ -1,0 +1,18 @@
+# shop_pay.scn: Task 6 of the retail DOA ONLINE proof, round 2, run rp6_pay (buy one Avatar item that costs 8000 with
+# the balance of 10000, leave the shop, let the game save), 2026-11-14. Solo, --rp on, --userdata the kept save
+# np_runs/rp/saves/with_lobby. Derived from shop_again.scn (its path into the shop unchanged: START F+1500..1505, LEFT
+# F+1656..1659, shot F+1720, A F+1720..1723, shot F+2124, RIGHT F+2124..2127, shot F+2228, A F+2228..2231, shots F+2332
+# and F+2532). Changed, from what rp6_again and rp6_lobbies showed (a later visit opens the shop on the Avatar tab with
+# the item cursor on its first item, Falcon Ninja 30000, drawn large with a white name; DOWN moves the cursor one item;
+# Greengator 8000 is second): one DOWN at F+2532, shot F+2636, rest to the shot F+3236 (700 frames on the item); A
+# F+3236 (select), shots F+3340 and F+3840 (the box it opens, rested 600 frames); A F+3840 (confirm, A is "Yes" on the
+# buying box rp6_buy showed), shots F+3944, 4244, 4544; A F+4544 (Next on the box that follows), shots F+4648, 4948,
+# 5248; B F+5248 (leave the shop, or No/Back on any further box) with shots F+5352, 5652, 5952; B F+5952 with shots
+# F+6056, 6356, 6656 (MODE SELECT, or the online menu if the first B only closed a box), the game's saving on leaving
+# the shop given at least 700 frames before the quit. No A follows the Next, so no second purchase can be confirmed.
+# Every press and shot lands at an exact frame counted from the frame F at which the session takes the request
+# (out/np_log.txt "np_pad.on: 6656 frames from frame F").
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 400 -; shot; 4 RIGHT; 100 -; shot; 4 A; 100 -; shot; 200 -; shot; 4 DOWN; 100 -; shot; 600 -; shot; 4 A; 100 -; shot; 500 -; shot; 4 A; 100 -; shot; 300 -; shot; 300 -; shot; 4 A; 100 -; shot; 300 -; shot; 300 -; shot; 4 B; 100 -; shot; 300 -; shot; 300 -; shot; 4 B; 100 -; shot; 300 -; shot; 300 -; shot
+# The quit only has to come after the last shot (frames is approximate: up to about 80 frames late).
+1 frames 6800
+1 quit

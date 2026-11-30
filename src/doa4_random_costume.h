@@ -7,18 +7,27 @@
 // (costume + 1) % count. So COS 1 came out far more often than the rest (a barely shuffled bag, and 20 cards that do
 // not divide by most counts).
 //
-// The change (doa4_suits_hooks.cpp, the hook on sub_825211D0 at this one call site, return address kDrawReturn): the bag
+// The change (doa4_suits_hooks.cpp, the hook on sub_825211D0 at its costume call site, return address kDrawReturn): the bag
 // still deals its card (the game's state moves as before), then the card is replaced by a costume drawn evenly from the
-// pool with the game's own gameplay generator (sub_824061A0, the Mersenne Twister at 0x833F7600, 31 bits a draw):
-// both PCs of an online session make the same draws on the same frame. The pool is the count the game read (r31), the
+// pool with the game's own gameplay generator (sub_824061A0, the Mersenne Twister at 0x833F7600, 31 bits a draw). In
+// DOA4 Online's own netplay (and a recording and its replay) both PCs make the same draws on the same frame. In a DOA
+// ONLINE room (the retail online mode, rpo::gate::RetailOnly) that is not so: only the resolving PC runs the resolver
+// and the pick reaches the other PC, so there the 31-bit draws come from the host generator (rpo::gate::HostDraw31)
+// instead (B2, DealAction::kCostumeHostDraws). The pool is the count the game read (r31), the
 // player's unlocked costumes, plus the swimsuits when this PC has them imported (the offline count copy raise,
 // doa4_suits_hooks.cpp; in a session the table maximum). In a MIXED session (one player imported swimsuits, doa4_suits.h)
 // both players draw only from the costumes before the swimsuits (SuitsOff below); the count (r31) is lowered to the pool
 // too, so the game's "+1" step stays in it.
+//
+// B2, the RANDOM fighter in a DOA ONLINE room: the same resolver deals the fighter from the 24-card character deck
+// (sub_825211D0 on kCharacterBag, return kCharacterDrawReturn) and takes card % (the count of pickable roster rows), which
+// is uneven. Under RetailOnly the hook replaces that card with FairCharacterIndex(pickable, host draws): an even draw in
+// [0, pickable). The deck still deals. Outside a room the game's deal is kept (offline, our own netplay, record, replay).
 #pragma once
 
 #include <algorithm>
 #include <cstdint>
+#include <utility>
 
 namespace doa4::random_costume {
 
@@ -55,6 +64,43 @@ uint32_t UniformBelow(uint32_t n, Draw31&& draw31) {
     if (v < limit) return v % n;
   }
   return v % n;
+}
+
+// B2: the two deals of sub_825211D0 the hook acts on. Each is named by its return address AND its bag; one alone is no
+// site.
+inline constexpr uint32_t kCharacterDrawReturn = 0x82523468;  // sub_82523120's character deal: bl sub_825211D0
+inline constexpr uint32_t kCharacterBag = 0x82E76278;         // the 24-card character deck
+
+enum class DealSite { kNone, kCharacter, kCostume };
+
+constexpr DealSite SiteOf(uint32_t return_address, uint32_t bag) {
+  if (return_address == kCharacterDrawReturn && bag == kCharacterBag) return DealSite::kCharacter;
+  if (return_address == kDrawReturn && bag == kCostumeBag) return DealSite::kCostume;
+  return DealSite::kNone;
+}
+
+// What the hook does at a site: kKeep leaves the game's card; kFairCharacter replaces the fighter card (DOA ONLINE room
+// only); the costume draw always draws its costume, from the host generator in a room and the game's gameplay generator
+// elsewhere.
+enum class DealAction { kKeep, kFairCharacter, kCostumeHostDraws, kCostumeGameDraws };
+
+constexpr DealAction ActionFor(DealSite site, bool retail_only) {
+  switch (site) {
+    case DealSite::kCharacter:
+      return retail_only ? DealAction::kFairCharacter : DealAction::kKeep;
+    case DealSite::kCostume:
+      return retail_only ? DealAction::kCostumeHostDraws : DealAction::kCostumeGameDraws;
+    case DealSite::kNone:
+      break;
+  }
+  return DealAction::kKeep;
+}
+
+// The fair fighter: an index in [0, pickable), every index equally likely (UniformBelow); 0 for pickable 0 or 1, with
+// nothing drawn.
+template <typename Draw31>
+uint32_t FairCharacterIndex(uint32_t pickable, Draw31&& draw31) {
+  return UniformBelow(pickable, std::forward<Draw31>(draw31));
 }
 
 }  // namespace doa4::random_costume

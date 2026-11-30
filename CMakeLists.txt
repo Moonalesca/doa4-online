@@ -133,6 +133,37 @@ set(DEADORALIVE4_SOURCES
     src/net/np_online.cpp
     src/net/np_live.cpp
     src/net/np_restart.cpp
+    src/retail/rp_switch.cpp
+    src/retail/rp_fold.cpp
+    src/retail/rp_log.cpp
+    src/retail/rp_answers.cpp
+    src/retail/rp_rules.cpp
+    src/retail/rp_stats.cpp
+    src/retail/rp_verify.cpp
+    src/retail/rp_storage.cpp
+    src/retail/rp_async.cpp
+    src/retail/rp_meet.cpp
+    src/retail/rp_session.cpp
+    src/retail/rp_net.cpp
+    src/retail/rp_live.cpp
+    src/retail/rp_board_ui_hooks.cpp
+    src/retail/rp_gap.cpp
+    src/retail/rp_hash.cpp
+    src/retail/rpo_crypto.cpp
+    src/retail/rpo_wire.cpp
+    src/retail/rpo_addr.cpp
+    src/retail/rpo_identity.cpp
+    src/retail/rpo_client.cpp
+    src/retail/rpo_live.cpp
+    src/retail/rpo_costume_gate.cpp
+    src/retail/rpo_delay.cpp
+    src/retail/rpo_delay_hooks.cpp
+    src/retail/rpo_net.cpp
+    src/retail/rpo_carrier.cpp
+    src/retail/rpo_ping.cpp
+    src/retail/rpo_unsent.cpp
+    src/retail/rpo_stats.cpp
+    src/retail/rpo_sessions.cpp
 )
 
 # The platform parts behind doa4_photo_win.h and doa4_setup_win.h: Windows' own, or SDL3's elsewhere.
@@ -161,6 +192,29 @@ set(DOA4_NETPLAY_VERSION "0.3.9" CACHE STRING "major.minor.patch of the next rel
 target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_RELEASE_TAG="${DOA4_RELEASE_TAG}"
     DOA4_RELEASE_REPO="${DOA4_RELEASE_REPO}" DOA4_RELEASE_CHANNEL="${DOA4_RELEASE_CHANNEL}")
 
+# ---- rpo test build (begin) ----
+# Real online Task 22 (plan D22, rulings R282 and R283): the two-PC test build compiles with DOA4_RPO_TEST_BUILD (an
+# unset DOA4_RP is then `online`, and rpo_config.h has the droplet's address and key). It is ON only through the
+# win-amd64-rpo-test preset (CMakePresets.json), whose build folder is its own: a cache option is kept in its folder,
+# so ON in the shared win-amd64-release folder would reach every later build there. Refused here: ON in a folder not
+# named win-amd64-rpo-test, and ON with a release tag (the release workflow sets DOA4_RELEASE_TAG). The test build
+# logs src/retail/rpo_config.h's kTestBuildMarker at start, and tools/release_stage.py refuses an exe holding it.
+option(DOA4_RPO_TEST_BUILD "Real online: the two-PC test build (preset win-amd64-rpo-test only)" OFF)
+if(DOA4_RPO_TEST_BUILD)
+    get_filename_component(DOA4_RPO_TEST_FOLDER "${CMAKE_BINARY_DIR}" NAME)
+    if(NOT DOA4_RPO_TEST_FOLDER STREQUAL "win-amd64-rpo-test")
+        message(FATAL_ERROR "DOA4_RPO_TEST_BUILD=ON only in a build folder named win-amd64-rpo-test (cmake --preset "
+            "win-amd64-rpo-test), never in ${CMAKE_BINARY_DIR}; to clear it here: -DDOA4_RPO_TEST_BUILD=OFF")
+    endif()
+    if(NOT DOA4_RELEASE_TAG STREQUAL "dev")
+        message(FATAL_ERROR "DOA4_RPO_TEST_BUILD=ON with DOA4_RELEASE_TAG=${DOA4_RELEASE_TAG}: a release never "
+            "carries the two-PC test build")
+    endif()
+    message(STATUS "DOA4_RPO_TEST_BUILD: the two-PC test build")
+    target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_RPO_TEST_BUILD)
+endif()
+# ---- rpo test build (end) ----
+
 # Netplay: GekkoNet (BSD-2) for the lockstep input exchange, without its ASIO adapter (the port's transport
 # carries its packets), and miniupnpc (BSD-3) to open the host's port on the router. Both from the DOA2U
 # netplay tree (third_party/README.md).
@@ -187,6 +241,13 @@ if(WIN32)
     target_link_libraries(miniupnpc PUBLIC ws2_32 iphlpapi)
     target_link_libraries(dead_or_alive_4 PRIVATE ws2_32 iphlpapi winhttp bcrypt)
 endif()
+# Real online: Monocypher 4.0.2 (CC0 or BSD-2, from monocypher.org; third_party/monocypher/VERSION.txt) for the request
+# side's handshake and frame macs (src/retail/rpo_crypto.cpp): RFC 8032 Ed25519 and HMAC-SHA-512 from its optional
+# monocypher-ed25519.c, X25519 from monocypher.c.
+set(DOA4_MONO ${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher)
+add_library(monocypher STATIC ${DOA4_MONO}/monocypher.c ${DOA4_MONO}/monocypher-ed25519.c)
+target_include_directories(monocypher PUBLIC ${DOA4_MONO})
+target_link_libraries(dead_or_alive_4 PRIVATE monocypher)
 
 # Local build fix: the ReXGlue SDK at v0.8.0 does not pass ImGui's headers on to the
 # game target (src/doa4_diag_overlay.cpp includes <imgui.h>); ImGui itself is

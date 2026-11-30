@@ -19,7 +19,9 @@ download and, when given, the launcher zip (the release workflow does not give o
 Never game data. Refused (exit 1, the message names the file; nothing is staged): a missing game file; a name under
 a folder or matching *.xex, *.afs, *.sfd, *.dat (game data); a name that is not one of the three; a name given
 twice; a staging folder that is not empty; a tag that is not <channel>-v<major>.<minor>.<patch>; a commit that is not
-hex; a CHANGELOG.md without a section for the tag's <major>.<minor>.<patch> (tools/changelog_section.py).
+hex; a CHANGELOG.md without a section for the tag's <major>.<minor>.<patch> (tools/changelog_section.py); a
+dead_or_alive_4.exe that holds TEST_BUILD_MARKER (the two-PC test build, DOA4_RPO_TEST_BUILD: real online Task 22,
+rulings R282 and R283; it starts online by default, so a release never carries it).
 --changelog PATH (tests only) replaces the repository's CHANGELOG.md; --recomplauncher PATH (tests only) replaces the
 repository's recomplauncher.json (a missing file is refused). --extra NAME (tests only) adds one more name,
 relative to --build, so the refusal rules can be exercised.
@@ -66,10 +68,27 @@ MIN_GAME_BYTES = 1 << 30  # a check report's game side must hold at least this m
 GAME_SIDE_NAMES = ("default.xex", "chrtwo.afs", "datadvd.afs")  # a check report's game files must include these
 # the pinned third-party list a check report must have used (R2-2): the repository's, beside this script
 THIRD_PARTY_LIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "doa2u_third_party.json")
+# The text the two-PC test build logs at start and so holds in its exe (src/retail/rpo_config.h kTestBuildMarker, defined
+# under DOA4_RPO_TEST_BUILD only; tests/tools/test_release_tools.py compares the two). tools/rpo_bundle.py requires it.
+TEST_BUILD_MARKER = b"DOA4_RPO_TEST_BUILD: the two-PC test build (unset DOA4_RP is online, built-in server)"
 
 
 class Refused(Exception):
     pass
+
+
+def holds_marker(path, marker=TEST_BUILD_MARKER):
+    """True when the file's bytes hold `marker` anywhere (read in 1 MiB blocks, each searched with the previous block's
+    last len(marker) - 1 bytes in front, so a marker across a block boundary is found)."""
+    keep = len(marker) - 1
+    tail = b""
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            window = tail + block
+            if marker in window:
+                return True
+            tail = window[-keep:] if keep else b""
+    return False
 
 
 def name_problem(name):
@@ -268,6 +287,9 @@ def check_args(a):
     for name in GAME_FILES:
         if not os.path.isfile(os.path.join(a.build, name)):
             raise Refused(f"{name}: missing in {a.build}")
+    if holds_marker(os.path.join(a.build, GAME_FILES[0])):
+        raise Refused(f"{GAME_FILES[0]}: the two-PC test build (it holds the DOA4_RPO_TEST_BUILD marker): a release "
+                      "never carries it")
     if not os.path.isfile(os.path.join(REPO, NOTICES)):
         raise Refused(f"{NOTICES}: missing in {REPO}")
     if not os.path.isfile(a.recomplauncher):

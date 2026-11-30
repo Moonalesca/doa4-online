@@ -254,6 +254,305 @@ def test_stage_extra_file_refused(root):
     check(staged_names(out) == [], f"stage --extra rexruntime.dll: nothing staged: {staged_names(out)}")
 
 
+# ---- real online Task 22 (R282, R283): the two-PC test build's marker -----------------------------------------------
+
+RPO_CONFIG = os.path.join(REPO, "src", "retail", "rpo_config.h")
+EXE = "dead_or_alive_4.exe"
+
+
+def header_marker():
+    """kTestBuildMarker's text in src/retail/rpo_config.h (its one source), as bytes; None when it is not there."""
+    m = re.search(r'kTestBuildMarker\[\]\s*=\s*"([^"\\]*)"\s*;', read(RPO_CONFIG).decode("utf-8"))
+    return m.group(1).encode("ascii") if m else None
+
+
+def filler(n):
+    """n bytes that hold no 'D' (0x44), so no fixture holds the marker except where it is put."""
+    return bytearray((i * 7) % 61 + 70 for i in range(n))
+
+
+def exe_with(marker, where, size=1_500_000):
+    """A synthetic exe of `size` bytes with `marker` at offset `where` (the read is in 1 MiB blocks: one fixture puts
+    it across the first block boundary, so a scan that looks at each block alone misses it)."""
+    data = filler(size)
+    data[where:where + len(marker)] = marker
+    return bytes(data)
+
+
+def test_test_build_marker_text(root):
+    want = header_marker()
+    check(want is not None and len(want) > 32 and want.startswith(b"DOA4_RPO_TEST_BUILD"),
+          f"rpo_config.h: kTestBuildMarker starts with the define's name and is longer than a small-string buffer: {want!r}")
+    text = read(RPO_CONFIG).decode("utf-8")
+    i_if, i_m, i_else = text.find("#ifdef DOA4_RPO_TEST_BUILD"), text.find("kTestBuildMarker[]"), text.find("#else")
+    check(0 <= i_if < i_m < i_else, f"rpo_config.h: kTestBuildMarker is defined inside #ifdef DOA4_RPO_TEST_BUILD only: {i_if}, {i_m}, {i_else}")
+    for name in ("release_stage", "rpo_bundle"):
+        got = getattr(load(name), "TEST_BUILD_MARKER", None)
+        check(want is not None and got == want, f"{name}.py: TEST_BUILD_MARKER is rpo_config.h's kTestBuildMarker: {got!r}")
+
+
+def test_stage_refuses_a_test_build_exe(root):
+    marker = header_marker() or b"DOA4_RPO_TEST_BUILD (rpo_config.h holds no marker)"
+    size = 1_500_000
+    # the start, across 1 MiB, across 1 MiB with exactly one marker byte in the second block (the edge a scan that keeps
+    # fewer than len(marker) - 1 bytes of the first block misses: review M2), the very end
+    for i, where in enumerate((0, (1 << 20) - 10, (1 << 20) - (len(marker) - 1), size - len(marker))):
+        sub = os.path.join(root, f"tb{i}")
+        build = make_build(sub)
+        write(os.path.join(build, EXE), exe_with(marker, where, size))
+        code, text, out = stage(sub, build)
+        check(code == 1 and EXE in text and "DOA4_RPO_TEST_BUILD" in text and "test build" in text,
+              f"stage, a test-build exe (marker at {where}): refused, naming the exe and the marker: exit {code}\n{text}")
+        check(staged_names(out) == [], f"stage, a test-build exe (marker at {where}): nothing staged: {staged_names(out)}")
+    # near miss: the marker less its last byte stages as today (the guard is the whole marker, not its first bytes)
+    sub = os.path.join(root, "tb_near")
+    build = make_build(sub)
+    write(os.path.join(build, EXE), exe_with(marker[:-1], 5000, size))
+    code, text, out = stage(sub, build)
+    check(code == 0 and EXE in staged_names(out), f"stage, an exe with the marker less one byte: staged: exit {code}\n{text}")
+
+
+# ---- tools/rpo_bundle.py (real online Task 22 Step 4): the test build's program files for the friend's PC -----------
+
+BUNDLE = os.path.join(TOOLS, "rpo_bundle.py")
+TEST_DOC = os.path.join(REPO, "docs", "REAL_ONLINE_TEST.md")
+BUNDLE_SET = sorted(GAME_FILES + ["SHA256SUMS.txt", "REAL_ONLINE_TEST.md"])
+TB_EXE_SIZE = 1_500_000  # over 1 MB: the one file the bundle must list as large
+
+
+def make_test_build(root, marker=True):
+    """A synthetic np_bin/<id> folder: the three program files (the exe a test build: it holds the marker, unless
+    marker=False) and a .pdb beside them (picked by name: never staged)."""
+    build = os.path.join(root, "np_bin", "t22x")
+    for name, data in contents().items():
+        write(os.path.join(build, name), data)
+    m = header_marker() or b"DOA4_RPO_TEST_BUILD (rpo_config.h holds no marker)"
+    write(os.path.join(build, EXE), exe_with(m if marker else m[:-1], 4096, TB_EXE_SIZE))
+    write(os.path.join(build, "dead_or_alive_4.pdb"), b"pdb stand-in")
+    return build
+
+
+def bundle(build, out):
+    return run(BUNDLE, "--build", build, "--out", out)
+
+
+def test_bundle_stages_the_program_files(root):
+    build = make_test_build(root)
+    out = os.path.join(root, "friend")
+    code, text = bundle(build, out)
+    check(code == 0, f"rpo_bundle: exit {code}\n{text}")
+    check(staged_names(out) == BUNDLE_SET, f"rpo_bundle: the staged set is exactly {BUNDLE_SET}: {staged_names(out)}")
+    for name in GAME_FILES:
+        a, b = os.path.join(build, name), os.path.join(out, name)
+        check(os.path.isfile(b) and read(b) == read(a), f"rpo_bundle: {name} is a byte copy of the build's")
+    want_sums = "".join(f"{hashlib.sha256(read(os.path.join(build, n))).hexdigest()}  {n}\n" for n in GAME_FILES)
+    sums_p = os.path.join(out, "SHA256SUMS.txt")
+    check(os.path.isfile(sums_p) and read(sums_p) == want_sums.encode("ascii"),
+          f"rpo_bundle: SHA256SUMS.txt is hashlib's three LF lines in GAME_FILES order")
+    doc_p = os.path.join(out, "REAL_ONLINE_TEST.md")
+    check(os.path.isfile(TEST_DOC) and os.path.isfile(doc_p) and read(doc_p) == read(TEST_DOC),
+          "rpo_bundle: REAL_ONLINE_TEST.md is a byte copy of docs/REAL_ONLINE_TEST.md")
+    lines = text.strip().splitlines()
+    big = [l for l in lines if l.startswith("over 1 MB: ")]
+    check(big == [f"over 1 MB: {EXE}  {TB_EXE_SIZE} bytes"], f"rpo_bundle: lists the exe (only) as over 1 MB: {big}\n{text}")
+    check(bool(lines) and lines[-1] == f"rpo_bundle: no game data in {out}: ok ({len(BUNDLE_SET)} files)",
+          f"rpo_bundle: the last line is the staged folder's no-game-data verdict: {lines[-1:]}")
+
+
+def test_bundle_refusals(root):
+    rows = []  # (what, build, the text the message must hold)
+    for name in GAME_FILES:
+        b = make_test_build(os.path.join(root, "m_" + name))
+        os.remove(os.path.join(b, name))
+        rows.append((f"{name} missing", b, name))
+    rows.append(("an exe without the marker", make_test_build(os.path.join(root, "nomark"), marker=False),
+                 f"{EXE}: not the two-PC test build"))
+    for i, rel in enumerate(("dead_or_alive_4.toml", os.path.join("cfg", "Dead_Or_Alive_4.TOML"))):
+        b = make_test_build(os.path.join(root, f"toml{i}"))
+        write(os.path.join(b, rel), b"[doa4]\n")
+        rows.append((f"a toml at {rel}", b, "dead_or_alive_4.toml"))
+    for i, rel in enumerate(("stg.afs", os.path.join("movie", "INTRO.SFD"), "default.xex", "x.dat")):
+        b = make_test_build(os.path.join(root, f"gd{i}"))
+        write(os.path.join(b, rel), b"decoy")
+        rows.append((f"game data {rel}", b, os.path.basename(rel)))
+    for what, b, needle in rows:
+        out = os.path.join(os.path.dirname(os.path.dirname(b)), "friend")
+        code, text = bundle(b, out)
+        check(code == 1 and needle in text and "refused" in text, f"rpo_bundle, {what}: refused, naming {needle!r}: exit {code}\n{text}")
+        check(staged_names(out) == [], f"rpo_bundle, {what}: nothing staged: {staged_names(out)}")
+    b = make_test_build(os.path.join(root, "used"))
+    out = os.path.join(root, "used", "friend")
+    write(os.path.join(out, "old.txt"), b"left from an earlier run")
+    code, text = bundle(b, out)
+    check(code == 1 and "not empty" in text, f"rpo_bundle into a non-empty folder: refused: exit {code}\n{text}")
+    check(staged_names(out) == ["old.txt"], f"rpo_bundle into a non-empty folder: nothing added: {staged_names(out)}")
+    inside = os.path.join(REPO, "out", f"rpo_bundle_test_{os.getpid()}")
+    check(not os.path.exists(inside), f"rpo_bundle fixture: {inside} does not exist before the run")
+    code, text = bundle(b, inside)
+    check(code == 1 and "inside the worktree" in text, f"rpo_bundle --out inside the worktree: refused: exit {code}\n{text}")
+    check(not os.path.exists(inside), f"rpo_bundle --out inside the worktree: nothing made: {inside}")
+    if os.path.isdir(inside) and not os.listdir(inside):
+        os.rmdir(inside)  # only what this test made, and only if empty
+
+
+def test_bundle_final_check(root):
+    # the last step's own rule, on folders the staging cannot make (it picks by name): each problem is named
+    rb = load("rpo_bundle")
+    marker = header_marker() or b"DOA4_RPO_TEST_BUILD (rpo_config.h holds no marker)"
+
+    def fill(d, exe=b"MZ" + marker + b"MZ"):  # the staged exe holds the marker unless told otherwise
+        for name in BUNDLE_SET:
+            write(os.path.join(d, name), exe if name == EXE else b"x")
+
+    good = os.path.join(root, "good")
+    fill(good)
+    check(rb.staged_problems(good) == [], f"rpo_bundle.staged_problems: the exact set has none: {rb.staged_problems(good)}")
+    # review M4: the staged copy itself must be the test build (the check before the copy read --build's exe)
+    for i, exe in enumerate((b"MZ" + marker[:-1] + b"MZ", b"")):
+        d = os.path.join(root, f"nomark{i}")
+        fill(d, exe)
+        got = rb.staged_problems(d)
+        check(any(EXE in p and "DOA4_RPO_TEST_BUILD" in p for p in got),
+              f"rpo_bundle.staged_problems: a staged exe without the marker is named ({len(exe)} bytes): {got}")
+    for i, rel in enumerate(("stg.afs", "DEAD_OR_ALIVE_4.toml", os.path.join("movie", "a.txt"), "notes.txt")):
+        d = os.path.join(root, f"bad{i}")
+        fill(d)
+        write(os.path.join(d, rel), b"x")
+        got = rb.staged_problems(d)
+        first = rel.split(os.sep)[0]
+        check(any(first in p for p in got), f"rpo_bundle.staged_problems: {rel} is named: {got}")
+    d = os.path.join(root, "short")
+    for name in BUNDLE_SET[1:]:
+        write(os.path.join(d, name), b"x")
+    got = rb.staged_problems(d)
+    check(any(BUNDLE_SET[0] in p for p in got), f"rpo_bundle.staged_problems: a missing {BUNDLE_SET[0]} is named: {got}")
+
+
+# ---- the test build's own folder (R282): CMakePresets.json, CMakeLists.txt's guard, np_build.bat's verbs -----------
+
+RPO_PRESET = "win-amd64-rpo-test"
+VS_CMAKE = r"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+
+
+def test_rpo_test_preset(root):
+    import json
+    presets = json.loads(read(os.path.join(REPO, "CMakePresets.json")).decode("utf-8"))
+    conf = {p["name"]: p for p in presets["configurePresets"]}
+    p = conf.get(RPO_PRESET, {})
+    check(p.get("inherits") == "win-amd64-release" and p.get("binaryDir") == "${sourceDir}/out/build/" + RPO_PRESET
+          and p.get("cacheVariables") == {"DOA4_RPO_TEST_BUILD": "ON"},
+          f"CMakePresets.json: {RPO_PRESET} inherits win-amd64-release, has its own folder and the define only: {p}")
+
+    def chain(name):  # the preset and everything it inherits
+        out, todo = [], [name]
+        while todo:
+            n = todo.pop()
+            out.append(n)
+            inh = conf.get(n, {}).get("inherits", [])
+            todo += [inh] if isinstance(inh, str) else list(inh)
+        return out
+
+    holders = sorted(n for n in conf if any("DOA4_RPO_TEST_BUILD" in conf[c].get("cacheVariables", {}) for c in chain(n)))
+    check(holders == [RPO_PRESET], f"CMakePresets.json: only {RPO_PRESET} sets DOA4_RPO_TEST_BUILD, itself or inherited: {holders}")
+    folders = [n for n in conf if conf[n].get("binaryDir", "${sourceDir}/out/build/${presetName}").replace("${presetName}", n)
+               == "${sourceDir}/out/build/win-amd64-release" and n != "win-amd64-release"]
+    check(folders == [], f"CMakePresets.json: no other preset builds in the shared win-amd64-release folder: {folders}")
+    builds = {b["name"]: b["configurePreset"] for b in presets["buildPresets"]}
+    check(builds.get(RPO_PRESET) == RPO_PRESET, f"CMakePresets.json: build preset {RPO_PRESET}: {builds.get(RPO_PRESET)}")
+
+
+def cmake_guard_run(root, n, folder, *defs):
+    """CMakeLists.txt's rpo-test-build block in CMake's script mode, with target_compile_definitions recorded."""
+    text = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8").replace("\r\n", "\n")
+    m = re.search(r"# ---- rpo test build \(begin\) ----\n(.*?)# ---- rpo test build \(end\) ----", text, re.S)
+    check(m is not None, "CMakeLists.txt: the rpo test build block is there")
+    script = os.path.join(root, f"guard_{n}.cmake")
+    with open(script, "w", encoding="utf-8", newline="\n") as f:
+        f.write('set(CMAKE_BINARY_DIR "${TEST_BINARY_DIR}")\n'
+                'set(DOA4_RELEASE_TAG "dev" CACHE STRING "")\n'  # CMakeLists.txt's default, as above the block
+                'function(target_compile_definitions)\n  message(STATUS "RECORDED tcd(${ARGN})")\nendfunction()\n'
+                + (m.group(1) if m else ""))
+    cmake = shutil.which("cmake") or (VS_CMAKE if os.path.isfile(VS_CMAKE) else None)
+    check(cmake is not None, "cmake found (PATH, or Visual Studio's): never skipped")
+    if cmake is None:
+        return None, ""
+    args = [cmake, f"-DTEST_BINARY_DIR={folder}", *[f"-D{d}" for d in defs], "-P", script]
+    p = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    return p.returncode, p.stdout + p.stderr
+
+
+def test_rpo_test_cmake_guard(root):
+    ok_dir = "C:/w/out/build/" + RPO_PRESET
+    code, out = cmake_guard_run(root, 1, ok_dir, "DOA4_RPO_TEST_BUILD=ON")
+    check(code == 0 and "RECORDED tcd(dead_or_alive_4;PRIVATE;DOA4_RPO_TEST_BUILD)" in out,
+          f"CMake guard: ON in {RPO_PRESET}: the define reaches dead_or_alive_4: exit {code}\n{out}")
+    for i, (folder, defs, needle) in enumerate((
+            ("C:/w/out/build/win-amd64-release", ["DOA4_RPO_TEST_BUILD=ON"], "only in a build folder named"),
+            ("C:/w/out/build/win-amd64-rpo-test-old", ["DOA4_RPO_TEST_BUILD=ON"], "only in a build folder named"),
+            (ok_dir, ["DOA4_RPO_TEST_BUILD=ON", "DOA4_RELEASE_TAG=alpha-v0.3.9"], "a release never"))):
+        code, out = cmake_guard_run(root, 10 + i, folder, *defs)
+        check(code not in (0, None) and needle in out and "RECORDED" not in out,
+              f"CMake guard: {folder} {defs}: refused ({needle!r}), no define: exit {code}\n{out}")
+    for i, defs in enumerate(([], ["DOA4_RPO_TEST_BUILD=OFF"])):
+        code, out = cmake_guard_run(root, 20 + i, "C:/w/out/build/win-amd64-release", *defs)
+        check(code == 0 and "RECORDED" not in out, f"CMake guard: {defs or 'unset'}: no define: exit {code}\n{out}")
+
+
+def test_np_build_rpo_test_verbs(root):
+    check(os.name == "nt", "np_build.bat verbs: needs Windows cmd (CI is Windows); never skipped")
+    if os.name != "nt":
+        return
+    root = os.path.realpath(root)
+    stubs, vsdev = make_stubs(root)
+    bat = read(NP_BUILD)
+    check(bat.count(BAT_VSDEVCMD.encode("ascii")) == 1, "np_build.bat verbs fixture: one VsDevCmd line")
+    repo = os.path.join(root, "ws", "doa4-recomp")
+    write(os.path.join(repo, "tools", "np_build.bat"), bat.replace(BAT_VSDEVCMD.encode("ascii"), f'"{vsdev}"'.encode("utf-8")))
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("PGO_", "NP_"))}
+    env.update(PATH=stubs + os.pathsep + os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", ""),
+               DOA4_PGO="off", DOA4_SDK=os.path.join(root, "sdk").replace(os.sep, "/"))
+
+    def calls_of(n, verb, extra=None):
+        rec = os.path.join(root, f"vrec_{n}.txt")
+        line = f'cmd /D /E:ON /V:OFF /S /C "CALL "{os.path.join(repo, "tools", "np_build.bat")}" {verb}"'
+        p = subprocess.run(line, cwd=root, env=dict(env, DOA4_TEST_CMAKE_REC=rec, **(extra or {})), capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=120)
+        return recorded_calls(rec), p.stdout + p.stderr + f"\nnp_build_rc={p.returncode}"
+
+    plain, out1 = calls_of(1, "configure")
+    test, out2 = calls_of(2, "configure-rpo-test")
+    check(bool(plain) and plain[0][:2] == ["--preset", "win-amd64-release"] and "--fresh" not in plain[0],
+          f"np_build.bat configure: the shared preset, no --fresh: {plain}\n{out1}")
+    check(bool(test) and test[0][:3] == ["--preset", RPO_PRESET, "--fresh"],
+          f"np_build.bat configure-rpo-test: --preset {RPO_PRESET} --fresh: {test}\n{out2}")
+    # review M3: a configure the CMake guard refused leaves the option ON in the shared cache; the shared configure clears
+    # it every time, and the test configure never passes it (its preset sets ON, and a -D would override the preset)
+    check(bool(plain) and plain[0][2:3] == ["-DDOA4_RPO_TEST_BUILD=OFF"],
+          f"np_build.bat configure: passes -DDOA4_RPO_TEST_BUILD=OFF right after the preset: {plain}")
+    check(bool(test) and not any("DOA4_RPO_TEST_BUILD" in a for a in test[0]),
+          f"np_build.bat configure-rpo-test: passes no DOA4_RPO_TEST_BUILD value: {test}")
+    check(bool(plain) and bool(test) and test[0][3:] == plain[0][3:],
+          f"np_build.bat configure-rpo-test: the same other -D values as configure: {test} vs {plain}")
+    inh, out3 = calls_of(3, "configure", {"NP_PRESET": RPO_PRESET, "NP_FRESH": " --fresh", "NP_VERB": "configure-rpo-test"})
+    check(bool(inh) and inh[0][:2] == ["--preset", "win-amd64-release"] and "--fresh" not in inh[0],
+          f"np_build.bat configure with NP_* inherited from the caller: still the shared preset: {inh}\n{out3}")
+    b_plain, out4 = calls_of(4, "build x1")
+    b_test, out5 = calls_of(5, "build-rpo-test x1")
+    check(bool(b_plain) and b_plain[0] == ["--build", "--preset", "win-amd64-release"], f"np_build.bat build: {b_plain}\n{out4}")
+    check(bool(b_test) and b_test[0] == ["--build", "--preset", RPO_PRESET], f"np_build.bat build-rpo-test: {b_test}\n{out5}")
+    b_bare, out6 = calls_of(6, "build")  # the bare form (docs/BUILDING.md: no snapshot tag)
+    check(b_bare == [["--build", "--preset", "win-amd64-release"]], f"np_build.bat build (no tag): {b_bare}\n{out6}")
+    # review M6: any other verb (a typo of a known one, another case, none at all) is refused before cmake, never built
+    for n, verb in enumerate(("configure-rpo", "biuld", "Configure", "build-rpo", "configure-rpo-test-x", ""), 7):
+        got, out = calls_of(n, verb)
+        rc = re.search(r"np_build_rc=(-?\d+)", out)
+        check(got is None and "np_build: refused: unknown verb" in out and rc is not None and rc.group(1) != "0",
+              f"np_build.bat {verb!r}: refused before cmake, exit non-zero: calls {got}, rc {rc and rc.group(1)}\n{out}")
+    # the snapshot (after cmake, which the stub ends) is read from the line: the preset's own folder
+    lines = bat.decode("ascii").replace("\r\n", "\n").split("\n")
+    check('set "BIN=%CD%\\out\\build\\%NP_PRESET%"' in lines, "np_build.bat: snapshots go to the preset's own folder")
+
+
 def test_stage_refuses_a_used_folder_and_a_bad_tag(root):
     build = make_build(root, decoys=False)
     out = os.path.join(root, "staging")
@@ -3496,7 +3795,8 @@ PICOSHA2 = ("src/doa4_updater.cpp", 16, "picosha2/picosha2.h")
 # The runner's WINDOWS_HEADERS, written out here: a name dropped from or added to the constant fails a check below.
 WINDOWS_HEADERS_PIN = ("windows.h", "winsock2.h", "ws2tcpip.h", "winhttp.h", "bcrypt.h", "iphlpapi.h", "intrin.h", "process.h",
                        "psapi.h", "shlobj.h", "shellapi.h", "shobjidl.h", "knownfolders.h", "objbase.h", "wincodec.h",
-                       "winioctl.h", "wrl/client.h", "mstcpip.h", "wlanapi.h", "tlhelp32.h", "io.h", "direct.h", "conio.h")
+                       "winioctl.h", "wrl/client.h", "mstcpip.h", "wlanapi.h", "tlhelp32.h", "share.h", "io.h", "direct.h",
+                       "conio.h")
 # C and C++ standard headers that the sources include inside a Windows-only block (they are no Windows headers).
 STANDARD_IN_WINDOWS_BLOCKS = ("cwchar",)
 

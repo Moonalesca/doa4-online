@@ -1,0 +1,30 @@
+# room_player_ok.scn: Task 8 exploration of the retail DOA ONLINE proof, run 2 rp8x_player_ok (R107), 2026-11-15.
+# Pair, --rp on --diag, no answers file. Derived from room_joinmatch.scn: as it to both copies in one room and to each
+# copy's A on the lobby menu's "Join Match" (rp8x_joinmatch showed both menus opening on that item and each A opening
+# the box "You have entered the session and become a player." with legend A OK). Added: each copy then presses A (OK)
+# on that box, copy 2 about 250 frames after its Join Match A, copy 1 about 250 after its own; after its OK each copy
+# presses nothing more (the effect of OK is unseen) and both rest about 2000 frames after copy 1's OK, with shots.
+# Copy 1 derived from pm_create.scn (through pm_join.scn and room_joinmatch.scn): its path to the A on DOA ONLINE kept
+# (START F+1500..1505, LEFT F+1656..1659, shot F+1720, A F+1720..1723) and its path to the X "Create session" kept in
+# order. Changed against room_joinmatch.scn: it rests 690 frames on the online menu (A on PLAYER MATCH F+2414), 360 on
+# QUICK MATCH (RIGHT F+2778), 335 on the second item (RIGHT F+3117), 465 on CREATE MATCH (shot and A F+3586), shot 100
+# after it (F+3690), 485 on the conditions screen (shot and X F+4175); shots F+4279, then at copy 2's moments in copy 1's
+# count (copy 2's F has been 15 against copy 1's 0 in every pair run): F+5786 (in the room), F+6210 (copy 2's Join Match
+# A), F+6464 (copy 2's OK), F+6568 (100 after it); START F+6964 (about 500 after copy 2's OK) with a shot right before,
+# shot F+7068 and A (Join Match) F+7068..7071, shot F+7172 and F+7322, A (OK) F+7322..7325, then no more input: shots
+# F+7426, F+7626, F+7926, F+8326, F+8826, F+9326 (about 100, 300, 600, 1000, 1500 and 2000 after its OK).
+# Copy 2 derived from pm_host.scn (through pm_join.scn and room_joinmatch.scn): its path to the A on DOA ONLINE, the A on
+# PLAYER MATCH, the A on QUICK MATCH and the one A (Join) kept. Changed against room_joinmatch.scn: it rests 1600 frames
+# on the online menu (A on PLAYER MATCH F+3324) and 2005 on QUICK MATCH (shot and A F+5333, about 5348 in copy 1's
+# count: about 1173 after copy 1's X), 100 and 210 on the result page (shots F+5437, F+5647), A (Join) F+5647..5650, shot
+# F+5771 in the room, shot and START F+6091 (about 440 frames into the room), shot and A (Join Match) F+6195, shot
+# F+6299 (the box), shot and A (OK) F+6449 (about 250 after the Join Match A), then no more input: shots F+6553, F+6753
+# (100 and 300 after its OK), F+6949 (copy 1's START), F+7053 (copy 1's Join Match A), F+7307 (copy 1's OK), F+7411,
+# F+7611, F+7911, F+8311, F+8811, F+9311 (about 100, 300, 600, 1000, 1500, 2000 after copy 1's OK). Every press and shot
+# lands at an exact frame counted from the frame F at which each copy's session takes its request (out/np_log.txt
+# "np_pad.on: <n> frames from frame F").
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 690 -; 4 A; 360 -; 4 RIGHT; 335 -; 4 RIGHT; 465 -; shot; 4 A; 100 -; shot; 485 -; shot; 4 X; 100 -; shot; 1507 -; shot; 424 -; shot; 254 -; shot; 104 -; shot; 396 -; shot; 4 START; 100 -; shot; 4 A; 100 -; shot; 150 -; shot; 4 A; 100 -; shot; 200 -; shot; 300 -; shot; 400 -; shot; 500 -; shot; 500 -; shot
+2 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 1600 -; 4 A; 2005 -; shot; 4 A; 100 -; shot; 210 -; shot; 4 A; 120 -; shot; 320 -; shot; 4 START; 100 -; shot; 4 A; 100 -; shot; 150 -; shot; 4 A; 100 -; shot; 200 -; shot; 196 -; shot; 104 -; shot; 254 -; shot; 104 -; shot; 200 -; shot; 300 -; shot; 400 -; shot; 500 -; shot; 500 -; shot
+# The quits only have to come after each copy's last shot (frames is approximate: up to about 80 frames late).
+1 frames 9460
+both quit

@@ -1,0 +1,14 @@
+# shop_lobbies.scn: Task 6 of the retail DOA ONLINE proof, run 6 (Zack's Shop: read every Lobby and its price by moving
+# the item cursor down the Lobby tab; nothing bought), 2026-11-14. Solo, --rp on, --userdata the buying run's ud folder.
+# Derived from shop_again.scn (its path into the shop and its three RIGHT presses unchanged: START F+1500..1505, LEFT
+# F+1656..1659, shot F+1720, A F+1720..1723, shot F+2124, RIGHT F+2124..2127, shot F+2228, A F+2228..2231, shots
+# F+2332, F+2532, RIGHT F+2532, F+2636, F+2740 with shots 104 frames after each). Changed, from what its run (rp6_again)
+# showed (RIGHT moves the shop's tabs; the third RIGHT opens the Lobby tab, four lobbies on screen and a scroll bar):
+# ten presses of DOWN 104 frames apart (F+2844 to F+3780), each followed by a shot, then shot F+4184; no A, so nothing
+# is bought; then B F+4184 and F+4588 with shots 104 and 404 frames after each (online menu, then MODE SELECT). Every
+# press and shot lands at an exact frame counted from the frame F at which the session takes the request
+# (out/np_log.txt "np_pad.on: 4992 frames from frame F").
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 400 -; shot; 4 RIGHT; 100 -; shot; 4 A; 100 -; shot; 200 -; shot; 4 RIGHT; 100 -; shot; 4 RIGHT; 100 -; shot; 4 RIGHT; 100 -; shot; 4 DOWN; 100 -; shot; 4 DOWN; 100 -; shot; 4 DOWN; 100 -; shot; 4 DOWN; 100 -; shot; 4 DOWN; 100 -; shot; 4 DOWN; 100 -; shot; 4 DOWN; 100 -; shot; 4 DOWN; 100 -; shot; 4 DOWN; 100 -; shot; 4 DOWN; 100 -; shot; 300 -; shot; 4 B; 100 -; shot; 300 -; shot; 4 B; 100 -; shot; 300 -; shot
+# The quit only has to come after the last shot (frames is approximate: up to about 80 frames late).
+1 frames 5150
+1 quit

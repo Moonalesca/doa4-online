@@ -197,6 +197,10 @@ View Describe(const In& in) {
     std::snprintf(buf, sizeof buf, " (build %016llx)", static_cast<unsigned long long>(in.build));
     v.version_line += buf;
   }
+  if (!in.rpo_line.empty()) {  // real online Task 12: the mode's line in place of Host and Join (In::rpo_line)
+    v.status_line = in.rpo_line;
+    v.show_join = v.show_host = v.show_code = v.show_reach_out = v.show_start = v.show_disconnect = false;
+  }
   return v;
 }
 

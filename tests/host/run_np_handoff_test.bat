@@ -10,10 +10,10 @@ rem list of run-time binds.
 rem _MSVC_STL_HARDENING makes an out-of-range span, string_view or vector index fast-fail, so a parser that reads
 rem past its bytes is a red run, not a lucky green one. Pass -v to print each check group before it runs.
 rem The test reads source files only, to check that every guest setting names a cvar that is really defined: the
-rem SDK's src folder (REXSDK_DIR, default sdk-np1 next to this worktree's folder) and this tree's src. It opens no
-rem socket and writes no file.
+rem SDK's src folder (REXSDK_DIR, default sdk-rp, this branch's SDK, next to this worktree's folder) and this tree's
+rem src. It opens no socket and writes no file.
 setlocal
-if "%REXSDK_DIR%"=="" set "REXSDK_DIR=%~dp0..\..\..\sdk-np1"
+if "%REXSDK_DIR%"=="" set "REXSDK_DIR=%~dp0..\..\..\sdk-rp"
 if not defined DOA4_VSDEVCMD set "DOA4_VSDEVCMD=C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools\VsDevCmd.bat"
 call "%DOA4_VSDEVCMD%" -arch=amd64 -host_arch=amd64 >nul 2>&1
 if not defined DOA4_LLVM_BIN set "DOA4_LLVM_BIN=C:\Program Files\LLVM\bin"

@@ -1,0 +1,401 @@
+// Real online, milestone 1: the game's wire codec, the C++ twin of the Go server's server/internal/wire (WIRE.md,
+// notes/plans/2026-11-24-doa4-real-online-m1/WIRE.md). Both sides are held equal by server/testdata/wire_vectors.json
+// (tests/host/rpo_wire_host_test.cpp reads it through the generated tests/host/rpo_wire_vectors.inc).
+//
+// - One struct per WIRE.md row, named as there in CamelCase, members in snake_case with WIRE.md's names. The room
+//   side's PING and PONG are UdpPing and UdpPong (the request side has its own Ping and Pong), as in the Go code.
+// - `std::vector<uint8_t> Encode(const T&)` writes a message body (TCP) or a whole datagram with its 6-byte header
+//   (UDP). A value past a bound (a string, blob or count over its limit, ROOM_CREATE's has_token rule, a RELAY payload
+//   over 1210 bytes) gives an EMPTY vector: the caller treats it as "not sent" and counts it. Nothing is ever cut short,
+//   thrown or aborted. Ping and Replaced have an empty body and never fail.
+//   Encode(Refuse) applies only the length bound (120): the "ASCII 0x20-0x7E only" rule is the server's sender rule,
+//   and a receiver (the game) accepts any byte and replaces it before showing it (Task 10).
+// - `std::optional<T> DecodeT(std::span<const uint8_t>)` gives nullopt on any bound, short read, trailing byte, wrong
+//   magic / version / kind (UDP), HELLO's magic, ROOM_CREATE's has_token rule (above 1, or 0 with a non-zero token),
+//   or non-zero HELLO0 / HELLO1 padding. Nothing is partly decoded. Counts WIRE.md bounds by their u8 width only
+//   (ROOM_LIST count, every n_views, STATS_READ n, n_boards) accept 0-255; every u8 enum field accepts any value
+//   (ledger R6). Text is kept byte for byte (REFUSE text and names are not cleaned here).
+// - Frame / Unframe: the request side's `u32 len | u8 type | u32 seq | body | mac[16]`. An EMPTY key means the zero mac
+//   of the handshake (as the Go side's key == nil); the codec never special-cases a type (REFUSE carries the zero mac
+//   even after the key exists, so its reader unframes it with an empty key: ledger R11).
+// - EncodeRecord / DecodeRecord: an rp::meet::Record as `u16 n`, then per pair `u8` key length, key, `u16` value
+//   length, value, in the map's (sorted) order; at most 8192 bytes in all and 64 pairs; DecodeRecord refuses a repeated
+//   key. EncodeRecord gives an empty vector past a bound (an empty Record encodes to 2 bytes, never to an empty one).
+//
+// Every function is pure (no state, no network, no disk): safe on any thread.
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "rp_meet.h"
+
+namespace doa4::rpo::wire {
+
+inline constexpr uint16_t kProto = 1;
+inline constexpr uint32_t kMagicTcp = 0x4F523444;  // "D4RO" on the wire
+inline constexpr uint32_t kMagicUdp = 0x4D523444;  // "D4RM" on the wire
+inline constexpr uint8_t kUdpVersion = 1;
+inline constexpr uint32_t kMaxFrame = 65535;                  // largest frame `len`
+inline constexpr size_t kFrameOverhead = 1 + 4 + 16;          // what `len` counts besides the body
+inline constexpr size_t kMaxFrameBody = kMaxFrame - kFrameOverhead;
+inline constexpr uint8_t kDirClient = 0x43;  // 'C'
+inline constexpr uint8_t kDirServer = 0x53;  // 'S'
+
+// Bounds (WIRE.md W1, W2).
+inline constexpr size_t kMaxBuildId = 32;
+inline constexpr size_t kMaxRefuseText = 120;
+inline constexpr size_t kMaxName = 15;
+inline constexpr size_t kMaxRecord = 8192;
+inline constexpr size_t kMaxQos = 4096;
+inline constexpr size_t kMaxProps = 64;
+inline constexpr size_t kMaxBoardRows = 10;
+inline constexpr size_t kMaxMembers = 16;
+inline constexpr size_t kMaxSearchRooms = 25;
+inline constexpr size_t kMaxU8Count = 255;
+inline constexpr size_t kMaxGamePayload = 1210;
+inline constexpr size_t kUdpHeader = 6;
+inline constexpr size_t kHelloSize = 64;   // HELLO0 and HELLO1 are exactly this long
+inline constexpr size_t kRelayHeader = 31;
+inline constexpr size_t kProbePayload = 8;
+inline constexpr size_t kMaxRecordPairs = 64;  // EncodeRecord / DecodeRecord
+
+// TCP frame types.
+inline constexpr uint8_t kTypeHello = 1, kTypeChallenge = 2, kTypeRefuse = 3, kTypeSignin = 4, kTypeWelcome = 5,
+                         kTypeAck = 9, kTypeRoomCreate = 10, kTypeRoomCreated = 11, kTypeRoomSearch = 12,
+                         kTypeRoomList = 13, kTypeRoomJoin = 14, kTypeRoomJoined = 15, kTypeRoomLeave = 16,
+                         kTypeRoomDelete = 17, kTypeRoomStart = 18, kTypeRoomEnd = 19, kTypeRoomHeartbeat = 20,
+                         kTypeStatsWrite = 30, kTypeStatsRead = 31, kTypeStats = 32, kTypeBoardRead = 33,
+                         kTypeBoard = 34, kTypeRttReport = 40, kTypePing = 41, kTypePong = 42, kTypeMembers = 50,
+                         kTypeRoomGone = 51, kTypeReplaced = 52;
+// UDP datagram kinds.
+inline constexpr uint8_t kKindHello0 = 1, kKindCookie = 2, kKindHello1 = 3, kKindHelloOk = 4, kKindPing = 5,
+                         kKindPong = 6, kKindRelay = 7, kKindDirect = 8;
+
+using Sid = std::array<uint8_t, 8>;
+using Token = std::array<uint8_t, 16>;
+using Bytes = std::vector<uint8_t>;
+
+// ---- shared pieces ----
+struct Prop {  // PROP
+  uint16_t prop_id = 0;
+  uint8_t op = 0;    // 0 set, 1 sum (0 in every reply)
+  uint8_t type = 0;  // 1 int32, 2 int64, 3 double
+  std::array<uint8_t, 8> raw{};
+};
+struct View {  // VIEW; 0 props = "no row"
+  uint32_t view_id = 0;
+  std::vector<Prop> props;  // 0 to 64
+};
+struct BoardRow {
+  uint32_t rank = 0;
+  uint64_t xuid = 0;
+  std::string name;         // str15
+  std::vector<Prop> props;  // 0 to 64
+};
+struct BoardPage {  // BOARDPAGE
+  uint32_t view_id = 0;
+  uint16_t rating_prop = 0;
+  uint32_t total = 0;
+  std::vector<BoardRow> rows;  // 0 to 10
+};
+struct Member {  // MEMBER
+  uint32_t number = 0;
+  uint64_t xuid = 0;
+  std::string name;  // str15
+  uint8_t flags = 0;  // bit 0 = host
+  std::array<uint8_t, 4> ip{};
+  uint16_t port = 0;
+};
+struct RoomEntry {  // one room of a ROOM_LIST
+  Sid sid{};
+  uint32_t host_number = 0;
+  uint8_t filled = 0;
+  uint8_t total = 0;
+  uint16_t host_rtt_ms = 0;
+  uint8_t verdict = 0;
+  Bytes record;  // blob16(8192)
+  Bytes qos;     // blob16(4096)
+};
+
+// ---- W1 handshake ----
+struct Hello {  // 1; the magic is written and checked by the codec
+  uint16_t proto = 0;
+  std::string build_id;  // str32
+  std::array<uint8_t, 32> client_eph{};
+  std::array<uint8_t, 16> client_nonce{};
+};
+struct Challenge {  // 2
+  std::array<uint8_t, 32> server_eph{};
+  std::array<uint8_t, 16> server_nonce{};
+  std::array<uint8_t, 64> sig{};
+};
+struct Refuse {  // 3
+  uint8_t code = 0;
+  std::string text;  // str120, any byte decodes
+};
+struct Signin {  // 4
+  std::array<uint8_t, 32> pubkey{};
+  std::string name;  // str15
+  uint8_t has_fp = 0;
+  std::array<uint8_t, 32> fp{};
+  std::array<uint8_t, 64> sig{};
+};
+struct Welcome {  // 5
+  uint32_t number = 0;
+  uint64_t xuid = 0;
+  Token udp_ticket{};
+  uint16_t udp_port = 0;
+  uint8_t heartbeat_s = 0;
+  std::vector<View> views;        // 0 to 255
+  std::vector<BoardPage> boards;  // 0 to 255
+};
+
+// ---- W1 requests and replies ----
+struct Ack {  // 9
+  uint32_t req = 0;
+  uint8_t status = 0;
+};
+struct RoomCreate {  // 10
+  Sid sid{};
+  uint8_t public_slots = 0;
+  uint8_t private_slots = 0;
+  uint8_t has_token = 0;  // 0 or 1
+  Token token{};          // zero when has_token is 0
+  Bytes record;           // blob16(8192)
+  Bytes qos;              // blob16(4096)
+};
+struct RoomCreated {  // 11
+  uint32_t req = 0;
+  uint8_t status = 0;
+  Token token{};
+};
+struct RoomSearch {  // 12
+  uint8_t max = 0;  // 1 to 25
+};
+struct RoomList {  // 13
+  uint32_t req = 0;
+  std::vector<RoomEntry> rooms;  // 0 to 255 (the game cuts to 25 after decoding, Task 14)
+};
+struct RoomJoin {  // 14
+  Sid sid{};
+};
+struct RoomJoined {  // 15
+  uint32_t req = 0;
+  uint8_t status = 0;
+  Token token{};
+};
+struct RoomLeave {  // 16
+  Sid sid{};
+};
+struct RoomDelete {  // 17
+  Sid sid{};
+};
+struct RoomStart {  // 18
+  Sid sid{};
+};
+struct RoomEnd {  // 19
+  Sid sid{};
+};
+struct RoomHeartbeat {  // 20
+  Sid sid{};
+  uint8_t filled = 0;
+  Bytes qos;  // blob16(4096), length 0 = unchanged
+};
+struct StatsWrite {  // 30
+  std::array<uint8_t, 16> write_id{};
+  uint64_t xuid = 0;
+  std::vector<View> views;  // 0 to 255
+};
+struct StatsRead {  // 31
+  uint64_t xuid = 0;
+  std::vector<uint32_t> view_ids;  // 0 to 255
+};
+struct Stats {  // 32
+  uint32_t req = 0;
+  std::vector<View> views;  // 0 to 255
+};
+struct BoardRead {  // 33
+  uint32_t view_id = 0;
+  uint16_t rating_prop = 0;
+  uint8_t mode = 0;  // 0 from rank, 1 around xuid (any value decodes)
+  uint32_t start_rank = 0;
+  uint64_t xuid = 0;
+  uint8_t rows = 0;  // 1 to 10
+};
+struct Board {  // 34
+  uint32_t req = 0;
+  BoardPage page;
+};
+struct RttReport {  // 40
+  uint16_t server_rtt_ms = 0;
+};
+struct Ping {};  // 41, empty
+struct Pong {    // 42
+  uint32_t req = 0;
+};
+struct Members {  // 50
+  Sid sid{};
+  Token token{};
+  uint8_t verdict = 0;
+  std::vector<Member> members;  // 1 to 16
+  // WIRE.md: 1 = same custom costume set, any other value = sets differ. No M1 game code reads it (plan D24).
+  bool SameSet() const { return verdict == 1; }
+};
+struct RoomGone {  // 51
+  Sid sid{};
+  uint8_t reason = 0;  // 1 expired, 2 deleted by host (any value decodes)
+};
+struct Replaced {};  // 52, empty
+
+// ---- W2 room side (each encodes and decodes with its 6-byte header) ----
+struct Hello0 {  // 1, exactly 64 bytes, zero padding
+  uint32_t number = 0;
+};
+struct Cookie {  // 2
+  std::array<uint8_t, 16> cookie{};
+};
+struct Hello1 {  // 3, exactly 64 bytes, zero padding
+  uint32_t number = 0;
+  std::array<uint8_t, 16> cookie{};
+  uint32_t counter = 0;
+  std::array<uint8_t, 16> mac{};
+};
+struct HelloOk {  // 4
+  uint32_t counter = 0;
+  std::array<uint8_t, 4> ip{};
+  uint16_t port = 0;
+};
+struct UdpPing {  // 5
+  uint32_t number = 0;
+  uint32_t t_ms = 0;
+  std::array<uint8_t, 16> mac{};
+};
+struct UdpPong {  // 6
+  uint32_t t_ms = 0;
+};
+struct Relay {  // 7; payload = the rest of the datagram, at most 1210 bytes
+  Token token{};
+  uint32_t from = 0;
+  uint32_t to = 0;
+  uint8_t chan = 0;
+  Bytes payload;
+  // WIRE.md W2's channel rule: chan 0 carries 1 to 1210 bytes, chan 1 and 2 exactly 8; no other channel exists.
+  bool PayloadFits() const;
+};
+struct Direct {  // 8; the same body as RELAY
+  Token token{};
+  uint32_t from = 0;
+  uint32_t to = 0;
+  uint8_t chan = 0;
+  Bytes payload;
+  bool PayloadFits() const;
+};
+
+// ---- encoders (empty vector = a value past a bound: not sent) ----
+Bytes Encode(const Hello&);
+Bytes Encode(const Challenge&);
+Bytes Encode(const Refuse&);
+Bytes Encode(const Signin&);
+Bytes Encode(const Welcome&);
+Bytes Encode(const Ack&);
+Bytes Encode(const RoomCreate&);
+Bytes Encode(const RoomCreated&);
+Bytes Encode(const RoomSearch&);
+Bytes Encode(const RoomList&);
+Bytes Encode(const RoomJoin&);
+Bytes Encode(const RoomJoined&);
+Bytes Encode(const RoomLeave&);
+Bytes Encode(const RoomDelete&);
+Bytes Encode(const RoomStart&);
+Bytes Encode(const RoomEnd&);
+Bytes Encode(const RoomHeartbeat&);
+Bytes Encode(const StatsWrite&);
+Bytes Encode(const StatsRead&);
+Bytes Encode(const Stats&);
+Bytes Encode(const BoardRead&);
+Bytes Encode(const Board&);
+Bytes Encode(const RttReport&);
+Bytes Encode(const Ping&);
+Bytes Encode(const Pong&);
+Bytes Encode(const Members&);
+Bytes Encode(const RoomGone&);
+Bytes Encode(const Replaced&);
+Bytes Encode(const Hello0&);
+Bytes Encode(const Cookie&);
+Bytes Encode(const Hello1&);
+Bytes Encode(const HelloOk&);
+Bytes Encode(const UdpPing&);
+Bytes Encode(const UdpPong&);
+Bytes Encode(const Relay&);
+Bytes Encode(const Direct&);
+
+// ---- decoders (nullopt = malformed: dropped or the connection closed) ----
+std::optional<Hello> DecodeHello(std::span<const uint8_t>);
+std::optional<Challenge> DecodeChallenge(std::span<const uint8_t>);
+std::optional<Refuse> DecodeRefuse(std::span<const uint8_t>);
+std::optional<Signin> DecodeSignin(std::span<const uint8_t>);
+std::optional<Welcome> DecodeWelcome(std::span<const uint8_t>);
+std::optional<Ack> DecodeAck(std::span<const uint8_t>);
+std::optional<RoomCreate> DecodeRoomCreate(std::span<const uint8_t>);
+std::optional<RoomCreated> DecodeRoomCreated(std::span<const uint8_t>);
+std::optional<RoomSearch> DecodeRoomSearch(std::span<const uint8_t>);
+std::optional<RoomList> DecodeRoomList(std::span<const uint8_t>);
+std::optional<RoomJoin> DecodeRoomJoin(std::span<const uint8_t>);
+std::optional<RoomJoined> DecodeRoomJoined(std::span<const uint8_t>);
+std::optional<RoomLeave> DecodeRoomLeave(std::span<const uint8_t>);
+std::optional<RoomDelete> DecodeRoomDelete(std::span<const uint8_t>);
+std::optional<RoomStart> DecodeRoomStart(std::span<const uint8_t>);
+std::optional<RoomEnd> DecodeRoomEnd(std::span<const uint8_t>);
+std::optional<RoomHeartbeat> DecodeRoomHeartbeat(std::span<const uint8_t>);
+std::optional<StatsWrite> DecodeStatsWrite(std::span<const uint8_t>);
+std::optional<StatsRead> DecodeStatsRead(std::span<const uint8_t>);
+std::optional<Stats> DecodeStats(std::span<const uint8_t>);
+std::optional<BoardRead> DecodeBoardRead(std::span<const uint8_t>);
+std::optional<Board> DecodeBoard(std::span<const uint8_t>);
+std::optional<RttReport> DecodeRttReport(std::span<const uint8_t>);
+std::optional<Ping> DecodePing(std::span<const uint8_t>);
+std::optional<Pong> DecodePong(std::span<const uint8_t>);
+std::optional<Members> DecodeMembers(std::span<const uint8_t>);
+std::optional<RoomGone> DecodeRoomGone(std::span<const uint8_t>);
+std::optional<Replaced> DecodeReplaced(std::span<const uint8_t>);
+std::optional<Hello0> DecodeHello0(std::span<const uint8_t>);
+std::optional<Cookie> DecodeCookie(std::span<const uint8_t>);
+std::optional<Hello1> DecodeHello1(std::span<const uint8_t>);
+std::optional<HelloOk> DecodeHelloOk(std::span<const uint8_t>);
+std::optional<UdpPing> DecodeUdpPing(std::span<const uint8_t>);
+std::optional<UdpPong> DecodeUdpPong(std::span<const uint8_t>);
+std::optional<Relay> DecodeRelay(std::span<const uint8_t>);
+std::optional<Direct> DecodeDirect(std::span<const uint8_t>);
+
+// ---- W1 frames ----
+enum class FrameError {
+  kNone,   // accepted
+  kShort,  // fewer than the 4 bytes of `len`
+  kLen,    // len below 21 or above 65535, or not the number of bytes after it
+  kMac,    // wrong mac (with an empty key: not 16 zero bytes)
+  kSeq,    // seq is not want_seq
+};
+struct FrameView {
+  uint8_t type = 0;
+  uint32_t seq = 0;
+  std::span<const uint8_t> body;  // points into the bytes given to Unframe
+};
+// One whole frame. Empty key = the zero mac; otherwise mac16(key, dir | seq | type | body). A body over
+// kMaxFrameBody gives an empty vector.
+Bytes Frame(std::span<const uint8_t> key, uint8_t dir, uint8_t type, uint32_t seq, std::span<const uint8_t> body);
+// `bytes` is exactly one whole frame (len included). Checks len, then the mac, then the seq (the Go ReadFrame's order).
+// On refusal returns nullopt and sets *error (when given); on success *error is kNone.
+std::optional<FrameView> Unframe(std::span<const uint8_t> key, uint8_t dir, uint32_t want_seq,
+                                 std::span<const uint8_t> bytes, FrameError* error);
+
+// ---- rp::meet::Record as a blob ----
+Bytes EncodeRecord(const rp::meet::Record&);
+std::optional<rp::meet::Record> DecodeRecord(std::span<const uint8_t>);
+
+}  // namespace doa4::rpo::wire

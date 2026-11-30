@@ -1,0 +1,454 @@
+package d4ro_test
+
+// The whole server (internal/app's Start: settings file, store, TCP and UDP
+// sides, log) on 127.0.0.1:0, driven by two clients written against
+// internal/wire only. Plan Task 7 Step 1; Review Focus 1 and 4, D20; the log
+// rule (ledger R5).
+
+import (
+	"bytes"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"d4ro/internal/app"
+	"d4ro/internal/wire"
+)
+
+const e2eBuild = "m1-e2e"
+
+// syncBuf is the captured log.
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(); return s.b.Write(p) }
+func (s *syncBuf) String() string              { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+
+// ---- a client of the request side ------------------------------------------------
+
+type tcli struct {
+	t       *testing.T
+	name    string
+	player  ed25519.PrivateKey
+	conn    net.Conn
+	key     [32]byte
+	sendSeq uint32
+	recvSeq uint32
+	w       wire.Welcome
+	frames  chan wire.Frame
+}
+
+// signIn connects and runs HELLO to WELCOME as WIRE.md W1 says, then reads frames in a goroutine.
+func signIn(t *testing.T, addr string, srvPub ed25519.PublicKey, player ed25519.PrivateKey, name string, fp *[32]byte) *tcli {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	eph, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := wire.Hello{Proto: wire.Proto, BuildId: e2eBuild}
+	copy(h.ClientEph[:], eph.PublicKey().Bytes())
+	rand.Read(h.ClientNonce[:])
+	hb := h.Marshal()
+	if err := wire.WriteFrame(conn, nil, wire.DirClient, wire.Frame{Type: wire.TypeHello, Seq: 1, Body: hb}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := wire.ReadFrame(conn, nil, wire.DirServer, 1)
+	if err != nil || f.Type != wire.TypeChallenge {
+		t.Fatalf("CHALLENGE: %+v %v", f, err)
+	}
+	ch, err := wire.UnmarshalChallenge(f.Body)
+	if err != nil || !ed25519.Verify(srvPub, wire.ChallengeSignMsg(hb, ch.ServerEph, ch.ServerNonce), ch.Sig[:]) {
+		t.Fatalf("CHALLENGE does not verify with the server key (%v)", err)
+	}
+	key, tr, err := wire.SessionKey(eph.Bytes(), ch.ServerEph[:], hb, f.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	si := wire.Signin{Name: name}
+	copy(si.Pubkey[:], player.Public().(ed25519.PublicKey))
+	if fp != nil {
+		si.HasFp, si.Fp = 1, *fp
+	}
+	copy(si.Sig[:], ed25519.Sign(player, wire.SigninSignMsg(tr)))
+	if err := wire.WriteFrame(conn, key[:], wire.DirClient, wire.Frame{Type: wire.TypeSignin, Seq: 2, Body: si.Marshal()}); err != nil {
+		t.Fatal(err)
+	}
+	f, err = wire.ReadFrame(conn, key[:], wire.DirServer, 2)
+	if err != nil || f.Type != wire.TypeWelcome {
+		t.Fatalf("WELCOME: %+v %v", f, err)
+	}
+	w, err := wire.UnmarshalWelcome(f.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.SetDeadline(time.Time{})
+	c := &tcli{t: t, name: name, player: player, conn: conn, key: key, sendSeq: 2, recvSeq: 2, w: w, frames: make(chan wire.Frame, 256)}
+	go func() {
+		defer close(c.frames)
+		for {
+			f, err := wire.ReadFrame(conn, key[:], wire.DirServer, c.recvSeq+1)
+			if err != nil {
+				return
+			}
+			c.recvSeq++
+			c.frames <- f
+		}
+	}()
+	return c
+}
+
+func (c *tcli) send(typ uint8, body []byte) uint32 {
+	c.t.Helper()
+	c.sendSeq++
+	if err := wire.WriteFrame(c.conn, c.key[:], wire.DirClient, wire.Frame{Type: typ, Seq: c.sendSeq, Body: body}); err != nil {
+		c.t.Fatalf("%s: write type %d: %v", c.name, typ, err)
+	}
+	return c.sendSeq
+}
+
+func (c *tcli) next() wire.Frame {
+	c.t.Helper()
+	select {
+	case f, ok := <-c.frames:
+		if !ok {
+			c.t.Fatalf("%s: connection closed", c.name)
+		}
+		return f
+	case <-time.After(5 * time.Second):
+		c.t.Fatalf("%s: no frame within 5 s", c.name)
+	}
+	return wire.Frame{}
+}
+
+// until returns the first frame of type typ for which ok holds, skipping others.
+func (c *tcli) until(typ uint8, ok func(wire.Frame) bool) wire.Frame {
+	c.t.Helper()
+	for {
+		if f := c.next(); f.Type == typ && (ok == nil || ok(f)) {
+			return f
+		}
+	}
+}
+
+func mustMembers(t *testing.T, f wire.Frame) wire.Members {
+	t.Helper()
+	m, err := wire.UnmarshalMembers(f.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func ackStatus(t *testing.T, f wire.Frame, req uint32) uint8 {
+	t.Helper()
+	a, err := wire.UnmarshalAck(f.Body)
+	if f.Type != wire.TypeAck || err != nil || a.Req != req {
+		t.Fatalf("want ACK for req %d, got type %d %+v %v", req, f.Type, a, err)
+	}
+	return a.Status
+}
+
+// ---- a client of the room side ---------------------------------------------------
+
+type ucli struct {
+	t       *testing.T
+	conn    *net.UDPConn
+	counter uint32
+}
+
+func newUcli(t *testing.T) *ucli {
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return &ucli{t: t, conn: c}
+}
+
+func (u *ucli) port() uint16 { return uint16(u.conn.LocalAddr().(*net.UDPAddr).Port) }
+
+func (u *ucli) read() []byte {
+	u.t.Helper()
+	b := make([]byte, 2048)
+	u.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	n, _, err := u.conn.ReadFromUDP(b)
+	if err != nil {
+		u.t.Fatalf("udp read: %v", err)
+	}
+	return b[:n]
+}
+
+// hello registers number at the server (HELLO0, COOKIE, HELLO1, HELLO_OK).
+func (u *ucli) hello(srv *net.UDPAddr, number uint32, ticket [16]byte) wire.HelloOk {
+	u.t.Helper()
+	if _, err := u.conn.WriteToUDP(wire.Hello0{Number: number}.Marshal(), srv); err != nil {
+		u.t.Fatal(err)
+	}
+	ck, err := wire.UnmarshalCookie(u.read())
+	if err != nil {
+		u.t.Fatalf("COOKIE: %v", err)
+	}
+	u.counter++
+	h1 := wire.Hello1{Number: number, Cookie: ck.Cookie, Counter: u.counter, Mac: wire.Hello1Mac(ticket, number, ck.Cookie, u.counter)}
+	if _, err := u.conn.WriteToUDP(h1.Marshal(), srv); err != nil {
+		u.t.Fatal(err)
+	}
+	ok, err := wire.UnmarshalHelloOk(u.read())
+	if err != nil || ok.Counter != u.counter || ok.Port != u.port() || ok.Ip != [4]byte{127, 0, 0, 1} {
+		u.t.Fatalf("HELLO_OK %+v %v", ok, err)
+	}
+	return ok
+}
+
+// ---- the scenario ----------------------------------------------------------------
+
+type world struct {
+	t        *testing.T
+	settings string
+	srvPub   ed25519.PublicKey
+}
+
+func newWorld(t *testing.T) *world {
+	dir := t.TempDir()
+	pubHex, err := app.Keygen(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _ := hex.DecodeString(pubHex)
+	p := filepath.Join(dir, "d4ro.json")
+	body := fmt.Sprintf(`{"listen_tcp": "127.0.0.1:0", "listen_udp": "127.0.0.1:0", "data_dir": "data", "key_file": "server.key",
+ "builds": [{"id": %q, "refuse_text": ""}]}`, e2eBuild)
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return &world{t: t, settings: p, srvPub: ed25519.PublicKey(pub)}
+}
+
+func (w *world) start(log *syncBuf) (*app.Running, *net.UDPAddr) {
+	w.t.Helper()
+	st, err := app.LoadSettings(w.settings)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	r, err := app.Start(st, log)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	ua, err := net.ResolveUDPAddr("udp4", r.UdpAddr)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return r, ua
+}
+
+var dotted = regexp.MustCompile(`\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}`)
+
+// checkLog: the first line is "listening tcp <addr> udp <addr>" with the bound
+// addresses and is the only line holding a dotted address; no other line holds
+// 127.0.0.1 or either player's name (ledger R5). The counter line written at
+// Close shows the capture saw the scenario.
+func checkLog(t *testing.T, log string, r *app.Running, names []string, wantCounts []string) {
+	t.Helper()
+	lines := strings.Split(strings.TrimRight(log, "\n"), "\n")
+	first := regexp.MustCompile(`^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d listening tcp (\S+) udp (\S+)$`).FindStringSubmatch(lines[0])
+	if first == nil || first[1] != r.TcpAddr || first[2] != r.UdpAddr || !strings.Contains(first[1], "127.0.0.1:") {
+		t.Fatalf("first log line %q, want listening tcp %s udp %s", lines[0], r.TcpAddr, r.UdpAddr)
+	}
+	if len(lines) < 2 {
+		t.Fatalf("the log holds only the first line: the capture missed the counter line")
+	}
+	for i, l := range lines[1:] {
+		if dotted.MatchString(l) || strings.Contains(l, "127.0.0.1") {
+			t.Errorf("log line %d holds an address: %q", i+2, l)
+		}
+		for _, n := range names {
+			if strings.Contains(l, n) {
+				t.Errorf("log line %d holds the name %s: %q", i+2, n, l)
+			}
+		}
+	}
+	last := lines[len(lines)-1]
+	for _, c := range wantCounts {
+		if !strings.Contains(last, " "+c) {
+			t.Errorf("counter line %q lacks %q", last, c)
+		}
+	}
+}
+
+func portOf(t *testing.T, addr string) uint16 {
+	_, p, _ := net.SplitHostPort(addr)
+	n, err := strconv.Atoi(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return uint16(n)
+}
+
+func scenario(t *testing.T, withFp bool) {
+	w := newWorld(t)
+	log1 := &syncBuf{}
+	r, udpSrv := w.start(log1)
+	defer r.Close()
+
+	var fp *[32]byte
+	wantVerdict := uint8(2) // no fingerprints: "sets differ"
+	if withFp {
+		fp = &[32]byte{0xF0, 0x0D}
+		wantVerdict = 1
+	}
+	keyA := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0xA1}, 32))
+	keyB := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0xB2}, 32))
+	a := signIn(t, r.TcpAddr, w.srvPub, keyA, "RYUHAYABUSA", fp)
+	b := signIn(t, r.TcpAddr, w.srvPub, keyB, "KOKORO", fp)
+	if a.w.UdpPort != portOf(t, r.UdpAddr) {
+		t.Fatalf("WELCOME udp_port %d, the server's UDP port is %s", a.w.UdpPort, r.UdpAddr)
+	}
+	ua, ub := newUcli(t), newUcli(t)
+
+	// A reports its RTT, creates; both register their UDP endpoints.
+	a.send(wire.TypeRttReport, wire.RttReport{ServerRttMs: 37}.Marshal())
+	sid := [8]byte{'E', '2', 'E', 1}
+	seq := a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 1, PrivateSlots: 1, Record: []byte("r"), Qos: []byte("q")}.Marshal())
+	f := a.until(wire.TypeRoomCreated, nil)
+	rc, _ := wire.UnmarshalRoomCreated(f.Body)
+	if rc.Req != seq || rc.Status != 0 {
+		t.Fatalf("ROOM_CREATED %+v", rc)
+	}
+	token := rc.Token
+	ua.hello(udpSrv, a.w.Number, a.w.UdpTicket)
+	ub.hello(udpSrv, b.w.Number, b.w.UdpTicket)
+
+	// B searches: A's room with host_rtt_ms as A reported it.
+	seq = b.send(wire.TypeRoomSearch, wire.RoomSearch{Max: 25}.Marshal())
+	f = b.until(wire.TypeRoomList, nil)
+	rl, _ := wire.UnmarshalRoomList(f.Body)
+	if rl.Req != seq || len(rl.Rooms) != 1 || rl.Rooms[0].Sid != sid || rl.Rooms[0].HostRttMs != 37 || rl.Rooms[0].HostNumber != a.w.Number {
+		t.Fatalf("ROOM_LIST %+v", rl)
+	}
+
+	// B joins: MEMBERS (each other's loopback endpoint, the verdict) before ROOM_JOINED.
+	checkMembers := func(c *tcli, m wire.Members, tok [16]byte) {
+		t.Helper()
+		if m.Sid != sid || m.Token != tok || m.Verdict != wantVerdict || len(m.Members) != 2 {
+			t.Fatalf("%s: MEMBERS %+v, want sid, token %x, verdict %d, 2 members", c.name, m, tok, wantVerdict)
+		}
+		for _, e := range []struct {
+			mm   wire.Member
+			n    uint32
+			port uint16
+			host uint8
+		}{{m.Members[0], a.w.Number, ua.port(), 1}, {m.Members[1], b.w.Number, ub.port(), 0}} {
+			if e.mm.Number != e.n || e.mm.Ip != [4]byte{127, 0, 0, 1} || e.mm.Port != e.port || e.mm.Flags != e.host {
+				t.Fatalf("%s: MEMBER %+v, want number %d at 127.0.0.1:%d flags %d", c.name, e.mm, e.n, e.port, e.host)
+			}
+		}
+	}
+	// join: B joins; with endpoints, the MEMBERS each side gets must already
+	// carry both (registered before the join); without, they carry the token.
+	join := func(wantTok [16]byte, endpoints bool) {
+		t.Helper()
+		seq := b.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+		f := b.next()
+		if f.Type != wire.TypeMembers {
+			t.Fatalf("joiner's first frame type %d, want MEMBERS before ROOM_JOINED", f.Type)
+		}
+		if m := mustMembers(t, f); endpoints {
+			checkMembers(b, m, wantTok)
+		} else if m.Token != wantTok || len(m.Members) != 2 {
+			t.Fatalf("joiner's MEMBERS %+v, want token %x and 2 members", m, wantTok)
+		}
+		f = b.next()
+		rj, _ := wire.UnmarshalRoomJoined(f.Body)
+		if f.Type != wire.TypeRoomJoined || rj.Req != seq || rj.Status != 0 || rj.Token != wantTok {
+			t.Fatalf("ROOM_JOINED type %d %+v", f.Type, rj)
+		}
+		hm := mustMembers(t, a.until(wire.TypeMembers, func(f wire.Frame) bool { return len(mustMembers(t, f).Members) == 2 }))
+		if endpoints {
+			checkMembers(a, hm, wantTok)
+		} else if hm.Token != wantTok {
+			t.Fatalf("host's MEMBERS token %x, want %x", hm.Token, wantTok)
+		}
+	}
+	join(token, true)
+
+	relay := func() {
+		t.Helper()
+		dg := wire.Relay{Token: token, From: a.w.Number, To: b.w.Number, Chan: 0, Payload: []byte("one game datagram")}.Marshal()
+		if _, err := ua.conn.WriteToUDP(dg, udpSrv); err != nil {
+			t.Fatal(err)
+		}
+		if got := ub.read(); !bytes.Equal(got, dg) {
+			t.Fatalf("B received % x, want A's RELAY unchanged % x", got, dg)
+		}
+	}
+	relay()
+
+	// The server stops and starts again on the same data folder.
+	r.Close()
+	checkLog(t, log1.String(), r, []string{"RYUHAYABUSA", "KOKORO"}, []string{"signins=2", "udp_relayed=1"})
+	log2 := &syncBuf{}
+	r2, udpSrv2 := w.start(log2)
+	defer r2.Close()
+	udpSrv = udpSrv2
+
+	a2 := signIn(t, r2.TcpAddr, w.srvPub, keyA, "RYUHAYABUSA", fp)
+	b2 := signIn(t, r2.TcpAddr, w.srvPub, keyB, "KOKORO", fp)
+	if a2.w.Number != a.w.Number || b2.w.Number != b.w.Number {
+		t.Fatalf("after the restart: numbers %d, %d, want the old %d, %d", a2.w.Number, b2.w.Number, a.w.Number, b.w.Number)
+	}
+	a, b = a2, b2
+	seq = b.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+	f = b.next()
+	if rj, _ := wire.UnmarshalRoomJoined(f.Body); f.Type != wire.TypeRoomJoined || rj.Req != seq || rj.Status != 3 {
+		t.Fatalf("ROOM_JOIN after the restart: type %d %+v, want status 3", f.Type, rj)
+	}
+	seq = a.send(wire.TypeRoomHeartbeat, wire.RoomHeartbeat{Sid: sid, Filled: 2}.Marshal())
+	if st := ackStatus(t, a.next(), seq); st != 3 {
+		t.Fatalf("ROOM_HEARTBEAT after the restart: status %d, want 3", st)
+	}
+	seq = a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 1, PrivateSlots: 1, HasToken: 1, Token: token}.Marshal())
+	f = a.until(wire.TypeRoomCreated, nil)
+	if rc, _ := wire.UnmarshalRoomCreated(f.Body); rc.Req != seq || rc.Status != 0 || rc.Token != token {
+		t.Fatalf("re-create with the old token: %+v, want status 0 and token %x", rc, token)
+	}
+	// B joins with the old token, then both register again (new tickets, the
+	// counter starts over): each registration re-sends MEMBERS (the UDP side's
+	// EndpointChanged), so both end up holding each other's endpoint.
+	join(token, false)
+	ua.counter, ub.counter = 0, 0
+	ua.hello(udpSrv, a.w.Number, a.w.UdpTicket)
+	ub.hello(udpSrv, b.w.Number, b.w.UdpTicket)
+	for _, c := range []*tcli{a, b} {
+		f := c.until(wire.TypeMembers, func(f wire.Frame) bool {
+			m := mustMembers(t, f)
+			return len(m.Members) == 2 && m.Members[0].Port != 0 && m.Members[1].Port != 0
+		})
+		checkMembers(c, mustMembers(t, f), token)
+	}
+	relay()
+
+	r2.Close()
+	checkLog(t, log2.String(), r2, []string{"RYUHAYABUSA", "KOKORO"}, []string{"signins=2", "udp_relayed=1"})
+}
+
+func TestE2ENoFingerprints(t *testing.T)    { scenario(t, false) }
+func TestE2EEqualFingerprints(t *testing.T) { scenario(t, true) }
