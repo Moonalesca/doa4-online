@@ -4,6 +4,10 @@
 #include "doa4_vanilla.h"
 
 #include <imgui.h>
+// SetFocusID, ClosePopupToLevel, IsPopupOpen(ImGuiID), ImGuiContext (quit confirm plan, HK74). Never an inline
+// imgui_internal accessor (GetFocusID, GetCurrentWindow, ...): they read GImGui, a DATA export of rexruntime.dll that
+// does not link from the exe; read GetCurrentContext()->... instead (HK99).
+#include <imgui_internal.h>
 
 #include <algorithm>
 #include <array>
@@ -92,6 +96,18 @@ namespace {
 using rex::input::PadControl;
 using rex::input::PadRemap;
 using rex::X_RESULT;  // X_ERROR_SUCCESS expands to an unqualified X_RESULT
+
+// The quit confirm's popup (HK73): title bar "Quit Game", id doa4_quit_confirm (OpenPopup and BeginPopupModal both use
+// this string in the menu window's ID stack).
+constexpr const char* kQuitConfirmId = "Quit Game###doa4_quit_confirm";
+
+// Quit Game's red (the user, 2026-11-11), also the confirm's Quit button: four colours, popped with PopStyleColor(4).
+void PushQuitColours() {
+  ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.70f, 0.08f, 0.08f, 1.00f));
+  ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.15f, 0.15f, 1.00f));
+  ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.55f, 0.05f, 0.05f, 1.00f));
+  ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.00f, 1.00f, 1.00f, 1.00f));
+}
 
 constexpr std::array<std::string_view, 4> kPadRemapCvars = {"pad_remap_p1", "pad_remap_p2",
                                                             "pad_remap_p3", "pad_remap_p4"};
@@ -333,8 +349,24 @@ MenuDialog::MenuDialog(rex::ui::ImGuiDrawer* drawer, MenuHost host)
 
 MenuDialog::~MenuDialog() {
   *alive_ = false;
-  ImGuiIO& io = GetIO();
+  ImGuiIO& io = GetIO();  // also makes the drawer's ImGui context current (ImGuiDrawer::GetIO)
   FeedNav(io, nav_feed_.Stop());  // no key left down in ImGui (applied at its next frame)
+  quit_nav_.Reset();              // paired with every nav_feed_.Stop() (quit confirm plan)
+  // HK96: the quit confirm never outlives the menu. The menu key, Guide and the Close button destroy the menu on the UI
+  // thread outside any ImGui frame (CloseMenu -> menu_.reset()), so there is no frame of this menu to close it in; a
+  // popup left in ImGui's open-popup stack would keep blocking mouse hover on every other ImGui window (an inactive
+  // modal still counts, imgui.cpp GetTopMostPopupModal). ClosePopupToLevel with restore_focus false only trims that
+  // stack (exempt from HK74's "inside Begin": the menu window is gone). OnDraw's stale-popup close stays the backstop.
+  if (confirm_id_ != 0) {
+    if (ImGuiContext* ctx = ImGui::GetCurrentContext()) {
+      for (int n = 0; n < ctx->OpenPopupStack.Size; ++n) {
+        if (ctx->OpenPopupStack[n].PopupId == confirm_id_) {
+          ImGui::ClosePopupToLevel(n, false);
+          break;
+        }
+      }
+    }
+  }
   io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
   io.BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
   host_.window->RemoveInputListener(this);
@@ -362,8 +394,24 @@ bool MenuDialog::TabItem(const char* label, int index, bool steer_focus) {
   if (steer_focus) ImGui::PushItemFlag(ImGuiItemFlags_NoNavDefaultFocus, true);
   const bool open = ImGui::BeginTabItem(label, nullptr, flags);
   if (steer_focus) ImGui::PopItemFlag();
+  if (index == 4) {  // the Online tab: its button's id, open or not (GetItemID after BeginTabItem), and a pending jump
+    online_tab_id_ = ImGui::GetItemID();
+    ApplyPendingFocus(pad_menu::Spot::kOnlineTab);
+  }
   if (open) current_tab_ = index;
   return open;
+}
+
+void MenuDialog::ApplyPendingFocus(pad_menu::Spot spot) {
+  if (focus_pending_ != spot) return;
+  focus_pending_.reset();
+  // Never under the confirm (the modal holds the highlight); a pending focus that meets an open confirm is dropped.
+  if (!confirm_open_ && ImGui::GetItemID() != 0) {
+    // HK74: inside the menu window's Begin scope; CurrentWindow = GetCurrentWindow()'s value without its inline (HK99)
+    ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentContext()->CurrentWindow);
+    if (focus_by_pad_) ImGui::SetNavCursorVisible(true);               // HK82: only for a focus DrivePad asked for
+  }
+  focus_by_pad_ = false;
 }
 
 void MenuDialog::DrivePad(ImGuiIO& io) {
@@ -415,6 +463,7 @@ void MenuDialog::DrivePad(ImGuiIO& io) {
       in.has_sample = true;
     } else if (r != X_ERROR_BUSY) {  // HK46: the driving pad is gone: its keys go up (busy: keep the last state)
       FeedNav(io, nav_feed_.Stop());
+      quit_nav_.Reset();
       drive_has_last_ = false;
     }
   }
@@ -431,12 +480,32 @@ void MenuDialog::DrivePad(ImGuiIO& io) {
   drive_has_last_ = true;
   if (out.stop) {  // a row listens on a pad: the next press is the binding, nothing reaches the menu
     FeedNav(io, nav_feed_.Stop());
-    return;
+    quit_nav_.Reset();
+    return;  // HK45: before QuitNav
   }
   // after a listen: not fed until a sample with no nav key down (NavFeed was stopped by the listen, or never fed)
-  if (out.step) FeedNav(io, nav_feed_.Step(s));
-  // LB / RB (never fed to ImGui, old C4); never on a listen's last press
-  if (!out.tab_step) return;
+  if (out.step) {
+    // Quit confirm plan (HK67-HK69, HK74): QuitNav sees where ImGui's highlight is after this frame's draw (reads only),
+    // takes the jump's direction and the confirm's B out of the feed; the focus and the cancel happen in the next draw.
+    const ImGuiID focus = ImGui::GetCurrentContext()->NavId;  // = GetFocusID(), not inlined (HK99)
+    const pm::Spot spot = focus != 0 && focus == online_tab_id_  ? pm::Spot::kOnlineTab
+                          : focus != 0 && focus == quit_game_id_ ? pm::Spot::kQuitGame
+                                                                 : pm::Spot::kOther;
+    const pm::QuitNavOut q = quit_nav_.Step(spot, confirm_open_, s);
+    if (q.jump == pm::Jump::kToQuitGame) {
+      focus_pending_ = pm::Spot::kQuitGame;
+      focus_by_pad_ = true;
+      REXLOG_INFO("[doa4][menu] pad: Online tab -> Quit Game");
+    } else if (q.jump == pm::Jump::kToOnlineTab) {
+      focus_pending_ = pm::Spot::kOnlineTab;
+      focus_by_pad_ = true;
+      REXLOG_INFO("[doa4][menu] pad: Quit Game -> Online tab");
+    }
+    if (q.cancel_confirm) cancel_pending_ = true;
+    FeedNav(io, nav_feed_.Step(q.feed));
+  }
+  // LB / RB (never fed to ImGui, old C4); never on a listen's last press; HK69: no tab behind the confirm
+  if (!out.tab_step || confirm_open_) return;
   if (const int step = pm::TabStep(prev, s.buttons)) select_tab_ = pm::NextTab(current_tab_, kTabCount, step);
 }
 
@@ -575,19 +644,18 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
     const bool steer_focus = by_pad && frames_drawn_ == 1;
     if (by_pad && frames_drawn_ <= 2) ImGui::SetNavCursorVisible(true);
     // Quit Game (the user, 2026-11-11): a red button at the top right that closes the game, the same way as closing its
-    // window (the Restart buttons' path), in or out of an online session.
+    // window (the Restart buttons' path), in or out of an online session. Quit confirm plan (Part 2): on every route it
+    // asks first (DrawQuitConfirm); the confirm's Quit closes the game.
     const float quit_w = ImGui::CalcTextSize("Quit Game").x + ImGui::GetStyle().FramePadding.x * 2;
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - quit_w));
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.70f, 0.08f, 0.08f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.15f, 0.15f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.55f, 0.05f, 0.05f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.00f, 1.00f, 1.00f, 1.00f));
+    PushQuitColours();
     if (steer_focus) ImGui::PushItemFlag(ImGuiItemFlags_NoNavDefaultFocus, true);
     if (ImGui::Button("Quit Game")) {
-      REXLOG_INFO("[doa4][menu] Quit Game pressed: closing the game");
-      rex::ui::Window* window = host_.window;
-      host_.defer([window] { window->RequestClose(); });
+      REXLOG_INFO("[doa4][menu] Quit Game pressed: asking first");
+      confirm_open_ = true;  // the popup opens after the tab bar (same ID stack as BeginPopupModal, HK73)
     }
+    quit_game_id_ = ImGui::GetItemID();
+    ApplyPendingFocus(pad_menu::Spot::kQuitGame);  // a pad jump, or a cancelled confirm (HK74)
     if (steer_focus) ImGui::PopItemFlag();
     ImGui::PopStyleColor(4);
     if (ImGui::BeginTabBar("tabs")) {
@@ -629,10 +697,53 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
     if (ImGui::Button((CloseLabel() + "###close").c_str())) {
       host_.defer(host_.close_menu);
     }
+    // The quit confirm, in the menu window's own ID stack (HK73). Invariant: on every drawn frame the popup is open
+    // exactly when confirm_open_ is set. A popup left in ImGui's popup stack by a menu closed with the confirm up (the
+    // menu key or Guide; a new MenuDialog starts with confirm_open_ false) is closed on the frame it is seen.
+    const ImGuiID confirm_id = ImGui::GetID(kQuitConfirmId);
+    confirm_id_ = confirm_id;  // for ~MenuDialog (HK96)
+    const bool popup_open = ImGui::IsPopupOpen(confirm_id, ImGuiPopupFlags_None);  // the ImGuiID overload: no default
+    if (confirm_open_ && !popup_open) {
+      ImGui::OpenPopup(confirm_id);
+    } else if (!confirm_open_ && popup_open) {
+      ImGui::ClosePopupToLevel(ImGui::GetCurrentContext()->BeginPopupStack.Size, false);
+    }
+    if (confirm_open_) DrawQuitConfirm();
+    cancel_pending_ = false;  // a pad B is for this frame's confirm only
   }
   ImGui::End();
   ImGui::PopFont();
   DrivePad(io);  // after the tab bar: the tab shown this frame is known; its events apply at the next frame (HK12)
+}
+
+void MenuDialog::DrawQuitConfirm() {
+  // Centred on the display at each opening (BeginPopupModal's own centring is ImGuiCond_FirstUseEver only).
+  ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+  if (!ImGui::BeginPopupModal(kQuitConfirmId, nullptr,
+                              ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
+                                  ImGuiWindowFlags_NoSavedSettings)) {
+    return;
+  }
+  ImGui::TextUnformatted("Quit the game? Any unsaved progress will be lost.");
+  if (SessionLocked()) ImGui::TextUnformatted("You will leave the online session.");
+  PushQuitColours();
+  const bool quit = ImGui::Button("Quit");
+  ImGui::PopStyleColor(4);
+  ImGui::SameLine();
+  const bool cancel = ImGui::Button("Cancel");
+  ImGui::SetItemDefaultFocus();  // D2: Cancel is the first highlight on every route (only acts on the appearing frame)
+  if (quit) {
+    REXLOG_INFO("[doa4][menu] Quit Game pressed: closing the game");
+    rex::ui::Window* window = host_.window;
+    host_.defer([window] { window->RequestClose(); });
+  } else if (cancel || cancel_pending_) {
+    ImGui::CloseCurrentPopup();
+    confirm_open_ = false;
+    focus_pending_ = pad_menu::Spot::kQuitGame;  // applied after Quit Game's next submission (one frame later, HK74)
+    focus_by_pad_ = !cancel;  // HK82: a pad B (DrivePad) shows the cursor; a Cancel press leaves it to ImGui's own nav
+    REXLOG_INFO("[doa4][menu] quit confirm: cancelled ({})", cancel ? "Cancel" : "pad B");
+  }
+  ImGui::EndPopup();
 }
 
 // Task 12 fix round 2: the widest row any tab draws without wrapping, measured with the font in use (ImGui sizes a

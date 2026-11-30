@@ -212,6 +212,8 @@ bottom) to close it. You can also open and close it with the Xbox / PS button of
 **The menu from a controller** below). **Esc** is the menu's key until you change it
 under **Controls > Hotkeys**; the other keys named below are the defaults. Your choices are saved to `dead_or_alive_4.toml` next to the exe and come back on
 the next start. The menu has five tabs: **Game**, **Controls**, **Photo**, **Extras** and **Online**.
+The red **Quit Game** button at the top right asks first ("Quit the game? Any unsaved progress will be lost."):
+**Quit** closes the game, and **Cancel** (highlighted first) goes back to the menu.
 
 **Game**, from the top:
 - **Display mode:** Windowed, Borderless fullscreen, or Exclusive fullscreen (experimental). The note
@@ -351,6 +353,8 @@ menu drives it:
 - The D-pad or the left stick moves, **A** presses the highlighted control, **B** goes back (it closes an
   open drop-down list).
 - **LB** and **RB** step to the previous and next tab.
+- With the **Online** tab's name highlighted, **Right** goes up to **Quit Game** and **Left** comes back,
+  and in the window **Quit Game** opens, **B** is the same as **Cancel**.
 - The key buttons in the Keyboard and Hotkeys tables are skipped (a key is pressed on the keyboard, or
   clicked with the mouse); **Clear** and **Reset hotkeys** can be reached. To give a controller control a
   new button, click its row, then press the button (**A** or any other).

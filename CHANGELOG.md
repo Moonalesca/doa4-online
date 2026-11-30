@@ -17,6 +17,11 @@
   B to go back, LB and RB for the tabs. The game does not see that button. It needs the SDL input backend (the
   default); Windows' Xbox Game Bar and Steam's overlay may also react to that button, and the README says how to
   turn them off.
+- **Quit Game asks first.** The Esc menu's **Quit Game** opens a small window, "Quit the game? Any unsaved progress
+  will be lost." (in an online session also "You will leave the online session."): **Quit** closes the game, and
+  **Cancel** (highlighted first) or the controller's **B** goes back to the menu.
+- **The controller reaches Quit Game from the Online tab.** In the Esc menu, with the **Online** tab's name
+  highlighted, **Right** goes to **Quit Game**, and **Left** comes back to the tab.
 - **Alpha-152's teleport light takes her colour costume's colour.** In one of her colour costumes, the light of her
   teleport is drawn in that costume's colour instead of the retail teal, for each fighter on its own (also in Tag,
   online and in replays).
