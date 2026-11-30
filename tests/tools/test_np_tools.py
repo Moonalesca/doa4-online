@@ -7013,6 +7013,13 @@ def test_rp_pair_f1_delay(root):
         check(code == 2 and f"verdict refused: {want}" in lines and "nothing was created or started" in lines
               and rp_nothing_made(made, name),
               f"rp_pair F1 {opt} {value!r}: refused as the one text problem {want!r}, no copy folder: exit {code} {made}\n{out}")
+    # controller ruling (Task 4 fix): --delay-2 under --solo is refused as --mask-2 is (copy 2 never runs); a valid value, so
+    # the solo rule is the one problem
+    code, out, made = rp_refused(root, "drsolo", "1 quit\n", "--solo", "--delay-2", "2")
+    want = "--delay-2: copy 2 does not run under --solo"
+    check(code == 2 and f"verdict refused: {want}" in out.splitlines() and "nothing was created or started" in out.splitlines()
+          and rp_nothing_made(made, "drsolo"),
+          f"rp_pair F1 --solo --delay-2 2: refused as the one text problem {want!r}, no copy folder: exit {code} {made}\n{out}")
 
 
 def test_rp_pair_t21_extras_request(root):

@@ -984,7 +984,9 @@ def text_problems(a):
             p.append(f"--mask-{n} {value!r} is not a CPU mask (e.g. 0x3)")
     for n in (1, 2):  # F1: the game's netplay_delay range, so no value passes here that the copy would not take
         value = getattr(a, f"delay_{n}", None)
-        if value is not None and not re.fullmatch(DELAY_VALUE_RE, value):
+        if value is not None and n not in copies:  # controller ruling (Task 4 fix): as --mask-2 under --solo
+            p.append(f"--delay-{n}: copy {n} does not run under --solo")
+        elif value is not None and not re.fullmatch(DELAY_VALUE_RE, value):
             p.append(f"--delay-{n} {value!r} is not auto or 1 to 8")
     return p
 
