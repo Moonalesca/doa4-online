@@ -71,6 +71,35 @@ class NavFeed {
 // where this is false, so the button just assigned is not also fed to the menu.
 bool AnyNavKeyDown(const PadSample& s);
 
+// The pad's way to Quit Game and back, and its B in the quit confirm (HK67, HK68, HK69, HK77). Directions are
+// NavFeed's: the D-pad bit or the left stick strictly past +-16384, the two one key. A press is a key down in this
+// Step's sample and up in the previous Step's (all up before the first Step and after Reset).
+// - Confirm closed: a Right press with the highlight on the Online tab button jumps to Quit Game; a Left press with it
+//   on Quit Game jumps back to the Online tab button. At most one jump per Step.
+// - A jump's direction is withheld from `feed` (the D-pad bit cleared; lx set to 0 when the stick is past the threshold
+//   that way) from the jump's Step until a Step where that direction is up.
+// - Confirm open: never a jump; a B press cancels the confirm, and B is withheld from `feed` until a Step where B is up.
+//   A B press with the confirm closed changes nothing.
+// - Everything else in `feed` equals the sample.
+enum class Spot { kOther, kOnlineTab, kQuitGame };  // where ImGui's highlight is after this frame's draw
+enum class Jump { kNone, kToQuitGame, kToOnlineTab };
+struct QuitNavOut {
+  Jump jump = Jump::kNone;
+  bool cancel_confirm = false;  // a B press while the confirm is open
+  PadSample feed{};             // what NavFeed::Step gets this frame
+};
+class QuitNav {
+ public:
+  QuitNavOut Step(Spot highlight, bool confirm_open, const PadSample& now);
+  void Reset();  // with every NavFeed::Stop: the next Step starts from "nothing down"
+
+ private:
+  PadSample last_{};             // the previous Step's sample; all zero before the first Step and after Reset
+  bool hold_right_ = false;      // Right withheld from feed until a Step with Right up (HK68)
+  bool hold_left_ = false;       // Left withheld, the same
+  bool hold_b_ = false;          // B withheld until a Step with B up (HK67)
+};
+
 // HK45 on every route (Task 8 fix round 1): the menu's per-frame decision around a pad remap listen. A listen's last
 // press (the button just assigned) is never fed to the menu and never steps a tab, whether a pad drove the menu
 // before (opened by pad) or the press itself would make a pad drive it (opened by Escape or the keyboard's Guide key).

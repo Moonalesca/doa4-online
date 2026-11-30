@@ -692,6 +692,245 @@ static void close_hold_i2() {
   }
 }
 
+// ---- QuitNav (HK67, HK68, HK69, HK77) -------------------------------------------------------------------------------
+// Every check runs on every route (none sits behind a branch on a result), so a red run and a green run count the
+// same checks.
+
+static bool Same(const PadSample& a, const PadSample& b) {
+  return a.buttons == b.buttons && a.lx == b.lx && a.ly == b.ly;
+}
+
+static void quit_nav_right_on_online_jumps() {
+  {
+    QuitNav q;
+    const QuitNavOut o = q.Step(Spot::kOnlineTab, false, P(kRightBit));
+    CHECK(o.jump == Jump::kToQuitGame);
+    CHECK(!(o.feed.buttons & kRightBit));
+    CHECK(!o.cancel_confirm);
+  }
+  {
+    QuitNav q;  // the stick, just past the threshold; ly (Down) is fed untouched
+    const QuitNavOut o = q.Step(Spot::kOnlineTab, false, P(0, 16385, -20000));
+    CHECK(o.jump == Jump::kToQuitGame);
+    CHECK(Same(o.feed, P(0, 0, -20000)));
+  }
+  {
+    QuitNav q;  // strict: 16384 itself is not Right
+    const QuitNavOut o = q.Step(Spot::kOnlineTab, false, P(0, 16384));
+    CHECK(o.jump == Jump::kNone);
+    CHECK(Same(o.feed, P(0, 16384)));
+  }
+  {
+    QuitNav q;  // HK90: only the jump's direction leaves the feed; A and D-pad Up held on the jump Step stay
+    const QuitNavOut o = q.Step(Spot::kOnlineTab, false, P(kRightBit | kABit | kUpBit));
+    CHECK(o.jump == Jump::kToQuitGame);
+    CHECK(o.feed.buttons == (kABit | kUpBit));
+  }
+}
+
+static void quit_nav_left_on_quit_jumps_back() {
+  {
+    QuitNav q;
+    const QuitNavOut o = q.Step(Spot::kQuitGame, false, P(kLeftBit));
+    CHECK(o.jump == Jump::kToOnlineTab);
+    CHECK(!(o.feed.buttons & kLeftBit));
+    CHECK(!o.cancel_confirm);
+  }
+  {
+    QuitNav q;
+    const QuitNavOut o = q.Step(Spot::kQuitGame, false, P(0, -16385, 20000));
+    CHECK(o.jump == Jump::kToOnlineTab);
+    CHECK(Same(o.feed, P(0, 0, 20000)));
+  }
+  {
+    QuitNav q;
+    const QuitNavOut o = q.Step(Spot::kQuitGame, false, P(0, -16384));
+    CHECK(o.jump == Jump::kNone);
+    CHECK(Same(o.feed, P(0, -16384)));
+  }
+}
+
+static void quit_nav_other_spots_never_jump() {
+  struct Row {
+    Spot spot;
+    PadSample s;
+  };
+  const Row rows[] = {
+      {Spot::kQuitGame, P(kRightBit)}, {Spot::kQuitGame, P(0, 20000)},  {Spot::kOther, P(kRightBit)},
+      {Spot::kOther, P(0, 20000)},     {Spot::kOnlineTab, P(kLeftBit)}, {Spot::kOnlineTab, P(0, -20000)},
+      {Spot::kOther, P(kLeftBit)},     {Spot::kOther, P(0, -20000)},
+  };
+  for (const Row& r : rows) {
+    QuitNav q;
+    const QuitNavOut o = q.Step(r.spot, false, r.s);
+    CHECK(o.jump == Jump::kNone);
+    CHECK(Same(o.feed, r.s));
+  }
+}
+
+static void quit_nav_jump_needs_a_fresh_press() {
+  QuitNav q;
+  QuitNavOut o = q.Step(Spot::kOther, false, P(kRightBit));  // Right goes down elsewhere
+  CHECK(o.jump == Jump::kNone);
+  o = q.Step(Spot::kOnlineTab, false, P(kRightBit));  // still held on reaching the tab: no jump, fed
+  CHECK(o.jump == Jump::kNone);
+  CHECK(Same(o.feed, P(kRightBit)));
+  o = q.Step(Spot::kOnlineTab, false, P(0));
+  CHECK(o.jump == Jump::kNone);
+  o = q.Step(Spot::kOnlineTab, false, P(kRightBit));  // released, then pressed: the jump
+  CHECK(o.jump == Jump::kToQuitGame);
+
+  QuitNav l;  // the same for Left from Quit Game, by the stick
+  o = l.Step(Spot::kOther, false, P(0, -20000));
+  o = l.Step(Spot::kQuitGame, false, P(0, -20000));
+  CHECK(o.jump == Jump::kNone);
+  CHECK(Same(o.feed, P(0, -20000)));
+  o = l.Step(Spot::kQuitGame, false, P(0));
+  o = l.Step(Spot::kQuitGame, false, P(0, -20000));
+  CHECK(o.jump == Jump::kToOnlineTab);
+}
+
+static void quit_nav_withholds_until_release() {
+  QuitNav q;
+  QuitNavOut o = q.Step(Spot::kOnlineTab, false, P(kRightBit));
+  CHECK(o.jump == Jump::kToQuitGame);
+  const Spot spots[] = {Spot::kQuitGame, Spot::kOther, Spot::kOnlineTab};  // Right held over 3 Steps, any spot
+  for (const Spot s : spots) {
+    o = q.Step(s, false, P(kRightBit));
+    CHECK(o.jump == Jump::kNone);
+    CHECK(!(o.feed.buttons & kRightBit));
+  }
+  o = q.Step(Spot::kOther, false, P(kRightBit, 16384));  // still withheld; a stick not past the threshold stays
+  CHECK(Same(o.feed, P(0, 16384)));
+  o = q.Step(Spot::kOther, false, P(kRightBit, 30000));  // the stick joins the held D-pad: withheld too
+  CHECK(Same(o.feed, P(0, 0)));
+  o = q.Step(Spot::kQuitGame, false, P(0));  // Right up: the withhold ends
+  CHECK(Same(o.feed, P(0)));
+  o = q.Step(Spot::kOther, false, P(kRightBit));  // Right down again elsewhere: fed
+  CHECK(o.jump == Jump::kNone);
+  CHECK(Same(o.feed, P(kRightBit)));
+
+  QuitNav l;  // Left, by the stick
+  o = l.Step(Spot::kQuitGame, false, P(0, -20000));
+  CHECK(o.jump == Jump::kToOnlineTab);
+  o = l.Step(Spot::kOther, false, P(0, -20000, 20000));  // held: lx withheld, ly (Up) fed
+  CHECK(o.jump == Jump::kNone);
+  CHECK(Same(o.feed, P(0, 0, 20000)));
+  o = l.Step(Spot::kOther, false, P(0, -16000));  // up (not past the threshold): fed as it is
+  CHECK(Same(o.feed, P(0, -16000)));
+  o = l.Step(Spot::kOther, false, P(0, -20000));
+  CHECK(Same(o.feed, P(0, -20000)));
+}
+
+static void quit_nav_confirm_blocks_jumps() {
+  {
+    QuitNav q;
+    QuitNavOut o = q.Step(Spot::kOnlineTab, true, P(kRightBit));
+    CHECK(o.jump == Jump::kNone);
+    CHECK(!o.cancel_confirm);
+    CHECK(Same(o.feed, P(kRightBit)));
+    o = q.Step(Spot::kOnlineTab, false, P(kRightBit));  // the confirm closes with Right still held: no fresh press
+    CHECK(o.jump == Jump::kNone);
+    CHECK(Same(o.feed, P(kRightBit)));
+  }
+  {
+    QuitNav q;
+    const QuitNavOut o = q.Step(Spot::kQuitGame, true, P(kLeftBit));
+    CHECK(o.jump == Jump::kNone);
+    CHECK(Same(o.feed, P(kLeftBit)));
+  }
+}
+
+static void quit_nav_b_cancels_confirm_and_is_withheld() {
+  QuitNav q;
+  QuitNavOut o = q.Step(Spot::kOther, true, P(kBBit | kABit));  // B pressed with A held: only B leaves the feed
+  CHECK(o.cancel_confirm);
+  CHECK(o.jump == Jump::kNone);
+  CHECK(o.feed.buttons == kABit);
+  o = q.Step(Spot::kOther, false, P(kBBit));  // B held, the confirm now closed
+  CHECK(!o.cancel_confirm);
+  CHECK(!(o.feed.buttons & kBBit));
+  o = q.Step(Spot::kOther, false, P(0));  // B up: the withhold ends
+  CHECK(Same(o.feed, P(0)));
+  o = q.Step(Spot::kOther, false, P(kBBit));  // a later B with the confirm closed: fed
+  CHECK(Same(o.feed, P(kBBit)));
+
+  QuitNav h;  // B held while the confirm stays open: one cancel per press
+  o = h.Step(Spot::kOther, true, P(kBBit));
+  CHECK(o.cancel_confirm);
+  o = h.Step(Spot::kOther, true, P(kBBit));
+  CHECK(!o.cancel_confirm);
+  CHECK(!(o.feed.buttons & kBBit));
+}
+
+static void quit_nav_b_without_confirm_is_fed() {
+  QuitNav q;
+  QuitNavOut o = q.Step(Spot::kOther, false, P(kBBit));
+  CHECK(!o.cancel_confirm);
+  CHECK(Same(o.feed, P(kBBit)));
+  o = q.Step(Spot::kOther, true, P(kBBit));  // held as the confirm opens: no fresh press, fed
+  CHECK(!o.cancel_confirm);
+  CHECK(Same(o.feed, P(kBBit)));
+}
+
+static void quit_nav_reset_forgets_held() {
+  QuitNav q;
+  QuitNavOut o = q.Step(Spot::kOther, false, P(kRightBit));
+  q.Reset();
+  o = q.Step(Spot::kOnlineTab, false, P(kRightBit));  // held across Reset counts as new (as NavFeed after Stop)
+  CHECK(o.jump == Jump::kToQuitGame);
+
+  QuitNav b;
+  o = b.Step(Spot::kOther, false, P(kBBit));
+  b.Reset();
+  o = b.Step(Spot::kOther, true, P(kBBit));
+  CHECK(o.cancel_confirm);
+}
+
+static void quit_nav_stick_and_dpad_are_one_key() {
+  {
+    QuitNav q;  // D-pad first, the stick added
+    QuitNavOut o = q.Step(Spot::kOnlineTab, false, P(kRightBit));
+    CHECK(o.jump == Jump::kToQuitGame);
+    o = q.Step(Spot::kOnlineTab, false, P(kRightBit, 20000));  // a second-key version jumps again here
+    CHECK(o.jump == Jump::kNone);
+    CHECK(!(o.feed.buttons & kRightBit));
+    CHECK(o.feed.lx == 0);
+    o = q.Step(Spot::kOnlineTab, false, P(0, 20000));  // the D-pad lets go, the stick still holds it
+    CHECK(o.jump == Jump::kNone);
+    CHECK(Same(o.feed, P(0, 0)));
+  }
+  {
+    QuitNav q;  // the stick first, the D-pad added
+    QuitNavOut o = q.Step(Spot::kOnlineTab, false, P(0, 20000));
+    CHECK(o.jump == Jump::kToQuitGame);
+    o = q.Step(Spot::kOnlineTab, false, P(kRightBit, 20000));
+    CHECK(o.jump == Jump::kNone);
+    CHECK(!(o.feed.buttons & kRightBit));
+    CHECK(o.feed.lx == 0);
+  }
+}
+
+static void quit_nav_reset_clears_withholds() {
+  QuitNav q;
+  QuitNavOut o = q.Step(Spot::kOnlineTab, false, P(kRightBit));  // set-up: the jump, Right withheld (HK90)
+  CHECK(o.jump == Jump::kToQuitGame);
+  CHECK(!(o.feed.buttons & kRightBit));
+  q.Reset();
+  o = q.Step(Spot::kOther, false, P(kRightBit));  // a version that keeps the withhold drops Right here
+  CHECK(o.jump == Jump::kNone);
+  CHECK(Same(o.feed, P(kRightBit)));
+
+  QuitNav b;
+  o = b.Step(Spot::kOther, true, P(kBBit));  // set-up: the cancel, B withheld (HK90)
+  CHECK(o.cancel_confirm);
+  CHECK(!(o.feed.buttons & kBBit));
+  b.Reset();
+  o = b.Step(Spot::kOther, false, P(kBBit));
+  CHECK(!o.cancel_confirm);
+  CHECK(Same(o.feed, P(kBBit)));
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);  // every FAIL line is out before any crash
   std::printf("pad_menu_host_test: start\n");
@@ -721,6 +960,17 @@ int main() {
   listen_guard_escape_route();
   listen_guard_pad_route();
   close_hold_i2();
+  quit_nav_right_on_online_jumps();
+  quit_nav_left_on_quit_jumps_back();
+  quit_nav_other_spots_never_jump();
+  quit_nav_jump_needs_a_fresh_press();
+  quit_nav_withholds_until_release();
+  quit_nav_confirm_blocks_jumps();
+  quit_nav_b_cancels_confirm_and_is_withheld();
+  quit_nav_b_without_confirm_is_fed();
+  quit_nav_reset_forgets_held();
+  quit_nav_stick_and_dpad_are_one_key();
+  quit_nav_reset_clears_withholds();
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

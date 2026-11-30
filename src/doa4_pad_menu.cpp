@@ -72,6 +72,53 @@ int NextTab(int current, int count, int delta) {
 // HK45: the same key rules as NavFeed (Keys).
 bool AnyNavKeyDown(const PadSample& s) { return Keys(s) != 0; }
 
+// Directions by NavFeed's rules (Keys): the D-pad and the stick in one direction are one key, so a press is that key's
+// edge, and the stick joining a held D-pad (or the other way round) is no press.
+QuitNavOut QuitNav::Step(Spot highlight, bool confirm_open, const PadSample& now) {
+  const uint8_t was = Keys(last_), keys = Keys(now);
+  last_ = now;
+  const auto down = [&](Nav k) { return (keys & Bit(k)) != 0; };
+  const auto pressed = [&](Nav k) { return down(k) && !(was & Bit(k)); };
+  // a withhold ends at a Step where its key is up (before this Step's press can set it again)
+  if (!down(Nav::kRight)) hold_right_ = false;
+  if (!down(Nav::kLeft)) hold_left_ = false;
+  if (!down(Nav::kCancel)) hold_b_ = false;
+
+  QuitNavOut out;
+  if (confirm_open) {
+    if (pressed(Nav::kCancel)) {  // HK67; HK69: no jump while the confirm is open
+      out.cancel_confirm = true;
+      hold_b_ = true;
+    }
+  } else if (highlight == Spot::kOnlineTab && pressed(Nav::kRight)) {
+    out.jump = Jump::kToQuitGame;
+    hold_right_ = true;
+  } else if (highlight == Spot::kQuitGame && pressed(Nav::kLeft)) {
+    out.jump = Jump::kToOnlineTab;
+    hold_left_ = true;
+  }
+
+  out.feed = now;  // HK68: a withheld direction (and a withheld B) leaves the feed; nothing else does
+  if (hold_right_) {
+    out.feed.buttons = static_cast<uint16_t>(out.feed.buttons & ~kDpadRight);
+    if (out.feed.lx > kStickThreshold) out.feed.lx = 0;
+  }
+  if (hold_left_) {
+    out.feed.buttons = static_cast<uint16_t>(out.feed.buttons & ~kDpadLeft);
+    if (out.feed.lx < -kStickThreshold) out.feed.lx = 0;
+  }
+  if (hold_b_) out.feed.buttons = static_cast<uint16_t>(out.feed.buttons & ~kB);
+  return out;
+}
+
+// HK77: everything forgotten, as NavFeed after Stop: a key still held counts as a new press at the next Step.
+void QuitNav::Reset() {
+  last_ = PadSample{};
+  hold_right_ = false;
+  hold_left_ = false;
+  hold_b_ = false;
+}
+
 PadFrameOut ListenGuard::Step(const PadFrameIn& in) {
   PadFrameOut out;
   // first, on every frame, a pad driving or not (the fix: tracked before any claim)
