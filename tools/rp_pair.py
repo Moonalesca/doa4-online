@@ -106,9 +106,10 @@ LOG_LIMIT_ARG = "--log_max_file_size_mb=64"
 # for every copy by --xma-trace and by nothing else (never in the shared np_runs/rp/bin toml).
 XMA_TRACE_ARG = "--xma_trace=true"
 # F1 (input delay pairs): --delay-k VALUE gives copy k the game's two input delay cvars, netplay_delay_auto (bool) and
-# netplay_delay (1 to 8): auto -> --netplay_delay_auto=true; N -> --netplay_delay_auto=false --netplay_delay=N. VALUE is auto
-# or one digit 1 to 8 (no leading zero, no sign, case as written); anything else is a text problem of stage 1.
-DELAY_VALUE_RE = r"auto|[1-8]"
+# netplay_delay (2 to 8): auto -> --netplay_delay_auto=true; N -> --netplay_delay_auto=false --netplay_delay=N. VALUE is auto
+# or one digit 2 to 8 (no leading zero, no sign, case as written; Task 5c: the user's 2-8, 2026-11-30); anything else is a
+# text problem of stage 1.
+DELAY_VALUE_RE = r"auto|[2-8]"
 
 
 def delay_args(value):
@@ -879,7 +880,7 @@ def text_problems(a):
     The rules: NAME is a plain name (RUN_NAME_RE: every name the run makes under --runs is built from it, run_name); the
     copies' indexes and names; rule 1 of the guard (spelling_problem) on every path option, as given and made absolute; the
     options that need --rp or --rp on, and their values; the CPU masks (and --mask-2 under --solo); the input delays (F1):
-    --delay-1 / --delay-2 auto or 1 to 8 (DELAY_VALUE_RE, the whole text), and --delay-2 under --solo."""
+    --delay-1 / --delay-2 auto or 2 to 8 (DELAY_VALUE_RE, the whole text), and --delay-2 under --solo."""
     p = []
     copies = (1,) if a.solo else (1, 2)
     if not (isinstance(a.name, str) and RUN_NAME_RE.fullmatch(a.name)):
@@ -988,7 +989,7 @@ def text_problems(a):
         if value is not None and n not in copies:  # controller ruling (Task 4 fix): as --mask-2 under --solo
             p.append(f"--delay-{n}: copy {n} does not run under --solo")
         elif value is not None and not re.fullmatch(DELAY_VALUE_RE, value):
-            p.append(f"--delay-{n} {value!r} is not auto or 1 to 8")
+            p.append(f"--delay-{n} {value!r} is not auto or 2 to 8")
     return p
 
 
@@ -2375,7 +2376,7 @@ def build_parser():
                          "launch and ends it during the run (without it they are only named in the verdict file)")
     ap.add_argument("--xma-trace", action="store_true",
                     help=f"{XMA_TRACE_ARG} for every copy: the SDK's XMA trace lines ([xma_trace] ...) in game.log")
-    ap.add_argument("--delay-1", help="copy 1's input delay: auto (--netplay_delay_auto=true) or 1 to 8 "
+    ap.add_argument("--delay-1", help="copy 1's input delay: auto (--netplay_delay_auto=true) or 2 to 8 "
                                       "(--netplay_delay_auto=false --netplay_delay=N); default neither argument")
     ap.add_argument("--delay-2", help="copy 2's input delay (as --delay-1)")
     ap.add_argument("--extras-request", action="store_true",

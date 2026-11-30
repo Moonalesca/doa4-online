@@ -49,8 +49,8 @@ the run (see "The user's save" below). Arguments: --game_data_root=<DOA4_ROOT>/x
 --log_file=<run>/game.log, --audio_mute=true, --log_max_file_size_mb=64, --cache_path=<--cache>, then (F1, the input
 delay pairs) with --delay-k VALUE for copy k: --delay-k auto gives --netplay_delay_auto=true, --delay-k N gives
 --netplay_delay_auto=false --netplay_delay=N (the game's two input delay cvars); without the option neither. VALUE is auto
-or one digit 1 to 8 (no leading zero, no sign, lower case); any other text (0, 9, 02, AUTO, an empty value) is refused
-before anything ("--delay-k 'X' is not auto or 1 to 8"), and --delay-2 under --solo is refused as --mask-2 is ("--delay-2:
+or one digit 2 to 8 (no leading zero, no sign, lower case); any other text (1, 0, 9, 02, AUTO, an empty value) is refused
+before anything ("--delay-k 'X' is not auto or 2 to 8"), and --delay-2 under --solo is refused as --mask-2 is ("--delay-2:
 copy 2 does not run under --solo"). command.txt shows them. And last, with
 --xma-trace only, --xma_trace=true (the SDK's XMA trace switch, off by default: "[xma_trace] ..." lines in game.log; the
 look-around's U4; command.txt shows it; nothing else sets it, np_runs/rp/bin's toml never). Started directly from the
@@ -604,7 +604,7 @@ Refusals before anything (nothing is created or started): a NAME that is not a p
 index outside 1-2, an invalid or
 repeated name, a missing exe or save, a scenario error (with its line number), options that need --rp on (--ping, --poke,
 --poke-copy, --stats-copy, --answers) or --rp (--diag), a --ping or --poke the game would refuse (R174), an
-answers file that cannot be read, a bad CPU mask, a --delay-1 / --delay-2 that is not auto or 1 to 8 (or --delay-2
+answers file that cannot be read, a bad CPU mask, a --delay-1 / --delay-2 that is not auto or 2 to 8 (or --delay-2
 under --solo),
 an existing run folder or verdict file, an existing NAME_pair.txt.tmp (a file, a folder, a link, read-only or not), a
 non-empty NAME_meet, and a running dead_or_alive_4.exe this driver did not start
