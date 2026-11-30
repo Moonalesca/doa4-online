@@ -705,6 +705,38 @@ static void TestUpdateButton() {
   CHECK(!Describe(c).update_enabled);
 }
 
+// RecompLauncher (issue #27 Task 2): a game the launcher started shows the launcher line in the button's place and no
+// start-up notice toggle; the button is never enabled. Without the launcher, every output is today's (both drawn).
+static void TestLauncherLine() {
+  int launcher_cases = 0;
+  for (bool session : {false, true}) {
+    for (State s : {State::kOffline, State::kHosting, State::kConnected, State::kInSession}) {
+      for (bool busy : {false, true}) {
+        In in = Open(s, false);
+        in.in_session = session;
+        in.update_busy = busy;
+        In plain = in;
+        in.launcher = true;
+        const View v = Describe(in), p = Describe(plain);
+        CHECK(!v.show_update_button);
+        CHECK(!v.show_notice_toggle);
+        CHECK(!v.update_enabled);
+        CHECK_EQ(v.update_line, "Updates come through RecompLauncher.");
+        CHECK_EQ(v.update_note, "");  // the note speaks of the button, which is not drawn
+        CHECK(v.release_notes_enabled == p.release_notes_enabled);  // "Read release notes" stays as it is
+        CHECK(v.join_host_enabled == p.join_host_enabled && v.join_host_note == p.join_host_note);
+        CHECK(p.show_update_button);
+        CHECK(p.show_notice_toggle);
+        CHECK_EQ(p.update_line, "");
+        ++launcher_cases;
+      }
+    }
+  }
+  CHECK(launcher_cases == 16);
+  const View none = Describe(In{});  // the default In: no launcher
+  CHECK(none.show_update_button && none.show_notice_toggle && none.update_enabled && none.update_line.empty());
+}
+
 // Review fix round I-1: while a check downloads, and after it swapped files in this process, Host and Join are disabled
 // with the reason beside them; a download also disables the button itself (one check at a time).
 static void TestUpdateLocksJoinHost() {
@@ -857,6 +889,147 @@ static void TestSuitsImportEnabledOnlyOffline() {
   }
 }
 
+// ---- DOA2U one-pick import (plan Task 5b; plan-check S6, S9, N11) ------------------------------------------------------
+// Literal texts from constraints.md "Exact player texts" (not read back from the code).
+static const char* const kD2uBusy = "Wait for the DOA2U import to finish first.";
+static const char* const kD2uUnsupported = "The DOA2U import runs on Windows only for now.";
+
+// S6, and the locked route "the relaunch into a session" (restart_into_session, reached only through Host and Join): busy
+// (kQueued or kRunning) turns Join and Host off with kBusyText, placed after kSuitsBusyText; the restart and update notes win.
+static void TestDoa2uBusyDisablesJoinHost() {
+  In in;
+  in.doa2u_import_busy = true;
+  const View v = Describe(in);
+  CHECK(!v.join_host_enabled);
+  CHECK_EQ(v.join_host_note, kD2uBusy);
+  CHECK(v.show_join && v.show_host);  // still shown, disabled
+  CHECK(!v.show_restart);
+  CHECK(v.update_enabled);         // Check for Updates swaps files but relaunches nothing; its Restart is locked instead
+  CHECK(v.suits_import_enabled);   // the X2 button follows its own rule
+  CHECK_EQ(TabLogLine(in, Describe(in)), std::string("[doa4][NET] tab: offline start=0 leave=0 join_host=0 note=") + kD2uBusy);
+  // an opened lobby that is Offline again, and every lobby state, is gated the same way
+  for (State s : {State::kOffline, State::kHosting, State::kConnecting, State::kConnected}) {
+    for (bool host : {false, true}) {
+      In o = Open(s, host);
+      o.doa2u_import_busy = true;
+      CHECK(!Describe(o).join_host_enabled);
+      CHECK_EQ(Describe(o).join_host_note, kD2uBusy);
+    }
+  }
+  // the note order: kRestartText, kSuitsRestartText, kBusyText, kSuitsBusyText, then DOA2U's kBusyText
+  In sb = in;
+  sb.suits_import_busy = true;
+  CHECK_EQ(Describe(sb).join_host_note, "The swimsuits are being imported.");
+  In ub = in;
+  ub.update_busy = true;
+  CHECK_EQ(Describe(ub).join_host_note, "An update is downloading.");
+  In sr = in;
+  sr.suits_restart_pending = true;
+  CHECK_EQ(Describe(sr).join_host_note, "Restart the game to use the new swimsuits online.");
+  In rp = in;
+  rp.restart_pending = true;
+  CHECK_EQ(Describe(rp).join_host_note, "Restart the game to finish the update.");
+  for (const View& w : {Describe(sb), Describe(ub), Describe(sr), Describe(rp)}) CHECK(!w.join_host_enabled);
+  // not busy: the field changes nothing (the control and the note as without it)
+  In idle;
+  idle.doa2u_import_busy = false;
+  CHECK(Describe(idle).join_host_enabled);
+  CHECK_EQ(Describe(idle).join_host_note, "");
+}
+
+// S9, the locked route MenuDialog::Restart (doa4_menu.cpp; the "Restart now" buttons, the update's Restart, the test action):
+// refused while busy, with kBusyText and one log line; not refused otherwise, and then nothing is written.
+static void TestDoa2uRelaunchLockMenuRestart() {
+  std::string status = "unchanged";
+  std::vector<std::string> log;
+  auto sink = [&](const std::string& l) { log.push_back(l); };
+  CHECK(RefuseRelaunch(true, "restart", &status, sink));
+  CHECK_EQ(status, kD2uBusy);
+  CHECK(log.size() == 1);
+  if (log.size() == 1) CHECK_EQ(log[0], "[doa4][DOA2U-IMPORT] refused restart: the import is busy");
+  status = "unchanged";
+  log.clear();
+  CHECK(!RefuseRelaunch(false, "restart", &status, sink));
+  CHECK_EQ(status, "unchanged");
+  CHECK(log.empty());
+  CHECK(RefuseRelaunch(true, "restart", nullptr, {}));  // null status and empty log are allowed
+  CHECK(!RefuseRelaunch(false, "restart", nullptr, {}));
+}
+
+// N11: the Esc menu's DOA2U enable rule. One row per rule, then the order where two hold.
+static void TestDoa2uExtrasGate() {
+  Doa2uImportGate ok;
+  ok.flow = true;
+  ok.windows = true;
+  ok.lobby = true;
+  CHECK_EQ(Doa2uImportDisabledWhy(ok), "");
+  // 5b fix 1 (M6): only in a lobby process; the default fails closed; a session's own text comes first
+  Doa2uImportGate match = ok;
+  match.lobby = false;
+  CHECK_EQ(Doa2uImportDisabledWhy(match), "Not in a record or replay run");
+  CHECK_EQ(Doa2uImportDisabledWhy(Doa2uImportGate{}), "no import in this build");
+  Doa2uImportGate dflt;
+  dflt.flow = true;
+  CHECK_EQ(Doa2uImportDisabledWhy(dflt), "Not in a record or replay run");
+  Doa2uImportGate in_session = match;
+  in_session.session_locked = true;
+  CHECK_EQ(Doa2uImportDisabledWhy(in_session), "Not during an online session");
+  const In offline;  // no lobby: online play off
+  Doa2uImportGate with_online = ok;
+  with_online.online = &offline;
+  CHECK_EQ(Doa2uImportDisabledWhy(with_online), "");
+  Doa2uImportGate none = ok;
+  none.flow = false;
+  CHECK_EQ(Doa2uImportDisabledWhy(none), "no import in this build");
+  Doa2uImportGate linux_ = ok;
+  linux_.windows = false;
+  CHECK_EQ(Doa2uImportDisabledWhy(linux_), kD2uUnsupported);
+  Doa2uImportGate busy = ok;
+  busy.busy = true;
+  CHECK_EQ(Doa2uImportDisabledWhy(busy), kD2uBusy);
+  Doa2uImportGate vanilla = ok;
+  vanilla.vanilla = true;
+  CHECK_EQ(Doa2uImportDisabledWhy(vanilla), "off: vanilla mode");
+  Doa2uImportGate session = ok;
+  session.session_locked = true;
+  CHECK_EQ(Doa2uImportDisabledWhy(session), "Not during an online session");
+  int online_off = 0;
+  for (State s : {State::kHosting, State::kConnecting, State::kConnected, State::kStarting, State::kRestarting,
+                  State::kInSession}) {
+    for (bool host : {false, true}) {
+      const In in = Open(s, host);
+      Doa2uImportGate g = ok;
+      g.online = &in;
+      CHECK_EQ(Doa2uImportDisabledWhy(g), "online play is on: disconnect first");
+      ++online_off;
+    }
+  }
+  CHECK(online_off == 12);
+  const In reopened = Open(State::kOffline, true);  // a lobby that is Offline again
+  Doa2uImportGate r = ok;
+  r.online = &reopened;
+  CHECK_EQ(Doa2uImportDisabledWhy(r), "");
+  // the order: no flow, not Windows, busy, vanilla, session, online
+  Doa2uImportGate a = ok;
+  a.flow = false;
+  a.windows = false;
+  CHECK_EQ(Doa2uImportDisabledWhy(a), "no import in this build");
+  Doa2uImportGate b = linux_;
+  b.busy = true;
+  b.vanilla = true;
+  CHECK_EQ(Doa2uImportDisabledWhy(b), kD2uUnsupported);
+  Doa2uImportGate c = busy;
+  c.vanilla = true;
+  CHECK_EQ(Doa2uImportDisabledWhy(c), kD2uBusy);
+  Doa2uImportGate d = vanilla;
+  d.session_locked = true;
+  CHECK_EQ(Doa2uImportDisabledWhy(d), "off: vanilla mode");
+  const In hosting = Open(State::kHosting, true);
+  Doa2uImportGate e = session;
+  e.online = &hosting;
+  CHECK_EQ(Doa2uImportDisabledWhy(e), "Not during an online session");
+}
+
 // The new flags false give today's View for every existing case, enumerated by data against the pre-Task-6 rules
 // (restated here as the reference, not read back from Describe).
 static void TestDefaultsUnchanged() {
@@ -876,6 +1049,7 @@ static void TestDefaultsUnchanged() {
               in.restart_pending = restart_pending;
               in.suits_import_busy = false;
               in.suits_restart_pending = false;
+              in.doa2u_import_busy = false;
               const View v = Describe(in);
               const State eff = !lobby_open && !in_session ? State::kOffline : s;
               const bool open = eff != State::kOffline || in_session;
@@ -1011,12 +1185,16 @@ int main() {
   TestRouterLineOnlyHostHosting();
   TestDelayPickLine();
   TestUpdateButton();
+  TestLauncherLine();
   TestUpdateLocksJoinHost();
   TestJoinerCodeWhileConnecting();
   TestSuitsBusyDisablesJoinHost();
   TestSuitsRestartDisablesJoinHost();
   TestUpdaterRestartTextWins();
   TestSuitsImportEnabledOnlyOffline();
+  TestDoa2uBusyDisablesJoinHost();
+  TestDoa2uRelaunchLockMenuRestart();
+  TestDoa2uExtrasGate();
   TestDefaultsUnchanged();
   TestReleaseNotesButton();
   TestUnwrappedNotes();

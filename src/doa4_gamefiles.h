@@ -51,30 +51,23 @@ struct StartChoice {
 
 // The command line's --game_data_root first (used when it holds default.xex;
 // otherwise the setup screen, naming it), then the saved doa4_game_files (the
-// same), then the setup screen. With `fits` (PathFitsCodePage in the game), a
-// saved folder it rejects opens the setup screen with that reason.
+// same), then the setup screen. Any path is usable: the SDK reads its roots as
+// UTF-8 (the old code-page refusal was lifted, ledger U20).
 StartChoice ChooseStartPath(const std::filesystem::path& command_line,
                             const std::filesystem::path& saved,
-                            const std::function<bool(const std::filesystem::path&)>& has_xex,
-                            const std::function<bool(const std::filesystem::path&)>& fits = {});
+                            const std::function<bool(const std::filesystem::path&)>& has_xex);
 
 // The folder for saves and the shader cache. `sdk_value` is what the SDK
 // resolved (the command line's --user_data_root when `from_command_line`,
 // else its default); `saved` is doa4_user_data. Order: command line, saved
-// (when usable), default.
+// (any path), default.
 enum class UserDataSource { kCommandLine, kSaved, kDefault };
 struct UserDataChoice {
   std::filesystem::path path;
   UserDataSource source = UserDataSource::kDefault;
-  std::string note;  // UTF-8; why a saved folder was not used, for the log
 };
 UserDataChoice ChooseUserData(const std::filesystem::path& sdk_value, bool from_command_line,
                               const std::filesystem::path& saved);
-
-// The path converts to the Windows ANSI code page without loss. The SDK's
-// runtime turns the game folder into ANSI text while it starts and throws
-// (ending the game) on a name it cannot convert, so such folders are refused.
-bool PathFitsCodePage(const std::filesystem::path& path);
 
 // What the Esc menu's Game tab shows: the folder in use, a note (UTF-8; empty
 // for none) and whether Change is offered. `saved` is doa4_game_files now
@@ -95,7 +88,6 @@ enum class Verdict {
   kWrongVersion,  // default.xex is not the supported one
   kUnreadable,    // the file or folder could not be read
   kIncomplete,    // a folder still holding a .part file (an interrupted extraction)
-  kPathUnsupported,  // a folder whose path PathFitsCodePage rejects
 };
 
 struct ImageCheck {

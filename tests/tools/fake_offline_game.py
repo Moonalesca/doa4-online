@@ -1,6 +1,6 @@
 """A stand-in for dead_or_alive_4.exe in tools/np_offline_check.py's test (tests/tools/test_np_tools.py).
-Takes the game's command line (only --log_file= is read), writes the two environment variables the
-check hands the game into that log and exits at once. Nothing of the real game or its data is touched.
+Takes the game's command line (--log_file= and --user_data_root= are read), writes the environment variables the
+check hands the game and its arguments into that log and exits at once. Nothing of the real game or its data is touched.
 """
 import os
 import sys
@@ -26,6 +26,9 @@ def main():
         f.write(f"stand-in offline game: {SDL_PADS}={os.environ.get(SDL_PADS, '(unset)')}\n")
         f.write(f"stand-in offline game: DOA4_PHOTO_TEST={os.environ.get('DOA4_PHOTO_TEST', '(unset)')}\n")
         f.write(f"stand-in offline game: DOA4_NP={os.environ.get('DOA4_NP', '(unset)')}\n")
+        for var in ("DOA4_LIBRARY_TEST_FORCE", "DOA4_SUITS_PHOTOS"):
+            f.write(f"stand-in offline game: {var}={os.environ.get(var, '(unset)')}\n")
+        f.write(f"stand-in offline game: args={' '.join(sys.argv[1:])}\n")
 
 
 if __name__ == "__main__":

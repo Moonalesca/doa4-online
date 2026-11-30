@@ -27,6 +27,8 @@ struct In {
   bool restart_pending = false;  // updater::RestartPending(): this process swapped a release in
   bool suits_import_busy = false;       // the Esc menu's swimsuit import runs
   bool suits_restart_pending = false;   // an Esc import changed the swimsuit folder: latched until the next start
+  bool doa2u_import_busy = false;       // the app's DOA2U import runs or waits for the swap (doa2u_import::Flow::busy)
+  bool launcher = false;  // RecompLauncher started the game (issue #27; the app's launcher_)
 };
 
 struct View {
@@ -54,6 +56,12 @@ struct View {
   // was never opened), no session runs and no check is running; update_note is updater::kOnlineText when online.
   bool update_enabled = false;
   std::string update_note;
+  // RecompLauncher (issue #27): with In::launcher the button and the start-up notice toggle are not drawn, update_line
+  // (launcher::kUpdatesText) is drawn in the button's place, update_enabled is false and update_note is empty. Without
+  // it: both drawn, update_line empty.
+  bool show_update_button = true;
+  bool show_notice_toggle = true;
+  std::string update_line;
   // "Read release notes" (menu-width and release-notes design): disabled during an online session, as Check for Updates
   // is, so a match never loses focus to a browser; the same lobby-and-session condition, without update_busy.
   bool release_notes_enabled = false;
@@ -67,11 +75,40 @@ struct View {
   bool suits_import_enabled = false;
 };
 
-// join_host_note texts for the swimsuit import (the note order is kRestartText, kSuitsRestartText, kBusyText, kSuitsBusyText).
+// join_host_note texts for the swimsuit import (the note order is kRestartText, kSuitsRestartText, kBusyText, kSuitsBusyText,
+// then the DOA2U import's doa2u_import::kBusyText).
 inline constexpr const char* kSuitsRestartText = "Restart the game to use the new swimsuits online.";
 inline constexpr const char* kSuitsBusyText = "The swimsuits are being imported.";
 
 View Describe(const In& in);
+
+// The relaunch lock (one-pick spec 11.1, plan-check S9 and N11): a route that ends this lobby process to start its
+// replacement is refused while the DOA2U import is busy, so a relaunch never kills it. MenuDialog::Restart (every
+// "Restart now" button, the update's Restart, the test action "restart") reads it; the relaunch into a session is locked
+// by join_host_enabled (Describe). True = refused: *status (may be null) gets doa2u_import::kBusyText and `log` (may be
+// empty) gets "[doa4][DOA2U-IMPORT] refused <action>: the import is busy".
+bool RefuseRelaunch(bool doa2u_import_busy, std::string_view action, std::string* status,
+                    const std::function<void(const std::string&)>& log);
+
+// The Esc menu's DOA2U section (plan-check N11, spec 4.6): MenuDialog::SuitsImportEnabled's rules, plus non-Windows.
+struct Doa2uImportGate {
+  bool flow = false;            // the app's DOA2U Flow exists (MenuHost::doa2u_import)
+  bool windows = true;          // doa2u_import::kWindows
+  bool busy = false;            // that Flow is busy
+  bool vanilla = false;         // vanilla::Running()
+  bool session_locked = false;  // LockedInSession(Control::kExtras, SessionLocked())
+  const In* online = nullptr;   // the Online tab's In (MenuHost::online.state); null: no online state
+  bool lobby = false;           // a lobby process (doa2u_import::StartAllowed; 5b fix 1, M6); false fails closed
+};
+inline constexpr const char* kDoa2uNotLobbyText = "Not in a record or replay run";
+// vanilla::kOffText, which doa4_menu.cpp static_asserts equal (doa4_vanilla.h is not for this pure file).
+inline constexpr const char* kDoa2uVanillaText = "off: vanilla mode";
+// "" = enabled; else the text under the disabled buttons. The first that holds, in this order: no flow ("no import in this
+// build"), not Windows (doa2u_import::kUnsupportedLine), busy (doa2u_import::kBusyText), vanilla (kDoa2uVanillaText),
+// session_locked (kLockedText), online play on (!Describe(*online).suits_import_enabled: "online play is on: disconnect
+// first"), then not a lobby process (kDoa2uNotLobbyText: a record or replay run; a session already gave kLockedText).
+// SuitsImportEnabled's texts and order, with non-Windows second: on Linux no other answer could change it.
+std::string Doa2uImportDisabledWhy(const Doa2uImportGate& gate);
 
 // The notes Draw shows unwrapped, each on its own line (rows the menu's window must fit, so the menu measures them):
 // diagnostics_line, display_note, session_note, code_note, join_host_note, delay_pick_line, in that order. event_line

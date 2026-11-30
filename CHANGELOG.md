@@ -3,6 +3,9 @@
 ## 0.3.9 (not released yet)
 
 ### New
+- **RecompLauncher can install the game.** The download is now `DOA4-<tag>-Windows-x64.zip` and carries a
+  `recomplauncher.json`, so [RecompLauncher](https://github.com/elripalda/RecompLauncher) can set the game up from
+  your own copy and back up its saves (issue #27).
 - **The hotkeys can be rebound.** The Controls tab of the Esc menu has a **Hotkeys** table: the menu, fullscreen,
   photo, frames per second, online ping, audio-glitch mark, diagnostics, debug, settings and console keys. Click a
   key and press the one you want, **Clear** a row, or use **Reset hotkeys**. A key another row already uses is

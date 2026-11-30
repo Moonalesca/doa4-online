@@ -1,0 +1,4 @@
+# A second outfit with a label already used in this source (Task 4 ruling Q4.2).
+result=skipped
+skip_line=9
+error=line 9: outfit 'k1' is declared twice (first on line 6)

@@ -1,0 +1,8 @@
+doa4-costumes 2
+file k1-body.tpr 4096 a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+file k1-body.cat 2048 b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
+file hair1-part.tpr 512 e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5
+file hair1-part.cat 256 f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6
+part 3 hair1 hair1-part.tpr hair1-part.cat HAIR_DOWN
+outfit 3 many 1 hair1,none,retail:0,retail:1,retail:2,retail:3,retail:4,retail:5,retail:6,retail:7,retail:8,retail:9,retail:10,retail:11,retail:12,retail:13
+body k1-body.tpr k1-body.cat

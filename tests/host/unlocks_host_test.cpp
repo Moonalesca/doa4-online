@@ -889,6 +889,120 @@ static void TestIsWipedSeesEveryField() {
 }
 
 // Every test, on the tables set by UseTables.
+// ---- Costume library Task 9: the threshold readers' index, and the save beside 200 library costumes ----
+
+// sub_8249A710 and sub_824C5BD0 read the 15-word table at 0x82C42540 at count - 2, or count - 3 when her costumes are
+// complete (census Q3, ruling C11). ThresholdIndex is that index clamped to the table (0..14).
+static void TestThresholdIndex() {
+  CHECK(kThresholdWords == 15);
+  CHECK(ThresholdIndex(2, 2) == 0);
+  CHECK(ThresholdIndex(16, 2) == 14);
+  CHECK(ThresholdIndex(17, 2) == 14);
+  CHECK(ThresholdIndex(255, 2) == 14);
+  CHECK(ThresholdIndex(17, 3) == 14);
+  CHECK(ThresholdIndex(1, 2) == 0);
+  CHECK(ThresholdIndex(15, 2) == 13 && ThresholdIndex(16, 3) == 13);  // the last two inside, not clamped
+  // What the two hooks read (ruling C61): the game's own index for every count a match process can hold (max <= 17, C60):
+  // 0..16 at bias 2 and 0..17 at bias 3, the word before the table included (a girl of two costumes at her maximum reads
+  // count 2 - 3 = -1 in the retail game: Alpha-152 and charId 17 have maximum 2). Past the table, the clamped one.
+  bool game = true, clamped = true;
+  for (uint32_t count = 0; count <= 16; ++count) game = game && ThresholdRead(count, 2) == int32_t(count) - 2;
+  for (uint32_t count = 0; count <= 17; ++count) game = game && ThresholdRead(count, 3) == int32_t(count) - 3;
+  for (uint32_t count = 17; count <= 255; ++count) clamped = clamped && ThresholdRead(count, 2) == 14;
+  for (uint32_t count = 18; count <= 255; ++count) clamped = clamped && ThresholdRead(count, 3) == 14;
+  CHECK(game);
+  CHECK(clamped);
+  bool agree = true;  // inside the table the read IS ThresholdIndex
+  for (uint32_t bias : {2u, 3u}) {
+    for (uint32_t count = bias; count <= bias + 14; ++count) agree = agree && ThresholdRead(count, bias) == int32_t(ThresholdIndex(count, bias));
+  }
+  CHECK(agree);
+  // The hooks pass the count as the game holds it after its complete step (count, or count - 1 as a byte) with bias 2
+  // (doa4_threshold_readers.cpp): for every count from 1 that is the (count, 3) read.
+  bool folded = true;
+  for (uint32_t count = 1; count <= 255; ++count) folded = folded && ThresholdRead(count - 1, 2) == ThresholdRead(count, 3);
+  CHECK(folded);
+}
+
+// Ruling C65: girl A with 200 appended LIBRARY costumes (her table maximum = her own + 200, counted through SetSuitCostumes).
+// For each writer of the save's count, a count below, at and above her retail maximum: the byte after is the byte before,
+// except where the writer's job is to write, and then it writes her OWN maximum (or 2, the wipe), never into the 200.
+// ApplyUnlock(kTable) is the session copy's writer (match path): today's behaviour pinned, the table's whole maximum.
+static void TestSaveBesideLibraryCostumes() {
+  constexpr int kLibrary = 200;
+  const int index = KasumiIndex();
+  const int own = BaseMax(index);
+  const int table = own + kLibrary;
+  CHECK(table <= 255 && own - 1 >= kStartingCostumes);  // precondition
+  std::array<uint8_t, kCharIdCount> library{};
+  library[kCharA] = kLibrary;
+  const auto start = [&](FakeGuest& g, int count) {
+    Setup(g, g_fresh);
+    g.bytes[kMaxCostumes + kCharA] = uint8_t(table);
+    g.bytes[kP + kCostumeCount + uint32_t(index)] = uint8_t(count);
+    SetSuitCostumes(library);
+  };
+  const uint32_t at = kP + kCostumeCount + uint32_t(index);
+  for (const int count : {own - 1, own, own + 1, own + 100}) {
+    const int raised = count < own ? own : count;  // a writer whose job is her own maximum
+    {
+      FakeGuest g;
+      start(g, count);
+      ApplyUnlock(g.guest, kP, Unlock::kCostumes);
+      CHECK(g.Get(at) == raised);
+    }
+    {
+      FakeGuest g;
+      start(g, count);
+      ApplyUnlock(g.guest, kP, Unlock::kCostumes, CostumeMax::kTable);
+      CHECK(g.Get(at) == table);  // the session copy: the whole table maximum (pinned, not changed by Task 9)
+    }
+    {
+      FakeGuest g;
+      start(g, count);
+      RaiseCostumes(g.guest, kP, kCharA);
+      CHECK(g.Get(at) == raised);
+    }
+    {
+      FakeGuest g;
+      start(g, count);
+      ClampCostumeCounts(g.guest, kP);
+      CHECK(g.Get(at) == count);  // never raises; nothing here is above her table maximum
+    }
+    {
+      FakeGuest g;
+      start(g, count);
+      WipeUnlocks(g.guest, kP);
+      CHECK(g.Get(at) == kStartingCostumes);
+    }
+  }
+  {  // The clamp's own job: a count above the table maximum comes down to it.
+    FakeGuest g;
+    start(g, 255);
+    CHECK(ClampCostumeCounts(g.guest, kP) == 1 && g.Get(at) == table);
+  }
+  // The unlock rules with the 200 counted: complete at her own maximum offline, not in a session's terms.
+  {
+    FakeGuest g;
+    start(g, own);
+    CHECK(CostumesComplete(g.guest, kP, kCharA, true));
+    CHECK(!CostumesComplete(g.guest, kP, kCharA, false));
+    g.bytes[at] = uint8_t(own - 1);
+    CHECK(!CostumesComplete(g.guest, kP, kCharA, true));
+  }
+  {
+    FakeGuest g;
+    Setup(g, g_full);
+    g.bytes[kMaxCostumes + kCharA] = uint8_t(table);
+    SetSuitCostumes(library);
+    CHECK(At(g, kCostumeCount, index) == own);  // the full save holds her own maximum
+    CHECK(TatamiOpen(g.guest, kP) && IsUnlocked(g.guest, kP, Unlock::kCostumes));
+    SetSuitCostumes({});  // the control: the raised maximum alone re-locks it
+    CHECK(!TatamiOpen(g.guest, kP));
+  }
+  SetSuitCostumes({});
+}
+
 static void RunAll() {
   TestClampCostumeCounts();
   TestFindLoadedRecord();
@@ -913,6 +1027,8 @@ static void RunAll() {
   TestNoSuitsUnchanged();
   TestClampKeepsWholeMax();
   TestCostumesComplete();
+  TestThresholdIndex();
+  TestSaveBesideLibraryCostumes();
 }
 
 int main() {

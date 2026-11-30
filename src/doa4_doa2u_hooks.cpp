@@ -1,0 +1,310 @@
+// The DOA2U runtime's game hooks (DOA2U phase 2 plan, Task 1b). The DOA2U import patch (third-party code used in DOA4
+// Online with its authors' permission; see THIRD_PARTY_NOTICES.md) edited 14 guest functions in generated/. generated/
+// is never edited here: each of them is one REX_HOOK_RAW wrapper below.
+// - Seven where the patch only acted at the body's entry (a scope object whose destructor acts at the exit, or a call
+//   or early return before the body): the wrapper does the same around __imp__, the generated body. The prologue the
+//   patch put its scope after (REX_FUNC_PROLOGUE) only states an alignment or opens a profiling zone, and a scope's
+//   destructor runs after __imp__ returns, as it ran after the body, reading ctx then.
+// - Seven where the patch edited lines inside the body: the wrapper calls the CopyOf_ copy (doa4_doa2u_copies.cpp).
+//
+// Inert without packages: the first statement of every wrapper runs the generated body alone and returns unless
+// doa2u::Active() (InstallPackages loaded at least one package). Active, the bridge hook pointers and the runtime's
+// package state are all written by InstallPackages, once, in OnPostSetup before any guest code runs (doa2u::InstallAtStartUp,
+// called by the app's InstallLobbyCostumes in a lobby process); the hooks only read them.
+//
+// tests/tools/test_doa2u_copies.py pins every wrapper's statements; tests/host/doa2u_runtime_host_test.cpp drives
+// them (cases hooks_inert_without_packages and hooks_route_to_runtime_with_package).
+//
+// Six more REX_HOOK_RAW wrappers are not the patch's: the eye writer's exit (sub_8241D7F0, DOA2U phase 2 Task 9, after
+// the entry/exit wrappers, gated on doa2u::Active like them; tests/host/doa2u_runtime_host_test.cpp drives it), and
+// (Tasks 7 and 8) the select screen's decode for library format 2 outfits (sub_82525200, sub_82525848, sub_82526B78)
+// and the second list's resets (sub_825249A0, sub_82524D78), gated on doa2u_select::AnyOutfits.
+
+#include <cstdint>
+#include <cstring>
+#include <optional>
+
+#include <rex/hook.h>
+#include <rex/ppc/context.h>
+
+#include "doa2u_bridge.h"
+#include "doa2u_runtime.h"
+#include "doa4_doa2u_copies.h"
+#include "doa4_doa2u_select.h"
+#include "generated/default/dead_or_alive_4_init.h"
+
+// ---- entry/exit wrappers ----------------------------------------------------------------------------------------
+
+// Accessory, kind 0, stage 1: the descriptor in r3.
+REX_HOOK_RAW(sub_8233F708) {
+  if (!doa4::doa2u::Active()) return __imp__sub_8233F708(ctx, base);
+  doa4::SourceAccessoryScope doa2u_accessory{ctx, base, ctx.r3.u32, 0, 1};
+  __imp__sub_8233F708(ctx, base);
+}
+
+// Accessory, kind 0, stage 0: the descriptor in r5.
+REX_HOOK_RAW(sub_8233F8C8) {
+  if (!doa4::doa2u::Active()) return __imp__sub_8233F8C8(ctx, base);
+  doa4::SourceAccessoryScope doa2u_accessory{ctx, base, ctx.r5.u32, 0};
+  __imp__sub_8233F8C8(ctx, base);
+}
+
+// Wing frames, kind 7: the descriptor in r4.
+REX_HOOK_RAW(sub_823415D8) {
+  if (!doa4::doa2u::Active()) return __imp__sub_823415D8(ctx, base);
+  doa4::SourceAccessoryScope source_wing_frames{ctx, base, ctx.r4.u32, 7};
+  __imp__sub_823415D8(ctx, base);
+}
+
+// Effect 9: the runtime draws it itself (and the body is skipped) when it answers true.
+REX_HOOK_RAW(sub_82342668) {
+  if (!doa4::doa2u::Active()) return __imp__sub_82342668(ctx, base);
+  if (doa4::source_effect_hook && doa4::source_effect_hook(ctx, base, ctx.r4.u32, 9)) return;
+  __imp__sub_82342668(ctx, base);
+}
+
+// Surface binding: the model object in r3, its resource in r4; the model hash is matched here.
+REX_HOOK_RAW(sub_8277E158) {
+  if (!doa4::doa2u::Active()) return __imp__sub_8277E158(ctx, base);
+  doa4::SurfaceBindingScope surface_binding(ctx, base, ctx.r3.u32, ctx.r4.u32);
+  __imp__sub_8277E158(ctx, base);
+}
+
+// Model destroyed: the runtime forgets the object in r3.
+REX_HOOK_RAW(sub_8277E408) {
+  if (!doa4::doa2u::Active()) return __imp__sub_8277E408(ctx, base);
+  if (doa4::surface_destroy_hook) doa4::surface_destroy_hook(ctx.r3.u32);
+  __imp__sub_8277E408(ctx, base);
+}
+
+// Material: the submesh in r3.
+REX_HOOK_RAW(sub_82783218) {
+  if (!doa4::doa2u::Active()) return __imp__sub_82783218(ctx, base);
+  doa4::SourceMaterialScope doa2u_material{ctx, base, ctx.r3.u32};
+  __imp__sub_82783218(ctx, base);
+}
+
+// DOA4 Online's own (DOA2U phase 2 Task 9, ruling Q9.3; not the patch's): the eye writer sub_8241D7F0(r3 = player,
+// r4 = mode, r5 = slot) writes eye bones 17 and 21 on every call; at its exit the runtime moves a DOA2U costume's eye
+// matrices onto DOA2U's pivots (doa4_doa2u_eyes.h). p and s are read at entry; no register is touched after the body.
+REX_HOOK_RAW(sub_8241D7F0) {
+  if (!doa4::doa2u::Active()) return __imp__sub_8241D7F0(ctx, base);
+  const uint32_t player = ctx.r3.u32, slot = ctx.r5.u32;
+  __imp__sub_8241D7F0(ctx, base);
+  if (doa4::source_eyes_hook) doa4::source_eyes_hook(ctx, base, player, slot);
+}
+
+// ---- the mid-body copies ----------------------------------------------------------------------------------------
+
+// Effect 12 (in its loop).
+REX_HOOK_RAW(sub_82337CB0) {
+  if (!doa4::doa2u::Active()) return __imp__sub_82337CB0(ctx, base);
+  doa4::doa2u_copy::CopyOf_sub_82337CB0(ctx, base);
+}
+
+// Source chain step, reset.
+REX_HOOK_RAW(sub_82338668) {
+  if (!doa4::doa2u::Active()) return __imp__sub_82338668(ctx, base);
+  doa4::doa2u_copy::CopyOf_sub_82338668(ctx, base);
+}
+
+// Source chain step.
+REX_HOOK_RAW(sub_82338C30) {
+  if (!doa4::doa2u::Active()) return __imp__sub_82338C30(ctx, base);
+  doa4::doa2u_copy::CopyOf_sub_82338C30(ctx, base);
+}
+
+// Grid terminals.
+REX_HOOK_RAW(sub_8233B8B8) {
+  if (!doa4::doa2u::Active()) return __imp__sub_8233B8B8(ctx, base);
+  doa4::doa2u_copy::CopyOf_sub_8233B8B8(ctx, base);
+}
+
+// Accessory draws, kind 8, stages 0-2.
+REX_HOOK_RAW(sub_82342408) {
+  if (!doa4::doa2u::Active()) return __imp__sub_82342408(ctx, base);
+  doa4::doa2u_copy::CopyOf_sub_82342408(ctx, base);
+}
+
+// Surface draw, after sub_8277EA38.
+REX_HOOK_RAW(sub_82350598) {
+  if (!doa4::doa2u::Active()) return __imp__sub_82350598(ctx, base);
+  doa4::doa2u_copy::CopyOf_sub_82350598(ctx, base);
+}
+
+// Submit (captures only).
+REX_HOOK_RAW(sub_82783700) {
+  if (!doa4::doa2u::Active()) return __imp__sub_82783700(ctx, base);
+  doa4::doa2u_copy::CopyOf_sub_82783700(ctx, base);
+}
+
+// ---- The select screen for DOA2U outfits (DOA2U phase 2 plan, Tasks 7 and 8; doa4_doa2u_select.h) ---------------------
+// Five thin shells over doa4_doa2u_select's decisions. Inert without format 2 outfits of U > 1 or R > 1 in the tables
+// (doa2u_select::AnyOutfits false: the registry is empty in a match process and in a lobby without such outfits): the
+// first statement runs the generated body alone. Not covered by a host test beyond linking (the runtime runner's
+// stand-ins); the decisions are (tests/host/doa2u_select_host_test.cpp).
+
+namespace {
+
+namespace sel = doa4::doa2u_select;
+
+uint32_t SelectBe32(const uint8_t* base, uint32_t address) {
+  return (uint32_t(base[address]) << 24) | (uint32_t(base[address + 1]) << 16) | (uint32_t(base[address + 2]) << 8) |
+         uint32_t(base[address + 3]);
+}
+
+doa4::GuestBytes SelectGuest(uint8_t* base) {
+  return doa4::GuestBytes{[base](uint32_t address) { return base[address]; }, {}};
+}
+
+// The costume under select struct `s`'s cursor and its Dims (null for a character outside 0..24: 254/255 = random).
+struct Cursor {
+  int costume = 0;
+  const sel::Dims* dims = nullptr;
+};
+Cursor CursorOf(uint8_t* base, uint32_t s) {
+  const uint32_t character = base[s + sel::kCharacterOffset];
+  if (character >= doa4::costumes::kCharCount) return {};
+  const int costume = base[s + sel::kCursorCostumeOffset + character];
+  return {costume, sel::DimsAt(SelectGuest(base), int(character), costume)};
+}
+
+}  // namespace
+
+// sub_82525200(r4 = context, r5 = select struct): the costume grid's input, state 2 of each of the four structs. While that
+// player's second list is open the generated body is not called (OnOpenList drives the list); a confirm on an outfit with
+// R > 1 (and no direction step in that frame, the original's order) opens the list, plays the confirm sound and redraws
+// the preview instead of committing (sub_82526CF0(struct, 0) as the cursor branch, .19:35794-35800).
+REX_HOOK_RAW(sub_82525200) {
+  if (!sel::AnyOutfits()) return __imp__sub_82525200(ctx, base);
+  const uint32_t s = ctx.r5.u32;
+  sel::SelectFrame frame;
+  frame.player = sel::PlayerIndex(s);
+  if (frame.player >= 0 && !sel::LivePlayers()[size_t(frame.player)].open) {
+    const Cursor cursor = CursorOf(base, s);
+    frame.costume = cursor.costume;
+    frame.dims = cursor.dims;
+    if (frame.dims != nullptr && frame.dims->rows > 1) {
+      const uint32_t pad = base[SelectBe32(base, s + sel::kPadPointerOffset)];
+      frame.pressed = SelectBe32(base, sel::kPadRecords + sel::kPadStride * pad + sel::kPressedOffset);
+    }
+  }
+  const uint64_t r3 = ctx.r3.u64, r4 = ctx.r4.u64, r5 = ctx.r5.u64;
+  const sel::SelectStep result = sel::OnSelect(
+      sel::LivePlayers(), frame,
+      [&] {  // sub_82537270(word at struct+24): non-zero = a direction step (writes only its own stack frame)
+        const uint64_t saved_lr = ctx.lr;
+        ctx.r3.u64 = SelectBe32(base, s + sel::kPadPointerOffset);
+        sub_82537270(ctx, base);
+        const bool step = ctx.r3.s8 != 0;
+        ctx.r3.u64 = r3;
+        ctx.r4.u64 = r4;
+        ctx.r5.u64 = r5;
+        ctx.lr = saved_lr;
+        return step;
+      },
+      [&] { __imp__sub_82525200(ctx, base); },
+      [&] {  // the confirm sound (sub_82543010(60, gain), .19:35863-35873) and the preview
+        const uint64_t saved_lr = ctx.lr;
+        const uint32_t gain_bits = SelectBe32(base, sel::kSoundGain);
+        float gain = 0;
+        std::memcpy(&gain, &gain_bits, sizeof gain);
+        ctx.r3.u64 = sel::kConfirmSound;
+        ctx.f1.f64 = double(gain);
+        sub_82543010(ctx, base);
+        ctx.r3.u64 = s;
+        ctx.r4.u64 = 0;
+        sub_82526CF0(ctx, base);
+        ctx.lr = saved_lr;
+      });
+  if (result != sel::SelectStep::kConsumed) return;
+  // The open list's frame (Task 8, OnOpenList): the pressed word, the Dims of the costume the list was opened on
+  // (Player.costume, the field the drawer and the preview also read, so one field decides R in all three) and the
+  // direction step, read first as the original reads it.
+  const int opened_costume = sel::LivePlayers()[size_t(frame.player)].costume;
+  const uint32_t character = base[s + sel::kCharacterOffset];
+  const sel::Dims* opened_dims = character < doa4::costumes::kCharCount
+                                     ? sel::DimsAt(SelectGuest(base), int(character), opened_costume)
+                                     : nullptr;
+  const uint32_t pad = base[SelectBe32(base, s + sel::kPadPointerOffset)];
+  const uint32_t pressed = SelectBe32(base, sel::kPadRecords + sel::kPadStride * pad + sel::kPressedOffset);
+  const uint64_t saved_lr = ctx.lr;
+  ctx.r3.u64 = SelectBe32(base, s + sel::kPadPointerOffset);
+  sub_82537270(ctx, base);  // -1 up, +1 down, 0 none (recon item 1)
+  const int step = ctx.r3.s32;
+  ctx.r3.u64 = r3;
+  ctx.r4.u64 = r4;
+  ctx.r5.u64 = r5;
+  ctx.lr = saved_lr;
+  sel::OnOpenList(
+      sel::LivePlayers()[size_t(frame.player)], step, pressed, opened_dims,
+      [&](uint32_t id) {  // sub_82543010(id, gain 1.0), as the original's sounds
+        const uint32_t gain_bits = SelectBe32(base, sel::kSoundGain);
+        float gain = 0;
+        std::memcpy(&gain, &gain_bits, sizeof gain);
+        ctx.r3.u64 = id;
+        ctx.f1.f64 = double(gain);
+        sub_82543010(ctx, base);
+        ctx.lr = saved_lr;
+      },
+      [&] {  // sub_82526CF0(struct, 0): the preview (the lookup hook shows Fold(cursor, u, U) while open, else 0)
+        ctx.r3.u64 = s;
+        ctx.r4.u64 = 0;
+        sub_82526CF0(ctx, base);
+        ctx.lr = saved_lr;
+      },
+      [&](int variant) {  // sub_82525848(context at entry, struct, variant); lr left as the hook's entry lr (no site)
+        ctx.r3.u64 = r4;
+        ctx.r4.u64 = s;
+        ctx.r5.u64 = uint64_t(int64_t(variant));
+        sub_82525848(ctx, base);
+        ctx.lr = saved_lr;
+      });
+}
+
+// sub_825249A0(r4 = select struct): the select screen's start (Task 8, ruling Q8.3): that player's list state is reset.
+// A second, partial reset only: sub_82521478 skips this loop on offline re-entries of other kinds (r15 = 0,
+// .19:~27040-27060). The guarantee is sub_82524D78's reset below (state 1 is the only way into state 2).
+REX_HOOK_RAW(sub_825249A0) {
+  if (!sel::AnyOutfits()) return __imp__sub_825249A0(ctx, base);
+  sel::ResetPlayer(sel::LivePlayers(), sel::PlayerIndex(ctx.r4.u32));
+  __imp__sub_825249A0(ctx, base);
+}
+
+// sub_82524D78(r4 = context, r5 = select struct): state 1, character select (Task 8, ruling Q8.3): B, un-ready and the
+// tag partner's pick come back here, so that player's list state is reset. This is the guarantee: sub_82524D78 is the
+// only writer of state 2 (.19:35568), so no list opens without passing this reset; sub_825249A0's is a second, partial one.
+REX_HOOK_RAW(sub_82524D78) {
+  if (!sel::AnyOutfits()) return __imp__sub_82524D78(ctx, base);
+  sel::ResetPlayer(sel::LivePlayers(), sel::PlayerIndex(ctx.r5.u32));
+  __imp__sub_82524D78(ctx, base);
+}
+
+// sub_82525848(r3 = context, r4 = select struct, r5 = variant): the commit. Clears that player's open list on every
+// call; at the nine confirm sites of sub_82525200, an outfit with R = 1 gets Fold(0, u, U) for r5 (ConfirmVariant).
+REX_HOOK_RAW(sub_82525848) {
+  if (!sel::AnyOutfits()) return __imp__sub_82525848(ctx, base);
+  const uint32_t s = ctx.r4.u32;
+  const int player = sel::PlayerIndex(s);
+  if (player < 0) return __imp__sub_82525848(ctx, base);
+  const Cursor cursor = CursorOf(base, s);
+  const std::optional<int> variant =
+      sel::CommitDecision(sel::LivePlayers(), player, uint32_t(ctx.lr), int(ctx.r5.s32), cursor.dims);
+  if (variant) ctx.r5.u64 = uint64_t(*variant);
+  __imp__sub_82525848(ctx, base);
+}
+
+// sub_82526B78(r3 = charId, r4 = costume, r5 = variant): the costume lookup. Only at sub_82526CF0's call (lr
+// kPreviewLookup; that function keeps the struct in r30): while that player's list is open the preview shows
+// Fold(cursor, u, U) (PreviewSubstitute). Every other caller passes through.
+REX_HOOK_RAW(sub_82526B78) {
+  if (!sel::AnyOutfits() || uint32_t(ctx.lr) != sel::kPreviewLookup) return __imp__sub_82526B78(ctx, base);
+  const int player = sel::PlayerIndex(ctx.r30.u32);
+  if (player < 0) return __imp__sub_82526B78(ctx, base);
+  const int character = int(ctx.r3.u32 & 0xFF), costume = int(ctx.r4.u32 & 0xFF);
+  const sel::Dims* dims = sel::DimsAt(SelectGuest(base), character, costume);
+  const std::optional<int> variant =
+      sel::PreviewSubstitute(uint32_t(ctx.lr), &sel::LivePlayers()[size_t(player)], costume, dims);
+  if (variant) ctx.r5.u64 = uint64_t(*variant);
+  __imp__sub_82526B78(ctx, base);
+}

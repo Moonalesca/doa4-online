@@ -54,6 +54,7 @@
 #include "../doa4_intro_skip.h"
 #include "../doa4_lagtrace.h"
 #include "../doa4_language_hooks.h"
+#include "../doa4_utf8.h"
 #include "../doa4_online_item_block.h"
 #include "../doa4_pause_reset.h"
 #include "../doa4_photo_win.h"
@@ -416,7 +417,7 @@ uint64_t ComputeBuildId(std::string* unreadable) {
   for (const std::filesystem::path& p : {exe, runtime}) {
     std::string bytes;
     if (!ReadFile(p, &bytes) || bytes.empty()) {
-      *unreadable = p.string();
+      *unreadable = doa4::Utf8(p);
       return 0;
     }
     h = XXH3_64bits_withSeed(bytes.data(), bytes.size(), h);
@@ -453,7 +454,7 @@ std::string DataId(const std::filesystem::path& game_data_root) {
   const std::filesystem::path xex = game_data_root / doa4::gamefiles::kXexName;
   std::string bytes;
   if (game_data_root.empty() || !ReadFile(xex, &bytes) || bytes.empty()) {
-    Log("game data: " + xex.string() + " cannot be read; data=unreadable (a recording made or replayed here is refused)");
+    Log("game data: " + doa4::Utf8(xex) + " cannot be read; data=unreadable (a recording made or replayed here is refused)");
     return "unreadable";
   }
   return fmt::format("{:016x}", XXH3_64bits(bytes.data(), bytes.size()));

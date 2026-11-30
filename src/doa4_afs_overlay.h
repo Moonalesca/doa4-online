@@ -9,20 +9,41 @@
 // holds TOC word i (word 0 = the entry count), as in the game's archives. With no replacements
 // the combined archive is byte-identical to the original: the rule
 // the stage-0 archive rebuild script (Python, not in this repository) checked on the game's own archives.
+//
+// Appended entries (the costume library): entry original_count + i is appended[i]. The count word
+// and the TOC grow; entry 0 keeps its offset while the longer TOC still ends at or before it, else
+// it moves to the TOC's end rounded up to 2048; every entry stays back to back on 2048-byte
+// boundaries, the appended ones after the last original entry; the name table (one 48-byte record
+// per entry, an appended one named c250_NNNNN by its entry number, last word as above) follows the
+// last entry. The game sizes its per-archive state (ptinfo) for the original count, so a grown
+// archive needs a larger ptinfo block (doa4_archive_grow.h). TOC words hold 32 bits: past 4 GiB the
+// TOC's offsets (not read by the game after entry 0) keep the low 32 bits of the served offset.
 // Pure C++ apart from FileSource (Win32 reads), so host tests build it.
 
 #pragma once
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
 namespace doa4::afs {
 
 inline constexpr uint64_t kSector = 2048;
+// The game's ptinfo mode 0 refuses an entry this large (design C5, ruling C30): it counts an entry in
+// 2048-byte sectors rounded up (srawi r8,r11,11 / addze, +1 on a remainder) and refuses a count with
+// any of its high 16 bits set (rlwinm. r11,r8,0,0,15 / bne -> 0x820477E8, "E2122501:AFS file has
+// 128MB or more of inside file.(adxf_GetPtStat)"), generated/default/dead_or_alive_4_recomp.63.cpp
+// :23458-23490 and :23515-23518. So the largest entry it takes is 65535 * 2048 = 134,215,680 bytes: a
+// replaced or appended entry must be smaller than kEntryLimit.
+inline constexpr uint64_t kEntryLimit = 65535ull * 2048 + 1;
+// The most entries an archive may hold, original and appended together (ptinfo and ReadToc).
+inline constexpr uint32_t kCountLimit = 65536;
 
 // Positional reads. Read fills all n bytes or returns false; implementations allow concurrent
 // Read calls (the game reads an archive from several threads).
@@ -84,9 +105,28 @@ struct Replacement {
   std::shared_ptr<const Source> data;
 };
 
+// An entry added after the original's last one; null data = the 16-byte 0x77 placeholder (what an
+// empty slot holds today).
+struct Appended {
+  std::shared_ptr<const Source> data;
+};
+
+// An entry whose first read the VFS logs: a replaced one, or an appended one (placeholder = no data, the 16 x 0x77).
+struct FirstRead {
+  uint32_t entry = 0;
+  bool appended = false;
+  bool placeholder = false;
+};
+
 class Overlay {
  public:
-  // The combined archive, or null with *error (error may be null).
+  // The combined archive, or null with *error (error may be null). Entry original_count + i is
+  // appended[i]. Refused, naming the entry: a replaced or appended entry over kEntryLimit - 1
+  // (134,215,680) bytes, and more than kCountLimit entries in all.
+  static std::shared_ptr<const Overlay> Build(std::shared_ptr<const Source> original,
+                                              std::vector<Replacement> replacements,
+                                              std::vector<Appended> appended, std::string* error);
+  // The same with nothing appended.
   static std::shared_ptr<const Overlay> Build(std::shared_ptr<const Source> original,
                                               std::vector<Replacement> replacements,
                                               std::string* error);
@@ -98,10 +138,14 @@ class Overlay {
   // Copies [offset, offset + n) of the combined archive; false when that runs past the end or a
   // source read fails.
   bool Read(uint64_t offset, void* dst, size_t n) const;
+  // Original and appended entries together.
+  uint32_t entry_count() const { return uint32_t(entry_offsets_.size()); }
   uint64_t entry_offset(uint32_t i) const { return entry_offsets_[i]; }
   uint64_t entry_size(uint32_t i) const { return entry_sizes_[i]; }
   // The replaced entry whose bytes hold `offset`, or -1.
   int ReplacedEntryAt(uint64_t offset) const;
+  // The replaced or appended entry whose bytes hold `offset`, or nothing (a retail entry, the header, padding, names).
+  std::optional<FirstRead> NotedEntryAt(uint64_t offset) const;
 
  private:
   Overlay() = default;
@@ -112,11 +156,15 @@ class Overlay {
     uint64_t source_offset = 0;
     const std::vector<uint8_t>* bytes = nullptr;  // copy from memory, or (both null) zeros
     int replaced_entry = -1;
+    int appended_entry = -1;  // its archive entry number, for an appended entry
+    bool placeholder = false;
   };
   const Segment* Find(uint64_t offset) const;
 
   std::shared_ptr<const Source> original_;
   std::vector<Replacement> replacements_;  // keeps the replacement sources alive
+  std::vector<Appended> appended_;         // and the appended ones
+  std::shared_ptr<const Source> placeholder_;  // 16 x 0x77, for appended entries with no data
   std::vector<uint8_t> header_;            // [0, entry 0) with the rewritten TOC
   std::vector<uint8_t> names_;             // the name table with its rewritten last words
   std::vector<Segment> segments_;          // in offset order, no gaps
@@ -124,5 +172,20 @@ class Overlay {
   std::vector<uint64_t> entry_sizes_;
   uint64_t size_ = 0;
 };
+
+// The first-read log of one VFS entry (doa4_afs_vfs.cpp keeps one per device and archive): Note returns the replaced
+// or appended entry a read at `offset` starts in, the first time only; nothing for anything else. Thread-safe.
+class FirstReads {
+ public:
+  std::optional<FirstRead> Note(const Overlay& overlay, uint64_t offset);
+
+ private:
+  std::mutex mutex_;
+  std::set<uint32_t> seen_;
+};
+
+// The log line's text after "read: ": a replaced entry's label or "?"; "appended" and the label when there is one;
+// "appended placeholder".
+std::string FirstReadText(const FirstRead& read, const std::map<uint32_t, std::string>& labels);
 
 }  // namespace doa4::afs

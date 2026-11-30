@@ -1,0 +1,27 @@
+# Leon (8): NO_GLASSES; his neighbours 7 and 9: ORIGINAL. A retail:<n> row has no row name (open for Task 8).
+result=ok
+files=2
+file.0=k1-body.cat 2048 b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
+file.1=k1-body.tpr 4096 a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+parts=0
+outfits=3
+outfit.0=8 leon 1 2
+outfit.0.body.0=k1-body.tpr k1-body.cat
+outfit.0.row.0=none NO_GLASSES
+outfit.0.row.1=retail 2
+outfit.0.record.0=body 0 row 0
+outfit.0.record.1=body 0 row 1
+outfit.0.package.0=k1-body.tpr -
+outfit.0.identity=81745ed35f3bbbd3b0358d09990a9fe15ce9cb62
+outfit.1=7 seven 1 1
+outfit.1.body.0=k1-body.tpr k1-body.cat
+outfit.1.row.0=none ORIGINAL
+outfit.1.record.0=body 0 row 0
+outfit.1.package.0=k1-body.tpr -
+outfit.1.identity=fc4562e1dbea572a79db1c6f70c66cc78ad43bd2
+outfit.2=9 nine 1 1
+outfit.2.body.0=k1-body.tpr k1-body.cat
+outfit.2.row.0=none ORIGINAL
+outfit.2.record.0=body 0 row 0
+outfit.2.package.0=k1-body.tpr -
+outfit.2.identity=c3ee07952a6d2fd4beb04460444cba0e0619d68d

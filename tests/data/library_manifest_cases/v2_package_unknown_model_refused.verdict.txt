@@ -1,0 +1,4 @@
+# B1 (Q3.2): a package names a tpr declared by a file line AND used by a body or part line of this source.
+result=skipped
+skip_line=8
+error=line 8: package model 'k2-body.tpr' is not the tpr of a body or part line

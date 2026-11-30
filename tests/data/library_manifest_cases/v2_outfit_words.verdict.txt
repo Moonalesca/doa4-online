@@ -1,0 +1,3 @@
+result=skipped
+skip_line=4
+error=line 4: an outfit line has 5 words, this one has 4

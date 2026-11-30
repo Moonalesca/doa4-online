@@ -1,0 +1,4 @@
+# Format 2 has no costume lines.
+result=skipped
+skip_line=2
+error=line 2: unknown line 'costume'

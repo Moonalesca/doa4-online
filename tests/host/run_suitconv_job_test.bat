@@ -43,12 +43,12 @@ if not exist "%OUT%\obj\doa4_suitconv.obj" (
 )
 clang-cl %CXXFLAGS% /c "%SRC%\doa4_suitconv_job.cpp" /Fo"%OUT%\obj\doa4_suitconv_job.obj" >> "%LOG%" 2>&1
 if errorlevel 1 goto failed
-for %%f in (afs_overlay xdvdfs gamefiles suits_manifest suits costumes) do (
+for %%f in (afs_overlay xdvdfs gamefiles suits_manifest suits costumes file_rows) do (
   clang-cl %CXXFLAGS% /c "%SRC%\doa4_%%f.cpp" /Fo"%OUT%\testobj\doa4_%%f.obj" >> "%LOG%" 2>&1 || goto failed
 )
 clang-cl %CXXFLAGS% /c "%~dp0suitconv_job_host_test.cpp" /Fo"%OUT%\testobj\suitconv_job_host_test.obj" >> "%LOG%" 2>&1
 if errorlevel 1 goto failed
-clang-cl /nologo "%OUT%\testobj\suitconv_job_host_test.obj" "%OUT%\obj\doa4_suitconv_num.obj" "%OUT%\obj\doa4_suitconv_sort.obj" "%OUT%\obj\doa4_suitconv_tpr.obj" "%OUT%\obj\doa4_suitconv_recipe.obj" "%OUT%\obj\doa4_suitconv_inputs.obj" "%OUT%\obj\doa4_suitconv_core.obj" "%OUT%\obj\doa4_suitconv_trace.obj" "%OUT%\obj\doa4_suitconv_catx.obj" "%OUT%\obj\doa4_suitconv_bust.obj" "%OUT%\obj\doa4_suitconv_waist.obj" "%OUT%\obj\doa4_suitconv_hands.obj" "%OUT%\obj\doa4_suitconv_cloth.obj" "%OUT%\obj\doa4_suitconv_gencloth.obj" "%OUT%\obj\doa4_suitconv.obj" "%OUT%\obj\doa4_suitconv_job.obj" "%OUT%\testobj\doa4_afs_overlay.obj" "%OUT%\testobj\doa4_xdvdfs.obj" "%OUT%\testobj\doa4_gamefiles.obj" "%OUT%\testobj\doa4_suits_manifest.obj" "%OUT%\testobj\doa4_suits.obj" "%OUT%\testobj\doa4_costumes.obj" bcrypt.lib /Fe"%OUT%\suitconv_job_host_test.exe" >> "%LOG%" 2>&1
+clang-cl /nologo "%OUT%\testobj\suitconv_job_host_test.obj" "%OUT%\obj\doa4_suitconv_num.obj" "%OUT%\obj\doa4_suitconv_sort.obj" "%OUT%\obj\doa4_suitconv_tpr.obj" "%OUT%\obj\doa4_suitconv_recipe.obj" "%OUT%\obj\doa4_suitconv_inputs.obj" "%OUT%\obj\doa4_suitconv_core.obj" "%OUT%\obj\doa4_suitconv_trace.obj" "%OUT%\obj\doa4_suitconv_catx.obj" "%OUT%\obj\doa4_suitconv_bust.obj" "%OUT%\obj\doa4_suitconv_waist.obj" "%OUT%\obj\doa4_suitconv_hands.obj" "%OUT%\obj\doa4_suitconv_cloth.obj" "%OUT%\obj\doa4_suitconv_gencloth.obj" "%OUT%\obj\doa4_suitconv.obj" "%OUT%\obj\doa4_suitconv_job.obj" "%OUT%\testobj\doa4_afs_overlay.obj" "%OUT%\testobj\doa4_xdvdfs.obj" "%OUT%\testobj\doa4_gamefiles.obj" "%OUT%\testobj\doa4_suits_manifest.obj" "%OUT%\testobj\doa4_suits.obj" "%OUT%\testobj\doa4_costumes.obj" "%OUT%\testobj\doa4_file_rows.obj" bcrypt.lib /Fe"%OUT%\suitconv_job_host_test.exe" >> "%LOG%" 2>&1
 if errorlevel 1 goto failed
 rem The FP scan of every converter object comes first: any FMA instruction or C runtime math call (or a scan that
 rem cannot run) fails the runner with the default summary shape, as one failed check, and the test does not run.

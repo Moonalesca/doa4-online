@@ -134,6 +134,12 @@ std::optional<Toc> ReadToc(const Source& archive, std::string* error) {
 std::shared_ptr<const Overlay> Overlay::Build(std::shared_ptr<const Source> original,
                                               std::vector<Replacement> replacements,
                                               std::string* error) {
+  return Build(std::move(original), std::move(replacements), {}, error);
+}
+
+std::shared_ptr<const Overlay> Overlay::Build(std::shared_ptr<const Source> original,
+                                              std::vector<Replacement> replacements,
+                                              std::vector<Appended> appended, std::string* error) {
   auto fail = [&](const std::string& why) -> std::shared_ptr<const Overlay> {
     if (error) *error = why;
     return nullptr;
@@ -146,6 +152,9 @@ std::shared_ptr<const Overlay> Overlay::Build(std::shared_ptr<const Source> orig
   if (uint64_t(toc->names_size) != 0x30 * uint64_t(n)) {
     return fail("the name table is not 48 bytes per entry");
   }
+  const auto too_big = [](uint64_t size) {
+    return " is over " + std::to_string(kEntryLimit - 1) + " bytes (" + std::to_string(size) + " bytes)";
+  };
   std::vector<const Source*> by_entry(n, nullptr);
   for (const Replacement& r : replacements) {
     const std::string which = "replacement for entry " + std::to_string(r.entry);
@@ -153,58 +162,95 @@ std::shared_ptr<const Overlay> Overlay::Build(std::shared_ptr<const Source> orig
     if (!r.data) return fail(which + " has no data");
     if (by_entry[r.entry]) return fail("entry " + std::to_string(r.entry) + " replaced twice");
     if (r.data->size() == 0) return fail(which + " is empty");
-    if (r.data->size() > 0xFFFFFFFFull) return fail(which + " is over 4 GiB");
+    if (r.data->size() >= kEntryLimit) return fail(which + too_big(r.data->size()));
     by_entry[r.entry] = r.data.get();
+  }
+  if (uint64_t(n) + appended.size() > kCountLimit) {
+    const uint64_t i = uint64_t(kCountLimit) - n;  // the first appended entry past the limit
+    return fail("appended entry " + std::to_string(i) + " (archive entry " + std::to_string(n + i) +
+                ") is past the " + std::to_string(kCountLimit) + "-entry limit");
+  }
+  const uint32_t total = n + uint32_t(appended.size());
+  std::vector<const Source*> added(appended.size(), nullptr);  // null: the placeholder
+  for (size_t i = 0; i < appended.size(); ++i) {
+    const std::shared_ptr<const Source>& data = appended[i].data;
+    if (!data) continue;
+    const std::string which =
+        "appended entry " + std::to_string(i) + " (archive entry " + std::to_string(n + i) + ")";
+    if (data->size() == 0) return fail(which + " is empty");
+    if (data->size() >= kEntryLimit) return fail(which + too_big(data->size()));
+    added[i] = data.get();
   }
 
   std::shared_ptr<Overlay> o(new Overlay());
   o->original_ = original;
   o->replacements_ = std::move(replacements);
-  const uint64_t first = toc->offsets[0];
-  o->header_.resize(size_t(first));
+  o->appended_ = std::move(appended);
+  o->placeholder_ = std::make_shared<MemorySource>(std::vector<uint8_t>(16, 0x77));
+  const uint64_t old_first = toc->offsets[0];
+  // Entry 0 keeps its offset while the (longer) TOC still ends at or before it.
+  const uint64_t toc_end = 8 + 8 * uint64_t(total) + 8;
+  const uint64_t first = toc_end <= old_first ? old_first : Align(toc_end);
+  o->header_.resize(size_t(old_first));
   if (!original->Read(0, o->header_.data(), o->header_.size())) {
     return fail("cannot read the archive header");
   }
+  o->header_.resize(size_t(first), 0);
   o->names_.resize(toc->names_size);
   if (!original->Read(toc->names_offset, o->names_.data(), o->names_.size())) {
     return fail("cannot read the name table");
   }
+  o->names_.resize(0x30 * size_t(total), 0);
+  for (uint32_t i = n; i < total; ++i) {  // an appended entry's name: c250_<entry number>
+    const std::string digits = std::to_string(i);
+    const std::string name = "c250_" + std::string(digits.size() < 5 ? 5 - digits.size() : 0, '0') + digits;
+    std::memcpy(&o->names_[0x30 * size_t(i)], name.data(), name.size());
+  }
 
-  std::vector<uint32_t> words{n};  // TOC words: count, then offset/size per entry
+  std::vector<uint32_t> words{total};  // TOC words: count, then offset/size per entry (low 32 bits past 4 GiB)
   uint64_t pos = first;
-  for (uint32_t i = 0; i < n; ++i) {
-    const uint64_t size = by_entry[i] ? by_entry[i]->size() : toc->sizes[i];
+  for (uint32_t i = 0; i < total; ++i) {
+    uint64_t size;
+    if (i < n) {
+      size = by_entry[i] ? by_entry[i]->size() : toc->sizes[i];
+    } else {
+      size = added[i - n] ? added[i - n]->size() : o->placeholder_->size();
+    }
     o->entry_offsets_.push_back(pos);
     o->entry_sizes_.push_back(size);
     words.push_back(uint32_t(pos));
     words.push_back(uint32_t(size));
     pos = Align(pos + size);
-    if (pos > 0xFFFFFFFFull) return fail("the combined archive would be over 4 GiB");
   }
   const uint64_t names_at = pos;
-  for (uint32_t i = 0; i < n; ++i) {
+  const uint32_t names_size = 0x30 * total;
+  Put32(&o->header_[4], total);
+  for (uint32_t i = 0; i < total; ++i) {
     Put32(&o->header_[8 + 8 * size_t(i)], uint32_t(o->entry_offsets_[i]));
     Put32(&o->header_[12 + 8 * size_t(i)], uint32_t(o->entry_sizes_[i]));
     Put32(&o->names_[0x30 * size_t(i) + 44], words[i]);
   }
-  Put32(&o->header_[8 + 8 * size_t(n)], uint32_t(names_at));
-  Put32(&o->header_[12 + 8 * size_t(n)], toc->names_size);
+  Put32(&o->header_[8 + 8 * size_t(total)], uint32_t(names_at));
+  Put32(&o->header_[12 + 8 * size_t(total)], names_size);
 
   auto add = [&](Segment s) {
     if (s.length) o->segments_.push_back(s);
   };
   add({0, first, nullptr, 0, &o->header_, -1});
-  for (uint32_t i = 0; i < n; ++i) {
+  for (uint32_t i = 0; i < total; ++i) {
     const uint64_t start = o->entry_offsets_[i], length = o->entry_sizes_[i];
-    if (by_entry[i]) {
+    if (i >= n) {
+      add({start, length, added[i - n] ? added[i - n] : o->placeholder_.get(), 0, nullptr, -1, int(i),
+           added[i - n] == nullptr});
+    } else if (by_entry[i]) {
       add({start, length, by_entry[i], 0, nullptr, int(i)});
     } else {
       add({start, length, original.get(), toc->offsets[i], nullptr, -1});
     }
     add({start + length, Align(start + length) - (start + length), nullptr, 0, nullptr, -1});
   }
-  add({names_at, toc->names_size, nullptr, 0, &o->names_, -1});
-  const uint64_t names_end = names_at + toc->names_size;
+  add({names_at, names_size, nullptr, 0, &o->names_, -1});
+  const uint64_t names_end = names_at + names_size;
   add({names_end, Align(names_end) - names_end, nullptr, 0, nullptr, -1});
   o->size_ = Align(names_end);
   return o;
@@ -242,6 +288,29 @@ bool Overlay::Read(uint64_t offset, void* dst, size_t n) const {
 int Overlay::ReplacedEntryAt(uint64_t offset) const {
   const Segment* s = Find(offset);
   return s ? s->replaced_entry : -1;
+}
+
+std::optional<FirstRead> Overlay::NotedEntryAt(uint64_t offset) const {
+  const Segment* s = Find(offset);
+  if (!s) return std::nullopt;
+  if (s->replaced_entry >= 0) return FirstRead{uint32_t(s->replaced_entry), false, false};
+  if (s->appended_entry >= 0) return FirstRead{uint32_t(s->appended_entry), true, s->placeholder};
+  return std::nullopt;
+}
+
+std::optional<FirstRead> FirstReads::Note(const Overlay& overlay, uint64_t offset) {
+  const std::optional<FirstRead> read = overlay.NotedEntryAt(offset);
+  if (!read) return std::nullopt;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!seen_.insert(read->entry).second) return std::nullopt;
+  return read;
+}
+
+std::string FirstReadText(const FirstRead& read, const std::map<uint32_t, std::string>& labels) {
+  const auto it = labels.find(read.entry);
+  if (!read.appended) return it == labels.end() ? std::string("?") : it->second;
+  if (read.placeholder) return "appended placeholder";
+  return it == labels.end() ? std::string("appended") : "appended " + it->second;
 }
 
 }  // namespace doa4::afs

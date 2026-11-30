@@ -1,0 +1,19 @@
+{
+ "doa4_xex": {
+  "56b68dec68991f007639d796b04cb88c9aa7b484c1fce54641cdda5de4f2b98f": {
+   "key": "retail",
+   "label": "DOA4 original",
+   "templates_verified": false
+  },
+  "0dba23465e091a03c119a9fb06765ac9cd51e7c14cc22e2130f0c11bf28e7530": {
+   "key": "rev1",
+   "label": "DOA4 Rev 1 (DOA4.1)",
+   "templates_verified": true
+  }
+ },
+ "doa2u_xbe": {
+  "sha256": "30d5bd3ff363afb72ea4d5058537013e284df0930f1921d345aeaf44af288a0c",
+  "media": 514,
+  "region": 3
+ }
+}

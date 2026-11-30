@@ -1,0 +1,4 @@
+# U 2 with one body line at the end of the text.
+result=skipped
+skip_line=4
+error=line 4: outfit 'k1' needs 2 body lines, it has 1

@@ -749,11 +749,12 @@ bool PickRelease(std::string_view json, std::string_view channel, std::span<cons
   return true;
 }
 
-std::string MismatchAdvice(std::string_view mine, std::string_view theirs) {
+std::string MismatchAdvice(std::string_view mine, std::string_view theirs, bool by_launcher) {
   if (theirs.empty())  // its own updater cannot fetch releases
     return "The other player has an older game: they need the newest release from the GitHub Releases page.";
   if (IsDevBuild(mine))
-    return "You run a self-built exe: both of you should use the latest release (press Check for Updates), or the same native Linux build.";
+    return std::string("You run a self-built exe: both of you should use the latest release (") +
+           (by_launcher ? "update in RecompLauncher" : "press Check for Updates") + "), or the same native Linux build.";
   if (IsDevBuild(theirs))
     return "The other player runs a self-built exe: both of you should use the latest release (Check for Updates), or the same native Linux build.";
   // Two release schemes: the retired "netplay" channel (netplay-v1.0.x) is the older game whatever its numbers, since
@@ -768,7 +769,7 @@ std::string MismatchAdvice(std::string_view mine, std::string_view theirs) {
   const std::string m = cross ? std::string(mine) : Bare(mine), t = cross ? std::string(theirs) : Bare(theirs);
   if (c < 0)
     return "You have an older release (" + m + ", the other player " + t +
-           "): press Check for Updates, then restart the game.";
+           (by_launcher ? "): close the game and update it in RecompLauncher." : "): press Check for Updates, then restart the game.");
   if (c > 0)
     return "The other player has an older release (" + t + ", you " + m + "): they need to press Check for Updates.";
   return "Both games say the same version (" + (cross ? m + ", " + t : m) +

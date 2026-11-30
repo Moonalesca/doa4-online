@@ -1,0 +1,4 @@
+# A part line comes before the outfits that name it.
+result=skipped
+skip_line=6
+error=line 6: 'hair1' is not a part of character 3 in this source

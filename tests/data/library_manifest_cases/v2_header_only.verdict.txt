@@ -1,0 +1,5 @@
+# A format 2 manifest with no lines after its header holds nothing (as format 1's).
+result=ok
+files=0
+parts=0
+outfits=0

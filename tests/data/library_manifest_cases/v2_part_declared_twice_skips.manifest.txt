@@ -1,0 +1,7 @@
+doa4-costumes 2
+file hair1-part.tpr 512 e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5
+file hair1-part.cat 256 f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6
+file hair2-part.tpr 768 1717171717171717171717171717171717171717
+file hair2-part.cat 384 2828282828282828282828282828282828282828
+part 3 hair1 hair1-part.tpr hair1-part.cat HAIR_DOWN
+part 3 hair1 hair2-part.tpr hair2-part.cat HIGH_PONYTAIL

@@ -28,10 +28,10 @@ folder; and, only for the swimsuits, your own **USA** copy of *Dead or Alive Xtr
 
 1. **Download the game program.** Open the
    [Releases page](https://github.com/Dwreckgg/doa4-online/releases), pick the newest `alpha-v...`
-   release and download `DOA4-alpha-v...-win64.zip`. Both players must use the **same** release. If you
+   release and download `DOA4-alpha-v...-Windows-x64.zip`. Both players must use the **same** release. If you
    already have an older copy, update it in the game instead: see [Updating](#updating).
-2. **Unzip it** into a folder of its own, for example `C:\Games\Dead or Alive 4 Online` (plain letters,
-   digits and spaces only in the path).
+2. **Unzip it** into a folder of its own, for example `C:\Games\Dead or Alive 4 Online` (any
+   characters work in the path, Japanese folder names included).
 3. **Start `dead_or_alive_4.exe`.** The first time, the game shows its setup screen:
 
    ![The setup screen: choose the disc image or the extracted folder](docs/images/setup-screen.png)
@@ -88,7 +88,7 @@ Both players need the **same** release: the online handshake compares the compil
 different builds refuse each other. The releases are built by GitHub Actions and published as
 pre-releases named `alpha-v<x.y.z>` on
 [the Releases page](https://github.com/Dwreckgg/doa4-online/releases). A release holds the game's exe
-and its two DLLs, never game data. `SHA256SUMS.txt` (in the zip and on the page) holds the SHA-256 of
+and its two DLLs (the zip also holds RecompLauncher's `recomplauncher.json`), never game data. `SHA256SUMS.txt` (in the zip and on the page) holds the SHA-256 of
 the three files.
 
 **Firewall (both players):** the first time you **Host or Join**, Windows asks whether to allow the game
@@ -197,6 +197,13 @@ about new versions at start-up**.
 - **Copies from the old `netplay-v1.0.x` releases** (v1.0.7, v1.0.9 and so on): press **Check for
   Updates** once. A last bridge release on the old channel carries the alpha build, and from then on the
   game follows the `alpha-v...` releases.
+
+### RecompLauncher
+
+You can also install and update the game with [RecompLauncher](https://github.com/elripalda/RecompLauncher). It sets
+the game up from your own copy (disc image or extracted folder) and backs up the saves the game keeps in
+`Documents\dead_or_alive_4` (not a moved `doa4_user_data` folder). While the releases are pre-releases, the launcher
+only shows them with its beta button. Online, both players still need the same release.
 
 ## The Esc menu and hotkeys
 
@@ -417,7 +424,6 @@ join the same self-built game, never the release, so for playing online with eve
 | The game does not start | Check the newest log in `logs\` (lines tagged `[doa4][SETUP]` say which game folder was used and why). |
 | The game does not start after Check for Updates | Rename `dead_or_alive_4.exe.old` back to `dead_or_alive_4.exe` (and the same for a `.dll.old`), or unzip the newest release over the folder. |
 | The setup screen keeps coming back | The saved location could not be written to `dead_or_alive_4.toml` (the log says why), or the folder has moved. |
-| "This path has characters that this build cannot use" | The game folder's path has characters outside the Windows code page (for example Japanese on an English Windows); the runtime cannot start from it. Use a folder whose path has plain letters and digits. |
 | "This folder holds an unfinished extraction" | An earlier extraction was interrupted (the game was killed or the PC lost power). Delete that folder and extract again. |
 | "Needs your own USA copy of DOAX2: this disc's files are not the ones the swimsuits are built from. Nothing was changed." | The disc is not the USA pressing of Dead or Alive Xtreme 2 (another region or another game). Pick your USA disc image or its extracted folder. |
 | "Your DOA4 game files are not the Rev 1 files the swimsuits are built from. Nothing was changed." | The *Dead or Alive 4* files the game runs from are not the USA, Europe Rev 1 ones. Point the Game tab at Rev 1 files. |

@@ -1,0 +1,1995 @@
+// Host test of the DOA2U runtime port (DOA2U phase 2, Task 1a): doa4::Sha256, doa4::doa2u::InstallPackages (package
+// files given by role, keyed by model hash, refused one by one, never throwing, at most once per process), the capture
+// switch, the "bound <name>" line, and the accessory angle store removed from doa2u::EmitAccessoryDraw. Task 1b adds
+// the game hooks (src/doa4_doa2u_hooks.cpp, compiled here with the SDK's rex/hook.h): with no package every hook runs
+// the generated body only; with one, the runtime is reached where the patch reached it.
+//
+// Built by run_doa2u_runtime_test.bat from src/doa2u_*.cpp and src/doa4_sha256.cpp, with the SDK's headers and the
+// real generated/default/dead_or_alive_4_init.h (PPCContext, REX_LOAD/REX_STORE, the guest function declarations).
+// Stand-ins, both in this test only:
+// - tests/host/doa2u_shim/rex/logging/macros.h replaces the SDK's log macros (whose functions live in the SDK library
+//   no host test links); each REXLOG_* call appends one formatted line to doa4_test_log::Lines().
+// - the guest functions the runtime calls (sub_82334FE8 and eight more) are defined below as counters; the runtime
+//   only calls them, so a counter shows a call was made and with which registers.
+// Guest memory is a reserved 4 GB range with the pages the fixtures use committed, so REX_LOAD/REX_STORE address it
+// exactly as the game's code does (base + guest address).
+//
+// InstallPackages latches once per process, so every case runs in its own child process (this program started again
+// with --case <name>); the parent adds up the children's counts and prints the summary line
+// "PASSED: N checks, 0 failures" or "FAILED: N checks, M failures". A child that ends without its CASE line (a crash, an
+// escaped exception) is a failure of that case.
+
+#include "generated/default/dead_or_alive_4_init.h"
+
+#include "../../src/doa2u_bridge.h"
+#include "../../src/doa2u_guest_accessory.h"
+#include "../../src/doa2u_guest_material.h"
+#include "../../src/doa2u_material_shaders.h"
+#include "../../src/doa2u_runtime.h"
+#include "../../src/doa2u_shader_recipe.h"
+#include "../../src/doa2u_shadow_shaders.h"
+#include "../../src/doa4_doa2u_copies.h"
+#include "../../src/doa4_doa2u_eyes.h"
+#include "../../src/doa4_sha256.h"
+#include "../../src/doa4_gamefiles.h"
+#include "../../src/doa4_library_layout.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <initializer_list>
+#include <limits>
+#include <span>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <process.h>
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+namespace fs = std::filesystem;
+using Bytes = std::vector<uint8_t>;
+using Hash = std::array<uint8_t, 32>;
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+#define CHECK(cond)                                         \
+  do {                                                      \
+    ++g_checks;                                             \
+    if (!(cond)) {                                          \
+      ++g_failures;                                         \
+      std::printf("FAIL line %d: %s\n", __LINE__, #cond);   \
+      std::fflush(stdout);                                  \
+    }                                                       \
+  } while (0)
+
+long long ProcessId() {
+#if defined(_WIN32)
+  return _getpid();
+#else
+  return getpid();
+#endif
+}
+
+// ---- guest stand-ins --------------------------------------------------------------------------------------------
+
+struct GuestCalls {
+  int accessory_draw = 0;  // sub_82334FE8
+  uint32_t accessory_r4 = 0;
+  uint64_t accessory_r5 = 0;
+  int pixel_shader = 0;   // sub_827517E8 (creates a pixel shader from the blob at r3)
+  int vertex_shader = 0;  // sub_82751AF0 (creates a vertex shader from the blob at r3)
+  int other = 0;          // every other guest function
+} g_guest;
+
+}  // namespace
+
+extern "C" REX_FUNC(sub_82334FE8) {
+  ++g_guest.accessory_draw;
+  g_guest.accessory_r4 = ctx.r4.u32;
+  g_guest.accessory_r5 = ctx.r5.u64;
+}
+extern "C" REX_FUNC(sub_82335418) { ++g_guest.other; }
+extern "C" REX_FUNC(sub_82377B18) { ++g_guest.other; }
+extern "C" REX_FUNC(sub_82377EE0) { ++g_guest.other; }
+// The shader creators answer a non-zero handle (r3 keeps the blob's address), as the game's do on success.
+extern "C" REX_FUNC(sub_827517E8) { ++g_guest.pixel_shader; }
+extern "C" REX_FUNC(sub_82751AF0) { ++g_guest.vertex_shader; }
+extern "C" REX_FUNC(sub_82768738) { ++g_guest.other; }
+extern "C" REX_FUNC(sub_827687A8) { ++g_guest.other; }
+extern "C" REX_FUNC(sub_8277EA38) { ++g_guest.other; }
+
+namespace {
+
+// Guest addresses of the fixtures (all inside committed pages).
+constexpr uint32_t kResource = 0x00100000;   // the model's "XPR2" resource, kModelBytes long
+constexpr uint32_t kModel = 0x00200000;      // a model object: its first word points at the resource
+constexpr uint32_t kModel2 = 0x00200100;     // a second model object over the same resource
+constexpr uint32_t kHolder = 0x00300000;     // holder: its first word is the model object
+constexpr uint32_t kOwner = 0x00400000;      // accessory owner: +0x38708 = holder (part 0)
+constexpr uint32_t kDescriptor = 0x00500000; // kind-0 accessory descriptor
+constexpr uint32_t kStack = 0x00608000;      // guest stack pointer r1
+constexpr uint32_t kSharedMatrix = 0x8319F2C0;  // the shared matrix EmitAccessoryDraw saves and restores
+constexpr uint32_t kModelBytes = 4096;
+
+uint8_t* Guest() {
+  static uint8_t* base = [] {
+#if defined(_WIN32)
+    auto* b = static_cast<uint8_t*>(VirtualAlloc(nullptr, size_t(1) << 32, MEM_RESERVE, PAGE_READWRITE));
+    if (b) {
+      if (!VirtualAlloc(b + 0x00100000, 0x00600000, MEM_COMMIT, PAGE_READWRITE)) b = nullptr;
+      // the whole image range 0x82000000..0x83600000 (zeros unless a case loads DOA4_TEST_IMAGE), which also holds
+      // the shared matrix at 0x8319F2C0
+      else if (!VirtualAlloc(b + 0x82000000, 0x01600000, MEM_COMMIT, PAGE_READWRITE)) b = nullptr;
+    }
+#else
+    void* p = mmap(nullptr, size_t(1) << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    auto* b = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
+#endif
+    if (!b) {
+      std::printf("FAIL: cannot reserve guest memory\n");
+      std::fflush(stdout);
+      std::exit(3);
+    }
+    return b;
+  }();
+  return base;
+}
+
+void Put32(uint32_t address, uint32_t value) {
+  uint8_t* base = Guest();
+  REX_STORE_U32(address, value);
+}
+
+// The resource the binding hook hashes: "XPR2", then two big-endian sizes whose sum + 12 is kModelBytes, then filler.
+Hash BuildResource() {
+  uint8_t* base = Guest();
+  for (uint32_t i = 12; i < kModelBytes; ++i) base[kResource + i] = uint8_t(i * 7 + 3);
+  Put32(kResource, 0x58505232);
+  Put32(kResource + 4, 2048);
+  Put32(kResource + 8, kModelBytes - 12 - 2048);
+  return doa4::Sha256(std::span<const uint8_t>(base + kResource, kModelBytes));
+}
+
+// Drives the bind hook the way the game's sub_8277E158 wrapper will: entry, then exit with r3 = 1.
+void Bind(uint32_t model) {
+  uint8_t* base = Guest();
+  Put32(model, kResource);
+  PPCContext ctx{};
+  {
+    doa4::SurfaceBindingScope scope(ctx, base, model, kResource);
+    ctx.r3.u64 = 1;
+  }
+}
+
+// ---- log reading ------------------------------------------------------------------------------------------------
+
+int CountLines(const std::string& needle) {
+  int n = 0;
+  for (const auto& line : doa4_test_log::Lines())
+    if (line.find(needle) != std::string::npos) ++n;
+  return n;
+}
+int CountExact(const std::string& text) {
+  return int(std::count(doa4_test_log::Lines().begin(), doa4_test_log::Lines().end(), text));
+}
+void DumpLog() {
+  for (const auto& line : doa4_test_log::Lines()) std::printf("  log: %s\n", line.c_str());
+  std::fflush(stdout);
+}
+
+// ---- package file builders (synthetic bytes, laid out as src/doa2u_runtime.cpp ReadPackage and its readers read) --
+
+void Le32(Bytes& b, uint32_t v) {
+  for (int i = 0; i < 4; ++i) b.push_back(uint8_t(v >> (8 * i)));
+}
+void F32(Bytes& b, float f) { Le32(b, std::bit_cast<uint32_t>(f)); }
+void Append(Bytes& b, std::span<const uint8_t> s) { b.insert(b.end(), s.begin(), s.end()); }
+void Magic(Bytes& b, const char (&m)[9]) { b.insert(b.end(), m, m + 8); }
+
+constexpr uint32_t kNone = 0xFFFFFFFFu;
+
+// doa2u_surface.cpp ReadSurface, "D2SURF1": rigid objects (kind 0, no groups), `vertices` vertices each.
+Bytes SurfacePayload(const std::vector<uint32_t>& sources, uint32_t vertices) {
+  Bytes b;
+  Magic(b, "D2SURF1\0");
+  Le32(b, uint32_t(sources.size()));
+  for (uint32_t source : sources) {
+    for (uint32_t w : {source, 0u, 0u, 0u, vertices, 0u}) Le32(b, w);  // source, bone1, bone2, kind, vertices, groups
+    for (int i = 0; i < 30; ++i) F32(b, 0.0f);                             // 10 control vectors
+    for (uint32_t v = 0; v < vertices; ++v) {
+      for (float f : {float(v), 0.0f, 0.0f, 0.0f, 0.0f, 1.0f}) F32(b, f);  // position, normal
+    }
+  }
+  return b;
+}
+
+// doa2u_runtime.cpp ReadPackage, "D2LIVE2": model byte count at 8, model SHA-256 at 12..43, object count at 44,
+// payload size at 48; one 16-byte row (source, target, draw bone, vertices) and a neighbour count (0) per object.
+Bytes LiveSurface(const Hash& hash, const std::vector<uint32_t>& sources = {1, 2, 3, 4}, uint32_t vertices = 3) {
+  const Bytes payload = SurfacePayload(sources, vertices);
+  Bytes b;
+  Magic(b, "D2LIVE2\0");
+  Le32(b, kModelBytes);
+  Append(b, hash);
+  Le32(b, uint32_t(sources.size()));
+  Le32(b, uint32_t(payload.size()));
+  for (uint32_t i = 0; i < sources.size(); ++i) {
+    for (uint32_t w : {sources[i], i, 0u, vertices, 0u}) Le32(b, w);
+  }
+  Append(b, payload);
+  return b;
+}
+
+// doa2u_arm_roll.cpp ReadArmRoll, "D2ROLL2": two sides (upper 8/14, forearm 4/10, raw 30/31, aligned 26/27), no
+// shoulder or elbow (allowed in version 2), arm and forearm objects 1,2 and 3,4 of LiveSurface's default sources.
+Bytes ArmRoll(const Hash& hash, float upper_end = 1.0f) {
+  Bytes b;
+  Magic(b, "D2ROLL2\0");
+  Append(b, hash);
+  Le32(b, 2);
+  const uint32_t side[2][7] = {{8, 4, 30, 26, 1, 2, 2}, {14, 10, 31, 27, 3, 4, 4}};
+  for (const auto& s : side) {
+    for (uint32_t w : {s[0], s[1], s[2], s[3], kNone, kNone, s[4], s[5], s[6], kNone}) Le32(b, w);
+    F32(b, 0.0f);
+    F32(b, upper_end);
+    F32(b, 0.0f);
+    Le32(b, 1);      // one forearm piece
+    Le32(b, s[5]);   // the primary forearm
+    Le32(b, kNone);  // no native input
+  }
+  return b;
+}
+
+// "D2ACC1": one kind-0 rule (52-byte signature) for source object 1.
+Bytes Accessories(const Hash& hash, const Bytes& signature) {
+  Bytes b;
+  Magic(b, "D2ACC1\0\0");
+  Append(b, hash);
+  Le32(b, 1);
+  for (uint32_t w : {0u, 1u, uint32_t(signature.size())}) Le32(b, w);
+  Append(b, signature);
+  return b;
+}
+
+Hash FixedHash(uint8_t seed) {
+  Hash h;
+  for (int i = 0; i < 32; ++i) h[i] = uint8_t(seed + i * 13);
+  return h;
+}
+
+struct Scratch {
+  fs::path root;
+  explicit Scratch(const std::string& name)
+      : root(fs::temp_directory_path() / ("doa2u_rt_" + std::to_string(ProcessId()) + "_" + name)) {
+    fs::create_directories(root);
+  }
+  ~Scratch() {
+    std::error_code ec;
+    fs::remove_all(root, ec);  // this case's own folder, created above
+  }
+  fs::path Write(const std::string& rel, const Bytes& bytes) const {
+    const fs::path p = root / rel;
+    fs::create_directories(p.parent_path());
+    std::ofstream f(p, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    return p;
+  }
+};
+
+const char* RefusalOf(const doa4::doa2u::InstallResult& r, const std::string& name) {
+  for (const auto& [n, reason] : r.refused)
+    if (n == name) return reason.c_str();
+  return nullptr;
+}
+bool RefusedWith(const doa4::doa2u::InstallResult& r, const std::string& name, const std::string& reason_part) {
+  const char* reason = RefusalOf(r, name);
+  if (!reason) return false;
+  const bool ok = std::string(reason).find(reason_part) != std::string::npos;
+  if (!ok) std::printf("  %s refused with \"%s\", expected a reason containing \"%s\"\n", name.c_str(), reason, reason_part.c_str());
+  return ok;
+}
+
+// Installs without letting an exception out, so a throw is a failed check and not a lost run.
+doa4::doa2u::InstallResult InstallNoThrow(const std::vector<doa4::doa2u::PackageFiles>& list, bool* threw) {
+  *threw = false;
+  try {
+    return doa4::doa2u::InstallPackages(list);
+  } catch (const std::exception& e) {
+    std::printf("  InstallPackages threw: %s\n", e.what());
+  } catch (...) {
+    std::printf("  InstallPackages threw a non-std exception\n");
+  }
+  *threw = true;
+  return {};
+}
+
+struct HookSet {
+  void* p[11];
+  bool operator==(const HookSet&) const = default;
+};
+HookSet Hooks() {
+  return {{reinterpret_cast<void*>(doa4::surface_bind_hook), reinterpret_cast<void*>(doa4::surface_draw_hook),
+           reinterpret_cast<void*>(doa4::surface_destroy_hook), reinterpret_cast<void*>(doa4::surface_submit_hook),
+           reinterpret_cast<void*>(doa4::source_chain_hook), reinterpret_cast<void*>(doa4::source_grid_select_hook),
+           reinterpret_cast<void*>(doa4::source_grid_complete_hook),
+           reinterpret_cast<void*>(doa4::source_accessory_draw_hook), reinterpret_cast<void*>(doa4::source_material_hook),
+           reinterpret_cast<void*>(doa4::source_effect_hook), reinterpret_cast<void*>(doa4::source_eyes_hook)}};
+}
+int NullHooks() {
+  const auto h = Hooks();
+  return int(std::count(std::begin(h.p), std::end(h.p), nullptr));
+}
+
+std::string Hex(const Hash& h) {
+  static const char* digits = "0123456789abcdef";
+  std::string s;
+  for (uint8_t b : h) {
+    s += digits[b >> 4];
+    s += digits[b & 15];
+  }
+  return s;
+}
+std::string HexOf(const std::string& text) {
+  return Hex(doa4::Sha256(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(text.data()), text.size())));
+}
+
+// ---- cases ------------------------------------------------------------------------------------------------------
+
+void CaseSha256Vectors() {
+  // FIPS 180-2 appendix B vectors, and the empty string.
+  CHECK(HexOf("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  CHECK(HexOf("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  CHECK(HexOf("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+  CHECK(HexOf(std::string(1000000, 'a')) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+  // Padding edges (one block holds 55 message bytes with the length; 56..63 need a second block; 64 fills one):
+  // values from Python's hashlib (np_runs/d2u2/t1a/sha_vectors.out), not from the code under test.
+  const std::pair<int, const char*> edges[] = {
+      {55, "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"},
+      {56, "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"},
+      {57, "f13b2d724659eb3bf47f2dd6af1accc87b81f09f59f2b75e5c0bed6589dfe8c6"},
+      {63, "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"},
+      {64, "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"},
+      {65, "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"},
+      {119, "31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb"},
+      {120, "2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c"},
+  };
+  for (const auto& [n, hex] : edges) {
+    const bool ok = HexOf(std::string(size_t(n), 'a')) == hex;
+    if (!ok) std::printf("  sha256 of %d x 'a' differs\n", n);
+    CHECK(ok);
+  }
+}
+
+void CasePackageRolesParse() {
+  Scratch s("roles");
+  const Hash h = FixedHash(0x11);
+  doa4::doa2u::PackageFiles a;
+  a.name = "pkgA";
+  a.surface = s.Write("a/doa2u-surface.bin", LiveSurface(h));
+  a.arm_roll = s.Write("a/doa2u-arm-roll.bin", ArmRoll(h));
+  bool threw;
+  const auto r = InstallNoThrow({a}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(r.refused.empty());
+  CHECK(CountLines("DOA2U package loaded: pkgA objects=4") == 1);
+  CHECK(CountLines("no packages") == 0);
+  // Installed: every hook but the capture-only submit hook is set (no capture logs folder was given: captures off).
+  CHECK(NullHooks() == 1);
+  CHECK(doa4::surface_submit_hook == nullptr);
+  CHECK(doa4::surface_bind_hook != nullptr);
+  CHECK(doa4::source_accessory_draw_hook != nullptr);
+  CHECK(CountLines("captures=false") == 1);
+  if (g_failures) DumpLog();
+}
+
+void CaseBadPackageRefusedNotThrown() {
+  Scratch s("bad");
+  const Hash hg = FixedHash(0x21), h1 = FixedHash(0x31), h2 = FixedHash(0x41), h3 = FixedHash(0x51), h4 = FixedHash(0x61);
+  doa4::doa2u::PackageFiles good{.name = "good", .surface = s.Write("g/s.bin", LiveSurface(hg))};
+  good.arm_roll = s.Write("g/r.bin", ArmRoll(hg));
+  // B1: the arm-roll file carries another model's hash.
+  doa4::doa2u::PackageFiles b1{.name = "b1_hash", .surface = s.Write("b1/s.bin", LiveSurface(h1))};
+  b1.arm_roll = s.Write("b1/r.bin", ArmRoll(FixedHash(0x77)));
+  // B2: a surface file cut inside its 52-byte header.
+  Bytes cut = LiveSurface(h2);
+  cut.resize(40);
+  doa4::doa2u::PackageFiles b2{.name = "b2_truncated", .surface = s.Write("b2/s.bin", cut)};
+  // B3: both chain roles set (they are exclusive).
+  doa4::doa2u::PackageFiles b3{.name = "b3_two_chains", .surface = s.Write("b3/s.bin", LiveSurface(h3))};
+  b3.chains = s.Write("b3/c.bin", Bytes(44, 0));
+  b3.head_chains = s.Write("b3/h.bin", Bytes(44, 0));
+  // B4: an optional role named but its file missing.
+  doa4::doa2u::PackageFiles b4{.name = "b4_missing", .surface = s.Write("b4/s.bin", LiveSurface(h4))};
+  b4.arm_roll = s.root / "b4" / "no-such-file.bin";
+  bool threw;
+  const auto r = InstallNoThrow({b1, good, b2, b3, b4}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(r.refused.size() == 4);
+  CHECK(RefusalOf(r, "good") == nullptr);
+  CHECK(RefusedWith(r, "b1_hash", "Invalid arm roll package identity"));
+  CHECK(RefusedWith(r, "b2_truncated", "invalid live surface package"));
+  CHECK(RefusedWith(r, "b3_two_chains", "choose one source-chain allowlist"));
+  CHECK(RefusedWith(r, "b4_missing", "arm roll file missing"));
+  CHECK(CountLines("DOA2U package loaded: good objects=4") == 1);
+  CHECK(CountLines("DOA2U package loaded:") == 1);
+  CHECK(doa4::surface_bind_hook != nullptr);
+  if (g_failures) DumpLog();
+}
+
+void CaseSameModelTwoNamesOnePackage() {
+  Scratch s("same");
+  const Hash h = BuildResource();
+  doa4::doa2u::PackageFiles a{.name = "pA", .surface = s.Write("a/s.bin", LiveSurface(h))};
+  a.arm_roll = s.Write("a/r.bin", ArmRoll(h));
+  doa4::doa2u::PackageFiles b{.name = "pB", .surface = s.Write("b/s.bin", LiveSurface(h))};  // same bytes, own folder
+  b.arm_roll = s.Write("b/r.bin", ArmRoll(h));
+  bool threw;
+  const auto r = InstallNoThrow({a, b}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(r.refused.empty());
+  CHECK(CountLines("DOA2U package loaded:") == 1);
+  Bind(kModel);
+  CHECK(CountLines("DOA2U surface bound: model=00200000") == 1);
+  CHECK(CountExact("INFO [doa4][DOA2U] bound pA, pB") == 1);  // NOT "bound pA" alone: every name maps to it
+  if (g_failures) DumpLog();
+}
+
+void CaseSameModelConflictingPackagesRefused() {
+  Scratch s("conflict");
+  const Hash h = FixedHash(0x13), h2 = FixedHash(0x23), hd = FixedHash(0x33);
+  // Group 1 (hash h): pA and pB equal (surface only), pC adds an arm-roll file -> all three refused.
+  doa4::doa2u::PackageFiles a{.name = "pA", .surface = s.Write("a/s.bin", LiveSurface(h))};
+  doa4::doa2u::PackageFiles b{.name = "pB", .surface = s.Write("b/s.bin", LiveSurface(h))};
+  doa4::doa2u::PackageFiles c{.name = "pC", .surface = s.Write("c/s.bin", LiveSurface(h))};
+  c.arm_roll = s.Write("c/r.bin", ArmRoll(h));
+  // Group 2 (hash h2): pE and pF both have an arm-roll file, with different bytes -> both refused.
+  doa4::doa2u::PackageFiles e{.name = "pE", .surface = s.Write("e/s.bin", LiveSurface(h2))};
+  e.arm_roll = s.Write("e/r.bin", ArmRoll(h2, 1.0f));
+  doa4::doa2u::PackageFiles f{.name = "pF", .surface = s.Write("f/s.bin", LiveSurface(h2))};
+  f.arm_roll = s.Write("f/r.bin", ArmRoll(h2, 2.0f));
+  // pD: another model, loads.
+  doa4::doa2u::PackageFiles d{.name = "pD", .surface = s.Write("d/s.bin", LiveSurface(hd))};
+  bool threw;
+  const auto r = InstallNoThrow({a, b, c, d, e, f}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(r.refused.size() == 5);
+  CHECK(RefusalOf(r, "pD") == nullptr);
+  for (const char* name : {"pA", "pB", "pC", "pE", "pF"}) {
+    const bool ok = RefusedWith(r, name, "different role files");
+    if (!ok) std::printf("  %s not refused as a conflict\n", name);
+    CHECK(ok);
+  }
+  CHECK(CountLines("DOA2U package loaded:") == 1);
+  CHECK(CountLines("DOA2U package loaded: pD ") == 1);
+  if (g_failures) DumpLog();
+}
+
+void CaseNoPackagesInert() {
+  bool threw;
+  const auto r = InstallNoThrow({}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 0);
+  CHECK(r.refused.empty());
+  CHECK(NullHooks() == 11);
+  CHECK(!doa4::doa2u::Active());
+  CHECK(CountExact("INFO [doa4][DOA2U] no packages, native rendering active") == 1);
+  CHECK(CountLines("import runtime enabled") == 0);
+  if (g_failures) DumpLog();
+}
+
+// Task 1b, 1a minor (3): every entry refused is the empty case too: the exact "no packages" line, nothing active.
+void CaseEveryEntryRefusedNoPackages() {
+  Scratch s("allrefused");
+  Bytes cut = LiveSurface(FixedHash(0x19));
+  cut.resize(40);
+  doa4::doa2u::PackageFiles a{.name = "cut", .surface = s.Write("a/s.bin", cut)};
+  doa4::doa2u::PackageFiles b{.name = "gone", .surface = s.root / "b" / "no-such-surface.bin"};
+  bool threw;
+  const auto r = InstallNoThrow({a, b}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 0);
+  CHECK(r.refused.size() == 2);
+  CHECK(RefusedWith(r, "cut", "invalid live surface package"));
+  CHECK(RefusedWith(r, "gone", "source surface package file missing"));
+  CHECK(NullHooks() == 11);
+  CHECK(!doa4::doa2u::Active());
+  CHECK(CountExact("INFO [doa4][DOA2U] no packages, native rendering active") == 1);
+  CHECK(CountLines("DOA2U package loaded:") == 0);
+  CHECK(CountLines("import runtime enabled") == 0);
+  if (g_failures) DumpLog();
+}
+
+// ---- the game hooks (Task 1b): src/doa4_doa2u_hooks.cpp's 14 REX_HOOK_RAW wrappers, driven as the game calls them.
+// Every hook pointer of doa2u_bridge.h is replaced by a recorder below, so the test sees which runtime entry a wrapper
+// reaches, with which arguments and in which order against the generated body (__imp__, a recorder too, which then
+// clobbers r3-r5 so a value read after the body differs from the one read at entry). The copies are recorders as well
+// (src/doa4_doa2u_copies.cpp needs the whole generated code; tests/tools/test_doa2u_copies.py checks their text).
+
+struct Event {
+  std::string what;  // "imp sub_X", "copy sub_X", or the hook's name
+  uint64_t a = 0, b = 0, c = 0;
+};
+std::vector<Event> g_events;
+bool g_effect_answer = false;
+
+void Note(std::string what, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0) {
+  g_events.push_back({std::move(what), a, b, c});
+}
+
+constexpr uint64_t kClobber = 0xDDDD0000;
+
+// ---- Task 9 (DOA2U eyes): the eye writer's guest state and stand-in --------------------------------------------
+// The game's layout comes from src/doa4_doa2u_eyes.h (kOwnerBase, kPalettes, ...; Step 0's lines are in
+// np_runs/d2u2/t9/step0.md). The stand-in writes M = R.T(p4).H for both eyes (R a fixed non-identity look-at, the test's
+// own double multiply), every slot from scratch, so a correction made before the body would be lost.
+
+namespace eyes = doa4::doa2u_eyes;
+using D4 = std::array<std::array<double, 4>, 4>;
+
+constexpr uint32_t kPivotTable = 0x82C549F0 + 6 * 0x190;  // where Gen Fu's rows sit in the image (zeros here)
+constexpr uint32_t kResource2 = 0x00110000;  // a second resource with its own bytes and hash
+constexpr uint32_t kModelB = 0x00200200;     // a model object over kResource2
+constexpr uint32_t kHolder2 = 0x00300100;    // holder of kModelB
+bool g_eye_writer = false;
+uint32_t g_eye_writer_table_override = 0;  // non-zero: the stand-in reads its rows here (a refused pointer may be unmapped)
+std::array<eyes::Matrix, 2> g_eye_written{};
+
+float GetF(uint32_t address) {
+  uint8_t* base = Guest();
+  return std::bit_cast<float>(REX_LOAD_U32(address));
+}
+void PutF(uint32_t address, float f) { Put32(address, std::bit_cast<uint32_t>(f)); }
+eyes::Matrix GetM(uint32_t address) {
+  eyes::Matrix m{};
+  for (uint32_t k = 0; k < 16; ++k) m[k] = GetF(address + 4 * k);
+  return m;
+}
+void PutM(uint32_t address, const eyes::Matrix& m) {
+  for (uint32_t k = 0; k < 16; ++k) PutF(address + 4 * k, m[k]);
+}
+eyes::Vec3 GetV(uint32_t address) { return {GetF(address), GetF(address + 4), GetF(address + 8)}; }
+D4 D(const eyes::Matrix& m) {
+  D4 d{};
+  for (int i = 0; i < 4; ++i)
+    for (int j = 0; j < 4; ++j) d[i][j] = m[size_t(i * 4 + j)];
+  return d;
+}
+D4 Mul4(const D4& a, const D4& b) {
+  D4 m{};
+  for (int i = 0; i < 4; ++i)
+    for (int j = 0; j < 4; ++j)
+      for (int k = 0; k < 4; ++k) m[i][j] += a[i][k] * b[k][j];
+  return m;
+}
+D4 Rot(std::array<double, 3> axis, double angle, std::array<double, 3> move = {0, 0, 0}) {
+  const double n = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+  for (auto& a : axis) a /= n;
+  const double c = std::cos(angle), s = std::sin(angle), t = 1 - c, x = axis[0], y = axis[1], z = axis[2];
+  D4 m{};
+  m[0] = {t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0};
+  m[1] = {t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0};
+  m[2] = {t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0};
+  m[3] = {move[0], move[1], move[2], 1};
+  return m;
+}
+eyes::Matrix F(const D4& d) {
+  eyes::Matrix m{};
+  for (int i = 0; i < 4; ++i)
+    for (int j = 0; j < 4; ++j) m[size_t(i * 4 + j)] = float(d[i][j]);
+  return m;
+}
+uint32_t Palette(uint32_t p) { return eyes::kPalettes + p * eyes::kPaletteStride; }
+uint32_t OwnerAt(uint32_t k) { return eyes::kOwnerBase + k * eyes::kOwnerStride; }
+
+// The game's sub_8241D7F0 for both eyes: slot = R.T(p4).H with R = pitch -0.3 rad after yaw 0.5 rad.
+void EyeWriterStandIn(uint8_t* base, uint32_t p, uint32_t s) {
+  if (!g_eye_writer) return;
+  const uint32_t palette = Palette(p);
+  const uint32_t table =
+      g_eye_writer_table_override ? g_eye_writer_table_override : REX_LOAD_U32(eyes::kPivotPointers + s * 4);
+  const D4 look = Mul4(Rot({1, 0, 0}, -0.3), Rot({0, 1, 0}, 0.5));
+  for (size_t b = 0; b < 2; ++b) {
+    if (table == 0) {  // no table: the slot is left as it is (eyes_exception_caught)
+      g_eye_written[b] = GetM(palette + eyes::kEyeSlots[b]);
+      continue;
+    }
+    const eyes::Vec3 p4 = GetV(table + eyes::kPivotRows[b]);
+    const D4 t = Rot({1, 0, 0}, 0, {p4[0], p4[1], p4[2]});
+    g_eye_written[b] = F(Mul4(Mul4(look, t), D(GetM(palette + eyes::kHeadSlot))));
+    PutM(palette + eyes::kEyeSlots[b], g_eye_written[b]);
+  }
+}
+
+}  // namespace
+
+#define DOA2U_TEST_IMP(name)                \
+  extern "C" REX_FUNC(__imp__##name) {      \
+    (void)base;                             \
+    Note("imp " #name, ctx.r3.u32);         \
+    ctx.r3.u64 = kClobber + 3;              \
+    ctx.r4.u64 = kClobber + 4;              \
+    ctx.r5.u64 = kClobber + 5;              \
+  }
+DOA2U_TEST_IMP(sub_8233F708)
+DOA2U_TEST_IMP(sub_8233F8C8)
+DOA2U_TEST_IMP(sub_823415D8)
+DOA2U_TEST_IMP(sub_82342668)
+DOA2U_TEST_IMP(sub_8277E158)
+DOA2U_TEST_IMP(sub_8277E408)
+DOA2U_TEST_IMP(sub_82783218)
+DOA2U_TEST_IMP(sub_82337CB0)
+DOA2U_TEST_IMP(sub_82338668)
+DOA2U_TEST_IMP(sub_82338C30)
+DOA2U_TEST_IMP(sub_8233B8B8)
+DOA2U_TEST_IMP(sub_82342408)
+DOA2U_TEST_IMP(sub_82350598)
+DOA2U_TEST_IMP(sub_82783700)
+// DOA2U Task 7's select-screen hooks (doa4_doa2u_hooks.cpp) link against these and the three guest functions below; no
+// case here drives them (tests/host/doa2u_select_host_test.cpp tests their decisions).
+DOA2U_TEST_IMP(sub_82525200)
+DOA2U_TEST_IMP(sub_82525848)
+DOA2U_TEST_IMP(sub_82526B78)
+DOA2U_TEST_IMP(sub_825249A0)  // Task 8's reset hooks (no case drives them either)
+DOA2U_TEST_IMP(sub_82524D78)
+// Task 9: the eye writer's stand-in (one __imp__ symbol). It Notes and clobbers r3-r5 like the others; with
+// g_eye_writer set it first writes both eye slots from scratch as the game does (EyeWriterStandIn below).
+extern "C" REX_FUNC(__imp__sub_8241D7F0) {
+  Note("imp sub_8241D7F0", ctx.r3.u32);
+  EyeWriterStandIn(base, ctx.r3.u32, ctx.r5.u32);
+  ctx.r3.u64 = kClobber + 3;
+  ctx.r4.u64 = kClobber + 4;
+  ctx.r5.u64 = kClobber + 5;
+}
+extern "C" REX_FUNC(sub_82526CF0) { (void)base; Note("guest sub_82526CF0", ctx.r3.u32); }
+extern "C" REX_FUNC(sub_82537270) { (void)base; Note("guest sub_82537270", ctx.r3.u32); }
+extern "C" REX_FUNC(sub_82543010) { (void)base; Note("guest sub_82543010", ctx.r3.u32); }
+
+#define DOA2U_TEST_COPY(name) \
+  void CopyOf_##name(PPCContext& __restrict ctx, uint8_t* base) { (void)base; Note("copy " #name, ctx.r3.u32); }
+namespace doa4::doa2u_copy {
+DOA2U_TEST_COPY(sub_82337CB0)
+DOA2U_TEST_COPY(sub_82338668)
+DOA2U_TEST_COPY(sub_82338C30)
+DOA2U_TEST_COPY(sub_8233B8B8)
+DOA2U_TEST_COPY(sub_82342408)
+DOA2U_TEST_COPY(sub_82350598)
+DOA2U_TEST_COPY(sub_82783700)
+}  // namespace doa4::doa2u_copy
+
+namespace {
+
+void RecordBind(PPCContext&, uint8_t*, uint32_t object, uint32_t resource, bool entry) {
+  Note(entry ? "bind entry" : "bind exit", object, resource);
+}
+void RecordDraw(PPCContext&, uint8_t*, uint32_t a, uint32_t b) { Note("draw", a, b); }
+void RecordDestroy(uint32_t object) { Note("destroy", object); }
+void RecordSubmit(PPCContext&, uint8_t*, uint32_t a, uint32_t b) { Note("submit", a, b); }
+bool RecordChain(PPCContext&, uint8_t*, uint32_t a, bool reset) { Note("chain", a, reset); return false; }
+uint64_t RecordGridSelect(uint8_t*, uint32_t d) { Note("grid select", d); return 0; }
+void RecordGridComplete(PPCContext&, uint8_t*, uint32_t d, uint32_t s, uint64_t) { Note("grid complete", d, s); }
+void RecordAccessory(PPCContext&, uint8_t*, uint32_t descriptor, uint32_t kind, uint32_t stage) {
+  Note("accessory", descriptor, kind, stage);
+}
+void RecordMaterial(PPCContext&, uint8_t*, uint32_t submesh) { Note("material", submesh); }
+bool RecordEffect(PPCContext&, uint8_t*, uint32_t descriptor, uint32_t kind) {
+  Note("effect", descriptor, kind);
+  return g_effect_answer;
+}
+void RecordEyes(PPCContext&, uint8_t*, uint32_t player, uint32_t slot) { Note("eyes", player, slot); }
+
+void SetRecorders() {
+  doa4::surface_bind_hook = RecordBind;
+  doa4::surface_draw_hook = RecordDraw;
+  doa4::surface_destroy_hook = RecordDestroy;
+  doa4::surface_submit_hook = RecordSubmit;
+  doa4::source_chain_hook = RecordChain;
+  doa4::source_grid_select_hook = RecordGridSelect;
+  doa4::source_grid_complete_hook = RecordGridComplete;
+  doa4::source_accessory_draw_hook = RecordAccessory;
+  doa4::source_material_hook = RecordMaterial;
+  doa4::source_effect_hook = RecordEffect;
+  doa4::source_eyes_hook = RecordEyes;
+}
+
+using GuestFn = void (*)(PPCContext&, uint8_t*);
+struct Target {
+  const char* name;
+  GuestFn hook;  // the REX_HOOK_RAW symbol (the game's calls land here)
+  bool copied;
+};
+const Target kTargets[] = {
+    {"sub_8233F708", sub_8233F708, false}, {"sub_8233F8C8", sub_8233F8C8, false},
+    {"sub_823415D8", sub_823415D8, false}, {"sub_82342668", sub_82342668, false},
+    {"sub_8277E158", sub_8277E158, false}, {"sub_8277E408", sub_8277E408, false},
+    {"sub_82783218", sub_82783218, false}, {"sub_82337CB0", sub_82337CB0, true},
+    {"sub_82338668", sub_82338668, true},  {"sub_82338C30", sub_82338C30, true},
+    {"sub_8233B8B8", sub_8233B8B8, true},  {"sub_82342408", sub_82342408, true},
+    {"sub_82350598", sub_82350598, true},  {"sub_82783700", sub_82783700, true},
+    {"sub_8241D7F0", sub_8241D7F0, false},  // Task 9's eye writer exit (DOA4 Online's own)
+};
+
+// Calls one hook with r3/r4/r5 set to distinct values; returns the events it caused.
+std::vector<Event> Drive(GuestFn hook, uint32_t r3, uint32_t r4, uint32_t r5) {
+  g_events.clear();
+  PPCContext ctx{};
+  ctx.r3.u64 = r3;
+  ctx.r4.u64 = r4;
+  ctx.r5.u64 = r5;
+  hook(ctx, Guest());
+  return g_events;
+}
+
+bool Is(const std::vector<Event>& e, std::initializer_list<Event> want) {
+  if (e.size() != want.size()) return false;
+  size_t i = 0;
+  for (const auto& w : want) {
+    if (e[i].what != w.what || e[i].a != w.a || e[i].b != w.b || e[i].c != w.c) return false;
+    ++i;
+  }
+  return true;
+}
+
+void Print(const char* name, const std::vector<Event>& e) {
+  std::printf("  %s:", name);
+  for (const auto& x : e) std::printf(" [%s %llx %llx %llx]", x.what.c_str(), (unsigned long long)x.a,
+                                      (unsigned long long)x.b, (unsigned long long)x.c);
+  std::printf("\n");
+}
+
+// No package loaded: every hook runs the generated body once and nothing else, even with every bridge pointer set
+// (the recorders stand for pointers left set by mistake; InstallPackages leaves them null in this state).
+void CaseHooksInertWithoutPackages() {
+  bool threw;
+  const auto r = InstallNoThrow({}, &threw);
+  CHECK(!threw && r.loaded == 0);
+  CHECK(!doa4::doa2u::Active());
+  SetRecorders();
+  g_effect_answer = true;  // an effect hook reached would skip the body
+  for (const auto& t : kTargets) {
+    const auto e = Drive(t.hook, 0x1003, 0x1004, 0x1005);
+    const bool ok = Is(e, {{std::string("imp ") + t.name, 0x1003}});
+    if (!ok) Print(t.name, e);
+    CHECK(ok);
+  }
+}
+
+// One package loaded: the seven copied functions run their copy (never the generated body); the seven wrappers run
+// the generated body once, with the runtime reached at the patch's place (entry or exit) and with the register value
+// the patch read at entry.
+void CaseHooksRouteToRuntimeWithPackage() {
+  Scratch s("hooks");
+  const Hash h = FixedHash(0x1B);
+  doa4::doa2u::PackageFiles a{.name = "hooked", .surface = s.Write("a/s.bin", LiveSurface(h))};
+  bool threw;
+  const auto r = InstallNoThrow({a}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  CHECK(doa4::doa2u::Active());
+  SetRecorders();
+  for (const auto& t : kTargets) {
+    if (!t.copied) continue;
+    const auto e = Drive(t.hook, 0x2003, 0x2004, 0x2005);
+    const bool ok = Is(e, {{std::string("copy ") + t.name, 0x2003}});
+    if (!ok) Print(t.name, e);
+    CHECK(ok);
+  }
+  const auto check = [](const char* name, const std::vector<Event>& e, std::initializer_list<Event> want) {
+    const bool ok = Is(e, want);
+    if (!ok) Print(name, e);
+    CHECK(ok);
+  };
+  // Accessory scopes: the descriptor from r3 / r5 / r4 at entry, the hook after the body.
+  check("sub_8233F708", Drive(sub_8233F708, 0x3003, 0x3004, 0x3005),
+        {{"imp sub_8233F708", 0x3003}, {"accessory", 0x3003, 0, 1}});
+  check("sub_8233F8C8", Drive(sub_8233F8C8, 0x3103, 0x3104, 0x3105),
+        {{"imp sub_8233F8C8", 0x3103}, {"accessory", 0x3105, 0, 0}});
+  check("sub_823415D8", Drive(sub_823415D8, 0x3203, 0x3204, 0x3205),
+        {{"imp sub_823415D8", 0x3203}, {"accessory", 0x3204, 7, 0}});
+  // Effect 9: asked first with r4; "handled" skips the body, "not handled" runs it.
+  g_effect_answer = true;
+  check("sub_82342668 handled", Drive(sub_82342668, 0x3303, 0x3304, 0x3305), {{"effect", 0x3304, 9}});
+  g_effect_answer = false;
+  check("sub_82342668 not handled", Drive(sub_82342668, 0x3303, 0x3304, 0x3305),
+        {{"effect", 0x3304, 9}, {"imp sub_82342668", 0x3303}});
+  // Binding scope: entry before the body, exit after it, both with r3/r4 read at entry.
+  check("sub_8277E158", Drive(sub_8277E158, 0x3403, 0x3404, 0x3405),
+        {{"bind entry", 0x3403, 0x3404}, {"imp sub_8277E158", 0x3403}, {"bind exit", 0x3403, 0x3404}});
+  // Destroy: before the body.
+  check("sub_8277E408", Drive(sub_8277E408, 0x3503, 0x3504, 0x3505),
+        {{"destroy", 0x3503}, {"imp sub_8277E408", 0x3503}});
+  // Material scope: after the body, the submesh from r3 at entry.
+  check("sub_82783218", Drive(sub_82783218, 0x3603, 0x3604, 0x3605),
+        {{"imp sub_82783218", 0x3603}, {"material", 0x3603}});
+  // Eyes (Task 9): after the body, with p (r3) and s (r5) read at entry (the stand-in clobbers both).
+  check("sub_8241D7F0", Drive(sub_8241D7F0, 0x3703, 0x3704, 0x3705),
+        {{"imp sub_8241D7F0", 0x3703}, {"eyes", 0x3703, 0x3705}});
+}
+
+void CaseSecondInstallRefused() {
+  Scratch s("second");
+  const Hash h = FixedHash(0x15), h2 = FixedHash(0x25);
+  doa4::doa2u::PackageFiles a{.name = "first", .surface = s.Write("a/s.bin", LiveSurface(h))};
+  doa4::doa2u::PackageFiles b{.name = "second", .surface = s.Write("b/s.bin", LiveSurface(h2))};
+  bool threw;
+  const auto r1 = InstallNoThrow({a}, &threw);
+  CHECK(!threw);
+  CHECK(r1.loaded == 1);
+  const HookSet before = Hooks();
+  const auto r2 = InstallNoThrow({b}, &threw);
+  CHECK(!threw);
+  CHECK(r2.loaded == 0);
+  CHECK(r2.refused.size() == 1);
+  CHECK(RefusedWith(r2, "second", "already installed"));
+  CHECK(Hooks() == before);
+  CHECK(CountLines("DOA2U package loaded:") == 1);
+  CHECK(CountLines("import runtime enabled") == 1);
+  // A second call with an empty list changes nothing either and does not claim "no packages".
+  const auto r3 = InstallNoThrow({}, &threw);
+  CHECK(!threw);
+  CHECK(r3.loaded == 0 && r3.refused.empty());
+  CHECK(CountLines("no packages") == 0);
+  CHECK(Hooks() == before);
+  if (g_failures) DumpLog();
+}
+
+// Fills the kind-0 accessory descriptor: bytes +18..+23 (the three angles the old code stored) hold a sentinel that no
+// angle store of an identity matrix (all angles 0) can leave, +144 holds an identity matrix, ownership points at
+// kOwner part 0, and +1 is non-zero so EmitAccessoryDraw does not return before the draw.
+void BuildDescriptor() {
+  uint8_t* base = Guest();
+  std::memset(base + kDescriptor, 0, 256);
+  base[kDescriptor + 0] = 0;
+  base[kDescriptor + 1] = 1;
+  base[kDescriptor + 2] = 5;
+  base[kDescriptor + 10] = 0x01;
+  base[kDescriptor + 11] = 0x23;  // r4 = u16 at +10 = 0x0123
+  const uint8_t sentinel[6] = {0xDE, 0xAD, 0xBE, 0xEF, 0x12, 0x34};
+  std::memcpy(base + kDescriptor + 18, sentinel, 6);
+  for (int k = 0; k < 16; ++k) Put32(kDescriptor + 144 + 4 * k, std::bit_cast<uint32_t>(k % 5 == 0 ? 1.0f : 0.0f));
+  Put32(kDescriptor + 128, kOwner);
+  Put32(kDescriptor + 132, 0);
+  Put32(kOwner + 0x38708, kHolder);
+  Put32(kHolder, kModel);
+}
+bool AnglesUntouched() {
+  const uint8_t sentinel[6] = {0xDE, 0xAD, 0xBE, 0xEF, 0x12, 0x34};
+  return std::memcmp(Guest() + kDescriptor + 18, sentinel, 6) == 0;
+}
+// The 52-byte kind-0 signature, laid out from the descriptor as doa2u_guest_accessory.cpp AccessorySignature reads it:
+// [1..3] = +2..+4, [4..27] = +36..+59, [28..39] = +64..+75, [44..49] = +12..+17, [50..51] = +10..+11.
+Bytes Kind0Signature() {
+  const uint8_t* d = Guest() + kDescriptor;
+  Bytes out(52, 0);
+  std::memcpy(out.data() + 1, d + 2, 3);
+  std::memcpy(out.data() + 4, d + 36, 24);
+  std::memcpy(out.data() + 28, d + 64, 12);
+  std::memcpy(out.data() + 44, d + 12, 6);
+  std::memcpy(out.data() + 50, d + 10, 2);
+  return out;
+}
+
+void CaseAccessoryAnglesNotWritten() {
+  uint8_t* base = Guest();
+  // (a) The unit that held the store: doa2u::EmitAccessoryDraw, kind 0, stage 0.
+  BuildDescriptor();
+  {
+    PPCContext ctx{};
+    ctx.r1.u64 = kStack;
+    doa4::doa2u::EmitAccessoryDraw(ctx, base, kDescriptor, 0, 0);
+    CHECK(ctx.r1.u64 == kStack);  // registers restored
+  }
+  CHECK(g_guest.accessory_draw == 1);  // positive control: the draw was reached, past where the store sat
+  CHECK(g_guest.accessory_r4 == 0x0123);
+  CHECK(AnglesUntouched());
+  // (b) The whole kind-0 stage-0 accessory scope: install a package with a matching kind-0 rule, bind the model, run
+  // doa4::SourceAccessoryScope (the bridge the game's sub_8233F8C8 wrapper will use).
+  Scratch s("accessory");
+  const Hash h = BuildResource();
+  BuildDescriptor();
+  doa4::doa2u::PackageFiles p{.name = "acc", .surface = s.Write("p/s.bin", LiveSurface(h))};
+  p.accessories = s.Write("p/a.bin", Accessories(h, Kind0Signature()));
+  bool threw;
+  const auto r = InstallNoThrow({p}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  Bind(kModel);
+  CHECK(CountLines("DOA2U surface bound: model=00200000") == 1);
+  {
+    PPCContext ctx{};
+    ctx.r1.u64 = kStack;
+    doa4::SourceAccessoryScope scope{ctx, base, kDescriptor, 0, 0};
+  }
+  CHECK(g_guest.accessory_draw == 2);  // positive control: the scope reached the draw
+  CHECK(AnglesUntouched());
+  CHECK(CountLines("accessory draw rejected") == 0);
+  if (g_failures) DumpLog();
+}
+
+void CaseBoundLoggedOncePerPackage() {
+  Scratch s("bound");
+  const Hash h = BuildResource();
+  doa4::doa2u::PackageFiles p{.name = "pkgB", .surface = s.Write("p/s.bin", LiveSurface(h))};
+  bool threw;
+  const auto r = InstallNoThrow({p}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(CountLines("[doa4][DOA2U] bound") == 0);  // nothing bound yet
+  Bind(kModel);
+  Bind(kModel2);
+  CHECK(CountLines("DOA2U surface bound: model=") == 2);  // both binds matched (so "once" is not vacuous)
+  CHECK(CountExact("INFO [doa4][DOA2U] bound pkgB") == 1);
+  if (g_failures) DumpLog();
+}
+
+void CaseCapturesOffWithoutSwitch() {
+  Scratch s("capoff");
+  const fs::path logs = s.root / "logs";
+  fs::create_directories(logs);
+  doa4::doa2u::SetCaptureLogsFolder(logs);
+  doa4::doa2u::PackageFiles p{.name = "cap", .surface = s.Write("p/s.bin", LiveSurface(FixedHash(0x17)))};
+  bool threw;
+  const auto r = InstallNoThrow({p}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(doa4::surface_submit_hook == nullptr);
+  CHECK(fs::is_empty(logs));
+  CHECK(CountLines("captures=false") == 1);
+  if (g_failures) DumpLog();
+}
+
+void CaseCapturesOnWithSwitch() {
+  Scratch s("capon");
+  const fs::path logs = s.root / "logs";
+  s.Write("logs/doa2u-capture.enabled", {});
+  doa4::doa2u::SetCaptureLogsFolder(logs);
+  doa4::doa2u::PackageFiles p{.name = "cap", .surface = s.Write("p/s.bin", LiveSurface(FixedHash(0x19)))};
+  bool threw;
+  const auto r = InstallNoThrow({p}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(doa4::surface_submit_hook != nullptr);
+  CHECK(fs::is_directory(logs / ("doa2u-surface-" + std::to_string(ProcessId()))));
+  CHECK(CountLines("captures=true") == 1);
+  if (g_failures) DumpLog();
+}
+
+// ---- DOA2U Task 6: the start-up function and the library's packages through the runtime ---------------------------
+// Each case below makes the one InstallPackages call of its process; every one holds a good LiveSurface package so the
+// install accepts at least one (captures are decided only then).
+
+namespace lib = doa4::library;
+using Roles = std::vector<std::pair<std::string, lib::File>>;
+
+std::string Sha40(uint32_t n) {
+  char tail[9];
+  std::snprintf(tail, sizeof tail, "%08x", n);
+  return std::string(32, 'e') + tail;
+}
+lib::File LibFile(const std::string& name, uint32_t seed) { return lib::File{name, 32, Sha40(seed)}; }
+lib::File RealFile(const std::string& name, const Bytes& b) {
+  return lib::File{name, b.size(), doa4::gamefiles::Sha1Hex(b.data(), b.size())};
+}
+
+lib::PartRef SharedPart(const std::string& id, uint32_t seed) {
+  lib::PartRef r;
+  r.kind = lib::PartRef::Kind::kPart;
+  r.id = id;
+  r.files = {LibFile(id + ".tpr", seed), LibFile(id + ".cat", seed + 1)};
+  r.row_name = "ROW";
+  return r;
+}
+
+// A doa2u outfit of character 3 built as Load builds one (the format 2 parser's packages order: its body, then each kPart
+// row), its files only named: Packages reads names, and the runtime the role files the case writes.
+lib::CheckedOutfit HandOutfit(const std::string& label, uint32_t seed, const std::vector<lib::PartRef>& parts,
+                              const std::vector<Roles>& roles) {
+  lib::CheckedOutfit k;
+  k.outfit.character = 3;
+  k.outfit.label = label;
+  k.outfit.source = "doa2u";
+  k.outfit.underwear = 1;
+  k.outfit.bodies = {{LibFile(label + "0.tpr", seed), LibFile(label + "0.cat", seed + 1)}};
+  k.outfit.parts = parts.empty() ? std::vector<lib::PartRef>{lib::PartRef{}} : parts;
+  size_t i = 0;
+  const auto next = [&]() { return i < roles.size() ? roles[i++] : Roles{}; };
+  k.outfit.packages.push_back({k.outfit.bodies[0].tpr, next()});
+  for (const lib::PartRef& p : k.outfit.parts)
+    if (p.kind == lib::PartRef::Kind::kPart) k.outfit.packages.push_back({p.files.tpr, next()});
+  k.outfit.identity = lib::Identity(k.outfit);
+  k.bodies = {lib::HeldPair{}};
+  k.parts.assign(k.outfit.parts.size(), lib::HeldPair{});
+  return k;
+}
+
+std::vector<lib::HeadPair> NoHeads(uint32_t) { return {}; }
+
+// Order, the rows, the package list (the library in place, rows on), the start-up install, the refusals by key: the
+// steps InstallLobbyCostumes runs.
+struct StartUp {
+  lib::Layout::PackageList list;
+  doa4::doa2u::InstallResult result;
+  std::map<std::string, std::string> refused;
+};
+StartUp RunStartUp(const fs::path& user, const std::vector<lib::Checked>& loaded,
+                   const std::vector<lib::CheckedOutfit>& outfits, bool* threw) {
+  StartUp s;
+  const lib::Layout layout = lib::Order({}, loaded, outfits);
+  s.list = layout.Packages(user, layout.TableRows(NoHeads), {}, true, true);
+  *threw = false;
+  try {
+    s.result = doa4::doa2u::InstallAtStartUp(user / "logs", s.list.files);
+  } catch (...) {
+    *threw = true;
+  }
+  s.refused = lib::PackageRefusals(s.list, s.result);
+  return s;
+}
+
+std::string RefusedText(const std::map<std::string, std::string>& m) {
+  std::string out;
+  for (const auto& [k, why] : m) out += (out.empty() ? "" : " | ") + k + ": " + why;
+  return out;
+}
+
+// startup_captures_set_first (Q6.4, 1b Minor 5): the start-up function gives the runtime the logs folder before it
+// installs, so with doa2u-capture.enabled present the capture folder is made and captures=true prints once. With the two
+// calls the other way round the install sees no folder: captures=false, no capture folder.
+void CaseStartUpCapturesSetFirst() {
+  Scratch s("sucap");
+  const fs::path logs = s.root / "logs";
+  s.Write("logs/doa2u-capture.enabled", {});
+  doa4::doa2u::PackageFiles p{.name = "cap", .surface = s.Write("p/s.bin", LiveSurface(FixedHash(0x1B)))};
+  doa4::doa2u::InstallResult r;
+  bool threw = false;
+  try {
+    r = doa4::doa2u::InstallAtStartUp(logs, {p});
+  } catch (...) {
+    threw = true;
+  }
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(fs::is_directory(logs / ("doa2u-surface-" + std::to_string(ProcessId()))));
+  CHECK(CountLines("captures=true") == 1);
+  CHECK(CountLines("captures=false") == 0);
+  if (g_failures) DumpLog();
+}
+
+// missing_package_refuses_costume (a) + the held read (Q6.3): a format 2 library on disk, read by library::Load (each
+// package file checked by size and SHA-1 and held open, on Windows shared for reading only). Outfit B's surface file
+// passes Load (declared with its real bytes) but is not a live surface package: the runtime refuses its entry, and the
+// refusal maps back to B by key; A's package, read by the runtime while Load holds it, is installed (loaded == 1).
+void CasePackageRefusedThroughLibrary() {
+  Scratch s("pkga");
+  const fs::path user = s.root / "ud";
+  const std::string dir = "ud/costumes/doa2u/";
+  Bytes a0(32), a1(32), b0(32), b1(32);
+  for (uint8_t i = 0; i < 32; ++i) a0[i] = uint8_t(i + 1), a1[i] = uint8_t(i + 50), b0[i] = uint8_t(i + 100), b1[i] = uint8_t(i + 150);
+  const Bytes as = LiveSurface(FixedHash(0x2B));
+  Bytes bs = LiveSurface(FixedHash(0x3B));
+  bs.resize(40);  // cut inside the 52-byte header
+  std::string text = "doa4-costumes 2\n";
+  for (const auto& [name, bytes] : std::vector<std::pair<std::string, Bytes>>{
+           {"a0.tpr", a0}, {"a0.cat", a1}, {"b0.tpr", b0}, {"b0.cat", b1}, {"as.bin", as}, {"bs.bin", bs}}) {
+    s.Write(dir + name, bytes);
+    const lib::File f = RealFile(name, bytes);
+    text += "file " + f.name + " " + std::to_string(f.size) + " " + f.sha1 + "\n";
+  }
+  text += "outfit 3 A 1 none\nbody a0.tpr a0.cat\noutfit 3 B 1 none\nbody b0.tpr b0.cat\n";
+  text += "package a0.tpr surface=as.bin\npackage b0.tpr surface=bs.bin\n";
+  s.Write(dir + "manifest.txt", Bytes(text.begin(), text.end()));
+  const lib::Loaded loaded = lib::Load(user, NoHeads);
+  CHECK(loaded.skipped.empty() && loaded.outfits.size() == 2);
+  for (const std::string& why : loaded.skipped) std::printf("  skipped %s\n", why.c_str());
+  if (loaded.outfits.size() != 2) return;
+  CHECK(loaded.outfits[0].package_files.size() == 1 && loaded.outfits[0].package_files[0] != nullptr);  // held now
+#if defined(_WIN32)
+  // Held: the file cannot be opened for writing (no write sharing), yet the runtime reads it below.
+  {
+    std::ofstream w(s.root / "ud" / "costumes" / "doa2u" / "as.bin", std::ios::binary | std::ios::app);
+    CHECK(!w.is_open());
+  }
+#endif
+  bool threw;
+  const StartUp u = RunStartUp(user, loaded.costumes, loaded.outfits, &threw);
+  CHECK(!threw);
+  CHECK(u.list.files.size() == 2 && u.list.files[0].name == "doa2u/A a0.tpr" && u.list.files[1].name == "doa2u/B b0.tpr");
+  CHECK(u.result.loaded == 1);
+  CHECK(RefusedText(u.refused) == "doa2u/B: invalid live surface package");
+  CHECK(CountLines("DOA2U package loaded: doa2u/A a0.tpr objects=4") == 1);
+  if (g_failures) DumpLog();
+}
+
+// (b) A role file gone at install time. Load would refuse the outfit first (it opens every role file with its size and
+// SHA-1), so the outfit is built by hand: its arm-roll file was never written. The runtime refuses the entry; the outfit
+// is refused by key with the runtime's reason; the good one loads.
+void CasePackageRoleFileMissing() {
+  Scratch s("pkgb");
+  const fs::path user = s.root / "ud";
+  s.Write("ud/costumes/doa2u/g_s.bin", LiveSurface(FixedHash(0x4B)));
+  s.Write("ud/costumes/doa2u/m_s.bin", LiveSurface(FixedHash(0x5B)));
+  const lib::CheckedOutfit g = HandOutfit("G", 10, {}, {{{"surface", LibFile("g_s.bin", 11)}}});
+  const lib::CheckedOutfit m =
+      HandOutfit("M", 20, {}, {{{"arm-roll", LibFile("m_gone.bin", 21)}, {"surface", LibFile("m_s.bin", 22)}}});
+  bool threw;
+  const StartUp u = RunStartUp(user, {}, {g, m}, &threw);
+  CHECK(!threw);
+  CHECK(u.result.loaded == 1);
+  CHECK(RefusedText(u.refused) == "doa2u/M: arm roll file missing");
+  if (g_failures) DumpLog();
+}
+
+// (c) One package with both chains and head-chains (the parser takes it; the runtime refuses it): that outfit refused.
+void CasePackageTwoChainRoles() {
+  Scratch s("pkgc");
+  const fs::path user = s.root / "ud";
+  s.Write("ud/costumes/doa2u/g_s.bin", LiveSurface(FixedHash(0x6B)));
+  s.Write("ud/costumes/doa2u/c_s.bin", LiveSurface(FixedHash(0x7B)));
+  s.Write("ud/costumes/doa2u/c_c.bin", Bytes(44, 0));
+  s.Write("ud/costumes/doa2u/c_h.bin", Bytes(44, 0));
+  const lib::CheckedOutfit g = HandOutfit("G", 30, {}, {{{"surface", LibFile("g_s.bin", 31)}}});
+  const lib::CheckedOutfit c = HandOutfit("C2", 40, {},
+                                          {{{"chains", LibFile("c_c.bin", 41)},
+                                            {"head-chains", LibFile("c_h.bin", 42)},
+                                            {"surface", LibFile("c_s.bin", 43)}}});
+  bool threw;
+  const StartUp u = RunStartUp(user, {}, {g, c}, &threw);
+  CHECK(!threw);
+  CHECK(u.result.loaded == 1);
+  CHECK(RefusedText(u.refused) == "doa2u/C2: choose one source-chain allowlist");
+  if (g_failures) DumpLog();
+}
+
+// (d) A part shared by two outfits, its package refused by the runtime: BOTH outfits refused (each holds an entry of it).
+void CasePackageSharedPartRefusesBoth() {
+  Scratch s("pkgd");
+  const fs::path user = s.root / "ud";
+  s.Write("ud/costumes/doa2u/g_s.bin", LiveSurface(FixedHash(0x8B)));
+  Bytes cut = LiveSurface(FixedHash(0x9B));
+  cut.resize(40);
+  s.Write("ud/costumes/doa2u/pp_s.bin", cut);
+  const lib::PartRef pp = SharedPart("pp", 50);
+  const Roles part = {{"surface", LibFile("pp_s.bin", 51)}};
+  const lib::CheckedOutfit g = HandOutfit("G", 60, {}, {{{"surface", LibFile("g_s.bin", 61)}}});
+  const lib::CheckedOutfit a = HandOutfit("PA", 70, {pp}, {Roles{}, part});
+  const lib::CheckedOutfit b = HandOutfit("PB", 80, {pp}, {Roles{}, part});
+  bool threw;
+  const StartUp u = RunStartUp(user, {}, {g, a, b}, &threw);
+  CHECK(!threw);
+  CHECK(u.list.files.size() == 3);
+  CHECK(u.result.loaded == 1);
+  CHECK(RefusedText(u.refused) == "doa2u/PA: invalid live surface package | doa2u/PB: invalid live surface package");
+  if (g_failures) DumpLog();
+}
+
+// ---- fix round 1: shaders derived from the image, and the other role files' hash checks ---------------------------
+
+// A synthetic "image" inside committed guest memory: [kFakeImage, kFakeImageEnd), with a 64-byte source blob at
+// kFakeSource. No game bytes: the values are i*37+11.
+constexpr uint32_t kFakeImage = 0x00680000, kFakeImageEnd = 0x00681000, kFakeSource = 0x00680100;
+
+void BuildFakeImage() {
+  uint8_t* base = Guest();
+  std::memset(base + kFakeImage, 0, kFakeImageEnd - kFakeImage);
+  for (uint32_t i = 0; i < kFakeImageEnd - kFakeImage; ++i) base[kFakeImage + i] = uint8_t(i * 37 + 11);
+}
+Hash HashOf(std::span<const uint8_t> b) { return doa4::Sha256(b); }
+
+// Recipe: source bytes 0..19, then 3 literal bytes (the "edit" over source bytes 20..22), then source bytes 23..63.
+constexpr uint8_t kLiteral[3] = {0xA1, 0xB2, 0xC3};
+constexpr doa4::doa2u::ShaderPiece kPieces[] = {{kFakeSource, 20}, {0, 3}, {kFakeSource + 23, 41}};
+Bytes ExpectedBlob() {  // built from the source by applying the edit, independently of DeriveShader
+  const uint8_t* s = Guest() + kFakeSource;
+  Bytes b(s, s + 64);
+  b[20] = 0xA1;
+  b[21] = 0xB2;
+  b[22] = 0xC3;
+  return b;
+}
+doa4::doa2u::ShaderRecipe GoodRecipe() { return {"shader_good", kPieces, kLiteral, 64, HashOf(ExpectedBlob())}; }
+
+std::vector<uint8_t> DeriveNoThrow(const doa4::doa2u::ShaderRecipe& r, std::string* reason, bool* threw,
+                                   uint32_t begin = kFakeImage, uint32_t end = kFakeImageEnd) {
+  *threw = false;
+  try {
+    return doa4::doa2u::DeriveShader(Guest(), begin, end, r, reason);
+  } catch (...) {
+    *threw = true;
+  }
+  return {};
+}
+
+void CaseShaderDerivedFromImage() {
+  BuildFakeImage();
+  std::string reason = "unset";
+  bool threw;
+  const auto blob = DeriveNoThrow(GoodRecipe(), &reason, &threw);
+  CHECK(!threw);
+  CHECK(blob == ExpectedBlob());
+  CHECK(reason.empty());
+  // NOT the unedited source: the edit landed at bytes 20..22 only.
+  const uint8_t* s = Guest() + kFakeSource;
+  CHECK(blob.size() == 64 && !std::equal(blob.begin(), blob.end(), s));
+  CHECK(blob.size() == 64 && std::equal(blob.begin(), blob.begin() + 20, s) && std::equal(blob.begin() + 23, blob.end(), s + 23));
+}
+
+void CaseShaderHashMismatchRefused() {
+  BuildFakeImage();
+  auto bad = GoodRecipe();
+  bad.name = "shader_bad";
+  bad.sha256[5] ^= 0x01;
+  std::string reason, reason_good;
+  bool threw, threw_good;
+  const auto before = DeriveNoThrow(GoodRecipe(), &reason_good, &threw_good);
+  const auto blob = DeriveNoThrow(bad, &reason, &threw);
+  CHECK(!threw);
+  CHECK(blob.empty());  // never a partial blob
+  CHECK(reason.find("shader_bad") != std::string::npos && reason.find("SHA-256") != std::string::npos);
+  // The other recipe is unaffected, before and after the refusal.
+  const auto after = DeriveNoThrow(GoodRecipe(), &reason_good, &threw_good);
+  CHECK(!threw_good && before == ExpectedBlob() && after == ExpectedBlob());
+  // The image changed under a recipe (one source byte): refused the same way. The recipe (its SHA-256) is taken before
+  // the change.
+  const auto pinned = GoodRecipe();
+  Guest()[kFakeSource + 40] ^= 0xFF;
+  const auto changed = DeriveNoThrow(pinned, &reason, &threw);
+  CHECK(!threw && changed.empty() && reason.find("SHA-256") != std::string::npos);
+  if (g_failures) std::printf("  reason: %s\n", reason.c_str());
+}
+
+void CaseShaderRangeOutsideImageRefused() {
+  BuildFakeImage();
+  uint8_t* base = Guest();
+  // Pieces whose bytes exist in committed memory but lie outside [kFakeImage, kFakeImageEnd): each recipe's SHA-256 is
+  // that of the bytes there, so only the range check can refuse it.
+  struct Row {
+    const char* name;
+    uint32_t address, length;
+    bool accept;
+  } rows[] = {
+      {"past_end", kFakeImageEnd - 10, 20, false},   // runs 10 bytes past the end
+      {"at_end", kFakeImageEnd - 20, 20, true},      // ends exactly at the end: the last accepted range
+      {"before_begin", kFakeImage - 8, 16, false},   // starts 8 bytes before the image
+      {"at_begin", kFakeImage, 16, true},            // starts exactly at the beginning
+  };
+  for (const auto& row : rows) {
+    const doa4::doa2u::ShaderPiece piece[1] = {{row.address, row.length}};
+    const doa4::doa2u::ShaderRecipe r{row.name, piece, std::span<const uint8_t>(), row.length,
+                                      HashOf(std::span<const uint8_t>(base + row.address, row.length))};
+    std::string reason;
+    bool threw;
+    const auto blob = DeriveNoThrow(r, &reason, &threw);
+    const bool ok = !threw && (row.accept ? blob.size() == row.length && reason.empty()
+                                          : blob.empty() && reason.find(row.name) != std::string::npos &&
+                                                reason.find("outside the image") != std::string::npos);
+    if (!ok) std::printf("  row %s: size %zu reason \"%s\"\n", row.name, blob.size(), reason.c_str());
+    CHECK(ok);
+  }
+}
+
+// The real recipes on an image that is not DOA4's (zeros): each creator refuses by name, returns kShaderRefused, throws
+// nothing and never calls the guest's shader creation.
+void CaseShaderRefusalKeepsNative() {
+  uint8_t* base = Guest();
+  PPCContext ctx{};
+  ctx.r1.u64 = kStack;
+  bool threw = false;
+  uint32_t pixel = 0, vertex = 0;
+  try {
+    pixel = doa4::doa2u::CreateMaterialPixelShader(ctx, base, 1);
+    vertex = doa4::doa2u::CreateShadowVertexShader(ctx, base);
+  } catch (const std::exception& e) {
+    std::printf("  threw: %s\n", e.what());
+    threw = true;
+  }
+  CHECK(!threw);
+  CHECK(pixel == doa4::doa2u::kShaderRefused);
+  CHECK(vertex == doa4::doa2u::kShaderRefused);
+  CHECK(g_guest.pixel_shader == 0 && g_guest.vertex_shader == 0);
+  CHECK(CountLines("[doa4][DOA2U] shader material_shader_1 refused") == 1);
+  CHECK(CountLines("[doa4][DOA2U] shader shadow_vertex_0 refused") == 1);
+  CHECK(ctx.r1.u64 == kStack);
+  if (g_failures) DumpLog();
+}
+
+// With DOA4_TEST_IMAGE (a decrypted image of the player's own default.xex): load it at 0x82000000 and derive all five
+// real recipes, which must reproduce the patch's shaders (their SHA-256 pins). Without it: SKIPPED, no check counted.
+void CaseRealImageShaders() {
+  std::string path;
+#if defined(_WIN32)
+  char* value = nullptr;
+  size_t length = 0;
+  if (_dupenv_s(&value, &length, "DOA4_TEST_IMAGE") == 0 && value) path = value;
+  std::free(value);
+#else
+  if (const char* value = std::getenv("DOA4_TEST_IMAGE")) path = value;
+#endif
+  if (path.empty()) {
+    std::printf("SKIPPED (DOA4_TEST_IMAGE unset)\n");
+    return;
+  }
+  std::ifstream f(path, std::ios::binary);
+  Bytes image{std::istreambuf_iterator<char>(f), {}};
+  CHECK(image.size() == 0x01600000);
+  if (image.size() != 0x01600000) return;
+  uint8_t* base = Guest();
+  std::memcpy(base + 0x82000000, image.data(), image.size());
+  PPCContext ctx{};
+  ctx.r1.u64 = kStack;
+  int made = 0;
+  for (unsigned kind = 1; kind <= 4; ++kind) {
+    const auto* recipe = doa4::doa2u::MaterialShaderRecipe(kind);
+    std::string reason;
+    const auto blob = doa4::doa2u::DeriveShader(base, 0x82000000, 0x83600000, *recipe, &reason);
+    const bool ok = blob.size() == recipe->size && reason.empty();
+    if (!ok) std::printf("  %s: %s\n", recipe->name, reason.c_str());
+    CHECK(ok);
+    if (doa4::doa2u::CreateMaterialPixelShader(ctx, base, kind) != doa4::doa2u::kShaderRefused) ++made;
+  }
+  if (doa4::doa2u::CreateShadowVertexShader(ctx, base) != doa4::doa2u::kShaderRefused) ++made;
+  CHECK(made == 5);
+  CHECK(g_guest.pixel_shader == 4 && g_guest.vertex_shader == 1);
+  CHECK(CountLines("refused") == 0);
+  if (g_failures) DumpLog();
+}
+
+// The role files other than the arm roll, each carrying another model's hash: refused by name with that role's
+// reason. "all_roles" has the four files with the right hash and loads (the builders make valid files).
+Bytes HeadChains(const Hash& h) {
+  Bytes b;
+  Magic(b, "D2HEAD1\0");
+  Append(b, h);
+  Le32(b, 1);
+  Le32(b, 1);                       // rule source 1
+  b.insert(b.end(), 100, uint8_t(3));  // its 100-byte signature
+  return b;
+}
+Bytes Grids(const Hash& h) {
+  Bytes b;
+  Magic(b, "D2GRID1\0");
+  Append(b, h);
+  Le32(b, 1);
+  Le32(b, 1);  // rule source 1
+  Bytes header(56, 0);
+  header[5] = 1;   // object 1
+  header[6] = 1;   // columns
+  header[7] = 2;   // rows
+  header[14] = 1;  // flag bit 0
+  Append(b, header);
+  return b;
+}
+Bytes Materials(const Hash& h) {
+  Bytes b;
+  Magic(b, "D2MAT1\0\0");
+  Append(b, h);
+  Le32(b, 1);
+  Le32(b, 0);  // offset 0
+  Le32(b, 1);  // kind 1
+  return b;
+}
+
+void CaseRoleHashMismatchRefused() {
+  Scratch s("rolehash");
+  const Hash wrong = FixedHash(0x99);
+  const Bytes signature(52, 7);
+  const Hash h0 = FixedHash(0x1A);
+  doa4::doa2u::PackageFiles all{.name = "all_roles", .surface = s.Write("all/s.bin", LiveSurface(h0))};
+  all.head_chains = s.Write("all/h.bin", HeadChains(h0));
+  all.grids = s.Write("all/g.bin", Grids(h0));
+  all.accessories = s.Write("all/a.bin", Accessories(h0, signature));
+  all.materials = s.Write("all/m.bin", Materials(h0));
+  const Hash h1 = FixedHash(0x2A), h2 = FixedHash(0x3A), h3 = FixedHash(0x4A), h4 = FixedHash(0x5A);
+  doa4::doa2u::PackageFiles c{.name = "chains_hash", .surface = s.Write("c/s.bin", LiveSurface(h1))};
+  c.chains = s.Write("c/c.bin", HeadChains(wrong));
+  doa4::doa2u::PackageFiles g{.name = "grids_hash", .surface = s.Write("g/s.bin", LiveSurface(h2))};
+  g.grids = s.Write("g/g.bin", Grids(wrong));
+  doa4::doa2u::PackageFiles a{.name = "accessories_hash", .surface = s.Write("a/s.bin", LiveSurface(h3))};
+  a.accessories = s.Write("a/a.bin", Accessories(wrong, signature));
+  doa4::doa2u::PackageFiles m{.name = "materials_hash", .surface = s.Write("m/s.bin", LiveSurface(h4))};
+  m.materials = s.Write("m/m.bin", Materials(wrong));
+  bool threw;
+  const auto r = InstallNoThrow({c, g, all, a, m}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(r.refused.size() == 4);
+  CHECK(RefusalOf(r, "all_roles") == nullptr);
+  CHECK(CountLines("DOA2U package loaded: all_roles objects=4 source_chains=1 source_grid_terminals=1 source_accessories=1 source_materials=1") == 1);
+  CHECK(RefusedWith(r, "chains_hash", "head-chain package/resource mismatch"));
+  CHECK(RefusedWith(r, "grids_hash", "grid package/resource mismatch"));
+  CHECK(RefusedWith(r, "accessories_hash", "accessory package/resource mismatch"));
+  CHECK(RefusedWith(r, "materials_hash", "material package/resource mismatch"));
+  if (g_failures) DumpLog();
+}
+
+// ---- Task 9: DOA2U eyes through the sub_8241D7F0 wrapper (ruling Q9.3-Q9.5) -----------------------------------------
+// Player p = 1 uses palette 1, slot s = 2 (p != s, so a p/s swap reads another palette and another table); the owner
+// whose byte +0x3873F is p holds the model in part 0 or 1; the stand-in writes the native eye slots; the runtime's
+// eyes hook (installed by InstallPackages) moves row 3 by (p2 - p4).H3x3.
+
+constexpr uint32_t kEyeP = 1, kEyeS = 2;
+const eyes::Vec3 kRow17 = {0.0302f, 0.1347f, 0.0772f}, kRow21 = {-0.0291f, 0.1352f, 0.0768f};
+const std::array<float, 6> kEyesA = {0.0331f, 0.1412f, 0.0805f, -0.0297f, 0.1438f, 0.0759f};
+const std::array<float, 6> kEyesB = {0.0402f, 0.1201f, 0.0905f, -0.0388f, 0.1199f, 0.0911f};
+
+Bytes EyesFile(int character, const std::array<float, 6>& v, const char* magic = "D2EYE1") {
+  Bytes b(magic, magic + 6);
+  b.push_back(uint8_t(character));
+  for (float f : v) F32(b, f);
+  return b;
+}
+Hash BuildResource2() {
+  uint8_t* base = Guest();
+  for (uint32_t i = 12; i < kModelBytes; ++i) base[kResource2 + i] = uint8_t(i * 11 + 5);
+  Put32(kResource2, 0x58505232);
+  Put32(kResource2 + 4, 2048);
+  Put32(kResource2 + 8, kModelBytes - 12 - 2048);
+  return doa4::Sha256(std::span<const uint8_t>(base + kResource2, kModelBytes));
+}
+void BindTo(uint32_t model, uint32_t resource) {
+  uint8_t* base = Guest();
+  Put32(model, resource);
+  PPCContext ctx{};
+  {
+    doa4::SurfaceBindingScope scope(ctx, base, model, resource);
+    ctx.r3.u64 = 1;
+  }
+}
+// The guest state the writer reads: player p's head (a 35-degree turn about a skew axis, moved), the slot's pivot
+// table pointer and its rows 17 and 21 (different in all three floats), and garbage in the eye slots.
+void SetEyeGuest(uint32_t p = kEyeP, uint32_t s = kEyeS) {
+  PutM(Palette(p) + eyes::kHeadSlot, F(Rot({1, 2, 3}, 35 * 3.14159265358979323846 / 180, {0.1, 1.5, -0.2})));
+  for (uint32_t b = 0; b < 2; ++b)
+    for (uint32_t k = 0; k < 16; ++k) PutF(Palette(p) + eyes::kEyeSlots[b] + 4 * k, 7.0f + float(k));
+  Put32(eyes::kPivotPointers + s * 4, kPivotTable);
+  for (uint32_t j = 0; j < 3; ++j) {
+    PutF(kPivotTable + eyes::kPivotRows[0] + 4 * j, kRow17[j]);
+    PutF(kPivotTable + eyes::kPivotRows[1] + 4 * j, kRow21[j]);
+  }
+}
+void SetOwner(uint32_t k, uint32_t p, uint32_t holder0, uint32_t holder1 = 0) {
+  uint8_t* base = Guest();
+  base[OwnerAt(k) + eyes::kOwnerPlayer] = uint8_t(p);
+  Put32(OwnerAt(k) + eyes::kOwnerHolders, holder0);
+  Put32(OwnerAt(k) + eyes::kOwnerHolders + 4, holder1);
+  if (holder0) Put32(holder0, kModel);
+  if (holder1) Put32(holder1, kModelB);
+}
+// Runs the wrapper as the game calls it (mode 2: a look-at mode); returns the context after it.
+PPCContext RunEyeWriter(uint32_t p = kEyeP, uint32_t s = kEyeS) {
+  g_events.clear();
+  g_eye_writer = true;
+  PPCContext ctx{};
+  ctx.r3.u64 = p;
+  ctx.r4.u64 = 2;
+  ctx.r5.u64 = s;
+  ctx.lr = 0x8241BBE4;
+  sub_8241D7F0(ctx, Guest());
+  return ctx;
+}
+bool SameBitsF(float a, float b) { return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b); }
+// Both eye slots exactly as the stand-in wrote them.
+bool EyesUnchanged(uint32_t p = kEyeP) {
+  for (size_t b = 0; b < 2; ++b)
+    if (std::memcmp(Guest() + Palette(p) + eyes::kEyeSlots[b], [&] {
+          static Bytes be(64);
+          for (uint32_t k = 0; k < 16; ++k) {
+            const uint32_t u = std::bit_cast<uint32_t>(g_eye_written[b][k]);
+            for (int i = 0; i < 4; ++i) be[4 * k + i] = uint8_t(u >> (24 - 8 * i));
+          }
+          return be.data();
+        }(), 64) != 0)
+      return false;
+  return true;
+}
+// Both eye slots corrected by Q9.5 with the given DOA2U pivots: rows 0-2 and row 3 [3] bit-equal to the stand-in's,
+// row 3 [0..2] = written + (p2 - p4).H3x3 (the test's own double sum) within 1e-5.
+bool EyesCorrected(const std::array<float, 6>& pivots, uint32_t p = kEyeP) {
+  const eyes::Matrix head = GetM(Palette(p) + eyes::kHeadSlot);
+  const eyes::Vec3 rows[2] = {kRow17, kRow21};
+  bool ok = true;
+  for (size_t b = 0; b < 2; ++b) {
+    const eyes::Matrix got = GetM(Palette(p) + eyes::kEyeSlots[b]);
+    for (size_t k = 0; k < 16; ++k)
+      if ((k < 12 || k == 15) && !SameBitsF(got[k], g_eye_written[b][k])) ok = false;
+    for (size_t j = 0; j < 3; ++j) {
+      double want = g_eye_written[b][12 + j];
+      for (size_t i = 0; i < 3; ++i) want += (double(pivots[3 * b + i]) - double(rows[b][i])) * double(head[i * 4 + j]);
+      if (!(std::fabs(double(got[12 + j]) - want) <= 1e-5)) ok = false;
+      if (got[12 + j] == g_eye_written[b][12 + j]) ok = false;  // it moved
+    }
+  }
+  if (!ok) std::printf("  eye slots not corrected as expected\n");
+  return ok;
+}
+doa4::doa2u::PackageFiles EyePackage(const Scratch& s, const std::string& name, const Hash& h,
+                                     const std::array<float, 6>* pivots, int character = 6) {
+  doa4::doa2u::PackageFiles p{.name = name, .surface = s.Write(name + "/s.bin", LiveSurface(h))};
+  if (pivots) p.eyes = s.Write(name + "/eyes.bin", EyesFile(character, *pivots));
+  return p;
+}
+int Rejected() { return CountLines("DOA2U eyes rejected:"); }
+
+void CaseModelWithoutEyesFileUnchanged() {
+  Scratch s("eyes_none");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "plain", h, nullptr)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP,kHolder);
+  RunEyeWriter();
+  CHECK(Is(g_events, {{"imp sub_8241D7F0", kEyeP}}));
+  CHECK(EyesUnchanged());
+  CHECK(Rejected() == 0);
+  CHECK(CountLines("DOA2U eyes:") == 0);
+  if (g_failures) DumpLog();
+}
+
+void CaseEyesAppliedToRegisteredInstance() {
+  Scratch s("eyes_applied");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  CHECK(CountExact("INFO DOA2U eyes: eyesA character=6") == 1);
+  CHECK(CountExact("INFO DOA2U package loaded: eyesA objects=4 source_chains=0 source_grid_terminals=0 "
+                   "source_accessories=0 source_materials=0") == 1);
+  Bind(kModel);
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP,kHolder);
+  // fixture: p != s, rows 17 and 21 differ in all three floats
+  CHECK(kEyeP != kEyeS);
+  CHECK(kRow17[0] != kRow21[0] && kRow17[1] != kRow21[1] && kRow17[2] != kRow21[2]);
+  RunEyeWriter();
+  CHECK(EyesCorrected(kEyesA));
+  CHECK(Rejected() == 0);
+  if (g_failures) DumpLog();
+}
+
+void CaseEyesOnPart1Applied() {
+  Scratch s("eyes_part1");
+  const Hash h = BuildResource(), h2 = BuildResource2();
+  CHECK(h != h2);
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "body", h, nullptr), EyePackage(s, "head", h2, &kEyesB)}, &threw);
+  CHECK(!threw && r.loaded == 2);
+  BindTo(kModel, kResource);
+  BindTo(kModelB, kResource2);
+  CHECK(CountLines("DOA2U surface bound:") == 2);
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP,kHolder, kHolder2);
+  RunEyeWriter();
+  CHECK(EyesCorrected(kEyesB));
+  CHECK(Rejected() == 0);
+  if (g_failures) DumpLog();
+}
+
+void CaseUnregisteredModelUnchanged() {
+  Scratch s("eyes_unregistered");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Put32(kModel, kResource);  // the model object exists but was never bound
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP,kHolder);
+  RunEyeWriter();
+  CHECK(EyesUnchanged());
+  CHECK(Rejected() == 0);
+  if (g_failures) DumpLog();
+}
+
+void CaseBothPartsWithEyesUnchangedAndCounted() {
+  Scratch s("eyes_both");
+  const Hash h = BuildResource(), h2 = BuildResource2();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "partA", h, &kEyesA), EyePackage(s, "partB", h2, &kEyesB)}, &threw);
+  CHECK(!threw && r.loaded == 2);
+  BindTo(kModel, kResource);
+  BindTo(kModelB, kResource2);
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP,kHolder, kHolder2);
+  RunEyeWriter();
+  CHECK(EyesUnchanged());
+  CHECK(Rejected() == 1);
+  if (g_failures) DumpLog();
+}
+
+// Fix round 1 (review M1, ruling Q9.9): the only candidate is owner k = s. An idle owner from an earlier fight that
+// still has byte p and a registered eyes model is ignored while the live owner k = s holds a retail (unregistered)
+// model. (Replaces two_owners_match_unchanged_and_counted: with one candidate owner, two owners can no longer match.)
+void CaseStaleOwnerIgnored() {
+  Scratch s("eyes_stale_owner");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  SetEyeGuest();
+  SetOwner(0, kEyeP, kHolder);  // idle: byte p, registered eyes model
+  constexpr uint32_t kHolder3 = 0x00300200;
+  uint8_t* base = Guest();
+  base[OwnerAt(kEyeS) + eyes::kOwnerPlayer] = uint8_t(kEyeP);  // live owner k = s: byte p, retail model
+  Put32(OwnerAt(kEyeS) + eyes::kOwnerHolders, kHolder3);
+  Put32(kHolder3, kModel2);
+  Put32(kModel2, kResource);  // never bound
+  CHECK(kEyeS != 0);
+  RunEyeWriter();
+  CHECK(EyesUnchanged());
+  CHECK(Rejected() == 0);
+  if (g_failures) DumpLog();
+}
+
+// Owner k = s whose byte is not p (the cross-check): nothing, no failure (the retail case).
+void CaseOwnerByteMismatchUnchanged() {
+  Scratch s("eyes_byte_mismatch");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP + 1, kHolder);
+  RunEyeWriter();
+  CHECK(EyesUnchanged());
+  CHECK(Rejected() == 0);
+  if (g_failures) DumpLog();
+}
+
+// Review M2 edges of s (< kEyeOwners): s = 3 (owner 3, the last) applied; s = 4 refused and counted, even with a
+// registered eyes model on an owner whose byte is p. (Replaces match_on_last_owner_applied: s = 3 is the last owner.)
+void CaseSlotEdges() {
+  Scratch s("eyes_slot_edges");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  const uint32_t last = eyes::kEyeOwners - 1;
+  CHECK(last == 3);
+  SetEyeGuest(kEyeP, last);
+  SetOwner(last, kEyeP, kHolder);
+  RunEyeWriter(kEyeP, last);
+  CHECK(EyesCorrected(kEyesA));
+  CHECK(Rejected() == 0);
+  SetEyeGuest(kEyeP, last + 1);  // slot 4's pivot pointer set to the table: only the bound refuses it
+  RunEyeWriter(kEyeP, last + 1);
+  CHECK(EyesUnchanged());
+  CHECK(Rejected() == 1);
+  if (g_failures) DumpLog();
+}
+
+// Review M2 edges of p (< 4): p = 3 applied, p = 4 refused and counted (owner s with byte p and an eyes model).
+void CasePlayerEdges() {
+  Scratch s("eyes_player_edges");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  SetEyeGuest(3);
+  SetOwner(kEyeS, 3, kHolder);
+  RunEyeWriter(3);
+  CHECK(EyesCorrected(kEyesA, 3));
+  CHECK(Rejected() == 0);
+  SetEyeGuest(4);
+  SetOwner(kEyeS, 4, kHolder);
+  RunEyeWriter(4);
+  CHECK(EyesUnchanged(4));
+  CHECK(Rejected() == 1);
+  if (g_failures) DumpLog();
+}
+
+// Review M2 edges of the pivot table pointer: inside the image [kImageBegin, kImageEnd - kPivotTableBytes] applied; one
+// below the lowest and one above the highest refused and counted.
+void CasePivotPointerEdges() {
+  Scratch s("eyes_pointer_edges");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP, kHolder);
+  const uint32_t lowest = eyes::kImageBegin, highest = eyes::kImageEnd - eyes::kPivotTableBytes;
+  CHECK(lowest == 0x82000000u && highest == 0x835FFE70u);
+  auto run_with = [&](uint32_t table, bool write_rows) {
+    Put32(eyes::kPivotPointers + kEyeS * 4, table);
+    if (write_rows)
+      for (uint32_t j = 0; j < 3; ++j) {
+        PutF(table + eyes::kPivotRows[0] + 4 * j, kRow17[j]);
+        PutF(table + eyes::kPivotRows[1] + 4 * j, kRow21[j]);
+      }
+    if (!write_rows) g_eye_writer_table_override = kPivotTable;  // the stand-in reads committed rows
+    RunEyeWriter();
+    g_eye_writer_table_override = 0;
+  };
+  run_with(lowest, true);
+  CHECK(EyesCorrected(kEyesA));
+  run_with(highest, true);
+  CHECK(EyesCorrected(kEyesA));
+  CHECK(Rejected() == 0);
+  run_with(lowest - 1, false);
+  CHECK(EyesUnchanged());
+  CHECK(Rejected() == 1);
+  run_with(highest + 1, false);
+  CHECK(EyesUnchanged());
+  CHECK(Rejected() == 2);
+  if (g_failures) DumpLog();
+}
+
+// Review M3: the candidate's `ready` and resource conjuncts. Inside an open binding scope (registered, not ready):
+// unchanged; after the scope ends with r3 = 1: applied (positive control). A bound model whose resource word then
+// changes: unchanged.
+void CaseOpenBindingUnchanged() {
+  Scratch s("eyes_open_binding");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP, kHolder);
+  Put32(kModel, kResource);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, Guest(), kModel, kResource);
+    RunEyeWriter();
+    CHECK(EyesUnchanged());
+    ctx.r3.u64 = 1;
+  }
+  CHECK(CountLines("DOA2U surface bound: model=00200000") == 1);
+  RunEyeWriter();
+  CHECK(EyesCorrected(kEyesA));
+  CHECK(Rejected() == 0);
+  if (g_failures) DumpLog();
+}
+
+void CaseResourceWordChangedUnchanged() {
+  Scratch s("eyes_resource_changed");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP, kHolder);
+  Put32(kModel, kResource2);  // the model object now names another resource
+  RunEyeWriter();
+  CHECK(EyesUnchanged());
+  CHECK(Rejected() == 0);
+  if (g_failures) DumpLog();
+}
+
+void CaseWrapperKeepsRegisters() {
+  Scratch s("eyes_registers");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP,kHolder);
+  const PPCContext after = RunEyeWriter();
+  CHECK(EyesCorrected(kEyesA));  // positive control: the correction ran after the body
+  CHECK(after.r3.u64 == kClobber + 3 && after.r4.u64 == kClobber + 4 && after.r5.u64 == kClobber + 5);
+  CHECK(after.lr == 0x8241BBE4);
+  if (g_failures) DumpLog();
+}
+
+void CaseBadEyesFileRefusesPackage() {
+  Scratch s("eyes_bad");
+  auto entry = [&](const std::string& name, uint8_t seed, const Bytes& file) {
+    doa4::doa2u::PackageFiles p{.name = name, .surface = s.Write(name + "/s.bin", LiveSurface(FixedHash(seed)))};
+    p.eyes = s.Write(name + "/eyes.bin", file);
+    return p;
+  };
+  Bytes cut = EyesFile(6, kEyesA), longer = EyesFile(6, kEyesA);
+  cut.pop_back();
+  longer.push_back(0);
+  auto nan = kEyesA, wide = kEyesA;
+  nan[4] = std::numeric_limits<float>::quiet_NaN();
+  wide[2] = std::nextafter(0.5f, 1.0f);
+  auto missing = EyePackage(s, "missing", FixedHash(0x47), nullptr);
+  missing.eyes = s.root / "missing" / "no-such-eyes.bin";
+  bool threw;
+  const auto r = InstallNoThrow({entry("short", 0x41, cut), entry("long", 0x42, longer),
+                                 entry("magic", 0x43, EyesFile(6, kEyesA, "D2EYE2")), entry("char", 0x44, EyesFile(25, kEyesA)),
+                                 entry("nan", 0x45, EyesFile(6, nan)), entry("wide", 0x46, EyesFile(6, wide)), missing,
+                                 entry("good", 0x48, EyesFile(24, kEyesA))},
+                                &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(r.refused.size() == 7);
+  CHECK(RefusedWith(r, "short", "eyes file size is not 31 bytes"));
+  CHECK(RefusedWith(r, "long", "oversized eyes file"));
+  CHECK(RefusedWith(r, "magic", "eyes file magic is not D2EYE1"));
+  CHECK(RefusedWith(r, "char", "eyes file character outside 0..24"));
+  CHECK(RefusedWith(r, "nan", "eyes file value not finite"));
+  CHECK(RefusedWith(r, "wide", "eyes file value outside -0.5..0.5"));
+  CHECK(RefusedWith(r, "missing", "eyes file missing"));
+  CHECK(CountExact("INFO DOA2U eyes: good character=24") == 1);
+  CHECK(CountLines("DOA2U eyes:") == 1);
+  if (g_failures) DumpLog();
+}
+
+void CaseSameModelDifferentEyesRefused() {
+  Scratch s("eyes_conflict");
+  const Hash h = FixedHash(0x51), h2 = FixedHash(0x52);
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "e1", h, &kEyesA), EyePackage(s, "e2", h, &kEyesB),
+                                 EyePackage(s, "s1", h2, &kEyesA), EyePackage(s, "s2", h2, &kEyesA)},
+                                &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);  // s1 and s2: one model with equal eyes files is one package
+  CHECK(RefusedWith(r, "e1", "different role files"));
+  CHECK(RefusedWith(r, "e2", "different role files"));
+  CHECK(CountExact("INFO DOA2U eyes: s1, s2 character=6") == 1);
+  if (g_failures) DumpLog();
+}
+
+void CaseEyesExceptionCaught() {
+  Scratch s("eyes_throw");
+  const Hash h = BuildResource();
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", h, &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP,kHolder);
+  Put32(eyes::kPivotPointers + kEyeS * 4, 0);  // the slot's pivot table pointer is null: the runtime's check throws
+  bool escaped = false;
+  try {
+    RunEyeWriter();
+  } catch (...) {
+    escaped = true;
+  }
+  CHECK(!escaped);
+  CHECK(EyesUnchanged());
+  CHECK(Rejected() == 1);
+  if (g_failures) DumpLog();
+}
+
+struct Case {
+  const char* name;
+  void (*run)();
+};
+const Case kCases[] = {
+    {"sha256_vectors", CaseSha256Vectors},
+    {"package_roles_parse", CasePackageRolesParse},
+    {"bad_package_refused_not_thrown", CaseBadPackageRefusedNotThrown},
+    {"same_model_two_names_one_package", CaseSameModelTwoNamesOnePackage},
+    {"same_model_conflicting_packages_refused", CaseSameModelConflictingPackagesRefused},
+    {"no_packages_inert", CaseNoPackagesInert},
+    {"second_install_refused", CaseSecondInstallRefused},
+    {"accessory_angles_not_written", CaseAccessoryAnglesNotWritten},
+    {"bound_logged_once_per_package", CaseBoundLoggedOncePerPackage},
+    {"captures_off_without_switch", CaseCapturesOffWithoutSwitch},
+    {"captures_on_with_switch", CaseCapturesOnWithSwitch},
+    {"shader_derived_from_image", CaseShaderDerivedFromImage},
+    {"shader_hash_mismatch_refused", CaseShaderHashMismatchRefused},
+    {"shader_range_outside_image_refused", CaseShaderRangeOutsideImageRefused},
+    {"shader_refusal_keeps_native", CaseShaderRefusalKeepsNative},
+    {"real_image_shaders", CaseRealImageShaders},
+    {"role_hash_mismatch_refused", CaseRoleHashMismatchRefused},
+    {"every_entry_refused_no_packages", CaseEveryEntryRefusedNoPackages},
+    {"hooks_inert_without_packages", CaseHooksInertWithoutPackages},
+    {"hooks_route_to_runtime_with_package", CaseHooksRouteToRuntimeWithPackage},
+    {"startup_captures_set_first", CaseStartUpCapturesSetFirst},
+    {"missing_package_a_refused_through_library", CasePackageRefusedThroughLibrary},
+    {"missing_package_b_role_file_missing", CasePackageRoleFileMissing},
+    {"missing_package_c_two_chain_roles", CasePackageTwoChainRoles},
+    {"missing_package_d_shared_part_refuses_both", CasePackageSharedPartRefusesBoth},
+    {"model_without_eyes_file_unchanged", CaseModelWithoutEyesFileUnchanged},
+    {"eyes_applied_to_registered_instance", CaseEyesAppliedToRegisteredInstance},
+    {"eyes_on_part_1_applied", CaseEyesOnPart1Applied},
+    {"unregistered_model_unchanged", CaseUnregisteredModelUnchanged},
+    {"both_parts_with_eyes_unchanged_and_counted", CaseBothPartsWithEyesUnchangedAndCounted},
+    {"stale_owner_ignored", CaseStaleOwnerIgnored},
+    {"owner_byte_mismatch_unchanged", CaseOwnerByteMismatchUnchanged},
+    {"slot_edges", CaseSlotEdges},
+    {"player_edges", CasePlayerEdges},
+    {"pivot_pointer_edges", CasePivotPointerEdges},
+    {"open_binding_unchanged", CaseOpenBindingUnchanged},
+    {"resource_word_changed_unchanged", CaseResourceWordChangedUnchanged},
+    {"wrapper_keeps_registers", CaseWrapperKeepsRegisters},
+    {"bad_eyes_file_refuses_package", CaseBadEyesFileRefusesPackage},
+    {"same_model_different_eyes_refused", CaseSameModelDifferentEyesRefused},
+    {"eyes_exception_caught", CaseEyesExceptionCaught},
+};
+
+int RunCase(const std::string& name) {
+  for (const auto& c : kCases) {
+    if (name != c.name) continue;
+    try {
+      c.run();
+    } catch (const std::exception& e) {
+      std::printf("FAIL: case %s threw: %s\n", c.name, e.what());
+      ++g_failures;
+    }
+    std::printf("CASE %s checks=%d failures=%d\n", c.name, g_checks, g_failures);
+    std::fflush(stdout);
+    return g_failures ? 1 : 0;
+  }
+  std::printf("FAIL: no case named %s\n", name.c_str());
+  return 2;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc == 3 && std::string(argv[1]) == "--case") return RunCase(argv[2]);
+  const std::string exe = argv[0];
+  int checks = 0, failures = 0;
+  for (const auto& c : kCases) {
+    std::printf("== %s\n", c.name);
+    std::fflush(stdout);
+#if defined(_WIN32)
+    const std::string command = "\"\"" + exe + "\" --case " + c.name + " 2>&1\"";
+    FILE* pipe = _popen(command.c_str(), "r");
+#else
+    const std::string command = "'" + exe + "' --case " + c.name + " 2>&1";
+    FILE* pipe = popen(command.c_str(), "r");
+#endif
+    int child_checks = -1, child_failures = -1;
+    if (pipe) {
+      char line[4096];
+      const std::string tag = std::string("CASE ") + c.name + " checks=";
+      while (std::fgets(line, sizeof line, pipe)) {
+        std::fputs(line, stdout);
+        const std::string text = line;
+        const size_t f = text.find(" failures=");
+        if (text.rfind(tag, 0) == 0 && f != std::string::npos) {
+          child_checks = std::atoi(text.c_str() + tag.size());
+          child_failures = std::atoi(text.c_str() + f + 10);
+        }
+      }
+    }
+#if defined(_WIN32)
+    const int status = pipe ? _pclose(pipe) : -1;
+#else
+    const int status = pipe ? pclose(pipe) : -1;
+#endif
+    ++checks;  // the case ran to its CASE line, and its exit status agrees with its count
+    if (child_checks < 0) {
+      std::printf("FAIL: case %s ended without its CASE line (exit status %d)\n", c.name, status);
+      ++failures;
+      continue;
+    }
+    if ((child_failures == 0) != (status == 0)) {
+      std::printf("FAIL: case %s exit status %d disagrees with failures=%d\n", c.name, status, child_failures);
+      ++failures;
+    }
+    checks += child_checks;
+    failures += child_failures;
+  }
+  if (failures == 0)
+    std::printf("PASSED: %d checks, 0 failures\n", checks);
+  else
+    std::printf("FAILED: %d checks, %d failures\n", checks, failures);
+  return failures == 0 ? 0 : 1;
+}

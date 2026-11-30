@@ -108,9 +108,9 @@ void TraceFrame(uint32_t frame) {
 using namespace doa4::np::det;
 
 // Call counts (trace only): the sound polls that spun at boot and frame 12, and
-// the scene RNG's five draw functions.
+// the scene RNG's five draw functions. The poll sub_824026E8 (kRdCall0) is
+// counted by its reader copy's hook in doa4_file_readers.cpp: a symbol takes one hook.
 extern "C" {
-REX_EXTERN(__imp__sub_824026E8);
 REX_EXTERN(__imp__sub_82401CD8);
 REX_EXTERN(__imp__sub_8276B5F0);
 REX_EXTERN(__imp__sub_8276B6A8);
@@ -126,7 +126,6 @@ REX_EXTERN(__imp__sub_82686B10);
     TraceRead(kind, uint32_t(ctx.lr));   \
     __imp__##fn(ctx, base);              \
   }
-NP_TRACE_CALL(sub_824026E8, kRdCall0)
 NP_TRACE_CALL(sub_82401CD8, kRdCall1)
 NP_TRACE_CALL(sub_8276B5F0, kRdMt)
 NP_TRACE_CALL(sub_8276B6A8, kRdMt)

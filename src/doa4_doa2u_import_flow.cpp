@@ -1,0 +1,861 @@
+// The DOA2U one-pick import's screen logic. See doa4_doa2u_import_flow.h.
+
+#include "doa4_doa2u_import_flow.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <ctime>
+#include <exception>
+#include <fstream>
+#include <iterator>
+#include <mutex>
+#include <system_error>
+#include <thread>
+
+#include "doa4_doa2u_import_runner.h"
+#include "doa4_utf8.h"
+
+namespace doa4::doa2u_import {
+
+namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
+
+// What a posted callback checks before it touches the Flow: ~Flow clears `flow` (UI thread) and drops the owner.
+struct Token {
+  Flow* flow = nullptr;
+};
+
+// What the worker holds instead of the Flow. Everything above `cancel` is fixed before run_async.
+struct Run {
+  std::function<void(std::function<void()>)> post;
+  StartJobFn start_job;
+  ExtractFn extract_disc;
+  int poll_ms = 250;
+  fs::path exe_folder, user_data, game_root, source, log;
+  bool image = false;
+  std::weak_ptr<Token> token;
+
+  std::atomic<bool> cancel{false};
+  std::mutex m;
+  std::condition_variable cv;
+  bool finished = false;     // under m: the worker has posted its result and touches nothing more
+  bool abandoned = false;    // under m: Shutdown gave up waiting; the worker calls post no more (the app may be gone)
+  std::shared_ptr<Job> job;  // under m: the running child (Shutdown kills it)
+  // Every site that takes m: FlowBridge::Post (the post enqueue), Work (finished), Body (job set and reset) on the
+  // worker, and Shutdown on the UI thread, which releases m while it waits on cv. None waits for the UI thread to run
+  // anything while holding m: post only queues (on Win32 CallInUIThread retries PostMessage while the queue is full, a
+  // wait for room in the queue, not for the UI thread).
+  // Residual: Shutdown's own wait to take m sits outside its bound; it waits only while a post holds m, which is long
+  // only when the UI message queue is full.
+};
+
+namespace {
+
+constexpr size_t kPlainMax = 300;
+constexpr std::chrono::milliseconds kShutdownKillEvery{20};
+
+std::string ExitText(int code) {
+  const unsigned u = unsigned(code);
+  if (u <= 255) return std::to_string(u);
+  char buf[16];
+  std::snprintf(buf, sizeof buf, "0x%08X", u);
+  return buf;
+}
+
+std::string LocalStampNow() {
+  const std::time_t now = std::time(nullptr);
+  std::tm tm{};
+#if defined(_WIN32)
+  localtime_s(&tm, &now);
+#else
+  localtime_r(&now, &tm);
+#endif
+  char buf[32];
+  std::strftime(buf, sizeof buf, "%Y%m%d-%H%M%S", &tm);
+  return buf;
+}
+
+// At most `max` bytes, never cutting a UTF-8 sequence.
+std::string Clip(std::string_view text, size_t max) {
+  if (text.size() <= max) return std::string(text);
+  size_t n = max;
+  while (n > 0 && (static_cast<unsigned char>(text[n]) & 0xC0) == 0x80) --n;
+  return std::string(text.substr(0, n));
+}
+
+bool RemovesDisc(Outcome o) {
+  return o == Outcome::kReady || o == Outcome::kWrongDoa2u || o == Outcome::kGameFilesDiffer;
+}
+
+bool SameProgress(const Progress& a, const Progress& b) {
+  return a.step == b.step && a.phase == b.phase && a.done == b.done && a.total == b.total &&
+         a.disc_done == b.disc_done && a.disc_total == b.disc_total;
+}
+
+Result Make(Outcome o, std::string detail = {}) {
+  Result r;
+  r.outcome = o;
+  r.detail = std::move(detail);
+  return r;
+}
+
+// The folders <ud>/costumes_old/doa2u* and the bytes of every file under them.
+void SumOld(const fs::path& user_data, Result& r) {
+  std::error_code ec;
+  const fs::path old = user_data / "costumes_old";
+  for (fs::directory_iterator it(old, ec), end; !ec && it != end; it.increment(ec)) {
+    const std::string name = Utf8(it->path().filename());
+    std::error_code ec2;
+    if (name.rfind("doa2u", 0) != 0 || !it->is_directory(ec2)) continue;
+    ++r.old_folders;
+    for (fs::recursive_directory_iterator f(it->path(), ec2), fend; !ec2 && f != fend; f.increment(ec2)) {
+      std::error_code ec3;
+      if (f->is_regular_file(ec3)) {
+        const uint64_t size = f->file_size(ec3);
+        if (!ec3) r.old_bytes += size;
+      }
+    }
+  }
+}
+
+// The ready marker M = <ud>/costumes_work/doa2u.ready (swap.h) as one Seen: its bytes and write time; nullopt when it
+// is absent or cannot be read.
+struct Seen {
+  std::string bytes;
+  fs::file_time_type time;
+  bool operator==(const Seen&) const = default;
+};
+fs::path ReadyMarker(const fs::path& user_data) { return user_data / "costumes_work" / "doa2u.ready"; }
+std::optional<Seen> SeeMarker(const fs::path& m) {
+  std::error_code ec;
+  Seen s;
+  s.time = fs::last_write_time(m, ec);
+  if (ec) return std::nullopt;
+  std::ifstream in(m, std::ios::binary);
+  if (!in) return std::nullopt;
+  s.bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  return s;
+}
+
+// ChildJob behind Job.
+struct ChildJobAdapter : Job {
+  std::unique_ptr<ChildJob> child;
+  bool running() const override { return child->running(); }
+  int exit_code() const override { return child->exit_code(); }
+  void Kill() override { child->Kill(); }
+  fs::path log_path() const override { return child->log_path(); }
+};
+
+}  // namespace
+
+std::unique_ptr<Job> StartChildJob(const JobRequest& request, std::string* error) {
+  std::unique_ptr<ChildJob> child = ChildJob::Start(request.exe, request.args, request.cwd, request.log, error);
+  if (!child) return nullptr;
+  auto job = std::make_unique<ChildJobAdapter>();
+  job->child = std::move(child);
+  return job;
+}
+
+// The only door from the worker into a Flow: a callback posted to the UI thread that checks the guard token and that its
+// Run is still the Flow's current one.
+struct FlowBridge {
+  static void Post(const std::shared_ptr<Run>& run, std::function<void(Flow&, const Run*)> fn) {
+    if (!run->post) return;
+    std::lock_guard<std::mutex> lock(run->m);
+    if (run->abandoned) return;  // Shutdown returned false: the post effect may point into a destroyed app
+    run->post([weak = run->token, keep = run, fn = std::move(fn)] {
+      const std::shared_ptr<Token> token = weak.lock();
+      if (!token || !token->flow) return;  // the Flow is gone
+      fn(*token->flow, keep.get());
+    });
+  }
+  static void PostProgress(const std::shared_ptr<Run>& run, const Progress& p) {
+    Post(run, [p](Flow& flow, const Run* r) { flow.OnProgress(r, p); });
+  }
+  static void PostLog(const std::shared_ptr<Run>& run, std::string line) {
+    Post(run, [line = std::move(line)](Flow& flow, const Run* r) {
+      if (flow.run_.get() == r) flow.Log(line);
+    });
+  }
+
+  // The function given to run_async.
+  static void Work(const std::shared_ptr<Run>& run) {
+    Result r = Body(run);
+    if (RemovesDisc(r.outcome)) {
+      std::error_code ec;
+      const fs::path disc = DiscFolder(run->user_data);
+      fs::remove_all(disc, ec);
+      if (ec) PostLog(run, "could not remove " + Utf8(disc) + ": " + ec.message());
+    }
+    if (r.outcome == Outcome::kReady) SumOld(run->user_data, r);
+    Post(run, [r](Flow& flow, const Run* x) { flow.OnResult(x, r); });
+    {
+      std::lock_guard<std::mutex> lock(run->m);
+      run->finished = true;
+    }
+    run->cv.notify_all();
+  }
+
+  static Result Body(const std::shared_ptr<Run>& run) {
+    Run& R = *run;
+    fs::path doa2u = R.source;
+    if (R.image) {
+      Progress p;
+      p.step = Progress::Step::kDisc;
+      PostProgress(run, p);
+      if (!R.extract_disc) return Make(Outcome::kFailed, "the disc image cannot be read in this build");
+      DiscResult d;
+      try {
+        d = R.extract_disc(
+            R.source, DiscFolder(R.user_data), [run] { return run->cancel.load(); },
+            [run](uint64_t done, uint64_t total) {
+              Progress q;
+              q.step = Progress::Step::kDisc;
+              q.disc_done = done;
+              q.disc_total = total;
+              PostProgress(run, q);
+            });
+      } catch (const std::exception& e) {
+        return Make(Outcome::kFailed, std::string("the disc extract stopped: ") + e.what());
+      } catch (...) {
+        return Make(Outcome::kFailed, "the disc extract stopped");
+      }
+      switch (d.outcome) {
+        case DiscResult::kOk:
+          break;
+        case DiscResult::kNotDoa2u:
+          return Make(Outcome::kWrongDoa2u, d.detail);
+        case DiscResult::kReadError:
+          return Make(Outcome::kReadError, d.detail);
+        case DiscResult::kCancelled:
+          return Make(Outcome::kCancelled, d.detail);
+        case DiscResult::kNoWriteAccess:
+          return Make(Outcome::kNoWriteAccess, d.detail);
+      }
+      doa2u = DiscFolder(R.user_data) / "DOA2";
+    }
+    if (R.cancel.load()) return Make(Outcome::kCancelled);
+
+    Progress starting;
+    starting.step = Progress::Step::kStarting;
+    PostProgress(run, starting);
+    std::shared_ptr<Job> job;
+    std::string error;
+    const fs::path marker = ReadyMarker(R.user_data);
+    const std::optional<Seen> marker_before = SeeMarker(marker);  // DropMarker's "not this run's" reference
+    if (R.start_job) {
+      try {  // ChildJob::Start can throw on a path that is not valid UTF-16 (Task 3 review M5)
+        job = R.start_job(BuildRequest(R.exe_folder, R.user_data, R.game_root, doa2u, R.log), &error);
+      } catch (const std::exception& e) {
+        job.reset();
+        error = e.what();
+      } catch (...) {
+        job.reset();
+        error = "an unknown error";
+      }
+    }
+    if (!job) {
+      return Make(Outcome::kFailed,
+                  "the importer could not be started" + (error.empty() ? std::string() : ": " + error));
+    }
+    {
+      std::lock_guard<std::mutex> lock(R.m);
+      R.job = job;
+    }
+    PostLog(run, "importer started, log " + Utf8(job->log_path()));
+
+    LogTail tail(job->log_path());  // the name the job created, never the requested one
+    ChildLines lines;
+    Progress shown = starting;
+    bool killed = false;
+    for (;;) {
+      if (R.cancel.load() && !killed) {
+        killed = true;
+        job->Kill();  // once; Shutdown kills again while it waits
+      }
+      const bool still = job->running();
+      for (const std::string& line : tail.ReadNewLines()) lines.Add(line);  // whole lines only
+      if (lines.progress.step == Progress::Step::kImporter && !SameProgress(lines.progress, shown)) {
+        shown = lines.progress;
+        PostProgress(run, shown);
+      }
+      if (!still) break;  // the read after the end saw every whole line
+      std::this_thread::sleep_for(std::chrono::milliseconds(R.poll_ms));
+    }
+    Result r = JudgeChild(lines, job->exit_code(), R.cancel.load());
+    r.log = job->log_path();
+    if (r.outcome != Outcome::kReady) DropMarker(run, marker, marker_before);
+    {
+      std::lock_guard<std::mutex> lock(R.m);
+      R.job.reset();
+    }
+    return r;
+  }
+
+  // OP-SDD39 (final review A, I-1). importer.py writes M (version file, then M) before its sweep and its "@result
+  // ready"; a cancel, a game exit (Shutdown's cancel) or a failure after that point is judged kCancelled / kFailed
+  // with "Nothing was changed", yet CompleteSwapAtStart would put N in place at the next start. So once a started
+  // child has ended (running() false: the importer process, the only writer of M, is gone and its lock with it) and the
+  // outcome is not kReady, the worker removes M, and the swap takes its "N without M" row: N is left alone and the next
+  // import moves it to costumes_old. An M equal to the one seen before the child started (bytes and write time) is not
+  // this run's (no import rewrote it) and stays. Runs before the result is posted, so in this process no later Start
+  // (refused until kResult, and for good after Shutdown) can overlap it. A worker Shutdown abandoned (detached) still
+  // removes M when it gets here, inside this process's life only: it dies with the process. Not covered: the process
+  // ending before the worker gets here (the detach case); then M stays and the next start installs the N it names.
+  static void DropMarker(const std::shared_ptr<Run>& run, const fs::path& marker, const std::optional<Seen>& before) {
+    std::error_code ec;
+    if (!fs::exists(marker, ec)) return;
+    const std::optional<Seen> now = SeeMarker(marker);
+    if (before && now && *before == *now) return;
+    if (!fs::remove(marker, ec) || ec) {
+      PostLog(run, "could not remove " + Utf8(marker) + " (" + (ec ? ec.message() : std::string("not removed")) +
+                       "): the next start may put the unfinished import's costumes in place");
+      return;
+    }
+    PostLog(run, Utf8(marker) + " removed (the import did not end ready; its doa2u.new is left alone at the next start)");
+  }
+};
+
+// ---- Pure parts --------------------------------------------------------------------------------------------------------
+void ChildLines::Add(std::string_view line) {
+  const std::optional<AtLine> at = ParseAtLine(line);
+  if (!at) {
+    if (!line.empty()) last_plain = Clip(line, kPlainMax);
+    return;
+  }
+  switch (at->kind) {
+    case AtLine::kPhase:
+      progress.step = Progress::Step::kImporter;
+      progress.phase = at->a;
+      break;
+    case AtLine::kProgress:
+      progress.step = Progress::Step::kImporter;
+      progress.done = at->done;
+      progress.total = at->total;
+      break;
+    case AtLine::kResult:
+      result_seen = true;
+      result_word = at->a;
+      report = at->b == "-" ? std::string() : at->b;
+      break;
+    case AtLine::kRefused:
+      refused = true;
+      refused_code = at->a;
+      refused_text = at->b;
+      break;
+    case AtLine::kOther:
+      break;
+  }
+}
+
+Result JudgeChild(const ChildLines& lines, int exit_code, bool cancel_requested) {
+  Result r;
+  if (!lines.report.empty()) r.report = PathFromUtf8(lines.report);
+  if (lines.result_seen && lines.result_word == "ready" && exit_code == 0) {
+    r.outcome = Outcome::kReady;
+  } else if (cancel_requested) {
+    r.outcome = Outcome::kCancelled;
+  } else if (lines.refused) {
+    r.outcome = OutcomeForRefusal(lines.refused_code);
+    r.detail = lines.refused_text;
+  } else if (lines.result_seen) {  // "@result failed" (or a "ready" whose exit is not 0)
+    r.outcome = Outcome::kFailed;
+    if (lines.result_word != "ready") {
+      r.detail = "the importer reported a failed run";
+      if (!lines.report.empty()) r.detail += " (report " + lines.report + ")";
+      if (exit_code != 0) r.detail += ", exit code " + ExitText(exit_code);
+    } else {
+      r.detail = "the importer ended with exit code " + ExitText(exit_code);
+      if (!lines.last_plain.empty()) r.detail += ": " + lines.last_plain;
+    }
+  } else {
+    r.outcome = Outcome::kFailed;
+    if (exit_code == 0) {
+      r.detail = "the importer ended without a result";
+    } else {
+      r.detail = "the importer ended with exit code " + ExitText(exit_code);
+      if (!lines.last_plain.empty()) r.detail += ": " + lines.last_plain;
+    }
+  }
+  return r;
+}
+
+Outcome OutcomeForRefusal(std::string_view code) {
+  if (code == "wrong-doa2u") return Outcome::kWrongDoa2u;
+  if (code == "doa4-files-differ") return Outcome::kGameFilesDiffer;
+  if (code == "no-space") return Outcome::kNoSpace;
+  if (code == "no-write") return Outcome::kNoWriteAccess;
+  if (code == "read-error") return Outcome::kReadError;
+  return Outcome::kFailed;  // locked, other, and any code a newer importer adds
+}
+
+std::vector<std::string> ResultLinesFor(const Result& r, const fs::path& user_data) {
+  std::vector<std::string> lines;
+  const auto with_detail = [&](const std::string& head) {
+    return r.detail.empty() ? head + ". Nothing was changed." : head + " (" + r.detail + "). Nothing was changed.";
+  };
+  switch (r.outcome) {
+    case Outcome::kRunning:
+      break;
+    case Outcome::kReady:
+      lines.emplace_back(kReadyLine);
+      lines.emplace_back(kRestartLine);
+      if (r.old_folders > 0) {
+        lines.push_back("Earlier DOA2U costume copies in " + Utf8(user_data / "costumes_old") + " take " +
+                        FormatMB(r.old_bytes) + ".");
+      }
+      break;
+    case Outcome::kCancelled:
+      lines.emplace_back(kCancelledLine);
+      break;
+    case Outcome::kWrongDoa2u:
+      lines.emplace_back(kWrongDoa2uLine);
+      break;
+    case Outcome::kGameFilesDiffer:
+      lines.emplace_back(kGameFilesDifferLine);
+      break;
+    case Outcome::kNoSpace:
+      if (r.bytes_needed > 0) {
+        lines.push_back("Needs " + FormatMB(r.bytes_needed) + " free in " + Utf8(user_data) + "; " +
+                        FormatMB(r.bytes_free) + " free. Nothing was changed.");
+      } else {
+        lines.push_back(with_detail("Not enough free space in " + Utf8(user_data)));
+      }
+      break;
+    case Outcome::kNoWriteAccess:
+      lines.push_back(with_detail("A file the import needs cannot be written"));
+      break;
+    case Outcome::kReadError:
+      lines.push_back(with_detail("The DOA2U files could not be read"));
+      break;
+    case Outcome::kMissingImporter:
+      lines.emplace_back(kMissingImporterLine);
+      break;
+    case Outcome::kUnsupported:
+      lines.emplace_back(kUnsupportedLine);
+      break;
+    case Outcome::kAsciiLimit:
+      lines.emplace_back(kAsciiLimitLine);
+      break;
+    case Outcome::kFailed:
+      lines.push_back(with_detail("The DOA2U import failed"));
+      if (!r.log.empty()) lines.push_back("Log: " + Utf8(r.log));
+      break;
+  }
+  return lines;
+}
+
+std::string ProgressText(const Progress& p) {
+  switch (p.step) {
+    case Progress::Step::kWaiting:
+      return "Waiting for the game to finish starting";
+    case Progress::Step::kDisc:
+      return "Copying the DOA2U files from the disc image";
+    case Progress::Step::kStarting:
+      return "Starting the importer";
+    case Progress::Step::kImporter:
+      break;
+  }
+  if (p.phase == "checking") return "Checking the DOA2U files";
+  if (p.phase == "templates") return "Preparing the DOA4 template files";
+  if (p.phase == "converting") {
+    if (p.total <= 0) return "Converting";
+    std::string text = "Converting: " + std::to_string(p.done) + " of " + std::to_string(p.total) + " jobs done";
+    if (p.eta_s >= 0) text += " (" + EtaText(p.eta_s) + ")";
+    return text;
+  }
+  if (p.phase == "planning") return "Planning the outfits";
+  if (p.phase == "writing") return "Writing the costumes";
+  if (p.phase == "ready") return "Finishing";
+  return "Working";
+}
+
+int EtaSeconds(int jobs, double elapsed_s, int left) {
+  if (left <= 0 || jobs < kEtaMinJobs || !(elapsed_s >= kEtaMinS)) return -1;  // also NaN and negative elapsed
+  const double s = std::ceil(elapsed_s / double(jobs) * double(left) - 1e-9);  // 1e-9: an exact product stays put
+  return s >= double(kEtaMaxS) ? kEtaMaxS : int(s);
+}
+
+int EtaFromSamples(const std::vector<EtaSample>& samples, int total) {
+  if (samples.empty()) return -1;
+  const EtaSample& now = samples.back();
+  for (size_t i = samples.size() - 1; i-- > 0;) {  // newest earlier first
+    const EtaSample& ref = samples[i];
+    if (now.t - ref.t >= kEtaWindowS && now.done - ref.done >= kEtaMinJobs)
+      return EtaSeconds(now.done - ref.done, now.t - ref.t, total - now.done);
+  }
+  return -1;
+}
+
+double SteadySeconds() {
+  return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+}
+
+std::string EtaText(int seconds) {
+  if (seconds < 60) return "less than a minute left";
+  if (seconds >= kEtaMaxS) return "more than 90 minutes left";  // EtaSeconds' cap: the true time may be far longer
+  const int minutes = (seconds + 30) / 60;
+  return "about " + std::to_string(minutes) + (minutes == 1 ? " minute left" : " minutes left");
+}
+
+double ProgressFraction(const Progress& p) {
+  switch (p.step) {
+    case Progress::Step::kDisc:
+      return p.disc_total ? std::min(1.0, double(p.disc_done) / double(p.disc_total)) : 0.0;
+    case Progress::Step::kImporter:
+      if (p.phase == "converting") return p.total > 0 ? std::min(1.0, double(p.done) / double(p.total)) : 0.0;
+      if (p.phase == "planning" || p.phase == "writing" || p.phase == "ready") return 1.0;
+      return 0.0;
+    default:
+      return 0.0;
+  }
+}
+
+std::string FormatMB(uint64_t bytes) {
+  const uint64_t mb = (bytes >> 20) + ((bytes & ((uint64_t(1) << 20) - 1)) ? 1 : 0);
+  return std::to_string(mb) + " MB";
+}
+
+std::string_view OutcomeName(Outcome outcome) {
+  switch (outcome) {
+    case Outcome::kRunning:
+      return "kRunning";
+    case Outcome::kReady:
+      return "kReady";
+    case Outcome::kCancelled:
+      return "kCancelled";
+    case Outcome::kWrongDoa2u:
+      return "kWrongDoa2u";
+    case Outcome::kGameFilesDiffer:
+      return "kGameFilesDiffer";
+    case Outcome::kNoSpace:
+      return "kNoSpace";
+    case Outcome::kNoWriteAccess:
+      return "kNoWriteAccess";
+    case Outcome::kReadError:
+      return "kReadError";
+    case Outcome::kMissingImporter:
+      return "kMissingImporter";
+    case Outcome::kUnsupported:
+      return "kUnsupported";
+    case Outcome::kAsciiLimit:
+      return "kAsciiLimit";
+    case Outcome::kFailed:
+      return "kFailed";
+  }
+  return "kUnknown";
+}
+
+JobRequest BuildRequest(const fs::path& exe_folder, const fs::path& user_data, const fs::path& game_root,
+                        const fs::path& doa2u_folder, const fs::path& log) {
+  JobRequest r;
+  r.exe = PythonExe(exe_folder);
+  r.cwd = exe_folder / "doa2u" / "importer";
+  r.log = log;
+  r.args = {L"-X",          L"utf8",
+            L"-E",          L"-s",
+            L"-B",          L"-m",
+            L"doa2u_importer", L"import",
+            L"--user-data", user_data.wstring(),
+            L"--engine",    (exe_folder / "doa2u" / "engine").wstring(),
+            L"--game",      game_root.wstring(),
+            L"--doa2u",     doa2u_folder.wstring(),
+            L"--from-game", L"--progress"};
+  return r;
+}
+
+fs::path PythonExe(const fs::path& exe_folder) {
+  return exe_folder / "doa2u" / "engine" / "_internal" / "python" / "python.exe";
+}
+
+fs::path DiscFolder(const fs::path& user_data) { return user_data / "costumes_work" / "doa2u-disc"; }
+
+std::optional<int> ReadLibraryVersion(const fs::path& file) {
+  std::ifstream in(file, std::ios::binary);
+  if (!in) return std::nullopt;
+  std::string text(4096, '\0');
+  in.read(text.data(), std::streamsize(text.size()));
+  text.resize(size_t(in.gcount()));
+  static constexpr std::string_view kKey = "\"library_version\"";
+  size_t i = text.find(kKey);
+  if (i == std::string::npos) return std::nullopt;
+  i += kKey.size();
+  const auto spaces = [&] {
+    while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) ++i;
+  };
+  spaces();
+  if (i >= text.size() || text[i] != ':') return std::nullopt;
+  ++i;
+  spaces();
+  const size_t start = i;
+  while (i < text.size() && text[i] >= '0' && text[i] <= '9') ++i;
+  const size_t digits = i - start;
+  if (digits == 0 || digits > 9) return std::nullopt;
+  return std::stoi(text.substr(start, digits));
+}
+
+fs::path InstalledVersionFile(const fs::path& user_data) {
+  return user_data / "costumes" / "doa2u" / "doa2u-import.json";
+}
+
+fs::path BundledVersionFile(const fs::path& exe_folder) {
+  return exe_folder / "doa2u" / "importer" / "doa2u_importer" / "data" / "version.json";
+}
+
+std::string ReimportNote(const fs::path& user_data, const fs::path& exe_folder) {
+  const std::optional<int> installed = ReadLibraryVersion(InstalledVersionFile(user_data));
+  const std::optional<int> bundled = ReadLibraryVersion(BundledVersionFile(exe_folder));
+  if (installed && bundled && *installed < *bundled) return std::string(kReimportLine);
+  return {};
+}
+
+StartupDoa2u DecideStartup(bool lobby, bool pending, bool first_run_shown) {
+  return {lobby && pending && !first_run_shown};
+}
+
+bool StartAllowed(bool lobby) { return lobby; }
+
+// ---- Flow --------------------------------------------------------------------------------------------------------------
+Flow::Flow(Effects effects) : fx_(std::move(effects)), token_(std::make_shared<Token>()) { token_->flow = this; }
+
+Flow::~Flow() {
+  token_->flow = nullptr;
+  token_.reset();  // a posted callback that runs from now on finds no token; nothing is cancelled
+}
+
+void Flow::Log(const std::string& line) const {
+  if (fx_.log) fx_.log("doa2u: " + line);
+}
+
+void Flow::ChooseImage() {
+  if (busy() || !fx_.pick_iso) return;
+  const auto picked = fx_.pick_iso(last_dir_);
+  if (!picked) return;
+  source_ = *picked;
+  last_dir_ = picked->parent_path();
+}
+
+void Flow::ChooseFolder() {
+  if (busy() || !fx_.pick_folder) return;
+  const auto picked = fx_.pick_folder(last_dir_);
+  if (!picked) return;
+  source_ = *picked;
+  last_dir_ = *picked;
+}
+
+void Flow::SetSource(const fs::path& source) {
+  if (busy()) return;
+  source_ = source;
+  std::error_code ec;
+  last_dir_ = fs::is_directory(source, ec) ? source : source.parent_path();
+}
+
+void Flow::Clear() {
+  if (busy()) return;
+  source_.clear();
+}
+
+void Flow::Back() {
+  if (stage_ != Stage::kResult) return;
+  stage_ = Stage::kChoose;
+  result_.reset();
+  progress_ = {};
+  convert_samples_.clear();  // the time-left estimate starts again with the next converting step
+}
+
+void Flow::Finish(Result r) {
+  if (r.outcome == Outcome::kReady && fx_.save_pending) {
+    const std::string err = fx_.save_pending(false);
+    if (!err.empty()) Log("could not clear the pending flag: " + err);
+  }
+  Log("result " + std::string(OutcomeName(r.outcome)) + (r.detail.empty() ? std::string() : ": " + r.detail));
+  result_ = std::move(r);
+  stage_ = Stage::kResult;
+}
+
+bool Flow::Start(const fs::path& game_root, const fs::path& user_data, const fs::path& exe_folder) {
+  const auto refuse = [&](std::string text) {
+    Log("start refused: " + text);
+    refusal_ = std::move(text);
+    return false;
+  };
+  if (busy()) return refuse(std::string(kBusyText));
+  if (shut_down_) return refuse("the game is closing");
+  if (source_.empty()) return refuse("no DOA2U folder or disc image chosen");
+  refusal_.clear();
+  result_.reset();
+  progress_ = {};
+  convert_samples_.clear();  // the time-left estimate starts again with the next converting step
+  cancel_sent_ = false;
+  run_.reset();
+  game_root_ = game_root;
+  user_data_ = user_data;
+  exe_folder_ = exe_folder;
+  std::error_code ec;
+  image_ = !fs::is_directory(source_, ec);
+  Log("start " + Utf8(source_) + (image_ ? " (disc image)" : " (folder)") + " -> " + Utf8(user_data));
+
+  if (!fx_.windows) {
+    Finish(Make(Outcome::kUnsupported));
+    return true;
+  }
+  const fs::path python = PythonExe(exe_folder);
+  if (!fs::is_regular_file(python, ec)) {
+    Finish(Make(Outcome::kMissingImporter, Utf8(python)));
+    return true;
+  }
+  const fs::path work = user_data / "costumes_work";
+  std::error_code ec_make, ec_dir;
+  fs::create_directories(work, ec_make);
+  if (ec_make || !fs::is_directory(work, ec_dir)) {
+    Finish(Make(Outcome::kNoWriteAccess, Utf8(work) + (ec_make ? ": " + ec_make.message() : std::string())));
+    return true;
+  }
+  if (!SpaceOk()) return true;
+
+  if (fx_.save_pending) {
+    const std::string err = fx_.save_pending(true);
+    if (!err.empty()) Log("could not save the pending flag (starting anyway): " + err);
+  }
+  if (fx_.save_source) {
+    const std::string err = fx_.save_source(source_);
+    if (!err.empty()) Log("could not save the source: " + err);
+  }
+  stage_ = Stage::kQueued;
+  if (fx_.swap_done && !fx_.swap_done()) {
+    Log("queued: waits for the swap at start");
+    return true;
+  }
+  Launch();
+  return true;
+}
+
+void Flow::Tick() {
+  if (stage_ != Stage::kQueued || shut_down_) return;
+  if (fx_.swap_done && !fx_.swap_done()) return;
+  if (!SpaceOk()) return;  // checked again: the queue may have waited while X2 wrote (OP6); pending stays set
+  Launch();
+}
+
+bool Flow::SpaceOk() {
+  const uint64_t need = kImportPeakBytes + (image_ ? kDiscExtractBytes : 0);
+  std::optional<uint64_t> free;
+  if (fx_.free_bytes) {
+    free = fx_.free_bytes(user_data_);
+  } else {
+    std::error_code ec_space;
+    const fs::space_info info = fs::space(user_data_, ec_space);
+    if (!ec_space) free = info.available;
+  }
+  if (!free) {
+    Log("free space unknown: the check is skipped");
+    return true;
+  }
+  if (*free >= need) return true;
+  Result r = Make(Outcome::kNoSpace);
+  r.bytes_needed = need;
+  r.bytes_free = *free;
+  Finish(std::move(r));
+  return false;
+}
+
+void Flow::Launch() {
+  if (!fx_.run_async) {
+    Finish(Make(Outcome::kFailed, "the import cannot run in the background"));
+    return;
+  }
+  auto run = std::make_shared<Run>();
+  run->post = fx_.post;
+  run->start_job = fx_.start_job;
+  run->extract_disc = fx_.extract_disc;
+  run->poll_ms = std::max(1, fx_.poll_ms);
+  run->exe_folder = exe_folder_;
+  run->user_data = user_data_;
+  run->game_root = game_root_;
+  run->source = source_;
+  run->image = image_;
+  run->token = token_;
+  const std::string stamp = fx_.stamp ? fx_.stamp() : LocalStampNow();
+  run->log = user_data_ / "costumes_work" / ("doa2u-import-" + stamp + ".log");
+  run_ = run;
+  stage_ = Stage::kRunning;  // before run_async: an inline run_async finishes the whole import in there
+  progress_ = {};
+  convert_samples_.clear();  // the time-left estimate starts again with the next converting step
+  fx_.run_async([run] { FlowBridge::Work(run); });
+}
+
+void Flow::Cancel() {
+  if (stage_ == Stage::kQueued) {
+    Log("cancel requested before the import ran");
+    Finish(Make(Outcome::kCancelled));
+    return;
+  }
+  if (stage_ != Stage::kRunning || !run_ || cancel_sent_) return;
+  cancel_sent_ = true;
+  Log("cancel requested");
+  run_->cancel = true;
+}
+
+bool Flow::Shutdown(std::chrono::milliseconds bound) {
+  shut_down_ = true;
+  const std::shared_ptr<Run> run = run_;
+  if (!run) return true;
+  run->cancel = true;
+  const Clock::time_point deadline = Clock::now() + bound;
+  bool done = false;
+  {
+    std::unique_lock<std::mutex> lock(run->m);
+    while (!run->finished) {
+      if (run->job) run->job->Kill();
+      const Clock::time_point now = Clock::now();
+      if (now >= deadline) break;
+      run->cv.wait_until(lock, std::min(deadline, now + kShutdownKillEvery));
+    }
+    done = run->finished;
+    if (!done) run->abandoned = true;  // under m: no post can be in flight past this point
+  }
+  Log(done ? "shutdown: the import has stopped" : "shutdown: the import's worker is still running");
+  return done;
+}
+
+void Flow::OnProgress(const Run* run, const Progress& p) {
+  if (stage_ != Stage::kRunning || run != run_.get()) return;
+  if (p.step != progress_.step || p.phase != progress_.phase) Log("phase " + ProgressText(p));  // p: no estimate
+  progress_ = p;
+  progress_.eta_s = -1;
+  if (p.step == Progress::Step::kImporter && p.phase == "converting" && p.total > 0) {
+    convert_samples_.push_back({fx_.now_s ? fx_.now_s() : SteadySeconds(), p.done});
+    progress_.eta_s = EtaFromSamples(convert_samples_, p.total);
+  }
+}
+
+void Flow::OnResult(const Run* run, Result r) {
+  if (stage_ != Stage::kRunning || run != run_.get()) return;
+  Finish(std::move(r));
+}
+
+std::vector<std::string> Flow::ResultLines() const {
+  if (stage_ != Stage::kResult || !result_) return {};
+  return ResultLinesFor(*result_, user_data_);
+}
+
+bool Flow::back_offered() const {
+  return stage_ == Stage::kResult && result_ && result_->outcome != Outcome::kReady;
+}
+
+bool Flow::can_retry() const {
+  if (stage_ != Stage::kResult || !result_) return false;
+  switch (result_->outcome) {
+    case Outcome::kReady:
+    case Outcome::kUnsupported:
+    case Outcome::kMissingImporter:
+      return false;
+    default:
+      return true;
+  }
+}
+
+}  // namespace doa4::doa2u_import

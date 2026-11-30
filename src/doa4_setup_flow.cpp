@@ -11,15 +11,6 @@ namespace doa4::setup {
 namespace fs = std::filesystem;
 using gamefiles::Verdict;
 
-namespace {
-
-// The SDK's runtime cannot start from a path outside the Windows code page.
-constexpr const char* kPlainPathMessage =
-    "This path has characters that this build cannot use. Choose a folder whose path uses plain "
-    "letters and digits.";
-
-}  // namespace
-
 std::string FormatGB(uint64_t bytes) {
   char text[32];
   std::snprintf(text, sizeof(text), "%.1f GB", double(bytes) / double(1ull << 30));
@@ -50,11 +41,25 @@ TestScript ParseTestScript(const char* value) {
       } else {
         script.doax2 = path;
       }
+    } else if (key == "doa2u") {
+      const std::string_view v = item.substr(eq + 1);
+      if (v == "again") {
+        script.doa2u = TestScript::Doa2u::kAgain;
+      } else if (v == "skip") {
+        script.doa2u = TestScript::Doa2u::kSkip;
+      } else {
+        return {};
+      }
     } else {
       return {};
     }
   }
   return script;
+}
+
+std::optional<bool> Doa2uOfferPress(const TestScript& script) {
+  if (script.doa2u == TestScript::Doa2u::kNone) return std::nullopt;
+  return script.doa2u == TestScript::Doa2u::kSkip;
 }
 
 std::string VerdictMessage(Verdict verdict, bool image) {
@@ -79,8 +84,6 @@ std::string VerdictMessage(Verdict verdict, bool image) {
     case Verdict::kIncomplete:
       return "This folder holds an unfinished extraction (a .part file). Delete the folder and "
              "extract the disc image again.";
-    case Verdict::kPathUnsupported:
-      return kPlainPathMessage;
   }
   return {};
 }
@@ -141,10 +144,6 @@ void Flow::OnFolderChecked(const fs::path& dir, Verdict verdict) {
 void Flow::InspectTarget() {
   target_note_.clear();
   free_ = fx_.free_bytes(target_);
-  if (fx_.path_fits && !fx_.path_fits(target_)) {
-    target_note_ = kPlainPathMessage;
-    return;
-  }
   switch (fx_.inspect_target(target_)) {
     case gamefiles::TargetState::kNotEmpty:
       target_note_ =

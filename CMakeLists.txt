@@ -44,6 +44,14 @@ set(DEADORALIVE4_SOURCES
     src/doa4_update_notice.cpp
     src/doa4_suits_manifest.cpp
     src/doa4_costumes.cpp
+    src/doa4_file_rows.cpp
+    src/doa4_library.cpp
+    src/doa4_library_layout.cpp
+    src/doa4_archive_grow.cpp
+    src/doa4_file_readers.cpp
+    src/doa4_select_drawer.cpp
+    src/doa4_select_window.cpp
+    src/doa4_threshold_readers.cpp
     src/doa4_colour_costumes.cpp
     src/doa4_colour_make.cpp
     src/doa4_suits.cpp
@@ -69,6 +77,36 @@ set(DEADORALIVE4_SOURCES
     src/doa4_suits_import_runner.cpp
     src/doa4_suits_import_view.cpp
     src/doa4_setup_dialog.cpp
+    src/doa4_sha256.cpp
+    # The DOA2U runtime (third-party: the DOA2U import patch, see THIRD_PARTY_NOTICES.md); portable, so in the list
+    # every platform builds. Inert until doa2u::InstallPackages loads a package.
+    src/doa2u_runtime.cpp
+    src/doa2u_surface.cpp
+    src/doa2u_frames.cpp
+    src/doa2u_arm_roll.cpp
+    src/doa2u_chain.cpp
+    src/doa2u_grid.cpp
+    src/doa2u_guest_chain.cpp
+    src/doa2u_guest_accessory.cpp
+    src/doa2u_guest_effects.cpp
+    src/doa2u_guest_material.cpp
+    src/doa2u_shader_recipe.cpp
+    # Its game hooks: 14 REX_HOOK_RAW wrappers, 7 of them calling CopyOf_ copies (tests/tools/test_doa2u_copies.py), and
+    # 6 more of DOA4 Online's own: the select screen's DOA2U outfit decode and resets (Tasks 7 and 8,
+    # doa4_doa2u_select.cpp) and the eye writer's exit (Task 9, its hook in doa4_doa2u_hooks.cpp, its maths in
+    # doa4_doa2u_eyes.cpp).
+    src/doa4_doa2u_hooks.cpp
+    src/doa4_doa2u_copies.cpp
+    src/doa4_doa2u_select.cpp
+    src/doa4_doa2u_eyes.cpp
+    # The DOA2U one-pick import's child-process runner (one-pick plan Task 3, doa4_doa2u_import_runner.cpp).
+    src/doa4_doa2u_import_runner.cpp
+    # Its disc extract and the swap at start (one-pick plan Task 4, doa4_doa2u_import_disc.cpp, doa4_doa2u_import_swap.cpp).
+    src/doa4_doa2u_import_disc.cpp
+    src/doa4_doa2u_import_swap.cpp
+    # Its screen logic and ImGui view (one-pick plan Task 5a, doa4_doa2u_import_flow.cpp, doa4_doa2u_import_view.cpp).
+    src/doa4_doa2u_import_flow.cpp
+    src/doa4_doa2u_import_view.cpp
     src/net/np_core.cpp
     src/net/np_trace.cpp
     src/net/np_exec.cpp

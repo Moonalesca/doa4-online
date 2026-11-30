@@ -1451,6 +1451,75 @@ static void TestMarkAppliedTables() {
   }
 }
 
+// Task 10 (L34): the marks over a GROWN chrone.afs with the second file table installed. Three library rows appended to
+// Kasumi (charId 5, 31 retail records: models 31, 32, 33) name files 1640 + 4k + j; the second table (installed through
+// the real file_rows lookup, not the test-side reading above, which ignores it) puts file 1640 + i at chrone entry 73 + i.
+// Every retail entry is data, so only an appended entry can mark. k = 0 holds bytes (not marked); k = 1 is unheld (null
+// appended entries, served as the 16-byte placeholder: marked); k = 2 holds 16 bytes of 0x77 (a placeholder: marked).
+// Without the second table files 1640 and up have no location and nothing is marked (the control).
+static void TestMarkAppendedEntries() {
+  World w;
+  FakeGuest g;
+  WriteSlotArchives(w, {});  // 73 / 128 / 188 entries, every one data
+  uint32_t next_block = 0x40000000;
+  const auto alloc = [&](uint32_t size) {
+    const uint32_t block = next_block;
+    next_block += (size + 31) / 32 * 32;
+    return block;
+  };
+  std::vector<doa4::costumes::Extra> rows;
+  for (uint16_t k = 0; k < 3; ++k) {
+    const uint16_t f = uint16_t(1640 + 4 * k);
+    rows.push_back({5, f, uint16_t(f + 1), -1, "lib" + std::to_string(k), uint16_t(f + 2), uint16_t(f + 3)});
+  }
+  const doa4::costumes::ApplyResult applied = doa4::costumes::Apply(g.guest, alloc, rows, {});
+  CHECK(applied.applied.size() == 3 && applied.errors.empty() && applied.guard.records[5] == 34);  // models 31-33
+  std::vector<doa4::afs::Appended> appended(12);
+  for (uint32_t j = 0; j < 4; ++j) appended[j].data = Bytes(Content(int(40 + j), 3000));         // k = 0: held
+  for (uint32_t j = 8; j < 12; ++j) appended[j].data = Bytes(std::vector<uint8_t>(16, kFiller));  // k = 2: 0x77 x 16
+  std::string error;
+  const auto original = doa4::afs::FileSource::Open(w.game / "chrone.afs");
+  const std::shared_ptr<const doa4::afs::Overlay> grown =
+      original ? doa4::afs::Overlay::Build(original, {}, std::move(appended), &error) : nullptr;
+  CHECK(grown != nullptr && error.empty() && grown->entry_count() == 85);
+  const uint32_t table = 0x50000000;
+  for (uint32_t i = 0; i < 12; ++i) {
+    const std::vector<uint8_t> row = doa4::file_rows::RowBytes(3, uint16_t(73 + i));
+    for (uint32_t b = 0; b < 4; ++b) g.guest.write(table + 4 * i + b, row[b]);
+  }
+  const Overlays overlays = {{"chrone.afs", grown}};
+  {
+    doa4::file_rows::Install({table, 12});
+    doa4::costumes::GuardState state = applied.guard;
+    CHECK(MarkEmptySlots(&state, g.guest, w.game, overlays).empty());
+    CHECK((MarksOf(state) == Marks{{5, 32}, {5, 33}}));
+    CHECK(!state.empty_slot[5].contains(31));  // the held costume's entries hold bytes
+  }
+  {
+    doa4::file_rows::Install({});  // the control: no second table, no location for 1640 and up
+    doa4::costumes::GuardState state = applied.guard;
+    CHECK(MarkEmptySlots(&state, g.guest, w.game, overlays).empty());
+    CHECK(MarksOf(state).empty());
+  }
+  doa4::file_rows::Install({});
+}
+
+// ClassifySlot (exposed for the costume library's heads predicate, ruling C36): an empty slot, 16 bytes of data, an
+// entry of another size, on an archive as on disk.
+static void TestClassifySlotExposed() {
+  World w;
+  Write(w.game / "chrone.afs", SlotArchive(4, {1}, {2}));
+  PokeEntry(w.game / "chrone.afs", 2, 0, 0x00);
+  const auto source = doa4::afs::FileSource::Open(w.game / "chrone.afs");
+  std::string why;
+  const std::optional<doa4::afs::Toc> toc = source ? doa4::afs::ReadToc(*source, &why) : std::nullopt;
+  CHECK(toc.has_value());
+  if (!toc) return;
+  CHECK(ClassifySlot(*source, *toc, 1) == Slot::kEmpty);
+  CHECK(ClassifySlot(*source, *toc, 2) == Slot::kHoldsData);
+  CHECK(ClassifySlot(*source, *toc, 0) == Slot::kWrongSize);
+}
+
 // The 34 picks' body pairs: file numbers, and where the image's file table puts them (archive
 // and the .tpr's entry; the .cat is the next entry). From the slot strings in
 // the author's picks catalogue (a JSON file, not in this repository); numbers only, no game bytes.
@@ -2028,6 +2097,8 @@ int main() {
     TestMarkUnreadableArchive();
     TestMarkClearsOldMarks();
     TestMarkAppliedTables();
+    TestMarkAppendedEntries();
+    TestClassifySlotExposed();
     TestRealGameFolder();
     TestSessionFilesAndGuard();
   } else if (doa4_test::ReportNoImage("suits: the sections on the image's costume tables", why)) {
