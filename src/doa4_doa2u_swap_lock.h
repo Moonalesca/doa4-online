@@ -5,11 +5,14 @@
 // chain+80..96, copies the alternate record over them, calls the writer and restores them. CopyOf_sub_82338668 does the
 // same swap. Two passes of sub_823391D0 for one model run on different pool threads at once; a save taken inside the
 // other pass's swap window restores the alternate as the "original" and the chain stays on the alternate (the flicker).
-// The wrappers of sub_823391D0 and sub_82338668 (doa4_doa2u_hooks.cpp) hold this lock around the whole call.
+// The wrappers of sub_823391D0 and sub_82338668 (doa4_doa2u_hooks.cpp) hold this lock for the body (sub_823391D0's
+// also for its stuck check and the after-check probe) and release it before Record / RecordReset (R13: no log I/O
+// under the stripes).
 //
 // A striped table of 16 recursive timed mutexes keyed by the chain owner (chain+104). A call takes the distinct stripes
 // of all its chains' owners in ascending order. Each stripe is tried once, then waited for up to kTimeout; on a timeout
-// every stripe taken is released and the caller runs the original unlocked (stand down, counted and logged once).
+// every stripe taken is released and the caller runs the original unlocked (stand down, counted and warned once: Record
+// for sub_823391D0, RecordReset for sub_82338668).
 // DOA4_D2U_SWAPLOCK=off runs unlocked (the before-half in the same build). Counters are logged on the first call and
 // every 3600th.
 #pragma once
@@ -37,8 +40,12 @@ bool Enabled();
 
 // Takes the given stripes in the given order: try_lock first (a failure sets contended), then try_lock_for(timeout);
 // if that fails too, every stripe already taken is released (reverse order) and locked() is false. The destructor
-// releases what is held, in reverse order. An empty list is locked(). A destructor on another thread than the
-// constructor's counts `migrated` (pool workers are OS threads, so this stays 0) and still releases.
+// releases what is held, in reverse order. An empty list is locked(). A destructor on another OS thread than the
+// constructor's counts `migrated` and still releases. `migrated` sees only a guard released on another OS thread; it
+// cannot see a guest fiber switch inside the region on the same thread (DOA4 runs guest fibers as Win32 fibers on
+// shared host threads, doa4_app_hooks.cpp). With a recursive mutex, a second fiber on that thread would pass the
+// stripe without a sign. The direct-call census found no fiber switch reachable from the body (review M1); a chain
+// left on its alternate would still show in `stuck`.
 class Guard {
  public:
   Guard(const std::vector<int>& stripes, std::chrono::milliseconds timeout);
@@ -62,11 +69,24 @@ std::recursive_timed_mutex& StripeMutexForTest(int stripe);
 bool StuckOnAlternate(uint32_t alt_record, uint32_t main_pattern, uint32_t alt_pattern);
 
 struct Counts {
-  uint64_t calls, contended, timeouts, stuck, checked, migrated;
+  uint64_t calls, contended, timeouts, stuck, checked, migrated;  // sub_823391D0's wrapper (Record)
+  uint64_t reset_calls, reset_contended, reset_timeouts;          // sub_82338668's wrapper (RecordReset)
 };
 Counts Snapshot();
-// Adds one call and the given values; logs "DOA2U swap lock: calls=..." on the first call and every 3600th, and one
-// warning the first time timeouts, stuck or migrated becomes non-zero.
+// The sub_823391D0 wrapper's, called after its guard is released: adds one call and the given values; logs
+// "DOA2U swap lock: calls=... enabled=... reset_calls=... reset_contended=... reset_timeouts=..." on the first call and
+// every 3600th, and one warning (same fields) the first time timeouts, stuck or migrated becomes non-zero.
 void Record(bool contended, bool timed_out, uint64_t stuck, uint64_t checked);
+// The sub_82338668 wrapper's, called after its guard is released (also when the switch is off: both flags false): adds
+// one reset call and the two flags; never touches `calls`; no INFO line; one warning (Record's fields) the first time
+// reset_timeouts becomes non-zero.
+void RecordReset(bool contended, bool timed_out);
+
+// Host-test seam: the sub_823391D0 wrapper calls RunAfterCheckProbe right after its stuck loop, before the guard is
+// released, with that call's stuck and checked; it calls the probe set here, if any (null by default, never set in the
+// game).
+using AfterCheckProbe = void (*)(uint64_t stuck, uint64_t checked);
+void SetAfterCheckProbeForTest(AfterCheckProbe probe);
+void RunAfterCheckProbe(uint64_t stuck, uint64_t checked);
 
 }  // namespace doa4::doa2u_swap_lock

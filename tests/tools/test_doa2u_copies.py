@@ -10,7 +10,7 @@ in all.
 
 src/doa4_doa2u_hooks.cpp holds the 14 REX_HOOK_RAW wrappers (7 entry/exit wrappers around the generated body, 7 that
 call the copies). Each one's statements are pinned; the first is the inert guard (no package loaded: the generated body
-runs and nothing else). sub_82338668's also holds fix 2b's per-model swap lock around its copy (LOCKED below). Each
+runs and nothing else). sub_82338668's also holds fix 2b's per-model swap lock for its copy (LOCKED and LOCKED_AFTER below). Each
 target is hooked once in src/. The same file also holds Task 7's three select-screen hooks (sub_82525200, sub_82525848,
 sub_82526B78), Task 8's two reset hooks (sub_825249A0, sub_82524D78), Task 9's eye writer exit (sub_8241D7F0) and fix
 2b's swap lock wrapper of sub_823391D0 (DOA4 Online's own); not the patch's, not pinned here:
@@ -98,13 +98,23 @@ WRAPPED = {
 }
 
 
-# fix 2b flicker (progress.md R12): sub_82338668's wrapper reads the chain's owner (+104) and holds its stripe of the
-# per-model swap lock (src/doa4_doa2u_swap_lock.h) around the copy, unless DOA4_D2U_SWAPLOCK=off.
+# fix 2b flicker (progress.md R12, R13): sub_82338668's wrapper reads the chain's owner (+104) and holds its stripe of
+# the per-model swap lock (src/doa4_doa2u_swap_lock.h) for the copy, unless DOA4_D2U_SWAPLOCK=off (LOCKED); after the
+# copy it reads the guard's flags, releases the stripe and then counts the call with RecordReset (LOCKED_AFTER).
 LOCKED = {
     "sub_82338668": [
         "const uint32_t owner = REX_LOAD_U32(ctx.r3.u32 + 104);",
+        "const bool enabled = swap_lock::Enabled();",
         "std::optional<swap_lock::Guard> guard;",
-        "if (swap_lock::Enabled()) guard.emplace(swap_lock::StripesFor(&owner, 1), swap_lock::kTimeout);",
+        "if (enabled) guard.emplace(swap_lock::StripesFor(&owner, 1), swap_lock::kTimeout);",
+    ],
+}
+LOCKED_AFTER = {
+    "sub_82338668": [
+        "const bool contended = enabled && guard->contended();",
+        "const bool timed_out = enabled && !guard->locked();",
+        "guard.reset();",
+        "swap_lock::RecordReset(contended, timed_out);",
     ],
 }
 
@@ -112,7 +122,8 @@ LOCKED = {
 def hook_statements(name):
     if name in WRAPPED:
         return [guard(name)] + WRAPPED[name] + [f"__imp__{name}(ctx, base);"]
-    return [guard(name)] + LOCKED.get(name, []) + [f"doa4::doa2u_copy::CopyOf_{name}(ctx, base);"]
+    return ([guard(name)] + LOCKED.get(name, []) + [f"doa4::doa2u_copy::CopyOf_{name}(ctx, base);"]
+            + LOCKED_AFTER.get(name, []))
 
 
 TARGETS = sorted(list(COPIED) + list(WRAPPED))

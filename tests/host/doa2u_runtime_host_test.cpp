@@ -637,7 +637,9 @@ void EyeWriterStandIn(uint8_t* base, uint32_t p, uint32_t s) {
 // ---- fix 2b flicker: the per-model swap lock (src/doa4_doa2u_swap_lock.h, progress.md R12) ------------------------
 // The stand-ins of sub_823391D0's body and of CopyOf_sub_82338668 probe the stripe mutexes WHILE they run, from another
 // thread (a recursive mutex held by this thread refuses another thread's try_lock), only while g_probe.on is set.
-// Not pinned by this probe: that the guard is still held after the body (during the stuck check and Record).
+// The guard is held for the body, the stuck check and the after-check probe, and released before Record/RecordReset
+// (R13). That it is still held after the stuck check is pinned by the after-check probe (AfterCheckProbe, case
+// swap_lock_hook_wiring); that Record/RecordReset run after the release is not pinned.
 
 namespace sl = doa4::doa2u_swap_lock;
 
@@ -2055,15 +2057,44 @@ constexpr uint32_t kMainPattern = 0x0000A0A1;
 
 bool CountsEqual(const sl::Counts& a, const sl::Counts& b) {
   return a.calls == b.calls && a.contended == b.contended && a.timeouts == b.timeouts && a.stuck == b.stuck &&
-         a.checked == b.checked && a.migrated == b.migrated;
+         a.checked == b.checked && a.migrated == b.migrated && a.reset_calls == b.reset_calls &&
+         a.reset_contended == b.reset_contended && a.reset_timeouts == b.reset_timeouts;
 }
 
 void PrintDelta(const char* what, const sl::Counts& a, const sl::Counts& b) {
-  std::printf("  %s: calls+%llu contended+%llu timeouts+%llu stuck+%llu checked+%llu migrated+%llu\n", what,
-              (unsigned long long)(b.calls - a.calls), (unsigned long long)(b.contended - a.contended),
+  std::printf("  %s: calls+%llu contended+%llu timeouts+%llu stuck+%llu checked+%llu migrated+%llu reset_calls+%llu "
+              "reset_contended+%llu reset_timeouts+%llu\n",
+              what, (unsigned long long)(b.calls - a.calls), (unsigned long long)(b.contended - a.contended),
               (unsigned long long)(b.timeouts - a.timeouts), (unsigned long long)(b.stuck - a.stuck),
-              (unsigned long long)(b.checked - a.checked), (unsigned long long)(b.migrated - a.migrated));
+              (unsigned long long)(b.checked - a.checked), (unsigned long long)(b.migrated - a.migrated),
+              (unsigned long long)(b.reset_calls - a.reset_calls),
+              (unsigned long long)(b.reset_contended - a.reset_contended),
+              (unsigned long long)(b.reset_timeouts - a.reset_timeouts));
   std::fflush(stdout);
+}
+
+// Log lines holding both needles (CountLines is one needle).
+int CountLines2(const std::string& a, const std::string& b) {
+  int n = 0;
+  for (const auto& line : doa4_test_log::Lines())
+    if (line.find(a) != std::string::npos && line.find(b) != std::string::npos) ++n;
+  return n;
+}
+
+// R13 (M4): the after-check probe, called by the sub_823391D0 wrapper after its stuck loop and before it releases the
+// guard. It checks from another thread which stripes are still held and records the call's stuck and checked values.
+struct AfterCheck {
+  int calls = 0;
+  bool held14 = false, held5 = false;
+  uint64_t stuck = 0, checked = 0;
+} g_after;
+
+void AfterCheckProbe(uint64_t stuck, uint64_t checked) {
+  ++g_after.calls;
+  g_after.held14 = !FreeElsewhere(14);
+  g_after.held5 = !FreeElsewhere(5);
+  g_after.stuck = stuck;
+  g_after.checked = checked;
 }
 
 // Two chains (stride 112): chain 0 owned by kOwnerA with an alternate record whose word 0 equals chain 0's +80 (stuck)
@@ -2197,11 +2228,24 @@ void CaseSwapLockHookWiring() {
   BuildSwapChains();
   // 1. Uncontended: stripes 14 and 5 held by the wrapper while the body runs, stripe 4 not.
   ArmProbe({14, 5}, {4});
+  g_after = AfterCheck{};
+  sl::SetAfterCheckProbeForTest(AfterCheckProbe);  // part 1 only: part 2's stand-down runs with the stripes free
   const sl::Counts before = sl::Snapshot();
   const auto e = Drive(sub_823391D0, kSwapChains, 2, 0x5005);
   const sl::Counts after = sl::Snapshot();
+  sl::SetAfterCheckProbeForTest(nullptr);
   g_probe.on = false;
   PrintDelta("wiring", before, after);
+  std::printf("  after-check probe: calls %d held14 %d held5 %d stuck %llu checked %llu\n", g_after.calls,
+              int(g_after.held14), int(g_after.held5), (unsigned long long)g_after.stuck,
+              (unsigned long long)g_after.checked);
+  // R13 (M4): the stuck check runs under the guard: the probe after the stuck loop sees both stripes still held, with
+  // this call's stuck and checked (NOT stripes free: the release moved before the loop; NOT 0/0: the probe moved before
+  // the loop).
+  CHECK(g_after.calls == 1);
+  CHECK(g_after.held14 && g_after.held5);
+  CHECK(g_after.stuck == 1);
+  CHECK(g_after.checked == 1);
   if (!Is(e, {{"imp sub_823391D0", kSwapChains}})) Print("sub_823391D0", e);
   CHECK(Is(e, {{"imp sub_823391D0", kSwapChains}}));
   CHECK(g_probe.calls == 1);
@@ -2218,6 +2262,10 @@ void CaseSwapLockHookWiring() {
   // The first call's counter line (INFO; the first stuck chain also logs one WARN line with the same fields).
   CHECK(CountLines("INFO DOA2U swap lock: calls=1 ") == 1);
   CHECK(CountLines("WARN DOA2U swap lock: calls=1 ") == 1);
+  // R13 (M2): both lines (Record's INFO and Record's WARN formats) carry the reset step's three fields, appended after
+  // enabled= (no reset call in this case yet).
+  CHECK(CountLines2("INFO DOA2U swap lock: calls=1 ", " reset_calls=0 reset_contended=0 reset_timeouts=0") == 1);
+  CHECK(CountLines2("WARN DOA2U swap lock: calls=1 ", " reset_calls=0 reset_contended=0 reset_timeouts=0") == 1);
   // 2. Stripe 14 held by another thread for the whole call: the wrapper takes 5, waits kTimeout on 14, gives 5 back and
   //    runs the body unlocked (stand down).
   {
@@ -2261,7 +2309,7 @@ void CaseSwapLockHookInactive() {
   CHECK(CountsEqual(before, after));
 }
 
-// Counts outside 1..256: the body alone, no stripe, nothing counted.
+// Counts outside 1..256: the body alone, no stripe, nothing counted; count 256 (the edge) is locked and counted.
 void CaseSwapLockHookBounds() {
   InstallOnePackage("swapbounds");
   BuildSwapChains();
@@ -2278,6 +2326,26 @@ void CaseSwapLockHookBounds() {
     CHECK(g_probe.ok);
     CHECK(after.calls - before.calls == 0);
   }
+  // R13 (M4): count 256, the largest accepted (NOT refused as by `count >= 256`): 256 chains (0x00580000..0x00587000,
+  // below kStack), every owner kOwnerB (stripe 5), every +100 = 0 (BuildSwapChains left chain 0's +100 = kSwapAlt, so
+  // every chain is rewritten here). Locked on stripe 5 while the body runs; counted, no chain checked.
+  for (uint32_t i = 0; i < 256; ++i) {
+    const uint32_t chain = kSwapChains + i * kSwapStride;
+    for (uint32_t k = 0; k < kSwapStride; k += 4) Put32(chain + k, 0);
+    Put32(chain + 104, kOwnerB);
+  }
+  ArmProbe({5}, {});
+  const sl::Counts before = sl::Snapshot();
+  const auto e = Drive(sub_823391D0, kSwapChains, 256, 0x5005);
+  const sl::Counts after = sl::Snapshot();
+  g_probe.on = false;
+  std::printf("  count 256:");
+  PrintDelta("bounds", before, after);
+  CHECK(Is(e, {{"imp sub_823391D0", kSwapChains}}));
+  CHECK(g_probe.calls == 1);
+  CHECK(g_probe.ok);
+  CHECK(after.calls - before.calls == 1);
+  CHECK(after.checked - before.checked == 0);
 }
 
 // DOA4_D2U_SWAPLOCK=off (set before the first wrapper call in this process): counted and checked, never locked.
@@ -2303,6 +2371,22 @@ void CaseSwapLockSwitchOff() {
   CHECK(after.checked - before.checked == 1);
   CHECK(after.contended - before.contended == 0);
   CHECK(after.timeouts - before.timeouts == 0);
+  // R13 (M2): the reset wrapper under the switch: unlocked (the chain at kSwapChains + kSwapStride is kOwnerB, stripe
+  // 5; the one at kSwapChains is kOwnerA, stripe 14, so both are probed free), and still counted by RecordReset with
+  // both flags false.
+  ArmProbe({}, {14, 5});
+  const sl::Counts b2 = sl::Snapshot();
+  const auto e2 = Drive(sub_82338668, kSwapChains + kSwapStride, 0x6004, 0x6005);
+  const sl::Counts a2 = sl::Snapshot();
+  g_probe.on = false;
+  PrintDelta("switch off reset", b2, a2);
+  CHECK(Is(e2, {{"copy sub_82338668", kSwapChains + kSwapStride}}));
+  CHECK(g_probe.calls == 1);
+  CHECK(g_probe.ok);
+  CHECK(a2.reset_calls - b2.reset_calls == 1);
+  CHECK(a2.reset_contended - b2.reset_contended == 0);
+  CHECK(a2.reset_timeouts - b2.reset_timeouts == 0);
+  CHECK(a2.calls - b2.calls == 0);
 }
 
 // sub_82338668 (the reset step): the chain's owner stripe is held while the copy runs, and free afterwards.
@@ -2319,7 +2403,74 @@ void CaseSwapLockHookWiringReset() {
   CHECK(g_probe.calls == 1);
   CHECK(g_probe.ok);
   CHECK(FreeElsewhere(5));
-  CHECK(after.calls - before.calls == 0);  // no Record here
+  CHECK(after.calls - before.calls == 0);  // RecordReset here, never Record (case swap_lock_reset_counts)
+}
+
+// R13 (M4): Guard takes its stripes in ascending order. Stripe 4 is held elsewhere; B's Guard({4, 5}) waits on 4 and
+// has not taken 5 yet (NOT reverse order, which takes 5 first and then waits on 4). After the release B gets both.
+void CaseSwapLockGuardOrder() {
+  using namespace std::chrono;
+  StripeHolder holder(4);
+  CHECK(holder.got());
+  std::atomic<bool> entering{false}, b_locked{false}, b_contended{false};
+  std::thread b([&] {
+    entering.store(true);
+    sl::Guard g({4, 5}, milliseconds(1000));
+    b_locked.store(g.locked());
+    b_contended.store(g.contended());
+  });
+  const auto give_up = steady_clock::now() + seconds(1);
+  while (!entering.load() && steady_clock::now() < give_up) std::this_thread::yield();
+  CHECK(entering.load());
+  std::this_thread::sleep_for(milliseconds(50));
+  CHECK(FreeElsewhere(5));
+  holder.Release();
+  b.join();  // bounded by B's own 1 s guard timeout
+  std::printf("  guard order: B locked %d contended %d\n", int(b_locked.load()), int(b_contended.load()));
+  CHECK(b_locked.load());
+  CHECK(b_contended.load());
+}
+
+// R13 (M2): the reset wrapper's calls, contention and stand-downs are counted (RecordReset), never in `calls`.
+void CaseSwapLockResetCounts() {
+  using namespace std::chrono;
+  InstallOnePackage("swapresetcounts");
+  for (uint32_t k = 0; k < kSwapStride; k += 4) Put32(kSwapChains + k, 0);
+  Put32(kSwapChains + 104, kOwnerB);  // stripe 5
+  // (a) A plain call: counted, no flag, no log line (RecordReset writes no INFO line, and no WARN without a timeout).
+  const sl::Counts b1 = sl::Snapshot();
+  const auto e1 = Drive(sub_82338668, kSwapChains, 0x6004, 0x6005);
+  const sl::Counts a1 = sl::Snapshot();
+  PrintDelta("reset", b1, a1);
+  CHECK(Is(e1, {{"copy sub_82338668", kSwapChains}}));
+  CHECK(a1.reset_calls - b1.reset_calls == 1);
+  CHECK(a1.reset_contended - b1.reset_contended == 0);
+  CHECK(a1.reset_timeouts - b1.reset_timeouts == 0);
+  CHECK(a1.calls - b1.calls == 0);
+  CHECK(CountLines("DOA2U swap lock:") == 0);
+  // (b) Stripe 5 held by another thread for the whole call: the wrapper waits kTimeout, stands down (the copy runs
+  //     unlocked) and counts a contended, timed-out reset call, with one warning.
+  {
+    StripeHolder holder(5);
+    CHECK(holder.got());
+    const sl::Counts b2 = sl::Snapshot();
+    const auto t0 = steady_clock::now();
+    const auto e2 = Drive(sub_82338668, kSwapChains, 0x6004, 0x6005);
+    const auto waited = duration_cast<milliseconds>(steady_clock::now() - t0).count();
+    const sl::Counts a2 = sl::Snapshot();
+    holder.Release();
+    PrintDelta("reset stand-down", b2, a2);
+    std::printf("  reset stand-down call took %lld ms\n", (long long)waited);
+    CHECK(Is(e2, {{"copy sub_82338668", kSwapChains}}));
+    CHECK(a2.reset_calls - b2.reset_calls == 1);
+    CHECK(a2.reset_contended - b2.reset_contended == 1);
+    CHECK(a2.reset_timeouts - b2.reset_timeouts == 1);
+    CHECK(a2.calls - b2.calls == 0);
+    CHECK(waited >= 90);
+  }
+  CHECK(CountLines2("WARN DOA2U swap lock:", "reset_timeouts=1") == 1);
+  CHECK(FreeElsewhere(5));
+  if (g_failures) DumpLog();
 }
 
 struct Case {
@@ -2378,6 +2529,8 @@ const Case kCases[] = {
     {"swap_lock_hook_bounds", CaseSwapLockHookBounds},
     {"swap_lock_switch_off", CaseSwapLockSwitchOff},
     {"swap_lock_hook_wiring_reset", CaseSwapLockHookWiringReset},
+    {"swap_lock_guard_order", CaseSwapLockGuardOrder},
+    {"swap_lock_reset_counts", CaseSwapLockResetCounts},
 };
 
 int RunCase(const std::string& name) {

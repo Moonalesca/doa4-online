@@ -16,12 +16,16 @@ namespace doa4::doa2u_swap_lock {
 namespace {
 
 std::array<std::recursive_timed_mutex, kStripes>& Stripes() {
-  static std::array<std::recursive_timed_mutex, kStripes> stripes;
-  return stripes;
+  // Never freed: a guest thread still inside a region at process exit, or a late caller, never meets a destroyed mutex.
+  static auto* const stripes = new std::array<std::recursive_timed_mutex, kStripes>();
+  return *stripes;
 }
 
 std::atomic<uint64_t> g_calls{0}, g_contended{0}, g_timeouts{0}, g_stuck{0}, g_checked{0}, g_migrated{0};
+std::atomic<uint64_t> g_reset_calls{0}, g_reset_contended{0}, g_reset_timeouts{0};
 std::atomic<bool> g_warned_timeouts{false}, g_warned_stuck{false}, g_warned_migrated{false};
+std::atomic<bool> g_warned_reset_timeouts{false};
+std::atomic<AfterCheckProbe> g_after_check_probe{nullptr};
 
 }  // namespace
 
@@ -76,8 +80,9 @@ bool StuckOnAlternate(uint32_t alt_record, uint32_t main_pattern, uint32_t alt_p
 }
 
 Counts Snapshot() {
-  return {g_calls.load(), g_contended.load(), g_timeouts.load(),
-          g_stuck.load(), g_checked.load(),   g_migrated.load()};
+  return {g_calls.load(),       g_contended.load(),       g_timeouts.load(),
+          g_stuck.load(),       g_checked.load(),         g_migrated.load(),
+          g_reset_calls.load(), g_reset_contended.load(), g_reset_timeouts.load()};
 }
 
 void Record(bool contended, bool timed_out, uint64_t stuck, uint64_t checked) {
@@ -89,14 +94,37 @@ void Record(bool contended, bool timed_out, uint64_t stuck, uint64_t checked) {
   const Counts c = Snapshot();
   const bool enabled = Enabled();
   if (calls == 1 || calls % 3600 == 0)
-    REXLOG_INFO("DOA2U swap lock: calls={} contended={} timeouts={} stuck={} checked={} migrated={} enabled={}", calls,
-                c.contended, c.timeouts, c.stuck, c.checked, c.migrated, enabled);
+    REXLOG_INFO("DOA2U swap lock: calls={} contended={} timeouts={} stuck={} checked={} migrated={} enabled={} "
+                "reset_calls={} reset_contended={} reset_timeouts={}",
+                calls, c.contended, c.timeouts, c.stuck, c.checked, c.migrated, enabled, c.reset_calls,
+                c.reset_contended, c.reset_timeouts);
   // One warning each, the first time timeouts, stuck or migrated is non-zero.
   for (auto [value, warned] : {std::pair{c.timeouts, &g_warned_timeouts}, std::pair{c.stuck, &g_warned_stuck},
                                std::pair{c.migrated, &g_warned_migrated}})
     if (value != 0 && !warned->exchange(true))
-      REXLOG_WARN("DOA2U swap lock: calls={} contended={} timeouts={} stuck={} checked={} migrated={} enabled={}",
-                  calls, c.contended, c.timeouts, c.stuck, c.checked, c.migrated, enabled);
+      REXLOG_WARN("DOA2U swap lock: calls={} contended={} timeouts={} stuck={} checked={} migrated={} enabled={} "
+                  "reset_calls={} reset_contended={} reset_timeouts={}",
+                  calls, c.contended, c.timeouts, c.stuck, c.checked, c.migrated, enabled, c.reset_calls,
+                  c.reset_contended, c.reset_timeouts);
+}
+
+void RecordReset(bool contended, bool timed_out) {
+  g_reset_calls.fetch_add(1);
+  if (contended) g_reset_contended.fetch_add(1);
+  if (timed_out) g_reset_timeouts.fetch_add(1);
+  const Counts c = Snapshot();
+  // One warning, the first time reset_timeouts is non-zero; no INFO line.
+  if (c.reset_timeouts != 0 && !g_warned_reset_timeouts.exchange(true))
+    REXLOG_WARN("DOA2U swap lock: calls={} contended={} timeouts={} stuck={} checked={} migrated={} enabled={} "
+                "reset_calls={} reset_contended={} reset_timeouts={}",
+                c.calls, c.contended, c.timeouts, c.stuck, c.checked, c.migrated, Enabled(), c.reset_calls,
+                c.reset_contended, c.reset_timeouts);
+}
+
+void SetAfterCheckProbeForTest(AfterCheckProbe probe) { g_after_check_probe.store(probe, std::memory_order_relaxed); }
+
+void RunAfterCheckProbe(uint64_t stuck, uint64_t checked) {
+  if (const AfterCheckProbe probe = g_after_check_probe.load(std::memory_order_relaxed)) probe(stuck, checked);
 }
 
 }  // namespace doa4::doa2u_swap_lock
