@@ -16,6 +16,10 @@ struct NativeHeadChain {
   std::vector<ChainConstraint> constraints;
   std::vector<ChainNode> before,after;
 };
+// Source head-chain output rule (fix 2b, D4): the main binding writes the head pattern (tag 0xfffe, object < 256)
+// with no extra normal program (descriptor +0x60). A filled alternate slot (+0x64) is accepted: DOA4's sub_823391D0
+// applies the alternate after the step; the hook never reads it.
+bool HeadChainOutputSupported(uint16_t pattern_tag,uint16_t object,uint32_t main_normal,[[maybe_unused]] uint32_t alternate);
 // Called only at the two maintained pre-loop insertion points. Environment
 // queries, source eligibility and native emission remain the caller's owners.
 NativeHeadChain EvaluateNativeHeadChain(PPCContext&,uint8_t* base,uint32_t descriptor,bool reset);

@@ -23,6 +23,7 @@
 
 #include "../../src/doa2u_bridge.h"
 #include "../../src/doa2u_guest_accessory.h"
+#include "../../src/doa2u_guest_chain.h"
 #include "../../src/doa2u_guest_material.h"
 #include "../../src/doa2u_material_shaders.h"
 #include "../../src/doa2u_runtime.h"
@@ -1874,6 +1875,18 @@ void CaseEyesExceptionCaught() {
   if (g_failures) DumpLog();
 }
 
+// Fix 2b (DESIGN D4): the source head-chain hook accepts a filled alternate slot (runtime descriptor +0x64), because
+// DOA4's own chain code applies the alternate binding after the hooked step; the main-binding normal-program refusal
+// (+0x60) stays. Arguments: (pattern tag, object, main normal, alternate). One check per row, so a FAIL line names it.
+void CaseHeadChainOutputRule() {
+  using doa4::doa2u::HeadChainOutputSupported;
+  CHECK(HeadChainOutputSupported(0xfffe, 3, 0, 0x1234) == true);   // a filled alternate is accepted
+  CHECK(HeadChainOutputSupported(0xfffe, 3, 0x10, 0) == false);    // a main normal program is still refused
+  CHECK(HeadChainOutputSupported(0xffff, 3, 0, 0) == false);       // a pattern tag other than 0xfffe is refused
+  CHECK(HeadChainOutputSupported(0xfffe, 256, 0, 0) == false);     // object 256 is past the bound
+  CHECK(HeadChainOutputSupported(0xfffe, 255, 0, 0) == true);      // object 255 is the last accepted
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -1920,6 +1933,7 @@ const Case kCases[] = {
     {"bad_eyes_file_refuses_package", CaseBadEyesFileRefusesPackage},
     {"same_model_different_eyes_refused", CaseSameModelDifferentEyesRefused},
     {"eyes_exception_caught", CaseEyesExceptionCaught},
+    {"head_chain_output_rule", CaseHeadChainOutputRule},
 };
 
 int RunCase(const std::string& name) {
