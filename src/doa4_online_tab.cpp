@@ -33,6 +33,9 @@ constexpr const char* kNoticeLabel = "Tell me about new versions at start-up";
 // Real online Task 17 (R171): the player name field's texts.
 constexpr const char* kNameLabel = "Player name";
 constexpr const char* kNameNextStart = "A new name is used from the next start.";
+// One slider sets the Manual delay of both online modes (Task 5c), so their two ranges are one.
+static_assert(rpo::delay::kMinFrames == np::rules::kManualDelayMin && rpo::delay::kMaxFrames == np::rules::kManualDelayMax,
+              "the DOA ONLINE Manual range and DOA4 Online's must be the same 2-8");
 
 // Steady-clock milliseconds, as doa4_net_overlay.cpp NowMs (the name field's result text, R172).
 uint64_t NowMs() {
@@ -188,7 +191,12 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
   }
   ImGui::BeginDisabled(automatic);
   ImGui::SetNextItemWidth(display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()));
-  if (ImGui::SliderInt("frames", &frames, 1, 8)) {
+  // Task 5c (the user's word 2026-11-30: Manual is 2-8 in both modes): a value outside 2-8 (the command line or the
+  // environment can still set one) shows as its clamp and is saved only when the slider changes it; AlwaysClamp keeps a
+  // Ctrl+Click typed value inside 2-8 too.
+  frames = std::clamp(frames, np::rules::kManualDelayMin, np::rules::kManualDelayMax);
+  if (ImGui::SliderInt("frames", &frames, np::rules::kManualDelayMin, np::rules::kManualDelayMax, "%d",
+                       ImGuiSliderFlags_AlwaysClamp)) {
     if (save_then_set("netplay_delay", std::to_string(frames), false)) changed = true;
   }
   ImGui::EndDisabled();

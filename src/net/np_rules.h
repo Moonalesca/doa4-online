@@ -76,6 +76,9 @@ std::string HostWaitingHint(uint16_t port);
 // floor((rtt*2997 + 199999) / 100000) (9 at 266, 10 from 267, so retail's own 10 at 266 is a jump); then clamped 1..8,
 // which makes everything from 234 ms up 8. Here: < 0 (no measurement) -> 10; 0..33 -> 2; else the formula; clamped.
 int DelayFromRtt(int rtt_ms);
+// The Manual input delay range of both online modes (DOA4 Online and DOA ONLINE rooms; the user's word 2026-11-30).
+inline constexpr int kManualDelayMin = 2;
+inline constexpr int kManualDelayMax = 8;
 // frames_ahead = gekko_frames_ahead() as GekkoNet gives it (averaged over 26 frames and already halved, backend.cpp:
 // 1545-1562; controller ruling F5): 0 below 1.0, else min(1000, lround(frames_ahead * 16667 / 60)) - that frame
 // count spread over 60 frames

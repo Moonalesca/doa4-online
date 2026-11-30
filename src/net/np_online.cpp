@@ -711,7 +711,7 @@ wire::Hello Lobby::Impl::OwnHello(uint32_t session_token) const {
   h.files = session ? "" : files_text;
   h.suits = session ? "" : p.suits;
   h.delay_auto = delay_auto ? 1 : 0;
-  h.delay_frames = uint8_t(std::clamp(delay_manual, 1, 8));
+  h.delay_frames = uint8_t(std::clamp(delay_manual, rules::kManualDelayMin, rules::kManualDelayMax));
   h.session_token = session_token;
   return h;
 }
@@ -1004,7 +1004,8 @@ void Lobby::Impl::HandleHello(const rules::Endpoint& from, const wire::Packet& p
     w.session_token = token;
     w.suits = p.suits;
     Log("[doa4][NET] joiner connected: release " + peer_release + ", delay preference " +
-        (hl.delay_auto ? std::string("auto") : std::to_string(std::clamp(int(hl.delay_frames), 1, 8))));  // carry 2a: clamped
+        (hl.delay_auto ? std::string("auto")
+                       : std::to_string(std::clamp(int(hl.delay_frames), rules::kManualDelayMin, rules::kManualDelayMax))));  // carry 2a: clamped
     ReplyWelcome(from, w, trigger, now, false);
     return;
   }
@@ -1402,7 +1403,7 @@ void Lobby::Impl::Apply(const Command& c, uint32_t now) {
       return;
     case Cmd::kDelay:
       delay_auto = c.flag;
-      if (!c.flag) delay_manual = std::clamp(c.n, 1, 8);
+      if (!c.flag) delay_manual = std::clamp(c.n, rules::kManualDelayMin, rules::kManualDelayMax);
       return;
     case Cmd::kLeave:
       if (!session) return;

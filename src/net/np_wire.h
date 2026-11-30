@@ -57,7 +57,7 @@ struct Hello {  // joiner -> host (lobby), and both ways in a session process
   std::string release;         // DOA4_RELEASE_TAG ("dev" for local builds)
   std::string files;           // np_files text: "group=hash16\n" lines, sorted
   uint8_t delay_auto = 1;
-  uint8_t delay_frames = 2;    // the manual value (1..8)
+  uint8_t delay_frames = 2;    // the manual value (2..8)
   uint32_t session_token = 0;  // 0 in the lobby; the hand-off's token in a session process
   std::string suits;           // the import's checksum text (suits::ImportChecksum), "" without an import; in a session
                                // process "", like files. A difference is never a refusal (rules::SuitSessionOf).

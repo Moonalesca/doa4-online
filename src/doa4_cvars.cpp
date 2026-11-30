@@ -77,8 +77,8 @@ REXCVAR_DEFINE_UINT32(netplay_port, 7200, "DOA4",
 REXCVAR_DEFINE_BOOL(netplay_delay_auto, true, "DOA4",
                     "Online play: input delay from the measured ping");
 REXCVAR_DEFINE_INT32(netplay_delay, 2, "DOA4",
-                     "Online play: input delay in frames when not automatic (1-8)")
-    .range(1, 8);
+                     "Online play: input delay in frames when not automatic (2-8)")
+    .range(2, 8);
 REXCVAR_DEFINE_STRING(netplay_last_join, "", "DOA4",
                       "Online play: the last code joined");
 // Lockstep port B3 (design section 4): the order of the game's job workers in a session this PC hosts. Read once by the host's lobby
