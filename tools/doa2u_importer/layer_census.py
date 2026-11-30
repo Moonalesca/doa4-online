@@ -116,8 +116,9 @@ def _chain_named(d, ph, row, at, i):
 
 
 def _named(d, ph, r):
-    """[(how, [objects])] every object field the editor's converter writes into a directory row of this tag (engine
-    writers under np_runs/d2u2lk/M/engine_src); None for a tag this census does not read. Raises _Unreadable."""
+    """[(how, [objects])] every object field the editor's converter writes into a directory row of this tag (the
+    writers inside the character editor's engine.zip, e.g. doa2u_accessory_writer.py:72); None for a tag this census
+    does not read. Raises _Unreadable."""
     at, tag, i = ph + r["offset"], r["tag"], r["index"]
     if tag == 0:     # knock-off: '>H' at +50 (doa2u_accessory_writer.py:72)
         return [("knock-off row %d" % i, [r["object"]])]

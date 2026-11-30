@@ -3604,6 +3604,20 @@ class LayerCensusTests(TempCase):
         for asset in ("zac01", "zac05"):
             self.assertTrue([k for k in table["kept"] if k["asset"] == asset], asset)
 
+    # final review F2: the shipped table is tied to the library_version it shipped with. An installed library is
+    # re-made only when library_version moves, so a regenerated table without a bump would leave old libraries with
+    # the old cuts. The sha256 is over the file's bytes with CR bytes removed (an autocrlf checkout = the LF blob).
+    LAYER_CUTS_PIN = ("fcb01ffd52a9da08cd491bebfd1385c23db39679a51723fb80f313a91f00b85e", 2)
+
+    def test_shipped_table_pinned_to_library_version(self):
+        with open(os.path.join(PACKAGE_DIR, "data", "layer_cuts.json"), "rb") as f:
+            data = f.read().replace(bytes([13]), b"")
+        with open(os.path.join(PACKAGE_DIR, "data", "version.json"), encoding="utf-8") as f:
+            library_version = json.load(f)["library_version"]
+        self.assertEqual((_sha256_of(data), library_version), self.LAYER_CUTS_PIN,
+                         "data/layer_cuts.json changed: bump library_version in data/version.json and update this "
+                         "pin (players must re-import to get the new cuts)")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
