@@ -61,16 +61,19 @@ inline constexpr uint32_t kModeMask = 0x80000001;
 // The marker: "F1" in the high half, N in the low half.
 inline constexpr uint32_t kMarkTag = 0x46310000;
 inline constexpr uint32_t kMarkTagMask = 0xFFFF0000;
-inline constexpr int kMinFrames = 1;
+// The Manual range, 2-8 (the user's word 2026-11-30: delay 1 runs the game below real time in DOA ONLINE rooms; the
+// same range as DOA4 Online's, np::rules::kManualDelayMin/Max, which doa4_online_tab.cpp asserts equal).
+inline constexpr int kMinFrames = 2;
 inline constexpr int kMaxFrames = 8;
 inline constexpr uint32_t kMaxWords = 3;
 
-// kMarkTag | frames. Precondition: frames in 1-8 (the callers pass ManualFrames' value).
+// kMarkTag | frames. Precondition: frames in 2-8 (the callers pass ManualFrames' value).
 uint32_t Mark(int frames);
-// N when value is a marker (tag in the high half, 1-8 in the low half); else no value.
+// N when value is a marker (tag in the high half, 2-8 in the low half); else no value (so kMarkTag | 1 is no marker).
 std::optional<int> Unmark(uint32_t value);
 
-// The saved setting as frames: no value on Auto; else frames clamped to 1-8 (a hand-edited netplay_delay).
+// The saved setting as frames: no value on Auto; else frames clamped to 2-8 (a hand-edited netplay_delay; a saved 1
+// plays as 2).
 std::optional<int> ManualFrames(bool automatic, int32_t frames);
 // What the ready hook writes into +14616: Mark(*manual) only when online, room host and Manual; else no value (write
 // nothing).

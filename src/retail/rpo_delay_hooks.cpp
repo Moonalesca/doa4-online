@@ -23,7 +23,7 @@
 // - sub_824308A0, the ready message's receive (fact 1; V10): log only, one line per ready phase with its host thread,
 //   so pair (a) can show it runs on the ready loop's thread (fact 3a). It never writes.
 //
-// Never 0: a wish of 0 is never written, except when RestoreAfter puts back the value the game itself held; N is 1-8
+// Never 0: a wish of 0 is never written, except when RestoreAfter puts back the value the game itself held; N is 2-8
 // (ManualFrames clamps). Never +14612 / +14604: the game's max and its start message write the match delay; these hooks
 // only read +14612.
 //

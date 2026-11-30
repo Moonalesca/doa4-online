@@ -2,14 +2,16 @@
 // rooms). Built and run by run_rpo_delay_test.bat. Pure: no file, no socket, no thread.
 //
 // The groups are the plan's Step 1 list, each row a CHECK, with fixtures on which the likeliest wrong version differs:
-// - MarkRoundTrip / UnmarkRefuses: a marker is kMarkTag | N for N in 1-8; every game wish (0-10), another tag, the tag
-//   with low half 0, 9 or 0xFFFF and a value with only the low bits of the tag are refused;
-// - ManualFramesClamps (Review Focus 2): a hand-edited netplay_delay of 0, -5, 9 or 99 is clamped to 1-8;
+// - MarkRoundTrip / UnmarkRefuses: a marker is kMarkTag | N for N in 2-8 (Task 5c: the user's 2-8, 2026-11-30); every
+//   game wish (0-10), another tag, the tag with low half 0, 1, 9 or 0xFFFF and a value with only the low bits of the tag
+//   are refused (the other-tag and no-tag rows carry a low half of 2, inside the range, so the tag is their one reason);
+// - ManualFramesClamps (Review Focus 2): a hand-edited netplay_delay of 1, 0, -5, 9 or 99 is clamped to 2-8 (a saved 1
+//   plays as 2); 2 and 8 stand;
 // - ReadyWishOnlyHostManualOnline: all 8 combinations; only online + room host + manual writes;
 // - WordCountClamps (Review Focus 3): min(count-1, 3), 0 for 0 or 1, 0xFFFFFFFF does not wrap;
 // - PlanLeadRules: rows (a)-(h) of the plan, plus (i) a non-host's own setting is ignored and (j) the own marker comes
 //   before a marked word (the branch order, which rows (a)-(h) leave open); (h) puts the mark in the LAST word of each
-//   length, so a loop that stops one word early is seen;
+//   length, so a loop that stops one word early is seen; (l) a word kMarkTag | 1 is no marker under 2-8;
 // - NeverZero, Constants, Alert, RestoreAfterKeepsNewerValue (Review Focus 4), Texts, Lines (controller ruling R-P1's
 //   ten strings, byte-equal), LastMatchStore (read before any note: the production initial value).
 
@@ -66,7 +68,7 @@ static void LastMatchStore() {
 }
 
 static void MarkRoundTrip() {
-  for (int n = 1; n <= 8; ++n) {
+  for (int n = 2; n <= 8; ++n) {
     CHECK(dl::Unmark(dl::Mark(n)) == std::optional<int>(n));
     CHECK(dl::Mark(n) != 0);
     CHECK(dl::Mark(n) > 10);
@@ -77,19 +79,21 @@ static void UnmarkRefuses() {
   for (uint32_t v = 0; v <= 10; ++v) CHECK(!dl::Unmark(v).has_value());  // every game wish, the reset's 3, the game's 0
   CHECK(!dl::Unmark(0xFFFFFFFFu).has_value());
   CHECK(!dl::Unmark(dl::kMarkTag).has_value());            // low half 0
+  CHECK(!dl::Unmark(dl::kMarkTag | 1u).has_value());       // low half 1: below 2-8 (Task 5c), no marker
   CHECK(!dl::Unmark(dl::kMarkTag | 9u).has_value());       // low half 9
   CHECK(!dl::Unmark(dl::kMarkTag | 0xFFFFu).has_value());  // low half 0xFFFF
-  CHECK(!dl::Unmark(0x46320001u).has_value());             // another tag
-  CHECK(!dl::Unmark(0x00010001u).has_value());             // no tag
+  CHECK(!dl::Unmark(0x46320002u).has_value());             // another tag (low half 2: in range)
+  CHECK(!dl::Unmark(0x00010002u).has_value());             // no tag (low half 2: in range)
 }
 
 static void ManualFramesClamps() {
   CHECK(!dl::ManualFrames(true, 4).has_value());
   CHECK(dl::ManualFrames(false, 4) == std::optional<int>(4));
-  CHECK(dl::ManualFrames(false, 1) == std::optional<int>(1));
+  CHECK(dl::ManualFrames(false, 1) == std::optional<int>(2));  // a saved 1 plays as 2 (Task 5c)
+  CHECK(dl::ManualFrames(false, 2) == std::optional<int>(2));
   CHECK(dl::ManualFrames(false, 8) == std::optional<int>(8));
-  CHECK(dl::ManualFrames(false, 0) == std::optional<int>(1));
-  CHECK(dl::ManualFrames(false, -5) == std::optional<int>(1));
+  CHECK(dl::ManualFrames(false, 0) == std::optional<int>(2));
+  CHECK(dl::ManualFrames(false, -5) == std::optional<int>(2));
   CHECK(dl::ManualFrames(false, 9) == std::optional<int>(8));
   CHECK(dl::ManualFrames(false, 99) == std::optional<int>(8));
 }
@@ -182,6 +186,11 @@ static void PlanLeadRules() {
     dl::LeadPlan p = Plan(true, true, 2, dl::Mark(5), {});
     CHECK(p.frames == std::optional<int>(2) && p.source == Source::kHostSelf && p.marked == 1);
   }
+  {  // (l) Task 5c: a word holding kMarkTag | 1 is no marker under 2-8: nothing is written, nothing counted
+    std::array<uint32_t, 1> w = {dl::kMarkTag | 1u};
+    dl::LeadPlan p = Plan(true, false, std::nullopt, 4, w);
+    CHECK(!p.frames.has_value() && p.source == Source::kNone && p.marked == 0);
+  }
 }
 
 static void NeverZero() {
@@ -189,10 +198,10 @@ static void NeverZero() {
   for (uint32_t v : g_wishes) {
     CHECK(v != 0);
     std::optional<int> n = dl::Unmark(v);
-    CHECK(n.has_value() && *n >= 1 && *n <= 8);
+    CHECK(n.has_value() && *n >= 2 && *n <= 8);
   }
   for (const std::optional<int>& f : g_plan_frames) {
-    if (f) CHECK(*f >= 1 && *f <= 8);
+    if (f) CHECK(*f >= 2 && *f <= 8);
   }
 }
 
@@ -205,7 +214,7 @@ static void Constants() {
   CHECK(dl::kModeMask == 0x80000001u);   // 11:20329-20338
   CHECK(dl::kMarkTag == 0x46310000u);    // "F1" in the high half
   CHECK(dl::kMarkTagMask == 0xFFFF0000u);
-  CHECK(dl::kMinFrames == 1);
+  CHECK(dl::kMinFrames == 2);
   CHECK(dl::kMaxFrames == 8);
   CHECK(dl::kMaxWords == 3);
 }
@@ -213,7 +222,7 @@ static void Constants() {
 static void Alert() {
   CHECK(!dl::DelayInRange(0));
   CHECK(!dl::DelayInRange(11));
-  CHECK(!dl::DelayInRange(dl::Mark(1)));
+  CHECK(!dl::DelayInRange(dl::Mark(2)));
   CHECK(dl::DelayInRange(1));
   CHECK(dl::DelayInRange(4));
   CHECK(dl::DelayInRange(10));
@@ -223,7 +232,7 @@ static void Alert() {
 static void RestoreAfterKeepsNewerValue() {
   CHECK(dl::RestoreAfter(5, dl::Mark(4), dl::Mark(4)) == 5);
   CHECK(dl::RestoreAfter(5, dl::Mark(4), 6) == 6);
-  CHECK(dl::RestoreAfter(0, dl::Mark(1), dl::Mark(1)) == 0);
+  CHECK(dl::RestoreAfter(0, dl::Mark(2), dl::Mark(2)) == 0);
 }
 
 static void Texts() {
