@@ -2,16 +2,17 @@
 // rooms). Built and run by run_rpo_delay_test.bat. Pure: no file, no socket, no thread.
 //
 // The groups are the plan's Step 1 list, each row a CHECK, with fixtures on which the likeliest wrong version differs:
-// - MarkRoundTrip / UnmarkRefuses: a marker is kMarkTag | N for N in 2-8 (Task 5c: the user's 2-8, 2026-11-30); every
-//   game wish (0-10), another tag, the tag with low half 0, 1, 9 or 0xFFFF and a value with only the low bits of the tag
-//   are refused (the other-tag and no-tag rows carry a low half of 2, inside the range, so the tag is their one reason);
+// - MarkRoundTrip / UnmarkRefuses: a marker is kMarkTag | N for N in 2-8 (Task 5c: the user's 2-8, 2026-11-30); a
+//   received kMarkTag | 1 (an older F1 build, ruling R5c-5) unmarks as 2; every game wish (0-10), another tag, the tag
+//   with low half 0, 9 or 0xFFFF and a value with only the low bits of the tag are refused (the other-tag and no-tag rows
+//   carry a low half of 2, inside the range, so the tag is their one reason);
 // - ManualFramesClamps (Review Focus 2): a hand-edited netplay_delay of 1, 0, -5, 9 or 99 is clamped to 2-8 (a saved 1
 //   plays as 2); 2 and 8 stand;
 // - ReadyWishOnlyHostManualOnline: all 8 combinations; only online + room host + manual writes;
 // - WordCountClamps (Review Focus 3): min(count-1, 3), 0 for 0 or 1, 0xFFFFFFFF does not wrap;
 // - PlanLeadRules: rows (a)-(h) of the plan, plus (i) a non-host's own setting is ignored and (j) the own marker comes
 //   before a marked word (the branch order, which rows (a)-(h) leave open); (h) puts the mark in the LAST word of each
-//   length, so a loop that stops one word early is seen; (l) a word kMarkTag | 1 is no marker under 2-8;
+//   length, so a loop that stops one word early is seen; (l) a word kMarkTag | 1 plays as 2 (R5c-5);
 // - NeverZero, Constants, Alert, RestoreAfterKeepsNewerValue (Review Focus 4), Texts, Lines (controller ruling R-P1's
 //   ten strings, byte-equal), LastMatchStore (read before any note: the production initial value).
 
@@ -79,7 +80,7 @@ static void UnmarkRefuses() {
   for (uint32_t v = 0; v <= 10; ++v) CHECK(!dl::Unmark(v).has_value());  // every game wish, the reset's 3, the game's 0
   CHECK(!dl::Unmark(0xFFFFFFFFu).has_value());
   CHECK(!dl::Unmark(dl::kMarkTag).has_value());            // low half 0
-  CHECK(!dl::Unmark(dl::kMarkTag | 1u).has_value());       // low half 1: below 2-8 (Task 5c), no marker
+  CHECK(dl::Unmark(dl::kMarkTag | 1u) == std::optional<int>(2));  // an older F1 build's 1 plays as 2 (R5c-5)
   CHECK(!dl::Unmark(dl::kMarkTag | 9u).has_value());       // low half 9
   CHECK(!dl::Unmark(dl::kMarkTag | 0xFFFFu).has_value());  // low half 0xFFFF
   CHECK(!dl::Unmark(0x46320002u).has_value());             // another tag (low half 2: in range)
@@ -186,10 +187,11 @@ static void PlanLeadRules() {
     dl::LeadPlan p = Plan(true, true, 2, dl::Mark(5), {});
     CHECK(p.frames == std::optional<int>(2) && p.source == Source::kHostSelf && p.marked == 1);
   }
-  {  // (l) Task 5c: a word holding kMarkTag | 1 is no marker under 2-8: nothing is written, nothing counted
+  {  // (l) Task 5c, ruling R5c-5: a word holding kMarkTag | 1 (a room host on an older F1 build, same build id) is a
+     // marker that plays as 2, so the lead writes 2 and the game's max never sees the marker value
     std::array<uint32_t, 1> w = {dl::kMarkTag | 1u};
     dl::LeadPlan p = Plan(true, false, std::nullopt, 4, w);
-    CHECK(!p.frames.has_value() && p.source == Source::kNone && p.marked == 0);
+    CHECK(p.frames == std::optional<int>(2) && p.source == Source::kWord && p.word == 1 && p.marked == 1);
   }
 }
 

@@ -42,8 +42,8 @@ uint32_t Mark(int frames) { return kMarkTag | static_cast<uint32_t>(frames); }
 std::optional<int> Unmark(uint32_t value) {
   if ((value & kMarkTagMask) != kMarkTag) return std::nullopt;
   const uint32_t low = value & ~kMarkTagMask;
-  if (low < static_cast<uint32_t>(kMinFrames) || low > static_cast<uint32_t>(kMaxFrames)) return std::nullopt;
-  return static_cast<int>(low);
+  if (low < static_cast<uint32_t>(kMarkLowest) || low > static_cast<uint32_t>(kMaxFrames)) return std::nullopt;
+  return std::clamp<int>(static_cast<int>(low), kMinFrames, kMaxFrames);  // an older F1 build's 1 plays as 2 (R5c-5)
 }
 
 std::optional<int> ManualFrames(bool automatic, int32_t frames) {

@@ -67,9 +67,15 @@ inline constexpr int kMinFrames = 2;
 inline constexpr int kMaxFrames = 8;
 inline constexpr uint32_t kMaxWords = 3;
 
+// The lowest low half a marker can carry: F1 builds before Task 5c marked 1-8, and every F1 build shares the build id
+// "m1-dev" (rpo_config.h kBuildId), so a room host on such a build can still send kMarkTag | 1 (ruling R5c-5).
+inline constexpr int kMarkLowest = 1;
+
 // kMarkTag | frames. Precondition: frames in 2-8 (the callers pass ManualFrames' value).
 uint32_t Mark(int frames);
-// N when value is a marker (tag in the high half, 2-8 in the low half); else no value (so kMarkTag | 1 is no marker).
+// A marker is the tag in the high half and 1-8 (kMarkLowest-kMaxFrames) in the low half: N clamped to 2-8, so a received
+// 1 plays as 2 (left alone it would be no marker, the lead would write nothing and the game's unclamped max would play
+// the whole marker value). Anything else: no value (low half 0 or 9 and up, another tag, no tag).
 std::optional<int> Unmark(uint32_t value);
 
 // The saved setting as frames: no value on Auto; else frames clamped to 2-8 (a hand-edited netplay_delay; a saved 1
