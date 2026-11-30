@@ -6969,6 +6969,52 @@ def test_rp_pair_lr2c_xma_trace(root):
                   f"--xma_trace=true {'once, last' if on else 'not at all'}: exit {code} {got}\n{first}\n{args}\n{out}")
 
 
+def test_rp_pair_f1_delay(root):
+    # F1 Task 4: --delay-1 / --delay-2 VALUE, VALUE auto or 1 to 8 (digits, no leading zero: the game's netplay_delay range).
+    # Copy k with auto gets --netplay_delay_auto=true; with N, --netplay_delay_auto=false then --netplay_delay=N; without the
+    # option, neither. They come right after --cache_path=... and before --xma_trace=true, so command.txt's first line shows
+    # them. Any other value is a text problem of stage 1: exit 2, the verdict line names the option and the value, nothing is
+    # created. Excluded wrong versions: the copy-2 branch dropped, or both copies given copy 1's value (the copies get
+    # different forms in every accepted run with two options); auto taken as a number or a number as auto; the delay placed
+    # after --xma_trace=true or anywhere but right after --cache_path=; a range that loses an edge (1 and 8 run, 0 and 9 are
+    # refused) or takes a leading zero, a case-blind auto, an empty or a negative value.
+    auto_t, auto_f, xma = "--netplay_delay_auto=true", "--netplay_delay_auto=false", "--xma_trace=true"
+
+    def after_cache(words):
+        """The words after the one --cache_path= word; None when there is not exactly one."""
+        at = [i for i, w in enumerate(words) if w.startswith("--cache_path=")]
+        return words[at[0] + 1:] if len(at) == 1 else None
+
+    for name, extra, want_1, want_2 in (
+            ("dl2a", ("--delay-1", "2", "--delay-2", "auto"), [auto_f, "--netplay_delay=2"], [auto_t]),
+            ("dlax", ("--delay-1", "auto", "--delay-2", "8", "--xma-trace"), [auto_t, xma], [auto_f, "--netplay_delay=8", xma]),
+            ("dl1", ("--delay-1", "1"), [auto_f, "--netplay_delay=1"], []),
+            ("dlno", (), [], [])):
+        code, out, runs = rp_run(root, name, "both quit\n", *extra)
+        v = rp_verdict(runs, name)
+        case = " ".join(extra) or "no --delay option"
+        check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair F1 {case}: the run is ok: exit {code}\n{v}\n{out}")
+        for copy, want in ((1, want_1), (2, want_2)):
+            first = (rp_text(os.path.join(runs, f"{name}_{copy}", "command.txt")).splitlines() or [""])[0].split(" ")
+            args = rp_report(runs, name, copy).get("args", "").split("|")
+            delays = [w for w in want if w.startswith("--netplay_delay")]
+            check(after_cache(args) == want and [w for w in args if w.startswith("--netplay_delay")] == delays,
+                  f"rp_pair F1 {case}: copy {copy}'s game arguments after --cache_path= are exactly {want} and carry no other "
+                  f"--netplay_delay word: {args}")
+            check(after_cache(first) == want and [w for w in first if w.startswith("--netplay_delay")] == delays,
+                  f"rp_pair F1 {case}: copy {copy}'s command.txt first line after --cache_path= is exactly {want} and carries no "
+                  f"other --netplay_delay word: {first}")
+    for name, opt, value in (("dr0", "--delay-1", "0"), ("dr9", "--delay-2", "9"), ("dr02", "--delay-1", "02"),
+                             ("drx", "--delay-2", "x"), ("drAU", "--delay-1", "AUTO"), ("dre", "--delay-1", ""),
+                             ("drm1", "--delay-2", "-1")):
+        code, out, made = rp_refused(root, name, "both quit\n", opt, value)
+        lines = out.splitlines()
+        want = f"{opt} {value!r} is not auto or 1 to 8"
+        check(code == 2 and f"verdict refused: {want}" in lines and "nothing was created or started" in lines
+              and rp_nothing_made(made, name),
+              f"rp_pair F1 {opt} {value!r}: refused as the one text problem {want!r}, no copy folder: exit {code} {made}\n{out}")
+
+
 def test_rp_pair_t21_extras_request(root):
     # Real online Task 21 (ruling R264): --extras-request (no value) gives each copy DOA4_EXTRAS_REQUEST=<its run
     # folder>\extras_request_none.txt, a file the driver never creates: the game then counts the record copy as standing in

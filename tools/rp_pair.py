@@ -6,6 +6,7 @@ sessions, steps them through a scenario file by what each copy reports, ends eve
       [--same-identity] [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME] [--cache DIR]
       [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE] [--quiet-pc]
       [--xma-trace] [--extras-request] [--server-run-dir D [--server-delay-ms N] [--server-counts-wait S]]
+      [--delay-1 auto|N] [--delay-2 auto|N]
 
 Run folders <DIR>/NAME_1 and <DIR>/NAME_2 (only NAME_1 with --solo), each with ud (a copy of the save), out (the session's
 folder, DOA4_NP_DIR), game.log (and game.<N>.log if the game's log rolled over at its size limit; the verdict reads them all,
@@ -104,6 +105,21 @@ LOG_LIMIT_ARG = "--log_max_file_size_mb=64"
 # U4 (look-around): the SDK's XMA trace switch (cvar xma_trace, off by default; "[xma_trace] ..." lines in game.log), set
 # for every copy by --xma-trace and by nothing else (never in the shared np_runs/rp/bin toml).
 XMA_TRACE_ARG = "--xma_trace=true"
+# F1 (input delay pairs): --delay-k VALUE gives copy k the game's two input delay cvars, netplay_delay_auto (bool) and
+# netplay_delay (1 to 8): auto -> --netplay_delay_auto=true; N -> --netplay_delay_auto=false --netplay_delay=N. VALUE is auto
+# or one digit 1 to 8 (no leading zero, no sign, case as written); anything else is a text problem of stage 1.
+DELAY_VALUE_RE = r"auto|[1-8]"
+
+
+def delay_args(value):
+    """The game arguments of a --delay-k value that passed DELAY_VALUE_RE; [] for None (the option not given)."""
+    if value is None:
+        return []
+    if value == "auto":
+        return ["--netplay_delay_auto=true"]
+    return ["--netplay_delay_auto=false", f"--netplay_delay={value}"]
+
+
 VERBS = ("pad", "wait", "shot", "frames", "quit")
 START_SCRIPT = "connect 0 1\n"  # the copy's start script: user 0 connected, no input (the scenario's pad lines follow)
 SEED = "7"
@@ -966,6 +982,10 @@ def text_problems(a):
             mask = 0
         if not 0 < mask < 1 << 64:
             p.append(f"--mask-{n} {value!r} is not a CPU mask (e.g. 0x3)")
+    for n in (1, 2):  # F1: the game's netplay_delay range, so no value passes here that the copy would not take
+        value = getattr(a, f"delay_{n}", None)
+        if value is not None and not re.fullmatch(DELAY_VALUE_RE, value):
+            p.append(f"--delay-{n} {value!r} is not auto or 1 to 8")
     return p
 
 
@@ -1676,6 +1696,7 @@ class Run:
         args = [self.a.exe, f"--game_data_root={np_run.GAME_DIR}", f"--user_data_root={c.ud}",
                 f"--log_file={os.path.join(c.run, GAME_LOG)}", "--audio_mute=true", LOG_LIMIT_ARG,
                 f"--cache_path={self.a.cache}"]
+        args += delay_args(getattr(self.a, f"delay_{c.n}", None))  # F1: before --xma_trace=true, which stays last
         if getattr(self.a, "xma_trace", False):
             args.append(XMA_TRACE_ARG)
         with open(os.path.join(c.run, "command.txt"), "w", encoding="utf-8") as f:
@@ -2351,6 +2372,9 @@ def build_parser():
                          "launch and ends it during the run (without it they are only named in the verdict file)")
     ap.add_argument("--xma-trace", action="store_true",
                     help=f"{XMA_TRACE_ARG} for every copy: the SDK's XMA trace lines ([xma_trace] ...) in game.log")
+    ap.add_argument("--delay-1", help="copy 1's input delay: auto (--netplay_delay_auto=true) or 1 to 8 "
+                                      "(--netplay_delay_auto=false --netplay_delay=N); default neither argument")
+    ap.add_argument("--delay-2", help="copy 2's input delay (as --delay-1)")
     ap.add_argument("--extras-request", action="store_true",
                     help=f"real online Task 21: every copy gets DOA4_EXTRAS_REQUEST=<its run folder>\\{EXTRAS_REQUEST_FILE} "
                          "(never created), so a record copy takes the offline costume path; no request is made")
