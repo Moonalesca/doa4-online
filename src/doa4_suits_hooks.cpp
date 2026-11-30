@@ -124,6 +124,8 @@ REX_EXTERN(__imp__sub_823C1280);
 REX_EXTERN(__imp__sub_823C15E8);
 REX_EXTERN(__imp__sub_825211D0);
 REX_EXTERN(__imp__sub_82526B78);
+// doa4_doa2u_hooks.cpp: the DOA2U half of the costume lookup's one hook (sub_82526B78 below); it may set ctx.r5.
+void doa4_doa2u_preview_lookup_args(PPCContext& ctx, uint8_t* base);
 }
 
 namespace doa4::select_drawer {
@@ -641,7 +643,11 @@ REX_HOOK_RAW(sub_823C15E8) {
 // list entry held before Apply, so this PC WANTS the retail model, as the PC without the extra does, and the load slot
 // holds what the game wants (a tag to that fighter matches on both PCs). Outside rooms the original's answer is
 // returned untouched. The first 32 redirects log one line each.
+// The one hook on this function (0.3.9 + real online merge): first the DOA2U select screen's half
+// (doa4_doa2u_hooks.cpp doa4_doa2u_preview_lookup_args: at the preview's call only, it may set r5, the variant), then
+// the original, then the costume gate on the answer. `variant` below is the one the original was asked for.
 REX_HOOK_RAW(sub_82526B78) {
+  doa4_doa2u_preview_lookup_args(ctx, base);
   const uint8_t character = uint8_t(ctx.r3.u32 & 0xFF);
   const uint32_t costume = ctx.r4.u32, variant = ctx.r5.u32;
   __imp__sub_82526B78(ctx, base);
