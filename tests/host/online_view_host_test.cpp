@@ -1163,6 +1163,44 @@ static void TestCodeSpaces() {
   CHECK_EQ(PastedCode("  AB", 3), "AB");                                          // stripped before the cut (not "")
 }
 
+// The Quit Game confirm's extra lines (quit-confirm plan, HK100-HK103): the online line when the session is locked, then
+// the DOA2U import line, then the DOAX2 swimsuit import line, each only when its input holds. All 8 combinations, each
+// with its expected lines written out (not computed), so a swapped order, a dropped line or a crossed input shows.
+static void TestQuitConfirmLines() {
+  std::printf("-- TestQuitConfirmLines\n");
+  CHECK_EQ(std::string(kQuitSessionLine), "You will leave the online session.");  // the Task 4 text, unchanged
+  CHECK_EQ(std::string(kQuitDoa2uImportLine),
+           "The DOA2U costume import will stop; it is offered again at the next start.");
+  CHECK_EQ(std::string(kQuitSuitsImportLine),
+           "The DOAX2 swimsuit import will stop; it is offered again at the next start.");
+  const std::string s = "You will leave the online session.";
+  const std::string d = "The DOA2U costume import will stop; it is offered again at the next start.";
+  const std::string x = "The DOAX2 swimsuit import will stop; it is offered again at the next start.";
+  struct Row {
+    bool session_locked, doa2u_busy, suits_busy;
+    std::vector<std::string> want;
+  };
+  const Row rows[] = {
+      {false, false, false, {}},
+      {true, false, false, {s}},
+      {false, true, false, {d}},
+      {false, false, true, {x}},
+      {true, true, false, {s, d}},
+      {true, false, true, {s, x}},
+      {false, true, true, {d, x}},
+      {true, true, true, {s, d, x}},
+  };
+  for (const Row& r : rows) {
+    const std::vector<const char*> got = QuitConfirmLines(r.session_locked, r.doa2u_busy, r.suits_busy);
+    std::printf("   case session=%d doa2u=%d suits=%d: %zu line(s)\n", r.session_locked, r.doa2u_busy, r.suits_busy,
+                got.size());
+    CHECK_EQ(std::to_string(got.size()), std::to_string(r.want.size()));
+    for (size_t i = 0; i < r.want.size(); ++i) {
+      CHECK_EQ(i < got.size() && got[i] ? std::string(got[i]) : std::string("<missing>"), r.want[i]);
+    }
+  }
+}
+
 int main() {
   TestCodeSpaces();
   TestOffline();
@@ -1199,6 +1237,7 @@ int main() {
   TestReleaseNotesButton();
   TestUnwrappedNotes();
   TestReleasesPageUrl();
+  TestQuitConfirmLines();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

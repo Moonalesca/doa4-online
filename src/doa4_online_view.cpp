@@ -217,6 +217,14 @@ bool RefuseRelaunch(bool doa2u_import_busy, std::string_view action, std::string
   return true;
 }
 
+std::vector<const char*> QuitConfirmLines(bool session_locked, bool doa2u_import_busy, bool suits_import_busy) {
+  std::vector<const char*> lines;
+  if (session_locked) lines.push_back(kQuitSessionLine);
+  if (doa2u_import_busy) lines.push_back(kQuitDoa2uImportLine);
+  if (suits_import_busy) lines.push_back(kQuitSuitsImportLine);
+  return lines;
+}
+
 std::string Doa2uImportDisabledWhy(const Doa2uImportGate& g) {
   if (!g.flow) return "no import in this build";
   if (!g.windows) return std::string(doa2u_import::kUnsupportedLine);

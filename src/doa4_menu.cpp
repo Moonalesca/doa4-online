@@ -725,7 +725,11 @@ void MenuDialog::DrawQuitConfirm() {
     return;
   }
   ImGui::TextUnformatted("Quit the game? Any unsaved progress will be lost.");
-  if (SessionLocked()) ImGui::TextUnformatted("You will leave the online session.");
+  for (const char* line : online_view::QuitConfirmLines(
+           SessionLocked(), host_.doa2u_import && host_.doa2u_import->busy(),
+           host_.suits_import && host_.suits_import->busy())) {
+    ImGui::TextUnformatted(line);
+  }
   PushQuitColours();
   const bool quit = ImGui::Button("Quit");
   ImGui::PopStyleColor(4);
