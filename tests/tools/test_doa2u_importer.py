@@ -2976,6 +2976,20 @@ class LayerCensusTests(TempCase):
         struct.pack_into(">HH", cat, at + 0x44, 0x8000 | 61, 31)
         self.assertEqual(self.lc.classify(bytes(cat), self.facts(), {31: 120}), kept("chain row 2 (rigid list)"))
 
+    def test_layer_drawn_twice_cut(self):
+        # Task 2 ruling 3 (lei24): the source draws the layer 28 by two tag-3 rows (bone 1, mode 2), the conversion by
+        # two rows on 31; each row is a candidate, so the other is not a reference and both are cut
+        rows, twice = self.ROWS + [("rigid", 31, 1)], [[8, 28, 2, 1], [13, 28, 2, 1]]
+        self.assertEqual(self.classify(rows=rows, tag3=twice), {"cut": [(1, 31, 28), (2, 31, 28)], "kept": []})
+        # control: the second row's source (29) is no alternate target, so it is not a candidate and still keeps row 1
+        self.assertEqual(self.classify(rows=rows, tag3=[[8, 28, 2, 1], [13, 29, 2, 1]],
+                                       vertices={"28": 120, "29": 120}),
+                         {"cut": [], "kept": [(1, 31, 28, "referenced by tag-3 row 2")]})
+        # every other reference still keeps both candidates
+        self.assertEqual(self.classify(rows=rows, tag3=twice, binds=[(1, 0, 0), (7, 31, 0)]),
+                         {"cut": [], "kept": [(1, 31, 28, "referenced by a 0x90 bind on bone 7"),
+                                              (2, 31, 28, "referenced by a 0x90 bind on bone 7")]})
+
     @staticmethod
     def rec(size, *fields):
         """A raw record of `size` zero bytes with (offset, struct format, value) fields packed in."""
@@ -3149,6 +3163,139 @@ class LayerCensusTests(TempCase):
         self.assertEqual(os.listdir(folder), ["layer_cuts.json"])   # no temporary file left
         with open(path, encoding="utf-8") as f:
             self.assertEqual(f.read(), text)
+
+    def test_write_table_lf(self):
+        # Task 2 R9: LF on disk on every system (text mode would write CRLF on Windows)
+        path = os.path.join(self.tmp, "layer_cuts.json")
+        self.lc.write_table({"format": 1, "note": "n", "entries": {}, "kept": []}, path)
+        with open(path, "rb") as f:
+            data = f.read()
+        self.assertIn(b"\n", data)
+        self.assertNotIn(b"\r", data)
+
+    UNMAPPED = "unmapped: group (bone 1, mode 2) has 2 converted and 1 source rows"
+
+    def test_collect_refusals_and_unmapped_modes(self):
+        # Task 2 R8: every refusal is collected (not the first only), each naming its kind; --unmapped-to-kept turns
+        # only the unmapped refusal into kept rows, each C1 + C3 row with classify's message as its reason
+        # rows: 0 = chain on bone 1 (not tag 3: never kept), 1 and 2 = rigid on bone 1 (the unmapped group), 3 = rigid
+        # on bone 0 (not C3: never kept)
+        two = {"cat": build_cat(self.BINDS, self.ROWS + [("rigid", 32, 1), ("rigid", 40, 0)]),
+               "vertices": {31: 120, 32: 120}}
+        one = {"cat": build_cat(self.BINDS, self.ROWS), "vertices": {31: 120}}
+        conversions = {("kas00", "editor"): two, ("kas01", "editor"): one,
+                       ("kas02", "editor"): {"error": "no conversion in the store with cat sha256 x"}}
+        expected = self.expected_of({k: v for k, v in conversions.items() if "error" not in v})
+        facts = {"kas00": self.facts()}
+        others = [("no facts", "kas01 editor: no source facts"),
+                  ("conversion", "kas02 editor: no conversion in the store with cat sha256 x")]
+        table, refusals = self.lc.collect_table(expected, conversions, facts, "n")
+        self.assertEqual(refusals, [("unmapped", "kas00 editor: " + self.UNMAPPED)] + others)
+        self.assertEqual((table["entries"], table["kept"]), ({}, []))
+        table, refusals = self.lc.collect_table(expected, conversions, facts, "n", unmapped_to_kept=True)
+        self.assertEqual(refusals, others)
+        self.assertEqual(table["entries"], {})
+        self.assertEqual(table["kept"], [
+            {"asset": "kas00", "route": "editor", "row": 1, "object": 31, "reason": self.UNMAPPED},
+            {"asset": "kas00", "route": "editor", "row": 2, "object": 32, "reason": self.UNMAPPED}])
+        # a vertex-count refusal is unmapped too, and kept under the flag with its own message
+        diff = {("kas00", "editor"): {"cat": one["cat"], "vertices": {31: 119}}}
+        table, refusals = self.lc.collect_table(self.expected_of(diff), diff, facts, "n", unmapped_to_kept=True)
+        self.assertEqual((refusals, [k["reason"] for k in table["kept"]]), ([], [
+            "unmapped: row 1 object 31 (source object 28): vertex counts 120 (source), 119 (converted)"]))
+
+    def report_world(self, conversions, sources):
+        """A reuse store, expected outputs and facts file for `layer_census.py report` (main)."""
+        import contextlib
+        import io
+        store = os.path.join(self.tmp, "store")
+        converted, outputs = {}, {}
+        for (asset, route), (cat, vertices) in conversions.items():
+            rel = "%s%s/runtime/x%s.cat" % (asset, route, asset)
+            self.write("store/" + rel, cat)
+            converted["%s|%s" % (asset, route)] = {"store_cat": rel, "vertices": vertices}
+            outputs.setdefault(asset, {})[route] = {"runtime/x%s.cat" % asset: _sha256_of(cat)}
+        facts = self.write("facts.json", json.dumps({"format": 1, "sources": sources,
+                                                     "converted": converted}).encode())
+        expected = self.write("expected.json", json.dumps({"format": 2, "outputs": outputs}).encode())
+
+        def run(name):
+            out, text = os.path.join(self.tmp, name + ".json"), os.path.join(self.tmp, name + ".txt")
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = self.lc.main(["report", "--facts", facts, "--store", store, "--expected", expected,
+                                     "--out", out, "--text", text])
+            with open(text, encoding="utf-8") as f:
+                return code, out, f.read()
+        return run
+
+    def test_report_cli(self):
+        # R10: a 0x91 (weighted) bind on the cut object is invisible to heads.read_cat (0x90 only), so the row is CUT
+        # and the report must list it; R11: a kept row behind an unread tag-6 row is counted per tag
+        cat = bytearray(build_cat(self.BINDS + [(1, 31, 0)], self.ROWS))
+        at = bytes(cat).index(bytes((0x90, 1, 31)))
+        cat[at] = 0x91
+        unread = build_cat(self.BINDS, self.ROWS + [("raw", 6, bytes(8))])
+        good = {("kas00", "editor"): (bytes(cat), {"31": 120}), ("kas02", "editor"): (unread, {"31": 120})}
+        sources = {"kas00": self.facts(), "kas02": self.facts()}
+        code, out, text = self.report_world(good, sources)("ok")
+        self.assertEqual(code, 0)
+        with open(out, encoding="utf-8") as f:
+            table = json.load(f)
+        self.assertEqual(table["entries"], {"kas00": {"editor": {"cat_sha256": _sha256_of(bytes(cat)), "rows": [1],
+                                                                 "objects": [31]}}})
+        self.assertIn("R10 cut rows with a bind op (0x90/0x91) on their object: 1\n"
+                      "  kas00 editor row 1 object 31: 0x91 bone 1\n", text)
+        self.assertIn("R11 kept rows referenced by an unread tag-N row, per tag: tag 6: 1\n", text)
+        self.assertIn("  KEPT    kas02 editor row 1 object 31: referenced by an unread tag-6 row (directory row 2)",
+                      text)
+        # R8: any refusal -> exit 2, the table NOT written, every refusal in the text with its kind
+        bad = dict(good)
+        bad[("kas01", "editor")] = (unread, {"31": 120})
+        code, out, text = self.report_world(bad, sources)("refused")
+        self.assertEqual(code, 2)
+        self.assertFalse(os.path.exists(out))
+        self.assertIn("REFUSED: 1 (layer_cuts.json not written)\n  [no facts] kas01 editor: no source facts\n", text)
+
+    def test_shipped_table(self):
+        # Task 2: data/layer_cuts.json as shipped, against data/expected_outputs.json and the known cases
+        with open(os.path.join(PACKAGE_DIR, "data", "layer_cuts.json"), encoding="utf-8") as f:
+            table = json.load(f)
+        with open(os.path.join(PACKAGE_DIR, "data", "expected_outputs.json"), encoding="utf-8") as f:
+            expected = json.load(f)["outputs"]
+        self.assertEqual(table["format"], 1)
+        self.assertEqual(sorted(table), ["entries", "format", "kept", "note"])
+        entries = table["entries"]
+        for asset, routes in entries.items():
+            for route, e in routes.items():
+                rows, objects = e["rows"], e["objects"]
+                self.assertTrue(rows and len(rows) == len(objects), (asset, route))
+                self.assertTrue(all(type(v) is int for v in rows + objects), (asset, route))
+                self.assertEqual(rows, sorted(set(rows)), (asset, route))
+                self.assertRegex(e["cat_sha256"], r"^[0-9a-f]{64}$")
+                cats = [v for k, v in expected[asset][route].items() if k.endswith(".cat")]
+                self.assertEqual(cats, [e["cat_sha256"]], (asset, route))
+        for k in table["kept"]:
+            self.assertIn(k["route"], expected[k["asset"]])
+        # the known cases (design D2's 9: 6 bad here, lei00 clean here, the H1 parts in Task 5; lei05 extra clean)
+        for asset in ("kas00", "kas20", "kas40", "kas60", "lei20", "lei03"):
+            self.assertIn("editor", entries.get(asset, {}), asset)
+        self.assertTrue(entries.get("ein00"))   # ein00 converts by the pivot route only
+        # lei24: one layer drawn by two tag-3 rows, both cut (Task 2 ruling 3)
+        lei24 = entries["lei24"]["editor"]
+        self.assertEqual((lei24["rows"], lei24["objects"]), ([8, 13], [33, 33]))
+        self.assertEqual(entries["kas40"]["editor"]["objects"], [31])
+        self.assertEqual(entries["kas60"]["editor"]["objects"], [31])
+        for asset in ("lei00", "lei05", "zac01", "zac05"):
+            self.assertNotIn(asset, entries)
+        self.assertEqual([a for a in entries if a[:3] in ("bas", "leo", "tng")], [])
+        self.assertTrue(entries.get("kas12"))
+        for route, e in entries["kas12"].items():
+            self.assertIn(35, e["objects"], route)
+            self.assertNotIn(32, e["objects"], route)
+        for route, e in entries.get("kas07", {}).items():
+            self.assertNotIn(35, e["objects"], route)
+        for asset in ("zac01", "zac05"):
+            self.assertTrue([k for k in table["kept"] if k["asset"] == asset], asset)
 
 
 if __name__ == "__main__":
