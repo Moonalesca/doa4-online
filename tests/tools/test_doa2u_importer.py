@@ -11,7 +11,10 @@ Every fixture here is synthetic: no game file is read. Every refusal test assert
 Run: py -3 -I tests/tools/test_doa2u_importer.py   (writes only under per-test temporary folders)
 """
 import ast
+import contextlib
 import hashlib
+import importlib.machinery
+import io
 import json
 import os
 import random
@@ -21,6 +24,7 @@ import struct
 import sys
 import tempfile
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -3617,6 +3621,459 @@ class LayerCensusTests(TempCase):
         self.assertEqual((_sha256_of(data), library_version), self.LAYER_CUTS_PIN,
                          "data/layer_cuts.json changed: bump library_version in data/version.json and update this "
                          "pin (players must re-import to get the new cuts)")
+
+
+# ------------------------------------------------- fix 2b Task 1: alt_worker writes each chain's alternate binding
+# append/put are the engine's own semantics, re-written here over a bytearray (doa3_resource_writer.py:23-26):
+#     def put(b,o,v):struct.pack_into('>I',b,o,v)
+#     def align(n,a=16):return (n+a-1)&~(a-1)
+#     def append(b,raw,a=16):
+#         b.extend(bytes(align(len(b),a)-len(b)));p=len(b);b.extend(raw);return p
+def _engine_append(b, raw, a=16):
+    b.extend(bytes(((len(b) + a - 1) & ~(a - 1)) - len(b)))
+    at = len(b)
+    b.extend(raw)
+    return at
+
+
+def _engine_put(b, o, v):
+    struct.pack_into(">I", b, o, v)
+
+
+AW_REC = 0x40     # the chain record's offset in the converted block; a 0x64-byte record ends at 0xA4
+AW_LEN = 0xA4     # ruling R1: the block reaches the record's +0x60 slot; 0xA4 % 16 == 4, so the first append pads
+AW_SRC = 0x300    # the chain's source offset
+AW_IDS = {2: 0, 5: 9, 7: 3, 8: 4, 9: 1}   # source object -> converted id; the alternate 7 -> 3, the main 5 -> 9; no 6
+AW_MAIN = (0x10, 0x60, 0x70, None, None)  # the main binding: its '<hH' pattern (tag -2, object 5) is at cat.data 0x10
+AW_GROUPS = {   # per pattern pointer: (offset groups, destination runs) that mapped_destinations returns
+    0x10: ([[(-1.0, -2.0, -3.0)]], [[160]]),
+    0x20: ([[(1.0, 2.0, 3.0)], [(4.0, 5.0, 6.0), (7.0, 8.0, 9.0)]], [[32, 64], [], [96]]),
+    0x30: ([[(1.0, 1.0, 1.0)]], [[0]]),
+    0x40: ([[(2.0, 2.0, 2.0)]], [[32]]),
+    0x50: ([[(3.0, 3.0, 3.0)]], [[64]]),
+}
+
+
+class _AwChain:
+    def __init__(self, source_offset, mode=1):
+        self.source_offset = source_offset
+        self.mode = mode
+
+
+class _AwCat:
+    def __init__(self, patterns, directory=()):
+        data = bytearray(0x100)
+        for at, (tag, obj) in patterns.items():
+            struct.pack_into("<hH", data, at, tag, obj)
+        self.data = bytes(data)
+        self.directory = [dict(tag=t, offset=o) for t, o in directory]
+
+
+class _AwEngine:
+    """The engine namespace alt_worker reads, faked. Each member's contract, from the engine source it stands for:
+      bindings(cat, chain): chain_mesh.py:16-22, the main five-pointer binding then the source+60 alternate (the real
+        one returns at most 2; this fake can return 3 to reach the defensive branch); here the tuples given per
+        chain.source_offset.
+      Chain.read(cat, offset): physics.py:37-49, the type-1 record at that source offset; here the chain given.
+      mapped_destinations(cat, chain, binding): doa3_chain_writer.py:15-24, (groups, destinations, pins) read through
+        binding[1] and binding[2]; here the values given per binding[0], so the main binding and the alternate differ.
+      normal_program(block, cat, pointer, basis): doa2u_normal_writer.py:54-57, appends the program with the engine's
+        append and returns its offset; here 8 bytes naming the pointer, every call recorded.
+    Every argument is read: the cat must be the fixture's, the binding one of the chain's."""
+
+    def __init__(self, cat, chains, binds):
+        self.cat, self.chains, self.binds = cat, chains, binds
+        self.append, self.put, self.eye3 = _engine_append, _engine_put, object()
+        self.Chain = types.SimpleNamespace(read=self._read)
+        self.normal_calls = []
+        self.chain_writer = types.SimpleNamespace()
+        self.layout = types.SimpleNamespace()
+
+    def _read(self, cat, offset):
+        assert cat is self.cat, "Chain.read got another cat"
+        return self.chains[offset]
+
+    def bindings(self, cat, chain):
+        assert cat is self.cat, "bindings got another cat"
+        return list(self.binds[chain.source_offset])
+
+    def mapped_destinations(self, cat, chain, binding):
+        assert cat is self.cat and binding in self.binds[chain.source_offset], "mapped_destinations: foreign binding"
+        groups, destinations = AW_GROUPS[binding[0]]
+        return groups, destinations, []
+
+    def normal_program(self, block, cat, pointer, basis):
+        assert cat is self.cat, "normal_program got another cat"
+        self.normal_calls.append((pointer, basis))
+        return _engine_append(block, struct.pack(">2I", 0x4E4F524D, pointer))
+
+
+def _aw_block(length, slots):
+    """A block of bytes the writer never writes (every byte odd, so non-zero), with each +0x60 slot zero as
+    costume_physics leaves it (doa2u_chain_writer.py:72 zeroes record +0x48..+0x64)."""
+    block = bytearray(((i * 37 + 11) & 0xFF) | 1 for i in range(length))
+    for record in slots:
+        block[record + 0x60:record + 0x64] = bytes(4)
+    return bytes(block)
+
+
+class _AwPivot:
+    """Stands for pivot_worker as alt_worker loads it (pivot_worker.py): _bootstrap() returns (internal, engine.zip) or
+    raises PivotRefused when the interpreter is not the editor's; step_mode(argv) patches the body writer and runs the
+    editor main. Every call recorded, step_mode with the costume_physics installed at that moment."""
+
+    class PivotRefused(Exception):
+        pass
+
+    def __init__(self, engine_zip):
+        self.engine_zip, self.calls = engine_zip, []
+
+    def _bootstrap(self):
+        self.calls.append("bootstrap")
+        return os.path.dirname(self.engine_zip), self.engine_zip
+
+    def step_mode(self, argv):
+        self.calls.append(("step_mode", list(argv),
+                           getattr(sys.modules.get("doa2u_chain_writer"), "costume_physics", None)))
+
+
+class AlternateWriterTests(TempCase):
+    # pivot_worker.py at e50ede9 (git show e50ede9:tools/doa2u_importer/pivot_worker.py), sha256 with CR bytes removed
+    PIVOT_WORKER_SHA256 = "a54d65855275522893248c63ea0bd86db3fed8b9911354a4b5dc8c324ebf97e5"
+
+    def setUp(self):
+        super().setUp()
+        from tools.doa2u_importer import alt_worker
+        self.aw = alt_worker
+
+    def world(self, alt=(-2, 7), mode=1, ids=None, nbind=2, normal=None):
+        """The WRITE fixture: one chain row (record at AW_REC in an AW_LEN-byte block, +0x60 zero), its second binding
+        tag -2 object 7 (id 3). Each refusal fixture changes exactly one property of it."""
+        cat = _AwCat({0x10: (-2, 5), 0x20: alt, 0x50: (-2, 2)})
+        binds = [AW_MAIN, (0x20, 0x80, 0x90, None, normal), (0x50, 0xA0, 0xB0, None, None)][:nbind]
+        eng = _AwEngine(cat, {AW_SRC: _AwChain(AW_SRC, mode)}, {AW_SRC: binds})
+        rows = [dict(kind=1, source_offset=AW_SRC, record_offset=AW_REC)]
+        return cat, eng, _aw_block(AW_LEN, [AW_REC]), rows, dict(AW_IDS if ids is None else ids)
+
+    def test_alternate_written(self):
+        cat, eng, block, rows, ids = self.world()
+        self.assertEqual((len(block), len(block) % 16, block[0xA0:0xA4]), (0xA4, 4, bytes(4)))   # preconditions
+        out, report = self.aw.add_alternates(block, rows, cat, ids, eng)
+        self.assertIsInstance(out, bytes)
+        at = struct.unpack_from(">I", out, AW_REC + 0x60)[0]
+        self.assertEqual(report, [dict(source_offset=AW_SRC, record_offset=AW_REC, object=7, status="written",
+                                       reason=None, block_at=at)])
+        words = struct.unpack_from(">5I", out, at)
+        # by hand from append's 16-byte alignment: pattern 0xA4 -> 0xB0 (4 bytes), offsets 0xC0 (80), mapping 0x110
+        # (16), the five words 0x120 (20) -> end 0x134
+        self.assertEqual((words, at, len(out)), ((0xB0, 0xC0, 0x110, 0, 0), 0x120, 0x134))
+        self.assertEqual(out[0xB0:0xB4], struct.pack(">hH", -2, 3))       # NOT (-2, 9): the main binding's object
+        self.assertEqual(out[0xC0:0x110], struct.pack(">20f", 1, 2, 3, 0, 999, 0, 0, 0,
+                                                      4, 5, 6, 0, 7, 8, 9, 0, 999, 0, 0, 0))
+        self.assertEqual(out[0x110:0x120], struct.pack(">4I", 33, 64, 0xFFFFFFFF, 96))
+        self.assertEqual([w % 16 for w in words if w] + [at % 16], [0, 0, 0, 0])
+        self.assertEqual(out[:0xA0], block[:0xA0])       # the first 0xA4 bytes equal the input except the slot
+        self.assertEqual(eng.normal_calls, [])
+
+    def test_alternate_anchored(self):
+        cat, eng, block, rows, ids = self.world(alt=(-1, 7))
+        out, report = self.aw.add_alternates(block, rows, cat, ids, eng)
+        self.assertEqual([(r["status"], r["object"]) for r in report], [("written", 7)])
+        self.assertEqual(struct.unpack_from(">I", out, AW_REC + 0x60)[0], 0x120)
+        self.assertEqual(out[0xB0:0xB4], struct.pack(">hH", -1, 3))
+
+    def test_alternate_normal_program(self):
+        cat, eng, block, rows, ids = self.world(normal=0xC8)
+        out, report = self.aw.add_alternates(block, rows, cat, ids, eng)
+        at = struct.unpack_from(">I", out, AW_REC + 0x60)[0]
+        self.assertEqual((struct.unpack_from(">5I", out, at), at), ((0xB0, 0xC0, 0x110, 0, 0x120), 0x130))
+        self.assertEqual(out[0x120:0x128], struct.pack(">2I", 0x4E4F524D, 0xC8))
+        self.assertEqual(len(eng.normal_calls), 1)
+        self.assertEqual(eng.normal_calls[0][0], 0xC8)
+        self.assertIs(eng.normal_calls[0][1], eng.eye3)                  # np.eye(3), as doa2u_chain_writer.py:85
+        self.assertEqual(report[0]["block_at"], 0x130)
+
+    def assert_refused(self, reason, **change):
+        cat, eng, block, rows, ids = self.world(**change)
+        out, report = self.aw.add_alternates(block, rows, cat, ids, eng)
+        self.assertEqual(out, block)                     # every byte and the length: nothing written or appended
+        self.assertEqual(report, [dict(source_offset=AW_SRC, record_offset=AW_REC, object=7, status="refused",
+                                       reason=reason, block_at=None)])
+
+    def test_alternate_refused_no_mapped_id(self):
+        self.assert_refused("object 7 has no mapped id", ids={k: v for k, v in AW_IDS.items() if k != 7})
+
+    def test_alternate_refused_rigid_tag(self):
+        self.assert_refused("alternate tag 5 is not a direct/anchored binding", alt=(5, 7))
+
+    def test_alternate_refused_chain_mode(self):
+        self.assert_refused("chain mode 3", mode=3)
+
+    def test_alternate_refused_three_bindings(self):
+        # defensive, fake-only: the engine's bindings() returns at most 2 entries (chain_mesh.py:16-22)
+        self.assert_refused("more than one alternate", nbind=3)
+
+    def test_alternate_single_binding_no_report(self):
+        cat, eng, block, rows, ids = self.world(nbind=1)
+        self.assertEqual(self.aw.add_alternates(block, rows, cat, ids, eng), (block, []))
+
+    def test_alternate_slot_not_zero(self):
+        cat, eng, block, rows, ids = self.world()
+        block = block[:AW_REC + 0x60] + struct.pack(">I", 0x10)
+        with self.assertRaisesRegex(ValueError, r"0x40: \+0x60 already holds 0x10"):
+            self.aw.add_alternates(block, rows, cat, ids, eng)
+
+    def test_targets_match_blocks(self):
+        cat = _AwCat({0x10: (-2, 5), 0x20: (-2, 7), 0x30: (-2, 6), 0x40: (-2, 8)},
+                     directory=[(1, 0x300), (1, 0x400), (1, 0x500), (3, 0x600)])
+        binds = {0x300: [AW_MAIN, (0x20, 0x80, 0x90, None, None)],   # written: object 7 has id 3
+                 0x400: [AW_MAIN, (0x30, 0x80, 0x90, None, None)],   # refused: object 6 has no mapped id
+                 0x500: [AW_MAIN],                                   # no alternate
+                 0x600: [AW_MAIN, (0x40, 0x80, 0x90, None, None)]}   # a tag-3 row: neither user may read it as a chain
+        eng = _AwEngine(cat, {o: _AwChain(o) for o in binds}, binds)
+        records = [0x40, 0xA4, 0x108, 0x16C]     # the tag-3 row gets a zero slot of its own: read as a chain, it
+        rows = [dict(kind=1, source_offset=o, record_offset=r) for o, r in zip((0x300, 0x400, 0x500), records)]
+        rows.append(dict(kind=3, source_offset=0x600, record_offset=0x16C))   # would be written, not refused
+        out, report = self.aw.add_alternates(_aw_block(0x1D0, records), rows, cat, AW_IDS, eng)
+        self.assertEqual([(r["source_offset"], r["status"]) for r in report], [(0x300, "written"), (0x400, "refused")])
+        written = {r["object"] for r in report if r["status"] == "written"}
+        self.assertEqual(written, {7})                   # non-empty: the agreement below is not between two empties
+        self.assertEqual(self.aw.alternate_targets(cat, AW_IDS, eng), written)
+
+    def install_world(self, alternates=True):
+        """An engine whose chain writer and layout are fakes of the originals (their real signatures,
+        doa2u_chain_writer.py:21 and doa2u_layout.py:21), each recording what it received."""
+        cat = _AwCat({0x10: (-2, 5), 0x20: (-2, 7), 0x40: (5, 8)}, directory=[(1, 0x300), (1, 0x400), (3, 0x600)])
+        binds = {0x300: [AW_MAIN, (0x20, 0x80, 0x90, None, None)] if alternates else [AW_MAIN],
+                 0x400: [AW_MAIN, (0x40, 0x80, 0x90, None, None)] if alternates else [AW_MAIN],  # tag 5: refused,
+                 0x600: [AW_MAIN]}                                                             # its object 8 has an id
+        eng = _AwEngine(cat, {o: _AwChain(o) for o in binds}, binds)
+        block = _aw_block(0x108, [0x40, 0xA4])
+        rows = [dict(kind=1, source_offset=0x300, record_offset=0x40), dict(kind=1, source_offset=0x400, record_offset=0xA4)]
+        calls = []
+
+        def costume_physics(cat_, ids_, selected=None, include_soft=True, include_copies=True):
+            calls.append(("physics", cat_, ids_, selected, include_soft, include_copies))
+            return block, rows
+
+        def layout(source, cat_, full_physics=True):
+            calls.append(("layout", source, cat_, full_physics))
+            return dict(ids=dict(AW_IDS), dynamic=[2, 9] if full_physics else [2], fitted={"x": 1})
+
+        eng.chain_writer.costume_physics = costume_physics
+        eng.layout.layout = layout
+        return cat, eng, block, rows, calls
+
+    def test_install_wraps_both(self):
+        cat, eng, block, rows, calls = self.install_world()
+        originals = (eng.chain_writer.costume_physics, eng.layout.layout)
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            self.assertIsNone(self.aw.install(eng))
+            got_block, got_rows = eng.chain_writer.costume_physics(cat, AW_IDS)
+        self.assertIsNot(eng.chain_writer.costume_physics, originals[0])
+        self.assertIsNot(eng.layout.layout, originals[1])
+        want_block, want_report = self.aw.add_alternates(block, rows, cat, AW_IDS, eng)
+        self.assertEqual(got_block, want_block)
+        self.assertGreater(len(got_block), len(block))
+        self.assertNotEqual(got_block[0xA0:0xA4], bytes(4))              # the written chain's slot
+        self.assertEqual(got_block[0x104:0x108], bytes(4))               # the refused chain's slot stays 0
+        self.assertIs(got_rows, rows)
+        self.assertEqual(calls, [("physics", cat, AW_IDS, None, True, True)])
+        self.assertEqual(printed.getvalue().splitlines(), [
+            "alternate: writer installed (pid %d, base None)" % os.getpid(),
+            "alternate: 0x300 object 7 written at 0x%x" % want_report[0]["block_at"],
+            "alternate: 0x400 object 8 refused: alternate tag 5 is not a direct/anchored binding"])
+        # selected, include_soft and include_copies reach the original unchanged, positional or by keyword
+        del calls[:]
+        with contextlib.redirect_stdout(io.StringIO()):
+            eng.chain_writer.costume_physics(cat, AW_IDS, {0x300}, False, False)
+            eng.chain_writer.costume_physics(cat, AW_IDS, selected={0x400}, include_soft=False, include_copies=False)
+        self.assertEqual([c[3:] for c in calls], [({0x300}, False, False), ({0x400}, False, False)])
+        # the layout: full physics adds the alternate target 7 (sorted in), never the refused chain's 8
+        del calls[:]
+        full = dict(ids=AW_IDS, dynamic=[2, 7, 9], fitted={"x": 1})
+        self.assertEqual(eng.layout.layout("SRC", cat), full)
+        self.assertEqual(eng.layout.layout("SRC", cat, True), full)
+        self.assertEqual(eng.layout.layout("SRC", cat, full_physics=True), full)
+        # full_physics False, positional as doa2u_body_writer.py:82 passes it, and by keyword: the original's result
+        stiff = dict(ids=AW_IDS, dynamic=[2], fitted={"x": 1})
+        self.assertEqual(eng.layout.layout("SRC", cat, False), stiff)
+        self.assertEqual(eng.layout.layout("SRC", cat, full_physics=False), stiff)
+        self.assertEqual([(c[1], c[3]) for c in calls], [("SRC", True)] * 3 + [("SRC", False)] * 2)
+        # no alternate: both return what the originals return
+        cat, eng, block, rows, calls = self.install_world(alternates=False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.aw.install(eng)
+            self.assertEqual(eng.chain_writer.costume_physics(cat, AW_IDS), (block, rows))
+        self.assertEqual(eng.layout.layout("SRC", cat), dict(ids=AW_IDS, dynamic=[2, 9], fitted={"x": 1}))
+
+    # ---- the process shape (P4): argv, the two modes, and the three refusals before anything runs
+    def engine_modules(self, engine_zip, origin=None):
+        """sys.modules entries standing for the engine modules step mode reaches through importlib; `seen` records each
+        run of the editor worker's main with its argv and the costume_physics installed at that moment."""
+        seen = []
+
+        def module(name, **attrs):
+            m = types.ModuleType(name)
+            m.__dict__.update(attrs)
+            return m
+
+        body = module("doa2u_body_writer")
+        body.__spec__ = importlib.machinery.ModuleSpec(
+            "doa2u_body_writer", None, origin=origin or os.path.join(engine_zip, "doa2u_body_writer.py"))
+        mods = {
+            "doa2u_body_writer": body,
+            "doa2u_chain_writer": module("doa2u_chain_writer", costume_physics=lambda *a, **k: None,
+                                         bindings=lambda cat, chain: [], Chain=types.SimpleNamespace(read=None),
+                                         mapped_destinations=lambda *a: None, append=_engine_append, put=_engine_put),
+            "doa2u_layout": module("doa2u_layout", layout=lambda *a, **k: None),
+            "doa2u_normal_writer": module("doa2u_normal_writer", normal_program=lambda *a: 0),
+            "numpy": module("numpy", eye=lambda n: ("eye", n)),
+            "tools.character_editor_app.worker": module("tools.character_editor_app.worker", main=lambda: seen.append(
+                (list(sys.argv[1:]), sys.modules["doa2u_chain_writer"].costume_physics))),
+        }
+        return mods, seen
+
+    def run_main(self, argv, pivot, mods):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(self.aw, "_pivot", lambda: pivot), mock.patch.dict(sys.modules, mods), \
+                mock.patch.object(sys, "argv", ["alt_worker.py"] + argv), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = self.aw.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_argv(self):
+        pivot = _AwPivot(os.path.join(self.tmp, "engine.zip"))
+        mods, seen = self.engine_modules(pivot.engine_zip)
+        executed = []
+        cli = types.ModuleType("tools.doa2u_resources.cli")
+        cli.script = lambda name, config, log, mode=None: executed.append(("original", name, config, log, mode))
+        cli.execute = lambda command, log: executed.append(("execute", list(command), log))
+        mods["tools.doa2u_resources.cli"] = cli
+        # top mode: --alt-base X leaves argv before the editor main; the body writer step runs as the step command
+        code, _, err = self.run_main(["--build", "r.json", "--alt-base", "pivot", "--output", "out"], pivot, mods)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual([s[0] for s in seen], [["--build", "r.json", "--output", "out"]])
+        self.assertEqual(pivot.calls, ["bootstrap"])
+        cli.script("research/doa2u_body_writer.py", "cfg.json", "log.txt", "basic")
+        cli.script("research/doa2u_body_writer.py", "cfg2.json", "log2.txt")
+        cli.script("research/fit_doa2u_conversion.py", "cfg3.json", "log3.txt", "prepare")
+        me = os.path.abspath(self.aw.__file__)
+        step = [sys.executable, "-B", me, "--alt-step", "--alt-base", "pivot", "--step", "doa2u_body_writer"]
+        self.assertEqual(executed, [("execute", step + ["basic", "--config", "cfg.json"], "log.txt"),
+                                    ("execute", step + ["--config", "cfg2.json"], "log2.txt"),
+                                    ("original", "research/fit_doa2u_conversion.py", "cfg3.json", "log3.txt",
+                                     "prepare")])
+        # step mode, base editor: the wrapper is installed, then the editor main runs with the alt flags removed
+        del seen[:]
+        pivot = _AwPivot(pivot.engine_zip)
+        original = mods["doa2u_chain_writer"].costume_physics
+        code, out, err = self.run_main(["--alt-step", "--alt-base", "editor", "--step", "doa2u_body_writer", "basic",
+                                        "--config", "c.json"], pivot, mods)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], ["--step", "doa2u_body_writer", "basic", "--config", "c.json"])
+        self.assertIsNot(seen[0][1], original)
+        self.assertEqual(pivot.calls, ["bootstrap"])
+        self.assertIn("alternate: writer installed (pid %d, base editor)" % os.getpid(), out.splitlines())
+        # step mode, base pivot: pivot_worker.step_mode gets the same argv, the wrapper already installed
+        mods, seen = self.engine_modules(pivot.engine_zip)
+        pivot = _AwPivot(pivot.engine_zip)
+        original = mods["doa2u_chain_writer"].costume_physics
+        code, out, err = self.run_main(["--alt-step", "--alt-base", "pivot", "--step", "doa2u_body_writer",
+                                        "--config", "c.json"], pivot, mods)
+        self.assertEqual((code, err, seen), (0, "", []))
+        self.assertEqual(pivot.calls[0], "bootstrap")
+        self.assertEqual(pivot.calls[1][:2], ("step_mode", ["--step", "doa2u_body_writer", "--config", "c.json"]))
+        self.assertEqual(len(pivot.calls), 2)
+        self.assertIsNotNone(pivot.calls[1][2])
+        self.assertIsNot(pivot.calls[1][2], original)
+        self.assertIn("alternate: writer installed (pid %d, base pivot)" % os.getpid(), out.splitlines())
+        # a missing or unknown base: exit 3 with the reason, nothing run
+        for argv, reason in ((["--build", "r.json"], "no --alt-base given (editor or pivot)"),
+                             (["--alt-step", "--step", "doa2u_body_writer"], "no --alt-base given (editor or pivot)"),
+                             (["--alt-base", "eye", "--build", "r.json"], "unknown --alt-base 'eye' (editor or pivot)"),
+                             (["--build", "r.json", "--alt-base"], "unknown --alt-base None (editor or pivot)")):
+            pivot = _AwPivot(pivot.engine_zip)
+            mods, seen = self.engine_modules(pivot.engine_zip)
+            code, out, err = self.run_main(argv, pivot, mods)
+            self.assertEqual((code, err, out, pivot.calls, seen), (3, "alternate: refused: %s\n" % reason, "", [], []),
+                             argv)
+
+    def test_refused_without_engine_zip(self):
+        # the real pivot_worker (loaded by file path) under this interpreter, which is not the editor's
+        mods, seen = self.engine_modules(os.path.join(self.tmp, "engine.zip"))
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["--alt-step", "--alt-base", "editor", "--step", "doa2u_body_writer", "--config", "c.json"]
+        path, environ = list(sys.path), os.environ.get("DOA4_EDITOR_BUNDLE")
+        with mock.patch.dict(sys.modules, mods), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = self.aw.main(argv)
+        self.assertEqual(code, 3)
+        self.assertRegex(err.getvalue(), r"^alternate: refused: .* is not the editor's embedded Python "
+                                         r"\(no engine\.zip / worker\.py in .*\)\n$")
+        self.assertEqual((out.getvalue(), seen, list(sys.path), os.environ.get("DOA4_EDITOR_BUNDLE")),
+                         ("", [], path, environ))
+        self.assertEqual(os.path.normcase(self.aw._pivot().__file__),
+                         os.path.normcase(os.path.join(PACKAGE_DIR, "pivot_worker.py")))
+
+    def test_refused_without_body_writer(self):
+        engine_zip = os.path.join(self.tmp, "engine.zip")
+        for origin, where in ((None, "None"), (os.path.join(self.tmp, "elsewhere", "doa2u_body_writer.py"), "elsewhere")):
+            pivot = _AwPivot(engine_zip)
+            mods, seen = self.engine_modules(engine_zip, origin)
+            original = mods["doa2u_chain_writer"].costume_physics
+            if origin is None:
+                del mods["doa2u_body_writer"]            # not importable at all (nothing on sys.path provides it)
+            code, out, err = self.run_main(["--alt-step", "--alt-base", "editor", "--step", "doa2u_body_writer",
+                                            "--config", "c.json"], pivot, mods)
+            self.assertEqual((code, out, seen, pivot.calls), (3, "", [], ["bootstrap"]), where)
+            self.assertRegex(err, r"^alternate: refused: doa2u_body_writer not found in .*engine\.zip \(found .*%s.*\)\n$"
+                             % where, where)
+            self.assertIs(mods["doa2u_chain_writer"].costume_physics, original)
+
+    def test_refused_wrapped_attribute_missing(self):
+        engine_zip = os.path.join(self.tmp, "engine.zip")
+        for module, name in (("doa2u_chain_writer", "costume_physics"), ("doa2u_layout", "layout")):
+            pivot = _AwPivot(engine_zip)
+            mods, seen = self.engine_modules(engine_zip)
+            delattr(mods[module], name)
+            kept = {m: dict(vars(mods[m])) for m in ("doa2u_chain_writer", "doa2u_layout")}
+            for base in ("editor", "pivot"):
+                code, out, err = self.run_main(["--alt-step", "--alt-base", base, "--step", "doa2u_body_writer",
+                                                "--config", "c.json"], pivot, mods)
+                self.assertEqual((code, out, err, seen), (3, "", "alternate: refused: %s has no %s\n" % (module, name),
+                                                          []), (module, base))
+                self.assertEqual({m: dict(vars(mods[m])) for m in kept}, kept)   # nothing installed half-way
+            self.assertEqual(pivot.calls, ["bootstrap", "bootstrap"])
+
+    def test_refused_engine_name_missing(self):
+        # the other names the writer reads (load_engine): a missing one, or a module that cannot be imported at all
+        # (nothing on this sys.path provides doa2u_layout), refuses the same way, before anything is installed
+        engine_zip = os.path.join(self.tmp, "engine.zip")
+        for module, name, reason in (("doa2u_chain_writer", "bindings", "doa2u_chain_writer has no bindings"),
+                                     ("doa2u_normal_writer", "normal_program",
+                                      "doa2u_normal_writer has no normal_program"),
+                                     ("doa2u_layout", None, "cannot import doa2u_layout: ")):
+            pivot = _AwPivot(engine_zip)
+            mods, seen = self.engine_modules(engine_zip)
+            original = mods["doa2u_chain_writer"].costume_physics
+            if name:
+                delattr(mods[module], name)
+            else:
+                del mods[module]
+            code, out, err = self.run_main(["--alt-step", "--alt-base", "editor", "--step", "doa2u_body_writer",
+                                            "--config", "c.json"], pivot, mods)
+            self.assertEqual((code, out, seen, pivot.calls), (3, "", [], ["bootstrap"]), reason)
+            self.assertTrue(err.startswith("alternate: refused: " + reason), err)
+            self.assertIs(mods["doa2u_chain_writer"].costume_physics, original)
+
+    def test_pivot_worker_unchanged(self):
+        # pivot_worker.py's SHA-256 is in every pivot reuse key (design D3): it may not change at all; alt_worker runs
+        # its _bootstrap on both bases and its step_mode on base pivot
+        with open(os.path.join(PACKAGE_DIR, "pivot_worker.py"), "rb") as f:
+            data = f.read().replace(bytes([13]), b"")
+        self.assertEqual(_sha256_of(data), self.PIVOT_WORKER_SHA256)
 
 
 if __name__ == "__main__":
