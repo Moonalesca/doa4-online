@@ -125,6 +125,7 @@ REX_EXTERN(__imp__sub_823C15E8);
 REX_EXTERN(__imp__sub_825211D0);
 REX_EXTERN(__imp__sub_82526B78);
 // doa4_doa2u_hooks.cpp: the DOA2U half of the costume lookup's one hook (sub_82526B78 below); it may set ctx.r5.
+// C linkage (this block), defined extern "C" there.
 void doa4_doa2u_preview_lookup_args(PPCContext& ctx, uint8_t* base);
 }
 

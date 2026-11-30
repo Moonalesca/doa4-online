@@ -304,7 +304,8 @@ REX_HOOK_RAW(sub_82525848) {
 // caller passes through. This is the DOA2U half of the ONE hook on the lookup, which lives in doa4_suits_hooks.cpp
 // (a guest function takes one hook; the real online costume gate's half acts on the answer there): it only sets the
 // call's r5 before that hook runs the original, and never calls the original itself.
-void doa4_doa2u_preview_lookup_args(PPCContext& ctx, uint8_t* base) {
+// C linkage: doa4_suits_hooks.cpp declares it inside its extern "C" block.
+extern "C" void doa4_doa2u_preview_lookup_args(PPCContext& ctx, uint8_t* base) {
   if (!sel::AnyOutfits() || uint32_t(ctx.lr) != sel::kPreviewLookup) return;
   const int player = sel::PlayerIndex(ctx.r30.u32);
   if (player < 0) return;
