@@ -3458,16 +3458,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       any_applied = !applied.applied.empty();
       applied_records = applied.applied;  // Task 21
     }
-    if (doa4::rp::Get().mode == doa4::rp::Mode::kOnline) {  // Task 21: rule (b)'s facts, before any guest code
-      doa4::rpo::gate::LoadFacts facts;
-      for (uint32_t c = 0; c < doa4::costumes::kCharCount; ++c) facts.image_records[c] = image_records[c];
-      facts.applied = std::move(applied_records);
-      size_t replacing = 0;
-      for (const doa4::costumes::Applied& a : facts.applied) replacing += a.before >= 0 ? 1 : 0;
-      REXLOG_INFO("[doa4][RPO] retail-only load facts: {} Apply record(s), {} replacing a list entry",
-                  facts.applied.size(), replacing);
-      doa4::rpo::gate::SetLoadFacts(std::move(facts));
-    }
+    PublishRpoLoadFacts(image_records, std::move(applied_records));  // Task 21: rule (b)'s facts, before any guest code
     // The final guard state: Apply's counts (else the image's), and every model whose body files
     // are empty slots in the archives as the game reads them (through the installed overlays).
     const std::string guard_note = doa4::suits::MarkEmptySlots(&guard, guest_, game_root, installed);
@@ -3515,11 +3506,32 @@ class DeadOrAlive4App : public rex::ReXApp {
   // either (design 8, "the archive cannot be grown": plays retail; ruling C92); one log line names the step, and the
   // Extras tab's swimsuit status says so. Grown ptinfo blocks left behind by a failure after Grow stay allocated and
   // unused (accepted, ruling C72).
+  // Real online Task 21 (rule (b)): under DOA4_RP=online, hands the costume gate the image's model record counts (read
+  // before Apply) and this start's Apply records, before any guest code; nothing in any other mode. Both set-up routes
+  // call it once: InstallLobbyCostumes (every DOA4_RP=online process is a lobby process) and the match route of
+  // InstallSuitsAndColours (merge review r1 I1: 0.3.9's lobby return had left the second the only caller).
+  static void PublishRpoLoadFacts(const std::array<uint32_t, doa4::costumes::kCharCount>& image_records,
+                                  std::vector<doa4::costumes::Applied> applied) {
+    if (doa4::rp::Get().mode != doa4::rp::Mode::kOnline) return;
+    doa4::rpo::gate::LoadFacts facts;
+    for (uint32_t c = 0; c < doa4::costumes::kCharCount; ++c) facts.image_records[c] = image_records[c];
+    facts.applied = std::move(applied);
+    size_t replacing = 0;
+    for (const doa4::costumes::Applied& a : facts.applied) replacing += a.before >= 0 ? 1 : 0;
+    REXLOG_INFO("[doa4][RPO] retail-only load facts: {} Apply record(s), {} replacing a list entry",
+                facts.applied.size(), replacing);
+    doa4::rpo::gate::SetLoadFacts(std::move(facts));
+  }
+
   void InstallLobbyCostumes(ColourSetup* colour, const doa4::colour_costumes::Status& colours,
                             const std::filesystem::path& game_root, doa4::costumes::GuardState guard) {
     namespace lib = doa4::library;
     namespace cc = doa4::colour_costumes;
     using doa4::costumes::kCharCount;
+    // Real online Task 21 (rule (b)), on this route too: a DOA4_RP=online process is always a lobby process, so the
+    // facts are handed over here (merge review r1 I1). `guard` holds the image's record counts until Apply below.
+    const auto image_records = guard.records;
+    std::vector<doa4::costumes::Applied> applied_records;
     rex::Runtime* rt = runtime();
     rex::memory::Memory* memory = rt->memory();
     const auto alloc = [memory](uint32_t size) { return memory->SystemHeapAlloc(size); };
@@ -3900,6 +3912,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       doa4::unlocks::SetSuitCostumes(suit_counts);
       guard = applied.guard;
       any_applied = !applied.applied.empty();
+      applied_records = applied.applied;  // Task 21
       // Ruling C15: every library costume in the tables is counted in the suit counts (g_suit_costumes gets the same
       // array), read back from the installed counts. Ruling C77: per character the retail maximum, the colour slots and
       // library costumes listed, each one's count in the tables (a slot taking over a list entry adds none) and the new
@@ -3935,6 +3948,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     } else if (force) {
       REXLOG_WARN("[doa4][LIBRARY] test: nothing forced (no library in place)");
     }
+    PublishRpoLoadFacts(image_records, std::move(applied_records));  // Task 21: rule (b)'s facts, before any guest code
     // The final guard state: Apply's counts (else the image's), and every model whose body files are empty slots in the
     // archives as the game reads them (the installed overlays, the second table's rows).
     const std::string guard_note = doa4::suits::MarkEmptySlots(&guard, guest_, game_root, installed);
