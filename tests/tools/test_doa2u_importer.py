@@ -3746,11 +3746,11 @@ class AlternateWriterTests(TempCase):
         from tools.doa2u_importer import alt_worker
         self.aw = alt_worker
 
-    def world(self, alt=(-2, 7), mode=1, ids=None, nbind=2, normal=None):
+    def world(self, alt=(-2, 7), mode=1, ids=None, nbind=2, normal=None, pattern=0x20):
         """The WRITE fixture: one chain row (record at AW_REC in an AW_LEN-byte block, +0x60 zero), its second binding
         tag -2 object 7 (id 3). Each refusal fixture changes exactly one property of it."""
         cat = _AwCat({0x10: (-2, 5), 0x20: alt, 0x50: (-2, 2)})
-        binds = [AW_MAIN, (0x20, 0x80, 0x90, None, normal), (0x50, 0xA0, 0xB0, None, None)][:nbind]
+        binds = [AW_MAIN, (pattern, 0x80, 0x90, None, normal), (0x50, 0xA0, 0xB0, None, None)][:nbind]
         eng = _AwEngine(cat, {AW_SRC: _AwChain(AW_SRC, mode)}, {AW_SRC: binds})
         rows = [dict(kind=1, source_offset=AW_SRC, record_offset=AW_REC)]
         return cat, eng, _aw_block(AW_LEN, [AW_REC]), rows, dict(AW_IDS if ids is None else ids)
@@ -3813,6 +3813,25 @@ class AlternateWriterTests(TempCase):
         # defensive, fake-only: the engine's bindings() returns at most 2 entries (chain_mesh.py:16-22)
         self.assert_refused("more than one alternate", nbind=3)
 
+    def test_alternate_refused_no_pattern(self):
+        # review Minor 2: a zero pattern pointer (bindings() gives None, chain_mesh.py:21) is a refused line, not a
+        # TypeError; the report's object is None and the wrapper prints it
+        cat, eng, block, rows, ids = self.world(pattern=None)
+        out, report = self.aw.add_alternates(block, rows, cat, ids, eng)
+        self.assertEqual(out, block)
+        self.assertEqual(report, [dict(source_offset=AW_SRC, record_offset=AW_REC, object=None, status="refused",
+                                       reason="alternate has no pattern", block_at=None)])
+        cat.directory = [dict(tag=1, offset=AW_SRC)]
+        self.assertEqual(self.aw.alternate_targets(cat, ids, eng), set())
+        eng.chain_writer.costume_physics = lambda cat_, ids_, *a, **k: (block, rows)
+        eng.layout.layout = lambda source, cat_, full_physics=True: dict(ids=ids, dynamic=[2])
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            self.aw.install(eng)
+            self.assertEqual(eng.chain_writer.costume_physics(cat, ids), (block, rows))
+        self.assertEqual(printed.getvalue().splitlines()[1:],
+                         ["alternate: 0x300 object None refused: alternate has no pattern"])
+
     def test_alternate_single_binding_no_report(self):
         cat, eng, block, rows, ids = self.world(nbind=1)
         self.assertEqual(self.aw.add_alternates(block, rows, cat, ids, eng), (block, []))
@@ -3824,18 +3843,28 @@ class AlternateWriterTests(TempCase):
             self.aw.add_alternates(block, rows, cat, ids, eng)
 
     def test_targets_match_blocks(self):
-        cat = _AwCat({0x10: (-2, 5), 0x20: (-2, 7), 0x30: (-2, 6), 0x40: (-2, 8)},
-                     directory=[(1, 0x300), (1, 0x400), (1, 0x500), (3, 0x600)])
+        cat = _AwCat({0x10: (-2, 5), 0x20: (-2, 7), 0x30: (-2, 6), 0x40: (-2, 8), 0x50: (5, 8)},
+                     directory=[(1, 0x300), (1, 0x400), (1, 0x500), (3, 0x600), (1, 0x700), (1, 0x800)])
         binds = {0x300: [AW_MAIN, (0x20, 0x80, 0x90, None, None)],   # written: object 7 has id 3
                  0x400: [AW_MAIN, (0x30, 0x80, 0x90, None, None)],   # refused: object 6 has no mapped id
                  0x500: [AW_MAIN],                                   # no alternate
-                 0x600: [AW_MAIN, (0x40, 0x80, 0x90, None, None)]}   # a tag-3 row: neither user may read it as a chain
-        eng = _AwEngine(cat, {o: _AwChain(o) for o in binds}, binds)
-        records = [0x40, 0xA4, 0x108, 0x16C]     # the tag-3 row gets a zero slot of its own: read as a chain, it
-        rows = [dict(kind=1, source_offset=o, record_offset=r) for o, r in zip((0x300, 0x400, 0x500), records)]
-        rows.append(dict(kind=3, source_offset=0x600, record_offset=0x16C))   # would be written, not refused
-        out, report = self.aw.add_alternates(_aw_block(0x1D0, records), rows, cat, AW_IDS, eng)
-        self.assertEqual([(r["source_offset"], r["status"]) for r in report], [(0x300, "written"), (0x400, "refused")])
+                 0x600: [AW_MAIN, (0x40, 0x80, 0x90, None, None)],   # a tag-3 row: neither user may read it as a chain
+                 0x700: [AW_MAIN, (0x40, 0x80, 0x90, None, None)],   # review: refused, chain mode 3 (object 8 mapped)
+                 0x800: [AW_MAIN, (0x50, 0x80, 0x90, None, None)]}   # review: refused, tag 5 (object 8 mapped)
+        chains = {o: _AwChain(o) for o in binds}
+        chains[0x700] = _AwChain(0x700, mode=3)
+        eng = _AwEngine(cat, chains, binds)
+        records = [0x40, 0xA4, 0x108, 0x16C, 0x1D0, 0x234]   # the tag-3 row gets a zero slot of its own (0x16C):
+        rows = [dict(kind=1, source_offset=o, record_offset=r)   # read as a chain, it would be written, not refused
+                for o, r in zip((0x300, 0x400, 0x500), records)]
+        rows.append(dict(kind=3, source_offset=0x600, record_offset=0x16C))
+        rows += [dict(kind=1, source_offset=0x700, record_offset=0x1D0), dict(kind=1, source_offset=0x800,
+                                                                             record_offset=0x234)]
+        out, report = self.aw.add_alternates(_aw_block(0x298, records), rows, cat, AW_IDS, eng)
+        self.assertEqual([(r["source_offset"], r["status"], r["reason"]) for r in report],
+                         [(0x300, "written", None), (0x400, "refused", "object 6 has no mapped id"),
+                          (0x700, "refused", "chain mode 3"),
+                          (0x800, "refused", "alternate tag 5 is not a direct/anchored binding")])
         written = {r["object"] for r in report if r["status"] == "written"}
         self.assertEqual(written, {7})                   # non-empty: the agreement below is not between two empties
         self.assertEqual(self.aw.alternate_targets(cat, AW_IDS, eng), written)
@@ -4067,6 +4096,20 @@ class AlternateWriterTests(TempCase):
             self.assertEqual((code, out, seen, pivot.calls), (3, "", [], ["bootstrap"]), reason)
             self.assertTrue(err.startswith("alternate: refused: " + reason), err)
             self.assertIs(mods["doa2u_chain_writer"].costume_physics, original)
+
+    def test_refused_pivot_worker_unloadable(self):
+        # review Minor 3: pivot_worker.py that cannot be loaded is a refusal (exit 3), never a traceback
+        missing = os.path.join(self.tmp, "gone", "pivot_worker.py")
+        mods, seen = self.engine_modules(os.path.join(self.tmp, "engine.zip"))
+        for argv in (["--alt-step", "--alt-base", "editor", "--step", "doa2u_body_writer", "--config", "c.json"],
+                     ["--alt-base", "pivot", "--build", "r.json"]):
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(self.aw, "PIVOT_WORKER", missing), mock.patch.dict(sys.modules, mods), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = self.aw.main(argv)
+            self.assertEqual((code, out.getvalue(), seen), (3, "", []), argv)
+            self.assertTrue(err.getvalue().startswith("alternate: refused: cannot load %s (FileNotFoundError: " % missing),
+                            err.getvalue())
 
     def test_pivot_worker_unchanged(self):
         # pivot_worker.py's SHA-256 is in every pivot reuse key (design D3): it may not change at all; alt_worker runs

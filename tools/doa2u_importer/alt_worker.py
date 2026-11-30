@@ -60,6 +60,8 @@ def alternate(cat, chain, ids, engine):
     if len(found) > 2:
         return "more than one alternate"
     binding = found[1]
+    if binding[0] is None:              # a zero pattern pointer (bindings() maps 0 to None, chain_mesh.py:21)
+        return "alternate has no pattern"
     tag, obj = _pattern(cat, binding)
     if tag not in (-2, -1):
         return "alternate tag %d is not a direct/anchored binding" % tag
@@ -109,7 +111,8 @@ def add_alternates(block, rows, cat, ids, engine):
         if len(found) < 2:
             continue
         entry = dict(source_offset=row["source_offset"], record_offset=row["record_offset"],
-                     object=_pattern(cat, found[1])[1], status="refused", reason=None, block_at=None)
+                     object=_pattern(cat, found[1])[1] if found[1][0] is not None else None, status="refused",
+                     reason=None, block_at=None)
         result = alternate(cat, chain, ids, engine)
         if isinstance(result, str):
             entry["reason"] = result
@@ -148,7 +151,7 @@ def install(engine, base=None):
         block, rows = original_physics(cat, ids, *args, **kwargs)
         block, report = add_alternates(block, rows, cat, ids, engine)
         for entry in report:
-            head = "alternate: %#x object %d" % (entry["source_offset"], entry["object"])
+            head = "alternate: %#x object %s" % (entry["source_offset"], entry["object"])
             if entry["status"] == "written":
                 print("%s written at %#x" % (head, entry["block_at"]), flush=True)
             else:
@@ -194,12 +197,18 @@ def load_engine():
                                  chain_writer=chain_writer, layout=layout_module, **names)
 
 
+PIVOT_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pivot_worker.py")
+
+
 def _pivot():
-    """pivot_worker.py from this folder, by file path (it is a script beside this one, never edited)."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pivot_worker.py")
-    spec = importlib.util.spec_from_file_location("doa2u_pivot_worker", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    """pivot_worker.py from this folder, by file path (it is a script beside this one, never edited); AltRefused when
+    it cannot be loaded."""
+    try:
+        spec = importlib.util.spec_from_file_location("doa2u_pivot_worker", PIVOT_WORKER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except (OSError, ImportError, SyntaxError) as e:
+        raise AltRefused("cannot load %s (%s: %s)" % (PIVOT_WORKER, type(e).__name__, e))
     return module
 
 
@@ -263,11 +272,13 @@ def step_mode(pivot, base, rest):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    pivot = _pivot()
+    refused = (AltRefused,)            # read when an exception is handled: pivot's class joins once pivot is loaded
     try:
+        pivot = _pivot()
+        refused = (AltRefused, pivot.PivotRefused)
         base, rest = parse(argv)
         (step_mode if STEP_FLAG in argv else top_mode)(pivot, base, rest)
-    except (AltRefused, pivot.PivotRefused) as e:
+    except refused as e:
         print("alternate: refused: %s" % e, file=sys.stderr, flush=True)
         return REFUSED_EXIT
     return 0
