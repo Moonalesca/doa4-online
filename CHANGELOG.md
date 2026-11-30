@@ -6,6 +6,23 @@
 - **RecompLauncher can install the game.** The download is now `DOA4-<tag>-Windows-x64.zip` and carries a
   `recomplauncher.json`, so [RecompLauncher](https://github.com/elripalda/RecompLauncher) can set the game up from
   your own copy and back up its saves (issue #27).
+- **The hotkeys can be rebound.** The Controls tab of the Esc menu has a **Hotkeys** table: the menu, fullscreen,
+  photo, frames per second, online ping, audio-glitch mark, diagnostics, debug, settings and console keys. Click a
+  key and press the one you want, **Clear** a row, or use **Reset hotkeys**. A key another row already uses is
+  swapped, the menu always keeps a key, and your keys are kept for the next start, also after an online session.
+- **F11 switches between fullscreen and windowed.** From windowed it goes to borderless fullscreen, or to exclusive
+  fullscreen when exclusive was your last fullscreen pick. During an online session the change is not saved.
+- **The controller opens the Esc menu.** The Xbox / PS button (also Share on a Series controller and the PS
+  touchpad) opens and closes the menu, and the controller then drives it: D-pad or left stick to move, A to press,
+  B to go back, LB and RB for the tabs. The game does not see that button. It needs the SDL input backend (the
+  default); Windows' Xbox Game Bar and Steam's overlay may also react to that button, and the README says how to
+  turn them off.
+- **Quit Game asks first.** The Esc menu's **Quit Game** opens a small window, "Quit the game? Any unsaved progress
+  will be lost." (in an online session also "You will leave the online session."; while a DOA2U or DOAX2 costume
+  import is running, also that the import will stop and is offered again at the next start): **Quit** closes the
+  game, and **Cancel** (highlighted first) or the controller's **B** goes back to the menu.
+- **The controller reaches Quit Game from the Online tab.** In the Esc menu, with the **Online** tab's name
+  highlighted, **Right** goes to **Quit Game**, and **Left** comes back to the tab.
 - **Alpha-152's teleport light takes her colour costume's colour.** In one of her colour costumes, the light of her
   teleport is drawn in that costume's colour instead of the retail teal, for each fighter on its own (also in Tag,
   online and in replays).
@@ -47,6 +64,11 @@
   The game now stops those wake-ups before it shuts the threads down, also in online matches, recordings and replays.
   Saves and settings were never affected. In tests, closes crashed 5 of 6 times before and 0 of 25 after (menus,
   offline and recording).
+- **Saving settings with the F4 overlay no longer breaks the settings file.** **Save to config** in the F4 overlay
+  broke the settings file when a value held a quote or a backslash (for example a custom photo folder). Such values
+  are now saved correctly. A file an earlier build already broke is not loaded at start (the game starts with default
+  settings, and the settings in that file do not come back): set what you need and press **Save to config** again to
+  write a good file, or delete `dead_or_alive_4.toml`.
 
 ## 0.3.8 (2026-11-24)
 

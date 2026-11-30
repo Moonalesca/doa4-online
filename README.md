@@ -208,12 +208,18 @@ only shows them with its beta button. Online, both players still need the same r
 ## The Esc menu and hotkeys
 
 Press **Esc** at any time in the game to open the menu, and **Esc** again (or **Close (Esc)** at the
-bottom) to close it. Your choices are saved to `dead_or_alive_4.toml` next to the exe and come back on
+bottom) to close it. You can also open and close it with the Xbox / PS button of a controller (see
+**The menu from a controller** below). **Esc** is the menu's key until you change it
+under **Controls > Hotkeys**; the other keys named below are the defaults. Your choices are saved to `dead_or_alive_4.toml` next to the exe and come back on
 the next start. The menu has five tabs: **Game**, **Controls**, **Photo**, **Extras** and **Online**.
+The red **Quit Game** button at the top right asks first ("Quit the game? Any unsaved progress will be lost."):
+**Quit** closes the game, and **Cancel** (highlighted first) goes back to the menu. While a DOA2U or DOAX2
+costume import is running, the window also says that the import will stop and is offered again at the next start.
 
 **Game**, from the top:
 - **Display mode:** Windowed, Borderless fullscreen, or Exclusive fullscreen (experimental). The note
-  under it: "Experimental: measured no lower input lag than borderless fullscreen."
+  under it: "Experimental: measured no lower input lag than borderless fullscreen." **F11** switches
+  between fullscreen and windowed without opening the menu (see **Hotkeys** below).
 - **VSync** (off unless you turn it on): "Removes tearing on monitors without G-Sync/FreeSync; can add up
   to one screen refresh of input lag."
 - **Output size:** the size of the window in Windowed, the monitor mode in Exclusive fullscreen, and
@@ -257,10 +263,29 @@ The top of the Game tab:
   your own setting: online, the other player's game is not affected.
 - **Keyboard:** **Use keyboard as controller** turns keyboard play on. Choose which player the
   keyboard is (**P1** to **P4**), click an action and press the key you want for it; **Reset keyboard**
-  restores the defaults. Esc opens the menu, so the keyboard's Start is Enter.
+  restores the defaults. Esc opens the menu, so the keyboard's Start is Enter. The **Guide** row (no key
+  by default) opens and closes the menu from the keyboard, while **Use keyboard as controller** is on;
+  the game never sees that key as a button.
+- **Hotkeys:** a table under the keyboard keys with one row for each key that does something outside the
+  fight: **Open / close this menu** (Esc), **Fullscreen / windowed** (F11), **Take a photo** (F12),
+  **Show frames per second** (F7), **Show online ping and delay** (F9), **Mark an audio glitch in the
+  online log** (F8), **Diagnostics overlay** (F6), **Debug overlay** (F3), **Settings overlay** (F4) and
+  **Console** (Backtick). Click a key, press the key you want (Esc cancels; a mouse button is not
+  accepted here), and the row shows it at once. **Clear** sets a row to "(none)": it then has no key.
+  **Reset hotkeys** puts every row back to the key named above. Your keys are saved and come back on the
+  next start, also when you change them during an online session (they are your own, like the keyboard
+  keys).
+  - If the key you press is already used by another row (in this table or in the keyboard table), the
+    two swap: the other row gets the key this row had.
+  - The menu always keeps a key: it has no **Clear**, and a change that would leave it without one
+    is refused with "The menu needs a key: pick another key for ...".
+  - **Reset hotkeys** and **Reset keyboard** can take a key from a row of the other table. That row is
+    then set to "(none)", and the red line under the table says so ("Set to (none), its key is used by
+    the reset: ..."). Set it again if you want it.
+  - Text and buttons that name a key (the **Show FPS** box, **Close**, the Photo tab) show the key you set.
 
 **Photo**
-- **F12** saves a photo of the game's own frame at the render scale, without any overlay.
+- **F12** (or the key you set for **Take a photo**) saves a photo of the game's own frame at the render scale, without any overlay.
 - **Format:** PNG at monitor size (the default), PNG at full render size, or JPG at full render size.
 - **Folder:** where photos go (default `Pictures\DOA4`): **Choose folder...**, **Open folder**, and
   **Use default** to go back to the default.
@@ -321,15 +346,52 @@ session (button remaps, the keyboard keys and player, **Use keyboard as controll
 **Vibration (Player N)**) are your own and are kept. Other settings changed during a session are
 restored when it ends.
 
+**The menu from a controller**
+
+Press the **Xbox button** (or the **PS button**) of a controller while the game window has focus to open
+the menu, and press it again to close it. The game never sees that button. The controller that opened the
+menu drives it:
+- The D-pad or the left stick moves, **A** presses the highlighted control, **B** goes back (it closes an
+  open drop-down list).
+- **LB** and **RB** step to the previous and next tab.
+- With the **Online** tab's name highlighted, **Right** goes up to **Quit Game** and **Left** comes back,
+  and in the window **Quit Game** opens, **B** is the same as **Cancel**.
+- The key buttons in the Keyboard and Hotkeys tables are skipped (a key is pressed on the keyboard, or
+  clicked with the mouse); **Clear** and **Reset hotkeys** can be reached. To give a controller control a
+  new button, click its row, then press the button (**A** or any other).
+- On a Series controller the **Share** button, and on a PS controller the touchpad, open and close the
+  menu too.
+- Windows' Xbox Game Bar may open on the same button. Turn it off in **Settings > Gaming > Xbox Game Bar**
+  ("Open Xbox Game Bar using this button on a controller"). Steam's overlay can also take the button when the
+  game is started through Steam: turn off its controller shortcut in Steam's settings (**Settings >
+  Controller**), or start the game outside Steam.
+- The controller menu needs the SDL input backend (`input_backend = sdl`, the default). With another
+  backend the Controls tab says "Controller remapping needs the SDL input backend (input_backend =
+  sdl)." and the button does nothing. Esc and the mouse work as always.
+- The menu is opened from the controller only while `guide_button` is on. The game turns it on at start-up
+  unless `dead_or_alive_4.toml` sets it; `guide_button = false` there turns the controller's way in off.
+
+**F11** switches the window between fullscreen and windowed. From windowed it goes to borderless
+fullscreen; it goes to exclusive fullscreen if the last fullscreen mode you picked under **Display
+mode** was **Exclusive** (Windows only). From fullscreen it goes to windowed. The change is saved like a
+pick in the Game tab, except during an online session: then the window changes but nothing is saved, and
+when the session ends the game goes back to your saved display mode.
+
 **Hotkeys**
+
+These are the default keys; change them under **Controls > Hotkeys**.
 
 | Key | What it does |
 |---|---|
 | **Esc** | Opens and closes the menu |
+| **F11** | Fullscreen / windowed |
 | **F12** | Saves a photo |
 | **F7** | Shows the frames per second |
 | **F9** | Shows the online ping and input delay |
 | **F6** | Shows the diagnostics overlay |
+| **F3** | Shows the debug overlay |
+| **F4** | Shows the settings overlay |
+| **Backtick** | Opens the console |
 | **F8** | Online: marks a glitch (sound, picture or timing). About 2 seconds later the last 12 seconds are saved frame by frame as `trace_f<frame>.csv` in the session's folder; when the session ends in the game (not after a crash), `trace_end_f<frame>.csv` is saved too. Send the session's folder with your report |
 
 ## Saves, settings, photos and logs

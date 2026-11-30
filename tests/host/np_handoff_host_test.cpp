@@ -36,6 +36,7 @@
 #include <utility>
 #include <vector>
 
+#include "../../src/doa4_hotkeys.h"
 #include "../../src/doa4_language.h"
 #include "../../src/doa4_suits_bust.h"
 #include "../../src/doa4_tweaks.h"
@@ -335,6 +336,8 @@ static const NotCarried kSdkNotCarried[] = {
 // of the same size, and the table rows are compiled in), so the two PCs' tables are equal whatever each one's folder is.
 static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_import_pending", "doa4_show_fps", "doa4_skip_intro", "doa4_discord_status", "doa4_update_notice", "doa4_idle_waits", "doa4_photo_auto","doa4_photo_dir", "doa4_photo_format", "doa4_user_data",
                                               "doa4_colour_costumes_dir",
+                                              // never carried: a window setting of this PC (the fullscreen hotkey's mode)
+                                              "doa4_fullscreen_last",
                                               // DOA2U one-pick (Task 5): the import's own start-up state, never sent
                                               "doa4_doa2u_import_pending", "doa4_doa2u_source",
                                               // never sent: a lobby-only setting; a match process ignores it
@@ -2626,10 +2629,53 @@ static std::map<std::string, CvarDef> ScanCvars(const std::filesystem::path& roo
   return defs;
 }
 
+// Hotkeys Task 3 (spec P1.C2): the ten hotkey binds of the Esc menu's Hotkeys table. RegisterBind (the SDK's
+// src/ui/keybinds.cpp) makes each one a string cvar at run time, so no REXCVAR_DEFINE_ names it and neither census
+// holds it; this list is their own, checked against doa4::hotkeys::kHotkeys and against the RegisterBind calls of both
+// source trees (a new bind turns the test red until it is classified here).
+static const char* const kRunTimeBindNames[] = {
+    "bind_doa4_menu",      "bind_doa4_fullscreen", "bind_doa4_photo",    "bind_doa4_fps",  "bind_doa4_netstats",
+    "bind_doa4_audiomark", "bind_doa4_diag",       "bind_debug_overlay", "bind_settings", "bind_console"};
+static constexpr size_t kRunTimeBindCount = sizeof(kRunTimeBindNames) / sizeof(kRunTimeBindNames[0]);
+
+// The literal first argument of every `RegisterBind("<name>"` in text (qualified or not; never the declaration, whose
+// first argument is not a literal; UnregisterBind's lower-case r never matches), one entry per call site, with its
+// line in `lines` (same index).
+static std::vector<std::string> ScanBindsInText(const std::string& text, std::vector<size_t>* lines) {
+  std::vector<std::string> names;
+  static const std::string kKey = "RegisterBind(\"";
+  for (size_t at = text.find(kKey); at != std::string::npos; at = text.find(kKey, at + 1)) {
+    const size_t begin = at + kKey.size();
+    const size_t close = text.find('"', begin);
+    names.push_back(close == std::string::npos ? text.substr(begin) : text.substr(begin, close - begin));
+    lines->push_back(1 + static_cast<size_t>(std::count(text.begin(), text.begin() + static_cast<std::ptrdiff_t>(at), '\n')));
+  }
+  return names;
+}
+
+// ScanBindsInText over every .cpp, .h and .cc under root; `where` gets "<file>:<line>" per site (same index).
+static std::vector<std::string> ScanRegisterBinds(const std::filesystem::path& root, std::vector<std::string>* where) {
+  std::vector<std::string> names;
+  std::error_code ec;
+  for (std::filesystem::recursive_directory_iterator it(root, std::filesystem::directory_options::skip_permission_denied, ec), end;
+       !ec && it != end; it.increment(ec)) {
+    if (!it->is_regular_file(ec)) continue;
+    const std::string ext = it->path().extension().string();
+    if (ext != ".cpp" && ext != ".h" && ext != ".cc") continue;
+    std::ifstream in(it->path(), std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::vector<size_t> lines;
+    for (std::string& n : ScanBindsInText(text, &lines)) names.push_back(std::move(n));
+    for (size_t line : lines) where->push_back(it->path().filename().string() + ":" + std::to_string(line));
+  }
+  return names;
+}
+
 // Task 2b: the controller keys a session keeps in the player's config (the Esc menu's Controls tab saves) are exactly
 // these 31, and every one is the player's own: not carried, family "input", never trusted. A carried or trusted key here
-// would let a host-imposed value persist after the session (carry 2b).
-static void TestSessionLocalKeys() {
+// would let a host-imposed value persist after the session (carry 2b). Hotkeys Task 3: so are the ten run-time binds
+// (kRunTimeBindNames): a Hotkeys save made during a session is kept after it (spec Part 1 goal 7).
+static void TestSessionLocalKeys(const std::string& sdk_src, const std::string& port_src) {
   Group("session-local keys: the Controls tab's saves, all not carried");
   std::vector<std::string> want = {"pad_remap_p1", "pad_remap_p2", "pad_remap_p3", "pad_remap_p4",
                                    "pad_vibration_p1", "pad_vibration_p2", "pad_vibration_p3", "pad_vibration_p4",
@@ -2666,15 +2712,89 @@ static void TestSessionLocalKeys() {
   // near misses and other menu saves
   for (const char* n : {"resolution_scale", "audio_volume", "audio_follow_speed", "doa4_bust_age", "mnk_sensitivity", "input_backend",
                         "pad_fresh_read", "pad_remap_p5", "pad_vibration_p0", "keybind_", "keybind_a ", "PAD_REMAP_P1",
-                        "doa4_photo_dir", "swap_post_effect", ""}) {
+                        "doa4_photo_dir", "swap_post_effect", "bind_doa4_", "bind_doa4_menu ", "BIND_CONSOLE",
+                        "bind_", "doa4_fullscreen_last", ""}) {
     g_ctx = n;
     CHECK(!ho::IsSessionLocalKey(n));
   }
   g_ctx.clear();
-  // exactly 31 among every name the census knows
+  // exactly 31 among every name the census knows, all of them in kSdkNotCarried; none of the port's
   size_t accepted = 0;
   for (const NotCarried& e : kSdkNotCarried) accepted += ho::IsSessionLocalKey(e.name) ? 1 : 0;
   CHECK(accepted == 31);
+  size_t accepted_port = 0;
+  for (const char* n : kPortNotCarried) accepted_port += ho::IsSessionLocalKey(n) ? 1 : 0;
+  for (const char* n : kPortCarried) accepted_port += ho::IsSessionLocalKey(n) ? 1 : 0;
+  CHECK(accepted_port == 0);  // doa4_fullscreen_last among them (spec P2.C2: never session-local)
+
+  Group("session-local keys: the ten run-time hotkey binds, the player's own");
+  CHECK(kRunTimeBindCount == 10);
+  const std::set<std::string> binds(kRunTimeBindNames, kRunTimeBindNames + kRunTimeBindCount);
+  CHECK(binds.size() == 10);  // no name twice
+  std::set<std::string> not_carried, port_names;
+  for (const NotCarried& e : kSdkNotCarried) not_carried.insert(e.name);
+  for (const char* n : kPortNotCarried) port_names.insert(n);
+  for (const char* n : kPortCarried) port_names.insert(n);
+  const std::vector<std::string>& guest = ho::GuestSettingNames();
+  CHECK(!guest.empty());
+  for (const std::string& n : binds) {
+    g_ctx = n;
+    CHECK(ho::IsSessionLocalKey(n));
+    CHECK(!carried.count(n));
+    CHECK(!not_carried.count(n));
+    CHECK(!port_names.count(n));
+    CHECK(!IsTrusted(n));
+    CHECK(std::find(guest.begin(), guest.end(), n) == guest.end());
+  }
+  g_ctx.clear();
+  // the list is the Hotkeys table's cvars (src/doa4_hotkeys.cpp kHotkeys), no more, no fewer
+  std::set<std::string> table;
+  for (const doa4::hotkeys::Hotkey& h : doa4::hotkeys::kHotkeys) table.insert(h.cvar);
+  CHECK(table.size() == doa4::hotkeys::kHotkeys.size());
+  CHECK(table == binds);
+  // the scanner's own controls: a call qualified or not, on its own line; never UnregisterBind, the declaration, or a
+  // name that is not a literal
+  {
+    std::vector<size_t> lines;
+    const std::vector<std::string> got = ScanBindsInText(
+        "void RegisterBind(std::string_view name, std::string_view default_key);\n"
+        "  rex::ui::RegisterBind(\"bind_a\", \"F1\", \"A\", [] {});\n"
+        "rex::ui::UnregisterBind(\"bind_b\");\n"
+        "RegisterBind(kName, \"F2\", \"C\", [] {});\n"
+        "RegisterBind(\"bind_d\", \"F3\", \"D\", [] {});",
+        &lines);
+    CHECK(got == std::vector<std::string>{"bind_a", "bind_d"});
+    CHECK(lines == std::vector<size_t>{2, 5});
+  }
+  // and the binds both trees register: the literal first argument of each RegisterBind(" in --port-src and --sdk-src
+  CHECK(!sdk_src.empty() && !port_src.empty());
+  if (!sdk_src.empty() && !port_src.empty()) {
+    std::vector<std::string> where;
+    std::vector<std::string> found = ScanRegisterBinds(port_src, &where);
+    const std::vector<std::string> sdk_found = ScanRegisterBinds(sdk_src, &where);
+    found.insert(found.end(), sdk_found.begin(), sdk_found.end());
+    if (g_verbose) {
+      for (size_t i = 0; i < found.size(); ++i) std::printf("bind scan: %s %s\n", where[i].c_str(), found[i].c_str());
+    }
+    const std::set<std::string> found_set(found.begin(), found.end());
+    for (const std::string& n : binds) {
+      g_ctx = "missing from the scan: " + n;
+      CHECK(found_set.count(n));
+    }
+    for (const std::string& n : found_set) {
+      g_ctx = "registered but not in kRunTimeBindNames: " + n;
+      CHECK(binds.count(n));
+    }
+    g_ctx.clear();
+    CHECK(found.size() == 10);  // one call site each
+  }
+  // the count: 31 among the census and the 10 run-time binds, 41 in all
+  size_t all = 0;
+  for (const NotCarried& e : kSdkNotCarried) all += ho::IsSessionLocalKey(e.name) ? 1 : 0;
+  for (const std::string& n : carried) all += ho::IsSessionLocalKey(n) ? 1 : 0;
+  all += accepted_port;
+  for (const std::string& n : binds) all += ho::IsSessionLocalKey(n) ? 1 : 0;
+  CHECK(all == 41);
 }
 
 static void TestSdkNames(const std::string& sdk_src, const std::string& port_src) {
@@ -2877,7 +2997,7 @@ int main(int argc, char** argv) {
   TestTrustClass();
   TestSettingsInHandoff();
   TestPeerAndRelease();
-  TestSessionLocalKeys();
+  TestSessionLocalKeys(sdk_src, port_src);
   TestSdkNames(sdk_src, port_src);
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;

@@ -12,8 +12,10 @@
 
 #pragma once
 
+#include <array>
 #include <optional>
 #include <cstdint>
+#include <vector>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -28,8 +30,10 @@
 #include "doa4_doa2u_import_flow.h"
 #include "doa4_extras.h"
 #include "doa4_guest.h"
+#include "doa4_hotkeys.h"
 #include "doa4_online_tab.h"
 #include "doa4_online_view.h"
+#include "doa4_pad_menu.h"
 #include "doa4_photo_service.h"
 #include "doa4_suits_import_flow.h"
 #include "doa4_suits_bust.h"
@@ -43,6 +47,7 @@ class ImGuiDrawer;
 class Window;
 }  // namespace rex::ui
 struct ImFontAtlas;
+typedef unsigned int ImGuiID;  // imgui.h's own typedef, repeated (identical): this header only declares ImGui's types
 
 namespace doa4 {
 
@@ -51,6 +56,14 @@ namespace doa4 {
 // at 10 px, and its renderer bakes each font at one size only (no ImGuiBackendFlags_RendererHasTextures), so scaling it
 // would draw soft glyphs (review 1, I2). Without this font the menu falls back to the scaled default.
 void AddMenuFont(ImFontAtlas* atlas);
+
+// Whether this platform has exclusive fullscreen (DXGI, Win32 only: the Game tab's Exclusive radio exists only there). The
+// exclusive_supported of display::StepScreenMode, for the menu and the app alike (Hotkeys Task 4).
+#if defined(_WIN32)
+inline constexpr bool kExclusiveFullscreenSupported = true;
+#else
+inline constexpr bool kExclusiveFullscreenSupported = false;
+#endif
 
 struct MenuHost {
   rex::ui::Window* window = nullptr;
@@ -78,6 +91,14 @@ struct MenuHost {
   // Switches the running game's anti-aliasing to graphics::kAntiAliasing[index]
   // (the SDK reads swap_post_effect only at start).
   std::function<void(int index)> set_post_effect;
+  // Hotkeys Task 4 (spec Part 2 P2.C1): the app's one screen-mode change (the window calls, deferred, and the fullscreen,
+  // fullscreen_exclusive and doa4_fullscreen_last saves), called by the display radios with the clicked mode; the
+  // fullscreen hotkey calls the same function. Returns the first failed save's text, "" on success.
+  std::function<std::string(std::optional<display::ScreenMode> pick)> set_screen_mode;
+  // The app's presentation save (R60: save then set; in memory only while the session lock holds). Returns the failure's
+  // text, "" on success. Every MenuDialog::SetPresentationSetting goes through it.
+  // Both empty (no host test builds the menu; kept for safety): the menu keeps its own versions.
+  std::function<std::string(std::string_view name, std::string_view value, bool quote)> set_presentation;
   // Photo tab: the photo service's last result, and the folder photos go to
   // when doa4_photo_dir is empty.
   std::function<photo::Result()> photo_result;
@@ -146,6 +167,10 @@ struct MenuHost {
   bool game_files_from_command_line = false;
   std::filesystem::path user_data;  // saves and the shader cache (shown only)
   std::function<void()> change_game_files;
+  // Hotkeys Task 8 (Refs #6): the pad slot (0-3) whose Guide button opened the menu (the keyboard's Guide key gives
+  // mnk_user_index), or nothing when Escape or a test hook opened it. That pad drives the menu (A2), the first control
+  // of the current tab gets the highlight (A4) and the Controls tab's "Player" starts on it (A5).
+  std::optional<int> opened_by_pad;
 };
 
 class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListener {
@@ -166,13 +191,23 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   // "skip_intro B" (B = 0 or 1): the Game tab's "Skip the intro at start-up" box set to B.
   void TestAction(std::string_view action);
 
+  // Fix 1 (I2): the pad whose press is closing the menu now (the app asks at close_menu): the driving pad when its last
+  // sample (DrivePad, every frame after the draw) has A down. A pad's A activates a control on its press frame, so A is
+  // still down when the deferred close runs; a click or a key leaves A up. `buttons`: that sample's buttons.
+  struct PadPress {
+    int slot;
+    uint16_t buttons;
+  };
+  std::optional<PadPress> PadPressNow() const;
+
  protected:
   void OnDraw(ImGuiIO& io) override;
   void OnKeyDown(rex::ui::KeyEvent& e) override;
   void OnMouseDown(rex::ui::MouseEvent& e) override;
 
  private:
-  enum class Listen { kNone, kPad, kKey };
+  // kKey: a Keyboard row listens; kHotkey: a Hotkeys row (listen_row_ is its hotkeys::kHotkeys index).
+  enum class Listen { kNone, kPad, kKey, kHotkey };
 
   void DrawVideoSettings();
   // The widest row any tab draws without wrapping (the window's minimum width; display::MenuWindowWidth).
@@ -201,6 +236,9 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   void DrawControlsTab();
   void DrawPadSection();
   void DrawKeyboardSection();
+  // The Controls tab's last section (Hotkeys Task 5, spec Part 1): one row per hotkeys::kHotkeys entry, its key button
+  // (a click listens), Clear (not on the menu row), then Reset hotkeys.
+  void DrawHotkeysSection();
   void DrawExtrasTab();
   void DrawPhotoTab();
   void DrawOnlineTab();
@@ -238,7 +276,10 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   void StartPadListen(size_t row, const rex::input::X_INPUT_GAMEPAD* pad);
   void PollPadListen(const rex::input::X_INPUT_GAMEPAD& pad);
   void AssignPad(size_t target, size_t source);
-  void AssignKey(size_t row, const std::string& key_name);
+  // Applies an outcome of hotkeys::Assign / ResetHotkeys / ResetKeyboard (the Keyboard and Hotkeys rows' one route): a
+  // refusal goes to status_; else each change through SetAndSave in the order given, then a non-empty
+  // hotkeys::ResetNote goes to status_ (a failed save's text instead, when one failed).
+  void ApplyOutcome(const hotkeys::Outcome& outcome);
   // `control` is the button's own (kVideoRestart / kAudioRestart / kUpdateRestart): refused in an online session.
   void Restart(online_view::Control control);
   // The Extras tab's wipe: a button, then a confirmation with the second press.
@@ -247,8 +288,52 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   // Sets the cvar and saves it; `quote` writes the value as a TOML string.
   // Failures go to status_.
   void SetAndSave(std::string_view name, std::string_view value, bool quote);
+  // Hotkeys Task 8: the pad's side of the menu, called once per drawn frame after the window (UI thread, the one
+  // NavFeed writer, HK50). Reads the driving pad (host_.opened_by_pad, else the first pad pressed in this opening),
+  // feeds its NavFeed events to ImGui (they apply at the next frame, HK12) and turns its LB / RB edges into the tab to
+  // select at the next frame's tab bar. Feeding stops while a row listens on a pad, stays stopped after the listen until
+  // a sample with no nav key down (HK45), and stops when the driving pad is unplugged (HK46).
+  void DrivePad(ImGuiIO& io);
+  // Adds NavFeed's events to ImGui: A = FaceDown (activate), B = FaceRight (cancel), the directions = the D-pad.
+  static void FeedNav(ImGuiIO& io, const std::vector<pad_menu::NavEvent>& events);
+  // BeginTabItem for tab `index`: selected when an LB / RB step asked for it; on the frame that steers the first
+  // highlight (A4), the tab button is no default-focus candidate. Records the tab shown. For the Online tab (index 4)
+  // also records its button's ImGui id and applies a pending kOnlineTab highlight (quit confirm plan, HK74).
+  bool TabItem(const char* label, int index, bool steer_focus);
+  // The quit confirm (quit confirm plan Part 2, HK73): the modal popup's body and its Quit / Cancel buttons, drawn
+  // inside the menu window's Begin scope after the tab bar while confirm_open_ is set. Quit closes the game; Cancel, or
+  // a pad B seen as cancel_pending_, closes only the confirm and puts the highlight back on Quit Game.
+  void DrawQuitConfirm();
+  // Puts the highlight on the item just submitted (Quit Game or the Online tab button) when focus_pending_ names
+  // `spot`, then clears it; the nav cursor is shown only for a focus DrivePad asked for (HK82).
+  void ApplyPendingFocus(pad_menu::Spot spot);
 
   MenuHost host_;
+  // Hotkeys Task 8 (pad driving; UI thread). The menu's tabs: Game, Controls, Photo, Extras, Online.
+  static constexpr int kTabCount = 5;
+  std::optional<int> drive_slot_;                  // the pad that drives this opening (A2), once known
+  std::array<pad_menu::PadSample, 4> claim_last_{};  // before a pad drives: each slot's last sample
+  std::array<bool, 4> claim_seen_{};                 // ... and whether it has one (the first sample counts as held)
+  pad_menu::NavFeed nav_feed_;
+  uint16_t drive_last_buttons_ = 0;  // the driving pad's last sample's buttons (TabStep's prev)
+  bool drive_has_last_ = false;      // false until the first sample and after an unplug: no tab step from a held LB/RB
+  pad_menu::ListenGuard listen_guard_;  // HK45 on every route: a pad listen's last press is never fed (fix round 1)
+  // Quit confirm plan (Refs #6). quit_nav_: the pad's way between the Online tab and Quit Game, and its B in the
+  // confirm; reset with every nav_feed_.Stop(). confirm_open_: the Quit Game button asked; the popup is open exactly
+  // when this is set (OnDraw). cancel_pending_: a pad B asked to cancel the confirm (DrivePad), done inside the popup
+  // next frame.
+  // quit_game_id_ / online_tab_id_: the ImGui ids of Quit Game and the Online tab button as last drawn (0 before).
+  // focus_pending_: where the next draw puts the highlight; focus_by_pad_: DrivePad asked for it (cursor shown, HK82).
+  pad_menu::QuitNav quit_nav_;
+  bool confirm_open_ = false;
+  bool cancel_pending_ = false;
+  ImGuiID quit_game_id_ = 0, online_tab_id_ = 0;
+  // the confirm popup's id in the menu window's ID stack (0 before the first drawn frame; HK96)
+  ImGuiID confirm_id_ = 0;
+  std::optional<pad_menu::Spot> focus_pending_;
+  bool focus_by_pad_ = false;
+  int current_tab_ = 0;              // the tab the tab bar showed on the last drawn frame
+  std::optional<int> select_tab_;    // the tab an LB / RB edge asked for, selected at the next tab bar
   int slot_ = 0;  // controller slot shown in the Controls tab
   Listen listen_ = Listen::kNone;
   size_t listen_row_ = 0;

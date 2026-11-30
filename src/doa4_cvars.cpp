@@ -32,6 +32,12 @@ REXCVAR_DEFINE_BOOL(doa4_idle_waits, true, "DOA4", "Let the game's loader and GP
 // carried to the other player (a session skips every movie on both PCs anyway).
 REXCVAR_DEFINE_BOOL(doa4_skip_intro, false, "DOA4", "Skip the intro at start-up: start at the title screen");
 
+// Game tab and the fullscreen hotkey: the fullscreen mode last picked or left (doa4_display.h StepScreenMode). Host-only:
+// not carried to the other player (a window setting of this PC); saved through SetPresentationSetting, quoted (memory only
+// near a session).
+REXCVAR_DEFINE_STRING(doa4_fullscreen_last, "", "DOA4",
+                      "The fullscreen mode the fullscreen hotkey goes to: borderless or exclusive (empty: never picked)");
+
 // Game tab: the Discord status "Playing Dead or Alive 4 Online" (doa4_discord.h). Host-only: not carried to the other player
 // (it talks to the Discord app on this PC and touches no guest memory).
 REXCVAR_DEFINE_BOOL(doa4_discord_status, true, "DOA4", "Show 'Playing Dead or Alive 4 Online' as my Discord status");

@@ -124,4 +124,36 @@ std::optional<float> MenuWindowXAfterWiden(float x, float last_w, float last_min
   return std::max(0.0f, display_w - new_min_w);           // right edge on the game window's, left edge never below 0
 }
 
+ScreenStep StepScreenMode(std::optional<ScreenMode> pick, bool fullscreen, bool exclusive_wish, bool live_exclusive,
+                          std::string_view last, bool exclusive_supported) {
+  const ScreenMode live = !fullscreen      ? ScreenMode::kWindowed
+                          : live_exclusive ? ScreenMode::kExclusive
+                                           : ScreenMode::kBorderless;
+  // The mode being left, from the wish, not the live state: an exclusive mode Windows dropped is still exclusive (goal 4).
+  const char* const left = exclusive_wish ? "exclusive" : "borderless";
+  // HK22 (goal 6): without exclusive on this platform, a remembered "exclusive" opened borderless as its stand-in, so a
+  // leave that is not from an exclusive wish keeps it: remember nothing rather than "borderless".
+  const char* const leave_remember =
+      (!exclusive_supported && last == "exclusive" && !exclusive_wish) ? "" : left;
+  if (pick) {
+    ScreenStep step;
+    step.target = *pick;
+    // As the radios did (doa4_menu.cpp DrawDisplayRows): a Borderless click while the wish is exclusive also clears it.
+    step.change = *pick != live || (*pick == ScreenMode::kBorderless && exclusive_wish);
+    if (*pick == ScreenMode::kBorderless) {
+      step.remember = "borderless";
+    } else if (*pick == ScreenMode::kExclusive) {
+      step.remember = "exclusive";
+    } else if (fullscreen) {
+      step.remember = leave_remember;  // Windowed while fullscreen: leaving it
+    }
+    return step;
+  }
+  // The hotkey.
+  if (fullscreen) return {ScreenMode::kWindowed, leave_remember, true};
+  // Entering remembers nothing; an "exclusive" this platform cannot open is left as it is and opens borderless (goal 6).
+  const bool exclusive = last == "exclusive" && exclusive_supported;
+  return {exclusive ? ScreenMode::kExclusive : ScreenMode::kBorderless, "", true};
+}
+
 }  // namespace doa4::display
