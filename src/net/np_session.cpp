@@ -61,6 +61,8 @@
 #include "../doa4_tweaks.h"
 #include "../doa4_unlocks.h"
 #include "../doa4_update_notice.h"
+#include "../retail/rp_hash.h"
+#include "../retail/rp_switch.h"
 #include "np_core.h"
 #include "np_start_rules.h"
 #include "np_title_mask.h"
@@ -825,6 +827,8 @@ void Quit(State& s, const std::string& why, bool ask_host = true) {
   CloseFiles(s);
   det::Stop();
   g_active.store(false, std::memory_order_release);  // the hooks pass through from here on
+  doa4::rp::FlushLog();  // the retail online proof's Live-call log: its pending repeat counts (rp_switch.h)
+  doa4::rp::hash::FlushBetween();  // the retail proof's between record (rp_between.txt, --diag): its held lines
 #ifdef DOA4_PGO_DUMP
   // PGO (docs/PGO.md), instrumented build only: the shutdown watchdog ends the process with TerminateProcess, so the
   // profile runtime's atexit writer never runs. Write the exe's profile here, and rexruntime.dll's through the dump
@@ -1506,6 +1510,9 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
   // (1) the state entering f, and its checksum
   const double h0 = Now(s);
   HashRows(s, base, f);
+  // The retail proof's equality control (rp_hash.h, DOA4_RP_HASH_SESSION=1 only): the state entering f, the point whose
+  // digest and sweep rows both peers fold into the checksum they compare (so equal on both in a session that agrees).
+  doa4::rp::hash::OnSessionFrame(f, base);
   if (base[kFightState] == kFightRound) s.gate_open_frames.fetch_add(1);
   // P20: the decided worker mode is mixed in, so two PCs that decided differently disagree at the first compared frame (a desync)
   const uint32_t checksum = exec::WithWorkerMode(exec::FoldChecksum(int32_t(f), s.digest_row, s.sweep_row), s.workers_mode);
@@ -1839,6 +1846,7 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
   // 1. Hash the state entering frame f.
   const double h0 = Now(s);
   HashRows(s, base, f);
+  doa4::rp::hash::OnSessionFrame(f, base);  // the retail proof's equality control (rp_hash.h), as in OnFrameOnline
   WriteRows(s, f);
   const double h1 = Now(s);
   bool dump = false;
@@ -2559,6 +2567,7 @@ REX_HOOK_RAW(sub_824F4498) {
                                  doa4::np::det::On(doa4::np::det::kAudio));
   }
   doa4::intro_skip::CountFrame();  // the movie log's frame clock (doa4_intro_skip.h), host-only
+  doa4::rp::OnFrame(base);  // the retail proof (rp_switch.h): the log's 600-frame flush and the stand-in's step
   // The language code's frame step (doa4_language_hooks.h): every frame, in a session or not, before the frame's hash.
   doa4::language::OnFrame(base);
   if (doa4::np::Active()) doa4::np::OnFrame(ctx, base);
@@ -2577,6 +2586,9 @@ REX_HOOK_RAW(sub_824F4498) {
 // count, so both players of a session decide alike.
 static void BlockOnlineItem(uint32_t user, uint32_t state, uint8_t* base) {
   if (!state) return;
+  // The retail online proof (src/retail/rp_switch.h): DOA4_RP=log or on lifts the block once live_calls.log is open, so
+  // the item can be chosen.
+  if (doa4::rp::Lifted()) return;
   const uint16_t buttons = rex::memory::load_and_swap<uint16_t>(base + state + 4);  // XINPUT_GAMEPAD.wButtons
   const uint32_t frame = doa4::intro_skip::Frames();
   const uint16_t kept = doa4::online_item_block::Get().Filter(buttons, frame);

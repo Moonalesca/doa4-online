@@ -7,11 +7,17 @@
 //   keeps the count; the pool is never 0;
 // - UniformBelow(n) gives every value in [0, n) the same odds: draws at or past the largest multiple of n below 2^31 are
 //   drawn again; a draw function's top bit is ignored.
+// - B2 (fair Random fighter in DOA ONLINE rooms): SiteOf names the character deal (return 0x82523468 on the deck
+//   0x82E76278) and the costume draw (kDrawReturn on kCostumeBag) only when both values match; ActionFor keeps every deal
+//   outside a room except the costume draw (the game's draws), and inside a room gives the fair fighter and the host
+//   draws for the costume; FairCharacterIndex is UniformBelow(pickable): no draw for 0 or 1, rejection at 2^31 - 8 for
+//   24, even odds over 23.
 
 #include "../../src/doa4_random_costume.h"
 
 #include <array>
 #include <cstdio>
+#include <random>
 #include <vector>
 
 static int g_checks = 0;
@@ -73,6 +79,51 @@ int main() {
       for (uint32_t v = 0; v < n; ++v) even = even && hits[v] > share * 0.985 && hits[v] < share * 1.015;
       CHECK(even);
     }
+  }
+  {  // B2: which deal a sub_825211D0 call is: the return address AND the bag decide, each one alone never does
+    CHECK(SiteOf(0x82523468u, 0x82E76278u) == DealSite::kCharacter);
+    CHECK(SiteOf(0x8252352Cu, 0x82E7628Cu) == DealSite::kCostume);
+    CHECK(SiteOf(0x82523468u, 0x82E7628Cu) == DealSite::kNone);  // the character deal's return, the costume bag
+    CHECK(SiteOf(0x8252352Cu, 0x82E76278u) == DealSite::kNone);  // the costume draw's return, the character deck
+    CHECK(SiteOf(0x82538380u, 0x82E76374u) == DealSite::kNone);  // another deal of the game
+    CHECK(SiteOf(0u, 0u) == DealSite::kNone);
+  }
+  {  // B2: what the hook does at each site, inside (retail_only) and outside a DOA ONLINE room
+    CHECK(ActionFor(DealSite::kNone, false) == DealAction::kKeep);
+    CHECK(ActionFor(DealSite::kNone, true) == DealAction::kKeep);
+    CHECK(ActionFor(DealSite::kCharacter, false) == DealAction::kKeep);
+    CHECK(ActionFor(DealSite::kCharacter, true) == DealAction::kFairCharacter);
+    CHECK(ActionFor(DealSite::kCostume, false) == DealAction::kCostumeGameDraws);
+    CHECK(ActionFor(DealSite::kCostume, true) == DealAction::kCostumeHostDraws);
+  }
+  {  // B2: the fair fighter index: nothing drawn for 0 or 1 pickable rows
+    int calls = 0;
+    const auto counted = [&calls] {
+      ++calls;
+      return uint32_t(3);
+    };
+    CHECK(FairCharacterIndex(0, counted) == 0 && calls == 0);
+    CHECK(FairCharacterIndex(1, counted) == 0 && calls == 0);
+  }
+  {  // B2: 24 pickable: 2^31 % 24 == 8, so 0x7FFFFFFF (>= 2^31 - 8) is drawn again; 29 % 24 == 5 (not 0x7FFFFFFF % 24 == 7)
+    std::vector<uint32_t> seq = {0x7FFFFFFFu, 29u};
+    size_t i = 0;
+    CHECK(FairCharacterIndex(24, [&] { return seq[i++]; }) == 5 && i == 2);
+    seq = {5u};
+    i = 0;
+    CHECK(FairCharacterIndex(24, [&] { return seq[i++]; }) == 5 && i == 1);
+  }
+  {  // B2: the odds: std::mt19937 seeded 1 (its raw 32-bit gen() passed straight in: UniformBelow masks to 31 bits),
+     // 230,000 rolls over 23 pickable rows; every index within [9,500, 10,500] of its expected 10,000
+    std::mt19937 gen(1);
+    std::array<uint32_t, 23> hits{};
+    for (uint32_t k = 0; k < 230000; ++k) {
+      const uint32_t index = FairCharacterIndex(23, [&gen] { return uint32_t(gen()); });
+      if (index < hits.size()) ++hits[index];
+    }
+    bool even = true;
+    for (const uint32_t h : hits) even = even && h >= 9500 && h <= 10500;
+    CHECK(even);
   }
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

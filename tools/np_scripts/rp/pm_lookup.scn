@@ -1,0 +1,21 @@
+# pm_lookup.scn: Task 7 round 3c of the retail DOA ONLINE proof, rung 4 rp7a_lookup, 2026-11-14.
+# Pair, --rp on --diag. Copy 1 hosts, copy 2 searches with QUICK MATCH while copy 1's session exists.
+# Copy 1 derived from pm_create.scn: its path to the A on DOA ONLINE kept (START F+1500..1505, LEFT F+1656..1659, shot
+# F+1720, A F+1720..1723) and its path to the X "Create session" kept in order (A on PLAYER MATCH, RIGHT, RIGHT, A on
+# CREATE MATCH, X on the conditions screen). Changed: no shot on the online menu; it rests 700 frames there (A on
+# PLAYER MATCH F+2424), 350 on QUICK MATCH (RIGHT F+2778), 350 on the second item (RIGHT F+3132), 450 on CREATE MATCH
+# (shot and A at F+3586), shot 100 after it (F+3690), 500 on the conditions screen (shot and X at F+4190), then no
+# input to the end of the run (no B), shots 100, 300, 1200, 2200 and 2500 frames after that X (F+4294, F+4494,
+# F+5394, F+6394, F+6694).
+# Copy 2 derived from pm_host.scn: its path to the A on DOA ONLINE kept (as copy 1's) and its path to the A on QUICK
+# MATCH kept in order (A on PLAYER MATCH, A on QUICK MATCH). Changed: no shot on the online menu; it rests 1600 frames
+# there (A on PLAYER MATCH F+3324) and 1972 on QUICK MATCH (shot and A at F+5300), so that this A lands about 1125
+# frames after copy 1's X (copy 2's F has been 15 against copy 1's 0 in every pair run so far); then no input for 900
+# frames with shots 100, 400 and 900 frames after that A (F+5404, F+5704, F+6204), then B F+6204..6207 with shots
+# F+6308 and F+6508; no Y, no X. Every press and shot lands at an exact frame counted from the frame F at which each
+# copy's session takes its request (out/np_log.txt "np_pad.on: 6694 frames from frame F", copy 2 6508).
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 700 -; 4 A; 350 -; 4 RIGHT; 350 -; 4 RIGHT; 450 -; shot; 4 A; 100 -; shot; 500 -; shot; 4 X; 100 -; shot; 200 -; shot; 900 -; shot; 1000 -; shot; 300 -; shot
+2 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 1600 -; 4 A; 1972 -; shot; 4 A; 100 -; shot; 300 -; shot; 500 -; shot; 4 B; 100 -; shot; 200 -; shot
+# The quits only have to come after each copy's last shot (frames is approximate: up to about 80 frames late).
+1 frames 6760
+both quit

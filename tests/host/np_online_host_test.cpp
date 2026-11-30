@@ -627,7 +627,8 @@ static void TestConnect() {
   // the events file (T4.6: the wiring of events_path)
   CHECKF(Contains(hs.Events(), "Connected to the other player.") && Contains(js.Events(), "Connected to the other player."),
          "events files: '%s' / '%s'", hs.Events().c_str(), js.Events().c_str());
-  // SetDelay: manual, clamped 1..8, back to auto
+  // SetDelay: manual, clamped 2..8 (Task 5c: the user's 2-8 in both modes, 2026-11-30), back to auto. Each row starts from
+  // a value other than the one it waits for, so no WaitFor passes on the previous row's value.
   host.SetDelay(false, 5);
   CHECKF(WaitFor([&] { return host.status().delay == 5 && !host.status().delay_auto; }, 200), "delay %d auto %d after SetDelay(false, 5)",
          host.status().delay, int(host.status().delay_auto));
@@ -639,10 +640,24 @@ static void TestConnect() {
            "Manual 5: delay %d auto %d delay_auto_pick %d at ping %.2f", s.delay, int(s.delay_auto), s.delay_auto_pick,
            s.ping_ms);
   }
-  host.SetDelay(false, 99);
-  CHECK(WaitFor([&] { return host.status().delay == 8; }, 200));
-  host.SetDelay(false, 0);
-  CHECK(WaitFor([&] { return host.status().delay == 1; }, 200));
+  host.SetDelay(false, 1);  // from 5: a saved 1 plays as 2
+  CHECKF(WaitFor([&] { return host.status().delay == 2; }, 200), "delay %d after SetDelay(false, 1) from 5", host.status().delay);
+  host.SetDelay(false, 5);
+  CHECKF(WaitFor([&] { return host.status().delay == 5; }, 200), "delay %d after SetDelay(false, 5) from 2", host.status().delay);
+  host.SetDelay(false, 2);  // from 5: the low edge stands
+  CHECKF(WaitFor([&] { return host.status().delay == 2; }, 200), "delay %d after SetDelay(false, 2) from 5", host.status().delay);
+  host.SetDelay(false, 99);  // from 2
+  CHECKF(WaitFor([&] { return host.status().delay == 8; }, 200), "delay %d after SetDelay(false, 99) from 2", host.status().delay);
+  host.SetDelay(false, 0);  // from 8
+  CHECKF(WaitFor([&] { return host.status().delay == 2; }, 200), "delay %d after SetDelay(false, 0) from 8", host.status().delay);
+  host.SetDelay(false, 3);
+  CHECKF(WaitFor([&] { return host.status().delay == 3; }, 200), "delay %d after SetDelay(false, 3) from 2", host.status().delay);
+  host.SetDelay(false, 8);  // from 3: the high edge stands
+  CHECKF(WaitFor([&] { return host.status().delay == 8; }, 200), "delay %d after SetDelay(false, 8) from 3", host.status().delay);
+  host.SetDelay(false, 3);
+  CHECKF(WaitFor([&] { return host.status().delay == 3; }, 200), "delay %d after SetDelay(false, 3) from 8", host.status().delay);
+  host.SetDelay(false, 9);  // from 3
+  CHECKF(WaitFor([&] { return host.status().delay == 8; }, 200), "delay %d after SetDelay(false, 9) from 3", host.status().delay);
   host.SetDelay(true, 5);
   CHECK(WaitFor([&] { const auto s = host.status(); return s.delay_auto && s.delay == rules::DelayFromRtt(int(std::lround(s.ping_ms))); }, 200));
   // Disconnect: a Bye; both Offline.
@@ -952,8 +967,11 @@ static void TestMsgIdsAndSanitise() {
   host.Host(0);
   CHECK(WaitState(host, State::kHosting, 1000));
   FakePeer fake;
-  const uint32_t T = FakeJoin(fake, host, hs.build);
+  // Task 5c: this joiner prefers Manual 1 (only logged by the host): 1 is below the 2-8 range, so the line says 2 (carry 2a)
+  const uint32_t T = FakeJoin(fake, host, hs.build, "dev", /*delay_auto=*/0, /*delay_frames=*/1);
   CHECK(T != 0 && WaitCanStart(host));
+  CHECKF(hs.log.Count("delay preference 2") == 1, "delay preference lines: 2 x%d, 1 x%d", hs.log.Count("delay preference 2"),
+         hs.log.Count("delay preference 1"));
   const uint16_t hp = host.status().port;
   host.StartSession();
   Rx r;

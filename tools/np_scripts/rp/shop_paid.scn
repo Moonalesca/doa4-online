@@ -1,0 +1,13 @@
+# shop_paid.scn: Task 6 of the retail DOA ONLINE proof, round 2, run rp6_paid (restart from the paying run's save, enter
+# Zack's Shop again and rest on the item bought with money; nothing bought), 2026-11-14. Solo, --rp on, --userdata the ud
+# folder of rp6_pay. Derived from shop_pay.scn (its path into the shop and its DOWN unchanged: START F+1500..1505, LEFT
+# F+1656..1659, shot F+1720, A F+1720..1723, shot F+2124, RIGHT F+2124..2127, shot F+2228, A F+2228..2231, shots F+2332
+# and F+2532, DOWN F+2532..2535, shot F+2636). Changed, from what rp6_pay showed (DOWN puts the cursor on Greengator;
+# leaving the shop with B saves, "NOW SAVING" gone within 300 frames): no A at all, so nothing can be bought; shot F+2936
+# after 400 frames on the item; B F+2936 with shots F+3040, 3340, 3640 (the online menu); B F+3640 with shots F+3744,
+# 4044 (MODE SELECT). Every press and shot lands at an exact frame counted from the frame F at which the session takes
+# the request (out/np_log.txt "np_pad.on: 4044 frames from frame F").
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 400 -; shot; 4 RIGHT; 100 -; shot; 4 A; 100 -; shot; 200 -; shot; 4 DOWN; 100 -; shot; 300 -; shot; 4 B; 100 -; shot; 300 -; shot; 300 -; shot; 4 B; 100 -; shot; 300 -; shot
+# The quit only has to come after the last shot (frames is approximate: up to about 80 frames late).
+1 frames 4200
+1 quit

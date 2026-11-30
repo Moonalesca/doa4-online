@@ -1,0 +1,17 @@
+# pm_enter.scn: Task 7 round 2 of the retail DOA ONLINE proof, run 1 rp7_enter (R83: arrive, rest, leave), 2026-11-14.
+# Pair, --rp on. Derived from enter_online_on.scn: each copy's path to the A on DOA ONLINE unchanged (START
+# F+1500..1505, LEFT F+1656..1659, shot F+1720, A F+1720..1723). Changed: after that A, copy 1 rests on the online
+# menu's first item, PLAYER MATCH, until F+2424 (the menu came up at about F+1759 in rp5f, so about 665 frames), shot,
+# A on PLAYER MATCH F+2424..2427; then shots 104, 304, 604, 904, 1204, 1504, 1804 and 2104 frames after the press (no
+# input for 2100 frames); B F+4528..4531 (the shot at F+4528 is of the screen B is pressed on), shots F+4632, F+4832;
+# a second B F+4832..4835, shots F+4936, F+5136, F+5436. Copy 2 does the same 300 frames later (its rest on PLAYER
+# MATCH is 1000 frames: shot and A at F+2724, B at F+4828 and F+5132, last shot F+5736), so the two copies do not
+# select at one timing. Every press and shot lands at an exact frame counted from the frame F at which each copy's
+# session takes its request (out/np_log.txt "np_pad.on: 5436 frames from frame F", copy 2 5736).
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 700 -; shot; 4 A; 100 -; shot; 200 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 4 B; 100 -; shot; 200 -; shot; 4 B; 100 -; shot; 200 -; shot; 300 -; shot
+2 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 1000 -; shot; 4 A; 100 -; shot; 200 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 4 B; 100 -; shot; 200 -; shot; 4 B; 100 -; shot; 200 -; shot; 300 -; shot
+# The quits only have to come after each copy's last shot (frames is approximate: up to about 80 frames late; copy 2
+# was launched after copy 1, so it trails by the launch gap besides its own 300 frames).
+1 frames 5600
+2 frames 800
+both quit

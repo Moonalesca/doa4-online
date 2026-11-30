@@ -1,0 +1,409 @@
+// Package reqside is the request side of the real-online server: the TCP
+// connection from the game (WIRE.md W1). This file holds the sign-in handshake
+// (HELLO, CHALLENGE, SIGNIN, WELCOME or REFUSE) and the signed-in Session.
+package reqside
+
+import (
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"d4ro/internal/names"
+	"d4ro/internal/store"
+	"d4ro/internal/wire"
+)
+
+// HandshakeLimit is WIRE.md W4's "Sign-in handshake must finish within".
+const HandshakeLimit = 5 * time.Second
+
+// REFUSE codes (WIRE.md W1).
+const (
+	RefuseBuild uint8 = 1
+	RefuseName  uint8 = 2
+	RefuseFull  uint8 = 3
+	RefuseProof uint8 = 4
+	RefuseProto uint8 = 5
+)
+
+// Texts sent with the refusals that have no configured text (ASCII 0x20-0x7E,
+// at most 120 bytes: Config.Check holds the configured ones to the same rule).
+const (
+	DefaultUnknownBuildText = "This version of DOA4 Online is not served here. Update the game."
+	textName                = "The server refused this name. Pick another name."
+	textFull                = "The server is full."
+	textProof               = "The sign-in proof did not check out."
+	textProto               = "This version of DOA4 Online is too old or too new for this server."
+)
+
+var (
+	ErrRefused   = errors.New("reqside: sign-in refused")
+	ErrMalformed = errors.New("reqside: malformed handshake")
+	ErrTimeout   = errors.New("reqside: handshake not finished in time")
+	ErrConfig    = errors.New("reqside: bad config")
+	ErrClosed    = errors.New("reqside: session closed")
+)
+
+// Build is one build id the server knows. An empty RefuseText means the build
+// is served; otherwise its HELLO gets REFUSE code 1 with that text.
+type Build struct {
+	Id         string
+	RefuseText string
+}
+
+// Config is what the handshake needs from the server's settings.
+type Config struct {
+	ServerKey        ed25519.PrivateKey // signs CHALLENGE
+	Builds           []Build
+	UnknownBuildText string // REFUSE text for a build id not in Builds; "" = DefaultUnknownBuildText
+	UdpPort          uint16 // WELCOME udp_port
+	HeartbeatS       uint8  // WELCOME heartbeat_s
+	Sessions         *Sessions
+
+	// Now is the clock. AfterFunc runs f once d has passed on the same clock
+	// and returns a stop function (false: f already started, or stopped
+	// before). The two are set together or both left nil; nil means the
+	// real clock (time.Now and time.AfterFunc). The handshake's limit is an
+	// AfterFunc timer that closes the connection.
+	Now       func() time.Time
+	AfterFunc func(d time.Duration, f func()) (stop func() bool)
+	Limit     time.Duration // the handshake's limit; 0 = HandshakeLimit (WIRE.md W4)
+	Rand      io.Reader     // nil = crypto/rand
+}
+
+// realAfterFunc is the AfterFunc of the real clock.
+func realAfterFunc(d time.Duration, f func()) func() bool { return time.AfterFunc(d, f).Stop }
+
+func checkText(s string) error {
+	if len(s) > wire.MaxRefuseText {
+		return fmt.Errorf("%d bytes, at most %d", len(s), wire.MaxRefuseText)
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < 0x20 || c > 0x7E {
+			return fmt.Errorf("byte %d is %#02x, outside 0x20-0x7E", i, c)
+		}
+	}
+	return nil
+}
+
+// Check reports a setting the handshake cannot use.
+func (c Config) Check() error {
+	if len(c.ServerKey) != ed25519.PrivateKeySize {
+		return fmt.Errorf("%w: server key of %d bytes", ErrConfig, len(c.ServerKey))
+	}
+	if c.Sessions == nil {
+		return fmt.Errorf("%w: no session registry", ErrConfig)
+	}
+	if (c.Now == nil) != (c.AfterFunc == nil) {
+		return fmt.Errorf("%w: Now and AfterFunc must be set together (one clock) or both left nil", ErrConfig)
+	}
+	if c.Limit < 0 {
+		return fmt.Errorf("%w: negative handshake limit", ErrConfig)
+	}
+	for _, b := range c.Builds {
+		if len(b.Id) > wire.MaxBuildId {
+			return fmt.Errorf("%w: build id of %d bytes, at most %d", ErrConfig, len(b.Id), wire.MaxBuildId)
+		}
+		if err := checkText(b.RefuseText); err != nil {
+			return fmt.Errorf("%w: build %q: refuse text: %v", ErrConfig, b.Id, err)
+		}
+	}
+	if err := checkText(c.UnknownBuildText); err != nil {
+		return fmt.Errorf("%w: unknown-build text: %v", ErrConfig, err)
+	}
+	return nil
+}
+
+// ---- Session ----------------------------------------------------------------------
+
+// Session is a signed-in connection. One goroutine reads (Read); any goroutine
+// may Send, Replace or Close.
+type Session struct {
+	Player     store.Player
+	Pubkey     [32]byte
+	BuildId    string
+	HasFp      bool
+	Fp         [32]byte
+	UdpTicket  [16]byte
+	SignedInAt time.Time
+
+	conn    net.Conn
+	key     [32]byte
+	recvSeq uint32 // last client seq read (the reader's own)
+
+	wmu     sync.Mutex
+	sendSeq uint32 // last server seq written, under wmu
+	closed  atomic.Bool
+}
+
+// Read returns the client's next frame, checked for its mac and seq.
+func (s *Session) Read() (wire.Frame, error) {
+	f, err := wire.ReadFrame(s.conn, s.key[:], wire.DirClient, s.recvSeq+1)
+	if err != nil {
+		return wire.Frame{}, err
+	}
+	s.recvSeq++
+	return f, nil
+}
+
+// Send writes one frame with the next server seq.
+func (s *Session) Send(typ uint8, body []byte) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	if err := wire.WriteFrame(s.conn, s.key[:], wire.DirServer, wire.Frame{Type: typ, Seq: s.sendSeq + 1, Body: body}); err != nil {
+		return err
+	}
+	s.sendSeq++
+	return nil
+}
+
+// Close closes the connection; it never waits for a Send in progress (closing
+// the connection ends that write).
+func (s *Session) Close() error {
+	s.closed.Store(true)
+	return s.conn.Close()
+}
+
+// Replace sends REPLACED (type 52, empty body) as the next frame and then
+// closes the session (WIRE.md W1, Review Focus 2).
+func (s *Session) Replace() {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if s.closed.Load() {
+		return
+	}
+	if err := wire.WriteFrame(s.conn, s.key[:], wire.DirServer, wire.Frame{Type: wire.TypeReplaced, Seq: s.sendSeq + 1}); err == nil {
+		s.sendSeq++
+	}
+	s.closed.Store(true)
+	s.conn.Close()
+}
+
+// Sessions is the registry of signed-in sessions by public key.
+type Sessions struct {
+	mu    sync.Mutex
+	byKey map[[32]byte]*Session
+}
+
+func NewSessions() *Sessions { return &Sessions{byKey: map[[32]byte]*Session{}} }
+
+// put registers s and returns the session it replaces, if any.
+func (r *Sessions) put(s *Session) *Session {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	old := r.byKey[s.Pubkey]
+	r.byKey[s.Pubkey] = s
+	return old
+}
+
+// Get returns the registered session of a key, or nil.
+func (r *Sessions) Get(pub [32]byte) *Session {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.byKey[pub]
+}
+
+// Drop removes s if it is still the registered session of its key.
+func (r *Sessions) Drop(s *Session) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.byKey[s.Pubkey] == s {
+		delete(r.byKey, s.Pubkey)
+	}
+}
+
+// ---- the handshake ------------------------------------------------------------------
+
+// Handshake runs HELLO to WELCOME on a freshly accepted connection. It must
+// finish within HandshakeLimit of its start on cfg's clock; past that the
+// connection is closed. On success the session is registered in cfg.Sessions
+// and an older session of the same key is sent REPLACED and closed. On any
+// failure the connection is closed (after a REFUSE where WIRE.md gives one),
+// no session is registered and no older session is touched. A refused or
+// malformed sign-in stores nothing; a failure after the store accepted the
+// sign-in (the WELCOME write, or the limit passing after it) leaves the
+// player's record saved, which is the record the key's next sign-in returns.
+func Handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
+	if err := cfg.Check(); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if cfg.Now == nil { // Check holds Now and AfterFunc together
+		cfg.Now, cfg.AfterFunc = time.Now, realAfterFunc
+	}
+	limit := cfg.Limit
+	if limit == 0 {
+		limit = HandshakeLimit
+	}
+	var timedOut atomic.Bool
+	stop := cfg.AfterFunc(limit, func() {
+		timedOut.Store(true)
+		conn.Close()
+	})
+	s, err := handshake(conn, cfg, st)
+	// stop false: the timer has fired, though its f may not have run yet;
+	// the connection is about to be closed, so this is a timeout.
+	fired := !stop()
+	if err == nil && (fired || timedOut.Load()) {
+		err = ErrTimeout
+	}
+	if err != nil {
+		if (fired || timedOut.Load()) && !errors.Is(err, ErrTimeout) {
+			err = fmt.Errorf("%w: %v", ErrTimeout, err)
+		}
+		conn.Close()
+		return nil, err
+	}
+	if old := cfg.Sessions.put(s); old != nil {
+		// In its own goroutine: a stalled older connection never holds up
+		// the newer sign-in. Replace writes REPLACED before it closes.
+		go old.Replace()
+	}
+	return s, nil
+}
+
+// refuse sends REFUSE (zero mac: WIRE.md W1 lists type 3 among the frames
+// sent before the session key) and returns the error Handshake reports.
+func refuse(conn net.Conn, seq uint32, code uint8, text string) error {
+	body, err := wire.Refuse{Code: code, Text: text}.Marshal()
+	if err != nil {
+		return fmt.Errorf("%w: REFUSE %d: %v", ErrConfig, code, err)
+	}
+	if err := wire.WriteFrame(conn, nil, wire.DirServer, wire.Frame{Type: wire.TypeRefuse, Seq: seq, Body: body}); err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: code %d", ErrRefused, code)
+}
+
+func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
+	rnd := cfg.Rand
+	if rnd == nil {
+		rnd = rand.Reader
+	}
+
+	// HELLO (client seq 1).
+	f, err := wire.ReadFrame(conn, nil, wire.DirClient, 1)
+	if err != nil {
+		return nil, err
+	}
+	if f.Type != wire.TypeHello {
+		return nil, fmt.Errorf("%w: first frame type %d", ErrMalformed, f.Type)
+	}
+	helloBody := f.Body
+	hello, err := wire.UnmarshalHello(helloBody)
+	if err != nil {
+		return nil, fmt.Errorf("%w: HELLO: %v", ErrMalformed, err)
+	}
+	if hello.Proto != wire.Proto {
+		return nil, refuse(conn, 1, RefuseProto, textProto)
+	}
+	served, text := false, cfg.UnknownBuildText
+	if text == "" {
+		text = DefaultUnknownBuildText
+	}
+	for _, b := range cfg.Builds {
+		if b.Id == hello.BuildId {
+			served, text = b.RefuseText == "", b.RefuseText
+			break
+		}
+	}
+	if !served {
+		return nil, refuse(conn, 1, RefuseBuild, text)
+	}
+
+	// CHALLENGE (server seq 1).
+	var seed [32]byte
+	var ch wire.Challenge
+	if _, err := io.ReadFull(rnd, seed[:]); err != nil {
+		return nil, err
+	}
+	if _, err := io.ReadFull(rnd, ch.ServerNonce[:]); err != nil {
+		return nil, err
+	}
+	eph, err := ecdh.X25519().NewPrivateKey(seed[:])
+	if err != nil {
+		return nil, err
+	}
+	copy(ch.ServerEph[:], eph.PublicKey().Bytes())
+	copy(ch.Sig[:], ed25519.Sign(cfg.ServerKey, wire.ChallengeSignMsg(helloBody, ch.ServerEph, ch.ServerNonce)))
+	chBody := ch.Marshal()
+	key, transcript, err := wire.SessionKey(eph.Bytes(), hello.ClientEph[:], helloBody, chBody)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrMalformed, err)
+	}
+	if err := wire.WriteFrame(conn, nil, wire.DirServer, wire.Frame{Type: wire.TypeChallenge, Seq: 1, Body: chBody}); err != nil {
+		return nil, err
+	}
+
+	// SIGNIN (client seq 2, under the session key).
+	f, err = wire.ReadFrame(conn, key[:], wire.DirClient, 2)
+	if err != nil {
+		return nil, err
+	}
+	if f.Type != wire.TypeSignin {
+		return nil, fmt.Errorf("%w: second frame type %d", ErrMalformed, f.Type)
+	}
+	si, err := wire.UnmarshalSignin(f.Body)
+	if err != nil {
+		return nil, fmt.Errorf("%w: SIGNIN: %v", ErrMalformed, err)
+	}
+	// has_fp is judged here (ledger R6): 0 with a zero fingerprint, or 1.
+	if si.HasFp > 1 || (si.HasFp == 0 && si.Fp != [32]byte{}) {
+		return nil, fmt.Errorf("%w: SIGNIN has_fp %d", ErrMalformed, si.HasFp)
+	}
+	if !ed25519.Verify(ed25519.PublicKey(si.Pubkey[:]), wire.SigninSignMsg(transcript), si.Sig[:]) {
+		return nil, refuse(conn, 2, RefuseProof, textProof)
+	}
+	if err := names.Check(si.Name); err != nil {
+		return nil, refuse(conn, 2, RefuseName, textName)
+	}
+	// The ticket is drawn before the store is written, so after SignIn only
+	// the views read (a store closed meanwhile: ErrClosed, ledger R31) and the
+	// WELCOME write can fail.
+	var ticket [16]byte
+	if _, err := io.ReadFull(rnd, ticket[:]); err != nil {
+		return nil, err
+	}
+	p, err := st.SignIn(si.Pubkey, si.Name)
+	if errors.Is(err, store.ErrFull) {
+		return nil, refuse(conn, 2, RefuseFull, textFull)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// WELCOME (server seq 2) carries the player's own stored views (plan D11,
+	// ledger R23; at most 255, sorted by view id); n_boards is 0 in M1 (D19).
+	views, err := st.AllViews(p.Xuid)
+	if err != nil {
+		return nil, err
+	}
+	s := &Session{
+		Player:     p,
+		Pubkey:     si.Pubkey,
+		BuildId:    hello.BuildId,
+		HasFp:      si.HasFp == 1,
+		Fp:         si.Fp,
+		UdpTicket:  ticket,
+		SignedInAt: cfg.Now(),
+		conn:       conn,
+		key:        key,
+		recvSeq:    2,
+		sendSeq:    2,
+	}
+	w := wire.Welcome{Number: p.Number, Xuid: p.Xuid, UdpTicket: s.UdpTicket, UdpPort: cfg.UdpPort, HeartbeatS: cfg.HeartbeatS,
+		Views: views}
+	if err := wire.WriteFrame(conn, key[:], wire.DirServer, wire.Frame{Type: wire.TypeWelcome, Seq: 2, Body: w.Marshal()}); err != nil {
+		return nil, err
+	}
+	return s, nil
+}

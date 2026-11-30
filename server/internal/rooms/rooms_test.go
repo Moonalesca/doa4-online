@@ -1,0 +1,921 @@
+package rooms
+
+import (
+	"bytes"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+)
+
+// Expected statuses are WIRE.md W1's list, written here as literals (not the
+// package's constants), so a wrong constant cannot move the expectation with it:
+// 0 done, 2 refused, 3 no such room, 4 room full, 5 already in a room, 6 not the host.
+// Gone reasons are WIRE.md's ROOM_GONE: 1 expired, 2 deleted by host.
+
+type clock struct{ t time.Time }
+
+func newClock() *clock                   { return &clock{t: time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)} }
+func (c *clock) now() time.Time          { return c.t }
+func (c *clock) advance(d time.Duration) { c.t = c.t.Add(d) }
+func ms(n int) time.Duration             { return time.Duration(n) * time.Millisecond }
+func sidOf(n byte) (s [8]byte)           { s[0] = n; s[7] = 0xA0 | n; return }
+func tokOf(n byte) (k [16]byte) {
+	for i := range k {
+		k[i] = n + byte(i)
+	}
+	return
+}
+func mem(n uint32, build string) Member {
+	return Member{Number: n, Xuid: 0x0009000000000000 + uint64(n), Name: "p" + string(rune('0'+n%10)), Build: build}
+}
+
+// recorder keeps every Notify the table makes.
+type recorder struct {
+	mu   sync.Mutex
+	snap []Snapshot
+}
+
+func (r *recorder) notify(s Snapshot) { r.mu.Lock(); r.snap = append(r.snap, s); r.mu.Unlock() }
+func (r *recorder) count() int        { r.mu.Lock(); defer r.mu.Unlock(); return len(r.snap) }
+func (r *recorder) last(t *testing.T) Snapshot {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.snap) == 0 {
+		t.Fatalf("Notify never fired")
+	}
+	return r.snap[len(r.snap)-1]
+}
+
+// seqReader hands out the given blocks in order, then fails.
+type seqReader struct{ blocks [][]byte }
+
+func (s *seqReader) Read(p []byte) (int, error) {
+	if len(s.blocks) == 0 {
+		return 0, errors.New("seqReader: empty")
+	}
+	n := copy(p, s.blocks[0])
+	s.blocks = s.blocks[1:]
+	return n, nil
+}
+
+type fixture struct {
+	t   *testing.T
+	clk *clock
+	rec *recorder
+	tab *Table
+}
+
+func newFixture(t *testing.T, cfg Config) *fixture {
+	f := &fixture{t: t, clk: newClock(), rec: &recorder{}}
+	if cfg.Notify == nil {
+		cfg.Notify = f.rec.notify
+	}
+	f.tab = New(cfg, f.clk.now)
+	return f
+}
+
+// create makes a room from its own address key and requires status 0.
+func (f *fixture) create(host Member, sid [8]byte, pub, priv uint8) [16]byte {
+	f.t.Helper()
+	tok, st := f.tab.Create(host, "addr-"+string(rune('a'+host.Number)), sid, pub, priv, nil, []byte("rec"), []byte("qos"))
+	if st != 0 {
+		f.t.Fatalf("Create by %d: status %d, want 0", host.Number, st)
+	}
+	return tok
+}
+
+func (f *fixture) join(m Member, sid [8]byte, want uint8) [16]byte {
+	f.t.Helper()
+	tok, st, _ := f.tab.Join(m, sid)
+	if st != want {
+		f.t.Fatalf("Join by %d: status %d, want %d", m.Number, st, want)
+	}
+	return tok
+}
+
+func (f *fixture) listed(asker uint32, build string) []Listing {
+	return f.tab.Search(asker, build, 25)
+}
+
+func TestSearchListsOnlyForAnotherPlayerOfTheSameBuild(t *testing.T) {
+	f := newFixture(t, Config{})
+	s := sidOf(1)
+	// pub 3 + priv 4 = 7: neither the cap (2) nor the member count, so Total cannot
+	// be either of those by accident.
+	tok, st := f.tab.Create(mem(1, "b1"), "a1", s, 3, 4, nil, []byte("record-1"), []byte("qos-1"))
+	if st != 0 {
+		t.Fatalf("Create: status %d, want 0", st)
+	}
+	got := f.listed(2, "b1")
+	if len(got) != 1 {
+		t.Fatalf("Search by 2, same build: %d rooms, want 1", len(got))
+	}
+	l := got[0]
+	if l.Sid != s || l.HostNumber != 1 || l.Filled != 1 || l.Total != 7 || l.Verdict != 2 {
+		t.Fatalf("listing = %+v, want sid %x host 1 filled 1 total 7 verdict 2", l, s)
+	}
+	if !bytes.Equal(l.Record, []byte("record-1")) || !bytes.Equal(l.Qos, []byte("qos-1")) {
+		t.Fatalf("listing record %q qos %q", l.Record, l.Qos)
+	}
+	// The listing is a copy: changing it does not change the room.
+	l.Record[0] = 'X'
+	if again := f.listed(2, "b1"); again[0].Record[0] != 'r' {
+		t.Fatalf("Search returned the room's own record slice")
+	}
+	if n := len(f.listed(1, "b1")); n != 0 {
+		t.Fatalf("Search by the host: %d rooms, want 0", n)
+	}
+	if n := len(f.listed(2, "b2")); n != 0 {
+		t.Fatalf("Search by another build: %d rooms, want 0", n)
+	}
+	if tok == ([16]byte{}) {
+		t.Fatalf("Create returned the zero token")
+	}
+}
+
+func TestSearchMaxAndOrder(t *testing.T) {
+	f := newFixture(t, Config{})
+	f.create(mem(1, "b"), sidOf(1), 1, 1)
+	f.create(mem(2, "b"), sidOf(2), 1, 1)
+	f.create(mem(3, "b"), sidOf(3), 1, 1)
+	got := f.tab.Search(9, "b", 2)
+	if len(got) != 2 || got[0].Sid != sidOf(1) || got[1].Sid != sidOf(2) {
+		t.Fatalf("Search max 2: %+v, want the first two rooms created, in that order", got)
+	}
+	if n := len(f.tab.Search(9, "b", 0)); n != 0 {
+		t.Fatalf("Search max 0: %d rooms, want 0", n)
+	}
+}
+
+func TestJoinNotifiesBothMembersWithTheHostFlagged(t *testing.T) {
+	f := newFixture(t, Config{})
+	s := sidOf(1)
+	tok := f.create(mem(1, "b"), s, 1, 1)
+	before := f.rec.count()
+	got := f.join(mem(2, "b"), s, 0)
+	if got != tok {
+		t.Fatalf("Join token %x, want the room's %x", got, tok)
+	}
+	if f.rec.count() != before+1 {
+		t.Fatalf("Join fired Notify %d times, want 1", f.rec.count()-before)
+	}
+	sn := f.rec.last(t)
+	if sn.Sid != s || sn.Token != tok || sn.Verdict != 2 || len(sn.Members) != 2 {
+		t.Fatalf("snapshot = %+v, want sid, token, verdict 2, 2 members", sn)
+	}
+	if sn.Members[0].Number != 1 || !sn.Members[0].Host || sn.Members[1].Number != 2 || sn.Members[1].Host {
+		t.Fatalf("members = %+v, want 1 (host) then 2 (not host)", sn.Members)
+	}
+	if sn.Members[1].Xuid != 0x0009000000000002 || sn.Members[1].Name != "p2" {
+		t.Fatalf("member 2 = %+v, want its xuid and name carried", sn.Members[1])
+	}
+}
+
+func TestCapIsTheSetting(t *testing.T) {
+	// Cap 2 (the default): the third player is refused with 4 and the room leaves the list.
+	f := newFixture(t, Config{})
+	s := sidOf(1)
+	f.create(mem(1, "b"), s, 8, 8)
+	if n := len(f.listed(3, "b")); n != 1 {
+		t.Fatalf("precondition: room with 1 of 2 not listed for 3 (%d)", n)
+	}
+	f.join(mem(2, "b"), s, 0)
+	f.join(mem(3, "b"), s, 4)
+	if n := len(f.listed(3, "b")); n != 0 {
+		t.Fatalf("Cap 2, 2 members: listed %d rooms for 3, want 0", n)
+	}
+	if sn := f.rec.last(t); len(sn.Members) != 2 {
+		t.Fatalf("refused join changed the members: %d", len(sn.Members))
+	}
+
+	// Cap 3: the same sequence lets the third in; the fourth is refused.
+	g := newFixture(t, Config{Cap: 3})
+	g.create(mem(1, "b"), s, 8, 8)
+	g.join(mem(2, "b"), s, 0)
+	if n := len(g.listed(4, "b")); n != 1 {
+		t.Fatalf("Cap 3, 2 members: listed %d rooms for 4, want 1", n)
+	}
+	g.join(mem(3, "b"), s, 0)
+	if n := len(g.listed(4, "b")); n != 0 {
+		t.Fatalf("Cap 3, 3 members: listed %d rooms for 4, want 0", n)
+	}
+	g.join(mem(4, "b"), s, 4)
+}
+
+func TestAlreadyInARoom(t *testing.T) {
+	f := newFixture(t, Config{})
+	s1, s2 := sidOf(1), sidOf(2)
+	f.create(mem(1, "b"), s1, 1, 1)
+	f.create(mem(3, "b"), s2, 1, 1)
+	f.join(mem(2, "b"), s1, 0)
+	if _, st := f.tab.Create(mem(1, "b"), "z1", sidOf(9), 1, 1, nil, nil, nil); st != 5 {
+		t.Fatalf("host creating a second room: status %d, want 5", st)
+	}
+	if _, st := f.tab.Create(mem(2, "b"), "z2", sidOf(9), 1, 1, nil, nil, nil); st != 5 {
+		t.Fatalf("joiner creating a room: status %d, want 5", st)
+	}
+	f.join(mem(2, "b"), s2, 5) // joiner joining another room
+	f.join(mem(1, "b"), s2, 5) // host joining another room
+	f.join(mem(1, "b"), s1, 5) // host joining its own room
+}
+
+func TestJoinRefusals(t *testing.T) {
+	f := newFixture(t, Config{})
+	s := sidOf(1)
+	f.create(mem(1, "b"), s, 1, 1)
+	f.join(mem(2, "b"), sidOf(7), 3) // no such room
+	f.join(mem(2, "other"), s, 2)    // another build: refused
+	f.join(mem(2, "b"), s, 0)        // the same player is still free to join
+	if _, st := f.tab.Create(mem(5, "b"), "a5", s, 1, 1, nil, nil, nil); st != 2 {
+		t.Fatalf("Create with a live room's sid: status %d, want 2", st)
+	}
+}
+
+func TestDeleteByTheJoinerOnlyTakesTheJoinerOut(t *testing.T) {
+	f := newFixture(t, Config{})
+	s := sidOf(1)
+	f.create(mem(1, "b"), s, 1, 1)
+	f.join(mem(2, "b"), s, 0)
+	st, gone, _ := f.tab.Delete(2, s)
+	if st != 0 || len(gone) != 0 {
+		t.Fatalf("Delete by the joiner: status %d gone %+v, want 0 and none", st, gone)
+	}
+	sn := f.rec.last(t)
+	if len(sn.Members) != 1 || sn.Members[0].Number != 1 || !sn.Members[0].Host {
+		t.Fatalf("after the joiner's delete members = %+v, want the host alone", sn.Members)
+	}
+	got := f.listed(3, "b")
+	if len(got) != 1 || got[0].Filled != 1 {
+		t.Fatalf("after the joiner's delete Search = %+v, want the room with 1 member", got)
+	}
+	if st := f.tab.Heartbeat(1, s, 1, nil); st != 0 {
+		t.Fatalf("host heartbeat after the joiner's delete: %d, want 0", st)
+	}
+	f.join(mem(2, "b"), s, 0) // the joiner is out, so it may join again
+}
+
+func TestDeleteByTheHostRemovesTheRoom(t *testing.T) {
+	f := newFixture(t, Config{})
+	s := sidOf(1)
+	f.create(mem(1, "b"), s, 1, 1)
+	f.join(mem(2, "b"), s, 0)
+	before := f.rec.count()
+	st, gone, _ := f.tab.Delete(1, s)
+	if st != 0 {
+		t.Fatalf("Delete by the host: status %d, want 0", st)
+	}
+	if len(gone) != 1 || noVer(gone[0]) != (Gone{Number: 2, Sid: s, Reason: 2}) {
+		t.Fatalf("gone = %+v, want exactly {2 %x 2}", gone, s)
+	}
+	if f.rec.count() != before {
+		t.Fatalf("removing a room fired Notify")
+	}
+	if n := len(f.listed(3, "b")); n != 0 {
+		t.Fatalf("Search after the host's delete: %d rooms", n)
+	}
+	f.join(mem(3, "b"), s, 3)
+	if st := f.tab.Heartbeat(1, s, 1, nil); st != 3 {
+		t.Fatalf("heartbeat after delete: %d, want 3", st)
+	}
+	f.create(mem(1, "b"), sidOf(2), 1, 1) // both are free again
+	f.create(mem(2, "b"), sidOf(3), 1, 1)
+	if st, _, _ := f.tab.Delete(1, sidOf(9)); st != 3 {
+		t.Fatalf("Delete of an unknown sid: %d, want 3", st)
+	}
+	if st, _, _ := f.tab.Delete(4, sidOf(2)); st != 3 {
+		t.Fatalf("Delete by a non-member: %d, want 3", st)
+	}
+}
+
+// Delete's third result (ledger R55): a host's delete of a solo room returns no
+// Gone but the removal's Version, above the room's last snapshot; a joiner's
+// delete (a leave) and a refusal return 0. RoomOf names the live room only.
+func TestDeleteReturnsTheRemovalVersion(t *testing.T) {
+	f := newFixture(t, Config{})
+	s := sidOf(1)
+	f.create(mem(1, "b"), s, 1, 1)
+	if sid, ok := f.tab.RoomOf(1); !ok || sid != s {
+		t.Fatalf("RoomOf(host) = %x %v", sid, ok)
+	}
+	created := f.rec.last(t).Version
+	st, gone, v := f.tab.Delete(1, s)
+	if st != 0 || len(gone) != 0 || v <= created {
+		t.Fatalf("solo delete: status %d gone %+v removed %d, want 0, none, above %d", st, gone, v, created)
+	}
+	if _, ok := f.tab.RoomOf(1); ok {
+		t.Fatalf("RoomOf answers after the room was removed")
+	}
+	f.create(mem(1, "b"), sidOf(2), 1, 1)
+	f.join(mem(2, "b"), sidOf(2), 0)
+	if sid, ok := f.tab.RoomOf(2); !ok || sid != sidOf(2) {
+		t.Fatalf("RoomOf(joiner) = %x %v", sid, ok)
+	}
+	if st, _, v := f.tab.Delete(2, sidOf(2)); st != 0 || v != 0 {
+		t.Fatalf("joiner's delete: status %d removed %d, want 0 and 0", st, v)
+	}
+	if st, _, v := f.tab.Delete(1, sidOf(9)); st != 3 || v != 0 {
+		t.Fatalf("unknown sid: status %d removed %d, want 3 and 0", st, v)
+	}
+	if _, _, v := f.tab.Delete(1, sidOf(2)); v <= created {
+		t.Fatalf("host delete of the second room: removed %d", v)
+	}
+}
+
+func TestExpiryWithoutHeartbeatAtExactly15s(t *testing.T) {
+	f := newFixture(t, Config{})
+	s := sidOf(1)
+	f.create(mem(1, "b"), s, 1, 1)
+	f.join(mem(2, "b"), s, 0)
+	f.clk.advance(ms(14999))
+	if gone := f.tab.Expire(); len(gone) != 0 {
+		t.Fatalf("Expire at 14.999 s: %+v, want none", gone)
+	}
+	f.clk.advance(ms(1)) // now - last == 15.0 s
+	gone := f.tab.Expire()
+	want := []Gone{{Number: 1, Sid: s, Reason: 1}, {Number: 2, Sid: s, Reason: 1}}
+	if len(gone) != 2 || noVer(gone[0]) != want[0] || noVer(gone[1]) != want[1] {
+		t.Fatalf("Expire at 15.0 s: %+v, want %+v", gone, want)
+	}
+	if n := len(f.listed(3, "b")); n != 0 {
+		t.Fatalf("expired room still listed")
+	}
+	if st := f.tab.Heartbeat(1, s, 1, nil); st != 3 {
+		t.Fatalf("heartbeat for the expired room: %d, want 3", st)
+	}
+	if gone := f.tab.Expire(); len(gone) != 0 {
+		t.Fatalf("second Expire reported again: %+v", gone)
+	}
+}
+
+func TestHeartbeatAt14_9sKeepsTheRoom(t *testing.T) {
+	f := newFixture(t, Config{})
+	s := sidOf(1)
+	f.create(mem(1, "b"), s, 1, 1)
+	f.clk.advance(ms(14900))
+	if st := f.tab.Heartbeat(1, s, 1, nil); st != 0 {
+		t.Fatalf("heartbeat at 14.9 s: %d, want 0", st)
+	}
+	f.clk.advance(ms(100)) // 15.0 s after create, 0.1 s after the heartbeat
+	if gone := f.tab.Expire(); len(gone) != 0 {
+		t.Fatalf("Expire 15.0 s after create but 0.1 s after a heartbeat: %+v", gone)
+	}
+	f.clk.advance(ms(14800)) // 14.9 s after the heartbeat
+	if gone := f.tab.Expire(); len(gone) != 0 {
+		t.Fatalf("Expire 14.9 s after the heartbeat: %+v", gone)
+	}
+	f.clk.advance(ms(100)) // 15.0 s after the heartbeat
+	if gone := f.tab.Expire(); len(gone) != 1 || noVer(gone[0]) != (Gone{Number: 1, Sid: s, Reason: 1}) {
+		t.Fatalf("Expire 15.0 s after the heartbeat: %+v, want the host with reason 1", gone)
+	}
+}
+
+func TestExpirySetting(t *testing.T) {
+	f := newFixture(t, Config{Expiry: 3 * time.Second})
+	f.create(mem(1, "b"), sidOf(1), 1, 1)
+	f.clk.advance(ms(3000))
+	if gone := f.tab.Expire(); len(gone) != 1 {
+		t.Fatalf("Expiry 3 s: %d gone at 3 s, want 1", len(gone))
+	}
+}
+
+func TestHeartbeatStatusesAndQos(t *testing.T) {
+	f := newFixture(t, Config{})
+	s := sidOf(1)
+	f.create(mem(1, "b"), s, 1, 1)
+	f.join(mem(2, "b"), s, 0)
+	if st := f.tab.Heartbeat(1, sidOf(9), 1, nil); st != 3 {
+		t.Fatalf("heartbeat for an unknown sid: %d, want 3", st)
+	}
+	if st := f.tab.Heartbeat(2, s, 2, nil); st != 6 {
+		t.Fatalf("heartbeat by the joiner: %d, want 6", st)
+	}
+	if st := f.tab.Heartbeat(1, s, 2, []byte{}); st != 0 {
+		t.Fatalf("heartbeat by the host: %d, want 0", st)
+	}
+	g := newFixture(t, Config{})
+	g.create(mem(1, "b"), s, 1, 1)
+	g.tab.Heartbeat(1, s, 1, nil)
+	if q := g.listed(2, "b")[0].Qos; !bytes.Equal(q, []byte("qos")) {
+		t.Fatalf("empty qos changed the room's qos to %q", q)
+	}
+	g.tab.Heartbeat(1, s, 1, []byte("new-qos"))
+	if q := g.listed(2, "b")[0].Qos; !bytes.Equal(q, []byte("new-qos")) {
+		t.Fatalf("qos after a heartbeat carrying one: %q, want new-qos", q)
+	}
+}
+
+func TestVerdict(t *testing.T) {
+	fpA, fpB := [32]byte{1, 2, 3}, [32]byte{1, 2, 4}
+	cases := []struct {
+		name string
+		h, j Member
+		want uint8
+	}{
+		{"equal fingerprints", Member{HasFp: true, Fp: fpA}, Member{HasFp: true, Fp: fpA}, 1},
+		{"different fingerprints", Member{HasFp: true, Fp: fpA}, Member{HasFp: true, Fp: fpB}, 2},
+		// The joiner's Fp bytes equal the host's but HasFp is false: still 2.
+		{"one missing", Member{HasFp: true, Fp: fpA}, Member{HasFp: false, Fp: fpA}, 2},
+		{"host missing", Member{HasFp: false, Fp: fpA}, Member{HasFp: true, Fp: fpA}, 2},
+	}
+	for _, c := range cases {
+		f := newFixture(t, Config{})
+		h, j := mem(1, "b"), mem(2, "b")
+		h.HasFp, h.Fp = c.h.HasFp, c.h.Fp
+		j.HasFp, j.Fp = c.j.HasFp, c.j.Fp
+		f.create(h, sidOf(1), 1, 1)
+		f.join(j, sidOf(1), 0)
+		if v := f.rec.last(t).Verdict; v != c.want {
+			t.Errorf("%s: snapshot verdict %d, want %d", c.name, v, c.want)
+		}
+		if l := f.tab.Search(3, "b", 25); len(l) != 0 {
+			t.Errorf("%s: full room listed", c.name)
+		}
+	}
+}
+
+func TestLimitPerAddress(t *testing.T) {
+	f := newFixture(t, Config{})
+	for n := uint32(1); n <= 2; n++ {
+		if _, st := f.tab.Create(mem(n, "b"), "same", sidOf(byte(n)), 1, 1, nil, nil, nil); st != 0 {
+			t.Fatalf("Create %d from one address: status %d, want 0", n, st)
+		}
+	}
+	if _, st := f.tab.Create(mem(3, "b"), "same", sidOf(3), 1, 1, nil, nil, nil); st != 2 {
+		t.Fatalf("third Create from one address: status %d, want 2", st)
+	}
+	if _, st := f.tab.Create(mem(3, "b"), "other", sidOf(3), 1, 1, nil, nil, nil); st != 0 {
+		t.Fatalf("Create from another address: status %d, want 0", st)
+	}
+	if st, _, _ := f.tab.Delete(1, sidOf(1)); st != 0 {
+		t.Fatalf("Delete: %d", st)
+	}
+	if _, st := f.tab.Create(mem(4, "b"), "same", sidOf(4), 1, 1, nil, nil, nil); st != 0 {
+		t.Fatalf("Create from the address after one of its rooms went: status %d, want 0", st)
+	}
+	// The setting, not a constant.
+	g := newFixture(t, Config{MaxPerAddr: 3})
+	for n := uint32(1); n <= 3; n++ {
+		if _, st := g.tab.Create(mem(n, "b"), "same", sidOf(byte(n)), 1, 1, nil, nil, nil); st != 0 {
+			t.Fatalf("MaxPerAddr 3: Create %d: status %d, want 0", n, st)
+		}
+	}
+	if _, st := g.tab.Create(mem(4, "b"), "same", sidOf(4), 1, 1, nil, nil, nil); st != 2 {
+		t.Fatalf("MaxPerAddr 3: fourth Create: status %d, want 2", st)
+	}
+}
+
+func TestLimitInTotal(t *testing.T) {
+	f := newFixture(t, Config{})
+	for n := uint32(1); n <= 64; n++ {
+		addr := "a" + string(rune(0x100+n))
+		if _, st := f.tab.Create(mem(n, "b"), addr, sidOf(byte(n)), 1, 1, nil, nil, nil); st != 0 {
+			t.Fatalf("room %d: status %d, want 0", n, st)
+		}
+	}
+	if _, st := f.tab.Create(mem(65, "b"), "a-65", sidOf(65), 1, 1, nil, nil, nil); st != 2 {
+		t.Fatalf("65th room: status %d, want 2", st)
+	}
+	f.tab.Delete(1, sidOf(1))
+	if _, st := f.tab.Create(mem(65, "b"), "a-65", sidOf(65), 1, 1, nil, nil, nil); st != 0 {
+		t.Fatalf("a room after one of 64 went: status %d, want 0", st)
+	}
+	g := newFixture(t, Config{MaxRooms: 1})
+	g.create(mem(1, "b"), sidOf(1), 1, 1)
+	if _, st := g.tab.Create(mem(2, "b"), "x", sidOf(2), 1, 1, nil, nil, nil); st != 2 {
+		t.Fatalf("MaxRooms 1: second room status %d, want 2", st)
+	}
+}
+
+func TestDropPlayer(t *testing.T) {
+	f := newFixture(t, Config{})
+	s := sidOf(1)
+	f.create(mem(1, "b"), s, 1, 1)
+	f.join(mem(2, "b"), s, 0)
+	f.tab.DropPlayer(2)
+	sn := f.rec.last(t)
+	if len(sn.Members) != 1 || sn.Members[0].Number != 1 {
+		t.Fatalf("after dropping the joiner members = %+v, want the host alone", sn.Members)
+	}
+	if got := f.listed(3, "b"); len(got) != 1 || got[0].Filled != 1 {
+		t.Fatalf("after dropping the joiner Search = %+v", got)
+	}
+	f.join(mem(2, "b"), s, 0)
+	before := f.rec.count()
+	f.tab.DropPlayer(1)
+	if f.rec.count() != before {
+		t.Fatalf("dropping the host changed the member list")
+	}
+	f.tab.DropPlayer(2)
+	if got := f.listed(3, "b"); len(got) != 1 || got[0].HostNumber != 1 {
+		t.Fatalf("after dropping the host Search = %+v, want the room still listed", got)
+	}
+	f.clk.advance(ms(15000))
+	if gone := f.tab.Expire(); len(gone) != 1 || noVer(gone[0]) != (Gone{Number: 1, Sid: s, Reason: 1}) {
+		t.Fatalf("Expire after the host dropped: %+v", gone)
+	}
+	f.tab.DropPlayer(42) // nobody: no panic, nothing changes
+}
+
+func TestTokens(t *testing.T) {
+	T := tokOf(0x40)
+	f := newFixture(t, Config{})
+	got, st := f.tab.Create(mem(1, "b"), "a1", sidOf(1), 1, 1, &T, nil, nil)
+	if st != 0 || got != T {
+		t.Fatalf("Create with a given token: %x status %d, want %x 0", got, st, T)
+	}
+	if j := f.join(mem(2, "b"), sidOf(1), 0); j != T {
+		t.Fatalf("Join token %x, want %x", j, T)
+	}
+	if _, st := f.tab.Create(mem(3, "b"), "a3", sidOf(3), 1, 1, &T, nil, nil); st != 2 {
+		t.Fatalf("second room with a live room's token: status %d, want 2", st)
+	}
+	f.tab.Delete(1, sidOf(1))
+	if got, st := f.tab.Create(mem(3, "b"), "a3", sidOf(3), 1, 1, &T, nil, nil); st != 0 || got != T {
+		t.Fatalf("token after its room went: %x status %d, want %x 0", got, st, T)
+	}
+
+	// Given nil: the default source (crypto/rand) makes two different tokens.
+	g := newFixture(t, Config{})
+	a := g.create(mem(1, "b"), sidOf(1), 1, 1)
+	b := g.create(mem(2, "b"), sidOf(2), 1, 1)
+	if a == b || a == ([16]byte{}) {
+		t.Fatalf("two random tokens %x %x", a, b)
+	}
+}
+
+func TestTokenSource(t *testing.T) {
+	U, V := tokOf(0x10), tokOf(0x20)
+	// A source that repeats a live room's token: the table draws again.
+	f := newFixture(t, Config{Rand: &seqReader{blocks: [][]byte{U[:], U[:], V[:]}}})
+	if a := f.create(mem(1, "b"), sidOf(1), 1, 1); a != U {
+		t.Fatalf("token %x, want the source's %x", a, U)
+	}
+	if b := f.create(mem(2, "b"), sidOf(2), 1, 1); b != V {
+		t.Fatalf("token after a repeat %x, want %x", b, V)
+	}
+	// A source that fails: refused, and nothing is left behind.
+	if _, st := f.tab.Create(mem(3, "b"), "a3", sidOf(3), 1, 1, nil, nil, nil); st != 2 {
+		t.Fatalf("Create with a failing source: status %d, want 2", st)
+	}
+	if n := len(f.listed(9, "b")); n != 2 {
+		t.Fatalf("after the refused Create %d rooms listed, want 2", n)
+	}
+	f.join(mem(3, "b"), sidOf(1), 0) // player 3 is not in a room
+}
+
+func TestLeaveStartEnd(t *testing.T) {
+	f := newFixture(t, Config{})
+	s := sidOf(1)
+	f.create(mem(1, "b"), s, 1, 1)
+	f.join(mem(2, "b"), s, 0)
+	before := f.rec.count()
+	// The game's leave call is made only by the host when a member leaves
+	// (proof_code_seams.md:150); without a number it cannot say which: no change.
+	if st := f.tab.Leave(1, s); st != 0 {
+		t.Fatalf("Leave by the host: %d, want 0", st)
+	}
+	if f.rec.count() != before || len(f.listed(3, "b")) != 0 {
+		t.Fatalf("Leave by the host changed the room")
+	}
+	if st := f.tab.Start(1, s); st != 0 {
+		t.Fatalf("Start by the host: %d, want 0", st)
+	}
+	if st := f.tab.End(1, s); st != 0 {
+		t.Fatalf("End by the host: %d, want 0", st)
+	}
+	if st := f.tab.Start(2, s); st != 6 {
+		t.Fatalf("Start by the joiner: %d, want 6", st)
+	}
+	if st := f.tab.End(2, s); st != 6 {
+		t.Fatalf("End by the joiner: %d, want 6", st)
+	}
+	if st := f.tab.Start(1, sidOf(9)); st != 3 {
+		t.Fatalf("Start of an unknown sid: %d, want 3", st)
+	}
+	if st := f.tab.Leave(3, s); st != 3 {
+		t.Fatalf("Leave by a non-member: %d, want 3", st)
+	}
+	if st := f.tab.Leave(2, sidOf(9)); st != 3 {
+		t.Fatalf("Leave of an unknown sid: %d, want 3", st)
+	}
+	if st := f.tab.Leave(2, s); st != 0 {
+		t.Fatalf("Leave by the joiner: %d, want 0", st)
+	}
+	if sn := f.rec.last(t); len(sn.Members) != 1 || sn.Members[0].Number != 1 {
+		t.Fatalf("after the joiner's leave members = %+v", sn.Members)
+	}
+	if st := f.tab.Leave(2, s); st != 3 {
+		t.Fatalf("second Leave by the former joiner: %d, want 3", st)
+	}
+}
+
+func TestSnapshotVersionRises(t *testing.T) {
+	f := newFixture(t, Config{Cap: 3})
+	s := sidOf(1)
+	f.create(mem(1, "b"), s, 1, 1)
+	f.join(mem(2, "b"), s, 0)
+	f.join(mem(3, "b"), s, 0)
+	f.tab.Leave(2, s)
+	var last uint64
+	for i, sn := range f.rec.snap {
+		if sn.Version <= last {
+			t.Fatalf("snapshot %d version %d not above %d", i, sn.Version, last)
+		}
+		last = sn.Version
+	}
+	if n := len(f.rec.snap); n != 4 {
+		t.Fatalf("%d snapshots for create, 2 joins, 1 leave; want 4", n)
+	}
+	if first := f.rec.snap[0]; len(first.Members) != 1 || !first.Members[0].Host {
+		t.Fatalf("Create's snapshot = %+v, want the host alone", first)
+	}
+}
+
+func TestSameRoom(t *testing.T) {
+	f := newFixture(t, Config{})
+	T := tokOf(0x50)
+	f.tab.Create(mem(1, "b"), "a1", sidOf(1), 1, 1, &T, nil, nil)
+	f.join(mem(2, "b"), sidOf(1), 0)
+	f.create(mem(3, "b"), sidOf(3), 1, 1)
+	if !f.tab.SameRoom(T, 1, 2) || !f.tab.SameRoom(T, 2, 1) {
+		t.Fatalf("members 1 and 2 not in the room of their token")
+	}
+	if f.tab.SameRoom(T, 1, 3) || f.tab.SameRoom(T, 3, 1) {
+		t.Fatalf("a player of another room counted as a member")
+	}
+	if f.tab.SameRoom(T, 1, 1) {
+		t.Fatalf("a player to itself counted")
+	}
+	if f.tab.SameRoom(tokOf(0x60), 1, 2) {
+		t.Fatalf("an unknown token matched")
+	}
+}
+
+// A Notify callback that calls back into the table (a read and a change that
+// itself notifies) must not deadlock: Notify runs after the lock is released.
+func TestNotifyMayCallBackIntoTheTable(t *testing.T) {
+	var tab *Table
+	var mu sync.Mutex
+	seen := 0
+	cb := func(s Snapshot) {
+		mu.Lock()
+		seen++
+		n := seen
+		mu.Unlock()
+		tab.Search(99, "b", 25)
+		tab.SameRoom(s.Token, 1, 2)
+		if n == 2 { // the join: the joiner leaves from inside the callback
+			tab.Leave(2, s.Sid)
+		}
+	}
+	clk := newClock()
+	tab = New(Config{Notify: cb}, clk.now)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tab.Create(mem(1, "b"), "a1", sidOf(1), 1, 1, nil, nil, nil)
+		tab.Join(mem(2, "b"), sidOf(1))
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("a Notify callback calling the table deadlocked")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if seen != 3 {
+		t.Fatalf("Notify fired %d times, want 3 (create, join, the callback's leave)", seen)
+	}
+}
+
+func TestDefaults(t *testing.T) {
+	tab := New(Config{}, newClock().now)
+	c := tab.Settings()
+	if c.Cap != 2 || c.MaxRooms != 64 || c.MaxPerAddr != 2 || c.Expiry != 15*time.Second {
+		t.Fatalf("defaults %+v, want cap 2, 64 rooms, 2 per address, 15 s", c)
+	}
+	if c := New(Config{Cap: 40}, newClock().now).Settings(); c.Cap != 16 {
+		t.Fatalf("Cap 40 became %d, want 16 (the wire carries 16 members)", c.Cap)
+	}
+}
+
+// noVer drops Gone.Version, for checks of the other fields.
+func noVer(g Gone) Gone { g.Version = 0; return g }
+
+// heldJoin starts a Join of player 2 into sidOf(1) whose Notify is held inside
+// the callback (after the table's unlock, as a request side writing MEMBERS
+// would be), and returns the held snapshot, a release, and the Join's result.
+type joinResult struct {
+	tok [16]byte
+	st  uint8
+	ver uint64
+}
+
+func heldJoin(t *testing.T, clk *clock) (*Table, Snapshot, func(), <-chan joinResult) {
+	t.Helper()
+	entered := make(chan Snapshot, 1)
+	release := make(chan struct{})
+	cb := func(s Snapshot) {
+		if len(s.Members) == 2 {
+			entered <- s
+			<-release
+		}
+	}
+	tab := New(Config{Notify: cb}, clk.now)
+	if _, st := tab.Create(mem(1, "b"), "a1", sidOf(1), 1, 1, nil, nil, nil); st != 0 {
+		t.Fatalf("Create: %d", st)
+	}
+	res := make(chan joinResult, 1)
+	go func() {
+		tok, st, v := tab.Join(mem(2, "b"), sidOf(1))
+		res <- joinResult{tok, st, v}
+	}()
+	var held Snapshot
+	select {
+	case held = <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the join's Notify never ran")
+	}
+	return tab, held, func() { close(release) }, res
+}
+
+func waitJoin(t *testing.T, res <-chan joinResult) joinResult {
+	t.Helper()
+	select {
+	case r := <-res:
+		return r
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Join never returned")
+	}
+	return joinResult{}
+}
+
+// I1: a host Delete that overtakes a Join's MEMBERS still in flight carries a
+// Version above that MEMBERS' snapshot, and Join reports the snapshot's Version.
+func TestRemovalByDeleteIsNewerThanAHeldJoin(t *testing.T) {
+	tab, held, release, res := heldJoin(t, newClock())
+	st, gone, _ := tab.Delete(1, sidOf(1))
+	if st != 0 || len(gone) != 1 || gone[0].Number != 2 || gone[0].Reason != 2 {
+		t.Fatalf("Delete during the held join: %d %+v", st, gone)
+	}
+	if gone[0].Version <= held.Version {
+		t.Fatalf("Gone version %d not above the held MEMBERS version %d", gone[0].Version, held.Version)
+	}
+	release()
+	j := waitJoin(t, res)
+	if j.st != 0 || j.ver != held.Version || j.tok != held.Token {
+		t.Fatalf("Join = %+v, want status 0, version %d, the snapshot's token", j, held.Version)
+	}
+	if j.ver >= gone[0].Version {
+		t.Fatalf("Join version %d not below the removal's %d", j.ver, gone[0].Version)
+	}
+}
+
+// I1 for Expire: the same order with the room removed by expiry.
+func TestRemovalByExpireIsNewerThanAHeldJoin(t *testing.T) {
+	clk := newClock()
+	tab, held, release, res := heldJoin(t, clk)
+	clk.advance(15 * time.Second)
+	gone := tab.Expire()
+	if len(gone) != 2 {
+		t.Fatalf("Expire during the held join: %+v, want host and joiner", gone)
+	}
+	for _, g := range gone {
+		if g.Version <= held.Version || g.Reason != 1 {
+			t.Fatalf("Gone %+v: version not above the held MEMBERS version %d, or reason not 1", g, held.Version)
+		}
+	}
+	release()
+	if j := waitJoin(t, res); j.st != 0 || j.ver != held.Version {
+		t.Fatalf("Join = %+v, want status 0 and version %d", j, held.Version)
+	}
+}
+
+// M2: the counter is table-wide: a re-created sid's snapshots rise above the
+// old room's removal; every Gone of one removal shares its Version.
+func TestVersionAcrossARecreatedSid(t *testing.T) {
+	f := newFixture(t, Config{Cap: 3})
+	s := sidOf(1)
+	f.create(mem(1, "b"), s, 1, 1)
+	f.join(mem(2, "b"), s, 0)
+	f.join(mem(3, "b"), s, 0)
+	old := f.rec.last(t).Version
+	_, gone, _ := f.tab.Delete(1, s)
+	if len(gone) != 2 || gone[0].Version != gone[1].Version || gone[0].Version <= old {
+		t.Fatalf("gone %+v: want two entries sharing one version above %d", gone, old)
+	}
+	f.create(mem(1, "b"), s, 1, 1)
+	if v := f.rec.last(t).Version; v <= gone[0].Version {
+		t.Fatalf("re-created sid's snapshot version %d not above the removal's %d", v, gone[0].Version)
+	}
+}
+
+// M2: Expire removes only the rooms past the expiry.
+func TestExpireTakesOnlyTheOldRoom(t *testing.T) {
+	f := newFixture(t, Config{})
+	f.create(mem(1, "b"), sidOf(1), 1, 1)
+	f.clk.advance(10 * time.Second)
+	f.create(mem(2, "b"), sidOf(2), 1, 1)
+	f.clk.advance(5 * time.Second) // room 1 at 15 s, room 2 at 5 s
+	gone := f.tab.Expire()
+	if len(gone) != 1 || noVer(gone[0]) != (Gone{Number: 1, Sid: sidOf(1), Reason: 1}) {
+		t.Fatalf("Expire: %+v, want only room 1's host", gone)
+	}
+	if got := f.listed(9, "b"); len(got) != 1 || got[0].Sid != sidOf(2) {
+		t.Fatalf("after Expire Search = %+v, want room 2 only", got)
+	}
+}
+
+// M2: the heartbeat's filled does not move Listing.Filled off the server's count.
+func TestHeartbeatFilledDoesNotSetListingFilled(t *testing.T) {
+	f := newFixture(t, Config{Cap: 3})
+	s := sidOf(1)
+	f.create(mem(1, "b"), s, 1, 1)
+	f.join(mem(2, "b"), s, 0)
+	if st := f.tab.Heartbeat(1, s, 7, nil); st != 0 {
+		t.Fatalf("heartbeat: %d", st)
+	}
+	if got := f.listed(9, "b"); len(got) != 1 || got[0].Filled != 2 {
+		t.Fatalf("Search after a heartbeat with filled 7: %+v, want Filled 2", got)
+	}
+	f.tab.Heartbeat(1, s, 0, nil)
+	if got := f.listed(9, "b"); len(got) != 1 || got[0].Filled != 2 {
+		t.Fatalf("Search after a heartbeat with filled 0: %+v, want Filled 2", got)
+	}
+}
+
+// m2: Search's verdict is computed, not a constant.
+func TestSearchVerdictSame(t *testing.T) {
+	fp := [32]byte{9, 8, 7}
+	f := newFixture(t, Config{Cap: 3})
+	h, j := mem(1, "b"), mem(2, "b")
+	h.HasFp, h.Fp, j.HasFp, j.Fp = true, fp, true, fp
+	f.create(h, sidOf(1), 1, 1)
+	if got := f.listed(9, "b"); len(got) != 1 || got[0].Verdict != 1 {
+		t.Fatalf("host alone with a fingerprint: %+v, want verdict 1", got)
+	}
+	f.join(j, sidOf(1), 0)
+	if got := f.listed(9, "b"); len(got) != 1 || got[0].Verdict != 1 {
+		t.Fatalf("two equal fingerprints: %+v, want verdict 1", got)
+	}
+}
+
+// m3: the own-room filter covers every member, not only the host.
+func TestSearchSkipsTheJoinersOwnRoom(t *testing.T) {
+	f := newFixture(t, Config{Cap: 3})
+	s := sidOf(1)
+	f.create(mem(1, "b"), s, 1, 1)
+	f.join(mem(2, "b"), s, 0)
+	if n := len(f.listed(3, "b")); n != 1 {
+		t.Fatalf("control: a non-member sees %d rooms, want 1", n)
+	}
+	if n := len(f.listed(2, "b")); n != 0 {
+		t.Fatalf("the joiner sees %d rooms, want 0 (its own)", n)
+	}
+}
+
+// m5: the token source is drawn at most 4 times: 4 repeats of a live token are
+// refused, 3 repeats then a free token give the free one.
+func TestTokenDrawBound(t *testing.T) {
+	U, V := tokOf(0x10), tokOf(0x20)
+	newWith := func(blocks ...[16]byte) *fixture {
+		r := &seqReader{}
+		for _, b := range blocks {
+			b := b
+			r.blocks = append(r.blocks, b[:])
+		}
+		f := newFixture(t, Config{Rand: r})
+		if _, st := f.tab.Create(mem(1, "b"), "a1", sidOf(1), 1, 1, &U, nil, nil); st != 0 {
+			t.Fatalf("Create with given U: %d", st)
+		}
+		return f
+	}
+	f := newWith(U, U, U, U, V)
+	if _, st := f.tab.Create(mem(2, "b"), "a2", sidOf(2), 1, 1, nil, nil, nil); st != 2 {
+		t.Fatalf("U x4 then V: status %d, want 2", st)
+	}
+	g := newWith(U, U, U, V)
+	if tok, st := g.tab.Create(mem(2, "b"), "a2", sidOf(2), 1, 1, nil, nil, nil); st != 0 || tok != V {
+		t.Fatalf("U x3 then V: %x status %d, want %x 0", tok, st, V)
+	}
+}
+
+// m1: Search returns rooms in creation order, whatever the sid bytes.
+func TestSearchOrderOfManyRooms(t *testing.T) {
+	f := newFixture(t, Config{})
+	order := []byte{7, 3, 11, 1, 9, 12, 2, 5, 10, 4, 8, 6}
+	for i, b := range order {
+		f.create(mem(uint32(i+1), "b"), sidOf(b), 1, 1)
+	}
+	got := f.listed(99, "b")
+	if len(got) != len(order) {
+		t.Fatalf("%d rooms listed, want %d", len(got), len(order))
+	}
+	for i, b := range order {
+		if got[i].Sid != sidOf(b) {
+			t.Fatalf("position %d: sid %x, want %x (creation order)", i, got[i].Sid, sidOf(b))
+		}
+	}
+}

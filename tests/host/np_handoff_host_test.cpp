@@ -313,6 +313,7 @@ static const NotCarried kSdkNotCarried[] = {
     {"vulkan_validation_enabled", "gpu-backend"},
     {"window_client_size", "window"},  // Task 9c: presentation only (the window's client size; unlike window_width it never feeds the guest)
     {"writable_executable_memory", "unused"},
+    {"xma_trace", "log"},  // look-around Task 3: a diagnostic trace of XMA contexts into the log; reads guest state, writes none
 };
 // (Task 9 adds the Online tab's netplay_* settings: each player's own network preferences; the input delay a session
 // uses travels in the hand-off itself, not as a guest setting.)
@@ -369,7 +370,7 @@ static constexpr size_t kSdkCount = sizeof(kSdkNames) / sizeof(kSdkNames[0]);
 static constexpr size_t kSdkNotCarriedCount = sizeof(kSdkNotCarried) / sizeof(kSdkNotCarried[0]);
 static constexpr size_t kPortNotCarriedCount = sizeof(kPortNotCarried) / sizeof(kPortNotCarried[0]);
 static constexpr size_t kTrustedCount = sizeof(kTrusted) / sizeof(kTrusted[0]);
-static constexpr size_t kSdkTotal = 217;  // the distinct cvar names the SDK's src defines at that commit (+1 Task 8, +1 Task 9, +1 Task 9b, +2 Task 9c, +1 audio_volume, +2 GPU trial diagnostics, +1 gpu_upload_prefetch, +1 pad_fresh_read, +2 Intel depth clear, +1 the SDL window's video_driver, +2 cheap physical protect, +1 constant-alpha blend, +4 pad vibration, +2 submit snapshot, +1 audio_follow_speed)
+static constexpr size_t kSdkTotal = 218;  // the distinct cvar names the SDK's src defines at that commit (+1 Task 8, +1 Task 9, +1 Task 9b, +2 Task 9c, +1 audio_volume, +2 GPU trial diagnostics, +1 gpu_upload_prefetch, +1 pad_fresh_read, +2 Intel depth clear, +1 the SDL window's video_driver, +2 cheap physical protect, +1 constant-alpha blend, +4 pad vibration, +2 submit snapshot, +1 audio_follow_speed, +1 look-around Task 3 xma_trace)
 
 // The expected names: the carried list, then the Extras tweak cvars of the tweaks module.
 // The port's own carried settings beyond the tweaks: they change guest memory and are no trust matter (np_handoff.cpp

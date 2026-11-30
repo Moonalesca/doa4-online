@@ -1,0 +1,20 @@
+[Unit]
+Description=DOA4 real-online server (d4ro)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=d4ro
+Group=d4ro
+ExecStart=/opt/d4ro/d4ro-server -config /opt/d4ro/d4ro.json
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/d4ro
+
+[Install]
+WantedBy=multi-user.target

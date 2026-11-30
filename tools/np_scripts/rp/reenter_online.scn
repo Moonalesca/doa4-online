@@ -1,0 +1,12 @@
+# reenter_online.scn: Task 5 of the retail DOA ONLINE proof, Step 4 evidence (leave DOA ONLINE and enter it again),
+# 2026-11-14. Solo, --rp on. Derived from enter_online_on.scn: its path to the A on DOA ONLINE unchanged (START
+# F+1500..1505, LEFT F+1656..1659, shot F+1720, A F+1720..1723). Changed, from what stay_online.scn's run (rp5f_stay)
+# showed (B on the DOA ONLINE menu goes straight back to MODE SELECT with the cursor on DOA ONLINE, no question box):
+# shot F+1824 (the menu), shot F+2124 (the screen B is pressed on), B F+2124..2127, shot F+2228 (the screen the
+# second A is pressed on), A F+2228..2231, shots F+2332, F+2532 and F+2832 (100, 300 and 600 frames after it).
+# Every press and shot lands at an exact frame counted from the frame F at which the session takes the request
+# (out/np_log.txt "np_pad.on: 2832 frames from frame F").
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 100 -; shot; 300 -; shot; 4 B; 100 -; shot; 4 A; 100 -; shot; 200 -; shot; 300 -; shot
+# The quit only has to come after the last shot (frames is approximate: up to about 80 frames late).
+1 frames 3000
+1 quit

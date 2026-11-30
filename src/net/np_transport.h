@@ -22,6 +22,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -59,6 +60,10 @@ struct Config {
   // np_upnp only through stand-ins.
   bool upnp = false;
   std::string portmap;  // DOA4_NP_PORTMAP (test switch): "upnp", "pcp", "natpmp" or "" = UPnP, then PCP / NAT-PMP; read by the lobby only
+  // The STUN line names this socket's mapped (public) address and port when true (the released netplay's line, kept
+  // byte for byte). False (the room carrier, real online M1, ruling R93): the line keeps the server count and the NAT
+  // class and says ", mapped address not logged" in place of the address (", no mapped address" when there is none).
+  bool log_mapped = true;
 };
 
 struct Stats {
@@ -76,6 +81,9 @@ struct Stats {
   // kGekko datagrams that arrived while no peer was set (Task 9 carry 2h): normal at session start, when the other game
   // is a few ms ahead, so they are counted here and NOT in dropped[] (kSource/kToken); never queued for PopGekko.
   uint32_t gekko_early = 0;
+  // PushCarrier refusals (real online M1, Task 13): the carrier queue held kCarrierQueue datagrams, or the datagram was
+  // empty or longer than wire::kMaxDatagram. 0 in the released netplay (it never calls PushCarrier).
+  uint32_t carrier_refused = 0;
 };
 
 // The network simulator (DOA4_NP_SIM, a test switch). It sits on the I/O thread's send path: every datagram the
@@ -129,6 +137,18 @@ class Transport {
   // type bytes and its size, so the lobby can answer a game of another version with advice (Task 9 carry 2a). Only the
   // header's first 6 bytes are trusted to mean anything across versions (magic, proto, type).
   std::function<void(const rules::Endpoint& from, uint8_t proto, uint8_t type, size_t bytes)> on_foreign_proto;
+  // Real online M1 (Task 13, the room carrier rpo_carrier.h; WIRE.md W2): a datagram of at least 6 bytes whose first
+  // four are 44 34 52 4D ("D4RM", kCarrierMagic) goes here, from Handle between the STUN test and wire::Decode; it
+  // never reaches wire::Decode, on_packet or the drop counters. Set before Start. Unset (the released netplay never sets
+  // it): such a datagram goes the old way (wire::Decode refuses it, counted kMagic), exactly as before.
+  std::function<void(const rules::Endpoint& from, std::span<const uint8_t> datagram)> on_carrier;
+  static constexpr uint32_t kCarrierMagic = 0x4D523444;  // little-endian "D4RM"
+  static constexpr size_t kCarrierQueue = 512;
+  // Any thread, also before Start: queues one whole datagram for `to` (a mutex-guarded queue of kCarrierQueue entries,
+  // drained by the I/O thread in DrainOutbound whether or not a kGekko peer is set, then sent as SendTo sends), then
+  // sets the wake event as PushGekko does. False, and Stats::carrier_refused rises, when the queue is full or the
+  // datagram is empty or longer than wire::kMaxDatagram (1400). No socket call on the caller's thread.
+  bool PushCarrier(const rules::Endpoint& to, std::vector<uint8_t> datagram);
   void SendTo(const rules::Endpoint& to, std::vector<uint8_t> datagram);  // I/O thread only; an empty datagram is not sent
   void Broadcast(uint16_t port, std::vector<uint8_t> datagram);           // I/O thread only; no-op with loopback
   // The peer and token kGekko traffic is accepted from and sent with. Any thread (the lobby calls them on the I/O

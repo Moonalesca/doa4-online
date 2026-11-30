@@ -1,0 +1,29 @@
+# room_quit.scn: Task 7 round 3c of the retail DOA ONLINE proof, rung 6's second run rp7a_leave_quit (R101), 2026-11-15.
+# Pair, --rp on --diag, no answers file. As room.scn to the room; then copy 2 opens the lobby's menu with START (run
+# rp7a_leave showed it: "Join Match" highlighted, "View Game Settings", "Online Options", "Players", "Read Message"
+# greyed, "Quit Session"; legend A Select, B Back), moves the cursor to "Quit Session" and takes it with one A, by the
+# menu's own words. No press after that A; both copies then rest with shots, copy 1 staying in its room.
+# The cursor: whether the menu wraps and whether the greyed item is skipped is not known, so the scenario presses DOWN
+# 29 times, 30 frames apart: with no wrap the cursor stops on the last item; with a wrap over 5 items (greyed skipped)
+# 29 is 4 mod 5, over 6 items 29 is 5 mod 6: in every case the last item, "Quit Session". Shots after the first and the
+# fifth DOWN show which model holds; the shot right before the A shows where the cursor is.
+# Copy 1 derived from pm_create.scn (through room.scn): its path to the A on DOA ONLINE kept (START F+1500..1505, LEFT
+# F+1656..1659, shot F+1720, A F+1720..1723) and its path to the X "Create session" kept in order. Changed against
+# room.scn: it rests 690 frames on the online menu (A on PLAYER MATCH F+2414), 355 on QUICK MATCH (RIGHT F+2773), 335
+# on the second item (RIGHT F+3112), 465 on CREATE MATCH (shot and A F+3581), shot 100 after it (F+3685), 485 on the
+# conditions screen (shot and X F+4170), then no input to the end (no B); shots F+4274, then at copy 2's moments in
+# copy 1's count (copy 2's F has been 15 against copy 1's 0 in every pair run): F+5781 (in the room), F+6301 (before
+# START), F+6605 (the menu open), F+7535 (before the A on Quit Session), F+7639, F+7839, F+8439, F+9039 (about 100, 300,
+# 900 and 1500 after it).
+# Copy 2 derived from pm_host.scn (through room.scn): its path to the A on DOA ONLINE, the A on PLAYER MATCH, the A on
+# QUICK MATCH and the one A (Join) kept, and room.scn's START kept. Changed against room.scn: it rests 1600 frames on
+# the online menu (A on PLAYER MATCH F+3324) and 2010 on QUICK MATCH (shot and A F+5338, about 5353 in its own count:
+# about 1183 after copy 1's X), 100 and 200 on the result page (shots F+5442, F+5642), A (Join) F+5642..5645, shots
+# F+5766 and F+6286 in the room, START F+6286..6289 (about 640 frames into the room), shot F+6390, then from F+6590
+# 29 DOWN presses 30 frames apart (shots F+6620 after the first, F+6740 after the fifth), shot F+7520 right before the
+# A, **A on "Quit Session" F+7520..7523**, shots F+7624, F+7824, F+8424, F+9024. No BACK and no B in this run.
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 690 -; 4 A; 355 -; 4 RIGHT; 335 -; 4 RIGHT; 465 -; shot; 4 A; 100 -; shot; 485 -; shot; 4 X; 100 -; shot; 1507 -; shot; 520 -; shot; 304 -; shot; 930 -; shot; 104 -; shot; 200 -; shot; 600 -; shot; 600 -; shot
+2 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 1600 -; 4 A; 2010 -; shot; 4 A; 100 -; shot; 200 -; shot; 4 A; 120 -; shot; 520 -; shot; 4 START; 100 -; shot; 200 -; 4 DOWN; 26 -; shot; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; shot; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 4 DOWN; 26 -; 60 -; shot; 4 A; 100 -; shot; 200 -; shot; 600 -; shot; 600 -; shot
+# The quits only have to come after each copy's last shot (frames is approximate: up to about 80 frames late).
+1 frames 9160
+both quit

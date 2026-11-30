@@ -1,0 +1,14 @@
+# shop_online.scn: Task 6 of the retail DOA ONLINE proof, run 2 (enter Zack's Shop, stay, leave; nothing bought),
+# 2026-11-14. Solo, --rp on. Derived from enter_online_on.scn: its path to the A on DOA ONLINE unchanged (START
+# F+1500..1505, LEFT F+1656..1659, shot F+1720, A F+1720..1723). Changed, from what sweep_online.scn's run (rp6_sweep)
+# showed (a 4-frame D-pad RIGHT moves the online menu's cursor one item; ZACK'S SHOP is one RIGHT from PLAYER MATCH):
+# shot F+2124 (the menu, PLAYER MATCH), RIGHT F+2124..2127, shot F+2228 (ZACK'S SHOP highlighted, the screen A is
+# pressed on), A F+2228..2231, shots F+2332, F+2532, F+2832 (about 100, 300 and 600 frames after the A), then no input
+# with a shot every 300 frames to F+4632 (2400 frames without input after the A), B F+4632..4635 (the shot at F+4632 is
+# of the screen B is pressed on), shot F+4736, a second B F+4736..4739 (shot F+4736 before it), shot F+4840, and shots
+# F+5040 and F+5340. Every press and shot lands at an exact frame counted from the frame F at which the session takes
+# the request (out/np_log.txt "np_pad.on: 5340 frames from frame F").
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 400 -; shot; 4 RIGHT; 100 -; shot; 4 A; 100 -; shot; 200 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 4 B; 100 -; shot; 4 B; 100 -; shot; 200 -; shot; 300 -; shot
+# The quit only has to come after the last shot (frames is approximate: up to about 80 frames late).
+1 frames 5500
+1 quit

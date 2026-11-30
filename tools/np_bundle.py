@@ -29,6 +29,10 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.dont_write_bytecode = True  # the import below must not leave tools/__pycache__ in the tree
+sys.path.insert(0, HERE)  # -I leaves the script's folder off the path
+import release_stage  # noqa: E402  (holds_marker, TEST_BUILD_MARKER: the two-PC test build is never bundled here)
+
 TEMPLATES = os.path.join(HERE, "np_bundle")
 BIN_FILES = ("dead_or_alive_4.exe", "rexruntime.dll", "TracyClient.dll")
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")  # goes into a batch `for` list and into paths: nothing a shell or batch reads
@@ -334,6 +338,11 @@ def check_inputs(bin_dir, recs, userdata, dpps, out):
             raise BundleError(f"exists: {p}")
     for name in BIN_FILES:
         read_nonempty(os.path.join(bin_dir, name), name)
+    # Real online Task 22 (review M5): the two-PC test build (DOA4_RPO_TEST_BUILD) starts online by default; it goes to the
+    # second PC through tools/rpo_bundle.py only, never in a replay bundle.
+    if release_stage.holds_marker(os.path.join(bin_dir, BIN_FILES[0])):
+        raise BundleError(f"{BIN_FILES[0]} in {bin_dir}: the two-PC test build (it holds the DOA4_RPO_TEST_BUILD marker): "
+                          "never bundled here")
     if not os.path.isdir(userdata):
         raise BundleError(f"--userdata {userdata} is not a folder")
     if not os.path.isfile(dpps):

@@ -1,0 +1,600 @@
+[
+  {
+    "name": "hello",
+    "side": "tcp",
+    "type": 1,
+    "hex": "4434524f01000f6434726f2d6275696c642d30303031404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f808182838485868788898a8b8c8d8e8f",
+    "fields": {
+      "proto": 1,
+      "build_id": "d4ro-build-0001",
+      "client_eph": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "client_nonce": "808182838485868788898a8b8c8d8e8f"
+    }
+  },
+  {
+    "name": "challenge",
+    "side": "tcp",
+    "type": 2,
+    "hex": "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f406162636465666768696a6b6c6d6e6f709192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0",
+    "fields": {
+      "server_eph": "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
+      "server_nonce": "6162636465666768696a6b6c6d6e6f70",
+      "sig": "9192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0"
+    }
+  },
+  {
+    "name": "refuse",
+    "side": "tcp",
+    "type": 3,
+    "hex": "03167365727665722066756c6c2c20747279206c61746572",
+    "fields": {
+      "code": 3,
+      "text": "server full, try later"
+    }
+  },
+  {
+    "name": "signin",
+    "side": "tcp",
+    "type": 4,
+    "hex": "3132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f500a506c61796572204f6e65015152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0",
+    "fields": {
+      "pubkey": "3132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f50",
+      "name": "Player One",
+      "has_fp": 1,
+      "fp": "5152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f70",
+      "sig": "7172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0"
+    }
+  },
+  {
+    "name": "welcome",
+    "side": "tcp",
+    "type": 5,
+    "hex": "01cdab0001cdab0000000900a1a2a3a4a5a6a7a8a9aaabacadaeafb0e81c1401443322110202010103101112131415161704030002202122232425262701887766550b0a040302010207000000030201000000090005416c7068610106050001303132333435363708000000060504000000090005427261766f00",
+    "fields": {
+      "number": 11259137,
+      "xuid": 2533274801655041,
+      "udp_ticket": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0",
+      "udp_port": 7400,
+      "heartbeat_s": 20,
+      "views": [
+        {
+          "view_id": 287454020,
+          "props": [
+            {
+              "prop_id": 258,
+              "op": 1,
+              "type": 3,
+              "raw": "1011121314151617"
+            },
+            {
+              "prop_id": 772,
+              "op": 0,
+              "type": 2,
+              "raw": "2021222324252627"
+            }
+          ]
+        }
+      ],
+      "boards": [
+        {
+          "view_id": 1432778632,
+          "rating_prop": 2571,
+          "total": 16909060,
+          "rows": [
+            {
+              "rank": 7,
+              "xuid": 2533274790461955,
+              "name": "Alpha",
+              "props": [
+                {
+                  "prop_id": 1286,
+                  "op": 0,
+                  "type": 1,
+                  "raw": "3031323334353637"
+                }
+              ]
+            },
+            {
+              "rank": 8,
+              "xuid": 2533274790659334,
+              "name": "Bravo",
+              "props": []
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "ack",
+    "side": "tcp",
+    "type": 9,
+    "hex": "0403020107",
+    "fields": {
+      "req": 16909060,
+      "status": 7
+    }
+  },
+  {
+    "name": "room_create",
+    "side": "tcp",
+    "type": 10,
+    "hex": "1112131415161718020501b1b2b3b4b5b6b7b8b9babbbcbdbebfc028000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627280c00c1c2c3c4c5c6c7c8c9cacbcc",
+    "fields": {
+      "sid": "1112131415161718",
+      "public_slots": 2,
+      "private_slots": 5,
+      "has_token": 1,
+      "token": "b1b2b3b4b5b6b7b8b9babbbcbdbebfc0",
+      "record": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728",
+      "qos": "c1c2c3c4c5c6c7c8c9cacbcc"
+    }
+  },
+  {
+    "name": "room_create_no_token",
+    "side": "tcp",
+    "type": 10,
+    "hex": "191a1b1c1d1e1f200103000000000000000000000000000000000009003132333435363738390400d1d2d3d4",
+    "fields": {
+      "sid": "191a1b1c1d1e1f20",
+      "public_slots": 1,
+      "private_slots": 3,
+      "has_token": 0,
+      "token": "00000000000000000000000000000000",
+      "record": "313233343536373839",
+      "qos": "d1d2d3d4"
+    }
+  },
+  {
+    "name": "room_created",
+    "side": "tcp",
+    "type": 11,
+    "hex": "0d0c0b0a04d1d2d3d4d5d6d7d8d9dadbdcdddedfe0",
+    "fields": {
+      "req": 168496141,
+      "status": 4,
+      "token": "d1d2d3d4d5d6d7d8d9dadbdcdddedfe0"
+    }
+  },
+  {
+    "name": "room_search",
+    "side": "tcp",
+    "type": 12,
+    "hex": "09",
+    "fields": {
+      "max": 9
+    }
+  },
+  {
+    "name": "room_list",
+    "side": "tcp",
+    "type": 13,
+    "hex": "34333231022122232425262728030201000102230102050041424344450300515253292a2b2c2d2e2f30060504000304560401060061626364656602007172",
+    "fields": {
+      "req": 825373492,
+      "rooms": [
+        {
+          "sid": "2122232425262728",
+          "host_number": 66051,
+          "filled": 1,
+          "total": 2,
+          "host_rtt_ms": 291,
+          "verdict": 2,
+          "record": "4142434445",
+          "qos": "515253"
+        },
+        {
+          "sid": "292a2b2c2d2e2f30",
+          "host_number": 263430,
+          "filled": 3,
+          "total": 4,
+          "host_rtt_ms": 1110,
+          "verdict": 1,
+          "record": "616263646566",
+          "qos": "7172"
+        }
+      ]
+    }
+  },
+  {
+    "name": "room_join",
+    "side": "tcp",
+    "type": 14,
+    "hex": "3132333435363738",
+    "fields": {
+      "sid": "3132333435363738"
+    }
+  },
+  {
+    "name": "room_joined",
+    "side": "tcp",
+    "type": 15,
+    "hex": "4443424105e1e2e3e4e5e6e7e8e9eaebecedeeeff0",
+    "fields": {
+      "req": 1094861636,
+      "status": 5,
+      "token": "e1e2e3e4e5e6e7e8e9eaebecedeeeff0"
+    }
+  },
+  {
+    "name": "room_leave",
+    "side": "tcp",
+    "type": 16,
+    "hex": "4142434445464748",
+    "fields": {
+      "sid": "4142434445464748"
+    }
+  },
+  {
+    "name": "room_delete",
+    "side": "tcp",
+    "type": 17,
+    "hex": "5152535455565758",
+    "fields": {
+      "sid": "5152535455565758"
+    }
+  },
+  {
+    "name": "room_start",
+    "side": "tcp",
+    "type": 18,
+    "hex": "6162636465666768",
+    "fields": {
+      "sid": "6162636465666768"
+    }
+  },
+  {
+    "name": "room_end",
+    "side": "tcp",
+    "type": 19,
+    "hex": "7172737475767778",
+    "fields": {
+      "sid": "7172737475767778"
+    }
+  },
+  {
+    "name": "room_heartbeat",
+    "side": "tcp",
+    "type": 20,
+    "hex": "818283848586878802070091929394959697",
+    "fields": {
+      "sid": "8182838485868788",
+      "filled": 2,
+      "qos": "91929394959697"
+    }
+  },
+  {
+    "name": "stats_write",
+    "side": "tcp",
+    "type": 30,
+    "hex": "12131415161718191a1b1c1d1e1f202102cdab0000000900024433221102020101031011121314151617040300022021222324252627ccbbaa9900",
+    "fields": {
+      "write_id": "12131415161718191a1b1c1d1e1f2021",
+      "xuid": 2533274801655042,
+      "views": [
+        {
+          "view_id": 287454020,
+          "props": [
+            {
+              "prop_id": 258,
+              "op": 1,
+              "type": 3,
+              "raw": "1011121314151617"
+            },
+            {
+              "prop_id": 772,
+              "op": 0,
+              "type": 2,
+              "raw": "2021222324252627"
+            }
+          ]
+        },
+        {
+          "view_id": 2578103244,
+          "props": []
+        }
+      ]
+    }
+  },
+  {
+    "name": "stats_read",
+    "side": "tcp",
+    "type": 31,
+    "hex": "03cdab0000000900020403020108070605",
+    "fields": {
+      "xuid": 2533274801655043,
+      "view_ids": [
+        16909060,
+        84281096
+      ]
+    }
+  },
+  {
+    "name": "stats",
+    "side": "tcp",
+    "type": 32,
+    "hex": "54535251014433221102020101031011121314151617040300022021222324252627",
+    "fields": {
+      "req": 1364349780,
+      "views": [
+        {
+          "view_id": 287454020,
+          "props": [
+            {
+              "prop_id": 258,
+              "op": 1,
+              "type": 3,
+              "raw": "1011121314151617"
+            },
+            {
+              "prop_id": 772,
+              "op": 0,
+              "type": 2,
+              "raw": "2021222324252627"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "board_read",
+    "side": "tcp",
+    "type": 33,
+    "hex": "0a0b0c0d0102010501000004cdab00000009000a",
+    "fields": {
+      "view_id": 218893066,
+      "rating_prop": 513,
+      "mode": 1,
+      "start_rank": 261,
+      "xuid": 2533274801655044,
+      "rows": 10
+    }
+  },
+  {
+    "name": "board",
+    "side": "tcp",
+    "type": 34,
+    "hex": "64636261887766550b0a040302010207000000030201000000090005416c7068610106050001303132333435363708000000060504000000090005427261766f00",
+    "fields": {
+      "req": 1633837924,
+      "page": {
+        "view_id": 1432778632,
+        "rating_prop": 2571,
+        "total": 16909060,
+        "rows": [
+          {
+            "rank": 7,
+            "xuid": 2533274790461955,
+            "name": "Alpha",
+            "props": [
+              {
+                "prop_id": 1286,
+                "op": 0,
+                "type": 1,
+                "raw": "3031323334353637"
+              }
+            ]
+          },
+          {
+            "rank": 8,
+            "xuid": 2533274790659334,
+            "name": "Bravo",
+            "props": []
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "rtt_report",
+    "side": "tcp",
+    "type": 40,
+    "hex": "5604",
+    "fields": {
+      "server_rtt_ms": 1110
+    }
+  },
+  {
+    "name": "ping",
+    "side": "tcp",
+    "type": 41,
+    "hex": "",
+    "fields": {}
+  },
+  {
+    "name": "pong",
+    "side": "tcp",
+    "type": 42,
+    "hex": "14131211",
+    "fields": {
+      "req": 286397204
+    }
+  },
+  {
+    "name": "members",
+    "side": "tcp",
+    "type": 50,
+    "hex": "9192939495969798f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102aa020100aa0201000000090004486f737401c000020a50c3bb030200bb0302000000090005477565737400c633641451c3",
+    "fields": {
+      "sid": "9192939495969798",
+      "token": "f1f2f3f4f5f6f7f8f9fafbfcfdfeff00",
+      "verdict": 1,
+      "members": [
+        {
+          "number": 66218,
+          "xuid": 2533274790462122,
+          "name": "Host",
+          "flags": 1,
+          "ip": "c000020a",
+          "port": 50000
+        },
+        {
+          "number": 132027,
+          "xuid": 2533274790527931,
+          "name": "Guest",
+          "flags": 0,
+          "ip": "c6336414",
+          "port": 50001
+        }
+      ]
+    }
+  },
+  {
+    "name": "room_gone",
+    "side": "tcp",
+    "type": 51,
+    "hex": "a1a2a3a4a5a6a7a802",
+    "fields": {
+      "sid": "a1a2a3a4a5a6a7a8",
+      "reason": 2
+    }
+  },
+  {
+    "name": "replaced",
+    "side": "tcp",
+    "type": 52,
+    "hex": "",
+    "fields": {}
+  },
+  {
+    "name": "udp_hello0",
+    "side": "udp",
+    "type": 1,
+    "hex": "4434524d010156341200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "fields": {
+      "number": 1193046
+    }
+  },
+  {
+    "name": "udp_cookie",
+    "side": "udp",
+    "type": 2,
+    "hex": "4434524d0102131415161718191a1b1c1d1e1f202122",
+    "fields": {
+      "cookie": "131415161718191a1b1c1d1e1f202122"
+    }
+  },
+  {
+    "name": "udp_hello1",
+    "side": "udp",
+    "type": 3,
+    "hex": "4434524d010356341200232425262728292a2b2c2d2e2f30313242000000d5b107d32562a7e1f3c54b2414851f26000000000000000000000000000000000000",
+    "fields": {
+      "number": 1193046,
+      "cookie": "232425262728292a2b2c2d2e2f303132",
+      "counter": 66,
+      "mac": "d5b107d32562a7e1f3c54b2414851f26"
+    },
+    "extra": {
+      "udp_ticket": "e7e8e9eaebecedeeeff0f1f2f3f4f5f6"
+    }
+  },
+  {
+    "name": "udp_hello_ok",
+    "side": "udp",
+    "type": 4,
+    "hex": "4434524d010443000000c633640731d4",
+    "fields": {
+      "counter": 67,
+      "ip": "c6336407",
+      "port": 54321
+    }
+  },
+  {
+    "name": "udp_ping",
+    "side": "udp",
+    "type": 5,
+    "hex": "4434524d01055634120040e20100ff201cd81fa8f3dbb12cea239c8525fe",
+    "fields": {
+      "number": 1193046,
+      "t_ms": 123456,
+      "mac": "ff201cd81fa8f3dbb12cea239c8525fe"
+    },
+    "extra": {
+      "udp_ticket": "e7e8e9eaebecedeeeff0f1f2f3f4f5f6"
+    }
+  },
+  {
+    "name": "udp_pong",
+    "side": "udp",
+    "type": 6,
+    "hex": "4434524d010641e20100",
+    "fields": {
+      "t_ms": 123457
+    }
+  },
+  {
+    "name": "udp_relay",
+    "side": "udp",
+    "type": 7,
+    "hex": "4434524d0107333435363738393a3b3c3d3e3f4041420201000003020000020102030405060708",
+    "fields": {
+      "token": "333435363738393a3b3c3d3e3f404142",
+      "from": 258,
+      "to": 515,
+      "chan": 2,
+      "payload": "0102030405060708"
+    }
+  },
+  {
+    "name": "udp_relay_game",
+    "side": "udp",
+    "type": 7,
+    "hex": "4434524d010735363738393a3b3c3d3e3f40414243440401000005020000002122232425262728292a2b2c2d2e2f3031323334",
+    "fields": {
+      "token": "35363738393a3b3c3d3e3f4041424344",
+      "from": 260,
+      "to": 517,
+      "chan": 0,
+      "payload": "2122232425262728292a2b2c2d2e2f3031323334"
+    }
+  },
+  {
+    "name": "udp_direct",
+    "side": "udp",
+    "type": 8,
+    "hex": "4434524d0108434445464748494a4b4c4d4e4f5051520403000005040000011112131415161718",
+    "fields": {
+      "token": "434445464748494a4b4c4d4e4f505152",
+      "from": 772,
+      "to": 1029,
+      "chan": 1,
+      "payload": "1112131415161718"
+    }
+  },
+  {
+    "name": "handshake",
+    "side": "tcp",
+    "type": 41,
+    "hex": "1500000029010000007d8152c8ae4a97f6dea4e8560a981fa5",
+    "fields": {
+      "build_id": "d4ro-m1-vector-build",
+      "server_key_seed": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+      "server_pubkey": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "player_key_seed": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+      "player_pubkey": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+      "client_eph_secret": "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+      "client_eph": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+      "server_eph_secret": "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb",
+      "server_eph": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+      "client_nonce": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
+      "server_nonce": "d0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+      "x25519_shared": "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",
+      "hello_body": "4434524f0100146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6ac0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
+      "hello_frame": "6000000001010000004434524f0100146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6ac0c1c2c3c4c5c6c7c8c9cacbcccdcecf00000000000000000000000000000000",
+      "challenge_sig": "5f7b9c572a9cdb07a643ec5eb531e5320cbfcee866ec2c8069c98a18a46a3099297814248ac2614b01e7127a016d754e88bd1a07cbace4c6ed4aab7021fb1909",
+      "challenge_body": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4fd0d1d2d3d4d5d6d7d8d9dadbdcdddedf5f7b9c572a9cdb07a643ec5eb531e5320cbfcee866ec2c8069c98a18a46a3099297814248ac2614b01e7127a016d754e88bd1a07cbace4c6ed4aab7021fb1909",
+      "T": "2b8115e95d18011cb2f15e4798809d08a9f13ab36cd57fa07d936d66a854c63a00d3df5f3d45ad2a61700aa9e453caa9f51e2c131cadf63352371b760d43e63d",
+      "K": "167cdfee84449e5931f05cb35cc959c312ae25a44a5b7c1d46ffb4f1b778da0e",
+      "name": "Player1",
+      "has_fp": 0,
+      "signin_sig": "0de25ea1581ffa8f7f45de0281cf24a612facf70155513ee8222a899d254b4be30bc42bdfe9044f55257551c725523ccbcc945c52107619cc616442fed7ddb0c",
+      "signin_body": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c07506c61796572310000000000000000000000000000000000000000000000000000000000000000000de25ea1581ffa8f7f45de0281cf24a612facf70155513ee8222a899d254b4be30bc42bdfe9044f55257551c725523ccbcc945c52107619cc616442fed7ddb0c",
+      "ping_dir": 67,
+      "ping_seq": 1,
+      "ping_frame": "1500000029010000007d8152c8ae4a97f6dea4e8560a981fa5",
+      "ping_mac": "7d8152c8ae4a97f6dea4e8560a981fa5"
+    }
+  }
+]

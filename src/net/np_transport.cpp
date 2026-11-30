@@ -31,6 +31,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -235,6 +236,11 @@ struct Transport::Impl {
   mutable std::mutex stats_mu;  // the I/O thread writes, any thread reads
   Stats st;
   std::atomic<uint32_t> queue_full{0}, wrong_thread{0};
+
+  // PushCarrier's queue (real online M1, Task 13): any thread pushes, the I/O thread drains (DrainOutbound)
+  std::mutex carrier_mu;
+  std::deque<std::pair<rules::Endpoint, std::vector<uint8_t>>> carrier_out;
+  std::atomic<uint32_t> carrier_refused{0};
 
   // ---- I/O thread only ----
   std::chrono::steady_clock::time_point t0;
@@ -472,6 +478,12 @@ void Transport::Impl::ReceiveAll(std::vector<uint8_t>& buf) {
 
 void Transport::Impl::Handle(const rules::Endpoint& from, std::span<const uint8_t> d, bool* arrived_any) {
   if (stun_on && rules::IsStun(d) && HandleStun(from, d)) return;
+  // the room carrier's datagrams (WIRE.md W2, "D4RM"): only when a carrier listens; never decoded or counted here
+  if (owner->on_carrier && d.size() >= 6 &&
+      (uint32_t(d[0]) | uint32_t(d[1]) << 8 | uint32_t(d[2]) << 16 | uint32_t(d[3]) << 24) == kCarrierMagic) {
+    owner->on_carrier(from, d);
+    return;
+  }
   wire::Packet pk;
   const wire::Drop why = wire::Decode(d, &pk);
   if (why != wire::Drop::kNone) {
@@ -512,6 +524,14 @@ void Transport::Impl::Handle(const rules::Endpoint& from, std::span<const uint8_
 }
 
 void Transport::Impl::DrainOutbound() {
+  {  // the carrier's queue first, peer or no peer (it never depends on the kGekko peer)
+    std::deque<std::pair<rules::Endpoint, std::vector<uint8_t>>> q;
+    {
+      std::lock_guard<std::mutex> lock(carrier_mu);
+      q.swap(carrier_out);
+    }
+    for (auto& [to, bytes] : q) SendOut(SockOf(to), std::move(bytes));
+  }
   bool has;
   rules::Endpoint to;
   uint32_t tok;
@@ -584,7 +604,9 @@ void Transport::Impl::StunClassify(uint32_t now_ms) {
     logged_nat = nat;
     logged_mapped = mapped;
     Log("[doa4][NET] STUN: " + std::to_string(got.size()) + " of " + std::to_string(stun_eps.size()) +
-        " servers answered recently, NAT " + NatName(nat) + (mapped ? ", mapped " + rules::EndpointText(*mapped) : ", no mapped address"));
+        " servers answered recently, NAT " + NatName(nat) +
+        (!mapped ? ", no mapped address"
+                 : config.log_mapped ? ", mapped " + rules::EndpointText(*mapped) : std::string(", mapped address not logged")));
   }
 }
 
@@ -860,6 +882,24 @@ bool Transport::PushGekko(std::vector<uint8_t> payload) {
   return true;
 }
 
+bool Transport::PushCarrier(const rules::Endpoint& to, std::vector<uint8_t> datagram) {
+  Impl& m = *impl_;
+  if (datagram.empty() || datagram.size() > wire::kMaxDatagram) {
+    ++m.carrier_refused;
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(m.carrier_mu);
+    if (m.carrier_out.size() >= kCarrierQueue) {
+      ++m.carrier_refused;
+      return false;
+    }
+    m.carrier_out.emplace_back(to, std::move(datagram));
+  }
+  SignalEvent(m.wake);  // as PushGekko: the datagram leaves at once, not at the next 5 ms tick
+  return true;
+}
+
 bool Transport::PopGekko(std::vector<uint8_t>* payload) { return impl_->in.Pop(payload); }
 
 #if defined(_WIN32)
@@ -876,6 +916,7 @@ Stats Transport::stats() const {
   }
   s.queue_full = impl_->queue_full.load();
   s.wrong_thread = impl_->wrong_thread.load();
+  s.carrier_refused = impl_->carrier_refused.load();
   return s;
 }
 

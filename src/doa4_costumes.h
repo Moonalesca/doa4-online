@@ -129,6 +129,10 @@ struct Applied {
   // The key its refusal would be filed under (KeyOf of its Extra; a suit's Label()). Empty in an Applied made by hand: the
   // readers (colour_costumes::AppliedRows) then use the label.
   std::string key;
+  // Real online Task 21 (R253): a replacing Extra's list entry as Apply read it before writing the new model there (her
+  // tables as they stood at the call: after the Extras boxes, which keep every entry they copy); -1 for every other
+  // record (an appended costume had no list entry before Apply). rpo_costume_gate.h RedirectLoad reads it.
+  int32_t before = -1;
 };
 // One model record of an Extra: {body tpr, body cat, part tpr, part cat} file numbers.
 struct ExtraRecord {

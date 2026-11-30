@@ -200,16 +200,6 @@ void Run(int64_t start_unix) {
   if (pipe.IsOpen()) pipe.Write(kFrame, activity(true));
 }
 
-// A harness run (np_run.py sets DOA4_NP, np_pair.py DOA4_NP_TEST_DIR; np_lag.py runs through them) never shows the user as playing
-// (review2 I2). A player's own session relaunch sets neither (np_restart.cpp: DOA4_NP_HANDOFF, DOA4_NP_AFTER_SESSION).
-bool HarnessRun() {
-  for (const char* name : {"DOA4_NP", "DOA4_NP_TEST_DIR"}) {
-    const char* v = std::getenv(name);
-    if (v && *v) return true;
-  }
-  return false;
-}
-
 }  // namespace
 
 bool Available() { return !kAppId.empty(); }
@@ -219,8 +209,8 @@ void Start() {
     REXLOG_INFO("[doa4][DISCORD] no Discord application id in this build: status off");
     return;
   }
-  if (HarnessRun()) {
-    REXLOG_INFO("[doa4][DISCORD] a test run (DOA4_NP / DOA4_NP_TEST_DIR set): status off");
+  if (HarnessRun([](const char* name) -> const char* { return std::getenv(name); })) {
+    REXLOG_INFO("[doa4][DISCORD] a test run (DOA4_NP / DOA4_NP_TEST_DIR / DOA4_RP set): status off");
     return;
   }
   if (g_thread) return;

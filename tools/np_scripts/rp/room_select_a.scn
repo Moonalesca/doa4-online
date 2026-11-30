@@ -1,0 +1,34 @@
+# room_select_a.scn: Task 8 exploration of the retail DOA ONLINE proof, run 5 rp8x_select_a (R107, R112), 2026-11-15.
+# Pair, --rp on --diag, no answers file. Derived from room_startgame_a.scn: as it to both copies in one room, each copy's
+# A on "Join Match" and A (OK), copy 2's DOWN and A on "Start Game", and copy 2's A on "Start game" on the WINNER STAYS
+# screen (rp8x_startgame_a showed that this takes both copies to CHARACTER SELECT in lockstep, PLAYER 1 BRAVO2, PLAYER 2
+# ALPHA1, the P1 cursor on the grid's top-left portrait, the P2 cursor on its top-right one, TIME 30, legend "A Select").
+# Added: on the select, copy 2 presses A once with its cursor where it is (about 420 frames after its A on "Start
+# game"), and copy 1 presses A once with its cursor where it is about 265 frames later; after its own A neither copy
+# presses anything (the effect is unseen), and both rest about 3000 frames with a shot every 300 frames, so that any
+# screen that goes on by its own timer is seen.
+# Copy 1 derived from pm_create.scn (through pm_join.scn, room_joinmatch.scn, room_player_ok.scn, room_startgame.scn and
+# room_startgame_a.scn): its path to the A on DOA ONLINE kept (START F+1500..1505, LEFT F+1656..1659, shot F+1720, A
+# F+1720..1723) and its path to the X "Create session" kept in order. Changed against room_startgame_a.scn: it rests 705
+# frames on the online menu (A on PLAYER MATCH F+2429), 345 on QUICK MATCH (RIGHT F+2778), 350 on the second item (RIGHT
+# F+3132), 460 on CREATE MATCH (shot and A F+3596), shot 100 after it (F+3700), 470 on the conditions screen (shot and X
+# F+4170); shots F+4274, F+5786, F+6220, F+6484, F+6588; shot and START F+6978, shot and A (Join Match) F+7082, shot
+# F+7186, shot and A (OK) F+7346, then shots at copy 2's moments counted as copy 2's F+15 (rp8x_startgame_a had copy 2's
+# F at 0, earlier runs at 15): F+7450, F+7668 (DOWN), F+7732 (A on Start Game), F+7836, F+8036, F+8096 (A on "Start
+# game"), F+8196, F+8396, F+8516 (copy 2's A on the select), F+8616, then shot and **A (select, cursor where it is)
+# F+8766..8769**, then no more input: shots F+8866, F+9066 (100 and 300 after), then every 300 frames to F+11766.
+# Copy 2 derived from pm_host.scn (through the same files): its path kept. Changed against room_startgame_a.scn: it rests
+# 1600 frames on the online menu (A on PLAYER MATCH F+3324) and 2020 on QUICK MATCH (shot and A F+5348, 1178 to 1193
+# after copy 1's X by the two F's), 100 and 205 on the result page (shots F+5452, F+5657), A (Join) F+5657..5660, shot
+# F+5786, shot and START F+6121, shot and A (Join Match) F+6225, shot F+6329, shot and A (OK) F+6489, shots F+6593,
+# F+6793, F+7343, shot and DOWN F+7653..7656 (about 307 after copy 1's OK), shot and A (Start Game) F+7717..7720, shots
+# F+7821, F+8021, shot and A ("Start game") F+8081..8084, shots F+8181, F+8381 (the select's portraits showed at about 300
+# after that A in rp8x_startgame_a), then shot and **A (select, cursor where it is) F+8501..8504** (420 after its A on
+# "Start game"; TIME about 25), then no more input: shots F+8601, F+8801 (100 and 300 after), then every 300 frames to
+# F+11801. Every press and shot lands at an exact frame counted from the frame F at which each copy's session takes its
+# request (out/np_log.txt "np_pad.on: <n> frames from frame F").
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 705 -; 4 A; 345 -; 4 RIGHT; 350 -; 4 RIGHT; 460 -; shot; 4 A; 100 -; shot; 470 -; shot; 4 X; 100 -; shot; 1512 -; shot; 434 -; shot; 264 -; shot; 104 -; shot; 390 -; shot; 4 START; 100 -; shot; 4 A; 100 -; shot; 160 -; shot; 4 A; 100 -; shot; 218 -; shot; 64 -; shot; 104 -; shot; 200 -; shot; 60 -; shot; 100 -; shot; 200 -; shot; 120 -; shot; 100 -; shot; 150 -; shot; 4 A; 96 -; shot; 200 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot
+2 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 1600 -; 4 A; 2020 -; shot; 4 A; 100 -; shot; 205 -; shot; 4 A; 125 -; shot; 335 -; shot; 4 START; 100 -; shot; 4 A; 100 -; shot; 160 -; shot; 4 A; 100 -; shot; 200 -; shot; 550 -; shot; 310 -; shot; 4 DOWN; 60 -; shot; 4 A; 100 -; shot; 200 -; shot; 60 -; shot; 4 A; 96 -; shot; 200 -; shot; 120 -; shot; 4 A; 96 -; shot; 200 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot
+# The quits only have to come after each copy's last shot (frames is approximate: up to about 80 frames late).
+1 frames 11950
+both quit

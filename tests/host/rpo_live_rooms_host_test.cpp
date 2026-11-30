@@ -1,0 +1,1496 @@
+// Host test for the DOA ONLINE rooms through the server (src/retail/rpo_live.h "Rooms", rpo_live.cpp; real online plan
+// Task 14), against the fake server (rpo_fake_server.h, 127.0.0.1 port 0 only; its Task 14 room scripting), with the
+// real client and the real carrier of an online start (rpo_live AtPostSetup; the carrier on port 0 through
+// SetCarrierPortForTest, the client's reconnects at 50 ms through SetReconnectForTest) and an injected millisecond
+// clock (SetClockForTest; every OnFrame passes the same value). Built and run by run_rpo_live_rooms_test.bat.
+//
+// The held requests are driven through the real request queue (rp_async.h Queue::TakeDue with rpo::live::Ready, R83
+// (c)), so "due at +5000 and not at +4999, whatever the frame" is the queue's rule over this module's limit. Every
+// wall-clock wait is bounded at 500 ms or less (WaitUntil); a fixed sleep is 150 ms or less (QuietMs).
+//
+// Part 1, the process's values BEFORE any start (#0850). Part 2 the pure pieces. Part 3 the scenarios, each its own
+// fake and online start, reset at its end. Expected bytes are written out from WIRE.md (W1 bodies through rpo::wire's
+// decoders of what the fake received; W3 addresses literally), never through rpo_live.
+//
+// Temp folders live under %TEMP%\doa4_rpo_live_rooms_test_<pid>\ and are removed at the end (only what this test made).
+
+#include "rpo_fake_server.h"
+
+#include "../../src/retail/rp_async.h"
+#include "../../src/retail/rp_rules.h"
+#include "../../src/retail/rp_session.h"
+#include "../../src/retail/rpo_addr.h"
+#include "../../src/retail/rpo_costume_gate.h"  // Task 21: the gate the rooms feed (and R256's made-up table)
+#include "../../src/retail/rpo_live.h"
+#include "../../src/retail/rpo_net.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <vector>
+
+#include <process.h>
+
+static int g_checks = 0;
+static int g_failures = 0;
+#define CHECK(cond)                                               \
+  do {                                                            \
+    ++g_checks;                                                   \
+    if (!(cond)) {                                                \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      std::fflush(stdout);                                        \
+      ++g_failures;                                               \
+    }                                                             \
+  } while (0)
+
+namespace fs = std::filesystem;
+namespace live = doa4::rpo::live;
+namespace wire = doa4::rpo::wire;
+namespace net = doa4::rpo::net;
+namespace async = doa4::rp::async;
+namespace session = doa4::rp::session;
+using doa4::rp::Switch;
+using doa4::rpo::fake::FakeServer;
+using Env = std::map<std::string, std::string>;
+using Clock = std::chrono::steady_clock;
+using Bytes = std::vector<uint8_t>;
+
+static Switch Parsed(const Env& env) {
+  return doa4::rp::Parse([&env](const char* name) -> std::string {
+    const auto it = env.find(name);
+    return it == env.end() ? std::string() : it->second;
+  });
+}
+static std::string Hex(const doa4::rpo::crypto::Key32& k) {
+  static const char kHex[] = "0123456789abcdef";
+  std::string s;
+  for (uint8_t b : k) {
+    s += kHex[b >> 4];
+    s += kHex[b & 15];
+  }
+  return s;
+}
+static Env OnlineEnv(uint16_t port, const doa4::rpo::crypto::Key32& key) {
+  return {{"DOA4_RP", "online"}, {"DOA4_RPO_SERVER", "127.0.0.1:" + std::to_string(port)}, {"DOA4_RPO_KEY", Hex(key)}};
+}
+
+struct Lines {
+  std::mutex mu;
+  std::vector<std::string> lines;
+  // Task 21 fix round 2 (review F3): called with each line after it is kept, outside mu (a test reaches into the
+  // moment rpo_live says its lines, after the rooms mutex is released)
+  std::function<void(const std::string&)> hook;
+  doa4::rpo::Log Sink() {
+    return [this](const std::string& l) {
+      std::function<void(const std::string&)> h;
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        lines.push_back(l);
+        h = hook;
+      }
+      if (h) h(l);
+    };
+  }
+  void SetHook(std::function<void(const std::string&)> h) {
+    std::lock_guard<std::mutex> lock(mu);
+    hook = std::move(h);
+  }
+  std::vector<std::string> Take() {
+    std::lock_guard<std::mutex> lock(mu);
+    std::vector<std::string> out;
+    out.swap(lines);
+    return out;
+  }
+  bool Holds(const std::string& part) {
+    std::lock_guard<std::mutex> lock(mu);
+    for (const auto& l : lines) {
+      if (l.find(part) != std::string::npos) return true;
+    }
+    return false;
+  }
+};
+static bool Has(const std::vector<std::string>& lines, const std::string& line) {
+  for (const auto& l : lines) {
+    if (l == line) return true;
+  }
+  return false;
+}
+static bool AnyHolds(const std::vector<std::string>& lines, const std::string& part) {
+  for (const auto& l : lines) {
+    if (l.find(part) != std::string::npos) return true;
+  }
+  return false;
+}
+
+static bool WaitUntil(const std::function<bool()>& cond, int bound_ms) {
+  if (bound_ms > 500) bound_ms = 500;  // the brief's bound on every wall-clock wait
+  const Clock::time_point end = Clock::now() + std::chrono::milliseconds(bound_ms);
+  while (Clock::now() < end) {
+    if (cond()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+  }
+  return cond();
+}
+static void QuietMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms > 150 ? 150 : ms)); }
+
+// The injected clock: every OnFrame passes the value the rooms read.
+static std::atomic<uint32_t> g_now{0};
+static void At(uint32_t t) { g_now = t; }
+static void Frame(uint32_t t) {
+  g_now = t;
+  live::OnFrame(t);
+}
+
+static Lines g_log;
+static fs::path g_ud;
+
+namespace gate = doa4::rpo::gate;
+
+// Task 21 (R256): AtPostSetup refuses an online start without a captured costume table: a made-up one (6 each, never
+// game bytes). GateFresh also puts the gate's room flag and overlay back to their start (the test seam; the scenarios
+// that read the gate call it before their start).
+static void SetMadeUpRetailMax() {
+  std::array<uint8_t, 25> table{};
+  table.fill(6);
+  gate::SetRetailMax(gate::CaptureRetailMax(table));
+}
+static void GateFresh() {
+  gate::ResetForTest();
+  SetMadeUpRetailMax();
+}
+// Task 21 fix round 2 (review F4): the gate's log lines name the sid as 16 hex digits.
+static std::string SidHex(uint64_t sid) {
+  char t[24];
+  std::snprintf(t, sizeof t, "%016llx", static_cast<unsigned long long>(sid));
+  return t;
+}
+
+static bool StartOnline(FakeServer& fake) {
+  live::ResetForTest();
+  g_log.Take();
+  const live::StartReport r = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), g_ud, g_log.Sink());
+  return r.start == live::Start::kOnline && live::CarrierRunning();
+}
+
+static session::CreateRequest HostCreate() {
+  session::CreateRequest c;
+  c.flags = 0x1;  // host
+  c.public_slots = 2;
+  c.private_slots = 1;
+  return c;
+}
+static session::CreateRequest JoinCreate() {
+  session::CreateRequest c;
+  c.flags = 0x0;
+  c.public_slots = 2;
+  return c;
+}
+static session::Settings SomeSettings() {
+  session::Settings s;
+  s.contexts[3] = 2;
+  s.properties[0x10000001] = {0, 1, 2, 3};
+  return s;
+}
+
+static wire::Token Tok77() {
+  wire::Token t{};
+  t[0] = 0x77;  // the fake's ROOM_CREATED / ROOM_JOINED token
+  return t;
+}
+static wire::Member M(uint32_t n, const std::string& name, uint8_t flags) {
+  wire::Member m;
+  m.number = n;
+  m.xuid = 0x0009000000000000ull + n;
+  m.name = name;
+  m.flags = flags;
+  return m;
+}
+
+static constexpr uint64_t kRoomSid = 0x8011223344556677ull;  // a host's room for the joiner scenarios
+static constexpr uint32_t kHostNumber = 0x0A0B0C;
+// WIRE.md W3 for player 0x0A0B0C, written out
+static const uint8_t kHostXn[36] = {0x0A, 0x0A, 0x0B, 0x0C, 0x0A, 0x0A, 0x0B, 0x0C, 0x03, 0xE8, 0x02, 0x44,
+                                    0x34, 0x0A, 0x0B, 0x0C, 0x00, 0x0A, 0x0B, 0x0C, 0,    0,    0,    0,
+                                    0,    0,    0,    0,    0,    0,    0,    0,    0x01, 0,    0,    0};
+
+// A held game request through the real queue: added, taken by TakeDue(frame, now, Ready).
+struct Q {
+  async::Queue q;
+  async::Request Add(uint32_t ticket, uint32_t overlapped) {
+    async::Request r;
+    r.overlapped = overlapped;
+    r.app = 0xFB;
+    r.message = 0x000B0010;
+    r.held = ticket;
+    r.held_until_ms = live::HeldUntil(ticket);
+    std::optional<async::Request> dropped;
+    q.Add(r, &dropped);
+    return r;
+  }
+  std::vector<async::Request> Due(uint32_t frame, uint32_t now) {
+    return q.TakeDue(frame, now, [](uint32_t t) { return live::Ready(t); });
+  }
+};
+
+// ---- part 1: before any start ----
+static void InitialValues() {
+  CHECK(live::CurrentSid() == 0 && !live::Hosting() && !live::CurrentMembers().has_value());
+  const live::RoomCounters c = live::Counters();
+  CHECK(c.late_deleted == 0 && c.expired == 0 && c.heartbeats == 0 && c.set_tickets == 0 && c.rtt_reports == 0);
+  CHECK(!live::Ready(1) && live::BeginSearch() == 0 && live::HeldUntil(1) == 0);
+  CHECK(live::FinishCreate(1) == live::kRefusedResult && live::FinishJoin(1) == live::kRefusedResult);
+  live::OnFrame(5);  // no start: nothing happens, nothing throws
+  CHECK(live::Counters().heartbeats == 0);
+  CHECK(!gate::RetailOnly() && !gate::RetailMaxCaptured());  // Task 21: the gate's own initial values (no reset yet)
+}
+
+// ---- part 2: the pure pieces ----
+static void Pure() {
+  CHECK(live::kRefusedResult == async::kRefused && live::kRefusedResult == 0x80004005u);
+  CHECK(live::kHoldMs == 5000 && live::kExpireMs == 8000 && live::kHeartbeatMs == 5000 && live::kRejoinMs == 5000);
+  CHECK(live::kMaxRooms == 25);
+  {  // the sid on the wire: the XNKID big-endian
+    const wire::Sid b = live::SidBytes(0x8011223344556677ull);
+    CHECK(b[0] == 0x80 && b[1] == 0x11 && b[7] == 0x77 && live::SidValue(b) == 0x8011223344556677ull);
+  }
+  {  // the reported messages
+    CHECK(live::ReportTypeFor(0x000B0011) == std::optional<uint8_t>(wire::kTypeRoomDelete));
+    CHECK(live::ReportTypeFor(0x000B0013) == std::optional<uint8_t>(wire::kTypeRoomLeave));
+    CHECK(live::ReportTypeFor(0x000B0014) == std::optional<uint8_t>(wire::kTypeRoomStart));
+    CHECK(live::ReportTypeFor(0x000B0015) == std::optional<uint8_t>(wire::kTypeRoomEnd));
+    for (uint32_t m : {0x000B0010u, 0x000B0012u, 0x000B0016u, 0x000B0018u}) CHECK(!live::ReportTypeFor(m).has_value());
+  }
+  {  // rp_meet's record rules
+    CHECK(live::RecordFollowsMeetRules({{"host", "3"}, {"a_1", ""}}));
+    CHECK(!live::RecordFollowsMeetRules({{"_session", "1"}}));
+    CHECK(!live::RecordFollowsMeetRules({{"Host", "3"}}));
+    CHECK(!live::RecordFollowsMeetRules({{"host", std::string("3\n")}}));
+    CHECK(!live::RecordFollowsMeetRules({{"host", std::string(1, char(0x7F))}}));
+    CHECK(!live::RecordFollowsMeetRules({{std::string(33, 'a'), "1"}}));
+    CHECK(live::RecordFollowsMeetRules({{std::string(32, 'a'), std::string(8192, 'x')}}));
+    CHECK(!live::RecordFollowsMeetRules({{"k", std::string(8193, 'x')}}));
+    doa4::rp::meet::Record many;
+    for (int i = 0; i < 64; ++i) many["k" + std::to_string(i)] = "v";
+    CHECK(live::RecordFollowsMeetRules(many));
+    many["k64"] = "v";
+    CHECK(!live::RecordFollowsMeetRules(many));
+  }
+  {  // R81 / R83 (b): a held request never asks again; an unheld one while the message asks and below 3 retries
+    async::Request r;
+    CHECK(live::MayAskAgain(r, true) && !live::MayAskAgain(r, false));
+    r.retries = async::kMaxRetries - 1;
+    CHECK(live::MayAskAgain(r, true));
+    r.retries = async::kMaxRetries;
+    CHECK(!live::MayAskAgain(r, true));
+    r.retries = 0;
+    r.held = 7;
+    CHECK(!live::MayAskAgain(r, true));
+  }
+}
+
+// ---- part 3: the scenarios ----
+
+// The create is completed with success only after ROOM_CREATED; the queue does not hand it over before (R83 (c)).
+static void CreateAnsweredLater() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  fake.HoldReplies(wire::kTypeRoomCreated);
+  CHECK(StartOnline(fake));
+  At(1000);
+  const session::Settings settings = SomeSettings();
+  const live::CreateCall call = live::BeginGameCreate(HostCreate(), std::nullopt, settings, 0x0123456789ABCDEFull,
+                                                       0x1122334455667788ull);
+  CHECK(call.ticket != 0 && call.host && call.sid == 0x8023456789ABCDEFull && call.nonce == 0x1122334455667788ull);
+  CHECK(live::HeldUntil(call.ticket) == 6000);
+  CHECK(live::CurrentSid() == call.sid && !live::Hosting());
+  const auto gc = live::GameCreate(call.ticket);
+  CHECK(gc && gc->host && gc->sid == call.sid && gc->nonce == call.nonce);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomCreate).size() == 1; }, 500));
+  {  // the ROOM_CREATE the fake saw: the sid big-endian, the slots, no token, the proof's record with the player number
+    const auto got = fake.received_of(wire::kTypeRoomCreate);
+    const auto m = got.empty() ? std::nullopt : wire::DecodeRoomCreate(got[0].body);
+    CHECK(m && m->sid == live::SidBytes(call.sid) && m->public_slots == 2 && m->private_slots == 1 &&
+          m->has_token == 0 && m->token == wire::Token{} && m->qos.empty());
+    const auto rec = m ? wire::DecodeRecord(m->record) : std::nullopt;
+    CHECK(rec && *rec == session::SessionRecord(0x010203, HostCreate(), 0x1122334455667788ull, settings));
+    CHECK(rec && rec->at("host") == "66051");
+  }
+  Q q;
+  const async::Request req = q.Add(call.ticket, 0x82E6DB20);
+  Frame(1100);
+  CHECK(q.Due(1, 1100).empty());
+  CHECK(q.Due(100000, 1100).empty());  // a later frame does not make it due: only the reply or the clock
+  CHECK(fake.held_count(wire::kTypeRoomCreated) == 1 && !live::Ready(call.ticket));
+  fake.ReleaseReplies(wire::kTypeRoomCreated);
+  CHECK(WaitUntil([&] { return live::Ready(call.ticket); }, 500));
+  Frame(1300);
+  const auto due = q.Due(2, 1300);
+  CHECK(due.size() == 1 && due[0] == req);
+  CHECK(live::FinishGameCreate(call.ticket) == 0);
+  CHECK(!due.empty() && q.q.Finish(due[0]) == async::Finished::kComplete);
+  CHECK(live::Hosting() && live::CurrentSid() == call.sid);
+  CHECK(!live::GameCreate(call.ticket).has_value());
+  CHECK(g_log.Holds("rooms: held create 300 max gap 200"));
+  live::ResetForTest();
+}
+
+// A fake that never answers: refused (0x80004005) at +5000 and not at +4999; then the late reply.
+// late_at: the clock of the OnFrame that takes the late reply; expire_first: an OnFrame at that clock BEFORE the reply.
+static void CreateNeverAnswered(uint32_t base, uint32_t late_at, bool expect_delete) {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  fake.HoldReplies(wire::kTypeRoomCreated);
+  GateFresh();
+  CHECK(StartOnline(fake));
+  At(base);
+  const live::CreateCall call =
+      live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x00AA00BB00CC00DDull, 0x55);
+  CHECK(call.ticket != 0);
+  Q q;
+  q.Add(call.ticket, 0x82E6DB20);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomCreate).size() == 1; }, 500));
+  Frame(base + 4999);
+  CHECK(q.Due(7, base + 4999).empty());
+  Frame(base + 5000);
+  const auto due = q.Due(7, base + 5000);
+  CHECK(due.size() == 1);
+  CHECK(live::FinishGameCreate(call.ticket) == 0x80004005u);
+  CHECK(!due.empty() && q.q.Finish(due[0]) == async::Finished::kComplete);
+  CHECK(!live::Hosting() && live::CurrentSid() == 0);
+  CHECK(!gate::RetailOnly());  // Task 21: a refused create leaves the gate off
+  CHECK(g_log.Holds("rooms: held create 5000 max gap 4999"));
+  // the reply is still held by the fake: the clock moves to late_at first (the expiry is decided there)
+  Frame(late_at);
+  fake.ReleaseReplies(wire::kTypeRoomCreated);
+  CHECK(WaitUntil([&] { return live::Ready(call.ticket); }, 500));
+  Frame(late_at);
+  const live::RoomCounters c = live::Counters();
+  if (expect_delete) {
+    CHECK(c.late_deleted == 1 && c.expired == 0 && c.late_dropped == 0);
+    CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 1; }, 500));
+    const auto got = fake.received_of(wire::kTypeRoomDelete);
+    const auto d = got.empty() ? std::nullopt : wire::DecodeRoomDelete(got[0].body);
+    CHECK(d && d->sid == live::SidBytes(call.sid));
+  } else {
+    CHECK(c.expired == 1 && c.late_deleted == 0 && c.late_dropped == 0);
+    QuietMs(150);
+    CHECK(fake.received_of(wire::kTypeRoomDelete).empty());
+  }
+  Frame(late_at + 1);  // taken once: nothing more
+  CHECK(live::Counters().late_deleted + live::Counters().expired == 1);
+  CHECK(!gate::RetailOnly() && !gate::TakeOverlay());  // Task 21: a late success (or an expired one) does not turn it on
+  live::ResetForTest();
+}
+
+// A late reply that is not a successful ROOM_CREATED is dropped and counted; an Abandon keeps the ticket the same way.
+static void LateOther() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  fake.HoldReplies(wire::kTypeRoomCreated);
+  CHECK(StartOnline(fake));
+  At(100);
+  fake.AnswerNext(wire::kTypeRoomCreate, 5);  // Go rooms.go:201 (already in a room)
+  const live::CreateCall a = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 1, 2);
+  CHECK(a.ticket != 0);
+  Frame(5100);
+  CHECK(live::FinishGameCreate(a.ticket) == 0x80004005u);
+  fake.ReleaseReplies(wire::kTypeRoomCreated);
+  CHECK(WaitUntil([&] { return live::Ready(a.ticket); }, 500));
+  Frame(5200);
+  CHECK(live::Counters().late_dropped == 1 && live::Counters().late_deleted == 0);
+  // Abandon (a cancel): the held line, the sid cleared, and its late success answered with a delete
+  fake.HoldReplies(wire::kTypeRoomCreated);
+  const live::CreateCall b = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 3, 4);
+  CHECK(b.ticket != 0 && live::CurrentSid() == b.sid);
+  Frame(5300);
+  live::Abandon(b.ticket);
+  CHECK(live::CurrentSid() == 0 && !live::GameCreate(b.ticket).has_value());
+  CHECK(g_log.Holds("rooms: held create 100 max gap 100 (abandoned)"));
+  fake.ReleaseReplies(wire::kTypeRoomCreated);
+  CHECK(WaitUntil([&] { return live::Ready(b.ticket); }, 500));
+  Frame(5400);
+  CHECK(live::Counters().late_deleted == 1);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 1; }, 500));
+  live::ResetForTest();
+}
+
+// R104: a late ROOM_JOINED with status 0 is answered with a ROOM_LEAVE for that sid (no ghost member); status 4: nothing.
+static void LateJoin() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  fake.HoldReplies(wire::kTypeRoomJoined);
+  CHECK(StartOnline(fake));
+  At(1000);
+  const uint32_t a = live::BeginJoin(kRoomSid);
+  CHECK(a != 0);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomJoin).size() == 1; }, 500));
+  Frame(6000);
+  CHECK(live::FinishJoin(a) == 0x80004005u && live::CurrentSid() == 0);
+  fake.ReleaseReplies(wire::kTypeRoomJoined);
+  CHECK(WaitUntil([&] { return live::Ready(a); }, 500));
+  Frame(6100);
+  CHECK(live::Counters().late_left == 1 && live::Counters().late_dropped == 0 && live::Counters().late_deleted == 0);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomLeave).size() == 1; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypeRoomLeave);
+    const auto m = got.empty() ? std::nullopt : wire::DecodeRoomLeave(got[0].body);
+    CHECK(m && m->sid == live::SidBytes(kRoomSid));
+  }
+  CHECK(g_log.Holds("rooms: late join answered with a leave"));
+  // a late ROOM_JOINED with status 4 (full, Go rooms.go:307): dropped and counted, nothing sent
+  fake.HoldReplies(wire::kTypeRoomJoined);
+  fake.AnswerNext(wire::kTypeRoomJoin, 4);
+  const uint32_t b = live::BeginJoin(0x80AABBCCDDEEFF01ull);
+  CHECK(b != 0);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomJoin).size() == 2; }, 500));
+  Frame(11100);
+  CHECK(live::FinishJoin(b) == 0x80004005u);
+  fake.ReleaseReplies(wire::kTypeRoomJoined);
+  CHECK(WaitUntil([&] { return live::Ready(b); }, 500));
+  Frame(11200);
+  CHECK(live::Counters().late_dropped == 1 && live::Counters().late_left == 1);
+  QuietMs(150);
+  CHECK(fake.received_of(wire::kTypeRoomLeave).size() == 1);
+  live::ResetForTest();
+}
+
+// ---- fix round 1 ----
+
+// A host's game, its room made and its joiner listed (MEMBERS of 2). Returns the sid.
+static uint64_t HostWithJoiner(FakeServer& fake, uint32_t at, uint32_t* ticket = nullptr) {
+  At(at);
+  const live::CreateCall call = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x5151, 0x77);
+  CHECK(call.ticket != 0);
+  CHECK(WaitUntil([&] { return live::Ready(call.ticket); }, 500));
+  CHECK(live::FinishGameCreate(call.ticket) == 0 && live::Hosting());
+  if (ticket) *ticket = call.ticket;
+  wire::Members ms;
+  ms.sid = live::SidBytes(call.sid);
+  ms.token = Tok77();
+  ms.members = {M(0x010203, "ME", 1), M(kHostNumber, "JOINER", 0)};
+  fake.PushMembers(ms);
+  CHECK(WaitUntil([&] { Frame(at + 1); return live::CurrentMembers().has_value(); }, 500));
+  return call.sid;
+}
+
+// R105: the host's leave (a member left) changes nothing locally; the room goes on.
+static void HostLeave() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  const uint64_t sid = HostWithJoiner(fake, 1000);
+  live::Report(*live::ReportTypeFor(0x000B0013), live::CurrentSid());
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomLeave).size() == 1; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypeRoomLeave);
+    const auto m = got.empty() ? std::nullopt : wire::DecodeRoomLeave(got[0].body);
+    CHECK(m && m->sid == live::SidBytes(sid));
+  }
+  CHECK(live::Hosting() && live::CurrentSid() == sid && live::CurrentMembers().has_value());
+  // the next heartbeat still goes, same sid, at +5000 from the create's finish
+  Frame(5999);
+  CHECK(live::Counters().heartbeats == 0);
+  Frame(6000);
+  CHECK(live::Counters().heartbeats == 1);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomHeartbeat).size() == 1; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypeRoomHeartbeat);
+    const auto h = got.empty() ? std::nullopt : wire::DecodeRoomHeartbeat(got[0].body);
+    CHECK(h && h->sid == live::SidBytes(sid));
+  }
+  // the server's next MEMBERS (the joiner gone) still reaches the room
+  wire::Members alone;
+  alone.sid = live::SidBytes(sid);
+  alone.token = Tok77();
+  alone.members = {M(0x010203, "ME", 1)};
+  fake.PushMembers(alone);
+  CHECK(WaitUntil([&] {
+    Frame(6001);
+    const auto m = live::CurrentMembers();
+    return m && m->members.size() == 1;
+  }, 500));
+  CHECK(!live::GamePort().IsMember(kHostNumber) && live::Counters().members_dropped == 0);
+  // R106: a host's leave is not posted again after a sign-in
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 2; }, 500));
+  Frame(6100);
+  CHECK(live::Counters().reposts == 0);
+  QuietMs(100);
+  CHECK(fake.received_of(wire::kTypeRoomLeave).size() == 1);
+  // the later delete: ROOM_DELETE for the sid, and the room ends
+  live::Report(*live::ReportTypeFor(0x000B0011), live::CurrentSid());
+  CHECK(!live::Hosting() && live::CurrentSid() == 0);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 1; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypeRoomDelete);
+    const auto m = got.empty() ? std::nullopt : wire::DecodeRoomDelete(got[0].body);
+    CHECK(m && m->sid == live::SidBytes(sid));
+  }
+  live::ResetForTest();
+}
+
+// R105: a NON-host's leave (not seen in the proof) ends the local room as before.
+static void NonHostLeave() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+  At(1000);
+  const uint32_t t = live::BeginJoin(kRoomSid);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(!gate::RetailOnly());  // Task 21: ready, not yet finished
+  CHECK(live::FinishJoin(t) == 0 && live::CurrentSid() == kRoomSid);
+  CHECK(gate::RetailOnly());  // Task 21: a join that succeeds turns it on
+  live::Report(*live::ReportTypeFor(0x000B0011), 0x80AABBCCDDEEFF09ull);  // a delete of another sid: still on
+  CHECK(gate::RetailOnly() && live::CurrentSid() == kRoomSid);
+  live::Report(*live::ReportTypeFor(0x000B0013), kRoomSid);
+  CHECK(!gate::RetailOnly());  // Task 21: the game's leave turns it off
+  CHECK(g_log.Holds("gate: retail only on (join ok, room 8011223344556677)"));    // fix round 2 (F4)
+  CHECK(g_log.Holds("gate: retail only off (leave, room 8011223344556677)"));
+  CHECK(live::CurrentSid() == 0 && !live::Hosting());
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomLeave).size() == 1; }, 500));
+  live::ResetForTest();
+}
+
+// M1 session identity round (R298, design D3; plan Task 3 Step 2): the server refuses a ROOM_CREATE from a player still
+// in a room (rooms.go:216-220, status 5 in_room; the fake's opt-in in-room rule). So when the game begins a host create
+// while it is a joiner in another room, rp_live.cpp (OnlineBegin) posts that room's ROOM_LEAVE first, then calls
+// BeginGameCreate at once; the server sees the leave first because Client::Post and Client::Submit append to one FIFO
+// under one mutex (rpo_client.cpp:452, :466). CONTROL first: the same create with no leave is refused. The join is then
+// made again, so the second half starts as the real flow does (this room current, the joiner a member).
+static void LeaveBeforeHostCreate() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  fake.set_in_room_rule(true);
+  GateFresh();
+  CHECK(StartOnline(fake));
+  At(1000);
+  uint32_t t = live::BeginJoin(kRoomSid);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0 && live::CurrentSid() == kRoomSid);
+  // CONTROL: a host create with no leave first: the reply comes (Ready) and refuses it
+  const live::CreateCall refused =
+      live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x0011223344556601ull, 0x51);
+  CHECK(refused.ticket != 0);
+  CHECK(WaitUntil([&] { return live::Ready(refused.ticket); }, 500));
+  CHECK(live::FinishGameCreate(refused.ticket) == live::kRefusedResult);
+  // the join again (the refused create's Begin moved the current room to its own sid)
+  t = live::BeginJoin(kRoomSid);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0 && live::CurrentSid() == kRoomSid);
+  // the fix's order: the joined room's leave, and at once the host create
+  live::Report(wire::kTypeRoomLeave, kRoomSid);
+  CHECK(live::CurrentSid() == 0);  // the joiner's own leave ends the current room (R105 applies to a host only)
+  const live::CreateCall call =
+      live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x0011223344556602ull, 0x52);
+  CHECK(call.ticket != 0 && call.host && call.sid == 0x8011223344556602ull);
+  CHECK(WaitUntil([&] { return live::Ready(call.ticket); }, 500));
+  CHECK(live::FinishGameCreate(call.ticket) == 0);
+  CHECK(live::CurrentSid() == call.sid && live::Hosting());
+  {  // what the fake received, room requests only, in receive order: join, create (refused), join, LEAVE, create
+    std::vector<uint8_t> rooms;
+    for (uint8_t type : fake.received_types()) {
+      if (type == wire::kTypeRoomCreate || type == wire::kTypeRoomJoin || type == wire::kTypeRoomLeave ||
+          type == wire::kTypeRoomDelete) {
+        rooms.push_back(type);
+      }
+    }
+    CHECK(rooms == (std::vector<uint8_t>{wire::kTypeRoomJoin, wire::kTypeRoomCreate, wire::kTypeRoomJoin,
+                                         wire::kTypeRoomLeave, wire::kTypeRoomCreate}));
+    const auto leaves = fake.received_of(wire::kTypeRoomLeave);
+    const auto leave = leaves.size() == 1 ? wire::DecodeRoomLeave(leaves[0].body) : std::nullopt;
+    CHECK(leave && leave->sid == live::SidBytes(kRoomSid));
+    const auto creates = fake.received_of(wire::kTypeRoomCreate);
+    const auto create = creates.size() == 2 ? wire::DecodeRoomCreate(creates[1].body) : std::nullopt;
+    CHECK(create && create->sid == live::SidBytes(call.sid));
+  }
+  live::ResetForTest();
+}
+
+// R106: an end-of-room report posted while the link was down is posted once more after the re-sign-in; one older than
+// 30000 ms is not; once per report.
+static void Repost() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  At(1000);
+  uint32_t t = live::BeginJoin(kRoomSid);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0);
+  Frame(1001);
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->link() != doa4::rpo::Client::Link::kUp; }, 500));
+  At(1500);
+  live::Report(*live::ReportTypeFor(0x000B0011), kRoomSid);  // the joiner's delete, while the link is down
+  CHECK(live::CurrentSid() == 0);
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 2; }, 500));
+  QuietMs(60);
+  CHECK(fake.received_of(wire::kTypeRoomDelete).empty());  // the first Post was dropped
+  Frame(31499);  // 29999 ms after the report: posted again
+  CHECK(live::Counters().reposts == 1);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 1; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypeRoomDelete);
+    const auto m = got.empty() ? std::nullopt : wire::DecodeRoomDelete(got[0].body);
+    CHECK(m && m->sid == live::SidBytes(kRoomSid) && !got.empty() && got[0].conn == 2);
+  }
+  CHECK(g_log.Holds("rooms: delete posted again after a sign-in"));
+  // once per report: another sign-in posts nothing more
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 3; }, 500));
+  Frame(31600);
+  CHECK(live::Counters().reposts == 1);
+  // a report 30000 ms old at the sign-in: not posted again
+  At(40000);
+  t = live::BeginJoin(0x80AABBCCDDEEFF02ull);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0);
+  live::Report(wire::kTypeRoomDelete, 0x80AABBCCDDEEFF02ull);  // link up: the fake gets it
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 2; }, 500));
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 4; }, 500));
+  Frame(70000);
+  CHECK(live::Counters().reposts == 1);
+  QuietMs(100);
+  CHECK(fake.received_of(wire::kTypeRoomDelete).size() == 2);
+  live::ResetForTest();
+}
+
+// ---- fix round 2 ----
+
+// R109 (G1): a report stamped 1 ms AFTER the rise's `now` (Report read the clock later than OnFrame's caller) is still
+// re-posted: its age is 0, not a wrapped 4.29e9.
+static void RepostFutureStamp() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  At(1000);
+  const uint32_t t = live::BeginJoin(kRoomSid);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0);
+  Frame(1001);
+  At(5001);
+  live::Report(wire::kTypeRoomDelete, kRoomSid);  // stamped 5001, link up: the fake gets it once
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 1; }, 500));
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 2; }, 500));
+  Frame(5000);  // the rise's now is 1 ms BEFORE the stamp
+  CHECK(live::Counters().reposts == 1);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 2; }, 500));
+  live::ResetForTest();
+}
+
+// R106 (G2): a joiner that deleted S while the link was down and has entered S again before the rise: nothing is
+// re-posted for S (the game is in that room now).
+static void RepostGuard() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  At(1000);
+  uint32_t t = live::BeginJoin(kRoomSid);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0);
+  Frame(1001);
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->link() != doa4::rpo::Client::Link::kUp; }, 500));
+  At(1500);
+  live::Report(wire::kTypeRoomDelete, kRoomSid);  // dropped by the client: the link is down
+  CHECK(live::CurrentSid() == 0);
+  t = live::BeginJoin(kRoomSid);  // the game enters S again (held; its ticket fails while the link is down)
+  CHECK(t != 0 && live::CurrentSid() == kRoomSid);
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 2; }, 500));
+  Frame(1600);
+  CHECK(live::Counters().reposts == 0);
+  QuietMs(100);
+  CHECK(fake.received_of(wire::kTypeRoomDelete).empty());
+  live::ResetForTest();
+}
+
+// R105/R106 (G3): a host's leave never becomes the re-posted report. The room is then ended by a path that sets no
+// report itself (UndeliveredCreate), so the "not in that room now" guard cannot hide a wrongly kept leave.
+static void HostLeaveNoRepost() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  uint32_t ticket = 0;
+  HostWithJoiner(fake, 1000, &ticket);
+  live::Report(*live::ReportTypeFor(0x000B0013), live::CurrentSid());
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomLeave).size() == 1; }, 500));
+  live::UndeliveredCreate(ticket);  // ends the room (ROOM_DELETE), sets no end-of-room report
+  CHECK(live::CurrentSid() == 0 && !live::Hosting());
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 2; }, 500));
+  Frame(1100);
+  CHECK(live::Counters().reposts == 0);
+  QuietMs(100);
+  CHECK(fake.received_of(wire::kTypeRoomLeave).size() == 1);
+  live::ResetForTest();
+}
+
+// R107: a held create or join whose success was not delivered to the game leaves its room.
+static void Undelivered() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+  uint32_t ticket = 0;
+  const uint64_t sid = HostWithJoiner(fake, 1000, &ticket);
+  live::UndeliveredCreate(ticket + 1000);  // another ticket: nothing
+  CHECK(live::Hosting() && live::Counters().undelivered == 0);
+  CHECK(gate::RetailOnly());  // Task 21: the success turned it on
+  live::UndeliveredCreate(ticket);
+  // Task 21 fix round 1 (R259): an undelivered create never put the game in a room: the gate is off again
+  CHECK(!gate::RetailOnly());
+  CHECK(g_log.Holds("gate: retail only off (undelivered create, room " + SidHex(sid) + ")"));  // fix round 2 (F4)
+  CHECK(!gate::TakeOverlay());  // fix round 2 (F7): no overlay for a room the game never entered; still owed
+  CHECK(!live::Hosting() && live::CurrentSid() == 0 && !live::CurrentMembers().has_value());
+  CHECK(live::Counters().undelivered == 1);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 1; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypeRoomDelete);
+    const auto m = got.empty() ? std::nullopt : wire::DecodeRoomDelete(got[0].body);
+    CHECK(m && m->sid == live::SidBytes(sid));
+  }
+  Frame(6000);  // +5000: no heartbeat for a room the game was never told about
+  CHECK(live::Counters().heartbeats == 0);
+  live::UndeliveredCreate(ticket);  // once
+  CHECK(live::Counters().undelivered == 1);
+  // a join: ROOM_LEAVE
+  At(7000);
+  const live::CreateCall j = live::BeginGameCreate(JoinCreate(), kRoomSid, SomeSettings(), 0, 0);
+  CHECK(WaitUntil([&] { return live::Ready(j.ticket); }, 500));
+  CHECK(live::FinishGameCreate(j.ticket) == 0 && live::CurrentSid() == kRoomSid);
+  CHECK(gate::RetailOnly());  // R259: the join's success turned it on
+  CHECK(gate::TakeOverlay() && !gate::TakeOverlay());  // F7: the owed overlay, at the first room really entered, once
+  live::UndeliveredCreate(j.ticket);
+  CHECK(!gate::RetailOnly());  // R259: an undelivered join: off again
+  CHECK(g_log.Holds("gate: retail only off (undelivered join, room 8011223344556677)"));  // F4
+  CHECK(live::CurrentSid() == 0 && live::Counters().undelivered == 2);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomLeave).size() == 1; }, 500));
+  // a refused create: nothing to leave
+  fake.AnswerNext(wire::kTypeRoomCreate, 2);
+  const live::CreateCall c = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 3, 3);
+  CHECK(WaitUntil([&] { return live::Ready(c.ticket); }, 500));
+  CHECK(live::FinishGameCreate(c.ticket) == 0x80004005u);
+  live::UndeliveredCreate(c.ticket);
+  CHECK(live::Counters().undelivered == 2);
+  QuietMs(100);
+  CHECK(fake.received_of(wire::kTypeRoomDelete).size() == 1);
+  live::ResetForTest();
+}
+
+static Bytes RecordFor(uint32_t host) {
+  session::CreateRequest c = HostCreate();
+  doa4::rp::meet::Record r = session::SessionRecord(int(host), c, 9, SomeSettings());
+  return wire::EncodeRecord(r);
+}
+static wire::RoomEntry Entry(uint64_t sid, uint32_t host, Bytes record) {
+  wire::RoomEntry e;
+  e.sid = live::SidBytes(sid);
+  e.host_number = host;
+  e.filled = 1;
+  e.total = 2;
+  e.host_rtt_ms = uint16_t(40 + (sid & 0xF));
+  e.record = std::move(record);
+  e.qos = {uint8_t(sid & 0xFF)};
+  return e;
+}
+
+// Search: the bounds and the drops (design section 8 row 4, R66 M2); the held search completes once (R83 (b)).
+static void Search() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  std::vector<wire::RoomEntry> rooms;
+  std::mutex rooms_mu;
+  fake.set_handler([&](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+    if (r.type != wire::kTypeRoomSearch) return FakeServer::DefaultReply(r);
+    std::lock_guard<std::mutex> l(rooms_mu);
+    return {{wire::kTypeRoomList, wire::Encode(wire::RoomList{r.seq, rooms})}};
+  });
+  CHECK(StartOnline(fake));
+  auto search = [&](const std::vector<wire::RoomEntry>& list, uint32_t* code) {
+    {
+      std::lock_guard<std::mutex> l(rooms_mu);
+      rooms = list;
+    }
+    At(g_now + 10);
+    const uint32_t t = live::BeginSearch();
+    CHECK(t != 0);
+    CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+    return live::FinishSearch(t, code);
+  };
+  uint32_t code = 99;
+  {  // one good record and one malformed (not a record at all): one entry, one drop
+    const auto got = search({Entry(0x8000000000000001ull, kHostNumber, RecordFor(kHostNumber)),
+                             Entry(0x8000000000000002ull, 0x0A0B0D, Bytes{0xFF, 0xFF, 0x01})},
+                            &code);
+    CHECK(code == 0 && got.size() == 1 && got[0].id == 0x8000000000000001ull);
+    CHECK(live::Counters().rooms_dropped == 1 && live::Counters().rooms_cut == 0);
+    CHECK(!got.empty() && got[0].record.at("host") == std::to_string(kHostNumber));
+    const auto listed = live::LastRoomList();
+    CHECK(listed.size() == 1 && listed.count(0x8000000000000001ull) == 1 &&
+          listed.at(0x8000000000000001ull).host_number == kHostNumber &&
+          listed.at(0x8000000000000001ull).host_rtt_ms == 41 &&
+          listed.at(0x8000000000000001ull).qos == Bytes{0x01});
+    CHECK(g_log.Holds("rooms: search kept 1 dropped 1 cut 0"));
+    const auto sent = fake.received_of(wire::kTypeRoomSearch);
+    const auto s = sent.empty() ? std::nullopt : wire::DecodeRoomSearch(sent[0].body);
+    CHECK(s && s->max == 25);
+  }
+  {  // each other malformed shape alone: a store key (meet rules), a host that is not a player number, a host that is
+     // not the entry's host_number; each dropped whole and counted
+    doa4::rp::meet::Record store_key = session::SessionRecord(int(kHostNumber), HostCreate(), 9, SomeSettings());
+    store_key["_session"] = "1";
+    const auto got = search({Entry(0x8000000000000003ull, kHostNumber, wire::EncodeRecord(store_key)),
+                             Entry(0x8000000000000004ull, 0x0A0BFF, RecordFor(0x0A0BFF)),
+                             Entry(0x8000000000000005ull, 0x0A0B0D, RecordFor(kHostNumber)),
+                             Entry(0x8000000000000006ull, 0x0A0B0D, RecordFor(0x0A0B0D))},
+                            &code);
+    CHECK(code == 0 && got.size() == 1 && !got.empty() && got[0].id == 0x8000000000000006ull);
+    CHECK(live::Counters().rooms_dropped == 4);
+    CHECK(live::LastRoomList().size() == 1);  // the latest list only
+  }
+  {  // 26 entries are cut to the first 25; 25 are all kept
+    std::vector<wire::RoomEntry> many;
+    for (uint64_t i = 1; i <= 26; ++i) many.push_back(Entry(0x8100000000000000ull + i, uint32_t(0x0A0000 + i),
+                                                            RecordFor(uint32_t(0x0A0000 + i))));
+    auto got = search(many, &code);
+    CHECK(code == 0 && got.size() == 25 && live::Counters().rooms_cut == 1);
+    CHECK(got.size() == 25 && got.front().id == 0x8100000000000001ull && got.back().id == 0x8100000000000019ull);
+    many.pop_back();
+    got = search(many, &code);
+    CHECK(code == 0 && got.size() == 25 && live::Counters().rooms_cut == 1);
+  }
+  {  // R83 (b): a held SEARCH whose answer would ask again (the store-miss shape) completes exactly once
+    {
+      std::lock_guard<std::mutex> l(rooms_mu);
+      rooms = {};
+    }
+    At(70000);
+    const uint32_t t = live::BeginSearch();
+    Q q;
+    async::Request r = q.Add(t, 0x82E6DB20);
+    CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+    const auto due = q.Due(3, 70001);
+    CHECK(due.size() == 1);
+    // the answer asks again, but a held request may not (Complete's gate): the frame step goes to Finish, once
+    CHECK(!due.empty() && !live::MayAskAgain(due[0], true));
+    CHECK(!due.empty() && q.q.Retry(due[0], 4) == async::Retried::kSuperseded);  // and Retry would refuse it
+    uint32_t c2 = 99;
+    CHECK(live::FinishSearch(t, &c2).empty() && c2 == 0);
+    CHECK(!due.empty() && q.q.Finish(due[0]) == async::Finished::kComplete);
+    CHECK(q.Due(5, 80000).empty() && q.q.Size() == 0);
+    CHECK(!due.empty() && q.q.Finish(due[0]) == async::Finished::kSuperseded);  // a second finish completes nothing
+    (void)r;
+  }
+  {  // a search with no reply at its limit: refused, empty
+    fake.set_handler([](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+      if (r.type == wire::kTypeRoomSearch) return {};
+      return FakeServer::DefaultReply(r);
+    });
+    At(90000);
+    const uint32_t t = live::BeginSearch();
+    Frame(95000);
+    uint32_t c3 = 0;
+    CHECK(live::FinishSearch(t, &c3).empty() && c3 == 0x80004005u);
+    CHECK(g_log.Holds("rooms: held search 5000"));
+  }
+  live::ResetForTest();
+}
+
+// Search with an ACK 7 (rate): refused as soon as it is ready, not at the limit (R102).
+static void SearchRate() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  fake.AckNext(wire::kTypeRoomSearch, 7);
+  At(500);
+  const uint32_t t = live::BeginSearch();
+  Q q;
+  q.Add(t, 0x82E6DB20);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  Frame(510);
+  CHECK(q.Due(1, 510).size() == 1);
+  uint32_t code = 0;
+  CHECK(live::FinishSearch(t, &code).empty() && code == 0x80004005u);
+  // the same for a create answered with an ACK of any status, and a join answered ROOM_JOINED status 4
+  fake.AckNext(wire::kTypeRoomCreate, 0);
+  const live::CreateCall c = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 5, 6);
+  CHECK(WaitUntil([&] { return live::Ready(c.ticket); }, 500));
+  CHECK(live::FinishGameCreate(c.ticket) == 0x80004005u && live::CurrentSid() == 0 && !live::Hosting());
+  fake.AnswerNext(wire::kTypeRoomJoin, 4);  // Go rooms.go:307
+  const live::CreateCall j = live::BeginGameCreate(JoinCreate(), kRoomSid, SomeSettings(), 0, 0);
+  CHECK(j.ticket != 0 && !j.host && j.sid == kRoomSid);
+  CHECK(WaitUntil([&] { return live::Ready(j.ticket); }, 500));
+  CHECK(live::FinishGameCreate(j.ticket) == 0x80004005u && live::CurrentSid() == 0);
+  live::ResetForTest();
+}
+
+static std::optional<uint32_t> InToXn(uint32_t in_addr, Bytes& mem) {
+  net::ThreadState t;
+  return net::Answer("NetDll_XNetInAddrToXnAddr", std::vector<uint32_t>{0, in_addr, 0x100, 0},
+                     net::GuestMemory{mem.data(), uint32_t(mem.size())}, live::GamePort(), t);
+}
+
+// Join, MEMBERS, ROOM_GONE, leave: the address answers follow the MEMBERS cache of the current sid.
+static void JoinAndMembers() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+  At(2000);
+  const live::CreateCall j = live::BeginGameCreate(JoinCreate(), kRoomSid, SomeSettings(), 0, 0);
+  CHECK(j.ticket != 0);
+  CHECK(WaitUntil([&] { return live::Ready(j.ticket); }, 500));
+  CHECK(!gate::RetailOnly());
+  CHECK(live::FinishGameCreate(j.ticket) == 0 && live::CurrentSid() == kRoomSid && !live::Hosting());
+  CHECK(gate::RetailOnly());  // Task 21: the game's join (through its create) completed with success
+  CHECK(gate::TakeOverlay() && !gate::TakeOverlay());  // the overlay once, at the first room entered
+  {
+    const auto got = fake.received_of(wire::kTypeRoomJoin);
+    const auto m = got.empty() ? std::nullopt : wire::DecodeRoomJoin(got[0].body);
+    CHECK(m && m->sid == live::SidBytes(kRoomSid));
+  }
+  Bytes mem(0x400, 0xEE);
+  CHECK(InToXn(0x0A0A0B0C, mem) == std::optional<uint32_t>(1));  // no MEMBERS yet: not a member
+  CHECK(Bytes(mem.begin() + 0x100, mem.begin() + 0x100 + 36) == Bytes(36, 0xEE));
+  wire::Members ms;
+  ms.sid = live::SidBytes(kRoomSid);
+  ms.token = Tok77();
+  ms.verdict = 2;
+  ms.members = {M(kHostNumber, "kas umi", 1), M(0x010203, "me", 0)};
+  fake.PushMembers(ms);
+  CHECK(WaitUntil([&] { Frame(2100); return live::CurrentMembers().has_value(); }, 500));
+  CHECK(gate::RetailOnly());  // Task 21: a MEMBERS with verdict 2 changes nothing
+  CHECK(InToXn(0x0A0A0B0C, mem) == std::optional<uint32_t>(0));
+  CHECK(Bytes(mem.begin() + 0x100, mem.begin() + 0x100 + 36) == Bytes(kHostXn, kHostXn + 36));
+  const auto cached = live::CurrentMembers();
+  CHECK(cached && cached->members.size() == 2 && cached->members[0].name == "KASUMI" && cached->members[1].name == "ME");
+  CHECK(g_log.Holds("rooms: members 2 (players 658188,66051)") && !g_log.Holds("kas umi"));
+  CHECK(live::GamePort().IsMember(kHostNumber) && !live::GamePort().IsMember(0x010203) && live::GamePort().Self() == 0x010203);
+  // a MEMBERS of another sid: dropped and counted, the cache unchanged
+  wire::Members other = ms;
+  other.sid = live::SidBytes(0x80FFFFFFFFFFFF01ull);
+  other.members = {M(0x0A0B0E, "OTHER", 1)};
+  fake.PushMembers(other);
+  CHECK(WaitUntil([&] { Frame(2200); return live::Counters().members_dropped == 1; }, 500));
+  CHECK(!live::GamePort().IsMember(0x0A0B0E) && live::GamePort().IsMember(kHostNumber));
+  // ROOM_GONE (review L1): a line and a counter; the room and its cache are kept (D20). Reason 2 (the host deleted
+  // it) starts nothing; reason 1 (expired: the host may re-create it, Review Focus 4) starts the member's re-join at
+  // the next Frame. Wrong versions: no re-join for reason 1 (the code before L1), a re-join for reason 2 too, a
+  // re-join for another sid's ROOM_GONE.
+  CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 1);  // the join above only
+  fake.PushRoomGone(live::SidBytes(kRoomSid), 2);
+  CHECK(WaitUntil([&] { Frame(2300); return live::Counters().rooms_gone == 1; }, 500));
+  CHECK(g_log.Holds("rooms: room gone 44556677 reason 2"));
+  fake.PushRoomGone(live::SidBytes(0x80FFFFFFFFFFFF01ull), 1);  // another sid's expiry: nothing either
+  CHECK(WaitUntil([&] { Frame(2310); return live::Counters().rooms_gone == 2; }, 500));
+  for (uint32_t t = 2320; t <= 2400; t += 10) Frame(t);
+  QuietMs(150);
+  CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 1 && live::Counters().rejoins == 0);
+  CHECK(live::CurrentSid() == kRoomSid && live::GamePort().IsMember(kHostNumber));
+  fake.PushRoomGone(live::SidBytes(kRoomSid), 1);
+  CHECK(WaitUntil([&] { Frame(2500); return live::Counters().rooms_gone == 3; }, 500));
+  CHECK(g_log.Holds("rooms: room gone 44556677 reason 1"));
+  CHECK(live::Counters().rejoins == 1);  // the re-join went out in the same Frame as the drain (OnFrame step 6)
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomJoin).size() == 2; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypeRoomJoin);
+    const auto m = got.size() < 2 ? std::nullopt : wire::DecodeRoomJoin(got[1].body);
+    CHECK(m && m->sid == live::SidBytes(kRoomSid));
+  }
+  // the fake answers ROOM_JOINED status 0: the re-join stops; later Frames send no more
+  CHECK(WaitUntil([&] { Frame(2600); return g_log.Holds("rooms: re-join answered 0: stopped"); }, 500));
+  for (uint32_t t = 2700; t <= 2700 + 2 * live::kRejoinMs; t += 500) Frame(t);
+  QuietMs(150);
+  CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 2 && live::Counters().rejoins == 1);
+  CHECK(live::CurrentSid() == kRoomSid && live::GamePort().IsMember(kHostNumber));
+  CHECK(gate::RetailOnly());  // Task 21: two ROOM_GONEs and a re-join change nothing
+  // the joiner's end of the room is its DELETE (0x000B0011; the recorded shape, task-7-g2-evidence.md:100-112):
+  // ROOM_DELETE for the sid, the room ends here
+  live::Report(*live::ReportTypeFor(0x000B0011), live::CurrentSid());
+  CHECK(!gate::RetailOnly());  // Task 21: the game's delete turns it off
+  CHECK(live::CurrentSid() == 0 && !live::CurrentMembers().has_value() && !live::GamePort().IsMember(kHostNumber));
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 1; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypeRoomDelete);
+    const auto m = got.empty() ? std::nullopt : wire::DecodeRoomDelete(got[0].body);
+    CHECK(m && m->sid == live::SidBytes(kRoomSid));
+  }
+  live::Report(wire::kTypeRoomStart, 0);  // no sid: nothing sent
+  live::Report(wire::kTypeRoomEnd, kRoomSid);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomEnd).size() == 1; }, 500));
+  CHECK(fake.received_of(wire::kTypeRoomStart).empty());
+  live::ResetForTest();
+}
+
+// PR-14b: MEMBERS sent before ROOM_JOINED (as Go) reach the cache before FinishJoin answers success.
+static void JoinMembersFirst() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  fake.set_handler([](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+    if (r.type != wire::kTypeRoomJoin) return FakeServer::DefaultReply(r);
+    wire::Members ms;
+    ms.sid = live::SidBytes(kRoomSid);
+    ms.token = Tok77();
+    ms.members = {M(kHostNumber, "HOST", 1), M(0x010203, "ME", 0)};
+    return {{wire::kTypeMembers, wire::Encode(ms)}, {wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, 0, Tok77()})}};
+  });
+  CHECK(StartOnline(fake));
+  At(3000);
+  const uint32_t t = live::BeginJoin(kRoomSid);
+  CHECK(t != 0);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(!live::GamePort().IsMember(kHostNumber));  // no OnFrame has run
+  CHECK(live::FinishJoin(t) == 0);
+  CHECK(live::GamePort().IsMember(kHostNumber));  // FinishJoin drained the MEMBERS first
+  live::ResetForTest();
+}
+
+// The heartbeat while hosting, its filled count, and the re-create after ACK 3 (Review Focus 4).
+static void Heartbeat() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  At(10000);
+  const live::CreateCall call = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x77, 0x88);
+  CHECK(WaitUntil([&] { return live::Ready(call.ticket); }, 500));
+  At(10500);
+  CHECK(live::FinishGameCreate(call.ticket) == 0 && live::Hosting());
+  const Bytes first_record = [&] {
+    const auto got = fake.received_of(wire::kTypeRoomCreate);
+    const auto m = got.empty() ? std::nullopt : wire::DecodeRoomCreate(got[0].body);
+    return m ? m->record : Bytes{};
+  }();
+  CHECK(!first_record.empty());
+  for (uint32_t t = 10600; t < 15500; t += 700) Frame(t);  // many OnFrames before +5000
+  Frame(15499);
+  QuietMs(120);
+  CHECK(fake.received_of(wire::kTypeRoomHeartbeat).empty() && live::Counters().heartbeats == 0);
+  Frame(15500);  // +5000 from the create's finish
+  CHECK(live::Counters().heartbeats == 1);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomHeartbeat).size() == 1; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypeRoomHeartbeat);
+    const auto h = got.empty() ? std::nullopt : wire::DecodeRoomHeartbeat(got[0].body);
+    CHECK(h && h->sid == live::SidBytes(call.sid) && h->filled == 1 && h->qos.empty());
+  }
+  // a joiner arrives: MEMBERS of 2 (the host included): the next heartbeat says 2 (PR-14c)
+  wire::Members ms;
+  ms.sid = live::SidBytes(call.sid);
+  ms.token = Tok77();
+  ms.members = {M(0x010203, "ME", 1), M(kHostNumber, "JOINER", 0)};
+  fake.PushMembers(ms);
+  CHECK(WaitUntil([&] { Frame(15600); return live::CurrentMembers().has_value(); }, 500));
+  Frame(20499);
+  CHECK(live::Counters().heartbeats == 1);
+  Frame(20500);
+  CHECK(live::Counters().heartbeats == 2);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomHeartbeat).size() == 2; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypeRoomHeartbeat);
+    const auto h = got.size() < 2 ? std::nullopt : wire::DecodeRoomHeartbeat(got[1].body);
+    CHECK(h && h->filled == 2);
+  }
+  // ACK 7 on a heartbeat: nothing but the next heartbeat
+  fake.AckNext(wire::kTypeRoomHeartbeat, 7);
+  Frame(25500);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomHeartbeat).size() == 3; }, 500));
+  QuietMs(60);
+  Frame(25501);
+  Frame(25502);
+  QuietMs(60);
+  CHECK(fake.received_of(wire::kTypeRoomCreate).size() == 1 && live::Counters().recreates == 0);
+  // ACK 3: the room is gone: ROOM_CREATE again, same sid, slots and record, has_token 1 and the room's token
+  fake.AckNext(wire::kTypeRoomHeartbeat, 3);
+  Frame(30500);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomHeartbeat).size() == 4; }, 500));
+  CHECK(WaitUntil([&] { Frame(30501); return live::Counters().recreates == 1; }, 500));
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomCreate).size() == 2; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypeRoomCreate);
+    const auto m = got.size() < 2 ? std::nullopt : wire::DecodeRoomCreate(got[1].body);
+    CHECK(m && m->sid == live::SidBytes(call.sid) && m->has_token == 1 && m->token == Tok77() &&
+          m->public_slots == 2 && m->private_slots == 1 && m->record == first_record);
+  }
+  CHECK(live::Hosting() && live::CurrentSid() == call.sid);
+  // the delete (0x000B0011) ends the hosting: no more heartbeats
+  live::Report(*live::ReportTypeFor(0x000B0011), live::CurrentSid());
+  CHECK(!live::Hosting() && live::CurrentSid() == 0);
+  Frame(40000);
+  Frame(50000);
+  CHECK(live::Counters().heartbeats == 4);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 1; }, 500));
+  live::ResetForTest();
+}
+
+// Task 21 fix round 2 (review F2): a join the fake never answers, mirroring CreateNeverAnswered: refused at +5000 (not
+// at +4999), then its late success (answered with a ROOM_LEAVE) or its expiry; the gate is off throughout. Then a
+// stale join (a success for a sid the game left while it was held): refused, gate off.
+static void JoinNeverAnswered(uint32_t base, uint32_t late_at, bool expect_leave) {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  fake.HoldReplies(wire::kTypeRoomJoined);
+  GateFresh();
+  CHECK(StartOnline(fake));
+  At(base);
+  const live::CreateCall call = live::BeginGameCreate(JoinCreate(), kRoomSid, SomeSettings(), 0, 0);
+  CHECK(call.ticket != 0 && !call.host);
+  Q q;
+  q.Add(call.ticket, 0x82E6DB20);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomJoin).size() == 1; }, 500));
+  Frame(base + 4999);
+  CHECK(q.Due(7, base + 4999).empty());
+  Frame(base + 5000);
+  const auto due = q.Due(7, base + 5000);
+  CHECK(due.size() == 1);
+  CHECK(live::FinishGameCreate(call.ticket) == 0x80004005u);
+  CHECK(live::CurrentSid() == 0);
+  CHECK(!gate::RetailOnly());  // a refused join leaves the gate off
+  Frame(late_at);
+  fake.ReleaseReplies(wire::kTypeRoomJoined);
+  CHECK(WaitUntil([&] { return live::Ready(call.ticket); }, 500));
+  Frame(late_at);
+  const live::RoomCounters c = live::Counters();
+  if (expect_leave) {
+    CHECK(c.late_left == 1 && c.expired == 0);
+    CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomLeave).size() == 1; }, 500));
+  } else {
+    CHECK(c.expired == 1 && c.late_left == 0);
+  }
+  CHECK(!gate::RetailOnly() && !gate::TakeOverlay());  // a late (or expired) success does not turn it on
+  // a stale join: the game leaves the sid while its join is held; the success that follows is refused
+  fake.HoldReplies(wire::kTypeRoomJoined);
+  At(late_at + 100);
+  const uint32_t t = live::BeginJoin(kRoomSid);
+  CHECK(t != 0 && live::CurrentSid() == kRoomSid);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomJoin).size() == 2; }, 500));
+  live::Report(*live::ReportTypeFor(0x000B0013), kRoomSid);
+  CHECK(live::CurrentSid() == 0);
+  fake.ReleaseReplies(wire::kTypeRoomJoined);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0x80004005u);
+  CHECK(!gate::RetailOnly() && !gate::TakeOverlay());
+  CHECK(g_log.Holds("gate: retail only off (leave, room 8011223344556677; it was off)"));  // F4: no change
+  CHECK(!g_log.Holds("gate: retail only on"));
+  live::ResetForTest();
+}
+
+// Task 21 fix round 2 (review F3): the game's delete (a leave for a join) arrives in the moment after a create's (a
+// join's) success is decided and before rpo_live has said its lines: driven through the log sink, which rpo_live calls
+// after the rooms mutex is released. The gate ends off and the room ends; with the gate stored after the lines (the
+// code before the fix) it ended on with no room. Also the F4 lines.
+static void GateWindow() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+  At(1000);
+  const live::CreateCall call = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x6161, 0x62);
+  CHECK(call.ticket != 0);
+  CHECK(WaitUntil([&] { return live::Ready(call.ticket); }, 500));
+  bool fired = false;
+  g_log.SetHook([&](const std::string& l) {
+    if (fired || l.rfind("rooms: held create", 0) != 0) return;
+    fired = true;
+    live::Report(*live::ReportTypeFor(0x000B0011), call.sid);
+  });
+  CHECK(live::FinishGameCreate(call.ticket) == 0);
+  g_log.SetHook({});
+  CHECK(fired);
+  CHECK(!gate::RetailOnly() && live::CurrentSid() == 0 && !live::Hosting());
+  CHECK(g_log.Holds("gate: retail only on (create ok, room " + SidHex(call.sid) + ")"));
+  CHECK(g_log.Holds("gate: retail only off (delete, room " + SidHex(call.sid) + ")"));
+  // the same for a join and the game's leave
+  At(2000);
+  const uint64_t sid = 0x80AABBCCDDEEFF03ull;
+  const uint32_t t = live::BeginJoin(sid);
+  CHECK(t != 0);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  fired = false;
+  g_log.SetHook([&](const std::string& l) {
+    if (fired || l.rfind("rooms: held join", 0) != 0) return;
+    fired = true;
+    live::Report(*live::ReportTypeFor(0x000B0013), sid);
+  });
+  CHECK(live::FinishJoin(t) == 0);
+  g_log.SetHook({});
+  CHECK(fired);
+  CHECK(!gate::RetailOnly() && live::CurrentSid() == 0);
+  CHECK(g_log.Holds("gate: retail only on (join ok, room " + SidHex(sid) + ")"));
+  CHECK(g_log.Holds("gate: retail only off (leave, room " + SidHex(sid) + ")"));
+  live::ResetForTest();
+}
+
+// Task 21: the gate across a hosted room's life. Off before a create and while it is held; on once the create completes
+// with success; still on after a MEMBERS with verdict 1 and one with verdict 2, after an ACK 3 and the re-create, after
+// the host's report of a member leaving (R105), after a lost server link and its re-sign-in, and after a ROOM_GONE; off
+// after the game's delete. A second room turns it on again without a second overlay.
+static void GateHost() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  fake.HoldReplies(wire::kTypeRoomCreated);
+  GateFresh();
+  CHECK(StartOnline(fake));
+  CHECK(!gate::RetailOnly());
+  At(10000);
+  const live::CreateCall call = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x4242, 0x43);
+  CHECK(call.ticket != 0);
+  CHECK(WaitUntil([&] { return fake.held_count(wire::kTypeRoomCreated) == 1; }, 500));
+  Frame(10100);
+  CHECK(!gate::RetailOnly());  // held: not yet
+  fake.ReleaseReplies(wire::kTypeRoomCreated);
+  CHECK(WaitUntil([&] { return live::Ready(call.ticket); }, 500));
+  At(10500);
+  CHECK(!gate::RetailOnly());  // ready, not yet finished
+  CHECK(live::FinishGameCreate(call.ticket) == 0 && live::Hosting());
+  CHECK(gate::RetailOnly());
+  CHECK(gate::TakeOverlay() && !gate::TakeOverlay());
+  wire::Members ms;
+  ms.sid = live::SidBytes(call.sid);
+  ms.token = Tok77();
+  ms.verdict = 1;
+  ms.members = {M(0x010203, "ME", 1)};
+  fake.PushMembers(ms);
+  CHECK(WaitUntil([&] { Frame(10600); return live::CurrentMembers().has_value(); }, 500));
+  CHECK(gate::RetailOnly());  // verdict 1
+  ms.verdict = 2;
+  ms.members = {M(0x010203, "ME", 1), M(kHostNumber, "JOINER", 0)};
+  fake.PushMembers(ms);
+  CHECK(WaitUntil([&] {
+    Frame(10700);
+    const auto m = live::CurrentMembers();
+    return m && m->members.size() == 2;
+  }, 500));
+  CHECK(gate::RetailOnly());  // verdict 2
+  fake.AckNext(wire::kTypeRoomHeartbeat, 3);
+  Frame(15500);  // +5000 from the create's finish: the heartbeat, answered ACK 3
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomHeartbeat).size() == 1; }, 500));
+  CHECK(WaitUntil([&] { Frame(15501); return live::Counters().recreates == 1; }, 500));
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomCreate).size() == 2; }, 500));
+  CHECK(gate::RetailOnly());  // the re-create
+  live::Report(*live::ReportTypeFor(0x000B0013), call.sid);  // R105: the host's report that a member left
+  CHECK(gate::RetailOnly() && live::Hosting());
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 2; }, 500));
+  Frame(15600);
+  CHECK(gate::RetailOnly());  // a lost link and the re-sign-in
+  fake.PushRoomGone(live::SidBytes(call.sid), 1);
+  CHECK(WaitUntil([&] { Frame(15700); return live::Counters().rooms_gone == 1; }, 500));
+  CHECK(gate::RetailOnly());  // a ROOM_GONE
+  live::Report(*live::ReportTypeFor(0x000B0011), call.sid);
+  CHECK(!gate::RetailOnly() && !live::Hosting());  // the game's delete
+  CHECK(g_log.Holds("gate: retail only on (create ok, room " + SidHex(call.sid) + ")"));  // fix round 2 (F4)
+  CHECK(g_log.Holds("gate: retail only off (delete, room " + SidHex(call.sid) + ")"));
+  CHECK(!g_log.Holds("gate: retail only off (leave"));  // R105's host leave above: no gate event
+  // a second room: on again, no second overlay; its delete: off
+  At(20000);
+  const live::CreateCall again = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x4244, 0x45);
+  CHECK(again.ticket != 0 && again.sid != call.sid);
+  CHECK(WaitUntil([&] { return live::Ready(again.ticket); }, 500));
+  CHECK(live::FinishGameCreate(again.ticket) == 0);
+  CHECK(gate::RetailOnly() && !gate::TakeOverlay());
+  live::Report(*live::ReportTypeFor(0x000B0011), again.sid);
+  CHECK(!gate::RetailOnly());
+  live::ResetForTest();
+}
+
+// A re-sign-in: the carrier's new ticket (F4), and the member's re-join (D20, PR-14a); a host does not re-join.
+static void ReSignIn(uint8_t stop_status) {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  At(1000);
+  const uint32_t t = live::BeginJoin(kRoomSid);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0);
+  Frame(1001);
+  CHECK(live::Counters().set_tickets == 0 && live::Counters().rejoins == 0);
+  fake.AnswerNext(wire::kTypeRoomJoin, 3);  // the server lost the room (Go rooms.go:299)
+  fake.AnswerNext(wire::kTypeRoomJoin, stop_status);
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 2; }, 500));
+  Frame(2000);
+  CHECK(live::Counters().set_tickets == 1 && live::Counters().rejoins == 1);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomJoin).size() == 2; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypeRoomJoin);
+    const auto m = got.size() < 2 ? std::nullopt : wire::DecodeRoomJoin(got[1].body);
+    CHECK(m && m->sid == live::SidBytes(kRoomSid) && got[1].conn == 2);
+  }
+  QuietMs(100);
+  Frame(2001);  // the status 3 taken: still re-joining
+  Frame(6999);
+  CHECK(live::Counters().rejoins == 1);
+  Frame(7000);  // 5000 after the last
+  CHECK(live::Counters().rejoins == 2);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomJoin).size() == 3; }, 500));
+  CHECK(WaitUntil([&] { Frame(7001); return g_log.Holds("rooms: re-join answered " + std::to_string(stop_status) + ": stopped"); }, 500));
+  Frame(12000);
+  Frame(17000);
+  Frame(30000);
+  CHECK(live::Counters().rejoins == 2);
+  QuietMs(60);
+  CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 3);
+  live::ResetForTest();
+}
+
+static void HostNoRejoin() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  At(1000);
+  const live::CreateCall call = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 9, 9);
+  CHECK(WaitUntil([&] { return live::Ready(call.ticket); }, 500));
+  CHECK(live::FinishGameCreate(call.ticket) == 0);
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 2; }, 500));
+  Frame(1100);
+  Frame(5000);
+  CHECK(live::Counters().set_tickets == 1 && live::Counters().rejoins == 0);
+  QuietMs(60);
+  CHECK(fake.received_of(wire::kTypeRoomJoin).empty());
+  live::ResetForTest();
+}
+
+// F4: a re-sign-in BEFORE the first OnFrame still shows as a rise over CarrierSigninsAtStart (the value read before the
+// carrier's ticket), and the carrier starts its hello again with the new ticket (a HELLO0 more at the fake).
+static void TicketRiseBeforeFirstFrame() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  CHECK(live::CarrierSigninsAtStart() == 1);
+  CHECK(WaitUntil([&] { return fake.udp_count(wire::kKindHello0) >= 1; }, 500));
+  const size_t hello0 = fake.udp_count(wire::kKindHello0);
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 2; }, 500));
+  Frame(10);
+  CHECK(live::Counters().set_tickets == 1);
+  CHECK(WaitUntil([&] { return fake.udp_count(wire::kKindHello0) > hello0; }, 500));
+  Frame(20);
+  CHECK(live::Counters().set_tickets == 1);  // once per rise
+  live::ResetForTest();
+}
+
+// PR-13b: RTT_REPORT through Post once the carrier has a server round trip; nothing while it has none.
+static void RttReport() {
+  {  // no carrier (its start made to fail): no value, no report
+    FakeServer fake({});
+    CHECK(fake.Start());
+    live::ResetForTest();
+    live::SetCarrierFailForTest(true);
+    live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), g_ud, g_log.Sink());
+    live::SetCarrierFailForTest(false);
+    CHECK(live::Online() && !live::CarrierRunning());
+    for (uint32_t t = 100; t < 30000; t += 3000) Frame(t);
+    QuietMs(100);
+    CHECK(fake.received_of(wire::kTypeRttReport).empty() && live::Counters().rtt_reports == 0);
+    // R91: no carrier, no create and no join; the search needs none
+    CHECK(live::BeginCreate(0x8000000000000009ull, {{"host", "3"}}, {}, 2, 0) == 0);
+    CHECK(live::BeginJoin(kRoomSid) == 0);
+    CHECK(live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 1, 1).ticket == 0);
+    CHECK(live::BeginSearch() != 0);
+    live::ResetForTest();
+  }
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  uint32_t t = 100;
+  CHECK(WaitUntil([&] { Frame(t += 1); return live::Counters().rtt_reports == 1; }, 500));
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRttReport).size() == 1; }, 500));
+  const auto got = fake.received_of(wire::kTypeRttReport);
+  CHECK(!got.empty() && wire::DecodeRttReport(got[0].body).has_value());
+  Frame(t + 1);  // the same value, 1 ms later: not due
+  CHECK(live::Counters().rtt_reports == 1);
+  Frame(t + 10000);  // 10 s later: due again
+  CHECK(live::Counters().rtt_reports == 2);
+  live::ResetForTest();
+}
+
+// An offline start: no client to ask, every Begin refuses at once (R87).
+static void Offline() {
+  live::ResetForTest();
+  live::AtPostSetup(Parsed({{"DOA4_RP", "online"}}), g_ud, g_log.Sink());
+  CHECK(live::Started() == std::optional<live::Start>(live::Start::kOffline));
+  CHECK(live::BeginSearch() == 0 && live::BeginJoin(kRoomSid) == 0);
+  CHECK(live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 1, 1).ticket == 0);
+  live::Report(wire::kTypeRoomDelete, kRoomSid);  // nothing to send it with: nothing happens
+  live::OnFrame(100);
+  live::ResetForTest();
+}
+
+// R84: the two xuid readers' decision.
+static void OwnXuid() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  CHECK(live::Xuid() == 0x0009000000010203ull);
+  CHECK(live::OwnXuid(true, 1) == 0x0009000000010203ull);
+  CHECK(live::OwnXuid(false, 1) == doa4::rp::Xuid(1) && live::OwnXuid(false, 2) == doa4::rp::Xuid(2));
+  CHECK(live::IsOwnUser(0, 0x0009000000010203ull, true, 1));
+  CHECK(!live::IsOwnUser(0, doa4::rp::Xuid(1), true, 1));  // the proof's copy-1 xuid is not this player under online
+  CHECK(live::IsOwnUser(0, doa4::rp::Xuid(1), false, 1));
+  CHECK(live::IsOwnUser(0, 0, true, 1) && !live::IsOwnUser(1, 0, true, 1));
+  live::ResetForTest();
+}
+
+int main() {
+  InitialValues();
+  Pure();
+  const fs::path root = fs::temp_directory_path() / ("doa4_rpo_live_rooms_test_" + std::to_string(_getpid()));
+  std::error_code ec;
+  fs::create_directories(root, ec);
+  g_ud = root / "ud";
+  live::SetCarrierPortForTest(0);
+  live::SetReconnectForTest(std::array<uint32_t, 4>{50, 50, 50, 50});
+  live::SetClockForTest([] { return g_now.load(); });
+  SetMadeUpRetailMax();  // Task 21 (R256): before any start
+
+  CreateAnsweredLater();
+  CreateNeverAnswered(10000, 16000, true);   // late at +6000: a ROOM_DELETE
+  CreateNeverAnswered(20000, 27999, true);   // +7999: still late
+  CreateNeverAnswered(30000, 38000, false);  // +8000: expired, no ROOM_DELETE
+  CreateNeverAnswered(40000, 48100, false);  // +8100 (the plan's): never reaches rpo::live
+  LateOther();
+  LateJoin();
+  Search();
+  SearchRate();
+  JoinAndMembers();
+  JoinMembersFirst();
+  Heartbeat();
+  GateHost();
+  JoinNeverAnswered(50000, 56000, true);   // late at +6000: a ROOM_LEAVE
+  JoinNeverAnswered(60000, 68000, false);  // +8000: expired
+  GateWindow();
+  ReSignIn(0);
+  ReSignIn(4);
+  ReSignIn(5);
+  HostNoRejoin();
+  HostLeave();
+  NonHostLeave();
+  LeaveBeforeHostCreate();
+  Repost();
+  RepostFutureStamp();
+  RepostGuard();
+  HostLeaveNoRepost();
+  Undelivered();
+  TicketRiseBeforeFirstFrame();
+  RttReport();
+  Offline();
+  OwnXuid();
+
+  live::SetClockForTest({});
+  live::ResetForTest();
+  fs::remove_all(root, ec);
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
+  return g_failures ? 1 : 0;
+}

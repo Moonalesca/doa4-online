@@ -1,0 +1,15 @@
+# shop_intro.scn: Task 6 of the retail DOA ONLINE proof, run 3 (Zack's Shop: page through the new customer's
+# introduction with B, which cannot buy, to find the Lobby items and their prices), 2026-11-14. Solo, --rp on.
+# Derived from shop_online.scn (its path into the shop unchanged: START F+1500..1505, LEFT F+1656..1659, shot F+1720,
+# A F+1720..1723, shot F+2124, RIGHT F+2124..2127, shot F+2228, A F+2228..2231). Changed, from what its run (rp6_shop)
+# showed (the shop opens on the Lobby tab with a "Welcome!" box, balance 10000, "A Next"; each B advanced the box one
+# page: "Hello, you must be a new customer.", "As a special service to all of our new customers,"): shots F+2332 and
+# F+2532, then 8 presses of B 150 frames apart (B at F+2532, 2682, ..., 3582), each with a shot on the frame it is pressed
+# and one 100 frames after it, then shots F+3986 and F+4286. No A after the one that enters the shop, so nothing can be
+# bought or confirmed; a B after the last page leaves the shop (rp6_shop's B on the online menu went to MODE SELECT).
+# Every press and shot lands at an exact frame counted from the frame F at which the session takes the request
+# (out/np_log.txt "np_pad.on: 4286 frames from frame F").
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 400 -; shot; 4 RIGHT; 100 -; shot; 4 A; 100 -; shot; 200 -; shot; 4 B; 100 -; shot; 46 -; shot; 4 B; 100 -; shot; 46 -; shot; 4 B; 100 -; shot; 46 -; shot; 4 B; 100 -; shot; 46 -; shot; 4 B; 100 -; shot; 46 -; shot; 4 B; 100 -; shot; 46 -; shot; 4 B; 100 -; shot; 46 -; shot; 4 B; 100 -; shot; 300 -; shot; 300 -; shot
+# The quit only has to come after the last shot (frames is approximate: up to about 80 frames late).
+1 frames 4450
+1 quit

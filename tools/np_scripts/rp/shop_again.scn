@@ -1,0 +1,15 @@
+# shop_again.scn: Task 6 of the retail DOA ONLINE proof, run 5 (restart from the buying run's save, enter Zack's Shop
+# again, show the balance and the Lobby tab; nothing bought), 2026-11-14. Solo, --rp on, --userdata the ud folder of
+# the buying run. Derived from shop_online.scn (its path into the shop unchanged: START F+1500..1505, LEFT F+1656..1659,
+# shot F+1720, A F+1720..1723, shot F+2124, RIGHT F+2124..2127, shot F+2228, A F+2228..2231). Changed, from what the
+# buying run (rp6_buy) showed (a second entry opens the shop on its first tab, Avatar, with "Welcome!" and "A Select,
+# B Back"; which key changes the tab is not known): shots F+2332 and F+2532, then three presses of RIGHT and three of
+# RB, 104 frames apart, each followed by a shot (F+2636, 2740, 2844, then F+3144; F+3248, 3352, 3456, then F+3756), so
+# that whichever of the two keys moves the tabs reaches the fourth tab (Lobby) on a shot; no A, so nothing is bought;
+# then B F+3756 and F+4160 with shots 104 and 404 frames after each (leave the shop for the online menu, then MODE
+# SELECT). Every press and shot lands at an exact frame counted from the frame F at which the session takes the request
+# (out/np_log.txt "np_pad.on: 4564 frames from frame F").
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 400 -; shot; 4 RIGHT; 100 -; shot; 4 A; 100 -; shot; 200 -; shot; 4 RIGHT; 100 -; shot; 4 RIGHT; 100 -; shot; 4 RIGHT; 100 -; shot; 300 -; shot; 4 RB; 100 -; shot; 4 RB; 100 -; shot; 4 RB; 100 -; shot; 300 -; shot; 4 B; 100 -; shot; 300 -; shot; 4 B; 100 -; shot; 300 -; shot
+# The quit only has to come after the last shot (frames is approximate: up to about 80 frames late).
+1 frames 4700
+1 quit
