@@ -3714,7 +3714,8 @@ class AlternateListTests(TempCase):
                  ({"format": 1}, not_list), ({"format": 1, "assets": "kas00"}, not_list),
                  ({"format": 1, "assets": ["kas00", 7]}, not_list),
                  ({"format": 1, "assets": ["lei20", "kas00"]}, not_sorted),
-                 ({"format": 1, "assets": ["kas00", "kas00"]}, not_sorted)]
+                 ({"format": 1, "assets": ["kas00", "kas00"]}, not_sorted),
+                 ({"format": 1, "note": "n", "assets": []}, "%s lists no assets" % self.LIST)]   # review Minor 3
         for i, (content, reason) in enumerate(cases):
             with self.subTest(case=i, reason=reason):
                 data = content if isinstance(content, bytes) else json.dumps(content).encode()

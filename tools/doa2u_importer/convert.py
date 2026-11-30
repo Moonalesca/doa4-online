@@ -168,8 +168,8 @@ def load_alternate_assets(path=None):
     """Fix 2b P5: the asset names of data/alternate_assets.json (`path`, default ALTERNATE_ASSETS) as a frozenset:
     the assets with an alternate chain binding, which convert() runs through alt_worker.py. The file is {"format": 1,
     "note": ..., "assets": [sorted asset names]}. A missing or unreadable file, one that does not parse, another shape
-    or format, and assets that are not a sorted list of names without repeats are ImportRefused naming the file: a
-    broken list must never read as empty (that would silently leave every hair layer stiff)."""
+    or format, assets that are not a sorted list of names without repeats, and an empty list are ImportRefused naming
+    the file: a broken list must never read as empty (that would silently leave every hair layer stiff)."""
     path = ALTERNATE_ASSETS if path is None else path
     try:
         with open(path, "rb") as f:
@@ -189,6 +189,8 @@ def load_alternate_assets(path=None):
         raise ImportRefused(path, '%s: "assets" is not a list of asset names' % ALT_LIST)
     if assets != sorted(set(assets)):
         raise ImportRefused(path, '%s: "assets" is not sorted without repeats' % ALT_LIST)
+    if not assets:   # review Minor 3: an empty list would silently leave every hair layer stiff
+        raise ImportRefused(path, "%s lists no assets" % ALT_LIST)
     return frozenset(assets)
 
 
@@ -570,7 +572,8 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
         if route not in commands:
             raise ImportRefused("route='pivot'", "needs pivot_command when worker_command is given")
 
-    # Fix 2b P6: the command of a job whose asset is listed (alt_worker.py over its route); None keeps the route's
+    # Fix 2b P6: the command of an alternate job (asset in alternate_assets): alt_worker.py over its route; None keeps
+    # the route's command (job["listed"] is the known-copy entry, unrelated)
     if alternate_command is not None:
         alternate_for = alternate_command
     elif worker_command is None and pivot_command is None:
@@ -585,7 +588,7 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
     command_hashes = {}
 
     def job_key(spec, r, alternate):
-        if (r, alternate) not in command_hashes:   # once per (route, listed) per call; the route's script either way
+        if (r, alternate) not in command_hashes:   # once per (route, alternate) per call; the route's script either way
             base = _reuse.command_hash(commands[r])
             command_hashes[(r, alternate)] = _reuse.alternate_command_hash(base) if alternate else base
         return _reuse.key(spec, r, reuse["conversion_version"], reuse["engine_hashes"], reuse["input_pins"],

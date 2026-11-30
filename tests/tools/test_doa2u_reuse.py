@@ -537,10 +537,21 @@ class ConvertReuseTests(ti.TempCase):
 
     # Fix 2b Task 2: reuse.key for recipe ti.recipe("tin01", 1, "tin00"), route "editor", conversion_version 1, ENGINE,
     # PINS and the fake worker's command hash, computed at e50ede9 on the export np_runs/d2u2lk/fix2b/base/tree by
-    # np_runs/d2u2lk/fix2b/t2/literal_key.py (reuse.key direct and that tree's convert(reuse=...) agreed; the fake
-    # worker's SHA-256 32eb1908... is equal there and here). A literal, so the formula-vs-formula checks are not the
-    # only pin (they share the code's reading).
-    TIN01_EDITOR_KEY_E50EDE9 = "d683dd74cc8e0080ec9f0df753899fc4da69a46050a1f2cbcd1c6da3e026bb0a"
+    # np_runs/d2u2lk/fix2b/t2/literal_key.py and literal_key2.py (reuse.key direct and that tree's convert(reuse=...)
+    # agreed). A literal, so the formula-vs-formula checks are not the only pin (they share the code's reading). The
+    # command hash is the SHA-256 of the fake's WORKING-TREE bytes, which follow the checkout's line ends (review
+    # Minor 1): {fake worker SHA-256: key} for the CRLF form (core.autocrlf=true) and the LF form (git's blob).
+    TIN01_EDITOR_KEYS_E50EDE9 = {
+        "32eb190844d709ef9405e9f3a87620ad2ad3bbd00b9ba6a201e1263a987e0fd0":     # CRLF
+            "d683dd74cc8e0080ec9f0df753899fc4da69a46050a1f2cbcd1c6da3e026bb0a",
+        "1c96616c77b3aef2bdceb451738b5facb8b7c8bb2bb6a78d6b60b59122fca43c":     # LF
+            "11a9723e862ce900706de3a7b22effb51294c7461c0ae60c5bc33e9b74d3a18a"}
+
+    def tin01_literal(self):
+        fake_sha = sha256(read(ti.FAKE_WORKER))
+        self.assertIn(fake_sha, self.TIN01_EDITOR_KEYS_E50EDE9,
+                      "the fake worker's bytes are neither the CRLF nor the LF form of e50ede9's: re-derive the literal")
+        return self.TIN01_EDITOR_KEYS_E50EDE9[fake_sha]
 
     def test_listed_key_changes_unlisted_same(self):
         """Fix 2b P6 / G4 (Review Focus 4): an unlisted job's key is today's (today's formula, and the literal computed
@@ -554,11 +565,11 @@ class ConvertReuseTests(ti.TempCase):
             return reuse.key(spec, route, 1, dict(ENGINE), copy.deepcopy(PINS), command_hash)
         r0 = self.run_convert(recs, "c0")                                   # today: no list (the default)
         self.assertEqual([self.entry(r0, a)["key"] for a in ("tin01", "kas00")], [today(recs[0]), today(recs[1])])
-        self.assertEqual(self.entry(r0, "tin01")["key"], self.TIN01_EDITOR_KEY_E50EDE9)
+        self.assertEqual(self.entry(r0, "tin01")["key"], self.tin01_literal())
         r1 = self.run_convert(recs, "c1", alternate_assets=frozenset({"kas00"}))
         tin, kas = self.entry(r1, "tin01"), self.entry(r1, "kas00")
         self.assertEqual([(e["route"], e["status"]) for e in (tin, kas)], [("editor", "ok"), ("editor", "ok")])
-        self.assertEqual(tin["key"], self.TIN01_EDITOR_KEY_E50EDE9)
+        self.assertEqual(tin["key"], self.tin01_literal())
         self.assertEqual(tin["key"], today(recs[0]))
         want = reuse.key(recs[1], "editor", 1, dict(ENGINE), copy.deepcopy(PINS), reuse.alternate_command_hash(base))
         self.assertEqual(kas["key"], want)
@@ -584,6 +595,29 @@ class ConvertReuseTests(ti.TempCase):
         ra = self.run_convert(recs[1:], "ca", alternate_assets=frozenset({"kas00"}),
                               alternate_command=lambda python, worker_py, b: [sys.executable, "-B", changed])
         self.assertEqual((self.entry(ra, "kas00")["key"], self.entry(ra, "kas00")["reused"]), (want, True))
+
+    def test_key_uses_each_jobs_route_hash(self):
+        """Review Minor 2: one call with route=None holds editor- and pivot-route jobs (Kasumi 5, Leon 8), the pivot
+        command running a script whose bytes differ from the editor's. Each job's key uses its OWN route's command hash,
+        listed (alternate_command_hash of it) or not, so job_key's cache is keyed on the route as well as on whether the
+        job is listed."""
+        changed = put(os.path.join(self.tmp, "pivot-route", "fake_doa2u_worker.py"),
+                      read(ti.FAKE_WORKER) + b"\n# the pivot route's script\n")
+        hashes = {"editor": reuse.command_hash([sys.executable, "-B", ti.FAKE_WORKER]),
+                  "pivot": reuse.command_hash([sys.executable, "-B", changed])}
+        self.assertNotEqual(hashes["editor"], hashes["pivot"])
+        recs = [ti.recipe("kas00", 5, "kas01"), ti.recipe("leo03", 8, "leo00"), ti.recipe("kas02", 5, "kas01"),
+                ti.recipe("leo04", 8, "leo00")]
+        listed = frozenset({"kas02", "leo04"})
+        rep = self.run_convert(recs, "c1", pivot_command=lambda python, worker_py: [sys.executable, "-B", changed],
+                               alternate_assets=listed)
+        for spec in recs:
+            asset = spec["source"]["asset"]
+            route = "pivot" if spec["source"]["character"] == 8 else "editor"
+            h = reuse.alternate_command_hash(hashes[route]) if asset in listed else hashes[route]
+            e = self.entry(rep, asset)
+            self.assertEqual((e["route"], e["status"], e["key"]),
+                             (route, "ok", reuse.key(spec, route, 1, dict(ENGINE), copy.deepcopy(PINS), h)), asset)
 
     def records_of(self, asset):
         out = []
@@ -703,7 +737,7 @@ class ImportReuseTests(ir.FromGameCase):
                 self.assertEqual(seen.count(p), 1)
         others = {p for p in seen if p not in pins and not p.startswith(nc(self.store_root) + os.sep)}
         # the command hash, per call; fix 2b ruling R5: a listed recipe's command hash also covers alt_worker.py (P6),
-        # hashed once in the run (one listed recipe, tin01, on one route; job_key caches per (route, listed))
+        # hashed once in the run (one listed recipe, tin01, on one route; job_key caches per (route, alternate))
         self.assertEqual(others, {nc(ti.FAKE_WORKER), nc(convert.ALT_WORKER)})
         self.assertEqual(seen.count(nc(convert.ALT_WORKER)), 1)
         # the pins reach the key: a changed chrtwo.afs reconverts everything
