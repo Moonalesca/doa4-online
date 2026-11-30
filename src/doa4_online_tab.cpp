@@ -16,6 +16,7 @@
 #include "doa4_display.h"
 #include "doa4_updater.h"  // Message() only (the app starts checks)
 #include "net/np_rules.h"
+#include "retail/rpo_delay.h"
 
 namespace doa4 {
 
@@ -196,6 +197,20 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     host.set_delay(rex::cvar::Query<bool>("netplay_delay_auto"), rex::cvar::Query<int32_t>("netplay_delay"));
   }
   ImGui::TextDisabled("%s", kDelayNote);
+  // F1 (plan Task 3): the high-ping note in every mode; the DOA ONLINE lines behind the name field's gate (plan V9: also
+  // true on an offline start of that mode, where the watch note is harmless and LastMatchDelay has no value). The notes
+  // are wrapped in the disabled colour (they follow the window, so WidestRow leaves them out); the delay line is not.
+  ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+  ImGui::TextWrapped("%s", rpo::delay::kNoteHighPing);
+  ImGui::PopStyleColor();
+  if (rpo::live::NameFieldShown(rpo::live::Started())) {
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", rpo::delay::kNoteWatch);
+    ImGui::PopStyleColor();
+    if (const std::optional<uint32_t> value = rpo::delay::LastMatchDelay(); value) {
+      ImGui::TextDisabled("%s", rpo::delay::LastMatchText(*value).c_str());
+    }
+  }
 
   bool show = rex::cvar::Query<bool>("netplay_show_stats");
   if (ImGui::Checkbox(kStatsLabel, &show)) {
@@ -278,6 +293,8 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
          {rpo::live::NameSet::kSaved, rpo::live::NameSet::kInvalid, rpo::live::NameSet::kCannotSave}) {
       w.push_back(text(rpo::live::NameSetText(r)));
     }
+    // F1 (plan Task 3): the LastMatchText line at its widest form (Auto can produce 10); the wrapped notes are not added
+    w.push_back(text(rpo::delay::LastMatchText(10)));
   }
   return *std::max_element(w.begin(), w.end());
 }
