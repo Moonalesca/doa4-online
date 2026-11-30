@@ -7006,7 +7006,7 @@ def test_rp_pair_f1_delay(root):
                   f"other --netplay_delay word: {first}")
     for name, opt, value in (("dr0", "--delay-1", "0"), ("dr9", "--delay-2", "9"), ("dr02", "--delay-1", "02"),
                              ("drx", "--delay-2", "x"), ("drAU", "--delay-1", "AUTO"), ("dre", "--delay-1", ""),
-                             ("drm1", "--delay-2", "-1")):
+                             ("drm1", "--delay-2", "-1"), ("dr12", "--delay-1", "12"), ("drA2", "--delay-2", "auto2")):
         code, out, made = rp_refused(root, name, "both quit\n", opt, value)
         lines = out.splitlines()
         want = f"{opt} {value!r} is not auto or 1 to 8"
@@ -7020,6 +7020,13 @@ def test_rp_pair_f1_delay(root):
     check(code == 2 and f"verdict refused: {want}" in out.splitlines() and "nothing was created or started" in out.splitlines()
           and rp_nothing_made(made, "drsolo"),
           f"rp_pair F1 --solo --delay-2 2: refused as the one text problem {want!r}, no copy folder: exit {code} {made}\n{out}")
+    # review round 1: --delay-1 under --solo is accepted and reaches copy 1
+    code, out, runs = rp_run(root, "dlsolo", "1 quit\n", "--solo", "--delay-1", "3")
+    v = rp_verdict(runs, "dlsolo")
+    args = rp_report(runs, "dlsolo", 1).get("args", "").split("|")
+    check(code == 0 and rp_first(v) == "verdict ok" and after_cache(args) == [auto_f, "--netplay_delay=3"],
+          f"rp_pair F1 --solo --delay-1 3: the run is ok and copy 1's game arguments after --cache_path= are exactly "
+          f"{[auto_f, '--netplay_delay=3']}: exit {code} {args}\n{v}\n{out}")
 
 
 def test_rp_pair_t21_extras_request(root):

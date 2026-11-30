@@ -878,7 +878,8 @@ def text_problems(a):
     joined on and '..' removed, as text).
     The rules: NAME is a plain name (RUN_NAME_RE: every name the run makes under --runs is built from it, run_name); the
     copies' indexes and names; rule 1 of the guard (spelling_problem) on every path option, as given and made absolute; the
-    options that need --rp or --rp on, and their values; the CPU masks."""
+    options that need --rp or --rp on, and their values; the CPU masks (and --mask-2 under --solo); the input delays (F1):
+    --delay-1 / --delay-2 auto or 1 to 8 (DELAY_VALUE_RE, the whole text), and --delay-2 under --solo."""
     p = []
     copies = (1,) if a.solo else (1, 2)
     if not (isinstance(a.name, str) and RUN_NAME_RE.fullmatch(a.name)):
