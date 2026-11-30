@@ -1023,6 +1023,58 @@ class RouteTests(RunCase):
         self.assertIn("character 7: not planned (synthetic plan refusal)", self.out.getvalue())
 
 
+class LayerTableLoadTests(RunCase):
+    """fix 2 Task 3 (P6): Importer.plans is the only loader of data/layer_cuts.json; it loads it once and hands it to
+    both planners; a table that cannot be loaded is one say line and no cut."""
+    PLANNED = {1: 1, 2: 1, 5: 3, 6: 1, 8: 4, 9: 1}   # RouteTests.worlds' outfits per character
+
+    def spied(self, loader):
+        table, fake = RouteTests.worlds(self)
+        seen = []
+        real_pc, real_pw = split.plan_character, split.plan_whole
+
+        def plan_character(*a, **k):
+            seen.append(("character", a[1], k.get("layer_cuts", "absent")))
+            return real_pc(*a, **k)
+
+        def plan_whole(c, *a, **k):
+            seen.append(("whole", c, k.get("layer_cuts", "absent")))
+            return real_pw(c, *a, **k)
+        with mock.patch.object(split, "load_table", return_value=table), \
+                mock.patch.object(split, "load_marks", return_value={}), \
+                mock.patch.object(split, "plan_character", plan_character), \
+                mock.patch.object(split, "plan_whole", plan_whole), \
+                mock.patch.object(split, "load_layer_cuts", loader):
+            report = self.run_import(fake)
+        self.assertEqual(loader.call_count, 1)
+        self.assertEqual({(kind, c) for kind, c, _ in seen},
+                         {("character", 5), ("character", 8), ("whole", 1), ("whole", 2), ("whole", 6), ("whole", 9)})
+        per = report["library"]["per_character"]
+        self.assertEqual({c: per[c]["outfits"] for c in per}, self.PLANNED)
+        return report, [t for _, _, t in seen]
+
+    def test_plans_pass_layer_table(self):
+        mine = {"format": 1, "note": "a test table", "entries": {}, "kept": []}
+        report, tables = self.spied(mock.Mock(return_value=mine))
+        self.assertTrue(tables)
+        for t in tables:
+            self.assertIs(t, mine)
+        self.assertNotIn("hair layer table unusable", self.out.getvalue())
+
+    def bad_table(self, exc, reason):
+        report, tables = self.spied(mock.Mock(side_effect=exc))
+        self.assertEqual(tables, [split.EMPTY_LAYER_CUTS] * len(tables))
+        self.assertEqual(split.EMPTY_LAYER_CUTS, {"format": 1, "entries": {}, "kept": []})
+        line = "hair layer table unusable (%s): no hair layer rows cut" % reason
+        self.assertEqual(self.out.getvalue().count(line), 1, self.out.getvalue())
+
+    def test_plans_bad_layer_table_no_cuts(self):
+        self.bad_table(ValueError("synthetic bad table"), "synthetic bad table")
+
+    def test_plans_missing_layer_table_no_cuts(self):
+        self.bad_table(OSError("synthetic missing table"), "synthetic missing table")
+
+
 # ------------------------------------------------------------------------------------------- end to end, cli
 class EndToEndTests(RunCase):
     def test_end_to_end_with_fake_worker(self):

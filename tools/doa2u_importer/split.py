@@ -164,16 +164,52 @@ def _cut(cat, objects, rows, keep, drop_twist, keep_records):
         raise ValueError("cut ran off the data (%s)" % e)
 
 
-def body_cat(cat, head_objects, head_rows, keep_records=None):
+def _check_layer_rows(cat, drop_rows):
+    """Every listed hair layer row is a tag-3 row on bone 1 of this cat's directory (fix 2 P4/R14); else ValueError
+    starting "hair layer row"."""
+    if not drop_rows:
+        return
+    try:
+        rows = heads.read_cat(cat)["rows"]
+    except (struct.error, IndexError) as e:
+        raise ValueError("cut ran off the data (%s)" % e)
+    for i in drop_rows:
+        if not 0 <= i < len(rows):
+            raise ValueError("hair layer row %d is outside the directory (%d rows)" % (i, len(rows)))
+        r = rows[i]
+        if r["tag"] != 3 or r["bone"] != 1:
+            raise ValueError("hair layer row %d is a tag-%d row on bone %s, not a tag-3 row on bone 1"
+                             % (i, r["tag"], r["bone"]))
+
+
+def body_cat(cat, head_objects, head_rows, keep_records=None, drop_rows=()):
     """The body: every bind and row except the head set's; the twist setting stays. keep_records: the morph records
-    kept (None = the container untouched; the planner passes BODY_RECORDS for SHARED bodies)."""
-    return _cut(cat, head_objects, head_rows, False, False, keep_records)
+    kept (None = the container untouched; the planner passes BODY_RECORDS for SHARED bodies). drop_rows: hair layer
+    rows (data/layer_cuts.json) dropped too; each must be a tag-3 row on bone 1 (else ValueError)."""
+    _check_layer_rows(cat, drop_rows)
+    return _cut(cat, head_objects, sorted(set(head_rows) | set(drop_rows)), False, False, keep_records)
 
 
-def part_cat(cat, objects, rows, keep_records=FACE_RECORDS):
+def part_cat(cat, objects, rows, keep_records=FACE_RECORDS, drop_rows=()):
     """A part: only these objects' binds and these rows; the twist setting is dropped (census's part cut); only the
-    face morph records are kept."""
-    return _cut(cat, objects, rows, True, True, keep_records)
+    face morph records are kept. drop_rows: hair layer rows left out of the kept rows (checked as body_cat's)."""
+    _check_layer_rows(cat, drop_rows)
+    drop = set(drop_rows)
+    return _cut(cat, objects, [r for r in rows if r not in drop], True, True, keep_records)
+
+
+def whole_cat(cat, drop_rows):
+    """A whole body with the listed hair layer rows cut (fix 2 P3/P4): every bind and every other row kept, no twist
+    drop, the morph container untouched. No rows: the cat as it is. A listed row that is not a tag-3 row on bone 1 of
+    the directory: ValueError."""
+    if not drop_rows:
+        return bytes(cat)
+    _check_layer_rows(cat, drop_rows)
+    drop = set(drop_rows)
+    try:
+        return cut(bytes(cat), lambda o: True, lambda i: i not in drop, False)[0]
+    except (struct.error, IndexError) as e:
+        raise ValueError("cut ran off the data (%s)" % e)
 
 
 # ------------------------------------------------------------------------------------------------------------- eyes
@@ -236,6 +272,65 @@ def load_marks():
     return load_data("no_hair_choice.json")
 
 
+# data/layer_cuts.json (fix 2, layer_census.py builds it): {"format": 1, "entries": {asset: {route: {"cat_sha256",
+# "rows", "objects"}}}, "kept": [{"asset", "route", "row", "object", "reason"}]}; other top-level keys (note) allowed.
+LAYER_CUTS_FORMAT = 1
+EMPTY_LAYER_CUTS = {"format": 1, "entries": {}, "kept": []}
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _uint(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def check_layer_cuts(table):
+    """The table itself, or ValueError naming the first malformed field."""
+    if not isinstance(table, dict):
+        raise ValueError("layer table is not an object")
+    fmt = table.get("format")
+    if isinstance(fmt, bool) or fmt != LAYER_CUTS_FORMAT:
+        raise ValueError("layer table format %r: this importer reads format %d" % (fmt, LAYER_CUTS_FORMAT))
+    if not isinstance(table.get("entries"), dict):
+        raise ValueError("layer table: entries is not an object")
+    if not isinstance(table.get("kept"), list):
+        raise ValueError("layer table: kept is not a list")
+    for asset, routes in table["entries"].items():
+        if not isinstance(routes, dict):
+            raise ValueError("layer table entry %s: not an object of routes" % asset)
+        for route, e in routes.items():
+            if route not in ROUTES:
+                raise ValueError("layer table entry %s: route %r is not editor or pivot" % (asset, route))
+            name = "layer table entry %s (%s): " % (asset, route)
+            if not isinstance(e, dict):
+                raise ValueError(name + "not an object")
+            sha = e.get("cat_sha256")
+            if not isinstance(sha, str) or not _SHA256.match(sha):
+                raise ValueError(name + "cat_sha256 %r is not 64 lower-case hex digits" % (sha,))
+            rows, objects = e.get("rows"), e.get("objects")
+            for what, v in (("rows", rows), ("objects", objects)):
+                if not isinstance(v, list) or not all(_uint(x) for x in v):
+                    raise ValueError(name + "%s %r: not a list of non-negative ints" % (what, v))
+            if any(a >= b for a, b in zip(rows, rows[1:])):
+                raise ValueError(name + "rows %r: not ascending and unique" % (rows,))
+            if len(rows) != len(objects):
+                raise ValueError(name + "%d rows but %d objects" % (len(rows), len(objects)))
+    for n, k in enumerate(table["kept"]):
+        if not isinstance(k, dict):
+            raise ValueError("layer table kept item %d: not an object" % n)
+        for field in ("asset", "route", "reason"):
+            if not isinstance(k.get(field), str):
+                raise ValueError("layer table kept item %d: %s %r is not a string" % (n, field, k.get(field)))
+        for field in ("row", "object"):
+            if not _uint(k.get(field)):
+                raise ValueError("layer table kept item %d: %s %r is not a non-negative int" % (n, field, k.get(field)))
+    return table
+
+
+def load_layer_cuts():
+    """data/layer_cuts.json, checked (OSError, ValueError: the caller decides; Importer.plans runs on without it)."""
+    return check_layer_cuts(load_data("layer_cuts.json"))
+
+
 # ------------------------------------------------------------------------------------------------------------- plan
 def _sha1(data):
     return hashlib.sha1(data).hexdigest()
@@ -252,9 +347,11 @@ def _head_set(entry):
 
 
 class _Planner:
-    def __init__(self, table, character, recipes, marks, pivots, out_dir):
+    def __init__(self, table, character, recipes, marks, pivots, out_dir, layer_cuts=None):
         heads.check_table(table)
         self.t, self.c, self.recipes = table, character, recipes
+        self.layer_cuts = EMPTY_LAYER_CUTS if layer_cuts is None else layer_cuts
+        self.layers = {}   # (asset, route) -> frozenset of hair layer rows to cut (layer_drop's memo)
         self.out = os.path.abspath(out_dir)
         self.marked = set(int(x) for x in (marks or {}).get(str(character), []))
         self.plan = {"format": 1, "character": character, "folder": self.out, "parts": [], "outfits": [],
@@ -298,6 +395,40 @@ class _Planner:
                 self.status[key] = str(e)
         return self.status[key]
 
+    def layer_drop(self, asset, route):
+        """The hair layer rows data/layer_cuts.json lists for this recipe's conversion (fix 2 P5), memoized per (asset,
+        route): no entry -> none; an entry made from another .cat (SHA-256) -> none and ONE report line."""
+        key = (asset, route)
+        if key not in self.layers:
+            e = self.layer_cuts.get("entries", {}).get(asset, {}).get(route)
+            if e is None:
+                self.layers[key] = frozenset()
+            elif hashlib.sha256(bytes(self.recipe(asset, route)["cat"])).hexdigest() != e["cat_sha256"]:
+                self.layers[key] = frozenset()
+                self.note(None, asset, "layer", "%s (%s route): the converted .cat is not the one data/layer_cuts.json "
+                          "was made from: hair layer rows %s left in" % (asset, route, list(e["rows"])))
+            else:
+                self.layers[key] = frozenset(e["rows"])
+        return self.layers[key]
+
+    def layer_cut(self, asset, route, make):
+        """make(drop_rows) -> cut .cat, called with this recipe's hair layer rows. A layer cut that fails where the cut
+        without them succeeds never costs a costume or a row (P5): one report line, the layer rows left in from then on
+        for this (asset, route) (every cat of it holds the same rows), the cut without them returned. Returns (cat,
+        the rows dropped)."""
+        drop = self.layer_drop(asset, route)
+        if not drop:
+            return make(()), frozenset()
+        rows = sorted(drop)
+        try:
+            return make(rows), drop
+        except ValueError as e:
+            cat = make(())   # a failure here is the cut's own: the caller's fallback, as today
+            self.layers[(asset, route)] = frozenset()
+            self.note(None, asset, "layer", "%s (%s route): hair layer cut failed (%s): hair layer rows %s left in"
+                      % (asset, route, e, rows))
+            return cat, frozenset()
+
     def tpr(self, path):
         if path not in self.tpr_info:
             with open(path, "rb") as f:
@@ -336,7 +467,7 @@ class _Planner:
         if why is None:
             src = self.recipe(source, route)["cat"]
             try:
-                cat = part_cat(src, objects, rows)
+                cat, dropped = self.layer_cut(source, route, lambda d: part_cat(src, objects, rows, drop_rows=d))
             except ValueError as e:
                 why = "%s: part cut failed (%s)" % (source, e)
         if why is not None:
@@ -344,7 +475,8 @@ class _Planner:
         pattern = morph_pattern(src)   # the container was validated by part_cat
         if pattern is None or len(pattern) < 4 or "." in pattern[2:4]:
             self.note(None, source, "row", "%s: part has no face morph records (2, 3)" % source)
-        part = dict(id=pid, h=h, variant=variant, role=role, source=source, objects=list(objects), rows=list(rows))
+        part = dict(id=pid, h=h, variant=variant, role=role, source=source, objects=list(objects),
+                    rows=[r for r in rows if r not in dropped])   # the rows the part keeps (hair layer rows cut)
         part.update(self.entry(source, route, "%s.part-%s.cat" % (source, pid), cat))
         self.plan["parts"].append(part)
         self.package(source, route, None)
@@ -353,13 +485,16 @@ class _Planner:
     # ---- bodies
     def whole(self, asset):
         r = self.recipe(asset, self.body_route)
+        cat = self.layer_cut(asset, self.body_route, lambda d: whole_cat(r["cat"], d))[0]   # no rows: as it is
         body = dict(recipe=asset, cut="whole", eyes=self.eyes)
-        body.update(self.entry(asset, self.body_route, "%s.whole.cat" % asset, bytes(r["cat"])))
+        body.update(self.entry(asset, self.body_route, "%s.whole.cat" % asset, cat))
         self.package(asset, self.body_route, self.eyes)
         return body
 
     def cut_body(self, asset, objects, rows, keep_records=None):
-        cat = body_cat(self.recipe(asset, self.body_route)["cat"], objects, rows, keep_records)
+        src = self.recipe(asset, self.body_route)["cat"]
+        cat = self.layer_cut(asset, self.body_route,
+                             lambda d: body_cat(src, objects, rows, keep_records, drop_rows=d))[0]
         body = dict(recipe=asset, cut="body", eyes=self.eyes)
         body.update(self.entry(asset, self.body_route, "%s.body.cat" % asset, cat))
         self.package(asset, self.body_route, self.eyes)
@@ -539,13 +674,13 @@ class _Planner:
                                          "fallback": None})
 
 
-def plan_character(table, character, recipes, marks, pivots=None, *, out_dir):
+def plan_character(table, character, recipes, marks, pivots=None, *, out_dir, layer_cuts=None):
     """(plan, blobs): the JSON-able plan of one character (ledger Q12b.6 + s5_check S4) and the bytes of every file it
     names (cut .cat files, the eyes file) keyed by their absolute path in out_dir (plan['folder']); every path in the
     plan is absolute (review M2). recipes: {(asset, route): {'tpr': runtime .tpr path, 'cat': runtime .cat bytes,
     'files': convert.output_files()}}; marks: data/no_hair_choice.json; pivots: xbe_pivots() of this character
-    (pivot characters only)."""
-    return _Planner(table, character, recipes, marks, pivots, out_dir).run()
+    (pivot characters only); layer_cuts: load_layer_cuts()'s table (None = EMPTY_LAYER_CUTS: nothing cut)."""
+    return _Planner(table, character, recipes, marks, pivots, out_dir, layer_cuts).run()
 
 
 def editor_sources(table):
@@ -570,18 +705,19 @@ def editor_sources(table):
     return out
 
 
-def plan_whole(character, recipes, pivots=None, *, out_dir):
+def plan_whole(character, recipes, pivots=None, *, out_dir, layer_cuts=None):
     """(plan, blobs) for a character without a split (Task 13b Q13b.8, ledger Q13.3; design 5.2 "one model as today
     (head included)"): one outfit per asset that has a conversion for the body route, ordered by (cos None last, cos,
     asset), each {"cos", "U": 1, "parts": ["none"], "bodies": [the whole model], "fallback": None}; eyes, routes,
     packages and the report as plan_character makes them (_Planner). recipes as plan_character's, each value with one
     more key `cos` (the recipe's menu_costume; None for an Archive recipe). An asset converted only for the other route
-    is left out with a report line. A character of data/head_sets.json is refused: plan_character plans it."""
+    is left out with a report line. A character of data/head_sets.json is refused: plan_character plans it.
+    layer_cuts: as plan_character's (each whole body loses its recipe's listed hair layer rows)."""
     table = load_table()
     if str(character) in table.get("outfits", {}) or any(
             e.get("character") == character for e in table.get("recipes", {}).values()):
         raise ValueError("character %d is in data/head_sets.json: plan it with plan_character" % character)
-    return _Planner(table, character, recipes, {}, pivots, out_dir).whole_outfits()
+    return _Planner(table, character, recipes, {}, pivots, out_dir, layer_cuts).whole_outfits()
 
 
 def write_plan(plan, blobs, out_dir):

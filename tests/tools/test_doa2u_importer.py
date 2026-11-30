@@ -1864,7 +1864,7 @@ def poke(data, at, new):
     return out
 
 
-def rcat(body, hair, glasses=None, mpv="default"):
+def rcat(body, hair, glasses=None, mpv="default", layer=None):
     """A converted recipe's runtime .cat (Task 12b fixtures). Each value carries one property (#0869): face 0 on bone 1,
     eyes 1/2 on bones 17/21 (the eye bones a part keeps), the hair object `hair` (60+) on bone 1 (it names the
     hairstyle), one body object `body` (11-59, a new number per recipe so every body cut has its own bytes) on bone 0.
@@ -1873,9 +1873,14 @@ def rcat(body, hair, glasses=None, mpv="default"):
     through that row, as the real leo03/04/06 cats do (review M5), "bound" = also a 0x90 bind of 34.
     mpv (build_cat's): default = the five morph records, each value one property: hands (0, 1) and bust (4) on the
     recipe's own body object, the face records 2 on object 0 (the face) and 3 on 1 (the eyes); with glasses record 4
-    is absent ("XXXX.")."""
+    is absent ("XXXX.").
+    layer (fix 2 Task 3): an object number (90+) drawn only by a tag-3 row on bone 1 (the hair layer), inserted as row
+    1, BEFORE the body chain (now row 2), as the real cats hold it mid-directory: a directory truncated at the layer row
+    differs from the layer row removed. None (the default) keeps today's bytes."""
     binds = [(1, 0, 0), (17, 1, 0), (21, 2, 0), (1, hair, 0), (0, body, 0)]
     rows = [("chain", 1, hair), ("chain", 0, body)]
+    if layer is not None:
+        rows.insert(1, ("rigid", layer, 1))
     if glasses:
         if glasses == "bound":
             binds.append((1, 34, 0))
@@ -1901,12 +1906,12 @@ class PlanWorld:
         self.recipes = {}
 
     def add(self, asset, hair=60, cos=1, route=None, cat=None, tpr=None, classes=None, verdict="SHARED", knock=None,
-            table_cat=None, glasses=False):
+            table_cat=None, glasses=False, layer=None):
         """One converted recipe; the table entry is made from `table_cat` (default: the cat itself), so a different
-        table_cat makes heads.apply() answer 'own-head'."""
+        table_cat makes heads.apply() answer 'own-head'. layer: rcat's (a hair layer row at index 1)."""
         route = route or ("pivot" if self.c in split.PIVOT_CHARACTERS else "editor")
         self.n += 1
-        data = cat if cat is not None else rcat(self.n, hair, glasses)
+        data = cat if cat is not None else rcat(self.n, hair, glasses, layer=layer)
         tpr_path = os.path.join(self.tmp, "%s-%s.tpr" % (asset, route))
         with open(tpr_path, "wb") as f:
             f.write(tpr if tpr is not None else ("tpr %s %s" % (asset, route)).encode())
@@ -1935,10 +1940,11 @@ class PlanWorld:
             "verdict": verdict, "slots": {str(s): a for s, a in slots.items()},
             "underwear": [{"body": g[0], "recipes": list(g[1])} for g in groups]}
 
-    def hair(self, h, source, outfits, hair, variant=None):
+    def hair(self, h, source, outfits, hair, variant=None, rows=None):
+        """rows: the part's head-set rows (default [0]; fix 2 Task 3 passes [0, 1] so the part keeps a layer row)."""
         self.table["hairstyles"][str(self.c)].append({"h": h, "variant": variant, "source": source, "outfits": outfits,
                                                       "recipes": [source], "objects": sorted([0, 1, 2, hair]),
-                                                      "rows": [0]})
+                                                      "rows": [0] if rows is None else list(rows)})
 
     def standard(self, broken=()):
         """Hairstyles h0 = k00 (also outfit 1's body: one package), h1 = k20, h2 = k40, h1 fitted variant 1 = k22 for
@@ -1975,9 +1981,11 @@ class PlanWorld:
             if group is not None:
                 self.add(asset, 60, cos=i + 1, route="editor", cat=data, knock=knock, verdict="LEON")
 
-    def plan(self, marks=None, pivots=None):
+    def plan(self, marks=None, pivots=None, layer_cuts=None):
+        """layer_cuts: passed only when given, so every older call is the call it always was."""
+        kw = {} if layer_cuts is None else {"layer_cuts": layer_cuts}
         return split.plan_character(self.table, self.c, self.recipes, marks or {}, pivots=pivots,
-                                    out_dir=os.path.join(self.tmp, "out"))
+                                    out_dir=os.path.join(self.tmp, "out"), **kw)
 
 
 def outfit_of(plan, cos):
@@ -2592,6 +2600,305 @@ class PlanWholeTests(TempCase):
             with self.assertRaisesRegex(ValueError, r"\Acharacter %d is in data/head_sets.json: plan it with "
                                                     r"plan_character\Z" % c):
                 split.plan_whole(c, rec, out_dir=os.path.join(self.tmp, "o%d" % c))
+
+
+# ------------------------------------------------------------------------------------------ fix 2 Task 3: layer cuts
+LAYER_OBJ = 90   # the hair layer object rcat(layer=) draws by a tag-3 row on bone 1 (row 1); no other value uses 90
+
+
+def layer_table(*entries):
+    """A format-1 layer table from (asset, route, cat, rows[, sha256]): the cat's own sha unless one is given."""
+    t = {"format": 1, "entries": {}, "kept": []}
+    for e in entries:
+        asset, route, cat, rows = e[:4]
+        t["entries"].setdefault(asset, {})[route] = {"cat_sha256": e[4] if len(e) > 4 else sha256(cat),
+                                                     "rows": list(rows), "objects": [LAYER_OBJ] * len(rows)}
+    return t
+
+
+def dir_span(cat):
+    """[start, end) of the cat's directory (its rows and the terminator): the only span a layer cut may change."""
+    c = heads.read_cat(cat)
+    return c["directory"], c["directory"] + 8 * (len(c["rows"]) + 1)
+
+
+def layer_lines(plan):
+    return [r for r in plan["report"] if r["grain"] == "layer"]
+
+
+def without_layer_lines(plan):
+    return dict(plan, report=[r for r in plan["report"] if r["grain"] != "layer"])
+
+
+class LayerCutPlanTests(TempCase):
+    """fix 2 Task 3 (P5): the planner cuts the hair layer rows data/layer_cuts.json lists, per (asset, route) of the
+    recipe each cat comes from."""
+
+    def test_layer_cut_part(self):
+        w = PlanWorld(self.tmp, 5)
+        k00 = w.add("k00", 60, layer=LAYER_OBJ)
+        k20 = w.add("k20", 61, layer=LAYER_OBJ)
+        w.outfit(1, {0: "k00"}, [("k00", ["k00"])])
+        w.hair(0, "k00", [1], 60, rows=[0, 1])
+        w.hair(1, "k20", [1], 61, rows=[0, 1])
+        today, today_blobs = w.plan()
+        plan, blobs = w.plan(layer_cuts=layer_table(("k20", "editor", k20, [1])))
+        parts, tparts = {p["id"]: p for p in plan["parts"]}, {p["id"]: p for p in today["parts"]}
+        objs = [0, 1, 2, 61]
+        before = split.part_cat(k20, objs, [0, 1])
+        self.assertIn(LAYER_OBJ, [r["object"] for r in heads.read_cat(before)["rows"]])   # control: today keeps it
+        self.assertEqual(today_blobs[tparts["h1"]["cat"]], before)
+        after = blobs[parts["h1"]["cat"]]
+        self.assertNotIn(LAYER_OBJ, [r["object"] for r in heads.read_cat(after)["rows"]])
+        self.assertEqual(parts["h1"]["rows"], [0])
+        self.assertEqual(after, split.part_cat(k20, objs, [0]))
+        self.assertEqual(after, split.part_cat(k20, objs, [0, 1], drop_rows=[1]))
+        a, b = dir_span(k20)
+        self.assertNotEqual(after, before)
+        self.assertEqual((after[:a], after[b:]), (before[:a], before[b:]))   # only the directory span differs
+        self.assertEqual((parts["h1"]["cat_sha1"], parts["h1"]["cat_size"]), (sha1(after), len(after)))
+        # k00 (no entry): its part and body are today's
+        self.assertEqual(parts["h0"]["rows"], [0, 1])
+        self.assertEqual(blobs[parts["h0"]["cat"]], today_blobs[tparts["h0"]["cat"]])
+        self.assertEqual(outfit_of(plan, 1), outfit_of(today, 1))
+        self.assertEqual(layer_lines(plan), [])
+        self.assertEqual(plan["report"], today["report"])
+
+    def test_layer_cut_body_and_own_part(self):
+        w = PlanWorld(self.tmp, 5)
+        w.add("k00", 60)
+        w.hair(0, "k00", [1, 13], 60)
+        b1 = w.add("b1", 60, layer=LAYER_OBJ)
+        w.outfit(1, {0: "b1"}, [("b1", ["b1"])])
+        own = [0, 1, 2, 64]
+        m0 = w.add("m0", 64, cos=13, verdict="MISMATCH", layer=LAYER_OBJ,
+                   classes={"OWN HEAD": {"objects": own, "rows": [0, 1]}, "OUTFIT": {"objects": [w.n + 1], "rows": [2]}})
+        w.outfit(13, {0: "m0"}, [("m0", ["m0"])], verdict="MISMATCH")
+        today, _ = w.plan()
+        plan, blobs = w.plan(layer_cuts=layer_table(("b1", "editor", b1, [1]), ("m0", "editor", m0, [1])))
+        part = next(p for p in plan["parts"] if p["role"] == "original")
+        tpart = next(p for p in today["parts"] if p["role"] == "original")
+        self.assertEqual((tpart["rows"], part["rows"]), ([0, 1], [0]))
+        self.assertEqual(blobs[part["cat"]], split.part_cat(m0, own, [0]))
+        self.assertNotEqual(part["cat_sha1"], tpart["cat_sha1"])
+        body, tbody = outfit_of(plan, 1)["bodies"][0], outfit_of(today, 1)["bodies"][0]
+        want = split.body_cat(b1, [0, 1, 2, 60], [0, 1], keep_records=split.BODY_RECORDS)
+        self.assertEqual([r["tag"] for r in heads.read_cat(want)["rows"]], [1])   # only the body chain is left
+        self.assertEqual(blobs[body["cat"]], want)
+        self.assertEqual(blobs[body["cat"]],
+                         split.body_cat(b1, [0, 1, 2, 60], [0], keep_records=split.BODY_RECORDS, drop_rows=[1]))
+        self.assertEqual(body["cat_sha1"], sha1(want))
+        self.assertNotEqual(body["cat_sha1"], tbody["cat_sha1"])
+        # m0's body drops its own head rows [0, 1] already: the entry changes nothing there
+        self.assertEqual(outfit_of(plan, 13)["bodies"], outfit_of(today, 13)["bodies"])
+        self.assertEqual(rows_of(plan, 13), rows_of(today, 13))
+        self.assertEqual(plan["report"], today["report"])
+
+    def test_layer_cut_fallback_whole(self):
+        w = PlanWorld(self.tmp, 5)
+        w.add("k00", 60)
+        w.hair(0, "k00", [1], 60)
+        w.outfit(1, {0: "k00"}, [("k00", ["k00"])])
+        o0 = w.add("o0", 66, cos=2, layer=LAYER_OBJ, table_cat=rcat(99, 66))   # apply() 'own-head': one costume
+        w.outfit(2, {0: "o0"}, [("o0", ["o0"])])
+        today, today_blobs = w.plan()
+        plan, blobs = w.plan(layer_cuts=layer_table(("o0", "editor", o0, [1])))
+        o, to = outfit_of(plan, 2), outfit_of(today, 2)
+        self.assertEqual((o["fallback"], to["fallback"]), ("one costume", "one costume"))
+        self.assertEqual(today_blobs[to["bodies"][0]["cat"]], o0)              # today: the recipe cat as it is
+        got = blobs[o["bodies"][0]["cat"]]
+        self.assertEqual(got, split.whole_cat(o0, [1]))
+        src_rows = heads.read_cat(o0)["rows"]
+        self.assertEqual([(r["tag"], r["offset"]) for r in heads.read_cat(got)["rows"]],
+                         [(r["tag"], r["offset"]) for r in src_rows if r["index"] != 1])
+        self.assertEqual(len(src_rows), 3)              # the body chain after the layer row is kept (not truncated)
+        a, b = dir_span(o0)
+        self.assertEqual((got[:a], got[b:]), (o0[:a], o0[b:]))   # twist setting and morph container untouched
+        self.assertEqual((o["bodies"][0]["cat_sha1"], o["bodies"][0]["cat_size"]), (sha1(got), len(got)))
+        self.assertEqual(plan["report"], today["report"])
+        # plan_whole: the whole cat is cut; no entry -> byte-equal to the recipe cat (today)
+        cat = rcat(11, 60, layer=LAYER_OBJ)
+        tpr = self.write("c13/hit01-editor.tpr", b"tpr hit01 editor")
+        rec = {("hit01", "editor"): {"tpr": tpr, "cat": cat, "files": {}, "cos": 1}}
+        p1, b1 = split.plan_whole(13, rec, out_dir=os.path.join(self.tmp, "w1"),
+                                  layer_cuts=layer_table(("hit01", "editor", cat, [1])))
+        self.assertEqual(b1[p1["outfits"][0]["bodies"][0]["cat"]], split.whole_cat(cat, [1]))
+        self.assertNotEqual(split.whole_cat(cat, [1]), cat)
+        for kw in ({}, {"layer_cuts": layer_table(("hit02", "editor", cat, [1]))}, {"layer_cuts": None}):
+            p2, b2 = split.plan_whole(13, rec, out_dir=os.path.join(self.tmp, "w2"), **kw)
+            self.assertEqual(b2[p2["outfits"][0]["bodies"][0]["cat"]], cat)
+            self.assertEqual(p2["report"], [])
+
+    def test_layer_sha_mismatch_uncut_named(self):
+        w = PlanWorld(self.tmp, 5)
+        k00 = w.add("k00", 60, layer=LAYER_OBJ)
+        w.hair(0, "k00", [1], 60, rows=[0, 1])               # k00 feeds a part (h0) and a body (outfit 1)
+        w.outfit(1, {0: "k00"}, [("k00", ["k00"])])
+        today, today_blobs = w.plan()
+        self.assertIn(LAYER_OBJ, [r["object"] for r in heads.read_cat(
+            today_blobs[outfit_of(today, 1)["bodies"][0]["cat"]])["rows"]])   # control: today's body keeps it
+        plan, blobs = w.plan(layer_cuts=layer_table(("k00", "editor", k00, [1], "0" * 64)))
+        self.assertEqual(blobs, today_blobs)
+        self.assertEqual(without_layer_lines(plan), today)
+        self.assertEqual(layer_lines(plan), [{
+            "outfit": None, "recipe": "k00", "grain": "layer",
+            "reason": "k00 (editor route): the converted .cat is not the one data/layer_cuts.json was made from: "
+                      "hair layer rows [1] left in"}])
+
+    def test_layer_route_specific(self):
+        w = PlanWorld(self.tmp, 2)                              # a pivot character: bodies take the pivot route
+        k00 = w.add("k00", 60, layer=LAYER_OBJ)
+        w.add("k00", 60, route="editor", cat=k00)               # the hair part's editor-route conversion (same bytes)
+        w.hair(0, "k00", [1, 13], 60, rows=[0, 1])
+        w.outfit(1, {0: "k00"}, [("k00", ["k00"])])
+        own = [0, 1, 2, 64]
+        m0 = w.add("m0", 64, cos=13, verdict="MISMATCH", layer=LAYER_OBJ,
+                   classes={"OWN HEAD": {"objects": own, "rows": [0, 1]}, "OUTFIT": {"objects": [w.n + 1], "rows": [2]}})
+        w.outfit(13, {0: "m0"}, [("m0", ["m0"])], verdict="MISMATCH")
+        today, today_blobs = w.plan(pivots=LEON_PIVOTS)
+        tpart = next(p for p in today["parts"] if p["role"] == "hair")
+        tbody = outfit_of(today, 1)["bodies"][0]
+        self.assertEqual((tpart["route"], tbody["route"]), ("editor", "pivot"))
+        for route in ("editor", "pivot"):
+            with self.subTest(route=route):
+                plan, blobs = w.plan(pivots=LEON_PIVOTS, layer_cuts=layer_table(("k00", route, k00, [1]),
+                                                                                ("m0", "pivot", m0, [1])))
+                part = next(p for p in plan["parts"] if p["role"] == "hair")
+                body = outfit_of(plan, 1)["bodies"][0]
+                if route == "editor":
+                    self.assertEqual(part["rows"], [0])
+                    self.assertEqual(blobs[part["cat"]], split.part_cat(k00, [0, 1, 2, 60], [0]))
+                    self.assertEqual(body, tbody)
+                else:
+                    self.assertEqual(part, tpart)
+                    self.assertEqual(blobs[body["cat"]], split.body_cat(k00, [0, 1, 2, 60], [0, 1],
+                                                                        keep_records=split.BODY_RECORDS))
+                    self.assertNotEqual(body["cat_sha1"], tbody["cat_sha1"])
+                # the own-head part is cut from the body (pivot) route: it takes m0's pivot entry
+                own_part = next(p for p in plan["parts"] if p["role"] == "original")
+                self.assertEqual((own_part["route"], own_part["rows"]), ("pivot", [0]))
+                self.assertEqual(blobs[own_part["cat"]], split.part_cat(m0, own, [0]))
+                self.assertEqual(layer_lines(plan), [])
+
+    def test_check_layer_cuts_refuses(self):
+        def good():
+            return {"format": 1, "note": "extra key", "kept": [
+                        {"asset": "a00", "route": "pivot", "row": 3, "object": 4, "reason": "not an overlay"}],
+                    "entries": {"a00": {"editor": {"cat_sha256": "ab" * 32, "rows": [6, 9], "objects": [33, 33]}}}}
+        self.assertEqual(split.check_layer_cuts(good()), good())   # two rows on one object (lei24), a `note` key
+        self.assertEqual(split.check_layer_cuts(split.EMPTY_LAYER_CUTS), {"format": 1, "entries": {}, "kept": []})
+
+        def entry(t):
+            return t["entries"]["a00"]["editor"]
+        E = r"\Alayer table entry a00 \(editor\): "
+        K = r"\Alayer table kept item 0: "
+        cases = [
+            (lambda t: t.update(format=2), r"\Alayer table format 2: this importer reads format 1\Z"),
+            (lambda t: t.update(format=True), r"\Alayer table format True: this importer reads format 1\Z"),
+            (lambda t: t.pop("format"), r"\Alayer table format None: this importer reads format 1\Z"),
+            (lambda t: t.update(entries=[]), r"\Alayer table: entries is not an object\Z"),
+            (lambda t: t.update(kept={}), r"\Alayer table: kept is not a list\Z"),
+            (lambda t: t["entries"]["a00"].update(x=entry(t)), r"\Alayer table entry a00: route 'x' is not editor "
+                                                                r"or pivot\Z"),
+            (lambda t: t["entries"].update(a01=[]), r"\Alayer table entry a01: not an object of routes\Z"),
+            (lambda t: t["entries"]["a00"].update(editor=[]), E + r"not an object\Z"),
+            (lambda t: entry(t).update(objects=[33]), E + r"2 rows but 1 objects\Z"),
+            (lambda t: entry(t).update(rows=[6, "9"]), E + r"rows \[6, '9'\]: not a list of non-negative ints\Z"),
+            (lambda t: entry(t).update(rows=[6, 9.0]), E + r"rows \[6, 9\.0\]: not a list of non-negative ints\Z"),
+            (lambda t: entry(t).update(rows=[True, 9]), E + r"rows \[True, 9\]: not a list of non-negative ints\Z"),
+            (lambda t: entry(t).update(rows=[-1, 9]), E + r"rows \[-1, 9\]: not a list of non-negative ints\Z"),
+            (lambda t: entry(t).update(rows=(6, 9)), E + r"rows \(6, 9\): not a list of non-negative ints\Z"),
+            (lambda t: entry(t).update(rows=[9, 9]), E + r"rows \[9, 9\]: not ascending and unique\Z"),
+            (lambda t: entry(t).update(rows=[9, 6]), E + r"rows \[9, 6\]: not ascending and unique\Z"),
+            (lambda t: entry(t).update(objects=[33, -1]), E + r"objects \[33, -1\]: not a list of non-negative "
+                                                              r"ints\Z"),
+            (lambda t: entry(t).update(objects=[33, "33"]), E + r"objects \[33, '33'\]: not a list of non-negative "
+                                                                r"ints\Z"),
+            (lambda t: entry(t).update(cat_sha256="ab" * 31), E + r"cat_sha256 '(ab){31}' is not 64 lower-case hex "
+                                                                  r"digits\Z"),
+            (lambda t: entry(t).update(cat_sha256="AB" * 32), E + r"cat_sha256 '(AB){32}' is not 64 lower-case hex "
+                                                                  r"digits\Z"),
+            (lambda t: entry(t).update(cat_sha256="ab" * 31 + "ag"), E + r"cat_sha256 '(ab){31}ag' is not 64 "
+                                                                         r"lower-case hex digits\Z"),
+            (lambda t: entry(t).pop("cat_sha256"), E + r"cat_sha256 None is not 64 lower-case hex digits\Z"),
+            (lambda t: t["kept"].append("x"), r"\Alayer table kept item 1: not an object\Z"),
+            (lambda t: t["kept"][0].update(row=-1), K + r"row -1 is not a non-negative int\Z"),
+            (lambda t: t["kept"][0].update(object="4"), K + r"object '4' is not a non-negative int\Z"),
+            (lambda t: t["kept"][0].update(row=False), K + r"row False is not a non-negative int\Z"),
+            (lambda t: t["kept"][0].pop("reason"), K + r"reason None is not a string\Z"),
+            (lambda t: t["kept"][0].update(asset=3), K + r"asset 3 is not a string\Z"),
+            (lambda t: t["kept"][0].update(route=None), K + r"route None is not a string\Z"),
+        ]
+        for change, msg in cases:
+            t = good()
+            change(t)
+            with self.subTest(msg=msg):
+                with self.assertRaisesRegex(ValueError, msg):
+                    split.check_layer_cuts(t)
+        with self.assertRaisesRegex(ValueError, r"\Alayer table is not an object\Z"):
+            split.check_layer_cuts([])
+
+    def test_shipped_layer_table_loads(self):
+        """R12: the loader reads the real data/layer_cuts.json and the check accepts it."""
+        with open(os.path.join(PACKAGE_DIR, "data", "layer_cuts.json"), encoding="utf-8") as f:
+            raw = json.load(f)
+        t = split.load_layer_cuts()
+        self.assertEqual(t, raw)
+        self.assertIs(split.check_layer_cuts(t), t)
+        self.assertEqual(t["entries"]["kas40"]["editor"]["objects"], [31])
+        self.assertEqual(t["entries"]["kas40"]["editor"]["rows"], [6])
+        lei = t["entries"]["lei24"]["editor"]
+        self.assertEqual((len(lei["rows"]), len(set(lei["objects"]))), (2, 1))   # two rows on one object
+        self.assertIn("note", t)
+        self.assertTrue(t["kept"])
+
+    def test_whole_cat_cuts_listed_rigid_rows_only(self):
+        """R14: whole_cat drops exactly the listed rows (no twist drop, container untouched); a listed row outside the
+        directory or not a tag-3 row on bone 1 is refused, by whole_cat and by the part and body cuts alike."""
+        cat = build_cat(HEAD_CAT_BINDS, HEAD_CAT_ROWS, mpv=[3, 3, 0, 1, 3])
+        self.assertEqual(split.whole_cat(cat, []), cat)
+        self.assertIs(type(split.whole_cat(bytearray(cat), [])), bytes)
+        got = split.whole_cat(cat, [2])
+        self.assertEqual(got, split.cut(cat, lambda o: True, lambda i: i != 2, False)[0])
+        src_rows = heads.read_cat(cat)["rows"]
+        self.assertEqual([(r["tag"], r["offset"]) for r in heads.read_cat(got)["rows"]],
+                         [(r["tag"], r["offset"]) for r in src_rows if r["index"] != 2])
+        self.assertEqual(len(heads.read_cat(got)["rows"]), 6)
+        a, b = dir_span(cat)
+        self.assertEqual((got[:a], got[b:]), (cat[:a], cat[b:]))
+        self.assertEqual(split.morph_pattern(got), "XXXXX")
+        self.assertIn(0x300, heads.read_cat(got)["settings"])
+        head, hrows = [0, 1, 2, 31, 35], [0, 4]
+        self.assertEqual(split.part_cat(cat, head, hrows + [2], drop_rows=[2]), split.part_cat(cat, head, hrows))
+        self.assertEqual(split.body_cat(cat, head, hrows, drop_rows=[2]), split.body_cat(cat, head, hrows + [2]))
+        for bad, msg in (([3], r"\Ahair layer row 3 is a tag-3 row on bone 2, not a tag-3 row on bone 1\Z"),
+                         ([0], r"\Ahair layer row 0 is a tag-1 row on bone 1, not a tag-3 row on bone 1\Z"),
+                         ([2, 7], r"\Ahair layer row 7 is outside the directory \(7 rows\)\Z"),
+                         ([-1], r"\Ahair layer row -1 is outside the directory \(7 rows\)\Z")):
+            with self.subTest(bad=bad):
+                for fn in (lambda: split.whole_cat(cat, bad), lambda: split.part_cat(cat, head, hrows, drop_rows=bad),
+                           lambda: split.body_cat(cat, head, hrows, drop_rows=bad)):
+                    with self.assertRaisesRegex(ValueError, msg):
+                        fn()
+
+    def test_layer_cut_failure_keeps_costume(self):
+        w = PlanWorld(self.tmp, 5)
+        k00 = w.add("k00", 60, layer=LAYER_OBJ)
+        w.hair(0, "k00", [1], 60, rows=[0, 1])               # k00 feeds a part (h0) and a body (outfit 1)
+        w.outfit(1, {0: "k00"}, [("k00", ["k00"])])
+        o0 = w.add("o0", 66, cos=2, layer=LAYER_OBJ, table_cat=rcat(99, 66))   # one costume: a whole body
+        w.outfit(2, {0: "o0"}, [("o0", ["o0"])])
+        today, today_blobs = w.plan()
+        for bad, why in (([0], "hair layer row 0 is a tag-1 row on bone 1, not a tag-3 row on bone 1"),
+                         ([1, 9], "hair layer row 9 is outside the directory (3 rows)")):
+            with self.subTest(bad=bad):
+                plan, blobs = w.plan(layer_cuts=layer_table(("k00", "editor", k00, bad), ("o0", "editor", o0, bad)))
+                self.assertEqual(blobs, today_blobs)                  # every cat uncut: today's bytes
+                self.assertEqual(without_layer_lines(plan), today)    # every outfit and row still offered
+                self.assertEqual(layer_lines(plan), [
+                    {"outfit": None, "recipe": a, "grain": "layer",
+                     "reason": "%s (editor route): hair layer cut failed (%s): hair layer rows %s left in"
+                               % (a, why, bad)} for a in ("k00", "o0")])
 
 
 class StdlibOnlyTest(unittest.TestCase):

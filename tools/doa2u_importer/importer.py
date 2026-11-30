@@ -507,6 +507,11 @@ class _Run:
     # 8
     def plans(self, recipes, by_character, table):
         marks = split.load_marks()
+        try:   # the only loader of data/layer_cuts.json (fix 2 P6): unusable -> today's look, never a lost costume
+            layer_cuts = split.load_layer_cuts()
+        except (OSError, ValueError) as e:
+            self.say("hair layer table unusable (%s): no hair layer rows cut" % e)
+            layer_cuts = split.EMPTY_LAYER_CUTS
         in_table = {int(c) for c in table.get("outfits", {})} | {e.get("character")
                                                                  for e in table.get("recipes", {}).values()}
         with_recipes = {s["source"]["character"] for s in recipes}
@@ -517,9 +522,10 @@ class _Run:
             try:
                 if c in in_table:
                     plan, blobs = split.plan_character(table, c, by_character.get(c, {}), marks,
-                                                       self.pivot_rows.get(c), out_dir=out)
+                                                       self.pivot_rows.get(c), out_dir=out, layer_cuts=layer_cuts)
                 else:
-                    plan, blobs = split.plan_whole(c, by_character[c], self.pivot_rows.get(c), out_dir=out)
+                    plan, blobs = split.plan_whole(c, by_character[c], self.pivot_rows.get(c), out_dir=out,
+                                                   layer_cuts=layer_cuts)
             except ValueError as e:
                 self.plan_failures.append({"character": c, "reason": str(e)})
                 self.say("character %d: not planned (%s)" % (c, e))
