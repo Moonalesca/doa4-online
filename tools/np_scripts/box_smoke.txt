@@ -1,0 +1,9 @@
+# Pad boxes smoke (PB20): boot -> title -> Start, on an empty user data folder, so the save-setup message box
+# ("Select a Device") opens; the box is then answered by DOA4_TEST_BOX's presses (counted from the box's first drawn
+# frame), not by this script. Lines copied from single.txt lines 4-7 (up to and including its Start at the title).
+# Run with --headless=false (the box must draw) and np_run's --show-noactivate; the run's end is set by np_run's
+# --quit / --timeout.
+connect 0 1
+1500 -
+shot
+6 START

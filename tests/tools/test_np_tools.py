@@ -2509,6 +2509,50 @@ def test_hidden_launch(root):
     check(shown != got, "np_run: the startup note differs between a hidden and a shown launch (it is a measurement)")
 
 
+SW_SHOWNOACTIVATE = 4  # WinUser.h; the pad-box smoke's window must draw (a minimized game draws no ImGui frame), never activated
+
+
+def test_show_noactivate(root):
+    # Pad boxes PB20: --show-noactivate starts the game shown without activation (STARTF_USESHOWWINDOW + SW_SHOWNOACTIVATE),
+    # and cannot be given with --show-window (one window state per run: argparse's usage error, exit 2, nothing started).
+    mod = load("np_run")
+    parser = getattr(mod, "build_parser", None)
+    check(parser is not None, "np_run has build_parser() (the parser main uses)")
+    base = ["record", "n", "--userdata", "u", "--runs", "r"]
+    if parser is not None:
+        a = parser().parse_args(base + ["--show-noactivate"])
+        check(getattr(a, "show_noactivate", None) is True and a.show_window is False,
+              f"np_run --show-noactivate parses to show_noactivate True, show_window False: {vars(a)}")
+        a = parser().parse_args(base)
+        check(getattr(a, "show_noactivate", None) is False, f"np_run: show_noactivate is False by default: {vars(a)}")
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                parser().parse_args(base + ["--show-window", "--show-noactivate"])
+            code = None
+        except SystemExit as e:
+            code = e.code
+        check(code == 2 and "not allowed with argument" in err.getvalue(),
+              f"np_run --show-window with --show-noactivate is a usage error: exit {code} {err.getvalue()!r}")
+    # end to end: what the started process itself reads from GetStartupInfoW
+    ud, runs = make_userdata(root), os.path.join(root, "runs")
+
+    def np_run(name, *extra):
+        p = subprocess.run([sys.executable, "-I", os.path.join(TOOLS, "np_run.py"), "record", name, "--script", SCRIPT,
+                            "--userdata", ud, "--runs", runs, "--exe", FAKE_EXE, "--timeout", "60", *extra],
+                           capture_output=True, text=True, env=stand_in_env(FAKE_STARTUP_NOTE="1"), timeout=120)
+        return p.returncode, p.stdout + p.stderr
+    code, out = np_run("noact", "--show-noactivate")
+    got = startup_note(runs, "noact")
+    check(code == 0 and got is not None and got[0] == SW_SHOWNOACTIVATE and got[1] & STARTF_USESHOWWINDOW,
+          f"np_run --show-noactivate starts the game with wShowWindow 4 and STARTF_USESHOWWINDOW: exit {code} {got}\n{out}")
+    code, out = np_run("both", "--show-window", "--show-noactivate")
+    # "not allowed with argument" is argparse's mutually-exclusive message: an np_run without the flag also exits 2 (an
+    # unrecognized argument), so the exit code alone cannot tell the group from a missing flag
+    check(code == 2 and "not allowed with argument" in out and not os.path.exists(os.path.join(runs, "both")),
+          f"np_run --show-window --show-noactivate: exit 2, the exclusive-group message and no run folder: exit {code}\n{out}")
+
+
 def test_selftest_rule(root):
     # M2 of Task 1's review: a run whose game.log lacks the dot-product self-test line, or reports OFF, is not a good run.
     mod = load("np_run")

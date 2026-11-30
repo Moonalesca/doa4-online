@@ -78,6 +78,7 @@
 #include "doa4_net_overlay.h"
 #include "doa4_online_view.h"
 #include "doa4_pad_menu.h"
+#include "doa4_pad_box.h"
 #include "doa4_photo_hook.h"
 #include "doa4_photo_notice.h"
 #include "doa4_photo_service.h"
@@ -1864,6 +1865,18 @@ class DeadOrAlive4App : public rex::ReXApp {
 #endif
     }
     REXLOG_INFO("[doa4][LIFE] OnPreLaunchModule: about to spawn main guest thread");
+    // Pad boxes (R13): DOA4_TEST_BOX's presses, parsed in SetUpTestSwitches, reach the InputSystem now (it exists here,
+    // and no guest thread runs yet). Test dir only (SetUpTestSwitches returns before the parse without one).
+    if (test_box_presses_) {
+      if (rex::input::InputSystem* input = Input()) {
+        const size_t n = test_box_presses_->size();
+        input->SetTestBoxPresses(std::move(*test_box_presses_));
+        REXLOG_INFO("[doa4][TEST] DOA4_TEST_BOX: {} presses", n);
+      } else {
+        REXLOG_INFO("[doa4][TEST] DOA4_TEST_BOX not applied: no input system");
+      }
+      test_box_presses_.reset();  // handed over (or not applicable) once; a relaunch does not re-apply
+    }
     // The latency trace (DOA4_LAG_TRACE=1, doa4_lagtrace.h): on before the guest's first VdSwap.
     doa4::lagtrace::Start(rex::filesystem::GetExecutableFolder());
   }
@@ -1990,8 +2003,21 @@ class DeadOrAlive4App : public rex::ReXApp {
                 running_scale_, rex::cvar::Query<bool>("fullscreen"),
                 rex::cvar::Query<std::string>("swap_post_effect"),
                 rex::cvar::Query<int32_t>("anisotropic_override"));
+    // Pad boxes (spec 6.4, Review Focus 5): while a XAM message box is open and the menu is closed, Escape / Return on
+    // this bind belong to the box (ImGui sees every key first, PB1), so the bind stands down instead of opening the menu
+    // over it. With the menu open, the key still closes it. The key test reads the bind's current key with the SDK's
+    // own parse (ProcessKeyEvent's); the Guide button and the keyboard Guide key are unchanged.
     rex::ui::RegisterBind("bind_doa4_menu", "Escape", "Toggle DOA4 menu",
-                          PortBind("bind_doa4_menu", [this] { ToggleMenu(); }));
+                          PortBind("bind_doa4_menu", [this] {
+      const rex::ui::VirtualKey key = rex::ui::ParseVirtualKey(
+          rex::cvar::Query<std::string>(doa4::hotkeys::kHotkeys[doa4::hotkeys::kMenu].cvar));
+      const bool escape_or_return = key == rex::ui::VirtualKey::kEscape || key == rex::ui::VirtualKey::kReturn;
+      if (doa4::pad_box::MenuKeyStandsDown(rex::kernel::xam::xeXamIsUIActive(), menu_ != nullptr, escape_or_return)) {
+        REXLOG_INFO("[doa4][UI] menu key stood down: a message box is open");
+        return;
+      }
+      ToggleMenu();
+    }));
     // Hotkeys Task 4 (spec Part 2): fullscreen <-> windowed, through the function the Game tab's display radios call.
     // Bind callbacks run on the UI thread (the SDK's ReXApp::OnKeyDown -> ProcessKeyEvent); the window calls are deferred.
     rex::ui::RegisterBind("bind_doa4_fullscreen", "F11", "Toggle fullscreen / windowed",
@@ -2136,6 +2162,14 @@ class DeadOrAlive4App : public rex::ReXApp {
       } else {
         REXLOG_INFO("[doa4][TEST] DOA4_TEST_GUIDE ignored: {}", t);
       }
+    }
+    // Pad boxes (PB14, ruling R13): presses the XAM message boxes add to the pad slot they read, from each box's first
+    // drawn frame. Parsed here; this runs in SetupPresentation, before the runtime (and its InputSystem) exists, so the
+    // presses are kept in test_box_presses_ and handed to the InputSystem in OnPreLaunchModule (UI thread, runtime built,
+    // before the guest thread starts, so before any box can open).
+    if (const char* t = std::getenv("DOA4_TEST_BOX"); t && *t) {
+      test_box_presses_ = rex::input::box::ParseTestPresses(t);
+      if (!test_box_presses_) REXLOG_INFO("[doa4][TEST] DOA4_TEST_BOX ignored: {}", t);
     }
     if (const char* t = std::getenv("DOA4_TEST_HOTKEY"); t && *t) {
       const std::optional<std::vector<doa4::hotkeys::HotkeyPress>> presses = doa4::hotkeys::ParseTestHotkey(t);
@@ -2701,6 +2735,19 @@ class DeadOrAlive4App : public rex::ReXApp {
     return user_index < 4 && close_hold_flags_[user_index].load(std::memory_order_acquire);
   }
 
+  // Pad boxes (spec 3): B / Esc does nothing on the save-setup boxes (Select a Device, Sign In: the player picks a button);
+  // every other box keeps the SDK default. Guest thread (any thread): reads only the title it is given.
+  rex::input::box::BackAnswer OnMessageBoxBack(const rex::input::box::BoxInfo& info) override {
+    return doa4::pad_box::IsSaveSetupTitle(info.title) ? rex::input::box::BackAnswer::Nothing()
+                                                       : rex::input::box::BackAnswer::Default();
+  }
+
+  // Pad boxes (PB17, PB18): the Esc menu or a setup screen is over the XAM boxes, so they wait for it. Any thread: reads
+  // only the atomics.
+  bool OnAppMenuOpen() override {
+    return menu_open_.load(std::memory_order_acquire) || setup_open_.load(std::memory_order_acquire);
+  }
+
   void ToggleDiagOverlay(rex::ui::ImGuiDrawer* drawer) {
     if (diag_overlay_) {
       diag_overlay_.reset();
@@ -2900,6 +2947,9 @@ class DeadOrAlive4App : public rex::ReXApp {
   // the session thread, and the two line counts, which only ReadLocalPad (the session thread) touches.
   static constexpr uint16_t kTestGuideBits = 0x0C00;  // HK39
   std::optional<doa4::pad_menu::TestGuideSchedule> test_guide_;
+  // DOA4_TEST_BOX's parsed presses (R13), from SetUpTestSwitches until OnPreLaunchModule hands them to the InputSystem.
+  // UI thread only.
+  std::optional<std::vector<rex::input::box::TestPress>> test_box_presses_;
   struct TestHotkeyPress {
     doa4::hotkeys::HotkeyPress press;
     bool done = false;

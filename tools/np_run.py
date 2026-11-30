@@ -14,7 +14,8 @@ Options: --exe, --game (default GAME_DIR: <DOA4_ROOT>/xex/DOA4), --userdata (the
 before any of its threads runs, then resumed; only the run's own process; command.txt ends with
 "affinity MASK"),
 --show-window (the game is started with the window state it asks for; by default it is started minimized without
-taking the focus: STARTF_USESHOWWINDOW + SW_SHOWMINNOACTIVE, so a run never pops a window in front of the user).
+taking the focus: STARTF_USESHOWWINDOW + SW_SHOWMINNOACTIVE, so a run never pops a window in front of the user),
+--show-noactivate (shown but never activated: SW_SHOWNOACTIVATE, for a run whose window must draw; not with --show-window).
 The game's environment gets SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT=0x0000/0x0000 (SDL opens no real controller)
 unless the caller set that variable; command.txt lists it with the DOA4_ variables.
 A run whose game.log lacks the dot-product self-test line "[doa4][LIFE] dot products: canonical NaN on" (or reports OFF)
@@ -70,16 +71,26 @@ SELFTEST_PREFIX = "[doa4][LIFE] dot products: canonical NaN "
 
 # Hidden launch (ledger ruling 2026-10-30): a game started by a tool never takes the foreground.
 STARTF_USESHOWWINDOW = 0x00000001
+SW_SHOWNOACTIVATE = 4
 SW_SHOWMINNOACTIVE = 7
 
 
-def hidden_startupinfo():
-    """A STARTUPINFO that starts the process's first window minimized and without activation (the game's window is
-    created by the process itself, which honours wShowWindow for its first ShowWindow call)."""
+def hidden_startupinfo(show=SW_SHOWMINNOACTIVE):
+    """A STARTUPINFO that starts the process's first window with `show` (by default minimized without activation; the
+    game's window is created by the process itself, which honours wShowWindow for its first ShowWindow call)."""
     si = subprocess.STARTUPINFO()
     si.dwFlags |= STARTF_USESHOWWINDOW
-    si.wShowWindow = SW_SHOWMINNOACTIVE
+    si.wShowWindow = show
     return si
+
+
+def launch_startupinfo(a):
+    """The STARTUPINFO for the parsed arguments `a`: None with --show-window (the window state the game asks for),
+    SW_SHOWNOACTIVATE with --show-noactivate (shown, never activated: a window that must draw, e.g. the message-box smoke,
+    since a minimized game draws no ImGui frame), else SW_SHOWMINNOACTIVE."""
+    if a.show_window:
+        return None
+    return hidden_startupinfo(SW_SHOWNOACTIVATE if a.show_noactivate else SW_SHOWMINNOACTIVE)
 
 
 # The tag of the SDK's two lazy-pool WARN lines (sdk-np1 7c52ae8: object_table.cpp FindFreeSlot "an ordinary object took slot N
@@ -211,7 +222,8 @@ def limit_cpus(process, mask):
     return job
 
 
-def main():
+def build_parser():
+    """The command line's parser (main's; the tests parse with it too)."""
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["record", "replay"])
     ap.add_argument("name")
@@ -233,8 +245,15 @@ def main():
     ap.add_argument("--arg", action="append", default=[], help="extra game argument, e.g. --arg=--headless=true")
     ap.add_argument("--timeout", type=float, default=900)
     ap.add_argument("--affinity", help="logical CPU mask, e.g. 0x3 (two logical CPUs)")
-    ap.add_argument("--show-window", action="store_true", help="do not start the game minimized without activation")
-    a = ap.parse_args()
+    shown = ap.add_mutually_exclusive_group()
+    shown.add_argument("--show-window", action="store_true", help="do not start the game minimized without activation")
+    shown.add_argument("--show-noactivate", action="store_true",
+                       help="start the game shown but never activated (SW_SHOWNOACTIVATE), not minimized")
+    return ap
+
+
+def main():
+    a = build_parser().parse_args()
     affinity = None
     if a.affinity:
         try:
@@ -285,7 +304,7 @@ def main():
     t0 = time.time()
     flags = 0x00000004 if a.affinity else 0  # CREATE_SUSPENDED: limit the CPUs before any thread runs
     p = subprocess.Popen(args, env=env, cwd=os.path.dirname(a.exe), creationflags=flags,
-                         startupinfo=None if a.show_window else hidden_startupinfo(),
+                         startupinfo=launch_startupinfo(a),
                          stdout=open(os.path.join(run, "stdout.txt"), "w"), stderr=subprocess.STDOUT)
     if a.affinity:
         try:

@@ -53,6 +53,7 @@
   now slows with it instead of breaking into short gaps and pops; in a slow match it plays a little lower in pitch.
   At full speed nothing changes. Each player chooses for their own PC: Esc menu > Game, under Volume, **Slow the
   sound with the game (online)** (on by default).
+- Message boxes (save device, sign in, yes/no) answer to the player's pad, Enter and Esc; the mouse still works.
 
 ### Fixed
 - **The Esc menu stays inside the game window.** A long message on the Online tab made the menu wider than the game
