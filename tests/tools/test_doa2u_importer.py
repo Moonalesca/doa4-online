@@ -1086,6 +1086,61 @@ class ConvertTests(TempCase):
         with self.assertRaisesRegex(ImportRefused, "needs pivot_command when worker_command is given"):
             self.run_convert([recipe("leo03", 8, "leo00")], cache_dir=os.path.join(self.tmp, "c_wc2"), route="pivot")
 
+    def test_listed_job_command(self):
+        """Fix 2b P6: with alternate_command given, a listed editor job runs alternate_command(python, worker_py,
+        "editor"), a listed pivot job (..., "pivot"); both keep route editor / pivot; unlisted jobs run their route's
+        command. With no command given (production), a listed job runs default_alternate_command = [python, -B,
+        ALT_WORKER, --alt-base, <route>]. A caller's worker_command without alternate_command keeps its own command for a
+        listed job (a fake has no alternate mode)."""
+        def marker(name):
+            return lambda python, worker_py: [sys.executable, "-B", "-X", "d2u_route=" + name, FAKE_WORKER]
+        bases = []
+
+        def alt(python, worker_py, base):
+            bases.append((os.path.normcase(python), os.path.normcase(worker_py), base))
+            return [sys.executable, "-B", "-X", "d2u_alt=" + base, FAKE_WORKER]
+
+        def ran():
+            return {r["asset"]: [a for a in r["orig_argv"] if a.startswith("d2u_")] for r in self.recs()}
+        recs = [recipe("kas04", 5, "kas01"), recipe("leo03", 8, "leo00"), recipe("gen04", 6, "gen00"),
+                recipe("hit00", 13, "hit00")]
+        listed = frozenset({"kas04", "leo03"})
+        want_routes = {"kas04": "editor", "leo03": "pivot", "gen04": "pivot", "hit00": "editor"}
+        rep = self.run_convert(recs, worker_command=marker("editor"), pivot_command=marker("pivot"),
+                               alternate_command=alt, alternate_assets=listed)
+        self.assertEqual(ran(), {"kas04": ["d2u_alt=editor"], "leo03": ["d2u_alt=pivot"], "gen04": ["d2u_route=pivot"],
+                                 "hit00": ["d2u_route=editor"]})
+        self.assertEqual({e["asset"]: e["route"] for e in rep["recipes"]}, want_routes)
+        self.assertEqual({e["asset"]: e["status"] for e in rep["recipes"]}, dict.fromkeys(want_routes, "ok"))
+        internal = os.path.join(os.path.abspath(self.engine), "_internal")
+        python, worker_py = (os.path.normcase(os.path.join(internal, *p)) for p in (("python", "python.exe"),
+                                                                                    ("worker.py",)))
+        self.assertEqual(sorted(set(bases)), [(python, worker_py, "editor"), (python, worker_py, "pivot")])
+        # production: neither command given; the default alternate command, shape pinned here
+        alt_py = os.path.join(ROOT, "tools", "doa2u_importer", "alt_worker.py")
+        self.assertEqual(self.cv.ALT_WORKER, alt_py)
+        for base in ("editor", "pivot"):
+            self.assertEqual(self.cv.default_alternate_command(self.python, self.worker_py, base),
+                             [self.python, "-B", alt_py, "--alt-base", base])
+        shutil.rmtree(self.records)
+        os.makedirs(self.records)
+        args = dict(engine_dir=self.engine, game_dir=self.game, doa2u_dir=self.doa2u, source_executable=self.xbe,
+                    env=self.env, doa4_pins=self.pins, timeout=60)
+        with mock.patch.object(self.cv, "default_worker_command", marker("editor")), \
+                mock.patch.object(self.cv, "default_pivot_command", marker("pivot")), \
+                mock.patch.object(self.cv, "default_alternate_command", alt):
+            rep = self.cv.convert(recs, cache_dir=os.path.join(self.tmp, "c_default"), alternate_assets=listed, **args)
+        self.assertEqual(ran(), {"kas04": ["d2u_alt=editor"], "leo03": ["d2u_alt=pivot"], "gen04": ["d2u_route=pivot"],
+                                 "hit00": ["d2u_route=editor"]})
+        self.assertEqual({e["asset"]: e["route"] for e in rep["recipes"]}, want_routes)
+        # a caller's worker_command alone: the listed job runs it (no marker), route editor
+        shutil.rmtree(self.records)
+        os.makedirs(self.records)
+        rep = self.run_convert([recipe("kas04", 5, "kas01")], cache_dir=os.path.join(self.tmp, "c_wc_alt"),
+                               alternate_assets=frozenset({"kas04"}))
+        self.assertEqual((ran(), self.entry(rep, "kas04")["route"]), ({"kas04": []}, "editor"))
+        self.assertEqual([r["argv"][1:2] for r in self.recs("kas04")], [["--build"]])
+
     def test_two_at_most(self):
         recs = [recipe("kas%02d" % i, 5, "kas01") for i in range(5)]
         self.assertTrue(len(recs) == 5 > 2)
@@ -3621,6 +3676,120 @@ class LayerCensusTests(TempCase):
         self.assertEqual((_sha256_of(data), library_version), self.LAYER_CUTS_PIN,
                          "data/layer_cuts.json changed: bump library_version in data/version.json and update this "
                          "pin (players must re-import to get the new cuts)")
+
+
+# ---------------------------------------- fix 2b Task 2: the alternate-binding list (data/alternate_assets.json, P5)
+class AlternateListTests(TempCase):
+    """convert.load_alternate_assets (P5: a broken list is refused by name, never read as empty), the shipped list, and
+    `layer_census.py alternates`, which makes it from the source facts."""
+
+    LIST = "the alternate-binding list"
+
+    def setUp(self):
+        super().setUp()
+        import importlib
+        self.cv = importlib.import_module("tools.doa2u_importer.convert")
+        from tools.doa2u_importer import layer_census   # here: a missing module errors this class only
+        self.lc = layer_census
+
+    def test_load_alternate_assets_refuses(self):
+        good = self.write("good/alternate_assets.json",
+                          json.dumps({"format": 1, "note": "n", "assets": ["kas00", "lei20"]}).encode())
+        got = self.cv.load_alternate_assets(good)                          # control: a good list loads
+        self.assertEqual((type(got), got), (frozenset, frozenset({"kas00", "lei20"})))
+        missing = os.path.join(self.tmp, "no-such", "alternate_assets.json")
+        with self.assertRaises(ImportRefused) as cm:
+            self.cv.load_alternate_assets(missing)
+        self.assertEqual(cm.exception.path, missing)
+        self.assertTrue(str(cm.exception).startswith("%s: %s cannot be read (" % (missing, self.LIST)),
+                        str(cm.exception))
+        shape = '%s is not {"format": 1, "note": ..., "assets": [sorted asset names]}' % self.LIST
+        not_list = '%s: "assets" is not a list of asset names' % self.LIST
+        not_sorted = '%s: "assets" is not sorted without repeats' % self.LIST
+        cases = [(b"{not json", None), (b"[]", shape),
+                 ({"format": 2, "assets": ["kas00"]}, "%s is format 2, not 1" % self.LIST),
+                 ({"assets": ["kas00"]}, "%s is format null, not 1" % self.LIST),
+                 ({"format": "1", "assets": ["kas00"]}, '%s is format "1", not 1' % self.LIST),
+                 ({"format": True, "assets": ["kas00"]}, "%s is format true, not 1" % self.LIST),
+                 ({"format": 1}, not_list), ({"format": 1, "assets": "kas00"}, not_list),
+                 ({"format": 1, "assets": ["kas00", 7]}, not_list),
+                 ({"format": 1, "assets": ["lei20", "kas00"]}, not_sorted),
+                 ({"format": 1, "assets": ["kas00", "kas00"]}, not_sorted)]
+        for i, (content, reason) in enumerate(cases):
+            with self.subTest(case=i, reason=reason):
+                data = content if isinstance(content, bytes) else json.dumps(content).encode()
+                path = self.write("bad%d/alternate_assets.json" % i, data)
+                with self.assertRaises(ImportRefused) as cm:
+                    self.cv.load_alternate_assets(path)
+                self.assertEqual(cm.exception.path, path)
+                if reason is None:
+                    self.assertTrue(str(cm.exception).startswith("%s: %s does not parse (" % (path, self.LIST)),
+                                    str(cm.exception))
+                else:
+                    self.assertEqual(str(cm.exception), "%s: %s" % (path, reason))
+
+    def test_shipped_alternate_list(self):
+        """data/alternate_assets.json as shipped, loaded the way the importer loads it (no path). Count: the
+        2026-11-30 census of np_runs/d2u2lk/fix2/t2/facts.json (np_runs/d2u2lk/fix2b/t2/facts_census.py): 175 of 252
+        source assets have a chain with an alternate; their expected_outputs pairs are 165 editor + 10 pivot (P9)."""
+        self.assertEqual(self.cv.ALTERNATE_ASSETS, os.path.join(PACKAGE_DIR, "data", "alternate_assets.json"))
+        got = self.cv.load_alternate_assets()
+        self.assertIsInstance(got, frozenset)
+        self.assertEqual(len(got), 175)
+        for asset in ("kas40", "lei20", "zac01", "ein00"):
+            self.assertIn(asset, got)
+        self.assertEqual([a for a in got if a[:3] in ("bas", "leo", "tng")], [])
+        with open(os.path.join(PACKAGE_DIR, "data", "expected_outputs.json"), encoding="utf-8") as f:
+            outputs = json.load(f)["outputs"]
+        self.assertEqual(sorted(a for a in got if a not in outputs), [])
+        pairs = [(a, r) for a in sorted(got) for r in outputs[a]]
+        self.assertEqual((sum(r == "editor" for _, r in pairs), sum(r == "pivot" for _, r in pairs)), (165, 10))
+        with open(self.cv.ALTERNATE_ASSETS, "rb") as f:
+            data = f.read().replace(bytes([13]), b"")
+        doc = json.loads(data.decode("utf-8"))
+        self.assertEqual(sorted(doc), ["assets", "format", "note"])
+        self.assertIn("layer_census.py alternates --facts", doc["note"])
+        self.assertEqual(data, (json.dumps(doc, indent=1, sort_keys=True) + "\n").encode("utf-8"))
+
+    def facts_world(self, sources):
+        facts = self.write("facts.json", json.dumps({"format": 1, "sources": sources, "converted": {}}).encode())
+        out = os.path.join(self.tmp, "out", "alternate_assets.json")
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        return facts, out
+
+    def run_alternates(self, facts, out):
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            code = self.lc.main(["alternates", "--facts", facts, "--out", out])
+        return code, printed.getvalue()
+
+    def test_alternates_subcommand(self):
+        """`layer_census.py alternates`: the sorted source assets with at least one chain row whose alt (row[5]) is not
+        None (kas40's alternate sits on its SECOND chain row); P5's file (indent 1, sorted keys, LF, a newline at the
+        end, through a temp file), which load_alternate_assets accepts."""
+        def src(chains):
+            return {"tag3": [], "bank_objects": [], "vertices": {}, "chains": chains}
+        no_alt = [1, 1, 1, 6, [-2, 31], None, 1]
+        sources = {"lei20": src([[1, 1, 1, 5, [-2, 33], [-2, 32], 2]]), "bas00": src([no_alt]),
+                   "kas40": src([no_alt, [2, 1, 1, 7, [-2, 31], [-2, 30], 2]]), "aya00": src([])}
+        facts, out = self.facts_world(sources)
+        code, printed = self.run_alternates(facts, out)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(os.listdir(os.path.dirname(out))), ["alternate_assets.json"])   # no temp left
+        with open(out, "rb") as f:
+            data = f.read()
+        doc = json.loads(data.decode("utf-8"))
+        self.assertEqual((doc["format"], doc["assets"]), (1, ["kas40", "lei20"]))
+        self.assertEqual(sorted(doc), ["assets", "format", "note"])
+        self.assertIn("layer_census.py alternates --facts", doc["note"])
+        self.assertEqual(data, (json.dumps(doc, indent=1, sort_keys=True) + "\n").encode("utf-8"))
+        self.assertEqual(self.cv.load_alternate_assets(out), frozenset({"kas40", "lei20"}))
+        self.assertIn("alternates: 2 of 4 source assets", printed)
+        # a source whose facts hold an error cannot be judged: refused by name, nothing written
+        sources["bas00"] = {"error": "synthetic read error"}
+        facts, out2 = self.facts_world(sources)[0], os.path.join(self.tmp, "out2.json")
+        with self.assertRaisesRegex(ValueError, r"\Abas00: the source facts hold an error \(synthetic read error\)"):
+            self.run_alternates(facts, out2)
+        self.assertFalse(os.path.exists(out2))
 
 
 # ------------------------------------------------- fix 2b Task 1: alt_worker writes each chain's alternate binding

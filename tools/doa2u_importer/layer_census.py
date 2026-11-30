@@ -534,6 +534,25 @@ def report(facts_doc, store, expected, note, unmapped_to_kept=False):
     return table, refusals, _report_text(table, refusals, conversions)
 
 
+ALTERNATES_FORMAT = 1
+ALTERNATES_NOTE = ("DOA2U source assets with at least one chain that has an alternate (second) mesh binding (fix 2b, "
+                   "design D3): convert.py runs only these through alt_worker.py, with their own reuse key. Made by "
+                   "layer_census.py alternates --facts %s --out data/alternate_assets.json, from the source facts of "
+                   "layer_census.py facts (engine Python). Asset names only.")
+
+
+def alternate_assets(sources):
+    """Fix 2b P5: the sorted names of the source assets (a facts file's "sources") with at least one chain row whose
+    alt (row[5]) is not None. A source whose facts hold an error cannot be judged: ValueError naming it."""
+    out = []
+    for asset, src in sorted(sources.items()):
+        if "error" in src:
+            raise ValueError("%s: the source facts hold an error (%s); no list made" % (asset, src["error"]))
+        if any(row[5] is not None for row in src["chains"]):
+            out.append(asset)
+    return out
+
+
 def _report_text(table, refusals, conversions):
     lines = ["layer census report: %d conversions, %d assets with an entry, %d rows cut, %d rows kept, %d refusals"
              % (len(conversions), len(table["entries"]),
@@ -601,7 +620,19 @@ def main(argv=None):
     r.add_argument("--unmapped-to-kept", action="store_true",
                    help="an unmapped conversion keeps its bone-1 tag-3 rows (reason 'unmapped: ...') instead of "
                         "refusing")
+    al = sub.add_parser("alternates", help="standard library: data/alternate_assets.json from a facts file (fix 2b)")
+    al.add_argument("--facts", required=True, help="the facts file `facts` wrote")
+    al.add_argument("--out", required=True, help="data/alternate_assets.json")
     a = ap.parse_args(argv)
+    if a.cmd == "alternates":
+        with open(a.facts, encoding="utf-8") as fh:
+            sources = json.load(fh)["sources"]
+        assets = alternate_assets(sources)
+        write_table({"format": ALTERNATES_FORMAT, "note": ALTERNATES_NOTE % a.facts.replace(os.sep, "/"),
+                     "assets": assets}, a.out)
+        print("alternates: %d of %d source assets have a chain with an alternate binding -> %s"
+              % (len(assets), len(sources), a.out))
+        return 0
     with open(a.expected, encoding="utf-8") as fh:
         expected = json.load(fh)
     if a.cmd == "facts":

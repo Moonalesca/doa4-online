@@ -30,7 +30,7 @@ import subprocess
 import time
 import uuid
 
-from . import ImportRefused, sources
+from . import DATA_DIR, ImportRefused, sources
 from . import reuse as _reuse
 from .split import PIVOT_CHARACTERS, ROUTES
 
@@ -55,6 +55,8 @@ DROP_ENV = ("PYTHONPATH", "PYTHONHOME", "DOA4_EDITOR_AFS_OWNER")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _BIN = re.compile(r"runtime/doa2u-[^/]+\.bin\Z")
 PIVOT_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pivot_worker.py")
+ALT_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "alt_worker.py")   # fix 2b P4
+ALTERNATE_ASSETS = os.path.join(DATA_DIR, "alternate_assets.json")                       # fix 2b P5
 _HEX64 = re.compile(r"[0-9a-fA-F]{64}\Z")
 
 
@@ -149,6 +151,45 @@ def default_pivot_command(python, worker_py):
     """The eye pivot route's prefix (Task 12b Q12b.8): our wrapper in place of the editor's bootstrap, same python and
     arguments; worker_py is unused (the wrapper finds _internal from the interpreter)."""
     return [python, "-B", PIVOT_WORKER]
+
+
+def default_alternate_command(python, worker_py, base):
+    """Fix 2b P6: the prefix of a job whose asset is on the alternate-binding list: alt_worker.py in top mode over the
+    job's route `base` ('editor' | 'pivot'; P4), same python; worker_py is unused (the wrapper finds _internal from the
+    interpreter, as pivot_worker.py does)."""
+    return [python, "-B", ALT_WORKER, "--alt-base", base]
+
+
+ALT_LIST = "the alternate-binding list"
+ALT_SHAPE = '%s is not {"format": 1, "note": ..., "assets": [sorted asset names]}' % ALT_LIST
+
+
+def load_alternate_assets(path=None):
+    """Fix 2b P5: the asset names of data/alternate_assets.json (`path`, default ALTERNATE_ASSETS) as a frozenset:
+    the assets with an alternate chain binding, which convert() runs through alt_worker.py. The file is {"format": 1,
+    "note": ..., "assets": [sorted asset names]}. A missing or unreadable file, one that does not parse, another shape
+    or format, and assets that are not a sorted list of names without repeats are ImportRefused naming the file: a
+    broken list must never read as empty (that would silently leave every hair layer stiff)."""
+    path = ALTERNATE_ASSETS if path is None else path
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        raise ImportRefused(path, "%s cannot be read (%s)" % (ALT_LIST, e))
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except ValueError as e:   # UnicodeDecodeError included
+        raise ImportRefused(path, "%s does not parse (%s)" % (ALT_LIST, e))
+    if not isinstance(value, dict):
+        raise ImportRefused(path, ALT_SHAPE)
+    if type(value.get("format")) is not int or value["format"] != 1:
+        raise ImportRefused(path, "%s is format %s, not 1" % (ALT_LIST, json.dumps(value.get("format"))))
+    assets = value.get("assets")
+    if not isinstance(assets, list) or not all(isinstance(a, str) for a in assets):
+        raise ImportRefused(path, '%s: "assets" is not a list of asset names' % ALT_LIST)
+    if assets != sorted(set(assets)):
+        raise ImportRefused(path, '%s: "assets" is not sorted without repeats' % ALT_LIST)
+    return frozenset(assets)
 
 
 def route_for(character, route=None):
@@ -470,7 +511,8 @@ def _convert_one(job):
 
 def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_executable, worker_command=None,
             expected=None, max_parallel=MAX_PARALLEL, timeout=900, env=None, doa4_pins=None, left_out=None,
-            pivot_command=None, route=None, slot_cap=MAX_PARALLEL, progress=None, reuse=None):
+            pivot_command=None, route=None, slot_cap=MAX_PARALLEL, progress=None, reuse=None,
+            alternate_assets=frozenset(), alternate_command=None):
     """Convert each recipe on its own; return the report (also written to <cache>/conversion-report.json).
 
     source_executable is check_doa2u's return value. worker_command(python, worker_py) -> argv prefix (tests put the
@@ -486,7 +528,12 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
     conversion_version, engine_hashes, input_pins): each job's key is reuse.key over its build_recipes record, its
     route and the SHA-256 of its route's command script; a verified entry is served without starting the worker
     (entry reused=True, attempts 0), every other ok conversion is stored and its attempt folder cleaned; entries then
-    carry key, reused, stored and reuse_note, and totals carry reused."""
+    carry key, reused, stored and reuse_note, and totals carry reused.
+    alternate_assets (fix 2b P6; the importer passes load_alternate_assets()): a job whose asset is in it runs
+    alternate_command(python, worker_py, <its route>) (default default_alternate_command; a caller that passes
+    worker_command or pivot_command and no alternate_command keeps its own command there, as a fake has no alternate
+    mode); its route field stays 'editor' / 'pivot', and its key's command hash is reuse.alternate_command_hash(<the
+    route's command hash>). An unlisted job's command and key are as before."""
     if not 1 <= slot_cap <= MAX_SLOTS:
         raise ImportRefused("slot_cap=%r" % (slot_cap,), "is not 1 to %d (MAX_SLOTS)" % MAX_SLOTS)
     if not 1 <= max_parallel <= slot_cap:
@@ -523,16 +570,26 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
         if route not in commands:
             raise ImportRefused("route='pivot'", "needs pivot_command when worker_command is given")
 
+    # Fix 2b P6: the command of a job whose asset is listed (alt_worker.py over its route); None keeps the route's
+    if alternate_command is not None:
+        alternate_for = alternate_command
+    elif worker_command is None and pivot_command is None:
+        alternate_for = default_alternate_command
+    else:
+        alternate_for = None
+    alternates = {r: list(alternate_for(python, worker_py, r)) for r in commands} if alternate_for is not None else {}
+
     def job_route(character):
         r = route_for(character, route)
         return r if r in commands else "editor"
     command_hashes = {}
 
-    def job_key(spec, r):
-        if r not in command_hashes:   # once per route per call: the script the route's command runs
-            command_hashes[r] = _reuse.command_hash(commands[r])
+    def job_key(spec, r, alternate):
+        if (r, alternate) not in command_hashes:   # once per (route, listed) per call; the route's script either way
+            base = _reuse.command_hash(commands[r])
+            command_hashes[(r, alternate)] = _reuse.alternate_command_hash(base) if alternate else base
         return _reuse.key(spec, r, reuse["conversion_version"], reuse["engine_hashes"], reuse["input_pins"],
-                          command_hashes[r])
+                          command_hashes[(r, alternate)])
     jobs, seen = [], set()
     for spec in recipes:
         asset = spec["source"]["asset"]
@@ -540,16 +597,15 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
             raise ImportRefused(asset, "appears twice in the recipe list")
         seen.add(asset)
         check_attempt_dir(_attempt_dir(cache, asset, 1), cache)
+        r, alternate = job_route(spec["source"]["character"]), asset in alternate_assets
         jobs.append(dict(asset=asset, character=spec["source"]["character"], target=spec["target"]["asset"],
                          spec=recipe_input(spec, source_directory=source_directory, game_dir=game_dir,
                                            source_executable=source_executable),
-                         listed=known.get((asset, job_route(spec["source"]["character"]))), cache=cache, cwd=internal,
-                         env=run_env,
-                         route=job_route(spec["source"]["character"]),
-                         command=commands[job_route(spec["source"]["character"])],
+                         listed=known.get((asset, r)), cache=cache, cwd=internal, env=run_env, route=r,
+                         command=alternates[r] if alternate and r in alternates else commands[r],
                          timeout=timeout))
         if reuse is not None:
-            jobs[-1].update(store=reuse["store"], key=job_key(spec, jobs[-1]["route"]))
+            jobs[-1].update(store=reuse["store"], key=job_key(spec, r, alternate))
     os.makedirs(cache, exist_ok=True)
 
     def run_job(job):
