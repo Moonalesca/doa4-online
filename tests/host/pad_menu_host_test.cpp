@@ -942,6 +942,78 @@ static void quit_nav_reset_clears_withholds() {
   CHECK(Same(o.feed, P(kBBit)));
 }
 
+// Final-review fix wave F1(a) (HK94): the opposite direction pressed while a jump's direction is still withheld. The
+// header's rules are per direction: the Left press on Quit Game jumps back although Right is withheld, both directions
+// are then withheld, and each withhold ends only at a Step where its own direction is up.
+static void quit_nav_opposite_press_during_withhold() {
+  QuitNav q;
+  QuitNavOut o = q.Step(Spot::kOnlineTab, false, P(kRightBit));  // set-up: the jump, Right withheld
+  CHECK(o.jump == Jump::kToQuitGame);
+  o = q.Step(Spot::kQuitGame, false, P(kRightBit | kLeftBit));  // Right still held, Left pressed: the jump back
+  CHECK(o.jump == Jump::kToOnlineTab);  // a version where a withhold blocks jumps gives kNone here
+  CHECK(!o.cancel_confirm);
+  CHECK(Same(o.feed, P(0)));  // a version with one withhold at a time (the new replaces the old) feeds Right here
+  o = q.Step(Spot::kOnlineTab, false, P(kRightBit | kLeftBit));  // both held: no press, both withheld
+  CHECK(o.jump == Jump::kNone);
+  CHECK(Same(o.feed, P(0)));
+  o = q.Step(Spot::kOnlineTab, false, P(kRightBit));  // Left up: Left's withhold ends, Right's stays
+  CHECK(o.jump == Jump::kNone);
+  CHECK(Same(o.feed, P(0)));
+  o = q.Step(Spot::kOnlineTab, false, P(kRightBit | kLeftBit));  // Left again (no jump from the tab): fed, Right not
+  CHECK(o.jump == Jump::kNone);
+  CHECK(Same(o.feed, P(kLeftBit)));  // a version where one direction's release ends both withholds feeds Right too
+  o = q.Step(Spot::kOnlineTab, false, P(0));
+  o = q.Step(Spot::kOnlineTab, false, P(kRightBit));  // both released, then Right pressed: the jump again
+  CHECK(o.jump == Jump::kToQuitGame);
+
+  QuitNav s;  // the stick holds Right, the D-pad presses Left
+  o = s.Step(Spot::kOnlineTab, false, P(0, 20000));
+  CHECK(o.jump == Jump::kToQuitGame);
+  o = s.Step(Spot::kQuitGame, false, P(kLeftBit, 20000));
+  CHECK(o.jump == Jump::kToOnlineTab);
+  CHECK(Same(o.feed, P(0, 0)));  // the stick's Right and the D-pad's Left both leave the feed
+
+  QuitNav l;  // the mirror: Right pressed on the Online tab while the jump back's Left is withheld
+  o = l.Step(Spot::kQuitGame, false, P(kLeftBit));
+  CHECK(o.jump == Jump::kToOnlineTab);
+  o = l.Step(Spot::kOnlineTab, false, P(kLeftBit | kRightBit));
+  CHECK(o.jump == Jump::kToQuitGame);
+  CHECK(Same(o.feed, P(0)));
+}
+
+// Final-review fix wave F1(b) (HK94): the withholds do not depend on confirm_open. A withhold set before the confirm
+// opens holds while it is open, ends there at a Step where its direction is up, and one still held when the confirm
+// closes holds on.
+static void quit_nav_withhold_while_confirm_open() {
+  QuitNav q;
+  QuitNavOut o = q.Step(Spot::kOnlineTab, false, P(kRightBit));  // set-up: the jump, Right withheld
+  CHECK(o.jump == Jump::kToQuitGame);
+  o = q.Step(Spot::kQuitGame, true, P(kRightBit | kABit));  // the confirm opens with Right held: withheld, A fed
+  CHECK(o.jump == Jump::kNone);
+  CHECK(!o.cancel_confirm);
+  CHECK(Same(o.feed, P(kABit)));  // a version that withholds only with the confirm closed feeds Right here
+  o = q.Step(Spot::kOther, true, P(kRightBit, 30000));  // the stick joins inside the confirm: withheld too
+  CHECK(Same(o.feed, P(0, 0)));
+  o = q.Step(Spot::kOther, true, P(0));  // Right up with the confirm open: the withhold ends
+  CHECK(Same(o.feed, P(0)));
+  o = q.Step(Spot::kOther, true, P(kRightBit));  // a fresh Right in the confirm: no jump, fed
+  CHECK(o.jump == Jump::kNone);
+  CHECK(Same(o.feed, P(kRightBit)));  // a version that ends withholds only with the confirm closed drops Right here
+
+  QuitNav l;
+  o = l.Step(Spot::kQuitGame, false, P(kLeftBit));  // set-up: the jump back, Left withheld
+  CHECK(o.jump == Jump::kToOnlineTab);
+  o = l.Step(Spot::kOther, true, P(kLeftBit | kBBit));  // in the confirm, Left held, B pressed: the cancel
+  CHECK(o.cancel_confirm);
+  CHECK(o.jump == Jump::kNone);
+  CHECK(Same(o.feed, P(0)));  // Left and B both withheld
+  o = l.Step(Spot::kOther, false, P(kLeftBit));  // the confirm closed with Left held, B up: B's withhold ends
+  CHECK(!o.cancel_confirm);
+  CHECK(Same(o.feed, P(0)));  // Left's withhold, set before the confirm, still holds
+  o = l.Step(Spot::kOther, false, P(kLeftBit | kBBit));  // a later B with the confirm closed: fed; Left still not
+  CHECK(Same(o.feed, P(kBBit)));
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);  // every FAIL line is out before any crash
   std::printf("pad_menu_host_test: start\n");
@@ -982,6 +1054,8 @@ int main() {
   quit_nav_reset_forgets_held();
   quit_nav_stick_and_dpad_are_one_key();
   quit_nav_reset_clears_withholds();
+  quit_nav_opposite_press_during_withhold();
+  quit_nav_withhold_while_confirm_open();
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

@@ -64,6 +64,11 @@
   The game now stops those wake-ups before it shuts the threads down, also in online matches, recordings and replays.
   Saves and settings were never affected. In tests, closes crashed 5 of 6 times before and 0 of 25 after (menus,
   offline and recording).
+- **Saving settings with the F4 overlay no longer breaks the settings file.** **Save to config** in the F4 overlay
+  broke the settings file when a value held a quote or a backslash (for example a custom photo folder). Such values
+  are now saved correctly. A file an earlier build already broke is not loaded at start (the game starts with default
+  settings, and the settings in that file do not come back): set what you need and press **Save to config** again to
+  write a good file, or delete `dead_or_alive_4.toml`.
 
 ## 0.3.8 (2026-11-24)
 

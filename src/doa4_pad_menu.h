@@ -78,8 +78,8 @@ bool AnyNavKeyDown(const PadSample& s);
 //   on Quit Game jumps back to the Online tab button. At most one jump per Step.
 // - A jump's direction is withheld from `feed` (the D-pad bit cleared; lx set to 0 when the stick is past the threshold
 //   that way) from the jump's Step until a Step where that direction is up.
-// - Confirm open: never a jump; a B press cancels the confirm, and B is withheld from `feed` until a Step where B is up.
-//   A B press with the confirm closed changes nothing.
+// - Confirm open: never a jump; a B press cancels the confirm, and B is withheld from `feed` until a Step where B is
+//   up. A B press with the confirm closed changes nothing.
 // - Everything else in `feed` equals the sample.
 enum class Spot { kOther, kOnlineTab, kQuitGame };  // where ImGui's highlight is after this frame's draw
 enum class Jump { kNone, kToQuitGame, kToOnlineTab };

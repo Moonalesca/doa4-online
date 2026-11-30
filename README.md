@@ -213,8 +213,8 @@ bottom) to close it. You can also open and close it with the Xbox / PS button of
 under **Controls > Hotkeys**; the other keys named below are the defaults. Your choices are saved to `dead_or_alive_4.toml` next to the exe and come back on
 the next start. The menu has five tabs: **Game**, **Controls**, **Photo**, **Extras** and **Online**.
 The red **Quit Game** button at the top right asks first ("Quit the game? Any unsaved progress will be lost."):
-**Quit** closes the game, and **Cancel** (highlighted first) goes back to the menu. While a DOA2U or DOAX2 costume import is
-running, the window also says that the import will stop and is offered again at the next start.
+**Quit** closes the game, and **Cancel** (highlighted first) goes back to the menu. While a DOA2U or DOAX2
+costume import is running, the window also says that the import will stop and is offered again at the next start.
 
 **Game**, from the top:
 - **Display mode:** Windowed, Borderless fullscreen, or Exclusive fullscreen (experimental). The note

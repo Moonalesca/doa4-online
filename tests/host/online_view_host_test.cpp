@@ -1163,9 +1163,9 @@ static void TestCodeSpaces() {
   CHECK_EQ(PastedCode("  AB", 3), "AB");                                          // stripped before the cut (not "")
 }
 
-// The Quit Game confirm's extra lines (quit-confirm plan, HK100-HK103): the online line when the session is locked, then
-// the DOA2U import line, then the DOAX2 swimsuit import line, each only when its input holds. All 8 combinations, each
-// with its expected lines written out (not computed), so a swapped order, a dropped line or a crossed input shows.
+// The Quit Game confirm's extra lines (quit-confirm plan, HK100-HK103): the online line when the session is locked,
+// then the DOA2U import line, then the DOAX2 swimsuit import line, each only when its input holds. All 8 combinations,
+// each with its expected lines written out (not computed), so a swapped order, a dropped line or a crossed input shows.
 static void TestQuitConfirmLines() {
   std::printf("-- TestQuitConfirmLines\n");
   CHECK_EQ(std::string(kQuitSessionLine), "You will leave the online session.");  // the Task 4 text, unchanged

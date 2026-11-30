@@ -675,9 +675,9 @@ class DeadOrAlive4App : public rex::ReXApp {
   // Saves the chosen folder as doa4_game_files (the file, then the cvar the
   // Game tab reads). Returns "" or the failure, which is also logged; after a
   // first-run failure the game still starts with the folder, and the setup
-  // screen opens again next time. Saved with forward slashes: the SDK's F4
-  // "Save to config" writes strings unescaped, and a backslash there would
-  // make the loader drop the whole file.
+  // screen opens again next time. Saved with forward slashes, so the toml
+  // stays readable when an older build (whose F4 "Save to config" wrote
+  // strings unescaped) saves it again, and easy to edit by hand.
   std::string SaveGameFiles(const std::filesystem::path& folder) {
     const std::string text = doa4::Utf8Generic(folder);
     const std::string error =

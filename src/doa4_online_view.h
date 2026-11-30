@@ -80,7 +80,8 @@ struct View {
 inline constexpr const char* kSuitsRestartText = "Restart the game to use the new swimsuits online.";
 inline constexpr const char* kSuitsBusyText = "The swimsuits are being imported.";
 
-// The Quit Game confirm's extra lines (quit-confirm plan, HK100-HK103), drawn under "Quit the game? ...", in this order.
+// The Quit Game confirm's extra lines (quit-confirm plan, HK100-HK103), drawn under "Quit the game? ...", in this
+// order.
 inline constexpr const char* kQuitSessionLine = "You will leave the online session.";
 inline constexpr const char* kQuitDoa2uImportLine =
     "The DOA2U costume import will stop; it is offered again at the next start.";

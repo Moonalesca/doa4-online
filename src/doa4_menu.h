@@ -304,8 +304,8 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   // inside the menu window's Begin scope after the tab bar while confirm_open_ is set. Quit closes the game; Cancel, or
   // a pad B seen as cancel_pending_, closes only the confirm and puts the highlight back on Quit Game.
   void DrawQuitConfirm();
-  // Puts the highlight on the item just submitted (Quit Game or the Online tab button) when focus_pending_ names `spot`,
-  // then clears it; the nav cursor is shown only for a focus DrivePad asked for (HK82).
+  // Puts the highlight on the item just submitted (Quit Game or the Online tab button) when focus_pending_ names
+  // `spot`, then clears it; the nav cursor is shown only for a focus DrivePad asked for (HK82).
   void ApplyPendingFocus(pad_menu::Spot spot);
 
   MenuHost host_;
@@ -318,16 +318,18 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   uint16_t drive_last_buttons_ = 0;  // the driving pad's last sample's buttons (TabStep's prev)
   bool drive_has_last_ = false;      // false until the first sample and after an unplug: no tab step from a held LB/RB
   pad_menu::ListenGuard listen_guard_;  // HK45 on every route: a pad listen's last press is never fed (fix round 1)
-  // Quit confirm plan (Refs #6). quit_nav_: the pad's way between the Online tab and Quit Game, and its B in the confirm;
-  // reset with every nav_feed_.Stop(). confirm_open_: the Quit Game button asked; the popup is open exactly when this is
-  // set (OnDraw). cancel_pending_: a pad B asked to cancel the confirm (DrivePad), done inside the popup next frame.
+  // Quit confirm plan (Refs #6). quit_nav_: the pad's way between the Online tab and Quit Game, and its B in the
+  // confirm; reset with every nav_feed_.Stop(). confirm_open_: the Quit Game button asked; the popup is open exactly
+  // when this is set (OnDraw). cancel_pending_: a pad B asked to cancel the confirm (DrivePad), done inside the popup
+  // next frame.
   // quit_game_id_ / online_tab_id_: the ImGui ids of Quit Game and the Online tab button as last drawn (0 before).
   // focus_pending_: where the next draw puts the highlight; focus_by_pad_: DrivePad asked for it (cursor shown, HK82).
   pad_menu::QuitNav quit_nav_;
   bool confirm_open_ = false;
   bool cancel_pending_ = false;
   ImGuiID quit_game_id_ = 0, online_tab_id_ = 0;
-  ImGuiID confirm_id_ = 0;  // the confirm popup's id in the menu window's ID stack (0 before the first drawn frame; HK96)
+  // the confirm popup's id in the menu window's ID stack (0 before the first drawn frame; HK96)
+  ImGuiID confirm_id_ = 0;
   std::optional<pad_menu::Spot> focus_pending_;
   bool focus_by_pad_ = false;
   int current_tab_ = 0;              // the tab the tab bar showed on the last drawn frame

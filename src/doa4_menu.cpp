@@ -485,8 +485,9 @@ void MenuDialog::DrivePad(ImGuiIO& io) {
   }
   // after a listen: not fed until a sample with no nav key down (NavFeed was stopped by the listen, or never fed)
   if (out.step) {
-    // Quit confirm plan (HK67-HK69, HK74): QuitNav sees where ImGui's highlight is after this frame's draw (reads only),
-    // takes the jump's direction and the confirm's B out of the feed; the focus and the cancel happen in the next draw.
+    // Quit confirm plan (HK67-HK69, HK74): QuitNav sees where ImGui's highlight is after this frame's draw (reads
+    // only), takes the jump's direction and the confirm's B out of the feed; the focus and the cancel happen in the
+    // next draw.
     const ImGuiID focus = ImGui::GetCurrentContext()->NavId;  // = GetFocusID(), not inlined (HK99)
     const pm::Spot spot = focus != 0 && focus == online_tab_id_  ? pm::Spot::kOnlineTab
                           : focus != 0 && focus == quit_game_id_ ? pm::Spot::kQuitGame
@@ -712,6 +713,7 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
     cancel_pending_ = false;  // a pad B is for this frame's confirm only
   }
   ImGui::End();
+  cancel_pending_ = false;  // also when Begin returned false: a pad B never goes stale across such a frame
   ImGui::PopFont();
   DrivePad(io);  // after the tab bar: the tab shown this frame is known; its events apply at the next frame (HK12)
 }
