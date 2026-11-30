@@ -178,6 +178,10 @@ static void PlanLeadRules() {
     dl::LeadPlan p = Plan(true, false, std::nullopt, dl::Mark(4), w);
     CHECK(p.frames == std::optional<int>(4) && p.source == Source::kOwnMarker && p.marked == 2);
   }
+  {  // (k) the room host's own Manual setting comes before a marker in its own wish (review round 1)
+    dl::LeadPlan p = Plan(true, true, 2, dl::Mark(5), {});
+    CHECK(p.frames == std::optional<int>(2) && p.source == Source::kHostSelf && p.marked == 1);
+  }
 }
 
 static void NeverZero() {
@@ -267,6 +271,8 @@ static void Lines() {
   CHECK(dl::ModeBitLine() == "[doa4][F1] lead: mode bit set, left");
   CHECK(dl::StartLine(true, 2) == "[doa4][F1] start: role=lead delay=2");
   CHECK(dl::StartLine(false, 4) == "[doa4][F1] start: role=joiner delay=4");
+  // R-P2: delay= always decimal, a marker value included (review round 1)
+  CHECK(dl::StartLine(true, dl::Mark(2)) == "[doa4][F1] start: role=lead delay=1177616386");
   CHECK(dl::AlertLine(dl::Mark(2)) == "[doa4][F1] ALERT: match delay 1177616386 is outside 1-10");
 }
 
