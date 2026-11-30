@@ -1887,6 +1887,44 @@ void CaseHeadChainOutputRule() {
   CHECK(HeadChainOutputSupported(0xfffe, 255, 0, 0) == true);      // object 255 is the last accepted
 }
 
+// Fix 2b review I1: pins the call inside EvaluateNativeHeadChain (main normal = descriptor +0x60, alternate = +0x64).
+// The descriptor passes the first require (count 1, bone 1, +2 = 1, +0x44 = 0, owner, index 0, binding, body); the
+// binding is the head pattern (0xfffe, object 3); the owner's physical banks (+0x38700/+0x38704) are 0, so a chain the
+// output rule accepts stops at the next require, "physical banks missing", before anything reads ctx. Each row is read
+// by its message, so it shows which require it reached. +0x60 and +0x64 get different non-zero values (0x10, 0x1234).
+std::string HeadChainError(uint32_t main_normal, uint32_t alternate) {
+  constexpr uint32_t kChain = 0x00200000, kBinding = 0x00201000, kBody = 0x00202000, kChainOwner = 0x00300000;
+  uint8_t* base = Guest();
+  Put32(kChain, 0x01010100);  // count 1, bone 1, +2 = 1, +3 = 0
+  Put32(kChain + 0x44, 0);
+  Put32(kChain + 0x4c, kBody);
+  Put32(kChain + 0x50, kBinding);
+  Put32(kChain + 0x60, main_normal);
+  Put32(kChain + 0x64, alternate);
+  Put32(kChain + 0x68, kChainOwner);
+  Put32(kChain + 0x6c, 0);
+  Put32(kBinding, 0xfffe0003);  // pattern tag 0xfffe, object 3
+  Put32(kChainOwner + 0x38700, 0);
+  Put32(kChainOwner + 0x38704, 0);
+  PPCContext ctx{};
+  try {
+    doa4::doa2u::EvaluateNativeHeadChain(ctx, base, kChain, false);
+  } catch (const std::exception& e) {
+    return e.what();
+  } catch (...) {
+    return "<non-standard exception>";
+  }
+  return "<no exception>";
+}
+
+void CaseHeadChainOutputWiring() {
+  const std::string banks = "source head-chain physical banks missing";
+  const std::string normal = "source head chain requires direct head output without an extra normal program";
+  CHECK(HeadChainError(0, 0x1234) == banks);  // a filled alternate passes the output rule
+  CHECK(HeadChainError(0x10, 0) == normal);   // a filled main normal is refused by the output rule
+  CHECK(HeadChainError(0, 0) == banks);       // control: both empty pass the output rule
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -1934,6 +1972,7 @@ const Case kCases[] = {
     {"same_model_different_eyes_refused", CaseSameModelDifferentEyesRefused},
     {"eyes_exception_caught", CaseEyesExceptionCaught},
     {"head_chain_output_rule", CaseHeadChainOutputRule},
+    {"head_chain_output_wiring", CaseHeadChainOutputWiring},
 };
 
 int RunCase(const std::string& name) {
