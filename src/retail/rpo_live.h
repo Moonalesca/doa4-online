@@ -6,7 +6,9 @@
 // - first (Task 21, R256): when rpo_costume_gate.h RetailMaxCaptured() is false (the image's costume maxima were not
 //   captured in OnPostLoadXexImage), kOffline with gate::kNoTablesText, before the identity is read: no client, no
 //   carrier, Number() 0. Task 21 also: FinishCreate / FinishJoin returning 0 call gate::OnRoomEntered, and Report of a
-//   delete, or of a non-host's leave, of the current sid calls gate::OnRoomLeft (rpo_costume_gate.h), as does
+//   delete, or of a non-host's leave, of the current sid calls gate::OnRoomLeft (rpo_costume_gate.h), and so does one of
+//   the sid that turned the gate on after the current sid moved (Task 26 I1, P6-R32: a leave only when that sid was
+//   joined, not hosted), as does
 //   UndeliveredCreate for the success it undoes (fix round 1, R259: that success never put the game in a room).
 // - loads or creates the identity file <user_data>/online/identity (rpo_identity.h). An error refuses the start
 //   (kRefusedToStart): kUnreadable and kMalformed give "DOA ONLINE cannot start: the identity file <full path> cannot
