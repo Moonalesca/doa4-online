@@ -135,7 +135,11 @@ bool RenameRetrying(const fs::path& from, const fs::path& to, std::error_code& e
   }
 }
 
-fs::path PythonPath(const fs::path& exe_folder) { return exe_folder / kFolder / PathFromUtf8(kPythonRel); }
+// make_preferred: kPythonRel's '/' become '\' on Windows, so the native string (the flow passes the same path to
+// CreateProcessW) holds no '/', which a "\\?\" exe folder would read as part of a name (T3-m1).
+fs::path PythonPath(const fs::path& exe_folder) {
+  return (exe_folder / kFolder / PathFromUtf8(kPythonRel)).make_preferred();
+}
 
 // The flow's FormatMB rule (doa4_doa2u_import_flow.cpp): ceil(bytes / 2^20), "<n> MB".
 std::string FormatMB(uint64_t bytes) {

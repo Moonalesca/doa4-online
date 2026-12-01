@@ -1,0 +1,61 @@
+// The game's side of the DOA2U importer download (importer download plan, Task 4): the pin compiled in from
+// doa2u_importer_pin.txt (CMakeLists.txt turns its seven keys into DOA4_DOA2U_PIN_* definitions, ruling P1), whether
+// this exe is a release (P2), and the real GET, SHA-256 and unpack behind GetDeps. Game target only: the host tests
+// pass their own fakes through GetDeps and never compile this file.
+
+#include <optional>
+
+#include "doa4_doa2u_importer_get.h"
+#include "doa4_doa2u_importer_unpack.h"
+#include "doa4_updater.h"
+#include "net/np_rules.h"
+
+#if !defined(DOA4_RELEASE_TAG)
+#error "doa4_doa2u_importer_game.cpp needs DOA4_RELEASE_TAG (CMakeLists.txt)"
+#endif
+
+// CMake defines all seven or none (it refuses a pin file that lacks a key).
+#if defined(DOA4_DOA2U_PIN_SHA256)
+#if !defined(DOA4_DOA2U_PIN_NAME) || !defined(DOA4_DOA2U_PIN_CONTENT_ID) || !defined(DOA4_DOA2U_PIN_ZIP_BYTES) || \
+    !defined(DOA4_DOA2U_PIN_UNPACKED_BYTES) || !defined(DOA4_DOA2U_PIN_FILES) || !defined(DOA4_DOA2U_PIN_LIBRARY_VERSION)
+#error "doa2u_importer_pin.txt: DOA4_DOA2U_PIN_SHA256 is defined without the other six pin definitions"
+#endif
+static_assert(sizeof(DOA4_DOA2U_PIN_SHA256) == 65, "doa2u_importer_pin.txt: sha256 must be 64 hex digits");
+static_assert(sizeof(DOA4_DOA2U_PIN_CONTENT_ID) == 65, "doa2u_importer_pin.txt: content_id must be 64 hex digits");
+#endif
+
+namespace doa4::doa2u_importer {
+
+std::optional<Pin> BuiltInPin() {
+#if defined(DOA4_DOA2U_PIN_SHA256)
+  Pin pin;
+  pin.name = DOA4_DOA2U_PIN_NAME;
+  pin.sha256 = DOA4_DOA2U_PIN_SHA256;
+  pin.zip_bytes = DOA4_DOA2U_PIN_ZIP_BYTES;
+  pin.unpacked_bytes = DOA4_DOA2U_PIN_UNPACKED_BYTES;
+  pin.files = DOA4_DOA2U_PIN_FILES;
+  pin.content_id = DOA4_DOA2U_PIN_CONTENT_ID;
+  pin.library_version = DOA4_DOA2U_PIN_LIBRARY_VERSION;
+  return pin;
+#else
+  return std::nullopt;  // no doa2u_importer_pin.txt at configure time: a self-built game, never downloads
+#endif
+}
+
+std::optional<Pin> GameReleasePin() {
+  if (np::rules::IsDevBuild(DOA4_RELEASE_TAG)) return std::nullopt;  // P2: a self-built exe ("dev") has no pin
+  return BuiltInPin();
+}
+
+GetDeps GameDeps() {
+  const updater::Env env = updater::GameEnv();
+  GetDeps deps;
+  deps.get = env.get;
+  deps.sha256 = updater::Sha256File;
+  deps.unpack = UnpackImporter;
+  deps.repo = env.repo;
+  deps.tag = env.current;
+  return deps;
+}
+
+}  // namespace doa4::doa2u_importer

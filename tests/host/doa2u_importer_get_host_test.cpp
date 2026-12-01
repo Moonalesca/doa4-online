@@ -438,6 +438,19 @@ static void TestPythonPathAgrees() {
   CHECK(WriteFile(exe / "doa2u" / "engine" / "python" / "python.exe", "py"));  // a neighbour path is not it
   CHECK(WriteFile(exe / "python.exe", "py"));
   CHECK(Decide(exe, std::nullopt) == Need::kMissing);
+#ifdef _WIN32
+  // T3-m1: the python path's native string holds no '/'. Seen through Decide with a "\\?\" exe folder: under that
+  // prefix Windows takes '/' as part of a name, so a path keeping kPythonRel's '/' names no file (path == above cannot
+  // see it, it ignores separator spelling).
+  Row("python_path_native_long_prefix");
+  const fs::path plain = NewExe("pypath_long", false);
+  CHECK(plain.is_absolute() && plain.native().find(L'/') == std::wstring::npos);  // the fixture itself has no '/'
+  const fs::path prefixed(L"\\\\?\\" + plain.native());
+  CHECK(Decide(prefixed, std::nullopt) == Need::kMissing);  // nothing there yet
+  CHECK(WriteFile(plain / "doa2u" / "engine" / "_internal" / "python" / "python.exe", "py"));
+  CHECK(Decide(prefixed, std::nullopt) == Need::kUse);
+  CHECK(Decide(plain, std::nullopt) == Need::kUse);
+#endif
 }
 
 static void TestDownloadNote() {

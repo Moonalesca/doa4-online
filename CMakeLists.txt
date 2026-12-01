@@ -108,6 +108,11 @@ set(DEADORALIVE4_SOURCES
     # Its screen logic and ImGui view (one-pick plan Task 5a, doa4_doa2u_import_flow.cpp, doa4_doa2u_import_view.cpp).
     src/doa4_doa2u_import_flow.cpp
     src/doa4_doa2u_import_view.cpp
+    # The importer downloaded on demand (importer download plan Tasks 1-4): the step, the unpack (miniz, doa4_miniz
+    # below) and the game's pin and deps.
+    src/doa4_doa2u_importer_get.cpp
+    src/doa4_doa2u_importer_unpack.cpp
+    src/doa4_doa2u_importer_game.cpp
     src/net/np_core.cpp
     src/net/np_trace.cpp
     src/net/np_exec.cpp
@@ -161,6 +166,40 @@ set(DOA4_NETPLAY_VERSION "0.3.9" CACHE STRING "major.minor.patch of the next rel
 target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_RELEASE_TAG="${DOA4_RELEASE_TAG}"
     DOA4_RELEASE_REPO="${DOA4_RELEASE_REPO}" DOA4_RELEASE_CHANNEL="${DOA4_RELEASE_CHANNEL}")
 
+# The DOA2U importer's pin (importer download plan, P1): when doa2u_importer_pin.txt exists, its seven key=value lines
+# become DOA4_DOA2U_PIN_* definitions (doa4_doa2u_importer_game.cpp's BuiltInPin); without the file the exe has no pin
+# and never downloads. Only the keys' presence is checked here (a trailing CR is stripped); the full grammar is
+# doa2u_asset.py --check-pin's, which the release workflow runs before building. A pin change reconfigures.
+set(DOA4_DOA2U_PIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/doa2u_importer_pin.txt")
+if(EXISTS "${DOA4_DOA2U_PIN_FILE}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${DOA4_DOA2U_PIN_FILE}")
+    set(DOA4_DOA2U_PIN_KEYS name sha256 content_id zip_bytes unpacked_bytes files library_version)
+    foreach(key IN LISTS DOA4_DOA2U_PIN_KEYS)
+        unset(DOA4_DOA2U_PIN_VALUE_${key})
+    endforeach()
+    file(STRINGS "${DOA4_DOA2U_PIN_FILE}" DOA4_DOA2U_PIN_LINES)
+    foreach(line IN LISTS DOA4_DOA2U_PIN_LINES)
+        string(REGEX REPLACE "\r$" "" line "${line}")
+        if(line MATCHES "^([a-z0-9_]+)=(.*)$")
+            set(DOA4_DOA2U_PIN_VALUE_${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
+        endif()
+    endforeach()
+    foreach(key IN LISTS DOA4_DOA2U_PIN_KEYS)
+        if(NOT DEFINED DOA4_DOA2U_PIN_VALUE_${key})
+            message(FATAL_ERROR "doa2u_importer_pin.txt: ${key} missing")
+        endif()
+    endforeach()
+    target_compile_definitions(dead_or_alive_4 PRIVATE
+        DOA4_DOA2U_PIN_NAME="${DOA4_DOA2U_PIN_VALUE_name}"
+        DOA4_DOA2U_PIN_SHA256="${DOA4_DOA2U_PIN_VALUE_sha256}"
+        DOA4_DOA2U_PIN_CONTENT_ID="${DOA4_DOA2U_PIN_VALUE_content_id}"
+        DOA4_DOA2U_PIN_ZIP_BYTES=${DOA4_DOA2U_PIN_VALUE_zip_bytes}ULL
+        DOA4_DOA2U_PIN_UNPACKED_BYTES=${DOA4_DOA2U_PIN_VALUE_unpacked_bytes}ULL
+        DOA4_DOA2U_PIN_FILES=${DOA4_DOA2U_PIN_VALUE_files}u
+        DOA4_DOA2U_PIN_LIBRARY_VERSION=${DOA4_DOA2U_PIN_VALUE_library_version})
+    message(STATUS "DOA2U importer pin: ${DOA4_DOA2U_PIN_VALUE_name}")
+endif()
+
 # Netplay: GekkoNet (BSD-2) for the lockstep input exchange, without its ASIO adapter (the port's transport
 # carries its packets), and miniupnpc (BSD-3) to open the host's port on the router. Both from the DOA2U
 # netplay tree (third_party/README.md).
@@ -183,6 +222,13 @@ add_library(miniupnpc STATIC
 target_include_directories(miniupnpc PUBLIC ${DOA4_UPNP}/include PRIVATE ${DOA4_UPNP} ${DOA4_UPNP}/src)
 target_compile_definitions(miniupnpc PUBLIC MINIUPNP_STATICLIB PRIVATE _WIN32_WINNT=0x0601 _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(dead_or_alive_4 PRIVATE gekkonet miniupnpc)
+# miniz 3.0.2 (MIT, third_party/miniz) for the DOA2U importer's unpack (importer download plan, P4): a reader only, its
+# file functions compiled out (MINIZ_NO_STDIO), so doa4_doa2u_importer_unpack.cpp reads and writes through its own
+# wide-path streams.
+add_library(doa4_miniz STATIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz/miniz.c)
+target_include_directories(doa4_miniz PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz)
+target_compile_definitions(doa4_miniz PUBLIC MINIZ_NO_STDIO MINIZ_NO_ARCHIVE_WRITING_APIS MINIZ_NO_TIME)
+target_link_libraries(dead_or_alive_4 PRIVATE doa4_miniz)
 if(WIN32)
     target_link_libraries(miniupnpc PUBLIC ws2_32 iphlpapi)
     target_link_libraries(dead_or_alive_4 PRIVATE ws2_32 iphlpapi winhttp bcrypt)

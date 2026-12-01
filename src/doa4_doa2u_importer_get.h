@@ -176,4 +176,14 @@ GetResult GetImporter(const std::filesystem::path& exe_folder, const Pin& pin, c
                       const std::function<bool()>& cancelled, const std::function<void(const GetProgress&)>& progress,
                       int swap_fail_at = -1);
 
+// ---- The game's side (Task 4): defined in doa4_doa2u_importer_game.cpp, game target only (no host test links it) -----
+
+// The pin compiled in from doa2u_importer_pin.txt (the DOA4_DOA2U_PIN_* definitions CMake makes, P1); nullopt when
+// DOA4_DOA2U_PIN_SHA256 is undefined (no pin file at configure time).
+std::optional<Pin> BuiltInPin();
+// P2: BuiltInPin() when !np::rules::IsDevBuild(DOA4_RELEASE_TAG) (a release exe), else nullopt (a self-built exe).
+std::optional<Pin> GameReleasePin();
+// The real deps: updater::GameEnv()'s get, repo and current (the tag); updater::Sha256File; UnpackImporter.
+GetDeps GameDeps();
+
 }  // namespace doa4::doa2u_importer

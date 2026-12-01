@@ -30,6 +30,10 @@ void Notes(const DrawHooks& hooks) {
 
 void Section(Flow& flow, const DrawHooks& hooks) {
   Wrapped(std::string(kSectionTitle));
+  // P11: the download note, right under the title, when a download is due (a release exe without its importer). A copy
+  // per frame: DownloadNote() returns a reference into a cache that the next Finish resets (T3-m4).
+  const std::string note = flow.DownloadNote();
+  if (!note.empty()) Wrapped(note);
   ImGui::BeginDisabled(!hooks.enabled);
   if (ImGui::Button("Choose disc image (.iso)...##doa2u")) hooks.defer([&flow] { flow.ChooseImage(); });
   ImGui::SameLine();

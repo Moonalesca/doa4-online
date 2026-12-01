@@ -1968,6 +1968,18 @@ static void TestDownloadAgreement() {
     fs::remove(PythonExe(exe));
     CHECK(dl::Decide(exe, TestPin()) == dl::Need::kDownload);
   }
+#ifdef _WIN32
+  // T3-m1: the native string CreateProcessW gets (JobRequest::exe) and the log prints holds no '/' (path == above
+  // ignores separator spelling, so it cannot see one).
+  g_row = "python_path_native";
+  {
+    const fs::path exe = Fresh("agree_native") / "exe";
+    CHECK(exe.native().find(L'/') == std::wstring::npos);  // the fixture itself has no '/'
+    CHECK(PythonExe(exe).native().find(L'/') == std::wstring::npos);
+    CHECK(BuildRequest(exe, exe / "ud", exe / "game", exe / "src", exe / "l.log").exe.native().find(L'/') ==
+          std::wstring::npos);
+  }
+#endif
   g_row = "agree_format_mb";  // DownloadNote's figures are flow FormatMB's (D2)
   {
     const fs::path exe = Fresh("agree_mb") / "exe";  // no doa2u: a download is due

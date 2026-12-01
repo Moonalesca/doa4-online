@@ -650,8 +650,10 @@ JobRequest BuildRequest(const fs::path& exe_folder, const fs::path& user_data, c
   return r;
 }
 
+// Decide's file (R-PF3). make_preferred: the native string goes to CreateProcessW and the log, so on Windows it holds no
+// '/' (kPythonRel's), which a "\\?\" exe folder would read as part of a name (T3-m1).
 fs::path PythonExe(const fs::path& exe_folder) {
-  return exe_folder / doa2u_importer::kFolder / PathFromUtf8(doa2u_importer::kPythonRel);  // Decide's file (R-PF3)
+  return (exe_folder / doa2u_importer::kFolder / PathFromUtf8(doa2u_importer::kPythonRel)).make_preferred();
 }
 
 fs::path DiscFolder(const fs::path& user_data) { return user_data / "costumes_work" / "doa2u-disc"; }
