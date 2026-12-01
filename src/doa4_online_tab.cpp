@@ -222,12 +222,10 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     host.set_delay(rex::cvar::Query<bool>("netplay_delay_auto"), rex::cvar::Query<int32_t>("netplay_delay"));
   }
   if (!view.delay_pick_line.empty()) ImGui::TextUnformatted(view.delay_pick_line.c_str());
-  // F1 (plan Task 3): the high-ping note in every mode; the DOA ONLINE lines behind the name field's gate (plan V9: also
-  // true on an offline start of that mode, where the watch note is harmless and LastMatchDelay has no value). The notes
-  // are wrapped in the disabled colour (they follow the window, so WidestRow leaves them out); the delay line is not.
-  ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-  ImGui::TextWrapped("%s", rpo::delay::kNoteHighPing);
-  ImGui::PopStyleColor();
+  // F1 (plan Task 3): the DOA ONLINE lines behind the name field's gate (plan V9: also true on an offline start of that
+  // mode, where the watch note is harmless and LastMatchDelay has no value). The note is wrapped in the disabled colour
+  // (it follows the window, so WidestRow leaves it out); the delay line is not. The high-ping note ("try 3 frames") was
+  // removed on the user's word 2026-11-30: at 150 ms Manual 3 slowed DOA ONLINE the most (np_runs/ro/sweden).
   if (rpo::live::NameFieldShown(rpo::live::Started())) {
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
     ImGui::TextWrapped("%s", rpo::delay::kNoteWatch);

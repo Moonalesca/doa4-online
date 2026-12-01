@@ -1304,6 +1304,114 @@ static void GateHost() {
   live::ResetForTest();
 }
 
+// Task 26 fix wave 1, I1 (rulings P6-R28, P6-R32): the gate ends with the room that turned it on, even after a create or
+// join of another sid moved the current sid away and that request failed (r.sid = 0). The gate remembers the sid and the
+// kind (host at "create ok", member at "join ok"); a leave or delete of that sid turns it off, except a leave while the
+// remembered kind is host (R105: a member of the host's room left). Rows (a)-(e) are the brief's; at BASE (a), (b) and
+// (e)'s last step are red, (c), (d) and (e)'s first step are guards (their RED is a mutant's, see the fix report).
+static uint64_t GateHostOk(FakeServer& fake, uint64_t random_id, uint32_t at) {
+  At(at);
+  const live::CreateCall call = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), random_id, 0x71);
+  CHECK(call.ticket != 0);
+  CHECK(WaitUntil([&] { return live::Ready(call.ticket); }, 500));
+  CHECK(live::FinishGameCreate(call.ticket) == 0 && live::Hosting() && live::CurrentSid() == call.sid);
+  return call.sid;
+}
+static void GateCreateFails(FakeServer& fake, uint64_t random_id, uint32_t at) {
+  fake.AnswerNext(wire::kTypeRoomCreate, 2);  // Go rooms.go:205
+  At(at);
+  const live::CreateCall b = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), random_id, 0x72);
+  CHECK(b.ticket != 0 && live::CurrentSid() == b.sid);  // the Begin moved the current sid to B
+  CHECK(WaitUntil([&] { return live::Ready(b.ticket); }, 500));
+  CHECK(live::FinishGameCreate(b.ticket) == live::kRefusedResult);
+  CHECK(live::CurrentSid() == 0 && !live::Hosting());  // B ended; the game is still in A as far as it knows
+}
+static size_t GateLines(const std::vector<std::string>& lines, const std::string& part) {
+  size_t n = 0;
+  for (const auto& l : lines) n += l.find(part) != std::string::npos;
+  return n;
+}
+static void GateEndsWithItsRoom() {
+  const uint64_t kOther = 0x80AABBCCDDEEFF0Cull;  // a sid the game never was in
+  {  // (a) host A ok, create B fails at the server, the game's delete of A: off
+    FakeServer fake({});
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+    const uint64_t a = GateHostOk(fake, 0x5101, 1000);
+    CHECK(gate::RetailOnly());
+    GateCreateFails(fake, 0x5102, 2000);
+    CHECK(gate::RetailOnly());  // the game still hosts A
+    live::Report(wire::kTypeRoomDelete, a);
+    CHECK(!gate::RetailOnly());  // I1 (a)
+    CHECK(g_log.Holds("gate: retail only off (delete, room " + SidHex(a) + ")"));
+    CHECK(live::CurrentSid() == 0 && !live::Hosting());
+    live::ResetForTest();
+  }
+  {  // (b) join A ok, join B refused; (c) a delete of an unrelated sid keeps it on; the game's leave of A: off
+    FakeServer fake({});
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+    At(3000);
+    uint32_t t = live::BeginJoin(kRoomSid);
+    CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+    CHECK(live::FinishJoin(t) == 0 && gate::RetailOnly());
+    live::Report(wire::kTypeRoomDelete, kOther);  // (c) before B: on
+    CHECK(gate::RetailOnly() && live::CurrentSid() == kRoomSid);
+    fake.AnswerNext(wire::kTypeRoomJoin, 4);  // Go rooms.go:307
+    const uint64_t b = 0x80AABBCCDDEEFF0Bull;
+    t = live::BeginJoin(b);
+    CHECK(t != 0 && live::CurrentSid() == b);
+    CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+    CHECK(live::FinishJoin(t) == live::kRefusedResult && live::CurrentSid() == 0);
+    CHECK(gate::RetailOnly());
+    live::Report(wire::kTypeRoomDelete, kOther);  // (c) after B: still on
+    live::Report(wire::kTypeRoomLeave, kOther);
+    CHECK(gate::RetailOnly());
+    live::Report(wire::kTypeRoomLeave, kRoomSid);
+    CHECK(!gate::RetailOnly());  // I1 (b): a member's leave of A (the member kind has no R105 exception)
+    CHECK(g_log.Holds("gate: retail only off (leave, room " + SidHex(kRoomSid) + ")"));
+    CHECK(!g_log.Holds("room " + SidHex(kOther)));  // (c): no gate event for the unrelated sid
+    live::ResetForTest();
+  }
+  {  // (d) host A ok, create B succeeds (on for B), the game's delete of A: on (B is the room the game is in)
+    FakeServer fake({});
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+    const uint64_t a = GateHostOk(fake, 0x5103, 4000);
+    const uint64_t b = GateHostOk(fake, 0x5104, 5000);
+    CHECK(a != b && gate::RetailOnly());
+    live::Report(wire::kTypeRoomDelete, a);
+    CHECK(gate::RetailOnly() && live::Hosting() && live::CurrentSid() == b);  // I1 (d)
+    live::Report(wire::kTypeRoomDelete, b);
+    CHECK(!gate::RetailOnly() && !live::Hosting());
+    // the delete of B cleared the remembered sid: a repeat of it is no gate event (nothing to turn off)
+    live::Report(wire::kTypeRoomDelete, b);
+    const std::vector<std::string> lines = g_log.Take();
+    CHECK(GateLines(lines, "gate: retail only off (") == 1);
+    CHECK(GateLines(lines, "gate: retail only off (delete, room " + SidHex(b) + ")") == 1);
+    CHECK(GateLines(lines, "room " + SidHex(a) + ")") == 1);  // A's create ok only
+    live::ResetForTest();
+  }
+  {  // (e) host A ok, create B fails; a leave of A (a member of A left, R105): on; the game's delete of A: off
+    FakeServer fake({});
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+    const uint64_t a = GateHostOk(fake, 0x5105, 6000);
+    GateCreateFails(fake, 0x5106, 7000);
+    live::Report(wire::kTypeRoomLeave, a);
+    CHECK(gate::RetailOnly());  // I1 (e), R105 for the remembered host kind
+    CHECK(!g_log.Holds("gate: retail only off (leave"));
+    live::Report(wire::kTypeRoomDelete, a);
+    CHECK(!gate::RetailOnly());  // I1 (e)
+    CHECK(g_log.Holds("gate: retail only off (delete, room " + SidHex(a) + ")"));
+    live::ResetForTest();
+  }
+}
+
 // A re-sign-in: the carrier's new ticket (F4), and the member's re-join (D20, PR-14a); a host does not re-join.
 static void ReSignIn(uint8_t stop_status) {
   FakeServer fake({});
@@ -1468,7 +1576,8 @@ int main() {
   JoinMembersFirst();
   Heartbeat();
   GateHost();
-  JoinNeverAnswered(50000, 56000, true);   // late at +6000: a ROOM_LEAVE
+  GateEndsWithItsRoom();  // Task 26 I1
+  JoinNeverAnswered(50000, 56000, true);  // late at +6000: a ROOM_LEAVE
   JoinNeverAnswered(60000, 68000, false);  // +8000: expired
   GateWindow();
   ReSignIn(0);

@@ -104,9 +104,6 @@ LeadPlan PlanLead(bool online, bool room_host, std::optional<int> manual, uint32
 uint32_t RestoreAfter(uint32_t saved, uint32_t written, uint32_t now);
 
 // Menu texts (the Esc menu's Online tab).
-inline constexpr const char* kNoteHighPing =
-    "If the game feels unresponsive on a high latency connection (100+ ping), the host can try setting the input delay "
-    "manually to 3 frames and see if responsiveness improves.";
 inline constexpr const char* kNoteWatch = "In DOA ONLINE rooms of 3 or more, a match the host only watches uses Auto.";
 // "Last match: delay N frames" ("frame" for 1).
 std::string LastMatchText(uint32_t frames);

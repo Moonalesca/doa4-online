@@ -12,7 +12,7 @@
 // timers run on the transport's 5 ms tick. Every wall-clock wait is bounded: W() at 500 ms, Quiet() at 60 ms. The waits
 // are counted at the end ("note: ... waits") so a stub run's sum can be checked against the ~120 s limit.
 //
-// Wrong implementations each group excludes are named at the group.
+// Wrong implementations each group excludes are named at the group. Task 24b (the direct path): see "The direct path".
 
 #include "../../src/net/np_transport.h"
 #include "../../src/net/np_wire.h"
@@ -29,12 +29,16 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <regex>
@@ -265,17 +269,48 @@ wire::Token Tok(uint8_t b) {
   t.fill(b);
   return t;
 }
+// The Task 13 tests' room: every member's endpoint has port 0, which is never usable (rpo_paths EndpointUsable), so these
+// tests stay relay-only and keep their meaning under Phase 6 (Task 24b, F11: 198.51.100.n:40000 would be usable and
+// draw direct probes to TEST-NET-2 addresses). The direct tests use RoomEp with loopback peers.
 wire::Members Room(const wire::Token& tok, std::vector<uint32_t> numbers) {
   wire::Members m;
   m.token = tok;
   for (uint32_t n : numbers) {
     wire::Member mb;
     mb.number = n;
-    mb.ip = {198, 51, 100, uint8_t(n)};  // a member's endpoint: never used for RELAY, never logged
-    mb.port = 40000;
+    mb.ip = {198, 51, 100, uint8_t(n)};  // a member's endpoint: port 0, unusable, never logged
+    mb.port = 0;
     m.members.push_back(mb);
   }
   return m;
+}
+wire::Members RoomEp(const wire::Token& tok, const std::vector<std::pair<uint32_t, Endpoint>>& ms) {
+  wire::Members m;
+  m.token = tok;
+  for (const auto& [n, ep] : ms) {
+    wire::Member mb;
+    mb.number = n;
+    mb.ip = ep.ip;
+    mb.port = ep.port;
+    m.members.push_back(mb);
+  }
+  return m;
+}
+Bytes DirectB(const wire::Token& tok, uint32_t from, uint32_t to, uint8_t chan, Bytes payload) {
+  wire::Direct x;
+  x.token = tok;
+  x.from = from;
+  x.to = to;
+  x.chan = chan;
+  x.payload = std::move(payload);
+  return wire::Encode(x);
+}
+bool DChan(const Bytes& b, uint8_t chan) {
+  auto x = wire::DecodeDirect(b);
+  return x && x->chan == chan;
+}
+uint32_t Le32(const Bytes& p, size_t at) {
+  return uint32_t(p[at]) | uint32_t(p[at + 1]) << 8 | uint32_t(p[at + 2]) << 16 | uint32_t(p[at + 3]) << 24;
 }
 Bytes RelayB(const wire::Token& tok, uint32_t from, uint32_t to, uint8_t chan, Bytes payload) {
   wire::Relay r;
@@ -291,19 +326,29 @@ Bytes RelayB(const wire::Token& tok, uint32_t from, uint32_t to, uint8_t chan, B
 struct Rig {
   Fake fake;
   std::atomic<uint32_t> clock{100000};
+  std::atomic<uint32_t> reads{0};  // the carrier's reads of `clock` (Set waits for them)
   Carrier car;
   std::array<uint8_t, 16> ticket = Ticket(0x40);
   std::array<uint8_t, 16> cookie{};
-  bool Up() {
+  // Task 24b: the direct tests pass allow_private (loopback members usable), block_direct, their own number and a log
+  // of their own (each carrier's log is grepped on its own: a carrier's start line names its own port, which is another
+  // carrier's member endpoint)
+  bool Up(bool allow_private = false, bool block_direct = false, Lines* own_log = nullptr, uint32_t number = kMe) {
     if (!fake.u.Open()) return false;
     CarrierConfig c;
     c.first_port = 0;
     c.server = fake.u.Ep();
-    c.number = kMe;
+    c.number = number;
     c.udp_ticket = ticket;
-    c.now_ms = [this] { return clock.load(); };
-    return car.Start(c, g_log.Sink());
+    c.allow_private = allow_private;
+    c.block_direct = block_direct;
+    c.now_ms = [this] {
+      ++reads;
+      return clock.load();
+    };
+    return car.Start(c, own_log ? own_log->Sink() : g_log.Sink());
   }
+  Endpoint Ep() const { return Endpoint{{127, 0, 0, 1}, car.port()}; }
   void To(const Bytes& b) { fake.u.Send(car.port(), b); }
   // HELLO0 -> COOKIE -> HELLO1 -> HELLO_OK; true when the carrier counted the HELLO_OK.
   bool Hello(uint8_t cookie_seed = 0x90) {
@@ -319,11 +364,24 @@ struct Rig {
     To(wire::Encode(wire::HelloOk{m->counter, {198, 51, 100, 7}, 54321}));
     return W([&] { return car.counters().hello_oks == oks + 1; });
   }
+  // The clock moves to t; returns once the carrier read t at least three times (Task 24b: a 15 ms sleep alone can pass
+  // with no tick on a loaded PC, so a step of the fake clock was never seen by any wake and a schedule test read the
+  // next step's sends; every read of the clock after the store sees t)
   void Set(uint32_t t) {
     clock = t;
-    std::this_thread::sleep_for(std::chrono::milliseconds(15));  // three ticks read it
+    const uint32_t r0 = reads.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    W([&] { return reads.load() - r0 >= 3; });
   }
 };
+// Both carriers' clocks to t; returns once each read t at least three times (as Rig::Set).
+void SetBoth(Rig& a, Rig& b, uint32_t t) {
+  a.clock = t;
+  b.clock = t;
+  const uint32_t ra = a.reads.load(), rb = b.reads.load();
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  W([&] { return a.reads.load() - ra >= 3 && b.reads.load() - rb >= 3; });
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // transport group (R90, PR-13a). Wrong versions: the carrier test after wire::Decode (the D4RM datagram counted
@@ -766,14 +824,7 @@ void SendAndReceiveRule() {
     rogue.Send(r.car.port(), RelayB(tok, 2, kMe, 0, {1}));
   }, &CarrierCounters::drop_source);
   one("from us", [&] { r.To(RelayB(tok, kMe, kMe, 0, {1})); }, &CarrierCounters::drop_from);
-  one("DIRECT", [&] {
-    wire::Direct x;
-    x.token = tok;
-    x.from = 2;
-    x.to = kMe;
-    x.payload = {1};
-    r.To(wire::Encode(x));
-  }, &CarrierCounters::drop_kind);
+  // (Task 24b, F11: the Task 13 row "a DIRECT is drop_kind" is replaced by DirectDrops and the other direct groups)
   one("malformed", [&] { r.To(Bytes{0x44, 0x34, 0x52, 0x4D, 0x01, wire::kKindRelay, 1, 2}); },
       &CarrierCounters::drop_malformed);
   // an unknown `from`: held (D21), then dropped when the hold ends
@@ -1170,6 +1221,838 @@ void Locks() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// The direct path (Phase 6, Task 24b; rulings F4-F14, F18). The Task 13 groups above keep port 0 member endpoints
+// (unusable: relay-only, their meaning unchanged). The carrier under test has allow_private (loopback members usable)
+// and a log of its own (grepped per carrier by DirectLogs); each member is a loopback socket (a Fake: it keeps what it received) whose port is its
+// MEMBERS endpoint, or a second real carrier. The clock is the test's. Timing from the named constants (rpo_paths.h):
+// a usable introduction at t anchors probe slots at t + 250k (kFastEveryMs) for 10 s; 3 direct answers with
+// third - first < 2000 (kSwitchWithinMs) switch; on DIRECT, now - L >= 1500 (kSilenceMs) falls back (L = the switch or
+// the last answer) and re-anchors at that now; the caps allow a send while fewer than 4 (per member) / 32 (in total)
+// recorded sends s have now - s < 1000. The carrier's 250 ms path probe timer (kProbeEveryMs) fires at the first wake
+// with a room and then whenever now - its last firing >= 250.
+
+constexpr uint32_t kB = 0x002002;  // the second carrier's number (8194)
+
+std::deque<Lines> g_own_logs;
+struct LogCheck {
+  Lines* lines;
+  std::vector<uint16_t> ports;  // the ports that must not appear: fakes, 54321, every OTHER member endpoint's port
+  std::string label;
+};
+std::vector<LogCheck> g_log_checks;
+Lines* OwnLog() {
+  g_own_logs.emplace_back();
+  return &g_own_logs.back();
+}
+int Count(Lines* l, const std::string& line) {
+  int n = 0;
+  for (const auto& s : l->All()) n += s == line ? 1 : 0;
+  return n;
+}
+int CountPrefix(Lines* l, const std::string& prefix) {
+  int n = 0;
+  for (const auto& s : l->All()) n += s.rfind(prefix, 0) == 0 ? 1 : 0;
+  return n;
+}
+
+// The carrier's next DIRECT chan 1 probe at `peer` to member n, sent at want_t (its t_ms); its payload, or nullopt.
+std::optional<Bytes> TakeProbe(Fake& peer, const wire::Token& tok, uint32_t n, uint32_t want_t, uint32_t me = kMe) {
+  auto p = peer.Take(wire::kKindDirect, [&](const Bytes& b) {
+    auto x = wire::DecodeDirect(b);
+    return x && x->chan == 1 && x->from == me && x->to == n && x->token == tok && x->payload.size() == 8 &&
+           Le32(x->payload, 4) == want_t;
+  });
+  if (!p) return std::nullopt;
+  return wire::DecodeDirect(*p)->payload;
+}
+// The peer n answers a direct probe as DIRECT chan 2 (the payload echoed; with t_shift the echoed t_ms is moved back by
+// it, so a round trip read from the echo would be t_shift longer than one read from the stored send time).
+bool Answer(Rig& r, Fake& peer, const wire::Token& tok, uint32_t n, Bytes payload, uint32_t t_shift = 0) {
+  const uint32_t t = Le32(payload, 4) - t_shift;
+  for (int i = 0; i < 4; ++i) payload[size_t(4 + i)] = uint8_t(t >> (8 * i));
+  const uint32_t before = r.car.counters().direct_answers;
+  peer.u.Send(r.car.port(), DirectB(tok, n, kMe, 2, payload));
+  return W([&] { return r.car.counters().direct_answers == before + 1; });
+}
+// Introduced at t0 (the slots t0, t0 + 250, t0 + 500): the peer answers the three slot probes at once; the third
+// answer (span 500 < 2000) switches the member to DIRECT.
+bool ToDirect(Rig& r, Fake& peer, const wire::Token& tok, uint32_t n, uint32_t t0, uint32_t t_shift = 0) {
+  const uint32_t sw = r.car.counters().switches;
+  for (uint32_t k = 0; k < 3; ++k) {
+    if (k > 0) r.Set(t0 + 250 * k);
+    auto p = TakeProbe(peer, tok, n, t0 + 250 * k);
+    if (!p || !Answer(r, peer, tok, n, *p, t_shift)) return false;
+  }
+  return r.car.counters().switches == sw + 1;
+}
+
+// Test 1 (plan Task 24 Step 1): on RELAY a game datagram leaves as kind 7 to the server and nothing goes to the member;
+// on DIRECT as kind 8 to the member's MEMBERS endpoint and nothing goes to the server. Wrong versions: both paths
+// (F12 "never both"); the DIRECT sent to the server (the out ring without destinations); DIRECT before the switch.
+void DirectSend() {
+  Lines* log = OwnLog();
+  Rig r;
+  Fake peer;
+  CHECK(peer.u.Open() && r.Up(true, false, log));
+  const wire::Token tok = Tok(0x91);
+  const uint32_t t0 = 500000;
+  r.Set(t0);
+  r.car.SetRoom(RoomEp(tok, {{kMe, r.Ep()}, {2, peer.u.Ep()}}));
+  const Bytes g1 = {1, 2, 3};
+  CHECK(r.car.SendFromGame(2, g1));
+  auto rl = r.fake.Take(wire::kKindRelay, [&](const Bytes& b) {
+    auto m = wire::DecodeRelay(b);
+    return m && m->chan == 0 && m->payload == g1;
+  });
+  CHECK(rl.has_value());
+  CHECK(peer.Drain(wire::kKindDirect, 60, [](const Bytes& b) { return DChan(b, 0); }) == 0);
+  CHECK(r.car.counters().relays_queued == 1 && r.car.counters().direct_sent == 0);
+  CHECK(ToDirect(r, peer, tok, 2, t0));
+  CHECK(W([&] { return Count(log, "carrier: path 2 direct (3 answers)") == 1; }));
+  const Bytes g2 = {4, 5, 6, 7};
+  CHECK(r.car.SendFromGame(2, g2));
+  auto dg = peer.Take(wire::kKindDirect, [](const Bytes& b) { return DChan(b, 0); });
+  auto dm = dg ? wire::DecodeDirect(*dg) : std::nullopt;
+  CHECK(dm && dm->from == kMe && dm->to == 2 && dm->token == tok && dm->payload == g2);
+  CHECK(r.fake.Drain(wire::kKindRelay, 60, [](const Bytes& b) { return Chan(b, 0); }) == 0);
+  CHECK(r.car.counters().direct_sent == 1 && r.car.counters().relays_queued == 1);
+  r.car.Stop();
+  g_log_checks.push_back({log, {54321, r.fake.u.port, peer.u.port}, "direct send"});
+}
+
+// Test 2: the DIRECT receive rule. Positive control first (a DIRECT chan 0 from member 2 while our own path to 2 is
+// RELAY: delivered, F8); then each drop raises its own counter by exactly 1 and delivers nothing. Wrong versions: each
+// guard removed (the datagram reaches the game) or counted under another reason; the source test skipped; the self-echo
+// taken (own number given a path state: the "self" socket is our own MEMBERS endpoint); a DIRECT held (D21 is RELAY
+// only); chan 0 delivered only on our DIRECT.
+void DirectDrops() {
+  Lines* log = OwnLog();
+  Rig r;
+  Fake peer, self, rogue, seven;
+  CHECK(peer.u.Open() && self.u.Open() && rogue.u.Open() && seven.u.Open() && r.Up(true, false, log));
+  const wire::Token tok = Tok(0x92);
+  r.Set(510000);
+  r.car.SetRoom(RoomEp(tok, {{kMe, self.u.Ep()}, {2, peer.u.Ep()}, {4, Endpoint{{127, 0, 0, 1}, 0}}}));
+  Bytes d;
+  uint32_t from = 0;
+  peer.u.Send(r.car.port(), DirectB(tok, 2, kMe, 0, {1, 2, 3}));
+  CHECK(W([&] { return r.car.RecvForGame(&d, &from); }) && from == 2 && d == (Bytes{1, 2, 3}));
+  CHECK(r.car.counters().direct_received == 1 && r.car.counters().delivered == 1 && r.car.counters().switches == 0);
+  const auto one = [&](const char* what, const std::function<void()>& send, uint32_t CarrierCounters::*field) {
+    const CarrierCounters before = r.car.counters();
+    send();
+    const bool counted = W([&] { return r.car.counters().*field == before.*field + 1; });
+    const CarrierCounters after = r.car.counters();
+    const bool only = after.DroppedTotal() + after.held == before.DroppedTotal() + before.held + 1;
+    const bool none = !r.car.RecvForGame(&d, &from);
+    if (!(counted && only && none)) std::printf("  direct drop row %s: counted %d only %d none %d\n", what, counted, only, none);
+    CHECK(counted && only && none);
+  };
+  one("token", [&] { peer.u.Send(r.car.port(), DirectB(Tok(0x93), 2, kMe, 0, {1})); }, &CarrierCounters::drop_token);
+  one("from a non-member", [&] { seven.u.Send(r.car.port(), DirectB(tok, 7, kMe, 0, {1})); },
+      &CarrierCounters::drop_from);
+  one("from our own number (self-echo)", [&] { self.u.Send(r.car.port(), DirectB(tok, kMe, kMe, 0, {1})); },
+      &CarrierCounters::drop_from);
+  one("to another number", [&] { peer.u.Send(r.car.port(), DirectB(tok, 2, 77, 0, {1})); }, &CarrierCounters::drop_to);
+  one("from another source", [&] { rogue.u.Send(r.car.port(), DirectB(tok, 2, kMe, 0, {1})); },
+      &CarrierCounters::direct_drop_source);
+  one("from the server's endpoint", [&] { r.To(DirectB(tok, 2, kMe, 0, {1})); }, &CarrierCounters::direct_drop_source);
+  one("member with an unusable endpoint", [&] { peer.u.Send(r.car.port(), DirectB(tok, 4, kMe, 0, {1})); },
+      &CarrierCounters::direct_drop_unusable);
+  one("chan 1 of 7 bytes", [&] { peer.u.Send(r.car.port(), DirectB(tok, 2, kMe, 1, Bytes(7, 1))); },
+      &CarrierCounters::drop_payload);
+  {  // a 1211-byte payload cannot be encoded by rpo::wire: built by hand
+    Bytes b = DirectB(tok, 2, kMe, 0, Bytes(1210, 1));
+    b.push_back(1);
+    one("payload 1211 (hand-built)", [&] { peer.u.Send(r.car.port(), b); }, &CarrierCounters::drop_payload);
+  }
+  one("malformed", [&] { peer.u.Send(r.car.port(), Bytes{0x44, 0x34, 0x52, 0x4D, 0x01, wire::kKindDirect, 1, 2}); },
+      &CarrierCounters::drop_malformed);
+  // never held: 7 becomes a member (its own endpoint) after its DIRECT was dropped: nothing is delivered
+  r.car.SetRoom(RoomEp(tok, {{kMe, self.u.Ep()}, {2, peer.u.Ep()}, {4, Endpoint{{127, 0, 0, 1}, 0}}, {7, seven.u.Ep()}}));
+  Quiet();
+  CHECK(!r.car.RecvForGame(&d, &from) && r.car.counters().held == 0);
+  // the largest game payload as DIRECT is delivered whole
+  {
+    Bytes big(wire::kMaxGamePayload, 0x5B);
+    big.back() = 0x02;
+    peer.u.Send(r.car.port(), DirectB(tok, 2, kMe, 0, big));
+    CHECK(W([&] { return r.car.RecvForGame(&d, &from); }) && from == 2 && d == big);
+  }
+  r.car.ClearRoom();
+  one("after ClearRoom", [&] { peer.u.Send(r.car.port(), DirectB(tok, 2, kMe, 0, {1})); },
+      &CarrierCounters::drop_no_room);
+  CHECK(r.car.counters().direct_received == 2);
+  r.car.Stop();
+  g_log_checks.push_back({log, {54321, r.fake.u.port, peer.u.port, self.u.port, rogue.u.port, seven.u.port}, "direct drops"});
+}
+
+// Tests 3 and 4: two real carriers introduced to each other (A = kMe, B = kB; each its own fake server, so the relay
+// does not join them and every answer is direct). Slots t0, t0 + 250, t0 + 500 at both; each answers the other's probe
+// at once: both switch at t0 + 500 (span 500 < 2000), game datagrams cross both ways as kind 8. Then B stops; L = t0 +
+// 500 (A's last answer). At t0 + 1900 the path probe goes (timer: 1400 since t0 + 500), no fall-back (1400 < 1500); at
+// t0 + 1999 none (1499); at t0 + 2000 (1500 since L; the timer last fired at t0 + 1900, 100 < 250: not a timer wake)
+// A falls back and its next game datagram is a RELAY. Wrong versions: chan 1 answered as RELAY (no direct answer: no
+// switch); OnTick only on timer wakes (no fall-back at t0 + 2000); the fall-back at 1499.
+void TwoCarriers() {
+  Lines* la = OwnLog();
+  Lines* lb = OwnLog();
+  Rig a, b;
+  CHECK(a.Up(true, false, la, kMe) && b.Up(true, false, lb, kB));
+  const uint16_t a_port = a.car.port(), b_port = b.car.port();
+  const wire::Token tok = Tok(0x94);
+  const uint32_t t0 = 600000;
+  const auto both = [&](uint32_t t) { SetBoth(a, b, t); };
+  both(t0);
+  const wire::Members m = RoomEp(tok, {{kMe, a.Ep()}, {kB, b.Ep()}});
+  a.car.SetRoom(m);
+  b.car.SetRoom(m);
+  for (uint32_t k = 0; k < 3; ++k) {
+    both(t0 + 250 * k);
+    CHECK(W([&] { return a.car.counters().direct_answers == k + 1 && b.car.counters().direct_answers == k + 1; }));
+  }
+  CHECK(a.car.counters().switches == 1 && b.car.counters().switches == 1);
+  CHECK(W([&] {
+    return Count(la, "carrier: path 8194 direct (3 answers)") == 1 && Count(lb, "carrier: path 4097 direct (3 answers)") == 1;
+  }));
+  Bytes d;
+  uint32_t from = 0;
+  CHECK(a.car.SendFromGame(kB, Bytes{0xAB}));
+  CHECK(W([&] { return b.car.RecvForGame(&d, &from); }) && from == kMe && d == Bytes{0xAB});
+  CHECK(b.car.SendFromGame(kMe, Bytes{0xBA}));
+  CHECK(W([&] { return a.car.RecvForGame(&d, &from); }) && from == kB && d == Bytes{0xBA});
+  const CarrierCounters ca = a.car.counters(), cb = b.car.counters();
+  CHECK(ca.direct_sent == 1 && ca.direct_received == 1 && cb.direct_sent == 1 && cb.direct_received == 1);
+  CHECK(a.fake.Drain(wire::kKindRelay, 60, [](const Bytes& x) { return Chan(x, 0); }) == 0 &&
+        b.fake.Drain(wire::kKindRelay, 60, [](const Bytes& x) { return Chan(x, 0); }) == 0);
+  // test 4: silence
+  b.car.Stop();
+  a.Set(t0 + 1900);
+  CHECK(a.car.counters().fall_backs == 0);
+  a.Set(t0 + 1999);
+  Quiet();
+  CHECK(a.car.counters().fall_backs == 0 && Count(la, "carrier: path 8194 relay (no direct answer for 1500 ms)") == 0);
+  a.Set(t0 + 2000);
+  CHECK(W([&] {
+    return a.car.counters().fall_backs == 1 && Count(la, "carrier: path 8194 relay (no direct answer for 1500 ms)") == 1;
+  }));
+  CHECK(a.car.SendFromGame(kB, Bytes{0xCD}));
+  auto rl = a.fake.Take(wire::kKindRelay, [](const Bytes& x) {
+    auto r = wire::DecodeRelay(x);
+    return r && r->chan == 0 && r->to == kB && r->payload == Bytes{0xCD};
+  });
+  CHECK(rl.has_value());
+  // direct probes A sent: slots t0, +250, +500; the path probe at t0 + 1900; the re-anchored slot at t0 + 2000 = 5
+  CHECK(a.car.counters().direct_probes_sent == 5 && a.car.counters().direct_sent == 1);
+  a.car.ClearRoom();
+  CHECK(W([&] {
+    return Count(la, "carrier: direct 8194: switches 1 fall-backs 1 probes 5 answers 3 sent 1 received 1") == 1;
+  }));
+  a.car.Stop();
+  g_log_checks.push_back({la, {54321, a.fake.u.port, b.fake.u.port, b_port}, "two carriers A"});
+  g_log_checks.push_back({lb, {54321, a.fake.u.port, b.fake.u.port, a_port}, "two carriers B"});
+}
+
+// Test 5 (F4, check 6): A blocks DIRECT, B is open; 30 s of the fake clock in 250 ms steps. A's probes reach B and B
+// answers them (DIRECT), A drops the answers; B's probes are dropped by A: neither switches. Wrong versions:
+// block_direct ignored (A switches); a peer's probe counted as an answer (B switches); the blocked line every time.
+void Blocked() {
+  Lines* la = OwnLog();
+  Lines* lb = OwnLog();
+  Rig a, b;
+  CHECK(a.Up(true, true, la, kMe) && b.Up(true, false, lb, kB));
+  const wire::Token tok = Tok(0x95);
+  const uint32_t t0 = 700000;
+  a.clock = t0;
+  b.clock = t0;
+  const wire::Members m = RoomEp(tok, {{kMe, a.Ep()}, {kB, b.Ep()}});
+  a.car.SetRoom(m);
+  b.car.SetRoom(m);
+  for (uint32_t k = 0; k <= 120; ++k) SetBoth(a, b, t0 + 250 * k);
+  Quiet();
+  const CarrierCounters ca = a.car.counters(), cb = b.car.counters();
+  std::printf("  blocked: A direct_blocked %u probes %u switches %u; B answers sent %u probes %u switches %u\n",
+              ca.direct_blocked, ca.direct_probes_sent, ca.switches, cb.probe_answers_sent, cb.direct_probes_sent,
+              cb.switches);
+  CHECK(ca.switches == 0 && cb.switches == 0);
+  CHECK(ca.direct_blocked > 0 && ca.direct_answers == 0 && cb.direct_answers == 0);
+  CHECK(cb.probe_answers_sent > 0 && ca.direct_probes_sent > 0 && cb.direct_probes_sent > 0);  // F4's path was driven
+  CHECK(W([&] { return Count(la, "carrier: path 8194 relay (blocked)") == 1; }));
+  CHECK(CountPrefix(lb, "carrier: path ") == 0);
+  const uint16_t ap = a.car.port(), bp = b.car.port();
+  a.car.Stop();
+  b.car.Stop();
+  g_log_checks.push_back({la, {54321, a.fake.u.port, b.fake.u.port, bp}, "blocked A"});
+  g_log_checks.push_back({lb, {54321, a.fake.u.port, b.fake.u.port, ap}, "blocked B"});
+}
+
+// Test 6: answers that do not count. An unknown id (once, then twice more within 2 s: a mutant taking any id would
+// switch at the third), an answer to a real probe sent twice (an id counts once), and three RELAY chan 2 answers (they
+// fill the relay window and never touch the path state).
+void Unsolicited() {
+  Lines* log = OwnLog();
+  Rig r;
+  Fake peer;
+  CHECK(peer.u.Open() && r.Up(true, false, log));
+  const wire::Token tok = Tok(0x96);
+  const uint32_t t0 = 800000;
+  r.Set(t0);
+  r.car.SetRoom(RoomEp(tok, {{kMe, r.Ep()}, {2, peer.u.Ep()}}));
+  const auto bogus = [&](uint32_t id) {
+    Bytes p;
+    for (int i = 0; i < 4; ++i) p.push_back(uint8_t(id >> (8 * i)));
+    for (int i = 0; i < 4; ++i) p.push_back(uint8_t(t0 >> (8 * i)));
+    peer.u.Send(r.car.port(), DirectB(tok, 2, kMe, 2, p));
+  };
+  bogus(0xDEADBEEF);
+  CHECK(W([&] { return r.car.counters().direct_drop_unsolicited == 1; }));
+  CHECK(r.car.counters().direct_answers == 0 && r.car.counters().switches == 0);
+  bogus(0xDEADBEF0);
+  bogus(0xDEADBEF1);
+  CHECK(W([&] { return r.car.counters().direct_drop_unsolicited == 3; }));
+  CHECK(r.car.counters().direct_answers == 0 && r.car.counters().switches == 0);
+  auto p = TakeProbe(peer, tok, 2, t0);
+  CHECK(p && Answer(r, peer, tok, 2, *p));
+  if (p) peer.u.Send(r.car.port(), DirectB(tok, 2, kMe, 2, *p));
+  CHECK(W([&] { return r.car.counters().direct_drop_unsolicited == 4; }) && r.car.counters().direct_answers == 1);
+  // RELAY answers to the relay probes at t0, t0 + 250, t0 + 500
+  for (uint32_t k = 0; k < 3; ++k) {
+    if (k > 0) r.Set(t0 + 250 * k);
+    auto rp = r.fake.Take(wire::kKindRelay, [&](const Bytes& b) {
+      auto m = wire::DecodeRelay(b);
+      return m && m->chan == 1 && m->to == 2 && Le32(m->payload, 4) == t0 + 250 * k;
+    });
+    auto rm = rp ? wire::DecodeRelay(*rp) : std::nullopt;
+    if (rm) r.To(RelayB(tok, 2, kMe, 2, rm->payload));
+    CHECK(rm && W([&] { return r.car.counters().probe_answers == k + 1; }));
+  }
+  CHECK(r.car.counters().switches == 0 && r.car.PingMs(2, Path::kRelay) == std::optional<uint32_t>(0));
+  r.car.Stop();
+  g_log_checks.push_back({log, {54321, r.fake.u.port, peer.u.port}, "unsolicited"});
+}
+
+// Test 7 (F18): per-path ping. Slots t0, +250, +500: the peer answers each direct probe at once but echoes t_ms moved
+// back by 500 (the right round trip, now - the stored send time, is 0; an echo-based one 500); each relay probe (same
+// moments, the timer) is answered by the fake server 60 ms later. After the third: relay 60, direct 0, PingMs = direct
+// (DIRECT). Silence: L = t0 + 500; at t0 + 2000 the fall-back; PingMs = relay 60 (the relay window kept), the direct
+// window none (Task 26 A1, P6-R29: forgotten at the fall-back; until then this test pinned it kept at 0). At t0 + 10000
+// (10000 since the room began) the ping line; at ClearRoom the room-end line. Wrong versions: RTT from the echo; one
+// window for both paths; the relay window cleared at a fall-back; PingMs always the relay's.
+void PingPerPath() {
+  Lines* log = OwnLog();
+  Rig r;
+  Fake peer;
+  CHECK(peer.u.Open() && r.Up(true, false, log));
+  const wire::Token tok = Tok(0x97);
+  const uint32_t t0 = 900000;
+  r.Set(t0);
+  r.car.SetRoom(RoomEp(tok, {{kMe, r.Ep()}, {2, peer.u.Ep()}}));
+  for (uint32_t k = 0; k < 3; ++k) {
+    const uint32_t t = t0 + 250 * k;
+    if (k > 0) r.Set(t);
+    auto p = TakeProbe(peer, tok, 2, t);
+    CHECK(p && Answer(r, peer, tok, 2, *p, 500));
+    r.Set(t + 60);
+    auto rp = r.fake.Take(wire::kKindRelay, [&](const Bytes& b) {
+      auto m = wire::DecodeRelay(b);
+      return m && m->chan == 1 && m->to == 2 && Le32(m->payload, 4) == t;
+    });
+    auto rm = rp ? wire::DecodeRelay(*rp) : std::nullopt;
+    if (rm) r.To(RelayB(tok, 2, kMe, 2, rm->payload));
+    CHECK(rm && W([&] { return r.car.counters().probe_answers == k + 1; }));
+    if (k == 1) CHECK(r.car.PingMs(2) == std::nullopt);  // two answers in each window
+  }
+  CHECK(r.car.counters().switches == 1);
+  CHECK(r.car.PingMs(2, Path::kRelay) == std::optional<uint32_t>(60));
+  CHECK(r.car.PingMs(2, Path::kDirect) == std::optional<uint32_t>(0));
+  CHECK(r.car.PingMs(2) == std::optional<uint32_t>(0));
+  r.Set(t0 + 2000);
+  CHECK(W([&] { return r.car.counters().fall_backs == 1; }));
+  CHECK(r.car.PingMs(2) == std::optional<uint32_t>(60));
+  CHECK(r.car.PingMs(2, Path::kDirect) == std::nullopt);  // Task 26 A1 (P6-R29); was 0 (the window kept)
+  CHECK(Count(log, "carrier: ping 2 relay 60 direct none using relay") == 0);
+  r.Set(t0 + 10000);
+  CHECK(W([&] { return Count(log, "carrier: ping 2 relay 60 direct none using relay") == 1; }));
+  const uint32_t probes = r.car.counters().direct_probes_sent;
+  // Task 26 (P6-R24, P6-R33): right after the ping line, the room-end counters so far on a line of their own. Direct
+  // probes to 2: the slots t0, +250, +500 (3), the re-anchored slot at the fall-back t0 + 2000 (1), the slot due at the
+  // t0 + 10000 wake (8000 into the re-anchored 10 s of 250 ms slots: 1) = 5; answers 3; no game datagrams.
+  {
+    const std::string totals = "carrier: totals 2: switches 1 fall-backs 1 probes 5 answers 3 sent 0 received 0";
+    CHECK(probes == 5 && W([&] { return Count(log, totals) == 1; }));
+    const std::vector<std::string> all = log->All();
+    size_t ping_at = all.size();
+    for (size_t i = 0; i < all.size(); ++i)
+      if (all[i] == "carrier: ping 2 relay 60 direct none using relay") ping_at = i;
+    CHECK(ping_at + 1 < all.size() && all[ping_at + 1] == totals);
+  }
+  r.car.ClearRoom();
+  r.Set(t0 + 10010);
+  CHECK(Count(log, "carrier: direct 2: switches 1 fall-backs 1 probes " + std::to_string(probes) +
+                       " answers 3 sent 0 received 0") == 1);
+  r.car.Stop();
+  g_log_checks.push_back({log, {54321, r.fake.u.port, peer.u.port}, "ping per path"});
+}
+
+// Test 7b (Task 26 fix wave 1, A1, ruling P6-R29): a silence fall-back forgets the member's outstanding direct probe ids
+// and its direct window. Slots t0, +250, +500 answered at once: DIRECT at t0 + 500 (L), direct window {0, 0, 0}. On
+// DIRECT the path probe goes DIRECT every 250 ms: t0 + 750, +1000, +1250 (taken, never answered; the per-member cap
+// allows each: at most 3 recorded sends in the 1000 ms before each), +1500, +1750. At t0 + 2000 (1500 since L) the
+// fall-back, re-anchored there: the direct window is none at once. Then the three old ids are answered at t0 + 2000
+// (round trips 1250, 1000, 750; span 0 < 2000): with the ids kept they would switch back at once and fill the window.
+// Each is unsolicited: no switch, direct_answers unchanged, the direct median none. CONTROL: the probes sent after the
+// fall-back (the re-anchored slots t0 + 2000, +2250, +2500) answered at once still switch (second switch, median 0).
+// Wrong versions: either clear left out (each alone: the ids kept switch and count; the window kept reads 0 at once).
+void FallBackForgetsProbes() {
+  Lines* log = OwnLog();
+  Rig r;
+  Fake peer;
+  CHECK(peer.u.Open() && r.Up(true, false, log));
+  const wire::Token tok = Tok(0x9B);
+  const uint32_t t0 = 950000;
+  r.Set(t0);
+  r.car.SetRoom(RoomEp(tok, {{kMe, r.Ep()}, {2, peer.u.Ep()}}));
+  CHECK(ToDirect(r, peer, tok, 2, t0));
+  CHECK(r.car.PingMs(2, Path::kDirect) == std::optional<uint32_t>(0));
+  std::vector<Bytes> old;
+  for (uint32_t t : {t0 + 750, t0 + 1000, t0 + 1250}) {
+    r.Set(t);
+    auto p = TakeProbe(peer, tok, 2, t);
+    CHECK(p.has_value());
+    if (p) old.push_back(*p);
+  }
+  r.Set(t0 + 1500);
+  r.Set(t0 + 1750);
+  CHECK(r.car.counters().fall_backs == 0 && r.car.counters().switches == 1);
+  r.Set(t0 + 2000);
+  CHECK(W([&] { return r.car.counters().fall_backs == 1; }));
+  CHECK(r.car.PingMs(2, Path::kDirect) == std::nullopt);  // A1: the window forgotten at the fall-back
+  const CarrierCounters before = r.car.counters();
+  for (const Bytes& p : old) peer.u.Send(r.car.port(), DirectB(tok, 2, kMe, 2, p));
+  CHECK(old.size() == 3 &&
+        W([&] { return r.car.counters().direct_drop_unsolicited == before.direct_drop_unsolicited + 3; }));
+  Quiet();
+  CHECK(r.car.counters().direct_answers == before.direct_answers);  // A1: the old ids are not answers
+  CHECK(r.car.counters().switches == 1);                             // A1: no switch back
+  CHECK(r.car.PingMs(2, Path::kDirect) == std::nullopt && r.car.PingMs(2) == r.car.PingMs(2, Path::kRelay));
+  // CONTROL: the probes sent after the fall-back, answered at once, switch
+  for (uint32_t k = 0; k < 3; ++k) {
+    if (k > 0) r.Set(t0 + 2000 + 250 * k);
+    auto p = TakeProbe(peer, tok, 2, t0 + 2000 + 250 * k);
+    CHECK(p && Answer(r, peer, tok, 2, *p));
+    if (k < 2) CHECK(r.car.PingMs(2, Path::kDirect) == std::nullopt);  // none until fresh answers fill it
+  }
+  CHECK(r.car.counters().switches == 2 && r.car.counters().direct_answers == before.direct_answers + 3);
+  CHECK(r.car.PingMs(2, Path::kDirect) == std::optional<uint32_t>(0) && r.car.PingMs(2) == std::optional<uint32_t>(0));
+  CHECK(W([&] { return Count(log, "carrier: path 2 direct (3 answers)") == 2; }));
+  // Task 26 (P6-R24, P6-R33), a fixture where every counter differs: 3 game datagrams out (DIRECT) and 4 in, then each
+  // 250 ms path probe on DIRECT (t0 + 2750 .. t0 + 9750, 29) answered at once (no second fall-back: L stays within
+  // 250 of now). At t0 + 10000 (10000 since SetRoom) the probe of that wake (30th) goes before the ping lines. Totals:
+  // switches 2, fall-backs 1, probes 3 + 5 (t0 + 750 .. +1750) + 3 (t0 + 2000 .. +2500) + 30 = 41, answers 3 + 3 + 29 =
+  // 35, sent 3, received 4.
+  for (uint8_t k = 0; k < 3; ++k) CHECK(r.car.SendFromGame(2, Bytes{0x60, k}));
+  for (uint8_t k = 0; k < 4; ++k) peer.u.Send(r.car.port(), DirectB(tok, 2, kMe, 0, Bytes{0x70, k}));
+  CHECK(W([&] { return r.car.counters().direct_received == before.direct_received + 4; }));
+  {
+    Bytes d;
+    uint32_t from = 0;
+    while (r.car.RecvForGame(&d, &from)) {
+    }
+  }
+  for (uint32_t t = t0 + 2750; t <= t0 + 9750; t += 250) {
+    r.Set(t);
+    auto p = TakeProbe(peer, tok, 2, t);
+    CHECK(p && Answer(r, peer, tok, 2, *p));
+  }
+  CHECK(Count(log, "carrier: totals 2: switches 2 fall-backs 1 probes 40 answers 35 sent 3 received 4") == 0);
+  r.Set(t0 + 10000);
+  const std::string totals = "carrier: totals 2: switches 2 fall-backs 1 probes 41 answers 35 sent 3 received 4";
+  CHECK(W([&] { return Count(log, totals) == 1; }));
+  {
+    const std::vector<std::string> all = log->All();
+    size_t ping_at = all.size();
+    for (size_t i = 0; i < all.size(); ++i)
+      if (all[i].rfind("carrier: ping 2 relay ", 0) == 0) ping_at = i;
+    CHECK(ping_at + 1 < all.size() && all[ping_at + 1] == totals);
+    CHECK(CountPrefix(log, "carrier: ping 2 ") == 1 && CountPrefix(log, "carrier: totals ") == 1);
+  }
+  CHECK(r.car.counters().fall_backs == 1 && r.car.counters().direct_probes_sent == 41 &&
+        r.car.counters().direct_answers == 35);
+  r.car.Stop();
+  g_log_checks.push_back({log, {54321, r.fake.u.port, peer.u.port}, "fall-back forgets probes"});
+}
+
+// Test 8 (F2, F3): the caps. (a) Nine members on RELAY, no answers: member 10 introduced alone at c - 100, members 2-9
+// at c; wakes at c - 100 + 250k (the timer fires) and c + 250k up to c + 1000. Model (np_runs/ro/t24b/cap_model_rot.py,
+// the 24a rules and P6-R23's walk: the fires at c-100 .. c+650 refuse nobody, so the walk start moves one further each
+// time: 10, 2, 3, 4): sends per wake c-100: {10}, c: {2..9}, c+150: {10}, c+250: {2..9}, c+400: {10}, c+500: {2..9},
+// c+650: {10}, c+750 (walk from 4): {4,5,6,7} (the total cap: 4 + 24 + 4 = 32 in (c-250, c+750]), c+900 (a fire, walk
+// from 4): {8} (c-100 left the window: the refused slot of 8 is still due and goes out inside its slot; 9 is the first
+// refused, so the next walk starts at 9), c+1000: {9,10,2,3,4,5,6,7}; never more than 32 in total or 4 per member in
+// any (t-1000, t]; without the total cap 36. (b) The per-member cap on DIRECT: member 2 introduced at c with the path probe
+// timer firing at c - 100 + 250k (member 3, port 0, set the timer going); slots c, +250, +500 answered (DIRECT at
+// c + 500); the path probe at c + 650 goes (c, 250, 500 in (c-350, c+650]: 3), at c + 900 it is refused (c, 250, 500,
+// 650 in (c-100, c+900]: 4), at c + 1150 it goes (250, 500, 650: 3). Wrong versions: either cap removed; a refused
+// slot marked sent.
+void Caps() {
+  using Sends = std::vector<std::pair<uint32_t, uint32_t>>;  // (member, t)
+  const auto max_window = [](const std::vector<uint32_t>& ts) {
+    size_t most = 0;
+    for (uint32_t t : ts) {
+      size_t n = 0;
+      for (uint32_t s : ts) n += (s <= t && t - s < 1000) ? 1 : 0;
+      most = std::max(most, n);
+    }
+    return most;
+  };
+  {
+    Lines* log = OwnLog();
+    Rig r;
+    std::vector<std::unique_ptr<Fake>> peers;
+    bool open = true;
+    for (int i = 0; i < 9; ++i) {
+      peers.push_back(std::make_unique<Fake>());
+      open = peers.back()->u.Open() && open;
+    }
+    CHECK(open && r.Up(true, false, log));
+    const wire::Token tok = Tok(0x98);
+    const uint32_t c = 1000000;
+    std::vector<std::pair<uint32_t, Endpoint>> all = {{kMe, r.Ep()}};
+    for (uint32_t n = 2; n <= 10; ++n) all.push_back({n, peers[n - 2]->u.Ep()});
+    r.clock = c - 100;
+    r.car.SetRoom(RoomEp(tok, {{kMe, r.Ep()}, {10, peers[8]->u.Ep()}}));
+    r.Set(c - 100);
+    r.clock = c;
+    r.car.SetRoom(RoomEp(tok, all));
+    r.Set(c);
+    for (uint32_t x : {150u, 250u, 400u, 500u, 650u, 750u, 900u, 1000u}) r.Set(c + x);
+    Quiet();
+    Sends got;
+    std::vector<uint32_t> total;
+    size_t per_member_most = 0;
+    for (uint32_t n = 2; n <= 10; ++n) {
+      Fake& p = *peers[n - 2];
+      p.Pump(60);
+      std::vector<uint32_t> mine;
+      for (const Bytes& b : p.got) {
+        auto x = wire::DecodeDirect(b);
+        if (x && x->chan == 1 && x->to == n && x->payload.size() == 8) {
+          got.push_back({n, Le32(x->payload, 4) - c + 100});  // as an offset from c - 100
+          mine.push_back(Le32(x->payload, 4));
+          total.push_back(Le32(x->payload, 4));
+        }
+      }
+      per_member_most = std::max(per_member_most, max_window(mine));
+    }
+    std::sort(got.begin(), got.end());
+    Sends want;
+    const auto add = [&](std::initializer_list<uint32_t> ns, int at) {  // at: ms from c
+      for (uint32_t n : ns) want.push_back({n, uint32_t(at + 100)});
+    };
+    add({10}, -100);
+    add({2, 3, 4, 5, 6, 7, 8, 9}, 0);
+    add({10}, 150);
+    add({2, 3, 4, 5, 6, 7, 8, 9}, 250);
+    add({10}, 400);
+    add({2, 3, 4, 5, 6, 7, 8, 9}, 500);
+    add({10}, 650);
+    add({4, 5, 6, 7}, 750);
+    add({8}, 900);
+    add({9, 10, 2, 3, 4, 5, 6, 7}, 1000);
+    std::sort(want.begin(), want.end());
+    const size_t total_most = max_window(total);
+    std::printf("  caps (a): %zu direct probes, most in a window %zu in total and %zu per member; refused wakes %u\n",
+                got.size(), total_most, per_member_most, r.car.counters().direct_cap_refused);
+    if (got != want) {
+      std::printf("  caps (a) got (member, ms from c - 100):");
+      for (const auto& [n, at] : got) std::printf(" %u@%u", n, at);
+      std::printf("\n");
+    }
+    CHECK(got == want);
+    CHECK(total_most == 32 && per_member_most <= 4);
+    CHECK(r.car.counters().direct_cap_refused > 0 && r.car.counters().direct_probes_sent == want.size());
+    r.car.Stop();
+    std::vector<uint16_t> ports = {54321, r.fake.u.port};
+    for (auto& p : peers) ports.push_back(p->u.port);
+    g_log_checks.push_back({log, ports, "caps nine"});
+  }
+  {
+    Lines* log = OwnLog();
+    Rig r;
+    Fake peer;
+    CHECK(peer.u.Open() && r.Up(true, false, log));
+    const wire::Token tok = Tok(0x99);
+    const uint32_t c = 1100000;
+    const Endpoint none{{127, 0, 0, 1}, 0};
+    r.clock = c - 100;
+    r.car.SetRoom(RoomEp(tok, {{kMe, r.Ep()}, {3, none}}));
+    r.Set(c - 100);  // the timer fires: c - 100, then c + 150, c + 400, ...
+    r.clock = c;
+    r.car.SetRoom(RoomEp(tok, {{kMe, r.Ep()}, {2, peer.u.Ep()}, {3, none}}));
+    std::vector<uint32_t> sent;
+    for (uint32_t x : {0u, 250u, 500u}) {
+      if (x > 0) {
+        r.Set(c + x - 100);  // a timer wake: relay probes only
+        r.Set(c + x);
+      }
+      auto p = TakeProbe(peer, tok, 2, c + x);
+      CHECK(p && Answer(r, peer, tok, 2, *p));
+      sent.push_back(c + x);
+    }
+    CHECK(r.car.counters().switches == 1);
+    r.Set(c + 650);
+    auto p650 = TakeProbe(peer, tok, 2, c + 650);
+    CHECK(p650 && Answer(r, peer, tok, 2, *p650));
+    r.Set(c + 900);
+    Quiet();
+    CHECK(r.car.counters().direct_cap_refused == 1);
+    r.Set(c + 1150);
+    auto p1150 = TakeProbe(peer, tok, 2, c + 1150);
+    CHECK(p1150.has_value());
+    peer.Pump(60);
+    std::vector<uint32_t> all;
+    for (const Bytes& b : peer.got) {
+      auto x = wire::DecodeDirect(b);
+      if (x && x->chan == 1) all.push_back(Le32(x->payload, 4));
+    }
+    std::printf("  caps (b): direct probes to member 2 at");
+    for (uint32_t t : all) std::printf(" c+%u", t - c);
+    std::printf("; most in a window %zu\n", max_window(all));
+    CHECK(all == (std::vector<uint32_t>{c, c + 250, c + 500, c + 650, c + 1150}));
+    CHECK(max_window(all) == 4 && r.car.counters().switches == 1 && r.car.counters().fall_backs == 0);
+    r.car.Stop();
+    g_log_checks.push_back({log, {54321, r.fake.u.port, peer.u.port}, "caps per member"});
+  }
+}
+
+// Test 9 (F9): MEMBERS again with the same endpoints while DIRECT: still DIRECT (no fall-back, no new line); with
+// member 2's endpoint changed: back to RELAY with "path 2 relay (new endpoint)", the direct window forgotten, the next
+// game datagram a RELAY. Wrong versions: every MEMBERS re-introducing (a fall-back per MEMBERS); the change not noticed.
+void RepeatedMembers() {
+  Lines* log = OwnLog();
+  Rig r;
+  Fake peer, moved;
+  CHECK(peer.u.Open() && moved.u.Open() && r.Up(true, false, log));
+  const wire::Token tok = Tok(0x9A);
+  const uint32_t t0 = 1200000;
+  r.Set(t0);
+  r.car.SetRoom(RoomEp(tok, {{kMe, r.Ep()}, {2, peer.u.Ep()}}));
+  CHECK(ToDirect(r, peer, tok, 2, t0));
+  CHECK(r.car.PingMs(2, Path::kDirect).has_value());
+  r.car.SetRoom(RoomEp(tok, {{kMe, r.Ep()}, {2, peer.u.Ep()}}));
+  r.Set(t0 + 510);
+  CHECK(r.car.counters().fall_backs == 0 && r.car.counters().switches == 1);
+  CHECK(r.car.SendFromGame(2, Bytes{0x11}));
+  CHECK(peer.Take(wire::kKindDirect, [](const Bytes& b) { return DChan(b, 0); }).has_value());
+  r.car.SetRoom(RoomEp(tok, {{kMe, r.Ep()}, {2, moved.u.Ep()}}));
+  r.Set(t0 + 520);
+  CHECK(W([&] { return Count(log, "carrier: path 2 relay (new endpoint)") == 1; }));
+  CHECK(r.car.counters().fall_backs == 1 && r.car.PingMs(2, Path::kDirect) == std::nullopt);
+  CHECK(r.car.SendFromGame(2, Bytes{0x22}));
+  CHECK(r.fake.Take(wire::kKindRelay, [](const Bytes& b) {
+    auto m = wire::DecodeRelay(b);
+    return m && m->chan == 0 && m->payload == Bytes{0x22};
+  }).has_value());
+  CHECK(moved.Drain(wire::kKindDirect, 60, [](const Bytes& b) { return DChan(b, 0); }) == 0);
+  r.car.Stop();
+  g_log_checks.push_back({log, {54321, r.fake.u.port, peer.u.port, moved.u.port}, "repeated members"});
+}
+
+// Test 10 (#0802): SetRoom 10 000 times alternating {us, 2} / {us, 3} under ONE token while DIRECT chan 0 datagrams
+// arrive from 2, 3 and 9 (each from its own MEMBERS endpoint). Invariants, each about ONE observation: every delivered
+// `from` is 2 or 3; after both threads ended and the carrier went quiet, one counters() read balances delivered +
+// dropped against what was fed (a DIRECT is never held).
+void DirectLocks() {
+  Lines* log = OwnLog();
+  Rig r;
+  Fake p2, p3, p9;
+  CHECK(p2.u.Open() && p3.u.Open() && p9.u.Open() && r.Up(true, false, log));
+  const wire::Token tok = Tok(0x9B);
+  r.Set(1300000);
+  const wire::Members s2 = RoomEp(tok, {{kMe, r.Ep()}, {2, p2.u.Ep()}});
+  const wire::Members s3 = RoomEp(tok, {{kMe, r.Ep()}, {3, p3.u.Ep()}});
+  r.car.SetRoom(s2);
+  std::atomic<bool> feeding{true}, setting{true};
+  std::atomic<int> fed{0};
+  std::thread setter([&] {
+    for (int i = 0; i < 10000; ++i) {
+      r.car.SetRoom(i % 2 == 0 ? s3 : s2);
+      if (i % 100 == 99) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    setting = false;
+  });
+  std::thread feeder([&] {
+    Fake* srcs[3] = {&p2, &p3, &p9};
+    const uint32_t froms[3] = {2, 3, 9};
+    for (int i = 0; i < 6000; ++i) {
+      srcs[i % 3]->u.Send(r.car.port(), DirectB(tok, froms[i % 3], kMe, 0, {uint8_t(i)}));
+      ++fed;
+      if (i % 32 == 31) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    feeding = false;
+  });
+  int delivered = 0;
+  bool only_members = true;
+  Bytes d;
+  uint32_t from = 0;
+  while (feeding.load() || setting.load()) {
+    while (r.car.RecvForGame(&d, &from)) {
+      ++delivered;
+      if (from != 2 && from != 3) only_members = false;
+    }
+    std::this_thread::yield();
+  }
+  setter.join();
+  feeder.join();
+  const bool balanced = W([&] {
+    while (r.car.RecvForGame(&d, &from)) {
+      ++delivered;
+      if (from != 2 && from != 3) only_members = false;
+    }
+    const auto c = r.car.counters();
+    return uint32_t(delivered) + c.DroppedTotal() == uint32_t(fed.load());
+  });
+  const auto c = r.car.counters();
+  std::printf("  direct locks: fed %d delivered %d dropped %u (from %u source %u in_full %u) direct_received %u\n",
+              fed.load(), delivered, c.DroppedTotal(), c.drop_from, c.direct_drop_source, c.in_full, c.direct_received);
+  CHECK(only_members);
+  CHECK(balanced);
+  CHECK(delivered > 0 && c.drop_from > 0);
+  r.car.Stop();
+  g_log_checks.push_back({log, {54321, r.fake.u.port, p2.u.port, p3.u.port, p9.u.port}, "direct locks"});
+}
+
+// Fix round 1 (review1 I1, I2; ruling P6-R23): the total cap with members on DIRECT. Eight members (`first`) are
+// introduced at c and answer every direct probe at the clock value it was sent at, so all eight switch at c + 500;
+// from c + 750 their 250 ms path probes alone fill the total cap (8 per fire, 4 fires in any (t-1000, t]: 32). The
+// joiners are introduced at c + 2100 (a wake that is not a timer fire; the window then holds the fires c+1250..c+2000:
+// 32, so their slot 0 is refused and stays due). The clock then steps by 250 ms (every step a timer fire) to c + 12000.
+// Model of exactly this drive: np_runs/ro/t24b/rot_test_model.py (rotation per P6-R23: each fire's walk starts at the
+// first member the total cap refused at the previous fire, else one further). Asserted: (a) no (t-1000, t] holds more
+// than 32 direct probes, and the cap did refuse (direct_cap_refused > 0); (b) from c + 4000 to c + 12000 every member
+// has a direct probe in every 1000 ms window, and nothing fell back; (c) every joiner switched (its line, and the
+// switch count). Wrong versions: the fixed ascending order (S1, S3: the high-numbered joiners are visited last and
+// refused at every fire, never DIRECT; S2: joiner 2 is visited first and member 27, last, is refused at every fire and
+// falls back at c + 3500); the total cap skipped at the DIRECT site (36 or more in a window).
+void CapRotation() {
+  const auto scenario = [](const char* label, const std::vector<uint32_t>& first, const std::vector<uint32_t>& joiners,
+                           uint8_t tok_byte) {
+    Lines* log = OwnLog();
+    Rig r;
+    std::map<uint32_t, std::unique_ptr<Fake>> peers;
+    bool open = true;
+    for (uint32_t n : first) open = (peers[n] = std::make_unique<Fake>())->u.Open() && open;
+    for (uint32_t n : joiners) open = (peers[n] = std::make_unique<Fake>())->u.Open() && open;
+    CHECK(open && r.Up(true, false, log));
+    const wire::Token tok = Tok(tok_byte);
+    const uint32_t c = 1400000, end = c + 12000;
+    std::vector<std::pair<uint32_t, Endpoint>> ms = {{kMe, r.Ep()}};
+    for (uint32_t n : first) ms.push_back({n, peers[n]->u.Ep()});
+    std::vector<std::pair<uint32_t, uint32_t>> sends;  // (member, t)
+    uint32_t answered = 0;
+    // every direct probe that reached a peer is answered (the clock has not moved since it was sent)
+    const auto answer_all = [&] {
+      for (int quiet = 0; quiet < 2;) {
+        bool any = false;
+        for (auto& [n, p] : peers)
+          while (auto d = p->u.Recv(0)) {
+            auto x = wire::DecodeDirect(*d);
+            if (!x || x->chan != 1 || x->to != n || x->from != kMe || x->payload.size() != 8) continue;
+            sends.push_back({n, Le32(x->payload, 4)});
+            p->u.Send(r.car.port(), DirectB(tok, n, kMe, 2, x->payload));
+            ++answered;
+            any = true;
+          }
+        quiet = any ? 0 : quiet + 1;
+        if (!any) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      W([&] { return r.car.counters().direct_answers == answered; });
+    };
+    r.clock = c;
+    r.car.SetRoom(RoomEp(tok, ms));
+    for (uint32_t t = c; t <= end; t += 250) {
+      if (t == c + 2250) {  // the joiners, at c + 2100
+        for (uint32_t n : joiners) ms.push_back({n, peers[n]->u.Ep()});
+        r.clock = c + 2100;
+        r.car.SetRoom(RoomEp(tok, ms));
+        r.Set(c + 2100);
+        answer_all();
+      }
+      r.Set(t);
+      answer_all();
+    }
+    const CarrierCounters k = r.car.counters();
+    std::vector<uint32_t> all;
+    for (const auto& s : sends) all.push_back(s.second);
+    size_t most = 0;
+    for (uint32_t t : all) {
+      size_t n = 0;
+      for (uint32_t s : all) n += (s <= t && t - s < 1000) ? 1 : 0;
+      most = std::max(most, n);
+    }
+    std::vector<uint32_t> holes;
+    for (const auto& [n, p] : peers) {
+      std::vector<uint32_t> pts = {c + 4000};
+      for (const auto& s : sends)
+        if (s.first == n && s.second >= c + 4000) pts.push_back(s.second);
+      std::sort(pts.begin(), pts.end());
+      pts.push_back(end);
+      for (size_t i = 1; i < pts.size(); ++i)
+        if (pts[i] - pts[i - 1] >= 1000) {
+          holes.push_back(n);
+          break;
+        }
+    }
+    int joiner_lines = 0;
+    for (uint32_t n : joiners) joiner_lines += Count(log, "carrier: path " + std::to_string(n) + " direct (3 answers)");
+    std::printf("  cap rotation %s: %zu direct probes, most in a window %zu, refused wakes %u, switches %u, fall-backs "
+                "%u, members with a 1000 ms hole:", label, all.size(), most, k.direct_cap_refused, k.switches,
+                k.fall_backs);
+    for (uint32_t n : holes) std::printf(" %u", n);
+    std::printf("\n");
+    CHECK(most <= 32);                                                                  // (a)
+    CHECK(k.direct_cap_refused > 0);                                                    // (a) the cap was exercised
+    CHECK(holes.empty());                                                               // (b)
+    CHECK(k.fall_backs == 0);                                                           // (b)
+    CHECK(k.switches == first.size() + joiners.size());                                 // (c)
+    CHECK(joiner_lines == int(joiners.size()));                                         // (c)
+    r.car.Stop();
+    std::vector<uint16_t> ports = {54321, r.fake.u.port};
+    for (auto& [n, p] : peers) ports.push_back(p->u.port);
+    g_log_checks.push_back({log, ports, label});
+  };
+  scenario("S1 8 + joiner 11", {2, 3, 4, 5, 6, 7, 8, 9}, {11}, 0x9C);
+  scenario("S2 8 (20-27) + joiner 2", {20, 21, 22, 23, 24, 25, 26, 27}, {2}, 0x9D);
+  scenario("S3 8 + 7 joiners", {2, 3, 4, 5, 6, 7, 8, 9}, {10, 11, 12, 13, 14, 15, 16}, 0x9E);
+}
+
+// Test 11 (F13): every direct test carrier's own log, grepped on its own: no dotted address, and none of the ports of
+// its fake server, of HELLO_OK (54321) or of any OTHER member's endpoint (its own start line names its own port).
+void DirectLogs() {
+  const std::regex dotted(R"((^|[^0-9])[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}([^0-9]|$))");
+  for (const LogCheck& lc : g_log_checks) {
+    const auto lines = lc.lines->All();
+    int addr = 0, port = 0;
+    for (const auto& l : lines) {
+      if (std::regex_search(l, dotted)) {
+        ++addr;
+        std::printf("  %s: address in a log line: %s\n", lc.label.c_str(), l.c_str());
+      }
+      for (uint16_t p : lc.ports)
+        if (std::regex_search(l, std::regex("(^|[^0-9])" + std::to_string(p) + "([^0-9]|$)"))) {
+          ++port;
+          std::printf("  %s: port %u in a log line: %s\n", lc.label.c_str(), unsigned(p), l.c_str());
+        }
+    }
+    const bool started = CountPrefix(lc.lines, "carrier: started (player ") == 1;
+    if (!(started && addr == 0 && port == 0))
+      std::printf("  %s: %zu lines, started %d\n", lc.label.c_str(), lines.size(), started);
+    CHECK(started && addr == 0 && port == 0);
+  }
+  CHECK(g_log_checks.size() == 16);  // Task 26 A1: FallBackForgetsProbes's log is the 16th
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Start, ports, Stop. Wrong versions: a start without a server or number; two starts; a second copy that fails
 // instead of taking another port (R88).
 void StartAndPorts() {
@@ -1256,6 +2139,19 @@ int main() {
   RoomKept();
   Locks();
   StartAndPorts();
+  // Phase 6, Task 24b: the direct path
+  DirectSend();
+  DirectDrops();
+  TwoCarriers();
+  Blocked();
+  Unsolicited();
+  PingPerPath();
+  FallBackForgetsProbes();  // Task 26 A1
+  Caps();
+  RepeatedMembers();
+  DirectLocks();
+  CapRotation();
+  DirectLogs();
   // a session whose fake port is known, for the grep (the HELLO_OK port 54321 is in every Rig's answers)
   std::vector<uint16_t> ports = {54321};
   {

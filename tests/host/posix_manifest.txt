@@ -94,6 +94,7 @@ rp_verify | tests/host/rp_verify_host_test.cpp src/retail/rp_verify.cpp | -D_GLI
 rpo_board_hold | tests/host/rpo_board_hold_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 rpo_costume_gate | tests/host/rpo_costume_gate_host_test.cpp src/retail/rpo_costume_gate.cpp | -D_GLIBCXX_ASSERTIONS
 rpo_delay | tests/host/rpo_delay_host_test.cpp src/retail/rpo_delay.cpp | -D_GLIBCXX_ASSERTIONS
+rpo_paths | tests/host/rpo_paths_host_test.cpp src/retail/rpo_paths.cpp | -D_GLIBCXX_ASSERTIONS
 select_window | tests/host/select_window_host_test.cpp src/doa4_select_window.cpp src/doa4_suits_labels.cpp src/doa4_afs_overlay.cpp | -D_GLIBCXX_ASSERTIONS
 suits_bust | tests/host/suits_bust_test.cpp | -I src
 suits_import_flow | tests/host/suits_import_flow_host_test.cpp src/doa4_suits_import_flow.cpp |

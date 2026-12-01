@@ -1,6 +1,8 @@
 """Build the Linux server bundle for the droplet (plan Task 7; DROPLET.md Part B).
 
-    py -3 -I make_bundle.py --key <server.key> --out <bundle.tar.gz> [--build <id> ...]
+    py -3 -I make_bundle.py --key <server.key> --out <bundle.tar.gz> [--build <id> ...] [--go <go>]
+
+The go binary is --go, else D4RO_GO (when set and not empty), else go on PATH, else the script refuses.
 
 Cross-builds d4ro-server (GOOS=linux GOARCH=amd64 CGO_ENABLED=0, -trimpath) and packs exactly four
 files at the top of a .tar.gz: d4ro-server, d4ro.json (this folder's, with "builds" replaced when
@@ -22,7 +24,6 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVER = os.path.dirname(HERE)
 WORKTREE = os.path.dirname(SERVER)
-DEFAULT_GO = r"C:/Users/fsop1/tools/go/bin/go.exe"
 NAMES = ["d4ro-server", "d4ro.json", "d4ro.service", "server.key"]
 MODES = {"d4ro-server": 0o755, "d4ro.json": 0o644, "d4ro.service": 0o644, "server.key": 0o600}
 ELF = bytes([0x7F]) + b"ELF"
@@ -33,13 +34,22 @@ def inside(path, root):
     return path == root or path.startswith(root + os.sep)
 
 
+def resolve_go(arg):
+    """Task 26 sweep (#0881): the go binary: --go when given, else D4RO_GO when set and not empty, else go on PATH
+    (shutil.which); None when none resolves."""
+    return arg or os.environ.get("D4RO_GO") or shutil.which("go")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--key", required=True, help="the server's private key file (32-byte seed)")
     ap.add_argument("--out", required=True, help="the bundle to write (.tar.gz)")
     ap.add_argument("--build", action="append", default=[], help="a build id the server serves (repeatable)")
-    ap.add_argument("--go", default=os.environ.get("D4RO_GO", DEFAULT_GO), help="the go binary")
+    ap.add_argument("--go", default=None, help="the go binary (default: D4RO_GO, else go on PATH)")
     a = ap.parse_args()
+    go = resolve_go(a.go)
+    if not go:
+        sys.exit("make_bundle: no go binary: pass --go, set D4RO_GO, or put go on PATH")
 
     with open(a.key, "rb") as f:
         key = f.read()
@@ -60,7 +70,7 @@ def main():
         env = dict(os.environ, GOOS="linux", GOARCH="amd64", CGO_ENABLED="0",
                    GOFLAGS="-mod=mod", GOTOOLCHAIN="local", GOPROXY="off", GOTELEMETRY="off")
         exe = os.path.join(tmp, "d4ro-server")
-        subprocess.run([a.go, "build", "-trimpath", "-o", exe, "./cmd/d4ro-server"], cwd=SERVER, env=env, check=True)
+        subprocess.run([go, "build", "-trimpath", "-o", exe, "./cmd/d4ro-server"], cwd=SERVER, env=env, check=True)
         with open(exe, "rb") as f:
             if f.read(4) != ELF:
                 sys.exit("make_bundle: the built program is not an ELF file")

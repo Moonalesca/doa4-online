@@ -141,12 +141,12 @@ static void OnlineChecks(const std::string& missing) {
   {  // online with nothing else: the built-ins of rpo_config.h, DOA4_RPO_UDP_PORT's default 7240; needs neither
      // DOA4_RP_INDEX nor DOA4_RP_DIR. Ruling R283: the default build keeps kServerHost "" and kServerKey all zero (the
      // key pin there cannot tell "applied" from "left at the default"); the two-PC test build has the droplet's
-     // address and key, so its pin can: the key is hex-encoded and compared with the ledger's text (L22c), so a wrong
-     // byte in rpo_config.h is a FAIL.
+     // DNS name (P6-R36) and key, so its pin can: the name is compared as a literal and the key is hex-encoded and
+     // compared with the ledger's text (L22c), so a wrong byte in rpo_config.h is a FAIL.
     const Switch o = Run(Online());
     CHECK(o.mode == Mode::kOnline && o.problem.empty());
 #ifdef DOA4_RPO_TEST_BUILD
-    CHECK(o.rpo_host == "134.199.251.114" && o.rpo_port == 7400 && !o.rpo_server_given);
+    CHECK(o.rpo_host == "doa4online.duckdns.org" && o.rpo_port == 7400 && !o.rpo_server_given);
     CHECK(Hex(o.rpo_key) == "981820baf3521feb9f1711fbd8329836d2160248a704028d4cd58913b582fc81" && !o.rpo_key_given);
 #else
     CHECK(o.rpo_host.empty() && o.rpo_port == 7400 && !o.rpo_server_given);

@@ -6,7 +6,9 @@
 // - first (Task 21, R256): when rpo_costume_gate.h RetailMaxCaptured() is false (the image's costume maxima were not
 //   captured in OnPostLoadXexImage), kOffline with gate::kNoTablesText, before the identity is read: no client, no
 //   carrier, Number() 0. Task 21 also: FinishCreate / FinishJoin returning 0 call gate::OnRoomEntered, and Report of a
-//   delete, or of a non-host's leave, of the current sid calls gate::OnRoomLeft (rpo_costume_gate.h), as does
+//   delete, or of a non-host's leave, of the current sid calls gate::OnRoomLeft (rpo_costume_gate.h), and so does one of
+//   the sid that turned the gate on after the current sid moved (Task 26 I1, P6-R32: a leave only when that sid was
+//   joined, not hosted), as does
 //   UndeliveredCreate for the success it undoes (fix round 1, R259: that success never put the game in a room).
 // - loads or creates the identity file <user_data>/online/identity (rpo_identity.h). An error refuses the start
 //   (kRefusedToStart): kUnreadable and kMalformed give "DOA ONLINE cannot start: the identity file <full path> cannot
@@ -388,7 +390,8 @@ std::map<uint64_t, ListedRoom> LastRoomList();  // the kept entries of the lates
 // An empty data is none at every step. Never pending.
 //
 // The ping (design 7.5, R112): PingFor(xnaddr), number = rpo_addr.h NumberOfXnAddr(xnaddr), in order: (a) kMeasured:
-// the carrier's median round trip to that member (PingMs; M1 is relay only, the path in use); (b) kServerSum: own
+// the carrier's median round trip to that member (PingMs: the window of the path in use, direct or relay, Phase 6);
+// (b) kServerSum: own
 // ServerRttMs() plus the host_rtt_ms of the first listing whose host_number is the number (the joined copy, then
 // LastRoomList() in sid order), only when own RTT has a value and that host_rtt_ms is not 0 (0 = the host never
 // reported, R21); (c) kFixed: kFixedPingMs. An XNADDR that is no player's, our own number, or a member with neither:

@@ -4,7 +4,9 @@
 // The gate's rule. RetailOnly() is true from the moment the game's room create or join completes with success
 // (rpo_live.cpp FinishCreate / FinishJoin returning 0 call OnRoomEntered) until the game leaves or deletes that room
 // (rpo_live.cpp Report of a delete, or of a leave that is not a host's report of a member leaving, for the current room:
-// OnRoomLeft), or until rpo_live's UndeliveredCreate undoes that success (fix round 1, R259: the game was never told,
+// OnRoomLeft; Task 26 I1, P6-R28/R32: the same for the room that turned it on when a create or join of another sid has
+// moved the current room since, a leave counting only when that room was joined, not hosted), or until rpo_live's
+// UndeliveredCreate undoes that success (fix round 1, R259: the game was never told,
 // so it never was in that room). Nothing else touches it: a MEMBERS message whatever its verdict, a re-create after ACK
 // status 3, a re-join, a ROOM_GONE, a lost server link and the take-over of a silent host change nothing. Outside rooms
 // it is false.

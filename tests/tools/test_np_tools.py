@@ -7552,6 +7552,35 @@ def test_rp_pair_server_env(root):
           f"rp_pair server env: the copies and the server child are gone: {pids} alive {rp_alive(pids)}\n{v}")
 
 
+def test_rp_pair_server_block_direct(root):
+    # Phase 6 Task 24b (ruling F10): --block-direct-copy N under --server-run-dir sets DOA4_RPO_BLOCK_DIRECT=1 in copy N's
+    # environment and in no other copy's; nothing else of the caller's RPO_PASS reaches either copy (the caller's own
+    # DOA4_RPO_BLOCK_DIRECT=0 and DOA4_RPO_UDP_PORT included). Run for N = 1 and N = 2, so "always copy 1" and "both
+    # copies" are both excluded.
+    for n_blocked in (1, 2):
+        name = f"bd{n_blocked}"
+        (code, out, runs), d = rp_srv_run(root, name, "both quit\n", "--rp", "online", "--block-direct-copy", str(n_blocked),
+                                          "--server-counts-wait", "10", server_dir=os.path.join(root, "np_runs", name),
+                                          DOA4_RPO_SERVER="10.1.2.3:9", DOA4_RPO_UDP_PORT="7241",
+                                          DOA4_RPO_BLOCK_DIRECT="0")
+        v = rp_verdict(runs, name)
+        pub = rp_text(os.path.join(d, "server.pub")).strip()
+        check(code == 0 and rp_first(v) == "verdict ok" and re.fullmatch(r"[0-9a-f]{64}", pub) is not None,
+              f"rp_pair block direct {n_blocked}: the run is ok: exit {code}\n{v}\n{out}")
+        for n in (1, 2):
+            rep = rp_report(runs, name, n)
+            got = {k[4:]: val for k, val in rep.items() if k.startswith("env DOA4_RP")}
+            want = {"DOA4_RP": "online", "DOA4_RPO_SERVER": "127.0.0.1:7400", "DOA4_RPO_KEY": pub, "DOA4_RPO_ALLOW_PRIVATE": "1"}
+            if n == n_blocked:
+                want["DOA4_RPO_BLOCK_DIRECT"] = "1"
+            check(got == want, f"rp_pair block direct {n_blocked}: copy {n}'s DOA4_RP* values: {got}, want {want}")
+            cmdtxt = rp_text(os.path.join(runs, f"{name}_{n}", "command.txt"))
+            check(("DOA4_RPO_BLOCK_DIRECT=1\n" in cmdtxt) == (n == n_blocked) and "DOA4_RPO_BLOCK_DIRECT=0" not in cmdtxt,
+                  f"rp_pair block direct {n_blocked}: copy {n}'s command.txt: {cmdtxt!r}")
+        check(rp_srv_gone(rp_pids(runs, name) + rp_srv_calls(d)[1]) == [],
+              f"rp_pair block direct {n_blocked}: every process is gone")
+
+
 def test_rp_pair_server_norp(root):
     # R185 (item 2): D without --rp: the copies get no DOA4_RP* at all (as a plain run), the server is still started (with
     # --server-delay-ms passed on as --debug-delay-ms) and stopped
@@ -7580,6 +7609,12 @@ def test_rp_pair_server_refusals(root):
         ("sdn", "both quit\n", ("--server-run-dir", d, "--server-delay-ms", "-1"), "--server-delay-ms '-1' is not a whole number of 0 or more"),
         ("sdx", "both quit\n", ("--server-run-dir", d, "--server-delay-ms", "1.5"), "--server-delay-ms '1.5' is not a whole number of 0 or more"),
         ("scz", "both quit\n", ("--server-run-dir", d, "--server-counts-wait", "0"), "--server-counts-wait 0 is not a finite number of seconds above 0"),
+        # Phase 6 Task 24b (F10): --block-direct-copy needs --server-run-dir, and names a copy that runs
+        ("sbd", "both quit\n", ("--rp", "online", "--block-direct-copy", "1"), "--block-direct-copy works only with --server-run-dir"),
+        ("sbv", "both quit\n", ("--server-run-dir", d, "--rp", "online", "--block-direct-copy", "3"),
+         "--block-direct-copy '3' is not a copy that runs (1 or 2; 1 with --solo)"),
+        ("sbs", "1 quit\n", ("--server-run-dir", d, "--rp", "online", "--solo", "--block-direct-copy", "2"),
+         "--block-direct-copy '2' is not a copy that runs (1 or 2; 1 with --solo)"),
         ("sstep", "1 quit\nserver stop\n", ("--solo",), "line 2: a server stop step needs --server-run-dir"),
         ("spar", "server start\n1 quit\n", ("--solo", "--server-run-dir", d), "line 1: a server step is 'server stop' and nothing else"),
     ]
@@ -7784,6 +7819,14 @@ def rpo_server_start(srv, run_dir, go):
         return f"raised {type(e).__name__}: {e}"
 
 
+def names_a_user_folder(text):
+    # Task 26 M4: a "c:/users/" path, or the account name of whoever runs the tests (the home folder's basename, built
+    # at run time so no tracked file holds it; skipped when empty)
+    account = os.path.basename(os.path.normpath(os.path.expanduser("~"))).lower()
+    low = text.lower()
+    return "c:/users/" in low.replace("\\", "/") or (account != "" and account in low)
+
+
 def test_rpo_tools_go_binary(root):
     # review T4: rpo_server.py and rpo_probe.py hold no user's path; the go binary is D4RO_GO when set and not empty, else go
     # on PATH (shutil.which), else none, which each tool refuses before running anything (in process: nothing is started)
@@ -7804,8 +7847,7 @@ def test_rpo_tools_go_binary(root):
     try:
         for name in ("rpo_server", "rpo_probe"):
             text = rp_text(os.path.join(TOOLS, name + ".py"))
-            check(text != "" and "c:/users/" not in text.lower().replace("\\", "/") and "fsop1" not in text.lower(),
-                  f"{name}.py: names no user's folder")
+            check(text != "" and not names_a_user_folder(text), f"{name}.py: names no user's folder")
             mod = load(name)
             dg = getattr(mod, "default_go", None)
             got = {}
@@ -7835,6 +7877,67 @@ def test_rpo_tools_go_binary(root):
         check(got.startswith("rpo_server: no go binary") and not os.path.exists(run_dir),
               f"rpo_server start: no go binary: refused before anything: {got!r}")
     finally:
+        for k, val in saved.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
+
+
+def test_make_bundle_go_binary(root):
+    # Task 26 sweep (#0881, ruling P6-R31): server/deploy/make_bundle.py holds no user's path; the go binary is --go when
+    # given, else D4RO_GO when set and not empty, else go on PATH (shutil.which), else none, which main() refuses before it
+    # reads the key or writes anything
+    path = os.path.join(os.path.dirname(TOOLS), "server", "deploy", "make_bundle.py")
+    text = rp_text(path)
+    check(text != "" and not names_a_user_folder(text), "make_bundle.py: names no user's folder")
+    spec = importlib.util.spec_from_file_location("make_bundle", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    gobin, nobin = os.path.join(root, "gobin"), os.path.join(root, "nobin")
+    os.makedirs(gobin)
+    os.makedirs(nobin)
+    fake_go = os.path.join(gobin, "go.exe")
+    open(fake_go, "wb").close()
+    saved = {k: os.environ.get(k) for k in ("D4RO_GO", "PATH")}
+    old_argv = sys.argv
+
+    def env(go, path_value):
+        if go is None:
+            os.environ.pop("D4RO_GO", None)
+        else:
+            os.environ["D4RO_GO"] = go
+        os.environ["PATH"] = path_value
+
+    try:
+        rg = getattr(mod, "resolve_go", None)
+        got = {}
+        for label, arg, go, path_value in (("arg", "Y:/go/bin/go.exe", "X:/tools/go/bin/go.exe", gobin),
+                                           ("set", None, "X:/tools/go/bin/go.exe", gobin), ("unset", None, None, gobin),
+                                           ("empty", None, "", gobin), ("none", None, None, nobin)):
+            env(go, path_value)
+            got[label] = rg(arg) if rg else "missing"
+        check(got["arg"] == "Y:/go/bin/go.exe", f"make_bundle: --go wins over D4RO_GO and PATH: {got}")
+        check(got["set"] == "X:/tools/go/bin/go.exe", f"make_bundle: D4RO_GO wins over PATH: {got}")
+        check(isinstance(got["unset"], str) and os.path.normcase(got["unset"]) == os.path.normcase(fake_go)
+              and got["empty"] == got["unset"], f"make_bundle: without D4RO_GO (or with it empty), go on PATH: {got}")
+        check(got["none"] is None, f"make_bundle: no --go, no D4RO_GO, no go on PATH: none: {got}")
+        # nothing resolves: main() refuses with a clear message before reading the key (a key path that does not exist)
+        # or writing --out
+        env(None, nobin)
+        out = os.path.join(root, "bundle.tar.gz")
+        sys.argv = [path, "--key", os.path.join(root, "no-such.key"), "--out", out]
+        try:
+            mod.main()
+            rc = "returned"
+        except SystemExit as e:
+            rc = e.code
+        except Exception as e:
+            rc = f"raised {type(e).__name__}: {e}"
+        check(isinstance(rc, str) and rc.startswith("make_bundle: no go binary") and not os.path.exists(out),
+              f"make_bundle: no go binary: refused before anything: {rc!r}")
+    finally:
+        sys.argv = old_argv
         for k, val in saved.items():
             if val is None:
                 os.environ.pop(k, None)

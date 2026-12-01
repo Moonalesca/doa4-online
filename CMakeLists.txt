@@ -163,6 +163,7 @@ set(DEADORALIVE4_SOURCES
     src/retail/rpo_net.cpp
     src/retail/rpo_carrier.cpp
     src/retail/rpo_ping.cpp
+    src/retail/rpo_paths.cpp
     src/retail/rpo_unsent.cpp
     src/retail/rpo_stats.cpp
     src/retail/rpo_sessions.cpp

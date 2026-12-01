@@ -238,9 +238,6 @@ static void RestoreAfterKeepsNewerValue() {
 }
 
 static void Texts() {
-  CHECK(std::string_view(dl::kNoteHighPing) ==
-        "If the game feels unresponsive on a high latency connection (100+ ping), the host can try setting the input "
-        "delay manually to 3 frames and see if responsiveness improves.");
   CHECK(std::string_view(dl::kNoteWatch) ==
         "In DOA ONLINE rooms of 3 or more, a match the host only watches uses Auto.");
   CHECK(dl::LastMatchText(4) == "Last match: delay 4 frames");

@@ -26,7 +26,7 @@ There is no game data in it. Each player uses their own Dead or Alive 4 game fil
 ## What this build does
 
 - **It signs in to our test server at every start.** Nothing needs to be set for that. The server is
-  134.199.251.114, port 7400 (TCP and UDP).
+  doa4online.duckdns.org, port 7400 (TCP and UDP).
 - **The first time it goes online, Windows may ask once whether to allow the game through the firewall.** Tick
   both Private and Public networks, then Allow. The question can hide behind the game window: press Alt+Tab to find it.
 - **Your DOA ONLINE identity** is the file `<save folder>\online\identity` (where the save folder is, see below).
@@ -55,6 +55,9 @@ The test needs two files from each player, both in `<save folder>\online\`:
 `rp_fight_hash.txt` starts again, empty, at every online start of the game (a start with `DOA4_RP=off` leaves it
 alone). So the list below has each player copy both files to another folder before starting the game again (steps 11 and
 13), and step 15 says what to send.
+
+**Direct links test (this build):** do steps 1 to 6 below, play three matches in that room, then both close the
+game and send `rpo.log` and `rp_fight_hash.txt` from `<save folder>\online\` (steps 7 to 15 are not needed for it).
 
 ## The play test, in order
 
