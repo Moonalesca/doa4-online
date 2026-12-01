@@ -1979,6 +1979,7 @@ void CaseModelWithoutEyesFileUnchanged() {
   CHECK(EyesUnchanged());
   CHECK(Rejected() == 0);
   CHECK(CountLines("DOA2U eyes:") == 0);
+  CHECK(CountLines("DOA2U neck:") == 0);  // DOA2U fix 4 Task 3: no neck role, no neck line
   if (g_failures) DumpLog();
 }
 
@@ -2303,6 +2304,112 @@ void CaseEyesExceptionCaught() {
   CHECK(!escaped);
   CHECK(EyesUnchanged());
   CHECK(Rejected() == 1);
+  if (g_failures) DumpLog();
+}
+
+// ---- DOA2U fix 4 Task 3: the `neck` role (D2NECK1) read, checked, compared and logged at load ----------------------
+// The file is written here byte by byte (7 magic bytes, the character, three float32 little-endian), never by the
+// doa2u_neck code under test.
+Bytes NeckFile(int character, float x, float y, float z, const char* magic = "D2NECK1") {
+  Bytes b(magic, magic + 7);
+  b.push_back(uint8_t(character));
+  for (const float f : {x, y, z}) {
+    uint8_t w[4];
+    std::memcpy(w, &f, 4);  // the host is little-endian (x86-64)
+    b.insert(b.end(), w, w + 4);
+  }
+  return b;
+}
+doa4::doa2u::PackageFiles NeckPackage(const Scratch& s, const std::string& name, const Hash& h, const Bytes* neck) {
+  doa4::doa2u::PackageFiles p{.name = name, .surface = s.Write(name + "/s.bin", LiveSurface(h))};
+  if (neck) p.neck = s.Write(name + "/neck.bin", *neck);
+  return p;
+}
+
+void CaseNeckLoaded() {
+  Scratch s("neck_loaded");
+  const Hash h = BuildResource();
+  const Bytes neck = NeckFile(8, 0.013f, -0.111f, 0.007f);
+  CHECK(neck.size() == 20);  // fixture: exactly the D2NECK1 size
+  bool threw;
+  const auto r = InstallNoThrow({NeckPackage(s, "neckA", h, &neck)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  CHECK(r.refused.empty());
+  CHECK(CountExact("INFO DOA2U neck: neckA character=8") == 1);
+  CHECK(CountLines("DOA2U neck:") == 1);
+  CHECK(CountExact("INFO DOA2U package loaded: neckA objects=4 source_chains=0 source_grid_terminals=0 "
+                   "source_accessories=0 source_materials=0") == 1);
+  if (g_failures) DumpLog();
+}
+
+void CaseBadNeckFileRefusesPackage() {
+  Scratch s("neck_bad");
+  auto entry = [&](const std::string& name, uint8_t seed, const Bytes& file) {
+    return NeckPackage(s, name, FixedHash(seed), &file);
+  };
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  Bytes cut = NeckFile(8, 0.013f, -0.111f, 0.007f), longer = NeckFile(8, 0.013f, -0.111f, 0.007f);
+  cut.pop_back();
+  longer.push_back(0);
+  CHECK(cut.size() == 19 && longer.size() == 21);
+  auto missing = NeckPackage(s, "missing", FixedHash(0x67), nullptr);
+  missing.neck = s.root / "missing" / "no-such-neck.bin";
+  bool threw;
+  const auto r = InstallNoThrow({entry("short", 0x61, cut), entry("long", 0x62, longer),
+                                 entry("magic", 0x63, NeckFile(8, 0.013f, -0.111f, 0.007f, "D2NECK2")),
+                                 entry("char", 0x64, NeckFile(25, 0.013f, -0.111f, 0.007f)),
+                                 entry("nan", 0x65, NeckFile(8, 0.013f, nan, 0.007f)),
+                                 entry("wide", 0x66, NeckFile(8, 0.013f, -0.111f, std::nextafter(0.5f, 1.0f))), missing,
+                                 entry("good", 0x68, NeckFile(24, 0.013f, -0.111f, 0.007f))},
+                                &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  CHECK(r.refused.size() == 7);
+  CHECK(RefusedWith(r, "short", "neck file size is not 20 bytes"));
+  CHECK(RefusedWith(r, "long", "oversized neck file"));
+  CHECK(RefusedWith(r, "magic", "neck file magic is not D2NECK1"));
+  CHECK(RefusedWith(r, "char", "neck file character outside 0..24"));
+  CHECK(RefusedWith(r, "nan", "neck file value not finite"));
+  CHECK(RefusedWith(r, "wide", "neck file value outside -0.5..0.5"));
+  CHECK(RefusedWith(r, "missing", "neck file missing"));
+  CHECK(CountExact("INFO DOA2U neck: good character=24") == 1);
+  CHECK(CountLines("DOA2U neck:") == 1);
+  if (g_failures) DumpLog();
+}
+
+void CaseSameModelDifferentNeckRefused() {
+  Scratch s("neck_conflict");
+  const Hash h = FixedHash(0x71), h2 = FixedHash(0x72);
+  const Bytes a = NeckFile(8, 0.013f, -0.111f, 0.007f), b = NeckFile(8, 0.013f, -0.112f, 0.007f);
+  CHECK(a != b);  // fixture: the two rows differ (one float)
+  bool threw;
+  const auto r = InstallNoThrow({NeckPackage(s, "n1", h, &a), NeckPackage(s, "n2", h, &b),
+                                 NeckPackage(s, "s1", h2, &a), NeckPackage(s, "s2", h2, &a)},
+                                &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);  // s1 and s2: one model with equal neck files is one package
+  CHECK(r.refused.size() == 2);
+  CHECK(RefusedWith(r, "n1", "different role files"));
+  CHECK(RefusedWith(r, "n2", "different role files"));
+  CHECK(CountExact("INFO DOA2U neck: s1, s2 character=8") == 1);
+  CHECK(CountLines("DOA2U neck:") == 1);
+  if (g_failures) DumpLog();
+}
+
+void CaseEyesAndNeckOnOnePackage() {
+  Scratch s("neck_with_eyes");
+  const Hash h = BuildResource();
+  const Bytes neck = NeckFile(8, 0.013f, -0.111f, 0.007f);
+  auto p = EyePackage(s, "both", h, &kEyesA);
+  p.neck = s.Write("both/neck.bin", neck);
+  bool threw;
+  const auto r = InstallNoThrow({p}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  CHECK(r.refused.empty());
+  CHECK(CountExact("INFO DOA2U eyes: both character=6") == 1);
+  CHECK(CountExact("INFO DOA2U neck: both character=8") == 1);
+  CHECK(CountLines("DOA2U eyes:") == 1);
+  CHECK(CountLines("DOA2U neck:") == 1);
   if (g_failures) DumpLog();
 }
 
@@ -2904,6 +3011,10 @@ const Case kCases[] = {
     {"bad_eyes_file_refuses_package", CaseBadEyesFileRefusesPackage},
     {"same_model_different_eyes_refused", CaseSameModelDifferentEyesRefused},
     {"eyes_exception_caught", CaseEyesExceptionCaught},
+    {"neck_loaded", CaseNeckLoaded},
+    {"bad_neck_file_refuses_package", CaseBadNeckFileRefusesPackage},
+    {"same_model_different_neck_refused", CaseSameModelDifferentNeckRefused},
+    {"eyes_and_neck_on_one_package", CaseEyesAndNeckOnOnePackage},
     {"head_chain_output_rule", CaseHeadChainOutputRule},
     {"head_chain_output_wiring", CaseHeadChainOutputWiring},
     {"swap_lock_stripes", CaseSwapLockStripes},

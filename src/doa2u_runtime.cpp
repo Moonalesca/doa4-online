@@ -11,6 +11,7 @@
 #include "doa2u_grid.h"
 #include "doa4_sha256.h"
 #include "doa4_doa2u_eyes.h"
+#include "doa4_doa2u_neck.h"
 #include <rex/logging.h>
 #if defined(_WIN32)
 #include <process.h>
@@ -71,6 +72,7 @@ struct Package {
   std::vector<AccessoryRule> accessories;
   std::vector<MaterialRule> materials;
   std::optional<doa2u_eyes::Pivots> eyes;  // DOA4 Online, Task 9: the `eyes` role (D2EYE1), when the entry has one
+  std::optional<doa2u_neck::Row> neck;  // DOA2U fix 4: the `neck` role (D2NECK1), when the entry has one
 };
 std::vector<std::shared_ptr<Package>> packages;
 std::mutex registry_mutex;
@@ -612,7 +614,7 @@ namespace {
 // entries naming one model can be compared role by role.
 struct RoleBytes {
   std::vector<uint8_t> surface;
-  std::optional<std::vector<uint8_t>> arm_roll,chains,head_chains,grids,accessories,materials,eyes;
+  std::optional<std::vector<uint8_t>> arm_roll,chains,head_chains,grids,accessories,materials,eyes,neck;
   bool operator==(const RoleBytes&) const = default;
 };
 long long process_id() {
@@ -720,6 +722,12 @@ std::shared_ptr<Package> ReadPackage(const doa2u::PackageFiles& files,RoleBytes&
     package.eyes=doa2u_eyes::ParseFile(bytes,&reason);
     if(!package.eyes) throw std::runtime_error(reason);
   }
+  if(files.neck){  // DOA2U fix 4 (Task 3): D2NECK1, 20 bytes, no model hash
+    const auto& bytes=*(roles.neck=read_role(*files.neck,doa2u_neck::kFileBytes,"neck","oversized neck file"));
+    std::string reason;
+    package.neck=doa2u_neck::ParseFile(bytes,&reason);
+    if(!package.neck) throw std::runtime_error(reason);
+  }
   return result;
 }
 std::string joined(const std::vector<std::string>& names) {
@@ -788,6 +796,7 @@ InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
       REXLOG_INFO("DOA2U package loaded: {} objects={} source_chains={} source_grid_terminals={} source_accessories={} source_materials={}",
           joined(package->names),package->mapping.size(),package->head_chains.size(),package->grids.records.size(),package->accessories.size(),package->materials.size());
       if(package->eyes) REXLOG_INFO("DOA2U eyes: {} character={}",joined(package->names),int(package->eyes->character));
+      if(package->neck) REXLOG_INFO("DOA2U neck: {} character={}",joined(package->names),int(package->neck->character));
     }
     // Captures (diagnostic .bin files written during play) only on request: the file doa2u-capture.enabled in the
     // user data logs folder (the patch turned them on by default).

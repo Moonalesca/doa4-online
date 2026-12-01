@@ -32,7 +32,7 @@ REQUIRED_CASES = [
     "v2_package_unknown_model_refused", "v2_identity_differs_by_part_order", "v2_body_default_repeats_body0",
     "v2_none_row_names", "v2_package_twice_skips", "v2_forms", "v2_header_only", "v2_parts_16", "v2_parts_17",
     "v2_outfit_label_twice_skips", "v2_parts_entry_twice_skips"]
-MINIMUM_CASES = 60  # the folder at Task 3; a later task may add cases, never remove them
+MINIMUM_CASES = 61  # the folder at DOA2U fix 4 Task 3 (60 + v2_package_neck_twice); later tasks may add, never remove
 
 SHA_A = "a1" * 20
 SHA_B = "b2" * 20
@@ -172,9 +172,9 @@ class FolderControls(unittest.TestCase):
         folder = self.copy()
         os.remove(os.path.join(folder, "v2_minimal_outfit.verdict.txt"))
         problems, compared = check_case_folder(folder)
-        self.assertEqual(compared, 59)
+        self.assertEqual(compared, 60)
         self.assertEqual(problems, ["case v2_minimal_outfit: a verdict is missing",
-                                    "compared 59 cases, at least 60 wanted"])
+                                    "compared 60 cases, at least 61 wanted"])
 
     def test_control_empty_folder_count(self):  # (v)
         base = tempfile.mkdtemp(prefix="d2u2m2-")
@@ -183,8 +183,31 @@ class FolderControls(unittest.TestCase):
             shutil.copyfile(os.path.join(CASES, name), os.path.join(base, name))
         problems, compared = check_case_folder(base)
         self.assertEqual(compared, 0)
-        self.assertEqual(problems[-1], "compared 0 cases, at least 60 wanted")
+        self.assertEqual(problems[-1], "compared 0 cases, at least 61 wanted")
         self.assertEqual(problems[:-1], ["required case missing: %s" % n for n in REQUIRED_CASES])
+
+
+KROLES_INITIALIZER = re.compile(r"kRoles\[\]\s*=\s*\{(.*?)\};", re.DOTALL)
+
+
+def cpp_kroles(source):
+    """The string literals of the one `kRoles[] = { ... };` initializer in `source`, in order, and the match count."""
+    bodies = KROLES_INITIALIZER.findall(source)
+    names = tuple(re.findall(r'"([^"]*)"', bodies[0])) if len(bodies) == 1 else ()
+    return names, len(bodies)
+
+
+class RolesAgreeWithCpp(unittest.TestCase):
+    # DOA2U fix 4 Task 3 (plan review M6): manifest2 is the port of doa4_library.cpp's parser, so its ROLES must be the
+    # C++ kRoles list, order included (the C++ parser checks names only; the order is the role list both sides name).
+    def test_roles_equal_cpp_kroles(self):
+        with open(os.path.join(ROOT, "src", "doa4_library.cpp"), encoding="utf-8") as f:
+            names, matches = cpp_kroles(f.read())
+        self.assertEqual(matches, 1, "kRoles[] = { ... }; initializers in doa4_library.cpp")
+        # Vacuity control: an extraction that found nothing or the wrong initializer fails here on its own.
+        self.assertGreaterEqual(len(names), 8, names)
+        self.assertIn("surface", names)
+        self.assertEqual(names, manifest2.ROLES)
 
 
 class Module(unittest.TestCase):

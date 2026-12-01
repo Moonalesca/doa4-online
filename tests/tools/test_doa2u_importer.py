@@ -2817,7 +2817,8 @@ class NeckTests(TempCase):
                           ((8, (0.0, 0.5000001, 0.0)), r"\Aneck: y = 0\.5000001 is outside -0\.5\.\.0\.5\Z"),
                           ((8, (0.0, 0.0, -0.6)), r"\Aneck: z = -0\.6 is outside -0\.5\.\.0\.5\Z"),
                           ((8, (1e300, 0.0, 0.0)), r"\Aneck: x = 1e\+300 is outside -0\.5\.\.0\.5\Z"),   # past float32
-                          ((8, (0.0, 0.0)), r"\Aneck: the row needs three values, got 2\Z")):
+                          ((8, (0.0, 0.0)), r"\Aneck: the row needs three values, got 2\Z"),
+                          ((8, (0.0,) * 4), r"\Aneck: the row needs three values, got 4\Z")):
             with self.assertRaisesRegex(ValueError, why):
                 split.neck_file(*args)
 
