@@ -207,6 +207,11 @@ struct T1Opts {
   bool small_elbow_ring = false; // the left elbow skin copies only 18 ring vertices: the ring holds 19 (< 20)
   bool band_is_elbow = false;    // the left band copies the ELBOW ring: s1 <= s0
   bool forearm_weights = false;  // the left forearm's decls already carry an F2 weight element
+  // Fix 1 (np.clip on -0.0): the left forearm axis is (-1, -1, -1) * 0.125 (equal components, so (x, -x, 0) is exactly
+  // perpendicular), its elbow ring sits behind the elbow joint (u -0.01 .. -0.03) plus 4 vertices o4 + (x, -x, 0) whose s is
+  // exactly +0.0 (so s0 = +0.0), and the forearm gains a vertex AT the bone (d = +0 vector): its s is 0 * negative = -0.0,
+  // so t = (-0.0 - 0.0) / span = -0.0 reaches the clip, which numpy turns into +0.0.
+  bool zero_vertex = false;
 };
 struct T1Fixture {
   std::vector<uint8_t> tpr, cat;
@@ -238,8 +243,12 @@ void BuildT1Side(const T1Side& sd, bool left, const T1Opts& o, std::vector<sc::S
     return Add(Add(o4, Mul(d, u)), Add(Mul(e1, r * kDirs[k][0]), Mul(e2, r * kDirs[k][1])));
   };
   std::vector<V3> elbow, band;
+  const bool zero = left && o.zero_vertex;
   for (int k = 0; k < 8; ++k)
-    for (double u : {0.06, 0.05, 0.04}) elbow.push_back(at(u, k, 0.03));  // elbow[0]: u 0.06, the ring's far edge
+    for (double u : zero ? std::initializer_list<double>{-0.01, -0.02, -0.03} : std::initializer_list<double>{0.06, 0.05, 0.04})
+      elbow.push_back(at(u, k, 0.03));  // elbow[0]: u 0.06 (zero: -0.01), the ring's far edge
+  if (zero)
+    for (double x : {0.02, -0.02, 0.015, -0.015}) elbow.push_back(Add(o4, {x, -x, 0.0}));  // s exactly +0.0
   for (int k = 0; k < 8; ++k)
     for (double u : {0.94, 0.95, 0.96}) band.push_back(at(u, k, 0.027));  // band[0]: u 0.94, the ring's near edge
   std::vector<V3> d0 = elbow, d1 = band;
@@ -252,6 +261,7 @@ void BuildT1Side(const T1Side& sd, bool left, const T1Opts& o, std::vector<sc::S
     (i < half ? d0 : d1).push_back(at(sd.interior[i], int(i % 8), 0.024 + 0.0015 * double(i % 5)));
   d1.push_back(at(0.02, 1, 0.03));   // before the elbow ring: clipped to 0
   d1.push_back(at(0.985, 5, 0.027)); // beyond the band ring: clipped to 1
+  if (zero) d0.push_back(o4);        // at the bone: t = -0.0 (the last vertex of decl 0)
 
   sc::SObj fa{sd.fa, {}, {}};
   if (left && o.forearm_palette) fa.palette = {uint16_t(sd.hd), uint16_t(sd.ua)};
@@ -306,7 +316,9 @@ T1Fixture MakeT1(const T1Opts& o) {
                   0.7685, 0.8308, 0.8831, 0.9154, 0.2219, 0.5677}};
   std::vector<sc::SNode> nodes{{0, 0, 0, 0, 0}};
   std::vector<sc::SObj> objs;
-  BuildT1Side(L, true, o, nodes, objs);
+  T1Side Lz = L;
+  if (o.zero_vertex) Lz.o4 = {0.25, 1.5, 0.0625}, Lz.o5 = {0.125, 1.375, -0.0625};  // o5 - o4 = (-0.125, -0.125, -0.125)
+  BuildT1Side(Lz, true, o, nodes, objs);
   BuildT1Side(R, false, o, nodes, objs);
   std::sort(nodes.begin() + 1, nodes.end(), [](const sc::SNode& a, const sc::SNode& b) { return a.id < b.id; });
   T1Fixture f;
@@ -513,6 +525,60 @@ void TestT1WeightFormula() {
   }
 }
 
+// Fix 1 (ledger X040-R25): the vertex at the bone. The port's plain dot gives s = -0.0 there (three -0.0 products), so
+// t = (-0.0 - 0.0) / span = -0.0 reaches the clip, which must give +0.0 as numpy 1.26.3's np.clip does for every t <= 0
+// (interpreter E: np_runs/x040/task3/fix1/clip_zero.log). (numpy's own matmul already gives s = +0.0 there; the weight words
+// are (1.0f, +0.0f) either way.) Pins from t1_pins_zero.py (the snapshot's patch() on the bytes MakeT1 writes here, log
+// np_runs/x040/task3/fix1/t1_pins_zero.log).
+constexpr const char* kT1ZeroInTpr = "3b5d520b2b8e712812248878c68660bb7b190c40";
+constexpr const char* kT1ZeroOutTpr = "d558074ce8ee19759b9b01cfda39cc89f9283459";
+constexpr size_t kT1ZeroVertex = 42;  // decl 0's last vertex: 28 ring + 2 near + 12 interior before it
+
+void TestT1ClipNegativeZero() {
+  Group("t1_clip_negative_zero");
+  T1Opts oz;
+  oz.zero_vertex = true;
+  const T1Fixture z = MakeT1(oz);
+  DumpT1("Z", z);
+  CKF(Sha1(z.tpr) == kT1ZeroInTpr, "fixture Z .tpr %s (pinned %s)", Sha1(z.tpr).c_str(), kT1ZeroInTpr);
+  std::vector<uint8_t> t = z.tpr, c = z.cat;
+  std::string why;
+  CKF(wrist::TwistWrists(t, c, T1Layout::kA, &why), "refused: %s", why.c_str());
+  CKF(Sha1(t) == kT1ZeroOutTpr, "Z .tpr %s (pinned %s)", Sha1(t).c_str(), kT1ZeroOutTpr);
+  const auto w = ForearmWeights(t, 1);
+  const bool have = w.size() > 2 * kT1ZeroVertex + 1;
+  CKF(have && w[2 * kT1ZeroVertex] == 0x3f800000u && w[2 * kT1ZeroVertex + 1] == 0x00000000u,
+      "vertex at the bone: weights %08x %08x (want 3f800000 00000000: np.clip gives +0.0)", have ? w[2 * kT1ZeroVertex] : 0u,
+      have ? w[2 * kT1ZeroVertex + 1] : 0u);
+  std::printf("t1_clip_negative_zero: %s; vertex %zu weights %08x %08x\n", why.c_str(), kT1ZeroVertex,
+              have ? w[2 * kT1ZeroVertex] : 0u, have ? w[2 * kT1ZeroVertex + 1] : 0u);
+}
+
+// Review Minor 3: the hook's route without real data: TwistPass throws ConvertError carrying "wrist twist: " + the reason,
+// and leaves the files as they were.
+void TestT1PassThrows() {
+  Group("t1_pass_throws");
+  const T1Fixture a = MakeT1({});
+  std::vector<uint8_t> t = a.tpr, c = a.cat;
+  SuitFix fix{"syn", T1Layout::kB, false, false, NeckHead::kNone, nullptr, false, HeadFit::kNone, false, false};
+  std::string what = "(no throw)";
+  try {
+    wrist::TwistPass(fix, t, c);
+  } catch (const ConvertError& e) {
+    what = e.what();
+  }
+  CKF(what == "wrist twist: side 0x04: layout A, the fix table says B", "what '%s'", what.c_str());
+  CKF(t == a.tpr && c == a.cat, "files changed");
+  fix.t1 = T1Layout::kA;
+  bool threw = false;
+  try {
+    wrist::TwistPass(fix, t, c);
+  } catch (const ConvertError&) {
+    threw = true;
+  }
+  CKF(!threw && Sha1(t) == kT1OutTpr, "kA: threw %d, .tpr %s", int(threw), Sha1(t).c_str());
+}
+
 void TestT1Refusals() {
   Group("t1_refusals");
   const struct {
@@ -558,6 +624,8 @@ void RunFixesGroups(int* checks, int* failures) {
   TestT1LayoutDetect();
   TestT1WeightFormula();
   TestT1Refusals();
+  TestT1ClipNegativeZero();
+  TestT1PassThrows();
   std::printf("suitconv_fixes: %d checks, %d failures\n", g_checks, g_failures);
   *checks += g_checks;
   *failures += g_failures;

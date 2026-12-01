@@ -236,7 +236,11 @@ void Patch(Bytes& tb, Bytes& cb, T1Layout expect, std::string* log) {
     std::vector<double> w1(P.size());
     for (size_t i = 0; i < P.size(); ++i) {
       const double t = (s[i] - s0) / span;
-      w1[i] = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);  // np.clip(t, 0, 1)
+      // np.clip(t, 0, 1) as numpy 1.26.3 gives it (interpreter E, X040 Task 3 fix 1): every t <= 0, -0.0 included, is +0.0;
+      // above 1 is 1.0; t in (0, 1] is kept. (t is never NaN: a NaN s is refused above, and s1 - s0 > 0.) The plain dot
+      // above gives s = -0.0 where numpy's matmul gives +0.0 (a vertex at the bone, three -0.0 products: numpy's sum starts
+      // at +0.0); the sign of a zero s reaches the output only through t here, so this clip makes the bytes equal.
+      w1[i] = t <= 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
     }
     for (size_t i = 0; i < P.size(); ++i)
       if (ring_e[i]) w1[i] = 0.0;
