@@ -7833,6 +7833,68 @@ def test_rpo_tools_go_binary(root):
                 os.environ[k] = val
 
 
+def test_make_bundle_go_binary(root):
+    # Task 26 sweep (#0881, ruling P6-R31): server/deploy/make_bundle.py holds no user's path; the go binary is --go when
+    # given, else D4RO_GO when set and not empty, else go on PATH (shutil.which), else none, which main() refuses before it
+    # reads the key or writes anything
+    path = os.path.join(os.path.dirname(TOOLS), "server", "deploy", "make_bundle.py")
+    text = rp_text(path)
+    check(text != "" and "c:/users/" not in text.lower().replace("\\", "/") and "fsop1" not in text.lower(),
+          "make_bundle.py: names no user's folder")
+    spec = importlib.util.spec_from_file_location("make_bundle", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    gobin, nobin = os.path.join(root, "gobin"), os.path.join(root, "nobin")
+    os.makedirs(gobin)
+    os.makedirs(nobin)
+    fake_go = os.path.join(gobin, "go.exe")
+    open(fake_go, "wb").close()
+    saved = {k: os.environ.get(k) for k in ("D4RO_GO", "PATH")}
+    old_argv = sys.argv
+
+    def env(go, path_value):
+        if go is None:
+            os.environ.pop("D4RO_GO", None)
+        else:
+            os.environ["D4RO_GO"] = go
+        os.environ["PATH"] = path_value
+
+    try:
+        rg = getattr(mod, "resolve_go", None)
+        got = {}
+        for label, arg, go, path_value in (("arg", "Y:/go/bin/go.exe", "X:/tools/go/bin/go.exe", gobin),
+                                           ("set", None, "X:/tools/go/bin/go.exe", gobin), ("unset", None, None, gobin),
+                                           ("empty", None, "", gobin), ("none", None, None, nobin)):
+            env(go, path_value)
+            got[label] = rg(arg) if rg else "missing"
+        check(got["arg"] == "Y:/go/bin/go.exe", f"make_bundle: --go wins over D4RO_GO and PATH: {got}")
+        check(got["set"] == "X:/tools/go/bin/go.exe", f"make_bundle: D4RO_GO wins over PATH: {got}")
+        check(isinstance(got["unset"], str) and os.path.normcase(got["unset"]) == os.path.normcase(fake_go)
+              and got["empty"] == got["unset"], f"make_bundle: without D4RO_GO (or with it empty), go on PATH: {got}")
+        check(got["none"] is None, f"make_bundle: no --go, no D4RO_GO, no go on PATH: none: {got}")
+        # nothing resolves: main() refuses with a clear message before reading the key (a key path that does not exist)
+        # or writing --out
+        env(None, nobin)
+        out = os.path.join(root, "bundle.tar.gz")
+        sys.argv = [path, "--key", os.path.join(root, "no-such.key"), "--out", out]
+        try:
+            mod.main()
+            rc = "returned"
+        except SystemExit as e:
+            rc = e.code
+        except Exception as e:
+            rc = f"raised {type(e).__name__}: {e}"
+        check(isinstance(rc, str) and rc.startswith("make_bundle: no go binary") and not os.path.exists(out),
+              f"make_bundle: no go binary: refused before anything: {rc!r}")
+    finally:
+        sys.argv = old_argv
+        for k, val in saved.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
+
+
 def test_rpo_server_run_dir_in_repo(root):
     # review T5: a server run folder inside this checkout is refused (the private key server.key is written into it): by the
     # driver's text rules (rows; a sibling folder whose name starts with the checkout's, and the real run folders beside the
