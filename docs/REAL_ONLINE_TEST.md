@@ -56,6 +56,9 @@ The test needs two files from each player, both in `<save folder>\online\`:
 alone). So the list below has each player copy both files to another folder before starting the game again (steps 11 and
 13), and step 15 says what to send.
 
+**Direct links test (this build):** do steps 1 to 6 below, play three matches in that room, then both close the
+game and send `rpo.log` and `rp_fight_hash.txt` from `<save folder>\online\` (steps 7 to 15 are not needed for it).
+
 ## The play test, in order
 
 1. Both players start the game and reach the main menu.
