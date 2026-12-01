@@ -1,6 +1,8 @@
 """Build the Linux server bundle for the droplet (plan Task 7; DROPLET.md Part B).
 
-    py -3 -I make_bundle.py --key <server.key> --out <bundle.tar.gz> [--build <id> ...]
+    py -3 -I make_bundle.py --key <server.key> --out <bundle.tar.gz> [--build <id> ...] [--go <go>]
+
+The go binary is --go, else D4RO_GO (when set and not empty), else go on PATH, else the script refuses.
 
 Cross-builds d4ro-server (GOOS=linux GOARCH=amd64 CGO_ENABLED=0, -trimpath) and packs exactly four
 files at the top of a .tar.gz: d4ro-server, d4ro.json (this folder's, with "builds" replaced when
