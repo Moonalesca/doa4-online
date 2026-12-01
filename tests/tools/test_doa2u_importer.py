@@ -4541,5 +4541,346 @@ class AlternateWriterTests(TempCase):
         self.assertEqual(_sha256_of(data), self.PIVOT_WORKER_SHA256)
 
 
+# ------------------------------------------- fix 3 Task 1: solid_worker.py, DOA2U direct-route materials solid (P1, P2)
+# The rule statement as the engine writes it (doa2u_body_writer.py:155, the second of its two statements), the decoy
+# with the identical right-hand side OUTSIDE main (defined first, so a first-match patch takes the decoy), the comment
+# that is no code, and the per-draw flag that follows the blend (:158 `int(blend)`, :172 `8 if s[0] else 2`).
+SW_LINE_155 = "route=m.flags&7;blend=route in (1,3,4) or opacity<1"
+SW_FIXTURE = (
+    "class _M:\n"
+    "    def __init__(self, flags):\n"
+    "        self.flags = flags\n"
+    "def decoy(route, opacity):\n"
+    "    blend=route in (1,3,4) or opacity<1\n"
+    "    return blend\n"
+    "def main(cases=()):\n"
+    "    out = []\n"
+    "    # " + SW_LINE_155 + "  (a comment is not code)\n"
+    "    for oi in (0,):\n"
+    "        for flags, opacity in cases:\n"
+    "            m = _M(flags)\n"
+    "            " + SW_LINE_155 + "\n"
+    "            state = (int(blend), 6)\n"
+    "            out.append((route, blend, 8 if state[0] else 2))\n"
+    "    return out\n")
+SW_P1_TEXT = "blend=route in (1,3,4) or (opacity<1 and route not in (0,2,6,7))"   # P1, verbatim
+SW_OPACITIES = (1.0, 0.9, 0.5, 0.0)
+
+
+class _SwOut(io.StringIO):
+    """stdout that records, per write, the module sys.modules holds for the body writer at that moment."""
+
+    def __init__(self):
+        super().__init__()
+        self.at = []
+
+    def write(self, s):
+        self.at.append((s, sys.modules.get("doa2u_body_writer")))
+        return super().write(s)
+
+
+class SolidWorkerTests(TempCase):
+    # alt_worker.py at e195114 (git show e195114:tools/doa2u_importer/alt_worker.py), sha256 with CR bytes removed
+    ALT_WORKER_SHA256 = "f1bceb739a5e3e4bfcbfd2b7552afbbf50913008967b74454bb55ea0952b5c3c"
+
+    def setUp(self):
+        super().setUp()
+        from tools.doa2u_importer import solid_worker
+        self.sw = solid_worker
+        self.engine_zip = os.path.join(self.tmp, "engine.zip")
+
+    # ---- P1: the rule (one statement, in main only) and the predicate
+    def test_patch_rewrites_one_statement(self):
+        self.assertEqual(SW_FIXTURE.count(SW_LINE_155), 2)                 # precondition: the code line + the comment
+        before = ast.parse(SW_FIXTURE)
+        after = self.sw.patch_tree(SW_FIXTURE, "fx.py")
+        old, new = ast.unparse(before).splitlines(), ast.unparse(after).splitlines()
+        self.assertEqual(len(old), len(new))
+        changed = [i for i in range(len(old)) if old[i] != new[i]]
+        self.assertEqual(len(changed), 1, changed)                             # exactly one rewrite
+        self.assertEqual(new[changed[0]].strip(), ast.unparse(ast.parse(SW_P1_TEXT)))
+        decoy = next(n for n in after.body if isinstance(n, ast.FunctionDef) and n.name == "decoy")
+        self.assertEqual(ast.unparse(decoy.body[0]), "blend = route in (1, 3, 4) or opacity < 1")   # untouched
+        main = next(n for n in after.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+        rules = [n for n in ast.walk(main) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "blend"]
+        self.assertEqual([ast.unparse(n) for n in rules], [ast.unparse(ast.parse(SW_P1_TEXT))])
+        ns = {}
+        exec(self.sw.patch_source(SW_FIXTURE, "fx.py"), ns)                    # the compiled form behaves the same
+        self.assertEqual((ns["decoy"](0, 0.5), ns["main"]([(0, 0.5)])), (True, [(0, False, 2)]))
+
+    def test_rule_table(self):
+        ns = {}
+        exec(self.sw.patch_source(SW_FIXTURE, "fx.py"), ns)
+        cases = [(route, opacity) for route in range(8) for opacity in SW_OPACITIES]
+        # flags carry bits above the route (0x28) so only `flags & 7` decides
+        got = ns["main"]([(route | 0x28, opacity) for route, opacity in cases])
+        self.assertEqual(len(got), 32)
+        want = [(route, route in (1, 3, 4) or (opacity < 1 and route == 5),
+                 8 if route in (1, 3, 4) or (opacity < 1 and route == 5) else 2) for route, opacity in cases]
+        self.assertEqual(got, want)
+        # NOT the editor's rule: exactly the 12 cases route 0/2/6/7 x opacity < 1 differ from it
+        plain = {}
+        exec(compile(SW_FIXTURE, "fx.py", "exec"), plain)
+        old = plain["main"]([(route | 0x28, opacity) for route, opacity in cases])
+        self.assertEqual(sorted(c for c, a, b in zip(cases, old, got) if a != b),
+                         [(r, o) for r in (0, 2, 6, 7) for o in (0.0, 0.5, 0.9)])
+
+    def test_solid_predicate(self):
+        self.assertEqual(self.sw.SOLID_ROUTES, (0, 2, 6, 7))
+        self.assertIs(self.sw.solid(0, 0.9), True)
+        self.assertIs(self.sw.solid(1, 0.5), False)
+        self.assertIs(self.sw.solid(5, 0.5), False)
+        self.assertIs(self.sw.solid(2, 1.0), False)
+        plain, patched = {}, {}
+        exec(compile(SW_FIXTURE, "fx.py", "exec"), plain)
+        exec(self.sw.patch_source(SW_FIXTURE, "fx.py"), patched)
+        for route in range(8):
+            for opacity in SW_OPACITIES:
+                self.assertEqual(self.sw.solid(route, opacity), route in (0, 2, 6, 7) and opacity < 1, (route, opacity))
+                # solid() names exactly the materials the patch turns: blended before, solid after
+                turned = plain["main"]([(route, opacity)])[0][1] and not patched["main"]([(route, opacity)])[0][1]
+                self.assertEqual(self.sw.solid(route, opacity), turned, (route, opacity))
+
+    def test_alt_worker_unchanged(self):
+        # alt_worker.py's SHA-256 is in 175 alternate keys (reuse.py:157-164) and solid_worker runs its main in both
+        # modes: it may not change at all (pivot_worker.py is pinned by AlternateWriterTests.test_pivot_worker_unchanged)
+        with open(os.path.join(PACKAGE_DIR, "alt_worker.py"), "rb") as f:
+            data = f.read().replace(bytes([13]), b"")
+        self.assertEqual(_sha256_of(data), self.ALT_WORKER_SHA256)
+
+    def test_list_shape(self):
+        """data/solid_assets.json as shipped (P3). Count: the Task 1 census (np_runs/d2u2lk/fix3/t1/census.py +
+        census_list.py over the 251 recipe assets, 2026-12-01): 18 assets. The repo holds no asset -> character table;
+        expected_outputs.json records each asset's route(s) = convert.route_for(character), so a listed asset whose
+        routes are exactly ['editor'] has a character outside split.PIVOT_CHARACTERS."""
+        from tools.doa2u_importer import convert
+        path = os.path.join(PACKAGE_DIR, "data", "solid_assets.json")
+        with open(path, "rb") as f:
+            data = f.read().replace(bytes([13]), b"")
+        doc = json.loads(data.decode("utf-8"))
+        self.assertEqual(sorted(doc), ["assets", "format", "note"])
+        self.assertEqual(doc["format"], 1)
+        assets = doc["assets"]
+        self.assertTrue(assets and all(isinstance(a, str) for a in assets))
+        self.assertEqual(assets, sorted(set(assets)))
+        self.assertEqual(len(assets), 18)
+        self.assertEqual(data, (json.dumps(doc, indent=1, sort_keys=True) + "\n").encode("utf-8"))
+        with open(os.path.join(PACKAGE_DIR, "data", "expected_outputs.json"), encoding="utf-8") as f:
+            outputs = json.load(f)["outputs"]
+        self.assertEqual([a for a in assets if a not in outputs], [])           # every name in the recipe list
+        self.assertEqual({a: sorted(outputs[a]) for a in assets if sorted(outputs[a]) != ["editor"]}, {})
+        self.assertEqual(sorted(set(convert.route_for(c) for c in split.PIVOT_CHARACTERS)), ["pivot"])
+        alternates = convert.load_alternate_assets()
+        self.assertEqual([a for a in assets if a not in alternates], [])        # every name on alternate_assets.json
+
+    # ---- P2: the process shape (argv, the two modes, the refusals before anything runs)
+    def modules(self, source=SW_FIXTURE):
+        """sys.modules entries for the engine modules both workers reach through importlib (as AlternateWriterTests
+        .engine_modules), the body writer with a spec whose loader returns `source`; `seen` records each run of the
+        editor worker's main: its argv, the costume_physics and the body writer module installed at that moment."""
+        seen, sources = [], []
+
+        def module(name, **attrs):
+            m = types.ModuleType(name)
+            m.__dict__.update(attrs)
+            return m
+
+        def get_source(name):
+            sources.append(name)
+            return source
+
+        body = module("doa2u_body_writer")
+        body.__spec__ = importlib.machinery.ModuleSpec(
+            "doa2u_body_writer", types.SimpleNamespace(get_source=get_source),
+            origin=os.path.join(self.engine_zip, "doa2u_body_writer.py"))
+        mods = {
+            "doa2u_body_writer": body,
+            "doa2u_chain_writer": module("doa2u_chain_writer", costume_physics=lambda *a, **k: None,
+                                         bindings=lambda cat, chain: [], Chain=types.SimpleNamespace(read=None),
+                                         mapped_destinations=lambda *a: None, append=_engine_append, put=_engine_put),
+            "doa2u_layout": module("doa2u_layout", layout=lambda *a, **k: None),
+            "doa2u_normal_writer": module("doa2u_normal_writer", normal_program=lambda *a: 0),
+            "numpy": module("numpy", eye=lambda n: ("eye", n)),
+            "tools.character_editor_app.worker": module("tools.character_editor_app.worker", main=lambda: seen.append(
+                (list(sys.argv[1:]), sys.modules["doa2u_chain_writer"].costume_physics,
+                 sys.modules.get("doa2u_body_writer")))),
+        }
+        return mods, seen, sources
+
+    def run_main(self, argv, pivot, mods):
+        """solid.main(argv) with each alt module loaded through the real _alt() seam, its _pivot returning `pivot`
+        (and counting the calls: alt.main's first act is _pivot()). (code, stdout stream, stderr text, alt modules,
+        alt.main runs)."""
+        loaded, alt_runs = [], []
+        real = self.sw._alt
+
+        def alt():
+            a = real()
+            a._pivot = lambda: (alt_runs.append(a), pivot)[1]
+            loaded.append(a)
+            return a
+
+        out, err = _SwOut(), io.StringIO()
+        with mock.patch.object(self.sw, "_alt", alt), mock.patch.dict(sys.modules, mods), \
+                mock.patch.object(sys, "argv", ["solid_worker.py"] + argv), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = self.sw.main(argv)
+        return code, out, err.getvalue(), loaded, alt_runs
+
+    def test_argv(self):
+        me = os.path.abspath(self.sw.__file__)
+        self.assertEqual(os.path.normcase(os.path.dirname(me)), os.path.normcase(PACKAGE_DIR))
+        self.assertEqual((self.sw.STEP_FLAG, self.sw.REFUSED_EXIT), ("--solid-step", 3))
+        # top mode: alt's top mode runs (its bootstrap, the editor main without --alt-base); the body writer step runs
+        # as P2's command, every other step through the original script; the rule is not installed in this process
+        pivot = _AwPivot(self.engine_zip)
+        mods, seen, sources = self.modules()
+        executed = []
+        cli = types.ModuleType("tools.doa2u_resources.cli")
+        cli.script = lambda name, config, log, mode=None: executed.append(("original", name, config, log, mode))
+        cli.execute = lambda command, log: executed.append(("execute", list(command), log))
+        mods["tools.doa2u_resources.cli"] = cli
+        code, out, err, loaded, runs = self.run_main(["--build", "r.json", "--alt-base", "editor", "--output", "out"],
+                                                     pivot, mods)
+        self.assertEqual((code, err, out.getvalue(), sources), (0, "", "", []))
+        self.assertEqual((len(loaded), runs), (1, loaded))                      # one fresh alt, its main ran once
+        self.assertEqual(os.path.normcase(loaded[0].__file__), os.path.normcase(os.path.join(PACKAGE_DIR, "alt_worker.py")))
+        self.assertEqual(pivot.calls, ["bootstrap"])
+        self.assertEqual([(s[0], s[2]) for s in seen], [(["--build", "r.json", "--output", "out"],
+                                                         mods["doa2u_body_writer"])])
+        cli.script("research/doa2u_body_writer.py", "cfg.json", "log.txt", "basic")
+        cli.script("research/doa2u_body_writer.py", "cfg2.json", "log2.txt")
+        cli.script("research/fit_doa2u_conversion.py", "cfg3.json", "log3.txt", "prepare")
+        step = [sys.executable, "-B", me, "--solid-step", "--alt-step", "--alt-base", "editor", "--step",
+                "doa2u_body_writer"]
+        self.assertEqual(executed, [("execute", step + ["basic", "--config", "cfg.json"], "log.txt"),
+                                    ("execute", step + ["--config", "cfg2.json"], "log2.txt"),
+                                    ("original", "research/fit_doa2u_conversion.py", "cfg3.json", "log3.txt",
+                                     "prepare")])
+        # step mode: the rule is installed (patched module in sys.modules, MARK) inside alt's install, before alt's
+        # writer; then alt runs the editor main with --solid-step, --alt-step and --alt-base editor removed
+        pivot = _AwPivot(self.engine_zip)
+        mods, seen, sources = self.modules()
+        body, original = mods["doa2u_body_writer"], mods["doa2u_chain_writer"].costume_physics
+        code, out, err, loaded, runs = self.run_main(
+            ["--solid-step", "--alt-step", "--alt-base", "editor", "--step", "doa2u_body_writer", "basic", "--config",
+             "c.json"], pivot, mods)
+        self.assertEqual((code, err, sources), (0, "", ["doa2u_body_writer"]))
+        self.assertEqual((len(loaded), runs, pivot.calls), (1, loaded, ["bootstrap"]))
+        self.assertEqual(len(seen), 1)
+        argv, physics, writer = seen[0]
+        self.assertEqual(argv, ["--step", "doa2u_body_writer", "basic", "--config", "c.json"])
+        self.assertIsNot(physics, original)                                    # alt's wrapper, from this alt module
+        self.assertEqual((physics.__module__, physics.__qualname__), (loaded[0].__name__, "install.<locals>.costume_physics"))
+        self.assertIsNot(writer, body)                                         # the patched module, under its name
+        self.assertEqual(writer.__name__, "doa2u_body_writer")
+        self.assertEqual((writer.main([(0, 0.5)]), writer.main([(5, 0.5)]), writer.decoy(0, 0.5)),
+                         ([(0, False, 2)], [(5, True, 8)], True))
+        lines = out.getvalue().splitlines()
+        mark = self.sw.MARK % os.getpid()
+        self.assertEqual(mark, "solid: rule installed in doa2u_body_writer (pid %d)" % os.getpid())
+        installed = "alternate: writer installed (pid %d, base editor)" % os.getpid()
+        self.assertEqual((lines.count(mark), lines.count(installed)), (1, 1))
+        self.assertLess(lines.index(mark), lines.index(installed))
+        self.assertEqual([w for s, w in out.at if s.startswith("solid: rule installed")], [writer])   # MARK after the patch
+
+    def test_refuses_no_match(self):
+        line = "            " + SW_LINE_155 + "\n"
+        no_rule = SW_FIXTURE.replace(line, "            route=m.flags&7;blend=route in (1,3,4)\n")
+        no_main = SW_FIXTURE.replace("def main(", "def other(")
+        self.assertEqual((no_rule.count(line), no_main.count(line)), (0, 1))  # the decoy (and comment) stay in both
+        origin = os.path.join(self.engine_zip, "doa2u_body_writer.py")
+        for source, reason in (
+                (no_rule, "%s: found 0 statements 'blend = route in (1, 3, 4) or opacity < 1' in def main, expected "
+                          "exactly 1" % origin),
+                (no_main, "%s: found 0 top-level 'def main', expected 1" % origin)):
+            self.assert_refused(source, reason)
+
+    def test_refuses_two_matches(self):
+        line = "            " + SW_LINE_155 + "\n"
+        two = SW_FIXTURE.replace(line, line + "            if oi:\n                pass\n            else:\n"
+                                              "                blend=route in (1,3,4) or opacity<1\n")
+        self.assertEqual(two.count("blend=route in (1,3,4) or opacity<1"), 4)   # decoy, comment, rule, the second
+        self.assert_refused(two, "%s: found 2 statements 'blend = route in (1, 3, 4) or opacity < 1' in def main, "
+                                 "expected exactly 1" % os.path.join(self.engine_zip, "doa2u_body_writer.py"))
+
+    def assert_refused(self, source, reason):
+        """Step mode over `source`: solid's own refusal (stderr names it; exit 3 alone is not evidence, alt's
+        bootstrap refusal under this interpreter also gives 3), nothing installed, the editor main never ran."""
+        pivot = _AwPivot(self.engine_zip)
+        mods, seen, sources = self.modules(source)
+        original = mods["doa2u_chain_writer"].costume_physics
+        code, out, err, loaded, runs = self.run_main(
+            ["--solid-step", "--alt-step", "--alt-base", "editor", "--step", "doa2u_body_writer", "--config",
+             "c.json"], pivot, mods)
+        self.assertEqual((code, err), (3, "solid: refused: %s\n" % reason))
+        self.assertEqual((out.getvalue(), seen, sources, pivot.calls), ("", [], ["doa2u_body_writer"], ["bootstrap"]))
+        self.assertIs(mods["doa2u_chain_writer"].costume_physics, original)
+
+    def test_refuses_alt_worker_unloadable(self):
+        # alt_worker.py that cannot be loaded is solid's refusal (exit 3), never a traceback, in both modes
+        missing = os.path.join(self.tmp, "gone", "alt_worker.py")
+        for argv in (["--solid-step", "--alt-step", "--alt-base", "editor", "--step", "doa2u_body_writer", "--config",
+                      "c.json"], ["--alt-base", "editor", "--build", "r.json"]):
+            mods, seen, sources = self.modules()
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(self.sw, "ALT_WORKER", missing), mock.patch.dict(sys.modules, mods), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = self.sw.main(argv)
+            self.assertEqual((code, out.getvalue(), seen, sources), (3, "", [], []), argv)
+            self.assertTrue(err.getvalue().startswith("solid: refused: cannot load %s (FileNotFoundError: " % missing),
+                            err.getvalue())
+
+    def test_refuses_body_writer_without_source(self):
+        # a body writer spec alt's check accepts (origin in engine.zip) but with no loader to read the source from
+        pivot = _AwPivot(self.engine_zip)
+        mods, seen, sources = self.modules()
+        origin = mods["doa2u_body_writer"].__spec__.origin
+        mods["doa2u_body_writer"].__spec__.loader = None
+        original = mods["doa2u_chain_writer"].costume_physics
+        code, out, err, loaded, runs = self.run_main(
+            ["--solid-step", "--alt-step", "--alt-base", "editor", "--step", "doa2u_body_writer", "--config",
+             "c.json"], pivot, mods)
+        self.assertEqual((code, err), (3, "solid: refused: doa2u_body_writer not found or without a source loader "
+                                          "(found %s)\n" % origin))
+        self.assertEqual((out.getvalue(), seen, sources, pivot.calls), ("", [], [], ["bootstrap"]))
+        self.assertIs(mods["doa2u_chain_writer"].costume_physics, original)
+
+    def test_failed_module_not_left_installed(self):
+        # the patched module raising while it executes is no refusal (it propagates, as in pivot_worker.step_mode), and
+        # leaves no half-run module under the body writer's name for anything that imports it later
+        pivot = _AwPivot(self.engine_zip)
+        mods, seen, sources = self.modules(SW_FIXTURE + "raise RuntimeError('module body failed')\n")
+        loaded = []
+        real = self.sw._alt
+
+        def alt():
+            a = real()
+            a._pivot = lambda: pivot
+            loaded.append(a)
+            return a
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(self.sw, "_alt", alt), mock.patch.dict(sys.modules, mods), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with self.assertRaisesRegex(RuntimeError, "module body failed"):
+                self.sw.main(["--solid-step", "--alt-step", "--alt-base", "editor", "--step", "doa2u_body_writer",
+                              "--config", "c.json"])
+            self.assertNotIn("doa2u_body_writer", sys.modules)
+        self.assertEqual((out.getvalue(), err.getvalue(), seen, sources), ("", "", [], ["doa2u_body_writer"]))
+
+    def test_pivot_base_refused(self):
+        reason = ("base pivot: pivot_worker's step mode re-patches doa2u_body_writer from source and would drop the "
+                  "solid rule")
+        for argv in (["--alt-base", "pivot", "--build", "r.json"],
+                     ["--solid-step", "--alt-step", "--alt-base", "pivot", "--step", "doa2u_body_writer", "--config",
+                      "c.json"]):
+            pivot = _AwPivot(self.engine_zip)
+            mods, seen, sources = self.modules()
+            code, out, err, loaded, runs = self.run_main(argv, pivot, mods)
+            self.assertEqual((code, err), (3, "solid: refused: %s\n" % reason), argv)
+            self.assertEqual((out.getvalue(), seen, sources, runs, pivot.calls), ("", [], [], [], []), argv)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
