@@ -1,0 +1,70 @@
+// DOA2U necks (DOA2U fix 4 plan, Task 2; DOA4 Online's own code, not the DOA2U import patch's): a DOA2U-costumed
+// player's head is drawn at DOA2U's height. Once per frame, before the draws, palette bones 1 (head), 17 and 21 (eyes)
+// get their row 3 moved by t = (h2 - h4) . C, where C = the chest's (palette bone 0) rows 0-2, h4 = the live row 1 of
+// the slot's pivot table and h2 = DOA2U's row 1 from the costume's D2NECK1 file; after the draws the saved words go
+// back (plan P3, P4 shape B). The pure parts live here (no SDK header, no guest memory), so their host test
+// (tests/host/doa2u_neck_host_test.cpp) compiles alone; the runtime role and the draw hooks come with Tasks 3-4.
+// The eyes header's types and layout constants (Vec3, Matrix, kMaxCharacter, kMaxValue, kHeadSlot, kEyeSlots, the
+// palettes, owners and pivot pointers) are reused, never re-declared.
+#pragma once
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+
+#include "doa4_doa2u_eyes.h"
+
+namespace doa4::doa2u_neck {
+
+using doa4::doa2u_eyes::Matrix;
+using doa4::doa2u_eyes::Vec3;
+
+// ---- the `neck` package file, "D2NECK1" (plan P1; Task 1's importer writes it) ----
+// Exactly 20 bytes: ASCII "D2NECK1" (7), u8 character (0..24), then float32 little-endian x, y, z = DOA2U's row 1 of
+// that character's pivot table (absolute, metres, the frame of the game's pivot rows).
+constexpr size_t kFileBytes = 20;
+// Byte offsets: the chest is palette bone 0; row 3 of a 4x4 float matrix; row 1 of a pivot table (16-byte rows).
+constexpr uint32_t kChestSlot = 0, kRow3 = 48, kNeckPivotRow = 16;
+// The palette-model guard's tolerance per axis, metres (ruling R2).
+constexpr float kModelTolerance = 0.001f;
+
+struct Row {
+  uint8_t character = 0;
+  Vec3 v{};
+  bool operator==(const Row&) const = default;
+};
+
+// The parsed file, or nullopt with *reason set to the refusal (one reason per check, in this order):
+//   "neck file size is not 20 bytes", "neck file magic is not D2NECK1", "neck file character outside 0..24",
+//   "neck file value not finite", "neck file value outside -0.5..0.5" (per value x, y, z: finite, then range).
+std::optional<Row> ParseFile(std::span<const uint8_t> bytes, std::string* reason);
+
+// Row 3 x, y, z of bones 1, 17 and 21, as the stored float bit patterns: [0..2] bone 1, [3..5] bone 17, [6..8] bone 21.
+using Words9 = std::array<uint32_t, 9>;
+
+// The palette-model guard (P3): true only when, for each j = 0..2, |H3[j] - (sum_i h4[i] * C[i][j] + C3[j])| <=
+// kModelTolerance in float (H3 = head row 3, C = chest rows 0-2, C3 = chest row 3); a NaN anywhere refuses.
+bool ModelHolds(const Matrix& chest, const Matrix& head, const Vec3& h4);
+
+// The correction (P3, ruling R1): t[j] = sum_i (h2[i] - h4[i]) * C[i][j] in float, i in order 0, 1, 2; every word of
+// column j gets + t[j] when t[j] != 0, and is left bit-equal otherwise (a -0.0 word stays -0.0).
+Words9 Moved(const Words9& pristine, const Matrix& chest, const Vec3& h2, const Vec3& h4);
+
+// One player's draw window (P4 shape B, ruling R4): plain data, no lock inside (the runtime holds one mutex per
+// player around every use). Comparisons are bit-equal on the words.
+struct Window {
+  bool open = false;
+  Words9 pristine{}, moved{};
+  uint64_t rewritten = 0, unpaired = 0, stale = 0;
+  // Open and now == moved (a lost restore left our rows): pristine; else now. The guard and Moved use this.
+  Words9 Source(const Words9& now) const;
+  // Open on entry (a restore was lost): stale + 1. Saves source as pristine and moved; opens. Returns moved.
+  Words9 Begin(const Words9& source, const Words9& moved);
+  // Closed: unpaired + 1, nullopt. Open: closes; each bone still holding its moved words gets its pristine words, a
+  // bone the game rewrote keeps now's words and counts rewritten + 1. Returns the 9 words, or nullopt if none restored.
+  std::optional<Words9> End(const Words9& now);
+};
+
+}  // namespace doa4::doa2u_neck

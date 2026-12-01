@@ -102,6 +102,8 @@ set(DEADORALIVE4_SOURCES
     src/doa4_doa2u_copies.cpp
     src/doa4_doa2u_select.cpp
     src/doa4_doa2u_eyes.cpp
+    # DOA2U fix 4 (necks): the pure neck correction and draw window (Task 2); its hooks come with Task 4.
+    src/doa4_doa2u_neck.cpp
     # The DOA2U one-pick import's child-process runner (one-pick plan Task 3, doa4_doa2u_import_runner.cpp).
     src/doa4_doa2u_import_runner.cpp
     # Its disc extract and the swap at start (one-pick plan Task 4, doa4_doa2u_import_disc.cpp, doa4_doa2u_import_swap.cpp).
