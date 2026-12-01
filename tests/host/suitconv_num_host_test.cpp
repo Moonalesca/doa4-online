@@ -405,6 +405,19 @@ static void EnvProbeBody(void* ctx) {
   if (p.throw_after) throw ConvertError("thrown inside RunUnderConvertEnv");
 }
 
+// X040 Task 2 (ledger X040-R21a): the six primitives the 0.4.0 fixes add are stubs until their task ports them. These rows
+// fix today's stub value so the porting task sees its RED here first (then replaces each row with its pins).
+static void X040Stubs() {
+  const double v[3] = {1.0, 3.0, 2.0};
+  Check(std::isnan(Sin(0.5)), "Sin is the stub (NaN)");
+  Check(std::isnan(Cos(0.5)), "Cos is the stub (NaN)");
+  Check(NpInterp(std::span<const double>(v, 1), std::span<const double>(v, 3), std::span<const double>(v, 3)).empty(),
+        "NpInterp is the stub (empty)");
+  Check(NpArange(0.0, 3.0, 1.0).empty(), "NpArange is the stub (empty)");
+  Check(NpArgmax(std::span<const double>(v, 3)) == SIZE_MAX, "NpArgmax is the stub (SIZE_MAX)");
+  Check(std::isnan(NpRoundDecimals(1.2345, 3)), "NpRoundDecimals is the stub (NaN)");
+}
+
 static void RunUnderConvertEnvCheck() {
   const uint32_t original = _mm_getcsr();
   const uint32_t odd = kConvertMxcsr | 0x8000u /* FTZ */ | 0x0040u /* DAZ */ | 0x4000u /* round up */;
@@ -637,6 +650,7 @@ int main() {
   }
   Group("fp_env_guard_restores", FpEnvGuardRestores);
   Group("run_under_convert_env", RunUnderConvertEnvCheck);
+  Group("x040_stubs", X040Stubs);
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

@@ -216,7 +216,7 @@ static void TestRecipeMatchesPicks() {
         s.design);
   }
   CK(n_port == 5 && n_gen == 2 && n_unstick == 3 && n_fit == 3);  // the sets above are all present among the 34
-  CK(kConverterWord == "proto-1e");  // Task 6c: bumped after the Helena map fix, so earlier imports are told to re-import
+  CK(kConverterWord == "proto-2a");  // X040 Task 2: the 0.4.0 fixes level, so proto-1e imports are told to re-import
 }
 
 static void TestEntryTablesComplete() {
@@ -282,6 +282,28 @@ static void TestEntryTablesComplete() {
   CK(GenBend().arc == ArcId::kChrthree && GenBend().index == 91 &&
      std::string(GenBend().sha1) == "00b02a74e4c93171b681e23daad29d9c5b2ad1c8" && GenBend().size == 650768);
   CK(EntryLabel(GenDonor()) == "werone 283");
+
+  // X040: the fix entries live in tables of their own (so the layout above stays true), written out here by hand;
+  // the SHA-1s are the ones ledger X040-E40 hashed from the archives.
+  const auto fg = FixGameEntries();
+  const auto fd = FixDiscEntries();
+  CK(fg.size() == 3 && fd.size() == 3);
+  const EntryRef want_g[] = {{ArcId::kChrthree, 104, 4048896, "a500f93524659c552873126e17c4e7eee66070e4"},
+                             {ArcId::kChrthree, 138, 2394112, "e5159b5e1a12a2a8a7d961150006cb38b1719b99"},
+                             {ArcId::kChrthree, 152, 3287040, "64a5378821ee649da9e0926a7bc67cbc644c84b1"}};
+  const EntryRef want_d[] = {{ArcId::kChr, 22, 5457920, "05e9c201ea125a18f86b1f9df127c03b14466e39"},
+                             {ArcId::kChr, 72, 3971072, "5bb8bdf0e6cad300c1ce7eb0621631fa46a14b09"},
+                             {ArcId::kChr, 53, 582176, "462c810dcc15ccab5bb0cf94408f812db8a90b54"}};
+  for (size_t i = 0; i < 3; ++i) {
+    CKF(i < fg.size() && SameEntry(fg[i], want_g[i]), "fix game entry %zu", i);
+    CKF(i < fd.size() && SameEntry(fd[i], want_d[i]), "fix disc entry %zu", i);
+  }
+  for (const EntryRef& e : fg) {
+    CKF(!ArcIsDisc(e.arc) && !FindIn(game, e.arc, e.index), "%s: a game archive, not in GameEntries()", EntryLabel(e).c_str());
+  }
+  for (const EntryRef& e : fd) {
+    CKF(ArcIsDisc(e.arc) && !FindIn(disc, e.arc, e.index), "%s: a disc archive, not in DiscEntries()", EntryLabel(e).c_str());
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -503,6 +525,52 @@ static void TestSizeAndTocProblems(const Synth& s, const Files& f) {
     std::string error;
     auto set = InputSet::Open(f.disc_dir, f.game_dir, s.game.refs, s.game.refs, &error);
     CK(set == nullptr && !error.empty());
+  }
+}
+
+// X040 Task 2. Exercises InputSet only (the same check loop the fix entries go through): a table entry past the archive's
+// count is named and refuses the side; the same table over an archive that has it is kOk. The real six entries and their
+// wiring into the import are pinned by real_disc / real_game and by suitconv_job's defaults_are_production.
+static void TestFixEntryMissingSynthetic(const Files& f) {
+  Group("fix_entry_missing_synthetic");
+  const fs::path dir = f.root / "fixmiss";
+  const synth::Archive chr4 = synth::MakeArchive(ArcId::kChr, {300, 5000, 2049, 7000}, 41);
+  synth::Archive chr3{ArcId::kChr, {chr4.entries[0], chr4.entries[1], chr4.entries[2]}, {}};
+  chr3.file = synth::BuildAfs(chr3.entries);
+  const synth::Archive th3 = synth::MakeArchive(ArcId::kChrthree, {4000, 100, 9000}, 42);
+  synth::Archive th2{ArcId::kChrthree, {th3.entries[0], th3.entries[1]}, {}};
+  th2.file = synth::BuildAfs(th2.entries);
+  synth::Table disc, game;
+  for (uint32_t i = 0; i < 3; ++i) disc.Add(chr4, i);
+  const std::string sha3 = doa4::gamefiles::Sha1Hex(chr4.entries[3].data(), chr4.entries[3].size());
+  disc.AddRaw(ArcId::kChr, 3, chr4.entries[3].size(), sha3);
+  for (uint32_t i = 0; i < 2; ++i) game.Add(th3, i);
+  const std::string gsha2 = doa4::gamefiles::Sha1Hex(th3.entries[2].data(), th3.entries[2].size());
+  game.AddRaw(ArcId::kChrthree, 2, th3.entries[2].size(), gsha2);
+  const uint64_t present_d = 300 + 5000 + 2049, present_g = 4000 + 100;
+  WriteFolder(dir / "short_disc", {{"CHR.AFS", &chr3}});
+  WriteFolder(dir / "short_game", {{"CHRTHREE.AFS", &th2}});
+  WriteFolder(dir / "full_disc", {{"CHR.AFS", &chr4}});
+  WriteFolder(dir / "full_game", {{"CHRTHREE.AFS", &th3}});
+  CancelToken never;
+  if (auto set = OpenSet(dir / "short_disc", dir / "short_game", disc, game)) {
+    const InputCheck c = RunDisc(*set);
+    CKF(c.status == InputStatus::kMismatch, "disc status %d", int(c.status));
+    CKF((c.mismatched == std::vector<std::string>{"chr 3"}), "disc mismatched %zu", c.mismatched.size());
+    CKF(c.bytes_checked == present_d, "disc bytes_checked %llu", (unsigned long long)c.bytes_checked);
+    const InputCheck g = set->CheckGame(never, {});
+    CKF(g.status == InputStatus::kMismatch, "game status %d", int(g.status));
+    CKF((g.mismatched == std::vector<std::string>{"chrthree 2"}), "game mismatched %zu", g.mismatched.size());
+    CKF(g.bytes_checked == present_g, "game bytes_checked %llu", (unsigned long long)g.bytes_checked);
+  }
+  // Positive companion: the same tables, the archives with the entry present.
+  if (auto set = OpenSet(dir / "full_disc", dir / "full_game", disc, game)) {
+    const InputCheck c = RunDisc(*set);
+    CKF(c.status == InputStatus::kOk && c.mismatched.empty(), "disc status %d", int(c.status));
+    CKF(c.bytes_checked == present_d + 7000, "disc bytes_checked %llu", (unsigned long long)c.bytes_checked);
+    const InputCheck g = set->CheckGame(never, {});
+    CKF(g.status == InputStatus::kOk && g.mismatched.empty(), "game status %d", int(g.status));
+    CKF(g.bytes_checked == present_g + 9000, "game bytes_checked %llu", (unsigned long long)g.bytes_checked);
   }
 }
 
@@ -842,6 +910,18 @@ static void TestRealDisc() {
   // Read of one entry (re-hashed) and of the donor of the generated cloth.
   const auto d = TryRead(*set, GenDonor());
   CK(d && d->size() == GenDonor().size);
+  // X040: the 0.4.0 fixes' disc entries, through the same check.
+  auto fset = InputSet::Open(fs::path(disc), fs::path(), FixDiscEntries(), {}, &error);
+  CKF(fset != nullptr, "Open (fix entries): %s", error.c_str());
+  if (!fset) return;
+  const InputCheck fc = fset->CheckDisc(never, {});
+  const int fn = int(FixDiscEntries().size()) - int(fc.mismatched.size());
+  std::printf("real_disc: fix entries %d/%zu ok, %llu bytes checked\n", fn, FixDiscEntries().size(),
+              (unsigned long long)fc.bytes_checked);
+  for (const std::string& m : fc.mismatched) std::printf("  mismatched: %s\n", m.c_str());
+  CKF(fc.status == InputStatus::kOk && fc.mismatched.empty(), "fix status %d (%s)", int(fc.status), fc.detail.c_str());
+  CK(fn == 3 && FixDiscEntries().size() == 3);
+  CKF(fc.bytes_checked == 5457920u + 3971072u + 582176u, "fix bytes %llu", (unsigned long long)fc.bytes_checked);
 }
 
 static void TestRealGame() {
@@ -867,6 +947,18 @@ static void TestRealGame() {
   CKF(c.bytes_checked == 111611696u, "bytes %llu", (unsigned long long)c.bytes_checked);
   const auto b = TryRead(*set, GenBend());
   CK(b && b->size() == GenBend().size);
+  // X040: the 0.4.0 fixes' game entries, through the same check.
+  auto fset = InputSet::Open(fs::path(), fs::path(dir), {}, FixGameEntries(), &error);
+  CKF(fset != nullptr, "Open (fix entries): %s", error.c_str());
+  if (!fset) return;
+  const InputCheck fc = fset->CheckGame(never, {});
+  const int fn = int(FixGameEntries().size()) - int(fc.mismatched.size());
+  std::printf("real_game: fix entries %d/%zu ok, %llu bytes checked\n", fn, FixGameEntries().size(),
+              (unsigned long long)fc.bytes_checked);
+  for (const std::string& m : fc.mismatched) std::printf("  mismatched: %s\n", m.c_str());
+  CKF(fc.status == InputStatus::kOk && fc.mismatched.empty(), "fix status %d (%s)", int(fc.status), fc.detail.c_str());
+  CK(fn == 3 && FixGameEntries().size() == 3);
+  CKF(fc.bytes_checked == 4048896u + 2394112u + 3287040u, "fix bytes %llu", (unsigned long long)fc.bytes_checked);
 }
 
 static bool ReadText(const fs::path& p, std::string* out) {
@@ -1038,6 +1130,7 @@ int main() {
     TestImageAndFolderAgree(s, f);
     TestWrongEntryNamed(s, f);
     TestSizeAndTocProblems(s, f);
+    TestFixEntryMissingSynthetic(f);
     TestMissingArchive(s, f);
     TestNotXbox(s, f);
     TestReadError(s);

@@ -15,13 +15,17 @@
 
 #include "doa4_suitconv_bust.h"
 #include "doa4_suitconv_catx.h"
+#include "doa4_suitconv_chains.h"
 #include "doa4_suitconv_cloth.h"
 #include "doa4_suitconv_core.h"
 #include "doa4_suitconv_gencloth.h"
+#include "doa4_suitconv_hair.h"
 #include "doa4_suitconv_hands.h"
 #include "doa4_suitconv_inputs.h"
+#include "doa4_suitconv_neck.h"
 #include "doa4_suitconv_num.h"
 #include "doa4_suitconv_waist.h"
+#include "doa4_suitconv_wrist.h"
 
 namespace doa4::suitconv {
 
@@ -308,7 +312,7 @@ void RunConvert(Job& job) {
 
   // line 1483: cloth_objs = {obj for _mc, _cl, obj in find_cloth(suit, keep)} if a.port_cloth else set() (a set used for
   // membership only: weld_chest_cloth and prep_bust's is_cloth test `obj_id in cloth_objs`)
-  const bool m1 = job.level == Level::kM1;
+  const bool m1 = job.level >= Level::kM1;  // kX040 runs every m1 stage
   const bool port_cloth = m1 && sr.port_cloth;
   std::set<int64_t> cloth_objs;
   if (port_cloth) {
@@ -410,7 +414,7 @@ void RunConvert(Job& job) {
 
   // line 1527: face_channels, head_physics = prep_head_physics(...) when `a.carry_head and a.head_physics` (Tina, at m1)
   std::optional<catx::HeadPhysics> head_physics;
-  if (job.level == Level::kM1 && gr.carry_head && gr.head_physics) {
+  if (job.level >= Level::kM1 && gr.carry_head && gr.head_physics) {
     std::vector<int64_t> head_ids;
     for (int64_t code : {0x9001, 0x9011, 0x9015})
       if (const int64_t* id = chan2id.Find(code)) head_ids.push_back(*id);
@@ -549,7 +553,7 @@ void RunConvert(Job& job) {
                          c::PyDiv(1.0, sr.bust_up), &hand_channels, &pin_table);
     tr.B("mpv", *mpv);
   }
-  if (job.level == Level::kM1 && gr.hair_spares) {
+  if (job.level >= Level::kM1 && gr.hair_spares) {
     stage("spares");  // line 1535: cloth_blob = with_spares(cloth_blob, ref.cat, report)
     cloth = catx::WithSpares(cloth ? &*cloth : nullptr, Need(in.ref_cat, "reference .cat"));
     if (tr.on()) {
@@ -584,6 +588,13 @@ void RunConvert(Job& job) {
   out.cat = catx::Attach(base, mpv ? &*mpv : nullptr, cloth ? &*cloth : nullptr, hand_donor ? &hand_donor->Cat() : nullptr,
                           head_physics ? &head_physics->section : nullptr);
   tr.B("cat", out.cat);
+  if (job.level == Level::kX040) {  // the 0.4.0 fixes, per the suit's row (Tasks 3-8 fill the passes)
+    const SuitFix& fix = FixFor(sr);
+    wrist::Pass(fix, out.tpr, out.cat);
+    neck::Pass(fix, out.tpr, out.cat);
+    chains::Pass(fix, out.tpr, out.cat);
+    hair::Pass(fix, out.tpr, out.cat);
+  }
   job.out = std::move(out);
 }
 

@@ -27,6 +27,8 @@
 //   oracle_m1_spares_head   the same directory: the 11 suits whose girl has the hair collision spares or Tina's head physics
 //                       convert at level m1 to the shipped bytes (and differ from the C++ L3 bytes)
 //   trace_m1, h4_abs_m1   the trace and waist-weight checks over the 34 suits kM1Ready lists
+//   oracle_x040_equals_m1   the same three as oracle_L0_all: all 34 suits at level x040 equal level m1 (both files and the
+//                       trace) while the 0.4.0 passes are empty (X040 Task 2); suitconv_fixes_host_test.cpp's groups follow
 //   oracle_m1_cloth     the same directory: the 5 authored-cloth suits equal the shipped m1 files, their MPP pin-row counts
 //                       equal the oracle trace's, and every relocated pin row points at its pin
 //   oracle_m1_gen       the same directory: the 2 generated-cloth suits equal the shipped m1 files; fit_cloth_chunk on a generated
@@ -3027,6 +3029,52 @@ static void TestH4AbsL3() { H4Abs(Level::kL3, "h4_abs_L3"); }
 static void TestTraceM1() { TraceAll(Level::kM1, "trace_m1"); }
 static void TestH4AbsM1() { H4Abs(Level::kM1, "h4_abs_m1"); }
 
+// X040 Task 2: level kX040 runs every m1 stage and then the 0.4.0 passes, which are empty until Tasks 3-8, so for every
+// suit its two files and its trace equal level m1's. (Mutation: one of the converter's m1 gates back to `== Level::kM1`.)
+static void TestOracleX040EqualsM1() {
+  const char* group = "oracle_x040_equals_m1";
+  OracleEnv env;
+  if (!OracleEnvOrSkip(group, &env, false)) return;
+  Group(group);
+  InputSet* set = OpenSet(env);
+  if (!set) return;
+  int equal = 0, n = 0;
+  size_t lines = 0;
+  for (const SuitRecipe& s : Suits()) {
+    if (!OnlyAllows(s)) continue;
+    ++n;
+    const std::string stem = Stem(s);
+    const GirlRecipe* girl = FindGirl(s.girl);
+    CKF(girl != nullptr, "%s: no girl", stem.c_str());
+    if (!girl) continue;
+    SuitInputs in;
+    try {
+      in = ReadSuitInputs(*set, s, *girl);
+    } catch (const std::exception& e) {
+      CKF(false, "%s: ReadSuitInputs: %s", stem.c_str(), e.what());
+      continue;
+    }
+    MemTrace tm, tx;
+    ConvertFailure fm, fx;
+    const auto m1 = ConvertSuit(s, *girl, in, Level::kM1, nullptr, &tm, &fm);
+    const auto x = ConvertSuit(s, *girl, in, Level::kX040, nullptr, &tx, &fx);
+    CKF(m1.has_value(), "%s: m1 converted (%s: %s)", stem.c_str(), fm.stage.c_str(), fm.what.c_str());
+    CKF(x.has_value(), "%s: x040 converted (%s: %s)", stem.c_str(), fx.stage.c_str(), fx.what.c_str());
+    if (!m1 || !x) continue;
+    const bool et = x->tpr == m1->tpr, ec = x->cat == m1->cat, etr = tx.lines == tm.lines;
+    CKF(et && !m1->tpr.empty(), "%s: x040 .tpr equals m1", stem.c_str());
+    CKF(ec && !m1->cat.empty(), "%s: x040 .cat equals m1", stem.c_str());
+    CKF(etr && !tm.lines.empty(), "%s: x040 trace equals m1 (%zu / %zu lines)", stem.c_str(), tx.lines.size(), tm.lines.size());
+    lines += tm.lines.size();
+    if (et && ec && etr) ++equal;
+  }
+  std::printf("%s: %d/%d suits equal at x040 and m1 (both files and the trace, %zu m1 trace lines)\n", group, equal, n, lines);
+  if (!Env("DOA4_SUITCONV_ONLY")) CK(n == 34 && equal == 34);
+}
+
+// suitconv_fixes_host_test.cpp (linked into this exe): the 0.4.0 fixes' groups, counted into this summary line.
+void RunFixesGroups(int* checks, int* failures);
+
 static void RunGroup(void (*fn)(), const char* name) {
   try {
     fn();
@@ -3075,11 +3123,13 @@ int main() {
   RunGroup(TestOracleM1SparesHead, "oracle_m1_spares_head");
   RunGroup(TestOracleM1Cloth, "oracle_m1_cloth");
   RunGroup(TestOracleM1Gen, "oracle_m1_gen");
+  RunGroup(TestOracleX040EqualsM1, "oracle_x040_equals_m1");
   RunGroup(TestArgsortIsWhatMatters, "argsort_is_what_matters");
   RunGroup(TestTraceM1, "trace_m1");
   RunGroup(TestH4AbsM1, "h4_abs_m1");
   RunGroup(TestWaistBandShortFails, "waist_band_short_fails");
   RunGroup(TestWaistSynthetic, "waist_synthetic");
+  RunGroup([] { RunFixesGroups(&g_checks, &g_failures); }, "suitconv_fixes");  // suitconv_fixes_host_test.cpp
   std::printf("skipped sections: %d\n", g_skipped);
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);

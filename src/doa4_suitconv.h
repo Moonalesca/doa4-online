@@ -1,6 +1,7 @@
 // Suit converter (Plan 2): one suit through the converter. ConvertSuit runs convert.main's order of calls for one suit
 // and one recipe level (the oracle harness's LEVELS: L0 is geometry only; L1 adds the bust, L2 the waist, L3 the hands,
-// M1 the rest of the physics: the cloth, the spares and the head physics).
+// M1 the rest of the physics: the cloth, the spares and the head physics; X040 every M1 stage plus the 0.4.0 fixes'
+// passes, per the suit's SuitFix row: the wrist, neck, chains and hair modules).
 //
 // The work runs under num::RunUnderConvertEnv (the converter's floating-point environment); the cancel token is
 // looked at between stages; everything thrown inside (ConvertError, InputChanged, std::bad_alloc, any exception) is
@@ -24,7 +25,9 @@ namespace doa4::suitconv {
 
 class InputSet;
 
-enum class Level { kL0, kL1, kL2, kL3, kM1 };
+enum class Level { kL0, kL1, kL2, kL3, kM1, kX040 };
+// The converter's `>= kL1/kL2/kL3/kM1` gates give kX040 every lower level's stages because it comes after kM1.
+static_assert(Level::kX040 > Level::kM1);
 
 using Bytes = std::shared_ptr<const std::vector<uint8_t>>;
 

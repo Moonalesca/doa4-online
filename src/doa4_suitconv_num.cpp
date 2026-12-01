@@ -959,4 +959,12 @@ double MathDist3(const std::array<double, 3>& p, const std::array<double, 3>& q)
   }
 }
 
+// X040 stubs (X040-R21a): each task that needs one replaces its body with the port.
+double Sin(double) { return std::numeric_limits<double>::quiet_NaN(); }
+double Cos(double) { return std::numeric_limits<double>::quiet_NaN(); }
+std::vector<double> NpInterp(std::span<const double>, std::span<const double>, std::span<const double>) { return {}; }
+std::vector<double> NpArange(double, double, double) { return {}; }
+size_t NpArgmax(std::span<const double>) { return SIZE_MAX; }
+double NpRoundDecimals(double, int) { return std::numeric_limits<double>::quiet_NaN(); }
+
 }  // namespace doa4::suitconv::num

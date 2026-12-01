@@ -267,4 +267,96 @@ EntryRef WaistTemplate(bool tpr) {
 EntryRef GenDonor() { return {ArcId::kWerone, 283, 951312, "3e72583a2644dd21e60d2e54660f69220b1d395c"}; }
 EntryRef GenBend() { return {ArcId::kChrthree, 91, 650768, "00b02a74e4c93171b681e23daad29d9c5b2ad1c8"}; }
 
+namespace {
+
+// X040: the entries the 0.4.0 fixes read, beside (not inside) the tables above. SHA-1s hashed from the archives
+// (plan ledger X040-E40); index and size from doax2_work/lists_doa4_chrthree.txt:106,140,154 and lists_chr.txt:24,55,74.
+constexpr EntryRef kFixGameEntries[] = {
+    {ArcId::kChrthree, 104, 4048896, "a500f93524659c552873126e17c4e7eee66070e4"},  // kasAA.tpr (neck cover, head fit)
+    {ArcId::kChrthree, 138, 2394112, "e5159b5e1a12a2a8a7d961150006cb38b1719b99"},  // ayaAA.tpr (neck cover)
+    {ArcId::kChrthree, 152, 3287040, "64a5378821ee649da9e0926a7bc67cbc644c84b1"},  // criAA.tpr (head fit)
+};
+static_assert(std::size(kFixGameEntries) == 3);
+constexpr EntryRef kFixDiscEntries[] = {
+    {ArcId::kChr, 22, 5457920, "05e9c201ea125a18f86b1f9df127c03b14466e39"},  // vksAA.tpr (head fit)
+    {ArcId::kChr, 72, 3971072, "5bb8bdf0e6cad300c1ce7eb0621631fa46a14b09"},  // vcrAA.tpr (head fit)
+    {ArcId::kChr, 53, 582176, "462c810dcc15ccab5bb0cf94408f812db8a90b54"},   // vleAA.cat (hair shapes)
+};
+static_assert(std::size(kFixDiscEntries) == 3);
+
+template <size_t N, size_t M>
+constexpr std::array<EntryRef, N + M> Joined(const EntryRef (&a)[N], const EntryRef (&b)[M]) {
+  std::array<EntryRef, N + M> r{};
+  for (size_t i = 0; i < N; ++i) r[i] = a[i];
+  for (size_t i = 0; i < M; ++i) r[N + i] = b[i];
+  return r;
+}
+constexpr auto kCheckedDiscEntries = Joined(kDiscEntries, kFixDiscEntries);
+constexpr auto kCheckedGameEntries = Joined(kGameEntries, kFixGameEntries);
+static_assert(kCheckedDiscEntries.size() == 89 && kCheckedGameEntries.size() == 24);
+
+constexpr T1Layout A = T1Layout::kA, B = T1Layout::kB;
+constexpr NeckHead nN = NeckHead::kNone, nK = NeckHead::kKasAA, nA = NeckHead::kAyaAA;
+constexpr HeadFit hN = HeadFit::kNone, hV = HeadFit::kVks, hC = HeadFit::kVcr;
+
+// The per-suit fixes in picks order, from doax2_work/oracle_040/flags.tsv (the flags of the Python builds that made the
+// 0.4.0 oracle). t1: layout B on the 10 suits whose forearm is already drawn 0x9120/0x9121 (fixes_w/wrist_twist_w.py:84-87;
+// ledger X040-E4). vls_cs_h's "36" is provisional (ledger X040-R16). Columns: design, t1, wrist_w, holder_palette_ref,
+// neck, port_chains, chain_head_on_neck, head_fit, chain_rest_pull, hair_shapes.
+constexpr SuitFix kSuitFixes[] = {
+    {"vks_ch_d", A, false, false, nK, nullptr, false, hN, false, false},
+    {"vks_cs_a", A, false, false, nK, "", true, hV, false, false},
+    {"vks_on_o", A, false, false, nK, nullptr, false, hN, false, false},
+    {"vks_hn_i", A, false, false, nK, "", false, hN, false, false},
+    {"vay_cs_b", B, false, false, nA, "36", false, hN, false, false},
+    {"vay_on_k", B, false, false, nA, nullptr, false, hN, false, false},
+    {"vay_sk_d", B, false, false, nA, nullptr, false, hN, false, false},
+    {"vht_cs_f", A, true, false, nN, nullptr, false, hN, false, false},
+    {"vht_sp_h", A, true, false, nN, nullptr, false, hN, false, false},
+    {"vht_on_e", A, true, false, nN, nullptr, false, hN, false, false},
+    {"vks_wi_b", A, true, false, nN, nullptr, false, hN, false, false},
+    {"vco_cs_i", A, true, true, nN, "36", false, hN, true, false},
+    {"vco_sk_c", A, true, true, nN, nullptr, false, hN, false, false},
+    {"vhe_on_c", A, true, true, nN, nullptr, false, hN, false, false},
+    {"vco_ch_f", A, true, true, nN, nullptr, false, hN, false, false},
+    {"vhe_cm_a", A, false, false, nN, nullptr, false, hN, false, false},
+    {"vhe_on_d", A, false, false, nN, nullptr, false, hN, false, false},
+    {"vhe_sk_a", A, false, false, nN, nullptr, false, hN, false, false},
+    {"vhe_dl_l", A, false, false, nN, nullptr, false, hN, false, false},
+    {"vls_cs_h", B, false, false, nN, "36", false, hN, false, false},
+    {"vls_on_j", B, false, false, nN, nullptr, false, hN, false, false},
+    {"vls_sp_a", B, false, false, nN, nullptr, false, hN, false, false},
+    {"vcr_cs_g", A, false, false, nN, "36", false, hC, false, false},
+    {"vcr_on_n", A, false, false, nN, nullptr, false, hN, false, false},
+    {"vcr_ch_e", A, false, false, nN, nullptr, false, hN, false, false},
+    {"vcr_cm_c", A, false, false, nN, nullptr, false, hN, false, false},
+    {"vle_cs_c", B, false, false, nN, nullptr, false, hN, false, true},
+    {"vle_on_i", B, false, false, nN, nullptr, false, hN, false, true},
+    {"vle_sk_h", B, false, false, nN, nullptr, false, hN, false, true},
+    {"vle_dl_a", B, false, false, nN, nullptr, false, hN, false, true},
+    {"vtn_cs_e", A, false, false, nN, "0,1,38", false, hN, false, false},
+    {"vtn_ch_i", A, false, false, nN, nullptr, false, hN, false, false},
+    {"vtn_sh_c", A, false, false, nN, nullptr, false, hN, false, false},
+    {"vls_on_b", A, false, false, nN, nullptr, false, hN, false, false},
+};
+static_assert(std::size(kSuitFixes) == 34);
+static_assert(std::size(kSuitFixes) == std::size(kSuits));
+
+// A design not in the table: nothing but T1 at layout A.
+constexpr SuitFix kNoFix{"", A, false, false, nN, nullptr, false, hN, false, false};
+
+}  // namespace
+
+std::span<const EntryRef> FixGameEntries() { return kFixGameEntries; }
+std::span<const EntryRef> FixDiscEntries() { return kFixDiscEntries; }
+std::span<const EntryRef> CheckedDiscEntries() { return kCheckedDiscEntries; }
+std::span<const EntryRef> CheckedGameEntries() { return kCheckedGameEntries; }
+std::span<const SuitFix> SuitFixes() { return kSuitFixes; }
+const SuitFix& FixFor(const SuitRecipe& suit) {
+  const std::string_view d = suit.design ? suit.design : "";
+  for (const SuitFix& f : kSuitFixes)
+    if (d == f.design) return f;
+  return kNoFix;
+}
+
 }  // namespace doa4::suitconv

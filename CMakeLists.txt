@@ -233,6 +233,10 @@ set(DOA4_SUITCONV_SOURCES
     src/doa4_suitconv_hands.cpp
     src/doa4_suitconv_cloth.cpp
     src/doa4_suitconv_gencloth.cpp
+    src/doa4_suitconv_wrist.cpp
+    src/doa4_suitconv_neck.cpp
+    src/doa4_suitconv_chains.cpp
+    src/doa4_suitconv_hair.cpp
     src/doa4_suitconv_job.cpp
     src/doa4_suitconv_slimread.cpp
     src/doa4_suitconv_slimgrid.cpp

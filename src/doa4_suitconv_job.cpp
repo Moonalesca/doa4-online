@@ -998,7 +998,7 @@ struct ImportJob::Impl {
     std::optional<SuitOutput> out;
     try {
       out = hooks.convert ? hooks.convert(suit, *girl, in, cancel, &failure)
-                          : ConvertSuit(suit, *girl, in, Level::kM1, &cancel, nullptr, &failure);
+                          : ConvertSuit(suit, *girl, in, kImportLevel, &cancel, nullptr, &failure);
     } catch (const InputChanged& e) {
       return Fail(1, e.what());
     } catch (const std::bad_alloc&) {

@@ -810,7 +810,9 @@ static void TestFinalSnapshotDecidesCount() {
 }
 
 static void TestReimportNote() {
-  CHECK(ReimportNote("proto-1e").empty());
+  // X040 Task 2: proto-2a (the 0.4.0 fixes level) is current; proto-1e imports are told to re-import.
+  CHECK(!ReimportNote("proto-1e").empty());
+  CHECK(ReimportNote("proto-2a").empty());
   // Task 6c: imports made before the Helena map fix carry proto-1d and are told to re-import.
   CHECK(ReimportNote("proto-1d") == std::string(kReimportLine));
   CHECK(ReimportNote("") .empty());
