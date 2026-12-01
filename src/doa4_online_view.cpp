@@ -161,6 +161,7 @@ View Describe(const In& in) {
                      : in.suits_import_busy        ? kSuitsBusyText
                      : in.doa2u_import_busy        ? doa2u_import::kBusyText.data()
                                                    : "";
+  v.join_host_note_wraps = in.retail_room;  // fix round 1 (T3-R3): the room's note is drawn wrapped, not measured
 
   // the code: shown while hosting or connected as the host, when the lobby has one; and (review fix round G-R) to a
   // joiner still connecting, so that the host can "Reach out" to it through a strict router
@@ -355,8 +356,12 @@ std::string PastedCode(std::string_view clipboard, size_t capacity) {
 
 std::vector<const std::string*> UnwrappedNotes(const View& v) {
   // event_line is not here: it wraps within the menu's normal width (measured whole, it widened the menu past the game
-  // window's right edge). Every text Draw shows unwrapped stays measured.
-  return {&v.diagnostics_line, &v.display_note, &v.session_note, &v.code_note, &v.join_host_note, &v.delay_pick_line};
+  // window's right edge). Every text Draw shows unwrapped stays measured. Release Task 3 fix round 1 (T3-R3): left out
+  // too are join_host_note while it wraps (kRetailRoomText, join_host_note_wraps) and rpo_line, always drawn wrapped.
+  std::vector<const std::string*> notes = {&v.diagnostics_line, &v.display_note, &v.session_note, &v.code_note};
+  if (!v.join_host_note_wraps) notes.push_back(&v.join_host_note);
+  notes.push_back(&v.delay_pick_line);
+  return notes;
 }
 
 std::string ReleasesPageUrl(std::string_view repo) {

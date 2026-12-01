@@ -80,6 +80,9 @@ struct View {
   // and inside a DOA ONLINE room (In::retail_room), whose kRetailRoomText wins over every other note.
   bool join_host_enabled = false;
   std::string join_host_note;
+  // Release plan Task 3 fix round 1 (ruling T3-R3): true while join_host_note is kRetailRoomText. The tab then draws the
+  // note wrapped (as router_line) and UnwrappedNotes leaves it out, so the menu is as wide in a room as outside one.
+  bool join_host_note_wraps = false;
   // The Esc menu's swimsuit import button: the same lobby-and-session condition as update_enabled, without update_busy.
   bool suits_import_enabled = false;
 };
@@ -145,7 +148,8 @@ std::string Doa2uImportDisabledWhy(const Doa2uImportGate& gate);
 // The notes Draw shows unwrapped, each on its own line (rows the menu's window must fit, so the menu measures them):
 // diagnostics_line, display_note, session_note, code_note, join_host_note, delay_pick_line, in that order. event_line
 // wraps within the menu's width and is left out: measured whole, the event sentence pushed the menu past the game
-// window's right edge (the menu-width design's failure).
+// window's right edge (the menu-width design's failure). Release Task 3 fix round 1 (T3-R3): join_host_note is left
+// out while join_host_note_wraps (drawn wrapped inside a DOA ONLINE room), and rpo_line (always wrapped) never measured.
 std::vector<const std::string*> UnwrappedNotes(const View& v);
 // The release notes page for the button: "https://github.com/" + repo + "/releases" when repo is "owner/name" (exactly one
 // '/', both sides non-empty, every other character in [A-Za-z0-9._-]); else "" (the button is then disabled). The string

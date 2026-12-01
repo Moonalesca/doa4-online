@@ -1119,18 +1119,47 @@ static void TestUnwrappedNotes() {
   v.session_note = "session note";
   v.update_note = "update note";
   v.join_host_note = "join host note";
+  v.rpo_line = "rpo line";  // release Task 3 fix round 1 (T3-R3): drawn wrapped, never measured
   const std::vector<const std::string*> got = UnwrappedNotes(v);
   const std::vector<const std::string*> want = {&v.diagnostics_line, &v.display_note,   &v.session_note,
                                                 &v.code_note,        &v.join_host_note, &v.delay_pick_line};
   CHECK(got == want);  // the addresses, in this order
   // the wrapped texts are never measured (R1.2: named one by one so the output says which one came back)
   for (const std::string* wrapped : {&v.event_line, &v.status_line, &v.router_line, &v.suits_line, &v.hint,
-                                     &v.version_line}) {
+                                     &v.version_line, &v.rpo_line}) {
     bool found = false;
     for (const std::string* t : got) found = found || t == wrapped;
     if (found) std::printf("   wrapped text measured: [%s]\n", wrapped->c_str());
     CHECK(!found);
   }
+}
+
+// Release plan Task 3 fix round 1 (ruling T3-R3, RetailRoomNoteWraps): inside a DOA ONLINE room the note
+// (kRetailRoomText) is drawn wrapped and left out of the measured notes, so the menu is as wide in a room as outside one;
+// the other five stay measured, in their order. Control: outside a room the updater's note is measured as before.
+static void TestRetailRoomNoteWraps() {
+  const auto measured = [](const std::vector<const std::string*>& got, const std::string* t) {
+    for (const std::string* g : got)
+      if (g == t) return true;
+    return false;
+  };
+  In room;
+  room.retail_room = true;
+  room.update_busy = true;  // a note that is measured outside a room
+  const View v = Describe(room);
+  CHECK_EQ(v.join_host_note, kRetailRoomText);
+  CHECK(v.join_host_note_wraps);
+  const std::vector<const std::string*> got = UnwrappedNotes(v);
+  CHECK(!measured(got, &v.join_host_note));
+  const std::vector<const std::string*> rest = {&v.diagnostics_line, &v.display_note, &v.session_note, &v.code_note,
+                                                &v.delay_pick_line};
+  CHECK(got == rest);
+  In out;
+  out.update_busy = true;
+  const View vu = Describe(out);
+  CHECK_EQ(vu.join_host_note, "An update is downloading.");
+  CHECK(!vu.join_host_note_wraps);
+  CHECK(measured(UnwrappedNotes(vu), &vu.join_host_note));
 }
 
 // The release notes page: only an owner/name repo with [A-Za-z0-9._-] on both sides of its one '/' becomes a URL; anything
@@ -1340,6 +1369,7 @@ int main() {
   TestRetailRoomDisablesJoinHost();
   TestRetailRoomNoteFirst();
   TestClosesLobbyForRoom();
+  TestRetailRoomNoteWraps();
   TestCodeSpaces();
   TestOffline();
   TestHosting();

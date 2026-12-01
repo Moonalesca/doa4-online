@@ -154,7 +154,15 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     ImGui::BeginDisabled(!host.host || !view.join_host_enabled);
     if (ImGui::Button("Host") && host.host) host.host();
     ImGui::EndDisabled();
-    if (!view.join_host_note.empty()) ImGui::TextColored(kNoteColor, "%s", view.join_host_note.c_str());
+    if (!view.join_host_note.empty()) {
+      if (view.join_host_note_wraps) {  // release Task 3 fix round 1 (T3-R3): the room's note wraps, as router_line
+        ImGui::PushStyleColor(ImGuiCol_Text, kNoteColor);
+        ImGui::TextWrapped("%s", view.join_host_note.c_str());
+        ImGui::PopStyleColor();
+      } else {
+        ImGui::TextColored(kNoteColor, "%s", view.join_host_note.c_str());
+      }
+    }
     const std::string last = rex::cvar::Query<std::string>("netplay_last_join");
     if (!last.empty()) {
       if (ImGui::SmallButton("Last code")) std::snprintf(join_, sizeof join_, "%s", last.c_str());
@@ -322,8 +330,8 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
       view.show_notice_toggle ? toggle(kNoticeLabel) : 0.f,
       button("Open session logs"),
   };
-  // release plan Task 3 (N3): DOA ONLINE's line, measured whole (Draw wraps it within the width this returns)
-  if (!view.rpo_line.empty()) w.push_back(text(view.rpo_line));
+  // release plan Task 3 fix round 1 (ruling T3-R3): rpo_line and the room's join_host_note are drawn wrapped and not
+  // measured (UnwrappedNotes leaves the note out while join_host_note_wraps)
   // the notes this state shows unwrapped, each on its own line (online_view::UnwrappedNotes); event_line wraps within
   // the menu's width and is not measured (measured whole, it pushed the menu past the game window's right edge)
   for (const std::string* t : online_view::UnwrappedNotes(view)) w.push_back(text(*t));
