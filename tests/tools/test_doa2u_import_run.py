@@ -1078,6 +1078,35 @@ class RouteTests(RunCase):
         self.assertEqual(err.getvalue(), "import refused: %s\n" % text)
         self.assertEqual(fake2.calls, [])
 
+    def test_importer_bad_solid_list_stops(self):
+        """Fix 3 ruling F3-R9, the sibling of test_importer_bad_alternate_list_stops: a solid-material list the loader
+        refuses stops the import before any convert call; the refusal (the CLI's `import refused:` line) and the
+        failure report carry the loader's own reason naming the file; costumes/doa2u is not made. The list is a real
+        file with one defect (format 2) read by the real loader (convert.SOLID_ASSETS pointed at it), so the reason is
+        the loader's, not a stand-in's; the alternate list stays the shipped one."""
+        bad = os.path.join(self.tmp, "solid_assets.json")
+        put(bad, b'{"assets": ["tin01"], "format": 2, "note": "one defect: the format"}\n')
+        fake = FakeConvert()
+        with mock.patch.object(convert, "SOLID_ASSETS", bad):
+            text = self.refused(fake)
+        self.assertEqual(text, "%s: the solid-material list is format 2, not 1" % bad)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(self.fail_report(None)["refusal"], text)
+        self.assertFalse(os.path.exists(self.C))
+        err, fake2 = io.StringIO(), FakeConvert()      # the command line: the same exit as any refusal
+        with mock.patch.object(convert, "SOLID_ASSETS", bad), \
+                mock.patch.object(importer, "default_game_running", return_value=False), \
+                mock.patch.object(convert, "convert", fake2), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(self.out):
+            code = cli.main(["import", "--user-data", self.ud, "--engine", self.engine, "--game", self.game,
+                             "--doa2u", self.doa2u, "--cache", self.cache, "--expected", self.expected])
+        self.assertEqual(code, 1)
+        self.assertEqual(err.getvalue(), "import refused: %s\n" % text)
+        self.assertEqual(fake2.calls, [])
+        fake3 = FakeConvert()                          # control: the shipped list, the same run converts
+        self.run_import(fake3, clock=T2)
+        self.assertNotEqual(fake3.calls, [])
+
     def test_failed_and_skipped_listed_by_name(self):
         self.recipes = [ti.recipe("tin01", 1, "tin00"), ti.recipe("tin02", 1, "tin00", menu_costume=2),
                         ti.recipe("tin03", 1, "tin00", menu_costume=3), ti.recipe("tin04", 1, "tin00", menu_costume=4)]
@@ -1291,7 +1320,7 @@ CODES = r"(wrong-doa2u|doa4-files-differ|no-space|no-write|read-error|locked|oth
 GRAMMAR = [re.compile(p) for p in (r"@phase (checking|templates|converting|planning|writing|ready)\Z",
                                     r"@progress (\d+) (\d+)\Z", r"@result (ready|failed) (\S.*)\Z",
                                     r"@refused " + CODES + r" (\S.*)\Z")]
-VERSIONS = b'{"conversion_version": 1, "library_version": 3}\n'   # fix 2b Task 4: the alternate binding's pins
+VERSIONS = b'{"conversion_version": 1, "library_version": 4}\n'   # fix 3 Task 6: the solid-material pins
 
 
 def at_lines(text):
@@ -1397,10 +1426,10 @@ class FromGameTests(FromGameCase):
 
     def test_from_game_writes_versions(self):
         with open(os.path.join(ROOT, "tools", "doa2u_importer", "data", "version.json"), encoding="utf-8") as f:
-            self.assertEqual(json.load(f), {"conversion_version": 1, "library_version": 3})
+            self.assertEqual(json.load(f), {"conversion_version": 1, "library_version": 4})
         report = self.run_fg()
         self.assertEqual(read(os.path.join(self.N, "doa2u-import.json")), VERSIONS)
-        self.assertEqual(report["versions"], {"conversion_version": 1, "library_version": 3})
+        self.assertEqual(report["versions"], {"conversion_version": 1, "library_version": 4})
         # B2: the versions file is written BEFORE M: a failed versions write leaves no M (the next start installs
         # nothing), and refuses no-write
         shutil.rmtree(self.ud)

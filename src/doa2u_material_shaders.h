@@ -4,6 +4,8 @@
 // either copies `length` bytes of the image at guest `address`, or (address 0) takes the next `length` bytes of
 // the recipe's literal bytes, which are the patch authors' own changes. The finished blob must match `sha256` (the
 // patch's shader); otherwise the runtime refuses that shader and keeps the native one (doa2u_shader_recipe.h).
+// Fix 3 (DOA4 Online, MIT): the kind 3 and kind 4 recipes' literal bytes also hold DOA4 Online's own changed bytes,
+// so their `sha256` is that of our changed blob, not the patch's shader (see the comment at those recipes).
 // Copies come only from the image's read-only data (below 0x822F0000); the recipes were made once from the patch's
 // tables and the DOA4 USA/Europe Rev 1 image (DOA2U phase 2, Task 1 fix round 1).
 #pragma once

@@ -4028,7 +4028,7 @@ class LayerCensusTests(TempCase):
     # final review F2: the shipped table is tied to the library_version it shipped with. An installed library is
     # re-made only when library_version moves, so a regenerated table without a bump would leave old libraries with
     # the old cuts. The sha256 is over the file's bytes with CR bytes removed (an autocrlf checkout = the LF blob).
-    LAYER_CUTS_PIN = ("fe345e48dfefe7c0d186a6da740711eff06ad40319964867103fb72330bfbc2f", 3)   # fix 2b Task 4, R27
+    LAYER_CUTS_PIN = ("ade52acede584d6998783330ad89238823401df4706d9f3325ccb4487af1bb71", 4)   # fix 3 Task 6
 
     def test_shipped_table_pinned_to_library_version(self):
         with open(os.path.join(PACKAGE_DIR, "data", "layer_cuts.json"), "rb") as f:
@@ -5069,6 +5069,36 @@ class SolidWorkerTests(TempCase):
             code, out, err, loaded, runs = self.run_main(argv, pivot, mods)
             self.assertEqual((code, err), (3, "solid: refused: %s\n" % reason), argv)
             self.assertEqual((out.getvalue(), seen, sources, runs, pivot.calls), ("", [], [], [], []), argv)
+
+
+# ---------------------------------------- fix 3 ruling F3-R14: the notices name our literal bytes in kinds 3 and 4
+class ShaderNoticeTests(unittest.TestCase):
+    """Fix 3 (Task 5) changed literal bytes of the kind 3 and kind 4 material shader recipes; those bytes are DOA4
+    Online's own (MIT). The header's opening notice and THIRD_PARTY_NOTICES.md's DOA2U import patch section both say
+    the literal bytes are the patch author's changes, so each must also name that exception (one sentence each)."""
+
+    @staticmethod
+    def _words(text):
+        return " ".join(text.replace("//", " ").split())
+
+    def test_header_notice_names_fix3_literal_bytes(self):
+        with open(os.path.join(ROOT, "src", "doa2u_material_shaders.h"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertEqual(text.count("#pragma once"), 1)
+        notice = self._words(text.split("#pragma once")[0])      # the opening comment only, not the recipe comments
+        self.assertIn("which are the patch authors' own changes", notice)            # the old text stays
+        self.assertIn("Fix 3 (DOA4 Online, MIT): the kind 3 and kind 4 recipes' literal bytes also hold DOA4 Online's "
+                      "own changed bytes", notice)
+
+    def test_third_party_notice_names_fix3_literal_bytes(self):
+        with open(os.path.join(ROOT, "THIRD_PARTY_NOTICES.md"), encoding="utf-8") as f:
+            text = f.read()
+        head = "### DOA2U import patch: the DOA2U costume runtime"
+        self.assertEqual(text.count(head), 1)
+        section = self._words(text.split(head)[1].split("\n### ")[0])
+        self.assertIn("its author's own changed bytes are the literal bytes in those two headers", section)
+        self.assertIn("Fix 3 is the exception: the literal bytes of the kind 3 and kind 4 material shader recipes in "
+                      "`src/doa2u_material_shaders.h` also hold DOA4 Online's own changed bytes (MIT)", section)
 
 
 if __name__ == "__main__":
