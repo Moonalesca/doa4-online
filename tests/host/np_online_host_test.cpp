@@ -382,6 +382,9 @@ struct Side {
   bool has_worker_order = false;  // B3: Providers::worker_order is set (to return worker_order) only when true
   std::string worker_order;
   bool updates_by_launcher = false;  // Providers::updates_by_launcher (RecompLauncher, issue #27)
+  // Release plan Task 3: Providers::retail_room answers retail_room; with has_retail_room false it stays empty
+  std::atomic<bool> retail_room{false};
+  bool has_retail_room = true;
   explicit Side(const char* tag) : dir(NewDir(tag)) {}
   online::Providers P() {
     online::Providers p;
@@ -413,6 +416,7 @@ struct Side {
       ++restarts;
       if (on_restart) on_restart();
     };
+    if (has_retail_room) p.retail_room = [this] { return retail_room.load(); };
     p.events_path = dir / "netplay" / "events.txt";
     p.test_dir = test_dir;
     p.test = test;
@@ -4361,6 +4365,110 @@ static void TestUpdateGate() {
 }
 
 // I-3: refusals of strangers cannot flood the event line, game.log or events.txt: one per refusal kind per 10 s.
+// Release plan Task 3 (D3, DV4, ruling T3-R2; RetailRoomRefuses): inside a DOA ONLINE room (Providers::retail_room true)
+// the lobby itself refuses Host, Join and Start, by the public calls and by the request file alike, with kRetailRoomText as
+// the event and one "<action> refused: <text>" line each, as the update gate does; the room's text wins over the
+// updater's (the view's order). An empty provider refuses nothing. A connected host inside a room starts nothing (no
+// hand-off, the joiner is not asked); a joiner inside a room answers the host's Start with a refusal naming the text and
+// the host stays connected.
+static void TestRetailRoomGate() {
+  if (!Group("retail room gate: Host, Join and Start refused inside a DOA ONLINE room (release Task 3)")) return;
+  const std::string kText = online::kRetailRoomText;
+  CHECK(kText ==
+        "Please exit the Online Lobby match if you'd like to Host or Join a Private unranked match via Lobby Code");
+  const auto refused = [&](Side& s, const char* action) {
+    return s.log.Count(std::string("[doa4][NET] ") + action + " refused: " + kText);
+  };
+  {  // refused: Start first (its event without the gate: "Connect to the other player first."), then Host, Join
+    Side s("rroom");
+    s.test_dir = s.dir / "ctl";
+    fs::create_directories(s.test_dir);
+    s.retail_room = true;
+    online::Lobby lobby;
+    if (!StartLobby(lobby, s)) return;
+    lobby.StartSession();
+    CHECK(WaitFor([&] { return refused(s, "start") == 1; }, 1000));
+    CHECKF(lobby.status().event == kText, "event after Start: '%s'", lobby.status().event.c_str());
+    s.upd.busy = true;  // the update gate holds too: the room's text wins
+    lobby.Host(0);
+    CHECK(WaitFor([&] { return refused(s, "host") == 1; }, 1000));
+    CHECK(s.log.Count("[doa4][NET] host refused: An update is downloading.") == 0);
+    CHECKF(lobby.status().event == kText, "event after Host: '%s'", lobby.status().event.c_str());
+    CHECK(lobby.status().state == State::kOffline);
+    s.upd.busy = false;
+    lobby.Join(Addr(DeadPort()));  // a valid address: without the gate the lobby would be Connecting
+    CHECK(WaitFor([&] { return refused(s, "join") == 1; }, 1000));
+    CHECK(lobby.status().state == State::kOffline);
+    // the request file takes the same path
+    WriteCtl(s.test_dir, "host 0\n");
+    CHECK(WaitFor([&] { return refused(s, "host") == 2; }, 1500));
+    WriteCtl(s.test_dir, "join " + Addr(DeadPort()) + "\n");
+    CHECK(WaitFor([&] { return refused(s, "join") == 2; }, 1500));
+    WriteCtl(s.test_dir, "start\n");
+    CHECK(WaitFor([&] { return refused(s, "start") == 2; }, 1500));
+    CHECK(lobby.status().state == State::kOffline);
+    // out of the room: the same lobby hosts
+    s.retail_room = false;
+    lobby.Host(0);
+    CHECK(WaitState(lobby, State::kHosting, 1000));
+    CHECK(refused(s, "host") == 2);
+    lobby.Stop();
+  }
+  {  // an empty provider refuses nothing
+    Side s("rroom_none");
+    s.has_retail_room = false;
+    s.retail_room = true;  // not asked
+    online::Lobby lobby;
+    if (!StartLobby(lobby, s)) return;
+    lobby.StartSession();
+    CHECKF(WaitFor([&] { return lobby.status().event == "Connect to the other player first."; }, 1000), "event '%s'",
+           lobby.status().event.c_str());
+    lobby.Host(0);
+    CHECK(WaitState(lobby, State::kHosting, 1000));
+    lobby.Join(Addr(DeadPort()));
+    CHECK(WaitState(lobby, State::kConnecting, 1000));
+    CHECK(refused(s, "start") == 0 && refused(s, "host") == 0 && refused(s, "join") == 0);
+    lobby.Stop();
+  }
+  {  // N2: a connected host (ping measured) inside a room: Start starts nothing
+    Side hs("rroom_chost"), js("rroom_cjoin");
+    online::Lobby host, joiner;
+    if (!StartLobby(host, hs) || !StartLobby(joiner, js)) return;
+    CHECK(ConnectPair(host, joiner) && WaitCanStart(host));
+    hs.retail_room = true;
+    host.StartSession();
+    CHECK(WaitFor([&] { return refused(hs, "start") == 1; }, 1000));
+    CHECKF(host.status().event == kText, "host event '%s'", host.status().event.c_str());
+    SleepMs(300);  // room for a boot the gate failed to stop
+    CHECK(host.status().state == State::kConnected && joiner.status().state == State::kConnected);
+    CHECK(!fs::exists(hs.HandoffPath()) && !fs::exists(js.HandoffPath()) && hs.restarts == 0 && js.restarts == 0);
+    CHECKF(joiner.status().event == "Connected to the other player.", "joiner event '%s'", joiner.status().event.c_str());
+    host.Stop();
+    joiner.Stop();
+  }
+  {  // T3-R2: a joiner inside a room refuses the host's Start; then, out of the room, the same pair starts
+    Side hs("rroom_bhost"), js("rroom_bjoin");
+    online::Lobby host, joiner;
+    if (!StartLobby(host, hs) || !StartLobby(joiner, js)) return;
+    CHECK(ConnectPair(host, joiner) && WaitCanStart(host));
+    js.retail_room = true;
+    host.StartSession();
+    CHECK(WaitFor([&] { return Contains(host.status().event, "could not take the session"); }, 4000));
+    CHECKF(host.status().event == "The other player's game could not take the session: " + kText, "host event '%s'",
+           host.status().event.c_str());
+    CHECKF(joiner.status().event == kText, "joiner event '%s'", joiner.status().event.c_str());
+    CHECK(host.status().state == State::kConnected && joiner.status().state == State::kConnected);
+    CHECK(hs.restarts == 0 && js.restarts == 0 && !fs::exists(js.HandoffPath()) && !fs::exists(hs.HandoffPath()));
+    js.retail_room = false;  // positive control: the same pair boots once the joiner left its room
+    CHECK(WaitCanStart(host));
+    host.StartSession();
+    CHECKF(WaitFor([&] { return hs.restarts == 1 && js.restarts == 1; }, 4000), "restarts host %d joiner %d",
+           hs.restarts.load(), js.restarts.load());
+    host.Stop();
+    joiner.Stop();
+  }
+}
+
 static void TestStrangerEvents() {
   if (!Group("fix I-3: a flood of refused Hellos and foreign datagrams gives at most one event per kind")) return;
   Side hs("flood_host");
@@ -5021,6 +5129,7 @@ int main(int argc, char** argv) {
   TestRestartFailed();
   TestUpdateRequest();
   TestUpdateGate();
+  TestRetailRoomGate();
   TestStrangerEvents();
   TestJoinerCancel();
   TestUpnpCalls();

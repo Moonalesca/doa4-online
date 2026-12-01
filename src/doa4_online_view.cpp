@@ -98,7 +98,7 @@ View Describe(const In& in) {
                         ")";
         v.show_disconnect = true;
         v.show_start = st.is_host;
-        v.start_enabled = st.is_host && st.can_start;
+        v.start_enabled = st.is_host && st.can_start && !in.retail_room;  // release Task 3 (D3): not in a DOA ONLINE room
         // Auto delay pick: the host compares Auto's pick with its own choice; the pick, never st.delay (the Manual
         // value when Manual is selected), and no line before the first Pong (the pick is then DelayFromRtt(-1) = 8)
         if (st.is_host && st.ping_samples > 0) {
@@ -150,10 +150,12 @@ View Describe(const In& in) {
   // swimsuit checksum is fixed at start). Note order: kRestartText, kSuitsRestartText, kBusyText, kSuitsBusyText.
   // One-pick Task 5b (spec 11.1, plan-check S6): and while the DOA2U import is busy (the relaunch into a session would end
   // it), with its kBusyText last in the order. No latch after it ends (spec 11.1: the lobby's library is unchanged).
+  // Release plan Task 3 (D3): and inside a DOA ONLINE room, whose note (the user's wording) is first in the order.
   v.suits_import_enabled = !open;
   v.join_host_enabled = !in.update_busy && !in.restart_pending && !in.suits_import_busy && !in.suits_restart_pending &&
-                        !in.doa2u_import_busy;
-  v.join_host_note = in.restart_pending            ? updater::kRestartText
+                        !in.doa2u_import_busy && !in.retail_room;
+  v.join_host_note = in.retail_room                ? kRetailRoomText
+                     : in.restart_pending          ? updater::kRestartText
                      : in.suits_restart_pending    ? kSuitsRestartText
                      : in.update_busy              ? updater::kBusyText
                      : in.suits_import_busy        ? kSuitsBusyText
@@ -197,10 +199,8 @@ View Describe(const In& in) {
     std::snprintf(buf, sizeof buf, " (build %016llx)", static_cast<unsigned long long>(in.build));
     v.version_line += buf;
   }
-  if (!in.rpo_line.empty()) {  // real online Task 12: the mode's line in place of Host and Join (In::rpo_line)
-    v.status_line = in.rpo_line;
-    v.show_join = v.show_host = v.show_code = v.show_reach_out = v.show_start = v.show_disconnect = false;
-  }
+  // real online Task 12, release plan Task 3 (DV3): the mode's line is its own line; the lobby's controls stay
+  v.rpo_line = in.rpo_line;
   return v;
 }
 
@@ -209,6 +209,12 @@ bool SessionLocks(const In& in) {
   if (!in.lobby_open) return false;
   const State s = in.lobby.state;
   return s == State::kStarting || s == State::kRestarting || s == State::kInSession;
+}
+
+bool ClosesLobbyForRoom(bool retail_room, np::online::State state, bool in_session) {
+  if (!retail_room || in_session) return false;
+  return state == State::kHosting || state == State::kConnecting || state == State::kConnected ||
+         state == State::kStarting;
 }
 
 bool NeedsBuildId(bool tab_shown, bool lobby_open, bool in_session) { return tab_shown || lobby_open || in_session; }

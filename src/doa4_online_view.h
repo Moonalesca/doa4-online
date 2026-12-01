@@ -29,14 +29,18 @@ struct In {
   bool suits_restart_pending = false;   // an Esc import changed the swimsuit folder: latched until the next start
   bool doa2u_import_busy = false;       // the app's DOA2U import runs or waits for the swap (doa2u_import::Flow::busy)
   bool launcher = false;  // RecompLauncher started the game (issue #27; the app's launcher_)
-  // Real online Task 12: DOA4_RP=online's one line (rpo_live.h TabLine), or "" (the tab as before). Non-empty: the tab's
-  // status line is this line and Host, Join, the code, Reach out, Start and Disconnect are not shown (no lobby exists
-  // under the mode: EnsureLobby returns at once).
+  // Real online Task 12: DOA4_RP=online's one line (rpo_live.h TabLine), or "" (the tab as before). Release plan Task 3
+  // (DV3): it is View::rpo_line, drawn as its own line; the status line stays the lobby's and Host, Join, the code, Reach
+  // out, Start and Disconnect show as without it (the lobby-code mode runs beside DOA ONLINE).
   std::string rpo_line;
+  // Release plan Task 3 (D3): this game is inside a DOA ONLINE room (the app: rpo::live::CurrentSid() != 0). Join, Host
+  // and Start are disabled, and join_host_note is kRetailRoomText ahead of every other note.
+  bool retail_room = false;
 };
 
 struct View {
   std::string status_line;
+  std::string rpo_line;  // In::rpo_line, drawn as its own line above the status line; "" = not drawn
   std::string suits_line;                              // which swimsuit case the two players are in, or empty (Status::suits_text)
   std::string event_line;   // Status::event; the session_refused text when the lobby set only the flag
   // Router advice: rules::RouterLine(Status::router, Status::port, Status::router_method, Status::router_outside_port),
@@ -72,15 +76,26 @@ struct View {
   // The Restart button beside it: a check swapped files in this process and no session is near.
   bool show_restart = false;
   // Join and Host (review fix round I-1): disabled while a check downloads (updater::kBusyText) and once a check swapped
-  // files in this process (updater::kRestartText, which wins); join_host_note says which, else "".
+  // files in this process (updater::kRestartText, which wins); join_host_note says which, else "". Release plan Task 3:
+  // and inside a DOA ONLINE room (In::retail_room), whose kRetailRoomText wins over every other note.
   bool join_host_enabled = false;
   std::string join_host_note;
   // The Esc menu's swimsuit import button: the same lobby-and-session condition as update_enabled, without update_busy.
   bool suits_import_enabled = false;
 };
 
-// join_host_note texts for the swimsuit import (the note order is kRestartText, kSuitsRestartText, kBusyText, kSuitsBusyText,
-// then the DOA2U import's doa2u_import::kBusyText).
+// Release plan Task 3 (D3): the join_host_note inside a DOA ONLINE room, first in the note order; the lobby's own
+// refusal text (np_online.h), so the view and the lobby show one string.
+inline constexpr const char* kRetailRoomText = np::online::kRetailRoomText;
+
+// Release plan Task 3 (DV4): whether a lobby in `state` is closed (Lobby::Disconnect) when this game's DOA ONLINE room
+// starts: true when retail_room && !in_session and the state is kHosting, kConnecting, kConnected or kStarting; false
+// for kOffline, kRestarting and kInSession (a relaunch already under way is refused by the app's relaunch provider, not
+// by a disconnect).
+bool ClosesLobbyForRoom(bool retail_room, np::online::State state, bool in_session);
+
+// join_host_note texts for the swimsuit import (the note order is kRetailRoomText, kRestartText, kSuitsRestartText,
+// kBusyText, kSuitsBusyText, then the DOA2U import's doa2u_import::kBusyText).
 inline constexpr const char* kSuitsRestartText = "Restart the game to use the new swimsuits online.";
 inline constexpr const char* kSuitsBusyText = "The swimsuits are being imported.";
 

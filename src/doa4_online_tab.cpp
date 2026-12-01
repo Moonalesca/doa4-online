@@ -77,6 +77,8 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
   }
 
   ImGui::SeparatorText("Online play");
+  // release plan Task 3 (DV3): DOA ONLINE's line on its own line, above the lobby-code mode's status line
+  if (!view.rpo_line.empty()) ImGui::TextWrapped("%s", view.rpo_line.c_str());
   ImGui::TextWrapped("%s", view.status_line.c_str());
   // router advice: the host's Router line, wrapped (TextColored does not wrap), in the note colour when it asks for a change
   if (!view.router_line.empty()) {
@@ -320,6 +322,8 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
       view.show_notice_toggle ? toggle(kNoticeLabel) : 0.f,
       button("Open session logs"),
   };
+  // release plan Task 3 (N3): DOA ONLINE's line, measured whole (Draw wraps it within the width this returns)
+  if (!view.rpo_line.empty()) w.push_back(text(view.rpo_line));
   // the notes this state shows unwrapped, each on its own line (online_view::UnwrappedNotes); event_line wraps within
   // the menu's width and is not measured (measured whole, it pushed the menu past the game window's right edge)
   for (const std::string* t : online_view::UnwrappedNotes(view)) w.push_back(text(*t));

@@ -257,7 +257,8 @@ static void Pure(const fs::path& root) {
     CHECK(live::LiftedFor(Mode::kOn, true, refused));  // the online start never touches the proof's modes
     CHECK(!live::LiftedFor(Mode::kLog, false, none) && !live::LiftedFor(Mode::kOn, false, on));
     CHECK(!live::LiftedFor(Mode::kOff, false, none));
-    CHECK(live::BlocksLobby(on) && live::BlocksLobby(off) && live::BlocksLobby(refused) && !live::BlocksLobby(none));
+    // release plan Task 3 (DV3, LobbyAllowedAfterRefusedStart): no start blocks the lobby-code lobby any more
+    CHECK(!live::BlocksLobby(on) && !live::BlocksLobby(off) && !live::BlocksLobby(refused) && !live::BlocksLobby(none));
   }
   {  // the hooks: user 0 only; 2 online, 1 offline; nothing from a start that does not answer
     const std::optional<Start> none, on = Start::kOnline, off = Start::kOffline, refused = Start::kRefusedToStart;
@@ -545,7 +546,7 @@ static void Starts(const fs::path& root) {
     ok = ok && live::Started() == std::optional<Start>(Start::kRefusedToStart) && !live::Online();
     ok = ok && live::Name().empty() && live::TabLine() == text && Has(lines, "start: refused: " + text);
     ok = ok && !live::Answers(live::Started()) && !live::LiftedFor(Mode::kOnline, true, live::Started());
-    ok = ok && live::BlocksLobby(live::Started()) && !live::SigninStateFor(0, live::Started());
+    ok = ok && !live::BlocksLobby(live::Started()) && !live::SigninStateFor(0, live::Started());  // release Task 3 (DV3)
     std::string n;
     live::NoteSigninUi();
     ok = ok && !live::TakeNotice(&n);

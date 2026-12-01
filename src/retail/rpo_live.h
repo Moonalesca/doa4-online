@@ -14,8 +14,8 @@
 //   (kRefusedToStart): kUnreadable and kMalformed give "DOA ONLINE cannot start: the identity file <full path> cannot
 //   be read. It was not changed.", kCannotCreate gives "DOA ONLINE cannot start: the identity file <full path> cannot
 //   be created." (R75). The process then runs as the base build with the DOA ONLINE item blocked: LiftedFor is false
-//   and every hook answers as the base build (Answers false), the lobby stays blocked (BlocksLobby) and the Online tab
-//   shows the text.
+//   and every hook answers as the base build (Answers false), the lobby-code lobby works as in the base build
+//   (BlocksLobby is false, release plan Task 3) and the Online tab shows the text.
 // - starts the process's one rpo::Client (rpo_client.h) with ConfigFor(switch): the sign-in blocks for at most
 //   ClientConfig::signin_wait_ms (4000), plus the resolve of a host NAME, which has no time limit (Task 10 deferred
 //   minor 4; an IPv4 literal resolves at once). kOk: an online start (kOnline, empty text); the WELCOME's number is
@@ -121,8 +121,11 @@ bool RunsAtPostSetup(rp::Mode mode, bool session_process, bool log_open);
 bool Answers(std::optional<Start> start);
 // rp::Lifted's rule: kOnline lifts once rpo.log is open AND the start answers; kLog and kOn once the log is open.
 bool LiftedFor(rp::Mode mode, bool log_open, std::optional<Start> start);
-// EnsureLobby returns at once: the mode started here (any start, a refused one included). Before AtPostSetup (a
-// session process, rpo.log not opened, another mode) the released netplay's lobby is as before.
+// Release plan Task 3 (DV3): false for every start. Until then (Task 12) any start of the mode blocked the lobby-code
+// lobby; the release starts DOA ONLINE by default, and the lobby-code mode is the private option beside it (D2): their
+// ports do not clash (lobby UDP 7200-7215, np_rules.h; the mode's carrier UDP 7240, rp_switch.h, UPnP off), and inside a
+// DOA ONLINE room the lobby refuses Host, Join and Start instead (np_online.h Providers::retail_room, the Online tab's
+// In::retail_room). Kept as a named rule so its tests state the change; the app no longer asks it.
 bool BlocksLobby(std::optional<Start> start);
 std::optional<uint32_t> SigninStateFor(uint32_t user, std::optional<Start> start);
 std::optional<uint64_t> XuidFor(uint32_t user, std::optional<Start> start, uint64_t xuid);
@@ -346,6 +349,13 @@ uint32_t FinishGameCreate(uint32_t ticket);
 std::optional<uint8_t> ReportTypeFor(uint32_t message);
 uint64_t CurrentSid();  // 0 = none (a session id always has its top byte 0x80)
 bool Hosting();
+// Release plan Task 3 (DV4; rulings T3-R1, S2): the hook runs once each time the current sid moves from 0 to non-zero,
+// at BeginCreate and BeginJoin (a pending room counts as a room, the definition the Online tab's retail_room uses:
+// CurrentSid() != 0); not for a Begin while another non-zero sid is current, nor for a second Begin of the current sid;
+// again after the room ended. It runs on the thread that called Begin*, after the rooms mutex is released (it may call
+// CurrentSid()). Stored behind its own mutex, copied under it and called outside every lock; an empty function clears
+// it (the app clears it at shutdown, its hook captures the app).
+void SetRoomStartedHook(std::function<void()> hook);
 
 // R81/R83(b): whether a deferred answer may ask again (rp_async.h Retry): never for a held request (its Finish decides
 // it, once); otherwise when the message asks and its retries are below rp::async::kMaxRetries.

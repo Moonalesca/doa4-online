@@ -221,7 +221,7 @@ bool LiftedFor(rp::Mode mode, bool log_open, std::optional<Start> start) {
   return log_open;
 }
 
-bool BlocksLobby(std::optional<Start> start) { return start.has_value(); }
+bool BlocksLobby(std::optional<Start>) { return false; }  // release plan Task 3 (DV3): rpo_live.h says why
 
 std::optional<uint32_t> SigninStateFor(uint32_t user, std::optional<Start> start) {
   if (user != 0 || !Answers(start)) return std::nullopt;
@@ -820,7 +820,32 @@ Client::Poll TakeReply(Client& c, uint32_t ticket, uint8_t* type, std::vector<ui
   return c.Take(ticket, type, body);
 }
 
+// Release plan Task 3 (S2): the room-started hook, behind its own mutex; nothing else is ever taken under it.
+std::mutex& RoomHookMu() {
+  static std::mutex m;
+  return m;
+}
+std::function<void()>& RoomHook() {
+  static std::function<void()> f;
+  return f;
+}
+// Called by BeginCreate / BeginJoin after the rooms mutex is released: the hook is copied under its mutex and called
+// with no lock held.
+void RunRoomStartedHook() {
+  std::function<void()> hook;
+  {
+    std::lock_guard<std::mutex> l(RoomHookMu());
+    hook = RoomHook();
+  }
+  if (hook) hook();
+}
+
 }  // namespace
+
+void SetRoomStartedHook(std::function<void()> hook) {
+  std::lock_guard<std::mutex> l(RoomHookMu());
+  RoomHook() = std::move(hook);
+}
 
 void ResetRoomsForTest() {
   Rooms& r = RM();
@@ -877,20 +902,25 @@ uint32_t BeginCreate(uint64_t sid, const rp::meet::Record& record, std::span<con
   const uint32_t t = c->Submit(wire::kTypeRoomCreate, body);
   if (t == 0) return 0;
   Rooms& r = RM();
-  std::lock_guard<std::mutex> l(r.mu);
-  Held h;
-  h.type = wire::kTypeRoomCreate;
-  h.call_ms = now;
-  h.sid = sid;
-  h.record = record;
-  h.qos = m.qos;
-  h.pub = pub;
-  h.priv = priv;
-  r.held[t] = std::move(h);
-  if (r.sid != sid) r.members.reset();
-  r.sid = sid;
-  r.hosting = r.member = false;
-  r.rejoin = r.rejoin_now = false;
+  bool fire = false;  // release plan Task 3 (S2): the sid moves from 0 to non-zero; the hook runs after mu
+  {
+    std::lock_guard<std::mutex> l(r.mu);
+    Held h;
+    h.type = wire::kTypeRoomCreate;
+    h.call_ms = now;
+    h.sid = sid;
+    h.record = record;
+    h.qos = m.qos;
+    h.pub = pub;
+    h.priv = priv;
+    r.held[t] = std::move(h);
+    if (r.sid != sid) r.members.reset();
+    fire = r.sid == 0 && sid != 0;
+    r.sid = sid;
+    r.hosting = r.member = false;
+    r.rejoin = r.rejoin_now = false;
+  }
+  if (fire) RunRoomStartedHook();
   return t;
 }
 
@@ -918,16 +948,21 @@ uint32_t BeginJoin(uint64_t sid) {
   const uint32_t t = c->Submit(wire::kTypeRoomJoin, body);
   if (t == 0) return 0;
   Rooms& r = RM();
-  std::lock_guard<std::mutex> l(r.mu);
-  Held h;
-  h.type = wire::kTypeRoomJoin;
-  h.call_ms = now;
-  h.sid = sid;
-  r.held[t] = std::move(h);
-  if (r.sid != sid) r.members.reset();
-  r.sid = sid;
-  r.hosting = r.member = false;
-  r.rejoin = r.rejoin_now = false;
+  bool fire = false;  // release plan Task 3 (S2): the sid moves from 0 to non-zero; the hook runs after mu
+  {
+    std::lock_guard<std::mutex> l(r.mu);
+    Held h;
+    h.type = wire::kTypeRoomJoin;
+    h.call_ms = now;
+    h.sid = sid;
+    r.held[t] = std::move(h);
+    if (r.sid != sid) r.members.reset();
+    fire = r.sid == 0;  // sid != 0 (checked above)
+    r.sid = sid;
+    r.hosting = r.member = false;
+    r.rejoin = r.rejoin_now = false;
+  }
+  if (fire) RunRoomStartedHook();
   return t;
 }
 
