@@ -380,6 +380,24 @@ static void TestEntryProblemDirect() {
   CHECK_EQ_STR(ok("doa2u/Aux.json"), "a reserved name");
   CHECK_EQ_STR(ok("doa2u/prn"), "a reserved name");
   CHECK_EQ_STR(ok("doa2u/CON/x"), "a reserved name");
+  // review minor M2: COM0/LPT0, the superscript-digit forms, and trailing spaces before the extension
+  const std::string sup1{char(0xC2), char(0xB9)}, sup2{char(0xC2), char(0xB2)}, sup3{char(0xC2), char(0xB3)};
+  const std::string sup4{char(0xE2), char(0x81), char(0xB4)};  // U+2074, not a device digit
+  CHECK_EQ_STR(ok("doa2u/COM0"), "a reserved name");
+  CHECK_EQ_STR(ok("doa2u/lpt0.txt"), "a reserved name");
+  CHECK_EQ_STR(ok("doa2u/COM" + sup1), "a reserved name");
+  CHECK_EQ_STR(ok("doa2u/com" + sup2 + ".dll"), "a reserved name");
+  CHECK_EQ_STR(ok("doa2u/LPT" + sup3), "a reserved name");
+  CHECK_EQ_STR(ok("doa2u/lpt" + sup1 + ".x"), "a reserved name");
+  CHECK_EQ_STR(ok("doa2u/COM" + sup4), "");
+  CHECK_EQ_STR(ok("doa2u/LPT" + sup2 + sup3), "");
+  CHECK_EQ_STR(ok("doa2u/COM" + std::string{char(0xC2), char(0xB4)}), "");  // U+00B4, an accent, not a digit
+  CHECK_EQ_STR(ok("doa2u/CON .txt"), "a reserved name");
+  CHECK_EQ_STR(ok("doa2u/aux  .json"), "a reserved name");
+  CHECK_EQ_STR(ok("doa2u/COM1 .dll"), "a reserved name");
+  CHECK_EQ_STR(ok("doa2u/lpt" + sup3 + " .txt"), "a reserved name");
+  CHECK_EQ_STR(ok("doa2u/CON x.txt"), "");  // a space inside the name, not trailing
+  CHECK_EQ_STR(ok("doa2u/COMA"), "");
   CHECK_EQ_STR(ok("doa2u"), "outside doa2u/");
   CHECK_EQ_STR(ok("doa2ux/a"), "outside doa2u/");
   CHECK_EQ_STR(ok("DOA2U/a"), "outside doa2u/");

@@ -17,8 +17,11 @@
 #ifndef MINIZ_NO_STDIO
 #error "build miniz and this file with MINIZ_NO_STDIO: the unpack opens its files itself, through wide paths"
 #endif
+// MINIZ_NO_TIME (ruling P4): the unpack never reads or sets file times, so miniz's time code stays out. In miniz 3.0.2
+// it does not change mz_zip_archive_file_stat's layout (a padding field of the same size replaces m_time); the check
+// keeps this file and the library on the same defines.
 #ifndef MINIZ_NO_TIME
-#error "build miniz and this file with MINIZ_NO_TIME (the file stat struct must match the library's)"
+#error "build miniz and this file with MINIZ_NO_TIME (ruling P4: no file times; the same defines on both sides)"
 #endif
 
 namespace fs = std::filesystem;

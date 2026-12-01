@@ -3,9 +3,10 @@
 Code taken from other projects and kept unmodified. Licence texts and credits: `THIRD_PARTY_NOTICES.md` at the
 repository root.
 
-Origin of everything here: the DOA2U recompilation's netplay tree (https://github.com/parkerallan/doa2u-recomp,
-branch `netplay`), commit `6c35c7b`, folder `doa2u/third_party/`. Each copy was checked byte for byte against that
-tree (`diff -r`).
+Origin of everything here except `miniz/`: the DOA2U recompilation's netplay tree
+(https://github.com/parkerallan/doa2u-recomp, branch `netplay`), commit `6c35c7b`, folder `doa2u/third_party/`. Each
+copy was checked byte for byte against that tree (`diff -r`). `miniz/` comes from miniz's own release zip instead
+(version, URL and the zip's SHA-256 in its row below).
 
 | Folder | What | Licence | Upstream |
 |---|---|---|---|
