@@ -5,7 +5,8 @@ sessions, steps them through a scenario file by what each copy reports, ends eve
       [--poke-copy 1|2 --poke FRAME] [--stats-copy N=empty] [--userdata DIR] [--userdata-1 DIR] [--userdata-2 DIR]
       [--same-identity] [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME] [--cache DIR]
       [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE] [--quiet-pc]
-      [--xma-trace] [--extras-request] [--server-run-dir D [--server-delay-ms N] [--server-counts-wait S]]
+      [--xma-trace] [--extras-request] [--server-run-dir D [--server-delay-ms N] [--server-counts-wait S]
+      [--block-direct-copy 1|2]]
       [--delay-1 auto|N] [--delay-2 auto|N]
 
 Run folders <DIR>/NAME_1 and <DIR>/NAME_2 (only NAME_1 with --solo), each with ud (a copy of the save), out (the session's
@@ -46,7 +47,7 @@ np_runs, outside this checkout; with --rp online or without --rp) the driver run
 --run-dir D --build m1-dev [--debug-delay-ms N]` (tools/rpo_server.py, hidden, waited for, its output in NAME_server.txt)
 after every refusal and before the first launch; a start that fails, or after which D/server.pub is not 64 hex digits,
 refuses the run (and runs `stop` when D/server.pid names a server that start launched, server_ours). Under --rp online
-each copy then gets DOA4_RPO_SERVER=127.0.0.1:7400, DOA4_RPO_KEY=<the key in D/server.pub> and DOA4_RPO_ALLOW_PRIVATE=1 instead of the caller's DOA4_RPO_* values. The server it starts is a
+each copy then gets DOA4_RPO_SERVER=127.0.0.1:7400, DOA4_RPO_KEY=<the key in D/server.pub> and DOA4_RPO_ALLOW_PRIVATE=1 instead of the caller's DOA4_RPO_* values, and with --block-direct-copy N (Phase 6 Task 24b) copy N alone also DOA4_RPO_BLOCK_DIRECT=1. The server it starts is a
 member of the driver's job: the ending (end_all) leaves exactly the pid in D/server.pid alone, then the driver waits up to
 --server-counts-wait seconds for a new `counts` line in D/server.log, then runs `SERVER_TOOL stop --run-dir D` (the one
 helper process the driver starts to end a process: by the pid the tool recorded, never by image name; once, unless a
@@ -922,12 +923,17 @@ def text_problems(a):
     # Task 18 (R177): the local server's options
     server = getattr(a, "server_run_dir", None)
     delay, counts_wait = getattr(a, "server_delay_ms", None), getattr(a, "server_counts_wait", None)
+    block_copy = getattr(a, "block_direct_copy", None)  # Phase 6 Task 24b (F10)
     if server is None:
         if delay is not None:
             p.append("--server-delay-ms works only with --server-run-dir")
         if counts_wait is not None:
             p.append("--server-counts-wait works only with --server-run-dir")
+        if block_copy is not None:
+            p.append("--block-direct-copy works only with --server-run-dir")
     else:
+        if block_copy is not None and (block_copy not in ("1", "2") or (a.solo and block_copy == "2")):
+            p.append(f"--block-direct-copy {block_copy!r} is not a copy that runs (1 or 2; 1 with --solo)")
         if a.rp in ("log", "on"):
             p.append(f"--server-run-dir works only with --rp online or without --rp (not --rp {a.rp})")
         # the server's own test for a test run's folder (server/internal/reqside/serve.go:142 CheckDebugDelay: made
@@ -1670,6 +1676,8 @@ class Run:
             env["DOA4_RP"] = "online"
             if self.server_dir is not None:  # Task 18 (R185): the local server's settings; none of the caller's RPO_PASS
                 env.update(DOA4_RPO_SERVER=SERVER_ADDR, DOA4_RPO_KEY=self.server_pub, DOA4_RPO_ALLOW_PRIVATE="1")
+                if getattr(a, "block_direct_copy", None) == str(c.n):  # Phase 6 Task 24b (F10): this copy drops kind 8
+                    env["DOA4_RPO_BLOCK_DIRECT"] = "1"
             else:
                 for k in RPO_PASS:
                     if os.environ.get(k):
@@ -2387,6 +2395,9 @@ def build_parser():
                          "np_runs) through tools/rpo_server.py before the copies and stop it after them; with --rp online "
                          f"each copy gets DOA4_RPO_SERVER={SERVER_ADDR}, DOA4_RPO_KEY=<its server.pub> and "
                          "DOA4_RPO_ALLOW_PRIVATE=1 (with --rp online or no --rp)")
+    ap.add_argument("--block-direct-copy",
+                    help="real online Phase 6 Task 24b: the copy (1 or 2) that gets DOA4_RPO_BLOCK_DIRECT=1 (it drops every "
+                         "DIRECT datagram it receives; needs --server-run-dir; the other copy gets nothing)")
     ap.add_argument("--server-delay-ms",
                     help="the server's --debug-delay-ms (a whole number of 0 or more; needs --server-run-dir)")
     ap.add_argument("--server-counts-wait", type=float,

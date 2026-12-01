@@ -7508,6 +7508,35 @@ def test_rp_pair_server_env(root):
           f"rp_pair server env: the copies and the server child are gone: {pids} alive {rp_alive(pids)}\n{v}")
 
 
+def test_rp_pair_server_block_direct(root):
+    # Phase 6 Task 24b (ruling F10): --block-direct-copy N under --server-run-dir sets DOA4_RPO_BLOCK_DIRECT=1 in copy N's
+    # environment and in no other copy's; nothing else of the caller's RPO_PASS reaches either copy (the caller's own
+    # DOA4_RPO_BLOCK_DIRECT=0 and DOA4_RPO_UDP_PORT included). Run for N = 1 and N = 2, so "always copy 1" and "both
+    # copies" are both excluded.
+    for n_blocked in (1, 2):
+        name = f"bd{n_blocked}"
+        (code, out, runs), d = rp_srv_run(root, name, "both quit\n", "--rp", "online", "--block-direct-copy", str(n_blocked),
+                                          "--server-counts-wait", "10", server_dir=os.path.join(root, "np_runs", name),
+                                          DOA4_RPO_SERVER="10.1.2.3:9", DOA4_RPO_UDP_PORT="7241",
+                                          DOA4_RPO_BLOCK_DIRECT="0")
+        v = rp_verdict(runs, name)
+        pub = rp_text(os.path.join(d, "server.pub")).strip()
+        check(code == 0 and rp_first(v) == "verdict ok" and re.fullmatch(r"[0-9a-f]{64}", pub) is not None,
+              f"rp_pair block direct {n_blocked}: the run is ok: exit {code}\n{v}\n{out}")
+        for n in (1, 2):
+            rep = rp_report(runs, name, n)
+            got = {k[4:]: val for k, val in rep.items() if k.startswith("env DOA4_RP")}
+            want = {"DOA4_RP": "online", "DOA4_RPO_SERVER": "127.0.0.1:7400", "DOA4_RPO_KEY": pub, "DOA4_RPO_ALLOW_PRIVATE": "1"}
+            if n == n_blocked:
+                want["DOA4_RPO_BLOCK_DIRECT"] = "1"
+            check(got == want, f"rp_pair block direct {n_blocked}: copy {n}'s DOA4_RP* values: {got}, want {want}")
+            cmdtxt = rp_text(os.path.join(runs, f"{name}_{n}", "command.txt"))
+            check(("DOA4_RPO_BLOCK_DIRECT=1\n" in cmdtxt) == (n == n_blocked) and "DOA4_RPO_BLOCK_DIRECT=0" not in cmdtxt,
+                  f"rp_pair block direct {n_blocked}: copy {n}'s command.txt: {cmdtxt!r}")
+        check(rp_srv_gone(rp_pids(runs, name) + rp_srv_calls(d)[1]) == [],
+              f"rp_pair block direct {n_blocked}: every process is gone")
+
+
 def test_rp_pair_server_norp(root):
     # R185 (item 2): D without --rp: the copies get no DOA4_RP* at all (as a plain run), the server is still started (with
     # --server-delay-ms passed on as --debug-delay-ms) and stopped
@@ -7536,6 +7565,12 @@ def test_rp_pair_server_refusals(root):
         ("sdn", "both quit\n", ("--server-run-dir", d, "--server-delay-ms", "-1"), "--server-delay-ms '-1' is not a whole number of 0 or more"),
         ("sdx", "both quit\n", ("--server-run-dir", d, "--server-delay-ms", "1.5"), "--server-delay-ms '1.5' is not a whole number of 0 or more"),
         ("scz", "both quit\n", ("--server-run-dir", d, "--server-counts-wait", "0"), "--server-counts-wait 0 is not a finite number of seconds above 0"),
+        # Phase 6 Task 24b (F10): --block-direct-copy needs --server-run-dir, and names a copy that runs
+        ("sbd", "both quit\n", ("--rp", "online", "--block-direct-copy", "1"), "--block-direct-copy works only with --server-run-dir"),
+        ("sbv", "both quit\n", ("--server-run-dir", d, "--rp", "online", "--block-direct-copy", "3"),
+         "--block-direct-copy '3' is not a copy that runs (1 or 2; 1 with --solo)"),
+        ("sbs", "1 quit\n", ("--server-run-dir", d, "--rp", "online", "--solo", "--block-direct-copy", "2"),
+         "--block-direct-copy '2' is not a copy that runs (1 or 2; 1 with --solo)"),
         ("sstep", "1 quit\nserver stop\n", ("--solo",), "line 2: a server stop step needs --server-run-dir"),
         ("spar", "server start\n1 quit\n", ("--solo", "--server-run-dir", d), "line 1: a server step is 'server stop' and nothing else"),
     ]

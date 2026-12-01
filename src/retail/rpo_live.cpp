@@ -422,6 +422,7 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
       p.carrier_signins = p.client->signins();
       c.udp_ticket = p.client->udp_ticket();
       c.allow_private = sw.rpo_allow_private;
+      c.block_direct = sw.rpo_block_direct;  // Phase 6, Task 24b (F10): DOA4_RPO_BLOCK_DIRECT drops every DIRECT
       if (!p.carrier) p.carrier = new Carrier;
       p.carrier->Start(c, log);
     }
