@@ -354,10 +354,62 @@ def classify(recipes, eps=EPS, core=CORE_OUTFITS, accessories=None):
 
 
 # ----------------------------------------------------------------------------------------- record and stream content
+ALT_WORD = 0x60 // 4   # chain record word 24: the alternate binding's block offset (fix 2b, alt_worker.SLOT)
+
+
+def _word_content(w, floats):
+    """One content word: exponent 0 or 255 (integers, flags, zero) exact, the rest a float (compared within EPS)."""
+    if ((w >> 23) & 0xFF) in (0, 255):
+        return w
+    floats.append(struct.unpack(">f", struct.pack(">I", w))[0])
+    return "f"
+
+
+def alternate_content(d, ph, w, floats):
+    """Fix 2b (ruling R25): the content of the alternate binding a chain record's word 24 (+0x60) points at, made
+    relative, so equal bindings written at different offsets of two cats compare equal. Layout (alt_worker.py
+    write_binding :83-97 and add_alternates :125-127; engine append = 16-aligned, directory-relative offsets): w = a
+    five-word block (pattern p, offsets o, mapping m, 0, normal program n or 0), appended after the four regions it
+    names, which were appended in that order: pattern [p, o) = '>hH' (tag, converted object) + padding (:85); offsets
+    [o, m) = '>4f' rows, 999 sentinels (:86-88); mapping [m, n or w) = '>I' destinations (:89-95); normal program
+    [n, w) (engine doa2u_normal_writer.normal_program: a '>2H5I' header whose five words point at its later parts,
+    then those parts). Key: the header relative to p; the pattern's tag, its object masked (as the moved-object word,
+    Q12a.16 (1)); offsets and normal-program words by _word_content (floats within EPS); mapping words exact; the
+    normal header's pointers relative to p. A block that cannot be read raises ValueError (census run stops there,
+    as Decoded's own refusal at :525 does)."""
+    def fail(why):
+        raise ValueError("alternate block at %#x (+0x60): %s" % (w, why))
+    if w % 4 or ph + w + 20 > len(d):
+        fail("past the end or unaligned")
+    p, o, m, z, n = struct.unpack_from(">5I", d, ph + w)
+    end_map = n if n else w
+    if z or any(x % 4 for x in (p, o, m, n)) or not (p + 4 <= o <= m <= end_map <= w) or (n and not n < w):
+        fail("header (%#x, %#x, %#x, %#x, %#x) out of order" % (p, o, m, z, n))
+
+    def words(a, b):
+        return struct.unpack_from(">%dI" % ((b - a) // 4), d, ph + a)
+    tag = struct.unpack_from(">h", d, ph + p)[0]
+    shape = [("alt", o - p, m - p, (n - p) if n else 0, w - p), ("tag", tag), tuple(words(p + 4, o)),
+             tuple(_word_content(x, floats) for x in words(o, m)), tuple(words(m, end_map))]
+    if n:
+        if n + 24 > w:
+            fail("normal program header past the block")
+        normal = words(n, w)
+        head = [normal[0]]
+        for x in normal[1:6]:
+            if x and not n <= x < w:
+                fail("normal program pointer %#x outside [%#x, %#x)" % (x, n, w))
+            head.append(("p", x - p) if x else 0)
+        shape.append((tuple(head), tuple(_word_content(x, floats) for x in normal[6:])))
+    return tuple(shape)
+
+
 def chain_content(cat_bytes, ph, row):
     """A chain row's content (shape, floats): its record bytes as big-endian words; pointers into its own span made
     relative; the word naming the moved object (at the row's 'ref') masked to its kind, never the object number
-    (ledger Q12a.16 (1)); other words with exponent 0 or 255 (integers, flags, zero) exact; the rest floats."""
+    (ledger Q12a.16 (1)); other words with exponent 0 or 255 (integers, flags, zero) exact; the rest floats. Word 24
+    (+0x60), when not 0, is the alternate binding's block offset (fix 2b): keyed on the block's content
+    (alternate_content), never on the offset; 0 keeps the rule above (so a cat without alternates keys as before)."""
     d = cat_bytes
     rec = d[ph + row["offset"]:ph + row["end"]]
     words = struct.unpack(">%dI" % (len(rec) // 4), rec[:len(rec) // 4 * 4])
@@ -366,6 +418,8 @@ def chain_content(cat_bytes, ph, row):
     for i, w in enumerate(words):
         if i == masked:
             shape.append(("moves", row.get("moves")))
+        elif i == ALT_WORD and w:
+            shape.append(alternate_content(d, ph, w, floats))
         elif row["offset"] <= w < row["end"]:
             shape.append(("p", w - row["offset"]))
         elif ((w >> 23) & 0xFF) in (0, 255):

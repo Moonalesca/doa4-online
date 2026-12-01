@@ -3220,6 +3220,127 @@ class RefusalCodeTests(TempCase):
         self.assertEqual(code, "no-write")
 
 
+# ------------------------------------------- fix 2b Task 4 (ruling R25): census.chain_content keys word 24 on its block
+class CensusAlternateSlotTests(unittest.TestCase):
+    """census.chain_content on a chain record whose word 24 (+0x60) points at an alternate block (alt_worker
+    add_alternates / write_binding): the key is the block's content made relative, never the offset. The block sits in
+    a LATER directory row (as in the converted cats, where alt_worker appends it at the end of the physics block), so
+    the word points outside the chain row's own span."""
+
+    @staticmethod
+    def block(rel, obj, offsets, lead=0, mapping=(4, 9, 0xFFFFFFFF), normal=True, seed=1.5):
+        """A raw row (at directory-relative `rel`) holding `lead` zero bytes, then the regions alt_worker appends, each
+        16-aligned from the row start: pattern (-2, obj), offsets (rows of '>4f' + a 999 sentinel), mapping, an
+        optional normal program ('>2H5I' header -> positions, seeds, faces, destinations), then the five-word block.
+        Returns (bytes, the block's directory-relative offset)."""
+        out = bytearray(lead)
+
+        def put(raw):
+            while len(out) % 16:
+                out.append(0)
+            at = rel + len(out)
+            out.extend(raw)
+            return at
+        p = put(struct.pack(">hH", -2, obj))
+        o = put(b"".join(struct.pack(">4f", *v, 0.0) for v in offsets) + struct.pack(">4f", 999.0, 0.0, 0.0, 0.0))
+        m = put(struct.pack(">%dI" % len(mapping), *mapping))
+        n = 0
+        if normal:
+            n = put(struct.pack(">2H5I", 2, 0, 0, 0, 0, 0, 0))
+            hdr = n - rel
+            pos = put(struct.pack(">2I", 3, 5))
+            seeds = put(struct.pack(">H2x3f4x", 0, seed, 0.25, -0.5) + bytes((0xFF, 0xFF, 0, 0)))
+            faces = put(struct.pack(">5I", 1, 0, 0, 1, 2) + bytes(4))
+            dests = put(struct.pack(">2I", 1, 7))
+            struct.pack_into(">4I", out, hdr + 4, pos, seeds, faces, dests)
+        w = put(struct.pack(">5I", p, o, m, 0, n))
+        return bytes(out), w
+
+    def content(self, obj=31, offsets=((1.0, 2.0, 3.0), (0.5, 0.25, 0.125)), lead=0, word=None, **kw):
+        """chain_content of row 0 = a full chain record (count 6, mode 1) whose word 24 points at row 1's block."""
+        made = {}
+
+        def raw(rel):
+            data, made["w"] = self.block(rel, obj, offsets, lead=lead, **kw)
+            return data
+        data = bytearray(build_cat([(1, 0, 0)], [("chain", 1, 0, 0.5, 6, 1), ("raw", 2, raw)]))
+        ph = struct.unpack_from(">I", data, 8)[0]
+        at = ph + struct.unpack_from(">I", data, ph + 4)[0]
+        struct.pack_into(">I", data, at + 0x60, made["w"] if word is None else word(len(data) - ph))
+        cat = heads.read_cat(bytes(data))
+        row = cat["rows"][0]
+        if word is None:   # the fixture's precondition: the word points outside the chain row's own span
+            self.assertFalse(row["offset"] <= made["w"] < row["end"])
+        return census.chain_content(bytes(data), ph, row)
+
+    @staticmethod
+    def item(c):
+        return {"tag": "chain1", "shape": c[0], "floats": c[1]}
+
+    def same(self, a, b):
+        return census.equal(self.item(a), self.item(b))
+
+    def test_alt_block_at_other_offsets_same_key(self):
+        a, b = self.content(), self.content(lead=48, obj=32)       # another offset AND another converted object
+        self.assertNotEqual(a[0][25], ("x", 0))
+        self.assertTrue(self.same(a, b))
+        self.assertEqual(a, b)
+        # without a normal program too
+        self.assertTrue(self.same(self.content(normal=False), self.content(normal=False, lead=16)))
+
+    def test_alt_block_float_beyond_eps_differs(self):
+        a = self.content()
+        b = self.content(offsets=((1.0, 2.0, 3.001), (0.5, 0.25, 0.125)))
+        self.assertEqual(a[0], b[0])                                 # same structure: the float decides
+        self.assertFalse(self.same(a, b))
+        self.assertFalse(self.same(a, self.content(seed=1.501)))    # a normal-program float counts too
+        self.assertFalse(self.same(a, self.content(mapping=(4, 11, 0xFFFFFFFF))))   # a mapping word is exact
+        self.assertFalse(self.same(a, self.content(normal=False)))
+
+    def test_alt_block_float_within_eps_same_key(self):
+        a = self.content()
+        b = self.content(offsets=((1.0, 2.0, 3.00001), (0.5, 0.25, 0.125)), lead=32)
+        self.assertNotEqual(a[1], b[1])                              # precondition: the floats do differ
+        self.assertLess(census._dist(a[1], b[1]), census.EPS)
+        self.assertTrue(self.same(a, b))
+
+    def test_word24_zero_key_unchanged(self):
+        # BASE (6fb6e6f..0c15c16) chain_content of this record, pinned before the change: a cat without alternates
+        # keys byte-identically
+        data = build_cat([(1, 0, 0)], [("chain", 1, 0, 0.5, 6, 1), ("grid",)])
+        cat = heads.read_cat(data)
+        got = census.chain_content(data, cat["directory"], cat["rows"][0])
+        self.assertEqual(got[0][25], ("x", 0))
+        self.assertEqual(hashlib.sha256(repr(got).encode()).hexdigest(),
+                         "d5aa6117a742872673fb8d36af3cc5bd40d5cf70fcf14cd22dc7a249c837708f")
+
+    def test_alt_block_unreadable_refused(self):
+        with self.assertRaisesRegex(ValueError, r"^alternate block at 0x[0-9a-f]+ \(\+0x60\): past the end"):
+            self.content(word=lambda n: n - 8)
+        with self.assertRaisesRegex(ValueError, r"\(\+0x60\): header .* out of order"):
+            self.content(word=lambda n: 0x40)                        # inside the chain record: not a block header
+        with self.assertRaisesRegex(ValueError, r"normal program pointer"):
+            self.bad_normal()
+
+    def bad_normal(self):
+        """A block whose normal-program header points outside [n, w)."""
+        made = {}
+
+        def raw(rel):
+            data, made["w"] = self.block(rel, 31, ((1.0, 2.0, 3.0),))
+            data = bytearray(data)
+            p, o, m, z, n = struct.unpack_from(">5I", data, made["w"] - rel)
+            struct.pack_into(">I", data, n - rel + 4, 0x10)          # positions pointer -> before the program
+            made["rel"] = rel
+            return bytes(data)
+        data = bytearray(build_cat([(1, 0, 0)], [("chain", 1, 0, 0.5, 6, 1), ("raw", 2, raw)]))
+        ph = struct.unpack_from(">I", data, 8)[0]
+        at = ph + struct.unpack_from(">I", data, ph + 4)[0]
+        struct.pack_into(">I", data, at + 0x60, made["w"])
+        cat = heads.read_cat(bytes(data))
+        return census.chain_content(bytes(data), ph, cat["rows"][0])
+
+
 # ---------------------------------------------------- fix 2 (hair layer) Task 1: the layer census (layer_census.py)
 def _sha256_of(data):
     return hashlib.sha256(data).hexdigest()
