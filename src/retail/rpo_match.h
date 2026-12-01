@@ -1,7 +1,9 @@
 // Repeated inputs in DOA ONLINE room matches (match-wait plan Task 2): each input datagram the game sends also carries
-// copies of the last few, packed into one datagram, so one lost datagram costs no wait. This file is only the pure
-// codec: no socket, no game memory, no SDK. The room carrier calls it (later tasks); the host test
-// tests/host/rpo_match_host_test.cpp pins every rule below.
+// copies of the last few, packed into one datagram, so one lost datagram costs no wait. Task 3 adds the pure parts of
+// the match wait (a short wait at the top of the game frame when the other fighter's input for the next lockstep tick
+// has not arrived): the arrival table, the wait policy, the give-up counter and the meter line. This file is only pure
+// code: no socket, no game memory, no SDK, no thread, no clock. The room carrier and the frame hook call it (later
+// tasks); the host test tests/host/rpo_match_host_test.cpp pins every rule below.
 //
 // A plain type-9 input, as the game builds it (all big-endian):
 //   +0  u16 = 28*count + 23        +2  u8 = 9 (type)             +3  u64 match id
@@ -21,6 +23,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace doa4::rpo::match {
@@ -58,5 +61,113 @@ struct Unpacked {
 // bytes left over after piece n; a primary or a repeat that fails ParseInput (so no piece is itself a bundle); a repeat
 // whose sender or match id differs from the primary's. A bundle of one piece (n = 1) is accepted.
 std::optional<Unpacked> UnpackBundle(std::span<const uint8_t> d);
+
+// ---- Task 3: arrival table, wait policy, give-up counter, meter line ----
+
+// Which input frames have arrived, per carrier member. NOT thread-safe by design: the carrier holds its own lock around
+// every call.
+//
+// At most kArrivalRows rows, one per from_member (any uint32 value); a member beyond that is ignored (Note returns
+// false and changes nothing). A row holds the sender and the current match id of its last accepted input, the ONE match
+// id it replaced (with its own has-flag: no field uses 0 as "none", so id 0 and sender 0 are ordinary values), and a
+// window of the last kArrivalWindow frames ending at the highest frame noted. A cleared window also forgets the highest
+// frame: the next frame is accepted whatever its number. Window arithmetic is done on differences (highest - frame,
+// frame - highest), so frames near 0 and near 0xFFFFFFFF behave.
+//
+// Note(from, in):
+//   1. no row for `from`: make one with this match id and sender (none if the table is full).
+//   2. in.match_id is the row's REPLACED id: ignored (false, nothing changes). Only one replaced id is remembered: after
+//      A, B, C a late A is taken as a new match (it clears C's window). Accepted: a datagram two matches old is not
+//      expected.
+//   3. in.match_id differs from the row's current id: the current id becomes the replaced id, the window is cleared,
+//      the new id becomes current.
+//   4. in.sender differs from the row's sender (same match id): the sender becomes the new one and the window is
+//      cleared (one member is one sender per match; a change is a fresh start, never merged).
+//   Then: a frame above the highest shifts the window (a jump of kArrivalWindow or more clears it) and returns true; a
+//   frame inside the window returns true if it was not seen yet (and marks it), false if seen; a frame below the window
+//   returns false and changes nothing.
+// Has(match_id, sender, frame): some row has that CURRENT match id and that sender and the frame marked in its window.
+// LastNoteSeq(sender): a table-wide counter rises by 1 on every Note that returned true; each row remembers the value of
+//   its last such Note; this returns the largest remembered value among rows whose sender is `sender`, 0 if none. It
+//   rises only when that sender delivers something new.
+// Clear(): empties every row and does NOT reset the counter (a value handed out before never repeats).
+inline constexpr size_t kArrivalRows = 8;
+inline constexpr uint32_t kArrivalWindow = 64;  // frames; the window is one uint64_t, so at most 64
+
+class ArrivalTable {
+ public:
+  bool Note(uint32_t from_member, const InputInfo& in);
+  bool Has(uint64_t match_id, uint64_t sender, uint32_t frame) const;
+  uint32_t LastNoteSeq(uint64_t sender) const;
+  void Clear();
+
+ private:
+  struct Row {
+    uint32_t from_member = 0;
+    uint64_t sender = 0, match_id = 0;
+    bool has_replaced = false;
+    uint64_t replaced_id = 0;
+    bool has_frames = false;  // false: the window is empty and `highest` means nothing
+    uint32_t highest = 0;
+    uint64_t seen = 0;  // bit k: frame highest - k was noted
+    uint32_t last_seq = 0;
+  };
+  Row rows_[kArrivalRows];
+  size_t n_rows_ = 0;
+  uint32_t seq_ = 0;
+};
+
+// Read by the frame hook on the main thread, every frame.
+struct WaitInputs {
+  bool online_room, in_scope;          // in_scope: see Task 5 (the step ran LAST frame from an allowed caller)
+  uint32_t state, members, end_armed;  // netmatch +0, +4, +14528
+  bool local_is_member, others_ready;  // others_ready: every other member's bit or table entry for T is there
+  int cap_ms;                          // cvar rpo_match_wait_ms
+};
+
+// All of: online_room, in_scope, state == 3, members == 2, end_armed == 0, local_is_member, !others_ready, cap_ms > 0.
+bool ShouldWait(const WaitInputs& w);
+
+// kGiveUpAfter capped waits on frames in a row -> no waiting until the other fighter delivers something new. The count
+// is CONSECUTIVE: an un-capped wait or a frame without a wait sets it to 0; neither clears a give-up.
+//
+// For the caller (Task 5): the sequence number given to Armed and OnWaitEnd is ArrivalTable::LastNoteSeq of the OTHER
+// member's sender id, read once per frame, the same value to both. Armed is called only on a frame where ShouldWait is
+// true; a frame where ShouldWait is false or Armed is false calls OnFrameWithoutWait.
+//
+// INTENDED: ANY new frame from the other fighter re-arms the wait (a late frame, a repeat that was news), not only the
+// tick the wait needs; that is the design's "until an input from that fighter arrives again". After a re-arm a silent
+// peer costs up to kGiveUpAfter more capped frames.
+inline constexpr int kGiveUpAfter = 8;
+
+class GiveUp {
+ public:
+  // Not given up: true. Given up and last_note_seq greater than the one seen at the give-up: clears the give-up, true.
+  // Otherwise false. Does not touch a pending JustGaveUp.
+  bool Armed(uint32_t last_note_seq);
+  // hit_cap: count += 1; at kGiveUpAfter: given up, last_note_seq remembered, count = 0, JustGaveUp pending.
+  // !hit_cap: count = 0.
+  void OnWaitEnd(bool hit_cap, uint32_t last_note_seq);
+  void OnFrameWithoutWait();  // count = 0 (called on every frame that did not wait)
+  void Reset();               // new match id: count = 0, not given up, no pending JustGaveUp
+  bool JustGaveUp();          // true once after each give-up (for the log line), then false until the next
+
+ private:
+  int count_ = 0;
+  bool given_up_ = false;
+  uint32_t seq_at_give_up_ = 0;
+  bool pending_ = false;
+};
+
+struct MeterSecond {
+  uint32_t ticks, frames, stalls, waits, wait_us_total, wait_us_max, capped, late, rep_used, bundles_bad, gave_up;
+};
+enum class Scope { kFight, kSelect };  // printed as "fight" / "select"
+
+// One line, single spaces, no trailing space or newline, fixed field order (wait_us prints wait_us_total, wait_max_us
+// prints wait_us_max):
+// "match-meter scope=fight delay=4 ticks=60 frames=60 stalls=0 waits=2 wait_us=3100 wait_max_us=2000 capped=0 late=0
+//  rep_used=1 bundles_bad=0 gave_up=0"
+std::string MeterLine(const MeterSecond& m, int delay, Scope scope);
 
 }  // namespace doa4::rpo::match

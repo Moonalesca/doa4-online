@@ -13,6 +13,9 @@
 // ParseInput branch is also killed by RefusesNonInputPiece, so no single mutant is killed by it alone). RefusesCount6
 // carries six valid count-1 pieces that the lengths consume exactly (4 + 6 x 55 = 334 bytes), so only the n rule
 // refuses it.
+//
+// Task 3 (arrival table, wait policy, give-up counter, meter line) is tested below the codec's tests: pure values in,
+// pure values out, no stand-in involved.
 
 #include "../../src/retail/rpo_match.h"
 
@@ -21,6 +24,7 @@
 #include <cstdio>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 static int g_checks = 0;
@@ -330,6 +334,503 @@ static void RefusesBadPrimary() {
   CHECK(Refused(RawBundle(1, 5, f)));
 }
 
+// ==== Task 3: arrival table, wait policy, give-up counter, meter line ====
+// Window edges are written as literals (63, 64), never through a constant of the code under test, so a wrong constant
+// cannot move the fixture with it.
+
+static constexpr uint64_t kMatchB = 0x2122232425262728ull;
+static constexpr uint64_t kMatchC = 0x3132333435363738ull;
+static constexpr uint64_t kSenderB = 0x4142434445464748ull;
+
+static mt::InputInfo Info(uint64_t match_id, uint64_t sender, uint32_t frame) {
+  mt::InputInfo i;
+  i.match_id = match_id;
+  i.sender = sender;
+  i.frame = frame;
+  return i;
+}
+
+// ---- ArrivalTable ----
+static void NoteFirstTimeTrueThenFalse() {
+  mt::ArrivalTable t;
+  CHECK(t.Note(1, Info(kMatch, kSender, 10)));
+  CHECK(!t.Note(1, Info(kMatch, kSender, 10)));  // a duplicate
+  CHECK(t.Has(kMatch, kSender, 10));
+  CHECK(t.Note(1, Info(kMatch, kSender, 11)));
+  CHECK(!t.Note(1, Info(kMatch, kSender, 10)));  // still a duplicate after the window moved
+}
+
+static void HasNeedsMatchAndSender() {
+  mt::ArrivalTable t;
+  CHECK(t.Note(1, Info(kMatch, kSender, 10)));
+  CHECK(t.Has(kMatch, kSender, 10));
+  CHECK(!t.Has(kMatchB, kSender, 10));  // another match id
+  CHECK(!t.Has(kMatch, kSenderB, 10));  // another sender
+  CHECK(!t.Has(kMatch, kSender, 11));   // a frame never noted, above the highest
+  CHECK(!t.Has(kMatch, kSender, 9));    // a frame never noted, inside the window
+}
+
+// A new match id clears the row, and the cleared row has no highest frame (C2): match A frame 100, then match B frame
+// 5 is accepted although 5 lies below A's window.
+static void NewMatchIdForgetsOldFrames() {
+  mt::ArrivalTable t;
+  CHECK(t.Note(1, Info(kMatch, kSender, 5)));
+  CHECK(t.Note(1, Info(kMatchB, kSender, 6)));
+  CHECK(!t.Has(kMatchB, kSender, 5));  // frame 5 of match A does not answer for frame 5 of match B
+  CHECK(!t.Has(kMatch, kSender, 5));   // nor for match A any more: A is no longer current
+  CHECK(t.Has(kMatchB, kSender, 6));
+  CHECK(t.Note(1, Info(kMatchB, kSender, 5)));  // B's frame 5 is new
+  mt::ArrivalTable u;
+  CHECK(u.Note(1, Info(kMatch, kSender, 100)));
+  CHECK(u.Note(1, Info(kMatchB, kSender, 5)));
+  CHECK(u.Has(kMatchB, kSender, 5));
+  CHECK(!u.Has(kMatch, kSender, 100));
+  CHECK(!u.Has(kMatchB, kSender, 100));
+}
+
+static void LateInputOfReplacedMatchIsIgnored() {
+  mt::ArrivalTable t;
+  CHECK(t.Note(1, Info(kMatch, kSender, 7)));
+  CHECK(t.Note(1, Info(kMatchB, kSender, 3)));
+  const uint32_t seq = t.LastNoteSeq(kSender);
+  CHECK(!t.Note(1, Info(kMatch, kSender, 8)));  // a late input of A
+  CHECK(t.Has(kMatchB, kSender, 3));             // B's row intact
+  CHECK(!t.Has(kMatch, kSender, 8));
+  CHECK(t.LastNoteSeq(kSender) == seq);
+  CHECK(!t.Note(1, Info(kMatchB, kSender, 3)));  // B is still current: 3 is a duplicate
+}
+
+static void MemberCannotClearAnotherRow() {
+  mt::ArrivalTable t;
+  CHECK(t.Note(1, Info(kMatch, kSender, 10)));
+  CHECK(t.Note(2, Info(kMatch, kSenderB, 10)));
+  CHECK(t.Note(2, Info(kMatchB, kSenderB, 11)));  // member 2 moves on to match B
+  CHECK(t.Has(kMatch, kSender, 10));               // member 1's row still answers
+  CHECK(!t.Note(1, Info(kMatch, kSender, 10)));   // and still holds its frame (a duplicate)
+  CHECK(t.Note(1, Info(kMatchB, kSender, 11)));   // B is not a replaced id for member 1
+}
+
+// Frame 100 then 30 (difference 70): 30 is below the window. Edges: 37 (difference 63) is inside, 36 (64) below.
+static void WindowSlides() {
+  mt::ArrivalTable t;
+  CHECK(t.Note(1, Info(kMatch, kSender, 100)));
+  CHECK(!t.Note(1, Info(kMatch, kSender, 30)));
+  CHECK(!t.Has(kMatch, kSender, 30));
+  CHECK(t.Has(kMatch, kSender, 100));
+  CHECK(t.Note(1, Info(kMatch, kSender, 37)));
+  CHECK(t.Has(kMatch, kSender, 37));
+  CHECK(!t.Note(1, Info(kMatch, kSender, 36)));
+  CHECK(!t.Has(kMatch, kSender, 36));
+}
+
+static void NinthMemberIsIgnored() {
+  mt::ArrivalTable t;
+  int accepted = 0;
+  for (uint32_t m = 1; m <= 8; ++m) accepted += t.Note(m, Info(kMatch, 100 + m, 1)) ? 1 : 0;
+  CHECK(accepted == 8);
+  CHECK(!t.Note(9, Info(kMatch, 109, 1)));
+  CHECK(!t.Has(kMatch, 109, 1));
+  CHECK(t.LastNoteSeq(109) == 0);
+  CHECK(t.Has(kMatch, 101, 1) && t.Has(kMatch, 108, 1));
+  CHECK(t.Note(8, Info(kMatch, 108, 2)));  // an existing row still takes notes
+}
+
+static void SenderChangeClearsRow() {
+  mt::ArrivalTable t;
+  CHECK(t.Note(1, Info(kMatch, kSender, 100)));
+  CHECK(t.Note(1, Info(kMatch, kSenderB, 5)));  // same member, same match, a new sender: a fresh start (C2)
+  CHECK(t.Has(kMatch, kSenderB, 5));
+  CHECK(!t.Has(kMatch, kSender, 100));
+  CHECK(!t.Has(kMatch, kSenderB, 100));  // never merged
+  CHECK(t.LastNoteSeq(kSender) == 0);    // the row now belongs to the new sender
+}
+
+// 1 then 64 (difference 63): 1 still seen. A fresh table, 1 then 65 (difference 64): the window clears.
+static void JumpOf64ClearsWindow() {
+  mt::ArrivalTable t;
+  CHECK(t.Note(1, Info(kMatch, kSender, 1)));
+  CHECK(t.Note(1, Info(kMatch, kSender, 64)));
+  CHECK(t.Has(kMatch, kSender, 1));
+  mt::ArrivalTable u;
+  CHECK(u.Note(1, Info(kMatch, kSender, 1)));
+  CHECK(u.Note(1, Info(kMatch, kSender, 65)));
+  CHECK(!u.Has(kMatch, kSender, 1));
+  CHECK(u.Has(kMatch, kSender, 65));
+}
+
+static void FrameBelowWindowIsFalseAndHarmless() {
+  mt::ArrivalTable t;
+  CHECK(t.Note(1, Info(kMatch, kSender, 100)));
+  CHECK(t.Note(1, Info(kMatch, kSender, 99)));
+  const uint32_t seq = t.LastNoteSeq(kSender);
+  CHECK(!t.Note(1, Info(kMatch, kSender, 20)));
+  CHECK(t.Has(kMatch, kSender, 100) && t.Has(kMatch, kSender, 99));
+  CHECK(!t.Has(kMatch, kSender, 20));
+  CHECK(t.LastNoteSeq(kSender) == seq);
+  CHECK(t.Note(1, Info(kMatch, kSender, 101)));
+  CHECK(!t.Note(1, Info(kMatch, kSender, 99)));  // the window was not moved by the refused frame
+}
+
+static void ClearKeepsSeqRising() {
+  mt::ArrivalTable t;
+  CHECK(t.Note(1, Info(kMatch, kSender, 1)));
+  CHECK(t.Note(1, Info(kMatch, kSender, 2)));
+  const uint32_t before = t.LastNoteSeq(kSender);
+  CHECK(before > 0);
+  t.Clear();
+  CHECK(t.LastNoteSeq(kSender) == 0);  // no row
+  CHECK(!t.Has(kMatch, kSender, 2));
+  CHECK(t.Note(1, Info(kMatch, kSender, 2)));  // the row is gone, so 2 is new again
+  CHECK(t.LastNoteSeq(kSender) > before);      // a value handed out before never repeats
+}
+
+static void LastNoteSeqRisesOnlyOnNewFrames() {
+  mt::ArrivalTable t;
+  CHECK(t.LastNoteSeq(kSender) == 0);
+  CHECK(t.Note(1, Info(kMatch, kSender, 10)));
+  const uint32_t s1 = t.LastNoteSeq(kSender);
+  CHECK(s1 > 0);
+  CHECK(!t.Note(1, Info(kMatch, kSender, 10)));
+  CHECK(t.LastNoteSeq(kSender) == s1);  // a duplicate does not raise it
+  CHECK(t.Note(1, Info(kMatch, kSender, 9)));
+  const uint32_t s2 = t.LastNoteSeq(kSender);
+  CHECK(s2 > s1);  // a late frame that was news raises it
+  CHECK(t.Note(2, Info(kMatch, kSenderB, 10)));
+  CHECK(t.LastNoteSeq(kSender) == s2);  // another sender's note does not
+  CHECK(t.LastNoteSeq(kSenderB) > s2);
+}
+
+// 0xFFFFFFFF then 0xFFFFFFF0; 0xFFFFFFC0 (difference 63) inside; 0xFFFFFFBF (difference 64) below, nothing changes.
+static void WindowHandlesFramesNearUint32Max() {
+  mt::ArrivalTable t;
+  CHECK(t.Note(1, Info(kMatch, kSender, 0xFFFFFFFFu)));
+  CHECK(t.Note(1, Info(kMatch, kSender, 0xFFFFFFF0u)));
+  CHECK(t.Note(1, Info(kMatch, kSender, 0xFFFFFFC0u)));
+  const uint32_t seq = t.LastNoteSeq(kSender);
+  CHECK(!t.Note(1, Info(kMatch, kSender, 0xFFFFFFBFu)));
+  CHECK(t.Has(kMatch, kSender, 0xFFFFFFFFu));
+  CHECK(t.Has(kMatch, kSender, 0xFFFFFFF0u));
+  CHECK(t.Has(kMatch, kSender, 0xFFFFFFC0u));
+  CHECK(!t.Has(kMatch, kSender, 0xFFFFFFBFu));
+  CHECK(!t.Has(kMatch, kSender, 0u));
+  CHECK(t.LastNoteSeq(kSender) == seq);
+}
+
+static void LowFrames() {
+  mt::ArrivalTable t;
+  CHECK(t.Note(1, Info(kMatch, kSender, 5)));
+  CHECK(t.Note(1, Info(kMatch, kSender, 3)));
+  CHECK(!t.Note(1, Info(kMatch, kSender, 3)));
+  CHECK(t.Has(kMatch, kSender, 3) && t.Has(kMatch, kSender, 5));
+  CHECK(!t.Has(kMatch, kSender, 4));
+  CHECK(t.Note(1, Info(kMatch, kSender, 0)));
+  mt::ArrivalTable u;
+  CHECK(u.Note(1, Info(kMatch, kSender, 0)));  // frame 0 as a first note
+  CHECK(u.Has(kMatch, kSender, 0));
+}
+
+// C3: id 0 and sender 0 are ordinary values, and "no replaced id yet" is a flag, not the value 0.
+static void ZeroIdsAreOrdinary() {
+  mt::ArrivalTable t;
+  CHECK(t.Note(0, Info(0, 0, 0)));
+  CHECK(t.Has(0, 0, 0));
+  CHECK(!t.Note(0, Info(0, 0, 0)));
+  mt::ArrivalTable u;  // a row that never replaced an id: match id 0 is a new match, not "the replaced one"
+  CHECK(u.Note(1, Info(3, kSender, 1)));
+  CHECK(u.Note(1, Info(0, kSender, 1)));
+  CHECK(u.Has(0, kSender, 1));
+  CHECK(!u.Note(1, Info(3, kSender, 2)));  // 3 is now the replaced id
+  mt::ArrivalTable v;  // the replaced id is 0: a late 0 is ignored
+  CHECK(v.Note(1, Info(0, kSender, 1)));
+  CHECK(v.Note(1, Info(7, kSender, 1)));
+  CHECK(!v.Note(1, Info(0, kSender, 2)));
+  CHECK(v.Has(7, kSender, 1));
+}
+
+// C5: two rows claim one sender.
+static void LastNoteSeqTwoRowsSameSender() {
+  mt::ArrivalTable t;
+  CHECK(t.Note(1, Info(kMatch, kSender, 1)));
+  const uint32_t a = t.LastNoteSeq(kSender);
+  CHECK(t.Note(2, Info(kMatch, kSender, 2)));
+  const uint32_t b = t.LastNoteSeq(kSender);
+  CHECK(b > a);
+  CHECK(!t.Note(1, Info(kMatch, kSender, 1)));
+  CHECK(t.LastNoteSeq(kSender) == b);  // the largest among the rows, not the last row touched
+  CHECK(t.LastNoteSeq(kSenderB) == 0);
+  CHECK(t.Note(1, Info(kMatch, kSender, 3)));
+  CHECK(t.LastNoteSeq(kSender) > b);
+}
+
+// The frame is set only in the SECOND row with that match id and sender.
+static void HasAnyRow() {
+  mt::ArrivalTable t;
+  CHECK(t.Note(1, Info(kMatch, kSender, 1)));
+  CHECK(t.Note(2, Info(kMatch, kSender, 2)));
+  CHECK(t.Has(kMatch, kSender, 2));
+  CHECK(t.Has(kMatch, kSender, 1));
+}
+
+// C8: a row remembers ONE replaced id. A, B, C, then a late A: taken as a new match (it clears C's window).
+static void OnlyOneReplacedIdIsRemembered() {
+  mt::ArrivalTable t;
+  CHECK(t.Note(1, Info(kMatch, kSender, 1)));
+  CHECK(t.Note(1, Info(kMatchB, kSender, 1)));
+  CHECK(t.Note(1, Info(kMatchC, kSender, 1)));
+  CHECK(!t.Note(1, Info(kMatchB, kSender, 2)));  // B is the replaced id
+  CHECK(t.Note(1, Info(kMatch, kSender, 2)));    // A is not remembered: a new match
+  CHECK(t.Has(kMatch, kSender, 2));
+  CHECK(!t.Has(kMatchC, kSender, 1));
+  CHECK(!t.Note(1, Info(kMatchC, kSender, 3)));  // C is now the replaced id
+}
+
+// ---- ShouldWait ----
+static mt::WaitInputs AllTrue() {
+  mt::WaitInputs w;
+  w.online_room = true;
+  w.in_scope = true;
+  w.state = 3;
+  w.members = 2;
+  w.end_armed = 0;
+  w.local_is_member = true;
+  w.others_ready = false;
+  w.cap_ms = 16;
+  return w;
+}
+
+static void AllTrueWaits() {
+  CHECK(mt::ShouldWait(AllTrue()));
+  mt::WaitInputs w = AllTrue();
+  w.cap_ms = 1;  // the accept edge of cap_ms > 0
+  CHECK(mt::ShouldWait(w));
+}
+
+static void OnlineRoomOffDoesNotWait() {
+  mt::WaitInputs w = AllTrue();
+  w.online_room = false;
+  CHECK(!mt::ShouldWait(w));
+}
+
+static void OutOfScopeDoesNotWait() {
+  mt::WaitInputs w = AllTrue();
+  w.in_scope = false;
+  CHECK(!mt::ShouldWait(w));
+}
+
+static void StateOneDoesNotWait() {
+  mt::WaitInputs w = AllTrue();
+  w.state = 1;
+  CHECK(!mt::ShouldWait(w));
+}
+
+static void StateNotThreeDoesNotWait() {  // 4 and 0xFFFFFFFF kill `state >= 3` (C1)
+  const uint32_t states[] = {0, 2, 4, 0xFFFFFFFFu};
+  for (uint32_t s : states) {
+    mt::WaitInputs w = AllTrue();
+    w.state = s;
+    CHECK(!mt::ShouldWait(w));
+  }
+}
+
+static void ThreeMembersDoNotWait() {
+  mt::WaitInputs w = AllTrue();
+  w.members = 3;
+  CHECK(!mt::ShouldWait(w));
+}
+
+static void MembersNotTwoDoNotWait() {  // 4 kills `members >= 2`
+  const uint32_t counts[] = {1, 4};
+  for (uint32_t m : counts) {
+    mt::WaitInputs w = AllTrue();
+    w.members = m;
+    CHECK(!mt::ShouldWait(w));
+  }
+}
+
+static void EndArmedDoesNotWait() {
+  const uint32_t values[] = {1, 0x100u, 0xFFFFFFFFu};  // 0x100: a reader of the low byte alone sees 0
+  for (uint32_t e : values) {
+    mt::WaitInputs w = AllTrue();
+    w.end_armed = e;
+    CHECK(!mt::ShouldWait(w));
+  }
+}
+
+static void NotMemberDoesNotWait() {
+  mt::WaitInputs w = AllTrue();
+  w.local_is_member = false;
+  CHECK(!mt::ShouldWait(w));
+}
+
+static void OthersReadyDoesNotWait() {
+  mt::WaitInputs w = AllTrue();
+  w.others_ready = true;
+  CHECK(!mt::ShouldWait(w));
+}
+
+static void CapZeroIsOff() {
+  mt::WaitInputs w = AllTrue();
+  w.cap_ms = 0;
+  CHECK(!mt::ShouldWait(w));
+}
+
+static void NegativeCapIsOff() {  // kills `cap_ms != 0`
+  mt::WaitInputs w = AllTrue();
+  w.cap_ms = -1;
+  CHECK(!mt::ShouldWait(w));
+}
+
+// ---- GiveUp ----
+// Every give-up below happens at a NON-ZERO note sequence (5 or 6), so "remembered 0" cannot pass (C6).
+static void CappedWaits(mt::GiveUp& g, int n, uint32_t seq) {
+  for (int i = 0; i < n; ++i) g.OnWaitEnd(true, seq);
+}
+
+static void GiveUpAfterEightCapped() {
+  mt::GiveUp g;
+  int armed = 0, just = 0;
+  for (int i = 0; i < 7; ++i) {
+    armed += g.Armed(5) ? 1 : 0;
+    g.OnWaitEnd(true, 5);
+    just += g.JustGaveUp() ? 1 : 0;  // false after each of the first 7
+  }
+  CHECK(armed == 7);
+  CHECK(just == 0);
+  CHECK(g.Armed(5));
+  g.OnWaitEnd(true, 5);  // the 8th
+  CHECK(!g.Armed(5));
+  CHECK(g.JustGaveUp());
+  CHECK(!g.JustGaveUp());  // once
+  CHECK(g.Armed(6));       // a Note since: armed again
+  CHECK(g.Armed(6));
+  CHECK(!g.JustGaveUp());
+}
+
+static void UncappedWaitResetsCount() {
+  mt::GiveUp g;
+  CappedWaits(g, 7, 5);
+  g.OnWaitEnd(false, 5);
+  CappedWaits(g, 7, 5);
+  CHECK(g.Armed(5));
+  CHECK(!g.JustGaveUp());
+  g.OnWaitEnd(true, 5);  // 8 in a row since the reset
+  CHECK(!g.Armed(5));
+}
+
+static void FrameWithoutWaitResetsCount() {
+  mt::GiveUp g;
+  CappedWaits(g, 7, 5);
+  g.OnFrameWithoutWait();
+  CappedWaits(g, 7, 5);
+  CHECK(g.Armed(5));
+  CHECK(!g.JustGaveUp());
+  g.OnWaitEnd(true, 5);
+  CHECK(!g.Armed(5));
+}
+
+static void ResetOnNewMatch() {
+  mt::GiveUp g;
+  CappedWaits(g, 8, 5);
+  CHECK(!g.Armed(5));
+  g.Reset();
+  CHECK(g.Armed(5));
+  CHECK(g.Armed(0));
+}
+
+static void GiveUpAgainAfterRearm() {
+  mt::GiveUp g;
+  CappedWaits(g, 8, 5);
+  CHECK(g.JustGaveUp());
+  CHECK(g.Armed(6));
+  CappedWaits(g, 7, 6);
+  CHECK(g.Armed(6));
+  CHECK(!g.JustGaveUp());
+  g.OnWaitEnd(true, 6);
+  CHECK(!g.Armed(6));
+  CHECK(g.JustGaveUp());
+  CHECK(!g.JustGaveUp());
+  CHECK(g.Armed(7));
+}
+
+static void ArmedWithSameSeqStaysFalse() {
+  mt::GiveUp g;
+  CappedWaits(g, 8, 5);
+  CHECK(!g.Armed(5));
+  g.OnFrameWithoutWait();  // neither clears given_up
+  CHECK(!g.Armed(5));
+  g.OnWaitEnd(false, 5);
+  CHECK(!g.Armed(5));
+}
+
+static void RearmNeedsGreaterSeq() {
+  mt::GiveUp g;
+  CappedWaits(g, 8, 5);
+  CHECK(!g.Armed(5));
+  CHECK(!g.Armed(4));
+  CHECK(g.Armed(6));
+  CappedWaits(g, 7, 6);
+  CHECK(g.Armed(6));  // the count was zeroed at the give-up
+  g.OnWaitEnd(true, 6);
+  CHECK(!g.Armed(6));
+}
+
+static void ArmedDoesNotTouchPending() {
+  mt::GiveUp g;
+  CappedWaits(g, 8, 5);
+  CHECK(!g.Armed(5));
+  CHECK(g.Armed(6));
+  CHECK(g.JustGaveUp());
+  CHECK(!g.JustGaveUp());
+}
+
+static void ResetClearsCountAndPending() {
+  mt::GiveUp g;
+  CappedWaits(g, 5, 5);
+  g.Reset();
+  CappedWaits(g, 7, 5);
+  CHECK(g.Armed(5));  // 7 since the Reset, not 12
+  g.OnWaitEnd(true, 5);
+  CHECK(!g.Armed(5));
+  g.Reset();
+  CHECK(!g.JustGaveUp());
+  CHECK(g.Armed(0));
+}
+
+// ---- MeterLine ----
+static mt::MeterSecond Meter(uint32_t ticks, uint32_t frames, uint32_t stalls, uint32_t waits, uint32_t wait_us_total,
+                             uint32_t wait_us_max, uint32_t capped, uint32_t late, uint32_t rep_used,
+                             uint32_t bundles_bad, uint32_t gave_up) {
+  mt::MeterSecond m;
+  m.ticks = ticks;
+  m.frames = frames;
+  m.stalls = stalls;
+  m.waits = waits;
+  m.wait_us_total = wait_us_total;
+  m.wait_us_max = wait_us_max;
+  m.capped = capped;
+  m.late = late;
+  m.rep_used = rep_used;
+  m.bundles_bad = bundles_bad;
+  m.gave_up = gave_up;
+  return m;
+}
+
+// Eleven values all different from each other and from the delay (C9), so two swapped fields show.
+static void MeterLineFieldsInOrder() {
+  CHECK(mt::MeterLine(Meter(61, 62, 3, 7, 4294967295u, 15999, 5, 9, 11, 13, 2), 4, mt::Scope::kFight) ==
+        "match-meter scope=fight delay=4 ticks=61 frames=62 stalls=3 waits=7 wait_us=4294967295 wait_max_us=15999 "
+        "capped=5 late=9 rep_used=11 bundles_bad=13 gave_up=2");
+  CHECK(mt::MeterLine(Meter(60, 60, 0, 2, 3100, 2000, 0, 0, 1, 0, 0), 4, mt::Scope::kFight) ==
+        "match-meter scope=fight delay=4 ticks=60 frames=60 stalls=0 waits=2 wait_us=3100 wait_max_us=2000 capped=0 "
+        "late=0 rep_used=1 bundles_bad=0 gave_up=0");  // the brief's example (B5)
+}
+
+static void MeterLineSelectScope() {
+  CHECK(mt::MeterLine(Meter(61, 62, 3, 7, 4294967295u, 15999, 5, 9, 11, 13, 2), -1, mt::Scope::kSelect) ==
+        "match-meter scope=select delay=-1 ticks=61 frames=62 stalls=3 waits=7 wait_us=4294967295 "
+        "wait_max_us=15999 capped=5 late=9 rep_used=11 bundles_bad=13 gave_up=2");
+}
+
 int main() {
   AcceptsCounts1To4();
   RefusesCount5();
@@ -363,6 +864,47 @@ int main() {
   RefusesNestedBundle();
   RefusesNonInputPiece();
   RefusesBadPrimary();
+  NoteFirstTimeTrueThenFalse();
+  HasNeedsMatchAndSender();
+  NewMatchIdForgetsOldFrames();
+  LateInputOfReplacedMatchIsIgnored();
+  MemberCannotClearAnotherRow();
+  WindowSlides();
+  NinthMemberIsIgnored();
+  SenderChangeClearsRow();
+  JumpOf64ClearsWindow();
+  FrameBelowWindowIsFalseAndHarmless();
+  ClearKeepsSeqRising();
+  LastNoteSeqRisesOnlyOnNewFrames();
+  WindowHandlesFramesNearUint32Max();
+  LowFrames();
+  ZeroIdsAreOrdinary();
+  LastNoteSeqTwoRowsSameSender();
+  HasAnyRow();
+  OnlyOneReplacedIdIsRemembered();
+  AllTrueWaits();
+  OnlineRoomOffDoesNotWait();
+  OutOfScopeDoesNotWait();
+  StateOneDoesNotWait();
+  StateNotThreeDoesNotWait();
+  ThreeMembersDoNotWait();
+  MembersNotTwoDoNotWait();
+  EndArmedDoesNotWait();
+  NotMemberDoesNotWait();
+  OthersReadyDoesNotWait();
+  CapZeroIsOff();
+  NegativeCapIsOff();
+  GiveUpAfterEightCapped();
+  UncappedWaitResetsCount();
+  FrameWithoutWaitResetsCount();
+  ResetOnNewMatch();
+  GiveUpAgainAfterRearm();
+  ArmedWithSameSeqStaysFalse();
+  RearmNeedsGreaterSeq();
+  ArmedDoesNotTouchPending();
+  ResetClearsCountAndPending();
+  MeterLineFieldsInOrder();
+  MeterLineSelectScope();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

@@ -91,4 +91,132 @@ std::optional<Unpacked> UnpackBundle(std::span<const uint8_t> d) {
   return out;
 }
 
+// ---- Task 3 (see rpo_match.h for the rules) ----
+
+bool ArrivalTable::Note(uint32_t from_member, const InputInfo& in) {
+  Row* row = nullptr;
+  for (size_t i = 0; i < n_rows_; ++i) {
+    if (rows_[i].from_member == from_member) row = &rows_[i];
+  }
+  if (row == nullptr) {
+    if (n_rows_ >= kArrivalRows) return false;
+    row = &rows_[n_rows_++];
+    *row = Row{};
+    row->from_member = from_member;
+    row->sender = in.sender;
+    row->match_id = in.match_id;
+  }
+  if (row->has_replaced && in.match_id == row->replaced_id) return false;
+  if (in.match_id != row->match_id) {
+    row->replaced_id = row->match_id;
+    row->has_replaced = true;
+    row->has_frames = false;
+    row->match_id = in.match_id;
+  }
+  if (in.sender != row->sender) {
+    row->sender = in.sender;
+    row->has_frames = false;
+  }
+  if (!row->has_frames) {
+    row->has_frames = true;
+    row->highest = in.frame;
+    row->seen = 1;
+  } else if (in.frame > row->highest) {
+    const uint32_t ahead = in.frame - row->highest;
+    row->seen = ahead >= kArrivalWindow ? 0 : row->seen << ahead;
+    row->seen |= 1;
+    row->highest = in.frame;
+  } else {
+    const uint32_t behind = row->highest - in.frame;
+    if (behind >= kArrivalWindow) return false;
+    const uint64_t bit = uint64_t{1} << behind;
+    if (row->seen & bit) return false;
+    row->seen |= bit;
+  }
+  row->last_seq = ++seq_;
+  return true;
+}
+
+bool ArrivalTable::Has(uint64_t match_id, uint64_t sender, uint32_t frame) const {
+  for (size_t i = 0; i < n_rows_; ++i) {
+    const Row& r = rows_[i];
+    if (r.match_id != match_id) continue;
+    if (r.sender != sender) continue;
+    if (!r.has_frames || frame > r.highest) continue;
+    const uint32_t behind = r.highest - frame;
+    if (behind >= kArrivalWindow) continue;
+    if (r.seen & (uint64_t{1} << behind)) return true;
+  }
+  return false;
+}
+
+uint32_t ArrivalTable::LastNoteSeq(uint64_t sender) const {
+  uint32_t best = 0;
+  for (size_t i = 0; i < n_rows_; ++i) {
+    if (rows_[i].sender == sender && rows_[i].last_seq > best) best = rows_[i].last_seq;
+  }
+  return best;
+}
+
+void ArrivalTable::Clear() { n_rows_ = 0; }
+
+bool ShouldWait(const WaitInputs& w) {
+  return w.online_room && w.in_scope && w.state == 3 && w.members == 2 && w.end_armed == 0 && w.local_is_member &&
+         !w.others_ready && w.cap_ms > 0;
+}
+
+bool GiveUp::Armed(uint32_t last_note_seq) {
+  if (!given_up_) return true;
+  if (last_note_seq > seq_at_give_up_) {
+    given_up_ = false;
+    return true;
+  }
+  return false;
+}
+
+void GiveUp::OnWaitEnd(bool hit_cap, uint32_t last_note_seq) {
+  if (!hit_cap) {
+    count_ = 0;
+    return;
+  }
+  if (++count_ >= kGiveUpAfter) {
+    given_up_ = true;
+    seq_at_give_up_ = last_note_seq;
+    count_ = 0;
+    pending_ = true;
+  }
+}
+
+void GiveUp::OnFrameWithoutWait() { count_ = 0; }
+
+void GiveUp::Reset() {
+  count_ = 0;
+  given_up_ = false;
+  pending_ = false;
+}
+
+bool GiveUp::JustGaveUp() {
+  const bool was = pending_;
+  pending_ = false;
+  return was;
+}
+
+std::string MeterLine(const MeterSecond& m, int delay, Scope scope) {
+  std::string s = "match-meter scope=";
+  s += scope == Scope::kFight ? "fight" : "select";
+  s += " delay=" + std::to_string(delay);
+  s += " ticks=" + std::to_string(m.ticks);
+  s += " frames=" + std::to_string(m.frames);
+  s += " stalls=" + std::to_string(m.stalls);
+  s += " waits=" + std::to_string(m.waits);
+  s += " wait_us=" + std::to_string(m.wait_us_total);
+  s += " wait_max_us=" + std::to_string(m.wait_us_max);
+  s += " capped=" + std::to_string(m.capped);
+  s += " late=" + std::to_string(m.late);
+  s += " rep_used=" + std::to_string(m.rep_used);
+  s += " bundles_bad=" + std::to_string(m.bundles_bad);
+  s += " gave_up=" + std::to_string(m.gave_up);
+  return s;
+}
+
 }  // namespace doa4::rpo::match
