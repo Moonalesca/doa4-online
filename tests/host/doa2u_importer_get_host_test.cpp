@@ -1306,8 +1306,11 @@ static void TestUnreachedRefusals() {
     CHECK(f.get.calls == 0 && f.unpack.calls == 0);
     CHECK(!Exists(fs::current_path() / rel));  // nothing made in the current folder
   }
+#ifdef _WIN32
   // Review M1: the outer catch is reachable. A lone UTF-16 surrogate in the game folder's name makes FolderLock's
-  // LockName throw (Utf8 of the folder's identity), before the steps: class unexpected, nothing requested.
+  // LockName throw (Utf8 of the folder's identity), before the steps: class unexpected, nothing requested. Windows
+  // only (re-review N1): elsewhere FolderLock is a no-op with no LockName, and the U+D800 path would throw outside
+  // GetImporter.
   Row("refuse outer catch lone surrogate");
   {
     const fs::path bad = fs::temp_directory_path() / (std::wstring(L"d2dl_get_lone_surrogate_") + wchar_t(0xD800));
@@ -1320,10 +1323,13 @@ static void TestUnreachedRefusals() {
     CHECK(run.r.outcome == Outcome::kDownloadFailed);
     CHECK_EQ_STR(run.r.detail, "an unexpected error");
     CHECK_EQ_STR(CauseName(run.r.cause), "kUnexpected");
-    CHECK(run.r.log.rfind("exception: ", 0) == 0);  // the outer catch's log, not a step's
+    // an exception's log; the inner catch writes the same prefix, so which catch it was is shown by the mutant of the
+    // outer catch's class (fix round 1, M1), not by this check
+    CHECK(run.r.log.rfind("exception: ", 0) == 0);
     CHECK(f.get.calls == 0 && f.unpack.calls == 0);
     CHECK(!Exists(bad));  // nothing made
   }
+#endif
   Row("refuse part not creatable");  // a FOLDER named <name>.part
   {
     const fs::path exe = NewExe("partdir");
