@@ -44,6 +44,7 @@ costumes | tests/host/costumes_host_test.cpp src/doa4_costumes.cpp src/doa4_file
 cpu_info | tests/host/cpu_info_host_test.cpp |
 discord | tests/host/discord_host_test.cpp src/doa4_discord_proto.cpp |
 display | tests/host/display_host_test.cpp src/doa4_display.cpp |
+doa2u_chain | tests/host/doa2u_chain_host_test.cpp src/doa2u_chain.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_eyes | tests/host/doa2u_eyes_host_test.cpp src/doa4_doa2u_eyes.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_import_disc | tests/host/doa2u_import_disc_host_test.cpp src/doa4_doa2u_import_disc.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_import_flow | tests/host/doa2u_import_flow_host_test.cpp src/doa4_doa2u_import_flow.cpp src/doa4_doa2u_import_runner.cpp | -D_GLIBCXX_ASSERTIONS

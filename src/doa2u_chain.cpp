@@ -28,7 +28,9 @@ void validate(const ChainConfig& c,std::span<const ChainNode> nodes,const ChainE
             "invalid source body constraint");
     require(capsule.shape>=1 && capsule.shape<=3,"unsupported source body constraint shape");
     if(capsule.shape==1)require(v[0]<=v[1] && v[2]<=v[3] && v[4]<=v[5],"invalid source rounded box");
-    else if(capsule.shape==2) require(v[0]>=0 && v[0]<=2 && std::trunc(v[0])==v[0] && v[3]>=0 && v[4]<=v[5],"invalid source capsule");
+    // A capsule segment may run backwards (v[4] > v[5]): DOA2U's own data holds such records (doa2u/lei20's head
+    // capsule), and constrain_point projects in DOA2U's order, which is defined for them (DOA4 Online change).
+    else if(capsule.shape==2) require(v[0]>=0 && v[0]<=2 && std::trunc(v[0])==v[0] && v[3]>=0,"invalid source capsule");
     else require(v[3]>=0,"invalid source sphere");
     if(i && capsule.bone==e.capsules[i-1].bone)
       require(capsule.world==e.capsules[i-1].world && capsule.inverse==e.capsules[i-1].inverse,"inconsistent source collision group frames");
@@ -52,7 +54,10 @@ bool constrain_point(ChainVector& p,const ChainConstraint& c) {
   if(c.shape==2) {
     const int axis=int(v[0]);constexpr int cross[3][2]={{2,1},{0,2},{0,1}};
     const int u=cross[axis][0],w=cross[axis][1];
-    d[axis]=p[axis]-std::clamp(p[axis],v[4],v[5]);d[u]=p[u]-v[1];d[w]=double(p[w])-v[2];
+    // DOA2U 4C506's projection order: past the end -> end, else before the start -> start, else the point. Equal to
+    // std::clamp(p,v[4],v[5]) when v[4] <= v[5]; also defined for a backwards segment, where std::clamp is not.
+    const float along=p[axis]>v[5] ? v[5] : v[4]>p[axis] ? v[4] : p[axis];
+    d[axis]=p[axis]-along;d[u]=p[u]-v[1];d[w]=double(p[w])-v[2];
     radius=v[3];magnitude=std::sqrt((d[axis]*d[axis]+d[w]*d[w])+d[u]*d[u]);
   } else {
     if(c.shape==1) {
