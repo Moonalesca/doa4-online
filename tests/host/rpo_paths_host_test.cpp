@@ -297,6 +297,23 @@ static void Switch() {
     }
     CHECK("switch: probes and ticks alone do not switch", p.Current() == Path::kRelay && p.Switches() == 0);
   }
+  {  // OnTick on kRelay changes nothing (review 1, I1). Wrong version: the silence rule applied on kRelay too, so
+     // every tick 1500 ms after the last answer (or after 0) counts a fall-back, clears the answers and re-anchors.
+     // Ticks at 1800 and 1900 are 1800 and 1900 after the stamp 0 and 1500 and 1600 after the answer at 300.
+    PathState p;
+    p.OnIntroduced(kEp1, true, 0);
+    p.OnDirectAnswer(100);
+    p.OnDirectAnswer(300);
+    p.OnDirectProbeSent(1750);  // slot 1750 sent
+    p.OnTick(1800);
+    p.OnTick(1900);
+    CHECK("tick on kRelay: no fall-back counted", p.FallBacks() == 0 && p.Current() == Path::kRelay);
+    CHECK("tick on kRelay: schedule unchanged (1900 not due, 2000 due)",
+          !p.ShouldProbeDirect(1900) && p.ShouldProbeDirect(2000));
+    p.OnDirectAnswer(1950);  // 100, 300, 1950: span 1850
+    CHECK("tick on kRelay: collected answers kept (third switches)",
+          p.Current() == Path::kDirect && p.Switches() == 1);
+  }
 }
 
 static void FallBack() {
