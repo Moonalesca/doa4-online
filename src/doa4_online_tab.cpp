@@ -37,7 +37,9 @@ constexpr const char* kNoticeLabel = "Tell me about new versions at start-up";
 constexpr const char* kReleaseNotesLabel = "Read release notes";
 // Real online Task 17 (R171): the player name field's texts.
 constexpr const char* kNameLabel = "Gamertag";
-constexpr const char* kNameNextStart = "1-15 letters and numbers, no spaces. A new gamertag is used from the next start.";
+// Two lines, so neither becomes the tab's widest row (ruling T4-R9); both are measured in WidestRow.
+constexpr const char* kNameRule = "1-15 letters and numbers, no spaces.";
+constexpr const char* kNameNextStart = "A new gamertag is used from the next start.";
 // One slider sets the Manual delay of both online modes (Task 5c), so their two ranges are one.
 static_assert(rpo::delay::kMinFrames == np::rules::kManualDelayMin && rpo::delay::kMaxFrames == np::rules::kManualDelayMax,
               "the DOA ONLINE Manual range and DOA4 Online's must be the same 2-8");
@@ -108,6 +110,7 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
       name_result_kind_ = rpo::live::SetPendingName(name_);
       name_result_.Show(rpo::live::NameSetText(name_result_kind_), NowMs(), rpo::live::kNoticeMs);
     }
+    ImGui::TextDisabled("%s", kNameRule);
     ImGui::TextDisabled("%s", kNameNextStart);
     if (const std::string& said = name_result_.Text(NowMs()); !said.empty()) {
       const bool saved = name_result_kind_ == rpo::live::NameSet::kSaved;
@@ -340,6 +343,7 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
   // before); the result line may be any of the three texts
   if (rpo::live::NameFieldShown(rpo::live::Started())) {
     w.push_back(row({text(kNameLabel), display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()), button("Save##player_name")}));
+    w.push_back(text(kNameRule));
     w.push_back(text(kNameNextStart));
     for (const rpo::live::NameSet r :
          {rpo::live::NameSet::kSaved, rpo::live::NameSet::kInvalid, rpo::live::NameSet::kCannotSave}) {
