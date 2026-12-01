@@ -587,6 +587,10 @@ void Carrier::Impl::OnTick() {
         const uint32_t fall_backs = m.path.FallBacks();
         m.path.OnTick(now);
         if (m.path.FallBacks() != fall_backs) {
+          // Task 26 A1 (ruling P6-R29): the probes sent while DIRECT and their round trips are forgotten with the path,
+          // so late answers to them neither switch back at once nor inflate PingMs(DIRECT) and the QoS answer
+          m.probe_ids.clear();
+          m.direct_rtt = RttWindow{};
           ++c.fall_backs;
           lines.push_back("path " + std::to_string(n) + " relay (no direct answer for 1500 ms)");
         }

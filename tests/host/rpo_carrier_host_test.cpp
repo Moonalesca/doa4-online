@@ -1534,7 +1534,8 @@ void Unsolicited() {
 // Test 7 (F18): per-path ping. Slots t0, +250, +500: the peer answers each direct probe at once but echoes t_ms moved
 // back by 500 (the right round trip, now - the stored send time, is 0; an echo-based one 500); each relay probe (same
 // moments, the timer) is answered by the fake server 60 ms later. After the third: relay 60, direct 0, PingMs = direct
-// (DIRECT). Silence: L = t0 + 500; at t0 + 2000 the fall-back; PingMs = relay 60 (the relay window kept). At t0 + 10000
+// (DIRECT). Silence: L = t0 + 500; at t0 + 2000 the fall-back; PingMs = relay 60 (the relay window kept), the direct
+// window none (Task 26 A1, P6-R29: forgotten at the fall-back; until then this test pinned it kept at 0). At t0 + 10000
 // (10000 since the room began) the ping line; at ClearRoom the room-end line. Wrong versions: RTT from the echo; one
 // window for both paths; the relay window cleared at a fall-back; PingMs always the relay's.
 void PingPerPath() {
@@ -1568,10 +1569,10 @@ void PingPerPath() {
   r.Set(t0 + 2000);
   CHECK(W([&] { return r.car.counters().fall_backs == 1; }));
   CHECK(r.car.PingMs(2) == std::optional<uint32_t>(60));
-  CHECK(r.car.PingMs(2, Path::kDirect) == std::optional<uint32_t>(0));
-  CHECK(Count(log, "carrier: ping 2 relay 60 direct 0 using relay") == 0);
+  CHECK(r.car.PingMs(2, Path::kDirect) == std::nullopt);  // Task 26 A1 (P6-R29); was 0 (the window kept)
+  CHECK(Count(log, "carrier: ping 2 relay 60 direct none using relay") == 0);
   r.Set(t0 + 10000);
-  CHECK(W([&] { return Count(log, "carrier: ping 2 relay 60 direct 0 using relay") == 1; }));
+  CHECK(W([&] { return Count(log, "carrier: ping 2 relay 60 direct none using relay") == 1; }));
   const uint32_t probes = r.car.counters().direct_probes_sent;
   r.car.ClearRoom();
   r.Set(t0 + 10010);
@@ -1579,6 +1580,61 @@ void PingPerPath() {
                        " answers 3 sent 0 received 0") == 1);
   r.car.Stop();
   g_log_checks.push_back({log, {54321, r.fake.u.port, peer.u.port}, "ping per path"});
+}
+
+// Test 7b (Task 26 fix wave 1, A1, ruling P6-R29): a silence fall-back forgets the member's outstanding direct probe ids
+// and its direct window. Slots t0, +250, +500 answered at once: DIRECT at t0 + 500 (L), direct window {0, 0, 0}. On
+// DIRECT the path probe goes DIRECT every 250 ms: t0 + 750, +1000, +1250 (taken, never answered; the per-member cap
+// allows each: at most 3 recorded sends in the 1000 ms before each), +1500, +1750. At t0 + 2000 (1500 since L) the
+// fall-back, re-anchored there: the direct window is none at once. Then the three old ids are answered at t0 + 2000
+// (round trips 1250, 1000, 750; span 0 < 2000): with the ids kept they would switch back at once and fill the window.
+// Each is unsolicited: no switch, direct_answers unchanged, the direct median none. CONTROL: the probes sent after the
+// fall-back (the re-anchored slots t0 + 2000, +2250, +2500) answered at once still switch (second switch, median 0).
+// Wrong versions: either clear left out (each alone: the ids kept switch and count; the window kept reads 0 at once).
+void FallBackForgetsProbes() {
+  Lines* log = OwnLog();
+  Rig r;
+  Fake peer;
+  CHECK(peer.u.Open() && r.Up(true, false, log));
+  const wire::Token tok = Tok(0x9B);
+  const uint32_t t0 = 950000;
+  r.Set(t0);
+  r.car.SetRoom(RoomEp(tok, {{kMe, r.Ep()}, {2, peer.u.Ep()}}));
+  CHECK(ToDirect(r, peer, tok, 2, t0));
+  CHECK(r.car.PingMs(2, Path::kDirect) == std::optional<uint32_t>(0));
+  std::vector<Bytes> old;
+  for (uint32_t t : {t0 + 750, t0 + 1000, t0 + 1250}) {
+    r.Set(t);
+    auto p = TakeProbe(peer, tok, 2, t);
+    CHECK(p.has_value());
+    if (p) old.push_back(*p);
+  }
+  r.Set(t0 + 1500);
+  r.Set(t0 + 1750);
+  CHECK(r.car.counters().fall_backs == 0 && r.car.counters().switches == 1);
+  r.Set(t0 + 2000);
+  CHECK(W([&] { return r.car.counters().fall_backs == 1; }));
+  CHECK(r.car.PingMs(2, Path::kDirect) == std::nullopt);  // A1: the window forgotten at the fall-back
+  const CarrierCounters before = r.car.counters();
+  for (const Bytes& p : old) peer.u.Send(r.car.port(), DirectB(tok, 2, kMe, 2, p));
+  CHECK(old.size() == 3 &&
+        W([&] { return r.car.counters().direct_drop_unsolicited == before.direct_drop_unsolicited + 3; }));
+  Quiet();
+  CHECK(r.car.counters().direct_answers == before.direct_answers);  // A1: the old ids are not answers
+  CHECK(r.car.counters().switches == 1);                             // A1: no switch back
+  CHECK(r.car.PingMs(2, Path::kDirect) == std::nullopt && r.car.PingMs(2) == r.car.PingMs(2, Path::kRelay));
+  // CONTROL: the probes sent after the fall-back, answered at once, switch
+  for (uint32_t k = 0; k < 3; ++k) {
+    if (k > 0) r.Set(t0 + 2000 + 250 * k);
+    auto p = TakeProbe(peer, tok, 2, t0 + 2000 + 250 * k);
+    CHECK(p && Answer(r, peer, tok, 2, *p));
+    if (k < 2) CHECK(r.car.PingMs(2, Path::kDirect) == std::nullopt);  // none until fresh answers fill it
+  }
+  CHECK(r.car.counters().switches == 2 && r.car.counters().direct_answers == before.direct_answers + 3);
+  CHECK(r.car.PingMs(2, Path::kDirect) == std::optional<uint32_t>(0) && r.car.PingMs(2) == std::optional<uint32_t>(0));
+  CHECK(W([&] { return Count(log, "carrier: path 2 direct (3 answers)") == 2; }));
+  r.car.Stop();
+  g_log_checks.push_back({log, {54321, r.fake.u.port, peer.u.port}, "fall-back forgets probes"});
 }
 
 // Test 8 (F2, F3): the caps. (a) Nine members on RELAY, no answers: member 10 introduced alone at c - 100, members 2-9
@@ -1948,7 +2004,7 @@ void DirectLogs() {
       std::printf("  %s: %zu lines, started %d\n", lc.label.c_str(), lines.size(), started);
     CHECK(started && addr == 0 && port == 0);
   }
-  CHECK(g_log_checks.size() == 15);
+  CHECK(g_log_checks.size() == 16);  // Task 26 A1: FallBackForgetsProbes's log is the 16th
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2045,6 +2101,7 @@ int main() {
   Blocked();
   Unsolicited();
   PingPerPath();
+  FallBackForgetsProbes();  // Task 26 A1
   Caps();
   RepeatedMembers();
   DirectLocks();
