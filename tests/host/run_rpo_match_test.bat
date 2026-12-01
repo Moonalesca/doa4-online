@@ -10,6 +10,7 @@ set "PATH=%DOA4_LLVM_BIN%;%PATH%"
 set "OUT=%TEMP%\doa4_rpo_match_test"
 if not exist "%OUT%" mkdir "%OUT%"
 if exist "%OUT%\rpo_match_host_test.exe" del "%OUT%\rpo_match_host_test.exe"
+rem Keep /D_MSVC_STL_HARDENING=1: it alone pins rpo_match.cpp's memory-safety guards (a removed guard traps); dropping it silently unpins them.
 clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 "%~dp0rpo_match_host_test.cpp" "%~dp0..\..\src\retail\rpo_match.cpp" /Fo"%OUT%\\" /Fe"%OUT%\rpo_match_host_test.exe"
 if errorlevel 1 (
   echo BUILD FAILED

@@ -26,6 +26,8 @@ std::optional<InputInfo> ParseInput(std::span<const uint8_t> d) {
   const uint64_t len = ReadBE(d, 0, 2);
   if (len < 23 || (len - 23) % 28 != 0) return std::nullopt;
   const uint64_t count = (len - 23) / 28;
+  // `count < 1` (and `len < 23` above) are redundant: count 0 means +0 = 23 and exactly 25 bytes, which the 53-byte
+  // floor at the top already refuses. Kept as the stated rule; ParseInputRefusesCount0 documents it.
   if (count < 1 || count > 4) return std::nullopt;
   if (d.size() != len + 2) return std::nullopt;
   InputInfo info;
@@ -62,6 +64,10 @@ std::optional<Unpacked> UnpackBundle(std::span<const uint8_t> d) {
   if (n > kMaxRepeats + 1) return std::nullopt;
   std::vector<std::span<const uint8_t>> pieces;
   size_t pos = 4;
+  // The two overrun guards below (like the size checks above and in ParseInput and IsBundle) are memory-safety guards:
+  // the host test pins them only through the hardened build (/D_MSVC_STL_HARDENING=1 in run_rpo_match_test.bat), which
+  // traps on the out-of-range read a removed guard allows. Without that flag, removing one changes no test result (the
+  // leftover-bytes check refuses the same fixtures), so dropping the flag silently unpins them.
   for (size_t i = 0; i < n; ++i) {
     if (d.size() - pos < 2) return std::nullopt;
     const size_t len = static_cast<size_t>(ReadBE(d, pos, 2));

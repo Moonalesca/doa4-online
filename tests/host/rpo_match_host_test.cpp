@@ -153,6 +153,31 @@ static void ParseInputRefusesWrongLength() {
   CHECK(!mt::ParseInput(b54).has_value());
 }
 
+// Count 0 (+0 = 23, 25 bytes, size == +0 + 2 kept). Documents a REDUNDANT rule: the size floor (53) refuses it before
+// the count check is reached, so removing `count < 1` changes no result (review fix round 1, M3).
+static void ParseInputRefusesCount0() {
+  Bytes b = In(7, 0);
+  CHECK(b.size() == 25 && b[0] == 0 && b[1] == 23 && b[2] == 9);
+  CHECK(!mt::ParseInput(b).has_value());
+}
+
+// Every truncation is refused without an out-of-range read (rule A4: safe on any size). The hardened runner traps on
+// a read past the end, so a weakened floor (for example `d.size() < 3`, which lets a 3-12-byte prefix reach the reads
+// of +11/+12) turns this test red. The full input and the full bundle are accepted, so the sweep cannot pass by
+// refusing everything (review fix round 1, finding 1).
+static void PrefixSweepRefusesEveryTruncation() {
+  Bytes in = In(7, 1);
+  CHECK(in.size() == 53 && mt::ParseInput(in).has_value());
+  for (size_t n = 0; n < in.size(); ++n) {
+    std::span<const uint8_t> p(in.data(), n);
+    CHECK(!mt::ParseInput(p).has_value());
+    CHECK(!mt::IsBundle(p));
+  }
+  Bytes b = RawBundle(1, 5, FivePieces());
+  CHECK(b.size() == 447 && mt::UnpackBundle(b).has_value());
+  for (size_t n = 0; n < b.size(); ++n) CHECK(!mt::UnpackBundle(std::span<const uint8_t>(b.data(), n)).has_value());
+}
+
 static void ParseInputRefusesOtherType() {
   Bytes b = In(7);
   b[2] = 16;
@@ -315,7 +340,9 @@ int main() {
   AcceptsFrame7FFFFFFF();
   ParseInputRefusesWrongLength();
   ParseInputRefusesOtherType();
+  ParseInputRefusesCount0();
   ParseInputAndIsBundleSafeOnTinyInputs();
+  PrefixSweepRefusesEveryTruncation();
   PlainInputIsNotBundle();
   BundleStartsWithMagicAndIsBundle();
   IsBundleNearMiss();
