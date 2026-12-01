@@ -1,0 +1,218 @@
+// Unpacks the downloaded DOA2U importer zip with miniz (spec 2026-11-30, 4.3 steps 3-4). See
+// doa4_doa2u_importer_unpack.h. miniz is used through its reader callbacks only: its file functions open narrow
+// fopen paths, so they are compiled out (MINIZ_NO_STDIO) and their use is a compile error here.
+
+#include "doa4_doa2u_importer_unpack.h"
+
+#include <cstring>
+#include <exception>
+#include <fstream>
+#include <set>
+#include <string>
+#include <system_error>
+
+#include "doa4_utf8.h"
+#include "miniz.h"
+
+#ifndef MINIZ_NO_STDIO
+#error "build miniz and this file with MINIZ_NO_STDIO: the unpack opens its files itself, through wide paths"
+#endif
+#ifndef MINIZ_NO_TIME
+#error "build miniz and this file with MINIZ_NO_TIME (the file stat struct must match the library's)"
+#endif
+
+namespace fs = std::filesystem;
+
+namespace doa4::doa2u_importer {
+
+namespace {
+
+// miniz's m_pRead over the zip's std::ifstream.
+size_t ReadAt(void* opaque, mz_uint64 file_ofs, void* buf, size_t n) {
+  auto* in = static_cast<std::ifstream*>(opaque);
+  in->clear();
+  in->seekg(std::streamoff(file_ofs));
+  if (!*in) return 0;
+  in->read(static_cast<char*>(buf), std::streamsize(n));
+  return size_t(in->gcount());
+}
+
+// One entry's write: the callback miniz calls with the entry's bytes in order.
+struct EntrySink {
+  std::ofstream* out = nullptr;
+  const std::function<bool()>* cancelled = nullptr;
+  uint64_t* total = nullptr;  // bytes written so far over every entry; never above `limit`
+  uint64_t limit = 0;         // pin.unpacked_bytes
+  uint64_t written = 0;       // this entry's bytes
+  bool cancel = false;
+  bool over = false;
+  bool write_failed = false;
+};
+
+size_t WriteAt(void* opaque, mz_uint64 file_ofs, const void* buf, size_t n) {
+  auto* s = static_cast<EntrySink*>(opaque);
+  if (*s->cancelled && (*s->cancelled)()) {
+    s->cancel = true;
+    return 0;
+  }
+  if (file_ofs != s->written) {
+    s->write_failed = true;
+    return 0;
+  }
+  if (n > s->limit - *s->total) {
+    s->over = true;
+    return 0;
+  }
+  s->out->write(static_cast<const char*>(buf), std::streamsize(n));
+  if (!*s->out) {
+    s->write_failed = true;
+    return 0;
+  }
+  s->written += n;
+  *s->total += n;
+  return n;
+}
+
+struct ReaderEnd {
+  mz_zip_archive* zip;
+  ~ReaderEnd() { mz_zip_reader_end(zip); }
+};
+
+std::string MinizError(mz_zip_archive* zip) {
+  const char* text = mz_zip_get_error_string(mz_zip_get_last_error(zip));
+  return std::string("miniz: ") + (text ? text : "unknown error");
+}
+
+constexpr const char* kNotAZip = "the file is not a readable zip";
+
+UnpackResult Unpack(const fs::path& zip, const fs::path& target_dir, const Pin& pin,
+                    const std::function<bool()>& cancelled, const std::function<void(uint32_t, uint32_t)>& progress) {
+  using Outcome = UnpackResult::Outcome;
+  const auto refused = [](std::string detail, std::string log) {
+    return UnpackResult{Outcome::kRefused, std::move(detail), std::move(log)};
+  };
+
+  std::string error;
+  if (!RemoveTreeNoLinks(target_dir, &error)) return refused("the old unpack folder could not be removed", error);
+
+  std::ifstream in(zip, std::ios::binary);
+  if (!in) return refused(kNotAZip, "cannot open " + Utf8(zip));
+  in.seekg(0, std::ios::end);
+  const std::streamoff size = in.tellg();
+  if (size <= 0) return refused(kNotAZip, "cannot read the size of " + Utf8(zip));
+
+  mz_zip_archive archive;
+  std::memset(&archive, 0, sizeof(archive));
+  archive.m_pRead = ReadAt;
+  archive.m_pIO_opaque = &in;
+  if (!mz_zip_reader_init(&archive, mz_uint64(size), 0)) return refused(kNotAZip, MinizError(&archive));
+  const ReaderEnd end{&archive};
+
+  const mz_uint count = mz_zip_reader_get_num_files(&archive);
+  if (count != pin.files) {
+    return refused("the file count is wrong",
+                   "the zip has " + std::to_string(count) + " entries, the pin " + std::to_string(pin.files));
+  }
+
+  std::set<std::string> seen;
+  uint64_t total = 0;
+  uint32_t done = 0;
+  for (mz_uint i = 0; i < count; ++i) {
+    if (cancelled && cancelled()) return UnpackResult{Outcome::kCancelled, "", ""};
+
+    mz_zip_archive_file_stat st;
+    if (!mz_zip_reader_file_stat(&archive, i, &st)) return refused(kNotAZip, MinizError(&archive));
+    const mz_uint len = mz_zip_reader_get_filename(&archive, i, nullptr, 0);
+    if (len == 0) return refused(kNotAZip, MinizError(&archive));
+    std::string name(len, '\0');
+    mz_zip_reader_get_filename(&archive, i, name.data(), len);
+    name.resize(len - 1);
+
+    const std::string why = EntryProblem(name, st.m_external_attr, st.m_is_directory != 0, st.m_is_supported != 0,
+                                         st.m_is_encrypted != 0, &seen);
+    if (!why.empty()) return refused(name + ": " + why, "");
+    if (st.m_uncomp_size > pin.unpacked_bytes - total) {
+      return refused(name + ": more data than expected",
+                     "entry " + std::to_string(st.m_uncomp_size) + " bytes after " + std::to_string(total) +
+                         " of the pin's " + std::to_string(pin.unpacked_bytes));
+    }
+
+    fs::path out_path;
+    try {
+      out_path = target_dir / PathFromUtf8(name);
+    } catch (const std::exception& e) {
+      return refused(name + ": could not be written", std::string("the name is not a path: ") + e.what());
+    }
+    std::error_code ec;
+    fs::create_directories(out_path.parent_path(), ec);
+    // The target starts empty and EntryProblem refuses ASCII case duplicates, so a file already there is a name the
+    // file system folds onto an earlier entry's (a case pair outside ASCII, a short 8.3 name): never overwritten.
+    std::error_code exists_ec;
+    if (fs::exists(fs::symlink_status(out_path, exists_ec))) {
+      return refused(name + ": a duplicate name", Utf8(out_path) + " already exists");
+    }
+    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      return refused(name + ": could not be written",
+                     "cannot create " + Utf8(out_path) + (ec ? ": " + ec.message() : std::string()));
+    }
+
+    EntrySink sink;
+    sink.out = &out;
+    sink.cancelled = &cancelled;
+    sink.total = &total;
+    sink.limit = pin.unpacked_bytes;
+    const bool ok = mz_zip_reader_extract_to_callback(&archive, i, WriteAt, &sink, 0) != 0;
+    out.close();
+    if (sink.cancel) return UnpackResult{Outcome::kCancelled, "", ""};
+    if (!ok) {
+      if (sink.over) return refused(name + ": more data than expected", "the entry's data passed the pin's total");
+      if (sink.write_failed) return refused(name + ": could not be written", "a write to " + Utf8(out_path) + " failed");
+      return refused(name + ": damaged", MinizError(&archive));
+    }
+    if (!out) return refused(name + ": could not be written", "closing " + Utf8(out_path) + " failed");
+
+    ++done;
+    if (progress) progress(done, pin.files);
+  }
+
+  if (total != pin.unpacked_bytes) {
+    return refused("the unpacked size is wrong",
+                   std::to_string(total) + " bytes unpacked, the pin says " + std::to_string(pin.unpacked_bytes));
+  }
+  const fs::path doa2u = target_dir / kFolder;
+  const std::optional<Marker> marker = ReadMarker(doa2u);
+  if (!marker || marker->content_id != pin.content_id) {
+    return refused("the importer.json marker does not match",
+                   marker ? "marker content_id " + marker->content_id : std::string("no readable marker"));
+  }
+  std::error_code ec;
+  if (!fs::is_regular_file(fs::symlink_status(doa2u / kPythonRel, ec))) {
+    return refused("python.exe is missing", Utf8(doa2u / kPythonRel) + " is not a regular file");
+  }
+  return UnpackResult{Outcome::kOk, "", ""};
+}
+
+}  // namespace
+
+UnpackResult UnpackImporter(const fs::path& zip, const fs::path& target_dir, const Pin& pin,
+                            const std::function<bool()>& cancelled,
+                            const std::function<void(uint32_t, uint32_t)>& progress) {
+  UnpackResult result;
+  try {
+    result = Unpack(zip, target_dir, pin, cancelled, progress);
+  } catch (const std::exception& e) {
+    result = UnpackResult{UnpackResult::Outcome::kRefused, "an unexpected error", e.what()};
+  } catch (...) {
+    result = UnpackResult{UnpackResult::Outcome::kRefused, "an unexpected error", "unknown exception"};
+  }
+  if (result.outcome != UnpackResult::Outcome::kOk) {
+    std::string error;
+    if (!RemoveTreeNoLinks(target_dir, &error)) {
+      result.log += (result.log.empty() ? "" : "; ") + std::string("removing the unpack folder: ") + error;
+    }
+  }
+  return result;
+}
+
+}  // namespace doa4::doa2u_importer

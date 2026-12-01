@@ -12,6 +12,7 @@ tree (`diff -r`).
 | `GekkoNet/` | lockstep input exchange (sessions, input delay, desync detection) | BSD 2-Clause, (c) 2024-2026 Jamie Meyer | https://github.com/HeatXD/GekkoNet |
 | `GekkoNet/thirdparty/zpp/` | `zpp_bits`, the serialiser GekkoNet uses | MIT, (c) 2021 Eyal Z | https://github.com/eyalz800/zpp_bits |
 | `miniupnpc/` | UPnP client, opens the host's UDP port on the router (version 2.3.3, `VERSION`) | BSD 3-Clause, (c) 2005-2025 Thomas Bernard | https://github.com/miniupnp/miniupnp |
+| `miniz/` | zip reader, DOA2U importer download unpack | MIT, (c) 2013-2014 RAD Game Tools and Valve Software, (c) 2010-2014 Rich Geldreich and Tenacious Software LLC | https://github.com/richgel999/miniz, version 3.0.2: https://github.com/richgel999/miniz/releases/download/3.0.2/miniz-3.0.2.zip, zip SHA-256 `ada38db0b703a56d3dd6d57bf84a9c5d664921d870d8fea4db153979fb5332c5` |
 
 ## What was copied
 
@@ -23,6 +24,10 @@ tree (`diff -r`).
   DOA2U's `src/online/CMakeLists.txt`). The other 11 `.c` files in `miniupnpc/src` are not needed: ten are
   command-line tools and test programs with their own `main` (`upnpc.c`, `listdevices.c`, `minihttptestserver.c`,
   `minixmlvalid.c`, and the six `test*.c`), and `miniupnpcmodule.c` is the Python module.
+- `miniz/`: `miniz.c`, `miniz.h` and `LICENSE`, byte for byte from the 3.0.2 release zip above (not from the DOA2U
+  tree). Not copied: the zip's `examples/`, `ChangeLog.md` and `readme.md`. It is built with `MINIZ_NO_STDIO` and
+  `MINIZ_NO_TIME` (the game reads and writes files itself, through wide paths); the unpack host test
+  (`tests\host\run_doa2u_importer_unpack_test.bat`) also uses its zip writer to make fixtures.
 
 ## How it is built
 
