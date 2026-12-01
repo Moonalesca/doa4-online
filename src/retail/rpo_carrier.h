@@ -50,7 +50,9 @@
 // whenever ShouldProbeDirect says a slot is due and both the member's cap and the carrier-wide cap (kDirectCapTotal per
 // kDirectCapWindowMs) allow it (a refusal leaves the slot due). Every 250 ms each member also gets the path probe: on
 // RELAY a chan 1 RELAY to the server (uncounted by the caps), on DIRECT a chan 1 DIRECT (counted; a refusal skips it
-// until the next 250 ms point) and then it is the only probe to that member. Every time handed to PathState, the caps
+// until the next 250 ms point) and then it is the only probe to that member. Members are visited in number order from a
+// start that moves at every 250 ms point to the first member the total cap refused there, else one further (ruling
+// P6-R23), so in a room past 8 DIRECT members the refusals rotate instead of starving the same members. Every time handed to PathState, the caps
 // or a probe's send time is read from the carrier clock while the carrier mutex is held, in the critical section that
 // uses it, so no `now` is older than a stamp (rpo_paths compares unsigned differences).
 //

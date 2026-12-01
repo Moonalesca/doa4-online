@@ -37,6 +37,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1581,11 +1582,13 @@ void PingPerPath() {
 }
 
 // Test 8 (F2, F3): the caps. (a) Nine members on RELAY, no answers: member 10 introduced alone at c - 100, members 2-9
-// at c; wakes at c - 100 + 250k and c + 250k up to c + 1000. Model (np_runs/ro/t24b/cap_model.py, the 24a rules):
-// sends per wake c-100: {10}, c: {2..9}, c+150: {10}, c+250: {2..9}, c+400: {10}, c+500: {2..9}, c+650: {10}, c+750:
-// {2,3,4,5} (the total cap: 4 + 24 + 4 = 32 in (c-250, c+750]), c+900: {6} (c-100 left the window: the refused slot
-// of 6 is still due and goes out inside its slot), c+1000: {2..9}; never more than 32 in total or 4 per member in any
-// (t-1000, t]; without the total cap 36. (b) The per-member cap on DIRECT: member 2 introduced at c with the path probe
+// at c; wakes at c - 100 + 250k (the timer fires) and c + 250k up to c + 1000. Model (np_runs/ro/t24b/cap_model_rot.py,
+// the 24a rules and P6-R23's walk: the fires at c-100 .. c+650 refuse nobody, so the walk start moves one further each
+// time: 10, 2, 3, 4): sends per wake c-100: {10}, c: {2..9}, c+150: {10}, c+250: {2..9}, c+400: {10}, c+500: {2..9},
+// c+650: {10}, c+750 (walk from 4): {4,5,6,7} (the total cap: 4 + 24 + 4 = 32 in (c-250, c+750]), c+900 (a fire, walk
+// from 4): {8} (c-100 left the window: the refused slot of 8 is still due and goes out inside its slot; 9 is the first
+// refused, so the next walk starts at 9), c+1000: {9,10,2,3,4,5,6,7}; never more than 32 in total or 4 per member in
+// any (t-1000, t]; without the total cap 36. (b) The per-member cap on DIRECT: member 2 introduced at c with the path probe
 // timer firing at c - 100 + 250k (member 3, port 0, set the timer going); slots c, +250, +500 answered (DIRECT at
 // c + 500); the path probe at c + 650 goes (c, 250, 500 in (c-350, c+650]: 3), at c + 900 it is refused (c, 250, 500,
 // 650 in (c-100, c+900]: 4), at c + 1150 it goes (250, 500, 650: 3). Wrong versions: either cap removed; a refused
@@ -1652,9 +1655,9 @@ void Caps() {
     add({10}, 400);
     add({2, 3, 4, 5, 6, 7, 8, 9}, 500);
     add({10}, 650);
-    add({2, 3, 4, 5}, 750);
-    add({6}, 900);
-    add({2, 3, 4, 5, 6, 7, 8, 9}, 1000);
+    add({4, 5, 6, 7}, 750);
+    add({8}, 900);
+    add({9, 10, 2, 3, 4, 5, 6, 7}, 1000);
     std::sort(want.begin(), want.end());
     const size_t total_most = max_window(total);
     std::printf("  caps (a): %zu direct probes, most in a window %zu in total and %zu per member; refused wakes %u\n",
@@ -1818,6 +1821,110 @@ void DirectLocks() {
   g_log_checks.push_back({log, {54321, r.fake.u.port, p2.u.port, p3.u.port, p9.u.port}, "direct locks"});
 }
 
+// Fix round 1 (review1 I1, I2; ruling P6-R23): the total cap with members on DIRECT. Eight members (`first`) are
+// introduced at c and answer every direct probe at the clock value it was sent at, so all eight switch at c + 500;
+// from c + 750 their 250 ms path probes alone fill the total cap (8 per fire, 4 fires in any (t-1000, t]: 32). The
+// joiners are introduced at c + 2100 (a wake that is not a timer fire; the window then holds the fires c+1250..c+2000:
+// 32, so their slot 0 is refused and stays due). The clock then steps by 250 ms (every step a timer fire) to c + 12000.
+// Model of exactly this drive: np_runs/ro/t24b/rot_test_model.py (rotation per P6-R23: each fire's walk starts at the
+// first member the total cap refused at the previous fire, else one further). Asserted: (a) no (t-1000, t] holds more
+// than 32 direct probes, and the cap did refuse (direct_cap_refused > 0); (b) from c + 4000 to c + 12000 every member
+// has a direct probe in every 1000 ms window, and nothing fell back; (c) every joiner switched (its line, and the
+// switch count). Wrong versions: the fixed ascending order (S1, S3: the high-numbered joiners are visited last and
+// refused at every fire, never DIRECT; S2: joiner 2 is visited first and member 27, last, is refused at every fire and
+// falls back at c + 3500); the total cap skipped at the DIRECT site (36 or more in a window).
+void CapRotation() {
+  const auto scenario = [](const char* label, const std::vector<uint32_t>& first, const std::vector<uint32_t>& joiners,
+                           uint8_t tok_byte) {
+    Lines* log = OwnLog();
+    Rig r;
+    std::map<uint32_t, std::unique_ptr<Fake>> peers;
+    bool open = true;
+    for (uint32_t n : first) open = (peers[n] = std::make_unique<Fake>())->u.Open() && open;
+    for (uint32_t n : joiners) open = (peers[n] = std::make_unique<Fake>())->u.Open() && open;
+    CHECK(open && r.Up(true, false, log));
+    const wire::Token tok = Tok(tok_byte);
+    const uint32_t c = 1400000, end = c + 12000;
+    std::vector<std::pair<uint32_t, Endpoint>> ms = {{kMe, r.Ep()}};
+    for (uint32_t n : first) ms.push_back({n, peers[n]->u.Ep()});
+    std::vector<std::pair<uint32_t, uint32_t>> sends;  // (member, t)
+    uint32_t answered = 0;
+    // every direct probe that reached a peer is answered (the clock has not moved since it was sent)
+    const auto answer_all = [&] {
+      for (int quiet = 0; quiet < 2;) {
+        bool any = false;
+        for (auto& [n, p] : peers)
+          while (auto d = p->u.Recv(0)) {
+            auto x = wire::DecodeDirect(*d);
+            if (!x || x->chan != 1 || x->to != n || x->from != kMe || x->payload.size() != 8) continue;
+            sends.push_back({n, Le32(x->payload, 4)});
+            p->u.Send(r.car.port(), DirectB(tok, n, kMe, 2, x->payload));
+            ++answered;
+            any = true;
+          }
+        quiet = any ? 0 : quiet + 1;
+        if (!any) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      W([&] { return r.car.counters().direct_answers == answered; });
+    };
+    r.clock = c;
+    r.car.SetRoom(RoomEp(tok, ms));
+    for (uint32_t t = c; t <= end; t += 250) {
+      if (t == c + 2250) {  // the joiners, at c + 2100
+        for (uint32_t n : joiners) ms.push_back({n, peers[n]->u.Ep()});
+        r.clock = c + 2100;
+        r.car.SetRoom(RoomEp(tok, ms));
+        r.Set(c + 2100);
+        answer_all();
+      }
+      r.Set(t);
+      answer_all();
+    }
+    const CarrierCounters k = r.car.counters();
+    std::vector<uint32_t> all;
+    for (const auto& s : sends) all.push_back(s.second);
+    size_t most = 0;
+    for (uint32_t t : all) {
+      size_t n = 0;
+      for (uint32_t s : all) n += (s <= t && t - s < 1000) ? 1 : 0;
+      most = std::max(most, n);
+    }
+    std::vector<uint32_t> holes;
+    for (const auto& [n, p] : peers) {
+      std::vector<uint32_t> pts = {c + 4000};
+      for (const auto& s : sends)
+        if (s.first == n && s.second >= c + 4000) pts.push_back(s.second);
+      std::sort(pts.begin(), pts.end());
+      pts.push_back(end);
+      for (size_t i = 1; i < pts.size(); ++i)
+        if (pts[i] - pts[i - 1] >= 1000) {
+          holes.push_back(n);
+          break;
+        }
+    }
+    int joiner_lines = 0;
+    for (uint32_t n : joiners) joiner_lines += Count(log, "carrier: path " + std::to_string(n) + " direct (3 answers)");
+    std::printf("  cap rotation %s: %zu direct probes, most in a window %zu, refused wakes %u, switches %u, fall-backs "
+                "%u, members with a 1000 ms hole:", label, all.size(), most, k.direct_cap_refused, k.switches,
+                k.fall_backs);
+    for (uint32_t n : holes) std::printf(" %u", n);
+    std::printf("\n");
+    CHECK(most <= 32);                                                                  // (a)
+    CHECK(k.direct_cap_refused > 0);                                                    // (a) the cap was exercised
+    CHECK(holes.empty());                                                               // (b)
+    CHECK(k.fall_backs == 0);                                                           // (b)
+    CHECK(k.switches == first.size() + joiners.size());                                 // (c)
+    CHECK(joiner_lines == int(joiners.size()));                                         // (c)
+    r.car.Stop();
+    std::vector<uint16_t> ports = {54321, r.fake.u.port};
+    for (auto& [n, p] : peers) ports.push_back(p->u.port);
+    g_log_checks.push_back({log, ports, label});
+  };
+  scenario("S1 8 + joiner 11", {2, 3, 4, 5, 6, 7, 8, 9}, {11}, 0x9C);
+  scenario("S2 8 (20-27) + joiner 2", {20, 21, 22, 23, 24, 25, 26, 27}, {2}, 0x9D);
+  scenario("S3 8 + 7 joiners", {2, 3, 4, 5, 6, 7, 8, 9}, {10, 11, 12, 13, 14, 15, 16}, 0x9E);
+}
+
 // Test 11 (F13): every direct test carrier's own log, grepped on its own: no dotted address, and none of the ports of
 // its fake server, of HELLO_OK (54321) or of any OTHER member's endpoint (its own start line names its own port).
 void DirectLogs() {
@@ -1841,7 +1948,7 @@ void DirectLogs() {
       std::printf("  %s: %zu lines, started %d\n", lc.label.c_str(), lines.size(), started);
     CHECK(started && addr == 0 && port == 0);
   }
-  CHECK(g_log_checks.size() == 12);
+  CHECK(g_log_checks.size() == 15);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1941,6 +2048,7 @@ int main() {
   Caps();
   RepeatedMembers();
   DirectLocks();
+  CapRotation();
   DirectLogs();
   // a session whose fake port is known, for the grep (the HELLO_OK port 54321 is in every Rig's answers)
   std::vector<uint16_t> ports = {54321};

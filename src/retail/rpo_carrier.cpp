@@ -114,6 +114,7 @@ struct Carrier::Impl {
   uint32_t probe_at = 0;
   bool probe_ever = false;
   uint32_t probe_id = 0;
+  uint32_t walk_from = 0;  // P6-R23: the member number each wake's walk starts at (the next present one, wrapping)
   uint32_t ping_line_at = 0;  // the room's last "ping <n> ..." lines (or its start)
   struct HeldRelay {
     uint32_t at;
@@ -564,7 +565,24 @@ void Carrier::Impl::OnTick() {
       // both caps allow it (a refusal leaves the slot due)
       const bool path_probe = !probe_ever || uint32_t(now - probe_at) >= kProbeEveryMs;
       TotalNow(now);
-      for (auto& [n, m] : members) {
+      // Fix round 1 (ruling P6-R23): the walk starts at member walk_from (or the next number after it, wrapping) so the
+      // total cap's refusals do not always land on the same members. On a path-probe fire, the next walk starts at the
+      // first member the total cap refused, else one further than this walk's start.
+      auto first = members.lower_bound(walk_from);
+      if (first == members.end()) first = members.begin();
+      bool refused_any = false;
+      uint32_t refused_first = 0;
+      auto it = first;
+      for (size_t visit = 0; visit < members.size(); ++visit, it = (std::next(it) == members.end() ? members.begin()
+                                                                                                   : std::next(it))) {
+        const uint32_t n = it->first;
+        Member& m = it->second;
+        const auto note_total_refusal = [&] {
+          if (path_probe && !refused_any && !total_cap.Allow(now)) {
+            refused_any = true;
+            refused_first = n;
+          }
+        };
         MemberNow(m, now);
         const uint32_t fall_backs = m.path.FallBacks();
         m.path.OnTick(now);
@@ -578,6 +596,7 @@ void Carrier::Impl::OnTick() {
               SendDirectProbe(n, m, now, &s);
             } else {
               ++c.direct_cap_refused;
+              note_total_refusal();
             }
           } else {
             Bytes payload;
@@ -593,12 +612,15 @@ void Carrier::Impl::OnTick() {
             m.path.OnDirectProbeSent(now);
           } else {
             ++c.direct_cap_refused;
+            note_total_refusal();
           }
         }
       }
       if (path_probe) {
         probe_at = now;
         probe_ever = true;
+        auto after = std::next(first);
+        walk_from = refused_any ? refused_first : (after == members.end() ? members.begin() : after)->first;
       }
     }
     if (room && uint32_t(now - ping_line_at) >= kPingLineEveryMs) {  // F13: both medians per member every 10 s
