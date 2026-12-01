@@ -628,10 +628,17 @@ void Carrier::Impl::OnTick() {
       }
     }
     if (room && uint32_t(now - ping_line_at) >= kPingLineEveryMs) {  // F13: both medians per member every 10 s
-      for (const auto& [n, m] : members)
+      for (const auto& [n, m] : members) {
         lines.push_back("ping " + std::to_string(n) + " relay " + MsText(m.relay_rtt.Median(PingTable::kMinAnswers)) +
                         " direct " + MsText(m.direct_rtt.Median(PingTable::kMinAnswers)) + " using " +
                         (m.path.Current() == Path::kDirect ? "direct" : "relay"));
+        // Task 26 (P6-R24, rulings P6-R30 and P6-R33): the room-end line's counters so far, on a line of their own (a
+        // game closed inside a room writes no room-end line; the ping line's readers are unchanged)
+        lines.push_back("totals " + std::to_string(n) + ": switches " + std::to_string(m.path.Switches()) +
+                        " fall-backs " + std::to_string(m.path.FallBacks()) + " probes " + std::to_string(m.probes) +
+                        " answers " + std::to_string(m.answers) + " sent " + std::to_string(m.sent) + " received " +
+                        std::to_string(m.received));
+      }
       ping_line_at = now;
     }
     ExpireLocked(now);

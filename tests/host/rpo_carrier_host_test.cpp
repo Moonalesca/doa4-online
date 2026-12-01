@@ -1574,6 +1574,18 @@ void PingPerPath() {
   r.Set(t0 + 10000);
   CHECK(W([&] { return Count(log, "carrier: ping 2 relay 60 direct none using relay") == 1; }));
   const uint32_t probes = r.car.counters().direct_probes_sent;
+  // Task 26 (P6-R24, P6-R33): right after the ping line, the room-end counters so far on a line of their own. Direct
+  // probes to 2: the slots t0, +250, +500 (3), the re-anchored slot at the fall-back t0 + 2000 (1), the slot due at the
+  // t0 + 10000 wake (8000 into the re-anchored 10 s of 250 ms slots: 1) = 5; answers 3; no game datagrams.
+  {
+    const std::string totals = "carrier: totals 2: switches 1 fall-backs 1 probes 5 answers 3 sent 0 received 0";
+    CHECK(probes == 5 && W([&] { return Count(log, totals) == 1; }));
+    const std::vector<std::string> all = log->All();
+    size_t ping_at = all.size();
+    for (size_t i = 0; i < all.size(); ++i)
+      if (all[i] == "carrier: ping 2 relay 60 direct none using relay") ping_at = i;
+    CHECK(ping_at + 1 < all.size() && all[ping_at + 1] == totals);
+  }
   r.car.ClearRoom();
   r.Set(t0 + 10010);
   CHECK(Count(log, "carrier: direct 2: switches 1 fall-backs 1 probes " + std::to_string(probes) +
@@ -1633,6 +1645,39 @@ void FallBackForgetsProbes() {
   CHECK(r.car.counters().switches == 2 && r.car.counters().direct_answers == before.direct_answers + 3);
   CHECK(r.car.PingMs(2, Path::kDirect) == std::optional<uint32_t>(0) && r.car.PingMs(2) == std::optional<uint32_t>(0));
   CHECK(W([&] { return Count(log, "carrier: path 2 direct (3 answers)") == 2; }));
+  // Task 26 (P6-R24, P6-R33), a fixture where every counter differs: 3 game datagrams out (DIRECT) and 4 in, then each
+  // 250 ms path probe on DIRECT (t0 + 2750 .. t0 + 9750, 29) answered at once (no second fall-back: L stays within
+  // 250 of now). At t0 + 10000 (10000 since SetRoom) the probe of that wake (30th) goes before the ping lines. Totals:
+  // switches 2, fall-backs 1, probes 3 + 5 (t0 + 750 .. +1750) + 3 (t0 + 2000 .. +2500) + 30 = 41, answers 3 + 3 + 29 =
+  // 35, sent 3, received 4.
+  for (uint8_t k = 0; k < 3; ++k) CHECK(r.car.SendFromGame(2, Bytes{0x60, k}));
+  for (uint8_t k = 0; k < 4; ++k) peer.u.Send(r.car.port(), DirectB(tok, 2, kMe, 0, Bytes{0x70, k}));
+  CHECK(W([&] { return r.car.counters().direct_received == before.direct_received + 4; }));
+  {
+    Bytes d;
+    uint32_t from = 0;
+    while (r.car.RecvForGame(&d, &from)) {
+    }
+  }
+  for (uint32_t t = t0 + 2750; t <= t0 + 9750; t += 250) {
+    r.Set(t);
+    auto p = TakeProbe(peer, tok, 2, t);
+    CHECK(p && Answer(r, peer, tok, 2, *p));
+  }
+  CHECK(Count(log, "carrier: totals 2: switches 2 fall-backs 1 probes 40 answers 35 sent 3 received 4") == 0);
+  r.Set(t0 + 10000);
+  const std::string totals = "carrier: totals 2: switches 2 fall-backs 1 probes 41 answers 35 sent 3 received 4";
+  CHECK(W([&] { return Count(log, totals) == 1; }));
+  {
+    const std::vector<std::string> all = log->All();
+    size_t ping_at = all.size();
+    for (size_t i = 0; i < all.size(); ++i)
+      if (all[i].rfind("carrier: ping 2 relay ", 0) == 0) ping_at = i;
+    CHECK(ping_at + 1 < all.size() && all[ping_at + 1] == totals);
+    CHECK(CountPrefix(log, "carrier: ping 2 ") == 1 && CountPrefix(log, "carrier: totals ") == 1);
+  }
+  CHECK(r.car.counters().fall_backs == 1 && r.car.counters().direct_probes_sent == 41 &&
+        r.car.counters().direct_answers == 35);
   r.car.Stop();
   g_log_checks.push_back({log, {54321, r.fake.u.port, peer.u.port}, "fall-back forgets probes"});
 }
