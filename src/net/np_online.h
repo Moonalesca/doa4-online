@@ -160,7 +160,7 @@ inline constexpr uint32_t kLeaveKeepMs = 10000;
 // joiner's refusal of a host's Start there (Providers::retail_room); the user's wording, byte for byte. The Online tab's
 // note (online_view::kRetailRoomText) is this string.
 inline constexpr const char* kRetailRoomText =
-    "Please exit the Online Lobby match if you'd like to Host or Join a Private unranked match via Lobby Code";
+    "Please exit the Online Lobby match if you'd like to Host or Join a Private match via Lobby Code";
 
 struct Providers {
   std::function<uint64_t()> build;  // np::BuildIdValue() (0 = unreadable: Judge refuses it); a function, so the

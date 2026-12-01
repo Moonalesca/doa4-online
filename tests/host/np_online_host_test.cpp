@@ -4375,7 +4375,7 @@ static void TestRetailRoomGate() {
   if (!Group("retail room gate: Host, Join and Start refused inside a DOA ONLINE room (release Task 3)")) return;
   const std::string kText = online::kRetailRoomText;
   CHECK(kText ==
-        "Please exit the Online Lobby match if you'd like to Host or Join a Private unranked match via Lobby Code");
+        "Please exit the Online Lobby match if you'd like to Host or Join a Private match via Lobby Code");
   const auto refused = [&](Side& s, const char* action) {
     return s.log.Count(std::string("[doa4][NET] ") + action + " refused: " + kText);
   };

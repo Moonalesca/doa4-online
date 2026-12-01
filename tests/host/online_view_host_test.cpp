@@ -1264,7 +1264,7 @@ static void TestRpoLineKeepsLobbyControls() {
 // Release plan Task 3 (D3): the user's note, byte for byte, is the lobby's own text (one string for both runners).
 static void TestRetailRoomText() {
   CHECK_EQ(std::string(kRetailRoomText),
-           "Please exit the Online Lobby match if you'd like to Host or Join a Private unranked match via Lobby Code");
+           "Please exit the Online Lobby match if you'd like to Host or Join a Private match via Lobby Code");
   CHECK_EQ(std::string(doa4::np::online::kRetailRoomText), std::string(kRetailRoomText));
 }
 
