@@ -45,8 +45,9 @@ the exe with an argument list, minimized without activation (np_run.hidden_start
 The local server (real online Task 18, rulings R177-R192): with --server-run-dir D (a folder with a path element named
 np_runs, outside this checkout; with --rp online or without --rp) the driver runs `<python> -I SERVER_TOOL start
 --run-dir D --build m1-dev [--debug-delay-ms N]` (tools/rpo_server.py, hidden, waited for, its output in NAME_server.txt;
---server-build ID, release plan Task 2, puts ID in place of m1-dev: a pair of a release-option exe, whose build id is
-DOA4_NETPLAY_VERSION, gives that version; ID is letters, digits, '.', '_' and '-', not starting with '-')
+--server-build ID, release plan Task 2, with --rp online only, puts ID in place of m1-dev: a pair of a release-option
+exe, whose build id is DOA4_NETPLAY_VERSION, gives that version; ID is letters, digits, '.', '_' and '-', not starting
+with '-')
 after every refusal and before the first launch; a start that fails, or after which D/server.pub is not 64 hex digits,
 refuses the run (and runs `stop` when D/server.pid names a server that start launched, server_ours). Under --rp online
 each copy then gets DOA4_RPO_SERVER=127.0.0.1:7400, DOA4_RPO_KEY=<the key in D/server.pub> and DOA4_RPO_ALLOW_PRIVATE=1 instead of the caller's DOA4_RPO_* values, and with --block-direct-copy N (Phase 6 Task 24b) copy N alone also DOA4_RPO_BLOCK_DIRECT=1. The server it starts is a
@@ -941,6 +942,10 @@ def text_problems(a):
             p.append("--server-build works only with --server-run-dir")
     else:
         # release plan Task 2 (audit S1): passed as one argv value to rpo_server.py --build (append), so never an option
+        # Task 2 review Important 1: without --rp the copies get no DOA4_RP, so a release-option exe would start online
+        # against its built-in server (the droplet), not the local server that serves the id
+        if server_build is not None and a.rp != "online":
+            p.append(f"--server-build works only with --rp online (not {'--rp ' + a.rp if a.rp else 'without --rp'})")
         if server_build is not None and not SERVER_BUILD_RE.fullmatch(server_build):
             p.append(f"--server-build {server_build!r} is not a build id (letters, digits, '.', '_' and '-', not starting "
                      "with '-')")
@@ -2417,7 +2422,7 @@ def build_parser():
                     help=f"release plan Task 2: the build id the local server serves (its start's --build; default "
                          f"{SERVER_BUILD}, the dev and test builds' kBuildId); a pair of a release-option exe gives its "
                          "DOA4_NETPLAY_VERSION, e.g. 0.3.9 (letters, digits, '.', '_' and '-', not starting with '-'; needs "
-                         "--server-run-dir)")
+                         "--server-run-dir and --rp online: without --rp a release-option exe would go to its built-in server)")
     ap.add_argument("--server-counts-wait", type=float,
                     help=f"seconds to wait after the copies for a new counts line in the server's log (default "
                          f"{SERVER_COUNTS_WAIT:g}; needs --server-run-dir)")

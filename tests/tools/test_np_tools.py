@@ -7609,11 +7609,16 @@ def test_rp_pair_server_norp(root):
 
 def test_rp_pair_server_build(root):
     # release plan Task 2 (i): --server-build ID is passed to the server's start as --build ID (a local-server pair of a
-    # release-option exe, whose build id is the version); without it the start keeps --build m1-dev (test_rp_pair_server_env)
-    (code, out, runs), d = rp_srv_run(root, "sb", "both quit\n", "--server-build", "0.3.9", "--server-delay-ms", "3000",
-                                      "--server-counts-wait", "10")
+    # release-option exe, whose build id is the version); without it the start keeps --build m1-dev (test_rp_pair_server_env).
+    # With --rp online (review Important 1), so the copies are pointed at the local server
+    (code, out, runs), d = rp_srv_run(root, "sb", "both quit\n", "--rp", "online", "--server-build", "0.3.9",
+                                      "--server-delay-ms", "3000", "--server-counts-wait", "10")
     v = rp_verdict(runs, "sb")
     check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair --server-build: the run is ok: exit {code}\n{v}\n{out}")
+    for n in (1, 2):
+        rep = rp_report(runs, "sb", n)
+        check(rep.get("env DOA4_RP") == "online" and rep.get("env DOA4_RPO_SERVER") == "127.0.0.1:7400",
+              f"rp_pair --server-build: copy {n} runs online against the local server: {rep}")
     calls, children = rp_srv_calls(d)
     check([c[0] for c in calls] == ["start", "stop"] and calls[0][1][2:] == ["--build", "0.3.9", "--debug-delay-ms", "3000"],
           f"rp_pair --server-build 0.3.9: start --run-dir D --build 0.3.9 --debug-delay-ms 3000, then stop: {calls}")
@@ -7637,16 +7642,21 @@ def test_rp_pair_server_refusals(root):
          "--block-direct-copy '3' is not a copy that runs (1 or 2; 1 with --solo)"),
         ("sbs", "1 quit\n", ("--server-run-dir", d, "--rp", "online", "--solo", "--block-direct-copy", "2"),
          "--block-direct-copy '2' is not a copy that runs (1 or 2; 1 with --solo)"),
-        # release plan Task 2 (audit S1): --server-build needs --server-run-dir, and is a build id the server's argv takes
-        ("sbn", "both quit\n", ("--server-build", "0.3.9"), "--server-build works only with --server-run-dir"),
-        ("sbe", "both quit\n", ("--server-run-dir", d, "--server-build", ""),
+        # release plan Task 2 (audit S1): --server-build needs --server-run-dir, and is a build id the server's argv takes;
+        # each row but sbr passes --rp online, so only the rule it names refuses it
+        ("sbn", "both quit\n", ("--rp", "online", "--server-build", "0.3.9"), "--server-build works only with --server-run-dir"),
+        # Task 2 review Important 1: without --rp the copies get no DOA4_RP, and a release-option exe then starts online
+        # against its built-in server (the droplet), not the local one: --server-build needs --rp online
+        ("sbr", "both quit\n", ("--server-run-dir", d, "--server-build", "0.3.9"),
+         "--server-build works only with --rp online (not without --rp)"),
+        ("sbe", "both quit\n", ("--server-run-dir", d, "--rp", "online", "--server-build", ""),
          "--server-build '' is not a build id (letters, digits, '.', '_' and '-', not starting with '-')"),
-        ("sbh", "both quit\n", ("--server-run-dir", d, "--server-build=-0.3.9"),
+        ("sbh", "both quit\n", ("--server-run-dir", d, "--rp", "online", "--server-build=-0.3.9"),
          "--server-build '-0.3.9' is not a build id (letters, digits, '.', '_' and '-', not starting with '-')"),
-        ("sbc", "both quit\n", ("--server-run-dir", d, "--server-build", "0.3.9 x"),
+        ("sbc", "both quit\n", ("--server-run-dir", d, "--rp", "online", "--server-build", "0.3.9 x"),
          "--server-build '0.3.9 x' is not a build id (letters, digits, '.', '_' and '-', not starting with '-')"),
         # a trailing line break: refused by a whole-string match, passed by a match anchored with $ (which allows one)
-        ("sbl", "both quit\n", ("--server-run-dir", d, "--server-build", "0.3.9\n"),
+        ("sbl", "both quit\n", ("--server-run-dir", d, "--rp", "online", "--server-build", "0.3.9\n"),
          "--server-build '0.3.9\\n' is not a build id (letters, digits, '.', '_' and '-', not starting with '-')"),
         ("sstep", "1 quit\nserver stop\n", ("--solo",), "line 2: a server stop step needs --server-run-dir"),
         ("spar", "server start\n1 quit\n", ("--solo", "--server-run-dir", d), "line 1: a server step is 'server stop' and nothing else"),

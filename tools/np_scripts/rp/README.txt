@@ -74,8 +74,10 @@ named exactly np_runs, as the server's own debug-delay check wants, server/inter
 after the copies:
   - after every refusal and after the run folders are made, before the first launch:
     "<python> -I tools/rpo_server.py start --run-dir D --build m1-dev" (m1-dev is the dev and test builds' build id,
-    kBuildId in src/retail/rpo_config.h; --server-build ID, needing --server-run-dir, puts ID in its place: a pair of a
-    release-option exe, DOA4_RPO_RELEASE, whose kBuildId is DOA4_NETPLAY_VERSION, gives e.g. --server-build 0.3.9; ID is
+    kBuildId in src/retail/rpo_config.h; --server-build ID, needing --server-run-dir and --rp online (without --rp the
+    copies get no DOA4_RP, and a release-option exe would start online against its built-in server), puts ID in its
+    place: a pair of a release-option exe, DOA4_RPO_RELEASE, whose kBuildId is DOA4_NETPLAY_VERSION, gives e.g.
+    --server-build 0.3.9; ID is
     letters, digits, '.', '_' and '-', not starting with '-', release plan Task 2; the real server likewise serves only
     the ids in its settings' builds list: each release adds its id there BEFORE its tag is pushed, and earlier ids stay
     until the user retires one), with "--debug-delay-ms N" when --server-delay-ms N (a whole number of 0 or more) is
