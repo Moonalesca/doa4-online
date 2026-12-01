@@ -659,24 +659,24 @@ static void TestResultLines() {
     r.asset = "DOA2U-importer-abcdef012345.zip";
     r.cause = doa4::doa2u_importer::FailCause::kNetwork;
     CHECK_LINES(ResultLinesFor(r, ud),
-                Lines{"The DOA2U importer could not be downloaded (HTTP 500). Check your connection, then press Back "
-                      "and Import again. Or download DOA2U-importer-abcdef012345.zip from the release page, delete the "
-                      "old doa2u folder beside dead_or_alive_4.exe if there is one, and unzip the file so that the "
+                Lines{"The DOA2U importer could not be downloaded (HTTP 500). Check your connection, then start the "
+                      "DOA2U import again. Or download DOA2U-importer-abcdef012345.zip from the release page, delete "
+                      "the old doa2u folder beside dead_or_alive_4.exe if there is one, and unzip the file so that the "
                       "doa2u folder sits beside dead_or_alive_4.exe."});
     // text fix T1: a kDownloadFailed Result without a class (none is built outside GetImporter today) gets the
     // unexpected class's advice
     r.cause = doa4::doa2u_importer::FailCause::kNone;
     CHECK_LINES(ResultLinesFor(r, ud),
-                Lines{"The DOA2U importer could not be downloaded (HTTP 500). Press Back and Import again. If it fails "
-                      "again, download DOA2U-importer-abcdef012345.zip from the release page, delete the old doa2u "
-                      "folder beside dead_or_alive_4.exe if there is one, and unzip the file so that the doa2u folder "
-                      "sits beside dead_or_alive_4.exe."});
+                Lines{"The DOA2U importer could not be downloaded (HTTP 500). Start the DOA2U import again. If it "
+                      "fails again, download DOA2U-importer-abcdef012345.zip from the release page, delete the old "
+                      "doa2u folder beside dead_or_alive_4.exe if there is one, and unzip the file so that the doa2u "
+                      "folder sits beside dead_or_alive_4.exe."});
     r.cause = doa4::doa2u_importer::FailCause::kPathTooLong;  // an unpack cause on a download failure: the same
     CHECK_LINES(ResultLinesFor(r, ud),
-                Lines{"The DOA2U importer could not be downloaded (HTTP 500). Press Back and Import again. If it fails "
-                      "again, download DOA2U-importer-abcdef012345.zip from the release page, delete the old doa2u "
-                      "folder beside dead_or_alive_4.exe if there is one, and unzip the file so that the doa2u folder "
-                      "sits beside dead_or_alive_4.exe."});
+                Lines{"The DOA2U importer could not be downloaded (HTTP 500). Start the DOA2U import again. If it "
+                      "fails again, download DOA2U-importer-abcdef012345.zip from the release page, delete the old "
+                      "doa2u folder beside dead_or_alive_4.exe if there is one, and unzip the file so that the doa2u "
+                      "folder sits beside dead_or_alive_4.exe."});
     r.cause = doa4::doa2u_importer::FailCause::kNone;
     r.outcome = Outcome::kUnpackFailed;
     r.detail = "doa2u/engine/x.dll: a link";
@@ -2281,37 +2281,36 @@ static void TestDownloadFlow() {
   const dl::Pin pin = TestPin();
   const FailCase fails[] = {
       {"download_failed_network", GetOutcome::kDownloadFailed, FC::kNetwork, "HTTP 500", Outcome::kDownloadFailed,
-       Lines{"The DOA2U importer could not be downloaded (HTTP 500). Check your connection, then press Back and Import "
-             "again. Or download DOA2U-importer-0123456789ab.zip from the release page, delete the old doa2u folder "
-             "beside dead_or_alive_4.exe if there is one, and unzip the file so that the doa2u folder sits beside "
-             "dead_or_alive_4.exe."}},
+       Lines{"The DOA2U importer could not be downloaded (HTTP 500). Check your connection, then start the DOA2U "
+             "import again. Or download DOA2U-importer-0123456789ab.zip from the release page, delete the old doa2u "
+             "folder beside dead_or_alive_4.exe if there is one, and unzip the file so that the doa2u folder sits "
+             "beside dead_or_alive_4.exe."}},
       {"download_failed_damaged", GetOutcome::kDownloadFailed, FC::kNetwork, "the download was damaged",
        Outcome::kDownloadFailed,
        Lines{"The DOA2U importer could not be downloaded (the download was damaged). Check your connection, then "
-             "press Back and Import again. Or download DOA2U-importer-0123456789ab.zip from the release page, delete "
-             "the old doa2u folder beside dead_or_alive_4.exe if there is one, and unzip the file so that the doa2u "
-             "folder sits beside dead_or_alive_4.exe."}},
+             "start the DOA2U import again. Or download DOA2U-importer-0123456789ab.zip from the release page, "
+             "delete the old doa2u folder beside dead_or_alive_4.exe if there is one, and unzip the file so that the "
+             "doa2u folder sits beside dead_or_alive_4.exe."}},
       {"download_failed_404", GetOutcome::kDownloadFailed, FC::kNoFileYet, "this release has no importer file yet",
        Outcome::kDownloadFailed,
-       Lines{"The DOA2U importer could not be downloaded (this release has no importer file yet). Try again later: "
-             "press Back, then Import."}},
+       Lines{"The DOA2U importer could not be downloaded (this release has no importer file yet). Try again later."}},
       {"download_failed_not_written", GetOutcome::kDownloadFailed, FC::kNotWritten,
        "the download could not be written", Outcome::kDownloadFailed,
        Lines{"The DOA2U importer could not be downloaded (the download could not be written). Check that the game "
-             "folder's drive has free space and that the folder is not read-only, then press Back and Import "
+             "folder's drive has free space and that the folder is not read-only, then start the DOA2U import "
              "again."}},
       {"download_failed_other_copy", GetOutcome::kDownloadFailed, FC::kOtherCopy,
        "another copy of the game is downloading the importer", Outcome::kDownloadFailed,
        Lines{"The DOA2U importer could not be downloaded (another copy of the game is downloading the importer). Wait "
-             "until the other copy of the game has finished, then press Back and Import again."}},
+             "until the other copy of the game has finished, then start the DOA2U import again."}},
       {"download_failed_unexpected", GetOutcome::kDownloadFailed, FC::kUnexpected, "an unexpected error",
        Outcome::kDownloadFailed,
-       Lines{"The DOA2U importer could not be downloaded (an unexpected error). Press Back and Import again. If it "
+       Lines{"The DOA2U importer could not be downloaded (an unexpected error). Start the DOA2U import again. If it "
              "fails again, download DOA2U-importer-0123456789ab.zip from the release page, delete the old doa2u "
              "folder beside dead_or_alive_4.exe if there is one, and unzip the file so that the doa2u folder sits "
              "beside dead_or_alive_4.exe."}},
       {"download_failed_no_detail", GetOutcome::kDownloadFailed, FC::kNone, "", Outcome::kDownloadFailed,
-       Lines{"The DOA2U importer could not be downloaded. Press Back and Import again. If it fails again, download "
+       Lines{"The DOA2U importer could not be downloaded. Start the DOA2U import again. If it fails again, download "
              "DOA2U-importer-0123456789ab.zip from the release page, delete the old doa2u folder beside "
              "dead_or_alive_4.exe if there is one, and unzip the file so that the doa2u folder sits beside "
              "dead_or_alive_4.exe."}},

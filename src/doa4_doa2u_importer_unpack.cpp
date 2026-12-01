@@ -100,12 +100,16 @@ UnpackResult NotWritten(const std::string& name, const fs::path& out_path, bool 
 #ifdef _WIN32
   const std::wstring& text = out_path.native();
   const bool prefixed = text.size() >= 4 && text[0] == L'\\' && text[1] == L'\\' && text[2] == L'?' && text[3] == L'\\';
-  const bool too_long =
-      text.size() >= kMaxPath || (folder_failed && out_path.parent_path().native().size() >= kMaxFolderPath);
-  if (!prefixed && too_long) {
+  const size_t folder_length = out_path.parent_path().native().size();
+  const bool file_too_long = text.size() >= kMaxPath;
+  const bool folder_too_long = folder_failed && folder_length >= kMaxFolderPath;
+  if (!prefixed && (file_too_long || folder_too_long)) {
+    // review M4: the log names the length that decided (the file's, else its folder's)
+    const std::string length = file_too_long ? "the path is " + std::to_string(text.size()) + " characters"
+                                             : "its folder is " + std::to_string(folder_length) + " characters";
     UnpackResult r{UnpackResult::Outcome::kRefused, "the game folder's path is too long",
-                   std::move(log) + "; the path is " + std::to_string(text.size()) +
-                       " characters, too long for Windows without long-path support (a file path must stay under " +
+                   std::move(log) + "; " + length +
+                       ", too long for Windows without long-path support (a file path must stay under " +
                        std::to_string(kMaxPath) + ", its folder under " + std::to_string(kMaxFolderPath) + ")"};
     r.cause = FailCause::kPathTooLong;
     return r;

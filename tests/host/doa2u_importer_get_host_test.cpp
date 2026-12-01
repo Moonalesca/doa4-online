@@ -1074,7 +1074,7 @@ static void TestGetEachFailure() {
       {"fail no answer", [](Fakes& f) { f.get.connect_error = "no answer (12007)"; }, Outcome::kDownloadFailed,
        C::kNetwork, "no answer (12007)"},
       {"fail GET error with no text", [](Fakes& f) { f.get.fail_without_text = true; }, Outcome::kDownloadFailed,
-       C::kUnexpected, "an unexpected error"},
+       C::kUnexpected, "an unexpected error", "the GET failed without an error text: https://"},  // review M6
       {"fail short body", [](Fakes& f) { f.get.body = ZipBytes().substr(0, kZipBytes - 10); },
        Outcome::kDownloadFailed, C::kNetwork, "the download was damaged"},
       {"fail ended early",
@@ -1306,6 +1306,24 @@ static void TestUnreachedRefusals() {
     CHECK(f.get.calls == 0 && f.unpack.calls == 0);
     CHECK(!Exists(fs::current_path() / rel));  // nothing made in the current folder
   }
+  // Review M1: the outer catch is reachable. A lone UTF-16 surrogate in the game folder's name makes FolderLock's
+  // LockName throw (Utf8 of the folder's identity), before the steps: class unexpected, nothing requested.
+  Row("refuse outer catch lone surrogate");
+  {
+    const fs::path bad = fs::temp_directory_path() / (std::wstring(L"d2dl_get_lone_surrogate_") + wchar_t(0xD800));
+    Fakes f;
+    const GetRun run = RunGet(bad, f);
+    if (run.r.outcome != Outcome::kDownloadFailed || run.r.cause != FailCause::kUnexpected) {
+      std::printf("  outcome %s, cause %s, detail \"%s\", log \"%s\"\n", OutcomeName(run.r.outcome),
+                  CauseName(run.r.cause), run.r.detail.c_str(), run.r.log.c_str());
+    }
+    CHECK(run.r.outcome == Outcome::kDownloadFailed);
+    CHECK_EQ_STR(run.r.detail, "an unexpected error");
+    CHECK_EQ_STR(CauseName(run.r.cause), "kUnexpected");
+    CHECK(run.r.log.rfind("exception: ", 0) == 0);  // the outer catch's log, not a step's
+    CHECK(f.get.calls == 0 && f.unpack.calls == 0);
+    CHECK(!Exists(bad));  // nothing made
+  }
   Row("refuse part not creatable");  // a FOLDER named <name>.part
   {
     const fs::path exe = NewExe("partdir");
@@ -1437,8 +1455,8 @@ static void TestGetAlreadyCurrent() {
 }
 
 // Final review Minor 5: CreateMutexW returns NULL (forced here: an event already holds the lock's name, so the call
-// fails with ERROR_INVALID_HANDLE). The refusal stays kLockRefused for the player, touches nothing, and its log names
-// the system error instead of reading as "held".
+// fails with ERROR_INVALID_HANDLE). The refusal touches nothing, and its log names the system error instead of reading
+// as "held"; for the player it is "an unexpected error", class unexpected (text fix review M3), not "another copy".
 static void TestFolderLockNotCreated() {
 #ifdef _WIN32
   Row("folder_lock_not_created");
@@ -1456,10 +1474,12 @@ static void TestFolderLockNotCreated() {
   Fakes f;
   const GetRun run = RunGet(exe, f);
   CHECK(run.r.outcome == Outcome::kDownloadFailed);
-  CHECK_EQ_STR(run.r.detail, "another copy of the game is downloading the importer");
+  // review M3: no other copy holds the lock, so the player is not told to wait for one: class unexpected (its advice
+  // offers the manual route), the error number stays in the log
+  CHECK_EQ_STR(run.r.detail, "an unexpected error");
   CHECK_EQ_STR(run.r.log,
                "the importer lock could not be created (error " + std::to_string(ERROR_INVALID_HANDLE) + ")");
-  CHECK_EQ_STR(CauseName(run.r.cause), "kOtherCopy");
+  CHECK_EQ_STR(CauseName(run.r.cause), "kUnexpected");
   CHECK(f.get.calls == 0 && f.sha.calls == 0 && f.unpack.calls == 0);
   CHECK(Listing(exe) == before);
   // text fix FF-C4: the start-up clean-up names the same cause instead of "another copy holds the importer lock"

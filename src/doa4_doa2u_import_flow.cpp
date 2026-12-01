@@ -508,7 +508,9 @@ std::vector<std::string> ResultLinesFor(const Result& r, const fs::path& user_da
       break;
     case Outcome::kDownloadFailed: {  // spec 4.4; the parenthesis only when there is a reason
       // Text fix T1 (the user's texts, 2026-12-01): the advice follows the failure's class (Result::cause, set by
-      // GetImporter); no class (kNone) or one that is not a download class gets the unexpected class's advice.
+      // GetImporter); no class (kNone) or one that is not a download class gets the unexpected class's advice. The
+      // retry is named neutrally (fix round 1, the user's ruling): the screens name their buttons differently and the
+      // first-run dialog has no Import button.
       const std::string manual = "download " + r.asset +
                                  " from the release page, delete the old doa2u folder beside dead_or_alive_4.exe if "
                                  "there is one, and unzip the file so that the doa2u folder sits beside "
@@ -516,22 +518,22 @@ std::vector<std::string> ResultLinesFor(const Result& r, const fs::path& user_da
       std::string advice;
       switch (r.cause) {
         case doa2u_importer::FailCause::kNetwork:
-          advice = "Check your connection, then press Back and Import again. Or " + manual;
+          advice = "Check your connection, then start the DOA2U import again. Or " + manual;
           break;
         case doa2u_importer::FailCause::kNoFileYet:
-          advice = "Try again later: press Back, then Import.";
+          advice = "Try again later.";
           break;
         case doa2u_importer::FailCause::kNotWritten:
           advice = "Check that the game folder's drive has free space and that the folder is not read-only, then "
-                   "press Back and Import again.";
+                   "start the DOA2U import again.";
           break;
         case doa2u_importer::FailCause::kOtherCopy:
-          advice = "Wait until the other copy of the game has finished, then press Back and Import again.";
+          advice = "Wait until the other copy of the game has finished, then start the DOA2U import again.";
           break;
         case doa2u_importer::FailCause::kNone:
         case doa2u_importer::FailCause::kUnexpected:
         case doa2u_importer::FailCause::kPathTooLong:
-          advice = "Press Back and Import again. If it fails again, " + manual;
+          advice = "Start the DOA2U import again. If it fails again, " + manual;
           break;
       }
       lines.push_back("The DOA2U importer could not be downloaded" + (r.detail.empty() ? "" : " (" + r.detail + ")") +

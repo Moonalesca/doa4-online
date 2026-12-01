@@ -373,9 +373,15 @@ static void TestPathTooLong() {
       CHECK(run.r.outcome == Outcome::kRefused);
       CHECK_EQ_STR(run.r.detail, "the game folder's path is too long");
       CHECK(run.r.cause == FailCause::kPathTooLong);
-      const std::string n_text = "the path is " + std::to_string(c.file_length) + " characters";
+      // review M4: the length the log names is the one that decided: the file's when it is 260 or more, else the
+      // folder's (the folder rule)
+      const bool file_rule = c.file_length >= 260;
+      const std::string n_text = file_rule ? "; the path is " + std::to_string(c.file_length) + " characters, too long"
+                                           : "; its folder is " + std::to_string(c.folder_length) + " characters, too long";
+      const std::string other = file_rule ? "its folder is " : "the path is ";
       if (!Contains(run.r.log, n_text)) std::printf("  log \"%s\"\n", run.r.log.c_str());
       CHECK(Contains(run.r.log, n_text));
+      CHECK(!Contains(run.r.log, other));
       CHECK(Contains(run.r.log, doa4::Utf8(edge)));  // the path itself
       CHECK(!Exists(target));  // the failed unpack removes what it wrote (doa2u/a.txt)
     }
@@ -453,6 +459,7 @@ static void TestRefuseEachNameShape() {
     const Run run = Unpack(zip, target, PinFor(entries));
     CHECK(run.r.outcome == Outcome::kRefused);
     CHECK_EQ_STR(run.r.detail, s.name + ": " + s.why);
+    CHECK(run.r.cause == FailCause::kNone);  // text fix review M2: an entry refusal keeps the plain line
     CHECK(!Exists(target));
     CHECK(run.progress == ProgressUpTo(s.second ? 2 : 1, uint32_t(entries.size())));
   }
@@ -527,8 +534,34 @@ static void TestRefuseCrc() {
   const Run run = Unpack(zip, target, PinFor(entries));
   CHECK(run.r.outcome == Outcome::kRefused);
   CHECK_EQ_STR(run.r.detail, "doa2u/sub/" + OUmlaut() + ".txt: damaged");
+  CHECK(run.r.cause == FailCause::kNone);  // review M2
   CHECK(!Exists(target));
   CHECK(run.progress == ProgressUpTo(3, 6));
+
+  // Review M2: UnpackImporter's two catches (a throw from inside the unpack, here from the progress callback after
+  // the first entry) refuse with "an unexpected error" and no cause, so the flow keeps the plain unpack line.
+  struct ThrowCase {
+    const char* row;
+    bool std_exception;
+    std::string log_has;
+  };
+  for (const ThrowCase& t : {ThrowCase{"refuse_progress_throws", true, "progress throws"},
+                             ThrowCase{"refuse_progress_throws_other", false, "unknown exception"}}) {
+    Row(t.row);
+    const fs::path f2 = Fresh("throw"), zip2 = f2 / "in.zip", target2 = f2 / "doa2u_new";
+    CHECK(WriteFile(zip2, BuildZip(entries)));
+    const bool std_exception = t.std_exception;
+    const UnpackResult r = UnpackImporter(zip2, target2, PinFor(entries), [] { return false; },
+                                          [std_exception](uint32_t, uint32_t) {
+                                            if (std_exception) throw std::runtime_error("progress throws");
+                                            throw 7;
+                                          });
+    CHECK(r.outcome == Outcome::kRefused);
+    CHECK_EQ_STR(r.detail, "an unexpected error");
+    CHECK(r.cause == FailCause::kNone);
+    CHECK(Contains(r.log, t.log_has));
+    CHECK(!Exists(target2));
+  }
 }
 
 static void TestRefuseCountAndTotal() {

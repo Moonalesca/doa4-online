@@ -112,7 +112,8 @@ struct Result {
   int old_folders = 0;                    // kReady: how many such folders
   std::filesystem::path space_folder;     // kNoSpace: the folder whose drive is short ("" = the user data, P7)
   std::string asset;                      // kDownloadFailed: the pin's asset name (the manual route's file)
-  doa2u_importer::FailCause cause = doa2u_importer::FailCause::kNone;  // kDownloadFailed / kUnpackFailed: GetResult's
+  // kDownloadFailed / kUnpackFailed: GetResult::cause, copied by the worker; picks ResultLinesFor's advice sentence
+  doa2u_importer::FailCause cause = doa2u_importer::FailCause::kNone;
 };
 
 // What the worker shows while it runs. step kImporter carries the importer's last @phase word and @progress numbers
@@ -255,7 +256,7 @@ class Flow {
   const std::string& refusal() const { return refusal_; }  // the last refused Start's text, "" after an accepted one
   std::vector<std::string> ResultLines() const;           // kResult only
   bool can_retry() const;  // kResult, and not kReady / kUnsupported / kMissingImporter (kDownloadFailed and
-                           // kUnpackFailed: true, press Import again)
+                           // kUnpackFailed: true, the import can be started again)
   // The view's "Choose another..." (X2's rule, suits_import_view.cpp: can_retry() or nothing to restart): kResult and
   // not kReady. After kReady the restart line is the way on.
   bool back_offered() const;

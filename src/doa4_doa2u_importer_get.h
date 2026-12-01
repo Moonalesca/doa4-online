@@ -54,7 +54,7 @@ std::string EntryProblem(std::string_view name, uint32_t external_attr, bool is_
 //   kNetwork     the GET failed (any error but HTTP 404), or the download was damaged (too long, size, SHA-256)
 //   kNoFileYet   HTTP 404: the release has no importer file yet
 //   kNotWritten  the .part could not be created or written
-//   kOtherCopy   the folder lock is not held (another copy, or the lock could not be created)
+//   kOtherCopy   another copy holds the folder lock (a lock that could not be created is kUnexpected)
 //   kUnexpected  anything else (an exception, a relative game folder, a GET error with no text, ...)
 //   kPathTooLong the unpack (kUnpackFailed) could not write a file because the game folder's path is too long
 enum class FailCause { kNone, kNetwork, kNoFileYet, kNotWritten, kOtherCopy, kUnexpected, kPathTooLong };
@@ -175,8 +175,9 @@ struct GetDeps {
   std::string repo, tag;
 };
 // Spec 4.3 steps 1-5, under FolderLock (not held: kDownloadFailed "another copy of the game is downloading the
-// importer", nothing touched; the log says "the importer lock is held: nothing touched", or "the importer lock could
-// not be created (error <n>)" when CreateMutexW failed). First a D5 state is repaired (doa2u missing, doa2u.old
+// importer", kOtherCopy, nothing touched, the log says "the importer lock is held: nothing touched"; when CreateMutexW
+// failed: kDownloadFailed "an unexpected error", kUnexpected, nothing touched, the log says "the importer lock could
+// not be created (error <n>)", review M3). First a D5 state is repaired (doa2u missing, doa2u.old
 // present: rename it back; failing that kUnpackFailed kInUseText, nothing deleted). Then, still under the lock,
 // Decide(exe_folder, pin) == kUse (another copy put the pin's importer in place after this copy's Start decided) ->
 // kOk at once with downloaded false: no request, nothing touched but an EMPTY <exe>/doa2u_download (removed; a
@@ -192,9 +193,9 @@ struct GetDeps {
 // error text; the .part could not be written -> "the download could not be written"; size or SHA differs (or the SHA
 // cannot be read) -> "the download was damaged"; unpack kRefused -> kUnpackFailed with its detail; unpack kCancelled
 // -> kCancelled; SwapIn failure -> kUnpackFailed kInUseText; an exception (or a relative exe folder) ->
-// kDownloadFailed "an unexpected error" (P16). Every kDownloadFailed sets cause (text fix T1): the lock refusal
-// kOtherCopy; 404 kNoFileYet; the .part not written kNotWritten; another GET error with a text, too long, size or SHA
-// kNetwork; a GET error with no text, an exception or a relative exe folder kUnexpected. kUnpackFailed from the unpack
+// kDownloadFailed "an unexpected error" (P16). Every kDownloadFailed sets cause (text fix T1): the lock held
+// kOtherCopy (not created: kUnexpected); 404 kNoFileYet; the .part not written kNotWritten; another GET error with a
+// text, too long, size or SHA kNetwork; a GET error with no text, an exception or a relative exe folder kUnexpected. kUnpackFailed from the unpack
 // carries the unpack's cause (kPathTooLong, T2); a kOk after the swap has downloaded true.
 // Every non-kOk outcome reached under the lock removes doa2u_new and
 // doa2u_download (the .part with it), except the D5-repair failure (nothing deleted), never doa2u.old, and leaves

@@ -305,7 +305,9 @@ GetResult Steps(const fs::path& exe, const Pin& pin, const GetDeps& deps, const 
     }
     if (write_failed) return DownloadFailed(FailCause::kNotWritten, kNotWritten, "writing " + Utf8(part) + " failed");
     if (error == "HTTP 404") return DownloadFailed(FailCause::kNoFileYet, kNoFileYet, error + " for " + url);
-    if (error.empty()) return DownloadFailed(FailCause::kUnexpected, kUnexpected, " for " + url);
+    if (error.empty()) {
+      return DownloadFailed(FailCause::kUnexpected, kUnexpected, "the GET failed without an error text: " + url);
+    }
     return DownloadFailed(FailCause::kNetwork, error, error + " for " + url);
   }
   if (progress && shown != got) progress(GetProgress{Step::kDownload, got, pin.zip_bytes});
@@ -632,9 +634,12 @@ GetResult GetImporter(const fs::path& exe_folder, const Pin& pin, const GetDeps&
     }
     const FolderLock lock(exe_folder);
     if (!lock.held()) {
-      return DownloadFailed(FailCause::kOtherCopy, kLockRefused,
-                            lock.create_error() != 0 ? LockNotCreatedText(lock.create_error())
-                                                     : std::string("the importer lock is held: nothing touched"));
+      // Review M3: a lock that could not be created is not held by another copy; the player is not told to wait for
+      // one (class unexpected, with its manual route). The system error stays in the log (final review Minor 5).
+      if (lock.create_error() != 0) {
+        return DownloadFailed(FailCause::kUnexpected, kUnexpected, LockNotCreatedText(lock.create_error()));
+      }
+      return DownloadFailed(FailCause::kOtherCopy, kLockRefused, "the importer lock is held: nothing touched");
     }
     // From here on the lock is held: a failure removes doa2u_new and doa2u_download (R-PF4: never before).
     GetResult result;
