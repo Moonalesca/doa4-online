@@ -7775,6 +7775,14 @@ def rpo_server_start(srv, run_dir, go):
         return f"raised {type(e).__name__}: {e}"
 
 
+def names_a_user_folder(text):
+    # Task 26 M4: a "c:/users/" path, or the account name of whoever runs the tests (the home folder's basename, built
+    # at run time so no tracked file holds it; skipped when empty)
+    account = os.path.basename(os.path.normpath(os.path.expanduser("~"))).lower()
+    low = text.lower()
+    return "c:/users/" in low.replace("\\", "/") or (account != "" and account in low)
+
+
 def test_rpo_tools_go_binary(root):
     # review T4: rpo_server.py and rpo_probe.py hold no user's path; the go binary is D4RO_GO when set and not empty, else go
     # on PATH (shutil.which), else none, which each tool refuses before running anything (in process: nothing is started)
@@ -7795,8 +7803,7 @@ def test_rpo_tools_go_binary(root):
     try:
         for name in ("rpo_server", "rpo_probe"):
             text = rp_text(os.path.join(TOOLS, name + ".py"))
-            check(text != "" and "c:/users/" not in text.lower().replace("\\", "/") and "fsop1" not in text.lower(),
-                  f"{name}.py: names no user's folder")
+            check(text != "" and not names_a_user_folder(text), f"{name}.py: names no user's folder")
             mod = load(name)
             dg = getattr(mod, "default_go", None)
             got = {}
@@ -7839,8 +7846,7 @@ def test_make_bundle_go_binary(root):
     # reads the key or writes anything
     path = os.path.join(os.path.dirname(TOOLS), "server", "deploy", "make_bundle.py")
     text = rp_text(path)
-    check(text != "" and "c:/users/" not in text.lower().replace("\\", "/") and "fsop1" not in text.lower(),
-          "make_bundle.py: names no user's folder")
+    check(text != "" and not names_a_user_folder(text), "make_bundle.py: names no user's folder")
     spec = importlib.util.spec_from_file_location("make_bundle", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
