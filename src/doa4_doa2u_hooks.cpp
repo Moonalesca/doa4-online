@@ -7,16 +7,18 @@
 //   destructor runs after __imp__ returns, as it ran after the body, reading ctx then.
 // - Seven where the patch edited lines inside the body: the wrapper calls the CopyOf_ copy (doa4_doa2u_copies.cpp).
 //
-// Inert without packages: the first statement of every wrapper runs the generated body alone and returns unless
-// doa2u::Active() (InstallPackages loaded at least one package). Active, the bridge hook pointers and the runtime's
+// Inert without packages: the first statement of every wrapper (the two neck wrappers of DOA2U fix 4 included) runs the
+// generated body alone and returns unless doa2u::Active() (InstallPackages loaded at least one package). Active, the bridge hook pointers and the runtime's
 // package state are all written by InstallPackages, once, in OnPostSetup before any guest code runs (doa2u::InstallAtStartUp,
 // called by the app's InstallLobbyCostumes in a lobby process); the hooks only read them.
 //
-// tests/tools/test_doa2u_copies.py pins every wrapper's statements; tests/host/doa2u_runtime_host_test.cpp drives
-// them (cases hooks_inert_without_packages and hooks_route_to_runtime_with_package).
+// tests/tools/test_doa2u_copies.py pins the statements of the patch's 14 wrappers only; tests/host/doa2u_runtime_host_test.cpp
+// drives them (cases hooks_inert_without_packages and hooks_route_to_runtime_with_package).
 //
-// Six more REX_HOOK_RAW wrappers are not the patch's: the eye writer's exit (sub_8241D7F0, DOA2U phase 2 Task 9, after
-// the entry/exit wrappers, gated on doa2u::Active like them; tests/host/doa2u_runtime_host_test.cpp drives it), the
+// Eight more REX_HOOK_RAW wrappers are not the patch's: the eye writer's exit (sub_8241D7F0, DOA2U phase 2 Task 9, after
+// the entry/exit wrappers, gated on doa2u::Active like them; tests/host/doa2u_runtime_host_test.cpp drives it), the two
+// neck draw-window wrappers right after it (sub_82354DB0 APPLY, sub_824F4878 RESTORE; DOA2U fix 4, gated on
+// doa2u::Active like the eye writer's; the host test's neck_* cases drive them), the
 // per-model swap lock around sub_823391D0 (fix 2b flicker, gated on doa2u::Active; doa4_doa2u_swap_lock.h; the host
 // test's swap_lock_* cases drive it), and (Tasks 7 and 8) the select screen's decode for library format 2 outfits
 // (sub_82525200, sub_82525848) and the second list's resets (sub_825249A0, sub_82524D78), gated on
@@ -99,6 +101,24 @@ REX_HOOK_RAW(sub_8241D7F0) {
   const uint32_t player = ctx.r3.u32, slot = ctx.r5.u32;
   __imp__sub_8241D7F0(ctx, base);
   if (doa4::source_eyes_hook) doa4::source_eyes_hook(ctx, base, player, slot);
+}
+
+// DOA4 Online's own (DOA2U fix 4, plan P4 shape B; not the patch's): the neck draw window. APPLY runs before the
+// generated body of sub_82354DB0 (the frame renderer's call after the fight task, before each owner's bone copy and
+// every draw), so the draws see a DOA2U-costumed player's head rows moved to DOA2U's height (doa4_doa2u_neck.h).
+// Neither wrapper reads or writes a register.
+REX_HOOK_RAW(sub_82354DB0) {
+  if (!doa4::doa2u::Active()) return __imp__sub_82354DB0(ctx, base);
+  if (doa4::source_neck_apply_hook) doa4::source_neck_apply_hook(ctx, base);
+  __imp__sub_82354DB0(ctx, base);
+}
+
+// RESTORE runs after the generated body of sub_824F4878 (the frame: after the draws, the effect pass and the worker
+// join, before the next loop pass's np frame hook), putting the saved head rows back (plan P4 shape B).
+REX_HOOK_RAW(sub_824F4878) {
+  if (!doa4::doa2u::Active()) return __imp__sub_824F4878(ctx, base);
+  __imp__sub_824F4878(ctx, base);
+  if (doa4::source_neck_restore_hook) doa4::source_neck_restore_hook(ctx, base);
 }
 
 // ---- the mid-body copies ----------------------------------------------------------------------------------------

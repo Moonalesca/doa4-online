@@ -30,6 +30,14 @@ constexpr uint32_t kChestSlot = 0, kRow3 = 48, kNeckPivotRow = 16;
 // The palette-model guard's tolerance per axis, metres (ruling R2).
 constexpr float kModelTolerance = 0.001f;
 
+// ---- the game layout the runtime's draw window reads (Task 4; every other layout value comes from doa4_doa2u_eyes.h) --
+// Slot s's character = the byte at kSlotCharacters + s * kSlotCharacterStride + kSlotCharacterByte (plan P5:
+// sub_82354F80, recomp.3.cpp:35564-35601, copies it to 0x8302BB34 + s * 8 + 2 and picks the slot's pivot table from it).
+constexpr uint32_t kSlotCharacters = 0x830ADBE8, kSlotCharacterStride = 44, kSlotCharacterByte = 7;
+// The palette slots whose row 3 the window moves, in Words9 order: bones 1 (head), 17 and 21 (eyes).
+constexpr std::array<uint32_t, 3> kMovedSlots = {doa2u_eyes::kHeadSlot, doa2u_eyes::kEyeSlots[0],
+                                                 doa2u_eyes::kEyeSlots[1]};
+
 struct Row {
   uint8_t character = 0;
   Vec3 v{};

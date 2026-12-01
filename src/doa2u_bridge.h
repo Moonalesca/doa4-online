@@ -31,6 +31,12 @@ inline SourceEffectHook source_effect_hook = nullptr;
 // and the slot (r5) read at its entry. Set by doa2u::InstallPackages with the others.
 using SourceEyesHook = void (*)(PPCContext&, uint8_t*, uint32_t, uint32_t);
 inline SourceEyesHook source_eyes_hook = nullptr;
+// DOA4 Online's own (DOA2U fix 4), not the patch's: the draw window. APPLY runs before the generated body of
+// sub_82354DB0, RESTORE after the generated body of sub_824F4878 (once per frame, main thread; plan P4 shape B).
+// Set by doa2u::InstallPackages with the others.
+using SourceNeckHook = void (*)(PPCContext&, uint8_t*);
+inline SourceNeckHook source_neck_apply_hook = nullptr;
+inline SourceNeckHook source_neck_restore_hook = nullptr;
 struct SourceMaterialScope {
   PPCContext& context;uint8_t* base;uint32_t submesh;
   int exception_depth=std::uncaught_exceptions();

@@ -31,6 +31,7 @@
 #include "../../src/doa2u_shadow_shaders.h"
 #include "../../src/doa4_doa2u_copies.h"
 #include "../../src/doa4_doa2u_eyes.h"
+#include "../../src/doa4_doa2u_neck.h"
 #include "../../src/doa4_doa2u_swap_lock.h"
 #include "../../src/doa4_sha256.h"
 #include "../../src/doa4_gamefiles.h"
@@ -332,7 +333,7 @@ doa4::doa2u::InstallResult InstallNoThrow(const std::vector<doa4::doa2u::Package
 }
 
 struct HookSet {
-  void* p[11];
+  void* p[13];
   bool operator==(const HookSet&) const = default;
 };
 HookSet Hooks() {
@@ -341,7 +342,9 @@ HookSet Hooks() {
            reinterpret_cast<void*>(doa4::source_chain_hook), reinterpret_cast<void*>(doa4::source_grid_select_hook),
            reinterpret_cast<void*>(doa4::source_grid_complete_hook),
            reinterpret_cast<void*>(doa4::source_accessory_draw_hook), reinterpret_cast<void*>(doa4::source_material_hook),
-           reinterpret_cast<void*>(doa4::source_effect_hook), reinterpret_cast<void*>(doa4::source_eyes_hook)}};
+           reinterpret_cast<void*>(doa4::source_effect_hook), reinterpret_cast<void*>(doa4::source_eyes_hook),
+           reinterpret_cast<void*>(doa4::source_neck_apply_hook),
+           reinterpret_cast<void*>(doa4::source_neck_restore_hook)}};
 }
 int NullHooks() {
   const auto h = Hooks();
@@ -503,7 +506,7 @@ void CaseNoPackagesInert() {
   CHECK(!threw);
   CHECK(r.loaded == 0);
   CHECK(r.refused.empty());
-  CHECK(NullHooks() == 11);
+  CHECK(NullHooks() == 13);
   CHECK(!doa4::doa2u::Active());
   CHECK(CountExact("INFO [doa4][DOA2U] no packages, native rendering active") == 1);
   CHECK(CountLines("import runtime enabled") == 0);
@@ -524,7 +527,7 @@ void CaseEveryEntryRefusedNoPackages() {
   CHECK(r.refused.size() == 2);
   CHECK(RefusedWith(r, "cut", "invalid live surface package"));
   CHECK(RefusedWith(r, "gone", "source surface package file missing"));
-  CHECK(NullHooks() == 11);
+  CHECK(NullHooks() == 13);
   CHECK(!doa4::doa2u::Active());
   CHECK(CountExact("INFO [doa4][DOA2U] no packages, native rendering active") == 1);
   CHECK(CountLines("DOA2U package loaded:") == 0);
@@ -533,7 +536,8 @@ void CaseEveryEntryRefusedNoPackages() {
 }
 
 // ---- the game hooks (Task 1b): src/doa4_doa2u_hooks.cpp's 14 REX_HOOK_RAW wrappers of the patch's functions, plus
-// two of DOA4 Online's own (Task 9's eye writer exit, fix 2b's swap lock around sub_823391D0), driven as the game calls them.
+// four of DOA4 Online's own (Task 9's eye writer exit, fix 2b's swap lock around sub_823391D0, and DOA2U fix 4's neck
+// draw window: APPLY before sub_82354DB0's body, RESTORE after sub_824F4878's), driven as the game calls them.
 // Every hook pointer of doa2u_bridge.h is replaced by a recorder below, so the test sees which runtime entry a wrapper
 // reaches, with which arguments and in which order against the generated body (__imp__, a recorder too, which then
 // clobbers r3-r5 so a value read after the body differs from the one read at entry). The copies are recorders as well
@@ -760,6 +764,8 @@ DOA2U_TEST_IMP(sub_82525848)
 DOA2U_TEST_IMP(sub_82526B78)
 DOA2U_TEST_IMP(sub_825249A0)  // Task 8's reset hooks (no case drives them either)
 DOA2U_TEST_IMP(sub_82524D78)
+DOA2U_TEST_IMP(sub_82354DB0)  // DOA2U fix 4's draw window: APPLY runs before this body
+DOA2U_TEST_IMP(sub_824F4878)  // and RESTORE after this one (cases neck_*)
 // Task 9: the eye writer's stand-in (one __imp__ symbol). It Notes and clobbers r3-r5 like the others; with
 // g_eye_writer set it first writes both eye slots from scratch as the game does (EyeWriterStandIn below).
 extern "C" REX_FUNC(__imp__sub_8241D7F0) {
@@ -820,6 +826,8 @@ bool RecordEffect(PPCContext&, uint8_t*, uint32_t descriptor, uint32_t kind) {
   return g_effect_answer;
 }
 void RecordEyes(PPCContext&, uint8_t*, uint32_t player, uint32_t slot) { Note("eyes", player, slot); }
+void RecordNeckApply(PPCContext&, uint8_t*) { Note("neck apply"); }
+void RecordNeckRestore(PPCContext&, uint8_t*) { Note("neck restore"); }
 
 void SetRecorders() {
   doa4::surface_bind_hook = RecordBind;
@@ -833,6 +841,8 @@ void SetRecorders() {
   doa4::source_material_hook = RecordMaterial;
   doa4::source_effect_hook = RecordEffect;
   doa4::source_eyes_hook = RecordEyes;
+  doa4::source_neck_apply_hook = RecordNeckApply;
+  doa4::source_neck_restore_hook = RecordNeckRestore;
 }
 
 using GuestFn = void (*)(PPCContext&, uint8_t*);
@@ -851,6 +861,8 @@ const Target kTargets[] = {
     {"sub_82350598", sub_82350598, true},  {"sub_82783700", sub_82783700, true},
     {"sub_8241D7F0", sub_8241D7F0, false},  // Task 9's eye writer exit (DOA4 Online's own)
     {"sub_823391D0", sub_823391D0, false},  // fix 2b flicker's swap lock (DOA4 Online's own; cases swap_lock_hook_*)
+    {"sub_82354DB0", sub_82354DB0, false},  // DOA2U fix 4's draw window, APPLY (DOA4 Online's own; cases neck_*)
+    {"sub_824F4878", sub_824F4878, false},  // DOA2U fix 4's draw window, RESTORE (DOA4 Online's own; cases neck_*)
 };
 
 // Calls one hook with r3/r4/r5 set to distinct values; returns the events it caused.
@@ -899,8 +911,9 @@ void CaseHooksInertWithoutPackages() {
 }
 
 // One package loaded: the seven copied functions run their copy (never the generated body); the seven entry/exit
-// wrappers and the eye writer's run the generated body once, with the runtime reached at the patch's place (entry or
-// exit) and with the register value the patch read at entry. The copied ones get r3 = a committed chain record (fix 2b:
+// wrappers, the eye writer's and the two neck wrappers (DOA2U fix 4: APPLY before sub_82354DB0's body, RESTORE after
+// sub_824F4878's) run the generated body once, with the runtime reached at the patch's place (entry or exit) and with
+// the register value the patch read at entry. The copied ones get r3 = a committed chain record (fix 2b:
 // sub_82338668's wrapper reads the chain's owner at +104 before the copy); sub_823391D0 has its own cases (swap_lock_*).
 constexpr uint32_t kRouteChain = 0x00580000;
 
@@ -951,6 +964,10 @@ void CaseHooksRouteToRuntimeWithPackage() {
   // Eyes (Task 9): after the body, with p (r3) and s (r5) read at entry (the stand-in clobbers both).
   check("sub_8241D7F0", Drive(sub_8241D7F0, 0x3703, 0x3704, 0x3705),
         {{"imp sub_8241D7F0", 0x3703}, {"eyes", 0x3703, 0x3705}});
+  // DOA2U fix 4's draw window: APPLY before the body, RESTORE after it; neither reads a register.
+  check("sub_82354DB0", Drive(sub_82354DB0, 0x3803, 0x3804, 0x3805), {{"neck apply"}, {"imp sub_82354DB0", 0x3803}});
+  check("sub_824F4878", Drive(sub_824F4878, 0x3903, 0x3904, 0x3905), {{"imp sub_824F4878", 0x3903},
+        {"neck restore"}});
 }
 
 void CaseSecondInstallRefused() {
@@ -2413,6 +2430,516 @@ void CaseEyesAndNeckOnOnePackage() {
   if (g_failures) DumpLog();
 }
 
+// ---- DOA2U fix 4 Task 4: the neck draw window (plan P3-P6, rulings R4-R8) ----------------------------------------------
+// APPLY = the sub_82354DB0 wrapper (neck_apply, then the generated body), RESTORE = the sub_824F4878 wrapper (the body,
+// then neck_restore), both driven through the hooks, so the wrappers are in every case. A case drives its own frames
+// first, then plain frames (APPLY then RESTORE) on the same fixture until neck_calls reaches 600, where neck_apply writes
+// its one progress line; the counts are read from that line. Expected palettes come from the fixture's own words and
+// doa2u_neck::Moved (Task 2's, tested in doa2u_neck_host_test.cpp) on the values the test wrote, never from guest memory
+// read back after a call.
+// Fixture: palette p = distinct non-zero floats; chest (bone 0) = a (40 + 15p) degree turn about (2, -1, 1) moved by
+// (0.05 + 0.1p, 1.2, 0.1); head (bone 1) rows 0-2 a turn, row 3 = h4 . C3x3 + C3 computed here (the guard holds exactly);
+// tables T0, T1, T2 inside the image with row 1 = h4 below; row A = (8; 0.013, -0.111, 0.007), row B = (3; 0.021,
+// -0.104, -0.009). t = (h2 - h4) . C3x3 (np_runs/d2u2lk/fix4/T4/tmp/fixture_t.py; CheckNeckFixture asserts > 2 mm):
+// A on T0, palette 0: (19.7, -12.7, -14.6) mm; B on T1, palette 1: (30.9, 12.0, -9.3) mm; A on T2, palette 1: (22.4,
+// -7.1, -20.0) mm; A on T2, palette 0: (19.1, -13.7, -20.0) mm.
+namespace neck = doa4::doa2u_neck;
+
+constexpr uint32_t kNeckHolder3 = 0x00300200;  // a retail holder: its model kModel2 (over kResource) is never bound
+constexpr uint32_t kNeckTables[3] = {0x82C549F0, 0x82C549F0 + 2 * 0x190, kPivotTable};  // T0, T1, T2
+const neck::Vec3 kNeckH4[3] = {{0.0021f, -0.0870f, 0.0152f}, {-0.0034f, -0.0915f, 0.0118f}, {0.0047f, -0.0838f, 0.0189f}};
+// Slot s's character byte at literal addresses (0x830ADBE8 + s * 44 + 7, plan P5), never through kSlotCharacters.
+constexpr uint32_t kSlotCharacterAt[4] = {0x830ADBEF, 0x830ADC1B, 0x830ADC47, 0x830ADC73};
+// Row 3 of bones 1, 17 and 21, as byte offsets from a palette's base (64 + 48, 1088 + 48, 1344 + 48).
+constexpr uint32_t kMovedAt[3] = {112, 1136, 1392};
+constexpr uint32_t kPaletteBytes = 2048, kAllPaletteBytes = 4 * 2048;
+struct NeckRowSpec {
+  int character;
+  neck::Vec3 v;
+};
+const NeckRowSpec kRowA = {8, {0.013f, -0.111f, 0.007f}}, kRowB = {3, {0.021f, -0.104f, -0.009f}};
+
+struct NeckFx {
+  uint32_t p = 0, s = 0, table = 0;
+  neck::Vec3 h4{};
+  eyes::Matrix chest{};
+  neck::Words9 pristine{};  // the fixture's own row 3 words of bones 1, 17, 21 (read before any hook call)
+};
+
+neck::Words9 Words9At(uint32_t p) {
+  uint8_t* base = Guest();
+  neck::Words9 w{};
+  for (uint32_t b = 0; b < 3; ++b)
+    for (uint32_t j = 0; j < 3; ++j) w[3 * b + j] = REX_LOAD_U32(Palette(p) + kMovedAt[b] + 4 * j);
+  return w;
+}
+Bytes Palettes() { return Bytes(Guest() + Palette(0), Guest() + Palette(0) + kAllPaletteBytes); }
+// The four palettes `image` with palette p's nine moved words set to w (big-endian, as the guest stores them).
+Bytes WithWords(Bytes image, uint32_t p, const neck::Words9& w) {
+  for (uint32_t b = 0; b < 3; ++b)
+    for (uint32_t j = 0; j < 3; ++j) {
+      const uint32_t at = p * kPaletteBytes + kMovedAt[b] + 4 * j, u = w[3 * b + j];
+      for (uint32_t i = 0; i < 4; ++i) image[at + i] = uint8_t(u >> (24 - 8 * i));
+    }
+  return image;
+}
+// Head row 3 = h4 . C3x3 + C3 (the test's own double sum), plus extra_x on x (case j breaks the guard by 2 mm).
+void SetHeadRow3(const NeckFx& fx, float extra_x = 0.0f) {
+  for (uint32_t j = 0; j < 3; ++j) {
+    double v = fx.chest[12 + j];
+    for (uint32_t i = 0; i < 3; ++i) v += double(fx.h4[i]) * double(fx.chest[i * 4 + j]);
+    PutF(Palette(fx.p) + eyes::kHeadSlot + 48 + 4 * j, float(v) + (j == 0 ? extra_x : 0.0f));
+  }
+}
+// Slot s: pivot table T<ti> (row 1 = its h4) and the character byte.
+void SetNeckSlot(uint32_t s, uint32_t ti, int character) {
+  Put32(eyes::kPivotPointers + s * 4, kNeckTables[ti]);
+  for (uint32_t j = 0; j < 3; ++j) PutF(kNeckTables[ti] + 16 + 4 * j, kNeckH4[ti][j]);
+  Guest()[kSlotCharacterAt[s]] = uint8_t(character);
+}
+NeckFx NeckGuest(uint32_t p, uint32_t s, uint32_t ti, int character) {
+  NeckFx fx;
+  fx.p = p;
+  fx.s = s;
+  fx.table = kNeckTables[ti];
+  fx.h4 = kNeckH4[ti];
+  const uint32_t palette = Palette(p);
+  for (uint32_t k = 0; k < kPaletteBytes / 4; ++k) PutF(palette + 4 * k, 0.375f + 0.01f * float(k) + float(p));
+  fx.chest = F(Rot({2, -1, 1}, (40.0 + 15.0 * p) * 3.14159265358979323846 / 180, {0.05 + 0.1 * p, 1.2, 0.1}));
+  PutM(palette + neck::kChestSlot, fx.chest);
+  PutM(palette + eyes::kHeadSlot, F(Rot({0, 1, 1}, 0.4 + 0.1 * p)));
+  SetHeadRow3(fx);
+  SetNeckSlot(s, ti, character);
+  fx.pristine = Words9At(p);
+  return fx;
+}
+// Fixture preconditions (R8): h2 and h4 differ in all three floats; |t[j]| > 2 mm for every j; the expected words
+// differ from the pristine ones in all nine.
+void CheckNeckFixture(const NeckFx& fx, const neck::Vec3& h2) {
+  for (uint32_t j = 0; j < 3; ++j) {
+    double t = 0;
+    for (uint32_t i = 0; i < 3; ++i) t += (double(h2[i]) - double(fx.h4[i])) * double(fx.chest[i * 4 + j]);
+    CHECK(std::fabs(t) > 0.002);
+    CHECK(h2[j] != fx.h4[j]);
+  }
+  const neck::Words9 want = neck::Moved(fx.pristine, fx.chest, h2, fx.h4);
+  for (size_t i = 0; i < 9; ++i) CHECK(want[i] != fx.pristine[i]);
+}
+void NeckOwner(uint32_t k, uint32_t p, uint32_t holder0, uint32_t model0, uint32_t holder1 = 0, uint32_t model1 = 0) {
+  Guest()[OwnerAt(k) + eyes::kOwnerPlayer] = uint8_t(p);
+  Put32(OwnerAt(k) + eyes::kOwnerHolders, holder0);
+  Put32(OwnerAt(k) + eyes::kOwnerHolders + 4, holder1);
+  if (holder0) Put32(holder0, model0);
+  if (holder1) Put32(holder1, model1);
+}
+doa4::doa2u::PackageFiles NeckEntry(const Scratch& s, const std::string& name, const Hash& h, const NeckRowSpec* row) {
+  if (!row) return NeckPackage(s, name, h, nullptr);
+  const Bytes file = NeckFile(row->character, row->v[0], row->v[1], row->v[2]);
+  return NeckPackage(s, name, h, &file);
+}
+void InstallNeck(const std::vector<doa4::doa2u::PackageFiles>& entries) {
+  bool threw;
+  const auto r = InstallNoThrow(entries, &threw);
+  CHECK(!threw && r.loaded == int(entries.size()) && r.refused.empty());
+}
+std::vector<Event> NeckApply() { return Drive(sub_82354DB0, 0x4103, 0x4104, 0x4105); }
+std::vector<Event> NeckRestore() { return Drive(sub_824F4878, 0x4203, 0x4204, 0x4205); }
+bool NeckApplied(const std::vector<Event>& e) { return Is(e, {{"imp sub_82354DB0", 0x4103}}); }
+bool NeckRestored(const std::vector<Event>& e) { return Is(e, {{"imp sub_824F4878", 0x4203}}); }
+void NeckFrames(int n) {
+  for (int i = 0; i < n; ++i) {
+    NeckApply();
+    NeckRestore();
+  }
+}
+struct NeckCounts {
+  uint64_t calls = 600, corrections = 0, model = 0, mix = 0, tworow = 0, table = 0, character = 0, twoslot = 0,
+           rewritten = 0, unpaired = 0, stale = 0;
+};
+// Exactly one progress line, and it is this one (P6's names, in P6's order).
+void CheckNeckProgress(const NeckCounts& c) {
+  const auto n = [](uint64_t v) { return std::to_string(v); };
+  const std::string want = "INFO DOA2U neck progress: calls=" + n(c.calls) + " corrections=" + n(c.corrections) +
+                           " model=" + n(c.model) + " mix=" + n(c.mix) + " tworow=" + n(c.tworow) + " table=" +
+                           n(c.table) + " character=" + n(c.character) + " twoslot=" + n(c.twoslot) + " rewritten=" +
+                           n(c.rewritten) + " unpaired=" + n(c.unpaired) + " stale=" + n(c.stale);
+  const int lines = CountLines("DOA2U neck progress:"), exact = CountExact(want);
+  if (lines != 1 || exact != 1) std::printf("  expected one line: %s\n", want.c_str());
+  CHECK(lines == 1);
+  CHECK(exact == 1);
+}
+int NeckRejected() { return CountLines("DOA2U neck rejected:"); }
+void CheckNeckSilent() {
+  CHECK(CountLines("DOA2U neck progress:") == 0);
+  CHECK(NeckRejected() == 0);
+}
+
+// Case (a)'s fixture: package neckA (row A) on kModel, bound; owner 0 = player 0 with part 0 = kHolder; palette 0, slot
+// 0's table T0 and character byte 8.
+NeckFx NeckSetupA(const Scratch& s) {
+  InstallNeck({NeckEntry(s, "neckA", BuildResource(), &kRowA)});
+  Bind(kModel);
+  const NeckFx fx = NeckGuest(0, 0, 0, kRowA.character);
+  NeckOwner(0, 0, kHolder, kModel);
+  CheckNeckFixture(fx, kRowA.v);
+  return fx;
+}
+// Case (c)'s fixture: (a)'s, with part 1 = a retail (never bound) model beside the neck package.
+void NeckSetupMix(const Scratch& s) {
+  NeckSetupA(s);
+  NeckOwner(0, 0, kHolder, kModel, kNeckHolder3, kModel2);
+  Put32(kModel2, kResource);
+}
+// A case whose palettes must stay byte-equal through its first frame and the 599 after it.
+void CheckNeckUntouched(int frames = 600) {
+  const Bytes before = Palettes();
+  CHECK(NeckApplied(NeckApply()));
+  CHECK(Palettes() == before);
+  CHECK(NeckRestored(NeckRestore()));
+  CHECK(Palettes() == before);
+  NeckFrames(frames - 1);
+  CHECK(Palettes() == before);
+}
+// A case whose palette p moves to Moved(...) on APPLY and back on RESTORE, then frames - 1 plain frames.
+void CheckNeckMoved(uint32_t p, const neck::Words9& want, int frames = 600) {
+  const Bytes before = Palettes(), moved = WithWords(before, p, want);
+  CHECK(moved != before);
+  CHECK(NeckApplied(NeckApply()));
+  CHECK(Palettes() == moved);
+  CHECK(NeckRestored(NeckRestore()));
+  CHECK(Palettes() == before);
+  NeckFrames(frames - 1);
+}
+
+// (a) Neck in slot 0, player 0: after APPLY row 3 of bones 1, 17, 21 of palette 0 == Moved(...) word for word and every
+// other byte of the four palettes unchanged; after RESTORE all four byte-equal to before. 600 frames x 1 call.
+void CaseNeckSlot0MovedAndRestored() {
+  Scratch s("neck_a");
+  const NeckFx fx = NeckSetupA(s);
+  CheckNeckMoved(0, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
+  CheckNeckProgress({.corrections = 600});
+  CHECK(NeckRejected() == 0);
+  if (g_failures) DumpLog();
+}
+
+// (b) Slot 0 (byte 0): part 0 = a registered, ready DOA2U package without a neck file (the v4-library shape); slot 1
+// (byte 1): part 0 = an unregistered (retail) model. Nothing moves, nothing is counted, no line in 600 frames.
+void CaseNeckNoRoleUntouched() {
+  Scratch s("neck_b");
+  InstallNeck({NeckEntry(s, "plain", BuildResource(), nullptr)});
+  Bind(kModel);
+  NeckGuest(0, 0, 0, kRowA.character);
+  NeckGuest(1, 1, 1, kRowA.character);
+  NeckOwner(0, 0, kHolder, kModel);
+  NeckOwner(1, 1, kNeckHolder3, kModel2);
+  Put32(kModel2, kResource);  // never bound
+  CHECK(doa4::doa2u::Active());
+  CHECK(CountLines("DOA2U neck:") == 0);
+  CheckNeckUntouched();
+  CheckNeckSilent();
+  if (g_failures) DumpLog();
+}
+
+// (c) A retail holder (part 1) beside the neck package (part 0): `mix`, palette unchanged. 600 x 1 call, mix 600.
+void CaseNeckRetailBesideIsMix() {
+  Scratch s("neck_c");
+  NeckSetupMix(s);
+  CheckNeckUntouched();
+  CheckNeckProgress({.mix = 600});
+  if (g_failures) DumpLog();
+}
+
+// (d) Two holders with different neck rows (A, B): `tworow`. 600 x 1 call, tworow 600.
+void CaseNeckTwoRowsIsTworow() {
+  Scratch s("neck_d");
+  InstallNeck({NeckEntry(s, "neckA", BuildResource(), &kRowA), NeckEntry(s, "neckB", BuildResource2(), &kRowB)});
+  BindTo(kModel, kResource);
+  BindTo(kModelB, kResource2);
+  NeckGuest(0, 0, 0, kRowA.character);
+  NeckOwner(0, 0, kHolder, kModel, kHolder2, kModelB);
+  CheckNeckUntouched();
+  CheckNeckProgress({.tworow = 600});
+  if (g_failures) DumpLog();
+}
+
+// (e) Ledger S16: two rows that differ only in one value's zero sign (+0.0f vs -0.0f), which Row == calls equal: the
+// bit compare makes it `tworow`. 600 x 1 call, tworow 600.
+void CaseNeckSignedZeroRowsIsTworow() {
+  const NeckRowSpec plus = {8, {0.013f, -0.111f, 0.0f}}, minus = {8, {0.013f, -0.111f, -0.0f}};
+  CHECK((neck::Row{8, plus.v} == neck::Row{8, minus.v}));  // fixture: Row == calls them equal ...
+  CHECK(std::bit_cast<uint32_t>(plus.v[2]) != std::bit_cast<uint32_t>(minus.v[2]));  // ... the bits differ
+  Scratch s("neck_e");
+  InstallNeck({NeckEntry(s, "plus", BuildResource(), &plus), NeckEntry(s, "minus", BuildResource2(), &minus)});
+  BindTo(kModel, kResource);
+  BindTo(kModelB, kResource2);
+  NeckGuest(0, 0, 0, 8);
+  NeckOwner(0, 0, kHolder, kModel, kHolder2, kModelB);
+  CheckNeckUntouched();
+  CheckNeckProgress({.tworow = 600});
+  if (g_failures) DumpLog();
+}
+
+// (f) Slots 0 and 1 both name player 0 with the neck package: neither moves; twoslot once per frame. 300 frames x 2
+// calls = 600 calls; twoslot 300 x 1 = 300; the rejection lines name the lowest slot.
+void CaseNeckTwoSlotsOnePlayer() {
+  Scratch s("neck_f");
+  NeckSetupA(s);
+  SetNeckSlot(1, 1, kRowA.character);
+  NeckOwner(1, 0, kHolder, kModel);
+  CheckNeckUntouched(300);
+  CheckNeckProgress({.twoslot = 300});
+  CHECK(CountExact("ERROR DOA2U neck rejected: twoslot player=0 slot=0") == 3);
+  if (g_failures) DumpLog();
+}
+
+// (g) Case (a)'s fixture with owner 0's byte = 4: skipped, nothing counted, no line in 600 frames.
+void CaseNeckPlayerFourSkipped() {
+  Scratch s("neck_g");
+  NeckSetupA(s);
+  Guest()[OwnerAt(0) + eyes::kOwnerPlayer] = 4;
+  CheckNeckUntouched();
+  CheckNeckSilent();
+  if (g_failures) DumpLog();
+}
+
+// (h) Slot 0's character byte 9 != Row::character 8: `character`. 600 x 1 call.
+void CaseNeckCharacterMismatch() {
+  Scratch s("neck_h");
+  NeckSetupA(s);
+  Guest()[kSlotCharacterAt[0]] = 9;
+  CHECK(kRowA.character != 9);
+  CheckNeckUntouched();
+  CheckNeckProgress({.character = 600});
+  if (g_failures) DumpLog();
+}
+
+// (i) Slot 0's pivot table pointer 0x00640000: outside the image, inside the fake memory's committed low block and clear
+// of every fixture address (kStack 0x00608000 and kFakeImage 0x00680000 are the nearest), so a mutant without the check
+// reads zeros there (h4 = 0) instead of crashing, and the guard then fails since |h4 . C| > 1 mm for T0's row (`model`
+// instead of `table`). 600 x 1 call.
+void CaseNeckTableOutsideImage() {
+  Scratch s("neck_i");
+  const NeckFx fx = NeckSetupA(s);
+  for (uint32_t j = 0; j < 3; ++j) {
+    double v = 0;
+    for (uint32_t i = 0; i < 3; ++i) v += double(fx.h4[i]) * double(fx.chest[i * 4 + j]);
+    CHECK(std::fabs(v) > 0.001);
+  }
+  Put32(eyes::kPivotPointers, 0x00640000);
+  CheckNeckUntouched();
+  CheckNeckProgress({.table = 600});
+  if (g_failures) DumpLog();
+}
+
+// (j) Head row 3 off the guard by 2 mm in x: `model`. 600 x 1 call.
+void CaseNeckHeadOffGuardIsModel() {
+  Scratch s("neck_j");
+  const NeckFx fx = NeckSetupA(s);
+  SetHeadRow3(fx, 0.002f);
+  CheckNeckUntouched();
+  CheckNeckProgress({.model = 600});
+  if (g_failures) DumpLog();
+}
+
+// (k) Two DOA2U slots: slot 0 player 0 (row A, T0) and slot 1 player 1 (row B, T1): each palette moved by its own t,
+// both restored. 300 frames x 2 calls = 600 calls, 600 corrections.
+void CaseNeckTwoPlayersEachOwnT() {
+  Scratch s("neck_k");
+  InstallNeck({NeckEntry(s, "neckA", BuildResource(), &kRowA), NeckEntry(s, "neckB", BuildResource2(), &kRowB)});
+  BindTo(kModel, kResource);
+  BindTo(kModelB, kResource2);
+  const NeckFx fx0 = NeckGuest(0, 0, 0, kRowA.character), fx1 = NeckGuest(1, 1, 1, kRowB.character);
+  NeckOwner(0, 0, kHolder, kModel);
+  NeckOwner(1, 1, kHolder2, kModelB);
+  CheckNeckFixture(fx0, kRowA.v);
+  CheckNeckFixture(fx1, kRowB.v);
+  const neck::Words9 w0 = neck::Moved(fx0.pristine, fx0.chest, kRowA.v, fx0.h4);
+  const neck::Words9 w1 = neck::Moved(fx1.pristine, fx1.chest, kRowB.v, fx1.h4);
+  CHECK(w1 != neck::Moved(fx1.pristine, fx1.chest, kRowA.v, fx0.h4));  // fixture: slot 0's row and table move it otherwise
+  const Bytes before = Palettes(), moved = WithWords(WithWords(before, 0, w0), 1, w1);
+  CHECK(NeckApplied(NeckApply()));
+  CHECK(Palettes() == moved);
+  CHECK(NeckRestored(NeckRestore()));
+  CHECK(Palettes() == before);
+  NeckFrames(299);
+  CheckNeckProgress({.corrections = 600});
+  if (g_failures) DumpLog();
+}
+
+// (l) Bone 17 rewritten by the fixture between APPLY and RESTORE: bones 1 and 21 restored, 17 keeps the fixture's words.
+// 600 x 1 call; rewritten 1 (frame 1 only: later frames move and restore from the rewritten words).
+void CaseNeckRewrittenBoneKept() {
+  Scratch s("neck_l");
+  const NeckFx fx = NeckSetupA(s);
+  const Bytes before = Palettes();
+  CHECK(NeckApplied(NeckApply()));
+  const neck::Vec3 game = {0.61f, -0.72f, 0.83f};
+  for (uint32_t j = 0; j < 3; ++j) PutF(Palette(0) + kMovedAt[1] + 4 * j, game[j]);
+  CHECK(NeckRestored(NeckRestore()));
+  neck::Words9 want = fx.pristine;
+  for (uint32_t j = 0; j < 3; ++j) want[3 + j] = std::bit_cast<uint32_t>(game[j]);
+  CHECK(Palettes() == WithWords(before, 0, want));
+  NeckFrames(599);
+  CheckNeckProgress({.corrections = 600, .rewritten = 1});
+  if (g_failures) DumpLog();
+}
+
+// (m) A lost restore: APPLY, APPLY, then RESTORE. The second APPLY moves from the pristine rows (Moved(pristine), not
+// Moved of the moved rows) and counts stale; one RESTORE gives pristine back. 2 + 598 = 600 calls, all corrected.
+void CaseNeckLostRestoreStale() {
+  Scratch s("neck_m");
+  const NeckFx fx = NeckSetupA(s);
+  const neck::Words9 once = neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4);
+  CHECK(neck::Moved(once, fx.chest, kRowA.v, fx.h4) != once);  // fixture: moving twice differs from moving once
+  const Bytes before = Palettes(), moved = WithWords(before, 0, once);
+  CHECK(NeckApplied(NeckApply()));
+  CHECK(Palettes() == moved);
+  CHECK(NeckApplied(NeckApply()));
+  CHECK(Palettes() == moved);
+  CHECK(NeckRestored(NeckRestore()));
+  CHECK(Palettes() == before);
+  NeckFrames(598);
+  CheckNeckProgress({.corrections = 600, .stale = 1});
+  if (g_failures) DumpLog();
+}
+
+// (n), (o): the eye helpers' p = 1, s = 2 (owner 2 byte 1, slot 2's character byte, slot 2's table = kPivotTable as
+// SetEyeGuest sets it, row 1 written at kPivotTable + 16), one eyes + neck package (CaseEyesAndNeckOnOnePackage's).
+NeckFx NeckEyeSetup(const Scratch& s) {
+  auto entry = EyePackage(s, "both", BuildResource(), &kEyesA);
+  entry.neck = s.Write("both/neck.bin", NeckFile(kRowA.character, kRowA.v[0], kRowA.v[1], kRowA.v[2]));
+  InstallNeck({entry});
+  Bind(kModel);
+  CHECK(kNeckTables[2] == kPivotTable);
+  NeckFx fx = NeckGuest(kEyeP, kEyeS, 2, kRowA.character);
+  SetEyeGuest();     // the eye cases' head, eye slots, slot 2's pointer (kPivotTable) and rows 17/21
+  SetHeadRow3(fx);   // the head's row 3 back on the guard for T2's row 1
+  NeckOwner(kEyeS, kEyeP, kHolder, kModel);
+  fx.pristine = Words9At(kEyeP);
+  CheckNeckFixture(fx, kRowA.v);
+  return fx;
+}
+
+// (n) The real order: the eye writer first (inside the pose build), then APPLY: the eye-fixed rows move by t; RESTORE
+// gives them back bit for bit. 600 x 1 call.
+void CaseNeckAfterEyeWriter() {
+  Scratch s("neck_n");
+  const NeckFx fx = NeckEyeSetup(s);
+  RunEyeWriter();
+  CHECK(EyesCorrected(kEyesA));
+  const neck::Words9 now = Words9At(kEyeP);  // APPLY's input, read before APPLY
+  CheckNeckMoved(kEyeP, neck::Moved(now, fx.chest, kRowA.v, fx.h4), 1);
+  CHECK(Words9At(kEyeP) == now);
+  NeckFrames(599);
+  CheckNeckProgress({.corrections = 600});
+  CHECK(Rejected() == 0);
+  if (g_failures) DumpLog();
+}
+
+// (o) A writer inside the window: APPLY, the eye writer, RESTORE. Bone 1 restored; bones 17/21 keep the eye writer's
+// words (read right after the eye call, before RESTORE): rewritten 2, the tripwire Task 7 reads. 600 x 1 call.
+void CaseNeckEyeWriterInsideWindow() {
+  Scratch s("neck_o");
+  const NeckFx fx = NeckEyeSetup(s);
+  CHECK(NeckApplied(NeckApply()));
+  RunEyeWriter();
+  const neck::Words9 eyed = Words9At(kEyeP);
+  const Bytes after_eye = Palettes();
+  for (size_t i = 3; i < 9; ++i) CHECK(eyed[i] != fx.pristine[i]);  // fixture: the writer did write both eyes
+  CHECK(NeckRestored(NeckRestore()));
+  neck::Words9 want = eyed;
+  for (size_t i = 0; i < 3; ++i) want[i] = fx.pristine[i];
+  CHECK(Palettes() == WithWords(after_eye, kEyeP, want));
+  NeckFrames(599);
+  CheckNeckProgress({.corrections = 600, .rewritten = 2});
+  if (g_failures) DumpLog();
+}
+
+// (p) (A1r I3) Slots 2 and 3 with owner byte 0 and null holders beside the DOA2U slot 0 (player 0): slot 0 moves,
+// twoslot 0. 600 x 1 call.
+void CaseNeckIdleSlotsNoTwoslot() {
+  Scratch s("neck_p");
+  const NeckFx fx = NeckSetupA(s);
+  NeckOwner(2, 0, 0, 0);
+  NeckOwner(3, 0, 0, 0);
+  CheckNeckMoved(0, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
+  CheckNeckProgress({.corrections = 600});
+  if (g_failures) DumpLog();
+}
+
+// (q) (A1r I3) Slot 2 with byte 0 and a registered DOA2U holder (a stale owner) beside a retail slot 0 (byte 0): with
+// the code as written, twoslot 0 and slot 2 moves palette 0 by slot 2's table T2 (Task 5 rules on it). 600 x 1 call.
+void CaseNeckStaleOwnerMovesPalette0() {
+  Scratch s("neck_q");
+  InstallNeck({NeckEntry(s, "neckA", BuildResource(), &kRowA)});
+  Bind(kModel);
+  const NeckFx fx = NeckGuest(0, 2, 2, kRowA.character);
+  NeckOwner(0, 0, kNeckHolder3, kModel2);
+  Put32(kModel2, kResource);  // live slot 0: retail, never bound
+  NeckOwner(2, 0, kHolder, kModel);
+  CheckNeckFixture(fx, kRowA.v);
+  CheckNeckMoved(0, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
+  CheckNeckProgress({.corrections = 600});
+  if (g_failures) DumpLog();
+}
+
+// (r) DOA4_DOA2U_NECK_OFF=1 (set before InstallPackages in this process): case (a)'s fixture untouched, the load line
+// still written, the hooks still set, no progress or rejection line.
+void CaseNeckOffSwitch() {
+#if defined(_WIN32)
+  CHECK(_putenv_s("DOA4_DOA2U_NECK_OFF", "1") == 0);
+#else
+  CHECK(setenv("DOA4_DOA2U_NECK_OFF", "1", 1) == 0);
+#endif
+  Scratch s("neck_r");
+  NeckSetupA(s);
+  CHECK(CountExact("INFO DOA2U neck: neckA character=8") == 1);
+  CHECK(doa4::source_neck_apply_hook != nullptr && doa4::source_neck_restore_hook != nullptr);
+  CheckNeckUntouched();
+  CheckNeckSilent();
+  if (g_failures) DumpLog();
+}
+
+// (s) The rejection-line budget: case (c)'s fixture over 600 frames logs exactly 3 rejection lines.
+void CaseNeckRejectionBudget() {
+  Scratch s("neck_s");
+  NeckSetupMix(s);
+  NeckFrames(600);
+  CHECK(CountExact("ERROR DOA2U neck rejected: mix player=0 slot=0") == 3);
+  CHECK(NeckRejected() == 3);
+  if (g_failures) DumpLog();
+}
+
+// (t) Part 0 = the neck package, part 1 = a registered, ready DOA2U package without a neck file (kModelB over
+// kResource2): moved exactly as (a), mix 0. 600 x 1 call.
+void CaseNeckNecklessPart1NotMix() {
+  Scratch s("neck_t");
+  InstallNeck({NeckEntry(s, "neckA", BuildResource(), &kRowA), NeckEntry(s, "plain", BuildResource2(), nullptr)});
+  BindTo(kModel, kResource);
+  BindTo(kModelB, kResource2);
+  const NeckFx fx = NeckGuest(0, 0, 0, kRowA.character);
+  NeckOwner(0, 0, kHolder, kModel, kHolder2, kModelB);
+  CheckNeckFixture(fx, kRowA.v);
+  CheckNeckMoved(0, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
+  CheckNeckProgress({.corrections = 600});
+  if (g_failures) DumpLog();
+}
+
+// (u) The last slot and the last player (TDX T1.11 / #1047: the loop bounds s < 4 and p < 4 are pinned only by a fixture
+// whose last element is the one that acts): slot 3 names player 3 with the neck package (table T2, character 8): palette
+// 3 moved by its own t (A on T2, palette 3: (26.3, 5.8, -14.9) mm) and restored. 600 x 1 call.
+void CaseNeckLastSlotLastPlayer() {
+  Scratch s("neck_u");
+  InstallNeck({NeckEntry(s, "neckA", BuildResource(), &kRowA)});
+  Bind(kModel);
+  const NeckFx fx = NeckGuest(3, 3, 2, kRowA.character);
+  NeckOwner(3, 3, kHolder, kModel);
+  CheckNeckFixture(fx, kRowA.v);
+  CheckNeckMoved(3, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
+  CheckNeckProgress({.corrections = 600});
+  if (g_failures) DumpLog();
+}
+
 // Fix 2b (DESIGN D4): the source head-chain hook accepts a filled alternate slot (runtime descriptor +0x64), because
 // DOA4's own chain code applies the alternate binding after the hooked step; the main-binding normal-program refusal
 // (+0x60) stays. Arguments: (pattern tag, object, main normal, alternate). One check per row, so a FAIL line names it.
@@ -3015,6 +3542,27 @@ const Case kCases[] = {
     {"bad_neck_file_refuses_package", CaseBadNeckFileRefusesPackage},
     {"same_model_different_neck_refused", CaseSameModelDifferentNeckRefused},
     {"eyes_and_neck_on_one_package", CaseEyesAndNeckOnOnePackage},
+    {"neck_a_slot0_moved_and_restored", CaseNeckSlot0MovedAndRestored},
+    {"neck_b_no_role_untouched", CaseNeckNoRoleUntouched},
+    {"neck_c_retail_beside_is_mix", CaseNeckRetailBesideIsMix},
+    {"neck_d_two_rows_is_tworow", CaseNeckTwoRowsIsTworow},
+    {"neck_e_signed_zero_rows_is_tworow", CaseNeckSignedZeroRowsIsTworow},
+    {"neck_f_two_slots_one_player_is_twoslot", CaseNeckTwoSlotsOnePlayer},
+    {"neck_g_player_byte_4_skipped", CaseNeckPlayerFourSkipped},
+    {"neck_h_character_mismatch", CaseNeckCharacterMismatch},
+    {"neck_i_table_outside_image", CaseNeckTableOutsideImage},
+    {"neck_j_head_off_guard_is_model", CaseNeckHeadOffGuardIsModel},
+    {"neck_k_two_players_each_own_t", CaseNeckTwoPlayersEachOwnT},
+    {"neck_l_rewritten_bone_kept", CaseNeckRewrittenBoneKept},
+    {"neck_m_lost_restore_stale", CaseNeckLostRestoreStale},
+    {"neck_n_after_eye_writer", CaseNeckAfterEyeWriter},
+    {"neck_o_eye_writer_inside_window", CaseNeckEyeWriterInsideWindow},
+    {"neck_p_idle_slots_no_twoslot", CaseNeckIdleSlotsNoTwoslot},
+    {"neck_q_stale_owner_moves_palette0", CaseNeckStaleOwnerMovesPalette0},
+    {"neck_r_off_switch", CaseNeckOffSwitch},
+    {"neck_s_rejection_budget", CaseNeckRejectionBudget},
+    {"neck_t_neckless_part1_not_mix", CaseNeckNecklessPart1NotMix},
+    {"neck_u_last_slot_last_player", CaseNeckLastSlotLastPlayer},
     {"head_chain_output_rule", CaseHeadChainOutputRule},
     {"head_chain_output_wiring", CaseHeadChainOutputWiring},
     {"swap_lock_stripes", CaseSwapLockStripes},
