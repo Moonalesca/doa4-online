@@ -639,7 +639,8 @@ void EyeWriterStandIn(uint8_t* base, uint32_t p, uint32_t s) {
 // thread (a recursive mutex held by this thread refuses another thread's try_lock), only while g_probe.on is set.
 // The guard is held for the body, the stuck check and the after-check probe, and released before Record/RecordReset
 // (R13). That it is still held after the stuck check is pinned by the after-check probe (AfterCheckProbe, case
-// swap_lock_hook_wiring); that Record/RecordReset run after the release is not pinned.
+// swap_lock_hook_wiring). That sub_823391D0's Record runs after the release is not pinned (R16 m4: for sub_82338668,
+// tests/tools/test_doa2u_copies.py's statement-order pin, LOCKED_AFTER, catches RecordReset moved under the lock).
 
 namespace sl = doa4::doa2u_swap_lock;
 
@@ -2289,6 +2290,35 @@ void CaseSwapLockHookWiring() {
     CHECK(a2.contended - b2.contended == 1);
     CHECK(waited >= 90);
   }
+  // 3. R16 (m1): contended, then locked. Stripe 14 is held by another thread when the call starts and released about
+  //    30 ms in, inside kTimeout (100 ms): the wrapper waits, takes 14 and runs the body locked. contended +1 with
+  //    timeouts +0, the one fixture where the two flags differ (NOT timeouts +1: Record given timed_out as contended;
+  //    NOT contended +0: the same with the arguments the other way).
+  {
+    StripeHolder holder(14);
+    CHECK(holder.got());
+    ArmProbe({14, 5}, {4});
+    const sl::Counts b3 = sl::Snapshot();
+    std::thread release([&holder] {  // bounded: one 30 ms sleep, then Release() (which joins within 5 s)
+      std::this_thread::sleep_for(milliseconds(30));
+      holder.Release();
+    });
+    const auto t0 = steady_clock::now();
+    const auto e3 = Drive(sub_823391D0, kSwapChains, 2, 0x5005);
+    const auto waited = duration_cast<milliseconds>(steady_clock::now() - t0).count();
+    const sl::Counts a3 = sl::Snapshot();
+    release.join();
+    g_probe.on = false;
+    PrintDelta("contended then locked", b3, a3);
+    std::printf("  contended-then-locked call took %lld ms\n", (long long)waited);
+    CHECK(Is(e3, {{"imp sub_823391D0", kSwapChains}}));
+    CHECK(g_probe.calls == 1);
+    CHECK(g_probe.ok);  // the body ran with stripes 14 and 5 held (locked, not stood down)
+    CHECK(a3.calls - b3.calls == 1);
+    CHECK(a3.contended - b3.contended == 1);
+    CHECK(a3.timeouts - b3.timeouts == 0);
+    CHECK(waited >= 20);  // it did wait for the holder (lower bound only)
+  }
   CHECK(FreeElsewhere(14));
   if (g_failures) DumpLog();
 }
@@ -2422,7 +2452,8 @@ void CaseSwapLockGuardOrder() {
   const auto give_up = steady_clock::now() + seconds(1);
   while (!entering.load() && steady_clock::now() < give_up) std::this_thread::yield();
   CHECK(entering.load());
-  std::this_thread::sleep_for(milliseconds(50));
+  // R16 (m3): 200 ms (was 50) for B to reach its wait on 4 after `entering`; B's own bound stays 1000 ms.
+  std::this_thread::sleep_for(milliseconds(200));
   CHECK(FreeElsewhere(5));
   holder.Release();
   b.join();  // bounded by B's own 1 s guard timeout
@@ -2450,10 +2481,10 @@ void CaseSwapLockResetCounts() {
   CHECK(CountLines("DOA2U swap lock:") == 0);
   // (b) Stripe 5 held by another thread for the whole call: the wrapper waits kTimeout, stands down (the copy runs
   //     unlocked) and counts a contended, timed-out reset call, with one warning.
+  const sl::Counts b2 = sl::Snapshot();
   {
     StripeHolder holder(5);
     CHECK(holder.got());
-    const sl::Counts b2 = sl::Snapshot();
     const auto t0 = steady_clock::now();
     const auto e2 = Drive(sub_82338668, kSwapChains, 0x6004, 0x6005);
     const auto waited = duration_cast<milliseconds>(steady_clock::now() - t0).count();
@@ -2468,7 +2499,51 @@ void CaseSwapLockResetCounts() {
     CHECK(a2.calls - b2.calls == 0);
     CHECK(waited >= 90);
   }
+  // (b2) R16 (m2): a second stand-down. Counted (reset_timeouts +2 since before (b)), and no second warning: the WARN
+  //      is one-shot (NOT one per timed-out call, whose second line would carry reset_timeouts=2; see the end).
+  {
+    StripeHolder holder(5);
+    CHECK(holder.got());
+    const auto e3 = Drive(sub_82338668, kSwapChains, 0x6004, 0x6005);
+    const sl::Counts a3 = sl::Snapshot();
+    holder.Release();
+    PrintDelta("reset stand-down x2", b2, a3);
+    CHECK(Is(e3, {{"copy sub_82338668", kSwapChains}}));
+    CHECK(a3.reset_timeouts - b2.reset_timeouts == 2);
+  }
+  // (c) R16 (m1): contended, then locked. Stripe 5 is held by another thread when the call starts and released about
+  //     30 ms in, inside kTimeout (100 ms): the copy runs with stripe 5 held. reset_contended +1 with reset_timeouts +0,
+  //     the one fixture where the two flags differ (NOT reset_contended +0 / reset_timeouts +1: RecordReset swaps them).
+  {
+    StripeHolder holder(5);
+    CHECK(holder.got());
+    ArmProbe({5}, {14});
+    const sl::Counts b4 = sl::Snapshot();
+    std::thread release([&holder] {  // bounded: one 30 ms sleep, then Release() (which joins within 5 s)
+      std::this_thread::sleep_for(milliseconds(30));
+      holder.Release();
+    });
+    const auto t0 = steady_clock::now();
+    const auto e4 = Drive(sub_82338668, kSwapChains, 0x6004, 0x6005);
+    const auto waited = duration_cast<milliseconds>(steady_clock::now() - t0).count();
+    const sl::Counts a4 = sl::Snapshot();
+    release.join();
+    g_probe.on = false;
+    PrintDelta("reset contended then locked", b4, a4);
+    std::printf("  reset contended-then-locked call took %lld ms\n", (long long)waited);
+    CHECK(Is(e4, {{"copy sub_82338668", kSwapChains}}));
+    CHECK(g_probe.calls == 1);
+    CHECK(g_probe.ok);  // the copy ran with stripe 5 held (locked, not stood down)
+    CHECK(a4.reset_calls - b4.reset_calls == 1);
+    CHECK(a4.reset_contended - b4.reset_contended == 1);
+    CHECK(a4.reset_timeouts - b4.reset_timeouts == 0);
+    CHECK(a4.calls - b4.calls == 0);
+    CHECK(waited >= 20);  // it did wait for the holder (lower bound only)
+  }
+  // One warning over the whole case, from (b): the first line pins its value, the second counts every RecordReset
+  // WARN line whatever its value (each format line carries ` reset_timeouts=`).
   CHECK(CountLines2("WARN DOA2U swap lock:", "reset_timeouts=1") == 1);
+  CHECK(CountLines2("WARN DOA2U swap lock:", " reset_timeouts=") == 1);
   CHECK(FreeElsewhere(5));
   if (g_failures) DumpLog();
 }
