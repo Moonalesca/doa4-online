@@ -2600,7 +2600,7 @@ static RealRun RunRealImport(const RealEnv& env, const std::string& case_name, c
                     ConvertFailure* f) -> std::optional<SuitOutput> {
       if (opt.fma3 >= 0) _set_FMA3_enable(opt.fma3);
       const auto t0 = Clock::now();
-      auto r = ConvertSuit(s, g, in, Level::kM1, &tok, nullptr, f);
+      auto r = ConvertSuit(s, g, in, kImportLevel, &tok, nullptr, f);  // the production level (X040-R23)
       const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
       run.suit_ms[size_t(&s - Suits().data())] = ms;
       return r;
@@ -2746,7 +2746,7 @@ static int ConvertAllDirect(const RealEnv& env, const Files& oracle, const std::
       std::optional<SuitOutput> out;
       ConvertFailure f;
       try {
-        out = ConvertSuit(s, *girl, ReadSuitInputs(*set, s, *girl), Level::kM1, nullptr, nullptr, &f);
+        out = ConvertSuit(s, *girl, ReadSuitInputs(*set, s, *girl), kImportLevel, nullptr, nullptr, &f);  // X040-R23
       } catch (const std::exception& e) {
         f.what = e.what();
       }
