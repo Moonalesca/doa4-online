@@ -144,11 +144,47 @@ std::string FormatMB(uint64_t bytes) {
 }
 
 #ifdef _WIN32
-// D4's mutex name: "Local\doa4-doa2u-importer-" + 16 lower hex of FNV-1a 64 over the exe folder's UTF-8, ASCII-lower-
-// cased.
+// The exe folder's identity (D4 as amended, ruling T2-I1): the final path of a handle to the folder
+// (GetFinalPathNameByHandleW: 8.3 names, subst drives and junctions resolved), lower-cased over full Unicode
+// (LCMapStringEx, invariant locale), without a trailing separator, as UTF-8. When the folder cannot be opened, the
+// path as given goes through the same folding.
+std::string FolderIdentity(const fs::path& exe_folder) {
+  std::wstring text = exe_folder.wstring();
+  const HANDLE folder = CreateFileW(exe_folder.c_str(), FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (folder != INVALID_HANDLE_VALUE) {
+    const DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    const DWORD size = GetFinalPathNameByHandleW(folder, nullptr, 0, flags);
+    if (size > 0) {
+      std::wstring final_path(size, L'\0');
+      const DWORD got = GetFinalPathNameByHandleW(folder, final_path.data(), size, flags);
+      if (got > 0 && got < size) {
+        final_path.resize(got);
+        text = final_path;
+      }
+    }
+    CloseHandle(folder);
+  }
+  if (!text.empty()) {
+    const int n = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, text.data(), int(text.size()), nullptr, 0,
+                                nullptr, nullptr, 0);
+    if (n > 0) {
+      std::wstring lower(size_t(n), L'\0');
+      if (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, text.data(), int(text.size()), lower.data(), n,
+                        nullptr, nullptr, 0) == n) {
+        text = lower;
+      }
+    }
+  }
+  while (text.size() > 1 && (text.back() == L'\\' || text.back() == L'/')) text.pop_back();
+  return Utf8(fs::path(text));
+}
+
+// D4's mutex name: "Local\doa4-doa2u-importer-" + 16 lower hex of FNV-1a 64 over FolderIdentity(exe folder).
 std::wstring LockName(const fs::path& exe_folder) {
   uint64_t hash = 14695981039346656037ull;
-  for (const char c : AsciiLower(Utf8(exe_folder))) {
+  for (const char c : FolderIdentity(exe_folder)) {
     hash ^= static_cast<unsigned char>(c);
     hash *= 1099511628211ull;
   }
@@ -428,9 +464,14 @@ std::string SwapIn(const fs::path& exe_folder, std::string* log, int fail_at) {
   const fs::path current = exe_folder / kFolder, old = exe_folder / kOldFolder;
   const fs::path incoming = exe_folder / kNewFolder / kFolder;
 
-  // Step 0: a leftover doa2u.old goes first (P8); failing that, the swap is refused.
+  // Step 0: a leftover doa2u.old goes first (P8); failing that, the swap is refused. Never when doa2u is missing: then
+  // doa2u.old is the only importer (a D5 state; ruling T2-I2).
   if (fail_at == 0) {
     AddLog(log, "swap step 0 (remove doa2u.old): failed by the test");
+    return kInUseText;
+  }
+  if (!Present(current) && Present(old)) {
+    AddLog(log, "swap step 0: doa2u is missing and doa2u.old holds the old importer, so it is not removed");
     return kInUseText;
   }
   std::string error;

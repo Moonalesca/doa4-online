@@ -45,6 +45,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#pragma comment(lib, "user32.lib")  // CharLowerBuffW (the test's own case folding)
 #endif
 
 static int g_failures = 0;
@@ -737,9 +738,23 @@ static uint64_t Fnv1a64(const std::string& bytes) {
   }
   return h;
 }
+// The folder's identity as D4 (amended, T2-I1) defines it, worked out here with other calls than the code's: the final
+// path of a handle to the folder, lower-cased by CharLowerBuffW (the code uses LCMapStringEx), no trailing separator.
+static std::string CanonicalIdentity(const fs::path& folder) {
+  const HANDLE h = CreateFileW(folder.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return "<the folder did not open>";
+  std::vector<wchar_t> buf(32768);
+  const DWORD n = GetFinalPathNameByHandleW(h, buf.data(), DWORD(buf.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  CloseHandle(h);
+  if (n == 0 || n >= buf.size()) return "<no final path>";
+  std::wstring w(buf.data(), n);
+  CharLowerBuffW(w.data(), DWORD(w.size()));
+  while (w.size() > 1 && (w.back() == wchar_t(92) || w.back() == L'/')) w.pop_back();
+  return doa4::Utf8(fs::path(w));
+}
 static std::wstring ExpectedLockName(const fs::path& exe) {
-  std::string text = doa4::Utf8(exe);
-  for (char& c : text) c = (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c;
+  const std::string text = CanonicalIdentity(exe);
   char hex[17];
   std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long)Fnv1a64(text));
   std::wstring name = L"Local";
@@ -835,6 +850,97 @@ static void TestFolderLock() {
 #else
   FolderLock lock(NewExe("lock", false));
   CHECK(lock.held());  // other platforms: always held
+#endif
+}
+
+#ifdef _WIN32
+// Runs `body` while another thread holds FolderLock(held) (created and released on that thread).
+static void WhileHeldElsewhere(const fs::path& held, const std::function<void(bool)>& body) {
+  std::mutex m;
+  std::condition_variable cv;
+  bool acquired = false, release = false, holder_held = false;
+  std::thread holder([&] {
+    FolderLock lock(held);
+    {
+      std::lock_guard<std::mutex> g(m);
+      acquired = true;
+      holder_held = lock.held();
+    }
+    cv.notify_all();
+    std::unique_lock<std::mutex> u(m);
+    cv.wait(u, [&] { return release; });
+  });
+  {
+    std::unique_lock<std::mutex> u(m);
+    cv.wait(u, [&] { return acquired; });
+  }
+  body(holder_held);
+  {
+    std::lock_guard<std::mutex> g(m);
+    release = true;
+  }
+  cv.notify_all();
+  holder.join();
+}
+static bool LockFree(const fs::path& folder) { return FolderLock(folder).held(); }
+#endif
+
+static void TestFolderLockIdentity() {
+#ifdef _WIN32
+  Row("folder_lock_identity");  // ruling T2-I1: every spelling of one folder shares one lock
+  const fs::path base = Fresh("lockid");
+  const std::string upper_o{char(0xC3), char(0x96)}, lower_o{char(0xC3), char(0xB6)};  // U+00D6, U+00F6
+  const fs::path game = base / doa4::PathFromUtf8("G" + upper_o + "ame");
+  const fs::path game_lower = base / doa4::PathFromUtf8("g" + lower_o + "ame");  // the same folder on NTFS
+  const fs::path plain = base / "plain";
+  const fs::path junction = base / "jplain";  // ASCII paths for mklink
+  CHECK(Mkdirs(game) && Mkdirs(plain));
+  std::error_code ec;
+  CHECK(fs::equivalent(game, game_lower, ec));  // precondition: NTFS folds the non-ASCII case
+  const std::string cmd = "mklink /J \"" + doa4::Utf8(junction) + "\" \"" + doa4::Utf8(plain) + "\" >nul 2>&1";
+  CHECK(std::system(cmd.c_str()) == 0);  // mklink failing FAILS the row
+  CHECK(fs::equivalent(junction, plain, ec));
+  CHECK(CanonicalIdentity(game) == CanonicalIdentity(game_lower));
+  CHECK(CanonicalIdentity(junction) == CanonicalIdentity(plain));
+  WhileHeldElsewhere(game, [&](bool holder_held) {
+    CHECK(holder_held);
+    CHECK(!LockFree(game));
+    CHECK(!LockFree(game_lower));         // another case, outside ASCII
+    CHECK(!LockFree(UpperAscii(game)));   // another case, ASCII
+    CHECK(!LockFree(game / ""));          // a trailing separator
+    CHECK(!LockFree(base / "." / game.filename()));  // a "." in the path
+    CHECK(LockFree(plain));               // another folder: another lock
+    const HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, ExpectedLockName(game_lower).c_str());  // the name D4 gives
+    CHECK(h != nullptr);
+    if (h) CloseHandle(h);
+  });
+  WhileHeldElsewhere(plain, [&](bool holder_held) {
+    CHECK(holder_held);
+    CHECK(!LockFree(junction));           // through a junction to it
+    CHECK(!LockFree(junction / ""));
+    CHECK(LockFree(game));
+  });
+  WhileHeldElsewhere(junction, [&](bool holder_held) {
+    CHECK(holder_held);
+    CHECK(!LockFree(plain));              // and the other way round
+  });
+  // an 8.3 short name, where the volume makes one
+  wchar_t short_name[MAX_PATH] = {};
+  const fs::path long_folder = base / "a_rather_long_folder_name";
+  CHECK(Mkdirs(long_folder));
+  const DWORD n = GetShortPathNameW(long_folder.c_str(), short_name, MAX_PATH);
+  if (n > 0 && n < MAX_PATH && fs::path(short_name).filename() != long_folder.filename()) {
+    WhileHeldElsewhere(long_folder, [&](bool holder_held) {
+      CHECK(holder_held);
+      CHECK(!LockFree(fs::path(short_name)));
+    });
+    std::printf("  folder_lock_identity: 8.3 row ran (%s)\n", doa4::Utf8(fs::path(short_name).filename()).c_str());
+  } else {
+    std::printf("  folder_lock_identity: 8.3 row not run (the volume makes no short names)\n");
+  }
+  std::string err;
+  CHECK(RemoveTreeNoLinks(junction, &err));
+  CHECK(Exists(plain));
 #endif
 }
 
@@ -1074,6 +1180,79 @@ static void TestSwapAfterRenameBackFailure() {
 #endif
 }
 
+static void TestSwapStep0KeepsOnlyImporter() {
+  Row("swap_step0_d5_state");  // ruling T2-I2: SwapIn called on a D5 state never deletes the only importer
+  const fs::path exe = SwapExe("step0_d5");
+  std::error_code ec;
+  fs::rename(exe / kFolder, exe / kOldFolder, ec);  // doa2u missing, doa2u.old = the old importer
+  CHECK(!ec);
+  std::string log;
+  CHECK_EQ_STR(SwapIn(exe, &log), kInUseText);
+  CHECK(Contains(log, "doa2u.old holds the old importer"));
+  CHECK(Listing(exe / kOldFolder) == OldTree());
+  CHECK(!Exists(exe / kFolder));
+  CHECK(Listing(exe / kNewFolder / kFolder) == NewTree());  // nothing else moved either
+}
+
+static void TestD5ThroughGetImporter() {
+  Row("d5_through_get_importer");  // review minor 1: the failure clean-up never removes doa2u.old
+  const fs::path exe = NewExe("d5_get");
+  Fakes f;
+  const GetRun run = RunGet(exe, f, [] { return false; }, 3);
+  CHECK(run.r.outcome == Outcome::kUnpackFailed);
+  CHECK_EQ_STR(run.r.detail, kInUseText);
+  CHECK(Contains(run.r.log, kPutBackNote));
+  CHECK(!Exists(exe / kFolder));
+  CHECK(Listing(exe / kOldFolder) == OldTree());  // the only copy of the old importer survives the failure clean-up
+  CHECK(!Exists(exe / kNewFolder) && !Exists(exe / kDownloadFolder));
+  CleanUpAtStart(exe);
+  CHECK(Listing(exe / kFolder) == OldTree());
+}
+
+static void TestUnreachedRefusals() {
+  // review minor 3: the refusal branches of GetImporter's steps that no other row reaches
+  const auto common = [](const fs::path& exe, const Fakes& f, const GetRun& run) {
+    CHECK(Listing(exe / kFolder) == OldTree());
+    CHECK(!Exists(exe / kDownloadFolder) && !Exists(exe / kNewFolder) && !Exists(exe / kOldFolder));
+    if (run.r.outcome == Outcome::kOk) std::printf("  unexpected kOk, log \"%s\"\n", run.r.log.c_str());
+    CHECK(f.unpack.calls == 0);
+  };
+  Row("refuse download folder not creatable");  // a FILE named doa2u_download
+  {
+    const fs::path exe = NewExe("dlfile");
+    CHECK(WriteFile(exe / kDownloadFolder, "a file where the folder goes"));
+    Fakes f;
+    const GetRun run = RunGet(exe, f);
+    CHECK(run.r.outcome == Outcome::kDownloadFailed);
+    CHECK_EQ_STR(run.r.detail, "an unexpected error");
+    CHECK(Contains(run.r.log, kDownloadFolder));
+    CHECK(f.get.calls == 0);
+    common(exe, f, run);
+  }
+  Row("refuse part not creatable");  // a FOLDER named <name>.part
+  {
+    const fs::path exe = NewExe("partdir");
+    CHECK(Mkdirs(PartFile(exe)));
+    Fakes f;
+    const GetRun run = RunGet(exe, f);
+    CHECK(run.r.outcome == Outcome::kDownloadFailed);
+    CHECK_EQ_STR(run.r.detail, "the download could not be written");
+    CHECK(f.get.calls == 0);
+    common(exe, f, run);
+  }
+  Row("cancel before the unpack");  // Cancel once the last byte arrived: read before the unpack starts
+  {
+    const fs::path exe = NewExe("cancel_unpack");
+    Fakes f;
+    FakeGet* get = &f.get;
+    const GetRun run = RunGet(exe, f, [get] { return get->accepted == kZipBytes; });
+    CHECK(run.r.outcome == Outcome::kCancelled);
+    CHECK_EQ_STR(run.r.detail, "");
+    CHECK(f.get.calls == 1 && f.get.stop_chunk == 0 && f.get.accepted == kZipBytes);  // the GET itself finished
+    common(exe, f, run);
+  }
+}
+
 static void TestGetOkOldFileHeld() {
 #ifdef _WIN32
   Row("get_ok_old_file_held");  // R-PF17
@@ -1128,6 +1307,10 @@ int main() {
   TestGetCancelMidStream();
   TestSwapAfterRenameBackFailure();
   TestGetOkOldFileHeld();
+  TestFolderLockIdentity();
+  TestSwapStep0KeepsOnlyImporter();
+  TestD5ThroughGetImporter();
+  TestUnreachedRefusals();
 
   // Links first (never followed), then the rest of the temp root.
   std::string err;

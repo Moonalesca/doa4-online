@@ -91,8 +91,9 @@ bool SameDrive(const std::filesystem::path& a, const std::filesystem::path& b);
 inline constexpr const char* kInUseText = "the importer folder is in use";
 inline constexpr const char* kPutBackNote = "the next start puts the old importer back";
 
-// Spec 4.3 step 5, from <exe>/doa2u_new/doa2u. Steps: 0 remove a leftover doa2u.old (RemoveWorkFolder); 1 rename
-// doa2u -> doa2u.old (skipped when doa2u is absent); 2 rename doa2u_new/doa2u -> doa2u, on failure rename doa2u.old
+// Spec 4.3 step 5, from <exe>/doa2u_new/doa2u. Steps: 0 remove a leftover doa2u.old (RemoveWorkFolder), refused
+// (kInUseText, nothing touched) when doa2u is missing and doa2u.old present (a D5 state: it is the only importer);
+// 1 rename doa2u -> doa2u.old (skipped when doa2u is absent); 2 rename doa2u_new/doa2u -> doa2u, on failure rename doa2u.old
 // back (when step 1 ran). A failed rename in step 1, step 2 or the rename back is retried up to 10 times, 200 ms apart
 // (D10), before it counts as failed. "" when done, else kInUseText; *log (may be null) gets the system error(s), and
 // kPutBackNote when the rename back failed too (D5: doa2u is then missing and doa2u.old holds the old importer).
@@ -112,8 +113,11 @@ std::vector<std::string> CleanUpAtStart(const std::filesystem::path& exe_folder)
 // exe_folder or a relative one: false, nothing touched, *error says why); then RemoveTreeNoLinks(exe_folder / name).
 bool RemoveWorkFolder(const std::filesystem::path& exe_folder, std::string_view name, std::string* error);
 
-// D4. Windows: a named mutex "Local\doa4-doa2u-importer-<16 lower hex of FNV-1a 64 over the exe folder's UTF-8,
-// ASCII-lower-cased>", acquired with a zero wait (WAIT_ABANDONED counts as acquired). Other platforms: always held.
+// D4 (as amended by ruling T2-I1). Windows: a named mutex "Local\doa4-doa2u-importer-<16 lower hex of FNV-1a 64 over
+// the exe folder's identity>", acquired with a zero wait (WAIT_ABANDONED counts as acquired). The identity is the UTF-8
+// of the folder's final path (GetFinalPathNameByHandleW on a handle to it: 8.3 names, subst drives and junctions
+// resolved), lower-cased over full Unicode, without a trailing separator; when the folder cannot be opened, the path
+// as given, folded the same way. So every spelling of one folder shares one lock. Other platforms: always held.
 // Create and destroy it on one thread (a mutex is owned by the thread that acquired it, and the same thread may
 // acquire it again).
 class FolderLock {
@@ -164,8 +168,9 @@ struct GetDeps {
 // cannot be read) -> "the download was damaged"; unpack kRefused -> kUnpackFailed with its detail; unpack kCancelled
 // -> kCancelled; SwapIn failure -> kUnpackFailed kInUseText; an exception (or a relative exe folder) ->
 // kDownloadFailed "an unexpected error" (P16). Every non-kOk outcome reached under the lock removes doa2u_new and
-// doa2u_download (the .part with it) and leaves doa2u as it was (except D5's rename-back failure); all deletes go
-// through RemoveWorkFolder. swap_fail_at is SwapIn's fail_at (tests only).
+// doa2u_download (the .part with it), except the D5-repair failure (nothing deleted), never doa2u.old, and leaves
+// doa2u as it was (except D5's rename-back failure); all deletes go through RemoveWorkFolder. swap_fail_at is SwapIn's
+// fail_at (tests only).
 GetResult GetImporter(const std::filesystem::path& exe_folder, const Pin& pin, const GetDeps& deps,
                       const std::function<bool()>& cancelled, const std::function<void(const GetProgress&)>& progress,
                       int swap_fail_at = -1);
