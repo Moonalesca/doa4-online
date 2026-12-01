@@ -1480,6 +1480,315 @@ void CaseRealImageShaders() {
   if (g_failures) DumpLog();
 }
 
+// ---- fix 3 part B: layered materials weight each layer by its own alpha (kinds 3 and 4) ---------------------------
+//
+// A minimal reader of the Xenos pixel-shader microcode fields the fix 3 Task 4 ruling uses
+// (np_runs/d2u2lk/fix3/t4/RULING.md; field layouts as in the SDK's rex/graphics/format/ucode.h, the same fields as the
+// ruling's tool ucode_dis.py). Blob: big-endian dwords; +4 = ucode start, +8 = ucode size (the ucode is the blob's
+// tail). The ucode starts with control-flow clauses; their exec clauses name the instruction slots (3 dwords each) in
+// execution order, each slot an ALU instruction or a fetch. An ALU instruction has a vector half and a scalar half
+// that read their sources before either writes.
+namespace ucode {
+
+struct Src {
+  int reg = 0;  // low 6 bits: register number; 0x40 relative; 0x80 absolute value (registers only)
+  bool is_reg = false;
+  int swizzle = 0;
+  bool negate = false;
+};
+struct Instr {
+  uint32_t off = 0;           // byte offset in the blob
+  bool fetch = false;
+  bool conditional = false;   // inside a conditional or predicated exec clause, or itself predicated
+  uint32_t w0 = 0, w1 = 0, w2 = 0;
+  // ALU
+  int vop = 0, sop = 0, vdst = 0, sdst = 0, vmask = 0, smask = 0;
+  bool exported = false, vrel = false, srel = false, vclamp = false, sclamp = false;
+  Src src[3];
+  // fetch
+  int fop = 0, fdst = 0, fdst_swizzle = 0;
+  bool fdst_rel = false;
+};
+constexpr int kMad = 11, kMax = 2, kAdd = 0;  // vector opcodes
+constexpr int kMaxs = 5;                       // scalar opcode
+constexpr int kTextureFetch = 1;               // fetch opcode
+constexpr int kW = 3;
+
+uint32_t Be32(const Bytes& b, size_t at) {
+  return uint32_t(b[at]) << 24 | uint32_t(b[at + 1]) << 16 | uint32_t(b[at + 2]) << 8 | uint32_t(b[at + 3]);
+}
+// The component an ALU vector source reads in lane `lane`.
+int VectorLane(int swizzle, int lane) { return ((swizzle >> (2 * lane)) + lane) & 3; }
+// The two components a one-operand two-component scalar op (maxs) reads: a, b.
+int ScalarA(int swizzle) { return (3 + ((swizzle >> 6) & 3)) & 3; }
+int ScalarB(int swizzle) { return swizzle & 3; }
+
+// The executed instructions in order, from the exec clauses up to the first exec-end. Empty with *why set on a blob
+// this reader cannot follow.
+std::vector<Instr> Decode(const Bytes& blob, std::string* why) {
+  std::vector<Instr> out;
+  if (blob.size() < 12) return *why = "blob shorter than its header", out;
+  const uint32_t start = Be32(blob, 4), size = Be32(blob, 8);
+  if (size == 0 || size % 12 || start > blob.size() || blob.size() - start != size)
+    return *why = "ucode start/size do not end at the blob end", out;
+  std::vector<uint32_t> words(size / 4);
+  for (size_t i = 0; i < words.size(); ++i) words[i] = Be32(blob, start + 4 * i);
+  const uint32_t slots = size / 12;
+  uint32_t first_instr = slots;
+  bool ended = false;
+  for (uint32_t i = 0; i < first_instr && !ended; ++i) {
+    const uint32_t d0 = words[3 * i], d1 = words[3 * i + 1], d2 = words[3 * i + 2];
+    const uint32_t lo[2] = {d0, (d1 >> 16) | (d2 << 16)}, hi[2] = {d1 & 0xFFFF, d2 >> 16};
+    for (int h = 0; h < 2 && !ended; ++h) {
+      const uint32_t op = (hi[h] >> 12) & 0xF;
+      if (!((op >= 1 && op <= 6) || op == 13 || op == 14)) continue;  // not an exec clause
+      const uint32_t address = lo[h] & 0xFFF, count = (lo[h] >> 12) & 7, sequence = (lo[h] >> 16) & 0xFFF;
+      if (count) first_instr = std::min(first_instr, address);
+      for (uint32_t k = 0; k < count; ++k) {
+        const uint32_t slot = address + k;
+        if (slot >= slots) return *why = "an exec clause names a slot past the ucode", std::vector<Instr>{};
+        Instr in;
+        in.off = start + 12 * slot;
+        in.fetch = (sequence >> (2 * k)) & 1;
+        in.conditional = op >= 3;  // cexec, cexece, pexec, pexece, cexec_pc, cexece_pc
+        in.w0 = words[3 * slot];
+        in.w1 = words[3 * slot + 1];
+        in.w2 = words[3 * slot + 2];
+        if (in.fetch) {
+          in.fop = in.w0 & 0x1F;
+          in.fdst = (in.w0 >> 12) & 0x3F;
+          in.fdst_rel = (in.w0 >> 18) & 1;
+          in.fdst_swizzle = in.w1 & 0xFFF;
+          if ((in.w1 >> 31) & 1) in.conditional = true;
+        } else {
+          in.vdst = in.w0 & 0x3F;
+          in.vrel = (in.w0 >> 6) & 1;
+          in.sdst = (in.w0 >> 8) & 0x3F;
+          in.srel = (in.w0 >> 14) & 1;
+          in.exported = (in.w0 >> 15) & 1;
+          in.vmask = (in.w0 >> 16) & 0xF;
+          in.smask = (in.w0 >> 20) & 0xF;
+          in.vclamp = (in.w0 >> 24) & 1;
+          in.sclamp = (in.w0 >> 25) & 1;
+          in.sop = (in.w0 >> 26) & 0x3F;
+          if ((in.w1 >> 28) & 1) in.conditional = true;
+          in.vop = (in.w2 >> 24) & 0x1F;
+          in.src[0] = {int((in.w2 >> 16) & 0xFF), bool((in.w2 >> 31) & 1), int((in.w1 >> 16) & 0xFF), bool((in.w1 >> 26) & 1)};
+          in.src[1] = {int((in.w2 >> 8) & 0xFF), bool((in.w2 >> 30) & 1), int((in.w1 >> 8) & 0xFF), bool((in.w1 >> 25) & 1)};
+          in.src[2] = {int(in.w2 & 0xFF), bool((in.w2 >> 29) & 1), int(in.w1 & 0xFF), bool((in.w1 >> 24) & 1)};
+        }
+        out.push_back(in);
+      }
+      if (op == 2 || op == 4 || op == 6 || op == 14) ended = true;  // exec-end
+    }
+  }
+  if (!ended) return *why = "no exec-end clause", std::vector<Instr>{};
+  return out;
+}
+
+// Does `in` write temporary register reg.comp? Relative destinations count as writing every register.
+bool VectorWrites(const Instr& in, int reg, int comp) {
+  if (in.fetch) {
+    const int sel = (in.fdst_swizzle >> (3 * comp)) & 7;  // 7 = component not written
+    return sel != 7 && (in.fdst_rel || in.fdst == reg);
+  }
+  return !in.exported && ((in.vmask >> comp) & 1) && (in.vrel || in.vdst == reg);
+}
+bool ScalarWrites(const Instr& in, int reg, int comp) {
+  return !in.fetch && !in.exported && ((in.smask >> comp) & 1) && (in.srel || in.sdst == reg);
+}
+bool Writes(const Instr& in, int reg, int comp) { return VectorWrites(in, reg, comp) || ScalarWrites(in, reg, comp); }
+
+// Index of the last instruction before `before` that writes reg.comp, or -1 (the value is the shader's input).
+int LastWriter(const std::vector<Instr>& code, int before, int reg, int comp) {
+  for (int j = before - 1; j >= 0; --j)
+    if (Writes(code[size_t(j)], reg, comp)) return j;
+  return -1;
+}
+bool PlainRegister(const Src& s) { return s.is_reg && (s.reg & 0xC0) == 0 && !s.negate; }
+
+// If `in` copies some register's .w unchanged into reg.comp (the scalar `maxs reg.comp = src.ww`, or a vector
+// `max reg = src, src` whose lane comp reads src.w), unconditionally and by exactly one half: that source register.
+// Otherwise -1.
+int CopiedWSource(const Instr& in, int reg, int comp) {
+  if (in.fetch || in.exported || in.conditional) return -1;
+  const bool v = VectorWrites(in, reg, comp), s = ScalarWrites(in, reg, comp);
+  if (v == s) return -1;  // neither half, or both
+  if (s) {
+    const Src& a = in.src[2];
+    if (in.sop != kMaxs || in.sclamp || in.srel || !PlainRegister(a)) return -1;
+    if (ScalarA(a.swizzle) != kW || ScalarB(a.swizzle) != kW) return -1;
+    return a.reg & 0x3F;
+  }
+  const Src& a = in.src[0];
+  const Src& b = in.src[1];
+  if (in.vop != kMax || in.vclamp || in.vrel || !PlainRegister(a) || !PlainRegister(b)) return -1;
+  if (a.reg != b.reg || VectorLane(a.swizzle, comp) != kW || VectorLane(b.swizzle, comp) != kW) return -1;
+  return a.reg & 0x3F;
+}
+
+}  // namespace ucode
+
+// With DOA4_TEST_IMAGE: the image loaded at 0x82000000 (true), or SKIPPED printed (false, *skipped). A set but unusable
+// image is a failure, not a skip.
+bool LoadTestImage(bool* skipped) {
+  *skipped = false;
+  std::string path;
+#if defined(_WIN32)
+  char* value = nullptr;
+  size_t length = 0;
+  if (_dupenv_s(&value, &length, "DOA4_TEST_IMAGE") == 0 && value) path = value;
+  std::free(value);
+#else
+  if (const char* value = std::getenv("DOA4_TEST_IMAGE")) path = value;
+#endif
+  if (path.empty()) {
+    std::printf("SKIPPED (DOA4_TEST_IMAGE unset)\n");
+    *skipped = true;
+    return false;
+  }
+  std::ifstream f(path, std::ios::binary);
+  Bytes image{std::istreambuf_iterator<char>(f), {}};
+  CHECK(image.size() == 0x01600000);
+  if (image.size() != 0x01600000) return false;
+  std::memcpy(Guest() + 0x82000000, image.data(), image.size());
+  return true;
+}
+
+std::string HexOf(std::span<const uint8_t> b) {
+  std::string s;
+  char two[3];
+  for (const uint8_t c : b) {
+    std::snprintf(two, sizeof two, "%02x", c);
+    s += two;
+  }
+  return s;
+}
+
+// Fix 3 part B (D5, ruling F3-R10..R12): in the kind 3 and kind 4 material shaders each layer lerp
+//   add L = L - B;  mad B = L * weight + B
+// weights the colour lanes (x, y, z) by the alpha its own layer texture fetched into L.w, and the alpha lane (w) by
+// r5.w as before (output alpha unchanged). Found by decoding, not by offset: a layer lerp MAD is a vector mad whose
+// addend register is its destination B, whose first operand L was last written by `add L = L, -B`, and L before that
+// by a texture fetch that puts the texel's w into L.w. For each such MAD:
+//   (a) the weight's x, y and z lanes all read one component c of one register R, and R.c was last written, before
+//       the MAD, by an unconditional copy of L.w (scalar `maxs R.c = L.ww` or a vector max of L with itself), and the
+//       last write of L.w before that copy is the layer's fetch (a vector write co-issued with the copy is allowed:
+//       both halves read before they write);
+//   (b) the weight's w lane is r5.w (a pixel-shader input never written before the MAD), directly or through such a
+//       copy of r5.w.
+// Kinds 1 and 2 must derive the same bytes as at e195114 (their SHA-256 pinned here), and every recipe copies only
+// from the image's read-only data (0x82000000..0x822F0000).
+void CaseLayerWeightIsLayerAlpha() {
+  bool skipped;
+  if (!LoadTestImage(&skipped)) return;
+  const uint8_t* base = Guest();
+  constexpr int kWeightReg = 5;  // r5.w: the input weight the lerps used before fix 3 (RULING.md)
+  const char* const kE195114Sha[3] = {
+      "",
+      "a05f79b9806e84a48cbdb536f20c0d39532c4e09778b1e5eafa7d81e47ea50da",   // material_shader_1 at e195114
+      "f16129e188f0e365e721c969d603c3c747cc6901a2f3fadde3635946a493e975",   // material_shader_2 at e195114
+  };
+  for (unsigned kind = 1; kind <= 4; ++kind) {
+    const auto* recipe = doa4::doa2u::MaterialShaderRecipe(kind);
+    CHECK(recipe != nullptr);
+    if (!recipe) continue;
+    bool read_only = true;
+    for (const auto& p : recipe->pieces)
+      if (p.address != 0 && (p.address < 0x82000000u || p.address >= 0x822F0000u || 0x822F0000u - p.address < p.length))
+        read_only = false;
+    if (!read_only) std::printf("  %s: a piece copies from outside 0x82000000..0x822F0000\n", recipe->name);
+    CHECK(read_only);
+    std::string reason;
+    const Bytes blob = doa4::doa2u::DeriveShader(base, 0x82000000, 0x83600000, *recipe, &reason);
+    if (blob.empty()) std::printf("  %s refused: %s\n", recipe->name, reason.c_str());
+    CHECK(blob.size() == recipe->size && reason.empty());
+    if (blob.empty()) continue;
+    if (kind <= 2) {
+      const std::string sha = HexOf(doa4::Sha256(blob));
+      if (sha != kE195114Sha[kind]) std::printf("  %s: sha256 %s, e195114 derived %s\n", recipe->name, sha.c_str(), kE195114Sha[kind]);
+      CHECK(sha == kE195114Sha[kind]);
+      continue;
+    }
+    std::string why;
+    const std::vector<ucode::Instr> code = ucode::Decode(blob, &why);
+    if (code.empty()) std::printf("  %s: not decoded: %s\n", recipe->name, why.c_str());
+    CHECK(!code.empty());
+    int lerps = 0;
+    for (int m = 0; m < int(code.size()); ++m) {
+      const ucode::Instr& mad = code[size_t(m)];
+      if (mad.fetch || mad.exported || mad.vop != ucode::kMad || !ucode::PlainRegister(mad.src[2]) ||
+          (mad.src[2].reg & 0x3F) != mad.vdst || mad.vrel || !ucode::PlainRegister(mad.src[0]) ||
+          (mad.src[0].reg & 0x3F) == mad.vdst)
+        continue;  // not B = L * weight + B
+      const int b = mad.vdst, l = mad.src[0].reg & 0x3F;
+      // The add before it, and the layer fetch before that.
+      const int add = ucode::LastWriter(code, m, l, 0);
+      const bool add_ok = add >= 0 && !code[size_t(add)].fetch && code[size_t(add)].vop == ucode::kAdd &&
+                          !code[size_t(add)].exported && code[size_t(add)].vdst == l && code[size_t(add)].vmask == 0xF &&
+                          ucode::PlainRegister(code[size_t(add)].src[0]) && (code[size_t(add)].src[0].reg & 0x3F) == l &&
+                          code[size_t(add)].src[1].is_reg && (code[size_t(add)].src[1].reg & 0xFF) == b &&
+                          code[size_t(add)].src[1].negate;
+      const int fetch = add_ok ? ucode::LastWriter(code, add, l, ucode::kW) : -1;
+      const bool fetch_ok = fetch >= 0 && code[size_t(fetch)].fetch && code[size_t(fetch)].fop == ucode::kTextureFetch &&
+                            !code[size_t(fetch)].conditional && !code[size_t(fetch)].fdst_rel &&
+                            code[size_t(fetch)].fdst == l &&
+                            ((code[size_t(fetch)].fdst_swizzle >> 9) & 7) == ucode::kW;  // L.w = texel w
+      if (!fetch_ok) {
+        std::printf("  %s: accumulating mad at 0x%x is not a layer lerp (add %d, fetch %d)\n", recipe->name, mad.off,
+                    add_ok, fetch_ok);
+        CHECK(fetch_ok);
+        continue;
+      }
+      ++lerps;
+      const ucode::Src& weight = mad.src[1];
+      const bool weight_plain = ucode::PlainRegister(weight);
+      const int r = weight.reg & 0x3F;
+      const int c = ucode::VectorLane(weight.swizzle, 0);
+      std::printf("  %s: layer lerp mad at 0x%x: r%d = r%d * weight + r%d; layer fetch at 0x%x; weight r%d.%c%c%c%c\n",
+                  recipe->name, mad.off, b, l, b, code[size_t(fetch)].off, r, "xyzw"[c],
+                  "xyzw"[ucode::VectorLane(weight.swizzle, 1)], "xyzw"[ucode::VectorLane(weight.swizzle, 2)],
+                  "xyzw"[ucode::VectorLane(weight.swizzle, 3)]);
+      // (a) colour lanes: one component, last written by a copy of the layer fetch's w.
+      std::string why_a;
+      if (!weight_plain) why_a = "the weight is not a plain register";
+      else if (ucode::VectorLane(weight.swizzle, 1) != c || ucode::VectorLane(weight.swizzle, 2) != c)
+        why_a = "x, y and z read different components";
+      int copy = -1;
+      if (why_a.empty()) {
+        copy = ucode::LastWriter(code, m, r, c);
+        if (copy < 0) why_a = "the weight's colour component is never written before the mad (a shader input)";
+        else if (ucode::CopiedWSource(code[size_t(copy)], r, c) != l)
+          why_a = "its last writer is not a copy of the layer register's w";
+        else if (ucode::LastWriter(code, copy, l, ucode::kW) != fetch)
+          why_a = "the layer register's w is written between the fetch and the copy";
+      }
+      if (!why_a.empty()) std::printf("  %s: mad at 0x%x (a) colour weight: %s\n", recipe->name, mad.off, why_a.c_str());
+      else std::printf("  %s: mad at 0x%x (a) colour weight = r%d.w copied at 0x%x\n", recipe->name, mad.off, l, code[size_t(copy)].off);
+      CHECK(why_a.empty());
+      // (b) alpha lane: r5.w, directly or through a copy of it.
+      std::string why_b;
+      const int cw = ucode::VectorLane(weight.swizzle, 3);
+      if (!weight_plain) why_b = "the weight is not a plain register";
+      else if (r == kWeightReg && cw == ucode::kW) {
+        if (ucode::LastWriter(code, m, kWeightReg, ucode::kW) >= 0) why_b = "r5.w is written before the mad";
+      } else {
+        const int copy_w = ucode::LastWriter(code, m, r, cw);
+        if (copy_w < 0) why_b = "the weight's alpha component is never written before the mad and is not r5.w";
+        else if (ucode::CopiedWSource(code[size_t(copy_w)], r, cw) != kWeightReg)
+          why_b = "its last writer is not a copy of r5.w";
+        else if (ucode::LastWriter(code, copy_w, kWeightReg, ucode::kW) >= 0)
+          why_b = "r5.w is written before it is copied";
+      }
+      if (!why_b.empty()) std::printf("  %s: mad at 0x%x (b) alpha weight: %s\n", recipe->name, mad.off, why_b.c_str());
+      CHECK(why_b.empty());
+    }
+    const int want = kind == 3 ? 1 : 2;
+    if (lerps != want) std::printf("  %s: %d layer lerps found, %d expected\n", recipe->name, lerps, want);
+    CHECK(lerps == want);
+  }
+}
+
 // The role files other than the arm roll, each carrying another model's hash: refused by name with that role's
 // reason. "all_roles" has the four files with the right hash and loads (the builders make valid files).
 Bytes HeadChains(const Hash& h) {
@@ -2569,6 +2878,7 @@ const Case kCases[] = {
     {"shader_range_outside_image_refused", CaseShaderRangeOutsideImageRefused},
     {"shader_refusal_keeps_native", CaseShaderRefusalKeepsNative},
     {"real_image_shaders", CaseRealImageShaders},
+    {"layer_weight_is_layer_alpha", CaseLayerWeightIsLayerAlpha},
     {"role_hash_mismatch_refused", CaseRoleHashMismatchRefused},
     {"every_entry_refused_no_packages", CaseEveryEntryRefusedNoPackages},
     {"hooks_inert_without_packages", CaseHooksInertWithoutPackages},
