@@ -180,7 +180,7 @@ static void OnlineStart(const fs::path& root) {
   CHECK(before && after && after->seed == before->seed && after->number == before->number);
   CHECK(live::Name() == x);  // the running session keeps its name
   CHECK(live::PendingName() == "KASUMI");
-  CHECK(live::TabLine() == "DOA ONLINE test: signed in as " + x + " (player 66051)");  // the tab line too (O12)
+  CHECK(live::TabLine() == "DOA ONLINE: signed in as " + x);  // the tab line too (O12)
   CHECK(Temps(idf) == 0);
   live::ResetForTest();
   fake.Stop();

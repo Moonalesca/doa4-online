@@ -62,7 +62,7 @@ game and send `rpo.log` and `rp_fight_hash.txt` from `<save folder>\online\` (st
 ## The play test, in order
 
 1. Both players start the game and reach the main menu.
-2. Both open the Esc menu's Online tab and see `DOA ONLINE test: signed in as <name> (player <number>)`.
+2. Both open the Esc menu's Online tab and see `DOA ONLINE: signed in as <name>`.
 3. Both enter DOA ONLINE.
 4. Player A creates a room.
 5. Player B searches, and sees Player A's room with a ping figure.

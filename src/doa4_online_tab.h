@@ -50,7 +50,7 @@ class OnlineTab {
   char join_[64] = {};
   char reach_[64] = {};
   bool join_seeded_ = false;  // the join field starts from the last code once
-  // Real online Task 17 (R171, R172): the `Player name` field (15 characters + NUL), seeded once from PendingName() the
+  // Real online Task 17 (R171, R172): the `Gamertag` field (15 characters + NUL), seeded once from PendingName() the
   // first time it is shown; the last Save's result text, shown for rpo::live::kNoticeMs, and which result it was.
   char name_[16] = {};
   bool name_seeded_ = false;

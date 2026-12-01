@@ -1235,7 +1235,7 @@ static void TestQuitConfirmLines() {
 // out, Start and Disconnect show (and Start and Join/Host are enabled) as they are without the line. Each fixture is
 // first shown to set the flags it covers without the line, so every kept flag is seen true with the line.
 static void TestRpoLineKeepsLobbyControls() {
-  const std::string line = "DOA ONLINE test: signed in as KASUMI (player 66051)";
+  const std::string line = "DOA ONLINE: signed in as KASUMI";  // a fixture passed through (TabLineFor's form)
   In offline;  // Join and Host
   In hosting = Open(State::kHosting, true);  // the code, Reach out and Disconnect
   hosting.lobby.my_code = "AbCdEfG";

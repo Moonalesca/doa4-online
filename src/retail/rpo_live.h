@@ -125,15 +125,18 @@ bool LiftedFor(rp::Mode mode, bool log_open, std::optional<Start> start);
 // lobby; the release starts DOA ONLINE by default, and the lobby-code mode is the private option beside it (D2): their
 // ports do not clash (lobby UDP 7200-7215, np_rules.h; the mode's carrier UDP 7240, rp_switch.h, UPnP off), and inside a
 // DOA ONLINE room the lobby refuses Host, Join and Start instead (np_online.h Providers::retail_room, the Online tab's
-// In::retail_room). Kept as a named rule so its tests state the change; the app no longer asks it.
+// In::retail_room). Kept as a named rule so its tests state the change: since release plan Task 3 it has no caller in
+// the app (src has only this declaration and its definition); tests/host/rpo_live_start_host_test.cpp calls it.
 bool BlocksLobby(std::optional<Start> start);
 std::optional<uint32_t> SigninStateFor(uint32_t user, std::optional<Start> start);
 std::optional<uint64_t> XuidFor(uint32_t user, std::optional<Start> start, uint64_t xuid);
 std::optional<std::string> NameFor(uint32_t user, std::optional<Start> start, const std::string& name);
 
-// The Online tab's one line in place of Host and Join (rule 6 of the brief). Empty: no line (no start: the tab as
-// before). A refused or offline start: its report text, for the whole process. An online start: while link() is kUp
-// "DOA ONLINE test: signed in as <name> (player <number>)"; while it is kDown with last_refuse().code != 0 (a
+// The Online tab's DOA ONLINE line (rule 6 of the brief), drawn as its own line beside the lobby-code Host and Join,
+// which stay (release plan Task 3, DV3; inside a DOA ONLINE room the lobby refuses Host, Join and Start). Empty: no
+// line (no start: the tab as before). A refused or offline start: its report text, for the whole process. An online
+// start: while link() is kUp "DOA ONLINE: signed in as <name>" (REL-U5, the user's words; TabIn::number is not drawn);
+// while it is kDown with last_refuse().code != 0 (a
 // permanent REFUSE on a re-sign-in stopped the client) kRefusedPrefix + its text; while it is kReplaced kReplacedText
 // (review L4); otherwise (kDown without a refusal) kNoAnswerText.
 struct TabIn {
@@ -142,7 +145,7 @@ struct TabIn {
   Client::Link link = Client::Link::kDown;
   Refusal last_refuse;
   std::string name;
-  uint32_t number = 0;
+  uint32_t number = 0;  // filled by TabLine(); not drawn since REL-U5, kept so the test shows it stays out of the line
 };
 std::string TabLineFor(const TabIn& in);
 
@@ -160,9 +163,9 @@ class TimedText {
 
 // ======== The player name field (plan Task 17; rulings R169-R172) ========
 //
-// The Online tab (src/doa4_online_tab.cpp, the UI thread) draws, while NameFieldShown(Started()), a `Player name` field
-// whose Save calls SetPendingName, and shows NameSetText of the result for kNoticeMs. A new name is used from the next
-// start: Name(), the client's copy of the identity and every line that names the player keep the start's name.
+// The Online tab (src/doa4_online_tab.cpp, the UI thread) draws, while NameFieldShown(Started()), a `Gamertag` field
+// whose Save calls SetPendingName, and shows NameSetText of the result for kNoticeMs. A new gamertag is used from the
+// next start: Name(), the client's copy of the identity and every line that names the player keep the start's name.
 //
 // SetPendingName(typed), in this order: (1) a-z become A-Z and nothing else changes (no SanitiseName: a space stays and
 // is refused); (2) !ValidName -> kInvalid, nothing touched; (3) Started() empty or kRefusedToStart -> kCannotSave,
@@ -354,7 +357,8 @@ bool Hosting();
 // CurrentSid() != 0); not for a Begin while another non-zero sid is current, nor for a second Begin of the current sid;
 // again after the room ended. It runs on the thread that called Begin*, after the rooms mutex is released (it may call
 // CurrentSid()). Stored behind its own mutex, copied under it and called outside every lock; an empty function clears
-// it (the app clears it at shutdown, its hook captures the app).
+// it (the app clears it at shutdown, its hook captures the app). Clearing it stops new copies only: no new copy of the
+// hook is taken after this point; a copy already taken on a guest thread may still post once (final review M2).
 void SetRoomStartedHook(std::function<void()> hook);
 
 // R81/R83(b): whether a deferred answer may ask again (rp_async.h Retry): never for a held request (its Finish decides

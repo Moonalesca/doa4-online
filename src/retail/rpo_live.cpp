@@ -242,7 +242,7 @@ std::string TabLineFor(const TabIn& in) {
   if (!in.start) return {};
   if (*in.start != Start::kOnline) return in.report_text;
   if (in.link == Client::Link::kUp) {
-    return "DOA ONLINE test: signed in as " + in.name + " (player " + std::to_string(in.number) + ")";
+    return "DOA ONLINE: signed in as " + in.name;  // REL-U5: the user's words (in.number is not drawn)
   }
   if (in.link == Client::Link::kDown && in.last_refuse.code != 0) return kRefusedPrefix + in.last_refuse.text;
   if (in.link == Client::Link::kReplaced) return kReplacedText;  // review L4
@@ -830,7 +830,8 @@ std::function<void()>& RoomHook() {
   return f;
 }
 // Called by BeginCreate / BeginJoin after the rooms mutex is released: the hook is copied under its mutex and called
-// with no lock held.
+// with no lock held. So SetRoomStartedHook({}) stops new copies only: no new copy of the hook is taken after it
+// returns; a copy already taken on a guest thread may still post once (final review M2).
 void RunRoomStartedHook() {
   std::function<void()> hook;
   {

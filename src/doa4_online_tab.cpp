@@ -36,8 +36,8 @@ std::string StatsLabel() {
 constexpr const char* kNoticeLabel = "Tell me about new versions at start-up";
 constexpr const char* kReleaseNotesLabel = "Read release notes";
 // Real online Task 17 (R171): the player name field's texts.
-constexpr const char* kNameLabel = "Player name";
-constexpr const char* kNameNextStart = "A new name is used from the next start.";
+constexpr const char* kNameLabel = "Gamertag";
+constexpr const char* kNameNextStart = "1-15 letters and numbers, no spaces. A new gamertag is used from the next start.";
 // One slider sets the Manual delay of both online modes (Task 5c), so their two ranges are one.
 static_assert(rpo::delay::kMinFrames == np::rules::kManualDelayMin && rpo::delay::kMaxFrames == np::rules::kManualDelayMax,
               "the DOA ONLINE Manual range and DOA4 Online's must be the same 2-8");

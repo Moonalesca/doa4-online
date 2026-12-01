@@ -1615,7 +1615,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     lobby_ = std::make_unique<doa4::np::online::Lobby>();
     lobby_live_.store(lobby_.get(), std::memory_order_release);  // the updater's may_swap question reads it
     // DV4: a lobby waiting or about to start when this game's DOA ONLINE room starts is closed. The hook runs on the
-    // guest thread that began the room, after the rooms mutex: it only posts; OnShutdown clears it (it captures this).
+    // guest thread that began the room, after the rooms mutex: it only posts; OnShutdown clears it (it captures this; a
+    // copy taken before the clear may still post once, final review M2).
     doa4::rpo::live::SetRoomStartedHook([this] {
       app_context().CallInUIThreadDeferred([this] { CloseLobbyForRoom(); });
     });
@@ -2012,7 +2013,9 @@ class DeadOrAlive4App : public rex::ReXApp {
     // Budget under the 5 s watchdog (#0321): shot drain (1.9 s for 36 shots) + transport 200 ms + lobby 200 ms + UPnP 2 s.
     lobby_watch_stop_.store(true, std::memory_order_release);
     if (lobby_watch_.joinable()) lobby_watch_.join();
-    doa4::rpo::live::SetRoomStartedHook({});  // release Task 3: the hook captures this; no post after this point
+    // Release Task 3: the hook captures this. No new copy of the hook is taken after this point; a copy already
+    // taken on a guest thread may still post once (final review M2).
+    doa4::rpo::live::SetRoomStartedHook({});
     if (lobby_) {
       lobby_->Stop();  // idempotent: in a session process its transport is already stopped
       if (NetConfig().upnp) doa4::np::upnp::Shutdown(2000);  // Task 7's contract: the router mapping is removed

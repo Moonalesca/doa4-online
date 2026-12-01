@@ -151,14 +151,15 @@ An exe built with `configure` and `build` starts with `DOA4_RP` unset, which is 
 server. Only the release build (the CMake option `DOA4_RPO_RELEASE`, which the release workflow passes) starts DOA
 ONLINE by default against the built-in server, with `DOA4_NETPLAY_VERSION` as its build id. To build that exe
 locally, `tools\np_build.bat configure-rpo-release` then `tools\np_build.bat build-rpo-release [tag]`: it builds in
-its own folder `out\build\win-amd64-rpo-release` (preset `win-amd64-rpo-release`, configured with `--fresh` every
-time, so the version in the folder's cache is always the current one), and a tag's snapshot goes to that folder's
-`np_bin\<tag>\`, never to the shared folder's. `configure` passes `-DDOA4_RPO_RELEASE=OFF` (and
-`-DDOA4_RPO_TEST_BUILD=OFF`) every time, so the shared folder never keeps the option.
+its own folder `out\build\win-amd64-rpo-release` (preset `win-amd64-rpo-release`, configured with `--fresh` each
+time `configure-rpo-release` runs; `DOA4_NETPLAY_VERSION` is a cached value, so a build alone keeps the version of the
+last configure: after a version bump, run `configure-rpo-release` again before `build-rpo-release`), and a tag's
+snapshot goes to that folder's `np_bin\<tag>\`, never to the shared folder's. `configure` passes
+`-DDOA4_RPO_RELEASE=OFF` (and `-DDOA4_RPO_TEST_BUILD=OFF`) every time, so the shared folder never keeps the option.
 
 The same, by hand (this is what the script and the release workflow run; the workflow finds
-`VsDevCmd.bat` with `vswhere` and adds `-DDOA4_RELEASE_TAG=`, `-DDOA4_RELEASE_REPO=`,
-`-DDOA4_RELEASE_CHANNEL=alpha` and `-DDOA4_RPO_RELEASE=ON`):
+`VsDevCmd.bat` with `vswhere`, leaves out the two `-DDOA4_RPO_...=OFF` values and adds `-DDOA4_RELEASE_TAG=`,
+`-DDOA4_RELEASE_REPO=`, `-DDOA4_RELEASE_CHANNEL=alpha` and `-DDOA4_RPO_RELEASE=ON`):
 
 ```bat
 call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64
@@ -166,7 +167,7 @@ set "PATH=C:\Program Files\LLVM\bin;%PATH%"
 cd /d C:\doa4\doa4-online
 
 rem Configure (once, or after deleting out\build):
-cmake --preset win-amd64-release -DREXSDK_DIR=C:/doa4/rexglue-sdk "-DCMAKE_C_FLAGS=-march=x86-64-v2" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2" -DDOA4_RELEASE_CHANNEL=alpha
+cmake --preset win-amd64-release -DDOA4_RPO_TEST_BUILD=OFF -DDOA4_RPO_RELEASE=OFF -DREXSDK_DIR=C:/doa4/rexglue-sdk "-DCMAKE_C_FLAGS=-march=x86-64-v2" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2" -DDOA4_RELEASE_CHANNEL=alpha
 
 rem Build (every time):
 cmake --build --preset win-amd64-release
