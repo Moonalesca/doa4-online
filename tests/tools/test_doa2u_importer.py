@@ -1478,15 +1478,27 @@ def build_cat(binds, rows, twist=True, mpv=None):
         rel = rec_base + len(records)
         kind = row[0]
         if kind == "chain":
-            # ('chain', bone[, moved object[, a float at +4]]): +0x4c points at a '>hH' (-2 = direct, object) pair at
-            # +0x44 when a moved object is given, else 0 (engine doa2u_chain_writer.py:76).
-            rec = bytearray(0x50)
-            rec[0], rec[1] = 4, row[1]
+            # ('chain', bone[, moved object[, a float at +4[, count, mode[, alternate object]]]]): +0x4c points at a
+            # '>hH' (-2 = direct, object) pair at +0x44 when a moved object is given, else 0 (engine
+            # doa2u_chain_writer.py:76). Without count and mode: a 0x50 record, count 4, mode byte 0 (the heads tests'
+            # offsets). With them (fix 2b Task 4, P7): the converted record's full 0x64 bytes, count at +0, mode at +3
+            # (as doa2u_import_package.py:119 reads them), +0x60 = 0; with an alternate object too, +0x60 points at a
+            # five-word block (pattern, offsets, mapping, 0, normal program; alt_worker.add_alternates) after the
+            # record whose pattern word points at a '>hH' (-2, alternate object) pair; the other four words are 0.
+            full = len(row) > 4
+            rec = bytearray(0x64 if full else 0x50)
+            rec[0], rec[1] = (row[4] if full else 4), row[1]
+            if full:
+                rec[3] = row[5]
             struct.pack_into(">f", rec, 4, row[3] if len(row) > 3 else 0.5)
             moved = row[2] if len(row) > 2 else None
             if moved is not None:
                 struct.pack_into(">hH", rec, 0x44, -2, moved)
             struct.pack_into(">II", rec, 0x48, rel + 0x40, rel + 0x44 if moved is not None else 0)
+            alt = row[6] if len(row) > 6 else None
+            if alt is not None:
+                struct.pack_into(">I", rec, 0x60, rel + 0x64)
+                rec += struct.pack(">5I", rel + 0x78, 0, 0, 0, 0) + struct.pack(">hH", -2, alt)
             tag = 1
         elif kind == "rigid":
             # ('rigid', object, bone[, draw mode]): mode 2 unless given (fix 2 Task 1: the layer census pairs per mode)
@@ -3218,9 +3230,11 @@ class LayerCensusTests(TempCase):
     on bone 1 moving object 60, 1 = rigid object 31 on bone 1, mode 2]; source facts: tag-3 row 14 = object 28, mode 2,
     bone 1; chain row 7 bound first to [-2, 0] (object 0 is in the draw bank) and second (the alternate) to [-2, 28];
     120 vertices on both sides. Every other fixture differs from it in ONE property, so each condition has the input
-    that turns it off (T2)."""
+    that turns it off (T2). Fix 2b Task 4 (P7): the converted chain row carries the source chain's count 6 and mode 1
+    (the pairing's corroboration) and a zero +0x60 (no alternate written), so the CUT fixture is still a cut."""
 
-    ROWS = [("chain", 1, 60), ("rigid", 31, 1)]
+    CHAIN = ("chain", 1, 60, 0.5, 6, 1)         # bone 1, moves 60, count 6, mode 1, +0x60 = 0
+    ROWS = [CHAIN, ("rigid", 31, 1)]
     BINDS = [(1, 0, 0)]
     NONE = {"cut": [], "kept": []}
     CUT = {"cut": [(1, 31, 28)], "kept": []}
@@ -3257,7 +3271,7 @@ class LayerCensusTests(TempCase):
         # C1 off: the bone-1 row is a knock-off row. The source's tag-3 row sits in group (bone 1, mode 0), the mode
         # byte a knock-off record holds at +2, so a classifier that paired knock-off rows like tag-3 rows would cut it.
         # A source group with no converted row is not a refusal (the kas12 shape below has one).
-        self.assertEqual(self.classify(rows=[("chain", 1, 60), ("knock", 31, 1)], tag3=[[14, 28, 0, 1]]), self.NONE)
+        self.assertEqual(self.classify(rows=[self.CHAIN, ("knock", 31, 1)], tag3=[[14, 28, 0, 1]]), self.NONE)
 
     def test_layer_not_alternate(self):
         # C2 off: no second binding; a second binding of another kind (a rigid list, kind >= 0); one on another object
@@ -3267,7 +3281,7 @@ class LayerCensusTests(TempCase):
 
     def test_layer_bone0(self):
         # C3 off: the rigid row (and its source row) on bone 0
-        rows, tag3 = [("chain", 1, 60), ("rigid", 31, 0)], [[14, 28, 2, 0]]
+        rows, tag3 = [self.CHAIN, ("rigid", 31, 0)], [[14, 28, 2, 0]]
         self.assertEqual(self.classify(rows=rows, tag3=tag3), self.NONE)
         # off bone 1 the vertex counts are not read (R1: only rows C1 + C3 let through need them)
         self.assertEqual(self.classify(rows=rows, tag3=tag3, conv={}, vertices={}), self.NONE)
@@ -3306,7 +3320,7 @@ class LayerCensusTests(TempCase):
         self.assertEqual(self.classify(tag3=tag3, vertices={"27": 120, "28": 120}), self.CUT)
         # both converted, the mode-2 row first: pairing in order on the bone alone would give 31 the mode-4 row (27)
         # and 30 the layer (28), so it would cut row 2 instead of row 1
-        rows = [("chain", 1, 60), ("rigid", 31, 1, 2), ("rigid", 30, 1, 4)]
+        rows = [self.CHAIN, ("rigid", 31, 1, 2), ("rigid", 30, 1, 4)]
         self.assertEqual(self.classify(rows=rows, tag3=tag3, vertices={"27": 120, "28": 120}, conv={31: 120, 30: 120}),
                          self.CUT)
 
@@ -3411,9 +3425,10 @@ class LayerCensusTests(TempCase):
         why = "referenced by an unread tag-6 row (directory row %d)"
         self.assertEqual(self.classify(rows=self.ROWS + [("raw", 6, bytes(8))]),
                          {"cut": [], "kept": [(1, 31, 28, why % 2)]})
+        # the tag-6 row follows THREE_ROWS' six rows (P7 added chains 8 and 9 at rows 4 and 5): directory row 6
         cat = build_cat(self.BINDS, self.THREE_ROWS + [("raw", 6, bytes(8))])
         self.assertEqual(self.lc.classify(cat, self.THREE_FACTS, {31: 120, 33: 120, 35: 120}),
-                         {"cut": [], "kept": [(1, 31, 28, why % 4), (2, 33, 29, why % 4), (3, 35, 30, why % 4)]})
+                         {"cut": [], "kept": [(1, 31, 28, why % 6), (2, 33, 29, why % 6), (3, 35, 30, why % 6)]})
 
     def test_layer_unreadable_field_kept(self):
         # fail closed: a field the census cannot read (past the end of the data, a list without its end) keeps the
@@ -3445,8 +3460,120 @@ class LayerCensusTests(TempCase):
         kept(build_cat(self.BINDS, self.ROWS + [("raw", 12, frames)]), "tag-12 row 2 (+64 frame list) past the end")
         kept(build_cat(self.BINDS, self.ROWS + [("raw", 8, rec(8, (2, ">H", 5)))]), "tag-8 row 2 (+26) past the end")
 
+    # ---- fix 2b Task 4, P7: a chain whose alternate was written moves the layer, so the layer is not cut
+    @staticmethod
+    def written(alt, count=6, bone=1, mode=1, moved=60):
+        """A converted chain row: count, bone, mode, moving `moved`, its +0x60 pointing at a block whose pattern object is
+        `alt` (None: +0x60 = 0)."""
+        return ("chain", bone, moved, 0.5, count, mode, alt)
+
+    def slots(self, cat):
+        """[(+0x60 word, the block's pattern object or None)] of each tag-1 row in directory order, read from the bytes
+        (the fixture's precondition, independent of layer_census)."""
+        ph, out, i = struct.unpack_from(">I", cat, 8)[0], [], 0
+        while cat[ph + 8 * i] != 255:
+            if cat[ph + 8 * i] == 1:
+                at = ph + struct.unpack_from(">I", cat, ph + 8 * i + 4)[0]
+                word = struct.unpack_from(">I", cat, at + 0x60)[0]
+                pattern = struct.unpack_from(">I", cat, ph + word)[0] if word else None
+                out.append((word, struct.unpack_from(">hH", cat, ph + pattern)[1] if word else None))
+            i += 1
+        return out
+
+    def test_layer_alternate_written_not_cut(self):
+        # the CUT fixture with the chain's alternate written at +0x60, its pattern object the layer's converted object 31
+        rows = [self.written(31), ("rigid", 31, 1)]
+        cat = build_cat(self.BINDS, rows)
+        self.assertEqual([obj for _word, obj in self.slots(cat)], [31])            # precondition: the block is there
+        self.assertEqual(self.lc.classify(cat, self.facts(), {31: 120}), self.NONE)  # not cut, not kept: clean
+        # the layer drawn twice (lei24's shape) with the alternate written: neither row is cut
+        twice = rows + [("rigid", 31, 1)]
+        self.assertEqual(self.classify(rows=twice, tag3=[[8, 28, 2, 1], [13, 28, 2, 1]]), self.NONE)
+
+    def test_layer_alternate_missing_cut(self):
+        # +0x60 = 0 on a full (0x64) record whose count, bone and mode corroborate the pairing: cut as before P7
+        cat = build_cat(self.BINDS, self.ROWS)
+        self.assertEqual(self.slots(cat), [(0, None)])                              # precondition
+        self.assertEqual(self.lc.classify(cat, self.facts(), {31: 120}), self.CUT)
+
+    def test_layer_alternate_wrong_object_cut(self):
+        # a block is written but its pattern object is another mesh (32, a converted object of its own): it moves
+        # nothing visible of the layer (T2.7), so the layer is cut
+        cat = build_cat(self.BINDS, [self.written(32), ("rigid", 31, 1)])
+        self.assertEqual([obj for _word, obj in self.slots(cat)], [32])             # precondition
+        self.assertEqual(self.lc.classify(cat, self.facts(), {31: 120}), self.CUT)
+
+    def test_layer_two_chains_one_missing_cut(self):
+        # the layer 28 is the alternate of chains 7 and 9; one has a block on 31, the other none: SOME chain leaves it
+        # stiff, so it is cut (both orders, so neither "the first chain decides" nor "the last" passes)
+        two = [[7, 1, 1, 6, [-2, 0], [-2, 28], 2], [9, 1, 1, 6, [-2, 0], [-2, 28], 2]]
+        for first, second in ((31, None), (None, 31)):
+            rows = [self.written(first), self.written(second), ("rigid", 31, 1)]
+            self.assertEqual(self.classify(rows=rows, chains=two), {"cut": [(2, 31, 28)], "kept": []},
+                             (first, second))
+        # control: both written -> clean
+        self.assertEqual(self.classify(rows=[self.written(31), self.written(31), ("rigid", 31, 1)], chains=two),
+                         self.NONE)
+
+    def test_layer_pairing_skips_tag254(self):
+        # source directory: 0 = a tag-254 row (no facts row: costume_physics drops it, doa2u_chain_writer.py:29),
+        # 1 = chain A (count 6, its alternate the layer 28), 2 = chain B (count 5, no alternate), 14 = the layer.
+        # converted: 0 = chain A (count 6, block on 31), 1 = chain B (count 5, +0x60 = 0), 2 = the layer.
+        # Paired by tag-1 ordinal A -> converted row 0: written, so clean. Paired by directory index A (1) -> converted
+        # row 1 = chain B, whose count 5 is not A's 6.
+        chains = [[1, 1, 1, 6, [-2, 0], [-2, 28], 2], [2, 1, 1, 5, [-2, 0], None, 1]]
+        rows = [self.written(31), self.written(None, count=5), ("rigid", 31, 1)]
+        self.assertEqual(self.classify(rows=rows, chains=chains), self.NONE)
+        # control: chain A's block missing -> cut (the pairing reached the right record and read it)
+        rows = [self.written(None), self.written(31, count=5), ("rigid", 31, 1)]
+        self.assertEqual(self.classify(rows=rows, chains=chains), {"cut": [(2, 31, 28)], "kept": []})
+
+    def test_layer_chain_pairing_corroborated(self):
+        # the converted record paired with source chain 7 (count 6, bone 1, mode 1) must hold the same count (+0),
+        # bone (+1) and mode (+3), as doa2u_import_package.py:119 asserts; one field off -> unmapped, each on its own
+        base = ("unmapped: source chain row 7 (tag-1 ordinal 0, the alternate of row 1 object 31) pairs with converted "
+                "chain row 0: count, bone, mode 6, 1, 1 (source), %s (converted)")
+        for kw, got in (({"count": 5}, "5, 1, 1"), ({"bone": 2}, "6, 2, 1"), ({"mode": 3}, "6, 1, 3")):
+            for alt in (31, None):     # whether or not a block is written
+                self.assertEqual(self.unmapped(rows=[self.written(alt, **kw), ("rigid", 31, 1)]), base % got,
+                                 (kw, alt))
+        # no k-th converted tag-1 row at all: the source's second chain has nothing to pair with
+        two = [[7, 1, 1, 6, [-2, 0], None, 1], [9, 1, 1, 6, [-2, 0], [-2, 28], 2]]
+        self.assertEqual(self.unmapped(chains=two),
+                         "unmapped: source chain row 9 (tag-1 ordinal 1, the alternate of row 1 object 31) has no "
+                         "converted tag-1 row (1 in the converted cat)")
+
+    def test_layer_alternate_block_unreadable_unmapped(self):
+        # +0x60 points past the data, or at a block whose pattern pointer does: the census cannot tell whether the
+        # layer moves, so the pair is refused (unmapped), never guessed
+        def poked(word_at_slot=None, pattern=None):
+            cat = bytearray(build_cat(self.BINDS, [self.written(31), ("rigid", 31, 1)]))
+            ph = struct.unpack_from(">I", cat, 8)[0]
+            at = ph + struct.unpack_from(">I", cat, ph + 4)[0]
+            if word_at_slot is not None:
+                struct.pack_into(">I", cat, at + 0x60, word_at_slot(len(cat) - ph))
+            if pattern is not None:
+                struct.pack_into(">I", cat, ph + struct.unpack_from(">I", cat, at + 0x60)[0], pattern(len(cat) - ph))
+            return bytes(cat)
+        why = "unmapped: source chain row 7 (tag-1 ordinal 0, the alternate of row 1 object 31): converted chain row 0's "
+        for cat, what in ((poked(word_at_slot=lambda n: n - 8), "alternate block (+0x60) past the end"),
+                          (poked(pattern=lambda n: n - 2), "alternate pattern past the end")):
+            with self.assertRaises(ValueError) as cm:
+                self.lc.classify(cat, self.facts(), {31: 120})
+            self.assertEqual(str(cm.exception), why + what)
+
+    def test_layer_alternate_written_not_overlay_kept(self):
+        # the zac shape (D3 false: the first binding is the layer itself) with a block written on 31: D3 decides
+        # first, so the row stays kept "not an overlay" exactly as before P7
+        self.assertEqual(self.classify(rows=[self.written(31), ("rigid", 31, 1)],
+                                       chains=[[7, 1, 1, 6, [-2, 28], [-2, 28], 2]]),
+                         {"cut": [], "kept": [(1, 31, 28, "not an overlay: chain row 7 (first binding [-2, 28])")]})
+
     # ---- build_table / write_table
-    THREE_ROWS = [("chain", 1, 60), ("rigid", 31, 1, 2), ("rigid", 33, 1, 4), ("rigid", 35, 1, 2)]
+    # chains 8 and 9 of THREE_FACTS are the 2nd and 3rd converted tag-1 rows (P7's ordinal pairing), directory rows 4
+    # and 5, placed after the rigid rows so those keep directory indices 1-3 (they name no object: no reference)
+    THREE_ROWS = [CHAIN, ("rigid", 31, 1, 2), ("rigid", 33, 1, 4), ("rigid", 35, 1, 2),
+                  ("chain", 1, None, 0.5, 6, 1), ("chain", 1, None, 0.5, 6, 1)]
     THREE_FACTS = {"tag3": [[14, 28, 2, 1], [15, 29, 4, 1], [16, 30, 2, 1]],
                    "chains": [[7, 1, 1, 6, [-2, 0], [-2, 28], 2], [8, 1, 1, 6, [-2, 0], [-2, 29], 2],
                               [9, 1, 1, 6, [-2, 0], [-2, 30], 2]],
