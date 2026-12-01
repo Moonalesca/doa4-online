@@ -2916,10 +2916,10 @@ class LayerCutPlanTests(TempCase):
         t = split.load_layer_cuts()
         self.assertEqual(t, raw)
         self.assertIs(split.check_layer_cuts(t), t)
-        self.assertEqual(t["entries"]["kas40"]["editor"]["objects"], [31])
-        self.assertEqual(t["entries"]["kas40"]["editor"]["rows"], [6])
-        lei = t["entries"]["lei24"]["editor"]
-        self.assertEqual((len(lei["rows"]), len(set(lei["objects"]))), (2, 1))   # two rows on one object
+        # fix 2b Task 4: the table shipped with the alternate binding cuts nothing (fix 2's kas40 / lei24 entries are
+        # gone: their layers are moved now); what the loader reads is the empty entries and the zac kept rows
+        self.assertEqual(t["entries"], {})
+        self.assertEqual(sorted({k["asset"] for k in t["kept"]}), ["zac01", "zac05"])
         self.assertIn("note", t)
         self.assertTrue(t["kept"])
 
@@ -3890,31 +3890,29 @@ class LayerCensusTests(TempCase):
                 self.assertEqual(cats, [e["cat_sha256"]], (asset, route))
         for k in table["kept"]:
             self.assertIn(k["route"], expected[k["asset"]])
-        # the known cases (design D2's 9: 6 bad here, lei00 clean here, the H1 parts in Task 5; lei05 extra clean)
-        for asset in ("kas00", "kas20", "kas40", "kas60", "lei20", "lei03"):
-            self.assertIn("editor", entries.get(asset, {}), asset)
-        self.assertTrue(entries.get("ein00"))   # ein00 converts by the pivot route only
-        # lei24: one layer drawn by two tag-3 rows, both cut (Task 2 ruling 3)
-        lei24 = entries["lei24"]["editor"]
-        self.assertEqual((lei24["rows"], lei24["objects"]), ([8, 13], [33, 33]))
-        self.assertEqual(entries["kas40"]["editor"]["objects"], [31])
-        self.assertEqual(entries["kas60"]["editor"]["objects"], [31])
-        for asset in ("lei00", "lei05", "zac01", "zac05"):
-            self.assertNotIn(asset, entries)
-        self.assertEqual([a for a in entries if a[:3] in ("bas", "leo", "tng")], [])
-        self.assertTrue(entries.get("kas12"))
-        for route, e in entries["kas12"].items():
-            self.assertIn(35, e["objects"], route)
-            self.assertNotIn(32, e["objects"], route)
-        for route, e in entries.get("kas07", {}).items():
-            self.assertNotIn(35, e["objects"], route)
+        # fix 2b Task 4 Step 6: with the alternate binding written (P7), no hair layer is cut. The per-entry loop above
+        # is vacuous on this table, so the empty table is asserted outright, and its population is pinned: the census
+        # examines every (asset, route) of the expected list (layer_census.py report, 255 conversions, 0 refusals),
+        # and every listed asset is among them.
+        self.assertEqual(entries, {})
+        with open(os.path.join(PACKAGE_DIR, "data", "alternate_assets.json"), encoding="utf-8") as f:
+            listed = json.load(f)["assets"]
+        self.assertEqual(sum(len(routes) for routes in expected.values()), 255)
+        self.assertEqual([a for a in listed if a not in expected], [])
+        # the fix 2 known cases (kas00, kas20, kas40, kas60, lei20, lei03, ein00, lei24, kas12 were cut; kas07 kept
+        # object 35) are all listed: their layers are moved by the written alternate now, not cut
+        known = ("kas00", "kas20", "kas40", "kas60", "lei20", "lei03", "ein00", "lei24", "kas12", "kas07")
+        self.assertEqual([a for a in known if a not in listed], [])
+        # P7 leaves only D3-false rows kept, "not an overlay" (the zac shape)
+        self.assertEqual(sorted({k["asset"] for k in table["kept"]}), ["zac01", "zac05"])
+        self.assertTrue(all(k["reason"].startswith("not an overlay: ") for k in table["kept"]))
         for asset in ("zac01", "zac05"):
             self.assertTrue([k for k in table["kept"] if k["asset"] == asset], asset)
 
     # final review F2: the shipped table is tied to the library_version it shipped with. An installed library is
     # re-made only when library_version moves, so a regenerated table without a bump would leave old libraries with
     # the old cuts. The sha256 is over the file's bytes with CR bytes removed (an autocrlf checkout = the LF blob).
-    LAYER_CUTS_PIN = ("fcb01ffd52a9da08cd491bebfd1385c23db39679a51723fb80f313a91f00b85e", 2)
+    LAYER_CUTS_PIN = ("3e13d8afa3d2fb6ae3444a76c922aa320912d73b31f41ba5beb7a31a40b0ae57", 3)   # fix 2b Task 4
 
     def test_shipped_table_pinned_to_library_version(self):
         with open(os.path.join(PACKAGE_DIR, "data", "layer_cuts.json"), "rb") as f:

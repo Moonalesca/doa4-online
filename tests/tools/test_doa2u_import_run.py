@@ -1249,7 +1249,7 @@ CODES = r"(wrong-doa2u|doa4-files-differ|no-space|no-write|read-error|locked|oth
 GRAMMAR = [re.compile(p) for p in (r"@phase (checking|templates|converting|planning|writing|ready)\Z",
                                     r"@progress (\d+) (\d+)\Z", r"@result (ready|failed) (\S.*)\Z",
                                     r"@refused " + CODES + r" (\S.*)\Z")]
-VERSIONS = b'{"conversion_version": 1, "library_version": 2}\n'
+VERSIONS = b'{"conversion_version": 1, "library_version": 3}\n'   # fix 2b Task 4: the alternate binding's pins
 
 
 def at_lines(text):
@@ -1355,10 +1355,10 @@ class FromGameTests(FromGameCase):
 
     def test_from_game_writes_versions(self):
         with open(os.path.join(ROOT, "tools", "doa2u_importer", "data", "version.json"), encoding="utf-8") as f:
-            self.assertEqual(json.load(f), {"conversion_version": 1, "library_version": 2})
+            self.assertEqual(json.load(f), {"conversion_version": 1, "library_version": 3})
         report = self.run_fg()
         self.assertEqual(read(os.path.join(self.N, "doa2u-import.json")), VERSIONS)
-        self.assertEqual(report["versions"], {"conversion_version": 1, "library_version": 2})
+        self.assertEqual(report["versions"], {"conversion_version": 1, "library_version": 3})
         # B2: the versions file is written BEFORE M: a failed versions write leaves no M (the next start installs
         # nothing), and refuses no-write
         shutil.rmtree(self.ud)
