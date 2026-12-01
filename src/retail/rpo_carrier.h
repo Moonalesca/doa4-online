@@ -65,7 +65,10 @@
 // direct probes sent to that member and not yet answered (else direct_drop_unsolicited): round trip = now minus that
 // probe's stored send time, into the direct window, then PathState::OnDirectAnswer (3 within 2 s: DIRECT).
 // PingMs(member) = the median of the window of the path in use (Current()), none until 3 arrived in it; PingMs(member,
-// path) names the window. Each window keeps the last 9; the relay window keeps its values while DIRECT.
+// path) names the window. Each window keeps the last 9; the relay window keeps its values while DIRECT. A fall-back
+// to RELAY (no direct answer for 1500 ms) clears that member's outstanding direct probe ids and its direct window
+// (Task 26 A1, ruling P6-R29), so a late answer to a probe sent while DIRECT neither switches back at once nor counts
+// in PingMs(member, DIRECT).
 //
 // The receive rule (design section 8 row 2; WIRE.md W2). Only datagrams from the server's endpoint are read (others:
 // kSource). COOKIE, HELLO_OK and PONG are the server's answers; any other kind but RELAY is kKind. A RELAY is taken only
@@ -84,7 +87,9 @@
 //
 // Path log lines (numbers only, never an endpoint): "path <n> direct (3 answers)", "path <n> relay (no direct answer
 // for 1500 ms)", "path <n> relay (new endpoint)", "path <n> relay (blocked)"; every kPingLineEveryMs while in a room,
-// per member, "ping <n> relay <ms|none> direct <ms|none> using <relay|direct>"; and when a member's state is dropped (a
+// per member, "ping <n> relay <ms|none> direct <ms|none> using <relay|direct>" followed by "totals <n>: switches S
+// fall-backs F probes P answers A sent D received R" (the room-end line's counters so far, P6-R33: a game closed
+// inside a room writes no room-end line); and when a member's state is dropped (a
 // new token, ClearRoom, or a MEMBERS without it) "direct <n>: switches S fall-backs F probes P answers A sent D
 // received R" (direct probes sent to it, direct answers taken from it, game datagrams sent to it and received from it
 // as DIRECT).
