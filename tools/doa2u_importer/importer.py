@@ -27,7 +27,9 @@ for one player, in this order; every refusal is an ImportRefused and nothing is 
      route is editor, plus split.editor_sources(table) (each asset once), into <cache>/editor; pivot call = every
      recipe of the other pivot characters into <cache>/pivot; `expected` passed to both, and
      alternate_assets=convert.load_alternate_assets() (fix 2b P5/P6: loaded once before either call; a refused list
-     stops the run there); the cache defaults to <ud>/costumes_work/doa2u-cache and nothing in it is deleted;
+     stops the run there) and solid_assets=convert.load_solid_assets() (fix 3 P3/P4: the same; a solid-listed
+     recipe in the pivot call is refused before either call); the cache defaults to <ud>/costumes_work/doa2u-cache
+     and nothing in it is deleted;
   7. per character the converted recipes {(asset, route): {tpr, cat bytes, files, cos}} from the ok / ok-differs
      entries;
   8. plans: characters of data/head_sets.json through split.plan_character, every other character with an ok
@@ -415,9 +417,11 @@ class _Run:
             self.pivot_rows[c] = rows
 
     # 6
-    def conversions(self, recipes, left_out, table, alternates):
+    def conversions(self, recipes, left_out, table, alternates, solids):
         """The two convert calls (editor, then pivot route); `alternates` (convert.load_alternate_assets) goes to both
-        (fix 2b P6)."""
+        (fix 2b P6), and `solids` (convert.load_solid_assets) too (fix 3 P4). A solid-listed recipe in the pivot call
+        is ImportRefused before EITHER call (convert refuses it too, but only in the pivot call, after the editor call
+        ran to completion)."""
         def route_of(c):
             return "pivot" if c in self.pivot_rows else "editor"
         wanted = split.editor_sources(table)
@@ -429,6 +433,10 @@ class _Run:
                 listed.add(asset)
             if route_of(c) == "pivot":
                 pivot.append(s)
+        for s in pivot:
+            if s["source"]["asset"] in solids:
+                raise ImportRefused(s["source"]["asset"], "is on %s, but its route is pivot (solid_worker.py converts "
+                                                          "on the editor route only)" % convert.SOLID_LIST)
         self.sources_missing = sorted(wanted - {s["source"]["asset"] for s in recipes})
         for a in self.sources_missing:
             self.say("editor source %s: no recipe (its part is left out by the planner)" % a)
@@ -453,7 +461,7 @@ class _Run:
             self.reports[route] = self.convert_fn(
                 chosen, engine_dir=self.engine, cache_dir=os.path.join(self.cache, route), game_dir=self.game,
                 doa2u_dir=self.doa2u, source_executable=self.xbe, expected=self.expected, left_out=left_out,
-                route=route, alternate_assets=alternates, **extra)
+                route=route, alternate_assets=alternates, solid_assets=solids, **extra)
 
     def reuse_context(self):
         """One-pick Task 2 (R1, R2), --from-game only: the key inputs, read once for the run and shared by both convert
@@ -643,9 +651,11 @@ class _Run:
         self.pivots(recipes)
         self.step = "reading the alternate-binding list"
         alternates = convert.load_alternate_assets()   # fix 2b P5: a broken list stops the run before converting
+        self.step = "reading the solid-material list"
+        solids = convert.load_solid_assets()           # fix 3 P3: the same
         self.step = "converting"
         self.at("phase", "converting")
-        self.conversions(recipes, left_out, table, alternates)
+        self.conversions(recipes, left_out, table, alternates, solids)
         self.step = "reading the conversions"
         by_character = self.converted(recipes)
         self.step = "planning"

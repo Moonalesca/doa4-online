@@ -129,7 +129,8 @@ class Stop(Exception):
 class FakeConvert:
     """Stand-in for convert.convert (run_import's `convert_fn` seam). Contract, from convert.py: keyword arguments
     engine_dir, cache_dir, game_dir, doa2u_dir, source_executable, expected, left_out, route, alternate_assets (fix 2b
-    P6: recorded in `calls`; a value that is not a frozenset, as convert.load_alternate_assets returns, is a TypeError)
+    P6: recorded in `calls`; a value that is not a frozenset, as convert.load_alternate_assets returns, is a TypeError),
+    solid_assets (fix 3 P4, ruling F3-R7: the same, as convert.load_solid_assets returns)
     (any other keyword is a TypeError, as the real signature without the test-only ones); route must be 'editor' or
     'pivot' (route_for
     refuses others; run_import always forces one); an asset twice in one call is refused (convert.py:446-447); each
@@ -143,17 +144,20 @@ class FakeConvert:
         self.salt, self.stop, self.calls = salt, stop, []
 
     def __call__(self, recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_executable, expected=None,
-                 left_out=None, route=None, alternate_assets=None):
+                 left_out=None, route=None, alternate_assets=None, solid_assets=None):
         if self.stop:
             raise Stop()
         if route not in split.ROUTES:
             raise ImportRefused("route=%r" % (route,), "is not 'editor' or 'pivot'")
         if alternate_assets is not None and type(alternate_assets) is not frozenset:
             raise TypeError("alternate_assets is a %s, not a frozenset" % type(alternate_assets).__name__)
+        if solid_assets is not None and type(solid_assets) is not frozenset:
+            raise TypeError("solid_assets is a %s, not a frozenset" % type(solid_assets).__name__)
         assets = [s["source"]["asset"] for s in recipes]
         self.calls.append(dict(route=route, assets=assets, cache=cache_dir, expected=expected,
                                source_executable=source_executable, engine_dir=engine_dir, game_dir=game_dir,
-                               doa2u_dir=doa2u_dir, left_out=left_out, alternate_assets=alternate_assets))
+                               doa2u_dir=doa2u_dir, left_out=left_out, alternate_assets=alternate_assets,
+                               solid_assets=solid_assets))
         cache = os.path.abspath(cache_dir)
         entries, seen = [], set()
         for s in recipes:
@@ -1012,6 +1016,44 @@ class RouteTests(RunCase):
         self.assertEqual([(c["route"], c["assets"]) for c in fake.calls], [("editor", ["tin01"]), ("pivot", ["jan01"])])
         self.assertEqual([c["alternate_assets"] for c in fake.calls], [listed, listed])
         self.assertTrue(all(c["alternate_assets"] is listed for c in fake.calls))
+
+    def test_importer_passes_solid_list(self):
+        """Fix 3 P4: the importer loads the solid-material list once, with no path (the shipped file), and passes it to
+        BOTH convert calls, beside the alternate list (one recipe per route; the solid name is the editor-route one)."""
+        listed = frozenset({"tin01", "synthetic-only"})         # not the shipped list: the value is the loader's
+        alternates = frozenset({"synthetic-alt"})
+        fake = FakeConvert()
+        self.recipes = [ti.recipe("tin01", 1, "tin00"), ti.recipe("jan01", 2, "jan00")]
+        put(self.xbe, pivot_xbe({2: ti.LEON_PIVOTS}))
+        with mock.patch.object(convert, "load_solid_assets", return_value=listed) as loader, \
+                mock.patch.object(convert, "load_alternate_assets", return_value=alternates):
+            self.run_import(fake)
+        loader.assert_called_once_with()
+        self.assertEqual([(c["route"], c["assets"]) for c in fake.calls], [("editor", ["tin01"]), ("pivot", ["jan01"])])
+        self.assertTrue(all(c["solid_assets"] is listed for c in fake.calls), [c["solid_assets"] for c in fake.calls])
+        self.assertTrue(all(c["alternate_assets"] is alternates for c in fake.calls))
+
+    def test_solid_pivot_refused(self):
+        """Fix 3 P4: a solid-listed recipe whose character converts on the pivot route (Jann Lee 2, with eyes) stops
+        the import before EITHER convert call (the editor call would otherwise run to completion first); the refusal
+        names the asset. Control: the same list with Jann Lee's pivots unreadable ('no eyes', so her route is editor)
+        converts, the listed recipe in the editor call."""
+        fake = FakeConvert()
+        self.recipes = [ti.recipe("tin01", 1, "tin00"), ti.recipe("jan01", 2, "jan00")]
+        put(self.xbe, pivot_xbe({2: ti.LEON_PIVOTS}))
+        with mock.patch.object(convert, "load_solid_assets", return_value=frozenset({"jan01"})):
+            text = self.refused(fake)
+        self.assertEqual(text, "jan01: is on the solid-material list, but its route is pivot (solid_worker.py "
+                               "converts on the editor route only)")
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(self.fail_report(None)["refusal"], text)
+        self.assertFalse(os.path.exists(self.C))
+        fake2 = FakeConvert()
+        put(self.xbe, pivot_xbe({}))                             # control: no eyes for Jann Lee, so editor route
+        with mock.patch.object(convert, "load_solid_assets", return_value=frozenset({"jan01"})):
+            self.run_import(fake2, clock=T2)
+        self.assertEqual([(c["route"], c["assets"]) for c in fake2.calls], [("editor", ["tin01", "jan01"]),
+                                                                            ("pivot", [])])
 
     def test_importer_bad_alternate_list_stops(self):
         """Fix 2b P5: a list the loader refuses stops the import before any convert call; the refusal (the CLI's

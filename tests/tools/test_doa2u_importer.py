@@ -1141,6 +1141,116 @@ class ConvertTests(TempCase):
         self.assertEqual((ran(), self.entry(rep, "kas04")["route"]), ({"kas04": []}, "editor"))
         self.assertEqual([r["argv"][1:2] for r in self.recs("kas04")], [["--build"]])
 
+    # ---- fix 3 P4: a job whose asset is on the solid list runs solid_command(python, worker_py, <route>)
+    @staticmethod
+    def marker(name):
+        return lambda python, worker_py: [sys.executable, "-B", "-X", "d2u_route=" + name, FAKE_WORKER]
+
+    def ran(self):
+        """{asset: the d2u_* -X markers its worker started with} over the fake's records."""
+        return {r["asset"]: [a for a in r["orig_argv"] if a.startswith("d2u_")] for r in self.recs()}
+
+    def fresh_records(self):
+        shutil.rmtree(self.records)
+        os.makedirs(self.records)
+
+    def test_solid_job_command(self):
+        """Fix 3 P4: with solid_command given, a solid-listed editor job runs solid_command(python, worker_py,
+        "editor"), also when the asset is on the alternate list too (the solid command wins); an alternate-only job
+        runs the alternate command, a plain job its route's command; routes stay editor / pivot. A caller's
+        worker_command without solid_command keeps its own command for a solid job (a fake has no solid mode), even
+        with alternate_command given."""
+        bases = []
+
+        def alt(python, worker_py, base):
+            return [sys.executable, "-B", "-X", "d2u_alt=" + base, FAKE_WORKER]
+
+        def solid(python, worker_py, base):
+            bases.append((os.path.normcase(python), os.path.normcase(worker_py), base))
+            return [sys.executable, "-B", "-X", "d2u_solid=" + base, FAKE_WORKER]
+        recs = [recipe("kas04", 5, "kas01"), recipe("hit00", 13, "hit00"), recipe("tin01", 1, "tin00"),
+                recipe("gen04", 6, "gen00"), recipe("kas00", 5, "kas01")]
+        alternates, solids = frozenset({"kas04", "tin01"}), frozenset({"kas04", "hit00"})
+        self.assertEqual((sorted(alternates & solids), sorted(solids - alternates)), (["kas04"], ["hit00"]))
+        rep = self.run_convert(recs, worker_command=self.marker("editor"), pivot_command=self.marker("pivot"),
+                               alternate_command=alt, alternate_assets=alternates, solid_command=solid,
+                               solid_assets=solids)
+        self.assertEqual(self.ran(), {"kas04": ["d2u_solid=editor"], "hit00": ["d2u_solid=editor"],
+                                      "tin01": ["d2u_alt=editor"], "gen04": ["d2u_route=pivot"],
+                                      "kas00": ["d2u_route=editor"]})
+        self.assertEqual({e["asset"]: (e["route"], e["status"]) for e in rep["recipes"]},
+                         {"kas04": ("editor", "ok"), "hit00": ("editor", "ok"), "tin01": ("editor", "ok"),
+                          "gen04": ("pivot", "ok"), "kas00": ("editor", "ok")})
+        internal = os.path.join(os.path.abspath(self.engine), "_internal")
+        python, worker_py = (os.path.normcase(os.path.join(internal, *p)) for p in (("python", "python.exe"),
+                                                                                    ("worker.py",)))
+        self.assertEqual(sorted(set(bases)), [(python, worker_py, "editor")])
+        # a caller's worker_command (and alternate_command) without solid_command: the solid job keeps the caller's
+        # command, never the production solid_worker (default_solid_command is patched to a marker to see it)
+        for kw in (dict(), dict(alternate_command=alt, alternate_assets=frozenset({"tin01"}))):
+            with self.subTest(**{k: True for k in kw}):
+                self.fresh_records()
+                with mock.patch.object(self.cv, "default_solid_command", solid):
+                    rep = self.run_convert([recipe("kas04", 5, "kas01")], solid_assets=frozenset({"kas04"}),
+                                           cache_dir=os.path.join(self.tmp, "c_wc_solid%d" % len(kw)), **kw)
+                self.assertEqual((self.ran(), self.entry(rep, "kas04")["route"]), ({"kas04": []}, "editor"))
+                self.assertEqual([r["argv"][1:2] for r in self.recs("kas04")], [["--build"]])
+
+    def test_solid_default_command(self):
+        """Fix 3 P4, production shape: default_solid_command = [python, -B, SOLID_WORKER, --alt-base, base]; with no
+        command given, a solid job runs it with base "editor" (patched to a marker here, as test_listed_job_command
+        does for the alternate default); with only pivot_command given the default is not used (the solid job runs its
+        route's command), as for the alternate list."""
+        solid_py = os.path.join(ROOT, "tools", "doa2u_importer", "solid_worker.py")
+        self.assertEqual(self.cv.SOLID_WORKER, solid_py)
+        self.assertTrue(os.path.isfile(self.cv.SOLID_WORKER))
+        self.assertEqual(self.cv.default_solid_command(self.python, self.worker_py, "editor"),
+                         [self.python, "-B", solid_py, "--alt-base", "editor"])
+
+        def solid(python, worker_py, base):
+            return [sys.executable, "-B", "-X", "d2u_solid=" + base, FAKE_WORKER]
+
+        def alt(python, worker_py, base):
+            return [sys.executable, "-B", "-X", "d2u_alt=" + base, FAKE_WORKER]
+        recs = [recipe("kas04", 5, "kas01"), recipe("tin01", 1, "tin00"), recipe("gen04", 6, "gen00")]
+        args = dict(engine_dir=self.engine, game_dir=self.game, doa2u_dir=self.doa2u, source_executable=self.xbe,
+                    env=self.env, doa4_pins=self.pins, timeout=60, alternate_assets=frozenset({"kas04", "tin01"}),
+                    solid_assets=frozenset({"kas04"}))
+        with open(self.plan_path, "w", encoding="utf-8") as f:
+            json.dump({}, f)
+        with mock.patch.object(self.cv, "default_worker_command", self.marker("editor")), \
+                mock.patch.object(self.cv, "default_pivot_command", self.marker("pivot")), \
+                mock.patch.object(self.cv, "default_alternate_command", alt), \
+                mock.patch.object(self.cv, "default_solid_command", solid):
+            rep = self.cv.convert(recs, cache_dir=os.path.join(self.tmp, "c_default"), **args)
+            self.assertEqual(self.ran(), {"kas04": ["d2u_solid=editor"], "tin01": ["d2u_alt=editor"],
+                                          "gen04": ["d2u_route=pivot"]})
+            self.assertEqual({e["asset"]: e["route"] for e in rep["recipes"]},
+                             {"kas04": "editor", "tin01": "editor", "gen04": "pivot"})
+            self.fresh_records()
+            self.cv.convert(recs[:1], cache_dir=os.path.join(self.tmp, "c_pivot_only"),
+                            pivot_command=self.marker("pivot"), **args)
+            self.assertEqual(self.ran(), {"kas04": ["d2u_route=editor"]})
+
+    def test_solid_job_on_pivot_route_refused(self):
+        """Fix 3 P4: a solid-listed job on the pivot route is refused before any worker starts (solid_worker.py runs
+        the editor route only); the same asset with route="editor" forced runs the solid command (so the refusal is
+        the route's, not the character's)."""
+        def solid(python, worker_py, base):
+            return [sys.executable, "-B", "-X", "d2u_solid=" + base, FAKE_WORKER]
+        recs = [recipe("kas04", 5, "kas01"), recipe("leo03", 8, "leo00")]
+        kw = dict(worker_command=self.marker("editor"), pivot_command=self.marker("pivot"), solid_command=solid,
+                  solid_assets=frozenset({"leo03"}))
+        with self.assertRaises(ImportRefused) as cm:
+            self.run_convert(recs, **kw)
+        self.assertEqual(str(cm.exception), "leo03: is on the solid-material list, but its route is pivot "
+                                            "(solid_worker.py converts on the editor route only)")
+        self.assertEqual(self.recs(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.cache, "conversion-report.json")))
+        rep = self.run_convert(recs, route="editor", cache_dir=os.path.join(self.tmp, "c_forced"), **kw)
+        self.assertEqual(self.ran(), {"kas04": ["d2u_route=editor"], "leo03": ["d2u_solid=editor"]})
+        self.assertEqual(self.entry(rep, "leo03")["route"], "editor")
+
     def test_two_at_most(self):
         recs = [recipe("kas%02d" % i, 5, "kas01") for i in range(5)]
         self.assertTrue(len(recs) == 5 > 2)
@@ -4043,6 +4153,85 @@ class AlternateListTests(TempCase):
         with self.assertRaisesRegex(ValueError, r"\Abas00: the source facts hold an error \(synthetic read error\)"):
             self.run_alternates(facts, out2)
         self.assertFalse(os.path.exists(out2))
+
+
+# ------------------------------------------------------- fix 3 Task 2: the solid-material list (data/solid_assets.json)
+class SolidListTests(TempCase):
+    """convert.load_solid_assets (P3; ruling F3-R8: every refusal of load_alternate_assets, one test each, each naming
+    the solid list, never the alternate one) and the shipped list loaded the way the importer loads it."""
+
+    LIST = "the solid-material list"
+
+    def setUp(self):
+        super().setUp()
+        import importlib
+        self.cv = importlib.import_module("tools.doa2u_importer.convert")
+
+    def bad(self, content):
+        data = content if isinstance(content, bytes) else json.dumps(content).encode()
+        path = self.write("bad/solid_assets.json", data)
+        with self.assertRaises(ImportRefused) as cm:
+            self.cv.load_solid_assets(path)
+        self.assertEqual(cm.exception.path, path)
+        return path, str(cm.exception)
+
+    def assert_refused(self, content, reason):
+        path, text = self.bad(content)
+        self.assertEqual(text, "%s: %s" % (path, reason))
+
+    def test_load_solid_assets_good(self):   # the control: a good list loads, as a frozenset
+        good = self.write("good/solid_assets.json",
+                          json.dumps({"format": 1, "note": "n", "assets": ["aya00", "kas04"]}).encode())
+        got = self.cv.load_solid_assets(good)
+        self.assertEqual((type(got), got), (frozenset, frozenset({"aya00", "kas04"})))
+
+    def test_load_solid_assets_missing(self):
+        missing = os.path.join(self.tmp, "no-such", "solid_assets.json")
+        with self.assertRaises(ImportRefused) as cm:
+            self.cv.load_solid_assets(missing)
+        self.assertEqual(cm.exception.path, missing)
+        self.assertTrue(str(cm.exception).startswith("%s: %s cannot be read (" % (missing, self.LIST)),
+                        str(cm.exception))
+
+    def test_load_solid_assets_unparsable(self):
+        for i, data in enumerate((b"{not json", bytes([0xff, 0xfe]) + b"{}")):   # bad JSON, bad UTF-8
+            with self.subTest(case=i):
+                path, text = self.bad(data)
+                self.assertTrue(text.startswith("%s: %s does not parse (" % (path, self.LIST)), text)
+
+    def test_load_solid_assets_shape(self):
+        self.assert_refused(b"[]", '%s is not {"format": 1, "note": ..., "assets": [sorted asset names]}' % self.LIST)
+
+    def test_load_solid_assets_format(self):
+        for value, shown in ((2, "2"), (None, "null"), ("1", '"1"'), (True, "true")):
+            with self.subTest(format=shown):
+                doc = {"assets": ["kas04"]} if value is None else {"format": value, "assets": ["kas04"]}
+                self.assert_refused(doc, "%s is format %s, not 1" % (self.LIST, shown))
+
+    def test_load_solid_assets_not_list(self):
+        for doc in ({"format": 1}, {"format": 1, "assets": "kas04"}, {"format": 1, "assets": ["kas04", 7]}):
+            with self.subTest(doc=doc):
+                self.assert_refused(doc, '%s: "assets" is not a list of asset names' % self.LIST)
+
+    def test_load_solid_assets_unsorted(self):
+        self.assert_refused({"format": 1, "assets": ["kas04", "aya00"]},
+                            '%s: "assets" is not sorted without repeats' % self.LIST)
+
+    def test_load_solid_assets_duplicate(self):
+        self.assert_refused({"format": 1, "assets": ["aya00", "kas04", "kas04"]},
+                            '%s: "assets" is not sorted without repeats' % self.LIST)
+
+    def test_load_solid_assets_empty(self):
+        self.assert_refused({"format": 1, "note": "n", "assets": []}, "%s lists no assets" % self.LIST)
+
+    def test_load_solid_assets_shipped(self):
+        """No path: the shipped data/solid_assets.json (SOLID_ASSETS), its 18 names (Task 1's census)."""
+        path = os.path.join(PACKAGE_DIR, "data", "solid_assets.json")
+        self.assertEqual(self.cv.SOLID_ASSETS, path)
+        with open(path, encoding="utf-8") as f:
+            names = json.load(f)["assets"]
+        self.assertEqual(len(names), 18)
+        self.assertEqual(self.cv.load_solid_assets(), frozenset(names))
 
 
 # ------------------------------------------------- fix 2b Task 1: alt_worker writes each chain's alternate binding

@@ -158,6 +158,37 @@ class KeyTests(unittest.TestCase):
             self.assertEqual(reuse.alternate_command_hash(base, changed),
                              sha256(("alternate/1:%s:%s" % (sha256(read(changed)), base)).encode("ascii")))
 
+    def test_solid_hash_covers_both(self):
+        """Fix 3 P4: solid_command_hash(base_hash) = SHA-256 hex of
+        "solid/1:<SHA-256 solid_worker.py>:<SHA-256 alt_worker.py>:<base_hash>" (computed here from that formula); a
+        one-byte change to either script (a temp copy passed in) or another base hash changes it; byte-equal copies
+        elsewhere do not (bytes, not paths); the two scripts are not interchangeable (order in the text)."""
+        base = "c" * 64
+        solid_bytes, alt_bytes = read(convert.SOLID_WORKER), read(convert.ALT_WORKER)
+        self.assertEqual(convert.SOLID_WORKER, os.path.join(ROOT, "tools", "doa2u_importer", "solid_worker.py"))
+
+        def formula(s, a, b=base):
+            return sha256(("solid/1:%s:%s:%s" % (sha256(s), sha256(a), b)).encode("ascii"))
+        want = formula(solid_bytes, alt_bytes)
+        self.assertEqual(reuse.solid_command_hash(base), want)                  # the defaults: the shipped scripts
+        self.assertEqual(reuse.solid_command_hash(base, convert.SOLID_WORKER, convert.ALT_WORKER), want)
+        self.assertNotEqual(reuse.solid_command_hash("d" * 64), want)
+        self.assertNotEqual(want, reuse.alternate_command_hash(base))
+        with tempfile.TemporaryDirectory(prefix="t3s_") as tmp:
+            s_same = put(os.path.join(tmp, "s", "solid_worker.py"), solid_bytes)
+            a_same = put(os.path.join(tmp, "a", "alt_worker.py"), alt_bytes)
+            self.assertEqual(reuse.solid_command_hash(base, s_same, a_same), want)
+            for name, data in (("solid", solid_bytes), ("alt", alt_bytes)):
+                one = bytearray(data)
+                one[len(one) // 2] ^= 0x01                                      # one byte changed
+                changed = put(os.path.join(tmp, name + "-changed", name + ".py"), bytes(one))
+                with self.subTest(changed=name):
+                    args = (changed, a_same) if name == "solid" else (s_same, changed)
+                    got = reuse.solid_command_hash(base, *args)
+                    self.assertNotEqual(got, want)
+                    self.assertEqual(got, formula(read(args[0]), read(args[1])))
+            self.assertNotEqual(reuse.solid_command_hash(base, a_same, s_same), want)   # swapped: not the same text
+
 
 class FingerprintTests(ti.TempCase):
     def test_engine_fingerprint_covers_internal(self):
@@ -595,6 +626,43 @@ class ConvertReuseTests(ti.TempCase):
         ra = self.run_convert(recs[1:], "ca", alternate_assets=frozenset({"kas00"}),
                               alternate_command=lambda python, worker_py, b: [sys.executable, "-B", changed])
         self.assertEqual((self.entry(ra, "kas00")["key"], self.entry(ra, "kas00")["reused"]), (want, True))
+
+    def test_solid_key_changes_others_same(self):
+        """Fix 3 P4 / D3 (ruling F3-R3): in ONE call on the editor route, a solid job (kas04, also on the alternate
+        list), a solid-only job (hit00), an alternate-only job (kas00) and a plain job (tin01), in both list orders:
+        the two unlisted-for-solid jobs keep their e195114 keys (computed here with the e195114 formula: command_hash
+        of the route's prefix, alternate_command_hash of it for the alternate job; tin01 also against the e50ede9
+        literal); each solid job's key is reuse.key(..., solid_command_hash(<route hash>)) and differs from BOTH the
+        plain and the alternate key it would have had. The command-hash cache must tell solid from not solid at an
+        equal alternate flag (in one order the solid job comes first, in the other the unlisted one)."""
+        recs = [ti.recipe("tin01", 1, "tin00"), ti.recipe("kas00", 5, "kas01"), ti.recipe("kas04", 5, "kas01"),
+                ti.recipe("hit00", 13, "hit00")]
+        alternates, solids = frozenset({"kas00", "kas04"}), frozenset({"kas04", "hit00"})
+        base = reuse.command_hash([sys.executable, "-B", ti.FAKE_WORKER])
+
+        def key(spec, command_hash):
+            return reuse.key(spec, "editor", 1, dict(ENGINE), copy.deepcopy(PINS), command_hash)
+        plain = {s["source"]["asset"]: key(s, base) for s in recs}
+        alt = {s["source"]["asset"]: key(s, reuse.alternate_command_hash(base)) for s in recs}
+        solid = {s["source"]["asset"]: key(s, reuse.solid_command_hash(base)) for s in recs}
+        want = dict(tin01=plain["tin01"], kas00=alt["kas00"], kas04=solid["kas04"], hit00=solid["hit00"])
+        self.assertEqual(want["tin01"], self.tin01_literal())
+        for a in ("kas04", "hit00"):
+            self.assertNotIn(want[a], (plain[a], alt[a]))
+        for i, order in enumerate((recs, recs[::-1])):
+            with self.subTest(order=[s["source"]["asset"] for s in order]):
+                rep = self.run_convert(order, "o%d" % i, alternate_assets=alternates, solid_assets=solids)
+                got = {e["asset"]: e["key"] for e in rep["recipes"]}
+                self.assertEqual(got, want)
+                self.assertEqual({e["asset"]: (e["route"], e["status"]) for e in rep["recipes"]},
+                                 dict.fromkeys(want, ("editor", "ok")))
+        # the key is never command_hash of the solid prefix (its last word is "editor" in production): a solid_command
+        # ending in another script still keys on the route's script
+        changed = put(os.path.join(self.tmp, "solid-copy", "fake_doa2u_worker.py"),
+                      read(ti.FAKE_WORKER) + b"\n# the solid command's script\n")
+        rs = self.run_convert(recs[2:3], "os", alternate_assets=alternates, solid_assets=solids,
+                              solid_command=lambda python, worker_py, b: [sys.executable, "-B", changed])
+        self.assertEqual(self.entry(rs, "kas04")["key"], want["kas04"])
 
     def test_key_uses_each_jobs_route_hash(self):
         """Review Minor 2: one call with route=None holds editor- and pivot-route jobs (Kasumi 5, Leon 8), the pivot

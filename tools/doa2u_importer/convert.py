@@ -57,6 +57,8 @@ _BIN = re.compile(r"runtime/doa2u-[^/]+\.bin\Z")
 PIVOT_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pivot_worker.py")
 ALT_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "alt_worker.py")   # fix 2b P4
 ALTERNATE_ASSETS = os.path.join(DATA_DIR, "alternate_assets.json")                       # fix 2b P5
+SOLID_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "solid_worker.py")   # fix 3 P2
+SOLID_ASSETS = os.path.join(DATA_DIR, "solid_assets.json")                                # fix 3 P3
 _HEX64 = re.compile(r"[0-9a-fA-F]{64}\Z")
 
 
@@ -160,8 +162,41 @@ def default_alternate_command(python, worker_py, base):
     return [python, "-B", ALT_WORKER, "--alt-base", base]
 
 
+def default_solid_command(python, worker_py, base):
+    """Fix 3 P4: the prefix of a job whose asset is on the solid-material list: solid_worker.py in top mode over the
+    job's route `base` (always 'editor': convert refuses a solid job on the pivot route, and solid_worker.py refuses
+    base pivot itself), same python; worker_py is unused, as for default_alternate_command."""
+    return [python, "-B", SOLID_WORKER, "--alt-base", base]
+
+
 ALT_LIST = "the alternate-binding list"
-ALT_SHAPE = '%s is not {"format": 1, "note": ..., "assets": [sorted asset names]}' % ALT_LIST
+SOLID_LIST = "the solid-material list"
+
+
+def _load_asset_names(path, what):
+    """The asset names of a {"format": 1, "note": ..., "assets": [sorted asset names]} list file as a frozenset; every
+    refusal is ImportRefused(path, <what> ...) (load_alternate_assets' rules, fix 2b P5; fix 3 P3 / ruling F3-R8)."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        raise ImportRefused(path, "%s cannot be read (%s)" % (what, e))
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except ValueError as e:   # UnicodeDecodeError included
+        raise ImportRefused(path, "%s does not parse (%s)" % (what, e))
+    if not isinstance(value, dict):
+        raise ImportRefused(path, '%s is not {"format": 1, "note": ..., "assets": [sorted asset names]}' % what)
+    if type(value.get("format")) is not int or value["format"] != 1:
+        raise ImportRefused(path, "%s is format %s, not 1" % (what, json.dumps(value.get("format"))))
+    assets = value.get("assets")
+    if not isinstance(assets, list) or not all(isinstance(a, str) for a in assets):
+        raise ImportRefused(path, '%s: "assets" is not a list of asset names' % what)
+    if assets != sorted(set(assets)):
+        raise ImportRefused(path, '%s: "assets" is not sorted without repeats' % what)
+    if not assets:   # review Minor 3: an empty list would silently read as "no listed asset"
+        raise ImportRefused(path, "%s lists no assets" % what)
+    return frozenset(assets)
 
 
 def load_alternate_assets(path=None):
@@ -170,28 +205,15 @@ def load_alternate_assets(path=None):
     "note": ..., "assets": [sorted asset names]}. A missing or unreadable file, one that does not parse, another shape
     or format, assets that are not a sorted list of names without repeats, and an empty list are ImportRefused naming
     the file: a broken list must never read as empty (that would silently leave every hair layer stiff)."""
-    path = ALTERNATE_ASSETS if path is None else path
-    try:
-        with open(path, "rb") as f:
-            data = f.read()
-    except OSError as e:
-        raise ImportRefused(path, "%s cannot be read (%s)" % (ALT_LIST, e))
-    try:
-        value = json.loads(data.decode("utf-8"))
-    except ValueError as e:   # UnicodeDecodeError included
-        raise ImportRefused(path, "%s does not parse (%s)" % (ALT_LIST, e))
-    if not isinstance(value, dict):
-        raise ImportRefused(path, ALT_SHAPE)
-    if type(value.get("format")) is not int or value["format"] != 1:
-        raise ImportRefused(path, "%s is format %s, not 1" % (ALT_LIST, json.dumps(value.get("format"))))
-    assets = value.get("assets")
-    if not isinstance(assets, list) or not all(isinstance(a, str) for a in assets):
-        raise ImportRefused(path, '%s: "assets" is not a list of asset names' % ALT_LIST)
-    if assets != sorted(set(assets)):
-        raise ImportRefused(path, '%s: "assets" is not sorted without repeats' % ALT_LIST)
-    if not assets:   # review Minor 3: an empty list would silently leave every hair layer stiff
-        raise ImportRefused(path, "%s lists no assets" % ALT_LIST)
-    return frozenset(assets)
+    return _load_asset_names(ALTERNATE_ASSETS if path is None else path, ALT_LIST)
+
+
+def load_solid_assets(path=None):
+    """Fix 3 P3: the asset names of data/solid_assets.json (`path`, default SOLID_ASSETS) as a frozenset: the assets
+    with a direct-route material that DOA2U draws solid, which convert() runs through solid_worker.py. Same shape and
+    refusals as load_alternate_assets (ruling F3-R8), each naming the solid-material list: a broken list must never
+    read as empty (that would silently convert those assets the old way)."""
+    return _load_asset_names(SOLID_ASSETS if path is None else path, SOLID_LIST)
 
 
 def route_for(character, route=None):
@@ -514,7 +536,7 @@ def _convert_one(job):
 def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_executable, worker_command=None,
             expected=None, max_parallel=MAX_PARALLEL, timeout=900, env=None, doa4_pins=None, left_out=None,
             pivot_command=None, route=None, slot_cap=MAX_PARALLEL, progress=None, reuse=None,
-            alternate_assets=frozenset(), alternate_command=None):
+            alternate_assets=frozenset(), alternate_command=None, solid_assets=frozenset(), solid_command=None):
     """Convert each recipe on its own; return the report (also written to <cache>/conversion-report.json).
 
     source_executable is check_doa2u's return value. worker_command(python, worker_py) -> argv prefix (tests put the
@@ -535,7 +557,12 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
     alternate_command(python, worker_py, <its route>) (default default_alternate_command; a caller that passes
     worker_command or pivot_command and no alternate_command keeps its own command there, as a fake has no alternate
     mode); its route field stays 'editor' / 'pivot', and its key's command hash is reuse.alternate_command_hash(<the
-    route's command hash>). An unlisted job's command and key are as before."""
+    route's command hash>). An unlisted job's command and key are as before.
+    solid_assets (fix 3 P4; the importer passes load_solid_assets()): a job whose asset is in it runs
+    solid_command(python, worker_py, <its route>) (default default_solid_command, under the same rule as the
+    alternate default; whether or not the asset is also in alternate_assets); its key's command hash is
+    reuse.solid_command_hash(<the route's command hash>). A solid job on the pivot route is ImportRefused before any job
+    starts. A job not in solid_assets keeps the command and key it had without it."""
     if not 1 <= slot_cap <= MAX_SLOTS:
         raise ImportRefused("slot_cap=%r" % (slot_cap,), "is not 1 to %d (MAX_SLOTS)" % MAX_SLOTS)
     if not 1 <= max_parallel <= slot_cap:
@@ -581,18 +608,31 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
     else:
         alternate_for = None
     alternates = {r: list(alternate_for(python, worker_py, r)) for r in commands} if alternate_for is not None else {}
+    # Fix 3 P4: the command of a solid job (asset in solid_assets, also when it is in alternate_assets):
+    # solid_worker.py over the editor route (a solid job on the pivot route is refused below); None keeps the
+    # route's command, as for the alternate list
+    if solid_command is not None:
+        solid_for = solid_command
+    elif worker_command is None and pivot_command is None:
+        solid_for = default_solid_command
+    else:
+        solid_for = None
+    solids = {"editor": list(solid_for(python, worker_py, "editor"))} if solid_for is not None else {}
 
     def job_route(character):
         r = route_for(character, route)
         return r if r in commands else "editor"
     command_hashes = {}
 
-    def job_key(spec, r, alternate):
-        if (r, alternate) not in command_hashes:   # once per (route, alternate) per call; the route's script either way
-            base = _reuse.command_hash(commands[r])
-            command_hashes[(r, alternate)] = _reuse.alternate_command_hash(base) if alternate else base
+    def job_key(spec, r, alternate, solid):
+        if (r, alternate, solid) not in command_hashes:   # once per (route, alternate, solid) per call
+            base = _reuse.command_hash(commands[r])        # the route's script in every case, never a list prefix's
+            if solid:
+                command_hashes[(r, alternate, solid)] = _reuse.solid_command_hash(base)
+            else:
+                command_hashes[(r, alternate, solid)] = _reuse.alternate_command_hash(base) if alternate else base
         return _reuse.key(spec, r, reuse["conversion_version"], reuse["engine_hashes"], reuse["input_pins"],
-                          command_hashes[(r, alternate)])
+                          command_hashes[(r, alternate, solid)])
     jobs, seen = [], set()
     for spec in recipes:
         asset = spec["source"]["asset"]
@@ -601,14 +641,23 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
         seen.add(asset)
         check_attempt_dir(_attempt_dir(cache, asset, 1), cache)
         r, alternate = job_route(spec["source"]["character"]), asset in alternate_assets
+        solid = asset in solid_assets
+        if solid and r != "editor":
+            raise ImportRefused(asset, "is on %s, but its route is %s (solid_worker.py converts on the editor route "
+                                       "only)" % (SOLID_LIST, r))
+        if solid and r in solids:
+            job_command = solids[r]
+        elif alternate and r in alternates:
+            job_command = alternates[r]
+        else:
+            job_command = commands[r]
         jobs.append(dict(asset=asset, character=spec["source"]["character"], target=spec["target"]["asset"],
                          spec=recipe_input(spec, source_directory=source_directory, game_dir=game_dir,
                                            source_executable=source_executable),
                          listed=known.get((asset, r)), cache=cache, cwd=internal, env=run_env, route=r,
-                         command=alternates[r] if alternate and r in alternates else commands[r],
-                         timeout=timeout))
+                         command=job_command, timeout=timeout))
         if reuse is not None:
-            jobs[-1].update(store=reuse["store"], key=job_key(spec, r, alternate))
+            jobs[-1].update(store=reuse["store"], key=job_key(spec, r, alternate, solid))
     os.makedirs(cache, exist_ok=True)
 
     def run_job(job):
