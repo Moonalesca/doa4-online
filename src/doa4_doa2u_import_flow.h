@@ -112,6 +112,7 @@ struct Result {
   int old_folders = 0;                    // kReady: how many such folders
   std::filesystem::path space_folder;     // kNoSpace: the folder whose drive is short ("" = the user data, P7)
   std::string asset;                      // kDownloadFailed: the pin's asset name (the manual route's file)
+  doa2u_importer::FailCause cause = doa2u_importer::FailCause::kNone;  // kDownloadFailed / kUnpackFailed: GetResult's
 };
 
 // What the worker shows while it runs. step kImporter carries the importer's last @phase word and @progress numbers
@@ -313,7 +314,9 @@ Outcome OutcomeForRefusal(std::string_view code);
 // The result screen's lines for `r`, `user_data` naming the folder in kReady and in kNoSpace (kNoSpace names
 // r.space_folder instead when it is set, P7). kReady ends with kRestartLine in every place (plan-check N12: no restart
 // latch, spec 11.1); kFailed ends with "Log: <path>" when a log exists. kDownloadFailed and kUnpackFailed are spec
-// 4.4's texts with the detail (and the asset) filled in.
+// 4.4's texts with the detail (and the asset) filled in; kDownloadFailed's advice sentence follows r.cause (text fix
+// T1: kNone and any non-download cause get kUnexpected's), and kUnpackFailed with kPathTooLong ends with where to move
+// the game folder instead of "Nothing was changed." (T2).
 std::vector<std::string> ResultLinesFor(const Result& r, const std::filesystem::path& user_data);
 std::string ProgressText(const Progress& p);   // "Converting: 37 of 512 jobs done" and the others (flow.cpp);
                                                // with eta_s >= 0: "Converting: 37 of 512 jobs done (about 8 minutes left)";

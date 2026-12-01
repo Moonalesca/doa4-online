@@ -237,6 +237,7 @@ struct FakeGet {
   std::optional<uint64_t> length;     // the Content-Length sent (nullopt: none sent)
   bool endless = false;               // 64 KiB chunks until the sink refuses (a cap of 4096 chunks ends it)
   int throw_after_chunk = 0;          // > 0: throws after the sink accepted that chunk
+  bool fail_without_text = false;     // fails before any byte and leaves *error empty
   // records
   int calls = 0;
   std::string url;
@@ -251,6 +252,7 @@ struct FakeGet {
       ++calls;
       url = u;
       api = a;
+      if (fail_without_text) return false;
       if (!connect_error.empty()) {
         *error = connect_error;
         return false;
@@ -311,7 +313,7 @@ struct FakeSha {
 };
 
 struct FakeUnpack {
-  enum class Mode { kOk, kResult, kThrow } mode = Mode::kOk;
+  enum class Mode { kOk, kResult, kThrow, kThrowOther } mode = Mode::kOk;  // kThrowOther: throws an int
   UnpackResult result;  // kResult: answered after writing the first file of the tree
   bool cancel_after = false;  // sets *cancel_flag once done (a Cancel pressed during the unpack)
   bool* cancel_flag = nullptr;
@@ -339,6 +341,7 @@ struct FakeUnpack {
         ++done;
         if (progress) progress(done, uint32_t(tree.size()));
         if (mode == Mode::kThrow) throw std::runtime_error("fake unpack throws");
+        if (mode == Mode::kThrowOther) throw 7;
         if (mode == Mode::kResult) return result;
       }
       if (cancel_after && cancel_flag) *cancel_flag = true;
@@ -370,6 +373,18 @@ static const char* OutcomeName(Outcome o) {
     case Outcome::kDownloadFailed: return "kDownloadFailed";
     case Outcome::kUnpackFailed: return "kUnpackFailed";
     case Outcome::kCancelled: return "kCancelled";
+  }
+  return "?";
+}
+static const char* CauseName(FailCause c) {
+  switch (c) {
+    case FailCause::kNone: return "kNone";
+    case FailCause::kNetwork: return "kNetwork";
+    case FailCause::kNoFileYet: return "kNoFileYet";
+    case FailCause::kNotWritten: return "kNotWritten";
+    case FailCause::kOtherCopy: return "kOtherCopy";
+    case FailCause::kUnexpected: return "kUnexpected";
+    case FailCause::kPathTooLong: return "kPathTooLong";
   }
   return "?";
 }
@@ -839,6 +854,7 @@ static void TestFolderLock() {
   CHECK(run.r.outcome == Outcome::kDownloadFailed);
   CHECK_EQ_STR(run.r.detail, "another copy of the game is downloading the importer");
   CHECK_EQ_STR(run.r.log, "the importer lock is held: nothing touched");  // final Minor 5: not the "not created" log
+  CHECK_EQ_STR(CauseName(run.r.cause), "kOtherCopy");
   CHECK(f.get.calls == 0 && f.sha.calls == 0 && f.unpack.calls == 0);
   CHECK(Listing(exe) == planted);  // R-PF4: the refused step touches nothing (the .part and doa2u_new/x survive)
   CHECK(ReadFile(PartFile(exe)) == "the other copy's download");
@@ -982,6 +998,8 @@ static void GetOkAt(const fs::path& exe) {
   }
   CHECK(run.r.outcome == Outcome::kOk);
   CHECK_EQ_STR(run.r.detail, "");
+  CHECK(run.r.downloaded);  // text fix N1a: this call downloaded
+  CHECK_EQ_STR(CauseName(run.r.cause), "kNone");
   CHECK(f.get.calls == 1);
   CHECK_EQ_STR(f.get.url, kUrl);
   CHECK(!f.get.api);
@@ -1042,55 +1060,69 @@ static void TestGetEachFailure() {
     const char* row;
     std::function<void(Fakes&)> setup;
     Outcome outcome;
+    FailCause cause;       // text fix T1: the class each Failed site sets (kUnpackFailed: the unpack's own cause)
     std::string detail;
     std::string log_has;   // "" = not checked
     int swap_fail_at = -1;
     bool cancel_after_unpack = false;
   };
+  using C = FailCause;
   const std::vector<Case> cases = {
-      {"fail 404", [](Fakes& f) { f.get.status = 404; }, Outcome::kDownloadFailed,
+      {"fail 404", [](Fakes& f) { f.get.status = 404; }, Outcome::kDownloadFailed, C::kNoFileYet,
        "this release has no importer file yet"},
-      {"fail HTTP 500", [](Fakes& f) { f.get.status = 500; }, Outcome::kDownloadFailed, "HTTP 500"},
+      {"fail HTTP 500", [](Fakes& f) { f.get.status = 500; }, Outcome::kDownloadFailed, C::kNetwork, "HTTP 500"},
       {"fail no answer", [](Fakes& f) { f.get.connect_error = "no answer (12007)"; }, Outcome::kDownloadFailed,
-       "no answer (12007)"},
+       C::kNetwork, "no answer (12007)"},
+      {"fail GET error with no text", [](Fakes& f) { f.get.fail_without_text = true; }, Outcome::kDownloadFailed,
+       C::kUnexpected, "an unexpected error"},
       {"fail short body", [](Fakes& f) { f.get.body = ZipBytes().substr(0, kZipBytes - 10); },
-       Outcome::kDownloadFailed, "the download was damaged"},
+       Outcome::kDownloadFailed, C::kNetwork, "the download was damaged"},
       {"fail ended early",
        [](Fakes& f) {
          f.get.body = ZipBytes().substr(0, kZipBytes - 10);
          f.get.length = kZipBytes;
        },
-       Outcome::kDownloadFailed, "the transfer ended early (2621437 of 2621447 bytes)"},
+       Outcome::kDownloadFailed, C::kNetwork, "the transfer ended early (2621437 of 2621447 bytes)"},
       {"fail one byte too long", [](Fakes& f) { f.get.body = ZipBytes() + "Z"; }, Outcome::kDownloadFailed,
-       "the download was damaged"},
+       C::kNetwork, "the download was damaged"},
       {"fail wrong sha",
        [](Fakes& f) {
          f.get.body = ZipBytes();
          f.get.body[100] = char(f.get.body[100] ^ 1);
        },
-       Outcome::kDownloadFailed, "the download was damaged"},
+       Outcome::kDownloadFailed, C::kNetwork, "the download was damaged"},
       {"fail sha unreadable", [](Fakes& f) { f.sha.fail_error = "cannot open the .part"; }, Outcome::kDownloadFailed,
-       "the download was damaged", "cannot open the .part"},
+       C::kNetwork, "the download was damaged", "cannot open the .part"},
       {"fail unpack refused",
        [](Fakes& f) {
          f.unpack.mode = FakeUnpack::Mode::kResult;
          f.unpack.result = UnpackResult{UnpackResult::Outcome::kRefused, "doa2u/x.bin: damaged", "miniz: CRC-32 check failed"};
        },
-       Outcome::kUnpackFailed, "doa2u/x.bin: damaged", "miniz: CRC-32 check failed"},
+       Outcome::kUnpackFailed, C::kNone, "doa2u/x.bin: damaged", "miniz: CRC-32 check failed"},
+      {"fail unpack path too long",  // T2: the unpack's cause reaches GetResult
+       [](Fakes& f) {
+         f.unpack.mode = FakeUnpack::Mode::kResult;
+         f.unpack.result = UnpackResult{UnpackResult::Outcome::kRefused, "the game folder's path is too long",
+                                        "cannot create x; the path is 260 characters", FailCause::kPathTooLong};
+       },
+       Outcome::kUnpackFailed, C::kPathTooLong, "the game folder's path is too long", "the path is 260 characters"},
       {"fail unpack cancelled",
        [](Fakes& f) {
          f.unpack.mode = FakeUnpack::Mode::kResult;
          f.unpack.result = UnpackResult{UnpackResult::Outcome::kCancelled, "", ""};
        },
-       Outcome::kCancelled, ""},
+       Outcome::kCancelled, C::kNone, ""},
       {"fail unpack throws", [](Fakes& f) { f.unpack.mode = FakeUnpack::Mode::kThrow; }, Outcome::kDownloadFailed,
-       "an unexpected error", "fake unpack throws"},
+       C::kUnexpected, "an unexpected error", "fake unpack throws"},
+      {"fail unpack throws a non-exception", [](Fakes& f) { f.unpack.mode = FakeUnpack::Mode::kThrowOther; },
+       Outcome::kDownloadFailed, C::kUnexpected, "an unexpected error", "unknown exception"},
       {"fail GET throws mid-stream", [](Fakes& f) { f.get.throw_after_chunk = 5; }, Outcome::kDownloadFailed,
-       "an unexpected error", "fake GET throws"},
-      {"fail swap step 1", [](Fakes&) {}, Outcome::kUnpackFailed, "the importer folder is in use", "", 1},
-      {"fail swap step 2", [](Fakes&) {}, Outcome::kUnpackFailed, "the importer folder is in use", "", 2},
-      {"fail swap step 0", [](Fakes&) {}, Outcome::kUnpackFailed, "the importer folder is in use", "", 0},
-      {"cancel after the unpack (read before the swap)", [](Fakes&) {}, Outcome::kCancelled, "", "", -1, true},
+       C::kUnexpected, "an unexpected error", "fake GET throws"},
+      {"fail swap step 1", [](Fakes&) {}, Outcome::kUnpackFailed, C::kNone, "the importer folder is in use", "", 1},
+      {"fail swap step 2", [](Fakes&) {}, Outcome::kUnpackFailed, C::kNone, "the importer folder is in use", "", 2},
+      {"fail swap step 0", [](Fakes&) {}, Outcome::kUnpackFailed, C::kNone, "the importer folder is in use", "", 0},
+      {"cancel after the unpack (read before the swap)", [](Fakes&) {}, Outcome::kCancelled, C::kNone, "", "", -1,
+       true},
   };
   for (const Case& c : cases) {
     Row(c.row);
@@ -1109,6 +1141,8 @@ static void TestGetEachFailure() {
     }
     CHECK(run.r.outcome == c.outcome);
     CHECK_EQ_STR(run.r.detail, c.detail);
+    CHECK_EQ_STR(CauseName(run.r.cause), CauseName(c.cause));
+    CHECK(!run.r.downloaded);
     if (!c.log_has.empty()) CHECK(Contains(run.r.log, c.log_has));
     CHECK(Listing(exe / kFolder) == OldTree());  // the old importer, byte for byte
     CHECK(!Exists(PartFile(exe)));
@@ -1254,9 +1288,23 @@ static void TestUnreachedRefusals() {
     const GetRun run = RunGet(exe, f);
     CHECK(run.r.outcome == Outcome::kDownloadFailed);
     CHECK_EQ_STR(run.r.detail, "an unexpected error");
+    CHECK_EQ_STR(CauseName(run.r.cause), "kUnexpected");
     CHECK(Contains(run.r.log, kDownloadFolder));
     CHECK(f.get.calls == 0);
     common(exe, f, run);
+  }
+  Row("refuse relative game folder");  // text fix T1: the relative-folder refusal is class unexpected
+  {
+    const fs::path rel("doa2u_get_test_relative_game");
+    CHECK(!Exists(fs::current_path() / rel));  // precondition: nothing there to begin with
+    Fakes f;
+    const GetRun run = RunGet(rel, f);
+    CHECK(run.r.outcome == Outcome::kDownloadFailed);
+    CHECK_EQ_STR(run.r.detail, "an unexpected error");
+    CHECK_EQ_STR(CauseName(run.r.cause), "kUnexpected");
+    CHECK(Contains(run.r.log, "not an absolute path"));
+    CHECK(f.get.calls == 0 && f.unpack.calls == 0);
+    CHECK(!Exists(fs::current_path() / rel));  // nothing made in the current folder
   }
   Row("refuse part not creatable");  // a FOLDER named <name>.part
   {
@@ -1266,6 +1314,7 @@ static void TestUnreachedRefusals() {
     const GetRun run = RunGet(exe, f);
     CHECK(run.r.outcome == Outcome::kDownloadFailed);
     CHECK_EQ_STR(run.r.detail, "the download could not be written");
+    CHECK_EQ_STR(CauseName(run.r.cause), "kNotWritten");
     CHECK(f.get.calls == 0);
     common(exe, f, run);
   }
@@ -1319,11 +1368,11 @@ static void TestGetOkOldFileHeld() {
 
 // Final review Minor 2: Start decided kDownload, then another copy from the same folder put the pin's importer in place
 // before this copy took the lock. Under the lock (after the R-PF5 repair) Decide answers kUse: kOk at once, with no
-// request, no work folder made and nothing touched; the log says why.
-static constexpr const char* kAlreadyCurrentLog =
-    "another copy of the game already put the current importer in place: nothing downloaded";
+// request and nothing touched but an EMPTY doa2u_download (Start's, text fix N4); the log says why (text fix N1b: also
+// after this copy's own R-PF5 repair, so it names no other copy) and GetResult says nothing was downloaded (N1a).
+static constexpr const char* kAlreadyCurrentLog = "the current importer is already in place: nothing downloaded";
 static void TestGetAlreadyCurrent() {
-  Row("get_already_current");
+  Row("get_already_current");  // N4: a doa2u_download that is not empty is kept (and the failed remove logged)
   {
     const fs::path exe = NewExe("current", false);
     CHECK(WriteTree(exe / kFolder, NewTree()));
@@ -1333,11 +1382,31 @@ static void TestGetAlreadyCurrent() {
     Fakes f;
     const GetRun run = RunGet(exe, f);
     CHECK_EQ_STR(OutcomeName(run.r.outcome), "kOk");
+    CHECK(!run.r.downloaded);
     CHECK(f.get.calls == 0 && f.sha.calls == 0 && f.unpack.calls == 0);
     CHECK(run.progress.empty());
     CHECK_EQ_STR(run.r.detail, "");
-    CHECK_EQ_STR(run.r.log, kAlreadyCurrentLog);
+    const std::string kept = std::string(kAlreadyCurrentLog) + "; left doa2u_download for the next start: ";
+    if (run.r.log.rfind(kept, 0) != 0) std::printf("  log \"%s\"\n", run.r.log.c_str());
+    CHECK(run.r.log.rfind(kept, 0) == 0 && run.r.log.size() > kept.size());  // the system's reason follows
     CHECK(Listing(exe) == before);
+    CHECK(ReadFile(PartFile(exe)) == "an earlier part");
+  }
+  Row("get_already_current_empty_download_folder");  // N4: Start's empty doa2u_download is removed under the lock
+  {
+    const fs::path exe = NewExe("current_empty_dl", false);
+    CHECK(WriteTree(exe / kFolder, NewTree()));
+    CHECK(Mkdirs(exe / kDownloadFolder));
+    CHECK(fs::is_directory(exe / kDownloadFolder) && fs::is_empty(exe / kDownloadFolder));  // precondition
+    CHECK(Decide(exe, TestPin()) == Need::kUse);
+    Fakes f;
+    const GetRun run = RunGet(exe, f);
+    CHECK_EQ_STR(OutcomeName(run.r.outcome), "kOk");
+    CHECK(!run.r.downloaded);
+    CHECK(f.get.calls == 0);
+    CHECK_EQ_STR(run.r.log, kAlreadyCurrentLog);
+    CHECK(!Exists(exe / kDownloadFolder));
+    CHECK(Listing(exe / kFolder) == NewTree());
   }
   Row("get_already_current_after_d5_repair");  // the repaired doa2u.old is the pin's importer: no request either
   {
@@ -1347,6 +1416,7 @@ static void TestGetAlreadyCurrent() {
     Fakes f;
     const GetRun run = RunGet(exe, f);
     CHECK_EQ_STR(OutcomeName(run.r.outcome), "kOk");
+    CHECK(!run.r.downloaded);
     CHECK(f.get.calls == 0);
     CHECK_EQ_STR(run.r.log, kAlreadyCurrentLog);
     CHECK(Listing(exe / kFolder) == NewTree());
@@ -1360,6 +1430,7 @@ static void TestGetAlreadyCurrent() {
     Fakes f;
     const GetRun run = RunGet(exe, f);
     CHECK_EQ_STR(OutcomeName(run.r.outcome), "kOk");
+    CHECK(run.r.downloaded);
     CHECK(f.get.calls == 1);
     CHECK(Listing(exe / kFolder) == NewTree());
   }
@@ -1388,8 +1459,17 @@ static void TestFolderLockNotCreated() {
   CHECK_EQ_STR(run.r.detail, "another copy of the game is downloading the importer");
   CHECK_EQ_STR(run.r.log,
                "the importer lock could not be created (error " + std::to_string(ERROR_INVALID_HANDLE) + ")");
+  CHECK_EQ_STR(CauseName(run.r.cause), "kOtherCopy");
   CHECK(f.get.calls == 0 && f.sha.calls == 0 && f.unpack.calls == 0);
   CHECK(Listing(exe) == before);
+  // text fix FF-C4: the start-up clean-up names the same cause instead of "another copy holds the importer lock"
+  Row("cleanup_lock_not_created");
+  const std::vector<std::string> notes = CleanUpAtStart(exe);
+  const std::vector<std::string> want_notes = {"the importer lock could not be created (error " +
+                                               std::to_string(ERROR_INVALID_HANDLE) + "): nothing cleaned"};
+  if (notes != want_notes && notes.size() == 1) std::printf("  clean-up note: %s\n", notes[0].c_str());
+  CHECK(notes == want_notes);
+  CHECK(Listing(exe) == before);  // doa2u_new/x is still there: nothing cleaned
   if (squatter) CloseHandle(squatter);
   {
     FolderLock lock(exe);  // the name is free again: created and held, no error kept

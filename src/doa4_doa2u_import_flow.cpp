@@ -334,18 +334,23 @@ struct FlowBridge {
     }
     if (!g.log.empty()) PostLog(run, "importer download: " + g.log);
     switch (g.outcome) {
-      case doa2u_importer::GetResult::Outcome::kOk:
-        PostLog(run, "importer downloaded and put in place: " + R.pin.name);
+      case doa2u_importer::GetResult::Outcome::kOk:  // N1a: GetImporter's early kOk downloaded nothing
+        PostLog(run, (g.downloaded ? "importer downloaded and put in place: " : "importer already in place: ") +
+                         R.pin.name);
         return std::nullopt;
       case doa2u_importer::GetResult::Outcome::kCancelled:
         return Make(Outcome::kCancelled);
       case doa2u_importer::GetResult::Outcome::kDownloadFailed: {
         Result r = Make(Outcome::kDownloadFailed, g.detail);
         r.asset = R.pin.name;
+        r.cause = g.cause;  // T1: the advice sentence
         return r;
       }
-      case doa2u_importer::GetResult::Outcome::kUnpackFailed:
-        return Make(Outcome::kUnpackFailed, g.detail);
+      case doa2u_importer::GetResult::Outcome::kUnpackFailed: {
+        Result r = Make(Outcome::kUnpackFailed, g.detail);
+        r.cause = g.cause;  // T2: kPathTooLong's own sentence
+        return r;
+      }
     }
     return Make(Outcome::kFailed, "the importer download ended with an unknown result");
   }
@@ -501,14 +506,46 @@ std::vector<std::string> ResultLinesFor(const Result& r, const fs::path& user_da
       lines.push_back(with_detail("The DOA2U import failed"));
       if (!r.log.empty()) lines.push_back("Log: " + Utf8(r.log));
       break;
-    case Outcome::kDownloadFailed:  // spec 4.4 (every download grain); the parenthesis only when there is a reason
+    case Outcome::kDownloadFailed: {  // spec 4.4; the parenthesis only when there is a reason
+      // Text fix T1 (the user's texts, 2026-12-01): the advice follows the failure's class (Result::cause, set by
+      // GetImporter); no class (kNone) or one that is not a download class gets the unexpected class's advice.
+      const std::string manual = "download " + r.asset +
+                                 " from the release page, delete the old doa2u folder beside dead_or_alive_4.exe if "
+                                 "there is one, and unzip the file so that the doa2u folder sits beside "
+                                 "dead_or_alive_4.exe.";
+      std::string advice;
+      switch (r.cause) {
+        case doa2u_importer::FailCause::kNetwork:
+          advice = "Check your connection, then press Back and Import again. Or " + manual;
+          break;
+        case doa2u_importer::FailCause::kNoFileYet:
+          advice = "Try again later: press Back, then Import.";
+          break;
+        case doa2u_importer::FailCause::kNotWritten:
+          advice = "Check that the game folder's drive has free space and that the folder is not read-only, then "
+                   "press Back and Import again.";
+          break;
+        case doa2u_importer::FailCause::kOtherCopy:
+          advice = "Wait until the other copy of the game has finished, then press Back and Import again.";
+          break;
+        case doa2u_importer::FailCause::kNone:
+        case doa2u_importer::FailCause::kUnexpected:
+        case doa2u_importer::FailCause::kPathTooLong:
+          advice = "Press Back and Import again. If it fails again, " + manual;
+          break;
+      }
       lines.push_back("The DOA2U importer could not be downloaded" + (r.detail.empty() ? "" : " (" + r.detail + ")") +
-                      ". Check your connection and press Import again, or download " + r.asset +
-                      " from the release page, delete the old doa2u folder beside dead_or_alive_4.exe if there is "
-                      "one, and unzip the file so that the doa2u folder sits beside dead_or_alive_4.exe.");
+                      ". " + advice);
       break;
+    }
     case Outcome::kUnpackFailed:  // spec 4.4 (unpack and swap grains)
-      lines.push_back(with_detail("The DOA2U importer download could not be unpacked"));
+      if (r.cause == doa2u_importer::FailCause::kPathTooLong) {  // text fix T2: where to move the game folder
+        lines.push_back("The DOA2U importer download could not be unpacked (" + r.detail +
+                        "). Move the game folder to a shorter path, for example C:\\Games\\DOA4, and start the game "
+                        "from there.");
+      } else {
+        lines.push_back(with_detail("The DOA2U importer download could not be unpacked"));
+      }
       break;
   }
   return lines;
@@ -789,7 +826,8 @@ bool Flow::Start(const fs::path& game_root, const fs::path& user_data, const fs:
     Finish(Make(Outcome::kUnsupported));
     return true;
   }
-  // The importer (spec 4.3's table): read once, here (P15); the worker acts on this answer.
+  // The importer (spec 4.3's table): Start decides here (P15) whether a download is due; the worker's GetImporter
+  // reads it again under the folder lock (FR-2) and downloads nothing when the importer is in place by then.
   need_ = doa2u_importer::Decide(exe_folder, fx_.pin);
   if (need_ == doa2u_importer::Need::kMissing) {  // self-built only
     Finish(Make(Outcome::kMissingImporter, Utf8(PythonExe(exe_folder))));

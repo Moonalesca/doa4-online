@@ -91,23 +91,30 @@ constexpr const char* kNotAZip = "the file is not a readable zip";
 // Final review Minor 3. The game declares no long-path support, so Windows refuses a file path of kMaxPath UTF-16 units
 // or more (MAX_PATH counts the terminating NUL) and a folder path of kMaxFolderPath or more (MAX_PATH - 12) unless the
 // path carries the "\\?\" prefix. A deep game folder then fails every unpack the same way; the detail names that cause
-// instead of the bare "could not be written". folder_failed: creating out_path's folder reported an error.
+// instead of the bare "could not be written". folder_failed: creating out_path's folder reported an error. log: the
+// system's reason. Text fix T2: the player detail carries no number; the cause is typed (kPathTooLong) and the log
+// names the path's length N beside the path (the log already names it), so the flow's log line has both.
 constexpr size_t kMaxPath = 260;
 constexpr size_t kMaxFolderPath = 248;
-std::string NotWritten(const std::string& name, const fs::path& out_path, bool folder_failed) {
+UnpackResult NotWritten(const std::string& name, const fs::path& out_path, bool folder_failed, std::string log) {
 #ifdef _WIN32
   const std::wstring& text = out_path.native();
   const bool prefixed = text.size() >= 4 && text[0] == L'\\' && text[1] == L'\\' && text[2] == L'?' && text[3] == L'\\';
   const bool too_long =
       text.size() >= kMaxPath || (folder_failed && out_path.parent_path().native().size() >= kMaxFolderPath);
   if (!prefixed && too_long) {
-    return "the game folder's path is too long (" + std::to_string(text.size()) + " characters needed)";
+    UnpackResult r{UnpackResult::Outcome::kRefused, "the game folder's path is too long",
+                   std::move(log) + "; the path is " + std::to_string(text.size()) +
+                       " characters, too long for Windows without long-path support (a file path must stay under " +
+                       std::to_string(kMaxPath) + ", its folder under " + std::to_string(kMaxFolderPath) + ")"};
+    r.cause = FailCause::kPathTooLong;
+    return r;
   }
 #else
   (void)out_path;
   (void)folder_failed;
 #endif
-  return name + ": could not be written";
+  return UnpackResult{UnpackResult::Outcome::kRefused, name + ": could not be written", std::move(log)};
 }
 
 UnpackResult Unpack(const fs::path& zip, const fs::path& target_dir, const Pin& pin,
@@ -180,8 +187,8 @@ UnpackResult Unpack(const fs::path& zip, const fs::path& target_dir, const Pin& 
     }
     std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
     if (!out) {
-      return refused(NotWritten(name, out_path, bool(ec)),
-                     "cannot create " + Utf8(out_path) + (ec ? ": " + ec.message() : std::string()));
+      return NotWritten(name, out_path, bool(ec),
+                        "cannot create " + Utf8(out_path) + (ec ? ": " + ec.message() : std::string()));
     }
 
     EntrySink sink;
@@ -195,11 +202,11 @@ UnpackResult Unpack(const fs::path& zip, const fs::path& target_dir, const Pin& 
     if (!ok) {
       if (sink.over) return refused(name + ": more data than expected", "the entry's data passed the pin's total");
       if (sink.write_failed) {
-        return refused(NotWritten(name, out_path, false), "a write to " + Utf8(out_path) + " failed");
+        return NotWritten(name, out_path, false, "a write to " + Utf8(out_path) + " failed");
       }
       return refused(name + ": damaged", MinizError(&archive));
     }
-    if (!out) return refused(NotWritten(name, out_path, false), "closing " + Utf8(out_path) + " failed");
+    if (!out) return NotWritten(name, out_path, false, "closing " + Utf8(out_path) + " failed");
 
     ++done;
     if (progress) progress(done, pin.files);

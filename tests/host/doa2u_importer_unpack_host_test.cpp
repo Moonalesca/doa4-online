@@ -106,6 +106,7 @@ static std::string ReadFile(const fs::path& p) {
   if (!f) return "<unreadable>";
   return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
 }
+static bool Contains(const std::string& text, const std::string& needle) { return text.find(needle) != std::string::npos; }
 static bool Exists(const fs::path& p) {
   std::error_code ec;
   return fs::exists(fs::symlink_status(p, ec));
@@ -364,11 +365,18 @@ static void TestPathTooLong() {
     if (c.accepted) {
       CHECK(run.r.outcome == Outcome::kOk);
       CHECK_EQ_STR(run.r.detail, "");
+      CHECK(run.r.cause == FailCause::kNone);
       CHECK(ReadFile(edge) == "deep");
     } else {
+      // text fix T2: the player detail carries no number; the cause is typed and the number N (with the path) is in
+      // the log, which GetImporter hands on as GetResult.log and the flow writes as "importer download: <log>"
       CHECK(run.r.outcome == Outcome::kRefused);
-      CHECK_EQ_STR(run.r.detail,
-                   "the game folder's path is too long (" + std::to_string(c.file_length) + " characters needed)");
+      CHECK_EQ_STR(run.r.detail, "the game folder's path is too long");
+      CHECK(run.r.cause == FailCause::kPathTooLong);
+      const std::string n_text = "the path is " + std::to_string(c.file_length) + " characters";
+      if (!Contains(run.r.log, n_text)) std::printf("  log \"%s\"\n", run.r.log.c_str());
+      CHECK(Contains(run.r.log, n_text));
+      CHECK(Contains(run.r.log, doa4::Utf8(edge)));  // the path itself
       CHECK(!Exists(target));  // the failed unpack removes what it wrote (doa2u/a.txt)
     }
   }
@@ -387,6 +395,7 @@ static void TestPathTooLong() {
   const Run run = Unpack(zip, target, PinFor(entries));
   CHECK(run.r.outcome == Outcome::kRefused);
   CHECK_EQ_STR(run.r.detail, deep + ": could not be written");
+  CHECK(run.r.cause == FailCause::kNone);  // not the long-path cause
   CHECK(!Exists(plain));
 #endif
 }

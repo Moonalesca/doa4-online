@@ -48,12 +48,24 @@ struct Pin {
 std::string EntryProblem(std::string_view name, uint32_t external_attr, bool is_directory, bool supported,
                          bool encrypted, std::set<std::string>* seen_folded);
 
+// Why a download or unpack failed, as the flow's player text needs it (text fix T1/T2: one advice sentence per cause).
+// Set where the failure is made (GetImporter, UnpackImporter); the flow never reads it from the detail text. kNone:
+// not set (the flow prints kUnexpected's advice for a download failure, the plain line for an unpack failure).
+//   kNetwork     the GET failed (any error but HTTP 404), or the download was damaged (too long, size, SHA-256)
+//   kNoFileYet   HTTP 404: the release has no importer file yet
+//   kNotWritten  the .part could not be created or written
+//   kOtherCopy   the folder lock is not held (another copy, or the lock could not be created)
+//   kUnexpected  anything else (an exception, a relative game folder, a GET error with no text, ...)
+//   kPathTooLong the unpack (kUnpackFailed) could not write a file because the game folder's path is too long
+enum class FailCause { kNone, kNetwork, kNoFileYet, kNotWritten, kOtherCopy, kUnexpected, kPathTooLong };
+
 // What UnpackImporter (doa4_doa2u_importer_unpack.h) answers; declared here so the download step can take an unpack
 // function without including miniz (R-PF2).
 struct UnpackResult {
   enum class Outcome { kOk, kRefused, kCancelled } outcome = Outcome::kRefused;
   std::string detail;  // kRefused: "<entry name>: <why>" or "<why>" (the player text's parenthesis); "" otherwise
   std::string log;     // the system error, for the log only
+  FailCause cause = FailCause::kNone;  // kRefused: kPathTooLong when the path's length is the cause, else kNone
 };
 
 struct Marker {
@@ -103,7 +115,8 @@ inline constexpr const char* kPutBackNote = "the next start puts the old importe
 std::string SwapIn(const std::filesystem::path& exe_folder, std::string* log, int fail_at = -1);
 
 // Spec 4.3 "Start-up clean-up". First of all it takes the folder lock (D4) with a zero wait; held by another copy:
-// does nothing and returns {"another copy of the game holds the importer lock: nothing cleaned"}. Then: doa2u missing
+// does nothing and returns {"another copy of the game holds the importer lock: nothing cleaned"}, or {"the importer
+// lock could not be created (error <n>): nothing cleaned"} when CreateMutexW failed (FF-C4). Then: doa2u missing
 // and doa2u.old present -> rename it back (retried as in SwapIn); then remove doa2u.old (only when doa2u exists),
 // doa2u_new, doa2u_download. Returns one line per action or failure (P13); nothing to do -> empty. An empty or
 // relative exe_folder touches nothing and returns one line saying so.
@@ -146,6 +159,8 @@ struct GetResult {
   enum class Outcome { kOk, kDownloadFailed, kUnpackFailed, kCancelled } outcome = Outcome::kDownloadFailed;
   std::string detail;  // the reason or entry for the player text (spec 4.4)
   std::string log;     // the system error(s), for the log
+  FailCause cause = FailCause::kNone;  // kDownloadFailed: set at every failure (T1); kUnpackFailed: the unpack's cause
+  bool downloaded = false;  // kOk: this call downloaded and swapped in; false when the importer was already in place
 };
 using HttpGetFn = std::function<bool(const std::string& url, bool api, const updater::Sink& sink, std::string* error)>;
 // The file's SHA-256 as 64 lower-case hex; "" with *error when it cannot be read.
@@ -164,7 +179,9 @@ struct GetDeps {
 // not be created (error <n>)" when CreateMutexW failed). First a D5 state is repaired (doa2u missing, doa2u.old
 // present: rename it back; failing that kUnpackFailed kInUseText, nothing deleted). Then, still under the lock,
 // Decide(exe_folder, pin) == kUse (another copy put the pin's importer in place after this copy's Start decided) ->
-// kOk at once: no request, nothing touched, the log says so (final review Minor 2). Then: create
+// kOk at once with downloaded false: no request, nothing touched but an EMPTY <exe>/doa2u_download (removed; a
+// non-empty one stays, its failed remove logged), the log says "the current importer is already in place: nothing
+// downloaded" (final review Minor 2; text fixes N1, N4). Then: create
 // <exe>/doa2u_download; GET DownloadUrl(repo, tag, pin) (api=false) into <exe>/doa2u_download/<pin.name>.part, the sink refusing a chunk that would take the total past
 // pin.zip_bytes, and any chunk once cancelled(); size == zip_bytes and sha256 == pin.sha256; unpack into exactly
 // <exe>/doa2u_new; SwapIn; then remove doa2u.old, doa2u_new, doa2u_download (failures go to log only). cancelled() is
@@ -175,7 +192,11 @@ struct GetDeps {
 // error text; the .part could not be written -> "the download could not be written"; size or SHA differs (or the SHA
 // cannot be read) -> "the download was damaged"; unpack kRefused -> kUnpackFailed with its detail; unpack kCancelled
 // -> kCancelled; SwapIn failure -> kUnpackFailed kInUseText; an exception (or a relative exe folder) ->
-// kDownloadFailed "an unexpected error" (P16). Every non-kOk outcome reached under the lock removes doa2u_new and
+// kDownloadFailed "an unexpected error" (P16). Every kDownloadFailed sets cause (text fix T1): the lock refusal
+// kOtherCopy; 404 kNoFileYet; the .part not written kNotWritten; another GET error with a text, too long, size or SHA
+// kNetwork; a GET error with no text, an exception or a relative exe folder kUnexpected. kUnpackFailed from the unpack
+// carries the unpack's cause (kPathTooLong, T2); a kOk after the swap has downloaded true.
+// Every non-kOk outcome reached under the lock removes doa2u_new and
 // doa2u_download (the .part with it), except the D5-repair failure (nothing deleted), never doa2u.old, and leaves
 // doa2u as it was (except D5's rename-back failure); all deletes go through RemoveWorkFolder. swap_fail_at is SwapIn's
 // fail_at (tests only).

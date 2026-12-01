@@ -102,8 +102,13 @@ constexpr const char* kNoFileYet = "this release has no importer file yet";  // 
 constexpr const char* kNotWritten = "the download could not be written";
 constexpr const char* kLockRefused = "another copy of the game is downloading the importer";  // D4
 constexpr const char* kCleanUpLockRefused = "another copy of the game holds the importer lock: nothing cleaned";
-constexpr const char* kAlreadyCurrentLog =
-    "another copy of the game already put the current importer in place: nothing downloaded";  // final Minor 2
+// Final Minor 2, worded per text fix N1b: also printed after this copy's own R-PF5 repair, so it names no other copy.
+constexpr const char* kAlreadyCurrentLog = "the current importer is already in place: nothing downloaded";
+
+// "the importer lock could not be created (error <n>)" (final review Minor 5), for GetImporter and CleanUpAtStart.
+std::string LockNotCreatedText(unsigned long error) {
+  return "the importer lock could not be created (error " + std::to_string(error) + ")";
+}
 
 // D10: a failed rename is tried again up to 10 times, 200 ms apart (a scanner holding a freshly written file).
 constexpr int kRenameRetries = 10;
@@ -201,8 +206,26 @@ std::wstring LockName(const fs::path& exe_folder) {
 }
 #endif
 
+// kCancelled and kUnpackFailed results (an unpack failure carries the unpack's own cause, set by the caller).
 GetResult Failed(GetResult::Outcome outcome, std::string detail, std::string log) {
   return GetResult{outcome, std::move(detail), std::move(log)};
+}
+// Every kDownloadFailed result: the cause picks the player text's advice (text fix T1), never read from the detail.
+GetResult DownloadFailed(FailCause cause, std::string detail, std::string log) {
+  GetResult r{GetResult::Outcome::kDownloadFailed, std::move(detail), std::move(log)};
+  r.cause = cause;
+  return r;
+}
+
+// Text fix N4: GetImporter's early kOk leaves Start's doa2u_download behind; remove it only when it is an empty real
+// folder (fs::remove cannot remove a folder that holds anything; a link or a file of that name is not touched). A
+// failure is logged, never thrown.
+void RemoveEmptyDownloadFolder(const fs::path& exe, std::string* log) {
+  const fs::path folder = exe / kDownloadFolder;
+  std::error_code ec;
+  if (fs::symlink_status(folder, ec).type() != fs::file_type::directory) return;
+  fs::remove(folder, ec);
+  if (ec) AddLog(log, std::string("left ") + kDownloadFolder + " for the next start: " + ec.message());
 }
 
 // Spec 4.3 steps 1-5, with the folder lock held. *clean_up = false when the outcome must leave the work folders as
@@ -225,8 +248,13 @@ GetResult Steps(const fs::path& exe, const Pin& pin, const GetDeps& deps, const 
   }
 
   // Final review Minor 2: Start's Decide ran before the lock; another copy from this folder may have put the pin's
-  // importer in place since. Read again under the lock: then nothing is requested and nothing is touched.
-  if (Decide(exe, pin) == Need::kUse) return GetResult{O::kOk, "", kAlreadyCurrentLog};
+  // importer in place since (or this copy's own repair above did). Read again under the lock: then nothing is
+  // requested and nothing is touched but an empty doa2u_download (N4); downloaded stays false (N1a).
+  if (Decide(exe, pin) == Need::kUse) {
+    GetResult current{O::kOk, "", kAlreadyCurrentLog};
+    RemoveEmptyDownloadFolder(exe, &current.log);
+    return current;
+  }
 
   // Step 1: the GET, into <exe>/doa2u_download/<name>.part, capped at zip_bytes.
   const fs::path folder = exe / kDownloadFolder;
@@ -234,13 +262,13 @@ GetResult Steps(const fs::path& exe, const Pin& pin, const GetDeps& deps, const 
   const std::string url = DownloadUrl(deps.repo, deps.tag, pin);
   std::error_code ec;
   fs::create_directories(folder, ec);
-  if (ec) return Failed(O::kDownloadFailed, kUnexpected, "creating " + Utf8(folder) + ": " + ec.message());
+  if (ec) return DownloadFailed(FailCause::kUnexpected, kUnexpected, "creating " + Utf8(folder) + ": " + ec.message());
   uint64_t got = 0, shown = 0;
   bool too_long = false, stopped = false, write_failed = false, ok = false;
   std::string error;
   {
     std::ofstream out(part, std::ios::binary | std::ios::trunc);
-    if (!out) return Failed(O::kDownloadFailed, kNotWritten, "cannot create " + Utf8(part));
+    if (!out) return DownloadFailed(FailCause::kNotWritten, kNotWritten, "cannot create " + Utf8(part));
     const updater::Sink sink = [&](const char* data, size_t n) {
       if (is_cancelled()) {
         stopped = true;
@@ -272,11 +300,13 @@ GetResult Steps(const fs::path& exe, const Pin& pin, const GetDeps& deps, const 
   if (!ok) {
     if (stopped || is_cancelled()) return Failed(O::kCancelled, "", error);
     if (too_long) {
-      return Failed(O::kDownloadFailed, kDamaged, "the download passed the pin's " + std::to_string(pin.zip_bytes) + " bytes");
+      return DownloadFailed(FailCause::kNetwork, kDamaged,
+                            "the download passed the pin's " + std::to_string(pin.zip_bytes) + " bytes");
     }
-    if (write_failed) return Failed(O::kDownloadFailed, kNotWritten, "writing " + Utf8(part) + " failed");
-    if (error == "HTTP 404") return Failed(O::kDownloadFailed, kNoFileYet, error + " for " + url);
-    return Failed(O::kDownloadFailed, error.empty() ? kUnexpected : error, error + " for " + url);
+    if (write_failed) return DownloadFailed(FailCause::kNotWritten, kNotWritten, "writing " + Utf8(part) + " failed");
+    if (error == "HTTP 404") return DownloadFailed(FailCause::kNoFileYet, kNoFileYet, error + " for " + url);
+    if (error.empty()) return DownloadFailed(FailCause::kUnexpected, kUnexpected, " for " + url);
+    return DownloadFailed(FailCause::kNetwork, error, error + " for " + url);
   }
   if (progress && shown != got) progress(GetProgress{Step::kDownload, got, pin.zip_bytes});
 
@@ -284,7 +314,7 @@ GetResult Steps(const fs::path& exe, const Pin& pin, const GetDeps& deps, const 
   std::error_code size_ec;
   const uintmax_t size = fs::file_size(part, size_ec);
   if (size_ec || size != pin.zip_bytes || got != pin.zip_bytes) {
-    return Failed(O::kDownloadFailed, kDamaged,
+    return DownloadFailed(FailCause::kNetwork, kDamaged,
                   "the download is " + std::to_string(got) + " bytes (" +
                       (size_ec ? size_ec.message() : std::to_string(size) + " on disk") + "), the pin says " +
                       std::to_string(pin.zip_bytes));
@@ -292,7 +322,7 @@ GetResult Steps(const fs::path& exe, const Pin& pin, const GetDeps& deps, const 
   std::string sha_error;
   const std::string sha = deps.sha256(part, &sha_error);
   if (sha.size() != 64 || sha != pin.sha256) {
-    return Failed(O::kDownloadFailed, kDamaged,
+    return DownloadFailed(FailCause::kNetwork, kDamaged,
                   sha.empty() ? "the SHA-256 could not be read: " + sha_error
                               : "SHA-256 " + sha + ", the pin says " + pin.sha256);
   }
@@ -304,7 +334,9 @@ GetResult Steps(const fs::path& exe, const Pin& pin, const GetDeps& deps, const 
         if (progress) progress(GetProgress{Step::kUnpack, done, total});
       });
   if (unpacked.outcome == UnpackResult::Outcome::kRefused) {
-    return Failed(O::kUnpackFailed, unpacked.detail, unpacked.log);
+    GetResult refused = Failed(O::kUnpackFailed, unpacked.detail, unpacked.log);
+    refused.cause = unpacked.cause;  // T2: kPathTooLong reaches the flow's text
+    return refused;
   }
   if (unpacked.outcome == UnpackResult::Outcome::kCancelled) return Failed(O::kCancelled, "", unpacked.log);
 
@@ -315,6 +347,7 @@ GetResult Steps(const fs::path& exe, const Pin& pin, const GetDeps& deps, const 
   const std::string swap = SwapIn(exe, &swap_log, swap_fail_at);
   if (!swap.empty()) return Failed(O::kUnpackFailed, swap, swap_log);
   GetResult done{O::kOk, "", ""};
+  done.downloaded = true;  // N1a
   for (const char* name : {kOldFolder, kNewFolder, kDownloadFolder}) {
     std::string remove_error;
     if (!RemoveWorkFolder(exe, name, &remove_error)) {
@@ -523,7 +556,10 @@ std::string SwapIn(const fs::path& exe_folder, std::string* log, int fail_at) {
 std::vector<std::string> CleanUpAtStart(const fs::path& exe_folder) {
   try {
     const FolderLock lock(exe_folder);
-    if (!lock.held()) return {kCleanUpLockRefused};
+    if (!lock.held()) {  // FF-C4: a lock not created is not a lock held by another copy
+      if (lock.create_error() != 0) return {LockNotCreatedText(lock.create_error()) + ": nothing cleaned"};
+      return {kCleanUpLockRefused};
+    }
     if (!AbsoluteFolder(exe_folder)) return {"the game folder is not an absolute path: nothing cleaned"};
     std::vector<std::string> notes;
     const fs::path current = exe_folder / kFolder, old = exe_folder / kOldFolder;
@@ -591,14 +627,14 @@ GetResult GetImporter(const fs::path& exe_folder, const Pin& pin, const GetDeps&
   using O = GetResult::Outcome;
   try {
     if (!AbsoluteFolder(exe_folder)) {
-      return Failed(O::kDownloadFailed, kUnexpected, "the game folder is not an absolute path: " + Utf8(exe_folder));
+      return DownloadFailed(FailCause::kUnexpected, kUnexpected,
+                            "the game folder is not an absolute path: " + Utf8(exe_folder));
     }
     const FolderLock lock(exe_folder);
     if (!lock.held()) {
-      return Failed(O::kDownloadFailed, kLockRefused,
-                    lock.create_error() != 0
-                        ? "the importer lock could not be created (error " + std::to_string(lock.create_error()) + ")"
-                        : std::string("the importer lock is held: nothing touched"));
+      return DownloadFailed(FailCause::kOtherCopy, kLockRefused,
+                            lock.create_error() != 0 ? LockNotCreatedText(lock.create_error())
+                                                     : std::string("the importer lock is held: nothing touched"));
     }
     // From here on the lock is held: a failure removes doa2u_new and doa2u_download (R-PF4: never before).
     GetResult result;
@@ -606,9 +642,9 @@ GetResult GetImporter(const fs::path& exe_folder, const Pin& pin, const GetDeps&
     try {
       result = Steps(exe_folder, pin, deps, cancelled, progress, swap_fail_at, &clean_up);
     } catch (const std::exception& e) {
-      result = Failed(O::kDownloadFailed, kUnexpected, std::string("exception: ") + e.what());
+      result = DownloadFailed(FailCause::kUnexpected, kUnexpected, std::string("exception: ") + e.what());
     } catch (...) {
-      result = Failed(O::kDownloadFailed, kUnexpected, "unknown exception");
+      result = DownloadFailed(FailCause::kUnexpected, kUnexpected, "unknown exception");
     }
     if (result.outcome != O::kOk && clean_up) {
       for (const char* name : {kNewFolder, kDownloadFolder}) {
@@ -618,9 +654,9 @@ GetResult GetImporter(const fs::path& exe_folder, const Pin& pin, const GetDeps&
     }
     return result;
   } catch (const std::exception& e) {
-    return Failed(O::kDownloadFailed, kUnexpected, std::string("exception: ") + e.what());
+    return DownloadFailed(FailCause::kUnexpected, kUnexpected, std::string("exception: ") + e.what());
   } catch (...) {
-    return Failed(O::kDownloadFailed, kUnexpected, "unknown exception");
+    return DownloadFailed(FailCause::kUnexpected, kUnexpected, "unknown exception");
   }
 }
 

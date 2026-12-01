@@ -225,6 +225,7 @@ struct Fake {
   doa4::doa2u_importer::GetResult get_result = [] {
     doa4::doa2u_importer::GetResult r;
     r.outcome = doa4::doa2u_importer::GetResult::Outcome::kOk;
+    r.downloaded = true;  // GetImporter's kOk after a real download (false: already in place, text fix N1a)
     return r;
   }();
   bool get_throw = false, get_wait_cancel = false, get_install = false;
@@ -656,17 +657,38 @@ static void TestResultLines() {
     r.outcome = Outcome::kDownloadFailed;
     r.detail = "HTTP 500";
     r.asset = "DOA2U-importer-abcdef012345.zip";
+    r.cause = doa4::doa2u_importer::FailCause::kNetwork;
     CHECK_LINES(ResultLinesFor(r, ud),
-                Lines{"The DOA2U importer could not be downloaded (HTTP 500). Check your connection and press Import "
-                      "again, or download DOA2U-importer-abcdef012345.zip from the release page, delete the old doa2u "
+                Lines{"The DOA2U importer could not be downloaded (HTTP 500). Check your connection, then press Back "
+                      "and Import again. Or download DOA2U-importer-abcdef012345.zip from the release page, delete the "
+                      "old doa2u folder beside dead_or_alive_4.exe if there is one, and unzip the file so that the "
+                      "doa2u folder sits beside dead_or_alive_4.exe."});
+    // text fix T1: a kDownloadFailed Result without a class (none is built outside GetImporter today) gets the
+    // unexpected class's advice
+    r.cause = doa4::doa2u_importer::FailCause::kNone;
+    CHECK_LINES(ResultLinesFor(r, ud),
+                Lines{"The DOA2U importer could not be downloaded (HTTP 500). Press Back and Import again. If it fails "
+                      "again, download DOA2U-importer-abcdef012345.zip from the release page, delete the old doa2u "
                       "folder beside dead_or_alive_4.exe if there is one, and unzip the file so that the doa2u folder "
                       "sits beside dead_or_alive_4.exe."});
+    r.cause = doa4::doa2u_importer::FailCause::kPathTooLong;  // an unpack cause on a download failure: the same
+    CHECK_LINES(ResultLinesFor(r, ud),
+                Lines{"The DOA2U importer could not be downloaded (HTTP 500). Press Back and Import again. If it fails "
+                      "again, download DOA2U-importer-abcdef012345.zip from the release page, delete the old doa2u "
+                      "folder beside dead_or_alive_4.exe if there is one, and unzip the file so that the doa2u folder "
+                      "sits beside dead_or_alive_4.exe."});
+    r.cause = doa4::doa2u_importer::FailCause::kNone;
     r.outcome = Outcome::kUnpackFailed;
     r.detail = "doa2u/engine/x.dll: a link";
     r.asset.clear();
     CHECK_LINES(ResultLinesFor(r, ud),
                 Lines{"The DOA2U importer download could not be unpacked (doa2u/engine/x.dll: a link). Nothing was "
                       "changed."});
+    r.cause = doa4::doa2u_importer::FailCause::kNetwork;  // a download cause on an unpack failure: the plain line
+    CHECK_LINES(ResultLinesFor(r, ud),
+                Lines{"The DOA2U importer download could not be unpacked (doa2u/engine/x.dll: a link). Nothing was "
+                      "changed."});
+    r.cause = doa4::doa2u_importer::FailCause::kNone;
     const fs::path game = doa4::PathFromUtf8("E:/G\xC3\xA4me folder");
     Result s;
     s.outcome = Outcome::kNoSpace;
@@ -1930,12 +1952,6 @@ static bool SamePin(const dl::Pin& a, const dl::Pin& b) {
 }
 static const std::string kNoteText =
     "The first import downloads the DOA2U importer from GitHub (about 183 MB, about 433 MB on disk).";
-static std::string DownloadFailedLine(const std::string& detail, const std::string& asset) {
-  return "The DOA2U importer could not be downloaded (" + detail +
-         "). Check your connection and press Import again, or download " + asset +
-         " from the release page, delete the old doa2u folder beside dead_or_alive_4.exe if there is one, and unzip "
-         "the file so that the doa2u folder sits beside dead_or_alive_4.exe.";
-}
 static dl::GetProgress GP(dl::GetProgress::Step step, uint64_t done, uint64_t total) {
   dl::GetProgress g;
   g.step = step;
@@ -2195,7 +2211,30 @@ static void TestDownloadFlow() {
     CHECK(AnyHas(f.logs, "phase Downloading the DOA2U importer: 0 of 183 MB"));
     CHECK(AnyHas(f.logs, "phase Unpacking the DOA2U importer: 300 of 783 files"));
     CHECK(AnyHas(f.logs, "fake get: removed doa2u.old"));  // GetResult.log reaches the log
+    CHECK(AnyHas(f.logs, "doa2u: importer downloaded and put in place: DOA2U-importer-0123456789ab.zip"));
+    CHECK(!AnyHas(f.logs, "importer already in place"));
     CHECK(f.pending_calls == (std::vector<bool>{true, false}));
+  }
+  // Text fix N1a: GetImporter's early kOk (another copy, or this copy's own R-PF5 repair, put the pin's importer in
+  // place after Start decided) downloaded nothing; the log says so, and the import goes on as after a download.
+  g_row = "release_already_in_place";
+  {
+    Env e = MakeReleaseEnv("already_in_place", false, "", true);
+    Fake f;
+    f.pin = TestPin();
+    f.chunks = kReadyChunks;
+    f.get_install = true;
+    f.get_result.downloaded = false;
+    f.get_result.log = "the current importer is already in place: nothing downloaded";
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(f.gets == 1);
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
+    CHECK(f.requests.size() == 1 && f.requests[0].exe == PythonExe(e.exe));
+    CHECK(AnyHas(f.logs, "doa2u: importer download: the current importer is already in place: nothing downloaded"));
+    CHECK(AnyHas(f.logs, "doa2u: importer already in place: DOA2U-importer-0123456789ab.zip"));
+    CHECK(!AnyHas(f.logs, "importer downloaded and put in place"));
   }
   g_row = "release_python_no_marker";  // retired domain of the old rule (S1): python.exe alone no longer runs it
   {
@@ -2227,25 +2266,66 @@ static void TestDownloadFlow() {
     CHECK(flow.result() && flow.result()->outcome == Outcome::kDownloadFailed);
     CHECK(f.requests.empty() && f.extracts == 0);
   }
+  // Text fix T1 (the user's texts, 2026-12-01): the download-failed line's advice follows the failure's class, which
+  // GetImporter sets (GetResult::cause) and the flow carries into Result::cause; one row per class, plus a failure
+  // with no detail and no class. T2: the long-path unpack failure gains its own second sentence.
   struct FailCase {
     const char* row;
     GetOutcome get;
+    dl::FailCause cause;
     std::string detail;
     Outcome outcome;
     Lines lines;
   };
+  using FC = dl::FailCause;
   const dl::Pin pin = TestPin();
   const FailCase fails[] = {
-      {"download_failed_404", GetOutcome::kDownloadFailed, "this release has no importer file yet",
-       Outcome::kDownloadFailed, Lines{DownloadFailedLine("this release has no importer file yet", pin.name)}},
-      {"download_failed_damaged", GetOutcome::kDownloadFailed, "the download was damaged", Outcome::kDownloadFailed,
-       Lines{DownloadFailedLine("the download was damaged", pin.name)}},
-      {"unpack_failed_entry", GetOutcome::kUnpackFailed, "doa2u/engine/x.dll: a link", Outcome::kUnpackFailed,
+      {"download_failed_network", GetOutcome::kDownloadFailed, FC::kNetwork, "HTTP 500", Outcome::kDownloadFailed,
+       Lines{"The DOA2U importer could not be downloaded (HTTP 500). Check your connection, then press Back and Import "
+             "again. Or download DOA2U-importer-0123456789ab.zip from the release page, delete the old doa2u folder "
+             "beside dead_or_alive_4.exe if there is one, and unzip the file so that the doa2u folder sits beside "
+             "dead_or_alive_4.exe."}},
+      {"download_failed_damaged", GetOutcome::kDownloadFailed, FC::kNetwork, "the download was damaged",
+       Outcome::kDownloadFailed,
+       Lines{"The DOA2U importer could not be downloaded (the download was damaged). Check your connection, then "
+             "press Back and Import again. Or download DOA2U-importer-0123456789ab.zip from the release page, delete "
+             "the old doa2u folder beside dead_or_alive_4.exe if there is one, and unzip the file so that the doa2u "
+             "folder sits beside dead_or_alive_4.exe."}},
+      {"download_failed_404", GetOutcome::kDownloadFailed, FC::kNoFileYet, "this release has no importer file yet",
+       Outcome::kDownloadFailed,
+       Lines{"The DOA2U importer could not be downloaded (this release has no importer file yet). Try again later: "
+             "press Back, then Import."}},
+      {"download_failed_not_written", GetOutcome::kDownloadFailed, FC::kNotWritten,
+       "the download could not be written", Outcome::kDownloadFailed,
+       Lines{"The DOA2U importer could not be downloaded (the download could not be written). Check that the game "
+             "folder's drive has free space and that the folder is not read-only, then press Back and Import "
+             "again."}},
+      {"download_failed_other_copy", GetOutcome::kDownloadFailed, FC::kOtherCopy,
+       "another copy of the game is downloading the importer", Outcome::kDownloadFailed,
+       Lines{"The DOA2U importer could not be downloaded (another copy of the game is downloading the importer). Wait "
+             "until the other copy of the game has finished, then press Back and Import again."}},
+      {"download_failed_unexpected", GetOutcome::kDownloadFailed, FC::kUnexpected, "an unexpected error",
+       Outcome::kDownloadFailed,
+       Lines{"The DOA2U importer could not be downloaded (an unexpected error). Press Back and Import again. If it "
+             "fails again, download DOA2U-importer-0123456789ab.zip from the release page, delete the old doa2u "
+             "folder beside dead_or_alive_4.exe if there is one, and unzip the file so that the doa2u folder sits "
+             "beside dead_or_alive_4.exe."}},
+      {"download_failed_no_detail", GetOutcome::kDownloadFailed, FC::kNone, "", Outcome::kDownloadFailed,
+       Lines{"The DOA2U importer could not be downloaded. Press Back and Import again. If it fails again, download "
+             "DOA2U-importer-0123456789ab.zip from the release page, delete the old doa2u folder beside "
+             "dead_or_alive_4.exe if there is one, and unzip the file so that the doa2u folder sits beside "
+             "dead_or_alive_4.exe."}},
+      {"unpack_failed_entry", GetOutcome::kUnpackFailed, FC::kNone, "doa2u/engine/x.dll: a link",
+       Outcome::kUnpackFailed,
        Lines{"The DOA2U importer download could not be unpacked (doa2u/engine/x.dll: a link). Nothing was changed."}},
-      {"unpack_failed_in_use", GetOutcome::kUnpackFailed, dl::kInUseText, Outcome::kUnpackFailed,
+      {"unpack_failed_in_use", GetOutcome::kUnpackFailed, FC::kNone, dl::kInUseText, Outcome::kUnpackFailed,
        Lines{"The DOA2U importer download could not be unpacked (the importer folder is in use). Nothing was "
              "changed."}},
-      {"download_cancelled", GetOutcome::kCancelled, "", Outcome::kCancelled, Lines{S(kCancelledLine)}},
+      {"unpack_failed_path_too_long", GetOutcome::kUnpackFailed, FC::kPathTooLong,
+       "the game folder's path is too long", Outcome::kUnpackFailed,
+       Lines{"The DOA2U importer download could not be unpacked (the game folder's path is too long). Move the game "
+             "folder to a shorter path, for example C:\\Games\\DOA4, and start the game from there."}},
+      {"download_cancelled", GetOutcome::kCancelled, FC::kNone, "", Outcome::kCancelled, Lines{S(kCancelledLine)}},
   };
   for (const FailCase& c : fails) {
     g_row = c.row;  // download_each_failure
@@ -2256,6 +2336,8 @@ static void TestDownloadFlow() {
     f.chunks = kReadyChunks;
     f.get_result.outcome = c.get;
     f.get_result.detail = c.detail;
+    f.get_result.cause = c.cause;
+    f.get_result.downloaded = false;
     f.get_result.log = "system error 5 at doa2u_new";
     Flow flow(f.Make());
     flow.SetSource(e.root / "d.iso");
@@ -2265,11 +2347,38 @@ static void TestDownloadFlow() {
     CHECK(flow.result() && flow.result()->detail == c.detail);
     CHECK(flow.result() &&
           flow.result()->asset == (c.outcome == Outcome::kDownloadFailed ? pin.name : std::string()));
+    CHECK(flow.result() && flow.result()->cause == (c.outcome == Outcome::kCancelled ? FC::kNone : c.cause));
     CHECK_LINES(flow.ResultLines(), c.lines);
     CHECK(f.pending_calls == std::vector<bool>{true});  // set by the Start, kept
     CHECK(f.extracts == 0 && f.requests.empty());       // neither the extract nor the importer
     CHECK(flow.can_retry() && flow.back_offered());
-    CHECK(AnyHas(f.logs, "system error 5 at doa2u_new"));
+    CHECK(AnyHas(f.logs, "importer download: system error 5 at doa2u_new"));
+  }
+  g_row = "unpack_failed_path_too_long_log";  // T2: the number and the path reach the log (GetResult.log, as written)
+  {
+    Env e = MakeReleaseEnv("path_too_long_log", false, "", true);
+    Fake f;
+    f.pin = pin;
+    f.chunks = kReadyChunks;
+    f.get_result.outcome = GetOutcome::kUnpackFailed;
+    f.get_result.detail = "the game folder's path is too long";
+    f.get_result.cause = FC::kPathTooLong;
+    f.get_result.downloaded = false;
+    const std::string unpack_log = "cannot create E:/deep/doa2u_new/doa2u/x.txt; the path is 260 characters, too "
+                                   "long for Windows without long-path support (a file path must stay under 260, "
+                                   "its folder under 248)";
+    f.get_result.log = unpack_log;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kUnpackFailed);
+    CHECK_LINES(flow.ResultLines(),
+                Lines{"The DOA2U importer download could not be unpacked (the game folder's path is too long). Move "
+                      "the game folder to a shorter path, for example C:\\Games\\DOA4, and start the game from "
+                      "there."});
+    bool logged = false;  // the whole line, exactly (Flow::Log's "doa2u: " prefix)
+    for (const std::string& l : f.logs) logged = logged || l == "doa2u: importer download: " + unpack_log;
+    CHECK(logged);
   }
   g_row = "download_throw";
   {
