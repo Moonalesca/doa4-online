@@ -70,6 +70,13 @@
             "cacheVariables": { "DOA4_RPO_TEST_BUILD": "ON" }
         },
         {
+            "name": "win-amd64-rpo-release",
+            "displayName": "Windows AMD64 Release, the DOA ONLINE release build with the built-in server (own folder)",
+            "inherits": "win-amd64-release",
+            "binaryDir": "${sourceDir}/out/build/win-amd64-rpo-release",
+            "cacheVariables": { "DOA4_RPO_RELEASE": "ON" }
+        },
+        {
             "name": "linux-amd64-debug",
             "displayName": "Linux AMD64 Debug",
             "inherits": "linux-base",
@@ -134,6 +141,7 @@
         { "name": "win-amd64-debug", "configurePreset": "win-amd64-debug" },
         { "name": "win-amd64-release", "configurePreset": "win-amd64-release" },
         { "name": "win-amd64-rpo-test", "configurePreset": "win-amd64-rpo-test" },
+        { "name": "win-amd64-rpo-release", "configurePreset": "win-amd64-rpo-release" },
         { "name": "win-amd64-relwithdebinfo", "configurePreset": "win-amd64-relwithdebinfo" },
         { "name": "linux-amd64-debug", "configurePreset": "linux-amd64-debug" },
         { "name": "linux-amd64-release", "configurePreset": "linux-amd64-release" },

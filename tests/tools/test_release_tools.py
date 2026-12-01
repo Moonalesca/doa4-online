@@ -279,16 +279,79 @@ def exe_with(marker, where, size=1_500_000):
     return bytes(data)
 
 
+def release_marker():
+    """kReleaseMarker's text in src/retail/rpo_config.h (release plan Task 1), as bytes; None when it is not there."""
+    m = re.search(r'kReleaseMarker\[\]\s*=\s*"([^"\\]*)"\s*;', read(RPO_CONFIG).decode("utf-8"))
+    return m.group(1).encode("ascii") if m else None
+
+
+def enclosing_block(text, needle):
+    """Where `needle` sits among the preprocessor blocks of `text` (release plan Task 1, audit S1). Returns (opener,
+    else_before, endif_after, line): the stripped line that opens the innermost #if/#ifdef/#ifndef block around the
+    needle's line (scanning back with nesting; None when there is none), whether an #else/#elif of THAT block lies
+    between its opener and the needle (the needle would then be in another branch), whether the block's own #endif
+    comes after the needle, and the needle's line index. None when the needle is not on exactly one line."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    at = [i for i, l in enumerate(lines) if needle in l]
+    if len(at) != 1:
+        return None
+    i, depth, opener, else_before = at[0], 0, None, False
+    for l in (s.strip() for s in reversed(lines[:i])):
+        if l.startswith("#endif"):
+            depth += 1
+        elif re.match(r"#if(def|ndef)?\b", l):
+            if depth == 0:
+                opener = l
+                break
+            depth -= 1
+        elif re.match(r"#(else|elif)\b", l) and depth == 0:
+            else_before = True
+    depth, endif_after = 0, False
+    for l in (s.strip() for s in lines[i + 1:]):
+        if re.match(r"#if(def|ndef)?\b", l):
+            depth += 1
+        elif l.startswith("#endif"):
+            if depth == 0:
+                endif_after = True
+                break
+            depth -= 1
+    return opener, else_before, endif_after, at[0]
+
+
 def test_test_build_marker_text(root):
     want = header_marker()
     check(want is not None and len(want) > 32 and want.startswith(b"DOA4_RPO_TEST_BUILD"),
           f"rpo_config.h: kTestBuildMarker starts with the define's name and is longer than a small-string buffer: {want!r}")
-    text = read(RPO_CONFIG).decode("utf-8")
-    i_if, i_m, i_else = text.find("#ifdef DOA4_RPO_TEST_BUILD"), text.find("kTestBuildMarker[]"), text.find("#else")
-    check(0 <= i_if < i_m < i_else, f"rpo_config.h: kTestBuildMarker is defined inside #ifdef DOA4_RPO_TEST_BUILD only: {i_if}, {i_m}, {i_else}")
+    text = read(RPO_CONFIG).decode("utf-8").replace("\r\n", "\n")
+    # release plan Task 1 (audit S1): each marker sits inside its own #ifdef block, in that block's #if branch; and the
+    # both-defines #error (the #error is that #if's body: the next line, then its #endif) comes before both markers
+    lines = text.split("\n")
+    both = [i for i, l in enumerate(lines)
+            if re.fullmatch(r"#if\s+defined\(DOA4_RPO_TEST_BUILD\)\s*&&\s*defined\(DOA4_RPO_RELEASE\)", l.strip())]
+    error_ok = (len(both) == 1 and both[0] + 2 < len(lines) and lines[both[0] + 1].strip().startswith("#error")
+                and lines[both[0] + 2].strip() == "#endif")
+    places = {}
+    for marker, opener in (("kTestBuildMarker[]", "#ifdef DOA4_RPO_TEST_BUILD"), ("kReleaseMarker[]", "#ifdef DOA4_RPO_RELEASE")):
+        got = enclosing_block(text, marker)
+        places[marker] = got[3] if got else None
+        check(got is not None and got[0] == opener and not got[1] and got[2],
+              f"rpo_config.h: {marker} is defined once, inside {opener}'s own branch (before any #else, before its #endif): {got}")
+    check(error_ok and all(p is not None and both[0] < p for p in places.values()),
+          f"rpo_config.h: '#if defined(DOA4_RPO_TEST_BUILD) && defined(DOA4_RPO_RELEASE)' / #error / #endif comes before "
+          f"both markers: #if lines {both}, markers {places}")
     for name in ("release_stage", "rpo_bundle"):
         got = getattr(load(name), "TEST_BUILD_MARKER", None)
         check(want is not None and got == want, f"{name}.py: TEST_BUILD_MARKER is rpo_config.h's kTestBuildMarker: {got!r}")
+
+
+def test_release_marker_text(root):
+    """Release plan Task 1 (audit S1): the release build's marker names its define, is longer than a small-string
+    buffer, and does not hold the test build's marker (release_stage.py refuses an exe that holds that one)."""
+    want, test_marker = release_marker(), header_marker()
+    check(want is not None and len(want) > 32 and want.startswith(b"DOA4_RPO_RELEASE"),
+          f"rpo_config.h: kReleaseMarker starts with the define's name and is longer than a small-string buffer: {want!r}")
+    check(want is not None and test_marker is not None and test_marker not in want,
+          f"rpo_config.h: kReleaseMarker does not hold kTestBuildMarker's bytes: {want!r}")
 
 
 def test_stage_refuses_a_test_build_exe(root):
@@ -461,16 +524,28 @@ def test_rpo_test_preset(root):
     check(builds.get(RPO_PRESET) == RPO_PRESET, f"CMakePresets.json: build preset {RPO_PRESET}: {builds.get(RPO_PRESET)}")
 
 
-def cmake_guard_run(root, n, folder, *defs):
-    """CMakeLists.txt's rpo-test-build block in CMake's script mode, with target_compile_definitions recorded."""
+def netplay_version():
+    """CMakeLists.txt's DOA4_NETPLAY_VERSION (set once, by hand); None unless exactly one such line."""
+    text = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8")
+    found = re.findall(r'set\(DOA4_NETPLAY_VERSION "([0-9.]+)"', text)
+    return found[0] if len(found) == 1 else None
+
+
+def cmake_guard_run(root, n, block, folder, *defs):
+    """CMakeLists.txt's rpo `block` build block ("test" or "release") in CMake's script mode, with
+    target_compile_definitions recorded. For "release" the script also sets DOA4_NETPLAY_VERSION to CMakeLists.txt's
+    value, as the lines above the block do (release plan Task 1, audit S2)."""
     text = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8").replace("\r\n", "\n")
-    m = re.search(r"# ---- rpo test build \(begin\) ----\n(.*?)# ---- rpo test build \(end\) ----", text, re.S)
-    check(m is not None, "CMakeLists.txt: the rpo test build block is there")
+    m = re.search(rf"# ---- rpo {block} build \(begin\) ----\n(.*?)# ---- rpo {block} build \(end\) ----", text, re.S)
+    check(m is not None, f"CMakeLists.txt: the rpo {block} build block is there")
+    version = netplay_version() if block == "release" else None
+    check(block != "release" or version is not None, "CMakeLists.txt: one set(DOA4_NETPLAY_VERSION \"x.y.z\" ...) line")
     script = os.path.join(root, f"guard_{n}.cmake")
     with open(script, "w", encoding="utf-8", newline="\n") as f:
         f.write('set(CMAKE_BINARY_DIR "${TEST_BINARY_DIR}")\n'
                 'set(DOA4_RELEASE_TAG "dev" CACHE STRING "")\n'  # CMakeLists.txt's default, as above the block
-                'function(target_compile_definitions)\n  message(STATUS "RECORDED tcd(${ARGN})")\nendfunction()\n'
+                + (f'set(DOA4_NETPLAY_VERSION "{version}" CACHE STRING "")\n' if version else "")
+                + 'function(target_compile_definitions)\n  message(STATUS "RECORDED tcd(${ARGN})")\nendfunction()\n'
                 + (m.group(1) if m else ""))
     cmake = shutil.which("cmake") or (VS_CMAKE if os.path.isfile(VS_CMAKE) else None)
     check(cmake is not None, "cmake found (PATH, or Visual Studio's): never skipped")
@@ -483,19 +558,29 @@ def cmake_guard_run(root, n, folder, *defs):
 
 def test_rpo_test_cmake_guard(root):
     ok_dir = "C:/w/out/build/" + RPO_PRESET
-    code, out = cmake_guard_run(root, 1, ok_dir, "DOA4_RPO_TEST_BUILD=ON")
+    code, out = cmake_guard_run(root, 1, "test", ok_dir, "DOA4_RPO_TEST_BUILD=ON")
     check(code == 0 and "RECORDED tcd(dead_or_alive_4;PRIVATE;DOA4_RPO_TEST_BUILD)" in out,
           f"CMake guard: ON in {RPO_PRESET}: the define reaches dead_or_alive_4: exit {code}\n{out}")
     for i, (folder, defs, needle) in enumerate((
             ("C:/w/out/build/win-amd64-release", ["DOA4_RPO_TEST_BUILD=ON"], "only in a build folder named"),
             ("C:/w/out/build/win-amd64-rpo-test-old", ["DOA4_RPO_TEST_BUILD=ON"], "only in a build folder named"),
             (ok_dir, ["DOA4_RPO_TEST_BUILD=ON", "DOA4_RELEASE_TAG=alpha-v0.3.9"], "a release never"))):
-        code, out = cmake_guard_run(root, 10 + i, folder, *defs)
+        code, out = cmake_guard_run(root, 10 + i, "test", folder, *defs)
         check(code not in (0, None) and needle in out and "RECORDED" not in out,
               f"CMake guard: {folder} {defs}: refused ({needle!r}), no define: exit {code}\n{out}")
     for i, defs in enumerate(([], ["DOA4_RPO_TEST_BUILD=OFF"])):
-        code, out = cmake_guard_run(root, 20 + i, "C:/w/out/build/win-amd64-release", *defs)
+        code, out = cmake_guard_run(root, 20 + i, "test", "C:/w/out/build/win-amd64-release", *defs)
         check(code == 0 and "RECORDED" not in out, f"CMake guard: {defs or 'unset'}: no define: exit {code}\n{out}")
+
+
+def test_rpo_release_cmake_guard(root):
+    """Release plan Task 1 (audit S2): ON in the win-amd64-rpo-release folder gives dead_or_alive_4 the define and the
+    build id DOA4_NETPLAY_VERSION, quotes kept (a string literal in C++). Task 2 adds the refusal cases."""
+    version = netplay_version()
+    code, out = cmake_guard_run(root, 30, "release", "C:/w/out/build/win-amd64-rpo-release", "DOA4_RPO_RELEASE=ON")
+    want = f'RECORDED tcd(dead_or_alive_4;PRIVATE;DOA4_RPO_RELEASE;DOA4_RPO_BUILD_ID="{version}")'
+    check(version is not None and code == 0 and want in out,
+          f"CMake guard: DOA4_RPO_RELEASE=ON in win-amd64-rpo-release: {want}: exit {code}\n{out}")
 
 
 def test_np_build_rpo_test_verbs(root):

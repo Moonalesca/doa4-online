@@ -242,6 +242,10 @@ void AtStart(const std::filesystem::path& user_data, bool session_process) {
   // judges the variant by this line, never by the build command. The same text is what release_stage.py refuses.
   REXLOG_INFO("[doa4][RP] {}", rpo::kTestBuildMarker);
 #endif
+#ifdef DOA4_RPO_RELEASE
+  // Release plan Task 1: the release build says so the same way (this reference keeps the marker's bytes in the exe)
+  REXLOG_INFO("[doa4][RP] {}", rpo::kReleaseMarker);
+#endif
   // Every mode, the switch unset included: a run is judged only with audio_mute=true here.
   REXLOG_INFO("[doa4][RP] audio_mute={}", rex::cvar::Query<bool>("audio_mute") ? "true" : "false");
   const Switch& s = Get();
@@ -286,6 +290,9 @@ void AtStart(const std::filesystem::path& user_data, bool session_process) {
     LogLine(OnlineStartLine());
 #ifdef DOA4_RPO_TEST_BUILD
     LogLine(rpo::kTestBuildMarker);  // Task 22: the friend sends rpo.log, not game.log, so the variant is here too
+#endif
+#ifdef DOA4_RPO_RELEASE
+    LogLine(rpo::kReleaseMarker);  // release plan Task 1: a player's rpo.log names the release build too
 #endif
     rex::kernel::xam::live_hooks().log = WriteLine;
     REXLOG_INFO("[doa4][RP] DOA4_RP=online: rpo.log {}, server {}, key {}, udp port {}", shown,
