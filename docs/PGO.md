@@ -63,9 +63,8 @@ different builds.
 The workflow passes `-DDOA4_RPO_RELEASE=ON` (the exe starts DOA ONLINE by default). The training build stays OFF:
 with the option every training fight would start online, sign in to the server and run the retail hooks (the recipe
 sets no `DOA4_RP`). The CI exe (ON) uses the OFF-trained profile: `tools/pgo_source_id.py` keys on the tree's files,
-not on defines. The online path is cold in the profile; release plan rollout R3 measures it. Release plan Task 1
-changed `src/retail/rpo_config.h`, `CMakeLists.txt` and `CMakePresets.json` (id paths), so the committed profile is
-refused until it is remade from the OFF training build (R3); until then build with `DOA4_PGO=off`.
+not on defines. So the online path is cold in the profile: before a release, compare the frame times of the profiled
+release exe in a DOA ONLINE room with the same exe built with `DOA4_PGO=off`.
 Each release adds its build id (`DOA4_NETPLAY_VERSION`) to the server's `builds` BEFORE its tag is pushed (a missing
 id refuses every player of it); earlier ids stay (other versions never see each other's rooms) until the user retires
 one.
