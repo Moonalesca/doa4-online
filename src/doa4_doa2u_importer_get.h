@@ -128,10 +128,14 @@ class FolderLock {
   FolderLock(const FolderLock&) = delete;
   FolderLock& operator=(const FolderLock&) = delete;
   bool held() const;
+  // Windows: GetLastError() when CreateMutexW failed (held() is then false: a refusal whose cause is not another
+  // holder, e.g. access denied by an elevated copy's mutex); 0 when the mutex was created or opened.
+  unsigned long create_error() const;
 
  private:
   void* handle_ = nullptr;
   bool held_ = false;
+  unsigned long create_error_ = 0;
 };
 
 struct GetProgress {
@@ -156,9 +160,12 @@ struct GetDeps {
   std::string repo, tag;
 };
 // Spec 4.3 steps 1-5, under FolderLock (not held: kDownloadFailed "another copy of the game is downloading the
-// importer", nothing touched). First a D5 state is repaired (doa2u missing, doa2u.old present: rename it back; failing
-// that kUnpackFailed kInUseText, nothing deleted). Then: create <exe>/doa2u_download; GET DownloadUrl(repo, tag, pin)
-// (api=false) into <exe>/doa2u_download/<pin.name>.part, the sink refusing a chunk that would take the total past
+// importer", nothing touched; the log says "the importer lock is held: nothing touched", or "the importer lock could
+// not be created (error <n>)" when CreateMutexW failed). First a D5 state is repaired (doa2u missing, doa2u.old
+// present: rename it back; failing that kUnpackFailed kInUseText, nothing deleted). Then, still under the lock,
+// Decide(exe_folder, pin) == kUse (another copy put the pin's importer in place after this copy's Start decided) ->
+// kOk at once: no request, nothing touched, the log says so (final review Minor 2). Then: create
+// <exe>/doa2u_download; GET DownloadUrl(repo, tag, pin) (api=false) into <exe>/doa2u_download/<pin.name>.part, the sink refusing a chunk that would take the total past
 // pin.zip_bytes, and any chunk once cancelled(); size == zip_bytes and sha256 == pin.sha256; unpack into exactly
 // <exe>/doa2u_new; SwapIn; then remove doa2u.old, doa2u_new, doa2u_download (failures go to log only). cancelled() is
 // also read before the unpack and before the swap. progress: kDownload once per whole MiB passed and at the end

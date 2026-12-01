@@ -28,7 +28,21 @@ static_assert(sizeof(DOA4_DOA2U_PIN_CONTENT_ID) == 65, "doa2u_importer_pin.txt: 
 namespace doa4::doa2u_importer::pin_check {
 inline constexpr std::string_view kName = DOA4_DOA2U_PIN_NAME;
 inline constexpr std::string_view kContentId = DOA4_DOA2U_PIN_CONTENT_ID;
+inline constexpr std::string_view kSha256 = DOA4_DOA2U_PIN_SHA256;
+// Task 6a review r1: sha256 and content_id are compared with lower-case hex (the SHA-256 the game computes, the
+// marker's content_id) and content_id's first 12 reach a file name; 64 lower-case hex digits and nothing else.
+constexpr bool IsLowerHex64(std::string_view s) {
+  if (s.size() != 64) return false;
+  for (const char c : s) {
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+  }
+  return true;
+}
 }  // namespace doa4::doa2u_importer::pin_check
+static_assert(doa4::doa2u_importer::pin_check::IsLowerHex64(doa4::doa2u_importer::pin_check::kSha256),
+              "doa2u_importer_pin.txt: sha256 must be 64 lower-case hex digits");
+static_assert(doa4::doa2u_importer::pin_check::IsLowerHex64(doa4::doa2u_importer::pin_check::kContentId),
+              "doa2u_importer_pin.txt: content_id must be 64 lower-case hex digits");
 static_assert(doa4::doa2u_importer::pin_check::kName.size() == 31,
               "doa2u_importer_pin.txt: name must be 31 characters (DOA2U-importer-<12 hex>.zip)");
 static_assert(doa4::doa2u_importer::pin_check::kName.substr(0, 15) == "DOA2U-importer-",

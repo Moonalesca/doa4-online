@@ -376,7 +376,8 @@ def previous_content_id(previous):
                 path = info.filename[len(DOA2U) + 1:] if info.filename.startswith(DOA2U + "/") else info.filename
                 files.append((path, len(data), hashlib.sha256(data).hexdigest()))
         cid = json.loads(text)["content_id"]
-    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, zlib.error) as e:
+    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, zlib.error,
+            RuntimeError, NotImplementedError, EOFError) as e:  # an encrypted, unknown-method or cut entry (6a n1)
         raise Refused(f"--previous {previous}: not a DOA2U importer zip with a readable {DOA2U}/{MARKER} "
                       f"({type(e).__name__}: {e})")
     if not isinstance(cid, str) or not HEX64.fullmatch(cid):

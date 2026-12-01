@@ -102,6 +102,8 @@ constexpr const char* kNoFileYet = "this release has no importer file yet";  // 
 constexpr const char* kNotWritten = "the download could not be written";
 constexpr const char* kLockRefused = "another copy of the game is downloading the importer";  // D4
 constexpr const char* kCleanUpLockRefused = "another copy of the game holds the importer lock: nothing cleaned";
+constexpr const char* kAlreadyCurrentLog =
+    "another copy of the game already put the current importer in place: nothing downloaded";  // final Minor 2
 
 // D10: a failed rename is tried again up to 10 times, 200 ms apart (a scanner holding a freshly written file).
 constexpr int kRenameRetries = 10;
@@ -221,6 +223,10 @@ GetResult Steps(const fs::path& exe, const Pin& pin, const GetDeps& deps, const 
       return Failed(O::kUnpackFailed, kInUseText, "putting doa2u.old back before the download, " + RenameText(old, current, ec));
     }
   }
+
+  // Final review Minor 2: Start's Decide ran before the lock; another copy from this folder may have put the pin's
+  // importer in place since. Read again under the lock: then nothing is requested and nothing is touched.
+  if (Decide(exe, pin) == Need::kUse) return GetResult{O::kOk, "", kAlreadyCurrentLog};
 
   // Step 1: the GET, into <exe>/doa2u_download/<name>.part, capped at zip_bytes.
   const fs::path folder = exe / kDownloadFolder;
@@ -552,7 +558,11 @@ std::vector<std::string> CleanUpAtStart(const fs::path& exe_folder) {
 #ifdef _WIN32
 FolderLock::FolderLock(const fs::path& exe_folder) {
   const HANDLE mutex = CreateMutexW(nullptr, FALSE, LockName(exe_folder).c_str());
-  if (!mutex) return;
+  if (!mutex) {
+    // final review Minor 5: a lock not created is not a lock held elsewhere; GetImporter's log says which
+    create_error_ = GetLastError();
+    return;
+  }
   const DWORD wait = WaitForSingleObject(mutex, 0);
   if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
     handle_ = mutex;
@@ -573,6 +583,7 @@ FolderLock::~FolderLock() = default;
 #endif
 
 bool FolderLock::held() const { return held_; }
+unsigned long FolderLock::create_error() const { return create_error_; }
 
 GetResult GetImporter(const fs::path& exe_folder, const Pin& pin, const GetDeps& deps,
                       const std::function<bool()>& cancelled, const std::function<void(const GetProgress&)>& progress,
@@ -583,7 +594,12 @@ GetResult GetImporter(const fs::path& exe_folder, const Pin& pin, const GetDeps&
       return Failed(O::kDownloadFailed, kUnexpected, "the game folder is not an absolute path: " + Utf8(exe_folder));
     }
     const FolderLock lock(exe_folder);
-    if (!lock.held()) return Failed(O::kDownloadFailed, kLockRefused, "the importer lock is held: nothing touched");
+    if (!lock.held()) {
+      return Failed(O::kDownloadFailed, kLockRefused,
+                    lock.create_error() != 0
+                        ? "the importer lock could not be created (error " + std::to_string(lock.create_error()) + ")"
+                        : std::string("the importer lock is held: nothing touched"));
+    }
     // From here on the lock is held: a failure removes doa2u_new and doa2u_download (R-PF4: never before).
     GetResult result;
     bool clean_up = true;

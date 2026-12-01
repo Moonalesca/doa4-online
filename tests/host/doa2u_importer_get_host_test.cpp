@@ -838,6 +838,7 @@ static void TestFolderLock() {
   const GetRun run = RunGet(exe, f);
   CHECK(run.r.outcome == Outcome::kDownloadFailed);
   CHECK_EQ_STR(run.r.detail, "another copy of the game is downloading the importer");
+  CHECK_EQ_STR(run.r.log, "the importer lock is held: nothing touched");  // final Minor 5: not the "not created" log
   CHECK(f.get.calls == 0 && f.sha.calls == 0 && f.unpack.calls == 0);
   CHECK(Listing(exe) == planted);  // R-PF4: the refused step touches nothing (the .part and doa2u_new/x survive)
   CHECK(ReadFile(PartFile(exe)) == "the other copy's download");
@@ -1316,6 +1317,88 @@ static void TestGetOkOldFileHeld() {
 #endif
 }
 
+// Final review Minor 2: Start decided kDownload, then another copy from the same folder put the pin's importer in place
+// before this copy took the lock. Under the lock (after the R-PF5 repair) Decide answers kUse: kOk at once, with no
+// request, no work folder made and nothing touched; the log says why.
+static constexpr const char* kAlreadyCurrentLog =
+    "another copy of the game already put the current importer in place: nothing downloaded";
+static void TestGetAlreadyCurrent() {
+  Row("get_already_current");
+  {
+    const fs::path exe = NewExe("current", false);
+    CHECK(WriteTree(exe / kFolder, NewTree()));
+    CHECK(WriteFile(PartFile(exe), "an earlier part"));  // a leftover the next start removes: not this step's to touch
+    CHECK(Decide(exe, TestPin()) == Need::kUse);           // precondition: the pin's marker and python.exe are there
+    const Tree before = Listing(exe);
+    Fakes f;
+    const GetRun run = RunGet(exe, f);
+    CHECK_EQ_STR(OutcomeName(run.r.outcome), "kOk");
+    CHECK(f.get.calls == 0 && f.sha.calls == 0 && f.unpack.calls == 0);
+    CHECK(run.progress.empty());
+    CHECK_EQ_STR(run.r.detail, "");
+    CHECK_EQ_STR(run.r.log, kAlreadyCurrentLog);
+    CHECK(Listing(exe) == before);
+  }
+  Row("get_already_current_after_d5_repair");  // the repaired doa2u.old is the pin's importer: no request either
+  {
+    const fs::path exe = NewExe("current_d5", false);
+    CHECK(WriteTree(exe / kOldFolder, NewTree()));
+    CHECK(!Exists(exe / kFolder));
+    Fakes f;
+    const GetRun run = RunGet(exe, f);
+    CHECK_EQ_STR(OutcomeName(run.r.outcome), "kOk");
+    CHECK(f.get.calls == 0);
+    CHECK_EQ_STR(run.r.log, kAlreadyCurrentLog);
+    CHECK(Listing(exe / kFolder) == NewTree());
+    CHECK(!Exists(exe / kOldFolder) && !Exists(exe / kNewFolder) && !Exists(exe / kDownloadFolder));
+  }
+  Row("get_marker_current_python_missing");  // the other side: the pin's marker without python.exe still downloads
+  {
+    const fs::path exe = NewExe("current_nopy", false);
+    CHECK(WriteFile(exe / kFolder / kMarkerName, MarkerText(kPinId)));
+    CHECK(Decide(exe, TestPin()) == Need::kDownload);
+    Fakes f;
+    const GetRun run = RunGet(exe, f);
+    CHECK_EQ_STR(OutcomeName(run.r.outcome), "kOk");
+    CHECK(f.get.calls == 1);
+    CHECK(Listing(exe / kFolder) == NewTree());
+  }
+}
+
+// Final review Minor 5: CreateMutexW returns NULL (forced here: an event already holds the lock's name, so the call
+// fails with ERROR_INVALID_HANDLE). The refusal stays kLockRefused for the player, touches nothing, and its log names
+// the system error instead of reading as "held".
+static void TestFolderLockNotCreated() {
+#ifdef _WIN32
+  Row("folder_lock_not_created");
+  const fs::path exe = NewExe("lock_null");
+  CHECK(WriteFile(exe / kNewFolder / "x", "a leftover"));
+  const Tree before = Listing(exe);
+  const HANDLE squatter = CreateEventW(nullptr, TRUE, FALSE, ExpectedLockName(exe).c_str());
+  const DWORD made = GetLastError();
+  CHECK(squatter != nullptr && made != ERROR_ALREADY_EXISTS);
+  {
+    FolderLock lock(exe);
+    CHECK(!lock.held());
+    CHECK(lock.create_error() == ERROR_INVALID_HANDLE);
+  }
+  Fakes f;
+  const GetRun run = RunGet(exe, f);
+  CHECK(run.r.outcome == Outcome::kDownloadFailed);
+  CHECK_EQ_STR(run.r.detail, "another copy of the game is downloading the importer");
+  CHECK_EQ_STR(run.r.log,
+               "the importer lock could not be created (error " + std::to_string(ERROR_INVALID_HANDLE) + ")");
+  CHECK(f.get.calls == 0 && f.sha.calls == 0 && f.unpack.calls == 0);
+  CHECK(Listing(exe) == before);
+  if (squatter) CloseHandle(squatter);
+  {
+    FolderLock lock(exe);  // the name is free again: created and held, no error kept
+    CHECK(lock.held());
+    CHECK(lock.create_error() == 0);
+  }
+#endif
+}
+
 int main() {
   TestDecideTable();
   TestPythonPathAgrees();
@@ -1339,6 +1422,8 @@ int main() {
   TestSwapStep0KeepsOnlyImporter();
   TestD5ThroughGetImporter();
   TestUnreachedRefusals();
+  TestGetAlreadyCurrent();
+  TestFolderLockNotCreated();
 
   // Links first (never followed), then the rest of the temp root.
   std::string err;

@@ -281,7 +281,9 @@ static void UnpackOkAt(const fs::path& folder) {
   CHECK(run.r.outcome == Outcome::kOk);
   CHECK_EQ_STR(run.r.detail, "");
   CHECK(Listing(target) == Expected(entries));
-  CHECK(ReadFile(target / doa4::PathFromUtf8("doa2u/sub/" + OUmlaut() + ".txt")) == "umlaut stored data 0123456789");
+  // make_preferred: under a "\\?\" folder (unpack_ok_long_prefix) a '/' in the test's own path would name no file
+  CHECK(ReadFile((target / doa4::PathFromUtf8("doa2u/sub/" + OUmlaut() + ".txt")).make_preferred()) ==
+        "umlaut stored data 0123456789");
   CHECK(ReadFile(target / "doa2u" / "sub" / "b.bin") == BigData());
   CHECK(fs::is_regular_file(target / "doa2u" / "sub" / "empty.txt"));
   CHECK(run.progress == ProgressUpTo(6, 6));
@@ -300,6 +302,93 @@ static void TestUnpackOkWidePath() {
   CHECK(!ec && fs::is_directory(folder));
   CHECK(doa4::Utf8(folder.filename()).size() == 12);  // the 12 UTF-8 bytes arrived as the folder's name
   UnpackOkAt(folder);
+}
+
+// Final review Minor 1 (T3-m1's rule in the unpack; the get test's python_path_native_long_prefix row for Decide): a
+// "\\?\" target. Under that prefix Windows takes '/' as part of a name, so an entry path that keeps the zip name's '/'
+// cannot be created ("could not be written"), and a python check that keeps kPythonRel's '/' finds no file ("python.exe
+// is missing"). The unpack is accepted and its files are where the plain path sees them.
+static void TestUnpackOkLongPrefix() {
+#ifdef _WIN32
+  Row("unpack_ok_long_prefix");
+  const fs::path plain = Fresh("long_prefix");
+  CHECK(plain.is_absolute() && plain.native().find(L'/') == std::wstring::npos);  // the fixture itself has no '/'
+  const std::wstring prefix{wchar_t(92), wchar_t(92), L'?', wchar_t(92)};
+  const fs::path prefixed(prefix + plain.native());
+  UnpackOkAt(prefixed);
+  CHECK(Listing(plain / "doa2u_new") == Expected(ValidEntries()));  // the same files, seen without the prefix
+#endif
+}
+
+// Final review Minor 3: the game declares no long-path support, so Windows refuses a file path of 260 UTF-16 units or
+// more (MAX_PATH with its terminating NUL) and a folder path of 248 or more (MAX_PATH - 12). A deep game folder then
+// fails the unpack; the detail names that cause instead of the bare "could not be written". Each fixture's target is
+// padded to an exact length, and one entry's file (or folder) sits exactly at, or one below, the limit.
+static fs::path TargetOfLength(const std::string& what, size_t length) {
+  const fs::path base = Fresh(what);
+  const size_t have = base.native().size() + 1;  // + the separator before the pad
+  if (length <= have + 1) return {};
+  const fs::path target = base / std::wstring(length - have, L'p');
+  std::error_code ec;
+  fs::create_directories(target, ec);
+  return ec ? fs::path() : target;
+}
+struct LongCase {
+  const char* row;
+  std::string entry;     // the entry whose path is at the edge
+  size_t file_length;    // its full path's UTF-16 length (asserted)
+  size_t folder_length;  // its folder's (asserted)
+  bool accepted;
+};
+static void TestPathTooLong() {
+#ifdef _WIN32
+  constexpr size_t kTarget = 202;  // target 202; target\doa2u 208; target\doa2u\<n>.txt 213 + n
+  const std::vector<LongCase> cases = {
+      {"path_259_accepted", "doa2u/" + std::string(46, 'n') + ".txt", 259, 208, true},
+      {"path_260_too_long", "doa2u/" + std::string(47, 'n') + ".txt", 260, 208, false},
+      {"folder_247_accepted", "doa2u/" + std::string(38, 'f') + "/x.txt", 253, 247, true},
+      {"folder_248_too_long", "doa2u/" + std::string(39, 'f') + "/x.txt", 254, 248, false},
+  };
+  for (const LongCase& c : cases) {
+    Row(c.row);
+    const fs::path target = TargetOfLength(c.row, kTarget);
+    CHECK(target.native().size() == kTarget);
+    const fs::path edge = (target / doa4::PathFromUtf8(c.entry)).make_preferred();
+    CHECK(edge.native().size() == c.file_length);
+    CHECK(edge.parent_path().native().size() == c.folder_length);
+    std::vector<Entry> entries = ValidEntries();
+    entries.insert(entries.begin() + 1, Entry{c.entry, "deep"});  // after doa2u/a.txt, which is written first
+    const fs::path zip = target.parent_path() / "in.zip";
+    CHECK(WriteFile(zip, BuildZip(entries)));
+    const Run run = Unpack(zip, target, PinFor(entries));
+    if (c.accepted) {
+      CHECK(run.r.outcome == Outcome::kOk);
+      CHECK_EQ_STR(run.r.detail, "");
+      CHECK(ReadFile(edge) == "deep");
+    } else {
+      CHECK(run.r.outcome == Outcome::kRefused);
+      CHECK_EQ_STR(run.r.detail,
+                   "the game folder's path is too long (" + std::to_string(c.file_length) + " characters needed)");
+      CHECK(!Exists(target));  // the failed unpack removes what it wrote (doa2u/a.txt)
+    }
+  }
+  // A "\\?\" path is not bound by MAX_PATH: a 260-unit path that fails there fails for another cause (here its folder
+  // is a file written by an earlier entry), and the detail stays "could not be written".
+  Row("prefixed_long_path_other_cause");
+  const fs::path plain = TargetOfLength("prefixed_other", kTarget);
+  const fs::path target(std::wstring{wchar_t(92), wchar_t(92), L'?', wchar_t(92)} + plain.native());
+  const std::string deep = "doa2u/q/" + std::string(41, 'n') + ".txt";
+  CHECK((target / doa4::PathFromUtf8(deep)).make_preferred().native().size() == 260);
+  std::vector<Entry> entries = ValidEntries();
+  entries.insert(entries.begin() + 1, Entry{"doa2u/q", "a file where a folder is needed"});
+  entries.insert(entries.begin() + 2, Entry{deep, "deep"});
+  const fs::path zip = plain.parent_path() / "in.zip";
+  CHECK(WriteFile(zip, BuildZip(entries)));
+  const Run run = Unpack(zip, target, PinFor(entries));
+  CHECK(run.r.outcome == Outcome::kRefused);
+  CHECK_EQ_STR(run.r.detail, deep + ": could not be written");
+  CHECK(!Exists(plain));
+#endif
 }
 
 // One fixture per refused name shape: the bad entry sits after doa2u/a.txt (already written when it is refused).
@@ -952,6 +1041,8 @@ int main() {
   TestEntryNamesTable();
   TestUnpackOk();
   TestUnpackOkWidePath();
+  TestUnpackOkLongPrefix();
+  TestPathTooLong();
   TestRefuseEachNameShape();
   TestRefuseCrc();
   TestRefuseCountAndTotal();

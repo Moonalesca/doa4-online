@@ -88,6 +88,28 @@ std::string MinizError(mz_zip_archive* zip) {
 
 constexpr const char* kNotAZip = "the file is not a readable zip";
 
+// Final review Minor 3. The game declares no long-path support, so Windows refuses a file path of kMaxPath UTF-16 units
+// or more (MAX_PATH counts the terminating NUL) and a folder path of kMaxFolderPath or more (MAX_PATH - 12) unless the
+// path carries the "\\?\" prefix. A deep game folder then fails every unpack the same way; the detail names that cause
+// instead of the bare "could not be written". folder_failed: creating out_path's folder reported an error.
+constexpr size_t kMaxPath = 260;
+constexpr size_t kMaxFolderPath = 248;
+std::string NotWritten(const std::string& name, const fs::path& out_path, bool folder_failed) {
+#ifdef _WIN32
+  const std::wstring& text = out_path.native();
+  const bool prefixed = text.size() >= 4 && text[0] == L'\\' && text[1] == L'\\' && text[2] == L'?' && text[3] == L'\\';
+  const bool too_long =
+      text.size() >= kMaxPath || (folder_failed && out_path.parent_path().native().size() >= kMaxFolderPath);
+  if (!prefixed && too_long) {
+    return "the game folder's path is too long (" + std::to_string(text.size()) + " characters needed)";
+  }
+#else
+  (void)out_path;
+  (void)folder_failed;
+#endif
+  return name + ": could not be written";
+}
+
 UnpackResult Unpack(const fs::path& zip, const fs::path& target_dir, const Pin& pin,
                     const std::function<bool()>& cancelled, const std::function<void(uint32_t, uint32_t)>& progress) {
   using Outcome = UnpackResult::Outcome;
@@ -142,7 +164,9 @@ UnpackResult Unpack(const fs::path& zip, const fs::path& target_dir, const Pin& 
 
     fs::path out_path;
     try {
-      out_path = target_dir / PathFromUtf8(name);
+      // make_preferred (final review Minor 1, T3-m1's rule): the name's '/' become '\' on Windows, so the native string
+      // holds no '/', which a "\\?\" game folder would read as part of a name.
+      out_path = (target_dir / PathFromUtf8(name)).make_preferred();
     } catch (const std::exception& e) {
       return refused(name + ": could not be written", std::string("the name is not a path: ") + e.what());
     }
@@ -156,7 +180,7 @@ UnpackResult Unpack(const fs::path& zip, const fs::path& target_dir, const Pin& 
     }
     std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
     if (!out) {
-      return refused(name + ": could not be written",
+      return refused(NotWritten(name, out_path, bool(ec)),
                      "cannot create " + Utf8(out_path) + (ec ? ": " + ec.message() : std::string()));
     }
 
@@ -170,10 +194,12 @@ UnpackResult Unpack(const fs::path& zip, const fs::path& target_dir, const Pin& 
     if (sink.cancel) return UnpackResult{Outcome::kCancelled, "", ""};
     if (!ok) {
       if (sink.over) return refused(name + ": more data than expected", "the entry's data passed the pin's total");
-      if (sink.write_failed) return refused(name + ": could not be written", "a write to " + Utf8(out_path) + " failed");
+      if (sink.write_failed) {
+        return refused(NotWritten(name, out_path, false), "a write to " + Utf8(out_path) + " failed");
+      }
       return refused(name + ": damaged", MinizError(&archive));
     }
-    if (!out) return refused(name + ": could not be written", "closing " + Utf8(out_path) + " failed");
+    if (!out) return refused(NotWritten(name, out_path, false), "closing " + Utf8(out_path) + " failed");
 
     ++done;
     if (progress) progress(done, pin.files);
@@ -189,9 +215,11 @@ UnpackResult Unpack(const fs::path& zip, const fs::path& target_dir, const Pin& 
     return refused("the importer.json marker does not match",
                    marker ? "marker content_id " + marker->content_id : std::string("no readable marker"));
   }
+  // make_preferred: as out_path above (final review Minor 1).
+  const fs::path python = (doa2u / PathFromUtf8(kPythonRel)).make_preferred();
   std::error_code ec;
-  if (!fs::is_regular_file(fs::symlink_status(doa2u / kPythonRel, ec))) {
-    return refused("python.exe is missing", Utf8(doa2u / kPythonRel) + " is not a regular file");
+  if (!fs::is_regular_file(fs::symlink_status(python, ec))) {
+    return refused("python.exe is missing", Utf8(python) + " is not a regular file");
   }
   return UnpackResult{Outcome::kOk, "", ""};
 }

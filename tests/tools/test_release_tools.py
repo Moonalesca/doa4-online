@@ -2098,6 +2098,32 @@ def test_asset_previous(root):
     code, text, out = asset_doa2u(root, tree, rp, out_name="fifth", previous=bogus)
     check(code == 1 and f"--previous {bogus}: not a DOA2U importer zip" in text and staged_names(out) == [],
           f"asset --previous <not a zip>: refused naming it: exit {code}\n{text}")
+    # Task 6a review n1: a previous zip whose marker reads but another entry cannot be read (encrypted: flag bit 0, so
+    # zipfile raises RuntimeError; an unknown compression method 99: NotImplementedError) is refused, not a traceback
+    entry = b"doa2u/engine/README.txt"
+    for i, (what, error, field) in enumerate([("encrypted", "RuntimeError", "flags"),
+                                              ("compression 99", "NotImplementedError", "method")]):
+        b = bytearray(read(zp))
+        local = [m.start() for m in re.finditer(re.escape(b"PK" + bytes([3, 4])), b)
+                 if b[m.start() + 30:m.start() + 30 + len(entry)] == entry]
+        central = [m.start() for m in re.finditer(re.escape(b"PK" + bytes([1, 2])), b)
+                   if b[m.start() + 46:m.start() + 46 + len(entry)] == entry]
+        offsets = [local[0] + 6, central[0] + 8] if field == "flags" else [local[0] + 8, central[0] + 10]
+        for off in offsets if len(local) == 1 and len(central) == 1 else []:
+            (v,) = struct.unpack_from("<H", b, off)
+            struct.pack_into("<H", b, off, v | 1 if field == "flags" else 99)
+        bad = os.path.join(root, f"previous_unreadable{i}.zip")
+        write(bad, bytes(b))
+        with zipfile.ZipFile(bad) as z:
+            got = z.getinfo(entry.decode("ascii"))
+            marker_ok = z.read("doa2u/importer.json") == marker_of(content_id_of(files), 1)
+        check(len(local) == 1 and len(central) == 1 and marker_ok
+              and (got.flag_bits & 1 if field == "flags" else got.compress_type == 99),
+              f"asset --previous, {what} entry: the copy has it ({got.flag_bits:#x}, method {got.compress_type})")
+        code, text, out = asset_doa2u(root, tree, rp, out_name=f"unreadable{i}", previous=bad)
+        check(code == 1 and f"doa2u_asset: refused: --previous {bad}: not a DOA2U importer zip" in text
+              and f"({error}: " in text and "Traceback" not in text and staged_names(out) == [],
+              f"asset --previous, {what} entry: refused naming it, no traceback: exit {code}\n{text}")
 
 
 def test_asset_no_version(root):
