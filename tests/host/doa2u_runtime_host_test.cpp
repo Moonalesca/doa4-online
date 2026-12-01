@@ -2940,6 +2940,91 @@ void CaseNeckLastSlotLastPlayer() {
   if (g_failures) DumpLog();
 }
 
+// ---- Task 4 fix round 1 (review M1-M4) ----
+
+// (v) Review M1: the progress line is written when neck_calls CROSSES a multiple of 600 (old / 600 != new / 600), not
+// only when it lands on one. (k)'s fixture with slot 1's owner byte = 4 for the first frame only: frame 1 = 1 call (slot
+// 0), frames 2.. = 2 calls, so after frame f neck_calls = 1 + 2 (f - 1) = 2f - 1: 599 after frame 300 (no line yet), 601
+// after frame 301 (one line, calls=601 and corrections=601: every call moved). A count that lands on 600 never happens.
+void CaseNeckProgressCrossesWithoutLanding() {
+  Scratch s("neck_v");
+  InstallNeck({NeckEntry(s, "neckA", BuildResource(), &kRowA), NeckEntry(s, "neckB", BuildResource2(), &kRowB)});
+  BindTo(kModel, kResource);
+  BindTo(kModelB, kResource2);
+  NeckGuest(0, 0, 0, kRowA.character);
+  NeckGuest(1, 1, 1, kRowB.character);
+  NeckOwner(0, 0, kHolder, kModel);
+  NeckOwner(1, 4, kHolder2, kModelB);  // frame 1: slot 1 skipped (byte 4)
+  NeckFrames(1);
+  Guest()[OwnerAt(1) + eyes::kOwnerPlayer] = 1;  // frames 2..: slot 1 names player 1
+  NeckFrames(299);
+  CHECK(CountLines("DOA2U neck progress:") == 0);  // 599 calls after frame 300
+  NeckFrames(1);
+  CheckNeckProgress({.calls = 601, .corrections = 601});
+  if (g_failures) DumpLog();
+}
+
+// (w) Review M2: a mix slot is a call but never a candidate, so it never counts toward twoslot. Case (c)'s mix slot 0
+// (player 0) beside a clean candidate slot 1 naming player 0 (table T1, character 8; A on T1, palette 0: t = (22.6,
+// -10.0, -7.8) mm): slot 1 moves palette 0; per frame 2 calls, mix 1, twoslot 0, 1 correction: 300 frames give calls
+// 600, mix 300, corrections 300.
+void CaseNeckMixBesideCandidateNoTwoslot() {
+  Scratch s("neck_w");
+  NeckSetupMix(s);
+  const NeckFx fx = NeckGuest(0, 1, 1, kRowA.character);  // palette 0 again, head row 3 on T1's guard, slot 1's table
+  NeckOwner(1, 0, kHolder, kModel);
+  CheckNeckFixture(fx, kRowA.v);
+  CheckNeckMoved(0, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4), 300);
+  CheckNeckProgress({.corrections = 300, .mix = 300});
+  if (g_failures) DumpLog();
+}
+
+// (x) Review M3: tworow is checked before character. (d)'s fixture with slot 0's character byte = 3 (row B's; row A
+// in part 0 is 8), so both fail: tworow 600, character 0. 600 x 1 call.
+void CaseNeckTworowBeforeCharacter() {
+  Scratch s("neck_x");
+  InstallNeck({NeckEntry(s, "neckA", BuildResource(), &kRowA), NeckEntry(s, "neckB", BuildResource2(), &kRowB)});
+  BindTo(kModel, kResource);
+  BindTo(kModelB, kResource2);
+  NeckGuest(0, 0, 0, kRowB.character);
+  NeckOwner(0, 0, kHolder, kModel, kHolder2, kModelB);
+  CHECK(kRowA.character != kRowB.character);
+  CheckNeckUntouched();
+  CheckNeckProgress({.tworow = 600});
+  CHECK(CountExact("ERROR DOA2U neck rejected: tworow player=0 slot=0") == 3);
+  if (g_failures) DumpLog();
+}
+
+// (y) Review M3: character is checked before table. (h)'s fixture (character byte 9) with the pivot table pointer also
+// outside the image (0x00640000, as (i)): character 600, table 0. 600 x 1 call.
+void CaseNeckCharacterBeforeTable() {
+  Scratch s("neck_y");
+  NeckSetupA(s);
+  Guest()[kSlotCharacterAt[0]] = 9;
+  Put32(eyes::kPivotPointers, 0x00640000);
+  CheckNeckUntouched();
+  CheckNeckProgress({.character = 600});
+  CHECK(CountExact("ERROR DOA2U neck rejected: character player=0 slot=0") == 3);
+  if (g_failures) DumpLog();
+}
+
+// (z0), (z1) Review M4: the switch is off only for exactly "1"; "0" and "10" leave the window on: case (a)'s fixture
+// moved and restored, corrections 600. ("10" separates exact "1" from a first-character test.)
+void NeckOffValueIsOn(const char* value, const char* scratch) {
+#if defined(_WIN32)
+  CHECK(_putenv_s("DOA4_DOA2U_NECK_OFF", value) == 0);
+#else
+  CHECK(setenv("DOA4_DOA2U_NECK_OFF", value, 1) == 0);
+#endif
+  Scratch s(scratch);
+  const NeckFx fx = NeckSetupA(s);
+  CheckNeckMoved(0, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
+  CheckNeckProgress({.corrections = 600});
+  if (g_failures) DumpLog();
+}
+void CaseNeckOffValueZeroIsOn() { NeckOffValueIsOn("0", "neck_z0"); }
+void CaseNeckOffValueTenIsOn() { NeckOffValueIsOn("10", "neck_z1"); }
+
 // Fix 2b (DESIGN D4): the source head-chain hook accepts a filled alternate slot (runtime descriptor +0x64), because
 // DOA4's own chain code applies the alternate binding after the hooked step; the main-binding normal-program refusal
 // (+0x60) stays. Arguments: (pattern tag, object, main normal, alternate). One check per row, so a FAIL line names it.
@@ -3563,6 +3648,12 @@ const Case kCases[] = {
     {"neck_s_rejection_budget", CaseNeckRejectionBudget},
     {"neck_t_neckless_part1_not_mix", CaseNeckNecklessPart1NotMix},
     {"neck_u_last_slot_last_player", CaseNeckLastSlotLastPlayer},
+    {"neck_v_progress_crosses_without_landing", CaseNeckProgressCrossesWithoutLanding},
+    {"neck_w_mix_beside_candidate_no_twoslot", CaseNeckMixBesideCandidateNoTwoslot},
+    {"neck_x_tworow_before_character", CaseNeckTworowBeforeCharacter},
+    {"neck_y_character_before_table", CaseNeckCharacterBeforeTable},
+    {"neck_z0_off_value_0_is_on", CaseNeckOffValueZeroIsOn},
+    {"neck_z1_off_value_10_is_on", CaseNeckOffValueTenIsOn},
     {"head_chain_output_rule", CaseHeadChainOutputRule},
     {"head_chain_output_wiring", CaseHeadChainOutputWiring},
     {"swap_lock_stripes", CaseSwapLockStripes},
