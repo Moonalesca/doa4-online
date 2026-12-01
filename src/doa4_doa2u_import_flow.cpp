@@ -958,7 +958,8 @@ std::vector<std::string> Flow::ResultLines() const {
 }
 
 const std::string& Flow::DownloadNote() {
-  if (!download_note_) download_note_ = doa2u_importer::DownloadNote(fx_.exe_folder, fx_.pin);
+  // T4-m2: never on a non-Windows exe, whose Start ends in kUnsupported and whose section is drawn disabled
+  if (!download_note_) download_note_ = fx_.windows ? doa2u_importer::DownloadNote(fx_.exe_folder, fx_.pin) : "";
   return *download_note_;
 }
 

@@ -2367,6 +2367,21 @@ static void TestDownloadFlow() {
     Flow flow2(g.Make());
     CHECK(flow2.DownloadNote().empty());
   }
+  g_row = "download_note_not_windows";  // T4-m2: no note over the section a non-Windows exe shows disabled
+  {
+    Env e = MakeReleaseEnv("note_not_windows", true, "");
+    Fake on;  // the same pin and folder on Windows: the note is due (the row's positive half)
+    on.pin = TestPin();
+    on.exe_folder = e.exe;
+    Flow flow_on(on.Make());
+    CHECK(flow_on.DownloadNote() == kNoteText);
+    Fake off;
+    off.pin = TestPin();
+    off.exe_folder = e.exe;
+    off.windows = false;
+    Flow flow_off(off.Make());
+    CHECK(flow_off.DownloadNote().empty());
+  }
 }
 
 // Spec 4.4 space: the game folder's drive needs zip + unpacked; on the user data's drive the two needs add up.

@@ -22,10 +22,14 @@ and a LF, N from <tree>/importer/doa2u_importer/data/version.json (refused when 
 1). It also prints the longest entry path (the game unpacks into <game>/doa2u_new/<entry> first).
 --previous <zip>: the asset an earlier release carries. When its marker has this tree's content_id and its bytes are
 not the new zip's, nothing is written: upload the previous file again and keep its pin (the bytes and SHA-256 the pin
-names stay the same). Any other content_id goes on.
+names stay the same). Any other content_id goes on. The marker is trusted only when it is the content_id of the zip's
+own other entries (recomputed); else "doa2u_asset: previous zip refused: its marker does not match its files".
 Refused (exit 1, the message says why; <out> is left as it was, without a zip or a pin): every rule of the gate below;
 an <out> that is not a new or empty folder; a --previous that is not a zip holding a readable doa2u/importer.json; a
-tree that changes while it is zipped.
+tree that changes while it is zipped; an entry name the game's reader refuses (EntryProblem's name rules, P5: a control
+character, a backslash, a colon, an empty, . or .. part, a part ending in a dot or space, a device name such as CON or
+com1.txt, two names equal in ASCII case, the marker's name included), as "doa2u_asset: entry refused: <entry>: <why>",
+before any file is read.
 The gate (moved from tools/release_stage.py, P12): a report whose verdict is not pass, whose game side is empty or
 under 1 GiB (--min-game-bytes, tests only) or lacks one of default.xex, chrtwo.afs, datadvd.afs (base names, any case),
 whose third-party list is not tools/doa2u_third_party.json or whose third_party files are not pinned there by (path,
@@ -39,7 +43,7 @@ line, LF or CRLF line ends; sha256 and content_id 64 lower-case hex digits; zip_
 decimal numbers above 0 without leading zeros (zip_bytes and unpacked_bytes below 2^64, files below 2^32);
 library_version a decimal number from 1 to 999999999 without leading zeros (the game reads at most nine digits); name
 DOA2U-importer-<content_id[:12]>.zip. Else exit 1 with "doa2u_asset: pin refused: <why>". The release workflow runs it
-before building (P1).
+before building (P1). Any other option beside --check-pin is a usage error (exit 2).
 """
 import argparse
 import hashlib
@@ -48,6 +52,7 @@ import os
 import re
 import sys
 import zipfile
+import zlib
 
 sys.dont_write_bytecode = True  # the import below must not leave tools/__pycache__ in the tree
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's folder off the path
@@ -74,7 +79,99 @@ POSITIVE = re.compile(r"[1-9][0-9]*")
 
 
 class Refused(Exception):
-    pass
+    """A refusal; main prints "doa2u_asset: <kind>: <message>" and exits 1."""
+    kind = "refused"
+
+
+class EntryRefused(Refused):
+    """A tree name the game's reader would refuse in the zip (entry_name_problem)."""
+    kind = "entry refused"
+
+
+class PreviousRefused(Refused):
+    """A --previous zip whose marker is not the content_id of its own files."""
+    kind = "previous zip refused"
+
+
+# ---- the game's entry-name rules ------------------------------------------------------------------------------------
+# EntryProblem's name rules (src/doa4_doa2u_importer_get.cpp, ruling P5) in its order and with its texts, so that an
+# asset every player's unpack would refuse is refused here, before anything is zipped. The other rules of EntryProblem
+# (a link, an encrypted entry, a compression, a folder entry flag) never apply: the tool writes plain DEFLATE files.
+# tests/host/fixtures/doa2u_entry_names.txt holds both copies to one table (the unpack host test and this tool's test).
+ENTRY_PREFIX = "doa2u/"
+SUPERSCRIPT_DIGITS = (chr(0xB9), chr(0xB2), chr(0xB3))  # Windows names COM1-3 and LPT1-3 with these too
+
+
+def ascii_lower(s):
+    """A-Z to a-z only (EntryProblem's AsciiLower): other letters are not folded."""
+    return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in s)
+
+
+def reserved_device_name(part):
+    """CON, PRN, AUX, NUL, COM0-9, LPT0-9 and COM/LPT with a superscript 1-3, any case, with or without an extension;
+    trailing spaces before the first dot do not count (EntryProblem's IsReservedDeviceName)."""
+    base = ascii_lower(part.split(".", 1)[0]).rstrip(" ")
+    if base in ("con", "prn", "aux", "nul"):
+        return True
+    if base[:3] not in ("com", "lpt"):
+        return False
+    number = base[3:]
+    return (len(number) == 1 and "0" <= number <= "9") or number in SUPERSCRIPT_DIGITS
+
+
+def part_problem(part):
+    """The rules EntryProblem applies to each '/'-separated part of a name, "" when the part passes."""
+    if part == "":
+        return "an empty part"
+    if part == ".":
+        return "a . part"
+    if part == "..":
+        return "a .. part"
+    if part[-1] in (".", " "):
+        return "a part ending in a dot or space"
+    if reserved_device_name(part):
+        return "a reserved name"
+    return ""
+
+
+def entry_name_problem(name, seen_folded=None):
+    """Why the game's reader refuses the zip entry name, or "" (EntryProblem for a plain file entry). seen_folded: the
+    ASCII-folded names accepted so far; an accepted name is added to it, and a name already in it is a duplicate."""
+    if any(ord(c) < 0x20 for c in name):
+        return "a control character"
+    if chr(92) in name:
+        return "a backslash"
+    if ":" in name:
+        return "a colon"
+    if name.startswith("/"):
+        return "an absolute path"
+    if not name.startswith(ENTRY_PREFIX):
+        return "outside doa2u/"
+    rest = name[len(ENTRY_PREFIX):]
+    if rest == "":
+        return "an empty name"
+    if rest.endswith("/"):
+        return "a folder entry"
+    for part in rest.split("/"):
+        why = part_problem(part)
+        if why:
+            return why
+    if seen_folded is not None:
+        folded = ascii_lower(name)
+        if folded in seen_folded:
+            return "a duplicate name"
+        seen_folded.add(folded)
+    return ""
+
+
+def check_entry_names(rels):
+    """Refuses (EntryRefused) the first zip entry name, in the zip's order (rels bytewise, then the marker), that the
+    game's reader would refuse."""
+    seen = set()
+    for name in [f"{DOA2U}/{r}" for r in sorted(rels, key=lambda r: r.encode("utf-8"))] + [f"{DOA2U}/{MARKER}"]:
+        why = entry_name_problem(name, seen)
+        if why:
+            raise EntryRefused(f"{name}: {why}")
 
 
 def sha256(path):
@@ -90,8 +187,10 @@ def is_link(path):
 
 
 def doa2u_listing(tree):
-    """[(path, size, sha256)] of every file under tree, '/' paths in bytewise order. A link refuses."""
-    found = []
+    """[(path, size, sha256)] of every file under tree, '/' paths in bytewise order. A link refuses; so does a name the
+    game's reader would refuse in the zip (EntryRefused): a folder's name when it is found, before it is entered, and
+    every file name before any file is read (Windows reads "name." or "CON.txt" as another file or a device)."""
+    rels = []
     stack = [""]
     while stack:
         rel = stack.pop()
@@ -102,11 +201,19 @@ def doa2u_listing(tree):
             if e.is_symlink() or (hasattr(e, "is_junction") and e.is_junction()):
                 raise Refused(f"{DOA2U}/{r}: a link in the doa2u tree is never staged")
             if e.is_dir(follow_symlinks=False):
+                why = part_problem(e.name)
+                if why:
+                    raise EntryRefused(f"{DOA2U}/{r}: {why}")
                 stack.append(r)
             elif e.is_file(follow_symlinks=False):
-                p = os.path.join(tree, *r.split("/"))
-                found.append((r, os.path.getsize(p), sha256(p)))
-    return sorted(found, key=lambda x: x[0].encode("utf-8"))
+                rels.append(r)
+    rels.sort(key=lambda r: r.encode("utf-8"))
+    check_entry_names(rels)
+    found = []
+    for r in rels:
+        p = os.path.join(tree, *r.split("/"))
+        found.append((r, os.path.getsize(p), sha256(p)))
+    return found
 
 
 def report_inside_tree(tree, report):
@@ -255,15 +362,27 @@ def write_zip(path, tree, listing, marker):
 
 
 def previous_content_id(previous):
+    """The content_id of the --previous zip: its marker's, once the marker is shown to be the content_id of the zip's
+    own other entries (recomputed like content_id(): path under doa2u/, size, SHA-256, bytewise order)."""
+    marker_name = f"{DOA2U}/{MARKER}"
     try:
         with zipfile.ZipFile(previous) as z:
-            text = z.read(f"{DOA2U}/{MARKER}").decode("utf-8")
+            text = z.read(marker_name).decode("utf-8")
+            files = []
+            for info in z.infolist():
+                if info.filename == marker_name:
+                    continue
+                data = z.read(info)
+                path = info.filename[len(DOA2U) + 1:] if info.filename.startswith(DOA2U + "/") else info.filename
+                files.append((path, len(data), hashlib.sha256(data).hexdigest()))
         cid = json.loads(text)["content_id"]
-    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as e:
+    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, zlib.error) as e:
         raise Refused(f"--previous {previous}: not a DOA2U importer zip with a readable {DOA2U}/{MARKER} "
                       f"({type(e).__name__}: {e})")
     if not isinstance(cid, str) or not HEX64.fullmatch(cid):
         raise Refused(f"--previous {previous}: its {DOA2U}/{MARKER} has no content_id")
+    if content_id(sorted(files, key=lambda x: x[0].encode("utf-8"))) != cid:
+        raise PreviousRefused("its marker does not match its files")
     return cid
 
 
@@ -353,12 +472,13 @@ def main(argv=None):
     ap.add_argument("--doa2u-check", help="the tree's tools/game_bytes_check.py report; needs --doa2u")
     ap.add_argument("--out", help="the folder the zip and the pin go to (new or empty)")
     ap.add_argument("--previous", help="the asset an earlier release carries (its bytes are kept for the same content)")
-    ap.add_argument("--min-game-bytes", type=int, default=MIN_GAME_BYTES,
+    ap.add_argument("--min-game-bytes", type=int, default=None,
                     help="tests only: the least game-side total a check report must name (default 1 GiB)")
     ap.add_argument("--check-pin", metavar="FILE", help="check a pin file and do nothing else")
     a = ap.parse_args(argv)
     if a.check_pin is not None:
-        if a.doa2u or a.doa2u_check or a.out or a.previous:
+        if (a.doa2u is not None or a.doa2u_check is not None or a.out is not None or a.previous is not None
+                or a.min_game_bytes is not None):
             ap.error("--check-pin takes no other option")
         problem = pin_problem(a.check_pin)
         if problem:
@@ -370,9 +490,11 @@ def main(argv=None):
         if a.doa2u is None or a.doa2u_check is None or a.out is None:
             raise Refused("--doa2u, --doa2u-check and --out: give all three (the tree is zipped only with its check's "
                           "report)")
+        if a.min_game_bytes is None:
+            a.min_game_bytes = MIN_GAME_BYTES
         make_asset(a)
     except Refused as e:
-        print(f"doa2u_asset: refused: {e}")
+        print(f"doa2u_asset: {e.kind}: {e}")
         return 1
     return 0
 

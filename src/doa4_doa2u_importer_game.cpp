@@ -4,6 +4,7 @@
 // pass their own fakes through GetDeps and never compile this file.
 
 #include <optional>
+#include <string_view>
 
 #include "doa4_doa2u_importer_get.h"
 #include "doa4_doa2u_importer_unpack.h"
@@ -22,6 +23,24 @@
 #endif
 static_assert(sizeof(DOA4_DOA2U_PIN_SHA256) == 65, "doa2u_importer_pin.txt: sha256 must be 64 hex digits");
 static_assert(sizeof(DOA4_DOA2U_PIN_CONTENT_ID) == 65, "doa2u_importer_pin.txt: content_id must be 64 hex digits");
+// T4-m1: the name reaches a file path (doa2u_download/<name>.part) and the download URL; a local release-tag build
+// skips CI's --check-pin, so the compiler checks its shape: DOA2U-importer-<content_id's first 12>.zip, 31 characters.
+namespace doa4::doa2u_importer::pin_check {
+inline constexpr std::string_view kName = DOA4_DOA2U_PIN_NAME;
+inline constexpr std::string_view kContentId = DOA4_DOA2U_PIN_CONTENT_ID;
+}  // namespace doa4::doa2u_importer::pin_check
+static_assert(doa4::doa2u_importer::pin_check::kName.size() == 31,
+              "doa2u_importer_pin.txt: name must be 31 characters (DOA2U-importer-<12 hex>.zip)");
+static_assert(doa4::doa2u_importer::pin_check::kName.substr(0, 15) == "DOA2U-importer-",
+              "doa2u_importer_pin.txt: name must start with DOA2U-importer- (this case)");
+static_assert(doa4::doa2u_importer::pin_check::kName.size() >= 4 &&
+                  doa4::doa2u_importer::pin_check::kName.substr(doa4::doa2u_importer::pin_check::kName.size() - 4) ==
+                      ".zip",
+              "doa2u_importer_pin.txt: name must end with .zip");
+static_assert(doa4::doa2u_importer::pin_check::kName.size() == 31 &&
+                  doa4::doa2u_importer::pin_check::kName.substr(15, 12) ==
+                      doa4::doa2u_importer::pin_check::kContentId.substr(0, 12),
+              "doa2u_importer_pin.txt: name's 12 id characters must be content_id's first 12");
 #endif
 
 namespace doa4::doa2u_importer {

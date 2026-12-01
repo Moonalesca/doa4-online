@@ -260,7 +260,7 @@ class Flow {
   bool back_offered() const;
   // P11: doa2u_importer::DownloadNote(Effects::exe_folder, Effects::pin), computed at the first call and cached until
   // the next Finish (a download that ended kReady put the marker in place, so the note then goes); "" when no download
-  // is due (and always for a self-built exe).
+  // is due (and always for a self-built exe, and when Effects::windows is false: that section is drawn disabled).
   const std::string& DownloadNote();
 
  private:

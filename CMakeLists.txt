@@ -168,7 +168,7 @@ target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_RELEASE_TAG="${DOA4_RELE
 
 # The DOA2U importer's pin (importer download plan, P1): when doa2u_importer_pin.txt exists, its seven key=value lines
 # become DOA4_DOA2U_PIN_* definitions (doa4_doa2u_importer_game.cpp's BuiltInPin); without the file the exe has no pin
-# and never downloads. Only the keys' presence is checked here (a trailing CR is stripped); the full grammar is
+# and never downloads. Only the keys' presence is checked here (file(STRINGS) drops CR bytes); the full grammar is
 # doa2u_asset.py --check-pin's, which the release workflow runs before building. A pin change reconfigures.
 set(DOA4_DOA2U_PIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/doa2u_importer_pin.txt")
 if(EXISTS "${DOA4_DOA2U_PIN_FILE}")
@@ -179,7 +179,7 @@ if(EXISTS "${DOA4_DOA2U_PIN_FILE}")
     endforeach()
     file(STRINGS "${DOA4_DOA2U_PIN_FILE}" DOA4_DOA2U_PIN_LINES)
     foreach(line IN LISTS DOA4_DOA2U_PIN_LINES)
-        string(REGEX REPLACE "\r$" "" line "${line}")
+        string(REGEX REPLACE "\r$" "" line "${line}")  # a no-op: file(STRINGS) already drops CR bytes (kept anyway)
         if(line MATCHES "^([a-z0-9_]+)=(.*)$")
             set(DOA4_DOA2U_PIN_VALUE_${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
         endif()
@@ -198,6 +198,9 @@ if(EXISTS "${DOA4_DOA2U_PIN_FILE}")
         DOA4_DOA2U_PIN_FILES=${DOA4_DOA2U_PIN_VALUE_files}u
         DOA4_DOA2U_PIN_LIBRARY_VERSION=${DOA4_DOA2U_PIN_VALUE_library_version})
     message(STATUS "DOA2U importer pin: ${DOA4_DOA2U_PIN_VALUE_name}")
+else()
+    # A pin added later is read only at the next configure (the file is a configure dependency only once it exists).
+    message(STATUS "DOA2U importer pin: none (this exe never downloads)")
 endif()
 
 # Netplay: GekkoNet (BSD-2) for the lockstep input exchange, without its ASIO adapter (the port's transport

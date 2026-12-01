@@ -298,7 +298,8 @@ def test_stage_default_changelog(root):
         check(needle in raw, f"stage alpha-v0.3.1: README-netplay.txt carries {needle!r}\n{raw!r}")
 
 
-# ---- the doa2u/ tree (DOA2U one-pick Task 6): tools/doa2u_stage.py, tools/game_bytes_check.py, release_stage --doa2u
+# ---- the doa2u/ tree (DOA2U one-pick Task 6): tools/doa2u_stage.py, tools/game_bytes_check.py (its gate, once
+# release_stage --doa2u, is tools/doa2u_asset.py's since the importer download plan: tests further below)
 
 DSTAGE = os.path.join(TOOLS, "doa2u_stage.py")
 GBC = os.path.join(TOOLS, "game_bytes_check.py")
@@ -2064,6 +2065,23 @@ def test_asset_previous(root):
     code, text, out = asset_doa2u(root, tree, rp, out_name="third", previous=zp)
     check(code == 0 and tree_files(out) == tree_files(first),
           f"asset --previous, the same bytes: accepted, the same zip and pin: exit {code}\n{text}")
+    # T5-m3: a previous zip whose marker names this tree's content_id but whose files are not that content (one byte
+    # changed; one file left out) is refused: the marker alone is not trusted
+    tampered = [("a byte changed", lambda n, d: d[:-1] + bytes([d[-1] ^ 1]) if n == "doa2u/engine/README.txt" else d),
+                ("a file left out", lambda n, d: None if n == "doa2u/engine/_internal/Alpha.txt" else d)]
+    for i, (what, change) in enumerate(tampered):
+        bad = os.path.join(root, f"previous_tampered{i}.zip")
+        with zipfile.ZipFile(bad, "w") as z:
+            for info in infos:
+                d = change(info.filename, data[info.filename])
+                if d is not None:
+                    z.writestr(info, d, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+        _bi, bdata = zip_entries(bad)
+        check(bdata.get("doa2u/importer.json") == marker_of(content_id_of(files), 1) and bdata != data,
+              f"asset --previous, {what}: the copy keeps this tree's marker and differs from the asset")
+        code, text, out = asset_doa2u(root, tree, rp, out_name=f"tampered{i}", previous=bad)
+        check(code == 1 and "doa2u_asset: previous zip refused: its marker does not match its files" in text
+              and staged_names(out) == [], f"asset --previous, {what}: refused, nothing written: exit {code}\n{text}")
     # a previous asset of other content: accepted
     sub = os.path.join(root, "other")
     tree2, files2 = doa2u_tree(sub, extra={"engine/_internal/data/other.txt": b"another importer"})
@@ -2131,6 +2149,117 @@ def test_asset_content_id(root):
         check(value != want, f"asset content_id fixture: {what} gives another value")
 
 
+ENTRY_NAMES = os.path.join(FIXTURES, "doa2u_entry_names.txt")
+# every verdict EntryProblem's name rules give ("" = accepted), in its order
+ENTRY_VERDICTS = ("", "a control character", "a backslash", "a colon", "an absolute path", "outside doa2u/",
+                  "an empty name", "a folder entry", "an empty part", "a . part", "a .. part",
+                  "a part ending in a dot or space", "a reserved name", "a duplicate name")
+HEX_ESCAPE = re.compile(re.escape(chr(92)) + "x([0-9a-f]{2})")
+
+
+def entry_names_table():
+    """[(line number, verdict, [names])] of tests/host/fixtures/doa2u_entry_names.txt, which the unpack host test reads
+    too (row entry_names_table); verdict "" = accepted. \\xNN in a name is the byte NN of the name's UTF-8."""
+    rows = []
+    text = read(ENTRY_NAMES).decode("ascii") if os.path.isfile(ENTRY_NAMES) else ""
+    for n, line in enumerate(text.split("\n"), 1):
+        if not line or line.startswith("#"):
+            continue
+        verdict, *names = line.split("\t")
+        names = [HEX_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), x).encode("latin-1").decode("utf-8") for x in names]
+        rows.append((n, "" if verdict == "ok" else verdict, names))
+    return rows
+
+
+def test_asset_entry_names_table(root):
+    # T5-m2: the tool's copy of the game's entry-name rules (EntryProblem, P5) gives the game's verdict on every line
+    # of the table the unpack host test holds EntryProblem to; the names of a line share one seen set (duplicates)
+    rs = load("doa2u_asset")
+    problem = getattr(rs, "entry_name_problem", None)
+    check(callable(problem), "doa2u_asset.entry_name_problem exists")
+    rows = entry_names_table()
+    for n, verdict, names in rows:
+        seen = set()
+        got = "(no name)"
+        for i, name in enumerate(names):
+            try:  # one check per line whatever the rules do
+                got = problem(name, seen) if callable(problem) else "(no entry_name_problem)"
+            except Exception as e:
+                got = f"raised {type(e).__name__}: {e}"
+            if i + 1 < len(names) and got:
+                got = "an earlier name refused: " + got
+                break
+        check(got == verdict, f"entry names table line {n}: {names!a}: {got!a}, want {verdict!a}")  # !a: cp1252 pipes
+    check(len(rows) >= 60 and {v for _n, v, _x in rows} == set(ENTRY_VERDICTS),
+          f"entry names table: at least 60 lines and a line for every verdict: {len(rows)} lines, "
+          f"{sorted({v for _n, v, _x in rows})}")
+
+
+def long_path(top, rel=""):
+    """top (absolute) joined with the '/' path rel, in Windows' \\\\?\\ form (names ending in a dot or space, device
+    names); plain elsewhere. Only top goes through abspath: GetFullPathName strips a trailing dot or space from rel."""
+    path = os.path.join(os.path.abspath(top), *[p for p in rel.split("/") if p])
+    return chr(92) * 2 + "?" + chr(92) + path if os.name == "nt" else path
+
+
+def test_asset_entry_names_refused(root):
+    # T5-m2 through the tool: a tree whose file or folder name the game's reader refuses is refused naming the entry
+    # and the rule, before anything is read or zipped; nothing is written. The marker's own name counts (a tree file
+    # importer.json, in any case, would be a second doa2u/importer.json). Rows a file system cannot hold are skipped.
+    rows = [("marker name", "importer.json", True, "doa2u/importer.json: a duplicate name"),
+            ("marker name, other case", "IMPORTER.JSON", True, "doa2u/importer.json: a duplicate name"),
+            ("trailing dot", "engine/notes.", False, "doa2u/engine/notes.: a part ending in a dot or space"),
+            ("trailing space", "engine/notes ", False, "doa2u/engine/notes : a part ending in a dot or space"),
+            ("folder with a trailing dot", "engine/dir./x.txt", False, "doa2u/engine/dir.: a part ending in a dot or space"),
+            ("device name", "engine/CON.txt", False, "doa2u/engine/CON.txt: a reserved name"),
+            ("device folder", "engine/aux/x.txt", False, "doa2u/engine/aux: a reserved name")]
+    if os.name != "nt":  # names Windows cannot hold at all
+        rows += [("control byte", "engine/a" + chr(1) + "b", False, "a control character"),
+                 ("backslash", "engine/a" + chr(92) + "b", False, "a backslash"),
+                 ("colon", "engine/a:b", False, "a colon"),
+                 ("case twins", "engine/Twin.txt", False, "doa2u/engine/twin.txt: a duplicate name")]
+    else:
+        print("asset entry names: control byte, backslash, colon and case-twin rows skipped (Windows cannot hold them; "
+              "the table test covers their rules)")
+    subs = []
+    try:
+        for i, (label, rel, before_check, needle) in enumerate(rows):
+            sub = os.path.join(root, f"n{i}")
+            subs.append(sub)
+            tree, _files = doa2u_tree(sub, extra={"engine/twin.txt": b"twin"} if label == "case twins" else None)
+            if before_check:  # a name every file system holds: the check report covers it, so only the name rule refuses
+                write(os.path.join(tree, *rel.split("/")), b"a tree file")
+            ccode, ctext, rp = check_tree(sub, tree)
+            if not before_check:
+                p = long_path(tree, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "wb") as f:
+                    f.write(b"a tree file")
+            out = os.path.join(sub, "out")
+            try:
+                p = subprocess.run([sys.executable, "-I", ASSET, "--doa2u", tree, "--doa2u-check", rp, "--out", out,
+                                    "--min-game-bytes", "1"], capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=120, stdin=subprocess.DEVNULL)
+                code, text = p.returncode, p.stdout + p.stderr
+            except subprocess.TimeoutExpired:
+                code, text = None, "(timed out)"
+            # precondition: the odd name is in the tree as written (no path layer stripped or rewrote it)
+            folder, name = rel.split("/")[:2] if "/" in rel else ("", rel)
+            try:
+                have = os.listdir(long_path(tree, folder))
+            except OSError as e:
+                have = [f"(cannot list: {e})"]
+            check(name in have and ccode == 0 and code == 1 and "doa2u_asset: entry refused: " in text
+                  and needle in text and "Traceback" not in text,
+                  f"asset, a tree with {label} ({rel!r}): refused ({needle}): check {ccode}, exit {code}, "
+                  f"tree/{folder} holds {have!a}\n{text}")
+            check(staged_names(out) == [], f"asset, a tree with {label}: nothing written")
+    finally:
+        for sub in subs:  # the main loop's rmtree cannot remove names ending in a dot or space on Windows
+            shutil.rmtree(long_path(sub), ignore_errors=True)
+    check(not any(os.path.exists(sub) for sub in subs), f"asset entry names: every row's folder removed: {subs}")
+
+
 def fixture_tree(root):
     """The synthetic tree of tests/host/fixtures/doa2u_asset_small.{zip,pin}: fixed texts (no game bytes), a fake
     python.exe, library_version 7, a non-ASCII name, an empty file and a nested compressible file."""
@@ -2178,7 +2307,8 @@ def test_asset_fixture_current(root):
               f"fixture is compared entry by entry and the pin without sha256 and zip_bytes")
         fi, fd = zip_entries(fz)
         mi, md = zip_entries(made_zip)
-        key = lambda i: (i.filename, i.date_time, i.extra, i.external_attr, i.create_system, i.compress_type, i.file_size)
+        key = lambda i: (i.filename, i.date_time, i.extra, i.external_attr, i.create_system, i.compress_type, i.file_size,
+                         i.flag_bits)
         check(fi != [] and [key(i) for i in fi] == [key(i) for i in mi] and fd == md,
               "asset (fixture): the committed zip's entries are the tool's entries")
         strip = lambda p: [l for l in p.decode("ascii", "replace").split("\n") if not l.startswith(("sha256=", "zip_bytes="))]
@@ -2248,6 +2378,10 @@ def test_check_pin(root):
           f"--check-pin, no file: refused naming it: exit {code}\n{text}")
     code, text = run(ASSET, "--check-pin", missing, "--out", root)
     check(code == 2, f"--check-pin with another option: a usage error: exit {code}\n{text}")
+    # T5-m6: a tree option given with --check-pin is refused too, --min-game-bytes included (it has a default)
+    code, text = run(ASSET, "--check-pin", missing, "--min-game-bytes", "5")
+    check(code == 2 and "--check-pin takes no other option" in text,
+          f"--check-pin with --min-game-bytes: a usage error: exit {code}\n{text}")
 
 
 def test_repo_pin_if_present(root):

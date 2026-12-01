@@ -879,8 +879,77 @@ static void TestUnpackAssetToolZip() {
   CHECK(marker && marker->content_id == pin.content_id && marker->library_version == pin.library_version);
 }
 
+// tests/host/fixtures/doa2u_entry_names.txt: the table tools/doa2u_asset.py's copy of the name rules is held to too
+// (test_release_tools.py test_asset_entry_names_table). A line: <verdict>\t<name>[\t<name>...], \xNN escapes in names;
+// the names share one seen set, all but the last must be accepted, the last gets <verdict> ("ok" = accepted).
+static std::string UnescapeHex(const std::string& s) {
+  std::string out;
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == char(92) && i + 3 < s.size() &&s[i + 1] == 'x') {
+      out.push_back(char(std::strtoul(s.substr(i + 2, 2).c_str(), nullptr, 16)));
+      i += 3;
+    } else {
+      out.push_back(s[i]);
+    }
+  }
+  return out;
+}
+static void TestEntryNamesTable() {
+  Row("entry_names_table");
+  fs::path here = fs::path(__FILE__);
+  if (here.is_relative()) here = fs::current_path() / here;
+  std::ifstream f(here.parent_path() / "fixtures" / "doa2u_entry_names.txt", std::ios::binary);
+  CHECK(f.good());
+  std::string line;
+  int lineno = 0, rows = 0;
+  std::set<std::string> verdicts;
+  while (std::getline(f, line)) {
+    ++lineno;
+    if (line.empty() || line[0] == '#') continue;
+    std::vector<std::string> fields;
+    for (size_t start = 0;;) {
+      const size_t tab = line.find('\t', start);
+      fields.push_back(line.substr(start, tab == std::string::npos ? std::string::npos : tab - start));
+      if (tab == std::string::npos) break;
+      start = tab + 1;
+    }
+    const std::string want = fields[0] == "ok" ? "" : fields[0];
+    verdicts.insert(want);
+    std::set<std::string> seen;
+    std::string got = "(no name)";
+    for (size_t i = 1; i < fields.size(); ++i) {
+      const std::string why = EntryProblem(UnescapeHex(fields[i]), 0, false, true, false, &seen);
+      got = why;
+      if (i + 1 < fields.size() && !why.empty()) {
+        got = "an earlier name refused: " + why;
+        break;
+      }
+    }
+    CHECK_EQ_STR("line " + std::to_string(lineno) + ": " + got, "line " + std::to_string(lineno) + ": " + want);
+    ++rows;
+  }
+  // the table is not vacuous: every name rule has a line, and so has an accepted name
+  CHECK(rows >= 60);
+  const std::set<std::string> every{"",
+                                    "a control character",
+                                    "a backslash",
+                                    "a colon",
+                                    "an absolute path",
+                                    "outside doa2u/",
+                                    "an empty name",
+                                    "a folder entry",
+                                    "an empty part",
+                                    "a . part",
+                                    "a .. part",
+                                    "a part ending in a dot or space",
+                                    "a reserved name",
+                                    "a duplicate name"};
+  CHECK(verdicts == every);
+}
+
 int main() {
   TestEntryProblemDirect();
+  TestEntryNamesTable();
   TestUnpackOk();
   TestUnpackOkWidePath();
   TestRefuseEachNameShape();
