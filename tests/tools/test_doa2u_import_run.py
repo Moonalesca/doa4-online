@@ -128,8 +128,10 @@ class Stop(Exception):
 
 class FakeConvert:
     """Stand-in for convert.convert (run_import's `convert_fn` seam). Contract, from convert.py: keyword arguments
-    engine_dir, cache_dir, game_dir, doa2u_dir, source_executable, expected, left_out, route (any other keyword is a
-    TypeError, as the real signature without the test-only ones); route must be 'editor' or 'pivot' (route_for
+    engine_dir, cache_dir, game_dir, doa2u_dir, source_executable, expected, left_out, route, alternate_assets (fix 2b
+    P6: recorded in `calls`; a value that is not a frozenset, as convert.load_alternate_assets returns, is a TypeError)
+    (any other keyword is a TypeError, as the real signature without the test-only ones); route must be 'editor' or
+    'pivot' (route_for
     refuses others; run_import always forces one); an asset twice in one call is refused (convert.py:446-447); each
     ok entry's `outputs` are files on disk under cache_dir (output_files: runtime/<target>.tpr, .cat, doa2u-*.bin);
     the report is written to <cache_dir>/conversion-report.json (convert.py:477-482). Bytes: `cats` / `tprs`
@@ -141,15 +143,17 @@ class FakeConvert:
         self.salt, self.stop, self.calls = salt, stop, []
 
     def __call__(self, recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_executable, expected=None,
-                 left_out=None, route=None):
+                 left_out=None, route=None, alternate_assets=None):
         if self.stop:
             raise Stop()
         if route not in split.ROUTES:
             raise ImportRefused("route=%r" % (route,), "is not 'editor' or 'pivot'")
+        if alternate_assets is not None and type(alternate_assets) is not frozenset:
+            raise TypeError("alternate_assets is a %s, not a frozenset" % type(alternate_assets).__name__)
         assets = [s["source"]["asset"] for s in recipes]
         self.calls.append(dict(route=route, assets=assets, cache=cache_dir, expected=expected,
                                source_executable=source_executable, engine_dir=engine_dir, game_dir=game_dir,
-                               doa2u_dir=doa2u_dir, left_out=left_out))
+                               doa2u_dir=doa2u_dir, left_out=left_out, alternate_assets=alternate_assets))
         cache = os.path.abspath(cache_dir)
         entries, seen = [], set()
         for s in recipes:
@@ -995,6 +999,43 @@ class RouteTests(RunCase):
         self.assertEqual(missing, sorted(split.editor_sources(split.load_table())))
         self.assertTrue(any(a.startswith("leo") for a in missing) and any(a.startswith("kas") for a in missing))
 
+    def test_importer_passes_list(self):
+        """Fix 2b P6: the importer loads the alternate-binding list once, with no path (the shipped file), and passes it
+        to BOTH convert calls (one recipe per route here, so both calls carry a recipe)."""
+        listed = frozenset({"tin01", "synthetic-only"})        # not the shipped list: the value is the loader's
+        fake = FakeConvert()
+        self.recipes = [ti.recipe("tin01", 1, "tin00"), ti.recipe("jan01", 2, "jan00")]
+        put(self.xbe, pivot_xbe({2: ti.LEON_PIVOTS}))
+        with mock.patch.object(convert, "load_alternate_assets", return_value=listed) as loader:
+            self.run_import(fake)
+        loader.assert_called_once_with()
+        self.assertEqual([(c["route"], c["assets"]) for c in fake.calls], [("editor", ["tin01"]), ("pivot", ["jan01"])])
+        self.assertEqual([c["alternate_assets"] for c in fake.calls], [listed, listed])
+        self.assertTrue(all(c["alternate_assets"] is listed for c in fake.calls))
+
+    def test_importer_bad_alternate_list_stops(self):
+        """Fix 2b P5: a list the loader refuses stops the import before any convert call; the refusal (the CLI's
+        `import refused:` line) and the failure report name the file; costumes/doa2u is not made."""
+        bad = os.path.join(ROOT, "tools", "doa2u_importer", "data", "alternate_assets.json")
+        refusal = ImportRefused(bad, "the alternate-binding list is format 2, not 1")
+        fake = FakeConvert()
+        with mock.patch.object(convert, "load_alternate_assets", side_effect=refusal):
+            text = self.refused(fake)
+        self.assertEqual(text, "%s: the alternate-binding list is format 2, not 1" % bad)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(self.fail_report(None)["refusal"], text)
+        self.assertFalse(os.path.exists(self.C))
+        err, fake2 = io.StringIO(), FakeConvert()      # the command line: the same exit as any refusal
+        with mock.patch.object(convert, "load_alternate_assets", side_effect=refusal), \
+                mock.patch.object(importer, "default_game_running", return_value=False), \
+                mock.patch.object(convert, "convert", fake2), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(self.out):
+            code = cli.main(["import", "--user-data", self.ud, "--engine", self.engine, "--game", self.game,
+                             "--doa2u", self.doa2u, "--cache", self.cache, "--expected", self.expected])
+        self.assertEqual(code, 1)
+        self.assertEqual(err.getvalue(), "import refused: %s\n" % text)
+        self.assertEqual(fake2.calls, [])
+
     def test_failed_and_skipped_listed_by_name(self):
         self.recipes = [ti.recipe("tin01", 1, "tin00"), ti.recipe("tin02", 1, "tin00", menu_costume=2),
                         ti.recipe("tin03", 1, "tin00", menu_costume=3), ti.recipe("tin04", 1, "tin00", menu_costume=4)]
@@ -1208,7 +1249,7 @@ CODES = r"(wrong-doa2u|doa4-files-differ|no-space|no-write|read-error|locked|oth
 GRAMMAR = [re.compile(p) for p in (r"@phase (checking|templates|converting|planning|writing|ready)\Z",
                                     r"@progress (\d+) (\d+)\Z", r"@result (ready|failed) (\S.*)\Z",
                                     r"@refused " + CODES + r" (\S.*)\Z")]
-VERSIONS = b'{"conversion_version": 1, "library_version": 2}\n'
+VERSIONS = b'{"conversion_version": 1, "library_version": 3}\n'   # fix 2b Task 4: the alternate binding's pins
 
 
 def at_lines(text):
@@ -1314,10 +1355,10 @@ class FromGameTests(FromGameCase):
 
     def test_from_game_writes_versions(self):
         with open(os.path.join(ROOT, "tools", "doa2u_importer", "data", "version.json"), encoding="utf-8") as f:
-            self.assertEqual(json.load(f), {"conversion_version": 1, "library_version": 2})
+            self.assertEqual(json.load(f), {"conversion_version": 1, "library_version": 3})
         report = self.run_fg()
         self.assertEqual(read(os.path.join(self.N, "doa2u-import.json")), VERSIONS)
-        self.assertEqual(report["versions"], {"conversion_version": 1, "library_version": 2})
+        self.assertEqual(report["versions"], {"conversion_version": 1, "library_version": 3})
         # B2: the versions file is written BEFORE M: a failed versions write leaves no M (the next start installs
         # nothing), and refuses no-write
         shutil.rmtree(self.ud)

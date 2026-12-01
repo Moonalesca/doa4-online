@@ -16,9 +16,13 @@
 // them (cases hooks_inert_without_packages and hooks_route_to_runtime_with_package).
 //
 // Six more REX_HOOK_RAW wrappers are not the patch's: the eye writer's exit (sub_8241D7F0, DOA2U phase 2 Task 9, after
-// the entry/exit wrappers, gated on doa2u::Active like them; tests/host/doa2u_runtime_host_test.cpp drives it), and
-// (Tasks 7 and 8) the select screen's decode for library format 2 outfits (sub_82525200, sub_82525848, sub_82526B78)
-// and the second list's resets (sub_825249A0, sub_82524D78), gated on doa2u_select::AnyOutfits.
+// the entry/exit wrappers, gated on doa2u::Active like them; tests/host/doa2u_runtime_host_test.cpp drives it), the
+// per-model swap lock around sub_823391D0 (fix 2b flicker, gated on doa2u::Active; doa4_doa2u_swap_lock.h; the host
+// test's swap_lock_* cases drive it), and (Tasks 7 and 8) the select screen's decode for library format 2 outfits
+// (sub_82525200, sub_82525848) and the second list's resets (sub_825249A0, sub_82524D78), gated on
+// doa2u_select::AnyOutfits. The costume lookup sub_82526B78 is not hooked here: its DOA2U half is the helper
+// doa4_doa2u_preview_lookup_args below, called by the one hook in doa4_suits_hooks.cpp. The fix 2b swap lock is also
+// held around the copy in sub_82338668's wrapper.
 
 #include <cstdint>
 #include <cstring>
@@ -31,7 +35,10 @@
 #include "doa2u_runtime.h"
 #include "doa4_doa2u_copies.h"
 #include "doa4_doa2u_select.h"
+#include "doa4_doa2u_swap_lock.h"
 #include "generated/default/dead_or_alive_4_init.h"
+
+namespace swap_lock = doa4::doa2u_swap_lock;
 
 // ---- entry/exit wrappers ----------------------------------------------------------------------------------------
 
@@ -102,10 +109,54 @@ REX_HOOK_RAW(sub_82337CB0) {
   doa4::doa2u_copy::CopyOf_sub_82337CB0(ctx, base);
 }
 
+// fix 2b flicker: per-model swap lock, progress.md R12. DOA4 Online's own (not the patch's). sub_823391D0(r3 = first
+// chain, r4 = count as s32, stride 112) saves each chain's +80..96, copies its alternate record (*(chain+100)) over them
+// around a writer call and restores them; two passes for one model run on different pool threads. The wrapper holds
+// the stripes of the chains' owners (+104) for the body, the count of the chains left on their alternate (the stuck
+// check) and the host test's after-check probe (a timed-out guard stands down: the body runs unlocked), then releases
+// them and Records (R13: no log I/O under the stripes). r3/r4 are read before the body; no register is written.
+REX_HOOK_RAW(sub_823391D0) {
+  if (!doa4::doa2u::Active()) return __imp__sub_823391D0(ctx, base);
+  const uint32_t first = ctx.r3.u32;
+  const int32_t count = ctx.r4.s32;
+  if (count <= 0 || count > 256) return __imp__sub_823391D0(ctx, base);
+  uint32_t owners[256];
+  for (int32_t i = 0; i < count; ++i) owners[i] = REX_LOAD_U32(first + 112 * uint32_t(i) + 104);
+  const bool enabled = swap_lock::Enabled();
+  std::optional<swap_lock::Guard> guard;
+  if (enabled) guard.emplace(swap_lock::StripesFor(owners, count), swap_lock::kTimeout);
+  __imp__sub_823391D0(ctx, base);
+  uint64_t stuck = 0, checked = 0;
+  for (int32_t i = 0; i < count; ++i) {
+    const uint32_t chain = first + 112 * uint32_t(i);
+    const uint32_t alt = REX_LOAD_U32(chain + 100);
+    if (alt == 0) continue;
+    ++checked;
+    stuck += swap_lock::StuckOnAlternate(alt, REX_LOAD_U32(chain + 80), REX_LOAD_U32(alt + 0)) ? 1 : 0;
+  }
+  swap_lock::RunAfterCheckProbe(stuck, checked);  // host test only (null in the game), still under the guard
+  // The guard is released here, after the stuck check and the probe, before Record.
+  const bool contended = enabled && guard->contended();
+  const bool timed_out = enabled && !guard->locked();
+  guard.reset();
+  swap_lock::Record(contended, timed_out, stuck, checked);
+}
+
 // Source chain step, reset.
+// fix 2b flicker: per-model swap lock, progress.md R12 (R13). The chain (r3)'s owner (+104) is read before the copy,
+// which runs under the owner's stripe (the copy swaps the alternate record as sub_823391D0 does). The stripe is released
+// after the copy, then RecordReset counts the call (also with the switch off). No stuck check, no Record.
 REX_HOOK_RAW(sub_82338668) {
   if (!doa4::doa2u::Active()) return __imp__sub_82338668(ctx, base);
+  const uint32_t owner = REX_LOAD_U32(ctx.r3.u32 + 104);
+  const bool enabled = swap_lock::Enabled();
+  std::optional<swap_lock::Guard> guard;
+  if (enabled) guard.emplace(swap_lock::StripesFor(&owner, 1), swap_lock::kTimeout);
   doa4::doa2u_copy::CopyOf_sub_82338668(ctx, base);
+  const bool contended = enabled && guard->contended();
+  const bool timed_out = enabled && !guard->locked();
+  guard.reset();
+  swap_lock::RecordReset(contended, timed_out);
 }
 
 // Source chain step.

@@ -38,6 +38,10 @@ ChainConstraint constraint(uint8_t* base,uint32_t address,uint32_t world,uint32_
   return result;
 }
 }
+bool HeadChainOutputSupported(uint16_t pattern_tag,uint16_t object,uint32_t main_normal,[[maybe_unused]] uint32_t alternate) {
+  // DOA4's sub_823391D0 applies the alternate after the step; the hook never reads it (fix 2b, D4).
+  return pattern_tag==0xfffe && object<256 && main_normal==0;
+}
 NativeHeadChain EvaluateNativeHeadChain(PPCContext& ctx,uint8_t* base,uint32_t descriptor,bool reset) {
   NativeHeadChain out{};out.descriptor=descriptor;out.reset=reset;
   out.owner=REX_LOAD_U32(descriptor+0x68);out.resource_index=REX_LOAD_U32(descriptor+0x6c);
@@ -46,9 +50,9 @@ NativeHeadChain EvaluateNativeHeadChain(PPCContext& ctx,uint8_t* base,uint32_t d
   require(count>0 && count<=32 && out.bone<=1 && REX_LOAD_U8(descriptor+2)==1 &&
       REX_LOAD_U32(descriptor+0x44)==0 && out.owner && out.resource_index<2 && binding && body,
       "unsupported source head-chain descriptor");
-  require(REX_LOAD_U16(binding)==0xfffe && REX_LOAD_U16(binding+2)<256 &&
-      REX_LOAD_U32(descriptor+0x60)==0 && REX_LOAD_U32(descriptor+0x64)==0,
-      "source head chain requires direct head output without extra normal/alternate programs");
+  require(HeadChainOutputSupported(REX_LOAD_U16(binding),REX_LOAD_U16(binding+2),
+      REX_LOAD_U32(descriptor+0x60),REX_LOAD_U32(descriptor+0x64)),
+      "source head chain requires direct head output without an extra normal program");
   const auto world=REX_LOAD_U32(out.owner+0x38700),inverse=REX_LOAD_U32(out.owner+0x38704);
   require(world && inverse,"source head-chain physical banks missing");
   out.world=matrix(base,world+out.bone*64);out.inverse=matrix(base,inverse+out.bone*64);

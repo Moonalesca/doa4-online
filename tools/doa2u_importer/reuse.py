@@ -10,7 +10,8 @@ inputs:
   - input_pins: {"xbe", "default.xex", "chrone.afs", "chrtwo.afs", "chrthree.afs", "datadvd.afs", "datahdd.afs",
     "datahdd2.afs"}: {"size", "sha256"}, each file hashed once per run (input_pins(), called once by the importer);
   - command_hash: the SHA-256 of the script the route's command runs (the editor route's _internal/worker.py is a
-    bootstrap into engine.zip, which engine_hashes covers; the pivot route's is our pivot_worker.py).
+    bootstrap into engine.zip, which engine_hashes covers; the pivot route's is our pivot_worker.py); for an asset on
+    data/alternate_assets.json, alternate_command_hash(<that hash>), which also covers alt_worker.py (fix 2b P6).
 Store(root) keeps one folder per key, <root>/<key>/ (the import's root is <ud>/costumes_work/doa2u-reuse/), holding
 copies of the outputs at their relative paths (runtime/<target>.tpr, .cat, doa2u-*.bin) and entry.json with each
 output's SHA-256 and size plus the conversion's status, comparison, known-copy list and note. put() copies into a temp
@@ -151,6 +152,16 @@ def input_pins(xbe, game_dir, afs_folder):
 def command_hash(command):
     """The SHA-256 of the script a command prefix runs: its last element (python, -B[, -X ...], script)."""
     return _sha256(command[-1])
+
+
+def alternate_command_hash(base_hash, alt_worker=None):
+    """Fix 2b P6 (design D3): the command hash of a job whose asset is on data/alternate_assets.json, so its key covers
+    both scripts it runs: the SHA-256 hex of "alternate/1:<SHA-256 of alt_worker.py>:<base_hash>", base_hash = the job's
+    route's command_hash (never command_hash of the alternate prefix, which ends with the base word). alt_worker: the
+    script's path, default the importer's alt_worker.py beside this module (convert.ALT_WORKER)."""
+    if alt_worker is None:
+        alt_worker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "alt_worker.py")
+    return hashlib.sha256(("alternate/1:%s:%s" % (_sha256(alt_worker), base_hash)).encode("ascii")).hexdigest()
 
 
 def key(recipe, route, conversion_version, engine_hashes, input_pins, command_hash):

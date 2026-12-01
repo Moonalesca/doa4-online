@@ -17,6 +17,12 @@ classify(cat, facts, conv_vertices): a converted directory row is CUT when
   cannot be read ("an unreadable ...": past the end, a list without its end) counts as a reference. One exception
   (Task 2 ruling 3, lei24): another tag-3 row on the object that is itself a candidate (C1-C3 and D3 true) is not a
   reference, so a layer drawn by two rows is cut twice; a tag-3 row on it that is not a candidate still keeps.
+  (P7, fix 2b) A row with C1-C3 and D3 true is a candidate only if SOME chain whose alternate targets it has, in the
+  converted cat, record +0x60 = 0 or a block whose pattern object is not the row's converted object (alt_worker wrote
+  no binding that moves this layer); when every such chain's block names the row's object the row is simply clean (not
+  cut, not kept). D3-false rows stay kept "not an overlay" (D3 decides first). Chain pairing: the k-th source chain row
+  of facts["chains"] = the k-th tag-1 row of the converted directory, corroborated by count, bone and mode; a
+  disagreement, a missing k-th row or an unreadable block is UNMAPPED (_moves_layer).
 Mapping (B2 census.py:178-188): converted and source tag-3 rows are paired in order within the same (bone, mode),
 bone = record +3, mode = record +2. Only the converted cat's groups are paired: a source group with no converted row
 has nothing to classify (the kas12 shape: a source mode-4 row the conversion does not carry). A converted group on
@@ -174,12 +180,48 @@ def _references(d, cat, row, candidates=()):
     return found
 
 
+ALT_SLOT = 0x60   # converted chain record: the alternate binding's block offset (alt_worker.SLOT)
+
+
+def _moves_layer(d, ph, conv_chains, facts, chain, row):
+    """P7: True when the converted record paired with source chain row `chain` has its alternate written with the
+    layer row's converted object as the pattern object; False when +0x60 is 0 or the pattern object is another one.
+    Pairing: the k-th source chain row of facts["chains"] (tag-1 rows only, in directory order: a tag-254 row has none,
+    as costume_physics drops it, engine doa2u_chain_writer.py:29) is the k-th tag-1 row of the converted directory,
+    corroborated by count (+0), bone (+1) and mode (+3) equal (engine doa2u_import_package.py:119). Raises ValueError
+    "unmapped: ..." when the pairing fails or the block cannot be read. The block (alt_worker.add_alternates): +0x60
+    = the directory-relative offset of five '>I' words (pattern, offsets, mapping, 0, normal program); the pattern
+    word = the directory-relative offset of a '>hH' (tag, converted object) pair."""
+    k = next(i for i, ch in enumerate(facts["chains"]) if ch is chain)
+    name = "unmapped: source chain row %d (tag-1 ordinal %d, the alternate of row %d object %d)" % (
+        chain[0], k, row["index"], row["object"])
+    if k >= len(conv_chains):
+        raise ValueError("%s has no converted tag-1 row (%d in the converted cat)" % (name, len(conv_chains)))
+    r = conv_chains[k]
+    at = ph + r["offset"]
+    try:
+        count, bone, _anchor, mode = _field(d, at, ">4B", "chain record")
+        source = (chain[3], chain[1], chain[2])
+        if (count, bone, mode) != source:
+            raise ValueError("%s pairs with converted chain row %d: count, bone, mode %d, %d, %d (source), %d, %d, %d "
+                             "(converted)" % ((name, r["index"]) + source + (count, bone, mode)))
+        block = _field(d, at + ALT_SLOT, ">I", "alternate slot (+0x60)")[0]
+        if not block:
+            return False
+        pattern = _field(d, ph + block, ">5I", "alternate block (+0x60)")[0]
+        _tag, obj = _field(d, ph + pattern, ">hH", "alternate pattern")
+    except _Unreadable as e:
+        raise ValueError("%s: converted chain row %d's %s" % (name, r["index"], e))
+    return obj == row["object"]
+
+
 def classify(cat, facts, conv_vertices):
     """{"cut": [(row, object, source object)], "kept": [(row, object, source object, reason)]}, each sorted by row (see
     the module text). Raises ValueError starting "unmapped" when a bone-1 row cannot be paired with certainty."""
     d = bytes(cat)
     c = heads.read_cat(d)
     ph = c["directory"]
+    conv_chains = [r for r in c["rows"] if r["tag"] == 1]
     conv_groups, src_groups = {}, {}
     for r in c["rows"]:
         if r["tag"] == 3:                                                   # C1
@@ -212,6 +254,11 @@ def classify(cat, facts, conv_vertices):
             if not_overlay:                                                 # D3
                 kept.append(item + ("not an overlay: " + "; ".join(
                     "chain row %d (first binding %s)" % (ch[0], ch[4]) for ch in not_overlay),))
+                continue
+            # P7 (fix 2b): cut only if SOME chain whose alternate targets the layer leaves it unmoved in the converted
+            # cat (+0x60 = 0, or a block on another object); every such chain moving it -> clean (not cut, not kept,
+            # and not a candidate, so it is a reference for another tag-3 row on its object)
+            if all([_moves_layer(d, ph, conv_chains, facts, ch, r) for ch in alternates]):
                 continue
             candidates.append((r, item))
     # Task 2 ruling 3 (lei24): another tag-3 row that is itself a candidate (C1-C3 and D3 true) is not a reference; the
@@ -534,6 +581,25 @@ def report(facts_doc, store, expected, note, unmapped_to_kept=False):
     return table, refusals, _report_text(table, refusals, conversions)
 
 
+ALTERNATES_FORMAT = 1
+ALTERNATES_NOTE = ("DOA2U source assets with at least one chain that has an alternate (second) mesh binding (fix 2b, "
+                   "design D3): convert.py runs only these through alt_worker.py, with their own reuse key. Made by "
+                   "layer_census.py alternates --facts %s --out data/alternate_assets.json, from the source facts of "
+                   "layer_census.py facts (engine Python). Asset names only.")
+
+
+def alternate_assets(sources):
+    """Fix 2b P5: the sorted names of the source assets (a facts file's "sources") with at least one chain row whose
+    alt (row[5]) is not None. A source whose facts hold an error cannot be judged: ValueError naming it."""
+    out = []
+    for asset, src in sorted(sources.items()):
+        if "error" in src:
+            raise ValueError("%s: the source facts hold an error (%s); no list made" % (asset, src["error"]))
+        if any(row[5] is not None for row in src["chains"]):
+            out.append(asset)
+    return out
+
+
 def _report_text(table, refusals, conversions):
     lines = ["layer census report: %d conversions, %d assets with an entry, %d rows cut, %d rows kept, %d refusals"
              % (len(conversions), len(table["entries"]),
@@ -601,7 +667,19 @@ def main(argv=None):
     r.add_argument("--unmapped-to-kept", action="store_true",
                    help="an unmapped conversion keeps its bone-1 tag-3 rows (reason 'unmapped: ...') instead of "
                         "refusing")
+    al = sub.add_parser("alternates", help="standard library: data/alternate_assets.json from a facts file (fix 2b)")
+    al.add_argument("--facts", required=True, help="the facts file `facts` wrote")
+    al.add_argument("--out", required=True, help="data/alternate_assets.json")
     a = ap.parse_args(argv)
+    if a.cmd == "alternates":
+        with open(a.facts, encoding="utf-8") as fh:
+            sources = json.load(fh)["sources"]
+        assets = alternate_assets(sources)
+        write_table({"format": ALTERNATES_FORMAT, "note": ALTERNATES_NOTE % a.facts.replace(os.sep, "/"),
+                     "assets": assets}, a.out)
+        print("alternates: %d of %d source assets have a chain with an alternate binding -> %s"
+              % (len(assets), len(sources), a.out))
+        return 0
     with open(a.expected, encoding="utf-8") as fh:
         expected = json.load(fh)
     if a.cmd == "facts":

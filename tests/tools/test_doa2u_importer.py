@@ -11,7 +11,10 @@ Every fixture here is synthetic: no game file is read. Every refusal test assert
 Run: py -3 -I tests/tools/test_doa2u_importer.py   (writes only under per-test temporary folders)
 """
 import ast
+import contextlib
 import hashlib
+import importlib.machinery
+import io
 import json
 import os
 import random
@@ -21,6 +24,7 @@ import struct
 import sys
 import tempfile
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -1082,6 +1086,61 @@ class ConvertTests(TempCase):
         with self.assertRaisesRegex(ImportRefused, "needs pivot_command when worker_command is given"):
             self.run_convert([recipe("leo03", 8, "leo00")], cache_dir=os.path.join(self.tmp, "c_wc2"), route="pivot")
 
+    def test_listed_job_command(self):
+        """Fix 2b P6: with alternate_command given, a listed editor job runs alternate_command(python, worker_py,
+        "editor"), a listed pivot job (..., "pivot"); both keep route editor / pivot; unlisted jobs run their route's
+        command. With no command given (production), a listed job runs default_alternate_command = [python, -B,
+        ALT_WORKER, --alt-base, <route>]. A caller's worker_command without alternate_command keeps its own command for a
+        listed job (a fake has no alternate mode)."""
+        def marker(name):
+            return lambda python, worker_py: [sys.executable, "-B", "-X", "d2u_route=" + name, FAKE_WORKER]
+        bases = []
+
+        def alt(python, worker_py, base):
+            bases.append((os.path.normcase(python), os.path.normcase(worker_py), base))
+            return [sys.executable, "-B", "-X", "d2u_alt=" + base, FAKE_WORKER]
+
+        def ran():
+            return {r["asset"]: [a for a in r["orig_argv"] if a.startswith("d2u_")] for r in self.recs()}
+        recs = [recipe("kas04", 5, "kas01"), recipe("leo03", 8, "leo00"), recipe("gen04", 6, "gen00"),
+                recipe("hit00", 13, "hit00")]
+        listed = frozenset({"kas04", "leo03"})
+        want_routes = {"kas04": "editor", "leo03": "pivot", "gen04": "pivot", "hit00": "editor"}
+        rep = self.run_convert(recs, worker_command=marker("editor"), pivot_command=marker("pivot"),
+                               alternate_command=alt, alternate_assets=listed)
+        self.assertEqual(ran(), {"kas04": ["d2u_alt=editor"], "leo03": ["d2u_alt=pivot"], "gen04": ["d2u_route=pivot"],
+                                 "hit00": ["d2u_route=editor"]})
+        self.assertEqual({e["asset"]: e["route"] for e in rep["recipes"]}, want_routes)
+        self.assertEqual({e["asset"]: e["status"] for e in rep["recipes"]}, dict.fromkeys(want_routes, "ok"))
+        internal = os.path.join(os.path.abspath(self.engine), "_internal")
+        python, worker_py = (os.path.normcase(os.path.join(internal, *p)) for p in (("python", "python.exe"),
+                                                                                    ("worker.py",)))
+        self.assertEqual(sorted(set(bases)), [(python, worker_py, "editor"), (python, worker_py, "pivot")])
+        # production: neither command given; the default alternate command, shape pinned here
+        alt_py = os.path.join(ROOT, "tools", "doa2u_importer", "alt_worker.py")
+        self.assertEqual(self.cv.ALT_WORKER, alt_py)
+        for base in ("editor", "pivot"):
+            self.assertEqual(self.cv.default_alternate_command(self.python, self.worker_py, base),
+                             [self.python, "-B", alt_py, "--alt-base", base])
+        shutil.rmtree(self.records)
+        os.makedirs(self.records)
+        args = dict(engine_dir=self.engine, game_dir=self.game, doa2u_dir=self.doa2u, source_executable=self.xbe,
+                    env=self.env, doa4_pins=self.pins, timeout=60)
+        with mock.patch.object(self.cv, "default_worker_command", marker("editor")), \
+                mock.patch.object(self.cv, "default_pivot_command", marker("pivot")), \
+                mock.patch.object(self.cv, "default_alternate_command", alt):
+            rep = self.cv.convert(recs, cache_dir=os.path.join(self.tmp, "c_default"), alternate_assets=listed, **args)
+        self.assertEqual(ran(), {"kas04": ["d2u_alt=editor"], "leo03": ["d2u_alt=pivot"], "gen04": ["d2u_route=pivot"],
+                                 "hit00": ["d2u_route=editor"]})
+        self.assertEqual({e["asset"]: e["route"] for e in rep["recipes"]}, want_routes)
+        # a caller's worker_command alone: the listed job runs it (no marker), route editor
+        shutil.rmtree(self.records)
+        os.makedirs(self.records)
+        rep = self.run_convert([recipe("kas04", 5, "kas01")], cache_dir=os.path.join(self.tmp, "c_wc_alt"),
+                               alternate_assets=frozenset({"kas04"}))
+        self.assertEqual((ran(), self.entry(rep, "kas04")["route"]), ({"kas04": []}, "editor"))
+        self.assertEqual([r["argv"][1:2] for r in self.recs("kas04")], [["--build"]])
+
     def test_two_at_most(self):
         recs = [recipe("kas%02d" % i, 5, "kas01") for i in range(5)]
         self.assertTrue(len(recs) == 5 > 2)
@@ -1419,15 +1478,27 @@ def build_cat(binds, rows, twist=True, mpv=None):
         rel = rec_base + len(records)
         kind = row[0]
         if kind == "chain":
-            # ('chain', bone[, moved object[, a float at +4]]): +0x4c points at a '>hH' (-2 = direct, object) pair at
-            # +0x44 when a moved object is given, else 0 (engine doa2u_chain_writer.py:76).
-            rec = bytearray(0x50)
-            rec[0], rec[1] = 4, row[1]
+            # ('chain', bone[, moved object[, a float at +4[, count, mode[, alternate object]]]]): +0x4c points at a
+            # '>hH' (-2 = direct, object) pair at +0x44 when a moved object is given, else 0 (engine
+            # doa2u_chain_writer.py:76). Without count and mode: a 0x50 record, count 4, mode byte 0 (the heads tests'
+            # offsets). With them (fix 2b Task 4, P7): the converted record's full 0x64 bytes, count at +0, mode at +3
+            # (as doa2u_import_package.py:119 reads them), +0x60 = 0; with an alternate object too, +0x60 points at a
+            # five-word block (pattern, offsets, mapping, 0, normal program; alt_worker.add_alternates) after the
+            # record whose pattern word points at a '>hH' (-2, alternate object) pair; the other four words are 0.
+            full = len(row) > 4
+            rec = bytearray(0x64 if full else 0x50)
+            rec[0], rec[1] = (row[4] if full else 4), row[1]
+            if full:
+                rec[3] = row[5]
             struct.pack_into(">f", rec, 4, row[3] if len(row) > 3 else 0.5)
             moved = row[2] if len(row) > 2 else None
             if moved is not None:
                 struct.pack_into(">hH", rec, 0x44, -2, moved)
             struct.pack_into(">II", rec, 0x48, rel + 0x40, rel + 0x44 if moved is not None else 0)
+            alt = row[6] if len(row) > 6 else None
+            if alt is not None:
+                struct.pack_into(">I", rec, 0x60, rel + 0x64)
+                rec += struct.pack(">5I", rel + 0x78, 0, 0, 0, 0) + struct.pack(">hH", -2, alt)
             tag = 1
         elif kind == "rigid":
             # ('rigid', object, bone[, draw mode]): mode 2 unless given (fix 2 Task 1: the layer census pairs per mode)
@@ -2845,10 +2916,10 @@ class LayerCutPlanTests(TempCase):
         t = split.load_layer_cuts()
         self.assertEqual(t, raw)
         self.assertIs(split.check_layer_cuts(t), t)
-        self.assertEqual(t["entries"]["kas40"]["editor"]["objects"], [31])
-        self.assertEqual(t["entries"]["kas40"]["editor"]["rows"], [6])
-        lei = t["entries"]["lei24"]["editor"]
-        self.assertEqual((len(lei["rows"]), len(set(lei["objects"]))), (2, 1))   # two rows on one object
+        # fix 2b Task 4: the table shipped with the alternate binding cuts nothing (fix 2's kas40 / lei24 entries are
+        # gone: their layers are moved now); what the loader reads is the empty entries and the zac kept rows
+        self.assertEqual(t["entries"], {})
+        self.assertEqual(sorted({k["asset"] for k in t["kept"]}), ["zac01", "zac05"])
         self.assertIn("note", t)
         self.assertTrue(t["kept"])
 
@@ -3149,6 +3220,127 @@ class RefusalCodeTests(TempCase):
         self.assertEqual(code, "no-write")
 
 
+# ------------------------------------------- fix 2b Task 4 (ruling R25): census.chain_content keys word 24 on its block
+class CensusAlternateSlotTests(unittest.TestCase):
+    """census.chain_content on a chain record whose word 24 (+0x60) points at an alternate block (alt_worker
+    add_alternates / write_binding): the key is the block's content made relative, never the offset. The block sits in
+    a LATER directory row (as in the converted cats, where alt_worker appends it at the end of the physics block), so
+    the word points outside the chain row's own span."""
+
+    @staticmethod
+    def block(rel, obj, offsets, lead=0, mapping=(4, 9, 0xFFFFFFFF), normal=True, seed=1.5):
+        """A raw row (at directory-relative `rel`) holding `lead` zero bytes, then the regions alt_worker appends, each
+        16-aligned from the row start: pattern (-2, obj), offsets (rows of '>4f' + a 999 sentinel), mapping, an
+        optional normal program ('>2H5I' header -> positions, seeds, faces, destinations), then the five-word block.
+        Returns (bytes, the block's directory-relative offset)."""
+        out = bytearray(lead)
+
+        def put(raw):
+            while len(out) % 16:
+                out.append(0)
+            at = rel + len(out)
+            out.extend(raw)
+            return at
+        p = put(struct.pack(">hH", -2, obj))
+        o = put(b"".join(struct.pack(">4f", *v, 0.0) for v in offsets) + struct.pack(">4f", 999.0, 0.0, 0.0, 0.0))
+        m = put(struct.pack(">%dI" % len(mapping), *mapping))
+        n = 0
+        if normal:
+            n = put(struct.pack(">2H5I", 2, 0, 0, 0, 0, 0, 0))
+            hdr = n - rel
+            pos = put(struct.pack(">2I", 3, 5))
+            seeds = put(struct.pack(">H2x3f4x", 0, seed, 0.25, -0.5) + bytes((0xFF, 0xFF, 0, 0)))
+            faces = put(struct.pack(">5I", 1, 0, 0, 1, 2) + bytes(4))
+            dests = put(struct.pack(">2I", 1, 7))
+            struct.pack_into(">4I", out, hdr + 4, pos, seeds, faces, dests)
+        w = put(struct.pack(">5I", p, o, m, 0, n))
+        return bytes(out), w
+
+    def content(self, obj=31, offsets=((1.0, 2.0, 3.0), (0.5, 0.25, 0.125)), lead=0, word=None, **kw):
+        """chain_content of row 0 = a full chain record (count 6, mode 1) whose word 24 points at row 1's block."""
+        made = {}
+
+        def raw(rel):
+            data, made["w"] = self.block(rel, obj, offsets, lead=lead, **kw)
+            return data
+        data = bytearray(build_cat([(1, 0, 0)], [("chain", 1, 0, 0.5, 6, 1), ("raw", 2, raw)]))
+        ph = struct.unpack_from(">I", data, 8)[0]
+        at = ph + struct.unpack_from(">I", data, ph + 4)[0]
+        struct.pack_into(">I", data, at + 0x60, made["w"] if word is None else word(len(data) - ph))
+        cat = heads.read_cat(bytes(data))
+        row = cat["rows"][0]
+        if word is None:   # the fixture's precondition: the word points outside the chain row's own span
+            self.assertFalse(row["offset"] <= made["w"] < row["end"])
+        return census.chain_content(bytes(data), ph, row)
+
+    @staticmethod
+    def item(c):
+        return {"tag": "chain1", "shape": c[0], "floats": c[1]}
+
+    def same(self, a, b):
+        return census.equal(self.item(a), self.item(b))
+
+    def test_alt_block_at_other_offsets_same_key(self):
+        a, b = self.content(), self.content(lead=48, obj=32)       # another offset AND another converted object
+        self.assertNotEqual(a[0][25], ("x", 0))
+        self.assertTrue(self.same(a, b))
+        self.assertEqual(a, b)
+        # without a normal program too
+        self.assertTrue(self.same(self.content(normal=False), self.content(normal=False, lead=16)))
+
+    def test_alt_block_float_beyond_eps_differs(self):
+        a = self.content()
+        b = self.content(offsets=((1.0, 2.0, 3.001), (0.5, 0.25, 0.125)))
+        self.assertEqual(a[0], b[0])                                 # same structure: the float decides
+        self.assertFalse(self.same(a, b))
+        self.assertFalse(self.same(a, self.content(seed=1.501)))    # a normal-program float counts too
+        self.assertFalse(self.same(a, self.content(mapping=(4, 11, 0xFFFFFFFF))))   # a mapping word is exact
+        self.assertFalse(self.same(a, self.content(normal=False)))
+
+    def test_alt_block_float_within_eps_same_key(self):
+        a = self.content()
+        b = self.content(offsets=((1.0, 2.0, 3.00001), (0.5, 0.25, 0.125)), lead=32)
+        self.assertNotEqual(a[1], b[1])                              # precondition: the floats do differ
+        self.assertLess(census._dist(a[1], b[1]), census.EPS)
+        self.assertTrue(self.same(a, b))
+
+    def test_word24_zero_key_unchanged(self):
+        # BASE (6fb6e6f..0c15c16) chain_content of this record, pinned before the change: a cat without alternates
+        # keys byte-identically
+        data = build_cat([(1, 0, 0)], [("chain", 1, 0, 0.5, 6, 1), ("grid",)])
+        cat = heads.read_cat(data)
+        got = census.chain_content(data, cat["directory"], cat["rows"][0])
+        self.assertEqual(got[0][25], ("x", 0))
+        self.assertEqual(hashlib.sha256(repr(got).encode()).hexdigest(),
+                         "d5aa6117a742872673fb8d36af3cc5bd40d5cf70fcf14cd22dc7a249c837708f")
+
+    def test_alt_block_unreadable_refused(self):
+        with self.assertRaisesRegex(ValueError, r"^alternate block at 0x[0-9a-f]+ \(\+0x60\): past the end"):
+            self.content(word=lambda n: n - 8)
+        with self.assertRaisesRegex(ValueError, r"\(\+0x60\): header .* out of order"):
+            self.content(word=lambda n: 0x40)                        # inside the chain record: not a block header
+        with self.assertRaisesRegex(ValueError, r"normal program pointer"):
+            self.bad_normal()
+
+    def bad_normal(self):
+        """A block whose normal-program header points outside [n, w)."""
+        made = {}
+
+        def raw(rel):
+            data, made["w"] = self.block(rel, 31, ((1.0, 2.0, 3.0),))
+            data = bytearray(data)
+            p, o, m, z, n = struct.unpack_from(">5I", data, made["w"] - rel)
+            struct.pack_into(">I", data, n - rel + 4, 0x10)          # positions pointer -> before the program
+            made["rel"] = rel
+            return bytes(data)
+        data = bytearray(build_cat([(1, 0, 0)], [("chain", 1, 0, 0.5, 6, 1), ("raw", 2, raw)]))
+        ph = struct.unpack_from(">I", data, 8)[0]
+        at = ph + struct.unpack_from(">I", data, ph + 4)[0]
+        struct.pack_into(">I", data, at + 0x60, made["w"])
+        cat = heads.read_cat(bytes(data))
+        return census.chain_content(bytes(data), ph, cat["rows"][0])
+
+
 # ---------------------------------------------------- fix 2 (hair layer) Task 1: the layer census (layer_census.py)
 def _sha256_of(data):
     return hashlib.sha256(data).hexdigest()
@@ -3159,9 +3351,11 @@ class LayerCensusTests(TempCase):
     on bone 1 moving object 60, 1 = rigid object 31 on bone 1, mode 2]; source facts: tag-3 row 14 = object 28, mode 2,
     bone 1; chain row 7 bound first to [-2, 0] (object 0 is in the draw bank) and second (the alternate) to [-2, 28];
     120 vertices on both sides. Every other fixture differs from it in ONE property, so each condition has the input
-    that turns it off (T2)."""
+    that turns it off (T2). Fix 2b Task 4 (P7): the converted chain row carries the source chain's count 6 and mode 1
+    (the pairing's corroboration) and a zero +0x60 (no alternate written), so the CUT fixture is still a cut."""
 
-    ROWS = [("chain", 1, 60), ("rigid", 31, 1)]
+    CHAIN = ("chain", 1, 60, 0.5, 6, 1)         # bone 1, moves 60, count 6, mode 1, +0x60 = 0
+    ROWS = [CHAIN, ("rigid", 31, 1)]
     BINDS = [(1, 0, 0)]
     NONE = {"cut": [], "kept": []}
     CUT = {"cut": [(1, 31, 28)], "kept": []}
@@ -3198,7 +3392,7 @@ class LayerCensusTests(TempCase):
         # C1 off: the bone-1 row is a knock-off row. The source's tag-3 row sits in group (bone 1, mode 0), the mode
         # byte a knock-off record holds at +2, so a classifier that paired knock-off rows like tag-3 rows would cut it.
         # A source group with no converted row is not a refusal (the kas12 shape below has one).
-        self.assertEqual(self.classify(rows=[("chain", 1, 60), ("knock", 31, 1)], tag3=[[14, 28, 0, 1]]), self.NONE)
+        self.assertEqual(self.classify(rows=[self.CHAIN, ("knock", 31, 1)], tag3=[[14, 28, 0, 1]]), self.NONE)
 
     def test_layer_not_alternate(self):
         # C2 off: no second binding; a second binding of another kind (a rigid list, kind >= 0); one on another object
@@ -3208,7 +3402,7 @@ class LayerCensusTests(TempCase):
 
     def test_layer_bone0(self):
         # C3 off: the rigid row (and its source row) on bone 0
-        rows, tag3 = [("chain", 1, 60), ("rigid", 31, 0)], [[14, 28, 2, 0]]
+        rows, tag3 = [self.CHAIN, ("rigid", 31, 0)], [[14, 28, 2, 0]]
         self.assertEqual(self.classify(rows=rows, tag3=tag3), self.NONE)
         # off bone 1 the vertex counts are not read (R1: only rows C1 + C3 let through need them)
         self.assertEqual(self.classify(rows=rows, tag3=tag3, conv={}, vertices={}), self.NONE)
@@ -3247,7 +3441,7 @@ class LayerCensusTests(TempCase):
         self.assertEqual(self.classify(tag3=tag3, vertices={"27": 120, "28": 120}), self.CUT)
         # both converted, the mode-2 row first: pairing in order on the bone alone would give 31 the mode-4 row (27)
         # and 30 the layer (28), so it would cut row 2 instead of row 1
-        rows = [("chain", 1, 60), ("rigid", 31, 1, 2), ("rigid", 30, 1, 4)]
+        rows = [self.CHAIN, ("rigid", 31, 1, 2), ("rigid", 30, 1, 4)]
         self.assertEqual(self.classify(rows=rows, tag3=tag3, vertices={"27": 120, "28": 120}, conv={31: 120, 30: 120}),
                          self.CUT)
 
@@ -3352,9 +3546,10 @@ class LayerCensusTests(TempCase):
         why = "referenced by an unread tag-6 row (directory row %d)"
         self.assertEqual(self.classify(rows=self.ROWS + [("raw", 6, bytes(8))]),
                          {"cut": [], "kept": [(1, 31, 28, why % 2)]})
+        # the tag-6 row follows THREE_ROWS' six rows (P7 added chains 8 and 9 at rows 4 and 5): directory row 6
         cat = build_cat(self.BINDS, self.THREE_ROWS + [("raw", 6, bytes(8))])
         self.assertEqual(self.lc.classify(cat, self.THREE_FACTS, {31: 120, 33: 120, 35: 120}),
-                         {"cut": [], "kept": [(1, 31, 28, why % 4), (2, 33, 29, why % 4), (3, 35, 30, why % 4)]})
+                         {"cut": [], "kept": [(1, 31, 28, why % 6), (2, 33, 29, why % 6), (3, 35, 30, why % 6)]})
 
     def test_layer_unreadable_field_kept(self):
         # fail closed: a field the census cannot read (past the end of the data, a list without its end) keeps the
@@ -3386,8 +3581,120 @@ class LayerCensusTests(TempCase):
         kept(build_cat(self.BINDS, self.ROWS + [("raw", 12, frames)]), "tag-12 row 2 (+64 frame list) past the end")
         kept(build_cat(self.BINDS, self.ROWS + [("raw", 8, rec(8, (2, ">H", 5)))]), "tag-8 row 2 (+26) past the end")
 
+    # ---- fix 2b Task 4, P7: a chain whose alternate was written moves the layer, so the layer is not cut
+    @staticmethod
+    def written(alt, count=6, bone=1, mode=1, moved=60):
+        """A converted chain row: count, bone, mode, moving `moved`, its +0x60 pointing at a block whose pattern object is
+        `alt` (None: +0x60 = 0)."""
+        return ("chain", bone, moved, 0.5, count, mode, alt)
+
+    def slots(self, cat):
+        """[(+0x60 word, the block's pattern object or None)] of each tag-1 row in directory order, read from the bytes
+        (the fixture's precondition, independent of layer_census)."""
+        ph, out, i = struct.unpack_from(">I", cat, 8)[0], [], 0
+        while cat[ph + 8 * i] != 255:
+            if cat[ph + 8 * i] == 1:
+                at = ph + struct.unpack_from(">I", cat, ph + 8 * i + 4)[0]
+                word = struct.unpack_from(">I", cat, at + 0x60)[0]
+                pattern = struct.unpack_from(">I", cat, ph + word)[0] if word else None
+                out.append((word, struct.unpack_from(">hH", cat, ph + pattern)[1] if word else None))
+            i += 1
+        return out
+
+    def test_layer_alternate_written_not_cut(self):
+        # the CUT fixture with the chain's alternate written at +0x60, its pattern object the layer's converted object 31
+        rows = [self.written(31), ("rigid", 31, 1)]
+        cat = build_cat(self.BINDS, rows)
+        self.assertEqual([obj for _word, obj in self.slots(cat)], [31])            # precondition: the block is there
+        self.assertEqual(self.lc.classify(cat, self.facts(), {31: 120}), self.NONE)  # not cut, not kept: clean
+        # the layer drawn twice (lei24's shape) with the alternate written: neither row is cut
+        twice = rows + [("rigid", 31, 1)]
+        self.assertEqual(self.classify(rows=twice, tag3=[[8, 28, 2, 1], [13, 28, 2, 1]]), self.NONE)
+
+    def test_layer_alternate_missing_cut(self):
+        # +0x60 = 0 on a full (0x64) record whose count, bone and mode corroborate the pairing: cut as before P7
+        cat = build_cat(self.BINDS, self.ROWS)
+        self.assertEqual(self.slots(cat), [(0, None)])                              # precondition
+        self.assertEqual(self.lc.classify(cat, self.facts(), {31: 120}), self.CUT)
+
+    def test_layer_alternate_wrong_object_cut(self):
+        # a block is written but its pattern object is another mesh (32, a converted object of its own): it moves
+        # nothing visible of the layer (T2.7), so the layer is cut
+        cat = build_cat(self.BINDS, [self.written(32), ("rigid", 31, 1)])
+        self.assertEqual([obj for _word, obj in self.slots(cat)], [32])             # precondition
+        self.assertEqual(self.lc.classify(cat, self.facts(), {31: 120}), self.CUT)
+
+    def test_layer_two_chains_one_missing_cut(self):
+        # the layer 28 is the alternate of chains 7 and 9; one has a block on 31, the other none: SOME chain leaves it
+        # stiff, so it is cut (both orders, so neither "the first chain decides" nor "the last" passes)
+        two = [[7, 1, 1, 6, [-2, 0], [-2, 28], 2], [9, 1, 1, 6, [-2, 0], [-2, 28], 2]]
+        for first, second in ((31, None), (None, 31)):
+            rows = [self.written(first), self.written(second), ("rigid", 31, 1)]
+            self.assertEqual(self.classify(rows=rows, chains=two), {"cut": [(2, 31, 28)], "kept": []},
+                             (first, second))
+        # control: both written -> clean
+        self.assertEqual(self.classify(rows=[self.written(31), self.written(31), ("rigid", 31, 1)], chains=two),
+                         self.NONE)
+
+    def test_layer_pairing_skips_tag254(self):
+        # source directory: 0 = a tag-254 row (no facts row: costume_physics drops it, doa2u_chain_writer.py:29),
+        # 1 = chain A (count 6, its alternate the layer 28), 2 = chain B (count 5, no alternate), 14 = the layer.
+        # converted: 0 = chain A (count 6, block on 31), 1 = chain B (count 5, +0x60 = 0), 2 = the layer.
+        # Paired by tag-1 ordinal A -> converted row 0: written, so clean. Paired by directory index A (1) -> converted
+        # row 1 = chain B, whose count 5 is not A's 6.
+        chains = [[1, 1, 1, 6, [-2, 0], [-2, 28], 2], [2, 1, 1, 5, [-2, 0], None, 1]]
+        rows = [self.written(31), self.written(None, count=5), ("rigid", 31, 1)]
+        self.assertEqual(self.classify(rows=rows, chains=chains), self.NONE)
+        # control: chain A's block missing -> cut (the pairing reached the right record and read it)
+        rows = [self.written(None), self.written(31, count=5), ("rigid", 31, 1)]
+        self.assertEqual(self.classify(rows=rows, chains=chains), {"cut": [(2, 31, 28)], "kept": []})
+
+    def test_layer_chain_pairing_corroborated(self):
+        # the converted record paired with source chain 7 (count 6, bone 1, mode 1) must hold the same count (+0),
+        # bone (+1) and mode (+3), as doa2u_import_package.py:119 asserts; one field off -> unmapped, each on its own
+        base = ("unmapped: source chain row 7 (tag-1 ordinal 0, the alternate of row 1 object 31) pairs with converted "
+                "chain row 0: count, bone, mode 6, 1, 1 (source), %s (converted)")
+        for kw, got in (({"count": 5}, "5, 1, 1"), ({"bone": 2}, "6, 2, 1"), ({"mode": 3}, "6, 1, 3")):
+            for alt in (31, None):     # whether or not a block is written
+                self.assertEqual(self.unmapped(rows=[self.written(alt, **kw), ("rigid", 31, 1)]), base % got,
+                                 (kw, alt))
+        # no k-th converted tag-1 row at all: the source's second chain has nothing to pair with
+        two = [[7, 1, 1, 6, [-2, 0], None, 1], [9, 1, 1, 6, [-2, 0], [-2, 28], 2]]
+        self.assertEqual(self.unmapped(chains=two),
+                         "unmapped: source chain row 9 (tag-1 ordinal 1, the alternate of row 1 object 31) has no "
+                         "converted tag-1 row (1 in the converted cat)")
+
+    def test_layer_alternate_block_unreadable_unmapped(self):
+        # +0x60 points past the data, or at a block whose pattern pointer does: the census cannot tell whether the
+        # layer moves, so the pair is refused (unmapped), never guessed
+        def poked(word_at_slot=None, pattern=None):
+            cat = bytearray(build_cat(self.BINDS, [self.written(31), ("rigid", 31, 1)]))
+            ph = struct.unpack_from(">I", cat, 8)[0]
+            at = ph + struct.unpack_from(">I", cat, ph + 4)[0]
+            if word_at_slot is not None:
+                struct.pack_into(">I", cat, at + 0x60, word_at_slot(len(cat) - ph))
+            if pattern is not None:
+                struct.pack_into(">I", cat, ph + struct.unpack_from(">I", cat, at + 0x60)[0], pattern(len(cat) - ph))
+            return bytes(cat)
+        why = "unmapped: source chain row 7 (tag-1 ordinal 0, the alternate of row 1 object 31): converted chain row 0's "
+        for cat, what in ((poked(word_at_slot=lambda n: n - 8), "alternate block (+0x60) past the end"),
+                          (poked(pattern=lambda n: n - 2), "alternate pattern past the end")):
+            with self.assertRaises(ValueError) as cm:
+                self.lc.classify(cat, self.facts(), {31: 120})
+            self.assertEqual(str(cm.exception), why + what)
+
+    def test_layer_alternate_written_not_overlay_kept(self):
+        # the zac shape (D3 false: the first binding is the layer itself) with a block written on 31: D3 decides
+        # first, so the row stays kept "not an overlay" exactly as before P7
+        self.assertEqual(self.classify(rows=[self.written(31), ("rigid", 31, 1)],
+                                       chains=[[7, 1, 1, 6, [-2, 28], [-2, 28], 2]]),
+                         {"cut": [], "kept": [(1, 31, 28, "not an overlay: chain row 7 (first binding [-2, 28])")]})
+
     # ---- build_table / write_table
-    THREE_ROWS = [("chain", 1, 60), ("rigid", 31, 1, 2), ("rigid", 33, 1, 4), ("rigid", 35, 1, 2)]
+    # chains 8 and 9 of THREE_FACTS are the 2nd and 3rd converted tag-1 rows (P7's ordinal pairing), directory rows 4
+    # and 5, placed after the rigid rows so those keep directory indices 1-3 (they name no object: no reference)
+    THREE_ROWS = [CHAIN, ("rigid", 31, 1, 2), ("rigid", 33, 1, 4), ("rigid", 35, 1, 2),
+                  ("chain", 1, None, 0.5, 6, 1), ("chain", 1, None, 0.5, 6, 1)]
     THREE_FACTS = {"tag3": [[14, 28, 2, 1], [15, 29, 4, 1], [16, 30, 2, 1]],
                    "chains": [[7, 1, 1, 6, [-2, 0], [-2, 28], 2], [8, 1, 1, 6, [-2, 0], [-2, 29], 2],
                               [9, 1, 1, 6, [-2, 0], [-2, 30], 2]],
@@ -3583,31 +3890,35 @@ class LayerCensusTests(TempCase):
                 self.assertEqual(cats, [e["cat_sha256"]], (asset, route))
         for k in table["kept"]:
             self.assertIn(k["route"], expected[k["asset"]])
-        # the known cases (design D2's 9: 6 bad here, lei00 clean here, the H1 parts in Task 5; lei05 extra clean)
-        for asset in ("kas00", "kas20", "kas40", "kas60", "lei20", "lei03"):
-            self.assertIn("editor", entries.get(asset, {}), asset)
-        self.assertTrue(entries.get("ein00"))   # ein00 converts by the pivot route only
-        # lei24: one layer drawn by two tag-3 rows, both cut (Task 2 ruling 3)
-        lei24 = entries["lei24"]["editor"]
-        self.assertEqual((lei24["rows"], lei24["objects"]), ([8, 13], [33, 33]))
-        self.assertEqual(entries["kas40"]["editor"]["objects"], [31])
-        self.assertEqual(entries["kas60"]["editor"]["objects"], [31])
-        for asset in ("lei00", "lei05", "zac01", "zac05"):
-            self.assertNotIn(asset, entries)
-        self.assertEqual([a for a in entries if a[:3] in ("bas", "leo", "tng")], [])
-        self.assertTrue(entries.get("kas12"))
-        for route, e in entries["kas12"].items():
-            self.assertIn(35, e["objects"], route)
-            self.assertNotIn(32, e["objects"], route)
-        for route, e in entries.get("kas07", {}).items():
-            self.assertNotIn(35, e["objects"], route)
+        # fix 2b Task 4 Step 6: with the alternate binding written (P7), no hair layer is cut. The per-entry loop above
+        # is vacuous on this table, so the empty table is asserted outright, and its population is pinned: the census
+        # examines every (asset, route) of the expected list (layer_census.py report, 255 conversions, 0 refusals),
+        # and every listed asset is among them.
+        self.assertEqual(entries, {})
+        with open(os.path.join(PACKAGE_DIR, "data", "alternate_assets.json"), encoding="utf-8") as f:
+            listed = json.load(f)["assets"]
+        self.assertEqual(sum(len(routes) for routes in expected.values()), 255)
+        # R27: the table names the expected list it examined (its note, written by `layer_census.py report --note`):
+        # the sha256 of expected_outputs.json's bytes with CR removed (an autocrlf checkout = the LF blob). A
+        # regenerated expected list without a new layer census fails here.
+        with open(os.path.join(PACKAGE_DIR, "data", "expected_outputs.json"), "rb") as f:
+            expected_sha = _sha256_of(f.read().replace(bytes([13]), b""))
+        self.assertIn("(fix 2b", table["note"])
+        self.assertEqual(re.findall(r"expected_outputs\.json sha256 ([0-9a-f]{64})", table["note"]), [expected_sha])
+        # the fix 2 known cases (kas00, kas20, kas40, kas60, lei20, lei03, ein00, lei24, kas12 were cut; kas07 kept
+        # object 35) are all listed: their layers are moved by the written alternate now, not cut
+        known = ("kas00", "kas20", "kas40", "kas60", "lei20", "lei03", "ein00", "lei24", "kas12", "kas07")
+        self.assertEqual([a for a in known if a not in listed], [])
+        # P7 leaves only D3-false rows kept, "not an overlay" (the zac shape)
+        self.assertEqual(sorted({k["asset"] for k in table["kept"]}), ["zac01", "zac05"])
+        self.assertTrue(all(k["reason"].startswith("not an overlay: ") for k in table["kept"]))
         for asset in ("zac01", "zac05"):
             self.assertTrue([k for k in table["kept"] if k["asset"] == asset], asset)
 
     # final review F2: the shipped table is tied to the library_version it shipped with. An installed library is
     # re-made only when library_version moves, so a regenerated table without a bump would leave old libraries with
     # the old cuts. The sha256 is over the file's bytes with CR bytes removed (an autocrlf checkout = the LF blob).
-    LAYER_CUTS_PIN = ("fcb01ffd52a9da08cd491bebfd1385c23db39679a51723fb80f313a91f00b85e", 2)
+    LAYER_CUTS_PIN = ("fe345e48dfefe7c0d186a6da740711eff06ad40319964867103fb72330bfbc2f", 3)   # fix 2b Task 4, R27
 
     def test_shipped_table_pinned_to_library_version(self):
         with open(os.path.join(PACKAGE_DIR, "data", "layer_cuts.json"), "rb") as f:
@@ -3617,6 +3928,617 @@ class LayerCensusTests(TempCase):
         self.assertEqual((_sha256_of(data), library_version), self.LAYER_CUTS_PIN,
                          "data/layer_cuts.json changed: bump library_version in data/version.json and update this "
                          "pin (players must re-import to get the new cuts)")
+
+
+# ---------------------------------------- fix 2b Task 2: the alternate-binding list (data/alternate_assets.json, P5)
+class AlternateListTests(TempCase):
+    """convert.load_alternate_assets (P5: a broken list is refused by name, never read as empty), the shipped list, and
+    `layer_census.py alternates`, which makes it from the source facts."""
+
+    LIST = "the alternate-binding list"
+
+    def setUp(self):
+        super().setUp()
+        import importlib
+        self.cv = importlib.import_module("tools.doa2u_importer.convert")
+        from tools.doa2u_importer import layer_census   # here: a missing module errors this class only
+        self.lc = layer_census
+
+    def test_load_alternate_assets_refuses(self):
+        good = self.write("good/alternate_assets.json",
+                          json.dumps({"format": 1, "note": "n", "assets": ["kas00", "lei20"]}).encode())
+        got = self.cv.load_alternate_assets(good)                          # control: a good list loads
+        self.assertEqual((type(got), got), (frozenset, frozenset({"kas00", "lei20"})))
+        missing = os.path.join(self.tmp, "no-such", "alternate_assets.json")
+        with self.assertRaises(ImportRefused) as cm:
+            self.cv.load_alternate_assets(missing)
+        self.assertEqual(cm.exception.path, missing)
+        self.assertTrue(str(cm.exception).startswith("%s: %s cannot be read (" % (missing, self.LIST)),
+                        str(cm.exception))
+        shape = '%s is not {"format": 1, "note": ..., "assets": [sorted asset names]}' % self.LIST
+        not_list = '%s: "assets" is not a list of asset names' % self.LIST
+        not_sorted = '%s: "assets" is not sorted without repeats' % self.LIST
+        cases = [(b"{not json", None), (b"[]", shape),
+                 ({"format": 2, "assets": ["kas00"]}, "%s is format 2, not 1" % self.LIST),
+                 ({"assets": ["kas00"]}, "%s is format null, not 1" % self.LIST),
+                 ({"format": "1", "assets": ["kas00"]}, '%s is format "1", not 1' % self.LIST),
+                 ({"format": True, "assets": ["kas00"]}, "%s is format true, not 1" % self.LIST),
+                 ({"format": 1}, not_list), ({"format": 1, "assets": "kas00"}, not_list),
+                 ({"format": 1, "assets": ["kas00", 7]}, not_list),
+                 ({"format": 1, "assets": ["lei20", "kas00"]}, not_sorted),
+                 ({"format": 1, "assets": ["kas00", "kas00"]}, not_sorted),
+                 ({"format": 1, "note": "n", "assets": []}, "%s lists no assets" % self.LIST)]   # review Minor 3
+        for i, (content, reason) in enumerate(cases):
+            with self.subTest(case=i, reason=reason):
+                data = content if isinstance(content, bytes) else json.dumps(content).encode()
+                path = self.write("bad%d/alternate_assets.json" % i, data)
+                with self.assertRaises(ImportRefused) as cm:
+                    self.cv.load_alternate_assets(path)
+                self.assertEqual(cm.exception.path, path)
+                if reason is None:
+                    self.assertTrue(str(cm.exception).startswith("%s: %s does not parse (" % (path, self.LIST)),
+                                    str(cm.exception))
+                else:
+                    self.assertEqual(str(cm.exception), "%s: %s" % (path, reason))
+
+    def test_shipped_alternate_list(self):
+        """data/alternate_assets.json as shipped, loaded the way the importer loads it (no path). Count: the
+        2026-11-30 census of np_runs/d2u2lk/fix2/t2/facts.json (np_runs/d2u2lk/fix2b/t2/facts_census.py): 175 of 252
+        source assets have a chain with an alternate; their expected_outputs pairs are 165 editor + 10 pivot (P9)."""
+        self.assertEqual(self.cv.ALTERNATE_ASSETS, os.path.join(PACKAGE_DIR, "data", "alternate_assets.json"))
+        got = self.cv.load_alternate_assets()
+        self.assertIsInstance(got, frozenset)
+        self.assertEqual(len(got), 175)
+        for asset in ("kas40", "lei20", "zac01", "ein00"):
+            self.assertIn(asset, got)
+        self.assertEqual([a for a in got if a[:3] in ("bas", "leo", "tng")], [])
+        with open(os.path.join(PACKAGE_DIR, "data", "expected_outputs.json"), encoding="utf-8") as f:
+            outputs = json.load(f)["outputs"]
+        self.assertEqual(sorted(a for a in got if a not in outputs), [])
+        pairs = [(a, r) for a in sorted(got) for r in outputs[a]]
+        self.assertEqual((sum(r == "editor" for _, r in pairs), sum(r == "pivot" for _, r in pairs)), (165, 10))
+        with open(self.cv.ALTERNATE_ASSETS, "rb") as f:
+            data = f.read().replace(bytes([13]), b"")
+        doc = json.loads(data.decode("utf-8"))
+        self.assertEqual(sorted(doc), ["assets", "format", "note"])
+        self.assertIn("layer_census.py alternates --facts", doc["note"])
+        self.assertEqual(data, (json.dumps(doc, indent=1, sort_keys=True) + "\n").encode("utf-8"))
+
+    def facts_world(self, sources):
+        facts = self.write("facts.json", json.dumps({"format": 1, "sources": sources, "converted": {}}).encode())
+        out = os.path.join(self.tmp, "out", "alternate_assets.json")
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        return facts, out
+
+    def run_alternates(self, facts, out):
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            code = self.lc.main(["alternates", "--facts", facts, "--out", out])
+        return code, printed.getvalue()
+
+    def test_alternates_subcommand(self):
+        """`layer_census.py alternates`: the sorted source assets with at least one chain row whose alt (row[5]) is not
+        None (kas40's alternate sits on its SECOND chain row); P5's file (indent 1, sorted keys, LF, a newline at the
+        end, through a temp file), which load_alternate_assets accepts."""
+        def src(chains):
+            return {"tag3": [], "bank_objects": [], "vertices": {}, "chains": chains}
+        no_alt = [1, 1, 1, 6, [-2, 31], None, 1]
+        sources = {"lei20": src([[1, 1, 1, 5, [-2, 33], [-2, 32], 2]]), "bas00": src([no_alt]),
+                   "kas40": src([no_alt, [2, 1, 1, 7, [-2, 31], [-2, 30], 2]]), "aya00": src([])}
+        facts, out = self.facts_world(sources)
+        code, printed = self.run_alternates(facts, out)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(os.listdir(os.path.dirname(out))), ["alternate_assets.json"])   # no temp left
+        with open(out, "rb") as f:
+            data = f.read()
+        doc = json.loads(data.decode("utf-8"))
+        self.assertEqual((doc["format"], doc["assets"]), (1, ["kas40", "lei20"]))
+        self.assertEqual(sorted(doc), ["assets", "format", "note"])
+        self.assertIn("layer_census.py alternates --facts", doc["note"])
+        self.assertEqual(data, (json.dumps(doc, indent=1, sort_keys=True) + "\n").encode("utf-8"))
+        self.assertEqual(self.cv.load_alternate_assets(out), frozenset({"kas40", "lei20"}))
+        self.assertIn("alternates: 2 of 4 source assets", printed)
+        # a source whose facts hold an error cannot be judged: refused by name, nothing written
+        sources["bas00"] = {"error": "synthetic read error"}
+        facts, out2 = self.facts_world(sources)[0], os.path.join(self.tmp, "out2.json")
+        with self.assertRaisesRegex(ValueError, r"\Abas00: the source facts hold an error \(synthetic read error\)"):
+            self.run_alternates(facts, out2)
+        self.assertFalse(os.path.exists(out2))
+
+
+# ------------------------------------------------- fix 2b Task 1: alt_worker writes each chain's alternate binding
+# append/put are the engine's own semantics, re-written here over a bytearray (doa3_resource_writer.py:23-26):
+#     def put(b,o,v):struct.pack_into('>I',b,o,v)
+#     def align(n,a=16):return (n+a-1)&~(a-1)
+#     def append(b,raw,a=16):
+#         b.extend(bytes(align(len(b),a)-len(b)));p=len(b);b.extend(raw);return p
+def _engine_append(b, raw, a=16):
+    b.extend(bytes(((len(b) + a - 1) & ~(a - 1)) - len(b)))
+    at = len(b)
+    b.extend(raw)
+    return at
+
+
+def _engine_put(b, o, v):
+    struct.pack_into(">I", b, o, v)
+
+
+AW_REC = 0x40     # the chain record's offset in the converted block; a 0x64-byte record ends at 0xA4
+AW_LEN = 0xA4     # ruling R1: the block reaches the record's +0x60 slot; 0xA4 % 16 == 4, so the first append pads
+AW_SRC = 0x300    # the chain's source offset
+AW_IDS = {2: 0, 5: 9, 7: 3, 8: 4, 9: 1}   # source object -> converted id; the alternate 7 -> 3, the main 5 -> 9; no 6
+AW_MAIN = (0x10, 0x60, 0x70, None, None)  # the main binding: its '<hH' pattern (tag -2, object 5) is at cat.data 0x10
+AW_GROUPS = {   # per pattern pointer: (offset groups, destination runs) that mapped_destinations returns
+    0x10: ([[(-1.0, -2.0, -3.0)]], [[160]]),
+    0x20: ([[(1.0, 2.0, 3.0)], [(4.0, 5.0, 6.0), (7.0, 8.0, 9.0)]], [[32, 64], [], [96]]),
+    0x30: ([[(1.0, 1.0, 1.0)]], [[0]]),
+    0x40: ([[(2.0, 2.0, 2.0)]], [[32]]),
+    0x50: ([[(3.0, 3.0, 3.0)]], [[64]]),
+}
+
+
+class _AwChain:
+    def __init__(self, source_offset, mode=1):
+        self.source_offset = source_offset
+        self.mode = mode
+
+
+class _AwCat:
+    def __init__(self, patterns, directory=()):
+        data = bytearray(0x100)
+        for at, (tag, obj) in patterns.items():
+            struct.pack_into("<hH", data, at, tag, obj)
+        self.data = bytes(data)
+        self.directory = [dict(tag=t, offset=o) for t, o in directory]
+
+
+class _AwEngine:
+    """The engine namespace alt_worker reads, faked. Each member's contract, from the engine source it stands for:
+      bindings(cat, chain): chain_mesh.py:16-22, the main five-pointer binding then the source+60 alternate (the real
+        one returns at most 2; this fake can return 3 to reach the defensive branch); here the tuples given per
+        chain.source_offset.
+      Chain.read(cat, offset): physics.py:37-49, the type-1 record at that source offset; here the chain given.
+      mapped_destinations(cat, chain, binding): doa3_chain_writer.py:15-24, (groups, destinations, pins) read through
+        binding[1] and binding[2]; here the values given per binding[0], so the main binding and the alternate differ.
+      normal_program(block, cat, pointer, basis): doa2u_normal_writer.py:54-57, appends the program with the engine's
+        append and returns its offset; here 8 bytes naming the pointer, every call recorded.
+    Every argument is read: the cat must be the fixture's, the binding one of the chain's."""
+
+    def __init__(self, cat, chains, binds):
+        self.cat, self.chains, self.binds = cat, chains, binds
+        self.append, self.put, self.eye3 = _engine_append, _engine_put, object()
+        self.Chain = types.SimpleNamespace(read=self._read)
+        self.normal_calls = []
+        self.chain_writer = types.SimpleNamespace()
+        self.layout = types.SimpleNamespace()
+
+    def _read(self, cat, offset):
+        assert cat is self.cat, "Chain.read got another cat"
+        return self.chains[offset]
+
+    def bindings(self, cat, chain):
+        assert cat is self.cat, "bindings got another cat"
+        return list(self.binds[chain.source_offset])
+
+    def mapped_destinations(self, cat, chain, binding):
+        assert cat is self.cat and binding in self.binds[chain.source_offset], "mapped_destinations: foreign binding"
+        groups, destinations = AW_GROUPS[binding[0]]
+        return groups, destinations, []
+
+    def normal_program(self, block, cat, pointer, basis):
+        assert cat is self.cat, "normal_program got another cat"
+        self.normal_calls.append((pointer, basis))
+        return _engine_append(block, struct.pack(">2I", 0x4E4F524D, pointer))
+
+
+def _aw_block(length, slots):
+    """A block of bytes the writer never writes (every byte odd, so non-zero), with each +0x60 slot zero as
+    costume_physics leaves it (doa2u_chain_writer.py:72 zeroes record +0x48..+0x64)."""
+    block = bytearray(((i * 37 + 11) & 0xFF) | 1 for i in range(length))
+    for record in slots:
+        block[record + 0x60:record + 0x64] = bytes(4)
+    return bytes(block)
+
+
+class _AwPivot:
+    """Stands for pivot_worker as alt_worker loads it (pivot_worker.py): _bootstrap() returns (internal, engine.zip) or
+    raises PivotRefused when the interpreter is not the editor's; step_mode(argv) patches the body writer and runs the
+    editor main. Every call recorded, step_mode with the costume_physics installed at that moment."""
+
+    class PivotRefused(Exception):
+        pass
+
+    def __init__(self, engine_zip):
+        self.engine_zip, self.calls = engine_zip, []
+
+    def _bootstrap(self):
+        self.calls.append("bootstrap")
+        return os.path.dirname(self.engine_zip), self.engine_zip
+
+    def step_mode(self, argv):
+        self.calls.append(("step_mode", list(argv),
+                           getattr(sys.modules.get("doa2u_chain_writer"), "costume_physics", None)))
+
+
+class AlternateWriterTests(TempCase):
+    # pivot_worker.py at e50ede9 (git show e50ede9:tools/doa2u_importer/pivot_worker.py), sha256 with CR bytes removed
+    PIVOT_WORKER_SHA256 = "a54d65855275522893248c63ea0bd86db3fed8b9911354a4b5dc8c324ebf97e5"
+
+    def setUp(self):
+        super().setUp()
+        from tools.doa2u_importer import alt_worker
+        self.aw = alt_worker
+
+    def world(self, alt=(-2, 7), mode=1, ids=None, nbind=2, normal=None, pattern=0x20):
+        """The WRITE fixture: one chain row (record at AW_REC in an AW_LEN-byte block, +0x60 zero), its second binding
+        tag -2 object 7 (id 3). Each refusal fixture changes exactly one property of it."""
+        cat = _AwCat({0x10: (-2, 5), 0x20: alt, 0x50: (-2, 2)})
+        binds = [AW_MAIN, (pattern, 0x80, 0x90, None, normal), (0x50, 0xA0, 0xB0, None, None)][:nbind]
+        eng = _AwEngine(cat, {AW_SRC: _AwChain(AW_SRC, mode)}, {AW_SRC: binds})
+        rows = [dict(kind=1, source_offset=AW_SRC, record_offset=AW_REC)]
+        return cat, eng, _aw_block(AW_LEN, [AW_REC]), rows, dict(AW_IDS if ids is None else ids)
+
+    def test_alternate_written(self):
+        cat, eng, block, rows, ids = self.world()
+        self.assertEqual((len(block), len(block) % 16, block[0xA0:0xA4]), (0xA4, 4, bytes(4)))   # preconditions
+        out, report = self.aw.add_alternates(block, rows, cat, ids, eng)
+        self.assertIsInstance(out, bytes)
+        at = struct.unpack_from(">I", out, AW_REC + 0x60)[0]
+        self.assertEqual(report, [dict(source_offset=AW_SRC, record_offset=AW_REC, object=7, status="written",
+                                       reason=None, block_at=at)])
+        words = struct.unpack_from(">5I", out, at)
+        # by hand from append's 16-byte alignment: pattern 0xA4 -> 0xB0 (4 bytes), offsets 0xC0 (80), mapping 0x110
+        # (16), the five words 0x120 (20) -> end 0x134
+        self.assertEqual((words, at, len(out)), ((0xB0, 0xC0, 0x110, 0, 0), 0x120, 0x134))
+        self.assertEqual(out[0xB0:0xB4], struct.pack(">hH", -2, 3))       # NOT (-2, 9): the main binding's object
+        self.assertEqual(out[0xC0:0x110], struct.pack(">20f", 1, 2, 3, 0, 999, 0, 0, 0,
+                                                      4, 5, 6, 0, 7, 8, 9, 0, 999, 0, 0, 0))
+        self.assertEqual(out[0x110:0x120], struct.pack(">4I", 33, 64, 0xFFFFFFFF, 96))
+        self.assertEqual([w % 16 for w in words if w] + [at % 16], [0, 0, 0, 0])
+        self.assertEqual(out[:0xA0], block[:0xA0])       # the first 0xA4 bytes equal the input except the slot
+        self.assertEqual(eng.normal_calls, [])
+
+    def test_alternate_anchored(self):
+        cat, eng, block, rows, ids = self.world(alt=(-1, 7))
+        out, report = self.aw.add_alternates(block, rows, cat, ids, eng)
+        self.assertEqual([(r["status"], r["object"]) for r in report], [("written", 7)])
+        self.assertEqual(struct.unpack_from(">I", out, AW_REC + 0x60)[0], 0x120)
+        self.assertEqual(out[0xB0:0xB4], struct.pack(">hH", -1, 3))
+
+    def test_alternate_normal_program(self):
+        cat, eng, block, rows, ids = self.world(normal=0xC8)
+        out, report = self.aw.add_alternates(block, rows, cat, ids, eng)
+        at = struct.unpack_from(">I", out, AW_REC + 0x60)[0]
+        self.assertEqual((struct.unpack_from(">5I", out, at), at), ((0xB0, 0xC0, 0x110, 0, 0x120), 0x130))
+        self.assertEqual(out[0x120:0x128], struct.pack(">2I", 0x4E4F524D, 0xC8))
+        self.assertEqual(len(eng.normal_calls), 1)
+        self.assertEqual(eng.normal_calls[0][0], 0xC8)
+        self.assertIs(eng.normal_calls[0][1], eng.eye3)                  # np.eye(3), as doa2u_chain_writer.py:85
+        self.assertEqual(report[0]["block_at"], 0x130)
+
+    def assert_refused(self, reason, **change):
+        cat, eng, block, rows, ids = self.world(**change)
+        out, report = self.aw.add_alternates(block, rows, cat, ids, eng)
+        self.assertEqual(out, block)                     # every byte and the length: nothing written or appended
+        self.assertEqual(report, [dict(source_offset=AW_SRC, record_offset=AW_REC, object=7, status="refused",
+                                       reason=reason, block_at=None)])
+
+    def test_alternate_refused_no_mapped_id(self):
+        self.assert_refused("object 7 has no mapped id", ids={k: v for k, v in AW_IDS.items() if k != 7})
+
+    def test_alternate_refused_rigid_tag(self):
+        self.assert_refused("alternate tag 5 is not a direct/anchored binding", alt=(5, 7))
+
+    def test_alternate_refused_chain_mode(self):
+        self.assert_refused("chain mode 3", mode=3)
+
+    def test_alternate_refused_three_bindings(self):
+        # defensive, fake-only: the engine's bindings() returns at most 2 entries (chain_mesh.py:16-22)
+        self.assert_refused("more than one alternate", nbind=3)
+
+    def test_alternate_refused_no_pattern(self):
+        # review Minor 2: a zero pattern pointer (bindings() gives None, chain_mesh.py:21) is a refused line, not a
+        # TypeError; the report's object is None and the wrapper prints it
+        cat, eng, block, rows, ids = self.world(pattern=None)
+        out, report = self.aw.add_alternates(block, rows, cat, ids, eng)
+        self.assertEqual(out, block)
+        self.assertEqual(report, [dict(source_offset=AW_SRC, record_offset=AW_REC, object=None, status="refused",
+                                       reason="alternate has no pattern", block_at=None)])
+        cat.directory = [dict(tag=1, offset=AW_SRC)]
+        self.assertEqual(self.aw.alternate_targets(cat, ids, eng), set())
+        eng.chain_writer.costume_physics = lambda cat_, ids_, *a, **k: (block, rows)
+        eng.layout.layout = lambda source, cat_, full_physics=True: dict(ids=ids, dynamic=[2])
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            self.aw.install(eng)
+            self.assertEqual(eng.chain_writer.costume_physics(cat, ids), (block, rows))
+        self.assertEqual(printed.getvalue().splitlines()[1:],
+                         ["alternate: 0x300 object None refused: alternate has no pattern"])
+
+    def test_alternate_single_binding_no_report(self):
+        cat, eng, block, rows, ids = self.world(nbind=1)
+        self.assertEqual(self.aw.add_alternates(block, rows, cat, ids, eng), (block, []))
+
+    def test_alternate_slot_not_zero(self):
+        cat, eng, block, rows, ids = self.world()
+        block = block[:AW_REC + 0x60] + struct.pack(">I", 0x10)
+        with self.assertRaisesRegex(ValueError, r"0x40: \+0x60 already holds 0x10"):
+            self.aw.add_alternates(block, rows, cat, ids, eng)
+
+    def test_targets_match_blocks(self):
+        cat = _AwCat({0x10: (-2, 5), 0x20: (-2, 7), 0x30: (-2, 6), 0x40: (-2, 8), 0x50: (5, 8)},
+                     directory=[(1, 0x300), (1, 0x400), (1, 0x500), (3, 0x600), (1, 0x700), (1, 0x800)])
+        binds = {0x300: [AW_MAIN, (0x20, 0x80, 0x90, None, None)],   # written: object 7 has id 3
+                 0x400: [AW_MAIN, (0x30, 0x80, 0x90, None, None)],   # refused: object 6 has no mapped id
+                 0x500: [AW_MAIN],                                   # no alternate
+                 0x600: [AW_MAIN, (0x40, 0x80, 0x90, None, None)],   # a tag-3 row: neither user may read it as a chain
+                 0x700: [AW_MAIN, (0x40, 0x80, 0x90, None, None)],   # review: refused, chain mode 3 (object 8 mapped)
+                 0x800: [AW_MAIN, (0x50, 0x80, 0x90, None, None)]}   # review: refused, tag 5 (object 8 mapped)
+        chains = {o: _AwChain(o) for o in binds}
+        chains[0x700] = _AwChain(0x700, mode=3)
+        eng = _AwEngine(cat, chains, binds)
+        records = [0x40, 0xA4, 0x108, 0x16C, 0x1D0, 0x234]   # the tag-3 row gets a zero slot of its own (0x16C):
+        rows = [dict(kind=1, source_offset=o, record_offset=r)   # read as a chain, it would be written, not refused
+                for o, r in zip((0x300, 0x400, 0x500), records)]
+        rows.append(dict(kind=3, source_offset=0x600, record_offset=0x16C))
+        rows += [dict(kind=1, source_offset=0x700, record_offset=0x1D0), dict(kind=1, source_offset=0x800,
+                                                                             record_offset=0x234)]
+        out, report = self.aw.add_alternates(_aw_block(0x298, records), rows, cat, AW_IDS, eng)
+        self.assertEqual([(r["source_offset"], r["status"], r["reason"]) for r in report],
+                         [(0x300, "written", None), (0x400, "refused", "object 6 has no mapped id"),
+                          (0x700, "refused", "chain mode 3"),
+                          (0x800, "refused", "alternate tag 5 is not a direct/anchored binding")])
+        written = {r["object"] for r in report if r["status"] == "written"}
+        self.assertEqual(written, {7})                   # non-empty: the agreement below is not between two empties
+        self.assertEqual(self.aw.alternate_targets(cat, AW_IDS, eng), written)
+
+    def install_world(self, alternates=True):
+        """An engine whose chain writer and layout are fakes of the originals (their real signatures,
+        doa2u_chain_writer.py:21 and doa2u_layout.py:21), each recording what it received."""
+        cat = _AwCat({0x10: (-2, 5), 0x20: (-2, 7), 0x40: (5, 8)}, directory=[(1, 0x300), (1, 0x400), (3, 0x600)])
+        binds = {0x300: [AW_MAIN, (0x20, 0x80, 0x90, None, None)] if alternates else [AW_MAIN],
+                 0x400: [AW_MAIN, (0x40, 0x80, 0x90, None, None)] if alternates else [AW_MAIN],  # tag 5: refused,
+                 0x600: [AW_MAIN]}                                                             # its object 8 has an id
+        eng = _AwEngine(cat, {o: _AwChain(o) for o in binds}, binds)
+        block = _aw_block(0x108, [0x40, 0xA4])
+        rows = [dict(kind=1, source_offset=0x300, record_offset=0x40), dict(kind=1, source_offset=0x400, record_offset=0xA4)]
+        calls = []
+
+        def costume_physics(cat_, ids_, selected=None, include_soft=True, include_copies=True):
+            calls.append(("physics", cat_, ids_, selected, include_soft, include_copies))
+            return block, rows
+
+        def layout(source, cat_, full_physics=True):
+            calls.append(("layout", source, cat_, full_physics))
+            return dict(ids=dict(AW_IDS), dynamic=[2, 9] if full_physics else [2], fitted={"x": 1})
+
+        eng.chain_writer.costume_physics = costume_physics
+        eng.layout.layout = layout
+        return cat, eng, block, rows, calls
+
+    def test_install_wraps_both(self):
+        cat, eng, block, rows, calls = self.install_world()
+        originals = (eng.chain_writer.costume_physics, eng.layout.layout)
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            self.assertIsNone(self.aw.install(eng))
+            got_block, got_rows = eng.chain_writer.costume_physics(cat, AW_IDS)
+        self.assertIsNot(eng.chain_writer.costume_physics, originals[0])
+        self.assertIsNot(eng.layout.layout, originals[1])
+        want_block, want_report = self.aw.add_alternates(block, rows, cat, AW_IDS, eng)
+        self.assertEqual(got_block, want_block)
+        self.assertGreater(len(got_block), len(block))
+        self.assertNotEqual(got_block[0xA0:0xA4], bytes(4))              # the written chain's slot
+        self.assertEqual(got_block[0x104:0x108], bytes(4))               # the refused chain's slot stays 0
+        self.assertIs(got_rows, rows)
+        self.assertEqual(calls, [("physics", cat, AW_IDS, None, True, True)])
+        self.assertEqual(printed.getvalue().splitlines(), [
+            "alternate: writer installed (pid %d, base None)" % os.getpid(),
+            "alternate: 0x300 object 7 written at 0x%x" % want_report[0]["block_at"],
+            "alternate: 0x400 object 8 refused: alternate tag 5 is not a direct/anchored binding"])
+        # selected, include_soft and include_copies reach the original unchanged, positional or by keyword
+        del calls[:]
+        with contextlib.redirect_stdout(io.StringIO()):
+            eng.chain_writer.costume_physics(cat, AW_IDS, {0x300}, False, False)
+            eng.chain_writer.costume_physics(cat, AW_IDS, selected={0x400}, include_soft=False, include_copies=False)
+        self.assertEqual([c[3:] for c in calls], [({0x300}, False, False), ({0x400}, False, False)])
+        # the layout: full physics adds the alternate target 7 (sorted in), never the refused chain's 8
+        del calls[:]
+        full = dict(ids=AW_IDS, dynamic=[2, 7, 9], fitted={"x": 1})
+        self.assertEqual(eng.layout.layout("SRC", cat), full)
+        self.assertEqual(eng.layout.layout("SRC", cat, True), full)
+        self.assertEqual(eng.layout.layout("SRC", cat, full_physics=True), full)
+        # full_physics False, positional as doa2u_body_writer.py:82 passes it, and by keyword: the original's result
+        stiff = dict(ids=AW_IDS, dynamic=[2], fitted={"x": 1})
+        self.assertEqual(eng.layout.layout("SRC", cat, False), stiff)
+        self.assertEqual(eng.layout.layout("SRC", cat, full_physics=False), stiff)
+        self.assertEqual([(c[1], c[3]) for c in calls], [("SRC", True)] * 3 + [("SRC", False)] * 2)
+        # no alternate: both return what the originals return
+        cat, eng, block, rows, calls = self.install_world(alternates=False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.aw.install(eng)
+            self.assertEqual(eng.chain_writer.costume_physics(cat, AW_IDS), (block, rows))
+        self.assertEqual(eng.layout.layout("SRC", cat), dict(ids=AW_IDS, dynamic=[2, 9], fitted={"x": 1}))
+
+    # ---- the process shape (P4): argv, the two modes, and the three refusals before anything runs
+    def engine_modules(self, engine_zip, origin=None):
+        """sys.modules entries standing for the engine modules step mode reaches through importlib; `seen` records each
+        run of the editor worker's main with its argv and the costume_physics installed at that moment."""
+        seen = []
+
+        def module(name, **attrs):
+            m = types.ModuleType(name)
+            m.__dict__.update(attrs)
+            return m
+
+        body = module("doa2u_body_writer")
+        body.__spec__ = importlib.machinery.ModuleSpec(
+            "doa2u_body_writer", None, origin=origin or os.path.join(engine_zip, "doa2u_body_writer.py"))
+        mods = {
+            "doa2u_body_writer": body,
+            "doa2u_chain_writer": module("doa2u_chain_writer", costume_physics=lambda *a, **k: None,
+                                         bindings=lambda cat, chain: [], Chain=types.SimpleNamespace(read=None),
+                                         mapped_destinations=lambda *a: None, append=_engine_append, put=_engine_put),
+            "doa2u_layout": module("doa2u_layout", layout=lambda *a, **k: None),
+            "doa2u_normal_writer": module("doa2u_normal_writer", normal_program=lambda *a: 0),
+            "numpy": module("numpy", eye=lambda n: ("eye", n)),
+            "tools.character_editor_app.worker": module("tools.character_editor_app.worker", main=lambda: seen.append(
+                (list(sys.argv[1:]), sys.modules["doa2u_chain_writer"].costume_physics))),
+        }
+        return mods, seen
+
+    def run_main(self, argv, pivot, mods):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(self.aw, "_pivot", lambda: pivot), mock.patch.dict(sys.modules, mods), \
+                mock.patch.object(sys, "argv", ["alt_worker.py"] + argv), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = self.aw.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_argv(self):
+        pivot = _AwPivot(os.path.join(self.tmp, "engine.zip"))
+        mods, seen = self.engine_modules(pivot.engine_zip)
+        executed = []
+        cli = types.ModuleType("tools.doa2u_resources.cli")
+        cli.script = lambda name, config, log, mode=None: executed.append(("original", name, config, log, mode))
+        cli.execute = lambda command, log: executed.append(("execute", list(command), log))
+        mods["tools.doa2u_resources.cli"] = cli
+        # top mode: --alt-base X leaves argv before the editor main; the body writer step runs as the step command
+        code, _, err = self.run_main(["--build", "r.json", "--alt-base", "pivot", "--output", "out"], pivot, mods)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual([s[0] for s in seen], [["--build", "r.json", "--output", "out"]])
+        self.assertEqual(pivot.calls, ["bootstrap"])
+        cli.script("research/doa2u_body_writer.py", "cfg.json", "log.txt", "basic")
+        cli.script("research/doa2u_body_writer.py", "cfg2.json", "log2.txt")
+        cli.script("research/fit_doa2u_conversion.py", "cfg3.json", "log3.txt", "prepare")
+        me = os.path.abspath(self.aw.__file__)
+        step = [sys.executable, "-B", me, "--alt-step", "--alt-base", "pivot", "--step", "doa2u_body_writer"]
+        self.assertEqual(executed, [("execute", step + ["basic", "--config", "cfg.json"], "log.txt"),
+                                    ("execute", step + ["--config", "cfg2.json"], "log2.txt"),
+                                    ("original", "research/fit_doa2u_conversion.py", "cfg3.json", "log3.txt",
+                                     "prepare")])
+        # step mode, base editor: the wrapper is installed, then the editor main runs with the alt flags removed
+        del seen[:]
+        pivot = _AwPivot(pivot.engine_zip)
+        original = mods["doa2u_chain_writer"].costume_physics
+        code, out, err = self.run_main(["--alt-step", "--alt-base", "editor", "--step", "doa2u_body_writer", "basic",
+                                        "--config", "c.json"], pivot, mods)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], ["--step", "doa2u_body_writer", "basic", "--config", "c.json"])
+        self.assertIsNot(seen[0][1], original)
+        self.assertEqual(pivot.calls, ["bootstrap"])
+        self.assertIn("alternate: writer installed (pid %d, base editor)" % os.getpid(), out.splitlines())
+        # step mode, base pivot: pivot_worker.step_mode gets the same argv, the wrapper already installed
+        mods, seen = self.engine_modules(pivot.engine_zip)
+        pivot = _AwPivot(pivot.engine_zip)
+        original = mods["doa2u_chain_writer"].costume_physics
+        code, out, err = self.run_main(["--alt-step", "--alt-base", "pivot", "--step", "doa2u_body_writer",
+                                        "--config", "c.json"], pivot, mods)
+        self.assertEqual((code, err, seen), (0, "", []))
+        self.assertEqual(pivot.calls[0], "bootstrap")
+        self.assertEqual(pivot.calls[1][:2], ("step_mode", ["--step", "doa2u_body_writer", "--config", "c.json"]))
+        self.assertEqual(len(pivot.calls), 2)
+        self.assertIsNotNone(pivot.calls[1][2])
+        self.assertIsNot(pivot.calls[1][2], original)
+        self.assertIn("alternate: writer installed (pid %d, base pivot)" % os.getpid(), out.splitlines())
+        # a missing or unknown base: exit 3 with the reason, nothing run
+        for argv, reason in ((["--build", "r.json"], "no --alt-base given (editor or pivot)"),
+                             (["--alt-step", "--step", "doa2u_body_writer"], "no --alt-base given (editor or pivot)"),
+                             (["--alt-base", "eye", "--build", "r.json"], "unknown --alt-base 'eye' (editor or pivot)"),
+                             (["--build", "r.json", "--alt-base"], "unknown --alt-base None (editor or pivot)")):
+            pivot = _AwPivot(pivot.engine_zip)
+            mods, seen = self.engine_modules(pivot.engine_zip)
+            code, out, err = self.run_main(argv, pivot, mods)
+            self.assertEqual((code, err, out, pivot.calls, seen), (3, "alternate: refused: %s\n" % reason, "", [], []),
+                             argv)
+
+    def test_refused_without_engine_zip(self):
+        # the real pivot_worker (loaded by file path) under this interpreter, which is not the editor's
+        mods, seen = self.engine_modules(os.path.join(self.tmp, "engine.zip"))
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["--alt-step", "--alt-base", "editor", "--step", "doa2u_body_writer", "--config", "c.json"]
+        path, environ = list(sys.path), os.environ.get("DOA4_EDITOR_BUNDLE")
+        with mock.patch.dict(sys.modules, mods), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = self.aw.main(argv)
+        self.assertEqual(code, 3)
+        self.assertRegex(err.getvalue(), r"^alternate: refused: .* is not the editor's embedded Python "
+                                         r"\(no engine\.zip / worker\.py in .*\)\n$")
+        self.assertEqual((out.getvalue(), seen, list(sys.path), os.environ.get("DOA4_EDITOR_BUNDLE")),
+                         ("", [], path, environ))
+        self.assertEqual(os.path.normcase(self.aw._pivot().__file__),
+                         os.path.normcase(os.path.join(PACKAGE_DIR, "pivot_worker.py")))
+
+    def test_refused_without_body_writer(self):
+        engine_zip = os.path.join(self.tmp, "engine.zip")
+        for origin, where in ((None, "None"), (os.path.join(self.tmp, "elsewhere", "doa2u_body_writer.py"), "elsewhere")):
+            pivot = _AwPivot(engine_zip)
+            mods, seen = self.engine_modules(engine_zip, origin)
+            original = mods["doa2u_chain_writer"].costume_physics
+            if origin is None:
+                del mods["doa2u_body_writer"]            # not importable at all (nothing on sys.path provides it)
+            code, out, err = self.run_main(["--alt-step", "--alt-base", "editor", "--step", "doa2u_body_writer",
+                                            "--config", "c.json"], pivot, mods)
+            self.assertEqual((code, out, seen, pivot.calls), (3, "", [], ["bootstrap"]), where)
+            self.assertRegex(err, r"^alternate: refused: doa2u_body_writer not found in .*engine\.zip \(found .*%s.*\)\n$"
+                             % where, where)
+            self.assertIs(mods["doa2u_chain_writer"].costume_physics, original)
+
+    def test_refused_wrapped_attribute_missing(self):
+        engine_zip = os.path.join(self.tmp, "engine.zip")
+        for module, name in (("doa2u_chain_writer", "costume_physics"), ("doa2u_layout", "layout")):
+            pivot = _AwPivot(engine_zip)
+            mods, seen = self.engine_modules(engine_zip)
+            delattr(mods[module], name)
+            kept = {m: dict(vars(mods[m])) for m in ("doa2u_chain_writer", "doa2u_layout")}
+            for base in ("editor", "pivot"):
+                code, out, err = self.run_main(["--alt-step", "--alt-base", base, "--step", "doa2u_body_writer",
+                                                "--config", "c.json"], pivot, mods)
+                self.assertEqual((code, out, err, seen), (3, "", "alternate: refused: %s has no %s\n" % (module, name),
+                                                          []), (module, base))
+                self.assertEqual({m: dict(vars(mods[m])) for m in kept}, kept)   # nothing installed half-way
+            self.assertEqual(pivot.calls, ["bootstrap", "bootstrap"])
+
+    def test_refused_engine_name_missing(self):
+        # the other names the writer reads (load_engine): a missing one, or a module that cannot be imported at all
+        # (nothing on this sys.path provides doa2u_layout), refuses the same way, before anything is installed
+        engine_zip = os.path.join(self.tmp, "engine.zip")
+        for module, name, reason in (("doa2u_chain_writer", "bindings", "doa2u_chain_writer has no bindings"),
+                                     ("doa2u_normal_writer", "normal_program",
+                                      "doa2u_normal_writer has no normal_program"),
+                                     ("doa2u_layout", None, "cannot import doa2u_layout: ")):
+            pivot = _AwPivot(engine_zip)
+            mods, seen = self.engine_modules(engine_zip)
+            original = mods["doa2u_chain_writer"].costume_physics
+            if name:
+                delattr(mods[module], name)
+            else:
+                del mods[module]
+            code, out, err = self.run_main(["--alt-step", "--alt-base", "editor", "--step", "doa2u_body_writer",
+                                            "--config", "c.json"], pivot, mods)
+            self.assertEqual((code, out, seen, pivot.calls), (3, "", [], ["bootstrap"]), reason)
+            self.assertTrue(err.startswith("alternate: refused: " + reason), err)
+            self.assertIs(mods["doa2u_chain_writer"].costume_physics, original)
+
+    def test_refused_pivot_worker_unloadable(self):
+        # review Minor 3: pivot_worker.py that cannot be loaded is a refusal (exit 3), never a traceback
+        missing = os.path.join(self.tmp, "gone", "pivot_worker.py")
+        mods, seen = self.engine_modules(os.path.join(self.tmp, "engine.zip"))
+        for argv in (["--alt-step", "--alt-base", "editor", "--step", "doa2u_body_writer", "--config", "c.json"],
+                     ["--alt-base", "pivot", "--build", "r.json"]):
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(self.aw, "PIVOT_WORKER", missing), mock.patch.dict(sys.modules, mods), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = self.aw.main(argv)
+            self.assertEqual((code, out.getvalue(), seen), (3, "", []), argv)
+            self.assertTrue(err.getvalue().startswith("alternate: refused: cannot load %s (FileNotFoundError: " % missing),
+                            err.getvalue())
+
+    def test_pivot_worker_unchanged(self):
+        # pivot_worker.py's SHA-256 is in every pivot reuse key (design D3): it may not change at all; alt_worker runs
+        # its _bootstrap on both bases and its step_mode on base pivot
+        with open(os.path.join(PACKAGE_DIR, "pivot_worker.py"), "rb") as f:
+            data = f.read().replace(bytes([13]), b"")
+        self.assertEqual(_sha256_of(data), self.PIVOT_WORKER_SHA256)
 
 
 if __name__ == "__main__":
