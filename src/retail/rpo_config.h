@@ -1,6 +1,7 @@
 // Real online, milestone 1: what the game builds in about its server (plan Task 10, ruling R60).
 //
-// Three builds: the default build (no define: every dev, suite and host-test build), the two-PC test build
+// Three builds: the default build (no define: every dev and suite build, and the host tests but the rp_switch runner,
+// which compiles all three variants of rp_switch.cpp and rp_answers.cpp, no network code), the two-PC test build
 // (DOA4_RPO_TEST_BUILD, plan D22) and the release build (DOA4_RPO_RELEASE, release plan Task 1: CMakeLists.txt's
 // "rpo release build" block, preset win-amd64-rpo-release or CI with a release tag). Never both defines (#error below;
 // CMakeLists.txt refuses it too).
@@ -11,8 +12,9 @@
 //   build and the release build have the droplet's (one definition for both): the server's DNS name (P6-R36), which
 //   rpo::Client resolves to IPv4 at each connect (rpo_client.cpp ResolveV4: AF_INET only, so ruling R54e, IPv4 only,
 //   holds), and the server's Ed25519 public key (ledger L22c). An empty host means "no built-in server", and rpo::Client::Start
-//   then returns kNoAnswer at once with no connection attempt and no thread (rpo_client.h), so no default build (and
-//   no host test, which all compile the default) ever contacts the droplet without DOA4_RPO_SERVER. A host without its
+//   then returns kNoAnswer at once with no connection attempt and no thread (rpo_client.h), so no default build ever
+//   contacts the droplet without DOA4_RPO_SERVER, and no host test can: the host tests that link network code compile
+//   the default build, and the rp_switch runner's test and release variants link none. A host without its
 //   key does not compile (review C1, below).
 // - kServerPort is WIRE.md W1's request-side port.
 // - kTestBuildMarker (test build only): the line the test build logs once at start (rp_log.cpp AtStart), and the bytes

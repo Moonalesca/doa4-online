@@ -6,7 +6,7 @@ sessions, steps them through a scenario file by what each copy reports, ends eve
       [--same-identity] [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME] [--cache DIR]
       [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE] [--quiet-pc]
       [--xma-trace] [--extras-request] [--server-run-dir D [--server-delay-ms N] [--server-counts-wait S]
-      [--block-direct-copy 1|2]]
+      [--block-direct-copy 1|2] [--server-build ID]]
       [--delay-1 auto|N] [--delay-2 auto|N]
 
 Run folders <DIR>/NAME_1 and <DIR>/NAME_2 (only NAME_1 with --solo), each with ud (a copy of the save), out (the session's
@@ -44,7 +44,9 @@ the exe with an argument list, minimized without activation (np_run.hidden_start
 
 The local server (real online Task 18, rulings R177-R192): with --server-run-dir D (a folder with a path element named
 np_runs, outside this checkout; with --rp online or without --rp) the driver runs `<python> -I SERVER_TOOL start
---run-dir D --build m1-dev [--debug-delay-ms N]` (tools/rpo_server.py, hidden, waited for, its output in NAME_server.txt)
+--run-dir D --build m1-dev [--debug-delay-ms N]` (tools/rpo_server.py, hidden, waited for, its output in NAME_server.txt;
+--server-build ID, release plan Task 2, puts ID in place of m1-dev: a pair of a release-option exe, whose build id is
+DOA4_NETPLAY_VERSION, gives that version; ID is letters, digits, '.', '_' and '-', not starting with '-')
 after every refusal and before the first launch; a start that fails, or after which D/server.pub is not 64 hex digits,
 refuses the run (and runs `stop` when D/server.pid names a server that start launched, server_ours). Under --rp online
 each copy then gets DOA4_RPO_SERVER=127.0.0.1:7400, DOA4_RPO_KEY=<the key in D/server.pub> and DOA4_RPO_ALLOW_PRIVATE=1 instead of the caller's DOA4_RPO_* values, and with --block-direct-copy N (Phase 6 Task 24b) copy N alone also DOA4_RPO_BLOCK_DIRECT=1. The server it starts is a
@@ -178,8 +180,11 @@ sleep = time.sleep
 # Real online Task 18 (R178): the tool that starts and stops the local server, run as `<python> -I SERVER_TOOL start|stop
 # --run-dir D ...`. A seam for the checks (they put tests/tools/fake_rpo_server.py here); no option or variable sets it.
 SERVER_TOOL = os.path.join(HERE, "rpo_server.py")
-# The build id the local server serves: the game's kBuildId (src/retail/rpo_config.h:19, ledger R60).
+# The build id the local server serves when --server-build is not given: the default and test builds' kBuildId
+# (src/retail/rpo_config.h, ledger R60). The release build's kBuildId is DOA4_NETPLAY_VERSION (release plan Task 1):
+# a pair of a release-option exe passes --server-build <that version> (release plan Task 2).
 SERVER_BUILD = "m1-dev"
+SERVER_BUILD_RE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]*")  # --server-build: one argv value for rpo_server.py --build
 SERVER_ADDR = "127.0.0.1:7400"  # where rpo_server.py's server listens (rpo_server.py HOST, PORT)
 SERVER_COUNTS_WAIT = 75.0  # --server-counts-wait's default, seconds (the server writes a counts line once a minute)
 SERVER_STOP_TIMEOUT = 120.0  # seconds the stop tool may take (rpo_server.py stop waits up to 10 s for the pid to end)
@@ -924,6 +929,7 @@ def text_problems(a):
     server = getattr(a, "server_run_dir", None)
     delay, counts_wait = getattr(a, "server_delay_ms", None), getattr(a, "server_counts_wait", None)
     block_copy = getattr(a, "block_direct_copy", None)  # Phase 6 Task 24b (F10)
+    server_build = getattr(a, "server_build", None)  # release plan Task 2
     if server is None:
         if delay is not None:
             p.append("--server-delay-ms works only with --server-run-dir")
@@ -931,7 +937,13 @@ def text_problems(a):
             p.append("--server-counts-wait works only with --server-run-dir")
         if block_copy is not None:
             p.append("--block-direct-copy works only with --server-run-dir")
+        if server_build is not None:
+            p.append("--server-build works only with --server-run-dir")
     else:
+        # release plan Task 2 (audit S1): passed as one argv value to rpo_server.py --build (append), so never an option
+        if server_build is not None and not SERVER_BUILD_RE.fullmatch(server_build):
+            p.append(f"--server-build {server_build!r} is not a build id (letters, digits, '.', '_' and '-', not starting "
+                     "with '-')")
         if block_copy is not None and (block_copy not in ("1", "2") or (a.solo and block_copy == "2")):
             p.append(f"--block-direct-copy {block_copy!r} is not a copy that runs (1 or 2; 1 with --solo)")
         if a.rp in ("log", "on"):
@@ -1770,14 +1782,15 @@ class Run:
         return code, lines
 
     def start_server(self):
-        """R178: `start --run-dir D --build m1-dev [--debug-delay-ms N]`, after every refusal and before the first launch. A
+        """R178: `start --run-dir D --build m1-dev [--debug-delay-ms N]` (--build is --server-build's ID when given,
+        release plan Task 2), after every refusal and before the first launch. A
         start that exits non-zero, or after which D/server.pub is not 64 hex digits or D/server.pid holds no pid, refuses the
         run (Refusal: no copy starts) naming the cause and the tool's last line, after running the stop when D/server.pid
         names a server this start launched (server_ours: rpo_server.py leaves a server running when its ready line is
         late; a start refused because another run's server from D still runs stops nothing, review T2)."""
         a = self.a
         self.label = "the start of the local server"
-        args = ["start", "--run-dir", self.server_dir, "--build", SERVER_BUILD]
+        args = ["start", "--run-dir", self.server_dir, "--build", getattr(a, "server_build", None) or SERVER_BUILD]
         if getattr(a, "server_delay_ms", None) is not None:
             args += ["--debug-delay-ms", str(int(a.server_delay_ms))]
         self.server_pid_before = self.server_pid_text()
@@ -2400,6 +2413,11 @@ def build_parser():
                          "DIRECT datagram it receives; needs --server-run-dir; the other copy gets nothing)")
     ap.add_argument("--server-delay-ms",
                     help="the server's --debug-delay-ms (a whole number of 0 or more; needs --server-run-dir)")
+    ap.add_argument("--server-build",
+                    help=f"release plan Task 2: the build id the local server serves (its start's --build; default "
+                         f"{SERVER_BUILD}, the dev and test builds' kBuildId); a pair of a release-option exe gives its "
+                         "DOA4_NETPLAY_VERSION, e.g. 0.3.9 (letters, digits, '.', '_' and '-', not starting with '-'; needs "
+                         "--server-run-dir)")
     ap.add_argument("--server-counts-wait", type=float,
                     help=f"seconds to wait after the copies for a new counts line in the server's log (default "
                          f"{SERVER_COUNTS_WAIT:g}; needs --server-run-dir)")

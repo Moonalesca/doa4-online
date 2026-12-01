@@ -2,6 +2,7 @@
 rem Builds the netplay worktree this script lives in (docs/BUILDING.md section 6), with the SDK from DOA4_SDK
 rem (default: sdk-np1 beside this worktree, in forward slashes as docs/BUILDING.md section 6 asks).
 rem Usage: np_build.bat configure | build [snapshot-tag] | configure-rpo-test | build-rpo-test [snapshot-tag]
+rem        | configure-rpo-release | build-rpo-release [snapshot-tag]
 rem With a tag, the exe and its two DLLs are copied to out\build\win-amd64-release\np_bin\<tag>\.
 rem No errorlevel variable is read inside a parenthesised block: cmd expands it when the block is read.
 rem PGO (docs/PGO.md), configure only. DOA4_PGO unset: tools\pgo_source_id.py check decides (pgo\doa4.profdata is
@@ -19,18 +20,31 @@ rem win-amd64-rpo-test, configured with --fresh every time, so nothing of an ear
 rem to that folder's np_bin\<tag>\). The define never reaches the shared win-amd64-release folder: a CMake option is
 rem kept in a folder's cache, and CMakeLists.txt refuses it ON in any other folder (that refused configure still leaves
 rem it ON in the cache, so the shared configure passes -DDOA4_RPO_TEST_BUILD=OFF every time; the test configure passes
-rem no value, its preset sets ON). NP_PRESET, NP_FRESH and NP_RPO_OFF are set here from the verb only, never taken from
-rem the caller's environment. Any other verb (none included) is refused before anything runs.
+rem no value, its preset sets ON). Release plan Task 2: "configure-rpo-release" and "build-rpo-release [snapshot-tag]" do
+rem the same for the release build (the DOA4_RPO_RELEASE option: unset DOA4_RP is online, built-in server, build id
+rem DOA4_NETPLAY_VERSION) in out\build\win-amd64-rpo-release (preset win-amd64-rpo-release, --fresh every time: the
+rem version is a cached value, so a reused folder would keep an old one; snapshots to that folder's np_bin\<tag>\, never
+rem the shared folder's np_bin that the suites and pair tools pick from). Each configure clears the option its preset
+rem does not set: the shared one passes -DDOA4_RPO_TEST_BUILD=OFF -DDOA4_RPO_RELEASE=OFF, the test one
+rem -DDOA4_RPO_RELEASE=OFF, the release one -DDOA4_RPO_TEST_BUILD=OFF (never a value for its own option, which a -D
+rem would override). NP_PRESET, NP_FRESH and NP_RPO_OFF are set here from the verb only, never taken from the caller's
+rem environment. Any other verb (none included) is refused before anything runs.
 set "NP_PRESET=win-amd64-release"
 set "NP_FRESH="
-set "NP_RPO_OFF= -DDOA4_RPO_TEST_BUILD=OFF"
+set "NP_RPO_OFF= -DDOA4_RPO_TEST_BUILD=OFF -DDOA4_RPO_RELEASE=OFF"
 set "NP_VERB=%~1"
 if "%NP_VERB%"=="configure-rpo-test" set "NP_PRESET=win-amd64-rpo-test"
 if "%NP_VERB%"=="configure-rpo-test" set "NP_FRESH= --fresh"
-if "%NP_VERB%"=="configure-rpo-test" set "NP_RPO_OFF="
+if "%NP_VERB%"=="configure-rpo-test" set "NP_RPO_OFF= -DDOA4_RPO_RELEASE=OFF"
 if "%NP_VERB%"=="configure-rpo-test" set "NP_VERB=configure"
 if "%NP_VERB%"=="build-rpo-test" set "NP_PRESET=win-amd64-rpo-test"
 if "%NP_VERB%"=="build-rpo-test" set "NP_VERB=build"
+if "%NP_VERB%"=="configure-rpo-release" set "NP_PRESET=win-amd64-rpo-release"
+if "%NP_VERB%"=="configure-rpo-release" set "NP_FRESH= --fresh"
+if "%NP_VERB%"=="configure-rpo-release" set "NP_RPO_OFF= -DDOA4_RPO_TEST_BUILD=OFF"
+if "%NP_VERB%"=="configure-rpo-release" set "NP_VERB=configure"
+if "%NP_VERB%"=="build-rpo-release" set "NP_PRESET=win-amd64-rpo-release"
+if "%NP_VERB%"=="build-rpo-release" set "NP_VERB=build"
 if not "%NP_VERB%"=="configure" if not "%NP_VERB%"=="build" goto bad_verb
 set "PGO_GEN_DIR="
 if not defined DOA4_PGO goto pgo_dir_done
@@ -101,5 +115,5 @@ exit /b 0
 echo snapshot %2 exists
 exit /b 1
 :bad_verb
-echo np_build: refused: unknown verb "%~1" (configure, build [snapshot-tag], configure-rpo-test, build-rpo-test [snapshot-tag])
+echo np_build: refused: unknown verb "%~1" (configure, build [snapshot-tag], configure-rpo-test, build-rpo-test [snapshot-tag], configure-rpo-release, build-rpo-release [snapshot-tag])
 exit /b 2

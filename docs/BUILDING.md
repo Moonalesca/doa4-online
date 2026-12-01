@@ -147,9 +147,18 @@ Build Tools at `C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools` an
 second word, `np_build.bat build <tag>`, also copies the exe and its two DLLs to
 `out\build\win-amd64-release\np_bin\<tag>\`.
 
+An exe built with `configure` and `build` starts with `DOA4_RP` unset, which is off: no DOA ONLINE, no built-in
+server. Only the release build (the CMake option `DOA4_RPO_RELEASE`, which the release workflow passes) starts DOA
+ONLINE by default against the built-in server, with `DOA4_NETPLAY_VERSION` as its build id. To build that exe
+locally, `tools\np_build.bat configure-rpo-release` then `tools\np_build.bat build-rpo-release [tag]`: it builds in
+its own folder `out\build\win-amd64-rpo-release` (preset `win-amd64-rpo-release`, configured with `--fresh` every
+time, so the version in the folder's cache is always the current one), and a tag's snapshot goes to that folder's
+`np_bin\<tag>\`, never to the shared folder's. `configure` passes `-DDOA4_RPO_RELEASE=OFF` (and
+`-DDOA4_RPO_TEST_BUILD=OFF`) every time, so the shared folder never keeps the option.
+
 The same, by hand (this is what the script and the release workflow run; the workflow finds
-`VsDevCmd.bat` with `vswhere` and adds `-DDOA4_RELEASE_TAG=`, `-DDOA4_RELEASE_REPO=` and
-`-DDOA4_RELEASE_CHANNEL=alpha`):
+`VsDevCmd.bat` with `vswhere` and adds `-DDOA4_RELEASE_TAG=`, `-DDOA4_RELEASE_REPO=`,
+`-DDOA4_RELEASE_CHANNEL=alpha` and `-DDOA4_RPO_RELEASE=ON`):
 
 ```bat
 call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64
@@ -262,7 +271,9 @@ A release is built by the workflow `.github/workflows/netplay-release.yml`: it r
 host tests and the tool tests, stages the three game files, `SHA256SUMS.txt`, `THIRD_PARTY_NOTICES.md`
 and a zip with `tools/release_stage.py`, and publishes a pre-release. It stops with a clear message if a
 release of that version exists: raise `DOA4_NETPLAY_VERSION` first. The launcher is not part of the
-release for now.
+release for now. The workflow configures with `-DDOA4_RPO_RELEASE=ON`, and `release_stage.py` refuses a
+`dead_or_alive_4.exe` without the release build's marker (`kReleaseMarker` in `src/retail/rpo_config.h`), so a
+release never ships an exe that starts with DOA ONLINE off; it also refuses the two-PC test build's exe.
 
 Each version needs its section in `CHANGELOG.md` (newest first, `## <x.y.z> (<date>)` with `### New`,
 `### Fixed`, `### Notes`): the release notes and the zip's `README-netplay.txt` carry it

@@ -1601,6 +1601,15 @@ def test_bundle_refusals(root):
     marker = m.group(1).encode("ascii") if m else b"DOA4_RPO_TEST_BUILD (rpo_config.h holds no marker)"
     refused("test_build_exe", "dead_or_alive_4.exe", "DOA4_RPO_TEST_BUILD", "test build",
             mutate=lambda i: edit_file(i, "dead_or_alive_4.exe", lambda d: d[:100] + marker + d[100:]))
+    # release plan Task 2 (h): the release build (DOA4_RPO_RELEASE) starts online by default too, so it is never bundled
+    # here either; its marker is rpo_config.h's kReleaseMarker, and the needles are the release message's own (the
+    # test-build message and the build-id refusal hold neither)
+    with open(os.path.join(os.path.dirname(TOOLS), "src", "retail", "rpo_config.h"), encoding="utf-8") as f:
+        m = re.search(r'kReleaseMarker\[\]\s*=\s*"([^"\\]*)"\s*;', f.read())
+    check(m is not None, "np_bundle release-build row: rpo_config.h holds kReleaseMarker")
+    rel_marker = m.group(1).encode("ascii") if m else b"DOA4_RPO_RELEASE (rpo_config.h holds no marker)"
+    refused("release_build_exe", "dead_or_alive_4.exe", "DOA4_RPO_RELEASE", "release build",
+            mutate=lambda i: edit_file(i, "dead_or_alive_4.exe", lambda d: d[:100] + rel_marker + d[100:]))
     refused("no_userdata", "--userdata", "is not a folder", userdata=os.path.join(root, "nope"))
     refused("no_dpps", "--dpps", "is not a file", dpps=os.path.join(root, "nope.exe"))
     # an existing --out (the folder or the zip) is never overwritten or merged into
@@ -4828,7 +4837,7 @@ def rp_ns(root, **over):
               userdata_2=None, mask_1=None, mask_2=None, index_1="1", index_2="2", name_1="PLAYER1", name_2="PLAYER2",
               cache=os.path.join(root, "cache"), timeout=30.0, take_timeout=5.0, quit_grace=10.0, stall_timeout=60.0,
               diag=False, answers=None, quiet_pc=False, xma_trace=False, server_run_dir=None, server_delay_ms=None,
-              server_counts_wait=None, extras_request=False)
+              server_counts_wait=None, extras_request=False, server_build=None)
     ns.update(over)
     return types.SimpleNamespace(**ns)
 
@@ -7598,6 +7607,19 @@ def test_rp_pair_server_norp(root):
     check(rp_srv_gone(rp_pids(runs, "sn") + children) == [], "rp_pair server, no --rp: every process is gone")
 
 
+def test_rp_pair_server_build(root):
+    # release plan Task 2 (i): --server-build ID is passed to the server's start as --build ID (a local-server pair of a
+    # release-option exe, whose build id is the version); without it the start keeps --build m1-dev (test_rp_pair_server_env)
+    (code, out, runs), d = rp_srv_run(root, "sb", "both quit\n", "--server-build", "0.3.9", "--server-delay-ms", "3000",
+                                      "--server-counts-wait", "10")
+    v = rp_verdict(runs, "sb")
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair --server-build: the run is ok: exit {code}\n{v}\n{out}")
+    calls, children = rp_srv_calls(d)
+    check([c[0] for c in calls] == ["start", "stop"] and calls[0][1][2:] == ["--build", "0.3.9", "--debug-delay-ms", "3000"],
+          f"rp_pair --server-build 0.3.9: start --run-dir D --build 0.3.9 --debug-delay-ms 3000, then stop: {calls}")
+    check(rp_srv_gone(rp_pids(runs, "sb") + children) == [], "rp_pair --server-build: every process is gone")
+
+
 def test_rp_pair_server_refusals(root):
     # R177, R180 (items 1 and 6): refused before anything is made or started, the server tool never called
     d = os.path.join(root, "np_runs", "srv")
@@ -7615,6 +7637,17 @@ def test_rp_pair_server_refusals(root):
          "--block-direct-copy '3' is not a copy that runs (1 or 2; 1 with --solo)"),
         ("sbs", "1 quit\n", ("--server-run-dir", d, "--rp", "online", "--solo", "--block-direct-copy", "2"),
          "--block-direct-copy '2' is not a copy that runs (1 or 2; 1 with --solo)"),
+        # release plan Task 2 (audit S1): --server-build needs --server-run-dir, and is a build id the server's argv takes
+        ("sbn", "both quit\n", ("--server-build", "0.3.9"), "--server-build works only with --server-run-dir"),
+        ("sbe", "both quit\n", ("--server-run-dir", d, "--server-build", ""),
+         "--server-build '' is not a build id (letters, digits, '.', '_' and '-', not starting with '-')"),
+        ("sbh", "both quit\n", ("--server-run-dir", d, "--server-build=-0.3.9"),
+         "--server-build '-0.3.9' is not a build id (letters, digits, '.', '_' and '-', not starting with '-')"),
+        ("sbc", "both quit\n", ("--server-run-dir", d, "--server-build", "0.3.9 x"),
+         "--server-build '0.3.9 x' is not a build id (letters, digits, '.', '_' and '-', not starting with '-')"),
+        # a trailing line break: refused by a whole-string match, passed by a match anchored with $ (which allows one)
+        ("sbl", "both quit\n", ("--server-run-dir", d, "--server-build", "0.3.9\n"),
+         "--server-build '0.3.9\\n' is not a build id (letters, digits, '.', '_' and '-', not starting with '-')"),
         ("sstep", "1 quit\nserver stop\n", ("--solo",), "line 2: a server stop step needs --server-run-dir"),
         ("spar", "server start\n1 quit\n", ("--solo", "--server-run-dir", d), "line 1: a server step is 'server stop' and nothing else"),
     ]

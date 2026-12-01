@@ -21,7 +21,9 @@ a folder or matching *.xex, *.afs, *.sfd, *.dat (game data); a name that is not 
 twice; a staging folder that is not empty; a tag that is not <channel>-v<major>.<minor>.<patch>; a commit that is not
 hex; a CHANGELOG.md without a section for the tag's <major>.<minor>.<patch> (tools/changelog_section.py); a
 dead_or_alive_4.exe that holds TEST_BUILD_MARKER (the two-PC test build, DOA4_RPO_TEST_BUILD: real online Task 22,
-rulings R282 and R283; it starts online by default, so a release never carries it).
+rulings R282 and R283; it starts online by default, so a release never carries it); after that, a dead_or_alive_4.exe
+that lacks RELEASE_MARKER (not the release build, DOA4_RPO_RELEASE: release plan Task 2; every release, --doa2u
+included, ships the exe that starts DOA ONLINE by default).
 --changelog PATH (tests only) replaces the repository's CHANGELOG.md; --recomplauncher PATH (tests only) replaces the
 repository's recomplauncher.json (a missing file is refused). --extra NAME (tests only) adds one more name,
 relative to --build, so the refusal rules can be exercised.
@@ -71,6 +73,10 @@ THIRD_PARTY_LIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "doa
 # The text the two-PC test build logs at start and so holds in its exe (src/retail/rpo_config.h kTestBuildMarker, defined
 # under DOA4_RPO_TEST_BUILD only; tests/tools/test_release_tools.py compares the two). tools/rpo_bundle.py requires it.
 TEST_BUILD_MARKER = b"DOA4_RPO_TEST_BUILD: the two-PC test build (unset DOA4_RP is online, built-in server)"
+# The text the release build logs at start and so holds in its exe (src/retail/rpo_config.h kReleaseMarker, defined under
+# DOA4_RPO_RELEASE only; tests/tools/test_release_tools.py compares the two). A release exe must hold it (release plan
+# Task 2); tools/np_bundle.py refuses an exe that holds it.
+RELEASE_MARKER = b"DOA4_RPO_RELEASE: the release build (unset DOA4_RP is online, built-in server)"
 
 
 class Refused(Exception):
@@ -290,6 +296,10 @@ def check_args(a):
     if holds_marker(os.path.join(a.build, GAME_FILES[0])):
         raise Refused(f"{GAME_FILES[0]}: the two-PC test build (it holds the DOA4_RPO_TEST_BUILD marker): a release "
                       "never carries it")
+    if not holds_marker(os.path.join(a.build, GAME_FILES[0]), RELEASE_MARKER):
+        raise Refused(f"{GAME_FILES[0]}: not the release build (it lacks the DOA4_RPO_RELEASE marker, src/retail/rpo_config.h "
+                      "kReleaseMarker): a release carries only the exe configured with -DDOA4_RPO_RELEASE=ON, which starts "
+                      "DOA ONLINE by default")
     if not os.path.isfile(os.path.join(REPO, NOTICES)):
         raise Refused(f"{NOTICES}: missing in {REPO}")
     if not os.path.isfile(a.recomplauncher):

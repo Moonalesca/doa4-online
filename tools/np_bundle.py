@@ -31,7 +31,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.dont_write_bytecode = True  # the import below must not leave tools/__pycache__ in the tree
 sys.path.insert(0, HERE)  # -I leaves the script's folder off the path
-import release_stage  # noqa: E402  (holds_marker, TEST_BUILD_MARKER: the two-PC test build is never bundled here)
+import release_stage  # noqa: E402  (holds_marker, TEST_BUILD_MARKER, RELEASE_MARKER: neither build is bundled here)
 
 TEMPLATES = os.path.join(HERE, "np_bundle")
 BIN_FILES = ("dead_or_alive_4.exe", "rexruntime.dll", "TracyClient.dll")
@@ -343,6 +343,10 @@ def check_inputs(bin_dir, recs, userdata, dpps, out):
     if release_stage.holds_marker(os.path.join(bin_dir, BIN_FILES[0])):
         raise BundleError(f"{BIN_FILES[0]} in {bin_dir}: the two-PC test build (it holds the DOA4_RPO_TEST_BUILD marker): "
                           "never bundled here")
+    # Release plan Task 2: the release build (DOA4_RPO_RELEASE) starts online by default too; never in a replay bundle.
+    if release_stage.holds_marker(os.path.join(bin_dir, BIN_FILES[0]), release_stage.RELEASE_MARKER):
+        raise BundleError(f"{BIN_FILES[0]} in {bin_dir}: the release build (it holds the DOA4_RPO_RELEASE marker; it starts "
+                          "DOA ONLINE by default): never bundled here")
     if not os.path.isdir(userdata):
         raise BundleError(f"--userdata {userdata} is not a folder")
     if not os.path.isfile(dpps):
