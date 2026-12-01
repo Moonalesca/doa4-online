@@ -560,7 +560,8 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
     route's command hash>). An unlisted job's command and key are as before.
     solid_assets (fix 3 P4; the importer passes load_solid_assets()): a job whose asset is in it runs
     solid_command(python, worker_py, <its route>) (default default_solid_command, under the same rule as the
-    alternate default; whether or not the asset is also in alternate_assets); its key's command hash is
+    alternate default; every solid-listed asset is also on the alternate list, asserted by
+    SolidWorkerTests.test_list_shape, and solid_worker always composes with alt_worker); its key's command hash is
     reuse.solid_command_hash(<the route's command hash>). A solid job on the pivot route is ImportRefused before any job
     starts. A job not in solid_assets keeps the command and key it had without it."""
     if not 1 <= slot_cap <= MAX_SLOTS:

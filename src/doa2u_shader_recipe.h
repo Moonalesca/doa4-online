@@ -11,7 +11,8 @@
 namespace doa4::doa2u {
 
 // One piece of a shader: `length` bytes copied from guest memory at `address` (inside the loaded DOA4 image), or, when
-// `address` is 0, the next `length` bytes of the recipe's literal bytes (the patch authors' own changes).
+// `address` is 0, the next `length` bytes of the recipe's literal bytes (the patch authors' own changes,
+// plus, for material shaders 3 and 4, DOA4 Online's fix 3 bytes (MIT)).
 struct ShaderPiece {
   uint32_t address;
   uint32_t length;

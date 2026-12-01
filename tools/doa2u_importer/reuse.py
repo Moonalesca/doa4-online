@@ -167,8 +167,9 @@ def alternate_command_hash(base_hash, alt_worker=None):
 
 
 def solid_command_hash(base_hash, solid_worker=None, alt_worker=None):
-    """Fix 3 P4 (design D3): the command hash of a job whose asset is on data/solid_assets.json (whether or not it is
-    also on the alternate list), so its key covers the scripts it runs: the SHA-256 hex of
+    """Fix 3 P4 (design D3): the command hash of a job whose asset is on data/solid_assets.json (every such asset is also
+    on the alternate list, asserted by SolidWorkerTests.test_list_shape; solid_worker always composes with
+    alt_worker), so its key covers the scripts it runs: the SHA-256 hex of
     "solid/1:<SHA-256 of solid_worker.py>:<SHA-256 of alt_worker.py>:<base_hash>", base_hash = the job's route's
     command_hash (never command_hash of the solid prefix, which ends with the base word). Like the alternate key it
     does not hash pivot_worker.py, whose _bootstrap every solid child runs (accepted by precedent; the SHA pin tests
