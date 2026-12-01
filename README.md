@@ -42,7 +42,10 @@ folder; and, only for the swimsuits, your own **USA** copy of *Dead or Alive Xtr
      image (`.iso`) or its extracted folder. Nothing from DOAX2 is installed or downloaded: the game
      builds the swimsuits on your PC, which takes a few seconds on a recent PC, and writes about 300 MB
      into your saves folder (it needs about 364 MB free there). Press **Start without swimsuits** to
-     skip it; you can import later from the Esc menu ([DOAX2 swimsuits](#doax2-swimsuits)).
+     skip it; you can import later from the Esc menu ([DOAX2 swimsuits](#doax2-swimsuits-and-doa2u-costumes)).
+   - **Optional: the DOA2U costumes.** Below the swimsuits, pick your *Dead or Alive 2 Ultimate* disc image or
+     folder. The import runs while you play and takes about 10 minutes on a fast PC (longer on a slower one); restart
+     the game when it is done. See [DOAX2 swimsuits and DOA2U costumes](#doax2-swimsuits-and-doa2u-costumes).
 4. **Connect.** In the game press **Esc** and open the **Online** tab.
    - The **host** presses **Host**, then **Copy** to copy the code, and sends it to the friend.
    - The **friend** pastes the code and presses **Join**.
@@ -125,7 +128,9 @@ uses **Reach out** with the joiner's code; for a VPN, the host can also turn the
 desync, send the newest session's folder. If you pressed F8 during the session, send that session's folder too: it
 holds the trace files.
 
-## DOAX2 swimsuits
+## DOAX2 swimsuits and DOA2U costumes
+
+### DOAX2 swimsuits
 
 The game can build 34 swimsuits from *Dead or Alive Xtreme 2* as extra costumes for the girls. They
 come after each character's own and extra costumes on the costume select screen, and you can pick them
@@ -159,6 +164,26 @@ straight away on any save.
   player*, or *neither player*).
 - Two players without the swimsuits play exactly as before.
 - Two imports made by different versions of the importer count as different imports.
+
+### DOA2U costumes
+
+The game can also build the costumes of *Dead or Alive 2 Ultimate* as extra costumes. They come after each
+character's other costumes on the costume select screen.
+
+- **You need your own copy of DOA2U**, as a disc image (`.iso`) or its folder. A copy the costumes cannot be built
+  from is refused, and nothing is changed. The folder's name must use English letters for now. Windows only for now.
+- **Where:** on the first start, the setup screen has a DOA2U step under the swimsuits: pick the disc image or the
+  folder, and the import starts by itself once the game is set up (the game does not wait for it). Or any time in the
+  Esc menu: **Extras** tab, **Import DOA2U costumes...**. It shows its progress ("Converting: N of 256 jobs done",
+  then an estimate of the time left) and has **Cancel**.
+- **How long, how much:** the first import took 9 to 11 minutes on the developer's PC (AMD Ryzen 7 9800X3D, 32 GB
+  DDR5-5600, Samsung 990 PRO NVMe SSD); it can take longer on a slower PC. Importing again later reuses what was
+  already built, so it is much quicker (about 20 seconds when nothing changed). It needs about 3 GB free in your saves
+  folder while it works, and about 4.2 GB more from a disc image. The costumes go in `costumes\doa2u` in your saves
+  folder; DOA2U itself is only read.
+- **Restart to use them.** When the import is done, **Restart now** puts them in place. If the game closes while an
+  import is running, the next start offers **Import the DOA2U costumes again** or **Start without DOA2U costumes**.
+- **Offline only for now.** Online sessions use DOA4's own costumes, whether or not the players have DOA2U costumes.
 
 ## Colour costumes
 
@@ -317,7 +342,7 @@ The top of the Game tab:
   slider goes from 1 to 99, and 18 is retail ("Breast movement. 18 is the default amount of physics in retail
   DOA4."). It takes effect at once. Online, the host's setting is used for both players.
 - **DOAX2 swimsuits:** **Import DOAX2 swimsuits...** (or **Import again...**), then **Restart now** to
-  use them; see [DOAX2 swimsuits](#doax2-swimsuits).
+  use them; see [DOAX2 swimsuits](#doax2-swimsuits-and-doa2u-costumes).
 
 **Online**
 - **Play with a friend:** **Host** shows **Your code** (**Copy** puts it on the clipboard); the other
