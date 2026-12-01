@@ -431,18 +431,31 @@ void RunConvert(Job& job) {
   // line 1511: hand_donor = Model(*a.hands) (the girl's donor costume: her reference, Hitomi's kor02, Tina's tin01)
   std::optional<c::Model> hand_donor;
   std::vector<std::pair<int64_t, int64_t>> hand_objects;
+  // X040 W3 / W4 (--hand-tuck 0 0 0 0 --hand-pose-fade 20 45) and W2 (--wrist-sleeve 3 4 1 1) on the wrist_w suits only;
+  // the options are chosen once and passed to both PrepHands (the tuck) and BuildHands (the fade).
+  const bool wrist_w = job.level == Level::kX040 && FixFor(sr).wrist_w;
+  const hands::HandOptions& hand_opt = wrist_w ? hands::kWristW : hands::kM1;
   if (job.level >= Level::kL3) {
     step("hands_model");
     hand_donor.emplace(c::LoadModel("hand_donor", Need(in.hand_tpr, "hand donor .tpr"),
                                     cat_of(in.hand_cat, "hand donor .cat")));
     stage("hands_prep");  // line 1512
-    hand_objects = hands::PrepHands(chan2id, bo.objects, bo.bind4);
+    hand_objects = hands::PrepHands(chan2id, bo.objects, bo.bind4, hand_opt);
     if (tr.on()) {
       std::string s;
       for (const auto& [index, oid] : hand_objects) s += (s.empty() ? "" : ",") + std::to_string(index) + ":" + std::to_string(oid);
       tr.K("hands", s.empty() ? "-" : s);
       tr.State(bo.objects);
     }
+  }
+  if (wrist_w) {
+    // X040 W2 (rule W2, convert.py:1770-1777): the wrist sleeve, after prep_hands and before encode_objects. An untraced
+    // step (a stage would add an S line); with a trace on, the sleeve's bone sets go out as one B line (the text
+    // oracle_040_wref/tools/w2_run.py dumps for the Python, so a trace can be judged against oracle_040_wref/dump).
+    step("w2");
+    std::string dump;
+    wrist::SleeveWrists(bo.objects, chan2id, bo.bind4, wrist::kWristSleeve, tr.on() ? &dump : nullptr);
+    if (tr.on()) tr.B("w2_bones", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(dump.data()), dump.size()));
   }
   stage("encode");
   c::Encoded enc = c::EncodeObjects(ctx, bo.objects, bo.bind4);
@@ -457,7 +470,7 @@ void RunConvert(Job& job) {
   std::map<int64_t, std::vector<uint8_t>> hand_channels;  // hand_channels = build_hands(...) if hand_donor else None
   if (hand_donor) {
     stage("hands_build");  // line 1514
-    auto built = hands::BuildHands(*hand_donor, hand_objects, bo.objects, enc.geos, bo.bind4);
+    auto built = hands::BuildHands(*hand_donor, hand_objects, bo.objects, enc.geos, bo.bind4, hand_opt);
     if (tr.on()) {
       for (const auto& [index, blob] : built) tr.B("hand" + std::to_string(index), blob);
       tr.Geos(enc.geos, nullptr);
@@ -588,9 +601,8 @@ void RunConvert(Job& job) {
   out.cat = catx::Attach(base, mpv ? &*mpv : nullptr, cloth ? &*cloth : nullptr, hand_donor ? &hand_donor->Cat() : nullptr,
                           head_physics ? &head_physics->section : nullptr);
   tr.B("cat", out.cat);
-  if (job.level == Level::kX040) {  // the 0.4.0 fixes, per the suit's row (Tasks 4-8 fill the other passes)
-    const SuitFix& fix = FixFor(sr);
-    wrist::Pass(fix, out.tpr, out.cat);
+  if (job.level == Level::kX040) {  // the 0.4.0 fixes, per the suit's row (Tasks 5-8 fill the other passes; the W
+    const SuitFix& fix = FixFor(sr);  // sleeve, tuck and fade run mid-pipeline above, at w2 / hands_prep / hands_build)
     neck::Pass(fix, out.tpr, out.cat);
     chains::Pass(fix, out.tpr, out.cat);
     hair::Pass(fix, out.tpr, out.cat);

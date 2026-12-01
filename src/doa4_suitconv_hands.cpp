@@ -231,9 +231,18 @@ void AppendF32(std::vector<uint8_t>& b, double v) {
 
 }  // namespace
 
+double FadeT(double abs_rest_x, double wrist_x, const HandOptions& opt) {
+  // physics_port.py:878-883. m1: the literals (0.012, 0.018; 0.030 - 0.012 computed would give the same bits, the
+  // literal is kept). wrist_w: (f1 - f0) computed at run time, as the Python divides by it.
+  const double raw = !opt.fade_custom ? (abs_rest_x - wrist_x - 0.012) / 0.018
+                                      : (abs_rest_x - wrist_x - opt.fade_f0) / (opt.fade_f1 - opt.fade_f0);
+  const double lo = raw < 1.0 ? raw : 1.0;  // min(1.0, raw): the first wins on a tie, a NaN gives 1.0
+  return lo > 0.0 ? lo : 0.0;               // max(0.0, lo)
+}
+
 std::vector<std::pair<int64_t, int64_t>> PrepHands(const core::PyDict<int64_t, int64_t>& chan2id,
                                                    std::vector<std::optional<core::Object>>& objects,
-                                                   const core::PyDict<int64_t, Vec3>& bind4) {
+                                                   const core::PyDict<int64_t, Vec3>& bind4, const HandOptions& opt) {
   std::vector<std::pair<int64_t, int64_t>> out;
   for (int64_t index = 0; index < 2; ++index) {
     const int64_t code = kHandCodes[index];
@@ -247,8 +256,10 @@ std::vector<std::pair<int64_t, int64_t>> PrepHands(const core::PyDict<int64_t, i
                              Repr(p->decl_index) + "')");
       p->writable = true;
       bind4.At(oid);  // `bind4[oid]` is evaluated for the call (the tuck does not read it)
-      const OpenEdge edge = TuckOpenEdge(*p);
-      TuckArmEdge(objects, oid, edge);
+      // m1: _tuck_open_edge with its defaults, then _tuck_arm_edge. wrist_w (HAND_TUCK = (0, 0, 0, 0)):
+      // _tuck_open_edge(along=0.0, inward=0.0) and no arm tuck (`if a_al or a_in` is false), physics_port.py:741-752.
+      const OpenEdge edge = TuckOpenEdge(*p, opt.tuck_along, opt.tuck_inward);
+      if (opt.tuck_arm) TuckArmEdge(objects, oid, edge);
     }
     out.emplace_back(index, oid);
   }
@@ -258,7 +269,7 @@ std::vector<std::pair<int64_t, int64_t>> PrepHands(const core::PyDict<int64_t, i
 std::vector<std::pair<int64_t, std::vector<uint8_t>>> BuildHands(
     const core::Model& donor, const std::vector<std::pair<int64_t, int64_t>>& hand_objects,
     const std::vector<std::optional<core::Object>>& objects, const std::vector<tpr::ObjGeo>& geos,
-    const core::PyDict<int64_t, Vec3>& bind4, double tol) {
+    const core::PyDict<int64_t, Vec3>& bind4, const HandOptions& opt, double tol) {
   std::vector<std::pair<int64_t, std::vector<uint8_t>>> out;
   const core::Bytes& dcat = donor.Cat();
   for (const auto& [index, oid] : hand_objects) {
@@ -384,10 +395,9 @@ std::vector<std::pair<int64_t, std::vector<uint8_t>>> BuildHands(
       const auto& pose = mr.poses[i];
       for (size_t r : keep) {
         const double* x = pose.data() + r * 6;
-        // the wrist end stays where the forearm expects it: t = max(0.0, min(1.0, (abs(rest[r][0]) - wrist_x - 0.012) / 0.018))
-        const double raw = (std::fabs(rest[r][0]) - wrist_x - 0.012) / 0.018;
-        const double lo = raw < 1.0 ? raw : 1.0;  // min(1.0, raw): the first wins on a tie, a NaN gives 1.0
-        const double t = lo > 0.0 ? lo : 0.0;     // max(0.0, lo)
+        // the wrist end stays where the forearm expects it: t = max(0.0, min(1.0, (abs(rest[r][0]) - wrist_x - 0.012) / 0.018)),
+        // or with (f0, f1) for a wrist_w suit (FadeT)
+        const double t = FadeT(std::fabs(rest[r][0]), wrist_x, opt);
         const double k_w = t * t * (3 - 2 * t);
         double q[3];
         for (int c = 0; c < 3; ++c) q[c] = rest[r][c] + k_w * (x[c] - rest[r][c]);

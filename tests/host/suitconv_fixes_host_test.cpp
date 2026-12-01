@@ -8,17 +8,25 @@
 // the all-off row, and the rows where grouping by girl and by design prefix disagree); X040 Task 3, the T1 wrist twist
 // on synthetic suits (wrist::DetectT1Layout / TwistWrists): t1_layout_detect (A, B, neither, both, mixed, no type-2
 // map), t1_weight_formula (byte pins from the frozen Python patch() on the same input, both layouts), t1_refusals (one
-// row per refusal, each with its own reason text, files unchanged). Its real-data groups (oracle040_t1,
-// trace_x040_prefix_m1, t1_refusal_convert) are in suitconv_convert_host_test.cpp, beside the oracle environment.
+// row per refusal, each with its own reason text, files unchanged); X040 Task 4, the W sleeve / tuck / fade on synthetic
+// inputs: w4_fade_width, w3_zero_tuck_signed_zero, w2_synth, w2_refusals, w2_dot_fused. Its real-data groups
+// (oracle040_w, w2_bone_sets, trace_x040_prefix_m1, t1_refusal_convert) are in suitconv_convert_host_test.cpp, beside the
+// oracle environment.
 
 #include "../../src/doa4_gamefiles.h"
+#include "../../src/doa4_suitconv_core.h"
+#include "../../src/doa4_suitconv_hands.h"
 #include "../../src/doa4_suitconv_recipe.h"
 #include "../../src/doa4_suitconv_tpr.h"
 #include "../../src/doa4_suitconv_wrist.h"
 #include "suitconv_synth.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <deque>
+#include <memory>
+#include <stdexcept>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -613,6 +621,448 @@ void TestT1Refusals() {
   std::printf("t1_refusals: %zu rows\n", std::size(rows));
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// X040 Task 4: W2 wrist sleeve, W3 zero tuck, W4 pose fade on synthetic inputs typed here. Every pinned value comes from
+// the frozen snapshot's own code run on the same literals: doax2_work/oracle_040_wref/tools/w_pins.py under interpreter E
+// (log np_runs/x040/task4/pins/w_pins.log, ledger X040-E45).
+
+uint64_t Bits(double x) { return std::bit_cast<uint64_t>(x); }
+std::string Hex16(double x) {
+  char b[17];
+  std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(Bits(x)));
+  return b;
+}
+
+// w4_fade_width: the wrist_w fade divides by (45/1000 - 20/1000) computed at run time = 0.024999999999999998, not 0.025.
+// (a) three x where the two divisors give different t (w_pins.py's grid search; wrist_x = 0.001), (b) the clamps, (c) the
+// m1 option keeps 0.012 / 0.018 (expected t from the Python m1 formula on the same x).
+void TestW4FadeWidth() {
+  Group("w4_fade_width");
+  const double width = hands::kWristW.fade_f1 - hands::kWristW.fade_f0;
+  CKF(Bits(width) == 0x3f99999999999999ull && Bits(width) != Bits(0.025), "f1 - f0 = %s", Hex16(width).c_str());
+  CK(hands::kWristW.fade_custom && !hands::kM1.fade_custom);
+  const double wx = std::bit_cast<double>(0x3f50624dd2f1a9fcull);  // 0.001
+  const struct {
+    uint64_t x, t, t025, m1;
+  } rows[] = {
+      {0x3f9585f06f694468ull, 0x3f489374bc6a8101ull, 0x3f489374bc6a8100ull, 0x3fdc82d82d82d830ull},
+      {0x3fa1df3b645a1cacull, 0x3fe1cccccccccccdull, 0x3fe1ccccccccccccull, 0x3ff0000000000000ull},
+      {0x3fa78c7e28240b78ull, 0x3feffdf3b645a1cbull, 0x3feffdf3b645a1caull, 0x3ff0000000000000ull},
+  };
+  for (const auto& r : rows) {
+    const double x = std::bit_cast<double>(r.x);
+    const double t = hands::FadeT(x, wx, hands::kWristW), m = hands::FadeT(x, wx, hands::kM1);
+    CKF(Bits(t) == r.t && r.t != r.t025, "x %016llx: t %s (want %016llx; /0.025 gives %016llx)", (unsigned long long)r.x,
+        Hex16(t).c_str(), (unsigned long long)r.t, (unsigned long long)r.t025);
+    CKF(Bits(m) == r.m1, "x %016llx: m1 t %s (want %016llx)", (unsigned long long)r.x, Hex16(m).c_str(),
+        (unsigned long long)r.m1);
+  }
+  CK(Bits(hands::FadeT(0.015, wx, hands::kWristW)) == 0 && hands::FadeT(0.5, wx, hands::kWristW) == 1.0);  // clamps
+  CK(Bits(hands::FadeT(0.010, wx, hands::kM1)) == 0 && hands::FadeT(0.5, wx, hands::kM1) == 1.0);
+}
+
+// Owns the parts of a synthetic object list.
+struct SynthObjects {
+  std::deque<core::Part> parts;
+  std::vector<std::optional<core::Object>> objects;
+  core::PyDict<int64_t, int64_t> chan2id;
+  core::PyDict<int64_t, core::Vec3> bind4;
+  core::Part& NewPart() {
+    parts.emplace_back();
+    core::Part& p = parts.back();
+    p.raw_lens = {4};
+    p.raw_stride = 4;
+    return p;
+  }
+};
+core::Bytes MeshRec(uint32_t st, uint32_t cnt) {
+  core::Bytes m(0x20, 0);
+  for (int i = 0; i < 4; ++i) {
+    m[0x10 + i] = static_cast<uint8_t>(st >> (8 * (3 - i)));
+    m[0x14 + i] = static_cast<uint8_t>(cnt >> (8 * (3 - i)));
+  }
+  return m;
+}
+void AddVert(core::Part& p, core::Vec3 pos, std::vector<std::pair<int64_t, double>> w) {
+  core::Vert v;
+  v.pos = pos;
+  for (const auto& [b, x] : w) v.w4.Put(b, x);
+  const uint32_t raw = 0xA0000000u + static_cast<uint32_t>(p.verts.size());
+  for (int i = 0; i < 4; ++i) p.raws.push_back(static_cast<uint8_t>(raw >> (8 * (3 - i))));
+  p.verts.push_back(v);
+}
+// One 0xFFFF a b c run per triangle, one mesh over the whole buffer unless the caller sets meshes.
+void SetTris(core::Part& p, const std::vector<std::array<uint16_t, 3>>& tris) {
+  p.ib.clear();
+  for (const auto& t : tris)
+    for (uint16_t i : {uint16_t(0xFFFF), t[0], t[1], t[2]}) {
+      p.ib.push_back(static_cast<uint8_t>(i >> 8));
+      p.ib.push_back(static_cast<uint8_t>(i & 0xFF));
+    }
+  p.icount = static_cast<uint32_t>(p.ib.size() / 2);
+  p.meshes = {MeshRec(0, p.icount)};
+}
+
+// w3_zero_tuck_signed_zero (audit item 5): two pyramid hands, open at their base ring. Left (channel 0x900B, object 3):
+// apex at x -0.05, so toward = +1; A = v1 has x -0.0 (n > 1e-6): x becomes +0.0; C = v2 has y -0.0 with centre.y - y < 0:
+// y stays -0.0. Right (0x9005, object 4): apex at x +0.05, toward = -1; B = v1 has x -0.0 (n > 1e-6): -0.0 + (-1 * 0.0)
+// is -0.0, the inward statement adds r[0] / n * 0.0 = +0.0: +0.0; B' = v2 has x -0.0 and y, z equal to the centre (n = 0,
+// the inward statement is skipped): stays -0.0; D = v3 has y -0.0 with centre.y - y > 0: +0.0. Arm object 5 (palette
+// [3, 4]) has a vertex 0.0001 from A's old position and one 0.0001 from B's: the wrist_w option must leave them alone (no
+// arm tuck); the m1 option tucks them (each hand finds an arm vertex on its rim, so the arm tuck's own assert passes and
+// the fixture would see an arm tuck as changed bytes, not as that assert). Every coordinate bit is pinned from _tuck_open_edge (w_pins.py).
+struct W3Fixture {
+  SynthObjects s;
+  core::Part* arm = nullptr;
+};
+std::unique_ptr<W3Fixture> MakeW3() {
+  auto f = std::make_unique<W3Fixture>();
+  f->s.objects.resize(6);
+  const struct {
+    int64_t oid, code;
+    double apex;
+    core::Vec3 ring[4];
+  } hands_[] = {{3, 0x900B, -0.05, {{-0.0, 0.125, 0.0}, {0.0, -0.0, 0.125}, {0.0, -0.25, 0.0}, {0.0, -0.125, -0.125}}},
+                {4, 0x9005, 0.05, {{-0.0, 0.25, 0.0}, {-0.0, 0.125, 0.0}, {0.0, -0.0, 0.125}, {0.0, 0.125, -0.125}}}};
+  for (const auto& h : hands_) {
+    core::Part& p = f->s.NewPart();
+    AddVert(p, {h.apex, 0.0, 0.0}, {});
+    for (const auto& r : h.ring) AddVert(p, r, {});
+    SetTris(p, {{0, 1, 2}, {0, 2, 3}, {0, 3, 4}, {0, 4, 1}});
+    f->s.objects[static_cast<size_t>(h.oid)] = core::Object{{&p}, {}};
+    f->s.chan2id.Set(h.code, h.oid);
+    f->s.bind4.Set(h.oid, {0.0, 0.0, 0.0});
+  }
+  core::Part& a = f->s.NewPart();
+  AddVert(a, {0.0001, 0.125, 0.0}, {{3, 1.0}});
+  AddVert(a, {0.0001, 0.25, 0.0}, {{4, 1.0}});
+  AddVert(a, {0.5, 0.5, 0.5}, {{3, 1.0}});
+  SetTris(a, {});
+  f->s.objects[5] = core::Object{{&a}, {3, 4}};
+  f->arm = &a;
+  return f;
+}
+void TestW3ZeroTuckSignedZero() {
+  Group("w3_zero_tuck_signed_zero");
+  // w_pins.py "== W3": per hand, per option, the five vertices' x y z bits
+  const uint64_t want_w[2][5][3] = {
+      {{0xbfa999999999999aull, 0, 0}, {0, 0x3fc0000000000000ull, 0}, {0, 0x8000000000000000ull, 0x3fc0000000000000ull},
+       {0, 0xbfd0000000000000ull, 0}, {0, 0xbfc0000000000000ull, 0xbfc0000000000000ull}},
+      {{0x3fa999999999999aull, 0, 0}, {0, 0x3fd0000000000000ull, 0}, {0x8000000000000000ull, 0x3fc0000000000000ull, 0},
+       {0, 0, 0x3fc0000000000000ull}, {0, 0x3fc0000000000000ull, 0xbfc0000000000000ull}}};
+  const uint64_t want_m1[2][5][3] = {
+      {{0xbfa999999999999aull, 0, 0}, {0x3f90624dd2f1a9fcull, 0x3fbd70a3d70a3d71ull, 0},
+       {0x3f90624dd2f1a9fcull, 0xbf72515fdab8464eull, 0x3fbdb5d404a8f736ull},
+       {0x3f90624dd2f1a9fcull, 0xbfceb851eb851eb8ull, 0},
+       {0x3f90624dd2f1a9fcull, 0xbfbedaea02547b9bull, 0xbfbdb5d404a8f736ull}},
+      {{0x3fa999999999999aull, 0, 0}, {0xbf90624dd2f1a9fcull, 0x3fceb851eb851eb8ull, 0},
+       {0xbf90624dd2f1a9fcull, 0x3fc0000000000000ull, 0},
+       {0xbf90624dd2f1a9fcull, 0x3f7cf68d4fff04dcull, 0x3fbe30972b000fb2ull},
+       {0xbf90624dd2f1a9fcull, 0x3fc0000000000000ull, 0xbfbd70a3d70a3d71ull}}};
+  for (int opt = 0; opt < 2; ++opt) {
+    auto f = MakeW3();
+    const std::vector<core::Vert> arm_before = f->arm->verts;
+    const auto& o = opt == 0 ? hands::kWristW : hands::kM1;
+    bool threw = false;
+    std::string what;
+    try {
+      const auto ho = hands::PrepHands(f->s.chan2id, f->s.objects, f->s.bind4, o);
+      CK(ho.size() == 2 && ho[0].second == 3 && ho[1].second == 4);
+    } catch (const std::exception& e) {
+      threw = true;
+      what = e.what();
+    }
+    CKF(!threw, "%s: PrepHands threw %s", opt == 0 ? "wrist_w" : "m1", what.c_str());
+    const auto& want = opt == 0 ? want_w : want_m1;
+    int bad = 0;
+    for (int h = 0; h < 2; ++h) {
+      const core::Part& p = *f->s.objects[h == 0 ? 3 : 4]->ps[0];
+      for (int j = 0; j < 5 && j < static_cast<int>(p.verts.size()); ++j)
+        for (int c = 0; c < 3; ++c)
+          if (Bits(p.verts[j].pos[c]) != want[h][j][c]) {
+            ++bad;
+            std::printf("  %s hand %d v%d[%d]: %s, want %016llx\n", opt == 0 ? "wrist_w" : "m1", h, j, c,
+                        Hex16(p.verts[j].pos[c]).c_str(), (unsigned long long)want[h][j][c]);
+          }
+    }
+    CKF(bad == 0, "%s: %d coordinates differ from _tuck_open_edge", opt == 0 ? "wrist_w" : "m1", bad);
+    bool arm_same = f->arm->verts.size() == arm_before.size();
+    for (size_t j = 0; arm_same && j < arm_before.size(); ++j)
+      for (int c = 0; c < 3; ++c) arm_same = arm_same && Bits(f->arm->verts[j].pos[c]) == Bits(arm_before[j].pos[c]);
+    if (opt == 0) {
+      CKF(arm_same, "wrist_w: the arm edge is not tucked (its bytes are equal before and after)");
+    } else {
+      CKF(!arm_same, "m1: the arm edge is tucked (the fixture's arm vertex is on the rim)");
+    }
+  }
+}
+
+// The synthetic wrist band (w_pins.py band_objects): two sides, each a band object (20 with forearm 12 / hand 14; 21 with
+// 13 / 15, shifted +1.0 in y) holding one converted part of three 8-vertex rings at x 0, 0.01, 0.02 (forearm-only, a
+// blended ring with two tiny extra bones 7 (1.5e-6) and 9 (1e-5), hand-only) and 32 triangles; raws = 0xA0000000 + index,
+// srcv = the vertex index.
+struct BandOpts {
+  bool exact_axis = false;    // bind4 forearm (-0.25, 0, 0): the axis is exactly +x
+  int n_dummy = 0;            // extra unused vertices at x 5.0
+  bool degenerate = false;    // side 20 starts with triangle (0, 8, 24), vertex 24 a copy of vertex 0's position
+};
+constexpr double kRing[8][2] = {{0.02, 0.0},   {0.014, 0.014},   {0.0, 0.02},  {-0.014, 0.014},
+                                {-0.02, 0.0},  {-0.014, -0.014}, {0.0, -0.02}, {0.014, -0.014}};
+std::unique_ptr<SynthObjects> MakeBand(const BandOpts& o = {}) {
+  auto s = std::make_unique<SynthObjects>();
+  s->objects.resize(22);
+  const struct {
+    int64_t bid, fa, hd;
+    double dy;
+  } sides[] = {{20, 12, 14, 0.0}, {21, 13, 15, 1.0}};
+  for (const auto& sd : sides) {
+    core::Part& p = s->NewPart();
+    for (int r = 0; r < 3; ++r)
+      for (int k = 0; k < 8; ++k) {
+        const double x = r == 0 ? 0.0 : (r == 1 ? 0.01 : 0.02);
+        std::vector<std::pair<int64_t, double>> w;
+        if (r == 0) w = {{sd.fa, 1.0}};
+        if (r == 1) w = {{sd.fa, 0.5}, {sd.hd, 0.49998}, {7, 1.5e-6}, {9, 1e-5}};
+        if (r == 2) w = {{sd.hd, 1.0}};
+        AddVert(p, {x, kRing[k][0] + sd.dy, kRing[k][1]}, w);
+      }
+    std::vector<std::array<uint16_t, 3>> tris;
+    if (o.degenerate && sd.bid == 20) {
+      AddVert(p, p.verts[0].pos, {{sd.fa, 1.0}});
+      tris.push_back({0, 8, 24});
+    }
+    for (int d = 0; d < o.n_dummy; ++d) AddVert(p, {5.0, d * 0.001, 0.0}, {{sd.fa, 1.0}});
+    for (uint16_t r = 0; r < 2; ++r)
+      for (uint16_t k = 0; k < 8; ++k) {
+        const uint16_t a = r * 8 + k, b = r * 8 + (k + 1) % 8, c = (r + 1) * 8 + k, d = (r + 1) * 8 + (k + 1) % 8;
+        tris.push_back({a, b, c});
+        tris.push_back({b, d, c});
+      }
+    SetTris(p, tris);
+    p.has_srcv = true;
+    p.srcv.resize(p.verts.size());
+    for (size_t i = 0; i < p.srcv.size(); ++i) p.srcv[i].pos[0] = static_cast<double>(i);
+    s->objects[static_cast<size_t>(sd.bid)] = core::Object{{&p}, {sd.fa, sd.hd}};
+  }
+  s->chan2id.Set(0x9105, 20);
+  s->chan2id.Set(0x9005, 14);
+  s->chan2id.Set(0x910B, 21);
+  s->chan2id.Set(0x900B, 15);
+  s->bind4.Set(12, o.exact_axis ? core::Vec3{-0.25, 0.0, 0.0} : core::Vec3{-0.25, 0.001, 0.0005});
+  s->bind4.Set(14, {0.021, 0.0, 0.0});
+  s->bind4.Set(13, o.exact_axis ? core::Vec3{-0.25, 1.0, 0.0} : core::Vec3{-0.25, 1.0 + 0.001, 0.0005});
+  s->bind4.Set(15, {0.021, 1.0, 0.0});
+  return s;
+}
+// w_pins.py canon(): the band parts after the sleeve, as text.
+std::string BandCanon(const SynthObjects& s) {
+  std::string out;
+  for (int bid : {20, 21}) {
+    const core::Part& p = *s.objects[static_cast<size_t>(bid)]->ps[0];
+    out += "band " + std::to_string(bid) + " n " + std::to_string(p.verts.size()) + " icount " + std::to_string(p.icount) + "\n";
+    for (size_t i = 0; i < p.verts.size(); ++i) {
+      out += "v " + std::to_string(i) + " " + Hex16(p.verts[i].pos[0]) + " " + Hex16(p.verts[i].pos[1]) + " " +
+             Hex16(p.verts[i].pos[2]) + " |";
+      for (const auto& [b, w] : p.verts[i].w4.items()) {  // weights as float32 bits (the closed form = lstsq after it)
+        char h[12];
+        std::snprintf(h, sizeof h, "%08x", static_cast<unsigned>(std::bit_cast<uint32_t>(static_cast<float>(w))));
+        out += " " + std::to_string(b) + ":" + h;
+      }
+      out += " | ";
+      char h[3];
+      for (int k = 0; k < p.raw_stride; ++k) {
+        std::snprintf(h, sizeof h, "%02x", p.raws[i * p.raw_stride + k]);
+        out += h;
+      }
+      out += "\n";
+    }
+    auto hexb = [](const core::Bytes& b) {
+      std::string r;
+      char h[3];
+      for (uint8_t x : b) {
+        std::snprintf(h, sizeof h, "%02x", x);
+        r += h;
+      }
+      return r;
+    };
+    out += "ib " + hexb(p.ib) + "\n";
+    out += "meshes";
+    for (const auto& m : p.meshes) out += " " + hexb(m);
+    out += "\nsrcv";
+    for (const auto& sv : p.srcv) out += " " + std::to_string(static_cast<long long>(sv.pos[0]));
+    out += "\n";
+  }
+  return out;
+}
+void DumpText(const char* name, const std::string& text) {
+  const char* dir = std::getenv("DOA4_SUITCONV_DUMP_DIR");
+  if (!dir) return;
+  std::ofstream f(std::filesystem::path(dir) / name, std::ios::binary);
+  f.write(text.data(), static_cast<std::streamsize>(text.size()));
+}
+
+// w2_synth (audit item 3 (i)): SleeveWrists on the synthetic band, both ends (HAND_END 1) and the forearm end only
+// (HAND_END 0). Counts: per end 8 seam edges -> 8 ring vertices x (back, seam, nf = 2 front rings) = 32 new vertices
+// and 4 * (nf + 1) * 8 = 96 new triangles (both windings). The 1e-6 filter: bone 7 (1.5e-6 on the blended ring) reaches
+// every front vertex at <= 0.4 * 1.5e-6 and is dropped; bone 9 (1e-5) reaches them at >= 2e-6 and is kept, on exactly the
+// front rings (16 per end). Positions (float64 bits), weights (renormalised by ww / tot; as float32 bits, since the
+// closed form of lstsq equals numpy's lstsq after the float32 pack, not in every float64 bit: the first pin run compared
+// float64 bits and 23 of 128 lines differed by 1-2 ulps), raws, ib, meshes and the srcv extension: the whole canonical
+// text equals the Python's (its SHA-1 pinned; the C++ text goes to DOA4_SUITCONV_DUMP_DIR on a miss).
+void TestW2Synth() {
+  Group("w2_synth");
+  const struct {
+    const char* label;
+    int sleeve[4];
+    size_t new_per_side;
+    uint32_t icount;
+    const char* sha;
+  } rows[] = {{"both", {3, 4, 1, 1}, 64, 128 + 2 * 96 * 4, "799cff7c1e763398dd4c5010be8eec570b2bd9d2"},
+              {"forearm", {3, 4, 1, 0}, 32, 128 + 96 * 4, "d2eaf4ddd71a1dd032106e18bb87b9709386becc"}};
+  for (const auto& r : rows) {
+    auto s = MakeBand();
+    std::string what;
+    try {
+      wrist::SleeveWrists(s->objects, s->chan2id, s->bind4, r.sleeve);
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    CKF(what.empty(), "%s: SleeveWrists threw %s", r.label, what.c_str());
+    int b7 = 0, b9 = 0;
+    for (int bid : {20, 21}) {
+      const core::Part& p = *s->objects[static_cast<size_t>(bid)]->ps[0];
+      CKF(p.verts.size() == 24 + r.new_per_side && p.icount == r.icount && p.raws.size() == p.verts.size() * 4 &&
+              p.srcv.size() == p.verts.size(),
+          "%s band %d: %zu vertices (want %zu), icount %u (want %u)", r.label, bid, p.verts.size(), 24 + r.new_per_side,
+          p.icount, r.icount);
+      for (size_t i = 24; i < p.verts.size(); ++i) {
+        b7 += p.verts[i].w4.Contains(7);
+        b9 += p.verts[i].w4.Contains(9);
+      }
+    }
+    CKF(b7 == 0 && b9 == static_cast<int>(r.new_per_side), "%s: bone 7 on %d new vertices (want 0), bone 9 on %d (want %zu)",
+        r.label, b7, b9, r.new_per_side);
+    const std::string text = BandCanon(*s);
+    const std::string sha = doa4::gamefiles::Sha1Hex(reinterpret_cast<const uint8_t*>(text.data()), text.size());
+    CKF(sha == r.sha, "%s: canonical text %s, Python %s", r.label, sha.c_str(), r.sha);
+    if (sha != r.sha) DumpText((std::string("w2_synth_") + r.label + "_cpp.txt").c_str(), text);
+  }
+}
+
+// w2_refusals: one row per refusal, each with its fixed text (wrist.h).
+void TestW2Refusals() {
+  Group("w2_refusals");
+  using Mod = void (*)(SynthObjects&);
+  struct Row {
+    const char* name;
+    BandOpts o;
+    int hand_end;
+    Mod mod;
+    const char* what;
+  };
+  const Row rows[] = {
+      {"rigid band", {}, 1, [](SynthObjects& s) { s.objects[20]->pal.clear(); }, "wrist sleeve: band 0x9105 missing or rigid"},
+      {"two converted decls", {}, 1,
+       [](SynthObjects& s) {
+         core::Part& q = s.NewPart();
+         s.objects[20]->ps.push_back(&q);
+       },
+       "wrist sleeve: band 0x9105: expected one converted decl, got 2"},
+      {"h4", {}, 1, [](SynthObjects& s) { s.objects[20]->ps[0]->h4.emplace(); },
+       "wrist sleeve: band 0x9105: part with per-vertex extras"},
+      {"few cold edges", {}, 1, [](SynthObjects& s) { s.objects[20]->ps[0]->verts[0].w4.Put(14, 1e-6); },
+       "wrist sleeve: band 0x9105: too few forearm-only open edges (6)"},
+      {"two forearm bones", {}, 1,
+       [](SynthObjects& s) {
+         core::Weights w;
+         w.Put(16, 1.0);
+         s.objects[20]->ps[0]->verts[0].w4 = w;
+       },
+       "wrist sleeve: band 0x9105: expected one forearm bone, got 2"},
+      {"ring on the hand side", {}, 1, [](SynthObjects& s) { s.bind4.Set(12, {0.5, 0.001, 0.0005}); },
+       "wrist sleeve: band 0x9105: ring not on the forearm side"},
+      {"few hot edges", {}, 1, [](SynthObjects& s) { s.objects[20]->ps[0]->verts[16].w4.Put(14, 0.99); },
+       "wrist sleeve: band 0x9105: too few hand-only open edges (6)"},
+      {"hand ring not at the hand", {}, 1, [](SynthObjects& s) { s.bind4.Set(14, {0.03, 0.0, 0.0}); },
+       "wrist sleeve: band 0x9105: hand ring not at the hand"},
+      {"no mesh at the end", {}, 0,
+       [](SynthObjects& s) { s.objects[20]->ps[0]->meshes = {MeshRec(0, s.objects[20]->ps[0]->icount - 4)}; },
+       "wrist sleeve: band 0x9105: no mesh ends at the index buffer end"},
+      {"seam outside the last mesh", {}, 0,
+       [](SynthObjects& s) {
+         core::Part& p = *s.objects[20]->ps[0];
+         p.meshes = {MeshRec(0, 64), MeshRec(64, p.icount - 64)};
+       },
+       "wrist sleeve: band 0x9105: seam triangles outside the last mesh"},
+      {"65535 vertices", {false, 65535 - 24 - 32, false}, 0, nullptr, "wrist sleeve: band 0x9105: 65535 or more vertices"},
+      {"no channel", {}, 1, [](SynthObjects& s) {
+         core::PyDict<int64_t, int64_t> c;
+         c.Set(0x9005, 14);
+         c.Set(0x910B, 21);
+         c.Set(0x900B, 15);
+         s.chan2id = c;
+       },
+       "wrist sleeve: no channel 0x9105"},
+      {"no bind position", {}, 1, [](SynthObjects& s) {
+         core::PyDict<int64_t, core::Vec3> b;
+         b.Set(12, *s.bind4.Find(12));
+         b.Set(13, *s.bind4.Find(13));
+         b.Set(15, *s.bind4.Find(15));
+         s.bind4 = b;
+       },
+       "wrist sleeve: no bind position for object 14"},
+      {"degenerate triangle", {true, 0, true}, 1, nullptr, "wrist sleeve: band 0x9105: degenerate triangle at the front ring"},
+  };
+  int ok = 0;
+  for (const Row& r : rows) {
+    auto s = MakeBand(r.o);
+    if (r.mod) r.mod(*s);
+    const int sleeve[4] = {3, 4, 1, r.hand_end};
+    const core::Part& p = *s->objects[20]->ps[0];
+    const size_t n_before = p.verts.size();
+    const core::Bytes ib_before = p.ib;
+    std::string what = "(no throw)";
+    try {
+      wrist::SleeveWrists(s->objects, s->chan2id, s->bind4, sleeve);
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    const bool unchanged = p.verts.size() == n_before && p.ib == ib_before;
+    CKF(what == r.what && unchanged, "%s: '%s' (want '%s'), band 20 %s", r.name, what.c_str(), r.what,
+        unchanged ? "unchanged" : "CHANGED");
+    ok += what == r.what && unchanged;
+  }
+  // the unmodified band at 65535 - 24 - 33 extra vertices is accepted (the limit's other side)
+  {
+    auto s = MakeBand({false, 65535 - 24 - 33, false});
+    const int sleeve[4] = {3, 4, 1, 0};
+    std::string what;
+    try {
+      wrist::SleeveWrists(s->objects, s->chan2id, s->bind4, sleeve);
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    CKF(what.empty() && s->objects[20]->ps[0]->verts.size() == 65534u, "65534 vertices accepted: '%s', %zu", what.c_str(),
+        s->objects[20]->ps[0]->verts.size());
+  }
+  std::printf("w2_refusals: %d/%zu rows refused with their text, band unchanged\n", ok, std::size(rows));
+}
+
+// w2_dot_fused (audit item 7): numpy's `ab @ ap` is fused (OpenBLAS ddot); a plain left-to-right dot differs on this
+// (q, triangle). A = 0, B = b, C = (0, 0, -1), q.z = 0: numpy gives d1 = b @ q = +1.955e-20 (exact sign +), plain gives
+// 0.0, so plain takes the `d1 <= 0 and d2 <= 0` corner (r = A) while numpy goes on to the edge projection. Pinned from
+// wrist_backing._closest (w_pins.py "== DOT").
+void TestW2DotFused() {
+  Group("w2_dot_fused");
+  const auto D = [](uint64_t u) { return std::bit_cast<double>(u); };
+  const core::Vec3 b{D(0x3fa4a14e118995ddull), D(0x3fa6612c884428afull), 0.0};
+  const core::Vec3 q{D(0x3f838fed594cba0eull), D(0xbf820870c1ed5c92ull), 0.0};
+  const core::Vec3 r = wrist::ClosestPoint(q, {0.0, 0.0, 0.0}, b, {0.0, 0.0, -1.0});
+  CKF(Bits(r[0]) == 0x3c1072be4e05ee08ull && Bits(r[1]) == 0x3c11d7d36ad468c3ull && Bits(r[2]) == 0,
+      "closest %s %s %s (want 3c1072be4e05ee08 3c11d7d36ad468c3 0; plain dot gives A = 0 0 0)", Hex16(r[0]).c_str(),
+      Hex16(r[1]).c_str(), Hex16(r[2]).c_str());
+}
+
 }  // namespace
 
 // Runs this file's groups; adds their counts to *checks and *failures.
@@ -626,6 +1076,11 @@ void RunFixesGroups(int* checks, int* failures) {
   TestT1Refusals();
   TestT1ClipNegativeZero();
   TestT1PassThrows();
+  TestW4FadeWidth();
+  TestW3ZeroTuckSignedZero();
+  TestW2Synth();
+  TestW2Refusals();
+  TestW2DotFused();
   std::printf("suitconv_fixes: %d checks, %d failures\n", g_checks, g_failures);
   *checks += g_checks;
   *failures += g_failures;

@@ -3032,8 +3032,9 @@ static void TestH4AbsM1() { H4Abs(Level::kM1, "h4_abs_m1"); }
 // X040 Tasks 2-3: level kX040 runs every m1 stage and then the 0.4.0 passes, so for every suit the kX040 trace is the m1
 // trace plus exactly the lines the passes append after it: today "B t1_tpr" and "B t1_cat" (the T1 pass's two files,
 // each later task adds its own line). The files themselves: the .cat differs from m1's in exactly the 4 draw-op bytes on
-// a layout-A suit and in none on a layout-B suit, and the .tpr has grown (its bytes are judged by oracle040_t1).
-// (Mutations: one of the converter's m1 gates back to `== Level::kM1`; the T1 hook dropped.)
+// a layout-A suit and in none on a layout-B suit, and the .tpr has grown (its bytes are judged by oracle040_w).
+// X040 Task 4: the 8 wrist_w suits follow the rule written at their branch below (m1 prefix through S hands_prep).
+// (Mutations: one of the converter's m1 gates back to `== Level::kM1`; the T1 hook dropped; the W options on every suit.)
 static size_t DiffBytes(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
   size_t n = 0;
   for (size_t i = 0; i < a.size() && i < b.size(); ++i) n += a[i] != b[i];
@@ -3046,11 +3047,12 @@ static void TestTraceX040PrefixM1() {
   Group(group);
   InputSet* set = OpenSet(env);
   if (!set) return;
-  int equal = 0, n = 0;
+  int equal = 0, n = 0, equal_w = 0, n_w = 0;
   size_t lines = 0;
   for (const SuitRecipe& s : Suits()) {
     if (!OnlyAllows(s)) continue;
     ++n;
+    n_w += FixFor(s).wrist_w;
     const std::string stem = Stem(s);
     const GirlRecipe* girl = FindGirl(s.girl);
     CKF(girl != nullptr, "%s: no girl", stem.c_str());
@@ -3069,17 +3071,33 @@ static void TestTraceX040PrefixM1() {
     CKF(m1.has_value(), "%s: m1 converted (%s: %s)", stem.c_str(), fm.stage.c_str(), fm.what.c_str());
     CKF(x.has_value(), "%s: x040 converted (%s: %s)", stem.c_str(), fx.stage.c_str(), fx.what.c_str());
     if (!m1 || !x) continue;
-    // the trace: m1's lines, then exactly the passes' appended lines
-    bool prefix = tx.lines.size() == tm.lines.size() + 2;
-    for (size_t i = 0; prefix && i < tm.lines.size(); ++i) prefix = tx.lines[i] == tm.lines[i];
     const auto bline = [](const char* name, const std::vector<uint8_t>& b) {
       return std::string("B ") + name + " " + std::to_string(b.size()) + " " + doa4::gamefiles::Sha1Hex(b.data(), b.size());
     };
-    const bool tail = prefix && tx.lines[tm.lines.size()] == bline("t1_tpr", x->tpr) &&
-                      tx.lines[tm.lines.size() + 1] == bline("t1_cat", x->cat);
+    const size_t nx = tx.lines.size();
+    const bool tail = nx >= 2 && tx.lines[nx - 2] == bline("t1_tpr", x->tpr) && tx.lines[nx - 1] == bline("t1_cat", x->cat);
+    CKF(tail, "%s: the last two x040 trace lines are the t1_tpr / t1_cat B lines of the output", stem.c_str());
+    if (FixFor(s).wrist_w) {
+      // X040 Task 4: a wrist_w suit's tuck (hands_prep), sleeve (w2) and fade (hands_build) change the state from the
+      // hands_prep stage on: the m1 lines up to and including "S hands_prep" are a prefix of the x040 trace, the first
+      // differing line comes after it, and exactly one "B w2_bones" line follows. Its bytes are the sleeve's bone sets,
+      // judged by w2_bone_sets against the Python dump; the files are judged by oracle040_w (no 4/0-byte rule here).
+      size_t k = 0;
+      while (k < tm.lines.size() && tm.lines[k] != "S hands_prep") ++k;
+      bool pre = k < tm.lines.size() && nx > k;
+      for (size_t i = 0; pre && i <= k; ++i) pre = tx.lines[i] == tm.lines[i];
+      size_t w2 = 0;
+      for (const std::string& ln : tx.lines) w2 += ln.rfind("B w2_bones ", 0) == 0;
+      CKF(pre && w2 == 1, "%s: x040 trace = m1 trace up to line %zu (S hands_prep), then one w2_bones line (%zu)", stem.c_str(),
+          k, w2);
+      if (pre && w2 == 1 && tail) ++equal_w;
+      continue;
+    }
+    // the trace: m1's lines, then exactly the passes' appended lines
+    bool prefix = tx.lines.size() == tm.lines.size() + 2;
+    for (size_t i = 0; prefix && i < tm.lines.size(); ++i) prefix = tx.lines[i] == tm.lines[i];
     CKF(prefix && !tm.lines.empty(), "%s: x040 trace = m1 trace + 2 lines (%zu / %zu lines)", stem.c_str(), tx.lines.size(),
         tm.lines.size());
-    CKF(tail, "%s: the last two x040 trace lines are the t1_tpr / t1_cat B lines of the output", stem.c_str());
     // the files
     const bool layout_a = FixFor(s).t1 == T1Layout::kA;
     const size_t cat_diff = DiffBytes(x->cat, m1->cat);
@@ -3091,9 +3109,10 @@ static void TestTraceX040PrefixM1() {
     lines += tm.lines.size();
     if (prefix && tail && ec && et) ++equal;
   }
-  std::printf("%s: %d/%d suits: x040 trace = m1 trace + t1_tpr/t1_cat lines, .cat 4/0 bytes from m1 (%zu m1 trace lines)\n",
-              group, equal, n, lines);
-  if (!Env("DOA4_SUITCONV_ONLY")) CK(n == 34 && equal == 34);
+  std::printf("%s: %d/%d suits without wrist_w: x040 trace = m1 trace + t1_tpr/t1_cat lines, .cat 4/0 bytes from m1 (%zu "
+              "m1 trace lines); %d/%d wrist_w suits: m1 prefix through S hands_prep, one w2_bones line, t1 lines last\n",
+              group, equal, n - n_w, lines, equal_w, n_w);
+  if (!Env("DOA4_SUITCONV_ONLY")) CK(n - n_w == 26 && equal == 26 && n_w == 8 && equal_w == 8);
 }
 
 // ---- X040 Task 3: the T1 wrist twist on the real suits ----
@@ -3101,8 +3120,8 @@ static void TestTraceX040PrefixM1() {
 // oracle is m1 + T1 alone (coverage map row 3: every fix flag off) must equal it byte for byte.
 // DOA4_SUITCONV_T1REF_DIR: R34, the T1-only reference of all 34 (doax2_work/oracle_040_t1ref, made by
 // tools/make_r34.py: the frozen snapshot's patch() on the m1 files these groups test against, ledger X040-E41; its control
-// R34 == oracle_040 on the 12 held 24/24). All 34 suits at kX040 must equal it until the next pass lands (Tasks 4-8 move
-// suits from R34 to oracle_040). Comparisons go through each folder's SHA1SUMS.txt, whose own SHA-1 is pinned; a file is
+// R34 == oracle_040 on the 12 held 24/24). Since Task 4 it is the reference of the 14 suits no ported flag changes yet
+// (oracle040_w below; Tasks 5-8 move suits from R34 to oracle_040). Comparisons go through each folder's SHA1SUMS.txt, whose own SHA-1 is pinned; a file is
 // read only for a mismatch's diagnosis, after its hash is checked against those sums.
 static constexpr const char* kOracle040Sums = "d83a9e2ec9df4739f2baa2ce2a5b723da38b2806";
 static constexpr const char* kT1RefSums = "2ba70c139d4f3a2387bed463df989edbf41b279b";
@@ -3144,27 +3163,115 @@ static std::string MismatchNote(const char* dir, const std::map<std::string, std
   return buf;
 }
 
-static void TestOracle040T1() {
-  const char* group = "oracle040_t1";
+// X040 Task 4 (ruling X040-R26 item 2). After the W sleeve / tuck / fade the reference of each suit is exactly one of:
+// R16 = oracle_040 for the 12 T1-only suits and the 4 Hitomi W suits (coverage rows 3-4: their flags are all ported now);
+// R34W = DOA4_SUITCONV_WREF_DIR (doax2_work/oracle_040_wref, tools/make_r34w.py, ledger X040-E44: the snapshot's convert.py
+// with the W flags only + T1, positive control 8/8 on the Hitomi 4) for the Kokoro 4 W suits, whose oracle also needs E1
+// (Task 5); R34 (m1 + T1) for the other 14. 16 + 4 + 14 == 34, each suit compared once.
+static constexpr const char* kWRefSums = "dfd268e608ba86a3a8028256fdc901265297f8a4";
+static const char* const kHitomiW[] = {"vht_cs_f", "vht_sp_h", "vht_on_e", "vks_wi_b"};
+static const char* const kKokoroW[] = {"vco_cs_i", "vco_sk_c", "vhe_on_c", "vco_ch_f"};
+template <size_t N>
+static bool InList(const char* const (&list)[N], const char* design) {
+  for (const char* d : list)
+    if (std::string(d) == design) return true;
+  return false;
+}
+
+// w2_bone_sets (audit item 3, ruling X040-R26 item 3): the sleeve's bone sets on the 8 W suits, the C++ "B w2_bones" trace
+// line against the Python dump of the same suit (oracle_040_wref/dump/<stem>.txt, written by tools/w2_run.py around the
+// snapshot's sleeve_wrists in the R34W driver: per new vertex its (bone, float64 weight bits) in dict order). The dump is
+// per girl (the band is the body's); each dump file's SHA-1 is pinned and checked before it is used.
+static void TestW2BoneSets() {
+  const char* group = "w2_bone_sets";
+  OracleEnv env;
+  if (!OracleEnvOrSkip(group, &env, false)) return;
+  const char* wref = Env("DOA4_SUITCONV_WREF_DIR");
+  if (!wref) return SkipGroup(group, "DOA4_SUITCONV_WREF_DIR");
+  Group(group);
+  InputSet* set = OpenSet(env);
+  if (!set) return;
+  int n = 0, eq = 0;
+  for (const SuitRecipe& s : Suits()) {
+    if (!OnlyAllows(s) || !FixFor(s).wrist_w) continue;
+    ++n;
+    const std::string stem = Stem(s);
+    const char* pinned = InList(kHitomiW, s.design) ? "4b9594a976b3d40ec0446a138ad6224fafcaac25"
+                                                    : "73d78949ace984ea37059ccec275e6c8985db9b5";
+    const auto dump = ReadFile(fs::path(wref) / "dump" / (stem + ".txt"));
+    const bool dump_ok = dump && Sha1Of(*dump) == pinned;
+    CKF(dump_ok, "%s: dump/%s.txt missing or not its pinned SHA-1 %s", stem.c_str(), stem.c_str(), pinned);
+    const GirlRecipe* girl = FindGirl(s.girl);
+    if (!girl || !dump_ok) continue;
+    const SuitInputs in = ReadSuitInputs(*set, s, *girl);
+    MemTrace tx;
+    ConvertFailure f;
+    const auto x = ConvertSuit(s, *girl, in, Level::kX040, nullptr, &tx, &f);
+    CKF(x.has_value(), "%s: x040 converted (%s: %s)", stem.c_str(), f.stage.c_str(), f.what.c_str());
+    // the Python dump with each float64 weight packed to float32 (the closed form of lstsq equals numpy's lstsq after the
+    // pack, CENSUS.md row 15, not in every float64 bit): bone sets and order exact, weights as the output stores them
+    std::string conv;
+    size_t n_w = 0;
+    for (const std::string& ln : SplitLines(*dump)) {
+      if (ln.rfind("v ", 0) != 0) {
+        conv += ln + "\n";
+        continue;
+      }
+      size_t sp = ln.find(' ', 2);
+      std::string out = ln.substr(0, sp);
+      while (sp != std::string::npos) {
+        const size_t nx = ln.find(' ', sp + 1);
+        const std::string tok = ln.substr(sp + 1, nx == std::string::npos ? std::string::npos : nx - sp - 1);
+        const size_t colon = tok.find(':');
+        const uint64_t bits = std::strtoull(tok.substr(colon + 1).c_str(), nullptr, 16);
+        char h[12];
+        std::snprintf(h, sizeof h, "%08x", static_cast<unsigned>(std::bit_cast<uint32_t>(static_cast<float>(std::bit_cast<double>(bits)))));
+        out += " " + tok.substr(0, colon) + ":" + h;
+        ++n_w;
+        sp = nx;
+      }
+      conv += out + "\n";
+    }
+    const std::vector<uint8_t> cb(conv.begin(), conv.end());
+    const std::string want = "B w2_bones " + std::to_string(cb.size()) + " " + Sha1Of(cb);
+    std::string got = "(none)";
+    for (const std::string& ln : tx.lines)
+      if (ln.rfind("B w2_bones ", 0) == 0) got = ln;
+    CKF(got == want, "%s: '%s', Python dump '%s'", stem.c_str(), got.c_str(), want.c_str());
+    std::printf("  %s: bone sets and float32 weights (%zu) %s\n", stem.c_str(), n_w,
+                got == want ? "equal the Python dump" : "DIFFER");
+    eq += got == want;
+  }
+  std::printf("%s: %d/%d wrist_w suits: the sleeve's bone sets equal the Python dump\n", group, eq, n);
+  if (!Env("DOA4_SUITCONV_ONLY")) CK(n == 8 && eq == 8);
+}
+
+static void TestOracle040W() {
+  const char* group = "oracle040_w";
   OracleEnv env;
   if (!OracleEnvOrSkip(group, &env, false)) return;
   const char* o40 = Env("DOA4_SUITCONV_ORACLE040_DIR");
   const char* t1r = Env("DOA4_SUITCONV_T1REF_DIR");
+  const char* wref = Env("DOA4_SUITCONV_WREF_DIR");
   if (!o40) return SkipGroup(group, "DOA4_SUITCONV_ORACLE040_DIR");
   if (!t1r) return SkipGroup(group, "DOA4_SUITCONV_T1REF_DIR");
+  if (!wref) return SkipGroup(group, "DOA4_SUITCONV_WREF_DIR");
   Group(group);
   const auto s40 = LoadSums(o40, kOracle040Sums, 69);
   const auto s34 = LoadSums(t1r, kT1RefSums, 68);
-  if (s40.empty() || s34.empty()) return;
+  const auto sw = LoadSums(wref, kWRefSums, 8);
+  if (s40.empty() || s34.empty() || sw.empty()) return;
   InputSet* set = OpenSet(env);
   if (!set) return;
-  int n12 = 0, eq12 = 0, n34 = 0, eq34 = 0;
+  int n16 = 0, eq16 = 0, n14 = 0, eq14 = 0, n4 = 0, eq4 = 0;
   for (const SuitRecipe& s : Suits()) {
     if (!OnlyAllows(s)) continue;
     const std::string stem = Stem(s);
-    const bool t1only = std::find_if(std::begin(kT1Only), std::end(kT1Only), [&](const char* d) {
-                          return std::string(d) == s.design;
-                        }) != std::end(kT1Only);
+    const bool r16 = InList(kT1Only, s.design) || InList(kHitomiW, s.design);
+    const bool r4 = InList(kKokoroW, s.design);
+    const char* dir = r16 ? o40 : (r4 ? wref : t1r);
+    const auto& sums = r16 ? s40 : (r4 ? sw : s34);
+    const char* rname = r16 ? "oracle_040" : (r4 ? "R34W" : "R34");
     const GirlRecipe* girl = FindGirl(s.girl);
     CKF(girl != nullptr, "%s: no girl", stem.c_str());
     if (!girl) continue;
@@ -3175,34 +3282,27 @@ static void TestOracle040T1() {
       CKF(false, "%s: ReadSuitInputs: %s", stem.c_str(), e.what());
       continue;
     }
-    ++n34;
-    n12 += t1only;
+    (r16 ? n16 : (r4 ? n4 : n14)) += 1;
     ConvertFailure f;
     const auto x = ConvertSuit(s, *girl, in, Level::kX040, nullptr, nullptr, &f);
     CKF(x.has_value(), "%s: x040 converted (%s: %s)", stem.c_str(), f.stage.c_str(), f.what.c_str());
     if (!x) continue;
-    bool all34 = true, all12 = true;
+    bool all = true;
     for (const auto& [ext, b] : {std::pair{".tpr", &x->tpr}, std::pair{".cat", &x->cat}}) {
       const std::string name = stem + ext, sha = Sha1Of(*b);
-      const auto r = s34.find(name);
-      const bool ok34 = r != s34.end() && r->second == sha;
-      CKF(ok34, "%s equals R34 (%s)", name.c_str(), ok34 ? "" : MismatchNote(t1r, s34, name, *b).c_str());
-      all34 = all34 && ok34;
-      if (t1only) {
-        const auto o = s40.find(name);
-        const bool ok12 = o != s40.end() && o->second == sha;
-        const std::string note = ok12 ? "" : MismatchNote(o40, s40, name, *b);
-        CKF(ok12, "%s equals oracle_040 (%s)", name.c_str(), note.c_str());
-        std::printf("  oracle_040 %s: %s\n", name.c_str(), ok12 ? "equal" : note.c_str());  // past the FAIL print cap too
-        all12 = all12 && ok12;
-      }
+      const auto r = sums.find(name);
+      const bool ok = r != sums.end() && r->second == sha;
+      const std::string note = ok ? "" : MismatchNote(dir, sums, name, *b);
+      CKF(ok, "%s equals %s (%s)", name.c_str(), rname, note.c_str());
+      if (r16 || r4) std::printf("  %s %s: %s\n", rname, name.c_str(), ok ? "equal" : note.c_str());  // past the FAIL cap
+      all = all && ok;
     }
-    eq34 += all34;
-    eq12 += t1only && all12;
+    (r16 ? eq16 : (r4 ? eq4 : eq14)) += all;
   }
-  std::printf("%s: %d/%d T1-only suits equal oracle_040 (both files); %d/%d suits equal R34 (both files)\n", group, eq12,
-              n12, eq34, n34);
-  if (!Env("DOA4_SUITCONV_ONLY")) CK(n12 == 12 && eq12 == 12 && n34 == 34 && eq34 == 34);
+  std::printf("%s: %d/%d suits equal oracle_040 (12 T1-only + 4 Hitomi W); %d/%d Kokoro W suits equal R34W; %d/%d other "
+              "suits equal R34 (both files each)\n",
+              group, eq16, n16, eq4, n4, eq14, n14);
+  if (!Env("DOA4_SUITCONV_ONLY")) CK(n16 == 16 && eq16 == 16 && n4 == 4 && eq4 == 4 && n14 == 14 && eq14 == 14);
 }
 
 // X040 Task 3 (audit item 1): a T1 refusal fails the suit at stage "t1" with the refusal's reason, through the real
@@ -3300,7 +3400,8 @@ int main() {
   RunGroup(TestOracleM1Cloth, "oracle_m1_cloth");
   RunGroup(TestOracleM1Gen, "oracle_m1_gen");
   RunGroup(TestTraceX040PrefixM1, "trace_x040_prefix_m1");
-  RunGroup(TestOracle040T1, "oracle040_t1");
+  RunGroup(TestOracle040W, "oracle040_w");
+  RunGroup(TestW2BoneSets, "w2_bone_sets");
   RunGroup(TestT1RefusalConvert, "t1_refusal_convert");
   RunGroup(TestArgsortIsWhatMatters, "argsort_is_what_matters");
   RunGroup(TestTraceM1, "trace_m1");

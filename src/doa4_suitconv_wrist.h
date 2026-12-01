@@ -23,13 +23,51 @@
 #include <string>
 #include <vector>
 
+#include "doa4_suitconv_core.h"
 #include "doa4_suitconv_recipe.h"
 
 namespace doa4::suitconv::wrist {
 
-// The 0.4.0 wrist pass (W sleeve, hand tuck, hand pose fade) over one suit's converted .tpr and .cat. Empty until X040
-// Task 4.
-void Pass(const SuitFix& fix, std::vector<uint8_t>& tpr, std::vector<uint8_t>& cat);
+// ---- W2 wrist sleeve (X040 Task 4): a port of sleeve_wrists in the snapshot's physics_spike/scripts/wrist_backing.py:132
+// (WB:n below). Mid-pipeline, not a pass over the finished files: ConvertSuit runs it at kX040 on a wrist_w suit after
+// PrepHands (the W3 tuck) and before EncodeObjects (Python: prep_hands, sleeve_wrists, chain_port.prep, encode_objects),
+// as step "w2". The hand tuck (W3) and the pose fade (W4) are hands::HandOptions (doa4_suitconv_hands.h).
+//
+// The flag line of every wrist_w suit (oracle_040/flags.tsv): `--wrist-sleeve 3 4 1 1 --hand-tuck 0 0 0 0
+// --hand-pose-fade 20 45`, i.e. BACK 3 mm, FRONT 4 mm, DEPTH 1 mm, HAND_END on.
+inline constexpr int kWristSleeve[4] = {3, 4, 1, 1};
+
+// Per side (band 0x9105 with hand 0x9005, band 0x910B with hand 0x900B): the band object's one converted part gets three
+// or more rings of new vertices copied from its forearm-only open edge (back = BACK toward the elbow, the seam, and the
+// front rings every <= 3 mm up to FRONT toward the hand, each DEPTH toward the arm axis; the front rings take the band's
+// barycentric weights at the closest band point, weights <= 1e-6 dropped, renormalised) and both windings of the
+// triangles between them, appended to the part's last mesh; with HAND_END the same at the band's hand-only open edge.
+// Numerics: every 3-vector `@` is num::NpDotFused; np.linalg.norm without axis is sqrt(NpDotFused(v, v)); with axis=1
+// it is sqrt(NpSumLastAxis(squares)); np.cross is numpy's formula; the weld key is hands::WeldCoord; lstsq is the closed
+// form of oracle_040/census/CENSUS.md (Step 3), equal to lstsq on all 8 W suits; sum(w.values()) is num::PySum.
+//
+// Refusals (core::Fail, stage "w2"; each WB assert / KeyError has its own fixed text, "wrist sleeve: " + one of):
+//   "band <code> missing or rigid" (WB:141), "band <code>: expected one converted decl, got <n>" (:143),
+//   "band <code>: part with per-vertex extras" (:145), "band <code>: too few forearm-only open edges (<n>)" (:165),
+//   "band <code>: expected one forearm bone, got <n>" (:167), "band <code>: ring not on the forearm side" (:172),
+//   "band <code>: too few hand-only open edges (<n>)" (:176), "band <code>: hand ring not at the hand" (:177),
+//   "band <code>: no mesh ends at the index buffer end" (:187), "band <code>: seam triangles outside the last mesh" (:190),
+//   "band <code>: 65535 or more vertices" (:223), "band <code>: sleeve triangles lost in the strip" (:247),
+//   "no channel <code>" / "no bind position for object <id>" (KeyError of chan2id / bind4),
+//   "band <code>: degenerate triangle at the front ring" (the closed form's den == 0 or a non-finite l1 / l2).
+// Differences from the Python, on inputs the 8 W suits do not have: a degenerate closest triangle is refused (Python's
+// lstsq would return its minimum-norm answer); every refusal is checked before the part is changed for that end.
+// The closed form equals lstsq after the float32 pack (CENSUS.md row 15: whole suits byte-equal), not in every float64
+// bit (a weight can differ by 1-2 ulps). Python's report.append text is not ported. `dump` (may be null) receives one line
+// per side and per new vertex, "side 0x9105 n0 <n0> new <k>" then "v <index> <bone>:<8 hex digits of the weight's
+// float32 bits> ..." in dict order: the text tools/w2_run.py of oracle_040_wref writes for the Python, with each float64
+// weight there packed to float32.
+void SleeveWrists(std::vector<std::optional<core::Object>>& objects, const core::PyDict<int64_t, int64_t>& chan2id,
+                  const core::PyDict<int64_t, core::Vec3>& bind4, const int (&sleeve)[4], std::string* dump = nullptr);
+
+// _closest(q, T) for one triangle (WB:35-64, the loop body): the closest point of triangle (a, b, c) to q, Ericson
+// 5.1.5 with numpy's `@` (NpDotFused). Exposed for the w2_dot_fused pin.
+core::Vec3 ClosestPoint(const core::Vec3& q, const core::Vec3& a, const core::Vec3& b, const core::Vec3& c);
 
 // The forearm layout the .cat's type-2 map draws, both sides checked: kA when 90 04 and 90 0a are drawn (and no 91 20 /
 // 91 21), kB when 91 20 and 91 21 are drawn without 90 04 / 90 0a. nullopt, with *why filled, for a map that draws
