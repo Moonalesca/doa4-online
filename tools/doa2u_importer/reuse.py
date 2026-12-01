@@ -11,7 +11,9 @@ inputs:
     "datahdd2.afs"}: {"size", "sha256"}, each file hashed once per run (input_pins(), called once by the importer);
   - command_hash: the SHA-256 of the script the route's command runs (the editor route's _internal/worker.py is a
     bootstrap into engine.zip, which engine_hashes covers; the pivot route's is our pivot_worker.py); for an asset on
-    data/alternate_assets.json, alternate_command_hash(<that hash>), which also covers alt_worker.py (fix 2b P6).
+    data/alternate_assets.json, alternate_command_hash(<that hash>), which also covers alt_worker.py (fix 2b P6); for
+    an asset on data/solid_assets.json, solid_command_hash(<that hash>), which covers solid_worker.py and alt_worker.py
+    (fix 3 P4).
 Store(root) keeps one folder per key, <root>/<key>/ (the import's root is <ud>/costumes_work/doa2u-reuse/), holding
 copies of the outputs at their relative paths (runtime/<target>.tpr, .cat, doa2u-*.bin) and entry.json with each
 output's SHA-256 and size plus the conversion's status, comparison, known-copy list and note. put() copies into a temp
@@ -162,6 +164,24 @@ def alternate_command_hash(base_hash, alt_worker=None):
     if alt_worker is None:
         alt_worker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "alt_worker.py")
     return hashlib.sha256(("alternate/1:%s:%s" % (_sha256(alt_worker), base_hash)).encode("ascii")).hexdigest()
+
+
+def solid_command_hash(base_hash, solid_worker=None, alt_worker=None):
+    """Fix 3 P4 (design D3): the command hash of a job whose asset is on data/solid_assets.json (every such asset is also
+    on the alternate list, asserted by SolidWorkerTests.test_list_shape; solid_worker always composes with
+    alt_worker), so its key covers the scripts it runs: the SHA-256 hex of
+    "solid/1:<SHA-256 of solid_worker.py>:<SHA-256 of alt_worker.py>:<base_hash>", base_hash = the job's route's
+    command_hash (never command_hash of the solid prefix, which ends with the base word). Like the alternate key it
+    does not hash pivot_worker.py, whose _bootstrap every solid child runs (accepted by precedent; the SHA pin tests
+    cover it). solid_worker / alt_worker: the scripts' paths, default the importer's own beside this module
+    (convert.SOLID_WORKER, convert.ALT_WORKER)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if solid_worker is None:
+        solid_worker = os.path.join(here, "solid_worker.py")
+    if alt_worker is None:
+        alt_worker = os.path.join(here, "alt_worker.py")
+    text = "solid/1:%s:%s:%s" % (_sha256(solid_worker), _sha256(alt_worker), base_hash)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
 def key(recipe, route, conversion_version, engine_hashes, input_pins, command_hash):

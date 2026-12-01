@@ -198,7 +198,9 @@ line, except `src/doa2u_shader_recipe.cpp` and `src/doa2u_shader_recipe.h`, whic
 Online changed the others to run on every platform it builds for and to load packages named by its costume library. The
 patch's replacement shaders are not stored here: `src/doa2u_material_shaders.h` and `src/doa2u_shadow_shaders.h` hold
 recipes that derive them at run time from the player's own DOA4 image (with `src/doa2u_shader_recipe.h`), and its
-author's own changed bytes are the literal bytes in those two headers. The patch's edits to the game's generated code
+author's own changed bytes are the literal bytes in those two headers. Fix 3 is the exception: the literal bytes of the
+kind 3 and kind 4 material shader recipes in `src/doa2u_material_shaders.h` also hold DOA4 Online's own changed bytes
+(MIT), marked as ours at those recipes. The patch's edits to the game's generated code
 are carried by `src/doa4_doa2u_hooks.cpp` (wrappers that make the same calls at the same function entries and exits)
 and `src/doa4_doa2u_copies.cpp` (copies of seven generated functions whose lines ending `// doa2u` are the patch's
 lines). The patch states no licence terms (its readme and `doa2u-import-patch.json` say nothing about them); its

@@ -143,5 +143,5 @@
    "row": 19
   }
  ],
- "note": "DOA2U hair-layer cuts (fix 2b, alternate binding written): made by layer_census.py report (P7: a hair layer row is cut only if some chain whose alternate targets it leaves it unmoved) from facts read with the editor engine and the importer's restored DOA2.xbe copy (<work>/doa2u-xbe/DOA2.xbe, sha256 = data/pins.json doa2u_xbe), over expected_outputs.json sha256 0cc4baedc960f3c0b8f695d8d4e04989e51affee57a135dec4ec19119523e357 (its bytes with CR removed); command: layer_census.py report --facts <facts> --store <reuse store> --expected data/expected_outputs.json --out data/layer_cuts.json --text <report> --note <this note>"
+ "note": "DOA2U hair-layer cuts (fix 2b, alternate binding written): made by layer_census.py report (P7: a hair layer row is cut only if some chain whose alternate targets it leaves it unmoved) from facts read with the editor engine and the importer's restored DOA2.xbe copy (<work>/doa2u-xbe/DOA2.xbe, sha256 = data/pins.json doa2u_xbe), over expected_outputs.json sha256 bc3ea59e28aca59915e26aef4e12b919f83bfa1b1878bfa81f1eb90aafc26ac3 (its bytes with CR removed); command: layer_census.py report --facts <facts> --store <reuse store> --expected data/expected_outputs.json --out data/layer_cuts.json --text <report> --note <this note>"
 }

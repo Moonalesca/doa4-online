@@ -10,7 +10,8 @@
 namespace doa4::doa2u {
 namespace {
 // DOA4 Online: the shader blobs are derived from the loaded DOA4 image (doa2u_shader_recipe.h), not stored. A recipe
-// that does not reproduce the patch's shader is refused by name (the creators then return kShaderRefused and the
+// that does not reproduce its pinned shader (the patch's, or for kinds 3/4 the fix 3 version) is
+// refused by name (the creators then return kShaderRefused and the
 // runtime keeps the native shader); nothing is thrown and no partial blob reaches the guest.
 std::vector<uint8_t> Derive(uint8_t* base,const ShaderRecipe& recipe){
  std::string reason;
