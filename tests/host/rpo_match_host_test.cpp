@@ -423,16 +423,41 @@ static void WindowSlides() {
   CHECK(!t.Has(kMatch, kSender, 36));
 }
 
-static void NinthMemberIsIgnored() {
-  mt::ArrivalTable t;
+// Members 101..108 (each its own sender, same number) fill the table, noted in that order.
+static int FillEight(mt::ArrivalTable& t) {
   int accepted = 0;
-  for (uint32_t m = 1; m <= 8; ++m) accepted += t.Note(m, Info(kMatch, 100 + m, 1)) ? 1 : 0;
-  CHECK(accepted == 8);
-  CHECK(!t.Note(9, Info(kMatch, 109, 1)));
-  CHECK(!t.Has(kMatch, 109, 1));
-  CHECK(t.LastNoteSeq(109) == 0);
-  CHECK(t.Has(kMatch, 101, 1) && t.Has(kMatch, 108, 1));
-  CHECK(t.Note(8, Info(kMatch, 108, 2)));  // an existing row still takes notes
+  for (uint32_t m = 101; m <= 108; ++m) accepted += t.Note(m, Info(kMatch, m, 1)) ? 1 : 0;
+  return accepted;
+}
+
+static int SeenOf(const mt::ArrivalTable& t, uint32_t first, uint32_t last, uint32_t frame) {
+  int seen = 0;
+  for (uint32_t m = first; m <= last; ++m) seen += t.Has(kMatch, m, frame) ? 1 : 0;
+  return seen;
+}
+
+// Review fix R-B: a full table evicts the row whose last accepted note is oldest.
+static void NinthMemberEvictsStalestRow() {
+  mt::ArrivalTable t;
+  CHECK(FillEight(t) == 8);
+  CHECK(SeenOf(t, 101, 108, 1) == 8);  // precondition: the table is full and every row answers
+  CHECK(t.Note(109, Info(kMatch, 109, 1)));
+  CHECK(t.Has(kMatch, 109, 1));
+  CHECK(!t.Has(kMatch, 101, 1));  // the stalest row (101, noted first) is gone
+  CHECK(t.LastNoteSeq(101) == 0);
+  CHECK(SeenOf(t, 102, 108, 1) == 7);
+  CHECK(t.Note(108, Info(kMatch, 108, 2)));  // an existing row still takes notes
+}
+
+// The stalest row is not the first row: 101 notes again, so 102 is evicted.
+static void EvictionPicksStalestNotFirst() {
+  mt::ArrivalTable t;
+  CHECK(FillEight(t) == 8);
+  CHECK(t.Note(101, Info(kMatch, 101, 2)));
+  CHECK(t.Note(109, Info(kMatch, 109, 1)));
+  CHECK(t.Has(kMatch, 101, 1) && t.Has(kMatch, 101, 2));
+  CHECK(!t.Has(kMatch, 102, 1));
+  CHECK(SeenOf(t, 103, 109, 1) == 7);
 }
 
 static void SenderChangeClearsRow() {
@@ -456,6 +481,40 @@ static void JumpOf64ClearsWindow() {
   CHECK(u.Note(1, Info(kMatch, kSender, 65)));
   CHECK(!u.Has(kMatch, kSender, 1));
   CHECK(u.Has(kMatch, kSender, 65));
+  // Review fix T1: bits above bit 0 must go too. 2, 1, then 66 (a jump of exactly 64): 65 is not seen, then new.
+  mt::ArrivalTable v;
+  CHECK(v.Note(1, Info(kMatch, kSender, 2)));
+  CHECK(v.Note(1, Info(kMatch, kSender, 1)));
+  CHECK(v.Note(1, Info(kMatch, kSender, 66)));
+  CHECK(!v.Has(kMatch, kSender, 65));
+  CHECK(v.Note(1, Info(kMatch, kSender, 65)));
+}
+
+// Review fix T5: a frame exactly 64 behind the highest is refused and changes nothing; 63 behind and 1 behind are
+// still answered after it. Every shift in rpo_match.cpp is guarded to 0..63 at the shift; a `behind > 64` mutant is
+// undefined behaviour, which this test may not see on x64 without a sanitizer.
+static void Frame64BehindIsRefused() {
+  mt::ArrivalTable t;
+  CHECK(t.Note(1, Info(kMatch, kSender, 100)));
+  CHECK(t.Note(1, Info(kMatch, kSender, 37)));  // 63 behind
+  CHECK(t.Note(1, Info(kMatch, kSender, 99)));  // 1 behind
+  const uint32_t seq = t.LastNoteSeq(kSender);
+  CHECK(!t.Note(1, Info(kMatch, kSender, 36)));  // 64 behind
+  CHECK(!t.Has(kMatch, kSender, 36));
+  CHECK(t.LastNoteSeq(kSender) == seq);
+  CHECK(t.Has(kMatch, kSender, 37) && t.Has(kMatch, kSender, 99) && t.Has(kMatch, kSender, 100));
+  CHECK(!t.Has(kMatch, kSender, 38) && !t.Has(kMatch, kSender, 98));
+  CHECK(!t.Note(1, Info(kMatch, kSender, 37)));
+  CHECK(t.Note(1, Info(kMatch, kSender, 98)));
+}
+
+// Review fix T4: Has looks past a row of another match and a row of another sender.
+static void HasSkipsRowsOfOtherMatchOrSender() {
+  mt::ArrivalTable t;
+  CHECK(t.Note(1, Info(kMatchB, kSender, 7)));  // first row: same sender, other match
+  CHECK(t.Note(2, Info(kMatch, kSenderB, 7)));  // second row: same match, other sender
+  CHECK(t.Note(3, Info(kMatch, kSender, 7)));   // third row: the wanted one
+  CHECK(t.Has(kMatch, kSender, 7));
 }
 
 static void FrameBelowWindowIsFalseAndHarmless() {
@@ -605,6 +664,18 @@ static void AllTrueWaits() {
   CHECK(mt::ShouldWait(w));
 }
 
+// Review fix S1: every field defaults to false or 0.
+static void DefaultWaitInputsDoNotWait() {
+  const mt::WaitInputs w;
+  CHECK(!w.online_room && !w.in_scope && !w.local_is_member && !w.others_ready);
+  CHECK(w.state == 0 && w.members == 0 && w.end_armed == 0 && w.cap_ms == 0);
+  CHECK(!mt::ShouldWait(w));
+  const mt::MeterSecond m;
+  CHECK(mt::MeterLine(m, 0, mt::Scope::kFight) ==
+        "match-meter scope=fight delay=0 ticks=0 frames=0 stalls=0 waits=0 wait_us=0 wait_max_us=0 capped=0 late=0 "
+        "rep_used=0 bundles_bad=0 gave_up=0");
+}
+
 static void OnlineRoomOffDoesNotWait() {
   mt::WaitInputs w = AllTrue();
   w.online_room = false;
@@ -717,15 +788,42 @@ static void UncappedWaitResetsCount() {
   CHECK(!g.Armed(5));
 }
 
-static void FrameWithoutWaitResetsCount() {
+// Review fix R-A: only a frame whose input was there in time (others_ready) resets the count.
+static void InTimeFrameResetsCount() {
   mt::GiveUp g;
   CappedWaits(g, 7, 5);
-  g.OnFrameWithoutWait();
+  g.OnFrameWithoutWait(true);
   CappedWaits(g, 7, 5);
   CHECK(g.Armed(5));
   CHECK(!g.JustGaveUp());
   g.OnWaitEnd(true, 5);
   CHECK(!g.Armed(5));
+}
+
+static void OutOfScopeFrameDoesNotResetCount() {
+  mt::GiveUp g;
+  CappedWaits(g, 7, 5);
+  g.OnFrameWithoutWait(false);
+  CHECK(g.Armed(5));
+  g.OnWaitEnd(true, 5);  // the 8th capped wait with no in-time arrival between
+  CHECK(!g.Armed(5));
+  CHECK(g.JustGaveUp());
+}
+
+// A silent peer that makes ShouldWait flicker: wait frames alternate with frames that do not wait for another reason,
+// for 1000 frames at one seq. Exactly 8 capped waits happen in total.
+static void SilentPeerWithFlickerCostsEightWaits() {
+  mt::GiveUp g;
+  int waits = 0;
+  for (int frame = 0; frame < 1000; ++frame) {
+    if (frame % 2 == 0 && g.Armed(5)) {
+      g.OnWaitEnd(true, 5);
+      ++waits;
+    } else {
+      g.OnFrameWithoutWait(false);
+    }
+  }
+  CHECK(waits == 8);
 }
 
 static void ResetOnNewMatch() {
@@ -756,10 +854,31 @@ static void ArmedWithSameSeqStaysFalse() {
   mt::GiveUp g;
   CappedWaits(g, 8, 5);
   CHECK(!g.Armed(5));
-  g.OnFrameWithoutWait();  // neither clears given_up
+  g.OnFrameWithoutWait(false);  // none of these clears given_up
+  CHECK(!g.Armed(5));
+  g.OnFrameWithoutWait(true);
   CHECK(!g.Armed(5));
   g.OnWaitEnd(false, 5);
   CHECK(!g.Armed(5));
+}
+
+// Review fix T2: once re-armed it stays armed even if the number falls.
+static void RearmedStaysArmedWhenSeqFalls() {
+  mt::GiveUp g;
+  CappedWaits(g, 8, 5);
+  CHECK(!g.Armed(5));
+  CHECK(g.Armed(6));
+  CHECK(g.Armed(5));
+}
+
+// Review fix T3: frames without a wait do not consume a pending JustGaveUp.
+static void PendingSurvivesFramesWithoutWait() {
+  mt::GiveUp g;
+  CappedWaits(g, 8, 5);
+  g.OnFrameWithoutWait(false);
+  g.OnFrameWithoutWait(true);
+  CHECK(g.JustGaveUp());
+  CHECK(!g.JustGaveUp());
 }
 
 static void RearmNeedsGreaterSeq() {
@@ -870,9 +989,12 @@ int main() {
   LateInputOfReplacedMatchIsIgnored();
   MemberCannotClearAnotherRow();
   WindowSlides();
-  NinthMemberIsIgnored();
+  NinthMemberEvictsStalestRow();
+  EvictionPicksStalestNotFirst();
   SenderChangeClearsRow();
   JumpOf64ClearsWindow();
+  Frame64BehindIsRefused();
+  HasSkipsRowsOfOtherMatchOrSender();
   FrameBelowWindowIsFalseAndHarmless();
   ClearKeepsSeqRising();
   LastNoteSeqRisesOnlyOnNewFrames();
@@ -883,6 +1005,7 @@ int main() {
   HasAnyRow();
   OnlyOneReplacedIdIsRemembered();
   AllTrueWaits();
+  DefaultWaitInputsDoNotWait();
   OnlineRoomOffDoesNotWait();
   OutOfScopeDoesNotWait();
   StateOneDoesNotWait();
@@ -896,10 +1019,14 @@ int main() {
   NegativeCapIsOff();
   GiveUpAfterEightCapped();
   UncappedWaitResetsCount();
-  FrameWithoutWaitResetsCount();
+  InTimeFrameResetsCount();
+  OutOfScopeFrameDoesNotResetCount();
+  SilentPeerWithFlickerCostsEightWaits();
   ResetOnNewMatch();
   GiveUpAgainAfterRearm();
   ArmedWithSameSeqStaysFalse();
+  RearmedStaysArmedWhenSeqFalls();
+  PendingSurvivesFramesWithoutWait();
   RearmNeedsGreaterSeq();
   ArmedDoesNotTouchPending();
   ResetClearsCountAndPending();

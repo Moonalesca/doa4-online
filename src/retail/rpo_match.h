@@ -67,15 +67,17 @@ std::optional<Unpacked> UnpackBundle(std::span<const uint8_t> d);
 // Which input frames have arrived, per carrier member. NOT thread-safe by design: the carrier holds its own lock around
 // every call.
 //
-// At most kArrivalRows rows, one per from_member (any uint32 value); a member beyond that is ignored (Note returns
-// false and changes nothing). A row holds the sender and the current match id of its last accepted input, the ONE match
+// At most kArrivalRows rows, one per from_member (any uint32 value). A Note from a member with no row while every row
+// is in use takes over the row whose last accepted note is OLDEST (the smallest remembered counter value) and goes on;
+// a member owns only its own row, so one member cannot flush the table, only take over the single stalest row. A row
+// holds the sender and the current match id of its last accepted input, the ONE match
 // id it replaced (with its own has-flag: no field uses 0 as "none", so id 0 and sender 0 are ordinary values), and a
 // window of the last kArrivalWindow frames ending at the highest frame noted. A cleared window also forgets the highest
 // frame: the next frame is accepted whatever its number. Window arithmetic is done on differences (highest - frame,
 // frame - highest), so frames near 0 and near 0xFFFFFFFF behave.
 //
 // Note(from, in):
-//   1. no row for `from`: make one with this match id and sender (none if the table is full).
+//   1. no row for `from`: make one with this match id and sender (a full table gives up its stalest row, see above).
 //   2. in.match_id is the row's REPLACED id: ignored (false, nothing changes). Only one replaced id is remembered: after
 //      A, B, C a late A is taken as a new match (it clears C's window). Accepted: a datagram two matches old is not
 //      expected.
@@ -93,6 +95,9 @@ std::optional<Unpacked> UnpackBundle(std::span<const uint8_t> d);
 // Clear(): empties every row and does NOT reset the counter (a value handed out before never repeats).
 inline constexpr size_t kArrivalRows = 8;
 inline constexpr uint32_t kArrivalWindow = 64;  // frames; the window is one uint64_t, so at most 64
+// Every shift of the window is by a difference already checked to be below kArrivalWindow, so 0..63: no shift by 64
+// or more can happen (a shift by the word's width is undefined behaviour).
+static_assert(kArrivalWindow >= 1 && kArrivalWindow <= 64);
 
 class ArrivalTable {
  public:
@@ -114,26 +119,35 @@ class ArrivalTable {
   };
   Row rows_[kArrivalRows];
   size_t n_rows_ = 0;
+  // uint32: wraps after 2^32 accepted notes. After a wrap the values start again below the one a GiveUp remembered, so a
+  // given-up state stays given up (the safe direction: no waiting) until a Reset; the eviction order is also briefly
+  // wrong then.
   uint32_t seq_ = 0;
 };
 
 // Read by the frame hook on the main thread, every frame.
+// Every field defaults to false or 0, so a default-constructed WaitInputs does not wait.
 struct WaitInputs {
-  bool online_room, in_scope;          // in_scope: see Task 5 (the step ran LAST frame from an allowed caller)
-  uint32_t state, members, end_armed;  // netmatch +0, +4, +14528
-  bool local_is_member, others_ready;  // others_ready: every other member's bit or table entry for T is there
-  int cap_ms;                          // cvar rpo_match_wait_ms
+  bool online_room = false, in_scope = false;  // in_scope: see Task 5 (the step ran LAST frame from an allowed caller)
+  uint32_t state = 0, members = 0, end_armed = 0;  // netmatch +0, +4, +14528
+  bool local_is_member = false, others_ready = false;  // others_ready: every other member's bit or table entry for T
+  int cap_ms = 0;                                      // cvar rpo_match_wait_ms
 };
 
 // All of: online_room, in_scope, state == 3, members == 2, end_armed == 0, local_is_member, !others_ready, cap_ms > 0.
 bool ShouldWait(const WaitInputs& w);
 
-// kGiveUpAfter capped waits on frames in a row -> no waiting until the other fighter delivers something new. The count
-// is CONSECUTIVE: an un-capped wait or a frame without a wait sets it to 0; neither clears a give-up.
+// kGiveUpAfter capped waits with no in-time arrival between them -> no waiting until the other fighter delivers
+// something new. The count is reset ONLY by evidence that inputs arrive in time: a wait that ended early because the
+// input came (OnWaitEnd(false)) or a frame where the input was already there (OnFrameWithoutWait(true)). A frame that
+// did not wait for any other reason (out of scope, wrong state, not armed, cap 0) leaves the count alone, so a silent
+// peer that makes ShouldWait flicker still costs at most kGiveUpAfter capped waits. Nothing but Armed and Reset clears a
+// give-up.
 //
 // For the caller (Task 5): the sequence number given to Armed and OnWaitEnd is ArrivalTable::LastNoteSeq of the OTHER
 // member's sender id, read once per frame, the same value to both. Armed is called only on a frame where ShouldWait is
-// true; a frame where ShouldWait is false or Armed is false calls OnFrameWithoutWait.
+// true; a frame where ShouldWait is false or Armed is false calls OnFrameWithoutWait with the others_ready the caller
+// computed for this frame.
 //
 // INTENDED: ANY new frame from the other fighter re-arms the wait (a late frame, a repeat that was news), not only the
 // tick the wait needs; that is the design's "until an input from that fighter arrives again". After a re-arm a silent
@@ -148,7 +162,9 @@ class GiveUp {
   // hit_cap: count += 1; at kGiveUpAfter: given up, last_note_seq remembered, count = 0, JustGaveUp pending.
   // !hit_cap: count = 0.
   void OnWaitEnd(bool hit_cap, uint32_t last_note_seq);
-  void OnFrameWithoutWait();  // count = 0 (called on every frame that did not wait)
+  // A frame that did not wait: others_ready (the input was there in time) sets count = 0; otherwise the count is left
+  // alone. Neither clears a give-up nor a pending JustGaveUp.
+  void OnFrameWithoutWait(bool others_ready);
   void Reset();               // new match id: count = 0, not given up, no pending JustGaveUp
   bool JustGaveUp();          // true once after each give-up (for the log line), then false until the next
 
@@ -159,8 +175,9 @@ class GiveUp {
   bool pending_ = false;
 };
 
-struct MeterSecond {
-  uint32_t ticks, frames, stalls, waits, wait_us_total, wait_us_max, capped, late, rep_used, bundles_bad, gave_up;
+struct MeterSecond {  // every field defaults to 0
+  uint32_t ticks = 0, frames = 0, stalls = 0, waits = 0, wait_us_total = 0, wait_us_max = 0, capped = 0, late = 0,
+           rep_used = 0, bundles_bad = 0, gave_up = 0;
 };
 enum class Scope { kFight, kSelect };  // printed as "fight" / "select"
 

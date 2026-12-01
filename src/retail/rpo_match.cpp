@@ -99,8 +99,16 @@ bool ArrivalTable::Note(uint32_t from_member, const InputInfo& in) {
     if (rows_[i].from_member == from_member) row = &rows_[i];
   }
   if (row == nullptr) {
-    if (n_rows_ >= kArrivalRows) return false;
-    row = &rows_[n_rows_++];
+    if (n_rows_ < kArrivalRows) {
+      row = &rows_[n_rows_++];
+    } else {
+      // Full: take over the row whose last accepted note is oldest. Every row has one (a row is made only by a Note
+      // that is accepted), so last_seq orders them.
+      row = &rows_[0];
+      for (size_t i = 1; i < n_rows_; ++i) {
+        if (rows_[i].last_seq < row->last_seq) row = &rows_[i];
+      }
+    }
     *row = Row{};
     row->from_member = from_member;
     row->sender = in.sender;
@@ -128,7 +136,7 @@ bool ArrivalTable::Note(uint32_t from_member, const InputInfo& in) {
     row->highest = in.frame;
   } else {
     const uint32_t behind = row->highest - in.frame;
-    if (behind >= kArrivalWindow) return false;
+    if (behind >= kArrivalWindow) return false;  // so the shift below is by 0..63 (kArrivalWindow <= 64)
     const uint64_t bit = uint64_t{1} << behind;
     if (row->seen & bit) return false;
     row->seen |= bit;
@@ -187,7 +195,9 @@ void GiveUp::OnWaitEnd(bool hit_cap, uint32_t last_note_seq) {
   }
 }
 
-void GiveUp::OnFrameWithoutWait() { count_ = 0; }
+void GiveUp::OnFrameWithoutWait(bool others_ready) {
+  if (others_ready) count_ = 0;
+}
 
 void GiveUp::Reset() {
   count_ = 0;
