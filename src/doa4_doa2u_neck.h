@@ -45,7 +45,9 @@ std::optional<Row> ParseFile(std::span<const uint8_t> bytes, std::string* reason
 using Words9 = std::array<uint32_t, 9>;
 
 // The palette-model guard (P3): true only when, for each j = 0..2, |H3[j] - (sum_i h4[i] * C[i][j] + C3[j])| <=
-// kModelTolerance in float (H3 = head row 3, C = chest rows 0-2, C3 = chest row 3); a NaN anywhere refuses.
+// kModelTolerance in float (H3 = head row 3, C = chest rows 0-2, C3 = chest row 3). It reads only chest[0..2],
+// [4..6], [8..10], [12..14], head[12..14] and h4: a NaN in any of those refuses; a NaN elsewhere in the two
+// matrices (column 3, head rows 0-2) is never read and does not.
 bool ModelHolds(const Matrix& chest, const Matrix& head, const Vec3& h4);
 
 // The correction (P3, ruling R1): t[j] = sum_i (h2[i] - h4[i]) * C[i][j] in float, i in order 0, 1, 2; every word of

@@ -414,6 +414,41 @@ void CaseWindowSignedZeroWordIsDifferent() {  // (x)
   CHECK(w.Source(now) == now);
 }
 
+// Fix round 1 (review Minor 1): a LEADING zero column. Identity chest, h4 = 0, d = (0, 0.02, -0.03): t = (0, 0.02,
+// -0.03); column x is skipped (its -0.0 words stay -0.0) and columns y and z after it still move (a skip written as
+// `break` leaves them).
+void CaseMovedLeadingZeroColumn() {
+  const Words9 in = {kNegZero, Bits(1.0f), Bits(2.0f), Bits(0.5f), Bits(-0.25f),
+                     Bits(4.0f), kNegZero, Bits(0.75f), Bits(-3.0f)};
+  const Words9 out = neck::Moved(in, kIdent, {0.0f, 0.02f, -0.03f}, kZero);
+  CHECK(out[0] == kNegZero);
+  CHECK(out[1] == Bits(1.0f + 0.02f));
+  CHECK(out[2] == Bits(2.0f + -0.03f));
+  CHECK(out[3] == Bits(0.5f));
+  CHECK(out[4] == Bits(-0.25f + 0.02f));
+  CHECK(out[5] == Bits(4.0f + -0.03f));
+  CHECK(out[6] == kNegZero);
+  CHECK(out[7] == Bits(0.75f + 0.02f));
+  CHECK(out[8] == Bits(-3.0f + -0.03f));
+}
+
+// Fix round 1 (review Minor 2): End compares bits. Now equals moved except word 4 holds -0.0 where moved holds +0.0
+// (float-equal, not bit-equal): bone 17 counts rewritten and keeps now's words; bones 1 and 21 are restored.
+void CaseWindowEndSignedZeroWordIsRewritten() {
+  Words9 m = kM;
+  m[4] = 0x00000000u;
+  Words9 now = m;
+  now[4] = kNegZero;
+  neck::Window w;
+  w.Begin(kP, m);
+  const auto r = w.End(now);
+  CHECK(r.has_value());
+  CHECK(r.has_value() && (*r)[0] == kP[0] && (*r)[1] == kP[1] && (*r)[2] == kP[2]);
+  CHECK(r.has_value() && (*r)[3] == now[3] && (*r)[4] == kNegZero && (*r)[5] == now[5]);
+  CHECK(r.has_value() && (*r)[6] == kP[6] && (*r)[7] == kP[7] && (*r)[8] == kP[8]);
+  CHECK(w.rewritten == 1);
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -442,6 +477,8 @@ const Case kCases[] = {
     {"window_last_word_differs", CaseWindowLastWordDiffers},
     {"window_closed_source_ignores_moved", CaseWindowClosedSourceIgnoresMoved},
     {"window_signed_zero_word_is_different", CaseWindowSignedZeroWordIsDifferent},
+    {"moved_leading_zero_column", CaseMovedLeadingZeroColumn},
+    {"window_end_signed_zero_word_is_rewritten", CaseWindowEndSignedZeroWordIsRewritten},
 };
 
 }  // namespace
