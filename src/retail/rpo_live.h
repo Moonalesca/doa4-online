@@ -14,8 +14,8 @@
 //   (kRefusedToStart): kUnreadable and kMalformed give "DOA ONLINE cannot start: the identity file <full path> cannot
 //   be read. It was not changed.", kCannotCreate gives "DOA ONLINE cannot start: the identity file <full path> cannot
 //   be created." (R75). The process then runs as the base build with the DOA ONLINE item blocked: LiftedFor is false
-//   and every hook answers as the base build (Answers false), the lobby stays blocked (BlocksLobby) and the Online tab
-//   shows the text.
+//   and every hook answers as the base build (Answers false), the lobby-code lobby works as in the base build
+//   (BlocksLobby is false, release plan Task 3) and the Online tab shows the text.
 // - starts the process's one rpo::Client (rpo_client.h) with ConfigFor(switch): the sign-in blocks for at most
 //   ClientConfig::signin_wait_ms (4000), plus the resolve of a host NAME, which has no time limit (Task 10 deferred
 //   minor 4; an IPv4 literal resolves at once). kOk: an online start (kOnline, empty text); the WELCOME's number is
@@ -23,8 +23,9 @@
 //   stays online). kNoAnswer: kOffline with kNoAnswerText; kBadServer: kOffline with kBadServerText (review L4).
 //   kRefused: kOffline with kRefusedPrefix + the
 //   client's sanitised REFUSE text (whatever its code: the start follows SignIn::Result, never the code). An empty host
-//   (the built-in kServerHost: empty in the default build; the two-PC test build (DOA4_RPO_TEST_BUILD) has the
-//   droplet's, rpo_config.h) is kNoAnswer with no connection attempt (rpo_client.h).
+//   (the built-in kServerHost: empty in the default build; the two-PC test build (DOA4_RPO_TEST_BUILD) and the
+//   release build (DOA4_RPO_RELEASE) have the droplet's DNS name and key, rpo_config.h) is kNoAnswer with no
+//   connection attempt (rpo_client.h).
 // - logs one line through `log`: "start: online as <name> (player <number>)", "start: offline: <text>" or
 //   "start: refused: <text>".
 // - an online start only (Task 13, R91): starts the process's one room carrier (rpo_carrier.h) to the server's room
@@ -120,16 +121,22 @@ bool RunsAtPostSetup(rp::Mode mode, bool session_process, bool log_open);
 bool Answers(std::optional<Start> start);
 // rp::Lifted's rule: kOnline lifts once rpo.log is open AND the start answers; kLog and kOn once the log is open.
 bool LiftedFor(rp::Mode mode, bool log_open, std::optional<Start> start);
-// EnsureLobby returns at once: the mode started here (any start, a refused one included). Before AtPostSetup (a
-// session process, rpo.log not opened, another mode) the released netplay's lobby is as before.
+// Release plan Task 3 (DV3): false for every start. Until then (Task 12) any start of the mode blocked the lobby-code
+// lobby; the release starts DOA ONLINE by default, and the lobby-code mode is the private option beside it (D2): their
+// ports do not clash (lobby UDP 7200-7215, np_rules.h; the mode's carrier UDP 7240, rp_switch.h, UPnP off), and inside a
+// DOA ONLINE room the lobby refuses Host, Join and Start instead (np_online.h Providers::retail_room, the Online tab's
+// In::retail_room). Kept as a named rule so its tests state the change: since release plan Task 3 it has no caller in
+// the app (src has only this declaration and its definition); tests/host/rpo_live_start_host_test.cpp calls it.
 bool BlocksLobby(std::optional<Start> start);
 std::optional<uint32_t> SigninStateFor(uint32_t user, std::optional<Start> start);
 std::optional<uint64_t> XuidFor(uint32_t user, std::optional<Start> start, uint64_t xuid);
 std::optional<std::string> NameFor(uint32_t user, std::optional<Start> start, const std::string& name);
 
-// The Online tab's one line in place of Host and Join (rule 6 of the brief). Empty: no line (no start: the tab as
-// before). A refused or offline start: its report text, for the whole process. An online start: while link() is kUp
-// "DOA ONLINE test: signed in as <name> (player <number>)"; while it is kDown with last_refuse().code != 0 (a
+// The Online tab's DOA ONLINE line (rule 6 of the brief), drawn as its own line beside the lobby-code Host and Join,
+// which stay (release plan Task 3, DV3; inside a DOA ONLINE room the lobby refuses Host, Join and Start). Empty: no
+// line (no start: the tab as before). A refused or offline start: its report text, for the whole process. An online
+// start: while link() is kUp "DOA ONLINE: signed in as <name>" (REL-U5, the user's words; TabIn::number is not drawn);
+// while it is kDown with last_refuse().code != 0 (a
 // permanent REFUSE on a re-sign-in stopped the client) kRefusedPrefix + its text; while it is kReplaced kReplacedText
 // (review L4); otherwise (kDown without a refusal) kNoAnswerText.
 struct TabIn {
@@ -138,7 +145,7 @@ struct TabIn {
   Client::Link link = Client::Link::kDown;
   Refusal last_refuse;
   std::string name;
-  uint32_t number = 0;
+  uint32_t number = 0;  // filled by TabLine(); not drawn since REL-U5, kept so the test shows it stays out of the line
 };
 std::string TabLineFor(const TabIn& in);
 
@@ -156,9 +163,9 @@ class TimedText {
 
 // ======== The player name field (plan Task 17; rulings R169-R172) ========
 //
-// The Online tab (src/doa4_online_tab.cpp, the UI thread) draws, while NameFieldShown(Started()), a `Player name` field
-// whose Save calls SetPendingName, and shows NameSetText of the result for kNoticeMs. A new name is used from the next
-// start: Name(), the client's copy of the identity and every line that names the player keep the start's name.
+// The Online tab (src/doa4_online_tab.cpp, the UI thread) draws, while NameFieldShown(Started()), a `Gamertag` field
+// whose Save calls SetPendingName, and shows NameSetText of the result for kNoticeMs. A new gamertag is used from the
+// next start: Name(), the client's copy of the identity and every line that names the player keep the start's name.
 //
 // SetPendingName(typed), in this order: (1) a-z become A-Z and nothing else changes (no SanitiseName: a space stays and
 // is refused); (2) !ValidName -> kInvalid, nothing touched; (3) Started() empty or kRefusedToStart -> kCannotSave,
@@ -345,6 +352,14 @@ uint32_t FinishGameCreate(uint32_t ticket);
 std::optional<uint8_t> ReportTypeFor(uint32_t message);
 uint64_t CurrentSid();  // 0 = none (a session id always has its top byte 0x80)
 bool Hosting();
+// Release plan Task 3 (DV4; rulings T3-R1, S2): the hook runs once each time the current sid moves from 0 to non-zero,
+// at BeginCreate and BeginJoin (a pending room counts as a room, the definition the Online tab's retail_room uses:
+// CurrentSid() != 0); not for a Begin while another non-zero sid is current, nor for a second Begin of the current sid;
+// again after the room ended. It runs on the thread that called Begin*, after the rooms mutex is released (it may call
+// CurrentSid()). Stored behind its own mutex, copied under it and called outside every lock; an empty function clears
+// it (the app clears it at shutdown, its hook captures the app). Clearing it stops new copies only: no new copy of the
+// hook is taken after this point; a copy already taken on a guest thread may still post once (final review M2).
+void SetRoomStartedHook(std::function<void()> hook);
 
 // R81/R83(b): whether a deferred answer may ask again (rp_async.h Retry): never for a held request (its Finish decides
 // it, once); otherwise when the message asks and its retries are below rp::async::kMaxRetries.

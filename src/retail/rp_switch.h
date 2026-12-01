@@ -32,14 +32,15 @@
 //                         63, no label starting or ending with '-', at most 253 bytes); port 1 to 65535. Unset: the
 //                         built-in rpo_config.h kServerHost / kServerPort. The built-in host is empty in the default
 //                         build (no server: the start is offline with no connection attempt); the two-PC test build
-//                         (DOA4_RPO_TEST_BUILD) has the droplet's, with its key (ruling R283).
+//                         (DOA4_RPO_TEST_BUILD) and the release build (DOA4_RPO_RELEASE) have the droplet's DNS
+//                         name, with its key (ruling R283; release plan Task 1).
 //   DOA4_RPO_KEY          64 hex digits (either case): the server's Ed25519 public key. Unset: kServerKey. A server
 //                         (given or built in) whose key is missing or all zero is a problem (review C1: the zero
 //                         key means "no key").
 //   DOA4_RPO_UDP_PORT     1024 to 65535 (default 7240): the carrier's UDP port (Task 13 on).
 //   DOA4_RPO_ALLOW_PRIVATE, DOA4_RPO_BLOCK_DIRECT   unset or 1 (Tasks 13 on).
-// `off` is kOff in every build. In a build with the DOA4_RPO_TEST_BUILD define an unset DOA4_RP is `online` (plan
-// D22); without it an unset DOA4_RP is kOff.
+// `off` is kOff in every build. In a build with the DOA4_RPO_TEST_BUILD or the DOA4_RPO_RELEASE define an unset
+// DOA4_RP is `online` (plan D22; release plan Task 1); in the default build (neither) an unset DOA4_RP is kOff.
 //
 // Any invalid or
 // missing value gives a refused switch: kOff with every value at its default (except hash_session, which a valid

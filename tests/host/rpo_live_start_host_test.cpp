@@ -257,7 +257,8 @@ static void Pure(const fs::path& root) {
     CHECK(live::LiftedFor(Mode::kOn, true, refused));  // the online start never touches the proof's modes
     CHECK(!live::LiftedFor(Mode::kLog, false, none) && !live::LiftedFor(Mode::kOn, false, on));
     CHECK(!live::LiftedFor(Mode::kOff, false, none));
-    CHECK(live::BlocksLobby(on) && live::BlocksLobby(off) && live::BlocksLobby(refused) && !live::BlocksLobby(none));
+    // release plan Task 3 (DV3, LobbyAllowedAfterRefusedStart): no start blocks the lobby-code lobby any more
+    CHECK(!live::BlocksLobby(on) && !live::BlocksLobby(off) && !live::BlocksLobby(refused) && !live::BlocksLobby(none));
   }
   {  // the hooks: user 0 only; 2 online, 1 offline; nothing from a start that does not answer
     const std::optional<Start> none, on = Start::kOnline, off = Start::kOffline, refused = Start::kRefusedToStart;
@@ -283,12 +284,12 @@ static void Pure(const fs::path& root) {
     in.start = Start::kOnline;
     in.report_text.clear();
     in.name = "KASUMI";
-    in.number = 66051;
+    in.number = 66051;  // REL-U5: the number is not drawn (the line is the user's exact words)
     in.last_refuse = {};
     in.link = Client::Link::kUp;
-    CHECK(live::TabLineFor(in) == "DOA ONLINE test: signed in as KASUMI (player 66051)");
+    CHECK(live::TabLineFor(in) == "DOA ONLINE: signed in as KASUMI");
     in.last_refuse = {2, "NAME TAKEN"};  // up wins over a refusal text the client still holds
-    CHECK(live::TabLineFor(in) == "DOA ONLINE test: signed in as KASUMI (player 66051)");
+    CHECK(live::TabLineFor(in) == "DOA ONLINE: signed in as KASUMI");
     in.link = Client::Link::kDown;
     CHECK(live::TabLineFor(in) == "DOA ONLINE is offline: NAME TAKEN");
     in.last_refuse = {0, "kept text"};  // code 0: no refusal
@@ -421,7 +422,7 @@ static void Starts(const fs::path& root) {
     CHECK(live::ProcessClient() && live::CarrierSigninsAtStart() == live::ProcessClient()->signins() &&
           live::CarrierSigninsAtStart() == 1u);
     CHECK(live::ProcessClient() && live::ProcessClient()->link() == Client::Link::kUp);
-    CHECK(live::TabLine() == "DOA ONLINE test: signed in as " + id.name + " (player 66051)");
+    CHECK(live::TabLine() == "DOA ONLINE: signed in as " + id.name);
     CHECK(fake.welcomes() == 1);
     live::NoteSigninUi();  // an online start asks for no notice
     CHECK(!live::TakeNotice(&notice));
@@ -545,7 +546,7 @@ static void Starts(const fs::path& root) {
     ok = ok && live::Started() == std::optional<Start>(Start::kRefusedToStart) && !live::Online();
     ok = ok && live::Name().empty() && live::TabLine() == text && Has(lines, "start: refused: " + text);
     ok = ok && !live::Answers(live::Started()) && !live::LiftedFor(Mode::kOnline, true, live::Started());
-    ok = ok && live::BlocksLobby(live::Started()) && !live::SigninStateFor(0, live::Started());
+    ok = ok && !live::BlocksLobby(live::Started()) && !live::SigninStateFor(0, live::Started());  // release Task 3 (DV3)
     std::string n;
     live::NoteSigninUi();
     ok = ok && !live::TakeNotice(&n);

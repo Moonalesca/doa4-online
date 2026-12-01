@@ -31,6 +31,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <map>
 #include <mutex>
 #include <string>
@@ -1551,6 +1552,107 @@ static void OwnXuid() {
   live::ResetForTest();
 }
 
+// Release plan Task 3 (DV4; rulings T3-R1, S2, S5; RoomStartedHookOnce): SetRoomStartedHook's hook runs once per move of
+// the current sid from 0 to non-zero, at BeginJoin and at BeginCreate (through BeginGameCreate), a pending room
+// included, on the thread that called Begin*, after the rooms mutex is released. The hook reads CurrentSid() on a helper
+// thread (std::async) and waits at most 2 s: a hook run under r.mu cannot get the answer, and the timeout is a failed
+// CHECK instead of a hung run. The future of a timed-out read is kept (its destructor would wait for the read), so the
+// hook returns and the mutex is let go. Not for a Begin while another non-zero sid is current, nor for a second Begin of
+// the current sid; again after the room ended; never once cleared.
+static std::atomic<int> g_hook_runs{0};
+static std::atomic<int> g_hook_timeouts{0};
+static std::atomic<uint64_t> g_hook_sid{0};      // what CurrentSid() said inside the last run
+static std::atomic<bool> g_hook_off_thread{false};  // a run on a thread other than the Begin* caller's
+static std::thread::id g_hook_caller;
+static std::mutex g_hook_kept_mu;
+static std::vector<std::future<uint64_t>> g_hook_kept;
+
+static void CountingHook() {
+  ++g_hook_runs;
+  if (std::this_thread::get_id() != g_hook_caller) g_hook_off_thread = true;
+  std::future<uint64_t> read = std::async(std::launch::async, [] { return live::CurrentSid(); });
+  if (read.wait_for(std::chrono::seconds(2)) == std::future_status::ready) {
+    g_hook_sid = read.get();
+  } else {
+    ++g_hook_timeouts;
+    g_hook_sid = 0;
+    std::lock_guard<std::mutex> l(g_hook_kept_mu);
+    g_hook_kept.push_back(std::move(read));
+  }
+}
+
+static void RoomStartedHookOnce() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+  g_hook_caller = std::this_thread::get_id();
+  live::SetRoomStartedHook(CountingHook);
+  At(1000);
+  // 1. a join from no room: once, at the Begin, and the hook already sees the new sid
+  uint32_t t = live::BeginJoin(kRoomSid);
+  CHECK(t != 0);
+  CHECK(g_hook_runs == 1);
+  {
+    const bool hook_ran_under_r_mu = g_hook_timeouts > 0;
+    CHECK(!hook_ran_under_r_mu);
+  }
+  CHECK(g_hook_sid == kRoomSid);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0 && live::CurrentSid() == kRoomSid);
+  // 2. the same sid again while it is current: no second run
+  t = live::BeginJoin(kRoomSid);
+  CHECK(t != 0 && g_hook_runs == 1);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0 && live::CurrentSid() == kRoomSid);
+  // 2b. a join of ANOTHER room while this one is current: the sid does not move from 0, no run (probe E7's row)
+  const uint64_t other = 0x80AABBCCDDEEFF21ull;
+  t = live::BeginJoin(other);
+  CHECK(t != 0 && live::CurrentSid() == other);
+  CHECK(g_hook_runs == 1);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0 && live::CurrentSid() == other);
+  // 3. a host create while another non-zero sid is current (R298's order without the leave): no run
+  const live::CreateCall c1 =
+      live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x0011223344556611ull, 0x61);
+  CHECK(c1.ticket != 0 && c1.host && c1.sid != kRoomSid && live::CurrentSid() == c1.sid);
+  CHECK(g_hook_runs == 1);
+  CHECK(WaitUntil([&] { return live::Ready(c1.ticket); }, 500));
+  CHECK(live::FinishGameCreate(c1.ticket) == 0 && live::CurrentSid() == c1.sid);
+  // 4. the room ends (the host's delete), then a create again: runs again
+  live::Report(*live::ReportTypeFor(0x000B0011), c1.sid);
+  CHECK(live::CurrentSid() == 0);
+  const live::CreateCall c2 =
+      live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x0011223344556612ull, 0x62);
+  CHECK(c2.ticket != 0 && c2.host && c2.sid != c1.sid);
+  CHECK(g_hook_runs == 2 && g_hook_sid == c2.sid);
+  CHECK(WaitUntil([&] { return live::Ready(c2.ticket); }, 500));
+  CHECK(live::FinishGameCreate(c2.ticket) == 0);
+  live::Report(*live::ReportTypeFor(0x000B0011), c2.sid);
+  CHECK(live::CurrentSid() == 0);
+  // 5. T3-R1: a join that then fails: the hook ran at its Begin (a pending room counts), once; the sid is 0 again
+  fake.AnswerNext(wire::kTypeRoomJoin, 4);  // Go rooms.go:307 (full)
+  t = live::BeginJoin(kRoomSid);
+  CHECK(t != 0 && g_hook_runs == 3 && g_hook_sid == kRoomSid);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0x80004005u && live::CurrentSid() == 0);
+  CHECK(g_hook_runs == 3);
+  // 6. cleared: no call, no crash, and the room still starts
+  live::SetRoomStartedHook({});
+  t = live::BeginJoin(kRoomSid);
+  CHECK(t != 0 && live::CurrentSid() == kRoomSid && g_hook_runs == 3);
+  CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
+  CHECK(live::FinishJoin(t) == 0);
+  {
+    const bool hook_ran_under_r_mu = g_hook_timeouts > 0;
+    CHECK(!hook_ran_under_r_mu);
+  }
+  CHECK(!g_hook_off_thread);
+  live::ResetForTest();
+  std::lock_guard<std::mutex> l(g_hook_kept_mu);
+  g_hook_kept.clear();  // a timed-out read finishes once the mutex is free
+}
+
 int main() {
   InitialValues();
   Pure();
@@ -1596,7 +1698,9 @@ int main() {
   RttReport();
   Offline();
   OwnXuid();
+  RoomStartedHookOnce();  // release plan Task 3
 
+  live::SetRoomStartedHook({});
   live::SetClockForTest({});
   live::ResetForTest();
   fs::remove_all(root, ec);

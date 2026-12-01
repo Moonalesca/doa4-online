@@ -258,12 +258,12 @@ Switch Parse(const std::function<std::string(const char*)>& env) {
   } else if (mode == "online") {
     s.mode = Mode::kOnline;
   } else if (mode == "off") {
-    s.mode = Mode::kOff;  // Task 12: kOff in every build (the test build's unset is `online`)
+    s.mode = Mode::kOff;  // Task 12: kOff in every build (the test and release builds' unset is `online`)
   } else if (!mode.empty()) {
     problems.push_back("DOA4_RP=" + Printable(mode) + " is not off, log, on or online");
   } else {
-#ifdef DOA4_RPO_TEST_BUILD
-    s.mode = Mode::kOnline;  // plan D22: a test build starts online unless DOA4_RP says otherwise
+#if defined(DOA4_RPO_TEST_BUILD) || defined(DOA4_RPO_RELEASE)
+    s.mode = Mode::kOnline;  // D22, release plan Task 1: test and release builds start online unless DOA4_RP says not
 #endif
   }
 

@@ -1297,6 +1297,20 @@ class DeadOrAlive4App : public rex::ReXApp {
       app_context().CallInUIThreadDeferred([this] {
         std::string e;
         const std::filesystem::path h = doa4::np::restart::HandoffPath(user_data_);
+        // Release plan Task 3 (DV4, S4): never relaunch out of a DOA ONLINE room, whoever asked (the backstop for a room
+        // that started after the joiner's boot answer; the lobby refuses Host, Join, Start and the boot itself). No
+        // hand-off is left behind; the lobby leaves kRestarting (RestartFailed), then is closed (Disconnect, queued after
+        // it), so a host never sits in kHosting inside a room. The game keeps running.
+        if (doa4::rpo::live::CurrentSid() != 0) {
+          REXLOG_WARN("[doa4][NET] relaunch into the session refused: {}", doa4::np::online::kRetailRoomText);
+          std::error_code ec;
+          std::filesystem::remove(h, ec);
+          if (lobby_) {
+            lobby_->RestartFailed(doa4::np::online::kRetailRoomText);
+            lobby_->Disconnect();
+          }
+          return;
+        }
         if (doa4::np::restart::TestNoRestart(!test_dir_.empty(), std::getenv("DOA4_NP_TEST_NO_RESTART"))) {
           // Task 15 carry f (gate S8d): the harness's lobby-only peer. It said yes but stays a lobby, so the other
           // game's session Hello reaches a lobby; no hand-off is left behind for a later start.
@@ -1316,6 +1330,11 @@ class DeadOrAlive4App : public rex::ReXApp {
         app_context().QuitFromUIThread();
       });
     };
+    // Release plan Task 3 (DV4): inside a DOA ONLINE room (a pending one counts) the lobby refuses Host, Join and Start,
+    // and the joiner the host's Start. Called on the lobby's I/O thread under the lobby mutex: CurrentSid() takes the
+    // rooms mutex, and no rooms code ever takes the lobby's (the only order is lobby mutex -> rooms mutex). A session
+    // process never starts the mode, so it answers false there.
+    p.retail_room = [] { return doa4::rpo::live::CurrentSid() != 0; };
     p.events_path = user_data_ / "netplay" / "events.txt";
     p.test_dir = test_dir_;
     if (!test_dir_.empty()) {
@@ -1591,14 +1610,16 @@ class DeadOrAlive4App : public rex::ReXApp {
   // The Online tab (Task 14) or the first np_ctl.on: the lobby, created once.
   void EnsureLobby() {
     if (lobby_ || session_) return;
-    // Real online Task 12 (DOA4_RP=online): the mode started here owns the process's network; no released-netplay
-    // lobby (and no UDP 7200-7215). The Online tab shows the mode's line instead of Host and Join (OnlineViewIn).
-    if (doa4::rpo::live::BlocksLobby(doa4::rpo::live::Started())) {
-      REXLOG_INFO("[doa4][NET] the lobby is not started: DOA4_RP=online");
-      return;
-    }
+    // Release plan Task 3 (DV3): the lobby-code lobby runs beside DOA ONLINE (Task 12's early return under the mode is
+    // gone; rpo_live.h BlocksLobby says why). Inside a DOA ONLINE room the lobby refuses Host, Join and Start itself.
     lobby_ = std::make_unique<doa4::np::online::Lobby>();
     lobby_live_.store(lobby_.get(), std::memory_order_release);  // the updater's may_swap question reads it
+    // DV4: a lobby waiting or about to start when this game's DOA ONLINE room starts is closed. The hook runs on the
+    // guest thread that began the room, after the rooms mutex: it only posts; OnShutdown clears it (it captures this; a
+    // copy taken before the clear may still post once, final review M2).
+    doa4::rpo::live::SetRoomStartedHook([this] {
+      app_context().CallInUIThreadDeferred([this] { CloseLobbyForRoom(); });
+    });
     std::string error;
     if (!lobby_->Start(LobbyProviders(false), NetConfig(), &error)) {
       REXLOG_WARN("[doa4][NET] the lobby could not start: {}", error);
@@ -1610,6 +1631,17 @@ class DeadOrAlive4App : public rex::ReXApp {
       }
     }
     UpdateNetOverlay();
+  }
+
+  // Release plan Task 3 (DV4; ruling T3-R1): on the UI thread, after a DOA ONLINE room started (rpo_live's room-started
+  // hook). The sid is read again: a room that already ended (a pending create or join that failed) closes nothing. A
+  // lobby closed for a pending room that then fails stays closed (the player presses Host again). One line per close.
+  void CloseLobbyForRoom() {
+    if (!lobby_) return;
+    const bool retail_room = doa4::rpo::live::CurrentSid() != 0;
+    if (!doa4::online_view::ClosesLobbyForRoom(retail_room, lobby_->status().state, InOnlineSession())) return;
+    lobby_->Disconnect();
+    REXLOG_INFO("[doa4][NET] lobby closed: a DOA ONLINE room started");
   }
 
   // ---- the Online tab, the banner and the F9 box (Task 14) ----
@@ -1647,7 +1679,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     in.suits_restart_pending = suits_restart_pending_;                    // the latch, not restart_needed()
     in.doa2u_import_busy = Doa2uImportBusy();  // the relaunch into a session would end it (one-pick S6); no latch after
     in.launcher = launcher_;  // issue #27: the launcher line in the button's place
-    in.rpo_line = doa4::rpo::live::TabLine();  // Task 12: DOA4_RP=online's line in place of Host and Join, or ""
+    in.rpo_line = doa4::rpo::live::TabLine();  // Task 12: DOA4_RP=online's line (its own line since release Task 3), or ""
+    in.retail_room = doa4::rpo::live::CurrentSid() != 0;  // release Task 3 (D3): Join, Host and Start off in a room
     return in;
   }
 
@@ -1980,6 +2013,9 @@ class DeadOrAlive4App : public rex::ReXApp {
     // Budget under the 5 s watchdog (#0321): shot drain (1.9 s for 36 shots) + transport 200 ms + lobby 200 ms + UPnP 2 s.
     lobby_watch_stop_.store(true, std::memory_order_release);
     if (lobby_watch_.joinable()) lobby_watch_.join();
+    // Release Task 3: the hook captures this. No new copy of the hook is taken after this point; a copy already
+    // taken on a guest thread may still post once (final review M2).
+    doa4::rpo::live::SetRoomStartedHook({});
     if (lobby_) {
       lobby_->Stop();  // idempotent: in a session process its transport is already stopped
       if (NetConfig().upnp) doa4::np::upnp::Shutdown(2000);  // Task 7's contract: the router mapping is removed

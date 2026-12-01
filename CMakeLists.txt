@@ -218,6 +218,32 @@ if(DOA4_RPO_TEST_BUILD)
 endif()
 # ---- rpo test build (end) ----
 
+# ---- rpo release build (begin) ----
+# Release plan Task 1: the public release build compiles with DOA4_RPO_RELEASE (an unset DOA4_RP is then `online`,
+# rpo_config.h has the droplet's DNS name and key, and kBuildId is DOA4_RPO_BUILD_ID = DOA4_NETPLAY_VERSION). Every
+# dev, suite and host-test build stays without it, so none contacts the server unless it asks to. Locally it is ON only
+# through the win-amd64-rpo-release preset (CMakePresets.json), whose build folder is its own, as the test build's;
+# the release workflow passes a release tag, which allows it in any folder (CI: win-amd64-release). Refused here: ON
+# together with DOA4_RPO_TEST_BUILD (checked first), and ON in a folder not named win-amd64-rpo-release while
+# DOA4_RELEASE_TAG is dev.
+# The release build logs src/retail/rpo_config.h's kReleaseMarker at start.
+option(DOA4_RPO_RELEASE "Real online: the release build with the built-in server (preset win-amd64-rpo-release)" OFF)
+if(DOA4_RPO_RELEASE)
+    if(DOA4_RPO_TEST_BUILD)
+        message(FATAL_ERROR "DOA4_RPO_RELEASE=ON with DOA4_RPO_TEST_BUILD=ON: two different builds, never both; to "
+            "clear one here: -DDOA4_RPO_TEST_BUILD=OFF or -DDOA4_RPO_RELEASE=OFF")
+    endif()
+    get_filename_component(DOA4_RPO_RELEASE_FOLDER "${CMAKE_BINARY_DIR}" NAME)
+    if(NOT DOA4_RPO_RELEASE_FOLDER STREQUAL "win-amd64-rpo-release" AND DOA4_RELEASE_TAG STREQUAL "dev")
+        message(FATAL_ERROR "DOA4_RPO_RELEASE=ON in a local build only in a build folder named win-amd64-rpo-release "
+            "(cmake --preset win-amd64-rpo-release), never in ${CMAKE_BINARY_DIR}; to clear it here: "
+            "-DDOA4_RPO_RELEASE=OFF")
+    endif()
+    message(STATUS "DOA4_RPO_RELEASE: the release build (built-in server, build id ${DOA4_NETPLAY_VERSION})")
+    target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_RPO_RELEASE DOA4_RPO_BUILD_ID="${DOA4_NETPLAY_VERSION}")
+endif()
+# ---- rpo release build (end) ----
+
 # Netplay: GekkoNet (BSD-2) for the lockstep input exchange, without its ASIO adapter (the port's transport
 # carries its packets), and miniupnpc (BSD-3) to open the host's port on the router. Both from the DOA2U
 # netplay tree (third_party/README.md).

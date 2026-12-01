@@ -508,6 +508,15 @@ struct Lobby::Impl {
     SetEvent(why);
     return true;
   }
+  // Release plan Task 3 (D3, DV4): Host, Join and Start are refused inside a DOA ONLINE room (Providers::retail_room),
+  // checked before UpdateRefuses so the room's text wins, as in the Online tab's note order. True = refused: the event
+  // line is kRetailRoomText, the lobby stays as it was.
+  bool RetailRoomRefuses(const char* action) {
+    if (!(p.retail_room && p.retail_room())) return false;
+    Log(std::string("[doa4][NET] ") + action + " refused: " + kRetailRoomText);
+    SetEvent(kRetailRoomText);
+    return true;
+  }
   void SetEvent(const std::string& text, const char* refusal_kind = "none");
   Status SnapshotLocked() const;
   // Router advice: the facts rules::RouterOf reads, from one upnp::Get() result and one transport Stats snapshot. The
@@ -1420,6 +1429,14 @@ void Lobby::Impl::OnBootMessage(const std::vector<uint8_t>& msg, uint8_t type) {
                  : text);
     return;
   }
+  // Release plan Task 3 (DV4, ruling T3-R2): a joiner inside a DOA ONLINE room says no to the host's Start before any
+  // hand-off is written, so neither game relaunches; the host gets the reason and stays connected.
+  if (p.retail_room && p.retail_room()) {  // release Task 3 (T3-R2)
+    Log(std::string("[doa4][NET] session start refused: ") + kRetailRoomText);
+    Answer(h.session_token, false, kRetailRoomText);
+    SetEvent(kRetailRoomText);
+    return;
+  }
   h.role = handoff::Role::kJoiner;
   h.local_port = t.port();
   h.peer = peer;  // carry 2c: the host as this socket saw it
@@ -1506,7 +1523,7 @@ void Lobby::Impl::Apply(const Command& c, uint32_t now) {
   status_dirty = true;
   switch (c.cmd) {
     case Cmd::kHost:
-      if (session || UpdateRefuses("host")) return;
+      if (session || RetailRoomRefuses("host") || UpdateRefuses("host")) return;
       if (c.port != 0 && c.port != t.port())
         Log("[doa4][NET] host on port " + std::to_string(c.port) + " asked; this lobby's socket is on " + std::to_string(t.port()) +
             " (a new port takes a new lobby)");
@@ -1520,7 +1537,7 @@ void Lobby::Impl::Apply(const Command& c, uint32_t now) {
       SetEvent("Hosting: give the other player your code.");
       return;
     case Cmd::kJoin: {
-      if (session || UpdateRefuses("join")) return;
+      if (session || RetailRoomRefuses("join") || UpdateRefuses("join")) return;
       rules::Endpoint ep;
       GoOffline();
       if (!rules::ParseJoinCode(c.text, &ep)) {
@@ -1564,7 +1581,8 @@ void Lobby::Impl::Apply(const Command& c, uint32_t now) {
       }
       return;
     case Cmd::kStart:
-      if (!session) StartSessionNow(now);
+      if (session || RetailRoomRefuses("start")) return;
+      StartSessionNow(now);
       return;
     case Cmd::kDelay:
       delay_auto = c.flag;

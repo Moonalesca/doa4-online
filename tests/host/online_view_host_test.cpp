@@ -1119,18 +1119,47 @@ static void TestUnwrappedNotes() {
   v.session_note = "session note";
   v.update_note = "update note";
   v.join_host_note = "join host note";
+  v.rpo_line = "rpo line";  // release Task 3 fix round 1 (T3-R3): drawn wrapped, never measured
   const std::vector<const std::string*> got = UnwrappedNotes(v);
   const std::vector<const std::string*> want = {&v.diagnostics_line, &v.display_note,   &v.session_note,
                                                 &v.code_note,        &v.join_host_note, &v.delay_pick_line};
   CHECK(got == want);  // the addresses, in this order
   // the wrapped texts are never measured (R1.2: named one by one so the output says which one came back)
   for (const std::string* wrapped : {&v.event_line, &v.status_line, &v.router_line, &v.suits_line, &v.hint,
-                                     &v.version_line}) {
+                                     &v.version_line, &v.rpo_line}) {
     bool found = false;
     for (const std::string* t : got) found = found || t == wrapped;
     if (found) std::printf("   wrapped text measured: [%s]\n", wrapped->c_str());
     CHECK(!found);
   }
+}
+
+// Release plan Task 3 fix round 1 (ruling T3-R3, RetailRoomNoteWraps): inside a DOA ONLINE room the note
+// (kRetailRoomText) is drawn wrapped and left out of the measured notes, so the menu is as wide in a room as outside one;
+// the other five stay measured, in their order. Control: outside a room the updater's note is measured as before.
+static void TestRetailRoomNoteWraps() {
+  const auto measured = [](const std::vector<const std::string*>& got, const std::string* t) {
+    for (const std::string* g : got)
+      if (g == t) return true;
+    return false;
+  };
+  In room;
+  room.retail_room = true;
+  room.update_busy = true;  // a note that is measured outside a room
+  const View v = Describe(room);
+  CHECK_EQ(v.join_host_note, kRetailRoomText);
+  CHECK(v.join_host_note_wraps);
+  const std::vector<const std::string*> got = UnwrappedNotes(v);
+  CHECK(!measured(got, &v.join_host_note));
+  const std::vector<const std::string*> rest = {&v.diagnostics_line, &v.display_note, &v.session_note, &v.code_note,
+                                                &v.delay_pick_line};
+  CHECK(got == rest);
+  In out;
+  out.update_busy = true;
+  const View vu = Describe(out);
+  CHECK_EQ(vu.join_host_note, "An update is downloading.");
+  CHECK(!vu.join_host_note_wraps);
+  CHECK(measured(UnwrappedNotes(vu), &vu.join_host_note));
 }
 
 // The release notes page: only an owner/name repo with [A-Za-z0-9._-] on both sides of its one '/' becomes a URL; anything
@@ -1201,11 +1230,12 @@ static void TestQuitConfirmLines() {
   }
 }
 
-// Real online Task 12 (doa4_online_view.cpp, the rpo_line branch; R87 M4, carried to Task 17): a non-empty rpo_line
-// is the status line and hides Join, Host, the code, Reach out, Start and Disconnect. Each fixture is first shown to
-// set the flags it covers without the line, so every cleared flag is seen going from true to false.
-static void TestRpoLine() {
-  const std::string line = "DOA ONLINE test: signed in as KASUMI (player 66051)";
+// Real online Task 12 (R87 M4, carried to Task 17), changed by release plan Task 3 (DV3, RpoLineKeepsLobbyControls): a
+// non-empty rpo_line is View::rpo_line, its own line; the status line stays the lobby's, and Join, Host, the code, Reach
+// out, Start and Disconnect show (and Start and Join/Host are enabled) as they are without the line. Each fixture is
+// first shown to set the flags it covers without the line, so every kept flag is seen true with the line.
+static void TestRpoLineKeepsLobbyControls() {
+  const std::string line = "DOA ONLINE: signed in as KASUMI";  // a fixture passed through (TabLineFor's form)
   In offline;  // Join and Host
   In hosting = Open(State::kHosting, true);  // the code, Reach out and Disconnect
   hosting.lobby.my_code = "AbCdEfG";
@@ -1213,19 +1243,133 @@ static void TestRpoLine() {
   connected.lobby.ping_samples = 4;
   connected.lobby.can_start = true;
   const View vo = Describe(offline), vh = Describe(hosting), vc = Describe(connected);
-  CHECK(vo.show_join && vo.show_host);
+  CHECK(vo.show_join && vo.show_host && vo.join_host_enabled);
   CHECK(vh.show_code && vh.show_reach_out && vh.show_disconnect);
-  CHECK(vc.show_start && vc.show_disconnect);
+  CHECK(vc.show_start && vc.start_enabled && vc.show_disconnect);
+  CHECK_EQ(vo.rpo_line, "");  // no line in, none out
   for (In in : {offline, hosting, connected}) {
+    const View without = Describe(in);
     in.rpo_line = line;
     const View v = Describe(in);
-    CHECK_EQ(v.status_line, line);
-    CHECK(!v.show_join && !v.show_host && !v.show_code && !v.show_reach_out && !v.show_start && !v.show_disconnect);
+    CHECK_EQ(v.rpo_line, line);
+    CHECK(!without.status_line.empty() && without.status_line != line);
+    CHECK_EQ(v.status_line, without.status_line);
+    CHECK(v.show_join == without.show_join && v.show_host == without.show_host && v.show_code == without.show_code &&
+          v.show_reach_out == without.show_reach_out && v.show_start == without.show_start &&
+          v.show_disconnect == without.show_disconnect);
+    CHECK(v.start_enabled == without.start_enabled && v.join_host_enabled == without.join_host_enabled);
   }
 }
 
+// Release plan Task 3 (D3): the user's note, byte for byte, is the lobby's own text (one string for both runners).
+static void TestRetailRoomText() {
+  CHECK_EQ(std::string(kRetailRoomText),
+           "Please exit the Online Lobby match if you'd like to Host or Join a Private match via Lobby Code");
+  CHECK_EQ(std::string(doa4::np::online::kRetailRoomText), std::string(kRetailRoomText));
+}
+
+// Release plan Task 3 (D3, RetailRoomDisablesJoinHost): inside a DOA ONLINE room, with nothing else holding, Join and Host
+// are disabled with the user's note, and a connected host's Start is shown but disabled. Each fixture is first shown
+// enabled without the room.
+static void TestRetailRoomDisablesJoinHost() {
+  In idle;
+  const View vi = Describe(idle);
+  CHECK(vi.join_host_enabled && vi.join_host_note.empty());
+  idle.retail_room = true;
+  const View v = Describe(idle);
+  CHECK(!v.join_host_enabled);
+  CHECK_EQ(v.join_host_note, kRetailRoomText);
+  CHECK(v.show_join && v.show_host);  // drawn, disabled, with the note under them
+  In connected = Open(State::kConnected, true);
+  connected.lobby.ping_samples = 4;
+  connected.lobby.can_start = true;
+  const View vc0 = Describe(connected);
+  CHECK(vc0.show_start && vc0.start_enabled);
+  connected.retail_room = true;
+  const View vc = Describe(connected);
+  CHECK(vc.show_start && !vc.start_enabled);
+  CHECK(!vc.join_host_enabled);
+  CHECK_EQ(vc.join_host_note, kRetailRoomText);
+  CHECK(vc.show_disconnect);  // leaving the lobby stays possible
+}
+
+// Release plan Task 3 (D3, RetailRoomNoteFirst): the room's note wins over the updater's and the imports' notes, each
+// shown to set its own note without the room.
+static void TestRetailRoomNoteFirst() {
+  struct Cause {
+    const char* name;
+    bool In::*flag;
+    std::string own;
+  };
+  const Cause causes[] = {
+      {"restart_pending", &In::restart_pending, "Restart the game to finish the update."},
+      {"suits_restart_pending", &In::suits_restart_pending, "Restart the game to use the new swimsuits online."},
+      {"update_busy", &In::update_busy, "An update is downloading."},
+      {"suits_import_busy", &In::suits_import_busy, "The swimsuits are being imported."},
+      {"doa2u_import_busy", &In::doa2u_import_busy, kD2uBusy},
+  };
+  In all;
+  all.retail_room = true;
+  for (const Cause& c : causes) {
+    In in;
+    in.*c.flag = true;
+    all.*c.flag = true;
+    std::printf("   note order: retail_room + %s\n", c.name);
+    CHECK_EQ(Describe(in).join_host_note, c.own);
+    in.retail_room = true;
+    const View v = Describe(in);
+    CHECK(!v.join_host_enabled);
+    CHECK_EQ(v.join_host_note, kRetailRoomText);
+  }
+  CHECK_EQ(Describe(all).join_host_note, kRetailRoomText);
+}
+
+// Release plan Task 3 (DV4, ClosesLobbyForRoom): every row of retail_room x lobby state x in_session, each expected value
+// written out. True only inside a room, outside a session, for a lobby that waits or is about to start.
+static void TestClosesLobbyForRoom() {
+  struct Row {
+    bool retail_room;
+    State state;
+    bool in_session;
+    bool want;
+  };
+  const Row rows[] = {
+      {false, State::kOffline, false, false},    {false, State::kOffline, true, false},
+      {false, State::kHosting, false, false},    {false, State::kHosting, true, false},
+      {false, State::kConnecting, false, false}, {false, State::kConnecting, true, false},
+      {false, State::kConnected, false, false},  {false, State::kConnected, true, false},
+      {false, State::kStarting, false, false},   {false, State::kStarting, true, false},
+      {false, State::kRestarting, false, false}, {false, State::kRestarting, true, false},
+      {false, State::kInSession, false, false},  {false, State::kInSession, true, false},
+      {true, State::kOffline, false, false},     {true, State::kOffline, true, false},
+      {true, State::kHosting, false, true},      {true, State::kHosting, true, false},
+      {true, State::kConnecting, false, true},   {true, State::kConnecting, true, false},
+      {true, State::kConnected, false, true},    {true, State::kConnected, true, false},
+      {true, State::kStarting, false, true},     {true, State::kStarting, true, false},
+      {true, State::kRestarting, false, false},  {true, State::kRestarting, true, false},
+      {true, State::kInSession, false, false},   {true, State::kInSession, true, false},
+  };
+  int n = 0, closes = 0;
+  for (const Row& r : rows) {
+    const bool got = ClosesLobbyForRoom(r.retail_room, r.state, r.in_session);
+    if (got != r.want) {
+      std::printf("   row retail_room=%d state=%d in_session=%d: got %d, want %d\n", r.retail_room, int(r.state),
+                  r.in_session, got, r.want);
+    }
+    CHECK(got == r.want);
+    ++n;
+    closes += r.want;
+  }
+  CHECK(n == 28 && closes == 4);
+}
+
 int main() {
-  TestRpoLine();
+  TestRpoLineKeepsLobbyControls();
+  TestRetailRoomText();
+  TestRetailRoomDisablesJoinHost();
+  TestRetailRoomNoteFirst();
+  TestClosesLobbyForRoom();
+  TestRetailRoomNoteWraps();
   TestCodeSpaces();
   TestOffline();
   TestHosting();

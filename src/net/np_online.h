@@ -156,6 +156,12 @@ struct Status {
 // How long a Leave asked for while the other game is unseen is kept (Status::leave_kept), from the request.
 inline constexpr uint32_t kLeaveKeepMs = 10000;
 
+// Release plan Task 3 (D3, DV4): the event text of a Host, Join or Start refused inside a DOA ONLINE room, and of the
+// joiner's refusal of a host's Start there (Providers::retail_room); the user's wording, byte for byte. The Online tab's
+// note (online_view::kRetailRoomText) is this string.
+inline constexpr const char* kRetailRoomText =
+    "Please exit the Online Lobby match if you'd like to Host or Join a Private match via Lobby Code";
+
 struct Providers {
   std::function<uint64_t()> build;  // np::BuildIdValue() (0 = unreadable: Judge refuses it); a function, so the
                                     // host test can change it after connecting
@@ -177,6 +183,11 @@ struct Providers {
   std::string suits;                            // this side's import checksum (suits::ImportChecksum), "" without an import
   std::filesystem::path handoff_path;           // <user data>/netplay/handoff.d4h
   std::function<void()> restart_into_session;   // after the hand-off is written; posts to the UI thread
+  // Release plan Task 3 (DV4): true while this game is inside a DOA ONLINE room (the app: rpo::live::CurrentSid() != 0).
+  // While it answers true, Host, Join and Start are refused (kRetailRoomText, as UpdateRefuses does) and a joiner refuses
+  // the host's Start. Empty = false (a session process, a host test without the seam). Called on the I/O thread with the
+  // lobby mutex held, so it may not call back into the lobby.
+  std::function<bool()> retail_room;
   std::filesystem::path events_path;            // <user data>/netplay/events.txt
   std::filesystem::path test_dir;               // DOA4_NP_TEST_DIR, or empty
   std::map<std::string, std::string> test;      // the test switches the lobby reads (only with test_dir): DOA4_NP_SEED,

@@ -12,6 +12,7 @@
 // Temp folders live under %TEMP%\doa4_rp_switch_test_<pid>\ and are removed at the end (only what this test made).
 
 #include "../../src/retail/rp_switch.h"
+#include "../../src/retail/rpo_config.h"  // release plan Task 1: kBuildId, kServerHost, kReleaseMarker per build
 
 #include <algorithm>
 #include <array>
@@ -25,6 +26,7 @@
 #include <fstream>
 #include <map>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 #ifdef _WIN32
@@ -101,14 +103,21 @@ static bool Refused(const Switch& s, const char* variable) {
          s.answers_file.empty() && RpoDefaults(s);
 }
 
-// What an unset DOA4_RP gives: `online` in a build with DOA4_RPO_TEST_BUILD (plan D22), else kOff. The runner compiles
-// this file and rp_switch.cpp both ways (run_rp_switch_test.bat).
-#ifdef DOA4_RPO_TEST_BUILD
+// What an unset DOA4_RP gives: `online` in a build with DOA4_RPO_TEST_BUILD (plan D22) or DOA4_RPO_RELEASE (release
+// plan Task 1), else kOff. The runner compiles this file and rp_switch.cpp three ways (run_rp_switch_test.bat) and
+// passes each exe its define's name (kVariantDefine), so a define that never reached a compile line is a FAIL.
+#if defined(DOA4_RPO_TEST_BUILD)
 constexpr Mode kUnset = Mode::kOnline;
 constexpr const char* kVariant = "test build (DOA4_RPO_TEST_BUILD)";
+constexpr std::string_view kVariantDefine = "DOA4_RPO_TEST_BUILD";
+#elif defined(DOA4_RPO_RELEASE)
+constexpr Mode kUnset = Mode::kOnline;
+constexpr const char* kVariant = "release build (DOA4_RPO_RELEASE)";
+constexpr std::string_view kVariantDefine = "DOA4_RPO_RELEASE";
 #else
 constexpr Mode kUnset = Mode::kOff;
 constexpr const char* kVariant = "default build";
+constexpr std::string_view kVariantDefine = "DOA4_RPO_DEFAULT_BUILD";
 #endif
 
 // Parse with a record of every variable name it asked for.
@@ -137,15 +146,30 @@ static Env Online(std::initializer_list<std::pair<const std::string, std::string
 // Task 12 (plan Step 1, rulings R77 and PR-12i): DOA4_RP=online and its settings.
 static void OnlineChecks(const std::string& missing) {
   std::printf("variant: %s\n", kVariant);
+  std::printf("kBuildId %.*s\n", static_cast<int>(doa4::rpo::kBuildId.size()), doa4::rpo::kBuildId.data());
   std::fflush(stdout);  // a crash below still shows which exe ran
+  {  // release plan Task 1: rpo_config.h's build id and built-in server per build. The release build's id is
+     // DOA4_RPO_BUILD_ID (CMake passes DOA4_NETPLAY_VERSION; the runner any string) and its host the droplet's DNS name
+     // (the key is pinned below with the test build's); every other build keeps "m1-dev", the default an empty host.
+#ifdef DOA4_RPO_RELEASE
+    CHECK(doa4::rpo::kBuildId == DOA4_RPO_BUILD_ID);
+    CHECK(doa4::rpo::kServerHost == "doa4online.duckdns.org");
+    CHECK(std::string_view(doa4::rpo::kReleaseMarker).size() > 32);
+#else
+    CHECK(doa4::rpo::kBuildId == "m1-dev");
+#endif
+#if !defined(DOA4_RPO_TEST_BUILD) && !defined(DOA4_RPO_RELEASE)
+    CHECK(doa4::rpo::kServerHost.empty());
+#endif
+  }
   {  // online with nothing else: the built-ins of rpo_config.h, DOA4_RPO_UDP_PORT's default 7240; needs neither
      // DOA4_RP_INDEX nor DOA4_RP_DIR. Ruling R283: the default build keeps kServerHost "" and kServerKey all zero (the
-     // key pin there cannot tell "applied" from "left at the default"); the two-PC test build has the droplet's
-     // DNS name (P6-R36) and key, so its pin can: the name is compared as a literal and the key is hex-encoded and
-     // compared with the ledger's text (L22c), so a wrong byte in rpo_config.h is a FAIL.
+     // key pin there cannot tell "applied" from "left at the default"); the two-PC test build and the release build
+     // have the droplet's DNS name (P6-R36) and key, so their pin can: the name is compared as a literal and the key
+     // is hex-encoded and compared with the ledger's text (L22c), so a wrong byte in rpo_config.h is a FAIL.
     const Switch o = Run(Online());
     CHECK(o.mode == Mode::kOnline && o.problem.empty());
-#ifdef DOA4_RPO_TEST_BUILD
+#if defined(DOA4_RPO_TEST_BUILD) || defined(DOA4_RPO_RELEASE)
     CHECK(o.rpo_host == "doa4online.duckdns.org" && o.rpo_port == 7400 && !o.rpo_server_given);
     CHECK(Hex(o.rpo_key) == "981820baf3521feb9f1711fbd8329836d2160248a704028d4cd58913b582fc81" && !o.rpo_key_given);
 #else
@@ -205,7 +229,7 @@ static void OnlineChecks(const std::string& missing) {
       const Switch s = RunAsked(e, &asked);  // `on` without its values: refused, but for its own variables only
       CHECK(!AskedAnyRpo(asked) && !Names(s, "DOA4_RPO_"));
     }
-    {  // unset DOA4_RP: asked only in the test build, where it is online (and then the bad values refuse it)
+    {  // unset DOA4_RP: asked only in the test and release builds, where it is online (then the bad values refuse it)
       std::vector<std::string> asked;
       const Switch s = RunAsked(bad, &asked);
       CHECK(AskedAnyRpo(asked) == (kUnset == Mode::kOnline));
@@ -228,9 +252,9 @@ static void OnlineChecks(const std::string& missing) {
      // only for a missing key (64 zeros pass), the check also without a server (the built-in empty host).
     const std::string zeros(64, '0');
     const char* need = "DOA4_RPO_KEY is missing or all zero";
-#ifdef DOA4_RPO_TEST_BUILD
-    {  // R283: the test build's built-in key is real, so a server with no DOA4_RPO_KEY takes it (rp_switch.h: "Unset:
-       // kServerKey"); no problem
+#if defined(DOA4_RPO_TEST_BUILD) || defined(DOA4_RPO_RELEASE)
+    {  // R283: the test (and release) build's built-in key is real, so a server with no DOA4_RPO_KEY takes it
+       // (rp_switch.h: "Unset: kServerKey"); no problem
       const Switch b = Run(Online({{"DOA4_RPO_SERVER", "127.0.0.1:7400"}}));
       CHECK(b.mode == Mode::kOnline && b.problem.empty() && b.rpo_server_given && b.rpo_host == "127.0.0.1" &&
             !b.rpo_key_given && Hex(b.rpo_key) == "981820baf3521feb9f1711fbd8329836d2160248a704028d4cd58913b582fc81");
@@ -242,8 +266,8 @@ static void OnlineChecks(const std::string& missing) {
     const Switch k = Run(Online({{"DOA4_RPO_SERVER", "127.0.0.1:7400"}, {"DOA4_RPO_KEY", some_key}}));
     CHECK(k.mode == Mode::kOnline && k.problem.empty() && k.rpo_server_given && k.rpo_key_given && k.rpo_key[0] == 0x11);
     const Switch z = Run(Online({{"DOA4_RPO_KEY", zeros}}));
-#ifdef DOA4_RPO_TEST_BUILD
-    CHECK(Refused(z, need));  // R283: the test build's built-in host is a server, so the zero key is refused (C1)
+#if defined(DOA4_RPO_TEST_BUILD) || defined(DOA4_RPO_RELEASE)
+    CHECK(Refused(z, need));  // R283: the test and release builds' built-in host is a server: zero key refused (C1)
 #else
     // no server (the default build's built-in host is empty): no problem
     CHECK(z.mode == Mode::kOnline && z.problem.empty() && z.rpo_host.empty() && z.rpo_key == Key{} && z.rpo_key_given);
@@ -336,7 +360,9 @@ static void OnlineChecks(const std::string& missing) {
   }
 }
 
-int main() {
+int main(int argc, char** argv) {
+  // the runner passes the define this exe was meant to get: a compile line that lost it builds another variant
+  CHECK(argc == 2 && std::string_view(argv[1]) == kVariantDefine);
   namespace fs = std::filesystem;
   std::error_code ec;
   const fs::path root = fs::temp_directory_path(ec) / ("doa4_rp_switch_test_" + std::to_string(RP_GETPID()));
@@ -362,7 +388,7 @@ int main() {
 
   {  // unset: the base build; log: the log only
     const Switch off = Run({});
-    CHECK(off.mode == kUnset && off.problem.empty() && !off.hash_session);  // Task 12: kOff, or online in the test build
+    CHECK(off.mode == kUnset && off.problem.empty() && !off.hash_session);  // Task 12: kOff; test/release: online
     const Switch log = Run({{"DOA4_RP", "log"}});
     CHECK(log.mode == Mode::kLog && log.problem.empty());
   }

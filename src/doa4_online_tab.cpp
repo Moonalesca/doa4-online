@@ -36,8 +36,10 @@ std::string StatsLabel() {
 constexpr const char* kNoticeLabel = "Tell me about new versions at start-up";
 constexpr const char* kReleaseNotesLabel = "Read release notes";
 // Real online Task 17 (R171): the player name field's texts.
-constexpr const char* kNameLabel = "Player name";
-constexpr const char* kNameNextStart = "A new name is used from the next start.";
+constexpr const char* kNameLabel = "Gamertag";
+// Two lines, so neither becomes the tab's widest row (ruling T4-R9); both are measured in WidestRow.
+constexpr const char* kNameRule = "1-15 letters and numbers, no spaces.";
+constexpr const char* kNameNextStart = "A new gamertag is used from the next start.";
 // One slider sets the Manual delay of both online modes (Task 5c), so their two ranges are one.
 static_assert(rpo::delay::kMinFrames == np::rules::kManualDelayMin && rpo::delay::kMaxFrames == np::rules::kManualDelayMax,
               "the DOA ONLINE Manual range and DOA4 Online's must be the same 2-8");
@@ -77,6 +79,8 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
   }
 
   ImGui::SeparatorText("Online play");
+  // release plan Task 3 (DV3): DOA ONLINE's line on its own line, above the lobby-code mode's status line
+  if (!view.rpo_line.empty()) ImGui::TextWrapped("%s", view.rpo_line.c_str());
   ImGui::TextWrapped("%s", view.status_line.c_str());
   // router advice: the host's Router line, wrapped (TextColored does not wrap), in the note colour when it asks for a change
   if (!view.router_line.empty()) {
@@ -106,6 +110,7 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
       name_result_kind_ = rpo::live::SetPendingName(name_);
       name_result_.Show(rpo::live::NameSetText(name_result_kind_), NowMs(), rpo::live::kNoticeMs);
     }
+    ImGui::TextDisabled("%s", kNameRule);
     ImGui::TextDisabled("%s", kNameNextStart);
     if (const std::string& said = name_result_.Text(NowMs()); !said.empty()) {
       const bool saved = name_result_kind_ == rpo::live::NameSet::kSaved;
@@ -152,7 +157,15 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     ImGui::BeginDisabled(!host.host || !view.join_host_enabled);
     if (ImGui::Button("Host") && host.host) host.host();
     ImGui::EndDisabled();
-    if (!view.join_host_note.empty()) ImGui::TextColored(kNoteColor, "%s", view.join_host_note.c_str());
+    if (!view.join_host_note.empty()) {
+      if (view.join_host_note_wraps) {  // release Task 3 fix round 1 (T3-R3): the room's note wraps, as router_line
+        ImGui::PushStyleColor(ImGuiCol_Text, kNoteColor);
+        ImGui::TextWrapped("%s", view.join_host_note.c_str());
+        ImGui::PopStyleColor();
+      } else {
+        ImGui::TextColored(kNoteColor, "%s", view.join_host_note.c_str());
+      }
+    }
     const std::string last = rex::cvar::Query<std::string>("netplay_last_join");
     if (!last.empty()) {
       if (ImGui::SmallButton("Last code")) std::snprintf(join_, sizeof join_, "%s", last.c_str());
@@ -320,6 +333,8 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
       view.show_notice_toggle ? toggle(kNoticeLabel) : 0.f,
       button("Open session logs"),
   };
+  // release plan Task 3 fix round 1 (ruling T3-R3): rpo_line and the room's join_host_note are drawn wrapped and not
+  // measured (UnwrappedNotes leaves the note out while join_host_note_wraps)
   // the notes this state shows unwrapped, each on its own line (online_view::UnwrappedNotes); event_line wraps within
   // the menu's width and is not measured (measured whole, it pushed the menu past the game window's right edge)
   for (const std::string* t : online_view::UnwrappedNotes(view)) w.push_back(text(*t));
@@ -328,6 +343,7 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
   // before); the result line may be any of the three texts
   if (rpo::live::NameFieldShown(rpo::live::Started())) {
     w.push_back(row({text(kNameLabel), display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()), button("Save##player_name")}));
+    w.push_back(text(kNameRule));
     w.push_back(text(kNameNextStart));
     for (const rpo::live::NameSet r :
          {rpo::live::NameSet::kSaved, rpo::live::NameSet::kInvalid, rpo::live::NameSet::kCannotSave}) {

@@ -68,7 +68,8 @@ inline constexpr int kMaxFrames = 8;
 inline constexpr uint32_t kMaxWords = 3;
 
 // The lowest low half a marker can carry: F1 builds before Task 5c marked 1-8, and every F1 build shares the build id
-// "m1-dev" (rpo_config.h kBuildId), so a room host on such a build can still send kMarkTag | 1 (ruling R5c-5).
+// "m1-dev" (rpo_config.h kBuildId), so a room host on such a build can still send kMarkTag | 1 (ruling R5c-5). A
+// release build (DOA4_RPO_RELEASE) carries kBuildId = DOA4_NETPLAY_VERSION instead; the others keep "m1-dev".
 inline constexpr int kMarkLowest = 1;
 
 // kMarkTag | frames. Precondition: frames in 2-8 (the callers pass ManualFrames' value).

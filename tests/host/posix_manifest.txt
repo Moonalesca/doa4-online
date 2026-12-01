@@ -137,7 +137,7 @@ vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 !rp_hash | windows header: tests/host/rp_hash_host_test.cpp:21 windows.h
 !rp_meet | windows header: tests/host/rp_meet_host_test.cpp:43 share.h
 !rp_rules | windows header: tests/host/rp_rules_host_test.cpp:19 winsock2.h
-!rp_switch | other: multi-step build (1 compile lines)
+!rp_switch | other: multi-step build (2 compile lines)
 !rpo_addr | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
 !rpo_carrier | windows header: tests/host/rpo_carrier_host_test.cpp:29 winsock2.h
 !rpo_client | windows header: tests/host/rpo_fake_server.h:33 winsock2.h
