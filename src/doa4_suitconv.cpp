@@ -588,12 +588,19 @@ void RunConvert(Job& job) {
   out.cat = catx::Attach(base, mpv ? &*mpv : nullptr, cloth ? &*cloth : nullptr, hand_donor ? &hand_donor->Cat() : nullptr,
                           head_physics ? &head_physics->section : nullptr);
   tr.B("cat", out.cat);
-  if (job.level == Level::kX040) {  // the 0.4.0 fixes, per the suit's row (Tasks 3-8 fill the passes)
+  if (job.level == Level::kX040) {  // the 0.4.0 fixes, per the suit's row (Tasks 4-8 fill the other passes)
     const SuitFix& fix = FixFor(sr);
     wrist::Pass(fix, out.tpr, out.cat);
     neck::Pass(fix, out.tpr, out.cat);
     chains::Pass(fix, out.tpr, out.cat);
     hair::Pass(fix, out.tpr, out.cat);
+    // T1 wrist twist, every suit, LAST: the oracle applies fixes_w/wrist_twist_w.patch after every other flag
+    // (oracle_040/REPORT.md:9, "<flags> + T1"). An untraced step: a refusal fails the suit at stage "t1" (the job skips
+    // it). The two B lines after the passes let a trace see them (m1's lines are a prefix of kX040's).
+    step("t1");
+    wrist::TwistPass(fix, out.tpr, out.cat);
+    tr.B("t1_tpr", out.tpr);
+    tr.B("t1_cat", out.cat);
   }
   job.out = std::move(out);
 }

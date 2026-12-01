@@ -3029,10 +3029,18 @@ static void TestH4AbsL3() { H4Abs(Level::kL3, "h4_abs_L3"); }
 static void TestTraceM1() { TraceAll(Level::kM1, "trace_m1"); }
 static void TestH4AbsM1() { H4Abs(Level::kM1, "h4_abs_m1"); }
 
-// X040 Task 2: level kX040 runs every m1 stage and then the 0.4.0 passes, which are empty until Tasks 3-8, so for every
-// suit its two files and its trace equal level m1's. (Mutation: one of the converter's m1 gates back to `== Level::kM1`.)
-static void TestOracleX040EqualsM1() {
-  const char* group = "oracle_x040_equals_m1";
+// X040 Tasks 2-3: level kX040 runs every m1 stage and then the 0.4.0 passes, so for every suit the kX040 trace is the m1
+// trace plus exactly the lines the passes append after it: today "B t1_tpr" and "B t1_cat" (the T1 pass's two files,
+// each later task adds its own line). The files themselves: the .cat differs from m1's in exactly the 4 draw-op bytes on
+// a layout-A suit and in none on a layout-B suit, and the .tpr has grown (its bytes are judged by oracle040_t1).
+// (Mutations: one of the converter's m1 gates back to `== Level::kM1`; the T1 hook dropped.)
+static size_t DiffBytes(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+  size_t n = 0;
+  for (size_t i = 0; i < a.size() && i < b.size(); ++i) n += a[i] != b[i];
+  return n;
+}
+static void TestTraceX040PrefixM1() {
+  const char* group = "trace_x040_prefix_m1";
   OracleEnv env;
   if (!OracleEnvOrSkip(group, &env, false)) return;
   Group(group);
@@ -3061,15 +3069,183 @@ static void TestOracleX040EqualsM1() {
     CKF(m1.has_value(), "%s: m1 converted (%s: %s)", stem.c_str(), fm.stage.c_str(), fm.what.c_str());
     CKF(x.has_value(), "%s: x040 converted (%s: %s)", stem.c_str(), fx.stage.c_str(), fx.what.c_str());
     if (!m1 || !x) continue;
-    const bool et = x->tpr == m1->tpr, ec = x->cat == m1->cat, etr = tx.lines == tm.lines;
-    CKF(et && !m1->tpr.empty(), "%s: x040 .tpr equals m1", stem.c_str());
-    CKF(ec && !m1->cat.empty(), "%s: x040 .cat equals m1", stem.c_str());
-    CKF(etr && !tm.lines.empty(), "%s: x040 trace equals m1 (%zu / %zu lines)", stem.c_str(), tx.lines.size(), tm.lines.size());
+    // the trace: m1's lines, then exactly the passes' appended lines
+    bool prefix = tx.lines.size() == tm.lines.size() + 2;
+    for (size_t i = 0; prefix && i < tm.lines.size(); ++i) prefix = tx.lines[i] == tm.lines[i];
+    const auto bline = [](const char* name, const std::vector<uint8_t>& b) {
+      return std::string("B ") + name + " " + std::to_string(b.size()) + " " + doa4::gamefiles::Sha1Hex(b.data(), b.size());
+    };
+    const bool tail = prefix && tx.lines[tm.lines.size()] == bline("t1_tpr", x->tpr) &&
+                      tx.lines[tm.lines.size() + 1] == bline("t1_cat", x->cat);
+    CKF(prefix && !tm.lines.empty(), "%s: x040 trace = m1 trace + 2 lines (%zu / %zu lines)", stem.c_str(), tx.lines.size(),
+        tm.lines.size());
+    CKF(tail, "%s: the last two x040 trace lines are the t1_tpr / t1_cat B lines of the output", stem.c_str());
+    // the files
+    const bool layout_a = FixFor(s).t1 == T1Layout::kA;
+    const size_t cat_diff = DiffBytes(x->cat, m1->cat);
+    const bool ec = x->cat.size() == m1->cat.size() && cat_diff == (layout_a ? 4u : 0u);
+    const bool et = x->tpr.size() > m1->tpr.size();
+    CKF(ec && !m1->cat.empty(), "%s: x040 .cat differs from m1 in %zu bytes (layout %s: want %d)", stem.c_str(), cat_diff,
+        layout_a ? "A" : "B", layout_a ? 4 : 0);
+    CKF(et && !m1->tpr.empty(), "%s: x040 .tpr (%zu) longer than m1's (%zu)", stem.c_str(), x->tpr.size(), m1->tpr.size());
     lines += tm.lines.size();
-    if (et && ec && etr) ++equal;
+    if (prefix && tail && ec && et) ++equal;
   }
-  std::printf("%s: %d/%d suits equal at x040 and m1 (both files and the trace, %zu m1 trace lines)\n", group, equal, n, lines);
+  std::printf("%s: %d/%d suits: x040 trace = m1 trace + t1_tpr/t1_cat lines, .cat 4/0 bytes from m1 (%zu m1 trace lines)\n",
+              group, equal, n, lines);
   if (!Env("DOA4_SUITCONV_ONLY")) CK(n == 34 && equal == 34);
+}
+
+// ---- X040 Task 3: the T1 wrist twist on the real suits ----
+// DOA4_SUITCONV_ORACLE040_DIR: the 0.4.0 oracle (doax2_work/oracle_040; SHA1SUMS.txt pinned below). The 12 suits whose
+// oracle is m1 + T1 alone (coverage map row 3: every fix flag off) must equal it byte for byte.
+// DOA4_SUITCONV_T1REF_DIR: R34, the T1-only reference of all 34 (doax2_work/oracle_040_t1ref, made by
+// tools/make_r34.py: the frozen snapshot's patch() on the m1 files these groups test against, ledger X040-E41; its control
+// R34 == oracle_040 on the 12 held 24/24). All 34 suits at kX040 must equal it until the next pass lands (Tasks 4-8 move
+// suits from R34 to oracle_040). Comparisons go through each folder's SHA1SUMS.txt, whose own SHA-1 is pinned; a file is
+// read only for a mismatch's diagnosis, after its hash is checked against those sums.
+static constexpr const char* kOracle040Sums = "d83a9e2ec9df4739f2baa2ce2a5b723da38b2806";
+static constexpr const char* kT1RefSums = "2ba70c139d4f3a2387bed463df989edbf41b279b";
+static const char* const kT1Only[] = {"vhe_on_d", "vhe_sk_a", "vhe_cm_a", "vhe_dl_l", "vls_on_j", "vls_sp_a",
+                                      "vcr_on_n", "vcr_ch_e", "vcr_cm_c", "vtn_ch_i", "vtn_sh_c", "vls_on_b"};
+
+static std::string Sha1Of(const std::vector<uint8_t>& b) { return doa4::gamefiles::Sha1Hex(b.data(), b.size()); }
+
+// name -> SHA-1 from <dir>/SHA1SUMS.txt ("<sha1> *<name>" lines), after checking the file's own SHA-1. Empty on a miss.
+static std::map<std::string, std::string> LoadSums(const char* dir, const char* pinned, size_t want_lines) {
+  std::map<std::string, std::string> m;
+  const auto b = ReadFile(fs::path(dir) / "SHA1SUMS.txt");
+  CKF(b.has_value(), "%s: no SHA1SUMS.txt", dir);
+  if (!b) return m;
+  const std::string got = Sha1Of(*b);
+  CKF(got == pinned, "%s/SHA1SUMS.txt is %s, pinned %s", dir, got.c_str(), pinned);
+  if (got != pinned) return m;
+  for (const std::string& ln : SplitLines(*b)) {
+    const size_t star = ln.find(" *");
+    if (ln.empty()) continue;
+    CKF(star == 40, "%s: SHA1SUMS line '%s'", dir, ln.c_str());
+    if (star == 40) m[ln.substr(42)] = ln.substr(0, 40);
+  }
+  CKF(m.size() == want_lines, "%s: %zu SHA1SUMS lines, want %zu", dir, m.size(), want_lines);
+  return m;
+}
+
+// A mismatch's diagnosis: the reference file (its hash checked first), the size difference, and the count of differing
+// bytes when the sizes agree.
+static std::string MismatchNote(const char* dir, const std::map<std::string, std::string>& sums, const std::string& name,
+                                const std::vector<uint8_t>& got) {
+  const auto want = ReadFile(fs::path(dir) / name);
+  const auto it = sums.find(name);
+  if (!want || it == sums.end() || Sha1Of(*want) != it->second) return name + ": reference unreadable or not its SHA1SUMS";
+  char buf[160];
+  const long long dsize = (long long)want->size() - (long long)got.size();
+  std::snprintf(buf, sizeof buf, "%s: reference %+lld bytes (0x%llx) against ours, %zu differing bytes in the common part",
+                name.c_str(), dsize, (unsigned long long)(dsize < 0 ? -dsize : dsize), DiffBytes(got, *want));
+  return buf;
+}
+
+static void TestOracle040T1() {
+  const char* group = "oracle040_t1";
+  OracleEnv env;
+  if (!OracleEnvOrSkip(group, &env, false)) return;
+  const char* o40 = Env("DOA4_SUITCONV_ORACLE040_DIR");
+  const char* t1r = Env("DOA4_SUITCONV_T1REF_DIR");
+  if (!o40) return SkipGroup(group, "DOA4_SUITCONV_ORACLE040_DIR");
+  if (!t1r) return SkipGroup(group, "DOA4_SUITCONV_T1REF_DIR");
+  Group(group);
+  const auto s40 = LoadSums(o40, kOracle040Sums, 69);
+  const auto s34 = LoadSums(t1r, kT1RefSums, 68);
+  if (s40.empty() || s34.empty()) return;
+  InputSet* set = OpenSet(env);
+  if (!set) return;
+  int n12 = 0, eq12 = 0, n34 = 0, eq34 = 0;
+  for (const SuitRecipe& s : Suits()) {
+    if (!OnlyAllows(s)) continue;
+    const std::string stem = Stem(s);
+    const bool t1only = std::find_if(std::begin(kT1Only), std::end(kT1Only), [&](const char* d) {
+                          return std::string(d) == s.design;
+                        }) != std::end(kT1Only);
+    const GirlRecipe* girl = FindGirl(s.girl);
+    CKF(girl != nullptr, "%s: no girl", stem.c_str());
+    if (!girl) continue;
+    SuitInputs in;
+    try {
+      in = ReadSuitInputs(*set, s, *girl);
+    } catch (const std::exception& e) {
+      CKF(false, "%s: ReadSuitInputs: %s", stem.c_str(), e.what());
+      continue;
+    }
+    ++n34;
+    n12 += t1only;
+    ConvertFailure f;
+    const auto x = ConvertSuit(s, *girl, in, Level::kX040, nullptr, nullptr, &f);
+    CKF(x.has_value(), "%s: x040 converted (%s: %s)", stem.c_str(), f.stage.c_str(), f.what.c_str());
+    if (!x) continue;
+    bool all34 = true, all12 = true;
+    for (const auto& [ext, b] : {std::pair{".tpr", &x->tpr}, std::pair{".cat", &x->cat}}) {
+      const std::string name = stem + ext, sha = Sha1Of(*b);
+      const auto r = s34.find(name);
+      const bool ok34 = r != s34.end() && r->second == sha;
+      CKF(ok34, "%s equals R34 (%s)", name.c_str(), ok34 ? "" : MismatchNote(t1r, s34, name, *b).c_str());
+      all34 = all34 && ok34;
+      if (t1only) {
+        const auto o = s40.find(name);
+        const bool ok12 = o != s40.end() && o->second == sha;
+        const std::string note = ok12 ? "" : MismatchNote(o40, s40, name, *b);
+        CKF(ok12, "%s equals oracle_040 (%s)", name.c_str(), note.c_str());
+        std::printf("  oracle_040 %s: %s\n", name.c_str(), ok12 ? "equal" : note.c_str());  // past the FAIL print cap too
+        all12 = all12 && ok12;
+      }
+    }
+    eq34 += all34;
+    eq12 += t1only && all12;
+  }
+  std::printf("%s: %d/%d T1-only suits equal oracle_040 (both files); %d/%d suits equal R34 (both files)\n", group, eq12,
+              n12, eq34, n34);
+  if (!Env("DOA4_SUITCONV_ONLY")) CK(n12 == 12 && eq12 == 12 && n34 == 34 && eq34 == 34);
+}
+
+// X040 Task 3 (audit item 1): a T1 refusal fails the suit at stage "t1" with the refusal's reason, through the real
+// converter (the hook), not a fake. The synthetic suit cannot reach the end of m1 (it has no hand donor), so the suit is
+// real: a layout-A suit's recipe (vcr_on_n) given a layout-B suit's design string (vls_on_j), so FixFor hands T1 the
+// wrong expectation, and the reverse. Each refusal's text is pinned; the unchanged recipe converts (the refusal is T1's).
+static void TestT1RefusalConvert() {
+  const char* group = "t1_refusal_convert";
+  OracleEnv env;
+  if (!OracleEnvOrSkip(group, &env, false)) return;
+  Group(group);
+  InputSet* set = OpenSet(env);
+  if (!set) return;
+  const struct {
+    const char* recipe;
+    const char* design;
+    const char* what;
+  } rows[] = {
+      {"vcr_on_n", "vls_on_j", "wrist twist: side 0x04: layout A, the fix table says B"},
+      {"vls_on_j", "vcr_on_n", "wrist twist: side 0x04: layout B, the fix table says A"},
+  };
+  int n = 0;
+  for (const auto& r : rows) {
+    const SuitRecipe* src = nullptr;
+    for (const SuitRecipe& s : Suits())
+      if (std::string(s.design) == r.recipe) src = &s;
+    CKF(src != nullptr, "no recipe %s", r.recipe);
+    if (!src) continue;
+    const GirlRecipe* girl = FindGirl(src->girl);
+    if (!girl) continue;
+    const SuitInputs in = ReadSuitInputs(*set, *src, *girl);
+    SuitRecipe wrong = *src;
+    wrong.design = r.design;
+    ConvertFailure fo, fx;
+    const auto ok = ConvertSuit(*src, *girl, in, Level::kX040, nullptr, nullptr, &fo);
+    const auto x = ConvertSuit(wrong, *girl, in, Level::kX040, nullptr, nullptr, &fx);
+    CKF(ok.has_value(), "%s converts (%s: %s)", r.recipe, fo.stage.c_str(), fo.what.c_str());
+    CKF(!x.has_value() && fx.stage == "t1" && fx.what == r.what, "%s as %s: %s, stage '%s', what '%s'", r.recipe, r.design,
+        x ? "converted" : "failed", fx.stage.c_str(), fx.what.c_str());
+    n += ok.has_value() && !x.has_value() && fx.stage == "t1" && fx.what == r.what;
+    std::printf("t1_refusal_convert: %s as %s -> stage '%s': %s\n", r.recipe, r.design, fx.stage.c_str(), fx.what.c_str());
+  }
+  std::printf("t1_refusal_convert: %d/2 refusals at stage t1 with their reason\n", n);
 }
 
 // suitconv_fixes_host_test.cpp (linked into this exe): the 0.4.0 fixes' groups, counted into this summary line.
@@ -3123,7 +3299,9 @@ int main() {
   RunGroup(TestOracleM1SparesHead, "oracle_m1_spares_head");
   RunGroup(TestOracleM1Cloth, "oracle_m1_cloth");
   RunGroup(TestOracleM1Gen, "oracle_m1_gen");
-  RunGroup(TestOracleX040EqualsM1, "oracle_x040_equals_m1");
+  RunGroup(TestTraceX040PrefixM1, "trace_x040_prefix_m1");
+  RunGroup(TestOracle040T1, "oracle040_t1");
+  RunGroup(TestT1RefusalConvert, "t1_refusal_convert");
   RunGroup(TestArgsortIsWhatMatters, "argsort_is_what_matters");
   RunGroup(TestTraceM1, "trace_m1");
   RunGroup(TestH4AbsM1, "h4_abs_m1");

@@ -12,11 +12,12 @@
 // no_write_access, wrong_disc, game_files_differ, read_fails_mid_import, swap_blocked_then_completed,
 // swap_second_rename_fails_undone, each_swap_state, new_without_marker_refused, python_import_kept,
 // second_import_over_kept_python_old, writes_only_under_user_data, manifest_order_independent_of_finish, workers,
-// verify_import_folder; and the real sections, gated by DOA4_SUITCONV_DISC, DOA4_SUITCONV_GAME_DIR and DOA4_SUITCONV_ORACLE_DIR
-// ("<group>: SKIPPED (...)" when unset), which use the player's disc and game files and the reference converter's folder
-// (68 suit files and manifest.txt; Helena's four own suits and the manifest from DOA4_SUITCONV_T2FIX_DIR/m1, Task 6b, which
-// the real sections need too): real_import_equals_oracle (one production import, 69 files plus the marker equal the
-// reference by size and SHA-1), real_import_worker_counts (1, 4 and 8 workers, equal folders), real_reverse_order_one_process
+// verify_import_folder; and the real sections, gated by DOA4_SUITCONV_DISC, DOA4_SUITCONV_GAME_DIR, DOA4_SUITCONV_ORACLE040_DIR
+// and DOA4_SUITCONV_T1REF_DIR ("<group>: SKIPPED (...)" when unset), which use the player's disc and game files and, since
+// X040 Task 3 (the job converts at kImportLevel = kX040), two references: R34 (T1REF: the T1-only reference of the 68 suit
+// files) and the 0.4.0 oracle (ORACLE040: the 12 T1-only suits' 24 files); manifest.txt is not compared until Task 8
+// (see LoadOracle): real_import_equals_oracle (one production import, the 68 suit files equal R34 by size and SHA-1, the 24
+// equal oracle_040: real_import_equals_oracle040_t1), real_import_worker_counts (1, 4 and 8 workers, equal folders), real_reverse_order_one_process
 // (ConvertSuit over the 34 in reverse order), real_fma3_toggle (the C runtime's FMA3 switch off and on, on the converting
 // threads), real_dirty_mxcsr (FTZ, DAZ and round-up on the calling thread and on direct ConvertSuit threads),
 // real_time_and_memory (wall time, phases, each suit's conversion time against the Python converter's, the working set).
@@ -2404,7 +2405,7 @@ struct FileInfo {
 using Files = std::map<std::string, FileInfo>;
 
 struct RealEnv {
-  std::string disc, game, oracle;
+  std::string disc, game, oracle040, t1ref;
 };
 
 // DOA4_SUITCONV_ONLY: unset runs everything; otherwise a comma separated list of "real" (every real section), "fake" (every
@@ -2420,15 +2421,19 @@ static bool GetRealEnv(const char* group, RealEnv* e) {
   if (!OnlyHas("real") && !OnlyHas(group)) return false;
   const char* d = std::getenv("DOA4_SUITCONV_DISC");
   const char* g = std::getenv("DOA4_SUITCONV_GAME_DIR");
-  const char* o = std::getenv("DOA4_SUITCONV_ORACLE_DIR");
-  if (!d || !*d || !g || !*g || !o || !*o) {
-    std::printf("%s: SKIPPED (DOA4_SUITCONV_DISC, DOA4_SUITCONV_GAME_DIR or DOA4_SUITCONV_ORACLE_DIR unset)\n", group);
+  const char* o = std::getenv("DOA4_SUITCONV_ORACLE040_DIR");
+  const char* t = std::getenv("DOA4_SUITCONV_T1REF_DIR");
+  if (!d || !*d || !g || !*g || !o || !*o || !t || !*t) {
+    std::printf("%s: SKIPPED (DOA4_SUITCONV_DISC, DOA4_SUITCONV_GAME_DIR, DOA4_SUITCONV_ORACLE040_DIR or "
+                "DOA4_SUITCONV_T1REF_DIR unset)\n",
+                group);
     ++g_skipped;
     return false;
   }
   e->disc = d;
   e->game = g;
-  e->oracle = o;
+  e->oracle040 = o;
+  e->t1ref = t;
   Group(group);
   std::printf("%s: disc %s\n", group, e->disc.c_str());
   return true;
@@ -2488,9 +2493,86 @@ static void TestOracleWordException() {
     CKF(WithImporterWord(bad).empty(), "accepted '%s'", bad);
 }
 
-static Files LoadOracle(const RealEnv& env) {
+// X040 Task 3 (ruling X040-R24): the job converts at kImportLevel (kX040), whose T1 pass changes every suit, so the
+// reference is no longer the m1 folder. R34 (DOA4_SUITCONV_T1REF_DIR, doax2_work/oracle_040_t1ref: the frozen snapshot's
+// T1 patch() on the m1 files, ledger X040-E41) is the reference of all 68 suit files; the 12 T1-only suits are also
+// compared with the 0.4.0 oracle itself (DOA4_SUITCONV_ORACLE040_DIR), which the R34 control made the same bytes. Each
+// folder's SHA1SUMS.txt is pinned by its SHA-1 and checked before any file of it is read. manifest.txt is not compared in
+// this window (it carries the m1 reference hashes, and every suit is now listed in differs_from_reference) and returns
+// when Task 8 makes all 34 equal to oracle_040. Tasks 4-8 move suits from R34 to oracle_040.
+static constexpr const char* kOracle040Sums = "d83a9e2ec9df4739f2baa2ce2a5b723da38b2806";
+static constexpr const char* kT1RefSums = "2ba70c139d4f3a2387bed463df989edbf41b279b";
+static const char* const kT1Only[] = {"vhe_on_d", "vhe_sk_a", "vhe_cm_a", "vhe_dl_l", "vls_on_j", "vls_sp_a",
+                                      "vcr_on_n", "vcr_ch_e", "vcr_cm_c", "vtn_ch_i", "vtn_sh_c", "vls_on_b"};
+
+// name -> SHA-1 of <dir>/SHA1SUMS.txt, after its own SHA-1 is checked against `pinned`.
+static std::map<std::string, std::string> ReadSums(const std::string& dir, const char* pinned) {
+  std::map<std::string, std::string> m;
+  std::vector<uint8_t> b;
+  CKF(ReadAll(fs::path(dir) / "SHA1SUMS.txt", &b), "%s: no SHA1SUMS.txt", dir.c_str());
+  const std::string got = doa4::gamefiles::Sha1Hex(b.data(), b.size());
+  CKF(got == pinned, "%s/SHA1SUMS.txt is %s, pinned %s", dir.c_str(), got.c_str(), pinned);
+  if (got != pinned) return m;
+  std::string line;
+  for (uint8_t ch : b) {
+    if (ch != '\n') {
+      line += char(ch);
+      continue;
+    }
+    CKF(line.size() > 42 && line.compare(40, 2, " *") == 0, "%s: SHA1SUMS line '%s'", dir.c_str(), line.c_str());
+    if (line.size() > 42) m[line.substr(42)] = line.substr(0, 40);
+    line.clear();
+  }
+  return m;
+}
+
+// The reference of the 68 suit files: R34, every file read and its SHA-1 checked against R34's sums. Loaded once.
+static const Files& LoadOracle(const RealEnv& env) {
+  static std::map<std::string, Files> cache;
+  if (const auto it = cache.find(env.t1ref); it != cache.end()) return it->second;
+  Files f;
+  const auto sums = ReadSums(env.t1ref, kT1RefSums);
+  CKF(sums.size() == 68, "R34 SHA1SUMS: %zu lines (68 expected)", sums.size());
+  for (const auto& [name, sha] : sums) {
+    std::vector<uint8_t> b;
+    const bool read = ReadAll(fs::path(env.t1ref) / name, &b);
+    const std::string got = doa4::gamefiles::Sha1Hex(b.data(), b.size());
+    CKF(read && got == sha, "R34 %s: %s, SHA1SUMS says %s", name.c_str(), got.c_str(), sha.c_str());
+    f[name] = FileInfo{uint64_t(b.size()), got};
+  }
+  return cache[env.t1ref] = f;
+}
+
+// The 24 files of the 12 T1-only suits, name -> SHA-1, from oracle_040's pinned sums.
+static std::map<std::string, std::string> LoadOracle040Twelve(const RealEnv& env) {
+  const auto sums = ReadSums(env.oracle040, kOracle040Sums);
+  CKF(sums.size() == 69, "oracle_040 SHA1SUMS: %zu lines (69 expected)", sums.size());
+  std::map<std::string, std::string> m;
+  for (const auto& [name, sha] : sums)
+    for (const char* d : kT1Only)
+      if (name.rfind(std::string(d) + "_", 0) == 0) m[name] = sha;
+  CKF(m.size() == 24, "oracle_040: %zu files of the 12 T1-only suits (24 expected)", m.size());
+  return m;
+}
+
+// The 12 T1-only suits' 24 files of an import folder equal oracle_040's. Returns how many are equal.
+static int CompareOracle040(const std::string& what, const Files& got, const std::map<std::string, std::string>& o40) {
+  int equal = 0;
+  std::string diff;
+  for (const auto& [name, sha] : o40) {
+    const auto it = got.find(name);
+    if (it != got.end() && it->second.sha1 == sha) ++equal;
+    else if (diff.size() < 200) diff += " " + name;
+  }
+  CKF(equal == 24 && o40.size() == 24, "%s: %d of 24 T1-only files equal oracle_040, differ:%s", what.c_str(), equal, diff.c_str());
+  return equal;
+}
+
+// The m1 reference as Plan 2 / Task 6b left it (ORACLE_DIR + Helena's four from T2FIX/m1 + today's manifest). Unused
+// while the job converts at kX040 (X040 Task 3): kept for the manifest comparison's return (Task 8).
+[[maybe_unused]] static Files LoadM1Oracle(const std::string& oracle_dir) {
   std::string problem;
-  Files f = ListFiles(fs::path(env.oracle), &problem);
+  Files f = ListFiles(fs::path(oracle_dir), &problem);
   CKF(problem.empty(), "oracle folder:%s", problem.c_str());
   CKF(f.size() == 69 && f.count("manifest.txt") == 1, "oracle folder holds %zu files (69 expected: 68 suit files and manifest.txt)",
       f.size());
@@ -2648,16 +2730,21 @@ static RealRun RunRealImport(const RealEnv& env, const std::string& case_name, c
   return run;
 }
 
-// An import ended well and its folder holds the 69 files of the reference and the marker, every one equal.
-static void CheckRealImport(const char* what, const RealRun& run, const Files& oracle) {
+// An import ended well and its folder holds the 68 suit files of the reference (R34), manifest.txt and the marker; the 12
+// T1-only suits also equal oracle_040. Every suit is listed in differs_from_reference: the job compares its outputs with
+// the recipe's m1 hashes (job.cpp, suit.out_*_sha1), which T1 changes for all 34, so a player sees 34 "differ from the
+// reference" lines until Task 9 re-pins those hashes; the count is pinned at 34 for this window.
+static void CheckRealImport(const char* what, const RealRun& run, const Files& oracle,
+                            const std::map<std::string, std::string>& o40) {
   const ImportResult& r = run.result;
   CKF(run.finished, "%s: the import did not finish in 20 minutes", what);
   CKF(Is(r, Outcome::kImported), "%s: outcome %d (%s)", what, int(r.outcome), r.detail.c_str());
-  CKF(r.differs_from_reference.empty() && r.skipped.empty(), "%s: %zu differ from the reference build, %zu skipped", what,
-      r.differs_from_reference.size(), r.skipped.size());
+  CKF(r.differs_from_reference.size() == 34 && r.skipped.empty(), "%s: %zu differ from the reference build (34 expected "
+      "until Task 9), %zu skipped", what, r.differs_from_reference.size(), r.skipped.size());
   CKF(run.verify.empty(), "%s: VerifyImportFolder: %s", what, run.verify.c_str());
-  CompareFiles(what, run.files, oracle, {kMarker});
-  CKF(run.files.count(kMarker) == 1, "%s: no marker file", what);
+  CompareFiles(what, run.files, oracle, {kMarker, "manifest.txt"});
+  CKF(run.files.count(kMarker) == 1 && run.files.count("manifest.txt") == 1, "%s: no marker file or manifest", what);
+  CompareOracle040(what, run.files, o40);
 }
 
 // real_import_equals_oracle: one production import, the folder equals the reference byte for byte.
@@ -2683,10 +2770,15 @@ struct FixtureGuest {
 static void TestRealImportEqualsOracle() {
   RealEnv env;
   if (!GetRealEnv("real_import_equals_oracle", &env)) return;
-  const Files oracle = LoadOracle(env);
+  const Files& oracle = LoadOracle(env);
+  const auto o40 = LoadOracle040Twelve(env);
   const RealRun run = RunRealImport(env, "equals_oracle", {});
-  CheckRealImport("real import", run, oracle);
+  CheckRealImport("real import", run, oracle, o40);
   CK(run.files.size() == 70);  // the 68 suit files, manifest.txt and the marker
+  // real_import_equals_oracle040_t1 (X040-R23 (a)): the import job with its DEFAULT hooks (its own convert call, at
+  // kImportLevel) writes the 12 T1-only suits equal to the 0.4.0 oracle. (Mutation: job.cpp's call site back to Level::kM1.)
+  std::printf("real_import_equals_oracle040_t1: %d of 24 T1-only files equal oracle_040 (default hooks)\n",
+              CompareOracle040("default-hook import", run.files, o40));
   // The folder the job wrote is accepted by the game's own loader: all 34 suits pass every check, none skipped. (The loader
   // keeps the files open for the rest of the process.)
   {
@@ -2713,11 +2805,12 @@ static void TestRealImportEqualsOracle() {
 static void TestRealImportWorkerCounts() {
   RealEnv env;
   if (!GetRealEnv("real_import_worker_counts", &env)) return;
-  const Files oracle = LoadOracle(env);
+  const Files& oracle = LoadOracle(env);
+  const auto o40 = LoadOracle040Twelve(env);
   std::vector<RealRun> runs;
   for (int w : {1, 4, 8}) {
     runs.push_back(RunRealImport(env, "workers_" + std::to_string(w), {w}));
-    CheckRealImport(("import with " + std::to_string(w) + " worker(s)").c_str(), runs.back(), oracle);
+    CheckRealImport(("import with " + std::to_string(w) + " worker(s)").c_str(), runs.back(), oracle, o40);
     std::printf("real_import_worker_counts: %d worker(s): %.1f s\n", w, runs.back().wall_s);
   }
   CompareFiles("4 workers against 1", runs[1].files, runs[0].files, {});
@@ -2784,7 +2877,8 @@ static int ConvertAllDirect(const RealEnv& env, const Files& oracle, const std::
 static void TestRealReverseOrder() {
   RealEnv env;
   if (!GetRealEnv("real_reverse_order_one_process", &env)) return;
-  const Files oracle = LoadOracle(env);
+  const Files& oracle = LoadOracle(env);
+  const auto o40 = LoadOracle040Twelve(env);
   std::vector<int> order;
   for (int i = int(Suits().size()) - 1; i >= 0; --i) order.push_back(i);
   CK(order.size() == 34 && order.front() == 33 && order.back() == 0);
@@ -2799,15 +2893,19 @@ static void TestRealReverseOrder() {
 static void TestRealFma3Toggle() {
   RealEnv env;
   if (!GetRealEnv("real_fma3_toggle", &env)) return;
-  const Files oracle = LoadOracle(env);
+  const Files& oracle = LoadOracle(env);
+  const auto o40 = LoadOracle040Twelve(env);
+  std::vector<Files> folders;
   for (int mode : {0, 1}) {
     const int back = _set_FMA3_enable(mode);
     std::printf("real_fma3_toggle: _set_FMA3_enable(%d) returned %d\n", mode, back);
     const RealRun run = RunRealImport(env, "fma3_" + std::to_string(mode), {0, false, mode});
-    CheckRealImport(mode ? "FMA3 on" : "FMA3 off", run, oracle);
+    CheckRealImport(mode ? "FMA3 on" : "FMA3 off", run, oracle, o40);
+    folders.push_back(run.files);
     std::printf("real_fma3_toggle: FMA3 %s: outcome %d, %.1f s\n", mode ? "on" : "off", int(run.result.outcome), run.wall_s);
   }
   _set_FMA3_enable(1);
+  CompareFiles("FMA3 on against off (all files, manifest.txt included)", folders[1], folders[0], {});
 }
 
 // real_dirty_mxcsr: FTZ, DAZ and round-up set on the calling thread before the job starts, and on four threads that call
@@ -2816,14 +2914,15 @@ static constexpr unsigned kDirtyBits = 0x8000u | 0x0040u | 0x4000u;  // FTZ, DAZ
 static void TestRealDirtyMxcsr() {
   RealEnv env;
   if (!GetRealEnv("real_dirty_mxcsr", &env)) return;
-  const Files oracle = LoadOracle(env);
+  const Files& oracle = LoadOracle(env);
+  const auto o40 = LoadOracle040Twelve(env);
   const unsigned saved = _mm_getcsr();
   _mm_setcsr(saved | kDirtyBits);
   CKF((_mm_getcsr() & kDirtyBits) == kDirtyBits, "the dirty control word did not stick: %08x", _mm_getcsr());
   const RealRun run = RunRealImport(env, "dirty_mxcsr", {});
   CKF((_mm_getcsr() & kDirtyBits) == kDirtyBits, "the job changed the calling thread's control word: %08x", _mm_getcsr());
   _mm_setcsr(saved);
-  CheckRealImport("import started from a thread with FTZ, DAZ and round-up", run, oracle);
+  CheckRealImport("import started from a thread with FTZ, DAZ and round-up", run, oracle, o40);
   std::atomic<int> clobbered{0};
   std::vector<int> order;
   for (int i = 0; i < int(Suits().size()); ++i) order.push_back(i);
@@ -2909,13 +3008,14 @@ static void PrintMemory(const char* label, const RealRun& run) {
 static void TestRealTimeAndMemory() {
   RealEnv env;
   if (!GetRealEnv("real_time_and_memory", &env)) return;
-  const Files oracle = LoadOracle(env);
+  const Files& oracle = LoadOracle(env);
+  const auto o40 = LoadOracle040Twelve(env);
   // one worker: each suit's conversion time
   const RealRun one = RunRealImport(env, "time_1_worker", {1, true});
-  CheckRealImport("timed import, 1 worker", one, oracle);
+  CheckRealImport("timed import, 1 worker", one, oracle, o40);
   // the default worker count: the wall time
   const RealRun def = RunRealImport(env, "time_default_workers", {0, true});
-  CheckRealImport("timed import, default workers", def, oracle);
+  CheckRealImport("timed import, default workers", def, oracle, o40);
 
   std::printf("real_time_and_memory: wall time, 1 worker %.2f s, default workers %.2f s\n", one.wall_s, def.wall_s);
   const auto longest1 = PrintPhases("1 worker", one);
