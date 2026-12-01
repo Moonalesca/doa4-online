@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <deque>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -97,12 +98,26 @@ static void WriteFile(const fs::path& p, const std::string& bytes) {
   std::ofstream f(p, std::ios::binary);
   f << bytes;
 }
-// <root>/exe with python.exe in place (or not).
+// <root>/exe with python.exe in place (or not). The rows that use it without setting Fake::pin keep their meaning after
+// the importer download (plan Task 3): Effects::pin is nullopt by default, which is a self-built exe (P2), and Decide
+// then reads python.exe alone, as Start did before. A release exe (pin set) also needs the marker (MakeReleaseEnv).
 static fs::path MakeExe(const fs::path& root, bool with_python = true) {
   const fs::path exe = root / "exe";
   fs::create_directories(exe / "doa2u" / "importer");
   if (with_python) WriteFile(exe / "doa2u" / "engine" / "_internal" / "python" / "python.exe", "MZ");
   return exe;
+}
+
+// The test pin's content_id, another one, and the marker the asset tool writes (spec 4.1; ReadMarker reads it).
+static const std::string kPinId = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+static const std::string kOtherId = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+static std::string MarkerJson(const std::string& content_id, int library_version = 4) {
+  return "{\"content_id\": \"" + content_id + "\", \"library_version\": " + std::to_string(library_version) + "}\n";
+}
+// What a finished download leaves (SwapIn): <exe>/doa2u with the marker and python.exe.
+static void InstallImporter(const fs::path& exe, const std::string& content_id) {
+  WriteFile(exe / "doa2u" / "importer.json", MarkerJson(content_id));
+  WriteFile(exe / "doa2u" / "engine" / "_internal" / "python" / "python.exe", "MZ");
 }
 
 // ---- The fake job ------------------------------------------------------------------------------------------------------
@@ -195,6 +210,26 @@ struct Fake {
   double t = 1000.0, step = 60.0;
   int reads = 0;
   std::function<void()> after_post;  // inline posts only: called after each one ran
+  // the importer download (Task 3). Contract (doa2u_importer::GetImporter, get.h): called on the worker with the exe
+  // folder and the pin; reports progress (kDownload bytes, then kUnpack entries) through `progress`; reads cancelled();
+  // returns one GetResult; on kOk the new doa2u (marker naming pin.content_id, python.exe) is in place. The fake posts
+  // get_posts in order, then: throws (get_throw), or polls cancelled() (get_wait_cancel, 3 s safety) and returns
+  // kCancelled, or returns get_result, writing the marker and python.exe first when get_install and kOk.
+  std::optional<doa4::doa2u_importer::Pin> pin;  // Effects::pin (nullopt: self-built)
+  fs::path exe_folder;                           // Effects::exe_folder (DownloadNote)
+  int gets = 0;
+  fs::path get_exe;
+  doa4::doa2u_importer::Pin get_pin;
+  bool get_saw_cancel_fn = false, get_saw_progress_fn = false;
+  std::vector<doa4::doa2u_importer::GetProgress> get_posts;
+  doa4::doa2u_importer::GetResult get_result = [] {
+    doa4::doa2u_importer::GetResult r;
+    r.outcome = doa4::doa2u_importer::GetResult::Outcome::kOk;
+    return r;
+  }();
+  bool get_throw = false, get_wait_cancel = false, get_install = false;
+  std::atomic<bool> get_started{false}, get_saw_cancel{false};
+  std::map<fs::path, uint64_t> free_by;  // free_bytes by folder, before `free`
 
   ~Fake() {
     job->release = true;
@@ -307,7 +342,44 @@ struct Fake {
     e.swap_done = [this] { return swap; };
     e.free_bytes = [this](const fs::path& p) -> std::optional<uint64_t> {
       free_paths.push_back(p);
+      const auto it = free_by.find(p);
+      if (it != free_by.end()) return it->second;
       return free ? *free : uint64_t(1) << 40;
+    };
+    e.pin = pin;
+    e.exe_folder = exe_folder;
+    e.get_importer = [this](const fs::path& exe, const doa4::doa2u_importer::Pin& p,
+                            const std::function<bool()>& cancelled,
+                            const std::function<void(const doa4::doa2u_importer::GetProgress&)>& progress) {
+      using GR = doa4::doa2u_importer::GetResult;
+      {
+        std::lock_guard<std::mutex> lock(m);
+        ++gets;
+        order.push_back("get");
+        get_exe = exe;
+        get_pin = p;
+        get_saw_cancel_fn = bool(cancelled);
+        get_saw_progress_fn = bool(progress);
+      }
+      for (const auto& gp : get_posts) {
+        if (progress) progress(gp);
+      }
+      if (get_throw) throw std::runtime_error("boom");
+      if (get_wait_cancel) {
+        get_started = true;
+        const auto end = Clock::now() + std::chrono::seconds(3);
+        while (Clock::now() < end) {
+          if (cancelled && cancelled()) {
+            get_saw_cancel = true;
+            GR r;
+            r.outcome = GR::Outcome::kCancelled;
+            return r;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      }
+      if (get_install && get_result.outcome == GR::Outcome::kOk) InstallImporter(exe, p.content_id);
+      return get_result;
     };
     e.stamp = [] { return std::string("20261128-150000"); };
     e.log = [this](const std::string& line) { logs.push_back(line); };
@@ -386,7 +458,8 @@ static void TestTexts() {
   CHECK(kGameFilesDifferLine ==
         "Your DOA4 game files are not a version the DOA2U costumes are built from. Nothing was changed.");
   CHECK(kMissingImporterLine ==
-        "The DOA2U importer files are missing from this DOA4 folder. Download the full release again.");
+        "The DOA2U importer files are missing from this folder. Self-built games need the doa2u folder from "
+        "tools/doa2u_stage.py.");  // spec 4.5 (importer download): a self-built exe's text
   CHECK(kUnsupportedLine == "The DOA2U import runs on Windows only for now.");
   CHECK(kReimportLine == "These costumes were built by an older importer. Import them again to get the newest ones.");
   CHECK(kBusyText == "Wait for the DOA2U import to finish first.");
@@ -568,10 +641,45 @@ static void TestResultLines() {
   // every outcome has a name
   for (Outcome o : {Outcome::kRunning, Outcome::kReady, Outcome::kCancelled, Outcome::kWrongDoa2u,
                     Outcome::kGameFilesDiffer, Outcome::kNoSpace, Outcome::kNoWriteAccess, Outcome::kReadError,
-                    Outcome::kMissingImporter, Outcome::kUnsupported, Outcome::kAsciiLimit, Outcome::kFailed}) {
+                    Outcome::kMissingImporter, Outcome::kUnsupported, Outcome::kAsciiLimit, Outcome::kFailed,
+                    Outcome::kDownloadFailed, Outcome::kUnpackFailed}) {
     CHECK(OutcomeName(o).size() > 1 && OutcomeName(o)[0] == 'k' && OutcomeName(o) != "kUnknown");
   }
   CHECK(OutcomeName(Outcome::kGameFilesDiffer) == "kGameFilesDiffer");
+  CHECK(OutcomeName(Outcome::kDownloadFailed) == "kDownloadFailed");
+  CHECK(OutcomeName(Outcome::kUnpackFailed) == "kUnpackFailed");
+
+  // the importer download's two outcomes (spec 4.4, verbatim) and kNoSpace naming the game folder (P7)
+  g_row = "result_lines_download";
+  {
+    Result r;
+    r.outcome = Outcome::kDownloadFailed;
+    r.detail = "HTTP 500";
+    r.asset = "DOA2U-importer-abcdef012345.zip";
+    CHECK_LINES(ResultLinesFor(r, ud),
+                Lines{"The DOA2U importer could not be downloaded (HTTP 500). Check your connection and press Import "
+                      "again, or download DOA2U-importer-abcdef012345.zip from the release page, delete the old doa2u "
+                      "folder beside dead_or_alive_4.exe if there is one, and unzip the file so that the doa2u folder "
+                      "sits beside dead_or_alive_4.exe."});
+    r.outcome = Outcome::kUnpackFailed;
+    r.detail = "doa2u/engine/x.dll: a link";
+    r.asset.clear();
+    CHECK_LINES(ResultLinesFor(r, ud),
+                Lines{"The DOA2U importer download could not be unpacked (doa2u/engine/x.dll: a link). Nothing was "
+                      "changed."});
+    const fs::path game = doa4::PathFromUtf8("E:/G\xC3\xA4me folder");
+    Result s;
+    s.outcome = Outcome::kNoSpace;
+    s.space_folder = game;
+    s.bytes_needed = (uint64_t(616) << 20) + 2;
+    s.bytes_free = uint64_t(10) << 20;
+    CHECK_LINES(ResultLinesFor(s, ud),
+                Lines{"Needs 617 MB free in " + doa4::Utf8(game) + "; 10 MB free. Nothing was changed."});
+    s.bytes_needed = 0;
+    s.detail = "x";
+    CHECK_LINES(ResultLinesFor(s, ud),
+                Lines{"Not enough free space in " + doa4::Utf8(game) + " (x). Nothing was changed."});
+  }
 }
 
 static void TestProgressText() {
@@ -1798,6 +1906,577 @@ static void TestReadyMarker() {
   }
 }
 
+// ---- The importer download (importer download plan Task 3) --------------------------------------------------------------
+namespace dl = doa4::doa2u_importer;
+using GetOutcome = dl::GetResult::Outcome;
+
+// Sizes that are not whole MiB (R-PF8, digest A11): 182 MiB + 1 byte and 432 MiB + 1 byte, so ceil, floor and round
+// give different figures (183 / 182, 433 / 432).
+static dl::Pin TestPin() {
+  dl::Pin p;
+  p.name = "DOA2U-importer-0123456789ab.zip";
+  p.sha256 = "aa00bb11cc22dd33ee44ff5566778899aa00bb11cc22dd33ee44ff5566778899";
+  p.zip_bytes = 190840833;
+  p.unpacked_bytes = 452984833;
+  p.files = 783;
+  p.content_id = kPinId;
+  p.library_version = 4;
+  return p;
+}
+static bool SamePin(const dl::Pin& a, const dl::Pin& b) {
+  return a.name == b.name && a.sha256 == b.sha256 && a.zip_bytes == b.zip_bytes &&
+         a.unpacked_bytes == b.unpacked_bytes && a.files == b.files && a.content_id == b.content_id &&
+         a.library_version == b.library_version;
+}
+static const std::string kNoteText =
+    "The first import downloads the DOA2U importer from GitHub (about 183 MB, about 433 MB on disk).";
+static std::string DownloadFailedLine(const std::string& detail, const std::string& asset) {
+  return "The DOA2U importer could not be downloaded (" + detail +
+         "). Check your connection and press Import again, or download " + asset +
+         " from the release page, delete the old doa2u folder beside dead_or_alive_4.exe if there is one, and unzip "
+         "the file so that the doa2u folder sits beside dead_or_alive_4.exe.";
+}
+static dl::GetProgress GP(dl::GetProgress::Step step, uint64_t done, uint64_t total) {
+  dl::GetProgress g;
+  g.step = step;
+  g.done = done;
+  g.total = total;
+  return g;
+}
+// A release-exe folder: python.exe present or not, and a marker with `marker_id` ("" = none). doa2u_absent removes the
+// whole doa2u folder.
+static Env MakeReleaseEnv(const std::string& what, bool python, const std::string& marker_id,
+                          bool doa2u_absent = false) {
+  Env e = MakeEnv(what);
+  if (!python) fs::remove(PythonExe(e.exe));
+  if (!marker_id.empty()) WriteFile(e.exe / "doa2u" / "importer.json", MarkerJson(marker_id));
+  if (doa2u_absent) fs::remove_all(e.exe / "doa2u");
+  return e;
+}
+
+// R-PF3: the flow and get.cpp read one python path, one MB rule and one library_version rule.
+static void TestDownloadAgreement() {
+  g_row = "agree_python_path";
+  {
+    const fs::path exe = Fresh("agree") / "exe";
+    CHECK(PythonExe(exe) == exe / dl::kFolder / doa4::PathFromUtf8(dl::kPythonRel));
+    CHECK(dl::Decide(exe, std::nullopt) == dl::Need::kMissing);
+    WriteFile(PythonExe(exe), "MZ");
+    CHECK(dl::Decide(exe, std::nullopt) == dl::Need::kUse);  // Decide reads the very file PythonExe names
+    WriteFile(exe / dl::kFolder / dl::kMarkerName, MarkerJson(kPinId));
+    CHECK(dl::Decide(exe, TestPin()) == dl::Need::kUse);
+    fs::remove(PythonExe(exe));
+    CHECK(dl::Decide(exe, TestPin()) == dl::Need::kDownload);
+  }
+  g_row = "agree_format_mb";  // DownloadNote's figures are flow FormatMB's (D2)
+  {
+    const fs::path exe = Fresh("agree_mb") / "exe";  // no doa2u: a download is due
+    const uint64_t mib = uint64_t(1) << 20;
+    for (uint64_t zip : {uint64_t(0), uint64_t(1), mib - 1, mib, mib + 1, uint64_t(190840832), uint64_t(190840833)}) {
+      dl::Pin p = TestPin();
+      p.zip_bytes = zip;
+      p.unpacked_bytes = zip * 3 + 7;
+      CHECK(dl::DownloadNote(exe, p) == "The first import downloads the DOA2U importer from GitHub (about " +
+                                            FormatMB(zip) + ", about " + FormatMB(zip * 3 + 7) + " on disk).");
+    }
+    CHECK(dl::DownloadNote(exe, TestPin()) == kNoteText);
+  }
+  g_row = "agree_library_version";  // ReadMarker's library_version is ReadLibraryVersion's, on the same bytes
+  {
+    const fs::path folder = Fresh("agree_lv");
+    const std::string forms[] = {"\"library_version\": 4",       "\"library_version\":12",
+                                 "\"library_version\" :\t 7 ",   "\"library_version\": \"2\"",
+                                 "\"library_version\": -1",      "\"library_version\": 99999999999",
+                                 "\"library_version\": 123456789", "\"conversion_version\": 1",
+                                 "\"library_version\":",         "\"library_version\" 5"};
+    int with = 0, without = 0;
+    for (const std::string& form : forms) {
+      for (int lv_first = 0; lv_first < 2; ++lv_first) {
+        const std::string id = "\"content_id\": \"" + kPinId + "\"";
+        const std::string bytes = lv_first ? "{" + form + ", " + id + "}\n" : "{" + id + ", " + form + "}\n";
+        WriteFile(folder / dl::kMarkerName, bytes);
+        const std::optional<dl::Marker> m = dl::ReadMarker(folder);
+        const std::optional<int> v = ReadLibraryVersion(folder / dl::kMarkerName);
+        CHECK(m.has_value() && m->content_id == kPinId);
+        CHECK(m && m->library_version == v);
+        (v ? with : without) += 1;
+      }
+    }
+    CHECK(with == 8 && without == 12);  // both kinds compared (not vacuous)
+  }
+}
+
+static void TestReimportNotePin() {
+  g_row = "reimport_note_pin";
+  const fs::path root = Fresh("reimport_pin");
+  const fs::path exe = root / "exe", ud = root / "ud";
+  auto put = [](const fs::path& file, int v) {
+    WriteFile(file, "{\"conversion_version\": 1, \"library_version\": " + std::to_string(v) + "}\n");
+  };
+  put(InstalledVersionFile(ud), 3);
+  put(BundledVersionFile(exe), 3);
+  CHECK(ReimportNote(ud, exe, 4) == kReimportLine);  // the pin wins where the two differ
+  CHECK(ReimportNote(ud, exe).empty());              // control: the bundled file alone gives none
+  put(InstalledVersionFile(ud), 4);
+  put(BundledVersionFile(exe), 9);
+  CHECK(ReimportNote(ud, exe, 4).empty());
+  CHECK(ReimportNote(ud, exe) == kReimportLine);  // control: the bundled file alone would give it
+  put(InstalledVersionFile(ud), 3);
+  put(BundledVersionFile(exe), 5);
+  CHECK(ReimportNote(ud, exe, std::nullopt) == kReimportLine);  // no pin: the bundled file, as today
+  fs::remove(BundledVersionFile(exe));
+  CHECK(ReimportNote(ud, exe, 4) == kReimportLine);  // before the download: no bundled file, the pin still tells
+  CHECK(ReimportNote(ud, exe).empty());
+  fs::remove(InstalledVersionFile(ud));
+  CHECK(ReimportNote(ud, exe, 4).empty());  // nothing installed
+}
+
+static void TestDownloadProgressTexts() {
+  g_row = "progress_texts";
+  Progress p;
+  p.step = Progress::Step::kDownload;
+  p.get_done = 47185920;  // 45 MiB
+  p.get_total = 190840832;  // 182 MiB
+  CHECK(ProgressText(p) == "Downloading the DOA2U importer: 45 of 182 MB");  // spec 4.5's example
+  p.get_done = 47185921;
+  p.get_total = 190840833;
+  CHECK(ProgressText(p) == "Downloading the DOA2U importer: 45 of 183 MB");  // done floors, the total ceils (R-PF8)
+  CHECK(ProgressFraction(p) == 47185921.0 / 190840833.0);
+  p.get_done = 190840832;
+  CHECK(ProgressText(p) == "Downloading the DOA2U importer: 182 of 183 MB");
+  p.get_done = 190840833;
+  CHECK(ProgressText(p) == "Downloading the DOA2U importer: 183 of 183 MB");  // the end: the total's figure
+  CHECK(ProgressFraction(p) == 1.0);
+  p.get_done = 0;
+  p.get_total = 0;
+  CHECK(ProgressText(p) == "Downloading the DOA2U importer: 0 of 0 MB");
+  CHECK(ProgressFraction(p) == 0.0);
+  p = {};
+  p.step = Progress::Step::kUnpack;
+  p.get_done = 300;
+  p.get_total = 783;
+  CHECK(ProgressText(p) == "Unpacking the DOA2U importer: 300 of 783 files");
+  CHECK(ProgressFraction(p) == 300.0 / 783.0);
+  p.get_total = 0;
+  CHECK(ProgressFraction(p) == 0.0);
+  p.eta_s = 475;  // the estimate belongs to converting only
+  p.get_total = 783;
+  CHECK(ProgressText(p) == "Unpacking the DOA2U importer: 300 of 783 files");
+
+  // SameProgress sees get_done (the worker posts a download snapshot only when it changed): the flow shows each
+  // distinct snapshot in order, a repeated one is not posted again
+  g_row = "progress_same";
+  Env e = MakeReleaseEnv("progress_same", true, "");
+  Fake f;
+  f.pin = TestPin();
+  f.chunks = kReadyChunks;
+  f.get_install = true;
+  const uint64_t T = TestPin().zip_bytes, mib = uint64_t(1) << 20;
+  using S = dl::GetProgress::Step;
+  f.get_posts = {GP(S::kDownload, mib, T), GP(S::kDownload, mib, T),     GP(S::kDownload, 2 * mib, T),
+                 GP(S::kDownload, T, T),   GP(S::kUnpack, 1, 783),        GP(S::kUnpack, 1, 783),
+                 GP(S::kUnpack, 783, 783)};
+  struct Snap {
+    Progress::Step step;
+    uint64_t done, total;
+    bool operator==(const Snap& o) const { return step == o.step && done == o.done && total == o.total; }
+  };
+  std::vector<Snap> seen;  // the flow's download snapshots, a repeat of the one before left out
+  Flow flow(f.Make());
+  f.after_post = [&] {
+    const Progress& p2 = flow.progress();
+    if (p2.step != Progress::Step::kDownload && p2.step != Progress::Step::kUnpack) return;
+    const Snap s{p2.step, p2.get_done, p2.get_total};
+    if (seen.empty() || !(seen.back() == s)) seen.push_back(s);
+  };
+  flow.SetSource(e.src);
+  CHECK(flow.Start(e.game, e.ud, e.exe));
+  f.after_post = nullptr;
+  CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
+  const std::vector<Snap> want = {{Progress::Step::kDownload, 0, T},       {Progress::Step::kDownload, mib, T},
+                                  {Progress::Step::kDownload, 2 * mib, T}, {Progress::Step::kDownload, T, T},
+                                  {Progress::Step::kUnpack, 1, 783},       {Progress::Step::kUnpack, 783, 783}};
+  CHECK(seen == want);
+  CHECK(AnyHas(f.logs, "phase Downloading the DOA2U importer: 0 of 183 MB"));
+  CHECK(AnyHas(f.logs, "phase Unpacking the DOA2U importer: 1 of 783 files"));
+}
+
+static void TestDownloadFlow() {
+  g_row = "missing_importer_self_built";
+  {
+    Env e = MakeEnv("selfmissing");
+    fs::remove(PythonExe(e.exe));
+    Fake f;  // no pin: self-built
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kMissingImporter);
+    CHECK(flow.result() && flow.result()->detail == doa4::Utf8(PythonExe(e.exe)));
+    CHECK_LINES(flow.ResultLines(),
+                Lines{"The DOA2U importer files are missing from this folder. Self-built games need the doa2u folder "
+                      "from tools/doa2u_stage.py."});
+    CHECK(f.gets == 0 && f.run_asyncs == 0 && f.pending_calls.empty());
+    CHECK(!fs::exists(e.exe / dl::kDownloadFolder));
+    CHECK(flow.DownloadNote().empty());
+  }
+  g_row = "self_built_python_used";  // no pin, python.exe present, no marker: used as is
+  {
+    Env e = MakeEnv("selfuse");
+    Fake f;
+    f.chunks = kReadyChunks;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
+    CHECK(f.gets == 0 && f.requests.size() == 1);
+  }
+  g_row = "release_use_installed";
+  {
+    Env e = MakeReleaseEnv("use_installed", true, kPinId);
+    Fake f;
+    f.pin = TestPin();
+    f.chunks = kReadyChunks;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
+    CHECK(f.gets == 0);
+    CHECK(f.requests.size() == 1 && f.requests[0].exe == PythonExe(e.exe));
+    CHECK(!fs::exists(e.exe / dl::kDownloadFolder));  // nothing made for a download that is not due
+  }
+  g_row = "marker_hit_runs_importer";  // control (S4): an image source, the marker names the pin
+  {
+    Env e = MakeReleaseEnv("marker_hit", true, kPinId);
+    WriteFile(e.root / "d.iso", "x");
+    Fake f;
+    f.pin = TestPin();
+    f.chunks = kReadyChunks;
+    Flow flow(f.Make());
+    flow.SetSource(e.root / "d.iso");
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(f.gets == 0);
+    CHECK(f.order == (std::vector<std::string>{"extract", "start"}));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
+  }
+  g_row = "release_download_then_import";
+  {
+    Env e = MakeReleaseEnv("download_import", false, "", true);
+    WriteFile(e.root / "d.iso", "x");
+    Fake f;
+    f.pin = TestPin();
+    f.chunks = kReadyChunks;
+    f.get_install = true;
+    f.get_result.log = "fake get: removed doa2u.old";
+    using S = dl::GetProgress::Step;
+    f.get_posts = {GP(S::kDownload, 47185921, 190840833), GP(S::kUnpack, 300, 783)};
+    Flow flow(f.Make());
+    flow.SetSource(e.root / "d.iso");
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(f.gets == 1);
+    CHECK(f.get_exe == e.exe);
+    CHECK(SamePin(f.get_pin, TestPin()));
+    CHECK(f.get_saw_cancel_fn && f.get_saw_progress_fn);
+    CHECK(f.order == (std::vector<std::string>{"get", "extract", "start"}));  // the download before the extract
+    CHECK(f.requests.size() == 1 && f.requests[0].exe == PythonExe(e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
+    CHECK(fs::is_directory(e.exe / dl::kDownloadFolder));  // made by Start (GetImporter removes it on its own)
+    CHECK(AnyHas(f.logs, "phase Downloading the DOA2U importer: 0 of 183 MB"));
+    CHECK(AnyHas(f.logs, "phase Unpacking the DOA2U importer: 300 of 783 files"));
+    CHECK(AnyHas(f.logs, "fake get: removed doa2u.old"));  // GetResult.log reaches the log
+    CHECK(f.pending_calls == (std::vector<bool>{true, false}));
+  }
+  g_row = "release_python_no_marker";  // retired domain of the old rule (S1): python.exe alone no longer runs it
+  {
+    Env e = MakeReleaseEnv("python_no_marker", true, "");
+    Fake f;
+    f.pin = TestPin();
+    f.chunks = kReadyChunks;
+    f.get_install = true;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(f.gets == 1);
+    CHECK(f.order == (std::vector<std::string>{"get", "start"}));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
+  }
+  g_row = "release_other_content";  // P14: a folder for another importer is never used, also when the download fails
+  {
+    Env e = MakeReleaseEnv("other_content", true, kOtherId);
+    WriteFile(e.root / "d.iso", "x");
+    Fake f;
+    f.pin = TestPin();
+    f.chunks = kReadyChunks;
+    f.get_result.outcome = GetOutcome::kDownloadFailed;
+    f.get_result.detail = "HTTP 500";
+    Flow flow(f.Make());
+    flow.SetSource(e.root / "d.iso");
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(f.gets == 1);
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kDownloadFailed);
+    CHECK(f.requests.empty() && f.extracts == 0);
+  }
+  struct FailCase {
+    const char* row;
+    GetOutcome get;
+    std::string detail;
+    Outcome outcome;
+    Lines lines;
+  };
+  const dl::Pin pin = TestPin();
+  const FailCase fails[] = {
+      {"download_failed_404", GetOutcome::kDownloadFailed, "this release has no importer file yet",
+       Outcome::kDownloadFailed, Lines{DownloadFailedLine("this release has no importer file yet", pin.name)}},
+      {"download_failed_damaged", GetOutcome::kDownloadFailed, "the download was damaged", Outcome::kDownloadFailed,
+       Lines{DownloadFailedLine("the download was damaged", pin.name)}},
+      {"unpack_failed_entry", GetOutcome::kUnpackFailed, "doa2u/engine/x.dll: a link", Outcome::kUnpackFailed,
+       Lines{"The DOA2U importer download could not be unpacked (doa2u/engine/x.dll: a link). Nothing was changed."}},
+      {"unpack_failed_in_use", GetOutcome::kUnpackFailed, dl::kInUseText, Outcome::kUnpackFailed,
+       Lines{"The DOA2U importer download could not be unpacked (the importer folder is in use). Nothing was "
+             "changed."}},
+      {"download_cancelled", GetOutcome::kCancelled, "", Outcome::kCancelled, Lines{S(kCancelledLine)}},
+  };
+  for (const FailCase& c : fails) {
+    g_row = c.row;  // download_each_failure
+    Env e = MakeReleaseEnv(c.row, false, "", true);
+    WriteFile(e.root / "d.iso", "x");
+    Fake f;
+    f.pin = pin;
+    f.chunks = kReadyChunks;
+    f.get_result.outcome = c.get;
+    f.get_result.detail = c.detail;
+    f.get_result.log = "system error 5 at doa2u_new";
+    Flow flow(f.Make());
+    flow.SetSource(e.root / "d.iso");
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(f.gets == 1);
+    CHECK(flow.result() && flow.result()->outcome == c.outcome);
+    CHECK(flow.result() && flow.result()->detail == c.detail);
+    CHECK(flow.result() &&
+          flow.result()->asset == (c.outcome == Outcome::kDownloadFailed ? pin.name : std::string()));
+    CHECK_LINES(flow.ResultLines(), c.lines);
+    CHECK(f.pending_calls == std::vector<bool>{true});  // set by the Start, kept
+    CHECK(f.extracts == 0 && f.requests.empty());       // neither the extract nor the importer
+    CHECK(flow.can_retry() && flow.back_offered());
+    CHECK(AnyHas(f.logs, "system error 5 at doa2u_new"));
+  }
+  g_row = "download_throw";
+  {
+    Env e = MakeReleaseEnv("download_throw", false, "", true);
+    Fake f;
+    f.pin = TestPin();
+    f.get_throw = true;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kFailed);
+    CHECK(flow.result() && flow.result()->detail == "the importer download stopped: boom");
+    CHECK_LINES(flow.ResultLines(),
+                Lines{"The DOA2U import failed (the importer download stopped: boom). Nothing was changed."});
+    CHECK(f.requests.empty() && f.pending_calls == std::vector<bool>{true});
+  }
+  g_row = "no_get_importer";
+  {
+    Env e = MakeReleaseEnv("no_get", false, "", true);
+    Fake f;
+    f.pin = TestPin();
+    Effects fx = f.Make();
+    fx.get_importer = nullptr;
+    Flow flow(std::move(fx));
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kFailed);
+    CHECK(flow.result() && flow.result()->detail == "the importer cannot be downloaded in this build");
+    CHECK(f.requests.empty());
+  }
+  g_row = "no_write_exe_folder";
+  {
+    Env e = MakeEnv("nowrite_exe");
+    WriteFile(e.root / "a file", "x");
+    const fs::path exe = e.root / "a file" / "exe";  // under a path that is a file: nothing can be made there
+    Fake f;
+    f.pin = TestPin();
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kNoWriteAccess);
+    const std::string head = doa4::Utf8(exe) + ": ";
+    CHECK(flow.result() && flow.result()->detail.rfind(head, 0) == 0 && flow.result()->detail.size() > head.size());
+    const Lines lines = flow.ResultLines();
+    CHECK(lines.size() == 1 && lines[0].rfind("A file the import needs cannot be written (" + head, 0) == 0);
+    CHECK(f.pending_calls.empty() && f.run_asyncs == 0 && f.gets == 0);
+    CHECK(f.free_paths.empty());  // ended before the space check
+  }
+  g_row = "cancel_during_download";
+  {
+    Env e = MakeReleaseEnv("cancel_dl", false, "", true);
+    Fake f;
+    f.pin = TestPin();
+    f.real_thread = true;
+    f.get_wait_cancel = true;
+    f.chunks = kReadyChunks;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    const auto end = Clock::now() + std::chrono::seconds(3);
+    while (!f.get_started.load() && Clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(f.get_started.load());
+    f.Pump();
+    CHECK(ProgressText(flow.progress()) == "Downloading the DOA2U importer: 0 of 183 MB");
+    flow.Cancel();
+    CHECK(f.PumpUntilResult(flow));
+    if (f.thread.joinable()) f.thread.join();
+    CHECK(f.get_saw_cancel.load());
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kCancelled);
+    CHECK(f.requests.empty());
+    CHECK(f.pending_calls == std::vector<bool>{true});
+  }
+  g_row = "download_note_cache";
+  {
+    Env e = MakeReleaseEnv("note_cache", true, "");
+    Fake f;
+    f.pin = TestPin();
+    f.exe_folder = e.exe;
+    f.defer = true;
+    f.chunks = kReadyChunks;
+    Flow flow(f.Make());
+    CHECK(flow.DownloadNote() == kNoteText);
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    InstallImporter(e.exe, kPinId);                // the marker is in place before the worker runs
+    CHECK(dl::DownloadNote(e.exe, f.pin).empty());  // precondition: a fresh note would be ""
+    CHECK(flow.DownloadNote() == kNoteText);       // cached until the next Finish
+    f.RunQueued();
+    CHECK(f.gets == 1);  // the worker acts on Start's answer (P15), not on the folder now
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
+    CHECK(flow.DownloadNote().empty());  // recomputed after the Finish
+    Fake g;  // self-built: never a note
+    g.exe_folder = e.exe;
+    fs::remove_all(e.exe / "doa2u");
+    Flow flow2(g.Make());
+    CHECK(flow2.DownloadNote().empty());
+  }
+}
+
+// Spec 4.4 space: the game folder's drive needs zip + unpacked; on the user data's drive the two needs add up.
+static void TestDownloadSpace() {
+  const dl::Pin pin = TestPin();
+  const uint64_t game_need = pin.zip_bytes + pin.unpacked_bytes;
+#ifdef _WIN32
+  g_row = "space_same_drive";
+  {
+    Env e = MakeReleaseEnv("space_same", false, "", true);
+    CHECK(dl::SameDrive(e.ud, e.exe));  // precondition: one temp folder, one drive
+    const uint64_t need = kImportPeakBytes + game_need;
+    Fake f;
+    f.pin = pin;
+    f.chunks = kReadyChunks;
+    f.get_install = true;
+    f.free_by[e.ud] = need - 1;
+    f.free_by[e.exe] = 0;  // never asked: one check for the one drive
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kNoSpace);
+    CHECK(flow.result() && flow.result()->bytes_needed == need && flow.result()->bytes_free == need - 1);
+    CHECK(flow.result() && flow.result()->space_folder.empty());
+    CHECK_LINES(flow.ResultLines(), Lines{"Needs " + FormatMB(need) + " free in " + doa4::Utf8(e.ud) + "; " +
+                                          FormatMB(need - 1) + " free. Nothing was changed."});
+    CHECK(f.free_paths == std::vector<fs::path>{e.ud});
+    CHECK(f.pending_calls.empty() && f.run_asyncs == 0 && f.gets == 0);
+    f.free_by[e.ud] = need;  // exactly enough
+    flow.Back();
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(f.gets == 1);
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
+  }
+#endif
+  g_row = "space_other_drive";
+  {
+    Env e = MakeReleaseEnv("space_other", false, "", true);
+#ifdef _WIN32
+    // The same folder spelled with the \\?\ prefix has another root name ("\\?" against "C:"), which is how
+    // SameDrive tells drives apart; the files land in the same place.
+    const fs::path exe = fs::path(std::wstring(L"\\\\?\\") + e.exe.wstring());
+#else
+    const fs::path exe = e.exe;  // no root names: never the same drive
+#endif
+    CHECK(!dl::SameDrive(e.ud, exe));  // precondition
+    Fake f;
+    f.pin = pin;
+    f.chunks = kReadyChunks;
+    f.get_install = true;
+    f.free_by[e.ud] = kImportPeakBytes;  // enough for the import alone, short if the download were added here
+    f.free_by[exe] = game_need - 1;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kNoSpace);
+    CHECK(flow.result() && flow.result()->space_folder == exe);
+    CHECK(flow.result() && flow.result()->bytes_needed == game_need && flow.result()->bytes_free == game_need - 1);
+    CHECK_LINES(flow.ResultLines(), Lines{"Needs " + FormatMB(game_need) + " free in " + doa4::Utf8(exe) + "; " +
+                                          FormatMB(game_need - 1) + " free. Nothing was changed."});
+    CHECK(f.free_paths == (std::vector<fs::path>{e.ud, exe}));
+    CHECK(f.pending_calls.empty() && f.run_asyncs == 0 && f.gets == 0);
+    f.free_by[exe] = game_need;  // exactly enough
+    flow.Back();
+    CHECK(flow.Start(e.game, e.ud, exe));
+    CHECK(f.gets == 1 && f.get_exe == exe);
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
+  }
+  g_row = "space_no_download_due";  // a release exe with its importer in place needs no game-folder space
+  {
+    Env e = MakeReleaseEnv("space_none_due", true, kPinId);
+    Fake f;
+    f.pin = pin;
+    f.chunks = kReadyChunks;
+    f.free_by[e.ud] = kImportPeakBytes;
+    f.free_by[e.exe] = 0;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
+    CHECK(f.free_paths == std::vector<fs::path>{e.ud});
+  }
+  g_row = "queued_then_download";  // D1: Tick's re-check includes the download need; pending stays set
+  {
+    Env e = MakeReleaseEnv("queued_dl", false, "", true);
+    const bool same = dl::SameDrive(e.ud, e.exe);
+    Fake f;
+    f.pin = pin;
+    f.swap = false;
+    f.chunks = kReadyChunks;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.stage() == Stage::kQueued && f.gets == 0);
+    CHECK(f.pending_calls == std::vector<bool>{true});
+    f.free_by[e.ud] = kImportPeakBytes + game_need - 1;  // short only with the download added
+    f.free_by[e.exe] = game_need - 1;                    // short on its own
+    f.swap = true;
+    flow.Tick();
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kNoSpace);
+    CHECK(flow.result() && flow.result()->bytes_needed == (same ? kImportPeakBytes + game_need : game_need));
+    CHECK(flow.result() && flow.result()->space_folder == (same ? fs::path() : e.exe));
+    CHECK(f.pending_calls == std::vector<bool>{true});  // kept set (D1)
+    CHECK(f.gets == 0 && f.run_asyncs == 0);
+
+    Env e2 = MakeReleaseEnv("queued_dl2", false, "", true);
+    Fake g;
+    g.pin = pin;
+    g.swap = false;
+    g.chunks = kReadyChunks;
+    g.get_install = true;
+    Flow flow2(g.Make());
+    flow2.SetSource(e2.src);
+    CHECK(flow2.Start(e2.game, e2.ud, e2.exe));
+    CHECK(flow2.stage() == Stage::kQueued && g.gets == 0);
+    g.swap = true;
+    flow2.Tick();
+    CHECK(g.gets == 1 && g.order == (std::vector<std::string>{"get", "start"}));
+    CHECK(flow2.result() && flow2.result()->outcome == Outcome::kReady);
+  }
+}
+
 int main() {
   TestTexts();
   TestDecideStartup();
@@ -1832,6 +2511,11 @@ int main() {
   TestQueuedEdges();
   TestBackOffered();
   TestReadyMarker();
+  TestDownloadAgreement();
+  TestReimportNotePin();
+  TestDownloadProgressTexts();
+  TestDownloadFlow();
+  TestDownloadSpace();
   std::error_code ec;
   fs::remove_all(TempRoot(), ec);
   if (g_failures == 0) {

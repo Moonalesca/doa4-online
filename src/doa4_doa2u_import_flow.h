@@ -11,13 +11,19 @@
 // atomic cancel flag, the job under a mutex) and `post`s progress and the final result. Each posted callback checks the
 // guard token (gone after ~Flow) and that its Run is still the Flow's current one, so a late post does nothing.
 //
-// The worker, in order: (1) an image source: ExtractFn into <ud>/costumes_work/doa2u-disc (its DOA2 folder is then the
+// The worker, in order: (0) a download due (Start's Decide): get_importer, whose non-kOk result ends the run (kCancelled,
+// kDownloadFailed, kUnpackFailed; a throw or an empty get_importer is kFailed); (1) an image source: ExtractFn into <ud>/costumes_work/doa2u-disc (its DOA2 folder is then the
 // importer's --doa2u); (2) StartJobFn inside a try (a throw or a null job is kFailed); (3) every poll_ms: read the
 // job's log_path() (the name the job actually created) with LogTail, parse each whole line with ParseAtLine, and on
 // a cancel kill the job once; once the process has ended, one last read, then JudgeChild. A torn last line (no LF)
 // is never read, so it counts as absent. (4) The disc folder <ud>/costumes_work/doa2u-disc is removed at kReady,
 // kWrongDoa2u and kGameFilesDiffer (whatever the source; plan-check S8 and the Task 4 carry), kept otherwise; at kReady
 // the bytes under <ud>/costumes_old/doa2u* are summed for the result screen (spec 11.4). (5) The result is posted.
+//
+// The importer itself (importer download spec 4.3-4.5, plan Task 3): Start asks doa2u_importer::Decide once (P15) with
+// Effects::pin. A release exe (pin set) whose <exe>/doa2u has no marker naming the pin's content_id downloads it: the
+// worker runs Effects::get_importer first of all, before the disc extract, and goes on only after kOk (never with the
+// folder that was there, P14). A self-built exe (no pin) never downloads: no python.exe is kMissingImporter.
 //
 // Pending flag (doa4_doa2u_import_pending): set by an accepted Start (after its checks, before any run or queue), with
 // the source saved as doa4_doa2u_source; cleared only at kReady. Any other ending leaves it set, so the next start
@@ -40,6 +46,7 @@
 #include <vector>
 
 #include "doa4_doa2u_import_disc.h"
+#include "doa4_doa2u_importer_get.h"
 
 namespace doa4::doa2u_import {
 
@@ -54,8 +61,10 @@ inline constexpr std::string_view kWrongDoa2uLine =
     "This folder or disc is not a DOA2U copy the costumes can be built from. Nothing was changed.";
 inline constexpr std::string_view kGameFilesDifferLine =
     "Your DOA4 game files are not a version the DOA2U costumes are built from. Nothing was changed.";
+// Spec 4.5: only a self-built exe can show it now (a release exe downloads the importer instead).
 inline constexpr std::string_view kMissingImporterLine =
-    "The DOA2U importer files are missing from this DOA4 folder. Download the full release again.";
+    "The DOA2U importer files are missing from this folder. Self-built games need the doa2u folder from "
+    "tools/doa2u_stage.py.";
 inline constexpr std::string_view kUnsupportedLine = "The DOA2U import runs on Windows only for now.";
 inline constexpr std::string_view kReimportLine =
     "These costumes were built by an older importer. Import them again to get the newest ones.";
@@ -87,7 +96,9 @@ enum class Outcome {
   kMissingImporter,
   kUnsupported,
   kAsciiLimit,  // OP5; no producer yet: spec 11.6's fallback comes only if Task 7 Run 1 needs it
-  kFailed
+  kFailed,
+  kDownloadFailed,  // the importer download (GetResult kDownloadFailed): detail = the reason, asset = the pin's name
+  kUnpackFailed     // the importer download's unpack or swap (GetResult kUnpackFailed): detail = the entry or reason
 };
 enum class Stage { kChoose, kQueued, kRunning, kResult };
 
@@ -99,15 +110,19 @@ struct Result {
   uint64_t bytes_needed = 0, bytes_free = 0;  // kNoSpace found by Start (0 when the importer refused no-space)
   uint64_t old_bytes = 0;                 // kReady: the bytes under <ud>/costumes_old/doa2u*
   int old_folders = 0;                    // kReady: how many such folders
+  std::filesystem::path space_folder;     // kNoSpace: the folder whose drive is short ("" = the user data, P7)
+  std::string asset;                      // kDownloadFailed: the pin's asset name (the manual route's file)
 };
 
 // What the worker shows while it runs. step kImporter carries the importer's last @phase word and @progress numbers
-// (`done` / `total` count conversion JOBS, editor + pivot: never a costume count).
+// (`done` / `total` count conversion JOBS, editor + pivot: never a costume count). kDownload / kUnpack carry the
+// importer download's GetProgress in get_done / get_total (bytes of the zip; zip entries).
 struct Progress {
-  enum class Step { kWaiting, kDisc, kStarting, kImporter } step = Step::kWaiting;
+  enum class Step { kWaiting, kDisc, kStarting, kImporter, kDownload, kUnpack } step = Step::kWaiting;
   std::string phase;
   int done = 0, total = 0;
   uint64_t disc_done = 0, disc_total = 0;
+  uint64_t get_done = 0, get_total = 0;
   // Converting only: the Flow's estimate of the seconds left (EtaFromSamples); -1 = none shown. The worker never sets
   // it, and SameProgress ignores it.
   int eta_s = -1;
@@ -144,6 +159,12 @@ using ExtractFn = std::function<DiscResult(const std::filesystem::path& image, c
                                            std::function<bool()> cancelled,
                                            std::function<void(uint64_t done, uint64_t total)> progress)>;
 
+// doa2u_importer::GetImporter's shape with the deps bound (Task 4 passes a lambda capturing nothing that builds GameDeps
+// and calls it). Runs on the worker; may throw (the flow catches it: kFailed "the importer download stopped: <what>").
+using GetImporterFn = std::function<doa2u_importer::GetResult(
+    const std::filesystem::path& exe_folder, const doa2u_importer::Pin& pin, const std::function<bool()>& cancelled,
+    const std::function<void(const doa2u_importer::GetProgress&)>& progress)>;
+
 #if defined(_WIN32)
 inline constexpr bool kWindows = true;
 #else
@@ -178,6 +199,13 @@ struct Effects {
   std::function<double()> now_s;  // seconds on a steady clock, for the time-left estimate (UI thread); empty: SteadySeconds
   bool windows = kWindows;  // false: Start ends in kUnsupported (a test seam on Windows)
   int poll_ms = 250;        // the worker's log read interval (spec 4.2)
+  // The importer download (P2, P11). pin: a release exe's pin; nullopt = self-built: never downloads. get_importer: the
+  // worker calls it, first of all, when Start's Decide said kDownload; empty then: kFailed "the importer cannot be
+  // downloaded in this build". Same no-capture rule as start_job and extract_disc (the worker may outlive the app).
+  // exe_folder: for DownloadNote() only (drawn before any Start; Start uses its own argument).
+  std::optional<doa2u_importer::Pin> pin;
+  GetImporterFn get_importer;
+  std::filesystem::path exe_folder;
 };
 
 struct Token;  // the guard a posted callback checks
@@ -198,9 +226,11 @@ class Flow {
   void Clear();                                         // forget the source (not while busy)
   // From kChoose or kResult. False, with refusal() set and logged and nothing changed: while busy (kBusyText), after
   // Shutdown, or with no source. Otherwise true; the checks below end in kResult at once, without the pending flag:
-  // !windows -> kUnsupported; no <exe>/doa2u/engine/_internal/python/python.exe -> kMissingImporter;
-  // <ud>/costumes_work cannot be made -> kNoWriteAccess; free < kImportPeakBytes (+ kDiscExtractBytes for an image)
-  // -> kNoSpace. A source that is a folder is a folder; anything else is a disc image.
+  // !windows -> kUnsupported; doa2u_importer::Decide(exe_folder, Effects::pin): kMissing (self-built, no
+  // <exe>/doa2u/engine/_internal/python/python.exe) -> kMissingImporter (detail: that path), kDownload -> make
+  // <exe>/doa2u_download, failing that kNoWriteAccess (detail "<exe folder>: <error>"); <ud>/costumes_work cannot be
+  // made -> kNoWriteAccess; then the space check (SpaceOk) -> kNoSpace. A source that is a folder is a folder;
+  // anything else is a disc image.
   bool Start(const std::filesystem::path& game_root, const std::filesystem::path& user_data,
              const std::filesystem::path& exe_folder);
   // UI thread, every frame / UiTick: launches a queued Start once swap_done() reads true, after checking the free
@@ -223,16 +253,25 @@ class Flow {
   const std::optional<Result>& result() const { return result_; }
   const std::string& refusal() const { return refusal_; }  // the last refused Start's text, "" after an accepted one
   std::vector<std::string> ResultLines() const;           // kResult only
-  bool can_retry() const;                                  // kResult, and not kReady / kUnsupported / kMissingImporter
+  bool can_retry() const;  // kResult, and not kReady / kUnsupported / kMissingImporter (kDownloadFailed and
+                           // kUnpackFailed: true, press Import again)
   // The view's "Choose another..." (X2's rule, suits_import_view.cpp: can_retry() or nothing to restart): kResult and
   // not kReady. After kReady the restart line is the way on.
   bool back_offered() const;
+  // P11: doa2u_importer::DownloadNote(Effects::exe_folder, Effects::pin), computed at the first call and cached until
+  // the next Finish (a download that ended kReady put the marker in place, so the note then goes); "" when no download
+  // is due (and always for a self-built exe).
+  const std::string& DownloadNote();
 
  private:
   friend struct FlowBridge;
   void Log(const std::string& line) const;
   void Launch();
-  bool SpaceOk();  // the G8 check on user_data_; false after Finish(kNoSpace)
+  // The G8 check (Start, and Tick's re-check): the user data's drive needs kImportPeakBytes (+ kDiscExtractBytes for an
+  // image); with a download due, the game folder's drive needs pin zip_bytes + unpacked_bytes (spec 4.4): on the same
+  // drive (SameDrive) the two add up in one check, else a second check on the exe folder (space_folder = it). False
+  // after Finish(kNoSpace). A free size that is unknown skips that check (logged).
+  bool SpaceOk();
   void Finish(Result r);
   void OnProgress(const Run* run, const Progress& p);
   void OnResult(const Run* run, Result r);
@@ -241,6 +280,8 @@ class Flow {
   Stage stage_ = Stage::kChoose;
   std::filesystem::path source_, last_dir_, game_root_, user_data_, exe_folder_;
   bool image_ = false;
+  doa2u_importer::Need need_ = doa2u_importer::Need::kUse;  // Start's Decide (P15); the worker acts on it
+  std::optional<std::string> download_note_;               // DownloadNote's cache; reset by Finish
   Progress progress_;
   std::vector<EtaSample> convert_samples_;  // this run's converting snapshots with a total (cleared with progress_)
   std::optional<Result> result_;
@@ -269,11 +310,17 @@ struct ChildLines {
 Result JudgeChild(const ChildLines& lines, int exit_code, bool cancel_requested);
 // wrong-doa2u, doa4-files-differ, no-space, no-write, read-error -> their outcome; every other code -> kFailed.
 Outcome OutcomeForRefusal(std::string_view code);
-// The result screen's lines for `r`, `user_data` naming the folder in kNoSpace / kReady. kReady ends with kRestartLine
-// in every place (plan-check N12: no restart latch, spec 11.1); kFailed ends with "Log: <path>" when a log exists.
+// The result screen's lines for `r`, `user_data` naming the folder in kReady and in kNoSpace (kNoSpace names
+// r.space_folder instead when it is set, P7). kReady ends with kRestartLine in every place (plan-check N12: no restart
+// latch, spec 11.1); kFailed ends with "Log: <path>" when a log exists. kDownloadFailed and kUnpackFailed are spec
+// 4.4's texts with the detail (and the asset) filled in.
 std::vector<std::string> ResultLinesFor(const Result& r, const std::filesystem::path& user_data);
 std::string ProgressText(const Progress& p);   // "Converting: 37 of 512 jobs done" and the others (flow.cpp);
-                                               // with eta_s >= 0: "Converting: 37 of 512 jobs done (about 8 minutes left)"
+                                               // with eta_s >= 0: "Converting: 37 of 512 jobs done (about 8 minutes left)";
+                                               // kDownload "Downloading the DOA2U importer: <a> of <FormatMB(get_total)>"
+                                               // with a = get_done >> 20, or FormatMB's figure of get_total when
+                                               // get_done == get_total (R-PF8: the end reads "183 of 183 MB");
+                                               // kUnpack "Unpacking the DOA2U importer: <done> of <total> files"
 // The time-left estimate for the converting step: `jobs` jobs finished in `elapsed_s` seconds, `left` jobs to go. The
 // average over those jobs times `left`, rounded up, at most kEtaMaxS. -1 (none) below kEtaMinJobs jobs or kEtaMinS
 // seconds, when left <= 0, or when elapsed_s is negative.
@@ -300,7 +347,9 @@ std::string_view OutcomeName(Outcome outcome);  // "kReady"
 JobRequest BuildRequest(const std::filesystem::path& exe_folder, const std::filesystem::path& user_data,
                         const std::filesystem::path& game_root, const std::filesystem::path& doa2u_folder,
                         const std::filesystem::path& log);
-std::filesystem::path PythonExe(const std::filesystem::path& exe_folder);    // <exe>/doa2u/engine/_internal/python/python.exe
+// <exe>/doa2u/engine/_internal/python/python.exe, built from doa2u_importer::kFolder and kPythonRel (R-PF3), so Decide
+// and the flow test the same file.
+std::filesystem::path PythonExe(const std::filesystem::path& exe_folder);
 std::filesystem::path DiscFolder(const std::filesystem::path& user_data);    // <ud>/costumes_work/doa2u-disc
 
 // Plan-check B2: the "library_version" integer of a version file (`"library_version": <digits>`, spaces allowed
@@ -308,8 +357,11 @@ std::filesystem::path DiscFolder(const std::filesystem::path& user_data);    // 
 std::optional<int> ReadLibraryVersion(const std::filesystem::path& file);
 std::filesystem::path InstalledVersionFile(const std::filesystem::path& user_data);  // <ud>/costumes/doa2u/doa2u-import.json
 std::filesystem::path BundledVersionFile(const std::filesystem::path& exe_folder);   // <exe>/doa2u/importer/doa2u_importer/data/version.json
-// kReimportLine when both versions read and the installed one is below the bundled one; "" otherwise.
-std::string ReimportNote(const std::filesystem::path& user_data, const std::filesystem::path& exe_folder);
+// kReimportLine when both versions read and the installed one is below the bundled one; "" otherwise. The bundled one
+// is pin_library_version when it has a value (a release exe: the pin's, P10, so the note shows before the download),
+// else BundledVersionFile(exe_folder) as read by ReadLibraryVersion (a self-built exe).
+std::string ReimportNote(const std::filesystem::path& user_data, const std::filesystem::path& exe_folder,
+                         std::optional<int> pin_library_version = std::nullopt);
 
 struct StartupDoa2u {
   bool offer;
