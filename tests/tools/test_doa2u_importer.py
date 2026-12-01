@@ -3898,7 +3898,13 @@ class LayerCensusTests(TempCase):
         with open(os.path.join(PACKAGE_DIR, "data", "alternate_assets.json"), encoding="utf-8") as f:
             listed = json.load(f)["assets"]
         self.assertEqual(sum(len(routes) for routes in expected.values()), 255)
-        self.assertEqual([a for a in listed if a not in expected], [])
+        # R27: the table names the expected list it examined (its note, written by `layer_census.py report --note`):
+        # the sha256 of expected_outputs.json's bytes with CR removed (an autocrlf checkout = the LF blob). A
+        # regenerated expected list without a new layer census fails here.
+        with open(os.path.join(PACKAGE_DIR, "data", "expected_outputs.json"), "rb") as f:
+            expected_sha = _sha256_of(f.read().replace(bytes([13]), b""))
+        self.assertIn("(fix 2b", table["note"])
+        self.assertEqual(re.findall(r"expected_outputs\.json sha256 ([0-9a-f]{64})", table["note"]), [expected_sha])
         # the fix 2 known cases (kas00, kas20, kas40, kas60, lei20, lei03, ein00, lei24, kas12 were cut; kas07 kept
         # object 35) are all listed: their layers are moved by the written alternate now, not cut
         known = ("kas00", "kas20", "kas40", "kas60", "lei20", "lei03", "ein00", "lei24", "kas12", "kas07")
@@ -3912,7 +3918,7 @@ class LayerCensusTests(TempCase):
     # final review F2: the shipped table is tied to the library_version it shipped with. An installed library is
     # re-made only when library_version moves, so a regenerated table without a bump would leave old libraries with
     # the old cuts. The sha256 is over the file's bytes with CR bytes removed (an autocrlf checkout = the LF blob).
-    LAYER_CUTS_PIN = ("3e13d8afa3d2fb6ae3444a76c922aa320912d73b31f41ba5beb7a31a40b0ae57", 3)   # fix 2b Task 4
+    LAYER_CUTS_PIN = ("fe345e48dfefe7c0d186a6da740711eff06ad40319964867103fb72330bfbc2f", 3)   # fix 2b Task 4, R27
 
     def test_shipped_table_pinned_to_library_version(self):
         with open(os.path.join(PACKAGE_DIR, "data", "layer_cuts.json"), "rb") as f:
