@@ -117,7 +117,8 @@ bool RemoveWorkFolder(const std::filesystem::path& exe_folder, std::string_view 
 // the exe folder's identity>", acquired with a zero wait (WAIT_ABANDONED counts as acquired). The identity is the UTF-8
 // of the folder's final path (GetFinalPathNameByHandleW on a handle to it: 8.3 names, subst drives and junctions
 // resolved), lower-cased over full Unicode, without a trailing separator; when the folder cannot be opened, the path
-// as given, folded the same way. So every spelling of one folder shares one lock. Other platforms: always held.
+// as given, folded the same way. So every spelling the system resolves to one final path shares one lock; the
+// open-failure fallback and SMB server-name aliases can still differ. Other platforms: always held.
 // Create and destroy it on one thread (a mutex is owned by the thread that acquired it, and the same thread may
 // acquire it again).
 class FolderLock {

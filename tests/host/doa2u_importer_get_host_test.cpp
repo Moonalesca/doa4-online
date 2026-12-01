@@ -887,7 +887,9 @@ static bool LockFree(const fs::path& folder) { return FolderLock(folder).held();
 
 static void TestFolderLockIdentity() {
 #ifdef _WIN32
-  Row("folder_lock_identity");  // ruling T2-I1: every spelling of one folder shares one lock
+  // ruling T2-I1: every spelling the system resolves to one final path shares one lock; the open-failure fallback and
+  // SMB server-name aliases can still differ
+  Row("folder_lock_identity");
   const fs::path base = Fresh("lockid");
   const std::string upper_o{char(0xC3), char(0x96)}, lower_o{char(0xC3), char(0xB6)};  // U+00D6, U+00F6
   const fs::path game = base / doa4::PathFromUtf8("G" + upper_o + "ame");
@@ -938,6 +940,19 @@ static void TestFolderLockIdentity() {
   } else {
     std::printf("  folder_lock_identity: 8.3 row not run (the volume makes no short names)\n");
   }
+  // the open-failure fallback (review M-b): a folder that does not exist cannot be opened, so the path as given is
+  // folded (full Unicode) and its trailing separator stripped; two spellings of it still share the lock
+  Row("folder_lock_identity_fallback");
+  const fs::path missing_upper = base / doa4::PathFromUtf8(upper_o + "missing");
+  CHECK(!Exists(missing_upper));  // precondition: the fallback route, not the final path
+  WhileHeldElsewhere(missing_upper, [&](bool holder_held) {
+    CHECK(holder_held);
+    CHECK(!LockFree(base / doa4::PathFromUtf8(lower_o + "missing")));  // another case, outside ASCII
+    CHECK(!LockFree(base / doa4::PathFromUtf8(upper_o + "missing/")));  // a trailing separator
+    CHECK(LockFree(base / "missing"));                                  // another name: another lock
+  });
+  CHECK(!Exists(missing_upper));  // taking the lock made nothing
+  Row("folder_lock_identity");
   std::string err;
   CHECK(RemoveTreeNoLinks(junction, &err));
   CHECK(Exists(plain));
