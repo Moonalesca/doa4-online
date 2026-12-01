@@ -31,6 +31,8 @@ character into the plan Task 13 writes the library manifest from (ledger Q12b.3-
     surviving part: every outfit is (i). Each fallback is a `report` line.
   - Eyes (Q12b.7, Q12.5): for a character in PIVOT_CHARACTERS, every body package gets the D2EYE1 file made from the
     player's xbe rows; parts never do. If the rows are refused, the bodies use the editor-route conversions instead.
+  - Neck (fix 4): for a character in NECK_CHARACTERS given its xbe row 1, every body package gets the D2NECK1 file
+    (role `neck`), a package a part shares with a body included. No row or a refused one: no neck file.
 """
 import hashlib
 import json
@@ -59,6 +61,12 @@ EYES_MAGIC = b"D2EYE1"
 EYES_LIMIT = 0.5          # game ParseFile (src/doa4_doa2u_eyes.cpp:17-33): |v| > 0.5 refused
 PIVOT_TABLE = 0x6978e0    # engine doa2u_body_writer.py:107 (pointer per character), :125 (rows at dim + bone * 16)
 EYE_BONES = (17, 21)
+# fix 4 (necks): characters whose DOA2U head row (row 1 of the pivot table) differs from DOA4's by more than 0.001 m,
+# measured by Task 0 (LEDGER LK56): Zack, Jann Lee, Ein, Ryu, Gen Fu, Leon, Bass, Bayman. Every body package of such a
+# character gets role `neck`, the D2NECK1 file made from the player's xbe row. Readers use split.NECK_CHARACTERS.
+NECK_CHARACTERS = (0, 2, 3, 4, 6, 8, 9, 24)
+NECK_MAGIC = b"D2NECK1"
+NECK_LIMIT = 0.5          # the game's reader refuses |v| > 0.5 (fix 4 P1)
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 FACE_RECORDS = (2, 3)       # morph records a part keeps (the face); ledger Q15.12
 BODY_RECORDS = (0, 1, 4)    # morph records a SHARED body keeps (hands 0, 1 and bust 4)
@@ -240,6 +248,37 @@ def xbe_pivots(raw, character):
     them in its emulated copy: u32 at PIVOT_TABLE + character * 4, rows at that + bone * 16 (virtual addresses mapped
     through the section headers: base u32 at 0x104, count / headers address at 0x11C / 0x120, 56-byte headers of
     flags, va, vsize, raw offset, raw size)."""
+    return _xbe_rows(raw, character, EYE_BONES)
+
+
+def neck_file(character, row):
+    """The 20-byte D2NECK1 file (fix 4 P1): magic, u8 character (0-24), row 1 x y z as float32 little-endian, absolute
+    DOA2U pivot in metres. Refuses what the game's reader refuses (ValueError, the text starts "neck:")."""
+    if isinstance(character, bool) or not isinstance(character, int) or not 0 <= character <= 24:
+        raise ValueError("neck: character %r is outside 0..24" % (character,))
+    row = tuple(row)
+    if len(row) != 3:
+        raise ValueError("neck: the row needs three values, got %d" % len(row))
+    values = []
+    for axis, v in zip("xyz", row):
+        f = float(v)
+        if not math.isfinite(f):
+            raise ValueError("neck: %s = %r is not finite" % (axis, f))
+        if abs(f) <= NECK_LIMIT:   # checked before packing: a value past float32's range would raise OverflowError
+            f = struct.unpack("<f", struct.pack("<f", f))[0]
+        if abs(f) > NECK_LIMIT:
+            raise ValueError("neck: %s = %r is outside -0.5..0.5" % (axis, f))
+        values.append(f)
+    return NECK_MAGIC + bytes([character]) + struct.pack("<3f", *values)
+
+
+def xbe_neck(raw, character):
+    """(x, y, z) of row 1 (the head row) as float32 from the player's DOA2U xbe: xbe_pivots' address mapping, the row
+    at dim + 16."""
+    return _xbe_rows(raw, character, (1,))[0]
+
+
+def _xbe_rows(raw, character, bones):
     raw = bytes(raw)
     base = struct.unpack_from("<I", raw, 0x104)[0]
     count, table = struct.unpack_from("<II", raw, 0x11C)
@@ -254,7 +293,7 @@ def xbe_pivots(raw, character):
         raise ValueError("xbe: no section holds %#x" % address)
 
     dim = struct.unpack("<I", read(PIVOT_TABLE + character * 4, 4))[0]
-    return tuple(struct.unpack("<3f", read(dim + bone * 16, 12)) for bone in EYE_BONES)
+    return tuple(struct.unpack("<3f", read(dim + bone * 16, 12)) for bone in bones)
 
 
 # ------------------------------------------------------------------------------------------------------------- data
@@ -347,7 +386,7 @@ def _head_set(entry):
 
 
 class _Planner:
-    def __init__(self, table, character, recipes, marks, pivots, out_dir, layer_cuts=None):
+    def __init__(self, table, character, recipes, marks, pivots, out_dir, layer_cuts=None, neck_row=None):
         heads.check_table(table)
         self.t, self.c, self.recipes = table, character, recipes
         self.layer_cuts = EMPTY_LAYER_CUTS if layer_cuts is None else layer_cuts
@@ -370,6 +409,16 @@ class _Planner:
             except ValueError as e:
                 self.eyes = None
                 self.note(None, None, "eyes", "%s; bodies use the editor-route conversions, no eyes file" % e)
+        # fix 4: the neck file of a NECK_CHARACTERS character given its xbe row. No row: no file and no note (the
+        # importer reports the refused read); a row neck_file refuses: one note, no file; the plan goes on either way.
+        self.neck = None
+        if character in NECK_CHARACTERS and neck_row is not None:
+            try:
+                data = neck_file(character, neck_row)
+                self.neck = self.path("neck-%d.bin" % character)
+                self.blobs[self.neck] = data
+            except ValueError as e:
+                self.note(None, None, "neck", "%s; no neck file: its head is drawn at DOA4's height" % e)
 
     def path(self, name):
         """Every file the plan names is an absolute path (review M2): the written files live in the plan's folder."""
@@ -445,7 +494,8 @@ class _Planner:
         return {"tpr": r["tpr"], "tpr_sha1": sha, "tpr_size": size, "route": route, "cat": name,
                 "cat_sha1": _sha1(cat), "cat_size": len(cat)}
 
-    def package(self, asset, route, eyes):
+    def package(self, asset, route, eyes, neck=None):
+        """neck: given by the body calls only (fix 4 P2); a package a part shares with a body carries it too."""
         r = self.recipe(asset, route)
         pkg = next((p for p in self.plan["packages"] if p["tpr"] == r["tpr"]), None)
         if pkg is None:
@@ -458,6 +508,8 @@ class _Planner:
             self.plan["packages"].append(pkg)
         if eyes:
             pkg["roles"]["eyes"] = eyes
+        if neck:
+            pkg["roles"]["neck"] = neck
         return pkg
 
     # ---- parts
@@ -488,7 +540,7 @@ class _Planner:
         cat = self.layer_cut(asset, self.body_route, lambda d: whole_cat(r["cat"], d))[0]   # no rows: as it is
         body = dict(recipe=asset, cut="whole", eyes=self.eyes)
         body.update(self.entry(asset, self.body_route, "%s.whole.cat" % asset, cat))
-        self.package(asset, self.body_route, self.eyes)
+        self.package(asset, self.body_route, self.eyes, self.neck)
         return body
 
     def cut_body(self, asset, objects, rows, keep_records=None):
@@ -497,7 +549,7 @@ class _Planner:
                              lambda d: body_cat(src, objects, rows, keep_records, drop_rows=d))[0]
         body = dict(recipe=asset, cut="body", eyes=self.eyes)
         body.update(self.entry(asset, self.body_route, "%s.body.cat" % asset, cat))
-        self.package(asset, self.body_route, self.eyes)
+        self.package(asset, self.body_route, self.eyes, self.neck)
         return body
 
     def one_costume(self, cos, v0, reason, recipe=None):
@@ -674,13 +726,14 @@ class _Planner:
                                          "fallback": None})
 
 
-def plan_character(table, character, recipes, marks, pivots=None, *, out_dir, layer_cuts=None):
+def plan_character(table, character, recipes, marks, pivots=None, *, out_dir, layer_cuts=None, neck_row=None):
     """(plan, blobs): the JSON-able plan of one character (ledger Q12b.6 + s5_check S4) and the bytes of every file it
-    names (cut .cat files, the eyes file) keyed by their absolute path in out_dir (plan['folder']); every path in the
-    plan is absolute (review M2). recipes: {(asset, route): {'tpr': runtime .tpr path, 'cat': runtime .cat bytes,
+    names (cut .cat files, the eyes and neck files) keyed by their absolute path in out_dir (plan['folder']); every path
+    in the plan is absolute (review M2). recipes: {(asset, route): {'tpr': runtime .tpr path, 'cat': runtime .cat bytes,
     'files': convert.output_files()}}; marks: data/no_hair_choice.json; pivots: xbe_pivots() of this character
-    (pivot characters only); layer_cuts: load_layer_cuts()'s table (None = EMPTY_LAYER_CUTS: nothing cut)."""
-    return _Planner(table, character, recipes, marks, pivots, out_dir, layer_cuts).run()
+    (pivot characters only); layer_cuts: load_layer_cuts()'s table (None = EMPTY_LAYER_CUTS: nothing cut); neck_row:
+    xbe_neck() of this character (NECK_CHARACTERS only; None: no neck file)."""
+    return _Planner(table, character, recipes, marks, pivots, out_dir, layer_cuts, neck_row).run()
 
 
 def editor_sources(table):
@@ -705,19 +758,20 @@ def editor_sources(table):
     return out
 
 
-def plan_whole(character, recipes, pivots=None, *, out_dir, layer_cuts=None):
+def plan_whole(character, recipes, pivots=None, *, out_dir, layer_cuts=None, neck_row=None):
     """(plan, blobs) for a character without a split (Task 13b Q13b.8, ledger Q13.3; design 5.2 "one model as today
     (head included)"): one outfit per asset that has a conversion for the body route, ordered by (cos None last, cos,
     asset), each {"cos", "U": 1, "parts": ["none"], "bodies": [the whole model], "fallback": None}; eyes, routes,
     packages and the report as plan_character makes them (_Planner). recipes as plan_character's, each value with one
     more key `cos` (the recipe's menu_costume; None for an Archive recipe). An asset converted only for the other route
     is left out with a report line. A character of data/head_sets.json is refused: plan_character plans it.
-    layer_cuts: as plan_character's (each whole body loses its recipe's listed hair layer rows)."""
+    layer_cuts: as plan_character's (each whole body loses its recipe's listed hair layer rows); neck_row: as
+    plan_character's."""
     table = load_table()
     if str(character) in table.get("outfits", {}) or any(
             e.get("character") == character for e in table.get("recipes", {}).values()):
         raise ValueError("character %d is in data/head_sets.json: plan it with plan_character" % character)
-    return _Planner(table, character, recipes, {}, pivots, out_dir, layer_cuts).whole_outfits()
+    return _Planner(table, character, recipes, {}, pivots, out_dir, layer_cuts, neck_row).whole_outfits()
 
 
 def write_plan(plan, blobs, out_dir):

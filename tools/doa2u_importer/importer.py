@@ -22,7 +22,8 @@ for one player, in this order; every refusal is an ImportRefused and nothing is 
      rename, so there the process check of step 2 is the only guard (the report's `guards` field says so);
   5. pivots first: for each PIVOT_CHARACTERS character with a recipe, split.xbe_pivots(xbe, c) then split.eyes_file;
      ValueError, struct.error or IndexError marks the character "no eyes" (its default route becomes editor, exactly
-     as split._Planner decides);
+     as split._Planner decides); then for each NECK_CHARACTERS character with a recipe, split.xbe_neck then
+     split.neck_file (fix 4): the same errors mark it "no neck" (no neck file, a report line, the import goes on);
   6. recipes = convert.build_recipes(<engine>/_internal/data); editor call = every recipe of a character whose default
      route is editor, plus split.editor_sources(table) (each asset once), into <cache>/editor; pivot call = every
      recipe of the other pivot characters into <cache>/pivot; `expected` passed to both, and
@@ -274,6 +275,7 @@ class _Run:
         # what a failure report can name at any step (fix round 1, m4)
         self.step, self.locked, self.xbe, self.archived = "starting", False, None, None
         self.reports, self.failed, self.skipped, self.no_eyes = {}, [], [], {}
+        self.no_neck = {}
         self.sources_missing, self.plan_failures, self.rename_check_left = [], [], []
 
     def say(self, text):
@@ -415,6 +417,16 @@ class _Run:
                          % (c, self.no_eyes[c]))
                 continue
             self.pivot_rows[c] = rows
+        self.neck_rows, self.no_neck = {}, {}
+        for c in sorted({s["source"]["character"] for s in recipes} & set(split.NECK_CHARACTERS)):
+            try:
+                row = split.xbe_neck(raw, c)
+                split.neck_file(c, row)
+            except XBE_ERRORS as e:
+                self.no_neck[c] = "%s: %s" % (type(e).__name__, e)
+                self.say("character %d: no neck file (%s): its head is drawn at DOA4's height" % (c, self.no_neck[c]))
+                continue
+            self.neck_rows[c] = row
 
     # 6
     def conversions(self, recipes, left_out, table, alternates, solids):
@@ -533,10 +545,11 @@ class _Run:
             try:
                 if c in in_table:
                     plan, blobs = split.plan_character(table, c, by_character.get(c, {}), marks,
-                                                       self.pivot_rows.get(c), out_dir=out, layer_cuts=layer_cuts)
+                                                       self.pivot_rows.get(c), out_dir=out, layer_cuts=layer_cuts,
+                                                       neck_row=self.neck_rows.get(c))
                 else:
                     plan, blobs = split.plan_whole(c, by_character[c], self.pivot_rows.get(c), out_dir=out,
-                                                   layer_cuts=layer_cuts)
+                                                   layer_cuts=layer_cuts, neck_row=self.neck_rows.get(c))
             except ValueError as e:
                 self.plan_failures.append({"character": c, "reason": str(e)})
                 self.say("character %d: not planned (%s)" % (c, e))
@@ -776,7 +789,7 @@ class _Run:
                 "swap_actions": [a for a in self.actions if a.startswith(self.C + " moved to")
                                  or a == "%s renamed to %s" % (self.N, self.C)],
                 "rename_check_left": self.rename_check_left,
-                "no_eyes": self.no_eyes, "editor_sources_missing": self.sources_missing,
+                "no_eyes": self.no_eyes, "no_neck": self.no_neck, "editor_sources_missing": self.sources_missing,
                 "conversions": {route: {"report": os.path.join(self.cache, route, "conversion-report.json"),
                                         "totals": self.reports[route]["totals"]} for route in sorted(self.reports)},
                 "failed": self.failed, "skipped": self.skipped, "plan_failures": self.plan_failures,

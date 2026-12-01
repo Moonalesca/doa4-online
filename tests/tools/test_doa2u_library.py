@@ -43,6 +43,7 @@ ti = _load_planner_fixtures()
 
 # Synthetic pivot rows (binary fractions, exact in float32; no character's xbe row: the Task 12b tests' LEON_PIVOTS).
 EYES_PIVOTS = ((0.0625, 0.125, 0.09375), (-0.0625, 0.125, 0.09375))
+NECK_ROW = (-0.03125, 0.25, 0.0625)   # synthetic row 1 (fix 4): no character's xbe row
 SMALL = {"whole_tpr": 400, "whole_cat": 200, "entry": 100000}   # test budgets (Q13b.4 `limits=`)
 SMALL_SPLITS = {5: {"tpr": 100, "cat": 50}}
 
@@ -101,21 +102,25 @@ class Builder:
                     cat_size=len(cat))
 
     def part(self, pid, source, role="hair", h=None, variant=None, route="editor", cat=None, tpr=None, roles=None,
-             eyes=None):
+             eyes=None, neck=None):
         p = dict(id=pid, h=h, variant=variant, role=role, source=source, objects=[60], rows=[0])
         p.update(self.entry(source, route, "%s.part-%s.cat" % (source, pid),
                             cat if cat is not None else blob("part %s %s" % (source, pid)), tpr, roles))
         if eyes:   # never made by split.py (review M4 of Task 12b): the plan defect's fixture
             next(q for q in self.plan["packages"] if q["tpr"] == p["tpr"])["roles"]["eyes"] = eyes
+        if neck:   # split.py puts neck on body packages only; a part gets it when it shares its body's tpr (fix 4 P2)
+            next(q for q in self.plan["packages"] if q["tpr"] == p["tpr"])["roles"]["neck"] = neck
         self.plan["parts"].append(p)
         return pid
 
-    def body(self, recipe, route="editor", cut="body", cat=None, tpr=None, roles=None, eyes=None):
-        b = dict(recipe=recipe, cut=cut, eyes=eyes)
+    def body(self, recipe, route="editor", cut="body", cat=None, tpr=None, roles=None, eyes=None, neck=None):
+        b = dict(recipe=recipe, cut=cut, eyes=eyes)   # no `neck` key: neck lives only in the package's roles (R11)
         b.update(self.entry(recipe, route, "%s.%s.cat" % (recipe, cut),
                             cat if cat is not None else blob("%s %s %s" % (cut, recipe, route)), tpr, roles))
         if eyes:
             next(p for p in self.plan["packages"] if p["tpr"] == b["tpr"])["roles"]["eyes"] = eyes
+        if neck:
+            next(p for p in self.plan["packages"] if p["tpr"] == b["tpr"])["roles"]["neck"] = neck
         return b
 
     @staticmethod
@@ -125,6 +130,10 @@ class Builder:
     def eyes(self, data=None):
         return put(os.path.join(self.folder, "eyes-%d.bin" % self.c),
                    data if data is not None else split.eyes_file(self.c, *EYES_PIVOTS))
+
+    def neck(self, data=None):
+        return put(os.path.join(self.folder, "neck-%d.bin" % self.c),
+                   data if data is not None else split.neck_file(self.c, NECK_ROW))
 
     def outfit(self, cos, bodies, parts=("none",)):
         self.plan["outfits"].append({"cos": cos, "U": len(bodies), "parts": list(parts), "bodies": list(bodies),
@@ -379,6 +388,50 @@ class LibraryTests(LibCase):
         self.assertEqual(part.package, o.packages[0])
         self.assertEqual(o.bodies[0].cat.name, "kas00-body.cat")
         self.assertEqual(part.files.cat.name, "kas00-part-h0.cat")
+
+    def test_neck_on_shared_body_part_package(self):
+        """fix 4 P2 (R9): a part and a body on one tpr both carry neck: the build is NOT refused (the role moves bone 1
+        whoever holds it; eyes on a part stays refused, M4) and the role file is named <prefix>-neck.bin once."""
+        self.assertIn("neck", manifest2.ROLES)
+        d = Builder(self.tmp, 5, "neck_shared")
+        neck = d.neck()
+        d.part("h0", "kas00", h=0, neck=neck)
+        d.outfit(1, [d.body("kas00", neck=neck)], ["none", "h0"])
+        plan = d.save()
+        self.assertEqual(plan["parts"][0]["tpr"], plan["outfits"][0]["bodies"][0]["tpr"])   # precondition: one tpr
+        self.assertEqual(len(plan["packages"]), 1)
+        self.build([plan])
+        self.assertEqual(read(os.path.join(self.out, "kas-neck.bin")), split.neck_file(5, NECK_ROW))
+        self.assertEqual([n for n in sorted(os.listdir(self.out)) if "neck" in n], ["kas-neck.bin"])
+        text = self.manifest().decode("ascii")
+        self.assertEqual(len([ln for ln in text.split("\n") if ln.startswith("file kas-neck.bin ")]), 1)
+        r = self.parsed()
+        part = next(p for p in r.parts if p.id == "h0")
+        o = next(o for o in r.outfits if o.label == "kas00")
+        self.assertEqual(part.package, o.packages[0])
+        self.assertEqual(dict(part.package.roles)["neck"].name, "kas-neck.bin")
+        # control: the same fixture with eyes on the part is still refused
+        shutil.rmtree(self.out, True)
+        e = Builder(self.tmp, 5, "eyes_shared")
+        e.part("h0", "kas00", h=0, eyes=e.eyes())
+        e.outfit(1, [e.body("kas00")], ["none", "h0"])
+        self.assertEqual(self.refused([e.save()]),
+                         (e.path(), "part h0: its package carries an eyes role (deferred M4 of Task 12b)"))
+        self.assertFalse(os.path.exists(self.out))
+        # the real planner with the tuple patched to Kasumi (5): her h0 part shares COS 1's body package
+        k = kasumi_world(self.tmp)
+        with mock.patch.object(split, "NECK_CHARACTERS", (5,)):
+            plan = saved(*k.plan(neck_row=NECK_ROW), os.path.join(self.tmp, "w5", "out"))
+        h0 = next(p for p in plan["parts"] if p["id"] == "h0")
+        self.assertEqual(h0["tpr"], next(o for o in plan["outfits"] if o["cos"] == 1)["bodies"][0]["tpr"])
+        self.build([plan])
+        r = self.parsed()
+        self.assertEqual(dict(next(p for p in r.parts if p.id == "h0").package.roles)["neck"].name, "kas-neck.bin")
+        self.assertTrue(r.outfits)
+        for o in r.outfits:   # Outfit.packages: each body's, then each part row's (manifest2.Outfit)
+            bodies = o.packages[:len(o.bodies)]
+            self.assertEqual([getattr(dict(p.roles).get("neck"), "name", None) for p in bodies], ["kas-neck.bin"] * len(bodies), o.label)
+        self.assertEqual(read(os.path.join(self.out, "kas-neck.bin")), split.neck_file(5, NECK_ROW))
 
     def test_row_names_from_data(self):
         """Q13.6 / Q13b.3: data/row_names.json as the brief gives it; a fitted variant (h3v1) takes its base row's name;
