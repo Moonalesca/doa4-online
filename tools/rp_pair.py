@@ -7,8 +7,8 @@ sessions, steps them through a scenario file by what each copy reports, ends eve
       [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE] [--quiet-pc]
       [--xma-trace] [--extras-request] [--server-run-dir D [--server-delay-ms N] [--server-counts-wait S]
       [--block-direct-copy 1|2|3] [--server-build ID] [--server-room-cap N]]
-      [--delay-1 auto|N] [--delay-2 auto|N]
-      [--copies 2|3 [--userdata-3 DIR] [--mask-3 M] [--delay-3 auto|N]]
+      [--delay-1 auto|N] [--delay-2 auto|N] [--cvar-1 NAME=VALUE]... [--cvar-2 NAME=VALUE]... [--ulp-probe]
+      [--copies 2|3 [--userdata-3 DIR] [--mask-3 M] [--delay-3 auto|N] [--cvar-3 NAME=VALUE]...]
 
 Room-cap trial (RC-0): --copies 3 (with --rp online and --server-run-dir only, never --solo) runs a third copy, NAME_3, like
 copies 1 and 2 under --rp online with the local server (launched 1, 2, 3; every per-copy guard, ending and judging covers
@@ -131,6 +131,17 @@ def delay_args(value):
     if value == "auto":
         return ["--netplay_delay_auto=true"]
     return ["--netplay_delay_auto=false", f"--netplay_delay={value}"]
+
+
+# Unlock parity Task 2b: --cvar-k NAME=VALUE (repeatable) gives copy k one of the game's own cvars (doa4_...) as
+# --NAME=VALUE, in the order given. VALUE is one argv value (no spaces); the whole text is CVAR_RE or a text problem of
+# stage 1.
+CVAR_RE = r"doa4_[a-z0-9_]+=[A-Za-z0-9_.-]+"
+
+
+def cvar_args(values):
+    """The game arguments of a copy's --cvar-k values that passed CVAR_RE; [] for None (the option not given)."""
+    return [f"--{value}" for value in values or []]
 
 
 VERBS = ("pad", "wait", "shot", "frames", "quit")
@@ -934,14 +945,15 @@ def text_problems(a):
     The rules: NAME is a plain name (RUN_NAME_RE: every name the run makes under --runs is built from it, run_name); the
     copies' indexes and names; rule 1 of the guard (spelling_problem) on every path option, as given and made absolute; the
     options that need --rp or --rp on, and their values; the CPU masks (and --mask-2 under --solo); the input delays (F1):
-    --delay-1 / --delay-2 auto or 2 to 8 (DELAY_VALUE_RE, the whole text), and --delay-2 under --solo.
+    --delay-1 / --delay-2 auto or 2 to 8 (DELAY_VALUE_RE, the whole text), and --delay-2 under --solo; the cvars (unlock
+    parity): every --cvar-k NAME=VALUE (CVAR_RE, the whole text), and --cvar-2 under --solo, --cvar-3 without --copies 3.
     Room-cap trial: --copies 2 or 3 (3 only with --rp online and --server-run-dir, never --solo); --mask-3, --delay-3 and
     --userdata-3 only with --copies 3 (the masks and delays with the -1/-2 forms' values); --block-direct-copy 3 only with
     --copies 3; --server-room-cap [1-9][0-9]? within 1..16, with --server-run-dir. The index and name rules stay on copies 1
     and 2 (copy 3 has neither option)."""
     p = []
     copies = (1,) if a.solo else (1, 2)  # (the copies the index and name rules cover: never copy 3)
-    running = run_copies(a)  # (the copies the mask and delay rules cover)
+    running = run_copies(a)  # (the copies the mask, delay and cvar rules cover)
     copies_text = getattr(a, "copies", None)
     three = copy_count(a) == 3
     if copies_text is not None and str(copies_text) not in ("2", "3"):
@@ -1088,6 +1100,14 @@ def text_problems(a):
             p.append(f"--delay-{n}: copy {n} does not run " + ("without --copies 3" if n == 3 else "under --solo"))
         elif value is not None and not re.fullmatch(DELAY_VALUE_RE, value):
             p.append(f"--delay-{n} {value!r} is not auto or 2 to 8")
+    for n in (1, 2, 3):  # Unlock parity Task 2b: refused as --delay-n is
+        values = getattr(a, f"cvar_{n}", None) or []
+        if values and n not in running:
+            p.append(f"--cvar-{n}: copy {n} does not run " + ("without --copies 3" if n == 3 else "under --solo"))
+        for value in values if n in running else ():
+            if not re.fullmatch(CVAR_RE, value):
+                p.append(f"--cvar-{n} {value!r} is not NAME=VALUE (NAME doa4_ then lower-case letters, digits, _; VALUE "
+                         "letters, digits, _ . - only, no spaces)")
     return p
 
 
@@ -1793,6 +1813,8 @@ class Run:
                 env["DOA4_RP_ANSWERS"] = c.answers
         if getattr(a, "extras_request", False):  # Task 21 (R264): the offline costume path in a record copy; never created
             env["DOA4_EXTRAS_REQUEST"] = os.path.join(c.run, EXTRAS_REQUEST_FILE)
+        if getattr(a, "ulp_probe", False):  # Unlock parity Task 2b (the caller's own value is a REMOVED_ENV one)
+            env["DOA4_ULP_PROBE"] = "1"
         env[np_run.SDL_PADS[0]] = np_run.SDL_PADS[1]  # no real controller is opened, whatever the caller set
         return env
 
@@ -1806,6 +1828,7 @@ class Run:
                 f"--log_file={os.path.join(c.run, GAME_LOG)}", "--audio_mute=true", LOG_LIMIT_ARG,
                 f"--cache_path={self.a.cache}"]
         args += delay_args(getattr(self.a, f"delay_{c.n}", None))  # F1: before --xma_trace=true, which stays last
+        args += cvar_args(getattr(self.a, f"cvar_{c.n}", None))  # Unlock parity Task 2b: after the delay arguments
         if getattr(self.a, "xma_trace", False):
             args.append(XMA_TRACE_ARG)
         with open(os.path.join(c.run, "command.txt"), "w", encoding="utf-8") as f:
@@ -2500,6 +2523,13 @@ def build_parser():
                                       "(--netplay_delay_auto=false --netplay_delay=N); default neither argument")
     ap.add_argument("--delay-2", help="copy 2's input delay (as --delay-1)")
     ap.add_argument("--delay-3", help="copy 3's input delay (as --delay-1; --copies 3)")
+    ap.add_argument("--cvar-1", action="append", metavar="NAME=VALUE",
+                    help="--NAME=VALUE for copy 1, a cvar of the game (NAME: doa4_ then lower-case letters, digits, _; VALUE: "
+                         "letters, digits, _ . - only, no spaces); repeatable, passed in the order given")
+    ap.add_argument("--cvar-2", action="append", metavar="NAME=VALUE", help="a cvar for copy 2 (as --cvar-1)")
+    ap.add_argument("--cvar-3", action="append", metavar="NAME=VALUE", help="a cvar for copy 3 (as --cvar-1; --copies 3)")
+    ap.add_argument("--ulp-probe", action="store_true",
+                    help="unlock parity: DOA4_ULP_PROBE=1 for every copy that runs (its probe lines in game.log)")
     ap.add_argument("--extras-request", action="store_true",
                     help=f"real online Task 21: every copy gets DOA4_EXTRAS_REQUEST=<its run folder>\\{EXTRAS_REQUEST_FILE} "
                          "(never created), so a record copy takes the offline costume path; no request is made")

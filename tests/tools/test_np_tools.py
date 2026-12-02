@@ -7267,6 +7267,173 @@ def test_rp_pair_f1_delay(root):
           f"{[auto_f, '--netplay_delay=3']}: exit {code} {args}\n{v}\n{out}")
 
 
+RP_CVAR_BAD = "is not NAME=VALUE (NAME doa4_ then lower-case letters, digits, _; VALUE letters, digits, _ . - only, no spaces)"
+
+
+def test_rp_pair_ulp_cvar_args(root):
+    # Unlock parity Task 2b: --cvar-k NAME=VALUE (repeatable) gives copy k --NAME=VALUE, in the order given, after the delay
+    # arguments and before --xma_trace=true (last); the other copies' command lines are what they are without the option.
+    # The wanted lists are written from the brief (rulings, F3, F4, F8). Excluded wrong versions: every copy given copy 1's
+    # values, or copy 2's lost; sorted or de-duplicated values, or only the last one kept (argparse store); the cvars before
+    # the delay, after --xma_trace=true, or before --cache_path=; NAME and VALUE as two words.
+    auto_f, delay_2, xma = "--netplay_delay_auto=false", "--netplay_delay=2", "--xma_trace=true"
+
+    def after_cache(words):
+        """The words after the one --cache_path= word; None when there is not exactly one."""
+        at = [i for i, w in enumerate(words) if w.startswith("--cache_path=")]
+        return words[at[0] + 1:] if len(at) == 1 else None
+
+    def lines_of(runs, name, copy):
+        """(the game's argument list, command.txt's first line as words) of a copy, the run's name taken out."""
+        first = (rp_text(os.path.join(runs, f"{name}_{copy}", "command.txt")).splitlines() or [""])[0].split(" ")
+        args = rp_report(runs, name, copy).get("args", "").split("|")
+        return tuple([w.replace(f"{name}_", "NAME_") for w in words] for words in (args, first))
+
+    whole = {}
+    for name, extra, want_1, want_2 in (
+            ("cvno", (), [], []),
+            # (the cvars are given first and not in alphabetical order)
+            ("cvall", ("--xma-trace", "--cvar-1", "doa4_photo_format=png_full", "--cvar-1", "doa4_alpha152=true", "--delay-1", "2"),
+             [auto_f, delay_2, "--doa4_photo_format=png_full", "--doa4_alpha152=true", xma], [xma]),
+            ("cvtwo", ("--cvar-2", "doa4_x_1=-1.5_a-B"), [], ["--doa4_x_1=-1.5_a-B"]),
+            ("cvdup", ("--cvar-1", "doa4_alpha152=true", "--cvar-1", "doa4_alpha152=false", "--cvar-1", "doa4_alpha152=true",
+                       "--cvar-2", "doa4_alpha152=0"),
+             ["--doa4_alpha152=true", "--doa4_alpha152=false", "--doa4_alpha152=true"], ["--doa4_alpha152=0"])):
+        code, out, runs = rp_run(root, name, "both quit\n", *extra)
+        v = rp_verdict(runs, name)
+        case = " ".join(extra) or "no --cvar option"
+        check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair cvar {case}: the run is ok: exit {code}\n{v}\n{out}")
+        for copy, want in ((1, want_1), (2, want_2)):
+            args, first = whole[(name, copy)] = lines_of(runs, name, copy)
+            check(after_cache(args) == want, f"rp_pair cvar {case}: copy {copy}'s game arguments after --cache_path= are exactly {want}: {args}")
+            check(after_cache(first) == want, f"rp_pair cvar {case}: copy {copy}'s command.txt first line after --cache_path= is exactly {want}: {first}")
+            check([w for w in args if w.startswith("--doa4_")] == [w for w in want if w.startswith("--doa4_")],
+                  f"rp_pair cvar {case}: copy {copy}'s game arguments carry no other --doa4_ word: {args}")
+    check(whole.get(("cvtwo", 1)) == whole.get(("cvno", 1)) and len((whole.get(("cvno", 1)) or ([],))[0]) > 5,
+          f"rp_pair cvar --cvar-2 only: copy 1's whole command line is the one without the option:\n{whole.get(('cvtwo', 1))}\n"
+          f"{whole.get(('cvno', 1))}")
+    code, out, runs = rp_run(root, "cvsolo", "1 quit\n", "--solo", "--cvar-1", "doa4_alpha152=true")
+    v = rp_verdict(runs, "cvsolo")
+    args, _ = lines_of(runs, "cvsolo", 1)
+    check(code == 0 and rp_first(v) == "verdict ok" and after_cache(args) == ["--doa4_alpha152=true"],
+          f"rp_pair cvar --solo --cvar-1: the run is ok and copy 1 gets its cvar: exit {code} {args}\n{v}\n{out}")
+
+
+def test_rp_pair_ulp_cvar_copy3(root):
+    # Unlock parity Task 2b: --cvar-3 under --copies 3 reaches copy 3 only (copies 1 and 2 get no --doa4_ word); --ulp-probe
+    # gives each of the three copies DOA4_ULP_PROBE=1 under --rp online with the local server
+    (code, out, runs), _ = rp_srv_run(root, "cv3", "all quit\n", "--rp", "online", "--copies", "3", "--cvar-3",
+                                      "doa4_alpha152=true", "--cvar-3", "doa4_a=1", "--ulp-probe", DOA4_ULP_PROBE="0")
+    v = rp_verdict(runs, "cv3")
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair cvar copy 3: the run is ok: exit {code}\n{v}\n{out}")
+    for copy, want in ((1, []), (2, []), (3, ["--doa4_alpha152=true", "--doa4_a=1"])):
+        rep = rp_report(runs, "cv3", copy)
+        args = rep.get("args", "").split("|")
+        check("--audio_mute=true" in args and [w for w in args if w.startswith("--doa4_")] == want,
+              f"rp_pair cvar copy 3: copy {copy}'s --doa4_ arguments are exactly {want}: {args}")
+        check(rep.get("env DOA4_ULP_PROBE") == "1",
+              f"rp_pair --ulp-probe, --copies 3: copy {copy} gets DOA4_ULP_PROBE=1: {rep.get('env DOA4_ULP_PROBE')!r}")
+
+
+def test_rp_pair_ulp_cvar_refusals(root):
+    # Unlock parity Task 2b (F4, F8): a NAME or a VALUE outside its set, no NAME, no VALUE or no '=' is a text problem of stage
+    # 1 that names the option and the whole text; an option of a copy that does not run is one too; nothing is created.
+    # (An option argparse does not know exits 2 as well, so each row reads the refusal's own line.)
+    for name, opt, value in (("cbsp", "--cvar-1", "doa4_a=x y"), ("cbup", "--cvar-2", "DOA4_X=1"), ("cbno", "--cvar-1", "doa4_=1"),
+                             ("cbeq", "--cvar-2", "doa4_alpha152"), ("cbnv", "--cvar-1", "doa4_a="),
+                             ("cbot", "--cvar-1", "netplay_port=7300"), ("cbsl", "--cvar-2", "doa4_photo_dir=C:/x"),
+                             ("cbe2", "--cvar-1", "doa4_a=b=c")):
+        code, out, made = rp_refused(root, name, "both quit\n", opt, value)
+        want = f"{opt} {value!r} {RP_CVAR_BAD}"
+        check(code == 2 and f"verdict refused: {want}" in out.splitlines() and "nothing was created or started" in out.splitlines()
+              and made == [], f"rp_pair cvar {opt} {value!r}: refused as the one text problem {want!r}, nothing created: exit {code} "
+                              f"{made}\n{out}")
+    for name, scen, args, want in (
+            ("cbso", "1 quit\n", ("--solo", "--cvar-2", "doa4_a=1", "--cvar-2", "doa4_b=1"), "--cvar-2: copy 2 does not run under --solo"),
+            ("cb3", "both quit\n", ("--cvar-3", "doa4_a=1"), "--cvar-3: copy 3 does not run without --copies 3")):
+        code, out, made = rp_refused(root, name, scen, *args)
+        check(code == 2 and f"verdict refused: {want}" in out.splitlines() and "nothing was created or started" in out.splitlines()
+              and made == [], f"rp_pair cvar {' '.join(args)}: refused as the one text problem {want!r}, nothing created: exit {code} "
+                              f"{made}\n{out}")
+
+
+def test_rp_pair_ulp_cvar_text(root):
+    # Unlock parity Task 2b: the rules in process (text_problems), one row per edge of NAME and VALUE, the rows argv cannot
+    # carry, several values on one copy, and a namespace made before the options (rp_ns, no such keys: no problem, no raise)
+    mod = rp_mod()
+    tp = getattr(mod, "text_problems", None)
+
+    def problems(make=rp_ns, **over):
+        return rp_try(tp, make(root, **dict({"solo": False}, **over))) if tp else "missing"
+
+    check(problems() == [], f"rp_pair cvar text: a namespace without the new options passes: {problems()}")
+    for opt in ("cvar_1", "cvar_2"):
+        for good in (None, [], ["doa4_a=1"], ["doa4__=-"], ["doa4_0=."], ["doa4_z9_=_"], ["doa4_a=AZaz09_.-"], ["doa4_a=1", "doa4_a=1"]):
+            got = problems(**{opt: good})
+            check(got == [], f"rp_pair cvar text: {opt} {good!r} passes: {got}")
+        for bad in ("", "=", "=1", "doa4_=1", "doa4_a", "doa4_a=", "doa4a=1", "xdoa4_a=1", " doa4_a=1", "doa4_a =1", "doa4_a= 1",
+                    "doa4_a=1 ", "doa4_a=1\n", "doa4_aB=1", "doa4_a-b=1", "doa4_a.b=1", "doa4_\u00e9=1", "doa4_\u0663=1", "doa4_a=\u00e9",
+                    "doa4_a=\u0663", "doa4_a=1;b", "doa4_a=a/b", "doa4_a=a\\b", "doa4_a=a:b", "doa4_a=\"b\"", "doa4_a=b=c", "--doa4_a=1"):
+            got = problems(**{opt: [bad]})
+            want = [f"--{opt.replace('_', '-')} {bad!r} {RP_CVAR_BAD}"]
+            check(got == want, f"rp_pair cvar text: {opt} {bad!a} is refused: {got!a}")
+    # every value of every copy is read: the second of copy 1 and both of copy 2 are named, in that order
+    got = problems(cvar_1=["doa4_a=1", "doa4_B=1"], cvar_2=["x", "y"])
+    check(got == [f"--cvar-1 'doa4_B=1' {RP_CVAR_BAD}", f"--cvar-2 'x' {RP_CVAR_BAD}", f"--cvar-2 'y' {RP_CVAR_BAD}"],
+          f"rp_pair cvar text: every bad value of both copies is named, in order: {got}")
+    # copy 3: its values pass, and are checked, under --copies 3 only
+    check(problems(rp3_ns, cvar_3=["doa4_a=1"]) == [], f"rp_pair cvar text: --cvar-3 under --copies 3 passes: {problems(rp3_ns, cvar_3=['doa4_a=1'])}")
+    check(problems(rp3_ns, cvar_3=["doa4_a"]) == [f"--cvar-3 'doa4_a' {RP_CVAR_BAD}"],
+          f"rp_pair cvar text: a bad --cvar-3 under --copies 3 is refused: {problems(rp3_ns, cvar_3=['doa4_a'])}")
+    got = problems(cvar_3=["doa4_a=1", "bad"])
+    check(got == ["--cvar-3: copy 3 does not run without --copies 3"], f"rp_pair cvar text: --cvar-3 without --copies 3: one problem: {got}")
+    got = problems(solo=True, cvar_1=["doa4_a=1"], cvar_2=["doa4_a=1"])
+    check(got == ["--cvar-2: copy 2 does not run under --solo"], f"rp_pair cvar text: under --solo only --cvar-2 is refused: {got}")
+
+
+def test_rp_pair_ulp_probe(root):
+    # Unlock parity Task 2b: --ulp-probe (no value) gives every copy that runs DOA4_ULP_PROBE=1 (src/doa4_suits_hooks.cpp reads
+    # it); without the flag a copy gets none, also not the caller's own value (REMOVED_ENV), and the two runs' DOA4_ variables
+    # and command.txt differ by that one line only. The caller's DOA4_ULP_PROBE is 0 in every run.
+    seen = {}
+    for name, extra, on in (("upon", ("--ulp-probe",), True), ("upof", (), False)):
+        code, out, runs = rp_run(root, name, "both quit\n", *extra, DOA4_ULP_PROBE="0")
+        v = rp_verdict(runs, name)
+        check(code == 0 and rp_first(v) == "verdict ok",
+              f"rp_pair --ulp-probe {'given' if on else 'not given'}: the run is ok: exit {code}\n{v}\n{out}")
+        for copy in (1, 2):
+            rep = rp_report(runs, name, copy)
+            cmd = rp_text(os.path.join(runs, f"{name}_{copy}", "command.txt")).splitlines()
+            got = rep.get("env DOA4_ULP_PROBE")
+            listed = [l for l in cmd if l.startswith("DOA4_ULP_PROBE")]
+            check(rep != {} and cmd != [] and got == ("1" if on else None) and listed == (["DOA4_ULP_PROBE=1"] if on else []),
+                  f"rp_pair --ulp-probe {'given' if on else 'not given'}: copy {copy} gets DOA4_ULP_PROBE "
+                  f"{'=1, listed once in command.txt' if on else 'not at all'}: {got!r} {listed}")
+            doa4 = {k: val.replace(f"{name}_", "NAME_") for k, val in rep.items()
+                    if k.startswith("env DOA4_") and k != "env DOA4_ULP_PROBE"}
+            seen[(on, copy)] = ([l.replace(f"{name}_", "NAME_") for l in cmd if l not in listed], doa4)
+    for copy in (1, 2):
+        on_side, off_side = seen.get((True, copy)), seen.get((False, copy))
+        check(on_side is not None and off_side is not None and on_side == off_side and on_side[1] != {},
+              f"rp_pair --ulp-probe: copy {copy}'s command.txt and DOA4_ variables differ from a run without it by the "
+              f"DOA4_ULP_PROBE line only:\n{on_side}\n{off_side}")
+    # the --rp on and --solo forms of a copy's environment carry it too
+    code, out, runs = rp_run(root, "upso", "1 quit\n", "--solo", "--rp", "on", "--ulp-probe", DOA4_ULP_PROBE="0")
+    v = rp_verdict(runs, "upso")
+    got = rp_report(runs, "upso", 1).get("env DOA4_ULP_PROBE")
+    check(code == 0 and rp_first(v) == "verdict ok" and got == "1",
+          f"rp_pair --ulp-probe --solo --rp on: the run is ok and copy 1 gets DOA4_ULP_PROBE=1: exit {code} {got!r}\n{v}\n{out}")
+    # a namespace made before the option (rp_ns, no such key) is a run without it
+    mod = rp_mod()
+    run_cls = getattr(mod, "Run", None)
+    for over, want in (({}, None), ({"ulp_probe": False}, None), ({"ulp_probe": True}, "1")):
+        run = rp_try(run_cls, rp_ns(root, **over), []) if run_cls else "missing"
+        env = rp_try(run.env_for, run.copies[0]) if run_cls and not isinstance(run, str) else run
+        check(isinstance(env, dict) and env.get("DOA4_NP") == "record" and env.get("DOA4_ULP_PROBE") == want,
+              f"rp_pair --ulp-probe in process {over}: DOA4_ULP_PROBE is {want!r}: "
+              f"{env.get('DOA4_ULP_PROBE') if isinstance(env, dict) else env!r}")
+
+
 def test_rp_pair_t21_extras_request(root):
     # Real online Task 21 (ruling R264): --extras-request (no value) gives each copy DOA4_EXTRAS_REQUEST=<its run
     # folder>\extras_request_none.txt, a file the driver never creates: the game then counts the record copy as standing in
