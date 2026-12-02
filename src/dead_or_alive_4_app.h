@@ -4277,24 +4277,27 @@ class DeadOrAlive4App : public rex::ReXApp {
     if (running_alpha152) {
       // Unlock parity plan Task 2 (real online): the 24th select cell's switch is hers; in a DOA ONLINE room it reads 0,
       // as on a PC without her, and 1 again outside (doa4_suits_hooks.cpp SyncSelectSwitch). Never installed without her.
-      // It runs on guest threads: its own lock, and copies of what it calls (never `this`).
+      // It runs on guest threads: its own lock, and copies of what it calls (never `this`). One failed unprotect switches
+      // it off (a hook that runs every frame calls it).
       doa4::suits::InstallSelectSwitchWriter([read = guest_.read, write = guest_.write,
                                               protect = protect_](uint8_t value) {
         static std::mutex mutex;
-        static std::atomic<bool> warned_locked{false}, warned_open{false};
+        static bool off = false, warned_open = false;  // under the mutex
         constexpr uint32_t kSwitch = doa4::suits::kSelectSwitch;
         std::lock_guard<std::mutex> lock(mutex);
+        if (off) return false;
         if (read(kSwitch) == value) return true;
         if (!protect(kSwitch, 1, true)) {
-          if (!warned_locked.exchange(true)) {
-            REXLOG_WARN("[doa4][RPO] select switch {:#010x} could not be made writable; it stays {}", kSwitch,
-                        read(kSwitch));
-          }
+          off = true;
+          REXLOG_WARN("[doa4][RPO] select switch {:#010x} could not be made writable; it stays {} thread={}", kSwitch,
+                      read(kSwitch), rex::thread::current_thread_system_id());
           return false;
         }
         write(kSwitch, value);
-        if (!protect(kSwitch, 1, false) && !warned_open.exchange(true)) {
-          REXLOG_WARN("[doa4][RPO] select switch {:#010x} = {}, but it could not be made read-only again", kSwitch, value);
+        if (!protect(kSwitch, 1, false) && !warned_open) {
+          warned_open = true;
+          REXLOG_WARN("[doa4][RPO] select switch {:#010x} = {}, but it could not be made read-only again thread={}", kSwitch,
+                      value, rex::thread::current_thread_system_id());
         }
         return true;
       });

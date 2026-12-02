@@ -415,7 +415,7 @@ void LogParity(uint8_t* base, const char* function, const char* route, const Roo
 void WarnWordZero(std::atomic<bool>& warned, const char* function) {
   if (warned.exchange(true)) return;
   REXLOG_WARN("[doa4][RPO] select parity: {} in a DOA ONLINE room with the online word 0: it reads this save's stage "
-              "unlocks (thread {})",
+              "unlocks thread={}",
               function, rex::thread::current_thread_system_id());
 }
 
@@ -602,7 +602,7 @@ REX_HOOK_RAW(sub_82525E80) {
     static std::atomic<bool> warned{false};
     if (!warned.exchange(true)) {
       REXLOG_WARN("[doa4][RPO] select parity: sub_82525E80 filled a grid of {} cells, not 24, in a DOA ONLINE room; left "
-                  "alone (thread {})",
+                  "alone thread={}",
                   cells, rex::thread::current_thread_system_id());
     }
   }
@@ -660,8 +660,10 @@ REX_HOOK_RAW(sub_82521478) {
   }
 }
 
-// The snapshot of this save's unlocks that the copy sends (built at kSelectSnapshot). Digests over bytes 2..26 only: the
-// 23 counts and the two stage flags; the others are this copy's slot and cursor words.
+// The snapshot of its unlocks that this copy sends (built at kSelectSnapshot). Digests over bytes 2..26 only: the 23
+// counts and the two stage flags; the others are this copy's slot and cursor words. `own` is what the original built: the
+// counts and Biolab (byte 26) are this save's, but Tatami (byte 25) is always 1, because the original asks the hooked
+// sub_82537350.
 REX_HOOK_RAW(sub_82523A38) {
   const Fixed fixed = FixedIf(gate::RetailOnly());
   static std::atomic<int> lines{0};
