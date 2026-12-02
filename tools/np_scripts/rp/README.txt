@@ -7,6 +7,8 @@ Scenarios for tools/rp_pair.py, the pair driver of the retail DOA ONLINE proof
       [--cache DIR] [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE]
       [--quiet-pc] [--xma-trace] [--server-run-dir D [--server-delay-ms N] [--server-counts-wait S]]
       [--delay-1 auto|N] [--delay-2 auto|N] [--cvar-1 NAME=VALUE]... [--cvar-2 NAME=VALUE]... [--ulp-probe]
+      [--sim-1 D,J,L] [--sim-2 D,J,L] [--sim-seed N] [--match-wait-ms N] [--match-repeats N] [--match-scope N]
+      [--freeze-2 AT_S,FOR_S]
 
 Real runs use --exe <checkout>/np_runs/rp/bin/dead_or_alive_4.exe (bin/snapshot.txt names the build).
 Defaults: --userdata <DOA4_ROOT>/np_phase0/ud_pristine, --cache <DOA4_ROOT>/np_runs/rp/cache, --index-1 1, --index-2 2,
@@ -53,7 +55,9 @@ delay pairs) with --delay-k VALUE for copy k: --delay-k auto gives --netplay_del
 --netplay_delay_auto=false --netplay_delay=N (the game's two input delay cvars); without the option neither. VALUE is auto
 or one digit 2 to 8 (no leading zero, no sign, lower case); any other text (1, 0, 9, 02, AUTO, an empty value) is refused
 before anything ("--delay-k 'X' is not auto or 2 to 8"), and --delay-2 under --solo is refused as --mask-2 is ("--delay-2:
-copy 2 does not run under --solo"). Then (unlock parity) with --cvar-k NAME=VALUE for copy k, repeatable,
+copy 2 does not run under --solo"). command.txt shows them. Right after them, --match-wait-ms N, --match-repeats N and
+--match-scope N give every copy --rpo_match_wait_ms=N, --rpo_match_repeats=N and --rpo_match_scope=N, in this order, only
+those given (see "Match wait"). Then (unlock parity) with --cvar-k NAME=VALUE for copy k, repeatable,
 --NAME=VALUE in the order given (the same NAME twice: both passed), on that copy's command line only. NAME is doa4_ and
 at least one of a-z, 0-9, _; VALUE is one or more of letters, digits, _ . - (one argv value, no spaces); any other text is
 refused before anything ("--cvar-k 'X' is not NAME=VALUE (...)"), and so is --cvar-2 under --solo ("--cvar-2: copy 2 does
@@ -64,8 +68,9 @@ exe, minimized without activation; the run has no session quit frame, so a copy 
 ends it.
 Under --rp online (real online Task 12) a copy gets DOA4_RP=online and no DOA4_RP_INDEX, _NAME or _DIR (the game ignores
 them under online); without --server-run-dir the caller's DOA4_RPO_SERVER, DOA4_RPO_KEY, DOA4_RPO_UDP_PORT,
-DOA4_RPO_ALLOW_PRIVATE, DOA4_RPO_BLOCK_DIRECT and DOA4_RPO_BOARD_TEST (the board test switch, M1 B3) are handed on
-when set (they are DOA4_ variables, removed otherwise).
+DOA4_RPO_ALLOW_PRIVATE, DOA4_RPO_BLOCK_DIRECT, DOA4_RPO_BOARD_TEST (the board test switch, M1 B3), DOA4_RPO_SIM and
+DOA4_RPO_SIM_SEED (the network simulator, match wait) are handed on when set (they are DOA4_ variables, removed
+otherwise).
 Its rpo.log is <run>/ud/online/rpo.log (its own user data root). Its online identity is <run>/ud/online/identity: a save
 without one makes its own at the first start, but a save copied from an earlier online run carries it, and two copies
 started from such saves sign in as one player (the server replaces the older sign-in). So under --rp online a pair whose
@@ -73,6 +78,41 @@ two save sources both hold online/identity with equal bytes is refused ("copies 
 ..."), unless --same-identity asks for it (review T3). With --copies 3 every pair of the three saves is compared, one
 refusal line per equal pair naming its two copies ("copies 1 and 3 would sign in as one player: ..."); a save without a
 readable identity is left out of the comparisons.
+
+Match wait (MW plan Task 6)
+---------------------------
+Seven options, each with --rp online only ("--sim-1 works only with --rp online", and so on), with and without
+--server-run-dir:
+  --sim-1 D,J,L, --sim-2 D,J,L  copy N alone gets DOA4_RPO_SIM=D,J,L: the game's test-only network simulator, delay ms,
+      jitter ms and loss per cent of what that copy sends. Three fields of 1 to 5 digits (D and J at most 10000, L at
+      most 100; 030 is 30), as the game's SimText takes them (src/retail/rp_switch.cpp); any other text is refused before
+      anything. There is no --sim-3. --sim-2 under --solo is refused.
+  --sim-seed N  every copy that runs gets DOA4_RPO_SIM_SEED=N (0 to 999999999, no leading zero); allowed alone.
+      Both win over the caller's DOA4_RPO_SIM and DOA4_RPO_SIM_SEED; a copy without the option gets the caller's value
+      (without --server-run-dir) or none.
+  --match-wait-ms N (0 to 16), --match-repeats N (0 to 4), --match-scope N (0 or 1)  every copy that runs gets the cvar
+      argument, the text as given (digits, no leading zero); the game clamps what it reads.
+  --freeze-2 AT_S,FOR_S  copy 2's process is suspended AT_S seconds after the driver read the first line of copy 2's
+      out/rp_fight_hash.txt that starts with "h " (the game makes that file at its first line), and resumed FOR_S seconds
+      after the suspend, both through the process handle the driver holds (NtSuspendProcess, NtResumeProcess; never by a
+      name or a pid), each within about a poll (0.1 s) of its moment. Two whole or decimal numbers (no sign); FOR_S is
+      above 0, at most 30 and below --take-timeout and --stall-timeout (a request handed over during the freeze waits for
+      the resume). Refused under --solo. The verdict file has one line, after copy 2's lines:
+        freeze copy 2: suspended <a> s after the first fight-hash line, resumed <b> s later   (the measured times)
+        freeze copy 2: not reached (no fight-hash line)
+        freeze copy 2: the run ended before <AT_S> s after the first fight-hash line
+        freeze copy 2: copy 2 had already ended
+        freeze copy 2: ended while suspended, resumed early after <b> s   (the ending resumes copy 2 before it ends any copy)
+        freeze copy 2: not suspended (NtSuspendProcess 0x<code>)          (the step failed with that code)
+        freeze copy 2: ended while suspended, not resumed                 (the resume call failed; a problem line says so)
+      Only the first is a completed freeze; after any other a run with no other problem is "not judged: --freeze-2 not
+      completed: <the text>" (with another problem, that problem is the verdict and the line alone tells of the freeze).
+Nothing in the verdict proves that the game applied the simulator or the cvars (a release exe ignores the two simulator
+variables): that is read from the game's own match lines in rpo.log by the caller.
+room_match_wait.scn (MW-17; not run by the task that wrote it) is the pair for these options: copy 1 creates a room, copy 2
+finds and joins it, the selects, one fight, the result screen, the quit; each step that depends on the other copy or the
+server waits for its log event, so input delays and simulated delays move no press onto another screen; its header lists
+the events and the run command.
 
 Three copies (room-cap trial, RC-0)
 -----------------------------------
@@ -96,7 +136,7 @@ named exactly np_runs, as the server's own debug-delay check wants, server/inter
 --rp online or without --rp, refused with --rp log or on) makes the driver start a local server for the run and stop it
 after the copies:
   - after every refusal and after the run folders are made, before the first launch:
-    "<python> -I tools/rpo_server.py start --run-dir D --build m1-dev" (m1-dev is the dev and test builds' build id,
+    "<python> -I tools/rpo_server.py start --run-dir D --build m1-dev2" (m1-dev2 is the dev and test builds' build id,
     kBuildId in src/retail/rpo_config.h; --server-build ID, needing --server-run-dir and --rp online (without --rp the
     copies get no DOA4_RP, and a release-option exe would start online against its built-in server), puts ID in its
     place: a pair of a release-option exe, DOA4_RPO_RELEASE, whose kBuildId is DOA4_NETPLAY_VERSION, gives e.g.
@@ -115,7 +155,8 @@ after the copies:
     private key server.key is written into D; the driver refuses such a D before anything too, review T5). The go
     binary that builds the server is D4RO_GO when set, else go on PATH.
   - under --rp online each copy then gets DOA4_RPO_SERVER=127.0.0.1:7400, DOA4_RPO_KEY=<D/server.pub's text> and
-    DOA4_RPO_ALLOW_PRIVATE=1, and none of the caller's DOA4_RPO_* values (command.txt records what it got); without
+    DOA4_RPO_ALLOW_PRIVATE=1, and none of the caller's DOA4_RPO_* values (command.txt records what it got; the explicit
+    --sim-N and --sim-seed still apply); without
     --rp the copies get no DOA4_RP* value at all (a plain run beside a running server).
   - the server is a member of the driver's job (a driver that is killed takes it with it). At the end the copies are
     ended first, leaving the server alone; then the driver waits up to --server-counts-wait seconds (default 75; the
@@ -138,7 +179,7 @@ after the copies:
     values, src/retail/rp_log.cpp AtStart): else "not judged: mode line shows a built-in server or key for copy N".
   - NAME_server.txt and NAME_server.log that exist refuse the run before anything, like NAME_pair.txt.
 The driver reads a copy's rpo.log, fight hash file and live_calls.log only in a wait step (a line that matches the
-step's regex, see Scenario files), and quotes the server's counts line without judging its values: what they say is the
+step's regex, see Scenario files; --freeze-2 also looks for copy 2's first fight-hash line), and quotes the server's counts line without judging its values: what they say is the
 caller's to judge.
 online_two_leave.scn (Task 18; run under --rp online in Task 18 Step 2 run 1, verdict ok) is the gate's pair: copy 1 creates,
 copy 2 searches and joins, two whole matches (rp11b_two.scn's pad lines, unchanged), both wait for their hash file's
@@ -205,8 +246,8 @@ each of its copies, in number order, before the next step starts. Below, 1|2|bot
       lines, or every line since the previous successful wait on game.log when no wait was running) are in game.1.log,
       which no wait reads: a wait for one of them misses it and times out. And when no wait reads game.log until the new
       file has grown past the old position, the next wait starts inside the new file (the shorter-file rule cannot see
-      it) and skips its first lines. No scenario in tools/np_scripts/rp waits on game.log; with the 64 MB limit a run
-      rolls only past that size.
+      it) and skips its first lines. In tools/np_scripts/rp only room_match_wait.scn waits on game.log; with the 64 MB
+      limit a run rolls only past that size.
       out/live_calls.log folds repeated calls: the first two calls of a run of identical lines are written at once, the
       rest only as a "(repeated: ...)" summary every 600 game frames, when the run ends and at the quit; a wait on a
       repeating call sees its first occurrence at once and a summary only later. Its f= is the game's own frame count,
@@ -588,7 +629,7 @@ The verdict
                                           answers not applied for copy N / <image> pid <n> started during the run /
                                           mode line shows a built-in server or key for copy N / no server counts line
                                           within <S> s / server log not copied: <why> (the last three:
-                                          --server-run-dir, "The local server")
+                                          --server-run-dir, "The local server") / --freeze-2 not completed: <why>
   verdict failed: <why>         (exit 1): a step, a judge, an exit code, a copy the driver had to end, a leftover process
 then every problem ("problem: <kind>: <text>"; the verdict is decided from this one list: the first refusal, else the first
 not-judged problem, else the first failure), then the build line ("build: " and the first line of snapshot.txt in the
@@ -618,7 +659,8 @@ reads "not shown (wanted '...', found '...')" and the run is not judged), under 
 the socket line
 "[doa4][RP] socket: copy <index> guest 10.99.0.<index>:1000 host 127.0.0.1:<7300 + index>", with --diag the line
 "[doa4][RP] diagnostics on", with --answers the line "[doa4][RP] answers: <s> skip, <r> result" (or "not shown (wanted
-'<the expected line>'...)" quoting what the driver counted and any answers line the copy did log); then one line per step
+'<the expected line>'...)" quoting what the driver counted and any answers line the copy did log), with --freeze-2 the
+freeze line after copy 2's lines (see "Match wait"); then one line per step
 and copy (what was matched or read, and when), and a process listing after the end ("processes at the end: ...": what is
 still running of the driver's own and any dead_or_alive_4.exe it did not start; the user's other programs are not named
 there, the "made beside:" line is their record). Exit 0 only for ok. The file is written
@@ -639,7 +681,8 @@ index outside 1-2, an invalid or
 repeated name, a missing exe or save, a scenario error (with its line number), options that need --rp on (--ping, --poke,
 --poke-copy, --stats-copy, --answers) or --rp (--diag), a --ping or --poke the game would refuse (R174), an
 answers file that cannot be read, a bad CPU mask, a --delay-1 / --delay-2 that is not auto or 2 to 8 (or --delay-2
-under --solo), a --cvar-k that is not NAME=VALUE in its letters (or of a copy that does not run),
+under --solo), a --cvar-k that is not NAME=VALUE in its letters (or of a copy that does not run), a match-wait option
+(see "Match wait") without --rp online or with a bad value, or --sim-2 or --freeze-2 under --solo,
 an existing run folder or verdict file, an existing NAME_pair.txt.tmp (a file, a folder, a link, read-only or not), a
 non-empty NAME_meet, and a running dead_or_alive_4.exe this driver did not start
 or, under --quiet-pc only, a running deadlock.exe / RocketLeague.exe / chrome.exe (named with pid and path). Such a refusal

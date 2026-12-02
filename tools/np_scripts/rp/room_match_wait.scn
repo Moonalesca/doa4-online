@@ -1,0 +1,65 @@
+# room_match_wait.scn: match wait (MW-17, ruling P8-1; plan Task 6): copy 1 creates a room, copy 2 finds it with QUICK MATCH
+# and joins, both enter the match, the selects, ONE fight to its end and the result screen, then both quit. NOT RUN by the
+# task that wrote it (no game run): Task 8 Step 1 proves it.
+# run with: --rp online --server-run-dir <D> --copies 2 --mask-1 0x0005 --mask-2 0xffff
+#   --userdata-1 np_runs/rp/saves/with_lobby --userdata-2 np_phase0/ud_pristine --timeout 1500 (the masks and the saves of
+#   online_two_leave.scn: copy 1's save owns a Lobby), with Task 8's --delay-N, --sim-N, --match-... and --freeze-2 options.
+#   Needs "[doa4][F1] start:" lines (build f1b or later) and the hash files.
+# Rule: a step that depends on the other copy or on the server waits for its log event; the presses between two such points
+# inside one local menu chain (title, online menu, player match, conditions, the room's menu, the selects) keep the rests of
+# their source, because those menus write no event for a cursor move. Nothing counts frames from the start of the run.
+# Sources: the presses, their rests and the waits on the [F1] lines and on "h 1 240" are np_runs/ro/f1/scn/qa_b2_r3.scn's
+# (pairs f1_ph, f1_pk, f1_pn, f1_po and f1_pr; np_runs/ro/rc/scn/rc_j1s.scn holds the same room and join lines); its two
+# long first pad lines are cut at the events below (in qa_b2_r3.scn's frames from each copy's first pad line: copy 1's X
+# "Create session" 4170, START 6978, A (Join Match) 7082, A (OK) 7346; copy 2's A on QUICK MATCH 5348, A (Join) 5657, START
+# 6121, A (Join Match) 6225, A (OK) 6489, DOWN 7653, A (Start Game) 7717, A 8081). Pad lines queue behind each other, so a
+# press after a wait comes at its source's frame or later, never earlier. The events were read in the logs of those five
+# pairs (and of rc1 and rc2) before this file was written; the copies' frames there are given as f=.
+# The transitions, one wait step each, in order (the checks read this list):
+#   T1 both: ud/online/rpo.log, the sign-in (f=0)
+#   T2 copy 1: ud/online/rpo.log, the room is created: "rooms: members 1" (f=4172); copy 2's search comes after it
+#   T3 copy 2: ud/online/rpo.log, the search found a room: "rooms: search kept 1" (f=5350); the A (Join) comes after it
+#   T4 both: ud/online/rpo.log, both are in the room: "rooms: members 2" (f=5674 and 5677)
+#   T5 copy 2: ud/online/rpo.log, its own Join Match: the match table it sends, 0xee bytes from 833FC418 (f=6242)
+#   T6 copy 1: ud/online/rpo.log, the host took copy 2's entry: session property 0x10000001 = 00040201 again (f=6247)
+#   T7 copy 2: ud/online/rpo.log, copy 1 entered too: the match table is sent again (f=7089); "Start Game" comes after it
+#   T8 both: game.log, character select: the first [doa4][F1] start line
+#   T9 both: game.log, stage select: the second [doa4][F1] start line
+#   T10 both: out/rp_fight_hash.txt, fight frame 240 of match 1
+#   T11 both: out/rp_fight_hash.txt, the end of match 1 (no hit in a round is 99 s: about 13000 frames were played)
+# The wait limits sum to 1440 s, below --timeout 1500.
+# Copy 1: title, DOA ONLINE, PLAYER MATCH, CREATE MATCH, the conditions, X (Create session). Copy 2: to QUICK MATCH.
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 710 -; 4 A; 345 -; 4 RIGHT; 350 -; 4 RIGHT; 460 -; shot; 4 A; 100 -; shot; 465 -; shot; 4 X; 100 -; shot
+2 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 1595 -; 4 A; 2025 -; shot
+both wait ud/online/rpo.log:rpo client: signed in 60
+1 wait ud/online/rpo.log:rooms: members 1 \( 180
+# Copy 2: A on QUICK MATCH (the search), then the result page, A (Join).
+2 pad 4 A; 100 -; shot; 205 -; shot
+2 wait ud/online/rpo.log:rooms: search kept [1-9] 120
+2 pad 4 A
+both wait ud/online/rpo.log:rooms: members 2 \( 60
+# Copy 2 in the room: START, A (Join Match), A (OK). It enters first, as in the source (it is PLAYER 1 of the match).
+2 pad 125 -; shot; 335 -; shot; 4 START; 100 -; shot; 4 A; 100 -; shot; 160 -; shot; 4 A; 100 -; shot; 200 -; shot
+2 wait ud/online/rpo.log:NetDll_sendto 0x1 0x[0-9a-f]+ @833FC418 0xee 0x0 60
+1 wait ud/online/rpo.log:session_property: user=0x0 id=0x10000001 size=4 value=00040201 -> 0x0 30
+# Copy 1 in the room: START, A (Join Match), A (OK).
+1 pad 264 -; shot; 104 -; shot; 390 -; shot; 4 START; 100 -; shot; 4 A; 100 -; shot; 160 -; shot; 4 A
+2 wait ud/online/rpo.log:NetDll_sendto 0x1 0x[0-9a-f]+ @833FC418 0xee 0x0 90
+# Copy 2: DOWN, A (Start Game), A. The 860 frames of rest before it also cover copy 1's OK (264 frames after its entry).
+2 pad 550 -; shot; 310 -; shot; 4 DOWN; 60 -; shot; 4 A; 100 -; shot; 200 -; shot; 60 -; shot; 4 A
+both wait game.log:\[doa4\]\[F1\] start: 120
+# Character select, as qa_b2_r3.scn: copy 1 DOWN, A; copy 2 (PLAYER 1) picks the dice.
+1 pad 450 -; 4 DOWN; 122 -; shot; 4 A; shot
+2 pad 210 -; 4 LEFT; 44 -; shot; 4 LEFT; 44 -; shot; 4 DOWN; 44 -; shot; 4 DOWN; 44 -; shot; 4 A; shot
+both wait game.log:\[doa4\]\[F1\] start: 120
+# Stage select, as qa_b2_r3.scn: copy 1's 14 RIGHTs; the select's timer goes on.
+1 pad 30 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 40 -; shot
+both wait out/rp_fight_hash.txt:^h 1 240 [0-9a-f] 120
+# The fight: the source's random input of match 1, then nothing until the match ends.
+1 pad random 1200 55 0; shot
+2 pad random 1200 56 0; shot
+both wait out/rp_fight_hash.txt:^match-end 1 winner= 480
+# The result screen (the match-end line comes before it), then the quit.
+both pad 600 -; shot
+both frames 720
+both quit

@@ -30,6 +30,8 @@ Bad days (comma-separated suffixes of the run folder's name, e.g. FAKE_RP_NO_MUT
   FAKE_RP_NOT_OPENED    "live_calls.log not opened: ...; running as the base build"
   FAKE_RP_SHOT_FAIL     a shot request logs "shot N: no guest output yet" instead of saving
   FAKE_RP_HASH          writes out/rp_fight_hash.txt lines ("h 1 <frame> ...") every 30 frames
+  FAKE_RP_HEARTBEAT     writes <run>/heartbeat.txt: one time.time() stamp a loop pass, and a line "h <stamp>" when the
+                        first fight-hash line is written (match wait Task 6: a suspended process leaves a gap)
   FAKE_RP_WARN          logs the determinism layer's WARN line into np_log.txt (np_run.judge fails the run), else clean
   FAKE_RP_NO_FIXES      the recording's meta text has no fixes= line
   FAKE_RP_CHILD         starts a child process that waits 60 s (its pid goes into fake_report.txt as "child <pid>") and
@@ -58,6 +60,9 @@ result" (a line is read without its outer spaces; blank lines and lines starting
 word is skip is a skip line, every other line is a result line; an unreadable file prints "answers: not read: ...").
 FAKE_RP_FIXES_TEXT (every copy): the fixes= value the meta text holds instead of DOA4_NP_FIX (the game names its fix set
 itself, det::FixSetName, so the line can differ from the variable).
+FAKE_RP_HASH_AFTER (seconds, every copy of FAKE_RP_HASH): the hash file is made only that long after the start, with the
+real file's first line ("regions side0 side1 gen", src/retail/rp_hash.cpp WriteH) and the first h line right after it
+(0 or unset: made empty at the start, its h lines from frame 0).
 Pacing: FAKE_RP_FPS (default 120). FAKE_RP_LIFETIME (default 90 s): an orphan ends itself (exit 9).
 """
 import datetime
@@ -375,7 +380,10 @@ def main():
     digest.write(b"D4NPDIG1" + struct.pack("<II", 1, len(REGIONS)))
     for rname, addr, length in REGIONS:
         digest.write(struct.pack("<II", addr, length) + rname.encode().ljust(24, bytes(1)))
-    hashes = open(os.path.join(OUT, "rp_fight_hash.txt"), "w", encoding="utf-8") if listed("FAKE_RP_HASH") else None
+    hash_path, hash_after = os.path.join(OUT, "rp_fight_hash.txt"), float(os.environ.get("FAKE_RP_HASH_AFTER") or 0)
+    hashes = open(hash_path, "w", encoding="utf-8") if listed("FAKE_RP_HASH") and not hash_after else None
+    heart = open(os.path.join(RUN, "heartbeat.txt"), "w", encoding="utf-8") if listed("FAKE_RP_HEARTBEAT") else None
+    hash_lines = 0
     fps = float(os.environ.get("FAKE_RP_FPS") or 120)
     lifetime = float(os.environ.get("FAKE_RP_LIFETIME") or 90)
     t0 = time.time()
@@ -395,6 +403,9 @@ def main():
     while True:
         f = frame
         frame += 1
+        if heart:
+            heart.write(f"{time.time():.4f}\n")
+            heart.flush()
         if not (listed("FAKE_RP_STALL") and f > STALL_FRAME):
             digest.write(struct.pack("<II", f, 0) + struct.pack("<2Q", 1000 + f, 2000 + f))
         rec.write(bytes(52))
@@ -406,9 +417,16 @@ def main():
             call(f, "NetDll_WSAStartup 0x1 0x2 @7018FAF0 -> 0x0 sdk")
         if f % 30 == 0:
             call(f, "XamUserGetSigninState 0x0 -> 0x1 sdk")
+            if hashes is None and hash_after and listed("FAKE_RP_HASH") and time.time() - t0 >= hash_after:
+                hashes = open(hash_path, "w", encoding="utf-8")
+                hashes.write("regions side0 side1 gen\n")
             if hashes:
                 hashes.write(f"h 1 {f} {f * 3} 0011223344556677 8899aabbccddeeff\n")
                 hashes.flush()
+                if heart and hash_lines == 0:
+                    heart.write(f"h {time.time():.4f}\n")
+                    heart.flush()
+                hash_lines += 1
         if f % 15 == 0 and not listed("FAKE_RP_NEVER_TAKE"):
             text = take("np_pad.on")
             if text is not None:

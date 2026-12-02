@@ -8,6 +8,8 @@ sessions, steps them through a scenario file by what each copy reports, ends eve
       [--xma-trace] [--extras-request] [--server-run-dir D [--server-delay-ms N] [--server-counts-wait S]
       [--block-direct-copy 1|2|3] [--server-build ID] [--server-room-cap N]]
       [--delay-1 auto|N] [--delay-2 auto|N] [--cvar-1 NAME=VALUE]... [--cvar-2 NAME=VALUE]... [--ulp-probe]
+      [--sim-1 D,J,L] [--sim-2 D,J,L] [--sim-seed N] [--match-wait-ms N] [--match-repeats N] [--match-scope N]
+      [--freeze-2 AT_S,FOR_S]
       [--copies 2|3 [--userdata-3 DIR] [--mask-3 M] [--delay-3 auto|N] [--cvar-3 NAME=VALUE]...]
 
 Room-cap trial (RC-0): --copies 3 (with --rp online and --server-run-dir only, never --solo) runs a third copy, NAME_3, like
@@ -16,6 +18,13 @@ it; it has no --index-3 or --name-3: its verdict line says index 3 name PLAYER3,
 scenario's who-words 3 (copy 3) and all (every copy that runs); `both` stays copies 1 and 2. --server-room-cap N passes
 --room-cap N to the server's start (the members a room holds, 1 to 16; the server's default is 2). Without --copies 3 and
 --server-room-cap nothing of a run changes.
+
+Match wait (MW plan Task 6; all with --rp online only): --sim-N D,J,L gives copy N (1 or 2) DOA4_RPO_SIM=D,J,L (the game's
+test-only network simulator: delay ms, jitter ms, loss per cent) and --sim-seed N gives every copy DOA4_RPO_SIM_SEED=N,
+with and without --server-run-dir; --match-wait-ms, --match-repeats and --match-scope give every copy the game's cvars
+rpo_match_wait_ms, rpo_match_repeats and rpo_match_scope; --freeze-2 AT_S,FOR_S suspends copy 2's process AT_S seconds
+after the first fight-hash line of copy 2 and resumes it FOR_S seconds later, through the process handle the driver holds
+(class Freeze). Nothing in the verdict proves that the game applied the simulator or the cvars (README).
 
 Run folders <DIR>/NAME_1 and <DIR>/NAME_2 (only NAME_1 with --solo; also NAME_3 with --copies 3), each with ud (a copy of the save), out (the session's
 folder, DOA4_NP_DIR), game.log (and game.<N>.log if the game's log rolled over at its size limit; the verdict reads them all,
@@ -52,8 +61,8 @@ the exe with an argument list, minimized without activation (np_run.hidden_start
 
 The local server (real online Task 18, rulings R177-R192): with --server-run-dir D (a folder with a path element named
 np_runs, outside this checkout; with --rp online or without --rp) the driver runs `<python> -I SERVER_TOOL start
---run-dir D --build m1-dev [--debug-delay-ms N]` (tools/rpo_server.py, hidden, waited for, its output in NAME_server.txt;
---server-build ID, release plan Task 2, with --rp online only, puts ID in place of m1-dev: a pair of a release-option
+--run-dir D --build m1-dev2 [--debug-delay-ms N]` (tools/rpo_server.py, hidden, waited for, its output in NAME_server.txt;
+--server-build ID, release plan Task 2, with --rp online only, puts ID in place of m1-dev2: a pair of a release-option
 exe, whose build id is DOA4_NETPLAY_VERSION, gives that version; ID is letters, digits, '.', '_' and '-', not starting
 with '-')
 after every refusal and before the first launch; a start that fails, or after which D/server.pub is not 64 hex digits,
@@ -144,6 +153,40 @@ def cvar_args(values):
     return [f"--{value}" for value in values or []]
 
 
+# Match wait (MW plan Task 6): --sim-1 / --sim-2 D,J,L as the game reads DOA4_RPO_SIM (src/retail/rp_switch.cpp SimText:
+# three unsigned decimal fields of 1 to 5 digits joined by commas; delay and jitter at most 10000, loss at most 100).
+SIM_RE = r"([0-9]{1,5}),([0-9]{1,5}),([0-9]{1,5})"
+SIM_MAX = (10000, 10000, 100)
+# The game's match cvars: (option, cvar, the largest value, the range as a refusal names it); the game clamps, the driver
+# passes the text as given. One or two digits, no leading zero.
+MATCH_OPTIONS = (("match_wait_ms", "rpo_match_wait_ms", 16, "0 to 16"), ("match_repeats", "rpo_match_repeats", 4, "0 to 4"),
+                 ("match_scope", "rpo_match_scope", 1, "0 or 1"))
+MATCH_VALUE_RE = r"0|[1-9][0-9]?"
+# --freeze-2 AT_S,FOR_S: two whole or decimal numbers of seconds; FOR_S above 0 and at most FREEZE_FOR_MAX.
+FREEZE_RE = r"([0-9]+(?:\.[0-9]+)?),([0-9]+(?:\.[0-9]+)?)"
+FREEZE_FOR_MAX = 30.0
+
+
+def sim_ok(value):
+    """Whether the game takes `value` as DOA4_RPO_SIM (SimText's rule)."""
+    m = re.fullmatch(SIM_RE, value)
+    return bool(m) and all(int(x) <= top for x, top in zip(m.groups(), SIM_MAX))
+
+
+def match_args(a):
+    """The game arguments of the match options given (MATCH_OPTIONS' order); [] for none."""
+    return [f"--{cvar}={getattr(a, opt)}" for opt, cvar, _, _ in MATCH_OPTIONS if getattr(a, opt, None) is not None]
+
+
+def freeze_times(value):
+    """(AT_S, FOR_S) of a --freeze-2 value, or None when it is not one (FOR_S above 0 and at most FREEZE_FOR_MAX)."""
+    m = re.fullmatch(FREEZE_RE, value)
+    if not m:
+        return None
+    at_s, for_s = float(m.group(1)), float(m.group(2))
+    return (at_s, for_s) if 0 < for_s <= FREEZE_FOR_MAX else None
+
+
 VERBS = ("pad", "wait", "shot", "frames", "quit")
 START_SCRIPT = "connect 0 1\n"  # the copy's start script: user 0 connected, no input (the scenario's pad lines follow)
 SEED = "7"
@@ -163,8 +206,9 @@ SWITCH_PROBLEMS = ("[doa4][RP] switch refused: ", "[doa4][RP] live_calls.log not
 # otherwise keeps from the copies), these settings when set (src/retail/rp_switch.h); no DOA4_RP_INDEX, _NAME or _DIR.
 # M1 B3 Task 7 (R349): also the board test switch DOA4_RPO_BOARD_TEST (src/retail/rp_live.cpp Install reads it from the
 # environment under DOA4_RP=online, R334; rpo_live.h SetBoardTest). Under --server-run-dir none of these is passed.
+# MW plan Task 6: also the network simulator's two (--sim-N and --sim-seed override them, and work under --server-run-dir).
 RPO_PASS = ("DOA4_RPO_SERVER", "DOA4_RPO_KEY", "DOA4_RPO_UDP_PORT", "DOA4_RPO_ALLOW_PRIVATE", "DOA4_RPO_BLOCK_DIRECT",
-            "DOA4_RPO_BOARD_TEST")
+            "DOA4_RPO_BOARD_TEST", "DOA4_RPO_SIM", "DOA4_RPO_SIM_SEED")
 # The mode line, printed once live_calls.log is open: "[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered" or
 # "[doa4][RP] DOA4_RP=on: copy <i> name <NAME> dir <dir> ping <ms> poke <frame|none> stats <keep|empty> answers <file|none>".
 MODE_PREFIX = "[doa4][RP] DOA4_RP="
@@ -203,7 +247,7 @@ SERVER_TOOL = os.path.join(HERE, "rpo_server.py")
 # The build id the local server serves when --server-build is not given: the default and test builds' kBuildId
 # (src/retail/rpo_config.h, ledger R60). The release build's kBuildId is DOA4_NETPLAY_VERSION (release plan Task 1):
 # a pair of a release-option exe passes --server-build <that version> (release plan Task 2).
-SERVER_BUILD = "m1-dev"
+SERVER_BUILD = "m1-dev2"
 SERVER_BUILD_RE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]*")  # --server-build: one argv value for rpo_server.py --build
 # room-cap trial (RC-0, ruling R1): --server-room-cap, the whole text, then 1..16 (server/internal/rooms/rooms.go:64 MaxCap;
 # tools/rpo_server.py refuses the same values)
@@ -950,7 +994,11 @@ def text_problems(a):
     Room-cap trial: --copies 2 or 3 (3 only with --rp online and --server-run-dir, never --solo); --mask-3, --delay-3 and
     --userdata-3 only with --copies 3 (the masks and delays with the -1/-2 forms' values); --block-direct-copy 3 only with
     --copies 3; --server-room-cap [1-9][0-9]? within 1..16, with --server-run-dir. The index and name rules stay on copies 1
-    and 2 (copy 3 has neither option)."""
+    and 2 (copy 3 has neither option).
+    Match wait (MW plan Task 6): --sim-1 / --sim-2 (sim_ok; --sim-2 not under --solo), --sim-seed (GAME_NUMBER), the three
+    match options (MATCH_OPTIONS) and --freeze-2 (freeze_times; not under --solo; FOR_S below --take-timeout and
+    --stall-timeout, so that a frozen copy is no untaken request and no stall), all with --rp online only; one problem
+    per option: the --rp rule first, then whether the copy runs, then the value."""
     p = []
     copies = (1,) if a.solo else (1, 2)  # (the copies the index and name rules cover: never copy 3)
     running = run_copies(a)  # (the copies the mask, delay and cvar rules cover)
@@ -1108,6 +1156,51 @@ def text_problems(a):
             if not re.fullmatch(CVAR_RE, value):
                 p.append(f"--cvar-{n} {value!r} is not NAME=VALUE (NAME doa4_ then lower-case letters, digits, _; VALUE "
                          "letters, digits, _ . - only, no spaces)")
+    return p + match_problems(a, running)
+
+
+def match_problems(a, running):
+    """The text rules of the match-wait options (text_problems' docstring); `running`: the copies that run."""
+    p = []
+    online = a.rp == "online"
+    for n in (1, 2):
+        value = getattr(a, f"sim_{n}", None)
+        if value is None:
+            continue
+        if not online:
+            p.append(f"--sim-{n} works only with --rp online")
+        elif n not in running:
+            p.append(f"--sim-{n}: copy {n} does not run under --solo")
+        elif not sim_ok(value):
+            p.append(f"--sim-{n} {value!r} is not delay_ms,jitter_ms,loss_pct (delay and jitter 0-10000, loss 0-100)")
+    seed = getattr(a, "sim_seed", None)
+    if seed is not None:
+        if not online:
+            p.append("--sim-seed works only with --rp online")
+        elif not re.fullmatch(GAME_NUMBER, seed):
+            p.append(f"--sim-seed {seed!r} is not a number (0-999999999)")
+    for opt, _, top, text in MATCH_OPTIONS:
+        value = getattr(a, opt, None)
+        if value is None:
+            continue
+        name = "--" + opt.replace("_", "-")
+        if not online:
+            p.append(f"{name} works only with --rp online")
+        elif not (re.fullmatch(MATCH_VALUE_RE, value) and int(value) <= top):
+            p.append(f"{name} {value!r} is not {text}")
+    freeze = getattr(a, "freeze_2", None)
+    if freeze is not None:
+        times = freeze_times(freeze)
+        if not online:
+            p.append("--freeze-2 works only with --rp online")
+        elif 2 not in running:
+            p.append("--freeze-2: copy 2 does not run under --solo")
+        elif times is None:
+            p.append(f"--freeze-2 {freeze!r} is not AT_S,FOR_S (seconds; FOR_S above 0 and at most 30)")
+        else:  # (E6: a request handed over during the freeze waits for the resume; frames do not move meanwhile)
+            for opt, limit in (("--take-timeout", a.take_timeout), ("--stall-timeout", a.stall_timeout)):
+                if not times[1] < limit:
+                    p.append(f"--freeze-2: FOR_S {times[1]:g} is not below {opt} {limit:g}")
     return p
 
 
@@ -1353,6 +1446,99 @@ def end_copy(popen):
     cannot be another one that reused the pid). The copy's own children are members of the driver's job and are ended as
     such (OwnJob.end_member); nothing is ended by parent pid."""
     popen.kill()
+
+
+def suspend_copy(popen):
+    """Suspends a copy through the process handle the driver holds; NtSuspendProcess' NTSTATUS (0 is success)."""
+    return ctypes.windll.ntdll.NtSuspendProcess(ctypes.c_void_p(int(popen._handle)))
+
+
+def resume_copy(popen):
+    """Resumes a copy through the process handle the driver holds; NtResumeProcess' NTSTATUS (0 is success)."""
+    return ctypes.windll.ntdll.NtResumeProcess(ctypes.c_void_p(int(popen._handle)))
+
+
+class Freeze:
+    """--freeze-2 AT_S,FOR_S (MW plan Task 6): suspends `copy` (copy 2) AT_S seconds after the driver read the first line of
+    its out/rp_fight_hash.txt that starts with "h " (the game makes that file at its first line), and resumes it FOR_S
+    seconds after the suspend took effect. step() is called by every Run.tick, so both moments are met within one poll
+    (POLL) at best; text() names the measured times. Only through the held handle (suspend_copy, resume_copy), never by a
+    name or a pid.
+    States: waiting (no h line yet), armed, suspending (set BEFORE the suspend call, so that an interrupt between the two
+    still resumes the copy at the end), suspended, unresumed (the resume call failed: tried again at the end), done (the
+    only completed one), ended (the copy ended by itself before the suspend, or while suspended), early (resumed by the
+    ending), refused (the suspend call failed)."""
+
+    def __init__(self, copy, at_s, for_s, problem):
+        self.copy = copy
+        self.at_s, self.for_s = at_s, for_s
+        self.problem = problem  # Run.problem
+        self.state = "waiting"
+        self.pos = 0  # the byte position of this scan (read_lines; a file that became shorter starts again)
+        self.first = None  # when the first h line was read (time.monotonic)
+        self.suspended_at = self.resumed_at = None
+        self.refused_code = None
+
+    def started(self):
+        """Whether the copy's fight-hash file shows its first h line, in the lines from where the last look ended."""
+        for pos, text in read_lines(os.path.join(self.copy.out, "rp_fight_hash.txt"), self.pos):
+            self.pos = pos
+            if text.startswith("h "):
+                return True
+        return False
+
+    def step(self):
+        """One poll. StepFailure when the suspend call fails; a resume call that fails is a problem line."""
+        if self.state == "waiting" and self.started():
+            self.first, self.state = time.monotonic(), "armed"
+        if self.state == "armed" and time.monotonic() >= self.first + self.at_s:
+            if self.copy.popen is None or self.copy.exit is not None:
+                self.state = "ended"
+                return
+            self.suspended_at, self.state = time.monotonic(), "suspending"
+            code = suspend_copy(self.copy.popen)
+            if code != 0:
+                self.refused_code = code & 0xFFFFFFFF
+                self.state = "refused"
+                raise StepFailure(f"--freeze-2: copy {self.copy.n} could not be suspended (NtSuspendProcess {self.refused_code:#x})")
+            self.suspended_at, self.state = time.monotonic(), "suspended"
+        if self.state == "suspended":
+            if self.copy.exit is not None:
+                self.state = "ended"
+            elif time.monotonic() >= self.suspended_at + self.for_s:
+                self.resume("done")
+
+    def resume(self, then):
+        code = resume_copy(self.copy.popen)
+        self.resumed_at = time.monotonic()
+        self.state = then if code == 0 else "unresumed"
+        if code != 0:
+            self.problem("failed", f"--freeze-2: copy {self.copy.n} could not be resumed (NtResumeProcess {code & 0xFFFFFFFF:#x})")
+
+    def resume_for_end(self):
+        """end_all, before any copy is ended: a copy that is (or may be) still suspended is resumed first."""
+        if self.state in ("suspending", "suspended", "unresumed"):
+            if self.copy.popen.poll() is not None:
+                self.state = "ended"
+            else:
+                self.resume("early")
+
+    def text(self):
+        """What the verdict file says of the freeze, after 'freeze copy 2: '; completed only in the state done."""
+        if self.state == "done":
+            return (f"suspended {self.suspended_at - self.first:.1f} s after the first fight-hash line, resumed "
+                    f"{self.resumed_at - self.suspended_at:.1f} s later")
+        if self.state == "waiting":
+            return "not reached (no fight-hash line)"
+        if self.state == "armed":
+            return f"the run ended before {self.at_s:g} s after the first fight-hash line"
+        if self.state == "ended":
+            return f"copy {self.copy.n} had already ended"
+        if self.state == "refused":
+            return f"not suspended (NtSuspendProcess {self.refused_code:#x})"
+        if self.state == "early":
+            return f"ended while suspended, resumed early after {self.resumed_at - self.suspended_at:.1f} s"
+        return "ended while suspended, not resumed"
 
 
 class BasicLimits(ctypes.Structure):  # JOBOBJECT_BASIC_LIMIT_INFORMATION
@@ -1738,6 +1924,8 @@ class Run:
         self.server_counts_line = None
         self.server_log_line = None
         self.server_room_cap = getattr(a, "server_room_cap", None)  # room-cap trial (I2): the start's --room-cap, else None
+        freeze = getattr(a, "freeze_2", None)  # MW plan Task 6 (text_problems took the value, so copy 2 runs)
+        self.freeze = Freeze(self.by_number(2), *freeze_times(freeze), self.problem) if freeze is not None else None
 
     def problem(self, kind, text):
         self.problems.append((kind, text))
@@ -1769,6 +1957,8 @@ class Run:
             c.exit = code
             if not c.quit_handed:
                 raise StepFailure(f"copy {c.n} ended (exit {code}) before a quit step reached it")
+        if self.freeze is not None:
+            self.freeze.step()
         sleep(POLL)
 
     def prepare(self):
@@ -1799,6 +1989,11 @@ class Run:
                 for k in RPO_PASS:
                     if os.environ.get(k):
                         env[k] = os.environ[k]
+            # MW plan Task 6: explicit options, so in both branches above (with the local server too), over the caller's
+            if getattr(a, f"sim_{c.n}", None) is not None:
+                env["DOA4_RPO_SIM"] = getattr(a, f"sim_{c.n}")
+            if getattr(a, "sim_seed", None) is not None:
+                env["DOA4_RPO_SIM_SEED"] = a.sim_seed
         elif a.rp:
             env.update(DOA4_RP=a.rp, DOA4_RP_INDEX=str(c.index), DOA4_RP_NAME=c.name, DOA4_RP_DIR=self.meet)
             if a.ping is not None:
@@ -1828,7 +2023,8 @@ class Run:
                 f"--log_file={os.path.join(c.run, GAME_LOG)}", "--audio_mute=true", LOG_LIMIT_ARG,
                 f"--cache_path={self.a.cache}"]
         args += delay_args(getattr(self.a, f"delay_{c.n}", None))  # F1: before --xma_trace=true, which stays last
-        args += cvar_args(getattr(self.a, f"cvar_{c.n}", None))  # Unlock parity Task 2b: after the delay arguments
+        args += match_args(self.a)  # MW plan Task 6: right after the delay arguments
+        args += cvar_args(getattr(self.a, f"cvar_{c.n}", None))  # Unlock parity Task 2b: after the delay and match arguments
         if getattr(self.a, "xma_trace", False):
             args.append(XMA_TRACE_ARG)
         with open(os.path.join(c.run, "command.txt"), "w", encoding="utf-8") as f:
@@ -1890,7 +2086,7 @@ class Run:
         return code, lines
 
     def start_server(self):
-        """R178: `start --run-dir D --build m1-dev [--debug-delay-ms N]` (--build is --server-build's ID when given,
+        """R178: `start --run-dir D --build m1-dev2 [--debug-delay-ms N]` (--build is --server-build's ID when given,
         release plan Task 2), after every refusal and before the first launch. A
         start that exits non-zero, or after which D/server.pub is not 64 hex digits or D/server.pid holds no pid, refuses the
         run (Refusal: no copy starts) naming the cause and the tool's last line, after running the stop when D/server.pid
@@ -2172,6 +2368,11 @@ class Run:
         it raises) becomes a problem line "ending the copies: ..."."""
         def failed(what, e):
             self.problem("failed", f"ending the copies: {what} ({''.join(traceback.format_exception_only(e)).strip()})")
+        if self.freeze is not None:  # MW plan Task 6: a suspended copy 2 is resumed before any copy is ended
+            try:
+                self.freeze.resume_for_end()
+            except Exception as e:
+                failed("the frozen copy 2 could not be resumed", e)
         for c in self.copies:
             try:
                 if c.popen is not None and c.popen.poll() is None:
@@ -2410,6 +2611,12 @@ class Run:
             except (Exception, KeyboardInterrupt) as e:
                 copy_lines.append(f"copy {c.n}: not judged (driver error; see the problems)")
                 self.phase_error(f"judging copy {c.n}", e)
+            if self.freeze is not None and c.n == 2:
+                copy_lines.append(f"freeze copy 2: {self.freeze.text()}")
+        # MW plan Task 6: a run whose freeze did not happen must not read as ok; only when nothing else is wrong (decide
+        # ranks "not judged" above "failed", and a crash must stay the first line)
+        if self.freeze is not None and self.freeze.state != "done" and not self.problems:
+            self.problem("not judged", f"--freeze-2 not completed: {self.freeze.text()}")
         try:
             build = build_line(self.a.exe)
         except Exception as e:  # (the build line is never a failure: it says what happened)
@@ -2530,6 +2737,17 @@ def build_parser():
     ap.add_argument("--cvar-3", action="append", metavar="NAME=VALUE", help="a cvar for copy 3 (as --cvar-1; --copies 3)")
     ap.add_argument("--ulp-probe", action="store_true",
                     help="unlock parity: DOA4_ULP_PROBE=1 for every copy that runs (its probe lines in game.log)")
+    ap.add_argument("--sim-1", help="match wait: copy 1's DOA4_RPO_SIM, delay_ms,jitter_ms,loss_pct (delay and jitter 0-10000, "
+                                    "loss 0-100; --rp online; a release exe ignores it)")
+    ap.add_argument("--sim-2", help="copy 2's DOA4_RPO_SIM (as --sim-1)")
+    ap.add_argument("--sim-seed", help="every copy's DOA4_RPO_SIM_SEED (0 to 999999999, no leading zero; --rp online)")
+    ap.add_argument("--match-wait-ms", help="--rpo_match_wait_ms=N for every copy (0 to 16; --rp online)")
+    ap.add_argument("--match-repeats", help="--rpo_match_repeats=N for every copy (0 to 4; --rp online)")
+    ap.add_argument("--match-scope", help="--rpo_match_scope=N for every copy (0 or 1; --rp online)")
+    ap.add_argument("--freeze-2",
+                    help="AT_S,FOR_S: suspend copy 2's process AT_S seconds after the first line of its fight-hash file and "
+                         "resume it FOR_S seconds later (seconds; FOR_S above 0, at most 30 and below --take-timeout and "
+                         "--stall-timeout; --rp online); a freeze that does not complete makes the run not judged")
     ap.add_argument("--extras-request", action="store_true",
                     help=f"real online Task 21: every copy gets DOA4_EXTRAS_REQUEST=<its run folder>\\{EXTRAS_REQUEST_FILE} "
                          "(never created), so a record copy takes the offline costume path; no request is made")
