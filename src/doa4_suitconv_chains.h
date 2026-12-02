@@ -47,6 +47,28 @@ namespace doa4::suitconv::chains {
 // --chain-rest-pull 0 0.10 -0.02 (flags.tsv, vco_cs_i; argparse type=float of each word): the fix table's chain_rest_pull.
 inline constexpr core::Vec3 kRestPull{0.0, 0.10, -0.02};
 
+// _jac(f, p, e=0.01) (chain_port.py:235-237; hair_port.py:62-64 is the same central difference, X040 Task 8, census row
+// 18): column i = (f(p + e*eye[i]) - f(p - e*eye[i])) / (2*e); the +/- reaches every coordinate (p[j] + 0.0 turns a -0.0
+// into +0.0, p[j] - 0.0 keeps it). J[row][col]. One definition for both rules (a template so rule H3's tests can pass a
+// synthetic map); f is any callable Vec3 -> Vec3 (core::RetargetMap in production). Instantiated in converter sources only,
+// which include doa4_suitconv_fp.h first.
+template <class F>
+std::array<core::Vec3, 3> Jac(const F& f, const core::Vec3& p) {
+  const double e = 0.01;
+  std::array<core::Vec3, 3> J{};
+  for (int i = 0; i < 3; ++i) {
+    core::Vec3 a, b;
+    for (int j = 0; j < 3; ++j) {
+      const double ej = e * (i == j ? 1.0 : 0.0);
+      a[j] = p[j] + ej;
+      b[j] = p[j] - ej;
+    }
+    const core::Vec3 fa = f(a), fb = f(b);
+    for (int r = 0; r < 3; ++r) J[r][i] = (fa[r] - fb[r]) / (2 * e);
+  }
+  return J;
+}
+
 // One kind-1 chain of the DOAX2 .cat (read_doax2's dict), plus what prep adds to it.
 struct Chain {
   std::vector<uint8_t> rec;                                // the 0x68 record bytes

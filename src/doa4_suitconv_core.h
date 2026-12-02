@@ -25,6 +25,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -355,6 +356,11 @@ std::vector<std::array<uint16_t, 3>> StripTris(std::span<const uint16_t> idx);
 
 // The ROLE table's channel codes, sorted (the assert after build_skeleton).
 std::vector<int64_t> RoleCodesSorted();
+// X040 Task 8 (ruling X040-R49): read-only views of two convert.py tables for rule H3 (doa4_suitconv_hair.h). RoleTable is
+// ROLE (body id -> channel code) as a sorted std::map, not in Python's insertion order; ChannelAliasTable is CHANNEL_ALIAS
+// in sorted(items()) order (code -> alternates). The tables themselves are unchanged.
+const std::map<int64_t, int64_t>& RoleTable();
+const std::vector<std::pair<int64_t, std::vector<int64_t>>>& ChannelAliasTable();
 // The DOAX2 alternate-foot objects (DROP_OBJECTS_BODY).
 const std::set<int64_t>& DropObjectsBody();
 // u32(d, o) of a mesh record.

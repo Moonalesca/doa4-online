@@ -625,13 +625,41 @@ void RunConvert(Job& job) {
   }
   if (job.level >= Level::kM1 && gr.hair_spares) {
     stage("spares");  // line 1535: cloth_blob = with_spares(cloth_blob, ref.cat, report)
-    cloth = catx::WithSpares(cloth ? &*cloth : nullptr, Need(in.ref_cat, "reference .cat"));
+    // X040 Task 8, rule H3 (convert.py:1905-1925, `if a.port_hair_shapes:` inside `if a.hair_spares:`): only at kX040 on
+    // the fix table's hair_shapes suits (the 4 Lei suits). node_of and its chest-node assert come first, as in Python
+    // (before with_spares, so they hold even when the reference has no spares); then hair::RebuildSpares runs as
+    // with_spares' transform on the reference's SPARE_CHUNK, before the cloth is attached. A refusal fails the suit here,
+    // at stage "spares". With a trace on, "B spares" stays the untransformed result (so m1's lines are a prefix through
+    // it) and one "B hair_spares" line carries the cloth after H3, when the transform ran.
+    catx::SpareTransform h3;
+    int h3_calls = 0;
+    if (xfix && xfix->hair_shapes) {
+      hair::Context hctx;
+      hctx.node_of = hair::NodeOf(c::RoleTable());
+      hctx.map_of = [&maps](int64_t did) {
+        const c::RetargetMap& m = maps.At(did);
+        return hair::RetargetFn([&m](const c::Vec3& p) { return m(p); });
+      };
+      hctx.joint = [&body](int64_t did) { return body.joint.At(did); };
+      hctx.o4_of = [&](int64_t bone) { return bo.bind4.At(hair::O4Channel(chan2id, bone)); };
+      if (!in.hair_x2_cat) throw ConvertError("input missing: the hair shapes' DOAX2 head .cat (SuitInputs::hair_x2_cat)");
+      const std::span<const uint8_t> x2 = Need(in.hair_x2_cat, "hair shapes DOAX2 head .cat");
+      h3 = [x2, hctx = std::move(hctx), &h3_calls](std::span<const uint8_t> spare) {
+        ++h3_calls;
+        return hair::RebuildSpares(spare, x2, hair::kVleAAPrefix, hctx);
+      };
+    }
+    std::optional<std::vector<uint8_t>> raw;  // the trace's "B spares" bytes when H3 is on
+    if (h3 && tr.on()) raw = catx::WithSpares(cloth ? &*cloth : nullptr, Need(in.ref_cat, "reference .cat"));
+    cloth = catx::WithSpares(cloth ? &*cloth : nullptr, Need(in.ref_cat, "reference .cat"), h3 ? &h3 : nullptr);
     if (tr.on()) {
-      if (!cloth) {
+      const std::optional<std::vector<uint8_t>>& shown = h3 ? raw : cloth;
+      if (!shown) {
         tr.K("spares", "none");
       } else {
-        tr.B("spares", *cloth);
+        tr.B("spares", *shown);
       }
+      if (h3_calls && cloth) tr.B("hair_spares", *cloth);
     }
   }
 
@@ -671,10 +699,10 @@ void RunConvert(Job& job) {
   out.cat = catx::Attach(base, mpv ? &*mpv : nullptr, cloth ? &*cloth : nullptr, hand_donor ? &hand_donor->Cat() : nullptr,
                           head_sec);
   tr.B("cat", out.cat);
-  if (job.level == Level::kX040) {  // the 0.4.0 fixes, per the suit's row (Tasks 7-8 fill the other passes; the W
-    const SuitFix& fix = FixFor(sr);  // sleeve, tuck and fade run mid-pipeline above, at w2 / hands_prep / hands_build;
-    // the neck cover at neck_copy / neck_cover, X040 Task 6; the chains at chains, X040 Task 7a)
-    hair::Pass(fix, out.tpr, out.cat);
+  if (job.level == Level::kX040) {  // the 0.4.0 fixes, per the suit's row: every other pass runs mid-pipeline above (the
+    const SuitFix& fix = FixFor(sr);  // W sleeve, tuck and fade at w2 / hands_prep / hands_build, Task 4; the neck cover at
+    // neck_copy / neck_cover, Task 6; the chains at chains, Tasks 7a / 7b; rule H2 at head_fit, Task 7b; rule H3 (hair
+    // shapes) inside stage "spares", Task 8)
     // T1 wrist twist, every suit, LAST: the oracle applies fixes_w/wrist_twist_w.patch after every other flag
     // (oracle_040/REPORT.md:9, "<flags> + T1"). An untraced step: a refusal fails the suit at stage "t1" (the job skips
     // it). The two B lines after the passes let a trace see them (m1's lines are a prefix of kX040's).
@@ -771,6 +799,14 @@ SuitInputs ReadSuitInputs(InputSet& set, const SuitRecipe& suit, const GirlRecip
       throw ConvertError("FixGameEntries(): the head fit's DOA4 head entry is not chrthree 104 / 152");
     in.head_fit_doax2_tpr = set.Read(d);
     in.head_fit_doa4_tpr = set.Read(g);
+  }
+  // X040 Task 8: rule H3's DOAX2 head .cat (--port-hair-shapes unpacked/chr/00053_vleAA.cat), only for a hair_shapes suit
+  if (FixFor(suit).hair_shapes) {
+    const auto de = FixDiscEntries();
+    const EntryRef& d = de[2];
+    if (d.arc != ArcId::kChr || d.index != 53u)
+      throw ConvertError("FixDiscEntries(): the hair shapes' DOAX2 cat entry is not chr 53");
+    in.hair_x2_cat = set.Read(d);
   }
   return in;
 }

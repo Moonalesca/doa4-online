@@ -245,6 +245,10 @@ bool IsFloatType(std::string_view nm) {
 
 }  // namespace
 
+// X040 Task 8 (ruling X040-R49): read-only accessors for rule H3; see core.h.
+const std::map<int64_t, int64_t>& RoleTable() { return Role(); }
+const std::vector<std::pair<int64_t, std::vector<int64_t>>>& ChannelAliasTable() { return kChannelAlias; }
+
 // ------------------------------------------------------------------ Model (line 98)
 int64_t Model::ParentId(int64_t nid) const {
   const int64_t p = Hie(id2node.At(nid)).parent;

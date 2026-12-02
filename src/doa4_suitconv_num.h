@@ -162,15 +162,16 @@ double NpDotFused(const double* x, const double* y, size_t n);
 // sites, where the plain sum misses 128 to 2794 per 15,000.
 double MathDist3(const std::array<double, 3>& p, const std::array<double, 3>& q);
 
-// X040 (ledger X040-R21a): the primitives the 0.4.0 fixes add, declared with STUB bodies until the task that needs each
-// one ports it (numpy 1.26.3, interpreter E, X040-R13). Until then: a double result is NaN, a vector result is empty, an
-// index result is SIZE_MAX. hypot is written inline as std::sqrt(x*x + y*y) and arctan2 is Atan2 above, so neither is here.
+// X040 (ledger X040-R21a): the primitives the 0.4.0 fixes add (numpy 1.26.3, interpreter E, X040-R13). Task 2 declared
+// them with stub bodies; each porting task replaced its stub (Task 6 Sin, Cos, NpInterp, NpArange; Task 7a
+// NpRoundDecimals; Task 8 NpArgmax): no stub is left. hypot is written inline as std::sqrt(x*x + y*y) and arctan2 is Atan2
+// above, so neither is here.
 double Sin(double x);                                 // np.sin
 double Cos(double x);                                 // np.cos
 std::vector<double> NpInterp(std::span<const double> x, std::span<const double> xp,
                              std::span<const double> fp);         // np.interp(x, xp, fp)
 std::vector<double> NpArange(double start, double stop, double step);  // np.arange(start, stop, step)
-size_t NpArgmax(std::span<const double> v);           // np.argmax of a 1-D array
+size_t NpArgmax(std::span<const double> v);           // np.argmax of a 1-D array (X040 Task 8: ported, no longer a stub)
 double NpRoundDecimals(double x, int decimals);       // np.round(x, decimals) (NpRound3 = decimals 3)
 
 }  // namespace doa4::suitconv::num

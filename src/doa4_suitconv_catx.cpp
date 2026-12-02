@@ -150,7 +150,8 @@ std::vector<uint8_t> Attach(std::span<const uint8_t> cat, const std::vector<uint
 }
 
 // ---------------------------------------------------------------- with_spares (physics_port.py 466-494)
-std::optional<std::vector<uint8_t>> WithSpares(const std::vector<uint8_t>* cloth, std::span<const uint8_t> ref_cat) {
+std::optional<std::vector<uint8_t>> WithSpares(const std::vector<uint8_t>* cloth, std::span<const uint8_t> ref_cat,
+                                               const SpareTransform* transform) {
   const be::Reader d(ref_cat);
   const int64_t mc = d.U32(0x14);
   const int64_t sp = mc ? static_cast<int64_t>(d.U32(mc + 0x20)) : 0;
@@ -182,7 +183,12 @@ std::optional<std::vector<uint8_t>> WithSpares(const std::vector<uint8_t>* cloth
   const size_t at = Al(out, 16);
   be::PackIntoU32(out, 0x20, at);
   const auto tail = d.From(static_cast<uint64_t>(s));
-  out.insert(out.end(), tail.begin(), tail.end());
+  if (transform && *transform) {  // spare = transform(bytes(d[s:])) if transform else d[s:]
+    const std::vector<uint8_t> spare = (*transform)(tail);
+    out.insert(out.end(), spare.begin(), spare.end());
+  } else {
+    out.insert(out.end(), tail.begin(), tail.end());
+  }
   return out;
 }
 

@@ -5,7 +5,7 @@
 // Groups: num_pins_match_python (bit equality per pin; where the pins name a plausible wrong implementation, NOT that
 // value either), exp_atan2_within_one_ulp, fp_env_guard_restores, run_under_convert_env, contraction_probe_unfused,
 // fused_dot (SoftFma and NpDotFused: Fraction-computed fma pins, the round-to-odd pins, np.linalg.norm pins),
-// x040_stubs (NpArgmax), X040 Task 6's x040_sin_cos (within 1 ulp), x040_interp, x040_arange.
+// X040 Task 8's x040_argmax (np.argmax pins), X040 Task 6's x040_sin_cos (within 1 ulp), x040_interp, x040_arange.
 // The runner also scans the converter objects (suitconv_fp_scan.py) and fails before this test runs on any hit.
 // Last line: "PASSED: N checks, 0 failures" or "FAILED: N checks, M failures".
 
@@ -406,13 +406,45 @@ static void EnvProbeBody(void* ctx) {
   if (p.throw_after) throw ConvertError("thrown inside RunUnderConvertEnv");
 }
 
-// X040 Task 2 (ledger X040-R21a): the primitives the 0.4.0 fixes add are stubs until their task ports them. These rows
-// fix today's stub value so the porting task sees its RED here first (then replaces each row with its pins). Task 6
-// ported Sin, Cos, NpInterp and NpArange (x040_sin_cos, x040_interp, x040_arange below), Task 7a NpRoundDecimals
-// (x040_round_decimals); NpArgmax (Task 8) stays a stub.
-static void X040Stubs() {
-  const double v[3] = {1.0, 3.0, 2.0};
-  Check(NpArgmax(std::span<const double>(v, 3)) == SIZE_MAX, "NpArgmax is the stub (SIZE_MAX)");
+// X040 Task 2 (ledger X040-R21a) landed the 0.4.0 primitives as stubs; each porting task replaced its stub row with pins:
+// Task 6 Sin, Cos, NpInterp and NpArange (x040_sin_cos, x040_interp, x040_arange), Task 7a NpRoundDecimals
+// (x040_round_decimals), Task 8 NpArgmax (x040_argmax, here). No stub is left.
+// x040_argmax (X040 Task 8, audit task-8-s5-audit.md item 4): np.argmax of float64 arrays under numpy 1.26.3: the first
+// index of the maximum (ties of 2 and 3, -0.0 / +0.0 equal), the first NaN's index when there is one (NaN before a larger
+// value, two NaNs, NaN last), max first / last / all equal / one value. Pins from interpreter E (numpy 1.26.3, -I -B),
+// generator np_runs/x040/task8/gen_argmax_pins.py; a failure line prints the last-index answer beside the pin. An empty
+// array is numpy's ValueError: refused.
+// numpy 1.26.3 under E (Python 3.12.1), gen_argmax_pins.py
+struct ArgmaxPin { const char* name; std::vector<uint64_t> v; size_t want; };
+static const ArgmaxPin kArgmaxPins[] = {
+    {"tie2", {0x3ff0000000000000ull, 0x4008000000000000ull, 0x4008000000000000ull, 0x4000000000000000ull}, 1},
+    {"tie3", {0x3fc0000000000000ull, 0x3fc0000000000000ull, 0x3fc0000000000000ull}, 0},
+    {"last_max", {0x3ff0000000000000ull, 0x4000000000000000ull, 0x4014000000000000ull}, 2},
+    {"first_max", {0x4022000000000000ull, 0x4000000000000000ull, 0x4014000000000000ull}, 0},
+    {"all_equal", {0x3fe0000000000000ull, 0x3fe0000000000000ull, 0x3fe0000000000000ull, 0x3fe0000000000000ull}, 0},
+    {"neg_zero_first", {0x8000000000000000ull, 0x0000000000000000ull, 0xbff0000000000000ull}, 0},
+    {"pos_zero_first", {0x0000000000000000ull, 0x8000000000000000ull, 0xbff0000000000000ull}, 0},
+    {"nan_before_larger", {0x3ff0000000000000ull, 0x7ff8000000000000ull, 0x401c000000000000ull}, 1},
+    {"two_nans", {0x7ff8000000000000ull, 0x4000000000000000ull, 0x7ff8000000000000ull}, 0},
+    {"nan_last", {0x3ff0000000000000ull, 0x4000000000000000ull, 0x7ff8000000000000ull}, 2},
+    {"single", {0xc008000000000000ull}, 0},
+};
+static void X040Argmax() {
+  for (size_t i = 0; i < std::size(kArgmaxPins); ++i) {
+    const ArgmaxPin& p = kArgmaxPins[i];
+    std::vector<double> v;
+    for (uint64_t b : p.v) v.push_back(D(b));
+    Pin("NpArgmax", i, [&] {
+      const size_t got = NpArgmax(std::span<const double>(v));
+      size_t last = 0;  // the likeliest wrong port: the LAST index of the maximum (a >= scan), NaN ignored
+      for (size_t k = 1; k < v.size(); ++k)
+        if (v[k] >= v[last]) last = k;
+      Check(got == p.want, "NpArgmax %s: got %zu, want %zu (np.argmax; the last-index scan gives %zu)", p.name, got, p.want,
+            last);
+    });
+  }
+  CheckThrows([] { (void)NpArgmax(std::span<const double>()); }, "ValueError: attempt to get argmax of an empty sequence",
+              "NpArgmax of an empty array");
 }
 
 // X040 Task 7a: NpRoundDecimals bit-exact against np.round(x, decimals) on float64 arrays, signed zeros, inf, NaN and the
@@ -731,7 +763,7 @@ int main() {
   }
   Group("fp_env_guard_restores", FpEnvGuardRestores);
   Group("run_under_convert_env", RunUnderConvertEnvCheck);
-  Group("x040_stubs", X040Stubs);
+  Group("x040_argmax", X040Argmax);
   Group("x040_sin_cos", X040SinCos);
   Group("x040_interp", X040Interp);
   Group("x040_arange", X040Arange);

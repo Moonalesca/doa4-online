@@ -1250,7 +1250,23 @@ std::vector<double> NpArange(double start, double stop, double step) {
   return v;
 }
 
-size_t NpArgmax(std::span<const double>) { return SIZE_MAX; }
+// X040 Task 8: np.argmax of a 1-D float64 array, numpy 1.26.3 (pinned under E, x040_argmax): the
+// first index of the maximum (`if (!(v[i] <= mp))` keeps the earlier of equal values, -0.0 == +0.0), and the first NaN's
+// index when there is one (a NaN fails `<=`, then stops the scan). An empty array is numpy's ValueError.
+size_t NpArgmax(std::span<const double> v) {
+  if (v.empty()) throw ConvertError("ValueError: attempt to get argmax of an empty sequence");
+  size_t best = 0;
+  double mp = v[0];
+  if (std::isnan(mp)) return 0;
+  for (size_t i = 1; i < v.size(); ++i) {
+    if (!(v[i] <= mp)) {  // a larger value or a NaN
+      mp = v[i];
+      best = i;
+      if (std::isnan(mp)) break;
+    }
+  }
+  return best;
+}
 // X040 Task 7a: np.round(x, decimals) on a float64 array, numpy 1.26.3 PyArray_Round (numpy/core/src/multiarray/
 // calculation.c): decimals >= 0 gives rint(x * f) / f, decimals < 0 gives rint(x / f) * f, with f = power_of_ten(|d|)
 // (1e0..1e8 from its table, above that 1e9 times 10 per step). np.rint rounds half to even and keeps the sign of a zero

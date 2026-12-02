@@ -129,23 +129,7 @@ void Translation(const c::Part& p) {
     c::Fail("AssertionError: ('rule T1: the accessory moved by more than a translation', " + c::ReprD(spread) + ")");
 }
 
-// _jac(f, p, e=0.01) (:235-237): column i = (f(p + e*eye[i]) - f(p - e*eye[i])) / (2*e); the +/- reaches every
-// coordinate (p[j] + 0.0 turns a -0.0 into +0.0, p[j] - 0.0 keeps it). J[row][col].
-std::array<Vec3, 3> Jac(const c::RetargetMap& f, const Vec3& p) {
-  const double e = 0.01;
-  std::array<Vec3, 3> J{};
-  for (int i = 0; i < 3; ++i) {
-    Vec3 a, b;
-    for (int j = 0; j < 3; ++j) {
-      const double ej = e * (i == j ? 1.0 : 0.0);
-      a[j] = p[j] + ej;
-      b[j] = p[j] - ej;
-    }
-    const Vec3 fa = f(a), fb = f(b);
-    for (int r = 0; r < 3; ++r) J[r][i] = (fa[r] - fb[r]) / (2 * e);
-  }
-  return J;
-}
+// _jac (:235-237) is chains::Jac in doa4_suitconv_chains.h (X040 Task 8: shared with rule H3, one definition).
 
 // _cap_point(k, axial, a1, a2) (:252-255)
 Vec3 CapPoint(int64_t k, double axial, double a1, double a2) {
