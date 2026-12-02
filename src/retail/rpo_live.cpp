@@ -166,6 +166,13 @@ std::atomic<const uint8_t*> g_match_block{nullptr};
 std::atomic<uint32_t> g_nonmember_inputs{0};
 std::atomic<bool> g_match_guard_on{false};
 
+// Match-wait Task 8b: the test switch DOA4_RPO_SIM_DROP_END_ACKS (rp_switch.h) as an online start stored it, and its
+// dropper, under its own mutex: a leaf, taken by LivePort::Send (any guest thread) with no other lock held, and nothing
+// but the dropper is called under it
+std::atomic<bool> g_sim_drop_end_acks{false};
+std::mutex g_end_ack_mu;
+match::EndAckDropper g_end_ack_dropper;
+
 // Match-wait Task 8a (rpo_live.h InputsOnly): the match id of this thread's outermost InputsOnly, or none
 thread_local std::optional<uint64_t> t_inputs_only;
 
@@ -441,6 +448,7 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
       // reads it there), and K read through SetMatchRepeats' atomic at every send
       c.sim = sw.rpo_sim;
       c.sim_seed = sw.rpo_sim_seed;
+      g_sim_drop_end_acks.store(sw.rpo_sim_drop_end_acks, std::memory_order_relaxed);  // Task 8b, as the two above
       c.repeats = [] { return g_match_repeats.load(std::memory_order_relaxed); };
       if (!p.carrier) p.carrier = new Carrier;
       p.carrier->Start(c, log);
@@ -578,6 +586,11 @@ void ResetForTest() {
   g_match_block.store(nullptr);
   g_nonmember_inputs.store(0);
   g_match_guard_on.store(false);
+  g_sim_drop_end_acks.store(false);  // Task 8b
+  {
+    std::lock_guard<std::mutex> l(g_end_ack_mu);
+    g_end_ack_dropper = {};
+  }
   ResetRoomsForTest();
   ResetBoardsForTest();
 }
@@ -1602,9 +1615,22 @@ RoomCounters Counters() {
 }
 
 namespace {
+// Match-wait Task 8b, the test switch's drop: true = this datagram is lost (as if sent).
+bool SimDropsEndAck(std::span<const uint8_t> d) {
+  if (!g_sim_drop_end_acks.load(std::memory_order_relaxed)) return false;
+  const uint32_t now = Now();  // before the lock: Now takes the clock's own
+  {
+    std::lock_guard<std::mutex> l(g_end_ack_mu);
+    if (!g_end_ack_dropper.Drop(d, now)) return false;
+  }
+  Say({"test: end ack dropped"});
+  return true;
+}
+
 class LivePort final : public net::CarrierPort {
  public:
   bool Send(uint32_t to, std::span<const uint8_t> d) override {
+    if (SimDropsEndAck(d)) return true;
     Carrier* k = TheCarrier();
     return k != nullptr && k->SendFromGame(to, d);
   }

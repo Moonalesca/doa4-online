@@ -7437,7 +7437,7 @@ def test_rp_pair_ulp_probe(root):
 def rp_mw_ns(root, **over):
     """rp_ns for a two-copy --rp online run with the match-wait options (MW plan Task 6), each None unless given."""
     ns = dict(solo=False, rp="online", sim_1=None, sim_2=None, sim_seed=None, match_wait_ms=None, match_repeats=None,
-              match_scope=None, freeze_2=None)
+              match_scope=None, freeze_2=None, drop_end_acks=False)
     ns.update(over)
     return rp_ns(root, **ns)
 
@@ -7454,14 +7454,18 @@ def test_rp_pair_sim_args_reach_env(root):
     # swapped (the two values differ); the seed to one copy only; the option read only in one of the two branches of
     # env_for; the caller's value winning over the option; a copy without --sim-N given the other's value or an empty one;
     # the caller's simulator handed on under --server-run-dir; copy 3 given a simulator.
+    # Task 8b: --drop-end-acks gives every copy that runs DOA4_RPO_SIM_DROP_END_ACKS=1, by the same rules (the caller's 0
+    # tells the caller's value from the option's).
     caller = dict(DOA4_RPO_SIM="1,1,1", DOA4_RPO_SIM_SEED="5")
+    drop, kept = {"DOA4_RPO_SIM_DROP_END_ACKS": "1"}, {"DOA4_RPO_SIM_DROP_END_ACKS": "0"}
     base = {"DOA4_RP": "online"}
     for name, args, env, want_1, want_2 in (
             ("small", ("--sim-1", "30,0,10", "--sim-2", "40,5,0", "--sim-seed", "77"), caller,
              {"DOA4_RPO_SIM": "30,0,10", "DOA4_RPO_SIM_SEED": "77"}, {"DOA4_RPO_SIM": "40,5,0", "DOA4_RPO_SIM_SEED": "77"}),
             ("smpass", (), caller, caller, caller),
             ("sm2", ("--sim-2", "40,5,0"), {}, {}, {"DOA4_RPO_SIM": "40,5,0"}),
-            ("smmix", ("--sim-1", "30,0,10"), caller, {"DOA4_RPO_SIM": "30,0,10", "DOA4_RPO_SIM_SEED": "5"}, caller)):
+            ("smmix", ("--sim-1", "30,0,10"), caller, {"DOA4_RPO_SIM": "30,0,10", "DOA4_RPO_SIM_SEED": "5"}, caller),
+            ("smdrop", ("--drop-end-acks",), kept, drop, drop), ("smdcall", (), kept, kept, kept)):
         code, out, runs = rp_run(root, name, "both quit\n", "--rp", "online", *args, **env)
         v = rp_verdict(runs, name)
         check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair sim {name}: the run is ok: exit {code}\n{v}\n{out}")
@@ -7474,9 +7478,10 @@ def test_rp_pair_sim_args_reach_env(root):
     for name, args, sims in (
             ("smsrv", ("--sim-1", "30,0,10", "--sim-2", "40,5,0", "--sim-seed", "0", "--copies", "3"), ("30,0,10", "40,5,0", None)),
             ("smseed", ("--sim-seed", "999999999"), (None, None)),
+            ("smdsrv", ("--drop-end-acks", "--copies", "3"), (None, None, None)),
             ("smnone", (), (None, None))):
         (code, out, runs), d = rp_srv_run(root, name, "all quit\n", "--rp", "online", "--server-counts-wait", "10", *args,
-                                          server_dir=os.path.join(root, "np_runs", name), **caller)
+                                          server_dir=os.path.join(root, "np_runs", name), **caller, **kept)
         v = rp_verdict(runs, name)
         pub = rp_text(os.path.join(d, "server.pub")).strip()
         check(code == 0 and rp_first(v) == "verdict ok" and pub != "", f"rp_pair sim {name}: the run is ok: exit {code}\n{v}\n{out}")
@@ -7486,6 +7491,8 @@ def test_rp_pair_sim_args_reach_env(root):
                 want["DOA4_RPO_SIM"] = sim
             if "--sim-seed" in args:
                 want["DOA4_RPO_SIM_SEED"] = args[args.index("--sim-seed") + 1]
+            if "--drop-end-acks" in args:
+                want.update(drop)
             got = rp_rpo_env(runs, name, n)
             check(got == want, f"rp_pair sim {name}, local server: copy {n}'s DOA4_RP* values: {got}, want {want}")
 
@@ -7608,7 +7615,13 @@ def test_rp_pair_sim_and_match_refusals(root):
                   f"rp_pair match options: {flag(opt)} under --rp {rp}: {problems(rp=rp, **{opt: value})}")
         want = ([f"{flag(opt)}: copy 2 does not run under --solo"] if opt in ("sim_2", "freeze_2") else [])
         check(problems(solo=True, **{opt: value}) == want, f"rp_pair match options: {flag(opt)} under --solo: {problems(solo=True, **{opt: value})}")
-    check(problems(**ok) == [], f"rp_pair match options: all seven together pass: {problems(**ok)}")
+    for rp in (None, "log", "on"):  # Task 8b: the flag --drop-end-acks has the --rp rule only
+        check(problems(rp=rp, drop_end_acks=True) == ["--drop-end-acks works only with --rp online"],
+              f"rp_pair match options: --drop-end-acks under --rp {rp}: {problems(rp=rp, drop_end_acks=True)}")
+    check(problems(drop_end_acks=True) == [] and problems(drop_end_acks=True, solo=True) == [],
+          f"rp_pair match options: --drop-end-acks under --rp online, also with --solo: {problems(drop_end_acks=True, solo=True)}")
+    check(problems(drop_end_acks=True, **ok) == [],
+          f"rp_pair match options: all eight together pass: {problems(drop_end_acks=True, **ok)}")
     both = problems(sim_1="30,0,101", match_scope="2", freeze_2="1,31")
     check(both == [f"--sim-1 '30,0,101' {sim}", "--match-scope '2' is not 0 or 1", f"--freeze-2 '1,31' {frz}"],
           f"rp_pair match options: three bad options are three problems: {both}")
@@ -7636,7 +7649,8 @@ def test_rp_pair_sim_and_match_refusals(root):
             ("mr14", (*online, "--freeze-2", "1,31"), f"--freeze-2 '1,31' {frz}"),
             ("mr15", (*online, "--freeze-2", "1,5"), "--freeze-2: FOR_S 5 is not below --take-timeout 5"),
             ("mr16", (*online, "--solo", "--sim-2", "1,1,1"), "--sim-2: copy 2 does not run under --solo"),
-            ("mr17", (*online, "--solo", "--freeze-2", "1,1"), "--freeze-2: copy 2 does not run under --solo")):
+            ("mr17", (*online, "--solo", "--freeze-2", "1,1"), "--freeze-2: copy 2 does not run under --solo"),
+            ("mr18", ("--drop-end-acks",), "--drop-end-acks works only with --rp online")):
         code, out, made = rp_refused(root, name, "1 quit\n", *args)
         lines = out.splitlines()
         check(code == 2 and f"verdict refused: {want}" in lines and "nothing was created or started" in lines
@@ -7833,16 +7847,21 @@ def test_rp_pair_freeze(root):
         fz, problems = unit(0, -1073741790)
         fz.step()
         time.sleep(0.05)
-        fz.step()
-        fz.step()
-        before = (fz.state, list(problems))
+        raised = []
+        for _ in range(2):
+            try:
+                fz.step()
+            except mod.StepFailure as e:
+                raised.append(str(e))
+        before = (fz.state, raised, list(problems))
         mod.resume_copy = lambda p: 0
         fz.resume_for_end()
         return before, fz.state, problems
     got = rp_try(unresumed) if cls else "missing"
-    want = [("failed", "--freeze-2: copy 2 could not be resumed (NtResumeProcess 0xc0000022)")]
-    check(got == (("unresumed", want), "early", want),
-          f"rp_pair Freeze: a resume that fails is one problem, and the ending tries again: {got}")
+    why = "--freeze-2: copy 2 could not be resumed (NtResumeProcess 0xc0000022)"
+    want = [("failed", why)]
+    check(got == (("unresumed", [why], []), "early", []),
+          f"rp_pair Freeze: a resume that fails ends the step, with no problem of its own, and the ending tries again: {got}")
 
     def unresumed_for_good():
         put("h 1 10 x\n")

@@ -9,7 +9,7 @@ sessions, steps them through a scenario file by what each copy reports, ends eve
       [--block-direct-copy 1|2|3] [--server-build ID] [--server-room-cap N]]
       [--delay-1 auto|N] [--delay-2 auto|N] [--cvar-1 NAME=VALUE]... [--cvar-2 NAME=VALUE]... [--ulp-probe]
       [--sim-1 D,J,L] [--sim-2 D,J,L] [--sim-seed N] [--match-wait-ms N] [--match-repeats N] [--match-scope N]
-      [--freeze-2 AT_S,FOR_S]
+      [--freeze-2 AT_S,FOR_S] [--drop-end-acks]
       [--copies 2|3 [--userdata-3 DIR] [--mask-3 M] [--delay-3 auto|N] [--cvar-3 NAME=VALUE]...]
 
 Room-cap trial (RC-0): --copies 3 (with --rp online and --server-run-dir only, never --solo) runs a third copy, NAME_3, like
@@ -24,7 +24,9 @@ test-only network simulator: delay ms, jitter ms, loss per cent) and --sim-seed 
 with and without --server-run-dir; --match-wait-ms, --match-repeats and --match-scope give every copy the game's cvars
 rpo_match_wait_ms, rpo_match_repeats and rpo_match_scope; --freeze-2 AT_S,FOR_S suspends copy 2's process AT_S seconds
 after the first fight-hash line of copy 2 and resumes it FOR_S seconds later, through the process handle the driver holds
-(class Freeze). Nothing in the verdict proves that the game applied the simulator or the cvars (README).
+(class Freeze); --drop-end-acks (Task 8b) gives every copy DOA4_RPO_SIM_DROP_END_ACKS=1, with and without --server-run-dir
+(the copy loses the first end acknowledgement it sends at each match end). Nothing in the verdict proves that the game
+applied the simulator, the drop or the cvars (README).
 
 Run folders <DIR>/NAME_1 and <DIR>/NAME_2 (only NAME_1 with --solo; also NAME_3 with --copies 3), each with ud (a copy of the save), out (the session's
 folder, DOA4_NP_DIR), game.log (and game.<N>.log if the game's log rolled over at its size limit; the verdict reads them all,
@@ -210,9 +212,10 @@ SWITCH_PROBLEMS = ("[doa4][RP] switch refused: ", "[doa4][RP] live_calls.log not
 # otherwise keeps from the copies), these settings when set (src/retail/rp_switch.h); no DOA4_RP_INDEX, _NAME or _DIR.
 # M1 B3 Task 7 (R349): also the board test switch DOA4_RPO_BOARD_TEST (src/retail/rp_live.cpp Install reads it from the
 # environment under DOA4_RP=online, R334; rpo_live.h SetBoardTest). Under --server-run-dir none of these is passed.
-# MW plan Task 6: also the network simulator's two (--sim-N and --sim-seed override them, and work under --server-run-dir).
+# MW plan Task 6: also the network simulator's two (--sim-N and --sim-seed override them, and work under --server-run-dir);
+# Task 8b: and the end-ack drop (--drop-end-acks, the same way).
 RPO_PASS = ("DOA4_RPO_SERVER", "DOA4_RPO_KEY", "DOA4_RPO_UDP_PORT", "DOA4_RPO_ALLOW_PRIVATE", "DOA4_RPO_BLOCK_DIRECT",
-            "DOA4_RPO_BOARD_TEST", "DOA4_RPO_SIM", "DOA4_RPO_SIM_SEED")
+            "DOA4_RPO_BOARD_TEST", "DOA4_RPO_SIM", "DOA4_RPO_SIM_SEED", "DOA4_RPO_SIM_DROP_END_ACKS")
 # The mode line, printed once live_calls.log is open: "[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered" or
 # "[doa4][RP] DOA4_RP=on: copy <i> name <NAME> dir <dir> ping <ms> poke <frame|none> stats <keep|empty> answers <file|none>".
 MODE_PREFIX = "[doa4][RP] DOA4_RP="
@@ -1001,8 +1004,8 @@ def text_problems(a):
     and 2 (copy 3 has neither option).
     Match wait (MW plan Task 6): --sim-1 / --sim-2 (sim_ok; --sim-2 not under --solo), --sim-seed (GAME_NUMBER), the three
     match options (MATCH_OPTIONS) and --freeze-2 (freeze_times; not under --solo; FOR_S below --take-timeout and
-    --stall-timeout, so that a frozen copy is no untaken request and no stall), all with --rp online only; one problem
-    per option: the --rp rule first, then whether the copy runs, then the value."""
+    --stall-timeout, so that a frozen copy is no untaken request and no stall) and the flag --drop-end-acks (Task 8b), all
+    with --rp online only; one problem per option: the --rp rule first, then whether the copy runs, then the value."""
     p = []
     copies = (1,) if a.solo else (1, 2)  # (the copies the index and name rules cover: never copy 3)
     running = run_copies(a)  # (the copies the mask, delay and cvar rules cover)
@@ -1183,6 +1186,8 @@ def match_problems(a, running):
             p.append("--sim-seed works only with --rp online")
         elif not re.fullmatch(GAME_NUMBER, seed):
             p.append(f"--sim-seed {seed!r} is not a number (0-999999999)")
+    if getattr(a, "drop_end_acks", False) and not online:
+        p.append("--drop-end-acks works only with --rp online")
     for opt, _, top, text in MATCH_OPTIONS:
         value = getattr(a, opt, None)
         if value is None:
@@ -1492,7 +1497,7 @@ class Freeze:
         return False
 
     def step(self):
-        """One poll. StepFailure when the suspend call fails; a resume call that fails is a problem line."""
+        """One poll. StepFailure when the suspend call or the resume call fails."""
         if self.state == "waiting" and self.started():
             self.first, self.state = time.monotonic(), "armed"
         if self.state == "armed" and time.monotonic() >= self.first + self.at_s:
@@ -1513,22 +1518,29 @@ class Freeze:
             if self.copy.exit is not None:
                 self.state = "ended"
             elif time.monotonic() >= self.suspended_at + self.for_s:
-                self.resume("done")
+                why = self.resume("done")
+                if why is not None:
+                    raise StepFailure(why)
 
     def resume(self, then):
+        """The resume call: the state `then`, or "unresumed" when it failed. The text of a failure, else None."""
         code = resume_copy(self.copy.popen)
         self.resumed_at = time.monotonic()
         self.state = then if code == 0 else "unresumed"
-        if code != 0:
-            self.problem("failed", f"--freeze-2: copy {self.copy.n} could not be resumed (NtResumeProcess {code & 0xFFFFFFFF:#x})")
+        if code == 0:
+            return None
+        return f"--freeze-2: copy {self.copy.n} could not be resumed (NtResumeProcess {code & 0xFFFFFFFF:#x})"
 
     def resume_for_end(self):
-        """end_all, before any copy is ended: a copy that is (or may be) still suspended is resumed first."""
+        """end_all, before any copy is ended: a copy that is (or may be) still suspended is resumed first. A resume call that
+        fails here is a problem line."""
         if self.state in ("suspending", "suspended", "unresumed"):
             if self.copy.popen.poll() is not None:
                 self.state = "ended"
             else:
-                self.resume("early")
+                why = self.resume("early")
+                if why is not None:
+                    self.problem("failed", why)
 
     def text(self):
         """What the verdict file says of the freeze, after 'freeze copy 2: '; completed only in the state done."""
@@ -2002,6 +2014,8 @@ class Run:
                 env["DOA4_RPO_SIM"] = getattr(a, f"sim_{c.n}")
             if getattr(a, "sim_seed", None) is not None:
                 env["DOA4_RPO_SIM_SEED"] = a.sim_seed
+            if getattr(a, "drop_end_acks", False):  # Task 8b
+                env["DOA4_RPO_SIM_DROP_END_ACKS"] = "1"
         elif a.rp:
             env.update(DOA4_RP=a.rp, DOA4_RP_INDEX=str(c.index), DOA4_RP_NAME=c.name, DOA4_RP_DIR=self.meet)
             if a.ping is not None:
@@ -2750,6 +2764,9 @@ def build_parser():
                                     "loss 0-100; --rp online; a release exe ignores it)")
     ap.add_argument("--sim-2", help="copy 2's DOA4_RPO_SIM (as --sim-1)")
     ap.add_argument("--sim-seed", help="every copy's DOA4_RPO_SIM_SEED (0 to 999999999, no leading zero; --rp online)")
+    ap.add_argument("--drop-end-acks", action="store_true",
+                    help="every copy's DOA4_RPO_SIM_DROP_END_ACKS=1: each copy loses the first end acknowledgement it sends at "
+                         "each match end (--rp online; a release exe ignores it)")
     ap.add_argument("--match-wait-ms", help="--rpo_match_wait_ms=N for every copy (0 to 16; --rp online)")
     ap.add_argument("--match-repeats", help="--rpo_match_repeats=N for every copy (0 to 4; --rp online)")
     ap.add_argument("--match-scope", help="--rpo_match_scope=N for every copy (0 or 1; --rp online)")

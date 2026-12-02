@@ -8,7 +8,7 @@ Scenarios for tools/rp_pair.py, the pair driver of the retail DOA ONLINE proof
       [--quiet-pc] [--xma-trace] [--server-run-dir D [--server-delay-ms N] [--server-counts-wait S]]
       [--delay-1 auto|N] [--delay-2 auto|N] [--cvar-1 NAME=VALUE]... [--cvar-2 NAME=VALUE]... [--ulp-probe]
       [--sim-1 D,J,L] [--sim-2 D,J,L] [--sim-seed N] [--match-wait-ms N] [--match-repeats N] [--match-scope N]
-      [--freeze-2 AT_S,FOR_S]
+      [--freeze-2 AT_S,FOR_S] [--drop-end-acks]
 
 Real runs use --exe <checkout>/np_runs/rp/bin/dead_or_alive_4.exe (bin/snapshot.txt names the build).
 Defaults: --userdata <DOA4_ROOT>/np_phase0/ud_pristine, --cache <DOA4_ROOT>/np_runs/rp/cache, --index-1 1, --index-2 2,
@@ -68,9 +68,9 @@ exe, minimized without activation; the run has no session quit frame, so a copy 
 ends it.
 Under --rp online (real online Task 12) a copy gets DOA4_RP=online and no DOA4_RP_INDEX, _NAME or _DIR (the game ignores
 them under online); without --server-run-dir the caller's DOA4_RPO_SERVER, DOA4_RPO_KEY, DOA4_RPO_UDP_PORT,
-DOA4_RPO_ALLOW_PRIVATE, DOA4_RPO_BLOCK_DIRECT, DOA4_RPO_BOARD_TEST (the board test switch, M1 B3), DOA4_RPO_SIM and
-DOA4_RPO_SIM_SEED (the network simulator, match wait) are handed on when set (they are DOA4_ variables, removed
-otherwise).
+DOA4_RPO_ALLOW_PRIVATE, DOA4_RPO_BLOCK_DIRECT, DOA4_RPO_BOARD_TEST (the board test switch, M1 B3), DOA4_RPO_SIM,
+DOA4_RPO_SIM_SEED (the network simulator, match wait) and DOA4_RPO_SIM_DROP_END_ACKS (the end-ack drop, match wait) are
+handed on when set (they are DOA4_ variables, removed otherwise).
 Its rpo.log is <run>/ud/online/rpo.log (its own user data root). Its online identity is <run>/ud/online/identity: a save
 without one makes its own at the first start, but a save copied from an earlier online run carries it, and two copies
 started from such saves sign in as one player (the server replaces the older sign-in). So under --rp online a pair whose
@@ -81,7 +81,7 @@ readable identity is left out of the comparisons.
 
 Match wait (MW plan Task 6)
 ---------------------------
-Seven options, each with --rp online only ("--sim-1 works only with --rp online", and so on), with and without
+Eight options, each with --rp online only ("--sim-1 works only with --rp online", and so on), with and without
 --server-run-dir:
   --sim-1 D,J,L, --sim-2 D,J,L  copy N alone gets DOA4_RPO_SIM=D,J,L: the game's test-only network simulator, delay ms,
       jitter ms and loss per cent of what that copy sends. Three fields of 1 to 5 digits (D and J at most 10000, L at
@@ -107,12 +107,19 @@ Seven options, each with --rp online only ("--sim-1 works only with --rp online"
         freeze copy 2: copy 2 had already ended
         freeze copy 2: ended while suspended, resumed early after <b> s   (the ending resumes copy 2 before it ends any copy)
         freeze copy 2: not suspended (NtSuspendProcess 0x<code>)          (the step failed with that code)
-        freeze copy 2: ended while suspended, not resumed                 (the resume call failed; a problem line says so)
+        freeze copy 2: ended while suspended, not resumed                 (the ending's resume call failed; a problem line
+                                                                          says so)
+      (A resume call that fails at its moment, FOR_S, fails the step with its code; the ending then tries once more.)
       Only the first is a completed freeze; after any other a run with no other problem is "not judged: --freeze-2 not
       completed: <the text>" (with another problem, that problem is the verdict and the line alone tells of the freeze).
-Nothing in the verdict proves that the game applied the simulator or the cvars (a release exe ignores the two simulator
-variables): that is read by the caller from the game's own "[doa4][RPO]" match lines (the role, give-up and match-meter
-lines) in game.log (rpo.log has none of them); no line names the simulator, only its effect shows (the stats, the meter).
+  --drop-end-acks  (a flag; Task 8b) every copy that runs gets DOA4_RPO_SIM_DROP_END_ACKS=1, over the caller's value: the
+      game loses the first end acknowledgement it sends at each match end (one sent 1000 ms or more after the one before,
+      or the first) and logs "[doa4][RPO] test: end ack dropped" in game.log and rpo.log. Without it a copy gets the
+      caller's value (without --server-run-dir) or none.
+Nothing in the verdict proves that the game applied the simulator, the drop or the cvars (a release exe ignores the three
+simulator variables, the drop's among them): that is read by the caller from the game's own "[doa4][RPO]" match lines (the
+role, give-up and match-meter lines) in game.log (rpo.log has none of them) and the drop's line in both; no line names the
+simulator, only its effect shows (the stats, the meter).
 room_match_wait.scn (MW-17; not run by the task that wrote it) is the pair for these options: copy 1 creates a room, copy 2
 finds and joins it, the selects, one fight, the result screen, the quit; each step that depends on the other copy or the
 server waits for its log event, so input delays and simulated delays move no press onto another screen; its header lists
@@ -160,7 +167,7 @@ after the copies:
     binary that builds the server is D4RO_GO when set, else go on PATH.
   - under --rp online each copy then gets DOA4_RPO_SERVER=127.0.0.1:7400, DOA4_RPO_KEY=<D/server.pub's text> and
     DOA4_RPO_ALLOW_PRIVATE=1, and none of the caller's DOA4_RPO_* values (command.txt records what it got; the explicit
-    --sim-N and --sim-seed still apply); without
+    --sim-N, --sim-seed and --drop-end-acks still apply); without
     --rp the copies get no DOA4_RP* value at all (a plain run beside a running server).
   - the server is a member of the driver's job (a driver that is killed takes it with it). At the end the copies are
     ended first, leaving the server alone; then the driver waits up to --server-counts-wait seconds (default 75; the

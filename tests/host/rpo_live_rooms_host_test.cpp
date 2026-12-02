@@ -176,10 +176,12 @@ static std::string SidHex(uint64_t sid) {
   return t;
 }
 
-static bool StartOnline(FakeServer& fake) {
+static bool StartOnline(FakeServer& fake, const Env& extra = {}) {
   live::ResetForTest();
   g_log.Take();
-  const live::StartReport r = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), g_ud, g_log.Sink());
+  Env env = OnlineEnv(fake.port(), fake.server_public());
+  env.insert(extra.begin(), extra.end());
+  const live::StartReport r = live::AtPostSetup(Parsed(env), g_ud, g_log.Sink());
   return r.start == live::Start::kOnline && live::CarrierRunning();
 }
 
@@ -253,6 +255,13 @@ static void InitialValues() {
   live::OnFrame(5);  // no start: nothing happens, nothing throws
   CHECK(live::Counters().heartbeats == 0);
   CHECK(!gate::RetailOnly() && !gate::RetailMaxCaptured());  // Task 21: the gate's own initial values (no reset yet)
+  // match-wait Task 8b: the test switch is off: an end ack (25 bytes, type 9, frame word -4) is refused as any datagram
+  // without a carrier, not lost with a true
+  Bytes ack(25, 0);
+  ack[2] = 9;
+  ack[21] = ack[22] = ack[23] = 0xFF;
+  ack[24] = 0xFC;
+  CHECK(!live::GamePort().Send(kHostNumber, ack));
 }
 
 // ---- part 2: the pure pieces ----
@@ -1677,8 +1686,8 @@ static Bytes MwInput(uint64_t match_id, uint64_t sender, uint32_t frame) {  // 5
   return b;
 }
 // An online start that is in the room kRoomSid with the host as its other member; true once the carrier has the room.
-static bool MwJoin(FakeServer& fake) {
-  if (!fake.Start() || !StartOnline(fake)) return false;
+static bool MwJoin(FakeServer& fake, const Env& extra = {}) {
+  if (!fake.Start() || !StartOnline(fake, extra)) return false;
   At(2000);
   const uint32_t t = live::BeginJoin(kRoomSid);
   if (t == 0 || !WaitUntil([&] { return live::Ready(t); }, 500) || live::FinishJoin(t) != 0) return false;
@@ -1780,6 +1789,82 @@ static void InputsOnlyRecv() {
   }
 }
 
+// ---- match-wait Task 8b, Part 1: the test switch DOA4_RPO_SIM_DROP_END_ACKS, from the start to GamePort().Send ----
+// The rule itself is rpo_match_host_test.cpp's (EndAckDropper); here: the switch's route, the clock (SetClockForTest),
+// what reaches the wire, the line, and what ResetForTest clears. The end acks are the shortest (25 bytes), told apart by
+// their sender.
+static Bytes MwEndAck(uint64_t sender) {
+  Bytes b = MwInput(kMwMatchA, sender, 0xFFFFFFFCu);
+  b.resize(25);
+  MwPut(b.data(), 23, 2);
+  return b;
+}
+static std::vector<Bytes> MwSent(FakeServer& fake) {  // what the server was sent for the host, in order
+  std::vector<Bytes> sent;
+  for (const auto& d : fake.udp_received()) {
+    const auto m = wire::DecodeRelay(d);
+    if (m && m->chan == 0 && m->to == kHostNumber) sent.push_back(m->payload);
+  }
+  return sent;
+}
+static bool MwSentIs(FakeServer& fake, const std::vector<Bytes>& want) {
+  return WaitUntil([&] { return MwSent(fake).size() >= want.size(); }, 500) && MwSent(fake) == want;
+}
+static int MwDropLines() {
+  std::lock_guard<std::mutex> lock(g_log.mu);
+  int n = 0;
+  for (const auto& l : g_log.lines) n += l == "test: end ack dropped";
+  return n;
+}
+
+static void DropEndAcks() {
+  const Env on = {{"DOA4_RPO_SIM_DROP_END_ACKS", "1"}};
+  const Bytes a1 = MwEndAck(kMwMe), a2 = MwEndAck(kMwOther), a3 = MwEndAck(kMwStranger);
+  const Bytes notice = MwInput(kMwMatchA, kMwMe, 0xFFFFFFFDu);
+  {
+    FakeServer fake({});
+    CHECK(MwJoin(fake, on));
+    At(5000);
+    CHECK(live::GamePort().Send(kHostNumber, a1));  // dropped: true all the same
+    QuietMs(100);
+    CHECK(MwSent(fake).empty());
+    CHECK(MwDropLines() == 1);
+    CHECK(live::GamePort().Send(kHostNumber, a2));  // at once
+    CHECK(MwSentIs(fake, {a2}));
+    At(5999);
+    CHECK(live::GamePort().Send(kHostNumber, a3));
+    CHECK(MwSentIs(fake, {a2, a3}));
+    CHECK(MwDropLines() == 1);
+    At(6999);  // 1000 ms after the one that passed
+    CHECK(live::GamePort().Send(kHostNumber, a1));
+    CHECK(live::GamePort().Send(kHostNumber, notice));  // not an end ack
+    CHECK(MwSentIs(fake, {a2, a3, notice}));
+    CHECK(MwDropLines() == 2);
+    live::ResetForTest();  // the flag too: no carrier, no drop
+    CHECK(!live::GamePort().Send(kHostNumber, a1));
+  }
+  {  // a new start after the reset: its first end ack is a first one again, at the same clock value
+    FakeServer fake({});
+    CHECK(MwJoin(fake, on));
+    At(6999);
+    CHECK(live::GamePort().Send(kHostNumber, a1));
+    CHECK(live::GamePort().Send(kHostNumber, a2));
+    CHECK(MwSentIs(fake, {a2}));
+    CHECK(MwDropLines() == 1);
+  }
+  {  // off, the default (a start after one with the switch on): all reach the wire, no line
+    FakeServer fake({});
+    CHECK(MwJoin(fake));
+    At(9000);
+    CHECK(live::GamePort().Send(kHostNumber, a1));
+    At(20000);
+    CHECK(live::GamePort().Send(kHostNumber, a2) && live::GamePort().Send(kHostNumber, notice));
+    CHECK(MwSentIs(fake, {a1, a2, notice}));
+    CHECK(MwDropLines() == 0);
+    live::ResetForTest();
+  }
+}
+
 int main() {
   InitialValues();
   Pure();
@@ -1827,6 +1912,7 @@ int main() {
   OwnXuid();
   RoomStartedHookOnce();  // release plan Task 3
   InputsOnlyRecv();       // match-wait Task 8a
+  DropEndAcks();          // match-wait Task 8b
 
   live::SetRoomStartedHook({});
   live::SetClockForTest({});

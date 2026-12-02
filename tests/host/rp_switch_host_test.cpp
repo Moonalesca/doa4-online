@@ -93,7 +93,8 @@ static std::string Hex(const Key& k) {
 static bool RpoDefaults(const Switch& s) {
   return s.rpo_host.empty() && s.rpo_port == 0 && !s.rpo_server_given && s.rpo_key == Key{} &&
          !s.rpo_key_given && s.rpo_udp_port == 7240 && !s.rpo_allow_private && !s.rpo_block_direct &&
-         s.ignored.empty() && s.rpo_sim.empty() && s.rpo_sim_seed == 1;  // Task 5 (F4): the sim switches too
+         s.ignored.empty() && s.rpo_sim.empty() && s.rpo_sim_seed == 1 &&  // Task 5 (F4): the sim switches too
+         !s.rpo_sim_drop_end_acks;                                         // Task 8b
 }
 
 // A refusal: kOff, a problem naming `variable`, and nothing of the parsed values kept.
@@ -442,6 +443,60 @@ static void SimParsedWhenAllowed() {
   }
 }
 
+// ---- Task 8b, Part 1 (D3): DOA4_RPO_SIM_DROP_END_ACKS, read as the two above ----
+static void DropEndAcksIgnoredWhenNotAllowed() {
+  for (const char* v : {"1", "x"}) {  // a bad value is not read either: no problem
+    std::vector<std::string> problems, asked;
+    const Switch s = RunOnline({{"DOA4_RPO_SIM_DROP_END_ACKS", v}}, false, &problems, &asked);
+    CHECK(!s.rpo_sim_drop_end_acks && problems.empty());
+    CHECK(!Asked(asked, "DOA4_RPO_SIM_DROP_END_ACKS") && Asked(asked, "DOA4_RPO_SERVER"));
+  }
+}
+
+static void DropEndAcksParsedWhenAllowed() {
+  {
+    std::vector<std::string> problems, asked;
+    const Switch s = RunOnline({{"DOA4_RPO_SIM_DROP_END_ACKS", "1"}}, true, &problems, &asked);
+    CHECK(s.rpo_sim_drop_end_acks);
+    CHECK(problems.empty() && s.rpo_sim.empty() && s.rpo_sim_seed == 1);  // and it is on alone
+    CHECK(Asked(asked, "DOA4_RPO_SIM_DROP_END_ACKS"));
+  }
+  for (const Env& env : {Env{}, Env{{"DOA4_RPO_SIM_DROP_END_ACKS", ""}}}) {  // empty is unset
+    std::vector<std::string> problems, asked;
+    const Switch s = RunOnline(env, true, &problems, &asked);
+    CHECK(!s.rpo_sim_drop_end_acks && problems.empty());
+  }
+  for (const char* v : {"0", "2", "01", "11", "1 ", " 1", "-1", "true", "1,0,0"}) {
+    std::vector<std::string> problems, asked;
+    const Switch s = RunOnline({{"DOA4_RPO_SIM_DROP_END_ACKS", v}}, true, &problems, &asked);
+    CHECK(!s.rpo_sim_drop_end_acks);
+    CHECK(problems.size() == 1 && problems[0] == "DOA4_RPO_SIM_DROP_END_ACKS=" + std::string(v) + " is not 1");
+  }
+  {  // a byte that is not printable is shown as a hex escape
+    const std::string v = std::string("1") + char(2);
+    std::vector<std::string> problems, asked;
+    RunOnline({{"DOA4_RPO_SIM_DROP_END_ACKS", v}}, true, &problems, &asked);
+    CHECK(problems.size() == 1 &&
+          problems[0] == "DOA4_RPO_SIM_DROP_END_ACKS=" + doa4::rp::Printable(v) + " is not 1");
+  }
+}
+
+// Through Parse, by build; and a switch refused for another reason keeps nothing of it.
+static void ParseDropEndAcksByBuild() {
+  std::vector<std::string> asked;
+  const Switch s = RunAsked(Online({{"DOA4_RPO_SIM_DROP_END_ACKS", "1"}}), &asked);
+  const Switch bad = Run(Online({{"DOA4_RPO_SIM_DROP_END_ACKS", "0"}}));
+  CHECK(s.mode == Mode::kOnline && s.problem.empty());
+#ifdef DOA4_RPO_RELEASE
+  CHECK(!s.rpo_sim_drop_end_acks && !Asked(asked, "DOA4_RPO_SIM_DROP_END_ACKS"));
+  CHECK(bad.mode == Mode::kOnline && bad.problem.empty());
+#else
+  CHECK(s.rpo_sim_drop_end_acks && Asked(asked, "DOA4_RPO_SIM_DROP_END_ACKS"));
+  CHECK(Refused(bad, "DOA4_RPO_SIM_DROP_END_ACKS"));
+#endif
+  CHECK(Refused(Run(Online({{"DOA4_RPO_SIM_DROP_END_ACKS", "1"}, {"DOA4_RPO_UDP_PORT", "x"}})), "DOA4_RPO_UDP_PORT"));
+}
+
 // Through Parse: the production call passes allow_sim false in the release build only.
 static void ParsePassesAllowSimByBuild() {
   std::vector<std::string> asked;
@@ -461,6 +516,9 @@ int main(int argc, char** argv) {
   SimIgnoredWhenNotAllowed();
   SimParsedWhenAllowed();
   ParsePassesAllowSimByBuild();
+  DropEndAcksIgnoredWhenNotAllowed();
+  DropEndAcksParsedWhenAllowed();
+  ParseDropEndAcksByBuild();
   namespace fs = std::filesystem;
   std::error_code ec;
   const fs::path root = fs::temp_directory_path(ec) / ("doa4_rp_switch_test_" + std::to_string(RP_GETPID()));

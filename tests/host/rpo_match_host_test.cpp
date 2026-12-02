@@ -2574,6 +2574,102 @@ static void PassOrderWaitZeroNeverTakes() {
   CHECK(g.cls == mt::StepClass::kBit && g.advanced && g.tick == 101);
 }
 
+// ======== Task 8b, Part 1: the end acknowledgement and the dropper of the test switch ========
+//
+// The rows are the dispatch's D1 and its order of work, written down before the code. EndCtl is a STAND-IN for the
+// game's control makers (the layout in rpo_match.h): +0 u16 = 51, +2 type, +3 id, +13 sender, +21 the frame word, the
+// rest zero. Built whole (53 bytes), then cut or grown to `size`.
+static Bytes EndCtl(uint32_t word, size_t size = 53, uint8_t type = 9) {
+  Bytes b(53, 0);
+  PutBE(b, 0, 51, 2);
+  b[2] = type;
+  PutBE(b, 3, kMatch, 8);
+  PutBE(b, 13, kOther, 8);
+  PutBE(b, 21, word, 4);
+  b.resize(size);
+  return b;
+}
+static constexpr uint32_t kEndAckWord = 0xFFFFFFFCu;  // -4
+
+// Excludes: another control taken (-3 for -4), the type not read, a size rule of 24 or 26, a cap on the size, a frame
+// word compared in part (one of its bytes, or the low ones).
+static void IsEndAckRows() {
+  CHECK(mt::IsEndAck(EndCtl(kEndAckWord)));
+  CHECK(mt::IsEndAck(EndCtl(kEndAckWord, 25)));  // the shortest
+  CHECK(mt::IsEndAck(EndCtl(kEndAckWord, 26)));
+  CHECK(mt::IsEndAck(EndCtl(kEndAckWord, 137)));
+  CHECK(!mt::IsEndAck(EndCtl(kEndAckWord, 24)));
+  CHECK(!mt::IsEndAck(EndCtl(kEndAckWord, 3)));
+  CHECK(!mt::IsEndAck(Bytes{}));
+  CHECK(!mt::IsEndAck(EndCtl(0xFFFFFFFDu)));  // -3, the lead's end notice
+  CHECK(!mt::IsEndAck(EndCtl(0xFFFFFFFEu)));  // -2
+  CHECK(!mt::IsEndAck(EndCtl(0xFFFFFFFFu)));  // -1, the start
+  CHECK(!mt::IsEndAck(EndCtl(0xFFFFFFFBu)));
+  CHECK(!mt::IsEndAck(EndCtl(0x80000005u)));  // a resend request
+  CHECK(!mt::IsEndAck(EndCtl(5)));            // a plain input
+  CHECK(!mt::IsEndAck(EndCtl(0xFCu)));        // another, whose frame 252 ends as the word does
+  CHECK(!mt::IsEndAck(EndCtl(0x00FFFFFCu)));  // and each byte of the word is read
+  CHECK(!mt::IsEndAck(EndCtl(0xFF00FFFCu)));
+  CHECK(!mt::IsEndAck(EndCtl(0xFFFF00FCu)));
+  CHECK(!mt::IsEndAck(EndCtl(kEndAckWord, 53, 8)));
+}
+
+// Excludes: 999 and 1001 for 1000, `last` not updated by one that passes (the third row would be dropped, 1998 ms after
+// the first) or by one that is dropped, a dropper that counts instead of timing.
+static void EndAckDropperTimes() {
+  mt::EndAckDropper d;
+  const Bytes ack = EndCtl(kEndAckWord);
+  CHECK(d.Drop(ack, 5000));     // the first
+  CHECK(!d.Drop(ack, 5999));    // 999 ms later: passes, and the second starts again
+  CHECK(!d.Drop(ack, 6998));    // 999 ms after that
+  CHECK(d.Drop(ack, 7998));     // 1000 ms after that
+  CHECK(!d.Drop(ack, 8997));    // 999 ms after the dropped one
+  CHECK(!d.Drop(ack, 8997));    // at once
+  CHECK(d.Drop(ack, 20000));
+}
+
+// now 0 is a time like any other: a first one at 0 is dropped, and the second is counted from it.
+static void EndAckDropperFromZero() {
+  mt::EndAckDropper d;
+  const Bytes ack = EndCtl(kEndAckWord);
+  CHECK(d.Drop(ack, 0));
+  CHECK(!d.Drop(ack, 999));
+  mt::EndAckDropper e;
+  CHECK(e.Drop(ack, 0));
+  CHECK(e.Drop(ack, 1000));
+}
+
+// The unsigned difference. Excludes: a difference of wider or signed values (the wrap rows), a signed 32-bit difference
+// (the half-range row: 0x80000000 ms later is long after, not before).
+static void EndAckDropperWraps() {
+  const Bytes ack = EndCtl(kEndAckWord);
+  mt::EndAckDropper late, early, far;
+  CHECK(late.Drop(ack, 0xFFFFFF00u));
+  CHECK(late.Drop(ack, 0x2E8u));  // 0x100 + 0x2E8 = 1000 ms later
+  CHECK(early.Drop(ack, 0xFFFFFF00u));
+  CHECK(!early.Drop(ack, 0x2E7u));  // 999
+  CHECK(far.Drop(ack, 1000u));
+  CHECK(far.Drop(ack, 1000u + 0x80000000u));
+}
+
+// Datagrams that are no end ack are never dropped, never count as the first one and never move `last`.
+static void EndAckDropperOthers() {
+  const Bytes ack = EndCtl(kEndAckWord);
+  const std::vector<Bytes> others = {EndCtl(0xFFFFFFFDu), EndCtl(0xFFFFFFFEu), EndCtl(0xFFFFFFFFu), EndCtl(5),
+                                     EndCtl(kEndAckWord, 53, 8), EndCtl(kEndAckWord, 24), Bytes{}};
+  int dropped = 0, first_lost = 0, moved = 0;
+  for (const Bytes& o : others) {
+    mt::EndAckDropper first;
+    if (first.Drop(o, 5000)) ++dropped;
+    if (!first.Drop(ack, 5001)) ++first_lost;  // still the first end ack
+    if (first.Drop(o, 5900)) ++dropped;
+    if (!first.Drop(ack, 6001)) ++moved;  // 1000 ms after 5001, not 101 after the other one
+  }
+  CHECK(dropped == 0);
+  CHECK(first_lost == 0);
+  CHECK(moved == 0);
+}
+
 int main() {
   AcceptsCounts1To4();
   RefusesCount5();
@@ -2742,6 +2838,12 @@ int main() {
   PassOrderBitNeedsNoTake();
   PassOrderNothingArrivedStalls();
   PassOrderWaitZeroNeverTakes();
+  // Task 8b
+  IsEndAckRows();
+  EndAckDropperTimes();
+  EndAckDropperFromZero();
+  EndAckDropperWraps();
+  EndAckDropperOthers();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

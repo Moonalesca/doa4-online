@@ -495,4 +495,15 @@ std::optional<std::string> GuardLine::Due(uint32_t total, int64_t now_us) {
   return "match-guard nonmember_inputs=" + std::to_string(total);
 }
 
+// ---- Task 8b, Part 1 (see rpo_match.h for the rules) ----
+
+bool IsEndAck(std::span<const uint8_t> d) { return d.size() >= 25 && d[2] == 9 && ReadBE(d, 21, 4) == 0xFFFFFFFCu; }
+
+bool EndAckDropper::Drop(std::span<const uint8_t> d, uint32_t now_ms) {
+  if (!IsEndAck(d)) return false;
+  const bool drop = !last_ms_ || uint32_t(now_ms - *last_ms_) >= 1000;
+  last_ms_ = now_ms;  // dropped or not
+  return drop;
+}
+
 }  // namespace doa4::rpo::match

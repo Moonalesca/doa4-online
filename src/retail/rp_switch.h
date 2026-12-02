@@ -41,6 +41,9 @@
 //   DOA4_RPO_ALLOW_PRIVATE, DOA4_RPO_BLOCK_DIRECT   unset or 1 (Tasks 13 on).
 //   DOA4_RPO_SIM, DOA4_RPO_SIM_SEED   match-wait Task 5: the room carrier's network simulator ("delay_ms,jitter_ms,
 //                         loss_pct"; a seed 0 to 999999999); never read in the release build (DOA4_RPO_RELEASE).
+//   DOA4_RPO_SIM_DROP_END_ACKS   unset or 1 (match-wait Task 8b, a test switch): this copy loses the first end
+//                         acknowledgement it sends at each match end (rpo_match.h EndAckDropper); never read in the
+//                         release build either.
 // `off` is kOff in every build. In a build with the DOA4_RPO_TEST_BUILD or the DOA4_RPO_RELEASE define an unset
 // DOA4_RP is `online` (plan D22; release plan Task 1); in the default build (neither) an unset DOA4_RP is kOff.
 //
@@ -104,6 +107,7 @@ struct Switch {
   // none) and DOA4_RPO_SIM_SEED 0-999999999 (default 1, the carrier's own).
   std::string rpo_sim;
   uint32_t rpo_sim_seed = 1;
+  bool rpo_sim_drop_end_acks = false;    // DOA4_RPO_SIM_DROP_END_ACKS=1 (match-wait Task 8b; read as the two above)
   std::vector<std::string> ignored;      // the proof's variables set beside `online` (not read), in a fixed order
   std::string problem;                   // empty when valid
 };
@@ -113,8 +117,8 @@ struct Switch {
 Switch Parse(const std::function<std::string(const char*)>& env);
 
 // Parse's kOnline part (declared for the host test): the DOA4_RPO_* variables into `s`, a problem line each into
-// `problems`. With allow_sim false, `env` is never called for DOA4_RPO_SIM or DOA4_RPO_SIM_SEED; Parse passes false
-// in the release build (DOA4_RPO_RELEASE) and true otherwise.
+// `problems`. With allow_sim false, `env` is never called for DOA4_RPO_SIM, DOA4_RPO_SIM_SEED or
+// DOA4_RPO_SIM_DROP_END_ACKS; Parse passes false in the release build (DOA4_RPO_RELEASE) and true otherwise.
 void ParseOnline(const std::function<std::string(const char*)>& env, Switch& s, std::vector<std::string>& problems, bool allow_sim);
 
 // A value as a problem text shows it: printable ASCII as it is, every other byte as \xHH (so a log line is ASCII).

@@ -432,4 +432,23 @@ class GuardLine {
   int64_t last_line_us_ = 0;
 };
 
+// ---- Task 8b, Part 1: the test switch that loses the first end acknowledgement of each match end ----
+//
+// At the end of each match scene the game's joiner answers the lead's end notice (control -3) with one end
+// acknowledgement (control -4) and never repeats it. True iff d is one: 25 bytes or more, byte +2 == 9 and the frame
+// word (BE u32 at +21) 0xFFFFFFFC. Reads nothing else; safe on any size.
+bool IsEndAck(std::span<const uint8_t> d);
+
+// DOA4_RPO_SIM_DROP_END_ACKS (rp_switch.h): whether LivePort::Send (rpo_live.cpp) drops d at now_ms. Anything but an end
+// ack: false, and nothing changes. An end ack: true when it is the first one, or the last one this object saw, dropped
+// or not, was 1000 ms or more before (the unsigned 32-bit difference, so the clock may wrap). So of the end acks of one
+// match end (the first, then its repeats within a second of each other) only the first is dropped. No clock of its own.
+class EndAckDropper {
+ public:
+  bool Drop(std::span<const uint8_t> d, uint32_t now_ms);
+
+ private:
+  std::optional<uint32_t> last_ms_;  // when the last end ack was seen
+};
+
 }  // namespace doa4::rpo::match

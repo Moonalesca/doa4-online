@@ -399,6 +399,9 @@ bool IsOwnUser(uint32_t user_index, uint64_t xuid, bool online, int copy_index);
 
 // The room carrier as the game's socket sees it (rpo_net.h CarrierPort): Send/Recv through the process carrier
 // (false with none), IsMember from the cached MEMBERS of the current sid (our own number left out), Self() = Number().
+// With the test switch DOA4_RPO_SIM_DROP_END_ACKS=1 (rp_switch.h; off by default, never read in the release build) Send
+// loses some end acknowledgements (match-wait Task 8b; rpo_match.h EndAckDropper, over SetClockForTest's clock): it
+// returns true for such a one without handing it to the carrier, and logs "test: end ack dropped".
 // Recv skips the datagrams the match guard refuses (SetMatchBlock above) and returns the next one: of the whole ring, or, while
 // an InputsOnly (below) lives on the calling thread, of that match's plain inputs only.
 net::CarrierPort& GamePort();

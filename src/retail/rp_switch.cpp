@@ -176,8 +176,8 @@ bool SimText(std::string_view text) {
 // in the anonymous namespace.
 void ParseOnline(const std::function<std::string(const char*)>& env, Switch& s, std::vector<std::string>& problems,
                  bool allow_sim) {
-  // Task 5 (MW-13): the network simulator, a test switch; with allow_sim false (the release build) neither variable is
-  // asked for, so neither is listed or refused
+  // Task 5 (MW-13): the network simulator's test switches (Task 8b: the third one); with allow_sim false (the release
+  // build) none of the three variables is asked for, so none is listed or refused
   if (allow_sim) {
     if (const std::string v = env("DOA4_RPO_SIM"); !v.empty()) {
       if (SimText(v)) {
@@ -192,6 +192,13 @@ void ParseOnline(const std::function<std::string(const char*)>& env, Switch& s, 
         s.rpo_sim_seed = *n;
       } else {
         problems.push_back("DOA4_RPO_SIM_SEED=" + Printable(v) + " is not a number (0-999999999)");
+      }
+    }
+    if (const std::string v = env("DOA4_RPO_SIM_DROP_END_ACKS"); !v.empty()) {  // match-wait Task 8b
+      if (v == "1") {
+        s.rpo_sim_drop_end_acks = true;
+      } else {
+        problems.push_back("DOA4_RPO_SIM_DROP_END_ACKS=" + Printable(v) + " is not 1");
       }
     }
   }
