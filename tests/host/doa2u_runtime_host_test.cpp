@@ -3674,7 +3674,8 @@ void CaseDrawMovedComposedPasses() {
   if (g_failures) DumpLog();
 }
 
-// The guard still refuses on a moved frame: 2 mm off PRISTINE(1) and 2 mm off MOVED(1) are equal to neither frame.
+// The guard still refuses on a moved frame: 2 mm off PRISTINE(1) (row 3) and 0.002 off MOVED(1) in one rotation element
+// (row 1) are equal to neither frame. NOT a compare of row 3 alone (i from 12), which passes the second.
 // Controls: PRISTINE(1) here, MOVED(1) in draw_moved_composed_passes (same fixture; three draws per instance).
 void CaseDrawNeitherFrameIsRefused() {
   Scratch s("draw_neither");
@@ -3684,7 +3685,7 @@ void CaseDrawNeitherFrameIsRefused() {
   const surf::Matrix moved = DrawFrame(0, 1);
   surf::Matrix near_pristine = pristine, near_moved = moved;
   near_pristine[13] += 0.002;
-  near_moved[13] += 0.002;
+  near_moved[4] += 0.002;
   CHECK(FrameGap(near_pristine, moved) > 0.001);
   CHECK(FrameGap(near_moved, pristine) > 0.001);
   CHECK(Draw(0, kHolder, kHeadObject, near_pristine) == kRefused);

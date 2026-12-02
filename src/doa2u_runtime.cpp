@@ -516,7 +516,9 @@ struct NeckFillGlobals {
   NeckFillGlobals(const NeckFillGlobals&)=delete;
   NeckFillGlobals& operator=(const NeckFillGlobals&)=delete;
 };
-// The game's fill sub_823538E0(p, s); the draw-state globals and the context are as before on return.
+// The game's fill sub_823538E0(p, s); the draw-state globals and the context are as before on return. The cats of an
+// installed package must hold no 0xA1 op (its table 0x83029080 is shared by the players; 0 of 197 installed cats hold
+// one, checked 2026-12-02).
 void neck_fill(PPCContext& ctx,uint8_t* base,uint32_t p,uint32_t s) {
   ContextGuard guard(ctx);
   NeckFillGlobals globals(base);
@@ -946,6 +948,9 @@ void draw(PPCContext& ctx,uint8_t* base,uint32_t target,uint32_t composed) {
         submission_samples.insert_or_assign(declaration(base,model,target),SubmissionSample{
             model,instance->resource,instance->generation,target,frame,uint32_t(calls),found->vertices,stride,pointer,actual_draw});
       }
+      // attachment_error is the guard's `difference`: on a moved frame the smaller of the two gaps (live frame, saved
+      // frame), so the line does not say which of them the draw carried; nothing reads the line's value as a test. The
+      // capture above holds actual_draw beside the live bank only, so a draw of the saved frame differs there by the move.
       REXLOG_INFO("DOA2U surface write: actor={} slot={} object={} generation={} calls={} buffer={} frame={} attachment_error={:.8g} capture={}",
                   actor,slot,target,instance->generation,calls,selected,frame,difference,file.string());
     }

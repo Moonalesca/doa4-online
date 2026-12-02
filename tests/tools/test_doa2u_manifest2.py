@@ -31,7 +31,7 @@ REQUIRED_CASES = [
     "v2_body_count_mismatch_skips_short", "v2_body_count_mismatch_skips_long", "v2_part_other_character_refused",
     "v2_package_unknown_model_refused", "v2_identity_differs_by_part_order", "v2_body_default_repeats_body0",
     "v2_none_row_names", "v2_package_twice_skips", "v2_forms", "v2_header_only", "v2_parts_16", "v2_parts_17",
-    "v2_outfit_label_twice_skips", "v2_parts_entry_twice_skips"]
+    "v2_outfit_label_twice_skips", "v2_parts_entry_twice_skips", "v2_package_neck_twice"]
 MINIMUM_CASES = 61  # the folder at DOA2U fix 4 Task 3 (60 + v2_package_neck_twice); later tasks may add, never remove
 
 SHA_A = "a1" * 20

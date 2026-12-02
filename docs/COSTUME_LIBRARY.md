@@ -198,8 +198,8 @@ listed outfit the split check kept: one entry per model with a package (a model 
 map to the runtime's files of the same name; `eyes` (31 bytes: `D2EYE1`, the character, then both eyes' DOA2U pivots
 as six little-endian floats; no model hash) is checked and compared like the others, and turns that model's eyes about
 DOA2U's own pivots. `neck` (20 bytes: `D2NECK1`, the character, then DOA2U's head row, row 1 of that character's pivot
-table, as three little-endian floats; no model hash) is checked and compared like the others; DOA2U fix 4 draws that
-model's head at DOA2U's height with it. The runtime reads and checks each entry; a refused entry refuses every outfit that holds it (a
+table, as three little-endian floats; no model hash) is checked and compared like the others, and that model's
+head is drawn at DOA2U's height. The runtime reads and checks each entry; a refused entry refuses every outfit that holds it (a
 part's package shared by two outfits refuses both), with the runtime's reason:
 
 ```

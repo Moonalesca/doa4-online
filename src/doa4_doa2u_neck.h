@@ -3,7 +3,8 @@
 // get their row 3 moved by t = (h2 - h4) . C, where C = the chest's (palette bone 0) rows 0-2, h4 = the live row 1 of
 // the slot's pivot table and h2 = DOA2U's row 1 from the costume's D2NECK1 file; after the draws the saved words go
 // back (plan P3, P4 shape B). The pure parts live here (no SDK header, no guest memory), so their host test
-// (tests/host/doa2u_neck_host_test.cpp) compiles alone; the runtime role and the draw hooks come with Tasks 3-4.
+// (tests/host/doa2u_neck_host_test.cpp) compiles alone; the runtime role is in src/doa2u_runtime.cpp, the draw hooks in
+// src/doa4_doa2u_hooks.cpp.
 // The eyes header's types and layout constants (Vec3, Matrix, kMaxCharacter, kMaxValue, kHeadSlot, kEyeSlots, the
 // palettes, owners and pivot pointers) are reused, never re-declared.
 #pragma once

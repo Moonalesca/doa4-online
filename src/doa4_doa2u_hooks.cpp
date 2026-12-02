@@ -105,8 +105,9 @@ REX_HOOK_RAW(sub_8241D7F0) {
 }
 
 // DOA4 Online's own (DOA2U fix 4, plan P4 shape B; not the patch's): the neck draw window. APPLY runs before the
-// generated body of sub_82354DB0 (the frame renderer's call after the fight task, before each owner's bone copy and
-// every draw), so the draws see a DOA2U-costumed player's head rows moved to DOA2U's height (doa4_doa2u_neck.h).
+// generated body of sub_82354DB0 (the frame renderer's call after the fight task, before each owner's bone copy and the
+// main draws; sub_82566430 runs before APPLY and its indirect calls are not traced), so the main draws see a
+// DOA2U-costumed player's head rows moved to DOA2U's height (doa4_doa2u_neck.h).
 // After a move APPLY calls the game's fill sub_823538E0 again (fix 4b A3) and leaves every register as it was; RESTORE's
 // wrapper reads and writes none.
 REX_HOOK_RAW(sub_82354DB0) {
