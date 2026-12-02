@@ -634,6 +634,13 @@ static void FixedRandom() {
     const gate::FixedPick p = pick(s, d);
     CHECK(p.character == 4 && p.costume == 6 && d.calls == 3);
   }
+  {  // an open id whose maximum is 1 still takes its costume draw: one try, one costume draw
+    gate::RetailMax one = SelectMax();
+    one.by_character[4] = 1;
+    Script d{{4, 1000}};
+    const gate::FixedPick p = gate::FixedRandomPick(s, one, [&d] { return d(); });
+    CHECK(p.character == 4 && p.costume == 0 && d.calls == 2);
+  }
   {  // 10000 refusals: {5, 0}, and no draw after them
     Script d;
     const gate::FixedPick p = pick(s, d);

@@ -41,6 +41,26 @@
 // leaves the suits out of the maximum; with none it is the game's own function. Test switch DOA4_SUITS_TATAMI_TRACE=1
 // logs the game's answer beside ours.
 //
+// The fixed set of a DOA ONLINE room (real online, unlock parity plan Task 2; rpo_costume_gate.h (c)). Every copy in a room
+// shows the same select screens, built from the image's own tables, whatever its save and its Extras boxes say; the save
+// is never written. Each of these acts only under rpo::gate::RetailOnly() with both captures there (FixedIf), decided
+// once at the hook's entry; otherwise a hook below is what it was, and a new one is the original call alone:
+// - sub_82525E80, sub_82523C18 (above): after the count-copy rule, the fixed grid and row of the slot(s) filled, and in
+//   the second the two stage flags;
+// - sub_82521478(r3 = select object), the screen's start-up, which waits inside for its loads: before it the 24th cell's
+//   switch, and with the online word set all four slots and their grid pointers (it calls the stage list before it fills
+//   anything); after it the stage flags again;
+// - sub_82523A38, which builds the snapshot this copy sends: the fixed snapshot over it;
+// - sub_82537458, the stage list: the 17 "allowed in Tag" bytes read 1 for the length of the call;
+// - sub_82524490, sub_82524540, sub_82537350, the stage rules: Nassau Station, Biolab Core and Tatami are open;
+// - sub_82523638(r3 = mode, r4, r5, r6 = where the character, costume and model go), the stand-in pick for a missing
+//   character: rpo::gate::FixedRandomPick with the game's own draws instead of the save's locks;
+// - sub_82539538, the other picker's cursor step: the switch, as at sub_82521478; sub_8253A8D8, that picker's entry: one
+//   log line.
+// Outside a room one thing is left to do: with Alpha-152 applied at load the switch goes back to 1 (SyncSelectSwitch).
+// The lines "[doa4][RPO] select parity" (at most 32 a kind) carry digests that both copies of a room must share. Test
+// switch DOA4_ULP_PROBE=1, read once: outside rooms sub_82521478's hook logs the switch, the Tag bytes and cell 16.
+//
 // sub_82408398(r3 = charId) returns r3 = "her costume count >= her maximum" (a leaf; direct callers sub_824082F0 Story-clear
 // unlock, sub_824C3238 award, sub_8249A710, sub_82408F60, sub_824C1E48, sub_824C5BD0). The maximum is the table's, which
 // includes the suits, so with suits imported a girl at her own maximum is "not complete" and a Story clear or award would
@@ -78,17 +98,22 @@
 
 #include "doa4_suits_hooks.h"
 
+#include <xmmintrin.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <rex/system/xthread.h>
@@ -124,6 +149,14 @@ REX_EXTERN(__imp__sub_823C1280);
 REX_EXTERN(__imp__sub_823C15E8);
 REX_EXTERN(__imp__sub_825211D0);
 REX_EXTERN(__imp__sub_82526B78);
+REX_EXTERN(__imp__sub_82521478);
+REX_EXTERN(__imp__sub_82523638);
+REX_EXTERN(__imp__sub_82523A38);
+REX_EXTERN(__imp__sub_82524490);
+REX_EXTERN(__imp__sub_82524540);
+REX_EXTERN(__imp__sub_82537458);
+REX_EXTERN(__imp__sub_82539538);
+REX_EXTERN(__imp__sub_8253A8D8);
 // doa4_doa2u_hooks.cpp: the DOA2U half of the costume lookup's one hook (sub_82526B78 below); it may set ctx.r5.
 // C linkage (this block), defined extern "C" there.
 void doa4_doa2u_preview_lookup_args(PPCContext& ctx, uint8_t* base);
@@ -284,6 +317,127 @@ void WriteCountRow(uint8_t* base, uint32_t row, const char* writer, uint32_t pla
               writer, player, row, lowered, rex::thread::current_thread_system_id());
 }
 
+// ---- the fixed set of a DOA ONLINE room (unlock parity plan Task 2; the header comment above)
+namespace gate = doa4::rpo::gate;
+
+constexpr uint32_t kSelectSlots = doa4::costumes::kCountCopyPlayers;  // 0..3, watchers too
+constexpr uint32_t kSelectGrids = 0x83102100;     // 24 cells of 40 bytes per slot; the rows (kCountCopy) follow at once
+constexpr uint32_t kBiolabFlags = 0x831030DC;     // u8[4]: Biolab Core open
+constexpr uint32_t kGridPairs = 0x83103188;       // per slot be32 grid address, be32 cell count
+constexpr uint32_t kTatamiFlags = 0x83103214;     // u8[4]: Tatami open
+constexpr uint32_t kSelectSnapshot = 0x831035B0;  // 36 bytes: what this copy sends of its unlocks
+constexpr uint32_t kOnlineWord = 0x8310B784;      // 0: the game takes the select screen for an offline one
+constexpr uint32_t kTagAllowed = 0x82C32AF9;      // 17 bytes, 16 apart: the stage may be picked in Tag
+constexpr uint32_t kTagStages = 17, kTagStride = 16;
+constexpr int kParityLines = 32;
+
+// Both captures, or neither (a hook then does what it does outside a room).
+struct Fixed {
+  const gate::RetailSelect* select = nullptr;
+  const gate::RetailMax* max = nullptr;
+  explicit operator bool() const { return select != nullptr && max != nullptr; }
+};
+Fixed FixedIf(bool retail_only) {
+  if (!retail_only) return {};
+  const Fixed f{gate::CapturedRetailSelect(), gate::CapturedRetailMax()};
+  return f ? f : Fixed{};
+}
+
+constexpr uint32_t GridOf(uint32_t slot) { return kSelectGrids + slot * uint32_t(gate::kGridBytes); }
+constexpr uint32_t RowOf(uint32_t slot) { return doa4::costumes::kCountCopy + slot * doa4::costumes::kCountCopyRow; }
+
+void WriteFixedGridRow(uint8_t* base, uint32_t grid, uint32_t row, const Fixed& f) {
+  gate::WriteFixedGrid(std::span<uint8_t>(base + grid, gate::kGridBytes), *f.select);
+  gate::WriteFixedRow(std::span<uint8_t>(base + row, doa4::costumes::kCountCopyRow), *f.select, *f.max);
+}
+
+void OpenStageFlags(uint8_t* base, uint32_t slot) {
+  base[kTatamiFlags + slot] = 1;
+  base[kBiolabFlags + slot] = 1;
+}
+
+void WriteFixedSlot(uint8_t* base, uint32_t slot, const Fixed& f) {
+  WriteFixedGridRow(base, GridOf(slot), RowOf(slot), f);
+  OpenStageFlags(base, slot);
+}
+
+uint64_t GridRowDigest(const uint8_t* base, uint32_t grid, uint32_t row) {
+  std::array<uint8_t, gate::kGridBytes + doa4::costumes::kCountCopyRow> bytes;
+  std::copy_n(base + row, doa4::costumes::kCountCopyRow, std::copy_n(base + grid, gate::kGridBytes, bytes.begin()));
+  return gate::ParityDigest(bytes);
+}
+
+// The four grids, the four rows, the four Tatami flags, the four Biolab flags, in that order.
+uint64_t AllSlotsDigest(const uint8_t* base) {
+  constexpr size_t kGridsBytes = kSelectSlots * gate::kGridBytes;
+  constexpr size_t kRowsBytes = kSelectSlots * doa4::costumes::kCountCopyRow;
+  std::array<uint8_t, kGridsBytes + kRowsBytes + 2 * kSelectSlots> bytes;
+  auto at = std::copy_n(base + kSelectGrids, kGridsBytes, bytes.begin());
+  at = std::copy_n(base + doa4::costumes::kCountCopy, kRowsBytes, at);
+  at = std::copy_n(base + kTatamiFlags, kSelectSlots, at);
+  std::copy_n(base + kBiolabFlags, kSelectSlots, at);
+  return gate::ParityDigest(bytes);
+}
+
+bool TakeParityLine(std::atomic<int>& taken) { return taken.fetch_add(1, std::memory_order_relaxed) < kParityLines; }
+
+// The online word, this copy's slot and the select mode as the game reads them. Two guest calls: every register and the
+// hardware's float control word as they were (np_det_middleware.cpp CriPass).
+struct RoomReads {
+  uint32_t word = 0;
+  int32_t slot = 0, mode = 0;
+};
+RoomReads ReadRoom(PPCContext& ctx, uint8_t* base) {
+  const PPCContext saved = ctx;
+  const unsigned csr = _mm_getcsr();
+  RoomReads r;
+  r.word = Be32(base, kOnlineWord);
+  sub_8243C3B0(ctx, base);
+  r.slot = ctx.r3.s32;
+  sub_8253E3C8(ctx, base);
+  r.mode = ctx.r3.s32;
+  ctx = saved;
+  _mm_setcsr(csr);
+  return r;
+}
+
+uint32_t Cell16State(uint8_t* base) { return Be32(base, GridOf(0) + 16 * uint32_t(gate::kCellBytes) + 36); }
+
+void LogParity(uint8_t* base, const char* function, const char* route, const RoomReads& room, uint64_t before) {
+  REXLOG_INFO("[doa4][RPO] select parity: {} route={} word={} slot={} mode={} before={:016x} after={:016x} c16={} c22={} "
+              "sw={} thread={}",
+              function, route, room.word, room.slot, room.mode, before, AllSlotsDigest(base), Cell16State(base),
+              uint32_t(base[GridOf(0) + 22 * uint32_t(gate::kCellBytes)]),
+              uint32_t(base[doa4::suits::kSelectSwitch]), rex::thread::current_thread_system_id());
+}
+
+// A room whose online word is 0: the game's own tests then read this save inline (F11's Biolab branch). Once a function.
+void WarnWordZero(std::atomic<bool>& warned, const char* function) {
+  if (warned.exchange(true)) return;
+  REXLOG_WARN("[doa4][RPO] select parity: {} in a DOA ONLINE room with the online word 0: it reads this save's stage "
+              "unlocks (thread {})",
+              function, rex::thread::current_thread_system_id());
+}
+
+std::function<bool(uint8_t)> g_switch_writer_storage;  // written before guest code, called after
+std::atomic<bool> g_switch_writer_on{false};
+
+// The 24th cell's switch: 0 in a room, 1 outside. Without a writer (Alpha-152 not applied at load) nothing at all.
+void SyncSelectSwitch(uint8_t* base, bool retail_only) {
+  if (!g_switch_writer_on.load(std::memory_order_acquire)) return;
+  const uint8_t want = gate::SwitchByte(retail_only);
+  if (base[doa4::suits::kSelectSwitch] == want) return;
+  g_switch_writer_storage(want);
+}
+
+bool UlpProbeOn() {
+  static const bool on = [] {
+    const char* env = std::getenv("DOA4_ULP_PROBE");
+    return env && env[0] == '1';
+  }();
+  return on;
+}
+
 // Trace only: at the list drawer, a girl with suits whose copy is set (non-zero) but below what the writers leave.
 void CheckRowsAtDrawer(uint8_t* base) {
   static std::atomic<int> reports{0};
@@ -374,6 +528,11 @@ void doa4::suits::InstallSuitCounts(const costumes::SuitCounts& counts) {
 
 doa4::costumes::SuitCounts doa4::suits::InstalledSuitCounts() { return g_suit_counts; }
 
+void doa4::suits::InstallSelectSwitchWriter(std::function<bool(uint8_t)> writer) {
+  g_switch_writer_storage = std::move(writer);
+  g_switch_writer_on.store(true, std::memory_order_release);
+}
+
 void doa4::suits::InstallLibraryForce(const std::array<uint8_t, costumes::kCharCount>& models) {
   g_force_storage = models;
   g_force_on.store(true, std::memory_order_release);
@@ -417,7 +576,12 @@ doa4::select_window::Mode doa4::suits::WindowMode(uint32_t pointer_word) {
 
 REX_HOOK_RAW(sub_82525E80) {
   const uint32_t row = ctx.r6.u32;  // the original uses r6 as a scratch, so read it first
+  const uint32_t select = ctx.r3.u32, grid = ctx.r4.u32;
+  const Fixed fixed = FixedIf(gate::RetailOnly());
+  static std::atomic<int> lines{0};
+  const bool line = fixed && TakeParityLine(lines);
   __imp__sub_82525E80(ctx, base);
+  const uint64_t before = line ? GridRowDigest(base, grid, row) : 0;
   // What the rule below reads, the first time this fires in a process: in a launched session np::Start ran in
   // OnPostLoadXexImage, before the game's first thread, so both peers say active (and neither raises its copy).
   static std::atomic<bool> first_fill{true};
@@ -430,18 +594,211 @@ REX_HOOK_RAW(sub_82525E80) {
                                                                                     : "leaves the copy");
   }
   WriteCountRow(base, row, "sub_82525E80", (row - doa4::costumes::kCountCopy) / doa4::costumes::kCountCopyRow);
+  if (!fixed) return;
+  const uint32_t cells = Be32(base, select + 4);  // the original stored its cell count there
+  if (gate::FixedGridFits(cells)) {
+    WriteFixedGridRow(base, grid, row, fixed);
+  } else {
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true)) {
+      REXLOG_WARN("[doa4][RPO] select parity: sub_82525E80 filled a grid of {} cells, not 24, in a DOA ONLINE room; left "
+                  "alone (thread {})",
+                  cells, rex::thread::current_thread_system_id());
+    }
+  }
+  if (line) LogParity(base, "sub_82525E80", "local", ReadRoom(ctx, base), before);
 }
 
 REX_HOOK_RAW(sub_82523C18) {
+  const Fixed fixed = FixedIf(gate::RetailOnly());
+  static std::atomic<int> lines{0};
+  const bool line = fixed && TakeParityLine(lines);
   __imp__sub_82523C18(ctx, base);
+  const uint64_t before = line ? AllSlotsDigest(base) : 0;
   for (uint32_t p = 0; p < doa4::costumes::kCountCopyPlayers; ++p) {
     WriteCountRow(base, doa4::costumes::kCountCopy + p * doa4::costumes::kCountCopyRow, "sub_82523C18", p);
   }
+  if (!fixed) return;
+  for (uint32_t p = 0; p < kSelectSlots; ++p) WriteFixedSlot(base, p, fixed);
+  if (line) LogParity(base, "sub_82523C18", "sync", ReadRoom(ctx, base), before);
+}
+
+// The select screen's start-up (r3 = select object). It waits inside for its loads, so every decision is taken at entry
+// and the writes after it use the entry's values. Its stage list call comes before it fills any slot, hence the writes
+// before it; it fills the Biolab flag from the save inline, hence the flags again after it.
+REX_HOOK_RAW(sub_82521478) {
+  const bool retail_only = gate::RetailOnly();
+  const Fixed fixed = FixedIf(retail_only);
+  SyncSelectSwitch(base, bool(fixed));
+  const uint32_t word = Be32(base, kOnlineWord);
+  const bool write = fixed && word != 0;
+  static std::atomic<int> lines{0};
+  const bool line = fixed && TakeParityLine(lines);
+  const uint64_t before = line ? AllSlotsDigest(base) : 0;
+  const RoomReads room = line ? ReadRoom(ctx, base) : RoomReads{};
+  if (fixed && word == 0) {
+    static std::atomic<bool> warned{false};
+    WarnWordZero(warned, "sub_82521478");
+  }
+  if (write) {
+    for (uint32_t p = 0; p < kSelectSlots; ++p) {
+      WriteFixedSlot(base, p, fixed);
+      rex::memory::store_and_swap<uint32_t>(base + kGridPairs + 8 * p, GridOf(p));
+      rex::memory::store_and_swap<uint32_t>(base + kGridPairs + 8 * p + 4, uint32_t(gate::kGridCells));
+    }
+  }
+  __imp__sub_82521478(ctx, base);
+  if (write) {
+    for (uint32_t p = 0; p < kSelectSlots; ++p) OpenStageFlags(base, p);
+  }
+  if (line) LogParity(base, "sub_82521478", "kept", room, before);
+  if (!retail_only && UlpProbeOn()) {
+    uint32_t tag = 0;
+    for (uint32_t k = 0; k < kTagStages; ++k) tag += base[kTagAllowed + kTagStride * k] == 1 ? 1 : 0;
+    REXLOG_INFO("[doa4][RPO] ulp probe: sw={} tag={} c16={} thread={}", uint32_t(base[doa4::suits::kSelectSwitch]), tag,
+                Cell16State(base), rex::thread::current_thread_system_id());
+  }
+}
+
+// The snapshot of this save's unlocks that the copy sends (built at kSelectSnapshot). Digests over bytes 2..26 only: the
+// 23 counts and the two stage flags; the others are this copy's slot and cursor words.
+REX_HOOK_RAW(sub_82523A38) {
+  const Fixed fixed = FixedIf(gate::RetailOnly());
+  static std::atomic<int> lines{0};
+  const bool line = fixed && TakeParityLine(lines);
+  __imp__sub_82523A38(ctx, base);
+  if (!fixed) return;
+  const std::span<uint8_t> snapshot(base + kSelectSnapshot, gate::kSnapshotBytes);
+  const std::span<const uint8_t> unlocks = snapshot.subspan(2, 25);
+  const uint64_t own = line ? gate::ParityDigest(unlocks) : 0;
+  gate::WriteFixedSnapshot(snapshot, *fixed.select, *fixed.max);
+  if (line) {
+    REXLOG_INFO("[doa4][RPO] select parity: snapshot own={:016x} fixed={:016x} thread={}", own,
+                gate::ParityDigest(unlocks), rex::thread::current_thread_system_id());
+  }
+}
+
+// The stage list: in a room every stage may be picked in Tag (DV5). The 17 bytes are opened for the call and only those
+// opened here are put back, so the Extras option "All stages in Tag battle" and its box are never changed. No lock is
+// held across the call. Accepted race: the Esc menu toggling that option inside this call (the next toggle or start puts
+// it right).
+REX_HOOK_RAW(sub_82537458) {
+  const Fixed fixed = FixedIf(gate::RetailOnly());
+  if (!fixed) {
+    __imp__sub_82537458(ctx, base);
+    return;
+  }
+  if (Be32(base, kOnlineWord) == 0) {
+    static std::atomic<bool> warned{false};
+    WarnWordZero(warned, "sub_82537458");
+  }
+  const auto gather = [base] {
+    std::array<uint8_t, kTagStages> allowed;
+    for (uint32_t k = 0; k < kTagStages; ++k) allowed[k] = base[kTagAllowed + kTagStride * k];
+    return allowed;
+  };
+  const auto scatter = [base](const std::array<uint8_t, kTagStages>& from, const std::array<uint8_t, kTagStages>& to) {
+    for (uint32_t k = 0; k < kTagStages; ++k) {
+      if (from[k] != to[k]) base[kTagAllowed + kTagStride * k] = to[k];
+    }
+  };
+  std::array<uint8_t, kTagStages> allowed = gather();
+  const std::array<uint8_t, kTagStages> closed = allowed;
+  const uint32_t opened = gate::OpenTagWindow(allowed);
+  scatter(closed, allowed);
+  __imp__sub_82537458(ctx, base);
+  allowed = gather();
+  const std::array<uint8_t, kTagStages> found = allowed;
+  gate::CloseTagWindow(allowed, opened);
+  scatter(found, allowed);
+  static std::atomic<int> logs{0};
+  if (logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+    REXLOG_INFO("[doa4][RPO] stage list: all stages in Tag ({} were closed) thread={}", std::popcount(opened),
+                rex::thread::current_thread_system_id());
+  }
+}
+
+// The stage rules (r3 = 1 open, 0 not). sub_82524490: Nassau Station. sub_82524540(r3 = stage id): 12 Biolab Core and 23
+// Tatami, any other id is the original's. sub_82537350, below, is Tatami's rule by the save.
+REX_HOOK_RAW(sub_82524490) {
+  if (FixedIf(gate::RetailOnly())) {
+    ctx.r3.u64 = 1;
+    return;
+  }
+  __imp__sub_82524490(ctx, base);
+}
+
+REX_HOOK_RAW(sub_82524540) {
+  const uint32_t stage = ctx.r3.u32;
+  if ((stage == 12 || stage == 23) && FixedIf(gate::RetailOnly())) {
+    ctx.r3.u64 = 1;
+    return;
+  }
+  __imp__sub_82524540(ctx, base);
+}
+
+// The pick that stands in for a missing character (r3 = mode: whose locks count; r4, r5, r6 = where the be32 character,
+// costume and model go). In a room the mode is ignored (its two values read this save and this copy's cells) and the
+// original does not run; the draws are the game's own (the hooked sub_8276B770) and the model comes from the hooked
+// lookup. Neither caller reads r3 (recomp.19.cpp:32043, 36750); it is left as the model, as the original leaves it.
+REX_HOOK_RAW(sub_82523638) {
+  const Fixed fixed = FixedIf(gate::RetailOnly());
+  if (!fixed) {
+    __imp__sub_82523638(ctx, base);
+    return;
+  }
+  const uint32_t character_at = ctx.r4.u32, costume_at = ctx.r5.u32, model_at = ctx.r6.u32;
+  const uint64_t lr = ctx.lr;
+  const gate::FixedPick pick = gate::FixedRandomPick(*fixed.select, *fixed.max, [&] {
+    sub_8276B770(ctx, base);
+    ctx.lr = lr;
+    return ctx.r3.u32;
+  });
+  rex::memory::store_and_swap<uint32_t>(base + character_at, uint32_t(pick.character));
+  rex::memory::store_and_swap<uint32_t>(base + costume_at, pick.costume);
+  ctx.r3.u64 = pick.character;
+  ctx.r4.u64 = pick.costume & 0xFF;
+  ctx.r5.u64 = 0;
+  sub_82526B78(ctx, base);
+  ctx.lr = lr;
+  rex::memory::store_and_swap<uint32_t>(base + model_at, ctx.r3.u32);
+}
+
+// The room's other picker (DV7: not opened by this plan; its line says whether it runs in a room). sub_8253A8D8 returns
+// only when that picker ends, so the line comes first. sub_82539538 is its cursor step, the other reader of the switch.
+REX_HOOK_RAW(sub_8253A8D8) {
+  if (FixedIf(gate::RetailOnly())) {
+    static std::atomic<int> logs{0};
+    if (logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+      REXLOG_INFO("[doa4][RPO] in-room picker ran thread={}", rex::thread::current_thread_system_id());
+    }
+  }
+  __imp__sub_8253A8D8(ctx, base);
+}
+
+REX_HOOK_RAW(sub_82539538) {
+  SyncSelectSwitch(base, bool(FixedIf(gate::RetailOnly())));
+  __imp__sub_82539538(ctx, base);
+}
+
+// The commit's line (doa4_doa2u_hooks.cpp, the hook on sub_82525848, first thing on every path): what every slot holds
+// when a pick is committed. `player`: the select struct's index, -1 when it has none.
+extern "C" void doa4_rpo_commit_line(uint8_t* base, int player) {
+  if (!FixedIf(gate::RetailOnly())) return;
+  static std::atomic<int> lines{0};
+  if (!TakeParityLine(lines)) return;
+  REXLOG_INFO("[doa4][RPO] select parity: commit slot={} digest={:016x} thread={}", player, AllSlotsDigest(base),
+              rex::thread::current_thread_system_id());
 }
 
 // The Tatami stage's rule (r3 returned, no argument): see the header comment. The original is a pure function of the
-// profile (lwz 23752(0x8303xxxx) = unlocks::kProfilePointer), so ours answers from the same bytes.
+// profile (lwz 23752(0x8303xxxx) = unlocks::kProfilePointer), so ours answers from the same bytes. In a DOA ONLINE room
+// the answer is 1 (the fixed set's stage rules).
 REX_HOOK_RAW(sub_82537350) {
+  if (FixedIf(gate::RetailOnly())) {
+    ctx.r3.u64 = 1;
+    return;
+  }
   static const bool trace = std::getenv("DOA4_SUITS_TATAMI_TRACE") != nullptr;
   if (!g_suit_counts_on.load(std::memory_order_acquire) || !CountCopyOffline()) {  // a session keeps the game's rule
     __imp__sub_82537350(ctx, base);

@@ -38,6 +38,10 @@
 #include "doa4_doa2u_swap_lock.h"
 #include "generated/default/dead_or_alive_4_init.h"
 
+// doa4_suits_hooks.cpp (real online, unlock parity plan Task 2): the commit's parity line; outside a DOA ONLINE room it
+// does nothing.
+extern "C" void doa4_rpo_commit_line(uint8_t* base, int player);
+
 namespace swap_lock = doa4::doa2u_swap_lock;
 
 // ---- entry/exit wrappers ----------------------------------------------------------------------------------------
@@ -335,8 +339,10 @@ REX_HOOK_RAW(sub_82524D78) {
 // sub_82525848(r3 = context, r4 = select struct, r5 = variant): the commit. Clears that player's open list on every
 // call; at the nine confirm sites of sub_82525200, an outfit with R = 1 gets Fold(0, u, U) for r5 (ConfirmVariant).
 // It also records the cursor costume and the variant committed, which the box shows afterwards (looks ruling LK9: the
-// body's own sub_82526CF0(struct, 1) call, the fight pose, comes after `open` is cleared).
+// body's own sub_82526CF0(struct, 1) call, the fight pose, comes after `open` is cleared). First of all, on every path,
+// the DOA ONLINE rooms' log line (doa4_rpo_commit_line), which changes nothing.
 REX_HOOK_RAW(sub_82525848) {
+  doa4_rpo_commit_line(base, sel::PlayerIndex(ctx.r4.u32));
   if (!sel::AnyOutfits()) return __imp__sub_82525848(ctx, base);
   const uint32_t s = ctx.r4.u32;
   const int player = sel::PlayerIndex(s);

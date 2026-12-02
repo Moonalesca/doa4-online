@@ -757,6 +757,7 @@ DOA2U_TEST_IMP(sub_82783700)
 // case here drives them (tests/host/doa2u_select_host_test.cpp tests their decisions).
 DOA2U_TEST_IMP(sub_82525200)
 DOA2U_TEST_IMP(sub_82525848)
+extern "C" void doa4_rpo_commit_line(uint8_t*, int) {}  // doa4_suits_hooks.cpp's log line, not linked here
 DOA2U_TEST_IMP(sub_82526B78)
 DOA2U_TEST_IMP(sub_825249A0)  // Task 8's reset hooks (no case drives them either)
 DOA2U_TEST_IMP(sub_82524D78)

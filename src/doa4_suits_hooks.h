@@ -1,9 +1,10 @@
 // doa4_suits_hooks.h
-// Guards for the swimsuit costumes (spec section 6) and two test switches.
+// Guards for the swimsuit costumes (spec section 6), two test switches and (real online) the 24th select cell's switch.
 
 #pragma once
 
 #include <cstdint>
+#include <functional>
 
 #include "doa4_costumes.h"
 #include "doa4_select_window.h"
@@ -56,5 +57,12 @@ costumes::SuitCounts InstalledSuitCounts();
 // the forced model. Called once, in a lobby process only, from OnPostSetup before any guest code runs; never called, no
 // request is changed.
 void InstallLibraryForce(const std::array<uint8_t, costumes::kCharCount>& models);
+
+// The byte that makes the 24th select cell reachable (0 in the image, 1 with Alpha-152 applied at load).
+inline constexpr uint32_t kSelectSwitch = 0x821B52A7;
+// Unlock parity plan Task 2 (real online): how the select hooks write that byte (a read-only page of the image): the
+// writer puts `value` there under its own lock and returns whether the byte holds it now. Called once, only with
+// Alpha-152 applied at load, before any guest code runs; never called, the byte is never written.
+void InstallSelectSwitchWriter(std::function<bool(uint8_t)> writer);
 
 }  // namespace doa4::suits

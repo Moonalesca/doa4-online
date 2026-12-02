@@ -11,7 +11,7 @@
 // status 3, a re-join, a ROOM_GONE, a lost server link and the take-over of a silent host change nothing. Outside rooms
 // it is false.
 //
-// It is read at two places (src/doa4_suits_hooks.cpp):
+// It is read at three places (src/doa4_suits_hooks.cpp; its commit line is called from src/doa4_doa2u_hooks.cpp):
 // (a) where the choice is made: the hooks on the select screen's two count-copy writers sub_82525E80 and sub_82523C18
 //     call ApplyRow (under RetailOnly: no RaiseRow, each entry cut to the image's own maximum of that character; else
 //     RaiseRow as before and nothing else), and the RANDOM hook on sub_825211D0 under RetailOnly draws the costume from
@@ -20,10 +20,16 @@
 // (b) where the costume is resolved and loaded: the hook on the lookup sub_82526B78 calls RetailLookup (fix round 1,
 //     R258), so both PCs want the retail model; the hook on sub_823FE870 calls RedirectLoad under RetailOnly before
 //     costumes::DecideLoad, the backstop.
+// (c) where the select screens' state is built (unlock parity plan Task 2; only with both captures below): the same two
+//     count-copy hooks, after (a), and the hooks on sub_82523A38 and sub_82521478 write the fixed set over the grids,
+//     the rows, the stage flags and the sent snapshot; sub_82537458 opens the Tag window; sub_82524490, sub_82524540
+//     and sub_82537350 answer the stage rules; sub_82523638 takes FixedRandomPick; sub_82521478 and sub_82539538 keep
+//     the 24th cell's switch at SwitchByte (outside a room 1 again, only with Alpha-152 applied at load).
 //
 // The retail maximum per character is the image's own kMax byte (costume_lists::kMax), captured by the app under
 // DOA4_RP=online only, in OnPostLoadXexImage before SetUpExtras() (the Extras boxes raise kMax there; Apply raises it
-// later in SetUpSuits), with kCharCount bytes (R252). Without the capture the mode cannot honour RetailOnly: rpo_live's
+// later in SetUpSuits), with kCharCount bytes (R252), and with it the fixed set's source (RetailSelect; without that
+// one there is no maximum either). Without the capture the mode cannot honour RetailOnly: rpo_live's
 // AtPostSetup then makes an offline start with kNoTablesText, and starts no client and no carrier (R256).
 //
 // Threads: SetRetailMax, SetRetailSelect and SetLoadFacts run once each before any guest code and are never changed
@@ -120,7 +126,8 @@ uint32_t RedirectLoad(uint8_t character, uint32_t requested_model, const LoadFac
 uint32_t RetailLookup(uint8_t character, uint32_t model, bool retail_only, const LoadFacts& facts);
 
 // ---- the fixed set (unlock parity plan Task 1): what every copy in a DOA ONLINE room offers on its select screens,
-// from the image's own tables alone, never from a save or a received snapshot (the same bytes on both PCs). Pure. ----
+// from the image's own tables alone, never from a save or a received snapshot (the same bytes on both PCs). Pure, except
+// the stored capture: SetRetailSelect (writes it) and CapturedRetailSelect (reads it). ----
 inline constexpr size_t kGridCells = 24, kCellBytes = 40, kGridBytes = kGridCells * kCellBytes;  // 960
 inline constexpr size_t kProfileChars = 23, kSnapshotBytes = 36;
 inline constexpr uint8_t kAlpha152Char = 0x10, kRandomCellId = 0xFF;

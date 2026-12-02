@@ -4162,15 +4162,31 @@ class DeadOrAlive4App : public rex::ReXApp {
 
   // Real online Task 21 (R252): kCharCount bytes from costume_lists::kMax, as the image holds them (OnPostLoadXexImage
   // calls this under DOA4_RP=online only, before SetUpExtras), handed to the gate. Without guest memory nothing is
-  // captured, and rpo_live's AtPostSetup then makes an offline start (R256).
+  // captured, and rpo_live's AtPostSetup then makes an offline start (R256). With the maxima the image's own select cells
+  // (23 of 40 bytes), the stand-in record and the profile index table (unlock parity plan Task 2): without them there is
+  // no maximum either, so a room never runs with half of the fixed set.
   void CaptureRetailCostumeMax() {
     rex::Runtime* rt = runtime();
     rex::memory::Memory* memory = rt ? rt->memory() : nullptr;
     std::optional<doa4::rpo::gate::RetailMax> max;
+    std::optional<doa4::rpo::gate::RetailSelect> select;
     if (memory) {
+      namespace gate = doa4::rpo::gate;
       const uint8_t* kmax = memory->TranslateVirtual<uint8_t*>(doa4::costume_lists::kMax);
-      if (kmax) max = doa4::rpo::gate::CaptureRetailMax(std::span<const uint8_t>(kmax, doa4::costumes::kCharCount));
+      if (kmax) max = gate::CaptureRetailMax(std::span<const uint8_t>(kmax, doa4::costumes::kCharCount));
+      constexpr uint32_t kSelectCells = 0x82F5EF30;  // the Versus select table (24 cells; the last is filled at boot)
+      constexpr size_t kImageCells = gate::kGridCells - 1;
+      const uint8_t* cells = memory->TranslateVirtual<uint8_t*>(kSelectCells);
+      const uint8_t* stand_in = memory->TranslateVirtual<uint8_t*>(doa4::tweaks::kSelectStandIn);
+      const uint8_t* chars = memory->TranslateVirtual<uint8_t*>(doa4::unlocks::kProfileIndexToChar);
+      if (cells && stand_in && chars) {
+        select = gate::CaptureRetailSelect(std::span<const uint8_t>(cells, kImageCells * gate::kCellBytes),
+                                           std::span<const uint8_t>(stand_in, gate::kCellBytes),
+                                           std::span<const uint8_t>(chars, gate::kProfileChars));
+      }
     }
+    if (!select) max.reset();
+    doa4::rpo::gate::SetRetailSelect(select);
     doa4::rpo::gate::SetRetailMax(max);
     if (max) {
       REXLOG_INFO("[doa4][RPO] retail max captured: {} characters", max->count);
@@ -4258,6 +4274,31 @@ class DeadOrAlive4App : public rex::ReXApp {
     const bool running_alpha152 = patcher_.IsOn(guest_, doa4::tweaks::kAlpha152);
     doa4::alpha_select::Enable(running_alpha152);  // before any guest code: the boot copy's hook reads it
     running_alpha152_.store(running_alpha152 ? 1 : 0, std::memory_order_release);
+    if (running_alpha152) {
+      // Unlock parity plan Task 2 (real online): the 24th select cell's switch is hers; in a DOA ONLINE room it reads 0,
+      // as on a PC without her, and 1 again outside (doa4_suits_hooks.cpp SyncSelectSwitch). Never installed without her.
+      // It runs on guest threads: its own lock, and copies of what it calls (never `this`).
+      doa4::suits::InstallSelectSwitchWriter([read = guest_.read, write = guest_.write,
+                                              protect = protect_](uint8_t value) {
+        static std::mutex mutex;
+        static std::atomic<bool> warned_locked{false}, warned_open{false};
+        constexpr uint32_t kSwitch = doa4::suits::kSelectSwitch;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (read(kSwitch) == value) return true;
+        if (!protect(kSwitch, 1, true)) {
+          if (!warned_locked.exchange(true)) {
+            REXLOG_WARN("[doa4][RPO] select switch {:#010x} could not be made writable; it stays {}", kSwitch,
+                        read(kSwitch));
+          }
+          return false;
+        }
+        write(kSwitch, value);
+        if (!protect(kSwitch, 1, false) && !warned_open.exchange(true)) {
+          REXLOG_WARN("[doa4][RPO] select switch {:#010x} = {}, but it could not be made read-only again", kSwitch, value);
+        }
+        return true;
+      });
+    }
     StartExtrasTestWatcher();
   }
 
