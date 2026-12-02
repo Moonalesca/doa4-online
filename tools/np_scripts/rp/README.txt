@@ -64,7 +64,24 @@ Its rpo.log is <run>/ud/online/rpo.log (its own user data root). Its online iden
 without one makes its own at the first start, but a save copied from an earlier online run carries it, and two copies
 started from such saves sign in as one player (the server replaces the older sign-in). So under --rp online a pair whose
 two save sources both hold online/identity with equal bytes is refused ("copies 1 and 2 would sign in as one player:
-..."), unless --same-identity asks for it (review T3).
+..."), unless --same-identity asks for it (review T3). With --copies 3 every pair of the three saves is compared, one
+refusal line per equal pair naming its two copies ("copies 1 and 3 would sign in as one player: ..."); a save without a
+readable identity is left out of the comparisons.
+
+Three copies (room-cap trial, RC-0)
+-----------------------------------
+--copies 3 (with --rp online and --server-run-dir only; refused with --solo, without --rp online and without
+--server-run-dir; --copies takes 2, the default, or 3) runs a third copy, <DIR>/NAME_3, launched after copies 1 and 2 and
+given what they get under --rp online with the local server (the same arguments and DOA4_RPO_* values; --block-direct-copy
+3 picks it). --userdata-3, --mask-3 and --delay-3 are its forms of the -1/-2 options (same values and checks; each refused
+without --copies 3: "--mask-3: copy 3 does not run without --copies 3"). It has no --index-3 or --name-3 (online passes
+neither to the game): its verdict lines read "copy 3: index 3 name PLAYER3 run <DIR>/NAME_3" and then the per-copy lines
+of copies 1 and 2. --index-N and --name-N still check copies 1 and 2 only. Every guard of the run covers it (its save
+source, its run folder, ending, the process listings, judging). --server-room-cap N (1 to 16, digits only, no leading
+zero; needs --server-run-dir) passes "--room-cap N" to rpo_server.py start, after its other arguments, which writes
+"room_cap": N into D/d4ro.json (without it the file has no room_cap, and the server keeps its default of 2 members a
+room); the verdict file then has the line "server room cap: N" (or "server room cap: N (server not started)") after the
+"server:" line. Whether three real copies can run on one PC (their UDP ports) is not something the driver decides.
 
 The local server (real online Task 18, rulings R177-R192)
 --------------------------------------------------------
@@ -107,6 +124,7 @@ after the copies:
   - a `server stop` step (see Scenario files) runs that stop at its place in the scenario instead (once: nothing is
     stopped at the end), and the counts are then not read.
   - the verdict file has the lines "server: <the rpo_server line the start printed>" (or "server: not started: <why>"),
+    with --server-room-cap N "server room cap: N" (see Three copies),
     "server counts: <the newest counts line from the word counts on>" ("server counts: none within <S> s" and "not judged:
     no server counts line within <S> s"; "server counts: not read (stopped by step <i>)" after a server stop step) and
     "server log: copied to <DIR>/NAME_server.log", after the "made beside:" line. Under --rp online the copy's mode line
@@ -139,9 +157,12 @@ mask reaches the queue only through queued frames). So a scenario that needs use
 
 Scenario files
 --------------
-One step per line; blank lines and lines starting with # are skipped. A step names the copy first: 1, 2 or both (under
---solo, `both` is copy 1 and a step for copy 2 is refused with its line number). Steps run one after the other; a step for
-`both` is done on both copies before the next step starts.
+One step per line; blank lines and lines starting with # are skipped. A step names the copy first: 1, 2, 3, both or all
+(under --solo, `both` and `all` are copy 1 and a step for copy 2 is refused with its line number). `both` is copies 1 and
+2 in every run; `all` is every copy the run has (1 under --solo, 1 and 2, or 1, 2 and 3 with --copies 3); `3` is copy 3,
+and a step for it without --copies 3 is refused ("line N: a step for copy 3 without --copies 3 (<line>)"); any other word
+is "'<word>' is not a copy (1, 2, 3, both or all)". Steps run one after the other; a step for `both` or `all` is done on
+each of its copies, in number order, before the next step starts. Below, 1|2|both stands for every who-word.
 
   1|2|both pad <script line>; <script line>...
       Writes the script lines (np_core.h grammar: "<frames> <pad> ...", "random ...", "connect ...", "shot", "quit") into
