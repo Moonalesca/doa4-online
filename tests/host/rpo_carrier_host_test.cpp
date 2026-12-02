@@ -2237,11 +2237,15 @@ std::optional<Bytes> TakeRelayTo(Rig& r, uint32_t to) {
     return m && m->chan == 0 && m->to == to;
   });
 }
-std::vector<Bytes> GameDrain(Rig& r) {
+// Every datagram the game would get, in order; with `from`, each entry's sending member number too (review F2).
+std::vector<Bytes> GameDrain(Rig& r, std::vector<uint32_t>* from = nullptr) {
   std::vector<Bytes> v;
   Bytes d;
   uint32_t f = 0;
-  while (r.car.RecvForGame(&d, &f)) v.push_back(d);
+  while (r.car.RecvForGame(&d, &f)) {
+    v.push_back(d);
+    if (from) from->push_back(f);
+  }
   return v;
 }
 bool SameNewCounters(const CarrierCounters& a, const CarrierCounters& b) {
@@ -2331,8 +2335,11 @@ void LostPrimaryFilledByRepeat() {
   CHECK(Forward(b, relays[0]) && Forward(b, relays[1]));
   CHECK(FramesOf(GameDrain(b)) == Frames({1, 2}));
   CHECK(Forward(b, relays[3]));  // relays[2] is lost
-  const auto got = GameDrain(b);
+  std::vector<uint32_t> from;
+  const auto got = GameDrain(b, &from);
   CHECK(got.size() == 2 && got[0] == In(3) && got[1] == In(4));
+  // review F2: the repeat (frame 3) and the bundled primary (frame 4) are both from member 4097
+  CHECK(from.size() == 2 && from[0] == kMe && from[1] == kMe);
   const auto c = b.car.counters();
   // dups: datagram 2's repeat (frame 1) and datagram 4's repeats of frames 1 and 2; used: datagram 4's frame 3
   CHECK(c.repeats_used == 1 && c.repeats_dup == 1 + 2 && c.delivered == 3);
@@ -2420,9 +2427,12 @@ void BundleAppliesOnDirectAndRelay() {
     };
     const Bytes i1 = In(1, match), i2 = In(2, match), i3 = In(3, match);
     bool ok = feed(i1) && feed(Bundle(i3, {i1, i2})) && feed(Bundle(i3, {Input(match, kMwSender3, kMwF + 2)}));
-    const auto got = GameDrain(r);
+    std::vector<uint32_t> from;
+    const auto got = GameDrain(r, &from);
     const CarrierCounters c = r.car.counters();
     ok = ok && got.size() == 3 && got[0] == i1 && got[1] == i2 && got[2] == i3;
+    // review F2: the plain input, the repeat (i2) and the bundled primary (i3) are all from member 2
+    ok = ok && from.size() == 3 && from[0] == kMwFrom && from[1] == kMwFrom && from[2] == kMwFrom;
     ok = ok && c.repeats_used == c0.repeats_used + 1 && c.repeats_dup == c0.repeats_dup + 1 &&
          c.bundles_bad == c0.bundles_bad + 1 && c.delivered == c0.delivered + 2 &&
          c.direct_received == c0.direct_received + (direct ? 2u : 0u);
@@ -2909,6 +2919,162 @@ void TwoSendersTwoMembers() {
   r.car.Stop();
 }
 
+// ---- review fix round 1 (rulings P4-13..P4-16) ----
+
+// Two real carriers (A = kMe sends to B = kB, relay; B's fake forwards every datagram): A sends the given inputs to
+// B; returns what B's game gets, with B's counters.
+std::vector<Bytes> SendThroughPair(const wire::Token& tok, const std::vector<Bytes>& inputs, CarrierCounters* ca,
+                                   CarrierCounters* cb, std::vector<Bytes>* on_wire) {
+  Rig a, b;
+  if (!a.Up() || !b.Up(false, false, nullptr, kB)) return {};
+  a.car.SetRoom(Room(tok, {kMe, kB}));
+  b.car.SetRoom(Room(tok, {kMe, kB}));
+  for (const Bytes& in : inputs) {
+    CHECK(a.car.SendFromGame(kB, in));
+    const auto rl = TakeRelayTo(a, kB);
+    const auto m = rl ? wire::DecodeRelay(*rl) : std::nullopt;
+    on_wire->push_back(m ? m->payload : Bytes{});
+    CHECK(Forward(b, rl));
+  }
+  *ca = a.car.counters();
+  *cb = b.car.counters();
+  const auto got = GameDrain(b);
+  a.car.Stop();
+  b.car.Stop();
+  return got;
+}
+
+// Review F1 (P4-13): inputs of two senders interleaved to one member in one match. A bundle never mixes senders (the
+// receiver refuses such a bundle whole: rpo_match.h:59-62), so every primary is delivered. Wrong version: the history
+// keyed by destination and match id only (delivered 1 of 6, bundles_bad 5 in the review's demonstration).
+void MixedSendersEveryPrimaryDelivered() {
+  std::vector<Bytes> in;
+  for (uint32_t k = 1; k <= 6; ++k) in.push_back(In(k, kMwMatch, k % 2 ? kMwSender : kMwSender3));
+  CarrierCounters ca, cb;
+  std::vector<Bytes> on_wire;
+  const auto got = SendThroughPair(Tok(0xC5), in, &ca, &cb, &on_wire);
+  std::printf("  mixed senders: %zu of 6 delivered, bundles_bad %u, bundles_sent %u\n", got.size(), cb.bundles_bad,
+              ca.bundles_sent);
+  CHECK(got == in && cb.delivered == 6 && cb.bundles_bad == 0);
+  CHECK(ca.bundles_sent == 0);  // every input's sender differs from the one before: each history holds one sender
+}
+
+// Review F1: A,A,A,B,B,B,B,B: all 8 primaries delivered, and the first B leaves plain (the switch empties the
+// history); the B after it carries only that B.
+void SenderSwitchEveryPrimaryDelivered() {
+  std::vector<Bytes> in;
+  for (uint32_t k = 1; k <= 8; ++k) in.push_back(In(k, kMwMatch, k <= 3 ? kMwSender : kMwSender3));
+  CarrierCounters ca, cb;
+  std::vector<Bytes> on_wire;
+  const auto got = SendThroughPair(Tok(0xC6), in, &ca, &cb, &on_wire);
+  std::printf("  sender switch: %zu of 8 delivered, bundles_bad %u\n", got.size(), cb.bundles_bad);
+  CHECK(got == in && cb.delivered == 8 && cb.bundles_bad == 0);
+  CHECK(on_wire.size() == 8 && on_wire[3] == in[3] && IsBundleOf(on_wire[4], in[4], {in[3]}));
+  CHECK(on_wire.size() == 8 && IsBundleOf(on_wire[2], in[2], {in[0], in[1]}));
+}
+
+// Review F4 (P4-15), D13: repeats() is called once per SendFromGame with no carrier lock held: the lambda takes the
+// carrier mutex itself (counters()), which would deadlock or abort if the carrier held it.
+void RepeatsCalledWithoutCarrierLock() {
+  Rig r;
+  std::atomic<int> calls{0};
+  r.repeats = [&r, &calls] {
+    (void)r.car.counters();
+    ++calls;
+    return 4;
+  };
+  const wire::Token tok = Tok(0xC7);
+  CHECK(MwUp(r, tok));
+  CHECK(SendWire(r, kMwFrom, In(1)) == In(1));
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(2)), In(2), {In(1)}));
+  CHECK(SendWire(r, kMwFrom, Bytes{1}) == Bytes{1});
+  CHECK(calls.load() == 3);
+  r.car.Stop();
+}
+
+// Review F4: a DIRECT send bundles like a RELAY one. The TwoCarriers fixture (both switch to DIRECT); A sends two
+// inputs to B as DIRECT; B's counters show the second carried the first as a repeat (a duplicate there), and B's
+// game gets both, from 4097. Wrong version: DIRECT sends the input unbundled.
+void DirectSendIsBundled() {
+  Lines* la = OwnLog();
+  Lines* lb = OwnLog();
+  Rig a, b;
+  CHECK(a.Up(true, false, la, kMe) && b.Up(true, false, lb, kB));
+  const wire::Token tok = Tok(0xC8);
+  const uint32_t t0 = 700000;
+  SetBoth(a, b, t0);
+  const wire::Members m = RoomEp(tok, {{kMe, a.Ep()}, {kB, b.Ep()}});
+  a.car.SetRoom(m);
+  b.car.SetRoom(m);
+  for (uint32_t k = 0; k < 3; ++k) {
+    SetBoth(a, b, t0 + 250 * k);
+    CHECK(W([&] { return a.car.counters().direct_answers == k + 1 && b.car.counters().direct_answers == k + 1; }));
+  }
+  CHECK(a.car.counters().switches == 1 && b.car.counters().switches == 1);
+  CHECK(a.car.SendFromGame(kB, In(1)) && a.car.SendFromGame(kB, In(2)));
+  CHECK(W([&] { return b.car.counters().direct_received == 2; }));
+  const CarrierCounters ca = a.car.counters(), cb = b.car.counters();
+  std::vector<uint32_t> from;
+  const auto got = GameDrain(b, &from);
+  CHECK(ca.direct_sent == 2 && ca.relays_queued == 0 && ca.bundles_sent == 1 && ca.repeats_sent == 1);
+  CHECK(cb.repeats_dup == 1 && cb.repeats_used == 0 && cb.bundles_bad == 0);
+  CHECK(got.size() == 2 && got[0] == In(1) && got[1] == In(2) && from.size() == 2 && from[0] == kMe && from[1] == kMe);
+  a.car.Stop();
+  b.car.Stop();
+}
+
+// Review F4: WaitInput(100 ms) with no input sleeps: the calling thread's CPU time over the call is under 50 ms (a
+// busy PC adds wall time, not this thread's CPU time). Wrong version: a timer due at once, so the wait spins.
+void WaitInputDoesNotSpin() {
+  Rig r;
+  const wire::Token tok = Tok(0xC9);
+  CHECK(MwUp(r, tok));
+  const auto cpu_us = [] {
+    FILETIME c, e, k, u;
+    GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u);
+    const auto v = [](const FILETIME& f) { return (uint64_t(f.dwHighDateTime) << 32 | f.dwLowDateTime) / 10; };
+    return v(k) + v(u);
+  };
+  // GetThreadTimes counts in clock ticks (15.6 ms by default), so it sees a spin but not a fast poll. The thread's cycle
+  // count is exact: a timer due "at once" (due time 0) fires about every 0.5 ms (measured: logs/t4f1_due0.log), about
+  // 200 wakes in 100 ms, millions of cycles; one sleeping wait costs tens of thousands.
+  ULONG64 k0 = 0, k1 = 0;
+  QueryThreadCycleTime(GetCurrentThread(), &k0);
+  const uint64_t c0 = cpu_us();
+  const int64_t t0 = WallUs();
+  const bool woke = r.car.WaitInput(std::chrono::milliseconds(100));
+  const int64_t wall_ms = (WallUs() - t0) / 1000;
+  const uint64_t cpu_ms = (cpu_us() - c0) / 1000;
+  QueryThreadCycleTime(GetCurrentThread(), &k1);
+  std::printf("  WaitInput(100 ms): %d after %lld ms wall, %llu ms of this thread's CPU, %llu cycles\n", int(woke),
+              (long long)wall_ms, (unsigned long long)cpu_ms, (unsigned long long)(k1 - k0));
+  CHECK(!woke && wall_ms >= 80 && cpu_ms < 50);
+  CHECK(k1 - k0 < 2000000);
+  r.car.Stop();
+}
+
+// Review F4: "a 2 ms wait is 2 ms": the median of 20 WaitInput(2 ms) with no input is under 10 ms (slack for a busy
+// PC; a plain waitable timer runs to the system tick, 15.6 ms by default). Wrong version: the timer made without the
+// high-resolution flag.
+void WaitInputShortWaitIsShort() {
+  Rig r;
+  const wire::Token tok = Tok(0xCA);
+  CHECK(MwUp(r, tok));
+  std::vector<int64_t> us;
+  bool any = false;
+  for (int i = 0; i < 20; ++i) {
+    const int64_t t0 = WallUs();
+    any = r.car.WaitInput(std::chrono::milliseconds(2)) || any;
+    us.push_back(WallUs() - t0);
+  }
+  std::sort(us.begin(), us.end());
+  const int64_t median = (us[9] + us[10]) / 2;
+  std::printf("  WaitInput(2 ms) x20: median %lld us, min %lld us, max %lld us\n", (long long)median, (long long)us[0],
+              (long long)us[19]);
+  CHECK(!any && median >= 1500 && median < 10000);
+  r.car.Stop();
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The log names no address and no port (item 7, design rule): a dot-separated address and the fake's ports never
 // appear in any carrier line of the whole run. The needles are first shown to match a line that has them (T4.2).
@@ -3004,6 +3170,13 @@ int main() {
   SetRoomNewTokenClearsHistory();
   BundleRefusedLogOncePerSecond();
   TwoSendersTwoMembers();
+  // review fix round 1
+  MixedSendersEveryPrimaryDelivered();
+  SenderSwitchEveryPrimaryDelivered();
+  RepeatsCalledWithoutCarrierLock();
+  DirectSendIsBundled();
+  WaitInputDoesNotSpin();
+  WaitInputShortWaitIsShort();
   // a session whose fake port is known, for the grep (the HELLO_OK port 54321 is in every Rig's answers)
   std::vector<uint16_t> ports = {54321};
   {

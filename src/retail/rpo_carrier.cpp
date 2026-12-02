@@ -148,9 +148,11 @@ struct Carrier::Impl {
   bool full_ever_logged = false;
   uint32_t in_full_logged = 0, out_full_logged = 0;
   // Match-wait Task 4 (D4, D6): per destination member, the last kMaxRepeats inputs sent to it (oldest first) with
-  // their one match id. Emptied by ClearRoom, Stop and a SetRoom that is not `same`; K == 0 empties that member's.
+  // their one match id and one sender id (review F1). Emptied by ClearRoom, Stop and a SetRoom that is not `same`; K ==
+  // 0 empties that member's.
   struct SendHistory {
     uint64_t match_id = 0;
+    uint64_t sender = 0;
     std::vector<Bytes> inputs;
   };
   std::map<uint32_t, SendHistory> histories;
@@ -224,8 +226,11 @@ struct Carrier::Impl {
 #endif
   }
 
-  // D5: a chan 0 payload from member `from` (RELAY or DIRECT) into the inbound ring. Under mu; takes in_mu ONCE for
-  // every piece of the datagram (E8). A plain payload enters as today and, when it is an input, is noted. A refused
+  // D5: a chan 0 payload from member `from` (RELAY or DIRECT) into the inbound ring. Under mu. The invariant (review
+  // F5): `in` has one producer path set, this function, and every caller of it holds mu, so no other writer can add to
+  // the ring between the pieces of one datagram: there the ring can only shrink (RecvForGame), never grow, and a slot
+  // the two-free test saw for the primary stays free. in_mu is taken once per datagram (E8) for cost, not for safety.
+  // A plain payload enters as today and, when it is an input, is noted. A refused
   // bundle: nothing enters, bundles_bad += 1. A good bundle: each repeat, oldest first, only while the ring has two
   // free slots (a repeat never takes the primary's slot) and only when Note says it is news; then the primary, always
   // (ring full: in_full, nothing noted). A frame is noted only once its bytes are in the ring, and the ring gets plain
@@ -1010,9 +1015,12 @@ bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram
         if (h != m.histories.end()) h->second.inputs.clear();
       } else {
         Impl::SendHistory& h = m.histories[to_number];
-        if (h.match_id != info->match_id) {
+        // review F1 (P4-13): ONE match id and ONE sender per history: the receiver refuses a bundle whose repeat names
+        // another sender or match (UnpackBundle), so either change empties it first
+        if (h.match_id != info->match_id || h.sender != info->sender) {
           h.inputs.clear();
           h.match_id = info->match_id;
+          h.sender = info->sender;
         }
         const size_t n = std::min(size_t(k), h.inputs.size());
         if (n > 0) {
