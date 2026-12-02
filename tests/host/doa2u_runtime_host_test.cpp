@@ -29,6 +29,7 @@
 #include "../../src/doa2u_runtime.h"
 #include "../../src/doa2u_shader_recipe.h"
 #include "../../src/doa2u_shadow_shaders.h"
+#include "../../src/doa2u_surface.h"
 #include "../../src/doa4_doa2u_copies.h"
 #include "../../src/doa4_doa2u_eyes.h"
 #include "../../src/doa4_doa2u_neck.h"
@@ -3025,6 +3026,272 @@ void NeckOffValueIsOn(const char* value, const char* scratch) {
 void CaseNeckOffValueZeroIsOn() { NeckOffValueIsOn("0", "neck_z0"); }
 void CaseNeckOffValueTenIsOn() { NeckOffValueIsOn("10", "neck_z1"); }
 
+// ---- DOA2U fix 4b Task 2: draw()'s attachment guard compares head and eye objects with the window's saved rows ------
+// Between APPLY and RESTORE the bank draw() reads is the moved palette, while `composed` was cached before APPLY, so the
+// guard's reference for draw bones 1, 17 and 21 takes row 3 from Window::GuardRow. These cases call the real hook
+// (ctx, base, target, composed) and read the verdict from the one `surface draw rejected` line each draw adds: REFUSED
+// = the guard's text; PASSED = the next stop after it (sub_82377B18's stand-in leaves r3 = the table, never 1).
+// Fixture: the neck cases' own, with the palette where the game has it, a turned root at 0x83031300 + p * 64, bones 1,
+// 17, 21 and the chest affine with their own row 3, and a package whose four rigid objects name draw bones 1, 17, 21
+// and 0 (bone1 = the draw bone, bone2 = the chest). PRISTINE(b) / MOVED(b) = root . palette bone b before / after
+// APPLY, stored as floats at `composed`. draw() logs 3 failures per bound instance: at most 3 draws an instance a case.
+namespace surf = doa4::doa2u;
+
+constexpr uint32_t kComposed = 0x00540000;  // the game's cached product of the object drawn
+constexpr uint32_t kBankCopy = 0x00560000;  // a palette copy that is not palette `actor`
+constexpr uint32_t kDrawRoots = 0x83031300;
+struct DrawRow {
+  uint32_t target, draw_bone;
+};
+constexpr DrawRow kHeadObject = {10, 1}, kEye17Object = {11, 17}, kEye21Object = {12, 21}, kChestObject = {13, 0};
+constexpr DrawRow kDrawRows[4] = {kHeadObject, kEye17Object, kEye21Object, kChestObject};
+const std::string kRefused = "actual object attachment differs from declared source draw frame";
+const std::string kPassed = "source object requires exactly one dynamic stream";
+
+// LiveSurface's layout with each object's own draw bone, bone1 = that draw bone and bone2 = the chest (R13).
+Bytes DrawSurface(const Hash& hash) {
+  constexpr uint32_t kVertices = 3;
+  Bytes payload;
+  Magic(payload, "D2SURF1\0");
+  Le32(payload, 4);
+  for (uint32_t i = 0; i < 4; ++i) {
+    for (uint32_t w : {i + 1, kDrawRows[i].draw_bone, 0u, 0u, kVertices, 0u}) Le32(payload, w);
+    for (int k = 0; k < 30; ++k) F32(payload, 0.0f);
+    for (uint32_t v = 0; v < kVertices; ++v)
+      for (float f : {float(v), 0.0f, 0.0f, 0.0f, 0.0f, 1.0f}) F32(payload, f);
+  }
+  Bytes b;
+  Magic(b, "D2LIVE2\0");
+  Le32(b, kModelBytes);
+  Append(b, hash);
+  Le32(b, 4);
+  Le32(b, uint32_t(payload.size()));
+  for (uint32_t i = 0; i < 4; ++i)
+    for (uint32_t w : {i + 1, kDrawRows[i].target, kDrawRows[i].draw_bone, kVertices, 0u}) Le32(b, w);
+  Append(b, payload);
+  return b;
+}
+doa4::doa2u::PackageFiles DrawEntry(const Scratch& s, const std::string& name, const Hash& h, const NeckRowSpec& row) {
+  doa4::doa2u::PackageFiles p{.name = name, .surface = s.Write(name + "/s.bin", DrawSurface(h))};
+  p.neck = s.Write(name + "/neck.bin", NeckFile(row.character, row.v[0], row.v[1], row.v[2]));
+  return p;
+}
+uint32_t DrawRoot(uint32_t p) { return kDrawRoots + p * 64; }
+surf::Matrix DrawMatrix(uint32_t address) {
+  surf::Matrix m{};
+  for (uint32_t k = 0; k < 16; ++k) m[k] = GetF(address + 4 * k);
+  return m;
+}
+// root p . palette p's bone, from the words in guest memory now.
+surf::Matrix DrawFrame(uint32_t p, uint32_t bone) {
+  return surf::Multiply(DrawMatrix(DrawRoot(p)), DrawMatrix(Palette(p) + bone * 64));
+}
+double FrameGap(const surf::Matrix& a, const surf::Matrix& b) {
+  double gap = 0;
+  for (size_t k = 0; k < 16; ++k) gap = std::max(gap, std::fabs(a[k] - b[k]));
+  return gap;
+}
+// Palette p as NeckGuest builds it, then bones 17 and 21 affine with their own row 3, and player p's turned root.
+NeckFx DrawGuest(uint32_t p, uint32_t s, uint32_t ti, const NeckRowSpec& row) {
+  NeckFx fx = NeckGuest(p, s, ti, row.character);
+  PutM(Palette(p) + eyes::kEyeSlots[0], F(Rot({1, 0, 2}, 0.3 + 0.1 * p, {0.31 + 0.1 * p, 1.43, 0.23})));
+  PutM(Palette(p) + eyes::kEyeSlots[1], F(Rot({2, 1, 0}, -0.5 + 0.1 * p, {-0.27 + 0.1 * p, 1.57, 0.35})));
+  PutM(DrawRoot(p), F(Rot({1, 2, -1}, 0.9 + 0.2 * p, {0.6 - 0.3 * p, 0.2, -1.1})));
+  fx.pristine = Words9At(p);
+  CheckNeckFixture(fx, row.v);
+  // fixture: the three bones' row 3 differ from one another, so no bone's words can stand in for another's
+  for (uint32_t a = 0; a < 3; ++a)
+    for (uint32_t b = 0; b < a; ++b)
+      CHECK(std::fabs(GetF(Palette(p) + kMovedAt[a]) - GetF(Palette(p) + kMovedAt[b])) > 0.001f);
+  return fx;
+}
+// Player 0, slot 0, row A on T0, part 0 = kHolder, kModel bound.
+NeckFx DrawSetupA(const Scratch& s) {
+  InstallNeck({DrawEntry(s, "drawA", BuildResource(), kRowA)});
+  Bind(kModel);
+  const NeckFx fx = DrawGuest(0, 0, 0, kRowA);
+  NeckOwner(0, 0, kHolder, kModel);
+  return fx;
+}
+// APPLY, shown to have moved palette fx.p's nine words and nothing else.
+void DrawApply(const NeckFx& fx) {
+  const Bytes moved = WithWords(Palettes(), fx.p, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
+  CHECK(moved != Palettes());
+  CHECK(NeckApplied(NeckApply()));
+  CHECK(Palettes() == moved);
+}
+// One draw of player p's object through the hook: kRefused or kPassed when exactly one `surface draw rejected` line
+// came and it ends with that text, else what came instead. The draw's slot global is 2: never the window's player.
+std::string Draw(uint32_t p, uint32_t holder, const DrawRow& object, const surf::Matrix& composed, uint32_t bank = 0) {
+  Put32(0x8302B8E8, p);
+  Put32(0x8302B8DC, 2);
+  Put32(0x8302B8D4, bank ? bank : Palette(p));
+  Put32(0x8302B8D0, DrawRoot(p));
+  Put32(0x8302B908, holder);
+  Put32(0x83301930, 0);
+  for (uint32_t k = 0; k < 16; ++k) PutF(kComposed + 4 * k, float(composed[k]));
+  std::string verdict = "no draw hook";
+  if (doa4::surface_draw_hook) {
+    const int before = CountLines("surface draw rejected");
+    PPCContext ctx{};
+    ctx.r1.u64 = kStack;
+    doa4::surface_draw_hook(ctx, Guest(), object.target, kComposed);
+    const int lines = CountLines("surface draw rejected") - before;
+    std::string last;
+    for (const auto& line : doa4_test_log::Lines())
+      if (line.find("surface draw rejected") != std::string::npos) last = line;
+    const bool refused = last.ends_with(" object=" + std::to_string(object.target) + " " + kRefused);
+    const bool passed = last.ends_with(" object=" + std::to_string(object.target) + " " + kPassed);
+    verdict = lines != 1 ? std::to_string(lines) + " new lines" : refused ? kRefused : passed ? kPassed : last;
+  }
+  std::printf("  draw p=%u draw_bone=%u: %s\n", p, object.draw_bone,
+              verdict == kRefused ? "REFUSED" : verdict == kPassed ? "PASSED" : verdict.c_str());
+  std::fflush(stdout);
+  return verdict;
+}
+
+// No APPLY (a retail or equal-row frame): the guard is today's, and the fixture reaches it.
+void CaseDrawControlNoWindowPasses() {
+  Scratch s("draw_control");
+  DrawSetupA(s);
+  CHECK(Draw(0, kHolder, kHeadObject, DrawFrame(0, 1)) == kPassed);
+  if (g_failures) DumpLog();
+}
+
+// The fix: on a moved frame the object composed before APPLY passes.
+void CaseDrawMovedFramePasses() {
+  Scratch s("draw_moved");
+  const NeckFx fx = DrawSetupA(s);
+  const surf::Matrix pristine = DrawFrame(0, 1);
+  DrawApply(fx);
+  CHECK(FrameGap(pristine, DrawFrame(0, 1)) > 0.001);  // fixture: far over the guard's 3e-5
+  CHECK(Draw(0, kHolder, kHeadObject, pristine) == kPassed);
+  if (g_failures) DumpLog();
+}
+
+// Direction: the moved frame itself is refused (NOT "either one is accepted"). Control, same fixture: PRISTINE(1).
+void CaseDrawMovedComposedIsRefused() {
+  Scratch s("draw_moved_composed");
+  const NeckFx fx = DrawSetupA(s);
+  const surf::Matrix pristine = DrawFrame(0, 1);
+  DrawApply(fx);
+  const surf::Matrix moved = DrawFrame(0, 1);
+  CHECK(FrameGap(pristine, moved) > 0.001);
+  CHECK(Draw(0, kHolder, kHeadObject, moved) == kRefused);
+  CHECK(Draw(0, kHolder, kHeadObject, pristine) == kPassed);
+  if (g_failures) DumpLog();
+}
+
+// The game rewrote bone 1's row 3 inside the window: that bone is judged on the live words (the first draw is the
+// second's control).
+void CaseDrawRewrittenRowJudgedLive() {
+  Scratch s("draw_rewritten");
+  const NeckFx fx = DrawSetupA(s);
+  const surf::Matrix pristine = DrawFrame(0, 1);
+  DrawApply(fx);
+  const surf::Matrix moved = DrawFrame(0, 1);
+  const float game[3] = {0.45f, 1.02f, -0.37f};
+  for (uint32_t j = 0; j < 3; ++j) PutF(Palette(0) + kMovedAt[0] + 4 * j, game[j]);
+  const surf::Matrix live = DrawFrame(0, 1);
+  CHECK(FrameGap(live, pristine) > 0.001);
+  CHECK(FrameGap(live, moved) > 0.001);
+  CHECK(Draw(0, kHolder, kHeadObject, live) == kPassed);
+  CHECK(Draw(0, kHolder, kHeadObject, pristine) == kRefused);
+  if (g_failures) DumpLog();
+}
+
+// After RESTORE the window is closed and the palette holds the pristine words again.
+void CaseDrawClosedWindowPasses() {
+  Scratch s("draw_closed");
+  const NeckFx fx = DrawSetupA(s);
+  const surf::Matrix pristine = DrawFrame(0, 1);
+  const Bytes before = Palettes();
+  DrawApply(fx);
+  CHECK(NeckRestored(NeckRestore()));
+  CHECK(Palettes() == before);
+  CHECK(Draw(0, kHolder, kHeadObject, pristine) == kPassed);
+  if (g_failures) DumpLog();
+}
+
+// Players 0 (row A, T0) and 1 (row B, T1) both moved: player 1's draw uses player 1's window. The refused frame is
+// root 1 . (palette 1's bone 1 with player 0's pristine row 3): right but for whose words it took (R12).
+void CaseDrawTwoPlayersOwnWindow() {
+  Scratch s("draw_two_players");
+  InstallNeck({DrawEntry(s, "drawA", BuildResource(), kRowA), DrawEntry(s, "drawB", BuildResource2(), kRowB)});
+  BindTo(kModel, kResource);
+  BindTo(kModelB, kResource2);
+  const NeckFx fx0 = DrawGuest(0, 0, 0, kRowA), fx1 = DrawGuest(1, 1, 1, kRowB);
+  NeckOwner(0, 0, kHolder, kModel);
+  NeckOwner(1, 1, kHolder2, kModelB);
+  const surf::Matrix own = DrawFrame(1, 1);
+  surf::Matrix bone = DrawMatrix(Palette(1) + eyes::kHeadSlot);
+  for (size_t j = 0; j < 3; ++j) bone[12 + j] = std::bit_cast<float>(fx0.pristine[j]);
+  const surf::Matrix others = surf::Multiply(DrawMatrix(DrawRoot(1)), bone);
+  const Bytes moved =
+      WithWords(WithWords(Palettes(), 0, neck::Moved(fx0.pristine, fx0.chest, kRowA.v, fx0.h4)), 1,
+                neck::Moved(fx1.pristine, fx1.chest, kRowB.v, fx1.h4));
+  CHECK(NeckApplied(NeckApply()));
+  CHECK(Palettes() == moved);  // both windows open
+  CHECK(FrameGap(own, DrawFrame(1, 1)) > 0.001);
+  CHECK(FrameGap(others, own) > 0.001);
+  CHECK(FrameGap(others, DrawFrame(1, 1)) > 0.001);
+  CHECK(Draw(1, kHolder2, kHeadObject, own) == kPassed);
+  CHECK(Draw(1, kHolder2, kHeadObject, others) == kRefused);
+  if (g_failures) DumpLog();
+}
+
+// Bones 17 and 21 use their own words (NOT bone 1's, whose row 3 differs).
+void DrawEyeBone(const char* scratch, const DrawRow& object) {
+  Scratch s(scratch);
+  const NeckFx fx = DrawSetupA(s);
+  const surf::Matrix pristine = DrawFrame(0, object.draw_bone);
+  DrawApply(fx);
+  CHECK(FrameGap(pristine, DrawFrame(0, object.draw_bone)) > 0.001);
+  CHECK(Draw(0, kHolder, object, pristine) == kPassed);
+  if (g_failures) DumpLog();
+}
+void CaseDrawBone17UsesItsOwnWords() { DrawEyeBone("draw_bone17", kEye17Object); }
+void CaseDrawBone21Passes() { DrawEyeBone("draw_bone21", kEye21Object); }
+
+// An object on another draw bone (the chest) with a window open: the guard is today's.
+void CaseDrawOtherBoneUnaffected() {
+  Scratch s("draw_other_bone");
+  const NeckFx fx = DrawSetupA(s);
+  DrawApply(fx);
+  CHECK(Draw(0, kHolder, kChestObject, DrawFrame(0, 0)) == kPassed);
+  if (g_failures) DumpLog();
+}
+
+// The bank is a copy of the moved palette in another block, not palette `actor`: no window is used, so PRISTINE(1) is
+// refused and MOVED(1) passes (control: the copy block itself is a good bank).
+void CaseDrawBankElsewhereIsTodaysGuard() {
+  Scratch s("draw_bank_elsewhere");
+  const NeckFx fx = DrawSetupA(s);
+  const surf::Matrix pristine = DrawFrame(0, 1);
+  DrawApply(fx);
+  std::memcpy(Guest() + kBankCopy, Guest() + Palette(0), kPaletteBytes);
+  CHECK(Draw(0, kHolder, kHeadObject, pristine, kBankCopy) == kRefused);
+  CHECK(Draw(0, kHolder, kHeadObject, DrawFrame(0, 1), kBankCopy) == kPassed);
+  if (g_failures) DumpLog();
+}
+
+// DOA4_DOA2U_NECK_OFF=1: APPLY is inert, so the palette never moves and PRISTINE(1) passes today's guard.
+void CaseDrawNeckOff() {
+#if defined(_WIN32)
+  CHECK(_putenv_s("DOA4_DOA2U_NECK_OFF", "1") == 0);
+#else
+  CHECK(setenv("DOA4_DOA2U_NECK_OFF", "1", 1) == 0);
+#endif
+  Scratch s("draw_neck_off");
+  DrawSetupA(s);
+  const surf::Matrix pristine = DrawFrame(0, 1);
+  const Bytes before = Palettes();
+  CHECK(NeckApplied(NeckApply()));
+  CHECK(Palettes() == before);
+  CHECK(Draw(0, kHolder, kHeadObject, pristine) == kPassed);
+  if (g_failures) DumpLog();
+}
+
 // ---- DOA2U fix 4 Task 5 (plan P7, design G5; test builds only): the eye hook's counters and the owner log ----------
 // Cases (a)-(f) are compiled only WITH DOA4_DOA2U_EYE_COUNTERS (the runtime runner's second argument:
 // "" /DDOA4_DOA2U_EYE_COUNTERS), case (g) only WITHOUT it: each check is written for the one build it is compiled into.
@@ -4083,6 +4350,17 @@ const Case kCases[] = {
     {"neck_y_character_before_table", CaseNeckCharacterBeforeTable},
     {"neck_z0_off_value_0_is_on", CaseNeckOffValueZeroIsOn},
     {"neck_z1_off_value_10_is_on", CaseNeckOffValueTenIsOn},
+    {"draw_control_no_window_passes", CaseDrawControlNoWindowPasses},
+    {"draw_moved_frame_passes", CaseDrawMovedFramePasses},
+    {"draw_moved_composed_is_refused", CaseDrawMovedComposedIsRefused},
+    {"draw_rewritten_row_judged_live", CaseDrawRewrittenRowJudgedLive},
+    {"draw_closed_window_passes", CaseDrawClosedWindowPasses},
+    {"draw_two_players_own_window", CaseDrawTwoPlayersOwnWindow},
+    {"draw_bone17_uses_its_own_words", CaseDrawBone17UsesItsOwnWords},
+    {"draw_bone21_passes", CaseDrawBone21Passes},
+    {"draw_other_bone_unaffected", CaseDrawOtherBoneUnaffected},
+    {"draw_bank_elsewhere_is_todays_guard", CaseDrawBankElsewhereIsTodaysGuard},
+    {"draw_neck_off", CaseDrawNeckOff},
 #ifdef DOA4_DOA2U_EYE_COUNTERS
     {"eye_counters_a_owner", CaseEyeCountersOwner},
     {"eye_counters_a_nohold_zero", CaseEyeCountersNoholdZero},

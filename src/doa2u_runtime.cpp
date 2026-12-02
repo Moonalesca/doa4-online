@@ -99,8 +99,10 @@ uint64_t accessory_draws=0,accessory_failures=0;
 uint64_t material_bindings=0,material_failures=0;
 uint64_t shadow_declaration_bindings=0;
 uint64_t eye_corrections=0,eye_failures=0;  // DOA4 Online, Task 9 (under registry_mutex)
-// DOA2U fix 4 (Task 4, plan P4-P6): the neck draw window. One Window per player, used only under the four neck mutexes
-// (always taken together, before registry_mutex: neck outer, registry inner); the counters are under registry_mutex.
+// DOA2U fix 4 (Task 4, plan P4-P6): the neck draw window. One Window per player, used only under its neck mutex. APPLY
+// and RESTORE take the four neck mutexes together, before registry_mutex (neck outer, registry inner); draw() reads one
+// player's window under that player's neck mutex alone, holding no other lock, and releases it before any
+// registry_mutex use (fix 4b). The counters are under registry_mutex.
 std::array<doa2u_neck::Window,4> neck_windows;
 std::array<std::mutex,4> neck_mutexes;
 bool neck_off=false;  // DOA4_DOA2U_NECK_OFF=1, read in InstallPackages before the hooks are set (plan P8)
@@ -772,8 +774,24 @@ void draw(PPCContext& ctx,uint8_t* base,uint32_t target,uint32_t composed) {
       local[i]=matrix(base,bank_address+uint32_t(i)*64);
       physical[i]=d2::Multiply(root,local[i]);
     }
+    // DOA2U fix 4b: the game composed the object's matrix before APPLY moved row 3 of bones 1, 17 and 21 in palette
+    // `actor`, so for an object on one of them the guard's reference takes row 3 from that player's window (GuardRow:
+    // the pristine words, or the live ones when the window is closed or the game rewrote the bone).
+    auto reference=physical[found->draw_bone];
+    const auto moved=std::find(doa2u_neck::kMovedBones.begin(),doa2u_neck::kMovedBones.end(),found->draw_bone);
+    if(!neck_off && moved!=doa2u_neck::kMovedBones.end() && bank_address==doa2u_eyes::kPalettes+actor*doa2u_eyes::kPaletteStride) {
+      const auto b=size_t(moved-doa2u_neck::kMovedBones.begin());
+      std::array<uint32_t,3> row;
+      {
+        std::lock_guard lock(neck_mutexes[actor]);
+        row=neck_windows[actor].GuardRow(b,neck_words(base,bank_address));
+      }
+      auto bone=local[found->draw_bone];
+      for(size_t j=0;j<3;++j) bone[12+j]=std::bit_cast<float>(row[j]);
+      reference=d2::Multiply(root,bone);
+    }
     double difference=0;
-    for(size_t i=0;i<16;++i) difference=std::max(difference,std::abs(actual_draw[i]-physical[found->draw_bone][i]));
+    for(size_t i=0;i<16;++i) difference=std::max(difference,std::abs(actual_draw[i]-reference[i]));
     require(difference<3e-5,"actual object attachment differs from declared source draw frame");
     // Source frame construction belongs to the model bank before actor/world
     // placement. Native physical forearms already contain their first blend.
