@@ -13,12 +13,12 @@
 // swap_second_rename_fails_undone, each_swap_state, new_without_marker_refused, python_import_kept,
 // second_import_over_kept_python_old, writes_only_under_user_data, manifest_order_independent_of_finish, workers,
 // verify_import_folder; and the real sections, gated by DOA4_SUITCONV_DISC, DOA4_SUITCONV_GAME_DIR, DOA4_SUITCONV_ORACLE040_DIR
-// DOA4_SUITCONV_T1REF_DIR and DOA4_SUITCONV_NREF_DIR ("<group>: SKIPPED (...)" when unset), which use
+// and DOA4_SUITCONV_T1REF_DIR ("<group>: SKIPPED (...)" when unset), which use
 // the player's disc
 // and game files and, since X040 Task 3 (the job converts at kImportLevel = kX040), per-suit references (Task 5, see
-// LoadOracle): the 0.4.0 oracle (ORACLE040) for the 12 T1-only, 4 Hitomi W, 3 Kokoro E1, 4 neck and (Task 7a) 5 chain
-// suits (56 files), R34N (NREF, Task 6) for vks_cs_a, R34 (T1REF) for the other 5; manifest.txt is not compared until Task 8: real_import_equals_oracle (one
-// production import, the 68 suit files equal their references by size and SHA-1, the 56 equal oracle_040:
+// LoadOracle): the 0.4.0 oracle (ORACLE040) for the 12 T1-only, 4 Hitomi W, 3 Kokoro E1, 4 neck, (Task 7a) 5 chain and
+// (Task 7b) 2 head-fit suits (60 files), R34 (T1REF) for the other 4 (Lei); manifest.txt is not compared until Task 8: real_import_equals_oracle (one
+// production import, the 68 suit files equal their references by size and SHA-1, the 60 equal oracle_040:
 // real_import_equals_oracle040_t1), real_import_worker_counts (1, 4 and 8 workers, equal folders), real_reverse_order_one_process
 // (ConvertSuit over the 34 in reverse order), real_fma3_toggle (the C runtime's FMA3 switch off and on, on the converting
 // threads), real_dirty_mxcsr (FTZ, DAZ and round-up on the calling thread and on direct ConvertSuit threads),
@@ -2407,7 +2407,7 @@ struct FileInfo {
 using Files = std::map<std::string, FileInfo>;
 
 struct RealEnv {
-  std::string disc, game, oracle040, t1ref, nref;
+  std::string disc, game, oracle040, t1ref;
 };
 
 // DOA4_SUITCONV_ONLY: unset runs everything; otherwise a comma separated list of "real" (every real section), "fake" (every
@@ -2425,12 +2425,11 @@ static bool GetRealEnv(const char* group, RealEnv* e) {
   const char* g = std::getenv("DOA4_SUITCONV_GAME_DIR");
   const char* o = std::getenv("DOA4_SUITCONV_ORACLE040_DIR");
   const char* t = std::getenv("DOA4_SUITCONV_T1REF_DIR");
-  // X040 Task 7a (audit item 6): R34E has no member left (vco_cs_i is on oracle_040), so DOA4_SUITCONV_EREF_DIR is read
-  // nowhere any more.
-  const char* nr = std::getenv("DOA4_SUITCONV_NREF_DIR");  // X040 Task 6: R34N
-  if (!d || !*d || !g || !*g || !o || !*o || !t || !*t || !nr || !*nr) {
-    std::printf("%s: SKIPPED (DOA4_SUITCONV_DISC, DOA4_SUITCONV_GAME_DIR, DOA4_SUITCONV_ORACLE040_DIR, "
-                "DOA4_SUITCONV_T1REF_DIR or DOA4_SUITCONV_NREF_DIR unset)\n",
+  // X040 Task 7a / 7b (audit item 6 of each): R34E and R34N have no member left (vco_cs_i, vks_cs_a are on oracle_040), so
+  // DOA4_SUITCONV_EREF_DIR and DOA4_SUITCONV_NREF_DIR are read nowhere any more.
+  if (!d || !*d || !g || !*g || !o || !*o || !t || !*t) {
+    std::printf("%s: SKIPPED (DOA4_SUITCONV_DISC, DOA4_SUITCONV_GAME_DIR, DOA4_SUITCONV_ORACLE040_DIR or "
+                "DOA4_SUITCONV_T1REF_DIR unset)\n",
                 group);
     ++g_skipped;
     return false;
@@ -2439,7 +2438,6 @@ static bool GetRealEnv(const char* group, RealEnv* e) {
   e->game = g;
   e->oracle040 = o;
   e->t1ref = t;
-  e->nref = nr;
   Group(group);
   std::printf("%s: disc %s\n", group, e->disc.c_str());
   return true;
@@ -2512,26 +2510,27 @@ static void TestOracleWordException() {
 // Task 5), and the other 14 with R34. Each suit's two files come from exactly one of the three.
 // X040 Task 5 (ruling X040-R30, audit task-5-s5-audit.md item 4): after E1 (--holder-palette-ref) the 3 Kokoro E1 suits
 // without chains (vco_sk_c, vhe_on_c, vco_ch_f) join oracle_040 (R19: kOracle040Designs, 38 files); vco_cs_i, which also
-// needs its chains (Task 7), is compared with R34E (DOA4_SUITCONV_EREF_DIR, doax2_work/oracle_040_eref: the snapshot's
-// convert.py with the W flags + --holder-palette-ref + T1, ledger X040-E46); the other 14 with R34. R34W's rows retired.
+// needed its chains (Task 7), was compared with R34E (DOA4_SUITCONV_EREF_DIR, doax2_work/oracle_040_eref: the snapshot's
+// convert.py with the W flags + --holder-palette-ref + T1, ledger X040-E46) until Task 7a; the other 14 with R34. R34W's
+// rows retired.
 // X040 Task 6 (ruling X040-R35, audit task-6-s5-audit.md item 5): after the neck cover (N3/N4) the 4 neck suits without
 // chains (vks_ch_d, vks_on_o, vay_on_k, vay_sk_d) join oracle_040 (R23: kOracle040Designs, 46 files); the 3 neck suits
-// that also need their chains (Task 7: vks_cs_a, vks_hn_i, vay_cs_b) are compared with R34N (DOA4_SUITCONV_NREF_DIR,
-// doax2_work/oracle_040_nref: the snapshot's convert.py with the neck flags only + T1, ledger X040-E47); the other 7 with
-// R34. 46 + 2 + 6 + 14 == 68.
+// that also needed their chains (Task 7: vks_cs_a, vks_hn_i, vay_cs_b) were compared with R34N (DOA4_SUITCONV_NREF_DIR,
+// doax2_work/oracle_040_nref: the snapshot's convert.py with the neck flags only + T1, ledger X040-E47) until Task 7a
+// (vks_hn_i, vay_cs_b) and 7b (vks_cs_a); the other 7 with R34. 46 + 2 + 6 + 14 == 68 then.
 // X040 Task 7a (rulings X040-R39, X040-R41, audit item 6): the chain port moves the 5 chain suits without a head fit
-// (vls_cs_h, vtn_cs_e, vco_cs_i, vay_cs_b, vks_hn_i) to oracle_040 (kOracle040Designs, 56 files); R34E has no member left
-// and is read nowhere; vks_cs_a stays on R34N and vcr_cs_g on R34 (the chain pass is gated off for them until Task 7b).
-// 56 + 2 + 10 == 68.
+// (vls_cs_h, vtn_cs_e, vco_cs_i, vay_cs_b, vks_hn_i) to oracle_040 (56 files); R34E has no member left and is read nowhere.
+// X040 Task 7b (rulings X040-R39, X040-R44, audit task-7b-s5-audit.md item 6): rule H2 and the head-on-neck chain move
+// vks_cs_a and vcr_cs_g to oracle_040 (kOracle040Designs, 60 files; the gate is gone); R34N has no member left and is read
+// nowhere (DOA4_SUITCONV_NREF_DIR, kNRefSums and kNRefDesigns are gone; oracle_040_nref itself is kept). The 4 Lei suits stay
+// on R34 until Task 8. 60 + 8 == 68.
 static constexpr const char* kOracle040Sums = "c94f413ab1ea7763d9875a600d2d2e18a0dbc9d9";  // X040-R28: vls_cs_h = the live build
 static constexpr const char* kT1RefSums = "2ba70c139d4f3a2387bed463df989edbf41b279b";
-static constexpr const char* kNRefSums = "799588bd4a7ae08acb66396c4b39b25232b902bb";
 static const char* const kOracle040Designs[] = {"vhe_on_d", "vhe_sk_a", "vhe_cm_a", "vhe_dl_l", "vls_on_j", "vls_sp_a",
                                                 "vcr_on_n", "vcr_ch_e", "vcr_cm_c", "vtn_ch_i", "vtn_sh_c", "vls_on_b",
                                                 "vht_cs_f", "vht_sp_h", "vht_on_e", "vks_wi_b", "vco_sk_c", "vhe_on_c",
                                                 "vco_ch_f", "vks_ch_d", "vks_on_o", "vay_on_k", "vay_sk_d", "vls_cs_h",
-                                                "vtn_cs_e", "vco_cs_i", "vay_cs_b", "vks_hn_i"};
-static const char* const kNRefDesigns[] = {"vks_cs_a"};
+                                                "vtn_cs_e", "vco_cs_i", "vay_cs_b", "vks_hn_i", "vks_cs_a", "vcr_cs_g"};
 template <size_t N>
 static bool NameInList(const std::string& name, const char* const (&list)[N]) {
   for (const char* d : list)
@@ -2560,23 +2559,21 @@ static std::map<std::string, std::string> ReadSums(const std::string& dir, const
   return m;
 }
 
-// The reference of the 68 suit files: for each of R34's 68 names, the file of its suit's reference (oracle_040 for the 28
-// of kOracle040Designs, R34N for the 1 of kNRefDesigns, R34 for the other 5), every file read and its SHA-1 checked
-// against that folder's pinned sums. Loaded once.
+// The reference of the 68 suit files: for each of R34's 68 names, the file of its suit's reference (oracle_040 for the 30
+// of kOracle040Designs, R34 for the other 4: Lei), every file read and its SHA-1 checked against that folder's pinned sums.
+// Loaded once.
 static const Files& LoadOracle(const RealEnv& env) {
   static std::map<std::string, Files> cache;
   if (const auto it = cache.find(env.t1ref); it != cache.end()) return it->second;
   Files f;
   const auto sums = ReadSums(env.t1ref, kT1RefSums);
   const auto s40 = ReadSums(env.oracle040, kOracle040Sums);
-  const auto sn = ReadSums(env.nref, kNRefSums);
-  CKF(sums.size() == 68 && s40.size() == 69 && sn.size() == 6, "SHA1SUMS lines: R34 %zu (68), oracle_040 %zu (69), R34N %zu (6)",
-      sums.size(), s40.size(), sn.size());
-  int n[4] = {0, 0, 0, 0};
+  CKF(sums.size() == 68 && s40.size() == 69, "SHA1SUMS lines: R34 %zu (68), oracle_040 %zu (69)", sums.size(), s40.size());
+  int n[3] = {0, 0, 0};
   for (const auto& [name, r34sha] : sums) {
-    const int src = NameInList(name, kOracle040Designs) ? 0 : NameInList(name, kNRefDesigns) ? 3 : 2;
-    const std::string& dir = src == 0 ? env.oracle040 : (src == 3 ? env.nref : env.t1ref);
-    const auto& ss = src == 0 ? s40 : (src == 3 ? sn : sums);
+    const int src = NameInList(name, kOracle040Designs) ? 0 : 2;
+    const std::string& dir = src == 0 ? env.oracle040 : env.t1ref;
+    const auto& ss = src == 0 ? s40 : sums;
     const auto it = ss.find(name);
     const std::string sha = it == ss.end() ? std::string("(not listed)") : it->second;
     std::vector<uint8_t> b;
@@ -2586,23 +2583,22 @@ static const Files& LoadOracle(const RealEnv& env) {
     f[name] = FileInfo{uint64_t(b.size()), got};
     ++n[src];
   }
-  CKF(n[0] == 56 && n[1] == 0 && n[3] == 2 && n[2] == 10, "reference files: %d oracle_040 (56), %d R34N (2), %d R34 (10)",
-      n[0], n[3], n[2]);
+  CKF(n[0] == 60 && n[1] == 0 && n[2] == 8, "reference files: %d oracle_040 (60), %d R34 (8)", n[0], n[2]);
   return cache[env.t1ref] = f;
 }
 
-// The 56 files of the 28 suits whose reference is oracle_040 itself, name -> SHA-1, from oracle_040's pinned sums.
+// The 60 files of the 30 suits whose reference is oracle_040 itself, name -> SHA-1, from oracle_040's pinned sums.
 static std::map<std::string, std::string> LoadOracle040Twelve(const RealEnv& env) {
   const auto sums = ReadSums(env.oracle040, kOracle040Sums);
   CKF(sums.size() == 69, "oracle_040 SHA1SUMS: %zu lines (69 expected)", sums.size());
   std::map<std::string, std::string> m;
   for (const auto& [name, sha] : sums)
     if (NameInList(name, kOracle040Designs)) m[name] = sha;
-  CKF(m.size() == 56, "oracle_040: %zu files of the 28 suits (56 expected)", m.size());
+  CKF(m.size() == 60, "oracle_040: %zu files of the 30 suits (60 expected)", m.size());
   return m;
 }
 
-// The 28 oracle_040 suits' 56 files of an import folder equal oracle_040's. Returns how many are equal.
+// The 30 oracle_040 suits' 60 files of an import folder equal oracle_040's. Returns how many are equal.
 static int CompareOracle040(const std::string& what, const Files& got, const std::map<std::string, std::string>& o40) {
   int equal = 0;
   std::string diff;
@@ -2611,8 +2607,9 @@ static int CompareOracle040(const std::string& what, const Files& got, const std
     if (it != got.end() && it->second.sha1 == sha) ++equal;
     else if (diff.size() < 200) diff += " " + name;
   }
-  CKF(equal == 56 && o40.size() == 56,
-      "%s: %d of 56 files (12 T1-only + 4 Hitomi W + 3 Kokoro E1 + 4 neck + 5 chain suits) equal oracle_040, differ:%s",
+  CKF(equal == 60 && o40.size() == 60,
+      "%s: %d of 60 files (12 T1-only + 4 Hitomi W + 3 Kokoro E1 + 4 neck + 5 chain + 2 head-fit suits) equal oracle_040, "
+      "differ:%s",
       what.c_str(),
       equal,
       diff.c_str());
@@ -2828,7 +2825,8 @@ static void TestRealImportEqualsOracle() {
   CK(run.files.size() == 70);  // the 68 suit files, manifest.txt and the marker
   // real_import_equals_oracle040_t1 (X040-R23 (a)): the import job with its DEFAULT hooks (its own convert call, at
   // kImportLevel) writes the 12 T1-only suits equal to the 0.4.0 oracle. (Mutation: job.cpp's call site back to Level::kM1.)
-  std::printf("real_import_equals_oracle040_t1: %d of 56 files (12 T1-only + 4 Hitomi W + 3 Kokoro E1 + 4 neck + 5 chain) equal "
+  std::printf("real_import_equals_oracle040_t1: %d of 60 files (12 T1-only + 4 Hitomi W + 3 Kokoro E1 + 4 neck + 5 chain + 2 "
+              "head-fit) equal "
               "oracle_040 (default hooks)\n",
               CompareOracle040("default-hook import", run.files, o40));
   // The folder the job wrote is accepted by the game's own loader: all 34 suits pass every check, none skipped. (The loader

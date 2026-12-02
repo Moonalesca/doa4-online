@@ -7,8 +7,13 @@
 //      image of the pivot), makes it writable, and moves the seam partners of other parts onto it;
 //   2. Build after build_cat: the physics section for .cat +8 (records, shape lists, B / C / D / E blocks);
 //   3. MergeHead before attach, only when rule H1 carried a head physics section (Tina): the chains join its directory.
-// Task 7a gates the pass off for the suits with a head_fit (vks_cs_a, vcr_cs_g: X040-R39), which Task 7b adds with H2 and
-// --chain-head-on-neck (Part.head_T is not ported here).
+// X040 Task 7b adds rule H2 (--head-fit, convert.py:1672-1704) below: on vks_cs_a and vcr_cs_g the suit's head pieces take
+// the DOAX2 -> DOA4 head translation instead of the torso map (ApplyHeadFit, after rule A1 and before build_objects), and
+// each moved part carries it as Part::head_T, which Prep uses as the chain anchor (piv0 + head_T, chain_port.py:135-136).
+// --chain-head-on-neck (vks_cs_a, the Kasumi COS. 9 ears) is Prep's head_ok condition (:103-105), the per-decl D words of
+// a skinned object and the carried one-entry shape list: the same code as every chain. H2's report text (worst, moved_h,
+// report.append, np.linalg.norm in worst) is not ported; its one assert ("rule H2: the two heads differ in shape") fails
+// the suit at stage "head_fit".
 //
 // Not ported (report text only, as neck.h): _profile, _inside, depth / near / desc, the skin2 / skin4 gather
 // (convert.py:2021-2025), reach and max(reaches), every report.append, _translation's mean (it feeds the report only).
@@ -92,5 +97,34 @@ core::Vec3 GroupKeyOf(const core::Vec3& unit);
 core::Vec3 AnchorSum(const core::Blend& blend, const core::Maps& maps, const core::Vec3& piv0);
 // The record header build() writes: the pivot at +0x14 and, with rest_pull, kRestPull at +0x24 (float32 each).
 void WriteRecordHeader(std::vector<uint8_t>& rec, const core::Vec3& piv, bool rest_pull);
+
+// ---------------------------------------------------------------- X040 Task 7b: rule H2 (--head-fit, convert.py:1672-1704)
+// head_box(m, origin): every decl of object 0, each decl's position element (stream 0, usage 0, usage index 0) over its
+// head[5] vertices, '>3f' widened to double, plus origin; returns (P.min(0), P.max(0)).
+std::pair<core::Vec3, core::Vec3> HeadBox(const core::Model& m, const core::Vec3& origin);
+// HeadBox's last two lines on given points (test seam): P = np.array(P) + np.array(origin); P.min(0), P.max(0).
+std::pair<core::Vec3, core::Vec3> BoxOf(std::span<const core::Vec3> P, const core::Vec3& origin);
+// The shape assert (`np.abs((hi4 - lo4) - (hi2 - lo2)).max() < 0.001`, else "rule H2: the two heads differ in shape";
+// a NaN fails it) and T_head = (lo4 + hi4) / 2 - (lo2 + hi2) / 2. h2 = the DOAX2 head's (lo, hi), h4 = the DOA4 head's.
+core::Vec3 HeadTranslation(const std::pair<core::Vec3, core::Vec3>& h2, const std::pair<core::Vec3, core::Vec3>& h4);
+// H2's part loop: a part of `suit` (p.model is suit), not native, with a non-empty srcv, whose every srcv vertex has all of
+// its weights > 1e-4 on HEAD_IDS {1, 8, 27} (a vertex with no weight above 1e-4 passes), moves: pos = srcv pos + T (w4 and
+// raws kept) and head_T = T.
+void ApplyHeadFit(std::vector<core::Part*>& parts, const core::Model& suit, const core::Vec3& T);
+
+// ---------------------------------------------------------------- TEST ONLY: a DOA4-layout chain section read back
+// The section Build writes (the table at the section start; offsets from its start). Per kind-1 record: joints and bone
+// (+0, +1), the pivot (+0x14, float32 widened), the B target word, the shape-list entries (0x1C bytes each, up to the
+// one whose byte 1 is 0xFF), per joint its C vec4 words (16 raw bytes, the 999 terminator not included) and the D words as
+// written (bit 0 kept, up to 0xFFFFFFFF).
+struct ChainRecord {
+  int joints = 0, bone = 0;
+  core::Vec3 pivot{};
+  uint32_t target = 0;
+  std::vector<std::vector<uint8_t>> shapes;
+  std::vector<std::vector<std::array<uint8_t, 16>>> blocks;
+  std::vector<uint32_t> words;
+};
+std::vector<ChainRecord> ReadDoa4Chains(std::span<const uint8_t> section);
 
 }  // namespace doa4::suitconv::chains

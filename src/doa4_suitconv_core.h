@@ -265,6 +265,9 @@ struct Part {
   // p.chain_anchor (the A1 map's image of the chain pivot; build reads it as the pivot in model space).
   bool chain_rigid = false;
   Vec3 chain_anchor{};
+  // X040 Task 7b: rule H2's p.head_T (the DOAX2 -> DOA4 head translation, set on each head piece it moves); chain_port.prep
+  // anchors a chain on such a part at piv0 + head_T instead of the A1 map's image of the pivot.
+  std::optional<Vec3> head_T;
 
   std::span<const uint8_t> Raw(size_t k) const {
     return std::span<const uint8_t>(raws.data() + k * raw_stride, raw_stride);

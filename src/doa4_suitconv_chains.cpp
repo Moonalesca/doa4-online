@@ -14,6 +14,7 @@
 #include <string>
 #include <tuple>
 
+#include "doa4_suitconv_be.h"
 #include "doa4_suitconv_num.h"
 #include "doa4_suitconv_sort.h"
 
@@ -320,6 +321,115 @@ void WriteRecordHeader(std::vector<uint8_t>& rec, const Vec3& piv, bool rest_pul
     for (int k = 0; k < 3; ++k) PutF32(rec, 0x24 + 4 * k, kRestPull[k]);
 }
 
+// ---------------------------------------------------------------- rule H2 (convert.py:1672-1704)
+std::pair<Vec3, Vec3> BoxOf(std::span<const Vec3> P, const Vec3& origin) {
+  // P = np.array(P) + np.array(origin); P.min(0), P.max(0): min / max of each shifted coordinate (no reduction order
+  // matters; a NaN coordinate would propagate in numpy and fails the shape assert either way)
+  if (P.empty()) c::Fail("ValueError: zero-size array to reduction operation minimum which has no identity");
+  Vec3 lo{}, hi{};
+  for (size_t i = 0; i < P.size(); ++i)
+    for (int q = 0; q < 3; ++q) {
+      const double x = P[i][q] + origin[q];
+      if (i == 0 || std::isnan(x) || (!std::isnan(lo[q]) && x < lo[q])) lo[q] = x;
+      if (i == 0 || std::isnan(x) || (!std::isnan(hi[q]) && x > hi[q])) hi[q] = x;
+    }
+  return {lo, hi};
+}
+
+std::pair<Vec3, Vec3> HeadBox(const c::Model& m, const Vec3& origin) {
+  if (m.geo.empty()) c::Fail("IndexError: list index out of range");
+  std::vector<Vec3> P;
+  const be::Reader r(m.x.data);
+  for (const tpr::Decl& dc : m.geo[0].decls) {  // every decl of object 0
+    const tpr::DeclElem* pe = nullptr;
+    for (const auto& e : dc.elems)
+      if (e.a == 0 && e.e == 0 && e.f == 0) {
+        pe = &e;
+        break;
+      }
+    if (!pe) c::Fail("IndexError: list index out of range");
+    if (dc.Vb() >= m.vbs.size()) c::Fail("IndexError: list index out of range");  // m.vbs[dc.vb] (a u32: never negative)
+    const auto [base, sz] = tpr::BufSpan(m.vbs[dc.Vb()]);
+    (void)sz;
+    for (uint32_t j = 0; j < dc.head[5]; ++j) {
+      const int64_t o = int64_t(base) + int64_t(j) * dc.Stride() + pe->b;
+      P.push_back(Vec3{r.F32(o), r.F32(o + 4), r.F32(o + 8)});
+    }
+  }
+  if (P.empty()) c::Fail("ValueError: zero-size array to reduction operation minimum which has no identity");
+  return BoxOf(P, origin);
+}
+
+Vec3 HeadTranslation(const std::pair<Vec3, Vec3>& h2, const std::pair<Vec3, Vec3>& h4) {
+  const auto& [lo2, hi2] = h2;
+  const auto& [lo4, hi4] = h4;
+  // assert np.abs((hi4 - lo4) - (hi2 - lo2)).max() < 0.001 (a NaN fails: NaN < x is false, and max propagates it)
+  bool ok = true;
+  for (int q = 0; q < 3; ++q) ok = ok && std::fabs((hi4[q] - lo4[q]) - (hi2[q] - lo2[q])) < 0.001;
+  if (!ok) {
+    char b[200];
+    std::snprintf(b, sizeof b, "('rule H2: the two heads differ in shape', [%.17g, %.17g, %.17g], [%.17g, %.17g, %.17g])",
+                  hi2[0] - lo2[0], hi2[1] - lo2[1], hi2[2] - lo2[2], hi4[0] - lo4[0], hi4[1] - lo4[1], hi4[2] - lo4[2]);
+    c::Assert(false, b);
+  }
+  // T_head = (lo4 + hi4) / 2 - (lo2 + hi2) / 2, elementwise float64
+  Vec3 T;
+  for (int q = 0; q < 3; ++q) T[q] = (lo4[q] + hi4[q]) / 2 - (lo2[q] + hi2[q]) / 2;
+  return T;
+}
+
+void ApplyHeadFit(std::vector<c::Part*>& parts, const c::Model& suit, const Vec3& T) {
+  for (c::Part* p : parts) {
+    // if p.model is not suit or p.native is not None or not getattr(p, 'srcv', None): continue
+    if (p->model != &suit || p->native || !p->has_srcv || p->srcv.empty()) continue;
+    // all(all(b in HEAD_IDS for b, wt in bl if wt > 1e-4) for _mp, bl in p.srcv), HEAD_IDS = {1, 8, 27}
+    bool head = true;
+    for (size_t i = 0; head && i < p->srcv.size(); ++i)
+      for (const auto& [b, wt] : p->srcv[i].blend)
+        if (wt > 1e-4 && b != 1 && b != 8 && b != 27) {
+          head = false;
+          break;
+        }
+    if (!head) continue;
+    // p.verts = [(srcv pos + T_head, w, r) for ...]: zip would stop at the shorter list; the two have one entry per vertex
+    c::Assert(p->srcv.size() == p->verts.size(), "head_fit: srcv and verts differ in length");
+    for (size_t i = 0; i < p->verts.size(); ++i)
+      for (int q = 0; q < 3; ++q) p->verts[i].pos[q] = p->srcv[i].pos[q] + T[q];
+    p->head_T = T;
+  }
+}
+
+// ---------------------------------------------------------------- TEST ONLY: ReadDoa4Chains
+std::vector<ChainRecord> ReadDoa4Chains(std::span<const uint8_t> sec) {
+  std::vector<ChainRecord> out;
+  for (int64_t o = 0; At(sec, o) != 0xFF; o += 8) {
+    if (At(sec, o) != kKind) continue;
+    const int64_t r = U32(sec, o + 4);
+    ChainRecord cr;
+    cr.joints = At(sec, r);
+    cr.bone = At(sec, r + 1);
+    cr.pivot = {F32(sec, r + 0x14), F32(sec, r + 0x18), F32(sec, r + 0x1C)};
+    const int64_t A = U32(sec, r + 0x48), B = U32(sec, r + 0x4C), C = U32(sec, r + 0x50), D = U32(sec, r + 0x54);
+    cr.target = U32(sec, B);
+    for (int64_t q = A; At(sec, q + 1) != 0xFF; q += 0x1C) cr.shapes.push_back(Slice(sec, q, 0x1C));
+    std::vector<std::array<uint8_t, 16>> cur;
+    for (int64_t p = C; static_cast<int>(cr.blocks.size()) < cr.joints; p += 16) {
+      const std::vector<uint8_t> v = Slice(sec, p, 16);
+      if (std::fabs(F32(v, 0) - 999.0) < 1e-3) {
+        cr.blocks.push_back(cur);
+        cur.clear();
+      } else {
+        std::array<uint8_t, 16> w;
+        std::copy(v.begin(), v.end(), w.begin());
+        cur.push_back(w);
+      }
+    }
+    for (int64_t p = D; U32(sec, p) != 0xFFFFFFFFu; p += 4) cr.words.push_back(U32(sec, p));
+    out.push_back(std::move(cr));
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------- prep (:83-206)
 std::optional<Plan> Prep(const c::Model& suit, std::vector<std::optional<c::Object>>& objects, const char* only,
                          const c::Maps& maps, const c::PyDict<int64_t, int64_t>& chan2id, const c::Model& body,
@@ -385,7 +495,9 @@ std::optional<Plan> Prep(const c::Model& suit, std::vector<std::optional<c::Obje
         const Vec3 js{j[0] + sh[0], j[1] + sh[1], j[2] + sh[2]};
         const Vec3 bj = body.joint.At(DoaxBoneAt(ch.bone));
         const Vec3 piv0{F32(ch.rec, 0x14) + bj[0], F32(ch.rec, 0x18) + bj[1], F32(ch.rec, 0x1C) + bj[2]};
-        const Vec3 anchor = AnchorSum(p->attach->blend, maps, piv0);
+        // rule H2 (:135-138): a head piece follows the head part, not the torso map
+        const Vec3 anchor = p->head_T ? Vec3{piv0[0] + (*p->head_T)[0], piv0[1] + (*p->head_T)[1], piv0[2] + (*p->head_T)[2]}
+                                      : AnchorSum(p->attach->blend, maps, piv0);
         c::Assert(p->srcv.size() == p->verts.size(), "chains: srcv and verts differ in length");
         for (size_t i = 0; i < p->verts.size(); ++i) {
           const Vec3& s = p->srcv[i].pos;

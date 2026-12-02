@@ -1781,6 +1781,339 @@ void TestChainRefusals() {
   }
 }
 
+// ---- X040 Task 7b: rule H2 (chains::BoxOf / HeadTranslation / ApplyHeadFit) and the head-on-neck chain ----
+// Every expected value below is printed by np_runs/x040/task7/b/chain_pins_7b.py under interpreter E (Python 3.12.1,
+// numpy 1.26.3): rule H2's lines of the frozen snapshot's convert.py (read from the file and executed as written) and a
+// copy of its chain_port.py, on synthetic values (no game bytes). The block is pasted from its output (chain_pins_7b.txt).
+// HeadBox itself (the tpr read of object 0's decls) needs head .tpr bytes and is judged by the env rows (oracle040_e1).
+namespace chain_pins_7b {
+// rule H2 text: snapshot convert.py lines 1691-1702 (882 chars)
+// h2_box: BoxOf(P, origin) = (P + origin).min(0), .max(0); mean differs from the box midpoint on x
+static constexpr core::Vec3 kBoxLo = {0x1.0000000000000p-1, 0x1.c000000000000p-1, -0x1.0000000000000p-2}, kBoxHi = {0x1.8000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p-2};
+struct H2Row { const char* name; core::Vec3 lo2, hi2, lo4, hi4; bool ok; core::Vec3 t; };
+static const H2Row kH2Rows[] = {
+    {"shifted", {-0x1.47ae147ae147bp-4, 0x1.8000000000000p+0, -0x1.999999999999ap-4}, {0x1.47ae147ae147bp-4, 0x1.c000000000000p+0, 0x1.eb851eb851eb8p-4}, {-0x1.4395810624dd3p-4, 0x1.870a3d70a3d71p+0, -0x1.a5e353f7ced91p-4}, {0x1.4bc6a7ef9db23p-4, 0x1.c70a3d70a3d71p+0, 0x1.df3b645a1cac1p-4}, true, {0x1.0624dd2f1aa00p-10, 0x1.c28f5c28f5c40p-6, -0x1.89374bc6a7ee0p-9}},
+    {"asymmetric", {-0x1.999999999999ap-4, 0x1.6666666666666p+0, -0x1.999999999999ap-3}, {0x1.3333333333333p-2, 0x1.e666666666666p+0, 0x0.0p+0}, {0x0.0p+0, 0x1.7333333333333p+0, -0x1.0000000000000p-2}, {0x1.999999999999ap-2, 0x1.f333333333333p+0, -0x1.999999999999ap-5}, true, {0x1.999999999999bp-4, 0x1.99999999999a0p-5, -0x1.9999999999998p-5}},
+    {"diff 0.0009", {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x1.d7dbf487fcb92p-11, 0x0.0p+0, 0x0.0p+0}, true, {0x1.d7dbf487fcb92p-12, 0x0.0p+0, 0x0.0p+0}},
+    {"diff 0.001", {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x1.0624dd2f1a9fcp-10, 0x0.0p+0, 0x0.0p+0}, false, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}},
+    {"diff 0.002", {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, 0x0.0p+0, 0x1.0624dd2f1a9fcp-9}, false, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}},
+    {"diff nan", {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, NAN, 0x0.0p+0}, false, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}},
+};
+static constexpr core::Vec3 kApplyLo2 = {-0x1.47ae147ae147bp-4, 0x1.8000000000000p+0, -0x1.999999999999ap-4}, kApplyHi2 = {0x1.47ae147ae147bp-4, 0x1.c000000000000p+0, 0x1.eb851eb851eb8p-4}, kApplyLo4 = {-0x1.4395810624dd3p-4, 0x1.870a3d70a3d71p+0, -0x1.a5e353f7ced91p-4}, kApplyHi4 = {0x1.4bc6a7ef9db23p-4, 0x1.c70a3d70a3d71p+0, 0x1.df3b645a1cac1p-4};
+static constexpr core::Vec3 kApplyT = {0x1.0624dd2f1aa00p-10, 0x1.c28f5c28f5c40p-6, -0x1.89374bc6a7ee0p-9};
+// per part: moved (head_T set), then every vertex position after H2 (hex doubles)
+static const char* const kApplyState =
+    "p0 head_T=3f50624dd2f1aa00,3f9c28f5c28f5c40,bf689374bc6a7ee0 3f50624dd2f1aa00,3ffa0a3d70a3d70b,bf689374bc6a7ee0 3f50624dd2f1aa00,3ffa0e5604189375,bf978d4fdf3b6457 3f50624dd2f1aa00,3ffa126e978d4fe0,bfa604189374bc69\n"
+    "p1 head_T=3f50624dd2f1aa00,3f9c28f5c28f5c40,bf689374bc6a7ee0 3f86872b020c49bb,3ffa0a3d70a3d70b,bf689374bc6a7ee0 3f86872b020c49bb,3ffa0e5604189375,bf978d4fdf3b6457\n"
+    "p2 head_T=- 3fd47ae147ae147b,3ff6666666666667,3fb999999999999a 3fd47ae147ae147b,3ff66a7ef9db22d1,3fb47ae147ae147b\n"
+    "p3 head_T=- 3fd51eb851eb851e,3ff6666666666667,3fb999999999999a 3fd51eb851eb851e,3ff66a7ef9db22d1,3fb47ae147ae147b 3fd51eb851eb851e,3ff66e978d4fdf3c,3faeb851eb851eb9\n"
+    "p4 head_T=- 3fd5c28f5c28f5c2,3ff6666666666667,3fb999999999999a 3fd5c28f5c28f5c2,3ff66a7ef9db22d1,3fb47ae147ae147b 3fd5c28f5c28f5c2,3ff66e978d4fdf3c,3faeb851eb851eb9\n"
+    "p5 head_T=-\n"
+    "p6 head_T=- 3fd70a3d70a3d70a,3ff6666666666667,3fb999999999999a 3fd70a3d70a3d70a,3ff66a7ef9db22d1,3fb47ae147ae147b 3fd70a3d70a3d70a,3ff66e978d4fdf3c,3faeb851eb851eb9\n"
+    "p7 head_T=3f50624dd2f1aa00,3f9c28f5c28f5c40,bf689374bc6a7ee0 3fb22d0e56041894,3ffa0a3d70a3d70b,bf689374bc6a7ee0 3fb22d0e56041894,3ffa0e5604189375,bf978d4fdf3b6457\n"
+    "p8 head_T=3f50624dd2f1aa00,3f9c28f5c28f5c40,bf689374bc6a7ee0 3fb4bc6a7ef9db23,3ffa0a3d70a3d70b,bf689374bc6a7ee0\n"
+    "p9 head_T=3f50624dd2f1aa00,3f9c28f5c28f5c40,bf689374bc6a7ee0 3fb74bc6a7ef9db2,3ffa0a3d70a3d70b,bf689374bc6a7ee0 3fb74bc6a7ef9db2,3ffa0e5604189375,bf978d4fdf3b6457\n"
+    "p10 head_T=- 3fd999999999999a,3ff6666666666667,3fb999999999999a\n"
+    ;
+// 768 bytes
+static const char* const kEarCatHex =
+    "000000000000000000000020000000000000000000000000000000000000000074647061636b00000000000000000000000000000000000000000000"
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000200000000000060"
+    "01000000000000200100000000000090ff0000000000000002015a003d4ccccd3dcccccd3e4ccccd3e99999a00000000bd800000bd80000000000000"
+    "00000000bc75c28fbccccccd000000003f800000400000004040000040800000112233440000010000000190000001a0000002000000021801020304"
+    "05060708aabbccdd000000000000000001015a003d4ccccd3dcccccd3e4ccccd3e99999a00000000bd800000bd8000000000000000000000bc75c28f"
+    "bccccccd000000003f8000004000000040400000408000001122334400000100000002300000024000000270000002780102030405060708aabbccdd"
+    "000000000000000000030000000000003cf5c28fbc54fdf43a83126f000000000000000000ff00000000000000000000000000000000000000000000"
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000ffff000500000000000000000000000080000000bd4ccccd00000000"
+    "3f8000003c23d70abd4ccccd800000003f8000004479c00040e00000410000004110000080000000bdcccccd80000000800000004479c00800000000"
+    "00000000000000000000000000000000000000000000000000000001000000208000004000000060ffffffff00000000000000000000000000000000"
+    "000000000000000000000000fffe00050000000000000000000000003ca3d70a80000000000000000000000000000000bcf5c28f0000000000000000"
+    "4479c0000000000000000000000000000000002000000060ffffffff0000000000000000000000000000000000000000";
+static constexpr core::Vec3 kEarHeadT = {0x1.0624dd2f1a9fcp-10, 0x1.c28f5c28f5c29p-6, -0x1.47ae147ae147bp-9};
+// 528 bytes
+static const char* const kEarSecHex =
+    "01000000000000200100000000000090ff00000000000000000000000000000002015a003d4ccccd3dcccccd3e4ccccd3e99999a3a83126f3eee147b"
+    "bd851eb80000000000000000bc75c28fbccccccd000000003f80000040000000404000004080000011223344000001000000014000000150000001a0"
+    "000001b00000000000000000aabbccdd000000000000000001015a003d4ccccd3dcccccd3e4ccccd3e99999a3a83126f3eee147bbd851eb800000000"
+    "00000000bc75c28fbccccccd000000003f8000004000000040400000408000001122334400000100000001c0000001d0000002000000020800000000"
+    "00000000aabbccdd0000000000000000000300003a83126f3d2b851fbc6560423a85cd7c000000000000000000ff0000000000000000000000000000"
+    "0000000000000000000000000000000000000000fffe000100000000000000000000000080000000bd4ccccd000000003f8000003c23d70abd4ccccd"
+    "800000003f8000004479c00000000000000000000000000080000000bdcccccd80000000800000004479c00000000000000000000000000001000001"
+    "01000024010000480100006cffffffff000000000000000000000000fffe00010000000000000000000000003ca3d70a800000000000000000000000"
+    "00000000bcf5c28f00000000000000004479c000000000000000000000000000010000240100006cffffffff00000000";
+static const char* const kEarState =
+    "o0 pal=\n"
+    "p0 owner=0 w=0 h4=- rigid=0 anchor=-\n"
+    " v 3f50624dd2f1a9fc,3ff6b0a3d70a3d71,bfc151eb851eb852 1:3ff0000000000000\n"
+    " v 3fb28f5c28f5c28f,3fea05bc01a36e2f,bfc8000000000000 0:3ff0000000000000\n"
+    " v 3fe051eb851eb852,3fe0000000000000,3fe0000000000000 0:3ff0000000000000\n"
+    "o1 pal=0,2\n"
+    "p1 owner=1 w=0 h4=2 rigid=0 anchor=-\n"
+    " v bfaf7ced916872b0,3ff4b0a3d70a3d71,bfc151eb851eb852 1:3ff0000000000000\n"
+    " v 3fd3333333333333,3fd3d70a3d70a3d7,3fd3333333333333 1:3ff0000000000000\n"
+    "p2 owner=1 w=1 h4=4 rigid=1 anchor=3f50624dd2f1a9fc,3ff770a3d70a3d71,bfb0a3d70a3d70a4\n"
+    " v 3f50624dd2f1a9fc,3ff6b0a3d70a3d71,bfc151eb851eb852 1:3ff0000000000000\n"
+    " v 3f50624dd2f1a9fc,3ff5b0a3d70a3d71,bfc951eb851eb852 1:3ff0000000000000\n"
+    " v 3f50624dd2f1a9fc,3ff5b0a3d70a3d71,bfc949eb851eb852 1:3ff0000000000000\n"
+    " v bfaf7ced916872b0,3ff4b0a3d70a3d71,bfc151eb851eb852 1:3ff0000000000000\n"
+    "o2 none\n"
+    ;
+// record 0: bone 1 target 0xfffe0001 shape 000300003a83126f3d2b851fbc6560423a85cd7c0000000000000000 radius f32 0.001020833384245634 D ['0x1000001', '0x1000024', '0x1000048', '0x100006c']
+// record 1: bone 1 target 0xfffe0001 shape 000300003a83126f3d2b851fbc6560423a85cd7c0000000000000000 radius f32 0.001020833384245634 D ['0x1000024', '0x100006c']
+static constexpr uint32_t kEarRadiusBits = 0x3a85cd7cu;
+// head_on_neck off: KeyError: 36865
+}  // namespace chain_pins_7b
+
+static std::string HexV(const core::Vec3& v) { return HexD(v[0]) + "," + HexD(v[1]) + "," + HexD(v[2]); }
+
+// h2_box: BoxOf = the snapshot's `P = np.array(P) + np.array(origin); return P.min(0), P.max(0)` on 4 points whose mean
+// is not the box midpoint on x (so a mean in place of the box shows).
+void TestH2Box() {
+  Group("h2_box");
+  const std::vector<core::Vec3> P{{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.25, -0.125, 0.5}};
+  const auto [lo, hi] = chains::BoxOf(P, {0.5, 1.0, -0.25});
+  CKF(HexV(lo) == HexV(chain_pins_7b::kBoxLo) && HexV(hi) == HexV(chain_pins_7b::kBoxHi), "box (%s) .. (%s), E (%s) .. (%s)",
+      HexV(lo).c_str(), HexV(hi).c_str(), HexV(chain_pins_7b::kBoxLo).c_str(), HexV(chain_pins_7b::kBoxHi).c_str());
+}
+
+// h2_translation: T_head = (lo4 + hi4) / 2 - (lo2 + hi2) / 2 (bits from E) and the shape assert `max |d| < 0.001`: a box
+// difference of 0.0009 passes; exactly 0.001 (strict <), 0.002 and a NaN are refused with the rule's text.
+void TestH2Translation() {
+  Group("h2_translation");
+  for (const auto& r : chain_pins_7b::kH2Rows) {
+    std::string what;
+    core::Vec3 t{};
+    try {
+      t = chains::HeadTranslation({r.lo2, r.hi2}, {r.lo4, r.hi4});
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    if (r.ok)
+      CKF(what.empty() && HexV(t) == HexV(r.t), "%s: T (%s), E (%s) %s", r.name, HexV(t).c_str(), HexV(r.t).c_str(), what.c_str());
+    else
+      CKF(Has(what, "rule H2: the two heads differ in shape"), "%s: refused '%s'", r.name, what.c_str());
+  }
+}
+
+// h2_apply: which parts H2 moves and where (E's state: per part head_T and every vertex position after H2). The parts:
+// head bones 1 / 8 / 27 (moved); a 1e-4 weight on a torso bone (not > 1e-4: moved); 2e-4 on it (stays); a native part
+// and a part of another model with head weights (stay); an empty srcv and no srcv (skipped, no head_T); bone 27 only and
+// bone 8 only (moved); a vertex with no weight above 1e-4 (passes: moved); a torso bone (stays).
+struct ApplyFixture {
+  core::Model suit, other;
+  std::vector<std::unique_ptr<core::Part>> owned;
+  std::vector<core::Part*> parts;
+};
+static std::unique_ptr<ApplyFixture> MakeApplyFixture() {
+  auto f = std::make_unique<ApplyFixture>();
+  const core::Blend b18{{1, 0.7}, {8, 0.3}}, b27{{27, 1.0}}, b1{{1, 1.0}};
+  const std::vector<core::Blend> head{b18, b27, b1};
+  auto add = [&](int tag, const core::Model* model, const std::vector<core::Blend>& blends, bool native, bool has_srcv) {
+    f->owned.push_back(std::make_unique<core::Part>());
+    core::Part* p = f->owned.back().get();
+    p->index = tag;
+    p->model = model;
+    p->has_model = true;
+    if (native) p->native = core::NativeDecl{};
+    p->has_srcv = has_srcv;
+    for (size_t k = 0; k < blends.size(); ++k) {
+      const core::Vec3 b{0.01 * tag, 1.6 + 0.001 * double(k), -0.02 * double(k)};
+      if (has_srcv) p->srcv.push_back({b, blends[k]});
+      core::Weights w;
+      w.Put(9, 1.0);
+      p->verts.push_back({{b[0] + 0.3, b[1] - 0.2, b[2] + 0.1}, w});
+    }
+    f->parts.push_back(p);
+  };
+  add(0, &f->suit, head, false, true);
+  add(1, &f->suit, {{{1, 0.9999}, {5, 1e-4}}, b1}, false, true);
+  add(2, &f->suit, {{{1, 0.9998}, {5, 2e-4}}, b1}, false, true);
+  add(3, &f->suit, head, true, true);
+  add(4, &f->other, head, false, true);
+  add(5, &f->suit, {}, false, true);
+  add(6, &f->suit, head, false, false);
+  add(7, &f->suit, {b27, {{27, 0.5}, {27, 0.5}}}, false, true);
+  add(8, &f->suit, {{{8, 1.0}}}, false, true);
+  add(9, &f->suit, {{{5, 1e-5}}, b1}, false, true);
+  add(10, &f->suit, {{{1, 0.5}, {14, 0.5}}}, false, true);
+  return f;
+}
+void TestH2Apply() {
+  Group("h2_apply");
+  const core::Vec3 T = chains::HeadTranslation({chain_pins_7b::kApplyLo2, chain_pins_7b::kApplyHi2},
+                                               {chain_pins_7b::kApplyLo4, chain_pins_7b::kApplyHi4});
+  CKF(HexV(T) == HexV(chain_pins_7b::kApplyT), "T (%s), E (%s)", HexV(T).c_str(), HexV(chain_pins_7b::kApplyT).c_str());
+  auto f = MakeApplyFixture();
+  chains::ApplyHeadFit(f->parts, f->suit, chain_pins_7b::kApplyT);
+  std::string st;
+  for (const core::Part* p : f->parts) {
+    st += "p" + std::to_string(p->index) + " head_T=" + (p->head_T ? HexV(*p->head_T) : std::string("-"));
+    for (const core::Vert& v : p->verts) st += " " + HexV(v.pos);
+    st += "\n";
+  }
+  CKF(st == chain_pins_7b::kApplyState, "parts after H2 equal E's (%zu / %zu chars)", st.size(),
+      std::strlen(chain_pins_7b::kApplyState));
+  if (st != chain_pins_7b::kApplyState) std::printf("   C++ state:\n%s", st.c_str());
+  bool w_kept = true;
+  for (const core::Part* p : f->parts)
+    for (const core::Vert& v : p->verts) w_kept = w_kept && v.w4.items().size() == 1 && v.w4.items()[0].first == 9;
+  CKF(w_kept, "the weights stay (only positions move)");
+}
+
+// ear_wobble_sphere (--chain-head-on-neck, the Kasumi COS. 9 ears): chain_pins_7b.py's head_ok world, the 7a fixture with
+// both records on bone 1, the chain part in the skinned neck object 1 (chan2id[0x9101] = 1, no 0x9001) weighted {1: 1.0},
+// H2's head_T on it, and a one-entry shape list (a bone-0 sphere of radius 0.001). Prep keeps the part in the neck object
+// and anchors at piv0 + head_T; Build writes per-decl D words ((k << 24) | vi * the neck decl's stride, k = the part's
+// slot 1, stride 0x24) and the carried sphere with its radius scaled by the map (float32 0x3a85cd7c, NOT 0.001). The
+// section is read back with chains::ReadDoa4Chains. With head_on_neck off, Prep refuses: chan2id has no 0x9001.
+struct EarFixture {
+  std::vector<std::unique_ptr<core::Part>> parts;
+  core::Model suit, body;
+  core::Maps maps;
+  core::PyDict<int64_t, int64_t> chan2id;
+  core::PyDict<int64_t, core::Vec3> bind4;
+  std::vector<std::optional<core::Object>> objects;
+  std::vector<tpr::ObjGeo> geos;
+};
+static std::unique_ptr<EarFixture> MakeEarFixture(bool head_t) {
+  auto f = std::make_unique<EarFixture>();
+  f->suit.name = "synth_suit";
+  f->suit.cat = std::make_shared<const core::Bytes>(FromHex(chain_pins_7b::kEarCatHex));
+  f->suit.joint.Set(5, {0.0625, 0.875, -0.125});
+  f->suit.geo.resize(6);
+  f->suit.geo[5].decls.push_back(StrideDecl(0x20));
+  f->body.name = "synth_body";
+  f->body.joint.Set(0, {0.0, 0.9375, 0.0});
+  f->body.joint.Set(1, {0.0, 1.5, 0.0});
+  f->body.joint.Set(2, {0.0, 1.25, 0.0});
+  f->maps.maps.Set(0, Seg({0.0, 0.9375, 0.0}, {0.001, 0.95, 0.002}, 1, 1.0625));
+  f->maps.maps.Set(2, Seg({0.0, 1.25, 0.0}, {0.0, 1.3, -0.004}, 0, 0.96875));
+  f->chan2id.Set(0x9000, 0);
+  f->chan2id.Set(0x9002, 2);
+  f->chan2id.Set(0x9101, 1);
+  f->bind4.Set(0, {0.0, 0.94, 0.003});
+  f->bind4.Set(1, {0.0, 1.0, 0.0});
+  f->bind4.Set(2, {0.0, 1.31, -0.002});
+  const std::vector<core::Vec3> s{{0.0625, 0.8125, -0.1875}, {0.0625, 0.75, -0.25}, {0.0625, 0.75, -0.249755859375},
+                                  {0.0, 0.6875, -0.1875}};
+  const std::vector<core::Vec3> q2{{0.0628, 0.8125, -0.1875}, {0.0625, 0.8132, -0.1875}, {0.5, 0.5, 0.5}};
+  const std::vector<core::Vec3> q1{{0.0, 0.6875, -0.187255859375}, {0.3, 0.3, 0.3}};
+  auto part = [&](int tag) {
+    f->parts.push_back(std::make_unique<core::Part>());
+    f->parts.back()->index = tag;
+    return f->parts.back().get();
+  };
+  auto w = [](int64_t b) {
+    core::Weights x;
+    x.Put(b, 1.0);
+    return x;
+  };
+  core::Part* Q2 = part(0);
+  for (const auto& v : q2) {
+    Q2->srcv.push_back({v, {}});
+    Q2->verts.push_back({{v[0] + 0.01, v[1], v[2]}, w(0)});
+  }
+  Q2->has_srcv = true;
+  core::Part* Q1 = part(1);
+  for (const auto& v : q1) {
+    Q1->srcv.push_back({v, {}});
+    Q1->verts.push_back({{v[0], v[1] + 0.01, v[2]}, w(1)});
+  }
+  Q1->has_srcv = true;
+  Q1->h4 = std::vector<std::array<double, 4>>(2, {1.0, 0.0, 0.0, 0.0});
+  Q1->owner = 1;
+  core::Part* P = part(2);
+  P->has_model = true;
+  P->model = &f->suit;
+  P->obj_id = 5;
+  P->decl_index = 0;
+  P->owner = 1;
+  core::Weights aw;
+  aw.Put(0, 0.75);
+  aw.Put(2, 0.25);
+  P->attach = core::AttachInfo{{{0, 0.75}, {2, 0.25}}, aw, 1, {0.0, -0.015625, 0.0078125}};
+  for (const auto& v : s) {
+    P->srcv.push_back({v, {{1, 1.0}}});
+    P->verts.push_back({{v[0] + 0.002, v[1] + 0.001, v[2]}, w(1)});
+  }
+  P->has_srcv = true;
+  P->h4 = std::vector<std::array<double, 4>>(4, {1.0, 0.0, 0.0, 0.0});
+  if (head_t) P->head_T = chain_pins_7b::kEarHeadT;
+  f->objects.push_back(core::Object{{Q2}, {}});
+  f->objects.push_back(core::Object{{Q1, P}, {0, 2}});
+  f->objects.push_back(std::nullopt);
+  f->geos.resize(3);
+  f->geos[0].decls = {StrideDecl(0x14)};
+  f->geos[1].decls = {StrideDecl(0x30), StrideDecl(0x24)};
+  return f;
+}
+static std::string EarState(const EarFixture& e) {
+  ChainFixture tmp;  // ChainState reads only objects
+  tmp.objects = e.objects;
+  return ChainState(tmp);
+}
+void TestEarWobbleSphere() {
+  Group("ear_wobble_sphere");
+  auto f = MakeEarFixture(true);
+  std::optional<chains::Plan> plan;
+  std::string what;
+  try {
+    plan = chains::Prep(f->suit, f->objects, "", f->maps, f->chan2id, f->body, true);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(what.empty() && plan && plan->size() == 2, "Prep: %zu chains (want 2) %s", plan ? plan->size() : 0, what.c_str());
+  bool on_neck = plan && plan->size() == 2;
+  for (size_t i = 0; on_neck && i < plan->size(); ++i) on_neck = (*plan)[i].oid == 1 && (*plan)[i].c.head_ok;
+  CKF(on_neck, "both chains stay on the skinned neck object 1 (head_ok)");
+  const std::string st = EarState(*f);
+  CKF(st == chain_pins_7b::kEarState, "the parts after Prep equal E's state (anchor = piv0 + head_T; %zu / %zu chars)",
+      st.size(), std::strlen(chain_pins_7b::kEarState));
+  if (st != chain_pins_7b::kEarState) std::printf("   C++ state:\n%s", st.c_str());
+  if (!plan || plan->size() != 2) return;
+  std::vector<uint8_t> sec;
+  what.clear();
+  try {
+    sec = chains::Build(*plan, f->objects, f->geos, f->bind4, f->chan2id, f->body, f->maps, false);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  const std::vector<uint8_t> want = FromHex(chain_pins_7b::kEarSecHex);
+  CKF(what.empty() && sec == want, "section equals E's build: %zu / %zu bytes, first difference at 0x%zx %s", sec.size(),
+      want.size(), FirstDiff(sec, want), what.c_str());
+  std::vector<chains::ChainRecord> recs;
+  what.clear();
+  try {
+    recs = chains::ReadDoa4Chains(sec);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(what.empty() && recs.size() == 2, "ReadDoa4Chains: %zu records %s", recs.size(), what.c_str());
+  // the read-back values, as chain_pins_7b.py printed them from E's section
+  static const std::vector<uint32_t> kD[2] = {{0x1000001, 0x1000024, 0x1000048, 0x100006c}, {0x1000024, 0x100006c}};
+  for (size_t i = 0; i < recs.size() && i < 2; ++i) {
+    const chains::ChainRecord& r = recs[i];
+    const bool sphere = r.shapes.size() == 1 && r.shapes[0].size() == 0x1C && r.shapes[0][0] == 0 && r.shapes[0][1] == 3;
+    const uint32_t rad = sphere ? BeU32(r.shapes[0], 16) : 0;
+    CKF(r.bone == 1 && r.target == 0xFFFE0001u, "record %zu: bone %d, target 0x%08x (want 1, 0xfffe0001)", i, r.bone, r.target);
+    CKF(sphere && rad == chain_pins_7b::kEarRadiusBits && rad != std::bit_cast<uint32_t>(0.001f),
+        "record %zu: one bone-0 sphere, radius bits 0x%08x (E 0x%08x; the source's 0.001 is 0x%08x)", i, rad,
+        chain_pins_7b::kEarRadiusBits, std::bit_cast<uint32_t>(0.001f));
+    CKF(r.words == kD[i], "record %zu: D words (%zu) equal E's: decl index 1, offsets vi * 0x24, bit 0 on the seam duplicate",
+        i, r.words.size());
+  }
+  // --chain-head-on-neck off: the part would move to chan2id[0x9001], which the neck world lacks (Python: KeyError 36865)
+  auto g = MakeEarFixture(true);
+  what.clear();
+  try {
+    chains::Prep(g->suit, g->objects, "", g->maps, g->chan2id, g->body, false);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(Has(what, "KeyError: 36865"), "head_on_neck off: '%s' (want KeyError: 36865, E's refusal)", what.c_str());
+}
+
 }  // namespace
 
 // Runs this file's groups; adds their counts to *checks and *failures.
@@ -1810,6 +2143,10 @@ void RunFixesGroups(int* checks, int* failures) {
   TestChainRestPullBytes();
   TestChainSynth();
   TestChainRefusals();
+  TestH2Box();
+  TestH2Translation();
+  TestH2Apply();
+  TestEarWobbleSphere();
   std::printf("suitconv_fixes: %d checks, %d failures\n", g_checks, g_failures);
   *checks += g_checks;
   *failures += g_failures;

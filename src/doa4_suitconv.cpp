@@ -316,6 +316,19 @@ void RunConvert(Job& job) {
     }
     parts.insert(parts.end(), ap.begin(), ap.end());
   }
+  // X040 Task 7b, rule H2 (convert.py:1672-1704, `if a.head_fit:`): after rule A1, so head accessories (Kasumi COS. 9's
+  // ears) move too, and before build_objects. Only at kX040 on the fix table's two head_fit suits (vks_cs_a, vcr_cs_g). An
+  // untraced step: the moved positions show in the state lines after "S objects".
+  if (job.level == Level::kX040 && FixFor(sr).head_fit != HeadFit::kNone) {
+    step("head_fit");
+    if (!in.head_fit_doax2_tpr) throw ConvertError("input missing: the head fit's DOAX2 head .tpr");
+    if (!in.head_fit_doa4_tpr) throw ConvertError("input missing: the head fit's DOA4 head .tpr");
+    const c::Model h2m = c::LoadModel("head_fit_doax2", Need(in.head_fit_doax2_tpr, "head fit DOAX2 head .tpr"), nullptr);
+    const c::Model h4m = c::LoadModel("head_fit_doa4", Need(in.head_fit_doa4_tpr, "head fit DOA4 head .tpr"), nullptr);
+    const auto box2 = chains::HeadBox(h2m, body.joint.At(1));
+    const auto box4 = chains::HeadBox(h4m, ref.joint.At(chan2id.At(0x9101)));
+    chains::ApplyHeadFit(parts, suit, chains::HeadTranslation(box2, box4));
+  }
 
   stage("objects");
   // rule E1 (--holder-palette-ref) on the fix table's E1 suits at kX040 only; kM1 and every other suit pass false
@@ -493,8 +506,7 @@ void RunConvert(Job& job) {
   // with a trace on, one K chain_prep line and the state follow (no S line, so the m1 lines stay a prefix up to here).
   std::optional<chains::Plan> chain_plan;
   const SuitFix* xfix = job.level == Level::kX040 ? &FixFor(sr) : nullptr;
-  if (xfix && xfix->port_chains != nullptr &&
-      xfix->head_fit == HeadFit::kNone) {  // `&& head_fit == kNone` removed in Task 7b (X040-R39): H2 + head-on-neck
+  if (xfix && xfix->port_chains != nullptr) {  // X040 Task 7b: the head_fit gate (X040-R39) is gone
     step("chains");
     chain_plan = chains::Prep(suit, bo.objects, xfix->port_chains, maps, chan2id, body, xfix->chain_head_on_neck);
     if (tr.on()) {
@@ -744,6 +756,21 @@ SuitInputs ReadSuitInputs(InputSet& set, const SuitRecipe& suit, const GirlRecip
     if (e.arc != ArcId::kChrthree || e.index != (nh == NeckHead::kKasAA ? 104u : 138u))
       throw ConvertError("FixGameEntries(): the neck head entry is not chrthree 104 / 138");
     in.neck_head_tpr = set.Read(e);
+  }
+  // X040 Task 7b: rule H2's heads (kVks: chr 22 vksAA + chrthree 104 kasAA; kVcr: chr 72 vcrAA + chrthree 152 criAA)
+  const HeadFit hf = FixFor(suit).head_fit;
+  if (hf != HeadFit::kNone) {
+    const bool vks = hf == HeadFit::kVks;
+    const auto de = FixDiscEntries();
+    const auto ge = FixGameEntries();
+    const EntryRef& d = de[vks ? 0 : 1];
+    const EntryRef& g = ge[vks ? 0 : 2];
+    if (d.arc != ArcId::kChr || d.index != (vks ? 22u : 72u))
+      throw ConvertError("FixDiscEntries(): the head fit's DOAX2 head entry is not chr 22 / 72");
+    if (g.arc != ArcId::kChrthree || g.index != (vks ? 104u : 152u))
+      throw ConvertError("FixGameEntries(): the head fit's DOA4 head entry is not chrthree 104 / 152");
+    in.head_fit_doax2_tpr = set.Read(d);
+    in.head_fit_doa4_tpr = set.Read(g);
   }
   return in;
 }
