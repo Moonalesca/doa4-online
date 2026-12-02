@@ -4542,8 +4542,9 @@ def read_runner_bat(path):
 def posix_flags(options):
     """The Linux line's flags for a runner's clang-cl options (the manifest's translation rule): each /D<X> is -D<X>,
     except /D_MSVC_STL_HARDENING=1 -> -D_GLIBCXX_ASSERTIONS and the Windows-only three, which are dropped; an include
-    folder inside the repo is `-I <folder>`; /clang:<x> is <x>. Returns a dict: flags; outside (include folders that are
-    not in the repo); fp (/fp: options); libs (Windows link libraries, dropped); std (a /std: other than c++latest);
+    folder inside the repo is `-I <folder>`; /clang:<x> is <x>; -fsanitize=<x> and -fsanitize-trap=<x> pass through as
+    they are (clang spells them the same on Linux; ruling P5-10), and no other -f option. Returns a dict: flags;
+    outside (include folders that are not in the repo); fp (/fp: options); libs (Windows link libraries, dropped); std (a /std: other than c++latest);
     unknown (anything else)."""
     out = {"flags": [], "outside": [], "fp": [], "libs": [], "std": [], "unknown": []}
     i = 0
@@ -4570,6 +4571,10 @@ def posix_flags(options):
                 out["flags"] += ["-I", rel]
         elif t.startswith("/clang:"):
             out["flags"].append(t[len("/clang:"):])
+        elif t.startswith("-fsanitize="):
+            out["flags"].append(t)
+        elif t.startswith("-fsanitize-trap="):
+            out["flags"].append(t)
         elif t.startswith("/fp:"):
             out["fp"].append(t)
         elif t.lower().endswith(".lib"):
@@ -4691,6 +4696,22 @@ def test_posix_manifest_parser(root):
     check(tuple(got) == ([], [("a", "other: p | q")], []), f"parser: a | inside a reason belongs to the reason: {got}")
     got = parse("")
     check(tuple(got) == ([], [], []), f"parser: an empty text is three empty lists: {got}")
+
+
+def test_posix_flags_sanitize(root):
+    # ruling P5-10 (match-wait Task 5): -fsanitize=<x> and -fsanitize-trap=<x> pass through verbatim, in their order
+    # among the other flags (clang spells them the same on Linux); any other -f... option stays unknown
+    pf = posix_flags(["/nologo", "/O2", "/D_MSVC_STL_HARDENING=1", "-fsanitize=undefined", "-fsanitize-trap=undefined",
+                      "/DX=1"])
+    check(pf["flags"] == ["-D_GLIBCXX_ASSERTIONS", "-fsanitize=undefined", "-fsanitize-trap=undefined", "-DX=1"] and
+          pf["unknown"] == [], f"posix_flags: the two sanitizer flags pass through in order: {pf}")
+    pf = posix_flags(["-fsanitize-trap=undefined", "-fsanitize=address"])
+    check(pf["flags"] == ["-fsanitize-trap=undefined", "-fsanitize=address"] and pf["unknown"] == [],
+          f"posix_flags: the trap flag before the sanitizer keeps its place: {pf}")
+    pf = posix_flags(["-fsomething", "-fsanitize", "-fno-sanitize=undefined", "-fsanitize-recover=all"])
+    check(pf["flags"] == [] and pf["unknown"] == ["-fsomething", "-fsanitize", "-fno-sanitize=undefined",
+                                                  "-fsanitize-recover=all"],
+          f"posix_flags: any other -f option stays unknown: {pf}")
 
 
 def test_posix_manifest_windows_reach(root):

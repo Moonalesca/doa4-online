@@ -11,7 +11,8 @@ set "OUT=%TEMP%\doa4_rpo_match_test"
 if not exist "%OUT%" mkdir "%OUT%"
 if exist "%OUT%\rpo_match_host_test.exe" del "%OUT%\rpo_match_host_test.exe"
 rem Keep /D_MSVC_STL_HARDENING=1: it alone pins rpo_match.cpp's memory-safety guards (a removed guard traps); dropping it silently unpins them.
-clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 "%~dp0rpo_match_host_test.cpp" "%~dp0..\..\src\retail\rpo_match.cpp" /Fo"%OUT%\\" /Fe"%OUT%\rpo_match_host_test.exe"
+rem Keep -fsanitize=undefined -fsanitize-trap=undefined (match-wait Task 5, ruling P5-3): undefined behaviour traps, e.g. a shift by the word's width (ArrivalTable::Note's window guard, Task 3's T5 mutant) or an index past a fixed array (NetmatchView::ids).
+clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 -fsanitize=undefined -fsanitize-trap=undefined "%~dp0rpo_match_host_test.cpp" "%~dp0..\..\src\retail\rpo_match.cpp" /Fo"%OUT%\\" /Fe"%OUT%\rpo_match_host_test.exe"
 if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1
