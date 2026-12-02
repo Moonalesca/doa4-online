@@ -3205,7 +3205,7 @@ static void TestTraceX040PrefixM1() {
 // R34 == oracle_040 on the 12 held 24/24). Since Task 4 it is the reference of the 14 suits no ported flag changes yet
 // (oracle040_e1 below; Tasks 5-8 move suits from R34 to oracle_040). Comparisons go through each folder's SHA1SUMS.txt, whose own SHA-1 is pinned; a file is
 // read only for a mismatch's diagnosis, after its hash is checked against those sums.
-static constexpr const char* kOracle040Sums = "d83a9e2ec9df4739f2baa2ce2a5b723da38b2806";
+static constexpr const char* kOracle040Sums = "c94f413ab1ea7763d9875a600d2d2e18a0dbc9d9";  // X040-R28: vls_cs_h = the live build
 static constexpr const char* kT1RefSums = "2ba70c139d4f3a2387bed463df989edbf41b279b";
 static const char* const kT1Only[] = {"vhe_on_d", "vhe_sk_a", "vhe_cm_a", "vhe_dl_l", "vls_on_j", "vls_sp_a",
                                       "vcr_on_n", "vcr_ch_e", "vcr_cm_c", "vtn_ch_i", "vtn_sh_c", "vls_on_b"};

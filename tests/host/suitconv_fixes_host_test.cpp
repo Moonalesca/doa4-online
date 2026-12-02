@@ -89,7 +89,7 @@ constexpr HeadFit hN = HeadFit::kNone, hV = HeadFit::kVks, hC = HeadFit::kVcr;
 
 // Written out by hand from doax2_work/oracle_040/flags.tsv (the flags that made the oracle) and, for the layout,
 // ledger X040-E4 (the 10 suits where the layout-A-only T1 script raised KeyError 0x9004). vls_cs_h's "36" is
-// provisional (X040-R16). Columns: design, t1, wrist_w, holder_palette_ref, neck, port_chains, chain_head_on_neck,
+// the live build (X040-R28). Columns: design, t1, wrist_w, holder_palette_ref, neck, port_chains, chain_head_on_neck,
 // head_fit, chain_rest_pull, hair_shapes.
 const SuitFix kWant[] = {
     {"vks_ch_d", A, false, false, nK, nullptr, false, hN, false, false},

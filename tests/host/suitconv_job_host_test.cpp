@@ -2519,7 +2519,7 @@ static void TestOracleWordException() {
 // that also need their chains (Task 7: vks_cs_a, vks_hn_i, vay_cs_b) are compared with R34N (DOA4_SUITCONV_NREF_DIR,
 // doax2_work/oracle_040_nref: the snapshot's convert.py with the neck flags only + T1, ledger X040-E47); the other 7 with
 // R34. 46 + 2 + 6 + 14 == 68.
-static constexpr const char* kOracle040Sums = "d83a9e2ec9df4739f2baa2ce2a5b723da38b2806";
+static constexpr const char* kOracle040Sums = "c94f413ab1ea7763d9875a600d2d2e18a0dbc9d9";  // X040-R28: vls_cs_h = the live build
 static constexpr const char* kT1RefSums = "2ba70c139d4f3a2387bed463df989edbf41b279b";
 static constexpr const char* kERefSums = "898352ecf73207554ca7925e55d323238a48dfe1";
 static constexpr const char* kNRefSums = "799588bd4a7ae08acb66396c4b39b25232b902bb";

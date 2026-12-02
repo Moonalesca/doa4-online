@@ -301,7 +301,7 @@ constexpr HeadFit hN = HeadFit::kNone, hV = HeadFit::kVks, hC = HeadFit::kVcr;
 
 // The per-suit fixes in picks order, from doax2_work/oracle_040/flags.tsv (the flags of the Python builds that made the
 // 0.4.0 oracle). t1: layout B on the 10 suits whose forearm is already drawn 0x9120/0x9121 (fixes_w/wrist_twist_w.py:84-87;
-// ledger X040-E4). vls_cs_h's "36" is provisional (ledger X040-R16). Columns: design, t1, wrist_w, holder_palette_ref,
+// ledger X040-E4). vls_cs_h's "36" builds the live tpr (ledger X040-R28). Columns: design, t1, wrist_w, holder_palette_ref,
 // neck, port_chains, chain_head_on_neck, head_fit, chain_rest_pull, hair_shapes.
 constexpr SuitFix kSuitFixes[] = {
     {"vks_ch_d", A, false, false, nK, nullptr, false, hN, false, false},
