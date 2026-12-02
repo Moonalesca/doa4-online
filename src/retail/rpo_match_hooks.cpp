@@ -162,7 +162,10 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
   // dropped with no line.
   if (f.match_watch.Changed(v.match_id)) {
     f.giveup.Reset();
-    g_ticks.exchange(0, std::memory_order_relaxed);  // the old match's last steps: discarded
+    // Frame N-1's steps (steps fold one frame late): the old match's last steps AND the step that started this match
+    // (its stall, and with two steps a frame the second step's tick, are lost). So the first meter line after a
+    // change has one frame fewer of steps than its `frames` (re-review M1; Task 8 reads that line with this in mind).
+    g_ticks.exchange(0, std::memory_order_relaxed);
     g_stalls.exchange(0, std::memory_order_relaxed);
     f.second = MeterSecond{};
     f.state3_seen = false;
