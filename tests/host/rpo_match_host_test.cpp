@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <functional>
 #include <optional>
 #include <span>
@@ -676,7 +677,7 @@ static void DefaultWaitInputsDoNotWait() {
   const mt::MeterSecond m;
   CHECK(mt::MeterLine(m, 0, mt::Scope::kFight) ==
         "match-meter scope=fight delay=0 ticks=0 frames=0 stalls=0 waits=0 wait_us=0 wait_max_us=0 capped=0 late=0 "
-        "rep_used=0 bundles_bad=0 gave_up=0");
+        "rep_used=0 bundles_bad=0 gave_up=0 taken=0 t0=0 t1=0 t2=0 s0=0 s1=0 s2=0");
 }
 
 static void OnlineRoomOffDoesNotWait() {
@@ -936,21 +937,34 @@ static mt::MeterSecond Meter(uint32_t ticks, uint32_t frames, uint32_t stalls, u
   m.gave_up = gave_up;
   return m;
 }
+// Task 8a's fields, on the eleven above: seven more values, all different from each other and from those.
+static mt::MeterSecond MeterWithTake() {
+  mt::MeterSecond m = Meter(61, 62, 3, 7, 4294967295u, 15999, 5, 9, 11, 13, 2);
+  m.taken = 21;
+  m.t[0] = 31;
+  m.t[1] = 32;
+  m.t[2] = 33;
+  m.s[0] = 41;
+  m.s[1] = 42;
+  m.s[2] = 43;
+  return m;
+}
 
-// Eleven values all different from each other and from the delay (C9), so two swapped fields show.
+// Eighteen values all different from each other and from the delay (C9), so two swapped fields show.
 static void MeterLineFieldsInOrder() {
-  CHECK(mt::MeterLine(Meter(61, 62, 3, 7, 4294967295u, 15999, 5, 9, 11, 13, 2), 4, mt::Scope::kFight) ==
+  CHECK(mt::MeterLine(MeterWithTake(), 4, mt::Scope::kFight) ==
         "match-meter scope=fight delay=4 ticks=61 frames=62 stalls=3 waits=7 wait_us=4294967295 wait_max_us=15999 "
-        "capped=5 late=9 rep_used=11 bundles_bad=13 gave_up=2");
+        "capped=5 late=9 rep_used=11 bundles_bad=13 gave_up=2 taken=21 t0=31 t1=32 t2=33 s0=41 s1=42 s2=43");
   CHECK(mt::MeterLine(Meter(60, 60, 0, 2, 3100, 2000, 0, 0, 1, 0, 0), 4, mt::Scope::kFight) ==
         "match-meter scope=fight delay=4 ticks=60 frames=60 stalls=0 waits=2 wait_us=3100 wait_max_us=2000 capped=0 "
-        "late=0 rep_used=1 bundles_bad=0 gave_up=0");  // the brief's example (B5)
+        "late=0 rep_used=1 bundles_bad=0 gave_up=0 taken=0 t0=0 t1=0 t2=0 s0=0 s1=0 s2=0");  // the brief's example (B5)
 }
 
 static void MeterLineSelectScope() {
-  CHECK(mt::MeterLine(Meter(61, 62, 3, 7, 4294967295u, 15999, 5, 9, 11, 13, 2), -1, mt::Scope::kSelect) ==
+  CHECK(mt::MeterLine(MeterWithTake(), -1, mt::Scope::kSelect) ==
         "match-meter scope=select delay=-1 ticks=61 frames=62 stalls=3 waits=7 wait_us=4294967295 "
-        "wait_max_us=15999 capped=5 late=9 rep_used=11 bundles_bad=13 gave_up=2");
+        "wait_max_us=15999 capped=5 late=9 rep_used=11 bundles_bad=13 gave_up=2 taken=21 t0=31 t1=32 t2=33 s0=41 s1=42 "
+        "s2=43");
 }
 
 // ======== Task 5: the frame-top wait's pure parts ========
@@ -2267,6 +2281,298 @@ static void RecvGuardedRefusesIllegalStart() {
   CHECK(view.calls == 1);
 }
 
+// ======== Task 8a: the take before the match step ========
+//
+// ClassifyStep / ShouldTake / TakeInputs: expected values from the brief (the StepClass rule, ShouldWait's terms, the
+// game's 21-byte rule), never from the code. FakeArrivals (above) stands in for the carrier's table.
+
+static mt::StepClass Cls(const mt::NetmatchView& v, FakeArrivals& a, uint64_t local = kLocal, bool online = true) {
+  return mt::ClassifyStep(v, local, online, a.Fn());
+}
+
+static void ClassifyStepKinds() {
+  for (const bool local_first : {true, false}) {
+    const uint8_t own = local_first ? 1 : 2, other = local_first ? 2 : 1;
+    mt::NetmatchView v = LocalAt(local_first);  // T = 101, bits[5]
+    v.bits[5] = other;
+    FakeArrivals unread;
+    unread.have = {{kOther, 101}};
+    CHECK(Cls(v, unread) == mt::StepClass::kBit);
+    CHECK(unread.calls.empty());  // asked only when the bit is clear
+    v.bits[5] = 3;
+    CHECK(Cls(v, unread) == mt::StepClass::kBit);
+    for (const uint8_t bits : {uint8_t(0), own, uint8_t(0xFC)}) {  // the own bit (and bits 2..7) says nothing
+      v.bits[5] = bits;
+      FakeArrivals there;
+      there.have = {{kOther, 101}};
+      CHECK(Cls(v, there) == mt::StepClass::kTable);
+      CHECK(there.calls.size() == 1 && there.calls[0].first == kOther && there.calls[0].second == 101);
+      FakeArrivals near;  // the frames beside T, and the own input: not the other's input for T
+      near.have = {{kOther, 100}, {kOther, 102}, {kLocal, 101}};
+      CHECK(Cls(v, near) == mt::StepClass::kNeither);
+      CHECK(near.calls.size() == 1 && near.calls[0].first == kOther && near.calls[0].second == 101);
+    }
+  }
+}
+
+// One row per condition term false: kNone, whether the bit is set or only the table has it, and the table is not asked.
+static bool NoneBothWays(mt::NetmatchView v, uint64_t local, bool online) {
+  bool ok = true;
+  for (const uint8_t bits : {uint8_t(0), uint8_t(0xFF)}) {
+    v.bits[5] = bits;
+    FakeArrivals a;
+    a.have = {{kOther, 101}, {kLocal, 101}, {kThird, 101}};
+    ok = Cls(v, a, local, online) == mt::StepClass::kNone && a.calls.empty() && ok;
+  }
+  return ok;
+}
+static void ClassifyStepConditions() {
+  FakeArrivals all;  // the same view with every term true is not kNone (else every row below is vacuous)
+  all.have = {{kOther, 101}};
+  CHECK(Cls(TwoMembers(), all) == mt::StepClass::kTable);
+  CHECK(NoneBothWays(TwoMembers(), kLocal, false));  // no online room
+  for (const uint32_t state : {0u, 1u, 2u, 4u, 0xFFFFFFFFu}) {
+    mt::NetmatchView v = TwoMembers();
+    v.state = state;
+    CHECK(NoneBothWays(v, kLocal, true));
+  }
+  for (const uint32_t members : {0u, 1u, 3u, 4u, 0xFFFFFFFFu}) {
+    mt::NetmatchView v = TwoMembers();  // ids[0], ids[1] stay filled, so only the count decides
+    v.ids[2] = kThird;
+    v.members = members;
+    CHECK(NoneBothWays(v, kLocal, true));
+  }
+  CHECK(NoneBothWays(TwoMembers(), kThird, true));  // a watcher
+  CHECK(NoneBothWays(TwoMembers(), 0, true));       // no local id
+  CHECK(NoneBothWays(TwoMembers(0, kOther), 0, true));
+}
+
+static void ClassifyStepTickIndex() {
+  struct Row {
+    uint32_t tick, t;
+    size_t at;  // T & 31
+  };
+  for (const Row& r : {Row{30, 31, 31}, Row{31, 32, 0}, Row{32, 33, 1}, Row{0xFFFFFFFFu, 0, 0}}) {
+    mt::NetmatchView v = TwoMembers();
+    v.tick = r.tick;
+    v.bits[r.at] = 2;
+    FakeArrivals none;
+    CHECK(Cls(v, none) == mt::StepClass::kBit);
+    for (uint8_t& b : v.bits) b = 2;  // every other byte set: the index is T & 31 and nothing near it
+    v.bits[r.at] = 0;
+    FakeArrivals there;
+    there.have = {{kOther, r.t}};
+    CHECK(Cls(v, there) == mt::StepClass::kTable);
+    CHECK(there.calls.size() == 1 && there.calls[0].second == r.t);
+  }
+}
+
+static void ShouldTakeTerms() {
+  const mt::NetmatchView v = TwoMembers();  // end_armed 0
+  CHECK(mt::ShouldTake(mt::StepClass::kTable, v, true, 6));
+  CHECK(mt::ShouldTake(mt::StepClass::kTable, v, true, 1));
+  CHECK(!mt::ShouldTake(mt::StepClass::kBit, v, true, 6));
+  CHECK(!mt::ShouldTake(mt::StepClass::kNeither, v, true, 6));
+  CHECK(!mt::ShouldTake(mt::StepClass::kNone, v, true, 6));
+  CHECK(!mt::ShouldTake(mt::StepClass::kTable, v, false, 6));
+  CHECK(!mt::ShouldTake(mt::StepClass::kTable, v, true, 0));
+  CHECK(!mt::ShouldTake(mt::StepClass::kTable, v, true, -1));
+  for (const uint32_t armed : {1u, 0x80000000u}) {
+    mt::NetmatchView e = v;
+    e.end_armed = armed;
+    CHECK(!mt::ShouldTake(mt::StepClass::kTable, e, true, 6));
+  }
+}
+
+// A scripted recv_one: the lengths in order, then `rest` for ever; dispatch records its argument.
+struct FakeRecv {
+  std::vector<int> script;
+  int rest = -1;
+  int calls = 0;
+  std::vector<int> got;
+  int Take(int max) {
+    return mt::TakeInputs(
+        max,
+        [this] {
+          const size_t at = size_t(calls++);
+          if (calls > 1000) return -1;  // a runaway loop ends here and fails on the count
+          return at < script.size() ? script[at] : rest;
+        },
+        [this](int n) { got.push_back(n); });
+  }
+};
+
+static void TakeInputsStopsAtNone() {
+  FakeRecv first;
+  CHECK(first.Take(64) == 0 && first.calls == 1 && first.got.empty());
+  FakeRecv other;  // any negative length is "none"
+  other.script = {53, -7, 81};
+  CHECK(other.Take(64) == 1 && other.calls == 2 && other.got == std::vector<int>{53});
+  FakeRecv zero;
+  zero.script = {53, 0, 81};
+  CHECK(zero.Take(64) == 1 && zero.calls == 2 && zero.got == std::vector<int>{53});
+}
+
+static void TakeInputsShortNotDispatched() {
+  FakeRecv r;
+  r.script = {20, 21, 1, 53};
+  CHECK(r.Take(64) == 2 && r.calls == 5 && (r.got == std::vector<int>{21, 53}));
+}
+
+static void TakeInputsBounded() {
+  FakeRecv r;
+  r.rest = 53;
+  CHECK(r.Take(3) == 3 && r.calls == 3 && r.got.size() == 3);
+  FakeRecv s;  // the bound is on recv_one calls, not on dispatches
+  s.script = {20, 53};
+  s.rest = 81;
+  CHECK(s.Take(2) == 1 && s.calls == 2 && s.got == std::vector<int>{53});
+  FakeRecv none;
+  none.rest = 53;
+  CHECK(none.Take(0) == 0 && none.calls == 0);
+  FakeRecv full;
+  full.rest = 53;
+  CHECK(mt::kTakeMax == 64);
+  CHECK(full.Take(mt::kTakeMax) == 64 && full.calls == 64);
+}
+
+static void TakeInputsDispatchesInOrder() {
+  FakeRecv r;
+  r.script = {137, 53, 109, 81};
+  CHECK(r.Take(64) == 4 && r.calls == 5 && (r.got == std::vector<int>{137, 53, 109, 81}));
+}
+
+// ---- the game's order in one pass: Top, PreSlots, Step, Read (plan check F7) ----
+// A fake game: its bits and tick, the carrier's ring (frames, all the other member's inputs of this match) and arrival
+// table. The Step is the game's rule (sub_8242F6E0): it needs the other's bit for T = tick + 1, then clears it and
+// counts the tick, else it stalls. Read is the game's socket read, AFTER the step: every ring input goes into the bits.
+struct FakePass {
+  uint32_t tick = 100;
+  uint8_t bits[32] = {};
+  std::deque<uint32_t> ring;
+  FakeArrivals table;
+  FakeClock clock;
+  mt::GiveUp giveup;
+  int recv_calls = 0;
+  // the last pass
+  mt::FrameWaitOut wait;
+  mt::StepClass cls = mt::StepClass::kNone;
+  int taken = 0;
+  bool advanced = false;
+
+  mt::NetmatchView View() const {
+    mt::NetmatchView v = TwoMembers();  // the local fighter is member 0, the other member 1
+    v.tick = tick;
+    for (size_t i = 0; i < 32; ++i) v.bits[i] = bits[i];
+    return v;
+  }
+  void Arrive(uint32_t frame) {  // the carrier's I/O thread
+    ring.push_back(frame);
+    table.have.emplace_back(kOther, frame);
+  }
+  void Give(uint32_t frame) { bits[frame & 31] |= 2; }  // the game's own handling of member 1's input
+  // One pass; arrives_in_wait: the frame that arrives while the frame-top wait waits. The table's calls are not read.
+  void Pass(int cap_ms, std::optional<uint32_t> arrives_in_wait, bool pre_slots = true) {
+    // Top
+    const mt::NetmatchView v = View();
+    const mt::LocalMember me = mt::FindLocal(v, kLocal);
+    const mt::WaitInputs w = mt::ReadWaitInputs(v, kLocal, true, true, cap_ms, table.Fn());
+    wait = mt::FrameWait(
+        w, v, me, giveup, [](uint64_t) { return uint32_t(0); },
+        [&] {
+          return mt::WaitForOthers(
+              cap_ms, [this] { return clock.t; },
+              [&] { return mt::ReadWaitInputs(v, kLocal, true, true, cap_ms, table.Fn()).others_ready; },
+              [&](int64_t) {
+                clock.t += 1000;
+                if (arrives_in_wait) Arrive(*arrives_in_wait);
+                arrives_in_wait.reset();
+                return true;
+              });
+        });
+    // PreSlots
+    cls = mt::StepClass::kNone;
+    taken = 0;
+    if (pre_slots) {
+      const mt::NetmatchView p = View();
+      cls = mt::ClassifyStep(p, kLocal, true, table.Fn());
+      uint32_t buffer = 0;
+      if (mt::ShouldTake(cls, p, true, cap_ms)) {
+        taken = mt::TakeInputs(
+            mt::kTakeMax,
+            [&] {
+              ++recv_calls;
+              if (ring.empty()) return -1;
+              buffer = ring.front();
+              ring.pop_front();
+              return 53;
+            },
+            [&](int) { Give(buffer); });
+      }
+    }
+    // Step
+    const uint32_t t = tick + 1;
+    advanced = (bits[t & 31] & 2) != 0;
+    if (advanced) {
+      bits[t & 31] = 0;
+      ++tick;
+    }
+    // Read
+    for (const uint32_t f : ring) Give(f);
+    ring.clear();
+  }
+};
+
+// The M3c defect, kept as the control: the wait ends because the input came, and the step of that pass still stalls.
+static void PassOrderWaitAloneStalls() {
+  FakePass g;
+  g.Pass(6, 101, false);
+  CHECK(g.wait.waited && !g.wait.hit_cap && g.wait.waited_us == 1000);
+  CHECK(!g.advanced && g.tick == 100);
+  g.Pass(6, std::nullopt, false);  // one pass later the game has read it
+  CHECK(!g.wait.waited && g.advanced && g.tick == 101);
+}
+
+static void PassOrderTakeAdvances() {
+  FakePass g;
+  g.Pass(6, 101);
+  CHECK(g.wait.waited && !g.wait.hit_cap && g.wait.waited_us == 1000);
+  CHECK(g.cls == mt::StepClass::kTable);
+  CHECK(g.taken == 1 && g.recv_calls == 2 && g.ring.empty());
+  CHECK(g.advanced && g.tick == 101);
+}
+
+static void PassOrderBitNeedsNoTake() {
+  FakePass g;
+  g.Give(101);     // read in an earlier pass
+  g.Arrive(102);   // the next tick's input is in the ring: not needed by this pass's step, so left for its read
+  g.Pass(6, std::nullopt);
+  CHECK(g.cls == mt::StepClass::kBit);
+  CHECK(!g.wait.waited && g.recv_calls == 0 && g.taken == 0);
+  CHECK(g.advanced && g.tick == 101);
+  g.Pass(6, std::nullopt);  // the pass's read took it
+  CHECK(g.cls == mt::StepClass::kBit && g.recv_calls == 0 && g.advanced && g.tick == 102);
+}
+
+static void PassOrderNothingArrivedStalls() {
+  FakePass g;
+  g.Arrive(102);  // 101 is lost; a later input is in the ring
+  g.Pass(6, std::nullopt);
+  CHECK(g.cls == mt::StepClass::kNeither);
+  CHECK(g.wait.waited && g.wait.hit_cap);
+  CHECK(g.recv_calls == 0 && g.taken == 0 && !g.advanced && g.tick == 100);
+}
+
+static void PassOrderWaitZeroNeverTakes() {
+  FakePass g;
+  g.Arrive(101);
+  g.Pass(0, std::nullopt);
+  CHECK(g.cls == mt::StepClass::kTable);
+  CHECK(!g.wait.waited && g.recv_calls == 0 && g.taken == 0 && !g.advanced && g.tick == 100);
+  g.Pass(0, std::nullopt);
+  CHECK(g.cls == mt::StepClass::kBit && g.advanced && g.tick == 101);
+}
+
 int main() {
   AcceptsCounts1To4();
   RefusesCount5();
@@ -2421,6 +2727,20 @@ int main() {
   ReadyWordsLegal();
   ReadyOtherSubtypesPass();
   RecvGuardedRefusesIllegalStart();
+  // Task 8a
+  ClassifyStepKinds();
+  ClassifyStepConditions();
+  ClassifyStepTickIndex();
+  ShouldTakeTerms();
+  TakeInputsStopsAtNone();
+  TakeInputsShortNotDispatched();
+  TakeInputsBounded();
+  TakeInputsDispatchesInOrder();
+  PassOrderWaitAloneStalls();
+  PassOrderTakeAdvances();
+  PassOrderBitNeedsNoTake();
+  PassOrderNothingArrivedStalls();
+  PassOrderWaitZeroNeverTakes();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

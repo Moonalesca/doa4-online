@@ -147,9 +147,9 @@ struct Carrier::Impl {
   uint32_t full_logged_at = 0;
   bool full_ever_logged = false;
   uint32_t in_full_logged = 0, out_full_logged = 0;
-  // Match-wait Task 4 (D4, D6): per destination member, the last kMaxRepeats inputs sent to it (oldest first) with
-  // their one match id and one sender id (review F1). Emptied by ClearRoom, Stop and a SetRoom that is not `same`; K ==
-  // 0 empties that member's.
+  // Match-wait Task 4 (D4, D6): per destination member, the last kMaxRepeats inputs sent to it (oldest first, frames
+  // rising: an input not above the newest is sent but not kept, Task 8a m1) with their one match id and one sender id
+  // (review F1). Emptied by ClearRoom, Stop and a SetRoom that is not `same`; K == 0 empties that member's.
   struct SendHistory {
     uint64_t match_id = 0;
     uint64_t sender = 0;
@@ -201,15 +201,19 @@ struct Carrier::Impl {
     if (wait_timer) {
       LARGE_INTEGER due;
       due.QuadPart = -us * 10;  // relative, 100 ns units
-      SetWaitableTimer(wait_timer, &due, 0, nullptr, nullptr, FALSE);
-      HANDLE hs[2] = {arrived, wait_timer};
-      if (arrived) {
-        WaitForMultipleObjects(2, hs, FALSE, guard_ms);
-      } else {
-        WaitForSingleObject(wait_timer, guard_ms);
+      if (SetWaitableTimer(wait_timer, &due, 0, nullptr, nullptr, FALSE)) {
+        HANDLE hs[2] = {arrived, wait_timer};
+        if (arrived) {
+          WaitForMultipleObjects(2, hs, FALSE, guard_ms);
+        } else {
+          WaitForSingleObject(wait_timer, guard_ms);
+        }
+        CancelWaitableTimer(wait_timer);
+        return;
       }
-      CancelWaitableTimer(wait_timer);
-    } else if (arrived) {
+      // The timer was not set (Task 8a m5): the wait below, as without a timer.
+    }
+    if (arrived) {
       WaitForSingleObject(arrived, DWORD((us + 999) / 1000));
     } else {
       Sleep(DWORD((us + 999) / 1000));
@@ -228,9 +232,9 @@ struct Carrier::Impl {
 
   // D5: a chan 0 payload from member `from` (RELAY or DIRECT) into the inbound ring. Under mu. The invariant (review
   // F5): `in` has one producer path set, this function, and every caller of it holds mu, so no other writer can add to
-  // the ring between the pieces of one datagram: there the ring can only shrink (RecvForGame), never grow, and a slot
-  // the two-free test saw for the primary stays free. in_mu is taken once per datagram (E8) for cost, not for safety.
-  // A plain payload enters as today and, when it is an input, is noted. A refused
+  // the ring between the pieces of one datagram: there the ring can only shrink (RecvForGame, RecvInputForGame), never
+  // grow, and a slot the two-free test saw for the primary stays free. in_mu is taken once per datagram (E8) for cost,
+  // not for safety. A plain payload enters as today and, when it is an input, is noted. A refused
   // bundle: nothing enters, bundles_bad += 1. A good bundle: each repeat, oldest first, only while the ring has two
   // free slots (a repeat never takes the primary's slot) and only when Note says it is news; then the primary, always
   // (ring full: in_full, nothing noted). A frame is noted only once its bytes are in the ring, and the ring gets plain
@@ -295,9 +299,9 @@ struct Carrier::Impl {
   // out_mu (ruling R95(a), F5): held across Transport::PushCarrier in DrainOut, so the game's datagrams keep their
   // order when the game thread and the I/O thread drain at once. PushCarrier makes no socket call (it queues under the
   // transport's carrier_mu and sets an event). Lock order: out_mu -> mu -> in_mu (SendFromGame's out_full count takes
-  // mu under out_mu; DeliverGameLocked, ClearRoom and SetRoom take in_mu under mu; Stop, InputArrived, LastInputSeq and
-  // WaitInput take in_mu alone); no path takes them in reverse. Rule: no code may call into the
-  // carrier while holding the transport's carrier_mu (the transport never does: it drains its queue into a local copy
+  // mu under out_mu; DeliverGameLocked, ClearRoom and SetRoom take in_mu under mu; Stop, RecvForGame, RecvInputForGame,
+  // InputArrived, LastInputSeq and WaitInput take in_mu alone); no path takes them in reverse. Rule: no code may call
+  // into the carrier while holding the transport's carrier_mu (the transport never does: it drains its queue into a local copy
   // and sends after releasing it). Cost if wrong: the game thread waits while up to kRing pushes go out.
   struct Out {
     Endpoint to;  // the server (RELAY and the server's kinds) or a member's MEMBERS endpoint (DIRECT), F12
@@ -1007,8 +1011,9 @@ bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram
     direct = it->second.path.Current() == Path::kDirect;
     Bytes payload(datagram.begin(), datagram.end());
     // D4: a plain input is packed with the last K inputs sent to this member in this match (none: sent plain), then
-    // joins that member's history whether or not the outbound ring takes it (a primary lost to out_full is covered by
-    // the next sends, like one lost on the wire). Anything else is sent untouched and leaves the history alone.
+    // joins that member's history, when its frame is above the newest there (m1), whether or not the outbound ring
+    // takes it (a primary lost to out_full is covered by the next sends, like one lost on the wire). Anything else is
+    // sent untouched and leaves the history alone.
     if (info) {
       if (k == 0) {
         auto h = m.histories.find(to_number);  // E10: K 0 empties it, so a later K > 0 starts fresh
@@ -1028,8 +1033,13 @@ bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram
           ++m.c.bundles_sent;  // counted when built (a bundle lost to out_full counts here and in out_full)
           m.c.repeats_sent += uint32_t(n);
         }
-        h.inputs.emplace_back(datagram.begin(), datagram.end());
-        if (h.inputs.size() > match::kMaxRepeats) h.inputs.erase(h.inputs.begin());
+        // m1 (Task 8a): an input not above the newest one kept (the game's answer to a resend request) is not kept: the
+        // last kMaxRepeats stay the newest ones. Every entry passed ParseInput.
+        const auto newest = h.inputs.empty() ? std::nullopt : match::ParseInput(h.inputs.back());
+        if (!newest || info->frame > newest->frame) {
+          h.inputs.emplace_back(datagram.begin(), datagram.end());
+          if (h.inputs.size() > match::kMaxRepeats) h.inputs.erase(h.inputs.begin());
+        }
       }
     }
     o = direct ? Impl::Out{it->second.ep, m.DirectBytes(to_number, kChanGame, payload)}
@@ -1067,6 +1077,20 @@ bool Carrier::RecvForGame(std::vector<uint8_t>* datagram, uint32_t* from_number)
   if (datagram) *datagram = std::move(m.in.front().second);
   m.in.pop_front();
   return true;
+}
+
+bool Carrier::RecvInputForGame(uint64_t match_id, std::vector<uint8_t>* datagram, uint32_t* from_number) {
+  Impl& m = *impl_;
+  std::lock_guard<std::mutex> l(m.in_mu);
+  for (auto it = m.in.begin(); it != m.in.end(); ++it) {
+    const auto info = match::ParseInput(it->second);
+    if (!info || info->match_id != match_id) continue;
+    if (from_number) *from_number = it->first;
+    if (datagram) *datagram = std::move(it->second);
+    m.in.erase(it);
+    return true;
+  }
+  return false;
 }
 
 std::optional<uint32_t> Carrier::PingMs(uint32_t number) const {

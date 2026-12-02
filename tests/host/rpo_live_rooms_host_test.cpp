@@ -20,6 +20,7 @@
 #include "../../src/retail/rp_rules.h"
 #include "../../src/retail/rp_session.h"
 #include "../../src/retail/rpo_addr.h"
+#include "../../src/retail/rpo_carrier.h"  // match-wait Task 8a: the carrier's counters
 #include "../../src/retail/rpo_costume_gate.h"  // Task 21: the gate the rooms feed (and R256's made-up table)
 #include "../../src/retail/rpo_live.h"
 #include "../../src/retail/rpo_net.h"
@@ -1653,6 +1654,132 @@ static void RoomStartedHookOnce() {
   g_hook_kept.clear();  // a timed-out read finishes once the mutex is free
 }
 
+// ---- match-wait Task 8a: InputsOnly, and what ResetForTest resets (m6) ----
+// The datagrams reach the process carrier's ring as RELAYs from the fake server (SendUdp). The netmatch block is a local
+// buffer given to SetMatchBlock, its offsets literals (+0 state, +4 members, +8 match id, +24 the ids, big-endian;
+// rpo_match.h's table, the game's step sub_8242F6E0). Inputs are built by hand from rpo_match.h's layout.
+static constexpr uint64_t kMwMatchA = 0x00000A11CE000077ull, kMwMatchB = 0x00000B0B0B000099ull;
+static constexpr uint64_t kMwMe = 0x00000C0C0C000011ull, kMwOther = 0x00000D0D0D000022ull;
+static constexpr uint64_t kMwStranger = 0x00000E0E0E000033ull;  // in no match table
+static uint8_t g_mw_block[14616];  // match::kNetmatchReadSize; static: a block must outlive every Recv
+
+static void MwPut(uint8_t* p, uint64_t v, int n) {
+  for (int i = 0; i < n; ++i) p[i] = uint8_t(v >> (8 * (n - 1 - i)));
+}
+static Bytes MwInput(uint64_t match_id, uint64_t sender, uint32_t frame) {  // 53 bytes: one count
+  Bytes b(53, uint8_t(frame));
+  MwPut(b.data(), 51, 2);
+  b[2] = 9;
+  MwPut(b.data() + 3, match_id, 8);
+  MwPut(b.data() + 11, 0, 2);
+  MwPut(b.data() + 13, sender, 8);
+  MwPut(b.data() + 21, frame, 4);
+  return b;
+}
+// An online start that is in the room kRoomSid with the host as its other member; true once the carrier has the room.
+static bool MwJoin(FakeServer& fake) {
+  if (!fake.Start() || !StartOnline(fake)) return false;
+  At(2000);
+  const uint32_t t = live::BeginJoin(kRoomSid);
+  if (t == 0 || !WaitUntil([&] { return live::Ready(t); }, 500) || live::FinishJoin(t) != 0) return false;
+  wire::Members ms;
+  ms.sid = live::SidBytes(kRoomSid);
+  ms.token = Tok77();
+  ms.members = {M(kHostNumber, "HOST", 1), M(0x010203, "ME", 0)};
+  fake.PushMembers(ms);
+  return WaitUntil([&] { Frame(2100); return live::CurrentMembers().has_value(); }, 500) &&
+         WaitUntil([&] { return fake.udp_count(wire::kKindHello0) >= 1; }, 500) && live::MatchCarrier() != nullptr;
+}
+// The host's `payload` into the carrier's ring; true once the carrier delivered it.
+static bool MwFeed(FakeServer& fake, const Bytes& payload) {
+  doa4::rpo::Carrier* k = live::MatchCarrier();
+  if (k == nullptr) return false;
+  const uint32_t d0 = k->counters().delivered;
+  wire::Relay r;
+  r.token = Tok77();
+  r.from = kHostNumber;
+  r.to = 0x010203;
+  r.chan = 0;
+  r.payload = payload;
+  return fake.SendUdp(wire::Encode(r)) && WaitUntil([&] { return k->counters().delivered == d0 + 1; }, 500);
+}
+static bool MwRecvIs(const Bytes& want) {
+  Bytes d;
+  uint32_t from = 0;
+  return live::GamePort().Recv(&d, &from) && d == want && from == kHostNumber;
+}
+static bool MwRecvNone() {
+  Bytes d;
+  uint32_t from = 0;
+  return !live::GamePort().Recv(&d, &from);
+}
+
+static void InputsOnlyRecv() {
+  const Bytes ctl = MwInput(kMwMatchA, kMwOther, 0x80000005u), a5 = MwInput(kMwMatchA, kMwOther, 5);
+  const Bytes strange = MwInput(kMwMatchA, kMwStranger, 6), a6 = MwInput(kMwMatchA, kMwOther, 6);
+  const Bytes b7 = MwInput(kMwMatchB, kMwOther, 7);
+  Bytes short21 = MwInput(kMwMatchA, kMwOther, 8);
+  short21.resize(21);
+  short21[2] = 4;  // not a type-9 (the guard refuses a short one): a steady small datagram of the game
+  {
+    FakeServer fake({});
+    CHECK(MwJoin(fake));
+    MwPut(g_mw_block + 0, 3, 4);
+    MwPut(g_mw_block + 4, 2, 4);
+    MwPut(g_mw_block + 8, kMwMatchA, 8);
+    MwPut(g_mw_block + 24, kMwMe, 8);
+    MwPut(g_mw_block + 32, kMwOther, 8);
+    CHECK(!live::MatchGuardOn() && live::NonmemberInputs() == 0);
+    live::SetMatchBlock(g_mw_block);
+    for (const Bytes& b : {ctl, a5, strange, a6, short21, b7}) CHECK(MwFeed(fake, b));
+    {
+      live::InputsOnly only(kMwMatchA);
+      CHECK(MwRecvIs(a5));
+      CHECK(live::MatchGuardOn() && live::NonmemberInputs() == 0);
+      {
+        live::InputsOnly inner(kMwMatchB);  // D2: changes nothing
+        CHECK(MwRecvIs(a6));                // the stranger's input of match A before it was taken and refused
+        CHECK(live::NonmemberInputs() == 1);
+      }
+      CHECK(MwRecvNone());  // the inner one's end did not end the outer one
+      bool other_thread = false;
+      std::thread([&] { other_thread = MwRecvIs(ctl); }).join();  // another thread takes as always: the ring's front
+      CHECK(other_thread);
+    }
+    CHECK(MwRecvIs(short21));
+    CHECK(MwRecvIs(b7));
+    CHECK(MwRecvNone());
+    CHECK(live::NonmemberInputs() == 1);
+    live::SetMatchRepeats(0);
+    live::ResetForTest();
+    CHECK(!live::MatchGuardOn() && live::NonmemberInputs() == 0);  // PLAN CHECK A4
+  }
+  {  // m6: after the reset no block is set (a stranger's input passes, the guard stays off) and K is 4 again
+    FakeServer fake({});
+    CHECK(MwJoin(fake));
+    CHECK(MwFeed(fake, strange));
+    CHECK(MwRecvIs(strange));
+    CHECK(!live::MatchGuardOn() && live::NonmemberInputs() == 0);
+    const Bytes s1 = MwInput(kMwMatchA, kMwMe, 1), s2 = MwInput(kMwMatchA, kMwMe, 2);
+    CHECK(live::GamePort().Send(kHostNumber, s1) && live::GamePort().Send(kHostNumber, s2));
+    std::vector<Bytes> sent;
+    CHECK(WaitUntil(
+        [&] {
+          sent.clear();
+          for (const auto& d : fake.udp_received()) {
+            const auto m = wire::DecodeRelay(d);
+            if (m && m->chan == 0 && m->to == kHostNumber) sent.push_back(m->payload);
+          }
+          return sent.size() == 2;
+        },
+        500));
+    CHECK(sent.size() == 2 && sent[0] == s1);
+    // rpo_match.h's bundle: u16 0xFFB1, u8 version 1, u8 n = 2 pieces
+    CHECK(sent.size() == 2 && sent[1].size() > 4 && sent[1][0] == 0xFF && sent[1][1] == 0xB1 && sent[1][3] == 2);
+    live::ResetForTest();
+  }
+}
+
 int main() {
   InitialValues();
   Pure();
@@ -1699,6 +1826,7 @@ int main() {
   Offline();
   OwnXuid();
   RoomStartedHookOnce();  // release plan Task 3
+  InputsOnlyRecv();       // match-wait Task 8a
 
   live::SetRoomStartedHook({});
   live::SetClockForTest({});

@@ -230,6 +230,9 @@ std::string MeterLine(const MeterSecond& m, int delay, Scope scope) {
   s += " rep_used=" + std::to_string(m.rep_used);
   s += " bundles_bad=" + std::to_string(m.bundles_bad);
   s += " gave_up=" + std::to_string(m.gave_up);
+  s += " taken=" + std::to_string(m.taken);
+  for (int i = 0; i < 3; ++i) s += " t" + std::to_string(i) + "=" + std::to_string(m.t[i]);
+  for (int i = 0; i < 3; ++i) s += " s" + std::to_string(i) + "=" + std::to_string(m.s[i]);
   return s;
 }
 
@@ -397,6 +400,34 @@ FrameWaitOut FrameWait(const WaitInputs& w, const NetmatchView& v, const LocalMe
     giveup.OnFrameWithoutWait(w.others_ready);
   }
   return out;
+}
+
+// ---- Task 8a (see rpo_match.h for the rules) ----
+
+StepClass ClassifyStep(const NetmatchView& v, uint64_t local_id, bool online_room,
+                       const std::function<bool(uint64_t sender, uint32_t frame)>& has_input) {
+  const LocalMember me = FindLocal(v, local_id);
+  if (!online_room || v.state != 3 || v.members != 2 || !me.is_member) return StepClass::kNone;
+  const uint32_t other = 1 - me.index;  // members == 2, so FindLocal's index is 0 or 1
+  const uint32_t t = v.tick + 1;        // the next lockstep tick (wraps)
+  if (v.bits[t & 31] & (1u << other)) return StepClass::kBit;
+  return has_input(v.ids[other], t) ? StepClass::kTable : StepClass::kNeither;
+}
+
+bool ShouldTake(StepClass cls, const NetmatchView& v, bool in_scope, int cap_ms) {
+  return cls == StepClass::kTable && in_scope && v.end_armed == 0 && cap_ms > 0;
+}
+
+int TakeInputs(int max, const std::function<int()>& recv_one, const std::function<void(int)>& dispatch) {
+  int dispatched = 0;
+  for (int i = 0; i < max; ++i) {
+    const int n = recv_one();
+    if (n <= 0) break;
+    if (n < 21) continue;  // the game's own rule
+    dispatch(n);
+    ++dispatched;
+  }
+  return dispatched;
 }
 
 // ---- Task 7 (see rpo_match.h for the rules) ----

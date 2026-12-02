@@ -12,9 +12,9 @@
 // first copy holds 7240 exclusively). first_port 0 = any free port (host tests).
 //
 // Threads. The I/O thread (the transport's) runs on_carrier (every "D4RM" datagram) and on_tick (every 5 ms: the
-// timers). The game thread calls SetTicket, SetRoom, ClearRoom, SendFromGame, RecvForGame. PingMs, ServerRttMs and
-// counters() may be called from any thread. Every timer reads CarrierConfig::now_ms (ruling R92(c); default the steady
-// clock in ms).
+// timers). The game thread calls SetTicket, SetRoom, ClearRoom, SendFromGame, RecvForGame, RecvInputForGame. PingMs,
+// ServerRttMs and counters() may be called from any thread. Every timer reads CarrierConfig::now_ms (ruling R92(c);
+// default the steady clock in ms).
 //
 // Locks. One carrier mutex guards the member table, the room token, the ping tables, the held datagrams, the hello and
 // PING state and the counters; it is held for each whole read or write and never across a socket call or PushCarrier
@@ -62,13 +62,14 @@
 // non-member or no room (nothing queued); the caller reports success to the game either way. Repeated inputs
 // (match-wait plan Task 4, D4): K = CarrierConfig::repeats() is read once per SendFromGame before any carrier lock,
 // clamped to 0..4 (empty: 4). A datagram that passes rpo::match::ParseInput (a plain type-9 input) is sent as
-// PackBundle(it, the last K entries of the history of `to`) and then appended to that history (at most kMaxRepeats
-// earlier inputs, oldest first, with ONE match id and ONE sender id: an input of another match id or another sender
-// empties it first, since the receiver refuses a bundle that mixes them; review F1), whether or not the
-// outbound ring takes the datagram; an empty history gives the input plain (the first input of a match). K == 0: sent
-// plain and that member's history is emptied. A datagram that fails ParseInput is sent untouched and leaves the
-// histories alone; frame numbers are not compared on send. bundles_sent / repeats_sent count a bundle when it is built;
-// relays_queued, direct_sent and the member's `sent` count once per datagram as before. The histories (under the
+// PackBundle(it, the last K entries of the history of `to`) and then, when that history is empty or the input's frame
+// is above the newest entry's (Task 8a m1: the game's resend of an old input never displaces a newer one; frames of one
+// match do not wrap), appended to it (at most kMaxRepeats earlier inputs, oldest first, with ONE match id and ONE
+// sender id: an input of another match id or another sender empties it first, since the receiver refuses a bundle that
+// mixes them; review F1), whether or not the outbound ring takes the datagram; an empty history gives the input plain
+// (the first input of a match). K == 0: sent plain and that member's history is emptied. A datagram that fails
+// ParseInput is sent untouched and leaves the histories alone. bundles_sent / repeats_sent count a bundle when it is
+// built; relays_queued, direct_sent and the member's `sent` count once per datagram as before. The histories (under the
 // carrier mutex) and the arrival table are emptied by ClearRoom, Stop and a SetRoom that is not `same` (another token
 // or no room); a same-token SetRoom empties neither, even for a member it drops. A chan 1 probe carries
 // u32 id, u32 t_ms; a member's chan 1 is answered with chan 2 (its payload echoed) on the path it arrived on (a DIRECT
@@ -252,6 +253,10 @@ class Carrier {
   void ClearRoom();
   bool SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram);
   bool RecvForGame(std::vector<uint8_t>* datagram, uint32_t* from_number);
+  // Match-wait plan Task 8a, the game thread: the first ring entry for which rpo::match::ParseInput passes and whose
+  // match_id equals; removed from the ring, the others keep their order. False when there is none. Takes in_mu only.
+  // Changes no counter and not the arrival table.
+  bool RecvInputForGame(uint64_t match_id, std::vector<uint8_t>* datagram, uint32_t* from_number);
 
   std::optional<uint32_t> PingMs(uint32_t number) const;          // the window of the path in use
   std::optional<uint32_t> PingMs(uint32_t number, Path path) const;  // that path's window (logs and tests)

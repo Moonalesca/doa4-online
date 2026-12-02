@@ -10,9 +10,8 @@
 //   +11 u16 voice length = 0       +13 u64 sender                +21 u32 frame (top bit set: a control code)
 //   +25 count*28 input bytes       total size = BE16(+0) + 2, so 53, 81, 109 or 137 bytes for count 1..4.
 // Source: the game's builder sub_8242F368, generated/default/dead_or_alive_4_recomp.11.cpp:18279-18385, read by a desk
-// agent (MW-10). UNVERIFIED: no captured datagram exists; the plan's Task 8 (first pair run) is the first check of this
-// layout against the real game. A game datagram's first u16 is at most 1208 (MW-10), so kBundleMagic can never begin
-// one.
+// agent (MW-10). The plan's Task 8 pair run M1 ran on this layout (2026-12-02): it was the first check against the real
+// game. A game datagram's first u16 is at most 1208 (MW-10), so kBundleMagic can never begin one.
 //
 // The bundle (all big-endian): u16 kBundleMagic, u8 kBundleVersion, u8 n (1..5), then n pieces, each u16 length and
 // that many bytes. Piece 0 is the primary (the input being sent now); pieces 1..n-1 are repeats, oldest first.
@@ -115,6 +114,8 @@ std::optional<Unpacked> UnpackBundle(std::span<const uint8_t> d);
 // LastNoteSeq(sender): a table-wide counter rises by 1 on every Note that returned true; each row remembers the value of
 //   its last such Note; this returns the largest remembered value among rows whose sender is `sender`, 0 if none. It
 //   rises only when that sender delivers something new.
+// "Arrived", "noted" and "delivered" mean INTO the carrier's ring, not taken by the game: the game has an input only
+//   after its own receive took it from the ring (the pass's socket read, or the take before the match step, Task 8a).
 // Clear(): empties every row and does NOT reset the counter (a value handed out before never repeats).
 inline constexpr size_t kArrivalRows = 8;
 inline constexpr uint32_t kArrivalWindow = 64;  // frames; the window is one uint64_t, so at most 64
@@ -201,13 +202,16 @@ class GiveUp {
 struct MeterSecond {  // every field defaults to 0
   uint32_t ticks = 0, frames = 0, stalls = 0, waits = 0, wait_us_total = 0, wait_us_max = 0, capped = 0, late = 0,
            rep_used = 0, bundles_bad = 0, gave_up = 0;
+  // Task 8a: datagrams the take handed to the game; steps that advanced (t) and that stalled (s), by the pass's
+  // StepClass (0 bit, 1 table only, 2 neither; a step of class kNone counts in neither array)
+  uint32_t taken = 0, t[3] = {}, s[3] = {};
 };
 enum class Scope { kFight, kSelect };  // printed as "fight" / "select"
 
 // One line, single spaces, no trailing space or newline, fixed field order (wait_us prints wait_us_total, wait_max_us
 // prints wait_us_max):
 // "match-meter scope=fight delay=4 ticks=60 frames=60 stalls=0 waits=2 wait_us=3100 wait_max_us=2000 capped=0 late=0
-//  rep_used=1 bundles_bad=0 gave_up=0"
+//  rep_used=1 bundles_bad=0 gave_up=0 taken=0 t0=0 t1=0 t2=0 s0=0 s1=0 s2=0"
 std::string MeterLine(const MeterSecond& m, int delay, Scope scope);
 
 // ---- Task 5: the pure parts of the frame-top wait (rpo_match_hooks.cpp wires them to the game) ----
@@ -345,6 +349,34 @@ struct FrameWaitOut {
 FrameWaitOut FrameWait(const WaitInputs& w, const NetmatchView& v, const LocalMember& me, GiveUp& giveup,
                        const std::function<uint32_t(uint64_t sender)>& last_input_seq,
                        const std::function<WaitResult()>& run_wait);
+
+// ---- Task 8a: the take before the match step (rpo_match_hooks.cpp's scheduler hook; rulings MW-24, MW-25) ----
+//
+// In one pass of the game's main loop the match step runs before the game's socket read, so an input that arrives after
+// the last read (during the frame-top wait too) is not in the game's bits when this pass's step looks. Just before the
+// scheduler that runs the step, the hook hands the game the inputs of the current match that are in the carrier's ring,
+// through the game's own receive calls. Everything else stays in the ring, in order, for the pass's normal read.
+//
+// The scheduler hook's decision for one pass, from a view read in the hook (just before the slots). T = v.tick + 1 (u32,
+// wraps). kNone unless online_room, state == 3, members == 2 and the local id is a member (FindLocal). Else, for the ONE
+// other member: its bit for T set -> kBit; else has_input(ids[other], T) -> kTable (it arrived, and the game has not
+// read it: the take's case); else kNeither. has_input is asked only when the bit is clear, with the other's id and T.
+enum class StepClass : uint8_t { kNone = 0xFF, kBit = 0, kTable = 1, kNeither = 2 };
+StepClass ClassifyStep(const NetmatchView& v, uint64_t local_id, bool online_room,
+                       const std::function<bool(uint64_t sender, uint32_t frame)>& has_input);
+
+// True when cls == kTable and in_scope, v.end_armed == 0, cap_ms > 0 (the same terms as ShouldWait, without
+// !others_ready; state, members and local_is_member are in cls). The give-up state is not read: GiveUp bounds waiting,
+// not taking.
+bool ShouldTake(StepClass cls, const NetmatchView& v, bool in_scope, int cap_ms);
+
+// Runs the game's receive loop: recv_one() hands the next datagram to the guest buffer and returns its length (negative
+// = none); dispatch(n) gives it to the game. Stops at the first negative or zero length, or after max calls of recv_one;
+// a length below 21 is not dispatched and the loop goes on (the game's own rule, generated/default/
+// dead_or_alive_4_recomp.12.cpp:4262). The game's own loop goes on at a zero length, this one stops: harmless, the rest
+// stays in the ring for the pass's normal read. Returns the number dispatched.
+inline constexpr int kTakeMax = 64;  // recv_one calls in one take; the ring holds 256
+int TakeInputs(int max, const std::function<int()>& recv_one, const std::function<void(int)>& dispatch);
 
 // ---- Task 7: the guard against inputs from outside the match table (the file comment says why) ----
 //

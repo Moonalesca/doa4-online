@@ -368,9 +368,11 @@ void SetMatchRepeats(int k);
 // of the game's netmatch block (at least match::kNetmatchReadSize bytes, readable for the process's life);
 // rpo_match_hooks.cpp calls it every frame. The guard is OFF until it was called: Recv then hands every datagram on (a
 // host runner that never calls it sees Recv as before). NonmemberInputs: the datagrams Recv refused, process-wide,
-// never reset; it includes malformed ones from members, illegal start controls and ready words from anyone (Task 7b),
-// and a real fighter's late inputs after the game clears its table's ids (sub_8242F060), so a small number at a match's
-// end is not an attack. MatchGuardOn: false until Recv first judged a datagram against the block, then true for good.
+// never reset but by ResetForTest; it includes malformed ones from members, illegal start controls and ready words from
+// anyone (Task 7b), and a real fighter's late inputs after the game clears its table's ids (sub_8242F060), so a small
+// number at a match's end is not an attack. MatchGuardOn: false until Recv first judged a datagram against the block,
+// then true for good (ResetForTest, host tests only, puts all of this back to its start, and SetMatchRepeats' value to
+// 4; Task 8a m6).
 // All three on any thread.
 void SetMatchBlock(const uint8_t* netmatch);
 uint32_t NonmemberInputs();
@@ -396,8 +398,25 @@ bool IsOwnUser(uint32_t user_index, uint64_t xuid, bool online, int copy_index);
 
 // The room carrier as the game's socket sees it (rpo_net.h CarrierPort): Send/Recv through the process carrier
 // (false with none), IsMember from the cached MEMBERS of the current sid (our own number left out), Self() = Number().
-// Recv skips the datagrams the match guard refuses (SetMatchBlock above) and returns the next one.
+// Recv skips the datagrams the match guard refuses (SetMatchBlock above) and returns the next one: of the whole ring, or, while
+// an InputsOnly (below) lives on the calling thread, of that match's plain inputs only.
 net::CarrierPort& GamePort();
+
+// Match-wait plan Task 8a: while an InputsOnly lives on this thread, GamePort().Recv takes from
+// Carrier::RecvInputForGame(match_id), through the same guard (an input it refuses is gone, as on the normal route, and
+// counts in NonmemberInputs; the next one is asked for); without one, from RecvForGame. Not shared between threads
+// (thread_local in rpo_live.cpp: the take does not yield). Nothing nests today; an inner one on the same thread changes
+// nothing and does not end the outer one.
+class InputsOnly {
+ public:
+  explicit InputsOnly(uint64_t match_id);
+  ~InputsOnly();
+  InputsOnly(const InputsOnly&) = delete;
+  InputsOnly& operator=(const InputsOnly&) = delete;
+
+ private:
+  bool owner_ = false;
+};
 
 // The latest MEMBERS of the current sid (names sanitised), for Task 15; no value with none.
 std::optional<wire::Members> CurrentMembers();

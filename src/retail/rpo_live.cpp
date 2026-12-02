@@ -166,6 +166,9 @@ std::atomic<const uint8_t*> g_match_block{nullptr};
 std::atomic<uint32_t> g_nonmember_inputs{0};
 std::atomic<bool> g_match_guard_on{false};
 
+// Match-wait Task 8a (rpo_live.h InputsOnly): the match id of this thread's outermost InputsOnly, or none
+thread_local std::optional<uint64_t> t_inputs_only;
+
 }  // namespace
 
 // ---- pure ----
@@ -571,6 +574,10 @@ void ResetForTest() {
   p.log = nullptr;
   p.notices_asked.store(0);
   p.notices_taken.store(0);
+  g_match_repeats.store(4);  // match-wait Task 8a m6: the four values' start
+  g_match_block.store(nullptr);
+  g_nonmember_inputs.store(0);
+  g_match_guard_on.store(false);
   ResetRoomsForTest();
   ResetBoardsForTest();
 }
@@ -1605,7 +1612,11 @@ class LivePort final : public net::CarrierPort {
     Carrier* k = TheCarrier();
     uint32_t refused = 0;
     const bool got = match::RecvGuarded(
-        [k](match::Bytes* out, uint32_t* out_from) { return k != nullptr && k->RecvForGame(out, out_from); },
+        [k](match::Bytes* out, uint32_t* out_from) {
+          if (k == nullptr) return false;
+          if (t_inputs_only) return k->RecvInputForGame(*t_inputs_only, out, out_from);  // Task 8a
+          return k->RecvForGame(out, out_from);
+        },
         // The block is guest memory, read without a lock. A torn read (an id half written) may refuse one input; the
         // game's own stall-and-resend path then asks for it again: the step sub_8242F6E0 counts its stalled frames
         // down from 4 (+68) and on the fifth sends the request (generated/default/dead_or_alive_4_recomp.11.cpp
@@ -1634,6 +1645,15 @@ class LivePort final : public net::CarrierPort {
   uint32_t Self() const override { return Number(); }
 };
 }  // namespace
+
+InputsOnly::InputsOnly(uint64_t match_id) {
+  if (t_inputs_only) return;  // an inner one changes nothing (nothing nests today)
+  t_inputs_only = match_id;
+  owner_ = true;
+}
+InputsOnly::~InputsOnly() {
+  if (owner_) t_inputs_only.reset();
+}
 
 net::CarrierPort& GamePort() {
   static LivePort* port = new LivePort;

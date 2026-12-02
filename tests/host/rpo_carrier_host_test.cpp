@@ -3083,6 +3083,85 @@ void WaitInputShortWaitIsShort() {
   r.car.Stop();
 }
 
+// ---- match-wait Task 8a: RecvInputForGame, and the history after a resend (m1) ----
+// Expected values from the brief: only a plain input of the asked match leaves the ring, the rest keeps its order.
+
+// A type-9 control (the frame's top bit set) of match A, and a 21-byte type-9 that names match A: both carry the asked
+// match id at +3, so only ParseInput keeps them in the ring.
+void RecvInputSkipsOthers() {
+  Rig r;
+  const wire::Token tok = Tok(0xB1);
+  CHECK(MwUp(r, tok, {kMe, kMwFrom, kMwThird}));
+  const Bytes ctl = Input(kMwMatch, kMwSender, 0x80000000u | (kMwF + 5)), a5 = In(5);
+  Bytes short21 = In(9);
+  short21.resize(21);
+  const Bytes a6 = In(6, kMwMatch, kMwSender3), b7 = In(7, kMwMatch2);
+  CHECK(Feed(r, tok, kMwFrom, ctl) && Feed(r, tok, kMwFrom, a5) && Feed(r, tok, kMwThird, short21) &&
+        Feed(r, tok, kMwThird, a6) && Feed(r, tok, kMwFrom, b7));
+  const auto before = r.car.counters();
+  Bytes d;
+  uint32_t from = 0;
+  CHECK(r.car.RecvInputForGame(kMwMatch, &d, &from) && d == a5 && from == kMwFrom);
+  CHECK(r.car.RecvInputForGame(kMwMatch, &d, &from) && d == a6 && from == kMwThird);
+  CHECK(!r.car.RecvInputForGame(kMwMatch, &d, &from));
+  const auto after = r.car.counters();
+  CHECK(SameNewCounters(before, after) && before.delivered == after.delivered && before.in_full == after.in_full &&
+        before.DroppedTotal() == after.DroppedTotal());
+  std::vector<uint32_t> froms;
+  const std::vector<Bytes> rest = GameDrain(r, &froms);
+  CHECK((rest == std::vector<Bytes>{ctl, short21, b7}));
+  CHECK((froms == std::vector<uint32_t>{kMwFrom, kMwThird, kMwFrom}));
+  r.car.Stop();
+}
+
+void RecvInputEmpty() {
+  Rig r;
+  const wire::Token tok = Tok(0xB2);
+  Bytes d = {1, 2, 3};
+  uint32_t from = 77;
+  CHECK(!r.car.RecvInputForGame(kMwMatch, &d, &from));  // before Start
+  CHECK(MwUp(r, tok));
+  CHECK(!r.car.RecvInputForGame(kMwMatch, &d, &from));  // an empty ring
+  const Bytes b7 = In(7, kMwMatch2);
+  CHECK(Feed(r, tok, kMwFrom, b7));
+  CHECK(!r.car.RecvInputForGame(kMwMatch, &d, &from));  // only another match's input
+  CHECK((GameDrain(r) == std::vector<Bytes>{b7}));
+  CHECK(Feed(r, tok, kMwFrom, In(8)));
+  CHECK(r.car.RecvInputForGame(kMwMatch, nullptr, nullptr));  // null targets, as RecvForGame
+  CHECK(GameDrain(r).empty());
+  r.car.Stop();
+}
+
+// Taking an input leaves the arrival table as it was (PLAN CHECK A1: a ring of match A only).
+void RecvInputKeepsTable() {
+  Rig r;
+  const wire::Token tok = Tok(0xB3);
+  CHECK(MwUp(r, tok));
+  CHECK(Feed(r, tok, kMwFrom, In(5)) && Feed(r, tok, kMwFrom, In(6)));
+  CHECK(r.car.InputArrived(kMwMatch, kMwSender, kMwF + 5));
+  const uint32_t seq = r.car.LastInputSeq(kMwSender);
+  Bytes d;
+  uint32_t from = 0;
+  CHECK(r.car.RecvInputForGame(kMwMatch, &d, &from) && d == In(5));
+  CHECK(r.car.InputArrived(kMwMatch, kMwSender, kMwF + 5) && r.car.InputArrived(kMwMatch, kMwSender, kMwF + 6));
+  CHECK(r.car.LastInputSeq(kMwSender) == seq);
+  r.car.Stop();
+}
+
+// m1 (PLAN CHECK A5): the game's resend of an OLD input is sent packed as today, and does not displace the newest ones
+// from the history; nor does a resend of the newest (not above it).
+void HistoryKeepsNewestAfterResend() {
+  Rig r;
+  const wire::Token tok = Tok(0xB4);
+  CHECK(MwUp(r, tok));
+  for (uint32_t k = 1; k <= 6; ++k) CHECK(!SendWire(r, kMwFrom, In(k)).empty());
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(3)), In(3), {In(3), In(4), In(5), In(6)}));
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(7)), In(7), {In(3), In(4), In(5), In(6)}));
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(7)), In(7), {In(4), In(5), In(6), In(7)}));
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(8)), In(8), {In(4), In(5), In(6), In(7)}));
+  r.car.Stop();
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The log names no address and no port (item 7, design rule): a dot-separated address and the fake's ports never
 // appear in any carrier line of the whole run. The needles are first shown to match a line that has them (T4.2).
@@ -3185,6 +3264,11 @@ int main() {
   DirectSendIsBundled();
   WaitInputDoesNotSpin();
   WaitInputShortWaitIsShort();
+  // Task 8a
+  RecvInputSkipsOthers();
+  RecvInputEmpty();
+  RecvInputKeepsTable();
+  HistoryKeepsNewestAfterResend();
   // a session whose fake port is known, for the grep (the HELLO_OK port 54321 is in every Rig's answers)
   std::vector<uint16_t> ports = {54321};
   {
