@@ -959,11 +959,297 @@ double MathDist3(const std::array<double, 3>& p, const std::array<double, 3>& q)
   }
 }
 
-// X040 stubs (X040-R21a): each task that needs one replaces its body with the port.
-double Sin(double) { return std::numeric_limits<double>::quiet_NaN(); }
-double Cos(double) { return std::numeric_limits<double>::quiet_NaN(); }
-std::vector<double> NpInterp(std::span<const double>, std::span<const double>, std::span<const double>) { return {}; }
-std::vector<double> NpArange(double, double, double) { return {}; }
+// ---------------------------------------------------------------------------------------------------------------
+// X040 Task 6: sin and cos ported from musl v1.2.4 (src/math/sin.c, cos.c, __sin.c, __cos.c, __rem_pio2.c), no C runtime
+// call. Census row 4: within 1 ulp of np.sin / np.cos (UCRT on the oracle PC) is enough. Only __rem_pio2's small and medium
+// cases are ported (|x| < 2^20 * pi/2, the converter's angles are within [-pi, pi]); a larger argument throws.
+
+namespace {
+
+// musl __sin.c (lines 42-64)
+double KernelSin(double x, double y, int iy) {
+  constexpr double S1 = -1.66666666666666324348e-01, S2 = 8.33333333332248946124e-03, S3 = -1.98412698298579493134e-04,
+                   S4 = 2.75573137070700676789e-06, S5 = -2.50507602534068634195e-08, S6 = 1.58969099521155010221e-10;
+  const double z = x * x;
+  const double w = z * z;
+  const double r = S2 + z * (S3 + z * S4) + z * w * (S5 + z * S6);
+  const double v = z * x;
+  if (iy == 0) return x + v * (S1 + z * r);
+  return x - ((z * (0.5 * y - v * r) - y) - v * S1);
+}
+
+// musl __cos.c (lines 53-71)
+double KernelCos(double x, double y) {
+  constexpr double C1 = 4.16666666666666019037e-02, C2 = -1.38888888888741095749e-03, C3 = 2.48015872894767294178e-05,
+                   C4 = -2.75573143513906633035e-07, C5 = 2.08757232129817482790e-09, C6 = -1.13596475577881948265e-11;
+  const double z = x * x;
+  double w = z * z;
+  const double r = z * (C1 + z * (C2 + z * C3)) + w * w * (C4 + z * (C5 + z * C6));
+  const double hz = 0.5 * z;
+  w = 1.0 - hz;
+  return w + (((1.0 - w) - hz) + (z * r - x * y));
+}
+
+uint32_t HighWord(double x) { return static_cast<uint32_t>(std::bit_cast<uint64_t>(x) >> 32); }
+
+// musl __rem_pio2.c (lines 36-177) without the large-argument branch.
+int RemPio2(double x, double* y) {
+  constexpr double toint = 1.5 / 2.220446049250313080847e-16;  // 1.5 / DBL_EPSILON
+  constexpr double pio4 = 0x1.921fb54442d18p-1;
+  constexpr double invpio2 = 6.36619772367581382433e-01, pio2_1 = 1.57079632673412561417e+00,
+                   pio2_1t = 6.07710050650619224932e-11, pio2_2 = 6.07710050630396597660e-11,
+                   pio2_2t = 2.02226624879595063154e-21, pio2_3 = 2.02226624871116645580e-21,
+                   pio2_3t = 8.47842766036889956997e-32;
+  const uint64_t ui = std::bit_cast<uint64_t>(x);
+  const int sign = static_cast<int>(ui >> 63);
+  const uint32_t ix = static_cast<uint32_t>(ui >> 32) & 0x7fffffffu;
+  double z, w, t, r, fn;
+  bool medium = false;
+  if (ix <= 0x400f6a7a) {  // |x| ~<= 5pi/4
+    if ((ix & 0xfffff) == 0x921fb) {
+      medium = true;  // |x| ~= pi/2 or 2pi/2: cancellation, use the medium case
+    } else if (ix <= 0x4002d97c) {  // |x| ~<= 3pi/4
+      if (!sign) {
+        z = x - pio2_1;
+        y[0] = z - pio2_1t;
+        y[1] = (z - y[0]) - pio2_1t;
+        return 1;
+      }
+      z = x + pio2_1;
+      y[0] = z + pio2_1t;
+      y[1] = (z - y[0]) + pio2_1t;
+      return -1;
+    } else {
+      if (!sign) {
+        z = x - 2 * pio2_1;
+        y[0] = z - 2 * pio2_1t;
+        y[1] = (z - y[0]) - 2 * pio2_1t;
+        return 2;
+      }
+      z = x + 2 * pio2_1;
+      y[0] = z + 2 * pio2_1t;
+      y[1] = (z - y[0]) + 2 * pio2_1t;
+      return -2;
+    }
+  }
+  if (!medium && ix <= 0x401c463b) {  // |x| ~<= 9pi/4
+    if (ix <= 0x4015fdbc) {           // |x| ~<= 7pi/4
+      if (ix == 0x4012d97c) {
+        medium = true;  // |x| ~= 3pi/2
+      } else if (!sign) {
+        z = x - 3 * pio2_1;
+        y[0] = z - 3 * pio2_1t;
+        y[1] = (z - y[0]) - 3 * pio2_1t;
+        return 3;
+      } else {
+        z = x + 3 * pio2_1;
+        y[0] = z + 3 * pio2_1t;
+        y[1] = (z - y[0]) + 3 * pio2_1t;
+        return -3;
+      }
+    } else {
+      if (ix == 0x401921fb) {
+        medium = true;  // |x| ~= 4pi/2
+      } else if (!sign) {
+        z = x - 4 * pio2_1;
+        y[0] = z - 4 * pio2_1t;
+        y[1] = (z - y[0]) - 4 * pio2_1t;
+        return 4;
+      } else {
+        z = x + 4 * pio2_1;
+        y[0] = z + 4 * pio2_1t;
+        y[1] = (z - y[0]) + 4 * pio2_1t;
+        return -4;
+      }
+    }
+  }
+  if (!medium && ix >= 0x413921fb)
+    throw ConvertError("Sin/Cos: |x| >= 2^20 * pi/2 is not ported (musl __rem_pio2_large)");
+  // medium: rint(x / (pi/2))
+  fn = x * invpio2 + toint - toint;
+  int n = static_cast<int32_t>(fn);
+  r = x - fn * pio2_1;
+  w = fn * pio2_1t;  // 1st round, good to 85 bits
+  if (r - w < -pio4) {  // matters with directed rounding
+    n--;
+    fn--;
+    r = x - fn * pio2_1;
+    w = fn * pio2_1t;
+  } else if (r - w > pio4) {
+    n++;
+    fn++;
+    r = x - fn * pio2_1;
+    w = fn * pio2_1t;
+  }
+  y[0] = r - w;
+  int ey = static_cast<int>((std::bit_cast<uint64_t>(y[0]) >> 52) & 0x7ff);
+  const int ex = static_cast<int>(ix >> 20);
+  if (ex - ey > 16) {  // 2nd round, good to 118 bits
+    t = r;
+    w = fn * pio2_2;
+    r = t - w;
+    w = fn * pio2_2t - ((t - r) - w);
+    y[0] = r - w;
+    ey = static_cast<int>((std::bit_cast<uint64_t>(y[0]) >> 52) & 0x7ff);
+    if (ex - ey > 49) {  // 3rd round, good to 151 bits
+      t = r;
+      w = fn * pio2_3;
+      r = t - w;
+      w = fn * pio2_3t - ((t - r) - w);
+      y[0] = r - w;
+    }
+  }
+  y[1] = (r - y[0]) - w;
+  return n;
+}
+
+// numpy 1.26.3 numpy/core/src/multiarray/compiled_base.c binary_search_with_guess (lines 445-526).
+int64_t BinarySearchWithGuess(double key, const double* arr, int64_t len, int64_t guess) {
+  constexpr int64_t kLikelyInCacheSize = 8;
+  int64_t imin = 0, imax = len;
+  if (key > arr[len - 1]) return len;
+  if (key < arr[0]) return -1;
+  if (len <= 4) {
+    int64_t i = 1;
+    for (; i < len && key >= arr[i]; ++i) {
+    }
+    return i - 1;
+  }
+  if (guess > len - 3) guess = len - 3;
+  if (guess < 1) guess = 1;
+  if (key < arr[guess]) {
+    if (key < arr[guess - 1]) {
+      imax = guess - 1;
+      if (guess > kLikelyInCacheSize && key >= arr[guess - kLikelyInCacheSize]) imin = guess - kLikelyInCacheSize;
+    } else {
+      return guess - 1;
+    }
+  } else {
+    if (key < arr[guess + 1]) return guess;
+    if (key < arr[guess + 2]) return guess + 1;
+    imin = guess + 2;
+    if (guess < len - kLikelyInCacheSize - 1 && key < arr[guess + kLikelyInCacheSize]) imax = guess + kLikelyInCacheSize;
+  }
+  while (imin < imax) {
+    const int64_t imid = imin + ((imax - imin) >> 1);
+    if (key >= arr[imid]) {
+      imin = imid + 1;
+    } else {
+      imax = imid;
+    }
+  }
+  return imin - 1;
+}
+
+}  // namespace
+
+// musl sin.c (lines 44-78)
+double Sin(double x) {
+  const uint32_t ix = HighWord(x) & 0x7fffffffu;
+  if (ix <= 0x3fe921fb) {           // |x| ~< pi/4
+    if (ix < 0x3e500000) return x;  // |x| < 2^-26
+    return KernelSin(x, 0.0, 0);
+  }
+  if (ix >= 0x7ff00000) return x - x;  // sin(Inf or NaN) is NaN
+  double y[2];
+  const int n = RemPio2(x, y);
+  switch (n & 3) {
+    case 0: return KernelSin(y[0], y[1], 1);
+    case 1: return KernelCos(y[0], y[1]);
+    case 2: return -KernelSin(y[0], y[1], 1);
+    default: return -KernelCos(y[0], y[1]);
+  }
+}
+
+// musl cos.c (lines 43-77)
+double Cos(double x) {
+  const uint32_t ix = HighWord(x) & 0x7fffffffu;
+  if (ix <= 0x3fe921fb) {             // |x| ~< pi/4
+    if (ix < 0x3e46a09e) return 1.0;  // |x| < 2^-27 * sqrt(2)
+    return KernelCos(x, 0.0);
+  }
+  if (ix >= 0x7ff00000) return x - x;  // cos(Inf or NaN) is NaN
+  double y[2];
+  const int n = RemPio2(x, y);
+  switch (n & 3) {
+    case 0: return KernelCos(y[0], y[1]);
+    case 1: return -KernelSin(y[0], y[1], 1);
+    case 2: return -KernelCos(y[0], y[1]);
+    default: return KernelSin(y[0], y[1], 1);
+  }
+}
+
+// numpy 1.26.3 numpy/core/src/multiarray/compiled_base.c arr_interp (lines 528-698), float64, left / right None.
+std::vector<double> NpInterp(std::span<const double> x, std::span<const double> xp, std::span<const double> fp) {
+  const int64_t lenxp = static_cast<int64_t>(xp.size()), lenx = static_cast<int64_t>(x.size());
+  if (lenxp == 0) throw ConvertError("array of sample points is empty");
+  if (fp.size() != xp.size()) throw ConvertError("fp and xp are not of the same length.");
+  const double lval = fp[0], rval = fp[static_cast<size_t>(lenxp - 1)];
+  std::vector<double> res(static_cast<size_t>(lenx));
+  if (lenxp == 1) {
+    for (int64_t i = 0; i < lenx; ++i) {
+      const double xv = x[size_t(i)];
+      res[size_t(i)] = (xv < xp[0]) ? lval : ((xv > xp[0]) ? rval : fp[0]);
+    }
+    return res;
+  }
+  std::vector<double> slopes;  // only pre-calculated when there are relatively few of them (same values either way)
+  if (lenxp <= lenx) {
+    for (int64_t i = 0; i < lenxp - 1; ++i)
+      slopes.push_back((fp[size_t(i + 1)] - fp[size_t(i)]) / (xp[size_t(i + 1)] - xp[size_t(i)]));
+  }
+  int64_t j = 0;
+  for (int64_t i = 0; i < lenx; ++i) {
+    const double xv = x[size_t(i)];
+    double& out = res[size_t(i)];
+    if (std::isnan(xv)) {
+      out = xv;
+      continue;
+    }
+    j = BinarySearchWithGuess(xv, xp.data(), lenxp, j);
+    if (j == -1) {
+      out = lval;
+    } else if (j == lenxp) {
+      out = rval;
+    } else if (j == lenxp - 1) {
+      out = fp[size_t(j)];
+    } else if (xp[size_t(j)] == xv) {
+      out = fp[size_t(j)];  // avoid potential non-finite interpolation
+    } else {
+      const double slope = !slopes.empty() ? slopes[size_t(j)]
+                                           : (fp[size_t(j + 1)] - fp[size_t(j)]) / (xp[size_t(j + 1)] - xp[size_t(j)]);
+      out = slope * (xv - xp[size_t(j)]) + fp[size_t(j)];  // if we get NaN in one direction, try the other
+      if (std::isnan(out)) {
+        out = slope * (xv - xp[size_t(j + 1)]) + fp[size_t(j + 1)];
+        if (std::isnan(out) && fp[size_t(j)] == fp[size_t(j + 1)]) out = fp[size_t(j)];
+      }
+    }
+  }
+  return res;
+}
+
+// numpy 1.26.3 numpy/core/src/multiarray/ctors.c PyArray_ArangeObj (lines 3262-3378) with Python float arguments: the
+// length is ceil((stop - start) / step) (_arange_safe_ceil_to_intp), [0] = start, [1] = start + step, and the rest is
+// DOUBLE_fill (arraytypes.c.src): delta = [1] - [0], v[i] = start + i * delta.
+std::vector<double> NpArange(double start, double stop, double step) {
+  if (step == 0.0) throw ConvertError("float division by zero");
+  const double val = (stop - start) / step;
+  const double ivalue = std::ceil(val);
+  if (std::isnan(ivalue)) throw ConvertError("arange: cannot compute length");
+  if (!(ivalue >= -9.2233720368547758e18 && ivalue <= 9.2233720368547758e18))
+    throw ConvertError("arange: overflow while computing length");
+  if (ivalue <= 0) return {};
+  if (ivalue > 1e8) throw ConvertError("arange: length too large for the converter");
+  const size_t length = static_cast<size_t>(ivalue);
+  std::vector<double> v(length);
+  v[0] = start;
+  if (length == 1) return v;
+  v[1] = start + step;
+  const double delta = v[1] - v[0];
+  for (size_t i = 2; i < length; ++i) v[i] = start + static_cast<double>(i) * delta;
+  return v;
+}
+
 size_t NpArgmax(std::span<const double>) { return SIZE_MAX; }
 double NpRoundDecimals(double, int) { return std::numeric_limits<double>::quiet_NaN(); }
 

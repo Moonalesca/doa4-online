@@ -4,7 +4,8 @@
 //
 // Groups: num_pins_match_python (bit equality per pin; where the pins name a plausible wrong implementation, NOT that
 // value either), exp_atan2_within_one_ulp, fp_env_guard_restores, run_under_convert_env, contraction_probe_unfused,
-// fused_dot (SoftFma and NpDotFused: Fraction-computed fma pins, the round-to-odd pins, np.linalg.norm pins).
+// fused_dot (SoftFma and NpDotFused: Fraction-computed fma pins, the round-to-odd pins, np.linalg.norm pins),
+// x040_stubs (NpArgmax, NpRoundDecimals), X040 Task 6's x040_sin_cos (within 1 ulp), x040_interp, x040_arange.
 // The runner also scans the converter objects (suitconv_fp_scan.py) and fails before this test runs on any hit.
 // Last line: "PASSED: N checks, 0 failures" or "FAILED: N checks, M failures".
 
@@ -405,17 +406,78 @@ static void EnvProbeBody(void* ctx) {
   if (p.throw_after) throw ConvertError("thrown inside RunUnderConvertEnv");
 }
 
-// X040 Task 2 (ledger X040-R21a): the six primitives the 0.4.0 fixes add are stubs until their task ports them. These rows
-// fix today's stub value so the porting task sees its RED here first (then replaces each row with its pins).
+// X040 Task 2 (ledger X040-R21a): the primitives the 0.4.0 fixes add are stubs until their task ports them. These rows
+// fix today's stub value so the porting task sees its RED here first (then replaces each row with its pins). Task 6
+// ported Sin, Cos, NpInterp and NpArange (x040_sin_cos, x040_interp, x040_arange below); NpArgmax (Task 8) and
+// NpRoundDecimals (no caller in the neck pass; ledger X040-R21a amended by Task 6) stay stubs.
 static void X040Stubs() {
   const double v[3] = {1.0, 3.0, 2.0};
-  Check(std::isnan(Sin(0.5)), "Sin is the stub (NaN)");
-  Check(std::isnan(Cos(0.5)), "Cos is the stub (NaN)");
-  Check(NpInterp(std::span<const double>(v, 1), std::span<const double>(v, 3), std::span<const double>(v, 3)).empty(),
-        "NpInterp is the stub (empty)");
-  Check(NpArange(0.0, 3.0, 1.0).empty(), "NpArange is the stub (empty)");
   Check(NpArgmax(std::span<const double>(v, 3)) == SIZE_MAX, "NpArgmax is the stub (SIZE_MAX)");
   Check(std::isnan(NpRoundDecimals(1.2345, 3)), "NpRoundDecimals is the stub (NaN)");
+}
+
+// X040 Task 6: Sin / Cos (musl v1.2.4) within 1 ulp of np.sin / np.cos (UCRT on the oracle PC; census row 4: "any no-CRT
+// sin/cos within 1 ulp"), pins kSinCos from tests/host/make_suitconv_pins.py under interpreter E. A NaN pin wants a NaN.
+static void X040SinCos() {
+  uint64_t worst = 0, ones = 0;
+  for (size_t i = 0; i < P::kSinCosCount; i += 3) {
+    const double x = D(P::kSinCos[i]);
+    const double ws = D(P::kSinCos[i + 1]), wc = D(P::kSinCos[i + 2]);
+    const double s = Sin(x), c = Cos(x);
+    const uint64_t ds = std::isnan(ws) ? (std::isnan(s) ? 0 : 99) : UlpDistance(s, ws);
+    const uint64_t dc = std::isnan(wc) ? (std::isnan(c) ? 0 : 99) : UlpDistance(c, wc);
+    worst = std::max(worst, std::max(ds, dc));
+    ones += (ds == 1) + (dc == 1);
+    Check(ds <= 1, "Sin(0x%016llx) = 0x%016llx, numpy 0x%016llx: %llu ulp", U(B(x)), U(B(s)), U(B(ws)), U(ds));
+    Check(dc <= 1, "Cos(0x%016llx) = 0x%016llx, numpy 0x%016llx: %llu ulp", U(B(x)), U(B(c)), U(B(wc)), U(dc));
+  }
+  std::printf("   Sin/Cos: %zu pins, %llu values at 1 ulp, max %llu ulp\n", P::kSinCosCount / 3, U(ones), U(worst));
+}
+
+// X040 Task 6: NpInterp bit-exact against np.interp (kInterp: per case n, m, xp, fp, x, out).
+static void X040Interp() {
+  size_t i = 0, cases = 0, values = 0;
+  while (i < P::kInterpCount) {
+    const size_t n = static_cast<size_t>(P::kInterp[i]), m = static_cast<size_t>(P::kInterp[i + 1]);
+    i += 2;
+    std::vector<double> xp, fp, x;
+    for (size_t k = 0; k < n; ++k) xp.push_back(D(P::kInterp[i + k]));
+    for (size_t k = 0; k < n; ++k) fp.push_back(D(P::kInterp[i + n + k]));
+    for (size_t k = 0; k < m; ++k) x.push_back(D(P::kInterp[i + 2 * n + k]));
+    const std::vector<double> got = NpInterp(x, xp, fp);
+    Check(got.size() == m, "NpInterp case %zu: %zu results, want %zu", cases, got.size(), m);
+    for (size_t k = 0; k < m && got.size() == m; ++k) {
+      const uint64_t want = P::kInterp[i + 2 * n + m + k];
+      Check(B(got[k]) == want, "NpInterp case %zu (n %zu) x = 0x%016llx: 0x%016llx, numpy 0x%016llx", cases, n,
+            U(B(x[k])), U(B(got[k])), U(want));
+      ++values;
+    }
+    i += 2 * n + 2 * m;
+    ++cases;
+  }
+  Check(i == P::kInterpCount && cases == 300, "kInterp parsed to its end: %zu cases", cases);
+  std::printf("   NpInterp: %zu cases, %zu values\n", cases, values);
+}
+
+// X040 Task 6: NpArange bit-exact against np.arange, length included (kArange: per case start, stop, step, len, values).
+static void X040Arange() {
+  size_t i = 0, cases = 0, values = 0;
+  while (i < P::kArangeCount) {
+    const double lo = D(P::kArange[i]), hi = D(P::kArange[i + 1]), st = D(P::kArange[i + 2]);
+    const size_t n = static_cast<size_t>(P::kArange[i + 3]);
+    i += 4;
+    const std::vector<double> got = NpArange(lo, hi, st);
+    Check(got.size() == n, "NpArange(%.17g, %.17g, %.17g): length %zu, numpy %zu", lo, hi, st, got.size(), n);
+    for (size_t k = 0; k < n && got.size() == n; ++k) {
+      Check(B(got[k]) == P::kArange[i + k], "NpArange(%.17g, %.17g, %.17g)[%zu] = 0x%016llx, numpy 0x%016llx", lo, hi, st,
+            k, U(B(got[k])), U(P::kArange[i + k]));
+      ++values;
+    }
+    i += n;
+    ++cases;
+  }
+  Check(i == P::kArangeCount && cases == 309, "kArange parsed to its end: %zu cases", cases);
+  std::printf("   NpArange: %zu cases, %zu values\n", cases, values);
 }
 
 static void RunUnderConvertEnvCheck() {
@@ -651,6 +713,9 @@ int main() {
   Group("fp_env_guard_restores", FpEnvGuardRestores);
   Group("run_under_convert_env", RunUnderConvertEnvCheck);
   Group("x040_stubs", X040Stubs);
+  Group("x040_sin_cos", X040SinCos);
+  Group("x040_interp", X040Interp);
+  Group("x040_arange", X040Arange);
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

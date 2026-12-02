@@ -31,10 +31,13 @@ static_assert(Level::kX040 > Level::kM1);
 
 using Bytes = std::shared_ptr<const std::vector<uint8_t>>;
 
-// The entries one suit reads. The gen pair is null unless the suit has gen_cloth.
+// The entries one suit reads. The gen pair is null unless the suit has gen_cloth. neck_head_tpr (X040 Task 6, the LAST
+// member) is the DOA4 head part the neck cover reads (FixGameEntries() kasAA or ayaAA), null unless the suit's SuitFix row
+// has a neck head; a kX040 conversion of such a suit without it fails at stage "neck_copy".
 struct SuitInputs {
   Bytes body_tpr, body_cat, suit_tpr, suit_cat, ref_tpr, ref_cat, hand_tpr, hand_cat, waist_tpr, waist_cat,
       gen_donor_cat, gen_bend_cat;
+  Bytes neck_head_tpr;
 };
 
 struct SuitOutput {

@@ -238,6 +238,30 @@ void RunConvert(Job& job) {
     textures.insert(textures.end(), st.begin(), st.end());
   }
 
+  // X040 Task 6, rule N3 part 1 (convert.py:1616-1626, right after the suit parts and before carry_head, the N2 ring and
+  // the accessories): the reference's copy of the DOA4 head part's neck piece, cut to the piece's footprint, carried as a
+  // verbatim part. Only at kX040 on a fix-table neck suit; part 2 (neck::Cover) runs after BuildObjects.
+  const bool neck_on = job.level == Level::kX040 && FixFor(sr).neck != NeckHead::kNone;
+  std::optional<c::Model> neck_head;
+  if (neck_on) {
+    stage("neck_copy");
+    if (!in.neck_head_tpr) throw ConvertError("input missing: the neck cover's DOA4 head part (kasAA / ayaAA .tpr)");
+    neck_head.emplace(c::LoadModel("neck_head", Need(in.neck_head_tpr, "neck head .tpr"), nullptr));
+    const auto [no, nk] = neck::FindNeckCopy(ref, *neck_head, mc.main_max);
+    auto [np_, used] = c::CarryRefDecl(arena, ref, no, nk, static_cast<int64_t>(textures.size()));
+    neck::KeepHeadFootprint(*np_, *neck_head, ref.joint.At(no));
+    parts.push_back(np_);
+    const auto rtex = c::TexSpans(ref);
+    for (uint32_t t : used) {
+      if (t >= rtex.size()) throw ConvertError("IndexError: list index out of range");
+      textures.push_back(rtex[t]);
+    }
+    if (tr.on()) {
+      tr.K("neck_copy", std::to_string(no) + "." + std::to_string(nk) + " icount " + std::to_string(np_->icount));
+      tr.PartFull(*np_);
+    }
+  }
+
   if (gr.carry_head) {  // rule H1 (lines 1431-1451)
     step("carry_head");
     std::vector<int64_t> head_ids;
@@ -310,6 +334,11 @@ void RunConvert(Job& job) {
       for (double x : v) s.D(x);
     }
     tr.B("bind4", s.bytes());
+  }
+  if (neck_on) {  // X040 Task 6, rules N4 + N3 part 2 (convert.py:1712-1715): before weld / bust / cloth / waist / hands
+    stage("neck_cover");
+    neck::Cover(bo.objects, bo.bind4, chan2id.At(0x9101), *neck_head, &suit, true);  // --neck-top-snap
+    if (tr.on()) tr.State(bo.objects);
   }
 
   // line 1483: cloth_objs = {obj for _mc, _cl, obj in find_cloth(suit, keep)} if a.port_cloth else set() (a set used for
@@ -603,10 +632,9 @@ void RunConvert(Job& job) {
   out.cat = catx::Attach(base, mpv ? &*mpv : nullptr, cloth ? &*cloth : nullptr, hand_donor ? &hand_donor->Cat() : nullptr,
                           head_physics ? &head_physics->section : nullptr);
   tr.B("cat", out.cat);
-  if (job.level == Level::kX040) {  // the 0.4.0 fixes, per the suit's row (Tasks 5-8 fill the other passes; the W
-    const SuitFix& fix = FixFor(sr);  // sleeve, tuck and fade run mid-pipeline above, at w2 / hands_prep / hands_build)
-    neck::Pass(fix, out.tpr, out.cat);
-    chains::Pass(fix, out.tpr, out.cat);
+  if (job.level == Level::kX040) {  // the 0.4.0 fixes, per the suit's row (Tasks 7-8 fill the other passes; the W
+    const SuitFix& fix = FixFor(sr);  // sleeve, tuck and fade run mid-pipeline above, at w2 / hands_prep / hands_build;
+    chains::Pass(fix, out.tpr, out.cat);  // the neck cover at neck_copy / neck_cover, X040 Task 6)
     hair::Pass(fix, out.tpr, out.cat);
     // T1 wrist twist, every suit, LAST: the oracle applies fixes_w/wrist_twist_w.patch after every other flag
     // (oracle_040/REPORT.md:9, "<flags> + T1"). An untraced step: a refusal fails the suit at stage "t1" (the job skips
@@ -680,6 +708,15 @@ SuitInputs ReadSuitInputs(InputSet& set, const SuitRecipe& suit, const GirlRecip
   if (suit.gen_cloth) {
     in.gen_donor_cat = set.Read(GenDonor());
     in.gen_bend_cat = set.Read(GenBend());
+  }
+  // X040 Task 6: the neck cover's DOA4 head (kasAA = FixGameEntries()[0], ayaAA = [1]), only for a fix-table neck suit
+  const NeckHead nh = FixFor(suit).neck;
+  if (nh != NeckHead::kNone) {
+    const auto fe = FixGameEntries();
+    const EntryRef& e = fe[nh == NeckHead::kKasAA ? 0 : 1];
+    if (e.arc != ArcId::kChrthree || e.index != (nh == NeckHead::kKasAA ? 104u : 138u))
+      throw ConvertError("FixGameEntries(): the neck head entry is not chrthree 104 / 138");
+    in.neck_head_tpr = set.Read(e);
   }
   return in;
 }

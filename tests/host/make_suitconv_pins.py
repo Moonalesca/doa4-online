@@ -649,6 +649,79 @@ u64s('kRadians', [v for x, y in zip(rad_in, rad_out) for v in (db(x), db(y))], '
 u64s('kFpEnv', fpenv_tab, 'NpSum1D({a, b}) pins: a, b, np.sum (bits): FTZ, DAZ and round-up each change one.')
 emit(f'static constexpr uint64_t kContractionUnfused = 0x{db(CP_UNFUSED):016x}ull;  // (1+2^-30)*(1-2^-30) + -1, two roundings\n')
 emit(f'static constexpr uint64_t kContractionFused = 0x{db(CP_FUSED):016x}ull;  // the same, one rounding: -2^-60\n\n')
+
+# ---------------------------------------------------------------------------------------------------------------
+# X040 Task 6 (ledger X040-R21a, task-6-s5-audit.md item 7): Sin, Cos, NpInterp, NpArange. A separate generator so every
+# table above keeps its bytes (the shared rng is not touched).
+rng6 = random.Random(SEED + 6)
+PIO2 = math.pi / 2
+sc_in = [0.0, -0.0, 1e-300, -1e-300, 5e-324, 2.0 ** -27, 2.0 ** -26, -2.0 ** -26, 1e-8, 0.5, -0.5, 1.0, math.pi / 4,
+         -math.pi / 4, PIO2, -PIO2, 3 * math.pi / 4, math.pi, -math.pi, 5 * math.pi / 4, 3 * PIO2, 7 * math.pi / 4,
+         2 * math.pi, 9 * math.pi / 4, 10.0, -10.0, 100.0, 1e5, -1e5, 1.6e6, -1.6e6]
+for k in range(1, 9):  # the reduction's cancellation cases: near k * pi/2 (k up to 8), one ulp either side
+    for x in (k * PIO2, -k * PIO2):
+        sc_in += [x, math.nextafter(x, INF), math.nextafter(x, -INF)]
+for _ in range(20000):  # the neck pass's range: atan2 results in [-pi, pi]
+    sc_in.append(rng6.uniform(-math.pi, math.pi))
+for _ in range(4000):
+    sc_in.append(rng6.uniform(-20.0, 20.0))
+for _ in range(1000):  # up to musl's medium case (|x| < 2^20 * pi/2); larger values are not ported
+    sc_in.append(rng6.uniform(-1.6e6, 1.6e6))
+for _ in range(500):
+    sc_in.append(rng6.gauss(0.0, 1.0) * 10.0 ** -rng6.randint(3, 12))
+assert all(abs(x) < 2.0 ** 20 * PIO2 for x in sc_in)
+with np.errstate(all='ignore'):
+    sin_out = np.sin(np.array(sc_in, dtype=np.float64))
+    cos_out = np.cos(np.array(sc_in, dtype=np.float64))
+sc_tab = []
+for x, s, c in zip(sc_in, sin_out, cos_out):
+    sc_tab += [db(x), db(s), db(c)]
+
+# np.interp(x, xp, fp): per case n, m, xp[n], fp[n], x[m], out[m] (n and m as plain integers). xp sorted ascending, with
+# ties in some cases; x at the ends, past them, on knots (tied ones included), between knots, and NaN.
+ip_tab = []
+ip_cases = 0
+for case in range(300):
+    n = 1 if case < 10 else (2 if case < 20 else rng6.randint(3, 40))
+    xp = sorted(rng6.uniform(-4.0, 4.0) for _ in range(n))
+    if n >= 3 and case % 3 == 0:
+        k = rng6.randint(0, n - 2)
+        xp[k + 1] = xp[k]  # a tied knot pair
+    fp = [rng6.uniform(-0.05, 0.08) for _ in range(n)]
+    xs = [xp[0], xp[-1], xp[0] - 1.0, xp[-1] + 1.0, xp[rng6.randint(0, n - 1)], NAN]
+    for _ in range(10):
+        xs.append(rng6.uniform(xp[0] - 0.5, xp[-1] + 0.5))
+    if n >= 2:
+        for _ in range(5):
+            j = rng6.randint(0, n - 2)
+            xs.append(xp[j] + (xp[j + 1] - xp[j]) * rng6.random())
+    got = np.interp(np.array(xs, dtype=np.float64), np.array(xp, dtype=np.float64), np.array(fp, dtype=np.float64))
+    ip_tab += [n, len(xs)] + [db(v) for v in xp] + [db(v) for v in fp] + [db(v) for v in xs] + [db(v) for v in got]
+    ip_cases += 1
+
+# np.arange(start, stop, step): per case start, stop, step, length (plain integer), then the values. Includes the neck
+# pass's shape (y_lo, y_hi, 0.0005), and ranges whose (stop - start) / step lands near an integer.
+ar_tab = []
+ar_cases = [(-0.027, 0.06, 0.0005), (-0.0272, 0.0551, 0.0005), (0.0, 1.0, 0.1), (0.0, 0.3, 0.1), (1.0, 0.0, 0.1),
+            (0.0, 0.0, 0.5), (0.0, 0.0005, 0.0005), (-1.0, 1.0, 0.25), (0.1, 0.7, 0.1)]
+for _ in range(200):
+    lo = rng6.uniform(-0.05, 0.0)
+    ar_cases.append((lo, lo + rng6.uniform(0.0, 0.1), 0.0005))
+for _ in range(100):
+    lo = rng6.uniform(-1.0, 1.0)
+    st = rng6.choice((0.1, 0.0005, 0.3, 1e-3, 0.7))
+    ar_cases.append((lo, lo + st * rng6.randint(0, 60), st))
+for lo, hi, st in ar_cases:
+    v = np.arange(lo, hi, st)
+    ar_tab += [db(lo), db(hi), db(st), len(v)] + [db(x) for x in v]
+naive_differs = sum(1 for lo, hi, st in ar_cases for i, x in enumerate(np.arange(lo, hi, st)) if db(x) != db(lo + i * st))
+assert naive_differs > 0, 'no arange pin tells the fill formula from lo + i*step'
+
+u64s('kSinCos', sc_tab, 'Sin / Cos: x, np.sin(x), np.cos(x) on float64 arrays (bits). X040 Task 6.')
+u64s('kInterp', ip_tab, f'NpInterp: per case n, m, xp[n], fp[n], x[m], np.interp(x, xp, fp)[m] (bits; n, m plain). '
+                        f'{ip_cases} cases. X040 Task 6.')
+u64s('kArange', ar_tab, f'NpArange: per case start, stop, step (bits), len (plain), np.arange(start, stop, step) (bits). '
+                        f'{len(ar_cases)} cases, {naive_differs} values differ from lo + i*step. X040 Task 6.')
 emit('}  // namespace suitconv_pins\n')
 
 path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), 'suitconv_pins.h')

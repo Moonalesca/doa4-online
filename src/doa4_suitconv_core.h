@@ -258,6 +258,9 @@ struct Part {
   bool welded = false;
   bool has_srcv = false;      // decode_part sets p.srcv; carry_ref_decl does not
   std::vector<SrcV> srcv;
+  // X040 Task 6: neck_cover.keep_head_footprint's `part.src += ' head-piece footprint'`, the mark _trim_copy finds the
+  // carried neck copy by (p.src.endswith('head-piece footprint')). The port keeps no src string.
+  bool head_piece_copy = false;
 
   std::span<const uint8_t> Raw(size_t k) const {
     return std::span<const uint8_t>(raws.data() + k * raw_stride, raw_stride);

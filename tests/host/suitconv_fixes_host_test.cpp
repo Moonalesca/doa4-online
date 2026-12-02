@@ -10,7 +10,8 @@
 // map), t1_weight_formula (byte pins from the frozen Python patch() on the same input, both layouts), t1_refusals (one
 // row per refusal, each with its own reason text, files unchanged); X040 Task 4, the W sleeve / tuck / fade on synthetic
 // inputs: w4_fade_width, w3_zero_tuck_signed_zero, w2_synth, w2_refusals, w2_dot_fused; X040 Task 5: e1_palette_order
-// (rule E1 in core::BuildObjects on synthetic objects) and picks_helena_bows (the head part pairs of the 34 picks rows).
+// (rule E1 in core::BuildObjects on synthetic objects) and picks_helena_bows (the head part pairs of the 34 picks rows);
+// X040 Task 6, the neck seams with pins from interpreter E: neck_ring_ties, neck_round_keys, neck_interp, neck_open_loops.
 // Its real-data groups (oracle040_e1, w2_bone_sets, trace_x040_prefix_m1, t1_refusal_convert) are in
 // suitconv_convert_host_test.cpp, beside the oracle environment.
 
@@ -18,7 +19,9 @@
 #include "../../src/doa4_suits_picks.h"
 #include "../../src/doa4_suitconv_core.h"
 #include "../../src/doa4_suitconv_hands.h"
+#include "../../src/doa4_suitconv_neck.h"
 #include "../../src/doa4_suitconv_recipe.h"
+#include "../../src/doa4_suitconv_sort.h"
 #include "../../src/doa4_suitconv_tpr.h"
 #include "../../src/doa4_suitconv_wrist.h"
 #include "suitconv_synth.h"
@@ -1191,6 +1194,143 @@ void TestPicksHelenaBows() {
   std::printf("picks_helena_bows: %d/34 rows' head parts equal the oracle manifest; %d rows carry 591/592\n", equal, n591);
 }
 
+// ---------------------------------------------------------------- X040 Task 6: the neck seams (task-6-s5-audit.md items 4,
+// 11, 14, 17). Every expected value below is interpreter E's output (Python 3.12.1, numpy 1.26.3), printed by
+//   E -I -B C:/Users/fsop1/doax2_work/oracle_040_nref/tools/neck_pins.py   (log np_runs/x040/task6/neck_pins.log)
+// never the C++'s. (Bits is the w4_fade_width helper above.)
+
+double FromBits(uint64_t u) { return std::bit_cast<double>(u); }
+
+std::vector<int64_t> StableArgsort(std::span<const double> v) {
+  std::vector<int64_t> o(v.size());
+  for (size_t i = 0; i < o.size(); ++i) o[i] = static_cast<int64_t>(i);
+  std::stable_sort(o.begin(), o.end(), [&](int64_t a, int64_t b) { return v[size_t(a)] < v[size_t(b)]; });
+  return o;
+}
+
+// (a) np.argsort of a top ring with ties: n = 24, 3 distinct values (n >= 17, where numpy's introsort and a stable sort
+// differ; census logs/argsort_ties.txt). The second check is the input on which the "stable argsort" mutant differs.
+void TestNeckRingTies() {
+  Group("neck_ring_ties");
+  static const double kTieRing[24] = {-1.25, -1.25, -1.25, -1.25, -1.25, -1.25, -1.25, -1.25, -1.25, -1.25, 0.5, -1.25,
+                                      0.5, -1.25, 2.75, 2.75, -1.25, 0.5, -1.25, 2.75, 2.75, 2.75, 2.75, 0.5};
+  static const int64_t kTieOrderE[24] = {0, 18, 16, 13, 9, 8, 7, 11, 5, 4, 3, 2, 1, 6, 10, 12, 17, 23, 22, 14, 15, 19, 20, 21};
+  const std::vector<int64_t> want(kTieOrderE, kTieOrderE + 24);
+  const std::vector<int64_t> got = neck::RingOrder(kTieRing);
+  CKF(got == want, "RingOrder differs from E's np.argsort on the 24-angle tie ring (an escalation, not a re-pin)");
+  const std::vector<int64_t> stable = StableArgsort(kTieRing);
+  CKF(stable != want, "the fixture separates numpy's order from a stable sort");
+  {
+    num::ScopedArgsortForTest swap(&StableArgsort);  // the "stable vs default argsort" mutant, in process
+    CKF(neck::RingOrder(kTieRing) != want, "RingOrder goes through num::NpArgsort (a stable sort swapped in changes it)");
+  }
+  CKF(neck::RingOrder(kTieRing) == want, "the scoped swap is undone");
+}
+
+// (b) the three key sites (audit item 14): Key4 = int(round(c * 10000)) (neck_cover.py:40 ff.), RimKey = round(ang, 3)
+// (:323), PosKey = round(v, 4) (convert.py:493). Key4 rows hold c with c * 10000 == x.5 exactly (asserted); RimKey and
+// PosKey rows hold values where Python's correctly rounded result differs from floor(x * 10^n + 0.5) / 10^n (there is
+// no exact decimal tie in binary), plus rows where the two agree.
+void TestNeckRoundKeys() {
+  Group("neck_round_keys");
+  struct K4 {
+    uint64_t c;
+    int64_t even, away;
+  };
+  static const K4 kKey4[] = {{0x3f0a36e2eb1c432d, 0, 1},   {0x3f30624dd2f1a9fc, 2, 3},   {0x3f36f0068db8bac7, 4, 4},
+                             {0x3f3d7dbf487fcb92, 4, 5},   {0x3f454c985f06f694, 6, 7},   {0x3f4bda5119ce075f, 8, 9},
+                             {0xbf0a36e2eb1c432d, 0, -1},  {0xbf30624dd2f1a9fc, -2, -3}, {0xbf3d7dbf487fcb92, -4, -5}};
+  int differ = 0;
+  for (const K4& k : kKey4) {
+    const double c = FromBits(k.c);
+    const double p = c * 10000.0;
+    CKF(p == std::floor(p) + 0.5 || p == std::ceil(p) - 0.5, "c = %.17g: c*10000 = %.17g is an exact .5", c, p);
+    CKF(neck::Key4(c) == k.even, "Key4(%.17g) = %lld, E %lld", c, (long long)neck::Key4(c), (long long)k.even);
+    differ += k.even != k.away;
+  }
+  CKF(differ == 8, "%d Key4 rows where half-even and half-away-from-zero differ (8)", differ);
+  struct RD {
+    uint64_t x, py, naive;
+  };
+  static const RD kRim[] = {{0x3ff0020c49ba5e35, 0x3ff0000000000000, 0x3ff004189374bc6a},   // 1.0005 -> 1.0 (naive 1.001)
+                            {0x3f589374bc6a7efa, 0x3f60624dd2f1a9fc, 0x3f60624dd2f1a9fc},   // 0.0015
+                            {0x400565604189374c, 0x4005666666666666, 0x4005666666666666},   // 2.6745
+                            {0xbff0020c49ba5e35, 0xbff0000000000000, 0xbff0000000000000},   // -1.0005
+                            {0x3fbf9db22d0e5604, 0x3fbf7ced916872b0, 0x3fbfbe76c8b43958},   // 0.1235 -> 0.123
+                            {0x400852f1a9fbe76d, 0x400853f7ced91687, 0x400853f7ced91687},   // 3.0405
+                            {0x3ff3c083126e978d, 0x3ff3be76c8b43958, 0x3ff3c28f5c28f5c3},   // 1.2345 -> 1.234
+                            {0xbf647ae147ae147b, 0xbf689374bc6a7efa, 0xbf60624dd2f1a9fc}};  // -0.0025 -> -0.003
+  static const RD kPos[] = {{0x3f23a92a30553261, 0x3f1a36e2eb1c432d, 0x3f1a36e2eb1c432d},   // 0.00015
+                            {0x3ff000346dc5d639, 0x3ff00068db8bac71, 0x3ff00068db8bac71},   // 1.00005
+                            {0xbf30624dd2f1a9fc, 0xbf33a92a30553261, 0xbf2a36e2eb1c432d},   // -0.00025 -> -0.0003
+                            {0x3fbf9a6b50b0f27c, 0x3fbf9db22d0e5604, 0x3fbf9db22d0e5604},   // 0.12345
+                            {0x3f36f0068db8bac7, 0x3f33a92a30553261, 0x3f3a36e2eb1c432d},   // 0.00035 -> 0.0003
+                            {0x4005657a786c2268, 0x400565604189374c, 0x40056594af4f0d84}};  // 2.67455 -> 2.6745
+  int rim_differ = 0, pos_differ = 0;
+  for (const RD& r : kRim) {
+    const double x = FromBits(r.x);
+    CKF(Bits(neck::RimKey(x)) == r.py, "RimKey(%.17g) = %.17g, E round(x, 3) %.17g", x, neck::RimKey(x), FromBits(r.py));
+    rim_differ += r.py != r.naive;
+  }
+  for (const RD& r : kPos) {
+    const double x = FromBits(r.x);
+    CKF(Bits(neck::PosKey(x)) == r.py, "PosKey(%.17g) = %.17g, E round(x, 4) %.17g", x, neck::PosKey(x), FromBits(r.py));
+    pos_differ += r.py != r.naive;
+  }
+  CKF(rim_differ == 4 && pos_differ == 3, "rows where round() and the naive formula differ: rim %d (4), pos %d (3)",
+      rim_differ, pos_differ);
+}
+
+// (c) ring_at's np.interp on the tiled ring, at both ends (outside ra_p and on its first / last knot), on a knot,
+// between knots, on and next to a tied knot pair (-1.0 twice), and across the wrap.
+void TestNeckInterp() {
+  Group("neck_interp");
+  static const double kRa[6] = {-2.5, -1.0, -1.0, 0.3, 1.2, 2.9};
+  static const double kRy[6] = {0.031, 0.027, 0.044, 0.05, 0.036, 0.029};
+  static const uint64_t kAt[][2] = {
+      {0xc034000000000000, 0x3f9fbe76c8b43958}, {0x4034000000000000, 0x3f9db22d0e560419},
+      {0xc02190fdaa22168c, 0x3f9fbe76c8b43958}, {0x40225dca76eee359, 0x3f9db22d0e560419},
+      {0x3fd3333333333333, 0x3fa999999999999a}, {0x3fe6666666666666, 0x3fa66a0a77b1b88c},
+      {0xbff0000000000000, 0x3fa6872b020c49ba}, {0xbfefae147ae147ae, 0x3fa68d37ac915040},
+      {0xbff028f5c28f5c29, 0x3f9bace0e5d01aa7}, {0x4008cccccccccccd, 0x3f9e28e711a1fba1},
+      {0xc008cccccccccccd, 0x3f9e5a48bed052c1}, {0x400921fb54442d18, 0x3f9e4197e8392731},
+      {0xc00921fb54442d18, 0x3f9e4197e8392731}, {0x400e43f6a8885a30, 0x3f9fbe76c8b43958}};
+  for (const auto& r : kAt) {
+    const double a = FromBits(r[0]);
+    const double got = neck::RingAt(kRa, kRy, a);
+    CKF(Bits(got) == r[1], "RingAt(%.17g) = %.17g (0x%016llx), E %.17g", a, got, (unsigned long long)Bits(got),
+        FromBits(r[1]));
+  }
+}
+
+// (d) _open_loops (audit item 11): loop start order follows the first-seen adjacency key, the walk takes the first unseen
+// neighbour, a welded duplicate keeps the LAST position assigned (pos[W] = P), an interior edge (count 2) and a closed
+// tetrahedron give no loop.
+void TestNeckOpenLoops() {
+  Group("neck_open_loops");
+  static const double kLoopP[][3] = {{0.0, 0.02, 0.0},  {0.01, 0.02, 0.0},     {0.01, 0.02, 0.01}, {0.0, 0.02, 0.01},
+                                     {0.05, 0.02, 0.0}, {0.06, 0.02, 0.0},     {0.055, 0.02, 0.01}, {0.06, 0.02, 1e-05},
+                                     {0.1, 0.0, 0.0},   {0.11, 0.0, 0.0},      {0.1, 0.01, 0.0},   {0.1, 0.0, 0.01}};
+  static const std::array<int64_t, 3> kLoopT[] = {{6, 7, 4}, {2, 3, 0}, {0, 1, 2}, {8, 9, 10}, {8, 10, 11}, {8, 11, 9},
+                                                  {9, 11, 10}};
+  static const uint64_t kPos[][3] = {
+      {0x0000000000000000, 0x3f947ae147ae147b, 0x0000000000000000}, {0x3f847ae147ae147b, 0x3f947ae147ae147b, 0x0000000000000000},
+      {0x3f847ae147ae147b, 0x3f947ae147ae147b, 0x3f847ae147ae147b}, {0x0000000000000000, 0x3f947ae147ae147b, 0x3f847ae147ae147b},
+      {0x3fa999999999999a, 0x3f947ae147ae147b, 0x0000000000000000}, {0x3faeb851eb851eb8, 0x3f947ae147ae147b, 0x3ee4f8b588e368f1},
+      {0x3fac28f5c28f5c29, 0x3f947ae147ae147b, 0x3f847ae147ae147b}, {0x3fb999999999999a, 0x0000000000000000, 0x0000000000000000},
+      {0x3fbc28f5c28f5c29, 0x0000000000000000, 0x0000000000000000}, {0x3fb999999999999a, 0x3f847ae147ae147b, 0x0000000000000000},
+      {0x3fb999999999999a, 0x0000000000000000, 0x3f847ae147ae147b}};
+  std::vector<core::Vec3> P;
+  for (const auto& p : kLoopP) P.push_back(core::Vec3{p[0], p[1], p[2]});
+  const neck::Loops L = neck::OpenLoops(P, kLoopT);
+  const std::vector<std::vector<int64_t>> want{{5, 6, 4}, {2, 3, 0, 1}};
+  CKF(L.loops == want, "loops differ from E's _open_loops [[5, 6, 4], [2, 3, 0, 1]] (%zu loops)", L.loops.size());
+  bool pos_ok = L.pos.size() == 11;
+  for (size_t i = 0; pos_ok && i < 11; ++i)
+    for (int c = 0; c < 3; ++c) pos_ok = pos_ok && Bits(L.pos[i][c]) == kPos[i][c];
+  CKF(pos_ok, "welded positions equal E's pos (11 rows; row 5 is vertex 7's, the last assigned)");
+}
+
 }  // namespace
 
 // Runs this file's groups; adds their counts to *checks and *failures.
@@ -1211,6 +1351,10 @@ void RunFixesGroups(int* checks, int* failures) {
   TestW2DotFused();
   TestE1PaletteOrder();
   TestPicksHelenaBows();
+  TestNeckRingTies();
+  TestNeckRoundKeys();
+  TestNeckInterp();
+  TestNeckOpenLoops();
   std::printf("suitconv_fixes: %d checks, %d failures\n", g_checks, g_failures);
   *checks += g_checks;
   *failures += g_failures;

@@ -3054,7 +3054,7 @@ static void TestTraceX040PrefixM1() {
   Group(group);
   InputSet* set = OpenSet(env);
   if (!set) return;
-  int equal = 0, n = 0, equal_w = 0, n_w = 0, equal_e1 = 0, n_e1 = 0;
+  int equal = 0, n = 0, equal_w = 0, n_w = 0, equal_e1 = 0, n_e1 = 0, equal_neck = 0, n_neck = 0;
   size_t lines = 0;
   for (const SuitRecipe& s : Suits()) {
     if (!OnlyAllows(s)) continue;
@@ -3144,6 +3144,33 @@ static void TestTraceX040PrefixM1() {
       equal_e1 += e1 && pre && first && changed == want_changed;
       continue;
     }
+    if (FixFor(s).neck != NeckHead::kNone) {
+      // X040 Task 6 (audit items 1, 2, 12): the neck copy is carried right after the suit parts (convert.py:1616-1626), so
+      // on a neck suit the m1 lines are a prefix of the x040 trace up to (not including) its "S neck_copy" line, which
+      // comes right after the snap_s1 lines; one "S neck_cover" line follows later (after "S objects"). The files are
+      // judged by oracle040_e1 (oracle_040 or R34N); the .cat 4/0-byte and "+2 lines" rules do not apply.
+      size_t j = 0;
+      while (j < nx && tx.lines[j] != "S neck_copy") ++j;
+      bool pre = j < nx && j <= tm.lines.size() && j > 0;
+      for (size_t i = 0; pre && i < j; ++i) pre = tx.lines[i] == tm.lines[i];
+      size_t n_copy = 0, n_cover = 0, at_cover = 0, at_objects = 0;
+      for (size_t i = 0; i < nx; ++i) {
+        n_copy += tx.lines[i] == "S neck_copy";
+        if (tx.lines[i] == "S neck_cover") ++n_cover, at_cover = i;
+        if (tx.lines[i] == "S objects") at_objects = i;
+      }
+      size_t snap = 0;  // the last m1 stage line before the boundary
+      for (size_t i = 0; i < j && i < tm.lines.size(); ++i)
+        if (tm.lines[i].rfind("S ", 0) == 0) snap = i;
+      const bool after_snap = pre && tm.lines[snap] == "S snap_s1";
+      const bool order = n_copy == 1 && n_cover == 1 && at_objects > j && at_cover > at_objects;
+      CKF(pre && after_snap && order, "%s: x040 trace = m1 trace up to line %zu (last stage '%s'), then S neck_copy; one "
+          "S neck_cover after S objects (%zu copy, %zu cover lines)", stem.c_str(), j,
+          snap < tm.lines.size() ? tm.lines[snap].c_str() : "-", n_copy, n_cover);
+      ++n_neck;
+      equal_neck += pre && after_snap && order && tail;
+      continue;
+    }
     // the trace: m1's lines, then exactly the passes' appended lines
     bool prefix = tx.lines.size() == tm.lines.size() + 2;
     for (size_t i = 0; prefix && i < tm.lines.size(); ++i) prefix = tx.lines[i] == tm.lines[i];
@@ -3160,12 +3187,14 @@ static void TestTraceX040PrefixM1() {
     lines += tm.lines.size();
     if (prefix && tail && ec && et) ++equal;
   }
-  std::printf("%s: %d/%d suits without wrist_w: x040 trace = m1 trace + t1_tpr/t1_cat lines, .cat 4/0 bytes from m1 (%zu "
-              "m1 trace lines); %d/%d wrist_w suits: m1 prefix through S hands_prep (E1 suits: S objects, then object %d's "
-              "palette), one w2_bones line, t1 lines last; %d/%d E1 suits diverge at object %d only\n",
-              group, equal, n - n_w, lines, equal_w, n_w, kE1Object, equal_e1, n_e1, kE1Object);
+  std::printf("%s: %d/%d suits without wrist_w or neck: x040 trace = m1 trace + t1_tpr/t1_cat lines, .cat 4/0 bytes from "
+              "m1 (%zu m1 trace lines); %d/%d wrist_w suits: m1 prefix through S hands_prep (E1 suits: S objects, then object "
+              "%d's palette), one w2_bones line, t1 lines last; %d/%d E1 suits diverge at object %d only; %d/%d neck suits: m1 "
+              "prefix through the snap_s1 lines, then S neck_copy, one S neck_cover after S objects\n",
+              group, equal, n - n_w - n_neck, lines, equal_w, n_w, kE1Object, equal_e1, n_e1, kE1Object, equal_neck, n_neck);
   if (!Env("DOA4_SUITCONV_ONLY"))
-    CK(n - n_w == 26 && equal == 26 && n_w == 8 && equal_w == 8 && n_e1 == 4 && equal_e1 == 4);
+    CK(n - n_w - n_neck == 19 && equal == 19 && n_w == 8 && equal_w == 8 && n_e1 == 4 && equal_e1 == 4 && n_neck == 7 &&
+       equal_neck == 7);
 }
 
 // ---- X040 Task 3: the T1 wrist twist on the real suits ----
@@ -3228,7 +3257,7 @@ static constexpr const char* kERefSums = "898352ecf73207554ca7925e55d323238a48df
 static const char* const kHitomiW[] = {"vht_cs_f", "vht_sp_h", "vht_on_e", "vks_wi_b"};
 static const char* const kKokoroE1[] = {"vhe_on_c", "vco_ch_f", "vco_sk_c"};  // oracle_040 since Task 5
 static const char* const kERef[] = {"vco_cs_i"};                              // R34E (chains owed, Task 7)
-static int g_e1_counts[6] = {-1, -1, -1, -1, -1, -1};  // oracle040_e1: eq19, n19, eqE, nE, eq14, n14 (for the summary)
+static int g_e1_counts[8] = {-1, -1, -1, -1, -1, -1, -1, -1};  // oracle040_e1: eq, n per source (O40, R34E, R34N, R34)
 static int g_w2_counts[2] = {-1, -1};                 // w2_bone_sets: eq, n
 template <size_t N>
 static bool InList(const char* const (&list)[N], const char* design) {
@@ -3308,6 +3337,18 @@ static void TestW2BoneSets() {
   if (!Env("DOA4_SUITCONV_ONLY")) CK(n == 8 && eq == 8);
 }
 
+// X040 Task 6 (ruling X040-R35, audit task-6-s5-audit.md item 5): the group grows in place (no second group over the
+// oracle_040 suits). After the neck pass (N3/N4) each suit's reference is exactly one of: oracle_040 for 23 suits (the 12
+// T1-only, 4 Hitomi W, 3 Kokoro E1 and the 4 neck suits without chains, kNeck4); R34E for vco_cs_i (chains owed, Task 7);
+// R34N = DOA4_SUITCONV_NREF_DIR (doax2_work/oracle_040_nref, tools/make_r34n.py, ledger X040-E47: the snapshot's convert.py
+// with the neck flags only + T1; control P = kNeck4 equal oracle_040 8/8, control M = the same driver without the neck
+// flags on the 3 equals R34 6/6, control V = each R34N .tpr differs from R34's and its report moved > 0 vertices) for the
+// 3 neck suits that also carry chains (kNRef, Task 7); R34 (m1 + T1) for the other 7 (Lei 4, vls_cs_h, vtn_cs_e,
+// vcr_cs_g). 23 + 1 + 3 + 7 == 34, each suit compared once.
+static constexpr const char* kNRefSums = "799588bd4a7ae08acb66396c4b39b25232b902bb";
+static const char* const kNeck4[] = {"vks_ch_d", "vks_on_o", "vay_on_k", "vay_sk_d"};  // oracle_040 since Task 6
+static const char* const kNRef[] = {"vks_cs_a", "vks_hn_i", "vay_cs_b"};               // R34N (chains owed, Task 7)
+
 static void TestOracle040E1() {
   const char* group = "oracle040_e1";
   OracleEnv env;
@@ -3315,25 +3356,32 @@ static void TestOracle040E1() {
   const char* o40 = Env("DOA4_SUITCONV_ORACLE040_DIR");
   const char* t1r = Env("DOA4_SUITCONV_T1REF_DIR");
   const char* eref = Env("DOA4_SUITCONV_EREF_DIR");
+  const char* nref = Env("DOA4_SUITCONV_NREF_DIR");
   if (!o40) return SkipGroup(group, "DOA4_SUITCONV_ORACLE040_DIR");
   if (!t1r) return SkipGroup(group, "DOA4_SUITCONV_T1REF_DIR");
   if (!eref) return SkipGroup(group, "DOA4_SUITCONV_EREF_DIR");
+  if (!nref) return SkipGroup(group, "DOA4_SUITCONV_NREF_DIR");
   Group(group);
   const auto s40 = LoadSums(o40, kOracle040Sums, 69);
   const auto s34 = LoadSums(t1r, kT1RefSums, 68);
   const auto se = LoadSums(eref, kERefSums, 2);
-  if (s40.empty() || s34.empty() || se.empty()) return;
+  const auto sn = LoadSums(nref, kNRefSums, 6);
+  if (s40.empty() || s34.empty() || se.empty() || sn.empty()) return;
   InputSet* set = OpenSet(env);
   if (!set) return;
-  int n16 = 0, eq16 = 0, n14 = 0, eq14 = 0, n4 = 0, eq4 = 0;  // 16 = the 19 oracle_040 suits, 4 = the R34E suit
+  enum { kO40, kE, kN, kR34 };
+  int n[4] = {0, 0, 0, 0}, eq[4] = {0, 0, 0, 0};
+  static const char* const kName[4] = {"oracle_040", "R34E", "R34N", "R34"};
   for (const SuitRecipe& s : Suits()) {
     if (!OnlyAllows(s)) continue;
     const std::string stem = Stem(s);
-    const bool r16 = InList(kT1Only, s.design) || InList(kHitomiW, s.design) || InList(kKokoroE1, s.design);
-    const bool r4 = InList(kERef, s.design);
-    const char* dir = r16 ? o40 : (r4 ? eref : t1r);
-    const auto& sums = r16 ? s40 : (r4 ? se : s34);
-    const char* rname = r16 ? "oracle_040" : (r4 ? "R34E" : "R34");
+    const int src = (InList(kT1Only, s.design) || InList(kHitomiW, s.design) || InList(kKokoroE1, s.design) ||
+                     InList(kNeck4, s.design))
+                        ? kO40
+                        : (InList(kERef, s.design) ? kE : (InList(kNRef, s.design) ? kN : kR34));
+    const char* dir = src == kO40 ? o40 : (src == kE ? eref : (src == kN ? nref : t1r));
+    const auto& sums = src == kO40 ? s40 : (src == kE ? se : (src == kN ? sn : s34));
+    const char* rname = kName[src];
     const GirlRecipe* girl = FindGirl(s.girl);
     CKF(girl != nullptr, "%s: no girl", stem.c_str());
     if (!girl) continue;
@@ -3344,7 +3392,7 @@ static void TestOracle040E1() {
       CKF(false, "%s: ReadSuitInputs: %s", stem.c_str(), e.what());
       continue;
     }
-    (r16 ? n16 : (r4 ? n4 : n14)) += 1;
+    n[src] += 1;
     ConvertFailure f;
     const auto x = ConvertSuit(s, *girl, in, Level::kX040, nullptr, nullptr, &f);
     CKF(x.has_value(), "%s: x040 converted (%s: %s)", stem.c_str(), f.stage.c_str(), f.what.c_str());
@@ -3356,24 +3404,28 @@ static void TestOracle040E1() {
       const bool ok = r != sums.end() && r->second == sha;
       const std::string note = ok ? "" : MismatchNote(dir, sums, name, *b);
       CKF(ok, "%s equals %s (%s)", name.c_str(), rname, note.c_str());
-      if (r16 || r4) std::printf("  %s %s: %s\n", rname, name.c_str(), ok ? "equal" : note.c_str());  // past the FAIL cap
+      if (src != kR34) std::printf("  %s %s: %s\n", rname, name.c_str(), ok ? "equal" : note.c_str());  // past the FAIL cap
       all = all && ok;
     }
-    (r16 ? eq16 : (r4 ? eq4 : eq14)) += all;
+    eq[src] += all;
   }
-  std::printf("%s: %d/%d suits equal oracle_040 (12 T1-only + 4 Hitomi W + 3 Kokoro E1); %d/%d suit equals R34E "
-              "(vco_cs_i); %d/%d other suits equal R34 (both files each)\n",
-              group, eq16, n16, eq4, n4, eq14, n14);
-  const int c[6] = {eq16, n16, eq4, n4, eq14, n14};
-  for (int i = 0; i < 6; ++i) g_e1_counts[i] = c[i];
-  if (!Env("DOA4_SUITCONV_ONLY")) CK(n16 == 19 && eq16 == 19 && n4 == 1 && eq4 == 1 && n14 == 14 && eq14 == 14);
+  std::printf("%s: %d/%d suits equal oracle_040 (12 T1-only + 4 Hitomi W + 3 Kokoro E1 + 4 neck); %d/%d suit equals R34E "
+              "(vco_cs_i); %d/%d suits equal R34N (vks_cs_a, vks_hn_i, vay_cs_b); %d/%d other suits equal R34 (both files "
+              "each)\n",
+              group, eq[kO40], n[kO40], eq[kE], n[kE], eq[kN], n[kN], eq[kR34], n[kR34]);
+  const int c[8] = {eq[kO40], n[kO40], eq[kE], n[kE], eq[kN], n[kN], eq[kR34], n[kR34]};
+  for (int i = 0; i < 8; ++i) g_e1_counts[i] = c[i];
+  if (!Env("DOA4_SUITCONV_ONLY"))
+    CK(n[kO40] == 23 && eq[kO40] == 23 && n[kE] == 1 && eq[kE] == 1 && n[kN] == 3 && eq[kN] == 3 && n[kR34] == 7 &&
+       eq[kR34] == 7);
 }
 
-// The references after X040 Task 5 in one line (audit item 4): oracle040_e1's three sources and w2_bone_sets. A group that
-// did not run prints -1/-1 (it was skipped: see its SKIPPED line).
+// The references after X040 Task 6 in one line (audit items 4, 5): oracle040_e1's four sources and w2_bone_sets. A group
+// that did not run prints -1/-1 (it was skipped: see its SKIPPED line).
 static void PrintX040References() {
-  std::printf("x040 references: %d/%d oracle_040, %d/%d R34E, %d/%d R34, w2_bone_sets %d/%d\n", g_e1_counts[0],
-              g_e1_counts[1], g_e1_counts[2], g_e1_counts[3], g_e1_counts[4], g_e1_counts[5], g_w2_counts[0], g_w2_counts[1]);
+  std::printf("x040 references: %d/%d oracle_040, %d/%d R34E, %d/%d R34N, %d/%d R34, w2_bone_sets %d/%d\n", g_e1_counts[0],
+              g_e1_counts[1], g_e1_counts[2], g_e1_counts[3], g_e1_counts[4], g_e1_counts[5], g_e1_counts[6],
+              g_e1_counts[7], g_w2_counts[0], g_w2_counts[1]);
 }
 
 // X040 Task 3 (audit item 1): a T1 refusal fails the suit at stage "t1" with the refusal's reason, through the real
