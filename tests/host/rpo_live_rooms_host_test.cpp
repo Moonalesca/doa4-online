@@ -34,6 +34,7 @@
 #include <future>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -1653,6 +1654,79 @@ static void RoomStartedHookOnce() {
   g_hook_kept.clear();  // a timed-out read finishes once the mutex is free
 }
 
+// Release plan 3, item 6 (RoomPings): this copy's ping to each OTHER member of the current room, in MEMBERS order. The
+// carrier's values come through SetPingsForTest. Each row names the wrong version it excludes.
+static void RoomPingsRows() {
+  using Got = std::vector<live::RoomPing>;
+  FakeServer fake({});
+  CHECK(fake.Start());
+  std::map<uint32_t, uint32_t> value;
+  std::mutex value_mu;
+  const auto seam = [&](std::map<uint32_t, uint32_t> v, std::optional<uint32_t> server) {
+    std::lock_guard<std::mutex> l(value_mu);
+    value = std::move(v);
+    live::SetPingsForTest(
+        [&](uint32_t n) -> std::optional<uint32_t> {
+          std::lock_guard<std::mutex> l2(value_mu);
+          const auto it = value.find(n);
+          return it == value.end() ? std::nullopt : std::optional<uint32_t>(it->second);
+        },
+        [server]() { return server; });
+  };
+  CHECK(live::RoomPings().empty());  // (d) before any start
+  CHECK(StartOnline(fake));
+  seam({{kHostNumber, 92}}, 40);
+  // (d) a create whose MEMBERS have not arrived: a sid, no members
+  At(1000);
+  const live::CreateCall pending =
+      live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x5151, 0x77);
+  CHECK(pending.ticket != 0 && live::CurrentSid() != 0);
+  CHECK(live::RoomPings().empty());
+  CHECK(WaitUntil([&] { return live::Ready(pending.ticket); }, 500));
+  CHECK(live::FinishGameCreate(pending.ticket) == 0 && live::Hosting());
+  const uint64_t sid = pending.sid;
+  const auto push = [&](std::vector<wire::Member> members, size_t want) {
+    wire::Members ms;
+    ms.sid = live::SidBytes(sid);
+    ms.token = Tok77();
+    ms.members = std::move(members);
+    fake.PushMembers(ms);
+    CHECK(WaitUntil([&] {
+      Frame(1001);
+      const auto m = live::CurrentMembers();
+      return m && m->members.size() == want;
+    }, 500));
+  };
+  push({M(0x010203, "ME", 1), M(kHostNumber, "JOINER", 0)}, 2);
+  // (a) the other member, our own number left out, with the carrier's median
+  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", 92u}}));
+  {  // (g) no log line per call: 20 calls give fewer than 20 lines (other threads may log a line or two meanwhile)
+    g_log.Take();
+    for (int n = 0; n < 20; ++n) live::RoomPings();
+    CHECK(g_log.Take().size() < 20);
+  }
+  // (b) a member with no value yet: no number
+  seam({}, 40);
+  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", std::nullopt}}));
+  // (f) only the server's round trip known: no sum (PingFor's kServerSum), so no ping
+  seam({}, 40);
+  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", std::nullopt}}));
+  // (e) the cap
+  seam({{kHostNumber, 100000}}, std::nullopt);
+  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", live::kMaxPingMs}}));
+  // (c) our own number in the MIDDLE, B above A: the MEMBERS order, never a sort, never "skip the first"
+  seam({{0x0A0B0E, 50}, {0x0A0B0D, 60}}, std::nullopt);
+  push({M(0x0A0B0E, "BEE", 0), M(0x010203, "ME", 1), M(0x0A0B0D, "AYE", 0)}, 3);
+  CHECK(live::RoomPings() == (Got{{0x0A0B0E, "BEE", 50u}, {0x0A0B0D, "AYE", 60u}}));
+  push({M(0x010203, "ME", 1), M(0x0A0B0D, "AYE", 0)}, 2);  // B left: its entry is gone
+  CHECK(live::RoomPings() == (Got{{0x0A0B0D, "AYE", 60u}}));
+  // (d) the room ended (the host's delete): nothing, whatever the seam says
+  live::Report(*live::ReportTypeFor(0x000B0011), sid);
+  CHECK(live::CurrentSid() == 0 && live::RoomPings().empty());
+  live::SetPingsForTest({}, {});
+  live::ResetForTest();
+}
+
 int main() {
   InitialValues();
   Pure();
@@ -1699,6 +1773,7 @@ int main() {
   Offline();
   OwnXuid();
   RoomStartedHookOnce();  // release plan Task 3
+  RoomPingsRows();  // release plan 3, item 6
 
   live::SetRoomStartedHook({});
   live::SetClockForTest({});

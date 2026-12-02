@@ -376,6 +376,19 @@ net::CarrierPort& GamePort();
 
 // The latest MEMBERS of the current sid (names sanitised), for Task 15; no value with none.
 std::optional<wire::Members> CurrentMembers();
+// Release plan 3, item 6 (the Online tab's ping lines): this copy's ping to each OTHER member of the current room, in the
+// MEMBERS order, our own Number() left out; empty with no MEMBERS (no room, or a create/join still pending). `ms` is the
+// carrier's median round trip on the path in use (Carrier::PingMs; none until 3 answers), capped at kMaxPingMs; no
+// server-sum fall-back (PingFor's kServerSum): a member with no median has no ping. With a ping seam set
+// (SetPingsForTest) the carrier is not read. Any thread (the UI thread once per drawn frame): it writes no log line,
+// takes the rooms mutex (CurrentMembers), then the seam's, then the carrier's, each released before the next.
+struct RoomPing {
+  uint32_t number = 0;
+  std::string name;  // sanitised (MEMBERS)
+  std::optional<uint32_t> ms;
+  bool operator==(const RoomPing&) const = default;
+};
+std::vector<RoomPing> RoomPings();
 struct ListedRoom {
   uint32_t host_number = 0;
   uint16_t host_rtt_ms = 0;
