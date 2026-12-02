@@ -1708,8 +1708,8 @@ static void RoomPingsRows() {
   // (b) a member with no value yet: no number
   seam({}, 40);
   CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", std::nullopt}}));
-  // (f) only the server's round trip known: no sum (PingFor's kServerSum), so no ping
-  seam({}, 40);
+  // (f) the seam holds only the server's round trip: no sum (PingFor's kServerSum), and no read of the carrier either
+  live::SetPingsForTest({}, [] { return std::optional<uint32_t>(40); });
   CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", std::nullopt}}));
   // (e) the cap
   seam({{kHostNumber, 100000}}, std::nullopt);
@@ -1723,6 +1723,41 @@ static void RoomPingsRows() {
   // (d) the room ended (the host's delete): nothing, whatever the seam says
   live::Report(*live::ReportTypeFor(0x000B0011), sid);
   CHECK(live::CurrentSid() == 0 && live::RoomPings().empty());
+  live::SetPingsForTest({}, {});
+  live::ResetForTest();
+}
+
+// Review I1 (final review): the real carrier, no seam. The fake server echoes the relay probes like the member would: no
+// ping until 3 answers came back, then the median (a number, never 0 for "none").
+static void RoomPingsCarrier() {
+  live::SetPingsForTest({}, {});
+  FakeServer::Options o;
+  o.echo_relay_probes = true;
+  FakeServer fake(o);
+  CHECK(fake.Start());
+  CHECK(StartOnline(fake));
+  HostWithJoiner(fake, 1000);
+  {
+    const std::vector<live::RoomPing> first = live::RoomPings();
+    CHECK(first.size() == 1 && first[0].number == kHostNumber && !first[0].ms.has_value());
+  }
+  std::vector<live::RoomPing> got;
+  bool have = false;
+  for (int i = 0; i < 20 && !have; ++i) {
+    have = WaitUntil([&] {
+      Frame(1002);
+      got = live::RoomPings();
+      return got.size() == 1 && got[0].ms.has_value();
+    }, 250);
+  }
+  CHECK(have);
+  CHECK(have && got[0].name == "JOINER" && *got[0].ms < 1000);
+  // with a seam set (only the server's value) the carrier is not read, though it holds a median here
+  live::SetPingsForTest({}, [] { return std::optional<uint32_t>(40); });
+  {
+    const std::vector<live::RoomPing> seamed = live::RoomPings();
+    CHECK(seamed.size() == 1 && !seamed[0].ms.has_value());
+  }
   live::SetPingsForTest({}, {});
   live::ResetForTest();
 }
@@ -1774,6 +1809,7 @@ int main() {
   OwnXuid();
   RoomStartedHookOnce();  // release plan Task 3
   RoomPingsRows();  // release plan 3, item 6
+  RoomPingsCarrier();
 
   live::SetRoomStartedHook({});
   live::SetClockForTest({});
