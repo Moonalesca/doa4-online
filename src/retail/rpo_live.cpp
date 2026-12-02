@@ -155,6 +155,10 @@ Process& P() {
   return *p;
 }
 
+// Match-wait Task 5 (D6): K, the repeats packed with each input, as SetMatchRepeats last stored it (the cvar
+// rpo_match_repeats, passed by rpo_match_hooks.cpp every frame); 4 until then (the carrier's own default)
+std::atomic<int> g_match_repeats{4};
+
 }  // namespace
 
 // ---- pure ----
@@ -423,6 +427,11 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
       c.udp_ticket = p.client->udp_ticket();
       c.allow_private = sw.rpo_allow_private;
       c.block_direct = sw.rpo_block_direct;  // Phase 6, Task 24b (F10): DOA4_RPO_BLOCK_DIRECT drops every DIRECT
+      // Match-wait Task 5 (P5-1, D6): the network simulator's test switch (empty in the release build: rp_switch never
+      // reads it there), and K read through SetMatchRepeats' atomic at every send
+      c.sim = sw.rpo_sim;
+      c.sim_seed = sw.rpo_sim_seed;
+      c.repeats = [] { return g_match_repeats.load(std::memory_order_relaxed); };
       if (!p.carrier) p.carrier = new Carrier;
       p.carrier->Start(c, log);
     }
@@ -1416,6 +1425,15 @@ uint64_t CurrentSid() {
   Rooms& r = RM();
   std::lock_guard<std::mutex> l(r.mu);
   return r.sid;
+}
+
+// Match-wait Task 5 (rpo_live.h)
+Carrier* MatchCarrier() { return TheCarrier(); }
+
+bool InRoom() { return Online() && CurrentSid() != 0 && MatchCarrier() != nullptr; }
+
+void SetMatchRepeats(int k) {
+  g_match_repeats.store(k < 0 ? 0 : k > 4 ? 4 : k, std::memory_order_relaxed);
 }
 
 bool Hosting() {

@@ -150,7 +150,51 @@ bool KeyText(std::string_view v, std::array<uint8_t, 32>* key) {
 constexpr const char* kProofVariables[] = {"DOA4_RP_INDEX", "DOA4_RP_NAME",  "DOA4_RP_DIR",     "DOA4_RP_PING",
                                            "DOA4_RP_POKE",  "DOA4_RP_STATS", "DOA4_RP_ANSWERS", "DOA4_RP_DIAG"};
 
-void ParseOnline(const std::function<std::string(const char*)>& env, Switch& s, std::vector<std::string>& problems) {
+// Task 5: DOA4_RPO_SIM's shape, the rule of np_transport.cpp's sim::Parse (three unsigned decimal fields of 1 to 5
+// digits joined by commas; delay and jitter at most 10000, loss at most 100), written here because this file is linked
+// without np_transport.cpp (run_rp_switch_test.bat, run_rp_hash_test.bat).
+bool SimText(std::string_view text) {
+  uint32_t v[3] = {0, 0, 0};
+  size_t field = 0, digits = 0;
+  for (size_t i = 0; i <= text.size(); ++i) {
+    if (i == text.size() || text[i] == ',') {
+      if (digits == 0 || field >= 3) return false;
+      ++field;
+      digits = 0;
+      continue;
+    }
+    const char c = text[i];
+    if (c < '0' || c > '9' || field >= 3 || ++digits > 5) return false;
+    v[field] = v[field] * 10 + uint32_t(c - '0');
+  }
+  return field == 3 && v[0] <= 10000 && v[1] <= 10000 && v[2] <= 100;
+}
+
+}  // namespace
+
+// Moved out of the anonymous namespace (Task 5, F2: declared in rp_switch.h for the host test); its helpers above stay
+// in the anonymous namespace.
+void ParseOnline(const std::function<std::string(const char*)>& env, Switch& s, std::vector<std::string>& problems,
+                 bool allow_sim) {
+  // Task 5 (MW-13): the network simulator, a test switch; with allow_sim false (the release build) neither variable is
+  // asked for, so neither is listed or refused
+  if (allow_sim) {
+    if (const std::string v = env("DOA4_RPO_SIM"); !v.empty()) {
+      if (SimText(v)) {
+        s.rpo_sim = v;
+      } else {
+        problems.push_back("DOA4_RPO_SIM=" + Printable(v) +
+                           " is not delay_ms,jitter_ms,loss_pct (delay and jitter 0-10000, loss 0-100)");
+      }
+    }
+    if (const std::string v = env("DOA4_RPO_SIM_SEED"); !v.empty()) {
+      if (const std::optional<uint32_t> n = Number(v)) {
+        s.rpo_sim_seed = *n;
+      } else {
+        problems.push_back("DOA4_RPO_SIM_SEED=" + Printable(v) + " is not a number (0-999999999)");
+      }
+    }
+  }
   for (const char* name : kProofVariables) {
     if (!env(name).empty()) s.ignored.push_back(name);
   }
@@ -202,6 +246,8 @@ void ParseOnline(const std::function<std::string(const char*)>& env, Switch& s, 
     }
   }
 }
+
+namespace {
 
 // The answers file's bytes, or std::nullopt when it cannot be read (not a path, missing, a folder, a read error).
 std::optional<std::string> ReadFile(const std::string& file) {
@@ -267,7 +313,13 @@ Switch Parse(const std::function<std::string(const char*)>& env) {
 #endif
   }
 
-  if (s.mode == Mode::kOnline) ParseOnline(env, s, problems);  // the proof's variables below are not read
+  // Task 5 (MW-13): the network simulator's test switch is never read in the release build
+#ifdef DOA4_RPO_RELEASE
+  constexpr bool kAllowSim = false;
+#else
+  constexpr bool kAllowSim = true;
+#endif
+  if (s.mode == Mode::kOnline) ParseOnline(env, s, problems, kAllowSim);  // the proof's variables below are not read
 
   if (s.mode == Mode::kLog || s.mode == Mode::kOn) {
     const std::string diag = env("DOA4_RP_DIAG");

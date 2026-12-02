@@ -229,4 +229,151 @@ std::string MeterLine(const MeterSecond& m, int delay, Scope scope) {
   return s;
 }
 
+// ---- Task 5 (see rpo_match.h for the rules) ----
+
+namespace {
+
+uint32_t At32(const uint8_t* p, uint32_t at) {
+  return (uint32_t(p[at]) << 24) | (uint32_t(p[at + 1]) << 16) | (uint32_t(p[at + 2]) << 8) | uint32_t(p[at + 3]);
+}
+
+uint64_t At64(const uint8_t* p, uint32_t at) { return (uint64_t(At32(p, at)) << 32) | At32(p, at + 4); }
+
+uint32_t IdsRead(uint32_t members) { return members < kNmMaxIds ? members : kNmMaxIds; }
+
+}  // namespace
+
+NetmatchView ReadNetmatch(const uint8_t* netmatch) {
+  NetmatchView v;
+  v.state = At32(netmatch, kNmState);
+  v.members = At32(netmatch, kNmMembers);
+  v.match_id = At64(netmatch, kNmMatchId);
+  const uint32_t n = IdsRead(v.members);
+  for (uint32_t i = 0; i < n; ++i) v.ids[i] = At64(netmatch, kNmIds + 8 * i);
+  v.tick = At32(netmatch, kNmTick);
+  for (uint32_t k = 0; k < 32; ++k) v.bits[k] = netmatch[kNmBits + k];
+  v.stall = At32(netmatch, kNmStall);
+  v.end_armed = At32(netmatch, kNmEndArmed);
+  v.delay = At32(netmatch, kNmDelay);
+  return v;
+}
+
+LocalMember FindLocal(const NetmatchView& v, uint64_t local_id) {
+  if (local_id == 0) return {};
+  const uint32_t n = IdsRead(v.members);
+  for (uint32_t i = 0; i < n; ++i) {
+    if (v.ids[i] == local_id) return {true, i};
+  }
+  return {};
+}
+
+std::optional<uint32_t> LocalIdAt(uint32_t p) {
+  if (p == 0 || p > 0xFFFFFFFFu - 4343) return std::nullopt;  // the 8 bytes at p + 4336 end at or below 2^32
+  return p + kLocalIdOffset;
+}
+
+WaitInputs ReadWaitInputs(const NetmatchView& v, uint64_t local_id, bool online_room, bool in_scope, int cap_ms,
+                          const std::function<bool(uint64_t sender, uint32_t frame)>& has_input) {
+  WaitInputs w;
+  w.online_room = online_room;
+  w.in_scope = in_scope;
+  w.state = v.state;
+  w.members = v.members;
+  w.end_armed = v.end_armed;
+  w.cap_ms = cap_ms;
+  const LocalMember me = FindLocal(v, local_id);
+  w.local_is_member = me.is_member;
+  if (!me.is_member) return w;  // others_ready stays false
+  const uint32_t t = v.tick + 1;  // the next lockstep tick (wraps)
+  const uint8_t bits = v.bits[t & 31];
+  const uint32_t n = IdsRead(v.members);
+  bool ready = true;
+  for (uint32_t i = 0; i < n && ready; ++i) {
+    if (i == me.index) continue;
+    if (bits & (1u << i)) continue;  // the game already holds member i's input for T
+    ready = has_input(v.ids[i], t);
+  }
+  w.others_ready = ready;
+  return w;
+}
+
+WaitResult WaitForOthers(int cap_ms, const std::function<int64_t()>& now_us, const std::function<bool()>& others_ready,
+                         const std::function<bool(int64_t remaining_us)>& wait) {
+  WaitResult r;
+  if (cap_ms <= 0) return r;
+  const int64_t entry = now_us();
+  const int64_t deadline = entry + int64_t(cap_ms) * 1000;  // once: a wait that returns early never moves it
+  while (true) {
+    if (others_ready()) break;  // checked first: ready at the deadline is not a capped wait
+    const int64_t remaining = deadline - now_us();
+    if (remaining <= 0) {
+      r.hit_cap = true;
+      break;
+    }
+    wait(remaining);  // its result is only a hint (ruling P4-3): the loop re-checks either way
+  }
+  const int64_t waited = now_us() - entry;
+  r.waited_us = waited <= 0 ? 0 : waited >= int64_t(UINT32_MAX) ? UINT32_MAX : uint32_t(waited);
+  return r;
+}
+
+void ScopeLatch::OnStep(bool fight) {
+  ran_ = true;
+  if (fight) fight_ = true;
+}
+
+bool ScopeLatch::TakeForFrame(int scope_cvar) {
+  const bool in = ran_ && (scope_cvar >= 1 || fight_);
+  last_fight_ = fight_;
+  ran_ = false;
+  fight_ = false;
+  return in;
+}
+
+bool ScopeLatch::LastTakeWasFight() const { return last_fight_; }
+
+std::string RoleLine(LocalMember me, uint32_t members, bool xuid_match) {
+  std::string s = "match-wait role ";
+  s += me.is_member ? "member=" + std::to_string(me.index) + " of " : std::string("watcher of ");
+  s += std::to_string(members);
+  s += xuid_match ? " xuid_match=1" : " xuid_match=0";
+  return s;
+}
+
+std::string GaveUpLine(uint32_t tick) {
+  return "match-wait gave up after " + std::to_string(kGiveUpAfter) + " capped, tick " + std::to_string(tick);
+}
+
+uint32_t StepTickDelta(uint64_t id_before, uint64_t id_after, uint32_t tick_before, uint32_t tick_after) {
+  if (id_before != id_after || tick_after < tick_before) return 0;
+  return tick_after - tick_before;
+}
+
+int ClampMatchWaitMs(int v) { return v < 0 ? 0 : v > 16 ? 16 : v; }
+int ClampMatchRepeats(int v) { return v < 0 ? 0 : v > 4 ? 4 : v; }
+int ClampMatchScope(int v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+
+bool MatchIdWatch::Changed(uint64_t id) {
+  if (has_ && id == last_) return false;
+  has_ = true;
+  last_ = id;
+  return true;
+}
+
+bool RoleOnce::Due(uint64_t match_id, uint32_t state) {
+  if (has_ && match_id == done_) return false;
+  if (state != 3) return false;
+  has_ = true;
+  done_ = match_id;
+  return true;
+}
+
+void MeterWindow::Start(int64_t now_us) { start_ = now_us; }
+
+bool MeterWindow::Due(int64_t now_us) {
+  if (now_us - start_ < kMeterPeriodUs) return false;
+  start_ = now_us;
+  return true;
+}
+
 }  // namespace doa4::rpo::match

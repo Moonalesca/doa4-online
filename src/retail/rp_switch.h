@@ -39,6 +39,8 @@
 //                         key means "no key").
 //   DOA4_RPO_UDP_PORT     1024 to 65535 (default 7240): the carrier's UDP port (Task 13 on).
 //   DOA4_RPO_ALLOW_PRIVATE, DOA4_RPO_BLOCK_DIRECT   unset or 1 (Tasks 13 on).
+//   DOA4_RPO_SIM, DOA4_RPO_SIM_SEED   match-wait Task 5: the room carrier's network simulator ("delay_ms,jitter_ms,
+//                         loss_pct"; a seed 0 to 999999999); never read in the release build (DOA4_RPO_RELEASE).
 // `off` is kOff in every build. In a build with the DOA4_RPO_TEST_BUILD or the DOA4_RPO_RELEASE define an unset
 // DOA4_RP is `online` (plan D22; release plan Task 1); in the default build (neither) an unset DOA4_RP is kOff.
 //
@@ -97,6 +99,11 @@ struct Switch {
   uint16_t rpo_udp_port = 7240;          // DOA4_RPO_UDP_PORT
   bool rpo_allow_private = false;        // DOA4_RPO_ALLOW_PRIVATE=1
   bool rpo_block_direct = false;         // DOA4_RPO_BLOCK_DIRECT=1
+  // Match-wait plan Task 5 (rulings MW-13, P5-1): the room carrier's network simulator, a test switch read only where
+  // ParseOnline's allow_sim is true (never in the release build): DOA4_RPO_SIM "delay_ms,jitter_ms,loss_pct" (empty =
+  // none) and DOA4_RPO_SIM_SEED 0-999999999 (default 1, the carrier's own).
+  std::string rpo_sim;
+  uint32_t rpo_sim_seed = 1;
   std::vector<std::string> ignored;      // the proof's variables set beside `online` (not read), in a fixed order
   std::string problem;                   // empty when valid
 };
@@ -104,6 +111,11 @@ struct Switch {
 // `env` returns a variable's value, or "" when it is unset (an empty value counts as unset). Never throws on a value:
 // a DOA4_RP_DIR that cannot be turned into a path (bytes that are not UTF-8) is refused like any other bad value.
 Switch Parse(const std::function<std::string(const char*)>& env);
+
+// Parse's kOnline part (declared for the host test): the DOA4_RPO_* variables into `s`, a problem line each into
+// `problems`. With allow_sim false, `env` is never called for DOA4_RPO_SIM or DOA4_RPO_SIM_SEED; Parse passes false
+// in the release build (DOA4_RPO_RELEASE) and true otherwise.
+void ParseOnline(const std::function<std::string(const char*)>& env, Switch& s, std::vector<std::string>& problems, bool allow_sim);
 
 // A value as a problem text shows it: printable ASCII as it is, every other byte as \xHH (so a log line is ASCII).
 std::string Printable(std::string_view value);

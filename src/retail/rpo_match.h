@@ -21,6 +21,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -186,5 +187,126 @@ enum class Scope { kFight, kSelect };  // printed as "fight" / "select"
 // "match-meter scope=fight delay=4 ticks=60 frames=60 stalls=0 waits=2 wait_us=3100 wait_max_us=2000 capped=0 late=0
 //  rep_used=1 bundles_bad=0 gave_up=0"
 std::string MeterLine(const MeterSecond& m, int delay, Scope scope);
+
+// ---- Task 5: the pure parts of the frame-top wait (rpo_match_hooks.cpp wires them to the game) ----
+//
+// The netmatch block (guest 0x830C1CB0, rp_hash.h kNetmatch) as the game's match step sub_8242F6E0 uses it (checked
+// against its generated code, generated/default/dead_or_alive_4_recomp.11.cpp:18640-19145: `stw r11,14524(r31)`,
+// `lwz r11,14528(r31)`, `lwz r10,14612(r31)`, `addi r8,r31,14548`). Offsets from the block's start; every field is
+// big-endian, u32 unless noted.
+inline constexpr uint32_t kNmState = 0;         // 3 = the match runs
+inline constexpr uint32_t kNmMembers = 4;       // raw: the game's own count, not clamped
+inline constexpr uint32_t kNmMatchId = 8;       // u64
+inline constexpr uint32_t kNmIds = 24;          // u64 per member: ids[i] at +24 + 8*i
+inline constexpr uint32_t kNmTick = 64;         // the lockstep tick counter
+inline constexpr uint32_t kNmStall = 14524;     // 1 = the step stalled this call (the other input was missing)
+inline constexpr uint32_t kNmEndArmed = 14528;  // non-zero: the match end is armed
+inline constexpr uint32_t kNmBits = 14548;      // 32 bytes: bits[T & 31] bit (1 << i) = member i's input for T is in
+inline constexpr uint32_t kNmDelay = 14612;     // the match's input delay
+inline constexpr size_t kNetmatchReadSize = 14616;  // the highest byte read is +14615
+inline constexpr uint32_t kNmMaxIds = 4;            // ids read: at most 4 (ruling P5-2), whatever `members` says
+
+struct NetmatchView {  // a plain copy of the fields above, big-endian decoded
+  uint32_t state = 0, members = 0;
+  uint64_t match_id = 0, ids[kNmMaxIds] = {};  // ids beyond min(members, 4) stay 0
+  uint32_t tick = 0;
+  uint8_t bits[32] = {};
+  uint32_t stall = 0, end_armed = 0, delay = 0;
+};
+// `netmatch` points at the block's first byte and holds at least kNetmatchReadSize bytes.
+NetmatchView ReadNetmatch(const uint8_t* netmatch);
+
+// The local fighter's place in the view: the first i < min(members, 4) with ids[i] == local_id. A local_id of 0 is never
+// a member (0 = "no local id").
+struct LocalMember {
+  bool is_member = false;
+  uint32_t index = 0;
+};
+LocalMember FindLocal(const NetmatchView& v, uint64_t local_id);
+
+// The local id, ruling MW-21: as the game's getter sub_8244B318 reads it: p = the BE u32 at guest kLocalIdPointer;
+// p == 0: no local id; else the BE u64 at guest p + kLocalIdOffset. LocalIdAt(p) is that u64's guest address, or nullopt
+// when p == 0 or the 8 bytes would end past 2^32 (p > 0xFFFFFFFF - 4343).
+inline constexpr uint32_t kLocalIdPointer = 0x82E6EC10;
+inline constexpr uint32_t kLocalIdOffset = 4336;
+std::optional<uint32_t> LocalIdAt(uint32_t p);
+
+// T = v.tick + 1 (u32, wraps). Copies state, members (raw), end_armed; online_room, in_scope and cap_ms come from the
+// arguments. local_is_member = FindLocal. others_ready: false when not a member; else true when for EVERY i <
+// min(members, 4) other than the local index, bit (1 << i) of v.bits[T & 31] is set OR has_input(v.ids[i], T); true
+// with no other member. has_input is asked only for members whose bit is clear (never for the local id).
+WaitInputs ReadWaitInputs(const NetmatchView& v, uint64_t local_id, bool online_room, bool in_scope, int cap_ms,
+                          const std::function<bool(uint64_t sender, uint32_t frame)>& has_input);
+
+// The wait loop (ruling P5-7). The deadline = now_us() at entry + cap_ms * 1000, computed ONCE. Loop: others_ready() ->
+// end, hit_cap false; else remaining = deadline - now_us(); remaining <= 0 -> end, hit_cap true; else wait(remaining)
+// and loop (its return value is only a hint: it never ends the loop). waited_us = now_us() at the end - entry, at least
+// 0. cap_ms <= 0: no wait, no call, hit_cap false, waited 0.
+struct WaitResult {
+  bool hit_cap = false;
+  uint32_t waited_us = 0;
+};
+WaitResult WaitForOthers(int cap_ms, const std::function<int64_t()>& now_us, const std::function<bool()>& others_ready,
+                         const std::function<bool(int64_t remaining_us)>& wait);
+
+// Whether this frame is in scope: the step ran since the last take and its caller is allowed. OnStep marks "ran" and,
+// when fight, "fight seen"; several steps in one frame OR together. TakeForFrame returns ran && (scope_cvar >= 1 ||
+// fight seen), remembers fight seen for LastTakeWasFight, then clears both. NOT thread-safe: the caller locks.
+class ScopeLatch {
+ public:
+  void OnStep(bool fight);
+  bool TakeForFrame(int scope_cvar);
+  bool LastTakeWasFight() const;
+
+ private:
+  bool ran_ = false, fight_ = false, last_fight_ = false;
+};
+
+// The log texts (rpo_match_hooks.cpp prefixes "[doa4][RPO] "):
+// "match-wait role member=<i> of <n> xuid_match=<0|1>" or "match-wait role watcher of <n> xuid_match=<0|1>".
+std::string RoleLine(LocalMember me, uint32_t members, bool xuid_match);
+// "match-wait gave up after 8 capped, tick <tick>" (the caller passes T = tick + 1).
+std::string GaveUpLine(uint32_t tick);
+
+// One step call's tick advance: 0 when the match id changed across the call or the tick went down, else the difference.
+uint32_t StepTickDelta(uint64_t id_before, uint64_t id_after, uint32_t tick_before, uint32_t tick_after);
+
+// The three cvars, clamped again where they are read (a range is not a promise about a value set before it existed).
+int ClampMatchWaitMs(int v);   // 0..16
+int ClampMatchRepeats(int v);  // 0..4
+int ClampMatchScope(int v);    // 0..1
+
+// True on the first call and whenever the id differs from the previous call's (0 is an ordinary id).
+class MatchIdWatch {
+ public:
+  bool Changed(uint64_t id);
+
+ private:
+  bool has_ = false;
+  uint64_t last_ = 0;
+};
+
+// True once per match id: on the first call with state == 3 for an id other than the one it was last true for (id 0 is
+// an ordinary id; the first such call ever is true).
+class RoleOnce {
+ public:
+  bool Due(uint64_t match_id, uint32_t state);
+
+ private:
+  bool has_ = false;
+  uint64_t done_ = 0;
+};
+
+// The meter's second: Due is true once each time kMeterPeriodUs have passed since Start or the last true, and then
+// restarts from now_us (a long gap gives one true, not one per second missed).
+inline constexpr int64_t kMeterPeriodUs = 1000000;
+class MeterWindow {
+ public:
+  void Start(int64_t now_us);
+  bool Due(int64_t now_us);
+
+ private:
+  int64_t start_ = 0;
+};
 
 }  // namespace doa4::rpo::match

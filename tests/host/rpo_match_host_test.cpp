@@ -19,12 +19,15 @@
 
 #include "../../src/retail/rpo_match.h"
 
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 static int g_checks = 0;
@@ -950,6 +953,546 @@ static void MeterLineSelectScope() {
         "wait_max_us=15999 capped=5 late=9 rep_used=11 bundles_bad=13 gave_up=2");
 }
 
+// ======== Task 5: the frame-top wait's pure parts ========
+//
+// The netmatch offsets below are literals from the game's step sub_8242F6E0 (generated/default/
+// dead_or_alive_4_recomp.11.cpp:18640-19145: `stw r11,14524(r31)`, `lwz r11,14528(r31)`, `lwz r10,14612(r31)`,
+// `addi r8,r31,14548`; +0, +4, +8, +24, +64 as the dispatch's D2 gives them), never rpo_match.h's constants, so a wrong
+// constant there is a FAIL here.
+
+static constexpr uint64_t kLocal = 0x0A0B0C0D0E0F1011ull;
+static constexpr uint64_t kOther = 0x5152535455565758ull;
+static constexpr uint64_t kThird = 0x6162636465666768ull;
+
+// A STRICT stand-in for Carrier::InputArrived (the table's Has for the view's match id): true only for a (sender, frame)
+// pair the test lists; every call is recorded. Seam: the has_input function ReadWaitInputs takes (the real one reads the
+// carrier's arrival table; that wiring is rpo_match_hooks.cpp's, compiled only by the game build).
+struct FakeArrivals {
+  std::vector<std::pair<uint64_t, uint32_t>> have, calls;
+  std::function<bool(uint64_t, uint32_t)> Fn() {
+    return [this](uint64_t sender, uint32_t frame) {
+      calls.emplace_back(sender, frame);
+      for (const auto& p : have) {
+        if (p.first == sender && p.second == frame) return true;
+      }
+      return false;
+    };
+  }
+  bool Asked(uint64_t sender) const {
+    for (const auto& c : calls) {
+      if (c.first == sender) return true;
+    }
+    return false;
+  }
+  bool OnlyFrame(uint32_t frame) const {  // every call asked this frame (true with no call)
+    for (const auto& c : calls) {
+      if (c.second != frame) return false;
+    }
+    return true;
+  }
+};
+
+// Two members, `first` at index 0 and `second` at index 1; state 3, tick 100, so T = 101 and the bits byte is
+// bits[101 & 31] = bits[5]; nothing arrived, no bit set.
+static mt::NetmatchView TwoMembers(uint64_t first = kLocal, uint64_t second = kOther) {
+  mt::NetmatchView v;
+  v.state = 3;
+  v.members = 2;
+  v.match_id = kMatch;
+  v.ids[0] = first;
+  v.ids[1] = second;
+  v.tick = 100;
+  return v;
+}
+
+static mt::WaitInputs Rwi(const mt::NetmatchView& v, uint64_t local, FakeArrivals& a) {
+  return mt::ReadWaitInputs(v, local, true, true, 16, a.Fn());
+}
+
+static void OtherMembersBitMeansReady() {
+  mt::NetmatchView v = TwoMembers();
+  v.bits[5] = 2;  // member 1's bit for T = 101
+  FakeArrivals a;
+  const mt::WaitInputs w = Rwi(v, kLocal, a);
+  CHECK(w.local_is_member && w.others_ready);
+  CHECK(a.calls.empty());  // a member whose bit is set is not asked
+}
+
+static void TableEntryMeansReady() {
+  mt::NetmatchView v = TwoMembers();
+  FakeArrivals a;
+  a.have = {{kOther, 101}};
+  const mt::WaitInputs w = Rwi(v, kLocal, a);
+  CHECK(w.local_is_member && w.others_ready);
+  CHECK(a.calls.size() == 1 && a.calls[0].first == kOther && a.calls[0].second == 101);
+  FakeArrivals near;  // the frames on either side of T are not T's input
+  near.have = {{kOther, 100}, {kOther, 102}, {kLocal, 101}};
+  CHECK(!Rwi(v, kLocal, near).others_ready);
+}
+
+static void NeitherMeansNotReady() {
+  mt::NetmatchView v = TwoMembers();
+  v.bits[5] = 1;                // the LOCAL member's own bit: says nothing about the other
+  v.bits[4] = v.bits[6] = 2;    // the other's bit in the neighbouring ticks' bytes
+  FakeArrivals a;
+  a.have = {{kOther, 100}, {kOther, 102}};
+  const mt::WaitInputs w = Rwi(v, kLocal, a);
+  CHECK(w.local_is_member && !w.others_ready);
+  CHECK(!a.Asked(kLocal) && a.Asked(kOther) && a.OnlyFrame(101));
+}
+
+static void LocalNotInTableIsWatcher() {
+  mt::NetmatchView v = TwoMembers(kOther, kThird);
+  v.ids[2] = kLocal;  // past the member count: not a member
+  v.bits[5] = 3;
+  FakeArrivals a;
+  a.have = {{kOther, 101}, {kThird, 101}};
+  const mt::WaitInputs w = Rwi(v, kLocal, a);
+  CHECK(!w.local_is_member && !w.others_ready);
+  CHECK(a.calls.empty());
+  CHECK(!mt::FindLocal(v, kLocal).is_member);
+}
+
+static void TickIsCounterPlusOne() {
+  mt::NetmatchView v = TwoMembers();
+  v.tick = 31;  // T = 32: bits[0]
+  v.bits[0] = 2;
+  FakeArrivals a;
+  CHECK(Rwi(v, kLocal, a).others_ready && a.calls.empty());
+  mt::NetmatchView t = TwoMembers();
+  t.tick = 31;
+  t.bits[31] = 2;  // the byte of tick 31 itself: not T's
+  FakeArrivals b;
+  b.have = {{kOther, 31}};
+  CHECK(!Rwi(t, kLocal, b).others_ready);
+  CHECK(b.calls.size() == 1 && b.OnlyFrame(32));
+  FakeArrivals c;
+  c.have = {{kOther, 32}};
+  CHECK(Rwi(t, kLocal, c).others_ready);
+}
+
+static void ThreeMembersReported() {
+  mt::NetmatchView v = TwoMembers();
+  v.members = 3;
+  v.ids[2] = kThird;
+  v.bits[5] = 2 | 4;
+  FakeArrivals a;
+  const mt::WaitInputs w = Rwi(v, kLocal, a);
+  CHECK(w.members == 3 && w.local_is_member && w.others_ready && !mt::ShouldWait(w));
+  v.bits[5] = 2;  // member 2 missing
+  CHECK(!Rwi(v, kLocal, a).others_ready);
+  v.members = 200;  // raw, not clamped
+  CHECK(Rwi(v, kLocal, a).members == 200);
+}
+
+static void BitOfMemberIndexNotOfPosition() {
+  mt::NetmatchView v = TwoMembers();  // local is member 0, the other member 1
+  v.bits[5] = 1;                      // bit 0 set, bit 1 clear
+  FakeArrivals a;
+  CHECK(!Rwi(v, kLocal, a).others_ready);
+  v.bits[5] = 2;
+  CHECK(Rwi(v, kLocal, a).others_ready);
+  mt::NetmatchView r = TwoMembers(kOther, kLocal);  // local is member 1, the other member 0
+  r.bits[5] = 2;
+  CHECK(!Rwi(r, kLocal, a).others_ready);
+  r.bits[5] = 1;
+  CHECK(Rwi(r, kLocal, a).others_ready);
+}
+
+static void TickWrapsToZero() {
+  mt::NetmatchView v = TwoMembers();
+  v.tick = 0xFFFFFFFFu;  // T = 0: bits[0]
+  v.bits[31] = 2;
+  FakeArrivals a;
+  a.have = {{kOther, 0xFFFFFFFFu}};
+  CHECK(!Rwi(v, kLocal, a).others_ready);
+  CHECK(a.calls.size() == 1 && a.OnlyFrame(0));
+  FakeArrivals b;
+  b.have = {{kOther, 0}};
+  CHECK(Rwi(v, kLocal, b).others_ready);
+  v.bits[0] = 2;
+  FakeArrivals c;
+  CHECK(Rwi(v, kLocal, c).others_ready && c.calls.empty());
+}
+
+static void AllOthersNeededNotAny() {
+  mt::NetmatchView v = TwoMembers(kOther, kLocal);  // local index 1
+  v.members = 3;
+  v.ids[2] = kThird;
+  v.bits[5] = 1;  // member 0's bit set, member 2's clear
+  FakeArrivals a;
+  const mt::WaitInputs w = Rwi(v, kLocal, a);
+  CHECK(w.local_is_member && !w.others_ready);
+  CHECK(a.Asked(kThird) && !a.Asked(kOther) && !a.Asked(kLocal) && a.OnlyFrame(101));
+  FakeArrivals b;
+  b.have = {{kThird, 101}};
+  CHECK(Rwi(v, kLocal, b).others_ready);
+}
+
+static void ZeroLocalIdIsNeverMember() {
+  mt::NetmatchView v = TwoMembers(kOther, 0);  // ids[1] == 0 inside the member range
+  v.bits[5] = 3;
+  FakeArrivals a;
+  const mt::WaitInputs w = Rwi(v, 0, a);
+  CHECK(!w.local_is_member && !w.others_ready);
+  CHECK(!mt::FindLocal(v, 0).is_member);
+}
+
+static void OneMemberIsReady() {  // no other member: ready (members <= 1)
+  mt::NetmatchView v = TwoMembers();
+  v.members = 1;
+  FakeArrivals a;
+  const mt::WaitInputs w = Rwi(v, kLocal, a);
+  CHECK(w.local_is_member && w.others_ready && a.calls.empty());
+}
+
+static void ReadWaitInputsCopiesFields() {
+  mt::NetmatchView v = TwoMembers();
+  v.state = 9;
+  v.end_armed = 0x55;
+  FakeArrivals a;
+  const mt::WaitInputs w = mt::ReadWaitInputs(v, kLocal, false, true, 7, a.Fn());
+  CHECK(!w.online_room && w.in_scope && w.cap_ms == 7 && w.state == 9 && w.members == 2 && w.end_armed == 0x55);
+  const mt::WaitInputs x = mt::ReadWaitInputs(v, kLocal, true, false, 3, a.Fn());
+  CHECK(x.online_room && !x.in_scope && x.cap_ms == 3);
+}
+
+static void FindLocalReadsAtMostFourIds() {
+  mt::NetmatchView v = TwoMembers(kOther, kThird);
+  v.members = 200;
+  v.ids[2] = kThird + 1;
+  v.ids[3] = kLocal;  // the last id read
+  const mt::LocalMember m = mt::FindLocal(v, kLocal);
+  CHECK(m.is_member && m.index == 3);
+  v.ids[3] = kThird + 2;
+  CHECK(!mt::FindLocal(v, kLocal).is_member);
+  v.members = 3;  // ids[3] is past the member count
+  v.ids[3] = kLocal;
+  CHECK(!mt::FindLocal(v, kLocal).is_member);
+  v.ids[1] = kLocal;  // the first match wins
+  v.ids[2] = kLocal;
+  const mt::LocalMember f = mt::FindLocal(v, kLocal);
+  CHECK(f.is_member && f.index == 1);
+}
+
+// D4: the member loop runs over min(members, 4): with a raw count of 200 and the three other members' bits set, ready
+// without asking the table (a loop past 4 would read past ids[3] and ask for a fifth "member"). Killer of the round-1
+// survivor `readwait_unclamped` (t5/mut5).
+static void ReadWaitInputsReadsAtMostFourIds() {
+  mt::NetmatchView v = TwoMembers();
+  v.members = 200;
+  v.ids[2] = kThird;
+  v.ids[3] = kThird + 1;
+  v.bits[5] = 2 | 4 | 8;
+  FakeArrivals a;
+  const mt::WaitInputs w = Rwi(v, kLocal, a);
+  CHECK(w.local_is_member && w.others_ready && a.calls.empty() && w.members == 200);
+}
+
+// ---- ReadNetmatch ----
+
+static void PutBE32(std::vector<uint8_t>& b, size_t at, uint32_t v) {
+  for (int i = 0; i < 4; ++i) b[at + i] = uint8_t(v >> (24 - 8 * i));
+}
+static void PutBE64(std::vector<uint8_t>& b, size_t at, uint64_t v) {
+  for (int i = 0; i < 8; ++i) b[at + i] = uint8_t(v >> (56 - 8 * i));
+}
+// 14616 bytes (the highest byte read is +14615), every byte a pattern value, so a field read from a wrong offset reads
+// the pattern, not the value written.
+static std::vector<uint8_t> NetmatchBuffer() {
+  std::vector<uint8_t> b(14616);
+  for (size_t i = 0; i < b.size(); ++i) b[i] = uint8_t(i * 131 + 7);
+  return b;
+}
+static uint64_t IdValue(int i) { return (uint64_t(0xA1A2A3A0u + i) << 32) | (0xB1B2B3B0u + i); }
+
+static void ReadNetmatchDecodesBigEndian() {
+  std::vector<uint8_t> b = NetmatchBuffer();
+  PutBE32(b, 0, 0x01020304u);
+  PutBE32(b, 4, 4);
+  PutBE64(b, 8, 0x8899AABB11223344ull);
+  for (int i = 0; i < 4; ++i) PutBE64(b, 24 + 8 * i, IdValue(i));
+  PutBE32(b, 64, 0xC1C2C3C4u);
+  PutBE32(b, 14524, 0xD1D2D3D4u);
+  PutBE32(b, 14528, 0xE1E2E3E4u);
+  for (int k = 0; k < 32; ++k) b[14548 + k] = uint8_t(0x40 + 3 * k);
+  PutBE32(b, 14612, 0xF1F2F3F4u);
+  const mt::NetmatchView v = mt::ReadNetmatch(b.data());
+  CHECK(v.state == 0x01020304u);
+  CHECK(v.members == 4);
+  CHECK(v.match_id == 0x8899AABB11223344ull);
+  for (int i = 0; i < 4; ++i) CHECK(v.ids[i] == IdValue(i));
+  CHECK(v.tick == 0xC1C2C3C4u);
+  CHECK(v.stall == 0xD1D2D3D4u);
+  CHECK(v.end_armed == 0xE1E2E3E4u);
+  bool bits_ok = true;
+  for (int k = 0; k < 32; ++k) bits_ok = bits_ok && v.bits[k] == uint8_t(0x40 + 3 * k);
+  CHECK(bits_ok);
+  CHECK(v.delay == 0xF1F2F3F4u);
+}
+
+static void ReadNetmatchReadsAtMostFourIds() {
+  std::vector<uint8_t> b = NetmatchBuffer();
+  PutBE32(b, 4, 200);
+  for (int i = 0; i < 4; ++i) PutBE64(b, 24 + 8 * i, IdValue(i));
+  constexpr uint64_t kSentinel = 0x5E5E5E5E5E5E5E5Eull;
+  PutBE64(b, 56, kSentinel);  // where a 5th id would be
+  const mt::NetmatchView v = mt::ReadNetmatch(b.data());
+  CHECK(v.members == 200);
+  bool ids_ok = true, no_sentinel = true;
+  for (int i = 0; i < 4; ++i) {
+    ids_ok = ids_ok && v.ids[i] == IdValue(i);
+    no_sentinel = no_sentinel && v.ids[i] != kSentinel;
+  }
+  CHECK(ids_ok);
+  CHECK(no_sentinel);
+  CHECK(v.tick == ((uint32_t(b[64]) << 24) | (uint32_t(b[65]) << 16) | (uint32_t(b[66]) << 8) | b[67]));
+  PutBE32(b, 4, 2);  // two members: ids[2], ids[3] are not read and stay 0
+  const mt::NetmatchView two = mt::ReadNetmatch(b.data());
+  CHECK(two.members == 2 && two.ids[0] == IdValue(0) && two.ids[1] == IdValue(1) && two.ids[2] == 0 && two.ids[3] == 0);
+}
+
+static void LocalIdAtBounds() {  // the 8 bytes at p + 4336 must end at or below 2^32 (F12)
+  CHECK(!mt::LocalIdAt(0).has_value());
+  CHECK(mt::LocalIdAt(1) == std::optional<uint32_t>(4337u));
+  CHECK(mt::LocalIdAt(0x80000000u) == std::optional<uint32_t>(0x800010F0u));
+  CHECK(mt::LocalIdAt(0xFFFFFFFFu - 4343) == std::optional<uint32_t>(0xFFFFFFF8u));  // the last accepted p
+  CHECK(!mt::LocalIdAt(0xFFFFFFFFu - 4342).has_value());                           // the first refused
+  CHECK(!mt::LocalIdAt(0xFFFFFFFFu).has_value());
+}
+
+// ---- WaitForOthers: a fake clock; the fake wait advances it by `step` ----
+
+struct FakeClock {
+  int64_t t = 5000;  // entry time (not 0: waited is "now - entry", not "now")
+  int64_t step = 0;
+  bool wait_returns = true;
+  int waits = 0;
+  bool runaway = false;  // the wait was called more than 1000 times: a FAIL, and the loop is stopped
+  std::function<bool()> ready = [] { return false; };
+  std::vector<int64_t> remaining;
+};
+static mt::WaitResult RunWait(FakeClock& c, int cap_ms) {
+  return mt::WaitForOthers(
+      cap_ms, [&c] { return c.t; }, [&c] { return c.runaway || c.ready(); },
+      [&c](int64_t rem) {
+        c.remaining.push_back(rem);
+        if (++c.waits > 1000) {
+          c.runaway = true;
+          return false;
+        }
+        c.t += c.step;
+        return c.wait_returns;
+      });
+}
+
+static void WaitEndsWhenReady() {
+  FakeClock c;
+  c.step = 3000;
+  c.ready = [&c] { return c.waits >= 2; };
+  const mt::WaitResult r = RunWait(c, 16);
+  CHECK(!c.runaway);
+  CHECK(!r.hit_cap && r.waited_us == 6000 && c.waits == 2);
+  CHECK(c.remaining.size() == 2 && c.remaining[0] == 16000 && c.remaining[1] == 13000);
+}
+
+static void WaitStopsAtCap() {
+  FakeClock c;
+  c.step = 3000;
+  const mt::WaitResult r = RunWait(c, 16);
+  CHECK(!c.runaway);
+  CHECK(r.hit_cap && r.waited_us >= 16000);
+  CHECK(c.waits == 6 && r.waited_us == 18000);  // 16000 / 3000 rounded up: the 6th wait passes the deadline
+}
+
+static void WaitDeadlineFixedAtStart() {
+  FakeClock c;
+  c.step = 100;
+  c.wait_returns = false;  // returns early each time, "nothing came" (a hint only)
+  const mt::WaitResult r = RunWait(c, 16);
+  CHECK(!c.runaway);
+  CHECK(r.hit_cap && r.waited_us == 16000 && c.waits == 160);
+}
+
+static void WaitReadyAtEntryNoWait() {
+  FakeClock c;
+  c.step = 3000;
+  c.ready = [] { return true; };
+  const mt::WaitResult r = RunWait(c, 16);
+  CHECK(!r.hit_cap && r.waited_us == 0 && c.waits == 0);
+}
+
+static void WaitCapZeroOrNegativeNoWait() {
+  for (int cap : {0, -1}) {
+    FakeClock c;
+    c.step = 3000;
+    const mt::WaitResult r = RunWait(c, cap);
+    CHECK(!r.hit_cap && r.waited_us == 0 && c.waits == 0);
+  }
+}
+
+static void WaitRemainingZeroIsCapped() {
+  FakeClock c;
+  c.step = 4000;  // the 4th wait lands exactly on the deadline
+  const mt::WaitResult r = RunWait(c, 16);
+  CHECK(!c.runaway);
+  CHECK(r.hit_cap && r.waited_us == 16000 && c.waits == 4);
+}
+
+static void WaitReadyAtDeadlineNotCapped() {
+  FakeClock c;
+  c.step = 4000;
+  c.ready = [&c] { return c.t >= 5000 + 16000; };  // ready on the check made exactly at the deadline
+  const mt::WaitResult r = RunWait(c, 16);
+  CHECK(!c.runaway);
+  CHECK(!r.hit_cap && r.waited_us == 16000 && c.waits == 4);
+}
+
+static void WaitedNeverNegative() {
+  FakeClock c;
+  c.step = -1000;  // a clock that went back
+  c.ready = [&c] { return c.waits >= 1; };
+  const mt::WaitResult r = RunWait(c, 16);
+  CHECK(!r.hit_cap && r.waited_us == 0 && c.waits == 1);
+}
+
+// ---- ScopeLatch ----
+
+static void StepNotCalledLastFrameIsOutOfScope() {
+  for (int scope : {0, 1}) {
+    mt::ScopeLatch l;
+    l.OnStep(true);
+    CHECK(l.TakeForFrame(scope));
+    CHECK(!l.TakeForFrame(scope));  // no step since: out of scope at either scope (scope 1 needs "ran" too)
+  }
+  mt::ScopeLatch never;
+  CHECK(!never.TakeForFrame(1) && !never.TakeForFrame(0));
+}
+
+static void SelectCallerOutOfScopeAtZero() {
+  mt::ScopeLatch l;
+  l.OnStep(false);
+  CHECK(!l.TakeForFrame(0));
+  CHECK(!l.LastTakeWasFight());
+}
+
+static void SelectCallerInScopeAtOne() {
+  mt::ScopeLatch l;
+  l.OnStep(false);
+  CHECK(l.TakeForFrame(1));
+  CHECK(!l.LastTakeWasFight());
+  l.OnStep(true);
+  CHECK(l.TakeForFrame(1));
+  CHECK(l.LastTakeWasFight());
+}
+
+static void TakeClears() {
+  for (int scope : {0, 1}) {
+    mt::ScopeLatch l;
+    l.OnStep(true);
+    CHECK(l.TakeForFrame(scope) && l.LastTakeWasFight());
+    CHECK(!l.TakeForFrame(scope) && !l.LastTakeWasFight());  // ran and fight seen both cleared
+  }
+  mt::ScopeLatch s;  // a fight frame, then a select-only frame at scope 0: the fight mark is gone
+  s.OnStep(true);
+  CHECK(s.TakeForFrame(0));
+  s.OnStep(false);
+  CHECK(!s.TakeForFrame(0));
+}
+
+static void TwoStepsInOneFrameEitherFight() {
+  mt::ScopeLatch l;
+  l.OnStep(false);
+  l.OnStep(true);
+  CHECK(l.TakeForFrame(0) && l.LastTakeWasFight());
+  l.OnStep(true);
+  l.OnStep(false);  // a later select step does not undo the fight
+  CHECK(l.TakeForFrame(0) && l.LastTakeWasFight());
+}
+
+// ---- log texts, tick delta, cvar clamps, the watches ----
+
+static void RoleLineMemberAndWatcher() {
+  CHECK(mt::RoleLine(mt::LocalMember{true, 1}, 2, true) == "match-wait role member=1 of 2 xuid_match=1");
+  CHECK(mt::RoleLine(mt::LocalMember{true, 0}, 2, false) == "match-wait role member=0 of 2 xuid_match=0");
+  CHECK(mt::RoleLine(mt::LocalMember{false, 0}, 3, false) == "match-wait role watcher of 3 xuid_match=0");
+  CHECK(mt::RoleLine(mt::LocalMember{false, 0}, 200, true) == "match-wait role watcher of 200 xuid_match=1");
+}
+
+static void GaveUpLineText() {
+  CHECK(mt::GaveUpLine(4097) == "match-wait gave up after 8 capped, tick 4097");
+  CHECK(mt::GaveUpLine(0) == "match-wait gave up after 8 capped, tick 0");
+}
+
+static void TickDeltaCountsAdvance() {
+  CHECK(mt::StepTickDelta(kMatch, kMatch, 100, 103) == 3);
+  CHECK(mt::StepTickDelta(kMatch, kMatch, 100, 100) == 0);
+  CHECK(mt::StepTickDelta(kMatch, kMatch, 0, 0xFFFFFFFFu) == 0xFFFFFFFFu);
+  CHECK(mt::StepTickDelta(0, 0, 7, 8) == 1);
+}
+
+static void TickDeltaZeroOnNewMatch() {
+  CHECK(mt::StepTickDelta(kMatch, kMatchB, 100, 103) == 0);
+  CHECK(mt::StepTickDelta(kMatch, 0, 0, 5) == 0);
+}
+
+static void TickDeltaZeroWhenTickFalls() {
+  CHECK(mt::StepTickDelta(kMatch, kMatch, 100, 99) == 0);
+  CHECK(mt::StepTickDelta(kMatch, kMatch, 0xFFFFFFFFu, 0) == 0);
+}
+
+static void ClampsCvarValues() {
+  CHECK(mt::ClampMatchWaitMs(-1) == 0 && mt::ClampMatchWaitMs(0) == 0 && mt::ClampMatchWaitMs(16) == 16 &&
+        mt::ClampMatchWaitMs(17) == 16 && mt::ClampMatchWaitMs(INT_MAX) == 16 && mt::ClampMatchWaitMs(INT_MIN) == 0 &&
+        mt::ClampMatchWaitMs(9) == 9);
+  CHECK(mt::ClampMatchRepeats(-1) == 0 && mt::ClampMatchRepeats(0) == 0 && mt::ClampMatchRepeats(4) == 4 &&
+        mt::ClampMatchRepeats(5) == 4 && mt::ClampMatchRepeats(INT_MAX) == 4 && mt::ClampMatchRepeats(INT_MIN) == 0 &&
+        mt::ClampMatchRepeats(2) == 2);
+  CHECK(mt::ClampMatchScope(-1) == 0 && mt::ClampMatchScope(0) == 0 && mt::ClampMatchScope(1) == 1 &&
+        mt::ClampMatchScope(2) == 1 && mt::ClampMatchScope(INT_MAX) == 1 && mt::ClampMatchScope(INT_MIN) == 0);
+}
+
+static void MatchIdWatchSeesEveryChange() {
+  mt::MatchIdWatch w;
+  CHECK(w.Changed(0));  // the first call, id 0 included
+  CHECK(!w.Changed(0));
+  CHECK(w.Changed(kMatch));
+  CHECK(!w.Changed(kMatch));
+  CHECK(w.Changed(0));  // back to 0 is a change
+  CHECK(w.Changed(kMatchB));
+  mt::MatchIdWatch x;
+  CHECK(x.Changed(kMatch) && !x.Changed(kMatch));
+}
+
+static void RoleOncePerMatchAtState3() {
+  mt::RoleOnce r;
+  CHECK(!r.Due(0, 1));  // not running yet
+  CHECK(r.Due(0, 3));   // id 0 is an ordinary id
+  CHECK(!r.Due(0, 3));
+  CHECK(!r.Due(0, 1) && !r.Due(0, 3));
+  CHECK(!r.Due(kMatch, 2));
+  CHECK(r.Due(kMatch, 3));
+  CHECK(!r.Due(kMatch, 3));
+  CHECK(r.Due(kMatchB, 3));
+}
+
+static void MeterWindowOncePerSecond() {
+  mt::MeterWindow m;
+  m.Start(1000);
+  CHECK(!m.Due(1000 + 999999));
+  CHECK(m.Due(1000 + 1000000));  // the last refused and the first accepted
+  CHECK(!m.Due(1000 + 1000001));
+  CHECK(!m.Due(1000 + 1999999));
+  CHECK(m.Due(1000 + 2000000));
+  CHECK(m.Due(1000 + 5500000));   // a 3.5-second gap: one true...
+  CHECK(!m.Due(1000 + 5500001));  // ...and it restarts from that call, not from the missed seconds
+  CHECK(!m.Due(1000 + 6499999));
+  CHECK(m.Due(1000 + 6500000));
+  mt::MeterWindow s;
+  s.Start(-5000000);  // any clock origin
+  CHECK(!s.Due(-4000001) && s.Due(-4000000));
+}
+
 int main() {
   AcceptsCounts1To4();
   RefusesCount5();
@@ -1032,6 +1575,46 @@ int main() {
   ResetClearsCountAndPending();
   MeterLineFieldsInOrder();
   MeterLineSelectScope();
+  // Task 5
+  OtherMembersBitMeansReady();
+  TableEntryMeansReady();
+  NeitherMeansNotReady();
+  LocalNotInTableIsWatcher();
+  TickIsCounterPlusOne();
+  ThreeMembersReported();
+  BitOfMemberIndexNotOfPosition();
+  TickWrapsToZero();
+  AllOthersNeededNotAny();
+  ZeroLocalIdIsNeverMember();
+  OneMemberIsReady();
+  ReadWaitInputsCopiesFields();
+  FindLocalReadsAtMostFourIds();
+  ReadWaitInputsReadsAtMostFourIds();
+  ReadNetmatchDecodesBigEndian();
+  ReadNetmatchReadsAtMostFourIds();
+  LocalIdAtBounds();
+  WaitEndsWhenReady();
+  WaitStopsAtCap();
+  WaitDeadlineFixedAtStart();
+  WaitReadyAtEntryNoWait();
+  WaitCapZeroOrNegativeNoWait();
+  WaitRemainingZeroIsCapped();
+  WaitReadyAtDeadlineNotCapped();
+  WaitedNeverNegative();
+  StepNotCalledLastFrameIsOutOfScope();
+  SelectCallerOutOfScopeAtZero();
+  SelectCallerInScopeAtOne();
+  TakeClears();
+  TwoStepsInOneFrameEitherFight();
+  RoleLineMemberAndWatcher();
+  GaveUpLineText();
+  TickDeltaCountsAdvance();
+  TickDeltaZeroOnNewMatch();
+  TickDeltaZeroWhenTickFalls();
+  ClampsCvarValues();
+  MatchIdWatchSeesEveryChange();
+  RoleOncePerMatchAtState3();
+  MeterWindowOncePerSecond();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

@@ -73,6 +73,10 @@
 #include "rpo_stats.h"  // Task 16b: the boards cache's types
 #include "rpo_wire.h"
 
+namespace doa4::rpo {
+class Carrier;  // rpo_carrier.h (Task 5: MatchCarrier)
+}  // namespace doa4::rpo
+
 namespace doa4::rpo::live {
 
 enum class Start { kOnline, kOffline, kRefusedToStart };
@@ -351,6 +355,15 @@ uint32_t FinishGameCreate(uint32_t ticket);
 // 0x000B0015 end (sdk-ro xgi_app.cpp; leave per the proof's read, task-7-calls-read.md:278); no value for any other.
 std::optional<uint8_t> ReportTypeFor(uint32_t message);
 uint64_t CurrentSid();  // 0 = none (a session id always has its top byte 0x80)
+
+// Match-wait plan Task 5 (ruling P5-6), for rpo_match_hooks.cpp's frame-top wait (the frame step's thread):
+// MatchCarrier = the process carrier while it runs, else nullptr. InRoom = Online() && CurrentSid() != 0 &&
+// MatchCarrier() != nullptr. SetMatchRepeats stores clamp(k, 0, 4) (initially 4), which the carrier of an online start
+// reads as CarrierConfig::repeats; this file names no cvar (host runners link it), the hook file passes the cvar's value
+// every frame.
+Carrier* MatchCarrier();
+bool InRoom();
+void SetMatchRepeats(int k);
 bool Hosting();
 // Release plan Task 3 (DV4; rulings T3-R1, S2): the hook runs once each time the current sid moves from 0 to non-zero,
 // at BeginCreate and BeginJoin (a pending room counts as a room, the definition the Online tab's retail_room uses:
