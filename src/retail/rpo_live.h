@@ -368,9 +368,10 @@ void SetMatchRepeats(int k);
 // of the game's netmatch block (at least match::kNetmatchReadSize bytes, readable for the process's life);
 // rpo_match_hooks.cpp calls it every frame. The guard is OFF until it was called: Recv then hands every datagram on (a
 // host runner that never calls it sees Recv as before). NonmemberInputs: the datagrams Recv refused, process-wide,
-// never reset; it includes malformed ones from members, and a real fighter's late inputs after the game clears its
-// table's ids (sub_8242F060), so a small number at a match's end is not an attack. MatchGuardOn: false until Recv first
-// judged a datagram against the block, then true for good. All three on any thread.
+// never reset; it includes malformed ones from members, illegal start controls and ready words from anyone (Task 7b),
+// and a real fighter's late inputs after the game clears its table's ids (sub_8242F060), so a small number at a match's
+// end is not an attack. MatchGuardOn: false until Recv first judged a datagram against the block, then true for good.
+// All three on any thread.
 void SetMatchBlock(const uint8_t* netmatch);
 uint32_t NonmemberInputs();
 bool MatchGuardOn();

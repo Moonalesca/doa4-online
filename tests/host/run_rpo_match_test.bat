@@ -1,7 +1,8 @@
 @echo off
 rem Builds and runs the repeated-input bundle codec's host test (src/retail/rpo_match.h, rpo_match.cpp; match-wait plan
-rem Task 2) with clang-cl (no CMake). Needs nothing from the SDK and includes no other file of the repository (standard
-rem library only). The test writes no file and opens no socket. Under a second when green.
+rem Task 2) with clang-cl (no CMake). Needs nothing from the SDK; the only other file of the repository it includes is
+rem src/retail/rpo_delay.h (rpo_match.cpp, for its constants: a header-only use, so no more file to compile); otherwise
+rem standard library only. The test writes no file and opens no socket. Under a second when green.
 setlocal
 if not defined DOA4_VSDEVCMD set "DOA4_VSDEVCMD=C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools\VsDevCmd.bat"
 call "%DOA4_VSDEVCMD%" -arch=amd64 -host_arch=amd64 >nul 2>&1

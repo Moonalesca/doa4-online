@@ -18,7 +18,8 @@
 // Logs (MW-14): "[doa4][RPO] " lines through REXLOG_INFO into game.log only (never rpo.log): the role line once per
 // match id when state first reads 3, the give-up line, and the meter line once a second while state 3 was read. The
 // guard lines (Task 7; in or out of a room): "match-guard on" once per process, when Recv first judged a datagram
-// against the match table, and "match-guard nonmember_inputs=<total>" at most once a second, when the total rose.
+// against the match table, and "match-guard nonmember_inputs=<total>" at most once a second, when the total rose (the
+// total also counts the illegal start controls and ready words Recv refused, Task 7b; no line tells them apart).
 // The meter at a match-id change (review F2, ruling P5-12): the old match's unfinished second is DROPPED with no line;
 // the step hook's pending ticks/stalls (the old match's last steps) are discarded; the carrier snapshot and the
 // meter's window restart at the change frame, whose `frames` / `late` count in the new match's first second. So the

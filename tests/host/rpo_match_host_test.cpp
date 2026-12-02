@@ -1708,7 +1708,7 @@ static void FrameWaitNoRearmOnFrameThatDoesNotWait() {
 
 // ======== Task 7: the guard against inputs from outside the match table ========
 //
-// Every expected value is one of the rules 1-5 of rpo_match.h GameMayTake or the RecvGuarded / GuardLine rules there,
+// Every expected value is one of the rules 1-8 of rpo_match.h GameMayTake or the RecvGuarded / GuardLine rules there,
 // written down before the code. Every frame is explicit. The out-of-range rows (members above 4, sizes 0 to 2) are read
 // by the runner's hardening and UB traps: keep them on.
 
@@ -1750,7 +1750,7 @@ static void NonMemberInputRefused() {
   CHECK(!Takes(From(kThird, 101), TwoMembers()));
   CHECK(!Takes(From(kThird, 0), TwoMembers()));
   CHECK(!Takes(From(kThird, 0x7FFFFFFFu), TwoMembers()));
-  for (int k = 0; k <= 7; ++k) {  // rule 5: a sender one byte away from an id is not that id, whichever byte
+  for (int k = 0; k <= 7; ++k) {  // rule 8: a sender one byte away from an id is not that id, whichever byte
     CHECK(!Takes(From(kLocal ^ (0x01ull << (8 * k)), 101), TwoMembers()));
     CHECK(!Takes(From(kOther ^ (0x80ull << (8 * k)), 101), TwoMembers()));
   }
@@ -1774,7 +1774,7 @@ static void IdleStateRefusesNonMember() {
 }
 
 // The five wrong lengths, each with the top bit of its frame (101) clear: 52 bytes, 54 bytes, a voice length, count 5,
-// count 0 (exactly 25 bytes, so only rule 4 refuses a member's).
+// count 0 (exactly 25 bytes, so only rule 7 refuses a member's).
 static std::vector<Bytes> WrongLengths(uint64_t sender) {
   Bytes b52 = From(sender, 101);
   b52.pop_back();
@@ -1796,15 +1796,15 @@ static void NonMemberInputOfWrongLengthRefused() {
   for (const Bytes& d : WrongLengths(kThird)) CHECK(!Takes(d, TwoMembers()));
 }
 
-// Excludes: rule 4 skipped (the sender alone decides).
+// Excludes: rule 7 skipped (the sender alone decides).
 static void MemberInputOfWrongLengthRefused() {
   for (const Bytes& d : WrongLengths(kOther)) CHECK(!Takes(d, TwoMembers()));
 }
 
 // Excludes: the top bit not read, read at another place, compared with one code, or read after the ParseInput or the
-// sender rule.
+// sender rule. The start control's word (0xFFFFFFFF) was in this list until Task 7b: IllegalStartRefused has it now.
 static void ControlFromAnyonePasses() {
-  const uint32_t words[] = {0x80000000u, 0xFFFFFFFFu, 0xFFFFFFFCu};
+  const uint32_t words[] = {0x80000000u, 0xFFFFFFFCu};
   for (uint32_t w : words) {
     for (int count = 0; count <= 1; ++count) {  // 25 and 53 bytes
       CHECK(Takes(From(kThird, w, count), TwoMembers()));
@@ -2015,6 +2015,226 @@ static void GuardLineOncePerSecond() {
   }
 }
 
+// ======== Task 7b: start controls and ready messages with illegal values ========
+//
+// Every value comes from rulings MW-22 and MW-23 (rpo_match.h LegalStart, LegalReady, GameMayTake rules 1-8), written
+// down before the code. Start and Ready are STAND-INS for the game's makers (sub_824302F8, sub_82430730), from the desk
+// read's layouts: consistency with those layouts only, no captured datagram exists. Each row is one CHECK on its own
+// line; the StartTaken / ReadyTaken / TakenOf rows run from ids[0], ids[1] and a non-member, members 2 and 0, states 0-3.
+
+// A start control: size 53, +0 u16 = 51, +2 = 9, +3 id, +11 = 0, +13 sender, +21 = 0xFFFFFFFF, +25..+36 zero, +37, +41
+// the raw bits of the copy count and the delay, the rest zero. Built whole, then cut or grown to `size`.
+static Bytes Start(uint64_t sender, uint32_t c_bits, uint32_t d_bits, size_t size = 53) {
+  Bytes b(53, 0);
+  PutBE(b, 0, 51, 2);
+  b[2] = 9;
+  PutBE(b, 3, kMatch, 8);
+  PutBE(b, 13, sender, 8);
+  PutBE(b, 21, 0xFFFFFFFFu, 4);
+  PutBE(b, 37, c_bits, 4);
+  PutBE(b, 41, d_bits, 4);
+  b.resize(size);
+  return b;
+}
+
+// A ready message: +0 u16 = size - 2, +2 = 8, +13 sender, +21 subtype, +22 word. Built whole (30 bytes), then resized.
+static Bytes Ready(uint64_t sender, uint32_t word, size_t size = 30, uint8_t subtype = 1) {
+  Bytes b(30, 0);
+  PutBE(b, 0, size - 2, 2);
+  b[2] = 8;
+  PutBE(b, 13, sender, 8);
+  b[21] = subtype;
+  PutBE(b, 22, word, 4);
+  b.resize(size);
+  return b;
+}
+
+// How many of the 24 (sender, members, state) cases GameMayTake takes make(sender)'s datagram in.
+static constexpr int kCases = 3 * 2 * 4;
+static int TakenOf(const std::function<Bytes(uint64_t)>& make) {
+  int taken = 0;
+  for (uint64_t sender : {kLocal, kOther, kThird}) {
+    for (uint32_t members : {2u, 0u}) {
+      for (uint32_t state = 0; state <= 3; ++state) {
+        mt::NetmatchView v = TwoMembers();
+        v.members = members;
+        v.state = state;
+        if (Takes(make(sender), v)) ++taken;
+      }
+    }
+  }
+  return taken;
+}
+static int StartTaken(uint32_t c_bits, uint32_t d_bits, size_t size = 53) {
+  return TakenOf([=](uint64_t s) { return Start(s, c_bits, d_bits, size); });
+}
+static int ReadyTaken(uint32_t word, size_t size = 30, uint8_t subtype = 1) {
+  return TakenOf([=](uint64_t s) { return Ready(s, word, size, subtype); });
+}
+// The floats 1.0 and 10.0, as bits: the two ends of the delay range.
+static constexpr uint32_t kOne = 0x3F800000u, kTen = 0x41200000u;
+
+// Excludes: a range end pulled in, the end's `<=` read as `<`, the two fields swapped or read at another offset,
+// a size rule other than >= 45 (== 53, a cap), and a rule that judges the sender, the member count or the state.
+static void LegalStartPasses() {
+  CHECK(StartTaken(kOne, kOne) == kCases);
+  CHECK(StartTaken(kOne, 0x40000000u) == kCases);  // 2
+  CHECK(StartTaken(kOne, 0x40400000u) == kCases);  // 3
+  CHECK(StartTaken(kOne, 0x40800000u) == kCases);  // 4
+  CHECK(StartTaken(kOne, 0x40A00000u) == kCases);  // 5
+  CHECK(StartTaken(kOne, 0x40C00000u) == kCases);  // 6
+  CHECK(StartTaken(kOne, 0x40E00000u) == kCases);  // 7
+  CHECK(StartTaken(kOne, 0x41000000u) == kCases);  // 8
+  CHECK(StartTaken(kOne, 0x41100000u) == kCases);  // 9
+  CHECK(StartTaken(kOne, kTen) == kCases);
+  CHECK(StartTaken(kOne, kOne, 45) == kCases);
+  CHECK(StartTaken(kOne, kTen, 45) == kCases);
+  CHECK(StartTaken(kOne, kOne, 60) == kCases);
+  CHECK(StartTaken(kOne, kTen, 60) == kCases);
+}
+
+// Excludes: either field unchecked, accepted by range or by truncation (1.5 as 1), an off-by-one at either end of the
+// delay range, NaN / infinity / negative / huge passed by a one-sided compare, a compare of a rounded or an absolute
+// value, a marker word taken as a delay, and the checks limited to non-members, full tables or one state (TakenOf).
+static void IllegalStartRefused() {
+  // the copy count, the delay legal (2.0)
+  constexpr uint32_t two = 0x40000000u;
+  CHECK(StartTaken(0x00000000u, two) == 0);  // 0.0
+  CHECK(StartTaken(0x3F800001u, two) == 0);  // the next float above 1.0
+  CHECK(StartTaken(0x40000000u, two) == 0);  // 2.0
+  CHECK(StartTaken(0x40A00000u, two) == 0);  // 5.0
+  CHECK(StartTaken(0x7FC00000u, two) == 0);  // NaN
+  CHECK(StartTaken(0xBF800000u, two) == 0);  // -1.0
+  CHECK(StartTaken(0x7F800000u, two) == 0);  // inf
+  // the delay, the copy count legal
+  CHECK(StartTaken(kOne, 0x00000000u) == 0);  // 0.0
+  CHECK(StartTaken(kOne, 0x80000000u) == 0);  // -0.0
+  CHECK(StartTaken(kOne, 0x3F000000u) == 0);  // 0.5
+  CHECK(StartTaken(kOne, 0x3FC00000u) == 0);  // 1.5
+  CHECK(StartTaken(kOne, 0x41280000u) == 0);  // 10.5
+  CHECK(StartTaken(kOne, 0x41300000u) == 0);  // 11.0
+  CHECK(StartTaken(kOne, 0x42040000u) == 0);  // 33.0
+  CHECK(StartTaken(kOne, 0x7FC00000u) == 0);  // NaN
+  CHECK(StartTaken(kOne, 0x7F800000u) == 0);  // inf
+  CHECK(StartTaken(kOne, 0xFF800000u) == 0);  // -inf
+  CHECK(StartTaken(kOne, 0xBF800000u) == 0);  // -1.0
+  CHECK(StartTaken(kOne, 0x4F800000u) == 0);  // 4294967296.0
+  CHECK(StartTaken(kOne, 0x7F7FFFFFu) == 0);  // FLT_MAX
+  CHECK(StartTaken(kOne, 0x3F800001u) == 0);  // the next float above 1.0
+  CHECK(StartTaken(kOne, 0x46310002u) == 0);  // the marker of delay 2, which never travels in a start
+  // both legal values in the wrong fields
+  CHECK(StartTaken(kTen, kOne) == 0);
+  // the bodies ControlFromAnyonePasses had for this word: 25 bytes, and a 53-byte one of MakeInput's filling
+  CHECK(TakenOf([](uint64_t s) { return From(s, 0xFFFFFFFFu, 0); }) == 0);
+  CHECK(TakenOf([](uint64_t s) { return From(s, 0xFFFFFFFFu, 1); }) == 0);
+}
+
+// Excludes: both off-by-ones at 45, `== 53`, the delay read past a short datagram (the runner traps), and rule 4 after
+// the start rule. Both fields are legal at every size that holds them.
+static void StartSizes() {
+  CHECK(StartTaken(kOne, kTen, 44) == 0);
+  CHECK(StartTaken(kOne, kTen, 45) == kCases);
+  CHECK(StartTaken(kOne, kTen, 52) == kCases);
+  CHECK(StartTaken(kOne, kTen, 25) == 0);  // the frame word only
+  CHECK(StartTaken(kOne, kTen, 24) == 0);  // rule 4, whatever +21..+23 hold (0xFF here)
+}
+
+// Excludes: the start rule widened to other control words (0xFFFFFFFE, every top-bit word) or to their sizes; the word
+// compare made a top-bit test; 0x7FFFFFFF taken for a control or a start.
+static void OtherControlsUnchanged() {
+  const auto control = [](uint32_t word, size_t size) {  // MakeInput's bytes, from a non-member, two members
+    Bytes d = From(kThird, word, size == 25 ? 0 : 1);
+    d.resize(size);
+    return Takes(d, TwoMembers());
+  };
+  CHECK(control(0xFFFFFFFEu, 25));
+  CHECK(control(0xFFFFFFFEu, 45));
+  CHECK(control(0xFFFFFFFEu, 53));
+  CHECK(control(0xFFFFFFFDu, 25));
+  CHECK(control(0xFFFFFFFDu, 45));
+  CHECK(control(0xFFFFFFFDu, 53));
+  CHECK(control(0xFFFFFFFCu, 25));
+  CHECK(control(0xFFFFFFFCu, 45));
+  CHECK(control(0xFFFFFFFCu, 53));
+  CHECK(control(0x80000000u, 25));
+  CHECK(control(0x80000000u, 45));
+  CHECK(control(0x80000000u, 53));
+  CHECK(control(0xFFFF0000u, 25));
+  CHECK(control(0xFFFF0000u, 45));
+  CHECK(control(0xFFFF0000u, 53));
+  // 0x7FFFFFFF: a plain input (rules 7 and 8)
+  CHECK(Takes(From(kOther, 0x7FFFFFFFu), TwoMembers()));
+  CHECK(!Takes(From(kThird, 0x7FFFFFFFu), TwoMembers()));
+  Bytes d25 = From(kOther, 0x7FFFFFFFu);
+  d25.resize(25);
+  CHECK(!Takes(d25, TwoMembers()));
+  Bytes d45 = From(kOther, 0x7FFFFFFFu);
+  d45.resize(45);
+  CHECK(!Takes(d45, TwoMembers()));
+}
+
+// Excludes: both ends of the plain and of the marker range off by one, the tag compared through a wrong mask or not at
+// all, the low half read through an 0xFF mask, the word read at another offset, a signed compare, and a size rule that
+// judges only the 30-byte message.
+static void ReadyWordsLegal() {
+  CHECK(ReadyTaken(0) == kCases);
+  CHECK(ReadyTaken(1) == kCases);
+  CHECK(ReadyTaken(2) == kCases);
+  CHECK(ReadyTaken(9) == kCases);
+  CHECK(ReadyTaken(10) == kCases);
+  CHECK(ReadyTaken(0x46310001u) == kCases);
+  CHECK(ReadyTaken(0x46310008u) == kCases);
+  CHECK(ReadyTaken(0, 26) == kCases);
+  CHECK(ReadyTaken(10, 26) == kCases);
+  CHECK(ReadyTaken(0x46310001u, 26) == kCases);
+  CHECK(ReadyTaken(0x46310008u, 26) == kCases);
+  CHECK(ReadyTaken(10, 40) == kCases);
+  CHECK(ReadyTaken(0x46310008u, 40) == kCases);
+  CHECK(ReadyTaken(11) == 0);
+  CHECK(ReadyTaken(0x7FFFFFFFu) == 0);
+  CHECK(ReadyTaken(0xFFFFFFFFu) == 0);
+  CHECK(ReadyTaken(0x46310000u) == 0);
+  CHECK(ReadyTaken(0x46310009u) == 0);
+  CHECK(ReadyTaken(0x46300001u) == 0);
+  CHECK(ReadyTaken(0x46310100u) == 0);
+  CHECK(ReadyTaken(0x4632FFFFu) == 0);
+  CHECK(ReadyTaken(0x46310101u) == 0);
+  CHECK(ReadyTaken(0x46310108u) == 0);
+  CHECK(ReadyTaken(0x4631FF01u) == 0);
+  CHECK(ReadyTaken(0x0001000Au) == 0);
+  CHECK(ReadyTaken(0x8000000Au) == 0);
+  CHECK(ReadyTaken(0x0100000Au) == 0);
+  CHECK(ReadyTaken(11, 40) == 0);
+  CHECK(ReadyTaken(0x46310009u, 40) == 0);
+}
+
+// Excludes: the subtype unchecked, a subtype other than 1 judged, the word read where there is none (the runner traps),
+// and the two off-by-ones at 26 bytes.
+static void ReadyOtherSubtypesPass() {
+  CHECK(ReadyTaken(0xFFFFFFFFu, 30, 0) == kCases);
+  CHECK(ReadyTaken(0xFFFFFFFFu, 30, 2) == kCases);
+  CHECK(ReadyTaken(0xFFFFFFFFu, 30, 41) == kCases);
+  CHECK(ReadyTaken(0xFFFFFFFFu, 25) == kCases);  // subtype 1, +22..+24 are 0xFF: a byte short of the word
+  CHECK(ReadyTaken(0xFFFFFFFFu, 21) == kCases);  // no byte +21
+  CHECK(ReadyTaken(11, 26) == 0);                // the edge: +22..+25 are the word
+}
+
+// Excludes: an illegal start or ready word handed to the game, counted other than once each, or its `from` returned; the
+// view asked per datagram.
+static void RecvGuardedRefusesIllegalStart() {
+  const Bytes good = From(kOther, 101);
+  FakeNext q{{{Start(kLocal, kOne, 0x41300000u), 11}, {Ready(kOther, 11), 12}, {good, 13}}};
+  FakeView view;
+  Bytes d;
+  uint32_t from = 0, refused = 0;
+  CHECK(mt::RecvGuarded(q.Fn(), view.Fn(), &d, &from, &refused));
+  CHECK(d == good);
+  CHECK(from == 13);
+  CHECK(refused == 2);
+  CHECK(q.calls == 3);
+  CHECK(view.calls == 1);
+}
+
 int main() {
   AcceptsCounts1To4();
   RefusesCount5();
@@ -2161,6 +2381,14 @@ int main() {
   RecvGuardedReadsViewOnce();
   RecvGuardedFalseWhenOnlyRefused();
   GuardLineOncePerSecond();
+  // Task 7b
+  LegalStartPasses();
+  IllegalStartRefused();
+  StartSizes();
+  OtherControlsUnchanged();
+  ReadyWordsLegal();
+  ReadyOtherSubtypesPass();
+  RecvGuardedRefusesIllegalStart();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

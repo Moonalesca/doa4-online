@@ -2,6 +2,10 @@
 
 #include "rpo_match.h"
 
+#include <bit>
+
+#include "rpo_delay.h"  // constexprs only: nothing here links rpo_delay.cpp
+
 namespace doa4::rpo::match {
 
 namespace {
@@ -397,10 +401,33 @@ FrameWaitOut FrameWait(const WaitInputs& w, const NetmatchView& v, const LocalMe
 
 // ---- Task 7 (see rpo_match.h for the rules) ----
 
+bool LegalStart(std::span<const uint8_t> d) {
+  if (d.size() < 45) return false;
+  if (ReadBE(d, 37, 4) != 0x3F800000u) return false;  // the copy count, 1.0f
+  const float frames = std::bit_cast<float>(static_cast<uint32_t>(ReadBE(d, 41, 4)));
+  for (int n = kStartDelayMin; n <= kStartDelayMax; ++n) {
+    if (frames == static_cast<float>(n)) return true;
+  }
+  return false;
+}
+
+bool LegalReady(std::span<const uint8_t> d) {
+  if (d.size() < 26 || d[21] != 1) return true;
+  const uint32_t word = static_cast<uint32_t>(ReadBE(d, 22, 4));
+  if (word <= kReadyWishMax) return true;
+  const uint32_t low = word & ~delay::kMarkTagMask;
+  return (word & delay::kMarkTagMask) == delay::kMarkTag && low >= static_cast<uint32_t>(delay::kMarkLowest) &&
+         low <= static_cast<uint32_t>(delay::kMaxFrames);
+}
+
 bool GameMayTake(std::span<const uint8_t> d, const NetmatchView& v) {
-  if (d.size() < 3 || d[2] != 9) return true;
+  if (d.size() < 3) return true;
+  if (d[2] == 8) return LegalReady(d);
+  if (d[2] != 9) return true;
   if (d.size() < 25) return false;
-  if (ReadBE(d, 21, 4) & 0x80000000u) return true;  // a control
+  const uint32_t frame = static_cast<uint32_t>(ReadBE(d, 21, 4));
+  if (frame == 0xFFFFFFFFu) return LegalStart(d);  // the start control
+  if (frame & 0x80000000u) return true;            // any other control
   const std::optional<InputInfo> in = ParseInput(d);
   if (!in) return false;
   const uint32_t n = IdsRead(v.members);

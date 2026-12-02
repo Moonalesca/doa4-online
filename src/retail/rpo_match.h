@@ -22,12 +22,21 @@
 // check (loc_8242BEC0, same generated file :10589-10598); that looks the sender up in the match table (loc_8243002C,
 // :19924-19964), keeps index -1 when it finds none, and still copies sender-chosen bytes to guest memory before the
 // table (loc_82430290, :20249-20273). So the guard refuses a plain input from outside the table, a malformed one, and a
-// type-9 too short to hold its frame; controls and every other datagram pass. A refused non-member input has no other
-// effect the game would have made: on the ended-match path (id equal to +16, :19147-19176) a non-control returns
+// type-9 too short to hold its frame; a control passes unless it is an illegal start, and any other datagram passes
+// unless it is an illegal ready message (Task 7b, below). A refused non-member input has no other effect the game would
+// have made: on the ended-match path (id equal to +16, :19147-19176) a non-control returns
 // (loc_8242FB5C, :19259-19264, `beq -> 0x824302f0`); on the current-match path a plain input only copies bytes and, in
 // state 1, calls sub_8242F680 (:18587-18636), which does nothing for a sender outside the table (the step to state 3
 // after it needs the +14600 mask already empty). A refused malformed input from a member would have set its bit, filled
 // its slot and, in state 1, cleared its mask bit; no build of the game sends one.
+//
+// Task 7b: once the guard is on (SetMatchBlock), GameMayTake also refuses a start control (type 9, frame word
+// 0xFFFFFFFF) and a ready message (type 8, byte +21 == 1) whose values are outside the legal range. The joiner's
+// handler (sub_824302F8, called from :19594-19613; maker :20437-20604) stores the start's copy count c and delay d
+// unchecked: c >= 5 writes past the 112-byte slot, d >= 33 past the 32 bytes at +14548. The ready word (dispatch
+// :48404-48419, sub_824308A0 :21102-21217) reaches the lead's max without a bound on Auto with no marked word; our lead
+// hook bounds it only on Manual or a marker. The other controls (0xFFFFFFFE, 0xFFFFFFFD, 0xFFFFFFFC, the resend
+// request) pass unchanged.
 
 #pragma once
 
@@ -339,15 +348,35 @@ FrameWaitOut FrameWait(const WaitInputs& w, const NetmatchView& v, const LocalMe
 // ---- Task 7: the guard against inputs from outside the match table (the file comment says why) ----
 //
 // Whether the game may be handed datagram d while its match table reads v. In this order:
-//   1. fewer than 3 bytes, or byte +2 != 9: true.
-//   2. fewer than 25 bytes: false, whoever sent it (ruling P7-2: the game would read the sender and the frame past the
+//   1. fewer than 3 bytes: true.
+//   2. byte +2 == 8: LegalReady(d), whoever sent it (Task 7b).
+//   3. byte +2 != 9: true.
+//   4. fewer than 25 bytes: false, whoever sent it (ruling P7-2: the game would read the sender and the frame past the
 //      datagram's end, where stale receive-buffer bytes are; it sends no type-9 under 25 bytes itself).
-//   3. the frame word (BE u32 at +21) has its top bit set (a control): true, whoever sent it.
-//   4. ParseInput refuses it: false, whoever sent it.
-//   5. the sender is one of ids[0 .. min(members, 4) - 1]: true; else false.
-// The view's state, match id and tick are not read (ruling P7-1). An id at or past `members` never counts, so members
-// == 0 refuses every input; sender 0 is an ordinary value.
+//   5. the frame word (BE u32 at +21) is 0xFFFFFFFF (the start control): LegalStart(d), whoever sent it (Task 7b).
+//   6. the frame word has its top bit set (any other control): true, whoever sent it.
+//   7. ParseInput refuses it: false, whoever sent it.
+//   8. the sender is one of ids[0 .. min(members, 4) - 1]: true; else false.
+// The view is read only by rule 8, and of it only members and ids: state, match id and tick are not read (ruling P7-1),
+// so rules 2 and 5 hold in every state. An id at or past `members` never counts, so members == 0 refuses every input;
+// sender 0 is an ordinary value.
 bool GameMayTake(std::span<const uint8_t> d, const NetmatchView& v);
+
+// Task 7b (rulings MW-22, MW-23). The start's legal values. kStartDelayMin..kStartDelayMax is the game's own range, the
+// one delay::DelayInRange (rpo_delay.h) reports in; kReadyWishMax is the game's highest wish.
+inline constexpr int kStartDelayMin = 1;
+inline constexpr int kStartDelayMax = 10;
+inline constexpr uint32_t kReadyWishMax = 10;
+
+// Precondition: a type-9 datagram with frame word 0xFFFFFFFF. True iff it holds 45 bytes or more, the BE u32 at +37 is
+// exactly 0x3F800000 (the float 1.0: the copy count) and the BE float at +41 (the delay) equals one of 1.0f .. 10.0f.
+// Reads nothing else. Longer ones pass by the same rule (the game makes 53 bytes).
+bool LegalStart(std::span<const uint8_t> d);
+
+// Precondition: a type-8 datagram (byte +2 == 8). With 26 bytes or more and byte +21 == 1 (the ready message): true iff
+// the BE u32 word at +22 is 0..kReadyWishMax, or a marker (the high half is delay::kMarkTag's, the low half
+// delay::kMarkLowest..delay::kMaxFrames, 1..8; delay::Unmark reads the same range). Any other type-8: true.
+bool LegalReady(std::span<const uint8_t> d);
 
 // Takes datagrams from `next` until one may be handed to the game. `next` false: false (then *d and *from mean
 // nothing). `view` is asked once per call, after the first datagram was taken, and not at all when there is none; no
@@ -359,7 +388,7 @@ bool RecvGuarded(const std::function<bool(Bytes*, uint32_t*)>& next,
 // The guard's log line, at most one a second: "match-guard nonmember_inputs=<total>" when total differs from the total
 // of the last line (0 before the first line) and either no line was given yet or kMeterPeriodUs have passed since it.
 // A rise inside the second is reported by the first call at or past it. `total` includes malformed ones from members
-// (GameMayTake's rules 2 and 4).
+// (GameMayTake's rules 4 and 7) and, from anyone, illegal starts and ready words (rules 5 and 2).
 class GuardLine {
  public:
   std::optional<std::string> Due(uint32_t total, int64_t now_us);
