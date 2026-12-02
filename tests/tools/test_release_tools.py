@@ -4849,6 +4849,8 @@ def test_linux_workflow(root):
     check(bool(sdk_run) and "set -o pipefail" in sdk_step.split(sdk_run)[0]
           and re.search(r"(?m)^        working-directory: doa4-recomp$", sdk_step) is not None,
           f"linux workflow: the 'SDK host tests' step runs in doa4-recomp and its run survives the tee (set -o pipefail before it)")
+    check(len(sdk_named) == 1 and "continue-on-error" not in sdk_step and re.search(r"(?m)^\s*if:", sdk_step) is None,
+          f"linux workflow: the 'SDK host tests' step can fail the job: no continue-on-error and no if: key: {sdk_named}")
     # the "SDK thread test" step: the SDK's thread_unit_tests, configured with the tests on and the -march pair of the
     # game's configure (the SDK does not compile without SSSE3), built, found once and run, all through the tee
     thr = [s for s in steps if s.split("\n")[0].strip() == "name: SDK thread test"]
@@ -4864,6 +4866,21 @@ def test_linux_workflow(root):
           and re.search(r"(?m)^        working-directory: doa4-recomp$", thr_step) is not None,
           f"linux workflow: the 'SDK thread test' step runs in doa4-recomp and its output goes through | tee "
           f"thread_tests.log with set -o pipefail before it")
+    check(len(thr) == 1 and "continue-on-error" not in thr_step and re.search(r"(?m)^\s*if:", thr_step) is None,
+          f"linux workflow: the 'SDK thread test' step can fail the job: no continue-on-error and no if: key: {thr}")
+    thr_script = [l.strip() for l in thr_code.split("\n")]
+
+    def thr_at(pattern):
+        """The index of the one 'SDK thread test' line that matches pattern in full, else -1 (none, or more than one)."""
+        hits = [i for i, l in enumerate(thr_script) if re.fullmatch(pattern, l)]
+        return hits[0] if len(hits) == 1 else -1
+    thr_find = thr_at(r'mapfile -t bins < <\(find "\$GITHUB_WORKSPACE/sdk-tests" -type f -name thread_unit_tests -perm -u\+x\)')
+    thr_n = thr_at(r'n=\$\{#bins\[@\]\}')
+    thr_one = thr_at(r'if \[ "\$n" -ne 1 \]; then (.*; )?exit 1; fi')
+    thr_run = thr_at(r'"\$\{bins\[0\]\}"')
+    check(0 < thr_find < thr_n < thr_one < thr_run,
+          f"linux workflow: the 'SDK thread test' step finds thread_unit_tests under sdk-tests, fails unless exactly one is "
+          f"found, then runs it: lines {thr_find}, {thr_n}, {thr_one}, {thr_run}")
     ups = [s for s in steps if "actions/upload-artifact" in s]
     up = upload_paths(ups[0]) if len(ups) == 1 else None
     check(up is not None and "doa4-recomp/host_tests_sdk.log" in up and "doa4-recomp/thread_tests.log" in up,

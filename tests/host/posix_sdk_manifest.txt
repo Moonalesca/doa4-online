@@ -10,6 +10,8 @@
 #   !<name> | <reason>                                                              the test is left out
 #
 # A test is judged by judge() of tools/run_host_tests.py, so a run line's test needs its summary shape there.
+# SDK and game runner names share that one judge() table, so an SDK test whose name matches a game test is judged by
+# the game's pattern: check the shapes before adding a run line.
 # The rules of tests/host/posix_manifest.txt for which test gets a run line and for the words of a left-out reason
 # are not applied to this file: a left-out reason here is free text.
 

@@ -11,6 +11,8 @@ exit code (observation 0354). A runner passes only if its summary line says it p
 it exits 0. A runner that prints no summary line never passes ("did not run"). Its summary line is the last line of
 its output in its test's own shape (SUMMARY_SHAPES below, checked against the test sources by
 tests/tools/test_release_tools.py); a runner not named there prints "PASSED: N checks, 0 failures" / "FAILED: ...".
+The submit_snapshot entry is the SDK's test, not this repository's: it is pinned by test_linux_sdk_list, not by
+test_table_matches_sources.
 Prints one line per runner, "<name>: passed N" (N = its check count; a summary without a count prints
 "<name>: passed"), "<name>: FAILED (<summary line>; exit N)" or "<name>: did not run (no summary line; exit N)",
 then, for a runner that did not pass, the last 40 lines of its output; at the end a count line. Exit 0 only if every
@@ -47,7 +49,7 @@ SPECIAL = {
 
 
 def shape_kind(name):
-    """'speakers' / 'dpps' / 'all_checks' / 'default': which summary line runner `name` prints."""
+    """'speakers' / 'dpps' / 'submit_snapshot' / 'all_checks' / 'default': which summary line runner `name` prints."""
     if name in SPECIAL:
         return name
     if name in ALL_CHECKS_PASSED:
