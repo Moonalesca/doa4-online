@@ -10,7 +10,8 @@
 // Inert without packages: the first statement of every wrapper (the two neck wrappers of DOA2U fix 4 included) runs the
 // generated body alone and returns unless doa2u::Active() (InstallPackages loaded at least one package). Active, the bridge hook pointers and the runtime's
 // package state are all written by InstallPackages, once, in OnPostSetup before any guest code runs (doa2u::InstallAtStartUp,
-// called by the app's InstallLobbyCostumes in a lobby process); the hooks only read them.
+// called by the app's InstallLobbyCostumes in a lobby process (and in a DOA4_DOA2U_TEST_NP record/replay process: test
+// builds only)); the hooks only read them.
 //
 // tests/tools/test_doa2u_copies.py pins the statements of the patch's 14 wrappers only; tests/host/doa2u_runtime_host_test.cpp
 // drives them (cases hooks_inert_without_packages and hooks_route_to_runtime_with_package).
@@ -211,7 +212,8 @@ REX_HOOK_RAW(sub_82783700) {
 
 // ---- The select screen for DOA2U outfits (DOA2U phase 2 plan, Tasks 7 and 8; doa4_doa2u_select.h) ---------------------
 // Five thin shells over doa4_doa2u_select's decisions. Inert without format 2 outfits of U > 1 or R > 1 in the tables
-// (doa2u_select::AnyOutfits false: the registry is empty in a match process and in a lobby without such outfits): the
+// (doa2u_select::AnyOutfits false: the registry is empty in a match process (except a DOA4_DOA2U_TEST_NP record/replay
+// process, test builds only) and in a lobby without such outfits): the
 // first statement runs the generated body alone. Not covered by a host test beyond linking (the runtime runner's
 // stand-ins); the decisions are (tests/host/doa2u_select_host_test.cpp).
 

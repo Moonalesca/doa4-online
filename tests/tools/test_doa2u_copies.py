@@ -21,7 +21,8 @@ The start-up call (ruling Q6.4a, DOA2U Task 6; it replaced Q1.6): doa2u::Install
 doa2u::InstallAtStartUp in doa2u_runtime.cpp (which sets the capture folder first); that is called once in src, as a
 top-level statement of the app's InstallLobbyCostumes (not nested in a condition), and InstallLobbyCostumes is called once,
 inside the lobby-process block of InstallSuitsAndColours (the gate of the costume library's Apply), never in a match
-process (an online session, a record run, a replay). Task 6b (6a review M1) tightened it with four rules: the call's
+process (an online session, a record run, a replay) except a DOA4_DOA2U_TEST_NP record/replay process (test builds
+only). Task 6b (6a review M1) tightened it with four rules: the call's
 statement is one of two allowed shapes (a declaration initialised by the call, or the call alone); InstallLobbyCostumes
 has no return of its own before the call (a lambda's return does not count); InstallPackages is matched by identifier
 (any qualification, comments cut), one call outside its definition and declaration; and the call sits after the
@@ -225,7 +226,7 @@ def block(lines, open_index):
     raise LookupError("unclosed block")
 
 
-LOBBY_IF = "if (kind_ == doa4::colour_costumes::ProcessKind::kLobby) {"
+LOBBY_IF = "if (doa4::colour_costumes::LobbyCostumeRoute(kind_, session, np_mode_, kDoa2uTestNp)) {"
 RUNTIME = os.path.join(SRC, "doa2u_runtime.cpp")
 RUNTIME_H = os.path.join(SRC, "doa2u_runtime.h")
 INSTALL_ID = re.compile(r"\bInstallPackages\s*\(")  # by identifier: InstallPackages(, doa2u::.., d2::.. alike

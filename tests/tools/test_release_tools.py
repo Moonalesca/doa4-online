@@ -461,11 +461,16 @@ def test_rpo_test_preset(root):
     check(builds.get(RPO_PRESET) == RPO_PRESET, f"CMakePresets.json: build preset {RPO_PRESET}: {builds.get(RPO_PRESET)}")
 
 
-def cmake_guard_run(root, n, folder, *defs):
-    """CMakeLists.txt's rpo-test-build block in CMake's script mode, with target_compile_definitions recorded."""
+RPO_MARKERS = ("# ---- rpo test build (begin) ----", "# ---- rpo test build (end) ----")
+DOA2U_TEST_MARKERS = ("# ---- doa2u fix 4 test-build options (begin) ----", "# ---- doa2u fix 4 test-build options (end) ----")
+
+
+def cmake_guard_run(root, n, folder, *defs, markers=RPO_MARKERS):
+    """A CMakeLists.txt block (between `markers`: the rpo-test-build block by default) in CMake's script mode, with
+    target_compile_definitions recorded."""
     text = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8").replace("\r\n", "\n")
-    m = re.search(r"# ---- rpo test build \(begin\) ----\n(.*?)# ---- rpo test build \(end\) ----", text, re.S)
-    check(m is not None, "CMakeLists.txt: the rpo test build block is there")
+    m = re.search(re.escape(markers[0]) + r"\n(.*?)" + re.escape(markers[1]), text, re.S)
+    check(m is not None, f"CMakeLists.txt: the block {markers[0]!r} .. {markers[1]!r} is there")
     script = os.path.join(root, f"guard_{n}.cmake")
     with open(script, "w", encoding="utf-8", newline="\n") as f:
         f.write('set(CMAKE_BINARY_DIR "${TEST_BINARY_DIR}")\n'
@@ -496,6 +501,35 @@ def test_rpo_test_cmake_guard(root):
     for i, defs in enumerate(([], ["DOA4_RPO_TEST_BUILD=OFF"])):
         code, out = cmake_guard_run(root, 20 + i, "C:/w/out/build/win-amd64-release", *defs)
         check(code == 0 and "RECORDED" not in out, f"CMake guard: {defs or 'unset'}: no define: exit {code}\n{out}")
+
+
+# ---- DOA2U fix 4 (plan P8, Task 6b): the test-build option DOA4_DOA2U_TEST_NP, off by default, never in a preset -----
+
+def test_doa2u_test_np_option(root):
+    import json
+    text = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8").replace("\r\n", "\n")
+    opts = re.findall(r'^\s*option\(\s*DOA4_DOA2U_TEST_NP\s+"[^"]*"\s+(\w+)\s*\)', text, re.M)
+    check(opts == ["OFF"], f"CMakeLists.txt: one option DOA4_DOA2U_TEST_NP, default OFF: {opts}")
+    presets = json.loads(read(os.path.join(REPO, "CMakePresets.json")).decode("utf-8"))
+    conf = {p["name"]: p for p in presets["configurePresets"]}
+    check(RPO_PRESET in conf and "win-amd64-release" in conf, f"CMakePresets.json: the presets are read: {sorted(conf)}")
+    # a preset that inherits a holder holds it too, so the direct holders are the whole answer
+    holders = sorted(n for n in conf if "DOA4_DOA2U_TEST_NP" in conf[n].get("cacheVariables", {}))
+    check(holders == [], f"CMakePresets.json: no configure preset sets DOA4_DOA2U_TEST_NP: {holders}")
+
+
+def test_doa2u_test_np_cmake_guard(root):
+    folder = "C:/w/out/build/win-amd64-release"  # the normal release folder: this option has no folder guard
+    code, out = cmake_guard_run(root, 30, folder, "DOA4_DOA2U_TEST_NP=ON", markers=DOA2U_TEST_MARKERS)
+    check(code == 0 and "RECORDED tcd(dead_or_alive_4;PRIVATE;DOA4_DOA2U_TEST_NP)" in out,
+          f"CMake guard: DOA4_DOA2U_TEST_NP=ON with the dev tag: the define reaches dead_or_alive_4: exit {code}\n{out}")
+    code, out = cmake_guard_run(root, 31, folder, "DOA4_DOA2U_TEST_NP=ON", "DOA4_RELEASE_TAG=alpha-v0.3.9",
+                                markers=DOA2U_TEST_MARKERS)
+    check(code not in (0, None) and "DOA4_DOA2U_TEST_NP" in out and "a release never" in out and "RECORDED" not in out,
+          f"CMake guard: DOA4_DOA2U_TEST_NP=ON with a release tag: refused, no define: exit {code}\n{out}")
+    for i, defs in enumerate(([], ["DOA4_DOA2U_TEST_NP=OFF"])):
+        code, out = cmake_guard_run(root, 32 + i, folder, *defs, markers=DOA2U_TEST_MARKERS)
+        check(code == 0 and "RECORDED" not in out, f"CMake guard: DOA4_DOA2U_TEST_NP {defs or 'unset'}: no define: exit {code}\n{out}")
 
 
 def test_np_build_rpo_test_verbs(root):

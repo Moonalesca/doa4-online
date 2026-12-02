@@ -220,6 +220,23 @@ if(DOA4_RPO_TEST_BUILD)
 endif()
 # ---- rpo test build (end) ----
 
+# ---- doa2u fix 4 test-build options (begin) ----
+# DOA2U fix 4: test-build options (never in a release)
+# DOA4_DOA2U_TEST_NP (plan P8, Task 6b): a record or replay process with no session (DOA4_NP=record|replay) takes the
+# lobby costume route (the costume library and the DOA2U packages), and its recording's meta carries the DOA2U library's
+# key (doa2u=). Default OFF; game target only. A cache option stays in its build folder and nothing marks the exe, so
+# every configure of a fix-4 build passes -DDOA4_DOA2U_TEST_NP=ON or =OFF explicitly; refused with a release tag.
+option(DOA4_DOA2U_TEST_NP "DOA2U fix 4: record and replay take the lobby costume route (test builds only)" OFF)
+if(DOA4_DOA2U_TEST_NP)
+    if(NOT DOA4_RELEASE_TAG STREQUAL "dev")
+        message(FATAL_ERROR "DOA4_DOA2U_TEST_NP=ON with DOA4_RELEASE_TAG=${DOA4_RELEASE_TAG}: a release never "
+            "carries the DOA2U record/replay test build")
+    endif()
+    message(STATUS "DOA4_DOA2U_TEST_NP: test build (record/replay install DOA2U costumes)")
+    target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_DOA2U_TEST_NP)
+endif()
+# ---- doa2u fix 4 test-build options (end) ----
+
 # Netplay: GekkoNet (BSD-2) for the lockstep input exchange, without its ASIO adapter (the port's transport
 # carries its packets), and miniupnpc (BSD-3) to open the host's port on the router. Both from the DOA2U
 # netplay tree (third_party/README.md).

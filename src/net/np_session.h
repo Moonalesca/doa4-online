@@ -10,8 +10,9 @@
 //   DOA4_NP_SCRIPT=<file>   pad script played from frame 0 (record)
 //   DOA4_NP_REC=<file>      recording to replay; the run quits after its last frame. A recording
 //                           made by another build, game data (default.xex), fix set, worker-order
-//                           switch (DOA4_NP_SERIAL), sweep setting or Extras tweak state is refused, and
-//                           so is one that cannot be read: np_log.txt gets a "refused: ..." or
+//                           switch (DOA4_NP_SERIAL), sweep setting or Extras tweak state is refused (in a
+//                           DOA4_DOA2U_TEST_NP test build also one made with another DOA2U library:
+//                           Host::doa2u_sha1, the doa2u key), and so is one that cannot be read: np_log.txt gets a "refused: ..." or
 //                           "cannot replay ..." line and the host is asked to quit, with no session.
 //                           The worker order the recording ran (its workers= line) is the order the
 //                           replay runs; a recording without that line runs mode 3 with a WARN workers: line
@@ -78,6 +79,11 @@ struct Host {
   // SetUpSuits' exit) when a selected costume's copies were not built (MustRefuseNotBuilt) or built copies were not
   // installed (MustRefuseExtras); two live PCs compare no meta.
   std::string extras_copies_sha1;
+  // DOA2U fix 4 plan P8 (Task 6b), test build only (DOA4_DOA2U_TEST_NP): the SHA-1 of the DOA2U library manifest
+  // (<user data>/costumes/doa2u/manifest.txt) as found at start, or "none"; "" in every other build. The record and
+  // replay starts of such a build put it in their meta as doa2u=<sha1> (np::Doa2uMetaLine), so a replay with another
+  // library is refused (MetaMismatch's eleventh key in that build).
+  std::string doa2u_sha1;
 
   // ---- online (Task 12) ----
   std::optional<handoff::Handoff> online;            // set when this process was started for a session

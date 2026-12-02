@@ -137,8 +137,8 @@ struct Recording {
 // dropped (reported in *note).
 bool DecodeRecording(std::string_view bytes, Recording* out, std::string* error,
                      std::string* note = nullptr);
-// "" when the ten keys build, data, fixes, serial, sweep, tweaks, guest, unlock, suits and extras_copies of two
-// meta texts agree (a key missing from one text, as in a version-1 recording or a phase-0 one, reads "(none)", so two
+// "" when the ten keys (eleven, with doa2u, in a DOA4_DOA2U_TEST_NP build) build, data, fixes, serial, sweep, tweaks,
+// guest, unlock, suits and extras_copies of two meta texts agree (a key missing from one text, as in a version-1 recording or a phase-0 one, reads "(none)", so two
 // metas that both lack guest and unlock agree on them); else "<key> <recorded> vs <current>; ..." in that key order. Other keys
 // are ignored: a "colours" line too (the colour costumes are in every process of the build, so no recording says
 // whether it has them). The value "unreadable" (the exe or the game data could not
@@ -154,6 +154,10 @@ std::string MetaValue(std::string_view meta, std::string_view key);
 // process refuses itself at start when a selected costume's copies were not built (doa4_extras_copies.h
 // MustRefuseNotBuilt) or built copies were not installed (MustRefuseExtras); two live PCs compare no meta.
 std::string ExtrasCopiesMetaLine(std::string_view sha1);
+// The doa2u meta line (DOA2U fix 4 plan P8, Task 6b): "" when `sha1` is empty, else "doa2u=<sha1>\n" (the shape of
+// ExtrasCopiesMetaLine). Declared and defined in every build; only a DOA4_DOA2U_TEST_NP build writes it (np_session.cpp,
+// the record and replay starts: the SHA-1 of the DOA2U library's manifest.txt, or "none") and compares it.
+std::string Doa2uMetaLine(std::string_view sha1);
 
 // ---- Fix sets (DOA4_NP_FIX; the recording's meta key "fixes") ----
 // The determinism layer's fixes in bit order: fix i is bit 1u << i (np_det_internal.h Fix, pinned there).

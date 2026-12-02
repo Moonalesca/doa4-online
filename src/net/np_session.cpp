@@ -2403,6 +2403,11 @@ void Start(Host host) {
   // the recording's guest settings (the two extra-costume boxes among them) before Build runs, so a retail PC builds
   // the same SHA-1 and agrees; a recording that carries the key would otherwise be refused "<sha1> vs (none)".
   extra += ExtrasCopiesMetaLine(s.host.extras_copies_sha1);
+#ifdef DOA4_DOA2U_TEST_NP
+  // DOA2U fix 4 plan P8 (Task 6b), test build only: the DOA2U library's key in both modes (a replay's own meta is the
+  // current side of MetaMismatch, so a recording carrying the key would otherwise be refused "<sha1> vs (none)").
+  extra += Doa2uMetaLine(s.host.doa2u_sha1);
+#endif
 
   std::string error;
   std::string note;                                      // a replay's decode note
