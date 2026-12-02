@@ -1750,10 +1750,10 @@ static void NonMemberInputRefused() {
   CHECK(!Takes(From(kThird, 101), TwoMembers()));
   CHECK(!Takes(From(kThird, 0), TwoMembers()));
   CHECK(!Takes(From(kThird, 0x7FFFFFFFu), TwoMembers()));
-  CHECK(!Takes(From(kOther ^ (0xFFull << 56), 101), TwoMembers()));  // the top byte only
-  CHECK(!Takes(From(kOther ^ 0xFFull, 101), TwoMembers()));          // the bottom byte only
-  CHECK(!Takes(From(kOther ^ (0xFFull << 32), 101), TwoMembers()));  // one middle byte, the upper half's lowest
-  CHECK(!Takes(From(kOther ^ (0xFFull << 24), 101), TwoMembers()));  // one middle byte, the lower half's highest
+  for (int k = 0; k <= 7; ++k) {  // rule 5: a sender one byte away from an id is not that id, whichever byte
+    CHECK(!Takes(From(kLocal ^ (0x01ull << (8 * k)), 101), TwoMembers()));
+    CHECK(!Takes(From(kOther ^ (0x80ull << (8 * k)), 101), TwoMembers()));
+  }
   CHECK(Takes(From(IdValue(0), 101), FourIds(1)));
   CHECK(!Takes(From(IdValue(1), 101), FourIds(1)));
   CHECK(!Takes(From(IdValue(3), 101), FourIds(3)));

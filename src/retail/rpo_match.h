@@ -22,11 +22,12 @@
 // check (loc_8242BEC0, same generated file :10589-10598); that looks the sender up in the match table (loc_8243002C,
 // :19924-19964), keeps index -1 when it finds none, and still copies sender-chosen bytes to guest memory before the
 // table (loc_82430290, :20249-20273). So the guard refuses a plain input from outside the table, a malformed one, and a
-// type-9 too short to hold its frame; controls and every other datagram pass. A refused input has no other effect the
-// game would have made: on the ended-match path (id equal to +16, :19147-19176) a non-control returns (loc_8242FB5C,
-// :19259-19264, `beq -> 0x824302f0`); on the current-match path a plain input only copies bytes and, in state 1, calls
-// sub_8242F680 (:18587-18636), which does nothing for a sender outside the table (the step to state 3 after it needs
-// the +14600 mask already empty).
+// type-9 too short to hold its frame; controls and every other datagram pass. A refused non-member input has no other
+// effect the game would have made: on the ended-match path (id equal to +16, :19147-19176) a non-control returns
+// (loc_8242FB5C, :19259-19264, `beq -> 0x824302f0`); on the current-match path a plain input only copies bytes and, in
+// state 1, calls sub_8242F680 (:18587-18636), which does nothing for a sender outside the table (the step to state 3
+// after it needs the +14600 mask already empty). A refused malformed input from a member would have set its bit, filled
+// its slot and, in state 1, cleared its mask bit; no build of the game sends one.
 
 #pragma once
 

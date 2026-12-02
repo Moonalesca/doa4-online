@@ -1609,7 +1609,8 @@ class LivePort final : public net::CarrierPort {
         // The block is guest memory, read without a lock. A torn read (an id half written) may refuse one input; the
         // game's own stall-and-resend path then asks for it again: the step sub_8242F6E0 counts its stalled frames
         // down from 4 (+68) and on the fifth sends the request (generated/default/dead_or_alive_4_recomp.11.cpp
-        // :18722-18738, :18868-18929: a type-9 control with tick + 1 and the top bit).
+        // :18722-18738, :18868-18929: a type-9 control with tick + 1 and the top bit). In state 1 (:18760-18770) that
+        // frame repeats the start control instead.
         []() -> std::optional<match::NetmatchView> {
           const uint8_t* block = g_match_block.load(std::memory_order_relaxed);
           if (block == nullptr) return std::nullopt;
