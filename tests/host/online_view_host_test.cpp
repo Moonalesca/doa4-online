@@ -1372,9 +1372,9 @@ static void TestRoomPingLines() {
   In in;
   in.retail_room = true;
   in.room_pings = {{"AKIRA", 92u}, {"KASUMI", 33u}, {"LEON", 34u}};
-  const std::vector<std::string> want = {"AKIRA: ping 92 ms, GekkoNet delay 4 frames",
-                                         "KASUMI: ping 33 ms, GekkoNet delay 2 frames",
-                                         "LEON: ping 34 ms, GekkoNet delay 3 frames"};
+  const std::vector<std::string> want = {"AKIRA: ping 92 ms, auto input delay = 4 frames",
+                                         "KASUMI: ping 33 ms, auto input delay = 2 frames",
+                                         "LEON: ping 34 ms, auto input delay = 3 frames"};
   CHECK(Describe(in).room_ping_lines == want);  // (a)
   CHECK(doa4::np::rules::DelayFromRtt(92) == 4 && doa4::np::rules::DelayFromRtt(33) == 2 &&
         doa4::np::rules::DelayFromRtt(34) == 3);
@@ -1387,11 +1387,11 @@ static void TestRoomPingLines() {
     const std::vector<std::string> got = Describe(one).room_ping_lines;
     CHECK(got.size() == 1);
     CHECK_EQ(got.empty() ? std::string() : got[0],
-             "NINA: ping " + std::to_string(ms) + " ms, GekkoNet delay " + std::to_string(frames) + " frames");  // (c)
+             "NINA: ping " + std::to_string(ms) + " ms, auto input delay = " + std::to_string(frames) + " frames");  // (c)
   }
   // (b) no value: no number and no delay, beside a member with 0 ms, whose 0 is a value
   in.room_pings = {{"NINA", std::nullopt}, {"ZERO", 0u}};
-  const std::vector<std::string> want_b = {"NINA: measuring", "ZERO: ping 0 ms, GekkoNet delay 2 frames"};
+  const std::vector<std::string> want_b = {"NINA: measuring", "ZERO: ping 0 ms, auto input delay = 2 frames"};
   CHECK(Describe(in).room_ping_lines == want_b);
   // (d) outside a DOA ONLINE room: none, whatever the entries
   in.retail_room = false;

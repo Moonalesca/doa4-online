@@ -53,8 +53,9 @@ struct View {
   std::string status_line;
   std::string rpo_line;  // In::rpo_line, drawn as its own line above the status line; "" = not drawn
   // Release plan 3, item 6: one line per entry of In::room_pings, in its order, only with In::retail_room (whatever the
-  // lobby state or in_session say): "<name>: ping N ms, GekkoNet delay M frames" with M = np::rules::DelayFromRtt(N), or
-  // "<name>: measuring" while the ping has no value. Drawn wrapped, never measured (UnwrappedNotes leaves it out).
+  // lobby state or in_session say): "<name>: ping N ms, auto input delay = M frames" with M = np::rules::DelayFromRtt(N), or
+  // "<name>: measuring" while the ping has no value. Drawn in the tab's own "Current Connections" section (only with
+  // lines), wrapped, never measured (UnwrappedNotes leaves it out).
   std::vector<std::string> room_ping_lines;
   std::string suits_line;                              // which swimsuit case the two players are in, or empty (Status::suits_text)
   std::string event_line;   // Status::event; the session_refused text when the lobby set only the flag

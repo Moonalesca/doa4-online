@@ -209,7 +209,7 @@ View Describe(const In& in) {
         v.room_ping_lines.push_back(p.name + ": measuring");
         continue;
       }
-      v.room_ping_lines.push_back(p.name + ": ping " + PingText(float(*p.ms)) + ", GekkoNet delay " +
+      v.room_ping_lines.push_back(p.name + ": ping " + PingText(float(*p.ms)) + ", auto input delay = " +
                                   std::to_string(np::rules::DelayFromRtt(int(*p.ms))) + " frames");
     }
   }
