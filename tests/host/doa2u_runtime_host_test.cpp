@@ -9,8 +9,9 @@
 // Stand-ins, both in this test only:
 // - tests/host/doa2u_shim/rex/logging/macros.h replaces the SDK's log macros (whose functions live in the SDK library
 //   no host test links); each REXLOG_* call appends one formatted line to doa4_test_log::Lines().
-// - the guest functions the runtime calls (sub_82334FE8 and eight more) are defined below as counters; the runtime
-//   only calls them, so a counter shows a call was made and with which registers.
+// - the guest functions the runtime calls (sub_82334FE8 and nine more) are defined below as counters; the runtime
+//   only calls them, so a counter shows a call was made and with which registers (the tenth, the fill sub_823538E0, can
+//   also record and clobber: FillStandIn).
 // Guest memory is a reserved 4 GB range with the pages the fixtures use committed, so REX_LOAD/REX_STORE address it
 // exactly as the game's code does (base + guest address).
 //
@@ -62,6 +63,8 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include <xmmintrin.h>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -790,6 +793,74 @@ extern "C" REX_FUNC(sub_82526CF0) { (void)base; Note("guest sub_82526CF0", ctx.r
 extern "C" REX_FUNC(sub_82537270) { (void)base; Note("guest sub_82537270", ctx.r3.u32); }
 extern "C" REX_FUNC(sub_82543010) { (void)base; Note("guest sub_82543010", ctx.r3.u32); }
 
+namespace {
+
+// DOA2U fix 4b (A3): the draw-state globals the game's fill writes, at literal addresses: the words 0x8302B8B0 -
+// 0x8302B93C (36), the words 0x8302B280 - 0x8302B28C (4) and the byte 0x82FCC7FB, in this order.
+using FillGlobals = std::array<uint32_t, 41>;
+FillGlobals GetFillGlobals() {
+  uint8_t* base = Guest();
+  FillGlobals d{};
+  for (uint32_t i = 0; i < 36; ++i) d[i] = REX_LOAD_U32(0x8302B8B0 + 4 * i);
+  for (uint32_t i = 0; i < 4; ++i) d[36 + i] = REX_LOAD_U32(0x8302B280 + 4 * i);
+  d[40] = base[0x82FCC7FB];
+  return d;
+}
+void PutFillGlobals(const FillGlobals& d) {
+  for (uint32_t i = 0; i < 36; ++i) Put32(0x8302B8B0 + 4 * i, d[i]);
+  for (uint32_t i = 0; i < 4; ++i) Put32(0x8302B280 + 4 * i, d[36 + i]);
+  Guest()[0x82FCC7FB] = uint8_t(d[40]);
+}
+
+// r0-r31, f0-f31 and ctr; the condition fields.
+std::array<PPCRegister*, 65> ContextRegisters(PPCContext& c) {
+  return {&c.r0,  &c.r1,  &c.r2,  &c.r3,  &c.r4,  &c.r5,  &c.r6,  &c.r7,  &c.r8,  &c.r9,  &c.r10, &c.r11, &c.r12,
+          &c.r13, &c.r14, &c.r15, &c.r16, &c.r17, &c.r18, &c.r19, &c.r20, &c.r21, &c.r22, &c.r23, &c.r24, &c.r25,
+          &c.r26, &c.r27, &c.r28, &c.r29, &c.r30, &c.r31, &c.f0,  &c.f1,  &c.f2,  &c.f3,  &c.f4,  &c.f5,  &c.f6,
+          &c.f7,  &c.f8,  &c.f9,  &c.f10, &c.f11, &c.f12, &c.f13, &c.f14, &c.f15, &c.f16, &c.f17, &c.f18, &c.f19,
+          &c.f20, &c.f21, &c.f22, &c.f23, &c.f24, &c.f25, &c.f26, &c.f27, &c.f28, &c.f29, &c.f30, &c.f31, &c.ctr};
+}
+std::array<PPCCRRegister*, 8> ContextFields(PPCContext& c) {
+  return {&c.cr0, &c.cr1, &c.cr2, &c.cr3, &c.cr4, &c.cr5, &c.cr6, &c.cr7};
+}
+
+// The stand-in of the game's fill sub_823538E0(r3 = p, r4 = s). It always Notes "fill" and counts its calls; a case turns
+// on the rest: `record` keeps the four palettes (the test's own byte read), the draw-state globals and r1 as they are at
+// each call; `clobber` writes another value to each of those globals and changes r0-r31, f0-f31, ctr, lr, the condition
+// fields, the guest csr and the host csr; `inside` runs at the end of the call.
+struct FillStandIn {
+  int calls = 0;
+  bool record = false, clobber = false;
+  std::vector<Bytes> palettes;
+  std::vector<FillGlobals> states;
+  std::vector<uint64_t> r1;
+  std::function<void()> inside;
+} g_fill;
+constexpr uint32_t kFillHostCsr = 0x1F80 | 0x4000 | 0x8000;  // all exceptions masked, round up, flush to zero
+
+}  // namespace
+
+extern "C" REX_FUNC(sub_823538E0) {
+  Note("fill", ctx.r3.u32, ctx.r4.u32);
+  ++g_fill.calls;
+  if (g_fill.record) {
+    g_fill.palettes.emplace_back(base + Palette(0), base + Palette(0) + 4 * 2048);
+    g_fill.states.push_back(GetFillGlobals());
+    g_fill.r1.push_back(ctx.r1.u64);
+  }
+  if (g_fill.clobber) {
+    FillGlobals d = GetFillGlobals();
+    for (auto& w : d) w = 3 * w + 1;  // differs after one call and after two (~ twice is the value again)
+    PutFillGlobals(d);
+    for (auto* r : ContextRegisters(ctx)) r->u64 = ~r->u64;
+    for (auto* f : ContextFields(ctx)) f->set_raw(~f->raw());
+    ctx.lr = ~ctx.lr;
+    ctx.fpscr.csr = ~ctx.fpscr.csr;
+    _mm_setcsr(kFillHostCsr);
+  }
+  if (g_fill.inside) g_fill.inside();
+}
+
 #define DOA2U_TEST_COPY(name) \
   void CopyOf_##name(PPCContext& __restrict ctx, uint8_t* base) { (void)base; Note("copy " #name, ctx.r3.u32); }
 namespace doa4::doa2u_copy {
@@ -909,6 +980,7 @@ void CaseHooksInertWithoutPackages() {
     if (!ok) Print(t.name, e);
     CHECK(ok);
   }
+  CHECK(g_fill.calls == 0);
 }
 
 // One package loaded: the seven copied functions run their copy (never the generated body); the seven entry/exit
@@ -2444,6 +2516,8 @@ void CaseEyesAndNeckOnOnePackage() {
 // -0.104, -0.009). t = (h2 - h4) . C3x3 (np_runs/d2u2lk/fix4/T4/tmp/fixture_t.py; CheckNeckFixture asserts > 2 mm):
 // A on T0, palette 0: (19.7, -12.7, -14.6) mm; B on T1, palette 1: (30.9, 12.0, -9.3) mm; A on T2, palette 1: (22.4,
 // -7.1, -20.0) mm; A on T2, palette 0: (19.1, -13.7, -20.0) mm.
+// fix 4b A3: a slot moves only when the game itself would fill player p from it (NeckOwner sets that state: ShowFighter),
+// and each move is followed by one fill sub_823538E0(p, s), before the generated body (FillStandIn's "fill" event).
 namespace neck = doa4::doa2u_neck;
 
 constexpr uint32_t kNeckHolder3 = 0x00300200;  // a retail holder: its model kModel2 (over kResource) is never bound
@@ -2451,6 +2525,14 @@ constexpr uint32_t kNeckTables[3] = {0x82C549F0, 0x82C549F0 + 2 * 0x190, kPivotT
 const neck::Vec3 kNeckH4[3] = {{0.0021f, -0.0870f, 0.0152f}, {-0.0034f, -0.0915f, 0.0118f}, {0.0047f, -0.0838f, 0.0189f}};
 // Slot s's character byte at literal addresses (0x830ADBE8 + s * 44 + 7, plan P5), never through kSlotCharacters.
 constexpr uint32_t kSlotCharacterAt[4] = {0x830ADBEF, 0x830ADC1B, 0x830ADC47, 0x830ADC73};
+// The game's own fill gate (A3a) at literal addresses, never through the header's constants. Players 0 and 1: the on and
+// slot bytes of their panels (0x83033B40 + p * 156 + 32, + 33). Players 2 and 3: the on, slot and hidden bytes of their
+// structs (0x830BCEB0, 0x830BC6C0; + 4, + 8, + 85). The holder words of slot k's part 0 and part 1.
+constexpr uint32_t kShownOnAt[4] = {0x83033B60, 0x83033BFC, 0x830BCEB4, 0x830BC6C4};
+constexpr uint32_t kShownSlotAt[4] = {0x83033B61, 0x83033BFD, 0x830BCEB8, 0x830BC6C8};
+constexpr uint32_t kShownHiddenAt[4] = {0, 0, 0x830BCF05, 0x830BC715};  // 0: a panel has no hidden byte
+constexpr uint32_t kTableAt[2][4] = {{0x830B5340, 0x830B5344, 0x830B5348, 0x830B534C},
+                                     {0x830B5350, 0x830B5354, 0x830B5358, 0x830B535C}};
 // Row 3 of bones 1, 17 and 21, as byte offsets from a palette's base (64 + 48, 1088 + 48, 1344 + 48).
 constexpr uint32_t kMovedAt[3] = {112, 1136, 1392};
 constexpr uint32_t kPaletteBytes = 2048, kAllPaletteBytes = 4 * 2048;
@@ -2526,10 +2608,29 @@ void CheckNeckFixture(const NeckFx& fx, const neck::Vec3& h2) {
   const neck::Words9 want = neck::Moved(fx.pristine, fx.chest, h2, fx.h4);
   for (size_t i = 0; i < 9; ++i) CHECK(want[i] != fx.pristine[i]);
 }
+// The game shows slot k for player p: p's panel or partner struct on, naming slot k, not hidden.
+void ShowFighter(uint32_t p, uint32_t k) {
+  Guest()[kShownOnAt[p]] = 1;
+  Guest()[kShownSlotAt[p]] = uint8_t(k);
+  if (kShownHiddenAt[p]) Guest()[kShownHiddenAt[p]] = 0;
+}
+// Fixture precondition: the game's gate holds for player p and slot s.
+void CheckShown(uint32_t p, uint32_t s) {
+  uint8_t* base = Guest();
+  CHECK(base[kShownOnAt[p]] != 0);
+  CHECK(base[kShownSlotAt[p]] == s);
+  CHECK(!kShownHiddenAt[p] || base[kShownHiddenAt[p]] == 0);
+  CHECK(REX_LOAD_U32(kTableAt[0][s]) != 0);
+}
+// Owner k as the game leaves it for player p's fighter in slot k: the owner's byte and holder words, the slot's holder
+// words they were copied from, and (p a player, a holder non-null) the fighter shown.
 void NeckOwner(uint32_t k, uint32_t p, uint32_t holder0, uint32_t model0, uint32_t holder1 = 0, uint32_t model1 = 0) {
   Guest()[OwnerAt(k) + eyes::kOwnerPlayer] = uint8_t(p);
   Put32(OwnerAt(k) + eyes::kOwnerHolders, holder0);
   Put32(OwnerAt(k) + eyes::kOwnerHolders + 4, holder1);
+  Put32(kTableAt[0][k], holder0);
+  Put32(kTableAt[1][k], holder1);
+  if (p < 4 && (holder0 || holder1)) ShowFighter(p, k);
   if (holder0) Put32(holder0, model0);
   if (holder1) Put32(holder1, model1);
 }
@@ -2545,7 +2646,17 @@ void InstallNeck(const std::vector<doa4::doa2u::PackageFiles>& entries) {
 }
 std::vector<Event> NeckApply() { return Drive(sub_82354DB0, 0x4103, 0x4104, 0x4105); }
 std::vector<Event> NeckRestore() { return Drive(sub_824F4878, 0x4203, 0x4204, 0x4205); }
-bool NeckApplied(const std::vector<Event>& e) { return Is(e, {{"imp sub_82354DB0", 0x4103}}); }
+// The fills an APPLY makes, in order.
+struct Fill {
+  uint32_t p, s;
+};
+// Exactly these fills, then the generated body, and nothing else.
+bool NeckApplied(const std::vector<Event>& e, const std::vector<Fill>& fills) {
+  if (e.size() != fills.size() + 1) return false;
+  for (size_t i = 0; i < fills.size(); ++i)
+    if (e[i].what != "fill" || e[i].a != fills[i].p || e[i].b != fills[i].s || e[i].c != 0) return false;
+  return Is({e.back()}, {{"imp sub_82354DB0", 0x4103}});
+}
 bool NeckRestored(const std::vector<Event>& e) { return Is(e, {{"imp sub_824F4878", 0x4203}}); }
 void NeckFrames(int n) {
   for (int i = 0; i < n; ++i) {
@@ -2555,15 +2666,16 @@ void NeckFrames(int n) {
 }
 struct NeckCounts {
   uint64_t calls = 600, corrections = 0, model = 0, mix = 0, tworow = 0, table = 0, character = 0, twoslot = 0,
-           rewritten = 0, unpaired = 0, stale = 0;
+           rewritten = 0, unpaired = 0, stale = 0, idle = 0, holder = 0;
 };
-// Exactly one progress line, and it is this one (P6's names, in P6's order).
+// Exactly one progress line, and it is this one (P6's names, in P6's order; A3's two at the end).
 void CheckNeckProgress(const NeckCounts& c) {
   const auto n = [](uint64_t v) { return std::to_string(v); };
   const std::string want = "INFO DOA2U neck progress: calls=" + n(c.calls) + " corrections=" + n(c.corrections) +
                            " model=" + n(c.model) + " mix=" + n(c.mix) + " tworow=" + n(c.tworow) + " table=" +
                            n(c.table) + " character=" + n(c.character) + " twoslot=" + n(c.twoslot) + " rewritten=" +
-                           n(c.rewritten) + " unpaired=" + n(c.unpaired) + " stale=" + n(c.stale);
+                           n(c.rewritten) + " unpaired=" + n(c.unpaired) + " stale=" + n(c.stale) + " idle=" +
+                           n(c.idle) + " holder=" + n(c.holder);
   const int lines = CountLines("DOA2U neck progress:"), exact = CountExact(want);
   if (lines != 1 || exact != 1) std::printf("  expected one line: %s\n", want.c_str());
   CHECK(lines == 1);
@@ -2591,25 +2703,30 @@ void NeckSetupMix(const Scratch& s) {
   NeckOwner(0, 0, kHolder, kModel, kNeckHolder3, kModel2);
   Put32(kModel2, kResource);
 }
-// A case whose palettes must stay byte-equal through its first frame and the 599 after it.
+// A case whose palettes must stay byte-equal through its first frame and the 599 after it, with no fill in any of them.
 void CheckNeckUntouched(int frames = 600) {
   const Bytes before = Palettes();
-  CHECK(NeckApplied(NeckApply()));
+  const int fills = g_fill.calls;
+  CHECK(NeckApplied(NeckApply(), {}));
   CHECK(Palettes() == before);
   CHECK(NeckRestored(NeckRestore()));
   CHECK(Palettes() == before);
   NeckFrames(frames - 1);
   CHECK(Palettes() == before);
+  CHECK(g_fill.calls == fills);
 }
-// A case whose palette p moves to Moved(...) on APPLY and back on RESTORE, then frames - 1 plain frames.
-void CheckNeckMoved(uint32_t p, const neck::Words9& want, int frames = 600) {
+// A case whose palette p moves to Moved(...) on APPLY and back on RESTORE, then frames - 1 plain frames; each APPLY fills
+// p's fighter, slot s, once.
+void CheckNeckMoved(uint32_t p, uint32_t s, const neck::Words9& want, int frames = 600) {
   const Bytes before = Palettes(), moved = WithWords(before, p, want);
+  const int fills = g_fill.calls;
   CHECK(moved != before);
-  CHECK(NeckApplied(NeckApply()));
+  CHECK(NeckApplied(NeckApply(), {{p, s}}));
   CHECK(Palettes() == moved);
   CHECK(NeckRestored(NeckRestore()));
   CHECK(Palettes() == before);
   NeckFrames(frames - 1);
+  CHECK(g_fill.calls == fills + frames);
 }
 
 // (a) Neck in slot 0, player 0: after APPLY row 3 of bones 1, 17, 21 of palette 0 == Moved(...) word for word and every
@@ -2617,7 +2734,7 @@ void CheckNeckMoved(uint32_t p, const neck::Words9& want, int frames = 600) {
 void CaseNeckSlot0MovedAndRestored() {
   Scratch s("neck_a");
   const NeckFx fx = NeckSetupA(s);
-  CheckNeckMoved(0, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
+  CheckNeckMoved(0, 0, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
   CheckNeckProgress({.corrections = 600});
   CHECK(NeckRejected() == 0);
   if (g_failures) DumpLog();
@@ -2636,6 +2753,8 @@ void CaseNeckNoRoleUntouched() {
   Put32(kModel2, kResource);  // never bound
   CHECK(doa4::doa2u::Active());
   CHECK(CountLines("DOA2U neck:") == 0);
+  CheckShown(0, 0);
+  CheckShown(1, 1);
   CheckNeckUntouched();
   CheckNeckSilent();
   if (g_failures) DumpLog();
@@ -2680,16 +2799,18 @@ void CaseNeckSignedZeroRowsIsTworow() {
   if (g_failures) DumpLog();
 }
 
-// (f) Slots 0 and 1 both name player 0 with the neck package: neither moves; twoslot once per frame. 300 frames x 2
-// calls = 600 calls; twoslot 300 x 1 = 300; the rejection lines name the lowest slot.
-void CaseNeckTwoSlotsOnePlayer() {
+// (f) A stale second owner slot (A3a): slots 0 and 1 both name player 0 with the neck package, and player 0's panel names
+// slot 0. Slot 0 moves and is filled, slot 1 is idle before it can count toward twoslot (until A3a: `twoslot`, neither
+// moved). 300 frames x 2 calls = 600 calls; corrections 300, idle 300, no rejection line.
+void CaseNeckStaleSecondSlotIsIdle() {
   Scratch s("neck_f");
-  NeckSetupA(s);
+  const NeckFx fx = NeckSetupA(s);
   SetNeckSlot(1, 1, kRowA.character);
   NeckOwner(1, 0, kHolder, kModel);
-  CheckNeckUntouched(300);
-  CheckNeckProgress({.twoslot = 300});
-  CHECK(CountExact("ERROR DOA2U neck rejected: twoslot player=0 slot=0") == 3);
+  ShowFighter(0, 0);
+  CheckNeckMoved(0, 0, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4), 300);
+  CheckNeckProgress({.corrections = 300, .idle = 300});
+  CHECK(NeckRejected() == 0);
   if (g_failures) DumpLog();
 }
 
@@ -2698,6 +2819,7 @@ void CaseNeckPlayerFourSkipped() {
   Scratch s("neck_g");
   NeckSetupA(s);
   Guest()[OwnerAt(0) + eyes::kOwnerPlayer] = 4;
+  CheckShown(0, 0);
   CheckNeckUntouched();
   CheckNeckSilent();
   if (g_failures) DumpLog();
@@ -2758,7 +2880,7 @@ void CaseNeckTwoPlayersEachOwnT() {
   const neck::Words9 w1 = neck::Moved(fx1.pristine, fx1.chest, kRowB.v, fx1.h4);
   CHECK(w1 != neck::Moved(fx1.pristine, fx1.chest, kRowA.v, fx0.h4));  // fixture: slot 0's row and table move it otherwise
   const Bytes before = Palettes(), moved = WithWords(WithWords(before, 0, w0), 1, w1);
-  CHECK(NeckApplied(NeckApply()));
+  CHECK(NeckApplied(NeckApply(), {{0, 0}, {1, 1}}));
   CHECK(Palettes() == moved);
   CHECK(NeckRestored(NeckRestore()));
   CHECK(Palettes() == before);
@@ -2773,7 +2895,7 @@ void CaseNeckRewrittenBoneKept() {
   Scratch s("neck_l");
   const NeckFx fx = NeckSetupA(s);
   const Bytes before = Palettes();
-  CHECK(NeckApplied(NeckApply()));
+  CHECK(NeckApplied(NeckApply(), {{0, 0}}));
   const neck::Vec3 game = {0.61f, -0.72f, 0.83f};
   for (uint32_t j = 0; j < 3; ++j) PutF(Palette(0) + kMovedAt[1] + 4 * j, game[j]);
   CHECK(NeckRestored(NeckRestore()));
@@ -2786,17 +2908,21 @@ void CaseNeckRewrittenBoneKept() {
 }
 
 // (m) A lost restore: APPLY, APPLY, then RESTORE. The second APPLY moves from the pristine rows (Moved(pristine), not
-// Moved of the moved rows) and counts stale; one RESTORE gives pristine back. 2 + 598 = 600 calls, all corrected.
+// Moved of the moved rows) and counts stale; one RESTORE gives pristine back. 2 + 598 = 600 calls, all corrected. Each of
+// the two APPLYs fills once, and both fills see the once-moved palette (A3); neither is idle.
 void CaseNeckLostRestoreStale() {
   Scratch s("neck_m");
   const NeckFx fx = NeckSetupA(s);
   const neck::Words9 once = neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4);
   CHECK(neck::Moved(once, fx.chest, kRowA.v, fx.h4) != once);  // fixture: moving twice differs from moving once
   const Bytes before = Palettes(), moved = WithWords(before, 0, once);
-  CHECK(NeckApplied(NeckApply()));
+  g_fill.record = true;
+  CHECK(NeckApplied(NeckApply(), {{0, 0}}));
   CHECK(Palettes() == moved);
-  CHECK(NeckApplied(NeckApply()));
+  CHECK(NeckApplied(NeckApply(), {{0, 0}}));
   CHECK(Palettes() == moved);
+  g_fill.record = false;
+  CHECK((g_fill.palettes == std::vector<Bytes>{moved, moved}));
   CHECK(NeckRestored(NeckRestore()));
   CHECK(Palettes() == before);
   NeckFrames(598);
@@ -2829,7 +2955,7 @@ void CaseNeckAfterEyeWriter() {
   RunEyeWriter();
   CHECK(EyesCorrected(kEyesA));
   const neck::Words9 now = Words9At(kEyeP);  // APPLY's input, read before APPLY
-  CheckNeckMoved(kEyeP, neck::Moved(now, fx.chest, kRowA.v, fx.h4), 1);
+  CheckNeckMoved(kEyeP, kEyeS, neck::Moved(now, fx.chest, kRowA.v, fx.h4), 1);
   CHECK(Words9At(kEyeP) == now);
   NeckFrames(599);
   CheckNeckProgress({.corrections = 600});
@@ -2842,7 +2968,7 @@ void CaseNeckAfterEyeWriter() {
 void CaseNeckEyeWriterInsideWindow() {
   Scratch s("neck_o");
   const NeckFx fx = NeckEyeSetup(s);
-  CHECK(NeckApplied(NeckApply()));
+  CHECK(NeckApplied(NeckApply(), {{kEyeP, kEyeS}}));
   RunEyeWriter();
   const neck::Words9 eyed = Words9At(kEyeP);
   const Bytes after_eye = Palettes();
@@ -2863,14 +2989,17 @@ void CaseNeckIdleSlotsNoTwoslot() {
   const NeckFx fx = NeckSetupA(s);
   NeckOwner(2, 0, 0, 0);
   NeckOwner(3, 0, 0, 0);
-  CheckNeckMoved(0, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
+  CheckShown(0, 0);  // fixture: an owner with null holders is not shown, so the panel still names slot 0
+  CheckNeckMoved(0, 0, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
   CheckNeckProgress({.corrections = 600});
   if (g_failures) DumpLog();
 }
 
-// (q) (A1r I3) Slot 2 with byte 0 and a registered DOA2U holder (a stale owner) beside a retail slot 0 (byte 0): with
-// the code as written, twoslot 0 and slot 2 moves palette 0 by slot 2's table T2 (Task 5 rules on it). 600 x 1 call.
-void CaseNeckStaleOwnerMovesPalette0() {
+// (q) (A1r I3, changed by A3a) Slot 2 with byte 0 and a registered DOA2U holder (a stale owner) beside a retail slot 0
+// (byte 0), which is the slot player 0's panel names: slot 2 is idle, nothing moves, nothing is filled. 600 x 1 call.
+// (Before the game's own gate joined the decision, slot 2 moved palette 0 by its own table T2: the head of a fighter the
+// game was not showing.) Control: the panel names slot 2 for one more frame: palette 0 moves and slot 2 is filled.
+void CaseNeckStaleOwner() {
   Scratch s("neck_q");
   InstallNeck({NeckEntry(s, "neckA", BuildResource(), &kRowA)});
   Bind(kModel);
@@ -2879,8 +3008,14 @@ void CaseNeckStaleOwnerMovesPalette0() {
   Put32(kModel2, kResource);  // live slot 0: retail, never bound
   NeckOwner(2, 0, kHolder, kModel);
   CheckNeckFixture(fx, kRowA.v);
-  CheckNeckMoved(0, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
-  CheckNeckProgress({.corrections = 600});
+  CheckShown(0, 2);
+  Guest()[kShownSlotAt[0]] = 0;  // 0x83033B61: the game shows slot 0
+  CheckShown(0, 0);
+  CheckNeckUntouched();
+  CheckNeckProgress({.idle = 600});
+  CHECK(NeckRejected() == 0);
+  Guest()[kShownSlotAt[0]] = 2;
+  CheckNeckMoved(0, 2, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4), 1);
   if (g_failures) DumpLog();
 }
 
@@ -2896,6 +3031,7 @@ void CaseNeckOffSwitch() {
   NeckSetupA(s);
   CHECK(CountExact("INFO DOA2U neck: neckA character=8") == 1);
   CHECK(doa4::source_neck_apply_hook != nullptr && doa4::source_neck_restore_hook != nullptr);
+  CheckShown(0, 0);
   CheckNeckUntouched();
   CheckNeckSilent();
   if (g_failures) DumpLog();
@@ -2921,7 +3057,7 @@ void CaseNeckNecklessPart1NotMix() {
   const NeckFx fx = NeckGuest(0, 0, 0, kRowA.character);
   NeckOwner(0, 0, kHolder, kModel, kHolder2, kModelB);
   CheckNeckFixture(fx, kRowA.v);
-  CheckNeckMoved(0, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
+  CheckNeckMoved(0, 0, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
   CheckNeckProgress({.corrections = 600});
   if (g_failures) DumpLog();
 }
@@ -2936,7 +3072,7 @@ void CaseNeckLastSlotLastPlayer() {
   const NeckFx fx = NeckGuest(3, 3, 2, kRowA.character);
   NeckOwner(3, 3, kHolder, kModel);
   CheckNeckFixture(fx, kRowA.v);
-  CheckNeckMoved(3, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
+  CheckNeckMoved(3, 3, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
   CheckNeckProgress({.corrections = 600});
   if (g_failures) DumpLog();
 }
@@ -2958,6 +3094,7 @@ void CaseNeckProgressCrossesWithoutLanding() {
   NeckOwner(1, 4, kHolder2, kModelB);  // frame 1: slot 1 skipped (byte 4)
   NeckFrames(1);
   Guest()[OwnerAt(1) + eyes::kOwnerPlayer] = 1;  // frames 2..: slot 1 names player 1
+  ShowFighter(1, 1);
   NeckFrames(299);
   CHECK(CountLines("DOA2U neck progress:") == 0);  // 599 calls after frame 300
   NeckFrames(1);
@@ -2965,18 +3102,19 @@ void CaseNeckProgressCrossesWithoutLanding() {
   if (g_failures) DumpLog();
 }
 
-// (w) Review M2: a mix slot is a call but never a candidate, so it never counts toward twoslot. Case (c)'s mix slot 0
-// (player 0) beside a clean candidate slot 1 naming player 0 (table T1, character 8; A on T1, palette 0: t = (22.6,
-// -10.0, -7.8) mm): slot 1 moves palette 0; per frame 2 calls, mix 1, twoslot 0, 1 correction: 300 frames give calls
-// 600, mix 300, corrections 300.
+// (w) Review M2, as A3a leaves it: case (c)'s mix slot 0 (player 0) beside a clean candidate slot 1 naming player 0 (table
+// T1, character 8; A on T1, palette 0: t = (22.6, -10.0, -7.8) mm), and player 0's panel names slot 1: slot 0 is idle
+// before its mix test, slot 1 moves palette 0 and is filled; per frame 2 calls, idle 1, mix 0, twoslot 0, 1 correction:
+// 300 frames give calls 600, idle 300, corrections 300.
 void CaseNeckMixBesideCandidateNoTwoslot() {
   Scratch s("neck_w");
   NeckSetupMix(s);
   const NeckFx fx = NeckGuest(0, 1, 1, kRowA.character);  // palette 0 again, head row 3 on T1's guard, slot 1's table
   NeckOwner(1, 0, kHolder, kModel);
   CheckNeckFixture(fx, kRowA.v);
-  CheckNeckMoved(0, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4), 300);
-  CheckNeckProgress({.corrections = 300, .mix = 300});
+  CheckShown(0, 1);
+  CheckNeckMoved(0, 1, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4), 300);
+  CheckNeckProgress({.corrections = 300, .idle = 300});
   if (g_failures) DumpLog();
 }
 
@@ -3019,17 +3157,369 @@ void NeckOffValueIsOn(const char* value, const char* scratch) {
 #endif
   Scratch s(scratch);
   const NeckFx fx = NeckSetupA(s);
-  CheckNeckMoved(0, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
+  CheckNeckMoved(0, 0, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
   CheckNeckProgress({.corrections = 600});
   if (g_failures) DumpLog();
 }
 void CaseNeckOffValueZeroIsOn() { NeckOffValueIsOn("0", "neck_z0"); }
 void CaseNeckOffValueTenIsOn() { NeckOffValueIsOn("10", "neck_z1"); }
 
+// ---- DOA2U fix 4b Task 6 (A3, A3a): the game's fill runs again after the move, behind the game's own gate -------------
+// Fixtures: the neck cases' own. Counts per 600 frames come from the progress line, fills from g_fill.calls.
+
+// The order: the move, the fill (which sees the moved palette), the generated body. 600 frames = 600 fills.
+void CaseNeckFillAfterMoveBeforeBody() {
+  Scratch s("neck_fill_order");
+  const NeckFx fx = NeckSetupA(s);
+  const Bytes before = Palettes(), moved = WithWords(before, 0, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
+  CHECK(moved != before);
+  g_fill.record = true;
+  CHECK(NeckApplied(NeckApply(), {{0, 0}}));
+  g_fill.record = false;
+  CHECK(g_fill.palettes == std::vector<Bytes>{moved});
+  CHECK(Palettes() == moved);
+  CHECK(NeckRestored(NeckRestore()));
+  CHECK(Palettes() == before);
+  NeckFrames(599);
+  CHECK(g_fill.calls == 600);
+  CheckNeckProgress({.corrections = 600});
+  CHECK(NeckRejected() == 0);
+  if (g_failures) DumpLog();
+}
+
+// r4 is the owner slot, not the player: owner slot 2 names player 1 (table T2).
+void CaseNeckFillSlotIsNotPlayer() {
+  Scratch s("neck_fill_slot");
+  InstallNeck({NeckEntry(s, "neckA", BuildResource(), &kRowA)});
+  Bind(kModel);
+  const NeckFx fx = NeckGuest(1, 2, 2, kRowA.character);
+  NeckOwner(2, 1, kHolder, kModel);
+  CheckNeckFixture(fx, kRowA.v);
+  CheckNeckMoved(1, 2, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
+  CheckNeckProgress({.corrections = 600});
+  if (g_failures) DumpLog();
+}
+
+// Player 2 (slot 1, row B, table T1): its gate is the struct 0x830BCEB0. Player 3's struct holds the off values.
+NeckFx NeckSetupPartner(const Scratch& s) {
+  InstallNeck({NeckEntry(s, "neckB", BuildResource(), &kRowB)});
+  Bind(kModel);
+  const NeckFx fx = NeckGuest(2, 1, 1, kRowB.character);
+  NeckOwner(1, 2, kHolder, kModel);
+  CheckNeckFixture(fx, kRowB.v);
+  return fx;
+}
+void SetPartnerOff(uint32_t p, uint32_t slot) {
+  Guest()[kShownOnAt[p]] = 0;
+  Guest()[kShownSlotAt[p]] = uint8_t(slot);
+  Guest()[kShownHiddenAt[p]] = 1;
+}
+void CaseNeckFillPartnerEven() {
+  Scratch s("neck_fill_even");
+  const NeckFx fx = NeckSetupPartner(s);
+  SetPartnerOff(3, 0);
+  CheckNeckMoved(2, 1, neck::Moved(fx.pristine, fx.chest, kRowB.v, fx.h4));
+  CheckNeckProgress({.corrections = 600});
+  if (g_failures) DumpLog();
+}
+// Player 3 (slot 3, row A, table T2, as (u)): the struct 0x830BC6C0; player 2's holds the off values.
+void CaseNeckFillPartnerOdd() {
+  Scratch s("neck_fill_odd");
+  InstallNeck({NeckEntry(s, "neckA", BuildResource(), &kRowA)});
+  Bind(kModel);
+  const NeckFx fx = NeckGuest(3, 3, 2, kRowA.character);
+  NeckOwner(3, 3, kHolder, kModel);
+  CheckNeckFixture(fx, kRowA.v);
+  SetPartnerOff(2, 0);
+  CheckNeckMoved(3, 3, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
+  CheckNeckProgress({.corrections = 600});
+  if (g_failures) DumpLog();
+}
+
+// Distinct values in the 41 draw-state globals (the last is the byte).
+FillGlobals DistinctFillGlobals() {
+  FillGlobals d{};
+  for (uint32_t i = 0; i < 40; ++i) d[i] = 0x51000000u + i * 0x00010203u;
+  d[40] = 0x5A;
+  return d;
+}
+
+// (k)'s two players: both palettes are moved before the first fill; each fill is its own (p, s), and the second one sees
+// the globals as they were before the first (which overwrote them all), as does the body.
+void CaseNeckFillTwoPlayers() {
+  Scratch s("neck_fill_two");
+  InstallNeck({NeckEntry(s, "neckA", BuildResource(), &kRowA), NeckEntry(s, "neckB", BuildResource2(), &kRowB)});
+  BindTo(kModel, kResource);
+  BindTo(kModelB, kResource2);
+  const NeckFx fx0 = NeckGuest(0, 0, 0, kRowA.character), fx1 = NeckGuest(1, 1, 1, kRowB.character);
+  NeckOwner(0, 0, kHolder, kModel);
+  NeckOwner(1, 1, kHolder2, kModelB);
+  CheckNeckFixture(fx0, kRowA.v);
+  CheckNeckFixture(fx1, kRowB.v);
+  const Bytes before = Palettes(),
+              moved = WithWords(WithWords(before, 0, neck::Moved(fx0.pristine, fx0.chest, kRowA.v, fx0.h4)), 1,
+                                neck::Moved(fx1.pristine, fx1.chest, kRowB.v, fx1.h4));
+  const FillGlobals want = DistinctFillGlobals();
+  PutFillGlobals(want);
+  g_fill.record = g_fill.clobber = true;
+  CHECK(NeckApplied(NeckApply(), {{0, 0}, {1, 1}}));
+  g_fill.record = g_fill.clobber = false;
+  CHECK((g_fill.palettes == std::vector<Bytes>{moved, moved}));
+  CHECK((g_fill.states == std::vector<FillGlobals>{want, want}));
+  CHECK(GetFillGlobals() == want);
+  CHECK(NeckRestored(NeckRestore()));
+  CHECK(Palettes() == before);
+  NeckFrames(299);
+  CHECK(g_fill.calls == 600);
+  CheckNeckProgress({.corrections = 600});
+  if (g_failures) DumpLog();
+}
+
+// The fills come in slot order, not player order (not in the plan's list): slot 0 names player 1, slot 1 names player 0.
+void CaseNeckFillInSlotOrder() {
+  Scratch s("neck_fill_slot_order");
+  InstallNeck({NeckEntry(s, "neckA", BuildResource(), &kRowA), NeckEntry(s, "neckB", BuildResource2(), &kRowB)});
+  BindTo(kModel, kResource);
+  BindTo(kModelB, kResource2);
+  const NeckFx fx1 = NeckGuest(1, 0, 0, kRowA.character), fx0 = NeckGuest(0, 1, 1, kRowB.character);
+  NeckOwner(0, 1, kHolder, kModel);
+  NeckOwner(1, 0, kHolder2, kModelB);
+  CheckNeckFixture(fx1, kRowA.v);
+  CheckNeckFixture(fx0, kRowB.v);
+  CHECK(NeckApplied(NeckApply(), {{1, 0}, {0, 1}}));
+  CHECK(NeckRestored(NeckRestore()));
+  if (g_failures) DumpLog();
+}
+
+// The hook called directly, on a context with a value of its own in every register and a host csr of its own (round
+// toward zero): the fill, which changes all of them, leaves none changed. The low 6 bits of the host csr are sticky
+// status, set by neck_apply's own float work, so they are masked off. r1 at the fill is the caller's.
+void CaseNeckFillRestoresGlobalsAndContext() {
+  Scratch s("neck_fill_restores");
+  NeckSetupA(s);
+  const FillGlobals want = DistinctFillGlobals();
+  PutFillGlobals(want);
+  PPCContext ctx{};
+  uint64_t v = 0x1100000000000000ull;
+  for (auto* r : ContextRegisters(ctx)) r->u64 = v += 0x0001000100010001ull;
+  ctx.r1.u64 = kStack;
+  ctx.lr = 0x82345678;
+  ctx.fpscr.csr = 0x1FA0;
+  uint32_t field = 0;
+  for (auto* f : ContextFields(ctx)) f->set_raw(++field);
+  PPCContext before = ctx;
+  g_fill.record = g_fill.clobber = true;
+  g_events.clear();
+  constexpr uint32_t kOwnCsr = 0x1F80 | 0x6000, kStatus = 0x3F;
+  CHECK(kOwnCsr != kFillHostCsr);
+  const uint32_t host = _mm_getcsr();
+  _mm_setcsr(kOwnCsr);
+  doa4::source_neck_apply_hook(ctx, Guest());
+  const uint32_t after = _mm_getcsr();
+  _mm_setcsr(host);
+  CHECK(Is(g_events, {{"fill", 0, 0}}));
+  CHECK(g_fill.r1 == std::vector<uint64_t>{kStack});
+  CHECK((after & ~kStatus) == kOwnCsr);
+  CHECK(GetFillGlobals() == want);
+  const auto now = ContextRegisters(ctx), then = ContextRegisters(before);
+  for (size_t i = 0; i < now.size(); ++i) CHECK(now[i]->u64 == then[i]->u64);
+  const auto now_fields = ContextFields(ctx), then_fields = ContextFields(before);
+  for (size_t i = 0; i < now_fields.size(); ++i) CHECK(now_fields[i]->raw() == then_fields[i]->raw());
+  CHECK(ctx.lr == before.lr);
+  CHECK(ctx.fpscr.csr == before.fpscr.csr);
+  if (g_failures) DumpLog();
+}
+
+// No lock of ours is held across the fill: another thread runs RESTORE (the four neck mutexes) and a destroy
+// (registry_mutex) while the fill runs, and comes back within 2 s. RESTORE closes the window, so palettes are not checked.
+void CaseNeckFillHoldsNoLock() {
+  Scratch s("neck_fill_no_lock");
+  NeckSetupA(s);
+  bool came_back = false;
+  g_fill.inside = [&] {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    std::thread other([&] {
+      PPCContext own{};
+      doa4::source_neck_restore_hook(own, Guest());
+      doa4::surface_destroy_hook(0);
+      std::lock_guard lock(mu);
+      done = true;
+      cv.notify_one();
+    });
+    {
+      std::unique_lock lock(mu);
+      if (!cv.wait_for(lock, std::chrono::seconds(2), [&] { return done; })) {
+        std::printf("FAIL: a neck mutex or registry_mutex is held across the fill\n");
+        std::fflush(stdout);
+        std::_Exit(4);
+      }
+    }
+    other.join();
+    came_back = true;
+  };
+  CHECK(NeckApplied(NeckApply(), {{0, 0}}));
+  CHECK(came_back);
+  g_fill.inside = nullptr;
+  if (g_failures) DumpLog();
+}
+
+// The idle cases: after one fault in the game's gate nothing moves and nothing is filled for 600 frames; each is a call
+// counted `idle`, never a rejection.
+void CheckNeckIdle() {
+  CheckNeckUntouched();
+  CheckNeckProgress({.idle = 600});
+  CHECK(NeckRejected() == 0);
+  if (g_failures) DumpLog();
+}
+void CaseNeckIdlePanelOff() {
+  Scratch s("neck_idle_panel_off");
+  NeckSetupA(s);
+  CheckShown(0, 0);
+  Guest()[kShownOnAt[0]] = 0;
+  CheckNeckIdle();
+}
+// R18: the other slot's part 0 word is non-zero, so the slot compare decides, not the table word.
+void CaseNeckIdlePanelOtherSlot() {
+  Scratch s("neck_idle_panel_other");
+  NeckSetupA(s);
+  Put32(kTableAt[0][1], kHolder2);
+  CheckShown(0, 0);
+  Guest()[kShownSlotAt[0]] = 1;
+  CheckShown(0, 1);
+  CheckNeckIdle();
+}
+void CaseNeckIdlePartnerOff() {
+  Scratch s("neck_idle_partner_off");
+  NeckSetupPartner(s);
+  CheckShown(2, 1);
+  Guest()[kShownOnAt[2]] = 0;
+  CheckNeckIdle();
+}
+void CaseNeckIdlePartnerHidden() {
+  Scratch s("neck_idle_partner_hidden");
+  NeckSetupPartner(s);
+  CheckShown(2, 1);
+  Guest()[kShownHiddenAt[2]] = 1;
+  CheckNeckIdle();
+}
+void CaseNeckIdlePartnerOtherSlot() {
+  Scratch s("neck_idle_partner_other");
+  NeckSetupPartner(s);
+  Put32(kTableAt[0][3], kHolder2);
+  CheckShown(2, 1);
+  Guest()[kShownSlotAt[2]] = 3;
+  CheckShown(2, 3);
+  CheckNeckIdle();
+}
+// The slot's part 0 holder word is zero: the game skips the fill (and draws nothing). The neck package is in part 1 and the
+// owner's part 0 is null with it, so the owner's words and the table's agree and only the gate's table word decides.
+void CaseNeckIdleSlotHolderZero() {
+  Scratch s("neck_idle_holder_zero");
+  InstallNeck({NeckEntry(s, "neckA", BuildResource(), &kRowA), NeckEntry(s, "plain", BuildResource2(), nullptr)});
+  BindTo(kModel, kResource);
+  BindTo(kModelB, kResource2);
+  NeckGuest(0, 0, 0, kRowA.character);
+  NeckOwner(0, 0, kHolder2, kModelB, kHolder, kModel);
+  CheckShown(0, 0);
+  NeckOwner(0, 0, 0, 0, kHolder, kModel);  // the table word and the owner's part 0, both now 0
+  CHECK(Guest()[kShownOnAt[0]] != 0 && Guest()[kShownSlotAt[0]] == 0);
+  CheckNeckIdle();
+}
+
+// The holder cases: a holder word the fill would use is not the owner's (a model just swapped): no move, no fill, counted
+// `holder`, never a rejection.
+void CheckNeckHolder() {
+  CheckNeckUntouched();
+  CheckNeckProgress({.holder = 600});
+  CHECK(NeckRejected() == 0);
+  if (g_failures) DumpLog();
+}
+void CaseNeckHolderPart0Differs() {
+  Scratch s("neck_holder_0");
+  NeckSetupA(s);
+  Put32(kTableAt[0][0], kHolder2);
+  CheckShown(0, 0);
+  CheckNeckHolder();
+}
+// (t)'s fixture: neck package in part 0, a DOA2U package without a neck in part 1.
+void NeckSetupTwoParts(const Scratch& s) {
+  InstallNeck({NeckEntry(s, "neckA", BuildResource(), &kRowA), NeckEntry(s, "plain", BuildResource2(), nullptr)});
+  BindTo(kModel, kResource);
+  BindTo(kModelB, kResource2);
+  NeckGuest(0, 0, 0, kRowA.character);
+  NeckOwner(0, 0, kHolder, kModel, kHolder2, kModelB);
+}
+void CaseNeckHolderPart1Differs() {
+  Scratch s("neck_holder_1");
+  NeckSetupTwoParts(s);
+  Put32(kTableAt[1][0], kNeckHolder3);
+  CheckShown(0, 0);
+  CheckNeckHolder();
+}
+void CaseNeckHolderPart1OnlyInTable() {
+  Scratch s("neck_holder_1_table");
+  NeckSetupA(s);
+  Put32(kTableAt[1][0], kHolder2);
+  CheckShown(0, 0);
+  CheckNeckHolder();
+}
+// The other direction (not in the plan's list): the owner still names a part 1 the table no longer holds.
+void CaseNeckHolderPart1OnlyInOwner() {
+  Scratch s("neck_holder_1_owner");
+  NeckSetupTwoParts(s);
+  Put32(kTableAt[1][0], 0);
+  CheckShown(0, 0);
+  CheckNeckHolder();
+}
+
+// The order of the tests: idle, then mix ... model, then holder.
+void CaseNeckIdleBeforeModel() {
+  Scratch s("neck_idle_model");
+  const NeckFx fx = NeckSetupA(s);
+  SetHeadRow3(fx, 0.002f);  // (j)'s fault
+  CheckShown(0, 0);
+  Guest()[kShownOnAt[0]] = 0;
+  CheckNeckIdle();
+}
+void CaseNeckIdleBeforeMix() {
+  Scratch s("neck_idle_mix");
+  NeckSetupMix(s);
+  CheckShown(0, 0);
+  Guest()[kShownOnAt[0]] = 0;
+  CheckNeckIdle();
+}
+void CaseNeckModelBeforeHolder() {
+  Scratch s("neck_model_holder");
+  const NeckFx fx = NeckSetupA(s);
+  SetHeadRow3(fx, 0.002f);
+  Put32(kTableAt[0][0], kHolder2);
+  CheckShown(0, 0);
+  CheckNeckUntouched();
+  CheckNeckProgress({.model = 600});
+  CHECK(CountExact("ERROR DOA2U neck rejected: model player=0 slot=0") == 3);
+  if (g_failures) DumpLog();
+}
+
+// A retail fighter (player 1, slot 1, never bound) beside the DOA2U one: one fill a frame, player 0's.
+void CaseNeckFillNotForRetail() {
+  Scratch s("neck_fill_retail");
+  const NeckFx fx = NeckSetupA(s);
+  NeckGuest(1, 1, 1, kRowA.character);
+  NeckOwner(1, 1, kNeckHolder3, kModel2);
+  Put32(kModel2, kResource);  // never bound
+  CheckShown(1, 1);
+  CheckNeckMoved(0, 0, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
+  CheckNeckProgress({.corrections = 600});
+  if (g_failures) DumpLog();
+}
+
 // ---- DOA2U fix 4b Task 2: draw()'s attachment guard compares head and eye objects with the window's saved rows ------
-// Between APPLY and RESTORE the bank draw() reads is the moved palette. `composed` is cached before APPLY in a fight and
-// refilled after it in the select box, so for draw bones 1, 17 and 21 the guard accepts either of two whole frames: the
-// one whose row 3 comes from Window::GuardRow, and the live one. These cases call the real hook
+// Between APPLY and RESTORE the bank draw() reads is the moved palette. `composed` is refilled after APPLY, in a fight
+// (A3's fill) and in the select box, so the live frame is the usual one; a draw the fill did not reach still carries the
+// pristine frame, so for draw bones 1, 17 and 21 the guard accepts either of two whole frames: the one whose row 3 comes
+// from Window::GuardRow, and the live one. These cases (whose fill stand-in refills nothing) call the real hook
 // (ctx, base, target, composed) and read the verdict from the one `surface draw rejected` line each draw adds: REFUSED
 // = the guard's text; PASSED = the next stop after it (sub_82377B18's stand-in leaves r3 = the table, never 1).
 // Fixture: the neck cases' own, with the palette where the game has it, a turned root at 0x83031300 + p * 64, bones 1,
@@ -3118,7 +3608,7 @@ NeckFx DrawSetupA(const Scratch& s) {
 void DrawApply(const NeckFx& fx) {
   const Bytes moved = WithWords(Palettes(), fx.p, neck::Moved(fx.pristine, fx.chest, kRowA.v, fx.h4));
   CHECK(moved != Palettes());
-  CHECK(NeckApplied(NeckApply()));
+  CHECK(NeckApplied(NeckApply(), {{fx.p, fx.s}}));
   CHECK(Palettes() == moved);
 }
 // One draw of player p's object through the hook: kRefused or kPassed when exactly one `surface draw rejected` line
@@ -3170,8 +3660,8 @@ void CaseDrawMovedFramePasses() {
   if (g_failures) DumpLog();
 }
 
-// The select box's order: the game refills `composed` after APPLY, from the moved palette, so the moved frame passes
-// too. Same fixture: PRISTINE(1), the fight's order, passes.
+// `composed` refilled after APPLY, from the moved palette (the fight's fill and the select box's): the moved frame passes
+// too. Same fixture: PRISTINE(1), the frame of a draw the fill did not reach, passes.
 void CaseDrawMovedComposedPasses() {
   Scratch s("draw_moved_composed");
   const NeckFx fx = DrawSetupA(s);
@@ -3267,7 +3757,7 @@ void CaseDrawTwoPlayersOwnWindow() {
   const Bytes moved =
       WithWords(WithWords(Palettes(), 0, neck::Moved(fx0.pristine, fx0.chest, kRowA.v, fx0.h4)), 1,
                 neck::Moved(fx1.pristine, fx1.chest, kRowB.v, fx1.h4));
-  CHECK(NeckApplied(NeckApply()));
+  CHECK(NeckApplied(NeckApply(), {{0, 0}, {1, 1}}));
   CHECK(Palettes() == moved);  // both windows open
   CHECK(FrameGap(own, DrawFrame(1, 1)) > 0.001);
   CHECK(FrameGap(others, own) > 0.001);
@@ -3329,7 +3819,8 @@ void CaseDrawNeckOff() {
   DrawSetupA(s);
   const surf::Matrix pristine = DrawFrame(0, 1);
   const Bytes before = Palettes();
-  CHECK(NeckApplied(NeckApply()));
+  CheckShown(0, 0);
+  CHECK(NeckApplied(NeckApply(), {}));
   CHECK(Palettes() == before);
   CHECK(Draw(0, kHolder, kHeadObject, pristine) == kPassed);
   if (g_failures) DumpLog();
@@ -3677,30 +4168,30 @@ void CaseEyeOwnersLog() {
   Scratch s("eyeo_log");
   EyeOwnersFixture(s);
   CHECK(OwnerLines() == 0);
-  CHECK(NeckApplied(NeckApply()));
+  CHECK(NeckApplied(NeckApply(), {}));
   CheckOwnerLine("first call", 1,
                  "INFO DOA2U eye owners: s0 p=0 h=0x00300000/0x00000000 r=d- s1 p=1 h=0x00300200/0x00000000 r=x- "
                  "s2 p=2 h=0x00000000/0x00000000 r=-- s3 p=7 h=0x00000000/0x00300000 r=-d box=3,1,0,2");
-  CHECK(NeckApplied(NeckApply()));
+  CHECK(NeckApplied(NeckApply(), {}));
   CHECK(OwnerLines() == 1);  // nothing changed: nothing logged
   uint8_t* base = Guest();
   base[OwnerAt(2) + eyes::kOwnerPlayer] = 3;  // an owner byte
-  CHECK(NeckApplied(NeckApply()));
+  CHECK(NeckApplied(NeckApply(), {}));
   CheckOwnerLine("owner byte", 2,
                  "INFO DOA2U eye owners: s0 p=0 h=0x00300000/0x00000000 r=d- s1 p=1 h=0x00300200/0x00000000 r=x- "
                  "s2 p=3 h=0x00000000/0x00000000 r=-- s3 p=7 h=0x00000000/0x00300000 r=-d box=3,1,0,2");
   Put32(OwnerAt(2) + eyes::kOwnerHolders, 0x00300300);  // one holder word, byte unchanged ([0x00300300] = 0: x)
-  CHECK(NeckApplied(NeckApply()));
+  CHECK(NeckApplied(NeckApply(), {}));
   CheckOwnerLine("holder word", 3,
                  "INFO DOA2U eye owners: s0 p=0 h=0x00300000/0x00000000 r=d- s1 p=1 h=0x00300200/0x00000000 r=x- "
                  "s2 p=3 h=0x00300300/0x00000000 r=x- s3 p=7 h=0x00000000/0x00300000 r=-d box=3,1,0,2");
   BindTo(kModel2, kResource);  // s1's holder word unchanged, its model now bound: x -> d
-  CHECK(NeckApplied(NeckApply()));
+  CHECK(NeckApplied(NeckApply(), {}));
   CheckOwnerLine("status only", 4,
                  "INFO DOA2U eye owners: s0 p=0 h=0x00300000/0x00000000 r=d- s1 p=1 h=0x00300200/0x00000000 r=d- "
                  "s2 p=3 h=0x00300300/0x00000000 r=x- s3 p=7 h=0x00000000/0x00300000 r=-d box=3,1,0,2");
   base[kBoxSlotAt[2]] = 9;  // one box byte
-  CHECK(NeckApplied(NeckApply()));
+  CHECK(NeckApplied(NeckApply(), {}));
   CheckOwnerLine("box byte", 5,
                  "INFO DOA2U eye owners: s0 p=0 h=0x00300000/0x00000000 r=d- s1 p=1 h=0x00300200/0x00000000 r=d- "
                  "s2 p=3 h=0x00300300/0x00000000 r=x- s3 p=7 h=0x00000000/0x00300000 r=-d box=3,1,9,2");
@@ -3711,7 +4202,7 @@ void CaseEyeOwnersLog() {
     const uint8_t v = uint8_t(10 + i);
     if (base[kBoxSlotAt[3]] == v) all_differ = false;
     base[kBoxSlotAt[3]] = v;
-    CHECK(NeckApplied(NeckApply()));
+    CHECK(NeckApplied(NeckApply(), {}));
     if (i == 58) CHECK(OwnerLines() == 64);
   }
   CHECK(all_differ);
@@ -3733,9 +4224,9 @@ void CaseEyeOwnersNeckOff() {
   Scratch s("eyeo_neck_off");
   EyeOwnersFixture(s);
   CHECK(doa4::source_neck_apply_hook != nullptr);
-  CHECK(NeckApplied(NeckApply()));
+  CHECK(NeckApplied(NeckApply(), {}));
   Guest()[OwnerAt(2) + eyes::kOwnerPlayer] = 3;
-  CHECK(NeckApplied(NeckApply()));
+  CHECK(NeckApplied(NeckApply(), {}));
   CHECK(OwnerLines() == 0);
   if (g_failures) DumpLog();
 }
@@ -3756,9 +4247,9 @@ void CaseEyeCountersDefaultSilent() {
   CHECK(EyesCorrected(kEyesA));
   CHECK(CountLines("DOA2U eye counters") == 0);
   CHECK(doa4::source_neck_apply_hook != nullptr);
-  CHECK(NeckApplied(NeckApply()));
+  CHECK(NeckApplied(NeckApply(), {}));
   Guest()[OwnerAt(0) + eyes::kOwnerPlayer] = 3;  // owner 0's byte 0 -> 3
-  CHECK(NeckApplied(NeckApply()));
+  CHECK(NeckApplied(NeckApply(), {}));
   CHECK(CountLines("DOA2U eye owners") == 0);
   if (g_failures) DumpLog();
 }
@@ -4371,7 +4862,7 @@ const Case kCases[] = {
     {"neck_c_retail_beside_is_mix", CaseNeckRetailBesideIsMix},
     {"neck_d_two_rows_is_tworow", CaseNeckTwoRowsIsTworow},
     {"neck_e_signed_zero_rows_is_tworow", CaseNeckSignedZeroRowsIsTworow},
-    {"neck_f_two_slots_one_player_is_twoslot", CaseNeckTwoSlotsOnePlayer},
+    {"neck_f_stale_second_slot_is_idle", CaseNeckStaleSecondSlotIsIdle},
     {"neck_g_player_byte_4_skipped", CaseNeckPlayerFourSkipped},
     {"neck_h_character_mismatch", CaseNeckCharacterMismatch},
     {"neck_i_table_outside_image", CaseNeckTableOutsideImage},
@@ -4382,7 +4873,7 @@ const Case kCases[] = {
     {"neck_n_after_eye_writer", CaseNeckAfterEyeWriter},
     {"neck_o_eye_writer_inside_window", CaseNeckEyeWriterInsideWindow},
     {"neck_p_idle_slots_no_twoslot", CaseNeckIdleSlotsNoTwoslot},
-    {"neck_q_stale_owner_moves_palette0", CaseNeckStaleOwnerMovesPalette0},
+    {"neck_q_stale_owner", CaseNeckStaleOwner},
     {"neck_r_off_switch", CaseNeckOffSwitch},
     {"neck_s_rejection_budget", CaseNeckRejectionBudget},
     {"neck_t_neckless_part1_not_mix", CaseNeckNecklessPart1NotMix},
@@ -4393,6 +4884,28 @@ const Case kCases[] = {
     {"neck_y_character_before_table", CaseNeckCharacterBeforeTable},
     {"neck_z0_off_value_0_is_on", CaseNeckOffValueZeroIsOn},
     {"neck_z1_off_value_10_is_on", CaseNeckOffValueTenIsOn},
+    {"neck_fill_after_move_before_body", CaseNeckFillAfterMoveBeforeBody},
+    {"neck_fill_slot_is_not_player", CaseNeckFillSlotIsNotPlayer},
+    {"neck_fill_partner_even", CaseNeckFillPartnerEven},
+    {"neck_fill_partner_odd", CaseNeckFillPartnerOdd},
+    {"neck_fill_two_players", CaseNeckFillTwoPlayers},
+    {"neck_fill_in_slot_order", CaseNeckFillInSlotOrder},
+    {"neck_fill_restores_globals_and_context", CaseNeckFillRestoresGlobalsAndContext},
+    {"neck_fill_holds_no_lock", CaseNeckFillHoldsNoLock},
+    {"neck_fill_not_for_retail", CaseNeckFillNotForRetail},
+    {"neck_idle_panel_off", CaseNeckIdlePanelOff},
+    {"neck_idle_panel_other_slot", CaseNeckIdlePanelOtherSlot},
+    {"neck_idle_partner_off", CaseNeckIdlePartnerOff},
+    {"neck_idle_partner_hidden", CaseNeckIdlePartnerHidden},
+    {"neck_idle_partner_other_slot", CaseNeckIdlePartnerOtherSlot},
+    {"neck_idle_slot_holder_zero", CaseNeckIdleSlotHolderZero},
+    {"neck_idle_before_model", CaseNeckIdleBeforeModel},
+    {"neck_idle_before_mix", CaseNeckIdleBeforeMix},
+    {"neck_holder_part0_differs", CaseNeckHolderPart0Differs},
+    {"neck_holder_part1_differs", CaseNeckHolderPart1Differs},
+    {"neck_holder_part1_only_in_table", CaseNeckHolderPart1OnlyInTable},
+    {"neck_holder_part1_only_in_owner", CaseNeckHolderPart1OnlyInOwner},
+    {"neck_model_before_holder", CaseNeckModelBeforeHolder},
     {"draw_control_no_window_passes", CaseDrawControlNoWindowPasses},
     {"draw_moved_frame_passes", CaseDrawMovedFramePasses},
     {"draw_moved_composed_passes", CaseDrawMovedComposedPasses},

@@ -42,6 +42,11 @@ constexpr std::array<uint32_t, 3> kMovedBones = {1, 17, 21};
 static_assert(kMovedBones[0] * 64 == kMovedSlots[0]);
 static_assert(kMovedBones[1] * 64 == kMovedSlots[1]);
 static_assert(kMovedBones[2] * 64 == kMovedSlots[2]);
+// The game's fill gate (A3a): panels of players 0 and 1; the partner struct of player 2 or 3 at [p & 1].
+constexpr uint32_t kPanels = 0x83033B40, kPanelStride = 156, kPanelOn = 32, kPanelSlot = 33;
+constexpr std::array<uint32_t, 2> kPartners = {0x830BCEB0, 0x830BC6C0};
+constexpr uint32_t kPartnerOn = 4, kPartnerSlot = 8, kPartnerHidden = 85;
+constexpr std::array<uint32_t, 2> kSlotHolders = {0x830B5340, 0x830B5350};  // part 0 and 1, word per slot
 
 struct Row {
   uint8_t character = 0;
