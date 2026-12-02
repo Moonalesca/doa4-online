@@ -1913,7 +1913,7 @@ static void EndNoticeKeptAndResent() {
     MwState(2, kMwMatchA);
     CHECK(live::GamePort().Send(kHostNumber, n));
     CHECK(live::ResendEnd(kMwMatchA) == 1);
-    CHECK(live::ResendEnd(kMwMatchA) == 1);  // the resend added nothing
+    CHECK(live::ResendEnd(kMwMatchA) == 1);
     want = {h, h, h};
     CHECK(MwWireIs(fake, want));
     CHECK(live::ResendEnd(kMwMatchB) == 0 && live::ResendEnd(0) == 0);

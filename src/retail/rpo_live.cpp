@@ -21,7 +21,7 @@
 #include "rpo_carrier.h"
 #include "rpo_config.h"
 #include "rpo_costume_gate.h"  // Task 21: the capture's check at the start, the rooms feed the gate
-#include "rpo_match.h"   // match-wait Task 7: LivePort::Recv's guard
+#include "rpo_match.h"   // match-wait Task 7: LivePort::Recv's guard and LivePort::Send's end notice
 #include "rpo_ping.h"    // Task 14: RttReportDue
 #include "rpo_stats.h"   // Task 16a: the player's own rows
 #include "rpo_unsent.h"  // Task 16a: the unsent stats writes

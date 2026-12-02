@@ -35,7 +35,8 @@
 // against the match table, and "match-guard nonmember_inputs=<total>" at most once a second, when the total rose (the
 // total also counts the illegal start controls and ready words Recv refused, Task 7b; no line tells them apart). The
 // match-end lines (Task 8b; in a room, whatever the state): the first resend of an id, state 2 left after a resend (not
-// proof of an ack), the give-up.
+// proof of an ack), the give-up. The counts in them are the sends that were due, not proof that any went out; `to=`
+// is logged for an id's first resend only.
 // The meter at a match-id change (review F2, ruling P5-12): the old match's unfinished second is DROPPED with no line;
 // the step hook's pending ticks/stalls (by class too) and the takes' count (the old match's) are discarded; the carrier
 // snapshot and the meter's window restart at the change frame, whose `frames` / `late` count in the new match's first

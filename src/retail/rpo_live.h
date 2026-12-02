@@ -373,7 +373,7 @@ void SetMatchRepeats(int k);
 // anyone (Task 7b), and a real fighter's late inputs after the game clears its table's ids (sub_8242F060), so a small
 // number at a match's end is not an attack. MatchGuardOn: false until Recv first judged a datagram against the block,
 // then true for good (ResetForTest, host tests only, puts all of this back to its start, and SetMatchRepeats' value to
-// 4; Task 8a m6).
+// 4; Task 8a m6). The block also turns on Send's keeping of the end notice (KeepEndNotice; ResendEnd below).
 // All three on any thread.
 void SetMatchBlock(const uint8_t* netmatch);
 uint32_t NonmemberInputs();

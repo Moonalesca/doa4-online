@@ -438,7 +438,7 @@ class GuardLine {
 // ---- Task 8b, Part 1: the test switch that loses the first end acknowledgement of each match end ----
 //
 // At the end of each match scene the game's joiner answers the lead's end notice (control -3) with one end
-// acknowledgement (control -4) and never repeats it. True iff d is one: 25 bytes or more, byte +2 == 9 and the frame
+// acknowledgement (control -4) and never repeats it unasked (it answers each repeated notice, Part 2). True iff d is one: 25 bytes or more, byte +2 == 9 and the frame
 // word (BE u32 at +21) 0xFFFFFFFC. Reads nothing else; safe on any size.
 bool IsEndAck(std::span<const uint8_t> d);
 
