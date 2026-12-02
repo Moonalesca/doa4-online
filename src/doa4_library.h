@@ -171,8 +171,8 @@ struct ParseResult {
 //   outfit <char> <label> <U: 1-4> <parts: 1-16 of part-id|none|retail:<0-254>, comma-separated>
 //   body <tpr> <cat> | body default                             exactly U, right after their outfit
 //   package <model tpr> <role>=<file> ...                       roles surface (required), arm-roll, chains,
-//                                                               head-chains, grids, accessories, materials, eyes, each
-//                                                               once; one package per model, the model being the tpr
+//                                                               head-chains, grids, accessories, materials, eyes, neck,
+//                                                               each once; one package per model, the model being the tpr
 //                                                               of a body or part line of the text
 // Any error skips the whole text ("line N: ..."; docs/COSTUME_LIBRARY.md quotes every one). Outfits come back with source
 // empty and identity zero, retail rows unchecked against her head parts (Load checks them).

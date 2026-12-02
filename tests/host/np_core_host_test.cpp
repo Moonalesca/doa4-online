@@ -327,6 +327,7 @@ static void TestExtrasCopiesKey() {
   }
   // A whole key name: "extras_copies2" and "xextras_copies" are other keys.
   { const std::string got = MetaMismatch(cur + "extras_copies2=" + a + "\nxextras_copies=" + a + "\n", cur); CHECK(got.empty()); }
+#ifndef DOA4_DOA2U_TEST_NP
   // All ten keys differ (written in reverse), and a colours line: ten parts in the list's order, no colours part.
   {
     const std::string got = MetaMismatch(
@@ -335,6 +336,51 @@ static void TestExtrasCopiesKey() {
     CHECK(got == "build a vs b; data c vs d; fixes e vs f; serial g vs h; sweep i vs j; tweaks k vs l; guest m vs n; "
                  "unlock 0 vs 1; suits o vs p; extras_copies q vs r");
   }
+#else
+  // DOA2U fix 4 (Task 6b), a DOA4_DOA2U_TEST_NP build: all eleven keys differ (written in reverse), and a colours line:
+  // eleven parts in the list's order, doa2u last, no colours part.
+  {
+    const std::string got = MetaMismatch(
+        "colours=1\ndoa2u=s\nextras_copies=q\nsuits=o\nunlock=0\nguest=m\ntweaks=k\nsweep=i\nserial=g\nfixes=e\ndata=c\nbuild=a\n",
+        "colours=2\ndoa2u=t\nextras_copies=r\nsuits=p\nunlock=1\nguest=n\ntweaks=l\nsweep=j\nserial=h\nfixes=f\ndata=d\nbuild=b\n");
+    CHECK(got == "build a vs b; data c vs d; fixes e vs f; serial g vs h; sweep i vs j; tweaks k vs l; guest m vs n; "
+                 "unlock 0 vs 1; suits o vs p; extras_copies q vs r; doa2u s vs t");
+  }
+#endif
+}
+
+// DOA2U fix 4 plan P8 (Task 6b): the doa2u meta line (the SHA-1 of the DOA2U library manifest, or "none"), written by a
+// DOA4_DOA2U_TEST_NP build's record and replay starts. MetaMismatch compares it only in such a build (the eleventh key);
+// the default build ignores it like any other key outside its list. Expected strings are written from the rule
+// ("<key> <recorded> vs <current>"), never taken from MetaMismatch's output.
+static void TestDoa2uKey() {
+#ifdef DOA4_DOA2U_TEST_NP
+  std::printf("-- TestDoa2uKey (a DOA4_DOA2U_TEST_NP build: doa2u is compared)\n");
+#else
+  std::printf("-- TestDoa2uKey (the default build: doa2u is ignored)\n");
+#endif
+  const std::string cur = "build=aa\ndata=dd\nfixes=all\nserial=default\nsweep=4\ntweaks=x=0\n";
+  // The line: "" for an empty sha1 (no key), else the key and the value on one line. Excludes: a line for an empty sha1
+  // ("doa2u=\n" reads as the value "" and disagrees with "(none)"), the newline left out (the next key would join it).
+  CHECK(Doa2uMetaLine("").empty());
+  { const std::string got = Doa2uMetaLine("ab12"); CHECK(got == "doa2u=ab12\n"); }
+  { const std::string got = Doa2uMetaLine("none"); CHECK(got == "doa2u=none\n"); }
+  { const std::string got = MetaValue(cur + Doa2uMetaLine("ab12") + "suits=same\n", "doa2u"); CHECK(got == "ab12"); }
+  const std::string with_a = cur + "doa2u=ab12\n", with_none = cur + "doa2u=none\n";
+#ifdef DOA4_DOA2U_TEST_NP
+  // A recording and a replay whose libraries differ: refused, naming the key and both values. Excludes: doa2u left out
+  // of the list.
+  { const std::string got = MetaMismatch(with_a, with_none); CHECK(got == "doa2u ab12 vs none"); }
+  // A recording without the key (an online session's) replayed by this build: refused (the accepted cost, R6).
+  { const std::string got = MetaMismatch(cur, with_a); CHECK(got == "doa2u (none) vs ab12"); }
+  // The same library on both sides: agrees. Excludes: a comparison that refuses whenever the key is present.
+  { const std::string got = MetaMismatch(with_a, with_a); CHECK(got.empty()); }
+#else
+  // The default build: the same pairs agree (doa2u is not in its list). Excludes: the key added outside the define.
+  { const std::string got = MetaMismatch(with_a, with_none); CHECK(got.empty()); }
+  { const std::string got = MetaMismatch(cur, with_a); CHECK(got.empty()); }
+  { const std::string got = MetaMismatch(with_a, with_a); CHECK(got.empty()); }
+#endif
 }
 
 // Colour generator plan Task 6: the colour slots are in every process of the build, so a recording no longer says
@@ -1410,6 +1456,7 @@ int main() {
   TestMetaMismatch();
   TestColoursKeyIgnored();
   TestExtrasCopiesKey();
+  TestDoa2uKey();
   TestMetaGuestUnlock();
   TestMaskedCopy();
   TestBlockMasks();

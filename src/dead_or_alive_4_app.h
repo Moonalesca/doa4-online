@@ -996,6 +996,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     {
       const char* np_mode = std::getenv("DOA4_NP");
       kind_ = doa4::colour_costumes::KindOf(session_.has_value(), np_mode ? np_mode : "");
+      np_mode_ = np_mode ? np_mode : "";  // DOA2U fix 4 (Task 6b): the same value, for the costume route
     }
     SetUpExtras();  // before any guest code runs: the tweaks patch tables read at boot
     SetUpSnapshotWatcher();  // before the first guest swap, so the swap counts start together
@@ -1096,6 +1097,27 @@ class DeadOrAlive4App : public rex::ReXApp {
     REXLOG_INFO("[doa4][EXTRAS] extras copies: sha1={} built={}",
                 host.extras_copies_sha1.empty() ? std::string("none") : host.extras_copies_sha1,
                 extras_built_.chrtwo.size() / 2);
+#ifdef DOA4_DOA2U_TEST_NP
+    // DOA2U fix 4 plan P8 (Task 6b), test build only: the DOA2U library's key (np::Doa2uMetaLine, record and replay): the
+    // lowercase hex SHA-1 of the bytes of <user data>/costumes/doa2u/manifest.txt (the file doa4_library.cpp ReadManifest
+    // reads) as found now, before SetUpSuits installs anything, or "none" when the file is absent or cannot be read.
+    host.doa2u_sha1 = "none";
+    try {
+      const std::filesystem::path manifest = UserData() / "costumes" / "doa2u" / "manifest.txt";
+      std::error_code size_ec;
+      const uintmax_t size = std::filesystem::file_size(manifest, size_ec);
+      if (!size_ec) {
+        std::ifstream in(manifest, std::ios::binary);
+        std::string bytes(size_t(size), '\0');
+        if (in && in.read(bytes.data(), std::streamsize(bytes.size())) && uintmax_t(in.gcount()) == size) {
+          host.doa2u_sha1 = doa4::gamefiles::Sha1Hex(bytes.data(), bytes.size());
+        }
+      }
+    } catch (...) {
+      host.doa2u_sha1 = "none";
+    }
+    REXLOG_INFO("[doa4][DOA2U] test build: library manifest sha1={}", host.doa2u_sha1);
+#endif
     host.capture = [this](doa4::photo::Image* image) { return CaptureFrame(image); };
     host.quit = [this] {
       app_context().CallInUIThreadDeferred([this] { app_context().QuitFromUIThread(); });
@@ -3089,6 +3111,15 @@ class DeadOrAlive4App : public rex::ReXApp {
   // SetUpExtras; read by SetUpSuits (OnPostSetup, later). A lobby process makes the missing colour files; a match
   // process makes none and must not run without the colour entries installed. kMatch until it is set: nothing is made.
   doa4::colour_costumes::ProcessKind kind_ = doa4::colour_costumes::ProcessKind::kMatch;
+  // DOA2U fix 4 plan P8 (Task 6b): DOA4_NP as kind_ read it (set beside it, OnPostLoadXexImage), "" when unset; the
+  // costume route reads it (colour_costumes::LobbyCostumeRoute), with kDoa2uTestNp, the test-build switch
+  // DOA4_DOA2U_TEST_NP (CMake option, test builds only; false in every other build).
+  std::string np_mode_;
+#ifdef DOA4_DOA2U_TEST_NP
+  static constexpr bool kDoa2uTestNp = true;
+#else
+  static constexpr bool kDoa2uTestNp = false;
+#endif
   // Set by the first-run setup screen (Task 5, OnFinalizePaths) before SetUpSuits runs.
   bool first_run_shown_ = false;
   // Why the finished import could not be put in place at this start ("" when it was, or there was none); Task 6 draws it in Extras.
@@ -3328,9 +3359,13 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
     if (session) suits_status_.suits = doa4::suits::SessionFiles(suits_status_);
     // The costume library (costume limit plan Task 10): a LOBBY process takes it from here; a match process (an online
-    // session, a record run, a replay) runs the code below, the 0.3.8 path, unchanged (ruling C1).
-    if (kind_ == doa4::colour_costumes::ProcessKind::kLobby) {
-      InstallLobbyCostumes(colour, colours, game_root, guard);  // also installs the DOA2U packages (never in a match process)
+    // session, a record run, a replay) runs the code below, the 0.3.8 path, unchanged (ruling C1), except a
+    // DOA4_DOA2U_TEST_NP record/replay process (test builds only; DOA2U fix 4 plan P8: no session and DOA4_NP record or
+    // replay take this route too, kind_ staying kMatch; colour_costumes::LobbyCostumeRoute).
+    if (doa4::colour_costumes::LobbyCostumeRoute(kind_, session, np_mode_, kDoa2uTestNp)) {
+      // also installs the DOA2U packages (never in a match process, except a DOA4_DOA2U_TEST_NP record/replay process
+      // (test builds only))
+      InstallLobbyCostumes(colour, colours, game_root, guard);
       return;
     }
     // The combined archives that were really put in place (empty when there are none, or when
@@ -3568,7 +3603,8 @@ class DeadOrAlive4App : public rex::ReXApp {
   }
 
   // The costume library in a LOBBY process (costume limit plan Task 10; a match process keeps the 0.3.8 path in
-  // InstallSuitsAndColours, ruling C1). Called by InstallSuitsAndColours once LoadImport has run: its status gives the
+  // InstallSuitsAndColours, ruling C1, except a DOA4_DOA2U_TEST_NP record/replay process (test builds only), which comes
+  // here with kind_ kMatch: DOA2U fix 4 plan P8). Called by InstallSuitsAndColours once LoadImport has run: its status gives the
   // swimsuit checksum and the Extras tab's text only (no overlay is built from it, no dummy pair is replaced). In order,
   // all before any guest code runs (OnPostSetup):
   //  1. library::Load (the legacy folder doax2_suits and the sub-folders of costumes/), library::Order with the seven
@@ -3911,7 +3947,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
     // The DOA2U runtime's packages (DOA2U Task 6, ruling Q6.4; third-party code, see THIRD_PARTY_NOTICES.md): installed
     // once, here, on every path of a LOBBY process (a match process never comes here: an online session, a record run and
-    // a replay install none, and every DOA2U hook there runs the generated body alone), before any guest code runs. The
+    // a replay install none, and every DOA2U hook there runs the generated body alone; except a DOA4_DOA2U_TEST_NP
+    // record/replay process (test builds only), which comes here and installs them), before any guest code runs. The
     // list holds the packages of the listed outfits the split check kept, under Apply's own gate (library in place, rows
     // on); otherwise it is empty and the log says "[doa4][DOA2U] no packages, native rendering active". A refused package
     // refuses every outfit that holds it, through the refused map (a split refusal keeps its own reason). Captures stay

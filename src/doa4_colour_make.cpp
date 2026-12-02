@@ -441,6 +441,11 @@ ProcessKind KindOf(bool session, std::string_view np_mode) {
   return (!session && np_mode.empty()) ? ProcessKind::kLobby : ProcessKind::kMatch;
 }
 
+// DOA2U fix 4 plan P8 (Task 6b); test-build-only in effect (test_np is false outside a DOA4_DOA2U_TEST_NP build).
+bool LobbyCostumeRoute(ProcessKind kind, bool session, std::string_view np_mode, bool test_np) {
+  return kind == ProcessKind::kLobby || (test_np && !session && (np_mode == "record" || np_mode == "replay"));
+}
+
 bool ShouldMake(ProcessKind kind, bool launch_refused, bool folder_overridden) {
   return kind == ProcessKind::kLobby && !launch_refused && !folder_overridden;
 }

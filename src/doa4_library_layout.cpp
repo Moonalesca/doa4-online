@@ -374,6 +374,8 @@ bool SetRole(doa2u::PackageFiles* f, const std::string& role, const std::filesys
     f->materials = path;
   } else if (role == "eyes") {
     f->eyes = path;
+  } else if (role == "neck") {
+    f->neck = path;
   } else {
     return false;
   }

@@ -374,8 +374,13 @@ std::string MetaValue(std::string_view meta, std::string_view key) {
 
 std::string MetaMismatch(std::string_view recorded, std::string_view current) {
   std::string out;
-  for (std::string_view key :
-       {"build", "data", "fixes", "serial", "sweep", "tweaks", "guest", "unlock", "suits", "extras_copies"}) {
+  for (std::string_view key : {"build", "data", "fixes", "serial", "sweep", "tweaks", "guest", "unlock", "suits",
+                               "extras_copies"
+#ifdef DOA4_DOA2U_TEST_NP
+                               ,
+                               "doa2u"  // DOA2U fix 4 (Task 6b): the eleventh key, in a DOA4_DOA2U_TEST_NP build only
+#endif
+       }) {
     const std::string a = MetaValue(recorded, key), b = MetaValue(current, key);
     // (a value "unreadable" - the build or the game data could not be hashed - agrees with nothing)
     if (a != b || a == "unreadable") out += (out.empty() ? "" : "; ") + std::string(key) + " " + a + " vs " + b;
@@ -385,6 +390,10 @@ std::string MetaMismatch(std::string_view recorded, std::string_view current) {
 
 std::string ExtrasCopiesMetaLine(std::string_view sha1) {
   return sha1.empty() ? std::string() : "extras_copies=" + std::string(sha1) + "\n";
+}
+
+std::string Doa2uMetaLine(std::string_view sha1) {
+  return sha1.empty() ? std::string() : "doa2u=" + std::string(sha1) + "\n";
 }
 
 uint32_t ParseFixSet(const char* text) {

@@ -30,6 +30,11 @@ namespace doa4::colour_costumes {
 enum class ProcessKind : uint8_t { kLobby, kMatch };
 // kMatch: a netplay session process, or DOA4_NP set to anything. kLobby: every other start.
 ProcessKind KindOf(bool session, std::string_view np_mode);
+// DOA2U fix 4 plan P8 (Task 6b): whether InstallSuitsAndColours takes the LOBBY costume route (the costume library and
+// the DOA2U packages) rather than the match route. True for kLobby; and, with test_np (the test-build switch
+// DOA4_DOA2U_TEST_NP: test-build-only in effect, false in every other build), for a process with no session whose
+// DOA4_NP is exactly "record" or "replay", while its kind stays kMatch. False otherwise.
+bool LobbyCostumeRoute(ProcessKind kind, bool session, std::string_view np_mode, bool test_np);
 // kLobby && !launch_refused && !folder_overridden
 bool ShouldMake(ProcessKind kind, bool launch_refused, bool folder_overridden);
 // Whether the colour costumes' ROWS go into this process's costume tables (their files are loaded and overlaid in every

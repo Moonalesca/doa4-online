@@ -83,7 +83,7 @@ package <model tpr file> <role>=<file> [<role>=<file> ...]
   in underwear order: A, X, Y, Start. `body default` repeats body 0 (so it cannot be the first one).
 - `package`: the DOA2U runtime files of one model, the model being the tpr of a `body` or `part` line of this source
   (the line may come anywhere after its `file` lines). Roles: `surface` (required), `arm-roll`, `chains`,
-  `head-chains`, `grids`, `accessories`, `materials`, `eyes`, each at most once. One package per model file.
+  `head-chains`, `grids`, `accessories`, `materials`, `eyes`, `neck`, each at most once. One package per model file.
 - Records: an outfit has U x R looks; look `v = r * U + u` is body `u` with row `r`'s part. With R = 1 the confirm
   buttons give `u` directly.
 
@@ -197,7 +197,9 @@ listed outfit the split check kept: one entry per model with a package (a model 
 `body default` does, once), named `<source>/<label> <model file>`, each role file read from the source folder. The roles
 map to the runtime's files of the same name; `eyes` (31 bytes: `D2EYE1`, the character, then both eyes' DOA2U pivots
 as six little-endian floats; no model hash) is checked and compared like the others, and turns that model's eyes about
-DOA2U's own pivots. The runtime reads and checks each entry; a refused entry refuses every outfit that holds it (a
+DOA2U's own pivots. `neck` (20 bytes: `D2NECK1`, the character, then DOA2U's head row, row 1 of that character's pivot
+table, as three little-endian floats; no model hash) is checked and compared like the others, and that model's
+head is drawn at DOA2U's height. The runtime reads and checks each entry; a refused entry refuses every outfit that holds it (a
 part's package shared by two outfits refuses both), with the runtime's reason:
 
 ```

@@ -11,6 +11,7 @@
 #include "doa2u_grid.h"
 #include "doa4_sha256.h"
 #include "doa4_doa2u_eyes.h"
+#include "doa4_doa2u_neck.h"
 #include <rex/logging.h>
 #if defined(_WIN32)
 #include <process.h>
@@ -23,6 +24,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -34,6 +36,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace doa4 {
@@ -71,6 +74,7 @@ struct Package {
   std::vector<AccessoryRule> accessories;
   std::vector<MaterialRule> materials;
   std::optional<doa2u_eyes::Pivots> eyes;  // DOA4 Online, Task 9: the `eyes` role (D2EYE1), when the entry has one
+  std::optional<doa2u_neck::Row> neck;  // DOA2U fix 4: the `neck` role (D2NECK1), when the entry has one
 };
 std::vector<std::shared_ptr<Package>> packages;
 std::mutex registry_mutex;
@@ -95,6 +99,23 @@ uint64_t accessory_draws=0,accessory_failures=0;
 uint64_t material_bindings=0,material_failures=0;
 uint64_t shadow_declaration_bindings=0;
 uint64_t eye_corrections=0,eye_failures=0;  // DOA4 Online, Task 9 (under registry_mutex)
+// DOA2U fix 4 (Task 4, plan P4-P6): the neck draw window. One Window per player, used only under its neck mutex. APPLY
+// and RESTORE take the four neck mutexes together, before registry_mutex (neck outer, registry inner); draw() reads one
+// player's window under that player's neck mutex alone, holding no other lock, and releases it before any
+// registry_mutex use (fix 4b). The counters are under registry_mutex.
+std::array<doa2u_neck::Window,4> neck_windows;
+std::array<std::mutex,4> neck_mutexes;
+bool neck_off=false;  // DOA4_DOA2U_NECK_OFF=1, read in InstallPackages before the hooks are set (plan P8)
+uint64_t neck_calls=0,neck_corrections=0,neck_model=0,neck_mix=0,neck_tworow=0,neck_table=0,neck_character=0,neck_twoslot=0,neck_idle=0,neck_holder=0,neck_rejections_logged=0;
+constexpr uint64_t kNeckProgressEvery=600;  // a progress line each time neck_calls crosses a multiple of this (P6)
+#ifdef DOA4_DOA2U_EYE_COUNTERS
+// DOA2U fix 4 (plan P7, Task 5; test builds only, CMake option DOA4_DOA2U_EYE_COUNTERS): the eye hook's counters, one
+// bucket per player p 0..3 and one `other` (player >= 4: eyes() does not range-check its player before the owner test),
+// under registry_mutex. A bucket logs its line on its first call and each time its calls cross a multiple of this.
+constexpr uint64_t kEyeCountersEvery=600;
+struct EyeBucket { uint64_t calls=0,owner=0,nohold=0,noeyes=0,both=0,corrected=0,failed=0; };
+std::array<EyeBucket,5> eye_buckets{};
+#endif
 std::mutex material_mutex;
 std::array<uint32_t,5> material_shaders{};
 uint32_t shadow_vertex_shader=0;
@@ -330,16 +351,63 @@ void eye_failure(const std::string& reason) {
   std::lock_guard lock(registry_mutex);++eye_failures;
   if(eye_failures<=3)REXLOG_ERROR("DOA2U eyes rejected: {}",reason);
 }
+#ifdef DOA4_DOA2U_EYE_COUNTERS
+// One call of eyes() (plan P7, test builds only): `path` is the path the call leaves on, set just before each return
+// (owner: the owner byte is not p; nohold: no holder passed the registry test; noeyes: one passed, neither has eyes;
+// both: both have eyes; corrected); it stays `failed` for every require and for either catch. The destructor adds 1 to
+// calls and 1 to that path of the player's bucket in ONE registry_mutex section, which also decides the line (the
+// bucket's first call, or its calls crossing a multiple of kEyeCountersEvery) and takes its values; the line is logged
+// after the section. Nothing escapes it (a throw out of a destructor would terminate).
+enum class EyePath { owner, nohold, noeyes, both, corrected, failed };
+struct EyeCount {
+  uint32_t player;
+  EyePath path=EyePath::failed;
+  ~EyeCount() {
+    try {
+      static constexpr const char* kNames[5]={"0","1","2","3","other"};
+      const size_t b=player<doa2u_eyes::kPlayers?player:4;
+      bool log=false;
+      EyeBucket line{};
+      {
+        std::lock_guard lock(registry_mutex);
+        EyeBucket& k=eye_buckets[b];
+        const uint64_t before=k.calls;
+        ++k.calls;
+        switch(path) {
+          case EyePath::owner:++k.owner;break;
+          case EyePath::nohold:++k.nohold;break;
+          case EyePath::noeyes:++k.noeyes;break;
+          case EyePath::both:++k.both;break;
+          case EyePath::corrected:++k.corrected;break;
+          case EyePath::failed:++k.failed;break;
+        }
+        log=before==0 || before/kEyeCountersEvery!=k.calls/kEyeCountersEvery;
+        if(log)line=k;
+      }
+      if(log)
+        REXLOG_INFO("DOA2U eye counters p={} calls={} owner={} nohold={} noeyes={} both={} corrected={} failed={}",
+            kNames[b],line.calls,line.owner,line.nohold,line.noeyes,line.both,line.corrected,line.failed);
+    }catch(...){}
+  }
+};
+#endif
 void eyes(PPCContext& ctx,uint8_t* base,uint32_t player,uint32_t slot) {
   (void)ctx;
   namespace e=doa2u_eyes;
+#ifdef DOA4_DOA2U_EYE_COUNTERS
+  EyeCount count{player};  // plan P7: counted when eyes() returns, by the path it leaves on
+#endif
   try {
     // Fix round 1 (review M1/M2, ruling Q9.9): the only candidate owner is k = s (both callers pass the owner index
     // in r5 for p <= 1 [H], tag partners [P]); its byte +0x3873F == p is a cross-check. A stale owner from an earlier
     // fight is never read.
     require(slot<e::kEyeOwners,"eye slot outside 0..3");
     const uint32_t owner=e::kOwnerBase+slot*e::kOwnerStride;
+#ifdef DOA4_DOA2U_EYE_COUNTERS
+    if(REX_LOAD_U8(owner+e::kOwnerPlayer)!=player){count.path=EyePath::owner;return;}
+#else
     if(REX_LOAD_U8(owner+e::kOwnerPlayer)!=player)return;
+#endif
     std::shared_ptr<const Package> part[2];
     for(uint32_t k=0;k<2;++k){
       const auto holder=REX_LOAD_U32(owner+e::kOwnerHolders+k*4);
@@ -350,8 +418,13 @@ void eyes(PPCContext& ctx,uint8_t* base,uint32_t player,uint32_t slot) {
       part[k]=found->second->package;
     }
     const bool eyes0=part[0] && part[0]->eyes, eyes1=part[1] && part[1]->eyes;
+#ifdef DOA4_DOA2U_EYE_COUNTERS
+    if(!eyes0 && !eyes1){count.path=part[0] || part[1]?EyePath::noeyes:EyePath::nohold;return;}
+    if(eyes0 && eyes1){eye_failure("both parts of player "+std::to_string(player)+" have eyes");count.path=EyePath::both;return;}
+#else
     if(!eyes0 && !eyes1)return;
     if(eyes0 && eyes1){eye_failure("both parts of player "+std::to_string(player)+" have eyes");return;}
+#endif
     const e::Pivots& pivots=*(eyes0?part[0]:part[1])->eyes;
     require(player<e::kPlayers,"eye player outside 0..3");
     const uint32_t table=REX_LOAD_U32(e::kPivotPointers+slot*4);
@@ -367,8 +440,265 @@ void eyes(PPCContext& ctx,uint8_t* base,uint32_t player,uint32_t slot) {
     e::Correct(slots,head,native,pivots);
     for(size_t b=0;b<2;++b)for(uint32_t j=0;j<3;++j)REX_STORE_U32(palette+e::kEyeSlots[b]+(12+j)*4,std::bit_cast<uint32_t>(slots[b][12+j]));
     std::lock_guard lock(registry_mutex);++eye_corrections;
+#ifdef DOA4_DOA2U_EYE_COUNTERS
+    count.path=EyePath::corrected;
+#endif
   }catch(const std::exception& ex){eye_failure(ex.what());}
   catch(...){eye_failure("unknown error");}
+}
+// DOA2U fix 4 (plan P3-P6, shape B; Task 4 rulings R4-R7): the neck draw window. neck_apply runs before the generated
+// body of sub_82354DB0 (once per frame, main thread): for each slot s 0..3 whose owner names a player p 0..3 and whose
+// non-null holders all pass the eye hook's test (registered, ready, resource word unchanged) with at least one carrying a
+// `neck` role, palette p's row 3 of bones 1, 17 and 21 moves by t = (h2 - h4) . C (doa4_doa2u_neck.h) and player p's
+// Window keeps the words it replaced; neck_restore runs after the generated body of sub_824F4878 and puts them back.
+// Fix 4b A3: in a fight the game copied palette p into the model entries before this point, so each move is followed by
+// one call of the game's own copy, the fill sub_823538E0(p, s) (neck_fill; main thread, no mutex held), and a move needs
+// that fill: the game's own gate must name slot s for p at this frame (neck_fill_slot; else the slot is `idle`, before
+// any other test), and the slot's two holder words must be the owner's (else `holder`, the last test). Both are counted,
+// never logged as a rejection: loading frames, stale owners and model swaps are normal. There is no fill without a move.
+// Rejections, each ending its slot: mix (a holder fails the test beside a neck one), twoslot (two candidate slots name
+// one p: neither moves, counted once per p), tworow (the two neck rows differ bit-wise), character (the row's character
+// is not the slot's), table (the slot's pivot table outside the image), model (the palette-model guard fails). Steps
+// run under the four neck mutexes taken together, registry_mutex inside them only around a lookup; the fills run after
+// they are released, the counters are bumped under registry_mutex alone after that, and every line is written after every
+// mutex is released. Writes only guest memory: the palette rows and, through the fill, the moved fighter's model entries
+// (the draw-state globals and the context are put back); never throws (a throw: at most one "error" line within the
+// rejection-line budget).
+struct NeckRejection { const char* kind=""; uint32_t player=0,slot=0; };
+doa2u_neck::Words9 neck_words(uint8_t* base,uint32_t palette) {
+  doa2u_neck::Words9 w{};
+  for(uint32_t b=0;b<3;++b)for(uint32_t j=0;j<3;++j)w[b*3+j]=REX_LOAD_U32(palette+doa2u_neck::kMovedSlots[b]+doa2u_neck::kRow3+j*4);
+  return w;
+}
+void neck_store(uint8_t* base,uint32_t palette,const doa2u_neck::Words9& w) {
+  for(uint32_t b=0;b<3;++b)for(uint32_t j=0;j<3;++j)REX_STORE_U32(palette+doa2u_neck::kMovedSlots[b]+doa2u_neck::kRow3+j*4,w[b*3+j]);
+}
+// Bit-wise, never Row == (which calls +0.0 and -0.0 equal; ledger S16).
+bool neck_same_row(const doa2u_neck::Row& a,const doa2u_neck::Row& b) {
+  if(a.character!=b.character)return false;
+  for(size_t j=0;j<3;++j)if(std::bit_cast<uint32_t>(a.v[j])!=std::bit_cast<uint32_t>(b.v[j]))return false;
+  return true;
+}
+// The slot the game would fill player p (< 4) at this frame (its own gate), or nullopt. A slot byte >= 4 is nullopt.
+std::optional<uint32_t> neck_fill_slot(uint8_t* base,uint32_t p) {
+  namespace n=doa2u_neck;
+  uint32_t slot=0;
+  if(p<2) {
+    const uint32_t panel=n::kPanels+p*n::kPanelStride;
+    if(!REX_LOAD_U8(panel+n::kPanelOn))return std::nullopt;
+    slot=REX_LOAD_U8(panel+n::kPanelSlot);
+  } else {
+    const uint32_t partner=n::kPartners[p&1];
+    if(!REX_LOAD_U8(partner+n::kPartnerOn) || REX_LOAD_U8(partner+n::kPartnerHidden))return std::nullopt;
+    slot=REX_LOAD_U8(partner+n::kPartnerSlot);
+  }
+  if(slot>=4)return std::nullopt;
+  if(!REX_LOAD_U32(n::kSlotHolders[0]+slot*4))return std::nullopt;
+  return slot;
+}
+// The draw-state globals the game's fill writes (sub_823527A8, recomp.3): the words 0x8302B8B0 - 0x8302B93C and
+// 0x8302B280 - 0x8302B28C and the byte 0x82FCC7FB, read at construction and put back at destruction.
+struct NeckFillGlobals {
+  uint8_t* base;
+  std::array<uint32_t,36> draw;
+  std::array<uint32_t,4> state;
+  uint8_t flag;
+  explicit NeckFillGlobals(uint8_t* b):base(b) {
+    for(uint32_t i=0;i<draw.size();++i)draw[i]=REX_LOAD_U32(0x8302B8B0+i*4);
+    for(uint32_t i=0;i<state.size();++i)state[i]=REX_LOAD_U32(0x8302B280+i*4);
+    flag=REX_LOAD_U8(0x82FCC7FB);
+  }
+  ~NeckFillGlobals() {
+    for(uint32_t i=0;i<draw.size();++i)REX_STORE_U32(0x8302B8B0+i*4,draw[i]);
+    for(uint32_t i=0;i<state.size();++i)REX_STORE_U32(0x8302B280+i*4,state[i]);
+    REX_STORE_U8(0x82FCC7FB,flag);
+  }
+  NeckFillGlobals(const NeckFillGlobals&)=delete;
+  NeckFillGlobals& operator=(const NeckFillGlobals&)=delete;
+};
+// The game's fill sub_823538E0(p, s); the draw-state globals and the context are as before on return. The cats of an
+// installed package must hold no 0xA1 op (its table 0x83029080 is shared by the players; 0 of 197 installed cats hold
+// one, checked 2026-12-02).
+void neck_fill(PPCContext& ctx,uint8_t* base,uint32_t p,uint32_t s) {
+  ContextGuard guard(ctx);
+  NeckFillGlobals globals(base);
+  ctx.r3.u64=p;ctx.r4.u64=s;
+  sub_823538E0(ctx,base);
+}
+void neck_error() {
+  try {
+    bool log=false;
+    {std::lock_guard lock(registry_mutex);if(neck_rejections_logged<3){++neck_rejections_logged;log=true;}}
+    if(log)REXLOG_ERROR("DOA2U neck rejected: error");
+  }catch(...){}
+}
+#ifdef DOA4_DOA2U_EYE_COUNTERS
+// DOA2U fix 4 (plan Task 5 Step 4 (A1r), ruling R4; test builds only): the owner log. neck_apply calls it once per frame
+// (main thread, before the frame's draws, on the select screen and in fights) before it takes the neck mutexes. It
+// reads the four owners' bytes (+0x3873F) and holder words (+0x38708, +0x3870C), each non-null holder's standing in the
+// eye hook's registry test (d: registered, ready, resource word unchanged; x: fails it; -: null), and the select box's
+// slot byte of each panel p (design G5, reader F4: the box calls the eye writer with s = the byte at doa2u_neck::kPanels +
+// p * kPanelStride + kPanelSlot). [holder] is read for every owner, also one whose byte is >= 4 (which neck_apply
+// skips): deliberate, the owner block is static memory holding 0 or a pointer the game wrote. Worker threads can be
+// live around this point, so the tuple is a diagnostic read, possibly mid-update. One INFO line when the tuple differs
+// from the last one logged (the first call always logs), at most kEyeOwnerLines lines per process; after the last one
+// nothing more is logged (no "suppressed" line). The comparison and the count are under registry_mutex; the line is
+// logged after it is released.
+constexpr uint64_t kEyeOwnerLines=64;
+struct EyeOwners {
+  std::array<uint32_t,4> player{};
+  std::array<uint32_t,8> holder{};  // [s * 2 + part]
+  std::array<char,8> status{};      // 'd', 'x' or '-', [s * 2 + part]
+  std::array<uint32_t,4> box{};
+  bool operator==(const EyeOwners&) const=default;
+};
+std::optional<EyeOwners> eye_owners_logged;  // the last tuple logged (under registry_mutex)
+uint64_t eye_owner_lines=0;                  // owner lines logged so far (under registry_mutex)
+void eye_owner_log(uint8_t* base) {
+  namespace e=doa2u_eyes;
+  EyeOwners t;
+  for(uint32_t s=0;s<e::kEyeOwners;++s) {
+    const uint32_t owner=e::kOwnerBase+s*e::kOwnerStride;
+    t.player[s]=REX_LOAD_U8(owner+e::kOwnerPlayer);
+    for(uint32_t k=0;k<2;++k) {
+      const uint32_t holder=REX_LOAD_U32(owner+e::kOwnerHolders+k*4);
+      t.holder[s*2+k]=holder;
+      if(!holder){t.status[s*2+k]='-';continue;}
+      const uint32_t model=REX_LOAD_U32(holder);
+      std::lock_guard lock(registry_mutex);const auto found=registry.find(model);
+      t.status[s*2+k]=found==registry.end() || !found->second->ready || REX_LOAD_U32(model)!=found->second->resource?'x':'d';
+    }
+  }
+  for(uint32_t p=0;p<e::kPlayers;++p)t.box[p]=REX_LOAD_U8(doa2u_neck::kPanels+p*doa2u_neck::kPanelStride+doa2u_neck::kPanelSlot);
+  {
+    std::lock_guard lock(registry_mutex);
+    if(eye_owner_lines>=kEyeOwnerLines || eye_owners_logged==t)return;
+    eye_owners_logged=t;++eye_owner_lines;
+  }
+  REXLOG_INFO("DOA2U eye owners: s0 p={} h=0x{:08x}/0x{:08x} r={}{} s1 p={} h=0x{:08x}/0x{:08x} r={}{} "
+      "s2 p={} h=0x{:08x}/0x{:08x} r={}{} s3 p={} h=0x{:08x}/0x{:08x} r={}{} box={},{},{},{}",
+      t.player[0],t.holder[0],t.holder[1],t.status[0],t.status[1],t.player[1],t.holder[2],t.holder[3],t.status[2],t.status[3],
+      t.player[2],t.holder[4],t.holder[5],t.status[4],t.status[5],t.player[3],t.holder[6],t.holder[7],t.status[6],t.status[7],
+      t.box[0],t.box[1],t.box[2],t.box[3]);
+}
+#endif
+void neck_apply(PPCContext& ctx,uint8_t* base) {
+  if(neck_off)return;
+#ifdef DOA4_DOA2U_EYE_COUNTERS
+  // the owner log (test builds only) in its own try: a throw there writes nothing, never escapes the hook and never
+  // skips the apply below
+  try{eye_owner_log(base);}catch(...){}
+#endif
+  namespace e=doa2u_eyes;namespace n=doa2u_neck;
+  try {
+    uint64_t calls=0,corrections=0,model=0,mix=0,tworow=0,table=0,character=0,twoslot=0,rewritten=0,unpaired=0,stale=0,idle=0,holder_count=0;
+    std::array<NeckRejection,4> rejections{};  // at most one per slot
+    size_t rejected=0;
+    struct Fill { uint32_t player=0,slot=0; };
+    std::array<Fill,4> fills{};  // the slots moved, in slot order: one fill each
+    size_t filled=0;
+    {
+      std::scoped_lock neck_lock(neck_mutexes[0],neck_mutexes[1],neck_mutexes[2],neck_mutexes[3]);
+      struct Candidate { bool on=false; uint32_t player=0; std::optional<n::Row> row[2]; };
+      std::array<Candidate,4> slots{};
+      // (c) classify the slots
+      for(uint32_t s=0;s<e::kEyeOwners;++s) {
+        const uint32_t owner=e::kOwnerBase+s*e::kOwnerStride;
+        const uint32_t p=REX_LOAD_U8(owner+e::kOwnerPlayer);
+        if(p>=e::kPlayers)continue;
+        bool all_pass=true,any_neck=false;
+        std::optional<n::Row> row[2];
+        for(uint32_t k=0;k<2;++k) {
+          const uint32_t holder=REX_LOAD_U32(owner+e::kOwnerHolders+k*4);
+          if(!holder)continue;
+          const uint32_t model_object=REX_LOAD_U32(holder);
+          std::lock_guard lock(registry_mutex);const auto found=registry.find(model_object);
+          if(found==registry.end() || !found->second->ready || REX_LOAD_U32(model_object)!=found->second->resource){all_pass=false;continue;}
+          if(found->second->package->neck){row[k]=found->second->package->neck;any_neck=true;}
+        }
+        if(!any_neck)continue;  // retail, or a DOA2U costume without a neck role: not a call
+        ++calls;
+        if(neck_fill_slot(base,p)!=s){++idle;continue;}  // the game fills p from another slot or not at all: no rejection
+        if(!all_pass){++mix;rejections[rejected++]={"mix",p,s};continue;}
+        slots[s].on=true;slots[s].player=p;slots[s].row[0]=row[0];slots[s].row[1]=row[1];
+      }
+      // (d) two or more candidate slots naming one player: none of them moves; counted once for that player (it can not
+      // fire while the gate above holds: the game names one slot per player)
+      for(uint32_t p=0;p<e::kPlayers;++p) {
+        uint32_t named=0,lowest=0;
+        for(uint32_t s=0;s<4;++s)if(slots[s].on && slots[s].player==p){if(!named)lowest=s;++named;}
+        if(named<2)continue;
+        ++twoslot;rejections[rejected++]={"twoslot",p,lowest};
+        for(auto& c:slots)if(c.on && c.player==p)c.on=false;
+      }
+      // (e) the checks, first failing one ends the slot; (f) the move
+      for(uint32_t s=0;s<4;++s) {
+        const Candidate& c=slots[s];
+        if(!c.on)continue;
+        const uint32_t p=c.player;
+        if(c.row[0] && c.row[1] && !neck_same_row(*c.row[0],*c.row[1])){++tworow;rejections[rejected++]={"tworow",p,s};continue;}
+        const n::Row& row=c.row[0]?*c.row[0]:*c.row[1];
+        if(row.character!=REX_LOAD_U8(n::kSlotCharacters+s*n::kSlotCharacterStride+n::kSlotCharacterByte)){++character;rejections[rejected++]={"character",p,s};continue;}
+        const uint32_t pivots=REX_LOAD_U32(e::kPivotPointers+s*4);
+        if(pivots<e::kImageBegin || pivots>e::kImageEnd-e::kPivotTableBytes){++table;rejections[rejected++]={"table",p,s};continue;}
+        const uint32_t palette=e::kPalettes+p*e::kPaletteStride;
+        n::Window& window=neck_windows[p];
+        const n::Words9 source=window.Source(neck_words(base,palette));
+        auto load=[&](uint32_t address){e::Matrix m;for(uint32_t i=0;i<16;++i)m[i]=std::bit_cast<float>(REX_LOAD_U32(address+i*4));return m;};
+        const e::Matrix chest=load(palette+n::kChestSlot);
+        e::Matrix head=load(palette+e::kHeadSlot);
+        for(uint32_t j=0;j<3;++j)head[12+j]=std::bit_cast<float>(source[j]);
+        n::Vec3 h4;
+        for(uint32_t j=0;j<3;++j)h4[j]=std::bit_cast<float>(REX_LOAD_U32(pivots+n::kNeckPivotRow+j*4));
+        if(!n::ModelHolds(chest,head,h4)){++model;rejections[rejected++]={"model",p,s};continue;}
+        // the fill reads the slot's holder words; the owner's are last frame's copy of them (a model swap: no rejection)
+        const uint32_t owner=e::kOwnerBase+s*e::kOwnerStride;
+        bool held=true;
+        for(uint32_t k=0;k<2;++k)held=held && REX_LOAD_U32(n::kSlotHolders[k]+s*4)==REX_LOAD_U32(owner+e::kOwnerHolders+k*4);
+        if(!held){++holder_count;continue;}
+        const n::Words9 moved=n::Moved(source,chest,row.v,h4);  // the same chest and h4 as the guard
+        neck_store(base,palette,window.Begin(source,moved));
+        ++corrections;
+        fills[filled++]={p,s};
+      }
+      for(const auto& w:neck_windows){rewritten+=w.rewritten;unpaired+=w.unpaired;stale+=w.stale;}
+    }
+    // the game's fill of every moved slot, no mutex held (A3): the model entries copied before APPLY follow the move
+    for(size_t i=0;i<filled;++i)neck_fill(ctx,base,fills[i].player,fills[i].slot);
+    // (g) counters under registry_mutex alone; the lines after it is released
+    bool progress=false;
+    std::array<uint64_t,10> total{};
+    std::array<NeckRejection,4> lines{};
+    size_t logged=0;
+    {
+      std::lock_guard lock(registry_mutex);
+      const uint64_t before=neck_calls;
+      neck_calls+=calls;neck_corrections+=corrections;neck_model+=model;neck_mix+=mix;
+      neck_tworow+=tworow;neck_table+=table;neck_character+=character;neck_twoslot+=twoslot;
+      neck_idle+=idle;neck_holder+=holder_count;
+      progress=before/kNeckProgressEvery!=neck_calls/kNeckProgressEvery;
+      total={neck_calls,neck_corrections,neck_model,neck_mix,neck_tworow,neck_table,neck_character,neck_twoslot,neck_idle,neck_holder};
+      for(size_t i=0;i<rejected && neck_rejections_logged<3;++i){++neck_rejections_logged;lines[logged++]=rejections[i];}
+    }
+    for(size_t i=0;i<logged;++i)REXLOG_ERROR("DOA2U neck rejected: {} player={} slot={}",lines[i].kind,lines[i].player,lines[i].slot);
+    if(progress)
+      REXLOG_INFO("DOA2U neck progress: calls={} corrections={} model={} mix={} tworow={} table={} character={} twoslot={} rewritten={} unpaired={} stale={} idle={} holder={}",
+          total[0],total[1],total[2],total[3],total[4],total[5],total[6],total[7],rewritten,unpaired,stale,total[8],total[9]);
+  }catch(...){neck_error();}
+}
+void neck_restore(PPCContext& ctx,uint8_t* base) {
+  (void)ctx;
+  if(neck_off)return;
+  namespace e=doa2u_eyes;
+  try {
+    std::scoped_lock neck_lock(neck_mutexes[0],neck_mutexes[1],neck_mutexes[2],neck_mutexes[3]);
+    for(uint32_t p=0;p<e::kPlayers;++p) {
+      doa2u_neck::Window& window=neck_windows[p];
+      if(!window.open)continue;  // never End on a closed window: `unpaired` stays 0 (P6)
+      const uint32_t palette=e::kPalettes+p*e::kPaletteStride;
+      if(const auto words=window.End(neck_words(base,palette)))neck_store(base,palette,*words);
+    }
+  }catch(...){neck_error();}
 }
 uint64_t grid_select(uint8_t* base,uint32_t descriptor) {
   try {
@@ -509,8 +839,32 @@ void draw(PPCContext& ctx,uint8_t* base,uint32_t target,uint32_t composed) {
       local[i]=matrix(base,bank_address+uint32_t(i)*64);
       physical[i]=d2::Multiply(root,local[i]);
     }
-    double difference=0;
-    for(size_t i=0;i<16;++i) difference=std::max(difference,std::abs(actual_draw[i]-physical[found->draw_bone][i]));
+    // DOA2U fix 4b: APPLY moves row 3 of bones 1, 17 and 21 in palette `actor`, so an object on one of them has two
+    // right frames. Its matrix is refilled after APPLY, in a fight by APPLY's own fill (neck_fill, A3) and in the select box
+    // by the game (sub_82411948 -> sub_8234EDD8 -> sub_823538E0): the live, moved frame, the usual one. A draw the fill did
+    // not reach carries the matrix the game composed before APPLY: `reference` takes row 3 from that player's window
+    // (GuardRow: the pristine words, or the live ones when the window is closed or the game rewrote the bone). The guard
+    // accepts either whole frame; that cannot misplace the piece, since Evaluate lands it at physical[bone1] either way.
+    // Every other object has only the live frame.
+    auto reference=physical[found->draw_bone];
+    const auto moved=std::find(doa2u_neck::kMovedBones.begin(),doa2u_neck::kMovedBones.end(),found->draw_bone);
+    if(!neck_off && moved!=doa2u_neck::kMovedBones.end() && bank_address==doa2u_eyes::kPalettes+actor*doa2u_eyes::kPaletteStride) {
+      const auto b=size_t(moved-doa2u_neck::kMovedBones.begin());
+      std::array<uint32_t,3> row;
+      {
+        std::lock_guard lock(neck_mutexes[actor]);
+        row=neck_windows[actor].GuardRow(b,neck_words(base,bank_address));
+      }
+      auto bone=local[found->draw_bone];
+      for(size_t j=0;j<3;++j) bone[12+j]=std::bit_cast<float>(row[j]);
+      reference=d2::Multiply(root,bone);
+    }
+    double difference=0,live_difference=0;
+    for(size_t i=0;i<16;++i) {
+      difference=std::max(difference,std::abs(actual_draw[i]-reference[i]));
+      live_difference=std::max(live_difference,std::abs(actual_draw[i]-physical[found->draw_bone][i]));
+    }
+    difference=std::min(difference,live_difference);
     require(difference<3e-5,"actual object attachment differs from declared source draw frame");
     // Source frame construction belongs to the model bank before actor/world
     // placement. Native physical forearms already contain their first blend.
@@ -594,6 +948,9 @@ void draw(PPCContext& ctx,uint8_t* base,uint32_t target,uint32_t composed) {
         submission_samples.insert_or_assign(declaration(base,model,target),SubmissionSample{
             model,instance->resource,instance->generation,target,frame,uint32_t(calls),found->vertices,stride,pointer,actual_draw});
       }
+      // attachment_error is the guard's `difference`: on a moved frame the smaller of the two gaps (live frame, saved
+      // frame), so the line does not say which of them the draw carried; nothing reads the line's value as a test. The
+      // capture above holds actual_draw beside the live bank only, so a draw of the saved frame differs there by the move.
       REXLOG_INFO("DOA2U surface write: actor={} slot={} object={} generation={} calls={} buffer={} frame={} attachment_error={:.8g} capture={}",
                   actor,slot,target,instance->generation,calls,selected,frame,difference,file.string());
     }
@@ -612,7 +969,7 @@ namespace {
 // entries naming one model can be compared role by role.
 struct RoleBytes {
   std::vector<uint8_t> surface;
-  std::optional<std::vector<uint8_t>> arm_roll,chains,head_chains,grids,accessories,materials,eyes;
+  std::optional<std::vector<uint8_t>> arm_roll,chains,head_chains,grids,accessories,materials,eyes,neck;
   bool operator==(const RoleBytes&) const = default;
 };
 long long process_id() {
@@ -720,6 +1077,12 @@ std::shared_ptr<Package> ReadPackage(const doa2u::PackageFiles& files,RoleBytes&
     package.eyes=doa2u_eyes::ParseFile(bytes,&reason);
     if(!package.eyes) throw std::runtime_error(reason);
   }
+  if(files.neck){  // DOA2U fix 4 (Task 3): D2NECK1, 20 bytes, no model hash
+    const auto& bytes=*(roles.neck=read_role(*files.neck,doa2u_neck::kFileBytes,"neck","oversized neck file"));
+    std::string reason;
+    package.neck=doa2u_neck::ParseFile(bytes,&reason);
+    if(!package.neck) throw std::runtime_error(reason);
+  }
   return result;
 }
 std::string joined(const std::vector<std::string>& names) {
@@ -788,6 +1151,7 @@ InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
       REXLOG_INFO("DOA2U package loaded: {} objects={} source_chains={} source_grid_terminals={} source_accessories={} source_materials={}",
           joined(package->names),package->mapping.size(),package->head_chains.size(),package->grids.records.size(),package->accessories.size(),package->materials.size());
       if(package->eyes) REXLOG_INFO("DOA2U eyes: {} character={}",joined(package->names),int(package->eyes->character));
+      if(package->neck) REXLOG_INFO("DOA2U neck: {} character={}",joined(package->names),int(package->neck->character));
     }
     // Captures (diagnostic .bin files written during play) only on request: the file doa2u-capture.enabled in the
     // user data logs folder (the patch turned them on by default).
@@ -803,6 +1167,8 @@ InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
     // Nothing below throws: the hooks are set only once every package is in place.
     capture_enabled=captures;capture_root=std::move(root);
     packages.assign(accepted.begin(),accepted.end());
+    // DOA2U fix 4 (P8, R7): DOA4_DOA2U_NECK_OFF=1 (exactly "1") leaves the neck window inert; the hooks are set either way.
+    {const char* off=std::getenv("DOA4_DOA2U_NECK_OFF");neck_off=off && std::string_view(off)=="1";}
     surface_bind_hook=binding;surface_draw_hook=draw;surface_destroy_hook=destroy;
     surface_submit_hook=capture_enabled?submit:nullptr;
     source_chain_hook=head_chain;
@@ -811,6 +1177,7 @@ InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
     source_material_hook=material;
     source_effect_hook=effect;
     source_eyes_hook=eyes;  // DOA4 Online, Task 9: set with the others, before `active`
+    source_neck_apply_hook=neck_apply;source_neck_restore_hook=neck_restore;  // DOA2U fix 4 (R7), before `active`
     active.store(true,std::memory_order_release);  // after every hook: a wrapper that sees it sees them
     result.loaded=int(accepted.size());
   } catch(const std::exception& e) {

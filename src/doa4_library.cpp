@@ -185,7 +185,7 @@ bool RowNameText(std::string_view text) {
 }
 
 constexpr std::string_view kRoles[] = {"surface", "arm-roll", "chains",    "head-chains",
-                                       "grids",   "accessories", "materials", "eyes"};
+                                       "grids",   "accessories", "materials", "eyes", "neck"};
 
 // The format 2 lines after the header, one call per line, then Finish. Each returns "" or the error ("line N: ...").
 class Format2 {

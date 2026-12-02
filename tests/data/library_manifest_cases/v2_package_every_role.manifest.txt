@@ -9,6 +9,7 @@ file k1u2-body.cat 2050 7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d
 file k1u4-body.tpr 4200 8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e
 file k1u4-body.cat 2100 9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f
 file k2-body.tpr 8192 c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+file k1-neck.bin 20 d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4
 outfit 3 k1 1 none
 body k1-body.tpr k1-body.cat
-package k1-body.tpr surface=k1-surface.bin arm-roll=k1-chains.bin chains=hair1-surface.bin head-chains=k1u2-body.tpr grids=k1u2-body.cat accessories=k1u4-body.tpr materials=k1u4-body.cat eyes=k2-body.tpr
+package k1-body.tpr surface=k1-surface.bin arm-roll=k1-chains.bin chains=hair1-surface.bin head-chains=k1u2-body.tpr grids=k1u2-body.cat accessories=k1u4-body.tpr materials=k1u4-body.cat eyes=k2-body.tpr neck=k1-neck.bin
