@@ -4,8 +4,9 @@
 //
 // Fixtures. MakeInput is a STAND-IN for the game's input builder (sub_8242F368), written from the layout in
 // rpo_match.h. No captured datagram exists to check it against, so every check here that builds its input with
-// MakeInput is a consistency check between the stand-in and the codec; the layout itself is first checked against the
-// real game in the plan's Task 8 (first pair run). ParseInputReadsFields pins MakeInput's bytes at their offsets.
+// MakeInput is a consistency check between the stand-in and the codec; the plan's Task 8 pair run M1 ran on the layout
+// (2026-12-02): it was the first check against the real game. ParseInputReadsFields pins MakeInput's bytes at their
+// offsets.
 // MakeInput fills the input bytes with byte = frame * 31 + offset, so pieces differ per frame and per offset and a
 // swapped length or a wrong span shows. The look-alike refusals are told apart by construction: RefusesBadPrimary has
 // the primary bad and every repeat good; RefusesNonInputPiece a good primary and the MIDDLE repeat bad;

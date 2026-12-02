@@ -79,13 +79,15 @@ constexpr uint32_t kMwNetmatch = doa4::rp::hash::kNetmatch;  // 0x830C1CB0
 constexpr uint32_t kMwFightCaller = 0x82403E8C;              // MW-12: the fight handler's call of the step
 constexpr int64_t kMwLateUs = 25000;                         // a frame gap above this counts `late`
 
-// Written by the step hook (any guest thread), read by OnFrameTop.
+// Written by OnFrameTop every frame, read by both hooks.
 std::atomic<bool> g_in_room{false};
+// Written by the step hook (any guest thread); OnFrameTop folds them into its second.
 std::atomic<uint32_t> g_ticks{0};
 std::atomic<uint32_t> g_stalls{0};
 std::atomic<uint32_t> g_step_ticks[3] = {};   // Task 8a: the step hook's ticks and stalls by StepClass (0..2)
 std::atomic<uint32_t> g_step_stalls[3] = {};
-std::atomic<uint32_t> g_taken{0};  // Task 8a: datagrams the scheduler hook's takes dispatched
+// Task 8a: datagrams the takes dispatched. Written by the scheduler hook; OnFrameTop folds it as the ones above.
+std::atomic<uint32_t> g_taken{0};
 std::mutex g_latch_mu;  // guards g_latch only
 mt::ScopeLatch g_latch;
 

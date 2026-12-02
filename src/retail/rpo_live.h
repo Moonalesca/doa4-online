@@ -356,7 +356,8 @@ uint32_t FinishGameCreate(uint32_t ticket);
 std::optional<uint8_t> ReportTypeFor(uint32_t message);
 uint64_t CurrentSid();  // 0 = none (a session id always has its top byte 0x80)
 
-// Match-wait plan Task 5 (ruling P5-6), for rpo_match_hooks.cpp's frame-top wait (the frame step's thread):
+// Match-wait plan Task 5 (ruling P5-6), for rpo_match_hooks.cpp's frame-top wait (the frame step's thread); its
+// scheduler hook (Task 8a) calls MatchCarrier too:
 // MatchCarrier = the process carrier while it runs, else nullptr. InRoom = Online() && CurrentSid() != 0 &&
 // MatchCarrier() != nullptr. SetMatchRepeats stores clamp(k, 0, 4) (initially 4), which the carrier of an online start
 // reads as CarrierConfig::repeats; this file names no cvar (host runners link it), the hook file passes the cvar's value
