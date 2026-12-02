@@ -4112,8 +4112,48 @@ def test_posix_manifest_covers_every_runner(root):
     check(not odd, f"posix manifest: each left-out reason starts with one of {LEFT_OUT_STARTS}: {odd}")
     attrs = read(os.path.join(REPO, ".gitattributes")).decode("ascii").replace("\r\n", "\n").split("\n")
     want = [p + " text eol=lf" for p in (".github/workflows/linux-build.yml", "tools/run_host_tests_posix.py",
-                                         "tests/host/posix_manifest.txt")]
-    check(all(w in attrs for w in want), f".gitattributes: the three Linux job files are 'text eol=lf': {attrs}")
+                                         "tests/host/posix_manifest.txt", "tests/host/posix_sdk_manifest.txt")]
+    check(all(w in attrs for w in want), f".gitattributes: the four Linux job files are 'text eol=lf': {attrs}")
+
+
+POSIX_SDK_MANIFEST = os.path.join(HOST, "posix_sdk_manifest.txt")
+# The SDK's tests/host/run_<name>_test.bat files at 2b29d604 (the SDK the 0.3.9 line pins), written out from
+# `git ls-tree --name-only 2b29d604 tests/host/`: the SDK list names each once. The Linux job compares the list with the
+# SDK checkout itself (--check-names --repo); this copy is what the suite can see without an SDK.
+SDK_HOST_RUNNERS = ("blend_factor_select", "box_input", "keybinds", "output_gain", "output_speed", "pad_refresher",
+                    "pad_remap", "pad_vibration", "speakers", "submit_snapshot", "xma_loop_data", "xma_loop_seam")
+
+
+def test_linux_sdk_list(root):
+    # the SDK's host tests the Linux job runs: judged by their own summary line, listed in posix_sdk_manifest.txt
+    rht = load("run_host_tests")
+    ok = "submit_snapshot host test: 57 checks, 0 failures\n"
+    bad = "submit_snapshot host test: 57 checks, 2 failures\n"
+    got = rht.judge("submit_snapshot", ok, 0)
+    check(got[:2] == ("passed", 57), f"sdk list: judge reads submit_snapshot's own summary line, 57 checks: {got}")
+    got = rht.judge("submit_snapshot", bad, 1)
+    check(got[0] == "FAILED", f"sdk list: submit_snapshot with 2 failures and exit 1 is FAILED: {got}")
+    # the likeliest wrong pass pattern takes any failure count; exit 0 must not rescue a line that says 2 failures
+    got = rht.judge("submit_snapshot", bad, 0)
+    check(got[0] == "FAILED", f"sdk list: submit_snapshot with 2 failures is FAILED even at exit 0: {got}")
+    # the entry is the one judge() uses for the name (the DEFAULT line is not submit_snapshot's) ...
+    got = rht.judge("submit_snapshot", "PASSED: 57 checks, 0 failures\n", 0)
+    check(got[0] == "did not run", f"sdk list: submit_snapshot is not judged by the DEFAULT line: {got}")
+    # ... and a name without an entry still uses DEFAULT (a guard: true before and after the entry)
+    got = (rht.judge("sdk_list_unlisted", "PASSED: 5 checks, 0 failures\n", 0), rht.judge("sdk_list_unlisted", ok, 0))
+    check(got[0][:2] == ("passed", 5) and got[1][0] == "did not run",
+          f"sdk list: a name without an entry is judged by DEFAULT, not by submit_snapshot's line: {got}")
+    rp = load("run_host_tests_posix")
+    raw = read(POSIX_SDK_MANIFEST) if os.path.isfile(POSIX_SDK_MANIFEST) else b""
+    runs, left, errors = rp.parse_manifest(raw.decode("utf-8"))
+    check(bool(raw) and not errors and b"\r" not in raw, f"sdk list: posix_sdk_manifest.txt is there, LF only, parses with no error: {errors}")
+    want_run = [("submit_snapshot", ["tests/host/submit_snapshot_host_test.cpp", "src/graphics/submit_snapshot.cpp"],
+                 ["-I", "include", "-pthread"])]
+    check(runs == want_run, f"sdk list: exactly one run line, submit_snapshot | tests/host/submit_snapshot_host_test.cpp "
+          f"src/graphics/submit_snapshot.cpp | -I include -pthread: {runs}")
+    want_left = [(n, "not on the Linux list yet") for n in SDK_HOST_RUNNERS if n != "submit_snapshot"]
+    check(len(left) == 11 and sorted(left) == want_left,
+          f"sdk list: 11 left-out lines, one for each other SDK runner, reason 'not on the Linux list yet': {left}")
 
 
 def test_posix_manifest_parser(root):
@@ -4768,9 +4808,10 @@ def test_linux_workflow(root):
     checkouts = [s for s in steps if "actions/checkout@" in s]
     check(len(checkouts) == 1 and "actions/checkout@v5" in checkouts[0] and re.search(r"persist-credentials:\s*false\b", checkouts[0]) is not None,
           f"linux workflow: one checkout (v5) with persist-credentials: false: {checkouts}")
-    # the "Manifest names" step calls the same runner and has its own checks below
+    # the "Manifest names" and "SDK host tests" steps call the same runner and have their own checks below
     named = [s for s in steps if s.split("\n")[0].strip() == "name: Manifest names"]
-    tests = [s for s in steps if "run_host_tests_posix.py" in s and s not in named]
+    sdk_named = [s for s in steps if s.split("\n")[0].strip() == "name: SDK host tests"]
+    tests = [s for s in steps if "run_host_tests_posix.py" in s and s not in named and s not in sdk_named]
     calls = [l.strip() for s in tests for l in s.split("\n") if "run_host_tests_posix.py" in l and not l.strip().startswith("#")]
     call = calls[0] if len(calls) == 1 else ""
     check(len(tests) == 1 and "python3 -I tools/run_host_tests_posix.py --cxx clang++-23" in call
@@ -4791,8 +4832,42 @@ def test_linux_workflow(root):
     order = ["checkout" if "actions/checkout@" in s else "names" if s in named else "other" for s in steps]
     check(order[:2] == ["checkout", "names"] and "checkout" not in order[1:] and "names" not in order[2:],
           f"linux workflow: 'Manifest names' is the step after the checkout and before every other step: {order}")
-    check(len([s for s in steps if "run_host_tests_posix.py" in s]) == 2 and bool(call) and "--check-names" not in call,
-          f"linux workflow: two steps call the runner, and the host tests' call has no --check-names: {call!r}")
+    check(len([s for s in steps if "run_host_tests_posix.py" in s]) == 3 and bool(call) and "--check-names" not in call,
+          f"linux workflow: three steps call the runner, and the host tests' call has no --check-names: {call!r}")
+    # the "SDK host tests" step: the SDK's list (tests/host/posix_sdk_manifest.txt) against the SDK checkout's runners,
+    # then the run, compiled in the SDK checkout, its result through the tee
+    sdk_step = sdk_named[0] if len(sdk_named) == 1 else ""
+    sdk_calls = [l.strip() for l in sdk_step.split("\n") if "run_host_tests_posix.py" in l and not l.strip().startswith("#")]
+    sdk_where = '--repo "$GITHUB_WORKSPACE/rexglue-sdk" --manifest tests/host/posix_sdk_manifest.txt'
+    sdk_run = sdk_calls[1] if len(sdk_calls) == 2 else ""
+    check(len(sdk_named) == 1 and len(sdk_calls) == 2
+          and sdk_calls[0] == "python3 -I tools/run_host_tests_posix.py --check-names " + sdk_where
+          and sdk_run.startswith("python3 -I tools/run_host_tests_posix.py ") and "--check-names" not in sdk_run
+          and sdk_where + " --cxx clang++-23" in sdk_run and "| tee host_tests_sdk.log" in sdk_run,
+          f"linux workflow: one step 'SDK host tests' whose runner lines are the --check-names line, then the run line "
+          f"({sdk_where} --cxx clang++-23, | tee host_tests_sdk.log): {len(sdk_named)} steps, {sdk_calls}")
+    check(bool(sdk_run) and "set -o pipefail" in sdk_step.split(sdk_run)[0]
+          and re.search(r"(?m)^        working-directory: doa4-recomp$", sdk_step) is not None,
+          f"linux workflow: the 'SDK host tests' step runs in doa4-recomp and its run survives the tee (set -o pipefail before it)")
+    # the "SDK thread test" step: the SDK's thread_unit_tests, configured with the tests on and the -march pair of the
+    # game's configure (the SDK does not compile without SSSE3), built, found once and run, all through the tee
+    thr = [s for s in steps if s.split("\n")[0].strip() == "name: SDK thread test"]
+    thr_step = thr[0] if len(thr) == 1 else ""
+    thr_code = "\n".join(l for l in thr_step.split("\n") if not l.strip().startswith("#"))
+    thr_words = thr_code.split()
+    check(len(thr) == 1 and "-DREXGLUE_BUILD_TESTS=ON" in thr_words and "--target" in thr_words
+          and "thread_unit_tests" in thr_words[thr_words.index("--target") + 1:][:1]
+          and '"-DCMAKE_C_FLAGS=-march=x86-64-v2"' in thr_words and '"-DCMAKE_CXX_FLAGS=-march=x86-64-v2"' in thr_words,
+          f"linux workflow: one step 'SDK thread test' with -DREXGLUE_BUILD_TESTS=ON, the -march=x86-64-v2 pair for C and "
+          f"C++ and --target thread_unit_tests: {len(thr)} steps, {thr_step!r}")
+    check("| tee thread_tests.log" in thr_code and "set -o pipefail" in thr_code.split("| tee thread_tests.log")[0]
+          and re.search(r"(?m)^        working-directory: doa4-recomp$", thr_step) is not None,
+          f"linux workflow: the 'SDK thread test' step runs in doa4-recomp and its output goes through | tee "
+          f"thread_tests.log with set -o pipefail before it")
+    ups = [s for s in steps if "actions/upload-artifact" in s]
+    up = upload_paths(ups[0]) if len(ups) == 1 else None
+    check(up is not None and "doa4-recomp/host_tests_sdk.log" in up and "doa4-recomp/thread_tests.log" in up,
+          f"linux workflow: 'Upload logs' lists doa4-recomp/host_tests_sdk.log and doa4-recomp/thread_tests.log: {up}")
     builds = [s for s in steps if "cmake --build --preset linux-amd64-release" in s]
     conf = [l.strip() for s in steps for l in s.split("\n") if "cmake --preset linux-amd64-release" in l and not l.strip().startswith("#")]
     check(len(conf) == 1 and "-DCMAKE_C_COMPILER=clang-23" in conf[0].split() and "-DCMAKE_CXX_COMPILER=clang++-23" in conf[0].split(),

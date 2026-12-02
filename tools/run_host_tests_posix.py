@@ -28,8 +28,10 @@ ended by itself within the limit, whatever its output then says.
 Exit 0 only when every run line of the manifest ran and passed; with --only, when every named test passed. A manifest
 error, a manifest with no run line, or an --only name that is not a run line gives exit 1 before anything is compiled.
 --cxx is ONE program name or path (default c++), never split into words. --repo names another repository root and
---exe-suffix the suffix of the program file the compiler is asked to write; both exist for this runner's own tests
-(tests/tools/test_release_tools.py), the Linux job passes neither.
+--exe-suffix the suffix of the program file the compiler is asked to write; --exe-suffix exists for this runner's own
+tests (tests/tools/test_release_tools.py). The Linux job's game step passes neither; its "SDK host tests" step runs the
+SDK's own list with --repo <SDK checkout> --manifest tests/host/posix_sdk_manifest.txt (a --manifest path is read from
+the current folder, the game's root there), so those tests are compiled in the SDK root and started in its tests/host.
 --check-names compiles and starts nothing and needs no compiler and no SDK: it reads the manifest as above (an error
 there gives the same lines and exit 1) and compares its names, run lines and left-out lines alike, with the files of
 tests/host whose whole name is run_<name>_test.bat. It prints one line for each runner that is on no line, then one for

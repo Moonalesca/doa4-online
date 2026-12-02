@@ -39,6 +39,10 @@ SPECIAL = {
     # dpps_host_test.cpp prints hashes and this verdict line (its exit code also needs the control lane)
     "dpps": (re.compile(r"canonical NaN results all 0xFFC00000 and the redirect agrees with the SDK function: yes"),
              re.compile(r"canonical NaN results all 0xFFC00000 and the redirect agrees with the SDK function: NO")),
+    # the SDK's test, not this repository's: rexglue-sdk tests/host/submit_snapshot_host_test.cpp, which the Linux job
+    # runs from tests/host/posix_sdk_manifest.txt (tools/run_host_tests_posix.py --repo <SDK>)
+    "submit_snapshot": (re.compile(r"submit_snapshot host test: (\d+) checks, 0 failures"),
+                        re.compile(r"submit_snapshot host test: \d+ checks, [1-9]\d* failures")),
 }
 
 
