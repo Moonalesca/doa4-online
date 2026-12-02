@@ -2973,13 +2973,15 @@ void SenderSwitchEveryPrimaryDelivered() {
   CHECK(on_wire.size() == 8 && IsBundleOf(on_wire[2], in[2], {in[0], in[1]}));
 }
 
-// Review F4 (P4-15), D13: repeats() is called once per SendFromGame with no carrier lock held: the lambda takes the
-// carrier mutex itself (counters()), which would deadlock or abort if the carrier held it.
+// Review F4 (P4-15), D13: repeats() is called once per SendFromGame with no carrier lock held: the lambda takes both
+// carrier locks itself, mu through counters() and in_mu through LastInputSeq() (P4-20), so a read of K under either
+// one deadlocks or aborts here. (out_mu has no public accessor; a read of K under it is not pinned by this test.)
 void RepeatsCalledWithoutCarrierLock() {
   Rig r;
   std::atomic<int> calls{0};
   r.repeats = [&r, &calls] {
     (void)r.car.counters();
+    (void)r.car.LastInputSeq(kMwSender);
     ++calls;
     return 4;
   };
@@ -3053,9 +3055,14 @@ void WaitInputDoesNotSpin() {
   r.car.Stop();
 }
 
-// Review F4: "a 2 ms wait is 2 ms": the median of 20 WaitInput(2 ms) with no input is under 10 ms (slack for a busy
-// PC; a plain waitable timer runs to the system tick, 15.6 ms by default). Wrong version: the timer made without the
-// high-resolution flag.
+// Review F4: "a 2 ms wait is 2 ms": of 20 WaitInput(2 ms) with no input, the 5th smallest is under 10 ms, and the
+// median is at least 1.5 ms (a wait that ends early). Wrong version: the timer made without the high-resolution flag.
+// Why the 5th smallest and not the median (P4-21): load only adds time to a call, and a busy PC can delay the wake of
+// most calls by a scheduling quantum, so a median ceiling can fail the right build; with a default-resolution timer
+// every call after the first starts just after a clock tick and waits about one 15.6 ms tick, so only the first call
+// can land early and us[4] still catches it, while the right build may have 15 late calls of 20 and pass.
+// PC-dependent (P4-22): that catch holds only while the system timer is at its default; another process that raises
+// the system-wide timer resolution shortens the wrong version's waits (about 6 ms seen) and it then passes.
 void WaitInputShortWaitIsShort() {
   Rig r;
   const wire::Token tok = Tok(0xCA);
@@ -3069,9 +3076,10 @@ void WaitInputShortWaitIsShort() {
   }
   std::sort(us.begin(), us.end());
   const int64_t median = (us[9] + us[10]) / 2;
-  std::printf("  WaitInput(2 ms) x20: median %lld us, min %lld us, max %lld us\n", (long long)median, (long long)us[0],
-              (long long)us[19]);
-  CHECK(!any && median >= 1500 && median < 10000);
+  std::printf("  WaitInput(2 ms) x20: median %lld us, 5th smallest %lld us, min %lld us, max %lld us\n",
+              (long long)median, (long long)us[4], (long long)us[0], (long long)us[19]);
+  CHECK(!any && median >= 1500);
+  CHECK(us[4] < 10000);
   r.car.Stop();
 }
 
