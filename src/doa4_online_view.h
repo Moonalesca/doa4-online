@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -12,6 +13,13 @@
 #include "net/np_online.h"
 
 namespace doa4::online_view {
+
+// Release plan 3, item 6: another member of this copy's DOA ONLINE room and this copy's ping to it. `ms` has no value until
+// the carrier measured it (live::RoomPing::ms, copied as it is).
+struct RoomPing {
+  std::string name;
+  std::optional<uint32_t> ms;
+};
 
 struct In {
   np::online::Status lobby;     // the lobby's Status snapshot (default Offline when lobby_open is false)
@@ -36,11 +44,18 @@ struct In {
   // Release plan Task 3 (D3): this game is inside a DOA ONLINE room (the app: rpo::live::CurrentSid() != 0). Join, Host
   // and Start are disabled, and join_host_note is kRetailRoomText ahead of every other note.
   bool retail_room = false;
+  // Release plan 3, item 6: the other room members' pings (live::RoomPings), filled by the app only while the Online tab
+  // draws. Read when retail_room.
+  std::vector<RoomPing> room_pings;
 };
 
 struct View {
   std::string status_line;
   std::string rpo_line;  // In::rpo_line, drawn as its own line above the status line; "" = not drawn
+  // Release plan 3, item 6: one line per entry of In::room_pings, in its order, only with In::retail_room (whatever the
+  // lobby state or in_session say): "<name>: ping N ms, GekkoNet delay M frames" with M = np::rules::DelayFromRtt(N), or
+  // "<name>: measuring" while the ping has no value. Drawn wrapped, never measured (UnwrappedNotes leaves it out).
+  std::vector<std::string> room_ping_lines;
   std::string suits_line;                              // which swimsuit case the two players are in, or empty (Status::suits_text)
   std::string event_line;   // Status::event; the session_refused text when the lobby set only the flag
   // Router advice: rules::RouterLine(Status::router, Status::port, Status::router_method, Status::router_outside_port),

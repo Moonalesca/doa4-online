@@ -235,6 +235,9 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     host.set_delay(rex::cvar::Query<bool>("netplay_delay_auto"), rex::cvar::Query<int32_t>("netplay_delay"));
   }
   if (!view.delay_pick_line.empty()) ImGui::TextUnformatted(view.delay_pick_line.c_str());
+  // Release plan 3, item 6: this copy's ping to each other member of its DOA ONLINE room (the view decides); wrapped, so
+  // the menu is as wide as without them (UnwrappedNotes and WidestRow do not measure them)
+  for (const std::string& line : view.room_ping_lines) ImGui::TextWrapped("%s", line.c_str());
   // F1 (plan Task 3): the DOA ONLINE lines behind the name field's gate (plan V9: also true on an offline start of that
   // mode, where the watch note is harmless and LastMatchDelay has no value). The note is wrapped in the disabled colour
   // (it follows the window, so WidestRow leaves it out); the delay line is not. The high-ping note ("try 3 frames") was

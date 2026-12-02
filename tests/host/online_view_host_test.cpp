@@ -2,10 +2,13 @@
 // and the four session locks. Built and run by run_online_view_test.bat. No files, no sockets.
 
 #include <cstdio>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../../src/doa4_online_view.h"
+#include "../../src/net/np_rules.h"
 
 using namespace doa4::online_view;
 using doa4::np::online::State;
@@ -1363,8 +1366,66 @@ static void TestClosesLobbyForRoom() {
   CHECK(n == 28 && closes == 4);
 }
 
+// Release plan 3, item 6 (RoomPingLines): one line per other member of the DOA ONLINE room. The delays come from calling
+// np::rules::DelayFromRtt, plus the literals the rule gives for 92, 33 and 34 ms.
+static void TestRoomPingLines() {
+  In in;
+  in.retail_room = true;
+  in.room_pings = {{"AKIRA", 92u}, {"KASUMI", 33u}, {"LEON", 34u}};
+  const std::vector<std::string> want = {"AKIRA: ping 92 ms, GekkoNet delay 4 frames",
+                                         "KASUMI: ping 33 ms, GekkoNet delay 2 frames",
+                                         "LEON: ping 34 ms, GekkoNet delay 3 frames"};
+  CHECK(Describe(in).room_ping_lines == want);  // (a)
+  CHECK(doa4::np::rules::DelayFromRtt(92) == 4 && doa4::np::rules::DelayFromRtt(33) == 2 &&
+        doa4::np::rules::DelayFromRtt(34) == 3);
+  const std::vector<std::pair<uint32_t, int>> rows = {{0, 2}, {1, 2}, {33, 2}, {116, 5}, {1000, 8}, {65535, 8}};
+  for (const auto& [ms, frames] : rows) {
+    CHECK(doa4::np::rules::DelayFromRtt(int(ms)) == frames);
+    In one;
+    one.retail_room = true;
+    one.room_pings = {{"NINA", ms}};
+    const std::vector<std::string> got = Describe(one).room_ping_lines;
+    CHECK(got.size() == 1);
+    CHECK_EQ(got.empty() ? std::string() : got[0],
+             "NINA: ping " + std::to_string(ms) + " ms, GekkoNet delay " + std::to_string(frames) + " frames");  // (c)
+  }
+  // (b) no value: no number and no delay, beside a member with 0 ms, whose 0 is a value
+  in.room_pings = {{"NINA", std::nullopt}, {"ZERO", 0u}};
+  const std::vector<std::string> want_b = {"NINA: measuring", "ZERO: ping 0 ms, GekkoNet delay 2 frames"};
+  CHECK(Describe(in).room_ping_lines == want_b);
+  // (d) outside a DOA ONLINE room: none, whatever the entries
+  in.retail_room = false;
+  CHECK(Describe(in).room_ping_lines.empty());
+  CHECK(Describe(In{}).room_ping_lines.empty());
+  // (d) the room alone gates it: lines in every lobby state and in a session
+  for (const State s : {State::kOffline, State::kHosting, State::kConnected}) {
+    In open = Open(s, true);
+    open.retail_room = true;
+    open.room_pings = {{"NINA", 33u}};
+    open.in_session = true;
+    CHECK(Describe(open).room_ping_lines.size() == 1);
+  }
+  // (e) never measured: UnwrappedNotes returns the five texts it measures in a room (join_host_note wraps there), and no
+  // ping line is one of them
+  In full;
+  full.retail_room = true;
+  for (int i = 0; i < 16; ++i) full.room_pings.push_back({"ABCDEFGHIJKLMNO", uint32_t(1000 + i)});
+  const View v = Describe(full);
+  CHECK(v.room_ping_lines.size() == 16);
+  const std::vector<const std::string*> notes = UnwrappedNotes(v);
+  const std::vector<const std::string*> measured = {&v.diagnostics_line, &v.display_note, &v.session_note, &v.code_note,
+                                                    &v.delay_pick_line};
+  CHECK(notes == measured);
+  for (const std::string& line : v.room_ping_lines) {
+    bool found = false;
+    for (const std::string* t : notes) found = found || t == &line;
+    CHECK(!found);
+  }
+}
+
 int main() {
   TestRpoLineKeepsLobbyControls();
+  TestRoomPingLines();
   TestRetailRoomText();
   TestRetailRoomDisablesJoinHost();
   TestRetailRoomNoteFirst();

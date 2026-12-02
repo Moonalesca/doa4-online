@@ -1681,6 +1681,12 @@ class DeadOrAlive4App : public rex::ReXApp {
     in.launcher = launcher_;  // issue #27: the launcher line in the button's place
     in.rpo_line = doa4::rpo::live::TabLine();  // Task 12: DOA4_RP=online's line (its own line since release Task 3), or ""
     in.retail_room = doa4::rpo::live::CurrentSid() != 0;  // release Task 3 (D3): Join, Host and Start off in a room
+    // Release plan 3, item 6: the ping lines, only while the Online tab draws (the per-frame callers pass false)
+    if (tab_shown && in.retail_room) {
+      for (doa4::rpo::live::RoomPing& p : doa4::rpo::live::RoomPings()) {
+        in.room_pings.push_back({std::move(p.name), p.ms});
+      }
+    }
     return in;
   }
 
