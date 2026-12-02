@@ -8,6 +8,7 @@
 
 #include "doa4_costumes.h"
 #include "doa4_gamefiles.h"
+#include "doa4_suits_extra.h"
 #include "doa4_suits_picks.h"
 #include "doa4_utf8.h"
 
@@ -136,10 +137,12 @@ ImportStatus LoadImport(const std::filesystem::path& folder, const std::filesyst
 
   for (const Suit& s : parsed.manifest->suits) {
     std::string why = costumes::CheckSuit(guest, s);
+    // An extra suit's files are no entries of the game's archives: no slot to check.
+    const bool extra_suit = extra::IsExtraPair(s.body_tpr, s.body_cat);
     for (uint32_t file : {uint32_t(s.body_tpr), uint32_t(s.body_cat)}) {
-      if (!why.empty()) break;
-      // CheckSuit has just refused any suit whose body files are not in a character archive, so
-      // `loc` is set here (it asks FileLocation about these same two numbers).
+      if (!why.empty() || extra_suit) break;
+      // CheckSuit has just refused any suit whose body files are neither an extra pair nor in a character
+      // archive, so `loc` is set here (it asks FileLocation about these same two numbers).
       const std::optional<costumes::FileLoc> loc = costumes::FileLocation(guest, file);
       const GameArchive* archive = archive_of(loc->archive);
       if (!archive) {
@@ -177,10 +180,24 @@ ImportStatus LoadImport(const std::filesystem::path& folder, const std::filesyst
 
 std::map<std::string, std::shared_ptr<const afs::Overlay>> BuildOverlays(
     const ImportStatus& status, const std::filesystem::path& game_root, const GuestBytes& guest,
-    std::string* error, const std::map<std::string, std::vector<afs::Replacement>>& extra) {
+    std::string* error, const std::map<std::string, std::vector<afs::Replacement>>& extra, bool extra_block) {
   std::map<std::string, std::vector<afs::Replacement>> by_archive;
   std::map<std::string, std::map<uint32_t, std::string>> suit_entries;  // what names each suit entry, for a collision
+  std::vector<afs::Appended> block(extra_block ? extra::kFiles : 0);  // the extra block's entries, by file number
   for (const LoadedSuit& l : status.suits) {
+    if (l.suit.body_tpr >= extra::kFirst || l.suit.body_cat >= extra::kFirst) {  // never looked up in a file table
+      if (!extra::IsExtraPair(l.suit.body_tpr, l.suit.body_cat)) {
+        *error = l.suit.Label() + ": its files are not character archive files";
+        return {};
+      }
+      if (!extra_block) {
+        *error = l.suit.Label() + ": an extra swimsuit needs the extra block";
+        return {};
+      }
+      block[l.suit.body_tpr - extra::kFirst].data = l.tpr;
+      block[l.suit.body_cat - extra::kFirst].data = l.cat;
+      continue;
+    }
     const auto tpr = costumes::FileLocation(guest, l.suit.body_tpr);
     const auto cat = costumes::FileLocation(guest, l.suit.body_cat);
     if (!tpr || !cat) {
@@ -213,6 +230,7 @@ std::map<std::string, std::shared_ptr<const afs::Overlay>> BuildOverlays(
     std::vector<afs::Replacement>& list = by_archive[name];
     list.insert(list.end(), replacements.begin(), replacements.end());
   }
+  if (extra_block) by_archive[extra::kArchive];  // an overlay even when nothing in it is replaced
   std::map<std::string, std::shared_ptr<const afs::Overlay>> out;
   for (auto& [name, replacements] : by_archive) {
     std::shared_ptr<afs::FileSource> original = afs::FileSource::Open(game_root / name);
@@ -228,6 +246,15 @@ std::map<std::string, std::shared_ptr<const afs::Overlay>> BuildOverlays(
       *error = name + ": " + why;
       return {};
     }
+    std::vector<afs::Appended> appended;
+    if (extra_block && name == extra::kArchive) {
+      if (toc->count != extra::kRetailEntries) {
+        *error = name + " has " + std::to_string(toc->count) + " entries, the extra swimsuits need " +
+                 std::to_string(extra::kRetailEntries);
+        return {};
+      }
+      appended = std::move(block);
+    }
     const size_t suits_here = suit_count.count(name) ? suit_count.at(name) : 0;
     for (size_t i = 0; i < suits_here; ++i) {
       const afs::Replacement& r = replacements[i];
@@ -236,7 +263,8 @@ std::map<std::string, std::shared_ptr<const afs::Overlay>> BuildOverlays(
         return {};
       }
     }
-    std::shared_ptr<const afs::Overlay> overlay = afs::Overlay::Build(original, std::move(replacements), &why);
+    std::shared_ptr<const afs::Overlay> overlay =
+        afs::Overlay::Build(original, std::move(replacements), std::move(appended), &why);
     if (!overlay) {
       *error = name + ": " + why;
       return {};

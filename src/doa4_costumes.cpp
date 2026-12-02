@@ -107,7 +107,11 @@ std::string CheckSuit(const GuestBytes& g, const suits::Suit& s) {
   if (!IsCostumeTable(g.ReadBe32(kListTable + 4 * c)) || !IsCostumeTable(g.ReadBe32(kVarTable + 4 * c))) {
     return "this character has no costume list in the game data";
   }
-  if (!CharacterFile(g, s.body_tpr) || !CharacterFile(g, s.body_cat)) {
+  // A body number past the game's table must be one of the extra swimsuits' pairs, and is then never looked up: a second file
+  // table may be the costume library's, where the number is another costume's file.
+  const bool extra_pair = suits::extra::IsExtraPair(s.body_tpr, s.body_cat);
+  const bool past_table = s.body_tpr >= suits::extra::kFirst || s.body_cat >= suits::extra::kFirst;
+  if (past_table ? !extra_pair : !CharacterFile(g, s.body_tpr) || !CharacterFile(g, s.body_cat)) {
     return "files " + Pair(s.body_tpr, s.body_cat) + " are not character archive files";
   }
   const uint32_t split_tpr = g.ReadBe32(kSplitTable + 8 * c);
@@ -125,6 +129,7 @@ std::string CheckSuit(const GuestBytes& g, const suits::Suit& s) {
     return "the .cat file is " + Hex(s.cat.size) + " bytes, over her budget of " + Hex(max_cat);
   }
   if (s.own_model >= 0) {
+    if (extra_pair) return "an extra file needs an appended record";  // before any record is read
     const uint32_t m = uint32_t(s.own_model);
     const uint32_t count = RecordCount(g, c);
     if (m >= count) {

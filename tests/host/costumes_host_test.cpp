@@ -212,6 +212,17 @@ static void ExpectCheck(const Suit& s, const std::string& want) {
   CHECK(ok);
 }
 
+// As ExpectCheck, but the whole reason is compared (ExpectCheck and ExpectCheckOn look for a part of it).
+static void ExpectCheckExactOn(const FakeGuest& g, const Suit& s, const std::string& want) {
+  const std::string why = CheckSuit(g.guest, s);
+  if (why != want) std::printf("  %s: want exactly '%s', got '%s'\n", s.design.c_str(), want.c_str(), why.c_str());
+  CHECK(why == want);
+}
+static void ExpectCheckExact(const Suit& s, const std::string& want) {
+  FakeGuest g;
+  ExpectCheckExactOn(g, s, want);
+}
+
 static void TestCheckSuit() {
   ExpectCheck(MakeSuit(5, 7, 269, 270, 509, 510, "ka7"), "");
   ExpectCheck(MakeSuit(13, -1, 275, 276, 543, 544, "ay"), "");
@@ -984,6 +995,60 @@ static void TestCheckSuitEdges() {
     PokeBe16(g, m7 + 6, 509);
     ExpectCheckOn(g, MakeSuit(5, 7, 269, 270, 509, 510, "khalf"), "already has head part 65535/509");
   }
+}
+
+// check_suit_extra: a body pair of the extra swimsuits' block (doa4_suits_extra.h) needs no file table row, so the answer is
+// the same with no second table and with any second table; a pair that touches 1640 or more and is not one of the block's 24
+// pairs is refused whatever second table is installed; an extra pair needs an appended record; every other check is as it was.
+static void TestCheckSuitExtra() {
+  namespace fr = doa4::file_rows;
+  struct PutBackNone {  // ruling C21, also when a check fails
+    ~PutBackNone() { fr::Install(fr::Second{}); }
+  } put_back;
+  CHECK(fr::Installed().count == 0);  // precondition
+  constexpr uint32_t kT = 0x50000000;
+  FakeGuest g;
+  // 60 rows, so 1640-1699 all have one. Rows 0 and 1 (files 1640, 1641) name archives a suit may not use (0 = avt.afs, and 7,
+  // which FileLocation does not name); every other row names chrone.afs, so a look-up would accept the pairs refused below.
+  for (uint32_t i = 0; i < 60; ++i) {
+    PokeBe32(g, kT + 4 * i, (i == 0 ? 0x00000000u : i == 1 ? 0x07000000u : 0x03000000u) | (73 + i));
+  }
+  for (const bool table : {false, true}) {
+    fr::Install(table ? fr::Second{kT, 60} : fr::Second{});
+    CHECK(FileLocation(g.guest, 1642).has_value() == table && FileLocation(g.guest, 1689).has_value() == table);  // precondition
+    ExpectCheckExactOn(g, MakeSuit(5, -1, 1640, 1641, 509, 510, "xfirst"), "");
+    ExpectCheckExactOn(g, MakeSuit(13, -1, 1642, 1643, 543, 544, "xsecond"), "");
+    ExpectCheckExactOn(g, MakeSuit(0, -1, 1686, 1687, kNoPart, kNoPart, "xlast"), "");
+    struct Pair {
+      uint16_t tpr, cat;
+    };
+    for (const Pair& p : {Pair{1640, 270}, Pair{269, 1641}, Pair{1642, 270}, Pair{269, 1643}, Pair{1639, 1640},
+                          Pair{1641, 1640}, Pair{1640, 1643},
+                          Pair{1640, 1640}, Pair{1641, 1641}, Pair{1641, 1642}, Pair{1643, 1644}, Pair{1687, 1688},
+                          Pair{1688, 1689}, Pair{1690, 1691}, Pair{1640, 1689}, Pair{1686, 1689}}) {
+      ExpectCheckExactOn(g, MakeSuit(5, -1, p.tpr, p.cat, 509, 510, "xbad"),
+                         "files " + std::to_string(p.tpr) + "/" + std::to_string(p.cat) + " are not character archive files");
+    }
+    // An extra pair with a record of her own: refused before any record is read (m7 exists and is empty; she has no m40).
+    ExpectCheckExactOn(g, MakeSuit(5, 7, 1640, 1641, 509, 510, "xown7"), "an extra file needs an appended record");
+    ExpectCheckExactOn(g, MakeSuit(5, 40, 1640, 1641, 509, 510, "xown40"), "an extra file needs an appended record");
+    ExpectCheckExactOn(g, MakeSuit(5, 0, 1640, 1641, 509, 510, "xown0"), "an extra file needs an appended record");
+    // The checks around it keep their order and texts: the character and her list before the files, the budgets before the
+    // record, the head part after it. The last one's 1640/1641 is a head part: files of the block are never a part.
+    ExpectCheckExactOn(g, MakeSuit(25, -1, 1640, 1641, kNoPart, kNoPart, "xc25"), "no such character");
+    ExpectCheckExactOn(g, MakeSuit(22, -1, 1640, 1641, kNoPart, kNoPart, "xc22"),
+                       "this character has no costume list in the game data");
+    ExpectCheckExactOn(g, MakeSuit(5, 7, 1640, 1641, 509, 510, "xbig", 0xA00001),
+                       "the model file is 0xA00001 bytes, over her budget of 0xA00000");
+    ExpectCheckExactOn(g, MakeSuit(5, -1, 1640, 1641, kNoPart, kNoPart, "xnopart"),
+                       "a head part is needed (her budget is split with one)");
+    ExpectCheckExactOn(g, MakeSuit(5, -1, 1640, 1641, 543, 544, "xpart"), "head part 543/544 is not one of her head parts");
+    ExpectCheckExactOn(g, MakeSuit(5, -1, 1642, 1643, 1640, 1641, "xpartx"),
+                       "head part files 1640/1641 are not character archive files");
+  }
+  // A retail suit is judged as before with the table installed, and a retail pair still reads the retail rows.
+  ExpectCheckExactOn(g, MakeSuit(5, 7, 269, 270, 509, 510, "xka7"), "");
+  ExpectCheckExactOn(g, MakeSuit(5, -1, 23, 24, 509, 510, "xmot"), "files 23/24 are not character archive files");
 }
 
 // Fix round 1 (I1): the head-part pair a suit names must be a pair one of HER records already uses, and
@@ -2736,6 +2801,7 @@ int main() {
     TestRecordCountOutsideImage();
     TestFileEdges();
     TestCheckSuitEdges();
+    TestCheckSuitExtra();
     TestHeadPartPair();
     TestAllocFailures();
     TestAllocBlocks();

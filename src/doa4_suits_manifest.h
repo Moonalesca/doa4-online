@@ -6,7 +6,10 @@
 //   suit <char> <own:N|append> <body tpr> <body cat> <part tpr|-> <part cat|->
 //        <design> <colour> <tpr file> <tpr size> <tpr sha1> <cat file> <cat size> <cat sha1>
 // (one line per suit; numbers decimal; blank lines and '#' lines ignored; CRLF line ends and a
-// UTF-8 BOM accepted). Suit order is costume order: a character's suits become her next costumes
+// UTF-8 BOM accepted). A body number is a file of the game's table (below kFileCount: an empty costume slot the suit
+// fills) or of the extra swimsuits' block (1640-1687, doa4_suits_extra.h); a part number is below kFileCount. Each number is
+// checked alone here: costumes::CheckSuit says which pairs a suit may name.
+// Suit order is costume order: a character's suits become her next costumes
 // in the order they appear; a design and colour (Suit::Label) may be listed once. Pure C++ (no SDK),
 // so host tests build it alone.
 
@@ -17,6 +20,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "doa4_suits_extra.h"
 
 namespace doa4::suits {
 
@@ -34,8 +39,8 @@ struct SuitFile {
 struct Suit {
   uint8_t character = 0;        // DOA4 charId (Tina 1, Kasumi 5, Helena 7, ...)
   int own_model = -1;           // her empty model record to fill, or -1 to append a record
-  uint16_t body_tpr = 0;        // global file numbers of the placeholder pair the suit replaces
-  uint16_t body_cat = 0;
+  uint16_t body_tpr = 0;        // global file numbers of the placeholder pair the suit replaces, or of the extra
+  uint16_t body_cat = 0;        // swimsuits' block (doa4_suits_extra.h)
   uint16_t part_tpr = kNoPart;  // her head/hair part, or kNoPart (Tina: the head is in the body)
   uint16_t part_cat = kNoPart;
   std::string design;           // DOAX2 design name, e.g. "vks_ch_d"

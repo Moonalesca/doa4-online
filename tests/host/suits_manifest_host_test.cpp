@@ -125,7 +125,7 @@ static void TestRejects() {
   ExpectError(kHead + Swap("suit 5 ", "suit +5 ") + "\n", "line 3: bad character '+5'");
   ExpectError(kHead + Swap("own:7", "own:x") + "\n", "line 3: model must be own:N or append, not 'own:x'");
   ExpectError(kHead + Swap("own:7", "own:256") + "\n", "not 'own:256'");
-  ExpectError(kHead + Swap(" 269 270 ", " 1640 270 ") + "\n", "line 3: bad body file number '1640'");
+  ExpectError(kHead + Swap(" 269 270 ", " 1688 270 ") + "\n", "line 3: bad body file number '1688'");
   ExpectError(kHead + Swap(" 509 510 ", " - 510 ") + "\n", "line 3: head part must be two file numbers or - -");
   ExpectError(kHead + Swap("vks_ch_d", "VKS_CH_D") + "\n", "line 3: bad design name 'VKS_CH_D'");
   ExpectError(kHead + Swap(" vks_ch_d 0 ", " vks_ch_d 10 ") + "\n", "line 3: bad colour '10'");
@@ -282,6 +282,49 @@ static void TestDuplicateLabel() {
   CHECK(other_design.manifest && other_design.manifest->suits.size() == 2);
 }
 
+// The whole error of a manifest that does not parse, or "" when it does.
+static std::string ErrorOf(const std::string& text) {
+  const ParseResult r = ParseManifest(text);
+  return r.manifest ? std::string() : r.error;
+}
+
+// kGood as an appended suit on body files `pair` ("1640 1641"), as a whole manifest.
+static std::string WithBody(const std::string& pair) {
+  return kHead + Swap("own:7 269 270 ", "append " + pair + " ") + "\n";
+}
+
+// manifest_extra_numbers: the extra swimsuits' block (files 1640-1687, doa4_suits_extra.h) is accepted as body numbers and
+// one past it is not; part numbers stay below 1640; a block number is used once. Numbers are checked one at a time here, so
+// a pair CheckSuit refuses (1639/1640) parses.
+static void TestManifestExtraNumbers() {
+  const ParseResult first = ParseManifest(WithBody("1640 1641"));
+  CHECK(OnlySuit(first) && OnlySuit(first)->body_tpr == 1640 && OnlySuit(first)->body_cat == 1641);
+  CHECK(OnlySuit(first) && OnlySuit(first)->own_model == -1);
+  CHECK(first.manifest && ParseManifest(FormatManifest(*first.manifest)).manifest == first.manifest);
+  const ParseResult last = ParseManifest(WithBody("1686 1687"));
+  CHECK(OnlySuit(last) && OnlySuit(last)->body_tpr == 1686 && OnlySuit(last)->body_cat == 1687);
+  const ParseResult across = ParseManifest(WithBody("1639 1640"));
+  CHECK(OnlySuit(across) && OnlySuit(across)->body_tpr == 1639 && OnlySuit(across)->body_cat == 1640);
+  // One past the block, in either place.
+  CHECK(ErrorOf(WithBody("1688 1689")) == "line 3: bad body file number '1688'");
+  CHECK(ErrorOf(WithBody("1686 1688")) == "line 3: bad body file number '1688'");
+  // The head part's bound does not move: 1639 is its last number, 1640 is refused in either place.
+  const ParseResult part = ParseManifest(kHead + Swap(" 509 510 ", " 1639 1638 ") + "\n");
+  CHECK(OnlySuit(part) && OnlySuit(part)->part_tpr == 1639 && OnlySuit(part)->part_cat == 1638);
+  CHECK(ErrorOf(kHead + Swap(" 509 510 ", " 1640 510 ") + "\n") == "line 3: head part must be two file numbers or - -");
+  CHECK(ErrorOf(kHead + Swap(" 509 510 ", " 509 1640 ") + "\n") == "line 3: head part must be two file numbers or - -");
+  // The repeated-number check covers the block.
+  const std::string second =
+      " 509 510 vks_on_o 0 b.tpr 10 0123456789abcdef0123456789abcdef01234567 "
+      "b.cat 10 0123456789abcdef0123456789abcdef01234567\n";
+  CHECK(ErrorOf(WithBody("1640 1641") + "suit 5 append 1640 1641" + second) ==
+        "line 4: placeholder file 1640 used twice");
+  CHECK(ErrorOf(WithBody("1640 1641") + "suit 5 append 1642 1641" + second) ==
+        "line 4: placeholder file 1641 used twice");
+  const ParseResult two = ParseManifest(WithBody("1640 1641") + "suit 5 append 1642 1643" + second);
+  CHECK(two.manifest && two.manifest->suits.size() == 2);
+}
+
 int main() {
   TestParsesFields();
   TestFormatIsCanonical();
@@ -295,6 +338,7 @@ int main() {
   TestAcceptsLastValueOfBounds();
   TestTabsSeparateWords();
   TestDuplicateLabel();
+  TestManifestExtraNumbers();
   if (g_failures) {
     std::printf("%d check(s) failed\n", g_failures);
     return 1;
