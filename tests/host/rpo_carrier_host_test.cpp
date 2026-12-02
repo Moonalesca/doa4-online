@@ -46,6 +46,9 @@
 #include <thread>
 #include <vector>
 
+// Below the Windows headers: posix_manifest.txt names winsock2.h at line 29 of this file (tests/tools pins it)
+#include "../../src/retail/rpo_match.h"
+
 static int g_checks = 0;
 static int g_failures = 0;
 #define CHECK(cond)                                               \
@@ -330,6 +333,9 @@ struct Rig {
   Carrier car;
   std::array<uint8_t, 16> ticket = Ticket(0x40);
   std::array<uint8_t, 16> cookie{};
+  // Match-wait Task 4: set before Up (empty = the carrier's defaults: K 4, no simulator)
+  std::function<int()> repeats;
+  std::string sim;
   // Task 24b: the direct tests pass allow_private (loopback members usable), block_direct, their own number and a log
   // of their own (each carrier's log is grepped on its own: a carrier's start line names its own port, which is another
   // carrier's member endpoint)
@@ -342,6 +348,8 @@ struct Rig {
     c.udp_ticket = ticket;
     c.allow_private = allow_private;
     c.block_direct = block_direct;
+    c.repeats = repeats;
+    c.sim = sim;
     c.now_ms = [this] {
       ++reads;
       return clock.load();
@@ -2090,6 +2098,818 @@ void StartAndPorts() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Match-wait plan Task 4: repeated inputs in a bundle, the arrival table and its signal, the simulator pass-through.
+// Inputs are built by hand from the layout in rpo_match.h:8-11, and bundles are read and built by hand from
+// rpo_match.h:17-18 (never through rpo::match's codec), so a wire check does not share the code's reading. Fixture rule
+// (dispatch E12): in every test the receiving member number (kMe 4097 unless a test says otherwise), the sending member
+// number (2 or 3), the sender id, the match id and the frames (701 on) are different non-zero values, so two swapped
+// fields show. These groups run after DirectLogs (it counts the own logs pushed before it) and push no LogCheck.
+constexpr uint32_t kMwFrom = 2;                          // the member whose inputs kMe receives
+constexpr uint32_t kMwThird = 3;                         // a second member
+constexpr uint64_t kMwSender = 0x0000C0FFEE000033ull;    // member 2's sender id in its inputs
+constexpr uint64_t kMwSender3 = 0x0000BEEF00000055ull;   // member 3's sender id
+constexpr uint64_t kMwMatch = 0x00000A11CE000077ull;     // the match id
+constexpr uint64_t kMwMatch2 = 0x00000B0B0B000099ull;    // a second match id
+constexpr uint32_t kMwF = 700;                           // frames kMwF + 1, + 2, ...
+
+void PutBe(Bytes* b, uint64_t v, int n) {
+  for (int i = n - 1; i >= 0; --i) b->push_back(uint8_t(v >> (8 * i)));
+}
+uint64_t GetBe(const Bytes& b, size_t at, int n) {
+  uint64_t v = 0;
+  for (int i = 0; i < n; ++i) v = v << 8 | b[at + size_t(i)];
+  return v;
+}
+// A plain type-9 input (rpo_match.h:8-11, all big-endian): +0 u16 28*count+23, +2 u8 9, +3 u64 match id, +11 u16 0
+// (voice length), +13 u64 sender, +21 u32 frame, then count*28 input bytes.
+Bytes Input(uint64_t match_id, uint64_t sender, uint32_t frame, int count = 1) {
+  Bytes b;
+  PutBe(&b, uint64_t(28 * count + 23), 2);
+  b.push_back(9);
+  PutBe(&b, match_id, 8);
+  PutBe(&b, 0, 2);
+  PutBe(&b, sender, 8);
+  PutBe(&b, frame, 4);
+  for (int i = 0; i < 28 * count; ++i) b.push_back(uint8_t(frame * 7 + uint32_t(i)));
+  return b;
+}
+Bytes In(uint32_t k, uint64_t match_id = kMwMatch, uint64_t sender = kMwSender) {
+  return Input(match_id, sender, kMwF + k);
+}
+uint32_t FrameOf(const Bytes& in) { return in.size() >= 25 ? uint32_t(GetBe(in, 21, 4)) : 0; }
+// The bundle (rpo_match.h:17-18): u16 0xFFB1, u8 version 1, u8 n, then n pieces (u16 length, bytes); piece 0 is the
+// primary, then the repeats oldest first. nullopt: not that layout.
+std::optional<std::vector<Bytes>> Pieces(const Bytes& b) {
+  if (b.size() < 4 || GetBe(b, 0, 2) != 0xFFB1 || b[2] != 1) return std::nullopt;
+  std::vector<Bytes> out;
+  size_t at = 4;
+  for (size_t i = 0; i < b[3]; ++i) {
+    if (at + 2 > b.size()) return std::nullopt;
+    const size_t len = size_t(GetBe(b, at, 2));
+    at += 2;
+    if (at + len > b.size()) return std::nullopt;
+    out.emplace_back(b.begin() + ptrdiff_t(at), b.begin() + ptrdiff_t(at + len));
+    at += len;
+  }
+  if (at != b.size()) return std::nullopt;
+  return out;
+}
+Bytes Bundle(const Bytes& primary, const std::vector<Bytes>& repeats, uint8_t version = 1) {
+  Bytes b = {0xFF, 0xB1, version, uint8_t(1 + repeats.size())};
+  const auto put = [&b](const Bytes& p) {
+    PutBe(&b, p.size(), 2);
+    b.insert(b.end(), p.begin(), p.end());
+  };
+  put(primary);
+  for (const Bytes& r : repeats) put(r);
+  return b;
+}
+// A payload on the wire as frames: a bundle's repeats oldest first, then its primary; a plain payload its own frame.
+std::vector<uint32_t> WireFrames(const Bytes& p) {
+  const auto pc = Pieces(p);
+  if (!pc) return {FrameOf(p)};
+  std::vector<uint32_t> f;
+  for (size_t i = 1; i < pc->size(); ++i) f.push_back(FrameOf((*pc)[i]));
+  if (!pc->empty()) f.push_back(FrameOf((*pc)[0]));
+  return f;
+}
+std::vector<uint32_t> Frames(std::initializer_list<uint32_t> ks) {
+  std::vector<uint32_t> f;
+  for (uint32_t k : ks) f.push_back(kMwF + k);
+  return f;
+}
+std::vector<uint32_t> FramesOf(const std::vector<Bytes>& v) {
+  std::vector<uint32_t> f;
+  for (const Bytes& b : v) f.push_back(FrameOf(b));
+  return f;
+}
+// Exactly the pieces given: primary, then repeats oldest first.
+bool IsBundleOf(const Bytes& wire_payload, const Bytes& primary, const std::vector<Bytes>& repeats) {
+  const auto pc = Pieces(wire_payload);
+  if (!pc || pc->size() != repeats.size() + 1 || (*pc)[0] != primary) return false;
+  for (size_t i = 0; i < repeats.size(); ++i)
+    if ((*pc)[1 + i] != repeats[i]) return false;
+  return true;
+}
+int64_t WallUs() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+}
+
+// A rig in the room `tok` with these members (Room: unusable endpoints, so relay only); RELAY needs no hello.
+bool MwUp(Rig& r, const wire::Token& tok, const std::vector<uint32_t>& members = {kMe, kMwFrom}) {
+  if (!r.Up()) return false;
+  r.car.SetRoom(Room(tok, members));
+  return true;
+}
+// The payload of the next chan 0 RELAY to `to` the fake server got from r's carrier, or nullopt.
+std::optional<Bytes> SentTo(Rig& r, uint32_t to) {
+  auto rl = r.fake.Take(wire::kKindRelay, [to](const Bytes& b) {
+    auto m = wire::DecodeRelay(b);
+    return m && m->chan == 0 && m->to == to;
+  });
+  if (!rl) return std::nullopt;
+  return wire::DecodeRelay(*rl)->payload;
+}
+// SendFromGame(to, d), then what went on the wire for it (empty when nothing did).
+Bytes SendWire(Rig& r, uint32_t to, const Bytes& d) {
+  if (!r.car.SendFromGame(to, d)) return {};
+  auto p = SentTo(r, to);
+  return p ? *p : Bytes{};
+}
+// Every game datagram the carrier takes off the wire moves exactly one of these.
+uint32_t Taken(const CarrierCounters& c) { return c.delivered + c.in_full + c.bundles_bad; }
+// The fake server relays `payload` from member `from` to r's carrier (number `to`); true once the carrier took it.
+bool Feed(Rig& r, const wire::Token& tok, uint32_t from, const Bytes& payload, uint32_t to = kMe) {
+  const uint32_t t0 = Taken(r.car.counters());
+  r.To(RelayB(tok, from, to, 0, payload));
+  return W([&] { return Taken(r.car.counters()) == t0 + 1; });
+}
+// r's fake server forwards a RELAY taken from another carrier's fake, unchanged; true once r's carrier took it.
+bool Forward(Rig& r, const std::optional<Bytes>& relay) {
+  if (!relay) return false;
+  const uint32_t t0 = Taken(r.car.counters());
+  r.To(*relay);
+  return W([&] { return Taken(r.car.counters()) == t0 + 1; });
+}
+std::optional<Bytes> TakeRelayTo(Rig& r, uint32_t to) {
+  return r.fake.Take(wire::kKindRelay, [to](const Bytes& b) {
+    auto m = wire::DecodeRelay(b);
+    return m && m->chan == 0 && m->to == to;
+  });
+}
+std::vector<Bytes> GameDrain(Rig& r) {
+  std::vector<Bytes> v;
+  Bytes d;
+  uint32_t f = 0;
+  while (r.car.RecvForGame(&d, &f)) v.push_back(d);
+  return v;
+}
+bool SameNewCounters(const CarrierCounters& a, const CarrierCounters& b) {
+  return a.bundles_sent == b.bundles_sent && a.repeats_sent == b.repeats_sent && a.repeats_used == b.repeats_used &&
+         a.repeats_dup == b.repeats_dup && a.bundles_bad == b.bundles_bad;
+}
+
+// Brief: 6 inputs sent; the 6th datagram on the wire carries frames 2..5 and then 6. Wrong versions: no repeats;
+// repeats newest first; the primary last; more than 4 repeats; the first input bundled with nothing.
+void InputSendCarriesLastFourRepeats() {
+  Rig r;
+  const wire::Token tok = Tok(0xA1);
+  CHECK(MwUp(r, tok));
+  std::vector<Bytes> in, on_wire;
+  for (uint32_t k = 1; k <= 6; ++k) {
+    in.push_back(In(k));
+    on_wire.push_back(SendWire(r, kMwFrom, in.back()));
+  }
+  CHECK(on_wire[0] == in[0]);  // the first input of a match is plain
+  for (size_t k = 1; k < 6; ++k) {
+    const size_t reps = std::min<size_t>(k, 4);
+    const std::vector<Bytes> want(in.begin() + ptrdiff_t(k - reps), in.begin() + ptrdiff_t(k));
+    const bool ok = IsBundleOf(on_wire[k], in[k], want);
+    if (!ok) std::printf("  bundle %zu: %zu bytes on the wire\n", k + 1, on_wire[k].size());
+    CHECK(ok);
+  }
+  CHECK(WireFrames(on_wire[5]) == Frames({2, 3, 4, 5, 6}));
+  const auto c = r.car.counters();
+  CHECK(c.bundles_sent == 5 && c.repeats_sent == 1 + 2 + 3 + 4 + 4 && c.relays_queued == 6);
+  r.car.Stop();
+}
+
+// A datagram that fails ParseInput (a control code: the frame's top bit set; a short one) leaves byte-identical and
+// never enters the history. Wrong versions: every chan 0 datagram bundled; a control code kept as a repeat.
+void ControlDatagramSentAlone() {
+  Rig r;
+  const wire::Token tok = Tok(0xA2);
+  CHECK(MwUp(r, tok));
+  const Bytes a = In(1), ctl = Input(kMwMatch, kMwSender, 0x80000000u | (kMwF + 2)), shortd = {9, 8, 7}, b = In(3);
+  CHECK(SendWire(r, kMwFrom, a) == a);
+  CHECK(SendWire(r, kMwFrom, ctl) == ctl);
+  CHECK(SendWire(r, kMwFrom, shortd) == shortd);
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, b), b, {a}));  // the control code is no repeat
+  const auto c = r.car.counters();
+  CHECK(c.bundles_sent == 1 && c.repeats_sent == 1 && c.relays_queued == 4);
+  r.car.Stop();
+}
+
+// K 0, and K -1 (clamped to 0, never "all"), send plain; then K 2 and K 9 (clamped to 4) bundle. Wrong versions: K
+// ignored; a negative K taken as a large count.
+void RepeatsZeroSendsPlain() {
+  Rig r;
+  std::atomic<int> k{0};
+  r.repeats = [&k] { return k.load(); };
+  const wire::Token tok = Tok(0xA3);
+  CHECK(MwUp(r, tok));
+  for (uint32_t i = 1; i <= 3; ++i) CHECK(SendWire(r, kMwFrom, In(i)) == In(i));
+  k = -1;
+  for (uint32_t i = 4; i <= 5; ++i) CHECK(SendWire(r, kMwFrom, In(i)) == In(i));
+  CHECK(r.car.counters().bundles_sent == 0 && r.car.counters().repeats_sent == 0);
+  k = 2;  // the positive side: the same carrier bundles once K allows it
+  CHECK(SendWire(r, kMwFrom, In(6)) == In(6));  // K <= 0 left the history empty (E10)
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(7)), In(7), {In(6)}));
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(8)), In(8), {In(6), In(7)}));
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(9)), In(9), {In(7), In(8)}));  // the last K = 2 only
+  k = 9;  // clamped to 4
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(10)), In(10), {In(6), In(7), In(8), In(9)}));
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(11)), In(11), {In(7), In(8), In(9), In(10)}));
+  r.car.Stop();
+}
+
+// Brief: datagram 3 is lost on the wire (the fake server takes it and does not forward it); datagram 4's repeat
+// fills it: the receiver's ring yields frame 3, then 4. Two real carriers, A (kMe) sends to B (kB); B receives from
+// member 4097 (E12: 8194, 4097, the sender, the match, 701..704). Wrong versions: repeats ignored; a repeat put after
+// its primary; the seen repeats 1 and 2 delivered again.
+void LostPrimaryFilledByRepeat() {
+  Rig a, b;
+  const wire::Token tok = Tok(0xA4);
+  CHECK(a.Up() && b.Up(false, false, nullptr, kB));
+  a.car.SetRoom(Room(tok, {kMe, kB}));
+  b.car.SetRoom(Room(tok, {kMe, kB}));
+  std::vector<std::optional<Bytes>> relays;
+  for (uint32_t k = 1; k <= 4; ++k) {
+    CHECK(a.car.SendFromGame(kB, In(k)));
+    relays.push_back(TakeRelayTo(a, kB));
+  }
+  CHECK(Forward(b, relays[0]) && Forward(b, relays[1]));
+  CHECK(FramesOf(GameDrain(b)) == Frames({1, 2}));
+  CHECK(Forward(b, relays[3]));  // relays[2] is lost
+  const auto got = GameDrain(b);
+  CHECK(got.size() == 2 && got[0] == In(3) && got[1] == In(4));
+  const auto c = b.car.counters();
+  // dups: datagram 2's repeat (frame 1) and datagram 4's repeats of frames 1 and 2; used: datagram 4's frame 3
+  CHECK(c.repeats_used == 1 && c.repeats_dup == 1 + 2 && c.delivered == 3);
+  CHECK(b.car.InputArrived(kMwMatch, kMwSender, kMwF + 3));
+  a.car.Stop();
+  b.car.Stop();
+}
+
+// A repeat the table has seen is not delivered again. Wrong version: every repeat put in the ring.
+void RepeatNotDeliveredTwice() {
+  Rig r;
+  const wire::Token tok = Tok(0xA5);
+  CHECK(MwUp(r, tok));
+  CHECK(Feed(r, tok, kMwFrom, In(1)) && Feed(r, tok, kMwFrom, In(2)));
+  CHECK(Feed(r, tok, kMwFrom, Bundle(In(3), {In(1), In(2)})));
+  auto got = GameDrain(r);
+  CHECK(got.size() == 3 && got[0] == In(1) && got[1] == In(2) && got[2] == In(3));
+  auto c = r.car.counters();
+  CHECK(c.repeats_dup == 2 && c.repeats_used == 0 && c.delivered == 3);
+  CHECK(Feed(r, tok, kMwFrom, Bundle(In(4), {In(2), In(3)})));
+  got = GameDrain(r);
+  CHECK(got.size() == 1 && got[0] == In(4));
+  c = r.car.counters();
+  CHECK(c.repeats_dup == 4 && c.repeats_used == 0 && c.delivered == 4);
+  r.car.Stop();
+}
+
+// The primary always enters the ring, even when the table has seen its frame (the game's own resend), plain or in a
+// bundle. Wrong version: the primary filtered by the table.
+void PrimaryDeliveredEvenIfSeen() {
+  Rig r;
+  const wire::Token tok = Tok(0xA6);
+  CHECK(MwUp(r, tok));
+  CHECK(Feed(r, tok, kMwFrom, In(1)) && Feed(r, tok, kMwFrom, In(1)));
+  auto got = GameDrain(r);
+  CHECK(got.size() == 2 && got[0] == In(1) && got[1] == In(1));
+  CHECK(Feed(r, tok, kMwFrom, In(2)) && Feed(r, tok, kMwFrom, Bundle(In(2), {In(1)})));
+  got = GameDrain(r);
+  CHECK(got.size() == 2 && got[0] == In(2) && got[1] == In(2));
+  const auto c = r.car.counters();
+  CHECK(c.delivered == 4 && c.repeats_dup == 1 && c.repeats_used == 0);
+  r.car.Stop();
+}
+
+// A bundle whose repeat names another sender (or another match) is refused whole: nothing in the ring, nothing noted,
+// bundles_bad += 1; the same bundle with the repeat repaired is delivered (E13). Wrong versions: the primary delivered
+// anyway; the good pieces delivered; the refusal not counted.
+void HostileBundleDeliversNothing() {
+  Rig r;
+  const wire::Token tok = Tok(0xA7);
+  CHECK(MwUp(r, tok));
+  const CarrierCounters c0 = r.car.counters();
+  CHECK(Feed(r, tok, kMwFrom, Bundle(In(2), {Input(kMwMatch, kMwSender3, kMwF + 1)})));
+  CHECK(Feed(r, tok, kMwFrom, Bundle(In(2), {In(1, kMwMatch2)})));
+  CHECK(GameDrain(r).empty());
+  const CarrierCounters c1 = r.car.counters();
+  CHECK(c1.bundles_bad == c0.bundles_bad + 2 && c1.delivered == c0.delivered && c1.DroppedTotal() == c0.DroppedTotal() + 2);
+  CHECK(!r.car.InputArrived(kMwMatch, kMwSender, kMwF + 2) && r.car.LastInputSeq(kMwSender) == 0);
+  CHECK(Feed(r, tok, kMwFrom, Bundle(In(2), {In(1)})));
+  const auto got = GameDrain(r);
+  CHECK(got.size() == 2 && got[0] == In(1) && got[1] == In(2));
+  const CarrierCounters c2 = r.car.counters();
+  CHECK(c2.repeats_used == c0.repeats_used + 1 && c2.delivered == c0.delivered + 1 && c2.bundles_bad == c1.bundles_bad);
+  CHECK(r.car.InputArrived(kMwMatch, kMwSender, kMwF + 2) && r.car.InputArrived(kMwMatch, kMwSender, kMwF + 1));
+  r.car.Stop();
+}
+
+// The same three datagrams through each inbound point (a plain input; a bundle with one seen and one new repeat; a
+// refused bundle): the same ring and the same counter moves, DIRECT also moving direct_received once per wire
+// datagram. Wrong versions: the rule in AcceptLocked only (the DIRECT half gets the bundle's bytes); in DirectLocked
+// only (the RELAY half does).
+void BundleAppliesOnDirectAndRelay() {
+  Lines* log = OwnLog();
+  Rig r;
+  Fake peer;
+  CHECK(peer.u.Open() && r.Up(true, false, log));
+  const wire::Token tok = Tok(0xA8);
+  r.car.SetRoom(RoomEp(tok, {{kMe, r.Ep()}, {kMwFrom, peer.u.Ep()}}));
+  const auto run = [&](const char* what, uint64_t match, const std::function<void(const Bytes&)>& send, bool direct) {
+    const CarrierCounters c0 = r.car.counters();
+    const auto feed = [&](const Bytes& p) {
+      const uint32_t t0 = Taken(r.car.counters());
+      send(p);
+      return W([&] { return Taken(r.car.counters()) == t0 + 1; });
+    };
+    const Bytes i1 = In(1, match), i2 = In(2, match), i3 = In(3, match);
+    bool ok = feed(i1) && feed(Bundle(i3, {i1, i2})) && feed(Bundle(i3, {Input(match, kMwSender3, kMwF + 2)}));
+    const auto got = GameDrain(r);
+    const CarrierCounters c = r.car.counters();
+    ok = ok && got.size() == 3 && got[0] == i1 && got[1] == i2 && got[2] == i3;
+    ok = ok && c.repeats_used == c0.repeats_used + 1 && c.repeats_dup == c0.repeats_dup + 1 &&
+         c.bundles_bad == c0.bundles_bad + 1 && c.delivered == c0.delivered + 2 &&
+         c.direct_received == c0.direct_received + (direct ? 2u : 0u);
+    if (!ok) std::printf("  bundle through %s: %zu in the ring\n", what, got.size());
+    CHECK(ok);
+  };
+  run("relay", kMwMatch, [&](const Bytes& p) { r.To(RelayB(tok, kMwFrom, kMe, 0, p)); }, false);
+  run("direct", kMwMatch2, [&](const Bytes& p) { peer.u.Send(r.car.port(), DirectB(tok, kMwFrom, kMe, 0, p)); }, true);
+  r.car.Stop();
+}
+
+// A new match id empties the history first: its first input is plain, its second carries only it. Wrong version: the
+// old match's inputs repeated into the new one.
+void HistoryClearedOnNewMatch() {
+  Rig r;
+  const wire::Token tok = Tok(0xA9);
+  CHECK(MwUp(r, tok));
+  CHECK(SendWire(r, kMwFrom, In(1)) == In(1));
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(2)), In(2), {In(1)}));
+  CHECK(SendWire(r, kMwFrom, In(3, kMwMatch2)) == In(3, kMwMatch2));
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(4, kMwMatch2)), In(4, kMwMatch2), {In(3, kMwMatch2)}));
+  r.car.Stop();
+}
+
+// Brief: WaitInput(500 ms) returns true soon after an input arrives (asserted under 250 ms of wall time, slack for a
+// busy PC), and false after about the timeout with none (at least 80 %). InputArrived names the frame.
+void InputArrivedAndWaitInputWake() {
+  Rig r;
+  const wire::Token tok = Tok(0xAA);
+  CHECK(MwUp(r, tok));
+  CHECK(!r.car.WaitInput(std::chrono::microseconds(0)));
+  CHECK(!r.car.InputArrived(kMwMatch, kMwSender, kMwF + 1));
+  std::atomic<int64_t> sent_us{0};
+  std::thread inject([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    sent_us = WallUs();
+    r.To(RelayB(tok, kMwFrom, kMe, 0, In(1)));
+  });
+  const int64_t t0 = WallUs();
+  const bool woke = r.car.WaitInput(std::chrono::milliseconds(500));
+  const int64_t t1 = WallUs();
+  inject.join();
+  std::printf("  WaitInput: %d after %lld ms, %lld ms after the input was sent\n", int(woke), (long long)((t1 - t0) / 1000),
+              (long long)((t1 - sent_us.load()) / 1000));
+  CHECK(woke && sent_us.load() != 0 && t1 >= sent_us.load() && t1 - sent_us.load() < 250000);
+  CHECK(r.car.InputArrived(kMwMatch, kMwSender, kMwF + 1));
+  const int64_t t2 = WallUs();
+  const bool none = r.car.WaitInput(std::chrono::milliseconds(500));
+  const int64_t ms = (WallUs() - t2) / 1000;
+  std::printf("  WaitInput with none: %d after %lld ms\n", int(none), (long long)ms);
+  CHECK(!none && ms >= 400);
+  r.car.Stop();
+}
+
+// A full ring notes nothing: an input that did not enter the ring is not in the table, plain or bundled; after the
+// game drains, the same frame as a repeat IS used (E13). Wrong version: the note before the ring-full test.
+void RingFullNotesNothing() {
+  Rig r;
+  const wire::Token tok = Tok(0xAB);
+  CHECK(MwUp(r, tok));
+  for (int i = 0; i < 256; ++i) {
+    r.To(RelayB(tok, kMwFrom, kMe, 0, {1}));
+    if (i % 64 == 63) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(W([&] { return r.car.counters().delivered == 256; }));
+  const CarrierCounters c0 = r.car.counters();
+  CHECK(Feed(r, tok, kMwFrom, In(1)));
+  CHECK(Feed(r, tok, kMwFrom, Bundle(In(2), {In(1)})));
+  const CarrierCounters c1 = r.car.counters();
+  CHECK(c1.in_full == c0.in_full + 2 && c1.delivered == c0.delivered && c1.repeats_used == 0 && c1.repeats_dup == 0);
+  CHECK(!r.car.InputArrived(kMwMatch, kMwSender, kMwF + 1) && !r.car.InputArrived(kMwMatch, kMwSender, kMwF + 2));
+  CHECK(r.car.LastInputSeq(kMwSender) == 0 && !r.car.WaitInput(std::chrono::microseconds(0)));
+  const auto old = GameDrain(r);
+  CHECK(old.size() == 256 && std::all_of(old.begin(), old.end(), [](const Bytes& b) { return b == Bytes{1}; }));
+  CHECK(Feed(r, tok, kMwFrom, Bundle(In(2), {In(1)})));
+  const auto got = GameDrain(r);
+  CHECK(got.size() == 2 && got[0] == In(1) && got[1] == In(2));
+  CHECK(r.car.counters().repeats_used == 1 && r.car.InputArrived(kMwMatch, kMwSender, kMwF + 1));
+  CHECK(r.car.WaitInput(std::chrono::microseconds(0)));
+  r.car.Stop();
+}
+
+// A SetRoom with the same token (a member list change; even one that drops member 2, then takes it back) clears
+// neither the table nor member 2's send history. Wrong version: either cleared by every SetRoom.
+void SameTokenSetRoomKeepsTable() {
+  Rig r;
+  const wire::Token tok = Tok(0xAC);
+  CHECK(MwUp(r, tok, {kMe, kMwFrom, kMwThird}));
+  CHECK(SendWire(r, kMwFrom, In(1)) == In(1));
+  CHECK(Feed(r, tok, kMwFrom, In(5)));
+  CHECK(r.car.InputArrived(kMwMatch, kMwSender, kMwF + 5));
+  r.car.SetRoom(Room(tok, {kMe, kMwFrom}));
+  CHECK(r.car.InputArrived(kMwMatch, kMwSender, kMwF + 5));
+  r.car.SetRoom(Room(tok, {kMe, kMwThird}));  // member 2 dropped
+  CHECK(r.car.InputArrived(kMwMatch, kMwSender, kMwF + 5));
+  r.car.SetRoom(Room(tok, {kMe, kMwFrom, kMwThird}));  // and back
+  CHECK(r.car.InputArrived(kMwMatch, kMwSender, kMwF + 5));
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(2)), In(2), {In(1)}));
+  CHECK(Feed(r, tok, kMwFrom, Bundle(In(6), {In(5)})));
+  const auto c = r.car.counters();
+  CHECK(c.repeats_dup == 1 && c.repeats_used == 0);
+  r.car.Stop();
+}
+
+// A SetRoom with another token clears the table: the frame is unknown, LastInputSeq 0, and the same frame as a repeat
+// under the new token is used, not a duplicate. Wrong version: the table kept across rooms.
+void NewTokenSetRoomClearsTable() {
+  Rig r;
+  const wire::Token tok = Tok(0xAD), tok2 = Tok(0xAE);
+  CHECK(MwUp(r, tok));
+  CHECK(Feed(r, tok, kMwFrom, In(5)));
+  CHECK(r.car.InputArrived(kMwMatch, kMwSender, kMwF + 5) && r.car.LastInputSeq(kMwSender) > 0);
+  r.car.SetRoom(Room(tok2, {kMe, kMwFrom}));
+  CHECK(!r.car.InputArrived(kMwMatch, kMwSender, kMwF + 5) && r.car.LastInputSeq(kMwSender) == 0);
+  CHECK(Feed(r, tok2, kMwFrom, Bundle(In(6), {In(5)})));
+  const auto got = GameDrain(r);
+  CHECK(got.size() == 3 && got[1] == In(5) && got[2] == In(6));
+  CHECK(r.car.counters().repeats_used == 1 && r.car.counters().repeats_dup == 0);
+  CHECK(r.car.InputArrived(kMwMatch, kMwSender, kMwF + 5));
+  r.car.Stop();
+}
+
+// Dispatch E14: the simulator delays every datagram the transport sends. With the hello and the room's first probe
+// gone and the test clock frozen (no HELLO0 resend, no probe until it moves) nothing but the 3 inputs is sent, so
+// sim_delayed rises by exactly 3; none has reached the fake server 20 ms of wall time after the send, all 3 within
+// 500 ms. Control: sim "" rises by 0. Wrong version: Start not passing config.sim to the transport.
+void SimStringReachesTransport() {
+  const auto run = [](const std::string& sim, uint32_t* rise, size_t* at20, int64_t* all_ms) {
+    Rig r;
+    r.sim = sim;
+    const wire::Token tok = Tok(0xC0);
+    if (!r.Up() || !r.fake.Take(wire::kKindHello0, {}, 1000)) return false;
+    r.car.SetRoom(Room(tok, {kMe, kMwFrom}));
+    if (!r.fake.Take(wire::kKindRelay, [](const Bytes& b) { return Chan(b, 1); }, 1000)) return false;
+    Quiet(100);
+    const uint32_t s0 = r.car.SimDelayedForTest();
+    const int64_t t0 = WallUs();
+    for (uint32_t k = 1; k <= 3; ++k) r.car.SendFromGame(kMwFrom, In(k));
+    const int64_t left = 20 - (WallUs() - t0) / 1000;
+    if (left > 0) r.fake.Pump(int(left));
+    *at20 = 0;
+    for (size_t i = 0; i < r.fake.got.size(); ++i)
+      if (!r.fake.taken[i] && Fake::Is(r.fake.got[i], wire::kKindRelay) && Chan(r.fake.got[i], 0)) ++*at20;
+    bool all = true;
+    for (int k = 0; k < 3; ++k) all = all && TakeRelayTo(r, kMwFrom).has_value();
+    *all_ms = all ? (WallUs() - t0) / 1000 : -1;
+    W([&] { return r.car.SimDelayedForTest() - s0 >= 3; });
+    Quiet(60);
+    *rise = r.car.SimDelayedForTest() - s0;
+    r.car.Stop();
+    return true;
+  };
+  uint32_t rise = 0;
+  size_t at20 = 0;
+  int64_t all_ms = 0;
+  CHECK(run("40,0,0", &rise, &at20, &all_ms));
+  std::printf("  sim 40,0,0: sim_delayed rose by %u; %zu of 3 inputs at the server after 20 ms; all 3 after %lld ms\n", rise,
+              at20, (long long)all_ms);
+  CHECK(rise == 3 && at20 == 0 && all_ms >= 0 && all_ms < 500);
+  uint32_t rise0 = 99;
+  CHECK(run("", &rise0, &at20, &all_ms));
+  std::printf("  sim off: sim_delayed rose by %u; all 3 after %lld ms\n", rise0, (long long)all_ms);
+  CHECK(rise0 == 0 && all_ms >= 0);
+}
+
+// After bundled receives every datagram the game gets is a plain input (ParseInput true, IsBundle false), at least 6
+// of them (E13). Wrong version: a bundle handed to the game.
+void BundleNeverReachesTheGame() {
+  Rig r;
+  const wire::Token tok = Tok(0xB2);
+  CHECK(MwUp(r, tok));
+  CHECK(Feed(r, tok, kMwFrom, In(1)));
+  CHECK(Feed(r, tok, kMwFrom, Bundle(In(2), {In(1)})));
+  CHECK(Feed(r, tok, kMwFrom, Bundle(In(4), {In(2), In(3)})));
+  CHECK(Feed(r, tok, kMwFrom, Bundle(In(7), {In(4), In(5), In(6)})));
+  const auto got = GameDrain(r);
+  bool plain = true;
+  for (const Bytes& b : got) plain = plain && match::ParseInput(b).has_value() && !match::IsBundle(b);
+  CHECK(got.size() >= 6 && plain);
+  CHECK(FramesOf(got) == Frames({1, 2, 3, 4, 5, 6, 7}));
+  r.car.Stop();
+}
+
+// Dispatch E7: 255 of 256 slots held; a bundle of primary + 4 new repeats: the primary takes slot 256, no repeat
+// enters (a repeat needs two free slots). Two RecvForGame (2 free) and the same bundle again: exactly one repeat, the
+// OLDEST, then the primary in the last slot, so the skipped repeats were not noted the first time. Wrong versions: a
+// repeat may take the last slot (the primary is lost); skipped repeats noted.
+void RepeatsLeaveRoomForPrimary() {
+  Rig r;
+  const wire::Token tok = Tok(0xB3);
+  CHECK(MwUp(r, tok));
+  for (int i = 0; i < 255; ++i) {
+    r.To(RelayB(tok, kMwFrom, kMe, 0, {1}));
+    if (i % 64 == 63) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(W([&] { return r.car.counters().delivered == 255; }));
+  const CarrierCounters c0 = r.car.counters();
+  const Bytes bundle = Bundle(In(5), {In(1), In(2), In(3), In(4)});
+  CHECK(Feed(r, tok, kMwFrom, bundle));
+  const CarrierCounters c1 = r.car.counters();
+  CHECK(c1.delivered == c0.delivered + 1 && c1.repeats_used == c0.repeats_used && c1.in_full == c0.in_full);
+  Bytes d;
+  uint32_t from = 0;
+  CHECK(r.car.RecvForGame(&d, &from) && r.car.RecvForGame(&d, &from));
+  CHECK(Feed(r, tok, kMwFrom, bundle));
+  const CarrierCounters c2 = r.car.counters();
+  CHECK(c2.repeats_used == c0.repeats_used + 1 && c2.in_full == c0.in_full && c2.delivered == c0.delivered + 2);
+  const auto got = GameDrain(r);
+  const bool ones = got.size() == 256 && std::all_of(got.begin(), got.begin() + 253, [](const Bytes& b) { return b == Bytes{1}; });
+  CHECK(ones && got[253] == In(5) && got[254] == In(1) && got[255] == In(5));
+  r.car.Stop();
+}
+
+// Two real carriers, 6 inputs at K 4 sent and forwarded: the wire counters count datagrams, not pieces. Wrong
+// version: delivered or relays_queued counted per piece.
+void WireCountersCountDatagramsNotPieces() {
+  Rig a, b;
+  const wire::Token tok = Tok(0xB4);
+  CHECK(a.Up() && b.Up(false, false, nullptr, kB));
+  a.car.SetRoom(Room(tok, {kMe, kB}));
+  b.car.SetRoom(Room(tok, {kMe, kB}));
+  for (uint32_t k = 1; k <= 6; ++k) {
+    CHECK(a.car.SendFromGame(kB, In(k)));
+    CHECK(Forward(b, TakeRelayTo(a, kB)));
+  }
+  const CarrierCounters ca = a.car.counters(), cb = b.car.counters();
+  CHECK(cb.delivered == 6 && ca.relays_queued == 6 && ca.bundles_sent == 5 && ca.repeats_sent == 1 + 2 + 3 + 4 + 4);
+  CHECK(cb.repeats_dup == 1 + 2 + 3 + 4 + 4 && cb.repeats_used == 0 && GameDrain(b).size() == 6);
+  a.car.Stop();
+  b.car.Stop();
+}
+
+// Each refused bundle (version 2, no pieces, a truncated piece, a primary that is not an input) moves bundles_bad and
+// DroppedTotal by exactly 1 and delivers nothing; a good bundle after them moves neither. Wrong version: bundles_bad
+// left out of DroppedTotal.
+void RefusedBundleCountsInDroppedTotal() {
+  Rig r;
+  const wire::Token tok = Tok(0xB5);
+  CHECK(MwUp(r, tok));
+  Bytes truncated = Bundle(In(2), {In(1)});
+  truncated.pop_back();
+  const std::vector<std::pair<const char*, Bytes>> bad = {{"version 2", Bundle(In(2), {In(1)}, 2)},
+                                                          {"no pieces", Bytes{0xFF, 0xB1, 1, 0}},
+                                                          {"truncated", truncated},
+                                                          {"primary not an input", Bundle(Bytes{1, 2, 3}, {})}};
+  for (const auto& [what, b] : bad) {
+    const CarrierCounters c0 = r.car.counters();
+    const bool fed = Feed(r, tok, kMwFrom, b);
+    const CarrierCounters c1 = r.car.counters();
+    const bool ok = fed && c1.bundles_bad == c0.bundles_bad + 1 && c1.DroppedTotal() == c0.DroppedTotal() + 1 &&
+                    c1.delivered == c0.delivered && GameDrain(r).empty();
+    if (!ok) std::printf("  refused bundle %s: bad %u -> %u\n", what, c0.bundles_bad, c1.bundles_bad);
+    CHECK(ok);
+  }
+  const CarrierCounters c0 = r.car.counters();
+  CHECK(Feed(r, tok, kMwFrom, Bundle(In(2), {In(1)})));
+  const CarrierCounters c1 = r.car.counters();
+  CHECK(c1.delivered == c0.delivered + 1 && c1.DroppedTotal() == c0.DroppedTotal() && GameDrain(r).size() == 2);
+  r.car.Stop();
+}
+
+// Inputs sent to member 2 are never repeated to member 3, and the reverse. Wrong version: one history for the carrier.
+void HistoryIsPerDestination() {
+  Rig r;
+  const wire::Token tok = Tok(0xB6);
+  CHECK(MwUp(r, tok, {kMe, kMwFrom, kMwThird}));
+  CHECK(SendWire(r, kMwFrom, In(1)) == In(1));
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(2)), In(2), {In(1)}));
+  CHECK(SendWire(r, kMwThird, In(3)) == In(3));
+  CHECK(IsBundleOf(SendWire(r, kMwThird, In(4)), In(4), {In(3)}));
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(5)), In(5), {In(1), In(2)}));
+  r.car.Stop();
+}
+
+// A payload that fails ParseInput ({1}; a 53-byte block whose byte +2 is 8) crosses both ways byte-identical and moves
+// none of the five new counters; then one bundled input does move bundles_sent and repeats_used (E13).
+void PlainNonInputUntouched() {
+  Rig r;
+  const wire::Token tok = Tok(0xB7);
+  CHECK(MwUp(r, tok));
+  Bytes eight = In(1);
+  eight[2] = 8;
+  const Bytes one = {1};
+  const CarrierCounters c0 = r.car.counters();
+  CHECK(Feed(r, tok, kMwFrom, one) && Feed(r, tok, kMwFrom, eight));
+  const auto got = GameDrain(r);
+  CHECK(got.size() == 2 && got[0] == one && got[1] == eight);
+  CHECK(SendWire(r, kMwFrom, one) == one && SendWire(r, kMwFrom, eight) == eight);
+  CHECK(SameNewCounters(r.car.counters(), c0));
+  CHECK(SendWire(r, kMwFrom, In(2)) == In(2) && IsBundleOf(SendWire(r, kMwFrom, In(3)), In(3), {In(2)}));
+  CHECK(Feed(r, tok, kMwFrom, Bundle(In(3), {In(2)})));
+  const CarrierCounters c1 = r.car.counters();
+  CHECK(c1.bundles_sent == c0.bundles_sent + 1 && c1.repeats_used == c0.repeats_used + 1);
+  r.car.Stop();
+}
+
+// WaitInput(0) takes the new sequence and leaves the event set; the next WaitInput(100 ms) with no new input wakes on
+// that stale event, finds the sequence unchanged and waits on: false after at least 80 ms. Wrong version: true (or an
+// early false) on the stale event.
+void WaitInputStaleEventDoesNotEndEarly() {
+  Rig r;
+  const wire::Token tok = Tok(0xB8);
+  CHECK(MwUp(r, tok));
+  CHECK(Feed(r, tok, kMwFrom, In(1)));
+  CHECK(r.car.WaitInput(std::chrono::microseconds(0)));
+  const int64_t t0 = WallUs();
+  const bool again = r.car.WaitInput(std::chrono::milliseconds(100));
+  const int64_t ms = (WallUs() - t0) / 1000;
+  std::printf("  WaitInput after a stale event: %d after %lld ms\n", int(again), (long long)ms);
+  CHECK(!again && ms >= 80);
+  r.car.Stop();
+}
+
+// LastInputSeq rises only when that sender delivers something new, per sender. Wrong versions: one value for every
+// sender; a rise on a duplicate.
+void LastInputSeqRisesPerSender() {
+  Rig r;
+  const wire::Token tok = Tok(0xB9);
+  CHECK(MwUp(r, tok, {kMe, kMwFrom, kMwThird}));
+  CHECK(r.car.LastInputSeq(kMwSender) == 0 && r.car.LastInputSeq(kMwSender3) == 0);
+  CHECK(Feed(r, tok, kMwFrom, In(1)));
+  const uint32_t a = r.car.LastInputSeq(kMwSender);
+  CHECK(a > 0 && r.car.LastInputSeq(kMwSender3) == 0);
+  CHECK(Feed(r, tok, kMwThird, Input(kMwMatch, kMwSender3, kMwF + 11)));
+  const uint32_t b = r.car.LastInputSeq(kMwSender3);
+  CHECK(b > a && r.car.LastInputSeq(kMwSender) == a);
+  CHECK(Feed(r, tok, kMwFrom, In(1)));  // a duplicate
+  CHECK(r.car.LastInputSeq(kMwSender) == a);
+  CHECK(Feed(r, tok, kMwFrom, In(2)));
+  CHECK(r.car.LastInputSeq(kMwSender) > b && r.car.LastInputSeq(kMwSender3) == b);
+  r.car.Stop();
+}
+
+// InputArrived needs the match id, the sender and the frame (swapped fields: false).
+void InputArrivedNeedsMatchIdAndSender() {
+  Rig r;
+  const wire::Token tok = Tok(0xBA);
+  CHECK(MwUp(r, tok));
+  CHECK(Feed(r, tok, kMwFrom, In(4)));
+  CHECK(r.car.InputArrived(kMwMatch, kMwSender, kMwF + 4));
+  CHECK(!r.car.InputArrived(kMwMatch2, kMwSender, kMwF + 4));
+  CHECK(!r.car.InputArrived(kMwMatch, kMwSender3, kMwF + 4));
+  CHECK(!r.car.InputArrived(kMwMatch, kMwSender, kMwF + 5));
+  CHECK(!r.car.InputArrived(kMwSender, kMwMatch, kMwF + 4));
+  r.car.Stop();
+}
+
+// ClearRoom empties the table (InputArrived false, LastInputSeq 0) and the send history (the next input to that member
+// after the room is back is plain). The history half is also emptied by the SetRoom that follows (no room: !same).
+void ClearRoomClearsTableAndHistory() {
+  Rig r;
+  const wire::Token tok = Tok(0xBB);
+  CHECK(MwUp(r, tok));
+  CHECK(SendWire(r, kMwFrom, In(1)) == In(1));
+  CHECK(Feed(r, tok, kMwFrom, In(5)));
+  CHECK(r.car.InputArrived(kMwMatch, kMwSender, kMwF + 5));
+  r.car.ClearRoom();
+  CHECK(!r.car.InputArrived(kMwMatch, kMwSender, kMwF + 5) && r.car.LastInputSeq(kMwSender) == 0);
+  r.car.SetRoom(Room(tok, {kMe, kMwFrom}));
+  CHECK(SendWire(r, kMwFrom, In(2)) == In(2));
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(3)), In(3), {In(2)}));
+  r.car.Stop();
+}
+
+// Stop empties the table and the histories (after the I/O thread is joined). The carrier still queues after Stop
+// (nothing drains: InboundRing), so the history half is read from the counters: the next input is plain, the one
+// after it carries one repeat.
+void StopClearsTableAndHistory() {
+  Rig r;
+  const wire::Token tok = Tok(0xBC);
+  CHECK(MwUp(r, tok));
+  CHECK(SendWire(r, kMwFrom, In(1)) == In(1));
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(2)), In(2), {In(1)}));
+  CHECK(Feed(r, tok, kMwFrom, In(5)));
+  CHECK(r.car.InputArrived(kMwMatch, kMwSender, kMwF + 5));
+  r.car.Stop();
+  CHECK(!r.car.InputArrived(kMwMatch, kMwSender, kMwF + 5) && r.car.LastInputSeq(kMwSender) == 0);
+  const CarrierCounters c0 = r.car.counters();
+  CHECK(r.car.SendFromGame(kMwFrom, In(3)));
+  const CarrierCounters c1 = r.car.counters();
+  CHECK(c1.relays_queued == c0.relays_queued + 1 && c1.bundles_sent == c0.bundles_sent);
+  CHECK(r.car.SendFromGame(kMwFrom, In(4)));
+  const CarrierCounters c2 = r.car.counters();
+  CHECK(c2.bundles_sent == c0.bundles_sent + 1 && c2.repeats_sent == c0.repeats_sent + 1);
+}
+
+// E9: before Start and after Stop WaitInput is false at once, even with an arrival not yet taken; while running it
+// takes that arrival (the positive side).
+void WaitInputOffWhenNotRunning() {
+  {
+    Carrier idle;
+    const int64_t t0 = WallUs();
+    CHECK(!idle.WaitInput(std::chrono::milliseconds(50)) && WallUs() - t0 < 25000);
+  }
+  Rig r;
+  const wire::Token tok = Tok(0xBD);
+  CHECK(MwUp(r, tok));
+  CHECK(Feed(r, tok, kMwFrom, In(1)));
+  CHECK(r.car.WaitInput(std::chrono::microseconds(0)));
+  CHECK(Feed(r, tok, kMwFrom, In(2)));  // not taken by a WaitInput
+  r.car.Stop();
+  const int64_t t0 = WallUs();
+  CHECK(!r.car.WaitInput(std::chrono::milliseconds(50)) && WallUs() - t0 < 25000);
+}
+
+// E10: K 4 for 3 inputs, K 0 for one (sent plain, the history emptied), then K 4: plain, and the next carries exactly
+// one repeat. Wrong version: K 0 leaving the history as it was.
+void RepeatsZeroThenFourStartsFresh() {
+  Rig r;
+  std::atomic<int> k{4};
+  r.repeats = [&k] { return k.load(); };
+  const wire::Token tok = Tok(0xBE);
+  CHECK(MwUp(r, tok));
+  CHECK(SendWire(r, kMwFrom, In(1)) == In(1));
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(2)), In(2), {In(1)}));
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(3)), In(3), {In(1), In(2)}));
+  k = 0;
+  CHECK(SendWire(r, kMwFrom, In(4)) == In(4));
+  k = 4;
+  CHECK(SendWire(r, kMwFrom, In(5)) == In(5));
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(6)), In(6), {In(5)}));
+  r.car.Stop();
+}
+
+// E11: an input lost to a full outbound ring still enters the history (like one lost on the wire). The ring is filled
+// as InboundRing does (transport stopped: 512 in its queue, 256 in the ring); bundles are counted when built, so the
+// second dropped input shows the first in its repeat. Wrong version: the history appended only when the ring took it.
+void SendRingFullStillFillsHistory() {
+  Rig r;
+  const wire::Token tok = Tok(0xBF);
+  CHECK(MwUp(r, tok));
+  r.car.Stop();
+  for (int i = 0; i < 512 + 256; ++i) r.car.SendFromGame(kMwFrom, Bytes{7});
+  const CarrierCounters c0 = r.car.counters();
+  CHECK(c0.out_full == 0 && c0.relays_queued == 768);
+  CHECK(r.car.SendFromGame(kMwFrom, In(1)) && r.car.SendFromGame(kMwFrom, In(2)));
+  const CarrierCounters c1 = r.car.counters();
+  CHECK(c1.out_full == 2 && c1.relays_queued == 768 && c1.bundles_sent == 1 && c1.repeats_sent == 1);
+}
+
+// E11: a SetRoom with another token empties the send histories: the next input is plain, the one after it carries
+// only it. Wrong version: the histories kept across rooms.
+void SetRoomNewTokenClearsHistory() {
+  Rig r;
+  const wire::Token tok = Tok(0xC1), tok2 = Tok(0xC2);
+  CHECK(MwUp(r, tok));
+  CHECK(SendWire(r, kMwFrom, In(1)) == In(1));
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(2)), In(2), {In(1)}));
+  r.car.SetRoom(Room(tok2, {kMe, kMwFrom}));
+  CHECK(SendWire(r, kMwFrom, In(3)) == In(3));
+  CHECK(IsBundleOf(SendWire(r, kMwFrom, In(4)), In(4), {In(3)}));
+  r.car.Stop();
+}
+
+// E11 / D14: "bundle refused from <n>" at most once a second of the carrier's clock: 3 refusals inside one second,
+// one line; one more after the clock moved 1000 ms, a second line. Wrong version: a line per refusal.
+void BundleRefusedLogOncePerSecond() {
+  Lines* log = OwnLog();
+  Rig r;
+  CHECK(r.Up(false, false, log));
+  const wire::Token tok = Tok(0xC3);
+  r.car.SetRoom(Room(tok, {kMe, kMwFrom}));
+  const Bytes bad = Bundle(In(2), {In(1)}, 2);
+  const std::string line = "carrier: bundle refused from 2";
+  for (int i = 0; i < 3; ++i) CHECK(Feed(r, tok, kMwFrom, bad));
+  CHECK(W([&] { return Count(log, line) == 1; }));
+  Quiet();
+  CHECK(Count(log, line) == 1 && r.car.counters().bundles_bad == 3);
+  r.Set(r.clock.load() + 1000);
+  CHECK(Feed(r, tok, kMwFrom, bad));
+  CHECK(W([&] { return Count(log, line) == 2; }));
+  r.car.Stop();
+}
+
+// E11: members 2 and 3 send with different senders: each frame is known only with its own sender.
+void TwoSendersTwoMembers() {
+  Rig r;
+  const wire::Token tok = Tok(0xC4);
+  CHECK(MwUp(r, tok, {kMe, kMwFrom, kMwThird}));
+  CHECK(Feed(r, tok, kMwFrom, Input(kMwMatch, kMwSender, kMwF + 21)));
+  CHECK(Feed(r, tok, kMwThird, Input(kMwMatch, kMwSender3, kMwF + 31)));
+  CHECK(r.car.InputArrived(kMwMatch, kMwSender, kMwF + 21) && r.car.InputArrived(kMwMatch, kMwSender3, kMwF + 31));
+  CHECK(!r.car.InputArrived(kMwMatch, kMwSender3, kMwF + 21) && !r.car.InputArrived(kMwMatch, kMwSender, kMwF + 31));
+  r.car.Stop();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // The log names no address and no port (item 7, design rule): a dot-separated address and the fake's ports never
 // appear in any carrier line of the whole run. The needles are first shown to match a line that has them (T4.2).
 void LogHasNoAddress(const std::vector<uint16_t>& ports) {
@@ -2152,6 +2972,38 @@ int main() {
   DirectLocks();
   CapRotation();
   DirectLogs();
+  // Match-wait plan Task 4 (after DirectLogs: it counts the own logs pushed before it)
+  InputSendCarriesLastFourRepeats();
+  ControlDatagramSentAlone();
+  RepeatsZeroSendsPlain();
+  LostPrimaryFilledByRepeat();
+  RepeatNotDeliveredTwice();
+  PrimaryDeliveredEvenIfSeen();
+  HostileBundleDeliversNothing();
+  BundleAppliesOnDirectAndRelay();
+  HistoryClearedOnNewMatch();
+  InputArrivedAndWaitInputWake();
+  RingFullNotesNothing();
+  SameTokenSetRoomKeepsTable();
+  NewTokenSetRoomClearsTable();
+  SimStringReachesTransport();
+  BundleNeverReachesTheGame();
+  RepeatsLeaveRoomForPrimary();
+  WireCountersCountDatagramsNotPieces();
+  RefusedBundleCountsInDroppedTotal();
+  HistoryIsPerDestination();
+  PlainNonInputUntouched();
+  WaitInputStaleEventDoesNotEndEarly();
+  LastInputSeqRisesPerSender();
+  InputArrivedNeedsMatchIdAndSender();
+  ClearRoomClearsTableAndHistory();
+  StopClearsTableAndHistory();
+  WaitInputOffWhenNotRunning();
+  RepeatsZeroThenFourStartsFresh();
+  SendRingFullStillFillsHistory();
+  SetRoomNewTokenClearsHistory();
+  BundleRefusedLogOncePerSecond();
+  TwoSendersTwoMembers();
   // a session whose fake port is known, for the grep (the HELLO_OK port 54321 is in every Rig's answers)
   std::vector<uint16_t> ports = {54321};
   {

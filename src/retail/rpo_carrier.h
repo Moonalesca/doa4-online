@@ -3,7 +3,8 @@
 // round trip, and every game datagram of a room as a RELAY through the server or, once a two-way direct path to that
 // member is proven (Phase 6, Task 24b), as a DIRECT to the member's own endpoint.
 //
-// One np::net::Transport (np_transport.h) of its own, started by Start with: port = first_port (DOA4_RPO_UDP_PORT,
+// One np::net::Transport (np_transport.h) of its own, started by Start with: sim / sim_seed from CarrierConfig (the
+// transport's test simulator; empty = off), port = first_port (DOA4_RPO_UDP_PORT,
 // default 7240), exact_port false, loopback when the server's address is 127.x (local runs: no firewall prompt), STUN on
 // when not loopback (Task 25 reads the NAT class from the transport's STUN line), lan_broadcast and upnp off (ruling
 // R88). The transport's port walk is NOT changed (the released netplay's join codes depend on it): from a first_port
@@ -58,7 +59,17 @@
 //
 // Sending. SendFromGame(to, bytes): true when `to` is a member (the datagram is queued as chan 0, from our number, with
 // the token: one DIRECT to its endpoint when its path is DIRECT, else one RELAY to the server; never both), false for a
-// non-member or no room (nothing queued); the caller reports success to the game either way. A chan 1 probe carries
+// non-member or no room (nothing queued); the caller reports success to the game either way. Repeated inputs
+// (match-wait plan Task 4, D4): K = CarrierConfig::repeats() is read once per SendFromGame before any carrier lock,
+// clamped to 0..4 (empty: 4). A datagram that passes rpo::match::ParseInput (a plain type-9 input) is sent as
+// PackBundle(it, the last K entries of the history of `to`) and then appended to that history (at most kMaxRepeats
+// earlier inputs, oldest first, with ONE match id: an input of another match id empties it first), whether or not the
+// outbound ring takes the datagram; an empty history gives the input plain (the first input of a match). K == 0: sent
+// plain and that member's history is emptied. A datagram that fails ParseInput is sent untouched and leaves the
+// histories alone; frame numbers are not compared on send. bundles_sent / repeats_sent count a bundle when it is built;
+// relays_queued, direct_sent and the member's `sent` count once per datagram as before. The histories (under the
+// carrier mutex) and the arrival table are emptied by ClearRoom, Stop and a SetRoom that is not `same` (another token
+// or no room); a same-token SetRoom empties neither, even for a member it drops. A chan 1 probe carries
 // u32 id, u32 t_ms; a member's chan 1 is answered with chan 2 (its payload echoed) on the path it arrived on (a DIRECT
 // answer is not capped: the peer's probe rate bounds it, deviation F14). A RELAY chan 2 goes into the member's relay
 // window (round trip from the echoed t_ms); a DIRECT chan 2 counts only when its id is one of the last kDirectProbeIds
@@ -84,6 +95,23 @@
 // a self-echo through a hairpin is dropped), `from`'s MEMBERS endpoint usable on our side (direct_drop_unusable), the
 // datagram's source equal to that endpoint (direct_drop_source) and a payload that fits its channel (drop_payload). A
 // DIRECT is never held. chan 0 is delivered whatever our own path to that member is (F8).
+// A chan 0 payload that passed those tests, RELAY (a held one released by SetRoom too) or DIRECT, enters the inbound
+// ring by one rule (match-wait Task 4, D5), under the ring's lock taken once per datagram: not a bundle (IsBundle
+// false): as before, and an input (ParseInput) is noted in the arrival table after it entered the ring. A bundle that
+// UnpackBundle refuses: nothing enters, nothing is noted, bundles_bad += 1 (counted in DroppedTotal; the line "bundle
+// refused from <n>" at most once a second of the carrier's clock). A good bundle: each repeat, oldest first, while the
+// ring has at least two free slots (else it and every later repeat are skipped: not noted, not counted) enters the
+// ring when Note calls it news (repeats_used += 1), else repeats_dup += 1; then the primary: ring full, in_full += 1
+// and nothing noted; else it enters ALWAYS (even a frame the table has seen) and is noted. A frame is never noted
+// unless its bytes are in the ring, and the ring holds plain input bytes only: the game never sees a bundle header.
+// delivered, and on DIRECT direct_received and the member's `received`, move once per datagram on the wire, for the
+// primary only. Each time a Note returns true the carrier's arrival sequence number rises by 1 (never reset) and, once
+// the ring's lock is released, the arrival event is set. InputArrived / LastInputSeq read the table (ArrivalTable Has /
+// LastNoteSeq) under the ring's lock only. WaitInput (main thread) reads the sequence under that lock, releases it and
+// returns true at once if it moved since its last true; else it waits on {the auto-reset event, a high-resolution
+// waitable timer} (POSIX: an eventfd and ppoll) without any carrier lock until the deadline fixed on entry, reading the
+// sequence after each wake (a stale event: it waits again for the rest); false at the deadline, at once for a timeout
+// <= 0, before Start and after Stop.
 //
 // Path log lines (numbers only, never an endpoint): "path <n> direct (3 answers)", "path <n> relay (no direct answer
 // for 1500 ms)", "path <n> relay (new endpoint)", "path <n> relay (blocked)"; every kPingLineEveryMs while in a room,
@@ -95,7 +123,10 @@
 // as DIRECT).
 //
 // Queues: each direction a ring of kRing (256) datagrams of at most 1210 bytes; full: the new datagram is dropped, a
-// counter rises, and at most one log line a second names the count. Nothing ever blocks.
+// counter rises, and at most one log line a second names the count. Nothing ever blocks except WaitInput, which only
+// the main thread calls and which holds no carrier lock while it waits. A repeat never takes the last free inbound
+// slot (it is the primary's). The arrival table and sequence number sit under the inbound ring's lock, the send
+// histories under the carrier mutex; no lock was added and the order out_mu -> mu -> in_mu holds.
 //
 // Logs name players by number only; no address or port of the server or of a member, and no address of this player
 // (HELLO_OK's ip/port included), is ever formatted. The one port in a line is this carrier's own bound port, in the
@@ -104,6 +135,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -127,6 +159,13 @@ struct CarrierConfig {
   bool allow_private = false;      // DOA4_RPO_ALLOW_PRIVATE: members' private/loopback endpoints usable (EndpointUsable)
   bool block_direct = false;       // DOA4_RPO_BLOCK_DIRECT: every DIRECT received is dropped (direct_blocked)
   std::function<uint32_t()> now_ms;  // every carrier timer (R92(c)); empty = the steady clock in ms
+  // Match-wait plan Task 4. sim / sim_seed: the transport's network simulator (np::net::Config::sim, a test switch:
+  // "delay_ms,jitter_ms,loss_pct"); empty = none; the seed is the transport's own default.
+  std::string sim;
+  uint32_t sim_seed = 1;
+  // K, the repeats packed with each input (see "Sending"): called once per SendFromGame before any carrier lock is
+  // taken, clamped to 0..4; empty = 4.
+  std::function<int()> repeats;
 };
 
 struct CarrierCounters {
@@ -156,10 +195,16 @@ struct CarrierCounters {
   uint32_t direct_drop_unsolicited = 0;  // DIRECT chan 2 whose id is not an unanswered direct probe of ours
   uint32_t switches = 0;                 // a member's path went to DIRECT
   uint32_t fall_backs = 0;               // a member's path went from DIRECT back to RELAY (silence or a new endpoint)
+  // Match-wait plan Task 4: repeated inputs
+  uint32_t bundles_sent = 0;   // game datagrams queued as a bundle (at least one repeat)
+  uint32_t repeats_sent = 0;   // repeats in those bundles
+  uint32_t repeats_used = 0;   // repeats received that were news (put in the inbound ring)
+  uint32_t repeats_dup = 0;    // repeats received whose frame the arrival table had already seen
+  uint32_t bundles_bad = 0;    // bundles received and refused whole (nothing delivered)
   uint32_t DroppedTotal() const {
     return drop_malformed + drop_kind + drop_source + drop_no_room + drop_token + drop_to + drop_from + drop_payload +
            held_expired + held_overflow + held_cleared + in_full + direct_blocked + direct_drop_source +
-           direct_drop_unusable + direct_drop_unsolicited;
+           direct_drop_unusable + direct_drop_unsolicited + bundles_bad;
   }
 };
 
@@ -211,6 +256,17 @@ class Carrier {
   std::optional<uint32_t> PingMs(uint32_t number, Path path) const;  // that path's window (logs and tests)
   std::optional<uint32_t> ServerRttMs() const;
   CarrierCounters counters() const;
+
+  // Match-wait plan Task 4: the arrival table (rpo_match.h ArrivalTable). Any thread; each takes only the inbound
+  // ring's lock, never the carrier mutex.
+  bool InputArrived(uint64_t match_id, uint64_t sender, uint32_t frame);  // the table's Has
+  uint32_t LastInputSeq(uint64_t sender);                                 // the table's LastNoteSeq
+  // Main thread only. True when an input was noted since the last call that returned true (the carrier's arrival
+  // sequence number moved), at once if it already did; else waits up to `timeout` for one, false at the deadline.
+  // timeout <= 0: one compare, no wait. Holds no carrier lock while it waits. Before Start or after Stop: false at
+  // once.
+  bool WaitInput(std::chrono::microseconds timeout);
+  uint32_t SimDelayedForTest() const;  // the transport's Stats::sim_delayed (host tests)
 
  private:
   struct Impl;
