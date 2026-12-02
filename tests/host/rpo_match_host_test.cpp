@@ -1815,6 +1815,7 @@ static void ControlFromAnyonePasses() {
 }
 
 // Excludes: other types judged (`< 9`, `> 9`, any nonzero, no type check). 8 and 10 sit beside 9.
+// Since Task 7b type 8 IS judged: its row passes because From(kThird, 101) has byte +21 == 0 (the subtype is not 1).
 static void NonType9Passes() {
   const uint8_t types[] = {8, 10, 0, 255};
   for (uint8_t t : types) {
@@ -1827,6 +1828,7 @@ static void NonType9Passes() {
 
 // Excludes: a short datagram of another type refused; byte +2 read where there is none (the runner traps). Every byte
 // but +2 is 9, so a type read at another place shows.
+// Since Task 7b the type-8 rows pass by rule 2's size test (LegalReady judges none under 26 bytes).
 static void ShortDatagramPasses() {
   for (size_t n = 0; n <= 24; ++n) {
     Bytes d(n, 9);
@@ -2019,8 +2021,10 @@ static void GuardLineOncePerSecond() {
 //
 // Every value comes from rulings MW-22 and MW-23 (rpo_match.h LegalStart, LegalReady, GameMayTake rules 1-8), written
 // down before the code. Start and Ready are STAND-INS for the game's makers (sub_824302F8, sub_82430730), from the desk
-// read's layouts: consistency with those layouts only, no captured datagram exists. Each row is one CHECK on its own
-// line; the StartTaken / ReadyTaken / TakenOf rows run from ids[0], ids[1] and a non-member, members 2 and 0, states 0-3.
+// read's layouts: consistency with those layouts only, no captured datagram exists. Each row (or loop of rows) is one
+// CHECK on its own line. A StartTaken / ReadyTaken / TakenOf row is 72 cases: from ids[0], ids[1] and a non-member (the
+// sender-0 rows: from 0 each time), members 2 and 0, states 0-3, and the view's match id and tick {kMatch, 100},
+// {kMatch + 1, 100} and {0, 0} (the game's idle state). Start carries kMatch, Ready carries 0.
 
 // A start control: size 53, +0 u16 = 51, +2 = 9, +3 id, +11 = 0, +13 sender, +21 = 0xFFFFFFFF, +25..+36 zero, +37, +41
 // the raw bits of the copy count and the delay, the rest zero. Built whole, then cut or grown to `size`.
@@ -2049,17 +2053,22 @@ static Bytes Ready(uint64_t sender, uint32_t word, size_t size = 30, uint8_t sub
   return b;
 }
 
-// How many of the 24 (sender, members, state) cases GameMayTake takes make(sender)'s datagram in.
-static constexpr int kCases = 3 * 2 * 4;
+// How many of the 72 (sender, members, state, match id with its tick) cases GameMayTake takes make(sender)'s datagram
+// in. D3: state, match id and tick are not read, so every row expects 0 or kCases.
+static constexpr int kCases = 3 * 2 * 4 * 3;
 static int TakenOf(const std::function<Bytes(uint64_t)>& make) {
   int taken = 0;
   for (uint64_t sender : {kLocal, kOther, kThird}) {
     for (uint32_t members : {2u, 0u}) {
       for (uint32_t state = 0; state <= 3; ++state) {
-        mt::NetmatchView v = TwoMembers();
-        v.members = members;
-        v.state = state;
-        if (Takes(make(sender), v)) ++taken;
+        for (uint64_t id : {kMatch, kMatch + 1, uint64_t{0}}) {
+          mt::NetmatchView v = TwoMembers();
+          v.members = members;
+          v.state = state;
+          v.match_id = id;
+          v.tick = id == 0 ? 0 : 100;
+          if (Takes(make(sender), v)) ++taken;
+        }
       }
     }
   }
@@ -2071,11 +2080,17 @@ static int StartTaken(uint32_t c_bits, uint32_t d_bits, size_t size = 53) {
 static int ReadyTaken(uint32_t word, size_t size = 30, uint8_t subtype = 1) {
   return TakenOf([=](uint64_t s) { return Ready(s, word, size, subtype); });
 }
+// b with bytes first..last all 0x5A.
+static Bytes Filled(Bytes b, size_t first, size_t last) {
+  for (size_t i = first; i <= last; ++i) b[i] = 0x5A;
+  return b;
+}
 // The floats 1.0 and 10.0, as bits: the two ends of the delay range.
 static constexpr uint32_t kOne = 0x3F800000u, kTen = 0x41200000u;
 
 // Excludes: a range end pulled in, the end's `<=` read as `<`, the two fields swapped or read at another offset,
-// a size rule other than >= 45 (== 53, a cap), and a rule that judges the sender, the member count or the state.
+// a size rule other than >= 45 (== 53, a cap), a rule that judges the sender (0 among them), the member count, the
+// state, the match id or the tick (a start refused unless its id is the view's), and bytes +25..+36 or +45.. judged.
 static void LegalStartPasses() {
   CHECK(StartTaken(kOne, kOne) == kCases);
   CHECK(StartTaken(kOne, 0x40000000u) == kCases);  // 2
@@ -2091,11 +2106,16 @@ static void LegalStartPasses() {
   CHECK(StartTaken(kOne, kTen, 45) == kCases);
   CHECK(StartTaken(kOne, kOne, 60) == kCases);
   CHECK(StartTaken(kOne, kTen, 60) == kCases);
+  CHECK(StartTaken(kOne, kTen, 80) == kCases);
+  CHECK(TakenOf([](uint64_t) { return Start(0, kOne, kTen); }) == kCases);
+  CHECK(TakenOf([](uint64_t s) { return Filled(Start(s, kOne, kTen), 25, 36); }) == kCases);
+  CHECK(TakenOf([](uint64_t s) { return Filled(Start(s, kOne, kTen), 45, 52); }) == kCases);
 }
 
 // Excludes: either field unchecked, accepted by range or by truncation (1.5 as 1), an off-by-one at either end of the
 // delay range, NaN / infinity / negative / huge passed by a one-sided compare, a compare of a rounded or an absolute
-// value, a marker word taken as a delay, and the checks limited to non-members, full tables or one state (TakenOf).
+// value, a marker word taken as a delay, and the checks limited to non-members, full tables, one state, one match id, a
+// set match id or a set tick (TakenOf), to a zero voice length (+11), to 64 bytes or to a nonzero sender.
 static void IllegalStartRefused() {
   // the copy count, the delay legal (2.0)
   constexpr uint32_t two = 0x40000000u;
@@ -2124,6 +2144,14 @@ static void IllegalStartRefused() {
   CHECK(StartTaken(kOne, 0x46310002u) == 0);  // the marker of delay 2, which never travels in a start
   // both legal values in the wrong fields
   CHECK(StartTaken(kTen, kOne) == 0);
+  // an illegal delay (11.0) behind a forged voice length, in a long datagram, from sender 0
+  CHECK(TakenOf([](uint64_t s) {
+          Bytes b = Start(s, kOne, 0x41300000u);
+          PutBE(b, 11, 1, 2);
+          return b;
+        }) == 0);
+  CHECK(StartTaken(kOne, 0x41300000u, 80) == 0);
+  CHECK(TakenOf([](uint64_t) { return Start(0, kOne, 0x41300000u); }) == 0);
   // the bodies ControlFromAnyonePasses had for this word: 25 bytes, and a 53-byte one of MakeInput's filling
   CHECK(TakenOf([](uint64_t s) { return From(s, 0xFFFFFFFFu, 0); }) == 0);
   CHECK(TakenOf([](uint64_t s) { return From(s, 0xFFFFFFFFu, 1); }) == 0);
@@ -2174,16 +2202,12 @@ static void OtherControlsUnchanged() {
 }
 
 // Excludes: both ends of the plain and of the marker range off by one, the tag compared through a wrong mask or not at
-// all, the low half read through an 0xFF mask, the word read at another offset, a signed compare, and a size rule that
-// judges only the 30-byte message.
+// all, the low half read through an 0xFF mask, the word read at another offset, a signed compare, a size rule that
+// judges only the 30-byte message or none past 64 bytes, a legal value inside either range refused (the loops), and the
+// check limited to a +0 of size - 2 or a zero voice length (+11).
 static void ReadyWordsLegal() {
-  CHECK(ReadyTaken(0) == kCases);
-  CHECK(ReadyTaken(1) == kCases);
-  CHECK(ReadyTaken(2) == kCases);
-  CHECK(ReadyTaken(9) == kCases);
-  CHECK(ReadyTaken(10) == kCases);
-  CHECK(ReadyTaken(0x46310001u) == kCases);
-  CHECK(ReadyTaken(0x46310008u) == kCases);
+  for (uint32_t wish = 0; wish <= 10; ++wish) CHECK(ReadyTaken(wish) == kCases);
+  for (uint32_t marker = 0x46310001u; marker <= 0x46310008u; ++marker) CHECK(ReadyTaken(marker) == kCases);
   CHECK(ReadyTaken(0, 26) == kCases);
   CHECK(ReadyTaken(10, 26) == kCases);
   CHECK(ReadyTaken(0x46310001u, 26) == kCases);
@@ -2206,6 +2230,14 @@ static void ReadyWordsLegal() {
   CHECK(ReadyTaken(0x0100000Au) == 0);
   CHECK(ReadyTaken(11, 40) == 0);
   CHECK(ReadyTaken(0x46310009u, 40) == 0);
+  CHECK(ReadyTaken(11, 80) == 0);
+  // the game takes any split of its 30 bytes with BE16(+0) + BE16(+11) + 2 == 30; here 0 + 28 + 2
+  CHECK(TakenOf([](uint64_t s) {
+          Bytes b = Ready(s, 11);
+          PutBE(b, 0, 0, 2);
+          PutBE(b, 11, 28, 2);
+          return b;
+        }) == 0);
 }
 
 // Excludes: the subtype unchecked, a subtype other than 1 judged, the word read where there is none (the runner traps),

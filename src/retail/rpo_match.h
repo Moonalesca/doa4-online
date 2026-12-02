@@ -32,8 +32,9 @@
 //
 // Task 7b: once the guard is on (SetMatchBlock), GameMayTake also refuses a start control (type 9, frame word
 // 0xFFFFFFFF) and a ready message (type 8, byte +21 == 1) whose values are outside the legal range. The joiner's
-// handler (sub_824302F8, called from :19594-19613; maker :20437-20604) stores the start's copy count c and delay d
-// unchecked: c >= 5 writes past the 112-byte slot, d >= 33 past the 32 bytes at +14548. The ready word (dispatch
+// handler (sub_824302F8, called from :19594-19613; makers: the lead path :20437-20604 and the state-1 repeat
+// :18746-18863) stores the start's copy count c and delay d unchecked: c >= 5 writes past the 112-byte slot, d >= 33
+// past the 32 bytes at +14548. The ready word (dispatch
 // :48404-48419, sub_824308A0 :21102-21217) reaches the lead's max without a bound on Auto with no marked word; our lead
 // hook bounds it only on Manual or a marker. The other controls (0xFFFFFFFE, 0xFFFFFFFD, 0xFFFFFFFC, the resend
 // request) pass unchanged.

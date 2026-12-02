@@ -401,6 +401,10 @@ FrameWaitOut FrameWait(const WaitInputs& w, const NetmatchView& v, const LocalMe
 
 // ---- Task 7 (see rpo_match.h for the rules) ----
 
+// A wider Manual range would send delays this guard refuses: every match made with one would stall at its start.
+static_assert(delay::kMinFrames >= kStartDelayMin && delay::kMaxFrames <= kStartDelayMax);
+static_assert(kReadyWishMax == static_cast<uint32_t>(kStartDelayMax));
+
 bool LegalStart(std::span<const uint8_t> d) {
   if (d.size() < 45) return false;
   if (ReadBE(d, 37, 4) != 0x3F800000u) return false;  // the copy count, 1.0f
