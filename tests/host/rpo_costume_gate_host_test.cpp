@@ -19,6 +19,11 @@
 //   default-seeded std::mt19937's (fix round 1, I1); SeedHostDrawForTest(7) twice
 //   gives the same 16 draws, seed 8 other ones; seed 7 then one draw then 15 more is the seed-7 sequence (no reseed on a
 //   later call); ResetForTest between them changes nothing.
+// - the fixed set of a room (unlock parity plan Task 1): CaptureRetailSelect's sizes and the stored value; FixedOpen and
+//   FixedCount for every character byte (Alpha-152 closed even in a cell, the stand-in's record scanned, the edges 25
+//   and max.count); WriteFixedGrid over two different prefills, all 960 bytes; WriteFixedRow from rows of 0, 1 and 12,
+//   and 300 bytes long; WriteFixedSnapshot's 36 bytes; FixedRandomPick with scripted draws, the draws counted; the Tag
+//   window opened twice and closed; SwitchByte, FixedGridFits; ParityDigest against published FNV-1a 64 values.
 
 #include "../../src/retail/rpo_costume_gate.h"
 
@@ -52,6 +57,7 @@ static void InitialValues() {
   CHECK(!gate::TakeOverlay());
   CHECK(!gate::RetailMaxCaptured() && gate::CapturedRetailMax() == nullptr);
   CHECK(gate::CapturedLoadFacts() == nullptr);
+  CHECK(gate::CapturedRetailSelect() == nullptr);
   gate::OnRoomLeft();  // a leave with no room: still off
   CHECK(!gate::RetailOnly());
 }
@@ -373,14 +379,328 @@ static void Lookup() {
   }
 }
 
+// ---- the fixed set of a DOA ONLINE room ----
+// The fixture (made up): cell i holds id i for 0..15 and i + 1 for 16..21 (0x10 skipped), cell 22 the Random id 0xFF,
+// cell 23 the stand-in 0xFE; byte j of cell i past byte 0 is i + j (so bytes 36..39 are never a state word). The
+// profile order is those 22 ids permuted, with 0x10 at index 13. Maxima: all different but the 0s (9 in the grid, 23 and
+// 25 not); ids 23 and 24 are in no cell; by_character[28] holds 9 past count 28.
+constexpr uint8_t kNotInGridMax0 = 23;
+constexpr uint8_t kNotInGridMax3 = 24;
+constexpr size_t kAlphaProfile = 13;
+constexpr std::array<uint8_t, 28> kMaxima = {6,  5,  8,  9,  7,  4,  20, 10, 11, 0,  15, 16, 12, 2,
+                                             14, 19, 21, 18, 24, 23, 25, 13, 17, 0,  3,  0,  22, 26};
+
+static gate::RetailMax SelectMax() {
+  gate::RetailMax m;
+  for (size_t i = 0; i < kMaxima.size(); ++i) m.by_character[i] = kMaxima[i];
+  m.by_character[28] = 9;
+  m.count = 28;
+  return m;
+}
+
+static gate::RetailSelect Select() {
+  gate::RetailSelect s;
+  for (size_t i = 0; i < 24; ++i) {
+    for (size_t j = 1; j < 40; ++j) s.cells[i * 40 + j] = uint8_t(i + j);
+    s.cells[i * 40] = uint8_t(i < 16 ? i : i + 1);
+  }
+  s.cells[22 * 40] = 0xFF;
+  s.cells[23 * 40] = 0xFE;
+  for (size_t i = 0, k = 0; i < 23; ++i) {
+    if (i == kAlphaProfile) {
+      s.profile_char[i] = 0x10;
+      continue;
+    }
+    const size_t n = (k++ * 5 + 3) % 22;
+    s.profile_char[i] = uint8_t(n < 16 ? n : n + 1);
+  }
+  return s;
+}
+
+static gate::RetailSelect SelectWithAlphaCell() {
+  gate::RetailSelect s = Select();
+  s.cells[22 * 40] = 0x10;
+  return s;
+}
+
+// The rule as the plan words it, from the fixture's layout (never from the code under test): the open ids are 0..22
+// without 0x10; an open one counts its maximum, another one min(1, maximum), one at or past 28 nothing.
+static bool ExpectOpen(size_t c) { return c < 23 && c != 0x10; }
+static uint8_t ExpectCount(size_t c) {
+  if (c >= 28) return 0;
+  return ExpectOpen(c) ? kMaxima[c] : uint8_t(kMaxima[c] == 0 ? 0 : 1);
+}
+
+static uint32_t State(std::span<const uint8_t> g, size_t i) {
+  const size_t at = i * 40 + 36;
+  return (uint32_t(g[at]) << 24) | (uint32_t(g[at + 1]) << 16) | (uint32_t(g[at + 2]) << 8) | uint32_t(g[at + 3]);
+}
+
+static void SelectCapture() {
+  gate::ResetForTest();
+  const gate::RetailSelect s = Select();
+  std::array<uint8_t, 921> cells{};
+  for (size_t i = 0; i < cells.size(); ++i) cells[i] = i < 920 ? s.cells[i] : uint8_t(0x77);
+  std::array<uint8_t, 41> stand_in{};
+  for (size_t i = 0; i < stand_in.size(); ++i) stand_in[i] = i < 40 ? s.cells[920 + i] : uint8_t(0x77);
+  std::array<uint8_t, 24> chars{};
+  for (size_t i = 0; i < chars.size(); ++i) chars[i] = i < 23 ? s.profile_char[i] : uint8_t(0x77);
+  const auto capture = [&](size_t a, size_t b, size_t c) {
+    return gate::CaptureRetailSelect(std::span<const uint8_t>(cells.data(), a),
+                                     std::span<const uint8_t>(stand_in.data(), b),
+                                     std::span<const uint8_t>(chars.data(), c));
+  };
+  for (size_t a = 919; a <= 921; ++a) {
+    for (size_t b = 39; b <= 41; ++b) {
+      for (size_t c = 22; c <= 24; ++c) CHECK(capture(a, b, c).has_value() == (a == 920 && b == 40 && c == 23));
+    }
+  }
+  const std::optional<gate::RetailSelect> got = capture(920, 40, 23);
+  CHECK(got && got->cells == s.cells);  // 0..919 the cells, 920..959 the stand-in
+  CHECK(got && got->profile_char == s.profile_char);
+  // stored and read back
+  CHECK(gate::CapturedRetailSelect() == nullptr);
+  gate::SetRetailSelect(got);
+  const gate::RetailSelect* p = gate::CapturedRetailSelect();
+  CHECK(p != nullptr && p->cells[21 * 40] == 22 && p->cells[23 * 40 + 39] == 62 && p->profile_char[0] == 3);
+  gate::SetRetailSelect(std::nullopt);
+  CHECK(gate::CapturedRetailSelect() == nullptr);
+}
+
+static void FixedRules() {
+  const gate::RetailSelect s = Select();
+  const gate::RetailMax m = SelectMax();
+  // 0xFF and 0xFE are in cells, but never open
+  bool open_all = true;
+  for (size_t c = 0; c < 256; ++c) open_all = open_all && gate::FixedOpen(uint8_t(c), s) == ExpectOpen(c);
+  CHECK(open_all);
+  CHECK(!gate::FixedOpen(0x10, SelectWithAlphaCell()));  // an Alpha cell inside the captured cells: closed all the same
+  {  // the stand-in's record is scanned like the others; the bound 25, both sides
+    gate::RetailSelect t = Select();
+    t.cells[23 * 40] = 24;
+    CHECK(gate::FixedOpen(24, t) && gate::FixedCount(24, t, m) == 3);
+    CHECK(!gate::FixedOpen(24, s));
+    t.cells[23 * 40] = 25;
+    CHECK(!gate::FixedOpen(25, t));
+  }
+  bool count_all = true;
+  for (size_t c = 0; c < 256; ++c) count_all = count_all && gate::FixedCount(uint8_t(c), s, m) == ExpectCount(c);
+  CHECK(count_all);
+  CHECK(gate::FixedCount(0x10, s, m) == 1 && gate::FixedCount(kNotInGridMax0, s, m) == 0 &&
+        gate::FixedCount(kNotInGridMax3, s, m) == 1 && gate::FixedCount(uint8_t(m.count), s, m) == 0);
+  {  // at or past count: 0 for an open character too, whatever the array holds there
+    gate::RetailMax short_max = m;
+    short_max.count = 4;
+    CHECK(gate::FixedCount(3, s, short_max) == 9 && gate::FixedCount(4, s, short_max) == 0);
+    short_max.count = 255;
+    CHECK(gate::FixedCount(200, s, short_max) == 0);  // past the array: 0, no read past it
+  }
+  CHECK(gate::FixedOpen(9, s) && gate::FixedCount(9, s, m) == 0);  // open with a maximum of 0
+}
+
+static void FixedGrid() {
+  const gate::RetailSelect s = Select();
+  const std::array<uint8_t, 960> fixture = s.cells;
+  std::array<uint8_t, 960> a{};
+  a.fill(0xAA);
+  // what both Extras options leave in a grid: an Alpha cell at 22, cell 16's byte +2 set
+  std::array<uint8_t, 960> b = fixture;
+  b[22 * 40] = 0x10;
+  b[16 * 40 + 2] = 1;
+  CHECK(gate::WriteFixedGrid(a, s) && gate::WriteFixedGrid(b, s) && a == b);
+  CHECK(State(a, 0) == 3 && State(a, 16) == 3 && State(a, 21) == 3 && State(a, 22) == 3 && State(a, 23) == 1);
+  CHECK(a[16 * 40 + 2] == fixture[16 * 40 + 2]);  // the image's byte, not the Extras one
+  // every one of the 960 bytes: 0..35 the fixture's, then the state big-endian (cells 0..22 open or Random, 23 locked)
+  bool a_all = true;
+  bool b_all = true;
+  for (size_t i = 0; i < 24; ++i) {
+    for (size_t j = 0; j < 40; ++j) {
+      const uint8_t want = j < 36 ? fixture[i * 40 + j] : uint8_t(j < 39 ? 0 : (i < 23 ? 3 : 1));
+      a_all = a_all && a[i * 40 + j] == want;
+      b_all = b_all && b[i * 40 + j] == want;
+    }
+  }
+  CHECK(a_all);
+  CHECK(b_all);
+  std::vector<uint8_t> grid959(959, 0xAA);
+  const std::vector<uint8_t> before959 = grid959;
+  CHECK(!gate::WriteFixedGrid(grid959, s) && grid959 == before959);
+  std::vector<uint8_t> grid961(961, 0xAA);
+  const std::vector<uint8_t> before961 = grid961;
+  CHECK(!gate::WriteFixedGrid(grid961, s) && grid961 == before961);
+  {  // an Alpha cell inside the captured cells: closed all the same
+    std::array<uint8_t, 960> g{};
+    g.fill(0xAA);
+    CHECK(gate::WriteFixedGrid(g, SelectWithAlphaCell()) && State(g, 22) == 1 && State(g, 21) == 3);
+  }
+}
+
+static void FixedRow() {
+  const gate::RetailSelect s = Select();
+  const gate::RetailMax m = SelectMax();
+  // raised from 0 and from 2, cut from 12: each entry is the character's OWN maximum
+  std::vector<uint8_t> row(25, 0);
+  row[4] = 2;
+  row[0] = 12;
+  gate::WriteFixedRow(row, s, m);
+  CHECK(row[3] == 9 && row[4] == 7 && row[0] == 6);
+  // two routes, one result: a row of zeros, of 1s and of 12s become equal
+  std::vector<uint8_t> zeros(25, 0);
+  std::vector<uint8_t> ones(25, 1);
+  std::vector<uint8_t> twelves(25, 12);
+  gate::WriteFixedRow(zeros, s, m);
+  gate::WriteFixedRow(ones, s, m);
+  gate::WriteFixedRow(twelves, s, m);
+  CHECK(zeros == ones && ones == twelves && zeros == row);
+  // any length: a 300-byte row, every entry; past a byte's range 0, not character i % 256 (character 0 counts 6)
+  std::vector<uint8_t> big(300, 7);
+  gate::WriteFixedRow(big, s, m);
+  bool below = true;
+  for (size_t i = 0; i < 256; ++i) below = below && big[i] == ExpectCount(i);
+  CHECK(below);
+  bool past = true;
+  for (size_t i = 256; i < 300; ++i) past = past && big[i] == 0;
+  CHECK(past && gate::FixedCount(0, s, m) != 0);
+}
+
+static void FixedSnapshot() {
+  const gate::RetailSelect s = Select();
+  const gate::RetailMax m = SelectMax();
+  std::vector<uint8_t> snap(36, 0x5A);
+  CHECK(gate::WriteFixedSnapshot(snap, s, m));
+  CHECK(snap[0] == 0x5A && snap[1] == 0x5A);
+  bool tail = true;
+  for (size_t i = 27; i < 36; ++i) tail = tail && snap[i] == 0x5A;
+  CHECK(tail);
+  CHECK(snap[25] == 1 && snap[26] == 1);
+  CHECK(snap[2 + kAlphaProfile] == 0);     // 0x10: closed, though its count is 1
+  CHECK(snap[2] == 9 && snap[3] == 11);    // profile 0 and 1 are the ids 3 and 8: their own maxima
+  bool entries = true;
+  for (size_t i = 0; i < 23; ++i) {
+    const uint8_t c = s.profile_char[i];
+    entries = entries && snap[2 + i] == (ExpectOpen(c) ? kMaxima[c] : 0);
+  }
+  CHECK(entries);
+  for (const size_t n : {size_t(35), size_t(37)}) {
+    std::vector<uint8_t> other(n, 0x5A);
+    CHECK(!gate::WriteFixedSnapshot(other, s, m) && other == std::vector<uint8_t>(n, 0x5A));
+  }
+}
+
+// Draws from a script; past its end 22 (the Random cell: never taken). Counts every draw.
+struct Script {
+  std::vector<uint32_t> values;
+  size_t calls = 0;
+  uint32_t operator()() {
+    const size_t k = calls++;
+    return k < values.size() ? values[k] : 22;
+  }
+};
+
+static void FixedRandom() {
+  const gate::RetailSelect s = Select();
+  const gate::RetailMax m = SelectMax();
+  const auto pick = [&m](const gate::RetailSelect& sel, Script& script) {
+    return gate::FixedRandomPick(sel, m, [&script] { return script(); });
+  };
+  {  // cell 22 refused, cell 4 taken, then one costume draw, masked: 1000 % 7 = 6 (unmasked 1: 2^31 % 7 = 2)
+    Script d{{22, 4, 0x80000000u | 1000u}};
+    const gate::FixedPick p = pick(s, d);
+    CHECK(p.character == 4 && p.costume == 6);
+    CHECK(d.calls == 3);  // one draw a try, one for the costume
+  }
+  {  // a cell draw with the top bit set: cell 3 (unmasked it would be 11); 100 % 9 = 1
+    Script d{{0x80000003u, 100}};
+    const gate::FixedPick p = pick(s, d);
+    CHECK(p.character == 3 && p.costume == 1 && d.calls == 2);
+  }
+  {  // draw 23 is cell 23 (refused), not cell 0 (% 23); then 32 is cell 8 (% 23: 9); 25 % 11 = 3
+    Script d{{23, 32, 25}};
+    const gate::FixedPick p = pick(s, d);
+    CHECK(p.character == 8 && p.costume == 3 && d.calls == 3);
+  }
+  {  // the id is the cell's byte 0, not the cell's number: cell 16 holds 17; 1000 % 18 = 10
+    Script d{{16, 1000}};
+    const gate::FixedPick p = pick(s, d);
+    CHECK(p.character == 17 && p.costume == 10 && d.calls == 2);
+  }
+  {  // an Alpha cell is skipped (its count is 1: the open test decides)
+    Script d{{22, 4, 1000}};
+    const gate::FixedPick p = pick(SelectWithAlphaCell(), d);
+    CHECK(p.character == 4 && p.costume == 6 && d.calls == 3);
+  }
+  {  // an open id whose maximum is 0 is skipped like a closed one
+    Script d{{9, 4, 1000}};
+    const gate::FixedPick p = pick(s, d);
+    CHECK(p.character == 4 && p.costume == 6 && d.calls == 3);
+  }
+  {  // 10000 refusals: {5, 0}, and no draw after them
+    Script d;
+    const gate::FixedPick p = pick(s, d);
+    CHECK(p.character == 5 && p.costume == 0);
+    CHECK(d.calls == 10000);
+  }
+}
+
+static void TagWindow() {
+  std::array<uint8_t, 17> allowed{};
+  for (size_t k = 0; k < 17; ++k) allowed[k] = uint8_t(k % 2);  // 0 at the even entries, the first and the last too
+  allowed[3] = 2;                                               // neither 0 nor 1: never touched
+  const std::array<uint8_t, 17> before = allowed;
+  std::array<uint8_t, 17> all_open{};
+  all_open.fill(1);
+  all_open[3] = 2;
+  const uint32_t opened = gate::OpenTagWindow(allowed);
+  CHECK(opened == 0x15555u);
+  CHECK(allowed == all_open);
+  const uint32_t second = gate::OpenTagWindow(allowed);  // a second window inside the first
+  CHECK(second == 0 && allowed == all_open);
+  gate::CloseTagWindow(allowed, second);
+  CHECK(allowed == all_open);
+  gate::CloseTagWindow(allowed, opened);
+  CHECK(allowed == before);
+  {  // a byte changed to 2 inside the window is left alone, the others are put back
+    const uint32_t again = gate::OpenTagWindow(allowed);
+    allowed[8] = 2;
+    gate::CloseTagWindow(allowed, again);
+    std::array<uint8_t, 17> want = before;
+    want[8] = 2;
+    CHECK(again == 0x15555u && allowed == want);
+  }
+  for (const size_t n : {size_t(16), size_t(18)}) {  // not 17 entries: nothing touched
+    std::vector<uint8_t> other(n, 0);
+    CHECK(gate::OpenTagWindow(other) == 0 && other == std::vector<uint8_t>(n, 0));
+    std::vector<uint8_t> ones(n, 1);
+    gate::CloseTagWindow(ones, 0x1FFFFu);
+    CHECK(ones == std::vector<uint8_t>(n, 1));
+  }
+  CHECK(gate::SwitchByte(true) == 0);
+  CHECK(gate::SwitchByte(false) == 1);
+  CHECK(gate::FixedGridFits(24));
+  CHECK(!gate::FixedGridFits(18));
+  CHECK(!gate::FixedGridFits(0) && !gate::FixedGridFits(25));
+}
+
+static void Digest() {  // the published FNV-1a 64 test values
+  const auto digest = [](std::string_view t) {
+    const std::vector<uint8_t> v(t.begin(), t.end());
+    return gate::ParityDigest(v);
+  };
+  CHECK(digest("") == 0xcbf29ce484222325ull);
+  CHECK(digest("a") == 0xaf63dc4c8601ec8cull);
+  CHECK(digest("foobar") == 0x85944171f73967e8ull);
+}
+
 // ---- the test seam: every value back to its initial state ----
 static void Reset() {
   gate::OnRoomEntered();
   std::array<uint8_t, 3> b = {1, 2, 3};
   gate::SetRetailMax(gate::CaptureRetailMax(b));
   gate::SetLoadFacts(gate::LoadFacts{});
+  gate::SetRetailSelect(Select());
   gate::ResetForTest();
   CHECK(!gate::RetailOnly() && !gate::TakeOverlay() && !gate::RetailMaxCaptured() && gate::CapturedLoadFacts() == nullptr);
+  CHECK(gate::CapturedRetailSelect() == nullptr);
   gate::OnRoomEntered();
   CHECK(gate::TakeOverlay());  // a new "program run" for the test: the overlay once again
 }
@@ -396,6 +716,14 @@ int main() {
   Pool();
   Redirect();
   Lookup();
+  SelectCapture();
+  FixedRules();
+  FixedGrid();
+  FixedRow();
+  FixedSnapshot();
+  FixedRandom();
+  TagWindow();
+  Digest();
   Reset();
   gate::ResetForTest();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);

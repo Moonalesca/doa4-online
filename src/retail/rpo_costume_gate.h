@@ -26,11 +26,12 @@
 // later in SetUpSuits), with kCharCount bytes (R252). Without the capture the mode cannot honour RetailOnly: rpo_live's
 // AtPostSetup then makes an offline start with kNoTablesText, and starts no client and no carrier (R256).
 //
-// Threads: SetRetailMax and SetLoadFacts run once each before any guest code and are never changed afterwards (the
-// stored value is published through an atomic pointer). OnRoomEntered runs on the frame step (FinishCreate /
-// FinishJoin); OnRoomLeft on the guest thread that reports the delete or leave; RetailOnly is read by hooks on any guest
-// thread: a std::atomic<bool> (R257). TakeOverlay is called by one thread only (the app's UI tick); it is an atomic
-// exchange, so it needs no lock against OnRoomEntered. HostDraw31 may be called from any guest thread: a mutex.
+// Threads: SetRetailMax, SetRetailSelect and SetLoadFacts run once each before any guest code and are never changed
+// afterwards (the stored value is published through an atomic pointer). OnRoomEntered runs on the frame step
+// (FinishCreate / FinishJoin); OnRoomLeft on the guest thread that reports the delete or leave; RetailOnly is read by
+// hooks on any guest thread: a std::atomic<bool> (R257). TakeOverlay is called by one thread only (the app's UI tick);
+// it is an atomic exchange, so it needs no lock against OnRoomEntered. HostDraw31 may be called from any guest thread: a
+// mutex.
 // Portable: standard library only; no OS call except through it: HostDraw31's first call reads std::random_device and
 // steady_clock.
 #pragma once
@@ -117,6 +118,56 @@ uint32_t RedirectLoad(uint8_t character, uint32_t requested_model, const LoadFac
 // the load slot holds what the game wants. Any other model (retail, an appended costume's, 255) and every model with
 // retail_only false are returned unchanged (outside rooms the hook is a pass-through). RedirectLoad stays the backstop.
 uint32_t RetailLookup(uint8_t character, uint32_t model, bool retail_only, const LoadFacts& facts);
+
+// ---- the fixed set (unlock parity plan Task 1): what every copy in a DOA ONLINE room offers on its select screens,
+// from the image's own tables alone, never from a save or a received snapshot (the same bytes on both PCs). Pure. ----
+inline constexpr size_t kGridCells = 24, kCellBytes = 40, kGridBytes = kGridCells * kCellBytes;  // 960
+inline constexpr size_t kProfileChars = 23, kSnapshotBytes = 36;
+inline constexpr uint8_t kAlpha152Char = 0x10, kRandomCellId = 0xFF;
+
+struct RetailSelect {
+  std::array<uint8_t, kGridBytes> cells{};            // the image's cells, 23 = the stand-in record
+  std::array<uint8_t, kProfileChars> profile_char{};  // the image's profile index -> charId
+};
+
+// cells23: 23 * 40 bytes; stand_in: 40; profile_char: 23. Any other size: nullopt.
+std::optional<RetailSelect> CaptureRetailSelect(std::span<const uint8_t> cells23, std::span<const uint8_t> stand_in,
+                                                std::span<const uint8_t> profile_char);
+// Once, before guest code; the same publication as SetRetailMax (nullopt clears).
+void SetRetailSelect(std::optional<RetailSelect> select);
+const RetailSelect* CapturedRetailSelect();  // nullptr when none
+
+// True for a charId some cell holds (byte 0, below 25), except kAlpha152Char.
+bool FixedOpen(uint8_t character, const RetailSelect& s);
+// Open: max.by_character[c]; not open: min(1, max); c >= max.count: 0.
+uint8_t FixedCount(uint8_t character, const RetailSelect& s, const RetailMax& max);
+// kGridBytes exactly, else untouched and false. Bytes 0..35 of each cell from s; state (be32 at +36): 3 for an open
+// character or kRandomCellId, else 1.
+bool WriteFixedGrid(std::span<uint8_t> grid, const RetailSelect& s);
+// row[c] = FixedCount(c), any length; an entry past 255 is 0 (as ApplyRow).
+void WriteFixedRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max);
+// [2 + i] = FixedCount(profile_char[i]) when open, else 0; [25] = [26] = 1; every other byte untouched. False
+// (untouched) unless kSnapshotBytes.
+bool WriteFixedSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max);
+
+struct FixedPick {
+  uint8_t character;
+  uint32_t costume;
+};
+// The game's loop (sub_82523638): up to 10000 tries, each one draw & 0x7FFFFFFF, % 24 -> cell; taken when its character
+// is open AND its FixedCount is not 0 (never a division by 0); then ONE more draw & 0x7FFFFFFF, % FixedCount. Nothing
+// taken: {5, 0} with no extra draw.
+FixedPick FixedRandomPick(const RetailSelect& s, const RetailMax& max, const std::function<uint32_t()>& draw);
+
+uint64_t ParityDigest(std::span<const uint8_t> bytes);  // FNV-1a 64
+bool FixedGridFits(uint32_t cell_count);                // == 24
+uint8_t SwitchByte(bool retail_only);                   // 0 in a room, else 1 (called only with Alpha-152 applied)
+
+// Opens the Tag window: every 0 among the 17 bytes becomes 1; returns which (bit k = entry k was 0). Close puts 0 back
+// ONLY at those that still read 1, so two overlapping windows never leave a byte open (the second changes none and
+// restores none). A span that is not 17 long: nothing touched, 0 returned.
+uint32_t OpenTagWindow(std::span<uint8_t> allowed17);
+void CloseTagWindow(std::span<uint8_t> allowed17, uint32_t opened);
 
 // B2: the host generator for the RANDOM rolls in a DOA ONLINE room (doa4_suits_hooks.cpp, the hook on sub_825211D0: the
 // fair fighter and, under RetailOnly, the costume's draws). In a room only the resolving PC runs the resolver and the

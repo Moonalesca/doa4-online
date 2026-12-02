@@ -12,9 +12,12 @@ namespace doa4::rpo::gate {
 
 namespace {
 
-// Written once before guest code (SetRetailMax / SetLoadFacts) and published through the pointers; read by the hooks.
+// Written once before guest code (SetRetailMax / SetRetailSelect / SetLoadFacts) and published through the pointers;
+// read by the hooks.
 RetailMax g_max_storage;
 std::atomic<const RetailMax*> g_max{nullptr};
+RetailSelect g_select_storage;
+std::atomic<const RetailSelect*> g_select{nullptr};
 LoadFacts g_facts_storage;
 std::atomic<const LoadFacts*> g_facts{nullptr};
 
@@ -161,9 +164,123 @@ uint32_t RetailLookup(uint8_t character, uint32_t model, bool retail_only, const
   return before >= 0 ? uint32_t(before) : model;
 }
 
+std::optional<RetailSelect> CaptureRetailSelect(std::span<const uint8_t> cells23, std::span<const uint8_t> stand_in,
+                                                std::span<const uint8_t> profile_char) {
+  constexpr size_t kImageBytes = kGridBytes - kCellBytes;  // the image's 23 cells
+  if (cells23.size() != kImageBytes || stand_in.size() != kCellBytes || profile_char.size() != kProfileChars) {
+    return std::nullopt;
+  }
+  RetailSelect s;
+  std::copy(cells23.begin(), cells23.end(), s.cells.begin());
+  std::copy(stand_in.begin(), stand_in.end(), s.cells.begin() + kImageBytes);
+  std::copy(profile_char.begin(), profile_char.end(), s.profile_char.begin());
+  return s;
+}
+
+void SetRetailSelect(std::optional<RetailSelect> select) {
+  if (!select) {
+    g_select.store(nullptr, std::memory_order_release);
+    return;
+  }
+  g_select_storage = *select;
+  g_select.store(&g_select_storage, std::memory_order_release);
+}
+
+const RetailSelect* CapturedRetailSelect() { return g_select.load(std::memory_order_acquire); }
+
+bool FixedOpen(uint8_t character, const RetailSelect& s) {
+  if (character >= 25 || character == kAlpha152Char) return false;
+  for (size_t i = 0; i < kGridCells; ++i) {
+    if (s.cells[i * kCellBytes] == character) return true;
+  }
+  return false;
+}
+
+uint8_t FixedCount(uint8_t character, const RetailSelect& s, const RetailMax& max) {
+  if (character >= max.count || character >= kMaxCharacters) return 0;
+  const uint8_t own = max.by_character[character];
+  return FixedOpen(character, s) ? own : std::min<uint8_t>(own, 1);
+}
+
+bool WriteFixedGrid(std::span<uint8_t> grid, const RetailSelect& s) {
+  if (grid.size() != kGridBytes) return false;
+  constexpr size_t kStateAt = 36;
+  for (size_t i = 0; i < kGridCells; ++i) {
+    const auto cell = grid.subspan(i * kCellBytes, kCellBytes);
+    std::copy_n(s.cells.begin() + i * kCellBytes, kStateAt, cell.begin());
+    const uint8_t id = s.cells[i * kCellBytes];
+    cell[kStateAt] = cell[kStateAt + 1] = cell[kStateAt + 2] = 0;  // big-endian
+    cell[kStateAt + 3] = FixedOpen(id, s) || id == kRandomCellId ? 3 : 1;
+  }
+  return true;
+}
+
+void WriteFixedRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max) {
+  for (size_t i = 0; i < row.size(); ++i) {
+    row[i] = i < 256 ? FixedCount(uint8_t(i), s, max) : uint8_t(0);
+  }
+}
+
+bool WriteFixedSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max) {
+  if (snap.size() != kSnapshotBytes) return false;
+  for (size_t i = 0; i < kProfileChars; ++i) {
+    const uint8_t c = s.profile_char[i];
+    snap[2 + i] = FixedOpen(c, s) ? FixedCount(c, s, max) : uint8_t(0);
+  }
+  snap[25] = 1;
+  snap[26] = 1;
+  return true;
+}
+
+FixedPick FixedRandomPick(const RetailSelect& s, const RetailMax& max, const std::function<uint32_t()>& draw) {
+  for (int k = 0; k < 10000; ++k) {
+    const uint32_t cell = (draw() & 0x7FFFFFFFu) % kGridCells;
+    const uint8_t c = s.cells[cell * kCellBytes];
+    if (!FixedOpen(c, s)) continue;
+    const uint8_t count = FixedCount(c, s, max);
+    if (count == 0) continue;
+    return {c, (draw() & 0x7FFFFFFFu) % count};
+  }
+  return {5, 0};
+}
+
+uint64_t ParityDigest(std::span<const uint8_t> bytes) {
+  uint64_t h = 0xcbf29ce484222325ull;
+  for (const uint8_t b : bytes) h = (h ^ b) * 0x100000001b3ull;
+  return h;
+}
+
+bool FixedGridFits(uint32_t cell_count) { return cell_count == kGridCells; }
+
+uint8_t SwitchByte(bool retail_only) { return retail_only ? 0 : 1; }
+
+namespace {
+constexpr size_t kTagEntries = 17;
+}  // namespace
+
+uint32_t OpenTagWindow(std::span<uint8_t> allowed17) {
+  if (allowed17.size() != kTagEntries) return 0;
+  uint32_t opened = 0;
+  for (size_t k = 0; k < kTagEntries; ++k) {
+    if (allowed17[k] != 0) continue;
+    allowed17[k] = 1;
+    opened |= 1u << k;
+  }
+  return opened;
+}
+
+void CloseTagWindow(std::span<uint8_t> allowed17, uint32_t opened) {
+  if (allowed17.size() != kTagEntries) return;
+  for (size_t k = 0; k < kTagEntries; ++k) {
+    if (((opened >> k) & 1u) != 0 && allowed17[k] == 1) allowed17[k] = 0;
+  }
+}
+
 void ResetForTest() {
   g_max.store(nullptr, std::memory_order_release);
   g_max_storage = RetailMax{};
+  g_select.store(nullptr, std::memory_order_release);
+  g_select_storage = RetailSelect{};
   g_facts.store(nullptr, std::memory_order_release);
   g_facts_storage = LoadFacts{};
   g_retail_only.store(false, std::memory_order_release);
