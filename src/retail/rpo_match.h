@@ -37,6 +37,9 @@
 // :48404-48419, sub_824308A0 :21102-21217) reaches the lead's max without a bound on Auto with no marked word; our lead
 // hook bounds it only on Manual or a marker. The other controls (0xFFFFFFFE, 0xFFFFFFFD, 0xFFFFFFFC, the resend
 // request) pass unchanged.
+//
+// Task 8b: the rules of the lead's repeated end notice (control -3), and of the test switch that loses end
+// acknowledgements (control -4); both at the end of this file.
 
 #pragma once
 
@@ -450,5 +453,76 @@ class EndAckDropper {
  private:
   std::optional<uint32_t> last_ms_;  // when the last end ack was seen
 };
+
+// ---- Task 8b, Part 2: the lead repeats its end notice (ruling MW-26) ----
+//
+// At a match end the game's lead (match index 0) sets netmatch state 2, sends one end notice (control -3) to each
+// member and waits for each one's end ack (-4), which is sent once: a lost one leaves both copies waiting. The game's
+// joiner answers a repeated notice of the match it ended with another end ack (its old-match path, generated/default/
+// dead_or_alive_4_recomp.11.cpp:19215-19223, 19462-19483) and does nothing else with it. So our copy keeps the notice
+// the game sent (LivePort::Send, rpo_live.cpp) and sends it again while the state stays 2 (rpo_match_hooks.cpp
+// OnFrameTop, live::ResendEnd). Not guarded: a late end ack of this end in the NEXT match's state 2 (the game reads no
+// id there); the next state 2 is a whole scene later.
+
+// True iff d is an end notice: 25 bytes or more, byte +2 == 9 and the frame word (BE u32 at +21) 0xFFFFFFFD. Reads
+// nothing else; safe on any size.
+bool IsEndNotice(std::span<const uint8_t> d);
+
+// Precondition: IsEndNotice(d). Whether d is the notice of the match that is ending now: v.state == 2 and the BE u64 at
+// d+3 equals v.match_id. (Two other game paths answer an old match's datagram with a -3 of the OLD id, :19225-19253 and
+// :19391-19454: those must not replace the kept one.)
+bool IsCurrentEndNotice(std::span<const uint8_t> d, const NetmatchView& v);
+
+// The kept end notice: its bytes and where it went. NOT thread-safe: the caller locks.
+// Note: the kept id again: the bytes become the newest ones and `to` is added unless it is there or kEndKeepMax are
+// (a fifth destination is ignored). Another id, or nothing kept: everything is replaced. Id 0 is an ordinary value.
+// For: false, outputs untouched, when nothing is kept or the kept id is another one; else true, with copies.
+inline constexpr size_t kEndKeepMax = 4;
+
+class EndKeep {
+ public:
+  void Note(uint64_t id, std::span<const uint8_t> d, uint32_t to);
+  bool For(uint64_t id, Bytes* d, std::vector<uint32_t>* to) const;
+  void Clear();
+
+ private:
+  bool has_ = false;
+  uint64_t id_ = 0;
+  Bytes d_;
+  std::vector<uint32_t> to_;
+};
+
+// When to send the kept notice again. OnFrame is called once a frame in a room with the match table's state and id (id 0
+// included); Reset out of a room (silent: nothing remembered, sent() 0).
+//   A frame counts when state == 2 and the frame before had the same id (its state may have been 3). A first frame ever
+//   has no id before it and does not count. On every kEndResendEvery-th counted frame: kSend, at most kEndResendMax
+//   times; on the next such frame after the last send: kGaveUp, once; then nothing while state stays 2 with this id.
+//   A frame with state != 2 or with another id ends the count, with kLeft when a kSend was given in it (after kGaveUp
+//   too), else kNone. Another id with state 2 at once: that frame does not count, the next one does.
+// kLeft says only that state 2 was left, not that the end was acknowledged.
+// sent(): the kSends of the running count, or of the last one until the next count starts.
+inline constexpr uint32_t kEndResendEvery = 8;
+inline constexpr uint32_t kEndResendMax = 75;  // 600 frames, about 10 s at 60 a second
+
+class EndResend {
+ public:
+  enum class Act { kNone, kSend, kGaveUp, kLeft };
+  Act OnFrame(uint32_t state, uint64_t match_id);
+  uint32_t sent() const { return sent_; }
+  void Reset();
+
+ private:
+  bool has_id_ = false;
+  uint64_t id_ = 0;     // the frame before's
+  uint32_t count_ = 0;  // counted frames; 0 = no count runs. Stops at the give-up.
+  uint32_t sent_ = 0;
+  bool gave_up_ = false;
+};
+
+// The log texts: "match-end resend to=<to> id=<16 hex digits, lower case>" (to: how many destinations took it),
+// "match-end left state 2 after <sent> resends", "match-end resend gave up after 75".
+std::string EndResendLine(int to, uint64_t match_id);
+std::string EndLeftLine(uint32_t sent);
+std::string EndGaveUpLine();
 
 }  // namespace doa4::rpo::match

@@ -402,6 +402,8 @@ bool IsOwnUser(uint32_t user_index, uint64_t xuid, bool online, int copy_index);
 // With the test switch DOA4_RPO_SIM_DROP_END_ACKS=1 (rp_switch.h; off by default, never read in the release build) Send
 // loses some end acknowledgements (match-wait Task 8b; rpo_match.h EndAckDropper, over SetClockForTest's clock): it
 // returns true for such a one without handing it to the carrier, and logs "test: end ack dropped".
+// Send also keeps a copy of the lead's end notice of the match that is ending now (ResendEnd below); it hands every
+// datagram on unchanged, kept or not.
 // Recv skips the datagrams the match guard refuses (SetMatchBlock above) and returns the next one: of the whole ring, or, while
 // an InputsOnly (below) lives on the calling thread, of that match's plain inputs only.
 net::CarrierPort& GamePort();
@@ -421,6 +423,15 @@ class InputsOnly {
  private:
   bool owner_ = false;
 };
+
+// Match-wait plan Task 8b Part 2, for rpo_match_hooks.cpp's OnFrameTop (any thread): the lead's kept end notice
+// (rpo_match.h EndKeep). GamePort's Send keeps it when a match block is set (SetMatchBlock), the datagram is an end
+// notice and the block reads state 2 with the datagram's id (rpo_match.h IsEndNotice, IsCurrentEndNotice), whether or not
+// the carrier takes it. ResendEnd: the notice kept for match_id to each kept destination, through Carrier::SendFromGame
+// (not through Send: it is not kept again and the drop switch does not see it); returns how many of them SendFromGame
+// took (members), 0 with no carrier or nothing kept for that id. ClearEnd forgets it.
+int ResendEnd(uint64_t match_id);
+void ClearEnd();
 
 // The latest MEMBERS of the current sid (names sanitised), for Task 15; no value with none.
 std::optional<wire::Members> CurrentMembers();

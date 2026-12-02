@@ -2,6 +2,7 @@
 
 #include "rpo_match.h"
 
+#include <algorithm>
 #include <bit>
 
 #include "rpo_delay.h"  // constexprs only: nothing here links rpo_delay.cpp
@@ -505,5 +506,69 @@ bool EndAckDropper::Drop(std::span<const uint8_t> d, uint32_t now_ms) {
   last_ms_ = now_ms;  // dropped or not
   return drop;
 }
+
+// ---- Task 8b, Part 2 (see rpo_match.h for the rules) ----
+
+bool IsEndNotice(std::span<const uint8_t> d) {
+  return d.size() >= 25 && d[2] == 9 && ReadBE(d, 21, 4) == 0xFFFFFFFDu;
+}
+
+bool IsCurrentEndNotice(std::span<const uint8_t> d, const NetmatchView& v) {
+  return v.state == 2 && ReadBE(d, 3, 8) == v.match_id;
+}
+
+void EndKeep::Note(uint64_t id, std::span<const uint8_t> d, uint32_t to) {
+  if (!has_ || id_ != id) to_.clear();
+  has_ = true;
+  id_ = id;
+  d_.assign(d.begin(), d.end());
+  if (to_.size() < kEndKeepMax && std::find(to_.begin(), to_.end(), to) == to_.end()) to_.push_back(to);
+}
+
+bool EndKeep::For(uint64_t id, Bytes* d, std::vector<uint32_t>* to) const {
+  if (!has_ || id_ != id) return false;
+  *d = d_;
+  *to = to_;
+  return true;
+}
+
+void EndKeep::Clear() { *this = {}; }
+
+EndResend::Act EndResend::OnFrame(uint32_t state, uint64_t match_id) {
+  const bool same_id = has_id_ && id_ == match_id;
+  has_id_ = true;
+  id_ = match_id;
+  if (state != 2 || !same_id) {
+    const bool left = count_ > 0 && sent_ > 0;  // sent_ alone may be the last count's
+    count_ = 0;
+    return left ? Act::kLeft : Act::kNone;
+  }
+  if (count_ == 0) {  // a new count
+    sent_ = 0;
+    gave_up_ = false;
+  }
+  if (gave_up_) return Act::kNone;
+  if (++count_ % kEndResendEvery != 0) return Act::kNone;
+  if (sent_ < kEndResendMax) {
+    ++sent_;
+    return Act::kSend;
+  }
+  gave_up_ = true;
+  return Act::kGaveUp;
+}
+
+void EndResend::Reset() { *this = {}; }
+
+std::string EndResendLine(int to, uint64_t match_id) {
+  std::string s = "match-end resend to=" + std::to_string(to) + " id=";
+  for (int shift = 60; shift >= 0; shift -= 4) s += "0123456789abcdef"[(match_id >> shift) & 15];
+  return s;
+}
+
+std::string EndLeftLine(uint32_t sent) {
+  return "match-end left state 2 after " + std::to_string(sent) + " resends";
+}
+
+std::string EndGaveUpLine() { return "match-end resend gave up after " + std::to_string(kEndResendMax); }
 
 }  // namespace doa4::rpo::match

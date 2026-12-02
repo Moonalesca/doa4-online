@@ -12,6 +12,8 @@
 //   changes only WHEN the frame runs, and alone it does not help this frame's step: in one pass the step runs BEFORE the game's
 //   socket read (the slots, generated/default/dead_or_alive_4_recomp.17.cpp:71831; the read sub_82449EA8, :72029), so an
 //   input that came during the wait is still only in the carrier's ring when the step looks.
+//   In a room it also repeats the lead's end notice while a match end waits for its end acks (Task 8b, ruling MW-26;
+//   rpo_match.h EndResend, live::ResendEnd): its own sends, no guest memory written.
 // - REX_HOOK_RAW(sub_824F31E8), the scheduler that runs the slots, one call a pass (Task 8a; rulings MW-24, MW-25): in a
 //   room, reads the match table once, classes the pass (ClassifyStep) and, when only the arrival table has the other's
 //   input for T (ShouldTake), hands the game the inputs of the current match that are in the ring, through the game's
@@ -31,7 +33,9 @@
 // match id when state first reads 3, the give-up line, and the meter line once a second while state 3 was read. The
 // guard lines (Task 7; in or out of a room): "match-guard on" once per process, when Recv first judged a datagram
 // against the match table, and "match-guard nonmember_inputs=<total>" at most once a second, when the total rose (the
-// total also counts the illegal start controls and ready words Recv refused, Task 7b; no line tells them apart).
+// total also counts the illegal start controls and ready words Recv refused, Task 7b; no line tells them apart). The
+// match-end lines (Task 8b; in a room, whatever the state): the first resend of an id, state 2 left after a resend (not
+// proof of an ack), the give-up.
 // The meter at a match-id change (review F2, ruling P5-12): the old match's unfinished second is DROPPED with no line;
 // the step hook's pending ticks/stalls (by class too) and the takes' count (the old match's) are discarded; the carrier
 // snapshot and the meter's window restart at the change frame, whose `frames` / `late` count in the new match's first
@@ -122,6 +126,8 @@ struct MwFrame {
   mt::GiveUp giveup;
   bool guard_on_logged = false;  // Task 7, for the process
   mt::GuardLine guard_line;
+  mt::EndResend end_resend;         // Task 8b
+  mt::MatchIdWatch end_line_watch;  // Task 8b: the id of the last resend (the line, once per id)
 };
 MwFrame& MwState() {
   static MwFrame* f = new MwFrame;  // never destroyed: the frame step may run while the process exits
@@ -276,6 +282,8 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
     f.second = MeterSecond{};
     f.state3_seen = false;
     f.fight_seen = false;
+    f.end_resend.Reset();  // Task 8b
+    live::ClearEnd();
     return;
   }
   Carrier* const carrier = live::MatchCarrier();  // nullptr only if the carrier stopped since InRoom: no wait then
@@ -304,6 +312,25 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
     f.window.Start(now);
     f.window_started = true;
   }
+  // (4b) Task 8b: a match end that waits for its end acks (rpo_match.h EndResend): the kept notice again. Every frame in
+  // a room, whatever the scope and the wait's cvars (a select scene ends this way too); id 0 goes through it as well (the
+  // game's end zeroes the state and the id together: the frame that gives kLeft), and only then is the notice forgotten.
+  switch (f.end_resend.OnFrame(v.state, v.match_id)) {
+    case EndResend::Act::kSend: {
+      const int to = live::ResendEnd(v.match_id);
+      if (f.end_line_watch.Changed(v.match_id)) MwLog(EndResendLine(to, v.match_id));
+      break;
+    }
+    case EndResend::Act::kLeft:
+      MwLog(EndLeftLine(f.end_resend.sent()));
+      break;
+    case EndResend::Act::kGaveUp:
+      MwLog(EndGaveUpLine());
+      break;
+    case EndResend::Act::kNone:
+      break;
+  }
+  if (v.match_id == 0) live::ClearEnd();
   // (5) frames, late
   ++f.second.frames;
   if (f.have_last && now - f.last_us > kMwLateUs) ++f.second.late;

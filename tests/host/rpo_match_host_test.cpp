@@ -2670,6 +2670,294 @@ static void EndAckDropperOthers() {
   CHECK(moved == 0);
 }
 
+// ======== Task 8b, Part 2: the end notice, what is kept of it, and when it is sent again ========
+//
+// The rows are the dispatch's D1 and D4 and the brief's, written down before the code; EndCtl is the stand-in above.
+static constexpr uint32_t kNoticeWord = 0xFFFFFFFDu;  // -3
+
+// Excludes: the rows of IsEndAckRows, with the other word.
+static void IsEndNoticeRows() {
+  CHECK(mt::IsEndNotice(EndCtl(kNoticeWord)));
+  CHECK(mt::IsEndNotice(EndCtl(kNoticeWord, 25)));  // the shortest
+  CHECK(mt::IsEndNotice(EndCtl(kNoticeWord, 26)));
+  CHECK(mt::IsEndNotice(EndCtl(kNoticeWord, 137)));
+  CHECK(!mt::IsEndNotice(EndCtl(kNoticeWord, 24)));
+  CHECK(!mt::IsEndNotice(EndCtl(kNoticeWord, 3)));
+  CHECK(!mt::IsEndNotice(Bytes{}));
+  CHECK(!mt::IsEndNotice(EndCtl(kEndAckWord)));  // -4
+  CHECK(!mt::IsEndNotice(EndCtl(0xFFFFFFFEu)));  // -2
+  CHECK(!mt::IsEndNotice(EndCtl(0xFFFFFFFFu)));  // -1
+  CHECK(!mt::IsEndNotice(EndCtl(0x80000005u)));  // a resend request
+  CHECK(!mt::IsEndNotice(EndCtl(5)));            // a plain input
+  CHECK(!mt::IsEndNotice(EndCtl(0xFDu)));        // another, whose frame 253 ends as the word does
+  CHECK(!mt::IsEndNotice(EndCtl(0x00FFFFFDu)));
+  CHECK(!mt::IsEndNotice(EndCtl(0xFF00FFFDu)));
+  CHECK(!mt::IsEndNotice(EndCtl(0xFFFF00FDu)));
+  CHECK(!mt::IsEndNotice(EndCtl(kNoticeWord, 53, 8)));
+}
+
+// The view's state and id decide. Excludes: a state rule other than == 2, part of the id compared, the id read elsewhere.
+static void IsCurrentEndNoticeRows() {
+  const Bytes d = EndCtl(kNoticeWord);  // id kMatch
+  mt::NetmatchView v;
+  v.state = 2;
+  v.match_id = kMatch;
+  CHECK(mt::IsCurrentEndNotice(d, v));
+  CHECK(mt::IsCurrentEndNotice(EndCtl(kNoticeWord, 25), v));
+  for (uint32_t state : {0u, 1u, 3u, 4u, 0x102u}) {
+    v.state = state;
+    CHECK(!mt::IsCurrentEndNotice(d, v));
+  }
+  v.state = 2;
+  for (uint64_t id : {uint64_t(0), kMatch + 1, kMatch ^ 0x100000000ull, kMatch ^ 0x8000000000000000ull, kOther}) {
+    v.match_id = id;
+    CHECK(!mt::IsCurrentEndNotice(d, v));
+  }
+  Bytes zero = d;
+  PutBE(zero, 3, 0, 8);
+  v.match_id = 0;
+  CHECK(mt::IsCurrentEndNotice(zero, v));  // id 0 is an ordinary value here
+}
+
+static constexpr uint64_t kEndA = 0x0A0A0A0A00000001ull, kEndB = 0x0B0B0B0B00000002ull;
+using Dests = std::vector<uint32_t>;
+
+static bool KeptIs(const mt::EndKeep& k, uint64_t id, const Bytes& d, const Dests& to) {
+  Bytes got_d{9, 9};
+  Dests got_to{99};
+  return k.For(id, &got_d, &got_to) && got_d == d && got_to == to;
+}
+static bool KeptNone(const mt::EndKeep& k, uint64_t id) {  // false, and the outputs untouched
+  Bytes d{9, 9};
+  Dests to{99};
+  return !k.For(id, &d, &to) && d == Bytes{9, 9} && to == Dests{99};
+}
+
+// Excludes: a destination replaced or doubled, the first bytes kept, a cap of 3 or 5, the fifth pushing one out, the
+// fifth's bytes lost, For ignoring the id, another id merged in.
+static void EndKeepRows() {
+  mt::EndKeep k;
+  CHECK(KeptNone(k, kEndA));
+  CHECK(KeptNone(k, 0));  // nothing kept is not "id 0 kept"
+  Bytes b1{1, 2, 3};
+  k.Note(kEndA, b1, 11);
+  b1[0] = 77;  // its own copy
+  CHECK(KeptIs(k, kEndA, {1, 2, 3}, {11}));
+  CHECK(KeptNone(k, kEndB));
+  CHECK(KeptNone(k, 0));
+  k.Note(kEndA, Bytes{4, 5}, 22);
+  CHECK(KeptIs(k, kEndA, {4, 5}, {11, 22}));
+  k.Note(kEndA, Bytes{6, 7, 8, 9}, 11);
+  CHECK(KeptIs(k, kEndA, {6, 7, 8, 9}, {11, 22}));
+  k.Note(kEndA, Bytes{6}, 22);
+  CHECK(KeptIs(k, kEndA, {6}, {11, 22}));
+  k.Note(kEndA, Bytes{7}, 33);
+  k.Note(kEndA, Bytes{8}, 0);  // a destination like any other
+  CHECK(KeptIs(k, kEndA, {8}, {11, 22, 33, 0}));
+  k.Note(kEndA, Bytes{9, 1}, 55);  // the fifth: ignored; the bytes are the newest all the same
+  CHECK(KeptIs(k, kEndA, {9, 1}, {11, 22, 33, 0}));
+  k.Note(kEndB, Bytes{3}, 66);
+  CHECK(KeptIs(k, kEndB, {3}, {66}));
+  CHECK(KeptNone(k, kEndA));
+  k.Note(kEndA, Bytes{2}, 22);  // back: nothing of before is left
+  CHECK(KeptIs(k, kEndA, {2}, {22}));
+  k.Clear();
+  CHECK(KeptNone(k, kEndA));
+  CHECK(KeptNone(k, 0));
+  k.Note(kEndA, Bytes{5}, 44);
+  CHECK(KeptIs(k, kEndA, {5}, {44}));
+}
+
+// Id 0 is an ordinary id: kept, added to, replaced, cleared.
+static void EndKeepIdZero() {
+  mt::EndKeep k;
+  k.Note(0, Bytes{1}, 11);
+  CHECK(KeptIs(k, 0, {1}, {11}));
+  k.Note(0, Bytes{2}, 22);
+  CHECK(KeptIs(k, 0, {2}, {11, 22}));
+  CHECK(KeptNone(k, kEndA));
+  k.Clear();
+  CHECK(KeptNone(k, 0));
+  k.Note(kEndA, Bytes{3}, 33);
+  k.Note(0, Bytes{4}, 44);
+  CHECK(KeptIs(k, 0, {4}, {44}));
+  CHECK(KeptNone(k, kEndA));
+}
+
+using EndAct = mt::EndResend::Act;
+// n frames of (state, id); the 1-based frames that gave `act`.
+static std::vector<int> FramesOf(mt::EndResend& r, int n, uint32_t state, uint64_t id, EndAct act) {
+  std::vector<int> out;
+  for (int i = 1; i <= n; ++i) {
+    if (r.OnFrame(state, id) == act) out.push_back(i);
+  }
+  return out;
+}
+static bool Quiet(mt::EndResend& r, int n, uint32_t state, uint64_t id) {
+  return int(FramesOf(r, n, state, id, EndAct::kNone).size()) == n;
+}
+
+// Excludes: 7 or 9 for 8, a count from the frame before the match end, a count restarted by a send.
+static void EndResendEveryEighth() {
+  mt::EndResend r;
+  CHECK(r.OnFrame(3, kEndA) == EndAct::kNone);  // the frame before: the same id, state 3
+  CHECK(Quiet(r, 7, 2, kEndA));
+  CHECK(r.sent() == 0);
+  CHECK(r.OnFrame(2, kEndA) == EndAct::kSend);  // frame 8
+  CHECK(r.sent() == 1);
+  CHECK(Quiet(r, 7, 2, kEndA));
+  CHECK(r.OnFrame(2, kEndA) == EndAct::kSend);  // frame 16
+  CHECK(r.sent() == 2);
+}
+
+// Frames 600 (the 75th send), 608 (gave up, once), 616 and on: nothing, whatever the state-2 time; then kLeft.
+static void EndResendCap() {
+  std::vector<int> want;
+  for (int i = 8; i <= 600; i += 8) want.push_back(i);
+  mt::EndResend r, g, l;
+  for (mt::EndResend* x : {&r, &g, &l}) CHECK(x->OnFrame(3, kEndA) == EndAct::kNone);
+  CHECK(FramesOf(r, 5000, 2, kEndA, EndAct::kSend) == want);
+  CHECK(want.size() == 75 && r.sent() == 75);
+  CHECK(FramesOf(g, 5000, 2, kEndA, EndAct::kGaveUp) == std::vector<int>{608});
+  CHECK(FramesOf(l, 5000, 2, kEndA, EndAct::kLeft).empty());
+  CHECK(r.OnFrame(0, kEndA) == EndAct::kLeft);  // after the give-up too
+  CHECK(r.sent() == 75);
+  CHECK(Quiet(r, 20, 0, kEndA));
+  CHECK(r.OnFrame(2, kEndA) == EndAct::kNone);  // a new count: the give-up does not outlive the old one
+  CHECK(r.sent() == 0);
+  CHECK(Quiet(r, 6, 2, kEndA));
+  CHECK(r.OnFrame(2, kEndA) == EndAct::kSend);
+  CHECK(FramesOf(g, 1, 2, kEndB, EndAct::kLeft) == std::vector<int>{1});  // another id ends a given-up count as well
+  CHECK(Quiet(g, 7, 2, kEndB));
+  CHECK(g.OnFrame(2, kEndB) == EndAct::kSend);
+}
+
+// State 2 left with the same id, with id 0 (the game's end: +0 and +8 zeroed together), to state 3 or 1: kLeft once.
+static void EndResendLeft() {
+  const std::pair<uint32_t, uint64_t> to[] = {{0, kEndA}, {0, 0}, {3, kEndA}, {1, kEndA}, {3, kEndB}};
+  for (const auto& [state, id] : to) {
+    mt::EndResend r;
+    r.OnFrame(3, kEndA);
+    CHECK(FramesOf(r, 8, 2, kEndA, EndAct::kSend) == std::vector<int>{8});
+    CHECK(r.OnFrame(state, id) == EndAct::kLeft);
+    CHECK(r.sent() == 1);
+    CHECK(Quiet(r, 20, state, id));
+    CHECK(r.sent() == 1);  // until the next count starts
+    r.OnFrame(3, kEndB);
+    CHECK(r.sent() == 1);
+    CHECK(r.OnFrame(2, kEndB) == EndAct::kNone);
+    CHECK(r.sent() == 0);
+  }
+}
+
+// No kLeft without a send: 7 counted frames, then each way out; and a short count after a long one.
+static void EndResendNoLeftWithoutSend() {
+  const std::pair<uint32_t, uint64_t> to[] = {{0, kEndA}, {0, 0}, {3, kEndA}, {2, kEndB}, {3, kEndB}};
+  for (const auto& [state, id] : to) {
+    mt::EndResend r;
+    r.OnFrame(3, kEndA);
+    CHECK(Quiet(r, 7, 2, kEndA));
+    CHECK(r.OnFrame(state, id) == EndAct::kNone);
+    CHECK(r.sent() == 0);
+  }
+  mt::EndResend r;
+  r.OnFrame(3, kEndA);
+  FramesOf(r, 8, 2, kEndA, EndAct::kSend);
+  CHECK(r.OnFrame(0, kEndA) == EndAct::kLeft);
+  CHECK(Quiet(r, 3, 2, kEndA));
+  CHECK(Quiet(r, 1, 0, kEndA));  // sent() was 1 before this count
+}
+
+// Another id inside state 2: kLeft for the old one if it sent, and the new one counts from the next frame.
+static void EndResendIdChange() {
+  mt::EndResend r;
+  r.OnFrame(3, kEndA);
+  FramesOf(r, 16, 2, kEndA, EndAct::kSend);
+  CHECK(r.OnFrame(2, kEndB) == EndAct::kLeft);
+  CHECK(r.sent() == 2);
+  CHECK(Quiet(r, 7, 2, kEndB));
+  CHECK(r.OnFrame(2, kEndB) == EndAct::kSend);
+  CHECK(r.sent() == 1);
+  mt::EndResend s;  // silent: the old one's 7 frames are not carried over
+  s.OnFrame(3, kEndA);
+  CHECK(Quiet(s, 7, 2, kEndA));
+  CHECK(Quiet(s, 8, 2, kEndB));
+  CHECK(s.OnFrame(2, kEndB) == EndAct::kSend);
+  mt::EndResend t;  // the frame before had another id, in state 3
+  t.OnFrame(3, kEndA);
+  CHECK(Quiet(t, 8, 2, kEndB));
+  CHECK(t.OnFrame(2, kEndB) == EndAct::kSend);
+  mt::EndResend u;  // two ids taking turns never count
+  bool quiet = true;
+  for (int i = 0; i < 100; ++i) quiet = Quiet(u, 1, 2, i % 2 ? kEndA : kEndB) && quiet;
+  CHECK(quiet);
+}
+
+// The first frame ever has no id before it, id 0 included.
+static void EndResendFirstFrame() {
+  for (uint64_t id : {kEndA, uint64_t(0)}) {
+    mt::EndResend r;
+    CHECK(Quiet(r, 8, 2, id));
+    CHECK(r.OnFrame(2, id) == EndAct::kSend);
+    mt::EndResend after;  // id 0 is an ordinary id
+    after.OnFrame(3, id);
+    CHECK(Quiet(after, 7, 2, id));
+    CHECK(after.OnFrame(2, id) == EndAct::kSend);
+  }
+}
+
+// One frame of another state restarts the count; a state other than 2 never counts.
+static void EndResendFlickerAndOtherStates() {
+  mt::EndResend r;
+  r.OnFrame(3, kEndA);
+  CHECK(Quiet(r, 7, 2, kEndA));
+  CHECK(r.OnFrame(3, kEndA) == EndAct::kNone);
+  CHECK(Quiet(r, 7, 2, kEndA));
+  CHECK(r.OnFrame(2, kEndA) == EndAct::kSend);
+  CHECK(r.OnFrame(0, kEndA) == EndAct::kLeft);
+  CHECK(Quiet(r, 7, 2, kEndA));
+  CHECK(r.OnFrame(2, kEndA) == EndAct::kSend);
+  CHECK(r.sent() == 1);
+  for (uint32_t state : {0u, 1u, 3u, 4u, 0x102u}) {
+    mt::EndResend o;
+    CHECK(Quiet(o, 2000, state, kEndA) && o.sent() == 0);
+  }
+}
+
+// Reset: silent (no kLeft later), sent() 0, and the next frame is a first one again.
+static void EndResendReset() {
+  mt::EndResend r;
+  r.OnFrame(3, kEndA);
+  FramesOf(r, 8, 2, kEndA, EndAct::kSend);
+  r.Reset();
+  CHECK(r.sent() == 0);
+  CHECK(Quiet(r, 1, 0, kEndA));
+  r.Reset();
+  CHECK(Quiet(r, 8, 2, kEndA));  // the first does not count
+  CHECK(r.OnFrame(2, kEndA) == EndAct::kSend);
+  mt::EndResend g;  // after a give-up
+  g.OnFrame(3, kEndA);
+  FramesOf(g, 700, 2, kEndA, EndAct::kSend);
+  g.Reset();
+  CHECK(Quiet(g, 8, 2, kEndA));
+  CHECK(g.OnFrame(2, kEndA) == EndAct::kSend);
+  CHECK(g.sent() == 1);
+  mt::EndResend h;  // the id of before a Reset is forgotten (id 0 too)
+  h.OnFrame(3, 0);
+  h.Reset();
+  CHECK(Quiet(h, 8, 2, 0));
+  CHECK(h.OnFrame(2, 0) == EndAct::kSend);
+}
+
+static void EndLineTexts() {
+  CHECK(mt::EndResendLine(1, 0x00000A11CE00BEEFull) == "match-end resend to=1 id=00000a11ce00beef");
+  CHECK(mt::EndResendLine(0, 0) == "match-end resend to=0 id=0000000000000000");
+  CHECK(mt::EndResendLine(3, 0xFEDCBA9876543210ull) == "match-end resend to=3 id=fedcba9876543210");
+  CHECK(mt::EndLeftLine(1) == "match-end left state 2 after 1 resends");
+  CHECK(mt::EndLeftLine(75) == "match-end left state 2 after 75 resends");
+  CHECK(mt::EndGaveUpLine() == "match-end resend gave up after 75");
+}
+
 int main() {
   AcceptsCounts1To4();
   RefusesCount5();
@@ -2844,6 +3132,19 @@ int main() {
   EndAckDropperFromZero();
   EndAckDropperWraps();
   EndAckDropperOthers();
+  IsEndNoticeRows();
+  IsCurrentEndNoticeRows();
+  EndKeepRows();
+  EndKeepIdZero();
+  EndResendEveryEighth();
+  EndResendCap();
+  EndResendLeft();
+  EndResendNoLeftWithoutSend();
+  EndResendIdChange();
+  EndResendFirstFrame();
+  EndResendFlickerAndOtherStates();
+  EndResendReset();
+  EndLineTexts();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

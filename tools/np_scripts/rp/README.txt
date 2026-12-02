@@ -114,8 +114,8 @@ Eight options, each with --rp online only ("--sim-1 works only with --rp online"
       completed: <the text>" (with another problem, that problem is the verdict and the line alone tells of the freeze).
   --drop-end-acks  (a flag; Task 8b) every copy that runs gets DOA4_RPO_SIM_DROP_END_ACKS=1, over the caller's value: the
       game loses the first end acknowledgement it sends at each match end (one sent 1000 ms or more after the one before,
-      or the first) and logs "[doa4][RPO] test: end ack dropped" in game.log and rpo.log. Without it a copy gets the
-      caller's value (without --server-run-dir) or none.
+      or the first) and logs "test: end ack dropped" (game.log: after "[doa4][RPO] "; rpo.log: after "rpo "). Without it a
+      copy gets the caller's value (without --server-run-dir) or none.
 Nothing in the verdict proves that the game applied the simulator, the drop or the cvars (a release exe ignores the three
 simulator variables, the drop's among them): that is read by the caller from the game's own "[doa4][RPO]" match lines (the
 role, give-up and match-meter lines) in game.log (rpo.log has none of them) and the drop's line in both; no line names the

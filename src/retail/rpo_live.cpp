@@ -166,12 +166,14 @@ std::atomic<const uint8_t*> g_match_block{nullptr};
 std::atomic<uint32_t> g_nonmember_inputs{0};
 std::atomic<bool> g_match_guard_on{false};
 
-// Match-wait Task 8b: the test switch DOA4_RPO_SIM_DROP_END_ACKS (rp_switch.h) as an online start stored it, and its
-// dropper, under its own mutex: a leaf, taken by LivePort::Send (any guest thread) with no other lock held, and nothing
-// but the dropper is called under it
+// Match-wait Task 8b: the test switch DOA4_RPO_SIM_DROP_END_ACKS (rp_switch.h) as an online start stored it, its
+// dropper, and the kept end notice (Part 2), the last two under their own mutex: a leaf, taken by LivePort::Send (any
+// guest thread), ResendEnd and ClearEnd with no other lock held, and nothing but the dropper and the keep is called
+// under it
 std::atomic<bool> g_sim_drop_end_acks{false};
 std::mutex g_end_ack_mu;
 match::EndAckDropper g_end_ack_dropper;
+match::EndKeep g_end_keep;
 
 // Match-wait Task 8a (rpo_live.h InputsOnly): the match id of this thread's outermost InputsOnly, or none
 thread_local std::optional<uint64_t> t_inputs_only;
@@ -590,6 +592,7 @@ void ResetForTest() {
   {
     std::lock_guard<std::mutex> l(g_end_ack_mu);
     g_end_ack_dropper = {};
+    g_end_keep.Clear();
   }
   ResetRoomsForTest();
   ResetBoardsForTest();
@@ -1627,10 +1630,23 @@ bool SimDropsEndAck(std::span<const uint8_t> d) {
   return true;
 }
 
+// Match-wait Task 8b Part 2: the end notice d (IsEndNotice) the game sends to `to` is kept for ResendEnd when it is the
+// one of the match that is ending now (the block is guest memory, read without a lock, on the thread of the game's own
+// send). Whatever the carrier says to it: a destination it refuses may be a member when the notice is sent again.
+void KeepEndNotice(uint32_t to, std::span<const uint8_t> d) {
+  const uint8_t* block = g_match_block.load(std::memory_order_relaxed);
+  if (block == nullptr) return;
+  const match::NetmatchView v = match::ReadNetmatch(block);
+  if (!match::IsCurrentEndNotice(d, v)) return;
+  std::lock_guard<std::mutex> l(g_end_ack_mu);
+  g_end_keep.Note(v.match_id, d, to);
+}
+
 class LivePort final : public net::CarrierPort {
  public:
   bool Send(uint32_t to, std::span<const uint8_t> d) override {
     if (SimDropsEndAck(d)) return true;
+    if (match::IsEndNotice(d)) KeepEndNotice(to, d);
     Carrier* k = TheCarrier();
     return k != nullptr && k->SendFromGame(to, d);
   }
@@ -1684,6 +1700,26 @@ InputsOnly::~InputsOnly() {
 net::CarrierPort& GamePort() {
   static LivePort* port = new LivePort;
   return *port;
+}
+
+// Match-wait Task 8b Part 2 (rpo_live.h)
+int ResendEnd(uint64_t match_id) {
+  match::Bytes d;
+  std::vector<uint32_t> to;
+  {
+    std::lock_guard<std::mutex> l(g_end_ack_mu);
+    if (!g_end_keep.For(match_id, &d, &to)) return 0;
+  }
+  Carrier* k = TheCarrier();
+  if (k == nullptr) return 0;
+  int taken = 0;
+  for (uint32_t n : to) taken += k->SendFromGame(n, d) ? 1 : 0;
+  return taken;
+}
+
+void ClearEnd() {
+  std::lock_guard<std::mutex> l(g_end_ack_mu);
+  g_end_keep.Clear();
 }
 
 // ======== Stats through the server (Task 16a; rpo_live.h) ========

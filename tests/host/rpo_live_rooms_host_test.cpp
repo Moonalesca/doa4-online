@@ -38,6 +38,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <process.h>
@@ -1865,6 +1866,176 @@ static void DropEndAcks() {
   }
 }
 
+// ---- match-wait Task 8b, Part 2: GamePort().Send keeps the lead's end notice; ResendEnd, ClearEnd ----
+// The block and the datagrams are the stand-ins above (a notice: 53 bytes, type 9, frame word -3). What is read is the
+// wire: every chan 0 RELAY the server got, with its destination. The pure rules are rpo_match_host_test.cpp's.
+static constexpr uint32_t kThirdNumber = 0x0A0B0E;
+using MwTo = std::pair<uint32_t, Bytes>;
+static std::vector<MwTo> MwWire(FakeServer& fake) {
+  std::vector<MwTo> out;
+  for (const auto& d : fake.udp_received()) {
+    const auto m = wire::DecodeRelay(d);
+    if (m && m->chan == 0) out.push_back({m->to, m->payload});
+  }
+  return out;
+}
+static bool MwWireIs(FakeServer& fake, const std::vector<MwTo>& want) {
+  return WaitUntil([&] { return MwWire(fake).size() >= want.size(); }, 500) && MwWire(fake) == want;
+}
+static void MwState(uint32_t state, uint64_t match_id) {
+  MwPut(g_mw_block + 0, state, 4);
+  MwPut(g_mw_block + 8, match_id, 8);
+}
+static bool MwThirdJoins(FakeServer& fake) {
+  wire::Members ms;
+  ms.sid = live::SidBytes(kRoomSid);
+  ms.token = Tok77();
+  ms.members = {M(kHostNumber, "HOST", 1), M(0x010203, "ME", 0), M(kThirdNumber, "THIRD", 0)};
+  fake.PushMembers(ms);
+  return WaitUntil([&] {
+    Frame(2200);
+    const auto m = live::CurrentMembers();
+    return m && m->members.size() == 3;
+  }, 500);
+}
+
+static void EndNoticeKeptAndResent() {
+  const Bytes n = MwInput(kMwMatchA, kMwMe, 0xFFFFFFFDu);
+  Bytes n2 = n;  // the same notice, newer bytes
+  n2[40] = 0x5A;
+  const MwTo h{kHostNumber, n}, h2{kHostNumber, n2}, t2{kThirdNumber, n2};
+  std::vector<MwTo> want;
+  {
+    FakeServer fake({});
+    CHECK(MwJoin(fake));
+    live::SetMatchBlock(g_mw_block);
+    CHECK(live::ResendEnd(kMwMatchA) == 0 && live::ResendEnd(0) == 0);  // nothing kept
+    MwState(2, kMwMatchA);
+    CHECK(live::GamePort().Send(kHostNumber, n));
+    CHECK(live::ResendEnd(kMwMatchA) == 1);
+    CHECK(live::ResendEnd(kMwMatchA) == 1);  // the resend added nothing
+    want = {h, h, h};
+    CHECK(MwWireIs(fake, want));
+    CHECK(live::ResendEnd(kMwMatchB) == 0 && live::ResendEnd(0) == 0);
+    // a destination the carrier refuses (no member yet) is kept all the same
+    CHECK(!live::GamePort().Send(kThirdNumber, n2));
+    CHECK(live::ResendEnd(kMwMatchA) == 1);
+    want.push_back(h2);
+    CHECK(MwWireIs(fake, want));
+    live::ClearEnd();  // again with the refused one first: it does not end the resend
+    CHECK(!live::GamePort().Send(kThirdNumber, n2));
+    CHECK(live::GamePort().Send(kHostNumber, n2));
+    CHECK(live::ResendEnd(kMwMatchA) == 1);
+    want.push_back(h2);
+    want.push_back(h2);
+    CHECK(MwWireIs(fake, want));
+    CHECK(MwThirdJoins(fake));
+    CHECK(live::ResendEnd(kMwMatchA) == 2);  // each once, the newest bytes
+    want.push_back(t2);
+    want.push_back(h2);
+    CHECK(MwWireIs(fake, want));
+    // ResendEnd reads no state: OnFrameTop asks in state 2 only
+    live::ClearEnd();
+    CHECK(live::ResendEnd(kMwMatchA) == 0);
+    CHECK(live::GamePort().Send(kThirdNumber, n2));  // kept anew, with this destination only
+    CHECK(live::ResendEnd(kMwMatchA) == 1);
+    want.push_back(t2);
+    want.push_back(t2);
+    CHECK(MwWireIs(fake, want));
+    QuietMs(100);
+    CHECK(MwWireIs(fake, want));  // nothing else came
+    live::ResetForTest();
+    CHECK(live::ResendEnd(kMwMatchA) == 0);
+    live::SetMatchBlock(g_mw_block);  // kept, and no carrier
+    CHECK(!live::GamePort().Send(kHostNumber, n));
+    CHECK(live::ResendEnd(kMwMatchA) == 0);
+  }
+  {  // a new start: ResetForTest cleared what was kept
+    FakeServer fake({});
+    CHECK(MwJoin(fake));
+    CHECK(MwThirdJoins(fake));
+    live::SetMatchBlock(g_mw_block);
+    CHECK(live::ResendEnd(kMwMatchA) == 0);
+    live::ResetForTest();
+  }
+}
+
+// What is kept: an end notice, with a block set, state 2 and the block's id; the rest is handed on and not kept, and it
+// does not touch what is kept.
+static void EndNoticeKeptOnlyWhenCurrent() {
+  const Bytes n = MwInput(kMwMatchA, kMwMe, 0xFFFFFFFDu);
+  Bytes other = n;
+  other[40] = 0x5A;
+  FakeServer fake({});
+  CHECK(MwJoin(fake));
+  std::vector<MwTo> want;
+  CHECK(live::GamePort().Send(kHostNumber, n));  // no block
+  MwState(2, kMwMatchA);
+  live::SetMatchBlock(g_mw_block);
+  CHECK(live::ResendEnd(kMwMatchA) == 0);
+  want.push_back({kHostNumber, n});
+  const std::pair<uint32_t, uint64_t> not_now[] = {
+      {0, kMwMatchA}, {1, kMwMatchA}, {3, kMwMatchA}, {2, kMwMatchB}, {2, 0}, {2, kMwMatchA ^ 1}, {2, kMwMatchA ^ (1ull << 63)}};
+  for (const auto& [state, id] : not_now) {
+    MwState(state, id);
+    CHECK(live::GamePort().Send(kHostNumber, n));
+    CHECK(live::ResendEnd(kMwMatchA) == 0 && live::ResendEnd(id) == 0);
+    want.push_back({kHostNumber, n});
+  }
+  CHECK(MwWireIs(fake, want));
+  MwState(2, kMwMatchA);
+  for (uint32_t word : {0xFFFFFFFCu, 0xFFFFFFFEu, 0xFFFFFFFFu, 0x80000005u, 5u}) {
+    const Bytes c = MwInput(kMwMatchA, kMwMe, word);
+    CHECK(live::GamePort().Send(kHostNumber, c));
+    CHECK(live::ResendEnd(kMwMatchA) == 0);
+    want.push_back({kHostNumber, c});
+  }
+  CHECK(MwWireIs(fake, want));
+  CHECK(live::GamePort().Send(kHostNumber, n));  // kept
+  want.push_back({kHostNumber, n});
+  const std::pair<uint32_t, uint64_t> after[] = {{0, kMwMatchA}, {3, kMwMatchA}, {2, kMwMatchB}};
+  for (const auto& [state, id] : after) {
+    MwState(state, id);
+    CHECK(live::GamePort().Send(kHostNumber, other));
+    CHECK(live::ResendEnd(kMwMatchA) == 1);  // the kept one, its own bytes
+    want.push_back({kHostNumber, other});
+    want.push_back({kHostNumber, n});
+  }
+  live::SetMatchBlock(nullptr);  // and with no block
+  MwState(2, kMwMatchA);
+  CHECK(live::GamePort().Send(kHostNumber, other));
+  CHECK(live::ResendEnd(kMwMatchA) == 1);
+  want.push_back({kHostNumber, other});
+  want.push_back({kHostNumber, n});
+  // a notice of the next match replaces it
+  Bytes b = MwInput(kMwMatchB, kMwMe, 0xFFFFFFFDu);
+  live::SetMatchBlock(g_mw_block);
+  MwState(2, kMwMatchB);
+  CHECK(live::GamePort().Send(kHostNumber, b));
+  CHECK(live::ResendEnd(kMwMatchA) == 0 && live::ResendEnd(kMwMatchB) == 1);
+  want.push_back({kHostNumber, b});
+  want.push_back({kHostNumber, b});
+  CHECK(MwWireIs(fake, want));
+  live::ResetForTest();
+}
+
+// With the drop switch on: the notice and its resends go out (the switch drops end acks only), and a dropped end ack is
+// still dropped. A guard: the switch's rule never takes a notice.
+static void EndNoticeWithDropSwitch() {
+  const Bytes n = MwInput(kMwMatchA, kMwMe, 0xFFFFFFFDu), ack = MwEndAck(kMwMe);
+  FakeServer fake({});
+  CHECK(MwJoin(fake, {{"DOA4_RPO_SIM_DROP_END_ACKS", "1"}}));
+  live::SetMatchBlock(g_mw_block);
+  MwState(2, kMwMatchA);
+  At(5000);
+  CHECK(live::GamePort().Send(kHostNumber, n));
+  CHECK(live::GamePort().Send(kHostNumber, ack));  // dropped
+  CHECK(live::ResendEnd(kMwMatchA) == 1);
+  CHECK(MwWireIs(fake, {{kHostNumber, n}, {kHostNumber, n}}));
+  CHECK(MwDropLines() == 1);
+  live::ResetForTest();
+}
+
 int main() {
   InitialValues();
   Pure();
@@ -1913,6 +2084,9 @@ int main() {
   RoomStartedHookOnce();  // release plan Task 3
   InputsOnlyRecv();       // match-wait Task 8a
   DropEndAcks();          // match-wait Task 8b
+  EndNoticeKeptAndResent();        // match-wait Task 8b Part 2
+  EndNoticeKeptOnlyWhenCurrent();
+  EndNoticeWithDropSwitch();
 
   live::SetRoomStartedHook({});
   live::SetClockForTest({});
