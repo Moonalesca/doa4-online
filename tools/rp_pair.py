@@ -1,4 +1,4 @@
-"""The pair driver of the retail DOA ONLINE proof (Task 3): starts one or two copies of the game as scripted record
+"""The pair driver of the retail DOA ONLINE proof (Task 3): starts one, two or three copies of the game as scripted record
 sessions, steps them through a scenario file by what each copy reports, ends every copy it started and writes a verdict.
 
   py -3 -I tools/rp_pair.py NAME --exe EXE --runs DIR --scenario FILE [--solo] [--rp log|on|online] [--fix LIST] [--ping MS]
@@ -6,10 +6,18 @@ sessions, steps them through a scenario file by what each copy reports, ends eve
       [--same-identity] [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME] [--cache DIR]
       [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE] [--quiet-pc]
       [--xma-trace] [--extras-request] [--server-run-dir D [--server-delay-ms N] [--server-counts-wait S]
-      [--block-direct-copy 1|2] [--server-build ID]]
+      [--block-direct-copy 1|2|3] [--server-build ID] [--server-room-cap N]]
       [--delay-1 auto|N] [--delay-2 auto|N]
+      [--copies 2|3 [--userdata-3 DIR] [--mask-3 M] [--delay-3 auto|N]]
 
-Run folders <DIR>/NAME_1 and <DIR>/NAME_2 (only NAME_1 with --solo), each with ud (a copy of the save), out (the session's
+Room-cap trial (RC-0): --copies 3 (with --rp online and --server-run-dir only, never --solo) runs a third copy, NAME_3, like
+copies 1 and 2 under --rp online with the local server (launched 1, 2, 3; every per-copy guard, ending and judging covers
+it; it has no --index-3 or --name-3: its verdict line says index 3 name PLAYER3, which online never uses), and the
+scenario's who-words 3 (copy 3) and all (every copy that runs); `both` stays copies 1 and 2. --server-room-cap N passes
+--room-cap N to the server's start (the members a room holds, 1 to 16; the server's default is 2). Without --copies 3 and
+--server-room-cap nothing of a run changes.
+
+Run folders <DIR>/NAME_1 and <DIR>/NAME_2 (only NAME_1 with --solo; also NAME_3 with --copies 3), each with ud (a copy of the save), out (the session's
 folder, DOA4_NP_DIR), game.log (and game.<N>.log if the game's log rolled over at its size limit; the verdict reads them all,
 oldest first), command.txt, start.txt, pid.txt, stdout.txt (and answers.txt with --answers; with --extras-request each copy's
 DOA4_EXTRAS_REQUEST names extras_request_none.txt in its run folder, which is never created); the meeting
@@ -186,6 +194,10 @@ SERVER_TOOL = os.path.join(HERE, "rpo_server.py")
 # a pair of a release-option exe passes --server-build <that version> (release plan Task 2).
 SERVER_BUILD = "m1-dev"
 SERVER_BUILD_RE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]*")  # --server-build: one argv value for rpo_server.py --build
+# room-cap trial (RC-0, ruling R1): --server-room-cap, the whole text, then 1..16 (server/internal/rooms/rooms.go:64 MaxCap;
+# tools/rpo_server.py refuses the same values)
+ROOM_CAP_RE = re.compile(r"[1-9][0-9]?")
+ROOM_CAP_MAX = 16
 SERVER_ADDR = "127.0.0.1:7400"  # where rpo_server.py's server listens (rpo_server.py HOST, PORT)
 SERVER_COUNTS_WAIT = 75.0  # --server-counts-wait's default, seconds (the server writes a counts line once a minute)
 SERVER_STOP_TIMEOUT = 120.0  # seconds the stop tool may take (rpo_server.py stop waits up to 10 s for the pid to end)
@@ -238,9 +250,11 @@ class Step:
         return f"step {index} (line {self.line}: {self.text})"
 
 
-def parse_scenario(text, solo):
-    """(steps, errors): one step per line `1|2|both <verb> ...`; blank lines and lines starting with # are skipped. Every
-    error is 'line N: ...'. Under --solo `both` is copy 1 and a step for copy 2 is an error.
+def parse_scenario(text, solo, copies=2):
+    """(steps, errors): one step per line `1|2|3|both|all <verb> ...`; blank lines and lines starting with # are skipped.
+    Every error is 'line N: ...'. Under --solo `both` is copy 1 and a step for copy 2 is an error. Room-cap trial: `copies`
+    is the run's --copies (2 or 3); `all` is every copy that runs (1 under --solo, else 1 to copies, in that order), `3` is
+    copy 3 and an error unless copies is 3 (solo or not), `both` is copies 1 and 2 in every run.
     Task 18 (R180): the line `server stop` (the who-word server, the one verb stop, nothing after it) is a step of its own
     (verb server_stop, no copy); any other line starting with the word server is an error. Whether the run has a server
     (--server-run-dir) is read_inputs' rule."""
@@ -260,8 +274,8 @@ def parse_scenario(text, solo):
                 continue
             steps.append(Step(no, line, (), "server_stop"))
             continue
-        if who not in ("1", "2", "both"):
-            bad(f"'{who}' is not a copy (1, 2 or both)")
+        if who not in ("1", "2", "3", "both", "all"):
+            bad(f"'{who}' is not a copy (1, 2, 3, both or all)")
             continue
         if len(parts) < 2:
             bad("no verb (pad, wait, shot, frames or quit)")
@@ -273,8 +287,16 @@ def parse_scenario(text, solo):
         if who == "2" and solo:
             bad("a step for copy 2 under --solo (only copy 1 runs)")
             continue
-        copies = (2,) if who == "2" else (1,) if who == "1" or solo else (1, 2)
-        step = Step(no, line, copies, verb)
+        if who == "3" and copies < 3:
+            bad("a step for copy 3 without --copies 3")
+            continue
+        if who in ("1", "2", "3"):
+            ns = (int(who),)
+        elif solo:
+            ns = (1,)
+        else:
+            ns = (1, 2) if who == "both" else tuple(range(1, copies + 1))
+        step = Step(no, line, ns, verb)
         if verb == "pad":
             lines = [l.strip() for l in arg.split(";") if l.strip()]
             if not lines:
@@ -368,7 +390,8 @@ TILDE = "has a path component with ~ (an 8.3 short name such as DOA4~1 can name 
 TRAILING = ("has a path component that ends in a dot or a space (Windows drops them: userdata. is userdata; refused before "
             "anything is touched)")
 # Every option that names a path (R12, rule E of fix round 2): each is checked before anything is read, created or started.
-PATH_OPTIONS = ("exe", "scenario", "answers", "userdata", "userdata_1", "userdata_2", "runs", "cache", "server_run_dir")
+PATH_OPTIONS = ("exe", "scenario", "answers", "userdata", "userdata_1", "userdata_2", "userdata_3", "runs", "cache",
+                "server_run_dir")  # (userdata_3: room-cap trial; an option not given is skipped by every reader)
 
 
 def spelling_problem(value):
@@ -588,7 +611,7 @@ def path_refusals(a):
             value = src if opt == DEFAULT_SOURCE else getattr(a, opt, None)
             if value is None or opt in out:
                 continue
-            why = own_run_problem(value, runs, getattr(a, "name", None))
+            why = own_run_problem(value, runs, getattr(a, "name", None), run_folders(a))
             if why:
                 out[opt] = why
     # O: the paths the driver builds itself (none from an option refused above: derived_paths), and the caller's variables
@@ -604,9 +627,23 @@ def path_refusals(a):
 
 
 # The options that name a save source (the folder a copy's save is copied from), and the key of the default one (H, J).
-SOURCE_OPTIONS = ("userdata", "userdata_1", "userdata_2")
+SOURCE_OPTIONS = ("userdata", "userdata_1", "userdata_2", "userdata_3")
 DEFAULT_SOURCE = "default_source"
 SOURCE_LIMIT = 2000  # the entries (files and folders together) a save source may hold: a game save holds a handful (I)
+
+
+def copy_count(a):
+    """Room-cap trial: 3 for a run given --copies 3, else 2 (--copies 2 or none; a value that is neither is refused by
+    text_problems before anything reads this). New options are read with getattr and a default everywhere (A2), so a
+    namespace made before the trial (the checks' rp_ns) is a two-copy run."""
+    return 3 if str(getattr(a, "copies", None)) == "3" else 2
+
+
+def run_copies(a):
+    """The numbers of the copies that run, in launch order: (1,) under --solo, (1, 2, 3) with --copies 3, else (1, 2)."""
+    if getattr(a, "solo", False):
+        return (1,)
+    return (1, 2, 3) if copy_count(a) == 3 else (1, 2)
 
 
 def default_source(a):
@@ -614,7 +651,7 @@ def default_source(a):
     --userdata-N of its own), else None."""
     if getattr(a, "userdata", None) is not None:
         return None
-    copies = (1,) if getattr(a, "solo", False) else (1, 2)
+    copies = run_copies(a)
     if all(getattr(a, f"userdata_{n}", None) is not None for n in copies):
         return None
     return os.path.join(np_run.DOA4_ROOT, "np_phase0", "ud_pristine")
@@ -635,36 +672,44 @@ def resolution_steps(path):
 
 # The names this run makes (or refuses to find) under --runs: NAME + each suffix. The first three are folders (P).
 RUN_FOLDERS = ("_1", "_2", "_meet")
+RUN_FOLDERS_3 = ("_1", "_2", "_3", "_meet")  # room-cap trial (A3 (2)): a run given --copies 3 only (run_folders)
 RUN_FILES = ("_pair.txt", "_pair.txt.tmp", "_server.txt", "_server.log")  # (the last two: Task 18, R192; with D only)
 SERVER_FILES = ("server.pub", "server.pid", "server.log")  # what the driver reads in D (Task 18, R192: derived paths)
 
 
-def run_name(name, suffix):
+def run_folders(a):
+    """The run's own folder suffixes: RUN_FOLDERS_3 with --copies 3, else RUN_FOLDERS (so a two-copy run builds, checks and
+    refuses exactly the paths it did before the trial)."""
+    return RUN_FOLDERS_3 if copy_count(a) == 3 else RUN_FOLDERS
+
+
+def run_name(name, suffix, folders=RUN_FOLDERS):
     """NAME + suffix, one of the names this run makes under --runs: the one place the run's NAME becomes part of a path (T
     of fix round 5). No path is built from a value that failed its own rule: a NAME that is not a plain name (RUN_NAME_RE;
     one with a separator would leave --runs, an absolute one would drop --runs from the join, and no later check would know
     the path) is a ValueError here, whoever asks, and so is a suffix that is not one of the run's own. main refuses such a
-    NAME before anything is built or looked at (text_problems); this is the second line behind that, not the refusal."""
+    NAME before anything is built or looked at (text_problems); this is the second line behind that, not the refusal.
+    `folders`: the run's own folder suffixes (run_folders(a); RUN_FOLDERS for a two-copy run, so "_3" is refused there)."""
     if not (isinstance(name, str) and RUN_NAME_RE.fullmatch(name)):
         raise ValueError(f"NAME {name!r} is not a plain name: no path is built from it")
-    if suffix not in RUN_FOLDERS + RUN_FILES:
+    if suffix not in folders + RUN_FILES:
         raise ValueError(f"{suffix!r} is not a suffix of this run's own names: no path is built from it (NAME {name!r})")
     return name + suffix
 
 
-def run_path(runs, name, suffix):
+def run_path(runs, name, suffix, folders=RUN_FOLDERS):
     """<runs>/<NAME><suffix> (run_name: ValueError for a NAME that failed its rule)."""
-    return os.path.join(runs, run_name(name, suffix))
+    return os.path.join(runs, run_name(name, suffix, folders))
 
 
-def own_run_problem(src, runs, name):
+def own_run_problem(src, runs, name, folders=RUN_FOLDERS):
     """Why the save source `src` cannot be used with this run's --runs folder, else None (P of fix round 4, M-a). By text
     like H, every step of the source's resolution against every step of --runs': refused when the source is the runs folder
     or holds it (the copy of the save would be made inside its own source, and never end), and when it is, or lies inside,
     one of this run's own folders NAME_1, NAME_2 and NAME_meet. A folder elsewhere under --runs (an earlier run's ud) stays
     a legal source. Both paths passed the save checks before this is called, and NAME its own rule (run_name: a NAME that
     failed it is a ValueError before anything is looked at, never a check left out)."""
-    names = [run_name(name, suffix) for suffix in RUN_FOLDERS]
+    names = [run_name(name, suffix, folders) for suffix in folders]  # (NAME_3 too in a three-copy run: run_folders)
     run_steps = resolution_steps(runs)
     for step, p in enumerate(resolution_steps(src)):
         k = _key(p)
@@ -687,7 +732,7 @@ def derived_paths(a, refused=()):
     puts each through the options' check (user_save_problem follows its links one at a time) before anything is looked at:
       the game data folder <DOA4_ROOT>/xex/DOA4, which every copy gets as --game_data_root;
       snapshot.txt beside --exe, whose first line is the verdict's build line;
-      this run's NAME_1, NAME_2, NAME_meet, NAME_pair.txt and NAME_pair.txt.tmp under --runs;
+      this run's NAME_1, NAME_2 (NAME_3 with --copies 3), NAME_meet, NAME_pair.txt and NAME_pair.txt.tmp under --runs;
       with --server-run-dir D (Task 18): NAME_server.txt and NAME_server.log under --runs, and server.pub, server.pid and
       server.log in D.
     Everything else the driver touches lies inside a run folder it made itself in this run (os.makedirs fails on one that
@@ -703,10 +748,12 @@ def derived_paths(a, refused=()):
     runs, name = getattr(a, "runs", None), getattr(a, "name", None)
     server = getattr(a, "server_run_dir", None)
     if runs is not None and "runs" not in refused:
-        for suffix in RUN_FOLDERS + RUN_FILES:
+        folders = run_folders(a)  # (room-cap trial: NAME_3 too with --copies 3 only)
+        for suffix in folders + RUN_FILES:
             if suffix.startswith("_server") and server is None:
                 continue  # (Task 18: NAME_server.txt and NAME_server.log exist only in a run with --server-run-dir)
-            out.append((f"runs{suffix}", "runs", f"this run's {run_name(name, suffix)} under --runs", run_path(runs, name, suffix)))
+            out.append((f"runs{suffix}", "runs", f"this run's {run_name(name, suffix, folders)} under --runs",
+                        run_path(runs, name, suffix, folders)))
     # Task 18 (R192): the files the driver reads in --server-run-dir D (the server tool writes them)
     if server is not None and "server_run_dir" not in refused:
         for f in SERVER_FILES:
@@ -887,9 +934,27 @@ def text_problems(a):
     The rules: NAME is a plain name (RUN_NAME_RE: every name the run makes under --runs is built from it, run_name); the
     copies' indexes and names; rule 1 of the guard (spelling_problem) on every path option, as given and made absolute; the
     options that need --rp or --rp on, and their values; the CPU masks (and --mask-2 under --solo); the input delays (F1):
-    --delay-1 / --delay-2 auto or 2 to 8 (DELAY_VALUE_RE, the whole text), and --delay-2 under --solo."""
+    --delay-1 / --delay-2 auto or 2 to 8 (DELAY_VALUE_RE, the whole text), and --delay-2 under --solo.
+    Room-cap trial: --copies 2 or 3 (3 only with --rp online and --server-run-dir, never --solo); --mask-3, --delay-3 and
+    --userdata-3 only with --copies 3 (the masks and delays with the -1/-2 forms' values); --block-direct-copy 3 only with
+    --copies 3; --server-room-cap [1-9][0-9]? within 1..16, with --server-run-dir. The index and name rules stay on copies 1
+    and 2 (copy 3 has neither option)."""
     p = []
-    copies = (1,) if a.solo else (1, 2)
+    copies = (1,) if a.solo else (1, 2)  # (the copies the index and name rules cover: never copy 3)
+    running = run_copies(a)  # (the copies the mask and delay rules cover)
+    copies_text = getattr(a, "copies", None)
+    three = copy_count(a) == 3
+    if copies_text is not None and str(copies_text) not in ("2", "3"):
+        p.append(f"--copies {copies_text} is not 2 or 3")
+    if three:
+        if a.solo:
+            p.append("--copies 3 does not work with --solo")
+        if a.rp != "online":
+            p.append(f"--copies 3 works only with --rp online (not {'--rp ' + a.rp if a.rp else 'without --rp'})")
+        if getattr(a, "server_run_dir", None) is None:
+            p.append("--copies 3 works only with --server-run-dir")
+    elif getattr(a, "userdata_3", None) is not None:
+        p.append("--userdata-3: copy 3 does not run without --copies 3")
     if not (isinstance(a.name, str) and RUN_NAME_RE.fullmatch(a.name)):
         p.append(f"NAME {a.name!r} is not a plain name (letters, digits, _ . -)")
     index = {1: a.index_1, 2: a.index_2}
@@ -931,6 +996,7 @@ def text_problems(a):
     delay, counts_wait = getattr(a, "server_delay_ms", None), getattr(a, "server_counts_wait", None)
     block_copy = getattr(a, "block_direct_copy", None)  # Phase 6 Task 24b (F10)
     server_build = getattr(a, "server_build", None)  # release plan Task 2
+    room_cap = getattr(a, "server_room_cap", None)  # room-cap trial (I2)
     if server is None:
         if delay is not None:
             p.append("--server-delay-ms works only with --server-run-dir")
@@ -940,7 +1006,13 @@ def text_problems(a):
             p.append("--block-direct-copy works only with --server-run-dir")
         if server_build is not None:
             p.append("--server-build works only with --server-run-dir")
+        if room_cap is not None:
+            p.append("--server-room-cap works only with --server-run-dir")
     else:
+        # room-cap trial (I2, R1): passed to rpo_server.py start as --room-cap, which refuses the same values
+        if room_cap is not None and not (isinstance(room_cap, str) and ROOM_CAP_RE.fullmatch(room_cap)
+                                         and int(room_cap) <= ROOM_CAP_MAX):
+            p.append(f"--server-room-cap {room_cap!r} is not a whole number from 1 to {ROOM_CAP_MAX}")
         # release plan Task 2 (audit S1): passed as one argv value to rpo_server.py --build (append), so never an option
         # Task 2 review Important 1: without --rp the copies get no DOA4_RP, so a release-option exe would start online
         # against its built-in server (the droplet), not the local server that serves the id
@@ -949,7 +1021,10 @@ def text_problems(a):
         if server_build is not None and not SERVER_BUILD_RE.fullmatch(server_build):
             p.append(f"--server-build {server_build!r} is not a build id (letters, digits, '.', '_' and '-', not starting "
                      "with '-')")
-        if block_copy is not None and (block_copy not in ("1", "2") or (a.solo and block_copy == "2")):
+        if three and not a.solo:  # room-cap trial (A5 (2)): the two-copy rule and its text below stay as they were
+            if block_copy is not None and block_copy not in ("1", "2", "3"):
+                p.append(f"--block-direct-copy {block_copy!r} is not a copy that runs (1, 2 or 3)")
+        elif block_copy is not None and (block_copy not in ("1", "2") or (a.solo and block_copy == "2")):
             p.append(f"--block-direct-copy {block_copy!r} is not a copy that runs (1 or 2; 1 with --solo)")
         if a.rp in ("log", "on"):
             p.append(f"--server-run-dir works only with --rp online or without --rp (not --rp {a.rp})")
@@ -994,12 +1069,12 @@ def text_problems(a):
                 p.append(f"--stats-copy {a.stats_copy!r} is not 1=empty or 2=empty")
             elif a.solo and m.group(1) == "2":
                 p.append("--stats-copy 2=empty: copy 2 does not run under --solo")
-    for n in (1, 2):
-        value = getattr(a, f"mask_{n}")
+    for n in (1, 2, 3):
+        value = getattr(a, f"mask_{n}", None)
         if value is None:
             continue
-        if n not in copies:
-            p.append(f"--mask-{n}: copy {n} does not run under --solo")
+        if n not in running:
+            p.append(f"--mask-{n}: copy {n} does not run " + ("without --copies 3" if n == 3 else "under --solo"))
             continue
         try:
             mask = int(value, 0)
@@ -1007,10 +1082,10 @@ def text_problems(a):
             mask = 0
         if not 0 < mask < 1 << 64:
             p.append(f"--mask-{n} {value!r} is not a CPU mask (e.g. 0x3)")
-    for n in (1, 2):  # F1: the game's netplay_delay range, so no value passes here that the copy would not take
+    for n in (1, 2, 3):  # F1: the game's netplay_delay range, so no value passes here that the copy would not take
         value = getattr(a, f"delay_{n}", None)
-        if value is not None and n not in copies:  # controller ruling (Task 4 fix): as --mask-2 under --solo
-            p.append(f"--delay-{n}: copy {n} does not run under --solo")
+        if value is not None and n not in running:  # controller ruling (Task 4 fix): as --mask-2 under --solo
+            p.append(f"--delay-{n}: copy {n} does not run " + ("without --copies 3" if n == 3 else "under --solo"))
         elif value is not None and not re.fullmatch(DELAY_VALUE_RE, value):
             p.append(f"--delay-{n} {value!r} is not auto or 2 to 8")
     return p
@@ -1039,7 +1114,7 @@ def read_inputs(a):
     try:
         with open(a.scenario, encoding="utf-8") as f:
             scenario_text = f.read()
-        steps, errors = parse_scenario(scenario_text, a.solo)
+        steps, errors = parse_scenario(scenario_text, a.solo, copy_count(a))
     except OSError as e:
         errors = [f"the scenario {a.scenario} cannot be read: {e}"]
     if getattr(a, "server_run_dir", None) is None:  # Task 18 (R180): a server stop step needs a server
@@ -1068,13 +1143,14 @@ def disk_problems(a, scenario_errors):
     verdict is written through that name, so a file, a folder or a link left there would let the run happen and then fail
     to write its verdict; os.path.lexists, so a link whose target is gone counts), a meeting folder that is not empty."""
     p = []
-    copies = (1,) if a.solo else (1, 2)
+    copies = run_copies(a)
+    folders = run_folders(a)
     if not os.path.isfile(a.exe):
         p.append(f"--exe {a.exe} is not a file")
     walked = set()
     for n in copies:
         src = copy_userdata(a, n)
-        opt = (f"userdata_{n}" if getattr(a, f"userdata_{n}") is not None else "userdata" if a.userdata is not None
+        opt = (f"userdata_{n}" if getattr(a, f"userdata_{n}", None) is not None else "userdata" if a.userdata is not None
                else DEFAULT_SOURCE)
         if not os.path.isdir(src):
             p.append(f"copy {n}'s save {src} is not a folder")
@@ -1086,12 +1162,10 @@ def disk_problems(a, scenario_errors):
         if why:
             label = "the default save source" if opt == DEFAULT_SOURCE else f"--{opt.replace('_', '-')}"
             p.append(f"{label} {src}: {why}")
-    why = same_identity_problem(a)
-    if why:
-        p.append(why)
+    p += same_identity_problems(a)
     p += scenario_errors
     for n in copies:
-        run = run_path(a.runs, a.name, f"_{n}")
+        run = run_path(a.runs, a.name, f"_{n}", folders)
         if os.path.exists(run):
             p.append(f"the run folder {run} exists")
     verdict = run_path(a.runs, a.name, "_pair.txt")
@@ -1115,30 +1189,33 @@ def disk_problems(a, scenario_errors):
 IDENTITY_FILE = ("online", "identity")  # a save's online identity (src/retail/rpo_live.cpp:161 IdentityFile)
 
 
-def same_identity_problem(a):
+def same_identity_problems(a):
     """review T3: under --rp online a pair whose two save sources both hold online/identity with equal bytes would sign in
-    as one player (the server replaces the older sign-in, REPLACED, and that copy goes "server lost"); the text that
-    refuses it, or None. None under --solo, without --rp online, with --same-identity (one player on purpose), or when
-    either source has no readable identity file (each copy then makes or keeps its own)."""
+    as one player (the server replaces the older sign-in, REPLACED, and that copy goes "server lost"); the texts that
+    refuse it, [] when none. [] under --solo, without --rp online, with --same-identity (one player on purpose); a copy
+    whose source has no readable identity file (it then makes or keeps its own) is left out of the comparisons.
+    Room-cap trial (A9): every pair (i, j), i < j, of the copies that run is compared, one text per equal pair; a copy
+    left out does not end the check for the others. With two copies this is the one text it was before the trial."""
     if a.solo or a.rp != "online" or getattr(a, "same_identity", False):
-        return None
-    files, data = [], []
-    for n in (1, 2):
-        files.append(os.path.join(copy_userdata(a, n), *IDENTITY_FILE))
+        return []
+    copies = run_copies(a)
+    files, data = {}, {}
+    for n in copies:
+        files[n] = os.path.join(copy_userdata(a, n), *IDENTITY_FILE)
         try:
-            with open(files[-1], "rb") as f:
-                data.append(f.read())
+            with open(files[n], "rb") as f:
+                data[n] = f.read()
         except OSError:
-            return None
-    if data[0] != data[1]:
-        return None
-    return (f"copies 1 and 2 would sign in as one player: {files[0]} and {files[1]} hold the same online identity (a save "
-            "copied from an earlier online run?); give each copy its own save (--userdata-1, --userdata-2), or "
-            "--same-identity to run them as one player on purpose")
+            continue
+    own = ", ".join(f"--userdata-{n}" for n in copies)
+    return [f"copies {i} and {j} would sign in as one player: {files[i]} and {files[j]} hold the same online identity (a "
+            f"save copied from an earlier online run?); give each copy its own save ({own}), or --same-identity to run "
+            "them as one player on purpose"
+            for k, i in enumerate(copies) for j in copies[k + 1:] if i in data and j in data and data[i] == data[j]]
 
 
 def copy_userdata(a, n):
-    own = getattr(a, f"userdata_{n}")
+    own = getattr(a, f"userdata_{n}", None)
     if own is not None:
         return own
     return a.userdata if a.userdata is not None else os.path.join(np_run.DOA4_ROOT, "np_phase0", "ud_pristine")
@@ -1580,15 +1657,17 @@ def decide(problems):
 class Copy:
     def __init__(self, n, a, runs):
         self.n = n
-        self.index = int(getattr(a, f"index_{n}"))
-        self.name = getattr(a, f"name_{n}")
-        self.run = run_path(runs, a.name, f"_{n}")
+        # (room-cap trial, A3 (3): copy 3 has no --index-3 or --name-3; index 3 and PLAYER3 are only its verdict line's,
+        # since it runs under --rp online, where neither is passed to the game)
+        self.index = int(getattr(a, f"index_{n}", str(n)))
+        self.name = getattr(a, f"name_{n}", f"PLAYER{n}")
+        self.run = run_path(runs, a.name, f"_{n}", run_folders(a))
         self.out = os.path.join(self.run, "out")
         self.ud = os.path.join(self.run, "ud")
         self.script = os.path.join(self.run, "start.txt")
         self.answers = os.path.join(self.run, "answers.txt")  # (written only with --answers)
         self.userdata = copy_userdata(a, n)
-        value = getattr(a, f"mask_{n}")
+        value = getattr(a, f"mask_{n}", None)
         self.mask = int(value, 0) if value is not None else None
         self.popen = None
         self.stdout = None
@@ -1609,7 +1688,7 @@ class Run:
     def __init__(self, a, steps):
         self.a = a
         self.steps = steps
-        self.copies = [Copy(n, a, a.runs) for n in ((1,) if a.solo else (1, 2))]
+        self.copies = [Copy(n, a, a.runs) for n in run_copies(a)]  # (launched in this order: 1, 2[, 3])
         self.meet = run_path(a.runs, a.name, "_meet")
         self.verdict_path = run_path(a.runs, a.name, "_pair.txt")
         self.problems = []  # (kind, text): the one list the verdict is decided from
@@ -1638,6 +1717,7 @@ class Run:
         self.server_line = None  # the verdict file's lines "server: ...", "server counts: ...", "server log: ..."
         self.server_counts_line = None
         self.server_log_line = None
+        self.server_room_cap = getattr(a, "server_room_cap", None)  # room-cap trial (I2): the start's --room-cap, else None
 
     def problem(self, kind, text):
         self.problems.append((kind, text))
@@ -1798,6 +1878,8 @@ class Run:
         args = ["start", "--run-dir", self.server_dir, "--build", getattr(a, "server_build", None) or SERVER_BUILD]
         if getattr(a, "server_delay_ms", None) is not None:
             args += ["--debug-delay-ms", str(int(a.server_delay_ms))]
+        if self.server_room_cap is not None:  # room-cap trial (A7): last, after --build and --debug-delay-ms
+            args += ["--room-cap", self.server_room_cap]
         self.server_pid_before = self.server_pid_text()
         self.server_tried = True
         code, lines = self.server_call(args, max(1.0, self.deadline - time.monotonic()))
@@ -2264,6 +2346,13 @@ class Run:
         self.problem("failed", f"{phase}: driver error: {''.join(traceback.format_exception_only(e)).strip()}")
         self.error_text = (self.error_text or "") + f"({phase})\n" + traceback.format_exc()
 
+    def server_cap_line(self):
+        """Room-cap trial (A7): the verdict file's line 'server room cap: N' (with ' (server not started)' when the start
+        did not succeed) when --server-room-cap was given, else None (no line)."""
+        if self.server_room_cap is None:
+            return None
+        return f"server room cap: {self.server_room_cap}" + ("" if self.server_started else " (server not started)")
+
     def finish(self):
         """The end of every run, called first thing in execute's final block after interrupts are ignored there: each phase
         (ending, listing, judging, writing) turns its own error into a problem line, so NAME_pair.txt is written on every path
@@ -2305,7 +2394,7 @@ class Run:
         verdict, code = decide(self.problems)
         body = ([verdict] + [f"problem: {kind}: {text}" for kind, text in self.problems]
                 + [build, quiet_line(self.quiet), beside_line(self.beside)]
-                + [l for l in (self.server_line, self.server_counts_line, self.server_log_line) if l]
+                + [l for l in (self.server_line, self.server_cap_line(), self.server_counts_line, self.server_log_line) if l]
                 + copy_lines + self.step_lines + listing)
         if self.error_text:
             body += ["driver error:"] + self.error_text.rstrip().splitlines()
@@ -2361,29 +2450,34 @@ def refuse(problems):
 
 
 def build_parser():
-    ap = argparse.ArgumentParser(description="retail DOA ONLINE proof: one or two record sessions stepped by a scenario")
+    ap = argparse.ArgumentParser(description="retail DOA ONLINE proof: one, two or three record sessions stepped by a scenario")
     ap.add_argument("name")
     ap.add_argument("--exe", required=True, help="the game's exe (real runs: np_runs/rp/bin/dead_or_alive_4.exe)")
-    ap.add_argument("--runs", required=True, help="the folder for NAME_1, NAME_2, NAME_meet and NAME_pair.txt")
+    ap.add_argument("--runs", required=True, help="the folder for NAME_1, NAME_2 (NAME_3), NAME_meet and NAME_pair.txt")
     ap.add_argument("--scenario", required=True, help="the scenario file (tools/np_scripts/rp/README.txt)")
-    ap.add_argument("--solo", action="store_true", help="only copy 1 runs; `both` means copy 1")
+    ap.add_argument("--solo", action="store_true", help="only copy 1 runs; `both` and `all` mean copy 1")
+    ap.add_argument("--copies",
+                    help="room-cap trial: 2 (the default) or 3: a third copy, NAME_3, as copies 1 and 2 (--rp online and "
+                         "--server-run-dir only; not with --solo); the scenario's `3` is copy 3, `all` every copy")
     ap.add_argument("--rp", choices=["log", "on", "online"],
-                    help="DOA4_RP for both copies (unset without it); online (real online Task 12) passes the caller's "
+                    help="DOA4_RP for every copy (unset without it); online (real online Task 12) passes the caller's "
                          f"{', '.join(RPO_PASS)} through (none of them with --server-run-dir) and sets no DOA4_RP_INDEX, "
                          "_NAME or _DIR")
-    ap.add_argument("--fix", help="DOA4_NP_FIX for both copies (default none)")
+    ap.add_argument("--fix", help="DOA4_NP_FIX for every copy (default none)")
     ap.add_argument("--ping", help="DOA4_RP_PING for both copies (1 to 999, no leading zero; --rp on)")
     ap.add_argument("--poke-copy", help="the copy (1 or 2) that gets DOA4_RP_POKE=--poke (--rp on)")
     ap.add_argument("--poke", help="the fight frame of DOA4_RP_POKE (0 to 999999999, no leading zero)")
     ap.add_argument("--stats-copy", help="N=empty: copy N gets DOA4_RP_STATS=empty (--rp on)")
-    ap.add_argument("--userdata", help="the save both copies start from (default <DOA4_ROOT>/np_phase0/ud_pristine)")
+    ap.add_argument("--userdata", help="the save every copy starts from (default <DOA4_ROOT>/np_phase0/ud_pristine)")
     ap.add_argument("--userdata-1", help="copy 1's own save (overrides --userdata)")
     ap.add_argument("--userdata-2", help="copy 2's own save (overrides --userdata)")
+    ap.add_argument("--userdata-3", help="copy 3's own save (overrides --userdata; --copies 3)")
     ap.add_argument("--same-identity", action="store_true",
-                    help="under --rp online, let both copies start from saves holding the same online/identity (they "
+                    help="under --rp online, let the copies start from saves holding the same online/identity (they "
                          "then sign in as one player; refused without it)")
     ap.add_argument("--mask-1", help="copy 1's logical CPU mask (a job limit, read back from the process)")
     ap.add_argument("--mask-2", help="copy 2's logical CPU mask")
+    ap.add_argument("--mask-3", help="copy 3's logical CPU mask (--copies 3)")
     ap.add_argument("--index-1", default="1", help="copy 1's DOA4_RP_INDEX (1 or 2; host port 7300 + index)")
     ap.add_argument("--index-2", default="2", help="copy 2's DOA4_RP_INDEX")
     ap.add_argument("--name-1", default="PLAYER1", help="copy 1's DOA4_RP_NAME (A-Z, 0-9, 1 to 15 characters)")
@@ -2405,6 +2499,7 @@ def build_parser():
     ap.add_argument("--delay-1", help="copy 1's input delay: auto (--netplay_delay_auto=true) or 2 to 8 "
                                       "(--netplay_delay_auto=false --netplay_delay=N); default neither argument")
     ap.add_argument("--delay-2", help="copy 2's input delay (as --delay-1)")
+    ap.add_argument("--delay-3", help="copy 3's input delay (as --delay-1; --copies 3)")
     ap.add_argument("--extras-request", action="store_true",
                     help=f"real online Task 21: every copy gets DOA4_EXTRAS_REQUEST=<its run folder>\\{EXTRAS_REQUEST_FILE} "
                          "(never created), so a record copy takes the offline costume path; no request is made")
@@ -2414,8 +2509,12 @@ def build_parser():
                          f"each copy gets DOA4_RPO_SERVER={SERVER_ADDR}, DOA4_RPO_KEY=<its server.pub> and "
                          "DOA4_RPO_ALLOW_PRIVATE=1 (with --rp online or no --rp)")
     ap.add_argument("--block-direct-copy",
-                    help="real online Phase 6 Task 24b: the copy (1 or 2) that gets DOA4_RPO_BLOCK_DIRECT=1 (it drops every "
-                         "DIRECT datagram it receives; needs --server-run-dir; the other copy gets nothing)")
+                    help="real online Phase 6 Task 24b: the copy (1 or 2; 3 with --copies 3) that gets "
+                         "DOA4_RPO_BLOCK_DIRECT=1 (it drops every DIRECT datagram it receives; needs --server-run-dir; the "
+                         "other copies get nothing)")
+    ap.add_argument("--server-room-cap",
+                    help="room-cap trial: the members a room of the local server holds, 1 to 16 (its start's --room-cap; "
+                         "without it the server's default, 2; needs --server-run-dir)")
     ap.add_argument("--server-delay-ms",
                     help="the server's --debug-delay-ms (a whole number of 0 or more; needs --server-run-dir)")
     ap.add_argument("--server-build",

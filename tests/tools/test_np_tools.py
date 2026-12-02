@@ -7862,6 +7862,403 @@ def rpo_server_start(srv, run_dir, go):
         return f"raised {type(e).__name__}: {e}"
 
 
+
+# --- room-cap trial Task 1 (ledger RC-0, RC-U1): a third copy in rp_pair, a room cap in rpo_server ---------------------------
+# Every check below names its rule in the brief np_runs/ro/rc/task-1-brief.md (I1-I4) and its audit's amendments (A1-A14).
+
+def rp_try(fn, *args, **kw):
+    """fn(*args, **kw), or the text 'raised <type>: <message>' (a missing parameter or attribute is a FAIL line, not the end of
+    the check function: T1.7)."""
+    try:
+        return fn(*args, **kw)
+    except Exception as e:
+        return f"raised {type(e).__name__}: {e}"
+
+
+def rpo_server_cfg(root, room_cap=None, run_name="srvrun", make=True):
+    """rpo_server.start in this process as far as the server's launch (A6): port_in_use answers [] (no bind, no netstat),
+    --exe is a stand-in file, server.key is made first in the run folder when `make` (no keygen run), and the module's
+    subprocess is a stand-in whose Popen records its argument list and raises (nothing is started) and whose run raises
+    (nothing is built). (outcome, d4ro.json bytes or None, the run folder, [launch argument lists]); outcome is the
+    SystemExit text of a refusal, 'launched' or 'raised ...'. room_cap None: the namespace has no room_cap attribute at all
+    (as rpo_server_start's and every caller's before Task 1)."""
+    srv = load("rpo_server")
+    run = os.path.join(root, run_name)
+    exe = os.path.join(root, "stand_in_d4ro_server.exe")
+    if not os.path.exists(exe):
+        open(exe, "wb").close()
+    if make:
+        os.makedirs(run, exist_ok=True)
+        with open(os.path.join(run, "server.key"), "wb") as f:
+            f.write(b"stand-in key")
+    launched = []
+
+    class Launched(Exception):
+        pass
+
+    def popen(args, **_k):
+        launched.append(list(args))
+        raise Launched()
+
+    def no_run(*_a, **_k):
+        raise AssertionError("rpo_server ran a program (a build or keygen) in a check that gives --exe and server.key")
+    srv.port_in_use = lambda: []
+    srv.subprocess = types.SimpleNamespace(Popen=popen, run=no_run, STARTUPINFO=subprocess.STARTUPINFO,
+                                           STARTF_USESHOWWINDOW=subprocess.STARTF_USESHOWWINDOW, DEVNULL=subprocess.DEVNULL,
+                                           SubprocessError=subprocess.SubprocessError)
+    ns = types.SimpleNamespace(run_dir=run, exe=exe, go=None, build=["m1-dev"], debug_delay_ms=0)
+    if room_cap is not None:
+        ns.room_cap = room_cap
+    try:
+        srv.start(ns)
+        outcome = "returned"
+    except SystemExit as e:
+        outcome = str(e.code)
+    except Launched:
+        outcome = "launched"
+    except Exception as e:
+        outcome = f"raised {type(e).__name__}: {e}"
+    cfg = os.path.join(run, "d4ro.json")
+    data = None
+    if os.path.exists(cfg):
+        with open(cfg, "rb") as f:
+            data = f.read()
+    return outcome, data, run, launched
+
+
+def rpo_expected_cfg(run):
+    """The bytes rpo_server.start wrote into d4ro.json before Task 1 for --build m1-dev and no delay, as a literal (A6, R3:
+    checked once against the unchanged module of f573f45, git show f573f45:tools/rpo_server.py, by the implementer): key
+    order listen_tcp, listen_udp, data_dir, key_file, builds, debug_delay_ms; indent 1; a final line break; text mode, so
+    the platform's line ends."""
+    import json
+    text = ('{\n "listen_tcp": "127.0.0.1:7400",\n "listen_udp": "127.0.0.1:7400",\n "data_dir": '
+            + json.dumps(os.path.join(run, "data")) + ',\n "key_file": ' + json.dumps(os.path.join(run, "server.key"))
+            + ',\n "builds": [\n  {\n   "id": "m1-dev",\n   "refuse_text": ""\n  }\n ],\n "debug_delay_ms": 0\n}\n')
+    return text.replace("\n", os.linesep).encode("utf-8")
+
+
+def test_rpo_server_room_cap_write(root):
+    # I1 (a), A6, R1, R3: start --room-cap N writes "room_cap": N (an int) into d4ro.json, after every other key; without it
+    # the file is byte for byte the one written before Task 1 (no room_cap key: the server keeps its default 2,
+    # server/internal/app/app.go:92); a value that is not 1..16 written as [1-9][0-9]? is refused as start()'s first act:
+    # the exact text, and the run folder is not made
+    import json
+    outcome, data, run, launched = rpo_server_cfg(root, None, "nocap")
+    want = rpo_expected_cfg(run)
+    check(outcome == "launched" and len(launched) == 1, f"rpo_server room cap: without --room-cap the start reaches the launch: {outcome} {launched}")
+    check(data == want, f"rpo_server room cap: without --room-cap d4ro.json is byte for byte the old file:\n{data!r}\nwant\n{want!r}")
+    base = json.loads(data.decode("utf-8")) if data else {}
+    for text, value in (("4", 4), ("1", 1), ("9", 9), ("10", 10), ("16", 16)):
+        outcome, data, run, launched = rpo_server_cfg(root, text, f"cap{text}")
+        got = rp_try(json.loads, data.decode("utf-8")) if data else None
+        ok = isinstance(got, dict) and type(got.get("room_cap")) is int and got.get("room_cap") == value
+        rest = {k: v for k, v in got.items() if k != "room_cap"} if isinstance(got, dict) else None
+        moved = {k: v for k, v in base.items() if k not in ("data_dir", "key_file")}
+        check(outcome == "launched" and ok, f"rpo_server room cap {text}: d4ro.json has \"room_cap\": {value} (an int): {outcome} {got}")
+        check(rest is not None and {k: v for k, v in rest.items() if k not in ("data_dir", "key_file")} == moved
+              and list(got)[-1] == "room_cap",
+              f"rpo_server room cap {text}: every other key is as without it, room_cap last: {got}")
+        check(len(launched) == 1 and launched[0][1:] == ["-config", os.path.join(run, "d4ro.json")],
+              f"rpo_server room cap {text}: the server is launched with that file: {launched}")
+    for text in ("0", "17", "x", "4.5", "-1", "04", "+4", "", "4\n", " 4", chr(0x0664), "100", "1e1", "inf", "nan", "016"):
+        outcome, data, run, launched = rpo_server_cfg(root, text, "refused", make=False)
+        want = f"rpo_server: refused: --room-cap {text} is not a whole number from 1 to 16"
+        check(outcome == want and not os.path.exists(run) and launched == [],
+              f"rpo_server room cap {text!a}: refused with the exact text, the run folder not made, nothing launched: "
+              f"{outcome!a} exists={os.path.exists(run)} {launched}")  # (!a: the row of an Arabic-Indic digit prints)
+    # through main(): --room-cap is a string option, so non-number text gets the same refusal (not argparse's usage, exit 2)
+    exe = os.path.join(root, "stand_in_d4ro_server.exe")
+    for text in ("x", "17"):
+        run = os.path.join(root, f"main_{'x' if text == 'x' else 'n'}")
+        r = subprocess.run([sys.executable, "-I", os.path.join(TOOLS, "rpo_server.py"), "start", "--run-dir", run, "--exe", exe,
+                            "--room-cap", text], capture_output=True, text=True, creationflags=RP_NO_WINDOW, timeout=60)
+        check(r.returncode == 1 and f"rpo_server: refused: --room-cap {text} is not a whole number from 1 to 16" in r.stderr
+              and not os.path.exists(run),
+              f"rpo_server room cap through main {text!r}: exit 1 with the refusal, nothing made: {r.returncode} {r.stdout!r} {r.stderr!r}")
+
+
+def rp3_ns(root, **over):
+    """rp_ns of a three-copy run that passes every text rule: --copies 3, --rp online, --server-run-dir <root>/np_runs/srv."""
+    ns = dict(solo=False, rp="online", copies="3", server_run_dir=os.path.join(root, "np_runs", "srv"))
+    ns.update(over)
+    return rp_ns(root, **ns)
+
+
+def test_rp_pair_copies3_text(root):
+    # I2, I3 (c), A5, A14c-e, R1 (in process, no disk): the text rules of --copies, --server-room-cap and the copy-3 options;
+    # each refusal is one line with its own text, and the row's control (the same options with a good value) has none
+    mod = rp_mod()
+    tp = getattr(mod, "text_problems", None)
+
+    def problems(**over):
+        return rp_try(tp, rp3_ns(root, **over)) if tp else "missing"
+    check(problems() == [], f"rp_pair copies3 text: a three-copy online run with a local server passes: {problems()}")
+    check(rp_try(tp, rp_ns(root, solo=False)) == [], "rp_pair copies3 text: a two-copy run without the new options passes")
+    for v in ("4", "1", "0", "03", " 3", "3\n", "three", ""):
+        check(problems(copies=v) == [f"--copies {v} is not 2 or 3"], f"rp_pair copies3 text: --copies {v!r}: {problems(copies=v)}")
+    check(rp_try(tp, rp_ns(root, solo=False, copies="2")) == [], "rp_pair copies3 text: --copies 2 is a two-copy run")
+    rows = [("--solo", dict(solo=True), "--copies 3 does not work with --solo"),
+            ("no --rp", dict(rp=None), "--copies 3 works only with --rp online (not without --rp)"),
+            ("--rp log", dict(rp="log", server_run_dir=None), "--copies 3 works only with --rp online (not --rp log)"),
+            ("no server", dict(server_run_dir=None), "--copies 3 works only with --server-run-dir")]
+    for label, over, needle in rows:
+        got = problems(**over)
+        check(isinstance(got, list) and needle in got, f"rp_pair copies3 text: {label}: refused with {needle!r}: {got}")
+    # --server-room-cap: [1-9][0-9]? within 1..16 (R1), with --server-run-dir; refused text names the value as given
+    for v in ("1", "2", "4", "10", "16"):
+        check(problems(server_room_cap=v) == [], f"rp_pair copies3 text: --server-room-cap {v} passes: {problems(server_room_cap=v)}")
+        check(rp_try(tp, rp_ns(root, solo=False, server_run_dir=os.path.join(root, "np_runs", "srv"), server_room_cap=v)) == [],
+              f"rp_pair copies3 text: --server-room-cap {v} with two copies and no --rp passes (A14e)")
+    for v in ("0", "17", "04", "+4", "-1", "4.5", "x", "", "4\n", chr(0x0664), "100", "inf"):
+        check(problems(server_room_cap=v) == [f"--server-room-cap {v!r} is not a whole number from 1 to 16"],
+              f"rp_pair copies3 text: --server-room-cap {v!a} is refused: {ascii(problems(server_room_cap=v))}")
+    check(rp_try(tp, rp_ns(root, solo=False, server_room_cap="4")) == ["--server-room-cap works only with --server-run-dir"],
+          "rp_pair copies3 text: --server-room-cap without --server-run-dir is refused")
+    # the copy-3 options: same values as -1/-2 under --copies 3; refused without it (as --mask-2 under --solo)
+    check(problems(mask_3="0x3", delay_3="auto") == [] and problems(delay_3="8") == [],
+          "rp_pair copies3 text: --mask-3 and --delay-3 take the -1/-2 forms' values under --copies 3")
+    check(problems(mask_3="zz") == ["--mask-3 'zz' is not a CPU mask (e.g. 0x3)"], f"rp_pair copies3 text: --mask-3 zz: {problems(mask_3='zz')}")
+    check(problems(delay_3="9") == ["--delay-3 '9' is not auto or 2 to 8"], f"rp_pair copies3 text: --delay-3 9: {problems(delay_3='9')}")
+    for opt, value in (("mask_3", "0x3"), ("delay_3", "auto"), ("userdata_3", os.path.join(root, "pristine"))):
+        got = rp_try(tp, rp_ns(root, solo=False, **{opt: value}))
+        want = f"--{opt.replace('_', '-')}: copy 3 does not run without --copies 3"
+        check(got == [want], f"rp_pair copies3 text: --{opt} without --copies 3: {got}")
+    # --block-direct-copy: 3 only under --copies 3 (text of the two-copy rule unchanged, A5 (2))
+    check(problems(block_direct_copy="3") == [], "rp_pair copies3 text: --block-direct-copy 3 under --copies 3 passes")
+    check(problems(block_direct_copy="4") == ["--block-direct-copy '4' is not a copy that runs (1, 2 or 3)"],
+          f"rp_pair copies3 text: --block-direct-copy 4 under --copies 3: {problems(block_direct_copy='4')}")
+    got = rp_try(tp, rp_ns(root, solo=False, rp="online", server_run_dir=os.path.join(root, "np_runs", "srv"), block_direct_copy="3"))
+    check(got == ["--block-direct-copy '3' is not a copy that runs (1 or 2; 1 with --solo)"],
+          f"rp_pair copies3 text: --block-direct-copy 3 without --copies 3 keeps today's text: {got}")
+    # A4: the index/name rules still cover copies 1 and 2 only (not widened, not dropped)
+    got = problems(index_1="1", index_2="1")
+    check(isinstance(got, list) and len(got) == 1 and got[0].startswith("--index-1 and --index-2 are both 1: equal indexes"),
+          f"rp_pair copies3 text: --index-1 1 --index-2 1 is refused by the equal-index rule under --copies 3: {got}")
+
+
+def test_rp_pair_copies3_parse(root):
+    # I4, A10 (in process): who-words 3 and all; both stays copies 1 and 2; 3 without --copies 3 is an error (solo or not);
+    # the unknown-word text names the new words; the old two-argument call keeps working
+    mod = rp_mod()
+    parse = getattr(mod, "parse_scenario", None)
+
+    def copies_of(text, *args):
+        got = rp_try(parse, text, *args) if parse else "missing"
+        if not isinstance(got, tuple):
+            return got
+        steps, errors = got
+        return [s.copies for s in steps], errors
+    check(copies_of("all quit\n", False, 3) == ([(1, 2, 3)], []), f"rp_pair copies3 parse: all = 1, 2, 3 in that order: {copies_of('all quit', False, 3)}")
+    check(copies_of("both quit\n", False, 3) == ([(1, 2)], []), f"rp_pair copies3 parse: both = 1 and 2 under --copies 3: {copies_of('both quit', False, 3)}")
+    check(copies_of("3 quit\n", False, 3) == ([(3,)], []), f"rp_pair copies3 parse: 3 = copy 3: {copies_of('3 quit', False, 3)}")
+    check(copies_of("1 quit\n2 quit\n", False, 3) == ([(1,), (2,)], []), "rp_pair copies3 parse: 1 and 2 keep their meaning")
+    check(copies_of("all quit\n", False) == ([(1, 2)], []), f"rp_pair copies3 parse: all = 1, 2 in a two-copy run: {copies_of('all quit', False)}")
+    check(copies_of("all quit\n", True) == ([(1,)], []), f"rp_pair copies3 parse: all = 1 under --solo: {copies_of('all quit', True)}")
+    check(copies_of("both quit\n", False) == ([(1, 2)], []), "rp_pair copies3 parse: both in a two-copy run (old call)")
+    for args in ((False,), (True,), (False, 2)):
+        got = copies_of("1 frames 5\n3 quit\n", *args)
+        check(got == ([(1,)], ["line 2: a step for copy 3 without --copies 3 (3 quit)"]),
+              f"rp_pair copies3 parse: a step for copy 3 without --copies 3 is an error {args}: {got}")
+    got = copies_of("2 quit\n", True)
+    check(got == ([], ["line 1: a step for copy 2 under --solo (only copy 1 runs) (2 quit)"]), f"rp_pair copies3 parse: the --solo text for 2 stays: {got}")
+    got = copies_of("4 quit\n", False, 3)
+    check(got == ([], ["line 1: '4' is not a copy (1, 2, 3, both or all) (4 quit)"]), f"rp_pair copies3 parse: unknown who-word text: {got}")
+
+
+def test_rp_pair_copies3_owned(root):
+    # I3 (d), A8: in a three-copy run copy 3's process is the driver's own (owned), so a listing that shows it as
+    # dead_or_alive_4.exe names no foreign game; the control: a game process the driver did not start is still named
+    mod = rp_mod()
+    run_cls, fp = getattr(mod, "Run", None), getattr(mod, "foreign_processes", None)
+    run = rp_try(run_cls, rp3_ns(root), []) if run_cls else "missing"
+    if isinstance(run, str):
+        check(False, f"rp_pair copies3 owned: a three-copy Run is made: {run}")
+        return
+    check([c.n for c in run.copies] == [1, 2, 3], f"rp_pair copies3 owned: the run's copies are 1, 2, 3: {[c.n for c in run.copies]}")
+    two = rp_try(run_cls, rp_ns(root, solo=False), [])
+    check(not isinstance(two, str) and [c.n for c in two.copies] == [1, 2], "rp_pair copies3 owned: a two-copy run's copies are 1, 2")
+    game = getattr(mod, "GAME_IMAGE", "dead_or_alive_4.exe")
+    for c, pid in zip(run.copies, (40001, 40002, 40003)):
+        c.popen = types.SimpleNamespace(pid=pid)
+    procs = [(40001, 1, game), (40002, 1, game), (40003, 1, game), (40999, 1, game)]
+    got = rp_try(fp, procs, run.owned(), False) if fp else "missing"
+    check(got == [(40999, game)], f"rp_pair copies3 owned: only the game the driver did not start is foreign (copy 3's pid is owned): {got}")
+    c3 = run.copies[-1] if run.copies else None
+    check(c3 is not None and c3.index == 3 and c3.name == "PLAYER3" and rp_same(c3.run, os.path.join(root, "uruns", "u_3")),
+          f"rp_pair copies3 owned: copy 3's index 3, name PLAYER3, run folder NAME_3 (A3 (3)): "
+          f"{(c3.index, c3.name, c3.run) if c3 else None}")
+
+
+def test_rp_pair_copies3_same_identity(root):
+    # I3 (e), A9 (in process): every pair of the three saves is compared; an unreadable identity drops that copy from the
+    # comparisons and does not end the check; one line per equal pair, naming its two copies; --same-identity lifts all
+    mod = rp_mod()
+    dp = getattr(mod, "disk_problems", None)
+    _, ud, _ = rp_setup(root)
+
+    def save(name, ident):
+        s = os.path.join(root, name)
+        shutil.copytree(ud, s)
+        if ident is not None:
+            os.makedirs(os.path.join(s, "online"))
+            with open(os.path.join(s, "online", "identity"), "wb") as f:
+                f.write(ident)
+        return s
+    A, A2, B, C = (save("i3_a", b"identity A " * 4), save("i3_a2", b"identity A " * 4), save("i3_b", b"identity B " * 4),
+                   save("i3_c", b"identity C " * 4))
+    N = save("i3_none", None)
+    rows = [("A,B,A", (A, B, A2), [(1, 3)]), ("A,A,B", (A, A2, B), [(1, 2)]), ("B,A,A", (B, A, A2), [(2, 3)]),
+            ("A,B,C", (A, B, C), []), ("A,-,A", (A, N, A2), [(1, 3)]), ("-,A,A", (N, A, A2), [(2, 3)]),
+            ("A,A,A", (A, A2, A), [(1, 2), (1, 3), (2, 3)])]
+    for label, (s1, s2, s3), pairs in rows:
+        got = rp_try(dp, rp3_ns(root, userdata_1=s1, userdata_2=s2, userdata_3=s3), []) if dp else "missing"
+        files = {1: s1, 2: s2, 3: s3}
+        want = [f"copies {i} and {j} would sign in as one player: {os.path.join(files[i], 'online', 'identity')} and "
+                f"{os.path.join(files[j], 'online', 'identity')} hold the same online identity " for i, j in pairs]
+        check(isinstance(got, list) and len(got) == len(want) and all(g.startswith(w) for g, w in zip(got, want)),
+              f"rp_pair copies3 same identity {label}: refused for exactly {pairs}: {got}")
+    got = rp_try(dp, rp3_ns(root, userdata_1=A, userdata_2=A2, userdata_3=A, same_identity=True), []) if dp else "missing"
+    check(got == [], f"rp_pair copies3 same identity: --same-identity lifts every pair: {got}")
+
+
+def test_rp_pair_copies3_run(root):
+    # I2, I3 (b), I4, A7, A8: a three-copy --rp online run against the fake local server: three judged copies in NAME_1..3,
+    # launched 1, 2, 3, each with the driver's four server variables (copy 3 also DOA4_RPO_BLOCK_DIRECT=1 from
+    # --block-direct-copy 3), none of the caller's; the start gets --room-cap 4 after --build; the verdict's "server room
+    # cap: 4" line sits between "server:" and "server counts:"; all = 1, 2, 3, both = 1, 2, 3 = 3 in the step lines; every
+    # process ends (pids: the two-copy run's 5 = 2 per copy + the server child, so 7 here)
+    caller_key = "ab" * 32
+    scen = "all wait game.log:audio_mute=true 20\n3 frames 30\nboth frames 30\nall quit\n"
+    (code, out, runs), d = rp_srv_run(root, "c3", scen, "--rp", "online", "--copies", "3", "--server-room-cap", "4",
+                                      "--block-direct-copy", "3", "--server-counts-wait", "10",
+                                      DOA4_RPO_SERVER="10.1.2.3:9", DOA4_RPO_KEY=caller_key, DOA4_RPO_UDP_PORT="7241",
+                                      DOA4_RPO_ALLOW_PRIVATE="0", DOA4_RPO_BLOCK_DIRECT="0")
+    v = rp_verdict(runs, "c3")
+    pub = rp_text(os.path.join(d, "server.pub")).strip()
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair copies3 run: the run is ok: exit {code}\n{v}\n{out}")
+    starts = []
+    for n in (1, 2, 3):
+        rep = rp_report(runs, "c3", n)
+        got = {k[4:]: val for k, val in rep.items() if k.startswith("env DOA4_RP")}
+        want = {"DOA4_RP": "online", "DOA4_RPO_SERVER": "127.0.0.1:7400", "DOA4_RPO_KEY": pub, "DOA4_RPO_ALLOW_PRIVATE": "1"}
+        if n == 3:
+            want["DOA4_RPO_BLOCK_DIRECT"] = "1"
+        check(re.fullmatch(r"[0-9a-f]{64}", pub) is not None and got == want,
+              f"rp_pair copies3 run: copy {n}'s DOA4_RP* values are the driver's: {got}, want {want}")
+        cmdtxt = rp_text(os.path.join(runs, f"c3_{n}", "command.txt"))
+        check(f"DOA4_RPO_KEY={pub}\n" in cmdtxt and "DOA4_RPO_SERVER=127.0.0.1:7400\n" in cmdtxt
+              and "DOA4_RPO_ALLOW_PRIVATE=1\n" in cmdtxt and "DOA4_RPO_UDP_PORT" not in cmdtxt,
+              f"rp_pair copies3 run: copy {n}'s command.txt records the values: {cmdtxt!r}")
+        check(RP_SERVER_PART in (rp_field(v, n, "mode") or ""), f"rp_pair copies3 run: copy {n}'s mode line: {rp_field(v, n, 'mode')!r}")
+        check((rp_field(v, n, "judge") or "").startswith("ok") and (rp_field(v, n, "exit") or "") == "0",
+              f"rp_pair copies3 run: copy {n} is judged ok and quit with exit 0: {rp_field(v, n, 'judge')!r} {rp_field(v, n, 'exit')!r}")
+        check(os.path.isdir(os.path.join(runs, f"c3_{n}", "ud")) and os.path.isdir(os.path.join(runs, f"c3_{n}", "out")),
+              f"rp_pair copies3 run: NAME_{n} holds ud and out")
+        try:
+            starts.append(os.path.getmtime(os.path.join(runs, f"c3_{n}", "pid.txt")))
+        except OSError:
+            starts.append(None)
+    check(None not in starts and starts == sorted(starts), f"rp_pair copies3 run: launched in the order 1, 2, 3 (pid.txt times): {starts}")
+    first = f"copy 3: index 3 name PLAYER3 run {os.path.join(runs, 'c3_3')}"
+    check(first in v.splitlines(), f"rp_pair copies3 run: copy 3's first verdict line as copies 1 and 2's: {first!r}")
+    calls, children = rp_srv_calls(d)
+    check([c[0] for c in calls] == ["start", "stop"] and len(children) == 1, f"rp_pair copies3 run: one start, one stop: {calls}")
+    if calls:
+        a = calls[0][1]
+        check(len(a) == 6 and a[0] == "--run-dir" and rp_same(a[1], d) and a[2:] == ["--build", "m1-dev", "--room-cap", "4"],
+              f"rp_pair copies3 run: start --run-dir D --build m1-dev --room-cap 4: {a}")
+    check(rp_srv_line(v, "server room cap") == "4", f"rp_pair copies3 run: the verdict's server room cap line: {rp_srv_line(v, 'server room cap')!r}")
+    lines = v.splitlines()
+    keys = [next((i for i, l in enumerate(lines) if l.startswith(k + ": ")), None)
+            for k in ("server", "server room cap", "server counts", "server log")]
+    check(None not in keys and keys == sorted(keys) and keys[1] == keys[0] + 1 and sum(l.startswith("server room cap: ") for l in lines) == 1,
+          f"rp_pair copies3 run: server, server room cap, server counts, server log in that order, the cap line once: {keys}")
+    srv = rp_srv_line(v, "server") or ""
+    check(srv.startswith("rpo_server: pid "), f"rp_pair copies3 run: the server key still names the start's line: {srv!r}")
+    steps = rp_steps(v)
+
+    def step_copies(i):
+        return sorted({int(m.group(1)) for m in (re.match(rf"step {i} line {i} copy (\d+): ", l) for l in steps) if m})
+    check([step_copies(i) for i in (1, 2, 3, 4)] == [[1, 2, 3], [3], [1, 2], [1, 2, 3]],
+          f"rp_pair copies3 run: all, 3, both, all reach copies 123, 3, 12, 123: {[step_copies(i) for i in (1, 2, 3, 4)]}\n{steps}")
+    pids = rp_pids(runs, "c3", (1, 2, 3)) + children
+    check(len(pids) == 7 and rp_srv_gone(pids) == [] and "processes at the end: none" in v,
+          f"rp_pair copies3 run: the three copies and the server child are gone: {pids} alive {rp_alive(pids)}\n{v}")
+
+
+def test_rp_pair_copies3_cap_refused_start(root):
+    # I2, A7: with two copies and --server-room-cap 3 the start gets --room-cap 3 last; when that start fails the verdict
+    # file's line reads "server room cap: 3 (server not started)"
+    (code, out, runs), d = rp_srv_run(root, "cr", "both quit\n", "--rp", "online", "--server-room-cap", "3",
+                                      "--server-delay-ms", "3000", FAKE_RPO_START_FAIL="bound")
+    v = rp_verdict(runs, "cr")
+    calls, children = rp_srv_calls(d)
+    check(code == 2 and rp_first(v).startswith("verdict refused: the local server did not start"),
+          f"rp_pair copies3 cap refused start: the run is refused by the start: exit {code}\n{v}\n{out}")
+    check(len(calls) >= 1 and calls[0][1][2:] == ["--build", "m1-dev", "--debug-delay-ms", "3000", "--room-cap", "3"],
+          f"rp_pair copies3 cap refused start: --room-cap 3 comes after --debug-delay-ms: {calls}")
+    check(rp_srv_line(v, "server room cap") == "3 (server not started)",
+          f"rp_pair copies3 cap refused start: {rp_srv_line(v, 'server room cap')!r}\n{v}")
+    check((rp_srv_line(v, "server") or "").startswith("not started: "), "rp_pair copies3 cap refused start: the server line")
+
+
+def test_rp_pair_copies3_refusals(root):
+    # I3 (c), I4, A3 (1), A3 (2), A14d (through main): each refused before anything is made or started, the server tool not
+    # called; the three-copy guard on --userdata-3 (a source that CONTAINS the user's save, H, as the hr2 row of
+    # test_rp_pair_source_guard), and NAME_3 as one of the run's own folders only in a three-copy run (P)
+    d = os.path.join(root, "np_runs", "srv")
+    on3 = ("--copies", "3", "--rp", "online", "--server-run-dir", d)
+    cases = [
+        ("c3s", "1 quit\n", ("--copies", "3", "--rp", "online", "--server-run-dir", d, "--solo"), "--copies 3 does not work with --solo"),
+        ("c3r", "all quit\n", ("--copies", "3", "--server-run-dir", d), "--copies 3 works only with --rp online (not without --rp)"),
+        ("c3d", "all quit\n", ("--copies", "3", "--rp", "online"), "--copies 3 works only with --server-run-dir"),
+        ("c3v", "all quit\n", ("--copies", "4"), "--copies 4 is not 2 or 3"),
+        ("c3w", "3 quit\n", (), "line 1: a step for copy 3 without --copies 3 (3 quit)"),
+        ("c3u", "7 quit\n", on3, "line 1: '7' is not a copy (1, 2, 3, both or all) (7 quit)"),
+        ("c3m", "all quit\n", ("--mask-3", "0x3"), "--mask-3: copy 3 does not run without --copies 3"),
+        ("c3k", "all quit\n", ("--server-room-cap", "17", "--server-run-dir", d), "--server-room-cap '17' is not a whole number from 1 to 16"),
+        ("c3i", "all quit\n", on3 + ("--index-1", "1", "--index-2", "1"), "--index-1 and --index-2 are both 1: equal indexes"),
+    ]
+    for name, scen, args, needle in cases:
+        (code, out, runs), _ = rp_srv_run(root, name, scen, *args, server_dir=False)
+        made = sorted(os.listdir(runs)) if os.path.isdir(runs) else []
+        check(code == 2 and "verdict refused: " in out and needle in out and "nothing was created or started" in out
+              and rp_nothing_made(made, name) and not os.path.exists(d),
+              f"rp_pair copies3 refusal {name}: refused naming {needle!r}, nothing made, the server tool not called: exit {code} "
+              f"{made}\n{out}")
+    # H on --userdata-3 (SOURCE_OPTIONS): a source holding the user's save is refused naming --userdata-3
+    hroot = os.path.join(root, "hp3", "doa4root")
+    planted = os.path.join(hroot, "userdata", "B13EBABEBABEBABE", "users_own_h3.bin")
+    os.makedirs(os.path.dirname(planted))
+    with open(planted, "wb") as f:
+        f.write(b"the user's save")
+    # (through the fake server's seam with --server-run-dir given: a guard that let the run through starts no real server)
+    (code, out, runs), _ = rp_srv_run(root, "c3h", "all quit\n", *on3, "--userdata-3", hroot, server_dir=False, doa4_root=hroot)
+    made = sorted(os.listdir(runs)) if os.path.isdir(runs) else []
+    check(code == 2 and f"--userdata-3 {hroot}: " in out and "contains the user's save folder" in out
+          and "nothing was created or started" in out and rp_nothing_made(made, "c3h") and not os.path.exists(d),
+          f"rp_pair copies3 refusal c3h: --userdata-3 holding the user's save is refused: exit {code} {made}\n{out}")
+    # P: NAME_3 under --runs is one of the run's own folders in a three-copy run only (A3 (2)); the two-copy control is
+    # stopped by a scenario error (stage 3) so it creates nothing: the own-folder rule (stage 2) must not fire there
+    runs = os.path.join(root, "rruns")
+    for name, args, scen, needle, absent in (("o3", on3, "all quit\n", "a folder of this run", None),
+                                              ("o2", (), "bogus quit\n", "line 1: 'bogus' is not a copy", "a folder of this run")):
+        src = os.path.join(runs, f"{name}_3", "ud")
+        shutil.copytree(os.path.join(root, "pristine"), src)
+        (code, out, _), _ = rp_srv_run(root, name, scen, *args, "--userdata", src, server_dir=False)
+        check(code == 2 and needle in out and (absent is None or absent not in out) and "nothing was created or started" in out,
+              f"rp_pair copies3 refusal {name}: a save source in NAME_3: {needle!r}"
+              f"{'' if absent is None else f', not {absent!r}'}: exit {code}\n{out}")
+    # stage 3: an existing NAME_3 refuses a three-copy run like an existing NAME_1 (disk_problems covers copy 3)
+    left = os.path.join(runs, "e3_3")
+    os.makedirs(left)
+    (code, out, _), _ = rp_srv_run(root, "e3", "all quit\n", *on3, server_dir=False)
+    check(code == 2 and f"the run folder {left} exists" in out and "nothing was created or started" in out
+          and not os.path.exists(os.path.join(runs, "e3_1")) and not os.path.exists(d),
+          f"rp_pair copies3 refusal e3: an existing NAME_3 refuses the run before anything: exit {code}\n{out}")
+
+
 def names_a_user_folder(text):
     # Task 26 M4: a "c:/users/" path, or the account name of whoever runs the tests (the home folder's basename, built
     # at run time so no tracked file holds it; skipped when empty)
