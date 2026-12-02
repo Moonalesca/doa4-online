@@ -7495,7 +7495,7 @@ def test_rp_pair_match_cvars_on_command_line(root):
     # --rpo_match_scope=N, in this order whatever the order they are given in, only those given, right after the delay
     # arguments and before --xma_trace=true, the text as given. Excluded wrong versions: one copy only; the order of the
     # command line; a missing option passed with a default; the arguments before the delay ones or after --xma_trace=true;
-    # two options' values swapped (three different values); a 0 value taken as "not given".
+    # two options' values swapped (three different values); a 0 value taken as "not given"; copies 1 and 2 only.
     wait, rep, scope = "--rpo_match_wait_ms=", "--rpo_match_repeats=", "--rpo_match_scope="
     delay = "--netplay_delay_auto=false"
 
@@ -7524,6 +7524,18 @@ def test_rp_pair_match_cvars_on_command_line(root):
                   f"rp_pair match cvars {name}: copy {n}'s game arguments after --cache_path= are exactly {want}: {got}")
             check(after_cache(first) == want and [w for w in first if w.startswith("--rpo_match_")] == cvars,
                   f"rp_pair match cvars {name}: copy {n}'s command.txt first line after --cache_path= is exactly {want}: {first}")
+    # three copies: each copy that runs (D3), copy 3 too
+    (code, out, runs), d = rp_srv_run(root, "mw3", "all quit\n", "--rp", "online", "--copies", "3", "--match-wait-ms", "5",
+                                      "--match-repeats", "3", "--match-scope", "1", "--server-counts-wait", "10",
+                                      server_dir=os.path.join(root, "np_runs", "mw3"))
+    v = rp_verdict(runs, "mw3")
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair match cvars mw3: the run is ok: exit {code}\n{v}\n{out}")
+    want = [wait + "5", rep + "3", scope + "1"]
+    for n in (1, 2, 3):
+        first = (rp_text(os.path.join(runs, f"mw3_{n}", "command.txt")).splitlines() or [""])[0].split(" ")
+        got = rp_report(runs, "mw3", n).get("args", "").split("|")
+        check(after_cache(got) == want and after_cache(first) == want,
+              f"rp_pair match cvars mw3: copy {n}'s arguments after --cache_path= are exactly {want}: {got} {first}")
 
 
 def test_rp_pair_server_build_is_m1_dev2(root):
@@ -7559,7 +7571,7 @@ def test_rp_pair_sim_and_match_refusals(root):
     tp = getattr(mod, "text_problems", None)
     sim = "is not delay_ms,jitter_ms,loss_pct (delay and jitter 0-10000, loss 0-100)"
     seed = "is not a number (0-999999999)"
-    frz = "is not AT_S,FOR_S (seconds; FOR_S above 0 and at most 30)"
+    frz = "is not AT_S,FOR_S (seconds; AT_S at most 600, FOR_S above 0 and at most 30)"
     arabic = chr(0x0663)  # a digit to Python's str and re, not to the game
 
     def problems(**over):
@@ -7570,7 +7582,7 @@ def test_rp_pair_sim_and_match_refusals(root):
     good = {"sim_1": ("30,0,10", "0,0,0", "10000,10000,100", "030,00000,010", "101,101,0"),
             "sim_2": ("0,0,100", "00000,10000,1"), "sim_seed": ("0", "7", "999999999"),
             "match_wait_ms": ("0", "1", "9", "10", "16"), "match_repeats": ("0", "4"), "match_scope": ("0", "1"),
-            "freeze_2": ("0,1", "0.5,1.5", "30,0.1", "400,4.9", "007,01")}
+            "freeze_2": ("0,1", "0.5,1.5", "30,0.1", "400,4.9", "600,1", "007,01")}
     for opt, values in good.items():
         for v in values:
             check(problems(**{opt: v}) == [], f"rp_pair match options: {flag(opt)} {v} is accepted: {problems(**{opt: v})}")
@@ -7581,7 +7593,7 @@ def test_rp_pair_sim_and_match_refusals(root):
            "match_wait_ms": (("17", "00", "01", "016", "-1", "+1", "1.0", "", "x", "16\n", "100", arabic), "is not 0 to 16"),
            "match_repeats": (("5", "04", "-1", "", "4\n", "40", arabic), "is not 0 to 4"),
            "match_scope": (("2", "01", "-1", "", "1\n", "true", arabic), "is not 0 or 1"),
-           "freeze_2": (("1", "1,2,3", "1,0", "1,0.0", "1,30.5", "1,31", "-1,2", "1,-2", "+1,2", ".5,2", "1.,2", "1,2.", "1, 2",
+           "freeze_2": (("1", "1,2,3", "600.5,1", "1,0", "1,0.0", "1,30.5", "1,31", "-1,2", "1,-2", "+1,2", ".5,2", "1.,2", "1,2.", "1, 2",
                          "1,2\n", "", ",", "x,2", "1e1,2", "nan,2", arabic + ",2", "1," + arabic), frz)}
     for opt, (values, text) in bad.items():
         for v in values:
@@ -7692,14 +7704,16 @@ def test_rp_pair_freeze(root):
     one, none = rp_beats(runs, "fzok", 1)
     check(len(two) > 100 and len(one) > 100 and mark is not None and none is None,
           f"rp_pair freeze: precondition: both heartbeats, the marker in copy 2's only: {len(one)} {len(two)} {mark} {none}")
-    if mark is not None and two:
-        gap, start = rp_widest(two, mark)
-        check(for_s <= gap < for_s + 2.0, f"rp_pair freeze: copy 2's widest gap after its first h line is FOR_S: {gap:.3f} s")
-        check(start is not None and start - mark >= at_s - 0.2,
-              f"rp_pair freeze: that gap starts AT_S after the first h line: {None if start is None else start - mark}")
-        other, _ = rp_widest(one, mark, (start or mark) + gap)
-        check(0 < other < for_s / 2, f"rp_pair freeze: copy 1 ran on meanwhile (its widest gap {other:.3f} s)")
-        check(rp_widest(two, 0, mark)[0] < for_s / 2, "rp_pair freeze: copy 2 was not frozen before its first h line")
+    # (these four count whether or not there is a marker: without one each is a FAIL line that says not measured)
+    seen = mark is not None and len(two) > 100 and len(one) > 100
+    why = "" if seen else " (not measured: no heartbeat or no marker)"
+    gap, start = rp_widest(two, mark) if seen else (0.0, None)
+    check(seen and for_s <= gap < for_s + 2.0, f"rp_pair freeze: copy 2's widest gap after its first h line is FOR_S: {gap:.3f} s{why}")
+    check(seen and start is not None and start - mark >= at_s - 0.2,
+          f"rp_pair freeze: that gap starts AT_S after the first h line: {None if start is None else start - mark}{why}")
+    other = rp_widest(one, mark, (start or mark) + gap)[0] if seen else 0.0
+    check(seen and 0 < other < for_s, f"rp_pair freeze: copy 1 ran on meanwhile (its widest gap {other:.3f} s){why}")
+    check(seen and rp_widest(two, 0, mark)[0] < for_s / 2, f"rp_pair freeze: copy 2 was not frozen before its first h line{why}")
     # the run ends before AT_S
     code, out, runs, v, text, told = freeze("fzend", "2 wait out/rp_fight_hash.txt:^h 1 30 10\nboth quit\n", "30,1.5",
                                             FAKE_RP_HASH="_2")
@@ -7718,7 +7732,7 @@ def test_rp_pair_freeze(root):
     at = next((i for i, l in enumerate(lines) if l.startswith("freeze copy 2: ")), -1)
     check(0 <= at < len(lines) - 1 and lines[at + 1].startswith("copy 3: index 3"), f"rp_pair freeze: the line stands before copy 3's\n{v}")
     # copy 2 ended by its own quit step before the moment, and the run goes on past it
-    code, out, runs, v, text, told = freeze("fzgone", "2 wait out/rp_fight_hash.txt:^h 1 30 10\n2 quit\n1 frames 600\n1 quit\n", "3,1.5",
+    code, out, runs, v, text, told = freeze("fzgone", "2 wait out/rp_fight_hash.txt:^h 1 30 10\n2 quit\n1 frames 900\n1 quit\n", "6,1.5",
                                             FAKE_RP_HASH="_2")
     want = "copy 2 had already ended"
     check(code == 1 and rp_first(v) == f"verdict not judged: --freeze-2 not completed: {want}" and text == want and told == [],
@@ -7743,6 +7757,11 @@ def test_rp_pair_freeze(root):
     check(code == 1 and rp_first(v).startswith("verdict failed: ") and "--freeze-2 not completed" not in v
           and text == "not reached (no fight-hash line)" and "suspend_copy" not in [w for w, _ in told],
           f"rp_pair freeze, copy 1 crashes first: exit {code} {text!r} {told}\n{v}\n{out}")
+    # another not judged problem while the freeze is unreached: it stays the only one, the freeze is only its line (E4)
+    code, out, runs, v, text, told = freeze("fzmute", "both quit\n", "0,1.5", FAKE_RP_NO_MUTE="_2")
+    check(code == 1 and rp_first(v).startswith("verdict not judged: ") and "mute" in rp_first(v)
+          and "--freeze-2 not completed" not in v and text == "not reached (no fight-hash line)" and told == [],
+          f"rp_pair freeze, another not judged problem: exit {code} {text!r} {told}\n{v}\n{out}")
     # in process: what starts it, and a suspend or resume call that fails (NTSTATUS 0xC0000022, as ctypes returns it: negative)
     mod = rp_mod()
     cls = getattr(mod, "Freeze", None)
@@ -7793,6 +7812,21 @@ def test_rp_pair_freeze(root):
     got = rp_try(refused) if cls else "missing"
     check(got == ("--freeze-2: copy 2 could not be suspended (NtSuspendProcess 0xc0000022)", "not suspended (NtSuspendProcess 0xc0000022)",
                   "refused", []), f"rp_pair Freeze: a suspend that fails ends the step: {got}")
+
+    # copy 2 ends between the poll and the suspend call: not a failed step (its own NTSTATUS, 0xC000010A, or its handle's
+    # exit code; as measured through a held handle, the suspend of an ended process returns 0xC000010A)
+    def ended_at_suspend(code, exit_code):
+        put("h 1 10 x\n")
+        fz, problems = unit(code, -1)  # (a resume call would be a problem)
+        fz.copy.popen.poll = lambda: exit_code
+        fz.step()
+        fz.step()
+        fz.resume_for_end()
+        return fz.state, fz.text(), problems
+    for code_, exit_code in ((0xC000010A - (1 << 32), None), (-1073741790, 0)):
+        got = rp_try(ended_at_suspend, code_, exit_code) if cls else "missing"
+        check(got == ("ended", "copy 2 had already ended", []),
+              f"rp_pair Freeze: copy 2 gone at the suspend call (NTSTATUS {code_ & 0xFFFFFFFF:#x}, exit code {exit_code}): {got}")
 
     def unresumed():
         put("h 1 10 x\n")

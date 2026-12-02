@@ -95,9 +95,12 @@ Seven options, each with --rp online only ("--sim-1 works only with --rp online"
   --freeze-2 AT_S,FOR_S  copy 2's process is suspended AT_S seconds after the driver read the first line of copy 2's
       out/rp_fight_hash.txt that starts with "h " (the game makes that file at its first line), and resumed FOR_S seconds
       after the suspend, both through the process handle the driver holds (NtSuspendProcess, NtResumeProcess; never by a
-      name or a pid), each within about a poll (0.1 s) of its moment. Two whole or decimal numbers (no sign); FOR_S is
-      above 0, at most 30 and below --take-timeout and --stall-timeout (a request handed over during the freeze waits for
-      the resume). Refused under --solo. The verdict file has one line, after copy 2's lines:
+      name or a pid), each within about a poll (0.1 s; longer during a blocking `server stop` step, which does not poll) of
+      its moment; the measured times in the line below are for the reader to judge. Two whole or decimal numbers (no sign);
+      AT_S is at most 600; FOR_S is above 0, at most 30 and below --take-timeout and --stall-timeout (a request handed over
+      during the freeze waits for the resume). A value that starts with '-' (--freeze-2 -1,2) is refused by argparse in its
+      own words (exit 2, before anything); --freeze-2=-1,2 gets the rule's text. Refused under --solo. The verdict file has
+      one line, after copy 2's lines:
         freeze copy 2: suspended <a> s after the first fight-hash line, resumed <b> s later   (the measured times)
         freeze copy 2: not reached (no fight-hash line)
         freeze copy 2: the run ended before <AT_S> s after the first fight-hash line
@@ -108,7 +111,8 @@ Seven options, each with --rp online only ("--sim-1 works only with --rp online"
       Only the first is a completed freeze; after any other a run with no other problem is "not judged: --freeze-2 not
       completed: <the text>" (with another problem, that problem is the verdict and the line alone tells of the freeze).
 Nothing in the verdict proves that the game applied the simulator or the cvars (a release exe ignores the two simulator
-variables): that is read from the game's own match lines in rpo.log by the caller.
+variables): that is read by the caller from the game's own "[doa4][RPO]" match lines (the role, give-up and match-meter
+lines) in game.log (rpo.log has none of them); no line names the simulator, only its effect shows (the stats, the meter).
 room_match_wait.scn (MW-17; not run by the task that wrote it) is the pair for these options: copy 1 creates a room, copy 2
 finds and joins it, the selects, one fight, the result screen, the quit; each step that depends on the other copy or the
 server waits for its log event, so input delays and simulated delays move no press onto another screen; its header lists
@@ -140,7 +144,7 @@ after the copies:
     kBuildId in src/retail/rpo_config.h; --server-build ID, needing --server-run-dir and --rp online (without --rp the
     copies get no DOA4_RP, and a release-option exe would start online against its built-in server), puts ID in its
     place: a pair of a release-option exe, DOA4_RPO_RELEASE, whose kBuildId is DOA4_NETPLAY_VERSION, gives e.g.
-    --server-build 0.3.9; ID is
+    --server-build 0.3.9; a pair of an exe built before this id, whose kBuildId is "m1-dev", needs --server-build m1-dev; ID is
     letters, digits, '.', '_' and '-', not starting with '-', release plan Task 2; the real server likewise serves only
     the ids in its settings' builds list: each release adds its id there BEFORE its tag is pushed, and earlier ids stay
     until the user retires one), with "--debug-delay-ms N" when --server-delay-ms N (a whole number of 0 or more) is

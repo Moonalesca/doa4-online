@@ -162,9 +162,12 @@ SIM_MAX = (10000, 10000, 100)
 MATCH_OPTIONS = (("match_wait_ms", "rpo_match_wait_ms", 16, "0 to 16"), ("match_repeats", "rpo_match_repeats", 4, "0 to 4"),
                  ("match_scope", "rpo_match_scope", 1, "0 or 1"))
 MATCH_VALUE_RE = r"0|[1-9][0-9]?"
-# --freeze-2 AT_S,FOR_S: two whole or decimal numbers of seconds; FOR_S above 0 and at most FREEZE_FOR_MAX.
+# --freeze-2 AT_S,FOR_S: two whole or decimal numbers of seconds; AT_S at most FREEZE_AT_MAX, FOR_S above 0 and at most
+# FREEZE_FOR_MAX.
 FREEZE_RE = r"([0-9]+(?:\.[0-9]+)?),([0-9]+(?:\.[0-9]+)?)"
+FREEZE_AT_MAX = 600.0
 FREEZE_FOR_MAX = 30.0
+PROCESS_IS_TERMINATING = 0xC000010A  # NtSuspendProcess' NTSTATUS for a process that has ended (measured, review6 M1)
 
 
 def sim_ok(value):
@@ -179,12 +182,13 @@ def match_args(a):
 
 
 def freeze_times(value):
-    """(AT_S, FOR_S) of a --freeze-2 value, or None when it is not one (FOR_S above 0 and at most FREEZE_FOR_MAX)."""
+    """(AT_S, FOR_S) of a --freeze-2 value, or None when it is not one (AT_S at most FREEZE_AT_MAX, FOR_S above 0 and at
+    most FREEZE_FOR_MAX)."""
     m = re.fullmatch(FREEZE_RE, value)
     if not m:
         return None
     at_s, for_s = float(m.group(1)), float(m.group(2))
-    return (at_s, for_s) if 0 < for_s <= FREEZE_FOR_MAX else None
+    return (at_s, for_s) if at_s <= FREEZE_AT_MAX and 0 < for_s <= FREEZE_FOR_MAX else None
 
 
 VERBS = ("pad", "wait", "shot", "frames", "quit")
@@ -1196,7 +1200,7 @@ def match_problems(a, running):
         elif 2 not in running:
             p.append("--freeze-2: copy 2 does not run under --solo")
         elif times is None:
-            p.append(f"--freeze-2 {freeze!r} is not AT_S,FOR_S (seconds; FOR_S above 0 and at most 30)")
+            p.append(f"--freeze-2 {freeze!r} is not AT_S,FOR_S (seconds; AT_S at most 600, FOR_S above 0 and at most 30)")
         else:  # (E6: a request handed over during the freeze waits for the resume; frames do not move meanwhile)
             for opt, limit in (("--take-timeout", a.take_timeout), ("--stall-timeout", a.stall_timeout)):
                 if not times[1] < limit:
@@ -1466,8 +1470,8 @@ class Freeze:
     name or a pid.
     States: waiting (no h line yet), armed, suspending (set BEFORE the suspend call, so that an interrupt between the two
     still resumes the copy at the end), suspended, unresumed (the resume call failed: tried again at the end), done (the
-    only completed one), ended (the copy ended by itself before the suspend, or while suspended), early (resumed by the
-    ending), refused (the suspend call failed)."""
+    only completed one), ended (the copy ended by itself before the suspend, at it, or while suspended), early (resumed
+    by the ending), refused (the suspend call failed)."""
 
     def __init__(self, copy, at_s, for_s, problem):
         self.copy = copy
@@ -1497,6 +1501,9 @@ class Freeze:
                 return
             self.suspended_at, self.state = time.monotonic(), "suspending"
             code = suspend_copy(self.copy.popen)
+            if code != 0 and (code & 0xFFFFFFFF == PROCESS_IS_TERMINATING or self.copy.popen.poll() is not None):
+                self.state = "ended"  # (it ended between tick's poll and the call: nothing was suspended)
+                return
             if code != 0:
                 self.refused_code = code & 0xFFFFFFFF
                 self.state = "refused"
@@ -1935,7 +1942,8 @@ class Run:
         return pids | set(self.job.members() if self.job else [])
 
     # one poll: the overall timeout, a foreign game (or under --quiet-pc one of the user's other programs) that started during
-    # the run (M7; listed at most once every LIST_EVERY seconds, B), copies that ended, the masks read back
+    # the run (M7; listed at most once every LIST_EVERY seconds, B), copies that ended, the masks read back, then
+    # --freeze-2's step
     def tick(self):
         now = time.monotonic()
         if now > self.deadline:
@@ -2354,7 +2362,8 @@ class Run:
 
     # the end of every run
     def end_all(self):
-        """Ends every copy still running through its held handle FIRST (A: nothing the job says can stop that), then every
+        """Resumes copy 2 first if --freeze-2 still holds it suspended (a try of its own), then ends every copy still running
+        through its held handle, before the job is asked anything (A: nothing the job says can stop that), then every
         other member of the driver's job (a copy's children, a copy whose launch was interrupted before its handle was
         recorded) through OwnJob.end_member. A job query that fails is a problem line ("the driver's job could not be
         queried"), and the members it could not name end when the driver exits and its job closes. Every route that reaches
@@ -2746,7 +2755,7 @@ def build_parser():
     ap.add_argument("--match-scope", help="--rpo_match_scope=N for every copy (0 or 1; --rp online)")
     ap.add_argument("--freeze-2",
                     help="AT_S,FOR_S: suspend copy 2's process AT_S seconds after the first line of its fight-hash file and "
-                         "resume it FOR_S seconds later (seconds; FOR_S above 0, at most 30 and below --take-timeout and "
+                         "resume it FOR_S seconds later (seconds; AT_S at most 600, FOR_S above 0, at most 30 and below --take-timeout and "
                          "--stall-timeout; --rp online); a freeze that does not complete makes the run not judged")
     ap.add_argument("--extras-request", action="store_true",
                     help=f"real online Task 21: every copy gets DOA4_EXTRAS_REQUEST=<its run folder>\\{EXTRAS_REQUEST_FILE} "

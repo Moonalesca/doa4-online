@@ -2,7 +2,7 @@
 # and joins, both enter the match, the selects, ONE fight to its end and the result screen, then both quit. NOT RUN by the
 # task that wrote it (no game run): Task 8 Step 1 proves it.
 # run with: --rp online --server-run-dir <D> --copies 2 --mask-1 0x0005 --mask-2 0xffff
-#   --userdata-1 np_runs/rp/saves/with_lobby --userdata-2 np_phase0/ud_pristine --timeout 1500 (the masks and the saves of
+#   --userdata-1 np_runs/rp/saves/with_lobby --userdata-2 np_phase0/ud_pristine --timeout 2400 (the masks and the saves of
 #   online_two_leave.scn: copy 1's save owns a Lobby), with Task 8's --delay-N, --sim-N, --match-... and --freeze-2 options.
 #   Needs "[doa4][F1] start:" lines (build f1b or later) and the hash files.
 # Rule: a step that depends on the other copy or on the server waits for its log event; the presses between two such points
@@ -13,7 +13,7 @@
 # long first pad lines are cut at the events below (in qa_b2_r3.scn's frames from each copy's first pad line: copy 1's X
 # "Create session" 4170, START 6978, A (Join Match) 7082, A (OK) 7346; copy 2's A on QUICK MATCH 5348, A (Join) 5657, START
 # 6121, A (Join Match) 6225, A (OK) 6489, DOWN 7653, A (Start Game) 7717, A 8081). Pad lines queue behind each other, so a
-# press after a wait comes at its source's frame or later, never earlier. The events were read in the logs of those five
+# press after a wait comes at about its source's frame or later. The events were read in the logs of those five
 # pairs (and of rc1 and rc2) before this file was written; the copies' frames there are given as f=.
 # The transitions, one wait step each, in order (the checks read this list):
 #   T1 both: ud/online/rpo.log, the sign-in (f=0)
@@ -27,11 +27,11 @@
 #   T9 both: game.log, stage select: the second [doa4][F1] start line
 #   T10 both: out/rp_fight_hash.txt, fight frame 240 of match 1
 #   T11 both: out/rp_fight_hash.txt, the end of match 1 (no hit in a round is 99 s: about 13000 frames were played)
-# The wait limits sum to 1440 s, below --timeout 1500.
+# The wait limits sum to 1860 s, below --timeout 2400.
 # Copy 1: title, DOA ONLINE, PLAYER MATCH, CREATE MATCH, the conditions, X (Create session). Copy 2: to QUICK MATCH.
 1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 710 -; 4 A; 345 -; 4 RIGHT; 350 -; 4 RIGHT; 460 -; shot; 4 A; 100 -; shot; 465 -; shot; 4 X; 100 -; shot
 2 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 1595 -; 4 A; 2025 -; shot
-both wait ud/online/rpo.log:rpo client: signed in 60
+both wait ud/online/rpo.log:rpo client: signed in 120
 1 wait ud/online/rpo.log:rooms: members 1 \( 180
 # Copy 2: A on QUICK MATCH (the search), then the result page, A (Join).
 2 pad 4 A; 100 -; shot; 205 -; shot
@@ -47,14 +47,14 @@ both wait ud/online/rpo.log:rooms: members 2 \( 60
 2 wait ud/online/rpo.log:NetDll_sendto 0x1 0x[0-9a-f]+ @833FC418 0xee 0x0 90
 # Copy 2: DOWN, A (Start Game), A. The 860 frames of rest before it also cover copy 1's OK (264 frames after its entry).
 2 pad 550 -; shot; 310 -; shot; 4 DOWN; 60 -; shot; 4 A; 100 -; shot; 200 -; shot; 60 -; shot; 4 A
-both wait game.log:\[doa4\]\[F1\] start: 120
+both wait game.log:\[doa4\]\[F1\] start: 240
 # Character select, as qa_b2_r3.scn: copy 1 DOWN, A; copy 2 (PLAYER 1) picks the dice.
 1 pad 450 -; 4 DOWN; 122 -; shot; 4 A; shot
 2 pad 210 -; 4 LEFT; 44 -; shot; 4 LEFT; 44 -; shot; 4 DOWN; 44 -; shot; 4 DOWN; 44 -; shot; 4 A; shot
-both wait game.log:\[doa4\]\[F1\] start: 120
+both wait game.log:\[doa4\]\[F1\] start: 240
 # Stage select, as qa_b2_r3.scn: copy 1's 14 RIGHTs; the select's timer goes on.
 1 pad 30 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 40 -; shot
-both wait out/rp_fight_hash.txt:^h 1 240 [0-9a-f] 120
+both wait out/rp_fight_hash.txt:^h 1 240 [0-9a-f] 240
 # The fight: the source's random input of match 1, then nothing until the match ends.
 1 pad random 1200 55 0; shot
 2 pad random 1200 56 0; shot
