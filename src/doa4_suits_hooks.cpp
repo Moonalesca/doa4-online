@@ -58,8 +58,10 @@
 // - sub_82539538, the other picker's cursor step: the switch, as at sub_82521478; sub_8253A8D8, that picker's entry: one
 //   log line.
 // Outside a room one thing is left to do: with Alpha-152 applied at load the switch goes back to 1 (SyncSelectSwitch).
-// The lines "[doa4][RPO] select parity" (at most 32 a kind) carry digests that both copies of a room must share. Test
-// switch DOA4_ULP_PROBE=1, read once: outside rooms sub_82521478's hook logs the switch, the Tag bytes and cell 16.
+// The lines "[doa4][RPO] select parity" (at most 32 a kind) carry digests that both copies of a room must share. At
+// sub_82521478, route=kept = the arrays as found at this start-up (before=); a local build in the same call logs its own
+// route=local line. Test switch DOA4_ULP_PROBE=1, read once: outside rooms sub_82521478's hook logs the switch, the Tag
+// bytes and cell 16.
 //
 // sub_82408398(r3 = charId) returns r3 = "her costume count >= her maximum" (a leaf; direct callers sub_824082F0 Story-clear
 // unlock, sub_824C3238 award, sub_8249A710, sub_82408F60, sub_824C1E48, sub_824C5BD0). The maximum is the table's, which
@@ -586,10 +588,10 @@ REX_HOOK_RAW(sub_82525E80) {
   // OnPostLoadXexImage, before the game's first thread, so both peers say active (and neither raises its copy).
   static std::atomic<bool> first_fill{true};
   if (first_fill.exchange(false)) {
-    const bool retail_only = doa4::rpo::gate::RetailOnly();  // Task 21: a DOA ONLINE room cuts the copy instead
+    const bool retail_only = doa4::rpo::gate::RetailOnly();  // a DOA ONLINE room writes its fixed counts
     REXLOG_INFO("[doa4][SUITS] count copy: first fill, np::Active {}, stand-in {}, suits in the tables {}, retail only {}: {}",
                 doa4::np::Active(), CountCopyStandIn(), g_suit_counts_on.load(std::memory_order_acquire), retail_only,
-                retail_only ? "cuts the copy to the retail maxima"
+                retail_only ? "writes the room's fixed counts"
                 : g_suit_counts_on.load(std::memory_order_acquire) && CountCopyOffline() ? "raises the copy"
                                                                                     : "leaves the copy");
   }
