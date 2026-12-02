@@ -644,13 +644,17 @@ def netplay_version():
     return found[0] if len(found) == 1 else None
 
 
+GUARD_BLOCKS = {"test": "rpo test build", "release": "rpo release build", "doa2u": "doa2u fix 4 test-build options"}
+
+
 def cmake_guard_run(root, n, block, folder, *defs):
-    """CMakeLists.txt's rpo `block` build block ("test" or "release") in CMake's script mode, with
-    target_compile_definitions recorded. For "release" the script also sets DOA4_NETPLAY_VERSION to CMakeLists.txt's
-    value, as the lines above the block do (release plan Task 1, audit S2)."""
+    """A CMakeLists.txt build block (`block`: a GUARD_BLOCKS key: rpo "test" or "release", or "doa2u") in CMake's script
+    mode, with target_compile_definitions recorded. For "release" the script also sets DOA4_NETPLAY_VERSION to
+    CMakeLists.txt's value, as the lines above the block do (release plan Task 1, audit S2)."""
     text = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8").replace("\r\n", "\n")
-    m = re.search(rf"# ---- rpo {block} build \(begin\) ----\n(.*?)# ---- rpo {block} build \(end\) ----", text, re.S)
-    check(m is not None, f"CMakeLists.txt: the rpo {block} build block is there")
+    name = GUARD_BLOCKS[block]
+    m = re.search(rf"# ---- {re.escape(name)} \(begin\) ----\n(.*?)# ---- {re.escape(name)} \(end\) ----", text, re.S)
+    check(m is not None, f"CMakeLists.txt: the {name} block is there")
     version = netplay_version() if block == "release" else None
     check(block != "release" or version is not None, "CMakeLists.txt: one set(DOA4_NETPLAY_VERSION \"x.y.z\" ...) line")
     script = os.path.join(root, f"guard_{n}.cmake")
@@ -714,6 +718,64 @@ def test_rpo_release_cmake_guard(root):
         code, out = cmake_guard_run(root, 40 + i, "release", ok_dir, *defs)
         check(code == 0 and "RECORDED" not in out and "DOA4_RPO_RELEASE:" not in out,
               f"CMake guard: release block, {defs or 'unset'}: no define, no release line: exit {code}\n{out}")
+
+
+# ---- DOA2U fix 4 (plan P8, Task 6b): the test-build option DOA4_DOA2U_TEST_NP, off by default, never in a preset -----
+
+def test_doa2u_test_np_option(root):
+    import json
+    text = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8").replace("\r\n", "\n")
+    opts = re.findall(r'^\s*option\(\s*DOA4_DOA2U_TEST_NP\s+"[^"]*"\s+(\w+)\s*\)', text, re.M)
+    check(opts == ["OFF"], f"CMakeLists.txt: one option DOA4_DOA2U_TEST_NP, default OFF: {opts}")
+    presets = json.loads(read(os.path.join(REPO, "CMakePresets.json")).decode("utf-8"))
+    conf = {p["name"]: p for p in presets["configurePresets"]}
+    check(RPO_PRESET in conf and "win-amd64-release" in conf, f"CMakePresets.json: the presets are read: {sorted(conf)}")
+    # a preset that inherits a holder holds it too, so the direct holders are the whole answer
+    holders = sorted(n for n in conf if "DOA4_DOA2U_TEST_NP" in conf[n].get("cacheVariables", {}))
+    check(holders == [], f"CMakePresets.json: no configure preset sets DOA4_DOA2U_TEST_NP: {holders}")
+
+
+def test_doa2u_test_np_cmake_guard(root):
+    folder = "C:/w/out/build/win-amd64-release"  # the normal release folder: this option has no folder guard
+    code, out = cmake_guard_run(root, 30, "doa2u", folder, "DOA4_DOA2U_TEST_NP=ON")
+    check(code == 0 and "RECORDED tcd(dead_or_alive_4;PRIVATE;DOA4_DOA2U_TEST_NP)" in out,
+          f"CMake guard: DOA4_DOA2U_TEST_NP=ON with the dev tag: the define reaches dead_or_alive_4: exit {code}\n{out}")
+    code, out = cmake_guard_run(root, 31, "doa2u", folder, "DOA4_DOA2U_TEST_NP=ON", "DOA4_RELEASE_TAG=alpha-v0.3.9")
+    check(code not in (0, None) and "DOA4_DOA2U_TEST_NP" in out and "a release never" in out and "RECORDED" not in out,
+          f"CMake guard: DOA4_DOA2U_TEST_NP=ON with a release tag: refused, no define: exit {code}\n{out}")
+    for i, defs in enumerate(([], ["DOA4_DOA2U_TEST_NP=OFF"])):
+        code, out = cmake_guard_run(root, 32 + i, "doa2u", folder, *defs)
+        check(code == 0 and "RECORDED" not in out, f"CMake guard: DOA4_DOA2U_TEST_NP {defs or 'unset'}: no define: exit {code}\n{out}")
+
+
+# ---- DOA2U fix 4 (plan P7, Task 5): the test-build option DOA4_DOA2U_EYE_COUNTERS, off by default, never in a preset ---
+
+def test_doa2u_eye_counters_option(root):
+    import json
+    text = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8").replace("\r\n", "\n")
+    opts = re.findall(r'^\s*option\(\s*DOA4_DOA2U_EYE_COUNTERS\s+"[^"]*"\s+(\w+)\s*\)', text, re.M)
+    check(opts == ["OFF"], f"CMakeLists.txt: one option DOA4_DOA2U_EYE_COUNTERS, default OFF: {opts}")
+    presets = json.loads(read(os.path.join(REPO, "CMakePresets.json")).decode("utf-8"))
+    conf = {p["name"]: p for p in presets["configurePresets"]}
+    check(RPO_PRESET in conf and "win-amd64-release" in conf, f"CMakePresets.json: the presets are read: {sorted(conf)}")
+    # a preset that inherits a holder holds it too, so the direct holders are the whole answer
+    holders = sorted(n for n in conf if "DOA4_DOA2U_EYE_COUNTERS" in conf[n].get("cacheVariables", {}))
+    check(holders == [], f"CMakePresets.json: no configure preset sets DOA4_DOA2U_EYE_COUNTERS: {holders}")
+
+
+def test_doa2u_eye_counters_cmake_guard(root):
+    folder = "C:/w/out/build/win-amd64-release"  # the normal release folder: this option has no folder guard
+    code, out = cmake_guard_run(root, 40, "doa2u", folder, "DOA4_DOA2U_EYE_COUNTERS=ON")
+    check(code == 0 and "RECORDED tcd(dead_or_alive_4;PRIVATE;DOA4_DOA2U_EYE_COUNTERS)" in out,
+          f"CMake guard: DOA4_DOA2U_EYE_COUNTERS=ON with the dev tag: the define reaches dead_or_alive_4: exit {code}\n{out}")
+    code, out = cmake_guard_run(root, 41, "doa2u", folder, "DOA4_DOA2U_EYE_COUNTERS=ON", "DOA4_RELEASE_TAG=alpha-v0.3.9")
+    flat = " ".join(out.split())  # CMake wraps a FATAL_ERROR message; this one breaks between "release" and "never"
+    check(code not in (0, None) and "DOA4_DOA2U_EYE_COUNTERS" in flat and "a release never" in flat and "RECORDED" not in out,
+          f"CMake guard: DOA4_DOA2U_EYE_COUNTERS=ON with a release tag: refused, no define: exit {code}\n{out}")
+    for i, defs in enumerate(([], ["DOA4_DOA2U_EYE_COUNTERS=OFF"])):
+        code, out = cmake_guard_run(root, 42 + i, "doa2u", folder, *defs)
+        check(code == 0 and "RECORDED" not in out,
+              f"CMake guard: DOA4_DOA2U_EYE_COUNTERS {defs or 'unset'}: no define: exit {code}\n{out}")
 
 
 def test_np_build_rpo_test_verbs(root):

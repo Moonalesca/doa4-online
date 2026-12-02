@@ -102,6 +102,8 @@ set(DEADORALIVE4_SOURCES
     src/doa4_doa2u_copies.cpp
     src/doa4_doa2u_select.cpp
     src/doa4_doa2u_eyes.cpp
+    # DOA2U fix 4 (necks): the pure neck correction and draw window (Task 2); its hooks are in src/doa4_doa2u_hooks.cpp.
+    src/doa4_doa2u_neck.cpp
     # The DOA2U one-pick import's child-process runner (one-pick plan Task 3, doa4_doa2u_import_runner.cpp).
     src/doa4_doa2u_import_runner.cpp
     # Its disc extract and the swap at start (one-pick plan Task 4, doa4_doa2u_import_disc.cpp, doa4_doa2u_import_swap.cpp).
@@ -243,6 +245,37 @@ if(DOA4_RPO_RELEASE)
     target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_RPO_RELEASE DOA4_RPO_BUILD_ID="${DOA4_NETPLAY_VERSION}")
 endif()
 # ---- rpo release build (end) ----
+
+# ---- doa2u fix 4 test-build options (begin) ----
+# DOA2U fix 4: test-build options (never in a release): DOA4_DOA2U_TEST_NP and DOA4_DOA2U_EYE_COUNTERS, each default OFF,
+# game target only, refused with a release tag.
+# DOA4_DOA2U_TEST_NP (plan P8, Task 6b): a record or replay process with no session (DOA4_NP=record|replay) takes the
+# lobby costume route (the costume library and the DOA2U packages), and its recording's meta carries the DOA2U library's
+# key (doa2u=). Default OFF; game target only. A cache option stays in its build folder and nothing marks the exe, so
+# every configure of a fix-4 build passes -DDOA4_DOA2U_TEST_NP=ON or =OFF explicitly; refused with a release tag.
+option(DOA4_DOA2U_TEST_NP "DOA2U fix 4: record and replay take the lobby costume route (test builds only)" OFF)
+if(DOA4_DOA2U_TEST_NP)
+    if(NOT DOA4_RELEASE_TAG STREQUAL "dev")
+        message(FATAL_ERROR "DOA4_DOA2U_TEST_NP=ON with DOA4_RELEASE_TAG=${DOA4_RELEASE_TAG}: a release never "
+            "carries the DOA2U record/replay test build")
+    endif()
+    message(STATUS "DOA4_DOA2U_TEST_NP: test build (record/replay install DOA2U costumes)")
+    target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_DOA2U_TEST_NP)
+endif()
+# DOA4_DOA2U_EYE_COUNTERS (plan P7, Task 5; test builds only): the eye hook's counters ("DOA2U eye counters" lines) and
+# the owner log ("DOA2U eye owners" lines) in src/doa2u_runtime.cpp. Default OFF; game target only. A cache option stays
+# in its build folder and nothing marks the exe, so every configure of a fix-4 build passes -DDOA4_DOA2U_EYE_COUNTERS=ON
+# or =OFF explicitly; refused with a release tag.
+option(DOA4_DOA2U_EYE_COUNTERS "DOA2U fix 4: eye hook counters and the owner log (test builds only)" OFF)
+if(DOA4_DOA2U_EYE_COUNTERS)
+    if(NOT DOA4_RELEASE_TAG STREQUAL "dev")
+        message(FATAL_ERROR "DOA4_DOA2U_EYE_COUNTERS=ON with DOA4_RELEASE_TAG=${DOA4_RELEASE_TAG}: a release never "
+            "carries the DOA2U eye counters")
+    endif()
+    message(STATUS "DOA4_DOA2U_EYE_COUNTERS: test build (eye counters and owner log)")
+    target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_DOA2U_EYE_COUNTERS)
+endif()
+# ---- doa2u fix 4 test-build options (end) ----
 
 # Netplay: GekkoNet (BSD-2) for the lockstep input exchange, without its ASIO adapter (the port's transport
 # carries its packets), and miniupnpc (BSD-3) to open the host's port on the router. Both from the DOA2U

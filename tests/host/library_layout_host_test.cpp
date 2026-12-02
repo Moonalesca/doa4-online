@@ -1039,7 +1039,7 @@ static void TestDoa2uSourceBeforeSuits() {
 static File Fn(const char* name, uint32_t n) { return File{name, 64, Sha(n)}; }
 
 // Three doa2u outfits of character 3: A (body 0 and a `body default`, so one model named twice; the shared part pp), B
-// (its body has no package line; the shared part pp), C (all eight parser roles on one model).
+// (its body has no package line; the shared part pp), C (all nine parser roles on one model).
 static std::vector<lib::CheckedOutfit> PackageOutfits() {
   const lib::PartRef pp = PartRow("pp", 1010);
   const std::vector<std::pair<std::string, File>> a0 = {{"arm-roll", Fn("a0r.bin", 1)}, {"surface", Fn("a0s.bin", 2)}};
@@ -1047,7 +1047,7 @@ static std::vector<lib::CheckedOutfit> PackageOutfits() {
   const std::vector<std::pair<std::string, File>> all = {
       {"accessories", Fn("c_acc.bin", 4)}, {"arm-roll", Fn("c_arm.bin", 5)},  {"chains", Fn("c_ch.bin", 6)},
       {"eyes", Fn("c_eye.bin", 7)},        {"grids", Fn("c_gr.bin", 8)},      {"head-chains", Fn("c_hc.bin", 9)},
-      {"materials", Fn("c_mat.bin", 10)},  {"surface", Fn("c_sur.bin", 11)}};
+      {"materials", Fn("c_mat.bin", 10)},  {"neck", Fn("c_neck.bin", 14)},   {"surface", Fn("c_sur.bin", 11)}};
   return {WithPackages(HoldOutfit(3, "A", "doa2u", {Pair("a0", 1000), Pair("a0", 1000)}, {pp}, {false, true}), {a0, a0, part}),
           WithPackages(HoldOutfit(3, "B", "doa2u", {Pair("b0", 1020)}, {pp}), {{}, part}),
           WithPackages(HoldOutfit(3, "C", "doa2u", {Pair("c0", 1030)}, {NoneRow()}), {all})};
@@ -1079,13 +1079,14 @@ static void TestPackageList() {
   const std::string dir = "U:/ud/costumes/doa2u/";
   CHECK(p.files[0].surface.generic_string() == dir + "a0s.bin" && Opt(p.files[0].arm_roll) == dir + "a0r.bin");
   CHECK(Opt(p.files[0].chains) == "-" && Opt(p.files[0].head_chains) == "-" && Opt(p.files[0].grids) == "-" &&
-        Opt(p.files[0].accessories) == "-" && Opt(p.files[0].materials) == "-" && Opt(p.files[0].eyes) == "-");
+        Opt(p.files[0].accessories) == "-" && Opt(p.files[0].materials) == "-" && Opt(p.files[0].eyes) == "-" && Opt(p.files[0].neck) == "-");
   CHECK(p.files[1].surface.generic_string() == dir + "pps.bin" && p.files[2].surface.generic_string() == dir + "pps.bin");
   // Every parser role (doa4_library.cpp kRoles) to its field.
   const doa4::doa2u::PackageFiles& c = p.files[3];
   CHECK(c.surface.generic_string() == dir + "c_sur.bin" && Opt(c.arm_roll) == dir + "c_arm.bin" &&
         Opt(c.chains) == dir + "c_ch.bin" && Opt(c.head_chains) == dir + "c_hc.bin" && Opt(c.grids) == dir + "c_gr.bin" &&
-        Opt(c.accessories) == dir + "c_acc.bin" && Opt(c.materials) == dir + "c_mat.bin" && Opt(c.eyes) == dir + "c_eye.bin");
+        Opt(c.accessories) == dir + "c_acc.bin" && Opt(c.materials) == dir + "c_mat.bin" && Opt(c.eyes) == dir + "c_eye.bin" &&
+        Opt(c.neck) == dir + "c_neck.bin");
   // A key the split check refused gives no entry; the others stay.
   const Layout::PackageList s = l.Packages(user, rows, {{"doa2u/A", "split"}}, true, true);
   CHECK(Joined(s.keys) == "[doa2u/B][doa2u/C]");

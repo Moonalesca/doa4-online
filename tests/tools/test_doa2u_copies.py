@@ -12,16 +12,17 @@ src/doa4_doa2u_hooks.cpp holds the 14 REX_HOOK_RAW wrappers (7 entry/exit wrappe
 call the copies). Each one's statements are pinned; the first is the inert guard (no package loaded: the generated body
 runs and nothing else). sub_82338668's also holds fix 2b's per-model swap lock for its copy (LOCKED and LOCKED_AFTER below). Each
 target is hooked once in src/. The same file also holds Task 7's three select-screen hooks (sub_82525200, sub_82525848,
-sub_82526B78), Task 8's two reset hooks (sub_825249A0, sub_82524D78), Task 9's eye writer exit (sub_8241D7F0) and fix
-2b's swap lock wrapper of sub_823391D0 (DOA4 Online's own); not the patch's, not pinned here:
-tests/host/doa2u_select_host_test.cpp tests the select decisions, tests/host/doa2u_runtime_host_test.cpp drives the eye
-and swap lock wrappers.
+sub_82526B78), Task 8's two reset hooks (sub_825249A0, sub_82524D78), Task 9's eye writer exit (sub_8241D7F0), fix
+2b's swap lock wrapper of sub_823391D0 and DOA2U fix 4's draw window (sub_82354DB0, sub_824F4878) (DOA4 Online's own);
+not the patch's, not pinned here: tests/host/doa2u_select_host_test.cpp tests the select decisions,
+tests/host/doa2u_runtime_host_test.cpp drives the eye, swap lock and draw window wrappers.
 
 The start-up call (ruling Q6.4a, DOA2U Task 6; it replaced Q1.6): doa2u::InstallPackages is called in one place in src,
 doa2u::InstallAtStartUp in doa2u_runtime.cpp (which sets the capture folder first); that is called once in src, as a
 top-level statement of the app's InstallLobbyCostumes (not nested in a condition), and InstallLobbyCostumes is called once,
 inside the lobby-process block of InstallSuitsAndColours (the gate of the costume library's Apply), never in a match
-process (an online session, a record run, a replay). Task 6b (6a review M1) tightened it with four rules: the call's
+process (an online session, a record run, a replay) except a DOA4_DOA2U_TEST_NP record/replay process (test builds
+only). Task 6b (6a review M1) tightened it with four rules: the call's
 statement is one of two allowed shapes (a declaration initialised by the call, or the call alone); InstallLobbyCostumes
 has no return of its own before the call (a lambda's return does not count); InstallPackages is matched by identifier
 (any qualification, comments cut), one call outside its definition and declaration; and the call sits after the
@@ -225,7 +226,7 @@ def block(lines, open_index):
     raise LookupError("unclosed block")
 
 
-LOBBY_IF = "if (kind_ == doa4::colour_costumes::ProcessKind::kLobby) {"
+LOBBY_IF = "if (doa4::colour_costumes::LobbyCostumeRoute(kind_, session, np_mode_, kDoa2uTestNp)) {"
 RUNTIME = os.path.join(SRC, "doa2u_runtime.cpp")
 RUNTIME_H = os.path.join(SRC, "doa2u_runtime.h")
 INSTALL_ID = re.compile(r"\bInstallPackages\s*\(")  # by identifier: InstallPackages(, doa2u::.., d2::.. alike

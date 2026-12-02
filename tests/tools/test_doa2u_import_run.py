@@ -108,14 +108,17 @@ def pivot_xbe(rows):
     """A one-section synthetic xbe holding eye pivot rows for `rows` = {character: (p17, p21)}: the layout of the
     Task 12b fixture (test_doa2u_importer.py, test_eyes_file_bytes: base 0x10000, section va 0x690000 at file 0x1000,
     pointer at 0x6978e0 + character * 4, rows at dim + bone * 16). A character without a pointer reads address 0x110:
-    xbe_pivots refuses it ("no section holds")."""
+    xbe_pivots refuses it ("no section holds"). A value may carry a third row, (p17, p21, p1): row 1, the neck row
+    split.xbe_neck reads (fix 4); without it row 1 is all zero."""
     raw = bytearray(0x11000)
     struct.pack_into("<I", raw, 0x104, 0x10000)
     struct.pack_into("<II", raw, 0x11C, 1, 0x10200)
     struct.pack_into("<5I", raw, 0x200, 0, 0x690000, 0x10000, 0x1000, 0x10000)
-    for i, (c, (p17, p21)) in enumerate(sorted(rows.items())):
+    for i, (c, value) in enumerate(sorted(rows.items())):
+        p17, p21, p1 = (tuple(value) + ((0.0, 0.0, 0.0),))[:3]
         dim = 0x696800 + 0x200 * i
         struct.pack_into("<I", raw, 0x1000 + 0x78e0 + c * 4, dim)
+        struct.pack_into("<3f", raw, 0x1000 + dim - 0x690000 + 1 * 16, *p1)
         struct.pack_into("<3f", raw, 0x1000 + dim - 0x690000 + 17 * 16, *p17)
         struct.pack_into("<3f", raw, 0x1000 + dim - 0x690000 + 21 * 16, *p21)
     return bytes(raw)
@@ -858,6 +861,19 @@ class FaultTests(RunCase):
         self.assertEqual(tree(self.ud), before)
         self.assertEqual(fake.calls, [])
 
+    def test_refusal_before_step_5_reports_no_neck(self):
+        """R3: an import refused before step 5 (here the rename round trip, step 4) still writes its refusal report,
+        and it carries no_neck beside no_eyes, both empty."""
+        self.first_run()
+        patch, hits = self.seam(lambda k, s, d: k == "rename" and s == self.C and
+                                os.path.basename(d).startswith("doa2u.rename-check-"))
+        with patch:
+            text = self.refused(FakeConvert(salt="run2"), clock=T2)
+        self.assertEqual(len(hits), 1)
+        rep = self.fail_report(S2)
+        self.assertEqual((rep["result"], rep["refusal"]), ("refused", text))
+        self.assertEqual((rep.get("no_eyes"), rep.get("no_neck")), ({}, {}))
+
     def test_round_trip_way_back_fails_says_where(self):
         self.first_run()
         old_c = tree(self.C)
@@ -971,6 +987,87 @@ class RouteTests(RunCase):
         self.assertEqual({c["route"]: c["assets"] for c in fake.calls}, {"editor": ["jan01"], "pivot": []})
         self.assertEqual(sorted(report["no_eyes"]), [2])
         self.assertEqual(report["library"]["outfits"], 1)
+
+    NECK2, NECK8 = (0.03125, 0.25, -0.0625), (-0.015625, 0.375, 0.046875)   # synthetic row 1s (fix 4)
+
+    @staticmethod
+    def role_names(package):
+        return {role: f.name for role, f in package.roles}
+
+    def test_import_writes_neck_files(self):
+        """R8: Leon (8, plan_character) and Jann Lee (2, plan_whole), each with its own row 1: the library holds
+        leo-neck.bin and jan-neck.bin, each split.neck_file of that row, named by every body package of theirs and by
+        no part's; Tina (1) and Kasumi (5) have recipes and no neck role; Bass (9) has a pointer and an all-zero row 1
+        (valid); Gen Fu (6) has no pointer: no_neck."""
+        table, fake = self.worlds()
+        put(self.xbe, pivot_xbe({2: ti.LEON_PIVOTS + (self.NECK2,), 8: ti.LEON_PIVOTS + (self.NECK8,),
+                                 9: ((0.75, 0.0, 0.0), (0.0, 0.0, 0.0))}))
+        with mock.patch.object(split, "load_table", return_value=table), \
+                mock.patch.object(split, "load_marks", return_value={}):
+            report = self.run_import(fake)
+        r = manifest2.parse(read(os.path.join(self.C, "manifest.txt")))
+        self.assertTrue(r.ok, r.error)
+        for prefix, c, row in (("leo", 8, self.NECK8), ("jan", 2, self.NECK2), ("bas", 9, (0.0, 0.0, 0.0))):
+            self.assertEqual(read(os.path.join(self.C, "%s-neck.bin" % prefix)), split.neck_file(c, row))
+            mine = [o for o in r.outfits if o.label.startswith(prefix)]
+            self.assertTrue(mine, prefix)
+            for o in mine:   # Outfit.packages: each body's, then each part row's (manifest2.Outfit)
+                self.assertEqual([self.role_names(p).get("neck") for p in o.packages[:len(o.bodies)]],
+                                 ["%s-neck.bin" % prefix] * len(o.bodies), o.label)
+        leo_parts = [p for p in r.parts if p.files.tpr.name.startswith("leo")]
+        self.assertTrue(leo_parts)
+        for p in leo_parts:
+            self.assertNotIn("neck", self.role_names(p.package), p.id)
+        others = [o for o in r.outfits if o.label[:3] in ("tin", "kas")]
+        self.assertEqual(sorted({o.label[:3] for o in others}), ["kas", "tin"])
+        for o in others:
+            self.assertFalse([p for p in o.packages if "neck" in self.role_names(p)], o.label)
+        self.assertEqual(sorted(n for n in os.listdir(self.C) if "neck" in n), ["bas-neck.bin", "jan-neck.bin",
+                                                                               "leo-neck.bin"])
+        self.assertEqual(report["no_neck"], {6: "ValueError: xbe: no section holds 0x10"})
+
+    def test_neck_refused_row_reported(self):
+        """R7: a refused row ((a) no pointer: the xbe read refuses; (b) row 1 x = 0.75: neck_file refuses) writes no
+        neck file and no plan note; the report's no_neck and one say line name it; the outfits are as with a good row."""
+        self.recipes = [ti.recipe("jan01", 2, "jan00")]
+        runs = {}
+        for key, rows in (("good", {2: ti.LEON_PIVOTS + (self.NECK2,)}), ("a", {}),
+                          ("b", {2: ti.LEON_PIVOTS + ((0.75, 0.0, 0.0),)})):
+            self.ud = os.path.join(self.tmp, "ud-" + key)
+            os.makedirs(self.ud)
+            self.cache = os.path.join(self.tmp, "cache-" + key)
+            self.out = io.StringIO()
+            put(self.xbe, pivot_xbe(rows))
+            runs[key] = (self.run_import(FakeConvert()), self.out.getvalue().splitlines(), self.C)
+        good, lines, c = runs["good"]
+        self.assertEqual(read(os.path.join(c, "jan-neck.bin")), split.neck_file(2, self.NECK2))
+        self.assertEqual(good["no_neck"], {})
+        self.assertFalse([ln for ln in lines if "neck" in ln])
+        for key, why in (("a", "ValueError: xbe: no section holds 0x10"),
+                         ("b", "ValueError: neck: x = 0.75 is outside -0.5..0.5")):
+            report, lines, c = runs[key]
+            self.assertEqual(report["plan_failures"], [], key)
+            self.assertEqual(report["library"]["per_character"][2]["outfits"],
+                             good["library"]["per_character"][2]["outfits"], key)
+            self.assertFalse([n for n in os.listdir(c) if "neck" in n], key)
+            self.assertEqual(report["no_neck"], {2: why}, key)
+            self.assertEqual([ln for ln in lines if "neck" in ln],
+                             ["character 2: no neck file (%s): its head is drawn at DOA4's height" % why], key)
+            self.assertFalse([e for e in report["plans"][2]["report"] if e["grain"] == "neck"], key)
+
+    def test_neck_without_eyes_at_import(self):
+        """The tuple patched to Tina (1, not a pivot character): step 5 reads her row 1 (the neck loop reads
+        NECK_CHARACTERS, not PIVOT_CHARACTERS); her body package names tin-neck.bin and no eyes file."""
+        self.assertNotIn(1, split.PIVOT_CHARACTERS)
+        put(self.xbe, pivot_xbe({1: ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), self.NECK2)}))
+        with mock.patch.object(split, "NECK_CHARACTERS", (1,)):
+            report = self.run_import(FakeConvert())
+        self.assertEqual((report["no_eyes"], report["no_neck"]), ({}, {}))
+        self.assertEqual(read(os.path.join(self.C, "tin-neck.bin")), split.neck_file(1, self.NECK2))
+        r = manifest2.parse(read(os.path.join(self.C, "manifest.txt")))
+        self.assertTrue(r.ok, r.error)
+        tin = next(o for o in r.outfits if o.label == "tin01")
+        self.assertEqual([sorted(self.role_names(p)) for p in tin.packages[:len(tin.bodies)]], [["neck", "surface"]])
 
     def test_cache_default_and_siblings(self):
         fake = FakeConvert()
@@ -1310,6 +1407,28 @@ class RolesEqualBody0Tests(unittest.TestCase):
         paths = [p for pkg in d.plan["packages"] for p in [pkg["tpr"]] + list(pkg["roles"].values())]
         self.assertEqual(len(paths), len(set(paths)))
 
+    def test_roles_equal_body0_neck(self):
+        """R12: _orphan_roles is generic over role names: an orphan whose neck file (its own path) is byte-equal to
+        body 0's -> true; one whose neck file differs by one byte (surface files equal) -> false."""
+        surf = blob("surface shared")
+        neck = split.neck_file(5, (0.0, 0.25, 0.0))
+        flipped = bytearray(neck)
+        flipped[-1] ^= 1
+        d = lt.Builder(self.tmp, 5, "neck")
+        nk = d.neck(neck)
+        b1 = d.body("kas01", tpr=blob("tpr one"), roles={"surface": surf}, neck=nk)
+        d.outfit(1, [b1, lt.Builder.default("kas02")])
+        b3 = d.body("kas03", tpr=blob("tpr three"), roles={"surface": surf}, neck=nk)
+        d.outfit(3, [b3, lt.Builder.default("kas04")])
+        equal = d.conversion("kas02", "editor", tpr=blob("tpr one"), roles={"surface": surf, "neck": neck})
+        differs = d.conversion("kas04", "editor", tpr=blob("tpr three"), roles={"surface": surf, "neck": bytes(flipped)})
+        report = library.build([d.save()], os.path.join(self.tmp, "lib"))
+        self.assertEqual(report["packages_not_written"], [equal, differs])
+        self.assertEqual(report["packages_not_written_roles"], {
+            equal: {"body0_tpr": b1["tpr"], "roles_equal_body0": True},
+            differs: {"body0_tpr": b3["tpr"], "roles_equal_body0": False}})
+        self.assertEqual(read(os.path.join(self.tmp, "lib", "kas-neck.bin")), neck)
+
 
 # ------------------------------------------------------------- one-pick import Task 1: --from-game, @ lines (spec 4.3)
 from tools.doa2u_importer import templates  # noqa: E402
@@ -1320,7 +1439,7 @@ CODES = r"(wrong-doa2u|doa4-files-differ|no-space|no-write|read-error|locked|oth
 GRAMMAR = [re.compile(p) for p in (r"@phase (checking|templates|converting|planning|writing|ready)\Z",
                                     r"@progress (\d+) (\d+)\Z", r"@result (ready|failed) (\S.*)\Z",
                                     r"@refused " + CODES + r" (\S.*)\Z")]
-VERSIONS = b'{"conversion_version": 1, "library_version": 4}\n'   # fix 3 Task 6: the solid-material pins
+VERSIONS = b'{"conversion_version": 1, "library_version": 5}\n'   # fix 4 Task 1: the neck role files
 
 
 def at_lines(text):
@@ -1426,10 +1545,10 @@ class FromGameTests(FromGameCase):
 
     def test_from_game_writes_versions(self):
         with open(os.path.join(ROOT, "tools", "doa2u_importer", "data", "version.json"), encoding="utf-8") as f:
-            self.assertEqual(json.load(f), {"conversion_version": 1, "library_version": 4})
+            self.assertEqual(json.load(f), {"conversion_version": 1, "library_version": 5})
         report = self.run_fg()
         self.assertEqual(read(os.path.join(self.N, "doa2u-import.json")), VERSIONS)
-        self.assertEqual(report["versions"], {"conversion_version": 1, "library_version": 4})
+        self.assertEqual(report["versions"], {"conversion_version": 1, "library_version": 5})
         # B2: the versions file is written BEFORE M: a failed versions write leaves no M (the next start installs
         # nothing), and refuses no-write
         shutil.rmtree(self.ud)

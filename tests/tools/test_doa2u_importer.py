@@ -2162,9 +2162,11 @@ class PlanWorld:
             if group is not None:
                 self.add(asset, 60, cos=i + 1, route="editor", cat=data, knock=knock, verdict="LEON")
 
-    def plan(self, marks=None, pivots=None, layer_cuts=None):
-        """layer_cuts: passed only when given, so every older call is the call it always was."""
+    def plan(self, marks=None, pivots=None, layer_cuts=None, neck_row=None):
+        """layer_cuts, neck_row: passed only when given, so every older call is the call it always was."""
         kw = {} if layer_cuts is None else {"layer_cuts": layer_cuts}
+        if neck_row is not None:
+            kw["neck_row"] = neck_row
         return split.plan_character(self.table, self.c, self.recipes, marks or {}, pivots=pivots,
                                     out_dir=os.path.join(self.tmp, "out"), **kw)
 
@@ -2781,6 +2783,134 @@ class PlanWholeTests(TempCase):
             with self.assertRaisesRegex(ValueError, r"\Acharacter %d is in data/head_sets.json: plan it with "
                                                     r"plan_character\Z" % c):
                 split.plan_whole(c, rec, out_dir=os.path.join(self.tmp, "o%d" % c))
+
+
+# ------------------------------------------------------------------------------------ fix 4 Task 1: neck role (D2NECK1)
+NECK_ROW8 = (-0.03125, 0.25, 0.0625)   # synthetic row 1 (binary fractions, exact in float32); no character's real row
+
+
+class NeckTests(TempCase):
+    def test_neck_characters_pinned(self):
+        # LEDGER LK56 (fix 4 Task 0, measured): the characters whose DOA2U row 1 differs from DOA4's by more than
+        # 0.001 m: Zack, Jann Lee, Ein, Ryu, Gen Fu, Leon, Bass, Bayman (split.py's numbering).
+        self.assertEqual(split.NECK_CHARACTERS, (0, 2, 3, 4, 6, 8, 9, 24))
+
+    def test_neck_file_layout(self):
+        row = (0.01, 0.27, -0.02)
+        data = split.neck_file(2, row)
+        self.assertEqual(data, b"D2NECK1" + bytes([2]) + struct.pack("<3f", *row))
+        self.assertEqual(len(data), 20)
+        self.assertEqual(data[:7], split.NECK_MAGIC)
+        self.assertEqual(split.NECK_MAGIC, b"D2NECK1")
+        # an independent pin: 0.5 = 3f000000, -0.25 = be800000, 0.125 = 3e000000 (float32 LE); character 24 = 0x18
+        self.assertEqual(split.neck_file(24, (0.5, -0.25, 0.125)).hex(),
+                         "44324e45434b31" "18" "0000003f" "000080be" "0000003e")
+        self.assertEqual(split.neck_file(0, (-0.5, 0.5, 0))[7:], b"\x00" + struct.pack("<3f", -0.5, 0.5, 0.0))
+
+    def test_neck_file_refusals(self):
+        z = (0.0, 0.0, 0.0)
+        for args, why in (((25, z), r"\Aneck: character 25 is outside 0\.\.24\Z"),
+                          ((-1, z), r"\Aneck: character -1 is outside 0\.\.24\Z"),
+                          ((True, z), r"\Aneck: character True is outside 0\.\.24\Z"),
+                          ((8, (float("nan"), 0.0, 0.0)), r"\Aneck: x = nan is not finite\Z"),
+                          ((8, (0.0, float("inf"), 0.0)), r"\Aneck: y = inf is not finite\Z"),
+                          ((8, (0.0, 0.5000001, 0.0)), r"\Aneck: y = 0\.5000001 is outside -0\.5\.\.0\.5\Z"),
+                          ((8, (0.0, 0.0, -0.6)), r"\Aneck: z = -0\.6 is outside -0\.5\.\.0\.5\Z"),
+                          ((8, (1e300, 0.0, 0.0)), r"\Aneck: x = 1e\+300 is outside -0\.5\.\.0\.5\Z"),   # past float32
+                          ((8, (0.0, 0.0)), r"\Aneck: the row needs three values, got 2\Z"),
+                          ((8, (0.0,) * 4), r"\Aneck: the row needs three values, got 4\Z")):
+            with self.assertRaisesRegex(ValueError, why):
+                split.neck_file(*args)
+
+    def test_xbe_neck_reads_row_1(self):
+        # the xbe_pivots fixture (test_eyes_file_bytes): pointer at 0x6978e0 + character * 4, row r at dim + r * 16
+        raw = bytearray(0x11000)
+        struct.pack_into("<I", raw, 0x104, 0x10000)
+        struct.pack_into("<II", raw, 0x11C, 1, 0x10200)
+        struct.pack_into("<5I", raw, 0x200, 0, 0x690000, 0x10000, 0x1000, 0x10000)
+        struct.pack_into("<I", raw, 0x1000 + 0x78e0 + 8 * 4, 0x696800)
+        rows = {0: (0.0078125, 0.015625, 0.03125), 1: NECK_ROW8, 2: (0.125, -0.125, 0.375), 17: LEON_PIVOTS[0],
+                21: LEON_PIVOTS[1]}
+        self.assertEqual(len(set(rows.values())), 5)   # all distinct: a row-0, row-2 or row-17 read fails
+        for r, v in rows.items():
+            struct.pack_into("<3f", raw, 0x1000 + 0x6800 + r * 16, *v)
+        self.assertEqual(split.xbe_neck(bytes(raw), 8), NECK_ROW8)
+        self.assertEqual(split.xbe_pivots(bytes(raw), 8), (LEON_PIVOTS[0], LEON_PIVOTS[1]))   # one address mapping
+        with self.assertRaisesRegex(ValueError, r"\Axbe: no section holds 0x10\Z"):   # no pointer: dim 0, row 1 at 0x10
+            split.xbe_neck(bytes(raw), 2)
+
+    def test_neck_role_on_bodies(self):
+        # plan_character: Leon (8); bodies on the pivot route, glasses parts on the editor route (part-only packages)
+        w = PlanWorld(os.path.join(self.tmp, "w8"), 8)
+        w.leon()
+        plan0, blobs0 = w.plan(pivots=LEON_PIVOTS)                 # the default: no row, no neck
+        plan, blobs = w.plan(pivots=LEON_PIVOTS, neck_row=NECK_ROW8)
+        neck = os.path.join(self.tmp, "w8", "out", "neck-8.bin")
+        self.assertEqual(blobs[neck], split.neck_file(8, NECK_ROW8))
+        body_tprs = {b["tpr"] for o in plan["outfits"] for b in o["bodies"] if b["tpr"]}
+        part_only = {p["tpr"] for p in plan["parts"]} - body_tprs
+        self.assertTrue(body_tprs and part_only)                   # the fixture has both kinds of package
+        self.assertEqual(sorted(p["tpr"] for p in plan["packages"]), sorted(body_tprs | part_only))
+        for p in plan["packages"]:
+            self.assertEqual(p["roles"].get("neck"), neck if p["tpr"] in body_tprs else None, p["tpr"])
+        self.assertFalse([b for o in plan["outfits"] for b in o["bodies"] if "neck" in b])   # R11: roles only
+        self.assertEqual((plan["outfits"], plan["parts"], plan["report"]),
+                         (plan0["outfits"], plan0["parts"], plan0["report"]))
+        self.assertFalse([p for p in plan0["packages"] if "neck" in p["roles"]])
+        self.assertEqual(sorted(blobs), sorted(list(blobs0) + [neck]))
+        # plan_whole: Gen Fu (6), as test_plan_whole_routes_and_order plans him
+        o6 = os.path.join(self.tmp, "o6")
+        rec = PlanWholeTests.recipes(self, [("gen04", 5), ("gen00", 1)], "pivot", "c6")
+        plan, blobs = split.plan_whole(6, rec, LEON_PIVOTS, neck_row=NECK_ROW8, out_dir=o6)
+        neck = os.path.join(o6, "neck-6.bin")
+        self.assertEqual(blobs[neck], split.neck_file(6, NECK_ROW8))
+        self.assertEqual([p["roles"].get("neck") for p in plan["packages"]], [neck, neck])
+        self.assertEqual(plan["report"], [])
+        # characters outside the tuple given a row: no neck role, no neck file
+        rec = PlanWholeTests.recipes(self, [("hit00", 1)], "editor", "c13")
+        w5 = PlanWorld(os.path.join(self.tmp, "w5"), 5)
+        w5.standard()
+        for plan, blobs in (split.plan_whole(13, rec, neck_row=NECK_ROW8, out_dir=os.path.join(self.tmp, "o13")),
+                            w5.plan(neck_row=NECK_ROW8)):
+            self.assertTrue(plan["packages"])
+            self.assertFalse([p for p in plan["packages"] if "neck" in p["roles"]], plan["character"])
+            self.assertFalse([n for n in blobs if "neck" in os.path.basename(n)], plan["character"])
+
+    def test_planner_refused_neck_row_noted(self):
+        """R7: a row neck_file refuses gives one `neck` note, no file, no role, and the plan as without a row."""
+        w = PlanWorld(os.path.join(self.tmp, "w8"), 8)
+        w.leon()
+        plan0, blobs0 = w.plan(pivots=LEON_PIVOTS)
+        plan, blobs = w.plan(pivots=LEON_PIVOTS, neck_row=(0.75, 0.0, 0.0))
+        self.assertEqual([r for r in plan["report"] if r["grain"] == "neck"], [
+            {"outfit": None, "recipe": None, "grain": "neck",
+             "reason": "neck: x = 0.75 is outside -0.5..0.5; no neck file: its head is drawn at DOA4's height"}])
+        self.assertEqual([r for r in plan["report"] if r["grain"] != "neck"], plan0["report"])
+        self.assertEqual((plan["outfits"], plan["parts"], plan["packages"]),
+                         (plan0["outfits"], plan0["parts"], plan0["packages"]))
+        self.assertEqual(sorted(blobs), sorted(blobs0))
+
+    def test_neck_without_eyes(self):
+        """Every real neck character is also a pivot character, so the tuple is patched to Tina (1, editor route, no
+        eyes): her body packages get neck and nothing gets eyes; the package her h0 part shares with COS 1's body (one
+        tpr) carries neck; part-only packages do not."""
+        self.assertNotIn(1, split.PIVOT_CHARACTERS)
+        w = PlanWorld(os.path.join(self.tmp, "w1"), 1)
+        w.standard()
+        with mock.patch.object(split, "NECK_CHARACTERS", (1,)):
+            plan, blobs = w.plan(neck_row=NECK_ROW8)
+        neck = os.path.join(self.tmp, "w1", "out", "neck-1.bin")
+        self.assertEqual(blobs[neck], split.neck_file(1, NECK_ROW8))
+        self.assertFalse([n for n in blobs if os.path.basename(n).startswith("eyes")])
+        self.assertFalse([p for p in plan["packages"] if "eyes" in p["roles"]])
+        body_tprs = {b["tpr"] for o in plan["outfits"] for b in o["bodies"] if b["tpr"]}
+        h0 = next(p for p in plan["parts"] if p["id"] == "h0")
+        self.assertIn(h0["tpr"], body_tprs)                         # the fixture's shared package
+        self.assertTrue({p["tpr"] for p in plan["parts"]} - body_tprs)
+        for p in plan["packages"]:
+            self.assertEqual(p["roles"].get("neck"), neck if p["tpr"] in body_tprs else None, p["tpr"])
+        plan, blobs = w.plan(neck_row=NECK_ROW8)                    # control: 1 is outside the real tuple
+        self.assertFalse([p for p in plan["packages"] if "neck" in p["roles"]])
 
 
 # ------------------------------------------------------------------------------------------ fix 2 Task 3: layer cuts
@@ -4028,7 +4158,7 @@ class LayerCensusTests(TempCase):
     # final review F2: the shipped table is tied to the library_version it shipped with. An installed library is
     # re-made only when library_version moves, so a regenerated table without a bump would leave old libraries with
     # the old cuts. The sha256 is over the file's bytes with CR bytes removed (an autocrlf checkout = the LF blob).
-    LAYER_CUTS_PIN = ("ade52acede584d6998783330ad89238823401df4706d9f3325ccb4487af1bb71", 4)   # fix 3 Task 6
+    LAYER_CUTS_PIN = ("ade52acede584d6998783330ad89238823401df4706d9f3325ccb4487af1bb71", 5)   # fix 4 Task 1 (neck)
 
     def test_shipped_table_pinned_to_library_version(self):
         with open(os.path.join(PACKAGE_DIR, "data", "layer_cuts.json"), "rb") as f:

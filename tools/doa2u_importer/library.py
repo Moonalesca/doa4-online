@@ -146,8 +146,10 @@ def _layout(plans, row_names, row_source):
             if "eyes" in roles and _norm(tpr) in part_tprs:
                 raise ImportRefused(pp, "part %s: its package carries an eyes role (deferred M4 of Task 12b)"
                                     % part_tprs[_norm(tpr)])
+            # eyes and neck (fix 4) are one file per character, shared by its bodies: <prefix>-<role>.bin. A part's
+            # package may carry neck (P2: it moves bone 1 whoever holds it); only eyes is refused on parts above.
             for role, path in sorted(roles.items()):
-                role_files.add(name(path, "%s-eyes.bin" % prefixes[0] if role == "eyes" else
+                role_files.add(name(path, "%s-%s.bin" % (prefixes[0], role) if role in ("eyes", "neck") else
                                     "%s-%s.bin" % (stem, role)))
     return dict(names=names, sources=sources, records=records, owner=owner, role_files=role_files, rows=rows,
                 orphans=orphans)

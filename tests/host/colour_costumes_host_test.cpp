@@ -5,7 +5,7 @@
 //   DOA4_TEST_IMAGE (doa4_test_image.h): the real file table and costume records for the slot table's file numbers;
 //   DOA4_SUITS_GAME_DIR=<the DOA4 folder> (read-only): with the image, the real stand-ins and avt.afs entries;
 //   DOA4_COLOURS_DIR=<the private colour folder> (read-only): with the image and the game folder, the approved files load.
-// Also src/doa4_colour_make.cpp (making the missing files at a lobby start): KindOf, ShouldMake, MakeDefs, MakeTempTag
+// Also src/doa4_colour_make.cpp (making the missing files at a lobby start): KindOf, LobbyCostumeRoute, ShouldMake, MakeDefs, MakeTempTag
 // and MakeMissing against the same synthetic folders with a test generator; each of those tests prints "-- <its name>"
 // when it starts. With the image, the source files of colourgen::kSources are looked up in its file table. And the
 // decisions the app's wiring reads (same header): RowsOn, MustRefuse, FreeBytesFrom, IsPassingNote, RefusalMessage.
@@ -1658,6 +1658,26 @@ static void TestKindOf() {
   CHECK(KindOf(true, "x") == ProcessKind::kMatch);
 }
 
+// DOA2U fix 4 plan P8 (Task 6b): the costume route of InstallSuitsAndColours. The lobby route for a lobby process, and,
+// with the test-build switch (DOA4_DOA2U_TEST_NP: test_np), for a process with no session whose DOA4_NP is exactly
+// "record" or "replay"; every other process takes the match route. Each check names its inputs (kind, session, np_mode,
+// test_np). Excludes: the session term dropped (the session row), test_np ignored (the rows with test_np false), any
+// non-empty or case-folded np_mode accepted ("Record", "recording"), the np_mode term dropped (the empty np_mode row).
+static void TestLobbyCostumeRoute() {
+  std::printf("-- TestLobbyCostumeRoute\n");
+  CHECK(LobbyCostumeRoute(ProcessKind::kLobby, false, "", false) == true);
+  CHECK(LobbyCostumeRoute(ProcessKind::kLobby, false, "", true) == true);
+  CHECK(LobbyCostumeRoute(ProcessKind::kMatch, false, "record", false) == false);
+  CHECK(LobbyCostumeRoute(ProcessKind::kMatch, false, "replay", false) == false);
+  CHECK(LobbyCostumeRoute(ProcessKind::kMatch, false, "record", true) == true);
+  CHECK(LobbyCostumeRoute(ProcessKind::kMatch, false, "replay", true) == true);
+  CHECK(LobbyCostumeRoute(ProcessKind::kMatch, true, "", true) == false);
+  CHECK(LobbyCostumeRoute(ProcessKind::kMatch, true, "record", true) == false);
+  CHECK(LobbyCostumeRoute(ProcessKind::kMatch, false, "Record", true) == false);
+  CHECK(LobbyCostumeRoute(ProcessKind::kMatch, false, "recording", true) == false);
+  CHECK(LobbyCostumeRoute(ProcessKind::kMatch, false, "", true) == false);
+}
+
 static void TestShouldMake() {
   std::printf("-- TestShouldMake\n");
   CHECK(ShouldMake(ProcessKind::kLobby, false, false) == true);
@@ -3105,6 +3125,7 @@ int main() {
   TestColourFolder();
   TestStandInWrongSizeNotUsable();
   TestKindOf();
+  TestLobbyCostumeRoute();
   TestShouldMake();
   TestRowsOn();
   TestVanillaLeavesRowsOut();

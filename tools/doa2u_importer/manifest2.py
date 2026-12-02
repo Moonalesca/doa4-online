@@ -29,7 +29,8 @@ CHARACTERS = 25
 MANIFEST_LIMIT = 1 << 20
 UINT64_MAX = (1 << 64) - 1
 
-ROLES = ("surface", "arm-roll", "chains", "head-chains", "grids", "accessories", "materials", "eyes")  # kRoles :187-188
+ROLES = ("surface", "arm-roll", "chains", "head-chains", "grids", "accessories", "materials", "eyes",
+         "neck")  # kRoles :187-188 (neck last: DOA2U fix 4)
 
 KIND_PART, KIND_NONE, KIND_RETAIL = "part", "none", "retail"
 FORMAT1_TEXT = "format 1 is not checked here"

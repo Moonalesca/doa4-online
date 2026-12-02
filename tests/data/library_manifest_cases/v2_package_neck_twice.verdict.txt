@@ -1,0 +1,3 @@
+result=skipped
+skip_line=8
+error=line 8: package role 'neck' named twice
