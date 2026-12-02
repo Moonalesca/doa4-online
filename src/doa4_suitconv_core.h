@@ -307,7 +307,11 @@ struct BuiltObjects {
   std::vector<std::optional<Object>> objects;
   PyDict<int64_t, Vec3> bind4;
 };
-BuiltObjects BuildObjects(Context& ctx, const std::vector<Part*>& parts, const std::vector<tpr::Node>& nodes);
+// holder_palette_ref: rule E1 (--holder-palette-ref, X040 Task 5): in a skinned object that does not hold its owner, after
+// the parent-first order, the reference's palette[0] for the same object (ref.info[oid]) moves to the front when it is in
+// the palette and not already first. Only the converter at Level::kX040 on a fix-table E1 suit passes true.
+BuiltObjects BuildObjects(Context& ctx, const std::vector<Part*>& parts, const std::vector<tpr::Node>& nodes,
+                          const Model& ref, bool holder_palette_ref);
 
 // bounds(pts): the 48 bytes of a bounds record.
 Bytes Bounds(const std::vector<Vec3>& pts);

@@ -1270,7 +1270,23 @@ std::vector<Part*> AttachAccessories(const Context& ctx, PartArena& arena, const
 }
 
 // ------------------------------------------------------------------ build_objects (line 813)
-BuiltObjects BuildObjects(Context& ctx, const std::vector<Part*>& parts, const std::vector<tpr::Node>& nodes) {
+// Rule E1 (--holder-palette-ref; snapshot convert.py:889-896, X040 Task 5): the reference's palette for the same object id
+// (ref.info[oid], none past the end of ref.info) names its first bone; when that bone is in pal and not already first, it
+// moves to the front and the rest keep their order. Called only in the non-owner branch, right after the parent-first order.
+static void HolderPaletteRef(std::vector<int64_t>& pal, const Model& ref, int64_t oid) {
+  // at(): a missing guard throws, as Python's IndexError would, rather than reading past the end
+  if (static_cast<size_t>(oid) >= ref.info.size()) return;
+  const std::vector<uint16_t>& rpal = ref.info.at(static_cast<size_t>(oid)).palette;
+  if (!rpal.empty() && rpal.at(0) != pal[0] && std::find(pal.begin(), pal.end(), int64_t{rpal[0]}) != pal.end()) {
+    std::vector<int64_t> moved{int64_t{rpal[0]}};
+    for (int64_t b : pal)
+      if (b != rpal[0]) moved.push_back(b);
+    pal = moved;
+  }
+}
+
+BuiltObjects BuildObjects(Context& ctx, const std::vector<Part*>& parts, const std::vector<tpr::Node>& nodes,
+                          const Model& ref, bool holder_palette_ref) {
   BuiltObjects bo;
   const auto W = tpr::WorldMats(nodes);
   for (size_t i = 0; i < nodes.size(); ++i) bo.bind4.Set(nodes[i].id, Vec3{W[i][12], W[i][13], W[i][14]});
@@ -1321,6 +1337,7 @@ BuiltObjects BuildObjects(Context& ctx, const std::vector<Part*>& parts, const s
       } else {
         for (int64_t b : pal)
           if (b != pid) np.push_back(b);
+        if (holder_palette_ref) HolderPaletteRef(np, ref, oid);
       }
       pal = np;
       if (pal.size() == 1) pal = {pal[0], pal[0]};

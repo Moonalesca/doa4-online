@@ -1887,9 +1887,11 @@ static void TestPicksTable() {
         per[1] == 4);
   // Pinned for a run with no real manifest: the SHA-1 of the table's own lines, derived by a script from the real manifest
   // (a real 34-suit import's manifest: each line's first nine words, its file names, size 0, no hash), not from this table.
+  // X040 Task 5: Helena's bow heads (vhe_cm_a 585/586, vhe_dl_l 589/590); derived from doax2_work/oracle_040/manifest.txt
+  // by np_runs/x040/task5/picks_lines_sha1.py, whose control (the two rows put back to 591/592) gives the old a2eff192....
   std::string lines;
   for (const Suit& s : picks) lines += FormatSuitLine(s);
-  CHECK(doa4::gamefiles::Sha1Hex(lines.data(), lines.size()) == "a2eff1921139fa78fb21f38a0e40b40efb2e1289");
+  CHECK(doa4::gamefiles::Sha1Hex(lines.data(), lines.size()) == "e596abafb398c6a0cc432c1f3191b2c027b5e3e9");
   // The instrument can see each field: one change each, every one named.
   const std::vector<Suit> base = picks;
   CHECK(DifferenceFromPicks(base).empty());

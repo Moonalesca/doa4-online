@@ -294,7 +294,9 @@ void RunConvert(Job& job) {
   }
 
   stage("objects");
-  c::BuiltObjects bo = c::BuildObjects(ctx, parts, nodes);
+  // rule E1 (--holder-palette-ref) on the fix table's E1 suits at kX040 only; kM1 and every other suit pass false
+  const bool holder_palette_ref = job.level == Level::kX040 && FixFor(sr).holder_palette_ref;
+  c::BuiltObjects bo = c::BuildObjects(ctx, parts, nodes, ref, holder_palette_ref);
   if (tr.on()) {
     tr.K("nparts_total", std::to_string(parts.size()));
     tr.K("owner_slot", Join(std::vector<int64_t>(ctx.owner_slot.begin(), ctx.owner_slot.end())));

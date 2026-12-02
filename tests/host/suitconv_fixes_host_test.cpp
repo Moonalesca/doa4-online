@@ -9,11 +9,13 @@
 // on synthetic suits (wrist::DetectT1Layout / TwistWrists): t1_layout_detect (A, B, neither, both, mixed, no type-2
 // map), t1_weight_formula (byte pins from the frozen Python patch() on the same input, both layouts), t1_refusals (one
 // row per refusal, each with its own reason text, files unchanged); X040 Task 4, the W sleeve / tuck / fade on synthetic
-// inputs: w4_fade_width, w3_zero_tuck_signed_zero, w2_synth, w2_refusals, w2_dot_fused. Its real-data groups
-// (oracle040_w, w2_bone_sets, trace_x040_prefix_m1, t1_refusal_convert) are in suitconv_convert_host_test.cpp, beside the
-// oracle environment.
+// inputs: w4_fade_width, w3_zero_tuck_signed_zero, w2_synth, w2_refusals, w2_dot_fused; X040 Task 5: e1_palette_order
+// (rule E1 in core::BuildObjects on synthetic objects) and picks_helena_bows (the head part pairs of the 34 picks rows).
+// Its real-data groups (oracle040_e1, w2_bone_sets, trace_x040_prefix_m1, t1_refusal_convert) are in
+// suitconv_convert_host_test.cpp, beside the oracle environment.
 
 #include "../../src/doa4_gamefiles.h"
+#include "../../src/doa4_suits_picks.h"
 #include "../../src/doa4_suitconv_core.h"
 #include "../../src/doa4_suitconv_hands.h"
 #include "../../src/doa4_suitconv_recipe.h"
@@ -26,6 +28,8 @@
 #include <cmath>
 #include <deque>
 #include <memory>
+#include <optional>
+#include <set>
 #include <stdexcept>
 #include <cstdarg>
 #include <cstdio>
@@ -1063,6 +1067,130 @@ void TestW2DotFused() {
       Hex16(r[1]).c_str(), Hex16(r[2]).c_str());
 }
 
+// ---- X040 Task 5: rule E1 (--holder-palette-ref) and Helena's bow picks rows ----
+// e1_palette_order: core::BuildObjects on one synthetic object (owner node 3, whose parent is node 2, so parent-first puts
+// 2 first) with the flag on or off, against the FROZEN snapshot's own build_objects on the same nodes / parts / reference:
+// doax2_work/oracle_040_eref/tools/e1_pins.py under interpreter E (-I -B), log np_runs/x040/task5/e1_pins.log. Each row's
+// expected palette and OWNER_SLOT are that log's line for the row. Rows (audit task-5-s5-audit.md item 5):
+//   P1 first-seen [5, 4, 2], reference [4, 7, 2]: parent-first [2, 5, 4], E1 [4, 2, 5], "E1 before parent-first" [2, 4, 5],
+//      "pal = rpal" [4, 7, 2]: four different lists, so E1 off, E1 in the wrong place and a whole-palette copy all differ.
+//   P2 first-seen [2, 4], reference [4, 6] (6 not in the palette): E1 [4, 2], "pal = rpal" [4, 6].
+//   N0 = P1 with the flag off. N1 reference[0] not in the palette. N2 reference[0] already first. N3 ref.info has only 3
+//   entries (oid 3 past its end). N4 empty reference palette. N5 the object holds its owner (owner-slot branch, E1 never
+//   applies; neck id 3 so R13 allows it). N6 one bone: [2, 2] (E1 cannot act on one bone: its reference[0] would have to be
+//   in the palette and not first). N7 a native-only object: E1 acts in the branch, then the natives override restores the
+//   source palette [2, 5, 4] (E1 moved after the natives override would give [4, 2, 5]).
+struct E1Row {
+  const char* name;
+  bool flag;
+  std::vector<int64_t> first_seen;              // one vertex, weights in this (dict) order
+  std::optional<std::vector<uint16_t>> rpal;    // ref.info[3].palette; nullopt: ref.info has 3 entries
+  std::optional<int64_t> neck;                  // NECK_ID[0]
+  std::optional<std::vector<int64_t>> native;   // the native source palette (nullopt: not native)
+  const char* want_pal;                         // e1_pins.log
+  const char* want_owner_slot;
+};
+
+std::string JoinI(const std::vector<int64_t>& v) {
+  std::string s;
+  for (size_t i = 0; i < v.size(); ++i) s += (i ? "," : "") + std::to_string(v[i]);
+  return s.empty() ? "-" : s;
+}
+
+void TestE1PaletteOrder() {
+  Group("e1_palette_order");
+  const int64_t parents[] = {-1, 0, 1, 2, 1, 0, 5, 6};  // node index = node id
+  const double ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  std::vector<tpr::Node> nodes;
+  for (int64_t i = 0; i < 8; ++i) {
+    std::vector<int64_t> ch;
+    for (int64_t k = 0; k < 8; ++k)
+      if (parents[k] == i) ch.push_back(k);
+    nodes.push_back(tpr::Node::FromFloats(ident, i, parents[i], ch));
+  }
+  using V = std::vector<int64_t>;
+  using U = std::vector<uint16_t>;
+  const E1Row rows[] = {
+      {"P1", true, V{5, 4, 2}, U{4, 7, 2}, std::nullopt, std::nullopt, "4,2,5", "-"},
+      {"P2", true, V{2, 4}, U{4, 6}, std::nullopt, std::nullopt, "4,2", "-"},
+      {"N0", false, V{5, 4, 2}, U{4, 7, 2}, std::nullopt, std::nullopt, "2,5,4", "-"},
+      {"N1", true, V{5, 4, 2}, U{6, 4, 2}, std::nullopt, std::nullopt, "2,5,4", "-"},
+      {"N2", true, V{5, 4, 2}, U{2, 4, 5}, std::nullopt, std::nullopt, "2,5,4", "-"},
+      {"N3", true, V{5, 4, 2}, std::nullopt, std::nullopt, std::nullopt, "2,5,4", "-"},
+      {"N4", true, V{5, 4, 2}, U{}, std::nullopt, std::nullopt, "2,5,4", "-"},
+      {"N5", true, V{5, 3, 4}, U{4, 2, 5}, int64_t{3}, std::nullopt, "2,5,4", "3"},
+      {"N6", true, V{2}, U{4, 2}, std::nullopt, std::nullopt, "2,2", "-"},
+      {"N7", true, V{5, 4, 2}, U{4, 7, 2}, std::nullopt, V{2, 5, 4}, "2,5,4", "-"},
+  };
+  int ok_rows = 0;
+  for (const E1Row& r : rows) {
+    core::Context ctx;
+    ctx.neck_id = r.neck;
+    core::Model ref;
+    ref.info.resize(r.rpal ? 8 : 3);
+    if (r.rpal) ref.info[3].palette = *r.rpal;
+    core::Part p;
+    p.owner = 3;
+    core::Vert v;
+    for (int64_t b : r.first_seen) v.w4.Put(b, 0.25);
+    p.verts.push_back(v);
+    if (r.native) {
+      core::NativeDecl nd;
+      nd.src_pal = *r.native;
+      p.native = nd;
+    }
+    std::string pal = "(threw)", slot;
+    try {
+      const core::BuiltObjects bo = core::BuildObjects(ctx, {&p}, nodes, ref, r.flag);
+      pal = bo.objects.size() == 8 && bo.objects[3] ? JoinI(bo.objects[3]->pal) : "(no object 3)";
+      slot = JoinI(V(ctx.owner_slot.begin(), ctx.owner_slot.end()));
+    } catch (const std::exception& e) {
+      pal = std::string("(threw: ") + e.what() + ")";
+    }
+    const bool ok = pal == r.want_pal && slot == r.want_owner_slot;
+    CKF(ok, "%s: palette %s owner_slot %s, the snapshot's build_objects gives %s / %s", r.name, pal.c_str(), slot.c_str(),
+        r.want_pal, r.want_owner_slot);
+    ok_rows += ok;
+  }
+  std::printf("e1_palette_order: %d/10 rows equal the snapshot's build_objects\n", ok_rows);
+}
+
+// picks_helena_bows (audit items 1, 9): Helena's two bow costumes use the bow head pairs, vhe_cm_a 585/586 and vhe_dl_l
+// 589/590; vhe_on_d and vhe_sk_a keep 591/592. Every row's head part pair against this table, written from
+// doax2_work/oracle_040/manifest.txt (SHA-1 10cc0685..., columns 6-7 of its 34 suit lines, extracted by awk into
+// np_runs/x040/task5/manifest_parts.txt; "-" = kNoPart), in kRows order. Exactly two rows carry 591/592.
+void TestPicksHelenaBows() {
+  Group("picks_helena_bows");
+  constexpr uint16_t X = doa4::suits::kNoPart;
+  const struct {
+    const char* design;
+    uint16_t tpr, cat;
+  } want[] = {
+      {"vks_ch_d", 509, 510}, {"vks_cs_a", 509, 510}, {"vks_on_o", 509, 510}, {"vks_hn_i", 509, 510},
+      {"vay_cs_b", 543, 544}, {"vay_on_k", 543, 544}, {"vay_sk_d", 543, 544}, {"vht_cs_f", 559, 560},
+      {"vht_sp_h", 559, 560}, {"vht_on_e", 559, 560}, {"vks_wi_b", 559, 560}, {"vco_cs_i", 569, 570},
+      {"vco_sk_c", 569, 570}, {"vhe_on_c", 569, 570}, {"vco_ch_f", 569, 570}, {"vhe_cm_a", 585, 586},
+      {"vhe_on_d", 591, 592}, {"vhe_sk_a", 591, 592}, {"vhe_dl_l", 589, 590}, {"vls_cs_h", 545, 546},
+      {"vls_on_j", 545, 546}, {"vls_sp_a", 545, 546}, {"vcr_cs_g", 557, 558}, {"vcr_on_n", 557, 558},
+      {"vcr_ch_e", 557, 558}, {"vcr_cm_c", 557, 558}, {"vle_cs_c", 517, 518}, {"vle_on_i", 517, 518},
+      {"vle_sk_h", 517, 518}, {"vle_dl_a", 517, 518}, {"vtn_cs_e", X, X},     {"vtn_ch_i", X, X},
+      {"vtn_sh_c", X, X},     {"vls_on_b", X, X},
+  };
+  const auto& rows = doa4::suits::picks::kRows;
+  CKF(std::size(rows) == 34 && std::size(want) == 34, "%zu picks rows, %zu table rows (34)", std::size(rows), std::size(want));
+  int n591 = 0, equal = 0;
+  for (size_t i = 0; i < std::size(rows) && i < std::size(want); ++i) {
+    const auto& r = rows[i];
+    n591 += r.part_tpr == 591 || r.part_cat == 592;
+    const bool ok = SameStr(r.design, want[i].design) && r.part_tpr == want[i].tpr && r.part_cat == want[i].cat;
+    CKF(ok, "row %zu %s: head part %u/%u, the oracle manifest says %s %u/%u", i, r.design, unsigned(r.part_tpr),
+        unsigned(r.part_cat), want[i].design, unsigned(want[i].tpr), unsigned(want[i].cat));
+    equal += ok;
+  }
+  CKF(n591 == 2, "%d picks rows carry 591/592 (2: vhe_on_d, vhe_sk_a)", n591);
+  std::printf("picks_helena_bows: %d/34 rows' head parts equal the oracle manifest; %d rows carry 591/592\n", equal, n591);
+}
+
 }  // namespace
 
 // Runs this file's groups; adds their counts to *checks and *failures.
@@ -1081,6 +1209,8 @@ void RunFixesGroups(int* checks, int* failures) {
   TestW2Synth();
   TestW2Refusals();
   TestW2DotFused();
+  TestE1PaletteOrder();
+  TestPicksHelenaBows();
   std::printf("suitconv_fixes: %d checks, %d failures\n", g_checks, g_failures);
   *checks += g_checks;
   *failures += g_failures;
