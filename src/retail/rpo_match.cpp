@@ -376,4 +376,23 @@ bool MeterWindow::Due(int64_t now_us) {
   return true;
 }
 
+FrameWaitOut FrameWait(const WaitInputs& w, const NetmatchView& v, const LocalMember& me, GiveUp& giveup,
+                       const std::function<uint32_t(uint64_t sender)>& last_input_seq,
+                       const std::function<WaitResult()>& run_wait) {
+  // The OTHER member's sequence number, read once (used only with 2 members: F14).
+  const uint32_t seq = (v.members == 2 && me.is_member && me.index < 2) ? last_input_seq(v.ids[1 - me.index]) : 0;
+  FrameWaitOut out;
+  if (ShouldWait(w) && giveup.Armed(seq)) {  // ShouldWait first: Armed only on a frame that waits
+    const WaitResult r = run_wait();
+    giveup.OnWaitEnd(r.hit_cap, seq);  // hit_cap false = the input arrived (D14)
+    out.waited = true;
+    out.hit_cap = r.hit_cap;
+    out.waited_us = r.waited_us;
+    out.gave_up = giveup.JustGaveUp();  // read right after OnWaitEnd, on the frame of the give-up
+  } else {
+    giveup.OnFrameWithoutWait(w.others_ready);
+  }
+  return out;
+}
+
 }  // namespace doa4::rpo::match

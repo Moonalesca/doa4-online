@@ -17,6 +17,10 @@
 //
 // Logs (MW-14): "[doa4][RPO] " lines through REXLOG_INFO into game.log only (never rpo.log): the role line once per
 // match id when state first reads 3, the give-up line, and the meter line once a second while state 3 was read.
+// The meter at a match-id change (review F2, ruling P5-12): the old match's unfinished second is DROPPED with no line;
+// the step hook's pending ticks/stalls (the old match's last steps) are discarded; the carrier snapshot and the
+// meter's window restart at the change frame, whose `frames` / `late` count in the new match's first second. So the
+// first line after a change covers the new match only. A room exit likewise drops the unfinished second.
 
 #include <algorithm>
 #include <atomic>
@@ -39,7 +43,9 @@
 #include "rpo_match_hooks.h"
 
 extern "C" {
-REX_EXTERN(__imp__sub_8242F6E0);  // the match step (recomp.11.cpp:18640-19145), r3 = the netmatch block
+// The match step (recomp.11.cpp:18640-19145). The block is the global kNetmatch; the step computes it itself
+// (`lis r11,-31988; addi r31,r11,7344` = 0x830C1CB0): r3 is not the block.
+REX_EXTERN(__imp__sub_8242F6E0);
 }
 
 namespace {
@@ -151,18 +157,25 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
     f.window_started = true;
     f.snapshot = carrier ? carrier->counters() : CarrierCounters{};
   }
-  // (4) frames, late
+  // (4) a new match id (0 included): a fresh give-up count and a fresh second (review F2: see the meter note at the
+  // top). Before (5), so this frame's `frames` / `late` count in the new second. The old match's unfinished second is
+  // dropped with no line.
+  if (f.match_watch.Changed(v.match_id)) {
+    f.giveup.Reset();
+    g_ticks.exchange(0, std::memory_order_relaxed);  // the old match's last steps: discarded
+    g_stalls.exchange(0, std::memory_order_relaxed);
+    f.second = MeterSecond{};
+    f.state3_seen = false;
+    f.fight_seen = false;
+    f.snapshot = carrier ? carrier->counters() : CarrierCounters{};
+    f.window.Start(now);
+    f.window_started = true;
+  }
+  // (5) frames, late
   ++f.second.frames;
   if (f.have_last && now - f.last_us > kMwLateUs) ++f.second.late;
   f.last_us = now;
   f.have_last = true;
-  // (5) a new match id (0 included): a fresh give-up count and a fresh second
-  if (f.match_watch.Changed(v.match_id)) {
-    f.giveup.Reset();
-    f.second = MeterSecond{};
-    f.state3_seen = false;
-    f.fight_seen = false;
-  }
   const LocalMember me = FindLocal(v, local_id);
   // (6) the role line
   if (f.role.Due(v.match_id, v.state)) {
@@ -184,27 +197,29 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
   const auto has_input = [carrier, &v](uint64_t sender, uint32_t frame) {
     return carrier != nullptr && carrier->InputArrived(v.match_id, sender, frame);
   };
-  uint32_t seq = 0;  // the OTHER member's LastInputSeq, read once per frame (used only with 2 members: F14)
-  if (v.members == 2 && me.is_member && carrier != nullptr) seq = carrier->LastInputSeq(v.ids[1 - me.index]);
   const WaitInputs w = ReadWaitInputs(v, local_id, carrier != nullptr, in_scope, cap_ms, has_input);
-  // (8) the wait. The guest bytes do not change while this thread waits (the game's socket read runs later in the same
-  // main-loop pass), so others_ready re-runs ReadWaitInputs on the view read above; only the carrier's table moves.
-  if (ShouldWait(w) && f.giveup.Armed(seq)) {
-    const WaitResult r = WaitForOthers(
-        cap_ms, MwNowUs,
-        [&] { return ReadWaitInputs(v, local_id, true, in_scope, cap_ms, has_input).others_ready; },
-        [carrier](int64_t remaining_us) { return carrier->WaitInput(std::chrono::microseconds(remaining_us)); });
+  // (8) the wait and the give-up rule: rpo_match.h FrameWait (host-tested). The other member's LastInputSeq is read once
+  // per frame inside it (0 with no carrier). The guest bytes do not change while this thread waits (the game's socket
+  // read runs later in the same main-loop pass), so others_ready re-runs ReadWaitInputs on the view read above; only
+  // the carrier's table moves. run_wait runs only when ShouldWait(w), which needs online_room, so carrier is non-null.
+  const FrameWaitOut fw = FrameWait(
+      w, v, me, f.giveup,
+      [carrier](uint64_t sender) { return carrier != nullptr ? carrier->LastInputSeq(sender) : uint32_t(0); },
+      [&] {
+        return WaitForOthers(
+            cap_ms, MwNowUs,
+            [&] { return ReadWaitInputs(v, local_id, true, in_scope, cap_ms, has_input).others_ready; },
+            [carrier](int64_t remaining_us) { return carrier->WaitInput(std::chrono::microseconds(remaining_us)); });
+      });
+  if (fw.waited) {
     ++f.second.waits;
-    f.second.wait_us_total += r.waited_us;
-    f.second.wait_us_max = std::max(f.second.wait_us_max, r.waited_us);
-    if (r.hit_cap) ++f.second.capped;
-    f.giveup.OnWaitEnd(r.hit_cap, seq);  // hit_cap false = the input arrived (D14)
-    if (f.giveup.JustGaveUp()) {
+    f.second.wait_us_total += fw.waited_us;
+    f.second.wait_us_max = std::max(f.second.wait_us_max, fw.waited_us);
+    if (fw.hit_cap) ++f.second.capped;
+    if (fw.gave_up) {
       ++f.second.gave_up;
       MwLog(GaveUpLine(v.tick + 1));
     }
-  } else {
-    f.giveup.OnFrameWithoutWait(w.others_ready);
   }
   // (9) the step hook's counts since the last frame
   f.second.ticks += g_ticks.exchange(0, std::memory_order_relaxed);

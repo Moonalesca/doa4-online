@@ -309,4 +309,19 @@ class MeterWindow {
   int64_t start_ = 0;
 };
 
+// One frame's give-up wiring (ruling P5-11; rpo_match_hooks.cpp OnFrameTop is the caller, the GiveUp contract above is
+// the rule). seq = last_input_seq(v.ids[1 - me.index]) (the OTHER member's sender) when v.members == 2 and
+// me.is_member (and me.index < 2, which FindLocal guarantees there: no read past ids), else 0; last_input_seq is called
+// at most once per call, before anything else. ShouldWait(w) is evaluated BEFORE giveup.Armed(seq), so Armed is never
+// called on a frame that does not wait. Both true: r = run_wait(), giveup.OnWaitEnd(r.hit_cap, seq), gave_up =
+// giveup.JustGaveUp(), waited = true, hit_cap and waited_us from r. Otherwise giveup.OnFrameWithoutWait(w.others_ready)
+// and the result is all false / 0 (run_wait is not called).
+struct FrameWaitOut {
+  bool waited = false, hit_cap = false, gave_up = false;
+  uint32_t waited_us = 0;
+};
+FrameWaitOut FrameWait(const WaitInputs& w, const NetmatchView& v, const LocalMember& me, GiveUp& giveup,
+                       const std::function<uint32_t(uint64_t sender)>& last_input_seq,
+                       const std::function<WaitResult()>& run_wait);
+
 }  // namespace doa4::rpo::match

@@ -1493,6 +1493,219 @@ static void MeterWindowOncePerSecond() {
   CHECK(!s.Due(-4000001) && s.Due(-4000000));
 }
 
+// ---- FrameWait: the per-frame give-up wiring (fix round 2, ruling P5-11) ----
+// Expected values come from the GiveUp contract in rpo_match.h (kGiveUpAfter = 8 capped waits; a re-arm needs the OTHER
+// member's LastInputSeq to rise; only an in-time frame or an uncapped wait resets the count), not from FrameWait.
+// FakeSeq answers each sender's sequence number from a list the test sets and records every id it was asked; FakeRun
+// stands in for the wait (WaitForOthers in the hook) and returns the WaitResult the test chose, counting its calls.
+struct FakeSeq {
+  std::vector<std::pair<uint64_t, uint32_t>> seq;  // sender -> value; a sender not listed answers 0
+  std::vector<uint64_t> asked;
+  void Set(uint64_t sender, uint32_t value) {
+    for (auto& s : seq) {
+      if (s.first == sender) {
+        s.second = value;
+        return;
+      }
+    }
+    seq.push_back({sender, value});
+  }
+  std::function<uint32_t(uint64_t)> Fn() {
+    return [this](uint64_t sender) {
+      asked.push_back(sender);
+      for (const auto& s : seq) {
+        if (s.first == sender) return s.second;
+      }
+      return uint32_t(0);
+    };
+  }
+};
+struct FakeRun {
+  mt::WaitResult result;
+  int calls = 0;
+  std::function<mt::WaitResult()> Fn() {
+    return [this] {
+      ++calls;
+      return result;
+    };
+  }
+};
+
+// A frame that waits (every ShouldWait term true), and the two-member view with the local fighter at `local_first` ?
+// index 0 : index 1.
+static mt::WaitInputs WaitingFrame() { return AllTrue(); }
+static mt::NetmatchView LocalAt(bool local_first) {
+  return local_first ? TwoMembers(kLocal, kOther) : TwoMembers(kOther, kLocal);
+}
+
+// One FrameWait call with the fakes.
+static mt::FrameWaitOut Fw(const mt::WaitInputs& w, const mt::NetmatchView& v, mt::GiveUp& g, FakeSeq& s, FakeRun& r) {
+  return mt::FrameWait(w, v, mt::FindLocal(v, kLocal), g, s.Fn(), r.Fn());
+}
+
+static void FrameWaitAsksOtherMembersSeq() {
+  for (const bool first : {true, false}) {
+    const mt::NetmatchView v = LocalAt(first);
+    CHECK(mt::FindLocal(v, kLocal).is_member && mt::FindLocal(v, kLocal).index == (first ? 0u : 1u));  // precondition
+    mt::GiveUp g;
+    FakeSeq s;
+    s.Set(kLocal, 9);
+    s.Set(kOther, 3);
+    FakeRun r;
+    r.result.hit_cap = false;
+    r.result.waited_us = 1234;
+    const mt::FrameWaitOut o = Fw(WaitingFrame(), v, g, s, r);
+    CHECK(s.asked.size() == 1 && s.asked[0] == kOther);  // the other one, asked once
+    CHECK(r.calls == 1);
+    CHECK(o.waited && !o.hit_cap && !o.gave_up && o.waited_us == 1234);
+    FakeRun capped;
+    capped.result.hit_cap = true;
+    capped.result.waited_us = 16000;
+    const mt::FrameWaitOut c = Fw(WaitingFrame(), v, g, s, capped);
+    CHECK(s.asked.size() == 2 && s.asked[1] == kOther);
+    CHECK(capped.calls == 1 && c.waited && c.hit_cap && !c.gave_up && c.waited_us == 16000);
+  }
+}
+
+// 8 capped waits at the other's seq 5: the give-up comes on the 8th and nowhere else.
+static void GiveUpAtSeq5(mt::GiveUp& g, FakeSeq& s, FakeRun& r, const mt::NetmatchView& v, int& gave_up_at) {
+  gave_up_at = -1;
+  for (int i = 0; i < 8; ++i) {
+    const mt::FrameWaitOut o = Fw(WaitingFrame(), v, g, s, r);
+    if (o.gave_up) gave_up_at = gave_up_at == -1 ? i : -2;  // -2: more than one give-up
+  }
+}
+
+static void FrameWaitRearmsWhenOtherSeqRises() {
+  const mt::NetmatchView v = LocalAt(true);
+  mt::GiveUp g;
+  FakeSeq s;
+  s.Set(kLocal, 5);
+  s.Set(kOther, 5);
+  FakeRun r;
+  r.result.hit_cap = true;
+  r.result.waited_us = 16000;
+  int at = 0;
+  GiveUpAtSeq5(g, s, r, v, at);
+  CHECK(at == 7);  // the 8th capped wait
+  CHECK(r.calls == 8);
+  for (int i = 0; i < 3; ++i) {  // same seq: given up, no wait
+    const mt::FrameWaitOut o = Fw(WaitingFrame(), v, g, s, r);
+    CHECK(!o.waited && !o.hit_cap && !o.gave_up && o.waited_us == 0);
+  }
+  CHECK(r.calls == 8);
+  s.Set(kOther, 6);  // the other fighter delivered something new
+  const mt::FrameWaitOut o = Fw(WaitingFrame(), v, g, s, r);
+  CHECK(o.waited && o.hit_cap && !o.gave_up);
+  CHECK(r.calls == 9);
+}
+
+static void FrameWaitOwnSeqDoesNotRearm() {
+  const mt::NetmatchView v = LocalAt(false);  // local index 1: the other is ids[0]
+  mt::GiveUp g;
+  FakeSeq s;
+  s.Set(kLocal, 5);
+  s.Set(kOther, 5);
+  FakeRun r;
+  r.result.hit_cap = true;
+  int at = 0;
+  GiveUpAtSeq5(g, s, r, v, at);
+  CHECK(at == 7);
+  s.Set(kLocal, 6);  // only our OWN id's seq rises
+  CHECK(!Fw(WaitingFrame(), v, g, s, r).waited);
+  s.Set(kLocal, 7);
+  CHECK(!Fw(WaitingFrame(), v, g, s, r).waited);
+  CHECK(r.calls == 8);
+  s.Set(kOther, 6);  // control: the other's rise re-arms in this same fixture
+  CHECK(Fw(WaitingFrame(), v, g, s, r).waited);
+  CHECK(r.calls == 9);
+}
+
+static void FrameWaitFlickerStillGivesUp() {
+  const mt::NetmatchView v = LocalAt(true);
+  mt::GiveUp g;
+  FakeSeq s;
+  s.Set(kOther, 5);
+  FakeRun r;
+  r.result.hit_cap = true;
+  mt::WaitInputs off = WaitingFrame();
+  off.in_scope = false;  // ShouldWait false for another reason; the input is still missing
+  CHECK(!mt::ShouldWait(off) && !off.others_ready);  // precondition
+  int gave_up_at = -1, non_wait_waited = 0;
+  for (int i = 0; i < 8; ++i) {
+    if (Fw(WaitingFrame(), v, g, s, r).gave_up && gave_up_at == -1) gave_up_at = i;
+    non_wait_waited += Fw(off, v, g, s, r).waited ? 1 : 0;
+  }
+  CHECK(gave_up_at == 7);  // after 8 capped waits, the flicker frames between them reset nothing
+  CHECK(non_wait_waited == 0);
+  CHECK(r.calls == 8);
+  CHECK(!Fw(WaitingFrame(), v, g, s, r).waited);  // given up
+}
+
+static void FrameWaitInTimeArrivalResets() {
+  const mt::NetmatchView v = LocalAt(true);
+  mt::GiveUp g;
+  FakeSeq s;
+  s.Set(kOther, 5);
+  FakeRun r;
+  r.result.hit_cap = true;
+  mt::WaitInputs ready = WaitingFrame();
+  ready.others_ready = true;  // the input was there in time: no wait
+  CHECK(!mt::ShouldWait(ready));  // precondition
+  int gave_up = 0;
+  for (int i = 0; i < 7; ++i) gave_up += Fw(WaitingFrame(), v, g, s, r).gave_up ? 1 : 0;
+  CHECK(!Fw(ready, v, g, s, r).waited);
+  for (int i = 0; i < 7; ++i) gave_up += Fw(WaitingFrame(), v, g, s, r).gave_up ? 1 : 0;
+  CHECK(gave_up == 0);  // 7 + 7 with the in-time frame between: no give-up
+  CHECK(r.calls == 14);
+  CHECK(Fw(WaitingFrame(), v, g, s, r).gave_up);  // control: the 8th since the reset gives up
+}
+
+static void FrameWaitNoSeqReadWithoutTwoMembers() {
+  mt::NetmatchView three = TwoMembers(kLocal, kOther);
+  three.members = 3;
+  three.ids[2] = kThird;
+  mt::NetmatchView watcher = TwoMembers(kOther, kThird);  // the local id is not in the view
+  CHECK(mt::FindLocal(three, kLocal).is_member && !mt::FindLocal(watcher, kLocal).is_member);  // precondition
+  for (const mt::NetmatchView* v : {&three, &watcher}) {
+    mt::GiveUp g;
+    FakeSeq s;
+    s.Set(kOther, 5);
+    FakeRun r;
+    r.result.hit_cap = true;
+    mt::WaitInputs w = WaitingFrame();
+    w.members = v->members;
+    w.local_is_member = mt::FindLocal(*v, kLocal).is_member;
+    CHECK(!mt::ShouldWait(w));  // precondition
+    const mt::FrameWaitOut o = Fw(w, *v, g, s, r);
+    CHECK(s.asked.empty());
+    CHECK(r.calls == 0);
+    CHECK(!o.waited && !o.hit_cap && !o.gave_up && o.waited_us == 0);
+  }
+}
+
+// Fix round 2's "Armed before ShouldWait" mutant: Armed must not run on a frame that does not wait (rpo_match.h's
+// GiveUp contract). It shows only when the other's seq rises on such a frame and then falls (its row evicted or the
+// table cleared, LastInputSeq answering 0) before the next frame that waits: the give-up must still hold there.
+static void FrameWaitNoRearmOnFrameThatDoesNotWait() {
+  const mt::NetmatchView v = LocalAt(true);
+  mt::GiveUp g;
+  FakeSeq s;
+  s.Set(kOther, 5);
+  FakeRun r;
+  r.result.hit_cap = true;
+  int at = 0;
+  GiveUpAtSeq5(g, s, r, v, at);
+  CHECK(at == 7);
+  mt::WaitInputs off = WaitingFrame();
+  off.in_scope = false;
+  s.Set(kOther, 6);  // news, on a frame that does not wait
+  CHECK(!Fw(off, v, g, s, r).waited);
+  s.Set(kOther, 0);  // the row is gone before the next frame that could wait
+  CHECK(!Fw(WaitingFrame(), v, g, s, r).waited);
+  CHECK(r.calls == 8);
+}
+
 int main() {
   AcceptsCounts1To4();
   RefusesCount5();
@@ -1615,6 +1828,13 @@ int main() {
   MatchIdWatchSeesEveryChange();
   RoleOncePerMatchAtState3();
   MeterWindowOncePerSecond();
+  FrameWaitAsksOtherMembersSeq();
+  FrameWaitRearmsWhenOtherSeqRises();
+  FrameWaitOwnSeqDoesNotRearm();
+  FrameWaitFlickerStillGivesUp();
+  FrameWaitInTimeArrivalResets();
+  FrameWaitNoSeqReadWithoutTwoMembers();
+  FrameWaitNoRearmOnFrameThatDoesNotWait();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }
