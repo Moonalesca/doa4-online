@@ -158,8 +158,8 @@ snapshot goes to that folder's `np_bin\<tag>\`, never to the shared folder's. `c
 `-DDOA4_RPO_RELEASE=OFF` (and `-DDOA4_RPO_TEST_BUILD=OFF`) every time, so the shared folder never keeps the option.
 
 The same, by hand (this is what the script and the release workflow run; the workflow finds
-`VsDevCmd.bat` with `vswhere`, leaves out the two `-DDOA4_RPO_...=OFF` values and adds `-DDOA4_RELEASE_TAG=`,
-`-DDOA4_RELEASE_REPO=`, `-DDOA4_RELEASE_CHANNEL=alpha` and `-DDOA4_RPO_RELEASE=ON`):
+`VsDevCmd.bat` with `vswhere`, leaves out the two `-DDOA4_RPO_...=OFF` and the two `-DDOA4_DOA2U_...=OFF` values and
+adds `-DDOA4_RELEASE_TAG=`, `-DDOA4_RELEASE_REPO=`, `-DDOA4_RELEASE_CHANNEL=alpha` and `-DDOA4_RPO_RELEASE=ON`):
 
 ```bat
 call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64
@@ -167,7 +167,7 @@ set "PATH=C:\Program Files\LLVM\bin;%PATH%"
 cd /d C:\doa4\doa4-online
 
 rem Configure (once, or after deleting out\build):
-cmake --preset win-amd64-release -DDOA4_RPO_TEST_BUILD=OFF -DDOA4_RPO_RELEASE=OFF -DREXSDK_DIR=C:/doa4/rexglue-sdk "-DCMAKE_C_FLAGS=-march=x86-64-v2" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2" -DDOA4_RELEASE_CHANNEL=alpha
+cmake --preset win-amd64-release -DDOA4_RPO_TEST_BUILD=OFF -DDOA4_RPO_RELEASE=OFF -DDOA4_DOA2U_TEST_NP=OFF -DDOA4_DOA2U_EYE_COUNTERS=OFF -DREXSDK_DIR=C:/doa4/rexglue-sdk "-DCMAKE_C_FLAGS=-march=x86-64-v2" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2" -DDOA4_RELEASE_CHANNEL=alpha
 
 rem Build (every time):
 cmake --build --preset win-amd64-release

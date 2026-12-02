@@ -746,6 +746,11 @@ def test_doa2u_test_np_cmake_guard(root):
     for i, defs in enumerate(([], ["DOA4_DOA2U_TEST_NP=OFF"])):
         code, out = cmake_guard_run(root, 32 + i, "doa2u", folder, *defs)
         check(code == 0 and "RECORDED" not in out, f"CMake guard: DOA4_DOA2U_TEST_NP {defs or 'unset'}: no define: exit {code}\n{out}")
+    code, out = cmake_guard_run(root, 34, "doa2u", folder, "DOA4_DOA2U_TEST_NP=ON", "DOA4_RPO_RELEASE=ON")
+    flat = " ".join(out.split())  # CMake wraps a FATAL_ERROR message at word boundaries
+    check(code not in (0, None) and "DOA4_DOA2U_TEST_NP=ON with DOA4_RPO_RELEASE=ON: a release build never" in flat
+          and "RECORDED" not in out,
+          f"CMake guard: DOA4_DOA2U_TEST_NP=ON with DOA4_RPO_RELEASE=ON: refused, no define: exit {code}\n{out}")
 
 
 # ---- DOA2U fix 4 (plan P7, Task 5): the test-build option DOA4_DOA2U_EYE_COUNTERS, off by default, never in a preset ---
@@ -776,6 +781,11 @@ def test_doa2u_eye_counters_cmake_guard(root):
         code, out = cmake_guard_run(root, 42 + i, "doa2u", folder, *defs)
         check(code == 0 and "RECORDED" not in out,
               f"CMake guard: DOA4_DOA2U_EYE_COUNTERS {defs or 'unset'}: no define: exit {code}\n{out}")
+    code, out = cmake_guard_run(root, 44, "doa2u", folder, "DOA4_DOA2U_EYE_COUNTERS=ON", "DOA4_RPO_RELEASE=ON")
+    flat = " ".join(out.split())  # CMake wraps a FATAL_ERROR message at word boundaries
+    check(code not in (0, None) and "DOA4_DOA2U_EYE_COUNTERS=ON with DOA4_RPO_RELEASE=ON: a release build never" in flat
+          and "RECORDED" not in out,
+          f"CMake guard: DOA4_DOA2U_EYE_COUNTERS=ON with DOA4_RPO_RELEASE=ON: refused, no define: exit {code}\n{out}")
 
 
 def test_np_build_rpo_test_verbs(root):
@@ -837,6 +847,10 @@ def test_np_build_rpo_test_verbs(root):
           f"np_build.bat configure-rpo-release: passes no DOA4_RPO_RELEASE value: {rel}")
     check(bool(plain) and bool(rel) and rel[0][4:] == plain[0][4:],
           f"np_build.bat configure-rpo-release: the same other -D values as configure: {rel} vs {plain}")
+    # the DOA2U test-build options (fix 4 review I1): no preset sets them, so every configure verb clears a cached ON
+    check(all(bool(c) and all(w in c[0] for w in ("-DDOA4_DOA2U_TEST_NP=OFF", "-DDOA4_DOA2U_EYE_COUNTERS=OFF"))
+              for c in (plain, test, rel)),
+          f"np_build.bat configure, configure-rpo-test, configure-rpo-release: both DOA2U test options OFF: {plain} {test} {rel}")
     inh_r, out_ir = calls_of(21, "configure", {"NP_PRESET": REL_PRESET, "NP_FRESH": " --fresh", "NP_RPO_OFF": "",
                                                 "NP_VERB": "configure-rpo-release"})
     check(bool(inh_r) and inh_r[0][:4] == ["--preset", "win-amd64-release", "-DDOA4_RPO_TEST_BUILD=OFF", "-DDOA4_RPO_RELEASE=OFF"]
