@@ -449,6 +449,101 @@ void CaseWindowEndSignedZeroWordIsRewritten() {
   CHECK(w.rewritten == 1);
 }
 
+// ---- the draw guard's words (fix 4b Task 1): Window::GuardRow ----
+
+static_assert(neck::kMovedBones == std::array<uint32_t, 3>{1, 17, 21});
+
+using Row3 = std::array<uint32_t, 3>;
+// Words9 order: bone 1, bone 17, bone 21 (x, y, z each). Every word of the three sets is a different bit pattern
+// (checked in guard_row_closed_is_now); the expected rows below are these literals, written out.
+const Words9 kGuardPristine = {0x3F000001u, 0x3F100002u, 0x3F200003u, 0x3F300004u, 0x3F400005u,
+                               0x3F500006u, 0x3F600007u, 0x3F700008u, 0x3F800009u};
+const Words9 kGuardMoved = {0x40000011u, 0x40100012u, 0x40200013u, 0x40300014u, 0x40400015u,
+                            0x40500016u, 0x40600017u, 0x40700018u, 0x40800019u};
+const Words9 kGuardOther = {0x41000021u, 0x41100022u, 0x41200023u, 0x41300024u, 0x41400025u,
+                            0x41500026u, 0x41600027u, 0x41700028u, 0x41800029u};
+const Row3 kPristine1 = {0x3F000001u, 0x3F100002u, 0x3F200003u};
+const Row3 kPristine17 = {0x3F300004u, 0x3F400005u, 0x3F500006u};
+const Row3 kPristine21 = {0x3F600007u, 0x3F700008u, 0x3F800009u};
+const Row3 kMoved1 = {0x40000011u, 0x40100012u, 0x40200013u};
+const Row3 kMoved17 = {0x40300014u, 0x40400015u, 0x40500016u};
+const Row3 kMoved21 = {0x40600017u, 0x40700018u, 0x40800019u};
+const Row3 kOther1 = {0x41000021u, 0x41100022u, 0x41200023u};
+const Row3 kOther17 = {0x41300024u, 0x41400025u, 0x41500026u};
+const Row3 kOther21 = {0x41600027u, 0x41700028u, 0x41800029u};
+
+bool GuardWordsDistinct() {
+  std::vector<uint32_t> all;
+  for (const Words9& set : {kGuardPristine, kGuardMoved, kGuardOther}) all.insert(all.end(), set.begin(), set.end());
+  for (size_t i = 0; i < all.size(); ++i)
+    for (size_t k = i + 1; k < all.size(); ++k)
+      if (all[i] == all[k]) return false;
+  return all.size() == 27;
+}
+
+void CaseGuardRowClosedIsNow() {
+  CHECK(GuardWordsDistinct());  // fixture precondition
+  const neck::Window fresh;
+  CHECK(!fresh.open);
+  CHECK(fresh.GuardRow(0, kGuardMoved) == kMoved1);
+  CHECK(fresh.GuardRow(1, kGuardMoved) == kMoved17);
+  CHECK(fresh.GuardRow(2, kGuardMoved) == kMoved21);
+  CHECK(fresh.GuardRow(0, kGuardOther) == kOther1);
+  CHECK(fresh.GuardRow(1, kGuardOther) == kOther17);
+  CHECK(fresh.GuardRow(2, kGuardOther) == kOther21);
+  neck::Window w;
+  w.Begin(kGuardPristine, kGuardMoved);
+  w.End(kGuardMoved);
+  // Closed, yet it still holds the saved words, so only `open` keeps them out of the answer.
+  CHECK(!w.open && w.pristine == kGuardPristine && w.moved == kGuardMoved);
+  CHECK(w.GuardRow(0, kGuardMoved) == kMoved1);
+  CHECK(w.GuardRow(1, kGuardMoved) == kMoved17);
+  CHECK(w.GuardRow(2, kGuardMoved) == kMoved21);
+  CHECK(w.GuardRow(0, kGuardOther) == kOther1);
+  CHECK(w.GuardRow(1, kGuardOther) == kOther17);
+  CHECK(w.GuardRow(2, kGuardOther) == kOther21);
+}
+
+void CaseGuardRowOpenMovedIsPristine() {
+  neck::Window w;
+  w.Begin(kGuardPristine, kGuardMoved);
+  CHECK(w.GuardRow(0, kGuardMoved) == kPristine1);
+  CHECK(w.GuardRow(1, kGuardMoved) == kPristine17);
+  CHECK(w.GuardRow(2, kGuardMoved) == kPristine21);
+}
+
+void CaseGuardRowRewrittenBoneIsNow() {
+  // One word of bone 17 (b = 1) rewritten at a time; `want` is that bone's live row.
+  struct Rewrite {
+    size_t word;
+    Row3 want;
+  };
+  const Rewrite rewrites[] = {{3, {0x41300024u, 0x40400015u, 0x40500016u}},
+                              {4, {0x40300014u, 0x41400025u, 0x40500016u}},
+                              {5, {0x40300014u, 0x40400015u, 0x41500026u}}};
+  for (const Rewrite& r : rewrites) {
+    neck::Window w;
+    w.Begin(kGuardPristine, kGuardMoved);
+    Words9 now = kGuardMoved;
+    now[r.word] = kGuardOther[r.word];
+    CHECK(w.GuardRow(1, now) == r.want);
+    CHECK(w.GuardRow(0, now) == kPristine1);
+    CHECK(w.GuardRow(2, now) == kPristine21);
+  }
+}
+
+void CaseGuardRowComparesBits() {
+  Words9 m = kGuardMoved;
+  m[4] = 0x00000000u;  // +0.0 in the stored moved rows
+  Words9 now = m;
+  now[4] = kNegZero;   // -0.0 in the live rows: float-equal, not bit-equal
+  CHECK(std::bit_cast<float>(m[4]) == std::bit_cast<float>(now[4]));  // fixture precondition
+  neck::Window w;
+  w.Begin(kGuardPristine, m);
+  const Row3 want = {0x40300014u, 0x80000000u, 0x40500016u};
+  CHECK(w.GuardRow(1, now) == want);
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -479,6 +574,10 @@ const Case kCases[] = {
     {"window_signed_zero_word_is_different", CaseWindowSignedZeroWordIsDifferent},
     {"moved_leading_zero_column", CaseMovedLeadingZeroColumn},
     {"window_end_signed_zero_word_is_rewritten", CaseWindowEndSignedZeroWordIsRewritten},
+    {"guard_row_closed_is_now", CaseGuardRowClosedIsNow},
+    {"guard_row_open_moved_is_pristine", CaseGuardRowOpenMovedIsPristine},
+    {"guard_row_rewritten_bone_is_now", CaseGuardRowRewrittenBoneIsNow},
+    {"guard_row_compares_bits", CaseGuardRowComparesBits},
 };
 
 }  // namespace

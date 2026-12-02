@@ -91,4 +91,12 @@ std::optional<Words9> Window::End(const Words9& now) {
   return out;
 }
 
+std::array<uint32_t, 3> Window::GuardRow(size_t b, const Words9& now) const {
+  bool still_moved = open;
+  for (size_t w = 0; w < 3; ++w)
+    if (now[3 * b + w] != moved[3 * b + w]) still_moved = false;
+  const Words9& from = still_moved ? pristine : now;
+  return {from[3 * b], from[3 * b + 1], from[3 * b + 2]};
+}
+
 }  // namespace doa4::doa2u_neck

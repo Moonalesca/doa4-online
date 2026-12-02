@@ -37,6 +37,11 @@ constexpr uint32_t kSlotCharacters = 0x830ADBE8, kSlotCharacterStride = 44, kSlo
 // The palette slots whose row 3 the window moves, in Words9 order: bones 1 (head), 17 and 21 (eyes).
 constexpr std::array<uint32_t, 3> kMovedSlots = {doa2u_eyes::kHeadSlot, doa2u_eyes::kEyeSlots[0],
                                                  doa2u_eyes::kEyeSlots[1]};
+// The bones whose row 3 the window moves, in Words9 order (a palette slot is 64 bytes).
+constexpr std::array<uint32_t, 3> kMovedBones = {1, 17, 21};
+static_assert(kMovedBones[0] * 64 == kMovedSlots[0]);
+static_assert(kMovedBones[1] * 64 == kMovedSlots[1]);
+static_assert(kMovedBones[2] * 64 == kMovedSlots[2]);
 
 struct Row {
   uint8_t character = 0;
@@ -75,6 +80,10 @@ struct Window {
   // Closed: unpaired + 1, nullopt. Open: closes; each bone still holding its moved words gets its pristine words, a
   // bone the game rewrote keeps now's words and counts rewritten + 1. Returns the 9 words, or nullopt if none restored.
   std::optional<Words9> End(const Words9& now);
+  // fix 4b: the row-3 words the draw guard compares for bone b (0..2, kMovedBones order). Open and now's three words
+  // of bone b are bit-equal to moved's three: pristine's three. Otherwise (closed, or the game rewrote that bone):
+  // now's three. Per bone: another bone's words never decide.
+  std::array<uint32_t, 3> GuardRow(size_t b, const Words9& now) const;
 };
 
 }  // namespace doa4::doa2u_neck
