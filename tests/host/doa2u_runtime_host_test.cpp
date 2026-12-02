@@ -3027,8 +3027,9 @@ void CaseNeckOffValueZeroIsOn() { NeckOffValueIsOn("0", "neck_z0"); }
 void CaseNeckOffValueTenIsOn() { NeckOffValueIsOn("10", "neck_z1"); }
 
 // ---- DOA2U fix 4b Task 2: draw()'s attachment guard compares head and eye objects with the window's saved rows ------
-// Between APPLY and RESTORE the bank draw() reads is the moved palette, while `composed` was cached before APPLY, so the
-// guard's reference for draw bones 1, 17 and 21 takes row 3 from Window::GuardRow. These cases call the real hook
+// Between APPLY and RESTORE the bank draw() reads is the moved palette. `composed` is cached before APPLY in a fight and
+// refilled after it in the select box, so for draw bones 1, 17 and 21 the guard accepts either of two whole frames: the
+// one whose row 3 comes from Window::GuardRow, and the live one. These cases call the real hook
 // (ctx, base, target, composed) and read the verdict from the one `surface draw rejected` line each draw adds: REFUSED
 // = the guard's text; PASSED = the next stop after it (sub_82377B18's stand-in leaves r3 = the table, never 1).
 // Fixture: the neck cases' own, with the palette where the game has it, a turned root at 0x83031300 + p * 64, bones 1,
@@ -3169,15 +3170,51 @@ void CaseDrawMovedFramePasses() {
   if (g_failures) DumpLog();
 }
 
-// Direction: the moved frame itself is refused (NOT "either one is accepted"). Control, same fixture: PRISTINE(1).
-void CaseDrawMovedComposedIsRefused() {
+// The select box's order: the game refills `composed` after APPLY, from the moved palette, so the moved frame passes
+// too. Same fixture: PRISTINE(1), the fight's order, passes.
+void CaseDrawMovedComposedPasses() {
   Scratch s("draw_moved_composed");
   const NeckFx fx = DrawSetupA(s);
   const surf::Matrix pristine = DrawFrame(0, 1);
   DrawApply(fx);
   const surf::Matrix moved = DrawFrame(0, 1);
   CHECK(FrameGap(pristine, moved) > 0.001);
-  CHECK(Draw(0, kHolder, kHeadObject, moved) == kRefused);
+  CHECK(Draw(0, kHolder, kHeadObject, moved) == kPassed);
+  CHECK(Draw(0, kHolder, kHeadObject, pristine) == kPassed);
+  if (g_failures) DumpLog();
+}
+
+// The guard still refuses on a moved frame: 2 mm off PRISTINE(1) and 2 mm off MOVED(1) are equal to neither frame.
+// Controls: PRISTINE(1) here, MOVED(1) in draw_moved_composed_passes (same fixture; three draws per instance).
+void CaseDrawNeitherFrameIsRefused() {
+  Scratch s("draw_neither");
+  const NeckFx fx = DrawSetupA(s);
+  const surf::Matrix pristine = DrawFrame(0, 1);
+  DrawApply(fx);
+  const surf::Matrix moved = DrawFrame(0, 1);
+  surf::Matrix near_pristine = pristine, near_moved = moved;
+  near_pristine[13] += 0.002;
+  near_moved[13] += 0.002;
+  CHECK(FrameGap(near_pristine, moved) > 0.001);
+  CHECK(FrameGap(near_moved, pristine) > 0.001);
+  CHECK(Draw(0, kHolder, kHeadObject, near_pristine) == kRefused);
+  CHECK(Draw(0, kHolder, kHeadObject, near_moved) == kRefused);
+  CHECK(Draw(0, kHolder, kHeadObject, pristine) == kPassed);
+  if (g_failures) DumpLog();
+}
+
+// One whole frame must match: x from PRISTINE(1) with y and z from MOVED(1) is neither (NOT an element-wise minimum).
+void CaseDrawMixedFrameIsRefused() {
+  Scratch s("draw_mixed");
+  const NeckFx fx = DrawSetupA(s);
+  const surf::Matrix pristine = DrawFrame(0, 1);
+  DrawApply(fx);
+  const surf::Matrix moved = DrawFrame(0, 1);
+  CHECK(std::fabs(pristine[12] - moved[12]) > 3e-5);  // fixture: both halves of the mix differ past the guard's bound
+  CHECK(std::max(std::fabs(pristine[13] - moved[13]), std::fabs(pristine[14] - moved[14])) > 3e-5);
+  surf::Matrix mixed = moved;
+  mixed[12] = pristine[12];
+  CHECK(Draw(0, kHolder, kHeadObject, mixed) == kRefused);
   CHECK(Draw(0, kHolder, kHeadObject, pristine) == kPassed);
   if (g_failures) DumpLog();
 }
@@ -3253,11 +3290,17 @@ void DrawEyeBone(const char* scratch, const DrawRow& object) {
 void CaseDrawBone17UsesItsOwnWords() { DrawEyeBone("draw_bone17", kEye17Object); }
 void CaseDrawBone21Passes() { DrawEyeBone("draw_bone21", kEye21Object); }
 
-// An object on another draw bone (the chest) with a window open: the guard is today's.
+// An object on another draw bone (the chest) with a window open: the guard is today's. The chest's rows with bone 1's
+// pristine row 3 are refused: no window words are accepted for that object.
 void CaseDrawOtherBoneUnaffected() {
   Scratch s("draw_other_bone");
   const NeckFx fx = DrawSetupA(s);
   DrawApply(fx);
+  surf::Matrix bone = DrawMatrix(Palette(0) + neck::kChestSlot);
+  for (size_t j = 0; j < 3; ++j) bone[12 + j] = std::bit_cast<float>(fx.pristine[j]);
+  const surf::Matrix others = surf::Multiply(DrawMatrix(DrawRoot(0)), bone);
+  CHECK(FrameGap(others, DrawFrame(0, 0)) > 0.001);
+  CHECK(Draw(0, kHolder, kChestObject, others) == kRefused);
   CHECK(Draw(0, kHolder, kChestObject, DrawFrame(0, 0)) == kPassed);
   if (g_failures) DumpLog();
 }
@@ -4352,7 +4395,9 @@ const Case kCases[] = {
     {"neck_z1_off_value_10_is_on", CaseNeckOffValueTenIsOn},
     {"draw_control_no_window_passes", CaseDrawControlNoWindowPasses},
     {"draw_moved_frame_passes", CaseDrawMovedFramePasses},
-    {"draw_moved_composed_is_refused", CaseDrawMovedComposedIsRefused},
+    {"draw_moved_composed_passes", CaseDrawMovedComposedPasses},
+    {"draw_neither_frame_is_refused", CaseDrawNeitherFrameIsRefused},
+    {"draw_mixed_frame_is_refused", CaseDrawMixedFrameIsRefused},
     {"draw_rewritten_row_judged_live", CaseDrawRewrittenRowJudgedLive},
     {"draw_closed_window_passes", CaseDrawClosedWindowPasses},
     {"draw_two_players_own_window", CaseDrawTwoPlayersOwnWindow},

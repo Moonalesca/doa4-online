@@ -774,9 +774,12 @@ void draw(PPCContext& ctx,uint8_t* base,uint32_t target,uint32_t composed) {
       local[i]=matrix(base,bank_address+uint32_t(i)*64);
       physical[i]=d2::Multiply(root,local[i]);
     }
-    // DOA2U fix 4b: the game composed the object's matrix before APPLY moved row 3 of bones 1, 17 and 21 in palette
-    // `actor`, so for an object on one of them the guard's reference takes row 3 from that player's window (GuardRow:
-    // the pristine words, or the live ones when the window is closed or the game rewrote the bone).
+    // DOA2U fix 4b: APPLY moves row 3 of bones 1, 17 and 21 in palette `actor`, so an object on one of them has two
+    // right frames. In a fight the game composed its matrix before APPLY: `reference` takes row 3 from that player's
+    // window (GuardRow: the pristine words, or the live ones when the window is closed or the game rewrote the bone). In
+    // the select box it refills the matrix after APPLY (sub_82411948 -> sub_8234EDD8 -> sub_823538E0): the live, moved
+    // frame. The guard accepts either whole frame; that cannot misplace the piece, since Evaluate lands it at
+    // physical[bone1] either way. Every other object has only the live frame.
     auto reference=physical[found->draw_bone];
     const auto moved=std::find(doa2u_neck::kMovedBones.begin(),doa2u_neck::kMovedBones.end(),found->draw_bone);
     if(!neck_off && moved!=doa2u_neck::kMovedBones.end() && bank_address==doa2u_eyes::kPalettes+actor*doa2u_eyes::kPaletteStride) {
@@ -790,8 +793,12 @@ void draw(PPCContext& ctx,uint8_t* base,uint32_t target,uint32_t composed) {
       for(size_t j=0;j<3;++j) bone[12+j]=std::bit_cast<float>(row[j]);
       reference=d2::Multiply(root,bone);
     }
-    double difference=0;
-    for(size_t i=0;i<16;++i) difference=std::max(difference,std::abs(actual_draw[i]-reference[i]));
+    double difference=0,live_difference=0;
+    for(size_t i=0;i<16;++i) {
+      difference=std::max(difference,std::abs(actual_draw[i]-reference[i]));
+      live_difference=std::max(live_difference,std::abs(actual_draw[i]-physical[found->draw_bone][i]));
+    }
+    difference=std::min(difference,live_difference);
     require(difference<3e-5,"actual object attachment differs from declared source draw frame");
     // Source frame construction belongs to the model bank before actor/world
     // placement. Native physical forearms already contain their first blend.
