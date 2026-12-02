@@ -221,7 +221,8 @@ endif()
 # ---- rpo test build (end) ----
 
 # ---- doa2u fix 4 test-build options (begin) ----
-# DOA2U fix 4: test-build options (never in a release)
+# DOA2U fix 4: test-build options (never in a release): DOA4_DOA2U_TEST_NP and DOA4_DOA2U_EYE_COUNTERS, each default OFF,
+# game target only, refused with a release tag.
 # DOA4_DOA2U_TEST_NP (plan P8, Task 6b): a record or replay process with no session (DOA4_NP=record|replay) takes the
 # lobby costume route (the costume library and the DOA2U packages), and its recording's meta carries the DOA2U library's
 # key (doa2u=). Default OFF; game target only. A cache option stays in its build folder and nothing marks the exe, so
@@ -234,6 +235,19 @@ if(DOA4_DOA2U_TEST_NP)
     endif()
     message(STATUS "DOA4_DOA2U_TEST_NP: test build (record/replay install DOA2U costumes)")
     target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_DOA2U_TEST_NP)
+endif()
+# DOA4_DOA2U_EYE_COUNTERS (plan P7, Task 5; test builds only): the eye hook's counters ("DOA2U eye counters" lines) and
+# the owner log ("DOA2U eye owners" lines) in src/doa2u_runtime.cpp. Default OFF; game target only. A cache option stays
+# in its build folder and nothing marks the exe, so every configure of a fix-4 build passes -DDOA4_DOA2U_EYE_COUNTERS=ON
+# or =OFF explicitly; refused with a release tag.
+option(DOA4_DOA2U_EYE_COUNTERS "DOA2U fix 4: eye hook counters and the owner log (test builds only)" OFF)
+if(DOA4_DOA2U_EYE_COUNTERS)
+    if(NOT DOA4_RELEASE_TAG STREQUAL "dev")
+        message(FATAL_ERROR "DOA4_DOA2U_EYE_COUNTERS=ON with DOA4_RELEASE_TAG=${DOA4_RELEASE_TAG}: a release never "
+            "carries the DOA2U eye counters")
+    endif()
+    message(STATUS "DOA4_DOA2U_EYE_COUNTERS: test build (eye counters and owner log)")
+    target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_DOA2U_EYE_COUNTERS)
 endif()
 # ---- doa2u fix 4 test-build options (end) ----
 

@@ -106,6 +106,14 @@ std::array<std::mutex,4> neck_mutexes;
 bool neck_off=false;  // DOA4_DOA2U_NECK_OFF=1, read in InstallPackages before the hooks are set (plan P8)
 uint64_t neck_calls=0,neck_corrections=0,neck_model=0,neck_mix=0,neck_tworow=0,neck_table=0,neck_character=0,neck_twoslot=0,neck_rejections_logged=0;
 constexpr uint64_t kNeckProgressEvery=600;  // a progress line each time neck_calls crosses a multiple of this (P6)
+#ifdef DOA4_DOA2U_EYE_COUNTERS
+// DOA2U fix 4 (plan P7, Task 5; test builds only, CMake option DOA4_DOA2U_EYE_COUNTERS): the eye hook's counters, one
+// bucket per player p 0..3 and one `other` (player >= 4: eyes() does not range-check its player before the owner test),
+// under registry_mutex. A bucket logs its line on its first call and each time its calls cross a multiple of this.
+constexpr uint64_t kEyeCountersEvery=600;
+struct EyeBucket { uint64_t calls=0,owner=0,nohold=0,noeyes=0,both=0,corrected=0,failed=0; };
+std::array<EyeBucket,5> eye_buckets{};
+#endif
 std::mutex material_mutex;
 std::array<uint32_t,5> material_shaders{};
 uint32_t shadow_vertex_shader=0;
@@ -341,16 +349,63 @@ void eye_failure(const std::string& reason) {
   std::lock_guard lock(registry_mutex);++eye_failures;
   if(eye_failures<=3)REXLOG_ERROR("DOA2U eyes rejected: {}",reason);
 }
+#ifdef DOA4_DOA2U_EYE_COUNTERS
+// One call of eyes() (plan P7, test builds only): `path` is the path the call leaves on, set just before each return
+// (owner: the owner byte is not p; nohold: no holder passed the registry test; noeyes: one passed, neither has eyes;
+// both: both have eyes; corrected); it stays `failed` for every require and for either catch. The destructor adds 1 to
+// calls and 1 to that path of the player's bucket in ONE registry_mutex section, which also decides the line (the
+// bucket's first call, or its calls crossing a multiple of kEyeCountersEvery) and takes its values; the line is logged
+// after the section. Nothing escapes it (a throw out of a destructor would terminate).
+enum class EyePath { owner, nohold, noeyes, both, corrected, failed };
+struct EyeCount {
+  uint32_t player;
+  EyePath path=EyePath::failed;
+  ~EyeCount() {
+    try {
+      static constexpr const char* kNames[5]={"0","1","2","3","other"};
+      const size_t b=player<doa2u_eyes::kPlayers?player:4;
+      bool log=false;
+      EyeBucket line{};
+      {
+        std::lock_guard lock(registry_mutex);
+        EyeBucket& k=eye_buckets[b];
+        const uint64_t before=k.calls;
+        ++k.calls;
+        switch(path) {
+          case EyePath::owner:++k.owner;break;
+          case EyePath::nohold:++k.nohold;break;
+          case EyePath::noeyes:++k.noeyes;break;
+          case EyePath::both:++k.both;break;
+          case EyePath::corrected:++k.corrected;break;
+          case EyePath::failed:++k.failed;break;
+        }
+        log=before==0 || before/kEyeCountersEvery!=k.calls/kEyeCountersEvery;
+        if(log)line=k;
+      }
+      if(log)
+        REXLOG_INFO("DOA2U eye counters p={} calls={} owner={} nohold={} noeyes={} both={} corrected={} failed={}",
+            kNames[b],line.calls,line.owner,line.nohold,line.noeyes,line.both,line.corrected,line.failed);
+    }catch(...){}
+  }
+};
+#endif
 void eyes(PPCContext& ctx,uint8_t* base,uint32_t player,uint32_t slot) {
   (void)ctx;
   namespace e=doa2u_eyes;
+#ifdef DOA4_DOA2U_EYE_COUNTERS
+  EyeCount count{player};  // plan P7: counted when eyes() returns, by the path it leaves on
+#endif
   try {
     // Fix round 1 (review M1/M2, ruling Q9.9): the only candidate owner is k = s (both callers pass the owner index
     // in r5 for p <= 1 [H], tag partners [P]); its byte +0x3873F == p is a cross-check. A stale owner from an earlier
     // fight is never read.
     require(slot<e::kEyeOwners,"eye slot outside 0..3");
     const uint32_t owner=e::kOwnerBase+slot*e::kOwnerStride;
+#ifdef DOA4_DOA2U_EYE_COUNTERS
+    if(REX_LOAD_U8(owner+e::kOwnerPlayer)!=player){count.path=EyePath::owner;return;}
+#else
     if(REX_LOAD_U8(owner+e::kOwnerPlayer)!=player)return;
+#endif
     std::shared_ptr<const Package> part[2];
     for(uint32_t k=0;k<2;++k){
       const auto holder=REX_LOAD_U32(owner+e::kOwnerHolders+k*4);
@@ -361,8 +416,13 @@ void eyes(PPCContext& ctx,uint8_t* base,uint32_t player,uint32_t slot) {
       part[k]=found->second->package;
     }
     const bool eyes0=part[0] && part[0]->eyes, eyes1=part[1] && part[1]->eyes;
+#ifdef DOA4_DOA2U_EYE_COUNTERS
+    if(!eyes0 && !eyes1){count.path=part[0] || part[1]?EyePath::noeyes:EyePath::nohold;return;}
+    if(eyes0 && eyes1){eye_failure("both parts of player "+std::to_string(player)+" have eyes");count.path=EyePath::both;return;}
+#else
     if(!eyes0 && !eyes1)return;
     if(eyes0 && eyes1){eye_failure("both parts of player "+std::to_string(player)+" have eyes");return;}
+#endif
     const e::Pivots& pivots=*(eyes0?part[0]:part[1])->eyes;
     require(player<e::kPlayers,"eye player outside 0..3");
     const uint32_t table=REX_LOAD_U32(e::kPivotPointers+slot*4);
@@ -378,6 +438,9 @@ void eyes(PPCContext& ctx,uint8_t* base,uint32_t player,uint32_t slot) {
     e::Correct(slots,head,native,pivots);
     for(size_t b=0;b<2;++b)for(uint32_t j=0;j<3;++j)REX_STORE_U32(palette+e::kEyeSlots[b]+(12+j)*4,std::bit_cast<uint32_t>(slots[b][12+j]));
     std::lock_guard lock(registry_mutex);++eye_corrections;
+#ifdef DOA4_DOA2U_EYE_COUNTERS
+    count.path=EyePath::corrected;
+#endif
   }catch(const std::exception& ex){eye_failure(ex.what());}
   catch(...){eye_failure("unknown error");}
 }
@@ -414,9 +477,65 @@ void neck_error() {
     if(log)REXLOG_ERROR("DOA2U neck rejected: error");
   }catch(...){}
 }
+#ifdef DOA4_DOA2U_EYE_COUNTERS
+// DOA2U fix 4 (plan Task 5 Step 4 (A1r), ruling R4; test builds only): the owner log. neck_apply calls it once per frame
+// (main thread, before the frame's draws, on the select screen and in fights) before it takes the neck mutexes. It
+// reads the four owners' bytes (+0x3873F) and holder words (+0x38708, +0x3870C), each non-null holder's standing in the
+// eye hook's registry test (d: registered, ready, resource word unchanged; x: fails it; -: null), and the select box's
+// slot byte of each panel p (design G5, reader F4: the box calls the eye writer with s = the byte at kBoxSlotBase +
+// p * kBoxSlotStride + kBoxSlotByte). [holder] is read for every owner, also one whose byte is >= 4 (which neck_apply
+// skips): deliberate, the owner block is static memory holding 0 or a pointer the game wrote. Worker threads can be
+// live around this point, so the tuple is a diagnostic read, possibly mid-update. One INFO line when the tuple differs
+// from the last one logged (the first call always logs), at most kEyeOwnerLines lines per process; after the last one
+// nothing more is logged (no "suppressed" line). The comparison and the count are under registry_mutex; the line is
+// logged after it is released.
+constexpr uint32_t kBoxSlotBase=0x83033B40,kBoxSlotStride=156,kBoxSlotByte=33;
+constexpr uint64_t kEyeOwnerLines=64;
+struct EyeOwners {
+  std::array<uint32_t,4> player{};
+  std::array<uint32_t,8> holder{};  // [s * 2 + part]
+  std::array<char,8> status{};      // 'd', 'x' or '-', [s * 2 + part]
+  std::array<uint32_t,4> box{};
+  bool operator==(const EyeOwners&) const=default;
+};
+std::optional<EyeOwners> eye_owners_logged;  // the last tuple logged (under registry_mutex)
+uint64_t eye_owner_lines=0;                  // owner lines logged so far (under registry_mutex)
+void eye_owner_log(uint8_t* base) {
+  namespace e=doa2u_eyes;
+  EyeOwners t;
+  for(uint32_t s=0;s<e::kEyeOwners;++s) {
+    const uint32_t owner=e::kOwnerBase+s*e::kOwnerStride;
+    t.player[s]=REX_LOAD_U8(owner+e::kOwnerPlayer);
+    for(uint32_t k=0;k<2;++k) {
+      const uint32_t holder=REX_LOAD_U32(owner+e::kOwnerHolders+k*4);
+      t.holder[s*2+k]=holder;
+      if(!holder){t.status[s*2+k]='-';continue;}
+      const uint32_t model=REX_LOAD_U32(holder);
+      std::lock_guard lock(registry_mutex);const auto found=registry.find(model);
+      t.status[s*2+k]=found==registry.end() || !found->second->ready || REX_LOAD_U32(model)!=found->second->resource?'x':'d';
+    }
+  }
+  for(uint32_t p=0;p<e::kPlayers;++p)t.box[p]=REX_LOAD_U8(kBoxSlotBase+p*kBoxSlotStride+kBoxSlotByte);
+  {
+    std::lock_guard lock(registry_mutex);
+    if(eye_owner_lines>=kEyeOwnerLines || eye_owners_logged==t)return;
+    eye_owners_logged=t;++eye_owner_lines;
+  }
+  REXLOG_INFO("DOA2U eye owners: s0 p={} h=0x{:08x}/0x{:08x} r={}{} s1 p={} h=0x{:08x}/0x{:08x} r={}{} "
+      "s2 p={} h=0x{:08x}/0x{:08x} r={}{} s3 p={} h=0x{:08x}/0x{:08x} r={}{} box={},{},{},{}",
+      t.player[0],t.holder[0],t.holder[1],t.status[0],t.status[1],t.player[1],t.holder[2],t.holder[3],t.status[2],t.status[3],
+      t.player[2],t.holder[4],t.holder[5],t.status[4],t.status[5],t.player[3],t.holder[6],t.holder[7],t.status[6],t.status[7],
+      t.box[0],t.box[1],t.box[2],t.box[3]);
+}
+#endif
 void neck_apply(PPCContext& ctx,uint8_t* base) {
   (void)ctx;
   if(neck_off)return;
+#ifdef DOA4_DOA2U_EYE_COUNTERS
+  // the owner log (test builds only) in its own try: a throw there writes nothing, never escapes the hook and never
+  // skips the apply below
+  try{eye_owner_log(base);}catch(...){}
+#endif
   namespace e=doa2u_eyes;namespace n=doa2u_neck;
   try {
     uint64_t calls=0,corrections=0,model=0,mix=0,tworow=0,table=0,character=0,twoslot=0,rewritten=0,unpaired=0,stale=0;

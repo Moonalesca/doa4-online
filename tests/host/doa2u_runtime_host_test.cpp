@@ -3025,6 +3025,435 @@ void NeckOffValueIsOn(const char* value, const char* scratch) {
 void CaseNeckOffValueZeroIsOn() { NeckOffValueIsOn("0", "neck_z0"); }
 void CaseNeckOffValueTenIsOn() { NeckOffValueIsOn("10", "neck_z1"); }
 
+// ---- DOA2U fix 4 Task 5 (plan P7, design G5; test builds only): the eye hook's counters and the owner log ----------
+// Cases (a)-(f) are compiled only WITH DOA4_DOA2U_EYE_COUNTERS (the runtime runner's second argument:
+// "" /DDOA4_DOA2U_EYE_COUNTERS), case (g) only WITHOUT it: each check is written for the one build it is compiled into.
+// Every expected line is built here from P7's and R4's text (whole-line compares), never by the runtime's formatting.
+// Eye fixtures as Task 9's: player p = 1, slot s = 2, owner s's byte +0x3873F, holders +0x38708 / +0x3870C.
+
+#ifdef DOA4_DOA2U_EYE_COUNTERS
+struct EyeCounts {
+  uint64_t owner = 0, nohold = 0, noeyes = 0, both = 0, corrected = 0, failed = 0;
+};
+EyeCounts Times(EyeCounts c, uint64_t k) {
+  c.owner *= k;
+  c.nohold *= k;
+  c.noeyes *= k;
+  c.both *= k;
+  c.corrected *= k;
+  c.failed *= k;
+  return c;
+}
+// The whole stored line (the shim's "INFO " prefix, single spaces); calls = the sum of the six paths (P7).
+std::string EyeLine(const std::string& p, const EyeCounts& c) {
+  const auto n = [](uint64_t v) { return std::to_string(v); };
+  return "INFO DOA2U eye counters p=" + p + " calls=" +
+         n(c.owner + c.nohold + c.noeyes + c.both + c.corrected + c.failed) + " owner=" + n(c.owner) +
+         " nohold=" + n(c.nohold) + " noeyes=" + n(c.noeyes) + " both=" + n(c.both) + " corrected=" + n(c.corrected) +
+         " failed=" + n(c.failed);
+}
+// Exactly `total` counter lines in the log, and each wanted line exactly once.
+void CheckEyeLines(const char* when, int total, const std::vector<std::string>& want) {
+  const int lines = CountLines("DOA2U eye counters");
+  if (lines != total) std::printf("  %s: %d counter lines, want %d\n", when, lines, total);
+  CHECK(lines == total);
+  for (const auto& w : want) {
+    const int n = CountExact(w);
+    if (n != 1) std::printf("  %s: %d times, want once: %s\n", when, n, w.c_str());
+    CHECK(n == 1);
+  }
+}
+// (a) One path on one bucket: after the first call its line alone (calls=1, that path 1); after the 600th call exactly
+// two lines, the second with calls=600 and that path 600, the other five 0. after1 / after600 add the case's own checks.
+void CheckEyePath(const std::string& p, const EyeCounts& one, const std::function<void()>& call,
+                  const std::function<void()>& after1 = {}, const std::function<void()>& after600 = {}) {
+  CHECK(CountLines("DOA2U eye counters") == 0);  // nothing counted before the first call
+  call();
+  CheckEyeLines("after call 1", 1, {EyeLine(p, one)});
+  if (after1) after1();
+  for (int i = 1; i < 599; ++i) call();
+  CheckEyeLines("after call 599", 1, {EyeLine(p, one)});
+  call();
+  CheckEyeLines("after call 600", 2, {EyeLine(p, one), EyeLine(p, Times(one, 600))});
+  if (after600) after600();
+}
+// Task 9's applied fixture (eyes_applied_to_registered_instance): eyesA on kModel, bound; owner s byte p, part 0 = kHolder.
+void EyeFxApplied(const Scratch& s) {
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", BuildResource(), &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP, kHolder);
+}
+// Owner s byte p with part 0 = kNeckHolder3 -> kModel2 over kResource, never bound (not registered), part 1 = kHolder2
+// -> kModelB (the case binds kModelB over kResource2 with its own package).
+void EyeOwnerUnregisteredBesideB() {
+  uint8_t* base = Guest();
+  base[OwnerAt(kEyeS) + eyes::kOwnerPlayer] = uint8_t(kEyeP);
+  Put32(OwnerAt(kEyeS) + eyes::kOwnerHolders, kNeckHolder3);
+  Put32(OwnerAt(kEyeS) + eyes::kOwnerHolders + 4, kHolder2);
+  Put32(kNeckHolder3, kModel2);
+  Put32(kModel2, kResource);
+  Put32(kHolder2, kModelB);
+}
+
+// (a) owner: owner s's byte is p + 1, so the cross-check returns. Bucket p=1.
+void CaseEyeCountersOwner() {
+  Scratch s("eyec_owner");
+  EyeFxApplied(s);
+  SetOwner(kEyeS, kEyeP + 1, kHolder);
+  CheckEyePath("1", {.owner = 1}, [] { RunEyeWriter(); }, [] { CHECK(EyesUnchanged()); });
+  CHECK(Rejected() == 0);
+  if (g_failures) DumpLog();
+}
+// (a) nohold: both holder words zero.
+void CaseEyeCountersNoholdZero() {
+  Scratch s("eyec_nohold_zero");
+  EyeFxApplied(s);
+  SetOwner(kEyeS, kEyeP, 0, 0);
+  CheckEyePath("1", {.nohold = 1}, [] { RunEyeWriter(); }, [] { CHECK(EyesUnchanged()); });
+  CHECK(Rejected() == 0);
+  if (g_failures) DumpLog();
+}
+// (a) nohold: part 0's holder non-zero, its model never bound (not registered); part 1 zero.
+void CaseEyeCountersNoholdUnregistered() {
+  Scratch s("eyec_nohold_unreg");
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", BuildResource(), &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Put32(kModel, kResource);  // the model object exists but was never bound
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP, kHolder);
+  CHECK(Guest()[OwnerAt(kEyeS) + eyes::kOwnerPlayer] == kEyeP);  // the owner test passes: not `owner`
+  CheckEyePath("1", {.nohold = 1}, [] { RunEyeWriter(); }, [] { CHECK(EyesUnchanged()); });
+  CHECK(Rejected() == 0);
+  if (g_failures) DumpLog();
+}
+// (a) noeyes: part 0 = a registered, ready DOA2U package without an eyes file.
+void CaseEyeCountersNoeyes() {
+  Scratch s("eyec_noeyes");
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "plain", BuildResource(), nullptr)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP, kHolder);
+  CheckEyePath("1", {.noeyes = 1}, [] { RunEyeWriter(); }, [] { CHECK(EyesUnchanged()); });
+  CHECK(Rejected() == 0);
+  if (g_failures) DumpLog();
+}
+// (a) both, and (e): both parts carry eyes. The existing rejection line still comes (1 after one call, 3 = its cap after
+// 600) and the slots stay as written; the counter is `both`, not `failed`.
+void CaseEyeCountersBoth() {
+  Scratch s("eyec_both");
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "partA", BuildResource(), &kEyesA),
+                                 EyePackage(s, "partB", BuildResource2(), &kEyesB)}, &threw);
+  CHECK(!threw && r.loaded == 2);
+  BindTo(kModel, kResource);
+  BindTo(kModelB, kResource2);
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP, kHolder, kHolder2);
+  CheckEyePath(
+      "1", {.both = 1}, [] { RunEyeWriter(); },
+      [] {
+        CHECK(Rejected() == 1);
+        CHECK(CountExact("ERROR DOA2U eyes rejected: both parts of player 1 have eyes") == 1);
+        CHECK(EyesUnchanged());
+      },
+      [] {
+        CHECK(Rejected() == 3);
+        CHECK(EyesUnchanged());
+      });
+  if (g_failures) DumpLog();
+}
+// (a) corrected, and (e): the slots are corrected exactly as eyes_applied_to_registered_instance expects, after the
+// first call and after the 600th.
+void CaseEyeCountersCorrected() {
+  Scratch s("eyec_corrected");
+  EyeFxApplied(s);
+  CheckEyePath(
+      "1", {.corrected = 1}, [] { RunEyeWriter(); }, [] { CHECK(EyesCorrected(kEyesA)); },
+      [] {
+        CHECK(EyesCorrected(kEyesA));
+        CHECK(Rejected() == 0);
+      });
+  if (g_failures) DumpLog();
+}
+// (a) failed: s = 4 (the slot require runs before the owner test); slot 4's pivot pointer is set to the table, so only
+// the bound refuses it.
+void CaseEyeCountersFailedSlot4() {
+  Scratch s("eyec_failed_slot4");
+  EyeFxApplied(s);
+  SetEyeGuest(kEyeP, 4);
+  CheckEyePath(
+      "1", {.failed = 1}, [] { RunEyeWriter(kEyeP, 4); },
+      [] {
+        CHECK(CountExact("ERROR DOA2U eyes rejected: eye slot outside 0..3") == 1);
+        CHECK(EyesUnchanged());
+      });
+  if (g_failures) DumpLog();
+}
+// (a) failed: player 4 with owner s's byte 4 (the owner test passes) and one bound eyes package: the player require
+// refuses. Bucket `other`. Then one call on p = 3 (owner byte 3): its own first-call line, so bucket 3 held none of
+// player 4's calls.
+void CaseEyeCountersFailedPlayer4() {
+  Scratch s("eyec_failed_player4");
+  EyeFxApplied(s);
+  SetEyeGuest(4);
+  SetOwner(kEyeS, 4, kHolder);
+  CheckEyePath(
+      "other", {.failed = 1}, [] { RunEyeWriter(4); },
+      [] {
+        CHECK(CountExact("ERROR DOA2U eyes rejected: eye player outside 0..3") == 1);
+        CHECK(EyesUnchanged(4));
+      });
+  SetEyeGuest(3);
+  SetOwner(kEyeS, 3, kHolder);
+  RunEyeWriter(3);
+  CHECK(EyesCorrected(kEyesA, 3));
+  CheckEyeLines("after p=3's call", 3, {EyeLine("3", {.corrected = 1})});
+  if (g_failures) DumpLog();
+}
+// (a) failed: slot s's pivot table pointer one below the image (the stand-in reads committed rows elsewhere).
+void CaseEyeCountersFailedTable() {
+  Scratch s("eyec_failed_table");
+  EyeFxApplied(s);
+  Put32(eyes::kPivotPointers + kEyeS * 4, eyes::kImageBegin - 1);
+  g_eye_writer_table_override = kPivotTable;
+  CheckEyePath(
+      "1", {.failed = 1}, [] { RunEyeWriter(); },
+      [] {
+        CHECK(CountExact("ERROR DOA2U eyes rejected: eye pivot table outside the game image") == 1);
+        CHECK(EyesUnchanged());
+      });
+  g_eye_writer_table_override = 0;
+  if (g_failures) DumpLog();
+}
+// (a) boundary of nohold / noeyes: part 0 not registered, part 1 a ready package without eyes: `noeyes`.
+void CaseEyeCountersNoeyesBesideUnregistered() {
+  Scratch s("eyec_noeyes_unreg");
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "plainB", BuildResource2(), nullptr)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  BindTo(kModelB, kResource2);
+  SetEyeGuest();
+  EyeOwnerUnregisteredBesideB();
+  CheckEyePath("1", {.noeyes = 1}, [] { RunEyeWriter(); }, [] { CHECK(EyesUnchanged()); });
+  if (g_failures) DumpLog();
+}
+// (a) boundary: part 0 not registered, part 1 a ready package with eyes: `corrected` (by part 1's pivots).
+void CaseEyeCountersCorrectedBesideUnregistered() {
+  Scratch s("eyec_corrected_unreg");
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "headB", BuildResource2(), &kEyesB)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  BindTo(kModelB, kResource2);
+  SetEyeGuest();
+  EyeOwnerUnregisteredBesideB();
+  CheckEyePath("1", {.corrected = 1}, [] { RunEyeWriter(); }, [] { CHECK(EyesCorrected(kEyesB)); });
+  if (g_failures) DumpLog();
+}
+// (a) the last numbered bucket: p = 3, corrected.
+void CaseEyeCountersP3() {
+  Scratch s("eyec_p3");
+  EyeFxApplied(s);
+  SetEyeGuest(3);
+  SetOwner(kEyeS, 3, kHolder);
+  CheckEyePath("3", {.corrected = 1}, [] { RunEyeWriter(3); }, [] { CHECK(EyesCorrected(kEyesA, 3)); });
+  if (g_failures) DumpLog();
+}
+// (b) A mixed run on p = 1: 200 owner, then 150 noeyes (part 1 = a ready package without eyes), then 250 corrected.
+// The 600th call's line shows each and calls = 600.
+void CaseEyeCountersMixed() {
+  Scratch s("eyec_mixed");
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", BuildResource(), &kEyesA),
+                                 EyePackage(s, "plainB", BuildResource2(), nullptr)}, &threw);
+  CHECK(!threw && r.loaded == 2);
+  BindTo(kModel, kResource);
+  BindTo(kModelB, kResource2);
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP + 1, kHolder);
+  for (int i = 0; i < 200; ++i) RunEyeWriter();
+  SetOwner(kEyeS, kEyeP, 0, kHolder2);
+  for (int i = 0; i < 150; ++i) RunEyeWriter();
+  SetOwner(kEyeS, kEyeP, kHolder);
+  for (int i = 0; i < 249; ++i) RunEyeWriter();
+  CheckEyeLines("after call 599", 1, {EyeLine("1", {.owner = 1})});
+  RunEyeWriter();
+  CHECK(EyesCorrected(kEyesA));
+  CheckEyeLines("after call 600", 2,
+                {EyeLine("1", {.owner = 1}), EyeLine("1", {.owner = 200, .noeyes = 150, .corrected = 250})});
+  if (g_failures) DumpLog();
+}
+// (c) The crossing: 1 call -> one line; 599 -> one; 600 -> two; 1199 -> two; 1200 -> three (owner path, p = 1).
+void CaseEyeCountersCrossing() {
+  Scratch s("eyec_crossing");
+  EyeFxApplied(s);
+  SetOwner(kEyeS, kEyeP + 1, kHolder);
+  const auto run = [](int n) {
+    for (int i = 0; i < n; ++i) RunEyeWriter();
+  };
+  run(1);
+  CheckEyeLines("after call 1", 1, {EyeLine("1", {.owner = 1})});
+  run(598);
+  CheckEyeLines("after call 599", 1, {});
+  run(1);
+  CheckEyeLines("after call 600", 2, {EyeLine("1", {.owner = 600})});
+  run(599);
+  CheckEyeLines("after call 1199", 2, {});
+  run(1);
+  CheckEyeLines("after call 1200", 3, {EyeLine("1", {.owner = 1}), EyeLine("1", {.owner = 600}),
+                                       EyeLine("1", {.owner = 1200})});
+  if (g_failures) DumpLog();
+}
+// (d) Buckets: 300 calls on p = 2 first, then 600 on p = 1 (owner s's byte 3: the owner path for both). No crossing line
+// after p = 1's 300th call (a count over all players would cross there); one, p=1 calls=600, after its 600th.
+void CaseEyeCountersBuckets() {
+  Scratch s("eyec_buckets");
+  EyeFxApplied(s);
+  SetOwner(kEyeS, 3, kHolder);
+  for (int i = 0; i < 300; ++i) RunEyeWriter(2);
+  CheckEyeLines("after p=2's 300 calls", 1, {EyeLine("2", {.owner = 1})});
+  for (int i = 0; i < 300; ++i) RunEyeWriter(1);
+  CheckEyeLines("after p=1's 300th call", 2, {EyeLine("2", {.owner = 1}), EyeLine("1", {.owner = 1})});
+  for (int i = 0; i < 300; ++i) RunEyeWriter(1);
+  CheckEyeLines("after p=1's 600th call", 3,
+                {EyeLine("2", {.owner = 1}), EyeLine("1", {.owner = 1}), EyeLine("1", {.owner = 600})});
+  if (g_failures) DumpLog();
+}
+
+// (f) The owner log (plan Task 5 Step 4 (A1r), ruling R4), written by neck_apply before the neck window, once per change
+// of the tuple, at most 64 lines. The select box's slot byte of panel p sits at 0x83033B40 + p * 156 + 33 (design G5,
+// reader F4), written here at literal addresses; the bytes at +32 and +34 of each record hold 7, so a wrong offset or
+// stride prints another box=.
+constexpr uint32_t kBoxSlotAt[4] = {0x83033B61, 0x83033BFD, 0x83033C99, 0x83033D35};
+// s0: byte 0, part 0 = kHolder -> kModel (bound: d); s1: byte 1, part 0 = kNeckHolder3 -> kModel2 (never bound: x);
+// s2: byte 2, no holder; s3: byte 7 (>= 4: neck_apply skips it, the log still reads it), part 1 = kHolder (d).
+// Box bytes 3, 1, 0, 2.
+void EyeOwnersFixture(const Scratch& s) {
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "plain", BuildResource(), nullptr)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  uint8_t* base = Guest();
+  const uint32_t words[4][3] = {{0, kHolder, 0}, {1, kNeckHolder3, 0}, {2, 0, 0}, {7, 0, kHolder}};
+  for (uint32_t k = 0; k < 4; ++k) {
+    base[OwnerAt(k) + eyes::kOwnerPlayer] = uint8_t(words[k][0]);
+    Put32(OwnerAt(k) + eyes::kOwnerHolders, words[k][1]);
+    Put32(OwnerAt(k) + eyes::kOwnerHolders + 4, words[k][2]);
+  }
+  Put32(kHolder, kModel);
+  Put32(kNeckHolder3, kModel2);
+  Put32(kModel2, kResource);
+  const uint8_t box[4] = {3, 1, 0, 2};
+  for (uint32_t p = 0; p < 4; ++p) {
+    CHECK(kBoxSlotAt[p] == 0x83033B40u + p * 156u + 33u);
+    base[kBoxSlotAt[p] - 1] = 7;
+    base[kBoxSlotAt[p]] = box[p];
+    base[kBoxSlotAt[p] + 1] = 7;
+  }
+}
+int OwnerLines() { return CountLines("DOA2U eye owners"); }
+void CheckOwnerLine(const char* when, int total, const std::string& want) {
+  const int lines = OwnerLines(), n = CountExact(want);
+  if (lines != total || n != 1) std::printf("  %s: %d owner lines (want %d), %d of: %s\n", when, lines, total, n, want.c_str());
+  CHECK(lines == total);
+  CHECK(n == 1);
+}
+void CaseEyeOwnersLog() {
+  Scratch s("eyeo_log");
+  EyeOwnersFixture(s);
+  CHECK(OwnerLines() == 0);
+  CHECK(NeckApplied(NeckApply()));
+  CheckOwnerLine("first call", 1,
+                 "INFO DOA2U eye owners: s0 p=0 h=0x00300000/0x00000000 r=d- s1 p=1 h=0x00300200/0x00000000 r=x- "
+                 "s2 p=2 h=0x00000000/0x00000000 r=-- s3 p=7 h=0x00000000/0x00300000 r=-d box=3,1,0,2");
+  CHECK(NeckApplied(NeckApply()));
+  CHECK(OwnerLines() == 1);  // nothing changed: nothing logged
+  uint8_t* base = Guest();
+  base[OwnerAt(2) + eyes::kOwnerPlayer] = 3;  // an owner byte
+  CHECK(NeckApplied(NeckApply()));
+  CheckOwnerLine("owner byte", 2,
+                 "INFO DOA2U eye owners: s0 p=0 h=0x00300000/0x00000000 r=d- s1 p=1 h=0x00300200/0x00000000 r=x- "
+                 "s2 p=3 h=0x00000000/0x00000000 r=-- s3 p=7 h=0x00000000/0x00300000 r=-d box=3,1,0,2");
+  Put32(OwnerAt(2) + eyes::kOwnerHolders, 0x00300300);  // one holder word, byte unchanged ([0x00300300] = 0: x)
+  CHECK(NeckApplied(NeckApply()));
+  CheckOwnerLine("holder word", 3,
+                 "INFO DOA2U eye owners: s0 p=0 h=0x00300000/0x00000000 r=d- s1 p=1 h=0x00300200/0x00000000 r=x- "
+                 "s2 p=3 h=0x00300300/0x00000000 r=x- s3 p=7 h=0x00000000/0x00300000 r=-d box=3,1,0,2");
+  BindTo(kModel2, kResource);  // s1's holder word unchanged, its model now bound: x -> d
+  CHECK(NeckApplied(NeckApply()));
+  CheckOwnerLine("status only", 4,
+                 "INFO DOA2U eye owners: s0 p=0 h=0x00300000/0x00000000 r=d- s1 p=1 h=0x00300200/0x00000000 r=d- "
+                 "s2 p=3 h=0x00300300/0x00000000 r=x- s3 p=7 h=0x00000000/0x00300000 r=-d box=3,1,0,2");
+  base[kBoxSlotAt[2]] = 9;  // one box byte
+  CHECK(NeckApplied(NeckApply()));
+  CheckOwnerLine("box byte", 5,
+                 "INFO DOA2U eye owners: s0 p=0 h=0x00300000/0x00000000 r=d- s1 p=1 h=0x00300200/0x00000000 r=d- "
+                 "s2 p=3 h=0x00300300/0x00000000 r=x- s3 p=7 h=0x00000000/0x00300000 r=-d box=3,1,9,2");
+  // 80 further changes, each tuple different from the one before (panel 3's byte 10, 11, ... 89): lines 6..64, then
+  // nothing (the 64th line is box=...,68; the 65th change, box=...,69, is not logged)
+  bool all_differ = true;
+  for (int i = 0; i < 80; ++i) {
+    const uint8_t v = uint8_t(10 + i);
+    if (base[kBoxSlotAt[3]] == v) all_differ = false;
+    base[kBoxSlotAt[3]] = v;
+    CHECK(NeckApplied(NeckApply()));
+    if (i == 58) CHECK(OwnerLines() == 64);
+  }
+  CHECK(all_differ);
+  CHECK(OwnerLines() == 64);
+  CHECK(CountExact("INFO DOA2U eye owners: s0 p=0 h=0x00300000/0x00000000 r=d- s1 p=1 h=0x00300200/0x00000000 r=d- "
+                   "s2 p=3 h=0x00300300/0x00000000 r=x- s3 p=7 h=0x00000000/0x00300000 r=-d box=3,1,9,68") == 1);
+  CHECK(CountExact("INFO DOA2U eye owners: s0 p=0 h=0x00300000/0x00000000 r=d- s1 p=1 h=0x00300200/0x00000000 r=d- "
+                   "s2 p=3 h=0x00300300/0x00000000 r=x- s3 p=7 h=0x00000000/0x00300000 r=-d box=3,1,9,69") == 0);
+  CHECK(CountLines("eye owner") == 64);  // no other line about the owners (no "suppressed" line)
+  if (g_failures) DumpLog();
+}
+// (f) DOA4_DOA2U_NECK_OFF=1: neck_apply returns first, so no owner line, while the hook is set and the wrapper ran.
+void CaseEyeOwnersNeckOff() {
+#if defined(_WIN32)
+  CHECK(_putenv_s("DOA4_DOA2U_NECK_OFF", "1") == 0);
+#else
+  CHECK(setenv("DOA4_DOA2U_NECK_OFF", "1", 1) == 0);
+#endif
+  Scratch s("eyeo_neck_off");
+  EyeOwnersFixture(s);
+  CHECK(doa4::source_neck_apply_hook != nullptr);
+  CHECK(NeckApplied(NeckApply()));
+  Guest()[OwnerAt(2) + eyes::kOwnerPlayer] = 3;
+  CHECK(NeckApplied(NeckApply()));
+  CHECK(OwnerLines() == 0);
+  if (g_failures) DumpLog();
+}
+#endif  // DOA4_DOA2U_EYE_COUNTERS
+
+#ifndef DOA4_DOA2U_EYE_COUNTERS
+// (g) The default build: 600 corrected eye calls and two neck_apply calls with different owners log no counter line and
+// no owner line, beside the evidence that both hooks ran (the eyes corrected; the neck hook set and the wrapper run).
+void CaseEyeCountersDefaultSilent() {
+  Scratch s("eyec_default");
+  bool threw;
+  const auto r = InstallNoThrow({EyePackage(s, "eyesA", BuildResource(), &kEyesA)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+  SetEyeGuest();
+  SetOwner(kEyeS, kEyeP, kHolder);
+  for (int i = 0; i < 600; ++i) RunEyeWriter();
+  CHECK(EyesCorrected(kEyesA));
+  CHECK(CountLines("DOA2U eye counters") == 0);
+  CHECK(doa4::source_neck_apply_hook != nullptr);
+  CHECK(NeckApplied(NeckApply()));
+  Guest()[OwnerAt(0) + eyes::kOwnerPlayer] = 3;  // owner 0's byte 0 -> 3
+  CHECK(NeckApplied(NeckApply()));
+  CHECK(CountLines("DOA2U eye owners") == 0);
+  if (g_failures) DumpLog();
+}
+#endif  // !DOA4_DOA2U_EYE_COUNTERS
+
 // Fix 2b (DESIGN D4): the source head-chain hook accepts a filled alternate slot (runtime descriptor +0x64), because
 // DOA4's own chain code applies the alternate binding after the hooked step; the main-binding normal-program refusal
 // (+0x60) stays. Arguments: (pattern tag, object, main normal, alternate). One check per row, so a FAIL line names it.
@@ -3654,6 +4083,27 @@ const Case kCases[] = {
     {"neck_y_character_before_table", CaseNeckCharacterBeforeTable},
     {"neck_z0_off_value_0_is_on", CaseNeckOffValueZeroIsOn},
     {"neck_z1_off_value_10_is_on", CaseNeckOffValueTenIsOn},
+#ifdef DOA4_DOA2U_EYE_COUNTERS
+    {"eye_counters_a_owner", CaseEyeCountersOwner},
+    {"eye_counters_a_nohold_zero", CaseEyeCountersNoholdZero},
+    {"eye_counters_a_nohold_unregistered", CaseEyeCountersNoholdUnregistered},
+    {"eye_counters_a_noeyes", CaseEyeCountersNoeyes},
+    {"eye_counters_a_e_both", CaseEyeCountersBoth},
+    {"eye_counters_a_e_corrected", CaseEyeCountersCorrected},
+    {"eye_counters_a_failed_slot4", CaseEyeCountersFailedSlot4},
+    {"eye_counters_a_failed_player4", CaseEyeCountersFailedPlayer4},
+    {"eye_counters_a_failed_table", CaseEyeCountersFailedTable},
+    {"eye_counters_a_noeyes_beside_unregistered", CaseEyeCountersNoeyesBesideUnregistered},
+    {"eye_counters_a_corrected_beside_unregistered", CaseEyeCountersCorrectedBesideUnregistered},
+    {"eye_counters_a_p3", CaseEyeCountersP3},
+    {"eye_counters_b_mixed", CaseEyeCountersMixed},
+    {"eye_counters_c_crossing", CaseEyeCountersCrossing},
+    {"eye_counters_d_buckets", CaseEyeCountersBuckets},
+    {"eye_owners_f_log", CaseEyeOwnersLog},
+    {"eye_owners_f_neck_off", CaseEyeOwnersNeckOff},
+#else
+    {"eye_counters_g_default_silent", CaseEyeCountersDefaultSilent},
+#endif
     {"head_chain_output_rule", CaseHeadChainOutputRule},
     {"head_chain_output_wiring", CaseHeadChainOutputWiring},
     {"swap_lock_stripes", CaseSwapLockStripes},
