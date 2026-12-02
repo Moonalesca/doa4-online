@@ -1251,6 +1251,28 @@ std::vector<double> NpArange(double start, double stop, double step) {
 }
 
 size_t NpArgmax(std::span<const double>) { return SIZE_MAX; }
-double NpRoundDecimals(double, int) { return std::numeric_limits<double>::quiet_NaN(); }
+// X040 Task 7a: np.round(x, decimals) on a float64 array, numpy 1.26.3 PyArray_Round (numpy/core/src/multiarray/
+// calculation.c): decimals >= 0 gives rint(x * f) / f, decimals < 0 gives rint(x / f) * f, with f = power_of_ten(|d|)
+// (1e0..1e8 from its table, above that 1e9 times 10 per step). np.rint rounds half to even and keeps the sign of a zero
+// (np.rint(-0.4) is -0.0); inf and NaN pass through, so x * f overflowing to inf gives inf (as numpy does).
+double NpRoundDecimals(double x, int decimals) {
+  static constexpr double kP10[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8};
+  const int n = decimals >= 0 ? decimals : -decimals;
+  double f;
+  if (n < 9) {
+    f = kP10[n];
+  } else {
+    f = 1e9;
+    for (int i = n; i-- > 9;) f *= 10.0;
+  }
+  auto rint = [](double y) {
+    if (!std::isfinite(y)) return y;
+    const double r = CRound(y);
+    double out = std::fabs(y - r) == 0.5 ? 2.0 * CRound(y / 2.0) : r;  // RoundHalfEven, keeping the zero's sign below
+    if (out == 0.0) out = (std::bit_cast<uint64_t>(y) >> 63) ? -0.0 : 0.0;
+    return out;
+  };
+  return decimals >= 0 ? rint(x * f) / f : rint(x / f) * f;
+}
 
 }  // namespace doa4::suitconv::num

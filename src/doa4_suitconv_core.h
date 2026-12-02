@@ -261,6 +261,10 @@ struct Part {
   // X040 Task 6: neck_cover.keep_head_footprint's `part.src += ' head-piece footprint'`, the mark _trim_copy finds the
   // carried neck copy by (p.src.endswith('head-piece footprint')). The port keeps no src string.
   bool head_piece_copy = false;
+  // X040 Task 7a: chain_port.prep's p.chain_rigid (placed rigidly once, so a second chain on the part skips it) and
+  // p.chain_anchor (the A1 map's image of the chain pivot; build reads it as the pivot in model space).
+  bool chain_rigid = false;
+  Vec3 chain_anchor{};
 
   std::span<const uint8_t> Raw(size_t k) const {
     return std::span<const uint8_t>(raws.data() + k * raw_stride, raw_stride);

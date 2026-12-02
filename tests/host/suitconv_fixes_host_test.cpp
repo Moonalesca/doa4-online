@@ -17,6 +17,7 @@
 
 #include "../../src/doa4_gamefiles.h"
 #include "../../src/doa4_suits_picks.h"
+#include "../../src/doa4_suitconv_chains.h"
 #include "../../src/doa4_suitconv_core.h"
 #include "../../src/doa4_suitconv_hands.h"
 #include "../../src/doa4_suitconv_neck.h"
@@ -1331,6 +1332,455 @@ void TestNeckOpenLoops() {
   CKF(pos_ok, "welded positions equal E's pos (11 rows; row 5 is vertex 7's, the last assigned)");
 }
 
+// ---- X040 Task 7a: the chain port (chains::Prep / Build / MergeHead and their seams) on synthetic inputs ----
+// Every expected value below is printed by np_runs/x040/task7/chain_pins.py: the frozen snapshot's chain_port.py (copied,
+// then imported from the copy) run under interpreter E (numpy 1.26.3) on the SAME synthetic fixture that MakeChainFixture
+// builds here (a synthetic DOAX2 .cat with two kind-1 chains over one rule-A1 part, no game bytes). The pins block is
+// pasted from its output (np_runs/x040/task7/chain_pins.txt).
+namespace chain_pins {
+// chain_pins.py (np_runs/x040/task7) under E, numpy 1.26.3 ; q3 x = 0.0005 3f40624dd2f1a9fc
+static constexpr double kQ3x = 0x1.0624dd2f1a9fcp-11;
+// 768 bytes
+static const char* const kChainCatHex =
+    "000000000000000000000020000000000000000000000000000000000000000074647061636b00000000000000000000000000000000000000000000"
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000200000000000060"
+    "01000000000000200100000000000090ff0000000000000002005a003d4ccccd3dcccccd3e4ccccd3e99999a00000000bd800000bd80000000000000"
+    "00000000bc75c28fbccccccd000000003f800000400000004040000040800000112233440000010000000190000001a0000002000000021801020304"
+    "05060708aabbccdd000000000000000001005a003d4ccccd3dcccccd3e4ccccd3e99999a00000000bd800000bd8000000000000000000000bc75c28f"
+    "bccccccd000000003f8000004000000040400000408000001122334400000100000002300000024000000270000002780102030405060708aabbccdd"
+    "0000000000000000000300000000000000000000bd4ccccd3d23d70a0000000000000000000200003f8000003c23d70abd75c28f3cf5c28fbdcccccd"
+    "3d4ccccd0004000000000000bca3d70abd8f5c293cf5c28f3d23d70a3d4ccccd02030000000000003d4ccccd000000003ca3d70a0000000000000000"
+    "00ff000000000000000000000000000000000000000000000000000000000000ffff000500000000000000000000000080000000bd4ccccd00000000"
+    "3f8000003c23d70abd4ccccd800000003f8000004479c00040e00000410000004110000080000000bdcccccd80000000800000004479c00800000000"
+    "00000000000000000000000000000000000000000000000000000001000000208000004000000060ffffffff00000000000000000000000000000000"
+    "000000000000000000000000fffe00050000000000000000000000003ca3d70a80000000000000000000000000000000bcf5c28f0000000000000000"
+    "4479c0000000000000000000000000000000002000000060ffffffff0000000000000000000000000000000000000000";
+// 608 bytes
+static const char* const kChainSecHex =
+    "01000000000000200100000000000090ff00000000000000000000000000000002005a003d4ccccd3dcccccd3e4ccccd3e99999a3a449ba6bd3ca3d7"
+    "bd851eb800000000000000003dcccccdbca3d70a000000003f800000400000004040000040800000112233440000010000000190000001a0000001f0"
+    "000002000000000000000000aabbccdd000000000000000001005a003d4ccccd3dcccccd3e4ccccd3e99999a3a449ba6bd3ca3d7bd851eb800000000"
+    "000000003dcccccdbca3d70a000000003f80000040000000404000004080000011223344000001000000021000000220000002500000025800000000"
+    "00000000aabbccdd0000000000000000000300003a83126f3c23d70abd50e5603d2740da0000000000000000000200003f8000003c343958bd79db22"
+    "3cf5c28fbdc51eb93d8147ae000400003a83126fbc3851ebbd9168733cf5c28f3d2e147b3d4ccccd02030000000000003d23d70abb03126f3ca22222"
+    "000000000000000000ff000000000000000000000000000000000000000000000000000000000000fffe000000000000000000000000000080000000"
+    "bd4ccccd000000003f8000003c23d70abd4ccccd800000003f8000004479c00000000000000000000000000080000000bdcccccd8000000080000000"
+    "4479c00000000000000000000000000001000001010000180100003001000048ffffffff000000000000000000000000fffe00000000000000000000"
+    "000000003ca3d70a80000000000000000000000000000000bcf5c28f00000000000000004479c0000000000000000000000000000100001801000048"
+    "ffffffff00000000";
+// 608 bytes
+static const char* const kChainSecNoPullHex =
+    "01000000000000200100000000000090ff00000000000000000000000000000002005a003d4ccccd3dcccccd3e4ccccd3e99999a3a449ba6bd3ca3d7"
+    "bd851eb80000000000000000bc75c28fbccccccd000000003f800000400000004040000040800000112233440000010000000190000001a0000001f0"
+    "000002000000000000000000aabbccdd000000000000000001005a003d4ccccd3dcccccd3e4ccccd3e99999a3a449ba6bd3ca3d7bd851eb800000000"
+    "00000000bc75c28fbccccccd000000003f80000040000000404000004080000011223344000001000000021000000220000002500000025800000000"
+    "00000000aabbccdd0000000000000000000300003a83126f3c23d70abd50e5603d2740da0000000000000000000200003f8000003c343958bd79db22"
+    "3cf5c28fbdc51eb93d8147ae000400003a83126fbc3851ebbd9168733cf5c28f3d2e147b3d4ccccd02030000000000003d23d70abb03126f3ca22222"
+    "000000000000000000ff000000000000000000000000000000000000000000000000000000000000fffe000000000000000000000000000080000000"
+    "bd4ccccd000000003f8000003c23d70abd4ccccd800000003f8000004479c00000000000000000000000000080000000bdcccccd8000000080000000"
+    "4479c00000000000000000000000000001000001010000180100003001000048ffffffff000000000000000000000000fffe00000000000000000000"
+    "000000003ca3d70a80000000000000000000000000000000bcf5c28f00000000000000004479c0000000000000000000000000000100001801000048"
+    "ffffffff00000000";
+// 72 bytes
+static const char* const kChainHeadHex =
+    "0100000000000020ff0000000000000000000000000000000000000000000000e3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0"
+    "a7aeb5bcc3cad1d8dfe6edf4";
+// 64 bytes
+static const char* const kChainRefCatHex =
+    "00000000000000000000001000000000010000000000010001000000000001100100000000000120ff00000000000000000000000000000000000000"
+    "00000000";
+// 688 bytes
+static const char* const kChainMergedHex =
+    "0100000000000020010000000000007001000000000000e0ff00000000000000e3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0"
+    "a7aeb5bcc3cad1d8dfe6edf4000000000000000001000000000000200100000000000090ff00000000000000000000000000000002005a003d4ccccd"
+    "3dcccccd3e4ccccd3e99999a3a449ba6bd3ca3d7bd851eb800000000000000003dcccccdbca3d70a000000003f800000400000004040000040800000"
+    "1122334400000150000001e0000001f000000240000002500000000000000000aabbccdd000000000000000001005a003d4ccccd3dcccccd3e4ccccd"
+    "3e99999a3a449ba6bd3ca3d7bd851eb800000000000000003dcccccdbca3d70a000000003f8000004000000040400000408000001122334400000150"
+    "0000026000000270000002a0000002a80000000000000000aabbccdd0000000000000000000300003a83126f3c23d70abd50e5603d2740da00000000"
+    "00000000000200003f8000003c343958bd79db223cf5c28fbdc51eb93d8147ae000400003a83126fbc3851ebbd9168733cf5c28f3d2e147b3d4ccccd"
+    "02030000000000003d23d70abb03126f3ca22222000000000000000000ff000000000000000000000000000000000000000000000000000000000000"
+    "fffe000000000000000000000000000080000000bd4ccccd000000003f8000003c23d70abd4ccccd800000003f8000004479c0000000000000000000"
+    "0000000080000000bdcccccd80000000800000004479c00000000000000000000000000001000001010000180100003001000048ffffffff00000000"
+    "0000000000000000fffe00000000000000000000000000003ca3d70a80000000000000000000000000000000bcf5c28f00000000000000004479c000"
+    "0000000000000000000000000100001801000048ffffffff00000000";
+static const char* const kChainState =
+    "o0 pal=\n"
+    "p0 owner=0 w=0 h4=- rigid=0 anchor=-\n"
+    " v 3f489374bc6a7efa,3feb1b3333333332,bfc0ef9db22d0e56 0:3ff0000000000000\n"
+    " v 3fb28f5c28f5c28f,3fea05bc01a36e2f,bfc8000000000000 0:3ff0000000000000\n"
+    " v 3f489374bc6a7efa,3fe91b3333333332,bfc8ef9db22d0e56 0:3ff0000000000000\n"
+    " v 3f85810624dd2f1b,3fe6000000000000,bfc8000000000000 0:3ff0000000000000\n"
+    " v 3fe051eb851eb852,3fe0000000000000,3fe0000000000000 0:3ff0000000000000\n"
+    "p2 owner=0 w=1 h4=- rigid=1 anchor=3f489374bc6a7efa,3fec9b3333333332,bfafbe76c8b43958\n"
+    " v 3f489374bc6a7efa,3feb1b3333333332,bfc0ef9db22d0e56 0:3ff0000000000000\n"
+    " v 3f489374bc6a7efa,3fe91b3333333332,bfc8ef9db22d0e56 0:3ff0000000000000\n"
+    " v 3f489374bc6a7efa,3fe91b3333333332,bfc8e79db22d0e56 0:3ff0000000000000\n"
+    " v bfaf9db22d0e5604,3fe71b3333333332,bfc0ef9db22d0e56 0:3ff0000000000000\n"
+    "o1 pal=0,2\n"
+    "p1 owner=1 w=0 h4=2 rigid=0 anchor=-\n"
+    " v bfaf9db22d0e5604,3fe71b3333333332,bfc0ef9db22d0e56 0:3fe0000000000000,2:3fe0000000000000\n"
+    " v 3fd3333333333333,3fd3d70a3d70a3d7,3fd3333333333333 0:3fe0000000000000,2:3fe0000000000000\n"
+    "o2 pal=\n"
+    "p3 owner=2 w=0 h4=- rigid=0 anchor=-\n"
+    " v 3fb0000000000000,3fea000000000000,bfc8000000000000 2:3ff0000000000000\n"
+    ;
+// AnchorSum order fixture: maps kMove p0 = 0, q0 = the terms, weights 1.0, piv0 = 0
+// sequential (Python sum from 0): ['3ff0000000000000', '3ff0000000000000', '0000000000000000']  pairwise: ['0000000000000000', '3ff0000000000000', '0000000000000000']
+// AnchorSum sign fixture: one term, weight -1.0, map output +0.0: Python sum ['0000000000000000', '0000000000000000', '0000000000000000']  first-term start ['8000000000000000', '8000000000000000', '8000000000000000']
+// GroupKeyOf (0.0005, 0.0025, 0.1235) -> ['0000000000000000', '3f60624dd2f1a9fc', '3fbfbe76c8b43958'] ; Python round ['3f50624dd2f1a9fc', '3f689374bc6a7efa', '3fbf7ced916872b0']
+// GroupKeyOf (-0.0025, 1.0005, -0.0005) -> ['bf60624dd2f1a9fc', '3ff0000000000000', '8000000000000000'] ; Python round ['bf689374bc6a7efa', '3ff0000000000000', 'bf50624dd2f1a9fc']
+// GroupKeyOf (0.7071067811865476, 0.0, -0.7071067811865476) -> ['3fe69fbe76c8b439', '0000000000000000', 'bfe69fbe76c8b439'] ; Python round ['3fe69fbe76c8b439', '0000000000000000', 'bfe69fbe76c8b439']
+// rest pull words 000000003dcccccdbca3d70a
+}  // namespace chain_pins
+
+static std::vector<uint8_t> FromHex(const char* h) {
+  std::vector<uint8_t> out;
+  for (size_t i = 0; h[i] && h[i + 1]; i += 2) {
+    auto nib = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+    out.push_back(static_cast<uint8_t>(nib(h[i]) * 16 + nib(h[i + 1])));
+  }
+  return out;
+}
+static std::string HexD(double v) {
+  char b[24];
+  std::snprintf(b, sizeof b, "%016llx", (unsigned long long)Bits(v));
+  return b;
+}
+static uint32_t BeU32(const std::vector<uint8_t>& b, size_t o) {
+  return o + 4 <= b.size() ? (uint32_t(b[o]) << 24 | uint32_t(b[o + 1]) << 16 | uint32_t(b[o + 2]) << 8 | b[o + 3]) : 0;
+}
+static size_t FirstDiff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+  size_t i = 0;
+  while (i < a.size() && i < b.size() && a[i] == b[i]) ++i;
+  return i;
+}
+
+// The fixture of chain_pins.py, built the same way (same literals, same part order: tag = Part::index).
+struct ChainFixture {
+  std::vector<std::unique_ptr<core::Part>> parts;
+  core::Model suit, body;
+  core::Maps maps;
+  core::PyDict<int64_t, int64_t> chan2id;
+  core::PyDict<int64_t, core::Vec3> bind4;
+  std::vector<std::optional<core::Object>> objects;
+  std::vector<tpr::ObjGeo> geos;
+};
+static tpr::Decl StrideDecl(uint32_t stride) {
+  tpr::Decl d;
+  core::Bytes t(16, 0);
+  t[4] = uint8_t(stride >> 24), t[5] = uint8_t(stride >> 16), t[6] = uint8_t(stride >> 8), t[7] = uint8_t(stride);
+  d.tails.push_back(t);
+  return d;
+}
+static core::RetargetMap Seg(core::Vec3 p0, core::Vec3 q0, int ax, double s) {
+  core::RetargetMap m;
+  m.kind = core::RetargetMap::kSeg;
+  m.p0 = p0, m.q0 = q0, m.ax = ax, m.s = s;
+  return m;
+}
+static std::unique_ptr<ChainFixture> MakeChainFixture() {
+  auto f = std::make_unique<ChainFixture>();
+  f->suit.name = "synth_suit";
+  f->suit.cat = std::make_shared<const core::Bytes>(FromHex(chain_pins::kChainCatHex));
+  f->suit.joint.Set(5, {0.0625, 0.875, -0.125});
+  f->suit.geo.resize(6);
+  f->suit.geo[5].decls.push_back(StrideDecl(0x20));
+  f->body.name = "synth_body";
+  f->body.joint.Set(0, {0.0, 0.9375, 0.0});
+  f->body.joint.Set(2, {0.0, 1.25, 0.0});
+  f->maps.maps.Set(0, Seg({0.0, 0.9375, 0.0}, {0.001, 0.95, 0.002}, 1, 1.0625));
+  f->maps.maps.Set(2, Seg({0.0, 1.25, 0.0}, {0.0, 1.3, -0.004}, 0, 0.96875));
+  f->chan2id.Set(0x9000, 0);
+  f->chan2id.Set(0x9002, 2);
+  f->chan2id.Set(0x9101, 2);
+  f->bind4.Set(0, {0.0, 0.94, 0.003});
+  f->bind4.Set(1, {0.0, 1.0, 0.0});
+  f->bind4.Set(2, {0.0, 1.31, -0.002});
+  const std::vector<core::Vec3> s{{0.0625, 0.8125, -0.1875}, {0.0625, 0.75, -0.25}, {0.0625, 0.75, -0.249755859375},
+                                  {0.0, 0.6875, -0.1875}};
+  const std::vector<core::Vec3> q2{{0.0628, 0.8125, -0.1875}, {0.0625, 0.8132, -0.1875}, {0.0625, 0.75, -0.2498779296875},
+                                   {chain_pins::kQ3x, 0.6875, -0.1875}, {0.5, 0.5, 0.5}};
+  const std::vector<core::Vec3> q1{{0.0, 0.6875, -0.187255859375}, {0.3, 0.3, 0.3}};
+  auto part = [&](int tag) {
+    f->parts.push_back(std::make_unique<core::Part>());
+    f->parts.back()->index = tag;
+    return f->parts.back().get();
+  };
+  auto w = [](std::initializer_list<std::pair<int64_t, double>> l) {
+    core::Weights x;
+    for (const auto& [b, v] : l) x.Put(b, v);
+    return x;
+  };
+  core::Part* Q2 = part(0);
+  for (const auto& v : q2) {
+    Q2->srcv.push_back({v, {}});
+    Q2->verts.push_back({{v[0] + 0.01, v[1], v[2]}, w({{0, 1.0}})});
+  }
+  Q2->has_srcv = true;
+  core::Part* Q1 = part(1);
+  for (const auto& v : q1) {
+    Q1->srcv.push_back({v, {}});
+    Q1->verts.push_back({{v[0], v[1] + 0.01, v[2]}, w({{0, 0.5}, {2, 0.5}})});
+  }
+  Q1->has_srcv = true;
+  Q1->h4 = std::vector<std::array<double, 4>>(2, {0.5, 0.5, 0.0, 0.0});
+  Q1->owner = 1;
+  core::Part* P = part(2);
+  P->has_model = true;
+  P->model = &f->suit;
+  P->obj_id = 5;
+  P->decl_index = 0;
+  P->owner = 1;
+  P->attach = core::AttachInfo{{{0, 0.75}, {2, 0.25}}, w({{0, 0.75}, {2, 0.25}}), 1, {0.0, -0.015625, 0.0078125}};
+  for (const auto& v : s) {
+    P->srcv.push_back({v, {{0, 0.75}, {2, 0.25}}});
+    P->verts.push_back({{v[0] + 0.002, v[1] + 0.001, v[2]}, w({{0, 0.75}, {2, 0.25}})});
+  }
+  P->has_srcv = true;
+  P->h4 = std::vector<std::array<double, 4>>(4, {0.75, 0.25, 0.0, 0.0});
+  core::Part* N = part(3);
+  N->native = core::NativeDecl{};
+  N->srcv.push_back({s[0], {}});
+  N->verts.push_back({s[0], w({{2, 1.0}})});
+  N->has_srcv = true;
+  N->owner = 2;
+  f->objects.push_back(core::Object{{Q2}, {}});
+  f->objects.push_back(core::Object{{Q1, P}, {0, 2}});
+  f->objects.push_back(core::Object{{N}, {}});
+  f->geos.resize(3);
+  f->geos[0].decls = {StrideDecl(0x14), StrideDecl(0x18)};
+  f->geos[1].decls = {StrideDecl(0x30)};
+  f->geos[2].decls = {StrideDecl(0x10)};
+  return f;
+}
+// chain_pins.state(objects): per object its palette, per part owner / writable / h4 / chain_rigid / chain_anchor, per
+// vertex the position bits and the weights in dict order.
+static std::string ChainState(const ChainFixture& f) {
+  std::string out;
+  for (size_t oi = 0; oi < f.objects.size(); ++oi) {
+    const auto& ob = f.objects[oi];
+    if (!ob) {
+      out += "o" + std::to_string(oi) + " none\n";
+      continue;
+    }
+    std::string pal;
+    for (int64_t b : ob->pal) pal += (pal.empty() ? "" : ",") + std::to_string(b);
+    out += "o" + std::to_string(oi) + " pal=" + pal + "\n";
+    for (const core::Part* p : ob->ps) {
+      out += "p" + std::to_string(p->index) + " owner=" + std::to_string(p->owner) + " w=" + std::to_string(int(p->writable)) +
+             " h4=" + (p->h4 ? std::to_string(p->h4->size()) : std::string("-")) + " rigid=" +
+             std::to_string(int(p->chain_rigid)) + " anchor=" +
+             (p->chain_rigid ? HexD(p->chain_anchor[0]) + "," + HexD(p->chain_anchor[1]) + "," + HexD(p->chain_anchor[2])
+                             : std::string("-")) +
+             "\n";
+      for (const core::Vert& v : p->verts) {
+        std::string ws;
+        for (const auto& [b, x] : v.w4.items()) ws += (ws.empty() ? "" : ",") + std::to_string(b) + ":" + HexD(x);
+        out += " v " + HexD(v.pos[0]) + "," + HexD(v.pos[1]) + "," + HexD(v.pos[2]) + " " + ws + "\n";
+      }
+    }
+  }
+  return out;
+}
+
+// chain_group_key: np.round(u / norm, 3) per component at .0005 boundaries (x * 1000 == k + 0.5 exactly): numpy's
+// half-even, NOT Python's round() and NOT half-away (both give the other neighbour on 0.0005, 0.0025, -0.0025, -0.0005).
+void TestChainGroupKey() {
+  Group("chain_group_key");
+  struct Row {
+    core::Vec3 in;
+    uint64_t want[3], py[3];
+  };
+  static const Row kRows[] = {
+      {{0.0005, 0.0025, 0.1235}, {0x0000000000000000, 0x3f60624dd2f1a9fc, 0x3fbfbe76c8b43958},
+       {0x3f50624dd2f1a9fc, 0x3f689374bc6a7efa, 0x3fbf7ced916872b0}},
+      {{-0.0025, 1.0005, -0.0005}, {0xbf60624dd2f1a9fc, 0x3ff0000000000000, 0x8000000000000000},
+       {0xbf689374bc6a7efa, 0x3ff0000000000000, 0xbf50624dd2f1a9fc}},
+      {{0.70710678118654757, 0.0, -0.70710678118654757}, {0x3fe69fbe76c8b439, 0x0000000000000000, 0xbfe69fbe76c8b439},
+       {0x3fe69fbe76c8b439, 0x0000000000000000, 0xbfe69fbe76c8b439}}};
+  int differ_py = 0;
+  for (const Row& r : kRows) {
+    const core::Vec3 k = chains::GroupKeyOf(r.in);
+    for (int c = 0; c < 3; ++c) {
+      CKF(Bits(k[c]) == r.want[c], "GroupKeyOf(%.17g)[%d] = %s, np.round %016llx", r.in[c], c, HexD(k[c]).c_str(),
+          (unsigned long long)r.want[c]);
+      differ_py += r.want[c] != r.py[c];
+    }
+  }
+  CKF(differ_py == 5, "the fixture holds 5 components where Python's round() differs from numpy's (%d)", differ_py);
+}
+
+// chain_sum_order: the anchor `sum(wt * maps[bb](piv0) ...)` is Python's sequential sum from the int 0 (census row 16).
+// Order fixture (kMove maps, weights 1.0): x terms 1, 1e16, -1e16, 1 -> sequential 1.0, NOT the pairwise
+// (1 + 1e16) + (-1e16 + 1) = 0.0. Sign fixture: one term -1.0 * (+0.0) = -0.0 -> +0.0 (0 + -0.0), NOT -0.0 (a sum started
+// from the first term).
+void TestChainSumOrder() {
+  Group("chain_sum_order");
+  core::Maps maps;
+  auto mv = [](core::Vec3 q0) {
+    core::RetargetMap m;
+    m.kind = core::RetargetMap::kMove;
+    m.q0 = q0;
+    return m;
+  };
+  maps.maps.Set(10, mv({1.0, 0.1, 0.0}));
+  maps.maps.Set(11, mv({1e16, 0.2, 0.0}));
+  maps.maps.Set(12, mv({-1e16, 0.3, 0.0}));
+  maps.maps.Set(13, mv({1.0, 0.4, 0.0}));
+  maps.maps.Set(20, mv({0.0, 0.0, 0.0}));
+  const core::Vec3 a = chains::AnchorSum({{10, 1.0}, {11, 1.0}, {12, 1.0}, {13, 1.0}}, maps, {0.0, 0.0, 0.0});
+  CKF(Bits(a[0]) == 0x3ff0000000000000 && Bits(a[1]) == 0x3ff0000000000000 && Bits(a[2]) == 0,
+      "AnchorSum = %s %s %s, Python sum 3ff0000000000000 3ff0000000000000 0 (pairwise gives x = 0)", HexD(a[0]).c_str(),
+      HexD(a[1]).c_str(), HexD(a[2]).c_str());
+  const core::Vec3 z = chains::AnchorSum({{20, -1.0}}, maps, {0.0, 0.0, 0.0});
+  CKF(Bits(z[0]) == 0 && Bits(z[1]) == 0 && Bits(z[2]) == 0, "AnchorSum of -1.0 * (+0.0) = %s %s %s, Python sum +0.0",
+      HexD(z[0]).c_str(), HexD(z[1]).c_str(), HexD(z[2]).c_str());
+}
+
+// chain_rest_pull_bytes: WriteRecordHeader writes the pivot at +0x14 and, with rest_pull, the words of
+// struct.pack('>3f', 0, 0.10, -0.02) = 00000000 3dcccccd bca3d70a at +0x24 (E); without it +0x24 keeps its bytes.
+void TestChainRestPullBytes() {
+  Group("chain_rest_pull_bytes");
+  for (bool pull : {true, false}) {
+    std::vector<uint8_t> rec(0x68, 0xEE);
+    chains::WriteRecordHeader(rec, {0.25, -0.5, 1.0}, pull);
+    CKF(BeU32(rec, 0x14) == 0x3e800000 && BeU32(rec, 0x18) == 0xbf000000 && BeU32(rec, 0x1C) == 0x3f800000,
+        "pull %d: pivot words %08x %08x %08x", int(pull), BeU32(rec, 0x14), BeU32(rec, 0x18), BeU32(rec, 0x1C));
+    const bool words = pull ? (BeU32(rec, 0x24) == 0 && BeU32(rec, 0x28) == 0x3dcccccd && BeU32(rec, 0x2C) == 0xbca3d70a)
+                            : (BeU32(rec, 0x24) == 0xEEEEEEEE && BeU32(rec, 0x28) == 0xEEEEEEEE && BeU32(rec, 0x2C) == 0xEEEEEEEE);
+    CKF(words, "pull %d: +0x24 words %08x %08x %08x", int(pull), BeU32(rec, 0x24), BeU32(rec, 0x28), BeU32(rec, 0x2C));
+    size_t other = 0;
+    for (size_t i = 0; i < rec.size(); ++i) other += (i < 0x14 || i >= 0x30 || (!pull && i >= 0x20)) && rec[i] != 0xEE;
+    CKF(other == 0, "pull %d: %zu bytes outside +0x14..+0x2F changed", int(pull), other);
+  }
+}
+
+// chain_synth: Prep then Build (with and without the rest pull) and MergeHead on the fixture, each equal to E's
+// chain_port output; the C blocks' -0.0 words survive (census row 21); the rest pull is on BOTH records (+0x24).
+// The fixture puts the chain part in a skinned object (it moves to object 0, the rigid object of bone 0, its h4 dropped),
+// two chains on that one part (the second skips the placement), a D word with bit 0x80 in its decl byte and one seam
+// duplicate, a sphere, a capsule, an ellipsoid and a bone-2 sphere, and seam partners: one at 0.3 mm (hit), one at
+// 0.7 mm (miss: NOT < 0.001), one at exactly 0.0005 (miss: strict <), one equidistant (2^-13) from vertices 1 and 2
+// (argmin takes vertex 1, NOT the last tie), one FLOAT16_4 partner (position only, weights kept), and a native part on
+// vertex 0 (skipped).
+void TestChainSynth() {
+  Group("chain_synth");
+  auto f = MakeChainFixture();
+  std::optional<chains::Plan> plan;
+  std::string what;
+  try {
+    plan = chains::Prep(f->suit, f->objects, "", f->maps, f->chan2id, f->body, false);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(what.empty() && plan && plan->size() == 2, "Prep: %zu chains (want 2) %s", plan ? plan->size() : 0, what.c_str());
+  const std::string st = ChainState(*f);
+  CKF(st == chain_pins::kChainState, "the parts after Prep equal E's state (%zu / %zu chars, first difference at %zu)",
+      st.size(), std::strlen(chain_pins::kChainState),
+      FirstDiff(std::vector<uint8_t>(st.begin(), st.end()),
+                std::vector<uint8_t>(chain_pins::kChainState, chain_pins::kChainState + std::strlen(chain_pins::kChainState))));
+  if (st != chain_pins::kChainState) std::printf("   C++ state:\n%s", st.c_str());
+  if (!plan || plan->size() != 2) return;
+  std::vector<uint8_t> sec, sec0;
+  what.clear();
+  try {
+    sec = chains::Build(*plan, f->objects, f->geos, f->bind4, f->chan2id, f->body, f->maps, true);
+    sec0 = chains::Build(*plan, f->objects, f->geos, f->bind4, f->chan2id, f->body, f->maps, false);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(what.empty(), "Build threw %s", what.c_str());
+  const std::vector<uint8_t> want = FromHex(chain_pins::kChainSecHex), want0 = FromHex(chain_pins::kChainSecNoPullHex);
+  CKF(sec == want, "section (rest pull) equals E's build: %zu / %zu bytes, first difference at 0x%zx", sec.size(), want.size(),
+      FirstDiff(sec, want));
+  CKF(sec0 == want0, "section (no rest pull) equals E's build: %zu / %zu bytes, first difference at 0x%zx", sec0.size(),
+      want0.size(), FirstDiff(sec0, want0));
+  CKF(want != want0, "the two pinned sections differ (the rest pull is visible)");
+  CKF(ChainState(*f) == st, "Build changed no part");
+  // the rest pull on both records; the C blocks verbatim (-0.0 words included), each joint ended by 999, 0, 0, 0
+  const std::vector<uint8_t> cat = FromHex(chain_pins::kChainCatHex);
+  int recs = 0, negzero = 0, cwords = 0;
+  bool pull_ok = true, c_ok = true;
+  for (size_t e = 0; e + 8 <= sec.size() && sec[e] != 0xFF; e += 8, ++recs) {
+    const size_t r = BeU32(sec, e + 4);
+    pull_ok = pull_ok && BeU32(sec, r + 0x24) == 0 && BeU32(sec, r + 0x28) == 0x3dcccccd && BeU32(sec, r + 0x2C) == 0xbca3d70a;
+    // the source record of the same index (directory entry 1 + recs of the DOAX2 table; entry 0 is kind 2)
+    const size_t base = BeU32(cat, 8) + 0x50, src = base + BeU32(cat, base + 8 * (recs + 1) + 4);
+    size_t c_out = BeU32(sec, r + 0x50), c_in = base + BeU32(cat, src + 0x50);
+    for (int j = 0; j < cat[src]; ++j) {
+      while (true) {
+        const bool term = std::fabs(double(std::bit_cast<float>(BeU32(cat, c_in))) - 999.0) < 1e-3;  // read_doax2's test
+        if (term) {
+          c_ok = c_ok && BeU32(sec, c_out) == 0x4479c000 && BeU32(sec, c_out + 4) == 0 && BeU32(sec, c_out + 8) == 0 &&
+                 BeU32(sec, c_out + 12) == 0;
+        } else {
+          for (int q = 0; q < 4; ++q) {
+            c_ok = c_ok && BeU32(sec, c_out + 4 * q) == BeU32(cat, c_in + 4 * q);
+            negzero += BeU32(cat, c_in + 4 * q) == 0x80000000u && BeU32(sec, c_out + 4 * q) == 0x80000000u;
+            ++cwords;
+          }
+        }
+        c_in += 16, c_out += 16;
+        if (term) break;
+      }
+    }
+  }
+  CKF(recs == 2 && pull_ok, "%d records, the rest pull words on each: %d", recs, int(pull_ok));
+  CKF(c_ok && negzero == 6 && cwords == 20, "C blocks verbatim (%d), %d of the 6 source -0.0 words kept as 0x80000000 (%d words)",
+      int(c_ok), negzero, cwords);
+  // MergeHead (Tina): E's merge(head, section, ref_cat)
+  std::vector<uint8_t> merged;
+  what.clear();
+  try {
+    merged = chains::MergeHead(FromHex(chain_pins::kChainHeadHex), sec, FromHex(chain_pins::kChainRefCatHex));
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  const std::vector<uint8_t> wm = FromHex(chain_pins::kChainMergedHex);
+  CKF(what.empty() && merged == wm, "MergeHead equals E's merge: %zu / %zu bytes, first difference at 0x%zx %s", merged.size(),
+      wm.size(), FirstDiff(merged, wm), what.c_str());
+  std::vector<uint8_t> bad = FromHex(chain_pins::kChainHeadHex);
+  bad[0x18] = 1;  // inside the directory area (8 * (3 + 1) = 0x20 bytes) after the kept entry and its 0xFF
+  what.clear();
+  try {
+    chains::MergeHead(bad, sec, FromHex(chain_pins::kChainRefCatHex));
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(Has(what, "the head directory padding is not empty"), "a non-zero directory pad is refused: '%s'", what.c_str());
+}
+
+// chain_refusals: prep's asserts through the same fixture: no chain on the chosen objects (only = "7"), no rule-A1 part
+// for the chain (the part's attach is None), and the 7a-only-list parse ("5" picks the chains of object 5).
+void TestChainRefusals() {
+  Group("chain_refusals");
+  struct Row {
+    const char* name;
+    const char* only;
+    bool drop_attach;
+    const char* want;
+  };
+  static const Row kRows[] = {{"only 7", "7", false, "rule T1: no chain on the chosen objects"},
+                              {"no A1 part", "", true, "chain target: expected one rule-A1 part"},
+                              {"only 5", "5,", false, nullptr}};
+  for (const Row& r : kRows) {
+    auto f = MakeChainFixture();
+    if (r.drop_attach) f->objects[1]->ps[1]->attach.reset();
+    std::string what;
+    std::optional<chains::Plan> plan;
+    try {
+      plan = chains::Prep(f->suit, f->objects, r.only, f->maps, f->chan2id, f->body, false);
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    if (r.want) {
+      CKF(Has(what, r.want), "%s: '%s', want '%s'", r.name, what.c_str(), r.want);
+    } else {
+      CKF(what.empty() && plan && plan->size() == 2, "%s: %zu chains %s", r.name, plan ? plan->size() : 0, what.c_str());
+    }
+  }
+}
+
 }  // namespace
 
 // Runs this file's groups; adds their counts to *checks and *failures.
@@ -1355,6 +1805,11 @@ void RunFixesGroups(int* checks, int* failures) {
   TestNeckRoundKeys();
   TestNeckInterp();
   TestNeckOpenLoops();
+  TestChainGroupKey();
+  TestChainSumOrder();
+  TestChainRestPullBytes();
+  TestChainSynth();
+  TestChainRefusals();
   std::printf("suitconv_fixes: %d checks, %d failures\n", g_checks, g_failures);
   *checks += g_checks;
   *failures += g_failures;

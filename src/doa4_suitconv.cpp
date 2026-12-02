@@ -488,6 +488,20 @@ void RunConvert(Job& job) {
     wrist::SleeveWrists(bo.objects, chan2id, bo.bind4, wrist::kWristSleeve, tr.on() ? &dump : nullptr);
     if (tr.on()) tr.B("w2_bones", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(dump.data()), dump.size()));
   }
+  // X040 Task 7a, rule T1 (convert.py:1779-1784, `if a.port_chains:`): the suit's kind-1 chains, prep before encode_objects
+  // (after prep_head_physics and W2, as in convert.main). An untraced step: a refusal fails the suit at stage "chains";
+  // with a trace on, one K chain_prep line and the state follow (no S line, so the m1 lines stay a prefix up to here).
+  std::optional<chains::Plan> chain_plan;
+  const SuitFix* xfix = job.level == Level::kX040 ? &FixFor(sr) : nullptr;
+  if (xfix && xfix->port_chains != nullptr &&
+      xfix->head_fit == HeadFit::kNone) {  // `&& head_fit == kNone` removed in Task 7b (X040-R39): H2 + head-on-neck
+    step("chains");
+    chain_plan = chains::Prep(suit, bo.objects, xfix->port_chains, maps, chan2id, body, xfix->chain_head_on_neck);
+    if (tr.on()) {
+      tr.K("chain_prep", chain_plan ? std::to_string(chain_plan->size()) : std::string("none"));
+      tr.State(bo.objects);
+    }
+  }
   stage("encode");
   c::Encoded enc = c::EncodeObjects(ctx, bo.objects, bo.bind4);
   if (tr.on()) {
@@ -629,12 +643,25 @@ void RunConvert(Job& job) {
   stage("cat");
   const c::Bytes base = c::BuildCat(ref, body, {2, 4, 6}, kept_ids, {"ref4"});
   tr.B("cat_base", base);
+  // X040 Task 7a (convert.py:2017-2030): the chain section after build_cat; Tina's chains join rule H1's head physics
+  // (merge, when that section is non-empty: Python's truthiness), every other suit passes the chain section alone.
+  std::optional<std::vector<uint8_t>> chain_head;
+  if (chain_plan) {
+    step("chains");
+    std::vector<uint8_t> sec = chains::Build(*chain_plan, bo.objects, enc.geos, bo.bind4, chan2id, body, maps,
+                                             xfix->chain_rest_pull);
+    tr.B("chain_sec", sec);
+    if (head_physics && !head_physics->section.empty())
+      sec = chains::MergeHead(head_physics->section, sec, Need(in.ref_cat, "reference .cat"));
+    chain_head = std::move(sec);
+  }
+  const std::vector<uint8_t>* head_sec = chain_head ? &*chain_head : (head_physics ? &head_physics->section : nullptr);
   out.cat = catx::Attach(base, mpv ? &*mpv : nullptr, cloth ? &*cloth : nullptr, hand_donor ? &hand_donor->Cat() : nullptr,
-                          head_physics ? &head_physics->section : nullptr);
+                          head_sec);
   tr.B("cat", out.cat);
   if (job.level == Level::kX040) {  // the 0.4.0 fixes, per the suit's row (Tasks 7-8 fill the other passes; the W
     const SuitFix& fix = FixFor(sr);  // sleeve, tuck and fade run mid-pipeline above, at w2 / hands_prep / hands_build;
-    chains::Pass(fix, out.tpr, out.cat);  // the neck cover at neck_copy / neck_cover, X040 Task 6)
+    // the neck cover at neck_copy / neck_cover, X040 Task 6; the chains at chains, X040 Task 7a)
     hair::Pass(fix, out.tpr, out.cat);
     // T1 wrist twist, every suit, LAST: the oracle applies fixes_w/wrist_twist_w.patch after every other flag
     // (oracle_040/REPORT.md:9, "<flags> + T1"). An untraced step: a refusal fails the suit at stage "t1" (the job skips

@@ -722,6 +722,35 @@ u64s('kInterp', ip_tab, f'NpInterp: per case n, m, xp[n], fp[n], x[m], np.interp
                         f'{ip_cases} cases. X040 Task 6.')
 u64s('kArange', ar_tab, f'NpArange: per case start, stop, step (bits), len (plain), np.arange(start, stop, step) (bits). '
                         f'{len(ar_cases)} cases, {naive_differs} values differ from lo + i*step. X040 Task 6.')
+
+# X040 Task 7a: np.round(x, decimals) on a float64 array (numpy 1.26.3 PyArray_Round: rint(x * 10**d) / 10**d for d >= 0,
+# rint(x / 10**-d) * 10**-d below), the chain group key's np.round(u / norm, 3). Its own stream (SEED + 7), so every
+# table above keeps its bytes. Includes the half-way products (x * 1000 == k + 0.5 exactly) where numpy's half-even
+# differs from Python's round() and from half-away-from-zero, signed zeros, the overflow of x * 10**d, inf and NaN.
+rng7 = random.Random(SEED + 7)
+M64_RDX = (1 << 64) - 1
+rdx_cases = [(0.0005, 3), (0.0025, 3), (0.1235, 3), (-0.0025, 3), (1.0005, 3), (-0.0004, 3), (0.0, 3), (-0.0, 3),
+             (0.0015, 3), (-0.0005, 3), (2.5, 0), (-2.5, 0), (3.5, 0), (0.25, 1), (125.0, -1), (135.0, -1), (-150.0, -2),
+             (1e306, 3), (-1e306, 3), (INF, 3), (-INF, 3), (NAN, 3), (0.70710678118654757, 3), (-0.99999949999, 3),
+             (1.2345, 3), (0.12345, 4), (5e-324, 3), (123456.7895, 3), (0.5, 0), (1.5, 1), (2.675, 2)]
+for _ in range(120):
+    k = rng7.randint(-1000, 1000)
+    rdx_cases.append(((k + 0.5) / 1000.0, 3))
+for _ in range(120):
+    rdx_cases.append((rng7.uniform(-1.0, 1.0), 3))
+for _ in range(60):
+    rdx_cases.append((rng7.uniform(-100.0, 100.0), rng7.randint(-2, 6)))
+rdx_tab = []
+for x, d in rdx_cases:
+    r = np.round(np.array([x], dtype=np.float64), d)[0]
+    rdx_tab += [db(x), d & M64_RDX, db(float(r))]
+rdx_py = sum(1 for x, d in rdx_cases if math.isfinite(x) and abs(x) < 1e300 and db(round(x, d)) != db(float(np.round(np.array([x]), d)[0])))
+rdx_away = sum(1 for x, d in rdx_cases if d == 3 and math.isfinite(x) and abs(x) < 1e300 and
+               db(math.copysign(math.floor(abs(x) * 1000.0 + 0.5), x) / 1000.0) != db(float(np.round(np.array([x]), 3)[0])))
+assert rdx_py > 0 and rdx_away > 0, ('no round pin tells numpy from Python round / half-away', rdx_py, rdx_away)
+u64s('kRoundDecimals', rdx_tab, f'NpRoundDecimals: per case x (bits), decimals (two\'s complement u64), np.round(x, '
+                                f'decimals) (bits). {len(rdx_cases)} cases; {rdx_py} differ from Python round(), {rdx_away} '
+                                f'(decimals 3) from half-away-from-zero. X040 Task 7a.')
 emit('}  // namespace suitconv_pins\n')
 
 path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), 'suitconv_pins.h')

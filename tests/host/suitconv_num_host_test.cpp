@@ -5,7 +5,7 @@
 // Groups: num_pins_match_python (bit equality per pin; where the pins name a plausible wrong implementation, NOT that
 // value either), exp_atan2_within_one_ulp, fp_env_guard_restores, run_under_convert_env, contraction_probe_unfused,
 // fused_dot (SoftFma and NpDotFused: Fraction-computed fma pins, the round-to-odd pins, np.linalg.norm pins),
-// x040_stubs (NpArgmax, NpRoundDecimals), X040 Task 6's x040_sin_cos (within 1 ulp), x040_interp, x040_arange.
+// x040_stubs (NpArgmax), X040 Task 6's x040_sin_cos (within 1 ulp), x040_interp, x040_arange.
 // The runner also scans the converter objects (suitconv_fp_scan.py) and fails before this test runs on any hit.
 // Last line: "PASSED: N checks, 0 failures" or "FAILED: N checks, M failures".
 
@@ -408,12 +408,31 @@ static void EnvProbeBody(void* ctx) {
 
 // X040 Task 2 (ledger X040-R21a): the primitives the 0.4.0 fixes add are stubs until their task ports them. These rows
 // fix today's stub value so the porting task sees its RED here first (then replaces each row with its pins). Task 6
-// ported Sin, Cos, NpInterp and NpArange (x040_sin_cos, x040_interp, x040_arange below); NpArgmax (Task 8) and
-// NpRoundDecimals (no caller in the neck pass; ledger X040-R21a amended by Task 6) stay stubs.
+// ported Sin, Cos, NpInterp and NpArange (x040_sin_cos, x040_interp, x040_arange below), Task 7a NpRoundDecimals
+// (x040_round_decimals); NpArgmax (Task 8) stays a stub.
 static void X040Stubs() {
   const double v[3] = {1.0, 3.0, 2.0};
   Check(NpArgmax(std::span<const double>(v, 3)) == SIZE_MAX, "NpArgmax is the stub (SIZE_MAX)");
-  Check(std::isnan(NpRoundDecimals(1.2345, 3)), "NpRoundDecimals is the stub (NaN)");
+}
+
+// X040 Task 7a: NpRoundDecimals bit-exact against np.round(x, decimals) on float64 arrays, signed zeros, inf, NaN and the
+// overflow of x * 10**d included (kRoundDecimals from tests/host/make_suitconv_pins.py under interpreter E, numpy 1.26.3).
+// The pins hold half-way products where numpy's half-even differs from Python's round() and from half-away (the
+// generator asserts both counts are > 0; the counts are in the header's comment).
+static void X040RoundDecimals() {
+  size_t i = 0, cases = 0;
+  while (i + 3 <= P::kRoundDecimalsCount) {
+    const double x = D(P::kRoundDecimals[i]);
+    const int d = static_cast<int>(static_cast<int64_t>(P::kRoundDecimals[i + 1]));
+    const uint64_t want = P::kRoundDecimals[i + 2];
+    const double got = NpRoundDecimals(x, d);
+    Check(B(got) == want || (std::isnan(got) && std::isnan(D(want))),
+          "NpRoundDecimals(%.17g, %d) = 0x%016llx, numpy 0x%016llx", x, d, U(B(got)), U(want));
+    i += 3;
+    ++cases;
+  }
+  Check(i == P::kRoundDecimalsCount && cases == 331, "kRoundDecimals parsed to its end: %zu cases", cases);
+  std::printf("   NpRoundDecimals: %zu cases\n", cases);
 }
 
 // X040 Task 6: Sin / Cos (musl v1.2.4) within 1 ulp of np.sin / np.cos (UCRT on the oracle PC; census row 4: "any no-CRT
@@ -716,6 +735,7 @@ int main() {
   Group("x040_sin_cos", X040SinCos);
   Group("x040_interp", X040Interp);
   Group("x040_arange", X040Arange);
+  Group("x040_round_decimals", X040RoundDecimals);
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }
