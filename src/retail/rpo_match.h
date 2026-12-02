@@ -16,6 +16,17 @@
 //
 // The bundle (all big-endian): u16 kBundleMagic, u8 kBundleVersion, u8 n (1..5), then n pieces, each u16 length and
 // that many bytes. Piece 0 is the primary (the input being sent now); pieces 1..n-1 are repeats, oldest first.
+//
+// Task 7 adds the guard against type-9 inputs the game must not see (GameMayTake, RecvGuarded; the caller is
+// LivePort::Recv, rpo_live.cpp). The game's dispatch sends a datagram whose byte +2 is 9 to sub_8242FA90 with no length
+// check (loc_8242BEC0, same generated file :10589-10598); that looks the sender up in the match table (loc_8243002C,
+// :19924-19964), keeps index -1 when it finds none, and still copies sender-chosen bytes to guest memory before the
+// table (loc_82430290, :20249-20273). So the guard refuses a plain input from outside the table, a malformed one, and a
+// type-9 too short to hold its frame; controls and every other datagram pass. A refused input has no other effect the
+// game would have made: on the ended-match path (id equal to +16, :19147-19176) a non-control returns (loc_8242FB5C,
+// :19259-19264, `beq -> 0x824302f0`); on the current-match path a plain input only copies bytes and, in state 1, calls
+// sub_8242F680 (:18587-18636), which does nothing for a sender outside the table (the step to state 3 after it needs
+// the +14600 mask already empty).
 
 #pragma once
 
@@ -323,5 +334,39 @@ struct FrameWaitOut {
 FrameWaitOut FrameWait(const WaitInputs& w, const NetmatchView& v, const LocalMember& me, GiveUp& giveup,
                        const std::function<uint32_t(uint64_t sender)>& last_input_seq,
                        const std::function<WaitResult()>& run_wait);
+
+// ---- Task 7: the guard against inputs from outside the match table (the file comment says why) ----
+//
+// Whether the game may be handed datagram d while its match table reads v. In this order:
+//   1. fewer than 3 bytes, or byte +2 != 9: true.
+//   2. fewer than 25 bytes: false, whoever sent it (ruling P7-2: the game would read the sender and the frame past the
+//      datagram's end, where stale receive-buffer bytes are; it sends no type-9 under 25 bytes itself).
+//   3. the frame word (BE u32 at +21) has its top bit set (a control): true, whoever sent it.
+//   4. ParseInput refuses it: false, whoever sent it.
+//   5. the sender is one of ids[0 .. min(members, 4) - 1]: true; else false.
+// The view's state, match id and tick are not read (ruling P7-1). An id at or past `members` never counts, so members
+// == 0 refuses every input; sender 0 is an ordinary value.
+bool GameMayTake(std::span<const uint8_t> d, const NetmatchView& v);
+
+// Takes datagrams from `next` until one may be handed to the game. `next` false: false (then *d and *from mean
+// nothing). `view` is asked once per call, after the first datagram was taken, and not at all when there is none; no
+// view: the first datagram is handed on, true. A datagram GameMayTake refuses adds 1 to *refused and the next one is
+// taken.
+bool RecvGuarded(const std::function<bool(Bytes*, uint32_t*)>& next,
+                 const std::function<std::optional<NetmatchView>()>& view, Bytes* d, uint32_t* from, uint32_t* refused);
+
+// The guard's log line, at most one a second: "match-guard nonmember_inputs=<total>" when total differs from the total
+// of the last line (0 before the first line) and either no line was given yet or kMeterPeriodUs have passed since it.
+// A rise inside the second is reported by the first call at or past it. `total` includes malformed ones from members
+// (GameMayTake's rules 2 and 4).
+class GuardLine {
+ public:
+  std::optional<std::string> Due(uint32_t total, int64_t now_us);
+
+ private:
+  bool has_line_ = false;
+  uint32_t last_total_ = 0;
+  int64_t last_line_us_ = 0;
+};
 
 }  // namespace doa4::rpo::match

@@ -16,7 +16,9 @@
 // is joined is not counted: accepted).
 //
 // Logs (MW-14): "[doa4][RPO] " lines through REXLOG_INFO into game.log only (never rpo.log): the role line once per
-// match id when state first reads 3, the give-up line, and the meter line once a second while state 3 was read.
+// match id when state first reads 3, the give-up line, and the meter line once a second while state 3 was read. The
+// guard lines (Task 7; in or out of a room): "match-guard on" once per process, when Recv first judged a datagram
+// against the match table, and "match-guard nonmember_inputs=<total>" at most once a second, when the total rose.
 // The meter at a match-id change (review F2, ruling P5-12): the old match's unfinished second is DROPPED with no line;
 // the step hook's pending ticks/stalls (the old match's last steps) are discarded; the carrier snapshot and the
 // meter's window restart at the change frame, whose `frames` / `late` count in the new match's first second. So the
@@ -76,6 +78,8 @@ struct MwFrame {
   mt::MatchIdWatch match_watch;
   mt::RoleOnce role;
   mt::GiveUp giveup;
+  bool guard_on_logged = false;  // Task 7, for the process
+  mt::GuardLine guard_line;
 };
 MwFrame& MwState() {
   static MwFrame* f = new MwFrame;  // never destroyed: the frame step may run while the process exits
@@ -129,10 +133,18 @@ namespace doa4::rpo::match {
 void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figures; this file's own clock is used*/) {
   // (1) K for the carrier, in or out of a room (a change reaches the carrier on the next send)
   live::SetMatchRepeats(ClampMatchRepeats(MwCvar("rpo_match_repeats")));
+  // and the match table for Recv's guard (Task 7)
+  live::SetMatchBlock(base + kMwNetmatch);
   // (2) the room gate the step hook reads
   const bool in_room = live::InRoom();
   g_in_room.store(in_room, std::memory_order_relaxed);
   MwFrame& f = MwState();
+  // the guard's lines (Task 7), in or out of a room
+  if (!f.guard_on_logged && live::MatchGuardOn()) {
+    f.guard_on_logged = true;
+    MwLog("match-guard on");
+  }
+  if (const std::optional<std::string> line = f.guard_line.Due(live::NonmemberInputs(), MwNowUs())) MwLog(*line);
   if (!in_room) {
     {
       std::lock_guard<std::mutex> l(g_latch_mu);
@@ -196,7 +208,8 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
   }
   // D13 (P4-18): InputArrived matches by sender id only, so any room member can vouch for another member's input. Here
   // that can only SHORTEN or skip a wait (the game still checks its own bits); the worst case is a frame that does not
-  // wait, as without match-wait. Task 7 owns the guard against non-member inputs.
+  // wait, as without match-wait. Task 7's guard (GameMayTake, called in rpo_live.cpp's LivePort::Recv) protects the
+  // game's own memory, not the carrier's arrival table, so this stands.
   const auto has_input = [carrier, &v](uint64_t sender, uint32_t frame) {
     return carrier != nullptr && carrier->InputArrived(v.match_id, sender, frame);
   };

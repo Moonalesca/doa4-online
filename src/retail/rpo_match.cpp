@@ -395,4 +395,42 @@ FrameWaitOut FrameWait(const WaitInputs& w, const NetmatchView& v, const LocalMe
   return out;
 }
 
+// ---- Task 7 (see rpo_match.h for the rules) ----
+
+bool GameMayTake(std::span<const uint8_t> d, const NetmatchView& v) {
+  if (d.size() < 3 || d[2] != 9) return true;
+  if (d.size() < 25) return false;
+  if (ReadBE(d, 21, 4) & 0x80000000u) return true;  // a control
+  const std::optional<InputInfo> in = ParseInput(d);
+  if (!in) return false;
+  const uint32_t n = IdsRead(v.members);
+  for (uint32_t i = 0; i < n; ++i) {
+    if (v.ids[i] == in->sender) return true;
+  }
+  return false;
+}
+
+bool RecvGuarded(const std::function<bool(Bytes*, uint32_t*)>& next,
+                 const std::function<std::optional<NetmatchView>()>& view, Bytes* d, uint32_t* from,
+                 uint32_t* refused) {
+  std::optional<NetmatchView> v;
+  bool asked = false;
+  while (next(d, from)) {
+    if (!asked) v = view();
+    asked = true;
+    if (!v || GameMayTake(*d, *v)) return true;
+    ++*refused;
+  }
+  return false;
+}
+
+std::optional<std::string> GuardLine::Due(uint32_t total, int64_t now_us) {
+  if (total == last_total_) return std::nullopt;
+  if (has_line_ && now_us - last_line_us_ < kMeterPeriodUs) return std::nullopt;
+  has_line_ = true;
+  last_total_ = total;
+  last_line_us_ = now_us;
+  return "match-guard nonmember_inputs=" + std::to_string(total);
+}
+
 }  // namespace doa4::rpo::match

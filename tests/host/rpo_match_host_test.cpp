@@ -1706,6 +1706,315 @@ static void FrameWaitNoRearmOnFrameThatDoesNotWait() {
   CHECK(r.calls == 8);
 }
 
+// ======== Task 7: the guard against inputs from outside the match table ========
+//
+// Every expected value is one of the rules 1-5 of rpo_match.h GameMayTake or the RecvGuarded / GuardLine rules there,
+// written down before the code. Every frame is explicit. The out-of-range rows (members above 4, sizes 0 to 2) are read
+// by the runner's hardening and UB traps: keep them on.
+
+// A view whose four ids are ALL set (IdValue(0..3)) whatever `members` says, so an id past `members` is a live wrong
+// answer. ReadNetmatch leaves those 0; GameMayTake must not depend on that.
+static mt::NetmatchView FourIds(uint32_t members) {
+  mt::NetmatchView v;
+  v.state = 3;
+  v.members = members;
+  v.match_id = kMatch;
+  for (int i = 0; i < 4; ++i) v.ids[i] = IdValue(i);
+  v.tick = 100;
+  return v;
+}
+
+static bool Takes(const Bytes& d, const mt::NetmatchView& v) { return mt::GameMayTake(d, v); }
+static Bytes From(uint64_t sender, uint32_t frame = 101, int count = 1) {
+  return MakeInput(kMatch, sender, frame, count);
+}
+
+// Excludes: only ids[0] compared; the match id or the tick read (F1); a count other than 1 refused; a loop that stops
+// before the last member.
+static void MemberInputPasses() {
+  for (int c = 1; c <= 4; ++c) {
+    CHECK(Takes(From(kLocal, 101, c), TwoMembers()));
+    CHECK(Takes(From(kOther, 101, c), TwoMembers()));
+  }
+  CHECK(Takes(From(IdValue(3)), FourIds(4)));
+  CHECK(Takes(From(IdValue(2)), FourIds(3)));
+  CHECK(Takes(MakeInput(kMatch + 1, kOther, 101, 1), TwoMembers()));
+  CHECK(Takes(From(kOther, 0), TwoMembers()));
+  CHECK(Takes(From(kOther, 0x7FFFFFFFu), TwoMembers()));
+  CHECK(Takes(From(kOther, 100000), TwoMembers()));
+}
+
+// Excludes: no sender check; a compare of only some of the sender's bytes (a 32-bit half, a byte); ids past `members`
+// counted (`<=`, all four, the zero-filled ones); sender 0 special-cased either way; members 0 = "pass everything".
+static void NonMemberInputRefused() {
+  CHECK(!Takes(From(kThird, 101), TwoMembers()));
+  CHECK(!Takes(From(kThird, 0), TwoMembers()));
+  CHECK(!Takes(From(kThird, 0x7FFFFFFFu), TwoMembers()));
+  CHECK(!Takes(From(kOther ^ (0xFFull << 56), 101), TwoMembers()));  // the top byte only
+  CHECK(!Takes(From(kOther ^ 0xFFull, 101), TwoMembers()));          // the bottom byte only
+  CHECK(!Takes(From(kOther ^ (0xFFull << 32), 101), TwoMembers()));  // one middle byte, the upper half's lowest
+  CHECK(!Takes(From(kOther ^ (0xFFull << 24), 101), TwoMembers()));  // one middle byte, the lower half's highest
+  CHECK(Takes(From(IdValue(0), 101), FourIds(1)));
+  CHECK(!Takes(From(IdValue(1), 101), FourIds(1)));
+  CHECK(!Takes(From(IdValue(3), 101), FourIds(3)));
+  CHECK(!Takes(From(IdValue(0), 101), FourIds(0)));
+  CHECK(!Takes(From(0, 101), TwoMembers()));  // ids[2] and ids[3] are 0 here, past `members`
+  CHECK(!Takes(From(0, 101), FourIds(0)));
+  CHECK(Takes(From(0, 101), TwoMembers(kLocal, 0)));  // an id inside the range is 0: no special case
+}
+
+// Excludes: a predicate that passes everything while no match runs (state != 3), or refuses everything then.
+static void IdleStateRefusesNonMember() {
+  for (uint32_t state = 0; state <= 3; ++state) {
+    mt::NetmatchView v = TwoMembers();
+    v.state = state;
+    CHECK(!Takes(From(kThird, 101), v));
+    CHECK(Takes(From(kOther, 101), v));
+  }
+}
+
+// The five wrong lengths, each with the top bit of its frame (101) clear: 52 bytes, 54 bytes, a voice length, count 5,
+// count 0 (exactly 25 bytes, so only rule 4 refuses a member's).
+static std::vector<Bytes> WrongLengths(uint64_t sender) {
+  Bytes b52 = From(sender, 101);
+  b52.pop_back();
+  Bytes b54 = From(sender, 101);
+  b54.push_back(0x5A);
+  Bytes voice = From(sender, 101);
+  voice[12] = 1;
+  return {b52, b54, voice, From(sender, 101, 5), From(sender, 101, 0)};
+}
+static void WrongLengthsAreAsMeant() {  // the fixture's precondition
+  const std::vector<Bytes> all = WrongLengths(kOther);
+  const size_t sizes[] = {52, 54, 53, 165, 25};
+  CHECK(all.size() == 5);
+  for (size_t i = 0; i < 5; ++i) CHECK(all[i].size() == sizes[i] && all[i][2] == 9 && (all[i][21] & 0x80) == 0);
+}
+
+// Excludes: a hole the length opens (an input ParseInput refuses handed on unchecked).
+static void NonMemberInputOfWrongLengthRefused() {
+  for (const Bytes& d : WrongLengths(kThird)) CHECK(!Takes(d, TwoMembers()));
+}
+
+// Excludes: rule 4 skipped (the sender alone decides).
+static void MemberInputOfWrongLengthRefused() {
+  for (const Bytes& d : WrongLengths(kOther)) CHECK(!Takes(d, TwoMembers()));
+}
+
+// Excludes: the top bit not read, read at another place, compared with one code, or read after the ParseInput or the
+// sender rule.
+static void ControlFromAnyonePasses() {
+  const uint32_t words[] = {0x80000000u, 0xFFFFFFFFu, 0xFFFFFFFCu};
+  for (uint32_t w : words) {
+    for (int count = 0; count <= 1; ++count) {  // 25 and 53 bytes
+      CHECK(Takes(From(kThird, w, count), TwoMembers()));
+      CHECK(Takes(From(kThird, w, count), FourIds(0)));
+      CHECK(Takes(From(kOther, w, count), TwoMembers()));
+    }
+  }
+}
+
+// Excludes: other types judged (`< 9`, `> 9`, any nonzero, no type check). 8 and 10 sit beside 9.
+static void NonType9Passes() {
+  const uint8_t types[] = {8, 10, 0, 255};
+  for (uint8_t t : types) {
+    Bytes d = From(kThird, 101);
+    d[2] = t;
+    CHECK(Takes(d, TwoMembers()));
+  }
+  CHECK(Takes(RawBundle(1, 5, FivePieces()), TwoMembers()));
+}
+
+// Excludes: a short datagram of another type refused; byte +2 read where there is none (the runner traps). Every byte
+// but +2 is 9, so a type read at another place shows.
+static void ShortDatagramPasses() {
+  for (size_t n = 0; n <= 24; ++n) {
+    Bytes d(n, 9);
+    if (n > 2) d[2] = 8;
+    CHECK(Takes(d, TwoMembers()));
+  }
+}
+
+// Excludes (D1, ruling P7-2): a type-9 under 25 bytes handed on, for a member or for a set byte at +21; and the edge's
+// two off-by-ones (24 refused, 25 a control and passed).
+static void ShortType9Refused() {
+  const Bytes full = From(kOther, 101);
+  for (size_t n = 3; n <= 24; ++n) {
+    Bytes d(full.begin(), full.begin() + n);
+    CHECK(!Takes(d, TwoMembers()));
+    if (n > 21) {
+      d[21] = 0xFF;
+      CHECK(!Takes(d, TwoMembers()));
+    }
+  }
+  const Bytes edge = From(kThird, 0x80000000u, 0);
+  CHECK(edge.size() == 25 && Takes(edge, TwoMembers()));
+}
+
+// Excludes: `members` used raw as the loop's bound (an index past ids: the runner traps), or a count above 4 refused.
+static void MembersAboveFourReadsFour() {
+  const uint32_t counts[] = {5, 0xFFFFFFFFu};
+  for (uint32_t m : counts) {
+    CHECK(Takes(From(IdValue(3), 101), FourIds(m)));
+    CHECK(!Takes(From(kThird, 101), FourIds(m)));
+  }
+}
+
+// A strict stand-in for Carrier::RecvForGame: hands out its list in order, then false, and counts the calls.
+struct FakeNext {
+  std::vector<std::pair<Bytes, uint32_t>> items;
+  size_t taken = 0;
+  int calls = 0;
+  std::function<bool(Bytes*, uint32_t*)> Fn() {
+    return [this](Bytes* d, uint32_t* from) {
+      ++calls;
+      if (taken >= items.size()) return false;
+      *d = items[taken].first;
+      *from = items[taken].second;
+      ++taken;
+      return true;
+    };
+  }
+};
+// The view source, counted.
+struct FakeView {
+  std::optional<mt::NetmatchView> v = TwoMembers();
+  int calls = 0;
+  std::function<std::optional<mt::NetmatchView>()> Fn() {
+    return [this] {
+      ++calls;
+      return v;
+    };
+  }
+};
+
+// Excludes: false at the first refusal; the refused datagram or its `from` returned; `refused` set instead of added.
+static void RecvGuardedSkipsRefused() {
+  const Bytes good = From(kOther, 103);
+  {
+    FakeNext q{{{From(kThird, 101), 11}, {From(kThird, 102), 12}, {good, 13}}};
+    FakeView view;
+    Bytes d;
+    uint32_t from = 0, refused = 0;
+    CHECK(mt::RecvGuarded(q.Fn(), view.Fn(), &d, &from, &refused));
+    CHECK(d == good);
+    CHECK(from == 13);
+    CHECK(refused == 2);
+    CHECK(q.calls == 3);
+  }
+  {
+    FakeNext q{{{From(kThird, 101), 11}, {From(kThird, 102), 12}, {good, 13}}};
+    FakeView view;
+    Bytes d;
+    uint32_t from = 0, refused = 5;
+    CHECK(mt::RecvGuarded(q.Fn(), view.Fn(), &d, &from, &refused));
+    CHECK(refused == 7);
+  }
+}
+
+// Excludes: refusing, or counting, before SetMatchBlock was called (no view); going on to a later datagram.
+static void RecvGuardedPassesWithoutView() {
+  const Bytes foreign = From(kThird, 101);
+  FakeNext q{{{foreign, 11}, {From(kOther, 102), 12}}};
+  FakeView view;
+  view.v.reset();
+  Bytes d;
+  uint32_t from = 0, refused = 5;
+  CHECK(mt::RecvGuarded(q.Fn(), view.Fn(), &d, &from, &refused));
+  CHECK(d == foreign && from == 11);
+  CHECK(refused == 5);
+  CHECK(q.calls == 1);
+}
+
+// Excludes: the view read per datagram (over several refusals), or read before a datagram was taken, or cached from an
+// earlier call; a good first datagram followed by another take.
+static void RecvGuardedReadsViewOnce() {
+  FakeNext q{{{From(kThird, 101), 11}, {From(kThird, 102), 12}, {From(kThird, 103), 13}, {From(kOther, 104), 14}}};
+  FakeView view;
+  Bytes d;
+  uint32_t from = 0, refused = 0;
+  CHECK(mt::RecvGuarded(q.Fn(), view.Fn(), &d, &from, &refused));
+  CHECK(view.calls == 1);
+  CHECK(from == 14);
+  const Bytes good = From(kLocal, 101);
+  FakeNext first{{{good, 21}, {From(kOther, 102), 22}}};
+  FakeView view2;
+  refused = 0;
+  CHECK(mt::RecvGuarded(first.Fn(), view2.Fn(), &d, &from, &refused));
+  CHECK(d == good && from == 21 && refused == 0);
+  CHECK(first.taken == 1 && first.calls == 1);  // the second is still queued
+  CHECK(view2.calls == 1);
+  view2.v = TwoMembers(kLocal, kThird);  // the next call sees the new table: kOther is out, kThird is in
+  first.items.push_back({From(kThird, 103), 23});
+  CHECK(mt::RecvGuarded(first.Fn(), view2.Fn(), &d, &from, &refused));
+  CHECK(from == 23 && refused == 1);
+  CHECK(view2.calls == 2);
+}
+
+// Excludes: true with the last refused datagram; the view asked with nothing queued; the counter touched then.
+static void RecvGuardedFalseWhenOnlyRefused() {
+  FakeNext q{{{From(kThird, 101), 11}, {From(kThird, 102), 12}}};
+  FakeView view;
+  Bytes d;
+  uint32_t from = 0, refused = 0;
+  CHECK(!mt::RecvGuarded(q.Fn(), view.Fn(), &d, &from, &refused));
+  CHECK(refused == 2);
+  CHECK(q.calls == 3);
+  FakeNext empty;
+  FakeView unasked;
+  refused = 5;
+  CHECK(!mt::RecvGuarded(empty.Fn(), unasked.Fn(), &d, &from, &refused));
+  CHECK(unasked.calls == 0);
+  CHECK(refused == 5);
+}
+
+static bool LineIs(const std::optional<std::string>& line, const char* text) { return line && *line == text; }
+
+// Excludes: no period; the period checked against the first line only (F4), or restarted by a silent call; `>` for the
+// period's `>=`; a silent call that consumes the rise; `total > last` for "differs" (the wrap); time 0 as "no line".
+static void GuardLineOncePerSecond() {
+  constexpr int64_t kP = 1000000;  // kMeterPeriodUs, as a literal
+  constexpr int64_t t0 = 5000000;
+  {
+    mt::GuardLine g;
+    CHECK(!g.Due(0, t0));
+    CHECK(!g.Due(0, t0 + 10 * kP));
+  }
+  {
+    mt::GuardLine g;
+    CHECK(LineIs(g.Due(2, t0), "match-guard nonmember_inputs=2"));
+    CHECK(!g.Due(3, t0 + 1));
+    CHECK(!g.Due(7, t0 + kP - 1));
+    CHECK(LineIs(g.Due(9, t0 + kP), "match-guard nonmember_inputs=9"));
+    CHECK(!g.Due(9, t0 + 2 * kP));
+    CHECK(!g.Due(9, t0 + 100 * kP));
+    CHECK(LineIs(g.Due(10, t0 + 100 * kP + 1), "match-guard nonmember_inputs=10"));
+  }
+  {  // a rise that stays at the same total over the silent calls is still reported at the period's end
+    mt::GuardLine g;
+    CHECK(LineIs(g.Due(1, t0), "match-guard nonmember_inputs=1"));
+    CHECK(!g.Due(2, t0 + 1));
+    CHECK(LineIs(g.Due(2, t0 + kP), "match-guard nonmember_inputs=2"));
+  }
+  {  // F4
+    mt::GuardLine g;
+    CHECK(LineIs(g.Due(1, t0), "match-guard nonmember_inputs=1"));
+    CHECK(LineIs(g.Due(2, t0 + kP), "match-guard nonmember_inputs=2"));
+    CHECK(!g.Due(3, t0 + kP + 1));
+    CHECK(LineIs(g.Due(3, t0 + 2 * kP), "match-guard nonmember_inputs=3"));
+  }
+  {
+    mt::GuardLine g;
+    CHECK(LineIs(g.Due(1, 0), "match-guard nonmember_inputs=1"));
+    CHECK(!g.Due(2, 1));
+  }
+  {  // the total wraps at 2^32: it differs, so a line
+    mt::GuardLine g;
+    CHECK(LineIs(g.Due(0xFFFFFFFFu, t0), "match-guard nonmember_inputs=4294967295"));
+    CHECK(LineIs(g.Due(0, t0 + kP), "match-guard nonmember_inputs=0"));
+  }
+}
+
 int main() {
   AcceptsCounts1To4();
   RefusesCount5();
@@ -1835,6 +2144,23 @@ int main() {
   FrameWaitInTimeArrivalResets();
   FrameWaitNoSeqReadWithoutTwoMembers();
   FrameWaitNoRearmOnFrameThatDoesNotWait();
+  // Task 7
+  MemberInputPasses();
+  NonMemberInputRefused();
+  IdleStateRefusesNonMember();
+  WrongLengthsAreAsMeant();
+  NonMemberInputOfWrongLengthRefused();
+  MemberInputOfWrongLengthRefused();
+  ControlFromAnyonePasses();
+  NonType9Passes();
+  ShortDatagramPasses();
+  ShortType9Refused();
+  MembersAboveFourReadsFour();
+  RecvGuardedSkipsRefused();
+  RecvGuardedPassesWithoutView();
+  RecvGuardedReadsViewOnce();
+  RecvGuardedFalseWhenOnlyRefused();
+  GuardLineOncePerSecond();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

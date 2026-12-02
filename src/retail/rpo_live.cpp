@@ -21,6 +21,7 @@
 #include "rpo_carrier.h"
 #include "rpo_config.h"
 #include "rpo_costume_gate.h"  // Task 21: the capture's check at the start, the rooms feed the gate
+#include "rpo_match.h"   // match-wait Task 7: LivePort::Recv's guard
 #include "rpo_ping.h"    // Task 14: RttReportDue
 #include "rpo_stats.h"   // Task 16a: the player's own rows
 #include "rpo_unsent.h"  // Task 16a: the unsent stats writes
@@ -158,6 +159,12 @@ Process& P() {
 // Match-wait Task 5 (D6): K, the repeats packed with each input, as SetMatchRepeats last stored it (the cvar
 // rpo_match_repeats, passed by rpo_match_hooks.cpp every frame); 4 until then (the carrier's own default)
 std::atomic<int> g_match_repeats{4};
+
+// Match-wait Task 7 (rpo_live.h): the netmatch block SetMatchBlock gave, the refused total, and whether Recv has judged
+// a datagram against the block yet
+std::atomic<const uint8_t*> g_match_block{nullptr};
+std::atomic<uint32_t> g_nonmember_inputs{0};
+std::atomic<bool> g_match_guard_on{false};
 
 }  // namespace
 
@@ -1436,6 +1443,11 @@ void SetMatchRepeats(int k) {
   g_match_repeats.store(k < 0 ? 0 : k > 4 ? 4 : k, std::memory_order_relaxed);
 }
 
+// Match-wait Task 7 (rpo_live.h)
+void SetMatchBlock(const uint8_t* netmatch) { g_match_block.store(netmatch, std::memory_order_relaxed); }
+uint32_t NonmemberInputs() { return g_nonmember_inputs.load(std::memory_order_relaxed); }
+bool MatchGuardOn() { return g_match_guard_on.load(std::memory_order_relaxed); }
+
 bool Hosting() {
   Rooms& r = RM();
   std::lock_guard<std::mutex> l(r.mu);
@@ -1591,7 +1603,22 @@ class LivePort final : public net::CarrierPort {
   }
   bool Recv(std::vector<uint8_t>* d, uint32_t* from) override {
     Carrier* k = TheCarrier();
-    return k != nullptr && k->RecvForGame(d, from);
+    uint32_t refused = 0;
+    const bool got = match::RecvGuarded(
+        [k](match::Bytes* out, uint32_t* out_from) { return k != nullptr && k->RecvForGame(out, out_from); },
+        // The block is guest memory, read without a lock. A torn read (an id half written) may refuse one input; the
+        // game's own stall-and-resend path then asks for it again: the step sub_8242F6E0 counts its stalled frames
+        // down from 4 (+68) and on the fifth sends the request (generated/default/dead_or_alive_4_recomp.11.cpp
+        // :18722-18738, :18868-18929: a type-9 control with tick + 1 and the top bit).
+        []() -> std::optional<match::NetmatchView> {
+          const uint8_t* block = g_match_block.load(std::memory_order_relaxed);
+          if (block == nullptr) return std::nullopt;
+          g_match_guard_on.store(true, std::memory_order_relaxed);
+          return match::ReadNetmatch(block);
+        },
+        d, from, &refused);
+    if (refused != 0) g_nonmember_inputs.fetch_add(refused, std::memory_order_relaxed);
+    return got;
   }
   bool IsMember(uint32_t n) const override {
     const uint32_t self = Number();

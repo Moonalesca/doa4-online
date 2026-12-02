@@ -364,6 +364,15 @@ uint64_t CurrentSid();  // 0 = none (a session id always has its top byte 0x80)
 Carrier* MatchCarrier();
 bool InRoom();
 void SetMatchRepeats(int k);
+// Match-wait plan Task 7: the guard of GamePort's Recv (rpo_match.h GameMayTake). SetMatchBlock gives the host address
+// of the game's netmatch block (at least match::kNetmatchReadSize bytes, readable for the process's life);
+// rpo_match_hooks.cpp calls it every frame. The guard is OFF until it was called: Recv then hands every datagram on (a
+// host runner that never calls it sees Recv as before). NonmemberInputs: the datagrams Recv refused, process-wide,
+// never reset; it includes malformed ones from members. MatchGuardOn: false until Recv first judged a datagram against
+// the block, then true for good. All three on any thread.
+void SetMatchBlock(const uint8_t* netmatch);
+uint32_t NonmemberInputs();
+bool MatchGuardOn();
 bool Hosting();
 // Release plan Task 3 (DV4; rulings T3-R1, S2): the hook runs once each time the current sid moves from 0 to non-zero,
 // at BeginCreate and BeginJoin (a pending room counts as a room, the definition the Online tab's retail_room uses:
@@ -385,6 +394,7 @@ bool IsOwnUser(uint32_t user_index, uint64_t xuid, bool online, int copy_index);
 
 // The room carrier as the game's socket sees it (rpo_net.h CarrierPort): Send/Recv through the process carrier
 // (false with none), IsMember from the cached MEMBERS of the current sid (our own number left out), Self() = Number().
+// Recv skips the datagrams the match guard refuses (SetMatchBlock above) and returns the next one.
 net::CarrierPort& GamePort();
 
 // The latest MEMBERS of the current sid (names sanitised), for Task 15; no value with none.
