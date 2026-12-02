@@ -6,12 +6,10 @@
 // gated by environment variables (each prints "<group>: SKIPPED (<VAR> unset)" when its variable is unset):
 //   real_disc    DOA4_SUITCONV_DISC      one path: the DOAX2 USA ISO, or the folder it was extracted to; 86/86 entries
 //   real_game    DOA4_SUITCONV_GAME_DIR  the DOA4 game folder (chrone.afs, chrtwo.afs, chrthree.afs); 21/21 entries
-//   real_oracle  DOA4_SUITCONV_ORACLE_DIR  the reference converter's output folder (its manifest.txt): the reference sizes and
-//                                          SHA-1s equal it; with DOA4_SUITCONV_BUST_FILE (the reference converter's bust
-//                                          strengths, a JSON file of design -> [down, up]) also the bust strengths equal it;
-//                                          Helena's four own suits (vhe_cm_a, vhe_on_d, vhe_sk_a, vhe_dl_l) are compared
-//                                          with DOA4_SUITCONV_T2FIX_DIR/m1/manifest.txt instead (today's convert.py, whose
-//                                          type-2 map grammar reads hel05's state switches; Task 6b), and fail without it
+//   real_oracle  DOA4_SUITCONV_ORACLE040_DIR  the 0.4.0 oracle's folder (its SHA1SUMS.txt, pinned, and its manifest.txt,
+//                                          checked against it): the reference sizes and SHA-1s of the 34 suits equal it;
+//                                          with DOA4_SUITCONV_BUST_FILE (the reference converter's bust strengths, a JSON
+//                                          file of design -> [down, up]) also the bust strengths equal it
 // The synthetic images and folders are made from seeded bytes under %TEMP%\doa4_suitconv_inputs\a b (c), <u umlaut>\ and
 // deleted at the end. The real inputs are only read. Last lines: "skipped sections: K", then
 // "PASSED: N checks, 0 failures" or "FAILED: N checks, M failures".
@@ -1008,14 +1006,44 @@ static bool ParseBust(const std::string& text, std::map<std::string, std::pair<d
   }
 }
 
+static constexpr const char* kOracle040Sums =
+    "067a4555afa496dd0c97ca453d86f16415b4290e";  // X040-R28: vls_cs_h = the live build; X040-R51: the manifest.txt line
+
+// name -> SHA-1 of <dir>/SHA1SUMS.txt ("<sha1> *<name>" lines), after its own SHA-1 is checked against `pinned`. Empty on a
+// miss.
+static std::map<std::string, std::string> ReadSums(const fs::path& dir, const char* pinned) {
+  std::map<std::string, std::string> m;
+  std::string text;
+  CKF(ReadText(dir / "SHA1SUMS.txt", &text), "%s: no SHA1SUMS.txt", Narrow(dir).c_str());
+  const std::string got = doa4::gamefiles::Sha1Hex(text.data(), text.size());
+  CKF(got == pinned, "%s/SHA1SUMS.txt is %s, pinned %s", Narrow(dir).c_str(), got.c_str(), pinned);
+  if (got != pinned) return m;
+  std::istringstream in(text);
+  for (std::string line; std::getline(in, line);) {
+    CKF(line.size() > 42 && line.compare(40, 2, " *") == 0, "SHA1SUMS line '%s'", line.c_str());
+    if (line.size() > 42) m[line.substr(42)] = line.substr(0, 40);
+  }
+  CKF(m.size() == 69, "%zu SHA1SUMS lines (69: 68 suit files and manifest.txt)", m.size());
+  return m;
+}
+
 static void TestRealOracle() {
-  const char* dir = Env("DOA4_SUITCONV_ORACLE_DIR");
-  if (!dir) return SkipGroup("real_oracle", "DOA4_SUITCONV_ORACLE_DIR");
+  const char* dir = Env("DOA4_SUITCONV_ORACLE040_DIR");
+  if (!dir) return SkipGroup("real_oracle", "DOA4_SUITCONV_ORACLE040_DIR");
   Group("real_oracle");
   std::printf("oracle: %s\n", dir);
   const fs::path oracle(dir);
+  const std::map<std::string, std::string> sums = ReadSums(oracle, kOracle040Sums);
+  const auto sum_of = [&](const std::string& name) {
+    const auto it = sums.find(name);
+    return it == sums.end() ? std::string() : it->second;
+  };
   std::string manifest;
   CKF(ReadText(oracle / "manifest.txt", &manifest), "cannot read manifest.txt");
+  const std::string manifest_sha = doa4::gamefiles::Sha1Hex(manifest.data(), manifest.size());
+  const bool manifest_ok = manifest_sha == sum_of("manifest.txt");
+  if (!sums.empty())
+    CKF(manifest_ok, "manifest.txt is %s, SHA1SUMS.txt says %s", manifest_sha.c_str(), sum_of("manifest.txt").c_str());
   if (const char* bust_file = Env("DOA4_SUITCONV_BUST_FILE")) {
     std::string bust_text;
     CKF(ReadText(fs::path(bust_file), &bust_text), "cannot read %s", bust_file);
@@ -1036,23 +1064,7 @@ static void TestRealOracle() {
   } else {
     std::printf("real_oracle: bust strengths SKIPPED (DOA4_SUITCONV_BUST_FILE unset)\n");
   }
-  // Helena's four own suits: the lines of today's convert.py's manifest (Task 6b), by design
-  std::map<std::string, std::vector<std::string>> t2fix;
-  if (const char* t2 = Env("DOA4_SUITCONV_T2FIX_DIR")) {
-    std::string text;
-    CKF(ReadText(fs::path(t2) / "m1" / "manifest.txt", &text), "cannot read %s/m1/manifest.txt", t2);
-    std::istringstream tin(text);
-    for (std::string line; std::getline(tin, line);) {
-      std::istringstream ls(line);
-      std::vector<std::string> w;
-      for (std::string x; ls >> x;) w.push_back(x);
-      if (w.size() == 15 && w[0] == "suit") t2fix[w[7]] = w;
-    }
-  }
-  auto is_t2fix = [](const std::string& d) {
-    return d == "vhe_cm_a" || d == "vhe_on_d" || d == "vhe_sk_a" || d == "vhe_dl_l";
-  };
-  size_t t2fix_used = 0;
+  if (!manifest_ok) return;  // a folder that fails its sums is not read any further
   // The manifest: header, then 34 suit lines; the reference sizes and SHA-1s of the Python converter's outputs.
   std::istringstream in(manifest);
   std::string line;
@@ -1060,7 +1072,7 @@ static void TestRealOracle() {
   CK(line == "doax2-suits 1");
   std::getline(in, line);
   // The converter line is the one line not compared with the importer (Task 6c): the word is a build marker, not converter
-  // output, and the Python tool still writes proto-1d while kConverterWord is proto-1e. It must still be one well-formed
+  // output, and the oracle's word (x040-oracle) is not kConverterWord. It must still be one well-formed
   // "converter <word>" line; every suit line below is compared field by field.
   CKF(line.rfind("converter ", 0) == 0 && line.size() > 10 && line.find_first_of(" \t\r", 10) == std::string::npos,
       "oracle converter line '%s'", line.c_str());
@@ -1073,27 +1085,17 @@ static void TestRealOracle() {
     CKF(w.size() == 15 && i < Suits().size(), "manifest line %zu has %zu words", i, w.size());
     if (w.size() != 15 || i >= Suits().size()) break;
     const SuitRecipe& s = Suits()[i];
-    if (is_t2fix(s.design)) {
-      const auto it = t2fix.find(s.design);
-      CKF(it != t2fix.end(), "%s: no line in DOA4_SUITCONV_T2FIX_DIR/m1/manifest.txt", s.design);
-      if (it != t2fix.end()) {
-        // the shipped line and today's differ only in the .cat's size and SHA-1
-        for (size_t k = 0; k < 13; ++k) CKF(it->second[k] == w[k], "%s: today's manifest word %zu differs", s.design, k);
-        w = it->second;
-        ++t2fix_used;
-      }
-    }
     CKF(w[7] == s.design && std::stoi(w[8]) == s.colour, "manifest line %zu is %s %s", i, w[7].c_str(), w[8].c_str());
     CKF(w[9] == std::string(s.design) + "_" + std::to_string(s.colour) + ".tpr" &&
             w[12] == std::string(s.design) + "_" + std::to_string(s.colour) + ".cat",
         "%s file names", s.design);
+    CKF(sum_of(w[9]) == w[11] && sum_of(w[12]) == w[14], "%s: manifest SHA-1s differ from SHA1SUMS.txt", s.design);
     CKF(std::stoull(w[10]) == s.out_tpr_size && w[11] == s.out_tpr_sha1, "%s .tpr size/sha1", s.design);
     CKF(std::stoull(w[13]) == s.out_cat_size && w[14] == s.out_cat_sha1, "%s .cat size/sha1", s.design);
     ++i;
   }
   CKF(i == 34, "manifest has %zu suit lines", i);
-  CKF(t2fix_used == 4, "%zu Helena lines taken from today's manifest", t2fix_used);
-  std::printf("real_oracle: %zu Helena lines from DOA4_SUITCONV_T2FIX_DIR\n", t2fix_used);
+  std::printf("real_oracle: %zu suit lines of the oracle's manifest compared\n", i);
 }
 
 int main() {

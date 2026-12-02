@@ -1166,7 +1166,7 @@ void TestE1PaletteOrder() {
 
 // picks_helena_bows (audit items 1, 9): Helena's two bow costumes use the bow head pairs, vhe_cm_a 585/586 and vhe_dl_l
 // 589/590; vhe_on_d and vhe_sk_a keep 591/592. Every row's head part pair against this table, written from
-// doax2_work/oracle_040/manifest.txt (SHA-1 10cc0685..., columns 6-7 of its 34 suit lines, extracted by awk into
+// doax2_work/oracle_040/manifest.txt (SHA-1 83fc53c1..., columns 6-7 of its 34 suit lines, extracted by awk into
 // np_runs/x040/task5/manifest_parts.txt; "-" = kNoPart), in kRows order. Exactly two rows carry 591/592.
 void TestPicksHelenaBows() {
   Group("picks_helena_bows");

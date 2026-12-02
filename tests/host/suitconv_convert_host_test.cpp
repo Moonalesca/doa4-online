@@ -3289,7 +3289,8 @@ static void TestTraceX040PrefixM1() {
 // ported flag had changed yet; Tasks 4-8 moved them to oracle_040, and since Task 8 R34 is read nowhere (the folder is
 // kept). Comparisons go through oracle_040's SHA1SUMS.txt, whose own SHA-1 is pinned; a file is read only for a mismatch's
 // diagnosis, after its hash is checked against those sums.
-static constexpr const char* kOracle040Sums = "c94f413ab1ea7763d9875a600d2d2e18a0dbc9d9";  // X040-R28: vls_cs_h = the live build
+static constexpr const char* kOracle040Sums =
+    "067a4555afa496dd0c97ca453d86f16415b4290e";  // X040-R28: vls_cs_h = the live build; X040-R51: the manifest.txt line
 static const char* const kT1Only[] = {"vhe_on_d", "vhe_sk_a", "vhe_cm_a", "vhe_dl_l", "vls_on_j", "vls_sp_a",
                                       "vcr_on_n", "vcr_ch_e", "vcr_cm_c", "vtn_ch_i", "vtn_sh_c", "vls_on_b"};
 

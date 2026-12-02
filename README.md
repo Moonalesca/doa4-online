@@ -41,7 +41,7 @@ folder; and, only for the swimsuits, your own **USA** copy of *Dead or Alive Xtr
    - **Optional: the DOAX2 swimsuits.** The setup then offers the swimsuits: pick your **USA** DOAX2 disc
      image (`.iso`) or its extracted folder. Nothing from DOAX2 is installed or downloaded: the game
      builds the swimsuits on your PC, which takes a few seconds on a recent PC, and writes about 300 MB
-     into your saves folder (it needs about 364 MB free there). Press **Start without swimsuits** to
+     into your saves folder (it needs about 370 MB free there). Press **Start without swimsuits** to
      skip it; you can import later from the Esc menu ([DOAX2 swimsuits](#doax2-swimsuits)).
 4. **Connect.** In the game press **Esc** and open the **Online** tab.
    - The **host** presses **Host**, then **Copy** to copy the code, and sends it to the friend.
@@ -141,7 +141,7 @@ straight away on any save.
   progress and has **Cancel**.
 - **How long, how much:** under a minute on a recent PC (3 to 9 seconds on the test PC, depending on how
   many threads it may use). It writes about 300 MB into a
-  `doax2_suits` folder in your saves folder and needs about 364 MB free there while it works. Nothing
+  `doax2_suits` folder in your saves folder and needs about 370 MB free there while it works. Nothing
   else is written, and DOAX2 itself is only read.
 - **Restart to use them.** When an import changes the suits, the result screen offers **Restart now**.
   Host and Join stay off until you restart.
@@ -432,7 +432,7 @@ join the same self-built game, never the release, so for playing online with eve
 | "This folder holds an unfinished extraction" | An earlier extraction was interrupted (the game was killed or the PC lost power). Delete that folder and extract again. |
 | "Needs your own USA copy of DOAX2: this disc's files are not the ones the swimsuits are built from. Nothing was changed." | The disc is not the USA pressing of Dead or Alive Xtreme 2 (another region or another game). Pick your USA disc image or its extracted folder. |
 | "Your DOA4 game files are not the Rev 1 files the swimsuits are built from. Nothing was changed." | The *Dead or Alive 4* files the game runs from are not the USA, Europe Rev 1 ones. Point the Game tab at Rev 1 files. |
-| "Needs 364 MB free in (your saves folder); (some number) MB free. Nothing was changed." | The saves folder's drive is too full. Free the space (about 364 MB), or move the saves folder (`doa4_user_data`). |
+| "Needs 370 MB free in (your saves folder); (some number) MB free. Nothing was changed." | The saves folder's drive is too full. Free the space (about 370 MB), or move the saves folder (`doa4_user_data`). |
 | "Cannot write to (your saves folder). Nothing was changed." | The saves folder is read-only or protected. Choose another saves folder (`doa4_user_data`) or fix its permissions. |
 | "The disc could not be read (...). Nothing was changed." | The disc image or the folder is damaged, or was moved or unplugged during the import. Check it and try again. |
 | "The import failed (...). Nothing was changed." | Something unexpected stopped the import. Send the newest log from `logs\`. |

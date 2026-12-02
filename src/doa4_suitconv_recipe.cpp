@@ -1,12 +1,9 @@
 // Suit converter (Plan 2): the recipe tables. See doa4_suitconv_recipe.h. The rows were built from the per-suit
-// and per-girl tables, from the reference converter's output manifest (its SHA-1 is
-// dc0d0f8d77d2aad6b9d44372508a7c4ab0a184b8) and from its bust strengths file, and are checked against them again by
-// tests/host/suitconv_inputs_host_test.cpp (DOA4_SUITCONV_ORACLE_DIR) and against the picks table
-// (doa4_suits_picks.h). Python's file names are in comments.
-// Task 6b (2026-11-23): Helena's four own suits (vhe_cm_a, vhe_on_d, vhe_sk_a, vhe_dl_l) take their output .cat SHA-1
-// from today's convert.py instead (its type-2 map grammar reads hel05's state switches and 0xDX entry; the .tpr and
-// every size are unchanged): <doax2_work>/t6b_t2fix/out/m1/manifest.txt, SHA-1
-// 77d9b08b09beabb581ef4bb61effae5bc5701410, which is the shipped manifest with those four lines changed.
+// and per-girl tables, from the 0.4.0 oracle's output manifest (<doax2_work>/oracle_040/manifest.txt, SHA-1
+// 83fc53c18625e18be23e1793de9ee76140f13183, listed in its SHA1SUMS.txt, SHA-1 067a4555afa496dd0c97ca453d86f16415b4290e)
+// and from the reference converter's bust strengths file, and are checked against them again by
+// tests/host/suitconv_inputs_host_test.cpp (DOA4_SUITCONV_ORACLE040_DIR, DOA4_SUITCONV_BUST_FILE) and against the picks
+// table (doa4_suits_picks.h). Python's file names are in comments.
 
 #include "doa4_suitconv_fp.h"
 
@@ -180,76 +177,76 @@ static_assert(std::size(kGirls) == 9);
 
 // The 34 suits in picks order: design, colour, girl, DOAX2 archive, .tpr entry, bust strengths [down, up] from
 // the reference converter's bust strengths file, the four cloth options, back margin, hamstring sink, strap fade, and the
-// output .tpr and .cat size and SHA-1 from its output manifest.
+// output .tpr and .cat size and SHA-1 from the 0.4.0 oracle's manifest.
 constexpr SuitRecipe kSuits[] = {
     {"vks_ch_d", 0, "vks", ArcId::kWertwo, 26, 0.562, 0.704, false, false, false, false, 0.0, 0.0, 0.0,
-     8454144, "d9592c3d93d40660568b5c51bb4215c29c2ebb0b", 1032032, "95c9820707270260d00752860e76d5b5db519b2f"},
+     8732672, "39aedf9fa32b261241c7e1899d8cd36dea217ece", 1032032, "f6a7562bc7f59ec6ed2314fee3f875aac5410c37"},
     {"vks_cs_a", 0, "vks", ArcId::kWertwo, 40, 0.561, 0.706, false, false, false, false, 0.0, 0.0, 0.0,
-     8101888, "cbe07c008bf04ed0b0e8fb6eba8f027f0077422d", 1010704, "83210b94aa3092ccb125fdfba669c2b64cab8dad"},
+     8609792, "d6154747531993bba74662234d7446f7c63c1d59", 1020848, "67d2c7a467b042c92751bbbf18d010934ce4a0b1"},
     {"vks_on_o", 0, "vks", ArcId::kWertwo, 70, 0.564, 0.712, false, true, false, false, 0.0, 0.0, 0.0,
-     8699904, "8791b1848b62651b364b62358fb39813671669c7", 1050448, "39996cccbaa5d1ed6a05fbb4d4ca0556217aa303"},
+     8974336, "2adb2221c7a8e5ce75abb047c6c9d9ebb0bd0d28", 1050448, "06374e8c2f53b0336fb44fa42c294847d0e4d14f"},
     {"vks_hn_i", 0, "vks", ArcId::kWertwo, 64, 0.564, 0.712, false, false, false, false, 0.0, 0.0, 0.0,
-     7634944, "0c8d23ee20e7c46125a86d0a53a8d0501b930936", 977744, "980fba1ebd6834a5a39fdf72cdff98720e4bc90c"},
+     8060928, "b140467ead7da88a769c8cc0f5a1286cfebf4e72", 987360, "6a56d8a3041854d609d2b2032cdc3c5a345332af"},
     {"vay_cs_b", 0, "vay", ArcId::kWerone, 14, 0.557, 0.422, false, false, false, false, 0.0, 0.0, 0.0,
-     7704576, "ba10b150400155181b050ee4562c8b650ea82e88", 892112, "9dfc7c53b90fd5e400b3403c859f7a2541d6b83a"},
+     8036352, "7b3288a487f1c4b7a251337ce0a74f232fbc3ee0", 895568, "f35518d4006eda59cc1ef141f704c130b08635ac"},
     {"vay_on_k", 0, "vay", ArcId::kWerone, 50, 0.552, 0.416, false, false, false, false, 0.0, 0.0, 0.0,
-     8269824, "8e6c1d56426461e98ea6cfc19f47a60e2de9e17e", 877552, "daef67de9cede51e0ede53d81ab3e1adaa984872"},
+     8544256, "eb904d8cc32bc9dd4435d3206e30aa57034f3a6f", 877552, "daef67de9cede51e0ede53d81ab3e1adaa984872"},
     {"vay_sk_d", 0, "vay", ArcId::kWerone, 56, 0.563, 0.427, false, false, false, false, 0.0, 0.0, 0.0,
-     7864320, "8be33248b1c7df42f70003ebd67458a52462866d", 853600, "41150f29dd04b9894b125fb6255af82e96c40d83"},
+     8142848, "2ab1030d8d867c89b9c8224e13170f57f0444845", 853600, "41150f29dd04b9894b125fb6255af82e96c40d83"},
     {"vht_cs_f", 0, "vht", ArcId::kWerone, 300, 0.417, 0.343, false, false, false, false, 0.0, 0.0, 0.0,
-     7417856, "384022a8a33a439d602c6f0c744d1dbc832525ae", 820880, "539d721e47bb65288bfbf411adff221ca9d91c3e"},
+     7573504, "192fdb8da0dc79eb591682dc12805202829dd107", 833968, "462a8efab99dd85ee5767a07e64a1da5e19b58d8"},
     {"vht_sp_h", 0, "vht", ArcId::kWertwo, 20, 0.418, 0.342, false, false, false, false, 0.0, 0.0, 0.0,
-     7716864, "931a25595ed16f83f58ae23fcd39be59ffa815d4", 835760, "667f1b665e26dd5c653bcdd9d4067d95260cb385"},
+     7872512, "07c1b65c32102d94cb4479800eb00b727afed389", 848848, "5f9b9d40c034edac2aada3aa8dd1c629ff502c08"},
     {"vht_on_e", 0, "vht", ArcId::kWerone, 314, 0.419, 0.344, false, false, false, false, 0.0, 0.0, 0.0,
-     9031680, "628daf7e04d5fa59aafd4a9443b15cc0796d8466", 846864, "a252e240d159d539dd38700c276ed08f754ebeaa"},
+     9187328, "8c9fba480656dad78703f083d5a78437f16c8976", 859952, "6b650bb4180c44286a1f3080f962ece5500ebb51"},
     {"vks_wi_b", 0, "vht", ArcId::kWertwo, 106, 0.583, 0.575, false, false, false, false, 0.0, 0.0, 0.0,
-     8794112, "9846a27ba3dfead01b060715fdb4e456308961a2", 897888, "e88f501d2e9ad4f2d48c042698ad7ba5d3867bf4"},
+     8949760, "5bf3acff2682e82d9dce5731d27635e86530f64c", 910976, "01ab0faf557802e117d46fb59d54e9224a136c92"},
     {"vco_cs_i", 0, "vco", ArcId::kWerone, 104, 0.606, 0.408, false, false, false, false, 0.0, 0.0, 0.0,
-     7704576, "4e6514cfee6b237949fc38dc6b6ecefe27279a36", 1058512, "7b4485e0b6d7f8e0e031211659b1a3fec6107203"},
+     7958528, "02d55b632b35e789ac6ef6397abbb653884adccf", 1081232, "9c022df867883a5f6f3262b62af622ec6bff4f0e"},
     {"vco_sk_c", 0, "vco", ArcId::kWerone, 148, 0.601, 0.403, true, false, true, false, 0.0, 0.0, 0.0,
-     8212480, "333e7e7b60960a62c59a5fdad44b5a4d727a26bc", 1231408, "f22f14b5e6857edbca718afbcbc7890d5b51bcf5"},
+     8368128, "ae63850fa4366b27b39769182f6bc2d846aee765", 1248720, "60d8b1a47a09a75728d0a839d64b087e5845fa59"},
     {"vhe_on_c", 0, "vco", ArcId::kWerone, 256, 0.525, 0.425, false, false, false, false, 0.0, 0.0, 0.0,
-     7901184, "5af713502c574c54c52a846b5b154c2a82429475", 1217440, "5e062ffa426c9ed1a5728f52872a1c1baf79eeb4"},
+     8056832, "c89e23dab9bbf89d8fc36fd453f6efa9f4a31ea8", 1234752, "a836a5ed0718f3469608e0c6c57bb96ba648d349"},
     {"vco_ch_f", 0, "vco", ArcId::kWerone, 98, 0.606, 0.407, false, false, false, false, 0.0, 0.0, 0.0,
-     7901184, "9f17a67ed7c3193c384d8245e6bd78071781a543", 1108160, "168e10f2843006c6b2328786c6d367c49e6fb73f"},
+     8056832, "99956ac24a121cb0fc060aca4ff9e82bc1f13687", 1125472, "9b8a3d460b70d65b0887abe0902ae904998011f5"},
     {"vhe_cm_a", 0, "vhe", ArcId::kWerone, 230, 0.748, 0.474, false, false, false, false, 0.0, 0.0, 0.0,
-     7745536, "f902195193ac702fb7838ce729bf7dda0ae2548d", 787680, "35d1b41cd4382aac2195c81b53b5a24224d5ce5d"},
+     7860224, "a0486b344a550a481d5c3c3e66f27c2d49b849a1", 787680, "01bf9bd1f67fc29cd934ae854b188ca32bc524c1"},
     {"vhe_on_d", 0, "vhe", ArcId::kWerone, 264, 0.749, 0.475, false, false, false, false, 0.0, 0.0, 0.0,
-     8155136, "270d67c4c7231c31c8fb479f06ba4e89ac29bfeb", 779456, "f4ef89d6a2ead60de35c85cae94fd758f95bba6c"},
+     8269824, "f2bea84b6c92ebc23fc2dc37e9c82e2511e3831f", 779456, "5a3a57023c281f35178399d2c49ed16306fb16d2"},
     {"vhe_sk_a", 0, "vhe", ArcId::kWerone, 282, 0.75, 0.475, true, false, false, false, 0.0, 0.0, 0.0,
-     7811072, "9eac160ee78eff392fe6be658e1508a5dfe8b3ff", 932480, "b34ea2e2650bc1a912a85d915eb7fdf873a0864e"},
+     7925760, "e9efe8108f3e63867087c7754697d755ad25a9a1", 932480, "a22fab742bf87b6de55aa37bd118ded1590d8062"},
     {"vhe_dl_l", 0, "vhe", ArcId::kWerone, 244, 0.745, 0.469, false, false, false, false, 0.0, 0.0, 0.0,
-     7942144, "cb3320085793c9d2a62c56dbb19eacf8dbf8825a", 918336, "7d447418d40cf2db8bd90a153636bd6f9d486af7"},
+     8056832, "c25b6a557d57aeccc79627fe35f00747bb7b10b0", 918336, "085f764441fc0e769747690690c3465420da204a"},
     {"vls_cs_h", 0, "vls", ArcId::kWertwo, 220, 1.0, 0.488, false, false, false, false, 0.0, 0.0, 0.0,
-     7462912, "3abd8a7bf57d9c5433bd87553230649524dbbbd2", 980208, "01b322f45429128abe599bb5b6b5e872a96f18f0"},
+     7639040, "1e8e8ae89649626ba21d29990cf9c6c2f93b2b96", 984208, "e6fa743f95675ad425bc05de513f55211e01b87c"},
     {"vls_on_j", 1, "vls", ArcId::kWertwo, 254, 1.0, 0.491, false, false, false, false, 0.0, 0.0, 0.0,
-     6660096, "f6b14c0167b2055893adc7c9d3d73adb6f69a50e", 916256, "2c06877ae285c5fc01f042ff80d47125e3fc2994"},
+     6774784, "b782b500b7b169516735ffb2eab856dba910cc0c", 916256, "2c06877ae285c5fc01f042ff80d47125e3fc2994"},
     {"vls_sp_a", 0, "vls", ArcId::kWertwo, 258, 1.0, 0.487, false, false, false, false, 0.0, 0.0, 0.0,
-     9646080, "eaca0f46ee1ec2726273f7ed3ba1d5702195da81", 1004848, "c409312ac14ef425446799ce0b36697289a14a86"},
+     9760768, "70fb3c99d7ec7ca8a20361eea445d258af069fa6", 1004848, "c409312ac14ef425446799ce0b36697289a14a86"},
     {"vcr_cs_g", 0, "vcr", ArcId::kWerone, 184, 0.873, 0.385, false, false, false, false, 0.0, 0.0, 0.0,
-     7110656, "9e6fab4730df6118fb5cceec13fb1f098e16220c", 789008, "e60eec15b190d700327eb5bb7651054749906afc"},
+     7274496, "c41455e238392559eb52c105068fc9a3c0a4772b", 792224, "605a311170f49a0a35687f2d3536b7914c082b4c"},
     {"vcr_on_n", 0, "vcr", ArcId::kWerone, 206, 0.875, 0.385, false, false, false, false, 0.0, 0.0, 0.0,
-     6586368, "265bbde154379da1e41b33bbf8e9cb604389c05f", 739744, "75ee75a6cd9cec20c36f59d9fedca68e75f8439e"},
+     6701056, "ae427d7288ee9ef9b84021a44154ae4c09a8ff92", 739744, "0ae1a7f661cb6f73e8b882e56577d80ed8c0c113"},
     {"vcr_ch_e", 0, "vcr", ArcId::kWerone, 172, 0.874, 0.385, false, false, false, false, 0.0, 0.0, 0.0,
-     7598080, "aa7429a80759c9bd71814a411389c52034f7850b", 834784, "a8d25ee6232414a5409aaa9de48ffcc6538bd6f1"},
+     7712768, "b89e4e015d04760f52161931c1b6f437629c8fd0", 834784, "47e352f5c81da2e8db293f923106a2465079657d"},
     {"vcr_cm_c", 0, "vcr", ArcId::kWerone, 178, 0.859, 0.377, true, false, true, true, 0.0, 0.0, 0.035,
-     7856128, "d755a111551195f01fa2c4defc7813d00d1d3397", 855136, "abd598399216c171c69140c2ff6a147a93f6455a"},
+     7970816, "4ad18b6abdee92791997b0d7fedd86e1802591ef", 855136, "73f975ef89ab1f0e2f2bfb77f0089a7ca9199219"},
     {"vle_cs_c", 0, "vle", ArcId::kWertwo, 120, 0.493, 0.458, false, false, false, false, 0.0, 0.0, 0.0,
-     7589888, "cdb0c3b979e5880cf6aa33f2a1a1ecdd72237f6d", 752592, "82b981544650a5e79fc184337ff23d7c8bb3b977"},
+     7704576, "5abc0d083632e7c5f50944f5a4fbc5bbe29fbbff", 761616, "e23c58b93448daae01a0a1d7c1ef2922cfe76d76"},
     {"vle_on_i", 2, "vle", ArcId::kWertwo, 168, 0.495, 0.46, true, false, true, true, 0.012, 0.008, 0.0,
-     9748480, "f3779634719f3877bd84e2d044cf48286c4ce262", 881200, "c71ce704f23ce9faadab9c21b920ff61e4a5b838"},
+     9863168, "c3fb3eefeefbfbf39d046a919c86feb531d9fa4a", 890224, "ed33eba92764920abe7730e6ef19f052fe674982"},
     {"vle_sk_h", 0, "vle", ArcId::kWertwo, 202, 0.497, 0.464, false, true, false, true, 0.0, 0.0, 0.0,
-     8814592, "1ece41df88276f469566c07e60a38e15cc0c6154", 842752, "e1ea575026513c45c438bff5313090183d8dee23"},
+     8929280, "ae2197ec014bf2e833c19645cac5d4badb6db247", 851776, "b40b9ec0b173a8f1808af0672a2188b9b0469cd9"},
     {"vle_dl_a", 0, "vle", ArcId::kWertwo, 122, 0.484, 0.444, false, false, false, false, 0.0, 0.0, 0.0,
-     8515584, "53cacd67deb0001ed9926a04edb10a78cdc27a9f", 814416, "3c9cd726a51a956c357af8a6c7152ddd28ecdae1"},
+     8630272, "ffa2bc37c4d03fc8982d6cd8103416e4192721e6", 823440, "5ffc51e20b061513ab6b893694884186fe5744fe"},
     {"vtn_cs_e", 0, "vtn", ArcId::kWertwo, 290, 0.75, 0.527, false, false, false, false, 0.0, 0.0, 0.0,
-     9920512, "ce03ce82284e080f59f780379a12690d5871a45b", 1272128, "a0988e044efed586801f31c25d50a560c300ad71"},
+     10457088, "5bc2fb730ec4aa59235eb21b5cff3b7b59c43f66", 1299392, "4dbcdd6defde1d216e999edf076f6764949e0ea3"},
     {"vtn_ch_i", 0, "vtn", ArcId::kWertwo, 284, 0.747, 0.523, false, false, false, false, 0.0, 0.0, 0.0,
-     9863168, "8295bf4f9ec84d6aab930c2b49d8b6623c061f23", 1327584, "d274de3589d906e1dc564ba2e25ab6cff9e971b6"},
+     9977856, "975615e775fc2cb9914ef83a01d03f5778f8e51b", 1327584, "2f51717f0f700a62c669f2dbb4813a61402dbc30"},
     {"vtn_sh_c", 0, "vtn", ArcId::kWertwo, 320, 0.751, 0.53, true, false, false, false, 0.0, 0.0, 0.0,
-     10731520, "58a0f195bdbde46c81c824b57b219070d051e096", 1319936, "a60f07f9faa863b878792ce1394f3d9b7c5a5403"},
+     10846208, "f8293fceb5b149ae8551ee42fa88dd2a651a6547", 1319936, "23171ec3a3d43fefd77914e506e388814a9bec3e"},
     {"vls_on_b", 1, "vtn", ArcId::kWertwo, 242, 0.708, 0.42, false, false, false, false, 0.0, 0.0, 0.0,
-     10104832, "d8c60e64c6c09c1433ae2a514ff70a435d5ca4b6", 1249504, "fe1a816ce1d9c8bc03cff87795f564f5a63a9b89"},
+     10219520, "2331dddef539b7b4b75e67a55750b5ebef1f7f32", 1249504, "bf851c81265b8c7c0ca0c761032b4d6067837a6c"},
 };
 static_assert(std::size(kSuits) == 34);
 
