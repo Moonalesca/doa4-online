@@ -35,6 +35,9 @@ type Limits struct {
 	// under Rate (65536), unless it is a HELLO1 or PING from its number's live
 	// registered endpoint (review S2).
 	MaxHelloSources int
+	// RelayBytesPerPlayerDay is how many bytes each player (a RELAY's from)
+	// may have relayed per UTC day; past it a RELAY is dropped (4000000000).
+	RelayBytesPerPlayerDay int64
 }
 
 func (l Limits) withDefaults() Limits {
@@ -55,6 +58,9 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.MaxHelloSources == 0 {
 		l.MaxHelloSources = 65536
+	}
+	if l.RelayBytesPerPlayerDay == 0 {
+		l.RelayBytesPerPlayerDay = 4000000000
 	}
 	return l
 }
@@ -90,6 +96,10 @@ type Counts struct {
 	ReadErrors  uint64 // read errors other than a closed conn
 	WriteErrors uint64 // failed sends
 	Relayed     uint64
+	Allowance   uint64 // RELAY: over the sender's daily allowance
+	// RelayBytesToday is the bytes relayed today (UTC), all players; 0 when
+	// no relay has been made since the last 00:00 UTC.
+	RelayBytesToday uint64
 }
 
 const (
@@ -133,6 +143,12 @@ type Side struct {
 	lastSweep time.Time
 	swept     bool
 	counts    Counts
+	// The relay allowance: the UTC day (Unix seconds / 86400) the counts are
+	// for, each from's relayed bytes that day (nil until the day's first
+	// relay), and their sum.
+	day        int64
+	relayBytes map[uint32]int64
+	relayTotal int64
 }
 
 // New returns a Side that serves conn; call Serve to run it.
@@ -185,11 +201,18 @@ func (s *Side) Endpoint(number uint32) (netip.AddrPort, bool) {
 	return s.live(number)
 }
 
-// Counts returns a copy of the counters.
+// Counts returns a copy of the counters. RelayBytesToday is 0 when the stored
+// day is not today (no relay yet since 00:00 UTC); nothing is reset here.
 func (s *Side) Counts() Counts {
+	today := utcDay(s.now())
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.counts
+	c := s.counts
+	c.RelayBytesToday = 0
+	if s.relayBytes != nil && s.day == today {
+		c.RelayBytesToday = uint64(s.relayTotal)
+	}
+	return c
 }
 
 func (s *Side) count(f func(*Counts)) {
@@ -468,6 +491,26 @@ func (s *Side) relay(b []byte, src netip.AddrPort, now time.Time) {
 		s.count(func(c *Counts) { c.NoEndpoint++ })
 		return
 	}
-	s.count(func(c *Counts) { c.Relayed++ })
+	// The sender's allowance for the UTC day (design 5.7), after every other
+	// check passed: a datagram that would take from's count past it is
+	// dropped; one that fits (exactly too) is counted, then sent. A send that
+	// then fails was already counted.
+	day, n := utcDay(now), int64(len(b))
+	s.mu.Lock()
+	if s.relayBytes == nil || day != s.day {
+		s.day, s.relayBytes, s.relayTotal = day, map[uint32]int64{}, 0
+	}
+	if s.relayBytes[m.From]+n > s.lim.RelayBytesPerPlayerDay {
+		s.counts.Allowance++
+		s.mu.Unlock()
+		return
+	}
+	s.relayBytes[m.From] += n
+	s.relayTotal += n
+	s.counts.Relayed++
+	s.mu.Unlock()
 	s.send(b, to) // the received bytes, unchanged
 }
+
+// utcDay is the UTC day t falls in, as days since 1970-01-01.
+func utcDay(t time.Time) int64 { return t.UTC().Unix() / 86400 }
