@@ -17,7 +17,9 @@
 //                 unload, whichever route emptied it earlier in the frame) is released and holds a stand-in, so the pass
 //                 builds no aura there (BeforeAuraPass, AfterAuraPass). The frame's effect update comes right after.
 //   sub_82733A90  draws the effects. Only after a release: one line says whether the released aura was gone before this
-//                 draw (StillListed); nothing is changed.
+//                 draw (StillListed); nothing is changed. Its first statement is not Alpha's: at the select box's call
+//                 after its panel loop it reaches DOA2U fix 5's camera put-back (doa2u_bridge.h
+//                 source_portrait_loop_end_hook, ruling P15), whatever the Alpha option.
 // Their log lines carry the frame (np::CurrentFrame in a harness run or an online session, -1 without one), so two peers'
 // lines can be compared one for one.
 //
@@ -55,6 +57,8 @@
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
 
+#include "doa2u_bridge.h"
+#include "doa2u_runtime.h"
 #include "doa4_alpha_colours.h"
 #include "doa4_alpha_select.h"
 #include "doa4_guest.h"
@@ -435,7 +439,12 @@ REX_HOOK_RAW(sub_82378918) {
 }
 
 // sub_82733A90, the effect draw: after a release, a line on whether the aura was gone first; the draw runs unchanged.
+// First, and independent of the Alpha option: DOA2U fix 5's box camera put-back at the select box's call right after its
+// panel loop (lr doa4::kPortraitLoopEndReturn; ruling P15, doa4_doa2u_hooks.cpp's sub_8252B020 wrapper). A guest
+// function takes one hook, so the DOA2U runtime is reached from this one.
 REX_HOOK_RAW(sub_82733A90) {
+  if (uint32_t(ctx.lr) == doa4::kPortraitLoopEndReturn && doa4::doa2u::Active() && doa4::source_portrait_loop_end_hook)
+    doa4::source_portrait_loop_end_hook(ctx, base);
   if (g_enabled.load(std::memory_order_relaxed)) CheckReleased(base);
   __imp__sub_82733A90(ctx, base);
 }

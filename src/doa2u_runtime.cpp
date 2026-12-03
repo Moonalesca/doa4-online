@@ -592,7 +592,7 @@ void eye_owner_log(uint8_t* base) {
 namespace portrait=doa2u_portrait;
 struct Portrait { uint32_t frame=0; float r=0.0f; uint8_t d2u=0; uint8_t character=0xFF; int32_t key=-1; bool decided=false; };
 std::array<Portrait,4> portraits;
-struct PortraitCounts { uint64_t raised=0,skipped_unkeyed=0,skipped_fight=0,zero_row=0,stale=0,shared_c=0,bad_c=0,key_conflict=0; };
+struct PortraitCounts { uint64_t raised=0,skipped_unkeyed=0,skipped_fight=0,zero_row=0,stale=0,shared_c=0,bad_c=0,key_conflict=0,late_restore=0; };
 PortraitCounts portrait_counts;
 #ifdef DOA4_DOA2U_PORTRAIT_TEST
 // The test build's override (env DOA4_DOA2U_PORTRAIT_TEST, read once in InstallPackages before the hooks are set): the
@@ -749,8 +749,8 @@ void neck_apply(PPCContext& ctx,uint8_t* base) {
           total[0],total[1],total[2],total[3],total[4],total[5],total[6],total[7],rewritten,unpaired,stale,total[8],total[9]);
     if(progress) {
       const PortraitCounts& t=portrait_total;
-      REXLOG_INFO("DOA2U portrait progress: raised={} skipped_unkeyed={} skipped_fight={} zero_row={} stale={} shared_c={} bad_c={} key_conflict={}",
-          t.raised,t.skipped_unkeyed,t.skipped_fight,t.zero_row,t.stale,t.shared_c,t.bad_c,t.key_conflict);
+      REXLOG_INFO("DOA2U portrait progress: raised={} skipped_unkeyed={} skipped_fight={} zero_row={} stale={} shared_c={} bad_c={} key_conflict={} late_restore={}",
+          t.raised,t.skipped_unkeyed,t.skipped_fight,t.zero_row,t.stale,t.shared_c,t.bad_c,t.key_conflict,t.late_restore);
     }
   }catch(...){neck_error();}
 }
@@ -773,13 +773,16 @@ void neck_restore(PPCContext& ctx,uint8_t* base) {
 // this thread); for each enabled panel p (the box draws panels 0..3 in order, each enabled one calling sub_8231D750(c)
 // and sub_8231DCD8 before its model draw, recomp.19:49595-49706) with a raise of this frame, a camera index c in 0..4 that
 // no other enabled panel uses, it saves R_c's 38 words (eye, aim, view, view*proj) and lowers the camera (LowerCamera).
-// AFTER puts every saved word back bit-exact and, when a camera moved, calls sub_8231D750 (r3 = the last enabled panel's
-// c, as the box passes it at recomp.19:49608/49637) and sub_8231DCD8 (no argument, 19:49640) again, so the globals and
-// the device words they derive end as the box left them; the context is put back. Never throws (one error line at most).
+// At the end of the box's panel loop (portrait_loop_end, ruling P15) every saved word goes back bit-exact and, when a
+// camera moved, sub_8231D750 (r3 = the last enabled panel's c, as the box passes it at recomp.19:49608/49637) and
+// sub_8231DCD8 (no argument, 19:49640) run again, so the globals and the device words they derive are as the box left
+// them before its effect draw and its final 2D step; the context is put back. AFTER (portrait_after) is the fallback.
+// Never throws (one error line at most).
 struct BoxMove { uint32_t c=0; std::array<uint32_t,38> words{}; };
 struct BoxState { std::array<BoxMove,4> moved{}; size_t count=0; uint32_t last_c=0; };
 thread_local BoxState box_state;  // written by BEFORE, read and cleared by AFTER, on the thread that draws the box
 std::atomic<bool> portrait_error_logged{false};
+void portrait_put_back(uint8_t* base,BoxState& state);  // below, beside the loop end
 void portrait_error() {
   try{if(!portrait_error_logged.exchange(true))REXLOG_ERROR("DOA2U portrait: error");}catch(...){}
 }
@@ -815,6 +818,16 @@ void portrait_instrument(uint8_t* base,uint32_t frame,uint32_t p,const Portrait&
 void portrait_before(PPCContext& ctx,uint8_t* base) {
   (void)ctx;
   BoxState& state=box_state;
+  // Review M-1: words a body left moved without AFTER (a throw out of the generated body: under /EHsc the compiler may
+  // treat the extern "C" body as not throwing and skip the wrapper's scope guard) go back before they could be saved
+  // again as the baseline; counted `late_restore`, as the fallback does.
+  if(state.count) {
+    try {
+      portrait_put_back(base,state);
+      std::lock_guard lock(registry_mutex);
+      ++portrait_counts.late_restore;
+    }catch(...){portrait_error();}
+  }
   state=BoxState{};
   try {
     const uint32_t frame=REX_LOAD_U32(kFrameCounter);
@@ -869,22 +882,48 @@ void portrait_before(PPCContext& ctx,uint8_t* base) {
     }
   }catch(...){portrait_error();}
 }
+// Every saved camera word back, bit-exact; the moves are then forgotten (count 0; last_c kept for the re-copy).
+void portrait_put_back(uint8_t* base,BoxState& state) {
+  for(size_t m=state.count;m-->0;) {
+    const BoxMove& move=state.moved[m];
+    const uint32_t cam=kCameraRecords+move.c*kCameraStride;
+    size_t i=0;
+    for(size_t g=0;g<4;++g)for(uint32_t w=0;w<kCameraGroupWords[g];++w)REX_STORE_U32(cam+kCameraGroups[g]+w*4,move.words[i++]);
+  }
+  state.count=0;
+}
+// Ruling P15 (review C-1): the put-back and the re-copy run at the END OF THE BOX'S PANEL LOOP, at the entry of
+// sub_82733A90 when it is the box's call right after the loop (lr kPortraitLoopEndReturn = 0x8252B17C,
+// recomp.19:49707-49709), reached through source_portrait_loop_end_hook from the one hook on sub_82733A90
+// (src/doa4_alpha_select_hooks.cpp). So the effect draw, sub_82758800 and the box's final step sub_8276F078 (its 2D
+// matrices and shader constants c21-c28, 19:49761-49765) all come after it and see what the box would have left. Every
+// path through a panel iteration reaches that call: the iteration's branches (49601, 49612, 49616, 49626, 49648, 49656,
+// 49675) all land inside the loop at 0x8252B0F0..0x8252B164, and the loop's only exit is the fall-through at 49706 into
+// 49707. Any other caller (another lr): nothing.
+void portrait_loop_end(PPCContext& ctx,uint8_t* base) {
+  if(uint32_t(ctx.lr)!=kPortraitLoopEndReturn)return;
+  BoxState& state=box_state;
+  try {
+    if(!state.count)return;
+    portrait_put_back(base,state);
+    ContextGuard guard(ctx);
+    ctx.r3.u64=state.last_c;  // lwz r3,-13(r30): the u32 zero-extended
+    ctx.lr=0x8252B100;
+    sub_8231D750(ctx,base);
+    ctx.lr=0x8252B104;
+    sub_8231DCD8(ctx,base);
+  }catch(...){portrait_error();}
+}
+// The fallback (the wrapper's scope guard: every exit of sub_8252B020, a throw included, review M-1): words still
+// unrestored (the loop end was not reached) are put back WITHOUT the re-copy and counted `late_restore`.
 void portrait_after(PPCContext& ctx,uint8_t* base) {
+  (void)ctx;
   BoxState& state=box_state;
   try {
     if(state.count) {
-      for(size_t m=state.count;m-->0;) {
-        const BoxMove& move=state.moved[m];
-        const uint32_t cam=kCameraRecords+move.c*kCameraStride;
-        size_t i=0;
-        for(size_t g=0;g<4;++g)for(uint32_t w=0;w<kCameraGroupWords[g];++w)REX_STORE_U32(cam+kCameraGroups[g]+w*4,move.words[i++]);
-      }
-      ContextGuard guard(ctx);
-      ctx.r3.u64=state.last_c;  // lwz r3,-13(r30): the u32 zero-extended
-      ctx.lr=0x8252B100;
-      sub_8231D750(ctx,base);
-      ctx.lr=0x8252B104;
-      sub_8231DCD8(ctx,base);
+      portrait_put_back(base,state);
+      std::lock_guard lock(registry_mutex);
+      ++portrait_counts.late_restore;
     }
   }catch(...){portrait_error();}
   state=BoxState{};
@@ -1382,6 +1421,7 @@ InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
     source_eyes_hook=eyes;  // DOA4 Online, Task 9: set with the others, before `active`
     source_neck_apply_hook=neck_apply;source_neck_restore_hook=neck_restore;  // DOA2U fix 4 (R7), before `active`
     source_portrait_before_hook=portrait_before;source_portrait_after_hook=portrait_after;  // DOA2U fix 5 (P9)
+    source_portrait_loop_end_hook=portrait_loop_end;  // DOA2U fix 5 (P15)
     active.store(true,std::memory_order_release);  // after every hook: a wrapper that sees it sees them
     result.loaded=int(accepted.size());
   } catch(const std::exception& e) {

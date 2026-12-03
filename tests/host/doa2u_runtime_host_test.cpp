@@ -58,6 +58,7 @@
 #include <initializer_list>
 #include <limits>
 #include <span>
+#include <stdexcept>
 #include <map>
 #include <mutex>
 #include <string>
@@ -808,10 +809,20 @@ Bytes Cameras() { return Bytes(Guest() + kCameras, Guest() + kCameras + (kCamera
 // The generated body of sub_8252B020 records the camera records as it sees them (and runs `during`); the game's camera
 // copy sub_8231D750 (r3 = camera index) and device store sub_8231DCD8 record them as they see them and with their r3
 // and lr, then clobber r3-r5, r31, f1 and lr (the wrapper must leave every register as the body left it).
+// Fix round 1 (ruling P15): with `loop_end` the body then calls sub_82733A90 as the box does right after its panel loop
+// (lr = loop_end_lr, 0x8252B17C for the box's call), reaching the DOA2U bridge as the one hook on sub_82733A90 does
+// first (that hook's file, doa4_alpha_select_hooks.cpp, is not linked here), and records the records and the registers
+// as the call left them; with `tail` it then writes the "final step" word at kTwoD (standing in for sub_8276F078's 2D
+// matrix at 0x8357A970 + 1088, which sub_8231DCD8's projection case also writes: its stand-in writes kThreeD there);
+// with `raise` it throws after all that.
+constexpr uint32_t kTwoD = 0x8357A970 + 1088, kTwoDWord = 0x2D2D2D2D, kThreeDWord = 0x3D3D3D3D;
 struct BoxStandIn {
   int calls = 0;
-  std::vector<Bytes> inside, recopy;
+  std::vector<Bytes> inside, recopy, at_end;
   std::function<void()> during;
+  bool loop_end = false, tail = false, raise = false;
+  uint32_t loop_end_lr = 0x8252B17C;
+  bool end_regs_kept = false;  // after the loop-end call: r3, r31, f1 and lr as the body set them
 } g_box;
 void ClobberRecopy(PPCContext& ctx) {
   ctx.r3.u64 = 0xEEEE0003;
@@ -821,6 +832,10 @@ void ClobberRecopy(PPCContext& ctx) {
   ctx.f1.f64 = -7.5;
   ctx.lr = 0xEEEE00FF;
 }
+uint32_t Get32(uint32_t address) {
+  uint8_t* base = Guest();
+  return REX_LOAD_U32(address);
+}
 }  // namespace
 extern "C" REX_FUNC(__imp__sub_8252B020) {
   (void)base;
@@ -828,6 +843,20 @@ extern "C" REX_FUNC(__imp__sub_8252B020) {
   ++g_box.calls;
   g_box.inside.push_back(Cameras());
   if (g_box.during) g_box.during();
+  if (g_box.loop_end) {
+    const uint64_t lr = ctx.lr;
+    ctx.lr = g_box.loop_end_lr;
+    Note("loop end", uint32_t(ctx.lr));
+    if (doa4::source_portrait_loop_end_hook) doa4::source_portrait_loop_end_hook(ctx, base);
+    g_box.at_end.push_back(Cameras());
+    g_box.end_regs_kept = ctx.r3.u64 == 0x4303 && ctx.r31.u64 == 0x4331 && ctx.f1.f64 == 2.5 && ctx.lr == g_box.loop_end_lr;
+    ctx.lr = lr;
+  }
+  if (g_box.tail) {
+    Note("final step");
+    Put32(kTwoD, kTwoDWord);
+  }
+  if (g_box.raise) throw std::runtime_error("box body");
   ctx.r3.u64 = kClobber + 3;
   ctx.r4.u64 = kClobber + 4;
   ctx.r5.u64 = kClobber + 5;
@@ -842,6 +871,7 @@ extern "C" REX_FUNC(sub_8231DCD8) {
   (void)base;
   Note("guest sub_8231DCD8", 0, uint32_t(ctx.lr));
   g_box.recopy.push_back(Cameras());
+  Put32(kTwoD, kThreeDWord);  // sub_8276A6F0's projection case writes 0x8357A970 + 1088 (review C-1)
   ClobberRecopy(ctx);
 }
 
@@ -4945,7 +4975,7 @@ bool AllInside(const Bytes& want) {
 }
 struct PortraitCountsT {
   uint64_t raised = 0, skipped_unkeyed = 0, skipped_fight = 0, zero_row = 0, stale = 0, shared_c = 0, bad_c = 0,
-           key_conflict = 0;
+           key_conflict = 0, late_restore = 0;
 };
 // Exactly one portrait progress line, and it is this one (the brief's names, in its order).
 void CheckPortraitProgress(const PortraitCountsT& c) {
@@ -4953,7 +4983,7 @@ void CheckPortraitProgress(const PortraitCountsT& c) {
   const std::string want = "INFO DOA2U portrait progress: raised=" + n(c.raised) + " skipped_unkeyed=" +
                            n(c.skipped_unkeyed) + " skipped_fight=" + n(c.skipped_fight) + " zero_row=" + n(c.zero_row) +
                            " stale=" + n(c.stale) + " shared_c=" + n(c.shared_c) + " bad_c=" + n(c.bad_c) +
-                           " key_conflict=" + n(c.key_conflict);
+                           " key_conflict=" + n(c.key_conflict) + " late_restore=" + n(c.late_restore);
   const int lines = CountLines("DOA2U portrait progress:"), exact = CountExact(want);
   if (lines != 1 || exact != 1) std::printf("  expected one line: %s\n", want.c_str());
   CHECK(lines == 1);
@@ -5039,6 +5069,31 @@ void CasePortraitNotInBox() {
   if (g_failures) DumpLog();
 }
 
+// (portrait_mix_conflict, review M-2; both builds) One package under two names that disagree on NN
+// ("doa2u/gen03 gen03-pv.tpr", "doa2u/gen04 gen04-pv.tpr": same bytes, so one package with both names) on part 0 of
+// slot 0 (player 0), a retail (never bound) model on part 1: fix 4's `mix` (calls 600, mix 600); the portrait line
+// counts skipped_unkeyed 600 (the mix branch) and key_conflict 600 (the names' keys 3 and 4 differ).
+void CasePortraitMixAndConflict() {
+  Scratch s("portrait_mix");
+  const Hash h = BuildResource();
+  bool threw = false;
+  const auto r = InstallNoThrow({NeckEntry(s, "doa2u/gen03 gen03-pv.tpr", h, &kRowA),
+                                 NeckEntry(s, "doa2u/gen04 gen04-pv.tpr", h, &kRowA)}, &threw);
+  CHECK(!threw && r.loaded == 1 && r.refused.empty());
+  Bind(kModel);
+  NeckGuest(0, 0, 0, kRowA.character);
+  NeckOwner(0, 0, kHolder, kModel, kNeckHolder3, kModel2);
+  Put32(kModel2, kResource);  // never bound
+  FillCameras();
+  BoxPanel(0, 1, true);
+  BoxGate(1);
+  SetFrame(100);
+  PortraitFrames(600, true);
+  CheckNeckProgress({.mix = 600});
+  CheckPortraitProgress({.skipped_unkeyed = 600, .key_conflict = 600});
+  if (g_failures) DumpLog();
+}
+
 #ifndef DOA4_DOA2U_PORTRAIT_TEST
 // (portrait_env) The default build ignores the override env: no override line, no instrument line, r = 0 from the
 // compiled table (zero_row), nothing moves.
@@ -5085,23 +5140,111 @@ void CasePortraitApplied() {
   const Bytes before = Cameras(), want = Lowered(before, 1, 0.05f);
   CHECK(want != before);
   NeckApply();
+  Put32(kTwoD, 0);
   g_box = {};
+  g_box.loop_end = true;  // fix round 1 (P15): the body reaches the loop end, then runs its final step
+  g_box.tail = true;
   PPCContext after{};
   const auto e = BoxDraw(&after);
   CHECK(g_box.calls == 1);
   CHECK(AllInside(want));
   CHECK(Cameras() == before);
-  const bool order = Is(e, {{"imp sub_8252B020", 0x4303}, {"guest sub_8231D750", 2, 0x8252B100},
-                            {"guest sub_8231DCD8", 0, 0x8252B104}});
+  const bool order = Is(e, {{"imp sub_8252B020", 0x4303}, {"loop end", 0x8252B17C}, {"guest sub_8231D750", 2, 0x8252B100},
+                            {"guest sub_8231DCD8", 0, 0x8252B104}, {"final step"}});
   if (!order) Print("box", e);
   CHECK(order);
   CHECK(g_box.recopy.size() == 2 && g_box.recopy[0] == before && g_box.recopy[1] == before);
+  CHECK(g_box.at_end.size() == 1 && g_box.at_end[0] == before);  // put back at the loop end, before the final step
+  CHECK(Get32(kTwoD) == kTwoDWord);                               // the final step's word survives the wrapper (C-1)
+  CHECK(g_box.end_regs_kept);                                      // the re-copy's context is put back (ContextGuard)
   CHECK(after.r3.u64 == kClobber + 3 && after.r4.u64 == kClobber + 4 && after.r5.u64 == kClobber + 5);
   CHECK(after.r31.u64 == 0x4331 && after.f1.f64 == 2.5 && after.lr == 0x4399);
   NeckRestore();
   PortraitFrames(599, false);
   CheckPortraitProgress({.raised = 600});
   CheckNeckProgress({.corrections = 600});
+  if (g_failures) DumpLog();
+}
+
+// Fix round 1 (P15) cases. Setup: (b)'s panels and override with package neckA (character 8, override "8=0.05").
+Bytes PortraitMovedSetup(const Scratch& s) {
+  NeckSetupA(s);
+  FillCameras();
+  BoxPanel(0, 1, true);
+  BoxPanel(1, 2, true);
+  BoxGate(1);
+  SetFrame(100);
+  Put32(kTwoD, 0);
+  return Cameras();
+}
+// (portrait_no_loop_end) The body never reaches the loop end: after the wrapper every word is back, no re-copy ran, the
+// final step's word stands, late_restore 1.
+void CasePortraitNoLoopEnd() {
+  SetPortraitEnv("8=0.05");
+  Scratch s("portrait_nle");
+  const Bytes before = PortraitMovedSetup(s);
+  NeckApply();
+  g_box = {};
+  g_box.tail = true;
+  const auto e = BoxDraw();
+  CHECK(AllInside(Lowered(before, 1, 0.05f)));
+  CHECK(Cameras() == before);
+  CHECK(Is(e, {{"imp sub_8252B020", 0x4303}, {"final step"}}));
+  CHECK(g_box.recopy.empty());
+  CHECK(Get32(kTwoD) == kTwoDWord);
+  NeckRestore();
+  PortraitFrames(599, false);
+  CheckPortraitProgress({.raised = 600, .late_restore = 1});
+  if (g_failures) DumpLog();
+}
+// (portrait_throw) A throw out of the body (review M-1). Under this runner's /EHsc the wrapper's scope guard may not run
+// (the body is extern "C"; observed: it did not), so the case pins the outcome that must hold either way: by the next
+// box draw the camera is back to the baseline before it is saved again. The next frame's body sees it lowered ONCE
+// (not twice), every word is back after it, no re-copy ran, and late_restore counts the throw frame once.
+void CasePortraitThrowRestored() {
+  SetPortraitEnv("8=0.05");
+  Scratch s("portrait_throw");
+  const Bytes before = PortraitMovedSetup(s), want = Lowered(before, 1, 0.05f);
+  NeckApply();
+  g_box = {};
+  g_box.raise = true;
+  bool threw = false;
+  try {
+    BoxDraw();
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHECK(threw);
+  std::printf("  after the throw the camera is %s\n", Cameras() == before ? "back (scope guard ran)" : "still moved");
+  NeckRestore();
+  NeckApply();
+  g_box = {};
+  BoxDraw();
+  CHECK(AllInside(want));
+  CHECK(Cameras() == before);
+  CHECK(g_box.recopy.empty());
+  NeckRestore();
+  PortraitFrames(598, false);
+  CheckPortraitProgress({.raised = 600, .late_restore = 2});
+  if (g_failures) DumpLog();
+}
+// (portrait_other_lr) sub_82733A90 reached with another return address (0x8252B180): the bridge does nothing (the camera
+// is still lowered after it, no re-copy); the fallback puts it back, late_restore 1.
+void CasePortraitLoopEndOtherLr() {
+  SetPortraitEnv("8=0.05");
+  Scratch s("portrait_lr");
+  const Bytes before = PortraitMovedSetup(s);
+  NeckApply();
+  g_box = {};
+  g_box.loop_end = true;
+  g_box.loop_end_lr = 0x8252B180;
+  const auto e = BoxDraw();
+  CHECK(g_box.at_end.size() == 1 && g_box.at_end[0] == Lowered(before, 1, 0.05f));
+  CHECK(Is(e, {{"imp sub_8252B020", 0x4303}, {"loop end", 0x8252B180}}));
+  CHECK(Cameras() == before);
+  NeckRestore();
+  PortraitFrames(599, false);
+  CheckPortraitProgress({.raised = 600, .late_restore = 1});
   if (g_failures) DumpLog();
 }
 
@@ -5442,6 +5585,7 @@ const Case kCases[] = {
     {"swap_lock_reset_counts", CaseSwapLockResetCounts},
     {"portrait_c_not_in_box", CasePortraitNotInBox},
     {"portrait_d_retail_and_neckless", CasePortraitRetailAndNeckless},
+    {"portrait_mix_and_conflict", CasePortraitMixAndConflict},
 #ifndef DOA4_DOA2U_PORTRAIT_TEST
     {"portrait_env_default_ignored", CasePortraitDefaultIgnoresEnv},
 #else
@@ -5452,6 +5596,9 @@ const Case kCases[] = {
     {"portrait_g_no_lock_inside_body", CasePortraitNoLockInsideBody},
     {"portrait_override_refused", CasePortraitOverrideRefused},
     {"portrait_h_instrument", CasePortraitInstrument},
+    {"portrait_no_loop_end", CasePortraitNoLoopEnd},
+    {"portrait_throw_restored", CasePortraitThrowRestored},
+    {"portrait_loop_end_other_lr", CasePortraitLoopEndOtherLr},
 #endif
 };
 

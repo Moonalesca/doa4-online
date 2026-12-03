@@ -42,6 +42,20 @@ inline SourceNeckHook source_neck_restore_hook = nullptr;
 // re-copies the last drawn panel's camera). Set by doa2u::InstallPackages with the others.
 inline SourceNeckHook source_portrait_before_hook = nullptr;
 inline SourceNeckHook source_portrait_after_hook = nullptr;
+// Ruling P15 (review C-1): the put-back and the re-copy at the END of the box's panel loop: the entry of sub_82733A90 at
+// the box's call right after the loop (return address kPortraitLoopEndReturn, recomp.19:49707-49709). Called as the
+// first statement of the one hook on sub_82733A90 (src/doa4_alpha_select_hooks.cpp, Alpha-152's) when doa2u::Active();
+// the runtime itself ignores any other lr. AFTER is then the fallback (put back without re-copy, `late_restore`).
+inline constexpr uint32_t kPortraitLoopEndReturn = 0x8252B17C;
+inline SourceNeckHook source_portrait_loop_end_hook = nullptr;
+// AFTER on every exit of the box draw's wrapper, a throw out of the generated body included (review M-1).
+struct SourcePortraitScope {
+  PPCContext& context;
+  uint8_t* base;
+  ~SourcePortraitScope() {
+    if (source_portrait_after_hook) source_portrait_after_hook(context, base);
+  }
+};
 struct SourceMaterialScope {
   PPCContext& context;uint8_t* base;uint32_t submesh;
   int exception_depth=std::uncaught_exceptions();

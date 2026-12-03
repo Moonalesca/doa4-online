@@ -131,13 +131,16 @@ REX_HOOK_RAW(sub_824F4878) {
 
 // DOA4 Online's own (DOA2U fix 5, select-box portraits; ruling P9; not the patch's): the select box draw sub_8252B020
 // (called inside sub_824F4878, after APPLY and before RESTORE). BEFORE lowers the box camera of each panel whose DOA2U
-// face APPLY decided to raise this frame; AFTER puts every saved camera word back and re-copies the last drawn panel's
-// camera (sub_8231D750, sub_8231DCD8), leaving every register as it was. Neither holds a lock across the body.
+// face APPLY decided to raise this frame. The put-back and the re-copy of the last drawn panel's camera (sub_8231D750,
+// sub_8231DCD8) run inside the body, at the end of its panel loop (ruling P15): the bridge source_portrait_loop_end_hook,
+// called first by the ONE hook on sub_82733A90, which lives in src/doa4_alpha_select_hooks.cpp (Alpha-152's; coupling
+// named there too). AFTER, run by a scope guard on every exit (a throw included), is the fallback: words still moved are
+// put back without the re-copy (`late_restore`). Every register is left as the body left it; no lock is held across it.
 REX_HOOK_RAW(sub_8252B020) {
   if (!doa4::doa2u::Active()) return __imp__sub_8252B020(ctx, base);
   if (doa4::source_portrait_before_hook) doa4::source_portrait_before_hook(ctx, base);
+  doa4::SourcePortraitScope portrait_after{ctx, base};
   __imp__sub_8252B020(ctx, base);
-  if (doa4::source_portrait_after_hook) doa4::source_portrait_after_hook(ctx, base);
 }
 
 // ---- the mid-body copies ----------------------------------------------------------------------------------------
