@@ -413,7 +413,7 @@ These are the default keys; change them under **Controls > Hotkeys**.
 | **F11** | Fullscreen / windowed |
 | **F12** | Saves a photo |
 | **F7** | Shows the frames per second |
-| **F9** | Shows the online ping and input delay |
+| **F9** | Shows or hides the ping and input delay during online matches |
 | **F6** | Shows the diagnostics overlay |
 | **F3** | Shows the debug overlay |
 | **F4** | Shows the settings overlay |
