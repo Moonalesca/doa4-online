@@ -176,10 +176,20 @@ character's other costumes on the costume select screen.
   folder, and the import starts by itself once the game is set up (the game does not wait for it). Or any time in the
   Esc menu: **Extras** tab, **Import DOA2U costumes...**. It shows its progress ("Converting: N of 256 jobs done",
   then an estimate of the time left) and has **Cancel**.
+- **The importer is downloaded once.** The game's zip does not carry the DOA2U importer. The first import downloads
+  it from the release page on GitHub (`DOA2U-importer-<id>.zip`, about 171 MB) and unpacks it into the `doa2u`
+  folder beside `dead_or_alive_4.exe` (about 412 MB). The import shows "Downloading the DOA2U importer: N of 171 MB",
+  then "Unpacking the DOA2U importer: N of 790 files". The file is checked against the checksum built into the game
+  before it is used. Later imports, and game updates whose importer did not change, download nothing.
+- **No connection, or the download fails?** The import says why and keeps the importer you already had, if any. Press
+  **Import** again later, or do it by hand: download `DOA2U-importer-<id>.zip` from the same release's page, delete
+  the old `doa2u` folder beside `dead_or_alive_4.exe` if there is one, and unzip the file so that the `doa2u` folder
+  sits beside `dead_or_alive_4.exe`.
 - **How long, how much:** the first import took 9 to 11 minutes on the developer's PC (AMD Ryzen 7 9800X3D, 32 GB
-  DDR5-5600, Samsung 990 PRO NVMe SSD); it can take longer on a slower PC. Importing again later reuses what was
-  already built, so it is much quicker (about 20 seconds when nothing changed). It needs about 3 GB free in your saves
-  folder while it works, and about 4.2 GB more from a disc image. The costumes go in `costumes\doa2u` in your saves
+  DDR5-5600, Samsung 990 PRO NVMe SSD), not counting the importer download; it can take longer on a slower PC.
+  Importing again later reuses what was already built, so it is much quicker (about 20 seconds when nothing changed).
+  It needs about 3 GB free in your saves folder while it works, and about 4.2 GB more from a disc image, plus about
+  412 MB for the importer in the game folder. The costumes go in `costumes\doa2u` in your saves
   folder; DOA2U itself is only read.
 - **Restart to use them.** When the import is done, **Restart now** puts them in place. If the game closes while an
   import is running, the next start offers **Import the DOA2U costumes again** or **Start without DOA2U costumes**.

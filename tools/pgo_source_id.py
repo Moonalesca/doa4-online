@@ -25,7 +25,7 @@ import sys
 # The release workflow's paths: list minus 'pgo/**' and 'netplay_sdk.txt' (the SDK is the sdk= line). The test
 # paths_list_agrees reads the workflow file and compares, so the two cannot drift.
 ID_PATHS = ("src", "generated", "third_party", "CMakeLists.txt", "CMakePresets.json", "hints.toml",
-            "dead_or_alive_4_manifest.toml")
+            "dead_or_alive_4_manifest.toml", "doa2u_importer_pin.txt")
 LLVM = "23.1.4"  # the release workflow's pinned LLVM (its 'LLVM 23.1.4' step); the local install is the same version
 # How file-local functions are named in the profile. tools/np_build.bat (both profile modes) and the workflow pass
 # NAMES_FLAG, so a name is <file name>;<function>, the same at any build path; a profile made in the other mode gives a

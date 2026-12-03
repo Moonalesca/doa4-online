@@ -1,0 +1,7 @@
+name=DOA2U-importer-5158fc44c828.zip
+sha256=064de63555d329f6500808b8fa4dd50a188191eb0c7c9789ea844fcf27ccd8c8
+zip_bytes=178843814
+unpacked_bytes=431998162
+files=790
+content_id=5158fc44c828c31eccb68f6ee5bf5ec7c68351ce6dbc52b9b49a7b58bab06eb5
+library_version=5

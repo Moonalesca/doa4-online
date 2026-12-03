@@ -480,13 +480,14 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 ```
 
-## Shipped in the release's `doa2u/` folder (the optional DOA2U costume import)
+## Downloaded on the first DOA2U import: the DOA2U importer (`DOA2U-importer-<id>.zip`, unpacked into `doa2u/`)
 
 ### DOA4 Character Editor v5 and its bundled parts (used with its author's permission)
 
 The DOA2U costume import runs, on the player's PC, the conversion engine of the DOA4 Character Editor v5 by
-cambion0685 (Discord), the author of the DOA2U import patch above. A release that carries `doa2u/` ships the editor's
-`DOA4CharacterEditor.exe` and README.txt as `doa2u/engine/` (the README states no author and no licence terms) and its
+cambion0685 (Discord), the author of the DOA2U import patch above. The DOA2U importer file is published as a separate
+file on each release's page; the game downloads it on the first DOA2U import and unpacks it into `doa2u/` beside
+`dead_or_alive_4.exe`. It carries the editor's `DOA4CharacterEditor.exe` and README.txt as `doa2u/engine/` (the README states no author and no licence terms) and its
 `_internal/` folder as `doa2u/engine/_internal/`: the engine archive `engine.zip`, `worker.py`, `package.json`, the
 data tables under `data/` and the native helpers under `native/`, with the private runtime listed below. The nine
 template files the editor derives from a DOA4 copy are not shipped: the importer derives them on the player's PC from
