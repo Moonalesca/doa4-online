@@ -300,6 +300,18 @@ func refuse(conn net.Conn, seq uint32, code uint8, text string) error {
 	return fmt.Errorf("%w: code %d", ErrRefused, code)
 }
 
+// served reports whether cfg serves the build id: listed in Builds (the first
+// entry with that id decides) with an empty RefuseText. The handshake and the
+// serve loop's refusal answer (refuseReply) both ask it.
+func served(cfg Config, id string) bool {
+	for _, b := range cfg.Builds {
+		if b.Id == id {
+			return b.RefuseText == ""
+		}
+	}
+	return false
+}
+
 func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 	rnd := cfg.Rand
 	if rnd == nil {
@@ -322,17 +334,17 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 	if hello.Proto != wire.Proto {
 		return nil, refuse(conn, 1, RefuseProto, textProto)
 	}
-	served, text := false, cfg.UnknownBuildText
-	if text == "" {
-		text = DefaultUnknownBuildText
-	}
-	for _, b := range cfg.Builds {
-		if b.Id == hello.BuildId {
-			served, text = b.RefuseText == "", b.RefuseText
-			break
+	if !served(cfg, hello.BuildId) {
+		text := cfg.UnknownBuildText
+		if text == "" {
+			text = DefaultUnknownBuildText
 		}
-	}
-	if !served {
+		for _, b := range cfg.Builds {
+			if b.Id == hello.BuildId { // listed with a refuse text
+				text = b.RefuseText
+				break
+			}
+		}
 		return nil, refuse(conn, 1, RefuseBuild, text)
 	}
 
