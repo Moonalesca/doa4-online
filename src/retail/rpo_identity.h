@@ -23,7 +23,7 @@
 //   a seed that is not exactly 64 hex digits (either case), a number that is not 1 to 10 decimal digits or is neither
 //   0 nor a ValidNumber (rpo_addr.h), a file over kIdentityMaxBytes.
 // - in each error case the file is NEVER written and an empty Identity is returned: the mode does not start.
-// - the name read from the file passes SanitiseName (a hand-edited "kasumi!" loads as "KASUMI"); the file is not
+// - the name read from the file passes SanitiseName (a hand-edited "kasumi!" loads as "kasumi"); the file is not
 //   rewritten by a load.
 // - a leftover temp file (<file>.<16 hex>.tmp from an interrupted save, or the older <file>.tmp) is never read and
 //   never removed (it may be another process's save in flight).
@@ -34,9 +34,15 @@
 // leaves the old file as it was; SaveIdentity then returns false. It refuses (false, nothing written) an Identity that
 // a load would not give back unchanged: a name that fails ValidName, a number neither 0 nor ValidNumber.
 //
-// ValidName: 1 to 15 bytes, each A-Z or 0-9 (no case folding). SanitiseName: upper-cases a-z first, then drops every
-// byte outside A-Z / 0-9, then cuts at 15; "PLAYER" when nothing is left (so "kas umi" and "kasumi!" give "KASUMI",
-// "ab-c" gives "ABC").
+// The name rules (the Xbox 360 gamertag rule; server limits plan Task 9; the server's names.Check accepts the same):
+// - TypedName (what a player may type): 1 to 15 bytes, each A-Z, a-z, 0-9 or space; the first byte a letter; the last
+//   byte not a space; no two spaces in a row. Case is kept, never folded.
+// - ValidName (a stored name: SaveIdentity's check): the same, except that the first byte may also be a digit (never a
+//   space). Every A-Z / 0-9 name of 1 to 15 bytes (the older rule) is a ValidName.
+// - SanitiseName, in this order: (1) keep the bytes A-Z, a-z, 0-9 and space, drop every other byte (case kept); (2)
+//   fold each run of spaces to one; (3) drop a leading and a trailing space; (4) cut to 15 bytes; (5) drop a trailing
+//   space again; (6) "PLAYER" when empty. So "kasumi!" gives "kasumi", "ab-c" gives "abc", "  Dw   Test  " gives
+//   "Dw Test". Invariant: ValidName(SanitiseName(x)) for every x, and SanitiseName of its own result changes nothing.
 //
 // No function keeps state (except the test seam below); the file functions touch only the given path, their own temp
 // sibling and the folder.
@@ -73,6 +79,7 @@ Identity LoadOrCreateIdentity(const std::filesystem::path& file, IdentityError* 
 std::optional<Identity> ReadIdentity(const std::filesystem::path& file, IdentityError* error);
 bool SaveIdentity(const std::filesystem::path& file, const Identity& identity);
 
+bool TypedName(std::string_view name);
 bool ValidName(std::string_view name);
 std::string SanitiseName(std::string_view name);
 

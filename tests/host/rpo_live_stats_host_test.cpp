@@ -581,13 +581,13 @@ void BoardsOnline(const fs::path& root) {
   CHECK(live::BoardsCacheCount().wants_refused == 1);  // the prefetch's 0x0F: wanted already
 
   // 3. the replies are Put (the 19 boards the fake holds empty are pages of no row); the next create gets the page
-  // (names sanitised: "ab-c" -> "ABC")
+  // (names sanitised: "ab-c" -> "abc"; "me" stays "me")
   CHECK(Frames([&] { return live::BoardCount().pages == 21; }, 3000));
   std::optional<wire::BoardPage> page = live::BoardFor(0, kOwn, 10, Spec(0x0F));
   CHECK(page && page->total == 3 && page->rows.size() == 3);
   if (page && page->rows.size() == 3) {
-    CHECK(page->rows[0].name == "ABC" && page->rows[0].xuid == kOther && page->rows[0].rank == 1);
-    CHECK(page->rows[1].name == "ME" && page->rows[1].xuid == kOwn && page->rows[1].rank == 2);
+    CHECK(page->rows[0].name == "abc" && page->rows[0].xuid == kOther && page->rows[0].rank == 1);
+    CHECK(page->rows[1].name == "me" && page->rows[1].xuid == kOwn && page->rows[1].rank == 2);
   }
   CHECK(log.Count(head0F + "page (3 rows, total 3)") == 1);
   CHECK(live::BoardCount().sent == 21);

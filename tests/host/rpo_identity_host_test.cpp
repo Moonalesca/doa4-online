@@ -2,18 +2,22 @@
 // and run by run_rpo_identity_test.bat (links rpo_crypto for OsRandom). Opens no socket. Writes only under its own
 // per-run folder <temp>/doa4_rpo_identity_test/run_<random hex>, and removes that folder (only it) at the end.
 //
-// Oracle: the plan's Task 9 block and the controller's rulings PR-9a (SanitiseName upper-cases first: "kasumi!" ->
-// "KASUMI", "kas umi" -> "KASUMI", "ab-c" -> "ABC"), PR-9b (CR LF and LF read; unknown key, missing v=1, duplicated key,
-// a seed that is not 64 hex digits, a number failing ValidNumber other than 0: kMalformed; writing uses LF), PR-9c (a
-// DIRECTORY named identity is the unreadable fixture; it is still there and empty afterwards), and rule 5 (a leftover
-// temp file is ignored).
+// Oracle: the plan's Task 9 block and the controller's rulings PR-9a (replaced by the name rule of the server limits
+// plan Task 9, rulings SL-T9b..e: TypedName, ValidName, SanitiseName keeps case and single spaces: "kasumi!" ->
+// "kasumi", "kas umi" -> "kas umi", "ab-c" -> "abc"), PR-9b (CR LF and LF read; unknown key, missing v=1, duplicated
+// key, a seed that is not 64 hex digits, a number failing ValidNumber other than 0: kMalformed; writing uses LF),
+// PR-9c (a DIRECTORY named identity is the unreadable fixture; it is still there and empty afterwards), and rule 5 (a
+// leftover temp file is ignored).
 //
 // Every refusal row asserts WHICH error (kMalformed vs kUnreadable vs kNone), and that the file's bytes are unchanged
 // and no temp file appeared. The malformed fixtures are each ONE change from a good file, and their bytes are never
-// what the writer writes (a rewrite would change them). Wrong versions excluded: SanitiseName dropping before
-// upper-casing ("kasumi!" -> "PLAYER"), cutting before dropping ("-ABCDEFGHIJKLMNOP" keeps 15, not 14), upper-casing
-// high bytes; a duplicated key read as "last wins" (both name lines are valid names); a number cut to 32 bits
-// (4294967297 would read as 1); a temp file recovered when the file is missing; a load that rewrites the file.
+// what the writer writes (a rewrite would change them). Wrong versions excluded: SanitiseName cutting before folding
+// ("A" + 14 spaces + "B" -> "A"), folding before dropping ("a - - b" -> "a  b"), no trim after the cut
+// ("ABCDEFGHIJKLMN OP" -> 15 with a trailing space), a tab treated as a space ("a\tb" -> "a b"), cutting before
+// dropping ("-ABCDEFGHIJKLMNOP" keeps 15, not 14), upper-casing; ValidName refusing a digit first (= TypedName:
+// "9LIVES" would no longer save); a duplicated key read as "last wins" (both name lines are valid names); a number
+// cut to 32 bits (4294967297 would read as 1); a temp file recovered when the file is missing; a load that rewrites
+// the file.
 //
 // Fix round 1 (ledger R68): the "not rewritten" start files are not in the writer's form (F1); creation never replaces
 // a file that appeared after the check, and every save has a temp of its own (F2; driven through the test seam
@@ -161,38 +165,206 @@ int main() {
 
   std::printf("group: names\n");
   {
-    CHECK(SanitiseName("kasumi!") == "KASUMI");
-    CHECK(SanitiseName("kas umi") == "KASUMI");
-    CHECK(SanitiseName("ab-c") == "ABC");
-    CHECK(SanitiseName("KASUMI") == "KASUMI");
-    CHECK(SanitiseName("") == "PLAYER");
-    CHECK(SanitiseName("!!! ---") == "PLAYER");
-    CHECK(SanitiseName("ABCDEFGHIJKLMNOPQRST") == "ABCDEFGHIJKLMNO");  // cut at 15
-    CHECK(SanitiseName("-ABCDEFGHIJKLMNOP") == "ABCDEFGHIJKLMNO");     // dropped first, then cut: 15 kept
-    CHECK(SanitiseName("ABCDEFGHIJKLMN!O") == "ABCDEFGHIJKLMNO");
-    CHECK(SanitiseName("z9a0") == "Z9A0");
-    CHECK(SanitiseName("\xE9t\xC3\xA9\xFF\x7F\x01") == "T");  // high and control bytes dropped, never upper-cased
-    CHECK(SanitiseName(std::string("A\0B", 3)) == "AB");
-    CHECK(SanitiseName("{@[`") == "PLAYER");  // the bytes beside A-Z and a-z
-    CHECK(SanitiseName("/:") == "PLAYER");    // the bytes beside 0-9
+    // Every input of these rows also goes into the invariant corpus below (the macros record it).
+    std::vector<std::string> corpus;
+#define SAN(in, want)                       \
+  do {                                      \
+    corpus.push_back(std::string(in));      \
+    CHECK(SanitiseName(in) == want);        \
+  } while (0)
+#define TYPED(in, want)                     \
+  do {                                      \
+    corpus.push_back(std::string(in));      \
+    CHECK(TypedName(in) == want);           \
+  } while (0)
+#define VALID(in, want)                     \
+  do {                                      \
+    corpus.push_back(std::string(in));      \
+    CHECK(ValidName(in) == want);           \
+  } while (0)
 
-    CHECK(ValidName("KASUMI"));
-    CHECK(ValidName("A"));
-    CHECK(ValidName("0"));
-    CHECK(ValidName("Z9"));
-    CHECK(ValidName("ABCDEFGHIJKLMNO"));    // 15: last accepted
-    CHECK(!ValidName("ABCDEFGHIJKLMNOP"));  // 16
-    CHECK(!ValidName(""));
-    CHECK(!ValidName("kasumi"));  // no case folding
-    CHECK(!ValidName("KASUMi"));
-    CHECK(!ValidName("KAS UMI"));
-    CHECK(!ValidName("A-B"));
-    CHECK(!ValidName("A\xC3"));
-    CHECK(!ValidName(std::string("A\0", 2)));
-    CHECK(!ValidName("@"));
-    CHECK(!ValidName("["));
-    CHECK(!ValidName("/"));
-    CHECK(!ValidName(":"));
+    // SanitiseName: case kept, single spaces kept (server limits plan Task 9, SL-T9b).
+    SAN("kasumi!", "kasumi");
+    SAN("kas umi", "kas umi");
+    SAN("ab-c", "abc");
+    SAN("KASUMI", "KASUMI");
+    SAN("", "PLAYER");
+    SAN("!!! ---", "PLAYER");
+    SAN("ABCDEFGHIJKLMNOPQRST", "ABCDEFGHIJKLMNO");  // cut at 15
+    SAN("-ABCDEFGHIJKLMNOP", "ABCDEFGHIJKLMNO");     // dropped first, then cut: 15 kept
+    SAN("ABCDEFGHIJKLMN!O", "ABCDEFGHIJKLMNO");
+    SAN("z9a0", "z9a0");
+    SAN("\xE9t\xC3\xA9\xFF\x7F\x01", "t");  // high and control bytes dropped, the 't' keeps its case
+    SAN(std::string("A\0B", 3), "AB");
+    SAN("{@[`", "PLAYER");  // the bytes beside A-Z and a-z
+    SAN("/:", "PLAYER");    // the bytes beside 0-9
+    // the plan's Step 1 rows
+    SAN("Dw Test 1", "Dw Test 1");
+    SAN("  Dw   Test  ", "Dw Test");
+    SAN("a - b", "a b");
+    SAN("ABCDEFGHIJKLMN OP", "ABCDEFGHIJKLMN");  // the cut at 15 leaves a trailing space, trimmed: 14
+    SAN("1PLAYER", "1PLAYER");
+    // SL-T9c: each row kills a named wrong version
+    SAN("A" + std::string(14, ' ') + "B", "A B");    // A + 14 spaces + B: folded before the cut (cut-first: "A")
+    SAN("  A", "A");                                 // leading trim
+    SAN("A  ", "A");                                 // trailing trim
+    SAN("a\tb", "ab");                               // a tab is not a space: dropped, never folded to one
+    SAN("a\xA0" "b", "ab");                          // 0xA0 is not a space
+    SAN("a - - b", "a b");                           // spaces brought together by the drop fold too (2 after 1)
+    SAN(" ", "PLAYER");                              // empty after the trims
+    SAN("   ", "PLAYER");
+    SAN("ABCDEFGHIJKLMNO Z", "ABCDEFGHIJKLMNO");     // 15 letters, a space, Z: cut
+    SAN("AZ az 09", "AZ az 09");                     // the kept side of every range edge (#1158)
+    SAN("A\x1F!B", "AB");                            // 0x1F and 0x21, the bytes beside the space: dropped
+
+    // TypedName (what a player may type): the plan's Step 1 rows
+    TYPED("Dwreck", true);
+    TYPED("Dw Test 1", true);
+    TYPED("a", true);
+    TYPED("1abc", false);  // a digit first
+    TYPED(" Dw", false);
+    TYPED("Dw ", false);
+    TYPED("Dw  X", false);
+    TYPED("Dw-1", false);
+    TYPED("", false);
+    TYPED("ABCDEFGHIJKLMNOP", false);  // 16
+    // SL-T9c
+    TYPED("A", true);
+    TYPED("z", true);
+    TYPED("A B C", true);
+    TYPED("Abcdefghijklmn1", true);  // 15: last accepted
+    TYPED("1", false);
+    TYPED("9LIVES", false);
+    TYPED("A\tB", false);
+    TYPED("a_b", false);
+    TYPED("Abcdefghijklmn1X", false);  // 16
+    // the edges of every range: first byte (letters only) and a later byte (letters, digits, space)
+    TYPED("Z", true);
+    TYPED("@", false);
+    TYPED("[", false);
+    TYPED("`", false);
+    TYPED("{", false);
+    TYPED("0", false);
+    TYPED("/", false);
+    TYPED(":", false);
+    TYPED("Aa", true);
+    TYPED("Az", true);
+    TYPED("AZ", true);
+    TYPED("AA", true);
+    TYPED("A0", true);
+    TYPED("A9", true);
+    TYPED("A@", false);
+    TYPED("A[", false);
+    TYPED("A`", false);
+    TYPED("A{", false);
+    TYPED("A/", false);
+    TYPED("A:", false);
+    TYPED("A!B", false);       // 0x21, beside the space
+    TYPED("A\x1F" "B", false);  // 0x1F, beside the space
+
+    // ValidName (a stored name): as TypedName, but a digit may come first. Old rows kept (SL-T9b).
+    VALID("KASUMI", true);
+    VALID("A", true);
+    VALID("0", true);
+    VALID("Z9", true);
+    VALID("ABCDEFGHIJKLMNO", true);    // 15: last accepted
+    VALID("ABCDEFGHIJKLMNOP", false);  // 16
+    VALID("", false);
+    VALID("kasumi", true);  // case kept
+    VALID("KASUMi", true);
+    VALID("KAS UMI", true);  // a single space
+    VALID("A-B", false);
+    VALID("A\xC3", false);
+    VALID(std::string("A\0", 2), false);
+    VALID("@", false);
+    VALID("[", false);
+    VALID("/", false);
+    VALID(":", false);
+    // the plan's Step 1 rows
+    VALID("1abc", true);
+    VALID("PLAYER1234", true);
+    VALID("Dw Test 1", true);
+    VALID(" Dw", false);
+    VALID("Dw ", false);
+    VALID("Dw  X", false);
+    VALID("Abcdefghijklmn1X", false);  // 16
+    // SL-T9c
+    VALID("1", true);
+    VALID("9LIVES", true);
+    VALID("A B", true);
+    VALID("1 ", false);
+    VALID(" 1", false);
+    VALID("A\tB", false);
+    VALID("a-b", false);
+    VALID("\xC3\xA9", false);
+    // the edges of every range: first byte (letters, digits) and a later byte (letters, digits, space)
+    VALID("a", true);
+    VALID("z", true);
+    VALID("Z", true);
+    VALID("9", true);
+    VALID("`", false);
+    VALID("{", false);
+    VALID(" ", false);
+    VALID("Aa", true);
+    VALID("Az", true);
+    VALID("AZ", true);
+    VALID("AA", true);
+    VALID("A0", true);
+    VALID("A9", true);
+    VALID("A@", false);
+    VALID("A[", false);
+    VALID("A`", false);
+    VALID("A{", false);
+    VALID("A/", false);
+    VALID("A:", false);
+    VALID("A!B", false);       // 0x21, beside the space
+    VALID("A\x1F" "B", false);  // 0x1F, beside the space
+#undef SAN
+#undef TYPED
+#undef VALID
+
+    // SL-T9d: the invariant ValidName(SanitiseName(s)), and SanitiseName(SanitiseName(s)) == SanitiseName(s), over
+    // every 1-byte string, every row input above, 200 strings over all bytes and 200 over {' ', 'a', 'Z', '7', '-',
+    // '\t'} (random bytes hit a space once in 256), from the LCG x = x * 6364136223846793005 + 1442695040888963407,
+    // seed 1, length (x >> 33) % 41, each byte from a new x: (x >> 33) % 256 or the alphabet's (x >> 33) % 6.
+    const size_t rows = corpus.size();
+    for (int b = 0; b < 256; ++b) corpus.push_back(std::string(1, char(b)));
+    uint64_t x = 1;
+    auto next = [&x]() {
+      x = x * 6364136223846793005ull + 1442695040888963407ull;
+      return x >> 33;
+    };
+    const char kAlphabet[6] = {' ', 'a', 'Z', '7', '-', '\t'};
+    for (int set = 0; set < 2; ++set) {
+      for (int i = 0; i < 200; ++i) {
+        const size_t len = size_t(next() % 41);
+        std::string s;
+        for (size_t j = 0; j < len; ++j) s += set == 0 ? char(next() % 256) : kAlphabet[next() % 6];
+        corpus.push_back(s);
+      }
+    }
+    int not_valid = 0, not_fixed = 0, shown = 0;
+    for (const std::string& s : corpus) {
+      const std::string once = SanitiseName(s);
+      const bool valid = ValidName(once);
+      const bool fixed = SanitiseName(once) == once;
+      if (!valid) ++not_valid;
+      if (!fixed) ++not_fixed;
+      if ((!valid || !fixed) && shown < 20) {
+        ++shown;
+        std::string hex;
+        for (unsigned char c : s) {
+          static const char* d = "0123456789abcdef";
+          hex += d[c >> 4];
+          hex += d[c & 15];
+        }
+        std::printf("  invariant broken (valid %d, fixed %d) for hex [%s]\n", int(valid), int(fixed), hex.c_str());
+      }
+    }
+    std::printf("invariant: %zu strings (%zu row inputs)\n", corpus.size(), rows);
+    CHECK(rows == 124u && corpus.size() == 780u);  // 124 row lines above (30 SAN, 41 TYPED, 53 VALID) + 256 + 400
+    CHECK(not_valid == 0);
+    CHECK(not_fixed == 0);
   }
 
   std::printf("group: a missing file is created, a second load returns it\n");
@@ -525,13 +697,33 @@ int main() {
     IdentityError e = IdentityError::kMalformed;
     const Identity id = LoadOrCreateIdentity(file, &e);
     CHECK(e == IdentityError::kNone);
-    CHECK(id.name == "KASUMI");
+    CHECK(id.name == "kasumi");  // case kept (server limits Task 9)
     CHECK(id.seed == SeedA());
     CHECK(Get(file) == std::optional<std::string>(text));  // not rewritten with the clean name
     const fs::path file2 = fresh();
     Put(file2, std::string("v=1\nseed=") + kSeedAHex + "\nname=\nnumber=0\n");
     e = IdentityError::kMalformed;
     CHECK(LoadOrCreateIdentity(file2, &e).name == "PLAYER" && e == IdentityError::kNone);
+
+    // Server limits Task 9 (SL-T9e): a spaced mixed-case name, an old-rule name, a digit-first old-rule name load
+    // unchanged; garbage loads as "PLAYER". CR LF start files (not the writer's form): a load never rewrites them.
+    struct NameRow {
+      const char* stored;
+      const char* loads;
+    };
+    const NameRow name_rows[] = {{"Dw Test 1", "Dw Test 1"}, {"KASUMI", "KASUMI"}, {"  !!", "PLAYER"}, {"9LIVES", "9LIVES"}};
+    for (const NameRow& r : name_rows) {
+      const fs::path f = fresh();
+      const std::string t = std::string("v=1\r\nseed=") + kSeedAHex + "\r\nname=" + r.stored + "\r\nnumber=66051\r\n";
+      Put(f, t);
+      e = IdentityError::kMalformed;
+      const Identity got = LoadOrCreateIdentity(f, &e);
+      const bool ok = e == IdentityError::kNone && got.name == r.loads && got.seed == SeedA() && got.number == 66051u;
+      const bool same = Get(f) == std::optional<std::string>(t);
+      CHECK(ok);
+      CHECK(same);
+      if (!ok || !same) std::printf("  stored name: [%s] loaded [%s]\n", r.stored, got.name.c_str());
+    }
   }
 
   std::printf("group: malformed files are refused and never written\n");
@@ -645,7 +837,10 @@ int main() {
 
     const std::string before = Get(file).value_or("");  // refused identities write nothing
     CHECK(!before.empty());
-    CHECK(!SaveIdentity(file, Identity{SeedA(), "ryu", 1u}));
+    CHECK(!SaveIdentity(file, Identity{SeedA(), "ryu!", 1u}));  // was "ryu": a valid name since server limits Task 9
+    CHECK(!SaveIdentity(file, Identity{SeedA(), " Dw", 1u}));   // SL-T9e: a leading space
+    CHECK(!SaveIdentity(file, Identity{SeedA(), "Dw  X", 1u}));  // two spaces in a row
+    CHECK(!SaveIdentity(file, Identity{SeedA(), "Dw ", 1u}));   // a trailing space
     CHECK(!SaveIdentity(file, Identity{SeedA(), "", 1u}));
     CHECK(!SaveIdentity(file, Identity{SeedA(), "ABCDEFGHIJKLMNOP", 1u}));
     CHECK(!SaveIdentity(file, Identity{SeedA(), "RYU", 256u}));
@@ -653,6 +848,17 @@ int main() {
     CHECK(Get(file) == std::optional<std::string>(before));
     CHECK(Temps(file).empty());
     CHECK(SaveIdentity(file, Identity{SeedA(), "RYU", 0u}));  // number 0 is allowed
+    CHECK(Temps(file).empty());
+
+    // SL-T9e: a spaced mixed-case name and a digit-first old-rule name save and read back unchanged (SaveIdentity uses
+    // ValidName, not TypedName).
+    const Identity spaced{SeedA(), "Dw Test 1", 66051u};
+    CHECK(SaveIdentity(file, spaced));
+    CHECK(ReadIdentity(file, nullptr) == std::optional<Identity>(spaced));
+    CHECK(Get(file).value_or("").find("\nname=Dw Test 1\n") != std::string::npos);
+    const Identity digit_first{SeedA(), "9LIVES", 66051u};
+    CHECK(SaveIdentity(file, digit_first));
+    CHECK(ReadIdentity(file, nullptr) == std::optional<Identity>(digit_first));
     CHECK(Temps(file).empty());
 
     const fs::path dirfile = fresh();  // the target is a directory: refused, no temp left
@@ -696,7 +902,7 @@ int main() {
     const Identity loaded = LoadOrCreateIdentity(good, &e2);
     CHECK(e2 == IdentityError::kNone);
     CHECK(read.has_value() && *read == loaded);
-    CHECK(read.has_value() && read->seed == SeedA() && read->name == "KASUMI" && read->number == 66051u);
+    CHECK(read.has_value() && read->seed == SeedA() && read->name == "kasumi" && read->number == 66051u);
     CHECK(Get(good) == std::optional<std::string>(text));
     // a null error pointer is allowed
     CHECK(ReadIdentity(good, nullptr) == std::optional<Identity>(loaded));

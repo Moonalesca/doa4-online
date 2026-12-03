@@ -201,7 +201,7 @@ static void OfflineStart(const fs::path& root) {
 
   // b: refused before anything is touched (a SanitiseName in place of the upper-casing would save "ABCD", "PLAYER",
   // a cut 15 or "KASUMI")
-  for (const std::string typed : {std::string("ab cd"), std::string(""), std::string("ABCDEFGHIJKLMNOP"),
+  for (const std::string typed : {std::string("ab  cd"), std::string(""), std::string("ABCDEFGHIJKLMNOP"),
                                   std::string("abcdefghijklmnop"), std::string("kas-umi"), std::string("kasumi "),
                                   std::string("KAS\xC9MI")}) {
     CHECK(live::SetPendingName(typed) == NameSet::kInvalid);

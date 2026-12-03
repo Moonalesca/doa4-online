@@ -975,7 +975,7 @@ static void JoinAndMembers() {
   CHECK(InToXn(0x0A0A0B0C, mem) == std::optional<uint32_t>(0));
   CHECK(Bytes(mem.begin() + 0x100, mem.begin() + 0x100 + 36) == Bytes(kHostXn, kHostXn + 36));
   const auto cached = live::CurrentMembers();
-  CHECK(cached && cached->members.size() == 2 && cached->members[0].name == "KASUMI" && cached->members[1].name == "ME");
+  CHECK(cached && cached->members.size() == 2 && cached->members[0].name == "kas umi" && cached->members[1].name == "me");
   CHECK(g_log.Holds("rooms: members 2 (players 658188,66051)") && !g_log.Holds("kas umi"));
   CHECK(live::GamePort().IsMember(kHostNumber) && !live::GamePort().IsMember(0x010203) && live::GamePort().Self() == 0x010203);
   // a MEMBERS of another sid: dropped and counted, the cache unchanged

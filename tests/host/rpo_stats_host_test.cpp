@@ -439,8 +439,8 @@ void BoardsFresh() {
   std::optional<wire::BoardPage> got = b.Get(k, 1000);
   CHECK(got && got->view_id == 0x0F && got->rating_prop == 0x2018 && got->total == 7 && got->rows.size() == 2);
   if (got && got->rows.size() == 2) {
-    CHECK(got->rows[0].name == "ABC");  // the plan's Step 1
-    CHECK(got->rows[1].name == "KASUMI");
+    CHECK(got->rows[0].name == "abc");  // the plan's Step 1 (server limits Task 9: case, single spaces kept)
+    CHECK(got->rows[1].name == "kas umi");
     CHECK(got->rows[0].rank == 1 && got->rows[0].xuid == 0x0009000000000003ull);
   }
   CHECK(!b.Stale(k, 1000 + 59999) && b.Get(k, 1000 + 59999).has_value());
