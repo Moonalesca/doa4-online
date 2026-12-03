@@ -156,30 +156,79 @@ func TestValidNameAcceptsEveryOldName(t *testing.T) {
 }
 
 // The list is matched against the name with spaces removed and letters
-// upper-cased, so a listed word is refused whatever its case or spacing.
+// upper-cased, so a listed word is refused whatever its case or spacing. Every
+// entry is tried, so the entries holding the range edges A and Z (e.g. "NAZI")
+// reach fold's a-z test at both ends.
 func TestBlockedThroughSpacesAndCase(t *testing.T) {
 	list := Blocked()
 	if len(list) == 0 {
 		t.Fatal("blocked list is empty")
 	}
-	w := list[0]
-	lower := strings.ToLower(w)
-	mixed := []byte(lower)
-	for i := 0; i < len(mixed); i += 2 {
-		mixed[i] = w[i]
-	}
-	forms := []string{lower, string(mixed)}
-	if len(w) >= 2 {
-		forms = append(forms, w[:1]+" "+w[1:])
-	}
-	// Each form differs from the listed entry, so a whole-name lookup of the
-	// raw name cannot be what refuses it.
-	for _, s := range forms {
-		if s == w {
-			t.Fatalf("form %q equals the listed entry %q: the test would be vacuous", s, w)
+	var sawA, sawZ bool
+	for _, w := range list {
+		sawA = sawA || strings.Contains(w, "A")
+		sawZ = sawZ || strings.Contains(w, "Z")
+		lower := strings.ToLower(w)
+		mixed := []byte(lower)
+		for i := 0; i < len(mixed); i += 2 {
+			mixed[i] = w[i]
 		}
-		if err := Check(s); !errors.Is(err, ErrBlocked) {
-			t.Errorf("Check(%q) = %v, want ErrBlocked (listed %q)", s, err, w)
+		forms := []string{lower, string(mixed)}
+		if len(w) >= 2 {
+			forms = append(forms, w[:1]+" "+w[1:])
+		}
+		// Each form differs from the listed entry, so a whole-name lookup of
+		// the raw name cannot be what refuses it.
+		for _, s := range forms {
+			if s == w {
+				t.Fatalf("form %q equals the listed entry %q: the test would be vacuous", s, w)
+			}
+			if err := Check(s); !errors.Is(err, ErrBlocked) {
+				t.Errorf("Check(%q) = %v, want ErrBlocked (listed %q)", s, err, w)
+			}
+		}
+	}
+	if !sawA || !sawZ {
+		t.Errorf("no listed entry holds A (%v) or Z (%v): fold's range edges go untried here", sawA, sawZ)
+	}
+}
+
+// Each range edge of shape is pinned by the pair on both sides: the edge byte
+// accepted as the first byte and at a later position, the byte just outside it
+// refused in the same two places.
+func TestValidNameRangeEdges(t *testing.T) {
+	for _, s := range []string{
+		"a", "z", "A", "Z", "0", "9", // each edge as the first byte
+		"Xa", "Xz", "xA", "xZ", "x0", "x9", // each edge at a later position
+		"Zz", "a9", "Hazy",
+	} {
+		if err := Check(s); err != nil {
+			t.Errorf("Check(%q) = %v, want nil", s, err)
+		}
+	}
+	// the bytes just outside a-z, A-Z and 0-9: 0x60 0x7B 0x40 0x5B 0x2F 0x3A
+	for _, c := range []string{"`", "{", "@", "[", "/", ":"} {
+		for _, s := range []string{c, "X" + c} {
+			if err := Check(s); !errors.Is(err, ErrChar) {
+				t.Errorf("Check(%q) = %v, want ErrChar", s, err)
+			}
+		}
+	}
+}
+
+// fold upper-cases exactly a-z (both edges, nothing beside them) and removes
+// every space.
+func TestFold(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"az Z", "AZZ"},
+		{"AZaz09", "AZAZ09"},
+		{"`{", "`{"}, // the bytes just outside a-z stay
+		{"@[", "@["}, // the bytes just outside A-Z stay
+		{" ", ""},
+		{"a b c", "ABC"},
+	} {
+		if got := fold(c.in); got != c.want {
+			t.Errorf("fold(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
 }
