@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <vector>
 
 namespace doa4::rpo::delay {
 
@@ -73,6 +74,27 @@ std::optional<uint32_t> ReadyWish(bool online, bool room_host, std::optional<int
 uint32_t WordCount(uint32_t participants) {
   if (participants <= 1) return 0;
   return std::min(participants - 1, kMaxWords);
+}
+
+std::optional<uint32_t> LargestPing(uint32_t participants, std::span<const uint64_t> ids,
+                                    const std::function<std::optional<uint32_t>(uint64_t)>& number_of,
+                                    const std::function<std::optional<uint32_t>(uint32_t)>& ping_of) {
+  const std::size_t n = std::min<std::size_t>(participants, ids.size());
+  if (n < 2) return std::nullopt;
+  std::vector<uint32_t> numbers;
+  for (std::size_t i = 1; i < n; ++i) {
+    if (ids[i] == 0) return std::nullopt;
+    const std::optional<uint32_t> number = number_of(ids[i]);
+    if (!number) return std::nullopt;
+    numbers.push_back(*number);
+  }
+  uint32_t largest = 0;
+  for (const uint32_t number : numbers) {
+    const std::optional<uint32_t> ms = ping_of(number);
+    if (!ms) return std::nullopt;
+    largest = std::max(largest, *ms);
+  }
+  return largest;
 }
 
 LeadPlan PlanLead(const LeadIn& in) {

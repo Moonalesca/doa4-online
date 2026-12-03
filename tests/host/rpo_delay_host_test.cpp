@@ -20,6 +20,7 @@
 // - FighterMarkRoundTrip / FighterMarkRefuses / DecodeWordRows: the fighter's marker kFighterTag | wish << 8 | frames
 //   (frames 2-8, the wish clamped to 1-10), pinned by literals as well as by the round trip, both edges of each range;
 // - ReadyWishFighter: a non-host on Manual sends FighterMark of the wish it replaces, nothing for a wish of 0;
+// - LargestPingRows: the ping A is picked for, from the netmatch ids (every exit of the hook's AutoPick, fix round 1);
 // - PlanLeadDelayRule: the decision order (F1 first, then the fighters' Manual numbers below A, then A, then the
 //   game's own max when A is unknown and a fighter marker would reach it), each row asserting the source.
 
@@ -28,6 +29,8 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -214,6 +217,102 @@ static void DecodeWordRows() {
   CHECK(dl::DecodeWord(0) == 0);
   CHECK(dl::DecodeWord(dl::Mark(3)) == dl::Mark(3));  // an F1 marker passes unchanged (DR-T1d)
   CHECK(dl::DecodeWord(0x46330102u) == 0x46330102u);
+}
+
+// LargestPing (ruling DR-T1l): table fakes for NumberOfXuid and the RoomPings lookup, each counting its calls. A
+// number missing from `pings` has no entry; an entry holding no value has no ms. Expected values from the ruling's rows.
+struct PingFakes {
+  std::map<uint64_t, uint32_t> numbers;
+  std::map<uint32_t, std::optional<uint32_t>> pings;
+  int number_calls = 0, ping_calls = 0;
+  std::function<std::optional<uint32_t>(uint64_t)> NumberOf() {
+    return [this](uint64_t id) -> std::optional<uint32_t> {
+      ++number_calls;
+      const auto it = numbers.find(id);
+      if (it == numbers.end()) return std::nullopt;
+      return it->second;
+    };
+  }
+  std::function<std::optional<uint32_t>(uint32_t)> PingOf() {
+    return [this](uint32_t number) -> std::optional<uint32_t> {
+      ++ping_calls;
+      const auto it = pings.find(number);
+      if (it == pings.end()) return std::nullopt;
+      return it->second;
+    };
+  }
+  std::optional<uint32_t> Largest(uint32_t participants, std::span<const uint64_t> ids) {
+    return dl::LargestPing(participants, ids, NumberOf(), PingOf());
+  }
+};
+
+static void LargestPingRows() {
+  static constexpr uint64_t kL = 0x0009000000000001ull, kX = 0x0009000000000007ull, kY = 0x0009000000000009ull,
+                     kZ = 0x000900000000000Bull, kU = 0x0009000000000063ull;
+  // id 0 is given a number and a ping here, so only the id-0 rule can refuse it
+  const auto table = [] {
+    PingFakes f;
+    f.numbers = {{kL, 1}, {kX, 7}, {kY, 9}, {kZ, 11}, {0, 13}};
+    f.pings = {{1, 5u}, {7, 116u}, {9, 300u}, {11, 250u}, {13, 400u}};
+    return f;
+  };
+  {  // participants 0 and 1: no other participant
+    std::array<uint64_t, 4> ids = {kL, kX, kY, kZ};
+    PingFakes f0 = table();
+    CHECK(!f0.Largest(0, ids).has_value() && f0.number_calls == 0 && f0.ping_calls == 0);
+    PingFakes f1 = table();
+    CHECK(!f1.Largest(1, ids).has_value() && f1.number_calls == 0 && f1.ping_calls == 0);
+  }
+  {  // participants 2: X only (NOT 300: Y and Z lie past the participants)
+    std::array<uint64_t, 4> ids = {kL, kX, kY, kZ};
+    PingFakes f = table();
+    CHECK(f.Largest(2, ids) == std::optional<uint32_t>(116u) && f.number_calls == 1 && f.ping_calls == 1);
+  }
+  {  // participants 5 with four ids: ids[1..3] only, the lead's own id never looked up
+    std::array<uint64_t, 4> ids = {kL, kX, kY, kZ};
+    PingFakes f = table();
+    CHECK(f.Largest(5, ids) == std::optional<uint32_t>(300u) && f.number_calls == 3 && f.ping_calls == 3);
+  }
+  {  // id 0 at the LAST index (participants 4): none, number_of never asked about 0, ping_of never called
+    std::array<uint64_t, 4> ids = {kL, kX, kY, 0};
+    PingFakes f = table();
+    CHECK(!f.Largest(4, ids).has_value() && f.number_calls == 2 && f.ping_calls == 0);
+  }
+  {  // no number for one id: none, ping_of never called
+    std::array<uint64_t, 4> ids = {kL, kX, kU, kZ};
+    PingFakes f = table();
+    CHECK(!f.Largest(4, ids).has_value() && f.ping_calls == 0);
+  }
+  {  // no ping entry for one number: none
+    std::array<uint64_t, 4> ids = {kL, kX, kY, kZ};
+    PingFakes f = table();
+    f.pings.erase(9);
+    CHECK(!f.Largest(4, ids).has_value());
+  }
+  {  // an entry with no ms: none
+    std::array<uint64_t, 4> ids = {kL, kX, kY, kZ};
+    PingFakes f = table();
+    f.pings[11] = std::nullopt;
+    CHECK(!f.Largest(4, ids).has_value());
+  }
+  {  // ms 0 for all: 0, a value
+    std::array<uint64_t, 4> ids = {kL, kX, kY, kZ};
+    PingFakes f = table();
+    f.pings = {{7, 0u}, {9, 0u}, {11, 0u}};
+    CHECK(f.Largest(4, ids) == std::optional<uint32_t>(0u));
+  }
+  {  // the largest in the middle: 40, 200, 90 -> 200 (NOT 40: the first; NOT 90: the last)
+    std::array<uint64_t, 4> ids = {kL, kX, kY, kZ};
+    PingFakes f = table();
+    f.pings = {{7, 40u}, {9, 200u}, {11, 90u}};
+    CHECK(f.Largest(4, ids) == std::optional<uint32_t>(200u));
+  }
+  {  // the largest last: 40, 90, 200 -> 200
+    std::array<uint64_t, 4> ids = {kL, kX, kY, kZ};
+    PingFakes f = table();
+    f.pings = {{7, 40u}, {9, 90u}, {11, 200u}};
+    CHECK(f.Largest(4, ids) == std::optional<uint32_t>(200u));
+  }
 }
 
 static void WordCountClamps() {
@@ -548,6 +647,7 @@ int main() {
   FighterMarkRoundTrip();
   FighterMarkRefuses();
   DecodeWordRows();
+  LargestPingRows();
   WordCountClamps();
   PlanLeadRules();
   PlanLeadDelayRule();

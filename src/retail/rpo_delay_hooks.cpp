@@ -118,33 +118,29 @@ bool RoomHostIsMe(uint8_t* base) {
   return id == doa4::rpo::live::Xuid();
 }
 
-// A, the Auto pick of the delay rule (ruling DR-T1e): RoomAutoDelay of the largest of this copy's pings to the other
-// participants ids[1 .. n-1], n = min(participants, kNmMaxIds) (ids[0] is the lead, this copy: recon R1). No value when
-// fewer than 2 ids are readable, an id is 0 (the reset zeroes the ids but not the count), an id is no player's xuid, or
-// that player has no ping in RoomPings (none until 3 answers, and again for about 3 s after a path change). RoomPings is
-// asked at most once per call; it takes the rooms mutex, then the seam's, then the carrier's, each released before the
-// next, and nothing on the lead path holds one of them (recon R5).
+// A, the Auto pick of the delay rule (rulings DR-T1e, DR-T1l): RoomAutoDelay of delay::LargestPing over the four
+// netmatch id slots (ids[i] at +24 + 8*i; ids[0] is the lead, this copy: recon R1), which bounds them by the participant
+// count and gives no value for an id of 0 (the reset zeroes the ids but not the count), an id that is no player's xuid,
+// or a player with no ping in RoomPings (none until 3 answers, and again for about 3 s after a path change). RoomPings
+// is fetched lazily on ping_of's first call, so at most once per call and not at all when the ids give no A; it takes
+// the rooms mutex, then the seam's, then the carrier's, each released before the next, and nothing on the lead path
+// holds one of them (recon R5).
 std::optional<int> AutoPick(uint8_t* base, uint32_t participants) {
-  const uint32_t n = std::min(participants, doa4::rpo::match::kNmMaxIds);
-  if (n < 2) return std::nullopt;
-  uint32_t numbers[doa4::rpo::match::kNmMaxIds] = {};
-  for (uint32_t i = 1; i < n; ++i) {
-    const uint64_t id =
-        rex::memory::load_and_swap<uint64_t>(base + kNetmatch + doa4::rpo::match::kNmIds + 8 * i);
-    if (id == 0) return std::nullopt;
-    const std::optional<uint32_t> number = doa4::rpo::NumberOfXuid(id);
-    if (!number) return std::nullopt;
-    numbers[i] = *number;
-  }
-  const std::vector<doa4::rpo::live::RoomPing> pings = doa4::rpo::live::RoomPings();
-  uint32_t largest = 0;
-  for (uint32_t i = 1; i < n; ++i) {
-    const auto it = std::find_if(pings.begin(), pings.end(),
-                                 [&](const doa4::rpo::live::RoomPing& p) { return p.number == numbers[i]; });
-    if (it == pings.end() || !it->ms) return std::nullopt;
-    largest = std::max(largest, *it->ms);
-  }
-  return doa4::np::rules::RoomAutoDelay(static_cast<int>(largest));  // ms is at most live::kMaxPingMs (65535)
+  uint64_t ids[doa4::rpo::match::kNmMaxIds] = {};
+  for (uint32_t i = 0; i < doa4::rpo::match::kNmMaxIds; ++i)
+    ids[i] = rex::memory::load_and_swap<uint64_t>(base + kNetmatch + doa4::rpo::match::kNmIds + 8 * i);
+  std::optional<std::vector<doa4::rpo::live::RoomPing>> pings;
+  const auto ping_of = [&pings](uint32_t number) -> std::optional<uint32_t> {
+    if (!pings) pings = doa4::rpo::live::RoomPings();
+    const auto it = std::find_if(pings->begin(), pings->end(),
+                                 [number](const doa4::rpo::live::RoomPing& p) { return p.number == number; });
+    if (it == pings->end()) return std::nullopt;
+    return it->ms;
+  };
+  const std::optional<uint32_t> largest =
+      delay::LargestPing(participants, std::span<const uint64_t>(ids), doa4::rpo::NumberOfXuid, ping_of);
+  if (!largest) return std::nullopt;
+  return doa4::np::rules::RoomAutoDelay(static_cast<int>(*largest));  // ms is at most live::kMaxPingMs (65535)
 }
 
 // A new ready phase starts after each sub_824302F8 return.
@@ -193,6 +189,9 @@ REX_HOOK_RAW(sub_824302F8) {
   }
   if (lead) {
     const uint32_t participants = Load(base, kNetmatch + delay::kCountAt);
+    // A first (ruling DR-T1m): RoomPings' locks and copies sit before own and the words are read, so the window from
+    // those reads to the writes below is F1's again (a ready message landing in it is V10's case).
+    const std::optional<int> auto_pick = AutoPick(base, participants);
     const uint32_t n = delay::WordCount(participants);
     uint32_t words[delay::kMaxWords] = {};
     for (uint32_t i = 0; i < n; ++i) words[i] = Load(base, kNetmatch + delay::kWordsAt + 4 * i);
@@ -202,7 +201,7 @@ REX_HOOK_RAW(sub_824302F8) {
     in.manual = Manual();
     in.own = Load(base, kNetmatch + delay::kWishAt);
     in.words = std::span<const uint32_t>(words, n);
-    in.auto_pick = AutoPick(base, participants);
+    in.auto_pick = auto_pick;
     const delay::LeadPlan plan = delay::PlanLead(in);
     // What this hook puts in its own wish: N, or for kGame the decoded wish (equal to `own` when own holds no fighter
     // marker: then nothing is written and nothing restored).

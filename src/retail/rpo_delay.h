@@ -53,6 +53,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -136,6 +137,15 @@ std::optional<int> ManualFrames(bool automatic, int32_t frames);
 std::optional<uint32_t> ReadyWish(bool online, bool room_host, std::optional<int> manual, uint32_t wish);
 // How many words the lead's max reads: participants - 1, at most kMaxWords; 0 for 0 or 1 participants.
 uint32_t WordCount(uint32_t participants);
+
+// The ping A is picked for (ruling DR-T1l): the largest of this copy's pings to the other participants. ids are the
+// netmatch ids (ids[0] the lead, this copy); n = min(participants, ids.size()). No value when n < 2; when any of
+// ids[1 .. n-1] is 0 (the reset zeroes the ids but not the count) or number_of gives it no player number; and, only after
+// every one of those ids has its number, when ping_of gives some number no ping. Else the largest ping, 0 included.
+// ping_of is not called at all when the ids give no A. The hook passes NumberOfXuid and a lookup in one RoomPings().
+std::optional<uint32_t> LargestPing(uint32_t participants, std::span<const uint64_t> ids,
+                                    const std::function<std::optional<uint32_t>(uint64_t)>& number_of,
+                                    const std::function<std::optional<uint32_t>(uint32_t)>& ping_of);
 
 enum class Source { kNone, kHostSelf, kOwnMarker, kWord, kAuto, kFighters, kGame };
 // The lead's inputs at its max. room_host_me: this copy is the room's host; manual: its own setting (ManualFrames);
