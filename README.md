@@ -184,6 +184,7 @@ character's other costumes on the costume select screen.
 - **Restart to use them.** When the import is done, **Restart now** puts them in place. If the game closes while an
   import is running, the next start offers **Import the DOA2U costumes again** or **Start without DOA2U costumes**.
 - **Offline only for now.** Online sessions use DOA4's own costumes, whether or not the players have DOA2U costumes.
+  The DOA2U costumes will be made available online in a future update.
 - **Thanks to cambion0685** (Discord), whose DOA2U model editor and import tool this is built on (see
   [Credits](#credits)).
 

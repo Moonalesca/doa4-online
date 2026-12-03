@@ -8,9 +8,10 @@
   swimsuits) or any time in the Esc menu (**Extras** tab, **Import DOA2U costumes...**). The first import took 9 to 11
   minutes on the developer's PC (AMD Ryzen 7 9800X3D, 32 GB DDR5-5600, Samsung 990 PRO NVMe SSD, GeForce RTX 5070);
   it can take longer on a slower PC. Importing again later reuses what was already built (about 20 seconds when
-  nothing changed). The costumes are offline only for now: online sessions use DOA4's own costumes. Windows only for
-  now. Built on the DOA2U model editor and import tool by cambion0685 (Discord), used with their permission: thank
-  you, this is what made the DOA2U costumes in DOA4 possible (THIRD_PARTY_NOTICES.md).
+  nothing changed). The costumes are offline only for now: online sessions use DOA4's own costumes. They will be made
+  available online in a future update. Windows only for now. Built on the DOA2U model editor and import tool by
+  cambion0685 (Discord), used with their permission: thank you, this is what made the DOA2U costumes in DOA4 possible
+  (THIRD_PARTY_NOTICES.md).
 - **RecompLauncher can install the game.** The download is now `DOA4-<tag>-Windows-x64.zip` and carries a
   `recomplauncher.json`, so [RecompLauncher](https://github.com/elripalda/RecompLauncher) can set the game up from
   your own copy and back up its saves (issue #27).
