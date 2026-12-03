@@ -122,6 +122,12 @@ std::string ImportChecksum(const ImportStatus& status);
 // The loaded suits that are picks, in the import's order: the files a session may overlay on this PC.
 std::vector<LoadedSuit> SessionFiles(const ImportStatus& status);
 
+// The extra swimsuits this status holds: its suits whose body pair passes extra::IsExtraPair (a number past the game's table
+// that is not such a pair is not one). AnyExtraSuit is BlockOn's `extra_suit_loaded` outside a session (a record run, a
+// replay: X040 Task 10d); ExtraSuitsHeld is the "<n> of 24 held" of the match process's block line.
+size_t ExtraSuitsHeld(const ImportStatus& status);
+bool AnyExtraSuit(const ImportStatus& status);
+
 // The load-request guard's empty-slot marks: sets state->empty_slot to every model (below
 // state->records[c], at most 256) of every character whose body .tpr or body .cat is an empty
 // costume slot (ClassifySlot: 16 bytes of kPlaceholderByte) in the archive AS THE GAME READS IT:

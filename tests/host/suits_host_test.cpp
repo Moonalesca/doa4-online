@@ -1625,6 +1625,33 @@ static void TestBlockOnTruthTable() {
   CHECK(seen.size() == 16);  // every combination once
 }
 
+// extra_suits_held (X040 Task 10d): AnyExtraSuit is BlockOn's `extra_suit_loaded` in a record run or a replay, ExtraSuitsHeld
+// the block line's "<n> of 24 held". Statuses with 0, 1 and 24 extra suits. The one extra suit sits last in one status and
+// first in another (a loop that reads only one end fails one of them); a status with numbers past the table that are not an
+// extra pair (an odd .tpr, a .cat outside the block, a pair past the block) holds none (a ">= 1640" test fails it).
+static void TestExtraSuitsHeld() {
+  const auto status_of = [](std::vector<std::pair<uint16_t, uint16_t>> pairs) {
+    ImportStatus s;
+    for (const auto& [tpr, cat] : pairs) s.suits.push_back(HandSuit("vxx_xx_a", tpr, cat, {}, {}));
+    return s;
+  };
+  const ImportStatus none = status_of({{269, 270}, {271, 272}});
+  CHECK(doa4::suits::ExtraSuitsHeld(none) == 0 && !doa4::suits::AnyExtraSuit(none));
+  const ImportStatus empty;
+  CHECK(doa4::suits::ExtraSuitsHeld(empty) == 0 && !doa4::suits::AnyExtraSuit(empty));
+  const ImportStatus last = status_of({{269, 270}, {271, 272}, {1640, 1641}});
+  CHECK(doa4::suits::ExtraSuitsHeld(last) == 1 && doa4::suits::AnyExtraSuit(last));
+  const ImportStatus first = status_of({{1686, 1687}, {269, 270}, {271, 272}});
+  CHECK(doa4::suits::ExtraSuitsHeld(first) == 1 && doa4::suits::AnyExtraSuit(first));
+  std::vector<std::pair<uint16_t, uint16_t>> block;
+  for (uint16_t i = 0; i < 24; ++i) block.push_back({uint16_t(1640 + 2 * i), uint16_t(1641 + 2 * i)});
+  block.push_back({269, 270});
+  const ImportStatus all = status_of(block);
+  CHECK(doa4::suits::ExtraSuitsHeld(all) == 24 && doa4::suits::AnyExtraSuit(all));
+  const ImportStatus not_pairs = status_of({{1641, 1642}, {1640, 270}, {1688, 1689}, {269, 1641}});
+  CHECK(doa4::suits::ExtraSuitsHeld(not_pairs) == 0 && !doa4::suits::AnyExtraSuit(not_pairs));
+}
+
 // block_overlay: one extra suit held and one retail entry replaced (an `extra` start-up replacement) in one overlay of 121
 // entries. Reads no costume table (no retail suit).
 static void TestBlockOverlay() {
@@ -2669,6 +2696,7 @@ int main() {
   TestSecondTableRows();  // the extra block (Task 10b): the rows that read no costume table
   TestIsExtraPair();
   TestBlockOnTruthTable();
+  TestExtraSuitsHeld();
   TestBlockOverlay();
   TestBlockOverlayTwoSuits();
   TestBlockNoSuitsHeld();

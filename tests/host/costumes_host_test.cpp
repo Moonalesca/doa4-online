@@ -5,6 +5,7 @@
 
 #include "../../src/doa4_costumes.h"
 #include "../../src/doa4_file_rows.h"
+#include "../../src/doa4_suits_extra.h"
 #include "../../src/doa4_suits_picks.h"
 #include "../../src/doa4_tweaks.h"
 
@@ -675,11 +676,29 @@ struct MatchRun {
   std::vector<std::string> box_on;       // each costume box switched on again afterwards: its refusal, or empty
 };
 
-static MatchRun RunMatchInput(uint32_t costume_limit) {
+// `second_table` (X040 Task 10d): the match process with the extra block on, which installs the second file table (files
+// 1640-1687 = chrone.afs entries 73-120, suits::extra::SecondTable) after the Extras boxes and before Fitting and Apply, its
+// rows in a block from the same allocator. The run uninstalls it before returning; `table_took` says FileLocation read file
+// 1640 through it while it was installed (the install's positive control).
+static MatchRun RunMatchInput(uint32_t costume_limit, bool second_table = false, bool* table_took = nullptr) {
   namespace tw = doa4::tweaks;
+  namespace fr = doa4::file_rows;
   FakeGuest g;
   tw::TweakPatcher patcher;
   AllBoxesOn(g, patcher);
+  CHECK(fr::Installed().count == 0);  // precondition: no table left over from another test
+  if (second_table) {
+    const std::vector<uint8_t> rows = doa4::suits::extra::SecondTable();
+    const uint32_t at = g.alloc(uint32_t(rows.size()));
+    for (size_t i = 0; i < rows.size(); ++i) g.bytes[at + uint32_t(i)] = rows[i];
+    fr::Install(fr::Second{at, doa4::suits::extra::kFiles});
+    const std::optional<FileLoc> loc = FileLocation(g.guest, 1640);
+    const std::optional<FileLoc> last = FileLocation(g.guest, 1687);
+    const bool took = at != 0 && loc && std::string(loc->archive) == "chrone.afs" && loc->entry == 73 && last &&
+                      std::string(last->archive) == "chrone.afs" && last->entry == 120;
+    CHECK(took);
+    if (table_took) *table_took = took;
+  }
   std::vector<std::string> refused;
   const std::vector<Suit> fit = doa4::costumes::Fitting(g.guest, doa4::suits::PickSuits(), &refused);
   CHECK(refused.empty() && fit.size() == 58);  // precondition: every pick goes to Apply
@@ -693,6 +712,7 @@ static MatchRun RunMatchInput(uint32_t costume_limit) {
     m.box_on.push_back(patcher.Apply(g.guest, box, true, AnyAddress));
   }
   m.bytes = g.bytes;
+  fr::Install(fr::Second{});  // uninstalled after, on the one return
   return m;
 }
 
@@ -715,10 +735,15 @@ static uint64_t Fnv1a(const std::vector<uint8_t>& bytes) {
 
 static void TestMatchInputSameAt17And255() {
   CHECK(kMaxCostumesLimit == 255);
-  const MatchRun at17 = RunMatchInput(17);
-  const MatchRun at255 = RunMatchInput(kMaxCostumesLimit);
+  // X040 Task 10d: both runs as the match process with the extra block on (the second table installed, uninstalled after).
+  bool took17 = false, took255 = false;
+  const MatchRun at17 = RunMatchInput(17, true, &took17);
+  const MatchRun at255 = RunMatchInput(kMaxCostumesLimit, true, &took255);
+  CHECK(took17 && took255);
+  CHECK(doa4::file_rows::Installed().count == 0);  // uninstalled after
   // Up to 17 nothing is refused: no refusal, no box refused, every character's maximum at most 17 (Kokoro's exactly 17 since
   // X040 Task 10c: 7 of her own, 2 kimonos, 8 suits).
+  CHECK((at255.bytes.count(kMaxTable + 10) ? at255.bytes.at(kMaxTable + 10) : 0) == 17);
   CHECK(at17.result.refused.empty() && at17.result.errors.empty() && at17.carried.empty());
   for (const std::string& why : at17.box_on) CHECK(why.empty());
   for (const std::string& why : at255.box_on) CHECK(why.empty());
@@ -745,6 +770,18 @@ static void TestMatchInputSameAt17And255() {
   // "equal at 17 and 255" is not two calls that ignore the argument.
   const MatchRun below = RunMatchInput(top - 1);
   CHECK(!below.result.refused.empty() && !SameApplied(below.result.applied, at255.result.applied));
+  // The same input without the second table (a match process with the block off, as before 10d): the picks and the tables'
+  // contents are the same, because an extra pair is never looked up in a file table (CheckSuit, doa4_costumes.cpp). The guest
+  // bytes are not compared: the table's block moves every later allocation. A CheckSuit that looked an extra pair up would
+  // refuse the 24 here (no row) while the run with the table fits them.
+  const MatchRun no_table = RunMatchInput(kMaxCostumesLimit);
+  CHECK(SameApplied(no_table.result.applied, at255.result.applied));
+  CHECK(no_table.result.refused == at255.result.refused && no_table.result.errors == at255.result.errors);
+  CHECK(no_table.result.guard.records == at255.result.guard.records);
+  for (uint32_t c = 0; c < kCharCount; ++c) {
+    const auto max_of = [&](const MatchRun& m) { return m.bytes.count(kMaxTable + c) ? m.bytes.at(kMaxTable + c) : 0; };
+    CHECK(max_of(no_table) == max_of(at255));
+  }
   std::printf("  C60: table bytes %zu, digest %016llx at 17, %016llx at 255\n", at255.tables.size(),
               static_cast<unsigned long long>(Fnv1a(at17.tables)), static_cast<unsigned long long>(Fnv1a(at255.tables)));
 }

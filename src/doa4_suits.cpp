@@ -314,6 +314,16 @@ std::vector<LoadedSuit> SessionFiles(const ImportStatus& status) {
   return out;
 }
 
+size_t ExtraSuitsHeld(const ImportStatus& status) {
+  size_t held = 0;
+  for (const LoadedSuit& l : status.suits) {
+    if (extra::IsExtraPair(l.suit.body_tpr, l.suit.body_cat)) ++held;
+  }
+  return held;
+}
+
+bool AnyExtraSuit(const ImportStatus& status) { return ExtraSuitsHeld(status) > 0; }
+
 std::string MarkEmptySlots(costumes::GuardState* state, const GuestBytes& guest,
                            const std::filesystem::path& game_root,
                            const std::map<std::string, std::shared_ptr<const afs::Overlay>>& overlays) {
