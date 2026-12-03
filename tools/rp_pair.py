@@ -6,7 +6,7 @@ sessions, steps them through a scenario file by what each copy reports, ends eve
       [--same-identity] [--mask-1 M] [--mask-2 M] [--index-1 1|2] [--index-2 1|2] [--name-1 NAME] [--name-2 NAME] [--cache DIR]
       [--timeout S] [--take-timeout S] [--quit-grace S] [--stall-timeout S] [--diag] [--answers FILE] [--quiet-pc]
       [--xma-trace] [--extras-request] [--server-run-dir D [--server-delay-ms N] [--server-counts-wait S]
-      [--block-direct-copy 1|2|3] [--server-build ID] [--server-room-cap N]]
+      [--block-direct-copy 1|2|3] [--server-build ID] [--server-room-cap N] [--server-set KEY=N]...]
       [--delay-1 auto|N] [--delay-2 auto|N] [--cvar-1 NAME=VALUE]... [--cvar-2 NAME=VALUE]... [--ulp-probe]
       [--copies 2|3 [--userdata-3 DIR] [--mask-3 M] [--delay-3 auto|N] [--cvar-3 NAME=VALUE]...]
 
@@ -15,7 +15,9 @@ copies 1 and 2 under --rp online with the local server (launched 1, 2, 3; every 
 it; it has no --index-3 or --name-3: its verdict line says index 3 name PLAYER3, which online never uses), and the
 scenario's who-words 3 (copy 3) and all (every copy that runs); `both` stays copies 1 and 2. --server-room-cap N passes
 --room-cap N to the server's start (the members a room holds, 1 to 16; the server's default is 2). Without --copies 3 and
---server-room-cap nothing of a run changes.
+--server-room-cap nothing of a run changes. Server limits Task 13: --server-set KEY=N (repeatable, with --server-run-dir
+only) passes --set KEY=N to the server's start after --room-cap, in the order given (KEY and N as rpo_server.py refuses
+them, each key once); the verdict file then has the line "server sets: KEY=N ...".
 
 Run folders <DIR>/NAME_1 and <DIR>/NAME_2 (only NAME_1 with --solo; also NAME_3 with --copies 3), each with ud (a copy of the save), out (the session's
 folder, DOA4_NP_DIR), game.log (and game.<N>.log if the game's log rolled over at its size limit; the verdict reads them all,
@@ -209,6 +211,12 @@ SERVER_BUILD_RE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]*")  # --server-build:
 # tools/rpo_server.py refuses the same values)
 ROOM_CAP_RE = re.compile(r"[1-9][0-9]?")
 ROOM_CAP_MAX = 16
+# server limits Task 13 (SL-T13c): --server-set KEY=N, passed to rpo_server.py start as --set KEY=N; copies of rpo_server.py's
+# SET_KEYS and SET_RE (this tool does not import it; a check compares the two)
+SET_KEYS = ("tcp_conns", "tcp_conns_per_addr", "handshakes_per_addr", "handshakes", "refuse_slots",
+            "new_players_per_addr_burst", "new_players_per_addr_per_h", "new_players_burst", "new_players_per_h",
+            "relay_bytes_per_player_day", "max_rooms_per_addr")
+SET_RE = re.compile(r"([a-z_]+)=([1-9][0-9]{0,9})")
 SERVER_ADDR = "127.0.0.1:7400"  # where rpo_server.py's server listens (rpo_server.py HOST, PORT)
 SERVER_COUNTS_WAIT = 75.0  # --server-counts-wait's default, seconds (the server writes a counts line once a minute)
 SERVER_STOP_TIMEOUT = 120.0  # seconds the stop tool may take (rpo_server.py stop waits up to 10 s for the pid to end)
@@ -1009,6 +1017,7 @@ def text_problems(a):
     block_copy = getattr(a, "block_direct_copy", None)  # Phase 6 Task 24b (F10)
     server_build = getattr(a, "server_build", None)  # release plan Task 2
     room_cap = getattr(a, "server_room_cap", None)  # room-cap trial (I2)
+    server_sets = getattr(a, "server_set", None)  # server limits Task 13
     if server is None:
         if delay is not None:
             p.append("--server-delay-ms works only with --server-run-dir")
@@ -1020,7 +1029,20 @@ def text_problems(a):
             p.append("--server-build works only with --server-run-dir")
         if room_cap is not None:
             p.append("--server-room-cap works only with --server-run-dir")
+        if server_sets:
+            p.append("--server-set works only with --server-run-dir")
     else:
+        # server limits Task 13 (SL-T13c): each value as rpo_server.py --set refuses it, a key given twice refused
+        seen = set()
+        for value in server_sets or ():
+            m = SET_RE.fullmatch(value) if isinstance(value, str) else None
+            if not m or m.group(1) not in SET_KEYS:
+                p.append(f"--server-set {value!r} is not KEY=N with KEY one of {', '.join(SET_KEYS)} and N a whole number "
+                         "from 1 written without sign or leading zero")
+            elif m.group(1) in seen:
+                p.append(f"--server-set {m.group(1)} is given twice")
+            else:
+                seen.add(m.group(1))
         # room-cap trial (I2, R1): passed to rpo_server.py start as --room-cap, which refuses the same values
         if room_cap is not None and not (isinstance(room_cap, str) and ROOM_CAP_RE.fullmatch(room_cap)
                                          and int(room_cap) <= ROOM_CAP_MAX):
@@ -1738,6 +1760,7 @@ class Run:
         self.server_counts_line = None
         self.server_log_line = None
         self.server_room_cap = getattr(a, "server_room_cap", None)  # room-cap trial (I2): the start's --room-cap, else None
+        self.server_sets = list(getattr(a, "server_set", None) or [])  # server limits Task 13: the start's --set values
 
     def problem(self, kind, text):
         self.problems.append((kind, text))
@@ -1903,6 +1926,8 @@ class Run:
             args += ["--debug-delay-ms", str(int(a.server_delay_ms))]
         if self.server_room_cap is not None:  # room-cap trial (A7): last, after --build and --debug-delay-ms
             args += ["--room-cap", self.server_room_cap]
+        for value in self.server_sets:  # server limits Task 13: after --room-cap, one --set per value in the given order
+            args += ["--set", value]
         self.server_pid_before = self.server_pid_text()
         self.server_tried = True
         code, lines = self.server_call(args, max(1.0, self.deadline - time.monotonic()))
@@ -2376,6 +2401,13 @@ class Run:
             return None
         return f"server room cap: {self.server_room_cap}" + ("" if self.server_started else " (server not started)")
 
+    def server_sets_line(self):
+        """Server limits Task 13: the verdict file's line 'server sets: KEY=N KEY=N' (the --server-set values in the given
+        order; ' (server not started)' as the room-cap line) when --server-set was given, else None (no line)."""
+        if not self.server_sets:
+            return None
+        return f"server sets: {' '.join(self.server_sets)}" + ("" if self.server_started else " (server not started)")
+
     def finish(self):
         """The end of every run, called first thing in execute's final block after interrupts are ignored there: each phase
         (ending, listing, judging, writing) turns its own error into a problem line, so NAME_pair.txt is written on every path
@@ -2417,7 +2449,7 @@ class Run:
         verdict, code = decide(self.problems)
         body = ([verdict] + [f"problem: {kind}: {text}" for kind, text in self.problems]
                 + [build, quiet_line(self.quiet), beside_line(self.beside)]
-                + [l for l in (self.server_line, self.server_cap_line(), self.server_counts_line, self.server_log_line) if l]
+                + [l for l in (self.server_line, self.server_cap_line(), self.server_sets_line(), self.server_counts_line, self.server_log_line) if l]
                 + copy_lines + self.step_lines + listing)
         if self.error_text:
             body += ["driver error:"] + self.error_text.rstrip().splitlines()
@@ -2545,6 +2577,10 @@ def build_parser():
     ap.add_argument("--server-room-cap",
                     help="room-cap trial: the members a room of the local server holds, 1 to 16 (its start's --room-cap; "
                          "without it the server's default, 2; needs --server-run-dir)")
+    ap.add_argument("--server-set", action="append", metavar="KEY=N",
+                    help="server limits Task 13: a limit of the local server (repeatable; its start's --set KEY=N, after "
+                         "--room-cap, in the order given; KEY one of " + ", ".join(SET_KEYS) + "; N a whole number from 1; "
+                         "needs --server-run-dir)")
     ap.add_argument("--server-delay-ms",
                     help="the server's --debug-delay-ms (a whole number of 0 or more; needs --server-run-dir)")
     ap.add_argument("--server-build",

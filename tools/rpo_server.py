@@ -1,15 +1,17 @@
 """Start and stop a local d4ro-server for test runs (DOA4 real-online M1, plan Task 7).
 
-    py -3 -I tools/rpo_server.py start --run-dir <dir> [--debug-delay-ms N] [--build ID ...] [--exe PATH] [--room-cap N]
+    py -3 -I tools/rpo_server.py start --run-dir <dir> [--debug-delay-ms N] [--build ID ...] [--exe PATH] [--room-cap N] [--set KEY=N]...
     py -3 -I tools/rpo_server.py stop  --run-dir <dir>
 
 start: refuses a --room-cap that is not a whole number from 1 to 16 (digits only, no sign or leading zero; the
-server's own range, server/internal/app/app.go:183) before anything else; refuses when TCP or UDP 7400 on
+server's own range, server/internal/app/app.go:183) and a --set that is not KEY=N (KEY one of SET_KEYS, N a whole
+number from 1 without sign or leading zero, each key once) before anything else; refuses when TCP or UDP 7400 on
 127.0.0.1 is bound; builds the Windows server into
 <dir>/d4ro-server.exe unless --exe names one; makes <dir>/server.key with `d4ro-server keygen` when
 missing (public key in <dir>/server.pub); writes <dir>/d4ro.json (listen_tcp and listen_udp
 127.0.0.1:7400, data in <dir>/data, the --build ids served, debug_delay_ms passed through, and room_cap
-only when --room-cap is given: without it the server keeps its default of 2 members a room); starts the
+only when --room-cap is given: without it the server keeps its default of 2 members a room; then each --set KEY=N as an int, last, in the order given:
+without --set no such key, so the server's own defaults); starts the
 server hidden (no window), its log in <dir>/server.log; records the PID it launched in <dir>/server.pid;
 waits for the server's first line and prints the addresses from it. It refuses a --run-dir inside this
 checkout (the private key server.key is written there). The go binary is --go, else D4RO_GO, else go on PATH.
@@ -102,12 +104,39 @@ def room_cap_problem(value):
     return f"rpo_server: refused: --room-cap {value} is not a whole number from 1 to {ROOM_CAP_MAX}"
 
 
+# server limits Task 13 (SL-T13a): the server settings --set may write into d4ro.json (server/internal/app/app.go json
+# tags); room_cap is not one of them (it has --room-cap). tools/rp_pair.py keeps equal copies of both (a check compares them).
+SET_KEYS = ("tcp_conns", "tcp_conns_per_addr", "handshakes_per_addr", "handshakes", "refuse_slots",
+            "new_players_per_addr_burst", "new_players_per_addr_per_h", "new_players_burst", "new_players_per_h",
+            "relay_bytes_per_player_day", "max_rooms_per_addr")
+SET_RE = re.compile(r"([a-z_]+)=([1-9][0-9]{0,9})")  # the whole text; at most 10 ASCII digits (fits Go's int and int64)
+
+
+def set_problems(values):
+    """(the refusal text of the first bad --set value, in argv order, or None; [(key, int)] in the given order). A value is
+    KEY=N with KEY one of SET_KEYS and N a whole number from 1 without sign or leading zero; a key given twice is refused."""
+    pairs, seen = [], set()
+    for text in values or ():
+        m = SET_RE.fullmatch(text) if isinstance(text, str) else None
+        if not m or m.group(1) not in SET_KEYS:
+            return (f"rpo_server: refused: --set {text} is not KEY=N with KEY one of {', '.join(SET_KEYS)} and N a whole "
+                    "number from 1 written without sign or leading zero"), []
+        if m.group(1) in seen:
+            return f"rpo_server: refused: --set {m.group(1)} is given twice", []
+        seen.add(m.group(1))
+        pairs.append((m.group(1), int(m.group(2))))
+    return None, pairs
+
+
 def start(a):
     room_cap = getattr(a, "room_cap", None)  # room-cap trial: first, before the run folder or anything else is made
     if room_cap is not None:
         why = room_cap_problem(room_cap)
         if why:
             sys.exit(why)
+    why, sets = set_problems(getattr(a, "set", None))  # server limits Task 13: checked with --room-cap, before anything
+    if why:
+        sys.exit(why)
     run = os.path.abspath(a.run_dir)
     if inside_repo(run):  # review T5: server.key (the private key) is written into the run folder
         sys.exit(f"rpo_server: refused: --run-dir {run} is inside this checkout {REPO}; the server's private key "
@@ -140,6 +169,8 @@ def start(a):
                 "builds": [{"id": b, "refuse_text": ""} for b in a.build], "debug_delay_ms": a.debug_delay_ms}
     if room_cap is not None:  # (without --room-cap no key at all: the file is as before, and the server keeps its default)
         settings["room_cap"] = int(room_cap)
+    for key, value in sets:  # server limits Task 13: after every other key, in the order given (none: the file as before)
+        settings[key] = value
     cfg = os.path.join(run, "d4ro.json")
     with open(cfg, "w", encoding="utf-8") as f:
         json.dump(settings, f, indent=1)
@@ -209,7 +240,10 @@ def main():
     s.add_argument("--go", help="the go binary (default: D4RO_GO when set, else go on PATH)")
     s.add_argument("--room-cap", help="the members a room holds, 1 to 16, written into d4ro.json as room_cap (default: no "
                                       "room_cap key, so the server's own default of 2)")
-    t = sub.add_parser("stop")
+    s.add_argument("--set", action="append", metavar="KEY=N",
+                   help="a server limit written into d4ro.json as an int (repeatable; KEY one of " + ", ".join(SET_KEYS)
+                        + "; N a whole number from 1; default: no key, so the server's own default)")
+    t =sub.add_parser("stop")
     t.add_argument("--run-dir", required=True)
     a = ap.parse_args()
     start(a) if a.cmd == "start" else stop(a)

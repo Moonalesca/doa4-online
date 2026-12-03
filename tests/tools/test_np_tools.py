@@ -8042,7 +8042,7 @@ def rp_try(fn, *args, **kw):
         return f"raised {type(e).__name__}: {e}"
 
 
-def rpo_server_cfg(root, room_cap=None, run_name="srvrun", make=True):
+def rpo_server_cfg(root, room_cap=None, run_name="srvrun", make=True, sets=None):
     """rpo_server.start in this process as far as the server's launch (A6): port_in_use answers [] (no bind, no netstat),
     --exe is a stand-in file, server.key is made first in the run folder when `make` (no keygen run), and the module's
     subprocess is a stand-in whose Popen records its argument list and raises (nothing is started) and whose run raises
@@ -8076,6 +8076,8 @@ def rpo_server_cfg(root, room_cap=None, run_name="srvrun", make=True):
     ns = types.SimpleNamespace(run_dir=run, exe=exe, go=None, build=["m1-dev"], debug_delay_ms=0)
     if room_cap is not None:
         ns.room_cap = room_cap
+    if sets is not None:  # server limits Task 13 (SL-T13d): the --set values as argparse's append gives them; None: no attribute
+        ns.set = list(sets)
     try:
         srv.start(ns)
         outcome = "returned"
@@ -8143,6 +8145,183 @@ def test_rpo_server_room_cap_write(root):
         check(r.returncode == 1 and f"rpo_server: refused: --room-cap {text} is not a whole number from 1 to 16" in r.stderr
               and not os.path.exists(run),
               f"rpo_server room cap through main {text!r}: exit 1 with the refusal, nothing made: {r.returncode} {r.stdout!r} {r.stderr!r}")
+
+
+# --- server limits Task 13 (plan 2026-12-03-server-limits-gamertag, rulings SL-T13a..h): rpo_server.py start --set KEY=N,
+# rp_pair.py --server-set KEY=N passed through. The key list is written out here (not read from either module), so a key
+# missing from a module's SET_KEYS shows in the refusal text and in the good rows.
+SL_SET_KEYS = ("tcp_conns", "tcp_conns_per_addr", "handshakes_per_addr", "handshakes", "refuse_slots",
+               "new_players_per_addr_burst", "new_players_per_addr_per_h", "new_players_burst", "new_players_per_h",
+               "relay_bytes_per_player_day", "max_rooms_per_addr")
+SL_SET_RULE = (f"is not KEY=N with KEY one of {', '.join(SL_SET_KEYS)} and N a whole number from 1 written without sign or "
+               "leading zero")
+# the refused --set texts of SL-T13d (4): bad key, bad number, no '=', empty sides, signs, a fraction, upper case, 11 digits,
+# room_cap (it has --room-cap), a trailing space, an Arabic-Indic digit
+SL_SET_BAD = ("bogus=1", "tcp_conns=0", "tcp_conns=01", "tcp_conns", "tcp_conns=", "=1", "tcp_conns=-1", "tcp_conns=+1",
+              "tcp_conns=1.5", "TCP_CONNS=1", "tcp_conns=12345678901", "room_cap=4", "tcp_conns=1 ", "tcp_conns=" + chr(0x0664))
+
+
+def sl_cfg_json(data):
+    import json
+    return rp_try(json.loads, data.decode("utf-8")) if data else None
+
+
+def test_rpo_server_set_write(root):
+    # SL-T13a, SL-T13b, SL-T13d (1)-(3), (6): --set KEY=N writes "KEY": N (an int) after every other key (after room_cap when
+    # given), in the order given; every other key as without --set; without --set the file is the old one byte for byte
+    outcome, data, run, launched = rpo_server_cfg(root, None, "noset", sets=None)
+    check(outcome == "launched" and data == rpo_expected_cfg(run),
+          f"rpo_server set: sets=None (no attribute): d4ro.json is byte for byte the old file: {outcome}\n{data!r}")
+    base = sl_cfg_json(data) or {}
+    same = {k: v for k, v in base.items() if k not in ("data_dir", "key_file")}
+
+    def others(got, drop):
+        return {k: v for k, v in got.items() if k not in ("data_dir", "key_file") + drop} if isinstance(got, dict) else None
+    rows = [("two", None, ["tcp_conns=1", "new_players_per_addr_burst=1"], [("tcp_conns", 1), ("new_players_per_addr_burst", 1)]),
+            ("cap", "4", ["tcp_conns=2"], [("room_cap", 4), ("tcp_conns", 2)]),
+            ("relay", None, ["relay_bytes_per_player_day=4000000000"], [("relay_bytes_per_player_day", 4000000000)]),
+            ("all", None, [f"{k}={i + 7}" for i, k in enumerate(reversed(SL_SET_KEYS))],
+             [(k, i + 7) for i, k in enumerate(reversed(SL_SET_KEYS))])]
+    for label, cap, sets, want in rows:
+        outcome, data, run, launched = rpo_server_cfg(root, cap, f"set_{label}", sets=sets)
+        got = sl_cfg_json(data)
+        tail = list(got.items())[-len(want):] if isinstance(got, dict) else None
+        check(outcome == "launched" and tail == want and all(type(v) is int for _, v in tail),
+              f"rpo_server set {label}: the last keys are {want}, ints, in that order: {outcome} {got}")
+        check(others(got, tuple(k for k, _ in want)) == same,
+              f"rpo_server set {label}: every other key is as without --set: {got}")
+        check(len(launched) == 1 and launched[0][1:] == ["-config", os.path.join(run, "d4ro.json")],
+              f"rpo_server set {label}: the server is launched with that file: {launched}")
+    # an empty list (argparse never gives one, a caller may): the old file
+    outcome, data, run, launched = rpo_server_cfg(root, None, "emptyset", sets=[])
+    check(outcome == "launched" and data == rpo_expected_cfg(run), f"rpo_server set: sets=[]: the old file: {outcome} {data!r}")
+
+
+def test_rpo_server_set_refused(root):
+    # SL-T13a, SL-T13d (4), (5), (7): a bad --set is refused as start()'s first act with the exact text: the run folder is not
+    # made (make=False: it did not exist before), nothing launched; the first bad value in argv order is the one named
+    # each row its own run folder name (a row whose refusal is missing makes its folder; that must not fail the next rows)
+    for i, text in enumerate(SL_SET_BAD):
+        outcome, data, run, launched = rpo_server_cfg(root, None, f"refused_{i}", make=False, sets=[text])
+        want = f"rpo_server: refused: --set {text} {SL_SET_RULE}"
+        check(outcome == want and not os.path.exists(run) and launched == [],
+              f"rpo_server set {text!a}: refused with the exact text, the run folder not made, nothing launched: "
+              f"{outcome!a} exists={os.path.exists(run)} {launched}")
+    for j, (sets, want) in enumerate(((["tcp_conns=1", "tcp_conns=2"], "rpo_server: refused: --set tcp_conns is given twice"),
+                       (["tcp_conns=1", "handshakes=2", "tcp_conns=1"], "rpo_server: refused: --set tcp_conns is given twice"),
+                       (["tcp_conns=1", "bogus=1", "handshakes=0"], f"rpo_server: refused: --set bogus=1 {SL_SET_RULE}"))):
+        outcome, data, run, launched = rpo_server_cfg(root, None, f"refused2_{j}", make=False, sets=sets)
+        check(outcome == want and not os.path.exists(run) and launched == [],
+              f"rpo_server set {sets}: refused with {want!r}, nothing made: {outcome!r} exists={os.path.exists(run)} {launched}")
+    # a bad --room-cap and a bad --set: the room-cap refusal stays first (as before Task 13)
+    outcome, data, run, launched = rpo_server_cfg(root, "17", "refused3", make=False, sets=["bogus=1"])
+    check(outcome == "rpo_server: refused: --room-cap 17 is not a whole number from 1 to 16" and not os.path.exists(run),
+          f"rpo_server set: --room-cap 17 with --set bogus=1 refuses the room cap first: {outcome!r}")
+    # through main(): --set is a string option (append); a bad one exits 1 with the refusal, nothing made
+    exe = os.path.join(root, "stand_in_d4ro_server.exe")
+    open(exe, "wb").close()
+    run = os.path.join(root, "main_set")
+    r = subprocess.run([sys.executable, "-I", os.path.join(TOOLS, "rpo_server.py"), "start", "--run-dir", run, "--exe", exe,
+                        "--set", "tcp_conns=1", "--set", "bogus=1"], capture_output=True, text=True,
+                       creationflags=RP_NO_WINDOW, timeout=60)
+    check(r.returncode == 1 and f"rpo_server: refused: --set bogus=1 {SL_SET_RULE}" in r.stderr and not os.path.exists(run),
+          f"rpo_server set through main: exit 1 with the refusal, nothing made: {r.returncode} {r.stdout!r} {r.stderr!r}")
+
+
+def test_rp_pair_server_set_same_rule(root):
+    # SL-T13c (11): rp_pair keeps its own copies of rpo_server's SET_KEYS and SET_RE; they are equal, and equal to the plan's list
+    srv, mod = load("rpo_server"), rp_mod()
+    a, b = getattr(srv, "SET_KEYS", None), getattr(mod, "SET_KEYS", None)
+    check(a == SL_SET_KEYS and b == SL_SET_KEYS, f"rp_pair server set: SET_KEYS in both tools are the plan's tuple: {a} {b}")
+    ra, rb = getattr(srv, "SET_RE", None), getattr(mod, "SET_RE", None)
+    check(ra is not None and rb is not None and ra.pattern == rb.pattern == r"([a-z_]+)=([1-9][0-9]{0,9})"
+          and ra.flags == rb.flags, f"rp_pair server set: SET_RE equal in both tools: {ra} {rb}")
+
+
+def test_rp_pair_server_set_text(root):
+    # SL-T13c, SL-T13d (8) (in process, no disk): --server-set's text rules through text_problems
+    mod = rp_mod()
+    tp = getattr(mod, "text_problems", None)
+    d = os.path.join(root, "np_runs", "srv")
+
+    def problems(sets, server=True):
+        ns = rp_ns(root, solo=False, server_set=sets, **({"server_run_dir": d} if server else {}))
+        return rp_try(tp, ns) if tp else "missing"
+    goods = [["tcp_conns=1"], ["max_rooms_per_addr=4"], ["relay_bytes_per_player_day=4000000000"], ["handshakes=9999999999"],
+             [f"{k}={i + 1}" for i, k in enumerate(SL_SET_KEYS)], None]
+    for sets in goods:
+        check(problems(sets) == [], f"rp_pair server set text: {sets} with --server-run-dir passes: {problems(sets)}")
+    check(rp_try(tp, rp_ns(root, solo=False, rp="online", copies="3", server_run_dir=d, server_set=["max_rooms_per_addr=2"],
+                           server_room_cap="3")) == [],
+          "rp_pair server set text: with --copies 3 and --server-room-cap it passes")
+    for text in SL_SET_BAD:
+        check(problems(["handshakes=2", text]) == [f"--server-set {text!r} {SL_SET_RULE}"],
+              f"rp_pair server set text {text!a}: refused: {ascii(problems(['handshakes=2', text]))}")
+    check(problems(["tcp_conns=1", "tcp_conns=2"]) == ["--server-set tcp_conns is given twice"],
+          f"rp_pair server set text: a repeat is refused: {problems(['tcp_conns=1', 'tcp_conns=2'])}")
+    check(problems(["tcp_conns=1"], server=False) == ["--server-set works only with --server-run-dir"],
+          f"rp_pair server set text: without --server-run-dir: {problems(['tcp_conns=1'], server=False)}")
+
+
+def test_rp_pair_server_set_run(root):
+    # SL-T13c, SL-T13d (9): against the fake server tool: --server-set values go to the start as --set KEY=N, last, in the
+    # given order (after --room-cap when given); the verdict's "server sets:" line follows "server:" (or the room-cap line);
+    # no such line without --server-set
+    (code, out, runs), d = rp_srv_run(root, "ss", "both quit\n", "--rp", "online", "--server-counts-wait", "10",
+                                      "--server-set", "tcp_conns=1", "--server-set", "handshakes=2")
+    v = rp_verdict(runs, "ss")
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair server set run: the run is ok: exit {code}\n{v}\n{out}")
+    calls, children = rp_srv_calls(d)
+    check([c[0] for c in calls] == ["start", "stop"], f"rp_pair server set run: one start, one stop: {calls}")
+    if calls:
+        a = calls[0][1]
+        check(len(a) == 8 and a[0] == "--run-dir" and rp_same(a[1], d)
+              and a[2:] == ["--build", "m1-dev", "--set", "tcp_conns=1", "--set", "handshakes=2"],
+              f"rp_pair server set run: start --run-dir D --build m1-dev --set tcp_conns=1 --set handshakes=2: {a}")
+    lines = v.splitlines()
+    at = [i for i, l in enumerate(lines) if l.startswith("server sets: ")]
+    check(rp_srv_line(v, "server sets") == "tcp_conns=1 handshakes=2" and len(at) == 1 and at[0] > 0
+          and lines[at[0] - 1].startswith("server: "),
+          f"rp_pair server set run: one 'server sets: tcp_conns=1 handshakes=2' line after 'server:': {at}\n{v}")
+    pids = rp_pids(runs, "ss", (1, 2)) + children
+    check(rp_srv_gone(pids) == [], f"rp_pair server set run: every process is gone: {pids} alive {rp_alive(pids)}")
+    # with --server-room-cap 3 (a start that fails: fast, the arguments recorded): --room-cap 3 then the --set pairs
+    (code, out, runs), d2 = rp_srv_run(root, "sc", "both quit\n", "--rp", "online", "--server-room-cap", "3",
+                                       "--server-set", "max_rooms_per_addr=4", "--server-set", "tcp_conns_per_addr=1",
+                                       server_dir=os.path.join(root, "np_runs", "srv2"), FAKE_RPO_START_FAIL="bound")
+    v = rp_verdict(runs, "sc")
+    calls, _ = rp_srv_calls(d2)
+    check(code == 2 and len(calls) >= 1 and calls[0][1][2:] == ["--build", "m1-dev", "--room-cap", "3", "--set",
+                                                                "max_rooms_per_addr=4", "--set", "tcp_conns_per_addr=1"],
+          f"rp_pair server set run: the --set pairs come after --room-cap 3: exit {code} {calls}\n{out}")
+    check(rp_srv_line(v, "server sets") == "max_rooms_per_addr=4 tcp_conns_per_addr=1 (server not started)",
+          f"rp_pair server set run: the line of a start that failed: {rp_srv_line(v, 'server sets')!r}\n{v}")
+    # without --server-set: no --set on the start, no "server sets:" line
+    (code, out, runs), d3 = rp_srv_run(root, "sn", "both quit\n", "--rp", "online", "--server-room-cap", "3",
+                                       server_dir=os.path.join(root, "np_runs", "srv3"), FAKE_RPO_START_FAIL="bound")
+    v = rp_verdict(runs, "sn")
+    calls, _ = rp_srv_calls(d3)
+    check(code == 2 and len(calls) >= 1 and calls[0][1][2:] == ["--build", "m1-dev", "--room-cap", "3"]
+          and not any(l.startswith("server sets") for l in v.splitlines()),
+          f"rp_pair server set run: without --server-set no --set and no line: exit {code} {calls}\n{v}\n{out}")
+
+
+def test_rp_pair_server_set_refusals(root):
+    # SL-T13c, SL-T13d (10), through main: a bad --server-set refuses the run before anything is made or started, the server
+    # tool not called (as the room-cap row c3k of test_rp_pair_copies3_refusals)
+    d = os.path.join(root, "np_runs", "srv")
+    cases = [("sk", ("--server-set", "bogus=1", "--server-run-dir", d), f"--server-set 'bogus=1' {SL_SET_RULE}"),
+             ("sz", ("--server-set", "tcp_conns=0", "--server-run-dir", d), f"--server-set 'tcp_conns=0' {SL_SET_RULE}"),
+             ("st", ("--server-set", "tcp_conns=1", "--server-set", "tcp_conns=2", "--server-run-dir", d),
+              "--server-set tcp_conns is given twice"),
+             ("sd", ("--server-set", "tcp_conns=1"), "--server-set works only with --server-run-dir")]
+    for name, args, needle in cases:
+        (code, out, runs), _ = rp_srv_run(root, name, "both quit\n", *args, server_dir=False)
+        made = sorted(os.listdir(runs)) if os.path.isdir(runs) else []
+        check(code == 2 and "verdict refused: " in out and needle in out and "nothing was created or started" in out
+              and rp_nothing_made(made, name) and not os.path.exists(d),
+              f"rp_pair server set refusal {name}: refused naming {needle!r}, nothing made, the server tool not called: "
+              f"exit {code} {made}\n{out}")
 
 
 def rp3_ns(root, **over):
