@@ -1,8 +1,9 @@
 @echo off
 rem Builds and runs the suit converter's portable whole-suit test with clang-cl (no CMake), under the converter's
 rem floating-point flags for every translation unit (x86-64-v2 with FMA switched off, no contraction, no fast-math, no
-rem errno). Nothing here scans the objects for FMA or C runtime math: run_suitconv_convert_test.bat scans the same
-rem sources with the same flags (suitconv_fp_scan.py).
+rem errno). Nothing here scans the objects for FMA or C runtime math: run_suitconv_convert_test.bat scans the converter's
+rem sources (its 18 converter objects, suitconv_fp_scan.py) built with the same flags; the other sources this test links
+rem (afs overlay, xdvdfs, gamefiles) and the test itself are not scanned by either runner.
 rem Output goes to %TEMP%\doa4_suitconv_posix_test; DOA4_SUITCONV_OUT, if set, replaces that folder.
 rem Environment variables read by the test (optional, read-only): DOA4_SUITCONV_DISC (the DOAX2 ISO or an extracted
 rem folder) and DOA4_SUITCONV_GAME_DIR (the DOA4 game folder): both or neither.

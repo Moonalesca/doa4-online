@@ -642,7 +642,6 @@ void RunConvert(Job& job) {
       };
       hctx.joint = [&body](int64_t did) { return body.joint.At(did); };
       hctx.o4_of = [&](int64_t bone) { return bo.bind4.At(hair::O4Channel(chan2id, bone)); };
-      if (!in.hair_x2_cat) throw ConvertError("input missing: the hair shapes' DOAX2 head .cat (SuitInputs::hair_x2_cat)");
       const std::span<const uint8_t> x2 = Need(in.hair_x2_cat, "hair shapes DOAX2 head .cat");
       h3 = [x2, hctx = std::move(hctx), &h3_calls](std::span<const uint8_t> spare) {
         ++h3_calls;
@@ -695,6 +694,7 @@ void RunConvert(Job& job) {
       sec = chains::MergeHead(head_physics->section, sec, Need(in.ref_cat, "reference .cat"));
     chain_head = std::move(sec);
   }
+  step("cat");  // back from "chains": an Attach failure on a chain suit is a "cat" failure (final review B m1 / C M2)
   const std::vector<uint8_t>* head_sec = chain_head ? &*chain_head : (head_physics ? &head_physics->section : nullptr);
   out.cat = catx::Attach(base, mpv ? &*mpv : nullptr, cloth ? &*cloth : nullptr, hand_donor ? &hand_donor->Cat() : nullptr,
                           head_sec);

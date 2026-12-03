@@ -1,6 +1,7 @@
 // Suit converter (X040): the wrist fixes of the 0.4.0 converter (T1 wrist twist on every suit; the W sleeve, hand tuck
-// and hand pose fade where the suit's SuitFix row has wrist_w). Run by ConvertSuit at Level::kX040 only, on the two
-// finished files. Pure C++.
+// and hand pose fade where the suit's SuitFix row has wrist_w). Run by ConvertSuit at Level::kX040 only. T1 alone runs
+// on the two finished files (step "t1", last); the W sleeve (W2) runs mid-pipeline at step "w2", the tuck (W3) inside
+// "hands_prep" and the fade (W4) inside "hands_build" (see W2 below and doa4_suitconv_hands.h). Pure C++.
 //
 // T1 (X040 Task 3) is a port of patch() in the frozen oracle snapshot's fixes_w/wrist_twist_w.py (doax2_work/oracle_040/
 // scripts_snapshot; the snapshot's tpr.py is the recipe tpr.py this converter's tpr port names). Per side (left: forearm
@@ -44,7 +45,9 @@ inline constexpr int kWristSleeve[4] = {3, 4, 1, 1};
 // triangles between them, appended to the part's last mesh; with HAND_END the same at the band's hand-only open edge.
 // Numerics: every 3-vector `@` is num::NpDotFused; np.linalg.norm without axis is sqrt(NpDotFused(v, v)); with axis=1
 // it is sqrt(NpSumLastAxis(squares)); np.cross is numpy's formula; the weld key is hands::WeldCoord; lstsq is the closed
-// form of oracle_040/census/CENSUS.md (Step 3), equal to lstsq on all 8 W suits; sum(w.values()) is num::PySum.
+// form of oracle_040/census/CENSUS.md (Step 3), equal to lstsq on all 8 W suits; sum(w.values()) is a PLAIN left-to-right
+// sum from 0.0, not num::PySum: the values are numpy float64 (a float subclass, not an exact float), so CPython's sum
+// takes its one-by-one path, not its compensated one (ledger X040-E45; pinned by w2_plain_sum in suitconv_fixes_host_test).
 //
 // Refusals (core::Fail, stage "w2"; each WB assert / KeyError has its own fixed text, "wrist sleeve: " + one of):
 //   "band <code> missing or rigid" (WB:141), "band <code>: expected one converted decl, got <n>" (:143),

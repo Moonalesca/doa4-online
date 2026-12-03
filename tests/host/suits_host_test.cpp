@@ -1732,7 +1732,8 @@ static void TestBlockNoSuitsHeld() {
 }
 
 // block_wrong_entry_count: an archive with another entry count builds nothing (an overlay of an earlier archive included:
-// avt.afs comes first), says both numbers, and says it before an empty-slot recheck; 73 is the control.
+// avt.afs comes first) and says both numbers; 73 is the control. (The fixtures hold no retail suit on chrone.afs, so the
+// empty-slot recheck never runs here: whether the 73 check comes before it is not tested, 10b review M1.)
 static void TestBlockWrongEntryCount() {
   World w;
   FakeGuest g;
@@ -2195,7 +2196,7 @@ static void CheckRealMarksWithImport(const fs::path& game, const fs::path& impor
   for (const auto& m : census) {
     if (!served.count(m)) want.insert(m);
   }
-  PrintMarks("real census, all34 overlays", after);
+  PrintMarks("real census, all58 overlays", after);
   CHECK(after == want);
   for (const auto& m : own) CHECK(!after.count(m));
   CHECK(census.size() - after.size() == 36 && after.empty());  // every census model reads a slot a suit fills
@@ -2223,7 +2224,7 @@ static void CheckRealMarksWithImport(const fs::path& game, const fs::path& impor
   doa4::costumes::GuardState with = applied.guard, without = applied.guard;
   CHECK(MarkEmptySlots(&with, h.guest, game, overlays2).empty());
   CHECK(MarkEmptySlots(&without, h.guest, game, {}).empty());
-  PrintMarks("patched tables, all34 overlays", MarksOf(with));
+  PrintMarks("patched tables, all58 overlays", MarksOf(with));
   CHECK(MarksOf(with).empty());
   // the census plus the 20 appended records of rows 0-33 (no overlay: still empty slots; vks_on_o's is one, see kOwnSuits);
   // the extras' entries are past the archive's end, so MarkEmptySlots skips them

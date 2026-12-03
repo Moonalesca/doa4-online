@@ -166,6 +166,9 @@ double MathDist3(const std::array<double, 3>& p, const std::array<double, 3>& q)
 // them with stub bodies; each porting task replaced its stub (Task 6 Sin, Cos, NpInterp, NpArange; Task 7a
 // NpRoundDecimals; Task 8 NpArgmax): no stub is left. hypot is written inline as std::sqrt(x*x + y*y) and arctan2 is Atan2
 // above, so neither is here.
+// Sin / Cos are musl v1.2.4's (pure software, so the same bits on every CPU), within 1 ulp of np.sin / np.cos. Only
+// __rem_pio2's small and medium cases are ported: |x| >= 2^20 * pi/2 throws ConvertError ("Sin/Cos: |x| >= 2^20 * pi/2 is
+// not ported (musl __rem_pio2_large)"); the converter's angles are within [-pi, pi].
 double Sin(double x);                                 // np.sin
 double Cos(double x);                                 // np.cos
 std::vector<double> NpInterp(std::span<const double> x, std::span<const double> xp,

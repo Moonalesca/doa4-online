@@ -194,6 +194,8 @@ std::map<std::string, std::shared_ptr<const afs::Overlay>> BuildOverlays(
         *error = l.suit.Label() + ": an extra swimsuit needs the extra block";
         return {};
       }
+      // no collision check of its own: ParseManifest refuses a body file used twice (doa4_suits_manifest.cpp), so no two
+      // loaded suits write one slot here (final review C M9)
       block[l.suit.body_tpr - extra::kFirst].data = l.tpr;
       block[l.suit.body_cat - extra::kFirst].data = l.cat;
       continue;

@@ -200,6 +200,53 @@ def problems(text):
         alloc_at = w.lines_matching(r"block_alloc = \[memory\]", g_first, g_last)
         if count_at and alloc_at and not count_at[0] < alloc_at[0]:
             w.fail("the 73-entry compare does not come before the table's allocation")
+        # Final fix wave (final review C M1, ledger 228): no allocation CALL anywhere in InstallSuitsAndColours before the
+        # 73-entry compare (the check above sees only where the allocator lambda is defined).
+        if count_at:
+            early = [i for i in w.lines_matching(r"SystemHeapAlloc\(|block_alloc\(|SystemHeapRealloc\(", lo, count_at[0])]
+            if early:
+                w.fail(f"an allocation call before the 73-entry compare: lines {[i + 1 for i in early]}")
+        # Final fix wave (final review C M1): the allocation, the table write and the Grow call are pinned as EXACT
+        # statements (whitespace runs folded to one space), and the write and the Grow sit in the allocation's success arm,
+        # the install in the Grow's success arm. An exact-statement pin also fails on an edit that changes nothing (a
+        # reworded but equal expression, operands reordered, a line split differently inside a token): such an edit
+        # updates the pin with it.
+        exact = lambda at, raw=False: re.sub(r"\s+", " ", w.statement(at, raw)).replace("( ", "(")
+        alloc = w.one(r"block_alloc\(uint32_t\(", "the table's allocation call", g_first, g_last)
+        want_alloc = "const uint32_t table = block_alloc(uint32_t(rows.size()));"
+        if alloc is not None and exact(alloc) != want_alloc:
+            w.fail(f"the table's allocation: {exact(alloc)!r}, expected {want_alloc!r}")
+        loop = w.one(r"guest_\.Write\(table \+ ", "the table write loop", g_first, g_last)
+        want_loop = "for (size_t i = 0; i < rows.size(); ++i) guest_.Write(table + uint32_t(i), rows[i]);"
+        if loop is not None and exact(loop) != want_loop:
+            w.fail(f"the table write loop: {exact(loop)!r}, expected {want_loop!r}")
+        if grow is not None:
+            want_grow = ('const std::string grow_error = doa4::archive_grow::Grow(guest_, block_alloc, "chrone.afs", '
+                         "doa4::suits::extra::kRetailEntries + doa4::suits::extra::kFiles, &block_moved);")
+            if exact(grow, raw=True) != want_grow:
+                w.fail(f"the Grow call: {exact(grow, raw=True)!r}, expected {want_grow!r}")
+
+        def else_arm(if_pattern, what):
+            """(first, last) of the `} else {` arm that closes the block opened by the one line matching if_pattern."""
+            at = w.one(if_pattern, what, g_first, g_last)
+            blk = w.block(at) if at is not None else None
+            if not blk or w.code[blk[1]].strip() != "} else {":
+                w.fail(f"{what}: no `}} else {{` arm after it")
+                return None
+            return w.block(blk[1])
+
+        ok_table = else_arm(r"^\s*if \(!table\) \{$", "the allocation failure's test")
+        ok_grow = else_arm(r"^\s*if \(!grow_error\.empty\(\)\) \{$", "the Grow failure's test")
+        for at, arm, what in ((loop, ok_table, "the table write loop"), (grow, ok_table, "the Grow call"),
+                              (install, ok_grow, "file_rows::Install")):
+            if at is not None and arm is not None and not arm[0] < at < arm[1]:
+                w.fail(f"{what} (line {at + 1}) is not in its success arm (lines {arm[0] + 1}-{arm[1] + 1})")
+        for at, start in ((alloc, "const uint32_t table = block_alloc("), (loop, "for (size_t i = 0; i < rows.size();")):
+            if at is not None and not w.code[at].strip().startswith(start):
+                w.fail(f"line {at + 1} does not start with {start!r}: {w.code[at].strip()!r}")
+            prev = w.code[at - 1].strip() if at is not None else ""
+            if re.search(r"^(\}\s*)?(if|else|for|while)\b", prev) and not prev.endswith((";", "{")):
+                w.fail(f"line {at + 1} sits under a brace-less control line: {w.code[at - 1].strip()!r}")
         err = w.one(r"^\s*if \(!colour->extra_block_error\.empty\(\)\) \{$", "the block's failure test", g_first, g_last)
         if err is not None:
             e_first, e_last = w.block(err) or (err, err)
@@ -294,6 +341,25 @@ MUTANTS = [
     ("BlockOn session input forced true", "suit_state != SuitSession::kNone,\n", "true,\n"),
     ("log line deleted", '"[doa4][SUITS] extra block: files ', '"[doa4][SUITS] block: files '),
     ("log line outside its guard", "    if (extra_block && !installed.empty()) {\n", "    if (extra_block) {} {\n"),
+    # Final fix wave (final review C M1: its five survivors; ledger 228: an allocation call before the 73 compare).
+    ("table write loop deleted",
+     "          for (size_t i = 0; i < rows.size(); ++i) guest_.Write(table + uint32_t(i), rows[i]);\n", ""),
+    ("table write loop writes half the rows",
+     "for (size_t i = 0; i < rows.size(); ++i) guest_.Write(", "for (size_t i = 0; i < rows.size() / 2; ++i) guest_.Write("),
+    ("table allocation size halved", "block_alloc(uint32_t(rows.size()));", "block_alloc(uint32_t(rows.size() / 2));"),
+    ("Install moved out of the Grow success arm",
+     "          } else {\n            doa4::file_rows::Install(doa4::file_rows::Second{table, doa4::suits::extra::kFiles});\n"
+     "          }\n",
+     "          }\n          {\n            doa4::file_rows::Install(doa4::file_rows::Second{table, doa4::suits::extra::kFiles});\n"
+     "          }\n"),
+    ("Grow told a different entry count",
+     "\"chrone.afs\", doa4::suits::extra::kRetailEntries + doa4::suits::extra::kFiles,",
+     "\"chrone.afs\", doa4::suits::extra::kRetailEntries + doa4::suits::extra::kFiles - 1 + 1 * 0 + 0,"),
+    ("allocation call before the 73 compare (in the guard)",
+     "    if (extra_block) {\n      std::string why;\n",
+     "    if (extra_block) {\n      std::string why;\n      (void)memory->SystemHeapAlloc(16);\n"),
+    ("allocation call before the 73 compare (before the guard)", "    doa4::archive_grow::Grown block_moved;\n",
+     "    doa4::archive_grow::Grown block_moved;\n    (void)memory->SystemHeapAlloc(16);\n"),
 ]
 
 

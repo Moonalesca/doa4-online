@@ -2560,7 +2560,9 @@ static const Oracle& LoadOracle(const RealEnv& env) {
     o.suits[name] = FileInfo{uint64_t(b.size()), got};
     ++n[names.count(name) ? 0 : 1];
   }
-  CKF(n[0] == 116 && n[1] == 0, "reference files: %d of the 58 picks (116), %d of no pick (0)", n[0], n[1]);
+  // n[1] (files of no pick) is printed, not tested: with the 117-line check above and n[0] == 116 it can only be 0
+  // (ledger 146: the old `&& n[1] == 0` conjunct could never fail on its own).
+  CKF(n[0] == 116, "reference files: %d of the 58 picks (116), %d of no pick (0)", n[0], n[1]);
   return cache[env.oracle040] = o;
 }
 

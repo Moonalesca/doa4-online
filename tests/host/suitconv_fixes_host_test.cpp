@@ -10,7 +10,8 @@
 // on synthetic suits (wrist::DetectT1Layout / TwistWrists): t1_layout_detect (A, B, neither, both, mixed, no type-2
 // map), t1_weight_formula (byte pins from the frozen Python patch() on the same input, both layouts), t1_refusals (one
 // row per refusal, each with its own reason text, files unchanged); X040 Task 4, the W sleeve / tuck / fade on synthetic
-// inputs: w4_fade_width, w3_zero_tuck_signed_zero, w2_synth, w2_refusals, w2_dot_fused; X040 Task 5: e1_palette_order
+// inputs: w4_fade_width, w3_zero_tuck_signed_zero, w2_synth, w2_refusals, w2_plain_sum (final fix wave),
+// w2_dot_fused; X040 Task 5: e1_palette_order
 // (rule E1 in core::BuildObjects on synthetic objects) and picks_helena_bows (the head part pairs of the 58 picks rows);
 // X040 Task 6, the neck seams with pins from interpreter E: neck_ring_ties, neck_round_keys, neck_interp, neck_open_loops.
 // X040 Task 8, rule H3 (hair::) with pins from interpreter E: hair_argmax_tie, hair_jac_step, hair_link_groups,
@@ -293,6 +294,11 @@ struct T1Opts {
   // exactly +0.0 (so s0 = +0.0), and the forearm gains a vertex AT the bone (d = +0 vector): its s is 0 * negative = -0.0,
   // so t = (-0.0 - 0.0) / span = -0.0 reaches the clip, which numpy turns into +0.0.
   bool zero_vertex = false;
+  // Final fix wave (final review A M3, ledger 78): object 0 (no decls of its own) gets a copy of the left forearm's first
+  // decl, so two objects draw from one vertex buffer; and the .tpr cut to its first 64 bytes (the parser throws: the
+  // "malformed: " arm).
+  bool shared_vb = false;
+  bool truncate_tpr = false;
 };
 struct T1Fixture {
   std::vector<uint8_t> tpr, cat;
@@ -405,6 +411,15 @@ T1Fixture MakeT1(const T1Opts& o) {
   T1Fixture f;
   const std::vector<uint8_t> m = sc::BuildModel(nodes, objs, 11);
   f.tpr = o.align4 ? m : tp::Xpr::Parse(m).Build(1);
+  if (o.shared_vb) {
+    tp::Xpr x = tp::Xpr::Parse(f.tpr);
+    const auto u = x.OfType(tp::MakeFourcc("USER"));
+    std::vector<tp::ObjGeo> geo = tp::ParseMdlGeo(x.res[u[1]].blob);
+    geo[0].decls.push_back(geo[1].decls[0]);
+    x.res[u[1]].blob = tp::BuildMdlGeo(geo);
+    f.tpr = x.Build(1);
+  }
+  if (o.truncate_tpr) f.tpr.resize(64);
 
   std::vector<uint8_t> s{0x10, 0x40, 0x07, 0xB0, 0x01, 0x02};  // 1-, 2- and 3-byte entries patch() steps over
   auto e3 = [&](uint8_t a, uint8_t b, int c) { s.insert(s.end(), {a, b, uint8_t(c)}); };
@@ -682,6 +697,10 @@ void TestT1Refusals() {
        "side 0x04: elbow ring is not before the band ring"},
       {"weights present", {T1Cat::kA, false, false, false, false, false, false, true}, T1Layout::kA,
        "side 0x04: weights already present"},
+      // final fix wave (final review A M3, ledger 78)
+      {"shared vertex buffer", [] { T1Opts o; o.shared_vb = true; return o; }(), T1Layout::kA,
+       "side 0x04: shared vertex buffer"},
+      {"malformed .tpr", [] { T1Opts o; o.truncate_tpr = true; return o; }(), T1Layout::kA, "malformed: "},
   };
   for (const auto& r : rows) {
     const T1Fixture f = MakeT1(r.o);
@@ -878,6 +897,14 @@ struct BandOpts {
   bool exact_axis = false;    // bind4 forearm (-0.25, 0, 0): the axis is exactly +x
   int n_dummy = 0;            // extra unused vertices at x 5.0
   bool degenerate = false;    // side 20 starts with triangle (0, 8, 24), vertex 24 a copy of vertex 0's position
+  // Final fix wave (final review A M1, M3). ring1_x: the blended ring's x. At 0.004 (= FRONT 4 / 1000.0, the second
+  // front ring's distance) with exact_axis, each forearm ring vertex's second front target IS a blended-ring vertex, so
+  // the closest point is that vertex exactly (l1, l2 in {0, 1}) and the new vertex takes its weights unblended. far_tri: side
+  // 20 starts with triangle (10, f, f + 1), f and f + 1 at about 1e80 (weights 0.5 / 0.5: on no open forearm or hand
+  // edge); vertex 10's own target lands on its corner A exactly (d = 0, first triangle wins), and there d00 * d11 and
+  // d01 * d01 overflow to inf, so den = inf - inf is NaN: not 0, and l1 = 0 / NaN is not finite.
+  double ring1_x = 0.01;
+  bool far_tri = false;  // (not `far`: windows.h defines it as a macro)
 };
 constexpr double kRing[8][2] = {{0.02, 0.0},   {0.014, 0.014},   {0.0, 0.02},  {-0.014, 0.014},
                                 {-0.02, 0.0},  {-0.014, -0.014}, {0.0, -0.02}, {0.014, -0.014}};
@@ -892,7 +919,7 @@ std::unique_ptr<SynthObjects> MakeBand(const BandOpts& o = {}) {
     core::Part& p = s->NewPart();
     for (int r = 0; r < 3; ++r)
       for (int k = 0; k < 8; ++k) {
-        const double x = r == 0 ? 0.0 : (r == 1 ? 0.01 : 0.02);
+        const double x = r == 0 ? 0.0 : (r == 1 ? o.ring1_x : 0.02);
         std::vector<std::pair<int64_t, double>> w;
         if (r == 0) w = {{sd.fa, 1.0}};
         if (r == 1) w = {{sd.fa, 0.5}, {sd.hd, 0.49998}, {7, 1.5e-6}, {9, 1e-5}};
@@ -903,6 +930,12 @@ std::unique_ptr<SynthObjects> MakeBand(const BandOpts& o = {}) {
     if (o.degenerate && sd.bid == 20) {
       AddVert(p, p.verts[0].pos, {{sd.fa, 1.0}});
       tris.push_back({0, 8, 24});
+    }
+    if (o.far_tri && sd.bid == 20) {
+      const uint16_t f = static_cast<uint16_t>(p.verts.size());
+      AddVert(p, {1e80, 1e80, 0.0}, {{sd.fa, 0.5}, {sd.hd, 0.5}});
+      AddVert(p, {1e80, 0.0, 1e80}, {{sd.fa, 0.5}, {sd.hd, 0.5}});
+      tris.push_back({10, f, static_cast<uint16_t>(f + 1)});
     }
     for (int d = 0; d < o.n_dummy; ++d) AddVert(p, {5.0, d * 0.001, 0.0}, {{sd.fa, 1.0}});
     for (uint16_t r = 0; r < 2; ++r)
@@ -1085,6 +1118,28 @@ void TestW2Refusals() {
        },
        "wrist sleeve: no bind position for object 14"},
       {"degenerate triangle", {true, 0, true}, 1, nullptr, "wrist sleeve: band 0x9105: degenerate triangle at the front ring"},
+      // final fix wave (final review A M3, ledger 95): the three branches with no row (wrist.cpp: the hand channel's
+      // KeyError, the forearm's bind4 KeyError, the non-finite l1 / l2 with den != 0). The last shares its text with the
+      // den == 0 row above; the fixture's den is NaN (BandOpts::far_tri), so only the isfinite test can refuse it (shown by
+      // deleting that test in a source copy: the row goes red).
+      {"no hand channel", {}, 1, [](SynthObjects& s) {
+         core::PyDict<int64_t, int64_t> c;
+         c.Set(0x9105, 20);
+         c.Set(0x910B, 21);
+         c.Set(0x900B, 15);
+         s.chan2id = c;
+       },
+       "wrist sleeve: no channel 0x9005"},
+      {"no forearm bind position", {}, 1, [](SynthObjects& s) {
+         core::PyDict<int64_t, core::Vec3> b;
+         b.Set(13, *s.bind4.Find(13));
+         b.Set(14, *s.bind4.Find(14));
+         b.Set(15, *s.bind4.Find(15));
+         s.bind4 = b;
+       },
+       "wrist sleeve: no bind position for object 12"},
+      {"non-finite l (den NaN)", {true, 0, false, 0.004, true}, 0, nullptr,
+       "wrist sleeve: band 0x9105: degenerate triangle at the front ring"},
   };
   int ok = 0;
   for (const Row& r : rows) {
@@ -1119,6 +1174,52 @@ void TestW2Refusals() {
         s->objects[20]->ps[0]->verts.size());
   }
   std::printf("w2_refusals: %d/%zu rows refused with their text, band unchanged\n", ok, std::size(rows));
+}
+
+// w2_plain_sum (final fix wave, final review A M1, ledger 94): the front-ring weights are renormalised by a PLAIN
+// left-to-right sum from 0.0 (CPython's sum over numpy float64 values, which are not exact floats), not by num::PySum's
+// compensated sum. Vertex 10 (side 20's blended ring at x = 0.004, exact axis) holds bones 12, 14, 9 with the third
+// separating set of np_runs/x040/task4/review/sum_sep.log; the second front target of forearm vertex 2 is vertex 10
+// itself, so the new vertex's weights are w / tot of exactly those three values, summed in that order. Expected float32
+// bits from that log's PLAIN loop (f32(w / plain_tot)): 3ec12bd3 3e96482e 3ea88bff; its compensated sum gives 3ec12bd4
+// for the first. Neither is the C++'s output.
+void TestW2PlainSum() {
+  Group("w2_plain_sum");
+  BandOpts o;
+  o.exact_axis = true;
+  o.ring1_x = 0.004;
+  auto s = MakeBand(o);
+  core::Weights w;
+  w.Put(12, 0x1.37a90342db58bp-1);
+  w.Put(14, 0x1.e4ed265426eb5p-2);
+  w.Put(9, 0x1.0fee7bbd8fee1p-1);
+  s->objects[20]->ps[0]->verts[10].w4 = w;
+  const int sleeve[4] = {3, 4, 1, 0};
+  std::string what;
+  try {
+    wrist::SleeveWrists(s->objects, s->chan2id, s->bind4, sleeve);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(what.empty(), "SleeveWrists threw %s", what.c_str());
+  auto f32 = [](double x) { return std::bit_cast<uint32_t>(static_cast<float>(x)); };
+  const core::Part& p = *s->objects[20]->ps[0];
+  int plain = 0, comp = 0;
+  for (size_t i = 24; i < p.verts.size(); ++i) {
+    const core::Weights& v = p.verts[i].w4;
+    if (!v.Contains(12) || !v.Contains(14) || !v.Contains(9) || v.items().size() != 3) continue;
+    const double* a = v.Find(12);
+    const double* b = v.Find(14);
+    const double* c = v.Find(9);
+    if (!a || !b || !c) continue;
+    if (f32(*b) == 0x3e96482eu && f32(*c) == 0x3ea88bffu) {
+      plain += f32(*a) == 0x3ec12bd3u;
+      comp += f32(*a) == 0x3ec12bd4u;
+      std::printf("   w2_plain_sum: vertex %zu weights %08x %08x %08x\n", i, f32(*a), f32(*b), f32(*c));
+    }
+  }
+  CKF(plain == 1 && comp == 0, "new vertices with the plain sum's bits: %d (want 1), with the compensated sum's: %d (want 0)",
+      plain, comp);
 }
 
 // w2_dot_fused (audit item 7): numpy's `ab @ ap` is fused (OpenBLAS ddot); a plain left-to-right dot differs on this
@@ -2683,6 +2784,7 @@ void RunFixesGroups(int* checks, int* failures) {
   TestW3ZeroTuckSignedZero();
   TestW2Synth();
   TestW2Refusals();
+  TestW2PlainSum();
   TestW2DotFused();
   TestE1PaletteOrder();
   TestPicksHelenaBows();

@@ -483,6 +483,11 @@ static void X040SinCos() {
     Check(dc <= 1, "Cos(0x%016llx) = 0x%016llx, numpy 0x%016llx: %llu ulp", U(B(x)), U(B(c)), U(B(wc)), U(dc));
   }
   std::printf("   Sin/Cos: %zu pins, %llu values at 1 ulp, max %llu ulp\n", P::kSinCosCount / 3, U(ones), U(worst));
+  // The 1-ulp count, pinned (final review A M4): a change that moves values from 0 to 1 ulp stays inside the per-value
+  // bound above. 928 is the count of the ledger (progress.md Task 6 line 116; first printed by this group in Task 6's run,
+  // np_runs/x040/task6/g1_num.log, at 71869f7): a regression pin on the same pins and the same musl port, not a value
+  // from an independent oracle (no Python side computes musl's result).
+  Check(ones == 928, "Sin/Cos: %llu values at 1 ulp, pinned 928", U(ones));
 }
 
 // X040 Task 6: NpInterp bit-exact against np.interp (kInterp: per case n, m, xp, fp, x, out).

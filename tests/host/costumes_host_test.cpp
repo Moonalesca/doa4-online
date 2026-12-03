@@ -219,10 +219,6 @@ static void ExpectCheckExactOn(const FakeGuest& g, const Suit& s, const std::str
   if (why != want) std::printf("  %s: want exactly '%s', got '%s'\n", s.design.c_str(), want.c_str(), why.c_str());
   CHECK(why == want);
 }
-static void ExpectCheckExact(const Suit& s, const std::string& want) {
-  FakeGuest g;
-  ExpectCheckExactOn(g, s, want);
-}
 
 static void TestCheckSuit() {
   ExpectCheck(MakeSuit(5, 7, 269, 270, 509, 510, "ka7"), "");
@@ -1000,7 +996,8 @@ static void TestCheckSuitEdges() {
   // Each of the two body files must be a character archive file.
   ExpectCheck(MakeSuit(0, -1, 211, 23, kNoPart, kNoPart, "bcat"), "not character archive files");
   ExpectCheck(MakeSuit(0, -1, 23, 212, kNoPart, kNoPart, "btpr"), "not character archive files");
-  // 1640 with no second table installed: no row, so not a character archive file (meaning kept from before Task 2).
+  // 211/1640: refused because the pair touches 1640 and is not one of the extra block's pairs, whatever second table is
+  // installed (10b review M3); the missing-row case itself is FileLocation's rows (ExpectNoFile and the Second{} rows).
   ExpectCheck(MakeSuit(0, -1, 211, 1640, kNoPart, kNoPart, "bend"), "not character archive files");
   // Budgets, Kasumi (0xA00000 / 0x200000): the exact budget fits, one byte more does not.
   ExpectCheck(WithSizes(MakeSuit(5, 7, 269, 270, 509, 510, "kt0"), 0xA00000, 0x200000), "");
@@ -1074,7 +1071,9 @@ static void TestCheckSuitExtra() {
     ExpectCheckExactOn(g, MakeSuit(5, 40, 1640, 1641, 509, 510, "xown40"), "an extra file needs an appended record");
     ExpectCheckExactOn(g, MakeSuit(5, 0, 1640, 1641, 509, 510, "xown0"), "an extra file needs an appended record");
     // The checks around it keep their order and texts: the character and her list before the files, the budgets before the
-    // record, the head part after it. The last one's 1640/1641 is a head part: files of the block are never a part.
+    // record, the head part after it. The last one's 1640/1641 is a head part, refused here because row 0 of this guest's
+    // table is avt.afs, not by a rule that block files are never a part (the head-part check still looks such a file up;
+    // ParseManifest keeps parts below 1640: 10b review M5).
     ExpectCheckExactOn(g, MakeSuit(25, -1, 1640, 1641, kNoPart, kNoPart, "xc25"), "no such character");
     ExpectCheckExactOn(g, MakeSuit(22, -1, 1640, 1641, kNoPart, kNoPart, "xc22"),
                        "this character has no costume list in the game data");

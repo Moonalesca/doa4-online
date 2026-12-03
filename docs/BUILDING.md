@@ -254,6 +254,9 @@ folder), `DOA4_SUITCONV_ORACLE_DIR` (the reference converter's output: the 68 su
 (the reference converter's per-level outputs, traces and bust strengths). `DOA4_SUITCONV_OUT` moves a
 runner's output folder, `DOA4_SUITCONV_ONLY` limits the all-suits sections to the designs it lists,
 every colour of each (diagnosis only), and `DOA4_SUITCONV_REUSE=1` reuses converter objects already built (mutation probes).
+One runner is different: the portable whole-suit test (`run_suitconv_fixes_posix_test.bat`) reads only
+`DOA4_SUITCONV_DISC` and `DOA4_SUITCONV_GAME_DIR`, both or neither: with one of them set alone the whole run fails, and
+it does not read `DOA4_SUITCONV_ONLY`.
 Each runner's header comment says which ones it reads.
 
 ## 10. Releases

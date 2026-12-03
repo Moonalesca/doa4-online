@@ -1907,6 +1907,25 @@ static bool OnlyAllows(const SuitRecipe& s) {
   return list.find(std::string(",") + s.design + ",") != std::string::npos;
 }
 
+// A one-suit real group's start (final review A M5): the suit's recipe by design. Filtered out by DOA4_SUITCONV_ONLY:
+// "<group>: SKIPPED (DOA4_SUITCONV_ONLY leaves <design> out)" (the wording of SkipGroup) and nullptr. Not filtered but
+// missing from Suits(): the group starts and FAILs. So a group never returns without a line saying why.
+static const SuitRecipe* OneSuitOrSkip(const char* group, const char* design) {
+  const SuitRecipe* sr = nullptr;
+  for (const SuitRecipe& s : Suits())
+    if (std::string(s.design) == design) sr = &s;
+  if (sr && !OnlyAllows(*sr)) {
+    ++g_skipped;
+    std::printf("%s: SKIPPED (DOA4_SUITCONV_ONLY leaves %s out)\n", group, design);
+    return nullptr;
+  }
+  if (!sr) {
+    Group(group);
+    CKF(false, "no recipe %s", design);
+  }
+  return sr;
+}
+
 // Converts one suit at L0 and compares both files (and, when compare_trace, the trace). Returns 1 when everything
 // compared is equal. *secs gets the conversion time when not traced.
 static const char* LevelDir(Level l) {
@@ -2376,7 +2395,7 @@ static void TestOracleM1Cloth() {
   std::set<std::string> derived;
   int equal = 0, changed = 0, n = 0, rows_checked = 0, counts_checked = 0;
   for (const SuitRecipe& s : Suits()) {
-    if (!OnlyAllows(s) || !AuthoredCloth(s)) continue;
+    if (!OnlyAllows(s) || !AuthoredCloth(s) || !InFirst34(s)) continue;  // the m1 folder holds the first 34 (10c M1)
     ++n;
     derived.insert(s.design);
     const std::string stem = Stem(s);
@@ -2479,7 +2498,7 @@ static void TestOracleM1Gen() {
   std::set<std::string> derived;
   int equal = 0, changed = 0, n = 0, fit_suits = 0, spares_checked = 0, nopin_checked = 0;
   for (const SuitRecipe& s : Suits()) {
-    if (!OnlyAllows(s) || !s.gen_cloth) continue;
+    if (!OnlyAllows(s) || !s.gen_cloth || !InFirst34(s)) continue;  // the m1 folder holds the first 34 (10c M1)
     ++n;
     derived.insert(s.design);
     const std::string stem = Stem(s);
@@ -3399,8 +3418,17 @@ static void TestW2BoneSets() {
   InputSet* set = OpenSet(env);
   if (!set) return;
   int n = 0, eq = 0;
+  // The 14 W suits as a literal list from oracle_058/flags.tsv (wrist_w = 1), not from the table under test (10c M3);
+  // the table must agree with it on every suit.
+  static const char* const kW14[] = {"vht_cs_f_0", "vht_sp_h_0", "vht_on_e_0", "vks_wi_b_0", "vco_cs_i_0",
+                                     "vco_sk_c_0", "vhe_on_c_0", "vco_ch_f_0", "vht_sh_g_2", "vht_on_e_3",
+                                     "vco_sh_f_0", "vhe_on_l_0", "vco_ch_f_1", "vco_ch_f_2"};
+  int table_disagrees = 0;
+  for (const SuitRecipe& s : Suits())
+    if (FixFor(s).wrist_w != InList(kW14, Stem(s))) ++table_disagrees;
+  CKF(table_disagrees == 0, "kSuitFixes' wrist_w differs from flags.tsv's 14 W suits on %d suits", table_disagrees);
   for (const SuitRecipe& s : Suits()) {
-    if (!OnlyAllows(s) || !FixFor(s).wrist_w) continue;
+    if (!OnlyAllows(s) || !InList(kW14, Stem(s))) continue;
     ++n;
     const std::string stem = Stem(s);
     const char* pinned = InList(kHitomiW, stem) ? "4b9594a976b3d40ec0446a138ad6224fafcaac25"
@@ -3566,18 +3594,17 @@ static void PrintX040References() {
 // ear_wobble_sphere_real (X040 Task 7b, audit item 2): vks_cs_a's chain section (the .cat's +8 section) read back with
 // chains::ReadDoa4Chains, the C++ output against oracle_040's file (its SHA-1 checked against the pinned sums first): the
 // same records, field by field; two records on bone 1 (the head), one target object, a one-entry type-3 shape list whose
-// radius is not the source's float32 0.001 (port_shapes scales it), and D words whose decl index is the same non-zero slot
-// in every word (the chains stay on the skinned neck object). No game value is pinned here: oracle_040 is the reference.
+// radius is not the source's float32 0.001 (port_shapes scales it), and D words over more than one decl slot (per-decl
+// words: the chain spans several decls of the neck object; the check is slots.size() > 1, turned round after the real
+// data, ledger line 141). No game value is pinned here: oracle_040 is the reference.
 static void TestEarWobbleSphereReal() {
   const char* group = "ear_wobble_sphere_real";
   OracleEnv env;
   if (!OracleEnvOrSkip(group, &env, false)) return;
   const char* o40 = Env("DOA4_SUITCONV_ORACLE040_DIR");
   if (!o40) return SkipGroup(group, "DOA4_SUITCONV_ORACLE040_DIR");
-  const SuitRecipe* sr = nullptr;
-  for (const SuitRecipe& s : Suits())
-    if (std::string(s.design) == "vks_cs_a") sr = &s;
-  if (!sr || !OnlyAllows(*sr)) return;
+  const SuitRecipe* sr = OneSuitOrSkip(group, "vks_cs_a");
+  if (!sr) return;
   Group(group);
   const auto s40 = LoadSums(o40, kOracle040Sums, 117);
   InputSet* set = OpenSet(env);
@@ -3684,10 +3711,8 @@ static void TestHairRefusalConvert() {
   const char* group = "hair_refusal_convert";
   OracleEnv env;
   if (!OracleEnvOrSkip(group, &env, false)) return;
-  const SuitRecipe* src = nullptr;
-  for (const SuitRecipe& s : Suits())
-    if (std::string(s.design) == "vle_cs_c" && OnlyAllows(s)) src = &s;
-  if (!src) return;  // DOA4_SUITCONV_ONLY leaves vle_cs_c out: nothing to judge (as the per-suit groups skip a suit)
+  const SuitRecipe* src = OneSuitOrSkip(group, "vle_cs_c");
+  if (!src) return;
   Group(group);
   InputSet* set = OpenSet(env);
   if (!set) return;
@@ -3710,7 +3735,7 @@ static void TestHairRefusalConvert() {
   CKF(hits > 0 && !xb && fb.stage == "spares" && fb.what == "AssertionError: hair port: the DOAX2 head has no MULTI_CLOTH",
       "broken MULTI_CLOTH (%zu hits): %s, stage '%s', what '%s'", hits, xb ? "converted" : "failed", fb.stage.c_str(),
       fb.what.c_str());
-  CKF(!xn && fn.stage == "spares" && fn.what.find("input missing: the hair shapes' DOAX2 head .cat") != std::string::npos,
+  CKF(!xn && fn.stage == "spares" && fn.what == "input missing: hair shapes DOAX2 head .cat",
       "missing input: %s, stage '%s', what '%s'", xn ? "converted" : "failed", fn.stage.c_str(), fn.what.c_str());
   const auto m1 = ConvertSuit(*src, *girl, in, Level::kM1, nullptr, nullptr, &fm);
   const auto m1n = ConvertSuit(*src, *girl, none, Level::kM1, nullptr, nullptr, &fm0);
@@ -3740,13 +3765,9 @@ static void TestE1GateByTable() {
   const char* group = "e1_gate_by_table";
   OracleEnv env;
   if (!OracleEnvOrSkip(group, &env, false)) return;
-  const SuitRecipe* src = nullptr;
-  for (const SuitRecipe& s : Suits())
-    if (std::string(s.design) == "vco_sk_c") src = &s;
-  if (src && !OnlyAllows(*src)) return;  // DOA4_SUITCONV_ONLY without vco_sk_c: not run (diagnosis lists)
-  Group(group);
-  CKF(src != nullptr, "no recipe vco_sk_c");
+  const SuitRecipe* src = OneSuitOrSkip(group, "vco_sk_c");  // filtered out: a SKIPPED line; missing: FAIL
   if (!src) return;
+  Group(group);
   InputSet* set = OpenSet(env);
   if (!set) return;
   const GirlRecipe* girl = FindGirl(src->girl);
