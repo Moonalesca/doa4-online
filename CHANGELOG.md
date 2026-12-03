@@ -12,6 +12,9 @@
   available online in a future update. Windows only for now. Built on the DOA2U model editor and import tool by
   cambion0685 (Discord), used with their permission: thank you, this is what made the DOA2U costumes in DOA4 possible
   (THIRD_PARTY_NOTICES.md).
+- **58 DOAX2 swimsuits (24 new).** The DOAX2 swimsuit import now builds 58 swimsuits. It writes about 535 MB into
+  your saves folder and needs about 600 MB free there while it works. If you imported the 34 swimsuits of an earlier
+  version, use **Import again...** (Esc menu, **Extras** tab) to get the new ones.
 - **RecompLauncher can install the game.** The download is now `DOA4-<tag>-Windows-x64.zip` and carries a
   `recomplauncher.json`, so [RecompLauncher](https://github.com/elripalda/RecompLauncher) can set the game up from
   your own copy and back up its saves (issue #27).
