@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"d4ro/internal/limits"
 	"d4ro/internal/rooms"
 	"d4ro/internal/store"
 	"d4ro/internal/wire"
@@ -1303,5 +1304,193 @@ func TestTimerPanicIsContained(t *testing.T) {
 	se.advance(14 * time.Second) // the room is 15 s without a heartbeat
 	if g, err := wire.UnmarshalRoomGone(c.expect(wire.TypeRoomGone).Body); err != nil || g.Sid != sidA {
 		t.Fatalf("expiry after the panicked tick: %+v %v", g, err)
+	}
+}
+
+// ---- the new-player throttle (Task 4) ---------------------------------------------
+
+// signupEnv is a serve env with the given signup limits and room for 64
+// connections per address (until Task 5 the default is 4 and the 5th is closed
+// silently; a released connection races the next dial).
+func signupEnv(t *testing.T, l limits.SignupLimits) *senv {
+	return newServeEnv(t, func(c *ServeConfig) {
+		c.Tcp.ConnsPerAddr = 64
+		c.Signups = l
+	})
+}
+
+// signInRefused runs a sign-in that must be refused and returns the REFUSE
+// (read with seq 2, then the close). remote nil: 127.0.0.1 with a new port.
+func (se *senv) signInRefused(name string, seed byte, remote net.Addr) wire.Refuse {
+	se.t.Helper()
+	var conn net.Conn
+	if remote != nil {
+		conn, _ = se.dialFrom(name, remote)
+	} else {
+		conn, _ = se.dial(name)
+	}
+	c := newClient(se.t, conn, seed)
+	c.sendHello(1, buildServed)
+	c.readChallenge(se.srvPub)
+	c.sendSignin(signinOpt{name: name})
+	return c.readRefuse(2)
+}
+
+// wantNewPlayersRefusal asserts a REFUSE is code 3 with TextNewPlayers.
+func wantNewPlayersRefusal(t *testing.T, what string, r wire.Refuse) {
+	t.Helper()
+	if r.Code != 3 || r.Text != TextNewPlayers {
+		t.Errorf("%s: REFUSE (%d, %q), want (3, %q)", what, r.Code, r.Text, TextNewPlayers)
+	}
+}
+
+// wantSignupCounts asserts the two refusal counters.
+func wantSignupCounts(t *testing.T, se *senv, addr, total int) {
+	t.Helper()
+	if a, tt := se.log.get("signup_refused_addr"), se.log.get("signup_refused_total"); a != addr || tt != total {
+		t.Errorf("signup_refused_addr %d, signup_refused_total %d; want %d, %d", a, tt, addr, total)
+	}
+}
+
+func ipFrom(b byte) net.Addr { return &net.TCPAddr{IP: net.IPv4(10, 0, 0, b), Port: 40001} }
+
+// Three new keys from one address (each from a new port: the bucket is the
+// IP's, SL-T4d), the fourth refused; a returning key from that address is welcome.
+func TestSignupThrottlePerAddr(t *testing.T) {
+	se := signupEnv(t, limits.SignupLimits{PerAddrBurst: 3, PerAddrPerH: 6, Burst: 1000, PerH: 1000})
+	first := se.signIn("KASUMI", 0x10, signOpt{})
+	se.signIn("HAYATE", 0x20, signOpt{})
+	se.signIn("AYANE", 0x30, signOpt{})
+	wantNewPlayersRefusal(t, "fourth new key", se.signInRefused("RYU", 0x40, nil))
+	wantSignupCounts(t, se, 1, 0)
+	se.signIn("KASUMI", 0x11, signOpt{player: first.player})
+	wantSignupCounts(t, se, 1, 0)
+}
+
+// A known key takes no token: with both buckets empty it signs in again and
+// again; a new key is then refused by its address's bucket.
+func TestSignupKnownKeyNeverThrottled(t *testing.T) {
+	se := signupEnv(t, limits.SignupLimits{PerAddrBurst: 1, PerAddrPerH: 6, Burst: 1, PerH: 1000})
+	k := se.signIn("KASUMI", 0x10, signOpt{})
+	for i := 0; i < 3; i++ {
+		se.signIn("KASUMI", byte(0x11+i), signOpt{player: k.player})
+	}
+	wantSignupCounts(t, se, 0, 0)
+	wantNewPlayersRefusal(t, "new key", se.signInRefused("HAYATE", 0x20, nil))
+	wantSignupCounts(t, se, 1, 0)
+}
+
+// The server-wide bucket: two new keys from two addresses, the third
+// address's new key refused by the total.
+func TestSignupThrottleTotal(t *testing.T) {
+	se := signupEnv(t, limits.SignupLimits{PerAddrBurst: 5, PerAddrPerH: 6, Burst: 2, PerH: 1000})
+	se.signIn("KASUMI", 0x10, signOpt{remote: ipFrom(1)})
+	se.signIn("HAYATE", 0x20, signOpt{remote: ipFrom(2)})
+	wantNewPlayersRefusal(t, "new key from c", se.signInRefused("AYANE", 0x30, ipFrom(3)))
+	wantSignupCounts(t, se, 0, 1)
+}
+
+// A refusal by the total spends nothing of the address's bucket: after it, b
+// still has 5 sign-ups (each step 3.7 s: 1.03 total tokens, 0.006 of b's).
+func TestSignupRefusalSpendsNothing(t *testing.T) {
+	se := signupEnv(t, limits.SignupLimits{PerAddrBurst: 5, PerAddrPerH: 6, Burst: 1, PerH: 1000})
+	se.signIn("KASUMI", 0x10, signOpt{remote: ipFrom(1)})
+	wantNewPlayersRefusal(t, "b while the total is empty", se.signInRefused("HAYATE", 0x20, ipFrom(2)))
+	wantSignupCounts(t, se, 0, 1)
+	names := []string{"AYANE", "RYU", "LEI", "TINA", "ZACK"}
+	for i, n := range names {
+		se.advance(3700 * time.Millisecond)
+		se.signIn(n, byte(0x30+0x10*i), signOpt{remote: ipFrom(2)})
+	}
+	se.advance(3700 * time.Millisecond)
+	wantNewPlayersRefusal(t, "b's 6th new key", se.signInRefused("BASS", 0xA0, ipFrom(2)))
+	wantSignupCounts(t, se, 1, 1)
+}
+
+// Zero Signups take the defaults (5 per address, 6 an hour): five new keys,
+// the 6th refused; 590 s later (0.983 token) refused again; at 601 s
+// (1.0017) welcome.
+func TestSignupDefaults(t *testing.T) {
+	se := signupEnv(t, limits.SignupLimits{})
+	for i, n := range []string{"KASUMI", "HAYATE", "AYANE", "RYU", "LEI"} {
+		se.signIn(n, byte(0x10+0x10*i), signOpt{})
+	}
+	wantNewPlayersRefusal(t, "6th new key", se.signInRefused("TINA", 0x60, nil))
+	wantSignupCounts(t, se, 1, 0)
+	se.advance(590 * time.Second)
+	wantNewPlayersRefusal(t, "7th new key at 590 s", se.signInRefused("ZACK", 0x70, nil))
+	wantSignupCounts(t, se, 2, 0)
+	se.advance(11 * time.Second)
+	se.signIn("BASS", 0x80, signOpt{})
+	wantSignupCounts(t, se, 2, 0)
+}
+
+// Server.Sweep drops an address entry unused for the refill time
+// (1 / (6/3600) = 600 s): kept at 599 s, gone at 601 s.
+func TestServerSweep(t *testing.T) {
+	se := signupEnv(t, limits.SignupLimits{PerAddrBurst: 1, PerAddrPerH: 6, Burst: 1000, PerH: 1000})
+	se.signIn("KASUMI", 0x10, signOpt{remote: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 40001}})
+	if n := se.srv.signups.Addrs(); n != 1 {
+		t.Fatalf("Addrs after the sign-in = %d, want 1", n)
+	}
+	se.advance(599 * time.Second)
+	se.srv.Sweep()
+	if n := se.srv.signups.Addrs(); n != 1 {
+		t.Fatalf("Addrs at 599 s = %d, want 1", n)
+	}
+	se.advance(2 * time.Second)
+	se.srv.Sweep()
+	if n := se.srv.signups.Addrs(); n != 0 {
+		t.Fatalf("Addrs at 601 s = %d, want 0", n)
+	}
+}
+
+// NewServer refuses signup limits that signupLimits refuses (SL-T4f).
+func TestNewServerRefusesBadSignups(t *testing.T) {
+	e := newEnv(t)
+	srv, err := NewServer(ServeConfig{Handshake: e.cfg, Store: e.st, Signups: limits.SignupLimits{PerH: 0.5}})
+	if srv != nil {
+		srv.Close()
+	}
+	if srv != nil || !errors.Is(err, ErrConfig) {
+		t.Fatalf("NewServer with PerH 0.5 = (%v, %v), want (nil, ErrConfig)", srv, err)
+	}
+}
+
+// signupLimits: a zero field takes its default; a negative or fractional
+// (0 < v < 1) field is a config error; 1 is the smallest value kept.
+func TestSignupLimitsDefaults(t *testing.T) {
+	type L = limits.SignupLimits
+	for _, tc := range []struct {
+		name string
+		in   L
+		want L
+		bad  bool
+	}{
+		{"zero", L{}, L{PerAddrBurst: 5, PerAddrPerH: 6, Burst: 1000, PerH: 1000}, false},
+		{"kept", L{PerAddrBurst: 2, PerAddrPerH: 3, Burst: 4, PerH: 7}, L{PerAddrBurst: 2, PerAddrPerH: 3, Burst: 4, PerH: 7}, false},
+		{"PerAddrBurst -1", L{PerAddrBurst: -1}, L{}, true},
+		{"PerAddrPerH -1", L{PerAddrPerH: -1}, L{}, true},
+		{"Burst -1", L{Burst: -1}, L{}, true},
+		{"PerH -1", L{PerH: -1}, L{}, true},
+		{"PerAddrBurst 0.5", L{PerAddrBurst: 0.5}, L{}, true},
+		{"PerAddrPerH 0.5", L{PerAddrPerH: 0.5}, L{}, true},
+		{"Burst 0.5", L{Burst: 0.5}, L{}, true},
+		{"PerH 0.5", L{PerH: 0.5}, L{}, true},
+		{"PerAddrBurst 1", L{PerAddrBurst: 1}, L{PerAddrBurst: 1, PerAddrPerH: 6, Burst: 1000, PerH: 1000}, false},
+		{"PerAddrPerH 1", L{PerAddrPerH: 1}, L{PerAddrBurst: 5, PerAddrPerH: 1, Burst: 1000, PerH: 1000}, false},
+		{"Burst 1", L{Burst: 1}, L{PerAddrBurst: 5, PerAddrPerH: 6, Burst: 1, PerH: 1000}, false},
+		{"PerH 1", L{PerH: 1}, L{PerAddrBurst: 5, PerAddrPerH: 6, Burst: 1000, PerH: 1}, false},
+	} {
+		got, err := signupLimits(tc.in)
+		if tc.bad {
+			if !errors.Is(err, ErrConfig) {
+				t.Errorf("%s: err %v, want ErrConfig", tc.name, err)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("%s: (%+v, %v), want (%+v, nil)", tc.name, got, err, tc.want)
+		}
 	}
 }

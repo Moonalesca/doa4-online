@@ -59,6 +59,13 @@ const (
 	DefaultJoinerGrace  = 30 * time.Second // ledger R25
 	DefaultExpireEvery  = time.Second      // how often the room table's Expire runs
 
+	// The new-player throttle (design 5.1): a bucket per address and one for
+	// the server, each with a burst and a refill an hour.
+	DefaultNewPlayersPerAddrBurst = 5.0
+	DefaultNewPlayersPerAddrPerH  = 6.0
+	DefaultNewPlayersBurst        = 1000.0
+	DefaultNewPlayersPerH         = 1000.0
+
 	// outQueue bounds the frames waiting for one connection's writer; a
 	// connection whose queue is full is not reading and is closed.
 	outQueue = 256
@@ -130,6 +137,9 @@ type ServeConfig struct {
 	Store     *store.Store
 	Rooms     rooms.Config // Notify must be nil: the server sets it
 	Tcp       TcpLimits
+	// Signups is the new-player throttle; a zero field takes its default
+	// (5 per address, 6 an hour; 1000 server-wide, 1000 an hour).
+	Signups limits.SignupLimits
 	// DebugDelay holds every ROOM_LIST and ROOM_CREATED reply this long
 	// (setting debug_delay_ms; plan Task 18). Above 0 it needs a DataDir with
 	// a path element named np_runs (CheckDebugDelay).
@@ -162,14 +172,15 @@ func CheckDebugDelay(delay time.Duration, dataDir string) error {
 
 // Server is the request side.
 type Server struct {
-	cfg   ServeConfig
-	lim   TcpLimits
-	now   func() time.Time
-	after func(d time.Duration, f func()) (stop func() bool)
-	log   Logger
-	st    *store.Store
-	rooms *rooms.Table
-	ep    atomic.Pointer[func(uint32) (netip.AddrPort, bool)]
+	cfg     ServeConfig
+	lim     TcpLimits
+	now     func() time.Time
+	after   func(d time.Duration, f func()) (stop func() bool)
+	log     Logger
+	st      *store.Store
+	rooms   *rooms.Table
+	signups *limits.Signups // the new-player throttle (in memory: a restart refills it)
+	ep      atomic.Pointer[func(uint32) (netip.AddrPort, bool)]
 
 	tmu     sync.RWMutex
 	tickets map[uint32][16]byte // number -> the current session's udp_ticket
@@ -234,6 +245,10 @@ func NewServer(cfg ServeConfig) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	sl, err := signupLimits(cfg.Signups)
+	if err != nil {
+		return nil, err
+	}
 	s := &Server{
 		cfg:     cfg,
 		lim:     lim,
@@ -253,6 +268,7 @@ func NewServer(cfg ServeConfig) (*Server, error) {
 	}
 	// The sign-in's timers (and the write stall watch) also run guarded.
 	s.cfg.Handshake.AfterFunc = func(d time.Duration, f func()) func() bool { return s.afterSafe(d, "timer", f, nil) }
+	s.signups = limits.NewSignups(sl, s.now)
 	rc := cfg.Rooms
 	rc.Notify = s.onSnapshot
 	s.rooms = rooms.New(rc, s.now)
@@ -296,6 +312,33 @@ func (s *Server) dropPlayer(n uint32) {
 	s.log.Count("player_drops", 1)
 	s.rooms.DropPlayer(n)
 }
+
+// signupLimits gives each zero field of l its default and refuses a field
+// below 1 otherwise (limits.NewSignups needs every field >= 1; ruling SL-T4f).
+func signupLimits(l limits.SignupLimits) (limits.SignupLimits, error) {
+	for _, f := range []struct {
+		v    *float64
+		def  float64
+		name string
+	}{
+		{&l.PerAddrBurst, DefaultNewPlayersPerAddrBurst, "new players per address burst"},
+		{&l.PerAddrPerH, DefaultNewPlayersPerAddrPerH, "new players per address an hour"},
+		{&l.Burst, DefaultNewPlayersBurst, "new players burst"},
+		{&l.PerH, DefaultNewPlayersPerH, "new players an hour"},
+	} {
+		if *f.v == 0 {
+			*f.v = f.def
+		}
+		if !(*f.v >= 1) {
+			return l, fmt.Errorf("%w: %s is %v, must be 0 (the default) or at least 1", ErrConfig, f.name, *f.v)
+		}
+	}
+	return l, nil
+}
+
+// Sweep drops the new-player throttle's address entries that have refilled
+// (the app's counter tick calls it).
+func (s *Server) Sweep() { s.signups.Sweep() }
 
 // Rooms returns the room table (the UDP side's SameRoom).
 func (s *Server) Rooms() *rooms.Table { return s.rooms }
@@ -441,7 +484,18 @@ func (s *Server) run(c *conn) {
 			s.log.Error("connection", fmt.Errorf("panic: %v", r))
 		}
 	}()
-	sess, err := Handshake(c.nc, s.cfg.Handshake, s.st)
+	// A new player takes a signup token of its address (c.addr: the IP, the
+	// key the connection cap uses; never IP:port, ruling SL-T4d) and of the
+	// server. The counter names the cause, never the address.
+	hc := s.cfg.Handshake
+	hc.AdmitNew = func() bool {
+		cause := s.signups.Take(c.addr)
+		if cause != "" {
+			s.log.Count("signup_refused_"+cause, 1)
+		}
+		return cause == ""
+	}
+	sess, err := Handshake(c.nc, hc, s.st)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrRefused):
@@ -971,7 +1025,9 @@ func (s *Server) okBody(err error) bool {
 }
 
 // roomEntrySize is a ROOM_LIST entry's size on the wire.
-func roomEntrySize(l rooms.Listing) int { return 8 + 4 + 1 + 1 + 2 + 1 + 2 + len(l.Record) + 2 + len(l.Qos) }
+func roomEntrySize(l rooms.Listing) int {
+	return 8 + 4 + 1 + 1 + 2 + 1 + 2 + len(l.Record) + 2 + len(l.Qos)
+}
 
 // roomList builds ROOM_LIST: host_rtt_ms is the host's latest RTT_REPORT (0
 // when none; ledger R21), and the list is cut at the last room that fits one

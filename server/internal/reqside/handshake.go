@@ -37,9 +37,18 @@ const (
 const (
 	DefaultUnknownBuildText = "This version of DOA4 Online is not served here. Update the game."
 	textName                = "The server refused this name. Pick another name."
-	textFull                = "The server is full."
 	textProof               = "The sign-in proof did not check out."
 	textProto               = "This version of DOA4 Online is too old or too new for this server."
+)
+
+// The approved refusal texts (design 5.4, 5.4b, 5.5; same rule). TextFull and
+// TextNewPlayers go with REFUSE code 3 here; TextAddr and TextSigningIn are the
+// serve loop's answers to a connection over its limits.
+const (
+	TextFull       = "The server is full right now. Try again later."
+	TextAddr       = "Too many players from your internet address are online. Try again later."
+	TextSigningIn  = "Too many players are signing in right now. Try again later."
+	TextNewPlayers = "Too many new players right now. Try again later."
 )
 
 var (
@@ -75,6 +84,13 @@ type Config struct {
 	AfterFunc func(d time.Duration, f func()) (stop func() bool)
 	Limit     time.Duration // the handshake's limit; 0 = HandshakeLimit (WIRE.md W4)
 	Rand      io.Reader     // nil = crypto/rand
+
+	// AdmitNew is asked once for a SIGNIN whose proof and name passed, whose
+	// key the store does not know (a new player) and for which the store has
+	// room; false refuses it with code 3 and TextNewPlayers, storing nothing.
+	// A returning player is never asked. nil admits every new player. The
+	// serve loop sets it to the signup throttle (Server.run).
+	AdmitNew func() bool
 }
 
 // realAfterFunc is the AfterFunc of the real clock.
@@ -366,6 +382,17 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 	if err := names.Check(si.Name); err != nil {
 		return nil, refuse(conn, 2, RefuseName, textName)
 	}
+	// A new player (design 5.1): first the store's room (ruling SL-T4a: a full
+	// store answers "full" and its retries spend no signup token), then
+	// admission. A returning player takes neither check.
+	if !st.Known(si.Pubkey) {
+		if st.Players() >= st.MaxPlayers() {
+			return nil, refuse(conn, 2, RefuseFull, TextFull)
+		}
+		if cfg.AdmitNew != nil && !cfg.AdmitNew() {
+			return nil, refuse(conn, 2, RefuseFull, TextNewPlayers)
+		}
+	}
 	// The ticket is drawn before the store is written, so after SignIn only
 	// the views read (a store closed meanwhile: ErrClosed, ledger R31) and the
 	// WELCOME write can fail.
@@ -374,8 +401,8 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 		return nil, err
 	}
 	p, err := st.SignIn(si.Pubkey, si.Name)
-	if errors.Is(err, store.ErrFull) {
-		return nil, refuse(conn, 2, RefuseFull, textFull)
+	if errors.Is(err, store.ErrFull) { // filled since the check above, or no number left
+		return nil, refuse(conn, 2, RefuseFull, TextFull)
 	}
 	if err != nil {
 		return nil, err
