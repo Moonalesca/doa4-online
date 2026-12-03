@@ -28,6 +28,25 @@ func NewBucket(rate, burst float64, now func() time.Time) *Bucket {
 func (b *Bucket) Take() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.refill()
+	if b.tokens >= 1 {
+		b.tokens--
+		return true
+	}
+	return false
+}
+
+// Peek refills as Take does and reports whether a token is there, spending none.
+func (b *Bucket) Peek() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.refill()
+	return b.tokens >= 1
+}
+
+// refill adds the tokens earned since the last time the bucket saw, capped at
+// burst. The caller holds mu.
+func (b *Bucket) refill() {
 	t := b.now()
 	if t.After(b.last) {
 		b.tokens += t.Sub(b.last).Seconds() * b.rate
@@ -36,9 +55,4 @@ func (b *Bucket) Take() bool {
 		}
 		b.last = t
 	}
-	if b.tokens >= 1 {
-		b.tokens--
-		return true
-	}
-	return false
 }
