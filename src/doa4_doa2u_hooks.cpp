@@ -16,10 +16,11 @@
 // tests/tools/test_doa2u_copies.py pins the statements of the patch's 14 wrappers only; tests/host/doa2u_runtime_host_test.cpp
 // drives them (cases hooks_inert_without_packages and hooks_route_to_runtime_with_package).
 //
-// Eight more REX_HOOK_RAW wrappers are not the patch's: the eye writer's exit (sub_8241D7F0, DOA2U phase 2 Task 9, after
+// Nine more REX_HOOK_RAW wrappers are not the patch's: the eye writer's exit (sub_8241D7F0, DOA2U phase 2 Task 9, after
 // the entry/exit wrappers, gated on doa2u::Active like them; tests/host/doa2u_runtime_host_test.cpp drives it), the two
 // neck draw-window wrappers right after it (sub_82354DB0 APPLY, sub_824F4878 RESTORE; DOA2U fix 4, gated on
-// doa2u::Active like the eye writer's; the host test's neck_* cases drive them), the
+// doa2u::Active like the eye writer's; the host test's neck_* cases drive them), the select box draw sub_8252B020 right
+// after those (DOA2U fix 5's portrait camera move, gated on doa2u::Active; the host test's portrait_* cases), the
 // per-model swap lock around sub_823391D0 (fix 2b flicker, gated on doa2u::Active; doa4_doa2u_swap_lock.h; the host
 // test's swap_lock_* cases drive it), and (Tasks 7 and 8) the select screen's decode for library format 2 outfits
 // (sub_82525200, sub_82525848) and the second list's resets (sub_825249A0, sub_82524D78), gated on
@@ -126,6 +127,22 @@ REX_HOOK_RAW(sub_824F4878) {
   if (!doa4::doa2u::Active()) return __imp__sub_824F4878(ctx, base);
   __imp__sub_824F4878(ctx, base);
   if (doa4::source_neck_restore_hook) doa4::source_neck_restore_hook(ctx, base);
+}
+
+// DOA4 Online's own (DOA2U fix 5, select-box portraits; ruling P9; not the patch's): the select box draw sub_8252B020
+// (called inside sub_824F4878, after APPLY and before RESTORE). BEFORE lowers the box camera of each panel whose DOA2U
+// face APPLY decided to raise this frame. The put-back and the re-copy of the last drawn panel's camera (sub_8231D750,
+// sub_8231DCD8) run inside the body, at the end of its panel loop (ruling P15): the bridge source_portrait_loop_end_hook,
+// called first by the ONE hook on sub_82733A90, which lives in src/doa4_alpha_select_hooks.cpp (Alpha-152's; coupling
+// named there too). AFTER, run by a scope guard when the wrapper exits normally, is the fallback: words still moved are
+// put back without the re-copy (`late_restore`). A throw out of the extern "C" body may skip the guard under /EHsc
+// (review N-2); the next BEFORE then puts the words back (`late_restore`). Every register is left as the body left it;
+// no lock is held across it.
+REX_HOOK_RAW(sub_8252B020) {
+  if (!doa4::doa2u::Active()) return __imp__sub_8252B020(ctx, base);
+  if (doa4::source_portrait_before_hook) doa4::source_portrait_before_hook(ctx, base);
+  doa4::SourcePortraitScope portrait_after{ctx, base};
+  __imp__sub_8252B020(ctx, base);
 }
 
 // ---- the mid-body copies ----------------------------------------------------------------------------------------
