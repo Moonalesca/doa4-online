@@ -12,7 +12,7 @@
 // Every refusal row asserts WHICH error (kMalformed vs kUnreadable vs kNone), and that the file's bytes are unchanged
 // and no temp file appeared. The malformed fixtures are each ONE change from a good file, and their bytes are never
 // what the writer writes (a rewrite would change them). Wrong versions excluded: SanitiseName cutting before folding
-// ("A" + 14 spaces + "B" -> "A"), folding before dropping ("a - - b" -> "a  b"), no trim after the cut
+// ("A" + 14 spaces + "B" -> "A"), folding before dropping ("a - - b" -> "a   b"), no trim after the cut
 // ("ABCDEFGHIJKLMN OP" -> 15 with a trailing space), a tab treated as a space ("a\tb" -> "a b"), cutting before
 // dropping ("-ABCDEFGHIJKLMNOP" keeps 15, not 14), upper-casing; ValidName refusing a digit first (= TypedName:
 // "9LIVES" would no longer save); a duplicated key read as "last wins" (both name lines are valid names); a number

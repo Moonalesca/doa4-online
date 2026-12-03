@@ -34,7 +34,9 @@
 // leaves the old file as it was; SaveIdentity then returns false. It refuses (false, nothing written) an Identity that
 // a load would not give back unchanged: a name that fails ValidName, a number neither 0 nor ValidNumber.
 //
-// The name rules (the Xbox 360 gamertag rule; server limits plan Task 9; the server's names.Check accepts the same):
+// The name rules (the Xbox 360 gamertag rule; server limits plan Task 9; the server's names.Check accepts the same
+// shape; the server's blocked list, matched against the folded name, is applied at sign-in and can still refuse a
+// ValidName):
 // - TypedName (what a player may type): 1 to 15 bytes, each A-Z, a-z, 0-9 or space; the first byte a letter; the last
 //   byte not a space; no two spaces in a row. Case is kept, never folded.
 // - ValidName (a stored name: SaveIdentity's check): the same, except that the first byte may also be a digit (never a

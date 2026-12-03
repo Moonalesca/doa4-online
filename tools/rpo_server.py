@@ -10,7 +10,8 @@ number from 1 without sign or leading zero, each key once) before anything else;
 <dir>/d4ro-server.exe unless --exe names one; makes <dir>/server.key with `d4ro-server keygen` when
 missing (public key in <dir>/server.pub); writes <dir>/d4ro.json (listen_tcp and listen_udp
 127.0.0.1:7400, data in <dir>/data, the --build ids served, debug_delay_ms passed through, and room_cap
-only when --room-cap is given: without it the server keeps its default of 2 members a room; then each --set KEY=N as an int, last, in the order given:
+only when --room-cap is given: without it the server keeps its default of 2 members a room; then each --set KEY=N
+as an int, last, in the order given:
 without --set no such key, so the server's own defaults); starts the
 server hidden (no window), its log in <dir>/server.log; records the PID it launched in <dir>/server.pid;
 waits for the server's first line and prints the addresses from it. It refuses a --run-dir inside this
@@ -169,8 +170,8 @@ def start(a):
                 "builds": [{"id": b, "refuse_text": ""} for b in a.build], "debug_delay_ms": a.debug_delay_ms}
     if room_cap is not None:  # (without --room-cap no key at all: the file is as before, and the server keeps its default)
         settings["room_cap"] = int(room_cap)
-    for key, value in sets:  # server limits Task 13: after every other key, in the order given (none: the file as before)
-        settings[key] = value
+    for name, value in sets:  # server limits Task 13: after every other key, in the order given (none: the file as before)
+        settings[name] = value
     cfg = os.path.join(run, "d4ro.json")
     with open(cfg, "w", encoding="utf-8") as f:
         json.dump(settings, f, indent=1)
@@ -243,7 +244,7 @@ def main():
     s.add_argument("--set", action="append", metavar="KEY=N",
                    help="a server limit written into d4ro.json as an int (repeatable; KEY one of " + ", ".join(SET_KEYS)
                         + "; N a whole number from 1; default: no key, so the server's own default)")
-    t =sub.add_parser("stop")
+    t = sub.add_parser("stop")
     t.add_argument("--run-dir", required=True)
     a = ap.parse_args()
     start(a) if a.cmd == "start" else stop(a)
