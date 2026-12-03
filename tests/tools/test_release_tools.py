@@ -876,10 +876,12 @@ def test_np_build_rpo_test_verbs(root):
           f"np_build.bat configure-rpo-release: passes no DOA4_RPO_RELEASE value: {rel}")
     check(bool(plain) and bool(rel) and rel[0][4:] == plain[0][4:],
           f"np_build.bat configure-rpo-release: the same other -D values as configure: {rel} vs {plain}")
-    # the DOA2U test-build options (fix 4 review I1): no preset sets them, so every configure verb clears a cached ON
-    check(all(bool(c) and all(w in c[0] for w in ("-DDOA4_DOA2U_TEST_NP=OFF", "-DDOA4_DOA2U_EYE_COUNTERS=OFF"))
+    # the DOA2U test-build options (fix 4 review I1; fix 5's DOA4_DOA2U_PORTRAIT_TEST): no preset sets them, so every
+    # configure verb clears a cached ON
+    check(all(bool(c) and all(w in c[0] for w in ("-DDOA4_DOA2U_TEST_NP=OFF", "-DDOA4_DOA2U_EYE_COUNTERS=OFF",
+                                                  "-DDOA4_DOA2U_PORTRAIT_TEST=OFF"))
               for c in (plain, test, rel)),
-          f"np_build.bat configure, configure-rpo-test, configure-rpo-release: both DOA2U test options OFF: {plain} {test} {rel}")
+          f"np_build.bat configure, configure-rpo-test, configure-rpo-release: all three DOA2U test options OFF: {plain} {test} {rel}")
     inh_r, out_ir = calls_of(21, "configure", {"NP_PRESET": REL_PRESET, "NP_FRESH": " --fresh", "NP_RPO_OFF": "",
                                                 "NP_VERB": "configure-rpo-release"})
     check(bool(inh_r) and inh_r[0][:4] == ["--preset", "win-amd64-release", "-DDOA4_RPO_TEST_BUILD=OFF", "-DDOA4_RPO_RELEASE=OFF"]

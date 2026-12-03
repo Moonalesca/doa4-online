@@ -29,7 +29,8 @@ rem does not set: the shared one passes -DDOA4_RPO_TEST_BUILD=OFF -DDOA4_RPO_REL
 rem -DDOA4_RPO_RELEASE=OFF, the release one -DDOA4_RPO_TEST_BUILD=OFF (never a value for its own option, which a -D
 rem would override). NP_PRESET, NP_FRESH and NP_RPO_OFF are set here from the verb only, never taken from the caller's
 rem environment. Any other verb (none included) is refused before anything runs.
-rem Every configure also passes -DDOA4_DOA2U_TEST_NP=OFF -DDOA4_DOA2U_EYE_COUNTERS=OFF (DOA2U fix 4: no preset sets them
+rem Every configure also passes -DDOA4_DOA2U_TEST_NP=OFF -DDOA4_DOA2U_EYE_COUNTERS=OFF -DDOA4_DOA2U_PORTRAIT_TEST=OFF
+rem (DOA2U fix 4, and fix 5's portrait option: no preset sets them
 rem and nothing marks the exe, so a cached ON would reach every later build of the folder). A test build with one of
 rem them: cmake -D<option>=ON <build folder> after the configure.
 set "NP_PRESET=win-amd64-release"
@@ -96,7 +97,7 @@ findstr /b /l /c:"pgo: use " out\pgo_check.txt >nul && set "PGO_USE_LINE=1"
 if defined PGO_USE_LINE if not defined PGO_C echo pgo: use line read but no flag set
 if defined PGO_USE_LINE if not defined PGO_C exit /b 1
 :pgo_ready
-cmake --preset %NP_PRESET%%NP_FRESH%%NP_RPO_OFF% -DDOA4_DOA2U_TEST_NP=OFF -DDOA4_DOA2U_EYE_COUNTERS=OFF "-DREXSDK_DIR=%DOA4_SDK%" "-DCMAKE_C_FLAGS=-march=x86-64-v2%PGO_C%" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2%PGO_C%" "-DCMAKE_EXE_LINKER_FLAGS=" "-DCMAKE_SHARED_LINKER_FLAGS=%PGO_SHLINK%" "-DDOA4_RELEASE_CHANNEL=alpha"
+cmake --preset %NP_PRESET%%NP_FRESH%%NP_RPO_OFF% -DDOA4_DOA2U_TEST_NP=OFF -DDOA4_DOA2U_EYE_COUNTERS=OFF -DDOA4_DOA2U_PORTRAIT_TEST=OFF "-DREXSDK_DIR=%DOA4_SDK%" "-DCMAKE_C_FLAGS=-march=x86-64-v2%PGO_C%" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2%PGO_C%" "-DCMAKE_EXE_LINKER_FLAGS=" "-DCMAKE_SHARED_LINKER_FLAGS=%PGO_SHLINK%" "-DDOA4_RELEASE_CHANNEL=alpha"
 if errorlevel 1 exit /b 1
 exit /b 0
 :build
