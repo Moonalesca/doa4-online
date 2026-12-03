@@ -335,6 +335,34 @@ static void Pure(const fs::path& root) {
     in.room_now = true;  // no start: no line
     CHECK(live::TabLineFor(in).empty());
   }
+  {  // server limits Task 14 (ruling SL-T14f): an offline start whose client then got a permanent REFUSE (codes 1, 2, 4,
+     // 5: rpo_client.h PermanentRefuseCode) shows that refusal's text; any other code keeps the start's report text
+    live::TabIn in;
+    in.start = Start::kOffline;
+    in.report_text = "R";
+    for (uint8_t code : {uint8_t(1), uint8_t(2), uint8_t(4), uint8_t(5)}) {
+      in.last_refuse = {code, "N"};
+      CHECK(live::TabLineFor(in) == std::string(live::kRefusedPrefix) + "N");
+    }
+    for (uint8_t code : {uint8_t(3), uint8_t(0), uint8_t(6), uint8_t(255)}) {
+      in.last_refuse = {code, "N"};
+      CHECK(live::TabLineFor(in) == "R");
+    }
+    in = {};
+    in.start = Start::kOnline;  // an online start: unchanged, up wins
+    in.link = Client::Link::kUp;
+    in.name = "KASUMI";
+    in.last_refuse = {2, "N"};
+    CHECK(live::TabLineFor(in) == "DOA ONLINE: signed in as KASUMI");
+    in = {};
+    in.start = Start::kOffline;
+    in.report_text = "R";
+    in.room_now = true;
+    in.last_refuse = {0, ""};  // unchanged: the room-now line
+    CHECK(live::TabLineFor(in) == live::kRoomNowText);
+    in.last_refuse = {2, "N"};  // the room-now line wins over a permanent refusal
+    CHECK(live::TabLineFor(in) == live::kRoomNowText);
+  }
   {  // server limits Task 12: RestartOfferShown, only an offline start with room_now
     live::TabIn in;
     in.start = Start::kOffline;
@@ -859,6 +887,49 @@ static void RoomNow(const fs::path& root) {
     const std::string file = ReadAll(idf);
     CHECK(file.find("\nnumber=66052\n") != std::string::npos);
     CHECK(file.find("\nname=" + live::PendingName() + "\n") != std::string::npos);
+    live::ResetForTest();
+  }
+  {  // RoomNowPermanentRefuse (server limits Task 14, ruling SL-T14f): the retry of a code-3 start gets a permanent
+     // REFUSE (code 2) with another text: the retry stops for good and the tab shows that refusal, not "try again later"
+    Lines log;
+    const fs::path ud = root / "ud_rn5";
+    FakeServer::Options o;
+    o.number = 0x010204;
+    o.refuse_text = "R-text";
+    FakeServer fake(o);
+    fake.set_refuse_first(1000000, 3);
+    CHECK(fake.Start());
+    live::SetReconnectForTest(fast);
+    const StartReport r = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink());
+    CHECK(r == (StartReport{Start::kOffline, std::string(live::kRefusedPrefix) + "R-text"}));
+    CHECK(live::TabLine() == std::string(live::kRefusedPrefix) + "R-text");
+    CHECK(WaitUntil([&] { return fake.connections() >= 3; }, 2000));  // the retry runs
+    // in this order: a retry in between sees code 3 with the new text, which is not permanent
+    fake.set_refuse_text("N-text");
+    fake.set_refuse_later_code(2);
+    fake.set_refuse_first(0, 0);
+    CHECK(WaitUntil([&] { return live::ProcessClient() && live::ProcessClient()->last_refuse().code == 2; }, 2000));
+    CHECK(WaitUntil([&] { return !live::ProcessClient()->ThreadRunning(); }, 2000));  // the retry stopped for good
+    CHECK(live::TabLine() == std::string(live::kRefusedPrefix) + "N-text");
+    CHECK(!live::RestartOffer());
+    CHECK(!live::ProcessClient()->room_now());
+    live::ResetForTest();
+  }
+  {  // RoomNowFirstPermanent (ruling SL-T14f): a first sign-in refused with code 2 starts no retry, and the tab shows
+     // the same text as before the ruling (the start's report text and the client's refusal are the same)
+    Lines log;
+    const fs::path ud = root / "ud_rn6";
+    FakeServer::Options o;
+    o.refuse_signin_code = 2;
+    o.refuse_text = "NAME TAKEN";
+    FakeServer fake(o);
+    CHECK(fake.Start());
+    live::SetReconnectForTest(fast);
+    const StartReport r = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink());
+    CHECK(r == (StartReport{Start::kOffline, "DOA ONLINE is offline: NAME TAKEN"}));
+    CHECK(live::ProcessClient() && live::ProcessClient()->last_refuse().code == 2);  // the new line's case holds too
+    CHECK(live::TabLine() == "DOA ONLINE is offline: NAME TAKEN");
+    CHECK(!live::RestartOffer());
     live::ResetForTest();
   }
   live::SetReconnectForTest(std::nullopt);  // ResetForTest does not reset it

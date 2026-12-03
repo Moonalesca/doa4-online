@@ -241,6 +241,7 @@ std::optional<std::string> NameFor(uint32_t user, std::optional<Start> start, co
 std::string TabLineFor(const TabIn& in) {
   if (!in.start) return {};
   if (RestartOfferShown(in)) return kRoomNowText;  // server limits Task 12 (design 5.4b)
+  if (*in.start == Start::kOffline && PermanentRefuseCode(in.last_refuse.code)) return kRefusedPrefix + in.last_refuse.text;
   if (*in.start != Start::kOnline) return in.report_text;
   if (in.link == Client::Link::kUp) {
     return "DOA ONLINE: signed in as " + in.name;  // REL-U5: the user's words (in.number is not drawn)

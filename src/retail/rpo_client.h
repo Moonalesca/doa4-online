@@ -138,6 +138,9 @@ struct Refusal {  // the latest REFUSE (code 0 and an empty text = none)
   std::string text;  // sanitised
 };
 
+// The REFUSE codes that stop the client's retrying (1 build, 2 name, 4 proof, 5 proto).
+bool PermanentRefuseCode(uint8_t rc);
+
 struct SignIn {
   enum class Result { kOk, kNoAnswer, kRefused, kBadServer } result = Result::kNoAnswer;
   uint8_t refuse_code = 0;

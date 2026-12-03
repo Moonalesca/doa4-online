@@ -282,12 +282,12 @@ const char* ResultName(SignIn::Result r) {
   return "?";
 }
 
+}  // namespace
+
 // R71/R74: a permanent REFUSE code (1 build, 2 name, 4 proof, 5 proto) stops the retrying (a re-sign-in, and the
 // room-now retry of server limits Task 11); any other code (3 full, 0, 6-255: not known to be permanent) is a failed
 // attempt and the schedule goes on.
 bool PermanentRefuseCode(uint8_t rc) { return rc == 1 || rc == 2 || rc == 4 || rc == 5; }
-
-}  // namespace
 
 std::string SanitiseRefuseText(std::string_view text) {
   std::string out(text.substr(0, std::min(text.size(), wire::kMaxRefuseText)));

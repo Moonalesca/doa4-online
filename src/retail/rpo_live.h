@@ -144,7 +144,9 @@ std::optional<std::string> NameFor(uint32_t user, std::optional<Start> start, co
 // which stay (release plan Task 3, DV3; inside a DOA ONLINE room the lobby refuses Host, Join and Start). Empty: no
 // line (no start: the tab as before). A refused or offline start: its report text, for the whole process, except an
 // offline start whose client got a room-now WELCOME (rpo_client.h room_now()): kRoomNowText, for the rest of the
-// process (server limits Task 12). An online
+// process (server limits Task 12); and except an offline start whose client holds a permanent REFUSE
+// (PermanentRefuseCode(last_refuse().code), e.g. the room-now retry refused for good): kRefusedPrefix + its text
+// (server limits Task 14, ruling SL-T14f; the room-now line wins). An online
 // start: while link() is kUp "DOA ONLINE: signed in as <name>" (REL-U5, the user's words; TabIn::number is not drawn);
 // while it is kDown with last_refuse().code != 0 (a
 // permanent REFUSE on a re-sign-in stopped the client) kRefusedPrefix + its text; while it is kReplaced kReplacedText

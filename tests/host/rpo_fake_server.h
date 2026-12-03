@@ -205,6 +205,10 @@ class FakeServer {
     o_.refuse_first = n;
     o_.refuse_first_code = code;
   }
+  void set_refuse_text(std::string t) {  // server limits Task 14 (additive): read at each new connection's HELLO copy
+    std::lock_guard<std::mutex> l(mu_);
+    o_.refuse_text = std::move(t);
+  }
 
   // ---- Task 14 (additive, PR-G3): room scripting, any thread. Only the default answer path (no handler set) reads
   // it, and with nothing scripted that path is DefaultReply as before. The statuses a test scripts are the Go server's:
