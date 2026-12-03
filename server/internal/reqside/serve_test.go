@@ -1145,6 +1145,60 @@ func TestRoomRefusalCounters(t *testing.T) {
 	refuseJoin(e, sidD, rooms.StatusFull, "full")
 }
 
+// Design 5.3 (Task 6): the rooms table's default is 4 rooms per address, and
+// newServeEnv leaves Rooms.MaxPerAddr unset, so the default binds here. Five
+// players signed in from one address each send ROOM_CREATE with their own sid:
+// four get status 0, the fifth status 2, counted once as
+// room_create_refused_per_addr; every other room refusal counter stays 0 (the
+// set compared as TestRoomRefusalCounters does). Signups PerAddrBurst 10: five
+// new keys from one address would sit exactly on the default burst of 5.
+func TestFifthRoomFromOneAddress(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) { c.Signups.PerAddrBurst = 10 })
+	names := []string{
+		"room_create_refused_in_room", "room_create_refused_total", "room_create_refused_per_addr",
+		"room_create_refused_sid", "room_create_refused_token", "room_create_refused_draw",
+		"room_join_refused_in_room", "room_join_refused_build", "room_join_refused_no_room", "room_join_refused_full",
+	}
+	want := map[string]int{}
+	for _, n := range names {
+		want[n] = 0
+	}
+	check := func(step string) {
+		t.Helper()
+		for _, n := range names {
+			if got := se.log.get(n); got != want[n] {
+				t.Fatalf("%s: %s = %d, want %d", step, n, got, want[n])
+			}
+		}
+		se.log.mu.Lock()
+		defer se.log.mu.Unlock()
+		for k := range se.log.counts {
+			if strings.HasPrefix(k, "room_") && strings.Contains(k, "_refused_") {
+				if _, known := want[k]; !known {
+					t.Fatalf("%s: unexpected counter %s = %d", step, k, se.log.counts[k])
+				}
+			}
+		}
+	}
+	var cs []*sclient
+	for i, n := range []string{"KASUMI", "HAYATE", "AYANE", "RYU", "LEI"} {
+		cs = append(cs, se.signIn(n, byte(0x10+0x10*i), signOpt{remote: ipFrom(9)}))
+	}
+	check("signed in")
+	for i, c := range cs[:4] {
+		c.create([8]byte{'S', 'I', 'D', byte('1' + i)}) // requires status 0
+	}
+	check("four rooms made")
+	fifth := cs[4]
+	seq := fifth.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: [8]byte{'S', 'I', 'D', '5'}, PublicSlots: 2, Record: []byte("rec"), Qos: []byte("qos")}.Marshal())
+	rc, err := wire.UnmarshalRoomCreated(fifth.expect(wire.TypeRoomCreated).Body)
+	if err != nil || rc.Req != seq || rc.Status != 2 {
+		t.Fatalf("fifth create from one address: ROOM_CREATED %+v %v, want req %d status 2", rc, err, seq)
+	}
+	want["room_create_refused_per_addr"] = 1
+	check("fifth refused")
+}
+
 // R25 with both orders forced (R56 M2): a REPLACED joiner leaves its room
 // exactly once, whether the older session's end is handled before the newer
 // session's register (ended drops it) or after (register drops it).

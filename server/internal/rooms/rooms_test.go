@@ -436,7 +436,7 @@ func TestVerdict(t *testing.T) {
 }
 
 func TestLimitPerAddress(t *testing.T) {
-	f := newFixture(t, Config{})
+	f := newFixture(t, Config{MaxPerAddr: 2}) // the mechanism; the default is TestDefaultMaxPerAddrIsFour's
 	for n := uint32(1); n <= 2; n++ {
 		if _, st := f.tab.Create(mem(n, "b"), "same", sidOf(byte(n)), 1, 1, nil, nil, nil); st != 0 {
 			t.Fatalf("Create %d from one address: status %d, want 0", n, st)
@@ -463,6 +463,26 @@ func TestLimitPerAddress(t *testing.T) {
 	}
 	if _, st := g.tab.Create(mem(4, "b"), "same", sidOf(4), 1, 1, nil, nil, nil); st != 2 {
 		t.Fatalf("MaxPerAddr 3: fourth Create: status %d, want 2", st)
+	}
+}
+
+// Design 5.3: max_rooms_per_addr defaults to 4. A zero Config (the default,
+// as production gets it when the setting is unset): rooms 1-4 from one
+// address are made, the 5th is refused with status 2 and cause "per_addr"
+// (literals, not the constants), and the same table still takes a room from
+// another address (the refusal is per address, not a total).
+func TestDefaultMaxPerAddrIsFour(t *testing.T) {
+	f := newFixture(t, Config{})
+	for n := uint32(1); n <= 4; n++ {
+		if _, st, why := f.tab.CreateWhy(mem(n, "b"), "same", sidOf(byte(n)), 1, 1, nil, nil, nil); st != 0 || why != "" {
+			t.Fatalf("default: Create %d from one address: status %d cause %q, want 0 and no cause", n, st, why)
+		}
+	}
+	if _, st, why := f.tab.CreateWhy(mem(5, "b"), "same", sidOf(5), 1, 1, nil, nil, nil); st != 2 || why != "per_addr" {
+		t.Fatalf("default: fifth Create from one address: status %d cause %q, want 2 and \"per_addr\"", st, why)
+	}
+	if _, st, why := f.tab.CreateWhy(mem(5, "b"), "other", sidOf(5), 1, 1, nil, nil, nil); st != 0 || why != "" {
+		t.Fatalf("default: Create from another address after the refusal: status %d cause %q, want 0", st, why)
 	}
 }
 
@@ -693,8 +713,8 @@ func TestNotifyMayCallBackIntoTheTable(t *testing.T) {
 func TestDefaults(t *testing.T) {
 	tab := New(Config{}, newClock().now)
 	c := tab.Settings()
-	if c.Cap != 2 || c.MaxRooms != 64 || c.MaxPerAddr != 2 || c.Expiry != 15*time.Second {
-		t.Fatalf("defaults %+v, want cap 2, 64 rooms, 2 per address, 15 s", c)
+	if c.Cap != 2 || c.MaxRooms != 64 || c.MaxPerAddr != 4 || c.Expiry != 15*time.Second {
+		t.Fatalf("defaults %+v, want cap 2, 64 rooms, 4 per address, 15 s", c)
 	}
 	if c := New(Config{Cap: 40}, newClock().now).Settings(); c.Cap != 16 {
 		t.Fatalf("Cap 40 became %d, want 16 (the wire carries 16 members)", c.Cap)

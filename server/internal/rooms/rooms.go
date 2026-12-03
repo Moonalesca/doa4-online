@@ -54,11 +54,14 @@ const (
 	VerdictDiffer uint8 = 2
 )
 
-// Defaults: WIRE.md W4.
+// Defaults: WIRE.md W4. DefaultMaxPerAddr: design 5.3 (server limits, Task 6)
+// raised it from 2 to 4, so a household can host four rooms at once while
+// taking all 64 rooms needs 16 addresses; a host's room outlives its
+// connection until expiry, so this cap binds apart from the connection cap.
 const (
 	DefaultCap        = 2
 	DefaultMaxRooms   = 64
-	DefaultMaxPerAddr = 2
+	DefaultMaxPerAddr = 4
 	DefaultExpiry     = 15 * time.Second
 	// MaxCap is what MEMBERS can carry (count 1 to 16).
 	MaxCap = 16
