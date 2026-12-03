@@ -695,7 +695,9 @@ func TestRefuseBadProof(t *testing.T) {
 }
 
 func TestRefuseName(t *testing.T) {
-	for _, name := range []string{"kasumi", "AB C", ""} {
+	// Names the gamertag rule refuses (a space first, two spaces in a row,
+	// punctuation, empty); "kasumi" and "AB C" are legal names now.
+	for _, name := range []string{" Dw", "Dw  X", "Dw-1", ""} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t)
 			conn, _, res := e.start()
