@@ -34,7 +34,8 @@ import (
 	"d4ro/internal/wire"
 )
 
-// probeName is the throwaway identity's name (A-Z, 0-9, 1 to 15: the server's name rule).
+// probeName is the throwaway identity's name: 5 capital letters, no space, which
+// the server's gamertag rule accepts (1 to 15 of A-Z, a-z, 0-9 and single inner spaces).
 const probeName = "PROBE"
 
 func main() {

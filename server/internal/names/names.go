@@ -133,7 +133,7 @@ func Check(s string) error {
 	return nil
 }
 
-// Blocked returns the built-in list (for tests and the server's start line).
+// Blocked returns the built-in list (only the names package's tests call it).
 func Blocked() []string {
 	list, _ := parseList(blockedFile)
 	return list

@@ -1155,9 +1155,7 @@ func (s *Server) okBody(err error) bool {
 }
 
 // roomEntrySize is a ROOM_LIST entry's size on the wire.
-func roomEntrySize(l rooms.Listing) int {
-	return 8 + 4 + 1 + 1 + 2 + 1 + 2 + len(l.Record) + 2 + len(l.Qos)
-}
+func roomEntrySize(l rooms.Listing) int { return 8 + 4 + 1 + 1 + 2 + 1 + 2 + len(l.Record) + 2 + len(l.Qos) }
 
 // roomList builds ROOM_LIST: host_rtt_ms is the host's latest RTT_REPORT (0
 // when none; ledger R21), and the list is cut at the last room that fits one

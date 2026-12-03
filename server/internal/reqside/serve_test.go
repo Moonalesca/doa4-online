@@ -1365,8 +1365,8 @@ func TestTimerPanicIsContained(t *testing.T) {
 // ---- the new-player throttle (Task 4) ---------------------------------------------
 
 // signupEnv is a serve env with the given signup limits and room for 64
-// connections per address (until Task 5 the default is 4 and the 5th is closed
-// silently; a released connection races the next dial).
+// connections per address (the default is 32, DefaultConnsPerAddr, and the
+// 33rd is refused at accept; a released connection races the next dial).
 func signupEnv(t *testing.T, l limits.SignupLimits) *senv {
 	return newServeEnv(t, func(c *ServeConfig) {
 		c.Tcp.ConnsPerAddr = 64
