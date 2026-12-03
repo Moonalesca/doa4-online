@@ -780,6 +780,43 @@ def test_doa2u_eye_counters_cmake_guard(root):
           f"CMake guard: DOA4_DOA2U_EYE_COUNTERS=ON with DOA4_RPO_RELEASE=ON: refused, no define: exit {code}\n{out}")
 
 
+# ---- DOA2U fix 5 (plan Task 2; merge review m1): the test-build option DOA4_DOA2U_PORTRAIT_TEST, off by default, never in
+# a preset, refused with a release tag or a release build (the same pins as DOA4_DOA2U_EYE_COUNTERS above) ------------
+
+def test_doa2u_portrait_test_option(root):
+    import json
+    text = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8").replace("\r\n", "\n")
+    opts = re.findall(r'^\s*option\(\s*DOA4_DOA2U_PORTRAIT_TEST\s+"[^"]*"\s+(\w+)\s*\)', text, re.M)
+    check(opts == ["OFF"], f"CMakeLists.txt: one option DOA4_DOA2U_PORTRAIT_TEST, default OFF: {opts}")
+    presets = json.loads(read(os.path.join(REPO, "CMakePresets.json")).decode("utf-8"))
+    conf = {p["name"]: p for p in presets["configurePresets"]}
+    check(RPO_PRESET in conf and "win-amd64-release" in conf, f"CMakePresets.json: the presets are read: {sorted(conf)}")
+    # a preset that inherits a holder holds it too, so the direct holders are the whole answer
+    holders = sorted(n for n in conf if "DOA4_DOA2U_PORTRAIT_TEST" in conf[n].get("cacheVariables", {}))
+    check(holders == [], f"CMakePresets.json: no configure preset sets DOA4_DOA2U_PORTRAIT_TEST: {holders}")
+
+
+def test_doa2u_portrait_test_cmake_guard(root):
+    folder = "C:/w/out/build/win-amd64-release"  # the normal release folder: this option has no folder guard
+    code, out = cmake_guard_run(root, 50, "doa2u", folder, "DOA4_DOA2U_PORTRAIT_TEST=ON")
+    check(code == 0 and "RECORDED tcd(dead_or_alive_4;PRIVATE;DOA4_DOA2U_PORTRAIT_TEST)" in out,
+          f"CMake guard: DOA4_DOA2U_PORTRAIT_TEST=ON with the dev tag: the define reaches dead_or_alive_4: exit {code}\n{out}")
+    code, out = cmake_guard_run(root, 51, "doa2u", folder, "DOA4_DOA2U_PORTRAIT_TEST=ON", "DOA4_RELEASE_TAG=alpha-v0.3.9")
+    flat = " ".join(out.split())  # CMake wraps a FATAL_ERROR message at word boundaries
+    check(code not in (0, None) and "DOA4_DOA2U_PORTRAIT_TEST=ON with DOA4_RELEASE_TAG=alpha-v0.3.9" in flat
+          and "a release never" in flat and "RECORDED" not in out,
+          f"CMake guard: DOA4_DOA2U_PORTRAIT_TEST=ON with a release tag: refused, no define: exit {code}\n{out}")
+    for i, defs in enumerate(([], ["DOA4_DOA2U_PORTRAIT_TEST=OFF"])):
+        code, out = cmake_guard_run(root, 52 + i, "doa2u", folder, *defs)
+        check(code == 0 and "RECORDED" not in out,
+              f"CMake guard: DOA4_DOA2U_PORTRAIT_TEST {defs or 'unset'}: no define: exit {code}\n{out}")
+    code, out = cmake_guard_run(root, 54, "doa2u", folder, "DOA4_DOA2U_PORTRAIT_TEST=ON", "DOA4_RPO_RELEASE=ON")
+    flat = " ".join(out.split())  # CMake wraps a FATAL_ERROR message at word boundaries
+    check(code not in (0, None) and "DOA4_DOA2U_PORTRAIT_TEST=ON with DOA4_RPO_RELEASE=ON: a release build never" in flat
+          and "RECORDED" not in out,
+          f"CMake guard: DOA4_DOA2U_PORTRAIT_TEST=ON with DOA4_RPO_RELEASE=ON: refused, no define: exit {code}\n{out}")
+
+
 def test_np_build_rpo_test_verbs(root):
     check(os.name == "nt", "np_build.bat verbs: needs Windows cmd (CI is Windows); never skipped")
     if os.name != "nt":
