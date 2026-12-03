@@ -245,6 +245,29 @@ func (se *senv) signIn(name string, seed byte, o signOpt) *sclient {
 		tk, ok := se.srv.Ticket(sc.w.Number)
 		return ok && tk == sc.w.UdpTicket
 	})
+	// run arms the idle timer after register, the signins counter and the
+	// writer start: wait for it too, or a clock move in that gap arms the
+	// timer from the moved clock (SL-T5g). No player, no connection or a dead
+	// connection (armIdle does not arm one) is armed enough.
+	se.waitFor("the session's idle timer", func() bool {
+		se.srv.mu.Lock()
+		p := se.srv.players[sc.w.Number]
+		if p == nil || p.cur == nil {
+			se.srv.mu.Unlock()
+			return true
+		}
+		cur := p.cur
+		se.srv.mu.Unlock()
+		select {
+		case <-cur.dead:
+			return true
+		default:
+		}
+		cur.idleMu.Lock()
+		armed := cur.idleStop != nil
+		cur.idleMu.Unlock()
+		return armed
+	})
 	if !o.noReads {
 		sc.startReading()
 	}
