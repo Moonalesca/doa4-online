@@ -287,6 +287,7 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
     f.fight_seen = false;
     f.end_resend.Reset();  // Task 8b
     live::ClearEnd();
+    PublishBox(std::nullopt);  // match-box Task 1: no room, no box
     return;
   }
   Carrier* const carrier = live::MatchCarrier();  // nullptr only if the carrier stopped since InRoom: no wait then
@@ -294,6 +295,7 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
   const int64_t now = MwNowUs();
   const NetmatchView v = ReadNetmatch(base + kMwNetmatch);
   const uint64_t local_id = MwLocalId(base);
+  PublishBox(BoxMatchOf(v, local_id));  // match-box Task 1: none unless this copy fights this match
   if (!f.window_started) {
     f.window.Start(now);
     f.window_started = true;

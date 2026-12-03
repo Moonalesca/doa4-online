@@ -2312,6 +2312,11 @@ NetTiming LastTiming() {
   return s.timing;
 }
 
+// base[kFightState] at the top of the last frame hook (sub_824F4498, below), every process kind (match-box Task 1).
+static std::atomic<uint8_t> g_last_fight_state{0};
+
+uint8_t LastFightState() { return g_last_fight_state.load(std::memory_order_relaxed); }
+
 void Abort(const std::string& reason) {
   State& s = S();
   if (s.mode != Mode::kOnline || s.ended) return;
@@ -2571,6 +2576,7 @@ REX_HOOK_RAW(sub_824F4498) {
     doa4::lagtrace::OnFrameStart(base[doa4::np::kFightState], doa4::np::Active(),
                                  doa4::np::det::On(doa4::np::det::kAudio));
   }
+  doa4::np::g_last_fight_state.store(base[doa4::np::kFightState], std::memory_order_relaxed);  // LastFightState()
   doa4::intro_skip::CountFrame();  // the movie log's frame clock (doa4_intro_skip.h), host-only
   doa4::rp::OnFrame(base);  // the retail proof (rp_switch.h): the log's 600-frame flush and the stand-in's step
   // The language code's frame step (doa4_language_hooks.h): every frame, in a session or not, before the frame's hash.

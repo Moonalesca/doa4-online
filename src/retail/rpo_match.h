@@ -1,9 +1,11 @@
 // Repeated inputs in DOA ONLINE room matches (match-wait plan Task 2): each input datagram the game sends also carries
 // copies of the last few, packed into one datagram, so one lost datagram costs no wait. Task 3 adds the pure parts of
 // the match wait (a short wait at the top of the game frame when the other fighter's input for the next lockstep tick
-// has not arrived): the arrival table, the wait policy, the give-up counter and the meter line. This file is only pure
-// code: no socket, no game memory, no SDK, no thread, no clock. The room carrier and the frame hook call it (later
-// tasks); the host test tests/host/rpo_match_host_test.cpp pins every rule below.
+// has not arrived): the arrival table, the wait policy, the give-up counter and the meter line. This file is pure code
+// (no socket, no game memory, no SDK, no thread, no clock) with one exception: the published match box (PublishBox /
+// PublishedBox, match-box plan Task 1, at the end) holds one mutex-guarded value that the frame step writes and any
+// thread copies. The room carrier and the frame hook call it (later tasks); the host test
+// tests/host/rpo_match_host_test.cpp pins every rule below.
 //
 // A plain type-9 input, as the game builds it (all big-endian):
 //   +0  u16 = 28*count + 23        +2  u8 = 9 (type)             +3  u64 match id
@@ -531,5 +533,24 @@ class EndResend {
 std::string EndResendLine(int to, uint64_t match_id);
 std::string EndLeftLine(uint32_t sent);
 std::string EndGaveUpLine();
+
+// ---- Match-box plan Task 1: the numbers of the box that shows, during a DOA ONLINE match this copy fights in, the
+// ping of the other fighters and the match's input delay (Task 2 draws it; a copy that only watches shows nothing) ----
+struct BoxMatch {                   // the DOA ONLINE match this copy fights in
+  uint32_t delay = 0;               // +14612 (kNmDelay)
+  uint32_t others_count = 0;        // 1..3
+  uint64_t others[kNmMaxIds] = {};  // the other fighters' ids, table order, first others_count; the rest 0
+  bool operator==(const BoxMatch&) const = default;
+};
+// v.state == 3, FindLocal(v, local_id) a member, min(v.members, 4) >= 2, v.delay 1..10; else none. An other id of 0 is
+// kept.
+std::optional<BoxMatch> BoxMatchOf(const NetmatchView& v, uint64_t local_id);
+// The frame step stores, any thread copies (one mutex, held for the copy only). None until the first PublishBox.
+void PublishBox(const std::optional<BoxMatch>& m);
+std::optional<BoxMatch> PublishedBox();
+// The largest ping_of(id) over the others; none when any has none. None when others_count == 0 (ruling MB-T1b: no
+// other fighter, no ping; BoxMatchOf never makes one).
+std::optional<uint32_t> BoxPing(const BoxMatch& m,
+                                const std::function<std::optional<uint32_t>(uint64_t id)>& ping_of);
 
 }  // namespace doa4::rpo::match
